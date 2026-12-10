@@ -24,6 +24,10 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import QPointF, QRectF, Qt
 
 APP_NAME = "Deep Field Viewer"
+__version__ = "1.0.0"
+FROZEN = getattr(sys, "frozen", False)  # running as the packaged exe
+HERE = os.path.dirname(os.path.abspath(__file__))  # where icon.ico sits, packaged or not
+DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "DeepFieldViewer")
 UPLOAD_LIMIT = 2 * 1024**3  # a common print-lab upload limit
 SAFE_MARGIN_IN = 0.25       # labs trim the edges: keep important things 1/4" in
 PPI_MIN_OK = 120            # print labs commonly warn below this
@@ -1165,7 +1169,10 @@ class Main(QtWidgets.QMainWindow):
 
     def open_result(self):
         if self.last_export:
-            subprocess.Popen([sys.executable, os.path.abspath(__file__), self.last_export])
+            if FROZEN:
+                subprocess.Popen([sys.executable, self.last_export])
+            else:
+                subprocess.Popen([sys.executable, os.path.abspath(__file__), self.last_export])
 
     def show_result(self):
         if self.last_export:
@@ -1226,8 +1233,8 @@ def windows_relaunch_info(window):
     exe with its icon and name, rather than pythonw with a script."""
     import ctypes
     from ctypes import wintypes
-    here = os.path.dirname(os.path.abspath(__file__))
-    exe = os.path.join(here, f"{APP_NAME}.exe")
+    here = HERE
+    exe = sys.executable if FROZEN else os.path.join(here, f"{APP_NAME}.exe")
     if not os.path.exists(exe):
         return
 
@@ -1278,14 +1285,51 @@ def windows_relaunch_info(window):
         release(store)
 
 
+def self_test(image, out_dir):
+    """`Deep Field Viewer.exe --self-test IMAGE OUTDIR`: load IMAGE, export it a
+    few ways into OUTDIR and write self-test.json there. Checks a packaged build
+    works without anyone clicking through it."""
+    import json
+    import imaging
+    report = {"version": __version__, "frozen": bool(FROZEN), "ok": False}
+    try:
+        t = time.perf_counter()
+        store = imaging.ImageStore.open(image)
+        store.done.wait()
+        if store.error:
+            raise store.error
+        report["load"] = {"seconds": round(time.perf_counter() - t, 2), "how": store.how,
+                          "size": [store.width, store.height], "workers": imaging.worker_count()}
+        report["exports"] = []
+        for name, angle, aspect, size, fmt in (("print.jpg", 0.0, 1.5, (3600, 2400), "jpeg"),
+                                               ("turned.jpg", 12.5, 16 / 9, (1920, 1080), "jpeg"),
+                                               ("print.tif", 0.0, 1.5, (1800, 1200), "tiff"),
+                                               ("wall.png", 0.0, 16 / 9, (1280, 720), "png")):
+            w = imaging.max_box_width(store.width, store.height, aspect, angle)
+            box = (store.width / 2, store.height / 2, w, w / aspect)
+            info = imaging.export_image(store, os.path.join(out_dir, name), box, size, 300,
+                                        angle=angle, fmt=fmt)
+            report["exports"].append({k: info[k] for k in ("path", "width", "height", "bytes",
+                                                           "seconds", "colour", "from_ram")})
+        report["ok"] = True
+    except BaseException as exc:
+        report["error"] = "".join(traceback.format_exception(exc))
+    with open(os.path.join(out_dir, "self-test.json"), "w", encoding="utf-8") as fh:
+        json.dump(report, fh, indent=2)
+    return 0 if report["ok"] else 1
+
+
 def main():
     global im
+    if len(sys.argv) == 4 and sys.argv[1] == "--self-test":
+        sys.exit(self_test(sys.argv[2], sys.argv[3]))
     windows_app_identity()
     app = QtWidgets.QApplication(sys.argv[:1])
     app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")
     app.setPalette(dark_palette())
-    icon = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.ico")
+    app.setApplicationVersion(__version__)
+    icon = os.path.join(HERE, "icon.ico")
     if os.path.exists(icon):
         app.setWindowIcon(QtGui.QIcon(icon))
     import imaging
@@ -1300,11 +1344,15 @@ def main():
 
 
 def _log_crash(kind, value, tb):
-    log = os.path.join(os.path.dirname(os.path.abspath(__file__)), "deep_field_viewer_error.log")
-    with open(log, "a", encoding="utf-8") as fh:
-        fh.write(time.strftime("%Y-%m-%d %H:%M:%S\n"))
-        traceback.print_exception(kind, value, tb, file=fh)
-    sys.__excepthook__(kind, value, tb)
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(os.path.join(DATA_DIR, "error.log"), "a", encoding="utf-8") as fh:
+            fh.write(time.strftime(f"%Y-%m-%d %H:%M:%S  version {__version__}\n"))
+            traceback.print_exception(kind, value, tb, file=fh)
+    except OSError:
+        pass
+    if sys.stderr is not None:  # the packaged exe has no console
+        sys.__excepthook__(kind, value, tb)
 
 
 if __name__ == "__main__":

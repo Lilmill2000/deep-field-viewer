@@ -40,9 +40,20 @@ Most viewers either refuse a 50,000 px TIFF or take ten seconds or more to open 
 - JPEG (quality 100, no chroma subsampling), lossless TIFF (LZW) or PNG; Lanczos resampling, with optional linear-light downsampling that keeps faint stars brighter.
 - Colour profiles: sRGB and Adobe RGB are kept, anything else is converted to sRGB, and untagged images are tagged as sRGB.
 
-## Install
+## Download
 
-Needs **64-bit Windows 10 or 11** and **[Python 3.10 or newer](https://www.python.org/downloads/)** (64-bit).
+**[⬇ Download the latest version](https://github.com/Lilmill2000/deep-field-viewer/releases/latest)** for 64-bit Windows 10 or 11. Nothing else is needed: Python and all the libraries are built in.
+
+- **DeepFieldViewer-…-Setup.exe** (recommended): run it and click through. It installs for your user account only (no admin password), adds a Start menu entry and puts Deep Field Viewer in the right-click **Open with** menu for images. You can uninstall it from **Settings > Apps**.
+- **DeepFieldViewer-…-Portable.zip**: extract it anywhere, even a USB stick, and run `Deep Field Viewer.exe` inside. Nothing is installed.
+
+> **"Windows protected your PC"?** The download isn't code-signed (signing certificates cost money), so the first time you run it Windows SmartScreen may warn you. Click **More info** > **Run anyway**. The source code for every release is right here.
+
+To make it your default TIFF viewer, right-click a `.tif` > **Open with** > **Choose another app** > **Deep Field Viewer** > **Always**.
+
+## Run from source
+
+If you'd rather run the Python code directly, you need **64-bit Windows 10 or 11** and **[Python 3.10 or newer](https://www.python.org/downloads/)** (64-bit).
 
 1. Download this repository (green **Code** button > **Download ZIP**, then extract it) or `git clone` it, and put the folder where you want it to live.
 2. In that folder, right-click **setup.ps1** > **Run with PowerShell**, or run:
@@ -82,7 +93,8 @@ It adapts to the machine:
 
 - `imaging.py` is the engine. It uses [tifffile](https://github.com/cgohlke/tifffile) and [imagecodecs](https://github.com/cgohlke/imagecodecs) to decode TIFF strips or tiles in parallel straight into a NumPy array, builds a 2× box-filter pyramid band by band with [OpenCV](https://opencv.org/), and uses [libvips](https://www.libvips.org/) (through [pyvips](https://github.com/libvips/pyvips)) for Lanczos resampling, rotation, colour management and saving.
 - `deep_field_viewer.py` is the window ([Qt](https://www.qt.io/) through PySide6). It draws only the visible part of the right pyramid level, straight from memory with no copying, so a frame takes a few milliseconds.
-- `launcher.cs` is the tiny `Deep Field Viewer.exe` that gives Windows a real program for "Open with" and the taskbar. `setup.ps1` compiles it with the C# compiler built into Windows.
+- `launcher.cs` is the tiny `Deep Field Viewer.exe` that gives Windows a real program for "Open with" and the taskbar when running from source. `setup.ps1` compiles it with the C# compiler built into Windows.
+- `packaging\` builds the release downloads: [PyInstaller](https://pyinstaller.org/) bundles Python and the libraries into a standalone app, and [Inno Setup](https://jrsoftware.org/isinfo.php) wraps it into the installer. Run `packaging\build.ps1` (after `pip install pyinstaller` in the `.venv`, and `winget install JRSoftware.InnoSetup`).
 
 ## Credits
 
