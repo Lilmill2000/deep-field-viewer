@@ -50,6 +50,16 @@ jobs:
           }
           "Version $v, signing: $env:SIGN"
 
+      - name: Build the native routine (dfv_kernels.dll)
+        run: native\build.ps1
+
+      - name: Upload the native routine
+        uses: actions/upload-artifact@v4
+        with:
+          name: native
+          path: dfv_kernels.dll
+          if-no-files-found: error
+
       - name: Build the app
         run: packaging\build.ps1 -Stage app -Python (Get-Command python).Source
 

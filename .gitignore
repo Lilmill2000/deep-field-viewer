@@ -3,6 +3,7 @@ build/
 __pycache__/
 *.pyc
 *.exe
+*.dll
 *.lnk
 *_error.log
 *.part
