@@ -1,0 +1,176 @@
+# Builds the Windows downloads on GitHub's own machines, tests them, and for a
+# version tag (v1.2.3) publishes them as a GitHub release.
+#
+# Code signing (SignPath Foundation) switches on once the repository variable
+# SIGNPATH_ORGANIZATION_ID and the secret SIGNPATH_API_TOKEN exist. It then
+# runs for version tags only, since SignPath needs a person to approve every
+# release: the app's exe is signed first, the installer is built around the
+# signed exe, and then the installer itself is signed.
+
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 340
+    env:
+      SIGN: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && startsWith(github.ref, 'refs/tags/v') }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install Python libraries and build tools
+        run: |
+          python -m pip install --disable-pip-version-check -r requirements.txt pyinstaller==6.22.3
+          choco install innosetup --no-progress -y
+
+      - name: Read version
+        id: version
+        run: |
+          $v = python -c "import ast; t=open('deep_field_viewer.py',encoding='utf-8').read(); print(next(n.value.value for n in ast.parse(t).body if isinstance(n, ast.Assign) and getattr(n.targets[0],'id','')=='__version__'))"
+          "version=$v" >> $env:GITHUB_OUTPUT
+          if ($env:GITHUB_REF -like 'refs/tags/v*' -and $env:GITHUB_REF_NAME -ne "v$v") {
+            throw "Tag $env:GITHUB_REF_NAME doesn't match __version__ $v in deep_field_viewer.py"
+          }
+          "Version $v, signing: $env:SIGN"
+
+      - name: Build the app
+        run: packaging\build.ps1 -Stage app -Python (Get-Command python).Source
+
+      - name: Self-test the app
+        run: |
+          python packaging\make_test_image.py build\test.tif
+          New-Item -ItemType Directory -Force build\selftest | Out-Null
+          $p = Start-Process "build\dist\Deep Field Viewer\Deep Field Viewer.exe" -Wait -PassThru `
+                 -ArgumentList '--self-test', "`"$PWD\build\test.tif`"", "`"$PWD\build\selftest`""
+          $r = Get-Content build\selftest\self-test.json -Raw | ConvertFrom-Json
+          $r | ConvertTo-Json -Depth 5
+          if ($p.ExitCode -ne 0 -or -not $r.ok) { throw 'Self-test failed' }
+          if ($r.load.how -eq 'libvips') { throw 'The fast TIFF decoder is missing from the build' }
+
+      - name: Upload the app for signing
+        if: env.SIGN == 'true'
+        id: upload-app
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-unsigned
+          path: build/dist/
+
+      - name: Sign the app (waits for approval in SignPath)
+        if: env.SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'deep-field-viewer' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: app
+          github-artifact-id: ${{ steps.upload-app.outputs.artifact-id }}
+          parameters: |
+            version: "${{ steps.version.outputs.version }}"
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 14400
+          output-artifact-directory: build/dist-signed
+
+      - name: Use the signed app
+        if: env.SIGN == 'true'
+        run: |
+          Remove-Item build\dist -Recurse -Force
+          Move-Item build\dist-signed build\dist
+          $sig = Get-AuthenticodeSignature "build\dist\Deep Field Viewer\Deep Field Viewer.exe"
+          "App signature: $($sig.Status) by $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') { throw 'The app exe did not come back signed' }
+
+      - name: Build the installer and portable zip
+        run: packaging\build.ps1 -Stage package -Python (Get-Command python).Source
+
+      - name: Upload the installer for signing
+        if: env.SIGN == 'true'
+        id: upload-setup
+        uses: actions/upload-artifact@v4
+        with:
+          name: setup-unsigned
+          path: build/release/DeepFieldViewer-${{ steps.version.outputs.version }}-Setup.exe
+
+      - name: Sign the installer (waits for approval in SignPath)
+        if: env.SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'deep-field-viewer' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.upload-setup.outputs.artifact-id }}
+          parameters: |
+            version: "${{ steps.version.outputs.version }}"
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 14400
+          output-artifact-directory: build/setup-signed
+
+      - name: Use the signed installer
+        if: env.SIGN == 'true'
+        run: |
+          $name = "DeepFieldViewer-${{ steps.version.outputs.version }}-Setup.exe"
+          Copy-Item "build\setup-signed\$name" "build\release\$name" -Force
+          $sig = Get-AuthenticodeSignature "build\release\$name"
+          "Installer signature: $($sig.Status) by $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') { throw 'The installer did not come back signed' }
+
+      - name: Test the installer (install, run, uninstall)
+        run: |
+          $setup = Get-ChildItem build\release\*-Setup.exe | Select-Object -First 1
+          $p = Start-Process $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS=openwith' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Install failed: $($p.ExitCode)" }
+          $dir = "$env:LOCALAPPDATA\Programs\Deep Field Viewer"
+          New-Item -ItemType Directory -Force build\selftest2 | Out-Null
+          $p = Start-Process "$dir\Deep Field Viewer.exe" -Wait -PassThru `
+                 -ArgumentList '--self-test', "`"$PWD\build\test.tif`"", "`"$PWD\build\selftest2`""
+          $r = Get-Content build\selftest2\self-test.json -Raw | ConvertFrom-Json
+          if ($p.ExitCode -ne 0 -or -not $r.ok) { throw 'Installed app failed its self-test' }
+          $un = Get-ChildItem $dir -Filter 'unins*.exe' | Select-Object -First 1
+          $p = Start-Process $un.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          Start-Sleep 3
+          if ($p.ExitCode -ne 0 -or (Test-Path $dir)) { throw 'Uninstall failed' }
+          'Install, run and uninstall all worked'
+
+      - name: Upload the downloads
+        uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: build/release/
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" \
+            --title "Deep Field Viewer ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag

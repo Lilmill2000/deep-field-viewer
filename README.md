@@ -47,7 +47,7 @@ Most viewers either refuse a 50,000 px TIFF or take ten seconds or more to open 
 - **DeepFieldViewer-…-Setup.exe** (recommended): run it and click through. It installs for your user account only (no admin password), adds a Start menu entry and puts Deep Field Viewer in the right-click **Open with** menu for images. You can uninstall it from **Settings > Apps**.
 - **DeepFieldViewer-…-Portable.zip**: extract it anywhere, even a USB stick, and run `Deep Field Viewer.exe` inside. Nothing is installed.
 
-> **"Windows protected your PC"?** The download isn't code-signed (signing certificates cost money), so the first time you run it Windows SmartScreen may warn you. Click **More info** > **Run anyway**. The source code for every release is right here.
+> **"Windows protected your PC"?** Windows SmartScreen warns about new downloads until enough people have run them. Click **More info** > **Run anyway**. Releases are built from this source code by [GitHub Actions](.github/workflows/build.yml); see the [code signing policy](CODE_SIGNING_POLICY.md).
 
 To make it your default TIFF viewer, right-click a `.tif` > **Open with** > **Choose another app** > **Deep Field Viewer** > **Always**.
 
@@ -94,7 +94,13 @@ It adapts to the machine:
 - `imaging.py` is the engine. It uses [tifffile](https://github.com/cgohlke/tifffile) and [imagecodecs](https://github.com/cgohlke/imagecodecs) to decode TIFF strips or tiles in parallel straight into a NumPy array, builds a 2× box-filter pyramid band by band with [OpenCV](https://opencv.org/), and uses [libvips](https://www.libvips.org/) (through [pyvips](https://github.com/libvips/pyvips)) for Lanczos resampling, rotation, colour management and saving.
 - `deep_field_viewer.py` is the window ([Qt](https://www.qt.io/) through PySide6). It draws only the visible part of the right pyramid level, straight from memory with no copying, so a frame takes a few milliseconds.
 - `launcher.cs` is the tiny `Deep Field Viewer.exe` that gives Windows a real program for "Open with" and the taskbar when running from source. `setup.ps1` compiles it with the C# compiler built into Windows.
-- `packaging\` builds the release downloads: [PyInstaller](https://pyinstaller.org/) bundles Python and the libraries into a standalone app, and [Inno Setup](https://jrsoftware.org/isinfo.php) wraps it into the installer. Run `packaging\build.ps1` (after `pip install pyinstaller` in the `.venv`, and `winget install JRSoftware.InnoSetup`).
+- `packaging\` builds the release downloads: [PyInstaller](https://pyinstaller.org/) bundles Python and the libraries into a standalone app, and [Inno Setup](https://jrsoftware.org/isinfo.php) wraps it into the installer. GitHub Actions runs it for every push and publishes a release for every `v*` tag. To build locally, run `packaging\build.ps1` (after `pip install pyinstaller` in the `.venv`, and `winget install JRSoftware.InnoSetup`).
+
+**Making a release:** raise `__version__` in `deep_field_viewer.py`, commit, then `git tag v1.2.3` and `git push --tags`. The workflow builds, tests, signs (after approval in SignPath) and publishes it.
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org). Details, team roles and privacy policy: [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md).
 
 ## Credits
 

@@ -3,40 +3,62 @@ Builds the downloadable release into build\release:
   DeepFieldViewer-<version>-Setup.exe     one-click installer (no admin needed)
   DeepFieldViewer-<version>-Portable.zip  extract anywhere and run, nothing installed
 
-Needs: the repo's .venv with requirements.txt + pyinstaller installed, and
-Inno Setup 6 (winget install JRSoftware.InnoSetup).
+Releases are normally built (and signed) by GitHub Actions, see
+.github\workflows\build.yml. To build locally you need the repo's .venv with
+requirements.txt + pyinstaller, and Inno Setup 6 (winget install JRSoftware.InnoSetup).
 
-    powershell -ExecutionPolicy Bypass -File packaging\build.ps1
+    powershell -ExecutionPolicy Bypass -File packaging\build.ps1 [-Stage all|app|package] [-Python <python.exe>]
+
+  -Stage app      only the standalone app folder (build\dist\Deep Field Viewer)
+  -Stage package  only the installer and zip, from an existing app folder
+                  (the GitHub workflow signs the app's exe in between)
 #>
+param(
+    [ValidateSet('all', 'app', 'package')] [string]$Stage = 'all',
+    [string]$Python
+)
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-$Py = Join-Path $Root '.venv\Scripts\python.exe'
-$Version = (& $Py -c "import ast,sys; t=open(sys.argv[1],encoding='utf-8').read(); print(next(n.value.value for n in ast.parse(t).body if isinstance(n, ast.Assign) and getattr(n.targets[0],'id','')=='__version__'))" (Join-Path $Root 'deep_field_viewer.py')).Trim()
-Write-Host "Building Deep Field Viewer $Version"
-
-$parts = $Version.Split('.') + @('0')
-$tuple = ($parts[0..3] -join ', ')
-(Get-Content (Join-Path $PSScriptRoot 'version_info.txt') -Raw) `
-    -replace 'filevers=\([^)]*\)', "filevers=($tuple)" -replace 'prodvers=\([^)]*\)', "prodvers=($tuple)" `
-    -replace "'(FileVersion|ProductVersion)', '[^']*'", "'`$1', '$Version'" |
-    Set-Content (Join-Path $PSScriptRoot 'version_info.txt') -Encoding utf8
+if (-not $Python) { $Python = Join-Path $Root '.venv\Scripts\python.exe' }
+$Version = (& $Python -c "import ast,sys; t=open(sys.argv[1],encoding='utf-8').read(); print(next(n.value.value for n in ast.parse(t).body if isinstance(n, ast.Assign) and getattr(n.targets[0],'id','')=='__version__'))" (Join-Path $Root 'deep_field_viewer.py')).Trim()
+Write-Host "Deep Field Viewer $Version, stage: $Stage"
 
 $dist = Join-Path $Root 'build\dist'
 $release = Join-Path $Root 'build\release'
-Push-Location $PSScriptRoot
-try {
-    & (Join-Path $Root '.venv\Scripts\pyinstaller.exe') --noconfirm --clean --log-level WARN `
-        --distpath $dist --workpath (Join-Path $Root 'build\work') deep_field_viewer.spec
-    if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed' }
 
+if ($Stage -in 'all', 'app') {
+    # Stamp the version into the exe's version resource.
+    $parts = $Version.Split('.') + @('0', '0', '0')
+    $tuple = ($parts[0..3] -join ', ')
+    $vi = Join-Path $PSScriptRoot 'version_info.txt'
+    (Get-Content $vi -Raw) `
+        -replace 'filevers=\([^)]*\)', "filevers=($tuple)" -replace 'prodvers=\([^)]*\)', "prodvers=($tuple)" `
+        -replace "'(FileVersion|ProductVersion)', '[^']*'", "'`$1', '$Version'" |
+        Set-Content $vi -Encoding utf8 -NoNewline
+
+    Push-Location $PSScriptRoot
+    try {
+        & $Python -m PyInstaller --noconfirm --clean --log-level WARN `
+            --distpath $dist --workpath (Join-Path $Root 'build\work') deep_field_viewer.spec
+        if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed' }
+    } finally { Pop-Location }
+}
+
+if ($Stage -in 'all', 'package') {
+    if (-not (Test-Path (Join-Path $dist 'Deep Field Viewer\Deep Field Viewer.exe'))) {
+        throw "No app folder in $dist: run the 'app' stage first"
+    }
     $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
               "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $iscc) { throw 'Inno Setup 6 not found (winget install JRSoftware.InnoSetup)' }
-    & $iscc /Q "/DAppVersion=$Version" installer.iss
-    if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed' }
-} finally { Pop-Location }
+    Push-Location $PSScriptRoot
+    try {
+        & $iscc /Q "/DAppVersion=$Version" installer.iss
+        if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed' }
+    } finally { Pop-Location }
 
-$zip = Join-Path $release "DeepFieldViewer-$Version-Portable.zip"
-Remove-Item $zip -ErrorAction SilentlyContinue
-& $Py -c "import shutil,sys; shutil.make_archive(sys.argv[1][:-4], 'zip', sys.argv[2], 'Deep Field Viewer')" $zip $dist
-Get-ChildItem $release | Select-Object Name, @{n='MB'; e={[math]::Round($_.Length / 1MB, 1)}} | Format-Table -AutoSize
+    $zip = Join-Path $release "DeepFieldViewer-$Version-Portable.zip"
+    Remove-Item $zip -ErrorAction SilentlyContinue
+    & $Python -c "import shutil,sys; shutil.make_archive(sys.argv[1][:-4], 'zip', sys.argv[2], 'Deep Field Viewer')" $zip $dist
+    Get-ChildItem $release | Select-Object Name, @{n='MB'; e={[math]::Round($_.Length / 1MB, 1)}} | Format-Table -AutoSize
+}

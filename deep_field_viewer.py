@@ -1292,6 +1292,7 @@ def self_test(image, out_dir):
     import json
     import imaging
     report = {"version": __version__, "frozen": bool(FROZEN), "ok": False}
+    os.makedirs(out_dir, exist_ok=True)
     try:
         t = time.perf_counter()
         store = imaging.ImageStore.open(image)

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SignPath artifact configuration "app": the PyInstaller app folder, uploaded
+     by the GitHub workflow as a ZIP. Signs only our own exe; the bundled
+     third-party libraries are left as their authors shipped them. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <directory path="Deep Field Viewer">
+      <pe-file path="Deep Field Viewer.exe" product-name="Deep Field Viewer" product-version="${version}">
+        <authenticode-sign />
+      </pe-file>
+    </directory>
+  </zip-file>
+</artifact-configuration>
