@@ -46,7 +46,7 @@ if ($Stage -in 'all', 'app') {
 
 if ($Stage -in 'all', 'package') {
     if (-not (Test-Path (Join-Path $dist 'Deep Field Viewer\Deep Field Viewer.exe'))) {
-        throw "No app folder in $dist: run the 'app' stage first"
+        throw "No app folder in ${dist}: run the 'app' stage first"
     }
     $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
               "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1

@@ -1,12 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SignPath artifact configuration "installer": the Inno Setup installer,
-     uploaded by the GitHub workflow as a ZIP holding just that one file. -->
+     uploaded by the GitHub workflow as a ZIP holding just that one file.
+     The file name pins the version. No product-name/product-version
+     restriction here: Inno Setup pads those version strings with trailing
+     spaces (e.g. "Deep Field Viewer" followed by 43 spaces), which an exact
+     match would reject. The app exe inside is already restricted ("app"). -->
 <artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
   <parameters>
     <parameter name="version" required="true" />
   </parameters>
   <zip-file>
-    <pe-file path="DeepFieldViewer-${version}-Setup.exe" product-name="Deep Field Viewer" product-version="${version}">
+    <pe-file path="DeepFieldViewer-${version}-Setup.exe">
       <authenticode-sign />
     </pe-file>
   </zip-file>
