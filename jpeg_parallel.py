@@ -70,6 +70,16 @@ except ImportError:           # used on its own, or imported while formats is st
     class Cancelled(Exception):
         """Raised by encode() and decode() when the `cancel` event is set."""
 
+
+def _file(path):
+    """The name to open a file by: formats.long_path's, so that a path of 260
+    characters or more works on a PC without long paths switched on."""
+    try:
+        from formats import long_path
+    except ImportError:       # used on its own
+        return path
+    return long_path(path)
+
 __all__ = ["encode", "read_plan", "locate", "decode_rows", "decode", "strip_layout",
            "native_available", "Cancelled", "MAX_SIDE"]
 
@@ -279,6 +289,7 @@ def encode(arr, path, quality=90, subsampling="444", icc=None, ppi=None, threads
     # out of a wider picture); only pixels that are not side by side need copying.
     packed = arr.strides[0] >= width * bands and arr.strides[1:] == ((3, 1) if bands == 3 else (1,))
     job = (arr, width, height, bands, packed, options, icc, ppi, threads, cancel, on_progress)
+    path = _file(path)
     pool = ThreadPoolExecutor(threads)
     try:
         with open(path, "wb") as fh:
@@ -497,6 +508,7 @@ def read_plan(source):
         head = bytes(source[:1 << 20]) if len(source) > (1 << 20) else bytes(source)
         whole = lambda: bytes(source)
     else:
+        source = _file(source)
         with open(source, "rb") as fh:
             head = fh.read(1 << 18)
 
@@ -828,7 +840,7 @@ def decode(path, threads=8, cancel=None, on_progress=None, check=True):
     if plan["context"]:
         rows = max(rows, 8 * seg_h)
     rows = -(-rows // seg_h) * seg_h
-    with open(path, "rb") as fh:
+    with open(_file(path), "rb") as fh:
         mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
     view = memoryview(mm)
     pool = ThreadPoolExecutor(threads)

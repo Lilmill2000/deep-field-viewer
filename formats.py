@@ -28,11 +28,41 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
-import numpy as np
+# numpy's OpenBLAS commits a buffer per CPU thread (about 740 MB on 32 threads)
+# when numpy is imported; nothing here does linear algebra. (Also in imaging.py,
+# which is imported first; this is for when formats.py is used on its own.)
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+import numpy as np  # noqa: E402
 
 
 class Cancelled(Exception):
     pass
+
+
+# Windows refuses paths of MAX_PATH (260) characters or more in a program that
+# isn't marked long-path aware, or on a PC where long paths are not switched on
+# (the default): every library here, libvips included, would fail on them.
+# A "\\?\" prefix lifts the limit for all of them.
+LONG_PATH_FROM = 200    # paths this long get the prefix: room for the ".part" and temp names put after them
+
+
+def long_path(path):
+    """The name to hand a library (or Windows) for a file: the absolute path,
+    with the \\\\?\\ prefix (\\\\?\\UNC\\ for a network path) once it is long
+    enough to need it. Never shown to the user: store.path and the names in
+    messages stay as the user knows them."""
+    path = os.path.abspath(os.fsdecode(path))   # (also turns / into \\: a prefixed path is taken literally)
+    if os.name != "nt" or len(path) < LONG_PATH_FROM or path.startswith(("\\\\?\\", "\\\\.\\")):
+        return path
+    return "\\\\?\\UNC\\" + path[2:] if path.startswith("\\\\") else "\\\\?\\" + path
+
+
+def short_path(path):
+    """A path as the user knows it: long_path's prefix taken off again."""
+    path = os.fsdecode(path)
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[8:]
+    return path[4:] if path.startswith("\\\\?\\") else path
 
 
 # The app's own native routines (dfv_core.dll). Everything that uses them looks
@@ -194,7 +224,7 @@ def _pillow_open(path):
 def probe_size(path):
     """(width, height) from the file header when that's cheap to get, else None."""
     try:
-        with _pillow_open(path) as img:
+        with _pillow_open(long_path(path)) as img:
             return img.size
     except Exception:
         return None
@@ -1075,6 +1105,7 @@ def looks_svg(path, head=None):
     """Whether the file is an SVG drawing. Its "<svg" tag can come after any
     amount of preamble (a licence, a DOCTYPE with entities), so when the head
     is text of that sort and has no tag yet, the first 64 kB are searched."""
+    path = long_path(path)
     ext = os.path.splitext(path)[1].lower()
     if head is None:
         with open(path, "rb") as fh:
@@ -1090,7 +1121,7 @@ def svg_has_size(path):
     """Whether an SVG drawing says how big it is: a viewBox, or a width and a
     height in real units, on its <svg> tag. One that doesn't is as big as
     what is drawn in it, and can't be drawn at another scale."""
-    with open(path, "rb") as fh:
+    with open(long_path(path), "rb") as fh:
         text = fh.read(65536)
     if text[:2] == b"\x1f\x8b":         # an .svgz, or gzip under the plain name
         try:
@@ -1112,6 +1143,7 @@ def identify(path):
     """What kind of picture the file at `path` is: a key of READERS, "fits" or
     "svg", or None when nothing here recognises it. Only the head of the file
     is read, however big it is."""
+    path = long_path(path)
     ext = os.path.splitext(path)[1].lower()
     with open(path, "rb") as fh:
         head = fh.read(HEAD_BYTES)
@@ -1160,7 +1192,9 @@ def plain(exc, path=None):
     file's path (which the user knows, and which pushes the reason off the
     end), with Windows' error numbers put into words."""
     text = str(exc).strip() or type(exc).__name__
-    for name in {path, path and path.replace("\\", "/"), path and path.replace("/", "\\")} - {None}:
+    names = {path, path and long_path(path), path and short_path(path)} - {None}
+    names |= {name.replace("\\", "/") for name in names} | {name.replace("/", "\\") for name in names}
+    for name in sorted(names, key=len, reverse=True):    # (the prefixed name before the plain one inside it)
         text = text.replace(f'"{name}"', "the file").replace(f"'{name}'", "the file").replace(name, "the file")
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     text = lines[0] if lines else type(exc).__name__
@@ -1245,6 +1279,7 @@ def decode(path, threads=8, budget=None, kind=None):
     Raises Unreadable when no reader can open the file: without reading it at
     all when its first bytes are no picture format's.
     """
+    path = long_path(path)
     ext = os.path.splitext(path)[1].lower()
     if kind is None:
         kind = identify(path)
@@ -1332,6 +1367,7 @@ def fits_open(path, budget=None, threads=8):
     invert    bigger stored numbers mean darker (a negative BSCALE)
     Every refusal is a Damaged error in plain words.
     """
+    path = long_path(path)
     with open(path, "rb") as fh:
         if fh.read(6) != b"SIMPLE":
             raise ValueError("not a FITS file")
@@ -1681,7 +1717,7 @@ def write_fits(path, arr, cancel=None, on_progress=None):
                       card("ROWORDER", "'BOTTOM-UP'", "the first row stored is the bottom one"),
                       f"{'END':<80}"])
     header += " " * (-len(header) % 2880)
-    with open(path, "wb") as fh:
+    with open(long_path(path), "wb") as fh:
         fh.write(header.encode("ascii"))
         rows = max(1, (8 << 20) // max(1, w))
         for plane in range(3):
@@ -1726,7 +1762,7 @@ def write_raw(key, path, arr, ppi=96.0, cancel=None, on_progress=None):
     upward = key != "ppm"
     rows = max(1, RAW_BAND // max(1, stride))
     band = np.zeros((min(rows, h), stride), np.uint8) if upward else None
-    with open(path, "wb") as fh:
+    with open(long_path(path), "wb") as fh:
         fh.write(head)
         for done in range(0, h, rows):
             if cancel is not None and cancel.is_set():
@@ -1779,6 +1815,7 @@ def write_png(path, arr, icc=None, ppi=None, threads=8, level=6, cancel=None, on
     bigger picture; neither writer copies it whole. Either raises Cancelled
     when `cancel` is set, and deletes a file it could not finish.
     """
+    path = long_path(path)
     if native.available:
         shown = [0.0]
 
@@ -1873,7 +1910,7 @@ def png_size_impossible(path):
     1); None for any other file. A few damaged bytes in the header can claim
     millions of rows, which would then be read, one empty row after another,
     for most of a minute."""
-    with open(path, "rb") as fh:
+    with open(long_path(path), "rb") as fh:
         head = fh.read(26)
         size = os.fstat(fh.fileno()).st_size
     if len(head) < 26 or head[:8] != b"\x89PNG\r\n\x1a\n" or head[12:16] != b"IHDR":
@@ -1887,7 +1924,7 @@ def png_is_animated(path):
     """True when a PNG has an acTL chunk before its pixels (an APNG, whatever it
     is called). Only chunk headers are read."""
     try:
-        with open(path, "rb") as fh:
+        with open(long_path(path), "rb") as fh:
             if fh.read(8) != b"\x89PNG\r\n\x1a\n":
                 return False
             for _ in range(10_000):         # (a file of nothing but chunk headers ends this too)
@@ -1911,7 +1948,7 @@ def read_png_slabs(path):
     "Sub") are read with or without dfv_core.dll; version 2 files (any filter)
     only with it. Only the chunk headers are read, whatever the file's size.
     """
-    with open(path, "rb") as fh:
+    with open(long_path(path), "rb") as fh:
         if fh.read(8) != b"\x89PNG\r\n\x1a\n":
             return None
         rows_per = icc = ppi = None
@@ -2298,6 +2335,7 @@ def save_vips(fmt, image, path, quality=90, lossless=False):
     """
     q = int(min(100, max(1, quality)))
     key = fmt.key
+    path = long_path(path)
     # A lossless AVIF goes out without a profile: see avif_settings.
     image = _only_profile(image, profile=not (key == "avif" and lossless))
     if key == "jpeg":
@@ -2334,6 +2372,7 @@ def save_array(fmt, arr, path, icc=None, ppi=96.0, quality=90, lossless=False, t
     q = int(min(100, max(1, quality)))
     h, w = arr.shape[:2]
     key = fmt.key
+    path = long_path(path)
     if key == "png":
         write_png(path, arr, icc=icc, ppi=ppi, threads=threads, level=PNG_LEVEL, cancel=cancel,
                   on_progress=on_progress)

@@ -30,8 +30,10 @@ import re
 import threading
 import time
 import traceback
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")    # before numpy: see formats.py
 import numpy as np
 import pyvips
 import tifffile
@@ -66,7 +68,11 @@ PREVIEW_MAX = 3000          # longest side of the cached preview, px
 SVG_MAX_SIDE = 32_767       # the drawing library's own limit; its memory grows with the canvas
 SVG_SHARP_SIDE = 4000       # a smaller drawing is drawn enlarged until its long side is about this
 PPI_MAX = 25_400_000        # a pixel per nanometre: the most libvips records, and inside PNG's and BMP's range
-IN_RAM_LIMIT = 8 * 1024**3  # largest intermediate image kept in memory during an export
+# Largest picture an export builds in memory, in bytes. None: as big as the free
+# memory allows (RAM_SHARE of it, the encoder's own needs counted), which is what
+# decides on every machine anyway; a fixed figure only turned down formats that
+# have to be built whole (JPEG XL, BMP ...) on PCs with memory to spare.
+IN_RAM_LIMIT = None
 NATIVE_SHARE = 30           # percent of an export's progress given to dfv_core.dll's resampling; the encoder has the rest
 PNG_DECODE_WORK = 128 << 20  # the most dfv_core.dll's PNG decoder holds while it works (pieces of the stream unpacked ahead)
 
@@ -95,6 +101,11 @@ def available_ram():
         return int(status.ullAvailPhys)
     except Exception:
         return 8 * 1024**3
+
+
+def _size(count):
+    """A number of bytes in words: "1.4 GB", "350 MB"."""
+    return f"{count / 1024**3:.1f} GB" if count >= 1024**3 else f"{max(1, round(count / 1024**2)):,} MB"
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +220,7 @@ def _svg_geometry(path):
     long side of about SVG_SHARP_SIDE px (never more than SVG_MAX_SIDE)."""
     # libvips takes a drawing's "px" for points (72 to the inch) and scales by
     # dpi / 72, so the browser's size is 96 dpi at three quarters. No rendering yet.
+    path = long_path(path)
     nominal = pyvips.Image.svgload(path, dpi=96, scale=0.75, unlimited=True)
     long_side = max(nominal.width, nominal.height, 1)
     scale = max(1, min(-(-SVG_SHARP_SIDE // long_side), SVG_MAX_SIDE // long_side))
@@ -225,6 +237,7 @@ def _vips_open(path, strict=True, **options):
     opened by name: libvips looks for "<svg" only in a file's first kilobyte,
     and many have a longer preamble (a licence, a DOCTYPE with entities)."""
     options["fail_on"] = "error" if strict else "none"
+    path = long_path(path)
     with open(path, "rb") as fh:
         head = fh.read(formats.HEAD_BYTES)
     if head[:4] in _TIFF_MAGIC:
@@ -253,6 +266,60 @@ def _to_srgb8(img):
     elif img.bands < 3:
         img = img.extract_band(0).bandjoin([img.extract_band(0)] * 2)
     return img
+
+
+_VIPS_BYTES = {"uchar": 1, "char": 1, "ushort": 2, "short": 2, "uint": 4, "int": 4, "float": 4,
+               "complex": 8, "double": 8, "dpcomplex": 16}
+_CONVERT_ROWS = 16      # rows libvips converts at a time in _srgb8_rows
+
+
+def _vips_decode_memory(img):
+    """Bytes libvips holds while it reads this file (an image just opened, not
+    yet read), beyond the few rows a streaming decoder keeps: some decoders
+    unpack the whole picture before handing over its first row. Per stored
+    pixel, as measured with libvips 8.18 on a 10800 x 7200 picture: WebP 8
+    (libwebp's RGBA picture and its workings), a progressive JPEG 7 at 4:4:4
+    (libjpeg's coefficients, 2 bytes a sample), an interlaced PNG 3 (the
+    picture), a GIF 7 (the frame and the canvas it is drawn on)."""
+    loader = img.get("vips-loader") if img.get_typeof("vips-loader") else ""
+    pixels = img.width * img.height
+    interlaced = img.get_typeof("interlaced") and img.get("interlaced")
+    sample = img.bands * _VIPS_BYTES.get(img.format, 1)
+    if loader.startswith("webp"):
+        return pixels * 8
+    if loader.startswith("gif"):
+        return pixels * 15 // 2
+    if loader.startswith("jpeg") and interlaced:
+        chroma = img.get("jpeg-chroma-subsample") if img.get_typeof("jpeg-chroma-subsample") else "4:4:4"
+        share = {"4:2:0": 0.5, "4:2:2": 1.0, "4:4:0": 1.0, "4:1:1": 0.5}.get(chroma, img.bands - 1)
+        return int(pixels * (2 * (1 + share) + 1))
+    if (loader.startswith("png") and interlaced) or loader.startswith("heif"):
+        return pixels * (sample + 1)
+    return 0
+
+
+def _srgb8_rows(raw, rows, width, kind):
+    """A band of rows fetched from libvips as an (rows, width, 3) uint8 array.
+
+    kind None: the rows are 8-bit sRGB already. Otherwise (width, bands,
+    format, interpretation, profile) of the image they came from: they are
+    brought to 8-bit sRGB by _to_srgb8, exactly as the whole image would be
+    (every step of it works pixel by pixel), on the calling thread."""
+    if kind is None:
+        return np.frombuffer(raw, np.uint8).reshape(rows, width, 3)
+    width, bands, fmt, interpretation, icc = kind
+    band = pyvips.Image.new_from_memory(raw, width, rows, bands, fmt).copy(interpretation=interpretation)
+    if icc:
+        band.set_type(pyvips.GValue.blob_type, "icc-profile-data", icc)
+    # A region evaluates on this thread, without starting libvips' own pool for a
+    # few rows; and a few rows at a time, as libvips' colour steps work in floats
+    # (a profile's conversion holds three or four float copies of what it is given).
+    region = pyvips.Region.new(_to_srgb8(band))
+    out = np.empty((rows, width, 3), np.uint8)
+    for y in range(0, rows, _CONVERT_ROWS):
+        n = min(_CONVERT_ROWS, rows - y)
+        out[y:y + n] = np.frombuffer(region.fetch(0, y, width, n), np.uint8).reshape(n, width, 3)
+    return out
 
 
 def _forget_frames(exc):
@@ -331,12 +398,12 @@ def _tiff_pixels(dtype, depth, samples, colours, alpha, premultiplied, stretch):
 def _vips_shows(path):
     """Whether libvips, streaming a file from disk, gives the picture the loader
     shows. Not so for some TIFFs (see ImageStore._tiff_facts)."""
-    with open(path, "rb") as fh:
+    probe = ImageStore(path)
+    with open(probe.file, "rb") as fh:
         if fh.read(4) not in _TIFF_MAGIC:
             return True
-    probe = ImageStore(path)
     try:
-        with tifffile.TiffFile(path) as tif:
+        with tifffile.TiffFile(probe.file) as tif:
             probe._tiff_facts(tif)
     except formats.Damaged:
         raise
@@ -346,6 +413,7 @@ def _vips_shows(path):
 
 
 _upright = formats.upright      # pixels stored sideways or mirrored, turned the right way up
+long_path = formats.long_path   # the name a library opens a file by (works past 260 characters)
 
 
 class _VipsWarnings(logging.Handler):
@@ -409,7 +477,8 @@ class ImageStore:
     """
 
     def __init__(self, path):
-        self.path = os.path.abspath(path)
+        self.path = formats.short_path(os.path.abspath(path))   # as the user knows it: shown, compared
+        self.file = long_path(self.path)    # what every library is given to open it by
         self.width = self.height = 0
         self.icc = None
         self.profile = None
@@ -441,13 +510,13 @@ class ImageStore:
         """The file's first bytes. A file that is missing, locked or empty is
         refused here, in plain words, before any reader has its own say."""
         try:
-            with open(self.path, "rb") as fh:
+            with open(self.file, "rb") as fh:
                 head = fh.read(formats.HEAD_BYTES)
         except FileNotFoundError:
             raise FileNotFoundError("This file is no longer there. It may have been moved, renamed or "
                                     "deleted, or its drive unplugged.") from None
         except PermissionError:
-            if os.path.isdir(self.path):
+            if os.path.isdir(self.file):
                 raise ValueError("This is a folder, not a picture.") from None
             raise PermissionError("This file can't be read just now: another program has it open and "
                                   "isn't sharing it, or you don't have permission to read it. Close it "
@@ -473,10 +542,10 @@ class ImageStore:
         ram = ram if ram is not None else available_ram()
         self._first_look()
         # What the file is, by its contents: the name decides only what they can't.
-        kind = formats.identify(self.path)
+        kind = formats.identify(self.file)
         is_tiff = kind == "tiff"
         if kind in ("png", "apng"):
-            claim = formats.png_size_impossible(self.path)
+            claim = formats.png_size_impossible(self.file)
             if claim:
                 raise formats.Damaged(f"The file says the picture is {claim[0]:,} x {claim[1]:,} px, but "
                                       "the file is far too small to hold that many pixels. It is damaged "
@@ -559,6 +628,23 @@ class ImageStore:
                     plan = self._to_vips(plan, ram)
                 else:
                     workers = max(1, min(workers, fit))
+            hold = ram      # the memory the levels are sized against
+            if plan["kind"] == "vips" and plan.get("scratch"):
+                # This libvips decoder unpacks the whole picture before it hands over
+                # a row: that copy and the levels together get the share of memory
+                # any whole-file decoder gets (formats._check_room). When they
+                # don't fit, the levels are held smaller, as for any picture too
+                # big to hold; when even the smallest leaves too little, no luck.
+                share = ram * RAM_SHARE
+                if self.nbytes + plan["scratch"] > share:
+                    hold = ram - plan["scratch"] / RAM_SHARE
+                    self._allocate(hold)
+                    if self.nbytes + plan["scratch"] > share:
+                        raise formats.TooBig(
+                            f"This picture is {self.width:,} x {self.height:,} px, and its kind of file has "
+                            f"to be unpacked whole to be read, which takes about {_size(plan['scratch'])} of "
+                            f"memory, but only {_size(max(0, share - self.nbytes))} can be spared. Close "
+                            "other programs to free memory, or convert the picture to TIFF or PNG and open that.")
         except BaseException:
             if plan.get("tif") is not None:
                 plan["tif"].close()
@@ -568,7 +654,8 @@ class ImageStore:
             if plan["turn"] >= 5:
                 self.width, self.height = self.height, self.width
             plan["turn"] = 1
-            self._allocate(ram)
+            self._allocate(hold)
+        self._work_room = (ram - self.nbytes) * WORK_SHARE     # what the loader's helpers may hold at once
         self.profile = profile_name(self.icc)
         threading.Thread(target=self._load, args=(plan, workers), daemon=True).start()
         return self
@@ -590,7 +677,7 @@ class ImageStore:
             self.ppi = sane_ppi(xres[0] / xres[1] * {2: 1.0, 3: 2.54}[int(unit)])
         except Exception:
             self.ppi = None
-        end, size = _tiff_data_end(page), os.path.getsize(self.path)
+        end, size = _tiff_data_end(page), os.path.getsize(self.file)
         if end > size:
             raise formats.incomplete("TIFF", size, end)
         kind = tifffile.PHOTOMETRIC
@@ -621,7 +708,7 @@ class ImageStore:
         """A parallel plan for a grey or RGB TIFF, or None when the picture has to
         come from libvips or from tifffile whole (see _plan_whole_tiff)."""
         try:
-            tif = tifffile.TiffFile(self.path)
+            tif = tifffile.TiffFile(self.file)
         except Exception:
             return None
         plan = None
@@ -661,12 +748,12 @@ class ImageStore:
             # whatever the height of its strips.
             mapping = (dtype.newbyteorder(tif.byteorder), page.dataoffsets[0], (height, width, samples))
             need = mapping[1] + height * width * samples * dtype.itemsize
-            if need > os.path.getsize(self.path):
-                raise formats.incomplete("TIFF", os.path.getsize(self.path), need)
+            if need > os.path.getsize(self.file):
+                raise formats.incomplete("TIFF", os.path.getsize(self.file), need)
 
             def sample():
                 step = max(1, int(math.sqrt(height * width * colours / 2_000_000)))
-                return np.array(np.memmap(self.path, mapping[0], "r", mapping[1], mapping[2])[::step, ::step, :colours])
+                return np.array(np.memmap(self.file, mapping[0], "r", mapping[1], mapping[2])[::step, ::step, :colours])
 
             self.band_h = BAND
             self.how = "uncompressed TIFF" if self.bits == 8 else f"{depth}uncompressed TIFF"
@@ -695,7 +782,7 @@ class ImageStore:
 
         def decoded(i):
             """Strip or tile i, cut to the part inside the picture: (rows, columns, samples)."""
-            with open(self.path, "rb") as fh:
+            with open(self.file, "rb") as fh:
                 start = page.dataoffsets[i]
                 # read(n) reserves n bytes up front, and the tag can claim far
                 # more than the file holds.
@@ -733,7 +820,7 @@ class ImageStore:
         whatever its layout (planes stored apart in tiles, pictures stored
         sideways, every compression imagecodecs knows), and the finished
         pixels come back with the plan. Needs room for the decoded page."""
-        with tifffile.TiffFile(self.path) as tif:
+        with tifffile.TiffFile(self.file) as tif:
             page, colours, alpha, premultiplied, turn = self._tiff_facts(tif)
             kind, samples, dtype = tifffile.PHOTOMETRIC, page.samplesperpixel, page.dtype
             if dtype is None or samples < colours or page.photometric not in (
@@ -793,7 +880,7 @@ class ImageStore:
         """A PNG written by this app can be read back on every core. (One written
         with dfv_core.dll needs the DLL for that: without it read_png_slabs says
         None, and libvips reads the file like any other PNG.)"""
-        info = formats.read_png_slabs(self.path)
+        info = formats.read_png_slabs(self.file)
         if info is None or info["rows_per"] % BAND or info["rows_per"] > 4096:
             return None
         self.width, self.height = info["width"], info["height"]
@@ -821,7 +908,7 @@ class ImageStore:
         import jpeg_parallel        # (here, not at the top: only JPEGs need it)
         if not jpeg_parallel.can_check():
             return None
-        jpeg = jpeg_parallel.read_plan(self.path)
+        jpeg = jpeg_parallel.read_plan(self.file)
         if jpeg is None:
             return None             # no restart markers, progressive, CMYK ...: libvips' file
         plan = self._plan_vips()
@@ -857,12 +944,12 @@ class ImageStore:
         writes rows top to bottom only, so libvips reads those. Not for an
         animated one: libvips' reading of those is kept as it was. Nor, see
         open(), when the whole picture can't be held in memory."""
-        if kind != "png" or not (native.available and native.extras) or formats.png_is_animated(self.path):
+        if kind != "png" or not (native.available and native.extras) or formats.png_is_animated(self.file):
             return None
         plan = self._plan_vips()
         if plan is None or plan["turn"] != 1:
             return plan
-        probe = native.png_probe(self.path)
+        probe = native.png_probe(self.file)
         if probe is None or (probe["width"], probe["height"]) != (self.width, self.height):
             return plan
         vips_how, self.how = self.how, "PNG via dfv_core"
@@ -870,11 +957,11 @@ class ImageStore:
                 "scratch": PNG_DECODE_WORK}
 
     def _plan_fits(self, workers, ram):
-        with open(self.path, "rb") as fh:
+        with open(self.file, "rb") as fh:
             if fh.read(6) != b"SIMPLE":
                 return None
         try:
-            info = formats.fits_open(self.path, budget=ram * RAM_SHARE, threads=workers)
+            info = formats.fits_open(self.file, budget=ram * RAM_SHARE, threads=workers)
         except Exception as exc:
             # It is a FITS file, so this is the last word on it. The other
             # readers would only show a table's bytes as a tiny picture, or
@@ -892,7 +979,7 @@ class ImageStore:
 
     def _plan_array(self, workers, ram, kind=None):
         """Formats that are decoded in one go: the pixels come back with the plan."""
-        pixels, info = formats.decode(self.path, threads=workers, budget=ram * RAM_SHARE, kind=kind)
+        pixels, info = formats.decode(self.file, threads=workers, budget=ram * RAM_SHARE, kind=kind)
         self.height, self.width = pixels.shape[:2]
         self.icc, self.bits, self.grey = info["icc"], info["bits"], info.get("grey", False)
         self.warning = info.get("warning")
@@ -904,12 +991,12 @@ class ImageStore:
         """strict=False: read a damaged file as far as it goes (see _load_vips)."""
         if not self._vips_ok:
             return None     # a TIFF libvips can't decode, or would show with the wrong tones
-        claim = formats.png_size_impossible(self.path)
+        claim = formats.png_size_impossible(self.file)
         if claim:
             raise formats.Damaged(f"The file says the picture is {claim[0]:,} x {claim[1]:,} px, but "
                                   "the file is far too small to hold that many pixels. It is damaged "
                                   "or only partly downloaded: get a fresh copy of it.")
-        img = _vips_open(self.path, strict)
+        img = _vips_open(self.file, strict)
         loader = img.get("vips-loader") if img.get_typeof("vips-loader") else "libvips"
         if img.get_typeof("heif-compression") and img.get("heif-compression") != "av1":
             # This libvips opens the container of a HEIC photo but has no decoder
@@ -917,7 +1004,7 @@ class ImageStore:
             return None
         drawn = ""
         if loader.startswith("svgload"):
-            width, height, scale = _svg_geometry(self.path)
+            width, height, scale = _svg_geometry(self.file)
             if max(width, height) > SVG_MAX_SIDE:
                 # A drawing has no pixel size of its own, and a few bytes can ask
                 # for a canvas of any size. (final: no other reader draws SVG.)
@@ -943,7 +1030,7 @@ class ImageStore:
         self.band_h = BAND
         self.streamable = True
         self.how = loader.replace("load", "").upper() + " via libvips" + drawn
-        return {"kind": "vips", "turn": turn, "strict": strict}
+        return {"kind": "vips", "turn": turn, "strict": strict, "scratch": _vips_decode_memory(img)}
 
     def _to_vips(self, plan, ram):
         """Swap a parallel plan for libvips' reader, which needs room for only a few rows."""
@@ -1008,6 +1095,7 @@ class ImageStore:
         started = time.perf_counter()
         mm = view = None
         tasks = []
+        self._workers = workers
         try:
             bands = range(len(self.band_done))
             with ThreadPoolExecutor(workers) as pool:
@@ -1022,14 +1110,14 @@ class ImageStore:
                 elif plan["kind"] == "png_any":
                     self._load_any_png(pool, tasks, workers, plan)
                 elif plan["kind"] == "jpeg":
-                    with open(self.path, "rb") as fh:
+                    with open(self.file, "rb") as fh:
                         mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
                     view = memoryview(mm)
                     self._load_jpeg(pool, tasks, workers, plan, view)
                 else:
                     if plan["kind"] == "raw":
                         kind, offset, shape = plan["mapping"]
-                        raw = np.memmap(self.path, kind, "r", offset, shape)
+                        raw = np.memmap(self.file, kind, "r", offset, shape)
                         convert = plan["convert"]
                         if convert is None:     # 8-bit RGB: the file's bytes are the picture
                             fill = lambda target, y0, y1: np.copyto(target, raw[y0:y1])
@@ -1041,7 +1129,7 @@ class ImageStore:
                     elif plan["kind"] == "fits":
                         fill = self._fits_filler(plan["info"])
                     else:
-                        with open(self.path, "rb") as fh:
+                        with open(self.file, "rb") as fh:
                             mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
                         view = memoryview(mm)
                         fill = (self._png_filler(plan, view) if plan["kind"] == "png"
@@ -1223,18 +1311,47 @@ class ImageStore:
         in it at all is still an error.
         """
         with _VipsWarnings() as heard:
-            img = _to_srgb8(_vips_open(self.path, strict, access="sequential"))
-            region = pyvips.Region.new(img)
+            source = _vips_open(self.file, strict, access="sequential")
+            img = _to_srgb8(source)
+            # Only the decoding has to be done here, top to bottom on one thread.
+            # Bringing the rows to 8-bit sRGB (a colour profile, 16 bits, transparency
+            # laid on the page) is pixel by pixel, so each band of rows is converted
+            # on the pool, as is turning a sideways photo upright.
+            kind = None
+            if img is not source:
+                icc = source.get("icc-profile-data") if source.get_typeof("icc-profile-data") else None
+                kind = (source.width, source.bands, source.format, source.interpretation, icc)
+            region = pyvips.Region.new(source if kind else img)
+            width, height = img.width, img.height       # as stored
+            # Bands handed over hold their own memory until they are done with:
+            # only as many are let wait as there is room for.
+            per_band = BAND * width * (3 + (source.bands * _VIPS_BYTES.get(source.format, 8) if kind else 0))
+            room = getattr(self, "_work_room", None)
+            room = (available_ram() - self.nbytes) * WORK_SHARE if room is None else room
+            waiting = deque()
+            most = max(1, min(2 * getattr(self, "_workers", worker_count()), int(room // (2 * per_band))))
+
+            def hand_over(work, *args):
+                while len(waiting) >= most:
+                    waiting.popleft().result()
+                waiting.append(pool.submit(work, *args))
+                futures.append(waiting[-1])
+
             if turn != 1:
                 # Stored sideways or mirrored: each band of rows as stored goes
                 # where turning the picture upright puts it, then the pyramid is built.
                 stored = _upright(self.levels[0], {6: 8, 8: 6}.get(turn, turn))
-                for y0 in range(0, img.height, BAND):
+
+                def place(raw, y0, rows):
+                    if not self.cancelled:
+                        stored[y0:y0 + rows] = _srgb8_rows(raw, rows, width, kind)
+
+                for y0 in range(0, height, BAND):
                     if self.cancelled:
                         return
-                    rows = min(BAND, img.height - y0)
-                    band = np.frombuffer(region.fetch(0, y0, img.width, rows), np.uint8)
-                    stored[y0:y0 + rows] = band.reshape(rows, img.width, 3)
+                    rows = min(BAND, height - y0)
+                    hand_over(place, region.fetch(0, y0, width, rows), y0, rows)
+                self._wait(futures)
                 futures += [pool.submit(self._band, b, lambda target, y0, y1: None)
                             for b in range(len(self.band_done))]
             else:
@@ -1243,12 +1360,16 @@ class ImageStore:
                         break
                     y0 = b * self.band_h
                     y1 = min(self.height, y0 + self.band_h)
-                    rows = np.frombuffer(region.fetch(0, y0, self.width, y1 - y0), np.uint8)
-                    rows = rows.reshape(y1 - y0, self.width, 3)
+                    raw = region.fetch(0, y0, self.width, y1 - y0)
+                    if kind is not None:
+                        hand_over(self._vips_rows, b, raw, kind)
+                        continue
+                    rows = np.frombuffer(raw, np.uint8).reshape(y1 - y0, self.width, 3)
                     if self.top == 0:
                         self.levels[0][y0:y1] = rows
-                        rows = self.levels[0][y0:y1]
-                    futures.append(pool.submit(self._pyramid, b, rows))
+                        futures.append(pool.submit(self._pyramid, b, self.levels[0][y0:y1]))
+                    else:
+                        hand_over(self._pyramid, b, rows)
         self._wait(futures)
         if self.cancelled:
             return
@@ -1261,6 +1382,19 @@ class ImageStore:
         elif heard.said and not self.warning:
             said = _vips_words(next((line for line in heard.said if "warnings" not in line), heard.said[0]))
             self.warning = DAMAGED_READ.format(said=said) if said else DAMAGED_PART
+
+    def _vips_rows(self, b, raw, kind):
+        """Band b as libvips decoded it (raw, in the file's own numbers) brought
+        to 8-bit sRGB, put in place and its pyramid built (on a pool thread)."""
+        if self.cancelled:
+            return
+        y0 = b * self.band_h
+        y1 = min(self.height, y0 + self.band_h)
+        rows = _srgb8_rows(raw, y1 - y0, self.width, kind)
+        if self.top == 0:
+            self.levels[0][y0:y1] = rows
+            rows = self.levels[0][y0:y1]
+        self._pyramid(b, rows)
 
     @staticmethod
     def _damaged(why):
@@ -1290,7 +1424,7 @@ class ImageStore:
         tasks.clear()
         if self.cancelled:
             return
-        with open(self.path, "rb") as fh:
+        with open(self.file, "rb") as fh:
             is_tiff = fh.read(4) in _TIFF_MAGIC
         pixels = None
         if self.top == 0:
@@ -1359,7 +1493,7 @@ class ImageStore:
             sent[0] = max(sent[0], last)
 
         try:
-            done = native.png_decode(self.path, full, page=formats.PAGE, band_rows=band_h, on_band=on_band,
+            done = native.png_decode(self.file, full, page=formats.PAGE, band_rows=band_h, on_band=on_band,
                                      cancel=_Cancelled(self))
         except Cancelled:
             if self.cancelled:
@@ -1477,15 +1611,15 @@ class ImageStore:
 # ---------------------------------------------------------------------------
 
 def preview_cache_path(path):
-    st = os.stat(path)
-    key = f"{os.path.abspath(path)}|{st.st_size}|{st.st_mtime_ns}|{PREVIEW_MAX}"
+    st = os.stat(long_path(path))
+    key = f"{formats.short_path(os.path.abspath(path))}|{st.st_size}|{st.st_mtime_ns}|{PREVIEW_MAX}"
     return os.path.join(CACHE_DIR, hashlib.sha1(key.encode("utf-8")).hexdigest() + ".jpg")
 
 
 def save_preview(store):
     """Write the small cached preview for a loaded image, if it has none yet."""
     try:
-        cache = preview_cache_path(store.path)
+        cache = long_path(preview_cache_path(store.path))
         if os.path.exists(cache) or store.error or store.cancelled:
             return
         k = store.top
@@ -1702,6 +1836,7 @@ def _evaluate(work, cancel, part=None):
 
 def _remove(path):
     """Delete a half-written file, retrying briefly while it is still open."""
+    path = long_path(path)
     for _ in range(20):
         gc.collect()
         try:
@@ -1785,7 +1920,7 @@ def _memory_error(fmt, width, height, lossless, need):
         return f"{count / 1024**3:.1f} GB" if count >= 1024**3 else f"{max(1, round(count / 1024**2)):,} MB"
 
     spare = available_ram() * RAM_SHARE
-    if need > spare:
+    if need > spare or IN_RAM_LIMIT is None:
         short = f"but only {size(max(spare, 0))} can be spared right now"
     else:   # the pixels alone are over IN_RAM_LIMIT
         short = f"more than this viewer builds in memory for one file ({size(IN_RAM_LIMIT)} of pixels)"
@@ -1808,8 +1943,13 @@ def check_memory(fmt, width, height, lossless=False, built=False):
         return      # libvips writes these piece by piece when memory is short
     held = raw if built and formats.saver(fmt) == "array" else 0
     need = fmt.working_memory(raw, lossless) + held
-    if held > IN_RAM_LIMIT or need > available_ram() * RAM_SHARE:
+    if _over_limit(held) or need > available_ram() * RAM_SHARE:
         raise _memory_error(fmt, width, height, lossless, need)
+
+
+def _over_limit(count):
+    """Whether `count` bytes of pixels are more than IN_RAM_LIMIT, when that is set."""
+    return IN_RAM_LIMIT is not None and count > IN_RAM_LIMIT
 
 
 def _check_target(out_path, reading=None):
@@ -1817,13 +1957,14 @@ def _check_target(out_path, reading=None):
     not be put where it was asked for. reading: the file the pixels are being
     streamed from, if any."""
     name = os.path.basename(out_path)
-    folder = os.path.dirname(os.path.abspath(out_path))
+    folder = formats.short_path(os.path.dirname(os.path.abspath(out_path)))     # (as shown)
+    out_path = long_path(out_path)      # (as Windows is asked)
     if os.path.isdir(out_path):
         raise ValueError(f"{name} is a folder, not a file. Save under another name.")
-    if not os.path.isdir(folder):
+    if not os.path.isdir(os.path.dirname(out_path)):
         raise ValueError(f"The folder {folder} doesn't exist. Pick another place to save.")
     if os.path.exists(out_path):
-        if reading and os.path.samefile(out_path, reading):
+        if reading and os.path.samefile(out_path, long_path(reading)):
             raise ValueError(f"{name} is the picture being saved: it is too big for memory, so it is read "
                              "from that file while the new one is written. Save under another name.")
         if not os.access(out_path, os.W_OK):
@@ -1853,6 +1994,8 @@ def _replace(part, out_path):
     """Put the finished file in place of the old one. If Windows won't have
     it, the finished file is deleted (it would be left behind for good, at
     full size) and the reason given."""
+    name = os.path.basename(out_path)
+    part, out_path = long_path(part), long_path(out_path)
     for attempt in range(5):
         try:
             os.replace(part, out_path)
@@ -1862,7 +2005,6 @@ def _replace(part, out_path):
         except OSError:
             break
     _remove(part)
-    name = os.path.basename(out_path)
     if os.path.exists(out_path) and not os.access(out_path, os.W_OK):
         raise ValueError(f"{name} is marked read-only, so it can't be replaced. Save under another "
                          "name, or clear Read-only in the file's Properties first.")
@@ -1942,6 +2084,7 @@ def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=
     if not in_ram:
         # (A damaged file that was shown as far as it goes is saved as far as it goes.)
         img = _vips_open(path, store is None or not store.warning, access="sequential")
+        unpacked = _vips_decode_memory(img)     # (what libvips holds to read it, as when it was loaded)
         grey = img.bands - (1 if img.hasalpha() else 0) == 1
         # The same road to 8-bit sRGB as the loader takes, so the file matches the screen.
         # (A picture this big is shown as it is stored; formats.save_vips sees to it
@@ -1966,9 +2109,10 @@ def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=
         ppi_tag = sane_ppi(own) or 96.0
     convert, embed, colour_note = colour_plan(icc, colour, spec, grey, lossless)
     threads = worker_count()
-    part = out_path + ".part"
+    out_file = long_path(out_path)      # what the encoders and Windows are given; out_path is what the user sees
+    part = out_file + ".part"
     raw = out_w * out_h * 3
-    working = spec.working_memory(raw, lossless)
+    working = spec.working_memory(raw, lossless) + (0 if in_ram else unpacked)
 
     def room(held=0):
         """True when the encoder's working memory, and `held` bytes of pixels made for it, are free."""
@@ -1984,7 +2128,7 @@ def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=
             raise Cancelled()
         _replace(part, out_path)
         return {"path": out_path, "width": out_w, "height": out_h, "ppi": ppi_tag,
-                "bytes": os.path.getsize(out_path), "seconds": time.time() - started,
+                "bytes": os.path.getsize(out_file), "seconds": time.time() - started,
                 "resampled": resampler is not None, "resampler": resampler, "colour": colour_note,
                 "from_ram": in_ram, "format": spec.label}
 
@@ -2017,7 +2161,16 @@ def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=
     # format is handed all its pixels at once (`raw` bytes), then needs its own
     # working memory on top; a "vips" format only the latter.
     stream = saver == "vips"
-    if not stream and (raw > IN_RAM_LIMIT or not room(raw)):
+    held = 0 if stream or spec.key in formats.STREAMED else raw    # (what can't be written piece by piece)
+    left = available_ram() * RAM_SHARE - (working - (0 if in_ram else unpacked)) - held
+    if not in_ram and unpacked and 0 <= left < unpacked:
+        # Short of room only because of how the source file has to be read: another
+        # format to save as wouldn't help.
+        raise ValueError(
+            f"This picture's file has to be unpacked whole to be read, which takes about "
+            f"{_size(unpacked)} of memory beside the saving, but only {_size(left)} can be "
+            "spared right now. Close other programs to free memory and try again.")
+    if not stream and (_over_limit(raw) or not room(raw)):
         if spec.key not in formats.STREAMED:
             raise _memory_error(spec, out_w, out_h, lossless, working + raw)
         stream = True
@@ -2043,7 +2196,7 @@ def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=
         # encoder includes a second copy of the pixels.
         copy = 0 if level else _turn_copy_bytes(store.width, store.height, box, angle, out_w)
         again = raw if convert and saver == "array" else 0
-        if max(raw, copy) <= IN_RAM_LIMIT and room(raw + max(copy - working, again)):
+        if not _over_limit(max(raw, copy)) and room(raw + max(copy - working, again)):
             step = _phase(on_progress, 0, NATIVE_SHARE)
             try:
                 if level:
@@ -2075,8 +2228,13 @@ def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=
                 img = _resized(img, out_w, out_h, linear)
             save_progress = on_progress
         else:
-            temp = f"{out_path}.{os.getpid()}-{time.time_ns()}.rotating.v"
-            img, temp = _turned_crop(img, box, angle, out_w, out_h, linear, temp, in_ram,
+            temp = f"{out_file}.{os.getpid()}-{time.time_ns()}.rotating.v"
+            # The area being turned is held in memory while the result is made from
+            # it: beside the encoder's needs and, unless streamed, the result itself.
+            area_room = available_ram() * RAM_SHARE - working - (0 if stream else raw)
+            if IN_RAM_LIMIT is not None:
+                area_room = min(area_room, IN_RAM_LIMIT)
+            img, temp = _turned_crop(img, box, angle, out_w, out_h, linear, temp, area_room,
                                      _phase(on_progress, 0, 70), cancel)
             save_progress = _phase(on_progress, 70, 30)
 
@@ -2268,14 +2426,15 @@ def _native_turned(full, box, angle, out_w, out_h, linear, threads, on_progress,
                          on_progress=on_progress, black_outside=False)
 
 
-def _turned_crop(img, box, angle, out_w, out_h, linear, temp, in_ram, on_progress, cancel):
+def _turned_crop(img, box, angle, out_w, out_h, linear, temp, room, on_progress, cancel):
     """Straightened, resampled copy of a turned box. Returns (image, temp file or None).
 
     Made smaller: the upright area around the box is first resized to the
     output scale (Lanczos, the same as a level crop), and the turn is then done
     on that much smaller image with bicubic interpolation. Made bigger: the
     turn and the enlarging are one bicubic step from the area's own pixels.
-    The area is held in RAM when it fits, otherwise in a temporary file.
+    The area is held in RAM when it takes no more than `room` bytes, otherwise
+    in a temporary file.
     """
     cx, cy, w, h = box
     scale = out_w / w
@@ -2291,7 +2450,7 @@ def _turned_crop(img, box, angle, out_w, out_h, linear, temp, in_ram, on_progres
     if use_linear:
         region = region.colourspace("srgb")
     _watch(region, on_progress, cancel)
-    if region.width * region.height * region.bands <= IN_RAM_LIMIT:
+    if region.width * region.height * region.bands <= room:
         mid = _evaluate(region.copy_memory, cancel)
         temp = None
     else:
