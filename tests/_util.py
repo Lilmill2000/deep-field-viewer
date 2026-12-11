@@ -327,6 +327,7 @@ PRIMARIES = {   # colourants adapted to D50, as ICC profiles store them
     "srgb": ((0.4361, 0.2225, 0.0139), (0.3851, 0.7169, 0.0971), (0.1431, 0.0606, 0.7141)),
     "adobe": ((0.6097, 0.3111, 0.0195), (0.2053, 0.6257, 0.0609), (0.1492, 0.0632, 0.7446)),
     "prophoto": ((0.7977, 0.2880, 0.0), (0.1352, 0.7119, 0.0), (0.0313, 0.0001, 0.8249)),
+    "p3": ((0.51512, 0.24120, -0.00105), (0.29198, 0.69225, 0.04189), (0.15710, 0.06657, 0.78407)),
 }
 
 
@@ -341,6 +342,37 @@ def rgb_profile(name, primaries, gamma):
 def grey_profile(name, gamma):
     return _profile(b"GRAY", [(b"desc", _desc(name)), (b"cprt", b"text\0\0\0\0test\0"),
                               (b"wtpt", _xyz(0.9642, 1.0, 0.8249)), (b"kTRC", _curve(gamma))])
+
+
+def table_profile(name, perceptual, colorimetric=None, grid=17):
+    """An RGB profile made of tables instead of primaries and a curve (ICC lut8,
+    into Lab), as scanner and printer-proofing profiles are. Its perceptual
+    table (A2B0) is filled with what the profile `perceptual` makes of each
+    colour; `colorimetric`, when given, fills a different table for exact
+    colour matching (A2B1), which is the one LittleCMS and a save use."""
+    import io
+    from PIL import Image, ImageCms
+
+    def table(icc):
+        steps = np.linspace(0, 255, grid).round().astype(np.uint8)
+        colours = np.ascontiguousarray(np.stack(np.meshgrid(steps, steps, steps, indexing="ij"), -1).reshape(1, -1, 3))
+        to_lab = ImageCms.buildTransform(ImageCms.ImageCmsProfile(io.BytesIO(icc)), ImageCms.createProfile("LAB"),
+                                         "RGB", "LAB", ImageCms.Intent.RELATIVE_COLORIMETRIC)
+        lab = np.asarray(ImageCms.applyTransform(Image.fromarray(colours), to_lab))
+        # Pillow's Lab bytes are L, then a and b as signed numbers; the profile wants a and b + 128.
+        lab = np.stack([lab[..., 0], (lab[..., 1].astype(np.int8).astype(np.int16) + 128).astype(np.uint8),
+                        (lab[..., 2].astype(np.int8).astype(np.int16) + 128).astype(np.uint8)], -1)
+        ramp = bytes(range(256)) * 3
+        unit = b"".join(struct.pack(">i", v * 65536) for v in (1, 0, 0, 0, 1, 0, 0, 0, 1))
+        return b"mft1\0\0\0\0" + bytes([3, 3, grid, 0]) + unit + ramp + lab.tobytes() + ramp
+
+    tags = [(b"desc", _desc(name)), (b"cprt", b"text\0\0\0\0test\0"), (b"wtpt", _xyz(0.9642, 1.0, 0.8249)),
+            (b"A2B0", table(perceptual))]
+    if colorimetric is not None:
+        tags.append((b"A2B1", table(colorimetric)))
+    blob = bytearray(_profile(b"RGB ", tags))
+    blob[20:24] = b"Lab "       # what the tables lead to
+    return bytes(blob)
 
 
 def to_srgb(icc, pixel, mode="RGB"):

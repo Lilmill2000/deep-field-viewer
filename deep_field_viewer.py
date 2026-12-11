@@ -23,6 +23,8 @@ import traceback
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import QPointF, QRectF, Qt
 
+import previews
+
 APP_NAME = "Deep Field Viewer"
 __version__ = "1.0.0"
 FROZEN = getattr(sys, "frozen", False)  # running as the packaged exe
@@ -55,7 +57,225 @@ CROP_HINT = ("Drag the box to move it, a corner to resize, the round handle to t
 
 RED, AMBER, GREEN = "#ff6b6b", "#e3b341", "#56d364"
 
-im = None  # the imaging module, imported once the window is up
+im = None  # the imaging module: set by ENGINE.get()
+
+
+class Engine:
+    """imaging.py (numpy and all) takes longer to import than the window takes
+    to build, so it is imported on a thread of its own, started first thing in
+    main(). Nothing on the way to an empty window needs it."""
+
+    def __init__(self):
+        self._ready = threading.Event()
+        self._lock = threading.Lock()
+        self._started = False
+        self._module = self._error = None
+
+    def start(self):
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+        threading.Thread(target=self._load, daemon=True).start()
+
+    def _load(self):
+        try:
+            import imaging
+            self._module = imaging
+        except BaseException as exc:
+            self._error = exc
+        self._ready.set()
+
+    def get(self):
+        """The module, waiting for its import to finish if need be."""
+        global im
+        self.start()
+        self._ready.wait()
+        if self._error is not None:
+            raise self._error
+        im = self._module
+        return im
+
+
+ENGINE = Engine()
+
+
+# ---------------------------------------------------------------------------
+# What the user is told when something goes wrong
+# ---------------------------------------------------------------------------
+
+_NO_MEMORY = {
+    "open": "There isn't enough free memory to open this picture. Close other programs or other "
+            "pictures and try again.",
+    "read": "The computer ran out of free memory while this picture was loading. Close other "
+            "programs or other pictures and open it again.",
+    "save": "There isn't enough free memory to save this. Close other programs and try again, or "
+            "save as TIFF or PNG, which need very little.",
+}
+_UNEXPECTED = {
+    "open": "This file couldn't be opened. It may be damaged, or of a kind this viewer can't read: "
+            "try opening it in the program that made it and saving it again as a TIFF or PNG.",
+    "read": "This file couldn't be read all the way through, so it can't be shown. It is probably "
+            "damaged or incomplete: get a fresh copy of it if you can.",
+    "save": "The file couldn't be written, so nothing was saved. Try again; if it happens again, "
+            "save in another format or to another folder.",
+    "start": "A part of this program couldn't be started, so it can't open or save pictures. "
+             "Install Deep Field Viewer again to repair it.",
+}
+_DISK_FULL = ("The disk is full, so the file couldn't be saved. Free some space on it, or save to "
+              "another drive.")
+
+
+def plain_words(exc, doing):
+    """What to tell the user about an exception: what went wrong and what to do.
+    `doing` is "open", "read" (the pixels, after opening), "save" or "start".
+
+    The engine words its own refusals for the user, as whole sentences in a
+    ValueError or a file error, and those are passed on as they are. Anything
+    else is a library's or Windows' own text, which is never shown by itself:
+    it follows a plain line, in brackets, for whoever is asked to help."""
+    if isinstance(exc, MemoryError):
+        return _NO_MEMORY.get(doing, _NO_MEMORY["open"])
+    text = str(exc).strip()
+    system = getattr(exc, "errno", None) is not None     # an error from Windows, in Windows' words
+    first = text.split("\n")[0].rstrip()                 # (the readers' own words may follow the engine's)
+    # The engine's sentences end with a full stop; a library's remarks
+    # ("cannot reshape array of size 5 into shape (2,3)") hardly ever do.
+    if isinstance(exc, (ValueError, OSError)) and not system and first.endswith(".") and len(first.split()) > 3:
+        return text
+    said = (exc.strerror if system else None) or " ".join(text.split()) or type(exc).__name__
+    low = said.lower()
+    if doing == "save" and (getattr(exc, "errno", None) == 28 or getattr(exc, "winerror", None) in (39, 112)
+                            or "no space left" in low or "not enough space" in low):
+        return _DISK_FULL
+    if len(said) > 300:
+        said = said[:300] + "…"
+    who = {"save": "What the writer said", "start": "What went wrong"}.get(doing, "What the reader said")
+    return f"{_UNEXPECTED[doing]}\n({who}: {said})"
+
+
+# ---------------------------------------------------------------------------
+# Colours on the screen
+# ---------------------------------------------------------------------------
+
+_SRGB_AGREE = 2         # levels Qt's colours may be from LittleCMS's for Qt to do the converting
+_TABLE_THREADS = 8      # more than this many gains nothing: memory is the limit (measured)
+_table_pool = None
+
+
+def _through_table(image, table, mask):
+    """Replace every pixel of a QImage (Format_RGB32) by table[pixel & mask], in place.
+
+    This is the slow way to convert colours (numpy: 13 to 25 ms for a 3840 x
+    2160 view on eight threads, against 3 ms for Qt's own transform), used
+    only for profiles Qt can't be trusted with. A native routine doing the
+    same look-up would be several times faster."""
+    global _table_pool
+    np = im.np
+    height, width = image.height(), image.width()
+    pixels = np.frombuffer(image.bits(), np.uint32, height * width).reshape(height, width)
+
+    def rows(y0):
+        block = pixels[y0:y0 + step]
+        np.take(table, block & mask, out=block, mode="clip")
+
+    step = max(64, -(-height // _TABLE_THREADS))
+    starts = range(0, height, step)
+    if len(starts) == 1:
+        rows(0)
+        return
+    if _table_pool is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _table_pool = ThreadPoolExecutor(_TABLE_THREADS, thread_name_prefix="colour")
+    list(_table_pool.map(rows, starts))
+
+
+class ScreenColour:
+    """Brings what is painted of a picture to sRGB when its colour profile says
+    its numbers mean something else (Adobe RGB, Display P3, a grey gamma), so
+    that the screen shows what a save writes: export converts the same
+    pictures the same way (imaging.needs_srgb is the one test for both).
+
+    The picture's own numbers stay as they are in memory. Only the screenful
+    being painted is converted, after it has been scaled to the view, by one
+    of three means chosen once for each picture:
+
+      "qt"     Qt's colour transform: 3 ms for 3840 x 2160, on all cores.
+               Trusted only after it has agreed with LittleCMS (which export
+               uses) on colours from all over the cube; it does for the usual
+               profiles, which are three primaries and a curve.
+      "greys"  a table of 256 from LittleCMS, for a grey picture with a grey
+               profile (Qt is up to 10 levels out on a linear one).
+      "table"  a table of all 16.7 million colours from LittleCMS, for
+               profiles that are themselves tables, where Qt reads a different
+               table from the one export uses. Slower: see _through_table.
+    """
+
+    def __init__(self, means, name, transform=None, table=None):
+        self.means, self.name, self.transform, self.table = means, name, transform, table
+        self.note = f"{name}, shown as sRGB"    # for the status line
+
+    @classmethod
+    def for_store(cls, store):
+        """The conversion a loaded picture needs, or None when its numbers are
+        sRGB already or its profile can't be used (export leaves those alone
+        too). Takes a moment the first time (it brings in the colour engine)
+        and a third of a second for a "table": call it off the UI thread."""
+        icc, grey = store.icc, store.grey
+        if not im.needs_srgb(icc, grey):
+            return None
+        np = im.np
+        name = store.profile or "colour profile"
+        if grey and bytes(icc[16:20]) == b"GRAY":
+            out = cls._littlecms(icc, np.arange(256, dtype=np.uint8)[None, :], "L")[0].astype(np.uint32)
+            return cls("greys", name, table=0xFF000000 | (out[:, 0] << 16) | (out[:, 1] << 8) | out[:, 2])
+        steps = np.linspace(0, 255, 17).round().astype(np.uint8)
+        probe = np.ascontiguousarray(np.stack(np.meshgrid(steps, steps, steps, indexing="ij"), -1).reshape(1, -1, 3))
+        want = cls._littlecms(icc, probe, "RGB")
+        space = QtGui.QColorSpace.fromIccProfile(QtCore.QByteArray(bytes(icc)))
+        if space.isValid() and space.colorModel() == QtGui.QColorSpace.ColorModel.Rgb:
+            transform = space.transformationToColorSpace(QtGui.QColorSpace(QtGui.QColorSpace.NamedColorSpace.SRgb))
+            image = QtGui.QImage(probe.data, probe.shape[1], 1, probe.shape[1] * 3,
+                                 QtGui.QImage.Format.Format_RGB888).convertToFormat(QtGui.QImage.Format.Format_RGB32)
+            image.applyColorTransform(transform)
+            got = np.frombuffer(image.constBits(), np.uint8, probe.shape[1] * 4).reshape(-1, 4)[:, 2::-1]
+            if np.abs(got.astype(np.int16) - want[0]).max() <= _SRGB_AGREE:
+                return cls("qt", name, transform=transform)
+        # Every colour there is, through LittleCMS once: 67 MB, a third of a second.
+        side = np.arange(256, dtype=np.uint8)
+        cube = np.empty((256, 256, 256, 3), np.uint8)
+        cube[..., 0], cube[..., 1], cube[..., 2] = side[:, None, None], side[None, :, None], side[None, None, :]
+        out = cls._littlecms(icc, cube.reshape(4096, 4096, 3), "RGB").reshape(-1, 3)
+        table = np.full(1 << 24, 0xFF000000, np.uint32)
+        table |= out[:, 0].astype(np.uint32) << 16
+        table |= out[:, 1].astype(np.uint32) << 8
+        table |= out[:, 2]
+        return cls("table", name, table=table)
+
+    @staticmethod
+    def _littlecms(icc, pixels, mode):
+        """Pixels (rows, columns, 3), or (rows, columns) of greys for mode "L",
+        from the profile to sRGB the way export does it. Returns (rows, columns, 3)."""
+        import io
+        cms = im.ImageCms
+        transform = cms.buildTransform(cms.ImageCmsProfile(io.BytesIO(bytes(icc))), cms.createProfile("sRGB"),
+                                       mode, "RGB", cms.Intent.RELATIVE_COLORIMETRIC)
+        return im.np.asarray(cms.applyTransform(im.Image.fromarray(pixels), transform))
+
+    def apply(self, image):
+        """Convert a QImage (Format_RGB32) in place."""
+        if self.means == "qt":
+            image.applyColorTransform(self.transform)
+        else:
+            _through_table(image, self.table, 0xFF if self.means == "greys" else 0xFFFFFF)
+
+    def pixel(self, r, g, b):
+        """One colour as it is shown."""
+        one = QtGui.QImage(1, 1, QtGui.QImage.Format.Format_RGB32)
+        one.setPixel(0, 0, QtGui.qRgb(r, g, b))
+        self.apply(one)
+        shown = one.pixel(0, 0)
+        return QtGui.qRed(shown), QtGui.qGreen(shown), QtGui.qBlue(shown)
 
 
 def _fmt_num(value):
@@ -90,6 +310,9 @@ class Canvas(QtWidgets.QWidget):
         super().__init__(parent)
         self.store = None
         self.preview = None      # small cached QImage, shown until the pixels arrive
+        self.waiting = None      # cached preview of an image whose file is still being opened
+        self.colour = None       # ScreenColour when the picture's numbers aren't sRGB, else None
+        self._buffer = None      # the screenful last converted (see _draw_converted)
         self.zoom = 1.0
         self.cx = self.cy = 0.0
         self.fitted = True
@@ -106,8 +329,15 @@ class Canvas(QtWidgets.QWidget):
 
     # -- view ----------------------------------------------------------------
 
-    def set_store(self, store, preview):
-        self.store, self.preview = store, preview
+    def show_waiting(self, preview):
+        """Show the cached preview of an image whose file is still being opened
+        (None to stop). It is laid out where the picture itself will go."""
+        self.waiting = preview
+        self.update()
+
+    def set_store(self, store, preview, colour=None):
+        self.store, self.preview, self.colour = store, preview, colour
+        self.waiting = self._buffer = None
         self.box = None
         self.drag = None
         self.fit_view()
@@ -186,9 +416,26 @@ class Canvas(QtWidgets.QWidget):
 
     # -- painting ------------------------------------------------------------
 
+    def _paint_waiting(self, p):
+        # The preview has the picture's shape, so fitting it to the view puts it
+        # exactly where the fitted picture will appear.
+        image = self.waiting
+        w, h = image.width(), image.height()
+        pad = 10
+        scale = min((self.width() - 2 * pad) / w, (self.height() - 2 * pad) / h)
+        if max(w, h) < previews.PREVIEW_MAX:
+            # A picture this small is its own preview, and is shown at 100% at most.
+            scale = min(scale, 1 / self.devicePixelRatioF())
+        p.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform, True)
+        p.drawImage(QRectF((self.width() - w * scale) / 2, (self.height() - h * scale) / 2,
+                           w * scale, h * scale), image)
+
     def paintEvent(self, event):
         p = QtGui.QPainter(self)
         p.fillRect(self.rect(), QtGui.QColor(16, 16, 18))
+        if self.waiting is not None:
+            self._paint_waiting(p)
+            return
         if not self.store:
             p.setPen(QtGui.QColor(120, 120, 128))
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
@@ -234,7 +481,49 @@ class Canvas(QtWidgets.QWidget):
             image = QtGui.QImage(rows.data, cols, r1 - r0, stride,
                                  QtGui.QImage.Format.Format_RGB888)
             tx, ty = self.to_widget(lx0 * f, r0 * f)
-            p.drawImage(QRectF(tx, ty, cols * f * zl, (r1 - r0) * f * zl), image)
+            target = QRectF(tx, ty, cols * f * zl, (r1 - r0) * f * zl)
+            if self.colour is None:
+                p.drawImage(target, image)
+            else:
+                self._draw_converted(p, image, target)
+
+    def _draw_converted(self, p, image, target):
+        """Draw rows of a picture whose numbers are not sRGB (see ScreenColour).
+
+        They are scaled into a buffer of screen pixels first, and the buffer is
+        converted: one screenful at the most, however many pixels of the
+        picture are behind it. (Converted after scaling, as a save does it:
+        the picture's own numbers are what gets averaged.)"""
+        dpr = self.devicePixelRatioF()
+        left, top = target.left() * dpr, target.top() * dpr
+        right, bottom = target.right() * dpr, target.bottom() * dpr
+        # The screen pixels Qt would fill drawing straight to the window (those
+        # whose edges round into the rectangle), kept to the ones in view.
+        x0, y0 = max(0, math.floor(left + 0.5)), max(0, math.floor(top + 0.5))
+        x1 = min(math.ceil(self.width() * dpr), math.floor(right + 0.5))
+        y1 = min(math.ceil(self.height() * dpr), math.floor(bottom + 0.5))
+        if x1 <= x0 or y1 <= y0:
+            return
+        smooth = QtGui.QPainter.RenderHint.SmoothPixmapTransform
+        blend = p.testRenderHint(smooth)
+        # Picture pixels to a screen pixel, to find the part of the picture those are.
+        sx, sy = image.width() / (right - left), image.height() / (bottom - top)
+        # The buffer is kept from frame to frame: a new one of a 3840 x 2160
+        # screenful costs 2 ms each time, which is a third of this whole detour.
+        buffer = self._buffer
+        if buffer is None or (buffer.width(), buffer.height()) != (x1 - x0, y1 - y0):
+            buffer = self._buffer = QtGui.QImage(x1 - x0, y1 - y0, QtGui.QImage.Format.Format_RGB32)
+        buffer.setDevicePixelRatio(1)
+        painter = QtGui.QPainter(buffer)
+        painter.setRenderHint(smooth, blend)
+        painter.drawImage(QRectF(0, 0, x1 - x0, y1 - y0), image,
+                          QRectF((x0 - left) * sx, (y0 - top) * sy, (x1 - x0) * sx, (y1 - y0) * sy))
+        painter.end()
+        self.colour.apply(buffer)
+        buffer.setDevicePixelRatio(dpr)
+        p.setRenderHint(smooth, False)      # the buffer goes to the window pixel for pixel
+        p.drawImage(QPointF(x0 / dpr, y0 / dpr), buffer)
+        p.setRenderHint(smooth, blend)
 
     def _box_point(self, fu, fv):
         return QPointF(*self.to_widget(*self.box.point(fu, fv)))
@@ -483,8 +772,29 @@ class SaveOptions(QtWidgets.QDialog):
         return self.spin.value(), self.lossless.isChecked()
 
 
+class StatusText(QtWidgets.QLabel):
+    """A line of the status bar that is cut short with "…" when there isn't
+    room for it, instead of holding the window wide open. The whole text is
+    in its tooltip."""
+
+    def setText(self, text):
+        super().setText(text)
+        self.setToolTip(text)
+        self.updateGeometry()
+
+    def minimumSizeHint(self):
+        return QtCore.QSize(40, super().minimumSizeHint().height())
+
+    def paintEvent(self, event):
+        p = QtGui.QPainter(self)
+        p.setPen(self.palette().color(self.foregroundRole()))
+        text = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, self.width())
+        p.drawText(self.rect(), int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), text)
+
+
 class Main(QtWidgets.QMainWindow):
-    opened = QtCore.Signal(int, str, object)   # from the thread that opens a file
+    arrived = QtCore.Signal()      # a background thread has put something in the inbox
+    load_ended = QtCore.Signal()   # the last pixels of the image are in
 
     def __init__(self, initial=None):
         super().__init__()
@@ -497,21 +807,26 @@ class Main(QtWidgets.QMainWindow):
         self.opened_at = 0.0
         self.seen_version = -1
         self.busy = False
+        self.saving = None        # the SaveFormat being written, while busy
         self.loaded_note = ""
         self.cancel = threading.Event()
         self.events = queue.Queue()
+        self.inbox = queue.Queue()   # (token, path, "store" | "preview", result) from background threads
+        self.pending_preview = None  # cached preview of the image being opened, once it has been read
+        self.dock = None             # the crop panel: built the first time it is wanted
+        self.up = False              # the window has been shown
         self.last_export = None
         self.settings = QtCore.QSettings("DeepFieldViewer", "Viewer")
 
         self.canvas = Canvas()
         self.setCentralWidget(self.canvas)
         self._build_toolbar()
-        self._build_panel()
         self._build_status()
         self.canvas.boxChanged.connect(self.on_box_changed)
         self.canvas.viewChanged.connect(self.update_zoom_label)
         self.canvas.hovered.connect(self.on_hover)
-        self.opened.connect(self._opened)
+        self.arrived.connect(self._take)
+        self.load_ended.connect(self.tick)
 
         geometry = self.settings.value("geometry")
         if geometry is None or not self.restoreGeometry(geometry):
@@ -523,7 +838,9 @@ class Main(QtWidgets.QMainWindow):
         self.timer.timeout.connect(self.tick)
         self.timer.start(30)
         if initial:
-            QtCore.QTimer.singleShot(0, lambda: self.open_path(initial))
+            # Now, not once the window is up: the file is opened and read on
+            # other threads while Windows creates the window.
+            self.open_path(initial)
 
     # -- layout --------------------------------------------------------------
 
@@ -563,7 +880,15 @@ class Main(QtWidgets.QMainWindow):
 
     def _build_status(self):
         bar = self.statusBar()
-        self.msg = QtWidgets.QLabel(VIEW_HINT)
+        # What is wrong with the file on screen (ImageStore.warning), first in the
+        # line and in amber: it stays there whatever else the line is saying.
+        self.warn_label = StatusText("")
+        look = self.warn_label.palette()
+        look.setColor(QtGui.QPalette.ColorRole.WindowText, QtGui.QColor(AMBER))
+        self.warn_label.setPalette(look)
+        self.warn_label.hide()
+        bar.addWidget(self.warn_label)
+        self.msg = StatusText(VIEW_HINT)
         bar.addWidget(self.msg, 1)
         self.load_bar = QtWidgets.QProgressBar()
         self.load_bar.setRange(0, 100)
@@ -574,6 +899,35 @@ class Main(QtWidgets.QMainWindow):
         self.zoom_label = QtWidgets.QLabel("")
         for widget in (self.load_bar, self.pixel_label, self.zoom_label):
             bar.addPermanentWidget(widget)
+
+    def engine(self):
+        """The image engine, or None (after saying so) if it can't be loaded."""
+        try:
+            return ENGINE.get()
+        except Exception as exc:
+            QtWidgets.QMessageBox.critical(self, APP_NAME, plain_words(exc, "start"))
+            return None
+
+    def _panel(self):
+        """Build the crop panel if it isn't there yet: it is the slowest part of
+        the window to build and it needs the engine, and neither starting nor
+        looking at an image needs it. False if it can't be built."""
+        if self.dock is None:
+            if self.engine() is None:
+                return False
+            self._build_panel()
+            self._describe_image()
+        return True
+
+    def _describe_image(self):
+        s = self.store
+        if s is None or self.dock is None:
+            return
+        depth = "" if s.bits <= 8 else f", {s.bits}-bit (shown and saved as 8-bit)"
+        colour = s.profile or "no colour profile"
+        if self.canvas.colour is not None:
+            colour += " (shown as sRGB)"
+        self.file_label.setText(f"{os.path.basename(s.path)}\n{s.width:,} × {s.height:,} px{depth}\n{colour}")
 
     def _build_panel(self):
         dock = self.dock = QtWidgets.QDockWidget("Crop and export", self)
@@ -747,7 +1101,7 @@ class Main(QtWidgets.QMainWindow):
         self.export_btn.clicked.connect(self.start_export)
         self.cancel_btn = QtWidgets.QPushButton("Cancel")
         self.cancel_btn.setEnabled(False)
-        self.cancel_btn.clicked.connect(self.cancel.set)
+        self.cancel_btn.clicked.connect(self.request_cancel)
         line = row(g, self.export_btn, self.cancel_btn)
         line.setStretch(0, 1)
         self.progress = QtWidgets.QProgressBar()
@@ -771,6 +1125,17 @@ class Main(QtWidgets.QMainWindow):
 
     def say(self, text=None):
         self.msg.setText(text or (CROP_HINT if self.canvas.box else VIEW_HINT))
+
+    def show_warning(self):
+        """Keep the status line's warning in step with the image on screen: a
+        damaged or incomplete file, a camera RAW shown by its embedded preview
+        (ImageStore.warning). In the line rather than in a dialog: the picture
+        is there to look at, but nobody should crop and print from it unawares."""
+        s = self.store
+        text = f"⚠ {os.path.basename(s.path)}: {s.warning}" if s is not None and s.warning else ""
+        if text != self.warn_label.text():
+            self.warn_label.setText(text)
+            self.warn_label.setVisible(bool(text))
 
     def crop_on(self):
         return self.crop_action.isChecked()
@@ -830,13 +1195,20 @@ class Main(QtWidgets.QMainWindow):
         text = f"{xi:,}, {yi:,}"
         if s.full is not None and s.band_done[yi // s.band_h]:
             r, g, b = (int(v) for v in s.full[yi, xi])
-            text += f"   RGB {r} {g} {b}"
+            colour = self.canvas.colour
+            if colour is None:
+                text += f"   RGB {r} {g} {b}"
+            else:
+                # The colour as it is on the screen (and in a save converted to
+                # sRGB), then the number the file itself holds.
+                shown = colour.pixel(r, g, b)
+                text += "   RGB {} {} {}   (in the file: {} {} {})".format(*shown, r, g, b)
         self.pixel_label.setText(text + "  ")
 
     # -- opening -------------------------------------------------------------
 
     def choose_image(self):
-        if self.busy:
+        if self.busy or self.engine() is None:
             return
         here = self.pending_path or (self.store.path if self.store else None)
         start = os.path.dirname(here) if here else os.path.expanduser("~\\Documents")
@@ -848,7 +1220,7 @@ class Main(QtWidgets.QMainWindow):
 
     def open_neighbour(self, step):
         here = self.pending_path or (self.store.path if self.store else None)
-        if not here or self.busy:
+        if not here or self.busy or self.engine() is None:
             return
         folder = os.path.dirname(here)
         try:
@@ -870,73 +1242,158 @@ class Main(QtWidgets.QMainWindow):
         self.open_token += 1
         token = self.open_token
         self.pending_path = path
+        self.pending_preview = None
         self.opened_at = time.perf_counter()
         old = self.store
         # The image being replaced is about to give its memory back.
-        ram = im.available_ram() + (old.nbytes if old else 0)
+        freed = old.nbytes if old else 0
         self.say(f"Opening {os.path.basename(path)}…")
         self.load_bar.setRange(0, 0)   # busy
         self.load_bar.show()
-        self.export_btn.setEnabled(False)
+        if self.dock is not None:
+            self.export_btn.setEnabled(False)
 
         def work():
             try:
-                result = im.ImageStore.open(path, ram=ram)
+                engine = ENGINE.get()
+                store = engine.ImageStore.open(path, ram=engine.available_ram() + freed)
             except BaseException as exc:
-                result = exc
-            self.opened.emit(token, path, result)
+                self._post(token, path, "store", exc)
+                return
+            # Still off the UI thread: how its colours get to the screen and what
+            # its profile is called. The first of either brings in the colour engine.
+            try:
+                colour = ScreenColour.for_store(store)
+                store.profile
+            except Exception:
+                colour = None   # a profile nothing can be done with: shown as export would save it, unconverted
+            self._post(token, path, "store", (store, colour))
+
+        def read_preview():
+            # The cached preview of an image seen before. Qt decodes it without
+            # holding the interpreter, so this runs truly alongside the rest.
+            try:
+                cache = previews.preview_cache_path(path)
+                if not os.path.exists(cache):
+                    return
+                preview = QtGui.QImage(cache)
+            except Exception:
+                return
+            if not preview.isNull():
+                self._post(token, path, "preview", preview)
 
         threading.Thread(target=work, daemon=True).start()
+        if QtWidgets.QApplication.instance() is not None:
+            threading.Thread(target=read_preview, daemon=True).start()
+
+    def _post(self, token, path, what, result):
+        self.inbox.put((token, path, what, result))
+        try:
+            self.arrived.emit()     # from a background thread: delivered on the window's own
+        except RuntimeError:
+            pass                    # the window has gone
+
+    def _take(self):
+        """Handle what the background threads have delivered. Until the window
+        is on screen a failure is kept back (see _now_up), so that its message
+        box comes up over the window rather than instead of it."""
+        held = []
+        try:
+            while True:
+                item = self.inbox.get_nowait()
+                token, path, what, result = item
+                if what == "preview":
+                    self._preview_read(token, result)
+                elif not self.up and isinstance(result, BaseException):
+                    held.append(item)
+                else:
+                    self._opened(token, path, result)
+        except queue.Empty:
+            pass
+        for item in held:
+            self.inbox.put(item)
+
+    def _now_up(self):
+        self.up = True
+        self._take()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # The window is about to be painted for the first time. Whatever the
+        # background threads finished while Windows was creating it goes into
+        # that first frame, rather than waiting its turn in the event queue.
+        self._take()
+        if not self.up:
+            QtCore.QTimer.singleShot(0, self._now_up)   # runs once show() has finished
+
+    def _preview_read(self, token, preview):
+        if token != self.open_token:
+            return
+        if self.pending_path:                   # the file is still being opened
+            self.pending_preview = preview
+            self.canvas.show_waiting(preview)
+        elif self.loading and self.canvas.preview is None:
+            self.canvas.preview = preview       # open, with pixels still to come
+            self.canvas.update()
+
+    def _watch_load(self, store):
+        store.done.wait()
+        try:
+            self.load_ended.emit()
+        except RuntimeError:
+            pass                    # the window has gone
 
     def _opened(self, token, path, result):
-        is_store = isinstance(result, im.ImageStore)
+        """An image asked for with open_path has been opened (result is the
+        ImageStore and its ScreenColour or None) or couldn't be (the exception)."""
+        opened = isinstance(result, tuple)
         if token != self.open_token:      # another image was asked for meanwhile
-            if is_store:
-                result.cancel()
+            if opened:
+                result[0].cancel()
             return
         self.pending_path = None
+        self.canvas.show_waiting(None)
         self.load_bar.setRange(0, 100)
         name = os.path.basename(path)
-        if not is_store:
+        if not opened:
             if not self.loading:
                 self.load_bar.hide()
-            self.export_btn.setEnabled(bool(self.canvas.box))
+            if self.dock is not None:
+                self.export_btn.setEnabled(bool(self.canvas.box))
             self.say(self.loaded_note if self.store and not self.canvas.box else None)
-            reason = ("there isn't enough free memory for it." if isinstance(result, MemoryError)
-                      else str(result))
-            QtWidgets.QMessageBox.critical(self, APP_NAME, f"Can't open {name}:\n{reason}")
+            if im is None:      # not the file's fault: the engine itself didn't load
+                text = plain_words(result, "start")
+            else:
+                text = f"Can't open {name}:\n{plain_words(result, 'open')}"
+            QtWidgets.QMessageBox.critical(self, APP_NAME, text)
             return
-        store, old = result, self.store
+        (store, colour), old = result, self.store
         if old:
             old.cancel()
         self.store = store
-        preview = None
-        try:
-            cache = im.preview_cache_path(path)
-            if os.path.exists(cache):
-                preview = QtGui.QImage(cache)
-                if preview.isNull():
-                    preview = None
-        except OSError:
-            pass
-        self.canvas.set_store(store, preview)
+        self.canvas.set_store(store, self.pending_preview, colour)   # (read on its own thread, if it is in yet)
+        self.pending_preview = None
         self.loading = True
         self.seen_version = -1
         self.last_export = None
-        self.view_btn.setEnabled(False)
-        self.folder_btn.setEnabled(False)
-        self.progress.setValue(0)
+        if self.dock is not None:
+            self.view_btn.setEnabled(False)
+            self.folder_btn.setEnabled(False)
+            self.progress.setValue(0)
+            self._describe_image()
         self.load_bar.setValue(0)
         self.load_bar.show()
         self.setWindowTitle(f"{name} – {APP_NAME}")
-        depth = "" if store.bits <= 8 else f", {store.bits}-bit (shown and saved as 8-bit)"
-        self.file_label.setText(f"{name}\n{store.width:,} × {store.height:,} px{depth}\n"
-                                f"{store.profile or 'no colour profile'}")
         self.say(f"Loading {name}…")
+        self.show_warning()
         self.update_zoom_label()
         if self.crop_on():
             self.new_box()
         self.update_readout()
+        self.timer.setInterval(10)     # follow the load closely; back to 30 ms when it ends
+        # Told the moment the last pixels land, rather than at the next tick.
+        threading.Thread(target=self._watch_load, args=(store,), daemon=True).start()
+        self.tick()
 
     def tick(self):
         """Runs ~30 times a second: follow a load in progress and a running export."""
@@ -945,24 +1402,34 @@ class Main(QtWidgets.QMainWindow):
             if s.version != self.seen_version:
                 self.seen_version = s.version
                 self.load_bar.setValue(int(s.progress * 100))
+                self.show_warning()     # (it can come at any time while the file is read)
                 self.canvas.update()
             if s.done.is_set():
                 self.loading = False
+                self.timer.setInterval(30)
                 if not self.busy and not self.pending_path:
                     self.load_bar.hide()
+                self.show_warning()
                 self.canvas.update()
+                name = os.path.basename(s.path)
                 if s.error:
-                    self.say("Couldn't read the image.")
-                    QtWidgets.QMessageBox.critical(self, APP_NAME,
-                                                   f"Couldn't read the image:\n{s.error}")
-                else:
+                    self.loaded_note = f"Couldn't read {name}."
+                    self.say(self.loaded_note)
+                    QtWidgets.QMessageBox.critical(
+                        self, APP_NAME, f"Couldn't read {name}:\n{plain_words(s.error, 'read')}")
+                elif not s.cancelled:
                     took = time.perf_counter() - self.opened_at
                     note = "" if s.top == 0 else (f"  ·  too big for free memory: held at "
                                                   f"1/{2 ** s.top} resolution")
+                    if self.canvas.colour is not None:
+                        note += f"  ·  {self.canvas.colour.note}"
                     self.loaded_note = (f"Loaded {s.width:,} × {s.height:,} px in {took:.1f} s "
                                         f"({s.how}){note}")
                     self.say(self.loaded_note if not self.canvas.box else None)
-                    threading.Thread(target=im.save_preview, args=(s,), daemon=True).start()
+                    # Then, with the picture on screen: its preview for next time, and
+                    # the libraries a save needs, so the first export doesn't wait for them.
+                    threading.Thread(target=lambda: (im.save_preview(s), im.warm_up()),
+                                     daemon=True).start()
         try:
             while True:
                 kind, payload = self.events.get_nowait()
@@ -976,7 +1443,7 @@ class Main(QtWidgets.QMainWindow):
     def show_progress(self, percent):
         """Progress of a save, in the crop panel and the status bar. Below zero
         means "working, can't say how far along"."""
-        for bar in (self.progress, self.load_bar):
+        for bar in (self.load_bar,) if self.dock is None else (self.progress, self.load_bar):
             if percent < 0:
                 bar.setRange(0, 0)
             else:
@@ -986,6 +1453,9 @@ class Main(QtWidgets.QMainWindow):
     # -- crop tool on / off --------------------------------------------------
 
     def toggle_crop(self):
+        if not self._panel():
+            self.crop_action.setChecked(False)
+            return
         on = self.crop_on()
         self.dock.setVisible(on)
         if on and self.store:
@@ -1015,11 +1485,25 @@ class Main(QtWidgets.QMainWindow):
         self.sync_overlay()
         self.on_box_changed()
 
+    def request_cancel(self):
+        """Esc or the Cancel button during a save."""
+        if not self.busy or self.cancel.is_set():
+            return
+        self.cancel.set()
+        spec = self.saving
+        if spec is not None and not spec.can_cancel:
+            # The truth, rather than a "cancelling" that then sits there: this
+            # encoder takes the whole picture in one call and can't be interrupted.
+            self.say(f"Cancelling…  {spec.name} can't be stopped part-way, so this waits for its "
+                     "encoder to finish; nothing will be saved.")
+        else:
+            self.say("Cancelling…")
+
     def on_escape(self):
         if self.isFullScreen():
             self.toggle_fullscreen()
         elif self.busy:
-            self.cancel.set()
+            self.request_cancel()
         elif self.crop_on():
             self.crop_action.setChecked(False)
             self.toggle_crop()
@@ -1160,6 +1644,8 @@ class Main(QtWidgets.QMainWindow):
         self.res_note.setStyleSheet(f"color: {colour};")
 
     def update_readout(self):
+        if self.dock is None:
+            return
         box = self.canvas.box
         if not (self.store and box):
             self.crop_label.setText("")
@@ -1183,9 +1669,12 @@ class Main(QtWidgets.QMainWindow):
         raw_mb = ow * oh * 3 / 1024**2
         out_line = f"Output: {ow:,} × {oh:,} px ({ow * oh / 1e6:,.1f} MP, {raw_mb:,.0f} MB raw)"
         spec = self.fmt()
+        # The format's own limits: so many pixels a side, or (QOI) so many in all.
         too_big = bool(spec.max_side) and max(ow, oh) > spec.max_side
-        limit = (f"Too big for {spec.label.split(' (')[0]} (limit {spec.max_side:,} px a side): "
-                 "use TIFF or PNG")
+        limit = f"Too big for {spec.name} (limit {spec.max_side:,} px a side): use TIFF or PNG"
+        if not too_big and spec.max_pixels and ow * oh > spec.max_pixels:
+            too_big = True
+            limit = f"Too big for {spec.name} (limit {spec.max_pixels:,} pixels in all): use TIFF or PNG"
         same = (ow, oh) == (round(w), round(h))
         kept = ("Every source pixel kept, no resampling." if level else
                 "Same pixel count as the crop (turning resamples it).")
@@ -1266,7 +1755,7 @@ class Main(QtWidgets.QMainWindow):
         try:
             im.check_size(spec, ow, oh)
         except ValueError as exc:
-            QtWidgets.QMessageBox.critical(self, APP_NAME, str(exc))
+            QtWidgets.QMessageBox.critical(self, APP_NAME, plain_words(exc, "save"))
             return
         stem = os.path.splitext(os.path.basename(self.store.path))[0]
         if mode == "print":
@@ -1287,7 +1776,7 @@ class Main(QtWidgets.QMainWindow):
 
     def save_as(self):
         """Save the whole image, every pixel, in another format."""
-        if not self.can_save_now():
+        if not self.can_save_now() or not self._panel():   # (the save settings and progress bar live in the panel)
             return
         s = self.store
         specs = list(im.formats.SAVE.values())
@@ -1307,7 +1796,7 @@ class Main(QtWidgets.QMainWindow):
         try:
             im.check_size(spec, s.width, s.height)
         except ValueError as exc:
-            QtWidgets.QMessageBox.critical(self, APP_NAME, str(exc))
+            QtWidgets.QMessageBox.critical(self, APP_NAME, plain_words(exc, "save"))
             return
         quality, lossless = self.quality[spec.key], self.lossless[spec.key]
         if spec.quality:
@@ -1328,15 +1817,22 @@ class Main(QtWidgets.QMainWindow):
         """Write a file on another thread, following it in the progress bars."""
         store = self.store
         self.busy = self.canvas.locked = True
+        self.saving = spec
         self.cancel.clear()
         self.show_progress(0)
         self.load_bar.show()
         self.export_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
-        self.say(f"Saving {os.path.basename(out)}…  (Esc cancels)")
+        if spec.can_cancel:
+            self.say(f"Saving {os.path.basename(out)}…  (Esc cancels)")
+        else:
+            # Esc is not promised where it can't be kept: see request_cancel.
+            self.say(f"Saving {os.path.basename(out)}…  ({spec.name} is encoded in one go and can't "
+                     "be stopped part-way: Esc only takes effect when that has finished)")
 
         def finish(callback):
             self.busy = self.canvas.locked = False
+            self.saving = None
             self.cancel_btn.setEnabled(False)
             self.export_btn.setEnabled(bool(self.canvas.box))
             self.show_progress(0)
@@ -1363,10 +1859,10 @@ class Main(QtWidgets.QMainWindow):
             if isinstance(exc, im.Cancelled):
                 self.say("Save cancelled.")
             else:
-                self.say("Save failed.")
-                reason = ("there isn't enough free memory." if isinstance(exc, MemoryError)
-                          else str(exc))
-                QtWidgets.QMessageBox.critical(self, APP_NAME, f"Couldn't save:\n{reason}")
+                name = os.path.basename(out)
+                self.say(f"{name} was not saved.")
+                QtWidgets.QMessageBox.critical(self, APP_NAME,
+                                               f"Couldn't save {name}:\n{plain_words(exc, 'save')}")
 
         def work():
             try:
@@ -1383,17 +1879,28 @@ class Main(QtWidgets.QMainWindow):
     def open_result(self):
         if not self.last_export:
             return
-        if not self.last_export.lower().endswith(im.formats.READ_EXTS):
-            os.startfile(self.last_export)   # e.g. a PDF: whatever Windows opens it with
-        else:
-            if FROZEN:
+        try:
+            if not self.last_export.lower().endswith(im.formats.READ_EXTS):
+                os.startfile(self.last_export)   # e.g. a PDF: whatever Windows opens it with
+            elif FROZEN:
                 subprocess.Popen([sys.executable, self.last_export])
             else:
                 subprocess.Popen([sys.executable, os.path.abspath(__file__), self.last_export])
+        except OSError as exc:
+            name = os.path.basename(self.last_export)
+            QtWidgets.QMessageBox.critical(
+                self, APP_NAME, f"Windows couldn't open {name} ({exc.strerror or exc}). The file may have "
+                                "been moved or deleted, or no program is set up to open this kind of file.")
 
     def show_result(self):
-        if self.last_export:
+        if not self.last_export:
+            return
+        try:
             subprocess.Popen(["explorer", "/select,", os.path.normpath(self.last_export)])
+        except OSError as exc:
+            QtWidgets.QMessageBox.critical(
+                self, APP_NAME, f"Windows couldn't open the folder ({exc.strerror or exc}). The file is "
+                                f"at:\n{self.last_export}")
 
     # -- window events -------------------------------------------------------
 
@@ -1405,6 +1912,14 @@ class Main(QtWidgets.QMainWindow):
         files = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
         if files:
             self.open_path(files[0])
+
+    @QtCore.Slot()
+    def after_show(self):
+        """Runs as soon as the window is up (see main)."""
+        try:
+            windows_relaunch_info(self)
+        except Exception:
+            pass  # only affects pinning to the taskbar
 
     def closeEvent(self, event):
         if not self.isFullScreen():
@@ -1622,9 +2137,10 @@ def self_test(image, out_dir):
 
 
 def main():
-    global im
     if len(sys.argv) == 4 and sys.argv[1] == "--self-test":
         sys.exit(self_test(sys.argv[2], sys.argv[3]))
+    # The engine's import starts now and runs alongside everything below.
+    ENGINE.start()
     windows_app_identity()
     app = QtWidgets.QApplication(sys.argv[:1])
     app.setApplicationName(APP_NAME)
@@ -1634,14 +2150,15 @@ def main():
     icon = os.path.join(HERE, "icon.ico")
     if os.path.exists(icon):
         app.setWindowIcon(QtGui.QIcon(icon))
-    import imaging
-    im = imaging
     window = Main(sys.argv[1] if len(sys.argv) > 1 else None)
-    try:
-        windows_relaunch_info(window)
-    except Exception:
-        pass  # only affects pinning to the taskbar
-    window.show()
+    # show() is run by Qt's event loop rather than called from here. Called
+    # from Python it would hold the interpreter for as long as Windows takes
+    # to create the first window (100 ms and more: Qt asks Direct3D what the
+    # graphics card is), and the engine's import and the first image's load,
+    # going on in the background, would stand still for all of it.
+    queued = Qt.ConnectionType.QueuedConnection
+    QtCore.QMetaObject.invokeMethod(window, "show", queued)
+    QtCore.QMetaObject.invokeMethod(window, "after_show", queued)   # taskbar details: these need the window's handle
     sys.exit(app.exec())
 
 

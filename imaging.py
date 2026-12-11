@@ -19,25 +19,126 @@ beside the libvips or numpy code that does the same job.
 import ctypes
 import gc
 import hashlib
+import importlib.util
 import io
 import logging
 import math
 import mmap
 import os
 import re
+import sys
 import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
-import pyvips
-import tifffile
-from PIL import Image, ImageCms
 
 import formats
 import native
 from formats import Cancelled
+from previews import CACHE_DIR, PREVIEW_MAX, preview_cache_path   # noqa: F401  (decided there: see previews.py)
+
+
+# Only numpy is needed to put most pictures on the screen, and the window is
+# waiting for this module while it starts. libvips (pyvips), tifffile and
+# Pillow's colour engine take about 50 ms between them to import, so each is
+# left until a file or a save asks for it.
+
+class _Later:
+    """Stands in for a library until something is first asked of it; the
+    library is imported then, and from then on the name is the module itself."""
+
+    def __init__(self, name, load):
+        self.__dict__.update(_name=name, _load=load)
+
+    def __getattr__(self, attr):
+        module = self._load()
+        globals()[self._name] = module
+        return getattr(module, attr)
+
+
+# One plain import statement each, so that PyInstaller, which finds what to
+# pack by reading the source, still sees all four.
+
+def _import_pyvips():
+    import pyvips
+    return pyvips
+
+
+def _import_tifffile():
+    import tifffile
+    return tifffile
+
+
+def _import_image():
+    from PIL import Image
+    return Image
+
+
+def _import_cms():
+    from PIL import ImageCms
+    return ImageCms
+
+
+class _VipsCacheOff:
+    """Switches libvips' operation cache off the moment pyvips is imported,
+    whoever imports it first (formats.py does too). The cache would hand back
+    an earlier load of a file with the same name (stale after the file is
+    rewritten) and keep files open, which stops Windows deleting temp files.
+    Every operation here is a one-off anyway.
+
+    It is an import hook: asked for pyvips, it hands Python the usual loader
+    wrapped in one that turns the cache off once the module has run."""
+
+    _looking = False
+
+    def __init__(self, loader):
+        self._loader = loader
+
+    def __getattr__(self, name):        # everything but exec_module is the real loader's business
+        return getattr(self._loader, name)
+
+    def exec_module(self, module):
+        self._loader.exec_module(module)
+        module.cache_set_max(0)
+
+    @classmethod
+    def find_spec(cls, name, path=None, target=None):
+        if name != "pyvips" or cls._looking:
+            return None
+        cls._looking = True             # (the look-up below comes straight back here)
+        try:
+            spec = importlib.util.find_spec(name)
+        finally:
+            cls._looking = False
+        if spec is not None and hasattr(spec.loader, "exec_module"):
+            spec.loader = cls(spec.loader)
+        return spec
+
+
+if "pyvips" in sys.modules:             # something got there first: it is set up now
+    import pyvips
+    pyvips.cache_set_max(0)
+else:
+    if _VipsCacheOff not in sys.meta_path:
+        sys.meta_path.insert(0, _VipsCacheOff)
+    pyvips = _Later("pyvips", _import_pyvips)
+tifffile = _Later("tifffile", _import_tifffile)
+Image = _Later("Image", _import_image)
+ImageCms = _Later("ImageCms", _import_cms)
+
+
+def warm_up():
+    """Import the libraries left for later, so that the first save or the next
+    kind of file doesn't wait for them. For a background thread, once the
+    first picture is on the screen."""
+    for library in (pyvips, tifffile, Image, ImageCms):
+        try:
+            library.__name__
+        except Exception:
+            pass    # whatever is wrong with it is reported when it is really needed
+
 
 # The zoom pyramid's inner loop, in Rust (the native folder builds dfv_core.dll).
 # Without the DLL, OpenCV does the same job if it happens to be installed, and
@@ -51,24 +152,15 @@ if _native_half is None:
     except ImportError:
         cv2 = None
 
-# libvips' operation cache would hand back an earlier load of a file with the
-# same name (stale after the file is rewritten) and keep files open, which
-# stops Windows deleting temp files. Every operation here is a one-off anyway.
-pyvips.cache_set_max(0)
-
-BAND = 128                  # rows decoded per task; 2**MAX_LEVELS, so bands halve cleanly
+BAND = 128                 # rows decoded per task; 2**MAX_LEVELS, so bands halve cleanly
 MAX_LEVELS = 7
 RAM_SHARE = 0.6             # most of the free memory an image may take
 WORK_SHARE = 0.5            # most of what is then still free that the decoders may use while loading
-PREVIEW_MAX = 3000          # longest side of the cached preview, px
 SVG_MAX_SIDE = 32_767       # the drawing library's own limit; its memory grows with the canvas
 SVG_SHARP_SIDE = 4000       # a smaller drawing is drawn enlarged until its long side is about this
 PPI_MAX = 25_400_000        # a pixel per nanometre: the most libvips records, and inside PNG's and BMP's range
 IN_RAM_LIMIT = 8 * 1024**3  # largest intermediate image kept in memory during an export
 NATIVE_SHARE = 30           # percent of an export's progress given to dfv_core.dll's resampling; the encoder has the rest
-
-CACHE_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
-                         "DeepFieldViewer", "previews")
 
 
 def worker_count():
@@ -183,9 +275,10 @@ def _half(a):
 _TIFF_MAGIC = (b"II*\0", b"MM\0*", b"II+\0", b"MM\0+")   # classic and BigTIFF, either byte order
 # The TIFF compressions the libvips that ships with this app can read (found by
 # trying each: it has no zstd, LZMA, JPEG 2000, JPEG XL, PNG, LERC or JPEG XR).
-_VIPS_TIFF = {getattr(tifffile.COMPRESSION, name) for name in (
-    "NONE", "CCITTRLE", "CCITT_T4", "CCITT_T6", "LZW", "JPEG", "ADOBE_DEFLATE", "DEFLATE",
-    "PACKBITS", "WEBP")}
+# By TIFF's own numbers, so that tifffile need not be imported to list them:
+# none, CCITT RLE, T4 and T6, LZW, JPEG, Deflate (Adobe's number and the old one),
+# PackBits, WebP.
+_VIPS_TIFF = {1, 2, 3, 4, 5, 7, 8, 32946, 32773, 50001}
 
 
 def _svg_geometry(path):
@@ -390,8 +483,8 @@ class ImageStore:
         self.path = os.path.abspath(path)
         self.width = self.height = 0
         self.icc = None
-        self.profile = None
-        self.grey = False         # the file has one colour channel (held here as R = G = B)
+        self._profile = (None, None)    # (the profile it was read from, its name): see `profile`
+        self.grey = False        # the file has one colour channel (held here as R = G = B)
         self.bits = 8             # bits per sample in the file (it is shown and saved as 8)
         self.ppi = None           # resolution the file records, when it does
         self.streamable = False   # libvips can read the file again, piece by piece
@@ -540,9 +633,19 @@ class ImageStore:
                 self.width, self.height = self.height, self.width
             plan["turn"] = 1
             self._allocate(ram)
-        self.profile = profile_name(self.icc)
         threading.Thread(target=self._load, args=(plan, workers), daemon=True).start()
         return self
+
+    @property
+    def profile(self):
+        """Human name of the embedded colour profile, or None when there is none.
+        Read when first asked for: naming a profile takes Pillow's colour
+        engine, which nothing on the way to the screen needs."""
+        icc, name = self._profile
+        if icc is not self.icc:
+            icc, name = self.icc, profile_name(self.icc)
+            self._profile = (icc, name)
+        return name
 
     def _tiff_facts(self, tif):
         """What each TIFF reader here needs to know about the first page, read
@@ -592,6 +695,9 @@ class ImageStore:
         """A parallel plan for a grey or RGB TIFF, or None when the picture has to
         come from libvips or from tifffile whole (see _plan_whole_tiff)."""
         try:
+            with open(self.path, "rb") as fh:
+                if fh.read(2) not in (b"II", b"MM", b"EP"):
+                    return None     # what tifffile itself would turn down: no need to import it to hear that
             tif = tifffile.TiffFile(self.path)
         except Exception:
             return None
@@ -1259,17 +1365,14 @@ class ImageStore:
 
 
 # ---------------------------------------------------------------------------
-# Preview cache (shown instantly the next time the same file is opened)
+# Preview cache (shown instantly the next time the same file is opened).
+# Where a preview is kept is decided in previews.py, which the window can
+# use before this module has been imported.
 # ---------------------------------------------------------------------------
 
-def preview_cache_path(path):
-    st = os.stat(path)
-    key = f"{os.path.abspath(path)}|{st.st_size}|{st.st_mtime_ns}|{PREVIEW_MAX}"
-    return os.path.join(CACHE_DIR, hashlib.sha1(key.encode("utf-8")).hexdigest() + ".jpg")
-
-
 def save_preview(store):
-    """Write the small cached preview for a loaded image, if it has none yet."""
+    """Write the small cached preview for a loaded image, if it has none yet.
+    It holds the picture as the window shows it: in sRGB (see needs_srgb)."""
     try:
         cache = preview_cache_path(store.path)
         if os.path.exists(cache) or store.error or store.cancelled:
@@ -1284,6 +1387,8 @@ def save_preview(store):
         scale = min(1.0, PREVIEW_MAX / max(arr.shape[:2]))
         if scale < 1:
             img = img.resize(scale)
+        if needs_srgb(store.icc, store.grey):
+            img = _converted_to_srgb(img, store.icc, store.grey)
         os.makedirs(CACHE_DIR, exist_ok=True)
         part = cache + ".part"
         img.jpegsave(part, Q=90)
@@ -1527,6 +1632,25 @@ def colour_plan(icc, colour, fmt, grey=False, lossless=False):
     if not carries:
         return True, srgb, f"converted {name} to sRGB (a lossless {fmt.name} can't carry another profile)"
     return False, icc, f"kept {name}"
+
+
+def needs_srgb(icc, grey=False):
+    """Whether pixels with this profile have to be converted before they are
+    right as plain sRGB numbers: on the screen, in the cached preview, in a
+    file that carries no profile. The answer a save gives (colour_plan), so
+    that what is shown and what is saved are the same picture."""
+    # (BMP stands for any format that carries no profile.)
+    return bool(icc) and colour_plan(icc, "srgb", formats.SAVE["bmp"], grey)[0]
+
+
+def _converted_to_srgb(img, icc, grey):
+    """A libvips image whose numbers are in the profile `icc`, brought to sRGB."""
+    if grey and bytes(icc[16:20]) == b"GRAY":
+        # A grey profile describes one channel. Given three (R = G = B),
+        # libvips ignores it without a word and converts nothing.
+        img = img[0].copy(interpretation="b-w")
+    img.set_type(pyvips.GValue.blob_type, "icc-profile-data", icc)
+    return img.icc_transform("srgb", embedded=True)
 
 
 def check_size(fmt, width, height):
@@ -1859,12 +1983,7 @@ def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=
         # only the finished picture goes through the colour engine.
         img = img.copy()
         if convert:
-            if grey and bytes(icc[16:20]) == b"GRAY":
-                # A grey profile describes one channel. Given three (R = G = B),
-                # libvips ignores it without a word and converts nothing.
-                img = img[0].copy(interpretation="b-w")
-            img.set_type(pyvips.GValue.blob_type, "icc-profile-data", icc)
-            img = img.icc_transform("srgb", embedded=True).copy()
+            img = _converted_to_srgb(img, icc, grey).copy()
         if embed:
             img.set_type(pyvips.GValue.blob_type, "icc-profile-data", embed)
         elif img.get_typeof("icc-profile-data"):
