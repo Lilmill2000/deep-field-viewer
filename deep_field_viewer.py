@@ -45,16 +45,10 @@ SCREENS = [("1920 x 1080", "Full HD"), ("2560 x 1440", "QHD"), ("3840 x 2160", "
            ("2560 x 1600", "16:10"), ("3440 x 1440", "ultrawide"),
            ("5120 x 1440", "super ultrawide"), ("1366 x 768", "laptop"),
            ("1080 x 1920", "portrait / phone")]
-FORMATS = {
-    "JPEG (best quality)": ("jpeg", ".jpg"),
-    "TIFF (lossless, LZW)": ("tiff", ".tif"),
-    "PNG (lossless)": ("png", ".png"),
-}
 COLOUR_MODES = ["Auto (keep sRGB / Adobe RGB)", "Convert to sRGB"]
-IMAGE_TYPES = (".tif", ".tiff", ".png", ".jpg", ".jpeg", ".jxl", ".webp", ".fits", ".fit")
 
-VIEW_HINT = ("Scroll to zoom  ·  drag to pan  ·  double-click for 100% / fit  ·  "
-             "F fit, 1 = 100%  ·  C opens the crop tool  ·  PgUp / PgDn other images")
+VIEW_HINT = ("Scroll to zoom  ·  drag to pan  ·  double-click for 100% / fit  ·  F fit, 1 = 100%  ·  "
+             "C crop tool  ·  Ctrl+S save as another format  ·  PgUp / PgDn other images")
 CROP_HINT = ("Drag the box to move it, a corner to resize, the round handle to turn it "
              "(Shift snaps to 15°)  ·  drag outside the box to pan  ·  scroll zooms, "
              "Shift+scroll resizes the box, Ctrl+scroll turns it  ·  arrow keys nudge")
@@ -447,16 +441,63 @@ class Canvas(QtWidgets.QWidget):
 # The window
 # ---------------------------------------------------------------------------
 
+class SaveOptions(QtWidgets.QDialog):
+    """Quality and lossless choice for a lossy format, asked by Save as."""
+
+    def __init__(self, parent, spec, quality, lossless, summary):
+        super().__init__(parent)
+        self.setWindowTitle(f"Save as {spec.label.split(' (')[0]}")
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.addWidget(QtWidgets.QLabel(summary))
+        line = QtWidgets.QHBoxLayout()
+        line.addWidget(QtWidgets.QLabel("Quality"))
+        self.slider = QtWidgets.QSlider(Qt.Orientation.Horizontal)
+        self.slider.setRange(1, 100)
+        self.spin = QtWidgets.QSpinBox()
+        self.spin.setRange(1, 100)
+        self.slider.valueChanged.connect(self.spin.setValue)
+        self.spin.valueChanged.connect(self.slider.setValue)
+        self.spin.setValue(quality)
+        line.addWidget(self.slider, 1)
+        line.addWidget(self.spin)
+        layout.addLayout(line)
+        self.lossless = QtWidgets.QCheckBox("Lossless (every pixel exact, bigger file)")
+        self.lossless.setVisible(spec.lossless)
+        self.lossless.toggled.connect(lambda on: (self.slider.setEnabled(not on),
+                                                  self.spin.setEnabled(not on)))
+        self.lossless.setChecked(bool(lossless and spec.lossless))
+        layout.addWidget(self.lossless)
+        if spec.note:
+            note = QtWidgets.QLabel(spec.note)
+            note.setWordWrap(True)
+            note.setStyleSheet("color: #9a9aa2;")
+            layout.addWidget(note)
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Save
+                                             | QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.setMinimumWidth(380)
+
+    def values(self):
+        return self.spin.value(), self.lossless.isChecked()
+
+
 class Main(QtWidgets.QMainWindow):
+    opened = QtCore.Signal(int, str, object)   # from the thread that opens a file
+
     def __init__(self, initial=None):
         super().__init__()
         self.setWindowTitle(APP_NAME)
         self.setAcceptDrops(True)
         self.store = None
+        self.pending_path = None  # an image being opened that isn't on screen yet
+        self.open_token = 0
         self.loading = False
         self.opened_at = 0.0
         self.seen_version = -1
         self.busy = False
+        self.loaded_note = ""
         self.cancel = threading.Event()
         self.events = queue.Queue()
         self.last_export = None
@@ -470,6 +511,7 @@ class Main(QtWidgets.QMainWindow):
         self.canvas.boxChanged.connect(self.on_box_changed)
         self.canvas.viewChanged.connect(self.update_zoom_label)
         self.canvas.hovered.connect(self.on_hover)
+        self.opened.connect(self._opened)
 
         geometry = self.settings.value("geometry")
         if geometry is None or not self.restoreGeometry(geometry):
@@ -501,6 +543,8 @@ class Main(QtWidgets.QMainWindow):
             return act
 
         action("Open…", self.choose_image, "Ctrl+O", tip="Open an image")
+        action("Save as…", self.save_as, "Ctrl+S",
+               tip="Save the whole image in another format")
         action("◀", lambda: self.open_neighbour(-1), "PgUp", tip="Previous image in the folder")
         action("▶", lambda: self.open_neighbour(1), "PgDown", tip="Next image in the folder")
         bar.addSeparator()
@@ -667,12 +711,29 @@ class Main(QtWidgets.QMainWindow):
         # Output file
         g = group("Output file")
         self.fmt_box = QtWidgets.QComboBox()
-        self.fmt_box.addItems(list(FORMATS))
-        self.fmt_box.currentTextChanged.connect(lambda _: self.update_readout())
+        self.fmt_box.setMaxVisibleItems(24)
+        for spec in im.formats.SAVE.values():
+            self.fmt_box.addItem(spec.label, spec.key)
+        row(g, "Format", self.fmt_box, stretch_last=True)
+        self.q_label = QtWidgets.QLabel("Quality")
         self.q_spin = QtWidgets.QSpinBox()
-        self.q_spin.setRange(80, 100)
-        self.q_spin.setValue(100)
-        row(g, "Format", self.fmt_box, None, "Quality", self.q_spin)
+        self.q_spin.setRange(1, 100)
+        self.lossless_check = QtWidgets.QCheckBox("Lossless")
+        row(g, self.q_label, self.q_spin, self.lossless_check, None)
+        self.fmt_note = wrapped()
+        self.fmt_note.setStyleSheet("color: #9a9aa2;")
+        g.addWidget(self.fmt_note)
+        # Each format remembers its own quality.
+        self.quality = {k: int(self.settings.value(f"quality/{k}", f.quality or 90))
+                        for k, f in im.formats.SAVE.items()}
+        self.lossless = {k: self.settings.value(f"lossless/{k}", "false") == "true"
+                         for k in im.formats.SAVE}
+        saved = self.fmt_box.findData(self.settings.value("format", "jpeg"))
+        self.fmt_box.setCurrentIndex(max(0, saved))
+        self.fmt_box.currentIndexChanged.connect(lambda _: self.on_format())
+        self.q_spin.valueChanged.connect(self.on_quality)
+        self.lossless_check.toggled.connect(self.on_quality)
+        self.on_format()
         self.colour_box = QtWidgets.QComboBox()
         self.colour_box.addItems(COLOUR_MODES)
         row(g, "Colour", self.colour_box, stretch_last=True)
@@ -714,6 +775,37 @@ class Main(QtWidgets.QMainWindow):
     def crop_on(self):
         return self.crop_action.isChecked()
 
+    def fmt(self):
+        """The format chosen in the crop panel."""
+        return im.formats.SAVE[self.fmt_box.currentData()]
+
+    def on_format(self):
+        spec = self.fmt()
+        for widget in (self.q_spin, self.lossless_check):
+            widget.blockSignals(True)
+        self.q_spin.setValue(self.quality[spec.key])
+        self.lossless_check.setChecked(self.lossless[spec.key] and spec.lossless)
+        for widget in (self.q_spin, self.lossless_check):
+            widget.blockSignals(False)
+        self.q_label.setVisible(bool(spec.quality))
+        self.q_spin.setVisible(bool(spec.quality))
+        self.q_spin.setEnabled(not self.lossless_check.isChecked())
+        self.lossless_check.setVisible(spec.lossless)
+        self.fmt_note.setText(spec.note)
+        self.fmt_note.setVisible(bool(spec.note))
+        self.settings.setValue("format", spec.key)
+        self.update_readout()
+
+    def on_quality(self):
+        spec = self.fmt()
+        self.remember_quality(spec, self.q_spin.value(), self.lossless_check.isChecked())
+        self.q_spin.setEnabled(not self.lossless_check.isChecked())
+
+    def remember_quality(self, spec, quality, lossless):
+        self.quality[spec.key], self.lossless[spec.key] = quality, lossless
+        self.settings.setValue(f"quality/{spec.key}", quality)
+        self.settings.setValue(f"lossless/{spec.key}", "true" if lossless else "false")
+
     def mode(self):
         return "print" if self.rb_print.isChecked() else "screen"
 
@@ -746,36 +838,75 @@ class Main(QtWidgets.QMainWindow):
     def choose_image(self):
         if self.busy:
             return
-        start = os.path.dirname(self.store.path) if self.store else os.path.expanduser("~\\Documents")
-        patterns = " ".join("*" + e for e in IMAGE_TYPES)
+        here = self.pending_path or (self.store.path if self.store else None)
+        start = os.path.dirname(here) if here else os.path.expanduser("~\\Documents")
+        patterns = " ".join("*" + e for e in im.formats.READ_EXTS)
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
             self, "Open image", start, f"Images ({patterns});;All files (*.*)")
         if path:
             self.open_path(path)
 
     def open_neighbour(self, step):
-        if not self.store or self.busy:
+        here = self.pending_path or (self.store.path if self.store else None)
+        if not here or self.busy:
             return
-        folder = os.path.dirname(self.store.path)
-        names = sorted((n for n in os.listdir(folder) if n.lower().endswith(IMAGE_TYPES)),
-                       key=str.lower)
-        here = os.path.basename(self.store.path)
-        if here in names and len(names) > 1:
-            self.open_path(os.path.join(folder, names[(names.index(here) + step) % len(names)]))
+        folder = os.path.dirname(here)
+        try:
+            names = sorted((n for n in os.listdir(folder)
+                            if n.lower().endswith(im.formats.READ_EXTS)), key=str.lower)
+        except OSError:
+            return
+        name = os.path.basename(here)
+        if name in names and len(names) > 1:
+            self.open_path(os.path.join(folder, names[(names.index(name) + step) % len(names)]))
 
     def open_path(self, path):
+        """Start opening an image. The header (and, for formats that can only be
+        decoded whole, the pixels) is read on another thread, so the window
+        never freezes; the picture arrives in _opened."""
         if self.busy:
             return
         path = os.path.abspath(path)
+        self.open_token += 1
+        token = self.open_token
+        self.pending_path = path
         self.opened_at = time.perf_counter()
         old = self.store
-        try:
-            # The image being replaced is about to give its memory back.
-            store = im.ImageStore.open(path, ram=im.available_ram() + (old.nbytes if old else 0))
-        except Exception as exc:
-            QtWidgets.QMessageBox.critical(self, APP_NAME,
-                                           f"Can't open {os.path.basename(path)}:\n{exc}")
+        # The image being replaced is about to give its memory back.
+        ram = im.available_ram() + (old.nbytes if old else 0)
+        self.say(f"Opening {os.path.basename(path)}…")
+        self.load_bar.setRange(0, 0)   # busy
+        self.load_bar.show()
+        self.export_btn.setEnabled(False)
+
+        def work():
+            try:
+                result = im.ImageStore.open(path, ram=ram)
+            except BaseException as exc:
+                result = exc
+            self.opened.emit(token, path, result)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _opened(self, token, path, result):
+        is_store = isinstance(result, im.ImageStore)
+        if token != self.open_token:      # another image was asked for meanwhile
+            if is_store:
+                result.cancel()
             return
+        self.pending_path = None
+        self.load_bar.setRange(0, 100)
+        name = os.path.basename(path)
+        if not is_store:
+            if not self.loading:
+                self.load_bar.hide()
+            self.export_btn.setEnabled(bool(self.canvas.box))
+            self.say(self.loaded_note if self.store and not self.canvas.box else None)
+            reason = ("there isn't enough free memory for it." if isinstance(result, MemoryError)
+                      else str(result))
+            QtWidgets.QMessageBox.critical(self, APP_NAME, f"Can't open {name}:\n{reason}")
+            return
+        store, old = result, self.store
         if old:
             old.cancel()
         self.store = store
@@ -797,9 +928,9 @@ class Main(QtWidgets.QMainWindow):
         self.progress.setValue(0)
         self.load_bar.setValue(0)
         self.load_bar.show()
-        name = os.path.basename(path)
         self.setWindowTitle(f"{name} – {APP_NAME}")
-        self.file_label.setText(f"{name}\n{store.width:,} × {store.height:,} px, "
+        depth = "" if store.bits <= 8 else f", {store.bits}-bit (shown and saved as 8-bit)"
+        self.file_label.setText(f"{name}\n{store.width:,} × {store.height:,} px{depth}\n"
                                 f"{store.profile or 'no colour profile'}")
         self.say(f"Loading {name}…")
         self.update_zoom_label()
@@ -817,7 +948,8 @@ class Main(QtWidgets.QMainWindow):
                 self.canvas.update()
             if s.done.is_set():
                 self.loading = False
-                self.load_bar.hide()
+                if not self.busy and not self.pending_path:
+                    self.load_bar.hide()
                 self.canvas.update()
                 if s.error:
                     self.say("Couldn't read the image.")
@@ -835,11 +967,21 @@ class Main(QtWidgets.QMainWindow):
             while True:
                 kind, payload = self.events.get_nowait()
                 if kind == "progress":
-                    self.progress.setValue(int(payload))
+                    self.show_progress(payload)
                 else:
                     payload()
         except queue.Empty:
             pass
+
+    def show_progress(self, percent):
+        """Progress of a save, in the crop panel and the status bar. Below zero
+        means "working, can't say how far along"."""
+        for bar in (self.progress, self.load_bar):
+            if percent < 0:
+                bar.setRange(0, 0)
+            else:
+                bar.setRange(0, 100)
+                bar.setValue(int(percent))
 
     # -- crop tool on / off --------------------------------------------------
 
@@ -876,7 +1018,9 @@ class Main(QtWidgets.QMainWindow):
     def on_escape(self):
         if self.isFullScreen():
             self.toggle_fullscreen()
-        elif self.crop_on() and not self.busy:
+        elif self.busy:
+            self.cancel.set()
+        elif self.crop_on():
             self.crop_action.setChecked(False)
             self.toggle_crop()
 
@@ -1038,7 +1182,10 @@ class Main(QtWidgets.QMainWindow):
         ow, oh, ppi_tag = plan
         raw_mb = ow * oh * 3 / 1024**2
         out_line = f"Output: {ow:,} × {oh:,} px ({ow * oh / 1e6:,.1f} MP, {raw_mb:,.0f} MB raw)"
-        too_big = FORMATS[self.fmt_box.currentText()][0] == "jpeg" and max(ow, oh) > im.JPEG_MAX_SIDE
+        spec = self.fmt()
+        too_big = bool(spec.max_side) and max(ow, oh) > spec.max_side
+        limit = (f"Too big for {spec.label.split(' (')[0]} (limit {spec.max_side:,} px a side): "
+                 "use TIFF or PNG")
         same = (ow, oh) == (round(w), round(h))
         kept = ("Every source pixel kept, no resampling." if level else
                 "Same pixel count as the crop (turning resamples it).")
@@ -1046,7 +1193,7 @@ class Main(QtWidgets.QMainWindow):
         if self.mode() == "screen":
             self.res_label.setText(out_line)
             if too_big:
-                self._note(f"Too big for JPEG (limit {im.JPEG_MAX_SIDE:,} px a side): use TIFF.", RED)
+                self._note(limit + ".", RED)
             elif same:
                 self._note(kept, GREEN)
             elif ow > w * 1.001:
@@ -1060,8 +1207,7 @@ class Main(QtWidgets.QMainWindow):
         native = w / pw
         self.res_label.setText(f"Source detail at this size: {native:,.0f} PPI\n{out_line}")
         if too_big:
-            self._note(f"Too big for JPEG (limit {im.JPEG_MAX_SIDE:,} px a side): "
-                       "use TIFF or a lower PPI.", RED)
+            self._note(limit + ", or a lower PPI.", RED)
         elif same:
             self._note(kept, GREEN)
         elif ppi_tag > native * 1.001:
@@ -1077,15 +1223,38 @@ class Main(QtWidgets.QMainWindow):
 
     # -- export --------------------------------------------------------------
 
-    def ask_save_path(self, name, ext):
+    def ask_save_path(self, name, spec):
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, "Export", os.path.join(os.path.dirname(self.store.path), name + ext),
-            f"{self.fmt_box.currentText()} (*{ext})")
+            self, "Export", os.path.join(os.path.dirname(self.store.path), name + spec.ext),
+            f"{spec.label} (*{spec.ext})")
         return path
 
+    def ask_save_as(self, start, filters, chosen):
+        """(path, filter picked) from the Save as dialog."""
+        return QtWidgets.QFileDialog.getSaveFileName(self, "Save as", start, ";;".join(filters),
+                                                     chosen)
+
+    def ask_save_options(self, spec, summary):
+        """(quality, lossless) for a lossy format, or None if cancelled."""
+        dialog = SaveOptions(self, spec, self.quality[spec.key], self.lossless[spec.key], summary)
+        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return None
+        return dialog.values()
+
+    def can_save_now(self):
+        return bool(self.store) and not self.busy and not self.pending_path
+
+    def refuse_overwrite(self, out):
+        if os.path.abspath(out).lower() != os.path.abspath(self.store.path).lower():
+            return False
+        QtWidgets.QMessageBox.critical(
+            self, APP_NAME, "Pick a different name: that would overwrite the original.")
+        return True
+
     def start_export(self):
+        """Export the crop box at the size chosen in the panel."""
         box = self.canvas.box
-        if self.busy or not (self.store and box):
+        if not (self.can_save_now() and box):
             return
         plan = self.output_plan()
         if isinstance(plan, str):
@@ -1093,11 +1262,11 @@ class Main(QtWidgets.QMainWindow):
             return
         ow, oh, ppi_tag = plan
         mode = self.mode()
-        fmt, ext = FORMATS[self.fmt_box.currentText()]
-        if fmt == "jpeg" and max(ow, oh) > im.JPEG_MAX_SIDE:
-            QtWidgets.QMessageBox.critical(
-                self, APP_NAME, f"That export is {ow:,} × {oh:,} px. JPEG stops at "
-                                f"{im.JPEG_MAX_SIDE:,} px a side: use TIFF or a smaller size.")
+        spec = self.fmt()
+        try:
+            im.check_size(spec, ow, oh)
+        except ValueError as exc:
+            QtWidgets.QMessageBox.critical(self, APP_NAME, str(exc))
             return
         stem = os.path.splitext(os.path.basename(self.store.path))[0]
         if mode == "print":
@@ -1107,28 +1276,72 @@ class Main(QtWidgets.QMainWindow):
             name = f"{stem}_{ow}x{oh}"
         if not im.is_level(box.angle):
             name += f"_rot{_fmt_angle(box.angle)}"
-        out = self.ask_save_path(name, ext)
+        out = self.ask_save_path(name, spec)
+        if not out or self.refuse_overwrite(out):
+            return
+        self.run_save(out, spec, mode, dict(
+            box=box.as_tuple(), out_size=(ow, oh), ppi_tag=ppi_tag, angle=box.angle,
+            quality=self.q_spin.value(), lossless=self.lossless_check.isChecked(),
+            colour="srgb" if self.colour_box.currentIndex() == 1 else "auto",
+            linear=self.linear_check.isChecked()))
+
+    def save_as(self):
+        """Save the whole image, every pixel, in another format."""
+        if not self.can_save_now():
+            return
+        s = self.store
+        specs = list(im.formats.SAVE.values())
+        filters = [f"{f.label} (*{f.ext})" for f in specs]
+        last = im.formats.SAVE.get(self.settings.value("save_as_format", "png"), specs[0])
+        stem = os.path.splitext(s.path)[0]
+        out, chosen = self.ask_save_as(stem + last.ext, filters, filters[specs.index(last)])
         if not out:
             return
-        if os.path.abspath(out) == os.path.abspath(self.store.path):
-            QtWidgets.QMessageBox.critical(
-                self, APP_NAME, "Pick a different name: that would overwrite the original.")
+        # A typed extension decides the format; otherwise the type picked in the list does.
+        spec = im.formats.format_for_path(out)
+        if spec is None:
+            spec = specs[filters.index(chosen)] if chosen in filters else last
+            out += spec.ext
+        if self.refuse_overwrite(out):
             return
-        colour = "srgb" if self.colour_box.currentIndex() == 1 else "auto"
-        quality, linear = self.q_spin.value(), self.linear_check.isChecked()
-        store, shape, angle = self.store, box.as_tuple(), box.angle
+        try:
+            im.check_size(spec, s.width, s.height)
+        except ValueError as exc:
+            QtWidgets.QMessageBox.critical(self, APP_NAME, str(exc))
+            return
+        quality, lossless = self.quality[spec.key], self.lossless[spec.key]
+        if spec.quality:
+            summary = f"{os.path.basename(out)}\n{s.width:,} × {s.height:,} px"
+            if s.bits > 8:
+                summary += f"\nThe {s.bits}-bit original is saved with 8 bits per channel."
+            choice = self.ask_save_options(spec, summary)
+            if choice is None:
+                return
+            quality, lossless = choice
+            self.remember_quality(spec, quality, lossless)
+            if spec.key == self.fmt().key:
+                self.on_format()
+        self.settings.setValue("save_as_format", spec.key)
+        self.run_save(out, spec, "save", dict(quality=quality, lossless=lossless))
 
+    def run_save(self, out, spec, mode, options):
+        """Write a file on another thread, following it in the progress bars."""
+        store = self.store
         self.busy = self.canvas.locked = True
         self.cancel.clear()
-        self.progress.setValue(0)
+        self.show_progress(0)
+        self.load_bar.show()
         self.export_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
-        self.say(f"Exporting {ow:,} × {oh:,} px to {os.path.basename(out)}…")
+        self.say(f"Saving {os.path.basename(out)}…  (Esc cancels)")
 
         def finish(callback):
             self.busy = self.canvas.locked = False
             self.cancel_btn.setEnabled(False)
             self.export_btn.setEnabled(bool(self.canvas.box))
+            self.show_progress(0)
+            if not self.loading and not self.pending_path:
+                self.load_bar.hide()
             callback()
 
         def done(info):
@@ -1147,19 +1360,19 @@ class Main(QtWidgets.QMainWindow):
             self.folder_btn.setEnabled(True)
 
         def failed(exc):
-            self.progress.setValue(0)
             if isinstance(exc, im.Cancelled):
-                self.say("Export cancelled.")
+                self.say("Save cancelled.")
             else:
-                self.say("Export failed.")
-                QtWidgets.QMessageBox.critical(self, APP_NAME, f"Export failed:\n{exc}")
+                self.say("Save failed.")
+                reason = ("there isn't enough free memory." if isinstance(exc, MemoryError)
+                          else str(exc))
+                QtWidgets.QMessageBox.critical(self, APP_NAME, f"Couldn't save:\n{reason}")
 
         def work():
             try:
                 info = im.export_image(
-                    store, out, shape, (ow, oh), ppi_tag, angle=angle, fmt=fmt, quality=quality,
-                    colour=colour, linear=linear, cancel=self.cancel,
-                    on_progress=lambda p: self.events.put(("progress", p)))
+                    store, out, fmt=spec.key, cancel=self.cancel,
+                    on_progress=lambda p: self.events.put(("progress", p)), **options)
             except BaseException as exc:  # reported on the UI thread
                 self.events.put(("call", lambda exc=exc: finish(lambda: failed(exc))))
             else:
@@ -1168,7 +1381,11 @@ class Main(QtWidgets.QMainWindow):
         threading.Thread(target=work, daemon=True).start()
 
     def open_result(self):
-        if self.last_export:
+        if not self.last_export:
+            return
+        if not self.last_export.lower().endswith(im.formats.READ_EXTS):
+            os.startfile(self.last_export)   # e.g. a PDF: whatever Windows opens it with
+        else:
             if FROZEN:
                 subprocess.Popen([sys.executable, self.last_export])
             else:
@@ -1192,6 +1409,7 @@ class Main(QtWidgets.QMainWindow):
     def closeEvent(self, event):
         if not self.isFullScreen():
             self.settings.setValue("geometry", self.saveGeometry())
+        self.open_token += 1   # an image still being opened is no longer wanted
         if self.store:
             self.store.cancel()
         self.cancel.set()
@@ -1301,6 +1519,8 @@ def self_test(image, out_dir):
             raise store.error
         report["load"] = {"seconds": round(time.perf_counter() - t, 2), "how": store.how,
                           "size": [store.width, store.height], "workers": imaging.worker_count()}
+        report["half"] = ("native" if imaging._native_half else
+                          "opencv" if imaging.cv2 else "numpy")
         report["exports"] = []
         for name, angle, aspect, size, fmt in (("print.jpg", 0.0, 1.5, (3600, 2400), "jpeg"),
                                                ("turned.jpg", 12.5, 16 / 9, (1920, 1080), "jpeg"),
@@ -1312,6 +1532,34 @@ def self_test(image, out_dir):
                                         angle=angle, fmt=fmt)
             report["exports"].append({k: info[k] for k in ("path", "width", "height", "bytes",
                                                            "seconds", "colour", "from_ram")})
+        # Every format: save a piece of the picture, open it again, compare.
+        import numpy as np
+        report["formats"] = []
+        w, h = min(1600, store.width), min(1200, store.height)
+        box = (store.width / 2, store.height / 2, w, h)
+        x0, y0 = imaging.axis_crop_pixels(box, store.width, store.height)[:2]
+        want = store.full[y0:y0 + h, x0:x0 + w]
+        for key, spec in imaging.formats.SAVE.items():
+            for lossless in ((False, True) if spec.lossless else (False,)):
+                name = f"format-{key}{'-lossless' if lossless else ''}{spec.ext}"
+                entry = {"format": key, "lossless": lossless}
+                report["formats"].append(entry)
+                info = imaging.export_image(store, os.path.join(out_dir, name), box, fmt=key,
+                                            lossless=lossless)
+                entry.update(bytes=info["bytes"], seconds=round(info["seconds"], 3))
+                if key in ("pdf", "ico"):
+                    continue   # write-only, or deliberately shrunk
+                back = imaging.ImageStore.open(info["path"])
+                back.done.wait()
+                if back.error:
+                    raise back.error
+                if (back.width, back.height) != (w, h):
+                    raise ValueError(f"{name} came back {back.width} x {back.height}")
+                diff = np.abs(back.full.astype(np.int16) - want)
+                entry.update(how=back.how, max_diff=int(diff.max()), mean_diff=round(float(diff.mean()), 3))
+                exact = lossless or not spec.quality
+                if key != "gif" and (diff.max() > 0 if exact else diff.mean() > 6):
+                    raise ValueError(f"{name} does not match what was saved: {entry}")
         report["ok"] = True
     except BaseException as exc:
         report["error"] = "".join(traceback.format_exception(exc))

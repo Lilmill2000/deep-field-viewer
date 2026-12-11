@@ -24,7 +24,16 @@ $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Exe = Join-Path $Here "$App.exe"
 $Shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) "$App.lnk"
 $AppKey = "HKCU:\Software\Classes\Applications\$App.exe"
-$Types = '.tif', '.tiff', '.png', '.jpg', '.jpeg', '.webp', '.jxl'
+# every type formats.READ_EXTS lists (python packaging/filetypes.py prints them)
+$Types = @(
+    '.3fr', '.apng', '.arw', '.avif', '.blp', '.bmp', '.btf', '.bw', '.cr2', '.cr3', '.cur', '.dcr',
+    '.dcx', '.dds', '.dib', '.dng', '.erf', '.exr', '.fit', '.fits', '.fts', '.gif', '.hdp', '.hdr',
+    '.heic', '.heif', '.icns', '.ico', '.im', '.j2c', '.j2k', '.jfif', '.jls', '.jp2', '.jpc', '.jpe',
+    '.jpeg', '.jpf', '.jpg', '.jpx', '.jxl', '.jxr', '.kdc', '.mrw', '.msp', '.nef', '.nrw', '.orf',
+    '.pbm', '.pcd', '.pcx', '.pef', '.pfm', '.pgm', '.png', '.pnm', '.ppm', '.psd', '.qoi', '.raf',
+    '.ras', '.rgb', '.rw2', '.sgi', '.sr2', '.srf', '.srw', '.svg', '.tf8', '.tga', '.tif', '.tiff',
+    '.wdp', '.webp', '.x3f', '.xbm', '.xpm'
+)
 
 function Step($text) { Write-Host "`n== $text" -ForegroundColor Cyan }
 
@@ -64,8 +73,16 @@ if (-not (Test-Path $venvPy)) { & $pyExe @pyArgs -m venv (Join-Path $Here '.venv
 & $venvPy -m pip install --disable-pip-version-check --upgrade pip | Out-Null
 & $venvPy -m pip install --disable-pip-version-check -r (Join-Path $Here 'requirements.txt')
 if ($LASTEXITCODE -ne 0) { throw 'Installing the Python libraries failed (see above).' }
-& $venvPy -c "import numpy, tifffile, imagecodecs, pyvips, PySide6, PIL, cv2; print('libraries OK, libvips', pyvips.version(0), pyvips.version(1), pyvips.version(2))"
+& $venvPy -c "import numpy, tifffile, imagecodecs, pyvips, PySide6, PIL; print('libraries OK, libvips', pyvips.version(0), pyvips.version(1), pyvips.version(2))"
 if ($LASTEXITCODE -ne 0) { throw 'The libraries installed but would not load (see above).' }
+
+Step 'Building the native speed-ups (optional: needs Rust)'
+try {
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Here 'native' | Join-Path -ChildPath 'build.ps1') -Optional
+    if ($LASTEXITCODE -ne 0) { throw 'build failed' }
+} catch {
+    Write-Host "Skipped ($_). The app still works, it just builds its zoom levels more slowly." -ForegroundColor Yellow
+}
 
 Step "Building $App.exe"
 $csc = @("$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe",
@@ -101,4 +118,4 @@ if (-not $NoOpenWith) {
 }
 
 Write-Host "`nDone. Start it from the Start menu ($App), or right-click an image > Open with > $App." -ForegroundColor Green
-Write-Host "To make it the default for TIFFs: right-click a .tif > Open with > Choose another app > $App > Always."
+Write-Host "To make it the default for a type, e.g. TIFFs: right-click a .tif > Open with > Choose another app > $App > Always."

@@ -7,3 +7,4 @@ __pycache__/
 *.lnk
 *_error.log
 *.part
+native/target/

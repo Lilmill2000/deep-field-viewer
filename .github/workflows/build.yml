@@ -50,15 +50,8 @@ jobs:
           }
           "Version $v, signing: $env:SIGN"
 
-      - name: Build the native routine (dfv_kernels.dll)
-        run: native\build.ps1
-
-      - name: Upload the native routine
-        uses: actions/upload-artifact@v4
-        with:
-          name: native
-          path: dfv_kernels.dll
-          if-no-files-found: error
+      - name: Build and test the native routines (dfv_core.dll, Rust)
+        run: native\build.ps1 -Test
 
       - name: Build the app
         run: packaging\build.ps1 -Stage app -Python (Get-Command python).Source
@@ -72,7 +65,9 @@ jobs:
           $r = Get-Content build\selftest\self-test.json -Raw | ConvertFrom-Json
           $r | ConvertTo-Json -Depth 5
           if ($p.ExitCode -ne 0 -or -not $r.ok) { throw 'Self-test failed' }
-          if ($r.load.how -eq 'libvips') { throw 'The fast TIFF decoder is missing from the build' }
+          if ($r.load.how -like '*libvips*') { throw 'The fast TIFF decoder is missing from the build' }
+          if ($r.half -ne 'native') { throw 'dfv_core.dll is missing from the build' }
+          $r.formats | Format-Table format, lossless, seconds, bytes, how, max_diff -AutoSize
 
       - name: Upload the app for signing
         if: env.SIGN == 'true'

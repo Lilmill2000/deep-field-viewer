@@ -51,6 +51,9 @@ if ($Stage -in 'all', 'package') {
     $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
               "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $iscc) { throw 'Inno Setup 6 not found (winget install JRSoftware.InnoSetup)' }
+    # The installer offers the app under "Open with" for every type it reads.
+    & $Python (Join-Path $PSScriptRoot 'filetypes.py') (Join-Path $Root 'build\filetypes.iss')
+    if ($LASTEXITCODE -ne 0) { throw 'Could not list the file types' }
     Push-Location $PSScriptRoot
     try {
         & $iscc /Q "/DAppVersion=$Version" installer.iss

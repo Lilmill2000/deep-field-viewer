@@ -4,4 +4,3 @@ imagecodecs>=2024.12.30
 pyvips[binary]>=3.0
 PySide6-Essentials>=6.8
 pillow>=11.0
-opencv-python-headless>=4.10

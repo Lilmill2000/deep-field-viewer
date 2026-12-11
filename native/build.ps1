@@ -1,30 +1,52 @@
 <#
-Builds dfv_kernels.dll (next to imaging.py) from native\kernels.c with the
-Microsoft C compiler. Needs "Desktop development with C++" / VS Build Tools.
-The app works without the DLL, just loads a little slower.
+Builds dfv_core.dll (next to imaging.py) from the Rust code in native\src.
+The app works without the DLL, only slower, so this is optional when running
+from source. Needs Rust (https://rustup.rs). No C compiler is needed: when
+Visual Studio's C++ tools aren't installed, Rust's own GNU toolchain is used,
+which brings its own linker.
 
-    powershell -ExecutionPolicy Bypass -File native\build.ps1 [-Quiet]
+    powershell -ExecutionPolicy Bypass -File native\build.ps1 [-Optional] [-Test]
 
-Exits 0 with a note when no compiler is installed and -Optional is given.
+  -Optional   exit quietly (code 0) when Rust isn't installed
+  -Test       also run the crate's tests
 #>
-param([switch]$Optional, [switch]$Quiet)
+param([switch]$Optional, [switch]$Test)
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
+
+$cargo = Get-Command cargo -ErrorAction SilentlyContinue
+if (-not $cargo) {
+    $msg = 'Rust is not installed: skipping dfv_core.dll (the app falls back to slower built-in routines).'
+    if ($Optional) { Write-Host $msg; exit 0 }
+    throw "$msg Install it from https://rustup.rs and run this again."
+}
+
+# The default (MSVC) toolchain can only link when Visual Studio's C++ tools are there.
+$toolchain = @()
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-$vs = if (Test-Path $vswhere) {
+$msvc = if (Test-Path $vswhere) {
     & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 }
-$vcvars = if ($vs) { Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat' }
-if (-not $vcvars -or -not (Test-Path $vcvars)) {
-    $msg = 'No Microsoft C compiler found: skipping dfv_kernels.dll (the app falls back to a slower built-in routine).'
-    if ($Optional) { Write-Host $msg; exit 0 }
-    throw $msg
+if (-not $msvc) {
+    $gnu = 'stable-x86_64-pc-windows-gnu'
+    if (-not ((& rustup toolchain list) -match [regex]::Escape($gnu))) {
+        Write-Host "Installing Rust's GNU toolchain (it has its own linker)..."
+        & rustup toolchain install $gnu --profile minimal
+        if ($LASTEXITCODE -ne 0) { throw 'Could not install the Rust GNU toolchain' }
+    }
+    $toolchain = @("+$gnu")
 }
-$obj = Join-Path $Root 'build\native'
-New-Item -ItemType Directory -Force $obj | Out-Null
-$src = Join-Path $PSScriptRoot 'kernels.c'
-$dll = Join-Path $Root 'dfv_kernels.dll'
-$cmd = "`"$vcvars`" >nul && cl /nologo /O2 /W3 /LD /MT `"$src`" /Fo`"$obj\\`" /Fe`"$dll`" /link /NOLOGO /IMPLIB:`"$obj\dfv_kernels.lib`""
-$out = cmd /c $cmd 2>&1
-if ($LASTEXITCODE -ne 0) { $out | Write-Host; throw 'Compiling dfv_kernels.dll failed' }
-if (-not $Quiet) { Write-Host "Built $dll ($((Get-Item $dll).Length) bytes)" }
+
+Push-Location $PSScriptRoot
+try {
+    if ($Test) {
+        & cargo @toolchain test --release --locked
+        if ($LASTEXITCODE -ne 0) { throw 'The native tests failed' }
+    }
+    & cargo @toolchain build --release --locked
+    if ($LASTEXITCODE -ne 0) { throw 'Building dfv_core.dll failed' }
+} finally { Pop-Location }
+
+$dll = Join-Path $Root 'dfv_core.dll'
+Copy-Item (Join-Path $PSScriptRoot 'target\release\dfv_core.dll') $dll -Force
+Write-Host "Built $dll ($([math]::Round((Get-Item $dll).Length / 1KB)) KB)"
