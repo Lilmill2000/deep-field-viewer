@@ -13,7 +13,9 @@ Reading   TIFF and FITS have their own parallel loaders in imaging.py. JPEG,
 
 Writing   SAVE lists every output format. "vips" formats are streamed by
           libvips; "array" formats get the finished pixels as a numpy array.
-          PNG is written by write_png below, which compresses on every core.
+          PNG is written by write_png below, which compresses on every core;
+          BMP, TGA and PPM by write_raw, a band of rows at a time. Each
+          encoder's settings are in one place: the *_settings functions.
 """
 
 import io
@@ -1687,6 +1689,56 @@ def write_fits(path, arr, cancel=None, on_progress=None):
 
 
 # ---------------------------------------------------------------------------
+# BMP, TGA and PPM: the pixels as they are, a band of rows at a time
+# ---------------------------------------------------------------------------
+
+RAW_BAND = 8 << 20          # bytes of rows handed to the disk at a time
+RAW_KEYS = ("bmp", "tga", "ppm")
+
+
+def write_raw(key, path, arr, ppi=96.0, cancel=None, on_progress=None):
+    """Write 8-bit RGB as an uncompressed BMP, TGA or PPM straight from the
+    array. Only one band of rows is ever copied (BMP and TGA want blue first
+    and the bottom row first), so a huge picture needs no second copy of
+    itself, progress is known, and a cancel is noticed between bands."""
+    h, w = arr.shape[:2]
+    stride, tail = w * 3, b""
+    if key == "bmp":
+        stride = (w * 3 + 3) & ~3           # every row is padded to a multiple of four bytes
+        per_metre = round(ppi / 0.0254)
+        head = (struct.pack("<2sIHHI", b"BM", 54 + stride * h, 0, 0, 54)
+                + struct.pack("<IiiHHIIiiII", 40, w, h, 1, 24, 0, stride * h, per_metre, per_metre, 0, 0))
+    elif key == "tga":
+        # Type 2 (true colour, not packed), 24 bits, rows from the bottom up; then the TGA 2.0 footer.
+        head = struct.pack("<BBBHHBHHHHBB", 0, 0, 2, 0, 0, 0, 0, 0, w, h, 24, 0)
+        tail = b"\0" * 8 + b"TRUEVISION-XFILE.\0"
+    elif key == "ppm":
+        head = b"P6\n%d %d\n255\n" % (w, h)
+    else:
+        raise ValueError(f"no plain writer for {key}")
+    upward = key != "ppm"
+    rows = max(1, RAW_BAND // max(1, stride))
+    band = np.zeros((min(rows, h), stride), np.uint8) if upward else None
+    with open(path, "wb") as fh:
+        fh.write(head)
+        for done in range(0, h, rows):
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
+            n = min(rows, h - done)
+            if upward:
+                top = h - done - n
+                pixels = band[:n, :w * 3].reshape(n, w, 3)
+                for c in range(3):              # red, green, blue -> blue, green, red
+                    pixels[:, :, 2 - c] = arr[top:top + n, :, c][::-1]
+                fh.write(band[:n].data)
+            else:
+                fh.write(np.ascontiguousarray(arr[done:done + n]).data)
+            if on_progress is not None:
+                on_progress(100 * (done + n) / h)
+        fh.write(tail)
+
+
+# ---------------------------------------------------------------------------
 # PNG, compressed on every core
 # ---------------------------------------------------------------------------
 
@@ -1875,35 +1927,63 @@ class SaveFormat:
     quality: int = 0         # default quality (1-100) when the format is lossy, else 0
     lossless: bool = False   # a lossy format that can also be saved without loss
     icc: bool = False        # can carry a colour profile (others are converted to sRGB)
+    lossless_icc: bool = True   # False: the lossless kind can't carry one (see avif_settings)
     max_side: int = 0        # the format's own size limit in pixels a side, 0 = none that matters
+    max_pixels: int = 0      # the format's own limit on width x height, 0 = none
+    memory: float = 0.0      # what the encoder takes while it works, in times the raw pixels (measured)
+    memory_lossless: float = 0.0    # the same for the lossless kind, where that differs
+    can_cancel: bool = True  # False: the encoder can't be stopped part-way, so a cancel waits for it
     note: str = ""           # shown under the format list
 
+    @property
+    def name(self):
+        """'TIFF' from 'TIFF (lossless, LZW)': the format's name inside a sentence."""
+        return self.label.split(" (")[0]
 
+    def carries_profile(self, lossless=False):
+        return self.icc and (self.lossless_icc or not lossless)
+
+    def working_memory(self, raw, lossless=False):
+        """Bytes the encoder needs for a picture of `raw` bytes, on top of the pixels themselves."""
+        return raw * (self.memory_lossless if lossless and self.memory_lossless else self.memory)
+
+
+# memory: the rise in committed memory while saving a 10800 x 7200 picture that
+# was already loaded, over the picture's own 233 MB; checked again at 30000 x
+# 20000 for the formats that can hold that, and the larger figure kept. PNG and
+# TIFF keep a fixed set of buffers per thread whatever the size, so theirs is
+# the 600-megapixel figure. (JPEG: nothing to speak of; with optimised tables,
+# which only pictures under 50 megapixels get, four times that small picture.)
 SAVE = {f.key: f for f in (
-    SaveFormat("jpeg", "JPEG", ".jpg", "vips", quality=100, icc=True, max_side=65500,   # libjpeg's own limit
+    SaveFormat("jpeg", "JPEG", ".jpg", "vips", quality=95, icc=True, max_side=65500,    # libjpeg's own limit
                note="Opens everywhere. What print labs expect."),
-    SaveFormat("png", "PNG (lossless)", ".png", "array", icc=True,
+    SaveFormat("png", "PNG (lossless)", ".png", "array", icc=True, memory=0.3,
                note="Lossless. Written on all CPU cores."),
-    SaveFormat("tiff", "TIFF (lossless, LZW)", ".tif", "array", icc=True,
+    SaveFormat("tiff", "TIFF (lossless, LZW)", ".tif", "array", icc=True, memory=0.2,
                note="Lossless. The safest choice for very large images."),
     SaveFormat("webp", "WebP", ".webp", "vips", quality=90, lossless=True, icc=True, max_side=16383,
+               memory=1.5, memory_lossless=11,
                note="Small files for the web. At most 16,383 px a side."),
-    SaveFormat("jxl", "JPEG XL", ".jxl", "array", quality=90, lossless=True,
+    SaveFormat("jxl", "JPEG XL", ".jxl", "array", quality=90, lossless=True, memory=2.2, memory_lossless=2.5,
+               can_cancel=False,
                note="Smaller than JPEG at the same quality, or lossless. Newer apps only."),
-    SaveFormat("avif", "AVIF", ".avif", "vips", quality=80, lossless=True, icc=True, max_side=16384,
+    SaveFormat("avif", "AVIF", ".avif", "vips", quality=80, lossless=True, icc=True, lossless_icc=False,
+               max_side=16384, memory=9, memory_lossless=14,
                note="Very small files. Slow to write."),
-    SaveFormat("jp2", "JPEG 2000", ".jp2", "array", quality=90, lossless=True,
+    SaveFormat("jp2", "JPEG 2000", ".jp2", "array", quality=90, lossless=True, memory=11, can_cancel=False,
                note="Used in archives, cinema and medical imaging."),
-    SaveFormat("jxr", "JPEG XR", ".jxr", "array", quality=90, max_side=65535),
-    SaveFormat("gif", "GIF (256 colours)", ".gif", "array", max_side=65535,
+    SaveFormat("jxr", "JPEG XR", ".jxr", "array", quality=90, max_side=65535, memory=0.7, can_cancel=False),
+    SaveFormat("gif", "GIF (256 colours)", ".gif", "array", max_side=65535, memory=4, can_cancel=False,
                note="Only 256 colours: photos will show banding."),
     SaveFormat("bmp", "BMP (uncompressed)", ".bmp", "array", max_side=32767),
     SaveFormat("tga", "TGA (uncompressed)", ".tga", "array", max_side=65535),
-    SaveFormat("qoi", "QOI (lossless, fast)", ".qoi", "array"),
+    SaveFormat("qoi", "QOI (lossless, fast)", ".qoi", "array", max_pixels=399_999_999,  # the format's own limit
+               memory=1.6, can_cancel=False),
     SaveFormat("ppm", "PPM (uncompressed)", ".ppm", "array"),
     SaveFormat("fits", "FITS (astronomy)", ".fits", "array",
                note="8-bit RGB cube for astronomy software."),
     SaveFormat("pdf", "PDF (one page)", ".pdf", "array", quality=95, max_side=65500,    # the page is a JPEG
+               memory=1.5, can_cancel=False,
                note="A single page at the size and PPI chosen."),
     SaveFormat("ico", "ICO (Windows icon)", ".ico", "array",
                note="Shrunk onto a square 256 px icon."),
@@ -1912,10 +1992,52 @@ EXT_TO_KEY = {f.ext: f.key for f in SAVE.values()}
 EXT_TO_KEY.update({".jpeg": "jpeg", ".jpe": "jpeg", ".jfif": "jpeg", ".tiff": "tiff", ".fit": "fits",
                    ".fts": "fits", ".j2k": "jp2", ".wdp": "jxr", ".hdp": "jxr"})
 
+STREAMED = ("tiff", "png", "jpeg")  # libvips writes these a strip at a time, however big, in next to no memory
+BANDED = ("png", "fits") + RAW_KEYS  # written from the array a band at a time: a crop is never copied whole
+
 
 def format_for_path(path):
     """The SaveFormat a file name's extension asks for, or None."""
     return SAVE.get(EXT_TO_KEY.get(os.path.splitext(path)[1].lower()))
+
+
+# ---------------------------------------------------------------------------
+# Encoder settings. Everything that decides speed, size and quality is here,
+# one function or constant per format; q is the quality asked for (1-100).
+# ---------------------------------------------------------------------------
+
+JPEG_OPTIMIZE_FROM = 98             # quality from which optimised Huffman tables are worth their time
+JPEG_OPTIMIZE_MAX = 50_000_000      # pixels; a bigger picture is never given them
+PNG_LEVEL = 6                       # zlib level, in write_png and in libvips alike
+TIFF_CLASSIC_MAX = 2_800_000_000    # raw bytes from which a TIFF is written as BigTIFF
+WEBP_LOSSLESS_Q = 0                 # lossless WebP: libwebp's effort setting, not a quality
+JP2_CHECK_MAX = 64_000_000          # pixels up to which a lossless JPEG 2000 is read back before it is kept
+
+
+def jpeg_settings(q, pixels):
+    # 4:4:4 keeps full colour detail. Optimised Huffman tables make the file 4%
+    # (quality 98) to 8% (100) smaller, but libjpeg then keeps every coefficient
+    # in memory, four times the picture, and takes 2.6 times as long: worth it
+    # for an ordinary picture at top quality, never for a huge one.
+    return dict(Q=q, subsample_mode="off",
+                optimize_coding=q >= JPEG_OPTIMIZE_FROM and pixels <= JPEG_OPTIMIZE_MAX)
+
+
+def webp_settings(q, lossless):
+    if lossless:
+        # In this mode libwebp reads Q as how hard to try, not as a quality:
+        # passing the quality box's 90 took 3.5 times as long for a file 0.5% smaller.
+        return dict(lossless=True, Q=WEBP_LOSSLESS_Q, effort=2)
+    return dict(Q=q, effort=2)
+
+
+def avif_settings(q, lossless):
+    # (A lossless AVIF holds the red, green and blue numbers as they are. libvips
+    # then writes either a colour profile or the tag that says so, never both,
+    # and without the tag Windows' own decoder shows wrong colours: so the
+    # lossless kind goes out with no profile, as sRGB. See save_vips.)
+    return dict(compression="av1", Q=q, lossless=bool(lossless), effort=3,
+                subsample_mode="off" if q >= 90 or lossless else "auto")
 
 
 def jxl_distance(quality):
@@ -1927,21 +2049,78 @@ def jxl_distance(quality):
     return 53 / 3000 * quality * quality - 23 / 20 * quality + 25
 
 
+def jxl_settings(q, lossless):
+    if lossless or q >= 100:
+        return dict(lossless=True, effort=3)
+    return dict(distance=jxl_distance(q), effort=3)
+
+
+def jp2_settings(q, lossless):
+    if lossless or q >= 100:
+        # mct (OpenJPEG's colour transform) stays off: with it on, the lossless
+        # mode wrote files that decode to quite different pixels for some
+        # pictures (flat saturated colour next to detail), without any error.
+        # Off, the file is as small or smaller.
+        return dict(reversible=True, mct=False)
+    return dict(level=26 + q * 0.24)    # level is the signal-to-noise ratio to aim for, in dB
+
+
+def jxr_settings(q):
+    return dict(level=q / 100)
+
+
+def pdf_settings(q):
+    return dict(quality=q, subsampling=0)   # the page is a JPEG: 4:4:4, like the JPEGs this app writes
+
+
+def tiff_strip_rows(width):
+    """About 4 MB a strip, in a height the loader's 128-row bands divide evenly."""
+    rows = (4 << 20) // (width * 3)
+    return min(512, rows // 128 * 128) if rows >= 128 else max(16, 1 << (max(rows, 1).bit_length() - 1))
+
+
+# ---------------------------------------------------------------------------
+# Saving
+# ---------------------------------------------------------------------------
+
+_VIPS_HEADER = ("width", "height", "bands", "format", "coding", "interpretation", "xoffset", "yoffset",
+                "xres", "yres", "filename")
+
+
+def _only_profile(image, profile=True):
+    """The libvips image with nothing of its source's metadata but the colour profile."""
+    extra = [name for name in image.get_fields()
+             if name not in _VIPS_HEADER and not (profile and name == "icc-profile-data")]
+    if extra:
+        image = image.copy()
+        for name in extra:
+            image.remove(name)
+    return image
+
+
 def save_vips(fmt, image, path, quality=90, lossless=False):
-    """Save a libvips image; libvips pulls the pixels through as it writes."""
+    """Save a libvips image; libvips pulls the pixels through as it writes.
+
+    Of the source's metadata only the colour profile goes into the file, with
+    the resolution, which is the image's own. The source's EXIF is left out:
+    its orientation tag would turn a picture that is saved the way it was
+    shown, and a file made from pixels in memory has none to give anyway.
+    (libvips' own way of leaving it out, keep="icc", also leaves the
+    resolution out of a JPEG, so the fields are taken off the image instead.)
+    """
     q = int(min(100, max(1, quality)))
-    if fmt.key == "jpeg":
-        # 4:4:4 keeps full colour detail; optimised Huffman tables cost time
-        # and only pay off (about 10% smaller) near the top of the range.
-        image.jpegsave(path, Q=q, subsample_mode="off", optimize_coding=q >= 98)
-    elif fmt.key == "webp":
-        image.webpsave(path, Q=q, lossless=bool(lossless), effort=2)
-    elif fmt.key == "avif":
-        image.heifsave(path, compression="av1", Q=q, lossless=bool(lossless), effort=3,
-                       subsample_mode="off" if q >= 90 or lossless else "auto")
-    elif fmt.key == "png":
-        image.pngsave(path, compression=6)
-    elif fmt.key == "tiff":
+    key = fmt.key
+    # A lossless AVIF goes out without a profile: see avif_settings.
+    image = _only_profile(image, profile=not (key == "avif" and lossless))
+    if key == "jpeg":
+        image.jpegsave(path, **jpeg_settings(q, image.width * image.height))
+    elif key == "webp":
+        image.webpsave(path, **webp_settings(q, lossless))
+    elif key == "avif":
+        image.heifsave(path, **avif_settings(q, lossless))
+    elif key == "png":
+        image.pngsave(path, compression=PNG_LEVEL)
+    elif key == "tiff":
         image.tiffsave(path, compression="lzw", predictor="horizontal", resunit="inch",
                        xres=image.xres, yres=image.yres, bigtiff=True)
     else:
@@ -1955,24 +2134,26 @@ def save_array(fmt, arr, path, icc=None, ppi=96.0, quality=90, lossless=False, t
     h, w = arr.shape[:2]
     key = fmt.key
     if key == "png":
-        write_png(path, arr, icc=icc, ppi=ppi, threads=threads, cancel=cancel,
+        write_png(path, arr, icc=icc, ppi=ppi, threads=threads, level=PNG_LEVEL, cancel=cancel,
                   on_progress=on_progress)
         return
     if key == "tiff":
         import tifffile
-        raw = h * w * 3
-        # About 4 MB a strip, in a height the loader's 128-row bands divide evenly.
-        rows = (4 << 20) // (w * 3)
-        rows = min(512, rows // 128 * 128) if rows >= 128 else max(16, 1 << (max(rows, 1).bit_length() - 1))
         if on_progress is not None:
             on_progress(-1)
+        # LZW makes data it can't compress up to 1.4 times bigger, so a classic
+        # TIFF (4 GB at most) is only safe while the raw pixels are well under that.
         tifffile.imwrite(path, arr, photometric="rgb", compression="lzw", predictor=True,
-                         rowsperstrip=rows, maxworkers=threads, iccprofile=bytes(icc) if icc else None,
+                         rowsperstrip=tiff_strip_rows(w), maxworkers=threads,
+                         iccprofile=bytes(icc) if icc else None,
                          resolution=(ppi, ppi), resolutionunit="INCH", metadata=None,
-                         bigtiff=raw > 3_500_000_000)
+                         bigtiff=h * w * 3 > TIFF_CLASSIC_MAX)
         return
     if key == "fits":
         write_fits(path, arr, cancel=cancel, on_progress=on_progress)
+        return
+    if key in RAW_KEYS:
+        write_raw(key, path, arr, ppi=ppi, cancel=cancel, on_progress=on_progress)
         return
     if on_progress is not None:
         on_progress(-1)             # these encoders report nothing until they finish
@@ -1980,37 +2161,38 @@ def save_array(fmt, arr, path, icc=None, ppi=96.0, quality=90, lossless=False, t
     if key in ("jxl", "jp2", "jxr", "qoi"):
         import imagecodecs
         if key == "jxl":
-            if lossless or q >= 100:
-                data = imagecodecs.jpegxl_encode(arr, lossless=True, effort=3, numthreads=threads)
-            else:
-                data = imagecodecs.jpegxl_encode(arr, distance=jxl_distance(q), effort=3,
-                                                 numthreads=threads)
+            data = imagecodecs.jpegxl_encode(arr, numthreads=threads, **jxl_settings(q, lossless))
         elif key == "jp2":
-            if lossless or q >= 100:
-                data = imagecodecs.jpeg2k_encode(arr, codecformat="jp2", reversible=True,
-                                                 numthreads=threads)
-            else:   # level is the target signal-to-noise ratio in dB
-                data = imagecodecs.jpeg2k_encode(arr, level=26 + q * 0.24, codecformat="jp2",
-                                                 numthreads=threads)
+            settings = jp2_settings(q, lossless)
+            data = imagecodecs.jpeg2k_encode(arr, codecformat="jp2", numthreads=threads, **settings)
+            if settings.get("reversible") and h * w <= JP2_CHECK_MAX:
+                # "Lossless" has to be true. This encoder has been caught getting it
+                # silently wrong (see jp2_settings), so a file small enough to read
+                # back quickly is compared with the pixels before it is kept.
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled()
+                back = imagecodecs.jpeg2k_decode(data, numthreads=threads)
+                if back.shape != arr.shape or not np.array_equal(back, arr):
+                    raise ValueError("The JPEG 2000 encoder made a file that doesn't read back as the same "
+                                     "pixels, so nothing was saved. Save this picture as PNG, TIFF or "
+                                     "lossless JPEG XL instead.")
         elif key == "jxr":
-            data = imagecodecs.jpegxr_encode(arr, level=q / 100, resolution=(ppi, ppi))
+            data = imagecodecs.jpegxr_encode(arr, resolution=(ppi, ppi), **jxr_settings(q))
         else:
             data = imagecodecs.qoi_encode(arr)
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
         with open(path, "wb") as fh:
             fh.write(data)
         return
     from PIL import Image
     image = Image.frombuffer("RGB", (w, h), arr, "raw", "RGB", 0, 1)
-    if key == "bmp":
-        image.save(path, "BMP", dpi=(ppi, ppi))
-    elif key == "tga":
-        image.save(path, "TGA")
-    elif key == "ppm":
-        image.save(path, "PPM")
-    elif key == "gif":
+    if key == "gif":
+        # (libvips' own GIF writer was tried: a decibel or two better, but 1.3
+        # times slower on a 77-megapixel picture and no easier to stop.)
         image.save(path, "GIF")
     elif key == "pdf":
-        image.save(path, "PDF", resolution=float(ppi), quality=q)
+        image.save(path, "PDF", resolution=float(ppi), **pdf_settings(q))
     elif key == "ico":
         # Icons are square: centre the picture on a transparent 256 px tile.
         image.thumbnail((256, 256), Image.Resampling.LANCZOS)

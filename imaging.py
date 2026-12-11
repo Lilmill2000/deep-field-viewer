@@ -843,7 +843,9 @@ class ImageStore:
         self.icc = img.get("icc-profile-data") if img.get_typeof("icc-profile-data") else None
         self.bits = {"uchar": 8, "char": 8, "ushort": 16, "short": 16}.get(img.format, 32)
         self.grey = img.bands - (1 if img.hasalpha() else 0) == 1
-        ppi = img.xres * 25.4
+        # libvips counts pixels per millimetre in single precision: 300 ppi comes back as
+        # 300.0000023, which the rounding takes off again (as export_image does for a path).
+        ppi = round(img.xres * 25.4, 4)
         self.ppi = sane_ppi(ppi) if ppi > 26 else None   # 25.4 is libvips' stand-in for "not recorded"
         if loader.startswith("svgload"):
             self.ppi = 96.0 * scale     # so that it prints at the size the drawing gives itself
@@ -1500,19 +1502,21 @@ def _remove(path):
             time.sleep(0.1)
 
 
-def colour_plan(icc, colour, fmt, grey=False):
+def colour_plan(icc, colour, fmt, grey=False, lossless=False):
     """What to do about colour when saving: (convert to sRGB?, profile to embed, note).
 
     grey: the source has one colour channel (its pixels are held as R = G = B).
+    lossless: the file is saved without loss (in a format that offers both).
     """
     name = profile_name(icc)
-    srgb = srgb_profile_bytes() if fmt.icc else None
+    carries = fmt.carries_profile(lossless)
+    srgb = srgb_profile_bytes() if carries else None
     if not icc:
-        return False, srgb, "no profile in source; tagged as sRGB" if fmt.icc else "no profile in source"
+        return False, srgb, "no profile in source; tagged as sRGB" if carries else "no profile in source"
     space = bytes(icc[16:20])   # what kind of numbers the profile describes
     if name == "unreadable profile" or (space == b"GRAY" and not grey):
         # Damaged, or a one-channel profile on a colour picture: there is nothing to convert with.
-        return False, srgb, f"{name} can't be used; pixels unchanged" + (", tagged as sRGB" if fmt.icc else "")
+        return False, srgb, f"{name} can't be used; pixels unchanged" + (", tagged as sRGB" if carries else "")
     if space == b"GRAY":        # the file written has three channels, so a grey profile is never kept
         return True, srgb, f"converted {name} to sRGB"
     if space != b"RGB ":
@@ -1520,9 +1524,11 @@ def colour_plan(icc, colour, fmt, grey=False):
         # so the profile no longer describes them.
         return False, srgb, f"converted {name} to sRGB"
     if profile_is_srgb(icc):
-        return False, (icc if fmt.icc else None), f"kept {name}"
+        return False, (icc if carries else None), f"kept {name}"
     if colour == "srgb" or not fmt.icc or not profile_is_print_ready(name):
         return True, srgb, f"converted {name} to sRGB"
+    if not carries:
+        return True, srgb, f"converted {name} to sRGB (a lossless {fmt.name} can't carry another profile)"
     return False, icc, f"kept {name}"
 
 
@@ -1530,8 +1536,114 @@ def check_size(fmt, width, height):
     """Raise ValueError when a format can't hold a picture this big."""
     if fmt.max_side and max(width, height) > fmt.max_side:
         raise ValueError(
-            f"{fmt.label.split(' (')[0]} can't hold more than {fmt.max_side:,} px on a side "
+            f"{fmt.name} can't hold more than {fmt.max_side:,} px on a side "
             f"(this is {width:,} x {height:,}). Use TIFF or PNG, or a smaller size.")
+    if fmt.max_pixels and width * height > fmt.max_pixels:
+        raise ValueError(
+            f"{fmt.name} can't hold more than {fmt.max_pixels:,} pixels in all "
+            f"(this is {width:,} x {height:,} = {width * height:,}). Use TIFF or PNG, or a smaller size.")
+
+
+def _memory_error(fmt, width, height, lossless, need):
+    """The ValueError for a save that needs more memory than is free; it names the formats that would work."""
+    others = []
+    for key in formats.STREAMED:
+        other = formats.SAVE[key]
+        try:
+            check_size(other, width, height)
+        except ValueError:
+            continue
+        if other is not fmt:
+            others.append(other.name)
+    use = others[0] if len(others) == 1 else ", ".join(others[:-1]) + " or " + others[-1]
+    kind = ("lossless " if lossless and fmt.lossless else "") + fmt.name
+
+    def size(count):
+        return f"{count / 1024**3:.1f} GB" if count >= 1024**3 else f"{max(1, round(count / 1024**2)):,} MB"
+
+    spare = available_ram() * RAM_SHARE
+    if need > spare:
+        short = f"but only {size(max(spare, 0))} can be spared right now"
+    else:   # the pixels alone are over IN_RAM_LIMIT
+        short = f"more than this viewer builds in memory for one file ({size(IN_RAM_LIMIT)} of pixels)"
+    return ValueError(
+        f"Saving this as {kind} ({width:,} x {height:,} px) takes about {size(need)} of memory, {short}. "
+        f"{use} can be written however big the picture is: use "
+        f"{'that' if len(others) == 1 else 'one of those'} instead, or save a smaller size.")
+
+
+def check_memory(fmt, width, height, lossless=False, built=False):
+    """Raise ValueError when there isn't the free memory to save a picture this
+    big in this format (the same test export_image makes before it starts).
+
+    built: the picture has to be made first (resampled, turned or converted to
+    sRGB) rather than saved straight from the pixels already loaded.
+    """
+    raw = width * height * 3
+    lossless = bool(lossless and fmt.lossless)
+    if fmt.key in formats.STREAMED:
+        return      # libvips writes these piece by piece when memory is short
+    held = raw if built and fmt.saver == "array" else 0
+    need = fmt.working_memory(raw, lossless) + held
+    if held > IN_RAM_LIMIT or need > available_ram() * RAM_SHARE:
+        raise _memory_error(fmt, width, height, lossless, need)
+
+
+def _check_target(out_path, reading=None):
+    """Raise ValueError, before any work is done, when the finished file could
+    not be put where it was asked for. reading: the file the pixels are being
+    streamed from, if any."""
+    name = os.path.basename(out_path)
+    folder = os.path.dirname(os.path.abspath(out_path))
+    if os.path.isdir(out_path):
+        raise ValueError(f"{name} is a folder, not a file. Save under another name.")
+    if not os.path.isdir(folder):
+        raise ValueError(f"The folder {folder} doesn't exist. Pick another place to save.")
+    if os.path.exists(out_path):
+        if reading and os.path.samefile(out_path, reading):
+            raise ValueError(f"{name} is the picture being saved: it is too big for memory, so it is read "
+                             "from that file while the new one is written. Save under another name.")
+        if not os.access(out_path, os.W_OK):
+            raise ValueError(f"{name} is marked read-only, so it can't be replaced. Save under another "
+                             "name, or clear Read-only in the file's Properties first.")
+        try:
+            # Windows won't rename a file some program holds open, not even to its
+            # own name; and what can't be renamed can't be replaced either.
+            os.rename(out_path, out_path)
+        except OSError:
+            raise ValueError(_IN_USE.format(name=name)) from None
+    part = out_path + ".part"
+    try:
+        with open(part, "wb"):
+            pass
+        os.remove(part)
+    except OSError as exc:
+        raise ValueError(f"Can't save into the folder {folder} ({exc.strerror or exc}). "
+                         "Pick another place to save.") from None
+
+
+_IN_USE = ("{name} can't be replaced: it is open in another program. Close it there, or save under "
+           "another name.")
+
+
+def _replace(part, out_path):
+    """Put the finished file in place of the old one. If Windows won't have
+    it, the finished file is deleted (it would be left behind for good, at
+    full size) and the reason given."""
+    for attempt in range(5):
+        try:
+            os.replace(part, out_path)
+            return
+        except PermissionError:
+            time.sleep(0.05 * (attempt + 1))    # a virus scanner can hold a brand-new file for a moment
+        except OSError:
+            break
+    _remove(part)
+    name = os.path.basename(out_path)
+    if os.path.exists(out_path) and not os.access(out_path, os.W_OK):
+        raise ValueError(f"{name} is marked read-only, so it can't be replaced. Save under another "
+                         "name, or clear Read-only in the file's Properties first.")
+    raise ValueError(_IN_USE.format(name=name))
 
 
 def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=0.0, fmt="jpeg",
@@ -1557,7 +1669,13 @@ def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=
               profile are always converted.
     linear    average in linear light when downsampling
     on_progress(percent): -1 means "working, can't say how far along"
-    Returns a dict describing what was written.
+    cancel    a threading.Event; set it to stop. Formats whose SaveFormat says
+              can_cancel=False only notice once their encoder has finished.
+    Returns a dict describing what was written. The file carries the colour
+    profile and the resolution, and nothing else of the source's metadata.
+    Raises ValueError, in words meant for the user, when the picture can't be
+    saved as asked: too big for the format or for free memory, or the file
+    can't be written there.
     """
     started = time.time()
     if fmt not in formats.SAVE:
@@ -1600,6 +1718,8 @@ def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=
         img = _vips_open(path, store is None or not store.warning, access="sequential")
         grey = img.bands - (1 if img.hasalpha() else 0) == 1
         # The same road to 8-bit sRGB as the loader takes, so the file matches the screen.
+        # (A picture this big is shown as it is stored; formats.save_vips sees to it
+        # that the tag which would have other programs turn the saved file stays behind.)
         img = _to_srgb8(img)
     icc = img.get("icc-profile-data") if img.get_typeof("icc-profile-data") else None
 
@@ -1618,16 +1738,24 @@ def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=
         else:   # a path: libvips has read what the file records (25.4 is its "not recorded")
             own = round(img.xres * 25.4, 4) if img.xres * 25.4 > 26 else None
         ppi_tag = sane_ppi(own) or 96.0
-    convert, embed, colour_note = colour_plan(icc, colour, spec, grey)
+    convert, embed, colour_note = colour_plan(icc, colour, spec, grey, lossless)
     threads = worker_count()
     part = out_path + ".part"
     raw = out_w * out_h * 3
+    working = spec.working_memory(raw, lossless)
+
+    def room(held=0):
+        """True when the encoder's working memory, and `held` bytes of pixels made for it, are free."""
+        return working + held <= available_ram() * RAM_SHARE
+
+    # Better to hear now that the file can't go there than after a long encode.
+    _check_target(out_path, None if in_ram else path)
 
     def finish(resampled):
         if cancel is not None and cancel.is_set():
             _remove(part)
             raise Cancelled()
-        os.replace(part, out_path)
+        _replace(part, out_path)
         return {"path": out_path, "width": out_w, "height": out_h, "ppi": ppi_tag,
                 "bytes": os.path.getsize(out_path), "seconds": time.time() - started,
                 "resampled": resampled, "colour": colour_note, "from_ram": in_ram,
@@ -1647,9 +1775,27 @@ def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=
     if in_ram and is_level(angle) and not convert and spec.saver == "array":
         x, y, w, h = axis_crop_pixels(box, store.width, store.height)
         if (w, h) == (out_w, out_h):
-            img = None
-            save_pixels(store.full[y:y + h, x:x + w], on_progress)
-            return finish(False)
+            view = store.full[y:y + h, x:x + w]
+            # (Most encoders want one unbroken block, so for them a crop narrower than the picture is copied.)
+            copied = 0 if view.flags.c_contiguous or spec.key in formats.BANDED else raw
+            if room(copied):
+                img = None
+                save_pixels(view, on_progress)
+                return finish(False)
+            if spec.key not in formats.STREAMED:
+                raise _memory_error(spec, out_w, out_h, lossless, working + copied)
+            view = None     # PNG and TIFF go on to be written by libvips, piece by piece
+
+    # Memory is looked at before the picture is made, not after: an "array"
+    # format is handed all its pixels at once (`raw` bytes), then needs its own
+    # working memory on top; a "vips" format only the latter.
+    stream = spec.saver == "vips"
+    if not stream and (raw > IN_RAM_LIMIT or not room(raw)):
+        if spec.key not in formats.STREAMED:
+            raise _memory_error(spec, out_w, out_h, lossless, working + raw)
+        stream = True
+    elif stream and not room():
+        raise _memory_error(spec, out_w, out_h, lossless, working)
 
     temp = None
     try:
@@ -1658,14 +1804,7 @@ def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=
             img = img.extract_area(x, y, w, h)
             resampled = (out_w, out_h) != (w, h)
             if resampled:
-                use_linear = linear and out_w < w
-                if use_linear:
-                    img = img.colourspace("scrgb")
-                img = img.resize(out_w / w, vscale=out_h / h, kernel="lanczos3")
-                if use_linear:
-                    img = img.colourspace("srgb")
-                if (img.width, img.height) != (out_w, out_h):
-                    img = img.gravity("centre", out_w, out_h, extend="copy")
+                img = _resized(img, out_w, out_h, linear)
             save_progress = on_progress
         else:
             resampled = True
@@ -1689,13 +1828,6 @@ def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=
         res = ppi_tag / 25.4  # libvips stores resolution in pixels per mm
         img = img.copy(xres=res, yres=res)
 
-        stream = spec.saver == "vips"
-        if not stream and raw > min(IN_RAM_LIMIT, available_ram() * RAM_SHARE):
-            if spec.key not in ("png", "tiff"):
-                raise ValueError(
-                    f"A {spec.label.split(' (')[0]} this big ({out_w:,} x {out_h:,} px) has to be "
-                    f"built in memory, and {raw / 1024**3:.1f} GB isn't free. Use TIFF, PNG or JPEG.")
-            stream = True
         if stream:
             _watch(img, save_progress, cancel)
             _evaluate(lambda: formats.save_vips(spec, img, part, quality=quality,
@@ -1714,16 +1846,49 @@ def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=
             _remove(temp)
 
 
+def _enlarged(img, sx, sy, out_w, out_h):
+    """img made sx by sy times bigger (each 1 or more), bicubic, as exactly out_w x out_h.
+
+    libvips' own resize, when it enlarges, puts every pixel half an output
+    pixel too far right and down: it tells its affine step where the input's
+    pixel centres are (idx, idy = 0.5) but not the output's. Here both are
+    said, so the middle of the picture stays the middle.
+    """
+    return img.affine([sx, 0, 0, sy], interpolate=pyvips.Interpolate.new("bicubic"),
+                      oarea=[0, 0, out_w, out_h], idx=0.5, idy=0.5, odx=-0.5, ody=-0.5, extend="copy")
+
+
+def _resized(img, out_w, out_h, linear):
+    """img resampled to exactly out_w x out_h: Lanczos when made smaller, bicubic when made bigger."""
+    w, h = img.width, img.height
+    sx, sy = out_w / w, out_h / h
+    use_linear = linear and out_w < w
+    if use_linear:
+        img = img.colourspace("scrgb")
+    if sx < 1 or sy < 1:    # (libvips' shrinking is exact; a side that is to grow is left for below)
+        img = img.resize(min(sx, 1.0), vscale=min(sy, 1.0), kernel="lanczos3")
+    if sx > 1 or sy > 1:
+        wide, high = (out_w if sx > 1 else img.width), (out_h if sy > 1 else img.height)
+        img = _enlarged(img, wide / img.width, high / img.height, wide, high)
+    if use_linear:
+        img = img.colourspace("srgb")
+    if (img.width, img.height) != (out_w, out_h):
+        img = img.gravity("centre", out_w, out_h, extend="copy")
+    return img
+
+
 def _turned_crop(img, box, angle, out_w, out_h, linear, temp, in_ram, on_progress, cancel):
     """Straightened, resampled copy of a turned box. Returns (image, temp file or None).
 
-    The upright area around the box is first resized to the output scale
-    (Lanczos, the same as a level crop); the turn is then done on that much
-    smaller image with bicubic interpolation. The resized area is held in RAM
-    when it fits, otherwise in a temporary file.
+    Made smaller: the upright area around the box is first resized to the
+    output scale (Lanczos, the same as a level crop), and the turn is then done
+    on that much smaller image with bicubic interpolation. Made bigger: the
+    turn and the enlarging are one bicubic step from the area's own pixels.
+    The area is held in RAM when it fits, otherwise in a temporary file.
     """
     cx, cy, w, h = box
     scale = out_w / w
+    shrink = scale < 1 - 1e-9
     ex, ey = box_extent(w, h, angle)
     margin = max(8, math.ceil(4 / scale))  # room for the resampling kernels
     x0 = max(0, math.floor(cx - ex - margin))
@@ -1732,10 +1897,10 @@ def _turned_crop(img, box, angle, out_w, out_h, linear, temp, in_ram, on_progres
     y1 = min(img.height, math.ceil(cy + ey + margin))
     region = img.extract_area(x0, y0, x1 - x0, y1 - y0)
 
-    use_linear = linear and scale < 1
+    use_linear = linear and shrink
     if use_linear:
         region = region.colourspace("scrgb")
-    if abs(scale - 1) > 1e-9:
+    if shrink:
         region = region.resize(scale, kernel="lanczos3")
     if use_linear:
         region = region.colourspace("srgb")
@@ -1748,13 +1913,16 @@ def _turned_crop(img, box, angle, out_w, out_h, linear, temp, in_ram, on_progres
         mid = pyvips.Image.new_from_file(temp)
     region = None
 
-    # Box centre in the resized image, as a pixel index (pixel k is centred on k).
-    mx = (cx - x0) * scale - 0.5
-    my = (cy - y0) * scale - 0.5
+    # Box centre in the area just made, as a pixel index (pixel k is centred on
+    # k), and what is still to be scaled: nothing if the area was shrunk above.
+    done = scale if shrink else 1.0
+    grow = scale / done
+    mx = (cx - x0) * done - 0.5
+    my = (cy - y0) * done - 0.5
     t = math.radians(angle)
     c, s = math.cos(t), math.sin(t)
     # Forward transform: the box's own axes (cos, sin) and (-sin, cos) become x and y.
-    a, b, cc, d = c, s, -s, c
+    a, b, cc, d = c * grow, s * grow, -s * grow, c * grow
     odx = (out_w / 2 - 0.5) - (a * mx + b * my)
     ody = (out_h / 2 - 0.5) - (cc * mx + d * my)
     turned = mid.affine([a, b, cc, d], oarea=[0, 0, out_w, out_h], odx=odx, ody=ody,
