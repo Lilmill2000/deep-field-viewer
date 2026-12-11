@@ -14,7 +14,8 @@ Reading   TIFF and FITS have their own parallel loaders in imaging.py. JPEG,
 Writing   SAVE lists every output format. "vips" formats are streamed by
           libvips; "array" formats get the finished pixels as a numpy array.
           PNG is written by write_png below, which compresses on every core;
-          BMP, TGA and PPM by write_raw, a band of rows at a time. Each
+          JPEG by jpeg_parallel, likewise, when dfv_core.dll is there (see
+          saver()); BMP, TGA and PPM by write_raw, a band of rows at a time. Each
           encoder's settings are in one place: the *_settings functions.
 """
 
@@ -1779,9 +1780,20 @@ def write_png(path, arr, icc=None, ppi=None, threads=8, level=6, cancel=None, on
     when `cancel` is set, and deletes a file it could not finish.
     """
     if native.available:
-        native.png_write(path, arr, icc=icc, ppi=ppi, threads=threads, effort=PNG_EFFORT,
-                         cancel=cancel, on_progress=on_progress)
-        return
+        shown = [0.0]
+
+        def report(percent):
+            shown[0] = max(shown[0], percent)
+            if on_progress is not None:
+                on_progress(percent)
+        try:
+            native.png_write(path, arr, icc=icc, ppi=ppi, threads=threads, effort=PNG_EFFORT,
+                             cancel=cancel, on_progress=report)
+            return
+        except MemoryError:
+            pass    # (it deletes what it began) the Python writer below makes do with less memory
+        if on_progress is not None:     # the progress bar goes on from where the DLL left it, not back
+            on_progress = lambda p, tell=on_progress, start=shown[0]: tell(start + p * (100 - start) / 100)
     h, w = arr.shape[:2]
     stride = w * 3
     rows_per = 128 * max(1, min(32, (4 << 20) // (stride * 128)))
@@ -1869,6 +1881,25 @@ def png_size_impossible(path):
     width, height, depth, colour = struct.unpack(">IIBB", head[16:26])
     samples = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(colour, 1)
     return (width, height) if height * max(1, width * samples * depth // 8) > size * 1032 else None
+
+
+def png_is_animated(path):
+    """True when a PNG has an acTL chunk before its pixels (an APNG, whatever it
+    is called). Only chunk headers are read."""
+    try:
+        with open(path, "rb") as fh:
+            if fh.read(8) != b"\x89PNG\r\n\x1a\n":
+                return False
+            for _ in range(10_000):         # (a file of nothing but chunk headers ends this too)
+                head = fh.read(8)
+                if len(head) < 8 or head[4:] == b"IDAT":
+                    return False
+                if head[4:] == b"acTL":
+                    return True
+                fh.seek(struct.unpack(">I", head[:4])[0] + 4, os.SEEK_CUR)
+    except OSError:
+        pass
+    return False
 
 
 def read_png_slabs(path):
@@ -2011,8 +2042,9 @@ class SaveFormat:
 # was already loaded, over the picture's own 233 MB; checked again at 30000 x
 # 20000 for the formats that can hold that, and the larger figure kept. PNG and
 # TIFF keep a fixed set of buffers per thread whatever the size, so theirs is
-# the 600-megapixel figure. (JPEG: nothing to speak of; with optimised tables,
-# which only pictures under 50 megapixels get, four times that small picture.)
+# the 600-megapixel figure. (JPEG: nothing to speak of from jpeg_parallel, nor
+# from libvips' one pass; libvips' optimised tables, which only pictures under
+# 50 megapixels get, take four times that small picture.)
 SAVE = {f.key: f for f in (
     SaveFormat("jpeg", "JPEG", ".jpg", "vips", quality=95, icc=True, max_side=65500,    # libjpeg's own limit
                note="Opens everywhere. What print labs expect."),
@@ -2052,12 +2084,26 @@ EXT_TO_KEY.update({".jpeg": "jpeg", ".jpe": "jpeg", ".jfif": "jpeg", ".tiff": "t
                    ".fts": "fits", ".j2k": "jp2", ".wdp": "jxr", ".hdp": "jxr"})
 
 STREAMED = ("tiff", "png", "jpeg")  # libvips writes these a strip at a time, however big, in next to no memory
-BANDED = ("png", "fits") + RAW_KEYS  # written from the array a band at a time: a crop is never copied whole
+BANDED = ("png", "fits", "jpeg") + RAW_KEYS  # written from the array a band at a time: a crop is never copied whole
 
 
 def format_for_path(path):
     """The SaveFormat a file name's extension asks for, or None."""
     return SAVE.get(EXT_TO_KEY.get(os.path.splitext(path)[1].lower()))
+
+
+def saver(fmt):
+    """How a picture held in memory is written in this format: "array" (the
+    pixels go to save_array) or "vips" (libvips pulls them through as it
+    writes). JPEG is an "array" format while dfv_core.dll has its JPEG encoder:
+    jpeg_parallel then writes it on every core, Huffman tables optimised for
+    the picture, with restart markers that let this app read it back on every
+    core too. Without the DLL libvips writes it, as it always has (in one
+    pass, optimised at top quality: see jpeg_settings). Pictures too big to
+    hold are streamed by libvips either way (see imaging.export_image)."""
+    if fmt.key == "jpeg" and native.available and native.extras:
+        return "array"
+    return fmt.saver
 
 
 # ---------------------------------------------------------------------------
@@ -2082,6 +2128,20 @@ def jpeg_settings(q, pixels):
     # for an ordinary picture at top quality, never for a huge one.
     return dict(Q=q, subsample_mode="off",
                 optimize_coding=q >= JPEG_OPTIMIZE_FROM and pixels <= JPEG_OPTIMIZE_MAX)
+
+
+def jpeg_parallel_settings(q, pixels):
+    """The same JPEG as jpeg_settings asks libvips for (quality, chroma kept
+    whole: 4:4:4), written by jpeg_parallel on every core. Its Huffman tables
+    are always optimised: with dfv_core.dll that costs about a sixth more time
+    and no memory to speak of, where libjpeg's own optimising pass takes four
+    times the picture's memory and two and a half times as long (hence
+    JPEG_OPTIMIZE_FROM and _MAX, which only libvips' road needs). The tables
+    come from the symbols of every 8th strip, within 0.1% of the smallest file;
+    the pixels are those of a one-pass libjpeg encode either way."""
+    vips = jpeg_settings(q, pixels)
+    return dict(quality=vips["Q"], subsampling="444" if vips["subsample_mode"] == "off" else "420",
+                optimize=True)
 
 
 def webp_settings(q, lossless):
@@ -2212,6 +2272,29 @@ def save_array(fmt, arr, path, icc=None, ppi=96.0, quality=90, lossless=False, t
         return
     if key == "fits":
         write_fits(path, arr, cancel=cancel, on_progress=on_progress)
+        return
+    if key == "jpeg":
+        # On every core, rows read in place (see saver(): without dfv_core.dll
+        # export_image has libvips write JPEGs, and this road, still correct,
+        # would only have the standard Huffman tables).
+        import jpeg_parallel
+        settings = jpeg_parallel_settings(q, h * w)
+        shown = [0.0]
+
+        def report(percent):
+            shown[0] = max(shown[0], percent)       # (never back, if it has to start again)
+            if on_progress is not None:
+                on_progress(shown[0])
+        try:
+            jpeg_parallel.encode(arr, path, icc=icc, ppi=ppi, threads=threads, cancel=cancel,
+                                 on_progress=report, **settings)
+        except (ValueError, MemoryError):
+            # dfv_core.dll turned the optimised encode down (encode deletes what it
+            # began): libjpeg-turbo's own strips, with the standard tables, need
+            # nothing from it. Anything wrong with the pixels themselves is raised again.
+            settings["optimize"] = False
+            jpeg_parallel.encode(arr, path, icc=icc, ppi=ppi, threads=threads, cancel=cancel,
+                                 on_progress=report, **settings)
         return
     if key in RAW_KEYS:
         write_raw(key, path, arr, ppi=ppi, cancel=cancel, on_progress=on_progress)

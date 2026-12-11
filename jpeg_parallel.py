@@ -154,15 +154,33 @@ def _segment(marker, payload):
     return b"\xff" + bytes([marker]) + struct.pack(">H", len(payload) + 2) + payload
 
 
+def _exif_resolution(ppi):
+    """An Exif block saying the picture is upright and has `ppi` pixels per inch,
+    the way libvips writes one: thousandths of a pixel, as far as 32 bits go."""
+    scale = 1000 if ppi * 1000 < 2**32 else 1
+    value = max(1, min(2**32 - 1, round(ppi * scale)))
+    # Little-endian TIFF: one directory of four entries at byte 8, the two
+    # resolutions (numerator, denominator) right after it, at bytes 62 and 70.
+    tiff = b"II*\0" + struct.pack("<I", 8) + struct.pack("<H", 4)
+    tiff += struct.pack("<HHIHH", 0x0112, 3, 1, 1, 0)          # Orientation: as stored
+    tiff += struct.pack("<HHII", 0x011A, 5, 1, 62)             # XResolution
+    tiff += struct.pack("<HHII", 0x011B, 5, 1, 70)             # YResolution
+    tiff += struct.pack("<HHIHH", 0x0128, 3, 1, 2, 0)          # ResolutionUnit: inches
+    tiff += struct.pack("<I", 0) + struct.pack("<IIII", value, scale, value, scale)
+    return b"Exif\0\0" + tiff
+
+
 def _file_header(strip, segs, width, height, icc, ppi, restart, huffman=None):
-    """The joined file's header: JFIF, the colour profile, then the tables of
-    `strip` (a JPEG libjpeg wrote with the same settings) with the full size
-    written into its frame header. `huffman`, a list of DHT payloads, takes
-    the place of the strip's own Huffman tables."""
+    """The joined file's header: the resolution, the colour profile, then the
+    tables of `strip` (a JPEG libjpeg wrote with the same settings) with the
+    full size written into its frame header. `huffman`, a list of DHT
+    payloads, takes the place of the strip's own Huffman tables."""
     out = [b"\xff\xd8"]
     if ppi:
-        density = int(min(65535, max(1, round(ppi))))
-        out.append(_segment(0xE0, b"JFIF\0\x01\x01\x01" + struct.pack(">HH", density, density) + b"\0\0"))
+        # In an Exif block, as libvips records it, not in the JFIF header: that
+        # holds whole numbers up to 65,535 only (72.4 ppi would read back as 72,
+        # and a slide scanner's 101,600 not at all).
+        out.append(_segment(0xE1, _exif_resolution(float(ppi))))
     else:
         out.append(_segment(0xE0, b"JFIF\0\x01\x01\x00\x00\x01\x00\x01\0\0"))
     if icc:
@@ -216,7 +234,9 @@ def encode(arr, path, quality=90, subsampling="444", icc=None, ppi=None, threads
     subsampling  '444' (full colour detail), '422' or '420' (also '440', '411'
                  without optimize)
     icc          colour profile bytes to embed, or None
-    ppi          resolution recorded in the JFIF header, or None
+    ppi          resolution to record, or None. It goes into an Exif block, as
+                 libvips writes it (fractions kept); the file then has no JFIF
+                 header, as libvips' JPEGs have none.
     cancel       threading.Event; formats.Cancelled is raised soon after it is set
     on_progress  called with a percentage as the work goes on
     optimize     False: the standard Huffman tables (fastest).
@@ -421,8 +441,9 @@ def _encode_native(fh, pool, job, mode):
 # Reading
 # ---------------------------------------------------------------------------
 
-def _exif_orientation(exif):
-    """The Orientation tag (1-8) from an Exif block's first directory."""
+def _exif_facts(exif):
+    """(Orientation 1-8, pixels per inch or None) from an Exif block's first directory."""
+    turn, res, unit = 1, None, 2
     try:
         order = {b"II": "<", b"MM": ">"}[exif[:2]]
         (ifd,) = struct.unpack(order + "I", exif[4:8])
@@ -432,10 +453,17 @@ def _exif_orientation(exif):
             tag, kind = struct.unpack(order + "HH", entry[:4])
             if tag == 0x0112 and kind == 3:
                 value = struct.unpack(order + "H", entry[8:10])[0]
-                return value if 1 <= value <= 8 else 1
+                turn = value if 1 <= value <= 8 else 1
+            elif tag == 0x011A and kind == 5:
+                (at,) = struct.unpack(order + "I", entry[8:12])
+                top, bottom = struct.unpack(order + "II", exif[at:at + 8])
+                res = top / bottom if bottom else None
+            elif tag == 0x0128 and kind == 3:
+                unit = struct.unpack(order + "H", entry[8:10])[0]
     except (KeyError, struct.error):
         pass
-    return 1
+    ppi = res * {2: 1.0, 3: 2.54}[unit] if res and unit in (2, 3) else None
+    return turn, ppi
 
 
 def read_plan(source):
@@ -450,7 +478,8 @@ def read_plan(source):
       bands           1 (grey) or 3 in the file; decode_rows always gives RGB
       subsampling     e.g. '444', '420'
       icc             the embedded colour profile, or None
-      ppi             resolution from the JFIF header, or None
+      ppi             resolution from the Exif block or else the JFIF header
+                      (libvips' order), or None
       orientation     Exif orientation, 1-8 (1: stored upright)
       seg_h           rows that can be decoded on their own start at multiples
                       of this many pixel rows
@@ -552,9 +581,10 @@ def _plan_from(head, segs):
     icc = None
     if icc_parts and sorted(icc_parts) == list(range(1, len(icc_parts) + 1)):
         icc = b"".join(icc_parts[n] for n in sorted(icc_parts))
+    turn, exif_ppi = _exif_facts(exif) if exif else (1, None)
     return {"width": width, "height": height, "bands": bands,
             "subsampling": names.get(ratio, "other") if factors[0] == (hmax, vmax) else "other",
-            "icc": icc, "ppi": ppi, "orientation": _exif_orientation(exif) if exif else 1,
+            "icc": icc, "ppi": exif_ppi or ppi, "orientation": turn,
             "seg_h": seg_h, "context": any(v < vmax for _, v in factors),
             "restart_interval": restart, "intervals": intervals, "warning": None,
             "_head": b"".join(keep), "_hpos": hpos, "_scan": segs[-1][2],
@@ -737,7 +767,10 @@ def decode_rows(plan, data, y0, y1, out, check=True):
     was found. The pixels are there either way: libjpeg-turbo draws what it
     can of a damaged restart interval and says nothing, so the intervals are
     looked at here as well (native.jpeg_check: does each hold exactly its MCUs
-    in exactly its bytes?), for a few percent of the decoding time. That
+    in exactly its bytes?). That walks every Huffman code a second time and
+    costs a fifth to two fifths of the decoding time, the most for files of
+    the highest quality, which have the most codes (10800 x 7200, 4:4:4 on 28
+    threads: 39 -> 48 ms at quality 95, 78 -> 110 ms at 100; 4:2:0 13 %). That
     finds what libjpeg would warn about and a little more: most damage of
     dozens of bytes, about one flipped bit in five. A JPEG has no checksums:
     a bit that only changes a value, or codes that fall back into step, cannot
@@ -759,8 +792,10 @@ def decode_rows(plan, data, y0, y1, out, check=True):
     mcus = min(plan["_mcus"], i1 * restart) - i0 * restart
     try:
         return native.jpeg_check(plan["_head"], piece[len(plan["_head"]):-2], restart, mcus) > 0
-    except ValueError:
-        return False        # tables the check cannot read: it has nothing to say
+    except (ValueError, MemoryError):
+        # Tables the check can't read, or no memory for its own: it has nothing
+        # to say, and the pixels, which are what matters, are decoded already.
+        return False
 
 
 DAMAGED = "This JPEG file is damaged: parts of the picture may be wrong."
