@@ -1508,19 +1508,76 @@ def self_test(image, out_dir):
     few ways into OUTDIR and write self-test.json there. Checks a packaged build
     works without anyone clicking through it."""
     import json
+    import math
     import imaging
+    import numpy as np
+    native, formats = imaging.native, imaging.formats
     report = {"version": __version__, "frozen": bool(FROZEN), "ok": False}
     os.makedirs(out_dir, exist_ok=True)
+
+    def opened(path):
+        back = imaging.ImageStore.open(path)
+        back.done.wait()
+        if back.error:
+            raise back.error
+        return back
+
+    def native_round_trip():
+        """Save a small picture with a soft blob at a known place between pixels
+        as PNG, open it, save a resized and a turned crop of it, open those, and
+        see that the blob is where arithmetic says: every routine dfv_core.dll
+        has in the app (or, without the DLL, what stands in for it) has then
+        had the pixels through it. Returns what did each job."""
+        w, h, bx, by = 600, 400, 300.3, 200.7
+        x, y = np.arange(w)[None, :], np.arange(h)[:, None]
+        blob = np.round(20 + 200 * np.exp(-((x - bx) ** 2 + (y - by) ** 2) / (2 * 9.0 ** 2))).astype(np.uint8)
+        source = os.path.join(out_dir, "native-source.png")
+        formats.write_png(source, np.repeat(blob[:, :, None], 3, 2), ppi=300)
+        layout = formats.read_png_slabs(source)
+        small = opened(source)
+        if small.how != "parallel PNG" or not (small.full[:, :, 0] == blob).all():
+            raise ValueError(f"native-source.png came back wrong ({small.how})")
+        done = {"png": f"dfSL version {layout['version']}, read as {small.how}"}
+        for name, box, angle, size in (("native-resized.png", (300.0, 200.0, 400.0, 300.0), 0.0, (292, 219)),
+                                       ("native-turned.png", (300.0, 200.0, 300.0, 200.0), 10.0, (219, 146))):
+            info = imaging.export_image(small, os.path.join(out_dir, name), box, size, angle=angle, fmt="png")
+            light = opened(info["path"]).full[:, :, 0].astype(float) - 20
+            light[light < 0] = 0
+            yy, xx = np.mgrid[0:size[1], 0:size[0]]
+            t, scale = math.radians(angle), size[0] / box[2]
+            dx, dy = bx + 0.5 - box[0], by + 0.5 - box[1]      # from the box's centre to the blob's
+            want = (size[0] / 2 + (dx * math.cos(t) + dy * math.sin(t)) * scale - 0.5,
+                    size[1] / 2 + (dy * math.cos(t) - dx * math.sin(t)) * scale - 0.5)
+            off = max(abs((xx * light).sum() / light.sum() - want[0]), abs((yy * light).sum() / light.sum() - want[1]))
+            done[name] = {"resampler": info["resampler"], "off_px": round(float(off), 4)}
+            if off > 0.05:
+                raise ValueError(f"{name}: the picture is {off:.3f} px from where it should be")
+            if info["resampler"] != ("dfv_core" if native.available else "libvips"):
+                raise ValueError(f"{name} was resampled by {info['resampler']}, with dfv_core.dll "
+                                 f"{'loaded' if native.available else 'missing'}")
+        return done
+
     try:
         t = time.perf_counter()
-        store = imaging.ImageStore.open(image)
-        store.done.wait()
-        if store.error:
-            raise store.error
+        store = opened(image)
         report["load"] = {"seconds": round(time.perf_counter() - t, 2), "how": store.how,
                           "size": [store.width, store.height], "workers": imaging.worker_count()}
         report["half"] = ("native" if imaging._native_half else
                           "opencv" if imaging.cv2 else "numpy")
+        # Which of the app's own native routines (dfv_core.dll) are doing the work, and what
+        # is standing in for the rest. The app is complete without the DLL, only slower.
+        dll = native.available
+        report["native"] = {
+            "dll": dll, "problem": native.why_unavailable,
+            "cpu": {1: "SSE2", 2: "SSE4.1", 3: "AVX2"}.get(native.cpu_level()) if dll else None,
+            "threads": native.pool_threads() if dll else None,
+            "half": report["half"],
+            "png_write": "native" if dll else "python",
+            "png_read": "native" if dll else "python (version 1 files; version 2 through libvips)",
+            "resize": "native" if dll else "libvips",
+            "turned_crop": "native" if dll else "libvips",
+        }
+        report["native"]["round_trip"] = native_round_trip()
         report["exports"] = []
         for name, angle, aspect, size, fmt in (("print.jpg", 0.0, 1.5, (3600, 2400), "jpeg"),
                                                ("turned.jpg", 12.5, 16 / 9, (1920, 1080), "jpeg"),
@@ -1530,10 +1587,9 @@ def self_test(image, out_dir):
             box = (store.width / 2, store.height / 2, w, w / aspect)
             info = imaging.export_image(store, os.path.join(out_dir, name), box, size, 300,
                                         angle=angle, fmt=fmt)
-            report["exports"].append({k: info[k] for k in ("path", "width", "height", "bytes",
-                                                           "seconds", "colour", "from_ram")})
+            report["exports"].append({k: info[k] for k in ("path", "width", "height", "bytes", "seconds",
+                                                           "colour", "from_ram", "resampler")})
         # Every format: save a piece of the picture, open it again, compare.
-        import numpy as np
         report["formats"] = []
         w, h = min(1600, store.width), min(1200, store.height)
         box = (store.width / 2, store.height / 2, w, h)
@@ -1549,10 +1605,7 @@ def self_test(image, out_dir):
                 entry.update(bytes=info["bytes"], seconds=round(info["seconds"], 3))
                 if key in ("pdf", "ico"):
                     continue   # write-only, or deliberately shrunk
-                back = imaging.ImageStore.open(info["path"])
-                back.done.wait()
-                if back.error:
-                    raise back.error
+                back = opened(info["path"])
                 if (back.width, back.height) != (w, h):
                     raise ValueError(f"{name} came back {back.width} x {back.height}")
                 diff = np.abs(back.full.astype(np.int16) - want)

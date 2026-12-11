@@ -159,6 +159,40 @@ def png_file(width, height, chunks, pixels=None):
             + b"".join(chunks) + png_chunk(b"IDAT", zlib.compress(lines)) + png_chunk(b"IEND", b""))
 
 
+def png_slab_file(pixels, rows_per=128, version=1, icc=None, ppi=None):
+    """The bytes of a PNG in the layout the app's own writers make, built by hand:
+    one IDAT chunk per slab of rows, each ending on a byte boundary, a dfSL chunk
+    with the slab height, and the zlib stream's checksum in a last IDAT of its own.
+
+    version 1: every row filtered with "Sub" (what the Python writer makes).
+    version 2: any filter, but a slab's first row never looks at the row above
+               (what dfv_core.dll makes; here "Sub" on those rows and "Up" on the rest).
+    """
+    h, w = pixels.shape[:2]
+    out = [b"\x89PNG\r\n\x1a\n", png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))]
+    out.append(png_chunk(b"iCCP", b"ICC Profile\0\0" + zlib.compress(icc, 9)) if icc else png_chunk(b"sRGB", b"\0"))
+    if ppi:
+        out.append(png_chunk(b"pHYs", struct.pack(">IIB", round(ppi / 0.0254), round(ppi / 0.0254), 1)))
+    out.append(png_chunk(b"dfSL", struct.pack(">BI", version, rows_per)))
+    adler, prefix = 1, b"\x78\x9c"
+    for y0 in range(0, h, rows_per):
+        flat = pixels[y0:y0 + rows_per].reshape(-1, w * 3)
+        lines = np.empty((flat.shape[0], 1 + w * 3), np.uint8)
+        lines[:, 0] = 1
+        lines[:, 1:4] = flat[:, :3]
+        np.subtract(flat[:, 3:], flat[:, :-3], out=lines[:, 4:])
+        if version == 2 and flat.shape[0] > 1:
+            lines[1:, 0] = 2
+            np.subtract(flat[1:], flat[:-1], out=lines[1:, 1:])
+        deflate = zlib.compressobj(6, zlib.DEFLATED, -15)
+        data = deflate.compress(lines.tobytes())
+        data += deflate.flush(zlib.Z_FINISH if y0 + rows_per >= h else zlib.Z_FULL_FLUSH)
+        adler = zlib.adler32(lines.tobytes(), adler)
+        out.append(png_chunk(b"IDAT", prefix + data))
+        prefix = b""
+    return b"".join(out + [png_chunk(b"IDAT", struct.pack(">I", adler)), png_chunk(b"IEND", b"")])
+
+
 # -- FITS ---------------------------------------------------------------------
 
 def fits_header(cards):

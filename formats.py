@@ -34,6 +34,12 @@ class Cancelled(Exception):
     pass
 
 
+# The app's own native routines (dfv_core.dll). Everything that uses them looks
+# at native.available first and has a slower road for when the DLL is missing.
+# (Imported down here because native.py takes Cancelled from this module.)
+import native   # noqa: E402
+
+
 # ---------------------------------------------------------------------------
 # What can be opened
 # ---------------------------------------------------------------------------
@@ -1756,14 +1762,26 @@ PNG_ICC_MAX = 16 << 20     # no real colour profile comes near this; more is a d
 
 
 def write_png(path, arr, icc=None, ppi=None, threads=8, level=6, cancel=None, on_progress=None):
-    """Write 8-bit RGB as PNG about eight times faster than libpng does.
+    """Write 8-bit RGB as PNG many times faster than libpng does.
 
-    The image is cut into slabs of rows. Each slab is filtered (PNG's "Sub"
-    filter) and deflated on its own thread, ending on a byte boundary, so the
-    pieces simply join into one valid zlib stream that any PNG reader opens.
-    Each slab gets its own IDAT chunk and a small private chunk records the
-    slab height, which lets read_png_slabs load the file back in parallel.
+    The image is cut into slabs of rows. Each slab is filtered and deflated
+    on its own thread, ending on a byte boundary, so the pieces simply join
+    into one valid zlib stream that any PNG reader opens. Each slab gets its
+    own IDAT chunk and a small private chunk (dfSL) records the slab height,
+    which lets read_png_slabs load the file back in parallel.
+
+    dfv_core.dll does the work when it is there (PNG_EFFORT; the best filter
+    for each row, and Huffman coding alone where zlib's matching would only
+    cost bits): its files say dfSL version 2. Without it the Python writer
+    below makes version 1 files (every row filtered with "Sub", zlib `level`),
+    some 10% bigger and several times slower. `arr` may be a view into a
+    bigger picture; neither writer copies it whole. Either raises Cancelled
+    when `cancel` is set, and deletes a file it could not finish.
     """
+    if native.available:
+        native.png_write(path, arr, icc=icc, ppi=ppi, threads=threads, effort=PNG_EFFORT,
+                         cancel=cancel, on_progress=on_progress)
+        return
     h, w = arr.shape[:2]
     stride = w * 3
     rows_per = 128 * max(1, min(32, (4 << 20) // (stride * 128)))
@@ -1798,8 +1816,11 @@ def write_png(path, arr, icc=None, ppi=None, threads=8, level=6, cancel=None, on
                 chunk(fh, b"iCCP", b"ICC Profile\0\0" + zlib.compress(bytes(icc), 9))
             else:
                 chunk(fh, b"sRGB", b"\0")
-            if ppi:
-                per_metre = round(ppi / 0.0254)
+            try:
+                per_metre = round(ppi / 0.0254) if ppi else 0
+            except (TypeError, ValueError, OverflowError):
+                per_metre = 0
+            if 0 < per_metre < 1 << 31:                      # (what PNG allows in the chunk: anything else is left out)
                 chunk(fh, b"pHYs", struct.pack(">IIB", per_metre, per_metre, 1))
             chunk(fh, PNG_SLAB_CHUNK, struct.pack(">BI", 1, rows_per))
             adler, prefix = 1, b"\x78\x9c"                   # zlib header
@@ -1823,6 +1844,13 @@ def write_png(path, arr, icc=None, ppi=None, threads=8, level=6, cancel=None, on
                     on_progress(100 * written / len(starts))
             chunk(fh, b"IDAT", struct.pack(">I", adler))
             chunk(fh, b"IEND", b"")
+    except BaseException:
+        # A file that could not be finished (cancelled, disk full) is not left behind: the DLL does the same.
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
 
@@ -1844,15 +1872,19 @@ def png_size_impossible(path):
 
 
 def read_png_slabs(path):
-    """If a PNG was written by write_png, where its slabs are; otherwise None.
+    """If a PNG was written by write_png and can be read back slab by slab here,
+    where its slabs are; otherwise None, and the file is opened like any other PNG.
 
-    Returns {'width', 'height', 'rows_per', 'icc', 'ppi', 'slabs': [(offset, length), ...]}.
+    Returns {'width', 'height', 'rows_per', 'version', 'icc', 'ppi',
+    'slabs': [(offset, length), ...]}. Version 1 files (every row filtered with
+    "Sub") are read with or without dfv_core.dll; version 2 files (any filter)
+    only with it. Only the chunk headers are read, whatever the file's size.
     """
     with open(path, "rb") as fh:
         if fh.read(8) != b"\x89PNG\r\n\x1a\n":
             return None
         rows_per = icc = ppi = None
-        width = height = 0
+        width = height = version = 0
         slabs = []
         while True:
             head = fh.read(8)
@@ -1866,7 +1898,8 @@ def read_png_slabs(path):
                 fh.seek(4, 1)
             elif tag == PNG_SLAB_CHUNK:
                 version, rows_per = struct.unpack(">BI", fh.read(5))
-                if version != 1 or rows_per < 1:
+                # (A version this app doesn't know, or one only the DLL reads: libvips opens the file.)
+                if version not in ((1, 2) if native.available else (1,)) or rows_per < 1:
                     return None
                 fh.seek(size - 5 + 4, 1)
             elif tag == b"iCCP":
@@ -1895,15 +1928,41 @@ def read_png_slabs(path):
     count = -(-height // rows_per) if rows_per else 0
     if not width or len(slabs) != count + 1 or slabs[-1][1] != 4:
         return None
-    return {"width": width, "height": height, "rows_per": rows_per, "icc": icc, "ppi": ppi,
-            "slabs": slabs[:-1]}
+    return {"width": width, "height": height, "rows_per": rows_per, "version": version, "icc": icc,
+            "ppi": ppi, "slabs": slabs[:-1]}
 
 
-def read_png_slab(data, first, rows, width, out):
-    """Inflate one slab and undo the Sub filter into out (rows, width, 3)."""
+_IDAT_CRC = zlib.crc32(b"IDAT")
+
+
+def read_png_slab(buffer, info, index, out):
+    """Decode slab `index` of one of this app's PNGs into out, a (rows, width, 3)
+    uint8 array (a view into the picture is fine). Safe to call from many threads.
+
+    buffer  the whole file: a memory map, a memoryview of one, or bytes
+    info    what read_png_slabs returned for the file
+    Raises ValueError when the slab is damaged: it lies outside the file, its
+    chunk fails its checksum, it does not unpack to exactly its rows, or it
+    has a filter its version can't have. Never more than the slab's rows are
+    unpacked, whatever the data claims. dfv_core.dll does all this when it is
+    there; the Python below reads version 1 files without it.
+    """
+    if native.available:
+        native.png_read_slab(buffer, info, index, out)
+        return
+    if info.get("version", 1) != 1:
+        raise ValueError("this PNG's slabs can only be read with dfv_core.dll")
+    width, rows_per = info["width"], info["rows_per"]
+    rows = min(rows_per, info["height"] - index * rows_per)
+    offset, size = info["slabs"][index]
+    data, crc = buffer[offset:offset + size], bytes(buffer[offset + size:offset + size + 4])
+    if len(data) != size or len(crc) != 4:
+        raise ValueError("a block of this PNG's pixel data lies outside the file")
+    if zlib.crc32(data, _IDAT_CRC) != int.from_bytes(crc, "big"):
+        raise ValueError("a block of this PNG's pixel data fails its checksum")
     want = rows * (1 + width * 3)
     # Never inflate more than the slab should hold (the one spare byte shows it is too long).
-    raw = zlib.decompressobj(-15).decompress(data[2:] if first else data, want + 1)
+    raw = zlib.decompressobj(-15).decompress(data[2:] if index == 0 else data, want + 1)
     if len(raw) != want:
         raise ValueError("a slab of this PNG is not the size its header says")
     lines = np.frombuffer(raw, np.uint8).reshape(rows, 1 + width * 3)
@@ -2008,7 +2067,9 @@ def format_for_path(path):
 
 JPEG_OPTIMIZE_FROM = 98             # quality from which optimised Huffman tables are worth their time
 JPEG_OPTIMIZE_MAX = 50_000_000      # pixels; a bigger picture is never given them
-PNG_LEVEL = 6                       # zlib level, in write_png and in libvips alike
+PNG_LEVEL = 6                       # zlib level, in write_png's Python writer and in libvips alike
+PNG_EFFORT = 5                      # dfv_core.dll's PNG writer, 1 (fastest) to 9 (smallest): 5 was never
+                                    # slower than the Python writer and keeps nearly all of the size gain
 TIFF_CLASSIC_MAX = 2_800_000_000    # raw bytes from which a TIFF is written as BigTIFF
 WEBP_LOSSLESS_Q = 0                 # lossless WebP: libwebp's effort setting, not a quality
 JP2_CHECK_MAX = 64_000_000          # pixels up to which a lossless JPEG 2000 is read back before it is kept

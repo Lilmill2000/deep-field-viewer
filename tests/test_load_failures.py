@@ -89,10 +89,10 @@ path, slabs = own_png()
 real_slab = formats.read_png_slab
 
 
-def slab_out_of_memory(data, first, rows, width, out):
-    if not first:
+def slab_out_of_memory(buffer, info, index, out):
+    if index:
         raise MemoryError("stand-in for a band that could not get its memory")
-    return real_slab(data, first, rows, width, out)
+    return real_slab(buffer, info, index, out)
 
 
 formats.read_png_slab = slab_out_of_memory

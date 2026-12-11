@@ -51,7 +51,9 @@ before = peak_mb()
 store = load(path)
 assert store.how == "parallel PNG" and isinstance(store.error, formats.Damaged), (store.how, store.error)
 assert "damaged" in str(store.error) and "slab" not in str(store.error)     # in the user's words, not the reader's
-assert "not the size" in str(store.error.__cause__)
+# (the reason as the reader gave it: dfv_core.dll's, or without the DLL the Python reader's)
+assert isinstance(store.error.__cause__, ValueError), repr(store.error.__cause__)
+assert "the size it should" in str(store.error.__cause__) or "not the size" in str(store.error.__cause__)
 assert peak_mb() - before < 150, f"memory rose {peak_mb() - before:.0f} MB"
 del store
 print("PNG slabs that inflate to 400 MB each: stopped at the size the header gives")

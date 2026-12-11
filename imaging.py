@@ -6,9 +6,14 @@ and PNGs written by this app are decoded on every CPU core at once; JPEG, PNG,
 WebP, GIF, AVIF and SVG stream through libvips; everything else is decoded
 whole by the library formats.py picks for it.
 
-Saving: crops are resampled by libvips (Lanczos) from the copy already in RAM,
-so a save never has to read the file again, and are written in any format in
-formats.SAVE. Images too big to hold in RAM are streamed from disk instead.
+Saving: crops are resampled from the copy already in RAM, so a save never has
+to read the file again, and are written in any format in formats.SAVE. The
+resampling is done by dfv_core.dll (native.py) when the result fits in memory,
+and by libvips otherwise. Images too big to hold in RAM are streamed from disk
+by libvips instead.
+
+The app works without dfv_core.dll, only slower: every use of it below sits
+beside the libvips or numpy code that does the same job.
 """
 
 import ctypes
@@ -31,20 +36,15 @@ import tifffile
 from PIL import Image, ImageCms
 
 import formats
+import native
 from formats import Cancelled
 
 # The zoom pyramid's inner loop, in Rust (the native folder builds dfv_core.dll).
 # Without the DLL, OpenCV does the same job if it happens to be installed, and
 # numpy if not.
-_native = _native_half = cv2 = None
-try:
-    _native = ctypes.CDLL(os.path.join(os.path.dirname(os.path.abspath(__file__)), "dfv_core.dll"))
-    _native_half = _native.dfv_half_rgb8
-    _native_half.restype = None
-    _native_half.argtypes = [ctypes.c_void_p, ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_ssize_t,
-                             ctypes.c_int, ctypes.c_int]
-except (OSError, AttributeError):
-    _native = _native_half = None
+_native_half = native.half if native.available else None
+cv2 = None
+if _native_half is None:
     try:
         import cv2
         cv2.setNumThreads(1)  # the loader already runs one task per core
@@ -65,6 +65,7 @@ SVG_MAX_SIDE = 32_767       # the drawing library's own limit; its memory grows 
 SVG_SHARP_SIDE = 4000       # a smaller drawing is drawn enlarged until its long side is about this
 PPI_MAX = 25_400_000        # a pixel per nanometre: the most libvips records, and inside PNG's and BMP's range
 IN_RAM_LIMIT = 8 * 1024**3  # largest intermediate image kept in memory during an export
+NATIVE_SHARE = 30           # percent of an export's progress given to dfv_core.dll's resampling; the encoder has the rest
 
 CACHE_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
                          "DeepFieldViewer", "previews")
@@ -166,11 +167,7 @@ def _half(a):
     # Each of these does the same arithmetic as the numpy lines at the end,
     # about ten times faster.
     if _native_half is not None:
-        if a.strides[1] != 3 or a.strides[2] != 1:
-            a = np.ascontiguousarray(a)
-        out = np.empty((h // 2, w // 2, 3), np.uint8)
-        _native_half(a.ctypes.data, a.strides[0], out.ctypes.data, out.strides[0], w // 2, h // 2)
-        return out
+        return _native_half(a)      # (a view into the picture goes in as it is, no copy)
     a = a[:h, :w]
     if cv2 is not None:
         return cv2.resize(a, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
@@ -764,7 +761,9 @@ class ImageStore:
             return {"kind": "array", "pixels": pixels}
 
     def _plan_png(self):
-        """A PNG written by this app can be read back on every core."""
+        """A PNG written by this app can be read back on every core. (One written
+        with dfv_core.dll needs the DLL for that: without it read_png_slabs says
+        None, and libvips reads the file like any other PNG.)"""
         info = formats.read_png_slabs(self.path)
         if info is None or info["rows_per"] % BAND or info["rows_per"] > 4096:
             return None
@@ -775,7 +774,7 @@ class ImageStore:
         self.streamable = True
         self.how = "parallel PNG"
         # Each worker inflates one slab (a filter byte and three colour bytes a pixel).
-        return {"kind": "png", "slabs": info["slabs"],
+        return {"kind": "png", "info": info,
                 "scratch": self.band_h * (1 + self.width * 3)}
 
     def _plan_fits(self, workers, ram):
@@ -1057,13 +1056,11 @@ class ImageStore:
         return [pool.submit(task, y0) for y0 in starts]
 
     def _png_filler(self, plan, view):
-        slabs, width, band_h = plan["slabs"], self.width, self.band_h
+        info, band_h = plan["info"], self.band_h
 
         def fill(target, y0, y1):
-            b = y0 // band_h
-            offset, size = slabs[b]
             try:
-                formats.read_png_slab(view[offset:offset + size], b == 0, y1 - y0, width, target)
+                formats.read_png_slab(view, info, y0 // band_h, target)
             except MemoryError:
                 raise
             except Exception as exc:
@@ -1671,8 +1668,10 @@ def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=
     on_progress(percent): -1 means "working, can't say how far along"
     cancel    a threading.Event; set it to stop. Formats whose SaveFormat says
               can_cancel=False only notice once their encoder has finished.
-    Returns a dict describing what was written. The file carries the colour
-    profile and the resolution, and nothing else of the source's metadata.
+    Returns a dict describing what was written; its 'resampler' says what made
+    the pixels: 'dfv_core' (the DLL, from memory), 'libvips', or None when they
+    are the source's own. The file carries the colour profile and the
+    resolution, and nothing else of the source's metadata.
     Raises ValueError, in words meant for the user, when the picture can't be
     saved as asked: too big for the format or for free memory, or the file
     can't be written there.
@@ -1751,15 +1750,16 @@ def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=
     # Better to hear now that the file can't go there than after a long encode.
     _check_target(out_path, None if in_ram else path)
 
-    def finish(resampled):
+    def finish(resampler):
+        """resampler: what made the picture's pixels, "dfv_core" or "libvips"; None when they are the source's own."""
         if cancel is not None and cancel.is_set():
             _remove(part)
             raise Cancelled()
         _replace(part, out_path)
         return {"path": out_path, "width": out_w, "height": out_h, "ppi": ppi_tag,
                 "bytes": os.path.getsize(out_path), "seconds": time.time() - started,
-                "resampled": resampled, "colour": colour_note, "from_ram": in_ram,
-                "format": spec.label}
+                "resampled": resampler is not None, "resampler": resampler, "colour": colour_note,
+                "from_ram": in_ram, "format": spec.label}
 
     def save_pixels(arr, report):
         try:
@@ -1781,7 +1781,7 @@ def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=
             if room(copied):
                 img = None
                 save_pixels(view, on_progress)
-                return finish(False)
+                return finish(None)
             if spec.key not in formats.STREAMED:
                 raise _memory_error(spec, out_w, out_h, lossless, working + copied)
             view = None     # PNG and TIFF go on to be written by libvips, piece by piece
@@ -1797,22 +1797,66 @@ def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=
     elif stream and not room():
         raise _memory_error(spec, out_w, out_h, lossless, working)
 
+    level = is_level(angle)
+    if level:
+        x, y, w, h = axis_crop_pixels(box, img.width, img.height)
+    resampler = "libvips" if not level or (out_w, out_h) != (w, h) else None
+
+    # Resampling from the pixels in memory is dfv_core.dll's job when the finished
+    # picture can be held there: several times faster than libvips, in a fraction
+    # of its working memory. What comes out goes straight to the encoder, or
+    # through libvips for a colour conversion or one of its encoders. Anything
+    # else (no DLL, a streamed source, a picture too big to hold) is libvips'
+    # job from end to end, below.
+    made = None
+    if resampler and in_ram and native.available:
+        # Held at the most: the finished pixels, and with them either the working
+        # copy a turned crop is made from (gone before the encoder starts) or what
+        # the encoder needs, which after a colour conversion into an "array"
+        # encoder includes a second copy of the pixels.
+        copy = 0 if level else _turn_copy_bytes(store.width, store.height, box, angle, out_w)
+        again = raw if convert and spec.saver == "array" else 0
+        if max(raw, copy) <= IN_RAM_LIMIT and room(raw + max(copy - working, again)):
+            step = _phase(on_progress, 0, NATIVE_SHARE)
+            try:
+                if level:
+                    made = _native_resized(store.full[y:y + h, x:x + w], out_w, out_h, linear, threads,
+                                           step, cancel)
+                else:
+                    made = _native_turned(store.full, box, angle, out_w, out_h, linear, threads,
+                                          step, cancel)
+            except (ValueError, MemoryError, OSError):
+                made = None     # the DLL would not have it: libvips does the same job below
+    if made is not None:
+        resampler = "dfv_core"
+        save_progress = _phase(on_progress, NATIVE_SHARE, 100 - NATIVE_SHARE)
+        if spec.saver == "array" and not convert:
+            img = None
+            save_pixels(made, save_progress)
+            return finish(resampler)
+        # The finished pixels as a libvips image (no copy), for what follows.
+        img = pyvips.Image.new_from_memory(made, out_w, out_h, 3, "uchar").copy(interpretation="srgb")
+        stream = spec.saver == "vips"
+
     temp = None
     try:
-        if is_level(angle):
-            x, y, w, h = axis_crop_pixels(box, img.width, img.height)
+        if made is not None:
+            pass
+        elif level:
             img = img.extract_area(x, y, w, h)
-            resampled = (out_w, out_h) != (w, h)
-            if resampled:
+            if resampler:
                 img = _resized(img, out_w, out_h, linear)
             save_progress = on_progress
         else:
-            resampled = True
             temp = f"{out_path}.{os.getpid()}-{time.time_ns()}.rotating.v"
             img, temp = _turned_crop(img, box, angle, out_w, out_h, linear, temp, in_ram,
                                      _phase(on_progress, 0, 70), cancel)
             save_progress = _phase(on_progress, 70, 30)
 
+        # Colour is converted after the resampling, never before: the picture's
+        # own numbers are what gets averaged (in linear light too, see _resized),
+        # with nothing clipped to sRGB's gamut or rounded to 8 bits first, and
+        # only the finished picture goes through the colour engine.
         img = img.copy()
         if convert:
             if grey and bytes(icc[16:20]) == b"GRAY":
@@ -1836,10 +1880,10 @@ def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=
             # Render once, then hand the pixels to the encoder.
             _watch(img, _phase(save_progress, 0, 50), cancel)
             pixels = _evaluate(img.write_to_memory, cancel)
-            img = None
+            img = made = None
             save_pixels(np.frombuffer(pixels, np.uint8).reshape(out_h, out_w, 3),
                         _phase(save_progress, 50, 50))
-        return finish(resampled)
+        return finish(resampler)
     finally:
         img = None  # let go of the temp file so Windows can delete it
         if temp:
@@ -1859,7 +1903,14 @@ def _enlarged(img, sx, sy, out_w, out_h):
 
 
 def _resized(img, out_w, out_h, linear):
-    """img resampled to exactly out_w x out_h: Lanczos when made smaller, bicubic when made bigger."""
+    """img resampled to exactly out_w x out_h: Lanczos when made smaller, bicubic when made bigger.
+
+    linear: average in linear light. The numbers are taken off the sRGB curve
+    for that whatever profile the picture has, here and in dfv_core.dll alike:
+    exact for sRGB, as near as makes no difference for Adobe RGB (gamma 2.2),
+    and the picture stays in its own colours throughout, so any conversion to
+    sRGB comes afterwards, on the finished pixels.
+    """
     w, h = img.width, img.height
     sx, sy = out_w / w, out_h / h
     use_linear = linear and out_w < w
@@ -1877,6 +1928,119 @@ def _resized(img, out_w, out_h, linear):
     return img
 
 
+def _native_resized(view, out_w, out_h, linear, threads, on_progress, cancel):
+    """A level crop (a view into the picture, read in place) resampled to exactly
+    out_w x out_h by dfv_core.dll: an (out_h, out_w, 3) uint8 array. The same
+    kernels as _resized above: Lanczos for a side made smaller, bicubic for a
+    side made bigger, so the DLL changes how long a save takes and not what
+    the picture looks like."""
+    h, w = view.shape[:2]
+    small_w, small_h = min(out_w, w), min(out_h, h)
+    grows = (small_w, small_h) != (out_w, out_h)
+    if (small_w, small_h) != (w, h):
+        view = native.resize(view, small_w, small_h, linear=linear and out_w < w, threads=threads,
+                             cancel=cancel, on_progress=_phase(on_progress, 0, 50) if grows else on_progress)
+        on_progress = _phase(on_progress, 50, 50)
+    if grows:
+        # Output pixel index -> pixel index in view, pixel centres on pixel centres.
+        sx, sy = small_w / out_w, small_h / out_h
+        view = native.affine(view, out_w, out_h, (sx, 0.0, (sx - 1) / 2, 0.0, sy, (sy - 1) / 2),
+                             threads=threads, cancel=cancel, on_progress=on_progress, black_outside=False)
+    return view
+
+
+def _turn_area(sw, sh, box, angle, scale):
+    """The upright area (x0, y0, x1, y1) of an sw x sh picture that a turned box
+    is resampled from: the box and room around it for the resampling kernels."""
+    cx, cy, w, h = box
+    ex, ey = box_extent(w, h, angle)
+    margin = max(8, math.ceil(4 / scale))
+    x0 = max(0, math.floor(cx - ex - margin))
+    y0 = max(0, math.floor(cy - ey - margin))
+    x1 = min(sw, math.ceil(cx + ex + margin))
+    y1 = min(sh, math.ceil(cy + ey + margin))
+    if x1 <= x0 or y1 <= y0:
+        raise ValueError("The crop box lies outside the picture, so there is nothing to save. "
+                         "Move it back onto the picture.")
+    return x0, y0, x1, y1
+
+
+def _turn_shrink(sw, sh, box, angle, scale):
+    """How _native_turned makes its working copy of a box that is to be made
+    smaller: (x0, y0, x1, y1, bx, by, bw, bh, mw, mh). The part (bx, by, bw, bh)
+    of the area x0..x1, y0..y1 is resized to mw x mh pixels, at exactly `scale`.
+    """
+    x0, y0, x1, y1 = _turn_area(sw, sh, box, angle, scale)
+
+    def side(lo, hi, size):
+        span = hi - lo
+        n = max(1, math.floor(span * scale + 1e-9))     # whole pixels only
+        spare = max(0.0, span - n / scale)              # so under one of them's worth of source is left out
+        # It is left out where the area has a margin to lose it from. An area
+        # that ends at the picture's edge on both sides loses half on each: a
+        # pixel of a box inside the picture is centred at least half a pixel
+        # in from that edge, so it is still on the copy.
+        start = 0.0 if hi < size else spare if lo > 0 else spare / 2
+        width = min(n / scale, span - start)
+        while start + width > span:     # (not by a rounding error either: the DLL checks)
+            width = math.nextafter(width, 0.0)
+        return start, width, n
+
+    bx, bw, mw = side(x0, x1, sw)
+    by, bh, mh = side(y0, y1, sh)
+    return x0, y0, x1, y1, bx, by, bw, bh, mw, mh
+
+
+def _turn_shrinks(box_w, out_w):
+    """Whether a turned box is made smaller in a step of its own before it is
+    turned. Not when the size asked for is the box's own in whole pixels (a
+    2000.4 px box saved 2000 px wide): that is the crop as it is, and goes
+    through one interpolation like any crop that isn't made smaller, not two."""
+    return out_w <= box_w - 1
+
+
+def _turn_copy_bytes(sw, sh, box, angle, out_w):
+    """Memory _native_turned takes for its working copy (none unless the box is made smaller)."""
+    if not _turn_shrinks(box[2], out_w):
+        return 0
+    mw, mh = _turn_shrink(sw, sh, box, angle, out_w / box[2])[-2:]
+    return mw * mh * 3
+
+
+def _native_turned(full, box, angle, out_w, out_h, linear, threads, on_progress, cancel):
+    """Straightened, resampled copy of a turned box, made by dfv_core.dll from
+    pixels in memory: an (out_h, out_w, 3) uint8 array.
+
+    The same steps, and the same geometry, as _turned_crop below. Made
+    smaller: the upright area around the box is resized to the output scale
+    (Lanczos, in linear light if asked), then turned (bicubic). Otherwise the
+    turn and any enlarging are one bicubic step from the picture's own pixels,
+    with no working copy at all. A pixel centred off the picture takes the
+    edge's colour: the box is kept inside the picture, but the last row or
+    column of a size rounded up can reach a hair over the edge, and must not
+    come out black.
+    """
+    cx, cy, w, h = box
+    scale = out_w / w
+    if _turn_shrinks(w, out_w):
+        x0, y0, x1, y1, bx, by, bw, bh, mw, mh = _turn_shrink(full.shape[1], full.shape[0], box, angle, scale)
+        src = native.resize(full[y0:y1, x0:x1], mw, mh, linear=linear, threads=threads, cancel=cancel,
+                            on_progress=_phase(on_progress, 0, 60), box=(bx, by, bw, bh))
+        on_progress = _phase(on_progress, 60, 40)
+        # The box centre in the copy just made, as a pixel index (pixel k is centred on k).
+        mx, my, grow = (cx - x0 - bx) * mw / bw - 0.5, (cy - y0 - by) * mh / bh - 0.5, 1.0
+    else:
+        src, mx, my, grow = full, cx - 0.5, cy - 0.5, scale
+    t = math.radians(angle)
+    a, b = math.cos(t) / grow, math.sin(t) / grow
+    # Output pixel index -> pixel index in src: a turn about the box centre, which lands mid-output.
+    ox, oy = out_w / 2 - 0.5, out_h / 2 - 0.5
+    matrix = (a, -b, mx - a * ox + b * oy,
+              b, a, my - b * ox - a * oy)
+    return native.affine(src, out_w, out_h, matrix, threads=threads, cancel=cancel,
+                         on_progress=on_progress, black_outside=False)
+
+
 def _turned_crop(img, box, angle, out_w, out_h, linear, temp, in_ram, on_progress, cancel):
     """Straightened, resampled copy of a turned box. Returns (image, temp file or None).
 
@@ -1888,13 +2052,8 @@ def _turned_crop(img, box, angle, out_w, out_h, linear, temp, in_ram, on_progres
     """
     cx, cy, w, h = box
     scale = out_w / w
-    shrink = scale < 1 - 1e-9
-    ex, ey = box_extent(w, h, angle)
-    margin = max(8, math.ceil(4 / scale))  # room for the resampling kernels
-    x0 = max(0, math.floor(cx - ex - margin))
-    y0 = max(0, math.floor(cy - ey - margin))
-    x1 = min(img.width, math.ceil(cx + ex + margin))
-    y1 = min(img.height, math.ceil(cy + ey + margin))
+    shrink = _turn_shrinks(w, out_w)
+    x0, y0, x1, y1 = _turn_area(img.width, img.height, box, angle, scale)
     region = img.extract_area(x0, y0, x1 - x0, y1 - y0)
 
     use_linear = linear and shrink
@@ -1919,6 +2078,12 @@ def _turned_crop(img, box, angle, out_w, out_h, linear, temp, in_ram, on_progres
     grow = scale / done
     mx = (cx - x0) * done - 0.5
     my = (cy - y0) * done - 0.5
+    if shrink:
+        # libvips' resize makes a whole number of pixels and centres them on the
+        # area: when the area times the scale is not whole, everything sits half
+        # the difference further in.
+        mx += (mid.width - (x1 - x0) * scale) / 2
+        my += (mid.height - (y1 - y0) * scale) / 2
     t = math.radians(angle)
     c, s = math.cos(t), math.sin(t)
     # Forward transform: the box's own axes (cos, sin) and (-sin, cos) become x and y.

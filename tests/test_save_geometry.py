@@ -19,6 +19,9 @@ tifffile.imwrite(src, pic, photometric="rgb")
 in_ram, streamed = opened(src), opened(src, ram=1)
 assert in_ram.full is not None and streamed.full is None
 CLOSE = 0.02    # px
+TURNED = 0.03   # px, for a turned crop: the bicubic step's weights are in whole 128ths or so
+EDGE = 0.06     # px, for a box cut off by the picture's edge
+RESAMPLER = "dfv_core" if im.native.available else "libvips"     # who resamples a picture held in memory
 
 
 def centre(a):
@@ -54,7 +57,11 @@ for size in sizes:
         assert info["resampled"] and got.min() >= 19, (size, label, got.min())    # no black let in at an edge
         worst = max(worst, off)
         pixels[label] = got.astype(int)
-    assert np.abs(pixels["RAM"] - pixels["streamed"]).max() <= 1 and (pixels["streamed"] == pixels["path"]).all(), size
+        assert info["resampler"] == (RESAMPLER if label == "RAM" else "libvips"), (size, label, info["resampler"])
+    # From memory dfv_core.dll does the resampling and from the file libvips, with the same
+    # kernels: a level or two apart at most (one, when libvips does both).
+    assert np.abs(pixels["RAM"] - pixels["streamed"]).max() <= (2 if im.native.available else 1), size
+    assert (pixels["streamed"] == pixels["path"]).all(), size
 for size in ((100, 70), (150, 105)):        # averaging in linear light moves nothing either
     got, info = saved(in_ram, "linear", box, size, linear=True)
     cx, cy = centre(got)
@@ -68,7 +75,7 @@ print(f"level crops, {len(sizes)} sizes from x0.25 to x3: the blob is within {wo
 cx0, cy0, bw, bh = 300.0, 200.0, 160.0, 110.0
 worst = 0.0
 for angle in (10.0, -33.0, 90.0, -90.0, 180.0):
-    for scale in (0.5, 1.0, 1.37, 2.0):
+    for scale in (0.31, 0.5, 0.731, 1.0, 1.37, 2.0):    # (at 0.31 and 0.731 the area resized is no whole number of pixels)
         size = (round(bw * scale), round(bh * scale))
         t = math.radians(angle)
         dx, dy = BX + 0.5 - cx0, BY + 0.5 - cy0             # from the box's centre to the blob's
@@ -80,12 +87,42 @@ for angle in (10.0, -33.0, 90.0, -90.0, 180.0):
             got, info = saved(source, "turned", (cx0, cy0, bw, bh), size, angle=angle)
             cx, cy = centre(got)
             off = max(abs(cx - want[0]), abs(cy - want[1]))
-            assert off < CLOSE, (angle, scale, label, cx - want[0], cy - want[1])
+            assert off < TURNED, (angle, scale, label, cx - want[0], cy - want[1])
             assert got.min() >= 19, (angle, scale, label, got.min())
             worst = max(worst, off)
             pixels[label] = got.astype(int)
-        assert np.abs(pixels["RAM"] - pixels["streamed"]).max() <= 1, (angle, scale)
-print(f"turned crops, 5 angles at x0.5 to x2: the blob is within {worst:.3f} px of its place")
+            assert info["resampler"] == (RESAMPLER if label == "RAM" else "libvips"), (angle, scale, label)
+        assert np.abs(pixels["RAM"] - pixels["streamed"]).max() <= 2, (angle, scale)
+print(f"turned crops, 5 angles at x0.31 to x2: the blob is within {worst:.3f} px of its place")
+
+# -- turned boxes that reach the picture's edges ---------------------------------------------
+# The area a box is resampled from is cut off there, on one side or on both, and must still
+# be resized on the right grid; and a box against the edge must let no black in.
+worst, count = 0.0, 0
+for angle in (0.3, 3.0, -20.0, 45.0, 123.4):
+    for where in ("whole picture", "bottom right", "top left"):
+        for scale in (0.31, 0.731, 0.9, 1.0, 1.37):
+            wide = im.max_box_width(W, H, 1.5, angle) * (1.0 if where == "whole picture" else 0.8)
+            high = wide / 1.5
+            ex, ey = im.box_extent(wide, high, angle)
+            ecx, ecy = {"whole picture": (W / 2, H / 2), "bottom right": (W - ex, H - ey), "top left": (ex, ey)}[where]
+            size = (round(wide * scale), round(high * scale))
+            t = math.radians(angle)
+            dx, dy = BX + 0.5 - ecx, BY + 0.5 - ecy
+            u, v = dx * math.cos(t) + dy * math.sin(t), -dx * math.sin(t) + dy * math.cos(t)
+            s = size[0] / wide
+            want = (size[0] / 2 + u * s - 0.5, size[1] / 2 + v * s - 0.5)
+            whole = min(want[0], want[1], size[0] - want[0], size[1] - want[1]) > 45 * s    # the blob is not cut by the box
+            for label, source in (("RAM", in_ram), ("streamed", streamed)):
+                got, info = saved(source, "edge", (ecx, ecy, wide, high), size, angle=angle)
+                assert got.min() >= 19, (angle, where, scale, label, got.min())
+                if whole:
+                    cx, cy = centre(got)
+                    off = max(abs(cx - want[0]), abs(cy - want[1]))
+                    assert off < EDGE, (angle, where, scale, label, cx - want[0], cy - want[1])
+                    worst, count = max(worst, off), count + 1
+assert count > 60, count
+print(f"turned boxes at the picture's edges: no dark pixels, and {count} blobs within {worst:.3f} px of their place")
 
 # -- a quarter turn of whole pixels is still exact, and a turn of nothing is the level crop ------
 quarter, _ = saved(in_ram, "quarter", (300, 200, 120, 80), (120, 80), angle=90.0)
