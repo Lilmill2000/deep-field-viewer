@@ -154,7 +154,8 @@ for quality in (1, 90, 100):
 assert files[0] == files[1] == files[2]
 settings = formats.webp_settings(90, True)
 assert settings == formats.webp_settings(5, True) and settings["lossless"] is True
-assert formats.webp_settings(90, False)["Q"] == 90 and formats.webp_settings(40, False)["Q"] == 40
+# (Lossy WebP goes through the shared quality scale: test_encoder_settings.py checks the mapping.)
+assert formats.webp_settings(90, False)["Q"] == 92 and formats.webp_settings(45, False)["Q"] == 61
 print("lossless WebP: the same file whatever the quality box says")
 
 # -- lossless AVIF: no profile, so that the tag Windows needs is written -----------------------

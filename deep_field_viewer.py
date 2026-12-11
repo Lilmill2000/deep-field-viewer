@@ -1753,7 +1753,7 @@ class Main(QtWidgets.QMainWindow):
         mode = self.mode()
         spec = self.fmt()
         try:
-            im.check_size(spec, ow, oh)
+            im.check_size(spec, ow, oh, lossless=bool(spec.lossless and self.lossless_check.isChecked()))
         except ValueError as exc:
             QtWidgets.QMessageBox.critical(self, APP_NAME, plain_words(exc, "save"))
             return
@@ -1807,6 +1807,12 @@ class Main(QtWidgets.QMainWindow):
             if choice is None:
                 return
             quality, lossless = choice
+            try:
+                # Lossy WebP holds fewer pixels than lossless: known only now.
+                im.check_size(spec, s.width, s.height, lossless=bool(lossless))
+            except ValueError as exc:
+                QtWidgets.QMessageBox.critical(self, APP_NAME, plain_words(exc, "save"))
+                return
             self.remember_quality(spec, quality, lossless)
             if spec.key == self.fmt().key:
                 self.on_format()

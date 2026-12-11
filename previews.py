@@ -21,6 +21,12 @@ def preview_cache_path(path):
     """The preview file for the image at `path` as it is now: its size and the
     time it was last changed are part of the name. OSError if it can't be looked at."""
     import hashlib
-    st = os.stat(path)
-    key = f"{os.path.abspath(path)}|{st.st_size}|{st.st_mtime_ns}|{PREVIEW_MAX}|{PREVIEW_KIND}"
+    path = os.path.abspath(path)
+    # Windows refuses a path of 260 characters or more unless it carries the
+    # \\?\ prefix (formats.long_path does the same; this module stays import-free).
+    name = path
+    if os.name == "nt" and len(path) >= 200 and not path.startswith(("\\\\?\\", "\\\\.\\")):
+        name = "\\\\?\\UNC\\" + path[2:] if path.startswith("\\\\") else "\\\\?\\" + path
+    st = os.stat(name)
+    key = f"{path}|{st.st_size}|{st.st_mtime_ns}|{PREVIEW_MAX}|{PREVIEW_KIND}"
     return os.path.join(CACHE_DIR, hashlib.sha1(key.encode("utf-8")).hexdigest() + ".jpg")

@@ -115,9 +115,10 @@ for label, switch in with_and_without():
         store = opened(v2)
         assert store.how == ("parallel PNG" if parallel else "PNG via libvips"), (label, store.how)
         assert (store.full == tall).all() and store.icc == srgb and abs(store.ppi - 72) < 0.05, label
-        assert formats.read_png_slabs(v9) is None           # a layout from the future: libvips reads it
+        assert formats.read_png_slabs(v9) is None           # a layout from the future: an ordinary PNG
         store = opened(v9)
-        assert store.how == "PNG via libvips" and (store.full == tall).all(), (label, store.how)
+        assert store.how == ("PNG via dfv_core" if parallel else "PNG via libvips"), (label, store.how)
+        assert (store.full == tall).all(), label
         store = opened(own)                 # and what write_png itself made above
         assert (store.full == pic).all() and store.how == ("parallel PNG" if parallel or not DLL else "PNG via libvips")
 del store

@@ -410,13 +410,14 @@ for label, icc in (("no profile", None), ("sRGB", srgb), ("65,519 bytes (one seg
         ok(pil.info.get("icc_profile") == icc, f"{tag}: Pillow reads the profile back")
         ok((vi.get("icc-profile-data") if vi.get_typeof("icc-profile-data") else None) == icc, f"{tag}: libvips reads the profile back")
         plan = jp.read_plan(b)
-        want_ppi = round(ppi) if ppi else None
-        ok(plan["icc"] == icc and plan["ppi"] == want_ppi and plan["orientation"] == 1, f"{tag}: read_plan reads them back")
-        if want_ppi:
-            ok(pil.info.get("dpi") == (want_ppi, want_ppi) and abs(vi.xres * 25.4 - want_ppi) < 0.01, f"{tag}: Pillow and libvips see the resolution")
+        # The resolution goes into an Exif block, fractions and all, as libvips writes it.
+        ok(plan["icc"] == icc and plan["ppi"] == ppi and plan["orientation"] == 1, f"{tag}: read_plan reads them back")
+        if ppi:
+            ok(abs(pil.info.get("dpi")[0] - ppi) < 0.001 and abs(vi.xres * 25.4 - ppi) < 0.01, f"{tag}: Pillow and libvips see the resolution")
+            ok(pil.getexif().get(0x0112) == 1 and not any(m == 0xE0 for m, _, _ in segs), f"{tag}: Exif says upright; no JFIF")
         else:
-            ok(pil.info.get("dpi") is None, f"{tag}: no resolution is claimed")
-        ok(not any(m == 0xE1 for m, _, _ in segs) and same(imagecodecs.jpeg8_decode(b), plain), f"{tag}: no EXIF, pixels as without")
+            ok(pil.info.get("dpi") is None and not any(m == 0xE1 for m, _, _ in segs), f"{tag}: no resolution is claimed")
+        ok(same(imagecodecs.jpeg8_decode(b), plain), f"{tag}: pixels as without")
 ok("too big" in str(raises(ValueError, jp.encode, arr, tmp("t.jpg"), icc=bytes(17 << 20))), "a profile over 16 MB")
 print("jpeg encode: colour profiles of one and many segments and the resolution come back in Pillow, libvips and read_plan")
 

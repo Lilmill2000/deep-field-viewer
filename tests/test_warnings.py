@@ -55,7 +55,8 @@ print("whole files: no warning")
 for name, blob in (("cut.png", png), ("cut.jpg", jpg), ("cut.gif", gif)):
     store = opened(put(name, cut(blob)))
     assert store.warning == im.DAMAGED_PART, (name, store.warning)
-    assert (store.width, store.height) == (W, H) and "libvips" in store.how, (name, store.how)
+    # (A PNG is read by dfv_core.dll when it is there; the rest, and PNGs without it, by libvips.)
+    assert (store.width, store.height) == (W, H) and ("libvips" in store.how or "dfv_core" in store.how), (name, store.how)
     assert 100 < rows_right(store, whole[name[4:]], 2) < H, (name, rows_right(store))   # sharp, down to the damage
 for name, blob in (("cut.jxr", jxr), ("cut.qoi", qoi), ("cut.pcx", pcx)):
     store = opened(put(name, cut(blob)))
