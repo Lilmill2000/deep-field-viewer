@@ -188,7 +188,10 @@ need = 2000 * 1500 * 3
 store = load(big, ram=int(need + 40e6 / im.WORK_SHARE))
 assert store.error is None and store.how == ("PNG via libvips" if BARE else "PNG via dfv_core"), store.how
 assert im.png_decode_threads(0) == im.png_decode_threads(20e6) == 1
-assert 1 < im.png_decode_threads(200e6) < im.png_decode_threads(4e9) <= im.PNG_DECODE_THREADS
+# (On a PC with few cores 200 MB may already be enough for all of them: then the two are equal.)
+_cap = min(im.PNG_DECODE_THREADS, im.worker_count())
+_some, _all = im.png_decode_threads(200e6), im.png_decode_threads(4e9)
+assert 1 < _some <= _all == _cap and (_some < _all or im.png_decode_work(_cap) <= 200e6), (_some, _all, _cap)
 for n in range(2, 33):      # the measured need (see png_decode_work) with room to spare
     assert im.png_decode_work(n) >= {4: 142, 8: 215, 16: 313, 32: 384}.get(n, 0) * 1.05 * 2**20, n
 # Stored turned (an eXIf chunk): libvips, which turns it.
