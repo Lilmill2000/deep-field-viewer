@@ -285,9 +285,12 @@ pub fn bound(len: usize, block: usize) -> usize {
 /// With `last` false the output ends on a byte boundary with an empty stored
 /// block (what zlib's Z_SYNC_FLUSH writes), so more deflate data can follow;
 /// with `last` true the final block is marked as the end of the stream.
-pub fn deflate_literals(data: &[u8], block: usize, last: bool, out: &mut Vec<u8>) {
+///
+/// The room for the worst case is set aside first; NoMemory when it cannot be
+/// had (`out` is then as it was).
+pub fn deflate_literals(data: &[u8], block: usize, last: bool, out: &mut Vec<u8>) -> Result<(), crate::NoMemory> {
     let block = block.max(1024);
-    out.reserve(bound(data.len(), block));
+    out.try_reserve(bound(data.len(), block)).map_err(|_| crate::NoMemory)?;
     let start = out.len();
     unsafe {
         let base = out.as_mut_ptr().add(start);
@@ -373,4 +376,5 @@ pub fn deflate_literals(data: &[u8], block: usize, last: bool, out: &mut Vec<u8>
         debug_assert!(start + written <= out.capacity());
         out.set_len(start + written);
     }
+    Ok(())
 }

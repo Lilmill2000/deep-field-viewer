@@ -50,7 +50,8 @@ pub const ERR_MEMORY: i32 = -5;
 
 /// Interface version: the high half changes when a signature or meaning
 /// changes, the low half when something is added. native.py checks both.
-pub const VERSION: u32 = (2 << 16) | 2;
+/// 2.3: dfv_png_write answers -5 when memory is short (2.2 and before ended the process).
+pub const VERSION: u32 = (2 << 16) | 3;
 
 thread_local! {
     static LAST_ERROR: RefCell<String> = const { RefCell::new(String::new()) };

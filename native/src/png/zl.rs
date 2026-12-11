@@ -1,5 +1,10 @@
 //! Thin safe wrappers over zlib-rs (through its C-style API in libz-rs-sys).
+//!
+//! What the writer allocates here is asked for, not demanded: memory that is
+//! not there is `NoMemory`, never the end of the process (a failed allocation
+//! in Rust's collections is an abort, which nothing can catch).
 
+use crate::NoMemory;
 use libz_rs_sys as z;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +17,42 @@ fn new_stream() -> Box<z::z_stream> {
     Box::new(unsafe { std::mem::zeroed() })
 }
 
+/// Where compressed bytes go: a plain Vec (one block of memory), or the
+/// writer's pieces (see encode::Pieces), which never set aside more than
+/// they hold.
+pub trait Sink {
+    /// Free room at the end, at least `min` bytes: (where it starts, how many bytes).
+    fn spare(&mut self, min: usize) -> Result<(*mut u8, usize), NoMemory>;
+    /// The first `n` bytes of the room `spare` gave last were written.
+    ///
+    /// # Safety
+    /// They were, and `n` is no more than that room.
+    unsafe fn commit(&mut self, n: usize);
+    /// About `n` more bytes are coming (a Vec sets the room aside at once).
+    fn expect(&mut self, _n: usize) -> Result<(), NoMemory> {
+        Ok(())
+    }
+}
+
+impl Sink for Vec<u8> {
+    fn spare(&mut self, min: usize) -> Result<(*mut u8, usize), NoMemory> {
+        if self.capacity() - self.len() < min {
+            self.try_reserve(min.max(1 << 16)).map_err(|_| NoMemory)?;
+        }
+        let room = (self.capacity() - self.len()).min(1 << 30);
+        // SAFETY: len <= capacity.
+        Ok((unsafe { self.as_mut_ptr().add(self.len()) }, room))
+    }
+
+    unsafe fn commit(&mut self, n: usize) {
+        self.set_len(self.len() + n);
+    }
+
+    fn expect(&mut self, n: usize) -> Result<(), NoMemory> {
+        self.try_reserve(n).map_err(|_| NoMemory)
+    }
+}
+
 /// Raw-deflate compressor that is reset for every piece it compresses.
 pub struct Deflater {
     strm: Box<z::z_stream>, // boxed: zlib keeps a pointer back to it
@@ -22,14 +63,25 @@ pub struct Deflater {
 unsafe impl Send for Deflater {}
 
 impl Deflater {
-    pub fn new(level: i32, strategy: i32, mem_level: i32) -> Deflater {
+    /// A compressor, or NoMemory when zlib cannot get its state (Z_MEM_ERROR).
+    pub fn try_new(level: i32, strategy: i32, mem_level: i32) -> Result<Deflater, NoMemory> {
         let mut strm = new_stream();
         let r = unsafe {
             z::deflateInit2_(&mut *strm, level, z::Z_DEFLATED, -15, mem_level, strategy,
                              z::zlibVersion(), size_of::<z::z_stream>() as i32)
         };
+        if r == z::Z_MEM_ERROR {
+            // deflateInit2 leaves nothing allocated behind when it fails.
+            return Err(NoMemory);
+        }
         assert_eq!(r, z::Z_OK, "deflateInit2 failed");
-        Deflater { strm, tune: [0; 4] }
+        Ok(Deflater { strm, tune: [0; 4] })
+    }
+
+    /// For the tests: as try_new, sure of the memory.
+    #[cfg(test)]
+    pub fn new(level: i32, strategy: i32, mem_level: i32) -> Deflater {
+        Self::try_new(level, strategy, mem_level).expect("no memory for zlib")
     }
 
     /// Append `input`, deflated from a fresh state, to `out`. With `last` false the
@@ -37,9 +89,16 @@ impl Deflater {
     /// follow; with `last` true the stream is finished.
     ///
     /// The input is fed in pieces and `stop` is looked at between them, so a
-    /// slow level can be abandoned within milliseconds; false means it was.
-    pub fn run(&mut self, input: &[u8], last: bool, out: &mut Vec<u8>, stop: Option<&AtomicBool>) -> bool {
+    /// slow level can be abandoned within milliseconds: Ok(false) means it was.
+    pub fn try_run<S: Sink + ?Sized>(&mut self, input: &[u8], last: bool, out: &mut S, stop: Option<&AtomicBool>)
+                                     -> Result<bool, NoMemory> {
         self.feed(true, input, last, out, stop)
+    }
+
+    /// For the tests: try_run into a Vec, sure of the memory.
+    #[cfg(test)]
+    pub fn run(&mut self, input: &[u8], last: bool, out: &mut Vec<u8>, stop: Option<&AtomicBool>) -> bool {
+        self.feed(true, input, last, out, stop).expect("no memory")
     }
 
     /// For the tests: the same, going on from what the last call was given
@@ -47,10 +106,11 @@ impl Deflater {
     /// from that one.
     #[cfg(test)]
     pub fn run_on(&mut self, input: &[u8], last: bool, out: &mut Vec<u8>) {
-        self.feed(false, input, last, out, None);
+        self.feed(false, input, last, out, None).expect("no memory");
     }
 
-    fn feed(&mut self, fresh: bool, input: &[u8], last: bool, out: &mut Vec<u8>, stop: Option<&AtomicBool>) -> bool {
+    fn feed<S: Sink + ?Sized>(&mut self, fresh: bool, input: &[u8], last: bool, out: &mut S, stop: Option<&AtomicBool>)
+                              -> Result<bool, NoMemory> {
         const PIECE: usize = 256 << 10;
         assert!(input.len() < u32::MAX as usize);
         let s = &mut *self.strm;
@@ -61,12 +121,12 @@ impl Deflater {
                     z::deflateTune(s, self.tune[0], self.tune[1], self.tune[2], self.tune[3]);
                 }
             }
-            out.reserve(z::deflateBound_z(s, input.len()) + 64);
+            out.expect(z::deflateBound_z(s, input.len()) + 64)?;
             let end = if last { z::Z_FINISH } else { z::Z_SYNC_FLUSH };
             let mut fed = 0;
             loop {
                 if stop.is_some_and(|f| f.load(Ordering::Relaxed)) {
-                    return false;
+                    return Ok(false);
                 }
                 let take = PIECE.min(input.len() - fed);
                 s.next_in = input.as_ptr().add(fed) as *mut u8;
@@ -74,14 +134,11 @@ impl Deflater {
                 fed += take;
                 let flush = if fed == input.len() { end } else { z::Z_NO_FLUSH };
                 loop {
-                    if out.capacity() - out.len() < 1 << 12 {
-                        out.reserve(1 << 16);
-                    }
-                    let room = (out.capacity() - out.len()).min(1 << 30);
-                    s.next_out = out.as_mut_ptr().add(out.len());
+                    let (at, room) = out.spare(1 << 12)?;
+                    s.next_out = at;
                     s.avail_out = room as u32;
                     let r = z::deflate(s, flush);
-                    out.set_len(out.len() + room - s.avail_out as usize);
+                    out.commit(room - s.avail_out as usize);
                     assert!(r == z::Z_OK || r == z::Z_STREAM_END || r == z::Z_BUF_ERROR, "deflate failed: {r}");
                     let done = if flush == z::Z_FINISH { r == z::Z_STREAM_END } else { s.avail_in == 0 && s.avail_out != 0 };
                     if done {
@@ -89,7 +146,7 @@ impl Deflater {
                     }
                 }
                 if fed == input.len() {
-                    return true;
+                    return Ok(true);
                 }
             }
         }
@@ -187,10 +244,20 @@ pub fn adler32_combine(a1: u32, a2: u32, len2: u64) -> u32 {
     ((hi << 16) | lo) as u32
 }
 
-/// A complete zlib stream (header and checksum), for the iCCP chunk.
-pub fn zlib_compress(data: &[u8]) -> Vec<u8> {
-    let mut out = vec![0x78, 0xDA];
-    Deflater::new(9, Z_DEFAULT_STRATEGY, 8).run(data, true, &mut out, None);
+/// `prefix`, then a complete zlib stream (header and checksum) of `data`: an iCCP chunk's body.
+pub fn try_zlib_compress(prefix: &[u8], data: &[u8]) -> Result<Vec<u8>, NoMemory> {
+    let mut out = Vec::new();
+    out.try_reserve(prefix.len() + 2).map_err(|_| NoMemory)?;
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(&[0x78, 0xDA]);
+    Deflater::try_new(9, Z_DEFAULT_STRATEGY, 8)?.try_run(data, true, &mut out, None)?;
+    out.try_reserve(4).map_err(|_| NoMemory)?;
     out.extend_from_slice(&adler32(data).to_be_bytes());
-    out
+    Ok(out)
+}
+
+/// For the tests: a complete zlib stream of `data`.
+#[cfg(test)]
+pub fn zlib_compress(data: &[u8]) -> Vec<u8> {
+    try_zlib_compress(&[], data).expect("no memory")
 }

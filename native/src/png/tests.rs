@@ -577,7 +577,7 @@ fn a_slab_of_the_wrong_size_or_filter_is_an_error() {
     unsafe { filter::filter_slab(Level::Sse2, filter::ADAPTIVE, px.as_ptr(), (w * 3) as isize, w * 3, rows, &mut lines, &mut sc) };
     let deflate = |lines: &[u8], last: bool| {
         let mut out = Vec::new();
-        huff::deflate_literals(lines, 4096, last, &mut out);
+        huff::deflate_literals(lines, 4096, last, &mut out).unwrap();
         out
     };
     let read = |data: &[u8], top: bool, rows: usize| {
@@ -867,4 +867,50 @@ fn a_write_from_inside_a_progress_callback_keeps_off_the_pool() {
         polls < 10
     });
     assert!(matches!(stopped, Err(encode::Stop::Cancelled)) && polls == 10);
+}
+
+/// The writer's memory: what it cannot get is an error, and how much it may
+/// hold at once is bounded without changing a byte of what it writes.
+#[test]
+fn the_writer_holds_its_memory_in_bounds_and_asks_for_it() {
+    // Room that is not there is NoMemory, not the end of the process.
+    let mut pieces = encode::Pieces::new(100);
+    pieces.put(b"abc").unwrap();
+    assert!(zl::Sink::spare(&mut pieces, usize::MAX / 2).is_err());
+    assert!(zl::Sink::spare(&mut pieces, 1usize << 46).is_err());
+    assert_eq!((pieces.len(), pieces.iter().flatten().copied().collect::<Vec<u8>>()), (3, b"abc".to_vec()));
+    let mut v = vec![1u8, 2];
+    assert!(zl::Sink::spare(&mut v, usize::MAX / 2).is_err() && v == [1, 2]);
+    assert!(huff::deflate_literals(&[0u8; 10], 4096, true, &mut Vec::with_capacity(0)).is_ok());
+
+    // Pieces hold what was written in pieces of a few megabytes, not the worst case.
+    let mut big = encode::Pieces::new(64 << 20);
+    for k in 0..9000u32 {
+        big.put(&k.to_le_bytes().repeat(256)).unwrap();
+    }
+    assert_eq!(big.len(), 9000 * 1024);
+    assert!(big.held() < big.len() + (2 << 20) + 4096, "{} held for {}", big.held(), big.len());
+    let joined: Vec<u8> = big.iter().flatten().copied().collect();
+    assert!(joined.chunks(1024).enumerate().all(|(k, c)| c == (k as u32).to_le_bytes().repeat(256)));
+
+    // Held to one slab in flight, the file is the same, byte for byte, and
+    // only one slab was ever being made. (With room, how many were made at
+    // once depends on how busy the pool is: never more than asked for.)
+    let (w, h) = (300usize, 2000usize);
+    let px = picture(w, h, 9);
+    for codec in [encode::Codec::Auto, encode::Codec::Huffman, encode::Codec::Zlib, encode::Codec::Stored] {
+        let roomy = encode::Options { threads: 6, ..opts(filter::ADAPTIVE, codec, 64) };
+        let (free, free_stats) = encode_to_vec(&px, w, h, w * 3, &roomy);
+        let (tight, tight_stats) = encode_to_vec(&px, w, h, w * 3, &encode::Options { in_flight: 1, ..roomy.clone() });
+        assert!(free == tight, "{codec:?}: the limit changed the file");
+        assert_eq!(tight_stats.most_busy, 1, "{codec:?}");
+        assert!((1..=6).contains(&free_stats.most_busy), "{codec:?}: {}", free_stats.most_busy);
+        assert!(read_back(&free, w * 3).unwrap().1 == px, "{codec:?}");
+    }
+    // Huffman slabs much bigger than a run of blocks read back too (empty
+    // stored blocks between the runs).
+    let (w, h) = (1500usize, 300usize);
+    let noise: Vec<u8> = { let mut r = Rng(5); (0..w * h * 3).map(|_| r.next() as u8).collect() };
+    let (file, _) = encode_to_vec(&noise, w, h, w * 3, &opts(filter::NONE, encode::Codec::Huffman, 256));
+    assert!(read_back(&file, w * 3).unwrap().1 == noise);
 }

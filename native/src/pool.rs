@@ -298,13 +298,18 @@ mod tests {
         assert!(matches!(slow(4, &hooks, &done), Err(Stop::Cancelled)));
         assert_eq!(done.load(Ordering::SeqCst), 0);
 
-        // The flag set from another thread while the work runs (half a second on one thread).
+        // The flag set from another thread while the work runs (half a second
+        // on one thread): once the first item is done, not after a fixed time,
+        // so that a pool kept busy by other tests cannot make it come before
+        // the work has begun.
         let flag = AtomicI32::new(0);
         let hooks = Hooks { cancel: &flag, ..quiet() };
         let started = Instant::now();
         let result = std::thread::scope(|s| {
             s.spawn(|| {
-                std::thread::sleep(Duration::from_millis(30));
+                while done.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(60) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 flag.store(1, Ordering::SeqCst);
             });
             slow(1, &hooks, &done)

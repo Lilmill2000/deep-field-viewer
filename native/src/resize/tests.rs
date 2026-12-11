@@ -820,3 +820,65 @@ fn a_tile_too_big_for_memory_is_an_error() {
     let kernel = filter_of(0).unwrap();
     assert!(matches!(Windows::new(&kernel, u32::MAX, 0.0, 4.0e9, u32::MAX), Err(NoMemory)));
 }
+
+/// Shrinks of up to 8x outside linear light are done in whole numbers with
+/// AVX2 (resize/int8.rs). They are within a level of the single-precision
+/// path on what rings most (saturated stars on black, black holes in white,
+/// noise), whatever the tiles, with boxes between pixels and odd windows;
+/// everything else still goes the float way, bit for bit.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn the_whole_number_path_agrees_with_the_float_path() {
+    if cpu::detected() != Level::Avx2 {
+        eprintln!("no AVX2 here: the whole-number path is never taken");
+        return;
+    }
+    let holes = |w, h| stars(w, h).iter().map(|v| 255 - v).collect::<Vec<u8>>();
+    let int_job = |filter, tile| Job { level: Level::Avx2, filter, linear: false, threads: 4, tile };
+    let float_job = |filter, linear| Job { level: Level::Sse41, filter, linear, threads: 4, tile: (0, 0) };
+    let cases: Vec<(Vec<u8>, usize, usize, Crop, usize, usize)> = vec![
+        (stars(300, 200), 300, 200, whole(300, 200), 100, 67),                                  // 3x
+        (holes(300, 200), 300, 200, whole(300, 200), 41, 37),                                   // 7.3 x 5.4
+        (stars(300, 200), 300, 200, Crop { x: 10.3, y: 7.7, w: 250.4, h: 170.1 }, 90, 64),      // box between pixels
+        (holes(301, 199), 301, 199, whole(301, 199), 150, 99),                                  // odd windows
+        (scene(320, 160), 320, 160, whole(320, 160), 40, 20),                                   // 8x exactly
+        (stars(97, 61), 97, 61, whole(97, 61), 97, 61),                                        // same size: a copy
+    ];
+    let (mut worst, mut differ, mut samples) = (0, 0usize, 0usize);
+    for (src, sw, sh, crop, dw, dh) in &cases {
+        let (sx, sy) = (crop.w / *dw as f64, crop.h / *dh as f64);
+        for filter in [0, 1, 2] {
+            assert!(int8::takes(&int_job(filter, (0, 0)), true, sx, sy));
+            let int = run(src, *sw, *sh, *crop, *dw, *dh, &int_job(filter, (0, 0)));
+            let float = run(src, *sw, *sh, *crop, *dw, *dh, &float_job(filter, false));
+            let (max, _) = compare(&int, &float);
+            assert!(max <= 1, "filter {filter} {sw}x{sh} {crop:?} -> {dw}x{dh}: {max} levels from the float path");
+            worst = worst.max(max);
+            differ += int.iter().zip(&float).filter(|(a, b)| a != b).count();
+            samples += int.len();
+            for tile in [(5, 4), (17, 9), (*dw as u32, *dh as u32), (1, 1)] {
+                assert!(run(src, *sw, *sh, *crop, *dw, *dh, &int_job(filter, tile)) == int,
+                        "filter {filter} {sw}x{sh} -> {dw}x{dh}: tiles {tile:?} change the result");
+            }
+            if (*sw, *sh) == (*dw, *dh) && filter != 2 {
+                // (Mitchell blurs even at the same size; Lanczos and Catmull-Rom are 1 at 0 and 0 at 1, 2.)
+                assert!(int == *src, "filter {filter}: a resize to the same size is a copy");
+            }
+        }
+    }
+    assert!(differ * 200 < samples, "{differ} of {samples} samples differ from the float path");
+    // Enlargements, shrinks of more than 8x, linear light: the float path, bit for bit.
+    let src = stars(200, 150);
+    for (dw, dh, linear) in [(300, 225, false), (17, 150, false), (60, 45, true), (20, 15, false), (240, 100, false)] {
+        let (sx, sy) = (200.0 / dw as f64, 150.0 / dh as f64);
+        let j = Job { linear, ..int_job(0, (0, 0)) };
+        assert!(!int8::takes(&j, true, sx, sy) || (!linear && sx <= 8.0 && sy <= 8.0 && sx >= 1.0 && sy >= 1.0));
+        if int8::takes(&j, true, sx, sy) {
+            continue;
+        }
+        assert!(run(&src, 200, 150, whole(200, 150), dw, dh, &j) == run(&src, 200, 150, whole(200, 150), dw, dh, &float_job(0, linear)),
+                "{dw}x{dh} linear {linear}: not the float path");
+    }
+    assert!(!int8::takes(&int_job(3, (0, 0)), false, 2.0, 2.0), "a kernel that does not ring");
+    eprintln!("whole numbers vs float: at most {worst} level, {differ} of {samples} samples differ");
+}

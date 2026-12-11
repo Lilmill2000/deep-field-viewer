@@ -34,8 +34,11 @@ Pixels going in must already be uint8: an array of any other type (floats
 from 0 to 1, 16-bit samples, booleans) is refused with ValueError instead of
 being cut down to bytes. Paths are str, bytes or os.PathLike; a name with a
 NUL character in it is refused with ValueError. Where the DLL cannot get the
-memory a call needs it raises MemoryError and nothing else is lost (DLLs
-before 2.2 ended the process).
+working memory a call needs (its buffers for pixel rows, slabs, tables and
+compressed output, which grow with the picture or the file) it raises
+MemoryError and nothing else is lost: DLLs before 2.2 ended the process, and
+before 2.3 png_write still did. A small allocation of a few bytes that fails
+(or a thread the system will not start) still ends it, as it would anywhere.
 
 DFV_POOL_THREADS in the environment, read when the DLL first needs its pool,
 sets the number of pool threads (for tests; the default is one per core).
@@ -288,7 +291,9 @@ def png_write(path, arr, icc=None, ppi=None, threads=8, effort=5, cancel=None, o
     icc, ppi  colour profile (bytes) and resolution to record; without a profile the file says sRGB.
     sub_only  write the older layout (every row filtered with "Sub"), which app versions
               before this DLL also read in parallel. Files are about 8% bigger.
-    A file that could not be finished (cancelled, disk full) is deleted.
+    A file that could not be finished (cancelled, disk full, MemoryError) is deleted.
+    The workers hold at most about 1 GB at once (a picture tens of thousands of pixels
+    wide is written by fewer of them at a time); MemoryError when even that can't be had.
     `path` is a str, bytes or os.PathLike; `arr` must be uint8 (ValueError otherwise,
     before anything is written).
     Returns {'bytes': file size, 'lz_slabs': how many slabs zlib took}.
@@ -815,7 +820,11 @@ def turned_crop(full, box, angle, out_w, out_h, linear=False, threads=8, cancel=
     linear  average in linear light when the box is being made smaller
     The same two steps, with the same meaning of box and angle, as imaging._turned_crop: the
     upright area around the box is resized to the output scale (Lanczos), then turned (bicubic).
-    The output scale is out_w / w in both directions. Outside the picture the result is black.
+    The output scale is out_w / w in both directions. A pixel centred off the picture takes
+    the colour of the edge, as in imaging._native_turned: a box that reaches the edge, with
+    a size rounded up (533 x 400 of an 800 x 600 picture), has its last row a hair past it,
+    and that row came out black. Keep the box inside the picture; one wholly outside it is
+    refused (ValueError).
     """
     full = _rgb8(full)
     out_w, out_h = int(out_w), int(out_h)
@@ -839,4 +848,4 @@ def turned_crop(full, box, angle, out_w, out_h, linear=False, threads=8, cancel=
     matrix = (c, -s, mx - c * ox + s * oy,
               s, c, my - s * ox - c * oy)
     return affine(mid, out_w, out_h, matrix, threads=threads, cancel=cancel, on_progress=on_progress,
-                  _span=span)
+                  black_outside=False, _span=span)

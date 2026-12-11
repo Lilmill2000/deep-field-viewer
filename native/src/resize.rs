@@ -13,7 +13,9 @@
 //! passes cancels most of what the first overshot, which it cannot do when
 //! the first pass's result has been clipped to 0..255 in between (pixels
 //! around saturated star cores then come out up to 47 levels wrong). So
-//! nothing is clipped or rounded before the very end. The kernels that are
+//! nothing is clipped or rounded before the very end. (The common case, a
+//! shrink of up to 8x outside linear light on a CPU with AVX2, is done in
+//! whole numbers instead, with the same rule: resize/int8.rs.) The kernels that are
 //! positive throughout go to fast_image_resize on the 8-bit pixels (AVX2 /
 //! SSE4.1 with a plain fallback), tile by tile with a fractional crop box.
 //!
@@ -635,6 +637,19 @@ pub(crate) fn resize(src: Strided<U8x3>, crop: Crop, dst: Strided<U8x3>, job: &J
     // no limit).
     let across = Windows::new(&kernel, src.w, crop.x, sx, dst_w).map_err(|_| pool::Stop::NoMemory)?;
     let down = Windows::new(&kernel, src.h, crop.y, sy, dst_h).map_err(|_| pool::Stop::NoMemory)?;
+
+    // The common case of an export, a shrink of up to 8x outside linear
+    // light with AVX2, in whole numbers: also unclipped between the passes,
+    // and faster (see resize/int8.rs).
+    #[cfg(target_arch = "x86_64")]
+    if int8::takes(job, kernel.direct.is_none(), sx, sy) {
+        let ia = int8::IntWindows::new(&across).map_err(|_| pool::Stop::NoMemory)?;
+        let id = int8::IntWindows::new(&down).map_err(|_| pool::Stop::NoMemory)?;
+        if int8::fits(&ia, &id) {
+            return int8::resize(src, dst, &across, &ia, &id, sx, kernel.support, job, hooks);
+        }
+    }
+
     let picked = wide_tile(sx, kernel.support);
     let tile_w = if job.tile.0 == 0 { picked.0 } else { job.tile.0 };
     let tile_h = if job.tile.1 == 0 { picked.1 } else { job.tile.1 };
@@ -791,6 +806,9 @@ pub unsafe extern "C" fn dfv_resize_rgb8(
         Ok(OK)
     })
 }
+
+#[cfg(target_arch = "x86_64")]
+mod int8;
 
 #[cfg(test)]
 mod tests;

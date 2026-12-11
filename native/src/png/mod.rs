@@ -54,8 +54,9 @@ impl Drop for Unfinished {
 ///           20 ms or so while it waits; non-zero from it also stops the write.
 /// bytes_out, lz_slabs_out   NULL, or receive the file size and how many slabs zlib took.
 ///
-/// Returns 0, 1 when cancelled, or a negative error (see dfv_last_error). A
-/// file that was not finished is deleted.
+/// Returns 0, 1 when cancelled, or a negative error (see dfv_last_error):
+/// -5 when the working memory could not be had (from 2.3; before, the
+/// process ended). A file that was not finished is deleted.
 ///
 /// # Safety
 /// The pointers must be NULL where that is allowed, or valid for the sizes given.
@@ -147,6 +148,10 @@ pub unsafe extern "C" fn dfv_png_write(
             Err(encode::Stop::Io(e)) => return Err(Fail::new(ERR_IO, e.to_string())),
             Err(encode::Stop::Bad(message)) => return Err(Fail::args(message)),
             Err(encode::Stop::Failed) => return Err(Fail::new(ERR_INTERNAL, "a PNG worker stopped unexpectedly")),
+            // The file begun is deleted (Unfinished), and the caller may try a way that needs less.
+            Err(encode::Stop::NoMemory) => {
+                return Err(Fail::new(ERR_MEMORY, "There is not enough free memory to save this PNG file."))
+            }
         };
         if let Some(mut f) = file.take() {
             f.flush().map_err(|e| Fail::new(ERR_IO, e.to_string()))?;

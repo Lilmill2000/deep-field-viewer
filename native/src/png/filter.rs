@@ -86,8 +86,16 @@ pub struct Scratch {
 }
 
 impl Scratch {
+    /// For the tests: as try_new, sure of the memory.
+    #[cfg(test)]
     pub fn new(stride: usize) -> Scratch {
-        Scratch { rows: [vec![0; stride], vec![0; stride], vec![0; stride], vec![0; stride]] }
+        Scratch::try_new(stride).expect("no memory")
+    }
+
+    /// Four rows of `stride` bytes, or NoMemory (a row of a very wide picture is not small).
+    pub fn try_new(stride: usize) -> Result<Scratch, crate::NoMemory> {
+        let row = || crate::zeroed(stride);
+        Ok(Scratch { rows: [row()?, row()?, row()?, row()?] })
     }
 }
 

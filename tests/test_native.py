@@ -540,9 +540,17 @@ assert (native.turned_crop(noise, (200, 140, 120, 80), -90, 120, 80) == np.rot90
 shrunk = native.turned_crop(field, box, 0, 130, 100)
 direct = native.resize(field, 130, 100, box=(box[0] - 130, box[1] - 100, 260, 200))
 assert psnr(shrunk, direct) >= 40, f"{psnr(shrunk, direct):.1f} dB"
-# Outside the picture is black; a box wholly outside is refused in plain words.
+# A pixel centred off the picture takes the edge's colour (as imaging._native_turned): a box
+# that reaches the edge with its size rounded up has its last row a hair past it, which once
+# came out black. A box wholly outside is refused in plain words.
 corner = native.turned_crop(np.full((50, 50, 3), 200, np.uint8), (0, 0, 40, 40), 0, 40, 40)
-assert (corner[:19, :19] == 0).all() and (corner[21:, 21:] == 200).all()
+assert (corner == 200).all()
+grey = np.full((600, 800, 3), 180, np.uint8)
+for edge_box, out_w, out_h, angle in (((400, 300, 800, 600), 533, 400, 0), ((400, 300, 800, 600), 533, 401, 0),
+                                      ((400, 300, 800, 600), 1201, 901, 0), ((700, 550, 200, 100), 130, 66, 0),
+                                      ((400, 300, 800, 600), 533, 400, 180)):
+    edge = native.turned_crop(grey, edge_box, angle, out_w, out_h)
+    assert (edge == 180).all(), f"{edge_box} -> {out_w} x {out_h}: {int((edge != 180).any(axis=2).sum())} pixels off"
 assert "outside" in str(raises(ValueError, native.turned_crop, noise, (-500, -500, 20, 20), 10, 20, 20))
 assert native.turned_crop_bytes(noise.shape, (200, 140, 120, 80), 0, 120, 80) == 120 * 80 * 3
 assert native.turned_crop_bytes(noise.shape, (200, 140, 120, 80), 30, 60, 40) > 60 * 40 * 3

@@ -203,6 +203,46 @@ def child(what, folder):
         for (w, h, linear), reference in want.items():
             assert np.array_equal(native.resize(src[:2000, :3000], w, h, linear=linear, threads=32), reference)
         print(f"resize: fits, {(committed()[1] - before) / MB:.0f} MB taken")
+    elif what == "write":
+        # A picture 120,000 pixels wide (a slab is 46 MB) saved with 60 MB to be had. DLLs
+        # before 2.3 ended the process here ("memory allocation of ... failed"), so the
+        # app's fallback to its Python writer never ran.
+        width, rows = 120_000, 640
+        pic = np.frombuffer(np.random.default_rng(3).bytes(rows * width * 3), np.uint8).reshape(rows, width, 3)
+        path = os.path.join(folder, "wide.png")
+        still_works()
+        native.png_write(os.path.join(folder, "warm.png"), pic[:8, :64], threads=8)
+        hold_to(60 * MB)
+        try:
+            native.png_write(path, pic, threads=28)
+            print("write: it was written")
+        except MemoryError as exc:
+            print(f"write: MemoryError ({exc})")
+        print(f"write: left behind {os.path.exists(path)}")
+        still_works()
+        native.png_write(os.path.join(folder, "small.png"), pic[:64, :64], threads=8)
+        print("write: the next calls work")
+    elif what == "bound":
+        # The writer keeps what is in flight near 1 GB whatever the width: 20 slabs of 46 MB
+        # of noise on 28 threads (DLL 2.2 held three of them per thread, 2.7 GB).
+        width, rows = 120_000, 2560
+        pic = np.empty((rows, width, 3), np.uint8)     # filled a slab at a time: no peak before the write
+        rng = np.random.default_rng(4)
+        for y in range(0, rows, 128):
+            pic[y:y + 128] = np.frombuffer(rng.bytes(128 * width * 3), np.uint8).reshape(128, width, 3)
+        path = os.path.join(folder, "bound.png")
+        native.png_write(os.path.join(folder, "warm.png"), pic[:8, :64], threads=28)
+        before = max(committed())
+        native.png_write(path, pic, threads=28)
+        taken = (committed()[1] - before) / MB
+        info = native.png_read_slabs(path)
+        assert (info["width"], info["height"], len(info["slabs"])) == (width, rows, 20), info
+        for index in (0, 19):
+            out = np.empty((128, width, 3), np.uint8)
+            native.png_read_slab(np.fromfile(path, np.uint8), info, index, out)
+            assert np.array_equal(out, pic[index * 128:(index + 1) * 128]), index
+        os.remove(path)
+        print(f"bound: {taken:.0f} MB taken")
     else:
         raise SystemExit(f"unknown case {what!r}")
 
@@ -215,7 +255,7 @@ def main():
     folder = tempfile.mkdtemp(prefix="dfv-native-memory-")
     try:
         said = {}
-        for what in ("slab", "row", "lies", "resize"):
+        for what in ("slab", "row", "lies", "resize", "write", "bound"):
             run = subprocess.run([sys.executable, os.path.abspath(__file__), "child", what, folder],
                                  capture_output=True, text=True, timeout=600)
             code = run.returncode & 0xFFFFFFFF
@@ -235,6 +275,13 @@ def main():
         assert said["lies"][-1] == "lies: the next calls work", said["lies"]
         assert said["resize"][0].startswith("resize: fits"), said["resize"]
         used = float(said["resize"][0].split()[2])
+        assert said["write"][0].startswith("write: MemoryError") and "memory" in said["write"][0], said["write"]
+        assert said["write"][1] == "write: left behind False", said["write"]
+        assert said["write"][-1] == "write: the next calls work", said["write"]
+        in_flight = float(said["bound"][0].split()[1])
+        assert in_flight < 1024 + 192, f"the PNG writer took {in_flight:.0f} MB for a 120,000 px wide picture"
+        print("PNG writer: a 120,000 px wide picture with 60 MB to be had raises MemoryError, leaves no file, "
+              f"and the next calls work; with room it holds {in_flight:.0f} MB in flight")
         print("out of memory: a 300 MB slab with 100 MB to be had and 160 MB rows with 220 MB raise MemoryError; the next calls work")
         print(f"lying files: a slab and a row that only claim hundreds of megabytes are refused as damaged ({taken:.0f} MB taken)")
         print(f"resize: 12000 x 8000 to 48 x 32 and up, linear light, 32 threads, within 100 MB ({used:.0f} MB taken)")

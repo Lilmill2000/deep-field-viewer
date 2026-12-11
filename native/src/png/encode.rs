@@ -6,10 +6,23 @@
 //! a private `dfSL` chunk records the slab height, so a reader that knows the
 //! scheme can inflate and unfilter the slabs in parallel. The first row of a
 //! slab never refers to the row above it (filter None or Sub only).
+//!
+//! Memory: every buffer here is asked for, not demanded, so memory that is
+//! not there ends the write with Stop::NoMemory (the caller then has a way
+//! that needs less) instead of ending the process. Compressed slabs are kept
+//! in pieces of a few megabytes that hold what was written and little more,
+//! and the workers take on a new slab only while what is in flight (their
+//! filtered rows, what they have compressed, and the slabs waiting to be
+//! written) stays within IN_FLIGHT bytes. At the slab sizes of ordinary
+//! pictures that never holds anyone back; a picture tens of thousands of
+//! pixels wide, whose slabs are tens of megabytes each, is written by fewer
+//! threads at a time rather than with gigabytes of working memory.
 
+use super::zl::Sink;
 use super::{filter, huff, zl};
 use crate::cpu::{self, Level};
 use crate::pool::{self, lock};
+use crate::{grow, NoMemory};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -48,9 +61,19 @@ pub struct Options<'a> {
     pub icc: Option<&'a [u8]>,
     /// Pixels per metre for pHYs, 0 for none.
     pub ppm: u32,
+    /// Most bytes in flight (see the top of this file).
+    pub in_flight: usize,
 }
 
 pub const DEFAULT_EFFORT: i32 = 5;
+
+/// What the workers may hold at once: filtered rows, compressed pieces and
+/// slabs waiting to be written. A 4 MB slab of an ordinary picture never
+/// comes near it on any PC (120 slabs); a slab of a picture 55,000 pixels
+/// wide is 21 MB, and 28 threads held 1.2 to 1.8 GB before there was a
+/// limit. Measured at that width on 28 threads: 0.6 to 0.9 GB now, in the
+/// same time; at 768 MB grainy pictures took 17% longer.
+pub const IN_FLIGHT: usize = 1024 << 20;
 
 impl Options<'_> {
     /// Set how hard zlib works on the slabs it compresses, 1 (fastest) to 9 (smallest).
@@ -93,6 +116,7 @@ impl Default for Options<'_> {
             auto_margin: 0.97,
             icc: None,
             ppm: 0,
+            in_flight: IN_FLIGHT,
         }
     }
 }
@@ -114,6 +138,8 @@ pub struct Stats {
     /// Slabs that Codec::Auto gave to zlib.
     pub lz_slabs: usize,
     pub rows_per: usize,
+    /// Most slabs that were being made at once.
+    pub most_busy: usize,
 }
 
 #[derive(Debug)]
@@ -123,6 +149,14 @@ pub enum Stop {
     Bad(&'static str),
     /// A worker died; its panic is on its way to the caller.
     Failed,
+    /// Working memory could not be had.
+    NoMemory,
+}
+
+impl From<NoMemory> for Stop {
+    fn from(_: NoMemory) -> Stop {
+        Stop::NoMemory
+    }
 }
 
 pub fn default_rows_per(stride: usize) -> usize {
@@ -136,8 +170,93 @@ pub fn slab_version(filter: u8) -> u8 {
     if filter == filter::SUB { 1 } else { 2 }
 }
 
+/// Bytes in a piece of compressed output.
+const PIECE: usize = 2 << 20;
+
+/// Compressed bytes in pieces: what is written, in blocks of up to PIECE
+/// bytes, never the room for the worst case of a whole slab.
+pub struct Pieces {
+    full: Vec<Vec<u8>>,
+    cur: Vec<u8>,
+    len: usize,
+    held: usize,
+    /// Size of the first piece (a small slab needs no more).
+    first: usize,
+}
+
+impl Pieces {
+    pub fn new(expected: usize) -> Pieces {
+        Pieces { full: Vec::new(), cur: Vec::new(), len: 0, held: 0, first: expected.clamp(64, PIECE) }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Bytes of memory the pieces hold.
+    pub fn held(&self) -> usize {
+        self.held
+    }
+
+    pub fn put(&mut self, bytes: &[u8]) -> Result<(), NoMemory> {
+        let (at, _) = self.spare(bytes.len())?;
+        // SAFETY: spare gave room for at least bytes.len().
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
+            self.commit(bytes.len());
+        }
+        Ok(())
+    }
+
+    /// Literal-only deflate blocks of `data` (see huff::deflate_literals).
+    fn huffman(&mut self, data: &[u8], block: usize, last: bool) -> Result<(), NoMemory> {
+        self.spare(huff::bound(data.len(), block.max(1024)))?;
+        let before = self.cur.len();
+        huff::deflate_literals(data, block, last, &mut self.cur)?;
+        self.len += self.cur.len() - before;
+        Ok(())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        self.full.iter().map(|v| v.as_slice()).chain(std::iter::once(self.cur.as_slice()))
+    }
+
+    fn head_mut(&mut self) -> &mut [u8] {
+        match self.full.first_mut() {
+            Some(v) => v,
+            None => &mut self.cur,
+        }
+    }
+}
+
+impl Sink for Pieces {
+    fn spare(&mut self, min: usize) -> Result<(*mut u8, usize), NoMemory> {
+        if self.cur.capacity() - self.cur.len() < min {
+            let size = min.max(if self.held == 0 { self.first } else { PIECE });
+            self.full.try_reserve(1).map_err(|_| NoMemory)?;
+            let mut next = Vec::new();
+            next.try_reserve_exact(size).map_err(|_| NoMemory)?;
+            self.held += next.capacity();
+            let old = std::mem::replace(&mut self.cur, next);
+            if old.is_empty() {
+                self.held -= old.capacity();
+            } else {
+                self.full.push(old);
+            }
+        }
+        let room = (self.cur.capacity() - self.cur.len()).min(1 << 30);
+        // SAFETY: len <= capacity.
+        Ok((unsafe { self.cur.as_mut_ptr().add(self.cur.len()) }, room))
+    }
+
+    unsafe fn commit(&mut self, n: usize) {
+        self.cur.set_len(self.cur.len() + n);
+        self.len += n;
+    }
+}
+
 struct Slab {
-    chunk: Vec<u8>, // a complete IDAT chunk
+    chunk: Pieces, // a complete IDAT chunk
     adler: u32,
     raw: u64,
     lz: bool,
@@ -147,24 +266,35 @@ struct Worker<'a> {
     o: &'a Options<'a>,
     level: Level,
     stop: &'a AtomicBool,
+    stride: usize,
     filtered: Vec<u8>,
-    scratch: filter::Scratch,
+    scratch: Option<filter::Scratch>,
     deflater: Option<zl::Deflater>,
     trial: Vec<u8>,
 }
 
-impl Worker<'_> {
-    fn deflater(&mut self) -> &mut zl::Deflater {
-        let o = self.o;
-        self.deflater.get_or_insert_with(|| {
-            let mut d = zl::Deflater::new(o.level, o.strategy, o.mem_level);
-            d.tune = o.tune;
-            d
-        })
+impl<'a> Worker<'a> {
+    fn new(o: &'a Options<'a>, level: Level, stop: &'a AtomicBool, stride: usize) -> Worker<'a> {
+        Worker { o, level, stop, stride, filtered: Vec::new(), scratch: None, deflater: None, trial: Vec::new() }
+    }
+
+    /// Let go of the big buffers while this worker waits.
+    fn release(&mut self) {
+        self.filtered = Vec::new();
+        self.trial = Vec::new();
+    }
+
+    fn deflater(&mut self) -> Result<&mut zl::Deflater, NoMemory> {
+        if self.deflater.is_none() {
+            let mut d = zl::Deflater::try_new(self.o.level, self.o.strategy, self.o.mem_level)?;
+            d.tune = self.o.tune;
+            self.deflater = Some(d);
+        }
+        Ok(self.deflater.as_mut().unwrap())
     }
 
     /// Does LZ77 pay on this slab? Compare zlib with literal-only coding on two samples.
-    fn lz_pays(&mut self, line: usize) -> bool {
+    fn lz_pays(&mut self, line: usize) -> Result<bool, NoMemory> {
         let len = self.filtered.len();
         let rows = len / line;
         let sample_rows = (65536usize.div_ceil(line)).max(2);
@@ -180,67 +310,93 @@ impl Worker<'_> {
             let b = 3 * rows / 4 - sample_rows / 2;
             [(a, a + sample_rows), (b, b + sample_rows)]
         };
+        let mut outcome = Ok(());
         for (r0, r1) in ranges {
             if r1 > r0 {
                 let part = &filtered[r0 * line..r1 * line];
                 trial.clear();
-                self.deflater().run(part, false, &mut trial, None);
+                outcome = self.deflater().and_then(|d| d.try_run(part, false, &mut trial, None).map(|_| ()));
+                if outcome.is_err() {
+                    break;
+                }
                 lz += trial.len() as u64;
                 hf += huff::cost_bytes(part, block) + 5;
             }
         }
         self.trial = trial;
         self.filtered = filtered;
-        (lz as f64) < hf as f64 * self.o.auto_margin
+        outcome?;
+        Ok((lz as f64) < hf as f64 * self.o.auto_margin)
     }
 
-    fn slab(&mut self, src: &Source, y0: usize, y1: usize, first: bool, last: bool) -> Slab {
-        let stride = src.w * 3;
+    fn slab(&mut self, src: &Source, y0: usize, y1: usize, first: bool, last: bool) -> Result<Slab, NoMemory> {
+        let stride = self.stride;
         let line = stride + 1;
         let rows = y1 - y0;
-        self.filtered.resize(rows * line, 0);
+        let n = rows * line;
+        if self.filtered.len() > n {
+            self.filtered.truncate(n);
+        } else {
+            grow(&mut self.filtered, n)?;
+        }
+        if self.scratch.is_none() {
+            self.scratch = Some(filter::Scratch::try_new(stride)?);
+        }
         unsafe {
             filter::filter_slab(self.level, self.o.filter, src.ptr.offset(y0 as isize * src.pitch), src.pitch, stride, rows,
-                                &mut self.filtered, &mut self.scratch);
+                                &mut self.filtered, self.scratch.as_mut().unwrap());
         }
         let adler = zl::adler32(&self.filtered);
-        let mut chunk = Vec::new();
-        chunk.extend_from_slice(&[0, 0, 0, 0]);
-        chunk.extend_from_slice(b"IDAT");
+        let mut chunk = Pieces::new(n + 64);
+        chunk.put(&[0, 0, 0, 0])?;
+        chunk.put(b"IDAT")?;
         if first {
-            chunk.extend_from_slice(&[0x78, 0x9C]);
+            chunk.put(&[0x78, 0x9C])?;
         }
         let codec = match self.o.codec {
             Codec::Auto => {
-                if self.lz_pays(line) { Codec::Zlib } else { Codec::Huffman }
+                if self.lz_pays(line)? { Codec::Zlib } else { Codec::Huffman }
             }
             c => c,
         };
         match codec {
-            Codec::Huffman => huff::deflate_literals(&self.filtered, self.o.huff_block, last, &mut chunk),
+            Codec::Huffman => {
+                // A few blocks at a time, so that no piece has to hold the
+                // worst case of the whole slab: each run but the last ends
+                // with an empty stored block (5 bytes), as a sync flush does.
+                let run = 4 * self.o.huff_block.max(1024);
+                let parts = self.filtered.len().div_ceil(run);
+                for (j, part) in self.filtered.chunks(run).enumerate() {
+                    chunk.huffman(part, self.o.huff_block, last && j + 1 == parts)?;
+                }
+            }
             Codec::Zlib => {
                 // Given up half-way when the encode is stopped: the slab is then never written.
                 let filtered = std::mem::take(&mut self.filtered);
                 let stop = self.stop;
-                self.deflater().run(&filtered, last, &mut chunk, Some(stop));
+                let done = self.deflater().and_then(|d| d.try_run(&filtered, last, &mut chunk, Some(stop)));
                 self.filtered = filtered;
+                done?;
             }
             Codec::Stored => {
                 let parts = self.filtered.len().div_ceil(65535);
                 for (j, part) in self.filtered.chunks(65535).enumerate() {
-                    chunk.push((last && j + 1 == parts) as u8);
-                    chunk.extend_from_slice(&(part.len() as u16).to_le_bytes());
-                    chunk.extend_from_slice(&(!(part.len() as u16)).to_le_bytes());
-                    chunk.extend_from_slice(part);
+                    let mut head = [0u8; 5];
+                    head[0] = (last && j + 1 == parts) as u8;
+                    head[1..3].copy_from_slice(&(part.len() as u16).to_le_bytes());
+                    head[3..].copy_from_slice(&(!(part.len() as u16)).to_le_bytes());
+                    chunk.put(&head)?;
+                    chunk.put(part)?;
                 }
             }
             Codec::Auto => unreachable!(),
         }
-        let n = (chunk.len() - 8) as u32;
-        chunk[..4].copy_from_slice(&n.to_be_bytes());
-        let crc = zl::crc32(0, &chunk[4..]);
-        chunk.extend_from_slice(&crc.to_be_bytes());
-        Slab { chunk, adler, raw: (rows * line) as u64, lz: codec == Codec::Zlib && self.o.codec == Codec::Auto }
+        let size = (chunk.len() - 8) as u32;
+        chunk.head_mut()[..4].copy_from_slice(&size.to_be_bytes());
+        // The first piece holds at least the 8 bytes of length and name.
+        let crc = chunk.iter().enumerate().fold(0, |crc, (i, p)| zl::crc32(crc, if i == 0 { &p[4..] } else { p }));
+        chunk.put(&crc.to_be_bytes())?;
+        Ok(Slab { chunk, adler, raw: n as u64, lz: codec == Codec::Zlib && self.o.codec == Codec::Auto })
     }
 }
 
@@ -257,14 +413,22 @@ fn chunk(tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
 struct Queue {
     done: Vec<Option<Slab>>,
     written: usize,
+    /// Workers making a slab now.
+    busy: usize,
+    most_busy: usize,
+    /// Bytes held by slabs waiting to be written.
+    queued: usize,
+    /// Compressed bytes held per filtered byte, leaning to the most seen lately.
+    ratio: f64,
 }
 
 struct Shared {
     next: AtomicUsize,
     stop: AtomicBool,
+    no_memory: AtomicBool,
     queue: Mutex<Queue>,
     ready: Condvar, // a slab was finished
-    room: Condvar,  // the writer moved on
+    room: Condvar,  // the writer moved on, or a worker finished
 }
 
 /// Sets the stop flag if a worker thread dies, so that nobody waits for it for ever.
@@ -321,7 +485,7 @@ pub fn encode(
     // write what they made, and while this thread is inside the caller's
     // progress callback they would otherwise hold the whole pool.
     let threads = pool::tasks_for(o.threads).min(pool::pool().current_num_threads().saturating_sub(1).max(1)).min(n_slabs);
-    let mut stats = Stats { slabs: n_slabs, rows_per, ..Stats::default() };
+    let mut stats = Stats { slabs: n_slabs, rows_per, most_busy: 1, ..Stats::default() };
     let mut put = |bytes: &[u8], stats: &mut Stats| -> Result<(), Stop> {
         stats.bytes += bytes.len() as u64;
         sink(bytes).map_err(Stop::Io)
@@ -335,9 +499,12 @@ pub fn encode(
     put(&chunk(b"IHDR", &ihdr), &mut stats)?;
     match o.icc {
         Some(icc) if !icc.is_empty() => {
-            let mut data = b"ICC Profile\0\0".to_vec();
-            data.extend_from_slice(&zl::zlib_compress(icc));
-            put(&chunk(b"iCCP", &data), &mut stats)?;
+            // A profile may be big: no copy of the chunk is made.
+            let data = zl::try_zlib_compress(b"ICC Profile\0\0", icc)?;
+            put(&(data.len() as u32).to_be_bytes(), &mut stats)?;
+            put(b"iCCP", &mut stats)?;
+            put(&data, &mut stats)?;
+            put(&zl::crc32(zl::crc32(0, b"iCCP"), &data).to_be_bytes(), &mut stats)?;
         }
         _ => put(&chunk(b"sRGB", &[0]), &mut stats)?,
     }
@@ -352,31 +519,23 @@ pub fn encode(
     dfsl.extend_from_slice(&(rows_per as u32).to_be_bytes());
     put(&chunk(b"dfSL", &dfsl), &mut stats)?;
 
-    let shared = Shared {
-        next: AtomicUsize::new(0),
-        stop: AtomicBool::new(false),
-        queue: Mutex::new(Queue { done: (0..n_slabs).map(|_| None).collect(), written: 0 }),
-        ready: Condvar::new(),
-        room: Condvar::new(),
-    };
-    let window = 2 * threads; // slabs that may be in flight or waiting to be written
     let level = cpu::level();
     let mut adler = 1u32;
-    let mut result: Result<(), Stop> = Ok(());
 
     if pool::in_callback() {
         // Called from inside a callback of another call into this library,
         // which may hold pool threads that wait for that callback to return:
         // nothing here may wait for the pool. Slab by slab on this thread.
         let never = AtomicBool::new(false);
-        let mut worker =
-            Worker { o, level, stop: &never, filtered: Vec::new(), scratch: filter::Scratch::new(stride), deflater: None, trial: Vec::new() };
+        let mut worker = Worker::new(o, level, &never, stride);
         for i in 0..n_slabs {
             let y0 = i * rows_per;
-            let slab = worker.slab(src, y0, (y0 + rows_per).min(h), i == 0, i + 1 == n_slabs);
+            let slab = worker.slab(src, y0, (y0 + rows_per).min(h), i == 0, i + 1 == n_slabs)?;
             adler = zl::adler32_combine(adler, slab.adler, slab.raw);
             stats.lz_slabs += slab.lz as usize;
-            put(&slab.chunk, &mut stats)?;
+            for piece in slab.chunk.iter() {
+                put(piece, &mut stats)?;
+            }
             drop(slab);
             if !poll(Some(100.0 * (i + 1) as f64 / n_slabs as f64)) && i + 1 < n_slabs {
                 return Err(Stop::Cancelled);
@@ -387,6 +546,22 @@ pub fn encode(
         return Ok(stats);
     }
 
+    let mut done = Vec::new();
+    done.try_reserve_exact(n_slabs).map_err(|_| Stop::NoMemory)?;
+    done.resize_with(n_slabs, || None);
+    let shared = Shared {
+        next: AtomicUsize::new(0),
+        stop: AtomicBool::new(false),
+        no_memory: AtomicBool::new(false),
+        queue: Mutex::new(Queue { done, written: 0, busy: 0, most_busy: 0, queued: 0, ratio: 1.0 }),
+        ready: Condvar::new(),
+        room: Condvar::new(),
+    };
+    let window = 2 * threads; // slabs that may be in flight or waiting to be written
+    let slab_bytes = (rows_per * (stride + 1)) as f64;
+    let budget = o.in_flight as f64;
+    let mut result: Result<(), Stop> = Ok(());
+
     // The workers run on the shared pool; this thread stays outside it and
     // writes the slabs in order as they come.
     pool::pool().in_place_scope(|scope| {
@@ -394,15 +569,7 @@ pub fn encode(
             let shared = &shared;
             scope.spawn(move |_| {
                 let _bail = Bail(shared);
-                let mut worker = Worker {
-                    o,
-                    level,
-                    stop: &shared.stop,
-                    filtered: Vec::new(),
-                    scratch: filter::Scratch::new(stride),
-                    deflater: None,
-                    trial: Vec::new(),
-                };
+                let mut worker = Worker::new(o, level, &shared.stop, stride);
                 loop {
                     let i = {
                         let mut q = lock(&shared.queue);
@@ -414,20 +581,46 @@ pub fn encode(
                             if i >= n_slabs {
                                 return;
                             }
-                            if i < q.written + window {
+                            // A slab costs its filtered rows and what they
+                            // compress to. With nobody busy the next slab is
+                            // always taken (it may be the one the writer waits for).
+                            let fits = q.busy == 0
+                                || q.queued as f64 + (q.busy + 1) as f64 * slab_bytes * (1.0 + q.ratio) <= budget;
+                            if i < q.written + window && fits {
                                 shared.next.store(i + 1, Ordering::Relaxed);
+                                q.busy += 1;
+                                q.most_busy = q.most_busy.max(q.busy);
                                 break i;
+                            }
+                            if !fits {
+                                worker.release();
                             }
                             q = shared.room.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
                     };
                     let y0 = i * rows_per;
-                    let slab = worker.slab(src, y0, (y0 + rows_per).min(h), i == 0, i + 1 == n_slabs);
+                    let made = worker.slab(src, y0, (y0 + rows_per).min(h), i == 0, i + 1 == n_slabs);
+                    let mut q = lock(&shared.queue);
+                    q.busy -= 1;
+                    let slab = match made {
+                        Ok(slab) => slab,
+                        Err(NoMemory) => {
+                            shared.no_memory.store(true, Ordering::SeqCst);
+                            drop(q);
+                            shared.halt();
+                            return;
+                        }
+                    };
                     if shared.stop.load(Ordering::Relaxed) {
                         return;
                     }
-                    lock(&shared.queue).done[i] = Some(slab);
+                    let r = slab.chunk.held() as f64 / slab.raw as f64;
+                    q.ratio = r.max(0.75 * q.ratio + 0.25 * r);
+                    q.queued += slab.chunk.held();
+                    q.done[i] = Some(slab);
+                    drop(q);
                     shared.ready.notify_all();
+                    shared.room.notify_all();
                 }
             });
         }
@@ -440,6 +633,7 @@ pub fn encode(
                 loop {
                     if let Some(s) = q.done[i].take() {
                         q.written = i + 1;
+                        q.queued -= s.chunk.held();
                         break Some(s);
                     }
                     if shared.stop.load(Ordering::Relaxed) {
@@ -454,12 +648,18 @@ pub fn encode(
             };
             shared.room.notify_all();
             let Some(slab) = slab else {
-                result = Err(if shared.stop.load(Ordering::Relaxed) { Stop::Failed } else { Stop::Cancelled });
+                result = Err(if shared.no_memory.load(Ordering::SeqCst) {
+                    Stop::NoMemory
+                } else if shared.stop.load(Ordering::Relaxed) {
+                    Stop::Failed
+                } else {
+                    Stop::Cancelled
+                });
                 break;
             };
             adler = zl::adler32_combine(adler, slab.adler, slab.raw);
             stats.lz_slabs += slab.lz as usize;
-            if let Err(e) = put(&slab.chunk, &mut stats) {
+            if let Err(e) = slab.chunk.iter().try_for_each(|piece| put(piece, &mut stats)) {
                 result = Err(e);
                 break;
             }
@@ -471,6 +671,7 @@ pub fn encode(
         }
     });
     result?;
+    stats.most_busy = lock(&shared.queue).most_busy;
     put(&chunk(b"IDAT", &adler.to_be_bytes()), &mut stats)?;
     put(&chunk(b"IEND", &[]), &mut stats)?;
     Ok(stats)
