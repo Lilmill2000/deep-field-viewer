@@ -6,7 +6,13 @@ reader), for 4:4:4, 4:2:2, 4:2:0 and grey, from 1 x 1 pixels up, with the
 standard Huffman tables and with tables optimised for the picture. The native
 encoder must give the same bytes at every instruction set, the plain one
 included. Reading a file in runs of rows must give the pixels of a whole-file
-decode, for this module's files and other programs' alike.
+decode, for this module's files and other programs' alike. Files whose
+restart markers are not where the header says, headers cut short or lying
+about the size, and files made of markers are left to an ordinary decoder
+without an exception and without memory being taken for them; damage inside
+a restart interval, which no marker shows, is reported as a warning where it
+can be told at all (a JPEG has no checksums): whatever libjpeg would warn
+about, which is most damage of dozens of bytes and about one flipped bit in five.
 Run on its own:  .venv\\Scripts\\python.exe tests\\test_native_jpeg.py
 """
 import atexit
@@ -539,5 +545,363 @@ for name, files in (("no DLL", ("jpeg_parallel.py", "native.py")), ("no native.p
     ok(run.returncode == 0, f"{name}: {run.stderr}")
     ok(run.stdout.split() == ["False", "no", "13", "True", "(200,", "300,", "3)"], f"{name}: {run.stdout!r}")
 print("jpeg: without dfv_core.dll (or without native.py) files are written with the standard tables and read back")
+
+# -- 9. what the reviews of DLL 2.1 found ------------------------------------------------------------
+import re                             # noqa: E402
+import tracemalloc                    # noqa: E402
+
+assert native.checks and jp.can_check(), "dfv_core.dll is older than native.py: build it with native\\build.ps1"
+pic = scene(480, 640, 3)
+base = pil_save(pic, quality=85, subsampling=2, restart_marker_rows=1)
+segs = jp._segments(base)
+ok(jp.read_plan(base) is not None, "the picture the broken headers are made from has a plan")
+
+
+def resized(b, index, keep):
+    """The file with segment `index` cut down to its first `keep` payload bytes."""
+    marker, a, e = jp._segments(b)[index]
+    return b[:a - 4] + bytes((0xFF, marker)) + struct.pack(">H", 2 + keep) + b[a:a + keep] + b[e:]
+
+
+def no_plan(b, what):
+    """read_plan and decode say "not this way" (and raise nothing)."""
+    ok(jp.read_plan(b) is None, f"{what}: read_plan(bytes) should be None")
+    with open(tmp("h.jpg"), "wb") as fh:
+        fh.write(b)
+    ok(jp.read_plan(tmp("h.jpg")) is None, f"{what}: read_plan(path) should be None")
+    ok(jp.decode(tmp("h.jpg")) is None, f"{what}: decode() should be None")
+
+
+# A header whose segments are too short for what they must hold: no plan, no exception.
+dri = next(i for i, (m, a, e) in enumerate(segs) if m == 0xDD)
+no_plan(resized(base, dri, 0), "a DRI segment with nothing in it")
+no_plan(resized(base, dri, 1), "a DRI segment of one byte")
+no_plan(resized(base, len(segs) - 1, 0), "a scan header with nothing in it")
+short = bytearray(base)
+short[segs[-1][1] - 2:segs[-1][1]] = b"\x00\x02"
+no_plan(bytes(short), "a scan header whose length says 2")
+tried = 0
+for index, (marker, a, e) in enumerate(segs):
+    for keep in range(e - a):
+        if e - a > 80 and 12 < keep < e - a - 3:
+            continue            # (tables: their ends are enough)
+        b = resized(base, index, keep)
+        plan = jp.read_plan(b)              # whatever it answers, it answers
+        ok(plan is None or isinstance(plan, dict), "read_plan answers")
+        if plan is not None:
+            jp.locate(plan, b)
+        tried += 1
+for cut in range(0, segs[-1][2] + 3):
+    jp.read_plan(base[:cut])
+    tried += 1
+ok(tried > 500, f"{tried} cut headers")
+
+# A header that claims a picture the file is far too short for: nothing is set aside for it.
+lie = bytearray(resized(base, dri, 2))
+frame = next(a for m, a, e in segs if m in (0xC0, 0xC1))
+lie[frame + 1:frame + 5] = struct.pack(">HH", 64000, 64000)
+at = segs[dri][1]
+lie[at:at + 2] = struct.pack(">H", 4000)                # a marker after every MCU row
+plan = jp.read_plan(bytes(lie[:segs[-1][2]]))
+ok(plan is not None and (plan["width"], plan["height"], plan["intervals"]) == (64000, 64000, 4000), "the lying header is read")
+markers = b"".join(bytes((0xFF, 0xD0 + n % 8)) for n in range(plan["intervals"] - 1))
+liar = bytes(lie[:segs[-1][2]]) + markers + b"\xff\xd9"
+ok(len(liar) < 10000 and jp.locate(plan, liar) is False, "restart markers and nothing else for 12 GB of pixels: locate() says no")
+with open(tmp("lie.jpg"), "wb") as fh:
+    fh.write(liar)
+tracemalloc.start()
+t0 = time.perf_counter()
+ok(jp.decode(tmp("lie.jpg"), threads=8) is None, "... and decode() leaves it to an ordinary decoder")
+peak = tracemalloc.get_traced_memory()[1]
+tracemalloc.stop()
+ok(peak < 32 << 20 and time.perf_counter() - t0 < 5, f"... without taking memory for it ({peak >> 20} MB)")
+# The flattest picture there is, with tables made for it, is as short as a real file gets: still taken.
+flat = np.full((1024, 1024, 3), 128, np.uint8)
+for label, b in (("Pillow, optimised 4:2:0", pil_save(flat, quality=85, subsampling=2, optimize=True, restart_marker_rows=1)),
+                 ("Pillow, optimised grey", pil_save(flat[:, :, 0].copy(), quality=85, optimize=True, restart_marker_rows=1)),
+                 ("this module, optimize='full'", None)):
+    if b is None:
+        jp.encode(flat, tmp("flat.jpg"), 85, "420", threads=4, optimize="full")
+    else:
+        with open(tmp("flat.jpg"), "wb") as fh:
+            fh.write(b)
+    with open(tmp("flat.jpg"), "rb") as fh:
+        b = fh.read()
+    plan = jp.read_plan(b)
+    ok(plan is not None and jp.locate(plan, b) is True, f"a flat picture ({label}, {len(b)} bytes) is still taken")
+    got = jp.decode(tmp("flat.jpg"), threads=4)
+    ok(got is not None and same(got[0], np.atleast_3d(imagecodecs.jpeg8_decode(b, outcolorspace="RGB"))) and got[1]["warning"] is None,
+       f"a flat picture ({label}) decodes")
+
+
+# locate(): a file made of markers costs no more memory than a real one, and the two ways
+# of searching a chunk (few 0xFF bytes: by position; many: by masks) find the same markers.
+def markers_by_hand(b, first):
+    """(positions of the restart markers before the scan's end, their numbers, the end)."""
+    marks, numbers = [], []
+    for m in re.finditer(rb"\xff[^\x00\xff]", b[first:], re.S):
+        if b[first + m.start() + 1] & 0xF8 != 0xD0:
+            return marks, numbers, first + m.start()
+        marks.append(first + m.start())
+        numbers.append(b[first + m.start() + 1])
+    return marks, numbers, -1
+
+
+plan0 = jp.read_plan(base)
+first = plan0["_scan"]
+r = np.random.default_rng(4)
+old_chunk = jp._SCAN_CHUNK
+try:
+    for chunk_size in (1 << 12, 4097, 1 << 16):
+        jp._SCAN_CHUNK = chunk_size
+        for kind in ("sparse", "stuffed", "mixed", "fill"):
+            for count in (2, 9, 200):
+                body = bytearray()
+                for n in range(count):
+                    size = int(r.integers(1, 3000))
+                    part = r.integers(0, 255, size, np.uint8).tobytes()     # no 0xFF in it
+                    if kind == "stuffed" or (kind == "mixed" and n % 2):
+                        part = b"\xff\x00" * (size // 2 + 1)
+                    if kind == "fill" and n % 3 == 0:
+                        part += b"\xff" * int(r.integers(1, 40))            # fill bytes before a marker
+                    body += part + (bytes((0xFF, 0xD0 + n % 8)) if n < count - 1 else b"\xff\xd9")
+                b = base[:first] + bytes(body) + b"\xff\xd3 after the end \xff\xd0"
+                marks, numbers, end = markers_by_hand(b, first)
+                ok(len(marks) == count - 1 and b[end + 1] == 0xD9, "the reference finds the markers that were put in")
+                for pool_size in (None, 4):
+                    plan = dict(plan0, intervals=count, _blocks=1, _starts=None, _ends=None)
+                    pool = jp.ThreadPoolExecutor(pool_size) if pool_size else None
+                    try:
+                        found = jp.locate(plan, b, pool)
+                    finally:
+                        if pool is not None:
+                            pool.shutdown()
+                    ok(found is True and plan["_starts"].tolist() == [first] + [m + 2 for m in marks]
+                       and plan["_ends"].tolist() == marks + [end],
+                       f"locate() on {kind} data, {count} intervals, chunks of {chunk_size}")
+                    for wrong in (count - 1, count + 1):
+                        plan = dict(plan0, intervals=wrong, _blocks=1, _starts=None, _ends=None)
+                        ok(wrong < 2 or jp.locate(plan, b) is False, f"{kind}: {count} intervals are not {wrong}")
+finally:
+    jp._SCAN_CHUNK = old_chunk
+dense = base[:first] + b"".join(bytes((0xFF, 0xD0 + n % 8)) for n in range(8)) * (40 << 20 >> 4)
+plan = jp.read_plan(base)
+for pool_size in (None, 8):
+    pool = jp.ThreadPoolExecutor(pool_size) if pool_size else None
+    tracemalloc.start()
+    t0 = time.perf_counter()
+    try:
+        found = jp.locate(plan, dense, pool)
+    finally:
+        if pool is not None:
+            pool.shutdown()
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    ok(found is False, "40 MB of restart markers: locate() says no")
+    ok(peak < (24 << 20) * (pool_size or 1), f"... using {peak >> 20} MB at most, not many times the file ({pool_size or 1} threads)")
+    ok(time.perf_counter() - t0 < 5, "... and soon")
+del dense
+
+# Damage between two restart markers: the layout is whole and libjpeg-turbo draws it without a
+# word; the check of the intervals reports it.
+files = [("Pillow 4:2:0", base),
+         ("Pillow grey", pil_save(pic[:, :, 1].copy(), quality=90, restart_marker_rows=2)),
+         ("Pillow 4:4:4, a marker every 7 MCUs", pil_save(pic, quality=92, subsampling=0, restart_marker_blocks=7)),
+         ("libvips optimised", vips_save(pic, Q=88, restart_interval=40, optimize_coding=True, subsample_mode="on"))]
+old_strip = jp._STRIP_BYTES
+jp._STRIP_BYTES = 200_000               # several strips, so that the libjpeg encoder's file has markers too
+try:
+    for optimize in (False, "full"):
+        for ss in ("444", "422", "420"):
+            jp.encode(pic, tmp("d.jpg"), 88, ss, threads=4, optimize=optimize)
+            with open(tmp("d.jpg"), "rb") as fh:
+                files.append((f"this module {ss} optimize={optimize}", fh.read()))
+finally:
+    jp._STRIP_BYTES = old_strip
+r = np.random.default_rng(9)
+seen, tried, known = {0: 0, 64: 0}, {0: 0, 64: 0}, {0: 0, 64: 0}
+for label, b in files:
+    with open(tmp("d.jpg"), "wb") as fh:
+        fh.write(b)
+    got, plan = jp.decode(tmp("d.jpg"), threads=4)
+    ok(plan["warning"] is None, f"{label}: an undamaged file has no warning")
+    ok(jp.locate(plan, b) and not any(jp.decode_rows(plan, b, y, min(plan["height"], y + plan["seg_h"]),
+                                                     np.empty((min(plan["height"], y + plan["seg_h"]) - y, plan["width"], 3), np.uint8))
+                                      for y in range(0, plan["height"], plan["seg_h"])),
+       f"{label}: no run of rows is reported damaged")
+    scan0, scan1 = plan["_scan"], int(plan["_ends"][-1])
+    ok(native.jpeg_check(plan["_head"], b[scan0:scan1], plan["restart_interval"], plan["_mcus"]) == 0, f"{label}: the whole scan checks out")
+    for size in (0, 64):                # one flipped bit; 64 bytes overwritten
+        for _ in range(30):
+            at = int(r.integers(scan0 + 1, scan1 - 66))
+            bad = bytearray(b)
+            if size:
+                bad[at:at + size] = r.integers(0, 255, size, np.uint8).tobytes()
+            else:
+                bad[at] ^= 1 << int(r.integers(0, 8))
+            if 0xFF in b[at - 1:at + size + 1] or 0xFF in bad[at:at + size + 1]:
+                continue                # (that would touch a marker: locate() has those)
+            with open(tmp("d.jpg"), "wb") as fh:
+                fh.write(bad)
+            result = jp.decode(tmp("d.jpg"), threads=4)
+            ok(result is not None, f"{label}: damage inside an interval leaves the markers whole")
+            ok(result[1]["warning"] in (None, jp.DAMAGED), "the warning is the sentence or None")
+            ok(jp.decode(tmp("d.jpg"), threads=4, check=False)[1]["warning"] is None, "check=False does not look")
+            intervals = native.jpeg_check(plan["_head"], bytes(bad[scan0:scan1]), plan["restart_interval"], plan["_mcus"])
+            ok((intervals > 0) == (result[1]["warning"] is not None), f"{label}: decode() and jpeg_check agree")
+            ok(intervals <= (2 if size else 1), f"{label}: damage in one place is not {intervals} damaged intervals")
+            try:        # what libjpeg itself knows to be damaged is always reported
+                im = pyvips.Image.new_from_buffer(bytes(bad), "", fail_on="warning")
+                im.write_to_memory()
+            except pyvips.Error:
+                ok(intervals > 0, f"{label}: libjpeg warns about damage at byte {at} that the check missed")
+                known[size] += 1
+            tried[size] += 1
+            seen[size] += intervals > 0
+noticed = (f"{seen[0]} of {tried[0]} flipped bits and {seen[64]} of {tried[64]} runs of 64 bytes; "
+           f"libjpeg itself warns about {known[0]} and {known[64]} of them")
+ok(seen[0] * 10 >= tried[0] and seen[64] * 10 >= tried[64] * 7, f"too little damage was noticed: {noticed}")
+raises(ValueError, native.jpeg_check, b"\xff\xd8\xff\xd9", b"", 1, 1)
+raises(ValueError, native.jpeg_check, plan["_head"], b"", 0, 1)
+raises(ValueError, native.jpeg_check, plan["_head"], np.zeros((4, 4), np.uint8), 1, 1)
+ok(native.jpeg_check(plan["_head"], b"", 5, 0) == 0 and native.jpeg_check(plan["_head"], b"", 5, 11) == 3, "no data: every interval is missing")
+
+# A table segment that has gone missing: libjpeg-turbo then draws with the standard table (that
+# is how it reads Motion JPEG, which brings none), and so the check reads with it. A file made
+# with the standard tables is whole without its table segments; one made with tables of its own
+# is drawn wrong, libjpeg warns, and so does decode().
+
+
+def without(b, drop):
+    """The file without the table segments whose (class, number) bytes are in `drop`."""
+    out, at = bytearray(), 0
+    for marker, a, e in jp._segments(b):
+        if marker == 0xC4:
+            out += b[at:a - 4]
+            d, kept = b[a:e], b""
+            while d:
+                n = 17 + sum(d[1:17])
+                if d[0] not in drop:
+                    kept += d[:n]
+                d = d[n:]
+            if kept:
+                out += bytes((0xFF, 0xC4)) + struct.pack(">H", 2 + len(kept)) + kept
+            at = e
+    return bytes(out + b[at:])
+
+
+def codes_of(b):
+    """{(class, number): {value: bits}} of a file's Huffman tables."""
+    found = {}
+    for marker, a, e in jp._segments(b):
+        d = b[a:e]
+        while d and marker == 0xC4:
+            counts, n = d[1:17], sum(d[1:17])
+            code, k, table = 0, 0, {}
+            for length in range(1, 17):
+                for _ in range(counts[length - 1]):
+                    table[d[17 + k]] = format(code, f"0{length}b")
+                    code, k = code + 1, k + 1
+                code <<= 1
+            found[(d[0] >> 4, d[0] & 15)] = table
+            d = d[17 + n:]
+    return found
+
+
+def packed(bits):
+    """Bits as scan bytes: padded with ones, a zero after every 0xFF."""
+    bits += "1" * (-len(bits) % 8)
+    raw = int(bits, 2).to_bytes(len(bits) // 8, "big")
+    return raw.replace(b"\xff", b"\xff\x00")
+
+
+std = pil_save(pic, quality=85, subsampling=2, restart_marker_rows=1)
+own = pil_save(pic, quality=85, subsampling=2, restart_marker_rows=1, optimize=True)
+std_codes = codes_of(std)
+ok(sorted(std_codes) == [(0, 0), (0, 1), (1, 0), (1, 1)] and [len(std_codes[k]) for k in sorted(std_codes)] == [12, 12, 162, 162],
+   "Pillow writes the four standard tables")
+whole = imagecodecs.jpeg8_decode(std, outcolorspace="RGB")
+for drop, what in (((0x00, 0x01, 0x10, 0x11), "all four"), ((0x10,), "one"), ((0x01, 0x11), "two")):
+    b = without(std, drop)
+    ok(len(b) < len(std), "table segments were taken out")
+    with open(tmp("m.jpg"), "wb") as fh:
+        fh.write(b)
+    got = jp.decode(tmp("m.jpg"))
+    ok(got is not None and same(got[0], whole) and got[1]["warning"] is None,
+       f"a file with the standard tables, {what} of them left out: the same picture and no warning")
+for drop in ((0x00,), (0x10,), (0x01,), (0x11,), (0x00, 0x10, 0x01, 0x11)):
+    b = without(own, drop)
+    with open(tmp("m.jpg"), "wb") as fh:
+        fh.write(b)
+    try:
+        pyvips.Image.new_from_buffer(b, "", fail_on="warning").copy_memory()
+        warned = False
+    except pyvips.Error:
+        warned = True
+    got = jp.decode(tmp("m.jpg"))
+    ok(warned and got is not None and got[1]["warning"] == jp.DAMAGED,
+       f"a file with its own tables that has lost {len(drop)} of them: libjpeg warns ({warned}) and so does decode()")
+# Every code of the standard tables, one at a time, is read as Pillow's tables have it: a grey
+# header without tables, the scan pointed at tables 0 and then at tables 1, and intervals of
+# one block each: a DC difference of every size, then every AC value in a block of its own.
+for number in (0, 1):
+    dc, ac = std_codes[(0, number)], std_codes[(1, number)]
+    grey = (b"\xff\xd8" + b"\xff\xc0" + struct.pack(">HBHHB3B", 11, 8, 8, 8, 1, 1, 0x11, 0)
+            + b"\xff\xdd" + struct.pack(">HH", 4, 1) + b"\xff\xda" + struct.pack(">HB2B3B", 8, 1, 1, number * 17, 0, 63, 0))
+    blocks = [dc[size] + "0" * size + ac[0x00] for size in range(12)]
+    for value in sorted(ac):
+        run, size = value >> 4, value & 15
+        blocks.append(dc[0] + ac[value] + "0" * size + (ac[0x00] if value else ""))
+    data = b"".join(packed(bits) + bytes((0xFF, 0xD0 + i % 8)) for i, bits in enumerate(blocks))[:-2]
+    ok(native.jpeg_check(grey, data, 1, len(blocks)) == 0, f"the standard tables {number} are Pillow's, code for code")
+    # (and the test can tell: with the other pair of tables hardly a block fits)
+    other = grey[:-4] + bytes(((1 - number) * 17,)) + grey[-3:]
+    ok(native.jpeg_check(other, data, 1, len(blocks)) > len(blocks) // 2, "the other tables do not fit these codes")
+
+# encode(): a file that could not be finished is not left behind.
+for optimize in (False, "sample", "full"):
+    path = tmp("gone.jpg")
+    stop = threading.Event()
+    stop.set()
+    raises(formats.Cancelled, jp.encode, PICTURE, path, 90, "444", threads=8, cancel=stop, optimize=optimize)
+    ok(not os.path.exists(path), f"cancelled before the start (optimize={optimize}): no file is left")
+    stop = threading.Event()
+    raises(formats.Cancelled, jp.encode, PICTURE, path, 90, "420", threads=4, cancel=stop, optimize=optimize,
+           on_progress=lambda p: p >= 50 and stop.set())
+    ok(not os.path.exists(path), f"cancelled half-way (optimize={optimize}): no file is left")
+
+    def fails(p):
+        if p >= 30:
+            raise ZeroDivisionError("from the progress callback")
+
+    raises(ZeroDivisionError, jp.encode, PICTURE, path, 90, "420", threads=4, optimize=optimize, on_progress=fails)
+    ok(not os.path.exists(path), f"an error in the callback (optimize={optimize}): no file is left")
+    info = jp.encode(PICTURE[:300, :400], path, 90, "420", threads=4, optimize=optimize)
+    ok(os.path.getsize(path) == info["bytes"], "a finished file stays")
+    os.remove(path)
+missing = os.path.join(TMP, "no such folder", "x.jpg")
+raises(OSError, jp.encode, PICTURE[:64, :64], missing)
+ok(not os.path.exists(os.path.dirname(missing)), "a file that could not be created: nothing is made or removed")
+
+# jpeg_strip(): tables without a code for a value the strip needs are refused, not written.
+flat_strip, busy = np.full((64, 96, 3), 128, np.uint8), crop(64, 96, "444")
+for ss, (hs, vs) in (("444", (1, 1)), ("420", (2, 2))):
+    quant = tables_of(one_pass(busy, 90, ss))[0]
+    flat_tables = optimal_tables(flat_strip, hs, vs, quant)[0]
+    busy_tables = optimal_tables(busy, hs, vs, quant)[0]
+    out = np.full(busy.nbytes * 7 + 65536, 0xA5, np.uint8)
+    for level in LEVELS:
+        native.set_cpu_limit(level)
+        try:
+            exc = raises(ValueError, native.jpeg_strip, busy, hs, vs, quant, flat_tables, out)
+            ok("Huffman" in str(exc), f"the refusal says why: {exc}")
+            n = native.jpeg_strip(busy, hs, vs, quant, busy_tables, out)
+            ok(n > 0, "the picture's own tables still write it")
+            ok(native.jpeg_strip(flat_strip, hs, vs, quant, flat_tables, out) > 0, "tables that fit are taken")
+        finally:
+            native.set_cpu_limit(0)
+print(f"jpeg: headers cut short give no plan; a header that lies about the size and a file made of markers are "
+      f"given up without memory; damage inside restart intervals is reported where it can be told ({noticed}); "
+      f"a lost table segment is read as libjpeg reads it; unfinished files are deleted; tables lacking a code are refused")
 
 print(f"test_native_jpeg: all passed in {time.perf_counter() - started:.1f} s ({checks} checks)")

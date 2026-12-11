@@ -27,12 +27,17 @@ fn lanczos3(x: f64) -> f64 {
 /// k .. k + 1; the kernel widens with the shrink; weights that would fall
 /// outside the picture are dropped and the rest scaled to add up to one.
 fn taps(n_in: usize, c0: f64, cw: f64, n_out: usize, i: usize) -> (usize, Vec<f64>) {
+    taps_of(&lanczos3, 3.0, n_in, c0, cw, n_out, i)
+}
+
+/// The same for any kernel that reaches `support` pixels to each side.
+fn taps_of(kernel: &dyn Fn(f64) -> f64, support: f64, n_in: usize, c0: f64, cw: f64, n_out: usize, i: usize) -> (usize, Vec<f64>) {
     let scale = cw / n_out as f64;
     let wide = scale.max(1.0);
     let centre = c0 + (i as f64 + 0.5) * scale;
-    let lo = ((centre - 3.0 * wide).floor() as i64).clamp(0, n_in as i64 - 1) as usize;
-    let hi = ((centre + 3.0 * wide).ceil() as i64).clamp(lo as i64 + 1, n_in as i64) as usize;
-    let mut w: Vec<f64> = (lo..hi).map(|j| lanczos3((j as f64 + 0.5 - centre) / wide)).collect();
+    let lo = ((centre - support * wide).floor() as i64).clamp(0, n_in as i64 - 1) as usize;
+    let hi = ((centre + support * wide).ceil() as i64).clamp(lo as i64 + 1, n_in as i64) as usize;
+    let mut w: Vec<f64> = (lo..hi).map(|j| kernel((j as f64 + 0.5 - centre) / wide)).collect();
     let sum: f64 = w.iter().sum();
     for v in w.iter_mut() {
         *v /= sum;
@@ -43,12 +48,21 @@ fn taps(n_in: usize, c0: f64, cw: f64, n_out: usize, i: usize) -> (usize, Vec<f6
 /// Separable Lanczos3 in f64 on values already mapped by `to` and mapped back by `from`.
 fn reference(src: &[u8], sw: usize, sh: usize, crop: Crop, dw: usize, dh: usize, to: &dyn Fn(u8) -> f64,
              from: &dyn Fn(f64) -> f64) -> Vec<u8> {
+    reference_of(&lanczos3, 3.0, src, sw, sh, crop, dw, dh, to, from)
+}
+
+/// Nothing is clipped or rounded here before the very end.
+#[allow(clippy::too_many_arguments)]
+fn reference_of(kernel: &dyn Fn(f64) -> f64, support: f64, src: &[u8], sw: usize, sh: usize, crop: Crop, dw: usize, dh: usize,
+                to: &dyn Fn(u8) -> f64, from: &dyn Fn(f64) -> f64) -> Vec<u8> {
+    let taps = |n_in: usize, c0: f64, cw: f64, n_out: usize, i: usize| taps_of(kernel, support, n_in, c0, cw, n_out, i);
+    let to: Vec<f64> = (0..=255u8).map(to).collect();
     let mut mid = vec![0f64; sh * dw * 3];
     for x in 0..dw {
         let (lo, w) = taps(sw, crop.x, crop.w, dw, x);
         for y in 0..sh {
             for c in 0..3 {
-                mid[(y * dw + x) * 3 + c] = w.iter().enumerate().map(|(k, w)| w * to(src[(y * sw + lo + k) * 3 + c])).sum();
+                mid[(y * dw + x) * 3 + c] = w.iter().enumerate().map(|(k, w)| w * to[src[(y * sw + lo + k) * 3 + c] as usize]).sum();
             }
         }
     }
@@ -69,16 +83,38 @@ fn reference_srgb(src: &[u8], sw: usize, sh: usize, crop: Crop, dw: usize, dh: u
     reference(src, sw, sh, crop, dw, dh, &|v| v as f64, &|v| v)
 }
 
+fn to_light(v: u8) -> f64 {
+    let s = v as f64 / 255.0;
+    if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+}
+
+fn from_light(l: f64) -> f64 {
+    let l = l.clamp(0.0, 1.0);
+    255.0 * if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 }
+}
+
 fn reference_linear(src: &[u8], sw: usize, sh: usize, crop: Crop, dw: usize, dh: usize) -> Vec<u8> {
-    let to = |v: u8| {
-        let s = v as f64 / 255.0;
-        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
-    };
-    let from = |l: f64| {
-        let l = l.clamp(0.0, 1.0);
-        255.0 * if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 }
-    };
-    reference(src, sw, sh, crop, dw, dh, &to, &from)
+    reference(src, sw, sh, crop, dw, dh, &to_light, &from_light)
+}
+
+/// Catmull-Rom as the books have it (exactly 0 one pixel from the centre).
+fn catmull_rom_plain(x: f64) -> f64 {
+    let x = x.abs();
+    if x < 1.0 {
+        (1.5 * x - 2.5) * x * x + 1.0
+    } else if x < 2.0 {
+        ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0
+    } else {
+        0.0
+    }
+}
+
+fn reference_catmull(src: &[u8], sw: usize, sh: usize, crop: Crop, dw: usize, dh: usize, linear: bool) -> Vec<u8> {
+    if linear {
+        reference_of(&catmull_rom_plain, 2.0, src, sw, sh, crop, dw, dh, &to_light, &from_light)
+    } else {
+        reference_of(&catmull_rom_plain, 2.0, src, sw, sh, crop, dw, dh, &|v| v as f64, &|v| v)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -98,6 +134,28 @@ fn scene(w: usize, h: usize) -> Vec<u8> {
                 let (fx, fy) = (x as f64, y as f64);
                 let wave = 60.0 * ((fx * 0.11 + c as f64).sin() * (fy * 0.07).cos()) + 20.0 * ((fx + fy) * 0.9).sin();
                 px[(y * w + x) * 3 + c] = (128.0 + wave + grain).clamp(30.0, 225.0) as u8;
+            }
+        }
+    }
+    px
+}
+
+/// What the ringing kernels overshoot on: noise over the whole range of
+/// levels on the left, saturated star cores on a black sky on the right.
+fn stars(w: usize, h: usize) -> Vec<u8> {
+    let mut s = 777u32;
+    let mut px = vec![0u8; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..3 {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                px[(y * w + x) * 3 + c] = if x < w / 2 {
+                    (s >> 24) as u8
+                } else if (x / 7 + y / 5) % 3 == 0 && x % 7 < 3 && y % 5 < 2 {
+                    255
+                } else {
+                    0
+                };
             }
         }
     }
@@ -171,7 +229,7 @@ fn resize_matches_the_slow_reference_at_every_cpu_level() {
             let want = reference_srgb(&src, sw, sh, crop, dw, dh);
             let got = run(&src, sw, sh, crop, dw, dh, &job(level, false, (0, 0)));
             let (max, psnr) = compare(&got, &want);
-            // Both passes of the 8-bit path round to whole levels, so a level
+            // The result is rounded from 16 bits to whole levels, so a level
             // of difference is its nature; a shift of a tenth of a pixel
             // would show as 10 levels and 35 dB on this picture.
             assert!(max <= 1 && psnr >= 53.0, "{level:?} {sw}x{sh} {crop:?} -> {dw}x{dh}: max {max}, {psnr:.1} dB");
@@ -467,4 +525,298 @@ fn calls_from_many_threads_share_the_pool() {
             });
         }
     });
+}
+
+// ---------------------------------------------------------------------------
+// Kernels with a zero inside their support (found in review)
+// ---------------------------------------------------------------------------
+
+/// What the resize crate cannot take (see `filter_of`): a kernel that is
+/// exactly zero, or negative, inside its support. None that reaches it is.
+#[test]
+fn the_kernels_handed_to_the_resize_crate_are_positive_inside_their_support() {
+    let mut handed = 0;
+    for code in 0..=7 {
+        let k = filter_of(code).unwrap();
+        // The kernels that ring stay here, in linear light or not.
+        assert_eq!(k.direct.is_none(), code <= 2, "filter {code}");
+        if k.direct.is_none() || matches!(k.direct, Some(ResizeAlg::Nearest)) {
+            continue;
+        }
+        handed += 1;
+        // Every position a whole-number or simple-fraction scale can ask
+        // for, and a fine sweep. (The box is one-sided at its very edge.)
+        let mut places: Vec<f64> = Vec::new();
+        for den in 1..=64 {
+            places.extend((0..(k.support * den as f64).ceil() as i32).map(|num| num as f64 / den as f64));
+        }
+        places.extend((0..200_000).map(|i| i as f64 * k.support / 200_000.0));
+        for x in places {
+            if x < k.support {
+                assert!((k.curve)(x) > 0.0 && (k.curve)(-x) > 0.0, "filter {code} is not positive at {x}, inside its support");
+            }
+        }
+        assert_eq!((k.curve)(k.support + 0.25), 0.0);
+        assert_eq!((k.curve)(-k.support - 0.25), 0.0);
+    }
+    assert_eq!(handed, 4);
+    // The zero that the crate's own Catmull-Rom has, as ours has: harmless
+    // here, where no weight is ever dropped from a window.
+    assert_eq!(catmull_rom(1.0), 0.0);
+    assert_eq!(catmull_rom_plain(1.0), 0.0);
+    for i in 0..2000 {
+        let x = i as f64 / 1000.0 + 0.0003;
+        assert!((catmull_rom(x) - catmull_rom_plain(x)).abs() < 1e-12, "{x}");
+    }
+}
+
+/// Each of these read far outside the source (the process died), or left a
+/// black line, or gave pixels that changed from run to run, while filter 1
+/// was the crate's own Catmull-Rom: a tile's first or last output pixel was
+/// centred on a source pixel.
+#[test]
+fn catmull_rom_tiles_may_start_and_end_on_a_pixel_centre() {
+    let mut worst = (0, 99.0f64);
+    let boxes = [
+        // (source, box, output, tile)
+        ((64usize, 64usize), Crop { x: 1.25, y: 0.0, w: 16.0, h: 16.0 }, (32usize, 32usize), (0u32, 0u32)),
+        ((64, 64), Crop { x: 0.0, y: 1.25, w: 16.0, h: 16.0 }, (32, 32), (0, 0)),
+        ((64, 64), Crop { x: 1.25, y: 1.25, w: 16.0, h: 16.0 }, (32, 32), (5, 3)),
+        ((1400, 8), whole(1400, 8), (4200, 24), (0, 0)),   // 3x, default tiles
+        ((1000, 12), whole(1000, 12), (3000, 36), (1024, 256)),
+        ((170, 9), whole(170, 9), (850, 45), (64, 16)),    // 5x
+        ((53, 37), whole(53, 37), (23, 19), (3, 2)),
+        ((53, 37), whole(53, 37), (159, 111), (1, 1)),
+    ];
+    for level in cpu::available() {
+        for linear in [false, true] {
+            for ((sw, sh), crop, (dw, dh), tile) in boxes {
+                let src = scene(sw, sh);
+                let want = reference_catmull(&src, sw, sh, crop, dw, dh, linear);
+                let j = Job { level, filter: 1, linear, threads: 4, tile };
+                let got = run(&src, sw, sh, crop, dw, dh, &j);
+                let (max, psnr) = compare(&got, &want);
+                assert!(max <= 1 && psnr >= 53.0,
+                        "{level:?} linear {linear} {sw}x{sh} {crop:?} -> {dw}x{dh} tiles {tile:?}: max {max}, {psnr:.1} dB");
+                worst = (worst.0.max(max), worst.1.min(psnr));
+                // No black line (the scene has no pixel under 30).
+                assert!(got.iter().all(|&v| v >= 25), "a dark line in {sw}x{sh} -> {dw}x{dh}, linear {linear}");
+                // The same pixels every time.
+                for _ in 0..3 {
+                    assert!(run(&src, sw, sh, crop, dw, dh, &j) == got, "{sw}x{sh} -> {dw}x{dh} changed between runs");
+                }
+                // Tiles do not show.
+                let one = run(&src, sw, sh, crop, dw, dh, &Job { tile: (dw as u32, dh as u32), ..j });
+                let (max, _) = compare(&got, &one);
+                assert!(max <= 2, "{sw}x{sh} -> {dw}x{dh} tiles {tile:?} against one tile: max {max}");
+            }
+        }
+    }
+    eprintln!("Catmull-Rom vs reference: worst max difference {}, worst PSNR {:.1} dB", worst.0, worst.1);
+}
+
+/// Every kernel, every way of cutting tiles: a flat picture stays flat (a
+/// window that came out a column short showed as stale memory here), and the
+/// tiled result is the one-tile result.
+#[test]
+fn every_kernel_keeps_flat_flat_and_shows_no_tiles() {
+    let (sw, sh) = (61usize, 47usize);
+    let src = scene(sw, sh);
+    for filter in 0..=7 {
+        for linear in [false, true] {
+            for (dw, dh) in [(183usize, 141usize), (23, 19), (61, 47), (305, 94), (7, 3)] {
+                for v in [0u8, 3, 128, 255] {
+                    let flat = vec![v; sw * sh * 3];
+                    let j = Job { level: cpu::detected(), filter, linear, threads: 4, tile: (5, 4) };
+                    let out = run(&flat, sw, sh, whole(sw, sh), dw, dh, &j);
+                    assert!(out.iter().all(|&o| o == v), "filter {filter} linear {linear}: flat {v} did not stay flat at {dw}x{dh}");
+                }
+                let one = run(&src, sw, sh, whole(sw, sh), dw, dh,
+                              &Job { level: cpu::detected(), filter, linear, threads: 4, tile: (dw as u32, dh as u32) });
+                for tile in [(0, 0), (1, 1), (3, 2), (16, 5)] {
+                    let j = Job { level: cpu::detected(), filter, linear, threads: 4, tile };
+                    let got = run(&src, sw, sh, whole(sw, sh), dw, dh, &j);
+                    let (max, _) = compare(&got, &one);
+                    assert!(max <= 2, "filter {filter} linear {linear} {dw}x{dh} tiles {tile:?}: max {max}");
+                    assert!(run(&src, sw, sh, whole(sw, sh), dw, dh, &j) == got, "filter {filter}: changed between runs");
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Headroom between the two passes (found in review)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn linear_light_goes_there_and_back() {
+    let l = luts();
+    assert_eq!((l.to_light[0], l.to_light[255]), (0.0, LIGHT_ONE as f32));
+    for v in 0..=255usize {
+        let light = l.to_light[v];
+        assert_eq!(l.to_srgb[light as usize], v as u8);
+        // A sum that is a little off still lands on its level.
+        for off in [-4.0f32, 4.0] {
+            let i = (light + off + 0.5).max(0.0).min(LIGHT_ONE as f32) as usize;
+            assert_eq!(l.to_srgb[i], v as u8, "level {v}, {off} off");
+        }
+    }
+}
+
+/// Saturated stars on black, and noise from 0 to 255: the first pass
+/// overshoots, and what it overshot must reach the second pass. Clipped in
+/// between (as the 8-bit path once did), pixels were up to 47 levels off.
+#[test]
+fn what_the_first_pass_overshoots_is_not_clipped() {
+    let mut worst = [(0, 99.0f64); 2];
+    let (sw, sh) = (140usize, 60usize);
+    let src = stars(sw, sh);
+    let sizes = [(420usize, 180usize), (378, 162), (210, 90), (187, 77), (140, 97), (93, 60), (42, 18), (20, 9)];
+    for level in cpu::available() {
+        for linear in [false, true] {
+            for (dw, dh) in sizes {
+                for crop in [whole(sw, sh), Crop { x: 10.3, y: 7.7, w: 120.4, h: 40.8 }] {
+                    let want = if linear {
+                        reference_linear(&src, sw, sh, crop, dw, dh)
+                    } else {
+                        reference_srgb(&src, sw, sh, crop, dw, dh)
+                    };
+                    let got = run(&src, sw, sh, crop, dw, dh, &job(level, linear, (0, 0)));
+                    let (max, psnr) = compare(&got, &want);
+                    assert!(max <= 1 && psnr >= 53.0, "{level:?} linear {linear} {crop:?} -> {dw}x{dh}: max {max}, {psnr:.1} dB");
+                    let w = &mut worst[linear as usize];
+                    *w = (w.0.max(max), w.1.min(psnr));
+                }
+            }
+        }
+    }
+    eprintln!("resize of stars and full-range noise vs unclipped reference: worst max difference {} ({:.1} dB), linear light {} ({:.1} dB)",
+              worst[0].0, worst[0].1, worst[1].0, worst[1].1);
+    // The cubic kernels ring too.
+    for filter in [1, 2] {
+        let j = Job { level: cpu::detected(), filter, linear: false, threads: 4, tile: (0, 0) };
+        let got = run(&src, sw, sh, whole(sw, sh), 420, 180, &j);
+        if filter == 1 {
+            let want = reference_catmull(&src, sw, sh, whole(sw, sh), 420, 180, false);
+            let (max, psnr) = compare(&got, &want);
+            assert!(max <= 1 && psnr >= 53.0, "Catmull-Rom: max {max}, {psnr:.1} dB");
+        }
+        assert!(got.iter().any(|&v| v == 0) && got.iter().any(|&v| v == 255));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Working memory of a large shrink (found in review)
+// ---------------------------------------------------------------------------
+
+/// What a tile holds does not grow with the square of the shrink: a row of
+/// sums for each output row, as wide as the source columns it reads.
+#[test]
+fn a_tile_stays_small_whatever_the_shrink() {
+    for (src_w, out_w) in [(24000.0, 3000.0), (24000.0, 96.0), (48000.0, 96.0), (100_000.0, 20.0), (2000.0, 6000.0), (500.0, 500.0)] {
+        let s: f64 = src_w / out_w;
+        let (tw, th) = wide_tile(s, 3.0);
+        let columns = (tw as f64 * s + 6.0 * s.max(1.0) + 4.0).min(src_w);
+        let bytes = columns * 12.0 * (th as f64 + 1.0);
+        // The sums and one source row: little over a megabyte, or 8 rows of sums.
+        assert!(bytes < 1.2e6 || (th == 8 && bytes < 110.0 * src_w), "{src_w} -> {out_w}: tiles of {tw} x {th}, {bytes} bytes");
+        assert!((16..=2048).contains(&tw) && (8..=128).contains(&th));
+    }
+    // 24000 x 16000 -> 96 x 64 on 32 threads: 40 MB in all.
+    let (tw, th) = wide_tile(250.0, 3.0);
+    let columns = tw as f64 * 250.0 + 1504.0;
+    assert!(32.0 * columns * 12.0 * (th as f64 + 1.0) < 40.0e6, "{tw} x {th}");
+}
+
+/// The windows of both passes: the weights the slow reference uses.
+#[test]
+fn windows_on_the_source_are_the_references() {
+    let kernel = filter_of(0).unwrap();
+    for (n_in, from, long, n_out) in [(150u32, 0.0, 150.0, 45u32), (150, 7.7, 112.8, 48), (70, 0.0, 70.0, 189), (2, 0.0, 2.0, 1), (3000, 0.0, 3000.0, 7)] {
+        let w = Windows::new(&kernel, n_in, from, long / n_out as f64, n_out).unwrap();
+        assert_eq!(w.spans.len(), n_out as usize);
+        let (first, end) = w.reach(0, n_out);
+        assert!(first < end && end <= n_in);
+        for i in 0..n_out {
+            let (want_lo, want) = taps(n_in as usize, from, long, n_out as usize, i as usize);
+            let (lo, ours) = w.of(i);
+            assert!(lo >= first && lo as usize + ours.len() <= end as usize);
+            let sum: f32 = ours.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-4, "sample {i}: weights add up to {sum}");
+            // The two may differ in a weight of zero at either end.
+            for j in first..end {
+                let k = j as i64 - lo as i64;
+                let a = if k >= 0 && (k as usize) < ours.len() { ours[k as usize] as f64 } else { 0.0 };
+                let k = j as i64 - want_lo as i64;
+                let b = if k >= 0 && (k as usize) < want.len() { want[k as usize] } else { 0.0 };
+                assert!((a - b).abs() < 2e-5, "{n_in} -> {n_out}, sample {i}, source sample {j}: {a} for {b}");
+            }
+        }
+        // Part of the output reaches part of the source.
+        let (a, b) = w.reach(n_out / 2, n_out);
+        assert!(a >= first && b == end && (n_out < 2 || n_in < 100 || a > first));
+    }
+}
+
+/// A shrink large enough that the kernel spans hundreds of source pixels,
+/// against the reference.
+#[test]
+fn a_large_shrink_matches_the_slow_reference() {
+    let mut worst = [(0, 99.0f64); 2];
+    let cases = [
+        (2560usize, 720usize, whole(2560, 720), 64usize, 18usize),              // 40x
+        (1921, 1081, whole(1921, 1081), 37, 29),                                // 52x and 37x
+        (2400, 300, whole(2400, 300), 20, 100),                                 // 120x in x, 3x in y
+        (300, 1600, whole(300, 1600), 450, 50),                                 // larger in x, 32x in y
+        (1921, 1081, Crop { x: 100.3, y: 50.7, w: 1700.4, h: 1000.2 }, 33, 21), // box between pixels
+        (4096, 64, whole(4096, 64), 1, 1),
+    ];
+    for (sw, sh, crop, dw, dh) in cases {
+        for (name, src) in [("scene", scene(sw, sh)), ("stars", stars(sw, sh))] {
+            for linear in [false, true] {
+                let want = if linear {
+                    reference_linear(&src, sw, sh, crop, dw, dh)
+                } else {
+                    reference_srgb(&src, sw, sh, crop, dw, dh)
+                };
+                let one = run(&src, sw, sh, crop, dw, dh, &job(cpu::detected(), linear, (dw as u32, dh as u32)));
+                for tile in [(0, 0), (7, 5)] {
+                    let got = run(&src, sw, sh, crop, dw, dh, &job(cpu::detected(), linear, tile));
+                    let (max, psnr) = compare(&got, &want);
+                    assert!(max <= 1 && psnr >= 53.0,
+                            "{name} linear {linear} {sw}x{sh} {crop:?} -> {dw}x{dh} tiles {tile:?}: max {max}, {psnr:.1} dB");
+                    let w = &mut worst[linear as usize];
+                    *w = (w.0.max(max), w.1.min(psnr));
+                    let (max, _) = compare(&got, &one);
+                    assert!(max <= 2, "{name} linear {linear} {sw}x{sh} -> {dw}x{dh} tiles {tile:?} against one tile: max {max}");
+                }
+            }
+        }
+    }
+    eprintln!("large shrinks vs reference: worst max difference {} ({:.1} dB), linear light {} ({:.1} dB)",
+              worst[0].0, worst[0].1, worst[1].0, worst[1].1);
+}
+
+/// A tile whose sums cannot be had ends the call with an error of its own;
+/// before, the process was aborted. Nothing is read or written here: the
+/// memory (more than a terabyte for one tile) is refused before the pixels
+/// are touched.
+#[test]
+fn a_tile_too_big_for_memory_is_an_error() {
+    let nowhere = std::ptr::NonNull::<u8>::dangling().as_ptr();
+    let (sw, sh) = (400_000u32, 300_000u32);
+    for linear in [false, true] {
+        let src = Strided::<U8x3>::new(nowhere, sw as isize * 3, sw, sh);
+        let (dw, dh) = (1u32, sh);
+        let dst = Strided::<U8x3>::new(nowhere, dw as isize * 3, dw, dh);
+        let j = Job { level: cpu::detected(), filter: 0, linear, threads: 1, tile: (dw, dh) };
+        let result = resize(src, Crop { x: 0.0, y: 0.0, w: sw as f64, h: sh as f64 }, dst, &j, &quiet());
+        assert!(matches!(result, Err(pool::Stop::NoMemory)), "linear {linear}: {result:?}");
+        let fail: Fail = result.unwrap_err().into();
+        assert_eq!(fail.code, crate::ERR_MEMORY);
+    }
+    // Windows that cannot be had, likewise.
+    let kernel = filter_of(0).unwrap();
+    assert!(matches!(Windows::new(&kernel, u32::MAX, 0.0, 4.0e9, u32::MAX), Err(NoMemory)));
 }

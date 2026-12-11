@@ -317,7 +317,10 @@ pub fn encode(
         return Err(Stop::Bad("This picture is too wide to be saved as a PNG here."));
     }
     let n_slabs = h.div_ceil(rows_per);
-    let threads = pool::tasks_for(o.threads).min(n_slabs);
+    // Never every thread of the pool: its workers wait for this thread to
+    // write what they made, and while this thread is inside the caller's
+    // progress callback they would otherwise hold the whole pool.
+    let threads = pool::tasks_for(o.threads).min(pool::pool().current_num_threads().saturating_sub(1).max(1)).min(n_slabs);
     let mut stats = Stats { slabs: n_slabs, rows_per, ..Stats::default() };
     let mut put = |bytes: &[u8], stats: &mut Stats| -> Result<(), Stop> {
         stats.bytes += bytes.len() as u64;
@@ -360,6 +363,29 @@ pub fn encode(
     let level = cpu::level();
     let mut adler = 1u32;
     let mut result: Result<(), Stop> = Ok(());
+
+    if pool::in_callback() {
+        // Called from inside a callback of another call into this library,
+        // which may hold pool threads that wait for that callback to return:
+        // nothing here may wait for the pool. Slab by slab on this thread.
+        let never = AtomicBool::new(false);
+        let mut worker =
+            Worker { o, level, stop: &never, filtered: Vec::new(), scratch: filter::Scratch::new(stride), deflater: None, trial: Vec::new() };
+        for i in 0..n_slabs {
+            let y0 = i * rows_per;
+            let slab = worker.slab(src, y0, (y0 + rows_per).min(h), i == 0, i + 1 == n_slabs);
+            adler = zl::adler32_combine(adler, slab.adler, slab.raw);
+            stats.lz_slabs += slab.lz as usize;
+            put(&slab.chunk, &mut stats)?;
+            drop(slab);
+            if !poll(Some(100.0 * (i + 1) as f64 / n_slabs as f64)) && i + 1 < n_slabs {
+                return Err(Stop::Cancelled);
+            }
+        }
+        put(&chunk(b"IDAT", &adler.to_be_bytes()), &mut stats)?;
+        put(&chunk(b"IEND", &[]), &mut stats)?;
+        return Ok(stats);
+    }
 
     // The workers run on the shared pool; this thread stays outside it and
     // writes the slabs in order as they come.

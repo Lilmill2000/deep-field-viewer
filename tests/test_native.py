@@ -570,4 +570,88 @@ assert time.perf_counter() - t < 5, "cancel did not cut a long turned crop short
 assert "from the callback" in str(raises(KeyError, native.resize, big, 1000, 750, threads=1, on_progress=broken))
 print("resize / turned crop: progress rises to 100, cancel and callback errors stop the work")
 
+# -- 8. what goes in: paths and pixel types ---------------------------------------------------------
+# A file name with a NUL in it would be cut short at the NUL by the DLL (and by Windows): the
+# picture would land in another file than the one asked for.
+arr = picture(60, 80)
+victim = tmp("x.txt")
+with open(victim, "wb") as fh:
+    fh.write(b"not a picture")
+before = set(os.listdir(TMP))
+for name in (victim + "\0.png", tmp("\0"), "\0", tmp("a\0b.png").encode()):
+    exc = raises(ValueError, native.png_write, name, arr)
+    assert "null" in str(exc), exc
+    out = np.empty((60, 80, 3), np.uint8)
+    raises(ValueError, native.png_decode, name, out)
+    assert native.png_probe(name) is None and native.png_read_slabs(victim) is None
+with open(victim, "rb") as fh:
+    assert fh.read() == b"not a picture", "a name with a NUL in it overwrote the file named before the NUL"
+assert set(os.listdir(TMP)) == before, f"files were made: {set(os.listdir(TMP)) - before}"
+# str, bytes and os.PathLike all name the same file, Unicode included
+for n, name in enumerate((tmp("p-str é.png"), os.fsencode(tmp("p-bytes é.png")), __import__("pathlib").Path(tmp("p-path é.png")))):
+    native.png_write(name, arr)
+    assert os.path.exists(name), name
+    if isinstance(name, bytes):                 # (to the readers bytes are a file's contents, not its name)
+        name = os.fsdecode(name)
+    assert native.png_probe(name)["width"] == 80 and native.png_read_slabs(name)["height"] == 60
+    out = np.zeros((60, 80, 3), np.uint8)
+    assert native.png_decode(name, out) == {"rows": 60, "warning": None} and np.array_equal(out, arr)
+    os.remove(name)
+
+# Pixels that are not uint8 are refused: a cast would wrap 16-bit samples around and turn
+# floats from 0 to 1 into black, and nobody would be told.
+wrong = {"float32 0..1": arr.astype(np.float32) / 255, "float64": arr.astype(np.float64),
+         "uint16": arr.astype(np.uint16) * 256 + 37, "int16": arr.astype(np.int16) - 100,
+         "int8": arr.view(np.int8), "bool": arr > 127, "int64 (a list of ints)": arr.tolist()}
+calls = {"png_write": lambda a: native.png_write(tmp("wrong.png"), a),
+         "half": native.half,
+         "resize": lambda a: native.resize(a, 40, 30),
+         "resize, linear": lambda a: native.resize(a, 40, 30, linear=True),
+         "affine": lambda a: native.affine(a, 40, 30, (1, 0, 0, 0, 1, 0)),
+         "turned_crop": lambda a: native.turned_crop(a, (40, 30, 40, 30), 5.0, 40, 30)}
+for kind, pixels in wrong.items():
+    for what, call in calls.items():
+        exc = raises(ValueError, call, pixels)
+        assert "uint8" in str(exc), f"{what} with {kind}: {exc}"
+    assert not os.path.exists(tmp("wrong.png")), f"png_write with {kind} left a file"
+for what, call in calls.items():                 # uint8 in any layout is taken as before
+    whole = call(arr)
+    for label, view in (("every row a slice of a wider picture", np.hstack([arr, arr])[:, :80]),
+                        ("Fortran order", np.asfortranarray(arr)), ("mirrored", arr[:, ::-1][:, ::-1])):
+        again = call(view)
+        assert (again == whole) if isinstance(whole, dict) else np.array_equal(again, whole), f"{what}: {label}"
+os.remove(tmp("wrong.png"))
+print("paths: a NUL in a name is refused and nothing is written; str, bytes and PathLike name the same file; "
+      "pixels of any type but uint8 are refused by png_write, half, resize, affine and turned_crop")
+
+# -- 9. resize: nothing between its two passes is cut off -------------------------------------------
+# A hard edge makes Lanczos overshoot: below black and above white after the first pass, back in
+# range after the second. Cutting the overshoot off in between (as 8-bit passes do) darkens or
+# lightens what lies beside an edge by several levels.
+edge = np.zeros((600, 900, 3), np.uint8)
+edge[::7] = 255
+edge[:, ::5] = 255 - edge[:, ::5]
+
+
+def float_lanczos(planes, w, h, box):
+    """Pillow's Lanczos on 32-bit floats: nothing is rounded or cut off on the way."""
+    return np.dstack([np.asarray(Image.fromarray(np.ascontiguousarray(planes[:, :, c], np.float32), "F")
+                                 .resize((w, h), Image.LANCZOS, box=box)) for c in range(3)])
+
+
+worst_edge = 0
+for (w, h), box in (((300, 200), None), ((450, 300), None), ((1350, 900), None), ((900, 600), (0.5, 0.5, 899, 599))):
+    theirs = None if box is None else (box[0], box[1], box[0] + box[2], box[1] + box[3])
+    for linear in (False, True):
+        got = native.resize(edge, w, h, linear=linear, box=box).astype(int)
+        if linear:
+            want = to_srgb8(float_lanczos(to_linear(edge), w, h, theirs)).astype(int)
+        else:
+            want = np.clip(np.rint(float_lanczos(edge, w, h, theirs)), 0, 255).astype(int)
+        off = int(np.abs(got - want).max())
+        worst_edge = max(worst_edge, off)
+        assert off <= 2, f"resize to {w} x {h}, linear={linear}: {off} levels from an unclipped Lanczos"
+print(f"resize: hard edges come out as an unclipped float Lanczos makes them, within {worst_edge} level(s) "
+      f"(nothing is cut off between the passes)")
+
 print(f"test_native: all passed in {time.perf_counter() - started:.1f} s")

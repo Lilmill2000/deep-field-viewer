@@ -27,7 +27,8 @@ mod unfilter;
 mod tests;
 
 use crate::pool::pool;
-use crate::{check_image, cpu, guard, Fail, CANCELLED, ERR_DATA, ERR_INTERNAL, ERR_IO, OK, WARNED};
+use super::decode::MOST_INFLATION;
+use crate::{check_image, cpu, guard, Fail, CANCELLED, ERR_DATA, ERR_INTERNAL, ERR_IO, ERR_MEMORY, OK, WARNED};
 use container::{Header, IdatReader, Input, RawCursor, ReadSeek};
 use inflate::Error;
 use pipe::{Band, ChunkSource, SerialSource, Tuning, Watch};
@@ -169,6 +170,7 @@ fn fail(e: Error) -> Fail {
         Error::Truncated => Fail::new(ERR_DATA, "This PNG file is cut short."),
         Error::Cancelled => Fail::new(CANCELLED, "cancelled"),
         Error::Internal | Error::Limit => Fail::new(ERR_INTERNAL, "a PNG worker stopped unexpectedly"),
+        Error::NoMemory => Fail::new(ERR_MEMORY, "There is not enough free memory to open this PNG file."),
     }
 }
 
@@ -234,6 +236,13 @@ unsafe fn decode(src: &Source, job: &Job, done: &mut u32) -> Result<bool, Fail> 
     if (job.width as u64) * 8 + 16 > (isize::MAX as u64) / 2 {
         return Err(fail(Error::Unsupported));
     }
+    // A row that the whole file could not unpack to (deflate makes at most
+    // 1032 bytes of one) is not there: say so before any memory is set
+    // aside for rows of that length. (The length of the source is 0 when it
+    // could not be asked for.)
+    if src_len > 0 && h.row_bytes(job.width) as u64 + 1 > src_len.saturating_mul(MOST_INFLATION) {
+        return Err(fail(Error::Truncated));
+    }
     let conv = Conv::new(&h, job.page, job.level).map_err(fail)?;
     let unf = Unfilter::new(job.level);
     let total = h.inflated_size();
@@ -248,19 +257,28 @@ unsafe fn decode(src: &Source, job: &Job, done: &mut u32) -> Result<bool, Fail> 
     // The pool also carries the task that reads the file and the one that
     // puts the pieces in order; on a PC too small for that, or for a picture
     // too small to be worth it, the calling thread does everything.
+    //
+    // One call's tasks never take every thread of the pool where that can be
+    // helped (from five threads on: the workers, the reader and the stitcher
+    // leave one free), and a call made from inside a callback of another
+    // call takes none: that other call may be holding pool threads that wait
+    // for the callback's own thread (see pool.rs).
     let pool_threads = pool().current_num_threads();
     let wanted = if job.threads <= 0 { AUTO_THREADS } else { job.threads as usize };
-    let threads = wanted.min(pool_threads.saturating_sub(2));
+    let threads = wanted.min(pool_threads.saturating_sub(if pool_threads >= 5 { 3 } else { 2 }));
     let par_min = knob(knobs.par_min, 4 << 20) as u64;
-    let idat = IdatReader::new(r, h.first_idat_len, !knobs.no_crc);
+    let check = !knobs.no_crc;
+    let idat = IdatReader::new(r, h.first_idat_len, check);
     LAST_UNITS.with(|u| u.set(0));
-    if threads < 2 || total < par_min {
+    // (before any task is started on the pool: see rows::Scratch)
+    let scratch = rows::Scratch::new(&h, &conv).map_err(fail)?;
+    if threads < 2 || total < par_min || crate::pool::in_callback() {
         let s = knob(knobs.serial_seg, 128 << 10).max(128);
-        let store = Arc::new(Store::new(s, 0, Some(Feeder::new(idat, s))));
-        let mut source = SerialSource::new(store.clone(), knob(knobs.chunk, 128 << 10)).map_err(fail)?;
-        rows::decode_rows(&h, &conv, unf, &mut source, &target, done).map_err(fail)?;
+        let store = Arc::new(Store::new(s, 0, Feeder::new(idat, s), true));
+        let mut source = SerialSource::new(store.clone(), knob(knobs.chunk, 128 << 10), check).map_err(fail)?;
+        rows::decode_rows(&h, &conv, unf, &mut source, &target, scratch, done).map_err(fail)?;
         let ended = finish(&mut source);
-        return Ok(ended && !(h.crc_bad || store.crc_bad()));
+        return Ok(ended && !(h.crc_bad || store.crc_bad() || source.sum_bad()));
     }
     // Units of compressed bytes sized so that each inflates to about
     // `unit_out` bytes, going by the file's overall compression ratio.
@@ -276,12 +294,13 @@ unsafe fn decode(src: &Source, job: &Job, done: &mut u32) -> Result<bool, Fail> 
         seg,
         unit_cap: knob(knobs.cap, (unit_out * 4).max(1 << 20)),
         chunk: knob(knobs.chunk, 256 << 10),
+        check,
     };
     let tune = Tuning { chunk: tune.chunk.min(tune.unit_cap), ..tune };
     let ahead = workers + workers / 2 + 2;
-    let store = Arc::new(Store::new(seg, ahead + 6, None));
-    let (result, units) = pipe::with_parallel(store.clone(), Feeder::new(idat, seg), tune, &job.watch, |source| {
-        rows::decode_rows(&h, &conv, unf, source, &target, done).map(|()| finish(source))
+    let store = Arc::new(Store::new(seg, ahead + 6, Feeder::new(idat, seg), false));
+    let (result, units) = pipe::with_parallel(store.clone(), tune, &job.watch, |source| {
+        rows::decode_rows(&h, &conv, unf, source, &target, scratch, done).map(|()| finish(source) && !source.sum_bad())
     });
     LAST_UNITS.with(|u| u.set(units as u64));
     let ended = result.map_err(fail)?;
@@ -289,10 +308,12 @@ unsafe fn decode(src: &Source, job: &Job, done: &mut u32) -> Result<bool, Fail> 
 }
 
 /// Every row is done; read the little that is left of the stream, so that
-/// its end (and with it the last chunk's checksum) has been seen. False if
+/// its end (and with it the last chunk's checksum, and the Adler-32 that
+/// closes the stream: see `ChunkSource::sum_bad`) has been seen. False if
 /// the stream turns out to be cut short or damaged after the last row.
 /// A stream that goes on and on past the image is left alone, and so is the
-/// rest of it when the caller asks to stop now: the picture is whole.
+/// rest of it when the caller asks to stop now: the picture is whole (and
+/// the stream's own checksum is then never looked at).
 fn finish(source: &mut dyn ChunkSource) -> bool {
     let mut extra = 0usize;
     loop {

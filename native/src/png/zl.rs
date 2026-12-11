@@ -39,13 +39,27 @@ impl Deflater {
     /// The input is fed in pieces and `stop` is looked at between them, so a
     /// slow level can be abandoned within milliseconds; false means it was.
     pub fn run(&mut self, input: &[u8], last: bool, out: &mut Vec<u8>, stop: Option<&AtomicBool>) -> bool {
+        self.feed(true, input, last, out, stop)
+    }
+
+    /// For the tests: the same, going on from what the last call was given
+    /// (which must not have been the last), so that this piece may copy
+    /// from that one.
+    #[cfg(test)]
+    pub fn run_on(&mut self, input: &[u8], last: bool, out: &mut Vec<u8>) {
+        self.feed(false, input, last, out, None);
+    }
+
+    fn feed(&mut self, fresh: bool, input: &[u8], last: bool, out: &mut Vec<u8>, stop: Option<&AtomicBool>) -> bool {
         const PIECE: usize = 256 << 10;
         assert!(input.len() < u32::MAX as usize);
         let s = &mut *self.strm;
         unsafe {
-            z::deflateReset(s);
-            if self.tune[3] != 0 {
-                z::deflateTune(s, self.tune[0], self.tune[1], self.tune[2], self.tune[3]);
+            if fresh {
+                z::deflateReset(s);
+                if self.tune[3] != 0 {
+                    z::deflateTune(s, self.tune[0], self.tune[1], self.tune[2], self.tune[3]);
+                }
             }
             out.reserve(z::deflateBound_z(s, input.len()) + 64);
             let end = if last { z::Z_FINISH } else { z::Z_SYNC_FLUSH };
@@ -151,6 +165,11 @@ impl Drop for Inflater {
 
 pub fn adler32(data: &[u8]) -> u32 {
     unsafe { z::adler32_z(1, data.as_ptr(), data.len()) as u32 }
+}
+
+/// Adler-32 of a byte string followed by `data`, from the first one's.
+pub fn adler32_more(adler: u32, data: &[u8]) -> u32 {
+    unsafe { z::adler32_z(adler as _, data.as_ptr(), data.len()) as u32 }
 }
 
 pub fn crc32(crc: u32, data: &[u8]) -> u32 {

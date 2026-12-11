@@ -3,6 +3,9 @@
 //! Only a window of segments is alive at any time: the reader stays a bounded
 //! distance ahead of the decoder at the front, and segments behind the front
 //! are dropped.
+//!
+//! Nobody ever waits for the task that reads to be given a thread: until it
+//! has one, a decoder that needs a segment reads it itself.
 use super::container::IdatReader;
 use super::inflate::{Error, Seg, SegSource, PAD};
 use crate::pool::TICK;
@@ -19,8 +22,12 @@ struct Inner {
     eof: bool,
     err: Option<Error>,
     front_seg: usize,
-    /// Present in inline mode, where `get` does the reading itself.
+    /// Present for as long as `get` does the reading itself: always when one
+    /// thread decodes alone, and otherwise until the task that reads has
+    /// been given a thread and takes it over (`read_loop`).
     reader: Option<Feeder>,
+    /// One decoder alone: `get` keeps only the segments that one still needs.
+    alone: bool,
     /// Segments read so far, including one still held back.
     read: usize,
     /// Somebody is waiting for a segment: read at least this many, however
@@ -73,12 +80,24 @@ impl Feeder {
 }
 
 impl Store {
-    /// `inline`: no reader thread; whoever asks for a segment reads it.
-    pub fn new(s: usize, lookahead: usize, inline: Option<Feeder>) -> Store {
+    /// `alone`: no task reads ahead; the one decoder reads what it asks for.
+    /// Otherwise `read_loop` is to be run by a task of its own, and until it
+    /// starts whoever asks for a segment reads it.
+    pub fn new(s: usize, lookahead: usize, feeder: Feeder, alone: bool) -> Store {
         debug_assert!(s >= PAD);
         Store {
             s,
-            m: Mutex::new(Inner { base: 0, segs: VecDeque::new(), eof: false, err: None, front_seg: 0, reader: inline, read: 0, want: 0 }),
+            m: Mutex::new(Inner {
+                base: 0,
+                segs: VecDeque::new(),
+                eof: false,
+                err: None,
+                front_seg: 0,
+                reader: Some(feeder),
+                alone,
+                read: 0,
+                want: 0,
+            }),
             cv: Condvar::new(),
             cancel: AtomicBool::new(false),
             crc_bad: AtomicBool::new(false),
@@ -123,9 +142,16 @@ impl Store {
         }
     }
 
-    /// The reader thread: keep up to `lookahead` segments ahead of the front.
-    pub fn read_loop(&self, mut feeder: Feeder) {
+    /// The task that reads: keep up to `lookahead` segments ahead of the
+    /// front. It takes the reading over from whoever has been doing it.
+    pub fn read_loop(&self) {
+        let taken = self.m.lock().unwrap_or_else(|e| e.into_inner()).reader.take();
+        let Some(mut feeder) = taken else { return };
         loop {
+            if feeder.done {
+                // everything was read before this task was given a thread
+                return;
+            }
             {
                 let mut g = self.m.lock().unwrap_or_else(|e| e.into_inner());
                 while !self.cancelled() && g.read > (g.front_seg + self.lookahead).max(g.want) {
@@ -189,17 +215,20 @@ impl SegSource for Store {
                 }
                 match res {
                     Ok(segs) => {
+                        g.read += 1;
                         for sg in segs {
                             g.segs.push_back(Arc::new(sg));
                         }
                         if g.reader.as_ref().unwrap().done {
                             g.eof = true;
                         }
-                        // Inline mode keeps only what the one decoder still needs.
-                        while g.segs.len() > 3 {
+                        // One decoder alone needs no more than this; with
+                        // several, `advance` says what can go.
+                        while g.alone && g.segs.len() > 3 {
                             g.segs.pop_front();
                             g.base += 1;
                         }
+                        self.cv.notify_all();
                     }
                     Err(e) => {
                         g.eof = true;

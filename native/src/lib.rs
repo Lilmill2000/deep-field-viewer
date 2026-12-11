@@ -45,10 +45,12 @@ pub const ERR_ARGS: i32 = -2;
 pub const ERR_INTERNAL: i32 = -3;
 /// The data handed in is damaged.
 pub const ERR_DATA: i32 = -4;
+/// Working memory could not be had; nothing is wrong with the arguments or the data.
+pub const ERR_MEMORY: i32 = -5;
 
 /// Interface version: the high half changes when a signature or meaning
 /// changes, the low half when something is added. native.py checks both.
-pub const VERSION: u32 = (2 << 16) | 1;
+pub const VERSION: u32 = (2 << 16) | 2;
 
 thread_local! {
     static LAST_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
@@ -74,8 +76,33 @@ impl From<pool::Stop> for Fail {
         match stop {
             pool::Stop::Cancelled => Fail::new(CANCELLED, "cancelled"),
             pool::Stop::Failed(message) => Fail::new(ERR_INTERNAL, message),
+            pool::Stop::NoMemory => Fail::new(ERR_MEMORY, "There is not enough free memory for this."),
         }
     }
+}
+
+/// Working memory could not be had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NoMemory;
+
+/// Make `v` at least `n` long (new entries are `T::default()`), without
+/// taking the process down when the memory is not there. Every buffer whose
+/// size comes from a file or from the caller's numbers is made with this: a
+/// failed allocation in Rust is not a panic but an abort, which `guard`
+/// cannot catch.
+pub(crate) fn grow<T: Clone + Default>(v: &mut Vec<T>, n: usize) -> Result<(), NoMemory> {
+    if v.len() < n {
+        v.try_reserve_exact(n - v.len()).map_err(|_| NoMemory)?;
+        v.resize(n, T::default());
+    }
+    Ok(())
+}
+
+/// `n` zero bytes, or NoMemory.
+pub(crate) fn zeroed(n: usize) -> Result<Vec<u8>, NoMemory> {
+    let mut v = Vec::new();
+    grow(&mut v, n)?;
+    Ok(v)
 }
 
 /// Run the body of an exported function: no panic gets past this.
@@ -231,6 +258,21 @@ mod tests {
         assert!(n > 10 && n < 200, "an error message was kept");
         assert_eq!(unsafe { dfv_last_error(std::ptr::null_mut(), 0) }, n);
         assert_eq!(dfv_version() >> 16, 2);
+    }
+
+    #[test]
+    fn memory_that_is_not_there_is_an_error_not_an_abort() {
+        assert_eq!(zeroed(1000).map(|v| v.len()), Ok(1000));
+        // More than any PC has (and more than an allocation may be at all).
+        assert_eq!(zeroed(usize::MAX / 2).map(|v| v.len()), Err(NoMemory));
+        assert_eq!(zeroed(1usize << 46).map(|v| v.len()), Err(NoMemory));
+        let mut v = vec![7u16; 10];
+        assert_eq!(grow(&mut v, (isize::MAX as usize) / 2), Err(NoMemory));
+        assert_eq!(v, vec![7u16; 10], "a buffer that could not grow is left as it was");
+        assert_eq!(grow(&mut v, 4), Ok(()));
+        assert_eq!(v.len(), 10);
+        assert_eq!(grow(&mut v, 12), Ok(()));
+        assert_eq!(&v[9..], &[7, 0, 0]);
     }
 
     #[test]

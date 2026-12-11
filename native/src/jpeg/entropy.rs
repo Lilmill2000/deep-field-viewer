@@ -65,13 +65,25 @@ pub struct Writer<'a> {
     cap: usize,
     acc: u64,
     bits: u32,
+    /// Not zero once a symbol was asked for that its table has no code for.
+    missing: u32,
 }
 
 impl<'a> Writer<'a> {
     /// # Safety
     /// `out` must be writable for `cap` bytes, and `cap` at least `Writer::LEAST`.
     pub unsafe fn new(codes: &'a [Codes; 4], out: *mut u8, cap: usize) -> Writer<'a> {
-        Writer { codes, out, pos: 0, cap, acc: 0, bits: 0 }
+        Writer { codes, out, pos: 0, cap, acc: 0, bits: 0, missing: 0 }
+    }
+
+    /// Did the pixels need a symbol that the tables have no code for? Then
+    /// what was written is not a JPEG scan (the symbol left no bits at all)
+    /// and must not be used. Whether a table has every code a strip needs
+    /// cannot be told from the table alone (an optimised table rightly lacks
+    /// the symbols its own picture never uses), so it is noted as the symbols
+    /// go by, without a branch, and asked once at the end.
+    pub fn missing(&self) -> bool {
+        self.missing != 0
     }
 
     /// The smallest buffer worth starting with.
@@ -136,6 +148,7 @@ impl Sink for Writer<'_> {
     #[inline(always)]
     fn symbol(&mut self, t: usize, symbol: usize, bits: u32, nbits: u32) {
         let codes = &self.codes[t];
+        self.missing |= (codes.size[symbol] == 0) as u32;
         // A code is at most 16 bits long, and so are the raw bits.
         self.put(((codes.code[symbol] as u64) << nbits) | bits as u64, codes.size[symbol] + nbits);
     }

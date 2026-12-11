@@ -29,6 +29,8 @@ pub enum Error {
     Internal,
     /// A speculative decoder asked for input it is not allowed to wait for.
     Limit,
+    /// Working memory could not be had.
+    NoMemory,
 }
 
 pub struct Seg {
@@ -502,6 +504,25 @@ impl Inflater {
     #[inline]
     pub fn seg_idx(&self) -> usize {
         self.seg_idx
+    }
+
+    /// After the last block: the four bytes that follow it, which in a zlib
+    /// stream are the Adler-32 of everything it inflates to (high byte
+    /// first). They start at the next whole byte and may lie in the next
+    /// segment. None if the stream ends before them.
+    pub fn trailer(&mut self) -> Option<u32> {
+        debug_assert!(self.is_done());
+        let pad = self.bitcnt & 7;
+        self.take(pad);
+        let mut sum = 0u32;
+        for _ in 0..4 {
+            self.need(8).ok()?;
+            sum = (sum << 8) | self.take(8);
+            if self.overrun() {
+                return None;
+            }
+        }
+        Some(sum)
     }
 
     /// More bits have been used than the stream holds.

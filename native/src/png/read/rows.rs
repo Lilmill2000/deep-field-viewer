@@ -6,6 +6,7 @@ use super::inflate::Error;
 use super::pipe::{ChunkSource, Parts, Watch};
 use super::unfilter::Unfilter;
 use crate::cpu::Level;
+use crate::zeroed;
 
 pub struct Target<'a> {
     pub dst: *mut u8,
@@ -49,7 +50,7 @@ impl Conv {
         let bd = h.bit_depth;
         let kind = match h.color_type {
             0 => {
-                let key = if h.has_trns && h.trns.len() >= 2 { Some([h.trns[0], h.trns[1]]) } else { None };
+                let key = if h.has_trns && h.trns.len() == 2 { Some([h.trns[0], h.trns[1]]) } else { None };
                 if bd == 16 {
                     Kind::Gray16(key)
                 } else if bd == 8 && key.is_none() {
@@ -69,7 +70,7 @@ impl Conv {
                 }
             }
             2 => {
-                let key = if h.has_trns && h.trns.len() >= 6 {
+                let key = if h.has_trns && h.trns.len() == 6 {
                     Some([h.trns[0], h.trns[1], h.trns[2], h.trns[3], h.trns[4], h.trns[5]])
                 } else {
                     None
@@ -295,26 +296,28 @@ impl Stream<'_> {
         self.take_slow(n)
     }
 
+    /// `n` comes from the file's header and may be far more than the file
+    /// holds: the buffer for a row that lies across two runs grows as the
+    /// row's bytes arrive, never ahead of them, and a row that cannot be
+    /// held is an error.
     #[cold]
     fn take_slow(&mut self, n: usize) -> Result<*const u8, Error> {
-        if self.strad.len() < n {
-            self.strad.resize(n, 0);
-        }
-        let mut have = 0;
+        self.strad.clear();
         loop {
             let (p, len) = self.parts[self.pi];
+            let have = self.strad.len();
             if have == 0 && len >= n {
                 self.parts[self.pi] = (unsafe { p.add(n) }, len - n);
                 return Ok(p);
             }
             let c = len.min(n - have);
             if c > 0 {
-                // `strad` holds `n` bytes and `have + c <= n`.
-                unsafe { std::ptr::copy_nonoverlapping(p, self.strad.as_mut_ptr().add(have), c) };
+                self.strad.try_reserve(c).map_err(|_| Error::NoMemory)?;
+                // SAFETY: the run holds `len >= c` readable bytes at `p`.
+                self.strad.extend_from_slice(unsafe { std::slice::from_raw_parts(p, c) });
                 self.parts[self.pi] = (unsafe { p.add(c) }, len - c);
-                have += c;
             }
-            if have == n {
+            if self.strad.len() == n {
                 return Ok(self.strad.as_ptr());
             }
             if self.pi == 0 {
@@ -353,23 +356,50 @@ impl Bands<'_> {
     }
 }
 
+/// The rows `decode_rows` works in. They are as long as the header says a
+/// row is, which a file can put at gigabytes in 25 bytes: memory that is not
+/// there is an error here, where an ordinary allocation would end the
+/// process. They are made before a decode's tasks are started on the pool,
+/// so that the answer does not depend on what those tasks have taken.
+pub struct Scratch {
+    /// Unfiltered rows, by turns the row above for the next. Plain pictures
+    /// of RGB rows unfilter straight into the caller's picture and only use
+    /// the second: the row of zeros above the first row.
+    rows: [Vec<u8>; 2],
+    /// One row of RGB, for the passes of an interlaced picture.
+    tmp: Vec<u8>,
+}
+
+impl Scratch {
+    pub fn new(h: &Header, conv: &Conv) -> Result<Scratch, Error> {
+        let row_of_zeros = |n: usize| zeroed(n).map_err(|_| Error::NoMemory);
+        let rb = h.row_bytes(h.width as usize);
+        if h.interlace == 0 {
+            Ok(Scratch { rows: [row_of_zeros(if conv.direct() { 0 } else { rb })?, row_of_zeros(rb)?], tmp: Vec::new() })
+        } else {
+            Ok(Scratch { rows: [row_of_zeros(rb)?, row_of_zeros(rb)?], tmp: row_of_zeros(h.width as usize * 3)? })
+        }
+    }
+}
+
 /// Decode every row into `t.dst`. `rows_done` counts the leading rows that
 /// are complete, whatever happens.
 ///
 /// # Safety
 /// `t.dst` must be writable for `h.height` rows of `h.width * 3` bytes,
 /// `t.stride` bytes apart, and the CPU must support `unf`'s and `conv`'s level.
+/// `scratch` must have been made for this header and `conv`.
 pub unsafe fn decode_rows(h: &Header, conv: &Conv, unf: Unfilter, src: &mut dyn ChunkSource, t: &Target,
-                          rows_done: &mut u32) -> Result<(), Error> {
+                          scratch: Scratch, rows_done: &mut u32) -> Result<(), Error> {
     let w = h.width as usize;
     let hgt = h.height as usize;
     let bpp = h.bpp();
     let rb = h.row_bytes(w);
+    let Scratch { rows: mut scratch, mut tmp } = scratch;
     let mut stream = Stream { src, parts: [(std::ptr::null(), 0), (std::ptr::null(), 0)], pi: 1, strad: Vec::new() };
     let mut bands = Bands { t, y0: 0 };
     // Row `y` of the caller's picture (`y < hgt`, see this function's contract).
     let dst_row = |y: usize| -> *mut u8 { unsafe { t.dst.offset(y as isize * t.stride) } };
-    let zero = vec![0u8; rb];
     // A stop asked for from another thread is seen within this many rows even
     // when no band is due (the bands of an interlaced picture come last).
     const LOOK: usize = 64;
@@ -377,9 +407,10 @@ pub unsafe fn decode_rows(h: &Header, conv: &Conv, unf: Unfilter, src: &mut dyn 
         let direct = conv.direct();
         // Rows that need converting are unfiltered into two rows of scratch
         // by turns (each is the row above for the next); RGB rows go straight
-        // into the picture, where `rb == w * 3`.
-        let mut scratch = [vec![0u8; if direct { 0 } else { rb }], vec![0u8; if direct { 0 } else { rb }]];
-        let mut prev_ptr: *const u8 = zero.as_ptr();
+        // into the picture, where `rb == w * 3`. Above the first row there is
+        // a row of zeros: the second row of scratch as it starts out, or, for
+        // RGB rows, a row made for it (as long as a row of the picture).
+        let mut prev_ptr: *const u8 = scratch[1].as_ptr();
         let pairs = unf.pairs(bpp, rb);
         let mut y = 0;
         while y < hgt {
@@ -396,8 +427,8 @@ pub unsafe fn decode_rows(h: &Header, conv: &Conv, unf: Unfilter, src: &mut dyn 
                 if let Some(row1) = stream.peek(rb + 1).filter(|r| unsafe { **r } == 4) {
                     stream.take(rb + 1)?;
                     let out1 = if direct { dst_row(y + 1) } else { scratch[(y + 1) & 1].as_mut_ptr() };
-                    // SAFETY: all five rows are `rb` bytes: the row above (zeros,
-                    // scratch or the picture's row y - 1), two rows of the stream
+                    // SAFETY: all five rows are `rb` bytes: the row above (scratch,
+                    // zeros at first, or the picture's row y - 1), two rows of the stream
                     // still at hand (`peek` said so), and two rows of scratch or
                     // of the picture. `out1` is the row above only in the scratch
                     // case, which paeth_rows2 allows.
@@ -431,15 +462,14 @@ pub unsafe fn decode_rows(h: &Header, conv: &Conv, unf: Unfilter, src: &mut dyn 
         return Ok(());
     }
     // Adam7: seven passes, each a small image of its own, scattered into place.
-    let mut scratch = [vec![0u8; rb], vec![0u8; rb]];
-    let mut tmp = vec![0u8; w * 3];
     for p in 0..7 {
         let (pw, ph) = pass_size(p, w, hgt);
         if pw == 0 || ph == 0 {
             continue;
         }
         let prb = h.row_bytes(pw);
-        let mut prev_i = 2usize; // 2 = the zero row
+        // Above a pass's first row there are zeros.
+        scratch[1][..prb].fill(0);
         for j in 0..ph {
             if j % LOOK == 0 && t.watch.stopped() {
                 return Err(Error::Cancelled);
@@ -451,13 +481,11 @@ pub unsafe fn decode_rows(h: &Header, conv: &Conv, unf: Unfilter, src: &mut dyn 
             {
                 let (s0, s1) = scratch.split_at_mut(1);
                 let (out, other) = if cur_i == 0 { (&mut s0[0], &s1[0]) } else { (&mut s1[0], &s0[0]) };
-                let prev: &[u8] = if prev_i == 2 { &zero[..prb] } else { &other[..prb] };
-                if !unf.row(ft, bpp, prev, raw, &mut out[..prb]) {
+                if !unf.row(ft, bpp, &other[..prb], raw, &mut out[..prb]) {
                     return Err(Error::Corrupt);
                 }
                 conv.row(&out[..prb], pw, &mut tmp);
             }
-            prev_i = cur_i;
             let y = A7_YS[p] + j * A7_DY[p];
             let drow = dst_row(y);
             let (xs, dx) = (A7_XS[p], A7_DX[p]);

@@ -30,6 +30,17 @@ Reading   read_plan() looks at a JPEG's header. If it is a baseline JPEG with
           neighbouring restart interval above and below, so the chroma
           upsampling filter sees the same rows as it would in one piece.
 
+          Damage: locate() says no to a file whose restart markers are not
+          where its header puts them (cut short, a marker hit) and to one
+          too short for the size it claims; such files go to an ordinary
+          decoder. Damage between two markers leaves the layout whole and
+          libjpeg-turbo draws it without a word, so decode_rows() also asks
+          dfv_core.dll whether each restart interval holds exactly its MCUs
+          in exactly its bytes, and decode() reports it in plan['warning'].
+          That is what libjpeg itself would warn about, and a little more:
+          most damage of dozens of bytes, about one flipped bit in five. A
+          JPEG has no checksums; no reader can find the rest.
+
 Needs numpy and imagecodecs; dfv_core.dll is optional (without it files are
 written with the standard Huffman tables).
 
@@ -199,7 +210,8 @@ def encode(arr, path, quality=90, subsampling="444", icc=None, ppi=None, threads
     arr          (h, w, 3) RGB or (h, w) grey, uint8; may be a view into a
                  bigger image (rows are read in place; pixels that are not
                  side by side in memory are copied a strip at a time)
-    path         file to write (the caller renames it into place)
+    path         file to write (the caller renames it into place). A file that
+                 could not be finished (cancelled, an error) is deleted.
     quality      1-100, libjpeg's scale
     subsampling  '444' (full colour detail), '422' or '420' (also '440', '411'
                  without optimize)
@@ -250,9 +262,18 @@ def encode(arr, path, quality=90, subsampling="444", icc=None, ppi=None, threads
     pool = ThreadPoolExecutor(threads)
     try:
         with open(path, "wb") as fh:
-            if optimize and native_available() and (bands == 1 or subsampling in ("444", "422", "420")):
-                return _encode_native(fh, pool, job, "full" if optimize == "full" else "sample")
-            return _encode_libjpeg(fh, pool, job)
+            try:
+                if optimize and native_available() and (bands == 1 or subsampling in ("444", "422", "420")):
+                    return _encode_native(fh, pool, job, "full" if optimize == "full" else "sample")
+                return _encode_libjpeg(fh, pool, job)
+            except BaseException:
+                # Half a JPEG is of no use to anybody and opens as a damaged picture.
+                fh.close()
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                raise
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
 
@@ -435,6 +456,13 @@ def read_plan(source):
                       of this many pixel rows
       context         True if a run is decoded with a neighbour above and below
       restart_interval, intervals   as the file records them
+      warning         None; decode() puts a sentence for the user here when the
+                      compressed data shows damage (see decode_rows)
+
+    The header alone decides nothing about memory: a file can claim any size.
+    locate() refuses one whose scan is too short for the picture it claims;
+    whoever calls decode() still has to decide whether width * height * 3
+    bytes are to be had (as for any decoder).
     """
     if isinstance(source, (bytes, bytearray, memoryview)):
         head = bytes(source[:1 << 20]) if len(source) > (1 << 20) else bytes(source)
@@ -456,7 +484,14 @@ def read_plan(source):
             segs = _segments(head)
     except ValueError:
         return None
+    try:
+        return _plan_from(head, segs)
+    except (IndexError, struct.error):
+        return None                         # a segment too short for what it must hold
 
+
+def _plan_from(head, segs):
+    """read_plan's answer from the header's segments."""
     frame = restart = ppi = None
     icc_parts, exif, keep = {}, None, [b"\xff\xd8"]
     hpos = 0
@@ -470,6 +505,8 @@ def read_plan(source):
         elif 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
             return None                                 # progressive, lossless, arithmetic ...
         elif marker == 0xDD:
+            if len(payload) < 2:
+                return None
             restart = struct.unpack(">H", payload[:2])[0]
         elif marker == 0xE0 and payload[:5] == b"JFIF\0" and len(payload) >= 12:
             unit, xd = payload[7], struct.unpack(">H", payload[8:10])[0]
@@ -495,6 +532,8 @@ def read_plan(source):
     if not all(h in (1, 2, 4) and v in (1, 2, 4) for h, v in factors):
         return None
     scan = head[segs[-1][1]:segs[-1][2]]
+    if len(scan) < 1 + 2 * bands + 3:
+        return None
     if scan[0] != bands or scan[-3:] != b"\x00\x3f\x00":
         return None                                     # the scan must hold every component
     mcu_w, mcu_h = 8 * hmax, 8 * vmax
@@ -517,8 +556,9 @@ def read_plan(source):
             "subsampling": names.get(ratio, "other") if factors[0] == (hmax, vmax) else "other",
             "icc": icc, "ppi": ppi, "orientation": _exif_orientation(exif) if exif else 1,
             "seg_h": seg_h, "context": any(v < vmax for _, v in factors),
-            "restart_interval": restart, "intervals": intervals,
+            "restart_interval": restart, "intervals": intervals, "warning": None,
             "_head": b"".join(keep), "_hpos": hpos, "_scan": segs[-1][2],
+            "_mcus": per_row * mcu_rows, "_blocks": per_row * mcu_rows * sum(h * v for h, v in factors),
             "_unit_intervals": unit_intervals, "_starts": None, "_ends": None}
 
 
@@ -528,7 +568,13 @@ _SCAN_CHUNK = 4 << 20
 def locate(plan, data, pool=None, cancel=None):
     """Find every restart marker in the file. Must be called once before
     decode_rows(); returns False if the markers are not where the header says
-    (a damaged or cut-short file: decode it the ordinary way).
+    (a damaged or cut-short file: decode it the ordinary way), or if the scan
+    is shorter than any picture of the header's size can be (a header that
+    lies: nothing is set aside for its pixels here). Only the markers are
+    looked at: damage between two of them is decode_rows' to report.
+
+    The search takes a few megabytes a thread whatever the file holds; a file
+    with more markers than the header allows is given up at once.
 
     `data` is the whole file as a buffer (bytes or, better, an mmap). With a
     ThreadPoolExecutor in `pool` the search runs on all its threads.
@@ -546,43 +592,85 @@ def locate(plan, data, pool=None, cancel=None):
 def _find_markers(plan, buf, pool, cancel):
     """True, False (the markers don't add up) or None (cancelled)."""
     first, size = plan["_scan"], buf.size
-    stop = [size]                       # nothing past the first other marker is image data
-    lock = threading.Lock()
+    count = plan["intervals"]
+    stop = [size]                       # nothing past the first other marker is image data;
+    lock = threading.Lock()             # -1: more restart markers than the header allows
 
     def chunk(lo):
         if lo > stop[0] or (cancel is not None and cancel.is_set()):
             return None
         part = buf[lo:min(size, lo + _SCAN_CHUNK + 1)]   # one byte over: a marker may straddle
-        ff = np.flatnonzero(part[:-1] == 0xFF)
-        after = part[ff + 1]
-        is_rst = (after & 0xF8) == 0xD0
         # In scan data 0xFF is followed by 0x00 (a stuffed byte), by a restart
         # marker, or by more 0xFF (fill); anything else ends the scan.
-        other = ff[(after != 0) & (after != 0xFF) & ~is_rst]
+        # What is kept of a chunk is its restart markers before the scan's end,
+        # and never more of them than the whole file may hold: a file made of
+        # nothing but markers costs no more memory than a real one.
+        ff = part[:-1] == 0xFF
         end = -1
-        if other.size:
-            end = lo + int(other[0])
-            with lock:
+        if np.count_nonzero(ff) * 16 <= ff.size:
+            # (few of them, as in any real file: by position, which is quicker)
+            at = np.flatnonzero(ff)
+            after = part[at + 1]
+            is_rst = (after & 0xF8) == 0xD0
+            other = at[(after != 0) & (after != 0xFF) & ~is_rst]
+            if other.size:
+                end = lo + int(other[0])
+                is_rst &= at < other[0]
+            marks, numbers = at[is_rst], after[is_rst]
+            many = marks.size > count - 1
+        else:
+            after = part[1:]
+            rst = ff & ((after & 0xF8) == 0xD0)
+            other = ff & (after != 0) & (after != 0xFF) & ~rst
+            del ff
+            cut = int(np.argmax(other))
+            if other[cut]:
+                end = lo + cut
+                rst = rst[:cut]
+            del other
+            many = int(np.count_nonzero(rst)) > count - 1
+            if not many:
+                marks = np.flatnonzero(rst)
+                numbers = after[marks]
+        with lock:
+            if many:
+                stop[0] = -1
+            elif end >= 0:
                 stop[0] = min(stop[0], end)
-        return ff[is_rst] + lo, after[is_rst], end
+        return None if many else (marks + lo, numbers, end)
 
     offsets = range(first, size, _SCAN_CHUNK)
-    found = list(pool.map(chunk, offsets) if pool is not None else map(chunk, offsets))
+    found = pool.map(chunk, offsets) if pool is not None else map(chunk, offsets)
+    marks, numbers, end, total = [], [], -1, 0
+    try:
+        # Taken as they come, in file order: what has been counted is all that is held.
+        for result in found:
+            if result is None or end >= 0:
+                break
+            marks.append(result[0])
+            numbers.append(result[1])
+            end = result[2]
+            total += result[0].size
+            if total > count - 1:
+                with lock:
+                    stop[0] = -1
+                break
+    finally:
+        close = getattr(found, "close", None)
+        if close is not None:
+            close()                     # chunks not yet begun are not searched
     if cancel is not None and cancel.is_set():
         return None
-    marks, numbers, end = [], [], -1
-    for result in found:
-        if result is None or end >= 0:
-            break
-        marks.append(result[0])
-        numbers.append(result[1])
-        end = result[2]
-    if end < 0 or not marks:
+    if stop[0] < 0 or end < 0 or not marks:
+        return False
+    # A block of 64 coefficients takes two bits at the very least (in practice
+    # four or more): a scan shorter than that for the picture the header
+    # claims is no such picture, and no memory is set aside for it.
+    if (end - first) * 4 < plan["_blocks"]:
         return False
     marks, numbers = np.concatenate(marks), np.concatenate(numbers)
     inside = marks < end
     marks, numbers = marks[inside], numbers[inside]
-    count = plan["intervals"]
     if (marks.size != count - 1 or buf[end + 1] != 0xD9
             or not np.array_equal(numbers - 0xD0, np.arange(count - 1) % 8)):
         return False
@@ -591,12 +679,11 @@ def _find_markers(plan, buf, pool, cancel):
     return True
 
 
-def _piece(plan, data, y0, y1):
-    """A complete little JPEG holding rows [y0, y1) (and, with subsampled chroma,
-    a neighbour above and below). Returns (its bytes, its first row, its row count)."""
+def _span(plan, y0, y1):
+    """The restart intervals [i0, i1) that are decoded for rows [y0, y1), the first
+    pixel row they hold and how many rows."""
     seg_h, height = plan["seg_h"], plan["height"]
-    starts, ends = plan["_starts"], plan["_ends"]
-    if starts is None:
+    if plan["_starts"] is None:
         raise ValueError("call locate() first")
     if y0 % seg_h or not (0 <= y0 < y1 <= height) or (y1 % seg_h and y1 != height):
         raise ValueError(f"rows {y0}-{y1} don't start and end on restart markers")
@@ -608,7 +695,14 @@ def _piece(plan, data, y0, y1):
     per_unit = plan["_unit_intervals"]
     i0, i1 = u0 * per_unit, min(plan["intervals"], u1 * per_unit)
     top = u0 * seg_h
-    rows = min(height, u1 * seg_h) - top
+    return i0, i1, top, min(height, u1 * seg_h) - top
+
+
+def _piece(plan, data, y0, y1):
+    """A complete little JPEG holding rows [y0, y1) (and, with subsampled chroma,
+    a neighbour above and below). Returns (its bytes, its first row, its row count)."""
+    i0, i1, top, rows = _span(plan, y0, y1)
+    starts, ends = plan["_starts"], plan["_ends"]
     head, hpos = plan["_head"], plan["_hpos"]
     a, b = int(starts[i0]), int(ends[i1 - 1])
     # The file's own tables, this run's height, this run's bytes.
@@ -626,12 +720,30 @@ def _piece(plan, data, y0, y1):
     return piece, top, rows
 
 
-def decode_rows(plan, data, y0, y1, out):
+def can_check():
+    """True if dfv_core.dll can look for damage inside restart intervals."""
+    return native is not None and native.available and getattr(native, "checks", False)
+
+
+def decode_rows(plan, data, y0, y1, out, check=True):
     """Decode pixel rows [y0, y1) into `out`, a (y1 - y0, width, 3) uint8 array.
 
     y0 must be a multiple of plan['seg_h']; y1 is one too, or the height.
     `data` is the buffer given to locate(). Safe to call from many threads
     at once (libjpeg-turbo runs without Python's lock).
+
+    Returns True if the compressed data of these rows (with subsampled chroma:
+    or of the neighbouring rows decoded with them) is damaged, False if nothing
+    was found. The pixels are there either way: libjpeg-turbo draws what it
+    can of a damaged restart interval and says nothing, so the intervals are
+    looked at here as well (native.jpeg_check: does each hold exactly its MCUs
+    in exactly its bytes?), for a few percent of the decoding time. That
+    finds what libjpeg would warn about and a little more: most damage of
+    dozens of bytes, about one flipped bit in five. A JPEG has no checksums:
+    a bit that only changes a value, or codes that fall back into step, cannot
+    be found by anybody, so False is "nothing found", not "undamaged". Always
+    False with check=False or without a dfv_core.dll that has the check (see
+    can_check()).
     """
     piece, top, rows = _piece(plan, data, y0, y1)
     direct = top == y0 and rows == y1 - y0 and out.flags.c_contiguous and out.flags.writeable
@@ -640,14 +752,35 @@ def decode_rows(plan, data, y0, y1, out):
         raise ValueError("a run of JPEG rows decoded to the wrong size")
     if not (direct and np.may_share_memory(pixels, out)):
         out[...] = pixels[y0 - top:y1 - top]
+    if not check or not can_check():
+        return False
+    i0, i1 = _span(plan, y0, y1)[:2]
+    restart = plan["restart_interval"]
+    mcus = min(plan["_mcus"], i1 * restart) - i0 * restart
+    try:
+        return native.jpeg_check(plan["_head"], piece[len(plan["_head"]):-2], restart, mcus) > 0
+    except ValueError:
+        return False        # tables the check cannot read: it has nothing to say
 
 
-def decode(path, threads=8, cancel=None, on_progress=None):
+DAMAGED = "This JPEG file is damaged: parts of the picture may be wrong."
+
+
+def decode(path, threads=8, cancel=None, on_progress=None, check=True):
     """Decode a whole JPEG on `threads` cores.
 
     Returns (pixels, plan): pixels is (h, w, 3) uint8 RGB as stored (not turned
     by plan['orientation']). Returns None when the file isn't one this module
-    can decode in parallel: use any ordinary decoder then.
+    can decode in parallel: use any ordinary decoder then. That is also the
+    answer for a file whose restart markers are not where its header says
+    (cut short, a marker damaged) and for one too short for the size it claims.
+
+    plan['warning'] is None, or a sentence for the user (DAMAGED) when the
+    picture was decoded but the compressed data of some rows is damaged; see
+    decode_rows for what can and cannot be found. check=False skips that look.
+    The pixels take width * height * 3 bytes, the size the header gives:
+    whether that much is to be had is for the caller to decide beforehand
+    (read_plan() has the size), as with any other decoder.
     """
     plan = read_plan(path)
     if plan is None:
@@ -673,13 +806,15 @@ def decode(path, threads=8, cancel=None, on_progress=None):
             if cancel is not None and cancel.is_set():
                 raise _cancelled()
             y1 = min(height, y0 + rows)
-            decode_rows(plan, view, y0, y1, out[y0:y1])
+            return decode_rows(plan, view, y0, y1, out[y0:y1], check)
 
         tasks = [pool.submit(task, y0) for y0 in range(0, height, rows)]
+        damaged = False
         for done, future in enumerate(tasks, 1):
-            future.result()
+            damaged |= bool(future.result())
             if on_progress is not None:
                 on_progress(100 * done / len(tasks))
+        plan["warning"] = DAMAGED if damaged else None
         return out, plan
     finally:
         pool.shutdown(wait=True, cancel_futures=True)

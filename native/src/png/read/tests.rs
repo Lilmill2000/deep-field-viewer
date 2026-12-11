@@ -854,3 +854,479 @@ fn a_quiet_stretch_still_asks_the_callback() {
         assert!(seen.bands.is_empty());
     }
 }
+
+// ---------------------------------------------------------------------------
+// What the reviews of version 0.2.0 found
+// ---------------------------------------------------------------------------
+
+/// The file's chunks as (name, payload).
+fn chunks_of(file: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
+    let mut list = Vec::new();
+    let mut at = 8;
+    while at + 12 <= file.len() {
+        let n = u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+        list.push((file[at + 4..at + 8].try_into().unwrap(), file[at + 8..at + 8 + n].to_vec()));
+        at += 12 + n;
+    }
+    list
+}
+
+/// The same file with its zlib stream changed by `change` and cut into IDAT
+/// chunks of `idat` bytes, every chunk with its right CRC.
+fn restream(file: &[u8], idat: usize, change: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let list = chunks_of(file);
+    let mut z: Vec<u8> = list.iter().filter(|c| &c.0 == b"IDAT").flat_map(|c| c.1.iter().copied()).collect();
+    change(&mut z);
+    let mut out = file[..8].to_vec();
+    for (name, data) in list.iter().filter(|c| &c.0 != b"IDAT" && &c.0 != b"IEND") {
+        chunk(&mut out, name, data);
+    }
+    for part in z.chunks(idat) {
+        chunk(&mut out, b"IDAT", part);
+    }
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// A zlib stream ends with the Adler-32 of what it inflates to. With every
+/// chunk's CRC right, that sum is the only thing that tells a stream whose
+/// bytes were changed before it was wrapped: a warning, and every row.
+#[test]
+fn the_streams_own_checksum_is_compared() {
+    let mut s = spec(150, 110, 2, 8, false, 5);
+    s.deflate = (6, 0, 1);
+    let px = samples(&s, 5);
+    let file = make_png(&s, &px, 5);
+    let want = expected(&s, &px, [255, 255, 255]);
+    let both = || [(1, Knobs::default()), (4, tiny_pieces())];
+    for idat in [2048usize, 1, 100_000] {
+        let whole = restream(&file, idat, |_| {});
+        for (threads, knobs) in both() {
+            let r = run(&whole, s.w, s.h, [255, 255, 255], cpu::detected(), threads, knobs, 0);
+            assert!(r.code == Ok(true) && r.px == want, "untouched, IDAT of {idat}: {:?}", r.code);
+        }
+        type Change = fn(&mut Vec<u8>);
+        let changes: [(&str, Change); 5] = [
+            ("a wrong sum", |z| *z.last_mut().unwrap() ^= 1),
+            ("a wrong sum (high byte)", |z| {
+                let n = z.len();
+                z[n - 4] ^= 0x80
+            }),
+            ("no sum", |z| z.truncate(z.len() - 4)),
+            ("half a sum", |z| z.truncate(z.len() - 2)),
+            ("one byte short", |z| z.truncate(z.len() - 1)),
+        ];
+        for (what, change) in changes {
+            let bad = restream(&file, idat, change);
+            for (threads, knobs) in both() {
+                let r = run(&bad, s.w, s.h, [255, 255, 255], cpu::detected(), threads, knobs, 0);
+                assert!(r.code == Ok(false), "{what}, IDAT of {idat}, {threads} threads: {:?}", r.code);
+                assert!(r.rows as usize == s.h && r.px == want, "{what}: the picture is whole all the same");
+                // the knob that skips the chunks' checksums skips this one too
+                let r = run(&bad, s.w, s.h, [255, 255, 255], cpu::detected(), threads, Knobs { no_crc: true, ..knobs }, 0);
+                assert!(r.code == Ok(true), "{what} without checks: {:?}", r.code);
+            }
+            let (code, rows, got) = export(&bad, 150, 110, 450, 0xFFFFFF, 0, 0, std::ptr::null(), None, std::ptr::null_mut());
+            assert_eq!((code, rows), (WARNED, 110), "{what}");
+            assert!(got == want);
+        }
+    }
+
+    // Pixel bytes changed inside the stream, the chunks summed afresh: wrong
+    // pixels cannot be helped, but they do not go unnoticed.
+    let mut plain = s.clone();
+    plain.deflate = (0, 0, 8); // stored: the bytes lie open
+    plain.filter = 0;
+    let file = make_png(&plain, &px, 5);
+    for at in [2 + 5 + 1, 2 + 5 + 451 * 60 + 200, 2 + 5 + 451 * 110 - 1] {
+        let bad = restream(&file, 4096, |z| z[at] ^= 0x10);
+        for (threads, knobs) in both() {
+            let r = run(&bad, s.w, s.h, [255, 255, 255], cpu::detected(), threads, knobs, 0);
+            assert!(r.code == Ok(false) && r.rows as usize == s.h, "a changed byte at {at}: {:?}", r.code);
+            assert!(r.px != want);
+        }
+    }
+    // Long streams, pieces from many workers, every kind of block: the sums
+    // of the pieces join to the stream's (the picture comes with no warning).
+    let mut ahead = 0;
+    for (n, deflate) in [(6, 0, 8), (1, 0, 1), (0, 0, 8), (6, 2, 8), (6, 3, 1)].into_iter().enumerate() {
+        let mut s = spec(640, 480, 2, 8, false, n as u64);
+        s.deflate = deflate;
+        let px = samples(&s, n as u64 + 9);
+        let file = make_png(&s, &px, n as u64);
+        let bad = restream(&file, 8192, |z| {
+            let n = z.len();
+            z[n - 2] ^= 4
+        });
+        for (seg, unit_out, cap, chunk) in [(4096usize, 16384usize, 65536usize, 8192usize), (1024, 4096, 4096, 512), (700, 2000, 100_000, 100)] {
+            for threads in [2, 5, 0] {
+                let knobs = Knobs { seg, unit_out, cap, chunk, par_min: 1, serial_seg: 0, no_crc: false };
+                let r = run(&file, s.w, s.h, [0, 0, 0], cpu::detected(), threads, knobs, 0);
+                assert!(r.code == Ok(true), "{deflate:?} seg {seg} threads {threads}: {:?}", r.code);
+                ahead += LAST_UNITS.with(|u| u.get());
+                let r = run(&bad, s.w, s.h, [0, 0, 0], cpu::detected(), threads, knobs, 0);
+                assert!(r.code == Ok(false) && r.rows as usize == s.h, "{deflate:?} seg {seg} threads {threads}: {:?}", r.code);
+            }
+        }
+    }
+    let _ = ahead;
+}
+
+#[test]
+fn the_sums_of_pieces_made_ahead_were_joined() {
+    // (the test above would pass with every piece made at the front)
+    if pool().current_num_threads() < 4 {
+        return;
+    }
+    let mut s = spec(640, 480, 2, 8, false, 1);
+    s.deflate = (6, 0, 1);
+    let px = samples(&s, 10);
+    let file = make_png(&s, &px, 1);
+    let knobs = Knobs { seg: 4096, unit_out: 16384, cap: 65536, chunk: 8192, par_min: 1, serial_seg: 0, no_crc: false };
+    let mut ahead = 0;
+    for _ in 0..20 {
+        let r = run(&file, s.w, s.h, [0, 0, 0], cpu::detected(), 0, knobs, 0);
+        assert!(r.code == Ok(true), "{:?}", r.code);
+        ahead += LAST_UNITS.with(|u| u.get());
+    }
+    assert!(ahead > 100, "only {ahead} pieces were inflated ahead");
+}
+
+/// A copy that reaches back before the stream's start is damage. A piece
+/// inflated ahead cannot tell (it does not know how much came before it), so
+/// near the start no such piece may be taken: the answer is the same error
+/// on one thread and on many.
+#[test]
+fn a_copy_from_before_the_start_is_an_error_on_any_number_of_threads() {
+    let (w, rb) = (100usize, 301usize);
+    let mut rng = Rng(41);
+    let mut rows_of = |n: usize| -> Vec<u8> {
+        let mut v = vec![0u8; n * rb];
+        for (i, b) in v.iter_mut().enumerate() {
+            if i % rb != 0 {
+                *b = (rng.next() % 16) as u8; // packs to dynamic blocks; the filter byte stays 0
+            }
+        }
+        v
+    };
+    let long = rows_of(66); // 19,866 bytes
+    let short = rows_of(16); //  4,816 bytes
+    let mut rest = long[..10 * rb].to_vec(); // copies from as far back as 19,866 bytes
+    rest.extend_from_slice(&rows_of(30));
+    // `tail`: the rest as packed after `long`. Small blocks, so that many
+    // of them are neither the first nor the last.
+    let mut d = zl::Deflater::new(9, 0, 1);
+    let mut head_long = Vec::new();
+    d.run(&long, false, &mut head_long, None);
+    let mut tail = Vec::new();
+    d.run_on(&rest, true, &mut tail);
+    let mut head_short = Vec::new();
+    zl::Deflater::new(9, 0, 1).run(&short, false, &mut head_short, None);
+    let build = |head: &[u8], body: &[u8], empty_blocks: usize| {
+        let mut z = vec![0x78, 0x9C];
+        z.extend_from_slice(head);
+        for _ in 0..empty_blocks {
+            z.extend_from_slice(&[0, 0, 0, 0xFF, 0xFF]);
+        }
+        z.extend_from_slice(&tail);
+        z.extend_from_slice(&zl::adler32(body).to_be_bytes());
+        let h = body.len() / rb;
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+        ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        chunk(&mut out, b"IHDR", &ihdr);
+        for part in z.chunks(700) {
+            chunk(&mut out, b"IDAT", part);
+        }
+        chunk(&mut out, b"IEND", &[]);
+        (out, h)
+    };
+    for empty_blocks in [0usize, 300, 2000] {
+        // As it was packed: fine.
+        let (file, h) = build(&head_long, &[&long[..], &rest[..]].concat(), empty_blocks);
+        for (threads, knobs) in [(1, Knobs::default()), (4, tiny_pieces()), (0, tiny_pieces())] {
+            let r = run(&file, w, h, [0, 0, 0], cpu::detected(), threads, knobs, 0);
+            assert!(r.code == Ok(true) && r.rows as usize == h, "as packed, gap {empty_blocks}: {:?}", r.code);
+        }
+        // After less than the copies reach back: an error, 16 good rows.
+        let (file, h) = build(&head_short, &[&short[..], &rest[..]].concat(), empty_blocks);
+        let one = run(&file, w, h, [0, 0, 0], cpu::detected(), 1, Knobs::default(), 0);
+        assert!(one.code == Err(ERR_DATA) && one.rows == 16, "one thread, gap {empty_blocks}: {:?} after {} rows", one.code, one.rows);
+        for (threads, knobs) in [(4, tiny_pieces()), (0, tiny_pieces()), (9, Knobs { seg: 128, unit_out: 512, cap: 2048, chunk: 256, ..tiny_pieces() })] {
+            for _ in 0..3 {
+                let r = run(&file, w, h, [0, 0, 0], cpu::detected(), threads, knobs, 0);
+                assert!(r.code == Err(ERR_DATA) && r.rows == 16, "{threads} threads, gap {empty_blocks}: {:?} after {} rows", r.code, r.rows);
+                assert!(r.px[..16 * 300] == one.px[..16 * 300]);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static NESTED: Cell<(i32, u64, bool)> = const { Cell::new((77, 77, false)) };
+}
+
+struct Inner {
+    file: Vec<u8>,
+    want: Vec<u8>,
+    calls: u32,
+}
+
+unsafe extern "C" fn decode_inside(user: *mut c_void, _y0: i32, _y1: i32) -> i32 {
+    let inner = &mut *(user as *mut Inner);
+    inner.calls += 1;
+    if inner.calls <= 3 {
+        assert!(crate::pool::in_callback());
+        let (code, rows, got) = export(&inner.file, 1500, 1000, 4500, 0xFFFFFF, 0, 0, std::ptr::null(), None, std::ptr::null_mut());
+        NESTED.with(|n| n.set((code, dfv_png_decode_units(), rows == 1000 && got == inner.want)));
+    }
+    0
+}
+
+/// A callback may call back into the library. The call it is inside of may
+/// be holding pool threads that wait for the callback's thread, so the
+/// inner call must not wait for the pool: it runs on the calling thread.
+#[test]
+fn a_decode_from_inside_a_band_callback_keeps_off_the_pool() {
+    let s = spec(1500, 1000, 2, 8, false, 3);
+    let px = samples(&s, 4);
+    let file = make_png(&s, &px, 4);
+    let want = expected(&s, &px, [255, 255, 255]);
+    let mut inner = Inner { file: file.clone(), want: want.clone(), calls: 0 };
+    for threads in [0, 1] {
+        inner.calls = 0;
+        NESTED.with(|n| n.set((77, 77, false)));
+        let (code, rows, got) = export(&file, 1500, 1000, 4500, 0xFFFFFF, threads, 100, std::ptr::null(), Some(decode_inside), &mut inner as *mut Inner as *mut c_void);
+        assert_eq!((code, rows), (OK, 1000));
+        assert!(got == want);
+        assert!(inner.calls >= 10);
+        assert_eq!(NESTED.with(|n| n.get()), (OK, 0, true), "the inner decode: code, pieces inflated ahead, right pixels");
+        assert!(!crate::pool::in_callback());
+    }
+    // (outside a callback the same call does use the pool)
+    if pool().current_num_threads() >= 4 {
+        let (code, ..) = export(&file, 1500, 1000, 4500, 0xFFFFFF, 0, 0, std::ptr::null(), None, std::ptr::null_mut());
+        assert_eq!(code, OK);
+        assert!(dfv_png_decode_units() > 0);
+    }
+}
+
+/// As many decodes at once as the pool has threads, each one's first task
+/// started well before its others: every thread of the pool then runs some
+/// decode's first task and no other task gets a thread. That first task has
+/// to be one that can finish alone. (When it was the task that reads the
+/// file, each waited for ever for a task that was never started.)
+#[test]
+fn decodes_that_fill_the_pool_with_their_first_tasks_all_finish() {
+    use std::sync::mpsc;
+    let n = pool().current_num_threads();
+    if !(4..=64).contains(&n) {
+        return;
+    }
+    let s = spec(800, 600, 2, 8, false, 12);
+    let px = samples(&s, 12);
+    let file = Arc::new(make_png(&s, &px, 12));
+    let want = Arc::new(expected(&s, &px, [255, 255, 255]));
+    // (the stream is much longer than what is read ahead of the decoder)
+    assert!(file.len() > 40 * 2048);
+    for round in 0..2 {
+        let start = Arc::new(std::sync::Barrier::new(n));
+        let (tx, rx) = mpsc::channel();
+        for t in 0..n {
+            let (file, want, start, tx) = (file.clone(), want.clone(), start.clone(), tx.clone());
+            std::thread::spawn(move || {
+                pipe::tests_hook::PAUSE_MS.with(|p| p.set(60));
+                start.wait();
+                let knobs = Knobs { seg: 2048, unit_out: 8192, cap: 65536, chunk: 4096, par_min: 1, serial_seg: 0, no_crc: false };
+                let r = run(&file, 800, 600, [255, 255, 255], cpu::detected(), [2, 0, 31][(t + round) % 3], knobs, 0);
+                let _ = tx.send(r.code == Ok(true) && r.px == *want);
+            });
+        }
+        for _ in 0..n {
+            match rx.recv_timeout(std::time::Duration::from_secs(120)) {
+                Ok(right) => assert!(right, "a decode gave the wrong picture"),
+                Err(_) => panic!("decodes started together are stuck"),
+            }
+        }
+    }
+}
+
+/// A chunk whose name is not one this reader uses is skipped, but not
+/// unread: a damaged name of a chunk that matters (tRNS here) would
+/// otherwise change the picture without a word.
+#[test]
+fn a_damaged_chunk_name_is_noticed() {
+    let s = spec(60, 40, 2, 8, true, 3);
+    let px = samples(&s, 3);
+    let file = make_png(&s, &px, 3);
+    let mut without = s.clone();
+    without.trns = None;
+    let (with_key, plain) = (expected(&s, &px, [9, 99, 199]), expected(&without, &px, [9, 99, 199]));
+    assert!(with_key != plain, "the colour key must matter in this picture");
+    let name = file.windows(4).position(|w| w == b"tRNS").unwrap();
+    for bit in 0..32 {
+        let mut bad = file.clone();
+        bad[name + bit / 8] ^= 1 << (bit % 8);
+        for (threads, knobs) in [(1, Knobs::default()), (4, tiny_pieces())] {
+            let r = run(&bad, 60, 40, [9, 99, 199], cpu::detected(), threads, knobs, 0);
+            assert!(r.code == Ok(false), "bit {bit} of the name: {:?}", r.code);
+            assert!(r.rows == 40 && r.px == plain, "bit {bit}: every row, without the key");
+        }
+        let (code, rows, _) = export(&bad, 60, 40, 180, 0, 0, 0, std::ptr::null(), None, std::ptr::null_mut());
+        assert_eq!((code, rows), (WARNED, 40), "bit {bit}");
+    }
+    let r = run(&file, 60, 40, [9, 99, 199], cpu::detected(), 1, Knobs::default(), 0);
+    assert!(r.code == Ok(true) && r.px == with_key);
+
+    // Chunks nobody here knows, rightly summed: no complaint, whatever their size.
+    let mut odd = s.clone();
+    odd.extra.push((*b"tEXt", b"Comment\0hello".to_vec()));
+    odd.extra.push((*b"zzZz", Vec::new()));
+    odd.extra.push((*b"prVt", (0..70_000u32).map(|i| (i * 7) as u8).collect()));
+    odd.extra.push((*b"biGg", vec![5u8; (1 << 20) + 3]));
+    let file = make_png(&odd, &px, 3);
+    for (threads, knobs) in [(1, Knobs::default()), (4, tiny_pieces())] {
+        let r = run(&file, 60, 40, [9, 99, 199], cpu::detected(), threads, knobs, 0);
+        assert!(r.code == Ok(true) && r.px == with_key, "{:?}", r.code);
+    }
+    // One of them damaged (in its data, or in its sum): a warning.
+    let text = file.windows(4).position(|w| w == b"tEXt").unwrap();
+    let private = file.windows(4).position(|w| w == b"prVt").unwrap();
+    for at in [text + 6, text + 4 + 13, private + 4 + 4096, private + 4 + 69_999, private + 4 + 70_003] {
+        let mut bad = file.clone();
+        bad[at] ^= 2;
+        let r = run(&bad, 60, 40, [9, 99, 199], cpu::detected(), 1, Knobs::default(), 0);
+        assert!(r.code == Ok(false) && r.rows == 40 && r.px == with_key, "byte {at}: {:?}", r.code);
+        // (not with the knob that skips checksums)
+        let r = run(&bad, 60, 40, [9, 99, 199], cpu::detected(), 1, Knobs { no_crc: true, ..Knobs::default() }, 0);
+        assert!(r.rows == 40 && r.px == with_key);
+    }
+    // A chunk that a reader must know and this one does not: a warning too.
+    let mut critical = s.clone();
+    critical.extra.push((*b"NEWc", vec![1, 2, 3]));
+    let file = make_png(&critical, &px, 3);
+    let r = run(&file, 60, 40, [9, 99, 199], cpu::detected(), 1, Knobs::default(), 0);
+    assert!(r.code == Ok(false) && r.rows == 40 && r.px == with_key, "{:?}", r.code);
+}
+
+fn has_trns(file: &[u8]) -> u32 {
+    let mut info = PngProbe::default();
+    assert_eq!(unsafe { dfv_png_probe_mem(file.as_ptr(), file.len(), &mut info) }, OK);
+    info.has_trns
+}
+
+/// A tRNS chunk of a size its colour type does not allow is not a colour
+/// key (libpng and the PNG standard: ignore it); of two, the first one that
+/// fits counts.
+#[test]
+fn a_colour_key_of_the_wrong_size_is_not_one() {
+    let page = [250u8, 5, 120];
+    for (ct, good, other, wrong) in [
+        (0u8, vec![0u8, 200], vec![0u8, 60], vec![1usize, 3, 4, 256, 0]),
+        (2, vec![0, 200, 0, 217, 0, 234], vec![0, 1, 0, 2, 0, 3], vec![2, 5, 7, 8, 0]),
+    ] {
+        let mut s = spec(64, 48, ct, 8, false, 7);
+        let px = samples(&s, 7);
+        let plain = expected(&s, &px, page);
+        s.trns = Some(good.clone());
+        let keyed = expected(&s, &px, page);
+        assert!(keyed != plain);
+        let file = make_png(&s, &px, 7);
+        assert_eq!(has_trns(&file), 1);
+        let decode = |file: &[u8]| {
+            let a = run(file, 64, 48, page, cpu::detected(), 1, Knobs::default(), 0);
+            let b = run(file, 64, 48, page, cpu::detected(), 4, tiny_pieces(), 0);
+            assert!(a.code == Ok(true) && b.code == Ok(true), "{:?} {:?}", a.code, b.code);
+            assert!(a.px == b.px);
+            a.px
+        };
+        assert!(decode(&file) == keyed);
+        s.trns = None;
+        for n in wrong {
+            let junk: Vec<u8> = (0..n).map(|i| if i % 2 == 1 { 200 } else { 0 }).collect();
+            // alone: no key
+            s.extra = vec![(*b"tRNS", junk.clone())];
+            let file = make_png(&s, &px, 7);
+            assert_eq!(has_trns(&file), 0, "type {ct}, {n} bytes");
+            assert!(decode(&file) == plain, "type {ct}: a tRNS of {n} bytes was taken for a colour key");
+            // before a good one: the good one counts
+            s.extra = vec![(*b"tRNS", junk.clone()), (*b"tRNS", good.clone())];
+            let file = make_png(&s, &px, 7);
+            assert_eq!(has_trns(&file), 1);
+            assert!(decode(&file) == keyed, "type {ct}: the good tRNS after one of {n} bytes");
+            // after a good one: changes nothing
+            s.extra = vec![(*b"tRNS", good.clone()), (*b"tRNS", junk)];
+            assert!(decode(&make_png(&s, &px, 7)) == keyed);
+        }
+        // two that fit: the first
+        s.extra = vec![(*b"tRNS", good.clone()), (*b"tRNS", other.clone())];
+        assert!(decode(&make_png(&s, &px, 7)) == keyed, "type {ct}: the second tRNS won");
+        s.extra = vec![(*b"tRNS", other), (*b"tRNS", good)];
+        assert!(decode(&make_png(&s, &px, 7)) != keyed);
+    }
+    // A palette picture: one byte for each colour at most; with an alpha
+    // channel in the pixels there is no tRNS at all.
+    let s = spec(40, 30, 3, 8, true, 2);
+    let px = samples(&s, 2);
+    let keyed = expected(&s, &px, page);
+    assert_eq!(has_trns(&make_png(&s, &px, 2)), 1);
+    for n in [0usize, 257, 300] {
+        let mut t = s.clone();
+        t.trns = Some(vec![7u8; n]);
+        let file = make_png(&t, &px, 2);
+        assert_eq!(has_trns(&file), 0, "{n} bytes for a palette");
+        let mut none = s.clone();
+        none.trns = None;
+        let r = run(&file, 40, 30, page, cpu::detected(), 1, Knobs::default(), 0);
+        assert!(r.code == Ok(true) && r.px == expected(&none, &px, page) && r.px != keyed, "{n} bytes for a palette");
+    }
+    for ct in [4u8, 6] {
+        let mut s = spec(40, 30, ct, 8, false, 2);
+        let px = samples(&s, 2);
+        let want = expected(&s, &px, page);
+        s.extra = vec![(*b"tRNS", vec![0, 200, 0, 217, 0, 234][..if ct == 4 { 2 } else { 6 }].to_vec())];
+        let file = make_png(&s, &px, 2);
+        assert_eq!(has_trns(&file), 0);
+        let r = run(&file, 40, 30, page, cpu::detected(), 1, Knobs::default(), 0);
+        assert!(r.code == Ok(true) && r.px == want);
+    }
+}
+
+/// A header can promise rows far wider than the file could ever unpack to
+/// (deflate makes at most 1032 bytes from one). Nothing is set aside for
+/// such rows: the file is cut short, and says so before any memory is taken.
+#[test]
+fn rows_the_file_cannot_hold_are_refused_before_memory_is_taken() {
+    let tiny = make_png(&spec(4, 4, 2, 8, false, 1), &[9u8; 48], 1);
+    let list = chunks_of(&tiny);
+    for (w, h, interlace) in [(600_000usize, 1usize, 0u8), (600_000, 1, 1), (40_000_000, 1, 0)] {
+        let mut file = tiny[..8].to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+        ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+        ihdr.extend_from_slice(&[16, 6, 0, 0, interlace]);
+        chunk(&mut file, b"IHDR", &ihdr);
+        for (name, data) in &list[1..] {
+            chunk(&mut file, name, data);
+        }
+        for (threads, knobs) in [(1, Knobs::default()), (4, tiny_pieces())] {
+            let r = run(&file, w, h, [0, 0, 0], cpu::detected(), threads, knobs, 0);
+            assert!(r.code == Err(ERR_DATA) && r.rows == 0, "{w} wide: {:?}", r.code);
+        }
+    }
+    // Rows that really are that flat still decode: the bound is deflate's own.
+    for interlace in [false, true] {
+        let mut s = Spec::new(90_000, 3, 6, 16);
+        s.interlace = interlace;
+        s.filter = 0;
+        s.deflate = (9, 0, 9);
+        let px = vec![0u8; s.w * s.h * 8];
+        let file = make_png(&s, &px, 1);
+        assert!(file.len() < 3000, "{} bytes", file.len());
+        let r = run(&file, s.w, s.h, [1, 2, 3], cpu::detected(), 1, Knobs::default(), 0);
+        assert!(r.code == Ok(true) && r.rows == 3, "{:?}", r.code);
+        assert!(r.px.chunks(3).all(|p| p == [1, 2, 3]));
+    }
+}

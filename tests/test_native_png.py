@@ -5,7 +5,9 @@ layout are made here from known samples. What the decoder gives must be those
 samples turned to RGB by the book, and must be what Pillow and libvips make of
 the same file; on one thread and on many, at every instruction set. Damaged
 and cut-off files must be reported, with the good rows counted truthfully,
-and nothing may be written outside the rows handed in.
+and nothing may be written outside the rows handed in. A stream whose own
+checksum (the Adler-32 at its end) is wrong or missing, and a chunk whose
+name was hit, decode with a warning.
 Run on its own:  .venv\\Scripts\\python.exe tests\\test_native_png.py
 """
 import atexit
@@ -648,5 +650,125 @@ finally:
     for key in range(7):
         native._png_tune(key, 0)
     native.set_cpu_limit(0)
+
+# -- what the reviews of DLL 2.1 found ------------------------------------------------------------------
+
+def rechunk(data, change, idat=4096):
+    """The PNG with its zlib stream changed by `change` and every chunk summed afresh."""
+    at, head, z = 8, [], b""
+    while at < len(data):
+        (n,), tag = struct.unpack(">I", data[at:at + 4]), data[at + 4:at + 8]
+        if tag == b"IDAT":
+            z += data[at + 8:at + 8 + n]
+        elif tag != b"IEND":
+            head.append(chunk(tag, data[at + 8:at + 8 + n]))
+        at += 12 + n
+    z = change(bytearray(z))
+    return (data[:8] + b"".join(head) + b"".join(chunk(b"IDAT", bytes(z[i:i + idat])) for i in range(0, len(z), idat))
+            + chunk(b"IEND", b""))
+
+
+def warned(data, page=WHITE, threads=0):
+    """(the picture, the warning) of a file that decodes to its last row."""
+    info = native.png_probe(data)
+    out = np.empty((info["height"], info["width"], 3), np.uint8)
+    result = native.png_decode(data, out, page=page, threads=threads)
+    assert result["rows"] == info["height"], result
+    return out, result["warning"]
+
+
+# The Adler-32 that closes the pixel data's zlib stream is compared: with every chunk's CRC
+# right it is the one thing that tells bytes changed before the chunks were made.
+samples = random_samples(700, 900, 2, 8, smooth=True)
+want = expected_rgb(samples, 2, 8)
+for level, big in ((6, True), (0, True), (6, False)):
+    s = samples if big else samples[:60, :80]
+    w = want if big else want[:60, :80]
+    good = make_png(s, 2, 8, level=level, filt=0 if level == 0 else "mix")
+    for mode in EVERY:
+        threads = set_mode(mode)
+        ok_px, warning = warned(rechunk(good, lambda z: z), threads=threads)
+        assert warning is None and np.array_equal(ok_px, w), f"[{mode}] an untouched stream"
+        for what, change in (("a wrong Adler-32", lambda z: z[:-1] + bytes([z[-1] ^ 1])),
+                             ("no Adler-32", lambda z: z[:-4]),
+                             ("half an Adler-32", lambda z: z[:-2])):
+            got, warning = warned(rechunk(good, change), threads=threads)
+            assert warning and "damaged" in warning, f"[{mode}] {what} at level {level}: no warning"
+            assert np.array_equal(got, w), f"[{mode}] {what}: the picture is whole all the same"
+        if level == 0:      # stored: a pixel byte changed in the stream itself
+            def poke(z):
+                z[2 + 5 + (len(z) - 11) // 2] ^= 0x20
+                return z
+            got, warning = warned(rechunk(good, poke), threads=threads)
+            assert warning and not np.array_equal(got, w), f"[{mode}] a changed pixel went unnoticed"
+for key in range(7):
+    native._png_tune(key, 0)
+
+# A chunk name hit by one bit: the chunk is skipped as unknown, but not without a word.
+keyed = make_png(samples[:40, :50], 2, 8, trns=struct.pack(">HHH", *samples[3, 3]))
+plain = expected_rgb(samples[:40, :50], 2, 8)
+with_key = expected_rgb(samples[:40, :50], 2, 8, trns=struct.pack(">HHH", *samples[3, 3]))
+assert not np.array_equal(plain, with_key)
+name = keyed.index(b"tRNS")
+for bit in range(32):
+    bad = bytearray(keyed)
+    bad[name + bit // 8] ^= 1 << (bit % 8)
+    got, warning = warned(bytes(bad))
+    assert warning and np.array_equal(got, plain), f"bit {bit} of the name tRNS: {warning!r}"
+got, warning = warned(keyed)
+assert warning is None and np.array_equal(got, with_key)
+unknown = make_png(samples[:40, :50], 2, 8, extra=[(b"tEXt", b"Comment\0hello"), (b"zzZz", b""), (b"prVt", bytes(70000))])
+got, warning = warned(unknown)
+assert warning is None and np.array_equal(got, plain), "unknown chunks, rightly summed, are no damage"
+bad = bytearray(unknown)
+bad[unknown.index(b"prVt") + 4 + 5000] ^= 1
+assert warned(bytes(bad))[1], "an unknown chunk that fails its checksum is damage"
+
+# A tRNS chunk of a size its colour type does not allow is not a colour key.
+grey = random_samples(30, 40, 0, 8)
+grey[5:9, 5:9] = 200
+agreed = 0
+for ct, s, good_key, sizes in ((0, grey, b"\0\xc8", (1, 3, 4, 256)),
+                               (2, samples[:30, :40], struct.pack(">HHH", *samples[3, 3]), (2, 5, 7, 8))):
+    plain = expected_rgb(s, ct, 8, page=(250, 5, 120))
+    with_key = expected_rgb(s, ct, 8, trns=good_key, page=(250, 5, 120))
+    assert not np.array_equal(plain, with_key)
+    for size in sizes:
+        junk = bytes(200 if i % 2 else 0 for i in range(size))
+        alone = make_png(s, ct, 8, extra=[(b"tRNS", junk)])
+        assert native.png_probe(alone)["alpha"] is False, f"type {ct}: a tRNS of {size} bytes is no alpha"
+        got, warning = warned(alone, page=(250, 5, 120))
+        assert warning is None and np.array_equal(got, plain), f"type {ct}: a tRNS of {size} bytes was used as a colour key"
+        # libvips (libspng or libpng underneath) is the referee: both ignore such a chunk.
+        # (Pillow takes the first two bytes of whatever it finds for a key.)
+        try:
+            theirs = vips_rgb(alone, (250, 5, 120))
+        except pyvips.Error:
+            theirs = None               # a build that refuses the file outright
+        assert theirs is None or np.array_equal(theirs, got), f"type {ct}, tRNS of {size} bytes: libvips sees another picture"
+        agreed += theirs is not None
+        then_good = make_png(s, ct, 8, extra=[(b"tRNS", junk), (b"tRNS", good_key)])
+        assert native.png_probe(then_good)["alpha"] is True
+        assert np.array_equal(warned(then_good, page=(250, 5, 120))[0], with_key), "the good tRNS after a bad one counts"
+    two = make_png(s, ct, 8, extra=[(b"tRNS", good_key), (b"tRNS", bytes(len(good_key)))])
+    assert np.array_equal(warned(two, page=(250, 5, 120))[0], with_key), "of two that fit, the first counts"
+
+# A header that promises rows no file this short can unpack to: cut short, found at once.
+for interlace in (0, 1):
+    small = make_png(samples[:4, :4], 2, 8)
+    wide = small[:8] + chunk(b"IHDR", struct.pack(">IIBBBBB", 600_000, 1, 16, 6, 0, 0, interlace)) + small[33:]
+    assert native.png_probe(wide)["width"] == 600_000
+    out = np.full((1, 600_000, 3), 7, np.uint8)
+    t = time.perf_counter()
+    exc = raises(native.PngError, native.png_decode, wide, out)
+    assert exc.rows == 0 and (out == 7).all() and time.perf_counter() - t < 1, f"rows the file cannot hold: {exc}"
+flat = make_png(np.zeros((3, 90_000, 4), np.uint16), 6, 16, filt=0, level=9)
+assert len(flat) < 4000
+got, warning = warned(flat, page=(1, 2, 3))
+assert warning is None and (got == (1, 2, 3)).all(), "rows that really are that flat still decode"
+assert agreed >= 4, f"libvips refereed only {agreed} of the files with a wrong tRNS"
+print("png decode: the stream's own Adler-32 is compared (wrong, missing or cut: a warning and every row); a chunk "
+      "name hit by one bit warns; a tRNS of the wrong size is no colour key; rows wider than the file could "
+      "unpack to are refused at once")
 
 print(f"test_native_png: all passed in {time.perf_counter() - started:.1f} s ({decodes} whole decodes)")

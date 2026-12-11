@@ -18,7 +18,7 @@ pub mod zl;
 mod tests;
 
 use crate::pool::{Hooks, Progress};
-use crate::{check_image, guard, Fail, CANCELLED, ERR_ARGS, ERR_DATA, ERR_INTERNAL, ERR_IO, NOT_SLABBED, OK};
+use crate::{check_image, guard, Fail, CANCELLED, ERR_ARGS, ERR_DATA, ERR_INTERNAL, ERR_IO, ERR_MEMORY, NOT_SLABBED, OK};
 use std::ffi::{c_char, c_void, CStr};
 use std::io::Write;
 use std::sync::atomic::AtomicI32;
@@ -210,7 +210,8 @@ pub unsafe extern "C" fn dfv_png_scan(file: *const u8, len: usize, info: *mut Pn
 /// The chunk's CRC is checked before anything is decoded, and the slab must
 /// inflate to exactly `rows` lines: a damaged file gives -4, never wrong
 /// pixels. (Rows of `out` may have been written by then.) Safe to call from
-/// many threads at once. Returns 0, -4 for damaged data, -2 for bad arguments.
+/// many threads at once. Returns 0, -4 for damaged data, -2 for bad arguments,
+/// -5 when the memory to unpack the slab into could not be had.
 ///
 /// # Safety
 /// `file` must be readable for `len` bytes; `out` writable for `rows` rows of
@@ -243,6 +244,9 @@ pub unsafe extern "C" fn dfv_png_read_slab(
             Ok(()) => Ok(OK),
             Err(decode::SlabError::Args) => Err(Fail::new(ERR_ARGS, "PNG slab: the slab is too big")),
             Err(decode::SlabError::Filter) => Err(damaged("a row uses a filter that cannot be there")),
+            Err(decode::SlabError::Memory) => {
+                Err(Fail::new(ERR_MEMORY, "There is not enough free memory to open this PNG file."))
+            }
             Err(_) => Err(damaged("a block of pixel data does not unpack to the size it should")),
         }
     })

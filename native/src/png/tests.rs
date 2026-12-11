@@ -761,3 +761,110 @@ fn the_reader_refuses_impossible_arguments() {
     }
     dfv_png_release_scratch();
 }
+
+// ---------------------------------------------------------------------------
+// What the reviews of version 0.2.0 found
+// ---------------------------------------------------------------------------
+
+/// The slab reader's scratch memory follows what the caller says the slab
+/// unpacks to. A slab far too small for that is refused before any memory
+/// is taken, and after any refusal none is kept.
+#[test]
+fn a_slab_that_cannot_hold_its_rows_takes_no_memory() {
+    std::thread::spawn(|| {
+        let (file, px, w, _) = sample_file();
+        let mut info = PngInfo::default();
+        assert_eq!(unsafe { dfv_png_scan(file.as_ptr(), file.len(), &mut info, std::ptr::null_mut(), 0) }, OK);
+        let mut slabs = vec![0u64; 2 * info.n_slabs as usize];
+        assert_eq!(unsafe { dfv_png_scan(file.as_ptr(), file.len(), &mut info, slabs.as_mut_ptr(), info.n_slabs as usize) }, OK);
+        assert_eq!(decode::scratch_held(), 0);
+        let read = |i: usize, rows: usize, width: usize, out: &mut Vec<u8>| unsafe {
+            dfv_png_read_slab(file.as_ptr(), file.len(), slabs[2 * i], slabs[2 * i + 1], (i == 0) as i32, rows as i32, width as i32,
+                              out.as_mut_ptr(), width as isize * 3)
+        };
+        // 270 MB of rows from a slab of a few hundred bytes: no
+        let (rows, width) = (30_000usize, 3_000usize);
+        let mut out = vec![0u8; rows * width * 3];
+        for i in [0, 1] {
+            assert_eq!(read(i, rows, width, &mut out), ERR_DATA);
+            assert_eq!(decode::scratch_held(), 0, "memory was set aside for a slab that cannot be that big");
+        }
+        // what a slab of this size could hold, but this one does not: no, and nothing kept
+        let mut out = vec![0u8; 100 * w * 3];
+        assert_eq!(read(1, 100, w, &mut out), ERR_DATA);
+        assert_eq!(decode::scratch_held(), 0, "memory was kept after a refused slab");
+        // the real thing still reads (and its scratch is kept for the next slab)
+        let mut out = vec![0u8; 8 * w * 3];
+        assert_eq!(read(1, 8, w, &mut out), OK);
+        assert!(out == px[8 * w * 3..16 * w * 3]);
+        assert!(decode::scratch_held() >= 8 * (w * 3 + 1));
+        assert_eq!(read(1, 9, w, &mut vec![0u8; 9 * w * 3]), ERR_DATA);
+        assert_eq!(decode::scratch_held(), 0);
+    })
+    .join()
+    .unwrap();
+}
+
+struct Nest {
+    px: Vec<u8>,
+    calls: u32,
+    got: Vec<(i32, u64)>,
+}
+
+unsafe extern "C" fn write_inside(user: *mut c_void, _percent: f64) -> i32 {
+    let nest = &mut *(user as *mut Nest);
+    nest.calls += 1;
+    if nest.calls % 16 == 1 {
+        assert!(crate::pool::in_callback());
+        let null = std::ptr::null_mut();
+        let mut bytes = 0u64;
+        let code = dfv_png_write(std::ptr::null(), nest.px.as_ptr(), 600, 200, 400, std::ptr::null(), 0, 0.0, 5, 0, 0, 4, 32,
+                                 std::ptr::null(), None, null, &mut bytes, null as *mut u32);
+        nest.got.push((code, bytes));
+    }
+    0
+}
+
+/// A progress callback may write a PNG itself. The write it is called from
+/// has pool threads waiting for this very thread, so the inner one must not
+/// wait for the pool: it packs its slabs on the calling thread.
+#[test]
+fn a_write_from_inside_a_progress_callback_keeps_off_the_pool() {
+    let (w, h) = (200usize, 400usize);
+    let px = picture(w, h, 8);
+    let null = std::ptr::null_mut();
+    let mut alone = 0u64;
+    let code = unsafe {
+        dfv_png_write(std::ptr::null(), px.as_ptr(), 600, 200, 400, std::ptr::null(), 0, 0.0, 5, 0, 0, 4, 32, std::ptr::null(), None, null,
+                      &mut alone, null as *mut u32)
+    };
+    assert_eq!(code, OK);
+    let mut nest = Nest { px: px.clone(), calls: 0, got: Vec::new() };
+    let path = temp_file("nested.png");
+    let (code, _) = unsafe { write_file(&path, &px, w as i32, h as i32, 0.0, 5, 4, std::ptr::null(), Some(write_inside), &mut nest as *mut Nest as *mut c_void) };
+    assert_eq!(code, OK);
+    assert!(nest.got.len() >= 6, "{} calls", nest.calls);
+    assert!(nest.got.iter().all(|&g| g == (OK, alone)), "{:?} against {alone} bytes", nest.got);
+    assert!(!crate::pool::in_callback());
+    assert!(read_back(&std::fs::read(&path).unwrap(), w * 3).unwrap().1 == px);
+    std::fs::remove_file(&path).unwrap();
+
+    // The inline path by itself: the same file as the pool makes, cancel included.
+    let _inside = crate::pool::InCallback::enter();
+    for (pw, ph, rows_per) in [(1usize, 1usize, 0usize), (90, 40, 8), (333, 250, 7), (64, 64, 64)] {
+        let px = picture(pw, ph, 3);
+        let o = opts(filter::ADAPTIVE, encode::Codec::Auto, rows_per);
+        let (inline, stats) = encode_to_vec(&px, pw, ph, pw * 3, &o);
+        assert!(read_back(&inline, pw * 3).unwrap().1 == px);
+        let pooled = std::thread::scope(|s| s.spawn(|| encode_to_vec(&px, pw, ph, pw * 3, &o)).join().unwrap());
+        assert!(inline == pooled.0 && stats.slabs == pooled.1.slabs && stats.lz_slabs == pooled.1.lz_slabs, "{pw} x {ph}");
+    }
+    let px = picture(90, 400, 3);
+    let src = encode::Source { ptr: px.as_ptr(), pitch: 270, w: 90, h: 400 };
+    let mut polls = 0;
+    let stopped = encode::encode(&src, &opts(filter::ADAPTIVE, encode::Codec::Auto, 8), &mut |_| Ok(()), &mut |_| {
+        polls += 1;
+        polls < 10
+    });
+    assert!(matches!(stopped, Err(encode::Stop::Cancelled)) && polls == 10);
+}

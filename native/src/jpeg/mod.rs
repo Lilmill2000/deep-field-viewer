@@ -18,6 +18,7 @@
 //! dummy blocks), so with the same tables the bytes are the same as
 //! libjpeg-turbo's. The AVX2 path gives the same bytes as the plain one.
 
+mod check;
 mod dct;
 mod entropy;
 
@@ -25,7 +26,7 @@ mod entropy;
 mod tests;
 
 use crate::cpu::{self, Level};
-use crate::{check_pixels, guard, Fail, NO_ROOM, OK};
+use crate::{check_pixels, guard, Fail, ERR_DATA, NO_ROOM, OK};
 use dct::Quant;
 use entropy::{code_block, Codes, Counter, Sink, Writer};
 use std::slice;
@@ -304,7 +305,9 @@ unsafe fn strip_args(
 ///
 /// Returns 0; 4 if `out` is too small, with nothing of use in it (padded
 /// width * padded rows * bands * 7 + 4096 bytes always are enough); -2 for
-/// arguments that cannot be right (see dfv_last_error).
+/// arguments that cannot be right; -4 when the Huffman tables lack a code
+/// that these pixels need (tables made for another picture, say), again with
+/// nothing of use in `out` and `written` 0 (see dfv_last_error).
 ///
 /// # Safety
 /// The pointers must be valid for the sizes described.
@@ -347,6 +350,10 @@ pub unsafe extern "C" fn dfv_jpeg_strip(
         let mut writer = Writer::new(&codes, out, cap);
         if !run(&strip, &quant, &mut writer, cpu::level()) {
             return Ok(NO_ROOM);
+        }
+        if writer.missing() {
+            // `written` stays 0: nothing in `out` is of use.
+            return Err(Fail::new(ERR_DATA, "JPEG: the Huffman tables have no code for a value this strip needs"));
         }
         *written = writer.written();
         Ok(OK)
@@ -416,6 +423,51 @@ pub unsafe extern "C" fn dfv_jpeg_optimal_table(freq: *const u64, ensure: i32, t
         std::ptr::copy_nonoverlapping(freq as *const u8, counts.as_mut_ptr() as *mut u8, 256 * 8);
         let table = &mut *(table as *mut [u8; 272]);
         *used = entropy::optimal_table(&counts, ensure, table) as i32;
+        Ok(OK)
+    })
+}
+
+/// Look at the compressed data of a run of restart intervals without
+/// decoding it: is every interval what it must be (see check.rs)? The
+/// answer costs a small part of what decoding the run does; the call works
+/// on the thread that makes it and takes nothing from the pool.
+///
+/// head, head_len   the file's header from SOI up to and including the scan
+///                  header (SOS): the Huffman tables (DHT), the frame (SOF0
+///                  or SOF1) and the scan are read, the rest is skipped
+/// data, len        the compressed bytes of whole restart intervals, with the
+///                  restart markers between them and nothing after the last
+/// restart          MCUs in a restart interval (the file's DRI value)
+/// mcus             MCUs in all of `data` (the last interval may be short)
+/// bad              receives the number of intervals that do not decode to
+///                  their MCUs or do not use exactly their bytes; intervals
+///                  that are missing altogether count too. 0: nothing found
+///
+/// Returns 0, -2 for arguments that cannot be right, -4 for a header that
+/// cannot be read (or is not a one-scan Huffman JPEG), -5 without memory.
+///
+/// # Safety
+/// `head` must be readable for `head_len` bytes and `data` for `len`; `bad`
+/// must point to one u32.
+#[no_mangle]
+pub unsafe extern "C" fn dfv_jpeg_check(
+    head: *const u8,
+    head_len: usize,
+    data: *const u8,
+    len: usize,
+    restart: u32,
+    mcus: u64,
+    bad: *mut u32,
+) -> i32 {
+    guard(|| {
+        if head.is_null() || bad.is_null() || (data.is_null() && len != 0) {
+            return Err(Fail::args("JPEG check: a NULL pointer"));
+        }
+        if head_len > isize::MAX as usize || len > isize::MAX as usize || restart == 0 {
+            return Err(Fail::args("JPEG check: a length that cannot be, or a restart interval of 0"));
+        }
+        let data = if len == 0 { &[][..] } else { slice::from_raw_parts(data, len) };
+        *bad = check::check(slice::from_raw_parts(head, head_len), data, restart as usize, mcus)?;
         Ok(OK)
     })
 }

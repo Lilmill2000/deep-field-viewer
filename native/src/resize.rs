@@ -1,23 +1,34 @@
 //! Lanczos resize of 8-bit RGB pixels that are already in memory, optionally
 //! averaged in linear light.
 //!
-//! The convolution kernels are fast_image_resize's (AVX2 / SSE4.1 with a
-//! plain fallback). The threading is ours: the output is cut into tiles and
-//! each tile is resized by a task of the shared pool with a fractional crop
-//! box, so a task's working set stays inside its CPU cache and no image-sized
-//! temporary is ever allocated. The result is the same as one whole-image
-//! call.
+//! The output is cut into tiles and each tile is resized by a task of the
+//! shared pool, so a task's working set stays inside its CPU cache and no
+//! image-sized temporary is ever allocated. The result is the same as one
+//! whole-image call.
+//!
+//! The kernels that ring (Lanczos, the cubics), and everything in linear
+//! light, are resized here in single-precision numbers: a kernel with
+//! negative lobes undershoots black and overshoots white next to a bright
+//! star (by up to 27% of the step for Lanczos3), and the second of the two
+//! passes cancels most of what the first overshot, which it cannot do when
+//! the first pass's result has been clipped to 0..255 in between (pixels
+//! around saturated star cores then come out up to 47 levels wrong). So
+//! nothing is clipped or rounded before the very end. The kernels that are
+//! positive throughout go to fast_image_resize on the 8-bit pixels (AVX2 /
+//! SSE4.1 with a plain fallback), tile by tile with a fractional crop box.
+//!
+//! Memory that cannot be had is an error, not an abort.
 
 use std::marker::PhantomData;
 use std::sync::OnceLock;
 
 use fast_image_resize as fir;
-use fir::pixels::{InnerPixel, U16x3, U8x3};
+use fir::pixels::{InnerPixel, U8x3};
 use fir::{FilterType, ImageView, ImageViewMut, ResizeAlg, ResizeOptions, Resizer};
 
 use crate::cpu::{self, Level};
 use crate::pool::{self, Hooks, Progress};
-use crate::{check_image, guard, Fail, OK};
+use crate::{check_image, grow, guard, Fail, NoMemory, OK};
 use std::ffi::c_void;
 use std::sync::atomic::AtomicI32;
 
@@ -89,10 +100,9 @@ unsafe impl<P: InnerPixel> ImageViewMut for Strided<P> {
 // Kernels and look-up tables
 // ---------------------------------------------------------------------------
 
-// Lanczos3 from a table. The crate works its weights out again on every call
-// (two sin() per weight), which is nothing for one whole-image call but was
-// half the CPU time once the image is cut into tiles. Linear interpolation in
-// 4096 steps a pixel is exact to 3e-8, far below the 16-bit weights' 1.5e-5.
+// Lanczos3 from a table: two sin() for every weight of every call add up.
+// Linear interpolation in 4096 steps a pixel is exact to 3e-8, at the limit
+// of the single-precision weights.
 const LZ_STEPS: f64 = 4096.0;
 
 fn lanczos_table() -> &'static [f64] {
@@ -132,53 +142,136 @@ fn lanczos3_fast(x: f64) -> f64 {
     tab[i] + (tab[i + 1] - tab[i]) * f
 }
 
-/// (algorithm, kernel support in source pixels at scale 1)
-fn filter_of(code: i32) -> Option<(ResizeAlg, f64)> {
-    Some(match code {
-        0 => {
-            let f = fir::Filter::new("Lanczos3 (table)", lanczos3_fast, 3.0).ok()?;
-            (ResizeAlg::Convolution(FilterType::Custom(f)), 3.0)
-        }
-        1 => (ResizeAlg::Convolution(FilterType::CatmullRom), 2.0),
-        2 => (ResizeAlg::Convolution(FilterType::Mitchell), 2.0),
-        3 => (ResizeAlg::Convolution(FilterType::Bilinear), 1.0),
-        4 => (ResizeAlg::Convolution(FilterType::Box), 0.5),
-        5 => (ResizeAlg::Convolution(FilterType::Hamming), 1.0),
-        6 => (ResizeAlg::Convolution(FilterType::Gaussian), 3.0),
-        7 => (ResizeAlg::Nearest, 0.5),
-        _ => return None,
-    })
+/// Catmull-Rom (a = -0.5).
+fn catmull_rom(x: f64) -> f64 {
+    let x = x.abs();
+    if x < 1.0 {
+        (1.5 * x - 2.5) * x * x + 1.0
+    } else if x < 2.0 {
+        ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0
+    } else {
+        0.0
+    }
 }
 
+/// Mitchell-Netravali (B = C = 1/3).
+fn mitchell(x: f64) -> f64 {
+    let x = x.abs();
+    if x < 1.0 {
+        (7.0 * x / 6.0 - 2.0) * x * x + 16.0 / 18.0
+    } else if x < 2.0 {
+        ((2.0 - 7.0 * x / 18.0) * x - 10.0 / 3.0) * x + 16.0 / 9.0
+    } else {
+        0.0
+    }
+}
+
+fn bilinear(x: f64) -> f64 {
+    (1.0 - x.abs()).max(0.0)
+}
+
+fn box_kernel(x: f64) -> f64 {
+    if x > -0.5 && x <= 0.5 {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+fn hamming(x: f64) -> f64 {
+    let x = x.abs();
+    if x == 0.0 {
+        1.0
+    } else if x >= 1.0 {
+        0.0
+    } else {
+        let a = x * std::f64::consts::PI;
+        (0.54 + 0.46 * a.cos()) * a.sin() / a
+    }
+}
+
+/// Sigma 0.5, cut off at 3.
+fn gaussian(x: f64) -> f64 {
+    if x.abs() <= 3.0 {
+        (-2.0 * x * x).exp()
+    } else {
+        0.0
+    }
+}
+
+struct Kernel {
+    curve: fn(f64) -> f64,
+    /// Support in source pixels at scale 1.
+    support: f64,
+    /// The resize crate's algorithm for this kernel, where the crate may be
+    /// given the 8-bit pixels as they are: see `resize`.
+    direct: Option<ResizeAlg>,
+}
+
+// Which kernels the resize crate is trusted with.
+//
+// Only kernels that are positive ALL THROUGH their support. Two reasons:
+//
+// 1. The crate drops weights that are exactly 0.0 from both ends of an output
+//    pixel's window and then takes for granted that the first output pixel of
+//    a call has the lowest window start and the last one the highest window
+//    end (its resizer.rs: `b.start -= x_first`, a temporary image of
+//    `last.start + last.size - x_first` columns). A kernel with a zero INSIDE
+//    its support breaks that. The crate's own Catmull-Rom is exactly 0 one
+//    pixel from its centre, so an output pixel centred on a source pixel kept
+//    a window of one pixel, starting later than its neighbour's: with such a
+//    pixel first in a tile the subtraction wrapped and the crate read
+//    gigabytes outside the source (the process died); with one last, the
+//    temporary image came out a column short and the pixels before it were
+//    made from stale memory. (Zeros AT the edge of the support are harmless:
+//    trimming those only drops pixels that lie outside it.)
+// 2. A kernel with negative lobes overshoots, and the crate keeps 8-bit
+//    pixels between its two passes: see the top of this file.
+//
+// So the kernels that ring (Lanczos, the two cubics) never reach the crate,
+// and any kernel added to its side of this table has to be positive wherever
+// it is not cut off. The tests hold the four below to that.
+fn filter_of(code: i32) -> Option<Kernel> {
+    let ours = |curve: fn(f64) -> f64, support: f64| Some(Kernel { curve, support, direct: None });
+    let theirs = |curve: fn(f64) -> f64, support: f64, alg: ResizeAlg| Some(Kernel { curve, support, direct: Some(alg) });
+    match code {
+        0 => ours(lanczos3_fast, 3.0),
+        1 => ours(catmull_rom, 2.0),
+        2 => ours(mitchell, 2.0),
+        3 => theirs(bilinear, 1.0, ResizeAlg::Convolution(FilterType::Bilinear)),
+        4 => theirs(box_kernel, 0.5, ResizeAlg::Convolution(FilterType::Box)),
+        5 => theirs(hamming, 1.0, ResizeAlg::Convolution(FilterType::Hamming)),
+        6 => theirs(gaussian, 3.0, ResizeAlg::Convolution(FilterType::Gaussian)),
+        7 => theirs(box_kernel, 0.5, ResizeAlg::Nearest),
+        _ => None,
+    }
+}
+
+/// sRGB levels to linear light and back. Linear light runs from 0.0 to
+/// LIGHT_ONE, in steps fine enough that the two darkest levels are 9 apart.
 struct Luts {
-    to_linear: [u16; 256],
-    to_srgb: Vec<u8>, // 65536 entries
+    to_light: [f32; 256],
+    to_srgb: Vec<u8>, // LIGHT_ONE + 1 entries
 }
 
-// Linear light is held in 16 bits with headroom on both sides: 0.0 sits at
-// LIN_ZERO and 1.0 at LIN_ZERO + LIN_ONE. A Lanczos kernel undershoots black
-// and overshoots white next to a bright star; without the headroom the first
-// pass would clip that and the second pass could not cancel it (visible as
-// errors of up to 10 levels in the dark pixels around stars).
-const LIN_ZERO: f64 = 8192.0;
-const LIN_ONE: f64 = 49152.0;
+const LIGHT_ONE: usize = 32000;
 
 fn luts() -> &'static Luts {
     static L: OnceLock<Luts> = OnceLock::new();
     L.get_or_init(|| {
-        let mut to_linear = [0u16; 256];
-        for (i, v) in to_linear.iter_mut().enumerate() {
+        let mut to_light = [0f32; 256];
+        for (i, v) in to_light.iter_mut().enumerate() {
             let s = i as f64 / 255.0;
             let l = if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) };
-            *v = (LIN_ZERO + l * LIN_ONE).round() as u16;
+            *v = (l * LIGHT_ONE as f64).round() as f32;
         }
-        let mut to_srgb = vec![0u8; 65536];
+        let mut to_srgb = vec![0u8; LIGHT_ONE + 1];
         for (i, v) in to_srgb.iter_mut().enumerate() {
-            let l = ((i as f64 - LIN_ZERO) / LIN_ONE).clamp(0.0, 1.0);
+            let l = i as f64 / LIGHT_ONE as f64;
             let s = if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
             *v = (s * 255.0).round().clamp(0.0, 255.0) as u8;
         }
-        Luts { to_linear, to_srgb }
+        Luts { to_light, to_srgb }
     })
 }
 
@@ -249,17 +342,22 @@ fn tile_crop(c: Crop, t: &Tile, dst_w: u32, dst_h: u32) -> Crop {
 
 /// Tiles are sized by the source pixels they read, so that a task's data
 /// stays in its own cache whatever the scale: about 1024 x 256 source pixels
-/// for the 8-bit path, 384 x 192 for linear light (whose 16-bit copy of those
-/// pixels then fits a 1 MB L2). Measured on a 9950X3D: 3x faster than
-/// 2048 x 64 output tiles for a 12x linear-light shrink.
-fn default_tile(crop: Crop, dst_w: u32, dst_h: u32, linear: bool) -> (u32, u32) {
-    let (sx, sy) = (crop.w / dst_w as f64, crop.h / dst_h as f64);
+/// where the resize crate works on the 8-bit pixels. `sx`, `sy` are source
+/// pixels per output pixel.
+fn default_tile(sx: f64, sy: f64) -> (u32, u32) {
     let pick = |target: f64, scale: f64, lo: u32, hi: u32| ((target / scale).round() as u32).clamp(lo, hi);
-    if linear {
-        (pick(384.0, sx, 16, 1024), pick(192.0, sy, 8, 256))
-    } else {
-        (pick(1024.0, sx, 32, 2048), pick(256.0, sy, 16, 256))
-    }
+    (pick(1024.0, sx, 32, 2048), pick(256.0, sy, 16, 256))
+}
+
+/// Tiles of our own passes: about 4096 source pixels wide, and as many output
+/// rows as keep a tile's sums near a megabyte (8 at least, which is what
+/// bounds a tile's memory for a very large shrink: 100 bytes or so for every
+/// source column it reads).
+fn wide_tile(sx: f64, support: f64) -> (u32, u32) {
+    let tile_w = ((4096.0 / sx).round() as u32).clamp(16, 2048);
+    let columns = tile_w as f64 * sx + 2.0 * support * sx.max(1.0) + 4.0;
+    let tile_h = (((1 << 20) as f64 / (columns * 12.0)) as u32).clamp(8, 128);
+    (tile_w, tile_h)
 }
 
 // ---------------------------------------------------------------------------
@@ -275,76 +373,337 @@ pub(crate) struct Job {
     pub tile: (u32, u32),
 }
 
+/// Each output sample's window on the source samples of one axis.
+#[derive(Default)]
+struct Windows {
+    /// (first source sample, samples, where its weights start in `weights`)
+    spans: Vec<(u32, u32, usize)>,
+    weights: Vec<f32>,
+}
+
+impl Windows {
+    /// The windows of `n_out` output samples made from the stretch
+    /// `from .. from + n_out * scale` of `n_in` source samples: sample k
+    /// covers k .. k + 1, the kernel widens with the shrink, samples outside
+    /// the picture are left out, and each window's weights add up to one.
+    fn new(kernel: &Kernel, n_in: u32, from: f64, scale: f64, n_out: u32) -> Result<Windows, NoMemory> {
+        let wide = scale.max(1.0);
+        let reach = kernel.support * wide;
+        let most = (2.0 * reach).ceil() as usize + 2;
+        let mut w = Windows::default();
+        w.spans.try_reserve_exact(n_out as usize).map_err(|_| NoMemory)?;
+        w.weights.try_reserve_exact(most.checked_mul(n_out as usize).ok_or(NoMemory)?).map_err(|_| NoMemory)?;
+        for i in 0..n_out {
+            let centre = from + (i as f64 + 0.5) * scale;
+            let lo = ((centre - reach).floor().max(0.0) as u32).min(n_in - 1);
+            let hi = ((centre + reach).ceil().min(n_in as f64) as u32).max(lo + 1);
+            let weight = |j: u32| (kernel.curve)((j as f64 + 0.5 - centre) / wide);
+            let sum: f64 = (lo..hi).map(weight).sum();
+            let to_one = if sum != 0.0 && sum.is_finite() { 1.0 / sum } else { 1.0 };
+            w.spans.push((lo, hi - lo, w.weights.len()));
+            w.weights.extend((lo..hi).map(|j| (weight(j) * to_one) as f32));
+        }
+        Ok(w)
+    }
+
+    /// The source samples that output samples `a..b` are made from.
+    fn reach(&self, a: u32, b: u32) -> (u32, u32) {
+        let spans = &self.spans[a as usize..b as usize];
+        let first = spans.iter().map(|s| s.0).min().unwrap_or(0);
+        let end = spans.iter().map(|s| s.0 + s.1).max().unwrap_or(0);
+        (first, end)
+    }
+
+    fn of(&self, i: u32) -> (u32, &[f32]) {
+        let (first, n, at) = self.spans[i as usize];
+        (first, &self.weights[at..at + n as usize])
+    }
+}
+
+/// What a task of our own passes keeps between tiles.
 struct Scratch {
-    rz: Resizer,
-    lin: Vec<u16>,
-    out: Vec<u16>,
+    /// One source row as numbers: levels, or linear light.
+    row: Vec<f32>,
+    /// The weighted sums of source rows: one row of them for each output row
+    /// of the tile, as wide as the source columns the tile reads.
+    sums: Vec<f32>,
+}
+
+// The inner loops of the pass down the columns: a row of levels as
+// single-precision numbers, and sums += weight * row. Plain loops that the
+// compiler turns into SIMD; the copies below are the same code built for
+// AVX2 and SSE4.1, picked by the CPU level. Every version does the same
+// single-precision multiply and add for each value, so all give the same bits.
+#[inline(always)]
+fn spread(row: &mut [f32], levels: &[u8]) {
+    for (o, v) in row.iter_mut().zip(levels) {
+        *o = *v as f32;
+    }
+}
+
+#[inline(always)]
+fn add(sums: &mut [f32], row: &[f32], weight: f32) {
+    for (s, v) in sums.iter_mut().zip(row) {
+        *s += weight * *v;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn spread_avx2(row: &mut [f32], levels: &[u8]) {
+    spread(row, levels)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_avx2(sums: &mut [f32], row: &[f32], weight: f32) {
+    add(sums, row, weight)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn spread_sse41(row: &mut [f32], levels: &[u8]) {
+    spread(row, levels)
+}
+
+/// Which copies of those loops this CPU may run at `level`.
+#[derive(Clone, Copy)]
+enum Simd {
+    Plain,
+    #[cfg(target_arch = "x86_64")]
+    Sse41,
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+}
+
+impl Simd {
+    fn of(level: Level) -> Simd {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if level == Level::Avx2 && std::is_x86_feature_detected!("avx2") {
+                return Simd::Avx2;
+            }
+            if level != Level::Sse2 && std::is_x86_feature_detected!("sse4.1") {
+                return Simd::Sse41;
+            }
+        }
+        let _ = level;
+        Simd::Plain
+    }
+
+    #[inline]
+    fn spread(self, row: &mut [f32], levels: &[u8]) {
+        match self {
+            Simd::Plain => spread(row, levels),
+            // SAFETY: `of` hands these out only on a CPU that has the instructions.
+            #[cfg(target_arch = "x86_64")]
+            Simd::Sse41 => unsafe { spread_sse41(row, levels) },
+            #[cfg(target_arch = "x86_64")]
+            Simd::Avx2 => unsafe { spread_avx2(row, levels) },
+        }
+    }
+
+    #[inline]
+    fn add(self, sums: &mut [f32], row: &[f32], weight: f32) {
+        match self {
+            // SAFETY: as above.
+            #[cfg(target_arch = "x86_64")]
+            Simd::Avx2 => unsafe { add_avx2(sums, row, weight) },
+            // Four numbers at a time is what every x86-64 has.
+            _ => add(sums, row, weight),
+        }
+    }
+}
+
+/// One output pixel of the pass along a row: the weighted sum of the pixels
+/// from `px` on (three numbers each; the fourth of the result is not a
+/// colour). Four sums are kept side by side and added at the end, in the
+/// same order on every CPU, so every CPU gives the same bits.
+///
+/// # Safety
+/// `px` must be good for reading `3 * weights.len() + 1` numbers.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn along(px: *const f32, weights: &[f32]) -> Quad {
+    // SSE2 is part of every x86-64.
+    use std::arch::x86_64::*;
+    let n = weights.len();
+    let w = weights.as_ptr();
+    let tap = |k: usize| _mm_mul_ps(_mm_set1_ps(*w.add(k)), _mm_loadu_ps(px.add(k * 3)));
+    let (mut a0, mut a1, mut a2, mut a3) = (_mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps());
+    let mut k = 0;
+    while k + 4 <= n {
+        a0 = _mm_add_ps(a0, tap(k));
+        a1 = _mm_add_ps(a1, tap(k + 1));
+        a2 = _mm_add_ps(a2, tap(k + 2));
+        a3 = _mm_add_ps(a3, tap(k + 3));
+        k += 4;
+    }
+    if k < n {
+        a0 = _mm_add_ps(a0, tap(k));
+    }
+    if k + 1 < n {
+        a1 = _mm_add_ps(a1, tap(k + 1));
+    }
+    if k + 2 < n {
+        a2 = _mm_add_ps(a2, tap(k + 2));
+    }
+    _mm_add_ps(_mm_add_ps(a0, a1), _mm_add_ps(a2, a3))
+}
+
+#[cfg(target_arch = "x86_64")]
+type Quad = std::arch::x86_64::__m128;
+#[cfg(not(target_arch = "x86_64"))]
+type Quad = [f32; 4];
+
+/// The four numbers rounded to whole numbers and held to 0..=`most`
+/// (`most` < 32768).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn rounded(v: Quad, most: f32) -> [u16; 4] {
+    use std::arch::x86_64::*;
+    let v = _mm_min_ps(_mm_max_ps(_mm_add_ps(v, _mm_set1_ps(0.5)), _mm_setzero_ps()), _mm_set1_ps(most));
+    let v = _mm_cvttps_epi32(v);
+    let mut out = [0u16; 4];
+    _mm_storel_epi64(out.as_mut_ptr() as *mut __m128i, _mm_packs_epi32(v, v));
+    out
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn rounded(v: Quad, most: f32) -> [u16; 4] {
+    v.map(|v| (v + 0.5).max(0.0).min(most) as u16)
+}
+
+/// The same arithmetic in the same order, for other CPUs.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn along(px: *const f32, weights: &[f32]) -> Quad {
+    let mut acc = [[0f32; 4]; 4];
+    for (k, w) in weights.iter().enumerate() {
+        let p = std::ptr::read_unaligned(px.add(k * 3) as *const [f32; 4]);
+        for c in 0..4 {
+            acc[k & 3][c] += w * p[c];
+        }
+    }
+    let mut out = [0f32; 4];
+    for c in 0..4 {
+        out[c] = (acc[0][c] + acc[1][c]) + (acc[2][c] + acc[3][c]);
+    }
+    out
+}
+
+fn no_memory<E>(_: E) -> String {
+    pool::NO_MEMORY.to_string()
 }
 
 /// Resize the part of `src` inside `crop` to fill `dst`. The edge of `src`
 /// is the edge of the picture: the kernels never read past it.
 pub(crate) fn resize(src: Strided<U8x3>, crop: Crop, dst: Strided<U8x3>, job: &Job, hooks: &Hooks) -> Result<(), pool::Stop> {
-    let (alg, support) = filter_of(job.filter).ok_or_else(|| pool::Stop::Failed("unknown resize filter".into()))?;
+    let kernel = filter_of(job.filter).ok_or_else(|| pool::Stop::Failed("unknown resize filter".into()))?;
     let (dst_w, dst_h) = (dst.w, dst.h);
-    let picked = default_tile(crop, dst_w, dst_h, job.linear);
-    let tile_w = if job.tile.0 == 0 { picked.0 } else { job.tile.0 };
-    let tile_h = if job.tile.1 == 0 { picked.1 } else { job.tile.1 };
-    let tiles = tiles(dst_w, dst_h, tile_w, tile_h);
-    let failed = |e: fir::ResizeError| format!("the resize failed: {e}");
-    let init = || Scratch { rz: resizer(job.level), lin: Vec::new(), out: Vec::new() };
+    let (sx, sy) = (crop.w / dst_w as f64, crop.h / dst_h as f64);
 
-    if !job.linear {
-        return pool::for_each(job.threads, tiles.len(), hooks, (0.0, 100.0), init, |sc, i| {
+    // The resize crate, on the 8-bit pixels as they are: for the kernels it
+    // is trusted with (see `filter_of`), outside linear light. Nearest
+    // neighbour averages nothing, so it is the same in linear light.
+    if let Some(alg) = kernel.direct.filter(|alg| !job.linear || matches!(alg, ResizeAlg::Nearest)) {
+        let picked = default_tile(sx, sy);
+        let tile_w = if job.tile.0 == 0 { picked.0 } else { job.tile.0 };
+        let tile_h = if job.tile.1 == 0 { picked.1 } else { job.tile.1 };
+        let tiles = tiles(dst_w, dst_h, tile_w, tile_h);
+        let failed = |e: fir::ResizeError| format!("the resize failed: {e}");
+        return pool::for_each(job.threads, tiles.len(), hooks, (0.0, 100.0), || resizer(job.level), |rz, i| {
             let t = &tiles[i];
             let c = tile_crop(crop, t, dst_w, dst_h);
             let opt = ResizeOptions::new().resize_alg(alg).crop(c.x, c.y, c.w, c.h);
             let mut d = dst.sub(t.x0, t.y0, t.x1 - t.x0, t.y1 - t.y0);
-            sc.rz.resize_typed(&src, &mut d, &opt).map_err(failed)
+            rz.resize_typed(&src, &mut d, &opt).map_err(failed)
         });
     }
 
+    // Everything else is done here, in single-precision numbers: nothing is
+    // clipped or rounded before the very end (see the top of this file).
+    //
+    // A tile first goes down the columns, source row by source row: each row
+    // it reads is added, times its weight, to the sums of the output rows
+    // whose windows it lies in. Then it goes along each row of sums. So what
+    // a tile holds is one row of sums for each of its output rows, as wide as
+    // the source columns it reads, whatever the shrink; it never holds a copy
+    // of the source pixels under its kernels, which grows with the SQUARE of
+    // the shrink factor (it once did: 115 MB a thread for a 250x shrink, and
+    // no limit).
+    let across = Windows::new(&kernel, src.w, crop.x, sx, dst_w).map_err(|_| pool::Stop::NoMemory)?;
+    let down = Windows::new(&kernel, src.h, crop.y, sy, dst_h).map_err(|_| pool::Stop::NoMemory)?;
+    let picked = wide_tile(sx, kernel.support);
+    let tile_w = if job.tile.0 == 0 { picked.0 } else { job.tile.0 };
+    let tile_h = if job.tile.1 == 0 { picked.1 } else { job.tile.1 };
+    let tiles = tiles(dst_w, dst_h, tile_w, tile_h);
+    let linear = job.linear;
     let l = luts();
-    let rx = support * (crop.w / dst_w as f64).max(1.0);
-    let ry = support * (crop.h / dst_h as f64).max(1.0);
+    let simd = Simd::of(job.level);
+    // Where the result is clipped: at white.
+    let most = if linear { LIGHT_ONE as f32 } else { 255.0 };
+    let init = || Scratch { row: Vec::new(), sums: Vec::new() };
     pool::for_each(job.threads, tiles.len(), hooks, (0.0, 100.0), init, |sc, i| {
         let t = &tiles[i];
-        let c = tile_crop(crop, t, dst_w, dst_h);
-        // Source pixels this tile's kernels can reach, plus one for safety.
-        let c0 = ((c.x - rx).floor() - 1.0).max(0.0) as u32;
-        let r0 = ((c.y - ry).floor() - 1.0).max(0.0) as u32;
-        let c1 = (((c.x + c.w + rx).ceil() + 1.0).min(src.w as f64)) as u32;
-        let r1 = (((c.y + c.h + ry).ceil() + 1.0).min(src.h as f64)) as u32;
-        let (w, h) = ((c1 - c0) as usize, (r1 - r0) as usize);
-        let (tw, th) = ((t.x1 - t.x0) as usize, (t.y1 - t.y0) as usize);
-        if sc.lin.len() < w * h * 3 {
-            sc.lin.resize(w * h * 3, 0);
-        }
-        if sc.out.len() < tw * th * 3 {
-            sc.out.resize(tw * th * 3, 0);
-        }
-        for y in 0..h {
-            let s = unsafe { std::slice::from_raw_parts(src.row_ptr(r0 + y as u32).add(c0 as usize * 3), w * 3) };
-            let row = &mut sc.lin[y * w * 3..(y + 1) * w * 3];
-            for (o, i) in row.iter_mut().zip(s) {
-                *o = l.to_linear[*i as usize];
+        let (c0, c1) = across.reach(t.x0, t.x1);
+        let (r0, r1) = down.reach(t.y0, t.y1);
+        let (w, th) = ((c1 - c0) as usize, (t.y1 - t.y0) as usize);
+        // Sized to what this tile needs and no more (one number to spare:
+        // `along` reads four where a pixel has three), and it is an error,
+        // not the end of the process, when the memory is not there.
+        let wide = w.checked_mul(3).ok_or_else(|| pool::NO_MEMORY.to_string())?;
+        let cells = wide.checked_mul(th).and_then(|n| n.checked_add(1)).ok_or_else(|| pool::NO_MEMORY.to_string())?;
+        grow(&mut sc.row, wide).map_err(no_memory)?;
+        grow(&mut sc.sums, cells).map_err(no_memory)?;
+        let row = &mut sc.row[..wide];
+        let sums = &mut sc.sums[..cells];
+        sums.fill(0.0);
+
+        // Down the columns.
+        for r in r0..r1 {
+            // SAFETY: r < src.h, and columns c0..c1 lie inside the source.
+            let s = unsafe { std::slice::from_raw_parts(src.row_ptr(r).add(c0 as usize * 3), wide) };
+            if linear {
+                for (o, i) in row.iter_mut().zip(s) {
+                    *o = l.to_light[*i as usize];
+                }
+            } else {
+                simd.spread(row, s);
+            }
+            for (y, into) in sums.chunks_exact_mut(wide).enumerate() {
+                let (first, weights) = down.of(t.y0 + y as u32);
+                if r >= first && ((r - first) as usize) < weights.len() {
+                    simd.add(into, row, weights[(r - first) as usize]);
+                }
             }
         }
-        let sv = Strided::<U16x3>::new(sc.lin.as_mut_ptr() as *mut u8, (w * 6) as isize, w as u32, h as u32);
-        let mut dv = Strided::<U16x3>::new(sc.out.as_mut_ptr() as *mut u8, (tw * 6) as isize, tw as u32, th as u32);
-        let opt = ResizeOptions::new().resize_alg(alg).crop(
-            c.x - c0 as f64,
-            c.y - r0 as f64,
-            c.w.min(w as f64 - (c.x - c0 as f64)),
-            c.h.min(h as f64 - (c.y - r0 as f64)),
-        );
-        sc.rz.resize_typed(&sv, &mut dv, &opt).map_err(failed)?;
+
+        // Along the rows.
         for y in 0..th {
+            let line = &sums[y * wide..];
+            // SAFETY: the tile lies inside the output.
             let d = unsafe {
-                std::slice::from_raw_parts_mut(dst.row_ptr(t.y0 + y as u32).add(t.x0 as usize * 3), tw * 3)
+                std::slice::from_raw_parts_mut(dst.row_ptr(t.y0 + y as u32).add(t.x0 as usize * 3), (t.x1 - t.x0) as usize * 3)
             };
-            let row = &sc.out[y * tw * 3..(y + 1) * tw * 3];
-            for (o, i) in d.iter_mut().zip(row) {
-                *o = l.to_srgb[*i as usize];
+            for (x, o) in d.chunks_exact_mut(3).enumerate() {
+                let (first, weights) = across.of(t.x0 + x as u32);
+                let at = (first - c0) as usize * 3;
+                // The window lies inside c0..c1, and one number follows the
+                // last pixel of every row of sums.
+                assert!(at + weights.len() * 3 + 1 <= line.len());
+                // SAFETY: checked on the line above.
+                let v = unsafe { rounded(along(line.as_ptr().add(at), weights), most) };
+                if linear {
+                    for c in 0..3 {
+                        o[c] = l.to_srgb[v[c] as usize];
+                    }
+                } else {
+                    for c in 0..3 {
+                        o[c] = v[c] as u8;
+                    }
+                }
             }
         }
         Ok(())

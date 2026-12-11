@@ -3,6 +3,7 @@
 //! calls this from as many threads as it likes.
 
 use super::zl;
+use crate::grow;
 use std::cell::RefCell;
 
 const BPP: usize = 3;
@@ -81,6 +82,8 @@ pub enum SlabError {
     /// A filter byte above 4, or a first row that leans on the slab above.
     Filter,
     Args,
+    /// The memory to unpack the slab into could not be had.
+    Memory,
 }
 
 /// The payload of the IDAT chunk whose data starts at `offset` and is
@@ -159,17 +162,41 @@ pub unsafe fn read_slab(data: &[u8], top_of_image: bool, rows: usize, width: usi
     // The writer keeps a slab's filtered bytes under 2 GB; a header that
     // asks for more is not one of ours, and is not worth the memory.
     let need = rows.checked_mul(width * BPP + 1).filter(|n| *n < 1 << 31).ok_or(SlabError::Args)?;
+    // `need` comes from the caller's numbers, which come from a file. Deflate
+    // makes at most 1032 bytes of one, so a slab that is to unpack to more
+    // than that is damaged, and is told so before any memory is set aside
+    // for it: twelve bytes of file must not cost 2 GB of scratch.
+    if need as u64 > (data.len() as u64).saturating_mul(MOST_INFLATION).saturating_add(INFLATION_SPARE) {
+        return Err(SlabError::Inflate);
+    }
     SCRATCH.with(|cell| {
         let mut guard = cell.borrow_mut();
         let (inflater, buf) = &mut *guard;
-        if buf.len() < need {
-            buf.resize(need, 0);
+        let result = (|| {
+            grow(buf, need).map_err(|_| SlabError::Memory)?;
+            if !inflater.get_or_insert_with(zl::Inflater::new).run(data, &mut buf[..need]) {
+                return Err(SlabError::Inflate);
+            }
+            unfilter_slab(&buf[..need], top_of_image, rows, width, out, pitch)
+        })();
+        if result.is_err() {
+            // A slab that failed says nothing about the size of the next:
+            // the scratch is not kept on its account.
+            *buf = Vec::new();
         }
-        if !inflater.get_or_insert_with(zl::Inflater::new).run(data, &mut buf[..need]) {
-            return Err(SlabError::Inflate);
-        }
-        unfilter_slab(&buf[..need], top_of_image, rows, width, out, pitch)
+        result
     })
+}
+
+/// The most bytes deflate can make of one (a run of 258 from two bits).
+pub const MOST_INFLATION: u64 = 1032;
+/// Allowed on top, for the smallest streams.
+const INFLATION_SPARE: u64 = 65536;
+
+/// Bytes of scratch this thread holds for slabs (for the tests).
+#[cfg(test)]
+pub fn scratch_held() -> usize {
+    SCRATCH.with(|cell| cell.borrow().1.capacity())
 }
 
 /// Free this thread's scratch buffer (it otherwise stays for the thread's life).

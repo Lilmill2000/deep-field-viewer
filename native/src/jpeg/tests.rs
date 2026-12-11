@@ -7,7 +7,7 @@ use super::dct::{self, Quant};
 use super::entropy::{optimal_table, Codes, Counter, Writer};
 use super::*;
 use crate::cpu::{self, Level};
-use crate::{ERR_ARGS, NO_ROOM, OK};
+use crate::{ERR_ARGS, ERR_DATA, NO_ROOM, OK};
 
 /// A small deterministic generator, so the tests need no crates.
 struct Lcg(u64);
@@ -291,9 +291,11 @@ fn bad_arguments_are_refused() {
         let mut bad = tables;
         bad[272] = 3;
         assert_eq!(dfv_jpeg_strip(p, 48, 16, 16, 3, 1, 1, q, bad.as_ptr(), 0, 0, o, 1 << 16, &mut n), ERR_ARGS);
-        // tables with no code for what the strip holds do not hurt (the bytes are useless, that is all)
+        // tables with no code for what the strip holds: refused, and nothing reported as written
         let empty = [0u8; 4 * 272];
-        assert_eq!(dfv_jpeg_strip(p, 48, 16, 16, 3, 1, 1, q, empty.as_ptr(), 0, 0, o, 1 << 16, &mut n), OK);
+        n = 77;
+        assert_eq!(dfv_jpeg_strip(p, 48, 16, 16, 3, 1, 1, q, empty.as_ptr(), 0, 0, o, 1 << 16, &mut n), ERR_DATA);
+        assert_eq!(n, 0);
         // the table builder
         let counts = [1u64; 256];
         let mut table = [0u8; 272];
@@ -327,4 +329,65 @@ fn rows_far_apart_give_the_same_bytes() {
         assert_eq!(dfv_jpeg_strip(wide.as_ptr(), pitch as isize, w as i32, h as i32, 3, 2, 2, quant.as_ptr(), tables.as_ptr(), 1, 0, b.as_mut_ptr(), b.len(), &mut nb), OK);
     }
     assert_eq!(a[..na], b[..nb]);
+}
+
+/// Tables are checked against what the strip needs, not for completeness: a
+/// table made for one picture is refused for a picture that needs a symbol
+/// it lacks (before, the strip was written without that symbol's bits, and
+/// decoded to a wrong picture without a complaint), and taken for every
+/// picture it covers.
+#[test]
+fn tables_that_lack_a_needed_code_are_refused() {
+    let _steady = cpu::LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let quant = quant_pair(90);
+    let (w, h) = (64usize, 48usize);
+    let busy = picture(w, h, 3, 5);
+    let flat = vec![128u8; w * h * 3];
+    let mut out = vec![0u8; w * h * 3 * 7 + 4096];
+    let strip = |px: &[u8], bands: i32, tables: &[u8; 4 * 272], out: &mut [u8]| unsafe {
+        let mut n = 99usize;
+        let code = dfv_jpeg_strip(px.as_ptr(), (w as i32 * bands) as isize, w as i32, h as i32, bands, 1, 1, quant.as_ptr(),
+                                  tables.as_ptr(), 0, 0, out.as_mut_ptr(), out.len(), &mut n);
+        (code, n)
+    };
+    // Tables that suit the flat picture: one DC symbol and the end mark.
+    let for_flat = tables_for(&flat, w, h, 3, 1, 1, &quant, 0);
+    let for_busy = tables_for(&busy, w, h, 3, 1, 1, &quant, 0);
+    let (code, n) = strip(&flat, 3, &for_flat, &mut out);
+    assert_eq!(code, OK);
+    assert!(n > 0);
+    let (code, n) = strip(&busy, 3, &for_flat, &mut out);
+    assert_eq!((code, n), (ERR_DATA, 0));
+    let mut text = [0u8; 200];
+    let len = unsafe { crate::dfv_last_error(text.as_mut_ptr() as *mut std::ffi::c_char, text.len()) };
+    let message = String::from_utf8_lossy(&text[..len.min(text.len())]).into_owned();
+    assert!(message.contains("no code"), "{message}");
+    // The busy picture's own tables serve it, and the flat one too if they
+    // happen to hold its two symbols; the standard-sized tables serve both.
+    let (code, n) = strip(&busy, 3, &for_busy, &mut out);
+    assert_eq!(code, OK);
+    assert!(n > 0);
+    // A grey strip never asks the chroma tables anything: empty ones are fine.
+    let grey: Vec<u8> = busy.iter().step_by(3).copied().collect();
+    let mut for_grey = tables_for(&grey, w, h, 1, 1, 1, &quant, 0);
+    for_grey[544..].fill(0);
+    let (code, n) = strip(&grey, 1, &for_grey, &mut out);
+    assert_eq!(code, OK);
+    assert!(n > 0);
+    // And at every CPU level the answer is the same.
+    for level in cpu::available() {
+        unsafe {
+            let h4 = &for_flat;
+            let codes = [Codes::new(&h4[..272]).unwrap(), Codes::new(&h4[272..544]).unwrap(), Codes::new(&h4[544..816]).unwrap(),
+                         Codes::new(&h4[816..]).unwrap()];
+            let (s, q) = strip_args(busy.as_ptr(), (w * 3) as isize, w as i32, h as i32, 3, 1, 1, quant.as_ptr(), 0, 0).ok().unwrap();
+            let mut writer = Writer::new(&codes, out.as_mut_ptr(), out.len());
+            assert!(run(&s, &q, &mut writer, level));
+            assert!(writer.missing(), "{level:?}");
+            let (s, q) = strip_args(flat.as_ptr(), (w * 3) as isize, w as i32, h as i32, 3, 1, 1, quant.as_ptr(), 0, 0).ok().unwrap();
+            let mut writer = Writer::new(&codes, out.as_mut_ptr(), out.len());
+            assert!(run(&s, &q, &mut writer, level));
+            assert!(!writer.missing(), "{level:?}");
+        }
+    }
 }

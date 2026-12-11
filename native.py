@@ -8,6 +8,7 @@
     png_probe(path)                 any PNG's header: size, pixel format, profile, resolution
     png_decode(path, out, ...)      any PNG decoded to RGB on many cores
     jpeg_count / jpeg_optimal_table / jpeg_strip   the pieces jpeg_parallel.py builds a JPEG from
+    jpeg_check(head, data, restart, mcus)   are these restart intervals of a JPEG whole?
     resize(src, out_w, out_h, ...)  Lanczos resize, optionally in linear light
     turned_crop(full, box, angle, out_w, out_h, ...)   straightened copy of a turned box
 
@@ -23,6 +24,21 @@ other threads keep running.
 `cancel` is a threading.Event and `on_progress` takes 0..100; both are served
 on the calling thread, about every 20 ms. A cancelled call raises
 formats.Cancelled (this module's own Cancelled when formats isn't there).
+
+A callback (on_progress, on_band) may itself call any function of this module.
+The call it is inside of is waiting for it, perhaps with threads of the DLL's
+pool in hand, so what the callback calls does its work on the calling thread
+alone: it is right, but it is not fast. Keep callbacks short.
+
+Pixels going in must already be uint8: an array of any other type (floats
+from 0 to 1, 16-bit samples, booleans) is refused with ValueError instead of
+being cut down to bytes. Paths are str, bytes or os.PathLike; a name with a
+NUL character in it is refused with ValueError. Where the DLL cannot get the
+memory a call needs it raises MemoryError and nothing else is lost (DLLs
+before 2.2 ended the process).
+
+DFV_POOL_THREADS in the environment, read when the DLL first needs its pool,
+sets the number of pool threads (for tests; the default is one per core).
 """
 import ctypes
 import math
@@ -46,6 +62,7 @@ SSE2, SSE41, AVX2 = 1, 2, 3   # cpu_level() / set_cpu_limit()
 available = False
 why_unavailable = None        # for diagnostics when available is False
 extras = False                # the DLL also has png_probe, png_decode and the jpeg_ functions
+checks = False                # ... and jpeg_check (2.2)
 _lib = None
 
 _PROGRESS = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_double)
@@ -68,7 +85,7 @@ class _PngProbe(ctypes.Structure):
 
 
 def _load():
-    global extras
+    global extras, checks
     lib = ctypes.CDLL(os.path.join(os.path.dirname(os.path.abspath(__file__)), "dfv_core.dll"))
     lib.dfv_version.restype = ctypes.c_uint32    # AttributeError: a DLL from before version 2
     lib.dfv_version.argtypes = []
@@ -107,6 +124,9 @@ def _load():
         declare("dfv_jpeg_count", p, ss, i32, i32, i32, i32, i32, p, i32, p)
         declare("dfv_jpeg_optimal_table", p, i32, p, ctypes.POINTER(i32))
         extras = True
+    if version & 0xFFFF >= 2:     # added in 2.2
+        declare("dfv_jpeg_check", p, size, p, size, u32, u64, ctypes.POINTER(u32))
+        checks = True
     return lib
 
 
@@ -140,6 +160,21 @@ def _last_error():
     return buf.value.decode("utf-8", "replace")
 
 
+def _error(code):
+    """The exception for a call the DLL refused with `code`: MemoryError when it could not
+    get the memory (-5), ValueError otherwise, with the DLL's sentence."""
+    return MemoryError(_last_error()) if code == -5 else ValueError(_last_error())
+
+
+def _c_path(path):
+    """A file name as the DLL takes it (UTF-8, ended by a NUL). str, bytes and os.PathLike
+    are taken; a name with a NUL in it would be cut short there, so it is refused."""
+    name = os.fsdecode(os.fspath(path))
+    if "\0" in name:
+        raise ValueError("embedded null character in path")
+    return name.encode("utf-8")
+
+
 def _cancelled():
     """The exception for a cancelled call: formats.Cancelled whenever that module is loaded."""
     global Cancelled
@@ -151,12 +186,16 @@ def _cancelled():
 
 def _rgb8(a, what="the image"):
     """The array as the DLL wants it: (h, w, 3) uint8, 3-byte pixels, rows any distance apart.
-    Copies only when the layout can't be passed as it is (wrong type, mirrored, every other pixel)."""
+    Copies only when the layout can't be passed as it is (mirrored, every other pixel).
+    Pixels of another type are refused, not converted: a cast would wrap 16-bit samples
+    around and turn floats from 0 to 1 into black without a word."""
     a = np.asarray(a)
     if a.ndim != 3 or a.shape[2] != 3 or a.shape[0] < 1 or a.shape[1] < 1:
         raise ValueError(f"{what} must be a (height, width, 3) array with at least one pixel, not {a.shape}")
-    if a.dtype != np.uint8 or a.strides[1] != 3 or a.strides[2] != 1 or a.strides[0] < a.shape[1] * 3:
-        a = np.ascontiguousarray(a, np.uint8)
+    if a.dtype != np.uint8:
+        raise ValueError(f"{what} must be 8-bit pixels (uint8), not {a.dtype}")
+    if a.strides[1] != 3 or a.strides[2] != 1 or a.strides[0] < a.shape[1] * 3:
+        a = np.ascontiguousarray(a)
     return a
 
 
@@ -231,7 +270,7 @@ def half(a):
     a = _rgb8(a)
     code = lib.dfv_half_rgb8(a.ctypes.data, a.strides[0], out.ctypes.data, out.strides[0], w, h)
     if code != 0:
-        raise ValueError(_last_error())
+        raise _error(code)
     return out
 
 
@@ -250,6 +289,8 @@ def png_write(path, arr, icc=None, ppi=None, threads=8, effort=5, cancel=None, o
     sub_only  write the older layout (every row filtered with "Sub"), which app versions
               before this DLL also read in parallel. Files are about 8% bigger.
     A file that could not be finished (cancelled, disk full) is deleted.
+    `path` is a str, bytes or os.PathLike; `arr` must be uint8 (ValueError otherwise,
+    before anything is written).
     Returns {'bytes': file size, 'lz_slabs': how many slabs zlib took}.
     """
     lib = _need()
@@ -257,7 +298,7 @@ def png_write(path, arr, icc=None, ppi=None, threads=8, effort=5, cancel=None, o
     h, w = arr.shape[:2]
     icc = bytes(icc) if icc else None
     size, lz = ctypes.c_uint64(0), ctypes.c_uint32(0)
-    name = os.fspath(path).encode("utf-8")
+    name = _c_path(path)
     try:
         ppi = float(ppi) if ppi else 0.0
     except (TypeError, ValueError, OverflowError):
@@ -272,7 +313,7 @@ def png_write(path, arr, icc=None, ppi=None, threads=8, effort=5, cancel=None, o
     if code == -1:
         raise OSError(f"The PNG file could not be written: {_last_error()}")
     if code != 0:
-        raise ValueError(_last_error())
+        raise _error(code)
     return {"bytes": size.value, "lz_slabs": lz.value}
 
 
@@ -331,6 +372,8 @@ def png_read_slab(buffer, info, index, out):
     Safe to call from many threads at once. A slab that is damaged (its checksum fails, it
     unpacks to the wrong size, a filter is impossible) raises ValueError with a message for
     the user; it never comes back as wrong pixels, and it can't unpack to more than its rows.
+    A slab too small to hold the rows `info` promises is refused before memory is set aside
+    for them; MemoryError if a real slab's working memory can't be had.
     """
     lib = _need()
     width, rows_per = info["width"], info["rows_per"]
@@ -344,7 +387,7 @@ def png_read_slab(buffer, info, index, out):
     finally:
         del src       # a traceback must not keep the caller's memory map open
     if code != 0:
-        raise ValueError(_last_error())
+        raise _error(code)
 
 
 def png_release_scratch():
@@ -368,7 +411,7 @@ def _png_source(source):
     """(file name for the DLL, None) or (None, the file's bytes as a numpy view)."""
     if isinstance(source, (bytes, bytearray, memoryview, mmap.mmap, np.ndarray)):
         return None, np.frombuffer(source, np.uint8)
-    return os.fspath(source).encode("utf-8"), None
+    return _c_path(source), None
 
 
 def png_probe(path):
@@ -395,7 +438,7 @@ def png_probe(path):
     found = _PngProbe()
     try:
         name, data = _png_source(path)
-    except TypeError:
+    except (TypeError, ValueError):     # not a path at all, or one with a NUL in it
         return None
     if data is not None:
         try:
@@ -451,13 +494,18 @@ def png_decode(path, out, page=(255, 255, 255), threads=0, band_rows=128, on_ban
     cancel     a threading.Event, looked at every band and at least every 20 ms
 
     Returns {'rows': height, 'warning': None}; 'warning' is a sentence for the user when
-    every row was decoded but the file is damaged (a checksum does not match, or its end is
-    missing), so some pixels may be wrong.
+    every row was decoded but the file is damaged, so some pixels may be wrong: a chunk's
+    checksum does not match, the end is missing, a chunk before the pixels has a name that
+    is no name or is one a reader must know and this one does not, or (from DLL 2.2) the
+    pixel data's own checksum, the Adler-32 that closes its zlib stream, is wrong or missing.
 
     A file that can't be decoded to its end (not a PNG, damaged, cut short, unreadable)
     raises PngError, a ValueError whose message is for the user and whose `rows` says how
     many rows at the top of `out` are good. A file whose size is not out's, or other
-    arguments that cannot be right, raise a plain ValueError before anything is written.
+    arguments that cannot be right (a path with a NUL in it among them), raise a plain
+    ValueError before anything is written. MemoryError when the working memory can't be
+    had. A header that promises rows wider than the whole file could unpack to is a file
+    cut short (PngError, no rows), found before any memory is set aside for such rows.
     Cancelling raises formats.Cancelled (with a `rows` attribute too).
     """
     lib = _need_extras()
@@ -507,6 +555,8 @@ def png_decode(path, out, page=(255, 255, 255), threads=0, band_rows=128, on_ban
         raise stopped
     if code == -2:
         raise ValueError(_last_error())
+    if code == -5:
+        raise MemoryError(_last_error())
     raise PngError(_last_error(), rows.value)
 
 
@@ -565,7 +615,7 @@ def jpeg_count(strip, hs, vs, quant, freq, restart_rows=1):
     code = lib.dfv_jpeg_count(data, stride, width, rows, bands, int(hs), int(vs),
                               _jpeg_table(quant, (2, 64), "quant"), int(restart_rows), freq.ctypes.data)
     if code != 0:
-        raise ValueError(_last_error())
+        raise _error(code)
 
 
 def jpeg_optimal_table(freq, ensure=0):
@@ -603,6 +653,9 @@ def jpeg_strip(strip, hs, vs, quant, tables, out, restart_rows=1, first_marker=0
     first_marker  the number of the first of those markers (they count on from it, modulo 8)
 
     Returns the number of bytes written, or -1 if `out` is too small (nothing in it is of use).
+    Tables without a code for a value the strip needs (a table built from another picture's
+    counts, or from counts taken with a different restart_rows) raise ValueError: nothing
+    is written then, where a 2.1 DLL wrote a strip no decoder can read.
     Safe to call from many threads at once, each with its own `out`.
     """
     lib = _need_extras()
@@ -618,8 +671,44 @@ def jpeg_strip(strip, hs, vs, quant, tables, out, restart_rows=1, first_marker=0
     if code == 4:
         return -1
     if code != 0:
-        raise ValueError(_last_error())
+        raise _error(code)
     return written.value
+
+
+def jpeg_check(head, data, restart, mcus):
+    """Look at a run of a JPEG's restart intervals without decoding them: how many are not
+    what they must be? An interval is whole when its Huffman codes, read with the file's own
+    tables, give exactly its MCUs and use exactly its bytes. A decoder draws a damaged
+    interval as best it can and says nothing; this finds what libjpeg would warn about if it
+    were asked, and a little more: most damage of dozens of bytes, about one flipped bit in
+    five (the codes fall back into step, and a bit that only changes a coefficient's value
+    leaves no trace: a JPEG has no checksums). Costs a few percent of decoding.
+
+    head     the file's header up to and including the scan header (bytes)
+    data     the compressed bytes of whole intervals, restart markers between them, nothing
+             after the last: bytes or a contiguous uint8 array (not copied)
+    restart  MCUs in an interval (the DRI value); mcus: MCUs in all of `data`
+
+    Returns the number of intervals found wanting (0: none). ValueError for a header that
+    is not a one-scan Huffman JPEG's. Safe to call from many threads at once.
+    Needs native.checks (a 2.2 DLL): RuntimeError otherwise.
+    """
+    lib = _need()
+    if not checks:
+        raise RuntimeError("this dfv_core.dll is too old for jpeg_check; check native.checks first")
+    head = bytes(head)
+    view = np.frombuffer(data, np.uint8) if not isinstance(data, np.ndarray) else data
+    if view.dtype != np.uint8 or view.ndim != 1 or not view.flags.c_contiguous:
+        raise ValueError("data must be bytes or a contiguous 1-D uint8 array")
+    bad = ctypes.c_uint32(0)
+    try:
+        code = lib.dfv_jpeg_check(head, len(head), view.ctypes.data if view.size else None, view.size,
+                                  int(restart), int(mcus), ctypes.byref(bad))
+    finally:
+        del view
+    if code != 0:
+        raise _error(code)
+    return bad.value
 
 
 # ---------------------------------------------------------------------------
@@ -650,8 +739,9 @@ def resize(src, out_w, out_h, linear=False, threads=8, cancel=None, on_progress=
                                    out.ctypes.data, out.strides[0], out_w, out_h,
                                    0, 1 if linear else 0, max(1, int(threads)), 0, 0, None, callback, None)
 
-    if _run(call, cancel, on_progress, _span) != 0:
-        raise ValueError(_last_error())
+    code = _run(call, cancel, on_progress, _span)
+    if code != 0:
+        raise _error(code)
     return out
 
 
@@ -679,8 +769,9 @@ def affine(src, out_w, out_h, matrix, threads=8, cancel=None, on_progress=None, 
                                    out_w, out_h, m, 2 if black_outside else 0, max(1, int(threads)),
                                    None, callback, None)
 
-    if _run(call, cancel, on_progress, _span) != 0:
-        raise ValueError(_last_error())
+    code = _run(call, cancel, on_progress, _span)
+    if code != 0:
+        raise _error(code)
     return out
 
 

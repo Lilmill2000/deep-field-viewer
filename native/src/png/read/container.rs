@@ -75,7 +75,9 @@ pub struct Header {
     pub gamma: Option<u32>,
     pub srgb: Option<u8>,
     pub first_idat_len: u32,
-    /// IHDR, PLTE or tRNS does not match its checksum.
+    /// A chunk before the pixel data does not match its checksum, has a name
+    /// that is not four letters, or is one that a reader must know and this
+    /// one does not.
     pub crc_bad: bool,
 }
 
@@ -135,6 +137,46 @@ fn crc_ok(r: &mut Input, tag: &[u8; 4], data: &[u8]) -> Result<bool, Error> {
     Ok(zl::crc32(zl::crc32(0, tag), data) == u32::from_be_bytes(c))
 }
 
+/// Read the rest of a chunk without keeping it (`len` bytes of data, of
+/// which `seen` were read already, then the checksum) and say whether the
+/// checksum matches. A chunk too long to be worth reading for that is
+/// stepped over and passes.
+fn rest_ok(r: &mut Input, tag: &[u8; 4], seen: &[u8], len: usize) -> Result<bool, Error> {
+    let left = len - seen.len();
+    if len > SUMMED_UP_TO {
+        skip(r, left as u64 + 4)?;
+        return Ok(true);
+    }
+    let mut sum = zl::crc32(zl::crc32(0, tag), seen);
+    let mut buf = [0u8; 4096];
+    let mut left = left;
+    while left > 0 {
+        let n = left.min(buf.len());
+        read_exact(r, &mut buf[..n])?;
+        sum = zl::crc32(sum, &buf[..n]);
+        left -= n;
+    }
+    let mut c = [0u8; 4];
+    read_exact(r, &mut c)?;
+    Ok(sum == u32::from_be_bytes(c))
+}
+
+/// Chunks up to this long that are not otherwise read are read all the same,
+/// for their checksum.
+const SUMMED_UP_TO: usize = 1 << 20;
+
+/// Is a tRNS chunk of this length one the colour type can have? A grey
+/// picture names one grey level (two bytes), an RGB picture one colour (six),
+/// a palette has up to 256 alphas; pictures with an alpha channel have none.
+fn trns_fits(color_type: u8, len: usize) -> bool {
+    match color_type {
+        0 => len == 2,
+        2 => len == 6,
+        3 => (1..=256).contains(&len),
+        _ => false,
+    }
+}
+
 fn read_exact(r: &mut Input, buf: &mut [u8]) -> Result<(), Error> {
     r.read_exact(buf).map_err(|e| if e.kind() == std::io::ErrorKind::UnexpectedEof { Error::Truncated } else { Error::Io })
 }
@@ -191,6 +233,19 @@ pub fn read_header(r: &mut Input) -> Result<Header, Error> {
             continue;
         }
         let len = len as usize;
+        // Damage to a chunk before the pixel data must not go unnoticed: a
+        // tRNS whose name has one bit flipped reads as a chunk nobody knows,
+        // and stepping over it would give a picture without its transparency
+        // and no warning. So the checksum of every chunk here is compared,
+        // not only of those that are used; a name that is not four letters
+        // counts as damage, and so does a chunk that the format says a reader
+        // must know (capital first letter) and this one does not. The price:
+        // a file with a wrong checksum on a comment it could do without is
+        // now reported as damaged (as libpng reports it), though every pixel
+        // is right.
+        if !tag.iter().all(|b| b.is_ascii_alphabetic()) {
+            h.crc_bad = true;
+        }
         match &tag {
             b"IDAT" => {
                 h.first_idat_len = len as u32;
@@ -202,7 +257,10 @@ pub fn read_header(r: &mut Input) -> Result<Header, Error> {
                 read_exact(r, &mut h.palette)?;
                 h.crc_bad |= !crc_ok(r, &tag, &h.palette)?;
             }
-            b"tRNS" if len <= 256 => {
+            // The first tRNS of a length that its colour type can have is
+            // the one that counts; any other is stepped over like a chunk
+            // nobody knows.
+            b"tRNS" if !h.has_trns && trns_fits(h.color_type, len) => {
                 h.trns = vec![0u8; len];
                 read_exact(r, &mut h.trns)?;
                 h.has_trns = true;
@@ -220,7 +278,7 @@ pub fn read_header(r: &mut Input) -> Result<Header, Error> {
                         h.icc = (data_at + z as u64 + 2, (len - z - 2) as u64);
                     }
                 }
-                skip(r, (len - n) as u64 + 4)?;
+                h.crc_bad |= !rest_ok(r, &tag, &d[..n], len)?;
             }
             b"pHYs" if len == 9 => {
                 let mut d = [0u8; 9];
@@ -230,21 +288,25 @@ pub fn read_header(r: &mut Input) -> Result<Header, Error> {
                     u32::from_be_bytes([d[4], d[5], d[6], d[7]]),
                     d[8],
                 ));
-                skip(r, 4)?;
+                h.crc_bad |= !crc_ok(r, &tag, &d)?;
             }
             b"gAMA" if len == 4 => {
                 let mut d = [0u8; 4];
                 read_exact(r, &mut d)?;
                 h.gamma = Some(u32::from_be_bytes(d));
-                skip(r, 4)?;
+                h.crc_bad |= !crc_ok(r, &tag, &d)?;
             }
             b"sRGB" if len == 1 => {
                 let mut d = [0u8; 1];
                 read_exact(r, &mut d)?;
                 h.srgb = Some(d[0]);
-                skip(r, 4)?;
+                h.crc_bad |= !crc_ok(r, &tag, &d)?;
             }
-            _ => skip(r, len as u64 + 4)?,
+            _ => {
+                // PLTE of an impossible length lands here too.
+                h.crc_bad |= tag[0].is_ascii_uppercase();
+                h.crc_bad |= !rest_ok(r, &tag, &[], len)?;
+            }
         }
     }
 }

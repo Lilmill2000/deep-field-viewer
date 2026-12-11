@@ -8,18 +8,28 @@
 //! each unit starts exactly where the one before it ended (anything else is
 //! thrown away and decoded again the ordinary way), and hands the pieces on.
 //!
-//! The reader, the stitcher and the workers are tasks on the crate's shared
+//! The stitcher, the reader and the workers are tasks on the crate's shared
 //! pool, alive for one call (`with_parallel`); the thread that called into the
 //! DLL takes the inflated pieces from them and stays outside the pool. Nothing
-//! here waits for a task that has not started: the reader is queued first, a
-//! stitcher whose workers have not been given a thread decodes by itself, and
-//! pieces only wait for workers that are already running. So calls that share
-//! a busy pool get slower, never stuck.
+//! here waits for a task that has not been given a thread: the stitcher is
+//! queued first and leans on nobody (until the reader has a thread it reads
+//! the file itself, see store.rs; while its workers have none it decodes by
+//! itself), and pieces only wait for workers that are already running. So
+//! calls that share a busy pool get slower, not stuck, as long as the
+//! threads they hold can make progress, which is why the calling thread
+//! serves the caller's callbacks and why a call made from inside such a
+//! callback takes no pool thread at all (see pool.rs): the pool's threads
+//! never wait for a callback to return.
+//!
+//! A zlib stream ends with the Adler-32 of everything it inflates to. It is
+//! compared (`sum_bad`): of each piece the sum is taken by whichever pool
+//! thread made the piece final, and the calling thread only joins those.
+use super::super::zl;
 use super::inflate::{
     check_zlib_header, find_candidate, Error, Inflater, OutBuf, SegSource, Stop, OUT_SLACK, WSIZE,
 };
-use super::store::{Feeder, Store};
-use crate::pool::{lock, pool, TICK};
+use super::store::Store;
+use crate::pool::{lock, pool, InCallback, TICK};
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
@@ -73,6 +83,8 @@ impl Watch {
         let Some(band) = self.band else { return false };
         let y0 = self.told.replace(y1);
         self.last.set(Instant::now());
+        // What the callback calls in turn must not wait for the pool (pool.rs).
+        let _inside = InCallback::enter();
         // SAFETY: see `new`; this is the calling thread (a Watch is not Sync,
         // so no other thread has it).
         unsafe { band(self.user, y0, y1) != 0 }
@@ -85,6 +97,10 @@ pub type Parts = [(*const u8, usize); 2];
 pub trait ChunkSource {
     /// The next piece of the inflated stream; valid until the next call.
     fn next(&mut self) -> Result<Option<Parts>, Error>;
+    /// The stream has been read to its end (`next` gave None) and what
+    /// follows its last block is not the Adler-32 of what it inflated to,
+    /// or is missing. Always false when sums are not being checked.
+    fn sum_bad(&self) -> bool;
 }
 
 
@@ -96,10 +112,13 @@ pub struct SerialSource {
     chunk: usize,
     done: bool,
     err: Option<Error>,
+    /// Adler-32 of what has been inflated so far, when it is wanted.
+    adler: Option<u32>,
+    sum_bad: bool,
 }
 
 impl SerialSource {
-    pub fn new(store: Arc<Store>, chunk: usize) -> Result<SerialSource, Error> {
+    pub fn new(store: Arc<Store>, chunk: usize, check: bool) -> Result<SerialSource, Error> {
         let seg0 = store.get(0)?;
         if seg0.valid < 2 {
             return Err(Error::Truncated);
@@ -113,6 +132,8 @@ impl SerialSource {
             chunk,
             done: false,
             err: None,
+            adler: check.then_some(1),
+            sum_bad: false,
         })
     }
 }
@@ -132,13 +153,22 @@ impl ChunkSource for SerialSource {
             o.valid_start = WSIZE - keep;
             o.pos = WSIZE;
         }
-        match self.inf.run(o, u64::MAX, WSIZE + self.chunk) {
-            Ok(Stop::Done) => self.done = true,
+        let res = self.inf.run(o, u64::MAX, WSIZE + self.chunk);
+        let n = o.pos - WSIZE;
+        if let Some(sum) = self.adler.as_mut() {
+            *sum = zl::adler32_more(*sum, &o.buf[WSIZE..WSIZE + n]);
+        }
+        match res {
+            Ok(Stop::Done) => {
+                self.done = true;
+                if let Some(sum) = self.adler {
+                    self.sum_bad = self.inf.trailer() != Some(sum);
+                }
+            }
             Ok(_) => {}
             // What was decoded before the damage is still good.
             Err(e) => self.err = Some(e),
         }
-        let n = o.pos - WSIZE;
         if n == 0 {
             return match self.err {
                 Some(e) => Err(e),
@@ -148,6 +178,10 @@ impl ChunkSource for SerialSource {
         // SAFETY: the buffer is longer than WSIZE. The piece stays valid until
         // the next call, as the trait promises: only `next` touches the buffer.
         Ok(Some([(unsafe { o.buf.as_ptr().add(WSIZE) }, n), (std::ptr::null(), 0)]))
+    }
+
+    fn sum_bad(&self) -> bool {
+        self.sum_bad
     }
 }
 
@@ -167,6 +201,8 @@ pub struct Tuning {
     pub unit_cap: usize,
     /// Inflated bytes per chunk when the stitcher decodes by itself.
     pub chunk: usize,
+    /// Compare the stream's Adler-32.
+    pub check: bool,
 }
 
 struct UnitResult {
@@ -177,6 +213,8 @@ struct UnitResult {
     sym: OutBuf<u16>,
     /// The rest, as bytes: `body.buf[WSIZE..body.pos]`.
     body: Option<OutBuf<u8>>,
+    /// Adler-32 of those bytes (of nothing, without a body or the check).
+    body_sum: u32,
 }
 
 struct SlotData {
@@ -185,6 +223,8 @@ struct SlotData {
     prefix_len: usize,
     body: Option<Vec<u8>>,
     body_end: usize,
+    /// Adler-32 of the slot's bytes, prefix then body, once it is ready.
+    sum: u32,
 }
 
 struct Slot {
@@ -197,6 +237,8 @@ struct ResolveJob {
     sym: Vec<u16>,
     len: usize,
     window: Arc<Vec<u8>>,
+    /// The slot's body: its Adler-32 and its length.
+    body: (u32, usize),
 }
 
 struct Tasks {
@@ -209,6 +251,9 @@ struct OutQ {
     q: VecDeque<Arc<Slot>>,
     done: bool,
     err: Option<Error>,
+    /// Once the stream's last block has been decoded: the four bytes after
+    /// it (None inside: the stream ends before them).
+    trailer: Option<Option<u32>>,
 }
 
 /// What a unit still being worked on has found out so far.
@@ -410,7 +455,13 @@ fn decode_unit(sh: &Shared, k: usize) -> Option<Box<UnitResult>> {
         };
         match res {
             Ok(()) => {
-                return Some(Box::new(UnitResult { start_bit: region_start + cand, inf, sym: o16, body }));
+                // The body is final as it stands: its sum is taken here, on
+                // this worker (for nothing, if the unit is thrown away).
+                let body_sum = match &body {
+                    Some(b) if sh.tune.check => zl::adler32(&b.buf[WSIZE..b.pos]),
+                    _ => 1,
+                };
+                return Some(Box::new(UnitResult { start_bit: region_start + cand, inf, sym: o16, body, body_sum }));
             }
             Err(e) => {
                 if let Some(b) = body {
@@ -452,9 +503,12 @@ fn resolve(sh: &Shared, job: ResolveJob, lut: &mut Vec<u8>) {
         }
     }
     sh.put16(job.sym);
+    // The prefix is final only now; with the body's sum that makes the slot's.
+    let sum = if sh.tune.check { zl::adler32_combine(zl::adler32(&out[..n]), job.body.0, job.body.1 as u64) } else { 1 };
     let mut g = lock(&job.slot.m);
     g.prefix = Some(out);
     g.prefix_len = n;
+    g.sum = sum;
     g.ready = true;
     job.slot.cv.notify_all();
 }
@@ -535,8 +589,9 @@ impl Stitcher {
         let n = o.pos - WSIZE;
         self.window.copy_from_slice(&o.buf[o.pos - WSIZE..o.pos]);
         self.total_out += n as u64;
+        let sum = if self.sh.tune.check { zl::adler32(&o.buf[WSIZE..o.pos]) } else { 1 };
         let slot = Arc::new(Slot {
-            m: Mutex::new(SlotData { ready: true, prefix: None, prefix_len: 0, body: Some(o.buf), body_end: o.pos }),
+            m: Mutex::new(SlotData { ready: true, prefix: None, prefix_len: 0, body: Some(o.buf), body_end: o.pos, sum }),
             cv: Condvar::new(),
         });
         self.push_slot(slot)
@@ -571,7 +626,7 @@ impl Stitcher {
     }
 
     fn accept(&mut self, r: Box<UnitResult>) -> Result<(), Error> {
-        let UnitResult { inf, sym, body, .. } = *r;
+        let UnitResult { inf, sym, body, body_sum, .. } = *r;
         // An output buffer left over from a front run that produced nothing
         // starts with the window as it was then; it is out of date now.
         if let Some(o) = self.out.take() {
@@ -597,14 +652,15 @@ impl Stitcher {
         self.sh.accepted.fetch_add(1, Ordering::Relaxed);
         self.total_out += n as u64;
         let slot = Arc::new(Slot {
-            m: Mutex::new(SlotData { ready: false, prefix: None, prefix_len: 0, body: body_buf, body_end }),
+            m: Mutex::new(SlotData { ready: false, prefix: None, prefix_len: 0, body: body_buf, body_end, sum: 1 }),
             cv: Condvar::new(),
         });
         self.push_slot(slot.clone())?;
         let old = std::mem::replace(&mut self.window, new_window);
         {
             let mut g = lock(&self.sh.tasks);
-            g.resolves.push_back(ResolveJob { slot, sym: sym.buf, len: p_len, window: Arc::new(old) });
+            let body = (body_sum, body_end - WSIZE);
+            g.resolves.push_back(ResolveJob { slot, sym: sym.buf, len: p_len, window: Arc::new(old), body });
             self.sh.tasks_cv.notify_all();
         }
         self.front = inf;
@@ -697,7 +753,20 @@ impl Stitcher {
                 };
                 match st {
                     Polled::Result(Some(r)) => {
-                        if r.start_bit == fb && self.front.at_boundary() {
+                        if r.start_bit == fb && self.front.at_boundary() && self.total_out < WSIZE as u64 {
+                            // The unit was decoded without knowing what came
+                            // before it; whatever it copied from there is
+                            // looked up in the window afterwards. Less than a
+                            // window has come out so far, so a copy from
+                            // further back than that reaches before the
+                            // stream's start: a damaged stream, which only a
+                            // decoder that knows how much there is can tell
+                            // (a unit would be handed zeros for it). The
+                            // front decodes this stretch, then.
+                            self.sh.recycle(r);
+                            self.run_front(region_end)?;
+                            next_unit = true;
+                        } else if r.start_bit == fb && self.front.at_boundary() {
                             self.accept(r)?;
                             untaken = None;
                             fail_streak = 0;
@@ -760,7 +829,7 @@ impl Stitcher {
 }
 
 fn stitcher_main(sh: Arc<Shared>) {
-    let res = (|| -> Result<(), Error> {
+    let res = (|| -> Result<Option<Option<u32>>, Error> {
         let seg0 = sh.store.get(0)?;
         if seg0.valid < 2 {
             return Err(Error::Truncated);
@@ -769,12 +838,17 @@ fn stitcher_main(sh: Arc<Shared>) {
         let src: Arc<dyn SegSource> = sh.store.clone();
         let front = Inflater::new(src, 16)?;
         let mut st = Stitcher { sh: sh.clone(), front, out: None, window: vec![0u8; WSIZE], total_out: 0 };
-        st.run()
+        st.run()?;
+        // The stream's last block is done: what follows it?
+        Ok(sh.tune.check.then(|| st.front.trailer()))
     })();
     let mut g = lock(&sh.outq);
     g.done = true;
-    if let Err(e) = res {
-        g.err.get_or_insert(e);
+    match res {
+        Ok(trailer) => g.trailer = trailer,
+        Err(e) => {
+            g.err.get_or_insert(e);
+        }
     }
     sh.outq_cv.notify_all();
 }
@@ -784,6 +858,9 @@ pub struct ParallelSource<'a> {
     sh: Arc<Shared>,
     watch: &'a Watch,
     cur: (Option<Vec<u8>>, Option<Vec<u8>>),
+    /// Adler-32 of the pieces handed out so far, joined from the pieces' own.
+    adler: u32,
+    sum_bad: bool,
 }
 
 /// A task that dies takes the whole decode down with it rather than leaving
@@ -795,12 +872,12 @@ fn guarded(sh: &Arc<Shared>, f: impl FnOnce(Arc<Shared>)) {
     }
 }
 
-/// Inflate the stream `feeder` reads on `tune.workers` pool threads (plus one
+/// Inflate the stream of `store` on `tune.workers` pool threads (plus one
 /// that reads the file and one that puts the pieces in order) while `body`,
 /// on the calling thread, takes the inflated pieces. Returns what `body`
 /// returns, and how many units the workers contributed.
 pub fn with_parallel<R>(
-    store: Arc<Store>, feeder: Feeder, tune: Tuning, watch: &Watch, body: impl FnOnce(&mut ParallelSource) -> R,
+    store: Arc<Store>, tune: Tuning, watch: &Watch, body: impl FnOnce(&mut ParallelSource) -> R,
 ) -> (R, usize) {
     let workers = tune.workers;
     let sh = Arc::new(Shared {
@@ -810,7 +887,7 @@ pub fn with_parallel<R>(
         tasks_cv: Condvar::new(),
         results: Mutex::new(Results { map: HashMap::new(), prog: HashMap::new(), min_live: 0 }),
         results_cv: Condvar::new(),
-        outq: Mutex::new(OutQ { q: VecDeque::new(), done: false, err: None }),
+        outq: Mutex::new(OutQ { q: VecDeque::new(), done: false, err: None, trailer: None }),
         outq_cv: Condvar::new(),
         front_bit: AtomicU64::new(0),
         taken: AtomicUsize::new(0),
@@ -820,16 +897,23 @@ pub fn with_parallel<R>(
         tune,
     });
     let result = pool().in_place_scope(|scope| {
-        // In this order: the pool starts tasks first come, first served, so
-        // whichever of them runs, the ones it leans on are running too.
-        scope.spawn(|_| guarded(&sh, move |sh| sh.store.read_loop(feeder)));
+        // In this order: the pool starts tasks first come, first served, and
+        // the stitcher is the one task that can do the whole job by itself
+        // (it reads the file until the reader has a thread, and decodes what
+        // no worker has taken). With the reader first, as it once was, as
+        // many calls at once as the pool has threads could each get its
+        // reader started and nothing else: every thread then held a reader
+        // waiting for its stitcher to use up what it had read, for ever.
         scope.spawn(|_| guarded(&sh, stitcher_main));
+        #[cfg(test)]
+        tests_hook::between_spawns();
+        scope.spawn(|_| guarded(&sh, |sh| sh.store.read_loop()));
         for _ in 0..workers {
             scope.spawn(|_| guarded(&sh, worker));
         }
         // Dropped when `body` returns or panics: that tells every task to
         // stop, and the scope then waits for them.
-        let mut source = ParallelSource { sh: sh.clone(), watch, cur: (None, None) };
+        let mut source = ParallelSource { sh: sh.clone(), watch, cur: (None, None), adler: 1, sum_bad: false };
         body(&mut source)
     });
     (result, sh.accepted.load(Ordering::Relaxed))
@@ -853,7 +937,12 @@ impl ChunkSource for ParallelSource<'_> {
                 if g.done {
                     return match g.err {
                         Some(e) => Err(e),
-                        None => Ok(None),
+                        None => {
+                            if let Some(trailer) = g.trailer {
+                                self.sum_bad = trailer != Some(self.adler);
+                            }
+                            Ok(None)
+                        }
                     };
                 }
                 let (back, wait) = self.sh.outq_cv.wait_timeout(g, TICK).unwrap_or_else(|e| e.into_inner());
@@ -888,6 +977,11 @@ impl ChunkSource for ParallelSource<'_> {
                 g = lock(&slot.m);
             }
         }
+        if self.sh.tune.check {
+            // Joining two sums is a few multiplications: the bytes were
+            // summed by the pool threads that made them.
+            self.adler = zl::adler32_combine(self.adler, g.sum, (g.prefix_len + g.body_end.saturating_sub(WSIZE)) as u64);
+        }
         let mut parts: Parts = [(std::ptr::null(), 0), (std::ptr::null(), 0)];
         if let Some(p) = g.prefix.take() {
             parts[0] = (p.as_ptr(), g.prefix_len);
@@ -901,6 +995,27 @@ impl ChunkSource for ParallelSource<'_> {
             self.cur.1 = Some(b);
         }
         Ok(Some(parts))
+    }
+
+    fn sum_bad(&self) -> bool {
+        self.sum_bad
+    }
+}
+
+/// For the tests: something to do between queuing a decode's first task and
+/// its others, so that a test can make the pool start them far apart.
+#[cfg(test)]
+pub mod tests_hook {
+    use std::cell::Cell;
+    thread_local! {
+        /// For decodes called from this thread.
+        pub static PAUSE_MS: Cell<u64> = const { Cell::new(0) };
+    }
+    pub fn between_spawns() {
+        let ms = PAUSE_MS.with(|p| p.get());
+        if ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
     }
 }
 
