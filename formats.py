@@ -2,11 +2,14 @@
 one, chosen by benchmark (see the README's format table).
 
 Reading   TIFF and FITS have their own parallel loaders in imaging.py. JPEG,
-          PNG, WebP, GIF, AVIF, HEIC and SVG go through libvips (streamed, with
-          colour profiles). Everything else is decoded to an array here, by
-          imagecodecs (JPEG XL, JPEG 2000, JPEG XR, QOI, BMP, TGA, DDS, EXR,
-          HDR ...), Pillow (PSD, ICO, PPM ...) or, as a last resort, Windows'
-          own codecs (camera RAW, HEIC when the Store extensions are installed).
+          PNG, WebP, GIF and SVG go through libvips (streamed, with colour
+          profiles). Everything else is decoded to an array here: sniff()
+          says what a file is from its first bytes and READERS lists who
+          reads that, in order: imagecodecs (JPEG XL, JPEG 2000, JPEG XR,
+          AVIF, QOI, BMP, TGA, DDS, EXR, HDR ...), Pillow (ICO, PPM, SGI ...),
+          small readers of this module's own (Photoshop, PFM, PAM) or
+          Windows' own codecs (camera RAW and HEIC, through the Store
+          extensions).
 
 Writing   SAVE lists every output format. "vips" formats are streamed by
           libvips; "array" formats get the finished pixels as a numpy array.
@@ -35,20 +38,21 @@ class Cancelled(Exception):
 
 TIFF_EXTS = (".tif", ".tiff", ".btf", ".tf8")
 FITS_EXTS = (".fits", ".fit", ".fts")
-VIPS_EXTS = (".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".webp", ".gif", ".avif", ".heic", ".heif",
-             ".svg")
+VIPS_EXTS = (".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".webp", ".gif", ".svg")
+HEIF_EXTS = (".avif", ".heic", ".heif")
 JXL_EXTS = (".jxl",)
 JP2_EXTS = (".jp2", ".j2k", ".j2c", ".jpc", ".jpf", ".jpx")
 CODEC_EXTS = (".jxr", ".wdp", ".hdp", ".qoi", ".bmp", ".dib", ".tga", ".dds", ".exr", ".hdr",
               ".pcx", ".jls", ".apng")
-PILLOW_EXTS = (".psd", ".ico", ".cur", ".icns", ".ppm", ".pgm", ".pbm", ".pnm", ".pfm", ".sgi",
-               ".rgb", ".bw", ".xbm", ".xpm", ".ras", ".im", ".msp", ".dcx", ".blp", ".pcd")
+PILLOW_EXTS = (".psd", ".psb", ".ico", ".cur", ".icns", ".ppm", ".pgm", ".pbm", ".pnm", ".pfm", ".pam",
+               ".sgi", ".rgb", ".bw", ".xbm", ".xpm", ".ras", ".im", ".msp", ".dcx", ".blp", ".pcd")
 RAW_EXTS = (".dng", ".cr2", ".cr3", ".nef", ".nrw", ".arw", ".srf", ".sr2", ".raf", ".orf",
             ".rw2", ".pef", ".srw", ".erf", ".kdc", ".dcr", ".mrw", ".3fr", ".x3f")
 
-# Decoded here to an array, never offered to libvips first (it would fail, or
-# for RAW show the small embedded thumbnail instead of the photo).
-ARRAY_FIRST = JXL_EXTS + JP2_EXTS + CODEC_EXTS + PILLOW_EXTS + RAW_EXTS
+# Decoded here to an array, never offered to libvips first (it would fail, be
+# several times slower (AVIF), or for RAW show the small embedded thumbnail
+# instead of the photo).
+ARRAY_FIRST = HEIF_EXTS + JXL_EXTS + JP2_EXTS + CODEC_EXTS + PILLOW_EXTS + RAW_EXTS
 READ_EXTS = TIFF_EXTS + FITS_EXTS + VIPS_EXTS + ARRAY_FIRST
 
 
@@ -58,6 +62,101 @@ class TooBig(ValueError):
 
 class Damaged(ValueError):
     """The file can't be what its header says it is; no other reader need try."""
+
+
+class Unreadable(ValueError):
+    """No reader could open the file. The text is what the user is shown: the
+    plain reason first, then each reader's own words.
+
+    final: no reader elsewhere should try either (a camera RAW Windows can't
+           decode would only give up the thumbnail inside it).
+    """
+
+    def __init__(self, reason, said=(), final=False):
+        self.reason, self.said, self.final = reason, list(said), final
+        detail = "\n\nWhat the readers said:\n" + "\n".join(f"  {line}" for line in self.said) if self.said else ""
+        super().__init__(reason + detail)
+
+
+INCOMPLETE = ("This file is incomplete: its end is missing, so part of the picture is blank or "
+              "wrong. Get a fresh copy of the file if you can.")
+
+# ---------------------------------------------------------------------------
+# What a file is, whatever it is called
+# ---------------------------------------------------------------------------
+
+HEAD_BYTES = 4096           # enough of a file to tell what it is
+TIFF_MAGIC = (b"II*\0", b"MM\0*", b"II+\0", b"MM\0+")   # classic and BigTIFF, either byte order
+_SIGNATURES = (             # (offset, bytes found there, kind)
+    (0, b"\x89PNG\r\n\x1a\n", "png"), (0, b"\xff\xd8\xff\xf7", "jpegls"), (0, b"\xff\xd8\xff", "jpeg"),
+    (0, b"GIF87a", "gif"), (0, b"GIF89a", "gif"),
+    (0, b"\xff\x0a", "jpegxl"), (0, b"\x00\x00\x00\x0cJXL \r\n\x87\n", "jpegxl"),
+    (0, b"\x00\x00\x00\x0cjP  \r\n\x87\n", "jpeg2k"), (0, b"\xff\x4f\xff\x51", "jpeg2k"),
+    (0, b"II\xbc", "jpegxr"), (0, b"qoif", "qoi"), (0, b"DDS ", "dds"),
+    (0, b"\x76\x2f\x31\x01", "exr"), (0, b"#?RADIANCE", "rgbe"), (0, b"#?RGBE", "rgbe"),
+    (0, b"8BPS", "psd"), (0, b"SIMPLE  =", "fits"),
+    # Camera RAW files that are not TIFFs underneath: Fuji, Sigma, Minolta, Olympus, Panasonic.
+    (0, b"FUJIFILMCCD-RAW", "raw"), (0, b"FOVb", "raw"), (0, b"\0MRM", "raw"), (0, b"IIRO", "raw"),
+    (0, b"IIRS", "raw"), (0, b"MMOR", "raw"), (0, b"IIU\0", "raw"),
+)
+_AVIF_BRANDS = (b"avif", b"avis")
+_HEVC_BRANDS = (b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs", b"mif1", b"msf1")
+# What each kind is called in messages and in the status line.
+_NAMES = {"png": "PNG", "apng": "APNG", "jpeg": "JPEG", "jpegls": "JPEG-LS", "gif": "GIF", "webp": "WebP",
+          "tiff": "TIFF", "jpegxl": "JPEG XL", "jpeg2k": "JPEG 2000", "jpegxr": "JPEG XR", "qoi": "QOI",
+          "bmp": "BMP", "dib": "BMP", "dds": "DDS", "exr": "OpenEXR", "rgbe": "Radiance HDR", "tga": "TGA",
+          "pcx": "PCX", "psd": "Photoshop", "pfm": "PFM", "pam": "PAM", "pnm": "PPM", "ico": "ICO",
+          "cur": "CUR", "avif": "AVIF", "heif": "HEIC", "raw": "camera RAW", "fits": "FITS", "svg": "SVG"}
+
+
+def sniff(head, ext=""):
+    """What kind of picture a file is, going by its first bytes (HEAD_BYTES of
+    them are plenty): a key of READERS, or None when they carry no signature
+    known here. The name's extension decides only where the bytes can't:
+    a camera RAW is a TIFF underneath, a TGA has no signature at all."""
+    kind = next((kind for at, magic, kind in _SIGNATURES if head[at:at + len(magic)] == magic), None)
+    if kind == "png" and ext == ".apng":
+        return "apng"
+    if kind == "jpeg" and ext == ".jls":
+        return "jpegls"         # a JPEG-LS file that begins with an application marker
+    if kind:
+        return kind
+    if head[:4] in TIFF_MAGIC:
+        return "raw" if ext in RAW_EXTS else "tiff"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "webp"
+    if head[4:8] == b"ftyp":    # the ISO container: AVIF, HEIC, Canon's CR3 (and video, which is none of these)
+        size = min(len(head), max(16, struct.unpack_from(">I", head)[0]))
+        brands = [head[8:12]] + [head[at:at + 4] for at in range(16, size - 3, 4)]
+        if any(brand in _AVIF_BRANDS for brand in brands):
+            return "avif"
+        if any(brand in _HEVC_BRANDS for brand in brands):
+            return "heif"
+        return "raw" if head[8:12] == b"crx " else None
+    if head[:2] == b"BM" and len(head) >= 18 and struct.unpack_from("<I", head, 14)[0] in (12, 16, 40, 52, 56, 64, 108, 124):
+        return "bmp"
+    if head[:2] in (b"PF", b"Pf") and head[2:3].isspace():
+        return "pfm"
+    if head[:2] == b"P7" and head[2:3].isspace():
+        return "pam"
+    if head[:1] == b"P" and head[1:2] in b"123456" and head[2:3].isspace():
+        return "pnm"
+    if len(head) >= 22 and head[:2] == b"\0\0" and head[2:4] in (b"\1\0", b"\2\0") and ext != ".tga":
+        # An icon or cursor: a count of pictures, then a list saying where each one is.
+        count, where = struct.unpack_from("<H", head, 4)[0], struct.unpack_from("<I", head, 18)[0]
+        if count and where >= 6 + 16 * count:
+            return "ico" if head[2] == 1 else "cur"
+    if len(head) >= 128 and head[0] == 0x0A and head[1] in (0, 2, 3, 4, 5) and head[2] in (0, 1) and head[3] in (1, 2, 4, 8):
+        return "pcx"
+    if ext == ".hdr" and (head[:2] == b"#?" or b"FORMAT=32-bit_rle_" in head[:1024]):
+        return "rgbe"           # written by a program that put its own name in the first line, or left it out
+    start = head.lstrip(b"\xef\xbb\xbf \t\r\n")
+    if b"<svg" in head or (ext in (".svg", ".svgz") and (start[:1] == b"<" or head[:2] == b"\x1f\x8b")):
+        return "svg"
+    if ext == ".tga" and len(head) >= 18 and head[1] in (0, 1) and head[2] in (1, 2, 3, 9, 10, 11) \
+            and head[16] in (8, 15, 16, 24, 32) and head[12:14] != b"\0\0" and head[14:16] != b"\0\0":
+        return "tga"
+    return None
 
 
 # The only Pillow readers a file may reach. Pillow picks the reader from the
@@ -116,80 +215,232 @@ def _check_room(width, height, native, budget, kind):
 PAGE = (255, 255, 255)
 
 
-def to_rgb8(arr, depth=None, premultiplied=False):
-    """Any decoded array as contiguous (h, w, 3) uint8. Returns (pixels, bits per sample
-    of the source). Transparency is flattened onto PAGE; high-range data is
-    brought down to 8 bits. `depth` is how many bits of each whole-number sample
-    the file really uses, when that is fewer than the array's type holds (12-bit
-    JPEG 2000 arrives in uint16 as 0..4095, a 4-bit TIFF in uint8 as 0..15).
-    `premultiplied`: the colour is already multiplied by the alpha beside it
-    (TIFF's "associated" alpha), so only the page behind it is still to add."""
+def srgb_curve(x):
+    """The sRGB display curve: linear light 0..1 to the 0..1 a screen is sent."""
+    x = np.asarray(x, np.float64)
+    return np.where(x <= 0.0031308, x * 12.92, 1.055 * np.maximum(x, 0.0031308) ** (1 / 2.4) - 0.055)
+
+
+def upright(a, turn):
+    """Pixels stored sideways or mirrored (EXIF orientation 2-8), turned the right way up."""
+    if turn == 2:
+        return a[:, ::-1]
+    if turn == 3:
+        return a[::-1, ::-1]
+    if turn == 4:
+        return a[::-1]
+    t = a.transpose(1, 0, 2) if a.ndim == 3 else a.transpose(1, 0)
+    return {5: t, 6: t[:, ::-1], 7: t[::-1, ::-1], 8: t[::-1]}.get(turn, a)
+
+
+_tables = {}
+
+
+def _table(key, build):
+    """A lookup table, worked out the first time it is asked for."""
+    if key not in _tables:
+        _tables[key] = build()
+    return _tables[key]
+
+
+def _bytes_of(x):
+    """Display values 0..1 as bytes, rounded to the nearest."""
+    return np.floor(np.asarray(x, np.float64) * 255 + 0.5).astype(np.uint8)
+
+
+def _half_table(linear):
+    """A display byte for each of the 65,536 half-floats there are, so that a
+    picture of them is converted by looking each one up. Not-a-number and
+    anything below zero are black, anything above one is white."""
+    with np.errstate(all="ignore"):
+        values = np.arange(65536, dtype=np.uint16).view(np.float16).astype(np.float64)
+        values = np.clip(np.nan_to_num(values, nan=0.0, posinf=1.0, neginf=0.0), 0, 1)
+    return _bytes_of(srgb_curve(values) if linear else values)
+
+
+def _to8(dtype, depth, linear):
+    """How samples of one type become display bytes: (a function taking an array
+    of them to uint8, or None when they are display bytes as they stand; the
+    bits per sample to report).
+
+    linear: the numbers count light itself, so they go through the sRGB curve
+            (floats: the range 0..1 is shown, more is white).
+    """
+    kind, size = dtype.kind, dtype.itemsize
+    if kind == "b":     # (any byte but zero is "true": some decoders write 255 where numpy writes 1)
+        return (lambda a: np.where(a.view(np.uint8) != 0, np.uint8(255), np.uint8(0))), 1
+    if kind == "f":
+        if size == 2:
+            table = _table(("half", linear), lambda: _half_table(linear))
+            return (lambda a: table[a.view(np.uint16)]), 16
+        if not linear:      # fmax and fmin, unlike clip, turn not-a-number into the limit
+            return (lambda a: (np.fmin(np.fmax(a, 0), 1) * 255 + 0.5).astype(np.uint8)), size * 8
+        # 65,536 steps from black to white: each is under a tenth of a display level, even in the shadows.
+        table = _table("unit", lambda: _bytes_of(srgb_curve(np.arange(65536) / 65535.0)))
+        return (lambda a: table[(np.fmin(np.fmax(a, 0), 1) * 65535 + 0.5).astype(np.uint16)]), size * 8
+    full = size * 8
+    if kind == "u" and size <= 2:
+        # Only a depth this type was needed for counts (9 to 15 bits in 16, 1 to 7 in 8);
+        # any other number says nothing, and the type's full range is used.
+        bits = depth if depth and full - 8 < depth < full else full
+        most = (1 << bits) - 1
+        if linear:
+            table = _table(("linear", full, bits), lambda: _bytes_of(srgb_curve(
+                np.minimum(np.arange(1 << full), most) / most)))
+            return (lambda a: table[a]), bits
+        if bits == 8:
+            return None, 8
+        if bits < 8:        # 1 to 7 bits: spread over the full range
+            table = _table(("low", full, bits), lambda: (
+                np.minimum(np.arange(1 << full), most) * 255 // most).astype(np.uint8))
+            return (lambda a: table[a]), bits
+        if bits == 16:
+            return (lambda a: (a >> 8).astype(np.uint8)), 16
+        # 9 to 15 bits; a stray value above the range the file declares is white, not wrapped round
+        return (lambda a: np.minimum(a >> (bits - 8), 255).astype(np.uint8)), bits
+    if kind == "u" and depth and depth < full:         # e.g. 22 bits in a 32-bit number
+        if depth > 8:
+            return (lambda a: np.minimum(a >> (depth - 8), 255).astype(np.uint8)), depth
+        most = (1 << depth) - 1
+        return (lambda a: (np.minimum(a, most) * 255 // most).astype(np.uint8)), depth
+    info = np.iinfo(dtype)      # signed, or using the whole of a wide type: the type's range is black to white
+    return (lambda a: ((a.astype(np.float64) - info.min) * (255.0 / (info.max - info.min))).astype(np.uint8)), full
+
+
+def _in_bands(height, row_bytes, threads, work):
+    """Run work(y0, y1) over a picture's rows about a megabyte at a time, on
+    `threads` threads when the picture is big enough to be worth it. numpy
+    lets go of the interpreter lock inside each band, and a band's workings
+    stay in the processor's cache instead of being whole-picture copies."""
+    rows = max(1, min(height, (1 << 20) // max(1, row_bytes)))
+    starts = range(0, height, rows)
+    if threads > 1 and len(starts) > 3:
+        with ThreadPoolExecutor(min(threads, len(starts))) as pool:
+            list(pool.map(lambda y: work(y, min(height, y + rows)), starts))
+    else:
+        for y in starts:
+            work(y, min(height, y + rows))
+
+
+def to_rgb8(arr, depth=None, premultiplied=False, linear=None, threads=1):
+    """A decoded picture as contiguous (h, w, 3) uint8. Returns (pixels, bits
+    per sample of the source).
+
+    arr     (rows, columns) or (rows, columns, 1 to 4 channels). One channel is
+            grey, three are red, green and blue; a second or fourth is
+            transparency, laid on PAGE. (What a fourth channel really is has
+            to be settled by whoever read the file: here it is always alpha.)
+    depth   how many bits of each whole-number sample the file really uses,
+            when that is fewer than the array's type holds (12-bit JPEG 2000
+            arrives in uint16 as 0..4095, a 4-bit TIFF in uint8 as 0..15)
+    premultiplied  the colour is already multiplied by the alpha beside it
+            (TIFF's "associated" alpha), so only the page behind is still to add
+    linear  the numbers count light (EXR, Radiance HDR, linear JPEG XL) and are
+            shown through the sRGB curve; None: floats do, whole numbers don't
+    threads how many threads may share the work on a big picture
+    """
     arr = np.asarray(arr)
-    while arr.ndim > 3:          # animation frames, mip levels: take the first
-        arr = arr[0]
     if arr.ndim == 2:
         arr = arr[:, :, None]
-    elif arr.shape[2] > 4 and arr.shape[0] <= 4:
-        arr = np.moveaxis(arr, 0, 2)   # planes first
-    if arr.shape[2] > 4:
-        arr = arr[:, :, :3]
-    bits = 8
-    if arr.dtype == np.bool_:
-        arr = arr.astype(np.uint8) * 255
-    elif arr.dtype == np.uint8 and depth and depth < 8:
-        bits = depth
-        most = (1 << depth) - 1
-        arr = (np.minimum(np.arange(256), most) * 255 // most).astype(np.uint8)[arr]
-    elif arr.dtype == np.uint16:
-        bits = depth if depth and 8 < depth < 16 else 16
-        arr = arr >> (bits - 8)
-        if bits < 16:
-            np.minimum(arr, 255, out=arr)   # a stray value above the range the file declares
-        arr = arr.astype(np.uint8)
-    elif arr.dtype.kind == "f":
-        bits = arr.dtype.itemsize * 8
-        # scene-linear (EXR, Radiance HDR): clip to display range, then a 2.2 gamma
-        colour = np.clip(np.nan_to_num(arr[:, :, :3] if arr.shape[2] >= 3 else arr[:, :, :1]), 0, 1)
-        colour = (colour ** (1 / 2.2) * 255 + 0.5).astype(np.uint8)
-        arr = np.concatenate([colour, (np.clip(arr[:, :, 3:4], 0, 1) * 255).astype(np.uint8)], 2) \
-            if arr.shape[2] in (2, 4) else colour
-    elif arr.dtype != np.uint8:
-        bits = arr.dtype.itemsize * 8
-        info = np.iinfo(arr.dtype)
-        arr = ((arr.astype(np.float64) - info.min) * (255.0 / (info.max - info.min))).astype(np.uint8)
-    channels = arr.shape[2]
-    if channels in (2, 4):       # last channel is alpha: lay the picture on the page
-        alpha, arr = arr[:, :, -1:], arr[:, :, :-1]
-        channels -= 1
-        if alpha.size and alpha.min() < 255:    # (fully opaque is the usual case, and needs nothing)
-            alpha = alpha.astype(np.uint16)
+    if arr.ndim != 3 or not 1 <= arr.shape[2] <= 4:
+        raise ValueError(f"pixels of shape {arr.shape} are not rows x columns x (1 to 4 channels)")
+    height, width, channels = arr.shape
+    if linear is None:
+        linear = arr.dtype.kind == "f"
+    colour, bits = _to8(arr.dtype, depth, bool(linear))
+    if colour is None and channels == 3:
+        return np.ascontiguousarray(arr), bits      # 8-bit RGB already: no copy
+    alpha = channels in (2, 4)
+    cover = _to8(arr.dtype, depth, False)[0] if alpha else None   # transparency is never on a curve
+    page = np.array(PAGE, np.uint16)
+    out = np.empty((height, width, 3), np.uint8)
+
+    def band(y0, y1):
+        rows = arr[y0:y1]
+        if not alpha:
+            out[y0:y1] = rows if colour is None else colour(rows)      # (one grey channel spreads over three)
+            return
+        ink, a = rows[:, :, :-1], rows[:, :, -1:]
+        ink = ink if colour is None else colour(ink)
+        a = a if cover is None else cover(a)
+        if a.size and a.min() < 255:    # (fully opaque is the usual case, and needs nothing)
+            a = a.astype(np.uint16)
             # Colour brighter than its alpha isn't premultiplied at all; held to it, the sum fits 16 bits.
-            ink = np.minimum(arr, alpha) * np.uint16(255) if premultiplied else arr * alpha
-            arr = ((ink + np.array(PAGE, np.uint16) * (255 - alpha) + 127) // 255).astype(np.uint8)
-            channels = 3
-    if channels == 1:
-        arr = np.repeat(arr, 3, axis=2)
-    elif channels != 3:
-        arr = arr[:, :, :3]
-    return np.ascontiguousarray(arr), bits
+            ink = np.minimum(ink, a) * np.uint16(255) if premultiplied else ink * a
+            ink = (ink + page * (255 - a) + 127) // 255
+        out[y0:y1] = ink
+
+    _in_bands(height, width * channels * arr.dtype.itemsize, threads, band)
+    return out, bits
 
 
-_CODEC_BY_EXT = {
-    ".jxr": "jpegxr", ".wdp": "jpegxr", ".hdp": "jpegxr", ".qoi": "qoi", ".bmp": "bmp",
-    ".dib": "bmp", ".tga": "tga", ".dds": "dds", ".exr": "exr", ".hdr": "rgbe", ".pcx": "pcx",
-    ".jls": "jpegls", ".apng": "apng",
-}
-# What a file really is, whatever it is called: (offset, magic bytes) -> codec.
-_CODEC_BY_MAGIC = (
-    (0, b"\xff\x0a", "jpegxl"), (0, b"\x00\x00\x00\x0cJXL \r\n\x87\n", "jpegxl"),
-    (0, b"\x00\x00\x00\x0cjP  \r\n\x87\n", "jpeg2k"), (0, b"\xff\x4f\xff\x51", "jpeg2k"),
-    (0, b"II\xbc", "jpegxr"), (0, b"qoif", "qoi"), (0, b"BM", "bmp"), (0, b"DDS ", "dds"),
-    (0, b"\x76\x2f\x31\x01", "exr"), (0, b"#?RADIANCE", "rgbe"), (0, b"#?RGBE", "rgbe"),
-)
+def _inks_to_rgb8(arr, depth, inverted, threads):
+    """Cyan, magenta, yellow and black as 8-bit RGB, the plain way (no profile):
+    each colour is the paper left bare by its own ink and by the black.
+    depth: 8 or 16 bits a sample. inverted: the file stores paper, not ink
+    (Photoshop's way: 255 is no ink at all)."""
+    most = (1 << depth) - 1
+    wide = np.uint16 if depth <= 8 else np.uint32
+    out = np.empty(arr.shape[:2] + (3,), np.uint8)
+
+    def band(y0, y1):
+        paper = arr[y0:y1, :, :4].astype(wide)
+        if not inverted:
+            paper = most - paper
+        rgb = (paper[:, :, :3] * paper[:, :, 3:] + most // 2) // most
+        out[y0:y1] = rgb if depth <= 8 else rgb >> (depth - 8)
+
+    _in_bands(arr.shape[0], arr.shape[1] * 4 * arr.dtype.itemsize, threads, band)
+    return out
 
 
-_CODEC_NAMES = {"jpegxl": "JPEG XL", "jpeg2k": "JPEG 2000", "jpegxr": "JPEG XR",
-                "rgbe": "Radiance HDR", "exr": "OpenEXR", "jpegls": "JPEG-LS"}
+class Declined(Exception):
+    """Raised by a reader for a file that is not its to read: nothing to tell the user."""
+
+
+@dataclass
+class Decoded:
+    """What a reader hands back: `pixels` as (rows, columns) or (rows, columns,
+    1 to 4 channels) in whatever number type the file holds. A second or
+    fourth channel is transparency: the reader has asked the file's own
+    header what its channels are, and has dropped any that are something else."""
+    pixels: np.ndarray
+    kind: str = ""              # what the file is, for the status line ("JPEG XL")
+    icc: bytes = None           # the colour profile that describes the pixels, when they aren't plain sRGB
+    depth: int = None           # bits of each whole-number sample really in use (see to_rgb8)
+    premultiplied: bool = False
+    linear: bool = None         # the numbers count light (None: floats do, whole numbers don't)
+    warning: str = None         # something the user should know about the file, in plain words
+    bits: int = None            # bits per sample of the file, when the pixels here no longer show it
+    via: str = None             # who really decoded it, when that is not the reader's usual library
+
+
+def _slurp(path, budget=None, kind="picture"):
+    """The whole file, for the decoders that take one from memory; refused when
+    a big file is, on its own, more than the memory that can be spared. (Of a
+    small one the header, read next, says how much the picture needs.)"""
+    with open(path, "rb") as fh:
+        size = os.fstat(fh.fileno()).st_size
+        if budget is not None and size > max(budget, 1 << 28):
+            raise TooBig(f"This {kind} file is {size / 1024**3:.1f} GB, which is more memory than can be spared "
+                         "to open it, and this format can't be read piece by piece. Close other programs to "
+                         "free memory, or convert the picture to TIFF and open that.")
+        return fh.read()
+
+
+def _channels(arr, pick):
+    """arr[:, :, pick], as a view (no copy of a big picture) when the channels picked are evenly spaced."""
+    if len(pick) == 1:
+        return arr[:, :, pick[0]:pick[0] + 1]
+    step = pick[1] - pick[0]
+    if step and all(b - a == step for a, b in zip(pick, pick[1:])):
+        stop = pick[-1] + step
+        return arr[:, :, pick[0]:(stop if stop >= 0 else None):step]
+    return arr[:, :, pick]
+
+
+# Codecs whose header counts the frames of an animation in the picture's shape.
+_FRAMES_IN_SHAPE = ("jpegxl", "avif", "pcx")
 
 
 def _codec_header(imagecodecs, name, data, budget, kind):
@@ -202,8 +453,10 @@ def _codec_header(imagecodecs, name, data, budget, kind):
         return {}
     head = reader(data)
     shape = tuple(head.get("shape") or ())
-    if name == "jpegxl" and (head.get("frames") or 1) > 1:
+    if name in _FRAMES_IN_SHAPE and (head.get("frames") or 1) > 1:
         shape = shape[1:]            # an animation: only its first frame is decoded
+    if head.get("planar") and len(shape) == 3:
+        shape = shape[1:] + shape[:1]
     if len(shape) >= 2:
         channels = shape[2] if len(shape) > 2 else 1
         native = channels * np.dtype(head.get("dtype") or np.uint8).itemsize
@@ -213,57 +466,493 @@ def _codec_header(imagecodecs, name, data, budget, kind):
     return head
 
 
-def _jxl_profile(imagecodecs, head, arr):
-    """The profile that describes decoded JPEG XL pixels, or None when they are plain sRGB.
+def _codec_plain(codecs, name, data, head, threads):
+    return Decoded(getattr(codecs, name + "_decode")(data))
 
-    libjxl hands pixels back in the file's own colour space (Display P3, Rec. 2020,
-    linear, an embedded ICC ...) and describes any of them as an ICC profile."""
-    if arr.dtype.kind == "f":
-        return None              # to_rgb8 gamma-encodes floats: no profile describes the result
-    try:
-        jxl = imagecodecs.JPEGXL
-        if (head.get("primaries"), head.get("transfer"), head.get("whitepoint")) == (
-                jxl.PRIMARIES.SRGB, jxl.TRANSFER_FUNCTION.SRGB, jxl.WHITE_POINT.D65):
-            return None
-        icc = bytes(head.get("iccprofile") or b"")
-        # A grey profile can't be attached to the RGB pixels the picture becomes.
-        return icc if icc[16:20] == b"RGB " else None
-    except Exception:
+
+def _codec_first(codecs, name, data, head, threads):
+    """APNG: the first frame only, never a (frames, rows, columns) stack."""
+    return Decoded(getattr(codecs, name + "_decode")(data, index=0))
+
+
+def _codec_jxl(codecs, name, data, head, threads):
+    jxl = codecs.JPEGXL
+    grey = head.get("colorspace") == jxl.COLOR_SPACE.GRAY
+    transfer = head.get("transfer")
+    plain = transfer == jxl.TRANSFER_FUNCTION.SRGB and (grey or (
+        head.get("primaries") == jxl.PRIMARIES.SRGB and head.get("whitepoint") == jxl.WHITE_POINT.D65))
+    arr = None
+    if head.get("xyb") and not plain:
+        # A lossy file keeps its pixels in the format's own colour space, and
+        # libjxl hands them back in any other: ask for sRGB, whatever the file
+        # was made from (Display P3, linear light, HDR video curves ...).
+        wanted = {"transfer": jxl.TRANSFER_FUNCTION.SRGB}
+        if not grey:
+            wanted.update(primaries=jxl.PRIMARIES.SRGB, whitepoint=jxl.WHITE_POINT.D65)
+        try:
+            arr = codecs.jpegxl_decode(data, index=0, numthreads=threads, **wanted)
+            plain = True
+        except Exception:
+            arr = None              # this libjxl won't: take the pixels as the file describes them
+    if arr is None:                 # index=0: the first frame only, never a (frames, h, w) stack
+        arr = codecs.jpegxl_decode(data, index=0, numthreads=threads)
+    if head.get("planar") and arr.ndim == 3:
+        arr = arr[0]                # grey, then extra channels that are not transparency, as planes
+    icc, linear = None, False
+    if not plain:
+        if transfer == jxl.TRANSFER_FUNCTION.LINEAR:
+            linear = True           # shown through the display curve (its primaries taken for sRGB's)
+        else:                       # lossless, in another space: the profile travels with the pixels
+            icc = bytes(head.get("iccprofile") or b"")
+            icc = icc if icc[16:20] == (b"GRAY" if grey else b"RGB ") else None
+    return Decoded(arr, icc=icc, depth=head.get("bitspersample"), linear=linear)
+
+
+def _jp2_alpha(data):
+    """Which channel of a JP2 file is transparency, by its channel-definition
+    box: (index, premultiplied?), with index -1 when it defines none. None for
+    a bare codestream, which has no such box."""
+    if data[4:8] != b"jP  ":
         return None
+    at, end, inside = 0, len(data), False
+    while at + 8 <= end:
+        size, tag = struct.unpack_from(">I4s", data, at)
+        body = at + 8
+        if size == 1 and at + 16 <= end:
+            (size,), body = struct.unpack_from(">Q", data, at + 8), at + 16
+        elif size == 0:
+            size = end - at
+        if size < body - at or tag == b"jp2c":
+            break
+        if tag == b"jp2h" and not inside:
+            at, end, inside = body, min(end, at + size), True       # look inside the header box
+            continue
+        if tag == b"cdef" and inside and body + 2 <= end:
+            (count,) = struct.unpack_from(">H", data, body)
+            for i in range(min(count, (end - body - 2) // 6)):
+                channel, what, whole = struct.unpack_from(">HHH", data, body + 2 + 6 * i)
+                if what in (1, 2) and whole == 0:       # opacity of the whole picture (2: premultiplied)
+                    return channel, what == 2
+            break
+        at += size
+    return -1, False
 
 
-def _decode_codecs(path, ext, threads, budget):
+def _codec_jp2(codecs, name, data, head, threads):
+    arr = codecs.jpeg2k_decode(data, numthreads=threads)     # (this decoder applies an embedded profile itself)
+    depth, premultiplied = head.get("bitspersample"), False
+    if arr.ndim == 3:
+        count, space = arr.shape[2], head.get("colorspace")
+        if space == codecs.JPEG2K.CLRSPC.CMYK and count >= 4 and arr.dtype in (np.uint8, np.uint16):
+            depth = depth or arr.dtype.itemsize * 8
+            return Decoded(_inks_to_rgb8(arr, depth, False, threads), bits=depth)
+        colours = 1 if space == codecs.JPEG2K.CLRSPC.GRAY or count < 3 else 3
+        where = _jp2_alpha(data)
+        if where is None:
+            # A bare codestream can't say what a channel past the colours is. Writers
+            # that add one mean transparency; a plane of nothing but zeros is not that.
+            alpha = colours if count == colours + 1 and arr[:, :, colours].any() else None
+        else:
+            alpha, premultiplied = where
+            alpha = alpha if colours <= alpha < count else None
+        arr = _channels(arr, list(range(colours)) + ([] if alpha is None else [alpha]))
+    return Decoded(arr, depth=depth, premultiplied=premultiplied and arr.ndim == 3 and arr.shape[2] in (2, 4))
+
+
+def _jxr_cut_short(data):
+    """Whether a JPEG XR file ends before the picture data its own directory lists."""
+    try:
+        (at,) = struct.unpack_from("<I", data, 4)
+        (count,) = struct.unpack_from("<H", data, at)
+        tags = {}
+        for i in range(count):
+            tag, _, _, value = struct.unpack_from("<HHII", data, at + 2 + 12 * i)
+            tags[tag] = value
+    except struct.error:
+        return True
+    # 0xBCC0 and 0xBCC1: where the picture starts and how long it is; 0xBCC2: where its alpha plane starts.
+    return tags.get(0xBCC0, 0) + tags.get(0xBCC1, 0) > len(data) or tags.get(0xBCC2, 0) >= len(data)
+
+
+def _codec_jxr(codecs, name, data, head, threads):
+    layout = getattr(head.get("pixelformat"), "name", "")
+    cut = _jxr_cut_short(data)
+    arr = via = None
+    if layout == "Format24bppRGB" and not cut:
+        # Windows' own JPEG XR codec gives the very same 8-bit RGB pixels as jxrlib, about a fifth sooner.
+        try:
+            arr, via = codecs.wic_decode(data), "Windows codecs"
+            if arr.dtype != np.uint8 or arr.shape != tuple(head.get("shape") or ()):
+                arr = via = None
+        except Exception:
+            arr = via = None
+    if arr is None:
+        arr = codecs.jpegxr_decode(data)
+    warning = INCOMPLETE if cut else None
+    if arr.ndim == 3:
+        count = arr.shape[2]
+        if head.get("photometric") == codecs.JPEGXR.PI.CMYK and count >= 4 and arr.dtype in (np.uint8, np.uint16):
+            depth = arr.dtype.itemsize * 8
+            return Decoded(_inks_to_rgb8(arr, depth, False, threads), bits=depth, warning=warning)
+        colours = 3 if count >= 3 else 1
+        arr = _channels(arr, list(range(colours)) + ([count - 1] if head.get("hasalpha") and count > colours else []))
+    return Decoded(arr, premultiplied="PRGBA" in layout, warning=warning, via=via)
+
+
+def _codec_tga(codecs, name, data, head, threads):
+    arr = codecs.tga_decode(data)
+    if arr.ndim == 3 and arr.shape[2] in (2, 4) and not head.get("alpha_bits"):
+        arr = arr[:, :, :-1]        # the header says those bits are unused: they are not transparency
+    return Decoded(arr)
+
+
+def _codec_exr(codecs, name, data, head, threads):
+    arr = codecs.exr_decode(data)
+    names = [str(n) for n in head.get("channels") or ()]
+    if arr.ndim == 3 and len(names) == arr.shape[2] and sorted(names) not in (["B", "G", "R"], ["A", "B", "G", "R"]):
+        # Channels come in the file's (alphabetical) order under any names:
+        # "diffuse.R", "ViewLayer.Combined.B", depth as "Z". The decoder only
+        # puts plain R, G, B(, A) in order. Take red, green and blue (and A)
+        # of the first layer that has all three, else a luminance Y, and leave
+        # depth, object numbers and the rest alone.
+        layers = {}
+        for i, full in enumerate(names):
+            layer, _, base = full.rpartition(".")
+            layers.setdefault(layer, {})[base.upper()] = i
+        pick = [0]                  # neither colour nor luminance (depth alone, say): the first channel, in grey
+        for wanted in (("R", "G", "B"), ("Y",)):
+            layer = next((found for found in layers.values() if all(c in found for c in wanted)), None)
+            if layer is not None:
+                pick = [layer[c] for c in wanted] + ([layer["A"]] if "A" in layer else [])
+                break
+        arr = _channels(arr, pick)
+    elif arr.ndim == 3 and arr.shape[2] > 4:
+        arr = arr[:, :, :3]
+    return Decoded(arr)
+
+
+def _codec_rgbe(codecs, name, data, head, threads):
+    arr = codecs.rgbe_decode(data)
+    # The file's resolution line says which way its rows run ("-Y h +X w" is top
+    # to bottom, left to right); the decoder hands them over as stored.
+    turn = int(head.get("orientation") or 0)
+    if turn & 4:                    # stored column by column
+        arr = arr.transpose(1, 0, 2)
+    if turn & 2:                    # bottom row first
+        arr = arr[::-1]
+    if turn & 1:                    # right-hand column first
+        arr = arr[:, ::-1]
+    return Decoded(arr)
+
+
+def _codec_qoi(codecs, name, data, head, threads):
+    arr = codecs.qoi_decode(data)
+    # Every QOI file ends with seven zero bytes and a one.
+    whole = data.rfind(b"\0\0\0\0\0\0\0\1", max(0, len(data) - 4096)) >= 0
+    return Decoded(arr, warning=None if whole else INCOMPLETE)
+
+
+def _codec_dds(codecs, name, data, head, threads):
+    arr = codecs.dds_decode(data)
+    while arr.ndim > 3:             # smaller copies, the faces of a cube, layers: the first
+        arr = arr[0]
+    return Decoded(arr)
+
+
+def _codec_pcx(codecs, name, data, head, threads):
+    if not head.get("dcx") and len(data) >= 128:
+        # PCX packs runs of up to 63 equal bytes into two, and no tighter: a
+        # file smaller than that for its size holds no picture at all, and
+        # the decoder would hand back a black one.
+        left, top, right, bottom = struct.unpack_from("<HHHH", data, 4)
+        planes, per_line = data[65], struct.unpack_from("<H", data, 66)[0]
+        if len(data) < 128 + -(-(bottom - top + 1) * planes * per_line // 63) * 2:
+            raise Damaged(f"This PCX file is incomplete: it is far too small to hold the {right - left + 1:,} x "
+                          f"{bottom - top + 1:,} px picture its header describes, so it was cut short while "
+                          "being saved, copied or downloaded. Get a fresh copy of the file.")
+    return Decoded(codecs.pcx_decode(data, index=0))
+
+
+def _codec_jls(codecs, name, data, head, threads):
+    arr = codecs.jpegls_decode(data)
+    if arr.ndim == 3 and arr.shape[2] in (2, 4):
+        arr = arr[:, :, :-1]        # JPEG-LS has no way to say a channel is transparency: it is not taken for it
+    return Decoded(arr, depth=head.get("bitspersample"))
+
+
+def _codec_jpeg(codecs, name, data, head, threads):
+    """A JPEG with 12 bits a sample, which libvips and Pillow turn down. Any
+    other is left to them: they say when a file is damaged, and this decoder
+    fills what is missing with grey and says nothing."""
+    depth, at = None, 2
+    while at + 9 < len(data) and data[at] == 0xFF:     # find the frame header: it gives the bits per sample
+        if 0xC0 <= data[at + 1] <= 0xCF and data[at + 1] not in (0xC4, 0xC8, 0xCC):
+            depth = data[at + 4]
+            break
+        at += 2 + int.from_bytes(data[at + 2:at + 4], "big")
+    if depth is None or depth <= 8:
+        raise Declined()
+    arr = codecs.jpeg_decode(data)
+    if arr.ndim == 3 and arr.shape[2] not in (1, 3):
+        raise ValueError("only grey and RGB JPEGs of this depth are read")
+    # The picture's data ends with an end-of-image mark, which can't occur inside it
+    # (only before it, in an embedded preview): none after the frame header, and
+    # the file was cut short. The decoder itself would not say.
+    return Decoded(arr, depth=depth, warning=None if data.find(b"\xff\xd9", at) >= 0 else INCOMPLETE)
+
+
+_CODEC_READERS = {"jpeg": _codec_jpeg, "jpegxl": _codec_jxl, "jpeg2k": _codec_jp2, "jpegxr": _codec_jxr,
+                  "tga": _codec_tga, "exr": _codec_exr, "rgbe": _codec_rgbe, "qoi": _codec_qoi, "dds": _codec_dds,
+                  "pcx": _codec_pcx, "apng": _codec_first, "jpegls": _codec_jls}
+
+
+def _read_codec(name, path, ext, threads, budget):
+    """Decode with one of imagecodecs' codecs. These take the whole file in
+    memory, so sniff() must have named the format before one is asked."""
+    import imagecodecs
+    if name == "tga":
+        # A TGA has no signature, only a plausible header. Before reading all of
+        # a file on the strength of that: it can't be much bigger than its pixels.
+        with open(path, "rb") as fh:
+            start = fh.read(18)
+            size = os.fstat(fh.fileno()).st_size
+        if len(start) < 18:
+            raise ValueError("the file is too short to be a TGA picture")
+        width, height = struct.unpack_from("<HH", start, 12)
+        if size > 2 * width * height * ((start[16] + 7) // 8) + (1 << 20):
+            raise ValueError("the file is far bigger than a TGA picture of the size its header gives")
+    kind = _NAMES.get(name, name.upper())
+    data = _slurp(path, budget, kind)
+    head = _codec_header(imagecodecs, name, data, budget, kind)
+    got = _CODEC_READERS.get(name, _codec_plain)(imagecodecs, name, data, head, threads)
+    got.kind = got.kind or kind
+    return got
+
+
+def _read_avif(path, ext, threads, budget):
+    """AVIF by libavif and dav1d on every core: several times sooner than
+    libvips' reader, which decodes on one thread."""
+    import imagecodecs
+    data = _slurp(path, budget, "AVIF")
+    head = _codec_header(imagecodecs, "avif", data, budget, "AVIF")
+    # This decoder doesn't apply the turns and mirrorings an AVIF can ask for
+    # (its irot and imir boxes). Pillow reads them, from the header alone, as
+    # an EXIF orientation; when it can't, another reader has to take the file.
+    with _pillow_open(path) as img:
+        turn = img.getexif().get(0x0112, 1)
+        icc = img.info.get("icc_profile")
+    arr = imagecodecs.avif_decode(data, index=0, numthreads=threads)
+    if isinstance(turn, int) and 2 <= turn <= 8:
+        arr = upright(arr, turn)
+    icc = head.get("iccprofile") or icc
+    return Decoded(arr, "AVIF", icc=bytes(icc) if icc else None, depth=head.get("bitspersample"))
+
+
+# The colour modes of a Photoshop file read here: (what to call it, colour channels).
+_PSD_MODES = {1: ("grey", 1), 8: ("duotone", 1), 3: ("RGB", 3), 4: ("CMYK", 4), 9: ("Lab", 3)}
+
+
+def _psd_profile(resources):
+    """The colour profile among a Photoshop file's "image resources" (it is number 1039), or None."""
+    at = 0
+    while at + 12 <= len(resources) and resources[at:at + 4] == b"8BIM":
+        (number,) = struct.unpack_from(">H", resources, at + 4)
+        at += 6 + (resources[at + 6] + 2) // 2 * 2      # the resource's name, padded to an even length
+        if at + 4 > len(resources):
+            break
+        (size,) = struct.unpack_from(">I", resources, at)
+        at += 4
+        if number == 1039:
+            return bytes(resources[at:at + size]) or None
+        at += size + (size & 1)
+    return None
+
+
+def _read_psd(path, ext, threads, budget):
+    """The finished ("merged") picture of a Photoshop file, PSD or PSB, read
+    straight from the file: 8, 16 or 32 bits a channel, in grey, duotone, RGB,
+    CMYK or Lab (shown as its lightness, in grey). Pillow reads only 8 bits;
+    indexed, bitmap and multichannel files are left to it.
+    """
     import imagecodecs
     with open(path, "rb") as fh:
-        data = fh.read()
-    name = next((codec for at, magic, codec in _CODEC_BY_MAGIC if data[at:at + len(magic)] == magic),
-                None)
-    if name is None:
-        name = ("jpegxl" if ext in JXL_EXTS else "jpeg2k" if ext in JP2_EXTS
-                else _CODEC_BY_EXT.get(ext))
-    if name is None:
-        raise ValueError("not a format imagecodecs reads here")
-    decoder = getattr(imagecodecs, name + "_decode")
-    kind = _CODEC_NAMES.get(name, name.upper())
-    head = _codec_header(imagecodecs, name, data, budget, kind)
-    # 10- and 12-bit samples arrive unscaled in 16-bit numbers from these three
-    # (PNG's decoder, for one, stretches low depths to the full range itself).
-    depth = head.get("bitspersample") if name in ("jpegxl", "jpeg2k", "jpegls") else None
-    if name == "jpegxl":             # index=0: the first frame only, never a (frames, h, w) stack
-        arr = decoder(data, index=0, numthreads=threads)
-        return arr, _jxl_profile(imagecodecs, head, arr), kind, depth
-    if name == "jpeg2k":             # this decoder applies an embedded profile itself
-        return decoder(data, numthreads=threads), None, kind, depth
-    if name in ("apng", "pcx"):
-        return decoder(data, index=0), None, kind, depth
-    return decoder(data), None, kind, depth
+        size = os.fstat(fh.fileno()).st_size
+        head = fh.read(26)
+        if len(head) < 26 or head[:4] != b"8BPS":
+            raise ValueError("not a Photoshop file")
+        version, channels, height, width, depth, mode = struct.unpack(">H6xHIIHH", head[4:])
+        if version not in (1, 2) or mode not in _PSD_MODES or depth not in (8, 16, 32) or (mode == 4 and depth == 32):
+            raise ValueError(f"version {version}, colour mode {mode} at {depth} bits is not read here")
+        label, used = _PSD_MODES[mode]
+        wide = 4 if version == 1 else 8             # a PSB counts in 64 bits where a PSD has 32
+
+        def length(count_bytes=4):
+            raw = fh.read(count_bytes)
+            if len(raw) < count_bytes:
+                raise incomplete("Photoshop", size, fh.tell() + count_bytes)
+            number = int.from_bytes(raw, "big")
+            if fh.tell() + number > size:
+                raise incomplete("Photoshop", size, fh.tell() + number)
+            return number
+
+        fh.seek(length(), 1)                        # colour mode data (a palette, duotone curves)
+        resources = fh.read(length())
+        layers = length(wide)
+        after = fh.tell() + layers
+        # A negative layer count says the first channel past the colours is the
+        # merged picture's transparency. Otherwise such channels are saved
+        # selections and spot colours, which are no part of the picture.
+        transparent = False
+        if layers >= wide + 2:
+            fh.seek(wide, 1)
+            transparent = int.from_bytes(fh.read(2), "big", signed=True) < 0
+        fh.seek(after)
+        compression = int.from_bytes(fh.read(2), "big")
+        if compression not in (0, 1) or channels < used:
+            raise ValueError(f"compression {compression} with {channels} channels is not read here")
+        keep = used + (1 if transparent and mode in (1, 3) and channels > used else 0)
+        _check_room(width, height, keep * depth // 8, budget, "Photoshop")
+        dtype = np.dtype({8: "u1", 16: ">u2", 32: ">f4"}[depth])
+        plane = height * width * dtype.itemsize
+        if compression == 0:
+            if fh.tell() + keep * plane > size:
+                raise incomplete("Photoshop", size, fh.tell() + keep * plane)
+            planes = np.fromfile(fh, dtype, keep * height * width).reshape(keep, height, width)
+        else:
+            # Each row is PackBits-packed and the file lists how long each came out.
+            counts = np.frombuffer(fh.read(channels * height * wide // 2), ">u2" if version == 1 else ">u4")
+            if counts.size < channels * height:
+                raise incomplete("Photoshop", size, fh.tell() + channels * height * wide // 2)
+            packed = counts.reshape(channels, height).sum(1, dtype=np.int64)[:keep]
+            if fh.tell() + int(packed.sum()) > size:
+                raise incomplete("Photoshop", size, fh.tell() + int(packed.sum()))
+            blobs = [fh.read(int(count)) for count in packed]
+            planes = np.empty((keep, height, width), dtype)
+
+            def unpack(i):
+                # Rows simply follow one another, so a whole plane unpacks in one go (in C, off the interpreter lock).
+                raw = imagecodecs.packbits_decode(blobs[i], out=plane)
+                if len(raw) != plane:
+                    raise Damaged("Part of this Photoshop file is damaged: its packed rows don't add up to the "
+                                  "picture its header describes. Get a fresh copy of the file.")
+                planes[i] = np.frombuffer(raw, dtype).reshape(height, width)
+                blobs[i] = None
+
+            with ThreadPoolExecutor(max(1, min(threads, keep))) as pool:
+                list(pool.map(unpack, range(keep)))
+    if dtype.itemsize > 1:                          # stored high byte first: turned round in place
+        planes = planes.byteswap(inplace=True).view(dtype.newbyteorder("<"))
+    kind = f"Photoshop ({label})" if mode != 3 else "Photoshop"
+    if mode == 4:   # stored as paper showing, not ink laid down: 255 is no ink
+        return Decoded(_inks_to_rgb8(np.moveaxis(planes, 0, 2), depth, True, threads), kind, bits=depth)
+    if mode == 9:
+        planes = planes[:1]
+    icc = _psd_profile(resources) if mode == 3 else None
+    return Decoded(np.moveaxis(planes, 0, 2), kind, icc=icc)
+
+
+def _read_pfm(path, ext, threads, budget):
+    """A PFM: three words of text (PF for colour or Pf for grey, the size, a
+    scale whose sign gives the byte order), then rows of 32-bit floats, the
+    bottom row first. Shown like the other float formats: 0..1 is black to
+    white, in linear light."""
+    with open(path, "rb") as fh:
+        size = os.fstat(fh.fileno()).st_size
+        start = re.match(rb"(P[Ff])\s+(\d+)\s+(\d+)\s+([-+]?[0-9.]+(?:[eE][-+]?\d+)?)\s", fh.read(512))
+        if not start:
+            raise ValueError("not a PFM file")
+        width, height, channels = int(start[2]), int(start[3]), 3 if start[1] == b"PF" else 1
+        if width < 1 or height < 1:
+            raise ValueError("the picture has no pixels")
+        _check_room(width, height, channels * 4, budget, "PFM")
+        need = start.end() + width * height * channels * 4
+        if need > size:
+            raise incomplete("PFM", size, need)
+        fh.seek(start.end())
+        data = np.fromfile(fh, "<f4" if float(start[4]) < 0 else ">f4", width * height * channels)
+    if data.dtype.byteorder == ">":
+        data = data.byteswap(inplace=True).view("<f4")
+    data = data.reshape(height, width, channels)[::-1]
+    return Decoded(data if channels == 3 else data[:, :, 0], "PFM")
+
+
+def _read_pam(path, ext, threads, budget):
+    """A PAM (Netpbm's P7): a header of named values ending in ENDHDR, then the
+    samples. TUPLTYPE says what the channels are; one that ends in _ALPHA has
+    transparency last."""
+    with open(path, "rb") as fh:
+        size = os.fstat(fh.fileno()).st_size
+        head = fh.read(HEAD_BYTES)
+        end = head.find(b"ENDHDR")
+        start = head.find(b"\n", end) + 1
+        if head[:2] != b"P7" or end < 0 or not start:
+            raise ValueError("not a PAM file")
+        fields = {}
+        for line in head[:end].splitlines()[1:]:
+            words = line.split(None, 1)
+            if len(words) == 2 and not line.startswith(b"#"):
+                fields[words[0].upper()] = fields.get(words[0].upper(), b"") + words[1].strip().upper()
+        try:
+            width, height, count, most = (int(fields[key]) for key in (b"WIDTH", b"HEIGHT", b"DEPTH", b"MAXVAL"))
+        except (KeyError, ValueError):
+            raise ValueError("the PAM header lacks a size") from None
+        if width < 1 or height < 1 or not 1 <= count <= 64 or not 1 <= most <= 65535:
+            raise ValueError("the PAM header makes no sense")
+        dtype = np.dtype(">u2" if most > 255 else "u1")
+        _check_room(width, height, count * dtype.itemsize, budget, "PAM")
+        need = start + width * height * count * dtype.itemsize
+        if need > size:
+            raise incomplete("PAM", size, need)
+        fh.seek(start)
+        data = np.fromfile(fh, dtype, width * height * count).reshape(height, width, count)
+    if dtype.itemsize > 1:
+        data = data.byteswap(inplace=True).view("<u2")
+    what = fields.get(b"TUPLTYPE", b"")
+    colours = 3 if what.startswith(b"RGB") or (not what and count >= 3) else 1
+    alpha = what.endswith(b"_ALPHA") and count > colours
+    if count < colours:
+        raise ValueError("the PAM file has fewer channels than its TUPLTYPE names")
+    data = data[:, :, :colours + alpha]
+    depth = most.bit_length()
+    if most != (1 << depth) - 1:    # an odd top value (1000, say): spread to the type's full range
+        full = 65535 if most > 255 else 255
+        data, depth = (np.minimum(data, most).astype(np.uint32) * full // most).astype(data.dtype), None
+    return Decoded(data, "PAM", depth=depth)
+
+
+def _read_icon(path, ext, threads, budget):
+    """A Windows icon or cursor holds one picture at several sizes and colour
+    depths. The biggest is shown and, at that size, the one with the most
+    colours (left to itself Pillow shows the 16-colour copy of a classic
+    icon). A cursor is an icon with its hotspot where an icon keeps two
+    numbers nobody needs; read as an icon, it keeps its transparency."""
+    from PIL import IcoImagePlugin
+    data = bytearray(_slurp(path, budget, "icon"))
+    (count,) = struct.unpack_from("<H", data, 4)
+    cursor = data[2] == 2
+    data[2] = 1
+    for i in range(min(count, (len(data) - 6) // 16)):
+        # Each entry of the list has two numbers for planes and bits per pixel. A
+        # cursor keeps its hotspot there and many icons leave them zero, but
+        # Pillow goes by them to decide whether the picture has smooth
+        # transparency of its own: put in what the picture itself says.
+        at = 6 + 16 * i
+        (where,) = struct.unpack_from("<I", data, at + 12)
+        start = bytes(data[where:where + 16])
+        depth = 32 if start[:8] == b"\x89PNG\r\n\x1a\n" else struct.unpack_from("<H", start, 14)[0] \
+            if len(start) == 16 else 0
+        struct.pack_into("<HH", data, at + 4, 1, depth)
+    icons = IcoImagePlugin.IcoFile(io.BytesIO(bytes(data)))
+    best = max(range(len(icons.entry)), key=lambda i: (icons.entry[i].square, icons.entry[i].bpp))
+    _check_room(icons.entry[best].width, icons.entry[best].height, 4, budget, "icon")
+    return Decoded(np.asarray(icons.frame(best).convert("RGBA")), "CUR" if cursor else "ICO")
 
 
 # Bytes per pixel Pillow itself holds for a picture of each mode (the rest take 4).
 _PILLOW_BYTES = {"1": 1, "L": 1, "P": 1, "I;16": 2, "I;16L": 2, "I;16B": 2, "I;16N": 2}
 
 
-def _decode_pillow(path, ext, threads, budget):
+def _read_pillow(path, ext, threads, budget):
     with _pillow_open(path) as img:
         icc = img.info.get("icc_profile")
         kind = img.format or ext[1:].upper()
@@ -271,68 +960,308 @@ def _decode_pillow(path, ext, threads, budget):
         if 2 <= img.getexif().get(0x0112, 1) <= 8:   # stored sideways: turn it upright
             from PIL import ImageOps
             img = ImageOps.exif_transpose(img)
-        if img.mode in ("I;16", "I;16L", "I;16B", "I", "F"):
+        if img.mode in ("I;16", "I;16L", "I;16B", "I;16N", "I", "F"):
             arr = np.asarray(img)
             if arr.dtype.kind == "f" or arr.dtype.itemsize > 2:
                 lo, hi = float(np.nanmin(arr)), float(np.nanmax(arr))
-                arr = ((arr - lo) * (65535.0 / max(hi - lo, 1e-12))).astype(np.uint16)
-            return arr, None, kind
+                if arr.dtype.kind != "f" and 0 <= lo and hi <= 65535:
+                    # 16-bit samples that Pillow keeps in 32: as they are. (Stretched from
+                    # darkest to brightest, a dim picture would come out a bright one.)
+                    arr = arr.astype(np.uint16)
+                else:
+                    arr = ((arr - lo) * (65535.0 / max(hi - lo, 1e-12))).astype(np.uint16)
+            return Decoded(arr, kind)
+        if img.mode == "LAB":       # shown as its lightness, in grey
+            return Decoded(np.asarray(img.getchannel(0)), kind)
         if img.mode not in ("RGB", "RGBA", "L", "LA"):
             if img.mode not in ("P", "PA", "1"):
                 icc = None          # e.g. CMYK: the profile no longer describes the pixels
             img = img.convert("RGBA" if "A" in img.mode or "transparency" in img.info else "RGB")
-        return np.asarray(img), icc, kind
+        return Decoded(np.asarray(img), kind, icc=icc)
 
 
-def _decode_wic(path, ext, threads, budget):
+def _read_pcx(path, ext, threads, budget):
+    """PCX has no way to say how long its data should be. Pillow's reader says
+    when a file ends early, so it goes first; imagecodecs' reader fills what is
+    missing with black, and then shows what there is of such a file."""
+    try:
+        return _read_pillow(path, ext, threads, budget)
+    except (MemoryError, TooBig):
+        raise
+    except Exception as exc:
+        cut = "truncated" in str(exc)
+    got = _read_codec("pcx", path, ext, threads, budget)
+    got.via, got.warning = "imagecodecs", INCOMPLETE if cut else None
+    return got
+
+
+def _file_profile(path):
+    """The colour profile inside a file, read from its header by libvips, or None."""
+    try:
+        import pyvips
+        image = pyvips.Image.new_from_file(path)
+        return bytes(image.get("icc-profile-data")) if image.get_typeof("icc-profile-data") else None
+    except Exception:
+        return None
+
+
+def _read_wic(path, ext, threads, budget):
+    """Windows' own codecs: camera RAW and HEIC, when the Store extensions for them are installed."""
     import imagecodecs
+    kind = "camera RAW" if ext in RAW_EXTS else ext[1:].upper() if ext in (".heic", ".heif") else None
+    data = _slurp(path, budget, kind or "picture")
+    head = _codec_header(imagecodecs, "wic", data, budget, kind or "picture")
+    arr = imagecodecs.wic_decode(data)
+    while arr.ndim > 3:
+        arr = arr[0]
+    layout = str(head.get("pixelformat") or "")     # Windows' name for it: "32bpp BGRA", "32bpp CMYK"
+    if arr.ndim == 3 and arr.shape[2] >= 4:
+        if "CMYK" in layout and arr.dtype in (np.uint8, np.uint16):
+            depth = arr.dtype.itemsize * 8
+            return Decoded(_inks_to_rgb8(arr, depth, False, threads), kind or "CMYK", bits=depth)
+        if layout and not layout.endswith("A"):
+            arr = arr[:, :, :3]     # a fourth channel Windows doesn't call alpha is padding
+    family = str(head.get("format") or "").lower()
+    # The codec knows the profile but doesn't pass it on; for HEIC the file's own header gives it.
+    icc = _file_profile(path) if family == "heif" else None
+    return Decoded(arr, kind or {"heif": "HEIC", "wmp": "JPEG XR"}.get(family, family.upper() or "picture"),
+                   icc=icc, premultiplied=layout.endswith(("PBGRA", "PRGBA")))
+
+
+_READ = {"codec": ("imagecodecs", None), "pillow": ("Pillow", _read_pillow), "wic": ("Windows codecs", _read_wic),
+         "avif": ("imagecodecs", _read_avif), "psd": ("this viewer's Photoshop reader", _read_psd),
+         "pfm": ("this viewer's PFM reader", _read_pfm), "pam": ("this viewer's PAM reader", _read_pam),
+         "icon": ("this viewer's icon reader", _read_icon), "pcx": ("Pillow", _read_pcx)}
+# Who reads each kind of file sniff() can name, in the order they are tried.
+# Windows' codecs are asked only for what they alone read (camera RAW, HEIC)
+# and, last, for the two formats that are Windows' own.
+READERS = {
+    "jpegxl": ("codec",), "jpeg2k": ("codec", "pillow"), "jpegxr": ("codec", "wic"), "jpegls": ("codec",),
+    "qoi": ("codec", "pillow"), "bmp": ("codec", "pillow"), "dds": ("codec", "pillow"), "tga": ("codec", "pillow"),
+    "exr": ("codec",), "rgbe": ("codec",), "apng": ("codec", "pillow"), "pcx": ("pcx",),
+    "psd": ("psd", "pillow"), "pfm": ("pfm", "pillow"), "pam": ("pam",), "pnm": ("pillow",),
+    "ico": ("icon", "pillow", "wic"), "cur": ("icon", "pillow", "wic"),
+    "avif": ("avif", "pillow"), "heif": ("wic",), "raw": ("wic",), "raw?": ("wic",),
+    # These have loaders of their own in imaging.py; here is where they come when those fail.
+    "png": ("pillow",), "jpeg": ("pillow", "codec"), "gif": ("pillow",), "webp": ("pillow",), "tiff": ("pillow",),
+    "pillow": ("pillow",),      # something only Pillow recognised
+}
+RAW_MAX = 1 << 30           # no camera's RAW file is anywhere near this
+
+
+def _plain_tiff(path):
+    """Whether a TIFF is one ordinary picture: not a camera RAW, whose first
+    page is only a small preview of the sensor data kept elsewhere in the file."""
+    try:
+        import tifffile
+        with tifffile.TiffFile(path) as tif:
+            page = tif.pages[0]
+            return (len(tif.pages) == 1 and not page.subifds and not int(page.subfiletype or 0) & 1
+                    and "DNGVersion" not in page.tags and page.photometric not in (32803, 34892))
+    except Exception:
+        return False
+
+
+def looks_svg(path, head=None):
+    """Whether the file is an SVG drawing. Its "<svg" tag can come after any
+    amount of preamble (a licence, a DOCTYPE with entities), so when the head
+    is text of that sort and has no tag yet, the first 64 kB are searched."""
+    ext = os.path.splitext(path)[1].lower()
+    if head is None:
+        with open(path, "rb") as fh:
+            head = fh.read(HEAD_BYTES)
+    kind = sniff(head, ext)
+    if kind is None and len(head) == HEAD_BYTES and head.lstrip(b"\xef\xbb\xbf \t\r\n")[:1] == b"<":
+        with open(path, "rb") as fh:
+            return b"<svg" in fh.read(65536)
+    return kind == "svg"
+
+
+def svg_has_size(path):
+    """Whether an SVG drawing says how big it is: a viewBox, or a width and a
+    height in real units, on its <svg> tag. One that doesn't is as big as
+    what is drawn in it, and can't be drawn at another scale."""
     with open(path, "rb") as fh:
-        data = fh.read()
-    kind = ext[1:].upper()
-    _codec_header(imagecodecs, "wic", data, budget, kind)
-    return imagecodecs.wic_decode(data), None, kind
+        text = fh.read(65536)
+    if text[:2] == b"\x1f\x8b":         # an .svgz, or gzip under the plain name
+        try:
+            text = zlib.decompressobj(31).decompress(text, 65536)
+        except zlib.error:
+            return False
+    tag = re.search(rb"<svg\b[^>]*>", text, re.S)
+    if not tag:
+        return False
+
+    def given(name):
+        value = re.search(rb"(?<![\w-])" + name + rb"\s*=\s*[\"']\s*([^\"']*)", tag[0])
+        return value is not None and value[1].strip() != b"" and not value[1].strip().endswith(b"%")
+
+    return given(b"viewBox") or (given(b"width") and given(b"height"))
 
 
-def decode(path, threads=8, budget=None):
+def identify(path):
+    """What kind of picture the file at `path` is: a key of READERS, "fits" or
+    "svg", or None when nothing here recognises it. Only the head of the file
+    is read, however big it is."""
+    ext = os.path.splitext(path)[1].lower()
+    with open(path, "rb") as fh:
+        head = fh.read(HEAD_BYTES)
+        size = os.fstat(fh.fileno()).st_size
+    kind = sniff(head, ext)
+    if kind == "raw" and head[:4] in TIFF_MAGIC and _plain_tiff(path):
+        return "tiff"               # an ordinary TIFF under a camera's extension
+    if kind is None:
+        if looks_svg(path, head):
+            return "svg"
+        try:
+            with _pillow_open(path):
+                return "pillow"
+        except Exception:
+            pass
+        if ext in RAW_EXTS and 0 < size <= RAW_MAX:
+            # A camera format not listed here, which Windows may still know. The
+            # name alone says so: when Windows doesn't, the file is no picture.
+            return "raw?"
+    return kind
+
+
+# Windows' error numbers, as its codecs give them, in words.
+_HRESULTS = {
+    0x88982F50: "Windows has no codec installed for this kind of file",
+    0x88982F07: "Windows has no codec installed for this kind of file",
+    0x88982F60: "Windows' codec says the picture data is damaged or of a kind it doesn't know",
+    0x88982F61: "Windows' codec says the file's header is damaged",
+    0x88982F48: "Windows' codec stopped part-way through the file, which looks damaged or incomplete",
+    0x88982F62: "Windows' codec found no picture in the file",
+    0x88982F70: "Windows' codec says the file's data is damaged",
+    0x88982F72: "Windows' codec could not read all of the file, which looks incomplete",
+    0x88982F80: "Windows' codec doesn't support the way this file stores its pixels",
+    0x88982F81: "Windows' codec doesn't support this kind of file",
+    0x88982F51: "Windows' codec says the picture is too large for it",
+    0x80070057: "Windows' codec rejected the file as not valid",
+    0x8007000E: "Windows' codec ran out of memory",
+    0xC00D5212: "the HEVC video decoder this file needs isn't installed",
+    0xC00D36BE: "Windows' video decoder says the file's data is damaged or incomplete",
+    0xC00D36B4: "Windows' video decoder doesn't support this file's video format",
+}
+
+
+def plain(exc, path=None):
+    """What a library said when it failed, as one line fit to show: without the
+    file's path (which the user knows, and which pushes the reason off the
+    end), with Windows' error numbers put into words."""
+    text = str(exc).strip() or type(exc).__name__
+    for name in {path, path and path.replace("\\", "/"), path and path.replace("/", "\\")} - {None}:
+        text = text.replace(f'"{name}"', "the file").replace(f"'{name}'", "the file").replace(name, "the file")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    text = lines[0] if lines else type(exc).__name__
+    if isinstance(exc, MemoryError) or text == "MemoryError":
+        return "not enough memory"
+
+    def words(match):
+        code = int(match[1], 16)
+        who = "video decoder" if code >> 16 == 0xC00D else "codec"
+        return _HRESULTS.get(code) or f"Windows' {who} could not decode the file (Windows error {match[1]})"
+
+    text = re.sub(r"\w*\s*failed \(HRESULT (0x[0-9A-Fa-f]{8})\)", words, text)
+    text = re.sub(r"HRESULT (0x[0-9A-Fa-f]{8})", words, text)
+    if len(text) > 300:             # a library that quotes the file's contents back
+        text = text[:300].rsplit(" ", 1)[0] + " ..."
+    return text
+
+
+def _store_package(prefix):
+    """Whether a Microsoft Store package whose name starts with `prefix` is
+    installed for this user; None when that can't be found out."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\Local Settings\Software\Microsoft"
+                            r"\Windows\CurrentVersion\AppModel\Repository\Packages") as key:
+            count = winreg.QueryInfoKey(key)[0]
+            return any(winreg.EnumKey(key, i).lower().startswith(prefix.lower()) for i in range(count))
+    except Exception:
+        return None
+
+
+NOT_A_PICTURE = ("This file isn't a picture this viewer can read: its contents don't match any picture "
+                 "format it knows, whatever the file's name says.")
+
+
+def _unreadable(kind, said):
+    """The error for a file no reader could open: why, in plain words, and what to do."""
+    if kind == "raw":
+        if _store_package("Microsoft.RawImageExtension"):
+            reason = ("Windows' Raw Image Extension is installed but can't read this camera RAW file: the camera "
+                      "may be newer than the extension, or the file is damaged. Update the extension in the "
+                      "Microsoft Store, or convert the file to DNG or TIFF with the camera maker's software.")
+        else:
+            reason = ("This is a camera RAW file, which opens through Windows' own codecs. Install Microsoft's "
+                      "free \"Raw Image Extension\" from the Microsoft Store, then open the file again.")
+        # final: any other reader would show the small preview inside the file as if it were the photo
+        return Unreadable(reason, said, final=True)
+    if kind == "heif":
+        need = (("Microsoft.HEIFImageExtension", "HEIF Image Extensions"),
+                ("Microsoft.HEVCVideoExtension", "HEVC Video Extensions"))
+        have = [_store_package(package) for package, _ in need]
+        if all(have):
+            reason = ("Windows' HEIF and HEVC extensions are installed but can't read this HEIC file: it is "
+                      "damaged, or of a kind they don't support. Get a fresh copy of the file, or convert it "
+                      "to JPEG on the phone or computer it came from.")
+        else:
+            missing = [name for (_, name), found in zip(need, have) if not found]
+            reason = ("This is a HEIC photo, which opens through Windows' own codecs. Install "
+                      + " and ".join(f'"{name}"' for name in missing)
+                      + " from the Microsoft Store, then open the file again.")
+        return Unreadable(reason, said)
+    if kind in (None, "raw?"):
+        return Unreadable(NOT_A_PICTURE)
+    name = _NAMES.get(kind)
+    return Unreadable(f"This {name + ' file' if name else 'file'} can't be opened: it is damaged, or of a "
+                      "variety this viewer doesn't read. Try opening it in the program that made it and "
+                      "saving it again, or as a TIFF or PNG.", said)
+
+
+def decode(path, threads=8, budget=None, kind=None):
     """Decode a whole image file to (rgb8 array, info) with whichever library can.
 
     budget: the most memory, in bytes, the decoding may take (None: no limit).
             A picture whose header asks for more raises TooBig before any
             pixel is decoded.
+    kind:   what identify() said the file is, when the caller has asked already
     info: {'bits': bits per sample in the file, 'icc': profile bytes or None,
            'how': what the file is and which decoder read it,
-           'grey': the file has one colour channel}
+           'grey': the file has one colour channel,
+           'warning': None, or what is wrong with the file, when it is shown all the same}
+
+    Raises Unreadable when no reader can open the file: without reading it at
+    all when its first bytes are no picture format's.
     """
     ext = os.path.splitext(path)[1].lower()
-    codecs, pillow, wic = (("imagecodecs", _decode_codecs), ("Pillow", _decode_pillow),
-                           ("Windows codecs", _decode_wic))
-    if ext in RAW_EXTS or ext in (".heic", ".heif"):
-        order = (wic, pillow)
-    elif ext in PILLOW_EXTS:
-        order = (pillow, codecs, wic)
-    else:
-        order = (codecs, pillow, wic)
-    errors = []
-    for how, decoder in order:
+    if kind is None:
+        kind = identify(path)
+    said = []
+    for key in READERS.get(kind, ()):
+        label, reader = _READ[key]
         try:
-            arr, icc, kind, *depth = decoder(path, ext, threads, budget)
-            grey = np.ndim(arr) == 2 or (np.ndim(arr) == 3 and np.shape(arr)[2] <= 2)
-            rgb, bits = to_rgb8(arr, *depth)
-            if rgb.shape[0] < 1 or rgb.shape[1] < 1:
-                raise ValueError("empty image")
-            return rgb, {"bits": bits, "icc": icc, "how": f"{kind} via {how}", "grey": grey}
-        except (MemoryError, TooBig):
+            got = _read_codec(kind, path, ext, threads, budget) if reader is None else reader(path, ext, threads, budget)
+            pixels = got.pixels
+            while pixels.ndim > 3:      # frames or layers a reader let through: the first
+                pixels = pixels[0]
+            if pixels.ndim == 3 and pixels.shape[2] > 4:
+                pixels = pixels[:, :, :3]
+            if pixels.ndim < 2 or 0 in pixels.shape:
+                raise ValueError("the picture has no pixels")
+            grey = pixels.ndim == 2 or pixels.shape[2] <= 2
+            rgb, bits = to_rgb8(pixels, got.depth, got.premultiplied, got.linear, threads)
+            return rgb, {"bits": got.bits or bits, "icc": got.icc, "grey": grey, "warning": got.warning,
+                         "how": f"{got.kind or _NAMES.get(kind, ext[1:].upper())} via {got.via or label}"}
+        except (MemoryError, TooBig, Damaged):
             raise
+        except Declined:
+            pass
         except Exception as exc:
-            errors.append(f"{how}: {str(exc).strip().splitlines()[0][:120] if str(exc).strip() else type(exc).__name__}")
-    hint = ""
-    if ext in RAW_EXTS:
-        hint = ("\n\nCamera RAW files open through Windows' own codecs: install Microsoft's free "
-                "\"Raw Image Extension\" from the Microsoft Store.")
-    elif ext in (".heic", ".heif"):
-        hint = ("\n\nHEIC photos open through Windows' own codecs: install \"HEIF Image Extensions\" "
-                "and \"HEVC Video Extensions\" from the Microsoft Store.")
-    raise ValueError("No decoder could read this file.\n" + "\n".join(errors) + hint)
+            said.append(f"{label}: {plain(exc, path)}")
+    raise _unreadable(kind, said)
 
 
 # ---------------------------------------------------------------------------
@@ -951,7 +1880,7 @@ class SaveFormat:
 
 
 SAVE = {f.key: f for f in (
-    SaveFormat("jpeg", "JPEG", ".jpg", "vips", quality=100, icc=True, max_side=65535,
+    SaveFormat("jpeg", "JPEG", ".jpg", "vips", quality=100, icc=True, max_side=65500,   # libjpeg's own limit
                note="Opens everywhere. What print labs expect."),
     SaveFormat("png", "PNG (lossless)", ".png", "array", icc=True,
                note="Lossless. Written on all CPU cores."),
@@ -974,7 +1903,7 @@ SAVE = {f.key: f for f in (
     SaveFormat("ppm", "PPM (uncompressed)", ".ppm", "array"),
     SaveFormat("fits", "FITS (astronomy)", ".fits", "array",
                note="8-bit RGB cube for astronomy software."),
-    SaveFormat("pdf", "PDF (one page)", ".pdf", "array", quality=95, max_side=65535,
+    SaveFormat("pdf", "PDF (one page)", ".pdf", "array", quality=95, max_side=65500,    # the page is a JPEG
                note="A single page at the size and PPI chosen."),
     SaveFormat("ico", "ICO (Windows icon)", ".ico", "array",
                note="Shrunk onto a square 256 px icon."),

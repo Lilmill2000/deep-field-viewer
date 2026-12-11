@@ -44,6 +44,18 @@ def psd(path):
                  + struct.pack(">H", 0) + np.moveaxis(pic, 2, 0).tobytes())
 
 
+def psb(path):
+    """The same as a "large document" (version 2): its layer section is counted in 64 bits."""
+    with open(path, "wb") as fh:
+        fh.write(b"8BPS" + struct.pack(">H6xHIIHH", 2, 3, H, W, 8, 3) + struct.pack(">IIQ", 0, 0, 0)
+                 + struct.pack(">H", 0) + np.moveaxis(pic, 2, 0).tobytes())
+
+
+def pam(path):
+    with open(path, "wb") as fh:
+        fh.write(b"P7\nWIDTH %d\nHEIGHT %d\nDEPTH 3\nMAXVAL 255\nTUPLTYPE RGB\nENDHDR\n" % (W, H) + pic.tobytes())
+
+
 def sun_raster(path):
     """Sun raster, 24 bits, stored blue-green-red."""
     with open(path, "wb") as fh:
@@ -120,10 +132,10 @@ SAMPLES = {
     ".pfm": (pil(Image.fromarray(grey.astype(np.float32) / 255), format="PPM"), None),
     ".pcd": (photo_cd, (768, 512)),
     ".png": (pil(rgb_image, format="PNG"), None),
-    ".psd": (psd, None),
+    ".psd": (psd, None), ".psb": (psb, None), ".pam": (pam, None),
     ".qoi": (data(imagecodecs.qoi_encode(pic)), None),
     ".ras": (sun_raster, None),
-    ".svg": (data(SVG), None),
+    ".svg": (data(SVG), (W * 42, H * 42)),      # a small drawing is drawn enlarged, to about 4000 px
     ".tga": (pil(rgb_image, format="TGA"), None),
     ".webp": (pil(rgb_image, format="WEBP", lossless=True), None),
     ".xbm": (pil(bw_image, format="XBM"), None),
@@ -138,8 +150,8 @@ assert set(SAMPLES) | NOT_GENERATED == set(formats.READ_EXTS), (
        sorted((set(SAMPLES) | NOT_GENERATED) - set(formats.READ_EXTS))))
 
 exact = {".apng", ".bmp", ".dib", ".btf", ".tf8", ".tif", ".tiff", ".rgb", ".sgi", ".dcx", ".pcx", ".dds", ".im",
-         ".j2c", ".j2k", ".jpc", ".jp2", ".jpf", ".jpx", ".jls", ".jxl", ".pnm", ".ppm", ".png", ".psd", ".qoi",
-         ".ras", ".tga", ".webp"}
+         ".j2c", ".j2k", ".jpc", ".jp2", ".jpf", ".jpx", ".jls", ".jxl", ".pnm", ".ppm", ".png", ".psd", ".psb",
+         ".pam", ".qoi", ".ras", ".tga", ".webp"}
 for ext in sorted(SAMPLES):
     write, size = SAMPLES[ext]
     path = tmp("sample" + ext)
@@ -158,32 +170,26 @@ for ext in sorted(SAMPLES):
 print(f"{len(SAMPLES)} extensions: a generated sample of each opens")
 
 # Camera RAW and HEIC need Microsoft's Store codecs and real camera files, so only this
-# much is checked: the extensions are still routed to a decoder (a TIFF under the name
-# opens, as most RAW formats are TIFFs inside), and a file that isn't one is refused
-# in plain words.
-checked = 0
+# much is checked: an ordinary TIFF under such a name opens as the TIFF it is, and a
+# file that is no picture at all is called that (with no advice to install a codec
+# that would not help).
 for ext in sorted(NOT_GENERATED):
     path = tmp("sample" + ext)
     tiff(path)
-    try:
-        store = opened(path)
-    except Exception as exc:
-        assert ext in (".heic", ".heif") or "codec" in str(exc).lower(), (ext, exc)
-    else:
-        assert (store.width, store.height) == (W, H), (ext, store.width, store.height)
-        checked += 1
-        del store
+    store = opened(path)
+    assert (store.width, store.height) == (W, H) and (store.full == pic).all(), (ext, store.width, store.height)
+    del store
     with open(path, "wb") as fh:
         fh.write(b"not a picture at all " * 40)
     try:
         im.ImageStore.open(path)
     except ValueError as exc:
-        assert "Microsoft Store" in str(exc), (ext, str(exc)[:200])
+        assert "isn't a picture" in str(exc) and "Store" not in str(exc), (ext, str(exc)[:200])
     else:
         raise AssertionError(f"{ext}: junk was opened")
     os.remove(path)
-print(f"{len(NOT_GENERATED)} camera RAW and HEIC extensions: routed to a decoder ({checked} read a TIFF under "
-      "that name), junk refused with the hint about the Store codecs")
+print(f"{len(NOT_GENERATED)} camera RAW and HEIC extensions: a plain TIFF under the name opens, junk is "
+      "called junk")
 
 # Animations show their first frame. Grey ones come from the decoder as a stack
 # (frames, height, width), which must not be taken for rows or colour channels.

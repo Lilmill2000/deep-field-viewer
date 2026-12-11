@@ -248,8 +248,8 @@ tifffile.imwrite(path, rgb, photometric="rgb", compression="zlib", extratags=[(2
 real = im.ImageStore._load_vips
 
 
-def gives_up(self, pool, futures, turn=1):
-    real(self, pool, futures, turn)
+def gives_up(self, pool, futures, turn=1, strict=True):
+    real(self, pool, futures, turn, strict)
     raise pyvips.Error("tiff2vips: read error (made up by the test)")
 
 

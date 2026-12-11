@@ -7,7 +7,8 @@ import tifffile
 from _util import formats, im, np, opened, tmp
 
 H, W = 64, 320
-ramp = np.tile(np.linspace(0, 1, W), (H, 1))          # black to white, left to right
+SRGB = imagecodecs.JPEGXL.TRANSFER_FUNCTION.SRGB
+ramp =np.tile(np.linspace(0, 1, W), (H, 1))          # black to white, left to right
 
 
 def levels(bits):
@@ -54,13 +55,15 @@ for bits in (10, 12):
         fh.write(imagecodecs.jpeg2k_encode(np.dstack([grey] * 3), codecformat="jp2", reversible=True,
                                            bitspersample=bits))
     check(path, bits, "JPEG 2000")
+    # (Said to be sRGB: left to itself imagecodecs marks 16-bit input as linear
+    # light, and a file that says so is shown through the display curve.)
     path = tmp(f"g{bits}.jxl")
     with open(path, "wb") as fh:
-        fh.write(imagecodecs.jpegxl_encode(grey, lossless=True, bitspersample=bits))
+        fh.write(imagecodecs.jpegxl_encode(grey, lossless=True, bitspersample=bits, transfer=SRGB))
     check(path, bits, "JPEG XL")
 path = tmp("g4.jxl")
 with open(path, "wb") as fh:
-    fh.write(imagecodecs.jpegxl_encode(levels(4), lossless=True, bitspersample=4))
+    fh.write(imagecodecs.jpegxl_encode(levels(4), lossless=True, bitspersample=4, transfer=SRGB))
 check(path, 4, "JPEG XL")
 print("JPEG 2000 and JPEG XL at 4, 10 and 12 bits: full range, real depth reported")
 

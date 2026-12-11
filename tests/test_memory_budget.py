@@ -146,8 +146,12 @@ def svg(width, height):
     return path
 
 
-store = opened(svg(300, 200))
-assert (store.width, store.height) == (300, 200) and store.full[100, 150].tolist() == [0x22, 0x44, 0x66]
+store = opened(svg(300, 200))                              # small drawings are drawn enlarged, to look into
+assert (store.width, store.height) == (4200, 2800) and store.full[100, 150].tolist() == [0x22, 0x44, 0x66]
+store = opened(svg(5000, 3000))                            # big ones at their own size
+assert (store.width, store.height) == (5000, 3000)
+store = opened(svg(20_000, 8))                             # and never past the limit
+assert (store.width, store.height) == (20_000, 8)
 store = opened(svg(30_000, 8))                             # a long thin banner is fine
 assert store.width == 30_000
 for width, height in ((100_000, 100_000), (40_000, 8), (8, 2_000_000)):

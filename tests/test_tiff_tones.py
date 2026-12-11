@@ -174,6 +174,8 @@ path = tmp("clear.svg")
 with open(path, "w") as fh:
     fh.write('<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect x="10" y="10" width="20" height="20"/></svg>')
 store = opened(path)
-assert store.full[2, 2].tolist() == list(formats.PAGE) and store.full[20, 20].tolist() == [0, 0, 0]
+times = store.width // 80        # a small drawing is drawn enlarged
+assert times == 50 and store.full[2, 2].tolist() == list(formats.PAGE)
+assert store.full[20 * times, 20 * times].tolist() == [0, 0, 0]
 print("transparent PNG (8- and 16-bit), WebP and SVG: the same white page, loaded or saved straight from the file")
 print("ALL OK")

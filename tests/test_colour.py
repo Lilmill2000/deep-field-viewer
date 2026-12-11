@@ -1,6 +1,7 @@
 """Colour on export: profiles are judged by what they do (not their name), a grey
-profile is applied to grey pictures, JPEG XL keeps its colour space, and the
-streamed road to a file gives the same picture as the one from RAM."""
+profile is applied to grey pictures, a lossless JPEG XL keeps its colour space
+(a lossy one is decoded to sRGB, linear ones are shown through the display
+curve), and the streamed road to a file gives the same picture as the one from RAM."""
 import os
 
 import imagecodecs
@@ -115,19 +116,39 @@ for label, icc in (("grey profile on colour pixels", gamma18), ("cut short", pro
         assert "can't be used" in info["colour"], info["colour"]
 print("unusable profiles: pixels unchanged, note says so")
 
-# -- JPEG XL: the file's own colour space is kept and converted on export ----------------
+# -- JPEG XL: the file's own colour description is honoured -------------------------------
+# A lossy file is decoded to sRGB by libjxl itself, whatever it was made from, so it
+# is shown (and saved) right with no profile. A lossless one keeps its numbers and
+# its profile, which the export converts.
 J = imagecodecs.JPEGXL
+wanted = {}
 for label, kw in (("Display P3", dict(primaries=J.PRIMARIES.P3)),
                   ("linear", dict(transfer=J.TRANSFER_FUNCTION.LINEAR))):
     src = tmp("wide.jxl")
     data = imagecodecs.jpegxl_encode(flat, distance=0.5, **kw)
     with open(src, "wb") as fh:
         fh.write(data)
-    want = imagecodecs.jpegxl_decode(data, primaries=J.PRIMARIES.SRGB, transfer=J.TRANSFER_FUNCTION.SRGB)[5, 5]
+    want = imagecodecs.jpegxl_decode(data, primaries=J.PRIMARIES.SRGB, transfer=J.TRANSFER_FUNCTION.SRGB,
+                                     whitepoint=J.WHITE_POINT.D65)[5, 5]
+    assert not near(want, PIXEL, 3), (label, want)                       # (the test would prove nothing)
+    wanted[label] = want
     store = opened(src)
-    assert store.profile is not None and near(store.full[5, 5], PIXEL, 3), (label, store.profile)
+    assert store.profile is None and near(store.full[5, 5], want, 1), (label, store.profile, store.full[5, 5], want)
     info, pixel, profile = save(store, "png")
-    assert near(pixel, want, 3) and "converted" in info["colour"], (label, pixel, want, info["colour"])
+    assert near(pixel, want, 1) and "no profile in source" in info["colour"], (label, pixel, want, info["colour"])
+src = tmp("wide_lossless.jxl")
+with open(src, "wb") as fh:
+    fh.write(imagecodecs.jpegxl_encode(flat, lossless=True, primaries=J.PRIMARIES.P3))
+store = opened(src)
+assert store.profile is not None and near(store.full[5, 5], PIXEL, 0), store.profile
+info, pixel, profile = save(store, "png")
+assert near(pixel, wanted["Display P3"], 3) and "converted" in info["colour"], (pixel, info["colour"])
+src = tmp("linear16.jxl")                # whole numbers that count light: shown through the display curve
+with open(src, "wb") as fh:
+    fh.write(imagecodecs.jpegxl_encode(np.full((16, 16, 3), 0.2140 * 65535, np.uint16), lossless=True,
+                                       transfer=J.TRANSFER_FUNCTION.LINEAR))
+store = opened(src)
+assert store.profile is None and store.bits == 16 and near(store.full[5, 5], (128, 128, 128), 1), store.full[5, 5]
 src = tmp("plain.jxl")
 with open(src, "wb") as fh:
     fh.write(imagecodecs.jpegxl_encode(flat, lossless=True))

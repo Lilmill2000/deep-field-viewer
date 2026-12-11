@@ -49,8 +49,9 @@ with open(path, "wb") as fh:
              + png_chunk(b"IDAT", b"\0\0\0\x01") + png_chunk(b"IEND", b""))
 before = peak_mb()
 store = load(path)
-assert store.how == "parallel PNG" and isinstance(store.error, ValueError), (store.how, store.error)
-assert "not the size" in str(store.error)
+assert store.how == "parallel PNG" and isinstance(store.error, formats.Damaged), (store.how, store.error)
+assert "damaged" in str(store.error) and "slab" not in str(store.error)     # in the user's words, not the reader's
+assert "not the size" in str(store.error.__cause__)
 assert peak_mb() - before < 150, f"memory rose {peak_mb() - before:.0f} MB"
 del store
 print("PNG slabs that inflate to 400 MB each: stopped at the size the header gives")
@@ -264,7 +265,8 @@ def fuzz():
                 else:
                     tally["loaded"] += 1
                     if k == 0 and "ico" not in name:       # the untouched copy: every seed is 200 px wide
-                        assert store.width == 200, (name, store.width, store.height)
+                        wide = 4000 if name == "a.svg" else 200      # (a small drawing is drawn enlarged)
+                        assert store.width == wide, (name, store.width, store.height)
                 del store
             try:
                 os.remove(path)
