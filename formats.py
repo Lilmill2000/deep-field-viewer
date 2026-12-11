@@ -1740,6 +1740,11 @@ def _fits_tiles(fh, cards, start, size, budget, threads):
             list(pool.map(unpack_some, range(0, rows, chunk)))
     except MemoryError:
         raise
+    except ImportError:
+        # A codec missing from this copy of the app (a trimmed build or install),
+        # not damage in the file: blaming the file would send the user the wrong way.
+        raise OSError(f"This copy of the app can't unpack {method.split("_")[0].title()}-packed FITS files: a part "
+                      "of it is missing. Reinstall Deep Field Viewer.") from None
     except Exception:
         raise Damaged("Part of the packed picture in this FITS file is damaged, so it can't be "
                       "unpacked. Get a fresh copy of the file.") from None

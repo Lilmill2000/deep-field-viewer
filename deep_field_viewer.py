@@ -2300,6 +2300,11 @@ def self_test(image, out_dir):
                 entry.update(bytes=info["bytes"], seconds=round(info["seconds"], 3))
                 if key in ("pdf", "ico"):
                     continue   # write-only, or deliberately shrunk
+                if (info.get("colour") or "").startswith("converted"):
+                    # Saved as sRGB numbers on purpose, so not comparable with the
+                    # file's own numbers; the colour tests check the conversion itself.
+                    entry["compared"] = "no: " + info["colour"]
+                    continue
                 back = opened(info["path"])
                 if (back.width, back.height) != (w, h):
                     raise ValueError(f"{name} came back {back.width} x {back.height}")
