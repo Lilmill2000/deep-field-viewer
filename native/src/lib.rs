@@ -2,6 +2,8 @@
 //!
 //!   half     half-size copies for the zoom pyramid            (half.rs)
 //!   png      parallel PNG writer and slab reader              (png/)
+//!            any PNG decoded on many threads                  (png/read/)
+//!   jpeg     baseline JPEG strips for a parallel encoder      (jpeg/)
 //!   resize   Lanczos resize and bicubic turned crops          (resize.rs, affine.rs)
 //!
 //! Called from Python through ctypes (native.py), which releases Python's
@@ -10,13 +12,15 @@
 //! its arguments, catches panics, and answers with one of the codes below.
 //! The words that go with a failure are kept per thread (dfv_last_error).
 //!
-//! Pixels are always 8-bit RGB, three bytes each, reached through a pointer
-//! to the first row and the distance in bytes from one row to the next, so a
-//! crop of a bigger picture is passed without copying it.
+//! Pixels are 8-bit RGB, three bytes each (the JPEG encoder also takes grey,
+//! one byte each), reached through a pointer to the first row and the
+//! distance in bytes from one row to the next, so a crop of a bigger picture
+//! is passed without copying it.
 
 mod affine;
 mod cpu;
 mod half;
+mod jpeg;
 mod png;
 mod pool;
 mod resize;
@@ -30,6 +34,11 @@ pub const OK: i32 = 0;
 pub const CANCELLED: i32 = 1;
 /// dfv_png_scan: a PNG, but not one to read slab by slab.
 pub const NOT_SLABBED: i32 = 2;
+/// dfv_png_decode: every row was decoded, but the file is damaged (a checksum
+/// does not match, or its end is missing), so some pixels may be wrong.
+pub const WARNED: i32 = 3;
+/// dfv_jpeg_strip: the output buffer is too small; nothing in it is of use.
+pub const NO_ROOM: i32 = 4;
 pub const ERR_IO: i32 = -1;
 pub const ERR_ARGS: i32 = -2;
 /// A bug in this library (a panic that was caught).
@@ -39,7 +48,7 @@ pub const ERR_DATA: i32 = -4;
 
 /// Interface version: the high half changes when a signature or meaning
 /// changes, the low half when something is added. native.py checks both.
-pub const VERSION: u32 = 2 << 16;
+pub const VERSION: u32 = (2 << 16) | 1;
 
 thread_local! {
     static LAST_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
@@ -92,13 +101,18 @@ pub(crate) fn guard(body: impl FnOnce() -> Result<i32, Fail>) -> i32 {
 /// size back as usize. Refused: NULL, sizes of zero or less, rows that
 /// overlap (distance smaller than a row) and sizes too big to address.
 pub(crate) fn check_image(what: &str, ptr: *const u8, stride: isize, w: i64, h: i64) -> Result<(usize, usize), Fail> {
+    check_pixels(what, ptr, stride, w, h, 3)
+}
+
+/// As check_image, for pixels of `bands` bytes each.
+pub(crate) fn check_pixels(what: &str, ptr: *const u8, stride: isize, w: i64, h: i64, bands: i64) -> Result<(usize, usize), Fail> {
     if ptr.is_null() {
         return Err(Fail::args(format!("{what}: the pixel pointer is NULL")));
     }
     if w <= 0 || h <= 0 || w > i32::MAX as i64 || h > i32::MAX as i64 {
         return Err(Fail::args(format!("{what}: a size of {w} x {h} pixels cannot be used")));
     }
-    let row = w * 3;
+    let row = w * bands;
     if (stride as i64) < row {
         return Err(Fail::args(format!("{what}: rows are {stride} bytes apart but {row} bytes long")));
     }

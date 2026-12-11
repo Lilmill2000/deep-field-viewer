@@ -1,0 +1,336 @@
+//! PNG container: the chunks before the image data, and the IDAT payload as
+//! one byte stream.
+use super::super::zl;
+use super::inflate::Error;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+
+pub trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
+
+pub type Input = BufReader<Box<dyn ReadSeek>>;
+
+/// A cursor over memory the caller keeps alive for the whole call.
+pub struct RawCursor {
+    ptr: *const u8,
+    len: usize,
+    pos: usize,
+}
+
+// SAFETY: the cursor only reads `ptr[..len]`, which the caller of the exported
+// function keeps valid and unchanged until that function returns, and every
+// task that could hold the cursor has ended by then (they run inside a scope
+// of the shared pool that the exported function waits for).
+unsafe impl Send for RawCursor {}
+
+impl RawCursor {
+    /// # Safety
+    /// `ptr[..len]` must stay valid and unchanged for as long as the cursor lives.
+    pub unsafe fn new(ptr: *const u8, len: usize) -> RawCursor {
+        RawCursor { ptr, len, pos: 0 }
+    }
+}
+
+impl Read for RawCursor {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = buf.len().min(self.len - self.pos);
+        if n > 0 {
+            // SAFETY: `pos + n <= len` (seek keeps `pos <= len`), and `buf` holds at least `n` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(self.ptr.add(self.pos), buf.as_mut_ptr(), n) };
+        }
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+impl Seek for RawCursor {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let new = match to {
+            SeekFrom::Start(o) => o as i128,
+            SeekFrom::Current(o) => self.pos as i128 + o as i128,
+            SeekFrom::End(o) => self.len as i128 + o as i128,
+        };
+        if new < 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+        }
+        self.pos = (new as u128).min(self.len as u128) as usize;
+        Ok(self.pos as u64)
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct Header {
+    pub width: u32,
+    pub height: u32,
+    pub bit_depth: u8,
+    pub color_type: u8,
+    pub interlace: u8,
+    /// RGB triples.
+    pub palette: Vec<u8>,
+    pub trns: Vec<u8>,
+    pub has_trns: bool,
+    /// Where the compressed profile of an iCCP chunk lies in the file (a zlib
+    /// stream), and how long it is; (0, 0) without one.
+    pub icc: (u64, u64),
+    pub phys: Option<(u32, u32, u8)>,
+    pub gamma: Option<u32>,
+    pub srgb: Option<u8>,
+    pub first_idat_len: u32,
+    /// IHDR, PLTE or tRNS does not match its checksum.
+    pub crc_bad: bool,
+}
+
+impl Header {
+    pub fn channels(&self) -> usize {
+        match self.color_type {
+            0 | 3 => 1,
+            4 => 2,
+            2 => 3,
+            _ => 4,
+        }
+    }
+    /// Bits in one pixel.
+    pub fn pixel_bits(&self) -> usize {
+        self.channels() * self.bit_depth as usize
+    }
+    /// Bytes in a row of `w` pixels, without the filter byte.
+    pub fn row_bytes(&self, w: usize) -> usize {
+        (w * self.pixel_bits()).div_ceil(8)
+    }
+    /// The distance the row filters look back.
+    pub fn bpp(&self) -> usize {
+        self.pixel_bits().div_ceil(8).max(1)
+    }
+    /// Size of the whole inflated image stream.
+    pub fn inflated_size(&self) -> u64 {
+        let (w, h) = (self.width as usize, self.height as usize);
+        if self.interlace == 0 {
+            return h as u64 * (self.row_bytes(w) as u64 + 1);
+        }
+        let mut total = 0u64;
+        for p in 0..7 {
+            let (pw, ph) = pass_size(p, w, h);
+            if pw > 0 && ph > 0 {
+                total += ph as u64 * (self.row_bytes(pw) as u64 + 1);
+            }
+        }
+        total
+    }
+}
+
+pub const A7_XS: [usize; 7] = [0, 4, 0, 2, 0, 1, 0];
+pub const A7_YS: [usize; 7] = [0, 0, 4, 0, 2, 0, 1];
+pub const A7_DX: [usize; 7] = [8, 8, 4, 4, 2, 2, 1];
+pub const A7_DY: [usize; 7] = [8, 8, 8, 4, 4, 2, 2];
+
+pub fn pass_size(p: usize, w: usize, h: usize) -> (usize, usize) {
+    let pw = if w > A7_XS[p] { (w - A7_XS[p]).div_ceil(A7_DX[p]) } else { 0 };
+    let ph = if h > A7_YS[p] { (h - A7_YS[p]).div_ceil(A7_DY[p]) } else { 0 };
+    (pw, ph)
+}
+
+/// Read the 4-byte checksum that ends a chunk and compare it.
+fn crc_ok(r: &mut Input, tag: &[u8; 4], data: &[u8]) -> Result<bool, Error> {
+    let mut c = [0u8; 4];
+    read_exact(r, &mut c)?;
+    Ok(zl::crc32(zl::crc32(0, tag), data) == u32::from_be_bytes(c))
+}
+
+fn read_exact(r: &mut Input, buf: &mut [u8]) -> Result<(), Error> {
+    r.read_exact(buf).map_err(|e| if e.kind() == std::io::ErrorKind::UnexpectedEof { Error::Truncated } else { Error::Io })
+}
+
+const SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+
+/// Read everything up to the first IDAT chunk, leaving the reader at the
+/// first byte of its payload.
+pub fn read_header(r: &mut Input) -> Result<Header, Error> {
+    let mut sig = [0u8; 8];
+    r.read_exact(&mut sig).map_err(|e| if e.kind() == std::io::ErrorKind::UnexpectedEof { Error::NotPng } else { Error::Io })?;
+    if sig != SIG {
+        return Err(Error::NotPng);
+    }
+    let mut h = Header::default();
+    let mut first = true;
+    // Where the chunk being read starts in the file.
+    let mut at = 8u64;
+    loop {
+        let mut ch = [0u8; 8];
+        read_exact(r, &mut ch)?;
+        let len = u32::from_be_bytes([ch[0], ch[1], ch[2], ch[3]]);
+        let tag = [ch[4], ch[5], ch[6], ch[7]];
+        if len > 0x7fff_ffff {
+            return Err(Error::BadHeader);
+        }
+        let data_at = at + 8;
+        at = data_at + len as u64 + 4;
+        if first {
+            if &tag != b"IHDR" || len != 13 {
+                return Err(Error::BadHeader);
+            }
+            let mut d = [0u8; 13];
+            read_exact(r, &mut d)?;
+            h.crc_bad |= !crc_ok(r, &tag, &d)?;
+            h.width = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
+            h.height = u32::from_be_bytes([d[4], d[5], d[6], d[7]]);
+            h.bit_depth = d[8];
+            h.color_type = d[9];
+            h.interlace = d[12];
+            if h.width == 0 || h.height == 0 || h.width > 0x7fff_ffff || h.height > 0x7fff_ffff {
+                return Err(Error::BadHeader);
+            }
+            let ok = match h.color_type {
+                0 => matches!(h.bit_depth, 1 | 2 | 4 | 8 | 16),
+                3 => matches!(h.bit_depth, 1 | 2 | 4 | 8),
+                2 | 4 | 6 => matches!(h.bit_depth, 8 | 16),
+                _ => false,
+            };
+            if !ok || d[10] != 0 || d[11] != 0 || h.interlace > 1 {
+                return Err(Error::BadHeader);
+            }
+            first = false;
+            continue;
+        }
+        let len = len as usize;
+        match &tag {
+            b"IDAT" => {
+                h.first_idat_len = len as u32;
+                return Ok(h);
+            }
+            b"IEND" => return Err(Error::Truncated),
+            b"PLTE" if len <= 768 && len % 3 == 0 => {
+                h.palette = vec![0u8; len];
+                read_exact(r, &mut h.palette)?;
+                h.crc_bad |= !crc_ok(r, &tag, &h.palette)?;
+            }
+            b"tRNS" if len <= 256 => {
+                h.trns = vec![0u8; len];
+                read_exact(r, &mut h.trns)?;
+                h.has_trns = true;
+                h.crc_bad |= !crc_ok(r, &tag, &h.trns)?;
+            }
+            b"iCCP" => {
+                // A name of up to 79 bytes, a zero, the compression method
+                // (0), then the profile as a zlib stream. Only its place is
+                // noted: the caller unpacks it, with a limit on its size.
+                let mut d = [0u8; 82];
+                let n = len.min(d.len());
+                read_exact(r, &mut d[..n])?;
+                if let Some(z) = d[..n].iter().position(|&b| b == 0) {
+                    if z + 2 <= n && d[z + 1] == 0 && h.icc.1 == 0 {
+                        h.icc = (data_at + z as u64 + 2, (len - z - 2) as u64);
+                    }
+                }
+                skip(r, (len - n) as u64 + 4)?;
+            }
+            b"pHYs" if len == 9 => {
+                let mut d = [0u8; 9];
+                read_exact(r, &mut d)?;
+                h.phys = Some((
+                    u32::from_be_bytes([d[0], d[1], d[2], d[3]]),
+                    u32::from_be_bytes([d[4], d[5], d[6], d[7]]),
+                    d[8],
+                ));
+                skip(r, 4)?;
+            }
+            b"gAMA" if len == 4 => {
+                let mut d = [0u8; 4];
+                read_exact(r, &mut d)?;
+                h.gamma = Some(u32::from_be_bytes(d));
+                skip(r, 4)?;
+            }
+            b"sRGB" if len == 1 => {
+                let mut d = [0u8; 1];
+                read_exact(r, &mut d)?;
+                h.srgb = Some(d[0]);
+                skip(r, 4)?;
+            }
+            _ => skip(r, len as u64 + 4)?,
+        }
+    }
+}
+
+fn skip(r: &mut Input, n: u64) -> Result<(), Error> {
+    r.seek_relative(n as i64).map_err(|_| Error::Io)
+}
+
+/// The IDAT chunks' payload as one stream.
+pub struct IdatReader {
+    r: Input,
+    remaining: u64,
+    ended: bool,
+    /// Checksum of the chunk being read so far, if checksums are wanted.
+    /// (crc32fast, not zlib-rs: on a file whose pixel data barely compresses
+    /// the thread that reads is what the decode waits for, and this sums
+    /// twice as fast.)
+    crc: Option<crc32fast::Hasher>,
+    /// Some IDAT chunk did not match its checksum, or the file stops before
+    /// the end of one.
+    pub crc_bad: bool,
+}
+
+fn idat_crc() -> crc32fast::Hasher {
+    let mut sum = crc32fast::Hasher::new();
+    sum.update(b"IDAT");
+    sum
+}
+
+impl IdatReader {
+    pub fn new(r: Input, first_len: u32, check: bool) -> IdatReader {
+        IdatReader { r, remaining: first_len as u64, ended: false, crc: check.then(idat_crc), crc_bad: false }
+    }
+
+    fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        loop {
+            match self.r.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(Error::Io),
+            }
+        }
+    }
+
+    /// Fill `buf` as far as the stream goes; a short count means the end
+    /// (the last IDAT, or the end of a cut-off file).
+    pub fn fill(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        let mut filled = 0;
+        while filled < buf.len() && !self.ended {
+            if self.remaining == 0 {
+                // CRC of the chunk just finished, then the next chunk's header.
+                let mut ch = [0u8; 12];
+                let mut got = 0;
+                while got < 12 {
+                    let n = self.read_some(&mut ch[got..])?;
+                    if n == 0 {
+                        break;
+                    }
+                    got += n;
+                }
+                if let Some(sum) = self.crc.as_mut() {
+                    // a file that stops before the checksum counts as a mismatch
+                    let sum = std::mem::replace(sum, idat_crc()).finalize();
+                    self.crc_bad |= got < 4 || sum != u32::from_be_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                }
+                if got < 12 || &ch[8..12] != b"IDAT" {
+                    self.ended = true;
+                    break;
+                }
+                self.remaining = u32::from_be_bytes([ch[4], ch[5], ch[6], ch[7]]) as u64;
+                continue;
+            }
+            let want = ((buf.len() - filled) as u64).min(self.remaining) as usize;
+            let n = self.read_some(&mut buf[filled..filled + want])?;
+            if n == 0 {
+                // the file stops in the middle of a chunk
+                self.ended = true;
+                self.crc_bad |= self.crc.is_some();
+                break;
+            }
+            if let Some(sum) = self.crc.as_mut() {
+                sum.update(&buf[filled..filled + n]);
+            }
+            filled += n;
+            self.remaining -= n as u64;
+        }
+        Ok(filled)
+    }
+}

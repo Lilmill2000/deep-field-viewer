@@ -5,8 +5,15 @@
     png_write(path, arr, ...)       PNG written on every core
     png_read_slabs(path)            where such a PNG's slabs are, or None for any other file
     png_read_slab(buffer, info, index, out)   decode one slab (from any thread)
+    png_probe(path)                 any PNG's header: size, pixel format, profile, resolution
+    png_decode(path, out, ...)      any PNG decoded to RGB on many cores
+    jpeg_count / jpeg_optimal_table / jpeg_strip   the pieces jpeg_parallel.py builds a JPEG from
     resize(src, out_w, out_h, ...)  Lanczos resize, optionally in linear light
     turned_crop(full, box, angle, out_w, out_h, ...)   straightened copy of a turned box
+
+`extras` says whether the DLL has the functions added after its first release (png_probe,
+png_decode and the jpeg_ functions): False with an older DLL, where they raise RuntimeError
+and everything else works as before.
 
 Pixels are (height, width, 3) uint8 numpy arrays. Views into a bigger array
 (a crop) go in without being copied: the DLL reads them through a pointer and
@@ -38,9 +45,11 @@ SSE2, SSE41, AVX2 = 1, 2, 3   # cpu_level() / set_cpu_limit()
 
 available = False
 why_unavailable = None        # for diagnostics when available is False
+extras = False                # the DLL also has png_probe, png_decode and the jpeg_ functions
 _lib = None
 
 _PROGRESS = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_double)
+_BAND = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32)
 
 
 class _PngInfo(ctypes.Structure):
@@ -51,7 +60,15 @@ class _PngInfo(ctypes.Structure):
                 ("icc_offset", ctypes.c_uint64), ("icc_len", ctypes.c_uint64)]
 
 
+class _PngProbe(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint32) for name in (
+                    "width", "height", "bit_depth", "color_type", "interlace", "has_trns",
+                    "has_phys", "phys_x", "phys_y", "phys_unit", "srgb", "gamma")
+                ] + [("icc_offset", ctypes.c_uint64), ("icc_len", ctypes.c_uint64)]
+
+
 def _load():
+    global extras
     lib = ctypes.CDLL(os.path.join(os.path.dirname(os.path.abspath(__file__)), "dfv_core.dll"))
     lib.dfv_version.restype = ctypes.c_uint32    # AttributeError: a DLL from before version 2
     lib.dfv_version.argtypes = []
@@ -78,6 +95,18 @@ def _load():
     declare("dfv_resize_rgb8", p, ss, i32, i32, f64, f64, f64, f64, p, ss, i32, i32,
             i32, u32, i32, i32, i32, p, _PROGRESS, p)
     declare("dfv_affine_rgb8", p, ss, i32, i32, p, ss, i32, i32, ctypes.POINTER(f64), u32, i32, p, _PROGRESS, p)
+    if version & 0xFFFF >= 1:     # added in 2.1; a 2.0 DLL still does all of the above
+        decode_tail = (p, ss, i32, i32, u32, i32, i32, p, _BAND, p, ctypes.POINTER(u32))
+        declare("dfv_png_probe", ctypes.c_char_p, ctypes.POINTER(_PngProbe))
+        declare("dfv_png_probe_mem", p, size, ctypes.POINTER(_PngProbe))
+        declare("dfv_png_decode", ctypes.c_char_p, *decode_tail)
+        declare("dfv_png_decode_mem", p, size, *decode_tail)
+        declare("dfv_png_tune", i32, size, restype=None)
+        declare("dfv_png_decode_units", restype=u64)
+        declare("dfv_jpeg_strip", p, ss, i32, i32, i32, i32, i32, p, p, i32, i32, p, size, ctypes.POINTER(size))
+        declare("dfv_jpeg_count", p, ss, i32, i32, i32, i32, i32, p, i32, p)
+        declare("dfv_jpeg_optimal_table", p, i32, p, ctypes.POINTER(i32))
+        extras = True
     return lib
 
 
@@ -96,6 +125,13 @@ def _need():
     if _lib is None:
         raise RuntimeError(f"dfv_core.dll can't be used ({why_unavailable}); check native.available first")
     return _lib
+
+
+def _need_extras():
+    lib = _need()
+    if not extras:
+        raise RuntimeError("this dfv_core.dll is too old for this function; check native.extras first")
+    return lib
 
 
 def _last_error():
@@ -314,6 +350,276 @@ def png_read_slab(buffer, info, index, out):
 def png_release_scratch():
     """Free the calling thread's decode buffer (one slab's worth; kept until the thread ends otherwise)."""
     _need().dfv_png_release_scratch()
+
+
+# -- any PNG ------------------------------------------------------------------
+
+class PngError(ValueError):
+    """A PNG that png_decode could not read (to its end). str() is a sentence for the user;
+    `rows` says how many rows from the top of `out` were decoded before it went wrong, so
+    the top of a damaged or cut-off picture can still be shown."""
+
+    def __init__(self, message, rows=0):
+        super().__init__(message)
+        self.rows = rows
+
+
+def _png_source(source):
+    """(file name for the DLL, None) or (None, the file's bytes as a numpy view)."""
+    if isinstance(source, (bytes, bytearray, memoryview, mmap.mmap, np.ndarray)):
+        return None, np.frombuffer(source, np.uint8)
+    return os.fspath(source).encode("utf-8"), None
+
+
+def png_probe(path):
+    """Look at any PNG's header. Returns None when the file is not a PNG, its header is
+    damaged or cut short, or it can't be read; otherwise a dict:
+
+      width, height   in pixels
+      bit_depth       1, 2, 4, 8 or 16
+      color_type      0 grey, 2 RGB, 3 palette, 4 grey + alpha, 6 RGBA
+      interlace       True for an Adam7 file
+      alpha           True if it has an alpha channel or a tRNS chunk (png_decode lays
+                      what is transparent over its `page` colour)
+      ppi             resolution from the pHYs chunk, or None (also for nonsense values)
+      phys            the pHYs chunk as it is: (x, y, unit), unit 1 = per metre; or None
+      srgb            the sRGB chunk's rendering intent (0-3), or None when there is none
+      gamma           the gAMA chunk's value (0.45455 for an ordinary file), or None
+      icc             the embedded colour profile (bytes), or None; a profile that is
+                      damaged or claims to be bigger than any profile is, is None
+
+    `path` may also be the file's bytes (bytes, a memoryview, an mmap). Only the chunks
+    before the pixel data are read, so this is quick for a file of any size.
+    """
+    lib = _need_extras()
+    found = _PngProbe()
+    try:
+        name, data = _png_source(path)
+    except TypeError:
+        return None
+    if data is not None:
+        try:
+            if data.size == 0 or lib.dfv_png_probe_mem(data.ctypes.data, data.size, ctypes.byref(found)) != 0:
+                return None
+        finally:
+            del data          # nothing here may keep the caller's memory map open
+    elif lib.dfv_png_probe(name, ctypes.byref(found)) != 0:
+        return None
+    icc = None
+    if 0 < found.icc_len <= PNG_ICC_MAX:
+        try:
+            if name is None:
+                packed = bytes(memoryview(path).cast("B")[found.icc_offset:found.icc_offset + found.icc_len])
+            else:
+                with open(path, "rb") as fh:
+                    fh.seek(found.icc_offset)
+                    packed = fh.read(found.icc_len)
+            # A profile that claims to unpack to more than any profile is, is not unpacked.
+            inflate = zlib.decompressobj()
+            icc = inflate.decompress(packed, PNG_ICC_MAX)
+            if not inflate.eof or not icc:
+                icc = None
+        except (OSError, zlib.error, ValueError, TypeError):
+            icc = None
+    ppi = found.phys_x * 0.0254 if found.has_phys and found.phys_unit == 1 else None
+    if ppi is not None and not 1 <= ppi <= 100_000:   # nonsense in the file is not passed on
+        ppi = None
+    return {"width": found.width, "height": found.height, "bit_depth": found.bit_depth,
+            "color_type": found.color_type, "interlace": bool(found.interlace),
+            "alpha": found.color_type in (4, 6) or bool(found.has_trns), "ppi": ppi,
+            "phys": (found.phys_x, found.phys_y, found.phys_unit) if found.has_phys else None,
+            "srgb": found.srgb - 1 if found.srgb else None,
+            "gamma": found.gamma / 100000.0 if found.gamma else None, "icc": icc}
+
+
+def png_decode(path, out, page=(255, 255, 255), threads=0, band_rows=128, on_band=None, cancel=None):
+    """Decode any PNG into out, a writable (height, width, 3) uint8 array of the file's size
+    (png_probe gives it; a view with rows any distance apart is fine).
+
+    Every colour type and bit depth, tRNS and Adam7 files. Grey becomes R = G = B, 16-bit
+    samples keep their high byte, and what is transparent is laid over `page` (R, G, B), so
+    a picture with alpha looks as it would on paper of that colour. Colour management is
+    the caller's business (png_probe has the profile).
+
+    path       the file's name, or its bytes (bytes, a memoryview, an mmap)
+    threads    cores that unpack the file's one zlib stream in pieces; 0 = up to 16, 1 = do
+               everything on the calling thread. Small pictures are done on one in any case.
+    band_rows  how many rows on_band gets at a time (0: all of them, at the end)
+    on_band    called as on_band(y0, y1) on the calling thread whenever rows y0..y1 of `out`
+               are final: top to bottom, each row once. An interlaced file's rows only become
+               final in its last pass.
+    cancel     a threading.Event, looked at every band and at least every 20 ms
+
+    Returns {'rows': height, 'warning': None}; 'warning' is a sentence for the user when
+    every row was decoded but the file is damaged (a checksum does not match, or its end is
+    missing), so some pixels may be wrong.
+
+    A file that can't be decoded to its end (not a PNG, damaged, cut short, unreadable)
+    raises PngError, a ValueError whose message is for the user and whose `rows` says how
+    many rows at the top of `out` are good. A file whose size is not out's, or other
+    arguments that cannot be right, raise a plain ValueError before anything is written.
+    Cancelling raises formats.Cancelled (with a `rows` attribute too).
+    """
+    lib = _need_extras()
+    if not isinstance(out, np.ndarray) or out.ndim != 3:
+        raise ValueError("out must be a writable (height, width, 3) uint8 array of packed RGB rows")
+    _writable(out, (out.shape[0], out.shape[1], 3))
+    height, width = out.shape[:2]
+    if height < 1 or width < 1:
+        raise ValueError("out must hold at least one pixel")
+    r, g, b = (int(v) for v in page)
+    if not all(0 <= v <= 255 for v in (r, g, b)):
+        raise ValueError(f"page must be three values from 0 to 255, not {page!r}")
+    name, data = _png_source(path)
+    failure = []
+
+    def band(_user, y0, y1):
+        try:
+            if on_band is not None and y1 > y0:     # an empty band only asks "go on?"
+                on_band(y0, y1)
+            return 1 if cancel is not None and cancel.is_set() else 0
+        except BaseException as exc:      # nothing may be raised through native code
+            failure.append(exc)
+            return 1
+
+    if cancel is not None and cancel.is_set():
+        raise _cancelled()
+    callback = _BAND() if on_band is None and cancel is None else _BAND(band)
+    rows = ctypes.c_uint32(0)
+    tail = (out.ctypes.data, out.strides[0], width, height, (r << 16) | (g << 8) | b, max(0, int(threads)),
+            max(0, int(band_rows)), None, callback, None, ctypes.byref(rows))
+    try:
+        if data is None:
+            code = lib.dfv_png_decode(name, *tail)
+        else:
+            code = lib.dfv_png_decode_mem(data.ctypes.data, data.size, *tail)
+    finally:
+        del data              # a traceback must not keep the caller's memory map open
+    if failure:
+        raise failure[0]
+    if code == 0:
+        return {"rows": rows.value, "warning": None}
+    if code == 3:
+        return {"rows": rows.value, "warning": _last_error()}
+    if code == 1:
+        stopped = _cancelled()
+        stopped.rows = rows.value
+        raise stopped
+    if code == -2:
+        raise ValueError(_last_error())
+    raise PngError(_last_error(), rows.value)
+
+
+def _png_tune(key, value):
+    """For tests: the decoder's sizing knobs (see dfv_png_tune in native/src/png/read/mod.rs);
+    value 0 puts a knob back to automatic. They apply to every decode in the process."""
+    _need_extras().dfv_png_tune(int(key), int(value))
+
+
+def _png_decode_units():
+    """For tests: how many pieces of the zlib stream the pool's workers unpacked ahead in
+    this thread's last png_decode (0 when it ran on one thread)."""
+    return _need_extras().dfv_png_decode_units()
+
+
+# ---------------------------------------------------------------------------
+# JPEG strips (jpeg_parallel.py turns them into files)
+# ---------------------------------------------------------------------------
+
+def _jpeg_pixels(strip):
+    """(pointer, row distance, width, rows, bands) of a strip: (rows, width, 3) RGB or
+    (rows, width) grey, uint8, pixels side by side, rows any distance apart."""
+    if not isinstance(strip, np.ndarray) or strip.dtype != np.uint8 or strip.ndim not in (2, 3):
+        raise ValueError("a JPEG strip is a (rows, width, 3) or (rows, width) uint8 array")
+    bands = 1 if strip.ndim == 2 else strip.shape[2]
+    if (bands not in (1, 3) or strip.strides[1:] != ((3, 1) if strip.ndim == 3 else (1,))
+            or strip.strides[0] < strip.shape[1] * bands or strip.shape[0] < 1 or strip.shape[1] < 1):
+        raise ValueError("a JPEG strip's pixels must lie side by side (copy the strip first)")
+    return strip.ctypes.data, strip.strides[0], strip.shape[1], strip.shape[0], bands
+
+
+def _jpeg_table(a, shape, what):
+    if not isinstance(a, np.ndarray) or a.dtype != np.uint8 or a.shape != shape or not a.flags.c_contiguous:
+        raise ValueError(f"{what} must be a contiguous {shape} uint8 array")
+    return a.ctypes.data
+
+
+def jpeg_count(strip, hs, vs, quant, freq, restart_rows=1):
+    """Count the Huffman symbols jpeg_strip would write for a strip.
+
+    strip         (rows, width, 3) RGB or (rows, width) grey, uint8; a view into a bigger
+                  picture is read in place. `rows` is a multiple of the MCU height (8 * vs)
+                  except for a picture's last strip.
+    hs, vs        luma sampling: 1,1 (4:4:4) 2,1 (4:2:2) 2,2 (4:2:0); grey takes 1,1
+    quant         (2, 64) uint8: the luma and chroma quantisation tables in zigzag order,
+                  as a DQT segment stores them
+    freq          (4, 256) uint64 counters that are added to: DC luma, AC luma, DC chroma,
+                  AC chroma, by symbol
+    restart_rows  as for jpeg_strip (the counts depend on it)
+    """
+    lib = _need_extras()
+    if not isinstance(freq, np.ndarray) or freq.dtype != np.uint64 or freq.shape != (4, 256) \
+            or not freq.flags.c_contiguous or not freq.flags.writeable:
+        raise ValueError("freq must be a writable contiguous (4, 256) uint64 array")
+    data, stride, width, rows, bands = _jpeg_pixels(strip)
+    code = lib.dfv_jpeg_count(data, stride, width, rows, bands, int(hs), int(vs),
+                              _jpeg_table(quant, (2, 64), "quant"), int(restart_rows), freq.ctypes.data)
+    if code != 0:
+        raise ValueError(_last_error())
+
+
+def jpeg_optimal_table(freq, ensure=0):
+    """The Huffman table libjpeg would build from 256 symbol counts (no code longer than
+    16 bits, none all ones).
+
+    ensure   0: only symbols that were counted get a code; 1: every DC symbol gets one;
+             2: every AC symbol gets one (for counts taken from a sample of the picture,
+             so that nothing in the rest of it is without a code).
+    Returns (table, used): 272 uint8 (16 counts, then the symbols, zero padded: a DHT
+    segment's payload after its first byte is table[:16 + used]) and the number of symbols.
+    """
+    lib = _need_extras()
+    counts = np.ascontiguousarray(freq, np.uint64)
+    if counts.shape != (256,):
+        raise ValueError("a Huffman table is built from 256 counts")
+    table = np.zeros(272, np.uint8)
+    used = ctypes.c_int32(0)
+    if lib.dfv_jpeg_optimal_table(counts.ctypes.data, int(ensure), table.ctypes.data, ctypes.byref(used)) != 0:
+        raise ValueError(_last_error())
+    return table, used.value
+
+
+def jpeg_strip(strip, hs, vs, quant, tables, out, restart_rows=1, first_marker=0):
+    """Compress a strip of pixels to JPEG entropy-coded bytes: no header, ending on a whole
+    byte, exactly what libjpeg-turbo writes for the same pixels and tables. Strips written
+    one after another with a restart marker between them are one JPEG scan.
+
+    strip, hs, vs, quant   as for jpeg_count
+    tables        (4, 272) uint8: the Huffman tables for DC luma, AC luma, DC chroma, AC
+                  chroma, each as jpeg_optimal_table returns it (or the standard ones)
+    out           a writable uint8 array for the bytes; strip.size + 64 KiB is nearly always
+                  enough, padded width * padded rows * bands * 7 + 4096 always
+    restart_rows  put a restart marker after every so many MCU rows inside the strip (0: none)
+    first_marker  the number of the first of those markers (they count on from it, modulo 8)
+
+    Returns the number of bytes written, or -1 if `out` is too small (nothing in it is of use).
+    Safe to call from many threads at once, each with its own `out`.
+    """
+    lib = _need_extras()
+    if not isinstance(out, np.ndarray) or out.dtype != np.uint8 or out.ndim != 1 \
+            or not out.flags.c_contiguous or not out.flags.writeable:
+        raise ValueError("out must be a writable contiguous 1-D uint8 array")
+    data, stride, width, rows, bands = _jpeg_pixels(strip)
+    written = ctypes.c_size_t(0)
+    code = lib.dfv_jpeg_strip(data, stride, width, rows, bands, int(hs), int(vs),
+                              _jpeg_table(quant, (2, 64), "quant"), _jpeg_table(tables, (4, 272), "tables"),
+                              int(restart_rows), int(first_marker), out.ctypes.data, out.size,
+                              ctypes.byref(written))
+    if code == 4:
+        return -1
+    if code != 0:
+        raise ValueError(_last_error())
+    return written.value
 
 
 # ---------------------------------------------------------------------------

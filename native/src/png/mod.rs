@@ -10,6 +10,7 @@ pub mod decode;
 pub mod encode;
 pub mod filter;
 pub mod huff;
+pub mod read;
 pub mod scan;
 pub mod zl;
 

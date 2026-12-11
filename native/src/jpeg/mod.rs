@@ -1,0 +1,421 @@
+//! A baseline JPEG strip encoder.
+//!
+//! One call compresses a strip of whole MCU rows into entropy-coded bytes (no
+//! header, byte aligned, restart markers between MCU rows if asked) with
+//! whatever Huffman tables the caller hands in; another only counts how often
+//! each Huffman symbol occurs. That is what makes OPTIMISED tables possible
+//! when a picture is compressed in strips on many cores: count first (all
+//! strips, or a sample of them), build one set of tables for the whole
+//! picture, then encode every strip with it. A strip encoded alone starts
+//! with zeroed DC predictors and ends on a byte boundary, which is exactly
+//! what a restart interval is, so the strips join into one ordinary JPEG.
+//! jpeg_parallel.py does the threading, the header and the joining; a call
+//! here works on the thread that makes it and is short (a strip is a couple
+//! of megabytes of pixels), so there is no progress or cancel inside it.
+//!
+//! The arithmetic is libjpeg's, step for step (colour conversion, chroma
+//! downsampling, the accurate integer DCT, quantisation, edge padding and
+//! dummy blocks), so with the same tables the bytes are the same as
+//! libjpeg-turbo's. The AVX2 path gives the same bytes as the plain one.
+
+mod dct;
+mod entropy;
+
+#[cfg(test)]
+mod tests;
+
+use crate::cpu::{self, Level};
+use crate::{check_pixels, guard, Fail, NO_ROOM, OK};
+use dct::Quant;
+use entropy::{code_block, Codes, Counter, Sink, Writer};
+use std::slice;
+
+/// libjpeg stops at 65,500 px a side, and so does everything built on it.
+const MAX_SIDE: i64 = 65500;
+
+struct Strip {
+    pixels: *const u8,
+    stride: isize,
+    width: usize,
+    rows: usize,
+    bands: usize,
+    hs: usize,
+    vs: usize,
+    restart_rows: usize,
+    first_marker: u32,
+}
+
+#[inline(always)]
+fn pad_right(row: &mut [u8], width: usize) {
+    let last = row[width - 1];
+    for v in &mut row[width..] {
+        *v = last;
+    }
+}
+
+/// # Safety
+/// As `dct::block`; with FAST the CPU must have AVX2.
+#[inline(always)]
+unsafe fn transform<const FAST: bool>(p: *const u8, stride: usize, q: &Quant, out: &mut [i16; 64]) {
+    #[cfg(target_arch = "x86_64")]
+    if FAST {
+        return dct::fast::block(p, stride, q, out);
+    }
+    dct::block(p, stride, q, out)
+}
+
+/// False if the sink ran out of room (what it holds is then of no use).
+///
+/// # Safety
+/// `s` must describe readable pixels (`rows` rows of `width * bands` bytes,
+/// `stride` apart) and one of the shapes dfv_jpeg_strip lists; with FAST the
+/// CPU must have AVX2.
+#[inline(always)]
+unsafe fn encode_strip<S: Sink, const FAST: bool>(s: &Strip, quant: &[Quant; 2], sink: &mut S) -> bool {
+    let (hs, vs) = (s.hs, s.vs);
+    let (mcu_w, mcu_h) = (8 * hs, 8 * vs);
+    let per_row = s.width.div_ceil(mcu_w);
+    let mcu_rows = s.rows.div_ceil(mcu_h);
+    let wp = per_row * mcu_w; // padded width
+    let cw = wp / hs; // chroma plane width
+    let luma_cols = s.width.div_ceil(8); // real luma blocks across and down
+    let luma_rows = s.rows.div_ceil(8);
+    let colour = s.bands == 3;
+    let sub = hs > 1 || vs > 1;
+
+    let mut y = vec![0u8; wp * mcu_h];
+    let mut cb = vec![0u8; if colour { wp * mcu_h } else { 0 }]; // full size first
+    let mut cr = vec![0u8; if colour { wp * mcu_h } else { 0 }];
+    let mut cb_small = vec![0u8; if sub { cw * 8 } else { 0 }];
+    let mut cr_small = vec![0u8; if sub { cw * 8 } else { 0 }];
+    let mut coef = [0i16; 64];
+    let mut last_dc = [0i32; 3];
+    let mut marker = s.first_marker;
+    let blocks_per_mcu = if colour { hs * vs + 2 } else { 1 };
+
+    for my in 0..mcu_rows {
+        if s.restart_rows > 0 && my > 0 && my % s.restart_rows == 0 {
+            sink.restart(marker);
+            marker = marker.wrapping_add(1);
+            last_dc = [0; 3];
+        }
+        let valid = mcu_h.min(s.rows - my * mcu_h);
+        for r in 0..valid {
+            // SAFETY: row `my * mcu_h + r` is below `s.rows`, and the caller
+            // vouches for that many rows of `width * bands` bytes.
+            let src = s.pixels.offset((my * mcu_h + r) as isize * s.stride);
+            let line = slice::from_raw_parts(src, s.width * s.bands);
+            let yrow = &mut y[r * wp..(r + 1) * wp];
+            if colour {
+                let (cbrow, crrow) = (&mut cb[r * wp..r * wp + s.width], &mut cr[r * wp..r * wp + s.width]);
+                #[cfg(target_arch = "x86_64")]
+                if FAST {
+                    dct::fast::convert_row(line, &mut yrow[..s.width], cbrow, crrow);
+                } else {
+                    dct::convert_row(line, &mut yrow[..s.width], cbrow, crrow);
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                dct::convert_row(line, &mut yrow[..s.width], cbrow, crrow);
+                pad_right(&mut cb[r * wp..(r + 1) * wp], s.width);
+                pad_right(&mut cr[r * wp..(r + 1) * wp], s.width);
+            } else {
+                yrow[..s.width].copy_from_slice(line);
+            }
+            pad_right(yrow, s.width);
+        }
+        // Below the picture's last row: libjpeg repeats that row.
+        for r in valid..mcu_h {
+            y.copy_within((valid - 1) * wp..valid * wp, r * wp);
+            if colour {
+                cb.copy_within((valid - 1) * wp..valid * wp, r * wp);
+                cr.copy_within((valid - 1) * wp..valid * wp, r * wp);
+            }
+        }
+        if sub {
+            // Chroma rows that exist come from averaging (jcsample.c); the rest
+            // of the MCU row repeats the last of them.
+            let made = valid.div_ceil(vs);
+            for (full, small) in [(&cb, &mut cb_small), (&cr, &mut cr_small)] {
+                for r in 0..made {
+                    let out = &mut small[r * cw..(r + 1) * cw];
+                    let a = &full[r * vs * wp..(r * vs + 1) * wp];
+                    if vs == 2 {
+                        let b = &full[(r * 2 + 1) * wp..(r * 2 + 2) * wp];
+                        for (x, o) in out.iter_mut().enumerate() {
+                            let bias = 1 + (x as u32 & 1);
+                            *o = ((a[2 * x] as u32 + a[2 * x + 1] as u32 + b[2 * x] as u32 + b[2 * x + 1] as u32 + bias) >> 2) as u8;
+                        }
+                    } else {
+                        for (x, o) in out.iter_mut().enumerate() {
+                            let bias = x as u32 & 1;
+                            *o = ((a[2 * x] as u32 + a[2 * x + 1] as u32 + bias) >> 1) as u8;
+                        }
+                    }
+                }
+                for r in made..8 {
+                    small.copy_within((made - 1) * cw..made * cw, r * cw);
+                }
+            }
+        }
+        let (cbp, crp, cstride) = if sub { (&cb_small, &cr_small, cw) } else { (&cb, &cr, wp) };
+
+        for mx in 0..per_row {
+            if !sink.room(blocks_per_mcu) {
+                return false;
+            }
+            let mut previous = 0i16; // quantised DC of the block before, for dummy blocks
+            for by in 0..vs {
+                let row_start_dc = previous;
+                for bx in 0..hs {
+                    let real_row = my * vs + by < luma_rows;
+                    if real_row && mx * hs + bx < luma_cols {
+                        // SAFETY: the luma plane is `mcu_h` = 8 * vs rows of
+                        // `wp` = per_row * 8 * hs bytes; this block's eight
+                        // rows start at row `by * 8` (by < vs) and its eight
+                        // columns at `(mx * hs + bx) * 8` (below wp - 7).
+                        transform::<FAST>(y.as_ptr().add(by * 8 * wp + mx * mcu_w + bx * 8), wp, &quant[0], &mut coef);
+                    } else {
+                        // A block wholly outside the picture (jccoefct.c): no detail, and the DC
+                        // of the block before it, so it costs next to nothing.
+                        coef = [0; 64];
+                        coef[0] = if real_row { previous } else { row_start_dc };
+                    }
+                    previous = coef[0];
+                    code_block(sink, &coef, &mut last_dc[0], 0);
+                }
+            }
+            if colour {
+                // SAFETY: a chroma plane here is 8 rows of `cstride` bytes,
+                // and `cstride` is per_row * 8: block `mx` lies inside it.
+                transform::<FAST>(cbp.as_ptr().add(mx * 8), cstride, &quant[1], &mut coef);
+                code_block(sink, &coef, &mut last_dc[1], 2);
+                transform::<FAST>(crp.as_ptr().add(mx * 8), cstride, &quant[1], &mut coef);
+                code_block(sink, &coef, &mut last_dc[2], 2);
+            }
+        }
+    }
+    sink.finish();
+    true
+}
+
+/// # Safety
+/// As `encode_strip`; the CPU must have the features named here.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+unsafe fn encode_strip_avx2<S: Sink>(s: &Strip, quant: &[Quant; 2], sink: &mut S) -> bool {
+    encode_strip::<S, true>(s, quant, sink)
+}
+
+/// May the AVX2 build of the encoder run at this CPU level? It is compiled
+/// with the bit-twiddling instructions that came along with AVX2 switched on
+/// as well, so those are asked for by name.
+fn fast(level: Level) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        level == Level::Avx2
+            && std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("bmi1")
+            && std::is_x86_feature_detected!("bmi2")
+            && std::is_x86_feature_detected!("lzcnt")
+            && std::is_x86_feature_detected!("popcnt")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = level;
+        false
+    }
+}
+
+/// # Safety
+/// As `encode_strip` (the CPU is looked at here).
+unsafe fn run<S: Sink>(s: &Strip, quant: &[Quant; 2], sink: &mut S, level: Level) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if fast(level) {
+        return encode_strip_avx2(s, quant, sink);
+    }
+    let _ = level;
+    encode_strip::<S, false>(s, quant, sink)
+}
+
+/// The checks the two strip functions share.
+///
+/// # Safety
+/// `qtables` must be NULL or readable for 128 bytes.
+#[allow(clippy::too_many_arguments)]
+unsafe fn strip_args(
+    pixels: *const u8,
+    stride: isize,
+    width: i32,
+    rows: i32,
+    bands: i32,
+    hs: i32,
+    vs: i32,
+    qtables: *const u8,
+    restart_rows: i32,
+    first_marker: i32,
+) -> Result<(Strip, [Quant; 2]), Fail> {
+    if !matches!((bands, hs, vs), (1, 1, 1) | (3, 1, 1) | (3, 2, 1) | (3, 2, 2)) {
+        return Err(Fail::args(format!(
+            "JPEG: {bands} bands with sampling {hs} x {vs} cannot be encoded (grey 1 x 1; RGB 1 x 1, 2 x 1 or 2 x 2)"
+        )));
+    }
+    if width as i64 > MAX_SIDE || rows as i64 > MAX_SIDE {
+        return Err(Fail::args(format!("JPEG: a strip of {width} x {rows} pixels is more than the format holds")));
+    }
+    let (width, rows) = check_pixels("JPEG", pixels, stride, width as i64, rows as i64, bands as i64)?;
+    if qtables.is_null() {
+        return Err(Fail::args("JPEG: the quantisation tables are NULL"));
+    }
+    if restart_rows < 0 || first_marker < 0 {
+        return Err(Fail::args("JPEG: a negative restart interval or marker number"));
+    }
+    let q = slice::from_raw_parts(qtables, 128);
+    let quant = [Quant::new(&q[..64]), Quant::new(&q[64..])];
+    let strip = Strip {
+        pixels,
+        stride,
+        width,
+        rows,
+        bands: bands as usize,
+        hs: hs as usize,
+        vs: vs as usize,
+        restart_rows: restart_rows as usize,
+        first_marker: first_marker as u32,
+    };
+    Ok((strip, quant))
+}
+
+/// Compress a strip of pixels to JPEG entropy-coded bytes.
+///
+/// pixels, stride   first pixel of the strip; rows are `stride` bytes apart
+/// width, rows      size of the strip in pixels (at most 65,500 each); `rows`
+///                  is a multiple of the MCU height except in the picture's
+///                  last strip
+/// bands            3 (RGB) or 1 (grey)
+/// hs, vs           luma sampling factors: 1,1 (4:4:4) 2,1 (4:2:2) 2,2 (4:2:0);
+///                  grey takes 1,1 only
+/// qtables          2 x 64 quantiser values in zigzag order (luma, chroma), as in DQT
+/// huffman          4 x 272 bytes: DC luma, AC luma, DC chroma, AC chroma, each 16
+///                  counts then the symbols (as in DHT), zero padded
+/// restart_rows     put a restart marker after every so many MCU rows inside the strip (0: none)
+/// first_marker     number of the first such marker (they count on from it, modulo 8)
+/// out, cap         where the bytes go
+/// written          receives how many bytes were written
+///
+/// Returns 0; 4 if `out` is too small, with nothing of use in it (padded
+/// width * padded rows * bands * 7 + 4096 bytes always are enough); -2 for
+/// arguments that cannot be right (see dfv_last_error).
+///
+/// # Safety
+/// The pointers must be valid for the sizes described.
+#[no_mangle]
+pub unsafe extern "C" fn dfv_jpeg_strip(
+    pixels: *const u8,
+    stride: isize,
+    width: i32,
+    rows: i32,
+    bands: i32,
+    hs: i32,
+    vs: i32,
+    qtables: *const u8,
+    huffman: *const u8,
+    restart_rows: i32,
+    first_marker: i32,
+    out: *mut u8,
+    cap: usize,
+    written: *mut usize,
+) -> i32 {
+    guard(|| {
+        if !written.is_null() {
+            *written = 0;
+        }
+        let (strip, quant) = strip_args(pixels, stride, width, rows, bands, hs, vs, qtables, restart_rows, first_marker)?;
+        if huffman.is_null() || out.is_null() || written.is_null() {
+            return Err(Fail::args("JPEG: the Huffman tables, the output or the size pointer is NULL"));
+        }
+        if cap > isize::MAX as usize {
+            return Err(Fail::args("JPEG: an output buffer of impossible size"));
+        }
+        let h = slice::from_raw_parts(huffman, 4 * 272);
+        let codes = match (Codes::new(&h[..272]), Codes::new(&h[272..544]), Codes::new(&h[544..816]), Codes::new(&h[816..])) {
+            (Some(a), Some(b), Some(c), Some(d)) => [a, b, c, d],
+            _ => return Err(Fail::args("JPEG: a Huffman table that is not a prefix code")),
+        };
+        if cap < Writer::LEAST {
+            return Ok(NO_ROOM);
+        }
+        let mut writer = Writer::new(&codes, out, cap);
+        if !run(&strip, &quant, &mut writer, cpu::level()) {
+            return Ok(NO_ROOM);
+        }
+        *written = writer.written();
+        Ok(OK)
+    })
+}
+
+/// Count the Huffman symbols dfv_jpeg_strip would write for a strip.
+///
+/// The arguments are dfv_jpeg_strip's (restart markers matter: the DC
+/// predictors start again after each).
+/// freq   4 x 256 counters (DC luma, AC luma, DC chroma, AC chroma by symbol)
+///        that are added to
+///
+/// Returns 0, or -2 for arguments that cannot be right.
+///
+/// # Safety
+/// The pointers must be valid for the sizes described.
+#[no_mangle]
+pub unsafe extern "C" fn dfv_jpeg_count(
+    pixels: *const u8,
+    stride: isize,
+    width: i32,
+    rows: i32,
+    bands: i32,
+    hs: i32,
+    vs: i32,
+    qtables: *const u8,
+    restart_rows: i32,
+    freq: *mut u64,
+) -> i32 {
+    guard(|| {
+        let (strip, quant) = strip_args(pixels, stride, width, rows, bands, hs, vs, qtables, restart_rows, 0)?;
+        if freq.is_null() || !(freq as usize).is_multiple_of(std::mem::align_of::<u64>()) {
+            return Err(Fail::args("JPEG: the counters are NULL or not aligned for 64-bit numbers"));
+        }
+        let mut counter = Counter { freq: &mut *(freq as *mut [u64; 1024]) };
+        run(&strip, &quant, &mut counter, cpu::level());
+        Ok(OK)
+    })
+}
+
+/// Build a Huffman table from symbol counts, the way libjpeg does
+/// (jpeg_gen_optimal_table): no code longer than 16 bits, none all ones.
+///
+/// freq     256 counts
+/// ensure   0: only symbols that were counted get a code (libjpeg's own behaviour);
+///          1: every DC symbol gets one; 2: every AC symbol gets one. Needed when the
+///          counts come from a sample of the picture, so nothing is ever uncodable.
+/// table    272 bytes out: 16 counts, then the symbols, zero padded
+/// used     receives the number of symbols in the table
+///
+/// Returns 0, or -2 for arguments that cannot be right.
+///
+/// # Safety
+/// `freq` must hold 256 counts, `table` 272 bytes, `used` one int.
+#[no_mangle]
+pub unsafe extern "C" fn dfv_jpeg_optimal_table(freq: *const u64, ensure: i32, table: *mut u8, used: *mut i32) -> i32 {
+    guard(|| {
+        if freq.is_null() || table.is_null() || used.is_null() {
+            return Err(Fail::args("JPEG table: a NULL pointer"));
+        }
+        if !(0..=2).contains(&ensure) {
+            return Err(Fail::args(format!("JPEG table: ensure is 0, 1 or 2, not {ensure}")));
+        }
+        // The counts are copied: they need not be aligned for u64.
+        let mut counts = [0u64; 256];
+        std::ptr::copy_nonoverlapping(freq as *const u8, counts.as_mut_ptr() as *mut u8, 256 * 8);
+        let table = &mut *(table as *mut [u8; 272]);
+        *used = entropy::optimal_table(&counts, ensure, table) as i32;
+        Ok(OK)
+    })
+}

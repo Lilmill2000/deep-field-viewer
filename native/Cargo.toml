@@ -15,6 +15,7 @@ crate-type = ["cdylib"]
 # exact, and Cargo.lock is committed: the PNG effort scale leans on how this
 # zlib-rs release treats its levels.
 [dependencies]
+crc32fast = "=1.5.6"
 fast_image_resize = { version = "=5.5.0", default-features = false }
 libz-rs-sys = { version = "=0.6.9", default-features = false, features = ["std", "rust-allocator"] }
 rayon-core = "=1.13.0"

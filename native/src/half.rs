@@ -2,10 +2,13 @@
 //! 2x2 block, `(a + b + c + d + 2) >> 2`. This is the zoom pyramid's inner
 //! loop; the app calls it for many bands at once from its own threads.
 //!
-//! Three versions that give the same bytes: a plain loop, one for SSE4.1 and
-//! one for AVX2. The fast ones shuffle each pixel's bytes next to those of
+//! Four versions that give the same bytes: a plain loop (the definition, and
+//! the end of every row), one for any x86-64 CPU (SSE2), one for SSE4.1 and
+//! one for AVX2. The last two shuffle each pixel's bytes next to those of
 //! its right-hand neighbour, add the pairs into 16-bit lanes (pmaddubsw with
-//! ones), add the two rows, round and pack.
+//! ones), add the two rows, round and pack. SSE2 has no byte shuffle: it
+//! widens to 16 bits first and brings the neighbours together with whole-
+//! register byte shifts.
 
 use crate::cpu::Level;
 
@@ -17,6 +20,44 @@ pub fn half_row_plain(top: &[u8], bottom: &[u8], out: &mut [u8]) {
         o[1] = ((t[1] as u16 + t[4] as u16 + b[1] as u16 + b[4] as u16 + 2) >> 2) as u8;
         o[2] = ((t[2] as u16 + t[5] as u16 + b[2] as u16 + b[5] as u16 + 2) >> 2) as u8;
     }
+}
+
+/// For CPUs without SSE4.1. Two output pixels a step: 12 bytes of each source
+/// row (16 are loaded) make 6 bytes of output (8 are stored), so the loop
+/// stops 3 pixels from the end.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn half_row_sse2(top: &[u8], bottom: &[u8], out: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let w = out.len() / 3;
+    assert!(top.len() >= 6 * w && bottom.len() >= 6 * w);
+    let mut x = 0;
+    // SAFETY: SSE2 is part of x86-64. Inside the loop x + 3 <= w, so the 16
+    // bytes read at 6 * x end at or before 6 * w (checked above against both
+    // rows) and the 8 bytes stored at 3 * x end before 3 * w <= out.len().
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let two = _mm_set1_epi16(2);
+        let low3 = _mm_set_epi16(0, 0, 0, 0, 0, -1, -1, -1);
+        while x + 3 <= w {
+            let t = _mm_loadu_si128(top.as_ptr().add(6 * x) as *const __m128i);
+            let b = _mm_loadu_si128(bottom.as_ptr().add(6 * x) as *const __m128i);
+            // the two rows added, as 16-bit lanes: bytes 0..8 and 8..16
+            let lo = _mm_add_epi16(_mm_unpacklo_epi8(t, zero), _mm_unpacklo_epi8(b, zero));
+            let hi = _mm_add_epi16(_mm_unpackhi_epi8(t, zero), _mm_unpackhi_epi8(b, zero));
+            // first pixel pair: lanes 0..3 plus lanes 3..6
+            let first = _mm_add_epi16(lo, _mm_srli_si128::<6>(lo));
+            // second pair: lanes 6..9 plus lanes 9..12
+            let mid = _mm_or_si128(_mm_srli_si128::<12>(lo), _mm_slli_si128::<4>(hi));
+            let second = _mm_add_epi16(mid, _mm_srli_si128::<6>(mid));
+            let first = _mm_srli_epi16::<2>(_mm_add_epi16(first, two));
+            let second = _mm_srli_epi16::<2>(_mm_add_epi16(second, two));
+            let both = _mm_or_si128(_mm_and_si128(first, low3), _mm_slli_si128::<6>(_mm_and_si128(second, low3)));
+            _mm_storel_epi64(out.as_mut_ptr().add(3 * x) as *mut __m128i, _mm_packus_epi16(both, zero));
+            x += 2;
+        }
+    }
+    half_row_plain(&top[6 * x..], &bottom[6 * x..], &mut out[3 * x..]);
 }
 
 /// Two output pixels a step: 12 bytes of each source row (16 are loaded) make
@@ -83,10 +124,13 @@ unsafe fn half_row(level: Level, top: &[u8], bottom: &[u8], out: &mut [u8]) {
     match level {
         Level::Avx2 => return half_row_avx2(top, bottom, out),
         Level::Sse41 => return half_row_sse41(top, bottom, out),
-        Level::Sse2 => {}
+        Level::Sse2 => return half_row_sse2(top, bottom, out),
     }
-    let _ = level;
-    half_row_plain(top, bottom, out)
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = level;
+        half_row_plain(top, bottom, out)
+    }
 }
 
 /// # Safety
