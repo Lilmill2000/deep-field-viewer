@@ -94,11 +94,13 @@ assert store.full.max() == 255 and store.full.min() == 0
 print("8- and 16-bit controls unchanged")
 
 # -- TIFF transparency -----------------------------------------------------------------
+# Transparent pixels show the page colour (formats.PAGE, white) through them.
 colour, alpha = (100, 60, 30), 128
+page = [round(c * (255 - alpha) / 255) for c in formats.PAGE]            # the page's share of each pixel
 pre = np.zeros((32, 48, 4), np.uint8)
 pre[...] = colour + (alpha,)                           # already multiplied by its alpha
-for label, kw, want in (("associated", dict(extrasamples=["ASSOCALPHA"]), colour),
-                        ("unassociated", dict(extrasamples=["UNASSALPHA"]), (50, 30, 15))):
+for label, kw, want in (("associated", dict(extrasamples=["ASSOCALPHA"]), np.add(colour, page)),
+                        ("unassociated", dict(extrasamples=["UNASSALPHA"]), np.add((50, 30, 15), page))):
     for dtype in (np.uint8, np.uint16):
         data = pre if dtype is np.uint8 else pre.astype(np.uint16) * 257
         for layout in (dict(compression="zlib", rowsperstrip=16), dict(compression="lzw", tile=(16, 16)), {}):
@@ -110,10 +112,10 @@ for label, kw, want in (("associated", dict(extrasamples=["ASSOCALPHA"]), colour
             assert np.abs(got - want).max() <= 1, (label, dtype.__name__, layout, got)
 grey = np.zeros((32, 48, 2), np.uint8)
 grey[...] = (100, 128)
-for kw, want in ((dict(extrasamples=["ASSOCALPHA"]), 100), (dict(extrasamples=["UNASSALPHA"]), 50)):
+for kw, want in ((dict(extrasamples=["ASSOCALPHA"]), 100 + page[0]), (dict(extrasamples=["UNASSALPHA"]), 50 + page[0])):
     path = tmp("grey_alpha.tif")
     tifffile.imwrite(path, grey, photometric="minisblack", compression="zlib", **kw)
     store = opened(path)
     assert store.grey and abs(int(store.full[5, 5, 0]) - want) <= 1, (kw, store.full[5, 5])
-print("TIFF alpha: associated left alone, unassociated flattened onto black")
+print("TIFF alpha: associated gets the page under it, unassociated is laid on the page")
 print("ALL OK")

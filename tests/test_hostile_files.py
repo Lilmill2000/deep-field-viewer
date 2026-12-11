@@ -97,10 +97,13 @@ for label, big, claim in (("classic TIFF", False, 4_000_000_000), ("BigTIFF", Tr
     with tifffile.TiffFile(path, mode="r+") as tif:
         tif.pages[0].tags["StripByteCounts"].overwrite(claim)
     before = peak_mb()
-    store = opened(path)
-    assert store.how == "deflate TIFF" and (store.full == tiny).all(), (label, store.how)
+    # A strip that ends past the end of the file is what a file cut short looks
+    # like, so it is refused in plain words (libtiff refuses such a strip too).
+    error = raises(formats.Damaged, im.ImageStore.open, path)
+    assert "incomplete" in str(error) and "fresh copy" in str(error), str(error)
+    del error
     assert peak_mb() - before < 150, f"{label}: memory rose {peak_mb() - before:.0f} MB"
-print("strip said to be gigabytes long: only what the file holds is read, and the picture is right")
+print("strip said to be gigabytes long: refused as incomplete, and nothing that size is reserved")
 
 # -- a PNG header claiming millions of rows the file can't possibly hold --------------------
 ordinary = tmp("ordinary.png")

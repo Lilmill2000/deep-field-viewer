@@ -160,12 +160,20 @@ for label, src in sources.items():
     for kw in ({}, dict(out_size=(300, 200)), dict(out_size=(300, 200), linear=True),
                dict(box=(300, 200, 240, 160), angle=7.0, out_size=(240, 160), linear=True)):
         a = im.export_image(store, tmp("ram.png"), fmt="png", **kw)
+        if label == "float32":
+            # The loader works out a float picture's range from its pixels (see
+            # test_tiff_tones.py); libvips, streaming, would clip and re-gamma it.
+            # So such a file is not streamed at all, rather than saved looking different.
+            assert not store.streamable
+            error = raises(ValueError, im.export_image, src, tmp("stream.png"), fmt="png", **kw)
+            assert "Open it and save from there" in str(error), str(error)
+            continue
         b = im.export_image(src, tmp("stream.png"), fmt="png", **kw)
         assert a["from_ram"] and not b["from_ram"]
         one, two = opened(a["path"]).full.astype(int), opened(b["path"]).full.astype(int)
         assert one.mean() > 60, (label, kw, one.mean())
         assert np.abs(one - two).max() <= 1, (label, kw, np.abs(one - two).max(), one.mean(), two.mean())
-print("streamed export equals the in-RAM export for float, 16-bit and 8-bit sources")
+print("streamed export equals the in-RAM export for 16-bit and 8-bit sources; float is never streamed")
 
 # -- resolution -----------------------------------------------------------------------------
 src = tmp("ppi.tif")

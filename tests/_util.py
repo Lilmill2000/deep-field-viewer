@@ -179,6 +179,81 @@ def write_fits(path, data, extra=()):
         fh.write(b"\0" * (-len(raw) % 2880))
 
 
+def write_fits_tiles(path, data, method="RICE_1", tile=None, scale=None, extra=()):
+    """A tile-compressed FITS image (what fpack and astropy's CompImageHDU write),
+    built by hand from the FITS standard: an empty primary header, then a table
+    in which each row points at one packed tile.
+
+    data: (h, w) or (planes, h, w), FITS row order. Whole numbers are packed as
+    they are. Floats need `scale`: each tile is stored as whole numbers of
+    round((value - tile minimum) / scale), with its ZSCALE and ZZERO in the row.
+    tile: (columns, rows) of a tile; the default is one image row a tile.
+    """
+    import math
+    import zlib as _zlib
+
+    import imagecodecs
+    bitpix = {"u1": 8, "i2": 16, "i4": 32, "f4": -32, "f8": -64}[data.dtype.str[1:]]
+    dims = list(data.shape[::-1])
+    tile = list(tile or (dims[0], 1)) + [1] * (len(dims) - 2)
+    grid = [-(-d // t) for d, t in zip(dims, tile)]
+    quantised = data.dtype.kind == "f" and scale is not None
+    bytepix = 4 if quantised else data.dtype.itemsize
+    rows, heap = [], b""
+    for n in range(math.prod(grid)):
+        region, rest = [], n
+        for d, t, g in zip(dims, tile, grid):
+            region.insert(0, slice(rest % g * t, min(d, (rest % g + 1) * t)))
+            rest //= g
+        values = np.ascontiguousarray(data[tuple(region)]).ravel()
+        zero = 0.0
+        if quantised:
+            values = values.astype(np.float64)         # float32 can't hold the "no value" mark exactly
+            zero = float(np.nanmin(values))
+            whole = np.round((values - zero) / scale)
+            values = np.where(np.isnan(values), -2147483647, whole).astype(np.int32)
+        if method == "RICE_1":
+            packed = imagecodecs.rcomp_encode(values.astype(f"i{bytepix}"), nblock=32)
+        else:
+            raw = values.astype(values.dtype.newbyteorder(">")).tobytes()
+            if method == "GZIP_2":      # every first byte, then every second ...
+                raw = np.frombuffer(raw, np.uint8).reshape(-1, values.dtype.itemsize).T.tobytes()
+            packed = _zlib.compress(raw)
+        row = struct.pack(">ii", len(packed), len(heap))
+        if quantised:
+            row += struct.pack(">dd", scale, zero)
+        rows.append(row)
+        heap += packed
+    cards = [("XTENSION", "'BINTABLE'"), ("BITPIX", 8), ("NAXIS", 2), ("NAXIS1", len(rows[0])),
+             ("NAXIS2", len(rows)), ("PCOUNT", len(heap)), ("GCOUNT", 1), ("TFIELDS", 3 if quantised else 1),
+             ("TTYPE1", "'COMPRESSED_DATA'"), ("TFORM1", "'1PB(%d)'" % len(heap))]
+    if quantised:
+        cards += [("TTYPE2", "'ZSCALE'"), ("TFORM2", "'1D'"), ("TTYPE3", "'ZZERO'"), ("TFORM3", "'1D'"),
+                  ("ZBLANK", -2147483647)]
+    cards += [("ZIMAGE", True), ("ZCMPTYPE", f"'{method}'"), ("ZBITPIX", bitpix), ("ZNAXIS", len(dims))]
+    cards += [(f"ZNAXIS{i + 1}", d) for i, d in enumerate(dims)] + [(f"ZTILE{i + 1}", t) for i, t in enumerate(tile)]
+    if method == "RICE_1":
+        cards += [("ZNAME1", "'BLOCKSIZE'"), ("ZVAL1", 32), ("ZNAME2", "'BYTEPIX'"), ("ZVAL2", bytepix)]
+    body = b"".join(rows) + heap
+    with open(path, "wb") as fh:
+        fh.write(fits_header([("SIMPLE", True), ("BITPIX", 8), ("NAXIS", 0), ("EXTEND", True)]))
+        fh.write(fits_header(cards + list(extra)))
+        fh.write(body + b"\0" * (-len(body) % 2880))
+
+
+def star_field(h, w, seed=4, sky=200.0, noise=20.0, peak=60000.0):
+    """A linear astronomy frame in counts: a dim noisy sky, a faint glow in the
+    middle, a few dozen stars up to `peak`. Returns float64 (h, w)."""
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[:h, :w]
+    frame = sky + rng.normal(0, noise, (h, w))
+    frame += 2.5 * noise * np.exp(-(((xx - w / 2) / (w / 6)) ** 2 + ((yy - h / 2) / (h / 6)) ** 2))
+    for _ in range(40):
+        cy, cx, top = rng.uniform(0, h), rng.uniform(0, w), np.exp(rng.uniform(np.log(4 * noise), np.log(peak)))
+        frame += top * np.exp(-((yy - cy) ** 2 + (xx - cx) ** 2) / 4.0)
+    return np.clip(frame, 0, peak)
+
+
 # -- ICC profiles (version 2, matrix/curve), built by hand ---------------------
 
 def _s15(v):

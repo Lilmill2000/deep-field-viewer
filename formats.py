@@ -16,6 +16,7 @@ Writing   SAVE lists every output format. "vips" formats are streamed by
 import io
 import math
 import os
+import re
 import struct
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -109,12 +110,20 @@ def _check_room(width, height, native, budget, kind):
                      "or convert the picture to TIFF and open that.")
 
 
-def to_rgb8(arr, depth=None):
+# The colour seen through transparent pixels, everywhere a picture is opened or
+# saved (most transparent files are dark artwork drawn for a light page). A
+# grey value here keeps grey pictures grey.
+PAGE = (255, 255, 255)
+
+
+def to_rgb8(arr, depth=None, premultiplied=False):
     """Any decoded array as contiguous (h, w, 3) uint8. Returns (pixels, bits per sample
-    of the source). Transparency is flattened onto black; high-range data is
+    of the source). Transparency is flattened onto PAGE; high-range data is
     brought down to 8 bits. `depth` is how many bits of each whole-number sample
     the file really uses, when that is fewer than the array's type holds (12-bit
-    JPEG 2000 arrives in uint16 as 0..4095, a 4-bit TIFF in uint8 as 0..15)."""
+    JPEG 2000 arrives in uint16 as 0..4095, a 4-bit TIFF in uint8 as 0..15).
+    `premultiplied`: the colour is already multiplied by the alpha beside it
+    (TIFF's "associated" alpha), so only the page behind it is still to add."""
     arr = np.asarray(arr)
     while arr.ndim > 3:          # animation frames, mip levels: take the first
         arr = arr[0]
@@ -149,11 +158,15 @@ def to_rgb8(arr, depth=None):
         info = np.iinfo(arr.dtype)
         arr = ((arr.astype(np.float64) - info.min) * (255.0 / (info.max - info.min))).astype(np.uint8)
     channels = arr.shape[2]
-    if channels in (2, 4):       # last channel is alpha: composite onto black
-        alpha = arr[:, :, -1:].astype(np.uint16)
-        colour = ((arr[:, :, :-1].astype(np.uint16) * alpha + 127) // 255).astype(np.uint8)
-        arr = colour
+    if channels in (2, 4):       # last channel is alpha: lay the picture on the page
+        alpha, arr = arr[:, :, -1:], arr[:, :, :-1]
         channels -= 1
+        if alpha.size and alpha.min() < 255:    # (fully opaque is the usual case, and needs nothing)
+            alpha = alpha.astype(np.uint16)
+            # Colour brighter than its alpha isn't premultiplied at all; held to it, the sum fits 16 bits.
+            ink = np.minimum(arr, alpha) * np.uint16(255) if premultiplied else arr * alpha
+            arr = ((ink + np.array(PAGE, np.uint16) * (255 - alpha) + 127) // 255).astype(np.uint8)
+            channels = 3
     if channels == 1:
         arr = np.repeat(arr, 3, axis=2)
     elif channels != 3:
@@ -359,42 +372,206 @@ def _fits_cards(block):
     return cards, end
 
 
-def fits_open(path):
-    """Find the first image in a FITS file. Returns a dict with the memory-mapped
-    pixels as `data` (planes, rows, columns; rows run bottom to top)."""
+def incomplete(kind, have, need):
+    """The error for a file shorter than its own header says it must be."""
+    return Damaged(f"This {kind} file is incomplete: it holds {have:,} of the {need:,} bytes its header "
+                   "describes, so it was cut short while being saved, copied or downloaded. If another "
+                   "program is still writing it, wait for that to finish and open it again; otherwise "
+                   "get a fresh copy of the file.")
+
+
+_FITS_BAD_HEADER = ("This FITS file's header is damaged (what it says about the picture makes no "
+                    "sense), so it can't be opened. Get a fresh copy of the file.")
+
+
+def fits_open(path, budget=None, threads=8):
+    """Find the first image in a FITS file. Returns a dict with the pixels as
+    `data` (planes, rows, columns): memory-mapped, or unpacked into memory when
+    the file holds them as compressed tiles. Also in the dict:
+    top_down  the first row stored is the top one (ROWORDER = 'TOP-DOWN');
+              the FITS convention, and the default, is bottom first
+    blank     the stored whole number that means "no value here", or None
+    invert    bigger stored numbers mean darker (a negative BSCALE)
+    Every refusal is a Damaged error in plain words.
+    """
     with open(path, "rb") as fh:
         if fh.read(6) != b"SIMPLE":
             raise ValueError("not a FITS file")
+        size = os.fstat(fh.fileno()).st_size
         fh.seek(0)
+        packed = None
         while True:
             cards = {}
             while True:
                 block = fh.read(2880)
                 if len(block) < 2880:
-                    raise ValueError("no image found in this FITS file")
+                    raise Damaged("There is no picture in this FITS file: it holds only tables or "
+                                  "notes, or it was cut short before the picture began.")
                 part, end = _fits_cards(block)
                 cards.update(part)
                 if end:
                     break
             offset = fh.tell()
-            bitpix = int(cards.get("BITPIX", 0))
-            naxis = int(cards.get("NAXIS", 0))
-            if not 0 <= naxis <= 999:       # the FITS standard's own limit; it is a loop count here
-                raise ValueError("not a valid FITS header")
-            dims = [int(cards.get(f"NAXIS{i + 1}", 0)) for i in range(naxis)]
-            is_image = "XTENSION" not in cards or str(cards["XTENSION"]).strip() == "IMAGE"
-            if is_image and len(dims) >= 2 and min(dims) > 0 and bitpix in _FITS_DTYPES:
-                break
-            count = math.prod(dims) if dims else 0
-            size = abs(bitpix) // 8 * int(cards.get("GCOUNT", 1)) * (int(cards.get("PCOUNT", 0)) + count)
-            if size < 0:                    # would step backwards and read this header again, for ever
-                raise ValueError("not a valid FITS header")
-            fh.seek(offset + -(-size // 2880) * 2880)
+            try:
+                bitpix = int(cards.get("BITPIX", 0))
+                naxis = int(cards.get("NAXIS", 0))
+                if not 0 <= naxis <= 999:       # the FITS standard's own limit; it is a loop count here
+                    raise ValueError
+                dims = [int(cards.get(f"NAXIS{i + 1}", 0)) for i in range(naxis)]
+                kind = str(cards.get("XTENSION", "IMAGE")).strip()
+                if kind == "BINTABLE" and cards.get("ZIMAGE") is True:
+                    bitpix, dims, packed = _fits_tiles(fh, cards, offset, size, budget, threads)
+                    break
+                if kind == "IMAGE" and len(dims) >= 2 and min(dims) > 0 and bitpix in _FITS_DTYPES:
+                    break
+                count = math.prod(dims) if dims else 0
+                skip = abs(bitpix) // 8 * int(cards.get("GCOUNT", 1)) * (int(cards.get("PCOUNT", 0)) + count)
+                if skip < 0:                    # would step backwards and read this header again, for ever
+                    raise ValueError
+            except (TooBig, Damaged):
+                raise
+            except (ValueError, TypeError, OverflowError):   # e.g. a word where a number belongs
+                raise Damaged(_FITS_BAD_HEADER) from None
+            fh.seek(offset + -(-skip // 2880) * 2880)
     width, height = dims[0], dims[1]
     planes = math.prod(dims[2:]) if len(dims) > 2 else 1
-    data = np.memmap(path, _FITS_DTYPES[bitpix], "r", offset, (planes, height, width))
-    return {"width": width, "height": height, "planes": 3 if planes >= 3 else 1,
-            "bitpix": bitpix, "data": data}
+    if packed is None:
+        need = offset + planes * height * width * (abs(bitpix) // 8)
+        if need > size:     # (mapping more than the file holds fails with Windows' "not enough memory")
+            raise incomplete("FITS", size, need)
+        data = np.memmap(path, _FITS_DTYPES[bitpix], "r", offset, (planes, height, width))
+    else:
+        data = packed.reshape(planes, height, width)
+    blank, scale = cards.get("BLANK"), cards.get("BSCALE", 1)
+    return {"width": width, "height": height,
+            # Three planes are red, green and blue (and so are the first three of
+            # four). Any other count is a stack of separate frames: show the first.
+            "planes": 3 if planes in (3, 4) else 1,
+            "bitpix": bitpix, "data": data,
+            "top_down": str(cards.get("ROWORDER", "")).strip().upper() == "TOP-DOWN",
+            "blank": blank if bitpix > 0 and type(blank) is int else None,
+            "invert": type(scale) in (int, float) and scale < 0}
+
+
+# How each kind of table column is stored (TFORM's letter), for tile-compressed images.
+_FITS_COLUMN = {"L": "u1", "X": "u1", "B": "u1", "A": "S1", "I": ">i2", "J": ">i4", "K": ">i8",
+                "E": ">f4", "D": ">f8", "C": ">c8", "M": ">c16"}
+
+
+def _fits_tiles(fh, cards, start, size, budget, threads):
+    """The picture in a tile-compressed image (fpack's .fits.fz, the download
+    format of the big archives): a table in which each row holds one packed
+    tile. Rice and gzip tiles are unpacked here, on every core, into memory.
+    Returns (BITPIX, axis lengths, pixels).
+
+    Lossy float tiles come back without their dither: each value is off by up
+    to half a quantisation step, a fraction of the noise, which no screen shows.
+    """
+    import imagecodecs
+    method = str(cards.get("ZCMPTYPE", "")).strip().upper()
+    bitpix = int(cards.get("ZBITPIX", 0))
+    naxis = int(cards.get("ZNAXIS", 0))
+    dims = [int(cards.get(f"ZNAXIS{i + 1}", 0)) for i in range(naxis if 0 <= naxis <= 999 else 0)]
+    tile = [int(cards.get(f"ZTILE{i + 1}", dims[0] if i == 0 else 1)) for i in range(len(dims))]
+    row_bytes, rows = int(cards.get("NAXIS1", 0)), int(cards.get("NAXIS2", 0))
+    heap_at, heap_size = int(cards.get("THEAP", row_bytes * rows)), int(cards.get("PCOUNT", 0))
+    if (bitpix not in _FITS_DTYPES or len(dims) < 2 or min(dims) < 1 or min(tile) < 1 or row_bytes < 1
+            or rows != math.prod(-(-d // t) for d, t in zip(dims, tile))
+            or heap_at < row_bytes * rows or heap_size < 0):
+        raise Damaged(_FITS_BAD_HEADER)
+    if method not in ("RICE_1", "RICE_ONE", "GZIP_1", "GZIP_2"):
+        raise Damaged("The picture in this FITS file is packed in a way this app can't unpack "
+                      f"({method or 'the method is not named'}). Unpack the file with funpack, one of "
+                      "the free CFITSIO tools, and open the result.")
+    if start + heap_at + heap_size > size:
+        raise incomplete("FITS", size, start + heap_at + heap_size)
+    _check_room(dims[0], dims[1], math.prod(dims[2:]) * (abs(bitpix) // 8), budget, "packed FITS")
+
+    columns, at = {}, 0
+    for i in range(1, int(cards.get("TFIELDS", 0)) + 1):
+        form = re.match(r"(\d*)([PQ]?)([A-Z])", str(cards.get(f"TFORM{i}", "")).strip())
+        if not form or form[3] not in _FITS_COLUMN:
+            raise Damaged(_FITS_BAD_HEADER)
+        columns[str(cards.get(f"TTYPE{i}", "")).strip().upper()] = (at, form[2], np.dtype(_FITS_COLUMN[form[3]]))
+        at += int(form[1] or 1) * ({"P": 8, "Q": 16}.get(form[2]) or np.dtype(_FITS_COLUMN[form[3]]).itemsize)
+    fh.seek(start)
+    table = fh.read(row_bytes * rows)
+    fh.seek(start + heap_at)
+    heap = memoryview(fh.read(heap_size))
+    options = {str(cards.get(f"ZNAME{i}", "")).strip().upper(): cards.get(f"ZVAL{i}") for i in range(1, 9)}
+    block, bytepix = int(options.get("BLOCKSIZE", 32)), int(options.get("BYTEPIX", 4))
+    quantiser = str(cards.get("ZQUANTIZ", "")).strip().upper()
+    # Floats are usually stored as scaled whole numbers, each tile with its own scale and zero.
+    quantised = bitpix < 0 and quantiser != "NONE" and ("ZSCALE" in columns or "ZSCALE" in cards)
+    stored = np.dtype(">i4" if quantised else _FITS_DTYPES[bitpix])
+    out = np.empty(dims[::-1], np.dtype(_FITS_DTYPES[bitpix]).newbyteorder("="))
+
+    def cell(row, name):
+        """A table cell: the number in a plain column, the bytes a pointer column leads to."""
+        if name not in columns:
+            return None
+        at, pointer, kind = columns[name]
+        at += row * row_bytes
+        if not pointer:
+            return np.frombuffer(table, kind, 1, at)[0]
+        count, where = struct.unpack_from(">ii" if pointer == "P" else ">qq", table, at)
+        count *= kind.itemsize
+        if count < 0 or where < 0 or where + count > len(heap):
+            raise ValueError("a tile lies outside the file")
+        return heap[where:where + count]
+
+    def inflate(data, size):
+        """A gzipped tile, unpacked no further than the tile's own size (a few
+        kilobytes of zeros can claim to be gigabytes)."""
+        unpacker = zlib.decompressobj(47)
+        raw = unpacker.decompress(data, size)
+        if len(raw) != size or unpacker.decompress(unpacker.unconsumed_tail, 1):
+            raise ValueError("a tile is not the size of its place in the picture")
+        return raw
+
+    def unpack(row):
+        region, rest = [], row
+        for d, t in zip(dims, tile):                     # tiles are numbered along the first axis first
+            across = -(-d // t)
+            region.insert(0, slice(rest % across * t, min(d, (rest % across + 1) * t)))
+            rest //= across
+        shape = out[tuple(region)].shape
+        count = math.prod(shape)
+        data = cell(row, "COMPRESSED_DATA")
+        if data:
+            if method.startswith("RICE"):
+                values = imagecodecs.rcomp_decode(data, shape=count, dtype=f"i{bytepix}", nblock=block)
+            else:
+                raw = np.frombuffer(inflate(data, count * stored.itemsize), np.uint8)
+                if method == "GZIP_2":                   # stored as every first byte, then every second ...
+                    raw = np.ascontiguousarray(raw.reshape(stored.itemsize, count).T)
+                values = raw.view(stored).ravel()
+            if quantised:
+                scale, zero, blank = (cards.get(name) if cell(row, name) is None else cell(row, name)
+                                      for name in ("ZSCALE", "ZZERO", "ZBLANK"))
+                real = values * float(1.0 if scale is None else scale) + float(zero or 0.0)
+                if blank is not None:
+                    real[values == blank] = np.nan
+                if quantiser == "SUBTRACTIVE_DITHER_2":
+                    real[values == -2147483646] = 0.0    # this method's own mark for "exactly zero"
+                values = real
+        else:   # a tile that would not pack: gzipped as it was, or stored plain
+            data = cell(row, "GZIP_COMPRESSED_DATA")
+            if data:
+                values = np.frombuffer(inflate(data, count * (abs(bitpix) // 8)), _FITS_DTYPES[bitpix])
+            else:
+                values = np.frombuffer(cell(row, "UNCOMPRESSED_DATA"), columns["UNCOMPRESSED_DATA"][2], count)
+        out[tuple(region)] = values.reshape(shape)
+
+    try:
+        with ThreadPoolExecutor(max(1, threads)) as pool:
+            list(pool.map(unpack, range(rows)))
+    except MemoryError:
+        raise
+    except Exception:
+        raise Damaged("Part of the packed picture in this FITS file is damaged, so it can't be "
+                      "unpacked. Get a fresh copy of the file.") from None
+    return bitpix, dims, out
 
 
 def _mtf(m, x):
@@ -402,20 +579,74 @@ def _mtf(m, x):
     return (m - 1) * x / ((2 * m - 1) * x - m)
 
 
+def _black_white(sample):
+    """Black and white points of a sample (finite numbers, at least one) that a
+    few stray pixels can't move. White is the 99.995th percentile. Black is the
+    lowest value, unless that is a stray pixel (a dead or over-corrected one can
+    sit thousands of counts under the sky, and the whole sky would then pass
+    for mid-grey): then it is the 0.1th percentile."""
+    low = float(sample.min())
+    dark, middle, bright = (float(v) for v in np.percentile(sample, (0.1, 50, 99.995)))
+    if dark - low > 0.01 * (bright - dark):
+        # Well below nearly every pixel: the black edge of a finished picture,
+        # or a stray? A stray that matters lies hundreds of times further under
+        # the median than the pixels around the median spread (linear frames
+        # are that quiet); a finished picture's black is much nearer its sky.
+        spread = 1.4826 * float(np.median(np.abs(sample - middle)))
+        if middle - low > 100 * spread:
+            low = dark
+    return low, bright
+
+
+def _tone(sample, lo, hi):
+    """(c0, m) of the midtones curve for a sample shown over lo..hi. Data still
+    linear (a dark background with a few bright stars: the median sits in the
+    darkest tenth) gets the usual astronomy auto-stretch, the background placed
+    at 25% grey. Anything brighter is already made for display: (0, 0.5) leaves
+    its tones alone."""
+    x = np.clip((sample - lo) / (hi - lo), 0, 1)
+    median = float(np.median(x))
+    if median >= 0.1:
+        return 0.0, 0.5
+    madn = 1.4826 * float(np.median(np.abs(x - median)))
+    c0 = min(max(median - 2.8 * madn, 0.0), 0.999)
+    return c0, _mtf(0.25, max(median - c0, 1e-6))
+
+
+def _curve(lo, hi, c0, m, wide, invert=False):
+    """The function taking raw values to display bytes: lo..hi onto black..white,
+    then the midtones curve. `wide` is the float type that can still tell the
+    raw values apart (float32 merges whole numbers above 2**24)."""
+    def stretch(values):
+        x = values.astype(wide)
+        if invert:
+            np.negative(x, out=x)
+        x = ((x - lo) / (hi - lo)).astype(np.float32, copy=False)
+        x = np.clip((np.nan_to_num(x) - c0) / (1 - c0), 0, 1)
+        if m != 0.5:
+            x = _mtf(np.float32(m), x)
+        return (x * 255 + 0.5).astype(np.uint8)
+    return stretch
+
+
 def fits_stretch(info):
     """A function turning raw FITS values into display bytes.
 
     8-bit files are shown as they are. Otherwise the range is found from a
-    sample of the image; data that is still linear (a dark background with a
-    few bright stars) gets the usual astronomy auto-stretch, the midtones
-    transfer function with the background placed at 25% grey.
+    sample of the image (see _black_white), and data that is still linear gets
+    the astronomy auto-stretch (see _tone). Pixels holding the file's BLANK
+    value are left out of the sample and shown black. A negative BSCALE turns
+    the scale over, so bright stays bright.
     """
     data, planes, bitpix = info["data"], info["planes"], info["bitpix"]
+    blank, invert = info.get("blank"), bool(info.get("invert"))
     if bitpix == 8:
-        return lambda raw: raw
+        return (lambda raw: 255 - raw) if invert else (lambda raw: raw)
     h, w = info["height"], info["width"]
     step = max(1, int(math.sqrt(h * w * planes / 2_000_000)))
     sample = data[:planes, ::step, ::step]
+    if blank is not None:
+        sample = sample[sample != blank]
     base = np.int64(0)
     if bitpix == 64:
         # Unsigned 64-bit files hold their values near -2**63, where even float64
@@ -425,34 +656,27 @@ def fits_stretch(info):
         sample = (sample - base).view(np.uint64)
     sample = np.asarray(sample, np.float64).ravel()
     sample = sample[np.isfinite(sample)]
-    if sample.size == 0:
-        lo, hi, c0, m = 0.0, 1.0, 0.0, 0.5
-    else:
-        lo, hi = float(sample.min()), float(np.percentile(sample, 99.995))
+    lo, hi, c0, m = 0.0, 1.0, 0.0, 0.5
+    if sample.size:
+        if invert:
+            sample = -sample
+        lo, hi = _black_white(sample)
         if hi <= lo:
             hi = lo + 1.0
-        x = np.clip((sample - lo) / (hi - lo), 0, 1)
-        median = float(np.median(x))
-        if median >= 0.1:           # already stretched for display: leave the tones alone
-            c0, m = 0.0, 0.5
-        else:
-            madn = 1.4826 * float(np.median(np.abs(x - median)))
-            c0 = min(max(median - 2.8 * madn, 0.0), 0.999)
-            m = _mtf(0.25, max(median - c0, 1e-6))
-
+        c0, m = _tone(sample, lo, hi)
     # float32 can't tell neighbours apart above 2**24 (unsigned 32-bit files sit
     # near -2**31), so anything wider than 16-bit whole numbers or 32-bit floats
     # has `lo` taken off in float64.
-    wide = np.float32 if bitpix in (16, -32) else np.float64
+    curve = _curve(lo, hi, c0, m, np.float32 if bitpix in (16, -32) else np.float64, invert)
 
     def stretch(values):
+        shown = values
         if bitpix == 64:            # whole-number offset first, as for the sample above
-            values = (np.maximum(values, base).astype(np.int64) - base).view(np.uint64)
-        x = ((values.astype(wide) - lo) / (hi - lo)).astype(np.float32, copy=False)
-        x = np.clip((np.nan_to_num(x) - c0) / (1 - c0), 0, 1)
-        if m != 0.5:
-            x = _mtf(np.float32(m), x)
-        return (x * 255 + 0.5).astype(np.uint8)
+            shown = (np.maximum(values, base).astype(np.int64) - base).view(np.uint64)
+        shown = curve(shown)
+        if blank is not None:
+            shown[values == blank] = 0
+        return shown
 
     if bitpix == 16:                # only 65,536 possible values: look them up
         lut = stretch(np.arange(-32768, 32768, dtype=np.int32))
@@ -460,19 +684,64 @@ def fits_stretch(info):
     return stretch
 
 
+# The numbers that mean white in whole-number pictures of 8, 16, 32 and 64 bits.
+_WHITES = (255.0, 65535.0, 2.0**32 - 1, 2.0**64 - 1)
+
+
+def tiff_stretch(sample, dtype):
+    """A function turning the samples of a floating-point or wide whole-number
+    TIFF (anything but unsigned 8- and 16-bit) into display bytes.
+
+    Such a file doesn't say which number is white, so that is read from a
+    sample of its pixels (black and white points as in _black_white):
+      - floats that all lie within 0..1 are shown with 0 as black and 1 as white;
+      - otherwise white is 255, 65,535, 2**32-1 or 2**64-1 (or a signed type's
+        own highest number) when the brightest pixels come within a factor of
+        two of one of them (the range the numbers were plainly written for),
+        and else the brightest pixels themselves;
+      - black is 0, or the darkest pixels when some are negative; signed whole
+        numbers that reach far below zero are using their type's whole range.
+    Over that range, a picture already made for display (its median at least a
+    tenth of the way up) is shown exactly as stored: no stretch, no gamma. One
+    that is still linear gets the same auto-stretch as FITS (see _tone).
+    """
+    dtype = np.dtype(dtype)
+    sample = np.asarray(sample, np.float64).ravel()
+    sample = sample[np.isfinite(sample)]
+    lo, hi, c0, m = 0.0, 1.0, 0.0, 0.5
+    if sample.size:
+        dark, bright = _black_white(sample)
+        if dtype.kind == "i" and dark < np.iinfo(dtype).min / 16:
+            lo, hi = float(np.iinfo(dtype).min), float(np.iinfo(dtype).max)
+        elif dtype.kind == "f" and bright <= 1.0:
+            lo, hi = min(dark, 0.0), 1.0
+        else:
+            lo = min(dark, 0.0)
+            whites = sorted(_WHITES + ((float(np.iinfo(dtype).max),) if dtype.kind == "i" else ()))
+            hi = next((white for white in whites if white / 2 < bright <= white), bright)
+        if hi <= lo:
+            hi = lo + 1.0
+        c0, m = _tone(sample, lo, hi)
+    # float32 keeps apart every value of the narrow types; the wide ones need float64.
+    return _curve(lo, hi, c0, m, np.float32 if dtype.itemsize <= 2 or dtype == np.float32 else np.float64)
+
+
 def write_fits(path, arr, cancel=None, on_progress=None):
     """8-bit RGB as a FITS cube (3 planes), rows bottom to top as FITS expects."""
     h, w = arr.shape[:2]
 
     def card(key, value, comment=""):
-        text = f"{key:<8}= {value:>20}"
+        text = f"{key:<8}= {value:<20}" if value.startswith("'") else f"{key:<8}= {value:>20}"
         if comment:
             text += f" / {comment}"
         return f"{text:<80}"[:80]
 
-    header = "".join([card("SIMPLE", "T", "conforms to the FITS standard"), card("BITPIX", 8, "8-bit unsigned"),
-                      card("NAXIS", 3), card("NAXIS1", w), card("NAXIS2", h),
-                      card("NAXIS3", 3, "red, green, blue"), f"{'END':<80}"])
+    header = "".join([card("SIMPLE", "T", "conforms to the FITS standard"), card("BITPIX", "8", "8-bit unsigned"),
+                      card("NAXIS", "3"), card("NAXIS1", str(w)), card("NAXIS2", str(h)),
+                      card("NAXIS3", "3", "red, green, blue"),
+                      # Said outright, for the readers that otherwise have to guess which way up.
+                      card("ROWORDER", "'BOTTOM-UP'", "the first row stored is the bottom one"),
+                      f"{'END':<80}"])
     header += " " * (-len(header) % 2880)
     with open(path, "wb") as fh:
         fh.write(header.encode("ascii"))
@@ -481,9 +750,10 @@ def write_fits(path, arr, cancel=None, on_progress=None):
             for top in range(h, 0, -rows):
                 if cancel is not None and cancel.is_set():
                     raise Cancelled()
-                fh.write(np.ascontiguousarray(arr[max(0, top - rows):top, :, plane][::-1]).data)
+                first = max(0, top - rows)
+                fh.write(np.ascontiguousarray(arr[first:top, :, plane][::-1]).data)
                 if on_progress is not None:
-                    on_progress(100 * (plane + 1 - top / h + rows / h) / 3)
+                    on_progress(100 * (plane + (h - first) / h) / 3)
         fh.write(b"\0" * (-(3 * h * w) % 2880))
 
 

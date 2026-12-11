@@ -180,10 +180,31 @@ def _half(a):
     return s.astype(np.uint8)
 
 
+_TIFF_MAGIC = (b"II*\0", b"MM\0*", b"II+\0", b"MM\0+")   # classic and BigTIFF, either byte order
+# The TIFF compressions the libvips that ships with this app can read (found by
+# trying each: it has no zstd, LZMA, JPEG 2000, JPEG XL, PNG, LERC or JPEG XR).
+_VIPS_TIFF = {getattr(tifffile.COMPRESSION, name) for name in (
+    "NONE", "CCITTRLE", "CCITT_T4", "CCITT_T6", "LZW", "JPEG", "ADOBE_DEFLATE", "DEFLATE",
+    "PACKBITS", "WEBP")}
+
+
+def _vips_open(path, **options):
+    """Open a file with libvips so that damage is an error. Left to itself it only
+    logs a warning and hands back black wherever it could not decode. TIFFs are
+    opened without its 50 MB cap on one strip, which any large picture saved as
+    a single strip is over."""
+    with open(path, "rb") as fh:
+        if fh.read(4) in _TIFF_MAGIC:
+            options["unlimited"] = True
+    return pyvips.Image.new_from_file(path, fail_on="error", **options)
+
+
 def _to_srgb8(img):
-    """Any libvips image as 3-band 8-bit."""
+    """Any libvips image as 3-band 8-bit, transparency laid on the page colour."""
     if img.hasalpha():
-        img = img.flatten(background=[0, 0, 0])
+        # The page in the image's own numbers: 16-bit pictures count to 65,535, linear floats to 1.
+        top = {"rgb16": 257, "grey16": 257, "scrgb": 1 / 255}.get(img.interpretation, 1)
+        img = img.flatten(background=[c * top for c in formats.PAGE])
     if img.bands != 3 or img.format != "uchar":
         try:
             img = img.colourspace("srgb")
@@ -206,6 +227,86 @@ def _forget_frames(exc):
         seen.add(id(exc))
         traceback.clear_frames(exc.__traceback__)
         exc = exc.__cause__ or exc.__context__
+
+
+def _tiff_data_end(page):
+    """The byte in its file where a TIFF page's pixel data ends, going by the
+    strips or tiles it lists. More than the file's size: the file was cut short."""
+    count = min(len(page.dataoffsets), len(page.databytecounts))
+    if not count:
+        return 0
+    # As floats: a damaged tag can claim sizes whose sum no 64-bit whole number holds.
+    starts = np.array(page.dataoffsets[:count], np.float64)
+    sizes = np.array(page.databytecounts[:count], np.float64)
+    if (page.compression == tifffile.COMPRESSION.NONE and not page.is_tiled and page.rowsperstrip
+            and page.bitspersample % 8 == 0):
+        # An uncompressed strip is as long as its rows, whatever the tag says
+        # (old programs wrote the full strip size for a short last strip too).
+        per_row = page.imagewidth * page.bitspersample // 8
+        if page.planarconfig == tifffile.PLANARCONFIG.CONTIG:
+            per_row *= page.samplesperpixel
+        strips = -(-page.imagelength // page.rowsperstrip)      # in each plane
+        rows = np.minimum(page.rowsperstrip, page.imagelength - np.arange(count) % strips * page.rowsperstrip)
+        sizes = np.minimum(sizes, rows * float(per_row))
+    return int(np.max(np.where(sizes > 0, starts + sizes, 0)))
+
+
+def _high_bytes(a):
+    """The top byte of every 16-bit sample: the picture at 8 bits, with no arithmetic
+    and (unless the samples are scattered in memory, as planes stored apart are) no copy."""
+    return np.ascontiguousarray(a).view(np.uint8)[..., (1 if a.dtype.str.startswith("<") else 0)::2]
+
+
+def _tiff_pixels(dtype, depth, samples, colours, alpha, premultiplied, stretch):
+    """A function bringing decoded TIFF rows (rows, columns, samples) to what goes
+    into the picture: 8 bits, the colour channels only (a lone grey channel
+    spreads over red, green and blue as it is written), laid on the page colour
+    where there is alpha. None when the rows are the picture already.
+
+    alpha: index of the alpha sample, or None; other samples past the colour
+           ones (a saved selection, infrared, depth) are not transparency and
+           are left out
+    stretch: for floats and wide whole numbers, formats.tiff_stretch's function
+    """
+    plain = dtype == np.uint8 and depth == 8
+    if plain and samples == colours == 3 and alpha is None:
+        return None
+    wanted = colours + (alpha is not None)
+    pick = slice(0, wanted) if alpha in (None, colours) else list(range(colours)) + [alpha]
+
+    def convert(rows):
+        rows = rows[:, :, pick]
+        if stretch is not None:
+            colour = stretch(rows[:, :, :colours])
+            if alpha is None:
+                return colour
+            # Alpha in such a file: 0..1 in floats, the type's whole range in whole numbers.
+            top = 1.0 if dtype.kind == "f" else float(np.iinfo(dtype).max)
+            cover = np.clip(np.nan_to_num(rows[:, :, colours:].astype(np.float64)) * (255 / top) + 0.5, 0, 255)
+            rows = np.concatenate([colour, cover.astype(np.uint8)], 2)
+        elif dtype == np.uint16 and depth == 16:
+            rows = _high_bytes(rows)
+        elif not plain:     # 2, 4, 10, 12 ... bits: scaled up to the full range
+            return formats.to_rgb8(rows, depth, premultiplied)[0]
+        return rows if alpha is None else formats.to_rgb8(rows, None, premultiplied)[0]
+    return convert
+
+
+def _vips_shows(path):
+    """Whether libvips, streaming a file from disk, gives the picture the loader
+    shows. Not so for some TIFFs (see ImageStore._tiff_facts)."""
+    with open(path, "rb") as fh:
+        if fh.read(4) not in _TIFF_MAGIC:
+            return True
+    probe = ImageStore(path)
+    try:
+        with tifffile.TiffFile(path) as tif:
+            probe._tiff_facts(tif)
+    except formats.Damaged:
+        raise
+    except Exception:
+        pass    # libvips will say what is wrong with it
+    return probe._vips_ok
 
 
 def _upright(a, turn):
@@ -249,8 +350,33 @@ class ImageStore:
         self.how = ""             # how it was loaded, for the status line
         self._lock = threading.Lock()
         self._bands_left = 0
+        self._vips_ok = True      # libvips would show this file as it should look
 
     # -- opening -------------------------------------------------------------
+
+    def _first_look(self):
+        """The file's first bytes. A file that is missing, locked or empty is
+        refused here, in plain words, before any reader has its own say."""
+        try:
+            with open(self.path, "rb") as fh:
+                head = fh.read(16)
+        except FileNotFoundError:
+            raise FileNotFoundError("This file is no longer there. It may have been moved, renamed or "
+                                    "deleted, or its drive unplugged.") from None
+        except PermissionError:
+            if os.path.isdir(self.path):
+                raise ValueError("This is a folder, not a picture.") from None
+            raise PermissionError("This file can't be read just now: another program has it open and "
+                                  "isn't sharing it, or you don't have permission to read it. Close it "
+                                  "in the other program (or wait until that has finished saving) and "
+                                  "try again.") from None
+        except OSError as exc:
+            raise OSError(f"Windows couldn't read this file ({exc.strerror or exc}). Check that its "
+                          "drive is connected and try again.") from None
+        if not head:
+            raise formats.Damaged("This file is empty (0 bytes): there is no picture in it. It was "
+                                  "probably not saved or copied completely, so get a fresh copy.")
+        return head
 
     @classmethod
     def open(cls, path, workers=None, ram=None):
@@ -263,22 +389,25 @@ class ImageStore:
         workers = workers or worker_count()
         ram = ram if ram is not None else available_ram()
         ext = os.path.splitext(self.path)[1].lower()
-        order = [self._plan_tiff, self._plan_png, self._plan_fits, self._plan_vips,
+        is_tiff = self._first_look()[:4] in _TIFF_MAGIC
+        order = [lambda: self._plan_tiff(workers, ram), self._plan_png,
+                 lambda: self._plan_fits(workers, ram), self._plan_vips,
                  lambda: self._plan_array(workers, ram)]
+        if is_tiff:
+            order.insert(4, lambda: self._plan_whole_tiff(workers, ram))
         if ext in formats.ARRAY_FIRST:
             order.insert(0, order.pop())
         plan, problems = None, []
         for planner in order:
             try:
                 plan = planner()
-            except (MemoryError, formats.Damaged) as exc:
-                _forget_frames(exc)     # so the reader lets go of the file now
-                raise
             except Exception as exc:
                 # Keep the reason, not the reader's stack: its frames hold the file
                 # open (libvips, Pillow), and through this list would hold this
                 # store too, until the garbage collector next came round.
                 _forget_frames(exc)
+                if isinstance(exc, (MemoryError, formats.Damaged)) or getattr(exc, "final", False):
+                    raise               # no other reader would do better
                 problems.append(exc.with_traceback(None))
             if plan is not None:
                 break
@@ -286,6 +415,14 @@ class ImageStore:
             # "No room for it" says the most; then the array decoders' reasons, then libvips'.
             error = (next((p for p in problems if isinstance(p, formats.TooBig)), None)
                      or next((p for p in problems if isinstance(p, ValueError)), None) or problems[0])
+            if is_tiff and not isinstance(error, formats.TooBig):
+                # Every reader has turned down a file that starts like a TIFF.
+                note = next((str(p).strip().splitlines()[0][:160] for p in problems if str(p).strip()), "")
+                error = formats.Damaged(
+                    "This TIFF file can't be opened: it is damaged, or it has not been completely "
+                    "saved or copied yet. If another program is still writing it, wait for that to "
+                    "finish and try again; otherwise get a fresh copy of the file."
+                    + (f"\n(What the reader said: {note})" if note else ""))
             try:
                 raise error
             finally:
@@ -323,98 +460,221 @@ class ImageStore:
         threading.Thread(target=self._load, args=(plan, workers), daemon=True).start()
         return self
 
-    def _plan_tiff(self):
-        """A parallel plan for a grey or RGB TIFF of 8 or 16 bits, or None."""
+    def _tiff_facts(self, tif):
+        """What each TIFF reader here needs to know about the first page, read
+        into this store. Returns (page, colour channels, index of the alpha
+        sample or None, whether that alpha is premultiplied, orientation 1-8)."""
+        page = tif.pages[0]
+        self.height, self.width = int(page.imagelength), int(page.imagewidth)
+        # The file's real depth: 10 or 12 bits arrive inside 16-bit numbers, 2 or 4 inside 8.
+        self.bits = int(page.bitspersample)
+        tag = page.tags.get("InterColorProfile")
+        self.icc = bytes(tag.value) if tag is not None else None
+        try:
+            # TIFF 6.0: a resolution with no unit recorded is per inch.
+            unit = page.tags["ResolutionUnit"].value if "ResolutionUnit" in page.tags else 2
+            xres = page.tags["XResolution"].value
+            self.ppi = sane_ppi(xres[0] / xres[1] * {2: 1.0, 3: 2.54}[int(unit)])
+        except Exception:
+            self.ppi = None
+        end, size = _tiff_data_end(page), os.path.getsize(self.path)
+        if end > size:
+            raise formats.incomplete("TIFF", size, end)
+        kind = tifffile.PHOTOMETRIC
+        colours = {kind.RGB: 3, kind.YCBCR: 3, kind.SEPARATED: 4}.get(page.photometric, 1)
+        self.grey = colours == 1 and page.photometric != kind.PALETTE
+        # ExtraSamples says what each sample past the colour ones is: 2 is alpha,
+        # 1 alpha already multiplied into the colour ("associated"). Anything
+        # else is not transparency.
+        extra = [int(e) for e in page.extrasamples]
+        alpha = next((colours + i for i, e in enumerate(extra) if e in (1, 2)), None)
+        premultiplied = alpha is not None and extra[alpha - colours] == 1
+        # libvips can't decode some files at all, and shows others differently
+        # from the readers here: it clips floats and wide numbers instead of
+        # finding their range, and takes any fourth sample for transparency.
+        samples, dtype = page.samplesperpixel, page.dtype
+        ours = page.photometric in (kind.RGB, kind.MINISBLACK) and dtype is not None and dtype.kind in "uif"
+        self._vips_ok = (
+            page.compression in _VIPS_TIFF
+            and self.bits in (1, 2, 4, 8, 16, 32, 64)      # (10, 12 and 14 bits are beyond it as well)
+            and not (page.is_tiled and samples > 1 and page.planarconfig != tifffile.PLANARCONFIG.CONTIG)
+            and not (ours and (dtype not in (np.uint8, np.uint16)
+                               or (samples > colours and (alpha, samples) != (colours, colours + 1)))))
+        turn = page.tags.get("Orientation")
+        turn = int(turn.value) if turn is not None else 1
+        return page, colours, alpha, premultiplied, turn if 2 <= turn <= 8 else 1
+
+    def _plan_tiff(self, workers, ram):
+        """A parallel plan for a grey or RGB TIFF, or None when the picture has to
+        come from libvips or from tifffile whole (see _plan_whole_tiff)."""
         try:
             tif = tifffile.TiffFile(self.path)
         except Exception:
             return None
+        plan = None
         try:
-            page = tif.pages[0]
-            samples = page.samplesperpixel
-            usable = (page.photometric in (tifffile.PHOTOMETRIC.RGB, tifffile.PHOTOMETRIC.MINISBLACK)
-                      and page.dtype in (np.uint8, np.uint16) and 1 <= samples <= 4
-                      and (samples == 1 or page.planarconfig == tifffile.PLANARCONFIG.CONTIG)
-                      and len(page.shape) in (2, 3))
-            turn = page.tags.get("Orientation")
-            if turn is not None and int(turn.value) != 1:
-                usable = False   # stored sideways (rare in TIFF): the libvips path turns it
-            if not usable:
-                tif.close()
-                return None
-            self.height, self.width = page.shape[:2]
-            # The file's real depth: 10 or 12 bits arrive inside 16-bit numbers, 2 or 4 inside 8.
-            self.bits = int(page.bitspersample)
-            self.streamable = True
-            tag = page.tags.get("InterColorProfile")
-            self.icc = bytes(tag.value) if tag is not None else None
-            try:
-                unit = page.tags["ResolutionUnit"].value
-                xres = page.tags["XResolution"].value
-                per_unit = xres[0] / xres[1]
-                self.ppi = sane_ppi(per_unit * {2: 1.0, 3: 2.54}[int(unit)])
-            except Exception:
-                self.ppi = None
-            colours = 3 if page.photometric == tifffile.PHOTOMETRIC.RGB else 1
-            if samples < colours:
-                tif.close()
-                return None
-            plain = colours == samples == 3 and page.dtype == np.uint8 and self.bits == 8
-            # A channel past the colour ones is transparency, flattened onto black.
-            # Associated (premultiplied) alpha is already multiplied into the colour,
-            # so on black the colour channels are the picture: leave that channel out.
-            straight = samples > colours and tuple(page.extrasamples)[:1] != (1,)
-            keep = colours + (1 if straight else 0)
-            self.grey = colours == 1
-
-            if (plain and page.compression == tifffile.COMPRESSION.NONE and not page.is_tiled
-                    and page.is_contiguous and page.predictor == 1):
-                offset = page.dataoffsets[0]
-                tif.close()
-                self.band_h = BAND
-                self.how = "uncompressed TIFF"
-                return {"kind": "raw", "offset": offset}
-
-            seg_h = page.tilelength if page.is_tiled else min(page.rowsperstrip, self.height)
-            # Every strip (or tile) the height calls for must be listed. A file that
-            # claims more rows than it has strips for is damaged or hostile (a few
-            # bytes can claim billions of rows, one task per band): leave it to libvips.
-            across = -(-self.width // page.tilewidth) if page.is_tiled else 1
-            if min(len(page.dataoffsets), len(page.databytecounts)) < -(-self.height // seg_h) * across:
-                tif.close()
-                return None
-            band_h = math.lcm(seg_h, BAND)
-            by_rows = band_h > 4096
-            if by_rows:
-                # Strips (or tile rows) whose height shares no handy multiple with
-                # the pyramid's bands are decoded one task each, and a band's
-                # pyramid is built once every strip touching it has landed.
-                if seg_h > 4096:
-                    tif.close()   # e.g. one giant compressed strip: nothing to run in parallel
-                    return None
-                band_h = BAND
-            # Make sure this build can decode the compression before committing to it.
-            first = next((i for i, n in enumerate(page.databytecounts) if n), None)
-            if first is not None:
-                with open(self.path, "rb") as fh:
-                    start = page.dataoffsets[first]
-                    # read(n) reserves n bytes up front, and the tag can claim far
-                    # more than the file holds.
-                    room = max(0, os.fstat(fh.fileno()).st_size - start)
-                    fh.seek(start)
-                    page.decode(fh.read(min(page.databytecounts[first], room)), first)
-            self.band_h = band_h
-            depth = "" if self.bits == 8 else f"{self.bits}-bit "
-            self.how = f"{depth}{page.compression.name.replace('ADOBE_', '').lower()} TIFF"
-            # Memory one worker needs beyond the picture itself: a decoded strip or
-            # tile, and as much again while that is brought to 8-bit RGB.
-            piece = seg_h * (page.tilewidth if page.is_tiled else self.width) * samples * page.dtype.itemsize
-            return {"kind": "tiff", "tif": tif, "page": page, "seg_h": seg_h, "plain": plain,
-                    "keep": keep, "depth": self.bits, "by_rows": by_rows,
-                    "scratch": piece if plain else 2 * piece}
+            plan = self._tiff_plan(tif, workers)
+        except (MemoryError, formats.Damaged):
+            raise
         except Exception:
-            tif.close()
+            plan = None      # nothing this reader can use: the next one will say what is wrong
+        finally:
+            if plan is None or plan.get("tif") is None:
+                tif.close()
+        return plan
+
+    def _tiff_plan(self, tif, workers):
+        page, colours, alpha, premultiplied, turn = self._tiff_facts(tif)
+        samples, dtype = page.samplesperpixel, page.dtype
+        kind = tifffile.PHOTOMETRIC
+        simple = (page.photometric in (kind.RGB, kind.MINISBLACK) and dtype is not None
+                  and dtype.kind in "uif" and samples >= colours and len(page.shape) in (2, 3))
+        wide = simple and dtype not in (np.uint8, np.uint16)   # floats, 32- and 64-bit, signed numbers
+        planar = samples > 1 and page.planarconfig != tifffile.PLANARCONFIG.CONTIG
+        if not simple or planar or turn != 1:
             return None
+        self.streamable = self._vips_ok     # whether a later save may read the file through libvips
+        height, width = self.height, self.width
+        compression = page.compression.name.replace("ADOBE_", "").replace("NONE", "uncompressed").lower()
+        depth = "" if self.bits == 8 else f"{self.bits}-bit float " if dtype.kind == "f" else f"{self.bits}-bit "
+
+        def pixels(sample):
+            stretch = formats.tiff_stretch(sample(), dtype) if wide else None
+            return _tiff_pixels(dtype, self.bits, samples, colours, alpha, premultiplied, stretch)
+
+        if (page.compression == tifffile.COMPRESSION.NONE and not page.is_tiled and page.predictor == 1
+                and self.bits == dtype.itemsize * 8 and page.is_contiguous):
+            # Stored as plain numbers in one run: mapped straight from the file,
+            # whatever the height of its strips.
+            mapping = (dtype.newbyteorder(tif.byteorder), page.dataoffsets[0], (height, width, samples))
+            need = mapping[1] + height * width * samples * dtype.itemsize
+            if need > os.path.getsize(self.path):
+                raise formats.incomplete("TIFF", os.path.getsize(self.path), need)
+
+            def sample():
+                step = max(1, int(math.sqrt(height * width * colours / 2_000_000)))
+                return np.array(np.memmap(self.path, mapping[0], "r", mapping[1], mapping[2])[::step, ::step, :colours])
+
+            self.band_h = BAND
+            self.how = "uncompressed TIFF" if self.bits == 8 else f"{depth}uncompressed TIFF"
+            # A worker's own share: nothing for 8 bits, a band's floats and their workings otherwise.
+            convert = pixels(sample)
+            return {"kind": "raw", "mapping": mapping, "convert": convert,
+                    "scratch": 0 if convert is None else BAND * width * max(samples, 3) * (24 if wide else 4)}
+
+        seg_h = page.tilelength if page.is_tiled else min(page.rowsperstrip, height)
+        # Every strip (or tile) the height calls for must be listed. A file that
+        # claims more rows than it has strips for is damaged or hostile (a few
+        # bytes can claim billions of rows, one task per band): leave it to libvips.
+        across = -(-width // page.tilewidth) if page.is_tiled else 1
+        if min(len(page.dataoffsets), len(page.databytecounts)) < -(-height // seg_h) * across:
+            return None
+        band_h = math.lcm(seg_h, BAND)
+        by_rows = band_h > 4096
+        if by_rows:
+            # Strips (or tile rows) whose height shares no handy multiple with
+            # the pyramid's bands are decoded one task each, and a band's
+            # pyramid is built once every strip touching it has landed.
+            if seg_h > 4096:
+                return None   # e.g. one giant compressed strip: nothing to run in parallel
+            band_h = BAND
+        listed = [i for i, n in enumerate(page.databytecounts) if n]
+
+        def decoded(i):
+            """Strip or tile i, cut to the part inside the picture: (rows, columns, samples)."""
+            with open(self.path, "rb") as fh:
+                start = page.dataoffsets[i]
+                # read(n) reserves n bytes up front, and the tag can claim far
+                # more than the file holds.
+                room = max(0, os.fstat(fh.fileno()).st_size - start)
+                fh.seek(start)
+                seg, (_, _, y, x, _), shape = page.decode(fh.read(min(page.databytecounts[i], room)), i)
+            if seg is None:
+                return np.empty((0, 0, samples), dtype)
+            return seg.reshape(shape[-3], shape[-2], shape[-1])[:height - y, :width - x]
+
+        def sample():
+            """Values from up to 64 strips or tiles spread evenly over the picture
+            (a compressed file can't be dipped into any more finely)."""
+            few = sorted({listed[round(k * (len(listed) - 1) / 63)] for k in range(64)}) if listed else []
+
+            def some(i):
+                seg = decoded(i)[:, :, :colours].reshape(-1, colours)
+                return np.array(seg[::max(1, len(few) * len(seg) * colours // 2_000_000)], np.float64).ravel()
+            with ThreadPoolExecutor(max(1, min(workers, len(few)))) as pool:
+                return np.concatenate(list(pool.map(some, few)) or [np.empty(0)])
+
+        convert = pixels(sample)
+        if listed and not wide:
+            decoded(listed[0])   # make sure this build can decode the compression before committing to it
+        self.band_h = band_h
+        self.how = f"{depth}{compression} TIFF"
+        # Memory one worker needs beyond the picture itself: a decoded strip or
+        # tile, and what bringing it to 8-bit RGB takes on top (floats most of all).
+        piece = seg_h * (page.tilewidth if page.is_tiled else width) * samples * dtype.itemsize
+        return {"kind": "tiff", "tif": tif, "page": page, "seg_h": seg_h, "convert": convert,
+                "by_rows": by_rows, "scratch": piece * (1 if convert is None else 4 if wide else 2)}
+
+    def _plan_whole_tiff(self, workers, ram):
+        """The last word on TIFFs: tifffile decodes the whole first page in one go,
+        whatever its layout (planes stored apart in tiles, pictures stored
+        sideways, every compression imagecodecs knows), and the finished
+        pixels come back with the plan. Needs room for the decoded page."""
+        with tifffile.TiffFile(self.path) as tif:
+            page, colours, alpha, premultiplied, turn = self._tiff_facts(tif)
+            kind, samples, dtype = tifffile.PHOTOMETRIC, page.samplesperpixel, page.dtype
+            if dtype is None or samples < colours or page.photometric not in (
+                    kind.RGB, kind.MINISBLACK, kind.MINISWHITE, kind.PALETTE, kind.SEPARATED, kind.YCBCR):
+                raise ValueError("this TIFF's colour model is not one tifffile's pixels can be shown from")
+            height, width = self.height, self.width
+            formats._check_room(width, height, samples * dtype.itemsize, ram * RAM_SHARE, "TIFF")
+            # As (rows, columns, samples), whichever way round the file keeps them.
+            raw = page.asarray(maxworkers=workers).reshape(page.shaped)[:, 0]
+            raw = np.moveaxis(raw, 0, 2).reshape(height, width, -1)
+            dtype, samples = raw.dtype, raw.shape[2]   # (a JPEG-compressed page is RGB by now)
+            if page.photometric == kind.PALETTE:
+                table = page.colormap
+                raw = (table >> 8 if table.max() > 255 else table).astype(np.uint8).T[raw[:, :, 0]]
+                dtype, samples, colours, alpha, self.bits = raw.dtype, 3, 3, None, 8
+            elif page.photometric == kind.MINISWHITE:   # 0 is white: turn the scale over
+                raw = ~raw if dtype.kind == "b" else ((1 << self.bits) - 1 - raw).astype(dtype) \
+                    if dtype.kind == "u" else -raw
+            elif page.photometric == kind.YCBCR:
+                colours, alpha = min(samples, 3), None
+            if dtype.kind == "b":       # one bit a pixel: 0 and 1 in bytes, scaled up with the other low depths
+                raw, dtype = raw.view(np.uint8), np.dtype(np.uint8)
+            wide = dtype not in (np.uint8, np.uint16)
+            if page.photometric == kind.SEPARATED:
+                if wide or self.bits != dtype.itemsize * 8:
+                    raise ValueError("CMYK is read at 8 or 16 bits only")
+                # Inks (cyan, magenta, yellow, black) to light, the plain way: no profile is applied.
+                ink = raw[:, :, :4] if dtype == np.uint8 else _high_bytes(np.ascontiguousarray(raw[:, :, :4]))
+                paper = 255 - ink.astype(np.uint16)
+                pixels = ((paper[:, :, :3] * paper[:, :, 3:] + 127) // 255).astype(np.uint8)
+                self.icc = None      # a CMYK profile no longer describes these pixels
+            else:
+                step = max(1, int(math.sqrt(height * width * colours / 2_000_000)))
+                stretch = formats.tiff_stretch(raw[::step, ::step, :colours], dtype) if wide else None
+                convert = _tiff_pixels(dtype, self.bits, samples, colours, alpha, premultiplied, stretch)
+                if convert is None:
+                    pixels = np.ascontiguousarray(raw)
+                else:
+                    pixels = np.empty((height, width, 3), np.uint8)
+
+                    def band(y0):
+                        pixels[y0:y0 + BAND] = convert(raw[y0:y0 + BAND])
+                    with ThreadPoolExecutor(workers) as pool:
+                        list(pool.map(band, range(0, height, BAND)))
+            del raw
+            if turn != 1:
+                pixels = np.ascontiguousarray(_upright(pixels, turn))
+                self.height, self.width = pixels.shape[:2]
+            compression = page.compression.name.replace("ADOBE_", "").replace("NONE", "uncompressed").lower()
+            depth = "" if self.bits == 8 else f"{self.bits}-bit float " if dtype.kind == "f" else f"{self.bits}-bit "
+            self.band_h = BAND
+            self.streamable = False
+            self.how = f"{depth}{compression} TIFF read whole"
+            return {"kind": "array", "pixels": pixels}
 
     def _plan_png(self):
         """A PNG written by this app can be read back on every core."""
@@ -431,17 +691,24 @@ class ImageStore:
         return {"kind": "png", "slabs": info["slabs"],
                 "scratch": self.band_h * (1 + self.width * 3)}
 
-    def _plan_fits(self):
+    def _plan_fits(self, workers, ram):
         with open(self.path, "rb") as fh:
             if fh.read(6) != b"SIMPLE":
                 return None
-        info = formats.fits_open(self.path)
+        try:
+            info = formats.fits_open(self.path, budget=ram * RAM_SHARE, threads=workers)
+        except Exception as exc:
+            # It is a FITS file, so this is the last word on it. The other
+            # readers would only show a table's bytes as a tiny picture, or
+            # the first plane of a colour cube in grey.
+            exc.final = True
+            raise
         self.width, self.height = info["width"], info["height"]
         self.bits = abs(info["bitpix"])
         self.icc = self.ppi = None
         self.grey = False   # no profile to read it through, so one plane is simply R = G = B
         self.band_h = BAND
-        self.how = f"{self.bits}-bit FITS"
+        self.how = f"{self.bits}-bit FITS" + ("" if isinstance(info["data"], np.memmap) else ", unpacked")
         # A worker's own share: the band's raw numbers as float64, and the stretch's workings.
         return {"kind": "fits", "info": info, "scratch": BAND * self.width * 16}
 
@@ -455,12 +722,14 @@ class ImageStore:
         return {"kind": "array", "pixels": pixels}
 
     def _plan_vips(self):
+        if not self._vips_ok:
+            return None     # a TIFF libvips can't decode, or would show with the wrong tones
         claim = formats.png_size_impossible(self.path)
         if claim:
             raise formats.Damaged(f"The file says the picture is {claim[0]:,} x {claim[1]:,} px, but "
                                   "the file is far too small to hold that many pixels. It is damaged "
                                   "or only partly downloaded: get a fresh copy of it.")
-        img = pyvips.Image.new_from_file(self.path)
+        img = _vips_open(self.path)
         loader = img.get("vips-loader") if img.get_typeof("vips-loader") else "libvips"
         if loader.startswith("svgload") and max(img.width, img.height) > SVG_MAX_SIDE:
             # A drawing has no pixel size of its own, and a few bytes can ask
@@ -490,6 +759,8 @@ class ImageStore:
             tif.close()
         try:
             plan = self._plan_vips()
+            if plan is None:
+                raise ValueError("libvips can't show this file as it should look")
         except formats.Damaged:
             raise
         except Exception as exc:
@@ -503,6 +774,9 @@ class ImageStore:
     def _allocate(self, ram, pixels=None):
         w, h = self.width, self.height
         deepest = max(0, min(MAX_LEVELS, int(math.log2(max(1, max(w, h) / 256)))))
+        # A very long, thin picture runs out of rows (or columns) to halve before
+        # its long side is small: stop at the last level with a pixel in it.
+        deepest = min(deepest, int(math.log2(max(1, min(w, h)))))
         sizes = [(h >> k) * (w >> k) * 3 for k in range(deepest + 1)]
         top = 0
         while pixels is None and top < deepest and sum(sizes[top:]) > ram * RAM_SHARE:
@@ -545,12 +819,20 @@ class ImageStore:
             bands = range(len(self.band_done))
             with ThreadPoolExecutor(workers) as pool:
                 if plan["kind"] == "vips":
-                    self._load_vips(pool, tasks, plan.get("turn", 1))
+                    try:
+                        self._load_vips(pool, tasks, plan.get("turn", 1))
+                    except pyvips.Error as exc:
+                        self._load_again(pool, tasks, workers, exc)
                 else:
                     if plan["kind"] == "raw":
-                        raw = np.memmap(self.path, np.uint8, "r", plan["offset"],
-                                        (self.height, self.width, 3))
-                        fill = lambda target, y0, y1: np.copyto(target, raw[y0:y1])
+                        kind, offset, shape = plan["mapping"]
+                        raw = np.memmap(self.path, kind, "r", offset, shape)
+                        convert = plan["convert"]
+                        if convert is None:     # 8-bit RGB: the file's bytes are the picture
+                            fill = lambda target, y0, y1: np.copyto(target, raw[y0:y1])
+                        else:
+                            def fill(target, y0, y1):
+                                target[...] = convert(raw[y0:y1])
                     elif plan["kind"] == "array":
                         fill = lambda target, y0, y1: None   # the pixels are in place already
                     elif plan["kind"] == "fits":
@@ -612,14 +894,21 @@ class ImageStore:
         page, seg_h = plan["page"], plan["seg_h"]
         offsets, counts, decode = page.dataoffsets, page.databytecounts, page.decode
         across = math.ceil(self.width / page.tilewidth) if page.is_tiled else 1
-        plain, keep, depth = plan["plain"], plan["keep"], plan["depth"]
+        convert = plan["convert"]
 
         def fill(target, y0, y1):
             first, last = y0 // seg_h * across, math.ceil(y1 / seg_h) * across
             for i in range(first, min(last, len(offsets))):
                 if not counts[i]:
                     continue  # a hole in a sparse file: stays black
-                seg, (_, _, y, x, _), shape = decode(view[offsets[i]:offsets[i] + counts[i]], i)
+                try:
+                    seg, (_, _, y, x, _), shape = decode(view[offsets[i]:offsets[i] + counts[i]], i)
+                except Exception as exc:
+                    row = i // across * seg_h
+                    raise formats.Damaged(
+                        f"Part of this TIFF file is damaged: the pixels from row {row + 1:,} to row "
+                        f"{min(self.height, row + seg_h):,} can't be decoded, so the picture can't be "
+                        "shown whole. Get a fresh copy of the file.") from exc
                 if seg is None:
                     continue
                 seg = seg.reshape(shape[-3], shape[-2], shape[-1])
@@ -630,8 +919,8 @@ class ImageStore:
                 if bottom <= top or cols <= 0:
                     continue
                 seg = seg[top - y:bottom - y, :cols]
-                if not plain:   # grey, not 8 bits deep, or with transparency
-                    seg = formats.to_rgb8(seg[:, :, :keep], depth)[0]
+                if convert is not None:   # grey, not 8 bits deep, or with samples past the colour
+                    seg = convert(seg)
                 target[top - y0:bottom - y0, x:x + cols] = seg
         return fill
 
@@ -674,11 +963,14 @@ class ImageStore:
     def _fits_filler(self, info):
         data, planes, height = info["data"], info["planes"], self.height
         stretch = formats.fits_stretch(info)
+        top_down = info.get("top_down")
 
         def fill(target, y0, y1):
-            # FITS counts rows from the bottom of the picture.
             for c in range(planes):
-                target[::-1, :, c] = stretch(data[c, height - y1:height - y0])
+                if top_down:    # the file says its first row is the top one
+                    target[:, :, c] = stretch(data[c, y0:y1])
+                else:           # FITS counts rows from the bottom of the picture
+                    target[::-1, :, c] = stretch(data[c, height - y1:height - y0])
             if planes == 1:
                 target[:, :, 1] = target[:, :, 0]
                 target[:, :, 2] = target[:, :, 0]
@@ -716,7 +1008,7 @@ class ImageStore:
     def _load_vips(self, pool, futures, turn=1):
         """Anything the fast path can't take: libvips decodes top to bottom on
         one thread, and the pyramid is built on the others as rows arrive."""
-        img = _to_srgb8(pyvips.Image.new_from_file(self.path, access="sequential"))
+        img = _to_srgb8(_vips_open(self.path, access="sequential"))
         if turn != 1:
             # Decode as stored, then turn it upright into place.
             stored = np.frombuffer(img.write_to_memory(), np.uint8)
@@ -739,6 +1031,44 @@ class ImageStore:
                 rows = self.levels[0][y0:y1]
             futures.append(pool.submit(self._pyramid, b, rows))
         self._wait(futures)
+
+    def _load_again(self, pool, tasks, workers, why):
+        """libvips gave up part-way (a damaged file, or a kind of compression it
+        lacks). Rather than leave the rest of the picture black, let the next
+        reader decode it whole and put that in place of what had arrived; when
+        there is no such reader, say in plain words that the file is damaged."""
+        for future in tasks:
+            future.cancel()
+        for future in tasks:
+            if not future.cancelled():
+                future.exception()      # (waits for one already running)
+        tasks.clear()
+        if self.cancelled:
+            return
+        pixels = None
+        if self.top == 0:
+            other = ImageStore(self.path)
+            try:
+                with open(self.path, "rb") as fh:
+                    is_tiff = fh.read(4) in _TIFF_MAGIC
+                plan = (other._plan_whole_tiff if is_tiff else other._plan_array)(workers, available_ram())
+                if (other.width, other.height) == (self.width, self.height):
+                    pixels = plan["pixels"]
+            except Exception as exc:
+                _forget_frames(exc)
+        if pixels is None:
+            said = str(why).strip().splitlines()[-1].strip()[:160] if str(why).strip() else "no reason given"
+            raise formats.Damaged("This file is damaged or incomplete: it can't be read all the way "
+                                  "through, so the picture can't be shown whole. Get a fresh copy of "
+                                  f"the file.\n(What the reader said: {said})") from None
+        np.copyto(self.levels[0], pixels)
+        self.how = other.how
+        with self._lock:
+            self.band_done[:] = False
+            self._bands_left = len(self.band_done)
+        tasks += [pool.submit(self._band, b, lambda target, y0, y1: None)
+                  for b in range(len(self.band_done))]
+        self._wait(tasks)
 
     # -- reading -------------------------------------------------------------
 
@@ -1106,8 +1436,13 @@ def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=
         grey = store.grey
     else:
         path = source
+        if not _vips_shows(path):
+            raise ValueError("This TIFF can't be saved straight from its file: it is of a kind that has "
+                             "to be worked out while it loads (floating-point or 32-bit samples, 10 to 14 "
+                             "bits, extra channels, or a compression that must be unpacked whole). "
+                             "Open it and save from there.")
     if not in_ram:
-        img = pyvips.Image.new_from_file(path, access="sequential")
+        img = _vips_open(path, access="sequential")
         grey = img.bands - (1 if img.hasalpha() else 0) == 1
         # The same road to 8-bit sRGB as the loader takes, so the file matches the screen.
         img = _to_srgb8(img)
