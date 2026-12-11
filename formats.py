@@ -2020,6 +2020,7 @@ class SaveFormat:
     lossless_icc: bool = True   # False: the lossless kind can't carry one (see avif_settings)
     max_side: int = 0        # the format's own size limit in pixels a side, 0 = none that matters
     max_pixels: int = 0      # the format's own limit on width x height, 0 = none
+    lossy_max_pixels: int = 0   # the same for the lossy kind only, where the lossless kind goes further
     memory: float = 0.0      # what the encoder takes while it works, in times the raw pixels (measured)
     memory_lossless: float = 0.0    # the same for the lossless kind, where that differs
     can_cancel: bool = True  # False: the encoder can't be stopped part-way, so a cancel waits for it
@@ -2052,14 +2053,18 @@ SAVE = {f.key: f for f in (
                note="Lossless. Written on all CPU cores."),
     SaveFormat("tiff", "TIFF (lossless, LZW)", ".tif", "array", icc=True, memory=0.2,
                note="Lossless. The safest choice for very large images."),
+    # Lossy WebP: libwebp gives up once its table of block modes passes 512 KB,
+    # which happened from 182 MP (a star field at quality 50) and to everything
+    # at 16383 x 16383; pictures of the hardest kinds all saved at 150 MP. The
+    # lossless kind has no such table and saves at the largest size there is.
     SaveFormat("webp", "WebP", ".webp", "vips", quality=90, lossless=True, icc=True, max_side=16383,
-               memory=1.5, memory_lossless=11,
-               note="Small files for the web. At most 16,383 px a side."),
-    SaveFormat("jxl", "JPEG XL", ".jxl", "array", quality=90, lossless=True, memory=2.2, memory_lossless=2.5,
+               lossy_max_pixels=150_000_000, memory=1.5, memory_lossless=11,
+               note="Small files for the web. At most 16,383 px a side; lossy at most 150 megapixels."),
+    SaveFormat("jxl", "JPEG XL", ".jxl", "array", quality=90, lossless=True, memory=2.3, memory_lossless=2.5,
                can_cancel=False,
                note="Smaller than JPEG at the same quality, or lossless. Newer apps only."),
-    SaveFormat("avif", "AVIF", ".avif", "vips", quality=80, lossless=True, icc=True, lossless_icc=False,
-               max_side=16384, memory=9, memory_lossless=14,
+    SaveFormat("avif", "AVIF", ".avif", "vips", quality=90, lossless=True, icc=True, lossless_icc=False,
+               max_side=16384, memory=14.5, memory_lossless=14.5,      # (lossy was 9 at 4:2:0)
                note="Very small files. Slow to write."),
     SaveFormat("jp2", "JPEG 2000", ".jp2", "array", quality=90, lossless=True, memory=11, can_cancel=False,
                note="Used in archives, cinema and medical imaging."),
@@ -2119,6 +2124,33 @@ PNG_EFFORT = 5                      # dfv_core.dll's PNG writer, 1 (fastest) to 
 TIFF_CLASSIC_MAX = 2_800_000_000    # raw bytes from which a TIFF is written as BigTIFF
 WEBP_LOSSLESS_Q = 0                 # lossless WebP: libwebp's effort setting, not a quality
 JP2_CHECK_MAX = 64_000_000          # pixels up to which a lossless JPEG 2000 is read back before it is kept
+JXL_EFFORT = 5                      # lossy JPEG XL: 12-17% smaller than effort 3 at the same quality,
+                                    # about twice the time (2.6 s for 77 MP); 7 gains nothing more
+JXL_LOSSLESS_EFFORT = 3             # lossless: 2.4% smaller than effort 2, 4 is 60% slower for 0.8%
+AVIF_EFFORT = 3                     # lossy AVIF: 4 takes 3 times as long for the same size
+AVIF_LOSSLESS_EFFORT = 2            # 10-30% faster than 3, which is at most 1.4% smaller
+JP2_SAMPLE = 768                    # side of the nine tiles jp2_level measures
+
+# One quality scale for every lossy format: quality q means "looks like a JPEG
+# of quality q" (libjpeg, colour kept whole, 4:4:4), as SSIM on brightness
+# judges it. Each format's own setting that matches was measured at the
+# Q_KNOTS on a star field, a picture of edges and text, and photographs
+# (median of the three); between knots it is a straight line. Before this,
+# quality 70 meant anything from JPEG 36 to JPEG 96 depending on the format.
+# JPEG and PDF pages use q as it is; JPEG 2000 is measured on each picture
+# (jp2_level), because its setting is a noise level, not a quality.
+Q_KNOTS = (1, 30, 50, 70, 80, 90, 95, 98, 100)
+NATIVE_QUALITY = {
+    "webp": (1, 35, 70, 82, 86, 92, 95, 99, 100),                      # libwebp Q (always 4:2:0)
+    "avif": (1, 30, 43, 55, 66, 80, 88, 95, 100),                      # libvips heifsave Q at 4:4:4
+    "jxr": (0.02, 0.21, 0.42, 0.53, 0.62, 0.77, 0.84, 0.92, 0.98),     # jxrlib level (1.0 is lossless)
+    "jxl": (15.0, 6.1, 3.75, 2.4, 1.8, 1.05, 0.55, 0.28, 0.10),        # libjxl distance at JXL_EFFORT
+}
+
+
+def native_quality(key, q):
+    """The setting format `key`'s own encoder needs for quality q (1-100)."""
+    return float(np.interp(min(100.0, max(1.0, float(q))), Q_KNOTS, NATIVE_QUALITY[key]))
 
 
 def jpeg_settings(q, pixels):
@@ -2149,45 +2181,80 @@ def webp_settings(q, lossless):
         # In this mode libwebp reads Q as how hard to try, not as a quality:
         # passing the quality box's 90 took 3.5 times as long for a file 0.5% smaller.
         return dict(lossless=True, Q=WEBP_LOSSLESS_Q, effort=2)
-    return dict(Q=q, effort=2)
+    # Effort 2 is the knee: 3 and up take 8-10 times as long for a file 6% smaller,
+    # and 0 and 1 fail outright on big pictures (see SaveFormat.lossy_max_pixels).
+    return dict(Q=round(native_quality("webp", q)), effort=2)
 
 
 def avif_settings(q, lossless):
+    # Colour is always kept whole (4:4:4): at 4:2:0 coloured text and fine
+    # coloured detail fell to 28 dB, for files at most 10% smaller.
     # (A lossless AVIF holds the red, green and blue numbers as they are. libvips
     # then writes either a colour profile or the tag that says so, never both,
     # and without the tag Windows' own decoder shows wrong colours: so the
     # lossless kind goes out with no profile, as sRGB. See save_vips.)
-    return dict(compression="av1", Q=q, lossless=bool(lossless), effort=3,
-                subsample_mode="off" if q >= 90 or lossless else "auto")
+    if lossless:
+        return dict(compression="av1", lossless=True, effort=AVIF_LOSSLESS_EFFORT, subsample_mode="off")
+    return dict(compression="av1", Q=round(native_quality("avif", q)), effort=AVIF_EFFORT,
+                subsample_mode="off")
 
 
 def jxl_distance(quality):
-    """libjxl's own quality -> distance mapping (90 -> 1.0, visually lossless)."""
-    if quality >= 100:
-        return 0.0
-    if quality >= 30:
-        return 0.1 + (100 - quality) * 0.09
-    return 53 / 3000 * quality * quality - 23 / 20 * quality + 25
+    """libjxl's distance (its measure of visible loss; 1.0 is about where loss
+    starts to show) for this app's quality scale at JXL_EFFORT."""
+    return native_quality("jxl", quality)
 
 
 def jxl_settings(q, lossless):
     if lossless or q >= 100:
-        return dict(lossless=True, effort=3)
-    return dict(distance=jxl_distance(q), effort=3)
+        return dict(lossless=True, effort=JXL_LOSSLESS_EFFORT)
+    return dict(distance=jxl_distance(q), effort=JXL_EFFORT)
 
 
-def jp2_settings(q, lossless):
+def jp2_level(arr, q):
+    """The level (the signal-to-noise ratio OpenJPEG aims for, in dB) at which
+    a JPEG 2000 of this picture looks like a JPEG of quality q.
+
+    A fixed level means a different quality on every picture: JPEG quality 90
+    reaches 39 dB on a star field and 47 dB on a clean photo. So JPEG at quality
+    q is tried on nine tiles spread over the picture, and JPEG 2000 is asked
+    for 2 dB more than it reached there (at the same ratio JPEG 2000's blurring
+    of fine detail shows more than JPEG's error). Takes about 20 ms."""
+    import imagecodecs
+    h, w = arr.shape[:2]
+    n = JP2_SAMPLE
+    ys = np.linspace(0, max(0, h - n), 3).astype(int)
+    xs = np.linspace(0, max(0, w - n), 3).astype(int)
+    q = int(min(100, max(1, q)))
+
+    def tile_error(yx):
+        tile = np.ascontiguousarray(arr[yx[0]:yx[0] + n, yx[1]:yx[1] + n])
+        back = imagecodecs.jpeg8_decode(imagecodecs.jpeg8_encode(tile, q, subsampling="444"))
+        diff = tile.astype(np.int16) - back
+        return float(np.mean(np.square(diff, dtype=np.float32)))
+
+    # (Every tile is the same size, so the tiles' mean error is the sample's.)
+    with ThreadPoolExecutor(9) as pool:
+        mse = float(np.mean(list(pool.map(tile_error, [(y, x) for y in ys for x in xs]))))
+    return 70.0 if mse <= 0 else min(70.0, 10 * math.log10(255 * 255 / mse) + 2.0)
+
+
+def jp2_settings(q, lossless, arr=None):
+    """arr: the pixels, which a lossy JPEG 2000's level is measured on (jp2_level)."""
     if lossless or q >= 100:
         # mct (OpenJPEG's colour transform) stays off: with it on, the lossless
         # mode wrote files that decode to quite different pixels for some
         # pictures (flat saturated colour next to detail), without any error.
         # Off, the file is as small or smaller.
         return dict(reversible=True, mct=False)
-    return dict(level=26 + q * 0.24)    # level is the signal-to-noise ratio to aim for, in dB
+    if arr is None:
+        raise ValueError("a lossy JPEG 2000's level is measured on the picture: pass arr")
+    return dict(level=jp2_level(arr, q))
 
 
 def jxr_settings(q):
-    return dict(level=q / 100)
+    # Quality 100 is jxrlib's lossless level 1.0, as before; below it the scale's.
+    return dict(level=1.0 if q >= 100 else native_quality("jxr", q))
 
 
 def pdf_settings(q):
@@ -2236,7 +2303,20 @@ def save_vips(fmt, image, path, quality=90, lossless=False):
     if key == "jpeg":
         image.jpegsave(path, **jpeg_settings(q, image.width * image.height))
     elif key == "webp":
-        image.webpsave(path, **webp_settings(q, lossless))
+        said = None
+        try:
+            image.webpsave(path, **webp_settings(q, lossless))
+        except Exception as exc:    # pyvips.Error; out of the except block before raising, see below
+            said = str(exc)
+        if said is not None:
+            # libwebp gives up when its table of block modes passes 512 KB, which
+            # lossy_max_pixels keeps ordinary pictures clear of; its own words are
+            # only "unable to encode". (Raised here, outside the except block, so
+            # the failed save isn't kept alive holding the file open.)
+            if not lossless and "unable to encode" in said:
+                raise ValueError("The WebP encoder gave up on this picture: it is too big or too detailed "
+                                 "for lossy WebP. Tick Lossless, or use JPEG or AVIF, or save a smaller size.")
+            raise RuntimeError(said)
     elif key == "avif":
         image.heifsave(path, **avif_settings(q, lossless))
     elif key == "png":
@@ -2307,7 +2387,7 @@ def save_array(fmt, arr, path, icc=None, ppi=96.0, quality=90, lossless=False, t
         if key == "jxl":
             data = imagecodecs.jpegxl_encode(arr, numthreads=threads, **jxl_settings(q, lossless))
         elif key == "jp2":
-            settings = jp2_settings(q, lossless)
+            settings = jp2_settings(q, lossless, arr)
             data = imagecodecs.jpeg2k_encode(arr, codecformat="jp2", numthreads=threads, **settings)
             if settings.get("reversible") and h * w <= JP2_CHECK_MAX:
                 # "Lossless" has to be true. This encoder has been caught getting it

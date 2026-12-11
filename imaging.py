@@ -145,8 +145,17 @@ def profile_is_srgb(data):
     return _srgb_checks[key]
 
 
+_SRGB_ICC = []
+
+
 def srgb_profile_bytes():
-    return ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    """LittleCMS's sRGB profile, made once with a fixed creation date: LittleCMS
+    stamps the current second into it, so two saves of one picture differed."""
+    if not _SRGB_ICC:
+        data = bytearray(ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes())
+        data[24:36] = b"".join(v.to_bytes(2, "big") for v in (2024, 1, 1, 0, 0, 0))   # (no profile ID to redo)
+        _SRGB_ICC.append(bytes(data))
+    return _SRGB_ICC[0]
 
 
 def sane_ppi(ppi):
@@ -1734,8 +1743,13 @@ def colour_plan(icc, colour, fmt, grey=False, lossless=False):
     return False, icc, f"kept {name}"
 
 
-def check_size(fmt, width, height):
-    """Raise ValueError when a format can't hold a picture this big."""
+def check_size(fmt, width, height, lossless=None):
+    """Raise ValueError when a format can't hold a picture this big.
+
+    lossless: whether the lossless kind was chosen, for a format whose lossy
+    kind has a lower limit (WebP); None when that isn't decided yet, which
+    tests only what holds for both kinds (export_image tests the rest).
+    """
     if fmt.max_side and max(width, height) > fmt.max_side:
         raise ValueError(
             f"{fmt.name} can't hold more than {fmt.max_side:,} px on a side "
@@ -1744,6 +1758,13 @@ def check_size(fmt, width, height):
         raise ValueError(
             f"{fmt.name} can't hold more than {fmt.max_pixels:,} pixels in all "
             f"(this is {width:,} x {height:,} = {width * height:,}). Use TIFF or PNG, or a smaller size.")
+    lossy = not (lossless and fmt.lossless) if lossless is not None else not fmt.lossless
+    if lossy and fmt.lossy_max_pixels and width * height > fmt.lossy_max_pixels:
+        instead = "Tick Lossless, or use " if fmt.lossless else "Use "
+        raise ValueError(
+            f"Lossy {fmt.name} can't hold more than {fmt.lossy_max_pixels / 1e6:,.0f} million pixels "
+            f"(this is {width:,} x {height:,} = {width * height / 1e6:,.0f} million): its encoder gives up "
+            f"on pictures this big. {instead}JPEG or AVIF, or save a smaller size.")
 
 
 def _memory_error(fmt, width, height, lossless, need):
@@ -1936,7 +1957,7 @@ def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=
     if spec.key == "ico" and max(out_w, out_h) > 256:   # an icon is 256 px at most
         shrink = 256 / max(out_w, out_h)
         out_w, out_h = max(1, round(out_w * shrink)), max(1, round(out_h * shrink))
-    check_size(spec, out_w, out_h)
+    check_size(spec, out_w, out_h, lossless)
     if ppi_tag is None:
         if store is not None:
             own = store.ppi
