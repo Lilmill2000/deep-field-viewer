@@ -140,8 +140,15 @@ for label, blob, want, bits in (
         ("CMYK 16 with black", psd(np.concatenate([planes16, np.full((1, H, W), 32896, np.uint16)]), 16, 4),
          (pic.astype(int) * 128 + 127) // 255, 16),
         ("a saved selection is not transparency", psd(np.concatenate([planes, half[None]]), 8, 3), pic, 8),
-        ("transparency of the merged picture", psd(np.concatenate([planes, half[None]]), 8, 3, layers=-1),
-         on_page(pic, half), 8)):
+        # Photoshop stores the merged picture laid on white already: shown as stored ...
+        ("transparency of the merged picture", psd(np.concatenate([np.moveaxis(on_page(pic, half), 2, 0).astype(np.uint8),
+                                                                   half[None]]), 8, 3, layers=-1), on_page(pic, half), 8),
+        ("... at 16 bits too", psd(np.concatenate([np.moveaxis(on_page(pic, half), 2, 0).astype(np.uint16) * 257,
+                                                   half[None].astype(np.uint16) * 257]), 16, 3, layers=-1),
+         on_page(pic, half), 16),
+        # ... and colour another writer left under alpha 0 is not shown.
+        ("colour under no coverage", psd(np.concatenate([planes, zero[None]]), 8, 3, layers=-1),
+         np.full_like(pic, 255), 8)):
     for name in ("sample.psd", "sample.psb"):
         store = opened(put(name, blob))
         assert "Photoshop" in store.how and "Pillow" not in store.how, (label, store.how)
@@ -187,13 +194,19 @@ light = (pic / 255.0).astype(np.float32)
 r, g, b = light[:, :, 0], light[:, :, 1], light[:, :, 2]
 depth, clear = np.full_like(r, 0.3), np.full_like(r, 128 / 255)
 want = curve(light)
+# OpenEXR's colour is premultiplied by its alpha, and the white page shows through in
+# light: what is shown is the curve of (colour + (1 - alpha) x white).
+seen = curve(light * clear[:, :, None] + (1 - clear[:, :, None]))
 for label, channels, expected in (
         ("R G B", {"R": r, "G": g, "B": b}, want),
-        ("R G B A", {"R": r, "G": g, "B": b, "A": clear}, on_page(want, half)),
+        ("R G B A", {"R": r * clear, "G": g * clear, "B": b * clear, "A": clear}, seen),
         ("R G B and depth", {"R": r, "G": g, "B": b, "Z": depth}, want),
         ("a named layer", {"diffuse.R": r, "diffuse.G": g, "diffuse.B": b}, want),
-        ("Blender's layers", {"ViewLayer.Combined.R": r, "ViewLayer.Combined.G": g, "ViewLayer.Combined.B": b,
-                              "ViewLayer.Combined.A": clear, "ViewLayer.Depth.Z": depth}, on_page(want, half)),
+        ("Blender's layers", {"ViewLayer.Combined.R": r * clear, "ViewLayer.Combined.G": g * clear,
+                              "ViewLayer.Combined.B": b * clear, "ViewLayer.Combined.A": clear,
+                              "ViewLayer.Depth.Z": depth}, seen),
+        ("a soft white edge on the white page", {"R": clear, "G": clear, "B": clear, "A": clear},
+         np.full_like(pic, 255)),
         ("colour beside other passes", {"R": r, "G": g, "B": b, "normal.X": depth, "normal.Y": depth, "normal.Z": depth,
                                         "id": depth}, want),
         ("luminance", {"Y": g, "Z": depth}, np.dstack([curve(g)] * 3)),

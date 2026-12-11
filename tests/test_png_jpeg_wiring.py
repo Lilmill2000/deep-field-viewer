@@ -182,10 +182,15 @@ big = put("big.png", pil_png(Image.fromarray(photo(1500, 2000, seed=6))))
 # Not room for the whole picture: libvips reads it a few rows at a time (a pyramid only).
 store = load(big, ram=4_000_000)
 assert store.error is None and store.how == "PNG via libvips" and store.top > 0, (store.how, store.top)
-# Room for the picture but not for the decoder's own working memory: libvips.
+# Room for the picture but little for the decoder's own working memory: dfv_core.dll
+# still decodes it, on as few threads as fit (one streams, in next to nothing).
 need = 2000 * 1500 * 3
-store = load(big, ram=int(need + im.PNG_DECODE_WORK / im.WORK_SHARE * 0.5))
-assert store.error is None and store.how == "PNG via libvips", store.how
+store = load(big, ram=int(need + 40e6 / im.WORK_SHARE))
+assert store.error is None and store.how == ("PNG via libvips" if BARE else "PNG via dfv_core"), store.how
+assert im.png_decode_threads(0) == im.png_decode_threads(20e6) == 1
+assert 1 < im.png_decode_threads(200e6) < im.png_decode_threads(4e9) <= im.PNG_DECODE_THREADS
+for n in range(2, 33):      # the measured need (see png_decode_work) with room to spare
+    assert im.png_decode_work(n) >= {4: 142, 8: 215, 16: 313, 32: 384}.get(n, 0) * 1.05 * 2**20, n
 # Stored turned (an eXIf chunk): libvips, which turns it.
 exif = Image.Exif()
 exif[0x0112] = 6
@@ -262,13 +267,16 @@ middle = (rst[3] + rst[4]) // 2
 del hit[middle:middle + 40]                 # 40 bytes gone from the fourth run of rows
 ours, theirs = both(put("hit.jpg", hit))
 # libjpeg draws what it can of the run and the next one starts afresh at its marker, so the
-# pixels are libvips' own; libvips says nothing of it, the DLL's check does.
+# pixels are libvips' own. The DLL's check finds the damage; libvips hears libjpeg's
+# warning about it, which comes only as the image is freed.
 assert ours.error is None and ours.how == parallel and (ours.full == theirs.full).all(), ours.how
-assert ours.warning == (im.DAMAGED_PART if parallel == "parallel JPEG" else None), ours.warning
+assert ours.warning == im.DAMAGED_PART, ours.warning
 lost = bytearray(good)
 lost[rst[6] + 1] = 0x00                     # a restart marker turned into a stuffed byte
 ours, theirs = both(put("lost.jpg", lost))
 assert ours.how == "JPEG via libvips" and ours.warning == theirs.warning and (ours.full == theirs.full).all()
+# libjpeg's "Corrupt JPEG data" reaches libvips' log only as the image is freed: still heard.
+assert ours.warning == im.DAMAGED_PART, ours.warning
 cutj = good[:int(len(good) * 0.6)]
 ours, theirs = both(put("cut.jpg", cutj))
 assert ours.how == "JPEG via libvips" and ours.warning == theirs.warning == im.DAMAGED_PART

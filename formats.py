@@ -236,9 +236,15 @@ def _check_room(width, height, native, budget, kind):
     native: bytes per pixel the decoder itself needs; 3 more hold the 8-bit RGB
     picture unless the decoder hands exactly that back (native == 3).
     """
+    _check_need(width, height, native if native == 3 else native + 3, budget, kind)
+
+
+def _check_need(width, height, per_pixel, budget, kind, per_row=0):
+    """Raise TooBig when width x height pixels at `per_pixel` bytes each, and
+    `per_row` bytes for each row, are more than `budget` bytes."""
     if budget is None:
         return
-    need = width * height * (native if native == 3 else native + 3)
+    need = width * height * per_pixel + height * per_row
     if need > budget:
         def size(count):
             return f"{count / 1024**3:.1f} GB" if count >= 1024**3 else f"{max(1, round(count / 1024**2)):,} MB"
@@ -393,11 +399,24 @@ def to_rgb8(arr, depth=None, premultiplied=False, linear=None, threads=1):
     cover = _to8(arr.dtype, depth, False)[0] if alpha else None   # transparency is never on a curve
     page = np.array(PAGE, np.uint16)
     out = np.empty((height, width, 3), np.uint8)
+    # Premultiplied floats that count light (OpenEXR): the page is added in light,
+    # before the curve, as light from the page would pass through the pixel. Not
+    # held to the alpha: a glow (colour with no coverage) is legal there.
+    in_light = alpha and premultiplied and linear and arr.dtype.kind == "f"
+    if in_light:
+        light = _to8(np.dtype(np.float32), None, True)[0]
+        page_light = np.array([(c / 255) / 12.92 if c / 255 <= 0.04045 else ((c / 255 + 0.055) / 1.055) ** 2.4
+                               for c in PAGE], np.float32)     # (one grey channel spreads over three with it)
 
     def band(y0, y1):
         rows = arr[y0:y1]
         if not alpha:
             out[y0:y1] = rows if colour is None else colour(rows)      # (one grey channel spreads over three)
+            return
+        if in_light:
+            a = np.clip(np.nan_to_num(rows[:, :, -1:].astype(np.float32)), 0, 1)
+            ink = np.nan_to_num(rows[:, :, :-1].astype(np.float32)) + (1 - a) * page_light
+            out[y0:y1] = light(ink)
             return
         ink, a = rows[:, :, :-1], rows[:, :, -1:]
         ink = ink if colour is None else colour(ink)
@@ -640,8 +659,12 @@ def _codec_jxr(codecs, name, data, head, threads):
 
 def _codec_tga(codecs, name, data, head, threads):
     arr = codecs.tga_decode(data)
-    if arr.ndim == 3 and arr.shape[2] in (2, 4) and not head.get("alpha_bits"):
-        arr = arr[:, :, :-1]        # the header says those bits are unused: they are not transparency
+    if arr.ndim == 3 and arr.shape[2] in (2, 4) and (not head.get("alpha_bits") or not arr[:, :, -1].any()):
+        # The header says those bits are unused: they are not transparency. Nor
+        # are they when every one is clear, which many writers leave them while the
+        # header claims them (one bit in a 16-bit file, eight in a 32-bit one): a
+        # wholly transparent picture is never what was meant.
+        arr = arr[:, :, :-1]
     return Decoded(arr)
 
 
@@ -667,7 +690,8 @@ def _codec_exr(codecs, name, data, head, threads):
         arr = _channels(arr, pick)
     elif arr.ndim == 3 and arr.shape[2] > 4:
         arr = arr[:, :, :3]
-    return Decoded(arr)
+    # OpenEXR's colour is premultiplied by its alpha ("associated"), always.
+    return Decoded(arr, premultiplied=arr.ndim == 3 and arr.shape[2] in (2, 4))
 
 
 def _codec_rgbe(codecs, name, data, head, threads):
@@ -886,6 +910,17 @@ def _read_psd(path, ext, threads, budget):
         return Decoded(_inks_to_rgb8(np.moveaxis(planes, 0, 2), depth, True, threads), kind, bits=depth)
     if mode == 9:
         planes = planes[:1]
+    if keep > used and depth in (8, 16) and PAGE == (255, 255, 255):
+        # Photoshop stores a transparent merged picture already laid on white
+        # (colour x alpha + white x (1 - alpha)), as ImageMagick and psd-tools
+        # know. On this app's white page that is the picture to show, so the
+        # alpha only has to clear what lies under none of it: a writer that
+        # stores colour as it is (straight alpha) can leave anything there.
+        # max(stored, white x (1 - alpha)) does both: Photoshop's values are
+        # never below it, and colour under alpha 0 becomes white. (32-bit
+        # files are left as they are: which light the matte is in is unknown.)
+        top = (1 << depth) - 1
+        planes = np.maximum(planes[:used], (top - planes[used])[None])
     icc = _psd_profile(resources) if mode == 3 else None
     return Decoded(np.moveaxis(planes, 0, 2), kind, icc=icc)
 
@@ -959,6 +994,77 @@ def _read_pam(path, ext, threads, budget):
     return Decoded(data, "PAM", depth=depth)
 
 
+ICON_MAX_SIDE = 4096    # px: no real icon comes near it (Windows' largest is 256, macOS' 1024)
+
+
+def _stream_size(blob):
+    """(width, height) a PNG, JPEG 2000 or BMP-style picture inside an icon says
+    it is, from its own header, or None when that can't be told."""
+    if blob[:8] == b"\x89PNG\r\n\x1a\n" and len(blob) >= 24:
+        return struct.unpack_from(">II", blob, 16)
+    if blob[:4] == b"\xff\x4f\xff\x51" and len(blob) >= 24:     # a JPEG 2000 codestream: its SIZ marker
+        width, height, left, top = struct.unpack_from(">IIII", blob, 8)
+        return max(0, width - left), max(0, height - top)
+    if blob[4:8] == b"jP  ":                                    # a JP2 file: its image header box
+        at = blob.find(b"ihdr", 0, 4096)
+        if at >= 0 and len(blob) >= at + 12:
+            height, width = struct.unpack_from(">II", blob, at + 4)
+            return width, height
+        return None
+    if len(blob) >= 12:
+        (header,) = struct.unpack_from("<I", blob)
+        if header == 12:                                         # an OS/2 bitmap header
+            width, height = struct.unpack_from("<HH", blob, 4)
+            return width, height // 2
+        if 40 <= header <= 124 and len(blob) >= 12:
+            width, height = struct.unpack_from("<ii", blob, 4)
+            return abs(width), abs(height) // 2                  # (the height counts the mask below the colours)
+    return None
+
+
+def _icon_pictures(data):
+    """The sizes of the pictures an icon file (ICO, CUR or Apple's ICNS) holds,
+    as each one's own header gives them. The list an icon starts with says at
+    most 256 px, and Pillow goes by it; the picture really decoded can claim
+    any size at all (a 190 kB file can hold a 40,000 x 40,000 px PNG)."""
+    sizes = []
+    if data[:4] == b"icns":
+        at, end = 8, min(len(data), struct.unpack_from(">I", data, 4)[0] if len(data) >= 8 else 0)
+        while at + 8 <= end and len(sizes) < 1000:
+            (length,) = struct.unpack_from(">I", data, at + 4)
+            if length < 8:
+                break
+            size = _stream_size(bytes(data[at + 8:at + min(length, 4096)]))
+            if size:
+                sizes.append(size)
+            at += length
+        return sizes
+    if len(data) >= 6:
+        (count,) = struct.unpack_from("<H", data, 4)
+        for i in range(min(count, (len(data) - 6) // 16)):
+            (where,) = struct.unpack_from("<I", data, 6 + 16 * i + 12)
+            size = _stream_size(bytes(data[where:where + 4096])) if where < len(data) else None
+            if size:
+                sizes.append(size)
+    return sizes
+
+
+def _check_icon(data, kind, budget):
+    """Refuse an icon file before any of its pictures is decoded when one of them
+    is far bigger than an icon is (Damaged: no other reader is to try it), or
+    when the biggest needs more memory than `budget`."""
+    sizes = _icon_pictures(data)
+    if not sizes:
+        return
+    width, height = max(sizes, key=lambda s: s[0] * s[1])
+    if max(width, height) > ICON_MAX_SIDE:
+        raise Damaged(f"This {kind} file is damaged: a picture inside it says it is {width:,} x {height:,} px, "
+                      f"far bigger than any icon (the largest are {ICON_MAX_SIDE:,} px), so it isn't opened. "
+                      "Get a fresh copy of the file.")
+    # Held at once: the decoded picture, Pillow's RGBA copy of it and the array made from that.
+    _check_room(width, height, 9, budget, kind)
+
+
 def _read_icon(path, ext, threads, budget):
     """A Windows icon or cursor holds one picture at several sizes and colour
     depths. The biggest is shown and, at that size, the one with the most
@@ -969,6 +1075,7 @@ def _read_icon(path, ext, threads, budget):
     data = bytearray(_slurp(path, budget, "icon"))
     (count,) = struct.unpack_from("<H", data, 4)
     cursor = data[2] == 2
+    _check_icon(data, "CUR" if cursor else "ICO", budget)
     data[2] = 1
     for i in range(min(count, (len(data) - 6) // 16)):
         # Each entry of the list has two numbers for planes and bits per pixel. A
@@ -983,24 +1090,102 @@ def _read_icon(path, ext, threads, budget):
         struct.pack_into("<HH", data, at + 4, 1, depth)
     icons = IcoImagePlugin.IcoFile(io.BytesIO(bytes(data)))
     best = max(range(len(icons.entry)), key=lambda i: (icons.entry[i].square, icons.entry[i].bpp))
-    _check_room(icons.entry[best].width, icons.entry[best].height, 4, budget, "icon")
+    _check_room(icons.entry[best].width, icons.entry[best].height, 9, budget, "icon")
     return Decoded(np.asarray(icons.frame(best).convert("RGBA")), "CUR" if cursor else "ICO")
 
 
-# Bytes per pixel Pillow itself holds for a picture of each mode (the rest take 4).
+# Bytes per pixel Pillow itself holds for a picture of each mode (the rest take 4:
+# Pillow keeps RGB in 32 bits too).
 _PILLOW_BYTES = {"1": 1, "L": 1, "P": 1, "I;16": 2, "I;16L": 2, "I;16B": 2, "I;16N": 2}
+_PILLOW_ROW = 16            # bytes Pillow holds for each row of a picture besides its pixels (a pointer, padding)
+_PILLOW_BAND = 8 << 20      # bytes of Pillow's pixels converted at a time
+
+
+def _pillow_pixels(img, mode):
+    """Pillow's picture as an array, `mode` being what it is brought to first
+    (None: as it is). Band by band into one array made up front: Pillow's own
+    whole-picture conversion would hold a second picture (at 4 bytes a pixel
+    for RGB) and np.asarray a third, and doubles that while it joins the bytes."""
+    width, height = img.size
+    rows = max(1, _PILLOW_BAND // max(1, width * 4))
+    same = mode is None or mode == img.mode
+    # Pillow's own raw encoder writes each band (converted first if need be)
+    # straight into the array: np.asarray of a band would join its bytes first.
+    first = img.crop((0, 0, width, 1))
+    first = np.asarray(first if same else first.convert(mode))
+    out = np.empty((height,) + first.shape[1:], first.dtype)
+    flat = memoryview(out.reshape(-1).view(np.uint8))
+    try:
+        from PIL import Image
+        at = 0
+        for y0 in range(0, height, rows):
+            y1 = min(height, y0 + rows)
+            if same:
+                source, box = img, (0, y0, width, y1)
+            else:
+                source = img.crop((0, y0, width, y1)).convert(mode)
+                box = (0, 0, width, y1 - y0)
+            encoder = Image._getencoder(source.mode, "raw", (source.mode, 0, 1))
+            encoder.setimage(source.im, box)
+            while True:
+                _, status, data = encoder.encode(max(65536, width * 4))
+                flat[at:at + len(data)] = data
+                at += len(data)
+                if status:
+                    break
+            source = None
+        if at == len(flat):
+            return out
+    except Exception:
+        pass        # (a Pillow without these: the plain way below)
+    finally:
+        flat.release()
+    out = None
+    for y0 in range(0, height, rows):
+        y1 = min(height, y0 + rows)
+        band = img.crop((0, y0, width, y1))
+        if mode is not None and band.mode != mode:
+            band = band.convert(mode)
+        pixels = np.asarray(band)
+        if out is None:
+            out = np.empty((height,) + pixels.shape[1:], pixels.dtype)
+        out[y0:y1] = pixels
+    return out
 
 
 def _read_pillow(path, ext, threads, budget):
     with _pillow_open(path) as img:
         icc = img.info.get("icc_profile")
         kind = img.format or ext[1:].upper()
-        _check_room(img.width, img.height, _PILLOW_BYTES.get(img.mode, 4), budget, kind)
-        if 2 <= img.getexif().get(0x0112, 1) <= 8:   # stored sideways: turn it upright
-            from PIL import ImageOps
-            img = ImageOps.exif_transpose(img)
-        if img.mode in ("I;16", "I;16L", "I;16B", "I;16N", "I", "F"):
-            arr = np.asarray(img)
+        if img.format in ("ICO", "CUR", "ICNS"):
+            # The size Pillow gives is the one the icon's list says; check what is inside.
+            _check_icon(_slurp(path, budget, "icon"), kind, budget)
+        mode = img.mode
+        if mode in ("I;16", "I;16L", "I;16B", "I;16N", "I", "F", "RGB", "RGBA", "L", "LA"):
+            target = None
+        elif mode == "LAB":
+            target = "L"
+        else:
+            target = "RGBA" if "A" in mode or "transparency" in img.info else "RGB"
+        # Held at once: Pillow's picture, the array it is copied into band by band
+        # and (unless that is 8-bit RGB the right way up) to_rgb8's result; for 32-bit
+        # numbers, their workings too. And a pointer or so a row: a picture a few
+        # pixels wide and millions high costs far more than its pixels.
+        turn = img.getexif().get(0x0112, 1)
+        turn = turn if 2 <= turn <= 8 else 1
+        held = {"RGB": 3, "RGBA": 4, "L": 1, "LA": 2, None: _PILLOW_BYTES.get(mode, 4)}[target]
+        per_pixel = (_PILLOW_BYTES.get(mode, 4) + held + (0 if (target or mode) == "RGB" and turn == 1 else 3)
+                     + (6 if mode in ("I", "F") else 0))
+        _check_need(img.width, img.height, per_pixel, budget, kind, per_row=_PILLOW_ROW)
+        img.load()
+        if mode == "LAB":           # shown as its lightness, in grey
+            img = img.getchannel(0)
+        arr = _pillow_pixels(img, target)
+        img.close()
+        img = None
+        if turn != 1:   # stored sideways: turn it upright
+            arr = upright(arr, turn)
+        if mode in ("I;16", "I;16L", "I;16B", "I;16N", "I", "F"):
             if arr.dtype.kind == "f" or arr.dtype.itemsize > 2:
                 lo, hi = float(np.nanmin(arr)), float(np.nanmax(arr))
                 if arr.dtype.kind != "f" and 0 <= lo and hi <= 65535:
@@ -1010,13 +1195,9 @@ def _read_pillow(path, ext, threads, budget):
                 else:
                     arr = ((arr - lo) * (65535.0 / max(hi - lo, 1e-12))).astype(np.uint16)
             return Decoded(arr, kind)
-        if img.mode == "LAB":       # shown as its lightness, in grey
-            return Decoded(np.asarray(img.getchannel(0)), kind)
-        if img.mode not in ("RGB", "RGBA", "L", "LA"):
-            if img.mode not in ("P", "PA", "1"):
-                icc = None          # e.g. CMYK: the profile no longer describes the pixels
-            img = img.convert("RGBA" if "A" in img.mode or "transparency" in img.info else "RGB")
-        return Decoded(np.asarray(img), kind, icc=icc)
+        if mode == "LAB" or (target is not None and mode not in ("P", "PA", "1")):
+            icc = None          # Lab, CMYK ...: the profile no longer describes the pixels
+        return Decoded(arr, kind, icc=icc)
 
 
 def _read_pcx(path, ext, threads, budget):
@@ -1457,9 +1638,17 @@ def _fits_tiles(fh, cards, start, size, budget, threads):
         raise Damaged("The picture in this FITS file is packed in a way this app can't unpack "
                       f"({method or 'the method is not named'}). Unpack the file with funpack, one of "
                       "the free CFITSIO tools, and open the result.")
+    if rows > 65536 and math.prod(dims) < 16 * rows and tile[0] < dims[0]:
+        # Tiles of a pixel or two (fpack's are whole rows, or 100 px squares and
+        # more): millions of them, each a task with its own costs, from a file of
+        # a few megabytes. No real file is cut up so finely.
+        raise Damaged(_FITS_BAD_HEADER)
     if start + heap_at + heap_size > size:
         raise incomplete("FITS", size, start + heap_at + heap_size)
-    _check_room(dims[0], dims[1], math.prod(dims[2:]) * (abs(bitpix) // 8), budget, "packed FITS")
+    # The table and the packed tiles are held whole while the picture is unpacked.
+    held = row_bytes * rows + heap_size
+    _check_room(dims[0], dims[1], math.prod(dims[2:]) * (abs(bitpix) // 8),
+                None if budget is None else budget - held, "packed FITS")
 
     columns, at = {}, 0
     for i in range(1, int(cards.get("TFIELDS", 0)) + 1):
@@ -1537,9 +1726,18 @@ def _fits_tiles(fh, cards, start, size, budget, threads):
                 values = np.frombuffer(cell(row, "UNCOMPRESSED_DATA"), columns["UNCOMPRESSED_DATA"][2], count)
         out[tuple(region)] = values.reshape(shape)
 
+    # Tiles a few hundred at a time: one task per tile would queue a future for
+    # every one of them before the first is done (pool.map takes them all at once).
+    threads = max(1, threads)
+    chunk = max(1, -(-rows // (threads * 8)))
+
+    def unpack_some(first):
+        for row in range(first, min(rows, first + chunk)):
+            unpack(row)
+
     try:
-        with ThreadPoolExecutor(max(1, threads)) as pool:
-            list(pool.map(unpack, range(rows)))
+        with ThreadPoolExecutor(threads) as pool:
+            list(pool.map(unpack_some, range(0, rows, chunk)))
     except MemoryError:
         raise
     except Exception:
@@ -2289,6 +2487,10 @@ def jp2_settings(q, lossless, arr=None):
     return dict(level=jp2_level(arr, q))
 
 
+JXR_NARROW = 16             # px: one of jxrlib's blocks; a picture no wider needs JXR_NARROW_LEVEL at least
+JXR_NARROW_LEVEL = 0.51     # just above the level where jxrlib starts subsampling the colour
+
+
 def jxr_settings(q):
     # Quality 100 is jxrlib's lossless level 1.0, as before; below it the scale's.
     return dict(level=1.0 if q >= 100 else native_quality("jxr", q))
@@ -2440,7 +2642,14 @@ def save_array(fmt, arr, path, icc=None, ppi=96.0, quality=90, lossless=False, t
                                      "pixels, so nothing was saved. Save this picture as PNG, TIFF or "
                                      "lossless JPEG XL instead.")
         elif key == "jxr":
-            data = imagecodecs.jpegxr_encode(arr, resolution=(ppi, ppi), **jxr_settings(q))
+            settings = jxr_settings(q)
+            if arr.shape[1] <= JXR_NARROW and settings["level"] <= 0.5:
+                # At level 0.5 and below jxrlib subsamples the colour and overlaps two
+                # levels, and then wants the picture at least two of its 16 px blocks
+                # wide (it fails with no file, only a note on the console). A picture
+                # this narrow is saved a step finer instead: its size hardly changes.
+                settings["level"] = JXR_NARROW_LEVEL
+            data = imagecodecs.jpegxr_encode(arr, resolution=(ppi, ppi), **settings)
         else:
             data = imagecodecs.qoi_encode(arr)
         if cancel is not None and cancel.is_set():

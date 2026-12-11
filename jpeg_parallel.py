@@ -631,8 +631,52 @@ def locate(plan, data, pool=None, cancel=None):
     return found
 
 
-def _find_markers(plan, buf, pool, cancel):
-    """True, False (the markers don't add up) or None (cancelled)."""
+def locate_part(plan, data, pool=None, cancel=None):
+    """For a file locate() turned down (cut short, or damaged so badly that a
+    marker is lost): a plan for the rows at its top whose restart intervals
+    are all there, each ended by the marker numbered next in order, or None
+    when not one run of rows is. The plan returned is the one given with a
+    smaller height; decode_rows() takes it as it takes a located plan. An
+    interval past a lost or out-of-order marker is never part of it, but the
+    data of one before it can still be damaged: decode_rows' check looks.
+
+    The rows past the ones returned are for the caller to leave blank: this
+    module says nothing about them."""
+    buf = np.frombuffer(data, np.uint8)
+    try:
+        found = _find_markers(plan, buf, pool, cancel, part=True)
+    finally:
+        del buf
+    if found is None:
+        raise _cancelled()
+    if found is False:
+        return None
+    marks, numbers, end = found
+    # Markers in order from the top: RST0, RST1 ... RST7, RST0 ... up to the first that isn't.
+    good = numbers - 0xD0 == np.arange(numbers.size) % 8
+    count = int(np.argmin(good)) if not good.all() else numbers.size
+    count = min(count, plan["intervals"] - 1)
+    whole = count + (1 if count == plan["intervals"] - 1 and end >= 0 else 0)   # the last ends at the scan's end
+    if whole >= plan["intervals"]:
+        rows, intervals = plan["height"], plan["intervals"]
+    else:
+        units = whole // plan["_unit_intervals"]
+        rows, intervals = min(plan["height"], units * plan["seg_h"]), units * plan["_unit_intervals"]
+    if rows < 1:
+        return None
+    ends = np.concatenate((marks[:count], [end] if whole > count else [])).astype(np.int64)[:intervals]
+    part = dict(plan, height=rows, intervals=intervals,
+                _mcus=min(plan["_mcus"], intervals * plan["restart_interval"]))
+    part["_starts"] = np.concatenate(([plan["_scan"]], ends[:-1] + 2)).astype(np.int64)
+    part["_ends"] = ends
+    return part
+
+
+def _find_markers(plan, buf, pool, cancel, part=False):
+    """True, False (the markers don't add up) or None (cancelled).
+    part=True: (markers, their numbers, where the scan ends or -1) as found
+    before the scan's end, whether they add up or not; False only for a file
+    with more markers than the header allows."""
     first, size = plan["_scan"], buf.size
     count = plan["intervals"]
     stop = [size]                       # nothing past the first other marker is image data;
@@ -703,6 +747,15 @@ def _find_markers(plan, buf, pool, cancel):
             close()                     # chunks not yet begun are not searched
     if cancel is not None and cancel.is_set():
         return None
+    if part:
+        if stop[0] < 0:
+            return False
+        marks = np.concatenate(marks) if marks else np.empty(0, np.int64)
+        numbers = np.concatenate(numbers) if numbers else np.empty(0, np.uint8)
+        if end >= 0:
+            inside = marks < end
+            marks, numbers = marks[inside], numbers[inside]
+        return marks.astype(np.int64), numbers.astype(np.int64), end
     if stop[0] < 0 or end < 0 or not marks:
         return False
     # A block of 64 coefficients takes two bits at the very least (in practice

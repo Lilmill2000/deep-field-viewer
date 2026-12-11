@@ -97,7 +97,11 @@ def slab_out_of_memory(buffer, info, index, out):
 
 formats.read_png_slab = slab_out_of_memory
 try:
-    must_fail(path, MemoryError)
+    # The parallel reader holds a slab's worth a worker: libvips reads the file instead,
+    # a few rows at a time, and the picture is the same.
+    store = load(path, timeout=20)
+    assert store.error is None and "libvips" in store.how, (store.error, store.how)
+    assert can_delete(path), "slabs.png is still held open after the second reader"
 finally:
     formats.read_png_slab = real_slab
 

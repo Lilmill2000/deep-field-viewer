@@ -175,7 +175,12 @@ for name in whole_kinds:
     assert store.top == 0, (name, store.top)
     # Not room for both the levels and the decoder's copy: the levels are held smaller.
     store = opened(path, ram=ram - 8 * MB)
-    assert store.top >= 1 and pyvips.Image.new_from_file(path) is not None, (name, store.top)
+    if store.how == "PNG via dfv_core":
+        # dfv_core.dll unpacks an interlaced PNG straight into the picture, on as few
+        # threads as there is room for: there is no whole copy beside it to make room for.
+        assert store.top == 0, (name, store.top)
+    else:
+        assert store.top >= 1 and pyvips.Image.new_from_file(path) is not None, (name, store.top)
     error = raises(formats.TooBig, im.ImageStore.open, path, ram=12 * MB)
     assert "unpacked whole" in str(error) and "Close other programs" in str(error), str(error)
     plain = opened(streamed, ram=ram - 8 * MB)

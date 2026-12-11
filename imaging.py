@@ -169,7 +169,27 @@ PPI_MAX = 25_400_000        # a pixel per nanometre: the most libvips records, a
 # have to be built whole (JPEG XL, BMP ...) on PCs with memory to spare.
 IN_RAM_LIMIT = None
 NATIVE_SHARE = 30           # percent of an export's progress given to dfv_core.dll's resampling; the encoder has the rest
-PNG_DECODE_WORK = 128 << 20  # the most dfv_core.dll's PNG decoder holds while it works (pieces of the stream unpacked ahead)
+PNG_DECODE_THREADS = 16    # the most dfv_core.dll's PNG decoder is given (its own default)
+
+
+def png_decode_work(threads):
+    """Bytes dfv_core.dll's PNG decoder holds while it works on `threads` threads
+    (pieces of the stream unpacked ahead, and each thread's workings), with a
+    margin. Measured on a 16000 x 14000 PNG that compresses 300 to 1, the
+    worst kind (the less a file is compressed, the less is held): 3 MB on one
+    thread (it streams), 142 MB on 4, 215 on 8, 313 on 16, 384 on 32. It
+    does not grow with the picture."""
+    if threads <= 1:
+        return 16 << 20
+    return min(40 * threads + 32, 180 + 10 * threads) << 20
+
+
+def png_decode_threads(room):
+    """How many threads dfv_core.dll's PNG decoder may use with `room` bytes to work in (1 at least)."""
+    threads = min(PNG_DECODE_THREADS, worker_count())
+    while threads > 1 and png_decode_work(threads) > room:
+        threads -= 1
+    return threads
 
 
 def worker_count():
@@ -338,11 +358,24 @@ def _vips_open(path, strict=True, **options):
     elif formats.looks_svg(path, head):
         scale = _svg_geometry(path)[2]
         return pyvips.Image.svgload(path, dpi=96, scale=0.75 * scale, unlimited=True, **options)
-    return pyvips.Image.new_from_file(path, **options)
+    return _decoded(pyvips.Image.new_from_file(path, **options))
+
+
+def _decoded(img):
+    """A libvips image whose pixels are packed in one of its codings (8-bit Lab
+    TIFFs arrive as LabQ, Radiance files as RGBE) unpacked into plain bands,
+    so that its band count, format and alpha mean what they say: LabQ's four
+    bytes are not colour and alpha. Plain images come back as they are."""
+    if img.coding == "labq":
+        return img.LabQ2Lab()
+    if img.coding == "rad":
+        return img.rad2float()
+    return img
 
 
 def _to_srgb8(img):
     """Any libvips image as 3-band 8-bit, transparency laid on the page colour."""
+    img = _decoded(img)
     if img.hasalpha():
         # The page in the image's own numbers: 16-bit pictures count to 65,535, linear floats to 1.
         top = {"rgb16": 257, "grey16": 257, "scrgb": 1 / 255}.get(img.interpretation, 1)
@@ -531,6 +564,78 @@ class _VipsWarnings(logging.Handler):
         logging.getLogger("pyvips").removeHandler(self)
 
 
+class _LogHeard(logging.Handler):
+    """The messages a library's log gets that match `pattern`, while in a with
+    block (from any thread: a library's own workers log too)."""
+
+    def __init__(self, name, pattern):
+        super().__init__(logging.DEBUG)
+        self.logger, self.pattern, self.said = logging.getLogger(name), re.compile(pattern, re.IGNORECASE), []
+
+    def emit(self, record):
+        message = record.getMessage()
+        if self.pattern.search(message):
+            self.said.append(message)
+
+    def __enter__(self):
+        self.logger.addHandler(self)
+        return self
+
+    def __exit__(self, *exc):
+        self.logger.removeHandler(self)
+
+
+class _RawRows:
+    """Rows of an uncompressed picture stored as one run of plain numbers (see
+    ImageStore._tiff_plan), read with plain file reads, one handle a thread,
+    straight into the rows they are asked for when no conversion is needed.
+
+    Not a memory map: Windows takes about as long to let go of a mapping of a
+    file that has been read through as it took to read it (a 2 GB TIFF: 0.2 to
+    0.3 s more), and the file has to be let go before the load is done."""
+
+    def __init__(self, path, dtype, offset, shape, convert):
+        self.path, self.dtype, self.offset, self.convert = path, dtype, offset, convert
+        self.width, self.samples = shape[1], shape[2]
+        self.row_bytes = shape[1] * shape[2] * dtype.itemsize
+        self._local, self._handles, self._lock = threading.local(), [], threading.Lock()
+
+    def _read(self, into, y0):
+        """Fill `into` (a flat uint8 array) from row y0 on."""
+        fh = getattr(self._local, "fh", None)
+        if fh is None:
+            fh = open(self.path, "rb", buffering=0)
+            with self._lock:
+                self._handles.append(fh)
+            self._local.fh = fh
+        fh.seek(self.offset + y0 * self.row_bytes)
+        view, got = memoryview(into), 0
+        try:
+            while got < into.size:
+                n = fh.readinto(view[got:])
+                if not n:
+                    raise formats.Damaged(
+                        "This TIFF file is incomplete: it ends before the last of its rows, so it was cut "
+                        "short while being saved, copied or downloaded. Get a fresh copy of the file.")
+                got += n
+        finally:
+            view.release()
+
+    def __call__(self, target, y0, y1):
+        if self.convert is None and target.flags.c_contiguous:     # 8-bit RGB: the file's bytes are the picture
+            self._read(target.reshape(-1), y0)
+            return
+        rows = np.empty((y1 - y0, self.width, self.samples), self.dtype)
+        self._read(rows.reshape(-1).view(np.uint8), y0)
+        target[...] = rows if self.convert is None else self.convert(rows)
+
+    def close(self):
+        with self._lock:
+            for fh in self._handles:
+                fh.close()
+            self._handles.clear()
+
+
 class _Cancelled:
     """A store's `cancelled` flag, looked at the way dfv_core.dll looks at a threading.Event."""
 
@@ -559,6 +664,15 @@ DAMAGED_PART = ("This file is damaged or incomplete: part of the picture is miss
                 "Get a fresh copy of the file if you can.")
 DAMAGED_READ = ("This file is slightly damaged ({said}), but the whole picture could still be read. "
                 "Get a fresh copy of the file if anything looks wrong.")
+# What libvips passes on from libjpeg that says nothing about the pixels: its own
+# count of warnings, and libjpeg's notes on headers that are odd but harmless
+# (an unknown JFIF version, a progression or scan header a little out of the
+# rules, a broken colour profile marker, padding before the end marker).
+_HARMLESS = re.compile(r"read gave \d+ warnings|Invalid SOS parameters|unknown JFIF revision|Unknown Adobe color "
+                       r"transform|Inconsistent progression sequence|bad ICC marker|too many scanlines|"
+                       r"extraneous bytes before marker 0xd9", re.IGNORECASE)
+# ... and what says that rows were drawn from data that is missing or wrong.
+_LOST = re.compile(r"Corrupt JPEG data|Premature end of JPEG", re.IGNORECASE)
 
 
 class ImageStore:
@@ -702,11 +816,14 @@ class ImageStore:
                                  "to show. It is probably damaged.")
             self._allocate(ram, plan.get("pixels"))
             if plan["kind"] == "png_any":
-                # dfv_core.dll decodes into the full-size picture and nothing else,
-                # and needs its own working memory beside it: without both, libvips
-                # reads the PNG a few rows at a time.
-                if self.top > 0 or (ram - self.nbytes) * WORK_SHARE < plan["scratch"]:
+                # dfv_core.dll decodes into the full-size picture and nothing else:
+                # without it, libvips reads the PNG a few rows at a time. Its own
+                # working memory grows with the threads it unpacks on, so it gets
+                # as many as there is room for (one needs next to nothing).
+                if self.top > 0:
                     plan = self._to_vips(plan, ram)
+                else:
+                    plan["threads"] = png_decode_threads((ram - self.nbytes) * WORK_SHARE)
             elif plan["kind"] in ("tiff", "png", "raw", "fits", "jpeg"):
                 # Each worker needs room of its own while loading: what the decoder
                 # hands back and, when the full-size picture isn't held, a band to
@@ -933,9 +1050,24 @@ class ImageStore:
                     kind.RGB, kind.MINISBLACK, kind.MINISWHITE, kind.PALETTE, kind.SEPARATED, kind.YCBCR):
                 raise ValueError("this TIFF's colour model is not one tifffile's pixels can be shown from")
             height, width = self.height, self.width
+            # Every strip or tile the size calls for must be listed: tifffile would
+            # pad the missing ones with black (a few bytes can claim millions of rows).
+            needed = int(np.prod(page.chunked))
+            listed = min(len(page.dataoffsets), len(page.databytecounts))
+            if listed < needed:
+                raise formats.Damaged(
+                    f"This TIFF file is damaged or incomplete: it says the picture is {width:,} x {height:,} px, "
+                    f"but it lists the data of only {listed:,} of the {needed:,} pieces a picture that size is "
+                    "stored in. Get a fresh copy of the file.")
             formats._check_room(width, height, samples * dtype.itemsize, ram * RAM_SHARE, "TIFF")
-            # As (rows, columns, samples), whichever way round the file keeps them.
-            raw = page.asarray(maxworkers=workers).reshape(page.shaped)[:, 0]
+            # As (rows, columns, samples), whichever way round the file keeps them. A strip
+            # or tile that decodes to less than its share (cut short, or its size lied
+            # about) is padded with black by tifffile, which says so only in its log.
+            with _LogHeard("tifffile", r"truncated|padded|expected \d+ segments") as short:
+                raw = page.asarray(maxworkers=workers)
+            if short.said:
+                self.warning = DAMAGED_PART
+            raw = raw.reshape(page.shaped)[:, 0]
             raw = np.moveaxis(raw, 0, 2).reshape(height, width, -1)
             dtype, samples = raw.dtype, raw.shape[2]   # (a JPEG-compressed page is RGB by now)
             if page.photometric == kind.PALETTE:
@@ -1059,8 +1191,7 @@ class ImageStore:
         if probe is None or (probe["width"], probe["height"]) != (self.width, self.height):
             return plan
         vips_how, self.how = self.how, "PNG via dfv_core"
-        return {"kind": "png_any", "turn": 1, "strict": True, "vips_how": vips_how,
-                "scratch": PNG_DECODE_WORK}
+        return {"kind": "png_any", "turn": 1, "strict": True, "vips_how": vips_how, "threads": 1}
 
     def _plan_fits(self, workers, ram):
         with open(self.file, "rb") as fh:
@@ -1126,6 +1257,8 @@ class ImageStore:
         self.width, self.height = (img.height, img.width) if turn >= 5 else (img.width, img.height)
         self.icc = img.get("icc-profile-data") if img.get_typeof("icc-profile-data") else None
         self.bits = {"uchar": 8, "char": 8, "ushort": 16, "short": 16}.get(img.format, 32)
+        if img.interpretation == "lab" and img.get_typeof("bits-per-sample"):
+            self.bits = int(img.get("bits-per-sample"))     # (an 8-bit Lab TIFF arrives unpacked to floats)
         self.grey = img.bands - (1 if img.hasalpha() else 0) == 1
         # libvips counts pixels per millimetre in single precision: 300 ppi comes back as
         # 300.0000023, which the rounding takes off again (as export_image does for a path).
@@ -1158,6 +1291,10 @@ class ImageStore:
         return plan
 
     def _allocate(self, ram, pixels=None):
+        # Levels sized before (a plan swapped for libvips', a picture to be held
+        # smaller) go first: zeros() commits its memory up front on Windows, and
+        # the old and the new levels together could be more than is free.
+        self.levels = []
         w, h = self.width, self.height
         deepest = max(0, min(MAX_LEVELS, int(math.log2(max(1, max(w, h) / 256)))))
         # A very long, thin picture runs out of rows (or columns) to halve before
@@ -1199,7 +1336,7 @@ class ImageStore:
 
     def _load(self, plan, workers):
         started = time.perf_counter()
-        mm = view = None
+        mm = view = raw = None
         tasks = []
         self._workers = workers
         try:
@@ -1222,14 +1359,7 @@ class ImageStore:
                     self._load_jpeg(pool, tasks, workers, plan, view)
                 else:
                     if plan["kind"] == "raw":
-                        kind, offset, shape = plan["mapping"]
-                        raw = np.memmap(self.file, kind, "r", offset, shape)
-                        convert = plan["convert"]
-                        if convert is None:     # 8-bit RGB: the file's bytes are the picture
-                            fill = lambda target, y0, y1: np.copyto(target, raw[y0:y1])
-                        else:
-                            def fill(target, y0, y1):
-                                target[...] = convert(raw[y0:y1])
+                        raw = fill = _RawRows(self.file, *plan["mapping"], plan["convert"])
                     elif plan["kind"] == "array":
                         fill = lambda target, y0, y1: None   # the pixels are in place already
                     elif plan["kind"] == "fits":
@@ -1244,7 +1374,12 @@ class ImageStore:
                         tasks += self._row_tasks(plan["seg_h"], fill, pool)
                     else:
                         tasks += [pool.submit(self._band, b, fill) for b in bands]
-                    self._wait(tasks)
+                    try:
+                        self._wait(tasks)
+                    except MemoryError:
+                        if plan["kind"] != "png" or self.cancelled:
+                            raise
+                        self._png_again(pool, tasks)
             if not self.cancelled:
                 self.load_seconds = time.perf_counter() - started
         except BaseException as exc:
@@ -1259,7 +1394,9 @@ class ImageStore:
                     if future.done() and not future.cancelled():
                         _forget_frames(future.exception())
                 tasks.clear()
-                future = fill = raw = None   # the last holders of a memory-mapped TIFF or FITS
+                if isinstance(raw, _RawRows):
+                    raw.close()
+                future = fill = raw = None   # the last holders of a memory-mapped FITS
                 if view is not None:
                     view.release()
                 if mm is not None:
@@ -1476,18 +1613,26 @@ class ImageStore:
                         futures.append(pool.submit(self._pyramid, b, self.levels[0][y0:y1]))
                     else:
                         hand_over(self._pyramid, b, rows)
+            # libvips passes on what libjpeg warned of while decoding ("Corrupt JPEG
+            # data: ...") only when the image is freed: free it while listening.
+            region = img = source = None
         self._wait(futures)
         if self.cancelled:
             return
+        said = [line for line in heard.said if not _HARMLESS.search(line)]
         if not strict:
             deepest = self.levels[-1]
             if heard.said and deepest.size and deepest.min() == deepest.max():
                 # Nothing of the picture came through: an error, not a blank picture with a warning.
                 raise pyvips.Error("\n".join(heard.said) or "no picture data could be read")
             self.warning = DAMAGED_PART
-        elif heard.said and not self.warning:
-            said = _vips_words(next((line for line in heard.said if "warnings" not in line), heard.said[0]))
-            self.warning = DAMAGED_READ.format(said=said) if said else DAMAGED_PART
+        elif said and not self.warning:
+            if any(_LOST.search(line) for line in said):
+                # Data missing or wrong in the middle: those rows are drawn wrong, not just read slowly.
+                self.warning = DAMAGED_PART
+            else:
+                line = _vips_words(next((line for line in said if "warnings" not in line), said[0]))
+                self.warning = DAMAGED_READ.format(said=line) if line else DAMAGED_PART
 
     def _vips_rows(self, b, raw, kind):
         """Band b as libvips decoded it (raw, in the file's own numbers) brought
@@ -1513,7 +1658,7 @@ class ImageStore:
                                "through, so the picture can't be shown whole. Get a fresh copy of "
                                f"the file.\n(What the reader said: {said})")
 
-    def _load_again(self, pool, tasks, workers, why, turn=1):
+    def _load_again(self, pool, tasks, workers, why, turn=1, part=None):
         """libvips gave up part-way (a damaged file, or a kind of compression it
         lacks). Rather than leave the rest of the picture black, let the next
         reader decode it whole and put that in place of what had arrived. When
@@ -1521,6 +1666,9 @@ class ImageStore:
         `warning` says that part of the picture is missing. A TIFF is never
         shown in part: what is past the damage there is not a few lost rows
         but, as often, the whole picture shifted or in the wrong tones.
+
+        part: (plan, view) of a JPEG with restart markers, whose top can be
+        decoded run by run when libvips can't get through it (_load_jpeg_part).
         """
         for future in tasks:
             future.cancel()
@@ -1550,23 +1698,38 @@ class ImageStore:
             try:
                 self._load_vips(pool, tasks, turn, strict=False)
             except pyvips.Error:
-                raise self._damaged(why) from None
+                # A JPEG with restart markers cut short: libvips gives up at the
+                # first marker it misses. The runs of rows above it are whole.
+                if part is None or not self._load_jpeg_part(pool, tasks, *part):
+                    raise self._damaged(why) from None
             return
         np.copyto(self.levels[0], pixels)
         self.how, self.bits = other.how, other.bits
         said = _vips_words(why)
         if other.warning or not any(word in said.lower() for word in _NOT_DAMAGE):
             # Another reader got through a file libvips calls damaged: say so all the same.
-            self.warning = other.warning or (DAMAGED_READ.format(said=said) if said else DAMAGED_PART)
+            self.warning = other.warning or (DAMAGED_READ.format(said=said) if said and not _LOST.search(said)
+                                             else DAMAGED_PART)
         tasks += [pool.submit(self._band, b, lambda target, y0, y1: None)
                   for b in range(len(self.band_done))]
         self._wait(tasks)
 
-    def _vips_road(self, pool, tasks, workers, plan):
-        """Start the load again on the road every JPEG and PNG took before the
-        parallel ones: the parallel decoder turned the file down part-way (a
-        damaged file, or dfv_core.dll refusing it). libvips reads it from the
-        top, and a file it can't read either goes on to _load_again."""
+    def _png_again(self, pool, tasks):
+        """A PNG of this app's own was being inflated slab by slab on every core
+        when memory ran short (each worker holds a slab's worth): libvips reads
+        it again from the top, a few rows at a time, on one thread."""
+        self._drop_tasks(tasks)
+        gc.collect()
+        self.how = "PNG via libvips (memory ran short for the parallel reader)"
+        try:
+            self._load_vips(pool, tasks)
+        except Exception as exc:
+            _forget_frames(exc)
+            raise MemoryError("There wasn't enough free memory to read this picture. Close other programs "
+                              "to free memory and open it again.") from None
+
+    def _drop_tasks(self, tasks):
+        """Call off a road's tasks (waiting for those already running) and mark every band to do again."""
         for future in tasks:
             future.cancel()
         for future in tasks:
@@ -1576,6 +1739,14 @@ class ImageStore:
         with self._lock:
             self.band_done[:] = False
             self._bands_left = len(self.band_done)
+
+    def _vips_road(self, pool, tasks, workers, plan, view=None):
+        """Start the load again on the road every JPEG and PNG took before the
+        parallel ones: the parallel decoder turned the file down part-way (a
+        damaged file, or dfv_core.dll refusing it). libvips reads it from the
+        top, and a file it can't read either goes on to _load_again.
+        view: a JPEG's memory-mapped file, for _load_jpeg_part."""
+        self._drop_tasks(tasks)
         self.how, self.warning = plan["vips_how"], None
         if self.cancelled:
             return
@@ -1583,7 +1754,60 @@ class ImageStore:
         try:
             self._load_vips(pool, tasks, turn)
         except pyvips.Error as exc:
-            self._load_again(pool, tasks, workers, exc, turn)
+            part = (plan, view) if plan["kind"] == "jpeg" and view is not None else None
+            self._load_again(pool, tasks, workers, exc, turn, part)
+
+    def _load_jpeg_part(self, pool, tasks, plan, view):
+        """Show the top of a JPEG with restart markers that is cut short (or whose
+        markers are lost further down): the runs of rows whose markers are all
+        there, in order, are decoded on every core, the rest is left blank, and
+        `warning` says part of the picture is missing. False when not one run
+        of rows can be had (nothing is changed then)."""
+        import jpeg_parallel
+        self._drop_tasks(tasks)
+        if self.cancelled:
+            return True
+        try:
+            part = jpeg_parallel.locate_part(plan["jpeg"], view, pool, cancel=_Cancelled(self))
+        except Cancelled:
+            return True
+        except (ValueError, MemoryError):
+            part = None
+        if part is None:
+            return False
+        good, seg_h, turn = part["height"], part["seg_h"], plan.get("turn", 1)
+        step = seg_h * max(1, BAND // seg_h)
+
+        def decode(target, y0, y1):
+            try:
+                jpeg_parallel.decode_rows(part, view, y0, y1, target)
+            except Exception:
+                target[...] = 0     # a run libjpeg-turbo can't get through stays blank
+
+        if self.top == 0:
+            # As stored (turned upright by where it is written: see _load_jpeg).
+            stored = self.levels[0] if turn == 1 else _upright(self.levels[0], {6: 8, 8: 6}.get(turn, turn))
+            stored[good:] = 0       # whatever an earlier road left below the good rows
+
+            def run(y0):
+                if not self.cancelled:
+                    y1 = min(good, y0 + step)
+                    decode(stored[y0:y1], y0, y1)
+            tasks += [pool.submit(run, y0) for y0 in range(0, good, step)]
+            self._wait(tasks)
+            fill = lambda target, y0, y1: None
+        else:
+            # The picture isn't held at full size (and so is shown as stored), and
+            # its bands start on restart markers (see open()).
+            def fill(target, y0, y1):
+                if y0 < good:
+                    decode(target[:min(y1, good) - y0], y0, min(y1, good))
+        tasks += [pool.submit(self._band, b, fill) for b in range(len(self.band_done))]
+        self._wait(tasks)
+        if not self.cancelled:
+            self.how = "parallel JPEG, as far as it goes"
+            self.warning = DAMAGED_PART
+        return True
 
     def _load_any_png(self, pool, tasks, workers, plan):
         """dfv_core.dll decodes the PNG into the full-size picture on its own
@@ -1599,8 +1823,8 @@ class ImageStore:
             sent[0] = max(sent[0], last)
 
         try:
-            done = native.png_decode(self.file, full, page=formats.PAGE, band_rows=band_h, on_band=on_band,
-                                     cancel=_Cancelled(self))
+            done = native.png_decode(self.file, full, page=formats.PAGE, threads=plan.get("threads", 1),
+                                     band_rows=band_h, on_band=on_band, cancel=_Cancelled(self))
         except Cancelled:
             if self.cancelled:
                 return
@@ -1638,7 +1862,7 @@ class ImageStore:
         if not found:
             # Restart markers missing, out of place or out of order (a damaged or
             # cut-short file): libvips reads it, as it reads any JPEG.
-            return self._vips_road(pool, tasks, workers, plan)
+            return self._vips_road(pool, tasks, workers, plan, view)
         damaged = []
 
         def fill(target, y0, y1):
@@ -1673,7 +1897,7 @@ class ImageStore:
             # libjpeg-turbo gave up on a run (damage it can't draw past), or memory ran short.
             if self.cancelled:
                 return
-            return self._vips_road(pool, tasks, workers, plan)
+            return self._vips_road(pool, tasks, workers, plan, view)
         if damaged and not self.cancelled:
             self.warning = DAMAGED_PART
 
@@ -1718,12 +1942,54 @@ class ImageStore:
 # use before this module has been imported.
 # ---------------------------------------------------------------------------
 
+PREVIEW_KEEP = 100              # most previews kept; the least recently opened go first
+PREVIEW_KEEP_BYTES = 400 << 20  # ... and at most this much of them
+_PREVIEW_NAME = re.compile(r"[0-9a-f]{40}\.jpg(\.part)?")
+
+
+def prune_previews(keep=None):
+    """Delete the least recently used previews past PREVIEW_KEEP files or
+    PREVIEW_KEEP_BYTES, and unfinished ones (.part) left by a run that ended
+    mid-write. Only names this app gives its previews are touched. keep: a
+    preview never deleted (the one just written)."""
+    try:
+        entries = list(os.scandir(long_path(CACHE_DIR)))
+    except OSError:
+        return
+    now, found = time.time(), []
+    for entry in entries:
+        if not _PREVIEW_NAME.fullmatch(entry.name):
+            continue
+        try:
+            st = entry.stat()
+            if entry.name.endswith(".part"):
+                if now - st.st_mtime > 600:     # (another copy of the app may be writing one just now)
+                    os.remove(entry.path)
+            else:
+                found.append((st.st_mtime, st.st_size, entry.path))
+        except OSError:
+            pass
+    found.sort(reverse=True)    # newest first: a preview's time is when it was last written or opened
+    total = 0
+    for count, (_, size, path) in enumerate(found):
+        total += size
+        if (count >= PREVIEW_KEEP or total > PREVIEW_KEEP_BYTES) and os.path.basename(path) != os.path.basename(keep or ""):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
 def save_preview(store):
-    """Write the small cached preview for a loaded image, if it has none yet.
+    """Write the small cached preview for a loaded image, if it has none yet
+    (if it has, mark it as just used: the cache keeps the most recently used).
     It holds the picture as the window shows it: in sRGB (see needs_srgb)."""
     try:
         cache = long_path(preview_cache_path(store.path))
-        if os.path.exists(cache) or store.error or store.cancelled:
+        if os.path.exists(cache):
+            os.utime(cache)
+            return
+        if store.error or store.cancelled:
             return
         k = store.top
         for level in range(len(store.levels) - 1, store.top - 1, -1):
@@ -1741,6 +2007,8 @@ def save_preview(store):
         part = cache + ".part"
         img.jpegsave(part, Q=90)
         os.replace(part, cache)
+        img = None
+        prune_previews(keep=cache)
     except Exception:
         pass  # the preview is only a convenience
 
