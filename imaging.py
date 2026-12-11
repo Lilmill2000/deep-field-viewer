@@ -20,12 +20,13 @@ import mmap
 import os
 import threading
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pyvips
 import tifffile
-from PIL import ImageCms
+from PIL import Image, ImageCms
 
 import formats
 from formats import Cancelled
@@ -56,7 +57,10 @@ pyvips.cache_set_max(0)
 BAND = 128                  # rows decoded per task; 2**MAX_LEVELS, so bands halve cleanly
 MAX_LEVELS = 7
 RAM_SHARE = 0.6             # most of the free memory an image may take
+WORK_SHARE = 0.5            # most of what is then still free that the decoders may use while loading
 PREVIEW_MAX = 3000          # longest side of the cached preview, px
+SVG_MAX_SIDE = 32_767       # the drawing library's own limit; its memory grows with the canvas
+PPI_MAX = 25_400_000        # a pixel per nanometre: the most libvips records, and inside PNG's and BMP's range
 IN_RAM_LIMIT = 8 * 1024**3  # largest intermediate image kept in memory during an export
 
 CACHE_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
@@ -109,8 +113,42 @@ def profile_is_print_ready(name):
     return "srgb" in low or "adobe rgb" in low
 
 
+# Colours spread over the cube, dark ones included (where a plain 2.2 gamma and sRGB part ways).
+_SRGB_PROBE = bytes([0, 0, 0, 255, 255, 255, 128, 128, 128, 200, 100, 50,
+                     20, 200, 90, 40, 60, 220, 255, 0, 0, 0, 255, 255])
+_srgb_checks = {}
+
+
+def profile_is_srgb(data):
+    """True when the profile behaves as sRGB: colours sent through it to sRGB stay put.
+
+    The name can't tell: 'sRGB Linear' and 'sRGB-elle-V4-g10' are linear light,
+    and monitor profiles are often called 'sRGB' something.
+    """
+    key = hashlib.sha1(bytes(data)).digest()
+    if key not in _srgb_checks:
+        try:
+            to_srgb = ImageCms.buildTransform(ImageCms.ImageCmsProfile(io.BytesIO(bytes(data))),
+                                              ImageCms.createProfile("sRGB"), "RGB", "RGB",
+                                              ImageCms.Intent.RELATIVE_COLORIMETRIC)
+            moved = ImageCms.applyTransform(Image.frombytes("RGB", (8, 1), _SRGB_PROBE), to_srgb).tobytes()
+            _srgb_checks[key] = max(abs(a - b) for a, b in zip(moved, _SRGB_PROBE)) <= 2
+        except Exception:   # unreadable, or not an RGB profile
+            _srgb_checks[key] = False
+    return _srgb_checks[key]
+
+
 def srgb_profile_bytes():
     return ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+
+
+def sane_ppi(ppi):
+    """A resolution read from a file, or None when it is missing or a number no
+    format could record (a damaged tag can claim billions of pixels per inch)."""
+    try:
+        return float(ppi) if 1 <= ppi <= PPI_MAX else None
+    except TypeError:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -160,6 +198,16 @@ def _to_srgb8(img):
     return img
 
 
+def _forget_frames(exc):
+    """Empty the stack frames an exception (and whatever led to it) still holds,
+    so the buffers and file mappings its code was working on are released now."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        traceback.clear_frames(exc.__traceback__)
+        exc = exc.__cause__ or exc.__context__
+
+
 def _upright(a, turn):
     """Pixels stored sideways or mirrored (EXIF orientation 2-8), turned the right way up."""
     if turn == 2:
@@ -185,6 +233,7 @@ class ImageStore:
         self.width = self.height = 0
         self.icc = None
         self.profile = None
+        self.grey = False         # the file has one colour channel (held here as R = G = B)
         self.bits = 8             # bits per sample in the file (it is shown and saved as 8)
         self.ppi = None           # resolution the file records, when it does
         self.streamable = False   # libvips can read the file again, piece by piece
@@ -212,32 +261,58 @@ class ImageStore:
         """
         self = cls(path)
         workers = workers or worker_count()
+        ram = ram if ram is not None else available_ram()
         ext = os.path.splitext(self.path)[1].lower()
         order = [self._plan_tiff, self._plan_png, self._plan_fits, self._plan_vips,
-                 lambda: self._plan_array(workers)]
+                 lambda: self._plan_array(workers, ram)]
         if ext in formats.ARRAY_FIRST:
             order.insert(0, order.pop())
         plan, problems = None, []
         for planner in order:
             try:
                 plan = planner()
-            except MemoryError:
+            except (MemoryError, formats.Damaged) as exc:
+                _forget_frames(exc)     # so the reader lets go of the file now
                 raise
             except Exception as exc:
-                problems.append(exc)
+                # Keep the reason, not the reader's stack: its frames hold the file
+                # open (libvips, Pillow), and through this list would hold this
+                # store too, until the garbage collector next came round.
+                _forget_frames(exc)
+                problems.append(exc.with_traceback(None))
             if plan is not None:
                 break
         if plan is None:
-            # The array decoders say the most about why; libvips' message is next best.
-            raise next((p for p in problems if isinstance(p, ValueError)), None) or problems[0]
-        ram = ram if ram is not None else available_ram()
-        self._allocate(ram, plan.get("pixels"))
-        if plan.get("by_rows") and self.top > 0:
-            # That way of loading writes straight into the full-size picture,
-            # which doesn't fit in memory here: let libvips stream it instead.
-            plan["tif"].close()
-            plan = self._plan_vips()
-            self._allocate(ram)
+            # "No room for it" says the most; then the array decoders' reasons, then libvips'.
+            error = (next((p for p in problems if isinstance(p, formats.TooBig)), None)
+                     or next((p for p in problems if isinstance(p, ValueError)), None) or problems[0])
+            try:
+                raise error
+            finally:
+                del error, problems     # or the error would hold this frame, and the frame the error
+        try:
+            if self.width < 1 or self.height < 1:
+                raise ValueError("The file says the picture has no pixels, so there is nothing "
+                                 "to show. It is probably damaged.")
+            self._allocate(ram, plan.get("pixels"))
+            if plan["kind"] in ("tiff", "png", "raw", "fits"):
+                # Each worker needs room of its own while loading: what the decoder
+                # hands back and, when the full-size picture isn't held, a band to
+                # put it in. Run only as many workers as there is room for.
+                band = self.band_h * self.width * 3 if self.top > 0 else 0
+                room = (ram - self.nbytes) * WORK_SHARE
+                fit = int(room // max(1, band + plan.get("scratch", 0)))
+                if self.top > 0 and plan["kind"] != "fits" and (plan.get("by_rows") or fit < 1):
+                    # Strips of any height are written straight into the full-size
+                    # picture, which isn't held here, and a single band may be more
+                    # than there is room for: libvips reads a few rows at a time.
+                    plan = self._to_vips(plan, ram)
+                else:
+                    workers = max(1, min(workers, fit))
+        except BaseException:
+            if plan.get("tif") is not None:
+                plan["tif"].close()
+            raise
         if plan.get("turn", 1) != 1 and self.top > 0:
             # Turning it upright needs the whole picture in memory: show it as stored.
             if plan["turn"] >= 5:
@@ -268,7 +343,8 @@ class ImageStore:
                 tif.close()
                 return None
             self.height, self.width = page.shape[:2]
-            self.bits = page.dtype.itemsize * 8
+            # The file's real depth: 10 or 12 bits arrive inside 16-bit numbers, 2 or 4 inside 8.
+            self.bits = int(page.bitspersample)
             self.streamable = True
             tag = page.tags.get("InterColorProfile")
             self.icc = bytes(tag.value) if tag is not None else None
@@ -276,10 +352,20 @@ class ImageStore:
                 unit = page.tags["ResolutionUnit"].value
                 xres = page.tags["XResolution"].value
                 per_unit = xres[0] / xres[1]
-                self.ppi = per_unit * {2: 1.0, 3: 2.54}[int(unit)]
+                self.ppi = sane_ppi(per_unit * {2: 1.0, 3: 2.54}[int(unit)])
             except Exception:
                 self.ppi = None
-            plain = samples == 3 and page.dtype == np.uint8
+            colours = 3 if page.photometric == tifffile.PHOTOMETRIC.RGB else 1
+            if samples < colours:
+                tif.close()
+                return None
+            plain = colours == samples == 3 and page.dtype == np.uint8 and self.bits == 8
+            # A channel past the colour ones is transparency, flattened onto black.
+            # Associated (premultiplied) alpha is already multiplied into the colour,
+            # so on black the colour channels are the picture: leave that channel out.
+            straight = samples > colours and tuple(page.extrasamples)[:1] != (1,)
+            keep = colours + (1 if straight else 0)
+            self.grey = colours == 1
 
             if (plain and page.compression == tifffile.COMPRESSION.NONE and not page.is_tiled
                     and page.is_contiguous and page.predictor == 1):
@@ -290,6 +376,13 @@ class ImageStore:
                 return {"kind": "raw", "offset": offset}
 
             seg_h = page.tilelength if page.is_tiled else min(page.rowsperstrip, self.height)
+            # Every strip (or tile) the height calls for must be listed. A file that
+            # claims more rows than it has strips for is damaged or hostile (a few
+            # bytes can claim billions of rows, one task per band): leave it to libvips.
+            across = -(-self.width // page.tilewidth) if page.is_tiled else 1
+            if min(len(page.dataoffsets), len(page.databytecounts)) < -(-self.height // seg_h) * across:
+                tif.close()
+                return None
             band_h = math.lcm(seg_h, BAND)
             by_rows = band_h > 4096
             if by_rows:
@@ -304,13 +397,21 @@ class ImageStore:
             first = next((i for i, n in enumerate(page.databytecounts) if n), None)
             if first is not None:
                 with open(self.path, "rb") as fh:
-                    fh.seek(page.dataoffsets[first])
-                    page.decode(fh.read(page.databytecounts[first]), first)
+                    start = page.dataoffsets[first]
+                    # read(n) reserves n bytes up front, and the tag can claim far
+                    # more than the file holds.
+                    room = max(0, os.fstat(fh.fileno()).st_size - start)
+                    fh.seek(start)
+                    page.decode(fh.read(min(page.databytecounts[first], room)), first)
             self.band_h = band_h
             depth = "" if self.bits == 8 else f"{self.bits}-bit "
             self.how = f"{depth}{page.compression.name.replace('ADOBE_', '').lower()} TIFF"
+            # Memory one worker needs beyond the picture itself: a decoded strip or
+            # tile, and as much again while that is brought to 8-bit RGB.
+            piece = seg_h * (page.tilewidth if page.is_tiled else self.width) * samples * page.dtype.itemsize
             return {"kind": "tiff", "tif": tif, "page": page, "seg_h": seg_h, "plain": plain,
-                    "by_rows": by_rows}
+                    "keep": keep, "depth": self.bits, "by_rows": by_rows,
+                    "scratch": piece if plain else 2 * piece}
         except Exception:
             tif.close()
             return None
@@ -321,11 +422,14 @@ class ImageStore:
         if info is None or info["rows_per"] % BAND or info["rows_per"] > 4096:
             return None
         self.width, self.height = info["width"], info["height"]
-        self.icc, self.ppi = info["icc"], info["ppi"]
+        self.icc, self.ppi = info["icc"], sane_ppi(info["ppi"])
+        self.bits, self.grey = 8, False
         self.band_h = info["rows_per"]
         self.streamable = True
         self.how = "parallel PNG"
-        return {"kind": "png", "slabs": info["slabs"]}
+        # Each worker inflates one slab (a filter byte and three colour bytes a pixel).
+        return {"kind": "png", "slabs": info["slabs"],
+                "scratch": self.band_h * (1 + self.width * 3)}
 
     def _plan_fits(self):
         with open(self.path, "rb") as fh:
@@ -334,21 +438,36 @@ class ImageStore:
         info = formats.fits_open(self.path)
         self.width, self.height = info["width"], info["height"]
         self.bits = abs(info["bitpix"])
+        self.icc = self.ppi = None
+        self.grey = False   # no profile to read it through, so one plane is simply R = G = B
         self.band_h = BAND
         self.how = f"{self.bits}-bit FITS"
-        return {"kind": "fits", "info": info}
+        # A worker's own share: the band's raw numbers as float64, and the stretch's workings.
+        return {"kind": "fits", "info": info, "scratch": BAND * self.width * 16}
 
-    def _plan_array(self, workers):
+    def _plan_array(self, workers, ram):
         """Formats that are decoded in one go: the pixels come back with the plan."""
-        pixels, info = formats.decode(self.path, threads=workers)
+        pixels, info = formats.decode(self.path, threads=workers, budget=ram * RAM_SHARE)
         self.height, self.width = pixels.shape[:2]
-        self.icc, self.bits = info["icc"], info["bits"]
+        self.icc, self.bits, self.grey = info["icc"], info["bits"], info.get("grey", False)
         self.band_h = BAND
         self.how = info["how"]
         return {"kind": "array", "pixels": pixels}
 
     def _plan_vips(self):
+        claim = formats.png_size_impossible(self.path)
+        if claim:
+            raise formats.Damaged(f"The file says the picture is {claim[0]:,} x {claim[1]:,} px, but "
+                                  "the file is far too small to hold that many pixels. It is damaged "
+                                  "or only partly downloaded: get a fresh copy of it.")
         img = pyvips.Image.new_from_file(self.path)
+        loader = img.get("vips-loader") if img.get_typeof("vips-loader") else "libvips"
+        if loader.startswith("svgload") and max(img.width, img.height) > SVG_MAX_SIDE:
+            # A drawing has no pixel size of its own, and a few bytes can ask
+            # for a canvas of any size.
+            raise ValueError(f"This SVG drawing asks for a {img.width:,} x {img.height:,} px canvas; "
+                             f"the most this app draws is {SVG_MAX_SIDE:,} px a side. Open it in "
+                             "a drawing program and export it as a smaller picture.")
         # A phone or camera held sideways stores the picture as the sensor saw it,
         # with a note saying which way is up.
         turn = img.get("orientation") if img.get_typeof("orientation") else 1
@@ -356,13 +475,30 @@ class ImageStore:
         self.width, self.height = (img.height, img.width) if turn >= 5 else (img.width, img.height)
         self.icc = img.get("icc-profile-data") if img.get_typeof("icc-profile-data") else None
         self.bits = {"uchar": 8, "char": 8, "ushort": 16, "short": 16}.get(img.format, 32)
+        self.grey = img.bands - (1 if img.hasalpha() else 0) == 1
         ppi = img.xres * 25.4
-        self.ppi = ppi if ppi > 26 else None   # 25.4 is libvips' stand-in for "not recorded"
+        self.ppi = sane_ppi(ppi) if ppi > 26 else None   # 25.4 is libvips' stand-in for "not recorded"
         self.band_h = BAND
         self.streamable = True
-        loader = img.get("vips-loader") if img.get_typeof("vips-loader") else "libvips"
         self.how = loader.replace("load", "").upper() + " via libvips"
         return {"kind": "vips", "turn": turn}
+
+    def _to_vips(self, plan, ram):
+        """Swap a parallel plan for libvips' reader, which needs room for only a few rows."""
+        tif = plan.pop("tif", None)
+        if tif is not None:
+            tif.close()
+        try:
+            plan = self._plan_vips()
+        except formats.Damaged:
+            raise
+        except Exception as exc:
+            raise formats.TooBig(
+                "This picture is too big for the free memory, and this kind of file can't be "
+                "read a few rows at a time. Close other programs to free memory and try again."
+            ) from exc
+        self._allocate(ram)
+        return plan
 
     def _allocate(self, ram, pixels=None):
         w, h = self.width, self.height
@@ -404,11 +540,12 @@ class ImageStore:
     def _load(self, plan, workers):
         started = time.perf_counter()
         mm = view = None
+        tasks = []
         try:
             bands = range(len(self.band_done))
             with ThreadPoolExecutor(workers) as pool:
                 if plan["kind"] == "vips":
-                    self._load_vips(pool, plan.get("turn", 1))
+                    self._load_vips(pool, tasks, plan.get("turn", 1))
                 else:
                     if plan["kind"] == "raw":
                         raw = np.memmap(self.path, np.uint8, "r", plan["offset"],
@@ -425,31 +562,57 @@ class ImageStore:
                         fill = (self._png_filler(plan, view) if plan["kind"] == "png"
                                 else self._tiff_filler(plan, view))
                     if plan.get("by_rows"):
-                        tasks = self._row_tasks(plan["seg_h"], fill, pool)
+                        tasks += self._row_tasks(plan["seg_h"], fill, pool)
                     else:
-                        tasks = [pool.submit(self._band, b, fill) for b in bands]
-                    for future in tasks:
-                        future.result()
+                        tasks += [pool.submit(self._band, b, fill) for b in bands]
+                    self._wait(tasks)
             if not self.cancelled:
                 self.load_seconds = time.perf_counter() - started
         except BaseException as exc:
             self.error = exc
         finally:
-            if view is not None:
-                view.release()
-            if mm is not None:
-                mm.close()
-            if plan.get("tif") is not None:
-                plan["tif"].close()
-            plan.clear()   # lets go of a memory-mapped FITS file
-            self.done.set()
-            self.version += 1
+            try:
+                # A failed band's traceback still holds what it was working on: a
+                # slice of the mapped file (which can't be closed while anything
+                # points into it) and whatever it had decoded. Let go of both.
+                _forget_frames(self.error)
+                for future in tasks:
+                    if future.done() and not future.cancelled():
+                        _forget_frames(future.exception())
+                tasks.clear()
+                future = fill = raw = None   # the last holders of a memory-mapped TIFF or FITS
+                if view is not None:
+                    view.release()
+                if mm is not None:
+                    try:
+                        mm.close()
+                    except BufferError:
+                        pass   # still pointed into by something unforeseen: it closes when that goes
+                if plan.get("tif") is not None:
+                    plan["tif"].close()
+                plan.clear()   # lets go of a memory-mapped FITS file
+            except Exception:
+                pass
+            finally:
+                self.done.set()   # whatever happened above, nobody is left waiting for ever
+                self.version += 1
+
+    @staticmethod
+    def _wait(tasks):
+        """Wait for every task; after the first failure, call off those not yet started."""
+        try:
+            for future in tasks:
+                future.result()
+        except BaseException:
+            for future in tasks:
+                future.cancel()
+            raise
 
     def _tiff_filler(self, plan, view):
         page, seg_h = plan["page"], plan["seg_h"]
         offsets, counts, decode = page.dataoffsets, page.databytecounts, page.decode
         across = math.ceil(self.width / page.tilewidth) if page.is_tiled else 1
-        plain = plan["plain"]
+        plain, keep, depth = plan["plain"], plan["keep"], plan["depth"]
 
         def fill(target, y0, y1):
             first, last = y0 // seg_h * across, math.ceil(y1 / seg_h) * across
@@ -467,8 +630,8 @@ class ImageStore:
                 if bottom <= top or cols <= 0:
                     continue
                 seg = seg[top - y:bottom - y, :cols]
-                if not plain:   # grey, 16-bit or with transparency
-                    seg = formats.to_rgb8(seg)[0]
+                if not plain:   # grey, not 8 bits deep, or with transparency
+                    seg = formats.to_rgb8(seg[:, :, :keep], depth)[0]
                 target[top - y0:bottom - y0, x:x + cols] = seg
         return fill
 
@@ -550,7 +713,7 @@ class ImageStore:
             self._bands_left -= 1
             self.version += 1
 
-    def _load_vips(self, pool, turn=1):
+    def _load_vips(self, pool, futures, turn=1):
         """Anything the fast path can't take: libvips decodes top to bottom on
         one thread, and the pyramid is built on the others as rows arrive."""
         img = _to_srgb8(pyvips.Image.new_from_file(self.path, access="sequential"))
@@ -559,12 +722,11 @@ class ImageStore:
             stored = np.frombuffer(img.write_to_memory(), np.uint8)
             np.copyto(self.levels[0], _upright(stored.reshape(img.height, img.width, 3), turn))
             del stored
-            for future in [pool.submit(self._band, b, lambda target, y0, y1: None)
-                           for b in range(len(self.band_done))]:
-                future.result()
+            futures += [pool.submit(self._band, b, lambda target, y0, y1: None)
+                        for b in range(len(self.band_done))]
+            self._wait(futures)
             return
         region = pyvips.Region.new(img)
-        futures = []
         for b in range(len(self.band_done)):
             if self.cancelled:
                 break
@@ -576,8 +738,7 @@ class ImageStore:
                 self.levels[0][y0:y1] = rows
                 rows = self.levels[0][y0:y1]
             futures.append(pool.submit(self._pyramid, b, rows))
-        for future in futures:
-            future.result()
+        self._wait(futures)
 
     # -- reading -------------------------------------------------------------
 
@@ -855,16 +1016,29 @@ def _remove(path):
             time.sleep(0.1)
 
 
-def colour_plan(icc, colour, fmt):
-    """What to do about colour when saving: (convert to sRGB?, profile to embed, note)."""
+def colour_plan(icc, colour, fmt, grey=False):
+    """What to do about colour when saving: (convert to sRGB?, profile to embed, note).
+
+    grey: the source has one colour channel (its pixels are held as R = G = B).
+    """
     name = profile_name(icc)
+    srgb = srgb_profile_bytes() if fmt.icc else None
     if not icc:
-        return False, (srgb_profile_bytes() if fmt.icc else None), (
-            "no profile in source; tagged as sRGB" if fmt.icc else "no profile in source")
-    if "srgb" in name.lower():
+        return False, srgb, "no profile in source; tagged as sRGB" if fmt.icc else "no profile in source"
+    space = bytes(icc[16:20])   # what kind of numbers the profile describes
+    if name == "unreadable profile" or (space == b"GRAY" and not grey):
+        # Damaged, or a one-channel profile on a colour picture: there is nothing to convert with.
+        return False, srgb, f"{name} can't be used; pixels unchanged" + (", tagged as sRGB" if fmt.icc else "")
+    if space == b"GRAY":        # the file written has three channels, so a grey profile is never kept
+        return True, srgb, f"converted {name} to sRGB"
+    if space != b"RGB ":
+        # CMYK, Lab ...: the pixels were brought to sRGB when the file was read,
+        # so the profile no longer describes them.
+        return False, srgb, f"converted {name} to sRGB"
+    if profile_is_srgb(icc):
         return False, (icc if fmt.icc else None), f"kept {name}"
     if colour == "srgb" or not fmt.icc or not profile_is_print_ready(name):
-        return True, (srgb_profile_bytes() if fmt.icc else None), f"converted {name} to sRGB"
+        return True, srgb, f"converted {name} to sRGB"
     return False, icc, f"kept {name}"
 
 
@@ -918,22 +1092,25 @@ def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=
         if store.error:
             raise store.error
         if store.full is not None:
+            if not store.band_done.all():   # its load was called off part-way: rows are missing
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled()
+                raise ValueError("This image was not loaded completely, so it can't be saved. "
+                                 "Open it again and wait for loading to finish.")
             img = store.vips_image()
             in_ram = True
         elif not store.streamable:
             raise ValueError("This image doesn't fit in free memory, and its format can't be "
                              "read piece by piece, so it can't be saved from here.")
         path = store.path
+        grey = store.grey
     else:
         path = source
     if not in_ram:
         img = pyvips.Image.new_from_file(path, access="sequential")
-        if img.hasalpha():
-            img = img.flatten(background=[0, 0, 0])
-        if img.format != "uchar":
-            img = img.cast("uchar", shift=True)  # printers and screens work in 8 bits
-        if img.bands != 3:
-            img = _to_srgb8(img)
+        grey = img.bands - (1 if img.hasalpha() else 0) == 1
+        # The same road to 8-bit sRGB as the loader takes, so the file matches the screen.
+        img = _to_srgb8(img)
     icc = img.get("icc-profile-data") if img.get_typeof("icc-profile-data") else None
 
     if box is None:
@@ -946,8 +1123,12 @@ def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=
         out_w, out_h = max(1, round(out_w * shrink)), max(1, round(out_h * shrink))
     check_size(spec, out_w, out_h)
     if ppi_tag is None:
-        ppi_tag = (store.ppi if store is not None else None) or 96.0
-    convert, embed, colour_note = colour_plan(icc, colour, spec)
+        if store is not None:
+            own = store.ppi
+        else:   # a path: libvips has read what the file records (25.4 is its "not recorded")
+            own = round(img.xres * 25.4, 4) if img.xres * 25.4 > 26 else None
+        ppi_tag = sane_ppi(own) or 96.0
+    convert, embed, colour_note = colour_plan(icc, colour, spec, grey)
     threads = worker_count()
     part = out_path + ".part"
     raw = out_w * out_h * 3
@@ -1005,6 +1186,10 @@ def export_image(source, out_path, box=None, out_size=None, ppi_tag=None, angle=
 
         img = img.copy()
         if convert:
+            if grey and bytes(icc[16:20]) == b"GRAY":
+                # A grey profile describes one channel. Given three (R = G = B),
+                # libvips ignores it without a word and converts nothing.
+                img = img[0].copy(interpretation="b-w")
             img.set_type(pyvips.GValue.blob_type, "icc-profile-data", icc)
             img = img.icc_transform("srgb", embedded=True).copy()
         if embed:

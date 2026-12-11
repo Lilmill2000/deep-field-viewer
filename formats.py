@@ -51,20 +51,70 @@ ARRAY_FIRST = JXL_EXTS + JP2_EXTS + CODEC_EXTS + PILLOW_EXTS + RAW_EXTS
 READ_EXTS = TIFF_EXTS + FITS_EXTS + VIPS_EXTS + ARRAY_FIRST
 
 
+class TooBig(ValueError):
+    """The picture needs more memory than can be spared for it."""
+
+
+class Damaged(ValueError):
+    """The file can't be what its header says it is; no other reader need try."""
+
+
+# The only Pillow readers a file may reach. Pillow picks the reader from the
+# file's first bytes, not its name, and some readers do far more than decode:
+# EPS hands the file to Ghostscript (a program looked up on PATH and in the
+# current folder), WMF and EMF are played back by Windows GDI.
+PILLOW_FORMATS = ("PSD", "ICO", "CUR", "ICNS", "PPM", "SGI", "XBM", "XPM", "SUN", "IM", "MSP",
+                  "DCX", "BLP", "PCD", "PCX", "BMP", "DIB", "TGA", "DDS", "QOI", "GIF", "PNG",
+                  "JPEG", "JPEG2000", "TIFF", "WEBP", "AVIF")
+
+
+def _pillow_open(path):
+    """Image.open, limited to PILLOW_FORMATS and tried in Pillow's own order."""
+    from PIL import Image, UnidentifiedImageError
+    Image.MAX_IMAGE_PIXELS = None   # the size is judged here, against the memory that is free
+    Image.preinit()                 # the common readers; the rest load only when these all decline
+    common = [name for name in Image.ID if name in PILLOW_FORMATS]
+    try:
+        return Image.open(path, formats=common)
+    except UnidentifiedImageError:
+        Image.init()
+        return Image.open(path, formats=[name for name in Image.ID
+                                         if name in PILLOW_FORMATS and name not in common])
+
+
 def probe_size(path):
     """(width, height) from the file header when that's cheap to get, else None."""
     try:
-        from PIL import Image
-        with Image.open(path) as img:
+        with _pillow_open(path) as img:
             return img.size
     except Exception:
         return None
 
 
-def to_rgb8(arr):
+def _check_room(width, height, native, budget, kind):
+    """Raise TooBig when decoding width x height pixels would take more than `budget` bytes.
+
+    native: bytes per pixel the decoder itself needs; 3 more hold the 8-bit RGB
+    picture unless the decoder hands exactly that back (native == 3).
+    """
+    if budget is None:
+        return
+    need = width * height * (native if native == 3 else native + 3)
+    if need > budget:
+        def size(count):
+            return f"{count / 1024**3:.1f} GB" if count >= 1024**3 else f"{max(1, round(count / 1024**2)):,} MB"
+        raise TooBig(f"This {kind} picture is {width:,} x {height:,} px and needs about {size(need)} "
+                     f"of memory to open, but only {size(max(budget, 0))} can be spared, and this "
+                     "format can't be read piece by piece. Close other programs to free memory, "
+                     "or convert the picture to TIFF and open that.")
+
+
+def to_rgb8(arr, depth=None):
     """Any decoded array as contiguous (h, w, 3) uint8. Returns (pixels, bits per sample
     of the source). Transparency is flattened onto black; high-range data is
-    brought down to 8 bits."""
+    brought down to 8 bits. `depth` is how many bits of each whole-number sample
+    the file really uses, when that is fewer than the array's type holds (12-bit
+    JPEG 2000 arrives in uint16 as 0..4095, a 4-bit TIFF in uint8 as 0..15)."""
     arr = np.asarray(arr)
     while arr.ndim > 3:          # animation frames, mip levels: take the first
         arr = arr[0]
@@ -77,9 +127,16 @@ def to_rgb8(arr):
     bits = 8
     if arr.dtype == np.bool_:
         arr = arr.astype(np.uint8) * 255
+    elif arr.dtype == np.uint8 and depth and depth < 8:
+        bits = depth
+        most = (1 << depth) - 1
+        arr = (np.minimum(np.arange(256), most) * 255 // most).astype(np.uint8)[arr]
     elif arr.dtype == np.uint16:
-        bits = 16
-        arr = (arr >> 8).astype(np.uint8)
+        bits = depth if depth and 8 < depth < 16 else 16
+        arr = arr >> (bits - 8)
+        if bits < 16:
+            np.minimum(arr, 255, out=arr)   # a stray value above the range the file declares
+        arr = arr.astype(np.uint8)
     elif arr.dtype.kind == "f":
         bits = arr.dtype.itemsize * 8
         # scene-linear (EXR, Radiance HDR): clip to display range, then a 2.2 gamma
@@ -122,7 +179,47 @@ _CODEC_NAMES = {"jpegxl": "JPEG XL", "jpeg2k": "JPEG 2000", "jpegxr": "JPEG XR",
                 "rgbe": "Radiance HDR", "exr": "OpenEXR", "jpegls": "JPEG-LS"}
 
 
-def _decode_codecs(path, ext, threads):
+def _codec_header(imagecodecs, name, data, budget, kind):
+    """What the file's header says about the picture (a dict; empty when this
+    imagecodecs has no header reader for the format). Reading it costs well under
+    a millisecond, and it is the moment to refuse a picture there is no room for:
+    a file of a kilobyte can ask for gigabytes."""
+    reader = getattr(imagecodecs, name + "_info", None)
+    if reader is None:
+        return {}
+    head = reader(data)
+    shape = tuple(head.get("shape") or ())
+    if name == "jpegxl" and (head.get("frames") or 1) > 1:
+        shape = shape[1:]            # an animation: only its first frame is decoded
+    if len(shape) >= 2:
+        channels = shape[2] if len(shape) > 2 else 1
+        native = channels * np.dtype(head.get("dtype") or np.uint8).itemsize
+        if name == "jpeg2k":
+            native += channels * 4   # OpenJPEG decodes into 32-bit numbers before handing over
+        _check_room(shape[1], shape[0], native, budget, kind)
+    return head
+
+
+def _jxl_profile(imagecodecs, head, arr):
+    """The profile that describes decoded JPEG XL pixels, or None when they are plain sRGB.
+
+    libjxl hands pixels back in the file's own colour space (Display P3, Rec. 2020,
+    linear, an embedded ICC ...) and describes any of them as an ICC profile."""
+    if arr.dtype.kind == "f":
+        return None              # to_rgb8 gamma-encodes floats: no profile describes the result
+    try:
+        jxl = imagecodecs.JPEGXL
+        if (head.get("primaries"), head.get("transfer"), head.get("whitepoint")) == (
+                jxl.PRIMARIES.SRGB, jxl.TRANSFER_FUNCTION.SRGB, jxl.WHITE_POINT.D65):
+            return None
+        icc = bytes(head.get("iccprofile") or b"")
+        # A grey profile can't be attached to the RGB pixels the picture becomes.
+        return icc if icc[16:20] == b"RGB " else None
+    except Exception:
+        return None
+
+
+def _decode_codecs(path, ext, threads, budget):
     import imagecodecs
     with open(path, "rb") as fh:
         data = fh.read()
@@ -135,17 +232,29 @@ def _decode_codecs(path, ext, threads):
         raise ValueError("not a format imagecodecs reads here")
     decoder = getattr(imagecodecs, name + "_decode")
     kind = _CODEC_NAMES.get(name, name.upper())
-    if name in ("jpegxl", "jpeg2k"):
-        return decoder(data, numthreads=threads), None, kind
-    return decoder(data), None, kind
+    head = _codec_header(imagecodecs, name, data, budget, kind)
+    # 10- and 12-bit samples arrive unscaled in 16-bit numbers from these three
+    # (PNG's decoder, for one, stretches low depths to the full range itself).
+    depth = head.get("bitspersample") if name in ("jpegxl", "jpeg2k", "jpegls") else None
+    if name == "jpegxl":             # index=0: the first frame only, never a (frames, h, w) stack
+        arr = decoder(data, index=0, numthreads=threads)
+        return arr, _jxl_profile(imagecodecs, head, arr), kind, depth
+    if name == "jpeg2k":             # this decoder applies an embedded profile itself
+        return decoder(data, numthreads=threads), None, kind, depth
+    if name in ("apng", "pcx"):
+        return decoder(data, index=0), None, kind, depth
+    return decoder(data), None, kind, depth
 
 
-def _decode_pillow(path, ext, threads):
-    from PIL import Image
-    Image.MAX_IMAGE_PIXELS = None   # these are meant to be huge
-    with Image.open(path) as img:
+# Bytes per pixel Pillow itself holds for a picture of each mode (the rest take 4).
+_PILLOW_BYTES = {"1": 1, "L": 1, "P": 1, "I;16": 2, "I;16L": 2, "I;16B": 2, "I;16N": 2}
+
+
+def _decode_pillow(path, ext, threads, budget):
+    with _pillow_open(path) as img:
         icc = img.info.get("icc_profile")
         kind = img.format or ext[1:].upper()
+        _check_room(img.width, img.height, _PILLOW_BYTES.get(img.mode, 4), budget, kind)
         if 2 <= img.getexif().get(0x0112, 1) <= 8:   # stored sideways: turn it upright
             from PIL import ImageOps
             img = ImageOps.exif_transpose(img)
@@ -162,17 +271,24 @@ def _decode_pillow(path, ext, threads):
         return np.asarray(img), icc, kind
 
 
-def _decode_wic(path, ext, threads):
+def _decode_wic(path, ext, threads, budget):
     import imagecodecs
     with open(path, "rb") as fh:
-        return imagecodecs.wic_decode(fh.read()), None, ext[1:].upper()
+        data = fh.read()
+    kind = ext[1:].upper()
+    _codec_header(imagecodecs, "wic", data, budget, kind)
+    return imagecodecs.wic_decode(data), None, kind
 
 
-def decode(path, threads=8):
+def decode(path, threads=8, budget=None):
     """Decode a whole image file to (rgb8 array, info) with whichever library can.
 
+    budget: the most memory, in bytes, the decoding may take (None: no limit).
+            A picture whose header asks for more raises TooBig before any
+            pixel is decoded.
     info: {'bits': bits per sample in the file, 'icc': profile bytes or None,
-           'how': what the file is and which decoder read it}
+           'how': what the file is and which decoder read it,
+           'grey': the file has one colour channel}
     """
     ext = os.path.splitext(path)[1].lower()
     codecs, pillow, wic = (("imagecodecs", _decode_codecs), ("Pillow", _decode_pillow),
@@ -186,12 +302,13 @@ def decode(path, threads=8):
     errors = []
     for how, decoder in order:
         try:
-            arr, icc, kind = decoder(path, ext, threads)
-            rgb, bits = to_rgb8(arr)
+            arr, icc, kind, *depth = decoder(path, ext, threads, budget)
+            grey = np.ndim(arr) == 2 or (np.ndim(arr) == 3 and np.shape(arr)[2] <= 2)
+            rgb, bits = to_rgb8(arr, *depth)
             if rgb.shape[0] < 1 or rgb.shape[1] < 1:
                 raise ValueError("empty image")
-            return rgb, {"bits": bits, "icc": icc, "how": f"{kind} via {how}"}
-        except MemoryError:
+            return rgb, {"bits": bits, "icc": icc, "how": f"{kind} via {how}", "grey": grey}
+        except (MemoryError, TooBig):
             raise
         except Exception as exc:
             errors.append(f"{how}: {str(exc).strip().splitlines()[0][:120] if str(exc).strip() else type(exc).__name__}")
@@ -261,12 +378,17 @@ def fits_open(path):
                     break
             offset = fh.tell()
             bitpix = int(cards.get("BITPIX", 0))
-            dims = [int(cards.get(f"NAXIS{i + 1}", 0)) for i in range(int(cards.get("NAXIS", 0)))]
+            naxis = int(cards.get("NAXIS", 0))
+            if not 0 <= naxis <= 999:       # the FITS standard's own limit; it is a loop count here
+                raise ValueError("not a valid FITS header")
+            dims = [int(cards.get(f"NAXIS{i + 1}", 0)) for i in range(naxis)]
             is_image = "XTENSION" not in cards or str(cards["XTENSION"]).strip() == "IMAGE"
             if is_image and len(dims) >= 2 and min(dims) > 0 and bitpix in _FITS_DTYPES:
                 break
             count = math.prod(dims) if dims else 0
             size = abs(bitpix) // 8 * int(cards.get("GCOUNT", 1)) * (int(cards.get("PCOUNT", 0)) + count)
+            if size < 0:                    # would step backwards and read this header again, for ever
+                raise ValueError("not a valid FITS header")
             fh.seek(offset + -(-size // 2880) * 2880)
     width, height = dims[0], dims[1]
     planes = math.prod(dims[2:]) if len(dims) > 2 else 1
@@ -288,12 +410,20 @@ def fits_stretch(info):
     few bright stars) gets the usual astronomy auto-stretch, the midtones
     transfer function with the background placed at 25% grey.
     """
-    data, planes = info["data"], info["planes"]
-    if info["bitpix"] == 8:
+    data, planes, bitpix = info["data"], info["planes"], info["bitpix"]
+    if bitpix == 8:
         return lambda raw: raw
     h, w = info["height"], info["width"]
     step = max(1, int(math.sqrt(h * w * planes / 2_000_000)))
-    sample = np.asarray(data[:planes, ::step, ::step], np.float64).ravel()
+    sample = data[:planes, ::step, ::step]
+    base = np.int64(0)
+    if bitpix == 64:
+        # Unsigned 64-bit files hold their values near -2**63, where even float64
+        # merges neighbours: take the smallest value off as whole numbers first.
+        sample = np.asarray(sample, np.int64)
+        base = sample.min() if sample.size else base
+        sample = (sample - base).view(np.uint64)
+    sample = np.asarray(sample, np.float64).ravel()
     sample = sample[np.isfinite(sample)]
     if sample.size == 0:
         lo, hi, c0, m = 0.0, 1.0, 0.0, 0.5
@@ -310,14 +440,21 @@ def fits_stretch(info):
             c0 = min(max(median - 2.8 * madn, 0.0), 0.999)
             m = _mtf(0.25, max(median - c0, 1e-6))
 
+    # float32 can't tell neighbours apart above 2**24 (unsigned 32-bit files sit
+    # near -2**31), so anything wider than 16-bit whole numbers or 32-bit floats
+    # has `lo` taken off in float64.
+    wide = np.float32 if bitpix in (16, -32) else np.float64
+
     def stretch(values):
-        x = (values.astype(np.float32) - lo) / (hi - lo)
+        if bitpix == 64:            # whole-number offset first, as for the sample above
+            values = (np.maximum(values, base).astype(np.int64) - base).view(np.uint64)
+        x = ((values.astype(wide) - lo) / (hi - lo)).astype(np.float32, copy=False)
         x = np.clip((np.nan_to_num(x) - c0) / (1 - c0), 0, 1)
         if m != 0.5:
             x = _mtf(np.float32(m), x)
         return (x * 255 + 0.5).astype(np.uint8)
 
-    if info["bitpix"] == 16:        # only 65,536 possible values: look them up
+    if bitpix == 16:                # only 65,536 possible values: look them up
         lut = stretch(np.arange(-32768, 32768, dtype=np.int32))
         return lambda raw: lut[raw.astype(np.int32) + 32768]
     return stretch
@@ -364,6 +501,7 @@ def _adler32_combine(a1, a2, len2):
 
 
 PNG_SLAB_CHUNK = b"dfSL"   # private, ancillary, not copied by editors that change the pixels
+PNG_ICC_MAX = 16 << 20     # no real colour profile comes near this; more is a decompression bomb
 
 
 def write_png(path, arr, icc=None, ppi=None, threads=8, level=6, cancel=None, on_progress=None):
@@ -438,6 +576,22 @@ def write_png(path, arr, icc=None, ppi=None, threads=8, level=6, cancel=None, on
         pool.shutdown(wait=True, cancel_futures=True)
 
 
+def png_size_impossible(path):
+    """(width, height) when a PNG's header claims more pixels than the file could
+    hold however well they compressed (deflate never does better than 1,032 to
+    1); None for any other file. A few damaged bytes in the header can claim
+    millions of rows, which would then be read, one empty row after another,
+    for most of a minute."""
+    with open(path, "rb") as fh:
+        head = fh.read(26)
+        size = os.fstat(fh.fileno()).st_size
+    if len(head) < 26 or head[:8] != b"\x89PNG\r\n\x1a\n" or head[12:16] != b"IHDR":
+        return None
+    width, height, depth, colour = struct.unpack(">IIBB", head[16:26])
+    samples = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(colour, 1)
+    return (width, height) if height * max(1, width * samples * depth // 8) > size * 1032 else None
+
+
 def read_png_slabs(path):
     """If a PNG was written by write_png, where its slabs are; otherwise None.
 
@@ -465,12 +619,15 @@ def read_png_slabs(path):
                     return None
                 fh.seek(size - 5 + 4, 1)
             elif tag == b"iCCP":
-                data = fh.read(size)
+                data = fh.read(min(size, PNG_ICC_MAX))
                 try:
-                    icc = zlib.decompress(data[data.index(b"\0") + 2:])
+                    inflate = zlib.decompressobj()
+                    icc = inflate.decompress(data[data.index(b"\0") + 2:], PNG_ICC_MAX)
+                    if not inflate.eof:
+                        icc = None       # cut short, or bigger than any real profile
                 except (ValueError, zlib.error):
                     icc = None
-                fh.seek(4, 1)
+                fh.seek(max(0, size - PNG_ICC_MAX) + 4, 1)
             elif tag == b"pHYs":
                 x, _, unit = struct.unpack(">IIB", fh.read(9))
                 ppi = x * 0.0254 if unit == 1 else None
@@ -493,7 +650,11 @@ def read_png_slabs(path):
 
 def read_png_slab(data, first, rows, width, out):
     """Inflate one slab and undo the Sub filter into out (rows, width, 3)."""
-    raw = zlib.decompressobj(-15).decompress(data[2:] if first else data)
+    want = rows * (1 + width * 3)
+    # Never inflate more than the slab should hold (the one spare byte shows it is too long).
+    raw = zlib.decompressobj(-15).decompress(data[2:] if first else data, want + 1)
+    if len(raw) != want:
+        raise ValueError("a slab of this PNG is not the size its header says")
     lines = np.frombuffer(raw, np.uint8).reshape(rows, 1 + width * 3)
     if (lines[:, 0] != 1).any():
         raise ValueError("unexpected PNG filter in a slab")

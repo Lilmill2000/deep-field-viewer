@@ -1,0 +1,245 @@
+"""Shared by the tests: the engine on sys.path, a scratch folder that is removed
+at exit, and builders for small test files (ICC profiles, FITS, PNG chunks)."""
+import atexit
+import ctypes
+import os
+import shutil
+import struct
+import sys
+import tempfile
+import zlib
+from ctypes import wintypes
+
+# The engine under test: this repository, or another copy named in DFV_ENGINE
+# (handy for checking that a test really fails on an older version).
+REPO = os.environ.get("DFV_ENGINE") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO)
+
+import numpy as np          # noqa: E402
+
+import formats              # noqa: E402
+import imaging as im        # noqa: E402
+
+TMP = tempfile.mkdtemp(prefix="dfv-test-")
+atexit.register(shutil.rmtree, TMP, True)
+
+
+def tmp(name):
+    return os.path.join(TMP, name)
+
+
+def load(path, timeout=30, **kw):
+    """Open a file and wait for loading to end. The store comes back whether the
+    load worked or not (look at store.error); a load that never ends fails here."""
+    store = im.ImageStore.open(path, **kw)
+    assert store.done.wait(timeout), f"{os.path.basename(path)}: loading never finished"
+    return store
+
+
+def opened(path, timeout=30, **kw):
+    """Open a file that must load without error."""
+    store = load(path, timeout, **kw)
+    assert store.error is None, f"{os.path.basename(path)}: {store.error!r}"
+    return store
+
+
+def raises(kind, work, *args, **kw):
+    """Run work(*args, **kw), which must raise `kind`; the exception comes back."""
+    try:
+        work(*args, **kw)
+    except kind as exc:
+        return exc
+    raise AssertionError(f"{getattr(work, '__name__', work)} did not raise {kind.__name__}")
+
+
+def can_delete(path):
+    """True when Windows lets the file go, i.e. nothing holds it open or mapped."""
+    try:
+        os.remove(path)
+        return True
+    except OSError:
+        return False
+
+
+def photo(h, w, seed=1):
+    """A smooth colourful (h, w, 3) uint8 picture with a little noise: compresses
+    like a photograph and has no two rows alike."""
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[:h, :w]
+    base = np.dstack([xx * 255 // max(1, w - 1), yy * 255 // max(1, h - 1), (xx + yy) * 255 // max(1, w + h - 2)])
+    return np.clip(base + rng.integers(-6, 7, (h, w, 3)), 0, 255).astype(np.uint8)
+
+
+def halved(a, times):
+    for _ in range(times):
+        a = im._half(a)
+    return a
+
+
+def pyramid_ok(store):
+    """Every level held is the half-size copy of the one above."""
+    return all((store.levels[k] == im._half(store.levels[k - 1])[:store.levels[k].shape[0],
+                                                                 :store.levels[k].shape[1]]).all()
+               for k in range(max(1, store.top + 1), len(store.levels)))
+
+
+# -- memory -------------------------------------------------------------------
+
+class _Counters(ctypes.Structure):
+    _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+
+
+def peak_mb():
+    """The most memory this process has had in use (peak working set), in MB."""
+    k32 = ctypes.WinDLL("kernel32")
+    k32.GetCurrentProcess.restype = wintypes.HANDLE
+    k32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+    counters = _Counters()
+    counters.cb = ctypes.sizeof(counters)
+    k32.K32GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(counters), counters.cb)
+    return counters.PeakWorkingSetSize / 2**20
+
+
+def limit_memory(gb):
+    """Cap what this process may commit, so a test file that asks for the moon
+    gets a MemoryError instead of dragging the whole PC down."""
+    class Basic(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong), ("PerJobUserTimeLimit", ctypes.c_longlong),
+                    ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD)]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [("Basic", Basic), ("Io", ctypes.c_ulonglong * 6), ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetCurrentProcess.restype = wintypes.HANDLE
+    k32.CreateJobObjectW.restype = wintypes.HANDLE
+    k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    job = k32.CreateJobObjectW(None, None)
+    info = Extended()
+    info.Basic.LimitFlags = 0x100          # JOB_OBJECT_LIMIT_PROCESS_MEMORY
+    info.ProcessMemoryLimit = int(gb * 1024**3)
+    assert k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)), ctypes.get_last_error()
+    assert k32.AssignProcessToJobObject(job, k32.GetCurrentProcess()), ctypes.get_last_error()
+
+
+def deflated_zeros(count, raw=False):
+    """`count` zero bytes, deflated, without ever holding them all in memory."""
+    squeeze = zlib.compressobj(9, zlib.DEFLATED, -15 if raw else 15)
+    block = bytes(1 << 20)
+    parts = []
+    while count > 0:
+        parts.append(squeeze.compress(block[:min(count, len(block))]))
+        count -= len(block)
+    return b"".join(parts) + squeeze.flush()
+
+
+# -- PNG ----------------------------------------------------------------------
+
+def png_chunk(tag, data):
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(data, zlib.crc32(tag)))
+
+
+def png_file(width, height, chunks, pixels=None):
+    """An ordinary 8-bit RGB PNG with extra chunks placed before the image data."""
+    if pixels is None:
+        pixels = np.zeros((height, width, 3), np.uint8)
+    lines = b"".join(b"\0" + pixels[y].tobytes() for y in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + b"".join(chunks) + png_chunk(b"IDAT", zlib.compress(lines)) + png_chunk(b"IEND", b""))
+
+
+# -- FITS ---------------------------------------------------------------------
+
+def fits_header(cards):
+    text = "".join(f"{key:<8}= {('T' if value is True else value)!s:>20}".ljust(80) for key, value in cards)
+    text += "END".ljust(80)
+    return (text + " " * (-len(text) % 2880)).encode("ascii")
+
+
+def write_fits(path, data, extra=()):
+    """data: (planes, h, w) or (h, w) array in FITS row order (the first row is the bottom one)."""
+    bitpix = {"u1": 8, "i2": 16, "i4": 32, "i8": 64, "f4": -32, "f8": -64}[data.dtype.str[1:]]
+    cards = [("SIMPLE", True), ("BITPIX", bitpix), ("NAXIS", data.ndim)]
+    cards += [(f"NAXIS{i + 1}", n) for i, n in enumerate(data.shape[::-1])]
+    raw = data.astype(data.dtype.newbyteorder(">")).tobytes()
+    with open(path, "wb") as fh:
+        fh.write(fits_header(cards + list(extra)))
+        fh.write(raw)
+        fh.write(b"\0" * (-len(raw) % 2880))
+
+
+# -- ICC profiles (version 2, matrix/curve), built by hand ---------------------
+
+def _s15(v):
+    return struct.pack(">i", int(round(v * 65536)))
+
+
+def _xyz(x, y, z):
+    return b"XYZ \0\0\0\0" + _s15(x) + _s15(y) + _s15(z)
+
+
+def _curve(gamma):
+    if gamma == 1:
+        return b"curv\0\0\0\0" + struct.pack(">I", 0)
+    return b"curv\0\0\0\0" + struct.pack(">IH", 1, int(round(gamma * 256))) + b"\0\0"
+
+
+def _desc(name):
+    text = name.encode("ascii") + b"\0"
+    return b"desc\0\0\0\0" + struct.pack(">I", len(text)) + text + b"\0" * (4 + 4 + 2 + 1 + 67)
+
+
+def _profile(space, tags):
+    table, body, offset = b"", b"", 128 + 4 + 12 * len(tags)
+    for sig, data in tags:
+        data += b"\0" * (-len(data) % 4)
+        table += sig + struct.pack(">II", offset + len(body), len(data))
+        body += data
+    size = 128 + 4 + len(table) + len(body)
+    head = struct.pack(">I4sI4s4s4s", size, b"lcms", 0x02100000, b"mntr", space, b"XYZ ")
+    head += struct.pack(">6H", 2024, 1, 1, 0, 0, 0) + b"acsp" + b"MSFT" + b"\0" * 20
+    head += struct.pack(">I", 0) + _s15(0.9642) + _s15(1.0) + _s15(0.8249) + b"lcms" + b"\0" * 44
+    assert len(head) == 128
+    return head + struct.pack(">I", len(tags)) + table + body
+
+
+PRIMARIES = {   # colourants adapted to D50, as ICC profiles store them
+    "srgb": ((0.4361, 0.2225, 0.0139), (0.3851, 0.7169, 0.0971), (0.1431, 0.0606, 0.7141)),
+    "adobe": ((0.6097, 0.3111, 0.0195), (0.2053, 0.6257, 0.0609), (0.1492, 0.0632, 0.7446)),
+    "prophoto": ((0.7977, 0.2880, 0.0), (0.1352, 0.7119, 0.0), (0.0313, 0.0001, 0.8249)),
+}
+
+
+def rgb_profile(name, primaries, gamma):
+    r, g, b = PRIMARIES[primaries]
+    return _profile(b"RGB ", [(b"desc", _desc(name)), (b"cprt", b"text\0\0\0\0test\0"),
+                              (b"wtpt", _xyz(0.9642, 1.0, 0.8249)),
+                              (b"rXYZ", _xyz(*r)), (b"gXYZ", _xyz(*g)), (b"bXYZ", _xyz(*b)),
+                              (b"rTRC", _curve(gamma)), (b"gTRC", _curve(gamma)), (b"bTRC", _curve(gamma))])
+
+
+def grey_profile(name, gamma):
+    return _profile(b"GRAY", [(b"desc", _desc(name)), (b"cprt", b"text\0\0\0\0test\0"),
+                              (b"wtpt", _xyz(0.9642, 1.0, 0.8249)), (b"kTRC", _curve(gamma))])
+
+
+def to_srgb(icc, pixel, mode="RGB"):
+    """What LittleCMS (through Pillow) makes of one pixel in the given profile."""
+    import io
+    from PIL import Image, ImageCms
+    transform = ImageCms.buildTransform(ImageCms.ImageCmsProfile(io.BytesIO(icc)),
+                                        ImageCms.createProfile("sRGB"), mode, "RGB",
+                                        ImageCms.Intent.RELATIVE_COLORIMETRIC)
+    one = Image.new(mode, (1, 1), pixel if mode == "L" else tuple(pixel))
+    return np.asarray(ImageCms.applyTransform(one, transform))[0, 0].astype(int)
