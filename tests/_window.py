@@ -26,6 +26,10 @@ import deep_field_viewer as app_module          # noqa: E402
 
 boxes = []      # the text of every message box the window wanted to show
 QtWidgets.QMessageBox.critical = staticmethod(lambda parent, title, text: boxes.append(text))
+# Closing a window during a save asks what to do (a box that would wait for ever
+# offscreen): the tests stop the save. A test can answer otherwise for one window.
+closing_asked = []
+app_module.Main.ask_close_during_save = lambda self: (closing_asked.append(self), "stop")[1]
 
 app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 app.setStyle("Fusion")

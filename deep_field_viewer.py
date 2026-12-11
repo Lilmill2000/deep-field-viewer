@@ -154,6 +154,32 @@ def plain_words(exc, doing):
     return f"{_UNEXPECTED[doing]}\n({who}: {said})"
 
 
+def neighbour(path, step, exts):
+    """The picture `step` places from `path` among the files of its folder
+    whose names end in one of `exts`, in name order, going round at the ends;
+    None when there is no other. Names are matched the way Windows matches
+    them, whatever their case; a name that isn't in the folder (deleted,
+    renamed, or given in its short 8.3 form) is stepped from where it would be."""
+    import bisect
+    folder, name = os.path.split(path)
+    try:
+        names = sorted((n for n in os.listdir(folder) if n.lower().endswith(exts)), key=str.lower)
+    except OSError:
+        return None
+    keys = [n.lower() for n in names]
+    if name in names or name.lower() in keys:
+        if len(names) < 2:
+            return None
+        at = names.index(name) if name in names else keys.index(name.lower())
+    elif names:
+        # Not there: the next is the first name that sorts after it, the
+        # previous the last one before it.
+        at = bisect.bisect_left(keys, name.lower()) - (1 if step > 0 else 0)
+    else:
+        return None
+    return os.path.join(folder, names[(at + step) % len(names)])
+
+
 # ---------------------------------------------------------------------------
 # Colours on the screen
 # ---------------------------------------------------------------------------
@@ -620,6 +646,12 @@ class Canvas(QtWidgets.QWidget):
             self.drag = ("pan", x, y)
             self.pan_by(px - x, py - y)
             return
+        if b is None or self.locked:
+            # The box was taken away mid-drag (C or Esc with the button held),
+            # or a save has fixed it: the drag ends there.
+            self.release()
+            self._hover_cursor(x, y)
+            return
         if kind == "move":
             b.place(ix - self.drag[1], iy - self.drag[2], b.w)
         elif kind == "rotate":
@@ -802,7 +834,18 @@ class Main(QtWidgets.QMainWindow):
         self.setAcceptDrops(True)
         self.store = None
         self.pending_path = None  # an image being opened that isn't on screen yet
+        self.paging_from = None   # the last picture asked for, opened or not: where PgUp / PgDn step from
         self.open_token = 0
+        # One picture is opened at a time, by one opener thread, and only the newest
+        # one asked for: see open_path and _open_next.
+        self._open_lock = threading.Lock()
+        self._wanted = None           # (token, path) asked for and not yet being opened
+        self._opening = False         # the opener thread is running
+        self._taken = threading.Event()   # the window has taken the store the opener last sent
+        self._retiring = []           # stores told to stop whose loads may still be running
+        self.save_thread = None       # the thread writing a file, while busy
+        self.save_part = None         # the unfinished file it writes to (removed if it is left behind)
+        self.close_after_save = False  # the window was closed during a save: it goes when that ends
         self.loading = False
         self.opened_at = 0.0
         self.seen_version = -1
@@ -1219,72 +1262,127 @@ class Main(QtWidgets.QMainWindow):
             self.open_path(path)
 
     def open_neighbour(self, step):
-        here = self.pending_path or (self.store.path if self.store else None)
+        # From the last picture asked for, even when it couldn't be opened, so
+        # that the next press moves on past a file that won't open.
+        here = self.pending_path or self.paging_from or (self.store.path if self.store else None)
         if not here or self.busy or self.engine() is None:
             return
-        folder = os.path.dirname(here)
-        try:
-            names = sorted((n for n in os.listdir(folder)
-                            if n.lower().endswith(im.formats.READ_EXTS)), key=str.lower)
-        except OSError:
-            return
-        name = os.path.basename(here)
-        if name in names and len(names) > 1:
-            self.open_path(os.path.join(folder, names[(names.index(name) + step) % len(names)]))
+        target = neighbour(here, step, im.formats.READ_EXTS)
+        if target:
+            self.open_path(target)
 
     def open_path(self, path):
         """Start opening an image. The header (and, for formats that can only be
         decoded whole, the pixels) is read on another thread, so the window
-        never freezes; the picture arrives in _opened."""
+        never freezes; the picture arrives in _opened.
+
+        Only the newest picture asked for is opened. A held PgDn asks for
+        thirty a second: those asked for while another is being opened are
+        skipped, and each is opened only once the loads of the pictures it
+        replaces have stopped and let go of their memory (see _open_next)."""
         if self.busy:
             return
         path = os.path.abspath(path)
         self.open_token += 1
         token = self.open_token
-        self.pending_path = path
+        self.pending_path = self.paging_from = path
         self.pending_preview = None
         self.opened_at = time.perf_counter()
-        old = self.store
-        # The image being replaced is about to give its memory back.
-        freed = old.nbytes if old else 0
         self.say(f"Opening {os.path.basename(path)}…")
         self.load_bar.setRange(0, 0)   # busy
         self.load_bar.show()
         if self.dock is not None:
             self.export_btn.setEnabled(False)
-
-        def work():
-            try:
-                engine = ENGINE.get()
-                store = engine.ImageStore.open(path, ram=engine.available_ram() + freed)
-            except BaseException as exc:
-                self._post(token, path, "store", exc)
-                return
-            # Still off the UI thread: how its colours get to the screen and what
-            # its profile is called. The first of either brings in the colour engine.
-            try:
-                colour = ScreenColour.for_store(store)
-                store.profile
-            except Exception:
-                colour = None   # a profile nothing can be done with: shown as export would save it, unconverted
-            self._post(token, path, "store", (store, colour))
+        with self._open_lock:
+            self._wanted = (token, path)
+            start, self._opening = not self._opening, True
+        if start:
+            threading.Thread(target=self._open_next, daemon=True, name="opener").start()
 
         def read_preview():
             # The cached preview of an image seen before. Qt decodes it without
             # holding the interpreter, so this runs truly alongside the rest.
             try:
                 cache = previews.preview_cache_path(path)
-                if not os.path.exists(cache):
-                    return
+                if token != self.open_token or not os.path.exists(cache):
+                    return      # (another picture has been asked for since)
                 preview = QtGui.QImage(cache)
             except Exception:
                 return
             if not preview.isNull():
                 self._post(token, path, "preview", preview)
 
-        threading.Thread(target=work, daemon=True).start()
         if QtWidgets.QApplication.instance() is not None:
             threading.Thread(target=read_preview, daemon=True).start()
+
+    def _open_next(self):
+        """The opener thread: opens the newest picture asked for, then the newest
+        asked for since, until there is none."""
+        while True:
+            with self._open_lock:
+                want, self._wanted = self._wanted, None
+                if want is None:
+                    self._opening = False
+                    return
+            token, path = want
+            # Pictures replaced or skipped are still being read until their loaders
+            # notice they have been told to stop (a decoder that takes the file whole
+            # can't be interrupted: a second and more). Until they have, the memory
+            # they hold isn't free, and the new picture would be held smaller for it.
+            self._settle()
+            if token != self.open_token:
+                continue        # a newer picture has been asked for since: that one, then
+            result = self._open_one(path)
+            if isinstance(result, tuple) and token != self.open_token:
+                self._retire(result[0])
+                continue
+            self._taken.clear()
+            self._post(token, path, "store", result)
+            if isinstance(result, tuple):
+                # Until the window has put it on screen (and told the one it
+                # replaces to stop), or let it go, the next can't be budgeted.
+                self._taken.wait(10)
+
+    def _open_one(self, path):
+        """ImageStore.open on the opener thread: (store, its ScreenColour) or the exception."""
+        try:
+            engine = ENGINE.get()
+            old = self.store
+            # The picture on screen gives its memory back when this one replaces it.
+            freed = old.nbytes if old else 0
+            store = engine.ImageStore.open(path, ram=engine.available_ram() + freed)
+            old = None
+        except BaseException as exc:
+            return exc
+        # Still off the UI thread: how its colours get to the screen and what
+        # its profile is called. The first of either brings in the colour engine.
+        try:
+            colour = ScreenColour.for_store(store)
+            store.profile
+        except Exception:
+            colour = None   # a profile nothing can be done with: shown as export would save it, unconverted
+        return store, colour
+
+    def _retire(self, store):
+        """Tell a store no longer wanted to stop loading; the opener waits for it (see _settle)."""
+        store.cancel()
+        with self._open_lock:
+            if not store.done.is_set() and store not in self._retiring:
+                self._retiring.append(store)
+
+    def _settle(self, seconds=30.0):
+        """Wait (on the opener thread) until every store told to stop has stopped,
+        for `seconds` at most."""
+        end = time.monotonic() + seconds
+        while True:
+            with self._open_lock:
+                self._retiring = [s for s in self._retiring if not s.done.is_set()]
+                first = self._retiring[0] if self._retiring else None
+            left = end - time.monotonic()
+            if first is None or left <= 0:
+                return
+            first.done.wait(min(left, 1.0))
+            first = None
 
     def _post(self, token, path, what, result):
         self.inbox.put((token, path, what, result))
@@ -1346,10 +1444,17 @@ class Main(QtWidgets.QMainWindow):
     def _opened(self, token, path, result):
         """An image asked for with open_path has been opened (result is the
         ImageStore and its ScreenColour or None) or couldn't be (the exception)."""
+        try:
+            self._show_opened(token, path, result)
+        finally:
+            if isinstance(result, tuple):
+                self._taken.set()       # the opener may go on to the next picture asked for
+
+    def _show_opened(self, token, path, result):
         opened = isinstance(result, tuple)
         if token != self.open_token:      # another image was asked for meanwhile
             if opened:
-                result[0].cancel()
+                self._retire(result[0])
             return
         self.pending_path = None
         self.canvas.show_waiting(None)
@@ -1369,7 +1474,7 @@ class Main(QtWidgets.QMainWindow):
             return
         (store, colour), old = result, self.store
         if old:
-            old.cancel()
+            self._retire(old)
         self.store = store
         self.canvas.set_store(store, self.pending_preview, colour)   # (read on its own thread, if it is in yet)
         self.pending_preview = None
@@ -1462,6 +1567,8 @@ class Main(QtWidgets.QMainWindow):
             self.new_box()
         elif not on:
             self.canvas.box = None
+            if self.canvas.drag and self.canvas.drag[0] != "pan":
+                self.canvas.release()    # a drag of the box under way ends with it
         self.export_btn.setEnabled(bool(self.canvas.box) and not self.busy)
         self.sync_overlay()
         self.update_readout()
@@ -1838,13 +1945,16 @@ class Main(QtWidgets.QMainWindow):
 
         def finish(callback):
             self.busy = self.canvas.locked = False
-            self.saving = None
+            self.saving = self.save_thread = self.save_part = None
             self.cancel_btn.setEnabled(False)
             self.export_btn.setEnabled(bool(self.canvas.box))
             self.show_progress(0)
             if not self.loading and not self.pending_path:
                 self.load_bar.hide()
             callback()
+            if self.close_after_save:
+                # The window was closed during the save (see closeEvent): now it goes.
+                QtCore.QTimer.singleShot(0, self.close)
 
         def done(info):
             self.progress.setValue(100)
@@ -1880,7 +1990,52 @@ class Main(QtWidgets.QMainWindow):
             else:
                 self.events.put(("call", lambda: finish(lambda: done(info))))
 
-        threading.Thread(target=work, daemon=True).start()
+        # Kept, with the name of the unfinished file it writes, so that the window
+        # isn't closed under it (closeEvent) and nothing is left behind if the
+        # program ends some other way (leave_no_part).
+        self.save_part = im.formats.long_path(out) + ".part"
+        self.save_thread = threading.Thread(target=work, daemon=True, name="save")
+        self.save_thread.start()
+
+    def ask_close_during_save(self):
+        """The window is being closed while a file is saved: "finish" (close when
+        it is saved), "stop" (stop the save and close) or None (stay open)."""
+        spec = self.saving
+        name = os.path.basename(self.save_part or "")[:-len(".part")] or "The picture"
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Icon.Question)
+        box.setWindowTitle(APP_NAME)
+        box.setText(f"{name} is still being saved.")
+        if spec is None or spec.can_cancel:
+            box.setInformativeText("Let the save finish and close then, or stop it and close now: "
+                                   "nothing is saved if it is stopped.")
+        else:
+            box.setInformativeText(f"{spec.name} is encoded in one go and can't be stopped part-way, so "
+                                   "either way the window closes when its encoder has finished. Let it "
+                                   "finish to keep the file; stop it and nothing is saved.")
+        role = QtWidgets.QMessageBox.ButtonRole
+        finish = box.addButton("Finish saving, then close", role.AcceptRole)
+        stop = box.addButton("Stop saving and close", role.DestructiveRole)
+        keep = box.addButton("Keep the window open", role.RejectRole)
+        box.setDefaultButton(keep)
+        box.setEscapeButton(keep)
+        box.exec()
+        return {finish: "finish", stop: "stop"}.get(box.clickedButton())
+
+    def leave_no_part(self, seconds=10.0):
+        """At exit, with a save still running (the program is ending some other
+        way than through its window): stop it, give it `seconds` to clean up,
+        then remove its unfinished file if it is still there."""
+        try:
+            thread, part = self.save_thread, self.save_part
+            if thread is None:
+                return
+            self.cancel.set()
+            thread.join(seconds)
+            if part and os.path.exists(part):
+                os.remove(part)
+        except Exception:
+            pass    # (e.g. still held open by an encoder that hasn't finished: nothing more can be done)
 
     def open_result(self):
         if not self.last_export:
@@ -1928,6 +2083,25 @@ class Main(QtWidgets.QMainWindow):
             pass  # only affects pinning to the taskbar
 
     def closeEvent(self, event):
+        if self.busy:
+            # A file is being saved: closing now would end the program under it,
+            # losing the save without a word and maybe leaving its unfinished
+            # file behind. Ask; then close when the save has ended (run_save).
+            choice = self.ask_close_during_save()
+            event.ignore()
+            self.close_after_save = choice is not None
+            spec = self.saving
+            if choice == "stop":
+                self.request_cancel()
+                if spec is None or spec.can_cancel:
+                    self.say("Cancelling…  The window closes when the save has stopped.")
+                else:
+                    self.say(f"Cancelling…  {spec.name} can't be stopped part-way: the window closes "
+                             "when its encoder has finished, and nothing will be saved.")
+            elif choice == "finish":
+                name = os.path.basename(self.save_part or "")[:-len(".part")]
+                self.say(f"Saving {name}…  The window closes when it is saved.")
+            return
         if not self.isFullScreen():
             self.settings.setValue("geometry", self.saveGeometry())
         self.open_token += 1   # an image still being opened is no longer wanted
@@ -2165,6 +2339,10 @@ def main():
     queued = Qt.ConnectionType.QueuedConnection
     QtCore.QMetaObject.invokeMethod(window, "show", queued)
     QtCore.QMetaObject.invokeMethod(window, "after_show", queued)   # taskbar details: these need the window's handle
+    # A save is never left running when the program ends (closeEvent waits for it);
+    # should the program end some other way, its unfinished file goes too.
+    import atexit
+    atexit.register(window.leave_no_part)
     sys.exit(app.exec())
 
 
