@@ -33,7 +33,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.13'
+          python-version: '3.14'
 
       - name: Install Python libraries and build tools
         run: |
@@ -53,21 +53,28 @@ jobs:
       - name: Build and test the native routines (dfv_core.dll, Rust)
         run: native\build.ps1 -Test
 
+      - name: Run the Python tests (tests\run_all.py, with dfv_core.dll)
+        run: |
+          python tests\run_all.py
+          if ($LASTEXITCODE -ne 0) { throw "$LASTEXITCODE test file(s) failed" }
+
       - name: Build the app
         run: packaging\build.ps1 -Stage app -Python (Get-Command python).Source
 
       - name: Self-test the app
+        # check_self_test.py fails unless dfv_core.dll is loaded and does the
+        # half-size copies, PNG and resizing, the TIFF is read by the parallel
+        # decoder, the Rice-packed FITS by imagecodecs' _cfitsio, and every
+        # saved format comes back through the reader meant for it (AVIF by
+        # imagecodecs, not libvips).
         run: |
+          $exe = "build\dist\Deep Field Viewer\Deep Field Viewer.exe"
           python packaging\make_test_image.py build\test.tif
-          New-Item -ItemType Directory -Force build\selftest | Out-Null
-          $p = Start-Process "build\dist\Deep Field Viewer\Deep Field Viewer.exe" -Wait -PassThru `
-                 -ArgumentList '--self-test', "`"$PWD\build\test.tif`"", "`"$PWD\build\selftest`""
-          $r = Get-Content build\selftest\self-test.json -Raw | ConvertFrom-Json
-          $r | ConvertTo-Json -Depth 5
-          if ($p.ExitCode -ne 0 -or -not $r.ok) { throw 'Self-test failed' }
-          if ($r.load.how -like '*libvips*') { throw 'The fast TIFF decoder is missing from the build' }
-          if ($r.half -ne 'native') { throw 'dfv_core.dll is missing from the build' }
-          $r.formats | Format-Table format, lossless, seconds, bytes, how, max_diff -AutoSize
+          python packaging\make_test_image.py build\rice.fits
+          python packaging\check_self_test.py $exe build\test.tif build\selftest --load-how 'deflate TIFF'
+          if ($LASTEXITCODE -ne 0) { throw 'Self-test failed' }
+          python packaging\check_self_test.py $exe build\rice.fits build\selftest-fits --load-how '16-bit FITS, unpacked'
+          if ($LASTEXITCODE -ne 0) { throw 'Self-test on a Rice-packed FITS failed' }
 
       - name: Upload the app for signing
         if: env.SIGN == 'true'
@@ -144,11 +151,8 @@ jobs:
           $p = Start-Process $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS=openwith' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Install failed: $($p.ExitCode)" }
           $dir = "$env:LOCALAPPDATA\Programs\Deep Field Viewer"
-          New-Item -ItemType Directory -Force build\selftest2 | Out-Null
-          $p = Start-Process "$dir\Deep Field Viewer.exe" -Wait -PassThru `
-                 -ArgumentList '--self-test', "`"$PWD\build\test.tif`"", "`"$PWD\build\selftest2`""
-          $r = Get-Content build\selftest2\self-test.json -Raw | ConvertFrom-Json
-          if ($p.ExitCode -ne 0 -or -not $r.ok) { throw 'Installed app failed its self-test' }
+          python packaging\check_self_test.py "$dir\Deep Field Viewer.exe" build\test.tif build\selftest2 --load-how 'deflate TIFF'
+          if ($LASTEXITCODE -ne 0) { throw 'Installed app failed its self-test' }
           $un = Get-ChildItem $dir -Filter 'unins*.exe' | Select-Object -First 1
           $p = Start-Process $un.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
           Start-Sleep 3

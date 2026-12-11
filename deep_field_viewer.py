@@ -26,7 +26,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 import previews
 
 APP_NAME = "Deep Field Viewer"
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 FROZEN = getattr(sys, "frozen", False)  # running as the packaged exe
 HERE = os.path.dirname(os.path.abspath(__file__))  # where icon.ico sits, packaged or not
 DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "DeepFieldViewer")

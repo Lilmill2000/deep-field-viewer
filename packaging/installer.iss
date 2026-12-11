@@ -2,7 +2,7 @@
 ; which passes /DAppVersion=x.y.z. Installs for the current user only: no admin.
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
 #define AppName "Deep Field Viewer"
 #define AppExe "Deep Field Viewer.exe"
@@ -68,7 +68,7 @@ Root: HKA; Subkey: "{#AppKey}\DefaultIcon"; ValueType: string; ValueData: """{ap
 Root: HKA; Subkey: "{#AppKey}\shell\open\command"; ValueType: string; ValueData: """{app}\{#AppExe}"" ""%1"""; Tasks: openwith
 ; one SupportedTypes value and one OpenWithList key per file type the app reads,
 ; written by build.ps1 from formats.READ_EXTS
-#include "..uildiletypes.iss"
+#include AddBackslash(SourcePath) + "..\build\filetypes.iss"
 ; the window size and position the app remembers
 Root: HKCU; Subkey: "Software\DeepFieldViewer"; Flags: uninsdeletekey dontcreatekey
 

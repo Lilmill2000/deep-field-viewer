@@ -28,11 +28,11 @@ $AppKey = "HKCU:\Software\Classes\Applications\$App.exe"
 $Types = @(
     '.3fr', '.apng', '.arw', '.avif', '.blp', '.bmp', '.btf', '.bw', '.cr2', '.cr3', '.cur', '.dcr',
     '.dcx', '.dds', '.dib', '.dng', '.erf', '.exr', '.fit', '.fits', '.fts', '.gif', '.hdp', '.hdr',
-    '.heic', '.heif', '.icns', '.ico', '.im', '.j2c', '.j2k', '.jfif', '.jls', '.jp2', '.jpc', '.jpe',
-    '.jpeg', '.jpf', '.jpg', '.jpx', '.jxl', '.jxr', '.kdc', '.mrw', '.msp', '.nef', '.nrw', '.orf',
-    '.pbm', '.pcd', '.pcx', '.pef', '.pfm', '.pgm', '.png', '.pnm', '.ppm', '.psd', '.qoi', '.raf',
-    '.ras', '.rgb', '.rw2', '.sgi', '.sr2', '.srf', '.srw', '.svg', '.tf8', '.tga', '.tif', '.tiff',
-    '.wdp', '.webp', '.x3f', '.xbm', '.xpm'
+    '.heic', '.heif', '.icns', '.ico', '.im', '.j2c', '.j2k', '.jfif', '.jls', '.jp2', '.jpc',
+    '.jpe', '.jpeg', '.jpf', '.jpg', '.jpx', '.jxl', '.jxr', '.kdc', '.mrw', '.msp', '.nef', '.nrw',
+    '.orf', '.pam', '.pbm', '.pcd', '.pcx', '.pef', '.pfm', '.pgm', '.png', '.pnm', '.ppm', '.psb',
+    '.psd', '.qoi', '.raf', '.ras', '.rgb', '.rw2', '.sgi', '.sr2', '.srf', '.srw', '.svg', '.tf8',
+    '.tga', '.tif', '.tiff', '.wdp', '.webp', '.x3f', '.xbm', '.xpm'
 )
 
 function Step($text) { Write-Host "`n== $text" -ForegroundColor Cyan }

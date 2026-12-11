@@ -2,6 +2,7 @@
 # "Deep Field Viewer.exe" and everything it needs). Built by packaging\build.ps1.
 import glob
 import os
+import sys
 import sysconfig
 from PyInstaller.utils.hooks import collect_all
 
@@ -11,22 +12,19 @@ SITE = sysconfig.get_paths()["purelib"]
 datas = [(os.path.join(ROOT, "icon.ico"), ".")]
 binaries, hiddenimports = [], []
 
-# imagecodecs loads each codec lazily by name, so PyInstaller can't see which
-# ones are used. Of its 60-odd codec modules (44 MB) these are the ones the app
-# and tifffile can reach: TIFF's compressions, and the formats formats.py reads
-# or writes through it. The rest (AVIF alone is 15 MB; libvips does AVIF) stay out.
-CODECS = {
-    "_shared", "_shared_cython", "_imcd", "_deflate", "_zlib", "_zlibng", "_zstd", "_lzma",
-    "_lz4", "_lerc", "_pixarlog", "_jpeg", "_jpeg8", "_ljpeg", "_jpegsof3", "_jpegls",
-    "_jpeg2k", "_jpegxl", "_jpegxr", "_png", "_apng", "_spng", "_webp", "_gif", "_qoi",
-    "_bmp", "_tga", "_bcn", "_dds", "_exr", "_rgbe", "_pcx", "_wic",
-}
+# Which imagecodecs modules ship, and the check that the app's own calls are
+# all among them, live in bundle.py (the tests use them too).
+sys.path.insert(0, SPECPATH)
+import bundle  # noqa: E402
 
-
-def codec_wanted(name):
-    """name: a module's last part, e.g. '_avif'. Non-codec modules are always kept."""
-    return not name.startswith("_") or name.startswith("__") or name in CODECS
-
+for where in [os.path.join(SPECPATH, n) for n in os.listdir(SPECPATH) if n.endswith((".iss", ".spec", ".txt"))]:
+    if bundle.control_characters(where):
+        raise SystemExit(f"{where} holds control characters (a backslash turned into one?)")
+missing = bundle.missing_codecs()
+if missing:
+    raise SystemExit("The app calls imagecodecs functions whose modules bundle.CODECS leaves out: "
+                     + ", ".join(f"{fn} ({mod})" for fn, mod in missing.items()))
+codec_wanted = bundle.codec_wanted
 
 d, b, h = collect_all("imagecodecs")
 datas += d
@@ -47,21 +45,22 @@ for pattern in ("libvips-*.dll", "_libvips*.pyd"):
 if not any("libvips-" in os.path.basename(src) for src, _ in binaries):
     raise SystemExit("libvips DLL not found in " + SITE)
 hiddenimports += ["_libvips", "_cffi_backend"]
-# The app's own native routines (built from the native folder by native/build.ps1).
-native = glob.glob(os.path.join(ROOT, "dfv_*.dll"))
-if not native:
-    raise SystemExit("dfv_*.dll not found: run native/build.ps1 first")
-binaries += [(path, ".") for path in native]
+# The app's own native routines (built from the native folder by native/build.ps1),
+# by name: a stale DLL of an older name left in the folder must not stand in for it.
+core = os.path.join(ROOT, "dfv_core.dll")
+if not os.path.isfile(core):
+    raise SystemExit("dfv_core.dll not found: run native/build.ps1 first")
+binaries.append((core, "."))
 
 a = Analysis(
     [os.path.join(ROOT, "deep_field_viewer.py")],
     pathex=[ROOT],
     binaries=binaries,
     datas=datas,
-    hiddenimports=hiddenimports + ["imaging", "formats"],
+    hiddenimports=hiddenimports + list(bundle.APP_MODULES[1:]) + ["PIL.ImageCms", "PIL.AvifImagePlugin"],
     excludes=["tkinter", "matplotlib", "IPython", "pytest", "scipy", "pandas", "cv2",
               "setuptools", "pkg_resources", "ssl", "_ssl", "_hashlib",
-              "PIL._avif", "PIL._imagingft", "PIL._imagingtk",
+              "PIL._imagingft", "PIL._imagingtk",
               "PySide6.QtNetwork", "PySide6.QtQml", "PySide6.QtQuick", "PySide6.QtSql",
               "PySide6.QtTest", "PySide6.QtOpenGL", "PySide6.QtPdf", "PySide6.QtSvg"],
     noarchive=False,
