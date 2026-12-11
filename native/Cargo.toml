@@ -1,6 +1,6 @@
 [package]
 name = "dfv_core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Native routines for Deep Field Viewer"
@@ -10,9 +10,19 @@ publish = false
 name = "dfv_core"
 crate-type = ["cdylib"]
 
+# Pure Rust only (no build script here or below needs a C compiler), so the
+# same sources build with the MSVC and the GNU toolchain. The versions are
+# exact, and Cargo.lock is committed: the PNG effort scale leans on how this
+# zlib-rs release treats its levels.
+[dependencies]
+fast_image_resize = { version = "=5.5.0", default-features = false }
+libz-rs-sys = { version = "=0.6.9", default-features = false, features = ["std", "rust-allocator"] }
+rayon-core = "=1.13.0"
+
+# Panics have to unwind (the default): every exported function catches them
+# and returns an error code instead of taking the app down.
 [profile.release]
 opt-level = 3
-lto = true
+lto = "fat"
 codegen-units = 1
-panic = "abort"
 strip = true

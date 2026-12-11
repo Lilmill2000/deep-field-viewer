@@ -48,5 +48,17 @@ try {
 } finally { Pop-Location }
 
 $dll = Join-Path $Root 'dfv_core.dll'
-Copy-Item (Join-Path $PSScriptRoot 'target\release\dfv_core.dll') $dll -Force
+$built = Join-Path $PSScriptRoot 'target\release\dfv_core.dll'
+# Copies set aside by earlier runs (see below) are removed once nothing uses them.
+Get-ChildItem $Root -Filter 'replaced-dfv_core-*.dll' -ErrorAction SilentlyContinue |
+    Remove-Item -Force -ErrorAction SilentlyContinue
+try {
+    Copy-Item $built $dll -Force
+} catch {
+    # Windows won't overwrite a DLL that a running program has loaded, but it
+    # lets the file be renamed: set the old one aside and put the new one in place.
+    Rename-Item $dll ('replaced-dfv_core-{0}.dll' -f [DateTime]::Now.Ticks)
+    Copy-Item $built $dll -Force
+    Write-Host 'dfv_core.dll was in use. Programs that are running keep the old one until they are restarted.'
+}
 Write-Host "Built $dll ($([math]::Round((Get-Item $dll).Length / 1KB)) KB)"

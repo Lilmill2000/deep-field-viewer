@@ -1,0 +1,177 @@
+//! Thin safe wrappers over zlib-rs (through its C-style API in libz-rs-sys).
+
+use libz_rs_sys as z;
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub const Z_DEFAULT_STRATEGY: i32 = 0;
+pub const Z_FILTERED: i32 = 1;
+
+fn new_stream() -> Box<z::z_stream> {
+    // All-zero is a valid z_stream (null pointers, no allocator callbacks).
+    Box::new(unsafe { std::mem::zeroed() })
+}
+
+/// Raw-deflate compressor that is reset for every piece it compresses.
+pub struct Deflater {
+    strm: Box<z::z_stream>, // boxed: zlib keeps a pointer back to it
+    /// good_length, max_lazy, nice_length, max_chain for deflateTune; zeros keep the level's own.
+    pub tune: [i32; 4],
+}
+
+unsafe impl Send for Deflater {}
+
+impl Deflater {
+    pub fn new(level: i32, strategy: i32, mem_level: i32) -> Deflater {
+        let mut strm = new_stream();
+        let r = unsafe {
+            z::deflateInit2_(&mut *strm, level, z::Z_DEFLATED, -15, mem_level, strategy,
+                             z::zlibVersion(), size_of::<z::z_stream>() as i32)
+        };
+        assert_eq!(r, z::Z_OK, "deflateInit2 failed");
+        Deflater { strm, tune: [0; 4] }
+    }
+
+    /// Append `input`, deflated from a fresh state, to `out`. With `last` false the
+    /// output ends on a byte boundary (sync flush) so that more deflate data can
+    /// follow; with `last` true the stream is finished.
+    ///
+    /// The input is fed in pieces and `stop` is looked at between them, so a
+    /// slow level can be abandoned within milliseconds; false means it was.
+    pub fn run(&mut self, input: &[u8], last: bool, out: &mut Vec<u8>, stop: Option<&AtomicBool>) -> bool {
+        const PIECE: usize = 256 << 10;
+        assert!(input.len() < u32::MAX as usize);
+        let s = &mut *self.strm;
+        unsafe {
+            z::deflateReset(s);
+            if self.tune[3] != 0 {
+                z::deflateTune(s, self.tune[0], self.tune[1], self.tune[2], self.tune[3]);
+            }
+            out.reserve(z::deflateBound_z(s, input.len()) + 64);
+            let end = if last { z::Z_FINISH } else { z::Z_SYNC_FLUSH };
+            let mut fed = 0;
+            loop {
+                if stop.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    return false;
+                }
+                let take = PIECE.min(input.len() - fed);
+                s.next_in = input.as_ptr().add(fed) as *mut u8;
+                s.avail_in = take as u32;
+                fed += take;
+                let flush = if fed == input.len() { end } else { z::Z_NO_FLUSH };
+                loop {
+                    if out.capacity() - out.len() < 1 << 12 {
+                        out.reserve(1 << 16);
+                    }
+                    let room = (out.capacity() - out.len()).min(1 << 30);
+                    s.next_out = out.as_mut_ptr().add(out.len());
+                    s.avail_out = room as u32;
+                    let r = z::deflate(s, flush);
+                    out.set_len(out.len() + room - s.avail_out as usize);
+                    assert!(r == z::Z_OK || r == z::Z_STREAM_END || r == z::Z_BUF_ERROR, "deflate failed: {r}");
+                    let done = if flush == z::Z_FINISH { r == z::Z_STREAM_END } else { s.avail_in == 0 && s.avail_out != 0 };
+                    if done {
+                        break;
+                    }
+                }
+                if fed == input.len() {
+                    return true;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Deflater {
+    fn drop(&mut self) {
+        unsafe {
+            z::deflateEnd(&mut *self.strm);
+        }
+    }
+}
+
+/// Raw-deflate decompressor for one independently decodable piece.
+pub struct Inflater {
+    strm: Box<z::z_stream>,
+}
+
+unsafe impl Send for Inflater {}
+
+impl Inflater {
+    pub fn new() -> Inflater {
+        let mut strm = new_stream();
+        let r = unsafe { z::inflateInit2_(&mut *strm, -15, z::zlibVersion(), size_of::<z::z_stream>() as i32) };
+        assert_eq!(r, z::Z_OK, "inflateInit2 failed");
+        Inflater { strm }
+    }
+
+    /// Inflate `input` into `out`; true when it held exactly `out.len()` bytes
+    /// and nothing else. The output can never grow past `out`, whatever the
+    /// data claims, so a slab made to inflate to gigabytes costs nothing.
+    pub fn run(&mut self, input: &[u8], out: &mut [u8]) -> bool {
+        if input.len() >= u32::MAX as usize || out.len() >= u32::MAX as usize {
+            return false;
+        }
+        let fine = |r: i32| r == z::Z_OK || r == z::Z_STREAM_END || r == z::Z_BUF_ERROR;
+        let s = &mut *self.strm;
+        unsafe {
+            if z::inflateReset(s) != z::Z_OK {
+                return false;
+            }
+            s.next_in = input.as_ptr() as *mut u8;
+            s.avail_in = input.len() as u32;
+            s.next_out = out.as_mut_ptr();
+            s.avail_out = out.len() as u32;
+            let r = z::inflate(s, z::Z_SYNC_FLUSH);
+            if !fine(r) || s.avail_out != 0 {
+                return false;
+            }
+            if r == z::Z_STREAM_END {
+                return s.avail_in == 0;
+            }
+            // `out` is full. What is left of the input may only close the
+            // piece (the end-of-block code, an empty stored block): one more
+            // byte of output means the slab is longer than its header says.
+            let mut spare = [0u8; 1];
+            s.next_out = spare.as_mut_ptr();
+            s.avail_out = 1;
+            let r = z::inflate(s, z::Z_SYNC_FLUSH);
+            fine(r) && s.avail_out == 1 && s.avail_in == 0
+        }
+    }
+}
+
+impl Drop for Inflater {
+    fn drop(&mut self) {
+        unsafe {
+            z::inflateEnd(&mut *self.strm);
+        }
+    }
+}
+
+pub fn adler32(data: &[u8]) -> u32 {
+    unsafe { z::adler32_z(1, data.as_ptr(), data.len()) as u32 }
+}
+
+pub fn crc32(crc: u32, data: &[u8]) -> u32 {
+    unsafe { z::crc32_z(crc as _, data.as_ptr(), data.len()) as u32 }
+}
+
+/// Adler-32 of two byte strings joined, from each one's Adler-32.
+pub fn adler32_combine(a1: u32, a2: u32, len2: u64) -> u32 {
+    const MOD: u64 = 65521;
+    let rem = len2 % MOD;
+    let (s1, s2) = ((a1 & 0xFFFF) as u64, (a1 >> 16) as u64);
+    let (t1, t2) = ((a2 & 0xFFFF) as u64, (a2 >> 16) as u64);
+    let lo = (s1 + t1 + MOD - 1) % MOD;
+    let hi = (s2 + t2 + rem * s1 + MOD - rem) % MOD;
+    ((hi << 16) | lo) as u32
+}
+
+/// A complete zlib stream (header and checksum), for the iCCP chunk.
+pub fn zlib_compress(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0xDA];
+    Deflater::new(9, Z_DEFAULT_STRATEGY, 8).run(data, true, &mut out, None);
+    out.extend_from_slice(&adler32(data).to_be_bytes());
+    out
+}
