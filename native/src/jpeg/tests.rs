@@ -3,7 +3,9 @@
 //! refused. (That the bytes are libjpeg-turbo's is checked from Python, in
 //! tests/test_native_jpeg.py, where libjpeg-turbo is at hand.)
 
-use super::dct::{self, Quant};
+#[cfg(target_arch = "x86_64")]
+use super::dct;
+use super::dct::Quant;
 use super::entropy::{optimal_table, Codes, Counter, Writer};
 use super::*;
 use crate::cpu::{self, Level};
@@ -69,6 +71,7 @@ fn quant_pair(q: u8) -> [u8; 128] {
     quant
 }
 
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn avx2_block_matches_the_plain_one() {
     if cpu::detected() < Level::Avx2 {
@@ -108,6 +111,7 @@ fn quantiser_divides_exactly() {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn avx2_colour_matches_the_plain_one() {
     if cpu::detected() < Level::Avx2 {

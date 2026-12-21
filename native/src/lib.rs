@@ -94,10 +94,48 @@ pub(crate) struct NoMemory;
 /// cannot catch.
 pub(crate) fn grow<T: Clone + Default>(v: &mut Vec<T>, n: usize) -> Result<(), NoMemory> {
     if v.len() < n {
-        v.try_reserve_exact(n - v.len()).map_err(|_| NoMemory)?;
+        reserve(v, n - v.len())?;
         v.resize(n, T::default());
     }
     Ok(())
+}
+
+/// Room for `more` entries behind those of `v`, or NoMemory. Windows refuses
+/// what it cannot back. macOS and Linux promise far more than there is and
+/// kill the process once it is written to, so there a buffer larger than the
+/// PC's whole memory is refused here.
+pub(crate) fn reserve<T>(v: &mut Vec<T>, more: usize) -> Result<(), NoMemory> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let bytes = v.len().checked_add(more).and_then(|n| n.checked_mul(size_of::<T>().max(1)));
+        // Small ones are not worth the question.
+        if bytes.is_none_or(|b| b > 64 << 20 && b > physical_memory()) {
+            return Err(NoMemory);
+        }
+    }
+    v.try_reserve_exact(more).map_err(|_| NoMemory)
+}
+
+/// The bytes of memory in this PC (usize::MAX when the system does not say).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn physical_memory() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        extern "C" {
+            fn sysconf(name: std::ffi::c_int) -> std::ffi::c_long;
+        }
+        // _SC_PAGESIZE and _SC_PHYS_PAGES of each system's unistd.h.
+        #[cfg(target_os = "macos")]
+        const NAMES: (std::ffi::c_int, std::ffi::c_int) = (29, 200);
+        #[cfg(target_os = "linux")]
+        const NAMES: (std::ffi::c_int, std::ffi::c_int) = (30, 85);
+        // SAFETY: sysconf takes any number and answers -1 to one it does not know.
+        let (page, pages) = unsafe { (sysconf(NAMES.0), sysconf(NAMES.1)) };
+        if page <= 0 || pages <= 0 {
+            return usize::MAX;
+        }
+        (page as usize).saturating_mul(pages as usize)
+    })
 }
 
 /// `n` zero bytes, or NoMemory.
@@ -275,6 +313,15 @@ mod tests {
         assert_eq!(v.len(), 10);
         assert_eq!(grow(&mut v, 12), Ok(()));
         assert_eq!(&v[9..], &[7, 0, 0]);
+    }
+
+    /// A wrong sysconf number would answer something else entirely.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_memory_of_this_pc_is_believable() {
+        let bytes = physical_memory();
+        println!("{:.1} GB of memory", bytes as f64 / (1u64 << 30) as f64);
+        assert!(((512 << 20)..(1usize << 46)).contains(&bytes), "{bytes}");
     }
 
     #[test]

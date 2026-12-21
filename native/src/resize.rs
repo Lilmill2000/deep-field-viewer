@@ -279,6 +279,7 @@ fn luts() -> &'static Luts {
 
 /// A resizer held to `level` (which the CPU must support).
 fn resizer(level: Level) -> Resizer {
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut rz = Resizer::new();
     #[cfg(target_arch = "x86_64")]
     {
@@ -393,8 +394,8 @@ impl Windows {
         let reach = kernel.support * wide;
         let most = (2.0 * reach).ceil() as usize + 2;
         let mut w = Windows::default();
-        w.spans.try_reserve_exact(n_out as usize).map_err(|_| NoMemory)?;
-        w.weights.try_reserve_exact(most.checked_mul(n_out as usize).ok_or(NoMemory)?).map_err(|_| NoMemory)?;
+        crate::reserve(&mut w.spans, n_out as usize)?;
+        crate::reserve(&mut w.weights, most.checked_mul(n_out as usize).ok_or(NoMemory)?)?;
         for i in 0..n_out {
             let centre = from + (i as f64 + 0.5) * scale;
             let lo = ((centre - reach).floor().max(0.0) as u32).min(n_in - 1);

@@ -35,6 +35,7 @@ jobs:
       # Being ported: shows what still ties the engine to Windows, and does
       # not fail the run yet.
       - name: Assembler
+        if: always()
         continue-on-error: true
         run: |
           case "${{ matrix.os }}" in
@@ -45,4 +46,4 @@ jobs:
       - name: Engine check (being ported)
         if: always()
         continue-on-error: true
-        run: cargo check -p dfv_engine --release --locked --keep-going 2>&1 | tail -80; exit ${PIPESTATUS[0]}
+        run: cargo check -p dfv_engine --release --locked --keep-going --message-format short 2>&1 | tail -150; exit ${PIPESTATUS[0]}

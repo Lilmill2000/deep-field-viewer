@@ -1,6 +1,7 @@
 //! From the inflated stream to rows of 8-bit RGB in the caller's buffer:
 //! unfilter, convert the colour type, de-interlace, report progress.
 use super::container::{pass_size, Header, A7_DX, A7_DY, A7_XS, A7_YS};
+#[cfg(target_arch = "x86_64")]
 use super::convert;
 use super::inflate::Error;
 use super::pipe::{ChunkSource, Parts, Watch};
