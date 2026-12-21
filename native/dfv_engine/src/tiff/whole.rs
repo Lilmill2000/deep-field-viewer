@@ -1,0 +1,478 @@
+//! `_plan_whole_tiff` (imaging.py:1041-1115; T15): the last word on TIFFs
+//! that `_tiff_plan` leaves and libvips can't read (Python's planner runs
+//! `_plan_vips` first, so this is only reached when `_vips_ok` is false).
+//! The whole first page is decoded at open, whatever its layout (planes
+//! stored apart, a picture stored turned, one giant strip), and brought to
+//! 8-bit RGB as Python does: palette through its colour map, MinIsWhite
+//! turned over, CMYK the plain way, YCbCr samples as they are, the rest
+//! through `_tiff_pixels`; then turned upright.
+//!
+//! Python decodes with tifffile's `page.asarray`, which pads a piece that
+//! decodes short with black and only says so in its log; Python hears it
+//! and warns `DAMAGED_PART`, as here. A piece its codec refuses makes
+//! tifffile raise (`Refused::Fails`), as do the colour models it can't
+//! show; every layout not ported gives `needs_fallback`, never a picture
+//! Python would not show.
+//!
+//! JPEG pieces (compression 7, and old-style 6 whose pieces are whole JPEG
+//! streams) are decoded as tifffile's `decode_jpeg` has imagecodecs decode
+//! them: with the page's JPEGTables, the colour spaces of
+//! `jpeg_decode_colorspace`, by libjpeg-turbo itself
+//! (`tiff::jpeg::turbo_piece`; P5-7). The precisions and colour conversions
+//! tifffile then hands to `ljpeg_decode` are not followed.
+
+use std::sync::atomic::AtomicI32;
+use std::sync::Mutex;
+
+use super::ifd::{FileSource, Ifd, Numbers};
+use super::samples::{self, Convert, Dtype, Num};
+use super::jpeg::{self as tiff_jpeg, Colour, Fit};
+use super::{compression_name, depth_words, facts, sample_step, spec_for, tone, Page, Pieces, Spec};
+use crate::budget::Budget;
+use crate::error::Error;
+use crate::mapped::Mapped;
+use crate::messages;
+use crate::sink::{upright_at, upright_size};
+use crate::store::{Header, Plan, Whole};
+use crate::{BAND, RAM_SHARE};
+
+/// Why the whole page was not read.
+pub(super) enum Refused {
+    /// No reader would do better (Damaged, TooBig, memory).
+    Error(Error),
+    /// This reader doesn't follow it: the next reader (Pillow, in Python)
+    /// is left to say.
+    Later(String),
+    /// Python's whole-TIFF reader raises here (not Damaged): at the open the
+    /// next reader is left to say, as for `Later`; in `_load_again` the
+    /// picture is the damaged-file error.
+    Fails(String),
+}
+
+impl From<Error> for Refused {
+    fn from(e: Error) -> Refused {
+        Refused::Error(e)
+    }
+}
+
+/// The plan: the finished pixels, upright, as Python's `{"kind": "array"}`.
+pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header, budget: Budget) -> Result<(Header, Plan), Refused> {
+    let mut header = header.clone();
+    let f = facts(p);
+    let bits = p.bits.unwrap_or(0);
+    let (w, h, spp) = (p.width, p.height, p.spp);
+    let Some(dt) = f.dtype.filter(|_| spp >= f.colours && matches!(p.photometric, 0 | 1 | 2 | 3 | 5 | 6)) else {
+        return Err(Refused::Fails("this TIFF's colour model is not one tifffile's pixels can be shown from".into()));
+    };
+    if p.imagedepth != 1 {
+        return Err(Refused::Later("its page is a stack of pictures (ImageDepth)".into()));
+    }
+    // Every strip or tile the size calls for must be listed (tifffile's `chunked`).
+    let planes = if p.planar == 2 && spp > 1 { spp } else { 1 };
+    let (seg_h, piece_w) = if p.tiled() { (p.tilelength, p.tilewidth) } else { (p.rowsperstrip, w) };
+    if seg_h == 0 || piece_w == 0 {
+        return Err(Refused::Later("its strips or tiles have no rows".into()));
+    }
+    let across = w.div_ceil(piece_w);
+    let per_plane = h.div_ceil(seg_h) as u128 * across as u128;
+    let needed = per_plane * planes as u128;
+    let listed = p.offsets.len().min(p.counts.len()) as u128;
+    if listed < needed {
+        return Err(Refused::Error(Error::damaged(messages::tiff_too_few_pieces(w, h, listed as u64, needed as u64))));
+    }
+    // formats._check_room(width, height, samples * itemsize, ram * RAM_SHARE, "TIFF")
+    let native = spp as u128 * dt.size as u128;
+    let need = w as u128 * h as u128 * if native == 3 { 3 } else { native + 3 };
+    let share = budget.ram as f64 * RAM_SHARE;
+    if need as f64 > share {
+        return Err(Refused::Error(Error::too_big(messages::check_need("TIFF", w, h, need as f64, share))));
+    }
+    // What is not ported: the next reader decides.
+    let jpeg = if matches!(p.compression, 6 | 7) { Some(jpeg_pieces(src, ifd, p, planes, bits, dt)?) } else { None };
+    let spec = match &jpeg {
+        Some(j) => Spec {
+            codec: super::strips::Codec::Jpeg,
+            dtype: Dtype::U8,
+            bits: 8,
+            spp: j.bands as usize,
+            little: p.little,
+            predictor: 1,
+            reverse: false,
+            jpeg: None,
+            libtiff: false,
+        },
+        None => spec_for(p, dt, bits, (spp / planes) as usize).map_err(Refused::Later)?,
+    };
+    if ifd.has(42113) {
+        return Err(Refused::Later("it names a no-data value (GDAL_NODATA)".into()));
+    }
+    if p.tiled() && (p.tilewidth > u32::MAX as u64 || p.tilelength > u32::MAX as u64) {
+        return Err(Refused::Later("its tiles are too big".into()));
+    }
+    let palette = if p.photometric == 3 {
+        if dt.num != Num::U {
+            return Err(Refused::Later(format!("a palette indexed by {bits}-bit samples of this type")));
+        }
+        match ifd.numbers(src, 320) {
+            Ok(Numbers::Whole(v)) if !v.is_empty() && v.len() % 3 == 0 => {
+                // table >> 8 if table.max() > 255 else table, as bytes
+                let shift = if v.iter().any(|&x| x > 255) { 8 } else { 0 };
+                Some(v.iter().map(|&x| (x >> shift) as u8).collect::<Vec<u8>>())
+            }
+            _ => return Err(Refused::Later("its colour map can't be used".into())),
+        }
+    } else {
+        None
+    };
+    let wide_after = if dt.num == Num::Bool { false } else { !dt.narrow() };
+    if p.photometric == 5 && (wide_after || bits != dt.size as u64 * 8) {
+        return Err(Refused::Fails("CMYK is read at 8 or 16 bits only".into()));
+    }
+
+    let data = Mapped::open(&header.file, budget.ram, "TIFF")?;
+    let pieces = Pieces {
+        data: super::PieceData::Mapped(std::sync::Arc::new(data)),
+        offsets: p.offsets.clone(),
+        counts: p.counts.clone(),
+        width: w as u32,
+        height: h as u32,
+        seg_h: seg_h.min(u32::MAX as u64) as u32,
+        piece_w: piece_w as u32,
+        across: across as u32,
+        tiled: p.tiled(),
+        spec,
+    };
+    let (w, h, spp) = (w as usize, h as usize, spp as usize);
+    let mut raw = alloc(w * h * spp * dt.size)?;
+    let short = decode_all(&pieces, jpeg.as_ref(), planes as usize, per_plane as usize, &mut raw, spp, budget.workers)?;
+
+    // Bring the samples to 8-bit RGB (imaging.py:1080-1105).
+    let mut dt = dt;
+    let mut bits = bits;
+    let mut colours = f.colours as usize;
+    let mut alpha = f.alpha.map(|a| a as usize);
+    if p.photometric == 0 {
+        white_is_zero(&mut raw, dt, bits);
+    }
+    if p.photometric == 6 {
+        colours = spp.min(3);
+        alpha = None;
+    }
+    if dt.num == Num::Bool {
+        dt = Dtype::U8; // 0 and 1 in bytes, scaled up with the other low depths
+    }
+    let wide = !dt.narrow();
+    let mut stored = alloc(w * h * 3)?;
+    let row_in = w * spp * dt.size;
+    if let Some(table) = palette {
+        let n = table.len() / 3;
+        for (src, dst) in raw.chunks_exact(row_in).zip(stored.chunks_exact_mut(w * 3)) {
+            for (s, d) in src.chunks_exact(spp * dt.size).zip(dst.chunks_exact_mut(3)) {
+                let at = samples::value(dt, &s[..dt.size]) as usize;
+                if at >= n {
+                    // numpy's IndexError
+                    return Err(Refused::Fails(format!("a pixel's colour {at} is past the end of its colour map")));
+                }
+                d.copy_from_slice(&[table[at], table[n + at], table[2 * n + at]]);
+            }
+        }
+        bits = 8;
+        dt = Dtype::U8;
+    } else if p.photometric == 5 {
+        // Inks to light, the plain way: no profile is applied.
+        for (src, dst) in raw.chunks_exact(row_in).zip(stored.chunks_exact_mut(w * 3)) {
+            for (s, d) in src.chunks_exact(spp * dt.size).zip(dst.chunks_exact_mut(3)) {
+                let ink = |k: usize| -> u32 {
+                    if dt.size == 1 {
+                        s[k] as u32
+                    } else {
+                        s[k * 2 + 1] as u32 // the top byte (machine order)
+                    }
+                };
+                let k = 255 - ink(3);
+                for c in 0..3 {
+                    d[c] = (((255 - ink(c)) * k + 127) / 255) as u8;
+                }
+            }
+        }
+        header.icc = None; // a CMYK profile no longer describes these pixels
+    } else {
+        let stretch = if wide {
+            let step = sample_step(h as u64, w as u64, colours as u64);
+            let mut sample = Vec::new();
+            for y in (0..h).step_by(step) {
+                for x in (0..w).step_by(step) {
+                    for c in 0..colours {
+                        let at = ((y * w + x) * spp + c) * dt.size;
+                        sample.push(samples::value(dt, &raw[at..at + dt.size]));
+                    }
+                }
+            }
+            Some(tone::tiff_stretch(sample, dt))
+        } else {
+            None
+        };
+        let convert = Convert::new(dt, bits, spp, colours, alpha, f.premultiplied, stretch);
+        convert_rows(&convert, &raw, &mut stored, w, row_in, budget.workers);
+    }
+    drop(raw);
+    let turn = f.turn as u8;
+    let (uw, uh) = upright_size(turn, w as u32, h as u32);
+    let pixels = if turn == 1 {
+        stored
+    } else {
+        let mut up = alloc(w * h * 3)?;
+        for y in 0..h {
+            for x in 0..w {
+                let (uy, ux) = upright_at(turn, y as u32, x as u32, w as u32, h as u32);
+                let (s, d) = ((y * w + x) * 3, (uy as usize * uw as usize + ux as usize) * 3);
+                up[d..d + 3].copy_from_slice(&stored[s..s + 3]);
+            }
+        }
+        up
+    };
+    header.width = uw;
+    header.height = uh;
+    header.turn = 1;
+    header.bits = bits.min(u8::MAX as u64) as u8;
+    header.band_h = BAND;
+    header.streamable = false;
+    header.how = format!("{}{} TIFF read whole", depth_words(bits, dt), compression_name(p.compression));
+    let warning = short.then(|| messages::DAMAGED_PART.to_string());
+    Ok((header, Plan::Whole { decode: Box::new(WholeTiff { pixels: Mutex::new(Some(pixels)), warning }), scratch: 0 }))
+}
+
+fn alloc(n: usize) -> Result<Vec<u8>, Refused> {
+    let mut v = Vec::new();
+    if v.try_reserve_exact(n).is_err() {
+        return Err(Refused::Error(Error::memory(messages::NO_MEMORY_TO_READ)));
+    }
+    v.resize(n, 0);
+    Ok(v)
+}
+
+/// MinIsWhite: 0 is white, so the scale is turned over, alpha too
+/// (imaging.py:1084-1086): `~raw` for bits, `(1 << bits) - 1 - raw` in the
+/// type for unsigned numbers, `-raw` otherwise.
+fn white_is_zero(raw: &mut [u8], dt: Dtype, bits: u64) {
+    let size = dt.size;
+    for s in raw.chunks_exact_mut(size) {
+        match (dt.num, size) {
+            (Num::Bool, _) => s[0] = (s[0] == 0) as u8,
+            (Num::U, _) => {
+                let top = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                let mut b = [0u8; 8];
+                b[..size].copy_from_slice(s);
+                let v = top.wrapping_sub(u64::from_le_bytes(b));
+                s.copy_from_slice(&v.to_le_bytes()[..size]);
+            }
+            (Num::I, _) => {
+                let mut b = [0u8; 8];
+                b[..size].copy_from_slice(s);
+                let v = (u64::from_le_bytes(b)).wrapping_neg();
+                s.copy_from_slice(&v.to_le_bytes()[..size]);
+            }
+            (Num::F, 2) => s[1] ^= 0x80,
+            (Num::F, 4) => s[3] ^= 0x80,
+            (Num::F, _) => s[7] ^= 0x80,
+            (Num::Other, _) => {}
+        }
+    }
+}
+
+/// How tifffile's `decode_jpeg` has the page's JPEG pieces decoded.
+pub(super) struct JpegPieces {
+    tables: Option<Vec<u8>>,
+    colour: Colour,
+    bands: u8,
+}
+
+/// tifffile's JPEG decoding for this page: JPEGTables, and the colour
+/// spaces of `jpeg_decode_colorspace` (an RGB page whose first piece is not
+/// JFIF: RGB components; planes apart: grey; otherwise libjpeg's guess).
+fn jpeg_pieces(src: &FileSource, ifd: &Ifd, p: &Page, planes: u64, bits: u64, dt: Dtype) -> Result<JpegPieces, Refused> {
+    let bands = p.spp / planes;
+    if bits != 8 || dt != Dtype::U8 || !matches!(bands, 1 | 3) || p.photometric == 5 {
+        return Err(Refused::Later(format!("JPEG pieces of {bands} {bits}-bit samples (photometric {})", p.photometric)));
+    }
+    let tables = match ifd.value(src, 347) {
+        Ok(super::ifd::Value::Bytes(b)) => Some(b),
+        _ => None,
+    };
+    let jfif = {
+        let f = |o: u64, n: usize| -> Option<Vec<u8>> {
+            let mut b = vec![0u8; n];
+            (super::ifd::Source::read_at(src, o, &mut b).ok()? == n).then_some(b)
+        };
+        match (p.offsets.first(), p.counts.first()) {
+            (Some(&o), Some(&c)) if o != 0 && c >= 11 => f(o.saturating_add(6), 4).is_some_and(|b| b == b"JFIF"),
+            _ => false,
+        }
+    };
+    let colour = if p.extrasamples.is_empty() && p.photometric == 2 && !jfif && planes == 1 { Colour::Rgb } else { Colour::Guess };
+    Ok(JpegPieces { tables, colour, bands: bands as u8 })
+}
+
+/// imagecodecs' errors tifffile hands to `ljpeg_decode` instead of raising.
+fn ljpeg_words(words: &str) -> bool {
+    ["Unsupported JPEG data precision", "Unsupported color conversion", "Bogus Huffman table definition", "SOF type"]
+        .iter()
+        .any(|w| words.contains(w))
+}
+
+/// Decode every piece into `raw` (rows x columns x samples, machine order),
+/// a band of pieces' rows a task. A piece listed as empty (no bytes, or at
+/// offset 0) stays zero, tifffile's `nodata`. A piece its codec refuses:
+/// `Fails` (tifffile raises). Ok: whether a piece decoded short (tifffile
+/// pads it with zeros and logs "truncated strip ... padded").
+fn decode_all(
+    pieces: &Pieces,
+    jpeg: Option<&JpegPieces>,
+    planes: usize,
+    per_plane: usize,
+    raw: &mut [u8],
+    spp: usize,
+    workers: usize,
+) -> Result<bool, Refused> {
+    let spec: Spec = pieces.spec;
+    let short = std::sync::atomic::AtomicBool::new(false);
+    let w = pieces.width as usize;
+    let size = spec.dtype.size;
+    let band = pieces.seg_h as usize * w * spp * size;
+    let across = pieces.across as usize;
+    let work = Mutex::new(raw.chunks_mut(band).enumerate());
+    let failed: Mutex<Option<Refused>> = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..workers.max(1) {
+            scope.spawn(|| {
+                let (mut buf, mut scratch) = (Vec::new(), Vec::new());
+                loop {
+                    if failed.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+                        return;
+                    }
+                    let next = work.lock().unwrap_or_else(|p| p.into_inner()).next();
+                    let Some((r, chunk)) = next else { return };
+                    for plane in 0..planes {
+                        for tx in 0..across {
+                            let j = r * across + tx;
+                            let i = plane * per_plane + j;
+                            match piece_into(pieces, jpeg, i, j, plane, chunk, spp, &mut buf, &mut scratch) {
+                                Ok(true) => short.store(true, std::sync::atomic::Ordering::Relaxed),
+                                Ok(false) => {}
+                                Err(e) => {
+                                    *failed.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    match failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        Some(e) => Err(e),
+        None => Ok(short.into_inner()),
+    }
+}
+
+/// Piece `i` (place `j` in plane `plane`) into `chunk`, the picture's rows
+/// from the piece's top row on. Ok: whether it decoded short (the rest
+/// zeros).
+#[allow(clippy::too_many_arguments)]
+fn piece_into(
+    pieces: &Pieces,
+    jpeg: Option<&JpegPieces>,
+    i: usize,
+    j: usize,
+    plane: usize,
+    chunk: &mut [u8],
+    spp: usize,
+    buf: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+) -> Result<bool, Refused> {
+    if pieces.counts[i] == 0 || pieces.offsets[i] == 0 {
+        return Ok(false);
+    }
+    let mut short = false;
+    let spec = pieces.spec;
+    let (y, x, rows, cols) = pieces.shape(j);
+    let n = spec.samples_len(rows, cols);
+    if buf.len() < n {
+        if buf.try_reserve_exact(n - buf.len()).is_err() {
+            return Err(Refused::Error(Error::memory(messages::NO_MEMORY_TO_READ)));
+        }
+        buf.resize(n, 0);
+    }
+    let mut read = Vec::new();
+    let data = pieces.bytes(i, &mut read).map_err(Refused::Error)?;
+    if let Some(jp) = jpeg {
+        let fit = Fit::Tifffile { tiled: pieces.tiled };
+        tiff_jpeg::turbo_piece(data, jp.tables.as_deref(), jp.bands, jp.colour, fit, rows, cols, scratch, &mut buf[..n]).map_err(|e| {
+            if ljpeg_words(&e) {
+                Refused::Later(format!("piece {i}: tifffile hands it to ljpeg_decode ({e})"))
+            } else {
+                Refused::Fails(e)
+            }
+        })?;
+    } else {
+        // What the codec gave short of the piece is zeros (tifffile's padding).
+        let (got, want) = spec.decode(data, rows, cols, scratch, buf).map_err(Refused::Fails)?;
+        short = got < want;
+    }
+    let (w, h) = (pieces.width as usize, pieces.height as usize);
+    let size = spec.dtype.size;
+    let pspp = spec.spp;
+    let rr = rows.min(h.saturating_sub(y as usize));
+    let cc = cols.min(w.saturating_sub(x as usize));
+    for r in 0..rr {
+        let src = &buf[r * cols * pspp * size..];
+        let row = &mut chunk[r * w * spp * size..(r + 1) * w * spp * size];
+        if pspp == spp {
+            let at = x as usize * spp * size;
+            row[at..at + cc * spp * size].copy_from_slice(&src[..cc * spp * size]);
+        } else {
+            for c in 0..cc {
+                let at = ((x as usize + c) * spp + plane) * size;
+                row[at..at + size].copy_from_slice(&src[c * size..(c + 1) * size]);
+            }
+        }
+    }
+    Ok(short)
+}
+
+/// `_tiff_pixels`' function over every row, a band of rows a task.
+fn convert_rows(convert: &Convert, raw: &[u8], out: &mut [u8], w: usize, row_in: usize, workers: usize) {
+    let rows = BAND as usize;
+    let work = Mutex::new(raw.chunks(rows * row_in).zip(out.chunks_mut(rows * w * 3)));
+    std::thread::scope(|scope| {
+        for _ in 0..workers.max(1) {
+            scope.spawn(|| loop {
+                let next = work.lock().unwrap_or_else(|p| p.into_inner()).next();
+                let Some((src, dst)) = next else { return };
+                for (s, d) in src.chunks_exact(row_in).zip(dst.chunks_exact_mut(w * 3)) {
+                    convert.row(s, d, w);
+                }
+            });
+        }
+    });
+}
+
+/// The finished pixels, handed over at load.
+struct WholeTiff {
+    pixels: Mutex<Option<Vec<u8>>>,
+    /// `DAMAGED_PART` when a piece decoded short.
+    warning: Option<String>,
+}
+
+impl Whole for WholeTiff {
+    fn decode(&self, out: &mut [u8], _cancel: &AtomicI32, _workers: usize) -> Result<Option<String>, Error> {
+        let pixels = self.pixels.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let Some(pixels) = pixels else { return Err(Error::internal("the TIFF's pixels were handed over already")) };
+        if out.len() != pixels.len() {
+            return Err(Error::internal("the TIFF's pixels and the frame differ in size"));
+        }
+        out.copy_from_slice(&pixels);
+        Ok(self.warning.clone())
+    }
+}

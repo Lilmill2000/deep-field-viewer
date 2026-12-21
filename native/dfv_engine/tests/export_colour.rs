@@ -1,0 +1,102 @@
+//! colour_plan and the embedded sRGB profile against the Python engine
+//! (PHASE2_DESIGN §4.5, §8.4; fixtures from tests/fixtures/make_export.py).
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+use common::{sha256, Json, Parser};
+use dfv_engine::colour::profile_is_srgb;
+use dfv_engine::export::colour_plan::{colour_plan, srgb_profile_bytes, Colour, Embed};
+use dfv_engine::export::formats;
+
+fn dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("target").join("fixtures").join("export")
+}
+
+fn read(name: &str) -> Vec<u8> {
+    let path = dir().join(name);
+    fs::read(&path).unwrap_or_else(|e| {
+        panic!(r"{} ({e}): run .venv\Scripts\python.exe native\dfv_engine\tests\fixtures\make_export.py", path.display())
+    })
+}
+
+fn load(name: &str) -> Json {
+    Parser::parse(&String::from_utf8(read(name)).unwrap())
+}
+
+fn list(j: &Json) -> &[Json] {
+    match j {
+        Json::List(v) => v,
+        other => panic!("not a list: {other:?}"),
+    }
+}
+
+fn boolean(j: &Json) -> bool {
+    match j {
+        Json::Bool(b) => *b,
+        other => panic!("not a bool: {other:?}"),
+    }
+}
+
+#[test]
+fn srgb_profile_is_pythons() {
+    let fixture = read("srgb.icc");
+    let index = load("index.json");
+    let want = index.at("srgb_icc");
+    assert_eq!(srgb_profile_bytes(), &fixture[..]);
+    assert_eq!(srgb_profile_bytes().len(), 588);
+    assert_eq!(want.at("bytes").num(), Some(588.0));
+    assert_eq!(sha256(srgb_profile_bytes()), want.at("sha256").str().unwrap());
+    println!("srgb.icc: 588 bytes, sha256 {}", sha256(srgb_profile_bytes()));
+}
+
+#[test]
+fn colour_plan_like_python() {
+    let j = load("colour_plan.json");
+    let mut profiles: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for name in list(j.at("profiles")) {
+        let name = name.str().unwrap();
+        profiles.insert(name.into(), read(&format!("profiles/{name}.icc")));
+    }
+    profiles.insert(String::new(), Vec::new());
+    let (mut equal, mut unsure) = (0, BTreeMap::<String, usize>::new());
+    for case in list(j.at("cases")) {
+        let key = case.at("profile").str().map(str::to_string);
+        let icc = key.as_ref().map(|k| profiles[k].as_slice());
+        let colour = match case.at("colour").str().unwrap() {
+            "srgb" => Colour::Srgb,
+            _ => Colour::Auto,
+        };
+        let fkey = case.at("key").str().unwrap();
+        let fmt = formats::save(fkey).unwrap();
+        let (grey, lossless) = (boolean(case.at("grey")), boolean(case.at("lossless")));
+        let what = format!("colour_plan({key:?}, {colour:?}, {fkey}, grey {grey}, lossless {lossless})");
+        match colour_plan(icc, colour, fmt, grey, lossless) {
+            Ok(plan) => {
+                let embed = match plan.embed {
+                    Embed::Nothing => None,
+                    Embed::Srgb => Some("srgb"),
+                    Embed::Source => Some("source"),
+                };
+                assert_eq!(plan.convert, boolean(case.at("convert")), "{what}");
+                assert_eq!(embed, case.at("embed").str(), "{what}");
+                assert_eq!(plan.note, case.at("note").str().unwrap(), "{what}");
+                equal += 1;
+            }
+            Err(e) => {
+                // The engine's colour module could not be sure of Python's
+                // answer: only ever for a profile it is unsure of itself,
+                // which the export reports as "not yet" (row 5).
+                assert!(e.needs_fallback, "{what}: {e}");
+                let icc = icc.unwrap();
+                assert!(profile_is_srgb(icc).is_err(), "{what}: unsure only where profile_is_srgb is: {e}");
+                *unsure.entry(key.unwrap()).or_default() += 1;
+            }
+        }
+    }
+    println!("colour_plan: {equal} answers equal; left to the fallback: {unsure:?}");
+    assert!(equal > 2000, "{equal}");
+}

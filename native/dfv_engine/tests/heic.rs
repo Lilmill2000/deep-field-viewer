@@ -1,0 +1,407 @@
+//! HEIC (PHASE5_DESIGN 4.1, 4.2, P5-2): the boxes `isobmff.rs` reads, the
+//! header at open and the pixels Windows' codec gives at load.
+//!
+//! - photo.heic from the bench corpus (a grid of 77 tiles of 512 x 512, no
+//!   `colr`) and the same file with libvips' Display P3 profile put in a
+//!   `colr prof` of the grid item (made here, in memory): the boxes, the
+//!   header at open (no decode), the profile, and the pixels, the same for
+//!   both. Skipped when the corpus is not on this PC. Both are compared
+//!   with Python by `bench\engine_compare.py` (with the files
+//!   `bench\make_heic_samples.py` makes).
+//! - What the boxes foresee (`wic::heic_facts`) on small files built here:
+//!   only what Windows' codec is known to give.
+//! - A picture over the memory: Python's TooBig, at open, before Windows'
+//!   codec is asked.
+//!
+//! `target/fixtures/colour/vips_p3.icc` comes from `make.py`.
+
+mod common;
+
+use std::fs;
+use std::path::PathBuf;
+
+use common::fixture;
+use dfv_engine::isobmff::{Heif, Property};
+use dfv_engine::small::wic::{heic_facts, HeicFacts};
+use dfv_engine::{messages, Budget, ErrorKind, Store};
+
+fn corpus_heic() -> Option<PathBuf> {
+    let data = std::env::var_os("DFV_BENCH_DATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("..").join("dfv-bench-data"));
+    let p = data.join("corpus").join("open").join("photo_heic").join("photo.heic");
+    p.is_file().then_some(p)
+}
+
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("dfv-heic-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    dir.join(name)
+}
+
+// ---------------------------------------------------------------------------
+// Box writing, for the files made here
+// ---------------------------------------------------------------------------
+
+fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut v = ((8 + body.len()) as u32).to_be_bytes().to_vec();
+    v.extend_from_slice(kind);
+    v.extend_from_slice(body);
+    v
+}
+
+fn full(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+    let mut b = vec![version];
+    b.extend_from_slice(&flags.to_be_bytes()[1..]);
+    b.extend_from_slice(body);
+    bx(kind, &b)
+}
+
+fn u32s(v: &[u32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_be_bytes()).collect()
+}
+
+/// A body's boxes: (type, start of the box, end of the box).
+fn children(d: &[u8], start: usize, end: usize) -> Vec<([u8; 4], usize, usize)> {
+    let mut out = Vec::new();
+    let mut at = start;
+    while at + 8 <= end {
+        let size = u32::from_be_bytes(d[at..at + 4].try_into().unwrap()) as usize;
+        assert!(size >= 8 && at + size <= end, "test files have plain box sizes");
+        out.push((d[at + 4..at + 8].try_into().unwrap(), at, at + size));
+        at += size;
+    }
+    out
+}
+
+fn find(list: &[([u8; 4], usize, usize)], kind: &[u8; 4]) -> (usize, usize) {
+    list.iter().find(|c| &c.0 == kind).map(|c| (c.1, c.2)).unwrap_or_else(|| panic!("no {}", String::from_utf8_lossy(kind)))
+}
+
+fn grow(d: &mut [u8], at: usize, by: usize) {
+    let size = u32::from_be_bytes(d[at..at + 4].try_into().unwrap()) as usize + by;
+    d[at..at + 4].copy_from_slice(&(size as u32).to_be_bytes());
+}
+
+/// `data` with `prop` added to `ipco` and given to `item` (last in its
+/// `ipma` list), the `iloc` offsets after `meta` moved on: the same edit as
+/// `tests/fixtures/heif_edit.py`'s `add_properties`.
+fn add_property(data: &[u8], prop: &[u8], item: u32, essential: bool) -> Vec<u8> {
+    let top = children(data, 0, data.len());
+    let (meta, meta_end) = find(&top, b"meta");
+    let inner = children(data, meta + 12, meta_end);
+    let (iprp, iprp_end) = find(&inner, b"iprp");
+    let props = children(data, iprp + 8, iprp_end);
+    let (ipco, ipco_end) = find(&props, b"ipco");
+    let (ipma, ipma_end) = find(&props, b"ipma");
+    let index = children(data, ipco + 8, ipco_end).len() + 1;
+    // The new ipma: the same entries, `index` added to `item`'s.
+    let version = data[ipma + 8];
+    let wide = data[ipma + 11] & 1 != 0;
+    let mut at = ipma + 12;
+    let count = u32::from_be_bytes(data[at..at + 4].try_into().unwrap());
+    at += 4;
+    let mut body = data[ipma + 8..ipma + 16].to_vec();
+    for _ in 0..count {
+        let id_len = if version < 1 { 2 } else { 4 };
+        let id = data[at..at + id_len].iter().fold(0u32, |a, &b| a << 8 | b as u32);
+        let n = data[at + id_len] as usize;
+        let each = if wide { 2 } else { 1 };
+        let list = &data[at + id_len + 1..at + id_len + 1 + n * each];
+        body.extend_from_slice(&data[at..at + id_len]);
+        if id == item {
+            body.push(n as u8 + 1);
+            body.extend_from_slice(list);
+            if wide {
+                body.extend_from_slice(&((index as u16) | if essential { 0x8000 } else { 0 }).to_be_bytes());
+            } else {
+                assert!(index < 128);
+                body.push(index as u8 | if essential { 0x80 } else { 0 });
+            }
+        } else {
+            body.push(n as u8);
+            body.extend_from_slice(list);
+        }
+        at += id_len + 1 + n * each;
+    }
+    assert_eq!(at, ipma_end);
+    // `body` starts with ipma's version and flags, as they were.
+    let new_ipma = bx(b"ipma", &body);
+    let delta = prop.len() + new_ipma.len() - (ipma_end - ipma);
+    let mut out = Vec::with_capacity(data.len() + delta);
+    // Rebuild: everything up to the end of ipco, the property, the boxes
+    // between ipco and ipma, the new ipma, the rest.
+    assert!(ipco_end <= ipma, "ipco comes before ipma");
+    out.extend_from_slice(&data[..ipco_end]);
+    out.extend_from_slice(prop);
+    out.extend_from_slice(&data[ipco_end..ipma]);
+    out.extend_from_slice(&new_ipma);
+    out.extend_from_slice(&data[ipma_end..]);
+    grow(&mut out, ipco, prop.len());
+    grow(&mut out, iprp, delta);
+    grow(&mut out, meta, delta);
+    // iloc (before iprp in the files edited here): the file's data after meta moved on.
+    let (iloc, _) = find(&inner, b"iloc");
+    assert!(iloc < iprp, "iloc comes before iprp");
+    let b = iloc + 8;
+    let version = out[b];
+    let (off, len) = ((out[b + 4] >> 4) as usize, (out[b + 4] & 15) as usize);
+    let (base, idx) = ((out[b + 5] >> 4) as usize, if version >= 1 { (out[b + 5] & 15) as usize } else { 0 });
+    assert!(base == 0 && (off == 4 || off == 8), "an iloc this test edits");
+    let mut at = b + 6;
+    let field = if version < 2 { 2 } else { 4 };
+    let count = out[at..at + field].iter().fold(0usize, |a, &x| a << 8 | x as usize);
+    at += field;
+    for _ in 0..count {
+        at += field; // item ID
+        let method = if version >= 1 { out[at + 1] & 15 } else { 0 };
+        at += if version >= 1 { 2 } else { 0 };
+        at += 2; // data reference
+        let n = u16::from_be_bytes([out[at], out[at + 1]]) as usize;
+        at += 2;
+        for _ in 0..n {
+            at += idx;
+            let v = out[at..at + off].iter().fold(0u64, |a, &x| a << 8 | x as u64);
+            if method == 0 && v >= meta_end as u64 {
+                let moved = (v + delta as u64).to_be_bytes();
+                out[at..at + off].copy_from_slice(&moved[8 - off..]);
+            }
+            at += off + len;
+        }
+    }
+    out
+}
+
+fn colr_prof(icc: &[u8]) -> Vec<u8> {
+    bx(b"colr", &[b"prof".as_slice(), icc].concat())
+}
+
+// ---------------------------------------------------------------------------
+// photo.heic
+// ---------------------------------------------------------------------------
+
+#[test]
+fn photo_heic_boxes() {
+    let Some(path) = corpus_heic() else {
+        eprintln!("photo.heic not in the corpus: skipped");
+        return;
+    };
+    let data = fs::read(&path).unwrap();
+    let h = Heif::parse(&data).unwrap();
+    assert_eq!(&h.brands[0], b"heic");
+    assert_eq!(h.handler, *b"pict");
+    let grid_id = h.primary.unwrap();
+    let grid = h.grid(grid_id).unwrap().expect("a grid");
+    assert_eq!((grid.rows, grid.columns, grid.width, grid.height), (7, 11, 5202, 3464));
+    let tiles = h.references_from(b"dimg", grid_id);
+    assert_eq!(tiles.len(), 77);
+    for &t in &tiles {
+        assert_eq!(&h.item(t).unwrap().kind, b"hvc1");
+        assert_eq!(h.ispe(t), Some((512, 512)));
+        let hv = h.hvcc(t).unwrap();
+        assert_eq!((hv.chroma_format, hv.bit_depth_luma, hv.bit_depth_chroma, hv.length_size), (1, 8, 8, 4));
+        assert_eq!(h.pixi(t), Some(&[8u8, 8, 8][..]));
+        assert!(!h.item_data(t).unwrap().is_empty());
+    }
+    let colr = h.properties.iter().filter(|p| matches!(p, Property::Colr(_))).count();
+    assert_eq!(colr, 0, "photo.heic has no colr");
+    assert_eq!(h.icc(grid_id), None);
+    assert!(!h.has_alpha(grid_id));
+    assert_eq!(heic_facts(&h), Some(HeicFacts { width: 5202, height: 3464, tile_rows: Some(512) }));
+}
+
+#[test]
+fn photo_heic_with_a_display_p3_profile() {
+    let Some(path) = corpus_heic() else {
+        eprintln!("photo.heic not in the corpus: skipped");
+        return;
+    };
+    let p3 = fs::read(fixture::dir().join("colour").join("vips_p3.icc")).expect("vips_p3.icc: run make.py");
+    let data = fs::read(&path).unwrap();
+    let grid_id = Heif::parse(&data).unwrap().primary.unwrap();
+    let with = add_property(&data, &colr_prof(&p3), grid_id, false);
+    let h = Heif::parse(&with).unwrap();
+    assert_eq!(h.icc(grid_id), Some(&p3[..]));
+    assert_eq!(heic_facts(&h), Some(HeicFacts { width: 5202, height: 3464, tile_rows: Some(512) }));
+    let p3_path = temp("photo_p3.heic");
+    fs::write(&p3_path, &with).unwrap();
+
+    // The header at open, before any decode; the pixels at load.
+    let (plain_store, plain_px, _) = fixture::load(&path, fixture::PLENTY).unwrap();
+    let (p3_store, p3_px, outcome) = fixture::load(&p3_path, fixture::PLENTY).unwrap();
+    for (store, icc) in [(&plain_store, None), (&p3_store, Some(&p3))] {
+        let hd = store.header();
+        assert_eq!((hd.width, hd.height, hd.turn, hd.bits, hd.grey), (5202, 3464, 1, 8, false));
+        assert_eq!(hd.how, "HEIC via Windows codecs");
+        assert_eq!(hd.icc.as_ref(), icc);
+        assert_eq!(hd.ppi, None);
+        let status = store.status();
+        assert!((0..status.bands()).all(|b| status.band_done(b)));
+    }
+    assert_eq!(outcome.warning, None);
+    assert_eq!(plain_px.len(), 5202 * 3464 * 3);
+    assert!(plain_px == p3_px, "the profile changes no pixel");
+    // A picture, not a black frame.
+    assert!(plain_px.iter().step_by(4099).any(|&v| v > 16));
+    let _ = fs::remove_file(&p3_path);
+}
+
+/// The P5-2 review: photo.heic with the Display P3 profile and then 4 zero
+/// bytes, or a `free` box that claims 4096 bytes and has 100, lost its
+/// profile (the whole parse failed on the bytes after `meta`). libheif keeps
+/// it (Python shows it: 480 bytes, measured 2026-12-20), so it is kept here;
+/// Windows' codec decodes such a file at open, as in Python, to the pixels it
+/// gives photo.heic.
+#[test]
+fn photo_heic_with_a_profile_and_damage_after_meta() {
+    let Some(path) = corpus_heic() else {
+        eprintln!("photo.heic not in the corpus: skipped");
+        return;
+    };
+    let p3 = fs::read(fixture::dir().join("colour").join("vips_p3.icc")).expect("vips_p3.icc: run make.py");
+    let data = fs::read(&path).unwrap();
+    let grid_id = Heif::parse(&data).unwrap().primary.unwrap();
+    let with = add_property(&data, &colr_prof(&p3), grid_id, false);
+    let cut_free = [with.clone(), 4096u32.to_be_bytes().to_vec(), b"free".to_vec(), vec![0; 92]].concat();
+    let pad4 = [with.clone(), vec![0; 4]].concat();
+    let (_, plain_px, _) = fixture::load(&path, fixture::PLENTY).unwrap();
+    for (name, file) in [("pad4", pad4), ("cut_free", cut_free)] {
+        let h = Heif::parse(&file).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(h.icc(grid_id), Some(&p3[..]), "{name}");
+        assert!(h.outside_meta.is_some(), "{name}");
+        assert_eq!(heic_facts(&h), None, "{name}: decoded at open, as Python decodes it");
+        let p = temp(&format!("photo_p3_{name}.heic"));
+        fs::write(&p, &file).unwrap();
+        let (store, px, outcome) = fixture::load(&p, fixture::PLENTY).unwrap();
+        let hd = store.header();
+        assert_eq!((hd.width, hd.height, hd.turn, hd.bits, hd.grey), (5202, 3464, 1, 8, false), "{name}");
+        assert_eq!(hd.how, "HEIC via Windows codecs", "{name}");
+        assert_eq!(hd.icc.as_ref(), Some(&p3), "{name}");
+        assert_eq!(outcome.warning, None, "{name}");
+        assert!(px == plain_px, "{name}: the pixels Windows' codec gives photo.heic");
+        let _ = fs::remove_file(&p);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small files made here
+// ---------------------------------------------------------------------------
+
+/// An HEVC configuration record: 4:2:0 (chroma 1) at `bits`, no NAL units.
+fn hvcc(chroma: u8, bits: u8) -> Vec<u8> {
+    let mut v = vec![1, 1, 0x60, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 0x5d, 0xf0, 0, 0xfc];
+    v.extend_from_slice(&[0xfc | chroma, 0xf8 | (bits - 8), 0xf8 | (bits - 8), 0, 0, 0x0f, 0]);
+    bx(b"hvcC", &v)
+}
+
+/// A HEIF whose primary item 1 (`hvc1`) has `props` in this order, each
+/// `(box, essential)`; with `alpha`, an item 2 that is its alpha picture.
+fn small_heif(props: &[(Vec<u8>, bool)], alpha: bool) -> Vec<u8> {
+    let ftyp = bx(b"ftyp", b"heic\0\0\0\0mif1heic");
+    let hdlr = full(b"hdlr", 0, 0, &[vec![0; 4], b"pict".to_vec(), vec![0; 13]].concat());
+    let pitm = full(b"pitm", 0, 0, &[0, 1]);
+    let infe = |id: u8, hidden: u32| full(b"infe", 2, hidden, &[vec![0, id, 0, 0], b"hvc1".to_vec(), vec![0]].concat());
+    let n = if alpha { 2 } else { 1 };
+    let mut iinf_body = vec![0, n];
+    iinf_body.extend(infe(1, 0));
+    if alpha {
+        iinf_body.extend(infe(2, 1));
+    }
+    let iinf = full(b"iinf", 0, 0, &iinf_body);
+    let mut ipco_body = Vec::new();
+    let mut one = Vec::new();
+    for (i, (p, essential)) in props.iter().enumerate() {
+        ipco_body.extend_from_slice(p);
+        one.push((i as u8 + 1) | if *essential { 0x80 } else { 0 });
+    }
+    let mut ipma_body = vec![0, 0, 0, n, 0, 1, one.len() as u8];
+    ipma_body.extend_from_slice(&one);
+    let mut iref = Vec::new();
+    if alpha {
+        ipco_body.extend(full(b"auxC", 0, 0, b"urn:mpeg:hevc:2015:auxid:1\0"));
+        ipma_body.extend_from_slice(&[0, 2, 1, props.len() as u8 + 1]);
+        iref = full(b"iref", 0, 0, &bx(b"auxl", &[0, 2, 0, 1, 0, 1]));
+    }
+    let iprp = bx(b"iprp", &[bx(b"ipco", &ipco_body), full(b"ipma", 0, 0, &ipma_body)].concat());
+    let meta = full(b"meta", 0, 0, &[hdlr, pitm, iinf, iref, iprp].concat());
+    [ftyp, meta, bx(b"mdat", b"")].concat()
+}
+
+fn ispe(w: u32, h: u32) -> Vec<u8> {
+    full(b"ispe", 0, 0, &u32s(&[w, h]))
+}
+
+fn clap(w: u32, h: u32) -> Vec<u8> {
+    bx(b"clap", &u32s(&[w, 1, h, 1, 0, 1, 0, 1]))
+}
+
+fn facts(props: &[(Vec<u8>, bool)], alpha: bool) -> Option<HeicFacts> {
+    let data = small_heif(props, alpha);
+    heic_facts(&Heif::parse(&data).unwrap())
+}
+
+#[test]
+fn the_boxes_foresee_only_what_windows_is_known_to_give() {
+    let base = || vec![(ispe(64, 48), false), (hvcc(1, 8), true)];
+    let size = |w, h| Some(HeicFacts { width: w, height: h, tile_rows: None });
+    assert_eq!(facts(&base(), false), size(64, 48));
+    // An alpha picture, 10 bits, or monochrome: decoded at open, as Python.
+    assert_eq!(facts(&base(), true), None);
+    assert_eq!(facts(&[(ispe(64, 48), false), (hvcc(1, 10), true)], false), None);
+    assert_eq!(facts(&[(ispe(64, 48), false), (hvcc(0, 8), true)], false), None);
+    assert_eq!(facts(&[(ispe(64, 48), false), (hvcc(1, 8), true), (full(b"pixi", 0, 0, &[3, 10, 10, 10]), false)], false), None);
+    // Turned and mirrored: Windows gives the picture upright.
+    let mut p = base();
+    p.push((bx(b"irot", &[1]), true));
+    assert_eq!(facts(&p, false), size(48, 64));
+    p.push((bx(b"imir", &[0]), true));
+    assert_eq!(facts(&p, false), size(48, 64));
+    // A crop before the turn; not after it, and not two.
+    let mut p = base();
+    p.push((clap(41, 29), true));
+    p.push((bx(b"irot", &[3]), true));
+    assert_eq!(facts(&p, false), size(29, 41));
+    let mut p = base();
+    p.push((bx(b"irot", &[1]), true));
+    p.push((clap(41, 29), true));
+    assert_eq!(facts(&p, false), None);
+    let mut p = base();
+    p.push((clap(41, 29), true));
+    p.push((clap(41, 29), true));
+    assert_eq!(facts(&p, false), None);
+    // A crop of half pixels or past the picture.
+    let mut p = base();
+    p.push((bx(b"clap", &u32s(&[81, 2, 29, 1, 0, 1, 0, 1])), true));
+    assert_eq!(facts(&p, false), None);
+    let mut p = base();
+    p.push((bx(b"clap", &u32s(&[41, 1, 29, 1, 40, 1, 0, 1])), true));
+    assert_eq!(facts(&p, false), None);
+    // A property this reader doesn't know: fine unless essential.
+    let mut p = base();
+    p.push((bx(b"abcd", &[0; 4]), false));
+    assert_eq!(facts(&p, false), size(64, 48));
+    let mut p = base();
+    p.push((bx(b"abcd", &[0; 4]), true));
+    assert_eq!(facts(&p, false), None);
+    // No size.
+    assert_eq!(facts(&[(hvcc(1, 8), true)], false), None);
+}
+
+#[test]
+fn a_heic_over_the_memory_is_pythons_too_big_at_open() {
+    let data = small_heif(&[(ispe(40_000, 30_000), false), (hvcc(1, 8), true)], false);
+    let path = temp("big.heic");
+    fs::write(&path, &data).unwrap();
+    let budget = Budget { ram: 1 << 30, workers: 2 };
+    let e = Store::open(&path, budget).err().expect("refused");
+    assert_eq!(e.kind, ErrorKind::TooBig, "{e:?}");
+    assert!(e.final_ && !e.needs_fallback, "{e:?}");
+    let room = (1u64 << 30) as f64 * dfv_engine::RAM_SHARE;
+    assert_eq!(e.reason, messages::check_need("HEIC", 40_000, 30_000, 40_000.0 * 30_000.0 * 3.0, room));
+    let heif = temp("big.heif");
+    fs::write(&heif, &data).unwrap();
+    let e = Store::open(&heif, budget).err().expect("refused");
+    assert_eq!(e.reason, messages::check_need("HEIF", 40_000, 30_000, 40_000.0 * 30_000.0 * 3.0, room));
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(&heif);
+}

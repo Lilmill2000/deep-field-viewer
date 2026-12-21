@@ -1,0 +1,888 @@
+//! For Rust callers (dfv_engine). The C exports stay the API of dfv_core.dll.
+//!
+//! Everything here is additive: each wrapper calls the exported function (or
+//! the in-crate routine behind it), so the C path and the Rust path run the
+//! same code. A failure comes back as a `CoreError`: the code an export would
+//! return (`ERR_*`, `CANCELLED`, `WARNED`, ...) and the words that
+//! `dfv_last_error` would give, read on the calling thread straight after
+//! the call. Nothing here lets a panic of dfv_core's own out: as in the
+//! exports, it becomes `ERR_INTERNAL`.
+
+pub use crate::png::read::PngProbe;
+pub use crate::png::PngInfo;
+
+use crate::png::read::{dfv_png_decode_mem, dfv_png_probe_mem};
+use crate::affine::dfv_affine_rgb8;
+use crate::jpeg::{dfv_jpeg_count, dfv_jpeg_optimal_table, dfv_jpeg_strip};
+use crate::png::dfv_png_read_slab;
+use crate::png::{encode, zl};
+use crate::pool::Hooks;
+use crate::resize::dfv_resize_rgb8;
+use crate::{dfv_half_rgb8, Fail, CANCELLED, ERR_ARGS, ERR_DATA, ERR_INTERNAL, ERR_IO, ERR_MEMORY, NO_ROOM, OK, WARNED};
+use libz_rs_sys as z;
+use std::any::Any;
+use std::ffi::c_void;
+use std::io::Write;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicI32, Ordering};
+
+#[cfg(test)]
+mod tests;
+
+/// A failure of a dfv_core routine: `code` is one of the crate's codes
+/// (`ERR_*`, or `CANCELLED` / `WARNED` where a call can end that way) and
+/// `message` the words that go with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreError {
+    pub code: i32,
+    pub message: String,
+}
+
+impl CoreError {
+    fn new(code: i32, message: impl Into<String>) -> CoreError {
+        CoreError { code, message: message.into() }
+    }
+    fn args(message: impl Into<String>) -> CoreError {
+        CoreError::new(ERR_ARGS, message)
+    }
+}
+
+impl std::fmt::Display for CoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CoreError {}
+
+fn from_fail(fail: Fail) -> CoreError {
+    CoreError { code: fail.code, message: fail.message }
+}
+
+/// The calling thread's `dfv_last_error` text.
+fn last_error() -> String {
+    crate::LAST_ERROR.try_with(|e| e.borrow().clone()).unwrap_or_default()
+}
+
+/// The error for a code an export returned, with its words.
+fn failed(code: i32) -> CoreError {
+    if code == CANCELLED {
+        return CoreError::new(CANCELLED, "cancelled");
+    }
+    CoreError::new(code, last_error())
+}
+
+/// Run an in-crate routine as an export would: a panic becomes ERR_INTERNAL.
+fn run<T>(body: impl FnOnce() -> Result<T, Fail>) -> Result<T, CoreError> {
+    match catch_unwind(AssertUnwindSafe(body)) {
+        Ok(result) => result.map_err(from_fail),
+        Err(panic) => {
+            let what = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            Err(CoreError::new(ERR_INTERNAL, format!("internal error in dfv_core: {what}")))
+        }
+    }
+}
+
+/// Check that `buf` holds `rows` rows of `row` bytes, `stride` apart.
+fn fits(what: &str, buf: usize, stride: usize, row: usize, rows: usize) -> Result<(), CoreError> {
+    if rows == 0 || row == 0 {
+        return Ok(()); // the export refuses the size itself, with its own words
+    }
+    let need = (rows - 1).checked_mul(stride).and_then(|v| v.checked_add(row));
+    match need {
+        Some(n) if n <= buf && stride >= row && stride <= isize::MAX as usize => Ok(()),
+        _ => Err(CoreError::args(format!(
+            "{what}: {rows} rows of {row} bytes, {stride} apart, do not fit in a buffer of {buf} bytes"
+        ))),
+    }
+}
+
+fn to_i32(what: &str, v: u32) -> Result<i32, CoreError> {
+    i32::try_from(v).map_err(|_| CoreError::args(format!("{what}: {v} is too big")))
+}
+
+/// The shared thread pool (`dfv_threads` reports its size).
+pub fn pool() -> &'static rayon_core::ThreadPool {
+    crate::pool::pool()
+}
+
+/// How many of the shared pool's threads have started so far (0 before the
+/// pool is): Rust only, not a DLL export (PHASE4_DESIGN 3.1).
+pub fn pool_threads_started() -> usize {
+    crate::pool::threads_started()
+}
+
+pub use crate::pool::Lease;
+
+/// The shared pool, lent for `tasks` tasks: threads are started for them
+/// beyond those other live leases hold (all of the pool's at most). Call it,
+/// instead of `pool()`, for a scope that puts that many tasks on the pool at
+/// once, and keep the lease for the scope (`pool_for(n).in_place_scope(..)`).
+/// Threads start only as calls ask for them (PHASE4_DESIGN 3.6). Rust only,
+/// not a DLL export.
+pub fn pool_for(tasks: usize) -> Lease {
+    crate::pool::pool_for(tasks)
+}
+
+/// The CPUs this process may use (its affinity mask, which a job object's
+/// limit sets): the shared pool's size. Rust only, not a DLL export.
+pub fn usable_cpus() -> usize {
+    crate::pool::usable_cpus()
+}
+
+/// The instruction set in use: 1 = plain x86-64, 2 = SSE4.1, 3 = AVX2 (`dfv_cpu_level`).
+pub fn cpu_level() -> i32 {
+    crate::cpu::level() as i32
+}
+
+/// Read a PNG's header (`dfv_png_probe_mem`). Nothing is decoded.
+pub fn png_probe(data: &[u8]) -> Result<PngProbe, CoreError> {
+    let mut info = PngProbe::default();
+    // SAFETY: `data` is a live slice and `info` a live, writable struct.
+    let code = unsafe { dfv_png_probe_mem(data.as_ptr(), data.len(), &mut info) };
+    if code == OK {
+        Ok(info)
+    } else {
+        Err(failed(code))
+    }
+}
+
+/// How a whole decode ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PngDone {
+    /// Every row decoded and every check passed.
+    Clean,
+    /// Every row decoded, but a checksum does not match or the file's end is
+    /// missing (`WARNED`): some pixels may be wrong. The words say so.
+    Warned(String),
+}
+
+/// What the band trampoline carries: the caller's closure, and a panic from
+/// it, held until the export has returned (a panic may not cross `extern "C"`).
+struct BandState<'a> {
+    on_band: &'a mut dyn FnMut(u32, u32) -> bool,
+    panic: Option<Box<dyn Any + Send>>,
+}
+
+unsafe extern "C" fn trampoline(user: *mut c_void, y0: i32, y1: i32) -> i32 {
+    // SAFETY: `user` is the `BandState` png_decode passed, alive for the call,
+    // and the export only calls back on the thread that called it.
+    let state = &mut *(user as *mut BandState<'_>);
+    if state.panic.is_some() {
+        return 1;
+    }
+    let on_band = &mut *state.on_band;
+    match catch_unwind(AssertUnwindSafe(|| on_band(y0.max(0) as u32, y1.max(0) as u32))) {
+        Ok(stop) => stop as i32,
+        Err(panic) => {
+            state.panic = Some(panic);
+            1
+        }
+    }
+}
+
+/// Decode any PNG into `out` (`height` rows, `stride` bytes apart) as 8-bit
+/// RGB over the page colour `page` (`dfv_png_decode_mem`).
+///
+/// `on_band(y0, y1)` runs on the calling thread as rows `[y0, y1)` become
+/// final, top to bottom; it is also called with `y0 == y1` (no new rows)
+/// whenever no band has been due for 20 ms. Returning true stops the decode,
+/// as does setting `cancel` non-zero from any thread; both end in
+/// `Err` with code `CANCELLED`. A panic in `on_band` stops the decode and is
+/// resumed once the export has returned.
+///
+/// On Err, `rows` says how many top rows are finished.
+#[allow(clippy::too_many_arguments)]
+pub fn png_decode(
+    data: &[u8],
+    out: &mut [u8],
+    stride: usize,
+    width: u32,
+    height: u32,
+    page: [u8; 3],
+    threads: i32,
+    band_rows: i32,
+    cancel: &AtomicI32,
+    on_band: &mut dyn FnMut(u32, u32) -> bool,
+) -> Result<PngDone, (CoreError, u32)> {
+    // SAFETY: `data` is a live slice; the rest is as `png_decode_with` says.
+    png_decode_with(out, stride, width, height, page, threads, band_rows, cancel, on_band, |out, stride, w, h, page, threads, band_rows, cancel, band, user, rows| unsafe {
+        dfv_png_decode_mem(data.as_ptr(), data.len(), out, stride, w, h, page, threads, band_rows, cancel, band, user, rows)
+    })
+}
+
+/// As `png_decode`, for the PNG file at `path`, read with buffered reads
+/// (`dfv_png_decode`'s road) instead of from a mapping: the same decoder, the
+/// same pixels, bands, codes and words. A file that cannot be opened is
+/// `ERR_IO` with 0 rows. Rust only, not a DLL export (PHASE4_DESIGN 6.5,
+/// decision 20): a fresh mapping's page faults land on the decoding thread,
+/// where buffered reads are cheaper (GATE1 item 3).
+#[allow(clippy::too_many_arguments)]
+pub fn png_decode_file(
+    path: &std::path::Path,
+    out: &mut [u8],
+    stride: usize,
+    width: u32,
+    height: u32,
+    page: [u8; 3],
+    threads: i32,
+    band_rows: i32,
+    cancel: &AtomicI32,
+    on_band: &mut dyn FnMut(u32, u32) -> bool,
+) -> Result<PngDone, (CoreError, u32)> {
+    // SAFETY: as `png_decode_with` says.
+    png_decode_with(out, stride, width, height, page, threads, band_rows, cancel, on_band, |out, stride, w, h, page, threads, band_rows, cancel, band, user, rows| unsafe {
+        crate::png::read::decode_path(path, out, stride, w, h, page, threads, band_rows, cancel, band, user, rows)
+    })
+}
+
+/// The part of `png_decode` and `png_decode_file` after the source: checks
+/// the buffer, runs `call` (one of the decode entries) with the band
+/// trampoline, and turns its code into the result. `call` gets `out` holding
+/// `height` rows of `width` pixels `stride` apart (checked here), `cancel` as
+/// a live i32, and a `user` that outlives it and matches the trampoline.
+#[allow(clippy::too_many_arguments)]
+fn png_decode_with(
+    out: &mut [u8],
+    stride: usize,
+    width: u32,
+    height: u32,
+    page: [u8; 3],
+    threads: i32,
+    band_rows: i32,
+    cancel: &AtomicI32,
+    on_band: &mut dyn FnMut(u32, u32) -> bool,
+    call: impl FnOnce(*mut u8, isize, i32, i32, u32, i32, i32, *const i32, Option<unsafe extern "C" fn(*mut c_void, i32, i32) -> i32>, *mut c_void, &mut u32) -> i32,
+) -> Result<PngDone, (CoreError, u32)> {
+    let w = to_i32("PNG", width).map_err(|e| (e, 0))?;
+    let h = to_i32("PNG", height).map_err(|e| (e, 0))?;
+    fits("PNG", out.len(), stride, width as usize * 3, height as usize).map_err(|e| (e, 0))?;
+    let page = (page[0] as u32) << 16 | (page[1] as u32) << 8 | page[2] as u32;
+    let mut state = BandState { on_band, panic: None };
+    let mut rows = 0u32;
+    let code = call(
+        out.as_mut_ptr(),
+        stride as isize,
+        w,
+        h,
+        page,
+        threads,
+        band_rows,
+        cancel.as_ptr() as *const i32,
+        Some(trampoline),
+        &mut state as *mut BandState<'_> as *mut c_void,
+        &mut rows,
+    );
+    if let Some(panic) = state.panic.take() {
+        resume_unwind(panic);
+    }
+    match code {
+        OK => Ok(PngDone::Clean),
+        WARNED => Ok(PngDone::Warned(last_error())),
+        _ => Err((failed(code), rows)),
+    }
+}
+
+/// What `png_scan` finds.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Slabs {
+    /// A slab file: its header facts and the (offset, length) of each slab's IDAT payload.
+    Found(PngInfo, Vec<(u64, u64)>),
+    /// Not a file to read slab by slab, and why.
+    NotOurs(String),
+}
+
+/// Find the slabs of a PNG that DFV's parallel writer made (`dfv_png_scan`).
+pub fn png_scan(file: &[u8]) -> Slabs {
+    match crate::png::scan::scan(file) {
+        crate::png::scan::Scan::Slabs(info, list) => Slabs::Found(info, list),
+        crate::png::scan::Scan::NotOurs(why) => Slabs::NotOurs(why.to_string()),
+    }
+}
+
+/// Decode one slab found by `png_scan` into `rows` rows of `width` pixels,
+/// `pitch` bytes apart (`dfv_png_read_slab`). `first`: the image's first slab.
+pub fn png_read_slab(
+    file: &[u8],
+    slab: (u64, u64),
+    first: bool,
+    rows: u32,
+    width: u32,
+    out: &mut [u8],
+    pitch: usize,
+) -> Result<(), CoreError> {
+    let r = to_i32("PNG slab", rows)?;
+    let w = to_i32("PNG slab", width)?;
+    fits("PNG slab", out.len(), pitch, width as usize * 3, rows as usize)?;
+    // SAFETY: `file` and `out` are live slices; `out` holds the rows (checked).
+    let code = unsafe {
+        dfv_png_read_slab(file.as_ptr(), file.len(), slab.0, slab.1, first as i32, r, w, out.as_mut_ptr(), pitch as isize)
+    };
+    if code == OK {
+        Ok(())
+    } else {
+        Err(failed(code))
+    }
+}
+
+/// Free the calling thread's slab scratch memory (`dfv_png_release_scratch`).
+pub fn png_release_scratch() {
+    crate::png::decode::release_scratch();
+}
+
+/// How many of the restart intervals in `data` are damaged (`dfv_jpeg_check`).
+///
+/// `head` runs from SOI through the scan header (SOS); `data` is the
+/// compressed bytes of `mcus` MCUs, `restart` to an interval, with the
+/// restart markers between intervals and nothing after the last (no EOI).
+pub fn jpeg_check(head: &[u8], data: &[u8], restart: usize, mcus: u64) -> Result<u32, CoreError> {
+    if restart == 0 {
+        return Err(CoreError::args("JPEG check: a restart interval of 0"));
+    }
+    run(|| crate::jpeg::check::check(head, data, restart, mcus))
+}
+
+/// Half-size copy of 8-bit RGB (`dfv_half_rgb8`): each output pixel is the
+/// rounded 2x2 mean `(a + b + c + d + 2) >> 2`. `w` x `h` is the OUTPUT size;
+/// `src` must hold `2h` rows of `2w` pixels. Runs on the calling thread.
+pub fn half_rgb8(src: &[u8], src_stride: usize, w: u32, h: u32, dst: &mut [u8], dst_stride: usize) -> Result<(), CoreError> {
+    let ow = to_i32("half: output", w)?;
+    let oh = to_i32("half: output", h)?;
+    fits("half: output", dst.len(), dst_stride, w as usize * 3, h as usize)?;
+    fits("half: source", src.len(), src_stride, w as usize * 6, h as usize * 2)?;
+    let (s, d) = (src.as_ptr() as usize, dst.as_ptr() as usize);
+    if s < d + dst.len() && d < s + src.len() {
+        return Err(CoreError::args("half: the source and the output overlap"));
+    }
+    // SAFETY: both buffers hold what the sizes need (checked) and do not overlap.
+    let code = unsafe { dfv_half_rgb8(src.as_ptr(), src_stride as isize, dst.as_mut_ptr(), dst_stride as isize, ow, oh) };
+    if code == OK {
+        Ok(())
+    } else {
+        Err(failed(code))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Encoders and resamplers (Phase 2: dfv_app's export)
+//
+// Each takes the caller's cancel flag (set it non-zero from any thread to
+// stop; the call then ends in `Err` with code `CANCELLED`) and never a
+// progress callback.
+// ---------------------------------------------------------------------------
+
+fn is_cancelled(cancel: &AtomicI32) -> bool {
+    cancel.load(Ordering::Relaxed) != 0
+}
+
+fn cancelled() -> CoreError {
+    CoreError::new(CANCELLED, "cancelled")
+}
+
+/// The pixel checks `dfv_jpeg_count` and `dfv_jpeg_strip` share, on the Rust side:
+/// `pixels` holds `rows` rows of `width * bands` bytes, `stride` apart.
+fn jpeg_view(pixels: &[u8], stride: usize, width: u32, rows: u32, bands: u32) -> Result<(i32, i32, i32), CoreError> {
+    let w = to_i32("JPEG", width)?;
+    let r = to_i32("JPEG", rows)?;
+    let b = to_i32("JPEG", bands)?;
+    fits("JPEG", pixels.len(), stride, width as usize * bands as usize, rows as usize)?;
+    Ok((w, r, b))
+}
+
+/// Count the Huffman symbols a strip would need (`dfv_jpeg_count`), adding
+/// to `freq`: DC luma, AC luma, DC chroma, AC chroma, 256 counters each.
+///
+/// The arguments are those of `jpeg_strip`. The strip is one piece of work:
+/// `cancel` is looked at before it starts, and a set flag leaves `freq` as it was.
+#[allow(clippy::too_many_arguments)]
+pub fn jpeg_count(
+    pixels: &[u8],
+    stride: usize,
+    width: u32,
+    rows: u32,
+    bands: u32,
+    hs: u32,
+    vs: u32,
+    qtables: &[u8; 128],
+    restart_rows: u32,
+    freq: &mut [u64; 1024],
+    cancel: &AtomicI32,
+) -> Result<(), CoreError> {
+    let (w, r, b) = jpeg_view(pixels, stride, width, rows, bands)?;
+    let restart = to_i32("JPEG", restart_rows)?;
+    if is_cancelled(cancel) {
+        return Err(cancelled());
+    }
+    // SAFETY: `pixels` holds the rows (checked), `qtables` 128 bytes, and
+    // `freq` 1024 aligned counters.
+    let code = unsafe {
+        dfv_jpeg_count(
+            pixels.as_ptr(),
+            stride as isize,
+            w,
+            r,
+            b,
+            hs.min(i32::MAX as u32) as i32,
+            vs.min(i32::MAX as u32) as i32,
+            qtables.as_ptr(),
+            restart,
+            freq.as_mut_ptr(),
+        )
+    };
+    if code == OK {
+        Ok(())
+    } else {
+        Err(failed(code))
+    }
+}
+
+/// A Huffman table from 256 symbol counts, as libjpeg builds it
+/// (`dfv_jpeg_optimal_table`): the 272 bytes of a DHT body (16 counts, then
+/// the symbols, zero padded) and how many symbols it holds. `ensure`: 0 only
+/// the counted symbols get a code, 1 every DC symbol, 2 every AC symbol.
+pub fn jpeg_optimal_table(freq: &[u64; 256], ensure: i32, cancel: &AtomicI32) -> Result<([u8; 272], usize), CoreError> {
+    if is_cancelled(cancel) {
+        return Err(cancelled());
+    }
+    let mut table = [0u8; 272];
+    let mut used = 0i32;
+    // SAFETY: 256 counts in, 272 bytes and one int out.
+    let code = unsafe { dfv_jpeg_optimal_table(freq.as_ptr(), ensure, table.as_mut_ptr(), &mut used) };
+    if code == OK {
+        Ok((table, used.max(0) as usize))
+    } else {
+        Err(failed(code))
+    }
+}
+
+/// What a strip of JPEG needs at most: padded width * padded rows * bands * 7
+/// bytes (the export's own bound is that + 4096), plus 64 KiB.
+const JPEG_SLACK: u64 = 64 << 10;
+
+/// Encode a strip to entropy-coded JPEG bytes (`dfv_jpeg_strip`) into `out`,
+/// which is cleared first and holds exactly the strip's bytes on `Ok`.
+///
+/// `out`'s room is used, at least `padded rows * padded width * bands` + 64 KiB;
+/// when the export answers `NO_ROOM` it grows to `* 7` + 64 KiB and tries once
+/// more (a second `NO_ROOM` is an error with that code). `ERR_DATA`: the
+/// Huffman tables have no code for a value this strip needs (`out` is then
+/// empty). `cancel` is looked at before the strip starts.
+///
+/// `hs, vs`: luma sampling, 1,1 (4:4:4), 2,1 (4:2:2), 2,2 (4:2:0); grey
+/// (`bands` 1) takes 1,1. `qtables`: luma then chroma, zigzag order.
+/// `huffman`: DC luma, AC luma, DC chroma, AC chroma, 272 bytes each.
+#[allow(clippy::too_many_arguments)]
+pub fn jpeg_strip(
+    pixels: &[u8],
+    stride: usize,
+    width: u32,
+    rows: u32,
+    bands: u32,
+    hs: u32,
+    vs: u32,
+    qtables: &[u8; 128],
+    huffman: &[u8; 4 * 272],
+    restart_rows: u32,
+    first_marker: u32,
+    out: &mut Vec<u8>,
+    cancel: &AtomicI32,
+) -> Result<(), CoreError> {
+    out.clear();
+    let (w, r, b) = jpeg_view(pixels, stride, width, rows, bands)?;
+    let restart = to_i32("JPEG", restart_rows)?;
+    let marker = to_i32("JPEG", first_marker)?;
+    if is_cancelled(cancel) {
+        return Err(cancelled());
+    }
+    // The MCU's size; the export refuses sampling it does not take.
+    let (mw, mh) = (8 * hs.clamp(1, 2) as u64, 8 * vs.clamp(1, 2) as u64);
+    let padded = (width as u64).div_ceil(mw) * mw * (rows as u64).div_ceil(mh) * mh * bands as u64;
+    let first = padded.checked_add(JPEG_SLACK);
+    let most = padded.checked_mul(7).and_then(|v| v.checked_add(JPEG_SLACK));
+    for want in [first, most] {
+        let want = want.and_then(|v| usize::try_from(v).ok()).filter(|&v| v <= isize::MAX as usize).ok_or_else(no_memory)?;
+        if out.capacity() < want {
+            out.try_reserve_exact(want).map_err(|_| no_memory())?;
+        }
+        let cap = out.capacity().min(isize::MAX as usize);
+        let mut written = 0usize;
+        // SAFETY: `pixels` holds the rows (checked); the tables are their
+        // sizes; `out` has room for `cap` bytes, which the export only writes.
+        let code = unsafe {
+            dfv_jpeg_strip(
+                pixels.as_ptr(),
+                stride as isize,
+                w,
+                r,
+                b,
+                hs.min(i32::MAX as u32) as i32,
+                vs.min(i32::MAX as u32) as i32,
+                qtables.as_ptr(),
+                huffman.as_ptr(),
+                restart,
+                marker,
+                out.as_mut_ptr(),
+                cap,
+                &mut written,
+            )
+        };
+        match code {
+            OK => {
+                assert!(written <= cap, "dfv_jpeg_strip wrote past its room");
+                // SAFETY: the export wrote these `written` bytes.
+                unsafe { out.set_len(written) };
+                return Ok(());
+            }
+            NO_ROOM => continue,
+            _ => return Err(failed(code)),
+        }
+    }
+    Err(CoreError::new(NO_ROOM, "the native JPEG encoder ran out of room for a strip"))
+}
+
+/// What `png_write` wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PngWritten {
+    /// The file's size in bytes.
+    pub bytes: u64,
+    /// How many slabs `Codec::Auto` gave to zlib.
+    pub lz_slabs: u32,
+}
+
+/// Write 8-bit RGB pixels as a PNG to `sink`: the in-crate encoder with the
+/// options `dfv_png_write` builds, so the bytes are the ones that export
+/// writes to its file.
+///
+/// `src` holds `height` rows of `width` pixels, `pitch` bytes apart. `icc`:
+/// a profile to embed, or None (or empty) for an sRGB chunk. `ppi`: pHYs,
+/// left out when the pixels per metre round outside `[1, 2^31 - 1)`.
+/// `filter` 0..=6, `codec` 0 auto / 1 Huffman-only / 2 zlib / 3 stored,
+/// `level` effort 1..=9 (0: the default, 5; negative: plain zlib level),
+/// `rows_per` 0 for the app's slab rule; as `dfv_png_write`. The app's
+/// export passes filter 5, codec 0, level 5, rows_per 0.
+///
+/// A set `cancel` before the start writes nothing; during the write it stops
+/// it. On `Err` the sink may hold the start of a file, which the caller
+/// throws away (the export deletes its file). The sink is flushed at the end.
+#[allow(clippy::too_many_arguments)]
+pub fn png_write(
+    sink: &mut dyn Write,
+    src: &[u8],
+    pitch: usize,
+    width: u32,
+    height: u32,
+    icc: Option<&[u8]>,
+    ppi: f64,
+    filter: i32,
+    codec: i32,
+    level: i32,
+    rows_per: u32,
+    threads: i32,
+    cancel: &AtomicI32,
+) -> Result<PngWritten, CoreError> {
+    let w = to_i32("PNG", width)?;
+    let h = to_i32("PNG", height)?;
+    fits("PNG", src.len(), pitch, width as usize * 3, height as usize)?;
+    let rows_per = to_i32("PNG", rows_per)?;
+    let icc = icc.filter(|p| !p.is_empty());
+    run(|| {
+        // From here on, dfv_png_write's own checks and options (png/mod.rs).
+        let (w, h) = crate::check_image("PNG", src.as_ptr(), pitch as isize, w as i64, h as i64)?;
+        if !(0..=6).contains(&filter) {
+            return Err(Fail::args(format!("PNG: there is no filter {filter}")));
+        }
+        let codec = match codec {
+            0 => encode::Codec::Auto,
+            1 => encode::Codec::Huffman,
+            2 => encode::Codec::Zlib,
+            3 => encode::Codec::Stored,
+            _ => return Err(Fail::args(format!("PNG: there is no codec {codec}"))),
+        };
+        if level < -9 || icc.is_some_and(|p| p.len() >= 1 << 31) {
+            return Err(Fail::args("PNG: bad slab height, level or colour profile"));
+        }
+        let ppm = ppi / 0.0254;
+        let opts = encode::Options {
+            filter: filter as u8,
+            codec,
+            threads,
+            rows_per: rows_per as usize,
+            icc,
+            ppm: if ppm.is_finite() && ppm >= 0.5 && ppm < 2147483647.0 { ppm.round() as u32 } else { 0 },
+            ..encode::Options::default()
+        };
+        let opts = if level >= 0 {
+            opts.effort(level)
+        } else {
+            encode::Options { level: -level, strategy: zl::Z_DEFAULT_STRATEGY, tune: [0; 4], ..opts }
+        };
+        let source = encode::Source { ptr: src.as_ptr(), pitch: pitch as isize, w, h };
+        let hooks = Hooks { cancel: cancel as *const AtomicI32, progress: None, user: std::ptr::null_mut() };
+        if !hooks.poll(0.0) {
+            return Err(Fail::new(CANCELLED, "cancelled"));
+        }
+        let mut poll = |_: Option<f64>| hooks.poll(0.0);
+        let mut write = |bytes: &[u8]| sink.write_all(bytes);
+        let stats = match encode::encode(&source, &opts, &mut write, &mut poll) {
+            Ok(stats) => stats,
+            Err(encode::Stop::Cancelled) => return Err(Fail::new(CANCELLED, "cancelled")),
+            Err(encode::Stop::Io(e)) => return Err(Fail::new(ERR_IO, e.to_string())),
+            Err(encode::Stop::Bad(message)) => return Err(Fail::args(message)),
+            Err(encode::Stop::Failed) => return Err(Fail::new(ERR_INTERNAL, "a PNG worker stopped unexpectedly")),
+            Err(encode::Stop::NoMemory) => {
+                return Err(Fail::new(ERR_MEMORY, "There is not enough free memory to save this PNG file."))
+            }
+        };
+        sink.flush().map_err(|e| Fail::new(ERR_IO, e.to_string()))?;
+        Ok(PngWritten { bytes: stats.bytes, lz_slabs: stats.lz_slabs as u32 })
+    })
+}
+
+/// Do two byte ranges share any byte?
+fn overlap(a: &[u8], b: &[u8]) -> bool {
+    let (a0, b0) = (a.as_ptr() as usize, b.as_ptr() as usize);
+    a0 < b0 + b.len() && b0 < a0 + a.len()
+}
+
+/// Resize a crop of 8-bit RGB (`dfv_resize_rgb8`, tiles of the export's choosing).
+///
+/// `src` holds `src_h` rows of `src_w` pixels, `src_stride` bytes apart; its
+/// edge is the picture's edge. `crop` = (x, y, w, h) in source pixels
+/// (fractions allowed) becomes the whole of `dst`, `dst_h` rows of `dst_w`
+/// pixels `dst_stride` apart. `filter` 0 Lanczos3 .. 7 nearest; `flags` 1 =
+/// average in linear light. A cancelled resize leaves `dst` unfinished.
+#[allow(clippy::too_many_arguments)]
+pub fn resize_rgb8(
+    src: &[u8],
+    src_stride: usize,
+    src_w: u32,
+    src_h: u32,
+    crop: [f64; 4],
+    dst: &mut [u8],
+    dst_stride: usize,
+    dst_w: u32,
+    dst_h: u32,
+    filter: i32,
+    flags: u32,
+    threads: i32,
+    cancel: &AtomicI32,
+) -> Result<(), CoreError> {
+    let (sw, sh) = (to_i32("resize: source", src_w)?, to_i32("resize: source", src_h)?);
+    let (dw, dh) = (to_i32("resize: output", dst_w)?, to_i32("resize: output", dst_h)?);
+    fits("resize: source", src.len(), src_stride, src_w as usize * 3, src_h as usize)?;
+    fits("resize: output", dst.len(), dst_stride, dst_w as usize * 3, dst_h as usize)?;
+    if overlap(src, dst) {
+        return Err(CoreError::args("resize: the source and the output overlap"));
+    }
+    // SAFETY: both buffers hold what the sizes need (checked) and do not
+    // overlap; `cancel` is a live atomic with the layout of an i32.
+    let code = unsafe {
+        dfv_resize_rgb8(
+            src.as_ptr(),
+            src_stride as isize,
+            sw,
+            sh,
+            crop[0],
+            crop[1],
+            crop[2],
+            crop[3],
+            dst.as_mut_ptr(),
+            dst_stride as isize,
+            dw,
+            dh,
+            filter,
+            flags,
+            threads,
+            0,
+            0,
+            cancel.as_ptr() as *const i32,
+            None,
+            std::ptr::null_mut(),
+        )
+    };
+    if code == OK {
+        Ok(())
+    } else {
+        Err(failed(code))
+    }
+}
+
+/// Affine resample of 8-bit RGB with Catmull-Rom (`dfv_affine_rgb8`).
+///
+/// `m` maps an output pixel index to a source one (pixel k centred on k):
+/// `sx = m0*x + m1*y + m2`, `sy = m3*x + m4*y + m5`. `flags` 2 = black
+/// outside the source instead of its edge colour. Sizes as `resize_rgb8`.
+#[allow(clippy::too_many_arguments)]
+pub fn affine_rgb8(
+    src: &[u8],
+    src_stride: usize,
+    src_w: u32,
+    src_h: u32,
+    dst: &mut [u8],
+    dst_stride: usize,
+    dst_w: u32,
+    dst_h: u32,
+    m: &[f64; 6],
+    flags: u32,
+    threads: i32,
+    cancel: &AtomicI32,
+) -> Result<(), CoreError> {
+    let (sw, sh) = (to_i32("affine: source", src_w)?, to_i32("affine: source", src_h)?);
+    let (dw, dh) = (to_i32("affine: output", dst_w)?, to_i32("affine: output", dst_h)?);
+    fits("affine: source", src.len(), src_stride, src_w as usize * 3, src_h as usize)?;
+    fits("affine: output", dst.len(), dst_stride, dst_w as usize * 3, dst_h as usize)?;
+    if overlap(src, dst) {
+        return Err(CoreError::args("affine: the source and the output overlap"));
+    }
+    // SAFETY: as resize_rgb8; `m` is six doubles.
+    let code = unsafe {
+        dfv_affine_rgb8(
+            src.as_ptr(),
+            src_stride as isize,
+            sw,
+            sh,
+            dst.as_mut_ptr(),
+            dst_stride as isize,
+            dw,
+            dh,
+            m.as_ptr(),
+            flags,
+            threads,
+            cancel.as_ptr() as *const i32,
+            None,
+            std::ptr::null_mut(),
+        )
+    };
+    if code == OK {
+        Ok(())
+    } else {
+        Err(failed(code))
+    }
+}
+
+/// A zlib inflate stream that is ended when dropped.
+struct Inflate {
+    strm: Box<z::z_stream>,
+}
+
+impl Inflate {
+    /// `window_bits` as for zlib's inflateInit2: 15 for a zlib stream, -15 for raw deflate.
+    fn new(window_bits: i32) -> Result<Inflate, CoreError> {
+        // All-zero is a valid z_stream (null pointers, no allocator callbacks).
+        let mut strm: Box<z::z_stream> = Box::new(unsafe { std::mem::zeroed() });
+        // SAFETY: a zeroed, boxed stream, as zlib's init wants.
+        let r = unsafe {
+            z::inflateInit2_(&mut *strm, window_bits, z::zlibVersion(), std::mem::size_of::<z::z_stream>() as i32)
+        };
+        match r {
+            z::Z_OK => Ok(Inflate { strm }),
+            z::Z_MEM_ERROR => Err(no_memory()),
+            _ => Err(CoreError::new(ERR_INTERNAL, format!("internal error in dfv_core: inflateInit2 gave {r}"))),
+        }
+    }
+
+    /// Inflate from `input[*used..]` into `out[*made..]` once; moves both on.
+    fn step(&mut self, input: &[u8], used: &mut usize, out: &mut [u8], made: &mut usize) -> i32 {
+        let s = &mut *self.strm;
+        let ins = (input.len() - *used).min(u32::MAX as usize);
+        let outs = (out.len() - *made).min(u32::MAX as usize);
+        s.next_in = input[*used..].as_ptr() as *mut u8;
+        s.avail_in = ins as u32;
+        s.next_out = out[*made..].as_mut_ptr();
+        s.avail_out = outs as u32;
+        // SAFETY: the pointers and counts describe live parts of `input` and `out`.
+        let r = unsafe { z::inflate(s, z::Z_NO_FLUSH) };
+        *used += ins - s.avail_in as usize;
+        *made += outs - s.avail_out as usize;
+        r
+    }
+}
+
+impl Drop for Inflate {
+    fn drop(&mut self) {
+        // SAFETY: the stream was set up by inflateInit2_.
+        unsafe {
+            z::inflateEnd(&mut *self.strm);
+        }
+    }
+}
+
+fn no_memory() -> CoreError {
+    CoreError::new(ERR_MEMORY, "There is not enough free memory for this.")
+}
+
+fn damaged(why: &str) -> CoreError {
+    CoreError::new(ERR_DATA, format!("The compressed data is damaged ({why})."))
+}
+
+/// A zlib stream (2-byte header, Adler-32 at the end) to bytes. The stream
+/// must be whole; bytes after its end are ignored. Output past `cap` bytes
+/// is refused (`ERR_DATA`) without being held, so a stream made to inflate to
+/// gigabytes costs at most `cap`.
+pub fn inflate_zlib(data: &[u8], cap: usize) -> Result<Vec<u8>, CoreError> {
+    let mut inf = Inflate::new(15)?;
+    let mut out: Vec<u8> = Vec::new();
+    let (mut used, mut made) = (0usize, 0usize);
+    loop {
+        if made == out.len() {
+            // Room for one byte past `cap`, to tell "exactly cap" from "more".
+            let limit = cap.saturating_add(1);
+            if made >= limit {
+                return Err(CoreError::new(ERR_DATA, format!("The compressed data holds more than {cap} bytes.")));
+            }
+            let grow = (out.len().max(1 << 16)).min(limit - made);
+            out.try_reserve_exact(grow).map_err(|_| no_memory())?;
+            out.resize(made + grow, 0);
+        }
+        let before = (used, made);
+        match inf.step(data, &mut used, &mut out, &mut made) {
+            z::Z_STREAM_END => break,
+            z::Z_OK | z::Z_BUF_ERROR => {
+                // No progress with room left: the input ran out before the stream's end.
+                if (used, made) == before && made < out.len() {
+                    return Err(damaged("it is cut short"));
+                }
+            }
+            z::Z_MEM_ERROR => return Err(no_memory()),
+            z::Z_NEED_DICT => return Err(damaged("it asks for a preset dictionary")),
+            _ => return Err(damaged("it cannot be unpacked")),
+        }
+    }
+    if made > cap {
+        return Err(CoreError::new(ERR_DATA, format!("The compressed data holds more than {cap} bytes.")));
+    }
+    out.truncate(made);
+    Ok(out)
+}
+
+/// Raw deflate (no zlib header) into `out`, which has room for the size the
+/// caller expects. Inflating stops at the end of the deflate data (whatever
+/// follows it, an Adler-32 or not, is ignored), when `out` is full, or when
+/// the input runs out; the answer is how many bytes were written (bytes of
+/// `out` past them may have been used as scratch), so a cut
+/// stream gives fewer than `out.len()` and the caller decides. Data that is
+/// not deflate is `ERR_DATA`.
+pub fn inflate_raw_into(data: &[u8], out: &mut [u8]) -> Result<usize, CoreError> {
+    let mut inf = Inflate::new(-15)?;
+    let (mut used, mut made) = (0usize, 0usize);
+    loop {
+        if made == out.len() {
+            return Ok(made);
+        }
+        let before = (used, made);
+        match inf.step(data, &mut used, out, &mut made) {
+            z::Z_STREAM_END => return Ok(made),
+            z::Z_OK | z::Z_BUF_ERROR => {
+                if (used, made) == before {
+                    return Ok(made); // no progress: the input has run out
+                }
+            }
+            z::Z_MEM_ERROR => return Err(no_memory()),
+            _ => return Err(damaged("it cannot be unpacked")),
+        }
+    }
+}

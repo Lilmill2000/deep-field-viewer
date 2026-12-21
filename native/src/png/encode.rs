@@ -564,7 +564,7 @@ pub fn encode(
 
     // The workers run on the shared pool; this thread stays outside it and
     // writes the slabs in order as they come.
-    pool::pool().in_place_scope(|scope| {
+    pool::pool_for(threads).in_place_scope(|scope| {
         for _ in 0..threads {
             let shared = &shared;
             scope.spawn(move |_| {

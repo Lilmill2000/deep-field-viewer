@@ -29,7 +29,7 @@ use super::inflate::{
     check_zlib_header, find_candidate, Error, Inflater, OutBuf, SegSource, Stop, OUT_SLACK, WSIZE,
 };
 use super::store::Store;
-use crate::pool::{lock, pool, InCallback, TICK};
+use crate::pool::{lock, pool_for, InCallback, TICK};
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
@@ -896,7 +896,8 @@ pub fn with_parallel<R>(
         pool16: Mutex::new(Vec::new()),
         tune,
     });
-    let result = pool().in_place_scope(|scope| {
+    // The stitcher, the reader and the workers: one thread each when they can.
+    let result = pool_for(workers + 2).in_place_scope(|scope| {
         // In this order: the pool starts tasks first come, first served, and
         // the stitcher is the one task that can do the whole job by itself
         // (it reads the file until the reader has a thread, and decodes what

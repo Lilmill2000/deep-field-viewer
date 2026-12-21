@@ -36,6 +36,7 @@ use rows::{Conv, Target};
 use std::cell::Cell;
 use std::ffi::{c_char, c_void, CStr};
 use std::io::BufReader;
+use std::path::{Path, PathBuf};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -73,6 +74,22 @@ pub struct PngProbe {
 /// a smaller PC). Past it the calling thread, which undoes the filters, is
 /// what holds a decode back, so more would only take threads from the app.
 const AUTO_THREADS: usize = 16;
+
+/// The least inflated size decoded on many threads by a process that may use
+/// `cpus` CPUs. From `pool::MIN_POOL` CPUs up: 4 MiB. Below (a 2- or 3-CPU
+/// PC, whose pool is padded to `MIN_POOL` threads so that the reader and
+/// stitcher leave two to inflate): 128 MiB, because there the parallel road
+/// shares the CPUs with the calling thread's filters and the app's drawing
+/// and only pays on big pictures (P4-14, small2: carina.png 233 MB inflated
+/// decoded in 0.34 s against 0.55 s on one thread; photo8.png, 54 MB, took
+/// 0.116 s against 0.092 s, with 84 MB more commit for the look-ahead).
+pub fn par_min_for(cpus: usize) -> usize {
+    if cpus >= crate::pool::MIN_POOL {
+        4 << 20
+    } else {
+        128 << 20
+    }
+}
 
 // Sizing knobs, for tests (dfv_png_tune); 0 = choose automatically.
 static TUNE_SEG: AtomicUsize = AtomicUsize::new(0);
@@ -116,7 +133,7 @@ thread_local! {
 }
 
 enum Source {
-    Path(String),
+    Path(PathBuf),
     Mem(*const u8, usize),
 }
 
@@ -128,7 +145,7 @@ impl Source {
             return Err(Fail::args("PNG: the file name is NULL"));
         }
         let name = CStr::from_ptr(path).to_str().map_err(|_| Fail::args("PNG: the file name is not UTF-8"))?;
-        Ok(Source::Path(name.to_owned()))
+        Ok(Source::Path(PathBuf::from(name)))
     }
 
     fn mem(data: *const u8, len: usize) -> Result<Source, Fail> {
@@ -145,7 +162,7 @@ impl Source {
     unsafe fn open(&self) -> Result<(Input, u64), Fail> {
         match self {
             Source::Path(p) => {
-                let f = std::fs::File::open(p).map_err(|e| Fail::new(ERR_IO, format!("{p}: {e}")))?;
+                let f = std::fs::File::open(p).map_err(|e| Fail::new(ERR_IO, format!("{}: {e}", p.display())))?;
                 let len = f.metadata().map(|m| m.len()).unwrap_or(0);
                 let b: Box<dyn ReadSeek> = Box::new(f);
                 Ok((BufReader::with_capacity(256 << 10, b), len))
@@ -266,7 +283,7 @@ unsafe fn decode(src: &Source, job: &Job, done: &mut u32) -> Result<bool, Fail> 
     let pool_threads = pool().current_num_threads();
     let wanted = if job.threads <= 0 { AUTO_THREADS } else { job.threads as usize };
     let threads = wanted.min(pool_threads.saturating_sub(if pool_threads >= 5 { 3 } else { 2 }));
-    let par_min = knob(knobs.par_min, 4 << 20) as u64;
+    let par_min = knob(knobs.par_min, par_min_for(crate::pool::usable_cpus())) as u64;
     let check = !knobs.no_crc;
     let idat = IdatReader::new(r, h.first_idat_len, check);
     LAST_UNITS.with(|u| u.set(0));
@@ -488,6 +505,30 @@ pub unsafe extern "C" fn dfv_png_decode_mem(
     rows_out: *mut u32,
 ) -> i32 {
     decode_call(Source::mem(data, len), out, stride, width, height, page, threads, band_rows, cancel, band, user, rows_out)
+}
+
+/// As dfv_png_decode, for a file named by a Rust path (any name Windows
+/// takes, not only UTF-8): what `api::png_decode_file` calls. Rust only, not
+/// a DLL export (PHASE4_DESIGN 6.5, decision 20): the export list stays as it is.
+///
+/// # Safety
+/// As dfv_png_decode, without its `path`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn decode_path(
+    path: &Path,
+    out: *mut u8,
+    stride: isize,
+    width: i32,
+    height: i32,
+    page: u32,
+    threads: i32,
+    band_rows: i32,
+    cancel: *const i32,
+    band: Option<Band>,
+    user: *mut c_void,
+    rows_out: *mut u32,
+) -> i32 {
+    decode_call(Ok(Source::Path(path.to_path_buf())), out, stride, width, height, page, threads, band_rows, cancel, band, user, rows_out)
 }
 
 /// For tests: override the decoder's sizing, so that small files go through

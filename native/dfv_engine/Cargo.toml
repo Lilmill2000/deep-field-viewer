@@ -1,0 +1,86 @@
+[package]
+name = "dfv_engine"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Deep Field Viewer's native decode engine"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[[bin]]
+name = "engine_bench"
+path = "src/bin/engine_bench.rs"
+
+# Exact versions; all already in the local cargo cache (checked 2026-12-12),
+# so `cargo build -p dfv_engine --offline` resolves without the network
+# (zune-jpeg is vendored, below).
+[dependencies]
+dfv_core = { path = ".." }
+rayon-core = "=1.13.0"   # only for types; the pool itself is dfv_core::api::pool()
+# The same zlib dfv_core inflates PNGs with (already in the lock): TIFF's
+# deflate strips are inflated straight into the picture (tiff/strips.rs).
+libz-rs-sys = { version = "=0.6.9", default-features = false, features = ["std", "rust-allocator"] }
+zune-core = { version = "=0.5.4", default-features = false, features = ["std"] }
+# ZSTD strips and tiles in TIFF (compression 50000; design §2.2, T15): pure
+# Rust; "hash" checks the frame's content checksum, as libzstd does.
+ruzstd = { version = "=0.9.1", default-features = false, features = ["std", "hash"] }
+# zune-jpeg 0.5.15, vendored with libjpeg's exact IDCT and colour conversion
+# (see vendor/zune-jpeg/Cargo.toml): zune's own differ from libjpeg-turbo by
+# up to 3 levels, more than the 2 the engine is allowed (design §11, T10).
+zune-jpeg = { path = "vendor/zune-jpeg", version = "=0.5.15", default-features = false, features = ["x86", "std"] }
+
+# JPEG XL (T17): jxl-oxide, pure Rust; only its decoder (no colour
+# management crate, no image crate glue). Fetched 2026-12-12; the newest
+# on crates.io that day.
+jxl-oxide = { version = "=0.12.6", default-features = false }
+
+# GIF and WebP (T17): pure Rust; the newest on crates.io on 2026-12-12
+# (gif 0.14.2 itself asks for weezl 0.1, which the lock pins at 0.1.12).
+gif = { version = "=0.14.2", default-features = false, features = ["std"] }
+# image-webp is vendored (P5-5, see vendor/image-webp/Cargo.toml) with the
+# two-stage VP8 decoding of PHASE5_DESIGN 4.5 in its src/dfv.rs.
+image-webp = { path = "vendor/image-webp", version = "=0.2.5", default-features = false }
+
+# Colour profiles (T17, SPEED_PLAN 1.8; src/colour/): pure Rust. 0.9.3 is
+# the version the design names and still the newest on crates.io on
+# 2026-12-12; fetched that day (it pulls pxfm 0.2.1 and num-traits 0.2.19,
+# both already in the cache).
+moxcms = { version = "=0.9.3" }
+
+# OpenEXR (P5-8, PHASE5_DESIGN 4.9): pure Rust, in the cache; without its
+# default "rayon" feature it reads on the calling thread (no pool of its own).
+exr = { version = "=1.74.3", default-features = false }
+
+# libjpeg-turbo 3.1.0 (P5-7, PHASE5_DESIGN 4.8 and 3.3): the JPEG kinds
+# zune-jpeg does not take (12- and 16-bit, lossless SOF3, arithmetic coding
+# SOF9 and SOF10), and JPEG pieces in a TIFF that libjpeg-turbo draws in its
+# own way. turbojpeg-sys builds the library from the source inside the crate
+# (in the cargo cache: nothing is downloaded) with CMake, NASM and WinLibs'
+# gcc, which `native\build_app.ps1 -Env` puts on PATH; statically linked by
+# Rust's own linker. Not its default features: "pkg-config" could pick up
+# another build of the library (WinLibs has pkgconf). Licence: IJG, BSD-3
+# and zlib (libjpeg-turbo's LICENSE.md); the crate is MIT or Unlicense.
+turbojpeg-sys = { version = "=1.2.0", default-features = false, features = ["cmake", "require-simd"] }
+
+# windows 0.60 and later declare their imports through windows-link's
+# `raw-dylib`, so on the GNU target rustc runs `dlltool` (GNU binutils) while
+# building: put %USERPROFILE%\dev-tools\binutils on PATH first.
+[dependencies.windows]
+version = "=0.101.0"
+default-features = false
+features = [
+    "Win32_Foundation",
+    "Win32_Security",                 # CreateFileMappingW is cfg'd on it (its SECURITY_ATTRIBUTES argument)
+    "Win32_Storage_FileSystem",
+    "Win32_System_Memory",            # CreateFileMappingW, MapViewOfFile, UnmapViewOfFile
+    "Win32_System_SystemInformation", # GlobalMemoryStatusEx, GetSystemInfo
+    "Win32_System_Threading",         # GetProcessTimes, GetCurrentProcess
+    "Win32_System_ProcessStatus",     # K32GetProcessMemoryInfo (bench)
+    # Windows' codecs (WIC; small/wic.rs, T17): the interfaces only. ole32.dll
+    # is loaded on first use (LoadLibraryExW), never linked at start-up.
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com",               # IStream, IWICStream's base
+    "Win32_System_LibraryLoader",     # LoadLibraryExW, GetProcAddress
+]

@@ -1,0 +1,895 @@
+//! The next-picture cache (PHASE3_DESIGN §9, SPEED_PLAN 3.3).
+//!
+//! Once the picture on screen has made its first frame and its load has
+//! ended, a worker thread (`dfv-prefetch`, `THREAD_PRIORITY_BELOW_NORMAL`)
+//! opens the next and then the previous file of the folder (`neighbour`,
+//! §6.3) with `Store::open` (headers only), and decodes one only if its frame,
+//! its levels and its pre-made view fit the budget: at most [`MAX_PICTURES`]
+//! pictures, together at most a tenth of `available_ram()` at the time. The
+//! load runs on at most a quarter of `worker_count()` (the store's workers),
+//! the levels are built as in §5.2 (all at once: the load has ended), and the
+//! fitted view for the canvas as it is now is resampled ahead (with the
+//! screen colour conversion, §11) into a BGRX buffer of the canvas's size, so
+//! that showing it is a copy into the back buffer and one `SetDIBitsToDevice`.
+//!
+//! Kinds that need Windows' codecs (HEIC/HEIF, AVIF, camera RAW, JPEG XR)
+//! and files the engine refuses (`needs_fallback` among them) are never
+//! prefetched; neither is a picture whose profile the screen conversion
+//! refuses.
+//!
+//! The window looks entries up by "the file paged from, and the step"
+//! (`take`): the worker records, for the picture on screen, which file is
+//! its next and which its previous, so a hit costs no folder listing in the
+//! key's handler. Everything is dropped at once (`drop_all`) when anything
+//! else is opened; a prefetch still running then is told to stop
+//! (`Status::cancel`) and handed to the opener, whose next open waits for it
+//! as for any store told to stop. An entry whose file has changed on disk
+//! (size or last write time) or is gone since it was read is no hit (P3-10
+//! fix: never a stale picture). A change of the canvas's size keeps the
+//! pixels and has the worker make the views again. A memory-allocation
+//! failure drops everything.
+//!
+//! `DFV_NO_PREFETCH=1` or `prefetch=off` in window.ini: nothing of this runs
+//! (the worker thread is never started).
+//!
+//! P4-11, the prefetch rule (PHASE4_DESIGN §7, decision 6):
+//! - **Weak PC** (`weak_pc`): under [`WEAK_CPUS`] usable CPUs or under
+//!   [`WEAK_FREE`] free memory, as the small-PC switches see them, checked at
+//!   every `set_current`. Nothing is prefetched at open (the worker is not
+//!   even started); after a page key, only the next picture in that key's
+//!   direction (`only`); the picture a hit replaced is not kept (`keep_old`).
+//! - **Size cap**: a picture above [`SIZE_CAP_PX`] is never prefetched, nor
+//!   kept after a hit (`size_skipped`).
+//! - The worker runs in background mode (`THREAD_MODE_BACKGROUND_BEGIN`:
+//!   lower CPU, I/O and memory priority, for this thread only; else
+//!   `THREAD_PRIORITY_BELOW_NORMAL`). The store's decode workers are the
+//!   pool's and keep their priority; they are a quarter of `worker_count()`,
+//!   which counts the usable CPUs.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
+
+use dfv_engine::{available_ram, worker_count, Budget, Frame, Kind, Store};
+
+use super::bands::Levels;
+use super::colour::Screen;
+use super::folder;
+use super::opener::Opener;
+use super::render::{self, Rect, CANVAS};
+use super::trace;
+use super::view::{level_for, Geom, View};
+
+/// At most this many pictures are held (§9).
+pub const MAX_PICTURES: usize = 2;
+/// Together they hold at most 1 / RAM_PART of `available_ram()`.
+pub const RAM_PART: u64 = 10;
+/// Under this many usable CPUs a PC is weak (decision 6).
+pub const WEAK_CPUS: usize = 4;
+/// Under this much free memory a PC is weak (decision 6: 2 GB, taken as GiB).
+pub const WEAK_FREE: u64 = 2 << 30;
+/// A picture of more pixels than this is never prefetched (PHASE4_DESIGN §7).
+pub const SIZE_CAP_PX: u64 = 100_000_000;
+
+/// Whether a PC with `cpus` usable CPUs (None: 4, as `worker_count_for`
+/// takes it) and `free` bytes of free memory is weak by decision 6.
+pub fn weak_pc_for(cpus: Option<usize>, free: u64) -> bool {
+    cpus.unwrap_or(4) < WEAK_CPUS || free < WEAK_FREE
+}
+
+/// Whether this PC is weak now (usable CPUs and free memory as the
+/// small-PC switches see them).
+pub fn weak_pc() -> bool {
+    weak_pc_for(dfv_engine::budget::usable_cpus(), available_ram())
+}
+
+/// Whether a `w` x `h` picture is above the size cap.
+pub fn too_big(w: u32, h: u32) -> bool {
+    w as u64 * h as u64 > SIZE_CAP_PX
+}
+
+/// The canvas the views are made for: device px and the DPI (`s` = dpi / 96).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Canvas {
+    pub w: i32,
+    pub h: i32,
+    pub dpi: u32,
+}
+
+impl Canvas {
+    pub fn geom(&self, w: u32, h: u32) -> Geom {
+        Geom { w, h, cw: self.w.max(0) as f64, ch: self.h.max(0) as f64, s: self.dpi as f64 / 96.0 }
+    }
+}
+
+/// The fitted view of an entry, resampled ahead for `canvas`: BGRX rows of
+/// `canvas.w * 4` bytes, as the back buffer's canvas rows hold them.
+pub struct Premade {
+    pub canvas: Canvas,
+    pub view: View,
+    pub px: Vec<u8>,
+}
+
+/// One picture held: loaded to the end, its levels built.
+pub struct Entry {
+    /// The path as `neighbour` gives it (what paging asks for).
+    pub path: String,
+    pub store: Arc<Store>,
+    pub frame: Arc<Frame>,
+    pub levels: Option<Arc<Levels>>,
+    pub colour: Option<Arc<Screen>>,
+    /// (decode_done, decode_ms) of its load.
+    pub times: Arc<OnceLock<(f64, f64)>>,
+    pub premade: Option<Premade>,
+    /// Frame, levels and pre-made view.
+    pub bytes: u64,
+    /// The file as it was when it was read (`stamp`): a file changed or
+    /// gone since is no hit, so a cached picture is never a stale one.
+    pub stamp: Option<Stamp>,
+}
+
+/// A file's size and last write time (FILETIME ticks).
+pub type Stamp = (u64, u64);
+
+/// The `Stamp` of `path` now; None: it cannot be read (gone).
+pub fn stamp(path: &str) -> Option<Stamp> {
+    use std::os::windows::fs::MetadataExt;
+    let md = std::fs::metadata(dfv_engine::paths::long_path(std::path::Path::new(path))).ok()?;
+    md.is_file().then(|| (md.file_size(), md.last_write_time()))
+}
+
+/// What the cache has done, for the test pipe.
+#[derive(Default, Clone)]
+pub struct Stats {
+    /// Pictures prefetched and kept.
+    pub made: u64,
+    pub hits: u64,
+    /// Times everything was dropped (anything else opened, a failed allocation).
+    pub drops: u64,
+    /// Prefetches not made: over the budget; a kind not prefetched; refused by the engine.
+    pub over_budget: u64,
+    pub kinds_skipped: u64,
+    pub refused: u64,
+    /// Prefetches told to stop (by `drop_all`) while running.
+    pub cancelled: u64,
+    /// Pre-made views made again for a new canvas size.
+    pub remade: u64,
+    /// Entries found changed or gone on disk at a key press (no hit; dropped).
+    pub stale: u64,
+    /// The most pictures and bytes ever held at once, and the budget then.
+    pub peak_count: usize,
+    pub peak_bytes: u64,
+    /// The budget (a tenth of `available_ram()`) at the last check.
+    pub limit: u64,
+    /// Times an entry went in with the count or the bytes over the budget
+    /// of its check (never, if the rules hold).
+    pub violations: u64,
+    /// Failed allocations.
+    pub alloc_failures: u64,
+    /// P4-11: pictures above the size cap not prefetched or not kept.
+    pub size_skipped: u64,
+    /// P4-11: on a weak PC, opens with nothing prefetched (no page key yet)
+    /// and pictures replaced by a hit not kept.
+    pub weak_skipped: u64,
+}
+
+struct Inflight {
+    path: String,
+    store: Arc<Store>,
+    /// Its load has started.
+    decoding: bool,
+    /// What it will hold (reserved in the budget).
+    bytes: u64,
+}
+
+#[derive(Default)]
+struct Shared {
+    /// The file paged from (the picture on screen) and the canvas; None: idle.
+    current: Option<String>,
+    canvas: Option<Canvas>,
+    /// +1 at every `drop_all` (and every new `current`): work for an older
+    /// generation is thrown away.
+    gen: u64,
+    /// The worker has something to look at.
+    dirty: bool,
+    entries: Vec<Entry>,
+    /// (from, step, to): `to` is the neighbour `step` of `from`.
+    links: Vec<(String, i64, String)>,
+    inflight: Option<Inflight>,
+    running: bool,
+    /// The weak-PC rule held at the last `set_current`.
+    weak: bool,
+    /// On a weak PC: the one step prefetched (the last page key's); None:
+    /// both (next first).
+    only: Option<i64>,
+    /// The worker runs in background mode.
+    background: bool,
+    /// Test only: a prefetch running when everything is dropped is not told
+    /// to stop (it runs to its end and is thrown away): the foreground open
+    /// then shares the machine with it the whole time (the slowdown measure).
+    keep_running: bool,
+    stats: Stats,
+}
+
+impl Shared {
+    fn held(&self) -> u64 {
+        self.entries.iter().map(|e| e.bytes).sum()
+    }
+
+    fn note_peak(&mut self) {
+        let (n, b) = (self.entries.len(), self.held());
+        self.stats.peak_count = self.stats.peak_count.max(n);
+        self.stats.peak_bytes = self.stats.peak_bytes.max(b);
+    }
+}
+
+pub struct Cache {
+    shared: Mutex<Shared>,
+    changed: Condvar,
+    opener: &'static Opener,
+    on: AtomicBool,
+    /// Test only: ms the worker waits before each prefetch's load.
+    delay_ms: AtomicU64,
+}
+
+static CACHE: OnceLock<Cache> = OnceLock::new();
+
+/// The process's cache; `on`: prefetching is allowed (set once, at start).
+pub fn get(opener: &'static Opener, on: bool) -> &'static Cache {
+    CACHE.get_or_init(|| Cache {
+        shared: Mutex::new(Shared::default()),
+        changed: Condvar::new(),
+        opener,
+        on: AtomicBool::new(on),
+        delay_ms: AtomicU64::new(0),
+    })
+}
+
+/// The store's workers for a prefetch: a quarter of the pool.
+pub fn workers() -> usize {
+    (worker_count() / 4).max(1)
+}
+
+/// Kinds never prefetched: those read through Windows' codecs (COM, long
+/// decodes in the background; §9), and anything not a picture.
+fn kind_prefetched(kind: Option<Kind>) -> bool {
+    !matches!(kind, None | Some(Kind::Heif | Kind::Avif | Kind::Raw | Kind::RawMaybe | Kind::JpegXr))
+}
+
+/// Bytes of a `w` x `h` picture's frame and levels 1..=deepest.
+pub fn picture_bytes(w: u32, h: u32, deepest: u32) -> u64 {
+    let mut n = w as u64 * h as u64 * 3;
+    for k in 1..=deepest {
+        n += (w >> k) as u64 * (h >> k) as u64 * 3;
+    }
+    n
+}
+
+fn view_bytes(c: Canvas) -> u64 {
+    c.w.max(0) as u64 * c.h.max(0) as u64 * 4
+}
+
+/// The fitted view of a loaded picture for `canvas`, resampled as the
+/// window would draw it (`App::render`: the level `level_for` gives, the
+/// screen conversion), on `workers` of the pool. None: no memory.
+pub fn make_view(
+    store: &Store,
+    frame: &Frame,
+    levels: Option<&Levels>,
+    colour: Option<&Screen>,
+    canvas: Canvas,
+    workers: usize,
+) -> Option<Premade> {
+    let h = store.header();
+    let g = canvas.geom(h.width, h.height);
+    let view = View::fitted(&g);
+    let (cw, ch) = (canvas.w.max(0) as usize, canvas.h.max(0) as usize);
+    let len = cw.checked_mul(ch)?.checked_mul(4)?;
+    let mut px: Vec<u8> = Vec::new();
+    px.try_reserve_exact(len).ok()?;
+    let fill = [CANVAS[2], CANVAS[1], CANVAS[0], 0];
+    for _ in 0..cw * ch {
+        px.extend_from_slice(&fill);
+    }
+    if cw == 0 || ch == 0 {
+        return Some(Premade { canvas, view, px });
+    }
+    let rect = Rect { x: 0, y: 0, w: canvas.w, h: canvas.h };
+    let todo: Vec<std::sync::atomic::AtomicBool> = (0..ch).map(|_| AtomicBool::new(true)).collect();
+    let drawn: Vec<std::sync::atomic::AtomicBool> = (0..ch).map(|_| AtomicBool::new(false)).collect();
+    // (A picture held reduced: from its held level, `top`, or below; P4-13.)
+    let top = h.top as u32;
+    let k = level_for(view.zoom, h.deepest as u32).max(top);
+    match levels.filter(|l| k > top && l.all_in()) {
+        Some(l) => {
+            let (lw, lh) = l.size(k - top);
+            let rows = move |y0: u32, y1: u32| l.rows(k - top, y0, y1);
+            let src = render::Source::new(lw, lh, lw as usize * 3, &rows);
+            let v = view.at_level(k);
+            // At most `workers`, as many as the work fills (PHASE4_DESIGN 3.6).
+            let workers = dfv_engine::work::draw_workers_in(ch, cw, v.zoom, workers);
+            render::draw_canvas_with(&src, &v, &mut px, cw * 4, rect, (0, cw), &todo, &drawn, workers, colour);
+        }
+        None => {
+            // Level k made from level 0 as it is drawn (the stored level's pixels).
+            let status = store.status();
+            let v = view.at_level(k);
+            let workers = dfv_engine::work::draw_workers_in(ch, cw, view.zoom, workers);
+            render::draw_from_level0(frame, status, k - top, &v, &mut px, cw * 4, rect, (0, cw), &todo, &drawn, workers, colour);
+        }
+    }
+    drawn.iter().all(|d| d.load(Ordering::Relaxed)).then_some(Premade { canvas, view, px })
+}
+
+/// What `take` gives the window.
+pub struct Hit {
+    pub entry: Entry,
+}
+
+/// The cache's state for the test pipe.
+pub struct Report {
+    pub on: bool,
+    pub entries: Vec<(String, u64, Option<Canvas>)>,
+    pub bytes: u64,
+    pub inflight: Option<(String, bool)>,
+    pub current: Option<String>,
+    pub running: bool,
+    pub weak: bool,
+    pub only: Option<i64>,
+    pub background: bool,
+    pub stats: Stats,
+}
+
+impl Cache {
+    fn lock(&self) -> MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn on(&self) -> bool {
+        self.on.load(Ordering::Acquire)
+    }
+
+    /// The picture paged from (`from`, the picture on screen) has made its
+    /// first frame and its load has ended: prefetch its neighbours for
+    /// `canvas`. The worker is started if it is not running. `key`: the
+    /// step of the page key that led here since the last other open (None:
+    /// no page key yet); on a weak PC only that step is prefetched, and
+    /// nothing without one.
+    pub fn set_current(&'static self, from: String, canvas: Canvas, key: Option<i64>) {
+        if !self.on() {
+            return;
+        }
+        let weak = weak_pc();
+        let start = {
+            let mut g = self.lock();
+            g.weak = weak;
+            let only = if weak { key.map(i64::signum) } else { None };
+            if weak && only.is_none() {
+                // Nothing at open on a weak PC (decision 6): wait for a page key.
+                g.only = None;
+                g.stats.weak_skipped += 1;
+                return;
+            }
+            if g.current.as_deref() != Some(from.as_str()) || g.only != only {
+                g.gen += 1;
+            }
+            g.only = only;
+            g.current = Some(from);
+            g.canvas = Some(canvas);
+            g.dirty = true;
+            let start = !g.running;
+            g.running = true;
+            start
+        };
+        self.changed.notify_all();
+        if start {
+            let spawned = std::thread::Builder::new().name("dfv-prefetch".into()).spawn(move || self.run());
+            if spawned.is_ok() {
+                super::steps::spawned();
+            }
+            if spawned.is_err() {
+                self.lock().running = false;
+            }
+        }
+    }
+
+    /// The canvas has a new size (or DPI): the views are made again, the
+    /// pixels kept.
+    pub fn set_canvas(&self, canvas: Canvas) {
+        if !self.on() {
+            return;
+        }
+        let mut g = self.lock();
+        if g.canvas == Some(canvas) {
+            return;
+        }
+        g.canvas = Some(canvas);
+        g.dirty = true;
+        drop(g);
+        self.changed.notify_all();
+    }
+
+    /// The entry `step` from `from`, taken out of the cache (a hit), or None.
+    pub fn take(&self, from: &str, step: i64) -> Option<Hit> {
+        if !self.on() {
+            return None;
+        }
+        let mut g = self.lock();
+        let to = g.links.iter().find(|(f, s, _)| f == from && *s == step).map(|(_, _, t)| t.clone())?;
+        let i = g.entries.iter().position(|e| e.path == to)?;
+        // The file as it was read, still (one look at its size and time):
+        // else the entry is stale and goes, and the key opens the file anew.
+        if g.entries[i].stamp.is_none() || stamp(&to) != g.entries[i].stamp {
+            let gone = g.entries.swap_remove(i);
+            g.links.retain(|(f, s, _)| !(f == from && *s == step));
+            g.stats.stale += 1;
+            drop(g);
+            drop(gone);
+            return None;
+        }
+        let entry = g.entries.swap_remove(i);
+        g.stats.hits += 1;
+        // The picture paged to is the one on screen from now on: nothing is
+        // prefetched for the old one any more (the window says when to start).
+        g.current = None;
+        g.gen += 1;
+        // A prefetch still running was for the old picture's neighbours:
+        // told to stop (the opener's next open waits for it).
+        self.stop_inflight(&mut g);
+        Some(Hit { entry })
+    }
+
+    /// After a hit: the picture that was on screen (`old`, paged from
+    /// `old_path`) is kept as the entry `step` from `from` (the picture now
+    /// on screen), if it fits the budget; else it is given back (None:
+    /// kept). Entries that are no neighbour of `from` go.
+    pub fn keep_old(&self, from: &str, step: i64, old: Entry) -> Option<Entry> {
+        if !self.on() {
+            return Some(old);
+        }
+        let (w, h) = (old.store.header().width, old.store.header().height);
+        let weak = weak_pc();
+        let mut g = self.lock();
+        g.weak = weak;
+        // P4-11: never kept above the size cap, nor on a weak PC (only the
+        // next picture is held there); the entries left go too.
+        if weak || too_big(w, h) {
+            if weak {
+                g.stats.weak_skipped += 1;
+            } else {
+                g.stats.size_skipped += 1;
+            }
+            g.links.retain(|(f, _, _)| f == from);
+            let gone = std::mem::take(&mut g.entries);
+            drop(g);
+            drop(gone);
+            return Some(old);
+        }
+        let to = old.path.clone();
+        // Only what is one step from the picture on screen stays; the link
+        // the other way is the worker's to find (it lists the folder).
+        g.links.retain(|(f, _, _)| f == from);
+        g.links.push((from.to_string(), step, to.clone()));
+        g.entries.retain(|e| e.path == to);
+        let limit = available_ram() / RAM_PART;
+        g.stats.limit = limit;
+        let reserved = g.inflight.as_ref().map_or(0, |f| f.bytes);
+        let fits = g.entries.len() + usize::from(g.inflight.is_some()) < MAX_PICTURES
+            && g.held() + reserved + old.bytes <= limit;
+        if !fits {
+            g.stats.over_budget += 1;
+            return Some(old);
+        }
+        g.entries.push(old);
+        let (n, b) = (g.entries.len(), g.held());
+        if n > MAX_PICTURES || b > limit {
+            g.stats.violations += 1;
+        }
+        g.note_peak();
+        None
+    }
+
+    /// Anything else is being opened (Ctrl+O, a drop, a page that is not a
+    /// hit), or memory ran out: everything goes, and a prefetch running is
+    /// told to stop (the opener waits for it before its next open).
+    pub fn drop_all(&self) {
+        if !self.on() {
+            return;
+        }
+        let dropped = {
+            let mut g = self.lock();
+            g.gen += 1;
+            g.current = None;
+            g.links.clear();
+            self.stop_inflight(&mut g);
+            if !g.entries.is_empty() {
+                g.stats.drops += 1;
+            }
+            std::mem::take(&mut g.entries)
+        };
+        // Their memory is given back here, outside the lock.
+        drop(dropped);
+    }
+
+    /// Tell a prefetch running to stop (unless the test keeps it running).
+    /// One whose load has started is handed to the opener, whose next open
+    /// waits for it; one not started yet never loads (its worker sees the
+    /// flag before it would start, under the same lock).
+    fn stop_inflight(&self, g: &mut Shared) {
+        let Some(f) = &g.inflight else { return };
+        if g.keep_running && f.decoding {
+            return;
+        }
+        if f.store.status().cancelled() {
+            return;
+        }
+        f.store.status().cancel();
+        if f.decoding {
+            self.opener.retire(&f.store);
+        }
+        g.stats.cancelled += 1;
+    }
+
+    pub fn report(&self) -> Report {
+        let g = self.lock();
+        Report {
+            on: self.on(),
+            entries: g.entries.iter().map(|e| (e.path.clone(), e.bytes, e.premade.as_ref().map(|p| p.canvas))).collect(),
+            bytes: g.held(),
+            inflight: g.inflight.as_ref().map(|f| (f.path.clone(), f.decoding)),
+            current: g.current.clone(),
+            running: g.running,
+            weak: g.weak,
+            only: g.only,
+            background: g.background,
+            stats: g.stats.clone(),
+        }
+    }
+
+    // -------------------------------------------------------------- test hooks
+
+    pub fn set_keep_running(&self, on: bool) {
+        self.lock().keep_running = on;
+    }
+
+    pub fn set_delay(&self, ms: u64) {
+        self.delay_ms.store(ms.min(60_000), Ordering::Release);
+    }
+
+    /// Forget the counts (the peaks start from what is held now).
+    pub fn reset_stats(&self) {
+        let mut g = self.lock();
+        g.stats = Stats::default();
+        g.note_peak();
+    }
+
+    // -------------------------------------------------------------- the worker
+
+    fn run(&'static self) {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // Background mode (P4-11): lower CPU, I/O and memory priority for this
+        // thread only (allowed for the calling thread's handle alone); if
+        // Windows refuses it, below normal as before. The thread never leaves it.
+        // SAFETY: this thread's own pseudo-handle.
+        let background = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) }.is_ok();
+        if !background {
+            // SAFETY: as above.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+        }
+        self.lock().background = background;
+        loop {
+            let (gen, current, canvas, only) = {
+                let mut g = self.lock();
+                while !g.dirty {
+                    g = self.changed.wait(g).unwrap_or_else(|p| p.into_inner());
+                }
+                g.dirty = false;
+                (g.gen, g.current.clone(), g.canvas, g.only)
+            };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(canvas) = canvas {
+                    self.remake_views(gen, canvas);
+                    if let Some(from) = current {
+                        if self.pass(gen, &from, canvas, only) {
+                            // P4-1: the first pass that ran to its end.
+                            super::steps::stamp(super::steps::Step::PrefetchDone);
+                        }
+                    }
+                }
+            }));
+        }
+    }
+
+    /// Prefetch the next, then the previous picture of `from` (`only`: just
+    /// the one step, the weak-PC rule). True when the pass ran to its end
+    /// (nothing else was asked for meanwhile).
+    fn pass(&self, gen: u64, from: &str, canvas: Canvas, only: Option<i64>) -> bool {
+        let wanted = |step: i64| only.is_none_or(|o| o == step);
+        let next = wanted(1).then(|| folder::neighbour(from, 1, &folder::READ_EXTS)).flatten().filter(|p| p != from);
+        let prev = wanted(-1).then(|| folder::neighbour(from, -1, &folder::READ_EXTS)).flatten().filter(|p| p != from);
+        {
+            let mut g = self.lock();
+            if g.gen != gen {
+                return false;
+            }
+            g.links.clear();
+            for (step, to) in [(1, &next), (-1, &prev)] {
+                if let Some(to) = to {
+                    g.links.push((from.to_string(), step, to.clone()));
+                }
+            }
+            let keep: Vec<&String> = [&next, &prev].into_iter().flatten().collect();
+            let gone: Vec<Entry> = {
+                let (stay, gone): (Vec<Entry>, Vec<Entry>) =
+                    std::mem::take(&mut g.entries).into_iter().partition(|e| keep.contains(&&e.path));
+                g.entries = stay;
+                gone
+            };
+            drop(g);
+            drop(gone);
+        }
+        let mut seen: Vec<String> = Vec::new();
+        for to in [next, prev].into_iter().flatten() {
+            if seen.contains(&to) {
+                continue;
+            }
+            seen.push(to.clone());
+            let have = self.lock().entries.iter().any(|e| e.path == to);
+            if !have {
+                self.prefetch(gen, &to, canvas);
+            }
+            if self.lock().gen != gen {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Make the views of entries whose view is not for `canvas`.
+    fn remake_views(&self, gen: u64, canvas: Canvas) {
+        loop {
+            // One entry at a time, taken out while its view is made.
+            let entry = {
+                let mut g = self.lock();
+                if g.gen != gen {
+                    return;
+                }
+                match g.entries.iter().position(|e| e.premade.as_ref().is_none_or(|p| p.canvas != canvas)) {
+                    Some(i) => g.entries.swap_remove(i),
+                    None => return,
+                }
+            };
+            let mut entry = entry;
+            let old = entry.premade.take().map_or(0, |p| p.px.len() as u64);
+            let made = make_view(&entry.store, &entry.frame, entry.levels.as_deref(), entry.colour.as_deref(), canvas, workers());
+            let mut g = self.lock();
+            match made {
+                Some(p) => {
+                    entry.bytes = entry.bytes - old + p.px.len() as u64;
+                    entry.premade = Some(p);
+                    g.stats.remade += 1;
+                    let limit = available_ram() / RAM_PART;
+                    g.stats.limit = limit;
+                    if g.gen != gen || g.held() + entry.bytes > limit {
+                        // (A larger view that no longer fits: the entry goes.)
+                        g.stats.over_budget += u64::from(g.gen == gen);
+                        drop(g);
+                        drop(entry);
+                        continue;
+                    }
+                    g.entries.push(entry);
+                    g.note_peak();
+                }
+                None => {
+                    // No memory: everything goes.
+                    g.stats.alloc_failures += 1;
+                    drop(g);
+                    self.drop_all();
+                    return;
+                }
+            }
+        }
+    }
+
+    fn prefetch(&self, gen: u64, path: &str, canvas: Canvas) {
+        let file = dfv_engine::paths::long_path(std::path::Path::new(path));
+        // Taken before anything is read: a change while it is read makes it stale.
+        let Some(stamped) = stamp(path) else {
+            self.lock().stats.refused += 1;
+            return;
+        };
+        if !kind_prefetched(dfv_engine::identify(&file).ok().flatten()) {
+            self.lock().stats.kinds_skipped += 1;
+            return;
+        }
+        let quarter = workers();
+        let opened = std::panic::catch_unwind(|| Store::open_held(std::path::Path::new(path), Budget { ram: available_ram(), workers: quarter }));
+        let store = match opened {
+            Ok(Ok(s)) => Arc::new(s),
+            _ => {
+                // needs_fallback, damaged, not a picture: never prefetched.
+                self.lock().stats.refused += 1;
+                return;
+            }
+        };
+        let colour = match Screen::for_header(store.header()) {
+            Ok(c) => c,
+            Err(_) => {
+                self.lock().stats.refused += 1;
+                return;
+            }
+        };
+        let h = store.header();
+        // P4-11: never above the size cap (a key that may never come is not
+        // worth gigabytes and seconds of CPU; such a picture shows a coarse
+        // look at once anyway).
+        if too_big(h.width, h.height) || h.top > 0 {
+            self.lock().stats.size_skipped += 1;
+            return;
+        }
+        // Its levels count only when they are built with it (above 100 MP, P4-6).
+        let held_levels = if super::bands::eager(h.width, h.height) { h.deepest as u32 } else { 0 };
+        let need = picture_bytes(h.width, h.height, held_levels) + view_bytes(canvas);
+        {
+            let mut g = self.lock();
+            if g.gen != gen {
+                return;
+            }
+            let limit = available_ram() / RAM_PART;
+            g.stats.limit = limit;
+            if g.entries.len() + 1 > MAX_PICTURES || g.held() + need > limit {
+                g.stats.over_budget += 1;
+                return;
+            }
+            g.inflight = Some(Inflight { path: path.to_string(), store: store.clone(), decoding: false, bytes: need });
+        }
+        // Test only: `delay_ms`, and the opener's `linger` (every load sleeps
+        // first), before the load starts (a prefetch told to stop meanwhile
+        // never loads).
+        let delay = self.delay_ms.load(Ordering::Acquire).max(self.opener.linger_ms());
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+        let made = self.load(gen, path, store.clone(), colour, canvas, quarter, need, stamped);
+        let mut g = self.lock();
+        g.inflight = None;
+        match made {
+            Ok(Some(entry)) if g.gen == gen => {
+                let limit = g.stats.limit;
+                g.entries.push(entry);
+                g.stats.made += 1;
+                if g.entries.len() > MAX_PICTURES || g.held() > limit {
+                    g.stats.violations += 1;
+                }
+                g.note_peak();
+            }
+            Ok(_) => {}
+            Err(()) => {
+                g.stats.alloc_failures += 1;
+                drop(g);
+                self.drop_all();
+            }
+        }
+    }
+
+    /// Load the store to its end, build its levels and make its view. Ok(None):
+    /// stopped or failed (thrown away); Err: no memory.
+    #[allow(clippy::too_many_arguments)]
+    fn load(
+        &self,
+        gen: u64,
+        path: &str,
+        store: Arc<Store>,
+        colour: Option<Arc<Screen>>,
+        canvas: Canvas,
+        workers: usize,
+        bytes: u64,
+        stamp: Stamp,
+    ) -> Result<Option<Entry>, ()> {
+        let h = store.header();
+        // The store's frame: new, or the file's mapping (PHASE4_DESIGN 6.1).
+        let Ok(frame) = store.frame() else { return Err(()) };
+        let frame = Arc::new(frame);
+        {
+            // From here on the load is run (and so ends, also if told to stop).
+            let mut g = self.lock();
+            if g.gen != gen || store.status().cancelled() {
+                return Ok(None);
+            }
+            if let Some(f) = g.inflight.as_mut() {
+                f.decoding = true;
+            }
+        }
+        let t1 = Instant::now();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.load(&*frame)));
+        let times = Arc::new(OnceLock::new());
+        let _ = times.set((trace::now(), t1.elapsed().as_secs_f64() * 1e3));
+        let st = store.status();
+        if st.cancelled() || st.error().is_some() || !st.done() || st.warning().is_some() || self.lock().gen != gen {
+            // (A damaged file's warning is shown by an open of its own.)
+            return Ok(None);
+        }
+        // Its levels as the window would have them (P4-6): built now only
+        // for a picture above 100 MP; the view below draws level
+        // `level_for` gives from level 0 on the fly.
+        let levels = if h.deepest > 0 {
+            let Some(l) = Levels::for_frame(&frame, (h.deepest - h.top) as u32, st.band_h(), st.bands()) else { return Err(()) };
+            if super::bands::eager(h.width, h.height) && !(l.want() && l.build_all(&frame, st, workers)) {
+                return Ok(None);
+            }
+            Some(Arc::new(l))
+        } else {
+            None
+        };
+        if self.lock().gen != gen {
+            return Ok(None);
+        }
+        let Some(premade) = make_view(&store, &frame, levels.as_deref(), colour.as_deref(), canvas, workers) else { return Err(()) };
+        Ok(Some(Entry { path: path.to_string(), store, frame, levels, colour, times, premade: Some(premade), bytes, stamp: Some(stamp) }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picture_bytes_count_the_frame_and_every_level() {
+        assert_eq!(picture_bytes(5184, 3456, 0), 5184 * 3456 * 3);
+        let want: u64 = (0..=3).map(|k| (5184u64 >> k) * (3456u64 >> k) * 3).sum();
+        assert_eq!(picture_bytes(5184, 3456, 3), want);
+        // Odd sizes halve down (as Levels::new's buffers).
+        assert_eq!(picture_bytes(5, 3, 1), 5 * 3 * 3 + 2 * 1 * 3);
+    }
+
+    #[test]
+    fn kinds_read_through_windows_codecs_are_not_prefetched() {
+        for k in [Kind::Heif, Kind::Avif, Kind::Raw, Kind::RawMaybe, Kind::JpegXr] {
+            assert!(!kind_prefetched(Some(k)), "{k:?}");
+        }
+        assert!(!kind_prefetched(None));
+        for k in [Kind::Jpeg, Kind::Png, Kind::Tiff, Kind::Webp, Kind::Gif, Kind::Fits, Kind::Bmp] {
+            assert!(kind_prefetched(Some(k)), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn the_weak_pc_rule() {
+        assert!(weak_pc_for(Some(2), 8 << 30));
+        assert!(weak_pc_for(Some(3), 8 << 30));
+        assert!(!weak_pc_for(Some(4), 8 << 30));
+        assert!(!weak_pc_for(Some(32), WEAK_FREE));
+        assert!(weak_pc_for(Some(32), WEAK_FREE - 1));
+        // DFV_SIM_RAM_MB=1024: 45 % of 1 GiB free.
+        assert!(weak_pc_for(Some(32), 1024 * (1 << 20) * 45 / 100));
+        // Unknown CPUs count as 4 (as worker_count_for).
+        assert!(!weak_pc_for(None, 8 << 30));
+    }
+
+    #[test]
+    fn the_size_cap() {
+        assert!(!too_big(10_000, 10_000));
+        assert!(too_big(10_001, 10_000));
+        assert!(too_big(31_000, 21_000));
+        assert!(!too_big(5184, 3456));
+    }
+
+    #[test]
+    fn a_quarter_of_the_workers() {
+        assert_eq!(workers(), (worker_count() / 4).max(1));
+        assert!(workers() >= 1);
+    }
+
+    #[test]
+    fn the_view_of_a_canvas_of_nothing_is_empty() {
+        let c = Canvas { w: 900, h: 641, dpi: 144 };
+        let g = c.geom(5184, 3456);
+        assert_eq!((g.cw, g.ch, g.s), (900.0, 641.0, 1.5));
+        assert_eq!(view_bytes(c), 900 * 641 * 4);
+        assert_eq!(view_bytes(Canvas { w: -1, h: 5, dpi: 96 }), 0);
+    }
+}

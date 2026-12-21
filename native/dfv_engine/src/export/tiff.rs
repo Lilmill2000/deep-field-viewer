@@ -1,0 +1,499 @@
+//! TIFF (PHASE2_DESIGN §5.3): the file `formats.save_array` has tifffile
+//! write (`tifffile.imwrite(path, arr, photometric="rgb", compression="lzw",
+//! predictor=True, rowsperstrip=tiff_strip_rows(w), iccprofile=icc,
+//! resolution=(ppi, ppi), resolutionunit="INCH", metadata=None,
+//! bigtiff=h*w*3 > TIFF_CLASSIC_MAX)`, laid out as tifffile 2026.11.26 lays
+//! it out, but without the Software tag (D1), and with the strips encoded
+//! in parallel.
+//!
+//! Layout (checked byte for byte against tifffile with `software=False`,
+//! the `tiff/` fixture of make_export.py):
+//! - classic `II*\0` + the IFD's offset (8); BigTIFF `II+\0`, 8, 0, and the
+//!   IFD's offset (16) as 8 bytes;
+//! - the IFD: its entry count (2 or 8 bytes), the entries (12 or 20 bytes)
+//!   in tag order, the next IFD's offset (0); a value that does not fit in
+//!   the entry (4 or 8 bytes) follows, in tag order, each from an even
+//!   place (a zero byte pads an odd one); an odd IFD block gets a zero byte;
+//! - the image data from the next multiple of 16, the strips in order;
+//! - StripOffsets in the offsets' type (LONG, LONG8); StripByteCounts in it
+//!   too for a single strip, else SHORT, LONG or the offsets' type, from ten
+//!   times the raw strip size (tifffile's `_bytecount_format`);
+//! - the offsets and counts are filled in once every strip is written.
+//!
+//! Each strip is `lzw_encode(delta_encode(rows, axis=-2))` (lzw.rs). The
+//! strips are made on dfv_core's pool, at most `2*threads` at a time, each
+//! reading its rows in place (a crop needs no copy), and written in order.
+//!
+//! The writer writes the `.part` file only. On any failure or cancel the
+//! file is closed and then removed.
+
+use std::fs::File;
+use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::atomic::AtomicI32;
+use std::sync::Mutex;
+
+use dfv_core::api::CoreError;
+
+use crate::error::Error;
+use crate::export::formats::tiff_strip_rows;
+use crate::export::follow::Source;
+use crate::export::geometry::View;
+use crate::export::jpeg::{in_order_when, io_error, is_cancelled, not_followed, Stop};
+use crate::export::lzw;
+use crate::export::target;
+use crate::export::Refusal;
+
+/// The Save error when a classic file would need an offset past 4 GB
+/// (cannot happen while `TIFF_CLASSIC_MAX` holds).
+pub const PASSED_4GB: &str = "TIFF: the file passed 4 GB without BigTIFF";
+
+/// tifffile's data alignment (`TiffWriter.write(align=None)`).
+pub const ALIGN: u64 = 16;
+
+const SHORT: u16 = 3;
+const LONG: u16 = 4;
+const RATIONAL: u16 = 5;
+const UNDEFINED: u16 = 7;
+const LONG8: u16 = 16;
+
+/// `tifffile.rational(f)`: `Fraction(f).limit_denominator(min(2**32-1,
+/// int((2**32-1)/abs(f))))`, CPython's continued fractions on exact integers.
+/// None where Python's answer can't be had here (a value it would refuse,
+/// or one too small for 128-bit sums: below 2**-60).
+pub fn rational(f: f64) -> Option<(u32, u32)> {
+    if f == 0.0 {
+        return Some((0, 1));
+    }
+    if !f.is_finite() || f < 0.0 {
+        return None;
+    }
+    // Fraction(f): mantissa / 2**k in lowest terms.
+    let bits = f.to_bits();
+    let exp = ((bits >> 52) & 0x7FF) as i64;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (mut m, mut e) = if exp == 0 { (frac, -1074) } else { (frac | (1u64 << 52), exp - 1075) };
+    let tz = m.trailing_zeros() as i64;
+    m >>= tz;
+    e += tz;
+    let (n, d): (u128, u128) = if e >= 0 {
+        if e > 60 {
+            return None;
+        }
+        ((m as u128) << e, 1)
+    } else {
+        if -e > 60 {
+            return None;
+        }
+        (m as u128, 1u128 << (-e))
+    };
+    const TOP: u128 = 0xFFFF_FFFF;
+    // int((2**32-1) / f), exact: Fraction division.
+    let max_den = (TOP * d / n).min(TOP);
+    if max_den < 1 {
+        return None; // (Python: "max_denominator should be at least 1")
+    }
+    let (p, q) = if d <= max_den {
+        (n, d)
+    } else {
+        let (mut p0, mut q0, mut p1, mut q1) = (0u128, 1u128, 1u128, 0u128);
+        let (mut nn, mut dd) = (n, d);
+        loop {
+            let a = nn / dd;
+            let q2 = q0 + a * q1;
+            if q2 > max_den {
+                break;
+            }
+            (p0, q0, p1, q1) = (p1, q1, p0 + a * p1, q2);
+            (nn, dd) = (dd, nn - a * dd);
+        }
+        let k = (max_den - q0) / q1;
+        if 2 * dd * (q0 + k * q1) <= d {
+            (p1, q1)
+        } else {
+            (p0 + k * p1, q0 + k * q1)
+        }
+    };
+    if p > TOP || q > TOP {
+        return None;
+    }
+    Some((p as u32, q as u32))
+}
+
+/// Where the parts of a file go.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub bigtiff: bool,
+    pub rows_per_strip: u32,
+    pub strips: usize,
+    /// The type of StripByteCounts (SHORT, LONG or LONG8).
+    pub count_type: u16,
+    /// Where the IFD block is, and how long.
+    pub ifd_at: u64,
+    pub ifd_len: u64,
+    /// Where the first strip goes.
+    pub data_at: u64,
+}
+
+/// One IFD entry: its tag, type, count, and value bytes.
+struct Entry {
+    tag: u16,
+    kind: u16,
+    count: u64,
+    value: Vec<u8>,
+}
+
+fn size_of(kind: u16) -> u64 {
+    match kind {
+        SHORT => 2,
+        LONG => 4,
+        RATIONAL => 8,
+        LONG8 => 8,
+        _ => 1,
+    }
+}
+
+/// The values of each type, little-endian.
+fn pack(kind: u16, values: &[u64]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(values.len() * size_of(kind) as usize);
+    for &x in values {
+        match kind {
+            SHORT => v.extend_from_slice(&(x as u16).to_le_bytes()),
+            LONG => v.extend_from_slice(&(x as u32).to_le_bytes()),
+            _ => v.extend_from_slice(&x.to_le_bytes()),
+        }
+    }
+    v
+}
+
+/// The file's header and IFD, with these strip offsets and counts.
+struct Plan {
+    layout: Layout,
+    entries: Vec<Entry>,
+}
+
+impl Plan {
+    fn new(width: u32, height: u32, rows_per_strip: u32, icc: Option<&[u8]>, ppi: f64, bigtiff: bool) -> Result<Plan, Error> {
+        let rows = rows_per_strip.clamp(1, height.max(1));
+        let strips = height.div_ceil(rows) as usize;
+        let offset_type = if bigtiff { LONG8 } else { LONG };
+        let count_type = if strips == 1 {
+            offset_type
+        } else {
+            // (tifffile: the raw size of the first strip, times 10 when compressed.)
+            let raw = rows as u64 * width as u64 * 3 * 10;
+            if raw < 1 << 16 {
+                SHORT
+            } else if raw < 1 << 32 {
+                LONG
+            } else {
+                offset_type
+            }
+        };
+        let (num, den) =
+            rational(ppi).ok_or_else(|| Error::value(format!("TIFF: can't write a resolution of {ppi} ppi")))?;
+        let res = (num as u64) | (den as u64) << 32;
+        let zeros = vec![0u64; strips];
+        let mut entries = vec![
+            Entry { tag: 256, kind: LONG, count: 1, value: pack(LONG, &[width as u64]) },
+            Entry { tag: 257, kind: LONG, count: 1, value: pack(LONG, &[height as u64]) },
+            Entry { tag: 258, kind: SHORT, count: 3, value: pack(SHORT, &[8, 8, 8]) },
+            Entry { tag: 259, kind: SHORT, count: 1, value: pack(SHORT, &[5]) },
+            Entry { tag: 262, kind: SHORT, count: 1, value: pack(SHORT, &[2]) },
+            Entry { tag: 273, kind: offset_type, count: strips as u64, value: pack(offset_type, &zeros) },
+            Entry { tag: 277, kind: SHORT, count: 1, value: pack(SHORT, &[3]) },
+            Entry { tag: 278, kind: LONG, count: 1, value: pack(LONG, &[rows as u64]) },
+            Entry { tag: 279, kind: count_type, count: strips as u64, value: pack(count_type, &zeros) },
+            Entry { tag: 282, kind: RATIONAL, count: 1, value: pack(RATIONAL, &[res]) },
+            Entry { tag: 283, kind: RATIONAL, count: 1, value: pack(RATIONAL, &[res]) },
+            Entry { tag: 284, kind: SHORT, count: 1, value: pack(SHORT, &[1]) },
+            Entry { tag: 296, kind: SHORT, count: 1, value: pack(SHORT, &[2]) },
+            Entry { tag: 317, kind: SHORT, count: 1, value: pack(SHORT, &[2]) },
+        ];
+        if let Some(icc) = icc.filter(|i| !i.is_empty()) {
+            entries.push(Entry { tag: 34675, kind: UNDEFINED, count: icc.len() as u64, value: icc.to_vec() });
+        }
+        let ifd_at: u64 = if bigtiff { 16 } else { 8 };
+        let mut plan = Plan {
+            layout: Layout { bigtiff, rows_per_strip: rows, strips, count_type, ifd_at, ifd_len: 0, data_at: 0 },
+            entries,
+        };
+        let ifd_len = plan.ifd(&[], &[])?.len() as u64;
+        plan.layout.ifd_len = ifd_len;
+        plan.layout.data_at = (ifd_at + ifd_len).div_ceil(ALIGN) * ALIGN;
+        Ok(plan)
+    }
+
+    /// The file's first bytes, up to the IFD.
+    fn header(&self) -> Vec<u8> {
+        if self.layout.bigtiff {
+            let mut h = b"II+\0\x08\0\0\0".to_vec();
+            h.extend_from_slice(&16u64.to_le_bytes());
+            h
+        } else {
+            let mut h = b"II*\0".to_vec();
+            h.extend_from_slice(&8u32.to_le_bytes());
+            h
+        }
+    }
+
+    /// The IFD block, with the strips' offsets and counts (or zeros).
+    fn ifd(&self, offsets: &[u64], counts: &[u64]) -> Result<Vec<u8>, Error> {
+        let big = self.layout.bigtiff;
+        let (entry_len, inline) = if big { (20usize, 8usize) } else { (12, 4) };
+        let n = self.entries.len();
+        let mut ifd = Vec::new();
+        if big {
+            ifd.extend_from_slice(&(n as u64).to_le_bytes());
+        } else {
+            ifd.extend_from_slice(&(n as u16).to_le_bytes());
+        }
+        let entries_at = ifd.len();
+        ifd.resize(entries_at + n * entry_len + inline, 0); // (the next IFD's offset: 0)
+        for (i, e) in self.entries.iter().enumerate() {
+            let value = match e.tag {
+                273 if !offsets.is_empty() => pack(e.kind, offsets),
+                279 if !counts.is_empty() => {
+                    let max = match e.kind {
+                        SHORT => u16::MAX as u64,
+                        LONG => u32::MAX as u64,
+                        _ => u64::MAX,
+                    };
+                    if counts.iter().any(|&c| c > max) {
+                        return Err(Error::internal("TIFF: a strip is too big for its byte count's type"));
+                    }
+                    pack(e.kind, counts)
+                }
+                _ => e.value.clone(),
+            };
+            let at = entries_at + i * entry_len;
+            ifd[at..at + 2].copy_from_slice(&e.tag.to_le_bytes());
+            ifd[at + 2..at + 4].copy_from_slice(&e.kind.to_le_bytes());
+            let field = if big {
+                ifd[at + 4..at + 12].copy_from_slice(&e.count.to_le_bytes());
+                at + 12
+            } else {
+                ifd[at + 4..at + 8].copy_from_slice(&(e.count as u32).to_le_bytes());
+                at + 8
+            };
+            if value.len() <= inline {
+                ifd[field..field + value.len()].copy_from_slice(&value);
+            } else {
+                if ifd.len() % 2 == 1 {
+                    ifd.push(0);
+                }
+                let pos = self.layout.ifd_at + ifd.len() as u64;
+                if big {
+                    ifd[field..field + 8].copy_from_slice(&pos.to_le_bytes());
+                } else {
+                    ifd[field..field + 4].copy_from_slice(&(pos as u32).to_le_bytes());
+                }
+                ifd.extend_from_slice(&value);
+            }
+        }
+        if ifd.len() % 2 == 1 {
+            ifd.push(0);
+        }
+        Ok(ifd)
+    }
+}
+
+/// The layout `write` would give a picture of this size (for tests).
+pub fn layout(width: u32, height: u32, rows_per_strip: u32, icc: Option<&[u8]>, ppi: f64, bigtiff: bool) -> Result<Layout, Error> {
+    Plan::new(width, height, rows_per_strip, icc, ppi, bigtiff).map(|p| p.layout)
+}
+
+/// How to write: everything `formats.save_array` decides, plus the test-only
+/// limit of a classic file.
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub bigtiff: bool,
+    pub rows_per_strip: u32,
+    /// The last byte a classic file may reach (`u32::MAX`; lower in tests).
+    pub classic_limit: u64,
+}
+
+/// Write `pixels` as an LZW TIFF to `part` (a long path): the file
+/// `formats.save_array` writes, BigTIFF when the raw pixels pass
+/// `bigtiff_from` bytes. Returns the file's size.
+pub fn write(
+    part: &Path,
+    pixels: &View,
+    icc: Option<&[u8]>,
+    ppi: f64,
+    threads: usize,
+    bigtiff_from: u64,
+    cancel: &AtomicI32,
+) -> Result<u64, Refusal> {
+    write_with(part, pixels, icc, ppi, threads, &options(pixels.w, pixels.h, bigtiff_from), cancel)
+}
+
+/// What `formats.save_array` decides for a `w` x `h` picture: BigTIFF past
+/// `bigtiff_from` raw bytes, `tiff_strip_rows(w)` rows a strip.
+pub(super) fn options(w: u32, h: u32, bigtiff_from: u64) -> Options {
+    let raw = w as u64 * h as u64 * 3;
+    Options {
+        bigtiff: raw > bigtiff_from,
+        rows_per_strip: tiff_strip_rows(w.max(1) as u64).min(u32::MAX as u64) as u32,
+        classic_limit: u32::MAX as u64,
+    }
+}
+
+/// `write` with every choice given.
+pub fn write_with(
+    part: &Path,
+    pixels: &View,
+    icc: Option<&[u8]>,
+    ppi: f64,
+    threads: usize,
+    options: &Options,
+    cancel: &AtomicI32,
+) -> Result<u64, Refusal> {
+    write_from(part, pixels, icc, ppi, threads, options, cancel).map_err(|stop| refusal(stop, cancel))
+}
+
+/// What a stop of the TIFF writer comes to.
+pub(super) fn refusal(stop: Stop, cancel: &AtomicI32) -> Refusal {
+    if let Some(e) = not_followed(&stop) {
+        return Refusal::Words(e);
+    }
+    match stop {
+        Stop::Cancelled => Refusal::Cancelled,
+        Stop::Core(e) if e.code == dfv_core::CANCELLED || is_cancelled(cancel) => Refusal::Cancelled,
+        Stop::Core(e) => Refusal::Words(Error::internal(e.message)),
+        Stop::Io(e) => Refusal::Words(io_error(&e)),
+        Stop::Words(e) => Refusal::Words(e),
+        Stop::Again | Stop::LoadEnded => unreachable!("handled above"),
+    }
+}
+
+/// `write_with` from any source of rows (a picture still loading, §6). On
+/// any stop the part is closed and removed before this returns.
+pub(super) fn write_from(
+    part: &Path,
+    pixels: &dyn Source,
+    icc: Option<&[u8]>,
+    ppi: f64,
+    threads: usize,
+    options: &Options,
+    cancel: &AtomicI32,
+) -> Result<u64, Stop> {
+    let (w, h) = (pixels.width(), pixels.height());
+    if w == 0 || h == 0 {
+        return Err(Stop::Words(Error::value(format!("TIFF: can't write a picture of {w} x {h}"))));
+    }
+    if is_cancelled(cancel) {
+        return Err(Stop::Cancelled);
+    }
+    let plan = Plan::new(w, h, options.rows_per_strip, icc, ppi, options.bigtiff).map_err(Stop::Words)?;
+    let file = File::create(part).map_err(Stop::Io)?;
+    let mut sink = BufWriter::with_capacity(1 << 20, file);
+    let result = encode(&mut sink, pixels, &plan, threads.max(1), options, cancel);
+    let finished = match result {
+        Ok((offsets, counts, end)) => match sink.into_inner() {
+            Ok(mut file) => patch(&mut file, &plan, &offsets, &counts).map(|()| end),
+            Err(e) => Err(Stop::Io(e.into_error())),
+        },
+        Err(stop) => {
+            drop(sink);
+            Err(stop)
+        }
+    };
+    // (The handle is closed before the file is removed.)
+    finished.inspect_err(|_| target::remove(part))
+}
+
+/// The IFD with the real offsets and counts, over the zeros.
+fn patch(file: &mut File, plan: &Plan, offsets: &[u64], counts: &[u64]) -> Result<(), Stop> {
+    let ifd = plan.ifd(offsets, counts).map_err(Stop::Words)?;
+    debug_assert_eq!(ifd.len() as u64, plan.layout.ifd_len);
+    file.seek(SeekFrom::Start(plan.layout.ifd_at)).map_err(Stop::Io)?;
+    file.write_all(&ifd).map_err(Stop::Io)?;
+    file.flush().map_err(Stop::Io)
+}
+
+/// Header, a blank IFD, the padding, then the strips in order. Returns the
+/// strips' offsets and counts, and the file's size.
+#[allow(clippy::type_complexity)]
+fn encode(
+    out: &mut impl Write,
+    pixels: &dyn Source,
+    plan: &Plan,
+    threads: usize,
+    options: &Options,
+    cancel: &AtomicI32,
+) -> Result<(Vec<u64>, Vec<u64>, u64), Stop> {
+    let layout = &plan.layout;
+    let mut head = plan.header();
+    head.extend_from_slice(&plan.ifd(&[], &[]).map_err(Stop::Words)?);
+    head.resize(layout.data_at as usize, 0);
+    out.write_all(&head).map_err(Stop::Io)?;
+
+    let (width, height) = (pixels.width() as usize, pixels.height() as usize);
+    let rows = layout.rows_per_strip as usize;
+    let span = |n: usize| -> (u32, u32) {
+        let y0 = (n * rows).min(height);
+        (y0 as u32, (y0 + rows).min(height) as u32)
+    };
+    let row_len = width * 3;
+    // Per thread: an encoder and a row of predicted bytes. Output buffers
+    // come back once written.
+    let tools: Mutex<Vec<(lzw::Encoder, Vec<u8>)>> = Mutex::new(Vec::new());
+    let spare: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+    let mut offsets = Vec::with_capacity(layout.strips);
+    let mut counts = Vec::with_capacity(layout.strips);
+    let mut at = layout.data_at;
+    in_order_when(
+        layout.strips,
+        2 * threads,
+        threads,
+        cancel,
+        &|n| {
+            let (y0, y1) = span(n);
+            pixels.ready(y0, y1)
+        },
+        &|| pixels.wait(),
+        |n| {
+            let (mut enc, mut scratch) = tools
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .pop()
+                .unwrap_or_else(|| (lzw::Encoder::new(), Vec::new()));
+            scratch.resize(row_len, 0);
+            let mut buf = spare.lock().unwrap_or_else(|p| p.into_inner()).pop().unwrap_or_default();
+            buf.clear();
+            let (y0, y1) = span(n);
+            let stride = pixels.stride();
+            let strip = pixels.rows(y0, y1);
+            enc.begin(&mut buf);
+            for y in 0..(y1 - y0) as usize {
+                if (y0 as usize + y) % 64 == 0 && is_cancelled(cancel) {
+                    return Err(CoreError { code: dfv_core::CANCELLED, message: "cancelled".into() });
+                }
+                let start = y * stride;
+                lzw::predict_row(&strip[start..start + row_len], &mut scratch);
+                enc.push(&scratch, &mut buf);
+            }
+            enc.finish(&mut buf);
+            tools.lock().unwrap_or_else(|p| p.into_inner()).push((enc, scratch));
+            Ok(buf)
+        },
+        |_, buf| {
+            let len = buf.len() as u64;
+            if !layout.bigtiff && (at > options.classic_limit || at + len > options.classic_limit + 1) {
+                return Err(Stop::Words(Error::value(PASSED_4GB)));
+            }
+            out.write_all(&buf).map_err(Stop::Io)?;
+            offsets.push(at);
+            counts.push(len);
+            at += len;
+            spare.lock().unwrap_or_else(|p| p.into_inner()).push(buf);
+            Ok(())
+        },
+    )?;
+    if is_cancelled(cancel) {
+        return Err(Stop::Cancelled);
+    }
+    out.flush().map_err(Stop::Io)?;
+    Ok((offsets, counts, at))
+}

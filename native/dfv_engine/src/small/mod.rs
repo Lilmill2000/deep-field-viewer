@@ -1,0 +1,425 @@
+//! The small formats Python decodes whole with its array readers
+//! (SPEED_PLAN 1.6; T17): `_plan_array` (imaging.py:1217-1225) through
+//! `formats.decode` (formats.py:1448-1490) and the first reader
+//! `formats.READERS` names for each kind:
+//!
+//! | kind | Python's first reader | here |
+//! |---|---|---|
+//! | qoi | imagecodecs' `qoi_decode` (the reference qoi.h) | `qoi.rs` |
+//! | bmp | imagecodecs' `bmp_decode` (its bmp.c) | `bmp.rs` |
+//! | tga | imagecodecs' `tga_decode` (its tga.c) | `tga.rs` |
+//! | pnm | Pillow's PpmImagePlugin | `pnm.rs` |
+//! | jpegxl | imagecodecs' `jpegxl_decode` (libjxl) | `jxl.rs`: lossless 8-bit sRGB only |
+//! | heif, raw, raw? | Windows' codecs (`_read_wic`) | `wic.rs` |
+//!
+//! Each port follows the first reader exactly, including where it gives up.
+//! When it gives up, Python goes on to the kind's next reader: for QOI, BMP
+//! and TGA that is Pillow, ported in `pil.rs` (P5-6), and when every reader
+//! has given up the answer is `_unreadable(kind, said)` with each one's
+//! words, as Python's (libvips, tried after, reads none of these kinds in
+//! the app's build: its "not a known file format" is left out of the words).
+//! A picture or file over the memory share is TooBig and pixels with no
+//! memory a MemoryError, whichever reader finds it: Python's answer, which
+//! no other reader changes (PHASE5_DESIGN 6.1 row 6). A file only Pillow
+//! recognises (`Kind::Pillow`: a headerless DIB, a TGA under another name)
+//! is read by `pil.rs` alone. JPEG XL and the kinds Windows' codecs read
+//! keep their own rules (`jxl.rs`, `wic.rs`).
+//!
+//! The pixels are decoded at open, as Python's are, and brought to 8-bit
+//! RGB by a port of `formats.to_rgb8` for 8-bit samples (and `_to8` for the
+//! 16-bit grey of `pnm`): grey spread over three channels, transparency laid
+//! on PAGE (white). (A HEIC whose boxes foresee its picture is decoded at
+//! load instead, straight into the frame: `wic::plan_heif`.)
+//!
+//! `vips.rs` reads GIF and WebP, which Python reads with libvips.
+//!
+//! JPEG XR, ICO and CUR, and the other rare kinds of `formats.READERS`,
+//! are read in `crate::rare` (P5-8).
+
+pub mod bmp;
+pub mod jxl;
+pub mod nsgif;
+pub mod pil;
+pub mod pnm;
+pub mod qoi;
+pub mod tga;
+pub mod vips;
+pub mod webp;
+pub mod wic;
+
+use std::path::Path;
+use std::sync::atomic::AtomicI32;
+use std::sync::Mutex;
+
+use crate::budget::Budget;
+use crate::error::{Error, ErrorKind};
+use crate::mapped::{Mapped, SLURP_FLOOR};
+use crate::messages;
+use crate::sniff::Kind;
+use crate::store::{Fill, Header, Plan, Whole};
+use crate::{BAND, PAGE, RAM_SHARE};
+
+/// Samples as a reader hands them back: (rows, columns, channels) with 1 to 4
+/// channels, a second or fourth being transparency.
+pub enum Samples {
+    U8(Vec<u8>),
+    /// 16-bit whole numbers (Pillow's mode "I" brought to uint16).
+    U16(Vec<u16>),
+}
+
+/// What a reader hands back (`formats.Decoded`).
+pub struct Decoded {
+    pub width: usize,
+    pub height: usize,
+    pub channels: usize,
+    pub samples: Samples,
+    pub warning: Option<String>,
+}
+
+/// Why a reader gave no picture.
+#[derive(Debug)]
+pub enum Refused {
+    /// Not ported: Python's next step decides, which this port does not
+    /// follow (needs_fallback).
+    Later(String),
+    /// The reader's words for the file (`plain(exc)`): Python goes on to
+    /// its next reader, and puts these in `_unreadable`'s list.
+    Said(String),
+    /// Pillow's reader for the kind did not recognise the file: its words
+    /// are "cannot identify image file" and the path (`pil::cannot_identify`).
+    Unidentified,
+    /// Python's own answer, which no other reader changes (TooBig,
+    /// MemoryError: PHASE5_DESIGN 6.1 row 6).
+    Error(Error),
+}
+
+pub type Read = Result<Decoded, Refused>;
+
+pub(crate) fn later(why: impl Into<String>) -> Refused {
+    Refused::Later(why.into())
+}
+
+pub(crate) fn said(why: impl Into<String>) -> Refused {
+    Refused::Said(why.into())
+}
+
+/// `formats.to_rgb8` for what the readers here hand back. Returns the
+/// pixels and the bits per sample of the source.
+pub fn to_rgb8(d: &Decoded) -> (Vec<u8>, u8) {
+    let n = d.width * d.height;
+    let c = d.channels;
+    let mut out = vec![0u8; n * 3];
+    let (bits, to8): (u8, Box<dyn Fn(usize) -> u8 + '_>) = match &d.samples {
+        Samples::U8(v) => (8, Box::new(move |i| v[i])),
+        // _to8 for uint16 using the whole type: a >> 8.
+        Samples::U16(v) => (16, Box::new(move |i| (v[i] >> 8) as u8)),
+    };
+    let alpha = c == 2 || c == 4;
+    let colours = if alpha { c - 1 } else { c };
+    for p in 0..n {
+        let base = p * c;
+        let px = &mut out[p * 3..p * 3 + 3];
+        for k in 0..3 {
+            px[k] = to8(base + if colours == 1 { 0 } else { k });
+        }
+        if alpha {
+            // (ink * a + page * (255 - a) + 127) // 255, in 16 bits
+            let a = to8(base + c - 1) as u32;
+            for k in 0..3 {
+                px[k] = ((px[k] as u32 * a + PAGE[k] as u32 * (255 - a) + 127) / 255) as u8;
+            }
+        }
+    }
+    (out, bits)
+}
+
+/// The file, mapped: a mapping that fails and a file too big to read
+/// instead are `_slurp`'s TooBig and MemoryError (formats.py:476-485), a
+/// file that can't be opened or read the OS error's own kind: Python's
+/// answer (PHASE5_DESIGN 6.1 row 5).
+fn map_file(file: &Path, budget: Budget, kind: &str) -> Result<Mapped, Refused> {
+    Mapped::open(file, budget.ram, kind).map_err(|e| match e.kind {
+        ErrorKind::Memory => Refused::Error(e),
+        _ => Refused::Error(e.final_()),
+    })
+}
+
+/// `_slurp`: the file mapped, and its size checked (`slurp_room`).
+pub(crate) fn slurp(file: &Path, budget: Budget, kind: &str, _final_room: bool) -> Result<Mapped, Refused> {
+    let data = map_file(file, budget, kind)?;
+    slurp_room(&data, budget, kind)?;
+    Ok(data)
+}
+
+/// `_slurp`'s refusal of a file bigger than the memory that can be spared
+/// (formats.py:476-485): TooBig, Python's answer (PHASE5_DESIGN 6.1 row 6).
+/// Only imagecodecs' readers (and Windows') slurp; Pillow reads the file.
+fn slurp_room(data: &Mapped, budget: Budget, kind: &str) -> Result<(), Refused> {
+    let limit = (budget.ram as f64 * RAM_SHARE).max(SLURP_FLOOR as f64);
+    if data.len() as f64 > limit {
+        return Err(Refused::Error(Error::too_big(messages::slurp_too_big(kind, data.len() as u64)).final_()));
+    }
+    Ok(())
+}
+
+/// `_check_room(width, height, native, budget, kind)` (formats.py:233-238):
+/// TooBig, Python's answer.
+pub(crate) fn check_room(width: usize, height: usize, native: usize, budget: Budget, kind: &str) -> Result<(), Refused> {
+    let per_pixel = if native == 3 { 3 } else { native + 3 };
+    check_need(width, height, per_pixel, 0, budget, kind)
+}
+
+/// `_check_need(width, height, per_pixel, budget, kind, per_row)`.
+pub(crate) fn check_need(width: usize, height: usize, per_pixel: usize, per_row: usize, budget: Budget, kind: &str) -> Result<(), Refused> {
+    let need = width as u128 * height as u128 * per_pixel as u128 + height as u128 * per_row as u128;
+    let room = budget.ram as f64 * RAM_SHARE;
+    if need as f64 > room {
+        return Err(Refused::Error(Error::too_big(messages::check_need(kind, width as u64, height as u64, need as f64, room)).final_()));
+    }
+    Ok(())
+}
+
+/// The kinds read here.
+pub fn reads(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Qoi
+            | Kind::Bmp
+            | Kind::Tga
+            | Kind::Pnm
+            | Kind::Pillow
+            | Kind::JpegXl
+            | Kind::Heif
+            | Kind::Raw
+            | Kind::RawMaybe
+    )
+}
+
+/// `_plan_array` for the kinds read here: the whole picture decoded at
+/// open (HEIC: `wic::plan_heif`). `Ok(None)` for a kind not read here.
+/// `formats.decode`'s readers for the kind in their order, each one's words
+/// kept for `_unreadable` when all fail; TooBig and MemoryError end it.
+pub(crate) fn plan_array(path: &Path, kind: Kind, budget: Budget) -> Result<Option<(Header, Plan)>, Error> {
+    if !reads(kind) {
+        return Ok(None);
+    }
+    let mut header = Header::new(path, kind);
+    if kind == Kind::Heif {
+        return wic::plan_heif(header, budget).map(Some);
+    }
+    let ext = crate::sniff::extension(&header.file);
+    // The name the reader gives the file in its refusals: `_read_wic`'s for
+    // the kinds Windows' codecs read.
+    let name = match kind {
+        Kind::Raw | Kind::RawMaybe => wic::kind_from_ext(&ext).unwrap_or("picture"),
+        _ => kind.display_name().unwrap_or("picture"),
+    };
+    let file = header.file.clone();
+    let mut said: Vec<String> = Vec::new();
+    let got = (|| -> Result<Got, Refused> {
+        let data = map_file(&file, budget, name)?;
+        // A reader's go: the pixels, or its words kept and the next one's go.
+        let mut words = |label: &str, r: Result<Got, Refused>| -> Result<Option<Got>, Refused> {
+            match r {
+                // formats.decode's ValueError, the next reader's turn
+                Ok(Got::Decoded(d, _)) if d.width == 0 || d.height == 0 => {
+                    said.push(format!("{label}: the picture has no pixels"));
+                    Ok(None)
+                }
+                Ok(got) => Ok(Some(got)),
+                Err(Refused::Said(why)) => {
+                    said.push(format!("{label}: {why}"));
+                    Ok(None)
+                }
+                Err(Refused::Unidentified) => {
+                    said.push(format!("{label}: {}", pil::cannot_identify(&file)));
+                    Ok(None)
+                }
+                Err(other) => Err(other),
+            }
+        };
+        let codec = match kind {
+            Kind::Qoi => {
+                slurp_room(&data, budget, name)?;
+                qoi::read(&data, budget).map(|d| Got::Decoded(d, "QOI via imagecodecs".into()))
+            }
+            Kind::Bmp => {
+                slurp_room(&data, budget, name)?;
+                match bmp::checked(&data, budget) {
+                    Ok(info) if bmp::bands_read(&info) => return Ok(Got::BmpBands(BmpBands { data, info })),
+                    Ok(info) => bmp::decoded(&data, &info, budget).map(|d| Got::Decoded(d, "BMP via imagecodecs".into())),
+                    Err(e) => Err(e),
+                }
+            }
+            Kind::Tga => (|| {
+                // Its look at the header comes before the file is slurped.
+                tga::size_check(&data)?;
+                slurp_room(&data, budget, name)?;
+                Ok(Got::Decoded(tga::read(&data, budget)?, "TGA via imagecodecs".into()))
+            })(),
+            Kind::JpegXl => {
+                slurp_room(&data, budget, name)?;
+                return Ok(Got::Decoded(jxl::read(&data, budget)?, "JPEG XL via imagecodecs".into()));
+            }
+            Kind::Raw | Kind::RawMaybe => {
+                slurp_room(&data, budget, name)?;
+                let (d, how) = wic::read_wic(&data, &ext, budget)?;
+                return Ok(Got::Decoded(d, how));
+            }
+            Kind::Pnm => Err(Refused::Said(String::new())), // Pillow only
+            Kind::Pillow => Err(Refused::Said(String::new())),
+            _ => unreachable!("reads() lists the kinds"),
+        };
+        if !matches!(kind, Kind::Pnm | Kind::Pillow) {
+            if let Some(got) = words("imagecodecs", codec)? {
+                return Ok(got);
+            }
+        }
+        let pillow = match kind {
+            Kind::Pnm => pnm::read(&data, budget).map(|d| Got::Decoded(d, "PPM via Pillow".into())),
+            _ => pil::read(&file, &data, budget).map(|(d, format)| Got::Decoded(d, format!("{format} via Pillow"))),
+        };
+        if let Some(got) = words("Pillow", pillow)? {
+            return Ok(got);
+        }
+        Err(Refused::Said(String::new()))
+    })();
+    let (decoded, how) = match got {
+        Ok(Got::Decoded(d, how)) => (d, how),
+        Ok(Got::BmpBands(bands)) => {
+            // `bmp::info` refuses a picture with no pixels.
+            header.width = bands.info.width as u32;
+            header.height = bands.info.height as u32;
+            header.bits = 8;
+            header.grey = false;
+            header.icc = None;
+            header.ppi = None;
+            header.band_h = BAND;
+            header.how = "BMP via imagecodecs".to_string();
+            // The rules `with_plan` puts the whole decode through (its
+            // `Plan::Whole`, scratch 0), so that a picture there is no room
+            // for gets the same answer as before.
+            crate::store::whole_fits(&header, 0, budget)?;
+            return Ok(Some((header, Plan::Bands { fill: Box::new(bands), scratch: 0 })));
+        }
+        Err(Refused::Said(_)) | Err(Refused::Unidentified) => {
+            // Every reader gave up: Python's `_unreadable(kind, said)`.
+            return Err(Error::unreadable(unreadable(kind, name), said).final_());
+        }
+        Err(Refused::Later(why)) => {
+            return Err(Error::unreadable(unreadable(kind, name), [why]).fallback());
+        }
+        Err(Refused::Error(e)) => return Err(e),
+    };
+    if decoded.width == 0 || decoded.height == 0 {
+        // formats.decode's "the picture has no pixels", and no reader after
+        // it: only the readers that are not followed by another get here
+        // (JPEG XL's imagecodecs, Windows' codecs); `_unreadable`, final
+        // (PHASE5_DESIGN 6.1 row 17).
+        let label = if kind == Kind::JpegXl { "imagecodecs" } else { "Windows codecs" };
+        said.push(format!("{label}: the picture has no pixels"));
+        return Err(Error::unreadable(unreadable(kind, name), said).final_());
+    }
+    header.icc = None;
+    header.ppi = None;
+    header.how = how;
+    Ok(Some(whole_from_decoded(header, decoded)))
+}
+
+/// The plan for a picture decoded at open: `to_rgb8`, then handed over at
+/// load (Python's `{"kind": "array"}`). The header's size, bits, grey and
+/// bands come from the pixels; its profile, ppi and `how` stay as given.
+pub(crate) fn whole_from_decoded(mut header: Header, decoded: Decoded) -> (Header, Plan) {
+    let (rgb, bits) = to_rgb8(&decoded);
+    header.width = decoded.width as u32;
+    header.height = decoded.height as u32;
+    header.bits = bits;
+    header.grey = decoded.channels <= 2;
+    header.band_h = BAND;
+    let whole = Pixels { pixels: Mutex::new(Some(rgb)), warning: decoded.warning };
+    (header, Plan::Whole { decode: Box::new(whole), scratch: 0 })
+}
+
+/// `_unreadable(kind)`'s reason (formats.py:1405-1445) as far as it is
+/// ported: the camera-RAW text needs its Store package check (P5-9), so
+/// RAW keeps the plain text (it is needs_fallback anyway). HEIC's is
+/// `wic::heic_unreadable`.
+fn unreadable(kind: Kind, name: &str) -> String {
+    match kind {
+        Kind::RawMaybe => messages::NOT_A_PICTURE.to_string(),
+        Kind::Raw | Kind::Pillow => messages::unreadable_kind(kind.display_name()),
+        _ => messages::unreadable_kind(Some(name)),
+    }
+}
+
+/// What `plan_array`'s reader gives: the pixels decoded at open, or a BMP
+/// read as bands at load.
+enum Got {
+    Decoded(Decoded, String),
+    BmpBands(BmpBands),
+}
+
+/// An uncompressed 24 or 32-bit BMP read band by band from its mapping
+/// (PHASE4_DESIGN 6.3; `bmp::bands_read`).
+struct BmpBands {
+    data: Mapped,
+    info: bmp::Info,
+}
+
+impl Fill for BmpBands {
+    fn fill(&self, rows: &mut [u8], stride: usize, y0: u32, y1: u32) -> Result<(), Error> {
+        let (y0, y1) = (y0 as usize, y1 as usize);
+        bmp::fill_rows(&self.data, &self.info, rows, stride, y0, y1);
+        // The file's rows are read once: out of the working set with them
+        // (they stay in the file cache).
+        let (start, len) = bmp::stored_span(&self.info, y0, y1);
+        self.data.release(start, len);
+        Ok(())
+    }
+
+    fn workers(&self, cap: usize) -> usize {
+        crate::work::workers_for_in(self.info.width * self.info.height * 3, crate::work::COPY_BYTES, cap)
+    }
+}
+
+/// A picture decoded at open: handed over at load (Python's `{"kind": "array"}`).
+pub(crate) struct Pixels {
+    pub(crate) pixels: Mutex<Option<Vec<u8>>>,
+    pub(crate) warning: Option<String>,
+}
+
+impl Whole for Pixels {
+    fn decode(&self, out: &mut [u8], _cancel: &AtomicI32, _workers: usize) -> Result<Option<String>, Error> {
+        let pixels = self.pixels.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let Some(pixels) = pixels else { return Err(Error::internal("the pixels were handed over already")) };
+        if out.len() != pixels.len() {
+            return Err(Error::internal("the pixels and the frame differ in size"));
+        }
+        out.copy_from_slice(&pixels);
+        Ok(self.warning.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transparency_on_white_as_numpy_does() {
+        let d = Decoded {
+            width: 3,
+            height: 1,
+            channels: 4,
+            samples: Samples::U8(vec![10, 20, 30, 255, 10, 20, 30, 0, 200, 100, 0, 128]),
+            warning: None,
+        };
+        let (rgb, bits) = to_rgb8(&d);
+        assert_eq!(bits, 8);
+        // (200*128 + 255*127 + 127)//255 = 227, (100*128 + 32385 + 127)//255 = 177, (0 + 32385 + 127)//255 = 127
+        assert_eq!(rgb, vec![10, 20, 30, 255, 255, 255, 227, 177, 127]);
+        let g = Decoded { width: 2, height: 1, channels: 2, samples: Samples::U8(vec![50, 255, 50, 0]), warning: None };
+        assert_eq!(to_rgb8(&g).0, vec![50, 50, 50, 255, 255, 255]);
+        let w = Decoded { width: 1, height: 1, channels: 1, samples: Samples::U16(vec![0x1234]), warning: None };
+        assert_eq!(to_rgb8(&w), (vec![0x12, 0x12, 0x12], 16));
+    }
+}

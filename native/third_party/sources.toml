@@ -1,0 +1,146 @@
+# Source archives of the C and C++ libraries (docs/PHASE5_DESIGN.md 3.3, 9).
+# Approved by the user on 2026-12-21. The archives are not committed: each is
+# kept as native/third_party/src/<dir>/<file> and refused if its SHA-256
+# differs. "checked" says what the hash was checked against at download.
+# use = "link" (built and linked), "tool" (build only), "read" (reference
+# only: never built, linked or shipped).
+
+[[source]]
+name = "dav1d"
+version = "1.5.5"
+use = "link"
+dir = "dav1d-1.5.5"
+file = "dav1d-1.5.5.tar.xz"
+url = "https://downloads.videolan.org/pub/videolan/dav1d/1.5.5/dav1d-1.5.5.tar.xz"
+sha256 = "ca96b1d0ba3f01f55de7231d775892b64994ba061aaeeaaa4f662a390b3abf9e"
+checked = "VideoLAN's dav1d-1.5.5.tar.xz.sha256"
+
+[[source]]
+name = "meson"
+version = "1.13.0"
+use = "tool"
+dir = "meson-1.13.0"
+file = "meson-1.13.0.tar.gz"
+url = "https://github.com/mesonbuild/meson/releases/download/1.13.0/meson-1.13.0.tar.gz"
+sha256 = "9c689a80a73bd51d98868f463f3554a64e4def838a609c2bfd223f048b0c2d02"
+checked = "GitHub's release digest"
+
+[[source]]
+name = "libjxl"
+version = "0.13.0"
+use = "link"
+dir = "libjxl-0.13.0"
+file = "libjxl-0.13.0.tar.gz"
+url = "https://github.com/libjxl/libjxl/archive/refs/tags/v0.13.0.tar.gz"
+sha256 = "24d18c9af2d1f5a17730b3f8d3f70a5c16e5ac303f5d9d5fe9dc00cf7ca82af2"
+checked = "every file's git blob hash, tag v0.13.0 (5a7da83447212fe4900fc29ce97430b881caa67e)"
+
+[[source]]
+name = "highway"
+version = "457c891775a7397bdb0376bb1031e6e027af1c48"
+use = "link"
+dir = "highway-457c8917"
+file = "highway-457c891775a7397bdb0376bb1031e6e027af1c48.tar.gz"
+url = "https://github.com/google/highway/archive/457c891775a7397bdb0376bb1031e6e027af1c48.tar.gz"
+sha256 = "5124b0501c98d9930dbb065bfa1a5bbbd59ce0f12facb7e1e33aaef01a5f1f1a"
+checked = "every file's git blob hash, the commit libjxl v0.13.0 pins"
+
+[[source]]
+name = "brotli"
+version = "db24a98aed38a16de78cc05ca15cdd8dc2a0d92d"
+use = "link"
+dir = "brotli-db24a98a"
+file = "brotli-db24a98aed38a16de78cc05ca15cdd8dc2a0d92d.tar.gz"
+url = "https://github.com/google/brotli/archive/db24a98aed38a16de78cc05ca15cdd8dc2a0d92d.tar.gz"
+sha256 = "113b9685dfc14dd2f3360d077283266eec2fbdfb0fe3e5600f11be151da0d68e"
+checked = "every file's git blob hash, the commit libjxl v0.13.0 pins (the archive leaves out 235 files brotli marks export-ignore)"
+
+[[source]]
+name = "skcms"
+version = "96d9171c94b937a1b5f0293de7309ac16311b722"
+use = "link"
+dir = "skcms-96d9171c"
+file = "skcms-96d9171c94b937a1b5f0293de7309ac16311b722.tar.gz"
+url = "https://github.com/google/skcms/archive/96d9171c94b937a1b5f0293de7309ac16311b722.tar.gz"
+sha256 = "9bb4b5bba0b7c04f6c2bce9ff713d61e23c9a20c4945161ae16290498ad74627"
+checked = "every file's git blob hash, fetched from skia.googlesource.com, the commit libjxl v0.13.0 pins (Google's own GitHub copy, because googlesource packs a new archive with a new hash each time)"
+
+[[source]]
+name = "libwebp"
+version = "1.6.0"
+use = "link"
+dir = "libwebp-1.6.0"
+file = "libwebp-1.6.0.tar.gz"
+url = "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.6.0.tar.gz"
+sha256 = "e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564"
+checked = "git blob hashes, tag v1.6.0 (4fa21912338357f89e4fd51cf2368325b59e9bd9): every file the same but gradlew.bat (not used); 29 autotools files added by the release"
+
+[[source]]
+name = "libaom"
+version = "3.15.3"
+use = "link"
+dir = "libaom-3.15.3"
+file = "libaom-3.15.3.tar.gz"
+url = "https://storage.googleapis.com/aom-releases/libaom-3.15.3.tar.gz"
+sha256 = "12c01dc731ed7b5a999e28120b45bf58a002ba3435a4ba2cfbc1e084a27c9c04"
+checked = "every file's git blob hash, tag v3.15.3 (b141d9c45db236335351c8a4b2a14b3ade27c937)"
+
+[[source]]
+name = "openjpeg"
+version = "2.5.4"
+use = "link"
+dir = "openjpeg-2.5.4"
+file = "openjpeg-2.5.4.tar.gz"
+url = "https://github.com/uclouvain/openjpeg/archive/refs/tags/v2.5.4.tar.gz"
+sha256 = "a695fbe19c0165f295a8531b1e4e855cd94d0875d2f88ec4b61080677e27188a"
+checked = "every file's git blob hash, tag v2.5.4 (6c4a29b00211eb0430fa0e5e890f1ce5c80f409f)"
+
+[[source]]
+name = "xz"
+version = "5.8.5"
+use = "link"
+dir = "xz-5.8.5"
+file = "xz-5.8.5.tar.gz"
+url = "https://github.com/tukaani-project/xz/releases/download/v5.8.5/xz-5.8.5.tar.gz"
+sha256 = "7393bd41ebac79c9817547f27b599a55db5574978f5902453f5a9e6665fec789"
+checked = "GitHub's release digest"
+
+[[source]]
+name = "libheif"
+version = "1.23.7"
+use = "read"
+dir = "ref-libheif-1.23.7"
+file = "libheif-1.23.7.tar.gz"
+url = "https://github.com/strukturag/libheif/releases/download/v1.23.7/libheif-1.23.7.tar.gz"
+sha256 = "f7483e818503ea6224c8863e4a56ac02c7089021a98472c811c12aa19faf2475"
+checked = "GitHub's release digest; the version in libvips-packaging v8.18.8's versions.properties"
+
+[[source]]
+name = "lcms2"
+version = "2.19"
+use = "read"
+dir = "ref-lcms2-2.19"
+file = "lcms2-2.19.tar.gz"
+url = "https://github.com/mm2/Little-CMS/releases/download/lcms2.19/lcms2-2.19.tar.gz"
+sha256 = "49e7e134e4299733dd0eda434fa468997a28ab3d33fa397c642b03644f552216"
+checked = "GitHub's release digest; the version in Pillow (features.version)"
+
+[[source]]
+name = "lcms2"
+version = "2.20"
+use = "read"
+dir = "ref-lcms2-2.20"
+file = "lcms2-2.20.tar.gz"
+url = "https://github.com/mm2/Little-CMS/releases/download/lcms2.20/lcms2-2.20.tar.gz"
+sha256 = "18ff5504fa9cc8a2b1f3591180d90ead16c8a2ea78e530523b46eab70e1ca6b9"
+checked = "GitHub's release digest; the version in libvips-packaging v8.18.8 (libvips' icc_import)"
+
+[[source]]
+name = "libvips"
+version = "8.18.8"
+use = "read"
+dir = "ref-libvips-8.18.8"
+file = "vips-8.18.8.tar.xz"
+url = "https://github.com/libvips/libvips/releases/download/v8.18.8/vips-8.18.8.tar.xz"
+sha256 = "7871fc98498d90879d866b7de46cb52209dc859de7662dd6f596e7b0ff95014b"
+checked = "GitHub's release digest"

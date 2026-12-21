@@ -18,6 +18,7 @@
 //! is passed without copying it.
 
 mod affine;
+pub mod api;
 mod cpu;
 mod half;
 mod jpeg;

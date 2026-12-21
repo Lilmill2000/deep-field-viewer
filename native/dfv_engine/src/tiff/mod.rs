@@ -1,0 +1,1637 @@
+//! TIFF (design §5.3; T14 and T15): the first page of a classic or BigTIFF
+//! file. Python's `_plan_tiff` / `_tiff_facts` / `_tiff_plan`
+//! (imaging.py:883-1039), `_RawRows` (:588-637), `_tiff_filler`
+//! (:1427-1459) and `_plan_whole_tiff` (:1041-1115), with tifffile's reading
+//! of the IFD (`ifd.rs`), its `TiffPage.decode` and imagecodecs' codecs
+//! (`lzw.rs`, `strips.rs`, `samples.rs`), and `formats.tiff_stretch`
+//! (`tone.rs`).
+//!
+//! - Grey or RGB in strips or tiles, samples of any type tifffile reads
+//!   (1 to 64 bits, signed, floats), uncompressed, LZW, deflate, PackBits or
+//!   ZSTD, predictor 1, 2 or 3: the band-by-band plan, as `_tiff_plan`.
+//! - JPEG pieces (compression 7, and 6) on 8-bit grey or RGB pages, as
+//!   `_tiff_plan` decodes them (`jpeg.rs`).
+//! - What `_tiff_plan` leaves (palette, CMYK, YCbCr, MinIsWhite, planes
+//!   stored apart, a picture stored turned, one giant strip): read whole
+//!   (`whole.rs`) when libvips can't take it (`_vips_ok` false), as Python's
+//!   planner order has it (`_plan_vips` comes first).
+//!
+//! Anything else (what libvips reads in Python, LZMA inside, ...)
+//! gives an error with `needs_fallback`, after the facts and the incomplete
+//! check have been read as Python reads them (design §5.3, "Order matters").
+
+pub mod ifd;
+pub mod jpeg;
+pub mod lzw;
+pub mod samples;
+pub mod strips;
+pub mod tone;
+pub(crate) mod view;
+mod vips;
+/// The `how` of a TIFF Python reads with libvips (`tiff/vips.rs`).
+pub use vips::HOW as VIPS_HOW;
+mod whole;
+
+use std::fs::File;
+use std::os::windows::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use crate::budget::Budget;
+use crate::error::Error;
+use crate::first_look::{open_failed, read_failed};
+use crate::mapped::Mapped;
+use crate::messages;
+use crate::sniff::Kind;
+use crate::store::{Fill, Header, Plan};
+use crate::{sane_ppi, BAND};
+
+use ifd::{FileSource, Ifd, IfdError, Numbers, Source};
+use samples::{Convert, Dtype, Num};
+use strips::Codec;
+
+/// `how` for a picture read from one run of plain bytes (imaging.py:983).
+pub const HOW_RAW: &str = "uncompressed TIFF";
+
+// -- The first page, as tifffile's TiffPage has it ---------------------------------------
+
+/// A tag value tifffile's attribute would hold.
+#[derive(Clone, Debug, PartialEq)]
+enum Attr {
+    Absent,
+    One(u64),
+    /// Several values, a negative or fractional one, or one of another type:
+    /// Python's `int(...)` on it fails or gives what no reader here takes.
+    Odd,
+}
+
+/// What the planner needs of the first page (tifffile's attributes).
+#[derive(Clone, Debug)]
+pub struct Page {
+    pub width: u64,
+    pub height: u64,
+    /// BitsPerSample: None when the samples differ in depth (a tuple in tifffile).
+    pub bits: Option<u64>,
+    pub spp: u64,
+    /// SampleFormat: None when the samples differ.
+    pub sampleformat: Option<u64>,
+    pub compression: u64,
+    pub predictor: u64,
+    pub planar: u64,
+    pub fillorder: u64,
+    pub photometric: u64,
+    pub imagedepth: u64,
+    pub tilewidth: u64,
+    pub tilelength: u64,
+    pub rowsperstrip: u64,
+    pub offsets: Vec<u64>,
+    pub counts: Vec<u64>,
+    pub extrasamples: Vec<u64>,
+    pub orientation: Option<u64>,
+    pub icc: Option<Vec<u8>>,
+    pub ppi: Option<f64>,
+    /// YCbCrSubSampling (530), when present.
+    pub subsampling: Option<Vec<u64>>,
+    /// The file's byte order is little-endian.
+    pub little: bool,
+    /// Something tifffile would hold that no reader here can take (see `Attr::Odd`).
+    pub odd: Option<String>,
+}
+
+impl Page {
+    pub fn tiled(&self) -> bool {
+        self.tilewidth > 0
+    }
+
+    /// tifffile's `is_subsampled`: the YCbCrSubSampling tag says other than
+    /// (1, 1), or there is none and the picture is YCbCr.
+    pub fn subsampled(&self) -> bool {
+        match &self.subsampling {
+            Some(v) => v.as_slice() != [1, 1],
+            None => self.photometric == 6,
+        }
+    }
+}
+
+/// Why the first page can't be planned.
+enum PageError {
+    /// The file can't be read as a TIFF at all: no reader would do better.
+    Structure(String),
+    /// A variant left for a later reader.
+    Later(String),
+    /// A tag's data lies past the end of the file (design §5.3).
+    Past(u128),
+    Io(std::io::Error),
+}
+
+impl From<std::io::Error> for PageError {
+    fn from(e: std::io::Error) -> PageError {
+        PageError::Io(e)
+    }
+}
+
+impl From<IfdError> for PageError {
+    fn from(e: IfdError) -> PageError {
+        match e {
+            IfdError::Structure(s) => PageError::Structure(s),
+            IfdError::Variety(s) => PageError::Later(s),
+            IfdError::Io(e) => PageError::Io(e),
+        }
+    }
+}
+
+/// The values of a tag, or why they can't be used.
+fn numbers(ifd: &Ifd, src: &dyn Source, tag: u16) -> Result<Numbers, PageError> {
+    match ifd.numbers(src, tag)? {
+        Numbers::Past { end } => Err(PageError::Past(end)),
+        n => Ok(n),
+    }
+}
+
+/// A one-value attribute (tifffile's TAG_ATTRIBUTES, `valueof`).
+fn attr(ifd: &Ifd, src: &dyn Source, tag: u16) -> Result<Attr, PageError> {
+    Ok(match numbers(ifd, src, tag)? {
+        Numbers::Absent => Attr::Absent,
+        Numbers::Whole(v) if v.len() == 1 => Attr::One(v[0]),
+        _ => Attr::Odd,
+    })
+}
+
+/// A list attribute (offsets, counts, extra samples): whole numbers only.
+fn list(ifd: &Ifd, src: &dyn Source, tag: u16) -> Result<Option<Result<Vec<u64>, ()>>, PageError> {
+    Ok(match numbers(ifd, src, tag)? {
+        Numbers::Absent => None,
+        Numbers::Whole(v) => Some(Ok(v)),
+        _ => Some(Err(())),
+    })
+}
+
+/// BitsPerSample and SampleFormat: one value, or the first `spp` values when
+/// they are all the same (TiffPage.__init__); None when they differ.
+fn per_sample(ifd: &Ifd, src: &dyn Source, tag: u16, spp: u64, default: u64) -> Result<Result<Option<u64>, ()>, PageError> {
+    Ok(match numbers(ifd, src, tag)? {
+        Numbers::Absent => Ok(Some(default)),
+        Numbers::Whole(v) if v.len() == 1 => Ok(Some(v[0])),
+        Numbers::Whole(v) if !v.is_empty() => {
+            let v = &v[..v.len().min(spp.max(1) as usize)];
+            Ok(if v.iter().all(|&x| x == v[0]) { Some(v[0]) } else { None })
+        }
+        _ => Err(()),
+    })
+}
+
+/// Read the first page (TiffFile, then TiffPage.__init__ for the tags used).
+fn read_page(src: &dyn Source) -> Result<(Ifd, Page), PageError> {
+    let lay = ifd::layout(src)?;
+    let ifd = ifd::first_ifd(src, lay)?;
+    let mut odd: Option<String> = None;
+    let mut note = |what: &str| {
+        if odd.is_none() {
+            odd = Some(what.to_string());
+        }
+    };
+    let mut one = |tag: u16, default: u64, what: &str| -> Result<u64, PageError> {
+        Ok(match attr(&ifd, src, tag)? {
+            Attr::Absent => default,
+            Attr::One(v) => v,
+            Attr::Odd => {
+                note(&format!("its {what} tag ({tag}) holds a value no reader here takes"));
+                default
+            }
+        })
+    };
+    let width = one(256, 0, "ImageWidth")?;
+    let height = one(257, 0, "ImageLength")?;
+    let mut spp = one(277, 1, "SamplesPerPixel")?;
+    let compression = one(259, 1, "Compression")?;
+    let mut predictor = one(317, 1, "Predictor")?;
+    let planar = one(284, 1, "PlanarConfiguration")?;
+    let fillorder = one(266, 1, "FillOrder")?;
+    let mut photometric = one(262, 0, "PhotometricInterpretation")?;
+    let imagedepth = one(32997, 1, "ImageDepth")?;
+    let tilewidth = one(322, 0, "TileWidth")?;
+    let tilelength = one(323, 0, "TileLength")?;
+    let rps_tag = numbers(&ifd, src, 278)?;
+    let orientation = match attr(&ifd, src, 274)? {
+        Attr::Absent => None,
+        Attr::One(v) => Some(v),
+        Attr::Odd => {
+            note("its Orientation tag (274) holds a value no reader here takes");
+            None
+        }
+    };
+    let mut bits = match per_sample(&ifd, src, 258, spp, 1)? {
+        Ok(b) => b,
+        Err(()) => {
+            note("its BitsPerSample tag (258) holds a value no reader here takes");
+            Some(1)
+        }
+    };
+    let sampleformat = match per_sample(&ifd, src, 339, spp, 1)? {
+        Ok(f) => f,
+        Err(()) => {
+            note("its SampleFormat tag (339) holds a value no reader here takes");
+            Some(1)
+        }
+    };
+    if compression == 1 && predictor != 1 {
+        predictor = 1; // tifffile: libtiff ignores a predictor for uncompressed data
+    }
+    // TileOffsets, else StripOffsets, else JPEGInterchangeFormat; the same for the counts.
+    let mut pick = |tags: [u16; 3], what: &str| -> Result<Vec<u64>, PageError> {
+        for tag in tags {
+            match list(&ifd, src, tag)? {
+                None => continue,
+                Some(Ok(v)) => return Ok(v),
+                Some(Err(())) => {
+                    note(&format!("its {what} tag ({tag}) holds values no reader here takes"));
+                    return Ok(Vec::new());
+                }
+            }
+        }
+        Ok(Vec::new())
+    };
+    let offsets = pick([324, 273, 513], "data offsets")?;
+    let counts = pick([325, 279, 514], "data byte counts")?;
+    let extrasamples = match list(&ifd, src, 338)? {
+        None => Vec::new(),
+        Some(Ok(v)) => v,
+        Some(Err(())) => {
+            note("its ExtraSamples tag (338) holds values no reader here takes");
+            Vec::new()
+        }
+    };
+    // RowsPerStrip (TiffPage.__init__): none for tiles; the picture's height
+    // when absent or listed more than once; never more than the height.
+    let rowsperstrip = if ifd.has(322) {
+        0
+    } else if ifd.has(257) {
+        let rps = match &rps_tag {
+            Numbers::Whole(v) if v.len() == 1 => v[0],
+            Numbers::Absent => height,
+            n if n.floats().is_some_and(|v| v.len() > 1) => height,
+            _ => {
+                note("its RowsPerStrip tag (278) holds a value no reader here takes");
+                height
+            }
+        };
+        rps.min(height)
+    } else {
+        match &rps_tag {
+            Numbers::Whole(v) if v.len() == 1 => v[0],
+            _ => u32::MAX as u64,
+        }
+    };
+    // InterColorProfile: bytes (BYTE or UNDEFINED).
+    let icc = match ifd.value(src, 34675)? {
+        ifd::Value::Absent => None,
+        ifd::Value::Past { end } => return Err(PageError::Past(end)),
+        ifd::Value::Bytes(b) => match ifd.entry(34675).map(|e| e.typ) {
+            Some(1 | 7) => Some(b),
+            _ => {
+                note("its InterColorProfile tag (34675) is not bytes");
+                None
+            }
+        },
+    };
+    // ppi = sane_ppi(xres[0] / xres[1] * {2: 1.0, 3: 2.54}[unit]); any failure gives None.
+    let subsampling = match numbers(&ifd, src, 530)? {
+        Numbers::Absent => None,
+        Numbers::Whole(v) => Some(v),
+        _ => Some(Vec::new()),
+    };
+    let unit = numbers(&ifd, src, 296)?;
+    let xres = numbers(&ifd, src, 282)?;
+    let ppi = (|| {
+        let unit = match unit {
+            Numbers::Absent => 2.0,
+            ref n => {
+                let v = n.floats()?;
+                if v.len() != 1 {
+                    return None;
+                }
+                v[0].trunc()
+            }
+        };
+        let factor = if unit == 2.0 {
+            1.0
+        } else if unit == 3.0 {
+            2.54
+        } else {
+            return None;
+        };
+        let x = xres.floats()?;
+        if x.len() < 2 || x[1] == 0.0 {
+            return None;
+        }
+        sane_ppi(x[0] / x[1] * factor)
+    })();
+    if compression == 6 {
+        // tifffile's old-style JPEG rules (libtiff's tif_dirread.c): no
+        // photometric, or RGB, is YCbCr; 8 bits and 3 samples when not given.
+        if !ifd.has(262) || photometric == 2 {
+            photometric = 6;
+        }
+        if !ifd.has(258) {
+            bits = Some(8);
+        }
+        if !ifd.has(277) && matches!(photometric, 0 | 1 | 2 | 6) {
+            spp = 3;
+        }
+    }
+    let page = Page {
+        width,
+        height,
+        bits,
+        spp,
+        sampleformat,
+        compression,
+        predictor,
+        planar,
+        fillorder,
+        photometric,
+        imagedepth,
+        tilewidth,
+        tilelength,
+        rowsperstrip,
+        offsets,
+        counts,
+        extrasamples,
+        orientation,
+        icc,
+        ppi,
+        subsampling,
+        little: ifd.layout.little,
+        odd,
+    };
+    Ok((ifd, page))
+}
+
+/// `_tiff_data_end` (imaging.py:461-480): the byte where the page's pixel
+/// data ends, going by its strips or tiles, computed in floats as Python
+/// does. An uncompressed strip counts as long as its rows, whatever its
+/// byte count says.
+pub fn data_end(p: &Page) -> u128 {
+    let count = p.offsets.len().min(p.counts.len());
+    if count == 0 {
+        return 0;
+    }
+    let bits = p.bits.unwrap_or(0);
+    let clip = p.compression == 1 && !p.tiled() && p.rowsperstrip != 0 && bits % 8 == 0;
+    let mut per_row = 0f64;
+    let mut strips = 0u64;
+    if clip {
+        let mut r = p.width * bits / 8;
+        if p.planar == 1 {
+            r *= p.spp;
+        }
+        per_row = r as f64;
+        strips = p.height.div_ceil(p.rowsperstrip);
+    }
+    let mut end = 0f64;
+    for i in 0..count {
+        let start = p.offsets[i] as f64;
+        let mut size = p.counts[i] as f64;
+        if clip {
+            let k = if strips == 0 { 0 } else { i as u64 % strips };
+            let rows = (p.rowsperstrip as i128).min(p.height as i128 - (k as i128) * p.rowsperstrip as i128);
+            size = size.min(rows as f64 * per_row);
+        }
+        if size > 0.0 {
+            end = end.max(start + size);
+        }
+    }
+    end as u128
+}
+
+/// What `_tiff_facts` leaves besides the header fields: colour channels, the
+/// alpha sample, whether it is premultiplied, the orientation, and
+/// `_vips_ok` (imaging.py:883-925).
+struct Facts {
+    colours: u64,
+    alpha: Option<u64>,
+    premultiplied: bool,
+    turn: u64,
+    vips_ok: bool,
+    /// tifffile's `page.dtype`.
+    dtype: Option<Dtype>,
+}
+
+fn facts(p: &Page) -> Facts {
+    let colours = match p.photometric {
+        2 | 6 => 3,
+        5 => 4,
+        _ => 1,
+    };
+    let alpha = p.extrasamples.iter().position(|&e| e == 1 || e == 2).map(|i| colours + i as u64);
+    let premultiplied = alpha.is_some_and(|a| p.extrasamples[(a - colours) as usize] == 1);
+    let bits = p.bits;
+    let dtype = samples::dtype(p.sampleformat, bits);
+    let ours = matches!(p.photometric, 1 | 2) && dtype.is_some_and(|d| d.uif());
+    let narrow = dtype.is_some_and(|d| d.narrow());
+    let vips_ok = matches!(p.compression, 1 | 2 | 3 | 4 | 5 | 7 | 8 | 32946 | 32773 | 50001)
+        && matches!(bits, Some(1 | 2 | 4 | 8 | 16 | 32 | 64))
+        && !(p.tiled() && p.spp > 1 && p.planar != 1)
+        && !(ours && (!narrow || (p.spp > colours && (alpha, p.spp) != (Some(colours), colours + 1))));
+    let turn = p.orientation.unwrap_or(1);
+    Facts { colours, alpha, premultiplied, turn: if (2..=8).contains(&turn) { turn } else { 1 }, vips_ok, dtype }
+}
+
+// -- Plans --------------------------------------------------------------------------------
+
+/// A TIFF left for a later reader (1.7's libvips, or what is not ported):
+/// `_unreadable(kind)` with the reason, marked `needs_fallback`.
+fn later(kind: Kind, why: &str) -> Error {
+    Error::unreadable(messages::unreadable_kind(kind.display_name()), [format!("dfv_engine: {why}")]).fallback()
+}
+
+/// Why `_tiff_plan` gave no plan.
+enum NoPlan {
+    /// Python's `_tiff_plan` returns None (or raises, not Damaged): libvips
+    /// comes next, or the whole-TIFF reader when libvips can't take it.
+    Python(String),
+    /// A layout or type the engine does not read yet.
+    Later(String),
+    /// An error no reader would do better on (Damaged, memory).
+    Error(Error),
+}
+
+/// `_plan_tiff` (imaging.py:927-947), `_tiff_plan` (:949-1039) and, for
+/// what that leaves and libvips can't read, `_plan_whole_tiff`
+/// (:1041-1115). Ok(None) when the file does not start like a TIFF.
+pub(crate) fn plan_tiff(path: &Path, kind: Kind, budget: Budget) -> Result<Option<(Header, Plan)>, Error> {
+    let mut header = Header::new(path, kind);
+    let file = header.file.clone();
+    let fh = File::open(&file).map_err(|e| open_failed(&e, &file))?;
+    let size = fh.metadata().map_err(|e| open_failed(&e, &file))?.len();
+    let src = FileSource { file: fh, size };
+    let io = |e: std::io::Error| read_failed(&e, &file).unwrap_or_else(|| Error::value(e.to_string()));
+    let mut two = [0u8; 2];
+    let got = src.read_at(0, &mut two).map_err(io)?;
+    if got < 2 || !matches!(&two, b"II" | b"MM" | b"EP") {
+        return Ok(None); // what tifffile itself would turn down
+    }
+    let (ifd, p) = match read_page(&src) {
+        Ok(page) => page,
+        Err(PageError::Structure(words)) => return Err(Error::value(words)),
+        Err(PageError::Later(words)) => return Err(later(kind, &words)),
+        Err(PageError::Past(end)) => return Err(Error::damaged(messages::incomplete("TIFF", size, end))),
+        Err(PageError::Io(e)) => return Err(io(e)),
+    };
+    // _tiff_facts: int(bitspersample) first (a tuple fails at once) ...
+    let Some(bits) = p.bits else { return Err(later(kind, "its samples differ in depth")) };
+    header.height = clamp(p.height);
+    header.width = clamp(p.width);
+    header.bits = bits.min(u8::MAX as u64) as u8;
+    header.icc = p.icc.clone();
+    header.ppi = p.ppi;
+    // ... then the incomplete check, before anything decides the file is for a later reader.
+    let end = data_end(&p);
+    if end > size as u128 {
+        return Err(Error::damaged(messages::incomplete("TIFF", size, end)));
+    }
+    let f = facts(&p);
+    header.grey = f.colours == 1 && p.photometric != 3;
+    let (w, h) = (p.width, p.height);
+    if w == 0 && h == 0 && first_is_jpeg(&src, &p) {
+        // tifffile takes the size from the JPEG data then (camera RAWs).
+        return Err(later(kind, "its size is only in its JPEG data"));
+    }
+    if w == 0 || h == 0 {
+        // tifffile shapes no strips for it, and no reader opens it.
+        return Err(Error::value(format!("the TIFF's first page is {w} x {h} pixels")));
+    }
+    if let Some(why) = &p.odd {
+        return Err(later(kind, why));
+    }
+    if header.width as u64 != p.width || header.height as u64 != p.height {
+        return Err(later(kind, "it is wider or taller than 4,294,967,295 pixels"));
+    }
+    let whole_header = header.clone();
+    match tiff_plan(&src, &p, &f, &mut header, budget, Roads::default()) {
+        Ok(plan) => Ok(Some((header, plan))),
+        Err(NoPlan::Error(e)) => Err(e),
+        Err(NoPlan::Later(why)) => Err(later(kind, &why)),
+        Err(NoPlan::Python(why)) => {
+            let mut refused = None;
+            if f.vips_ok {
+                // Python's next reader is libvips (`_plan_vips`); when it
+                // refuses the header, the whole-TIFF read.
+                match vips::plan(&src, &ifd, &p, &whole_header, budget) {
+                    Ok(planned) => return Ok(Some(planned)),
+                    Err(vips::Refused::Error(e)) => return Err(e),
+                    Err(vips::Refused::Later(w)) => return Err(later(kind, &format!("{why}, and libvips reads it ({w})"))),
+                    Err(vips::Refused::Header(w)) => refused = Some(w),
+                }
+            }
+            match whole::plan_whole(&src, &ifd, &p, &whole_header, budget) {
+                Ok(planned) => Ok(Some(planned)),
+                Err(whole::Refused::Error(e)) => Err(e),
+                Err(whole::Refused::Later(why) | whole::Refused::Fails(why)) => match refused {
+                    Some(w) => Err(later(kind, &format!("libvips refuses it ({w}), and {why}"))),
+                    None => Err(later(kind, &why)),
+                },
+            }
+        }
+    }
+}
+
+/// Whether the first listed piece starts `FF D8` (tifffile reads a page's
+/// missing size from such a piece).
+fn first_is_jpeg(src: &FileSource, p: &Page) -> bool {
+    let (Some(&o), Some(_)) = (p.offsets.first(), p.counts.first()) else { return false };
+    let mut two = [0u8; 2];
+    matches!(src.read_at(o, &mut two), Ok(2)) && two == [0xFF, 0xD8]
+}
+
+/// `_tiff_plan`'s `depth` words: "" for 8 bits, "{bits}-bit float " or
+/// "{bits}-bit " otherwise.
+fn depth_words(bits: u64, dt: Dtype) -> String {
+    if bits == 8 {
+        String::new()
+    } else if dt.num == Num::F {
+        format!("{bits}-bit float ")
+    } else {
+        format!("{bits}-bit ")
+    }
+}
+
+/// How the pieces of a page are decoded, or why they can't be here yet.
+fn spec_for(p: &Page, dt: Dtype, bits: u64, spp: usize) -> Result<Spec, String> {
+    if dt.num == Num::Other {
+        return Err("its samples are complex numbers".into());
+    }
+    if dt.num == Num::F && bits == 24 && p.predictor != 1 && p.compression != 1 {
+        // tifffile: "unpredicting float24 not supported"
+        return Err("its 24-bit floats are stored with a predictor".into());
+    }
+    let Some(codec) = Codec::from_tiff(p.compression) else {
+        return Err(format!("compression {} ({}) is not read yet", p.compression, compression_name(p.compression)));
+    };
+    if p.subsampled() {
+        // tifffile: "chroma subsampling not supported without JPEG compression"
+        return Err("its colour is subsampled".into());
+    }
+    let predictor = if codec == Codec::None { 1 } else { p.predictor };
+    match predictor {
+        1 => {}
+        2 if dt.num != Num::F => {}
+        3 if dt.num == Num::F => {}
+        n => return Err(format!("predictor {n} on {bits}-bit samples is not read yet")),
+    }
+    Ok(Spec {
+        codec,
+        dtype: dt,
+        bits: bits as u32,
+        spp,
+        little: p.little,
+        predictor: predictor as u8,
+        reverse: p.fillorder == 2,
+        jpeg: None,
+        libtiff: false,
+    })
+}
+
+/// The spec for JPEG pieces (compression 7 or 6) on a page `_tiff_plan`
+/// takes: tifffile ignores the predictor and FillOrder for JPEG, and
+/// imagecodecs' libjpeg-turbo gives 8-bit grey or RGB. `jfif`: the first
+/// piece is JFIF (`jpeg::is_jfif` on the file).
+fn jpeg_spec_for(p: &Page, f: &Facts, dt: Dtype, bits: u64, jfif: bool) -> Result<Spec, String> {
+    if bits != 8 || dt.num != Num::U || dt.size != 1 {
+        return Err(format!("its JPEG pieces hold {bits}-bit samples"));
+    }
+    if p.spp != f.colours {
+        return Err("its JPEG pieces hold samples past the colour ones".into());
+    }
+    // tifffile's jpeg_decode_colorspace: RGB components unless the first piece is JFIF.
+    let force_rgb = p.extrasamples.is_empty() && p.photometric == 2 && !jfif;
+    Ok(Spec {
+        codec: Codec::Jpeg,
+        dtype: dt,
+        bits: 8,
+        spp: p.spp as usize,
+        little: p.little,
+        predictor: 1,
+        reverse: false,
+        jpeg: Some(jpeg::JpegPage { bands: p.spp as u8, force_rgb, tiled: p.tiled() }),
+        libtiff: false,
+    })
+}
+
+/// `_tiff_plan` (imaging.py:949-1039): the raw path or strips and tiles.
+fn tiff_plan(src: &FileSource, p: &Page, f: &Facts, header: &mut Header, budget: Budget, roads: Roads) -> Result<Plan, NoPlan> {
+    let size = src.size;
+    let (w, h) = (p.width, p.height);
+    let bits = p.bits.unwrap_or(0);
+    let simple = matches!(p.photometric, 1 | 2)
+        && f.dtype.is_some_and(|d| d.uif())
+        && p.spp >= f.colours
+        && p.imagedepth == 1;
+    if !simple {
+        return Err(NoPlan::Python(format!(
+            "photometric interpretation {} with these samples is not read band by band",
+            p.photometric
+        )));
+    }
+    if p.spp > 1 && p.planar != 1 {
+        return Err(NoPlan::Python("its colour planes are stored apart".into()));
+    }
+    if f.turn != 1 {
+        return Err(NoPlan::Python(format!("it is stored turned (orientation {})", f.turn)));
+    }
+    let dt = f.dtype.expect("simple");
+    let wide = !dt.narrow();
+    let spp = p.spp as usize;
+    let jpeg = matches!(p.compression, 6 | 7);
+    let spec = if jpeg {
+        None // (decided below, once the file is mapped)
+    } else {
+        Some(spec_for(p, dt, bits, spp).map_err(NoPlan::Later)?)
+    };
+    let (colours, alpha) = (f.colours as usize, f.alpha.map(|a| a as usize));
+    header.streamable = f.vips_ok;
+    let depth = depth_words(bits, dt);
+
+    // Stored as plain numbers in one run: read with plain file reads (imaging.py:968-986).
+    let raw = spec.is_some_and(|s| s.codec == Codec::None);
+    if raw && !p.tiled() && p.predictor == 1 && bits == dt.size as u64 * 8 && contiguous(p) {
+        let offset = p.offsets[0];
+        let need = offset as u128 + h as u128 * w as u128 * spp as u128 * dt.size as u128;
+        if need > size as u128 {
+            return Err(NoPlan::Error(Error::damaged(messages::incomplete("TIFF", size, need))));
+        }
+        let stretch = if wide {
+            let sample = raw_sample(src, offset, w, h, spp, colours, dt, p.little)
+                .map_err(|e| NoPlan::Later(format!("its pixels can't be sampled ({e})")))?;
+            Some(tone::tiff_stretch(sample, dt))
+        } else {
+            None
+        };
+        let convert = Convert::new(dt, bits, spp, colours, alpha, f.premultiplied, stretch);
+        header.band_h = BAND;
+        header.how = format!("{depth}{HOW_RAW}");
+        if roads.view && convert.plain() && dt.size == 1 && spp == 3 {
+            // The samples are the frame's already: shown from the mapping
+            // (PHASE4_DESIGN 6.1). A file that can't be mapped so is read.
+            if let Some(view) = Mapped::open_view(&header.file).and_then(|m| view::View::new(m, offset, w as u32, h as u32)) {
+                return Ok(Plan::View { view: Box::new(view) });
+            }
+        }
+        let scratch = if convert.plain() {
+            0
+        } else {
+            BAND as u128 * w as u128 * spp.max(3) as u128 * if wide { 24 } else { 4 }
+        };
+        let fill = RawRows {
+            file: header.file.clone(),
+            offset,
+            width: w as usize,
+            size: dt.size,
+            little: p.little,
+            convert,
+            handles: Mutex::new(Vec::new()),
+        };
+        return Ok(Plan::Bands { fill: Box::new(fill), scratch });
+    }
+
+    // Strips or tiles (imaging.py:988-1039).
+    let seg_h = if p.tiled() { p.tilelength } else { p.rowsperstrip.min(h) };
+    if seg_h == 0 {
+        return Err(NoPlan::Later("its strips or tiles have no rows".into()));
+    }
+    let piece_w = if p.tiled() { p.tilewidth } else { w };
+    let across = if p.tiled() { w.div_ceil(p.tilewidth) } else { 1 };
+    let needed = h.div_ceil(seg_h) as u128 * across as u128;
+    if (p.offsets.len().min(p.counts.len()) as u128) < needed {
+        return Err(NoPlan::Python("it lists fewer strips or tiles than its size calls for".into()));
+    }
+    let lcm = lcm(seg_h, BAND as u64);
+    let band_h = if lcm > 4096 {
+        if seg_h > 4096 {
+            return Err(NoPlan::Python("its strips are over 4,096 rows tall".into()));
+        }
+        BAND as u64
+    } else {
+        lcm
+    };
+    if p.tiled() && (p.tilewidth > u32::MAX as u64 || p.tilelength > u32::MAX as u64) {
+        return Err(NoPlan::Later("its tiles are too big".into()));
+    }
+    // A file larger than the smaller of RAM_SHARE of free memory and 1 GiB
+    // keeps no more of itself in the working set than the pieces being
+    // decoded (PHASE4_DESIGN 6.2, decision 8): small pieces are read with
+    // positional reads, big ones from the mapping, let go once decoded
+    // (`piece_road`, measured); a smaller file is mapped.
+    let listed = p.offsets.len().min(p.counts.len()).max(1);
+    let mean_piece = p.counts.iter().take(listed).sum::<u64>() / listed as u64;
+    let road = match roads.pieces {
+        PieceRoad::Rule => piece_road(size, budget.ram, mean_piece),
+        road => road,
+    };
+    let data = match road {
+        PieceRoad::Read => PieceData::Reads(Reads::new(&header.file, size).map_err(NoPlan::Error)?),
+        road => {
+            let m = Arc::new(Mapped::open(&header.file, budget.ram, "TIFF").map_err(NoPlan::Error)?);
+            if road == PieceRoad::Release {
+                PieceData::Released(m)
+            } else {
+                PieceData::Mapped(m)
+            }
+        }
+    };
+    let spec = match spec {
+        Some(spec) => spec,
+        None => jpeg_spec_for(p, f, dt, bits, data.jfif(&p.offsets, &p.counts)).map_err(NoPlan::Later)?,
+    };
+    let reads = matches!(data, PieceData::Reads(_));
+    let pieces = Pieces {
+        data,
+        offsets: p.offsets.clone(),
+        counts: p.counts.clone(),
+        width: w as u32,
+        height: h as u32,
+        seg_h: seg_h as u32,
+        piece_w: piece_w as u32,
+        across: across as u32,
+        tiled: p.tiled(),
+        spec,
+    };
+    let stretch = if wide {
+        let sample = pieces.sample(colours).map_err(|e| match e {
+            // `sample()` raises in `_tiff_plan`: the next reader is asked.
+            Sampled::Failed(e) => NoPlan::Python(format!("its pixels can't be sampled ({e})")),
+            Sampled::Short(e) => NoPlan::Later(format!("its pixels can't be sampled ({e})")),
+        })?;
+        Some(tone::tiff_stretch(sample, dt))
+    } else {
+        None
+    };
+    let convert = Convert::new(dt, bits, spp, colours, alpha, f.premultiplied, stretch);
+    let fill = Strips { pieces, convert };
+    // Make sure the first listed piece decodes before committing to the plan.
+    let listed = fill.pieces.offsets.len().min(fill.pieces.counts.len());
+    if let (false, Some(first)) = (wide, fill.pieces.counts[..listed].iter().position(|&n| n != 0)) {
+        let mut read = Vec::new();
+        let piece = fill.pieces.bytes(first, &mut read).map_err(NoPlan::Error)?;
+        let (_, _, rows, cols) = fill.pieces.shape(first);
+        let mut buf = Vec::new();
+        let n = spec.samples_len(rows, cols);
+        if buf.try_reserve_exact(n).is_err() {
+            return Err(NoPlan::Error(Error::memory(messages::NO_MEMORY_TO_READ)));
+        }
+        buf.resize(n, 0);
+        if let Err(e) = fill.piece(first, piece, &mut Vec::new(), &mut buf) {
+            let words = match e {
+                PieceError::Decode(words) | PieceError::Shape(words) | PieceError::Unsure(words) => words,
+            };
+            // `_tiff_plan` raises: `_plan_tiff` gives None and the next reader is asked.
+            return Err(NoPlan::Python(format!("its first piece can't be decoded ({words})")));
+        }
+    }
+    header.band_h = band_h as u32;
+    header.how = format!("{depth}{} TIFF", compression_name(p.compression));
+    let piece = seg_h as u128 * piece_w as u128 * spp as u128 * dt.size as u128;
+    let mut scratch = piece * if fill.convert.plain() { 1 } else if wide { 4 } else { 2 };
+    if let (Some(page), Some(first)) = (spec.jpeg, fill.pieces.counts[..listed].iter().position(|&n| n != 0)) {
+        // Python's figure is libjpeg's decoded piece; the engine's decoders
+        // need more of their own (the two stages hold the whole piece's
+        // coefficients), counted from the first piece's header. A strip
+        // that is a band's rows already is decoded straight into them,
+        // with no piece of its own (`Strips::fill`'s `direct`).
+        let (_, _, rows, cols) = fill.pieces.shape(first);
+        let mut read = Vec::new();
+        let first_bytes = fill.pieces.bytes(first, &mut read).map_err(NoPlan::Error)?;
+        let extra = jpeg::extra_memory(page, first_bytes, rows, cols) as u128;
+        let direct = !p.tiled() && fill.convert.plain() && band_h % seg_h == 0;
+        let own = if direct { 0 } else { scratch };
+        scratch = scratch.max(own + extra);
+    }
+    if reads {
+        // Each task's buffer for the piece's bytes, as large as the largest.
+        scratch += fill.pieces.counts[..listed].iter().copied().max().unwrap_or(0).min(size) as u128;
+    }
+    Ok(Plan::Bands { fill: Box::new(fill), scratch })
+}
+
+/// The raw path's sample for `tiff_stretch` (imaging.py:973-975): every
+/// `step`-th row and column, the colour samples.
+#[allow(clippy::too_many_arguments)]
+fn raw_sample(
+    src: &FileSource,
+    offset: u64,
+    w: u64,
+    h: u64,
+    spp: usize,
+    colours: usize,
+    dt: Dtype,
+    little: bool,
+) -> std::io::Result<Vec<f64>> {
+    let step = sample_step(h, w, colours as u64);
+    let row_bytes = w as usize * spp * dt.size;
+    let mut row = vec![0u8; row_bytes];
+    let mut out = Vec::new();
+    for y in (0..h).step_by(step) {
+        let at = offset + y * row_bytes as u64;
+        let mut got = 0;
+        while got < row_bytes {
+            let n = src.read_at(at + got as u64, &mut row[got..])?;
+            if n == 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the file ends inside its rows"));
+            }
+            got += n;
+        }
+        if !little {
+            samples::swap(&mut row, dt.size);
+        }
+        for x in (0..w as usize).step_by(step) {
+            for c in 0..colours {
+                let at = (x * spp + c) * dt.size;
+                out.push(samples::value(dt, &row[at..at + dt.size]));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `max(1, int(math.sqrt(height * width * colours / 2_000_000)))`.
+fn sample_step(h: u64, w: u64, colours: u64) -> usize {
+    let n = h as f64 * w as f64 * colours as f64;
+    ((n / 2_000_000.0).sqrt() as usize).max(1)
+}
+
+fn clamp(v: u64) -> u32 {
+    v.min(u32::MAX as u64) as u32
+}
+
+fn lcm(a: u64, b: u64) -> u64 {
+    fn gcd(mut a: u64, mut b: u64) -> u64 {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    }
+    a / gcd(a, b) * b
+}
+
+/// Appendix A.2: tifffile's first name for each compression, as `how` has it.
+fn compression_name(c: u64) -> &'static str {
+    match c {
+        1 => "uncompressed",
+        2 => "ccittrle",
+        3 => "ccittfax3",
+        4 => "ccittfax4",
+        5 => "lzw",
+        6 => "ojpeg",
+        7 => "jpeg",
+        8 | 32946 => "deflate",
+        32773 => "packbits",
+        34712 => "jpeg2000",
+        34887 => "lerc",
+        34925 => "lzma",
+        50000 => "zstd",
+        50001 => "webp",
+        50002 => "jpegxl",
+        _ => "unknown",
+    }
+}
+
+/// tifffile's `is_contiguous` for an uncompressed page in strips: all of its
+/// data in one run, in order.
+fn contiguous(p: &Page) -> bool {
+    let (offsets, counts) = (&p.offsets, &p.counts);
+    if !matches!(p.bits, Some(8 | 16 | 32 | 64)) || (p.spp > 1 && !matches!(p.planar, 1 | 2)) {
+        return false;
+    }
+    match offsets.len() {
+        0 => false,
+        1 => true,
+        n => {
+            if counts.len() < n - 1 {
+                return false; // (tifffile raises here; the plan is refused either way)
+            }
+            let nbytes = p.height as u128 * p.width as u128 * p.spp as u128 * (p.bits.unwrap_or(8) / 8) as u128;
+            counts.iter().map(|&c| c as u128).sum::<u128>() == nbytes
+                && (0..n - 1).all(|i| counts[i] != 0 && offsets[i] as u128 + counts[i] as u128 == offsets[i + 1] as u128)
+        }
+    }
+}
+
+// -- Decoding pieces ----------------------------------------------------------------------
+
+/// How a piece's bytes become samples: `TiffPage.decode` after the IFD
+/// (the bit order, the codec, unpacking, the byte order, the predictor).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Spec {
+    pub codec: Codec,
+    pub dtype: Dtype,
+    pub bits: u32,
+    /// Samples a pixel in a piece: all of them, or 1 for planes stored apart.
+    pub spp: usize,
+    /// The file is little-endian.
+    pub little: bool,
+    /// 1, 2 (horizontal) or 3 (floating point).
+    pub predictor: u8,
+    /// FillOrder 2: the bits of each byte stored the other way round.
+    pub reverse: bool,
+    /// JPEG pieces (`Codec::Jpeg`): how they are decoded.
+    pub jpeg: Option<jpeg::JpegPage>,
+    /// Deflate and PackBits decoded as libtiff decodes them (the libvips
+    /// road, `vips.rs`), not as imagecodecs does (tifffile's).
+    pub libtiff: bool,
+}
+
+impl Spec {
+    /// Samples packed below 8 bits or between whole bytes (imagecodecs'
+    /// `packints_decode`), or 24-bit floats (`float24_decode`).
+    fn packed(&self) -> bool {
+        !matches!(self.bits, 8 | 16 | 32 | 64)
+    }
+
+    /// 24-bit floats, widened to 32 (imagecodecs' `float24_decode`).
+    fn float24(&self) -> bool {
+        self.bits == 24 && self.dtype.num == Num::F
+    }
+
+    /// Bytes the codec gives for a piece of `rows` x `cols` pixels.
+    pub fn coded_len(&self, rows: usize, cols: usize) -> usize {
+        if self.packed() {
+            rows * (cols * self.spp * self.bits as usize).div_ceil(8)
+        } else {
+            self.samples_len(rows, cols)
+        }
+    }
+
+    /// Bytes the decoded samples of such a piece take.
+    pub fn samples_len(&self, rows: usize, cols: usize) -> usize {
+        rows * cols * self.spp * self.dtype.size
+    }
+
+    /// Decode `data` into `out` (`samples_len(rows, cols)` bytes, machine
+    /// order), with `scratch` for what can't be decoded in place. What the
+    /// codec gives short of the piece is zeros. The answer: how many bytes
+    /// the codec gave, and how many it should have given.
+    pub fn decode(&self, data: &[u8], rows: usize, cols: usize, scratch: &mut Vec<u8>, out: &mut [u8]) -> Result<(usize, usize), String> {
+        self.decode_warned(data, rows, cols, scratch, out, &mut None)
+    }
+
+    /// The codec alone: imagecodecs' way, or libtiff's (`libtiff`), which
+    /// may warn.
+    fn codec_decode(&self, data: &[u8], out: &mut [u8], warn: &mut Option<String>) -> Result<usize, String> {
+        match (self.libtiff, self.codec) {
+            (true, Codec::Deflate) => strips::libtiff_inflate(data, out),
+            (true, Codec::PackBits) => Ok(strips::libtiff_packbits(data, out, warn)),
+            _ => strips::decode(self.codec, data, out),
+        }
+    }
+
+    /// [`Spec::decode`], with the codec's first warning put in `warn`.
+    pub fn decode_warned(
+        &self,
+        data: &[u8],
+        rows: usize,
+        cols: usize,
+        scratch: &mut Vec<u8>,
+        out: &mut [u8],
+        warn: &mut Option<String>,
+    ) -> Result<(usize, usize), String> {
+        if let Some(page) = self.jpeg {
+            let total = self.samples_len(rows, cols);
+            jpeg::decode(page, data, rows, cols, scratch, &mut out[..total])?;
+            return Ok((total, total));
+        }
+        let reversed: Vec<u8>;
+        let data = if self.reverse {
+            reversed = data.iter().map(|b| b.reverse_bits()).collect();
+            &reversed[..]
+        } else {
+            data
+        };
+        let expected = self.coded_len(rows, cols);
+        let total = self.samples_len(rows, cols);
+        let out = &mut out[..total];
+        let size = self.dtype.size;
+        if !self.packed() && self.predictor != 3 {
+            let n = self.codec_decode(data, out, warn)?;
+            out[n..].fill(0);
+            if !self.little {
+                samples::swap(out, size);
+            }
+            if self.predictor == 2 {
+                samples::unpredict(out, rows, cols, self.spp, size);
+            }
+            return Ok((n, expected));
+        }
+        // tifffile hands the codec room for the samples (out=size*itemsize).
+        if scratch.len() < total {
+            if scratch.try_reserve_exact(total - scratch.len()).is_err() {
+                return Err("there is not enough memory to decode a piece".into());
+            }
+            scratch.resize(total, 0);
+        }
+        let room = &mut scratch[..total];
+        let n = self.codec_decode(data, room, warn)?;
+        room[n..].fill(0);
+        if self.float24() {
+            // tifffile hands float24_decode what the codec gave.
+            let values = samples::float24_decode(&room[..n], self.little, out);
+            out[values * 4..].fill(0);
+        } else if self.packed() {
+            let unpacked = samples::unpack_bits(&room[..expected.min(total)], self.bits, cols * self.spp, size, out);
+            out[unpacked * size..].fill(0);
+            if self.predictor == 2 {
+                samples::unpredict(out, rows, cols, self.spp, size);
+            }
+        } else {
+            samples::unpredict_float(room, out, rows, cols, self.spp, size);
+        }
+        Ok((n, expected))
+    }
+}
+
+/// Which roads `tiff_plan` may take (tests and measurement choose; the
+/// planner takes the default).
+#[derive(Clone, Copy, Debug)]
+struct Roads {
+    /// An uncompressed RGB picture may be shown from its mapping (`Plan::View`).
+    view: bool,
+    /// How strips and tiles are read.
+    pieces: PieceRoad,
+}
+
+impl Default for Roads {
+    /// `DFV_TIFF_READS=map` or `=read` sets the strip and tile road for
+    /// measuring both (PHASE4_DESIGN 6.2's MEASURE); otherwise the rule.
+    fn default() -> Roads {
+        let pieces = match std::env::var("DFV_TIFF_READS").as_deref() {
+            Ok("map") => PieceRoad::Map,
+            Ok("read") => PieceRoad::Read,
+            Ok("release") => PieceRoad::Release,
+            _ => PieceRoad::Rule,
+        };
+        Roads { view: true, pieces }
+    }
+}
+
+/// Strip and tile files larger than this keep their pages out of the
+/// working set whatever the free memory (PHASE4_DESIGN 6.2, decision 8).
+pub const POSITIONAL_FROM: u64 = 1 << 30;
+
+/// Whether a strip or tile file of `size` bytes keeps its pages out of the
+/// working set (read by position, or mapped and let go piece by piece):
+/// above the smaller of `RAM_SHARE` of free memory (`ram`) and 1 GiB.
+pub fn reads_by_position(size: u64, ram: u64) -> bool {
+    let share = (ram as f64 * crate::RAM_SHARE) as u64;
+    size > share.min(POSITIONAL_FROM)
+}
+
+/// How a page's strips or tiles are read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PieceRoad {
+    /// By the size rule (`reads_by_position`).
+    Rule,
+    /// From a mapping, its pages kept.
+    Map,
+    /// From a mapping, each piece's pages let go once it is decoded.
+    Release,
+    /// Positional reads.
+    Read,
+}
+
+/// Pieces of at least this many bytes (on average) in a big file are read
+/// from the mapping and let go once decoded; smaller ones with positional
+/// reads. Measured 2026-12-14 (P4-8, local console, engine_bench, warm file
+/// cache): Galactic (6.4 GB, 15 MB deflate strips) 1.31 s and 27 CPU-s
+/// mapped and let go, 1.55 s and 40 CPU-s read; Fornax (1.13 GB, 113 KB LZW
+/// strips) 0.37 s read, 0.41 to 0.45 s mapped and let go; the same peak
+/// working set either way (7.7 GB and 1.74 GB).
+pub const RELEASE_PIECES_FROM: u64 = 1 << 20;
+
+/// How a strip or tile file of `size` bytes whose pieces hold `mean_piece`
+/// bytes on average is read, with `ram` free (`reads_by_position`,
+/// `RELEASE_PIECES_FROM`).
+fn piece_road(size: u64, ram: u64, mean_piece: u64) -> PieceRoad {
+    if !reads_by_position(size, ram) {
+        PieceRoad::Map
+    } else if mean_piece >= RELEASE_PIECES_FROM {
+        PieceRoad::Release
+    } else {
+        PieceRoad::Read
+    }
+}
+
+/// Where a page's pieces are read from.
+pub(crate) enum PieceData {
+    Mapped(Arc<Mapped>),
+    /// Mapped, and each piece's pages leave the working set once it is
+    /// decoded (`Pieces::done`).
+    Released(Arc<Mapped>),
+    /// Positional reads, each into the reader's own buffer.
+    Reads(Reads),
+}
+
+impl PieceData {
+    fn size(&self) -> u64 {
+        match self {
+            PieceData::Mapped(m) | PieceData::Released(m) => m.len() as u64,
+            PieceData::Reads(r) => r.size,
+        }
+    }
+
+    /// `jpeg::is_jfif` on the file: whether the first piece is JFIF.
+    fn jfif(&self, offsets: &[u64], counts: &[u64]) -> bool {
+        match self {
+            PieceData::Mapped(m) | PieceData::Released(m) => jpeg::is_jfif(&m[..], offsets, counts),
+            PieceData::Reads(r) => {
+                let (Some(&o), Some(&c)) = (offsets.first(), counts.first()) else { return false };
+                if o == 0 || c < 11 {
+                    return false;
+                }
+                let at = o.saturating_add(6);
+                let mut four = [0u8; 4];
+                at.checked_add(4).is_some_and(|end| end <= r.size) && r.read_exact_at(at, &mut four).is_ok() && &four == b"JFIF"
+            }
+        }
+    }
+}
+
+/// A file read with positional reads (`FileExt::seek_read`), one handle a
+/// thread at a time, as `RawRows` reads.
+pub(crate) struct Reads {
+    file: PathBuf,
+    /// The size taken when the file was opened (pieces are cut to it).
+    size: u64,
+    handles: Mutex<Vec<File>>,
+}
+
+impl Reads {
+    fn new(file: &Path, size: u64) -> Result<Reads, Error> {
+        let fh = File::open(file).map_err(|e| open_failed(&e, file))?;
+        Ok(Reads { file: file.to_path_buf(), size, handles: Mutex::new(vec![fh]) })
+    }
+
+    /// Fill `buf` from byte `at` on; a file that ends first is the short-read error.
+    fn read_exact_at(&self, at: u64, buf: &mut [u8]) -> Result<(), Error> {
+        let fh = match self.handles.lock().unwrap_or_else(|p| p.into_inner()).pop() {
+            Some(fh) => fh,
+            None => File::open(&self.file).map_err(|e| open_failed(&e, &self.file))?,
+        };
+        let mut got = 0;
+        let mut result = Ok(());
+        while got < buf.len() {
+            match fh.seek_read(&mut buf[got..], at + got as u64) {
+                Ok(0) => {
+                    result = Err(Error::damaged(messages::TIFF_SHORT_READ));
+                    break;
+                }
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.raw_os_error() == Some(38) => {
+                    result = Err(Error::damaged(messages::TIFF_SHORT_READ));
+                    break;
+                }
+                Err(e) => {
+                    result = Err(read_failed(&e, &self.file).unwrap_or_else(|| Error::damaged(messages::TIFF_SHORT_READ)));
+                    break;
+                }
+            }
+        }
+        self.handles.lock().unwrap_or_else(|p| p.into_inner()).push(fh);
+        result
+    }
+}
+
+/// The strips or tiles of a page, in the file.
+pub(crate) struct Pieces {
+    data: PieceData,
+    offsets: Vec<u64>,
+    counts: Vec<u64>,
+    width: u32,
+    height: u32,
+    seg_h: u32,
+    /// Width of a piece: the tile width, or the picture's for strips.
+    piece_w: u32,
+    /// Pieces across the picture (1 for strips).
+    across: u32,
+    tiled: bool,
+    spec: Spec,
+}
+
+impl Pieces {
+    /// Piece `j` of its plane: (its top row, its left column, its rows, its
+    /// columns) as tifffile shapes it (strips: the last one only as tall as
+    /// what is left).
+    fn shape(&self, j: usize) -> (u32, u32, usize, usize) {
+        let across = self.across as usize;
+        let y = (j / across) as u64 * self.seg_h as u64;
+        let x = (j % across) as u64 * self.piece_w as u64;
+        let rows = if self.tiled { self.seg_h as u64 } else { (self.seg_h as u64).min(self.height as u64 - y.min(self.height as u64)) };
+        (y.min(u32::MAX as u64) as u32, x.min(u32::MAX as u64) as u32, rows as usize, self.piece_w as usize)
+    }
+
+    /// Piece `i` is decoded: its pages leave the working set
+    /// (`PieceData::Released`; nothing otherwise).
+    fn done(&self, i: usize) {
+        if let PieceData::Released(m) = &self.data {
+            let len = m.len() as u64;
+            let start = self.offsets[i].min(len);
+            let end = self.offsets[i].saturating_add(self.counts[i]).min(len).max(start);
+            m.release(start as usize, (end - start) as usize);
+        }
+    }
+
+    /// Piece `i`'s bytes in the file: `min(count, size - offset)` of them,
+    /// from the mapping, or read into `buf` (positional reads).
+    fn bytes<'a>(&'a self, i: usize, buf: &'a mut Vec<u8>) -> Result<&'a [u8], Error> {
+        let len = self.data.size();
+        let start = self.offsets[i].min(len);
+        let end = self.offsets[i].saturating_add(self.counts[i]).min(len).max(start);
+        match &self.data {
+            PieceData::Mapped(data) | PieceData::Released(data) => Ok(&data[start as usize..end as usize]),
+            PieceData::Reads(reads) => {
+                let n = (end - start) as usize;
+                if buf.len() < n {
+                    buf.try_reserve_exact(n - buf.len()).map_err(|_| Error::memory(messages::NO_MEMORY_TO_READ))?;
+                    buf.resize(n, 0);
+                }
+                reads.read_exact_at(start, &mut buf[..n])?;
+                Ok(&buf[..n])
+            }
+        }
+    }
+
+    /// `_tiff_plan`'s `sample()` (imaging.py:1012-1022): values from up to
+    /// 64 pieces spread evenly over the picture, each piece cut to the
+    /// picture and stepped through so that about 2,000,000 values come back.
+    fn sample(&self, colours: usize) -> Result<Vec<f64>, Sampled> {
+        let n = self.offsets.len().min(self.counts.len());
+        let listed: Vec<usize> = (0..n).filter(|&i| self.counts[i] != 0).collect();
+        let mut few = std::collections::BTreeSet::new();
+        if !listed.is_empty() {
+            for k in 0..64u64 {
+                let at = ((k * (listed.len() as u64 - 1)) as f64 / 63.0).round_ties_even() as usize;
+                few.insert(listed[at]);
+            }
+        }
+        let (spp, size, dt) = (self.spec.spp, self.spec.dtype.size, self.spec.dtype);
+        let mut out = Vec::new();
+        let (mut scratch, mut buf, mut read) = (Vec::new(), Vec::new(), Vec::new());
+        for &i in &few {
+            let (y, x, rows, cols) = self.shape(i);
+            buf.resize(self.spec.samples_len(rows, cols), 0);
+            let data = self.bytes(i, &mut read).map_err(|e| Sampled::Failed(e.reason))?;
+            let (got, want) = self.spec.decode(data, rows, cols, &mut scratch, &mut buf).map_err(Sampled::Failed)?;
+            if got < want {
+                return Err(Sampled::Short(format!("piece {i} decodes to {got} of its {want} bytes")));
+            }
+            let crow = rows.min(self.height.saturating_sub(y) as usize);
+            let ccol = cols.min(self.width.saturating_sub(x) as usize);
+            let pixels = crow * ccol;
+            let step = (few.len() * pixels * colours / 2_000_000).max(1);
+            for k in (0..pixels).step_by(step) {
+                let (r, c) = (k / ccol.max(1), k % ccol.max(1));
+                let at = (r * cols + c) * spp;
+                for s in 0..colours {
+                    out.push(samples::value(dt, &buf[(at + s) * size..(at + s + 1) * size]));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Why `Pieces::sample` gave no sample.
+enum Sampled {
+    /// A piece can't be read or decoded: Python's `sample()` raises.
+    Failed(String),
+    /// A piece decodes short (tifffile pads it): not followed here.
+    Short(String),
+}
+
+// -- Reading the rows ----------------------------------------------------------------------
+
+/// Rows stored as plain numbers in one run (`_RawRows`): positional reads,
+/// one file handle a thread, straight into the rows when they are the
+/// picture already. Never mapped (design §5.3, §6).
+struct RawRows {
+    file: PathBuf,
+    offset: u64,
+    width: usize,
+    /// Bytes a sample.
+    size: usize,
+    little: bool,
+    convert: Convert,
+    handles: Mutex<Vec<File>>,
+}
+
+impl RawRows {
+    fn handle(&self) -> Result<File, Error> {
+        if let Some(fh) = self.handles.lock().unwrap_or_else(|p| p.into_inner()).pop() {
+            return Ok(fh);
+        }
+        File::open(&self.file).map_err(|e| open_failed(&e, &self.file))
+    }
+
+    /// Fill `buf` from byte `at` on; a file that ends first is the short-read error.
+    fn read(&self, fh: &File, buf: &mut [u8], at: u64) -> Result<(), Error> {
+        let mut got = 0;
+        while got < buf.len() {
+            match fh.seek_read(&mut buf[got..], at + got as u64) {
+                Ok(0) => return Err(Error::damaged(messages::TIFF_SHORT_READ)),
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.raw_os_error() == Some(38) => return Err(Error::damaged(messages::TIFF_SHORT_READ)),
+                Err(e) => {
+                    return Err(read_failed(&e, &self.file).unwrap_or_else(|| Error::damaged(messages::TIFF_SHORT_READ)))
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Fill for RawRows {
+    fn fill(&self, rows: &mut [u8], stride: usize, y0: u32, y1: u32) -> Result<(), Error> {
+        let n = (y1 - y0) as usize;
+        let row_bytes = self.width * self.convert.spp() * self.size;
+        let at = self.offset + y0 as u64 * row_bytes as u64;
+        let fh = self.handle()?;
+        let result = if self.convert.plain() && stride == row_bytes && rows.len() >= n * row_bytes {
+            self.read(&fh, &mut rows[..n * row_bytes], at)
+        } else {
+            let mut buf = Vec::new();
+            if buf.try_reserve_exact(n * row_bytes).is_err() {
+                return Err(Error::memory(messages::NO_MEMORY_TO_READ));
+            }
+            buf.resize(n * row_bytes, 0);
+            self.read(&fh, &mut buf, at).map(|()| {
+                if !self.little {
+                    samples::swap(&mut buf, self.size);
+                }
+                for r in 0..n {
+                    self.convert.row(&buf[r * row_bytes..], &mut rows[r * stride..], self.width);
+                }
+            })
+        };
+        self.handles.lock().unwrap_or_else(|p| p.into_inner()).push(fh);
+        result
+    }
+}
+
+/// Why a piece could not be decoded.
+enum PieceError {
+    /// The codec failed: the "part of this TIFF file is damaged" error.
+    Decode(String),
+    /// A tile that decoded to a size numpy can't put in its shape: Python's
+    /// ValueError from the reshape after decoding (imaging.py:1446).
+    Shape(String),
+    /// Damage Python's codec may decode without an error (to other bytes):
+    /// the damage text all the same (PHASE5_DESIGN 6.1 row 23; ZSTD only:
+    /// JPEG pieces zune is unsure of go to libjpeg-turbo, `tiff::jpeg`).
+    Unsure(String),
+}
+
+/// Strips or tiles, each decoded on its own (`_tiff_filler`).
+pub(crate) struct Strips {
+    pieces: Pieces,
+    convert: Convert,
+}
+
+impl Strips {
+    /// Decode piece `i` into `out` (its rows x columns x samples): padded
+    /// with zeros when it decodes short, as tifffile pads it, then the
+    /// predictor undone.
+    fn piece(&self, i: usize, data: &[u8], scratch: &mut Vec<u8>, out: &mut [u8]) -> Result<(), PieceError> {
+        let p = &self.pieces;
+        let (y, x, rows, cols) = p.shape(i);
+        let (n, want) = p.spec.decode(data, rows, cols, scratch, out).map_err(|words| {
+            if words.starts_with(strips::ZSTD_UNSURE) {
+                PieceError::Unsure(words)
+            } else {
+                PieceError::Decode(words)
+            }
+        })?;
+        if n < want && p.tiled {
+            // tifffile's tile reshape takes data that fills the picture's
+            // remaining space as that shape; the filler's reshape to the
+            // tile's shape then fails (imaging.py:1446).
+            let cl = (p.height - y).min(p.seg_h) as usize;
+            let cw = (p.width - x).min(p.piece_w) as usize;
+            if n == p.spec.coded_len(cl, cw) || n == p.spec.coded_len(cl, cols) {
+                return Err(PieceError::Shape(format!(
+                    "cannot reshape array of size {} into shape ({},{},{})",
+                    n / p.spec.dtype.size,
+                    p.seg_h,
+                    p.piece_w,
+                    p.spec.spp
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn damaged(&self, i: usize) -> Error {
+        let p = &self.pieces;
+        let row = (i / p.across as usize) as u64 * p.seg_h as u64;
+        Error::damaged(messages::tiff_piece_damaged(row, p.seg_h.into(), p.height.into()))
+    }
+}
+
+impl Fill for Strips {
+    fn fill(&self, rows: &mut [u8], stride: usize, y0: u32, y1: u32) -> Result<(), Error> {
+        let p = &self.pieces;
+        let across = p.across as usize;
+        let first = (y0 / p.seg_h) as usize * across;
+        let last = y1.div_ceil(p.seg_h) as usize * across;
+        let w = p.width as usize;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut scratch: Vec<u8> = Vec::new();
+        // The piece's bytes, when they are read rather than mapped (one
+        // buffer of this task's own, PHASE4_DESIGN 6.2).
+        let mut read: Vec<u8> = Vec::new();
+        for i in first..last.min(p.offsets.len()) {
+            let (y, x, prow, pcol) = p.shape(i);
+            let top = y.max(y0);
+            let bottom = (y + prow as u32).min(y1);
+            let cols = pcol.min(w.saturating_sub(x as usize));
+            if p.counts[i] == 0 {
+                // A hole in a sparse file: black.
+                for r in top..bottom.max(top) {
+                    let at = (r - y0) as usize * stride + x as usize * 3;
+                    rows[at..at + cols * 3].fill(0);
+                }
+                continue;
+            }
+            // Straight into the rows when the strip is the picture's rows already.
+            let direct = !p.tiled
+                && self.convert.plain()
+                && stride == w * 3
+                && top == y
+                && bottom == y + prow as u32
+                && (y - y0) as usize * stride + prow * stride <= rows.len();
+            let data = p.bytes(i, &mut read)?;
+            if direct {
+                let at = (y - y0) as usize * stride;
+                let done = self.piece(i, data, &mut scratch, &mut rows[at..at + prow * stride]);
+                p.done(i);
+                match done {
+                    Ok(()) => continue,
+                    Err(PieceError::Decode(_) | PieceError::Unsure(_)) => return Err(self.damaged(i)),
+                    Err(PieceError::Shape(words)) => return Err(Error::value(words)),
+                }
+            }
+            let size = p.spec.samples_len(prow, pcol);
+            if buf.len() < size {
+                if buf.try_reserve_exact(size - buf.len()).is_err() {
+                    return Err(Error::memory(messages::NO_MEMORY_TO_READ));
+                }
+                buf.resize(size, 0);
+            }
+            let done = self.piece(i, data, &mut scratch, &mut buf);
+            p.done(i);
+            match done {
+                Ok(()) => {}
+                Err(PieceError::Decode(_) | PieceError::Unsure(_)) => return Err(self.damaged(i)),
+                Err(PieceError::Shape(words)) => return Err(Error::value(words)),
+            }
+            if bottom <= top || cols == 0 {
+                continue;
+            }
+            let px = p.spec.spp * p.spec.dtype.size;
+            for r in top..bottom {
+                let src = &buf[(r - y) as usize * pcol * px..];
+                let at = (r - y0) as usize * stride + x as usize * 3;
+                self.convert.row(src, &mut rows[at..], cols);
+            }
+        }
+        Ok(())
+    }
+}
+
+// -- plain_tiff ---------------------------------------------------------------------------
+
+/// `formats._plain_tiff` (formats.py:1272-1281): whether a TIFF is one
+/// ordinary picture, not a camera RAW whose first page is only a small
+/// preview: one page, no SubIFDs, not marked as a reduced image, no
+/// DNGVersion, and not CFA or LinearRaw. Any failure to read it gives false.
+pub fn plain_tiff(file: &Path) -> bool {
+    let Ok(fh) = File::open(file) else { return false };
+    let Ok(meta) = fh.metadata() else { return false };
+    let src = FileSource { file: fh, size: meta.len() };
+    plain_tiff_in(&src)
+}
+
+/// `plain_tiff` on any source.
+pub fn plain_tiff_in(src: &dyn Source) -> bool {
+    (|| -> Option<bool> {
+        let lay = ifd::layout(src).ok()?;
+        let first = ifd::first_ifd(src, lay).ok()?;
+        if ifd::pages(src, &first).ok()? != 1 {
+            return Some(false);
+        }
+        // A tag whose data can't be read is dropped, as tifffile drops it.
+        let whole = |tag: u16| match first.numbers(src, tag) {
+            Ok(Numbers::Whole(v)) => Some(v),
+            _ => None,
+        };
+        let present = |tag: u16| matches!(first.value(src, tag), Ok(ifd::Value::Bytes(_)));
+        // SubIFDs: any listed.
+        if present(330) && first.entry(330).is_some_and(|e| e.count > 0) {
+            return Some(false);
+        }
+        // NewSubfileType bit 0, or the old SubfileType 2 ("reduced image").
+        let mut subfile = whole(254).and_then(|v| (v.len() == 1).then(|| v[0])).unwrap_or(0);
+        if subfile == 0 && whole(255).is_some_and(|v| v.len() == 1 && v[0] == 2) {
+            subfile = 1;
+        }
+        if subfile & 1 != 0 {
+            return Some(false);
+        }
+        if present(50706) {
+            return Some(false);
+        }
+        let photometric = whole(262).and_then(|v| (v.len() == 1).then(|| v[0])).unwrap_or(0);
+        Some(!matches!(photometric, 32803 | 34892))
+    })()
+    .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page() -> Page {
+        Page {
+            width: 10,
+            height: 10,
+            bits: Some(8),
+            spp: 3,
+            sampleformat: Some(1),
+            compression: 1,
+            predictor: 1,
+            planar: 1,
+            fillorder: 1,
+            photometric: 2,
+            imagedepth: 1,
+            tilewidth: 0,
+            tilelength: 0,
+            rowsperstrip: 4,
+            offsets: vec![100, 220, 340],
+            counts: vec![120, 120, 120],
+            extrasamples: vec![],
+            orientation: None,
+            icc: None,
+            ppi: None,
+            subsampling: None,
+            little: true,
+            odd: None,
+        }
+    }
+
+    #[test]
+    fn data_end_like_python() {
+        // Uncompressed strips count as long as their rows: the last strip
+        // (2 rows of 30 bytes) ends at 340 + 60, whatever its count says.
+        assert_eq!(data_end(&page()), 400);
+        let p = Page { compression: 5, ..page() };
+        assert_eq!(data_end(&p), 460);
+        let p = Page { counts: vec![120, 0, 0], ..page() };
+        assert_eq!(data_end(&p), 220);
+        let p = Page { counts: vec![], ..page() };
+        assert_eq!(data_end(&p), 0);
+        let p = Page { tilewidth: 16, tilelength: 16, rowsperstrip: 0, ..page() };
+        assert_eq!(data_end(&p), 460);
+    }
+
+    #[test]
+    fn facts_alpha_and_vips() {
+        let f = facts(&Page { spp: 4, extrasamples: vec![2], ..page() });
+        assert_eq!((f.colours, f.alpha, f.premultiplied, f.vips_ok), (3, Some(3), false, true));
+        let f = facts(&Page { spp: 4, extrasamples: vec![1], ..page() });
+        assert_eq!((f.alpha, f.premultiplied), (Some(3), true));
+        let f = facts(&Page { spp: 4, extrasamples: vec![0], ..page() });
+        assert_eq!((f.alpha, f.vips_ok), (None, false));
+        let f = facts(&Page { spp: 5, extrasamples: vec![0, 2], ..page() });
+        assert_eq!((f.alpha, f.vips_ok), (Some(4), false));
+        let f = facts(&Page { compression: 34712, ..page() });
+        assert!(!f.vips_ok);
+        let f = facts(&Page { orientation: Some(9), ..page() });
+        assert_eq!(f.turn, 1);
+        let f = facts(&Page { orientation: Some(6), photometric: 1, spp: 1, ..page() });
+        assert_eq!((f.turn, f.colours), (6, 1));
+    }
+
+    #[test]
+    fn contiguous_like_tifffile() {
+        let p = Page { offsets: vec![100, 220, 340], counts: vec![120, 120, 60], ..page() };
+        assert!(contiguous(&p));
+        let p = Page { offsets: vec![100, 221, 340], counts: vec![120, 120, 60], ..page() };
+        assert!(!contiguous(&p));
+        let p = Page { offsets: vec![100, 220, 340], counts: vec![120, 120, 120], ..page() };
+        assert!(!contiguous(&p)); // the counts add up to more than the picture
+        let p = Page { offsets: vec![100], counts: vec![1], ..page() };
+        assert!(contiguous(&p));
+        assert_eq!(lcm(2, 128), 128);
+        assert_eq!(lcm(33, 128), 4224);
+        assert_eq!(lcm(128, 128), 128);
+    }
+}

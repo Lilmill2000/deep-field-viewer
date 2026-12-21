@@ -1,0 +1,231 @@
+//! The rare kinds of `formats.READERS` (PHASE5_DESIGN 4.9, P5-8): JPEG XR,
+//! DDS, OpenEXR, Radiance HDR, Photoshop, PFM, PAM, ICO and CUR, PCX and
+//! APNG, each read as Python reads it, by `formats.decode`'s readers for the
+//! kind in their order:
+//!
+//! | kind | Python's readers | here |
+//! |---|---|---|
+//! | jpegxr | imagecodecs (WIC for 8-bit RGB, else jxrlib), WIC | `jxr.rs`: Windows' own codec for every layout, Python's channel rules |
+//! | dds | imagecodecs (bcdec), Pillow | `dds.rs`: bcdec's BC1-BC5 and Pillow's uncompressed layouts, ported |
+//! | exr | imagecodecs (OpenEXR) | `exr.rs`: the `exr` crate, Python's channel choice |
+//! | rgbe | imagecodecs | `rgbe.rs` |
+//! | psd | this viewer's reader, Pillow | `psd.rs` |
+//! | pfm, pam | this viewer's readers (PFM: then Pillow) | `pfm.rs`, `pam.rs` |
+//! | ico, cur | this viewer's icon reader, Pillow, WIC | `icon.rs` |
+//! | pcx | Pillow, then imagecodecs | `pcx.rs` |
+//! | apng | imagecodecs (frame 0), Pillow | the PNG module's decoder (`apng`) |
+//!
+//! Each reader hands back an [`tone::Array`] and the `to_rgb8` settings of
+//! Python's `Decoded`; [`tone::to_rgb8`] brings it to 8-bit RGB on the page.
+//! The varieties of these kinds this version does not read (4.10's partial
+//! drops: DDS compressions other than BC1-BC5, Photoshop's indexed, bitmap
+//! and multichannel modes and ZIP-compressed pictures, OpenEXR compressions
+//! the crate lacks, the JPEG XR layouts Windows' codec finds no frame in)
+//! get the dropped-kind message ([`dropped`]), final. A JPEG XR file cut short is Damaged (4.9's listed
+//! deviation: Python shows what jxrlib decodes of it).
+
+pub mod dds;
+pub mod exr;
+pub mod icon;
+pub mod jxr;
+pub mod pam;
+pub mod pcx;
+pub mod pfm;
+pub mod psd;
+pub mod rgbe;
+pub mod tone;
+
+use std::path::Path;
+use std::sync::atomic::AtomicI32;
+use std::sync::Mutex;
+
+use crate::budget::Budget;
+use crate::error::Error;
+use crate::mapped::Mapped;
+use crate::messages;
+use crate::small::{self, Refused};
+use crate::sniff::Kind;
+use crate::store::{Header, Plan, Whole};
+use crate::BAND;
+
+pub use tone::{to_rgb8, Array, Tone, Values};
+
+/// What a rare reader hands back (`formats.Decoded`).
+pub struct Got {
+    pub array: Array,
+    pub tone: Tone,
+    /// `Decoded.kind`: what the file is, for `how` ("Photoshop (CMYK)"); None: the kind's name.
+    pub kind: Option<String>,
+    /// `Decoded.via`: who really decoded it, when not the reader's usual library.
+    pub via: Option<&'static str>,
+    pub icc: Option<Vec<u8>>,
+    pub warning: Option<String>,
+    /// `Decoded.bits`, when the pixels no longer show it (CMYK brought to RGB).
+    pub bits: Option<u8>,
+}
+
+impl Got {
+    pub fn new(array: Array) -> Got {
+        Got { array, tone: Tone::default(), kind: None, via: None, icc: None, warning: None, bits: None }
+    }
+}
+
+pub type Read = Result<Got, Refused>;
+
+/// The kinds read here.
+pub fn reads(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::JpegXr | Kind::Dds | Kind::Exr | Kind::Rgbe | Kind::Psd | Kind::Pfm | Kind::Pam | Kind::Ico | Kind::Cur | Kind::Pcx
+    )
+}
+
+/// The dropped-kind message for a variety of `kind` this version does not
+/// read: Unreadable, final (PHASE5_DESIGN 4.10).
+pub fn dropped(kind: Kind, variety: &str) -> Refused {
+    let name = kind.display_name().unwrap_or("picture");
+    Refused::Error(Error::unreadable(messages::dropped_kind(name, variety), Vec::<String>::new()).final_())
+}
+
+/// The error for a whole kind this version does not read.
+pub fn dropped_kind(kind: Kind) -> Error {
+    let name = kind.display_name().unwrap_or("picture");
+    Error::unreadable(messages::dropped_kind(name, name), Vec::<String>::new()).final_()
+}
+
+/// One reader: its label in `_unreadable`'s list (`formats._READ`) and the read.
+type Reader<'a> = (&'static str, Box<dyn FnOnce() -> Read + 'a>);
+
+/// `_plan_array` for the kinds read here: `formats.decode`'s readers for
+/// the kind in their order, each one's words kept for `_unreadable` when
+/// all fail; TooBig, MemoryError, Damaged and the dropped-kind message end it.
+pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<(Header, Plan)>, Error> {
+    if !reads(kind) {
+        return Ok(None);
+    }
+    let mut header = Header::new(path, kind);
+    let file = header.file.clone();
+    let name = kind.display_name().unwrap_or("picture");
+    // Every reader here reads the file whole: mapped once. A mapping that
+    // fails is the OS error's own kind, final (PHASE5_DESIGN 6.1 row 5).
+    let data = Mapped::open(&file, budget.ram, name).map_err(|e| match e.kind {
+        crate::ErrorKind::Memory => e,
+        _ => e.final_(),
+    })?;
+    let d: &[u8] = &data;
+    let readers: Vec<Reader<'_>> = match kind {
+        Kind::JpegXr => vec![
+            ("imagecodecs", Box::new(|| jxr::read(d, budget))),
+            ("Windows codecs", Box::new(|| jxr::read_wic(d, budget))),
+        ],
+        Kind::Dds => vec![
+            ("imagecodecs", Box::new(|| dds::read_codec(d, budget))),
+            ("Pillow", Box::new(|| dds::read_pillow(&file, d, budget))),
+        ],
+        Kind::Exr => vec![("imagecodecs", Box::new(|| exr::read(d, budget, &|| data.release(0, d.len()))))],
+        Kind::Rgbe => vec![("imagecodecs", Box::new(|| rgbe::read(d, budget)))],
+        Kind::Psd => vec![
+            ("this viewer's Photoshop reader", Box::new(|| psd::read(d, budget))),
+            ("Pillow", Box::new(|| psd::read_pillow(&file, d, budget))),
+        ],
+        Kind::Pfm => vec![
+            ("this viewer's PFM reader", Box::new(|| pfm::read(d, budget))),
+            ("Pillow", Box::new(|| pfm::read_pillow(&file, d, budget))),
+        ],
+        Kind::Pam => vec![("this viewer's PAM reader", Box::new(|| pam::read(d, budget)))],
+        Kind::Ico | Kind::Cur => vec![
+            ("this viewer's icon reader", Box::new(|| icon::read(d, budget))),
+            ("Pillow", Box::new(|| icon::read_pillow(&file, d, budget))),
+            ("Windows codecs", Box::new(|| icon::read_wic(d, budget))),
+        ],
+        Kind::Pcx => vec![("Pillow", Box::new(|| pcx::read(&file, d, budget)))],
+        _ => unreachable!("reads() lists the kinds"),
+    };
+    let mut said: Vec<String> = Vec::new();
+    for (label, read) in readers {
+        match read() {
+            Ok(got) => {
+                let a = &got.array;
+                if a.width == 0 || a.height == 0 {
+                    // formats.decode's ValueError: the next reader's turn
+                    said.push(format!("{label}: the picture has no pixels"));
+                    continue;
+                }
+                header.width = a.width as u32;
+                header.height = a.height as u32;
+                header.bits = got.bits.unwrap_or_else(|| tone::bits_of(a, got.tone));
+                header.grey = a.channels <= 2;
+                header.icc = got.icc;
+                header.ppi = None;
+                header.band_h = BAND;
+                header.how = format!("{} via {}", got.kind.as_deref().unwrap_or(name), got.via.unwrap_or(label));
+                // The mapping is let go here; the array waits for the load,
+                // which brings it to 8-bit RGB in the frame's own rows.
+                let whole = ArrayPixels { array: Mutex::new(Some(got.array)), tone: got.tone, warning: got.warning };
+                return Ok(Some((header, Plan::Whole { decode: Box::new(whole), scratch: 0 })));
+            }
+            Err(Refused::Said(why)) => said.push(format!("{label}: {why}")),
+            Err(Refused::Unidentified) => said.push(format!("{label}: {}", small::pil::cannot_identify(&file))),
+            // TooBig, MemoryError, Damaged and the dropped-kind message: the answer
+            Err(Refused::Error(e)) => return Err(e.final_()),
+            Err(Refused::Later(why)) => {
+                said.push(why);
+                return Err(Error::unreadable(messages::unreadable_kind(Some(name)), said).fallback());
+            }
+        }
+    }
+    // Every reader gave up: Python's `_unreadable(kind, said)`.
+    Err(Error::unreadable(messages::unreadable_kind(Some(name)), said).final_())
+}
+
+/// A rare reader's array, brought to 8-bit RGB (`to_rgb8`) at the load
+/// straight into the frame's rows, then let go: the picture is never held
+/// twice in 8-bit RGB (Python's `_allocate` keeps `to_rgb8`'s own array).
+struct ArrayPixels {
+    array: Mutex<Option<Array>>,
+    tone: Tone,
+    warning: Option<String>,
+}
+
+impl Whole for ArrayPixels {
+    fn decode(&self, out: &mut [u8], _cancel: &AtomicI32, _workers: usize) -> Result<Option<String>, Error> {
+        let array = self.array.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let Some(a) = array else { return Err(Error::internal("the pixels were handed over already")) };
+        if out.len() != a.width * a.height * 3 {
+            return Err(Error::internal("the pixels and the frame differ in size"));
+        }
+        tone::to_rgb8_into(&a, self.tone, out, a.width * 3);
+        Ok(self.warning.clone())
+    }
+}
+
+/// `_check_room(width, height, native, budget, kind)` (formats.py:233-238).
+pub(crate) fn check_room(width: usize, height: usize, native: usize, budget: Budget, kind: &str) -> Result<(), Refused> {
+    small::check_room(width, height, native, budget, kind)
+}
+
+/// `_slurp`'s size check (formats.py:476-485) for the imagecodecs readers.
+pub(crate) fn slurp_room(data: &[u8], budget: Budget, kind: &str) -> Result<(), Refused> {
+    let limit = (budget.ram as f64 * crate::RAM_SHARE).max(crate::mapped::SLURP_FLOOR as f64);
+    if data.len() as f64 > limit {
+        return Err(Refused::Error(Error::too_big(messages::slurp_too_big(kind, data.len() as u64)).final_()));
+    }
+    Ok(())
+}
+
+/// `formats.incomplete(kind, have, need)`: Damaged (formats.py:1529-1534).
+pub(crate) fn incomplete(kind: &str, have: u64, need: u128) -> Refused {
+    Refused::Error(Error::damaged(messages::incomplete(kind, have, need)))
+}
+
+/// A vector of `n` zeroes, or Python's MemoryError.
+pub(crate) fn zeroed<T: Clone + Default>(n: usize) -> Result<Vec<T>, Refused> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| Refused::Error(Error::memory(messages::NO_MEMORY_TO_READ)))?;
+    v.resize(n, T::default());
+    Ok(v)
+}
+
+pub(crate) fn le32(d: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(d.get(at..at + 4)?.try_into().ok()?))
+}

@@ -1,0 +1,48 @@
+# Builds and tests the native rewrite (native/) on Windows, macOS and Linux.
+# Runs for the work-in-progress branch only; it signs and publishes nothing.
+name: Native
+
+on:
+  push:
+    branches: [native-dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-26, macos-26-intel, ubuntu-24.04, ubuntu-24.04-arm, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v4
+      - name: Versions
+        run: rustup show && cargo --version && cmake --version | head -1
+      - name: Core tests
+        run: cargo test -p dfv_core --release --locked
+      # Being ported: shows what still ties the engine to Windows, and does
+      # not fail the run yet.
+      - name: Assembler
+        continue-on-error: true
+        run: |
+          case "${{ matrix.os }}" in
+            ubuntu-24.04) sudo apt-get update -q && sudo apt-get install -yq nasm ;;
+            macos-26-intel) brew install nasm ;;
+            windows-2025) choco install nasm -y --no-progress && echo "C:/Program Files/NASM" >> "$GITHUB_PATH" ;;
+          esac
+      - name: Engine check (being ported)
+        if: always()
+        continue-on-error: true
+        run: cargo check -p dfv_engine --release --locked --keep-going 2>&1 | tail -80; exit ${PIPESTATUS[0]}

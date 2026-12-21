@@ -1,0 +1,558 @@
+//! Decoding one strip or tile of a TIFF (tifffile's `TiffPage.decode` with
+//! imagecodecs' codecs: design §5.3, and ZSTD from T15), the horizontal
+//! predictor for bytes, and bringing decoded 8-bit samples to 8-bit RGB
+//! (`_tiff_pixels`, imaging.py:489-517, with `to_rgb8`'s alpha step,
+//! Appendix A.4). Other sample types are in `samples.rs`.
+
+use std::mem::MaybeUninit;
+
+use libz_rs_sys as z;
+
+use super::lzw;
+
+/// The compressions read here (tifffile's codes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Codec {
+    /// 1: the bytes as they are.
+    None,
+    /// 5.
+    Lzw,
+    /// 8 (Adobe) and 32946: a zlib stream.
+    Deflate,
+    /// 32773.
+    PackBits,
+    /// 50000 (T15).
+    Zstd,
+    /// 7, and old-style 6 holding whole JPEG streams: each piece is decoded
+    /// by `tiff::jpeg`, never by [`decode`] (and never named by `from_tiff`,
+    /// so the whole-TIFF reader does not take it).
+    Jpeg,
+}
+
+impl Codec {
+    pub fn from_tiff(compression: u64) -> Option<Codec> {
+        Some(match compression {
+            1 => Codec::None,
+            5 => Codec::Lzw,
+            8 | 32946 => Codec::Deflate,
+            32773 => Codec::PackBits,
+            50000 => Codec::Zstd,
+            _ => return None,
+        })
+    }
+}
+
+/// Decode a piece's bytes into `out` (room for the piece's samples, which
+/// is imagecodecs' `out=` size); the answer is how many bytes were written.
+/// What is short of `out.len()` the caller fills with zeros, as tifffile pads
+/// a strip that decodes short.
+pub fn decode(codec: Codec, data: &[u8], out: &mut [u8]) -> Result<usize, String> {
+    match codec {
+        Codec::None => {
+            // tifffile: more bytes than the piece holds are cut off.
+            let n = data.len().min(out.len());
+            out[..n].copy_from_slice(&data[..n]);
+            Ok(n)
+        }
+        Codec::Lzw => lzw::decode(data, out).map_err(|e| e.to_string()),
+        Codec::Deflate => inflate_zlib_into(data, out),
+        Codec::PackBits => packbits(data, out),
+        Codec::Zstd => zstd(data, out),
+        Codec::Jpeg => Err("JPEG pieces are decoded by tiff::jpeg".into()),
+    }
+}
+
+/// How [`zstd`]'s error begins when libzstd might decode the data after
+/// all (the TIFF reader then leaves the file to Python, `needs_fallback`).
+pub const ZSTD_UNSURE: &str = "the ZSTD data's literals don't add up";
+
+/// ZSTD frames into `out`, as imagecodecs' `zstd_decode(data, out=n)`
+/// (libzstd's `ZSTD_decompress`): every byte must belong to a frame, the
+/// frames may not hold more than `out.len()` bytes, and a frame's content
+/// checksum, when it has one, must match.
+pub fn zstd(data: &[u8], out: &mut [u8]) -> Result<usize, String> {
+    use ruzstd::decoding::FrameDecoder;
+    let mut dec = FrameDecoder::new();
+    let n = dec.decode_all(data, out).map_err(|e| {
+        let e = e.to_string();
+        if e.contains("DecodedLiteralCountMismatch")
+            || (e.contains("DecompressLiteralsError") && e.contains("BitstreamReadMismatch"))
+        {
+            // ruzstd checks the literals' count and that their bit stream
+            // ends where it should; libzstd (Python's imagecodecs) decodes
+            // some such damaged blocks anyway, to wrong bytes and no error.
+            // Seen on bit-flipped strips.
+            format!("{ZSTD_UNSURE} ({e})")
+        } else {
+            format!("the ZSTD data can't be decoded ({e})")
+        }
+    })?;
+    if let (Some(said), Some(got)) = (dec.get_checksum_from_data(), dec.get_calculated_checksum()) {
+        if said != got {
+            return Err("the ZSTD data's checksum does not match".into());
+        }
+    }
+    Ok(n)
+}
+
+/// PackBits as libtiff's `PackBitsDecode` decodes a strip for libvips (the
+/// TIFFs Python reads with libvips, `tiff::vips`; P5-7): runs until `out` is
+/// full, the rest of the data not looked at; a run with more than the room
+/// left is cut to it, with the warning "Discarding N bytes to avoid buffer
+/// overrun" (the first such one is put in `warn`); a run the data ends
+/// inside ends the decode. The answer: the bytes written (libtiff's "Not
+/// enough data" error when short of `out`). Checked against libvips 8.18 on
+/// crafted strips (exact, trailing bytes, either run too long, either run
+/// cut, no-op headers), 2026-12-21.
+pub fn libtiff_packbits(data: &[u8], out: &mut [u8], warn: &mut Option<String>) -> usize {
+    let (mut i, mut pos) = (0usize, 0usize);
+    while i < data.len() && pos < out.len() {
+        let n = data[i] as i8 as isize;
+        i += 1;
+        let occ = out.len() - pos;
+        if n < 0 {
+            if n == -128 {
+                continue;
+            }
+            let mut run = (1 - n) as usize;
+            if occ < run {
+                warn.get_or_insert_with(|| format!("Discarding {} bytes to avoid buffer overrun", run - occ));
+                run = occ;
+            }
+            let Some(&b) = data.get(i) else { break };
+            i += 1;
+            out[pos..pos + run].fill(b);
+            pos += run;
+        } else {
+            let mut run = n as usize + 1;
+            if occ < run {
+                warn.get_or_insert_with(|| format!("Discarding {} bytes to avoid buffer overrun", run - occ));
+                run = occ;
+            }
+            if data.len() - i < run {
+                break;
+            }
+            out[pos..pos + run].copy_from_slice(&data[i..i + run]);
+            i += run;
+            pos += run;
+        }
+    }
+    pos
+}
+
+/// zlib data as libtiff's `ZIPDecode` inflates a strip for libvips: until
+/// `out` is full (a stream that goes on past it, or whose checksum is not
+/// there yet, is not looked at further) or the stream ends (short: the
+/// caller's "Not enough data" error). Errors in libtiff's words: zlib's
+/// message for damaged data (the caller adds "Decoding error at scanline
+/// N, "), and "ZLib error: " with zlib's message (none) when the data runs
+/// out or asks for a dictionary. Checked against libvips 8.18, 2026-12-21.
+pub fn libtiff_inflate(data: &[u8], out: &mut [u8]) -> Result<usize, String> {
+    let mut inf = Inflater::new()?;
+    let (mut used, mut made) = (0usize, 0usize);
+    loop {
+        let r = inf.step(data, &mut used, out, &mut made);
+        if r == z::Z_STREAM_END {
+            return Ok(made);
+        }
+        if r == z::Z_DATA_ERROR {
+            return Err(inf.msg());
+        }
+        if r != z::Z_OK {
+            return Err(format!("{LIBTIFF_ZLIB}{}", inf.msg()).trim_end().to_string());
+        }
+        if made == out.len() {
+            return Ok(made);
+        }
+    }
+}
+
+/// How `libtiff_inflate`'s words begin when they are libtiff's whole words.
+pub const LIBTIFF_ZLIB: &str = "ZLib error: ";
+
+/// PackBits as imagecodecs' `packbits_decode(data, out=n)`: a run that needs
+/// bytes the data does not have, or room `out` does not have, is an error;
+/// output shorter than `out` is not.
+pub fn packbits(data: &[u8], out: &mut [u8]) -> Result<usize, String> {
+    let (mut i, mut pos) = (0usize, 0usize);
+    while i < data.len() {
+        let n = data[i] as i8;
+        i += 1;
+        if n >= 0 {
+            let run = n as usize + 1;
+            if i + run > data.len() {
+                if n == 0 && i == data.len() {
+                    break; // imagecodecs: a last byte of 0 ends the data quietly
+                }
+                return Err("the PackBits data is cut short inside a run".into());
+            }
+            if pos + run > out.len() {
+                return Err("the PackBits data holds more than the piece".into());
+            }
+            out[pos..pos + run].copy_from_slice(&data[i..i + run]);
+            i += run;
+            pos += run;
+        } else if n != -128 {
+            let run = 1 - n as isize;
+            let run = run as usize;
+            if i >= data.len() {
+                return Err("the PackBits data is cut short inside a run".into());
+            }
+            if pos + run > out.len() {
+                return Err("the PackBits data holds more than the piece".into());
+            }
+            out[pos..pos + run].fill(data[i]);
+            i += 1;
+            pos += run;
+        }
+    }
+    Ok(pos)
+}
+
+/// A zlib inflate stream, ended when dropped.
+pub(crate) struct Inflater {
+    strm: Box<MaybeUninit<z::z_stream>>,
+}
+
+impl Inflater {
+    fn new() -> Result<Inflater, String> {
+        Inflater::with_bits(15)
+    }
+
+    /// zlib's `windowBits`: 15 a zlib stream, 47 zlib or gzip by its header
+    /// (Python's `zlib.decompressobj(47)`).
+    pub(crate) fn with_bits(bits: i32) -> Result<Inflater, String> {
+        // All-zero is a valid z_stream (null pointers, no allocator callbacks).
+        let mut strm: Box<MaybeUninit<z::z_stream>> = Box::new(MaybeUninit::zeroed());
+        // SAFETY: a zeroed, boxed stream, as zlib's init wants.
+        let r = unsafe {
+            z::inflateInit2_(strm.as_mut_ptr(), bits, z::zlibVersion(), std::mem::size_of::<z::z_stream>() as i32)
+        };
+        if r != z::Z_OK {
+            return Err(format!("inflateInit2 gave {r}"));
+        }
+        Ok(Inflater { strm })
+    }
+
+    /// zlib's message for the last error ("" when it set none).
+    pub(crate) fn msg(&self) -> String {
+        // SAFETY: initialised by inflateInit2_; `msg` is null or a static C string.
+        let s = unsafe { &*self.strm.as_ptr() };
+        if s.msg.is_null() {
+            return String::new();
+        }
+        unsafe { std::ffi::CStr::from_ptr(s.msg) }.to_string_lossy().into_owned()
+    }
+
+    /// One inflate call on `input[*used..]` into `out[*made..]`; moves both on.
+    pub(crate) fn step(&mut self, input: &[u8], used: &mut usize, out: &mut [u8], made: &mut usize) -> i32 {
+        // SAFETY: initialised by inflateInit2_.
+        let s = unsafe { &mut *self.strm.as_mut_ptr() };
+        let ins = (input.len() - *used).min(u32::MAX as usize);
+        let outs = (out.len() - *made).min(u32::MAX as usize);
+        s.next_in = input[*used..].as_ptr() as *mut u8;
+        s.avail_in = ins as u32;
+        s.next_out = out[*made..].as_mut_ptr();
+        s.avail_out = outs as u32;
+        // SAFETY: the pointers and counts describe live parts of `input` and `out`.
+        let r = unsafe { z::inflate(s, z::Z_NO_FLUSH) };
+        *used += ins - s.avail_in as usize;
+        *made += outs - s.avail_out as usize;
+        r
+    }
+}
+
+impl Drop for Inflater {
+    fn drop(&mut self) {
+        // SAFETY: the stream was set up by inflateInit2_.
+        unsafe {
+            z::inflateEnd(self.strm.as_mut_ptr());
+        }
+    }
+}
+
+/// A zlib stream into `out`, as imagecodecs' `deflate_decode(data, out=n)`
+/// (libdeflate's `zlib_decompress`): the header must be valid, the stream
+/// must end and its Adler-32 must match, and it may not hold more than
+/// `out.len()` bytes; bytes after its end are ignored, and output shorter
+/// than `out` is fine.
+pub fn inflate_zlib_into(data: &[u8], out: &mut [u8]) -> Result<usize, String> {
+    let mut inf = Inflater::new()?;
+    let (mut used, mut made) = (0usize, 0usize);
+    let mut spare = [0u8; 1];
+    loop {
+        let r = if made < out.len() {
+            let before = (used, made);
+            let r = inf.step(data, &mut used, out, &mut made);
+            if r != z::Z_STREAM_END && r != z::Z_OK && r != z::Z_BUF_ERROR {
+                return Err(zlib_words(r));
+            }
+            if r != z::Z_STREAM_END && (used, made) == before {
+                return Err("the deflate data is cut short".into());
+            }
+            r
+        } else {
+            // `out` is full: the stream must end here, without another byte.
+            let (before, mut one) = (used, 0usize);
+            let r = inf.step(data, &mut used, &mut spare, &mut one);
+            if one > 0 {
+                return Err("the deflate data holds more than the piece".into());
+            }
+            if r != z::Z_STREAM_END && r != z::Z_OK && r != z::Z_BUF_ERROR {
+                return Err(zlib_words(r));
+            }
+            if r != z::Z_STREAM_END && used == before {
+                return Err("the deflate data is cut short".into());
+            }
+            r
+        };
+        if r == z::Z_STREAM_END {
+            return Ok(made);
+        }
+    }
+}
+
+fn zlib_words(r: i32) -> String {
+    match r {
+        z::Z_DATA_ERROR => "the deflate data is damaged".into(),
+        z::Z_NEED_DICT => "the deflate data asks for a preset dictionary".into(),
+        z::Z_MEM_ERROR => "there is not enough memory to inflate the data".into(),
+        _ => format!("inflate gave {r}"),
+    }
+}
+
+/// Undo TIFF's horizontal predictor (2) for 8-bit samples, in place: `rows`
+/// rows of `cols` pixels of `spp` samples, packed.
+pub fn unpredict8(buf: &mut [u8], rows: usize, cols: usize, spp: usize) {
+    let row = cols * spp;
+    if row == 0 {
+        return;
+    }
+    for r in buf.chunks_exact_mut(row).take(rows) {
+        match spp {
+            3 => {
+                let (mut a, mut b, mut c) = (r[0], r[1], r[2]);
+                for px in r[3..].chunks_exact_mut(3) {
+                    a = a.wrapping_add(px[0]);
+                    b = b.wrapping_add(px[1]);
+                    c = c.wrapping_add(px[2]);
+                    px[0] = a;
+                    px[1] = b;
+                    px[2] = c;
+                }
+            }
+            1 => {
+                let mut a = r[0];
+                for v in r[1..].iter_mut() {
+                    a = a.wrapping_add(*v);
+                    *v = a;
+                }
+            }
+            _ => {
+                for i in spp..row {
+                    r[i] = r[i].wrapping_add(r[i - spp]);
+                }
+            }
+        }
+    }
+}
+
+/// How decoded 8-bit samples become the picture's RGB (`_tiff_pixels` for
+/// uint8, imaging.py:489-517).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pixels {
+    /// Samples per pixel in the file.
+    pub spp: usize,
+    /// Colour samples: 1 (grey, spread over red, green and blue) or 3.
+    pub colours: usize,
+    /// Index of the alpha sample, laid on the page colour.
+    pub alpha: Option<usize>,
+    /// The colour is already multiplied by the alpha (ExtraSamples 1).
+    pub premultiplied: bool,
+}
+
+impl Pixels {
+    /// Whether the samples are the picture already (8-bit RGB, nothing more).
+    pub fn plain(&self) -> bool {
+        self.spp == 3 && self.colours == 3 && self.alpha.is_none()
+    }
+
+    /// One row: `src` holds `cols` pixels of `spp` samples, `dst` `cols` RGB pixels.
+    pub fn row(&self, src: &[u8], dst: &mut [u8], cols: usize) {
+        let spp = self.spp;
+        let src = &src[..cols * spp];
+        let dst = &mut dst[..cols * 3];
+        match (self.colours, self.alpha) {
+            (3, None) => {
+                for (s, d) in src.chunks_exact(spp).zip(dst.chunks_exact_mut(3)) {
+                    d.copy_from_slice(&s[..3]);
+                }
+            }
+            (1, None) => {
+                for (s, d) in src.chunks_exact(spp).zip(dst.chunks_exact_mut(3)) {
+                    d.fill(s[0]);
+                }
+            }
+            (c, Some(a)) => {
+                let page = crate::PAGE;
+                for (s, d) in src.chunks_exact(spp).zip(dst.chunks_exact_mut(3)) {
+                    let al = s[a] as u32;
+                    for k in 0..3 {
+                        let ink = s[if c == 1 { 0 } else { k }] as u32;
+                        let ink = if self.premultiplied { ink.min(al) * 255 } else { ink * al };
+                        d[k] = ((ink + page[k] as u32 * (255 - al) + 127) / 255) as u8;
+                    }
+                }
+            }
+            _ => unreachable!("colours are 1 or 3"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A zlib stream of one stored block holding `data`.
+    fn stored(data: &[u8]) -> Vec<u8> {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &x in data {
+            a = (a + x as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        let n = data.len() as u16;
+        let mut z = vec![0x78, 0x01, 0x01];
+        z.extend_from_slice(&n.to_le_bytes());
+        z.extend_from_slice(&(!n).to_le_bytes());
+        z.extend_from_slice(data);
+        z.extend_from_slice(&(b << 16 | a).to_be_bytes());
+        z
+    }
+
+    #[test]
+    fn inflate_as_libtiff() {
+        let data: Vec<u8> = (0..40u8).collect();
+        let z = stored(&data);
+        let mut out = [0u8; 40];
+        assert_eq!(libtiff_inflate(&z, &mut out), Ok(40));
+        assert_eq!(&out[..], &data[..]);
+        // The strip full: the checksum, cut or longer data are not looked at.
+        assert_eq!(libtiff_inflate(&z[..z.len() - 2], &mut out), Ok(40));
+        assert_eq!(libtiff_inflate(&z, &mut [0u8; 30]), Ok(30));
+        // A wrong checksum is seen when the stream ends with the strip.
+        let mut bad = z.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert_eq!(libtiff_inflate(&bad, &mut out), Err("incorrect data check".into()));
+        // The stream ends early: short, no error (the caller's "Not enough data").
+        assert_eq!(libtiff_inflate(&z, &mut [0u8; 50]), Ok(40));
+        // The data ends inside the stream, or asks for a dictionary.
+        assert_eq!(libtiff_inflate(&z[..20], &mut out), Err("ZLib error:".into()));
+        assert_eq!(libtiff_inflate(&[0x78, 0xBB, 0, 0, 0, 1], &mut out), Err("ZLib error:".into()));
+        assert_eq!(libtiff_inflate(&[0xFF; 8], &mut out), Err("incorrect header check".into()));
+    }
+
+    #[test]
+    fn packbits_as_libtiff() {
+        let mut warn = None;
+        let mut out = [0u8; 6];
+        // Bytes after the full strip are not looked at.
+        assert_eq!(libtiff_packbits(&[2, 1, 2, 3, 0xFE, 9, 0x7F, 0x7F], &mut out, &mut warn), 6);
+        assert_eq!((out, warn.take()), ([1, 2, 3, 9, 9, 9], None));
+        // A run longer than the room left is cut, with the warning.
+        assert_eq!(libtiff_packbits(&[3, 1, 2, 3, 4, 0xFB, 7], &mut out, &mut warn), 6);
+        assert_eq!((out, warn.take()), ([1, 2, 3, 4, 7, 7], Some("Discarding 4 bytes to avoid buffer overrun".into())));
+        assert_eq!(libtiff_packbits(&[3, 1, 2, 3, 4, 3, 5, 6, 7, 8], &mut out, &mut warn), 6);
+        assert_eq!(warn.take(), Some("Discarding 2 bytes to avoid buffer overrun".into()));
+        // A run the data ends inside ends the decode; 0x80 is no run.
+        assert_eq!(libtiff_packbits(&[0x80, 1, 5, 6, 2, 1, 2], &mut out, &mut warn), 2);
+        assert_eq!(libtiff_packbits(&[1, 5, 6, 0xFE], &mut out, &mut warn), 2);
+        assert_eq!(warn, None);
+    }
+
+    #[test]
+    fn packbits_like_imagecodecs() {
+        let mut out = [0u8; 8];
+        assert_eq!(packbits(b"\x02abc\xfdz\x80", &mut out), Ok(7));
+        assert_eq!(&out[..7], b"abczzzz");
+        assert_eq!(packbits(b"", &mut out), Ok(0));
+        assert!(packbits(b"\x05ab", &mut out).is_err()); // literal cut short
+        assert!(packbits(b"\xfe", &mut out).is_err()); // repeat with no byte
+        assert_eq!(packbits(b"\x00a\x00", &mut out), Ok(1)); // a last 0 is ignored ...
+        assert!(packbits(b"\x00a\x01", &mut out).is_err()); // ... any other last header is not
+        assert!(packbits(b"\x05", &mut out).is_err());
+        let mut two = [0u8; 2];
+        assert_eq!(packbits(b"\x01ab\x80", &mut two), Ok(2)); // a no-op after the end is fine
+        assert!(packbits(b"\x01ab\x00c", &mut two).is_err()); // more than the piece
+        assert!(packbits(b"\xfda", &mut two).is_err());
+    }
+
+    #[test]
+    fn predictor_rgb_grey_and_four() {
+        let mut rgb = vec![10, 20, 30, 1, 2, 3, 255, 255, 255];
+        unpredict8(&mut rgb, 1, 3, 3);
+        assert_eq!(rgb, vec![10, 20, 30, 11, 22, 33, 10, 21, 32]);
+        let mut grey = vec![5, 1, 1, 254, 9, 9];
+        unpredict8(&mut grey, 2, 3, 1);
+        assert_eq!(grey, vec![5, 6, 7, 254, 7, 16]);
+        let mut four = vec![1, 2, 3, 4, 1, 1, 1, 1];
+        unpredict8(&mut four, 1, 2, 4);
+        assert_eq!(four, vec![1, 2, 3, 4, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn pixels_alpha_on_the_page() {
+        // to_rgb8: (ink*a + 255*(255-a) + 127) // 255; premultiplied: min(ink, a)*255.
+        let p = Pixels { spp: 4, colours: 3, alpha: Some(3), premultiplied: false };
+        let mut d = [0u8; 3];
+        p.row(&[100, 0, 255, 128], &mut d, 1);
+        let f = |ink: u32, a: u32| ((ink * a + 255 * (255 - a) + 127) / 255) as u8;
+        assert_eq!(d, [f(100, 128), f(0, 128), f(255, 128)]);
+        let p = Pixels { premultiplied: true, ..p };
+        p.row(&[200, 0, 50, 100], &mut d, 1);
+        let g = |ink: u32, a: u32| ((ink.min(a) * 255 + 255 * (255 - a) + 127) / 255) as u8;
+        assert_eq!(d, [g(200, 100), g(0, 100), g(50, 100)]);
+        let grey_alpha = Pixels { spp: 2, colours: 1, alpha: Some(1), premultiplied: false };
+        grey_alpha.row(&[40, 0], &mut d, 1);
+        assert_eq!(d, [255, 255, 255]);
+        let extra = Pixels { spp: 4, colours: 3, alpha: None, premultiplied: false };
+        extra.row(&[1, 2, 3, 99], &mut d, 1);
+        assert_eq!(d, [1, 2, 3]);
+        let grey = Pixels { spp: 1, colours: 1, alpha: None, premultiplied: false };
+        grey.row(&[77], &mut d, 1);
+        assert_eq!(d, [77, 77, 77]);
+    }
+
+    #[test]
+    fn zlib_like_libdeflate() {
+        // A stored block: "hello", with its Adler-32.
+        let data = b"hello";
+        let mut stream = vec![0x78, 0x01, 0x01, 0x05, 0x00, 0xfa, 0xff];
+        stream.extend_from_slice(data);
+        let adler = {
+            let (mut a, mut b) = (1u32, 0u32);
+            for &c in data {
+                a = (a + c as u32) % 65521;
+                b = (b + a) % 65521;
+            }
+            (b << 16) | a
+        };
+        stream.extend_from_slice(&adler.to_be_bytes());
+        let mut out = [0u8; 8];
+        assert_eq!(inflate_zlib_into(&stream, &mut out), Ok(5));
+        let mut exact = [0u8; 5];
+        assert_eq!(inflate_zlib_into(&stream, &mut exact), Ok(5));
+        let mut small = [0u8; 4];
+        assert!(inflate_zlib_into(&stream, &mut small).is_err());
+        let mut junk = stream.clone();
+        junk.extend_from_slice(b"junk");
+        assert_eq!(inflate_zlib_into(&junk, &mut out), Ok(5));
+        assert!(inflate_zlib_into(&stream[..stream.len() - 4], &mut out).is_err()); // no Adler-32
+        let mut bad = stream.clone();
+        let n = bad.len();
+        bad[n - 1] ^= 1;
+        assert!(inflate_zlib_into(&bad, &mut out).is_err());
+        assert!(inflate_zlib_into(&stream[..6], &mut out).is_err()); // cut
+        assert!(inflate_zlib_into(b"", &mut out).is_err());
+        assert!(inflate_zlib_into(&stream[2..], &mut out).is_err()); // no header
+    }
+}

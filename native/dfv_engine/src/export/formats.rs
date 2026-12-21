@@ -1,0 +1,572 @@
+//! The formats a picture is saved in, and their rules (PHASE2_DESIGN §4.3,
+//! §4.4): `formats.SAVE` as data (formats.py:2289-2326), `EXT_TO_KEY`,
+//! `STREAMED`, `BANDED`, `saver`, `imaging.check_size`, `check_memory` and
+//! `_memory_error` (imaging.py:2319-2385), and the encoder settings
+//! (formats.py:2359-2512).
+//!
+//! Every text is Python's, word for word. Only JPEG, PNG and TIFF drive an
+//! encoder in Phase 2; the other rows are data with tests, for the libvips
+//! and libjxl work to come.
+
+use std::path::Path;
+
+use crate::error::Error;
+use crate::text::{round_half_even, size_words, thousands};
+use crate::RAM_SHARE;
+
+/// One row of `formats.SAVE` (`formats.SaveFormat`, formats.py:2252-2279).
+#[derive(Debug, PartialEq)]
+pub struct SaveFormat {
+    pub key: &'static str,
+    /// Shown in the format list.
+    pub label: &'static str,
+    /// The file extension written.
+    pub ext: &'static str,
+    /// "vips": streamed by libvips; "array": handed the pixels.
+    pub saver: &'static str,
+    /// Default quality (1-100) when the format is lossy, else 0.
+    pub quality: u8,
+    /// A lossy format that can also be saved without loss.
+    pub lossless: bool,
+    /// Can carry a colour profile.
+    pub icc: bool,
+    /// False: the lossless kind can't carry one.
+    pub lossless_icc: bool,
+    /// The format's own limit in pixels a side, 0 = none that matters.
+    pub max_side: u64,
+    /// The format's own limit on width x height, 0 = none.
+    pub max_pixels: u64,
+    /// The same for the lossy kind only.
+    pub lossy_max_pixels: u64,
+    /// What the encoder takes while it works, in times the raw pixels.
+    pub memory: f64,
+    /// The same for the lossless kind, where that differs.
+    pub memory_lossless: f64,
+    /// False: the encoder can't be stopped part-way.
+    pub can_cancel: bool,
+    /// Shown under the format list.
+    pub note: &'static str,
+}
+
+impl SaveFormat {
+    /// 'TIFF' from 'TIFF (lossless, LZW)': the format's name inside a sentence.
+    pub fn name(&self) -> &'static str {
+        self.label.split(" (").next().unwrap_or(self.label)
+    }
+
+    /// Whether a file of this format (lossless or not) carries a profile.
+    pub fn carries_profile(&self, lossless: bool) -> bool {
+        self.icc && (self.lossless_icc || !lossless)
+    }
+
+    /// Bytes the encoder needs for a picture of `raw` bytes, on top of the
+    /// pixels themselves.
+    pub fn working_memory(&self, raw: f64, lossless: bool) -> f64 {
+        raw * if lossless && self.memory_lossless != 0.0 { self.memory_lossless } else { self.memory }
+    }
+}
+
+const fn row(key: &'static str, label: &'static str, ext: &'static str, saver: &'static str) -> SaveFormat {
+    SaveFormat {
+        key,
+        label,
+        ext,
+        saver,
+        quality: 0,
+        lossless: false,
+        icc: false,
+        lossless_icc: true,
+        max_side: 0,
+        max_pixels: 0,
+        lossy_max_pixels: 0,
+        memory: 0.0,
+        memory_lossless: 0.0,
+        can_cancel: true,
+        note: "",
+    }
+}
+
+/// `formats.SAVE`, in its order (formats.py:2289-2326).
+pub static SAVE: [SaveFormat; 16] = [
+    SaveFormat {
+        quality: 95,
+        icc: true,
+        max_side: 65500,
+        note: "Opens everywhere. What print labs expect.",
+        ..row("jpeg", "JPEG", ".jpg", "vips")
+    },
+    SaveFormat { icc: true, memory: 0.3, note: "Lossless. Written on all CPU cores.", ..row("png", "PNG (lossless)", ".png", "array") },
+    SaveFormat {
+        icc: true,
+        memory: 0.2,
+        note: "Lossless. The safest choice for very large images.",
+        ..row("tiff", "TIFF (lossless, LZW)", ".tif", "array")
+    },
+    SaveFormat {
+        quality: 90,
+        lossless: true,
+        icc: true,
+        max_side: 16383,
+        lossy_max_pixels: 150_000_000,
+        memory: 1.5,
+        memory_lossless: 11.0,
+        note: "Small files for the web. At most 16,383 px a side; lossy at most 150 megapixels.",
+        ..row("webp", "WebP", ".webp", "vips")
+    },
+    SaveFormat {
+        quality: 90,
+        lossless: true,
+        memory: 2.3,
+        memory_lossless: 2.5,
+        can_cancel: false,
+        note: "Smaller than JPEG at the same quality, or lossless. Newer apps only.",
+        ..row("jxl", "JPEG XL", ".jxl", "array")
+    },
+    SaveFormat {
+        quality: 90,
+        lossless: true,
+        icc: true,
+        lossless_icc: false,
+        max_side: 16384,
+        memory: 14.5,
+        memory_lossless: 14.5,
+        note: "Very small files. Slow to write.",
+        ..row("avif", "AVIF", ".avif", "vips")
+    },
+    SaveFormat {
+        quality: 90,
+        lossless: true,
+        memory: 11.0,
+        can_cancel: false,
+        note: "Used in archives, cinema and medical imaging.",
+        ..row("jp2", "JPEG 2000", ".jp2", "array")
+    },
+    SaveFormat { quality: 90, max_side: 65535, memory: 0.7, can_cancel: false, ..row("jxr", "JPEG XR", ".jxr", "array") },
+    SaveFormat {
+        max_side: 65535,
+        memory: 4.0,
+        can_cancel: false,
+        note: "Only 256 colours: photos will show banding.",
+        ..row("gif", "GIF (256 colours)", ".gif", "array")
+    },
+    SaveFormat { max_side: 32767, ..row("bmp", "BMP (uncompressed)", ".bmp", "array") },
+    SaveFormat { max_side: 65535, ..row("tga", "TGA (uncompressed)", ".tga", "array") },
+    SaveFormat { max_pixels: 399_999_999, memory: 1.6, can_cancel: false, ..row("qoi", "QOI (lossless, fast)", ".qoi", "array") },
+    row("ppm", "PPM (uncompressed)", ".ppm", "array"),
+    SaveFormat { note: "8-bit RGB cube for astronomy software.", ..row("fits", "FITS (astronomy)", ".fits", "array") },
+    SaveFormat {
+        quality: 95,
+        max_side: 65500,
+        memory: 1.5,
+        can_cancel: false,
+        note: "A single page at the size and PPI chosen.",
+        ..row("pdf", "PDF (one page)", ".pdf", "array")
+    },
+    SaveFormat { note: "Shrunk onto a square 256 px icon.", ..row("ico", "ICO (Windows icon)", ".ico", "array") },
+];
+
+/// `formats.SAVE[key]`.
+pub fn save(key: &str) -> Option<&'static SaveFormat> {
+    SAVE.iter().find(|f| f.key == key)
+}
+
+/// `formats.EXT_TO_KEY` (formats.py:2327-2329), in its order.
+pub const EXT_TO_KEY: [(&str, &str); 25] = [
+    (".jpg", "jpeg"),
+    (".png", "png"),
+    (".tif", "tiff"),
+    (".webp", "webp"),
+    (".jxl", "jxl"),
+    (".avif", "avif"),
+    (".jp2", "jp2"),
+    (".jxr", "jxr"),
+    (".gif", "gif"),
+    (".bmp", "bmp"),
+    (".tga", "tga"),
+    (".qoi", "qoi"),
+    (".ppm", "ppm"),
+    (".fits", "fits"),
+    (".pdf", "pdf"),
+    (".ico", "ico"),
+    (".jpeg", "jpeg"),
+    (".jpe", "jpeg"),
+    (".jfif", "jpeg"),
+    (".tiff", "tiff"),
+    (".fit", "fits"),
+    (".fts", "fits"),
+    (".j2k", "jp2"),
+    (".wdp", "jxr"),
+    (".hdp", "jxr"),
+];
+
+/// Formats libvips writes a strip at a time, however big (formats.py:2331).
+pub const STREAMED: [&str; 3] = ["tiff", "png", "jpeg"];
+/// Formats written from the array a band at a time (formats.py:2332).
+pub const BANDED: [&str; 6] = ["png", "fits", "jpeg", "bmp", "tga", "ppm"];
+
+/// `formats.format_for_path`: the SaveFormat a file name's extension asks
+/// for, or None. ntpath's `splitext` looks only at the separators, not at a
+/// drive ("C:.png" has the extension ".png"), and leading dots belong to
+/// the name.
+pub fn format_for_path(path: &Path) -> Option<&'static SaveFormat> {
+    let s = path.to_string_lossy();
+    let name = s.rsplit(['\\', '/']).next().unwrap_or(&s);
+    let dot = name.rfind('.')?;
+    if name[..dot].chars().all(|c| c == '.') {
+        return None;
+    }
+    let ext = name[dot..].to_lowercase();
+    let key = EXT_TO_KEY.iter().find(|(e, _)| *e == ext)?.1;
+    save(key)
+}
+
+/// `formats.saver`: how a picture held in memory is written. JPEG is an
+/// "array" format while dfv_core has its JPEG encoder, which the native
+/// engine always has.
+pub fn saver(fmt: &SaveFormat) -> &'static str {
+    if fmt.key == "jpeg" {
+        "array"
+    } else {
+        fmt.saver
+    }
+}
+
+/// `imaging.IN_RAM_LIMIT` (imaging.py:170): the largest picture an export
+/// builds in memory, in bytes; None, as big as the free memory allows.
+pub const IN_RAM_LIMIT: Option<u64> = None;
+
+/// `imaging._over_limit`: whether `count` bytes of pixels are more than
+/// IN_RAM_LIMIT, when that is set.
+pub fn over_limit(count: f64) -> bool {
+    IN_RAM_LIMIT.is_some_and(|limit| count > limit as f64)
+}
+
+/// `imaging.check_size`: Err (a ValueError) when a format can't hold a
+/// picture this big. `lossless`: None when it isn't decided yet.
+pub fn check_size(fmt: &SaveFormat, width: u64, height: u64, lossless: Option<bool>) -> Result<(), Error> {
+    let (w, h) = (width as i128, height as i128);
+    let name = fmt.name();
+    if fmt.max_side != 0 && width.max(height) > fmt.max_side {
+        return Err(Error::value(format!(
+            "{name} can't hold more than {} px on a side (this is {} x {}). Use TIFF or PNG, or a smaller size.",
+            thousands(fmt.max_side as i128),
+            thousands(w),
+            thousands(h)
+        )));
+    }
+    if fmt.max_pixels != 0 && w * h > fmt.max_pixels as i128 {
+        return Err(Error::value(format!(
+            "{name} can't hold more than {} pixels in all (this is {} x {} = {}). Use TIFF or PNG, or a smaller size.",
+            thousands(fmt.max_pixels as i128),
+            thousands(w),
+            thousands(h),
+            thousands(w * h)
+        )));
+    }
+    let lossy = match lossless {
+        Some(l) => !(l && fmt.lossless),
+        None => !fmt.lossless,
+    };
+    if lossy && fmt.lossy_max_pixels != 0 && w * h > fmt.lossy_max_pixels as i128 {
+        let instead = if fmt.lossless { "Tick Lossless, or use " } else { "Use " };
+        return Err(Error::value(format!(
+            "Lossy {name} can't hold more than {} million pixels (this is {} x {} = {} million): its encoder gives up \
+             on pictures this big. {instead}JPEG or AVIF, or save a smaller size.",
+            millions(fmt.lossy_max_pixels as f64 / 1e6),
+            thousands(w),
+            thousands(h),
+            millions((w * h) as f64 / 1e6)
+        )));
+    }
+    Ok(())
+}
+
+/// `f"{x:,.0f}"`: rounded half to even (on the exact binary value, as
+/// Python's formatting does), with thousands separators.
+fn millions(x: f64) -> String {
+    thousands(round_half_even(x) as i128)
+}
+
+/// `imaging._memory_error`: the ValueError for a save that needs more
+/// memory than is free; it names the formats that would work.
+/// `available_ram`: what `imaging.available_ram()` says.
+pub fn memory_error(fmt: &SaveFormat, width: u64, height: u64, lossless: bool, need: f64, available_ram: u64) -> Error {
+    let others: Vec<&str> = STREAMED
+        .iter()
+        .filter_map(|key| save(key))
+        .filter(|other| check_size(other, width, height, None).is_ok())
+        .filter(|other| !std::ptr::eq(*other, fmt))
+        .map(|other| other.name())
+        .collect();
+    let used = match others.as_slice() {
+        [] => String::new(), // (cannot happen: TIFF and PNG have no limits)
+        [one] => one.to_string(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    };
+    let kind = format!("{}{}", if lossless && fmt.lossless { "lossless " } else { "" }, fmt.name());
+    let spare = available_ram as f64 * RAM_SHARE;
+    let short = match IN_RAM_LIMIT {
+        Some(limit) if need <= spare => {
+            format!("more than this viewer builds in memory for one file ({} of pixels)", size_words(limit as f64))
+        }
+        _ => format!("but only {} can be spared right now", size_words(spare.max(0.0))),
+    };
+    Error::value(format!(
+        "Saving this as {kind} ({} x {} px) takes about {} of memory, {short}. {used} can be written however big \
+         the picture is: use {} instead, or save a smaller size.",
+        thousands(width as i128),
+        thousands(height as i128),
+        size_words(need),
+        if others.len() == 1 { "that" } else { "one of those" }
+    ))
+}
+
+/// `imaging.check_memory`: Err when there isn't the free memory to save a
+/// picture this big in this format. `built`: the picture has to be made
+/// first (resampled, turned or converted). `available_ram`: what
+/// `imaging.available_ram()` says.
+pub fn check_memory(
+    fmt: &SaveFormat,
+    width: u64,
+    height: u64,
+    lossless: bool,
+    built: bool,
+    available_ram: u64,
+) -> Result<(), Error> {
+    let raw = width as f64 * height as f64 * 3.0;
+    let lossless = lossless && fmt.lossless;
+    if STREAMED.contains(&fmt.key) {
+        return Ok(());
+    }
+    let held = if built && saver(fmt) == "array" { raw } else { 0.0 };
+    let need = fmt.working_memory(raw, lossless) + held;
+    if over_limit(held) || need > available_ram as f64 * RAM_SHARE {
+        return Err(memory_error(fmt, width, height, lossless, need, available_ram));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Encoder settings (formats.py:2359-2512)
+// ---------------------------------------------------------------------------
+
+/// Quality from which optimised Huffman tables are worth their time (libvips' road).
+pub const JPEG_OPTIMIZE_FROM: i64 = 98;
+/// Pixels; a bigger picture is never given them (libvips' road).
+pub const JPEG_OPTIMIZE_MAX: i64 = 50_000_000;
+/// zlib level of the Python PNG writer and libvips.
+pub const PNG_LEVEL: i64 = 6;
+/// dfv_core's PNG writer effort, 1 (fastest) to 9 (smallest).
+pub const PNG_EFFORT: i64 = 5;
+/// Raw bytes from which a TIFF is written as BigTIFF.
+pub const TIFF_CLASSIC_MAX: u64 = 2_800_000_000;
+/// Lossless WebP: libwebp's effort setting, not a quality.
+pub const WEBP_LOSSLESS_Q: i64 = 0;
+/// Pixels up to which a lossless JPEG 2000 is read back before it is kept.
+pub const JP2_CHECK_MAX: i64 = 64_000_000;
+/// Lossy JPEG XL effort.
+pub const JXL_EFFORT: i64 = 5;
+/// Lossless JPEG XL effort.
+pub const JXL_LOSSLESS_EFFORT: i64 = 3;
+/// Lossy AVIF effort.
+pub const AVIF_EFFORT: i64 = 3;
+/// Lossless AVIF effort.
+pub const AVIF_LOSSLESS_EFFORT: i64 = 2;
+/// Side of the nine tiles jp2_level measures.
+pub const JP2_SAMPLE: i64 = 768;
+/// px: a JPEG XR no wider needs JXR_NARROW_LEVEL at least.
+pub const JXR_NARROW: i64 = 16;
+/// Just above the level where jxrlib starts subsampling the colour.
+pub const JXR_NARROW_LEVEL: f64 = 0.51;
+
+/// One quality scale for every lossy format (formats.py:2382).
+pub const Q_KNOTS: [f64; 9] = [1.0, 30.0, 50.0, 70.0, 80.0, 90.0, 95.0, 98.0, 100.0];
+
+/// Each format's own setting at the Q_KNOTS (formats.py:2383-2388).
+pub const NATIVE_QUALITY: [(&str, [f64; 9]); 4] = [
+    ("webp", [1.0, 35.0, 70.0, 82.0, 86.0, 92.0, 95.0, 99.0, 100.0]),
+    ("avif", [1.0, 30.0, 43.0, 55.0, 66.0, 80.0, 88.0, 95.0, 100.0]),
+    ("jxr", [0.02, 0.21, 0.42, 0.53, 0.62, 0.77, 0.84, 0.92, 0.98]),
+    ("jxl", [15.0, 6.1, 3.75, 2.4, 1.8, 1.05, 0.55, 0.28, 0.10]),
+];
+
+/// `np.interp(x, xp, fp)` as numpy computes it (compiled_base.c,
+/// `arr_interp`): the end values outside, `fp[j]` on a knot, else
+/// `slope * (x - xp[j]) + fp[j]`.
+fn interp(x: f64, xp: &[f64], fp: &[f64]) -> f64 {
+    let n = xp.len();
+    if x < xp[0] {
+        return fp[0];
+    }
+    if x > xp[n - 1] {
+        return fp[n - 1];
+    }
+    // The j with xp[j] <= x < xp[j+1], or n-1 at the last knot.
+    let j = xp.iter().rposition(|&k| k <= x).unwrap_or(0);
+    if j == n - 1 || xp[j] == x {
+        return fp[j];
+    }
+    let slope = (fp[j + 1] - fp[j]) / (xp[j + 1] - xp[j]);
+    slope * (x - xp[j]) + fp[j]
+}
+
+/// `formats.native_quality`: the setting format `key`'s own encoder needs
+/// for quality q (clamped to 1-100). None for a key without a table.
+pub fn native_quality(key: &str, q: f64) -> Option<f64> {
+    let table = &NATIVE_QUALITY.iter().find(|(k, _)| *k == key)?.1;
+    Some(interp(q.max(1.0).min(100.0), &Q_KNOTS, table))
+}
+
+/// A setting's value, as the Python dicts hold them.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Setting {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(&'static str),
+}
+
+impl Setting {
+    /// Python's `type(v).__name__`.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Setting::Int(_) => "int",
+            Setting::Float(_) => "float",
+            Setting::Bool(_) => "bool",
+            Setting::Str(_) => "str",
+        }
+    }
+}
+
+/// A settings dict, in its order.
+pub type Settings = Vec<(&'static str, Setting)>;
+
+/// Python's `round(x)` of a float, as an int.
+fn round_int(x: f64) -> i64 {
+    round_half_even(x) as i64
+}
+
+/// `formats.jpeg_settings` (libvips' jpegsave).
+pub fn jpeg_settings(q: i64, pixels: i64) -> Settings {
+    vec![
+        ("Q", Setting::Int(q)),
+        ("subsample_mode", Setting::Str("off")),
+        ("optimize_coding", Setting::Bool(q >= JPEG_OPTIMIZE_FROM && pixels <= JPEG_OPTIMIZE_MAX)),
+    ]
+}
+
+/// `formats.jpeg_parallel_settings`: the same JPEG, written by
+/// jpeg_parallel (quality, 4:4:4, tables always optimised).
+pub fn jpeg_parallel_settings(q: i64, pixels: i64) -> Settings {
+    let vips = jpeg_settings(q, pixels);
+    let off = vips[1].1 == Setting::Str("off");
+    vec![
+        ("quality", vips[0].1.clone()),
+        ("subsampling", Setting::Str(if off { "444" } else { "420" })),
+        ("optimize", Setting::Bool(true)),
+    ]
+}
+
+/// `formats.webp_settings`.
+pub fn webp_settings(q: i64, lossless: bool) -> Settings {
+    if lossless {
+        return vec![
+            ("lossless", Setting::Bool(true)),
+            ("Q", Setting::Int(WEBP_LOSSLESS_Q)),
+            ("effort", Setting::Int(2)),
+        ];
+    }
+    vec![
+        ("Q", Setting::Int(round_int(native_quality("webp", q as f64).unwrap_or(0.0)))),
+        ("effort", Setting::Int(2)),
+    ]
+}
+
+/// `formats.avif_settings`.
+pub fn avif_settings(q: i64, lossless: bool) -> Settings {
+    if lossless {
+        return vec![
+            ("compression", Setting::Str("av1")),
+            ("lossless", Setting::Bool(true)),
+            ("effort", Setting::Int(AVIF_LOSSLESS_EFFORT)),
+            ("subsample_mode", Setting::Str("off")),
+        ];
+    }
+    vec![
+        ("compression", Setting::Str("av1")),
+        ("Q", Setting::Int(round_int(native_quality("avif", q as f64).unwrap_or(0.0)))),
+        ("effort", Setting::Int(AVIF_EFFORT)),
+        ("subsample_mode", Setting::Str("off")),
+    ]
+}
+
+/// `formats.jxl_distance`: libjxl's distance for this app's quality.
+pub fn jxl_distance(q: i64) -> f64 {
+    native_quality("jxl", q as f64).unwrap_or(0.0)
+}
+
+/// `formats.jxl_settings`.
+pub fn jxl_settings(q: i64, lossless: bool) -> Settings {
+    if lossless || q >= 100 {
+        return vec![("lossless", Setting::Bool(true)), ("effort", Setting::Int(JXL_LOSSLESS_EFFORT))];
+    }
+    vec![("distance", Setting::Float(jxl_distance(q))), ("effort", Setting::Int(JXL_EFFORT))]
+}
+
+/// `formats.jxr_settings`.
+pub fn jxr_settings(q: i64) -> Settings {
+    let level = if q >= 100 { 1.0 } else { native_quality("jxr", q as f64).unwrap_or(0.0) };
+    vec![("level", Setting::Float(level))]
+}
+
+/// `formats.pdf_settings`: the page is a JPEG, 4:4:4.
+pub fn pdf_settings(q: i64) -> Settings {
+    vec![("quality", Setting::Int(q)), ("subsampling", Setting::Int(0))]
+}
+
+/// `formats.tiff_strip_rows`: about 4 MB a strip, in a height the loader's
+/// 128-row bands divide evenly (formats.py:2508-2512).
+pub fn tiff_strip_rows(width: u64) -> u64 {
+    let rows = (4u64 << 20) / (width * 3);
+    if rows >= 128 {
+        512.min(rows / 128 * 128)
+    } else {
+        let bits = 64 - rows.max(1).leading_zeros();
+        16.max(1u64 << (bits - 1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sixteen_rows_with_unique_keys_and_extensions() {
+        for (i, f) in SAVE.iter().enumerate() {
+            assert!(SAVE[..i].iter().all(|g| g.key != f.key && g.ext != f.ext), "{}", f.key);
+            assert_eq!(EXT_TO_KEY[i].0, f.ext);
+            assert_eq!(EXT_TO_KEY[i].1, f.key);
+        }
+        assert_eq!(save("tiff").unwrap().name(), "TIFF");
+        assert_eq!(save("gif").unwrap().name(), "GIF");
+        assert!(save("raw").is_none());
+    }
+
+    #[test]
+    fn jpeg_side_limit_text() {
+        let e = check_size(save("jpeg").unwrap(), 65501, 2, None).unwrap_err();
+        assert_eq!(
+            e.reason,
+            "JPEG can't hold more than 65,500 px on a side (this is 65,501 x 2). Use TIFF or PNG, or a smaller size."
+        );
+        assert!(check_size(save("jpeg").unwrap(), 65500, 65500, None).is_ok());
+    }
+
+    #[test]
+    fn strip_rows() {
+        assert_eq!(tiff_strip_rows(1), 512);
+        assert_eq!(tiff_strip_rows(10922), 128);
+        assert_eq!(tiff_strip_rows(10923), 64);
+        assert_eq!(tiff_strip_rows(1_000_000), 16);
+    }
+}

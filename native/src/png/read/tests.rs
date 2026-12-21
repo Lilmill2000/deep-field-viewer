@@ -1330,3 +1330,15 @@ fn rows_the_file_cannot_hold_are_refused_before_memory_is_taken() {
         assert!(r.px.chunks(3).all(|p| p == [1, 2, 3]));
     }
 }
+
+/// P4-14: below `MIN_POOL` usable CPUs only big pictures take the parallel
+/// road (it pays there: carina.png 0.55 to 0.34 s on 2 CPUs); from
+/// `MIN_POOL` up, as before.
+#[test]
+fn a_small_pc_inflates_only_big_pictures_in_pieces() {
+    assert_eq!(par_min_for(1), 128 << 20);
+    assert_eq!(par_min_for(2), 128 << 20);
+    assert_eq!(par_min_for(3), 128 << 20);
+    assert_eq!(par_min_for(4), 4 << 20);
+    assert_eq!(par_min_for(32), 4 << 20);
+}

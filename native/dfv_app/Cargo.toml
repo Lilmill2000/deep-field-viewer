@@ -1,0 +1,47 @@
+[package]
+name = "dfv_app"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Deep Field Viewer, native: the viewer window (Phase 3) and the command line (Phase 2)"
+publish = false
+
+[[bin]]
+name = "dfv_app"
+path = "src/main.rs"
+
+[dependencies]
+dfv_engine = { path = "../dfv_engine" }
+dfv_core = { path = ".." }
+
+[dependencies.windows]
+version = "=0.101.0"            # the version already in the lock (dfv_engine's)
+default-features = false
+features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",         # CreateFileW (CONOUT$), GetFileType
+    "Win32_System_Console",             # AttachConsole, GetStdHandle, SetStdHandle, SetConsoleCtrlHandler
+    "Win32_System_Threading",           # GetProcessTimes, GetCurrentProcess; the hand-off's CreateProcessW, events
+    "Win32_System_Memory",              # the picture's named section (viewer/section.rs): CreateFileMappingW, MapViewOfFile
+    "Win32_System_ProcessStatus",       # K32GetProcessMemoryInfo (--trace)
+    "Win32_System_Diagnostics_ToolHelp", # the test pipe's `cpu`: the process's threads (P4-1; kernel32)
+    "Win32_System_SystemInformation",   # GetSystemTimePreciseAsFileTime (--trace)
+    # The viewer (PHASE3_DESIGN 1.2): only user32, gdi32 and dwmapi are linked
+    # at start-up; anything else is loaded on first use (viewer/lazy.rs).
+    "Win32_UI_WindowsAndMessaging",     # the window, messages, timers, placement, cursors
+    "Win32_UI_Input_KeyboardAndMouse",  # GetKeyState, SetCapture, ReleaseCapture, TrackMouseEvent (user32)
+    "Win32_UI_Controls",                # tooltip types and messages only: comctl32 itself through lazy.rs
+    "Win32_Graphics_Gdi",               # BeginPaint, SetDIBitsToDevice, CreateDIBSection, MonitorFromRect
+    "Win32_Graphics_Dwm",               # DwmSetWindowAttribute, DwmFlush
+    "Win32_UI_HiDpi",                   # SetProcessDpiAwarenessContext, GetDpiForWindow
+    "Win32_System_LibraryLoader",       # GetModuleHandleW; LoadLibraryExW + GetProcAddress (lazy.rs)
+    # The open dialog (viewer/input.rs): COM types and vtables only; ole32 and
+    # shell32 themselves through lazy.rs.
+    "Win32_UI_Shell",                   # IFileOpenDialog, IShellItem, FileOpenDialog
+    "Win32_UI_Shell_Common",            # COMDLG_FILTERSPEC
+    "Win32_System_Com",                 # (the vtables' COM fields)
+    # The test pipe (viewer/testctl.rs, DFV_TEST=1 only): kernel32 named pipes.
+    "Win32_System_Pipes",               # CreateNamedPipeW, ConnectNamedPipe, DisconnectNamedPipe
+    "Win32_System_IO",                  # OVERLAPPED (in ConnectNamedPipe's signature)
+    "Win32_Security",                   # SECURITY_ATTRIBUTES (in CreateNamedPipeW's signature)
+]

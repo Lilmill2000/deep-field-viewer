@@ -1,0 +1,519 @@
+//! Encoding while the picture is still decoding (PHASE2_DESIGN §6).
+//!
+//! On the shortest road (level, no colour conversion, the crop's own size)
+//! to JPEG or TIFF, with the picture stored upright, the writer does not wait
+//! for the load: a strip's tasks start as soon as the bands under its rows
+//! (offset by the crop's `y`) are done. JPEG counts its sampled strips first
+//! (the tables need all of them), then encodes; TIFF encodes its strips in
+//! order. The bytes are the ones the writer makes from the finished frame:
+//!
+//! - steps 3-8 of the decision tree are worked out while the load runs, with
+//!   free memory less the frame bytes not yet written; any other answer is
+//!   worked out again after the load (`export`), so a refusal comes after
+//!   the load's error, as in Python;
+//! - the load's error (or cancel) is the answer whatever the writer did, and
+//!   the `.part` file is removed;
+//! - when a road gave up part-way and its rows were drawn again
+//!   (`Status::resets` went up after rows were read), what was written is
+//!   thrown away: the `.part` file is written again from the finished frame;
+//! - `replace` comes only after the load has ended, so the source file is
+//!   let go by then (§4.7).
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use super::formats::saver;
+use super::geometry::{axis_crop_pixels, is_level, View};
+use super::jpeg::{self, Stop};
+use super::{cancelled, ms_since, steps, target, tiff, wait_for_load, Job, Phases, Refusal, Request, Saved};
+use crate::available_ram;
+use crate::sink::Frame;
+use crate::store::{Status, Store};
+
+/// How long to wait for the load before looking again (§6 step 2).
+pub(super) const LOOK_AGAIN: Duration = Duration::from_millis(50);
+
+/// Rows for a writer: a picture held whole, or one still loading.
+pub(super) trait Source: Sync {
+    fn width(&self) -> u32;
+    fn height(&self) -> u32;
+    /// Bytes from one row to the next.
+    fn stride(&self) -> usize;
+    /// Rows `y0..y1` (`y0 < y1 <= height`): from the first pixel of row
+    /// `y0` to the last of row `y1 - 1`. Only once `ready(y0, y1)` said so.
+    fn rows(&self, y0: u32, y1: u32) -> &[u8];
+    /// Whether rows `y0..y1` may be read yet.
+    fn ready(&self, _y0: u32, _y1: u32) -> bool {
+        true
+    }
+    /// Block until more rows may be ready (or a while has passed). An error
+    /// stops the writer.
+    fn wait(&self) -> Result<(), Stop> {
+        Ok(())
+    }
+}
+
+impl Source for View<'_> {
+    fn width(&self) -> u32 {
+        self.w
+    }
+    fn height(&self) -> u32 {
+        self.h
+    }
+    fn stride(&self) -> usize {
+        self.stride
+    }
+    fn rows(&self, y0: u32, y1: u32) -> &[u8] {
+        let at = y0 as usize * self.stride;
+        &self.data[at..at + (y1 - y0 - 1) as usize * self.stride + self.w as usize * 3]
+    }
+}
+
+/// The crop `(x, y, w, h)` of a frame that is loading: rows are ready when
+/// every band under them is done.
+pub(super) struct Follower<'a> {
+    status: &'a Status,
+    frame: &'a Frame,
+    crop: (u32, u32, u32, u32),
+    band_h: u32,
+    cancel: &'a AtomicI32,
+    /// `resets()` when the rows taken so far were read.
+    resets: AtomicU64,
+    /// Whether any rows have been taken.
+    taken: AtomicBool,
+    /// `version()` when the bands were last looked at.
+    seen: AtomicU64,
+    /// Time spent in `wait`.
+    waited: Mutex<Duration>,
+}
+
+impl<'a> Follower<'a> {
+    pub(super) fn new(store: &'a Store, frame: &'a Frame, crop: (u32, u32, u32, u32), cancel: &'a AtomicI32) -> Follower<'a> {
+        let status = store.status();
+        Follower {
+            status,
+            frame,
+            crop,
+            band_h: store.header().band_h.max(1),
+            cancel,
+            resets: AtomicU64::new(status.resets()),
+            taken: AtomicBool::new(false),
+            seen: AtomicU64::new(status.version()),
+            waited: Mutex::new(Duration::ZERO),
+        }
+    }
+
+    /// Whether what was taken is still good: no road has started again since.
+    pub(super) fn kept(&self) -> bool {
+        !self.taken.load(Ordering::Acquire) || self.status.resets() == self.resets.load(Ordering::Acquire)
+    }
+
+    pub(super) fn waited(&self) -> Duration {
+        *self.waited.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl Source for Follower<'_> {
+    fn width(&self) -> u32 {
+        self.crop.2
+    }
+    fn height(&self) -> u32 {
+        self.crop.3
+    }
+    fn stride(&self) -> usize {
+        self.frame.stride()
+    }
+    fn rows(&self, y0: u32, y1: u32) -> &[u8] {
+        let (x, y, w, _) = self.crop;
+        let stride = self.frame.stride();
+        // SAFETY: `ready(y0, y1)` found every band under these rows done, so
+        // the load writes them no more, unless a road starts again: then
+        // `resets` goes up and what is made of them is thrown away (`kept`).
+        let rows = unsafe { self.frame.rows_at(y + y0, y + y1) };
+        let at = x as usize * 3;
+        &rows[at..at + (y1 - y0 - 1) as usize * stride + w as usize * 3]
+    }
+
+    fn ready(&self, y0: u32, y1: u32) -> bool {
+        // `resets` first: the load clears the flags before it counts a reset.
+        let r = self.status.resets();
+        if r != self.resets.load(Ordering::Acquire) {
+            if self.taken.load(Ordering::Acquire) {
+                return false; // (`wait` says why)
+            }
+            self.resets.store(r, Ordering::Release);
+        }
+        // The version before the flags, so that a band marked after this
+        // look wakes `wait`.
+        self.seen.store(self.status.version(), Ordering::Release);
+        let (top, bottom) = (self.crop.1 + y0, self.crop.1 + y1 - 1);
+        let ready = (top / self.band_h..=bottom / self.band_h).all(|b| self.status.band_done(b as usize));
+        if ready {
+            self.taken.store(true, Ordering::Release);
+        }
+        ready
+    }
+
+    fn wait(&self) -> Result<(), Stop> {
+        if cancelled(self.cancel) {
+            self.status.cancel();
+            return Err(Stop::Cancelled);
+        }
+        if !self.kept() {
+            return Err(Stop::Again);
+        }
+        if self.status.done() {
+            if self.status.error().is_some() || self.status.cancelled() || self.status.bands_left() != 0 {
+                return Err(Stop::LoadEnded);
+            }
+            return Ok(()); // (every row is ready now)
+        }
+        let t = Instant::now();
+        self.status.wait_change(self.seen.load(Ordering::Acquire), LOOK_AGAIN);
+        *self.waited.lock().unwrap_or_else(|p| p.into_inner()) += t.elapsed();
+        Ok(())
+    }
+}
+
+/// The export of §6, when it applies: `None` when the request or the
+/// picture is not for it, or steps 3-8 lead elsewhere (the caller then
+/// waits for the load and decides again).
+pub(super) fn try_follow(
+    store: &Store,
+    frame: &Frame,
+    req: &Request,
+    out: &Path,
+    cancel: &AtomicI32,
+    lossless: bool,
+    quality: i64,
+) -> Option<Result<Saved, Refusal>> {
+    let h = store.header();
+    let status = store.status();
+    if !req.overlap
+        || h.turn != 1
+        || !matches!(req.fmt.key, "jpeg" | "tiff")
+        || req.dump_pixels.is_some()
+        || (frame.width(), frame.height()) != (h.width, h.height)
+    {
+        return None;
+    }
+    // Free memory as it will be once the load has touched every page of the
+    // frame (§6, "Free memory during the overlap").
+    let ram = req.ram.or_else(|| {
+        let frame_bytes = h.width as u128 * h.height as u128 * 3;
+        let left = frame_bytes * status.bands_left() as u128 / status.bands().max(1) as u128;
+        Some(available_ram().saturating_sub(left.min(u64::MAX as u128) as u64))
+    });
+    let s = steps(h, req, out, lossless, ram).ok()?;
+    if !(is_level(s.angle) && !s.convert && saver(req.fmt) == "array") {
+        return None;
+    }
+    let crop = axis_crop_pixels(s.b, h.width, h.height);
+    if (crop.2, crop.3) != (s.out_w, s.out_h) || !s.room(0.0) {
+        return None;
+    }
+    let job = Job {
+        req,
+        out,
+        part: s.part.clone(),
+        out_w: s.out_w,
+        out_h: s.out_h,
+        ppi: s.ppi,
+        quality,
+        embed: s.embed,
+        note: s.note.clone(),
+        cancel,
+        started: Instant::now(),
+        phases: Phases::default(),
+    };
+    Some(follow(store, frame, job, crop))
+}
+
+/// Encode the crop as its rows land, then put it in place once the load has
+/// ended well (§6 step 3).
+fn follow(store: &Store, frame: &Frame, mut job: Job, crop: (u32, u32, u32, u32)) -> Result<Saved, Refusal> {
+    let (req, cancel) = (job.req, job.cancel);
+    let rows = Follower::new(store, frame, crop, cancel);
+    let t = Instant::now();
+    let written = match req.fmt.key {
+        "jpeg" => {
+            let mut times = jpeg::Times::default();
+            let r = jpeg::write_from(
+                &job.part,
+                &rows,
+                job.quality,
+                req.subsampling_u32(),
+                job.embed,
+                job.ppi,
+                req.threads,
+                cancel,
+                &mut times,
+            );
+            job.phases.count_ms = times.count_ms;
+            job.phases.count_start = times.count_start;
+            r
+        }
+        _ => {
+            let options = tiff::options(crop.2, crop.3, req.bigtiff_from);
+            tiff::write_from(&job.part, &rows, job.embed, job.ppi, req.threads, &options, cancel)
+        }
+    };
+    job.phases.encode_ms = Some(ms_since(t));
+
+    // The load's end: its error, or a cancel, is the answer (the writer has
+    // removed the part on any stop; a finished part is removed here).
+    let waited = Instant::now();
+    let ended = wait_for_load(store, cancel);
+    job.phases.wait_ms = Some((rows.waited() + waited.elapsed()).as_secs_f64() * 1000.0);
+    if let Err(refusal) = ended {
+        if written.is_ok() {
+            target::remove(&job.part);
+        }
+        return Err(refusal);
+    }
+    job.started = Instant::now();
+    let refuse = |stop| match req.fmt.key {
+        "jpeg" => jpeg::refusal(stop, cancel),
+        _ => tiff::refusal(stop, cancel),
+    };
+    match written {
+        Ok(_) if rows.kept() => job.phases.followed = true,
+        // Rows were drawn again after they were read (or the writer saw the
+        // load end without them, which wait_for_load has ruled out): write
+        // the part again from the finished frame.
+        Ok(_) | Err(Stop::Again) | Err(Stop::LoadEnded) => {
+            // SAFETY: the load that writes the frame has finished (wait_for_load).
+            let full = View { data: unsafe { frame.rows_shared() }, stride: frame.stride(), w: frame.width(), h: frame.height() };
+            let (x, y, w, h) = crop;
+            job.save_pixels(&full.crop(x, y, w, h))?;
+            job.phases.redone = true;
+        }
+        Err(stop) => return Err(refuse(stop)),
+    }
+    job.finish(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::budget::Budget;
+    use crate::error::{Error, ErrorKind};
+    use crate::export::{export, formats, Colour, NOT_LOADED};
+    use crate::sniff::Kind;
+    use crate::store::{Fill, Header, Plan};
+    use std::path::PathBuf;
+    use std::sync::{Arc, OnceLock, Weak};
+
+    const W: u32 = 4000;
+    const H: u32 = 2048;
+    const BAND_H: u32 = 128;
+
+    fn pixel(y: u32, x: u32) -> [u8; 3] {
+        [((x * 7 + y * 3) % 256) as u8, ((x ^ y) % 251) as u8, ((x / 16 + y / 5) % 256) as u8]
+    }
+
+    type Hook = Box<dyn Fn(&Store, u32) -> Result<(), Error> + Send + Sync>;
+
+    /// A planner's plan for the tests: a pattern, a band at a time, with a
+    /// hook that runs before each band and can reach the store.
+    struct Pattern {
+        me: Arc<OnceLock<Weak<Store>>>,
+        hook: Hook,
+    }
+
+    impl Fill for Pattern {
+        fn fill(&self, rows: &mut [u8], stride: usize, y0: u32, y1: u32) -> Result<(), Error> {
+            let store = self.me.get().and_then(|w| w.upgrade()).expect("the store");
+            (self.hook)(&store, y0 / BAND_H)?;
+            for y in y0..y1 {
+                let r = &mut rows[(y - y0) as usize * stride..];
+                for x in 0..W {
+                    r[x as usize * 3..x as usize * 3 + 3].copy_from_slice(&pixel(y, x));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn folder() -> PathBuf {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("dfv-follow-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn request(key: &str, overlap: bool, box_: Option<[f64; 4]>) -> Request {
+        Request {
+            fmt: formats::save(key).unwrap(),
+            quality: None,
+            lossless: false,
+            subsampling: (1, 1),
+            box_,
+            out_size: None,
+            angle: 0.0,
+            ppi: Some(300.0),
+            colour: Colour::Auto,
+            linear: false,
+            threads: 4,
+            ram: None,
+            bigtiff_from: formats::TIFF_CLASSIC_MAX,
+            overlap,
+            dump_pixels: None,
+        }
+    }
+
+    /// Load the pattern (one worker: bands in order) and export it to `out`
+    /// while it loads.
+    fn save(req: &Request, out: &Path, cancel: &AtomicI32, hook: Hook) -> Result<Saved, Refusal> {
+        let me = Arc::new(OnceLock::new());
+        let header = Header {
+            width: W,
+            height: H,
+            band_h: BAND_H,
+            how: "pattern".into(),
+            ..Header::new(Path::new("pattern.png"), Kind::Png)
+        };
+        let plan = Plan::Bands { fill: Box::new(Pattern { me: me.clone(), hook }), scratch: 0 };
+        let store = Arc::new(Store::with_plan(header, plan, Budget { ram: 64 << 30, workers: 1 }).unwrap());
+        me.set(Arc::downgrade(&store)).unwrap();
+        let frame = Arc::new(Frame::new(W, H).unwrap());
+        let loading = store.clone().start(frame.clone());
+        let saved = export(&store, &frame, req, out, cancel);
+        loading.join().unwrap();
+        saved
+    }
+
+    fn slow(ms: u64) -> Hook {
+        Box::new(move |_, _| {
+            std::thread::sleep(Duration::from_millis(ms));
+            Ok(())
+        })
+    }
+
+    fn leftovers(d: &Path) -> Vec<String> {
+        std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn the_same_bytes_with_and_without_following() {
+        let d = folder();
+        let never = AtomicI32::new(0);
+        for key in ["jpeg", "tiff"] {
+            for box_ in [None, Some([2001.5, 1100.0, 2999.0, 1500.0])] {
+                let (a, b) = (d.join(format!("{key}-a")), d.join(format!("{key}-b")));
+                let followed = save(&request(key, true, box_), &a, &never, slow(3)).map_err(|e| format!("{e:?}")).unwrap();
+                assert!(followed.phases.followed && !followed.phases.redone, "{key} {box_:?}");
+                let waited = save(&request(key, false, box_), &b, &never, slow(0)).unwrap();
+                assert!(!waited.phases.followed);
+                assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap(), "{key} {box_:?}");
+                assert_eq!((followed.width, followed.height), (waited.width, waited.height));
+                if key == "jpeg" {
+                    // (Counting began before the last band was in.)
+                    assert!(followed.phases.count_start.is_some() && followed.phases.count_ms.is_some());
+                }
+            }
+        }
+        let mut left = leftovers(&d);
+        left.sort();
+        assert!(left.iter().all(|n| !n.ends_with(".part")), "{left:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rows_drawn_again_after_they_were_read_are_written_again() {
+        let d = folder();
+        let never = AtomicI32::new(0);
+        for key in ["jpeg", "tiff"] {
+            // At band 8 the road "gives up" and starts again: every band
+            // done before is done once more (the same rows, here).
+            let again: Hook = Box::new(|store, b| {
+                std::thread::sleep(Duration::from_millis(3));
+                if b == 8 && store.status().resets() == 0 {
+                    std::thread::sleep(Duration::from_millis(150)); // (strips above are taken)
+                    store.status().reset_bands();
+                    for k in 0..8 {
+                        store.status().mark_band(k);
+                    }
+                }
+                Ok(())
+            });
+            let (a, b) = (d.join(format!("{key}-a")), d.join(format!("{key}-b")));
+            let saved = save(&request(key, true, None), &a, &never, again).map_err(|e| format!("{e:?}")).unwrap();
+            assert!(saved.phases.redone && !saved.phases.followed, "{key}");
+            save(&request(key, false, None), &b, &never, slow(0)).unwrap();
+            assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap(), "{key}");
+            assert!(!d.join(format!("{key}-a.part")).exists());
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_loads_end_is_the_answer() {
+        let d = folder();
+        for key in ["jpeg", "tiff"] {
+            let out = d.join(format!("{key}.out"));
+            // A load error: "Couldn't read", the part removed.
+            let never = AtomicI32::new(0);
+            let fail: Hook = Box::new(|_, b| {
+                std::thread::sleep(Duration::from_millis(3));
+                if b == 11 {
+                    return Err(Error::damaged("band 11 is damaged"));
+                }
+                Ok(())
+            });
+            match save(&request(key, true, None), &out, &never, fail) {
+                Err(Refusal::Load(e)) => assert_eq!((e.kind, e.reason.as_str()), (ErrorKind::Damaged, "band 11 is damaged")),
+                other => panic!("{key}: {other:?}"),
+            }
+            assert_eq!(leftovers(&d), Vec::<String>::new(), "{key}");
+            // A road that starts again and never finishes: not loaded.
+            let lost: Hook = Box::new(|store, b| {
+                if b == 6 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    store.status().reset_bands();
+                }
+                Ok(())
+            });
+            match save(&request(key, true, None), &out, &never, lost) {
+                Err(Refusal::Words(e)) => assert_eq!(e.reason, NOT_LOADED),
+                other => panic!("{key}: {other:?}"),
+            }
+            assert_eq!(leftovers(&d), Vec::<String>::new(), "{key}");
+            // A cancel while it follows.
+            let cancel = Arc::new(AtomicI32::new(0));
+            let flag = cancel.clone();
+            let stop: Hook = Box::new(move |_, b| {
+                std::thread::sleep(Duration::from_millis(3));
+                if b == 9 {
+                    flag.store(1, Ordering::Release);
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Ok(())
+            });
+            assert!(matches!(save(&request(key, true, None), &out, &cancel, stop), Err(Refusal::Cancelled)), "{key}");
+            assert_eq!(leftovers(&d), Vec::<String>::new(), "{key}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_refusal_comes_after_the_load() {
+        // A folder in the way of the target: found while the load runs, said
+        // after it; a load error comes first.
+        let d = folder();
+        let out = d.join("taken");
+        std::fs::create_dir(&out).unwrap();
+        let never = AtomicI32::new(0);
+        match save(&request("jpeg", true, None), &out, &never, slow(1)) {
+            Err(Refusal::Words(e)) => assert!(e.reason.contains("is a folder, not a file"), "{}", e.reason),
+            other => panic!("{other:?}"),
+        }
+        let fail: Hook = Box::new(|_, b| if b == 3 { Err(Error::damaged("band 3 is damaged")) } else { Ok(()) });
+        assert!(matches!(save(&request("jpeg", true, None), &out, &never, fail), Err(Refusal::Load(_))));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

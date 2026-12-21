@@ -10,6 +10,16 @@
 //! may be holding pool threads that wait for the callback's own thread, so a
 //! call made from inside a callback never waits for the pool: it does its
 //! work on the calling thread (`in_callback`).
+//!
+//! The pool has one thread per CPU this process may use (`usable_cpus`; at
+//! least `MIN_POOL` on a PC of two CPUs or more, P4-14), but
+//! only `START_THREADS` of them are started with it; the others start when a
+//! call first asks for that many tasks at once (`want`, PHASE4_DESIGN 3.6).
+//! Nothing a small picture does then grows with the number of cores, and a
+//! thread that never started costs nothing: rayon-core counts only started
+//! threads as sleeping or idle (sleep/mod.rs), and the deque of one that has
+//! not started is empty, so the started ones take every task. Results are
+//! the same whatever number of threads runs them.
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -20,24 +30,281 @@ use std::time::{Duration, Instant};
 /// How often the calling thread wakes to look at the cancel flag.
 pub const TICK: Duration = Duration::from_millis(20);
 
+/// Threads started with the pool; the rest only when asked for (`want`).
+pub const START_THREADS: usize = 4;
+
 static POOL: OnceLock<rayon_core::ThreadPool> = OnceLock::new();
 
-/// The shared pool: one thread per logical CPU, started on first use.
-/// DFV_POOL_THREADS in the environment sets another size (read once, when the
-/// pool starts): for tests that stand in for a smaller PC, and for holding
-/// the library back on a shared machine.
+/// The global pool's threads not started yet.
+static DEFERRED: Deferred = Deferred::new();
+
+/// Pool threads started so far (each counts itself as it starts): the
+/// viewer's start-up steps report it (PHASE4_DESIGN 3.1, P4-1).
+static STARTED: AtomicUsize = AtomicUsize::new(0);
+
+/// How many of the pool's threads have started so far (0 before the pool).
+pub fn threads_started() -> usize {
+    STARTED.load(Ordering::Relaxed)
+}
+
+/// Threads of a pool kept back at its build, started on demand.
+pub struct Deferred {
+    /// rayon-core's builders of the threads not started yet, lowest index last.
+    waiting: Mutex<Vec<rayon_core::ThreadBuilder>>,
+    /// Threads started (or being started) so far.
+    spawned: AtomicUsize,
+}
+
+impl Deferred {
+    pub const fn new() -> Deferred {
+        Deferred { waiting: Mutex::new(Vec::new()), spawned: AtomicUsize::new(0) }
+    }
+
+    /// A pool of `size` threads (at least 1) of which `start` (at least 1)
+    /// start now and the rest are kept here for `want`.
+    pub fn build(
+        &'static self,
+        size: usize,
+        start: usize,
+        name: impl Fn(usize) -> String + 'static,
+        started: impl Fn(usize) + Send + Sync + 'static,
+    ) -> Result<rayon_core::ThreadPool, rayon_core::ThreadPoolBuildError> {
+        let size = size.max(1);
+        let start = start.clamp(1, size);
+        let pool = rayon_core::ThreadPoolBuilder::new()
+            .num_threads(size)
+            .thread_name(name)
+            .start_handler(started)
+            .spawn_handler(move |thread| {
+                if thread.index() < start {
+                    self.spawned.fetch_add(1, Ordering::AcqRel);
+                    spawn(thread)
+                } else {
+                    lock(&self.waiting).insert(0, thread);
+                    Ok(())
+                }
+            })
+            .build()?;
+        Ok(pool)
+    }
+
+    /// Threads started so far.
+    pub fn spawned(&self) -> usize {
+        self.spawned.load(Ordering::Acquire)
+    }
+
+    /// Start threads until at least `n` have (or every one has). A thread
+    /// that cannot be started is put back for a later call; the ones already
+    /// running do the work meanwhile.
+    pub fn want(&self, n: usize) {
+        if self.spawned() >= n {
+            return;
+        }
+        let mut waiting = lock(&self.waiting);
+        while self.spawned() < n {
+            let Some(thread) = waiting.pop() else { break };
+            self.spawned.fetch_add(1, Ordering::AcqRel);
+            if let Err(_e) = spawn_kept(thread, &mut waiting) {
+                self.spawned.fetch_sub(1, Ordering::AcqRel);
+                break;
+            }
+        }
+    }
+}
+
+impl Default for Deferred {
+    fn default() -> Deferred {
+        Deferred::new()
+    }
+}
+
+fn builder_for(thread: &rayon_core::ThreadBuilder) -> std::thread::Builder {
+    let mut b = std::thread::Builder::new();
+    if let Some(name) = thread.name() {
+        b = b.name(name.to_string());
+    }
+    if let Some(size) = thread.stack_size() {
+        b = b.stack_size(size);
+    }
+    b
+}
+
+fn spawn(thread: rayon_core::ThreadBuilder) -> std::io::Result<()> {
+    builder_for(&thread).spawn(move || thread.run())?;
+    Ok(())
+}
+
+/// `spawn`, keeping the builder in `waiting` when the thread could not start.
+fn spawn_kept(thread: rayon_core::ThreadBuilder, waiting: &mut Vec<rayon_core::ThreadBuilder>) -> std::io::Result<()> {
+    // std::thread::Builder::spawn takes the closure (and with it the
+    // builder) even when it fails, so the builder rides in a slot it can be
+    // taken back from.
+    let slot = std::sync::Arc::new(Mutex::new(Some(thread)));
+    let theirs = slot.clone();
+    let b = builder_for(lock(&slot).as_ref().expect("just put there"));
+    match b.spawn(move || {
+        let thread = lock(&theirs).take();
+        if let Some(thread) = thread {
+            thread.run();
+        }
+    }) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            if let Some(thread) = lock(&slot).take() {
+                waiting.push(thread);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Logical CPUs this process may run on: the bits of its affinity mask
+/// (which a job object's affinity limit sets), never more than the CPUs
+/// Rust's `available_parallelism` counts; the latter alone where the mask
+/// can't say (several processor groups, or not Windows).
+pub fn usable_cpus() -> usize {
+    let all = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4);
+    match affinity_cpus() {
+        Some(n) => n.clamp(1, all.max(1)),
+        None => all,
+    }
+}
+
+#[cfg(windows)]
+fn affinity_cpus() -> Option<usize> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetProcessAffinityMask(process: *mut c_void, mask: *mut usize, system: *mut usize) -> i32;
+        fn GetActiveProcessorGroupCount() -> u16;
+    }
+    // SAFETY: no arguments.
+    if unsafe { GetActiveProcessorGroupCount() } > 1 {
+        return None;
+    }
+    let (mut mask, mut system) = (0usize, 0usize);
+    // SAFETY: the pseudo handle of this process and two live usizes to write.
+    let ok = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut mask, &mut system) } != 0;
+    (ok && mask != 0).then(|| mask.count_ones() as usize)
+}
+
+#[cfg(not(windows))]
+fn affinity_cpus() -> Option<usize> {
+    None
+}
+
+/// The fewest threads the pool has on a PC of two CPUs or more (P4-14).
+/// A PNG decode puts its reader and its stitcher on the pool beside the
+/// threads that inflate; both mostly wait. With a pool of 2 (a 2-CPU PC, or
+/// the small-PC profile) no thread was left to inflate and every PNG was
+/// inflated on one thread: carina.png 489 ms, 0.48 CPU-s; with 4, two
+/// inflate beside the calling thread's filters: 303 ms, 0.59 CPU-s
+/// (engine_bench, small2). The extra threads start only when a call asks
+/// for that many tasks (`want`), and callers size their work from
+/// `usable_cpus`, so nothing else spreads wider.
+pub const MIN_POOL: usize = 4;
+
+/// The pool's size for a process that may use `cpus` CPUs: one thread per
+/// CPU, at least `MIN_POOL` from 2 CPUs up (1 CPU: 1); at most 256.
+pub fn size_for(cpus: usize) -> usize {
+    if cpus <= 1 {
+        1
+    } else {
+        cpus.max(MIN_POOL).min(256)
+    }
+}
+
+/// The pool's size: DFV_POOL_THREADS when set (a whole number from 1), else
+/// `size_for(usable_cpus())`; at most 256.
+pub fn pool_size(asked: Option<&str>) -> usize {
+    asked
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| size_for(usable_cpus()))
+        .clamp(1, 256)
+}
+
+/// The shared pool: one thread per CPU this process may use (`pool_size`),
+/// made on first use with `START_THREADS` of them started. DFV_POOL_THREADS
+/// in the environment sets another size (read once, when the pool is made):
+/// for tests that stand in for a smaller PC, and for holding the library
+/// back on a shared machine.
 pub fn pool() -> &'static rayon_core::ThreadPool {
     POOL.get_or_init(|| {
-        let asked = std::env::var("DFV_POOL_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0);
-        let n = asked
-            .unwrap_or_else(|| std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4))
-            .clamp(1, 256);
-        rayon_core::ThreadPoolBuilder::new()
-            .num_threads(n)
-            .thread_name(|i| format!("dfv-core-{i}"))
-            .build()
+        let n = pool_size(std::env::var("DFV_POOL_THREADS").ok().as_deref());
+        DEFERRED
+            .build(n, START_THREADS, |i| format!("dfv-core-{i}"), |_| {
+                STARTED.fetch_add(1, Ordering::Relaxed);
+            })
             .expect("the thread pool could not be started")
     })
+}
+
+/// Tasks held on the shared pool by the leases alive now (`pool_for`).
+static LEASED: AtomicUsize = AtomicUsize::new(0);
+
+/// The shared pool, lent for `tasks` tasks (`pool_for`): while it lives,
+/// those tasks count as holding threads, so a later call asks for threads
+/// beyond them. Derefs to the pool; dropped at the end of the statement that
+/// made it (`pool_for(n).in_place_scope(..)`), after the scope has ended.
+pub struct Lease {
+    pool: &'static rayon_core::ThreadPool,
+    tasks: usize,
+    /// Of `tasks`, how many found a pool thread no earlier lease holds.
+    free: usize,
+}
+
+impl Lease {
+    /// How many of the lease's tasks found a pool thread that no lease alive
+    /// before it holds (`free_for`). A caller that also works itself and
+    /// spawns only helpers spawns no more than this: a helper spawned beyond
+    /// it waits for a long task of another call to end, and so does the
+    /// scope that spawned it (a 2-CPU PC: the decode's two workers hold the
+    /// whole pool, and the first frame's drawing would wait for the whole
+    /// decode; PHASE4_DESIGN 3.6, never wait on a full pool).
+    pub fn free(&self) -> usize {
+        self.free
+    }
+}
+
+/// `Lease::free`: of `tasks` asked for on a pool of `size` threads while
+/// earlier leases hold `held` tasks, those a thread is left for.
+pub fn free_for(size: usize, held: usize, tasks: usize) -> usize {
+    tasks.min(size.saturating_sub(held))
+}
+
+impl std::ops::Deref for Lease {
+    type Target = rayon_core::ThreadPool;
+    fn deref(&self) -> &rayon_core::ThreadPool {
+        self.pool
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        LEASED.fetch_sub(self.tasks, Ordering::AcqRel);
+    }
+}
+
+/// The shared pool with threads started for `tasks` tasks beyond those the
+/// leases alive now hold (at most the pool's size): call it for a scope
+/// that puts `tasks` tasks on the pool at once, and keep the lease for the
+/// scope's length. Without the leases a scope that came second (the first
+/// frame's drawing while a PNG decode holds its workers) would find every
+/// started thread busy and its caller would wait for a long task to end
+/// before its own tasks ran (PHASE4_DESIGN 3.6: never wait on a full pool).
+pub fn pool_for(tasks: usize) -> Lease {
+    let p = pool();
+    let before = LEASED.fetch_add(tasks, Ordering::AcqRel);
+    let held = before + tasks;
+    want(held);
+    Lease { pool: p, tasks, free: free_for(p.current_num_threads(), before, tasks) }
+}
+
+/// Start the shared pool's threads until at least `n` have (at most its size).
+pub fn want(n: usize) {
+    let _ = pool();
+    DEFERRED.want(n);
 }
 
 /// How many tasks a call asking for `threads` may run at once.
@@ -200,7 +467,7 @@ pub fn for_each<S>(
         wake: Condvar::new(),
     };
     let mut cancelled = false;
-    pool().in_place_scope(|scope| {
+    pool_for(tasks).in_place_scope(|scope| {
         for _ in 0..tasks {
             scope.spawn(|_| {
                 let run = &run;
@@ -422,5 +689,169 @@ mod tests {
         })
         .unwrap();
         assert!(most.load(Ordering::SeqCst) <= 2);
+    }
+
+    /// PHASE4_DESIGN 3.6: a pool of 32 threads with 2 started runs scopes
+    /// of 64 tasks on those 2 (an unstarted thread is never waited for, its
+    /// empty deque is stolen from), then starts the others on demand, and
+    /// every result is the same.
+    #[test]
+    fn a_pool_starts_its_threads_on_demand() {
+        static D: Deferred = Deferred::new();
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        let pool = D.build(32, 2, |i| format!("deferred-test-{i}"), |_| {
+            RUNNING.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+        assert_eq!(pool.current_num_threads(), 32);
+        assert_eq!(D.spawned(), 2);
+        let sum_on = |pool: &rayon_core::ThreadPool| {
+            let total = AtomicUsize::new(0);
+            let names = Mutex::new(std::collections::BTreeSet::new());
+            for _ in 0..20 {
+                pool.in_place_scope(|s| {
+                    for i in 0..64usize {
+                        let (total, names) = (&total, &names);
+                        s.spawn(move |_| {
+                            total.fetch_add(i * i, Ordering::Relaxed);
+                            lock(names).insert(std::thread::current().name().unwrap_or("").to_string());
+                        });
+                    }
+                });
+            }
+            (total.into_inner(), names.into_inner().unwrap())
+        };
+        let (total, names) = sum_on(&pool);
+        assert_eq!(total, 20 * (0..64usize).map(|i| i * i).sum::<usize>());
+        assert!(names.iter().all(|n| n == "deferred-test-0" || n == "deferred-test-1"), "{names:?}");
+        // A scope of 64 tasks inside a task (nested, on a pool thread) too.
+        let inner = AtomicUsize::new(0);
+        pool.install(|| {
+            pool.scope(|s| {
+                for _ in 0..64 {
+                    s.spawn(|_| {
+                        inner.fetch_add(1, Ordering::Relaxed);
+                    });
+                }
+            })
+        });
+        assert_eq!(inner.load(Ordering::Relaxed), 64);
+        let started = Instant::now();
+        while RUNNING.load(Ordering::SeqCst) < 2 && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(RUNNING.load(Ordering::SeqCst), 2);
+
+        D.want(5);
+        assert_eq!(D.spawned(), 5);
+        D.want(3);
+        assert_eq!(D.spawned(), 5, "asking for fewer starts nothing");
+        D.want(1000);
+        assert_eq!(D.spawned(), 32, "never more than the pool's size");
+        let started = Instant::now();
+        while RUNNING.load(Ordering::SeqCst) < 32 && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(RUNNING.load(Ordering::SeqCst), 32);
+        let (again, _) = sum_on(&pool);
+        assert_eq!(again, total);
+    }
+
+    /// P4-14: one thread per usable CPU, but never fewer than `MIN_POOL` on
+    /// a PC of two or more, so a PNG's reader and stitcher (pool tasks that
+    /// mostly wait) leave two threads to inflate: on 2 CPUs a pool of 2 made
+    /// every PNG inflate on one thread.
+    #[test]
+    fn a_small_pc_still_gets_a_pool_of_four() {
+        assert_eq!(size_for(1), 1);
+        assert_eq!(size_for(2), 4);
+        assert_eq!(size_for(3), 4);
+        assert_eq!(size_for(4), 4);
+        assert_eq!(size_for(6), 6);
+        assert_eq!(size_for(32), 32);
+        assert_eq!(size_for(1000), 256);
+    }
+
+    #[test]
+    fn the_shared_pool_is_sized_by_the_usable_cpus_and_starts_small() {
+        assert_eq!(pool_size(Some("3")), 3);
+        assert_eq!(pool_size(Some(" 7 ")), 7);
+        assert_eq!(pool_size(Some("100000")), 256);
+        assert_eq!(pool_size(Some("0")), size_for(usable_cpus()));
+        assert_eq!(pool_size(Some("x")), size_for(usable_cpus()));
+        assert_eq!(pool_size(None), size_for(usable_cpus()));
+        let all = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4);
+        assert!((1..=all).contains(&usable_cpus()));
+        // Nothing narrows this test process's affinity: every CPU.
+        assert_eq!(usable_cpus(), all);
+        // The global pool: at least START_THREADS started (or all, if fewer),
+        // and pool_for starts what a call asks for.
+        let p = pool();
+        assert!(DEFERRED.spawned() >= START_THREADS.min(p.current_num_threads()));
+        let n = p.current_num_threads();
+        drop(pool_for(n.min(6)));
+        assert!(DEFERRED.spawned() >= n.min(6));
+        // A lease held: the next call's tasks get threads beyond it.
+        {
+            let _held = pool_for(n.min(3));
+            let _more = pool_for(n.min(4));
+            assert!(DEFERRED.spawned() >= n.min(7));
+        }
+        // A lease never says more tasks are free than it asked for, or than the pool has.
+        let one = pool_for(n.min(2));
+        assert!(one.free() <= n.min(2));
+        drop(one);
+        assert!(DEFERRED.spawned() <= n);
+    }
+
+    #[test]
+    fn a_lease_counts_the_threads_left_to_it() {
+        // A 2-CPU PC: the decode's 2 workers hold the pool; a drawing's helper finds none.
+        assert_eq!(free_for(2, 2, 1), 0);
+        assert_eq!(free_for(2, 3, 1), 0);
+        assert_eq!(free_for(3, 2, 1), 1);
+        assert_eq!(free_for(32, 28, 7), 4);
+        assert_eq!(free_for(32, 0, 7), 7);
+        assert_eq!(free_for(1, 0, 0), 0);
+    }
+
+    /// `usable_cpus` follows an affinity mask: a child process whose mask
+    /// is 2 CPUs (set by `start /affinity 3`) runs this test binary's
+    /// `affinity_child` case, which checks it sees 2.
+    #[cfg(windows)]
+    #[test]
+    fn usable_cpus_follow_the_affinity_mask() {
+        if std::env::var("DFV_AFFINITY_CHILD").is_ok() {
+            return;
+        }
+        if std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1) < 2 {
+            return;
+        }
+        use std::os::windows::process::CommandExt;
+        let me = std::env::current_exe().unwrap();
+        // `start` takes a quoted first argument for the window's title.
+        let line = format!(
+            "/C start \"\" /B /WAIT /AFFINITY 3 \"{}\" --exact pool::tests::affinity_child --nocapture --test-threads=1",
+            me.display()
+        );
+        let out = std::process::Command::new("cmd").raw_arg(line).env("DFV_AFFINITY_CHILD", "2").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("usable cpus in the child: 2"), "{text}");
+        // `start /WAIT` does not pass the child's exit code on: its own
+        // result line is what says the child's checks held.
+        assert!(text.contains("test result: ok. 1 passed"), "{text}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn affinity_child() {
+        let Ok(want) = std::env::var("DFV_AFFINITY_CHILD") else { return };
+        let n = usable_cpus();
+        println!("usable cpus in the child: {n}");
+        assert_eq!(n.to_string(), want);
+        // P4-14: a 2-CPU process gets a pool of `MIN_POOL`.
+        assert_eq!(pool().current_num_threads(), size_for(n));
+        assert_eq!(size_for(n), MIN_POOL);
     }
 }

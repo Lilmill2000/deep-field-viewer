@@ -8,12 +8,23 @@ publish = false
 
 [lib]
 name = "dfv_core"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]     # rlib added: dfv_engine links it
+doctest = false                     # rlib would turn doc tests on; keep `cargo test` as it was
 
-# Pure Rust only (no build script here or below needs a C compiler), so the
-# same sources build with the MSVC and the GNU toolchain. The versions are
-# exact, and Cargo.lock is committed: the PNG effort scale leans on how this
-# zlib-rs release treats its levels.
+[workspace]
+members = ["dfv_engine", "dfv_app"]
+exclude = ["spike"]                 # spike has its own [workspace] and lock
+resolver = "2"
+
+# dfv_core itself is pure Rust (dfv_core.dll for the Python app needs no C
+# compiler: build.ps1). Below it, the rule of PHASE5_DESIGN 3.1: C and C++
+# libraries are allowed in the shipped exe, built from the publisher's own
+# source with the dev-tools (native\build_app.ps1 -Env puts them on PATH),
+# statically linked, at a pinned version, with their licences in the
+# third-party notices; pure Rust stays the first choice where it measures as
+# fast. The first is libjpeg-turbo 3.1.0 through turbojpeg-sys (dfv_engine,
+# P5-7). The versions are exact, and Cargo.lock is committed: the PNG effort
+# scale leans on how this zlib-rs release treats its levels.
 [dependencies]
 crc32fast = "=1.5.6"
 fast_image_resize = { version = "=5.5.0", default-features = false }

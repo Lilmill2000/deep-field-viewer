@@ -1,0 +1,499 @@
+//! Start-up steps (PHASE4_DESIGN §3.1, P4-1): what each step of the start
+//! costs, stamped where it happens.
+//!
+//! - `stamp(step)`: the first time each step is reached, one entry
+//!   `[name, t, proc_user, proc_kernel, ui_user, ui_kernel, faults, threads,
+//!   private, ws, proc_cycles, ui_cycles, tsc]`: Unix seconds; the process's
+//!   CPU (`GetProcessTimes`) and the UI thread's (`GetThreadTimes`), in
+//!   CPU-seconds; page faults, private bytes and working set
+//!   (`K32GetProcessMemoryInfo`); threads DFV has started (`spawned` + the
+//!   pool's own count). The last three are additions to the design's list:
+//!   `GetProcessTimes` and `GetThreadTimes` move in clock ticks (15.6 ms),
+//!   too coarse for steps of a few ms, so the process's and the UI thread's
+//!   cycle counts (`QueryProcessCycleTime`, `QueryThreadCycleTime`, user and
+//!   kernel together) and the time-stamp counter are kept too; `tsc_hz`
+//!   (measured against the system clock since `init`) turns cycles into
+//!   CPU-seconds. Only when `init(true)`
+//!   (DFV_TRACE or DFV_SIM_EXIT_AT set): an untraced run calls nothing but
+//!   one atomic load per step.
+//! - The messages the window gets during the show (`show_begin` to
+//!   `show_end`), at most 64, for the trace's `show_messages`.
+//! - `cpu_json`: CPU by thread, summed by name (the test pipe's `cpu`).
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
+use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadId, GetProcessTimes, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+};
+
+use crate::json;
+
+/// The steps, in the order of §3.1 (the later ones may come in any order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Main,
+    Dpi,
+    Ini,
+    Class,
+    Created,
+    Dwm,
+    ShowBegin,
+    ShowEnd,
+    Published,
+    FirstFrameDrawn,
+    FirstPaint,
+    AfterFirstBegin,
+    AfterFirstEnd,
+    Loaded,
+    LevelsDone,
+    PreviewWritten,
+    PrefetchDone,
+}
+
+pub const NAMES: [&str; 17] = [
+    "main",
+    "dpi",
+    "ini",
+    "class",
+    "created",
+    "dwm",
+    "show_begin",
+    "show_end",
+    "published",
+    "first_frame_drawn",
+    "first_paint",
+    "after_first_begin",
+    "after_first_end",
+    "loaded",
+    "levels_done",
+    "preview_written",
+    "prefetch_done",
+];
+
+impl Step {
+    pub fn name(self) -> &'static str {
+        NAMES[self as usize]
+    }
+
+    /// `DFV_SIM_EXIT_AT`'s names.
+    pub fn exit_point(name: &str) -> Option<Step> {
+        match name.trim() {
+            "main" => Some(Step::Main),
+            "created" => Some(Step::Created),
+            "shown" => Some(Step::ShowEnd),
+            _ => None,
+        }
+    }
+}
+
+/// One stamp.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Stamp {
+    pub step: usize,
+    pub t: f64,
+    pub proc_user: f64,
+    pub proc_kernel: f64,
+    pub ui_user: f64,
+    pub ui_kernel: f64,
+    pub faults: u32,
+    pub threads: usize,
+    pub private: u64,
+    pub ws: u64,
+    pub proc_cycles: u64,
+    pub ui_cycles: u64,
+    pub tsc: u64,
+}
+
+static ON: AtomicBool = AtomicBool::new(false);
+static SEEN: AtomicU32 = AtomicU32::new(0);
+static STAMPS: Mutex<Vec<Stamp>> = Mutex::new(Vec::new());
+/// Threads the app itself has started (the pool counts its own).
+static THREADS: AtomicUsize = AtomicUsize::new(0);
+/// The UI thread: its id and a handle any thread may ask its times with.
+static UI: OnceLock<(u32, isize)> = OnceLock::new();
+/// The time-stamp counter and the clock at `init`: `tsc_hz`.
+static TSC0: OnceLock<(u64, f64)> = OnceLock::new();
+
+static SHOWING: AtomicBool = AtomicBool::new(false);
+const SHOW_MAX: usize = 64;
+static SHOW_MSGS: Mutex<Vec<(u32, f64)>> = Mutex::new(Vec::new());
+static SHOW_LOST: AtomicUsize = AtomicUsize::new(0);
+
+/// Called first thing on the UI thread: stamps are taken from now on when `on`.
+pub fn init(on: bool) {
+    // SAFETY: no arguments; the handle is kept for the process's life.
+    let id = unsafe { GetCurrentThreadId() };
+    let h = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, id) }.map_or(0, |h| h.0 as isize);
+    let _ = UI.set((id, h));
+    let _ = TSC0.set((tsc(), super::trace::now()));
+    ON.store(on, Ordering::Release);
+}
+
+pub fn on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
+/// The UI thread's id (0 before `init`).
+pub fn ui_thread() -> u32 {
+    UI.get().map_or(0, |u| u.0)
+}
+
+/// A thread the app started (called after each successful spawn).
+pub fn spawned() {
+    THREADS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Threads DFV has started so far: the app's and the pool's.
+pub fn threads() -> usize {
+    THREADS.load(Ordering::Relaxed) + dfv_core::api::pool_threads_started()
+}
+
+/// The time-stamp counter (the unit of Windows' cycle times).
+pub fn tsc() -> u64 {
+    // SAFETY: RDTSC exists on every x86-64 CPU.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// The counter's rate, measured against the system clock since `init`;
+/// None until 5 ms have passed.
+pub fn tsc_hz() -> Option<f64> {
+    let (c0, t0) = *TSC0.get()?;
+    let (c1, t1) = (tsc(), super::trace::now());
+    (t1 - t0 >= 0.005 && c1 > c0).then(|| (c1 - c0) as f64 / (t1 - t0))
+}
+
+/// The process's cycles (every thread, user and kernel).
+pub fn process_cycles() -> u64 {
+    let mut c = 0u64;
+    // SAFETY: the pseudo-handle and a u64 to write.
+    unsafe { QueryProcessCycleTime(windows::Win32::System::Threading::GetCurrentProcess(), &mut c) };
+    c
+}
+
+fn thread_cycles(h: HANDLE) -> u64 {
+    let mut c = 0u64;
+    // SAFETY: a thread handle with query rights and a u64 to write.
+    unsafe { QueryThreadCycleTime(h, &mut c) };
+    c
+}
+
+fn secs(ft: FILETIME) -> f64 {
+    (((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64) as f64 / 1e7
+}
+
+/// The process's user and kernel CPU-seconds.
+pub fn process_cpu() -> (f64, f64) {
+    let (mut c, mut e, mut k, mut u) = Default::default();
+    // SAFETY: four FILETIMEs to write; the pseudo-handle.
+    match unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) } {
+        Ok(()) => (secs(u), secs(k)),
+        Err(_) => (f64::NAN, f64::NAN),
+    }
+}
+
+fn thread_cpu(h: HANDLE) -> Option<(f64, f64)> {
+    let (mut c, mut e, mut k, mut u) = Default::default();
+    // SAFETY: a thread handle with query rights; four FILETIMEs to write.
+    unsafe { GetThreadTimes(h, &mut c, &mut e, &mut k, &mut u) }.ok().map(|_| (secs(u), secs(k)))
+}
+
+/// (page faults, private bytes, working set, peak working set, peak private).
+pub fn memory() -> (u32, u64, u64, u64, u64) {
+    let mut m = PROCESS_MEMORY_COUNTERS_EX { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+    // SAFETY: the EX struct begins with PROCESS_MEMORY_COUNTERS; its size is given.
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(GetCurrentProcess(), (&mut m as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(), m.cb)
+    };
+    if !ok.as_bool() {
+        return (0, 0, 0, 0, 0);
+    }
+    (m.PageFaultCount, m.PrivateUsage as u64, m.WorkingSetSize as u64, m.PeakWorkingSetSize as u64, m.PeakPagefileUsage as u64)
+}
+
+/// Stamp `step` the first time it is reached (any thread).
+pub fn stamp(step: Step) {
+    if !on() {
+        return;
+    }
+    let bit = 1u32 << step as u32;
+    if SEEN.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
+        return;
+    }
+    let t = super::trace::now();
+    let (pu, pk) = process_cpu();
+    let (uu, uk) = UI.get().filter(|u| u.1 != 0).and_then(|u| thread_cpu(HANDLE(u.1 as *mut _))).unwrap_or((f64::NAN, f64::NAN));
+    let (faults, private, ws, _, _) = memory();
+    let ui_cycles = UI.get().filter(|u| u.1 != 0).map_or(0, |u| thread_cycles(HANDLE(u.1 as *mut _)));
+    let s = Stamp {
+        step: step as usize,
+        t,
+        proc_user: pu,
+        proc_kernel: pk,
+        ui_user: uu,
+        ui_kernel: uk,
+        faults,
+        threads: threads(),
+        private,
+        ws,
+        proc_cycles: process_cycles(),
+        ui_cycles,
+        tsc: tsc(),
+    };
+    STAMPS.lock().unwrap_or_else(|p| p.into_inner()).push(s);
+}
+
+/// The stamps so far, in the order they were taken.
+pub fn list() -> Vec<Stamp> {
+    STAMPS.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+fn num(v: f64, places: usize) -> String {
+    if v.is_finite() {
+        format!("{v:.places$}")
+    } else {
+        "null".into()
+    }
+}
+
+/// The trace's `steps`: `[[name, t, proc_user, proc_kernel, ui_user,
+/// ui_kernel, faults, threads, private, ws], ...]`.
+pub fn json(stamps: &[Stamp]) -> String {
+    let items: Vec<String> = stamps
+        .iter()
+        .map(|s| {
+            format!(
+                "[{},{},{},{},{},{},{},{},{},{},{},{},{}]",
+                json::str(NAMES[s.step]),
+                num(s.t, 6),
+                num(s.proc_user, 6),
+                num(s.proc_kernel, 6),
+                num(s.ui_user, 6),
+                num(s.ui_kernel, 6),
+                s.faults,
+                s.threads,
+                s.private,
+                s.ws,
+                s.proc_cycles,
+                s.ui_cycles,
+                s.tsc
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+// ------------------------------------------------------------------ the show
+
+/// The show starts: the window procedure records its messages from now on.
+pub fn show_begin() {
+    stamp(Step::ShowBegin);
+    if on() {
+        SHOWING.store(true, Ordering::Release);
+    }
+}
+
+pub fn show_end() {
+    SHOWING.store(false, Ordering::Release);
+    stamp(Step::ShowEnd);
+}
+
+/// A message the window got (the window procedure, first thing).
+#[inline]
+pub fn message(msg: u32) {
+    if !SHOWING.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut v = SHOW_MSGS.lock().unwrap_or_else(|p| p.into_inner());
+    if v.len() < SHOW_MAX {
+        v.push((msg, super::trace::now()));
+    } else {
+        SHOW_LOST.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The trace's `show_messages`: `[[message, t], ...]` (null when no show was
+/// recorded); messages beyond 64 are counted as `[-1, count]` at the end.
+pub fn show_messages_json() -> String {
+    let v = SHOW_MSGS.lock().unwrap_or_else(|p| p.into_inner());
+    if v.is_empty() && !on() {
+        return "null".into();
+    }
+    let mut items: Vec<String> = v.iter().map(|(m, t)| format!("[{m},{}]", num(*t, 6))).collect();
+    let lost = SHOW_LOST.load(Ordering::Relaxed);
+    if lost > 0 {
+        items.push(format!("[-1,{lost}]"));
+    }
+    format!("[{}]", items.join(","))
+}
+
+// ------------------------------------------------------------------ CPU by thread
+
+// GetThreadDescription, declared here: the `windows` crate's wrapper turns
+// the HRESULT into an Error, whose conversion would make oleaut32.dll a
+// load-time import (startup.rs explains; §1.2 of PHASE3_DESIGN).
+#[link(name = "kernel32", kind = "raw-dylib")]
+extern "system" {
+    fn GetThreadDescription(thread: HANDLE, description: *mut *mut u16) -> i32;
+    fn QueryProcessCycleTime(process: HANDLE, cycles: *mut u64) -> i32;
+    fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> i32;
+    fn LocalFree(mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+}
+
+fn description(h: HANDLE) -> String {
+    let mut p: *mut u16 = std::ptr::null_mut();
+    // SAFETY: a thread handle with query rights; Windows allocates the text, freed below.
+    let hr = unsafe { GetThreadDescription(h, &mut p) };
+    if hr < 0 || p.is_null() {
+        return String::new();
+    }
+    // SAFETY: a NUL-terminated wide string from GetThreadDescription.
+    let s = unsafe {
+        let mut n = 0;
+        while *p.add(n) != 0 && n < 512 {
+            n += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
+    };
+    // SAFETY: allocated by GetThreadDescription with LocalAlloc.
+    unsafe { LocalFree(p.cast()) };
+    s
+}
+
+/// The group a thread's name is summed under.
+pub fn group(name: &str, is_ui: bool) -> String {
+    if is_ui {
+        "ui".into()
+    } else if name.is_empty() {
+        "windows".into()
+    } else if name.starts_with("dfv-core-") {
+        "dfv-core".into()
+    } else {
+        name.into()
+    }
+}
+
+/// Every live thread of this process: (id, name, user s, kernel s, cycles).
+pub fn threads_now() -> Vec<(u32, String, f64, f64, u64)> {
+    let pid = std::process::id();
+    let mut out = Vec::new();
+    // SAFETY: a snapshot of every thread, walked and closed here.
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else { return out };
+        let mut e = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
+        let mut ok = Thread32First(snap, &mut e).is_ok();
+        while ok {
+            if e.th32OwnerProcessID == pid {
+                if let Ok(h) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, e.th32ThreadID) {
+                    let (u, k) = thread_cpu(h).unwrap_or((0.0, 0.0));
+                    out.push((e.th32ThreadID, description(h), u, k, thread_cycles(h)));
+                    let _ = CloseHandle(h);
+                }
+            }
+            ok = Thread32Next(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
+/// The pipe's `cpu`: the process's CPU, and the live threads' summed by
+/// group (`ui`, `dfv-core`, `dfv-open`, ..., `windows` for unnamed ones);
+/// `exited` is the process's CPU less the live threads' (threads that ended).
+pub fn cpu_json() -> String {
+    let (pu, pk) = process_cpu();
+    let ui = ui_thread();
+    let live = threads_now();
+    let pc = process_cycles();
+    let mut groups: Vec<(String, usize, f64, f64, u64)> = Vec::new();
+    let (mut su, mut sk, mut sc) = (0.0, 0.0, 0u64);
+    for (id, name, u, k, c) in &live {
+        su += u;
+        sk += k;
+        sc += c;
+        let g = group(name, *id == ui);
+        match groups.iter_mut().find(|x| x.0 == g) {
+            Some(x) => {
+                x.1 += 1;
+                x.2 += u;
+                x.3 += k;
+                x.4 += c;
+            }
+            None => groups.push((g, 1, *u, *k, *c)),
+        }
+    }
+    groups.sort_by(|a, b| b.4.cmp(&a.4));
+    let items: Vec<String> = groups
+        .iter()
+        .map(|(g, n, u, k, c)| {
+            format!(
+                "{{\"name\":{},\"threads\":{n},\"user\":{},\"kernel\":{},\"cycles\":{c}}}",
+                json::str(g),
+                num(*u, 6),
+                num(*k, 6)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"t\":{},\"tsc_hz\":{},\"process_user\":{},\"process_kernel\":{},\"process_cycles\":{pc},\"live_threads\":{},\"started_threads\":{},\"exited_user\":{},\"exited_kernel\":{},\"exited_cycles\":{},\"groups\":[{}]}}",
+        num(super::trace::now(), 6),
+        tsc_hz().map_or("null".into(), |h| num(h, 0)),
+        num(pu, 6),
+        num(pk, 6),
+        live.len(),
+        threads(),
+        num((pu - su).max(0.0), 6),
+        num((pk - sk).max(0.0), 6),
+        pc.saturating_sub(sc),
+        items.join(",")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_follow_the_enum() {
+        assert_eq!(Step::Main.name(), "main");
+        assert_eq!(Step::FirstFrameDrawn.name(), "first_frame_drawn");
+        assert_eq!(Step::PrefetchDone.name(), "prefetch_done");
+        assert_eq!(NAMES.len(), Step::PrefetchDone as usize + 1);
+        assert_eq!(Step::exit_point("main"), Some(Step::Main));
+        assert_eq!(Step::exit_point("created"), Some(Step::Created));
+        assert_eq!(Step::exit_point("shown"), Some(Step::ShowEnd));
+        assert_eq!(Step::exit_point("paint"), None);
+    }
+
+    #[test]
+    fn stamps_once_each_with_counters() {
+        init(true);
+        stamp(Step::Main);
+        stamp(Step::Main);
+        spawned();
+        stamp(Step::Dpi);
+        let v = list();
+        let mains = v.iter().filter(|s| s.step == Step::Main as usize).count();
+        assert_eq!(mains, 1, "{v:?}");
+        let d = v.iter().find(|s| s.step == Step::Dpi as usize).unwrap();
+        assert!(d.t > 1e9 && d.proc_user >= 0.0 && d.proc_kernel >= 0.0 && d.faults > 0 && d.private > 0 && d.ws > 0, "{d:?}");
+        assert!(d.ui_user >= 0.0 && d.threads >= 1, "{d:?}");
+        assert!(d.proc_cycles > 0 && d.ui_cycles > 0 && d.tsc > 0, "{d:?}");
+        let j = json(&v);
+        assert!(j.starts_with("[[\"main\",") && j.contains("[\"dpi\","), "{j}");
+        let c = cpu_json();
+        assert!(c.contains("\"ui\"") && c.contains("\"groups\":["), "{c}");
+        assert!(threads_now().len() >= 1);
+    }
+
+    #[test]
+    fn groups_by_name() {
+        assert_eq!(group("dfv-core-12", false), "dfv-core");
+        assert_eq!(group("", false), "windows");
+        assert_eq!(group("anything", true), "ui");
+        assert_eq!(group("dfv-open", false), "dfv-open");
+    }
+}

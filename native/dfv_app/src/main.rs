@@ -1,0 +1,95 @@
+//! `dfv_app.exe`: Deep Field Viewer, native. Started with nothing, or with one
+//! lone file name, it is the viewer window (PHASE3_DESIGN.md §2.1); anything
+//! else is the command line of PHASE2_DESIGN.md: `convert`, `decode --raw`,
+//! `info`.
+//!
+//! A Windows-subsystem program, so that the viewer opens without a console
+//! window; `console::attach` gives the command line its output (§2.5). The
+//! viewer attaches no console and sets up nothing of the command line.
+//!
+//! Exit codes (§2.6): 0 done, 1 the picture could not be opened, read or
+//! saved, 2 usage error, 3 not yet, 4 cancelled.
+
+#![windows_subsystem = "windows"]
+
+mod args;
+mod cmd_convert;
+mod cmd_decode;
+mod cmd_info;
+mod console;
+mod files;
+mod json;
+mod trace;
+mod viewer;
+mod words;
+
+use std::io::Write;
+
+use args::Command;
+
+pub const EXIT_DONE: i32 = 0;
+pub const EXIT_FAILED: i32 = 1;
+pub const EXIT_USAGE: i32 = 2;
+pub const EXIT_NOT_YET: i32 = 3;
+pub const EXIT_CANCELLED: i32 = 4;
+
+/// A line on stdout. A closed or missing stream is not an error.
+fn say(text: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{text}");
+}
+
+/// A line on stderr.
+fn tell(text: &str) {
+    let mut err = std::io::stderr().lock();
+    let _ = writeln!(err, "{text}");
+}
+
+/// The command's work; with `--trace`, its JSON line goes last on stdout,
+/// whatever the exit code.
+fn traced(cmd: &str, on: bool, trace: &mut trace::Trace, work: impl FnOnce(&mut trace::Trace) -> i32) -> i32 {
+    let code = work(trace);
+    if on {
+        // Notes and errors on stderr come out before the trace line.
+        let _ = std::io::stderr().flush();
+        say(&trace.line(cmd, code));
+    }
+    code
+}
+
+fn run(trace: &mut trace::Trace, args: Vec<std::ffi::OsString>) -> i32 {
+    match args::parse(args) {
+        // Handled by `main` before the command line is set up.
+        Ok(Command::View(_)) => EXIT_USAGE,
+        Ok(Command::Help) => {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(words::HELP.as_bytes());
+            EXIT_DONE
+        }
+        Ok(Command::Version) => {
+            say(&words::version());
+            EXIT_DONE
+        }
+        Err(usage) => {
+            tell(&usage.text());
+            EXIT_USAGE
+        }
+        Ok(Command::Convert(c)) => traced("convert", c.trace, trace, |t| cmd_convert::run(&c, t)),
+        Ok(Command::Decode(d)) => traced("decode", d.trace, trace, |t| cmd_decode::run(&d, t)),
+        Ok(Command::Info(i)) => traced("info", i.trace, trace, |t| cmd_info::run(&i, t)),
+    }
+}
+
+fn main() {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if let Some(Command::View(path)) = args::viewer(&args) {
+        std::process::exit(viewer::run(path.map(std::path::PathBuf::from)));
+    }
+    let mut trace = trace::Trace::begin();
+    console::attach();
+    console::catch_ctrl_c();
+    let code = run(&mut trace, args);
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    std::process::exit(code);
+}

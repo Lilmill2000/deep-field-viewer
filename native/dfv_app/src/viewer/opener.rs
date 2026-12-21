@@ -1,0 +1,700 @@
+//! The opener thread (PHASE3_DESIGN §6.3; `Main.open_path` 1844-1886,
+//! `_open_next` 1888-1914, `_open_one` 1916-1934, `_retire` 1936-1941,
+//! `_settle` 1943-1955).
+//!
+//! Only the newest picture asked for is opened. A request bumps the token
+//! and replaces the one waiting (`want`); the opener thread (`dfv-open`,
+//! started when none is running) takes the newest, waits (up to 30 s) until
+//! every store told to stop has stopped (`settle`: their memory is back
+//! before the next is budgeted), skips it if a newer one has been asked for,
+//! opens it (`Store::open` with `available_ram()` plus what the picture on
+//! screen holds, which it gives back when replaced) and starts its load on a
+//! thread of its own (`dfv-load`), then hands it to the window and waits (up
+//! to 10 s) until the window has taken it before opening the next. A store
+//! opened for a request that is no longer the newest is retired at once.
+//!
+//! The window is told through `inbox` + `WM_APP_OPENED`; a load's end through
+//! `WM_APP_LOADED` (wParam: its token) once `times` is set. Before the window
+//! exists (the picture named at start, §3.1 step 2) nothing is posted; the
+//! window looks at the inbox when it publishes its handle.
+//!
+//! Test hooks (DFV_TEST=1, §15.1): `hold` (an open waits before `Store::open`
+//! until released), `linger` (every load sleeps first and cannot be
+//! interrupted; every open sleeps first) and the counts the paging test
+//! checks (opens, most at once, a store opened while one told to stop was
+//! still loading).
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use dfv_engine::{available_ram, worker_count, Budget, Error, Frame, Store};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+use super::colour::Screen;
+use super::trace;
+
+/// What asked for a picture (the trace's `trigger`, §3.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trigger {
+    Argv,
+    Key,
+    Arrow,
+    Open,
+    Drop,
+    /// A camera RAW's real decode, after its embedded preview (§12b).
+    Raw,
+}
+
+impl Trigger {
+    pub fn name(self) -> &'static str {
+        match self {
+            Trigger::Argv => "argv",
+            Trigger::Key => "key",
+            Trigger::Arrow => "arrow",
+            Trigger::Open => "open",
+            Trigger::Drop => "drop",
+            Trigger::Raw => "raw",
+        }
+    }
+}
+
+/// What a store is of a camera RAW (§12b).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Raw {
+    /// Not a RAW's preview or its real decode: any picture.
+    No,
+    /// The RAW's embedded JPEG; the real decode follows when asked for.
+    Preview,
+    /// The RAW's real decode (Windows' codecs), loaded to the end before it
+    /// is handed over, to replace the preview.
+    Real,
+}
+
+/// A store being loaded, and when its load ended.
+pub struct Loading {
+    pub store: Arc<Store>,
+    pub frame: Arc<Frame>,
+    /// How its colours get to the screen (§11): None when shown as they are.
+    pub colour: Option<Arc<Screen>>,
+    /// (decode_done, decode_ms), set when the load has returned.
+    pub times: Arc<OnceLock<(f64, f64)>>,
+}
+
+/// What the opener hands the window.
+pub struct Opened {
+    pub token: u64,
+    pub path: PathBuf,
+    pub result: Result<Loading, Error>,
+    pub decode_started: f64,
+    pub read_ms: f64,
+    pub raw: Raw,
+}
+
+#[derive(Default)]
+struct Stats {
+    opens: u64,
+    made: u64,
+    at_once: u32,
+    most: u32,
+    problems: Vec<String>,
+    /// Stores opened since the counts were reset (the test's `made`).
+    stores: Vec<Arc<Store>>,
+}
+
+#[derive(Default)]
+struct Inner {
+    /// The newest picture asked for: its token, its path, and whether it is
+    /// a RAW's real decode (`want_real`).
+    wanted: Option<(u64, PathBuf, bool)>,
+    running: bool,
+    retiring: Vec<Arc<Store>>,
+    /// The window has taken the last result handed over (`_taken`).
+    taken: bool,
+    inbox: VecDeque<Opened>,
+    hold: bool,
+    /// Test only: a RAW's real decode waits while this is on.
+    hold_raw: bool,
+    stats: Stats,
+    /// The first frame's thread (P4-5) waits for the next hand-over
+    /// (`arm_first`); `first_slot` keeps it for that thread even when the
+    /// window has drained the inbox first, until the thread takes it or
+    /// stops (`disarm_first`). `first_handed`: a picture was handed over
+    /// while armed.
+    first_armed: bool,
+    first_handed: bool,
+    first_slot: Option<Handed>,
+}
+
+/// What the first frame's thread gets: token, store, frame, colour.
+pub type Handed = (u64, Arc<Store>, Arc<Frame>, Option<Arc<Screen>>);
+
+pub struct Opener {
+    inner: Mutex<Inner>,
+    changed: Condvar,
+    /// The newest token asked for (`open_token`).
+    token: AtomicU64,
+    /// The window to post to; 0 until it exists.
+    hwnd: AtomicIsize,
+    /// Bytes the picture on screen holds (frame and levels).
+    held: AtomicU64,
+    /// Test only: ms every load sleeps before decoding, and every open before `Store::open`.
+    linger_ms: AtomicU64,
+    open_delay_ms: AtomicU64,
+    /// Test only: `DFV_TEST_BAND_MS` (the slow sink of bands.rs).
+    band_ms: AtomicU64,
+    /// Test only: `DFV_TEST_SPREAD=1`, every picture whose plan decodes band
+    /// by band loads in the spread order (PHASE4_DESIGN 8.1), whatever its size.
+    spread: AtomicBool,
+    msg_opened: u32,
+    msg_loaded: u32,
+}
+
+static OPENER: OnceLock<Opener> = OnceLock::new();
+
+/// The process's opener (made on first use).
+pub fn get(msg_opened: u32, msg_loaded: u32) -> &'static Opener {
+    OPENER.get_or_init(|| Opener {
+        inner: Mutex::new(Inner::default()),
+        changed: Condvar::new(),
+        token: AtomicU64::new(0),
+        hwnd: AtomicIsize::new(0),
+        held: AtomicU64::new(0),
+        linger_ms: AtomicU64::new(0),
+        open_delay_ms: AtomicU64::new(0),
+        band_ms: AtomicU64::new(0),
+        spread: AtomicBool::new(false),
+        msg_opened,
+        msg_loaded,
+    })
+}
+
+fn post(hwnd: isize, msg: u32, wp: usize) {
+    if hwnd != 0 {
+        // SAFETY: posting to the viewer's window; a gone window refuses it.
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), msg, WPARAM(wp), LPARAM(0));
+        }
+    }
+}
+
+/// The opener's counts, for the test pipe.
+pub struct Counts {
+    pub opens: u64,
+    pub made: u64,
+    pub most: u32,
+    pub problems: Vec<String>,
+    pub running: bool,
+    pub retiring: usize,
+    pub hold: bool,
+    pub hold_raw: bool,
+    pub wanted: bool,
+}
+
+impl Opener {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The newest token asked for.
+    pub fn token(&self) -> u64 {
+        self.token.load(Ordering::Acquire)
+    }
+
+    /// `open_path`'s part on the opener: a new token for `path`, which
+    /// replaces any request still waiting; the thread is started if it is
+    /// not running. Gives the token.
+    pub fn want(&'static self, path: PathBuf) -> u64 {
+        let token = self.token.fetch_add(1, Ordering::AcqRel) + 1;
+        self.ask(token, path, false);
+        token
+    }
+
+    /// A picture put on screen without the opener (a next-picture cache hit,
+    /// §9): a new token, so that anything the opener still hands over (a
+    /// RAW's real decode) is for an older picture and let go; a request
+    /// still waiting is forgotten. Gives the token.
+    pub fn bump(&self) -> u64 {
+        let token = self.token.fetch_add(1, Ordering::AcqRel) + 1;
+        self.lock().wanted = None;
+        token
+    }
+
+    /// The real decode of the camera RAW whose preview is on screen (§12b),
+    /// under the preview's token: nothing when a newer picture has been
+    /// asked for meanwhile.
+    pub fn want_real(&'static self, token: u64, path: PathBuf) {
+        if token == self.token() {
+            self.ask(token, path, true);
+        }
+    }
+
+    fn ask(&'static self, token: u64, path: PathBuf, real: bool) {
+        let start = {
+            let mut g = self.lock();
+            g.wanted = Some((token, path, real));
+            let start = !g.running;
+            g.running = true;
+            start
+        };
+        self.changed.notify_all();
+        if start {
+            let spawned = std::thread::Builder::new().name("dfv-open".into()).spawn(move || self.run());
+            if spawned.is_ok() {
+                super::steps::spawned();
+            }
+            if spawned.is_err() {
+                let mut g = self.lock();
+                g.running = false;
+                if let Some((t, p, real)) = g.wanted.take() {
+                    g.inbox.push_back(Opened {
+                        token: t,
+                        path: p,
+                        result: Err(Error::internal("a thread to open the picture on could not be started")),
+                        decode_started: trace::now(),
+                        read_ms: 0.0,
+                        raw: if real { Raw::Real } else { Raw::No },
+                    });
+                    post(self.hwnd.load(Ordering::Acquire), self.msg_opened, 0);
+                }
+            }
+        }
+    }
+
+    /// The window exists: post to it from now on, and now if something is
+    /// waiting already.
+    pub fn publish(&self, hwnd: isize) {
+        let g = self.lock();
+        self.hwnd.store(hwnd, Ordering::Release);
+        if !g.inbox.is_empty() {
+            post(hwnd, self.msg_opened, 0);
+        }
+    }
+
+    /// The first frame's thread (P4-5, `first.rs`): wait, `limit` at most,
+    /// until the opener has handed over the newest picture asked for, and
+    /// give its store, frame and colour without taking it (the window takes
+    /// it as before). None when it failed, a newer one was asked for, `stop`
+    /// says so, or the time is up.
+    pub fn wait_handed(&self, limit: Duration, stop: &dyn Fn() -> bool) -> Option<Handed> {
+        let end = Instant::now() + limit;
+        let mut g = self.lock();
+        loop {
+            if stop() {
+                return None;
+            }
+            let token = self.token();
+            // Handed over while armed: kept for this thread even if the
+            // window has taken the inbox already (the race P4-5's verify
+            // found: the window drew the first frame itself).
+            if let Some(h) = g.first_slot.take() {
+                return (h.0 == token).then_some(h);
+            }
+            if let Some(o) = g.inbox.iter().rev().find(|o| o.token == token) {
+                return match &o.result {
+                    Ok(l) if o.raw == Raw::No || o.raw == Raw::Preview => {
+                        Some((token, l.store.clone(), l.frame.clone(), l.colour.clone()))
+                    }
+                    _ => None,
+                };
+            }
+            let now = Instant::now();
+            if now >= end {
+                return None;
+            }
+            g = self.changed.wait_timeout(g, end - now).unwrap_or_else(|p| p.into_inner()).0;
+        }
+    }
+
+    /// Wake whatever waits on the opener (`wait_handed` told to stop).
+    pub fn wake(&self) {
+        let _g = self.lock();
+        self.changed.notify_all();
+    }
+
+    /// The first frame's thread is started (P4-5): keep the hand-over for
+    /// it (`first_slot`): the one in the inbox already (handed over before
+    /// the window existed), else the next.
+    pub fn arm_first(&self) {
+        let mut g = self.lock();
+        let token = self.token();
+        let slot = g.inbox.iter().rev().find(|o| o.token == token).and_then(|o| match &o.result {
+            Ok(l) if o.raw == Raw::No || o.raw == Raw::Preview => Some((token, l.store.clone(), l.frame.clone(), l.colour.clone())),
+            _ => None,
+        });
+        g.first_armed = true;
+        g.first_handed = slot.is_some();
+        g.first_slot = slot;
+    }
+
+    /// The first frame's thread is done with the opener: nothing more is
+    /// kept for it (the slot's store is not held past it).
+    pub fn disarm_first(&self) {
+        let mut g = self.lock();
+        g.first_armed = false;
+        g.first_slot = None;
+        self.changed.notify_all();
+    }
+
+    /// The picture `token` was handed over while the first frame's thread
+    /// was armed (it has it, or will at once).
+    pub fn first_handed(&self, token: u64) -> bool {
+        let g = self.lock();
+        g.first_armed && g.first_handed && token == self.token()
+    }
+
+    /// What the opener has handed over since last asked.
+    pub fn take(&self) -> Vec<Opened> {
+        self.lock().inbox.drain(..).collect()
+    }
+
+    /// The window has put a result on screen or let it go (`_taken.set`).
+    pub fn taken(&self) {
+        self.lock().taken = true;
+        self.changed.notify_all();
+    }
+
+    /// Tell a store no longer wanted to stop; the next open waits for it.
+    pub fn retire(&self, store: &Arc<Store>) {
+        store.status().cancel();
+        let mut g = self.lock();
+        if !store.status().done() && !g.retiring.iter().any(|s| Arc::ptr_eq(s, store)) {
+            g.retiring.push(store.clone());
+        }
+    }
+
+    /// The memory the picture on screen holds (given back when it is replaced).
+    pub fn set_held(&self, bytes: u64) {
+        self.held.store(bytes, Ordering::Release);
+    }
+
+    // -------------------------------------------------------------- test hooks
+
+    pub fn set_hold(&self, on: bool) {
+        self.lock().hold = on;
+        self.changed.notify_all();
+    }
+
+    pub fn set_hold_raw(&self, on: bool) {
+        self.lock().hold_raw = on;
+        self.changed.notify_all();
+    }
+
+    /// `linger`. Turned on (either time above 0), the counts start again
+    /// (the test's `made`, `opening`, `problems`); turned off, they are kept.
+    pub fn set_linger(&self, ms: u64, open_delay_ms: u64) {
+        self.linger_ms.store(ms.min(60_000), Ordering::Release);
+        self.open_delay_ms.store(open_delay_ms.min(60_000), Ordering::Release);
+        if ms > 0 || open_delay_ms > 0 {
+            self.lock().stats = Stats::default();
+        }
+    }
+
+    /// Test only: the ms every load sleeps first (`linger`; the
+    /// next-picture cache's prefetches wait as long, §9).
+    pub fn linger_ms(&self) -> u64 {
+        self.linger_ms.load(Ordering::Acquire)
+    }
+
+    pub fn set_band_ms(&self, ms: u64) {
+        self.band_ms.store(ms, Ordering::Release);
+    }
+
+    pub fn set_spread(&self, on: bool) {
+        self.spread.store(on, Ordering::Release);
+    }
+
+    pub fn counts(&self) -> Counts {
+        let g = self.lock();
+        Counts {
+            opens: g.stats.opens,
+            made: g.stats.made,
+            most: g.stats.most,
+            problems: g.stats.problems.clone(),
+            running: g.running,
+            retiring: g.retiring.iter().filter(|s| !s.status().done()).count(),
+            hold: g.hold,
+            hold_raw: g.hold_raw,
+            wanted: g.wanted.is_some(),
+        }
+    }
+
+    // -------------------------------------------------------------- the thread
+
+    fn run(&'static self) {
+        loop {
+            let (token, path, real) = {
+                let mut g = self.lock();
+                match g.wanted.take() {
+                    Some(w) => w,
+                    None => {
+                        g.running = false;
+                        return;
+                    }
+                }
+            };
+            // The pictures replaced or skipped are read until their loaders
+            // notice they have been told to stop; until then their memory isn't free.
+            self.settle(Duration::from_secs(30));
+            if token != self.token() {
+                continue; // a newer picture has been asked for since: that one, then
+            }
+            let decode_started = trace::now();
+            let t0 = Instant::now();
+            let result = self.open_one(&path, real);
+            let read_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let mut raw = if real { Raw::Real } else { Raw::No };
+            let result = match result {
+                Ok((store, frame, preview)) => {
+                    if preview {
+                        raw = Raw::Preview;
+                    }
+                    let times = Arc::new(OnceLock::new());
+                    // The real decode is handed over once it is all in (it
+                    // replaces a preview that is whole): the window is not
+                    // told of its load's end, it is given it ended.
+                    let token_told = if real { 0 } else { token };
+                    self.start_load(token_told, store.clone(), frame.clone(), times.clone());
+                    if real && !self.wait_loaded(token, &store, &times) {
+                        self.retire(&store);
+                        continue;
+                    }
+                    // Still off the window's thread, while the load runs: how
+                    // its colours get to the screen (`_open_one` 1927-1934).
+                    // A profile the engine can't be sure to convert as Python
+                    // does is not shown unconverted: the picture is refused
+                    // with that (needs_fallback) error.
+                    let colour = Screen::for_header(store.header());
+                    if token != self.token() {
+                        self.retire(&store);
+                        continue;
+                    }
+                    match colour {
+                        Ok(colour) => Ok(Loading { store, frame, colour, times }),
+                        Err(e) => {
+                            self.retire(&store);
+                            Err(e)
+                        }
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            let ok = result.is_ok();
+            {
+                let mut g = self.lock();
+                g.taken = false;
+                if g.first_armed && !g.first_handed {
+                    if let Ok(l) = &result {
+                        if raw == Raw::No || raw == Raw::Preview {
+                            g.first_slot = Some((token, l.store.clone(), l.frame.clone(), l.colour.clone()));
+                            g.first_handed = true;
+                        }
+                    }
+                }
+                g.inbox.push_back(Opened { token, path, result, decode_started, read_ms, raw });
+                post(self.hwnd.load(Ordering::Acquire), self.msg_opened, 0);
+            }
+            // The first frame's thread may be waiting for it (`wait_handed`).
+            self.changed.notify_all();
+            if ok {
+                // Until the window has put it on screen (and told the one it
+                // replaces to stop), or let it go, the next can't be budgeted.
+                let end = Instant::now() + Duration::from_secs(10);
+                let mut g = self.lock();
+                while !g.taken {
+                    let now = Instant::now();
+                    if now >= end {
+                        break;
+                    }
+                    g = self.changed.wait_timeout(g, end - now).unwrap_or_else(|p| p.into_inner()).0;
+                }
+            }
+        }
+    }
+
+    /// Wait until the real decode's load has returned (true), or a newer
+    /// picture has been asked for (false).
+    fn wait_loaded(&self, token: u64, store: &Store, times: &OnceLock<(f64, f64)>) -> bool {
+        loop {
+            if token != self.token() {
+                return false;
+            }
+            if times.get().is_some() {
+                return true;
+            }
+            store.status().wait_timeout(Duration::from_millis(50));
+            if store.status().done() {
+                // `times` is set just after the load returns.
+                let end = Instant::now() + Duration::from_secs(5);
+                while times.get().is_none() && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    }
+
+    /// Wait until every store told to stop has stopped, `limit` at most.
+    fn settle(&self, limit: Duration) {
+        let end = Instant::now() + limit;
+        loop {
+            let first = {
+                let mut g = self.lock();
+                g.retiring.retain(|s| !s.status().done());
+                g.retiring.first().cloned()
+            };
+            let now = Instant::now();
+            let Some(first) = first else { return };
+            if now >= end {
+                return;
+            }
+            first.status().wait_timeout((end - now).min(Duration::from_secs(1)));
+        }
+    }
+
+    /// `ImageStore.open` on the opener thread, and the frame for it; for a
+    /// camera RAW its embedded preview first (§12b; true: it is the
+    /// preview). `real`: the RAW's real decode, with the preview on screen
+    /// (whose memory is not given back to it: both are held until it is in).
+    fn open_one(&self, path: &std::path::Path, real: bool) -> Result<(Arc<Store>, Arc<Frame>, bool), Error> {
+        {
+            // `hold_open` (test only): wait here until released.
+            let mut g = self.lock();
+            while g.hold || (real && g.hold_raw) {
+                g = self.changed.wait(g).unwrap_or_else(|p| p.into_inner());
+            }
+            g.stats.opens += 1;
+            g.stats.at_once += 1;
+            g.stats.most = g.stats.most.max(g.stats.at_once);
+            // Nothing told to stop may still be loading when the next picture is budgeted.
+            let still: Vec<String> = g
+                .stats
+                .stores
+                .iter()
+                .filter(|s| s.status().cancelled() && !s.status().done())
+                .map(|s| super::base_name(&s.header().path))
+                .collect();
+            if !still.is_empty() {
+                let name = super::base_name(path);
+                g.stats.problems.push(format!("{name} opened while {still:?} still loading"));
+            }
+        }
+        let delay = self.open_delay_ms.load(Ordering::Acquire);
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+        let result = std::panic::catch_unwind(|| -> Result<(Arc<Store>, Arc<Frame>, bool), Error> {
+            // The picture on screen gives its memory back when this one replaces it.
+            let held = if real { 0 } else { self.held.load(Ordering::Acquire) };
+            let budget = Budget { ram: available_ram().saturating_add(held), workers: store_workers() };
+            let (store, preview) = match (!real).then(|| raw_preview(path, budget)).flatten() {
+                Some(store) => (store, true),
+                // (A picture too big for memory is held reduced: P4-13.)
+                None => (Store::open_held(path, budget)?, false),
+            };
+            // Level 0 in memory of its own, or for an uncompressed RGB TIFF
+            // the file's mapping (P4-8, PHASE4_DESIGN 6.1): the named section
+            // for the Python tools is made only at a hand-off (P4-6, 4.2).
+            let frame = store.frame()?;
+            Ok((Arc::new(store), Arc::new(frame), preview))
+        })
+        .unwrap_or_else(|_| Err(Error::internal("the picture's reader stopped unexpectedly")));
+        let mut g = self.lock();
+        g.stats.at_once -= 1;
+        if let Ok((store, _, _)) = &result {
+            g.stats.made += 1;
+            if g.stats.stores.len() < 10_000 {
+                g.stats.stores.push(store.clone());
+            }
+        }
+        result
+    }
+
+    /// The load, on a thread of its own (`dfv-load`); `times` set and the
+    /// window told when it returns.
+    fn start_load(&'static self, token: u64, store: Arc<Store>, frame: Arc<Frame>, times: Arc<OnceLock<(f64, f64)>>) {
+        let linger = self.linger_ms.load(Ordering::Acquire);
+        let band_ms = self.band_ms.load(Ordering::Acquire);
+        let make = || {
+            let (store, frame, times) = (store.clone(), frame.clone(), times.clone());
+            move || self.load(token, linger, band_ms, &store, frame, &times)
+        };
+        if std::thread::Builder::new().name("dfv-load".into()).spawn(make()).is_err() {
+            // No thread to load on: load here (the next open waits for it).
+            make()();
+        } else {
+            super::steps::spawned();
+        }
+    }
+
+    fn load(&self, token: u64, linger: u64, band_ms: u64, store: &Store, frame: Arc<Frame>, times: &OnceLock<(f64, f64)>) {
+        {
+            if linger > 0 {
+                std::thread::sleep(Duration::from_millis(linger)); // can't be interrupted
+            }
+            if self.spread.load(Ordering::Acquire) {
+                store.set_spread(true);
+            }
+            let t1 = Instant::now();
+            // The outcome is in `store.status()` (error, warning, bands).
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if band_ms > 0 {
+                    store.load(&super::bands::Slow { frame: &frame, ms: band_ms })
+                } else {
+                    store.load(&*frame)
+                }
+            }));
+            let _ = times.set((trace::now(), t1.elapsed().as_secs_f64() * 1e3));
+            drop(frame);
+            post(self.hwnd.load(Ordering::Acquire), self.msg_loaded, token as usize);
+        }
+    }
+}
+
+/// A camera RAW's embedded JPEG opened as the picture (§12b), or None: not
+/// a RAW, no JPEG the engine takes in it, or `DFV_RAW_PREVIEW=0` (decision
+/// 3 is pending: the switch turns the preview off). No COM here: the
+/// preview is read by the engine's JPEG readers.
+fn raw_preview(path: &std::path::Path, budget: Budget) -> Option<Store> {
+    if std::env::var("DFV_RAW_PREVIEW").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    let file = dfv_engine::paths::long_path(path);
+    if dfv_engine::identify(&file).ok()? != Some(dfv_engine::Kind::Raw) {
+        return None;
+    }
+    let p = dfv_engine::raw_preview::find(&file, budget.ram).ok()??;
+    Store::open_range(path, p.offset, p.len, budget).ok()
+}
+
+/// The store's decode workers for a picture opened in the window:
+/// `worker_count()`, or `DFV_WORKERS=n` capped to it (the Gate 3 workers
+/// sweep, PHASE3_DESIGN §16; a bench knob, unset in normal use). Read once.
+pub fn store_workers() -> usize {
+    static WORKERS: OnceLock<usize> = OnceLock::new();
+    *WORKERS.get_or_init(|| workers_from(std::env::var("DFV_WORKERS").ok().as_deref(), worker_count()))
+}
+
+/// `DFV_WORKERS`'s value read against `all` workers: a whole number from 1
+/// up, capped at `all`; anything else (absent, 0, junk) gives `all`.
+fn workers_from(value: Option<&str>, all: usize) -> usize {
+    value.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n >= 1).map_or(all, |n| n.min(all))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::workers_from;
+
+    #[test]
+    fn the_workers_knob() {
+        assert_eq!(workers_from(None, 28), 28);
+        assert_eq!(workers_from(Some("4"), 28), 4);
+        assert_eq!(workers_from(Some(" 16 "), 28), 16);
+        assert_eq!(workers_from(Some("64"), 28), 28);
+        for junk in ["", "0", "-3", "all", "8.5"] {
+            assert_eq!(workers_from(Some(junk), 28), 28, "{junk:?}");
+        }
+    }
+}

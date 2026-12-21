@@ -1,0 +1,298 @@
+//! Every string the viewer window shows, verbatim (PHASE3_DESIGN Appendix A
+//! and the toolbar table of §6.5). From `deep_field_viewer.py` unless marked
+//! "new"; numbers in Python's formats (`{:,}`, `{:.1f}`, `{:.0f}`).
+//! `tests_native/test_viewer_status.py` compares each with Appendix A and,
+//! where the Python module defines it, with the Python constant itself.
+//! (The command line's strings are `crate::words`.)
+
+#![allow(dead_code)] // the hand-off, RAW and dialog strings have their callers in P3-5 to P3-11
+
+/// `APP_NAME` (28): the window title without a picture, every message box's title.
+pub const APP_NAME: &str = "Deep Field Viewer";
+
+/// The window title (2061): `{name} – Deep Field Viewer` (en dash), or the app's name.
+pub fn title(name: Option<&str>) -> String {
+    match name {
+        Some(n) => format!("{n} \u{2013} {APP_NAME}"),
+        None => APP_NAME.to_string(),
+    }
+}
+
+/// The canvas without a picture (597).
+pub const EMPTY_CANVAS: &str = "Open an image (Ctrl+O), or drop one here";
+
+/// `VIEW_HINT` (52-53).
+pub const VIEW_HINT: &str = "Scroll to zoom  \u{b7}  drag to pan  \u{b7}  double-click for 100% / fit  \u{b7}  F fit, 1 = 100%  \u{b7}  C crop tool  \u{b7}  Ctrl+S save as another format  \u{b7}  PgUp / PgDn other images";
+
+/// 1861.
+pub fn opening(name: &str) -> String {
+    format!("Opening {name}\u{2026}")
+}
+
+/// 2062.
+pub fn loading(name: &str) -> String {
+    format!("Loading {name}\u{2026}")
+}
+
+/// 2101-2102: `Loaded {w:,} × {h:,} px in {took:.1f} s ({how}){note}`.
+pub fn loaded(w: u64, h: u64, took: f64, how: &str, note: &str) -> String {
+    format!("Loaded {} \u{d7} {} px in {:.1} s ({how}){note}", thousands(w), thousands(h), took)
+}
+
+/// 2097-2098: the note for a picture held reduced (`top` > 0; none at 0).
+pub fn reduced_note(top: u8) -> String {
+    if top == 0 {
+        return String::new();
+    }
+    format!("  \u{b7}  too big for free memory: held at 1/{} resolution", 1u64 << top)
+}
+
+/// 2100, 254: the note when the screen converts the picture's colours.
+pub fn converted_note(profile: &str) -> String {
+    format!("  \u{b7}  {profile}, shown as sRGB")
+}
+
+/// 2091: the status line after a load that failed part-way.
+pub fn read_failed_line(name: &str) -> String {
+    format!("Couldn't read {name}.")
+}
+
+/// 2093-2094: its message box (`plain_words(e, "read")` as `words`).
+pub fn read_failed_box(name: &str, words: &str) -> String {
+    format!("Couldn't read {name}:\n{words}")
+}
+
+/// 2042: a file that could not be opened (`plain_words(e, "open")` as `words`).
+pub fn open_failed_box(name: &str, words: &str) -> String {
+    format!("Can't open {name}:\n{words}")
+}
+
+/// 1713: the status line's warning.
+pub fn warning(name: &str, warning: &str) -> String {
+    format!("\u{26a0} {name}: {warning}")
+}
+
+/// 1800: `  {zoom*100:.0f}%  `, empty without a picture.
+pub fn zoom_label(zoom: Option<f64>) -> String {
+    match zoom {
+        Some(z) => format!("  {:.0}%  ", z * 100.0),
+        None => String::new(),
+    }
+}
+
+/// 1808-1821: `{x:,}, {y:,}`, then the pixel's numbers when its band is in
+/// (`   RGB {r} {g} {b}`, or with screen conversion the shown numbers and
+/// `   (in the file: {r} {g} {b})`), then two spaces. `None`: outside the
+/// picture (empty).
+pub fn pixel_label(at: Option<(u64, u64)>, file: Option<[u8; 3]>, shown: Option<[u8; 3]>) -> String {
+    let Some((x, y)) = at else { return String::new() };
+    let mut t = format!("{}, {}", thousands(x), thousands(y));
+    match (file, shown) {
+        (Some([r, g, b]), None) => t += &format!("   RGB {r} {g} {b}"),
+        (Some([r, g, b]), Some([sr, sg, sb])) => t += &format!("   RGB {sr} {sg} {sb}   (in the file: {r} {g} {b})"),
+        _ => {}
+    }
+    t + "  "
+}
+
+/// The previous / next arrows' tooltips (349).
+pub const ARROW_PREV_TIP: &str = "Previous image (PgUp)";
+pub const ARROW_NEXT_TIP: &str = "Next image (PgDown)";
+
+/// What a toolbar button does (the actions of `_build_toolbar`, 1393-1408).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Act {
+    Open,
+    SaveAs,
+    Previous,
+    Next,
+    Fit,
+    OneToOne,
+    ZoomOut,
+    ZoomIn,
+    Crop,
+    FullScreen,
+}
+
+/// One item of the toolbar: a button or a separator.
+#[derive(Clone, Copy, Debug)]
+pub struct Tool {
+    /// The action's text (`QAction.text()`); None for a separator.
+    pub text: Option<&'static str>,
+    /// `{tip} ({keys})` (`action()`, 1386).
+    pub tip: &'static str,
+    pub keys: &'static [&'static str],
+    pub checkable: bool,
+    pub act: Option<Act>,
+}
+
+const fn button(text: &'static str, tip: &'static str, keys: &'static [&'static str], act: Act) -> Tool {
+    Tool { text: Some(text), tip, keys, checkable: false, act: Some(act) }
+}
+
+const SEPARATOR: Tool = Tool { text: None, tip: "", keys: &[], checkable: false, act: None };
+
+/// The toolbar, left to right (§6.5).
+pub const TOOLBAR: [Tool; 12] = [
+    button("Open\u{2026}", "Open an image (Ctrl+O)", &["Ctrl+O"], Act::Open),
+    button("Save as\u{2026}", "Save the whole image in another format (Ctrl+S)", &["Ctrl+S"], Act::SaveAs),
+    button("\u{25c0}", "Previous image in the folder (PgUp)", &["PgUp"], Act::Previous),
+    button("\u{25b6}", "Next image in the folder (PgDown)", &["PgDown"], Act::Next),
+    SEPARATOR,
+    button("Fit", "Fit the whole image in the window (F, 0)", &["F", "0"], Act::Fit),
+    button("100%", "One image pixel per screen pixel (1)", &["1"], Act::OneToOne),
+    button("\u{2212}", "Zoom out (-)", &["-"], Act::ZoomOut),
+    button("+", "Zoom in (+, =)", &["+", "="], Act::ZoomIn),
+    SEPARATOR,
+    Tool { text: Some("Crop / export"), tip: "Show or hide the crop tool (C)", keys: &["C"], checkable: true, act: Some(Act::Crop) },
+    button("Full screen", "Full screen (F11)", &["F11"], Act::FullScreen),
+];
+
+/// The text a tool button shows for an action's text: Qt's `iconText()`
+/// (what a text-only `QToolButton` draws) drops a trailing `...` or `…`, so
+/// `Open…` is shown as `Open` (measured: the button is 43 px, `Open`'s 29
+/// plus 14 of padding).
+pub fn shown(text: &str) -> &str {
+    text.strip_suffix('\u{2026}').or_else(|| text.strip_suffix("...")).unwrap_or(text)
+}
+
+/// The full-screen bar's exit button and its tooltip (2232-2233).
+pub const EXIT_FULL_SCREEN: &str = "\u{2715}  Exit full screen";
+pub const EXIT_FULL_SCREEN_TIP: &str = "Leave full screen (Esc, F11)";
+
+/// The open dialog (1829-1830).
+pub const OPEN_TITLE: &str = "Open image";
+pub fn open_filter(patterns: &str) -> String {
+    format!("Images ({patterns})")
+}
+pub const ALL_FILES: &str = "All files (*.*)";
+
+/// The hand-off to the Python tools (SPEED_PLAN 3.5; new).
+pub const CROP_HANDOFF: &str = "Opening the crop tool\u{2026}";
+pub const SAVE_AS_HANDOFF: &str = "Opening Save as\u{2026}";
+pub const CROP_WAITS_FOR_RAW: &str = "Opening the crop tool once the RAW data is in\u{2026}";
+pub const SAVE_AS_WAITS_FOR_RAW: &str = "Opening Save as once the RAW data is in\u{2026}";
+pub const TOOLS_FAILED: &str = "The crop and export tools couldn't be started.";
+pub const TOOLS_MISSING: &str = "The crop and export tools aren't installed with this copy of Deep Field Viewer.";
+
+/// A file the engine cannot read goes to the Python app (§14; new).
+pub fn fallback(name: &str) -> String {
+    format!("Opening {name} in the full viewer\u{2026}")
+}
+
+/// The RAW preview's chip, its tooltip and the status line (§12b; new).
+pub const RAW_CHIP: &str = "preview";
+pub const RAW_CHIP_TIP: &str =
+    "The camera's own small JPEG, shown until the RAW data is decoded. Crop and export always use the RAW data.";
+pub fn raw_preview_message(name: &str) -> String {
+    format!("Loading {name}\u{2026}  \u{b7}  showing the camera's preview")
+}
+
+/// Python's `{:,}`: thousands separated by commas.
+pub fn thousands(n: u64) -> String {
+    let d = n.to_string();
+    let mut out = String::with_capacity(d.len() + d.len() / 3);
+    for (i, c) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Every string above with fixed sample values, for the test pipe's `words`
+/// (the test renders Appendix A's templates with the same values in Python).
+pub fn samples() -> Vec<(&'static str, String)> {
+    let n = "cut.png";
+    let mut v: Vec<(&'static str, String)> = vec![
+        ("app_name", APP_NAME.into()),
+        ("title_empty", title(None)),
+        ("title", title(Some(n))),
+        ("empty_canvas", EMPTY_CANVAS.into()),
+        ("view_hint", VIEW_HINT.into()),
+        ("opening", opening(n)),
+        ("loading", loading(n)),
+        ("loaded", loaded(12_345, 678, 1.25, "libspng", "")),
+        ("loaded_noted", loaded(1_234_567, 89, 0.05, "zune-jpeg", &converted_note("Adobe RGB (1998)"))),
+        ("converted_note", converted_note("Display P3")),
+        ("read_failed_line", read_failed_line(n)),
+        ("read_failed_box", read_failed_box(n, "{words}")),
+        ("open_failed_box", open_failed_box(n, "{words}")),
+        ("warning", warning(n, "{warning}")),
+        ("arrow_prev_tip", ARROW_PREV_TIP.into()),
+        ("arrow_next_tip", ARROW_NEXT_TIP.into()),
+        ("exit_full_screen", EXIT_FULL_SCREEN.into()),
+        ("exit_full_screen_tip", EXIT_FULL_SCREEN_TIP.into()),
+        ("open_title", OPEN_TITLE.into()),
+        ("open_filter", open_filter("{patterns}")),
+        ("all_files", ALL_FILES.into()),
+        ("crop_handoff", CROP_HANDOFF.into()),
+        ("save_as_handoff", SAVE_AS_HANDOFF.into()),
+        ("crop_waits_for_raw", CROP_WAITS_FOR_RAW.into()),
+        ("save_as_waits_for_raw", SAVE_AS_WAITS_FOR_RAW.into()),
+        ("tools_failed", TOOLS_FAILED.into()),
+        ("tools_missing", TOOLS_MISSING.into()),
+        ("fallback", fallback(n)),
+        ("raw_chip", RAW_CHIP.into()),
+        ("raw_chip_tip", RAW_CHIP_TIP.into()),
+        ("raw_preview_message", raw_preview_message(n)),
+        ("pixel_none", pixel_label(None, None, None)),
+        ("pixel_at", pixel_label(Some((1234, 56)), None, None)),
+        ("pixel_rgb", pixel_label(Some((1234, 56)), Some([1, 22, 255]), None)),
+        ("pixel_shown", pixel_label(Some((12_345_678, 0)), Some([1, 22, 255]), Some([3, 20, 250]))),
+        ("zoom_none", zoom_label(None)),
+    ];
+    for (key, z) in ZOOM_SAMPLES {
+        v.push((key, zoom_label(Some(z))));
+    }
+    v
+}
+
+/// Zooms for the zoom label's samples: halves (Python rounds them to even),
+/// the limits, and some that are not exact in binary.
+pub const ZOOM_SAMPLES: [(&str, f64); 9] = [
+    ("zoom_0", 0.125),
+    ("zoom_1", 0.135),
+    ("zoom_2", 0.005),
+    ("zoom_3", 0.015),
+    ("zoom_4", 1.0),
+    ("zoom_5", 64.0),
+    ("zoom_6", 1.0 / 3.0),
+    ("zoom_7", 0.025),
+    ("zoom_8", 0.0001),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn python_number_formats() {
+        // The values are Python's own: f"{n:,}", f"{x:.1f}", f"{x:.0f}".
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1000), "1,000");
+        assert_eq!(thousands(12_345), "12,345");
+        assert_eq!(thousands(1_234_567), "1,234,567");
+        assert_eq!(thousands(u64::MAX), "18,446,744,073,709,551,615");
+        for (x, py) in [(1.25, "1.2"), (0.05, "0.1"), (0.25, "0.2"), (0.35, "0.3"), (2.675, "2.7"), (0.0, "0.0"), (12.95, "12.9")] {
+            assert_eq!(format!("{x:.1}"), py, "{x}");
+        }
+        for (z, py) in [(0.125, "12"), (0.135, "14"), (0.005, "0"), (0.015, "2"), (1.0 / 3.0, "33"), (0.025, "2"), (0.0001, "0")] {
+            assert_eq!(zoom_label(Some(z)), format!("  {py}%  "), "{z}");
+        }
+    }
+
+    #[test]
+    fn templates() {
+        assert_eq!(title(Some("a.png")), "a.png \u{2013} Deep Field Viewer");
+        assert_eq!(loaded(320, 240, 0.04, "libspng", ""), "Loaded 320 \u{d7} 240 px in 0.0 s (libspng)");
+        assert_eq!(pixel_label(Some((1234, 5)), Some([1, 2, 3]), None), "1,234, 5   RGB 1 2 3  ");
+        assert_eq!(pixel_label(None, Some([1, 2, 3]), None), "");
+        assert_eq!(shown("Open\u{2026}"), "Open");
+        assert_eq!(shown("Save as\u{2026}"), "Save as");
+        assert_eq!(shown("Fit"), "Fit");
+        assert_eq!(TOOLBAR.iter().filter(|t| t.text.is_some()).count(), 10);
+    }
+}

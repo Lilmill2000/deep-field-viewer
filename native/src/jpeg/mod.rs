@@ -18,7 +18,7 @@
 //! dummy blocks), so with the same tables the bytes are the same as
 //! libjpeg-turbo's. The AVX2 path gives the same bytes as the plain one.
 
-mod check;
+pub(crate) mod check;
 mod dct;
 mod entropy;
 
