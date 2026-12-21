@@ -235,7 +235,7 @@ impl Sink for Pieces {
             let size = min.max(if self.held == 0 { self.first } else { PIECE });
             self.full.try_reserve(1).map_err(|_| NoMemory)?;
             let mut next = Vec::new();
-            next.try_reserve_exact(size).map_err(|_| NoMemory)?;
+            crate::reserve(&mut next, size)?;
             self.held += next.capacity();
             let old = std::mem::replace(&mut self.cur, next);
             if old.is_empty() {

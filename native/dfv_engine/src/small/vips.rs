@@ -331,7 +331,7 @@ impl Whole for GifStream {
 /// `_load_vips`' test of a picture with nothing in it: its deepest level
 /// (`LevelPlan`'s, built as the levels are, `Frame::build_levels`) all one
 /// value.
-fn uniform(rgb: &[u8], w: usize, h: usize) -> Result<bool, Error> {
+pub(crate) fn uniform(rgb: &[u8], w: usize, h: usize) -> Result<bool, Error> {
     let deepest = LevelPlan::new(w as u32, h as u32, u64::MAX, true).deepest;
     let mut level: Vec<u8> = Vec::new();
     let (mut lw, mut lh) = (w as u32, h as u32);

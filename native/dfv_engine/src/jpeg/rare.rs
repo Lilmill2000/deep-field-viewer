@@ -40,6 +40,18 @@
 //!      to 8 bits by `to_rgb8` with that depth; `INCOMPLETE` when no end
 //!      marker follows the frame header.
 //!
+//! Reading a damaged file, where libvips and TurboJPEG go different ways
+//! (P5-7 review, `tail.rs`): libvips never looks past the last row's data of
+//! a one-scan file, so TurboJPEG is given such a file up to there; libvips
+//! fails a strict read when its source runs out, or at libjpeg's hundredth
+//! warning; and when the array readers fail as well, it reads the file again
+//! as far as it goes (`_load_vips(strict=False)`), with `DAMAGED_PART`.
+//!
+//! Memory: a picture the array readers put in the frame is decoded there;
+//! what libjpeg and imagecodecs' road hold besides is in the plan's scratch
+//! (`working`), Pillow's own check (`_check_need`) runs before its decode,
+//! and every buffer the size of the picture is asked for with `try_reserve`.
+//!
 //! Pillow turns its picture upright by its own reading of the EXIF
 //! orientation (`formats.py:1174`; `pillow_turn`), imagecodecs does not.
 //!
@@ -56,10 +68,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::budget::Budget;
+use crate::budget::{available_ram, Budget};
 use crate::error::Error;
-use crate::jpeg::segments::JpegHeader;
-use crate::jpeg::turbo::{Facts, Layout, Turbo};
+use crate::jpeg::segments::{FrameInfo, JpegHeader};
+use crate::jpeg::tail::{finishes, one_scan, tail, Tail};
+use crate::jpeg::turbo::{Facts, Layout, Turbo, Warned};
 use crate::mapped::Mapped;
 use crate::messages;
 use crate::sink::{upright_at, upright_size};
@@ -97,6 +110,13 @@ pub const VIPS_RAN_OUT: &str = "premature end of JPEG image";
 /// imagecodecs' words for a deep JPEG of other than 1 or 3 channels
 /// (`_codec_jpeg`).
 pub const CODEC_CHANNELS: &str = "only grey and RGB JPEGs of this depth are read";
+
+/// Pillow's words for a file whose data ends before the end marker (it
+/// counts the bytes left as well: `ImageFile.load`).
+pub const PILLOW_CUT: &str = "image file is truncated";
+
+/// `formats._PILLOW_ROW`: what Pillow keeps for a row besides its pixels.
+const PILLOW_ROW: usize = 16;
 
 /// What Pillow hands libjpeg at a time (`ImageFile.MAXBLOCK`).
 const PILLOW_BLOCK: usize = 65536;
@@ -274,7 +294,7 @@ pub(crate) fn plan(mut header: Header, data: Arc<Mapped>, jpeg: Option<&JpegHead
             if !said.contains(&format!("libvips: {words}")) {
                 said.push(format!("libvips: {words}"));
             }
-            match array_read(&data, &header.file, budget)? {
+            match array_read(&data, &header.file, budget, None)? {
                 Ok(pic) => {
                     header.width = pic.width;
                     header.height = pic.height;
@@ -351,7 +371,9 @@ pub(crate) fn plan(mut header: Header, data: Arc<Mapped>, jpeg: Option<&JpegHead
     header.how = VIPS.to_string();
     header.band_h = BAND;
     header.streamable = true;
-    let scratch = if header.turn != 1 { frame.width as u128 * frame.height as u128 * 3 } else { 0 };
+    // The stored picture the store turns upright, and what the decoder holds.
+    let stored = if header.turn != 1 { frame.width as u128 * frame.height as u128 * 3 } else { 0 };
+    let scratch = stored + working(&data, frame, facts.precision, first.is_some());
     let rare = RareJpeg {
         data,
         file: header.file.clone(),
@@ -367,6 +389,35 @@ pub(crate) fn plan(mut header: Header, data: Arc<Mapped>, jpeg: Option<&JpegHead
     Ok((header, Plan::Whole { decode: Box::new(rare), scratch }))
 }
 
+/// The whole-picture buffers a decode here holds besides the frame's rows:
+/// libjpeg's own (the coefficients of a file of several scans, or of one
+/// whose component is taken from its coefficients; the samples of a
+/// lossless one of several), and the deep samples `codec_read` brings to 8
+/// bits. Its row buffers are not counted.
+fn working(data: &[u8], frame: &FrameInfo, precision: u8, coefficients: bool) -> u128 {
+    let (w, h) = (frame.width as u128, frame.height as u128);
+    let deep = if precision > 8 { 2 } else { 1 };
+    let samples = if deep == 2 { w * h * 2 * frame.bands as u128 } else { 0 };
+    if one_scan(data) && !coefficients {
+        return samples;
+    }
+    let lossless = matches!(frame.sof, 0xC3 | 0xC7 | 0xCB | 0xCF);
+    let (mh, mv) = frame.sampling.iter().fold((1, 1), |m, s| (m.0.max(s.0 as u128), m.1.max(s.1 as u128)));
+    let held: u128 = frame
+        .sampling
+        .iter()
+        .map(|&(sh, sv)| {
+            let (cw, ch) = ((w * sh as u128).div_ceil(mh), (h * sv as u128).div_ceil(mv));
+            if lossless {
+                cw * ch * deep
+            } else {
+                cw.div_ceil(8) * ch.div_ceil(8) * 128
+            }
+        })
+        .sum();
+    samples + held
+}
+
 /// How the load goes (step 2 of the module's notes).
 #[derive(Clone, Debug, PartialEq)]
 enum Road {
@@ -376,15 +427,46 @@ enum Road {
     Again(String),
 }
 
-/// A picture an array reader gave: as stored, 8-bit RGB.
+/// A picture an array reader gave.
 struct Pic {
     width: u32,
     height: u32,
+    /// 8-bit RGB, as the reader gives it; empty when it went into the frame
+    /// (`Stored`), or when it is not the frame's size.
     rgb: Vec<u8>,
     how: &'static str,
     bits: u8,
     grey: bool,
     warning: Option<String>,
+}
+
+/// The frame's rows as the file stores them, for an array reader's picture:
+/// the store turns them upright by `turn` afterwards, so each pixel goes
+/// where that turn takes it from.
+struct Stored<'a> {
+    out: &'a mut [u8],
+    turn: u8,
+    w: u32,
+    h: u32,
+}
+
+impl Stored<'_> {
+    /// The upright size.
+    fn size(&self) -> (u32, u32) {
+        upright_size(self.turn, self.w, self.h)
+    }
+
+    /// Put each upright pixel, `px(its index)`, in its place.
+    fn put(&mut self, px: impl Fn(usize) -> [u8; 3]) {
+        let uw = self.size().0 as usize;
+        for y in 0..self.h {
+            for x in 0..self.w {
+                let (uy, ux) = upright_at(self.turn, y, x, self.w, self.h);
+                let d = (y as usize * self.w as usize + x as usize) * 3;
+                self.out[d..d + 3].copy_from_slice(&px(uy as usize * uw + ux as usize));
+            }
+        }
+    }
 }
 
 /// The decoder of a file libvips opened.
@@ -411,12 +493,15 @@ impl Whole for RareJpeg {
             return Err(Error::cancelled());
         }
         let why = match &self.road {
-            Road::Vips => match self.vips_decode(out) {
-                Ok(warned) => return Ok(warned.and_then(|w| vips_warning(&w))),
+            Road::Vips => match self.strict(out)? {
+                Ok(warning) => return Ok(warning),
                 Err(words) => words,
             },
             Road::Again(why) => why.clone(),
         };
+        if cancel.load(Ordering::Relaxed) != 0 {
+            return Err(Error::cancelled());
+        }
         let done = self.again(out, &why);
         if cancel.load(Ordering::Relaxed) != 0 {
             return Err(Error::cancelled());
@@ -430,66 +515,75 @@ impl Whole for RareJpeg {
 }
 
 impl RareJpeg {
-    /// libvips' 8-bit decode, as stored, into the frame: RGB or grey, or a
-    /// two-component file's first component. RGB and grey are written
-    /// straight into `out` (PHASE5_DESIGN 3.4, memory), grey spread over the
-    /// three samples in place; what a failed decode left there is written
-    /// over by `again`.
-    fn vips_decode(&self, out: &mut [u8]) -> Result<Option<String>, String> {
-        let n = self.width as usize * self.height as usize;
-        match (self.layout, self.first) {
-            (Some(layout), _) if layout.channels() <= 3 && n * 3 == out.len() => {
-                let ch = layout.channels();
-                let warned = Turbo::new()?.decode8(&self.data, &mut out[..n * ch], self.width as usize * ch, layout)?;
-                if ch == 1 {
-                    // Back to front: pixel i's three samples start at 3i >= i.
-                    for i in (0..n).rev() {
-                        let v = out[i];
-                        out[3 * i..3 * i + 3].fill(v);
-                    }
-                }
-                Ok(warned)
-            }
-            (Some(layout), _) => {
-                let (rgb, warned) = decode8(&self.data, layout, self.width, self.height)?;
-                out.copy_from_slice(&rgb);
-                Ok(warned)
-            }
-            (None, Some(q)) => {
-                let (rgb, warned) = first_component(&self.data, &q, self.width, self.height)?;
-                out.copy_from_slice(&rgb);
-                Ok(warned)
-            }
-            (None, None) => Err("no decoder for this file".into()),
+    /// `_load_vips()`: the picture and the warning Python shows with it, or
+    /// libvips' words where it stops (`fail_on="error"`).
+    fn strict(&self, out: &mut [u8]) -> Result<Result<Option<String>, String>, Error> {
+        let mut said = self.vips_decode(&self.data, out)?;
+        if said == Ok(None) {
+            return Ok(Ok(None));
         }
+        let Some(t) = tail(&self.data) else {
+            return Ok(said.map(|w| w.and_then(|w| vips_warning(&w))));
+        };
+        if t.ran_out {
+            return Ok(Err(VIPS_RAN_OUT.into()));
+        }
+        if let Some(words) = t.hundredth {
+            return Ok(Err(words));
+        }
+        let cut = t.cut(&self.data)?;
+        if let Some(copy) = &cut {
+            said = self.vips_decode(copy, out)?;
+        }
+        Ok(said.map(|w| w.and_then(|w| self.warning(&w, &t, cut.is_some()))))
+    }
+
+    /// Python's warning for libjpeg's first one, `warned`.
+    fn warning(&self, warned: &str, t: &Tail, cut: bool) -> Option<String> {
+        if t.single && warned.contains("extraneous bytes before marker 0xd9") {
+            // Bytes before the end marker: TurboJPEG looking for it after
+            // the last row, which libvips does not; or, after a lost restart
+            // marker, before the marker the end marker of `cut` stands for.
+            return (t.resynced && cut).then(|| messages::DAMAGED_PART.to_string());
+        }
+        if self.layout != Some(Layout::Rgb) {
+            // Python brings any other picture to RGB with libvips, which
+            // clears the words of the warning before libvips logs them: the
+            // line it logs is empty, and `_load_vips` takes that for lost
+            // data, whatever it was about.
+            return Some(messages::DAMAGED_PART.to_string());
+        }
+        vips_warning(warned)
+    }
+
+    /// libvips' 8-bit decode of `data`, as stored, into the frame: RGB or
+    /// grey, or a two-component file's first component. All are written
+    /// straight into `out` (PHASE5_DESIGN 3.4, memory); what a failed decode
+    /// left there is written over by the next. libjpeg's warning or its
+    /// words; too little memory is the engine's error.
+    fn vips_decode(&self, data: &[u8], out: &mut [u8]) -> Result<Heard, Error> {
+        let done = match (self.layout, self.first) {
+            (Some(layout), _) if layout.channels() <= 3 => rgb_into(data, layout, self.width, self.height, out),
+            (None, Some(q)) => first_component(data, &q, self.width, self.height, out),
+            _ => Err("no decoder for this file".into()),
+        };
+        no_memory(done)
     }
 
     /// `_load_again(why)` for a JPEG: the array readers' picture put in
-    /// place as they give it, or the damaged-file error.
+    /// place as they give it, else what libvips can still read of it.
     fn again(&self, out: &mut [u8], why: &str) -> Result<Option<String>, Error> {
-        let (uw, uh) = upright_size(self.turn, self.width, self.height);
-        let pic = match array_read(&self.data, &self.file, self.budget) {
-            Ok(Ok(pic)) if (pic.width, pic.height) == (uw, uh) => pic,
-            // No reader got through, or the picture is not the store's size:
+        // Python asks for the free memory afresh here.
+        let budget = Budget { ram: self.budget.ram.min(available_ram()), ..self.budget };
+        let to = Stored { out: &mut *out, turn: self.turn, w: self.width, h: self.height };
+        let size = to.size();
+        let pic = match array_read(&self.data, &self.file, budget, Some(to)) {
+            Ok(Ok(pic)) if (pic.width, pic.height) == size => pic,
+            // No reader got through, or the picture is not the store's size.
+            _ if self.road == Road::Vips => return self.lax(out, why),
             // libvips again without fail_on fails as before.
             _ => return Err(vips_damaged(why)),
         };
-        let (sw, sh) = (self.width, self.height);
-        if self.turn == 1 {
-            out.copy_from_slice(&pic.rgb);
-        } else {
-            // The store turns what is decoded here upright: put each pixel
-            // where that turn takes it from, so the picture ends up as the
-            // reader gave it (unturned).
-            for y in 0..sh {
-                for x in 0..sw {
-                    let (uy, ux) = upright_at(self.turn, y, x, sw, sh);
-                    let s = ((uy * uw + ux) * 3) as usize;
-                    let d = ((y * sw + x) * 3) as usize;
-                    out[d..d + 3].copy_from_slice(&pic.rgb[s..s + 3]);
-                }
-            }
-        }
         *self.how.lock().unwrap() = Some(pic.how.to_string());
         let said = vips_words(why);
         if pic.warning.is_some() {
@@ -500,6 +594,47 @@ impl RareJpeg {
         }
         Ok(Some(if !said.is_empty() && !lost(&said) { messages::damaged_read(&said) } else { messages::DAMAGED_PART.to_string() }))
     }
+
+    /// `_load_vips(strict=False)`: the file as far as libvips reads it, with
+    /// `DAMAGED_PART`; the damaged-file error with the strict read's words
+    /// when that fails too, or gives a picture with nothing in it.
+    fn lax(&self, out: &mut [u8], why: &str) -> Result<Option<String>, Error> {
+        let t = tail(&self.data);
+        if t.as_ref().is_some_and(|t| t.hundredth.is_some()) {
+            return Err(vips_damaged(why));
+        }
+        let cut = match &t {
+            Some(t) => t.cut(&self.data)?,
+            None => None,
+        };
+        let Ok(warned) = self.vips_decode(cut.as_deref().unwrap_or(&self.data), out)? else {
+            return Err(vips_damaged(why));
+        };
+        let heard = warned.is_some() || t.is_some_and(|t| t.ran_out);
+        if heard && small::vips::uniform(out, self.width as usize, self.height as usize)? {
+            return Err(vips_damaged(why));
+        }
+        Ok(Some(messages::DAMAGED_PART.to_string()))
+    }
+}
+
+/// libjpeg's first warning, or the words it stopped with.
+type Heard = Result<Warned, String>;
+
+/// libjpeg's own refusal for want of memory (JERR_OUT_OF_MEMORY and
+/// TurboJPEG's), told as the engine tells it.
+fn no_memory(done: Heard) -> Result<Heard, Error> {
+    match done {
+        Err(words) if words.starts_with("Insufficient memory") || words.contains("Memory allocation failure") => {
+            Err(Error::memory(messages::NO_MEMORY_TO_READ))
+        }
+        done => Ok(done),
+    }
+}
+
+/// `n` zeroes, or the engine's error for too little memory.
+fn zeroed<T: Clone + Default>(n: usize) -> Result<Vec<T>, Error> {
+    crate::rare::zeroed(n).map_err(|_| Error::memory(messages::NO_MEMORY_TO_READ))
 }
 
 /// The picture of an array read at open (`_plan_array`).
@@ -519,13 +654,22 @@ impl Whole for Ready {
     }
 }
 
-/// libjpeg's 8-bit decode to RGB (grey spread over the three), as stored.
-fn decode8(data: &[u8], layout: Layout, w: u32, h: u32) -> Result<(Vec<u8>, Option<String>), String> {
-    let mut t = Turbo::new()?;
-    let ch = layout.channels();
-    let mut px = vec![0u8; w as usize * h as usize * ch];
-    let warned = t.decode8(data, &mut px, w as usize * ch, layout)?;
-    Ok((spread(px, ch), warned))
+/// libjpeg's 8-bit decode to RGB, as stored, into `out` (`w` x `h` x 3).
+/// Grey is spread over the three samples in place.
+fn rgb_into(data: &[u8], layout: Layout, w: u32, h: u32, out: &mut [u8]) -> Heard {
+    let (n, ch) = (w as usize * h as usize, layout.channels());
+    if n * 3 != out.len() || ch > 3 {
+        return Err("the JPEG and the frame differ in size".into());
+    }
+    let warned = Turbo::new()?.decode8(data, &mut out[..n * ch], w as usize * ch, layout)?;
+    if ch == 1 {
+        // Back to front: pixel i's three samples start at 3i >= i.
+        for i in (0..n).rev() {
+            let v = out[i];
+            out[3 * i..3 * i + 3].fill(v);
+        }
+    }
+    Ok(warned)
 }
 
 /// libjpeg's zigzag order: the natural index of the k-th coefficient.
@@ -537,7 +681,7 @@ const NATURAL: [usize; 64] = [
 
 /// The quantisation table of the frame's first component, natural order,
 /// as last defined before the first scan (libjpeg latches it there).
-fn first_quant(data: &[u8], frame: &crate::jpeg::segments::FrameInfo) -> Option<[u16; 64]> {
+fn first_quant(data: &[u8], frame: &FrameInfo) -> Option<[u16; 64]> {
     let sof = find_sof(data)?;
     let tq = *data.get(sof + 4 + 6 + 2)?;
     let _ = frame;
@@ -611,15 +755,18 @@ fn find_sof(data: &[u8]) -> Option<usize> {
 /// A two-component file's first component at full size, as libjpeg decodes
 /// it with no colour conversion: libjpeg's coefficients (`turbo.rs`), its
 /// dequantisation and its `islow` IDCT (zune's vendored copy, exact), spread
-/// over red, green and blue.
-fn first_component(data: &[u8], q: &[u16; 64], w: u32, h: u32) -> Result<(Vec<u8>, Option<String>), String> {
+/// over red, green and blue in `out`, a row of blocks at a time.
+fn first_component(data: &[u8], q: &[u16; 64], w: u32, h: u32, out: &mut [u8]) -> Heard {
     let (w, h) = (w as usize, h as usize);
-    let (wb, hb) = (w.div_ceil(8), h.div_ceil(8));
+    if w * h * 3 != out.len() || w == 0 {
+        return Err("the JPEG and the frame differ in size".into());
+    }
+    let wb = w.div_ceil(8);
     let stride = wb * 8;
-    let mut plane = vec![0i16; stride * hb * 8];
+    let mut lines = vec![0i16; stride * 8];
     let idct = zune_jpeg::dfv::idct();
     let mut each = |row: usize, blocks: &[i16]| {
-        if row >= hb {
+        if row * 8 >= h {
             return;
         }
         for (bx, block) in blocks.chunks_exact(64).take(wb).enumerate() {
@@ -627,33 +774,23 @@ fn first_component(data: &[u8], q: &[u16; 64], w: u32, h: u32) -> Result<(Vec<u8
             for k in 0..64 {
                 c[k] = block[k] as i32 * q[k] as i32;
             }
-            idct(&mut c, &mut plane[row * 8 * stride + bx * 8..], stride);
+            idct(&mut c, &mut lines[bx * 8..], stride);
+        }
+        for (line, y) in lines.chunks_exact(stride).zip(row * 8..h) {
+            for (px, &v) in out[y * w * 3..(y + 1) * w * 3].chunks_exact_mut(3).zip(line) {
+                px.fill(v.clamp(0, 255) as u8);
+            }
         }
     };
-    let warned = crate::jpeg::turbo::component_blocks(data, 0, &mut each)?;
-    let mut rgb = Vec::with_capacity(w * h * 3);
-    for y in 0..h {
-        for &v in &plane[y * stride..y * stride + w] {
-            let v = v.clamp(0, 255) as u8;
-            rgb.extend_from_slice(&[v, v, v]);
-        }
-    }
-    Ok((rgb, warned))
-}
-
-/// Grey samples spread over red, green and blue (RGB as it is).
-fn spread(px: Vec<u8>, ch: usize) -> Vec<u8> {
-    if ch == 3 {
-        return px;
-    }
-    px.iter().flat_map(|&v| [v, v, v]).collect()
+    crate::jpeg::turbo::component_blocks(data, 0, &mut each)
 }
 
 /// `formats.decode` for a JPEG: Pillow, then imagecodecs. The picture, or
-/// each reader's words; Python's own errors (TooBig) as errors.
-fn array_read(data: &[u8], file: &Path, budget: Budget) -> Result<Result<Pic, Vec<String>>, Error> {
+/// each reader's words; Python's own errors (TooBig) as errors. `to`: the
+/// frame it goes in, if its size is right.
+fn array_read(data: &[u8], file: &Path, budget: Budget, mut to: Option<Stored<'_>>) -> Result<Result<Pic, Vec<String>>, Error> {
     let mut said = Vec::new();
-    match pillow_read(data, file)? {
+    match pillow_read(data, file, budget, to.as_mut())? {
         Ok(pic) => return Ok(Ok(pic)),
         Err(words) => said.push(format!("Pillow: {words}")),
     }
@@ -661,7 +798,7 @@ fn array_read(data: &[u8], file: &Path, budget: Budget) -> Result<Result<Pic, Ve
     if data.len() as f64 > limit {
         return Err(Error::too_big(messages::slurp_too_big("JPEG", data.len() as u64)).final_());
     }
-    match codec_read(data, budget)? {
+    match codec_read(data, budget, to)? {
         Some(Ok(pic)) => return Ok(Ok(pic)),
         Some(Err(words)) => said.push(format!("imagecodecs: {words}")),
         None => {}
@@ -670,16 +807,21 @@ fn array_read(data: &[u8], file: &Path, budget: Budget) -> Result<Result<Pic, Ve
 }
 
 /// Pillow's JPEG reader: its header parse (`pillow_open`: 8-bit frames of
-/// 1, 3 or 4 components), then libjpeg fed 64 KiB at a time.
-fn pillow_read(data: &[u8], file: &Path) -> Result<Result<Pic, String>, Error> {
-    match pillow_open(data) {
+/// 1, 3 or 4 components), `_read_pillow`'s room check, then libjpeg fed 64
+/// KiB at a time.
+fn pillow_read(data: &[u8], file: &Path, budget: Budget, to: Option<&mut Stored<'_>>) -> Result<Result<Pic, String>, Error> {
+    let (layers, scan, size) = match pillow_open(data) {
         PilOpen::Unidentified => return Ok(Err(pil::cannot_identify(file))),
         PilOpen::Failed(words) => return Ok(Err(words.into())),
-        PilOpen::Opened { scan: false, .. } => return Ok(Err(PILLOW_NO_TILE.into())),
-        PilOpen::Opened { layers: 4, .. } => {
-            return Err(later("a CMYK JPEG Pillow reads (waits for the CMYK rule of PHASE5_DESIGN 4.8)"))
-        }
-        PilOpen::Opened { .. } => {}
+        PilOpen::Opened { layers, scan, size } => (layers, scan, size),
+    };
+    let turn = pillow_turn(data);
+    pillow_room(layers, turn, size, budget)?;
+    if !scan {
+        return Ok(Err(PILLOW_NO_TILE.into()));
+    }
+    if layers == 4 {
+        return Err(later("a CMYK JPEG Pillow reads (waits for the CMYK rule of PHASE5_DESIGN 4.8)"));
     }
     // libjpeg decodes the frame it reads (the first; Pillow's size is that
     // of the last frame header it passed, the same in any file libjpeg reads).
@@ -690,16 +832,82 @@ fn pillow_read(data: &[u8], file: &Path) -> Result<Result<Pic, String>, Error> {
     if arithmetic(frame.sof) && pillow_starves(data) {
         return Ok(Err(PILLOW_BROKEN.into()));
     }
-    let layout = if frame.bands == 1 { Layout::Grey } else { Layout::Rgb };
-    match decode8(data, layout, frame.width, frame.height) {
-        Ok((rgb, _)) => {
-            let turn = pillow_turn(data);
-            let (width, height) = upright_size(turn, frame.width, frame.height);
-            let rgb = if turn == 1 { rgb } else { upright_rgb(&rgb, turn, frame.width, frame.height) };
-            Ok(Ok(Pic { width, height, rgb, how: PILLOW, bits: 8, grey: frame.bands == 1, warning: None }))
-        }
-        Err(_) => Ok(Err(PILLOW_BROKEN.into())),
+    // libjpeg's word on the headers comes before any memory for the pixels.
+    match Turbo::new().and_then(|mut t| t.header(data)) {
+        Ok(f) if (f.width, f.height) == (frame.width, frame.height) => {}
+        _ => return Ok(Err(PILLOW_BROKEN.into())),
     }
+    if !finishes(data) {
+        return Ok(Err(PILLOW_CUT.into()));
+    }
+    let layout = if frame.bands == 1 { Layout::Grey } else { Layout::Rgb };
+    let (sw, sh) = (frame.width, frame.height);
+    let (width, height) = upright_size(turn, sw, sh);
+    let mut pic = Pic { width, height, rgb: Vec::new(), how: PILLOW, bits: 8, grey: frame.bands == 1, warning: None };
+    let bytes = sw as usize * sh as usize * 3;
+    let done = match to {
+        Some(to) if to.size() != (width, height) => return Ok(Ok(pic)),
+        // Turned the same way by the store: decoded where it stays.
+        Some(to) if (to.turn, to.w, to.h) == (turn, sw, sh) => rgb_into(data, layout, sw, sh, to.out),
+        Some(to) => {
+            let mut rgb = zeroed(bytes)?;
+            let done = rgb_into(data, layout, sw, sh, &mut rgb);
+            if done.is_ok() {
+                // Pillow's upright picture, pixel by pixel from the stored one.
+                let back = stored_at(turn, sw, sh);
+                to.put(|i| {
+                    let (y, x) = back(i as u32 / width, i as u32 % width);
+                    let s = (y as usize * sw as usize + x as usize) * 3;
+                    [rgb[s], rgb[s + 1], rgb[s + 2]]
+                });
+            }
+            done
+        }
+        None => {
+            let mut rgb = zeroed(bytes)?;
+            let done = rgb_into(data, layout, sw, sh, &mut rgb);
+            pic.rgb = if turn == 1 || done.is_err() { rgb } else { upright_rgb(&rgb, turn, sw, sh)? };
+            done
+        }
+    };
+    Ok(match no_memory(done)? {
+        Ok(_) => Ok(pic),
+        Err(_) => Err(PILLOW_BROKEN.into()),
+    })
+}
+
+/// `_read_pillow`'s `_check_need` (formats.py:1170-1179): Pillow's picture
+/// (grey 1 byte a pixel, RGB and CMYK 4), the array it is copied into, and
+/// the turned or grey one's RGB.
+fn pillow_room(layers: u8, turn: u8, size: (usize, usize), budget: Budget) -> Result<(), Error> {
+    let more = if turn == 1 { 0 } else { 3 };
+    let per_pixel = match layers {
+        1 => 1 + 1 + 3,
+        3 => 4 + 4 + more,
+        _ => 4 + 3 + more,
+    };
+    small::check_need(size.0, size.1, per_pixel, PILLOW_ROW, budget, "JPEG").map_err(refused)
+}
+
+/// A room check's refusal as the error it holds.
+fn refused(r: Refused) -> Error {
+    match r {
+        Refused::Error(e) => e,
+        _ => Error::internal("the room check said something else"),
+    }
+}
+
+/// Where a `w` x `h` picture stored turned `turn` keeps the pixel at row
+/// `y`, column `x` of the upright one: `upright_at` the other way round.
+fn stored_at(turn: u8, w: u32, h: u32) -> impl Fn(u32, u32) -> (u32, u32) {
+    // Turning back is the same turn, but for the two quarter turns.
+    let back = match turn {
+        6 => 8,
+        8 => 6,
+        t => t,
+    };
+    let (uw, uh) = upright_size(turn, w, h);
+    move |y, x| upright_at(back, y, x, uw, uh)
 }
 
 /// What Pillow 13.0.0 makes of a JPEG's markers: `JpegImageFile._open`,
@@ -707,8 +915,9 @@ fn pillow_read(data: &[u8], file: &Path) -> Result<Result<Pic, String>, Error> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PilOpen {
     /// Opened: its frame's layers (1, 3 or 4, 8 bits), and whether the loop
-    /// got to a scan's marker (a tile to load).
-    Opened { layers: u8, scan: bool },
+    /// got to a scan's marker (a tile to load); the size (width, height) is
+    /// the last frame header's.
+    Opened { layers: u8, scan: bool, size: (usize, usize) },
     /// `UnidentifiedImageError`: a SyntaxError, IndexError or struct.error
     /// in `_open`, or no frame (Pillow's other readers decline it too).
     Unidentified,
@@ -810,7 +1019,7 @@ fn pillow_open(data: &[u8]) -> PilOpen {
         }
     }
     match layers {
-        Some(layers) if size.0 > 0 && size.1 > 0 => Opened { layers, scan },
+        Some(layers) if size.0 > 0 && size.1 > 0 => Opened { layers, scan, size },
         _ => Unidentified,
     }
 }
@@ -857,17 +1066,17 @@ fn pillow_app<'a>(marker: u16, seg: &'a [u8], icc: &mut Vec<&'a [u8]>) -> Result
 }
 
 /// 8-bit RGB stored `w` x `h` and turned `turn`, put upright.
-fn upright_rgb(rgb: &[u8], turn: u8, w: u32, h: u32) -> Vec<u8> {
-    let (uw, _) = upright_size(turn, w, h);
-    let mut up = vec![0u8; rgb.len()];
+fn upright_rgb(rgb: &[u8], turn: u8, w: u32, h: u32) -> Result<Vec<u8>, Error> {
+    let uw = upright_size(turn, w, h).0 as usize;
+    let mut up = zeroed(rgb.len())?;
     for y in 0..h {
         for x in 0..w {
             let (uy, ux) = upright_at(turn, y, x, w, h);
-            let (s, d) = (((y * w + x) * 3) as usize, ((uy * uw + ux) * 3) as usize);
+            let (s, d) = ((y as usize * w as usize + x as usize) * 3, (uy as usize * uw + ux as usize) * 3);
             up[d..d + 3].copy_from_slice(&rgb[s..s + 3]);
         }
     }
-    up
+    Ok(up)
 }
 
 /// Pillow's EXIF orientation for a JPEG (`getexif().get(0x0112, 1)`, then
@@ -993,7 +1202,8 @@ fn codec_depth(data: &[u8]) -> (Option<u8>, usize) {
 }
 
 /// imagecodecs' JPEG reader (`_read_codec("jpeg")`): None when it declines.
-fn codec_read(data: &[u8], budget: Budget) -> Result<Option<Result<Pic, String>>, Error> {
+/// It does not turn the picture.
+fn codec_read(data: &[u8], budget: Budget, to: Option<Stored<'_>>) -> Result<Option<Result<Pic, String>>, Error> {
     let mut t = Turbo::new().map_err(Error::internal)?;
     let f = match t.header(data) {
         Ok(f) => f,
@@ -1005,46 +1215,59 @@ fn codec_read(data: &[u8], budget: Budget) -> Result<Option<Result<Pic, String>>
         None => 2,
     };
     let item = if f.precision > 8 { 2 } else { 1 };
-    small::check_room(f.width as usize, f.height as usize, channels * item, budget, "JPEG").map_err(|r| match r {
-        Refused::Error(e) => e,
-        _ => Error::internal("the room check said something else"),
-    })?;
+    small::check_room(f.width as usize, f.height as usize, channels * item, budget, "JPEG").map_err(refused)?;
     let (depth, at) = codec_depth(data);
     let Some(depth) = depth.filter(|&d| d > 8) else { return Ok(None) };
     if channels != 1 && channels != 3 {
         return Ok(Some(Err(CODEC_CHANNELS.into())));
     }
     let layout = if channels == 1 { Layout::Grey } else { Layout::Rgb };
-    let (w, h) = (f.width as usize, f.height as usize);
-    let n = w * h * channels;
-    let samples: Vec<u16> = if f.precision <= 12 {
-        let mut px = vec![0i16; n];
-        if let Err(words) = t.decode12(data, &mut px, w * channels, layout) {
-            return Ok(Some(Err(words)));
-        }
-        px.into_iter().map(|v| v.max(0) as u16).collect()
-    } else {
-        let mut px = vec![0u16; n];
-        if let Err(words) = t.decode16(data, &mut px, w * channels, layout) {
-            return Ok(Some(Err(words)));
-        }
-        px
-    };
-    // to_rgb8 with the depth: 16 bits `a >> 8`, else `min(a >> (depth - 8), 255)`.
-    let shift = depth.min(16) - 8;
-    let to8 = |v: u16| (v >> shift).min(255) as u8;
-    let px: Vec<u8> = samples.into_iter().map(to8).collect();
-    let rgb = spread(px, channels);
     let whole = data.get(at..).is_some_and(|rest| rest.windows(2).any(|p| p == [0xFF, 0xD9]));
-    Ok(Some(Ok(Pic {
+    let mut pic = Pic {
         width: f.width,
         height: f.height,
-        rgb,
+        rgb: Vec::new(),
         how: CODECS,
         bits: depth,
         grey: channels == 1,
         warning: if whole { None } else { Some(messages::INCOMPLETE.to_string()) },
-    })))
+    };
+    if to.as_ref().is_some_and(|to| to.size() != (f.width, f.height)) {
+        return Ok(Some(Ok(pic)));
+    }
+    let (w, h) = (f.width as usize, f.height as usize);
+    let mut samples: Vec<u16> = zeroed(w * h * channels)?;
+    let done = if f.precision <= 12 {
+        // SAFETY: the same memory as i16: same size, alignment and values.
+        let signed = unsafe { std::slice::from_raw_parts_mut(samples.as_mut_ptr() as *mut i16, samples.len()) };
+        t.decode12(data, signed, w * channels, layout)
+    } else {
+        t.decode16(data, &mut samples, w * channels, layout)
+    };
+    if let Err(words) = no_memory(done)? {
+        return Ok(Some(Err(words)));
+    }
+    // to_rgb8 with the depth: 16 bits `a >> 8`, else `min(a >> (depth - 8), 255)`.
+    let shift = depth.min(16) - 8;
+    let deep = f.precision > 12;
+    let to8 = |v: u16| {
+        let v = if deep { v } else { (v as i16).max(0) as u16 };
+        (v >> shift).min(255) as u8
+    };
+    let px = |i: usize| match channels {
+        1 => [to8(samples[i]); 3],
+        _ => [to8(samples[3 * i]), to8(samples[3 * i + 1]), to8(samples[3 * i + 2])],
+    };
+    match to {
+        Some(mut to) => to.put(px),
+        None => {
+            pic.rgb = zeroed(w * h * 3)?;
+            for (i, d) in pic.rgb.chunks_exact_mut(3).enumerate() {
+                d.copy_from_slice(&px(i));
+            }
+        }
+    }
+    Ok(Some(Ok(pic)))
 }
 
 /// `_vips_words`: the last line, without the names of libvips' parts and
@@ -1222,9 +1445,9 @@ mod tests {
         };
         let sos = [0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 0x3F, 0];
         let file = |parts: &[&[u8]]| [&[0xFF, 0xD8][..]].iter().chain(parts).flat_map(|p| p.iter().copied()).collect::<Vec<u8>>();
-        assert_eq!(pillow_open(&file(&[&sof(8, 3), &sos])), Opened { layers: 3, scan: true });
+        assert_eq!(pillow_open(&file(&[&sof(8, 3), &sos])), Opened { layers: 3, scan: true, size: (4, 4) });
         // Markers that end before a scan: opened, nothing to load.
-        assert_eq!(pillow_open(&file(&[&sof(8, 1)])), Opened { layers: 1, scan: false });
+        assert_eq!(pillow_open(&file(&[&sof(8, 1)])), Opened { layers: 1, scan: false, size: (4, 4) });
         // A segment the file ends inside: Pillow's OSError; its length cut: struct.error.
         assert_eq!(pillow_open(&seg(0xE0, 16, b"JFIF\0")), Failed(PILLOW_TRUNCATED));
         assert_eq!(pillow_open(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00]), Unidentified);
@@ -1236,7 +1459,7 @@ mod tests {
         assert_eq!(pillow_open(&file(&[&[0xFF, 0xE0, 0, 6, b'J', b'F', b'I', b'F'], &sof(8, 3), &sos])), Unidentified);
         assert_eq!(pillow_open(&file(&[&[0xFF, 0x10], &sof(8, 3), &sos])), Unidentified);
         // Fill bytes and stuffed zeros between segments are passed over.
-        assert_eq!(pillow_open(&file(&[&[0xFF, 0xFF], &[0xFF, 0x00], &sof(8, 3), &sos])), Opened { layers: 3, scan: true });
+        assert_eq!(pillow_open(&file(&[&[0xFF, 0xFF], &[0xFF, 0x00], &sof(8, 3), &sos])), Opened { layers: 3, scan: true, size: (4, 4) });
     }
 
     #[test]

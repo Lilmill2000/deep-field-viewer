@@ -43,6 +43,7 @@ pub struct Conv {
     kind: Kind,
     page: [u8; 3],
     /// The vector routines may be used (the CPU level allows SSSE3).
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     fast: bool,
 }
 

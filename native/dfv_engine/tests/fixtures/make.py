@@ -981,6 +981,8 @@ def make_all(out, np, Image, tifffile, imagecodecs, jpeg_parallel, formats, adob
     make_rare_jpeg_p57(put, np, imagecodecs, exif)
     make_tiff_p57(put, tiff, np, tifffile, imagecodecs)
     make_tiff_libtiff_codecs_p57(put, np)
+    make_jpeg_damage_p57r(put, np, imagecodecs)
+    make_tiff_counts_p57r(put, np, Image)
     return made
 
 
@@ -3220,6 +3222,7 @@ def make_rare_jpeg_p57(put, np, imagecodecs, exif):
     through libjpeg-turbo as Python reads them (libvips, then Pillow or
     imagecodecs), and the kinds libjpeg refuses (hierarchical SOF5-7,
     SOF13), with Python's words."""
+    import tempfile
     cjpeg, jpegtran = libjpeg_tools()
     h, w = 45, 61
     rng = np.random.default_rng(57)
@@ -3329,6 +3332,27 @@ def make_rare_jpeg_p57(put, np, imagecodecs, exif):
     put("jpeg_sof5.jpg", marker(base, 0xC0, 0xC5), "a baseline file whose frame marker says hierarchical (SOF5)")
     put("jpeg_sof7.jpg", marker(base, 0xC0, 0xC7), "frame marker SOF7 (hierarchical lossless)")
     put("jpeg_sof13.jpg", marker(base, 0xC0, 0xCD), "frame marker SOF13 (hierarchical arithmetic)")
+
+    # A healthy sequential file whose components come in scans of their own
+    # (jpegtran -scans, some cameras and scanners): zune-jpeg gave wrong
+    # pixels for the subsampled ones without a word.
+    with tempfile.TemporaryDirectory() as tmp:
+        def scans(name, script, args, note, arr=pic):
+            path = os.path.join(tmp, "scans.txt")
+            with open(path, "w") as f:
+                f.write(script)
+            blob = cj(["-quality", "90", "-scans", path] + args, arr)
+            put(f"jpeg_scans_{name}.jpg", blob, note)
+            return blob
+        each = "0;\n1;\n2;\n"
+        s420 = scans("420", each, ["-sample", "2x2"], "baseline 4:2:0, a scan for each component")
+        scans("422", each, ["-sample", "2x1"], "baseline 4:2:2, a scan for each component")
+        scans("440", each, ["-sample", "1x2"], "baseline 4:4:0, a scan for each component")
+        scans("444", each, ["-sample", "1x1"], "baseline 4:4:4, a scan for each component")
+        scans("420_two", "0;\n1 2;\n", ["-sample", "2x2"], "baseline 4:2:0, luma alone and both colours together")
+        scans("420_restart", each, ["-sample", "2x2", "-restart", "1"], "4:2:0, a scan each, restart markers")
+        put("jpeg_scans_420_turn6.jpg", turned(s420, 6), "baseline 4:2:0, a scan each, turned")
+        put("jpeg_scans_420_cut80.jpg", s420[:len(s420) * 8 // 10], "baseline 4:2:0, a scan each, cut at 80%")
 
     # Two components (a colour space libjpeg has no name for): libvips shows
     # the first.
@@ -3501,6 +3525,197 @@ def make_tiff_p57(put, tiff, np, tifffile, imagecodecs):
 
     # RGB at 4 bits: libvips refuses it at the header, tifffile reads it.
     put("tif_rgb4.tif", tiff_by_hand(w, h, 3, [pack_rows(np, pic >> 4, 4)], h, 1, 2, bits=4), "4-bit RGB, uncompressed")
+
+
+# ---------------------------------------------------------------------------
+# P5-7 review (2026-12-21): damage libjpeg passes by or stops at past the
+# scan, and strips whose byte counts or JPEG sizes are not the strip's
+# ---------------------------------------------------------------------------
+
+def make_jpeg_damage_p57r(put, np, imagecodecs):
+    """P5-7 review: JPEGs libvips reads through libjpeg (lossless, two
+    components, read again by Pillow or imagecodecs for the rest) with
+    something wrong after the last row: libvips never asks libjpeg to finish
+    a file of one scan, so nothing past it is an error, while a file that
+    ends inside a scan, or whose restart markers are lost, is."""
+    cjpeg, jpegtran = libjpeg_tools()
+    h, w = 130, 61
+    rng = np.random.default_rng(5771)
+    yy, xx = np.mgrid[:h, :w]
+    pic = np.clip(np.dstack([xx * 255 // (w - 1), yy * 255 // (h - 1), (xx + yy) * 255 // (w + h - 2)])
+                  + rng.integers(-6, 7, (h, w, 3)), 0, 255).astype(np.uint8)
+
+    def run(tool, args, data):
+        r = subprocess.run([tool] + args, input=data, capture_output=True)
+        if r.returncode not in (0, 2) or not r.stdout:
+            raise SystemExit(f"make.py: {os.path.basename(tool)} {args}: {r.stderr.decode()}")
+        return r.stdout
+
+    def cj(args, arr, maxval=255):
+        head = f"P6\n{w} {h}\n{maxval}\n".encode()
+        return run(cjpeg, args, head + (arr.astype(">u2") if maxval > 255 else arr).tobytes())
+
+    two = imagecodecs.jpeg8_encode(np.ascontiguousarray(pic[:, :, :2]), level=90)
+    lossless = cj(["-lossless", "1"], pic)
+    restarts = cj(["-lossless", "1", "-restart", "1"], pic)
+    base = {"jpeg_lossless": lossless, "jpeg_two_components": two, "jpeg_arith": cj(["-arithmetic", "-quality", "90"], pic),
+            "jpeg_12bit": cj(["-precision", "12", "-quality", "90"], pic.astype(np.uint16) * 16 + 7, 4095)}
+    table = jpeg_segment(0xDB, bytes([7]) + bytes(64))
+    for name, blob in base.items():
+        assert blob[-2:] == b"\xff\xd9"
+        put(f"{name}_tail_dqt.jpg", blob[:-2] + table + b"\xff\xd9",
+            "a quantisation table numbered 7 between the scan and the end marker")
+        put(f"{name}_tail_unknown.jpg", blob[:-2] + b"\xff\x20\x00\x04ab\xff\xd9",
+            "a marker libjpeg does not know (FF 20) between the scan and the end marker")
+    for name in ("jpeg_lossless", "jpeg_two_components"):
+        blob = base[name]
+        put(f"{name}_no_eoi.jpg", blob[:-2], "no end marker")
+        put(f"{name}_tail_junk.jpg", blob[:-2] + b"abcde\xff\xd9", "five stray bytes before the end marker")
+        put(f"{name}_tail_scan.jpg", blob[:-2] + blob[blob.rfind(b"\xff\xda"):], "its scan twice")
+    scan = two.find(b"\xff\xda")
+    flipped = bytearray(two)
+    flipped[(scan + 14 + len(two)) // 2] ^= 0x10
+    put("jpeg_two_components_flip.jpg", flipped, "two components, one bit of its scan turned over")
+
+    at = [i for i in range(restarts.rfind(b"\xff\xda") + 2, len(restarts) - 2)
+          if restarts[i] == 0xFF and 0xD0 <= restarts[i + 1] <= 0xD7]
+    mid = at[len(at) // 2]
+
+    def marker(blob, i, code):
+        return blob[:i + 1] + bytes([code]) + blob[i + 2:]
+
+    n = restarts[mid + 1] - 0xD0
+    put("jpeg_lossless_restart_gone.jpg", restarts[:mid] + restarts[mid + 2:], "lossless, a restart marker left out")
+    put("jpeg_lossless_restart_next.jpg", marker(restarts, mid, 0xD0 + (n + 1) % 8), "lossless, a restart marker one ahead")
+    put("jpeg_lossless_restart_far.jpg", marker(restarts, mid, 0xD0 + (n + 4) % 8), "lossless, a restart marker four off")
+    many = restarts
+    for i in at[:101]:
+        many = marker(many, i, 0xD0 + (many[i + 1] - 0xD0 + 4) % 8)
+    put("jpeg_lossless_restart_101_bad.jpg", many,
+        "lossless, 101 restart markers wrong (libvips gives up at libjpeg's hundredth warning)")
+
+
+def tiff_counts(blob, counts, tag=279):
+    """`blob`, a TIFF of `tiff_by_hand`, with some of its byte counts put as
+    `counts` ({piece: count}) says."""
+    out = bytearray(blob)
+    (ifd,) = struct.unpack_from("<I", out, 4)
+    (n,) = struct.unpack_from("<H", out, ifd)
+    for k in range(n):
+        at = ifd + 2 + 12 * k
+        found, kind, count = struct.unpack_from("<HHI", out, at)
+        if found == tag:
+            assert kind == 4
+            where = at + 8 if count == 1 else struct.unpack_from("<I", out, at + 8)[0]
+            for i, value in counts.items():
+                struct.pack_into("<I", out, where + 4 * i, value)
+            return bytes(out)
+    raise SystemExit(f"make.py: no tag {tag}")
+
+
+def make_tiff_counts_p57r(put, np, Image):
+    """P5-7 review: TIFFs on the libvips road (a palette, or a page stored
+    turned) whose StripByteCounts are not their strips', and JPEG strips of
+    another size or sampling than the page says, as libtiff takes them: it
+    puts counts of its own where they can't be, never reads past the others,
+    and warns."""
+    import io
+    import zlib
+    rng = np.random.default_rng(5772)
+    h, w = 40, 64
+    idx = rng.integers(0, 256, (h, w)).astype(np.uint8)
+    cmap = [int(v) for v in rng.integers(0, 65536, 768)]
+
+    def pal(rows, comp=1, encode=lambda b: b, tile=None, drop=0):
+        if tile:
+            th, tw = tile
+            full = np.pad(idx, ((0, -h % th), (0, -w % tw)))
+            pieces = [encode(full[y:y + th, x:x + tw].tobytes()) for y in range(0, h, th) for x in range(0, w, tw)]
+        else:
+            pieces = [encode(idx[y:y + rows].tobytes()) for y in range(0, h, rows)]
+        return tiff_by_hand(w, h, 1, pieces[:len(pieces) - drop], rows, comp, 3, [(320, 3, cmap)], tile=tile)
+
+    three, one, tiles = pal(16), pal(40), pal(0, tile=(16, 32))
+    packed, packed_tiles = pal(16, 8, zlib.compress), pal(0, 8, zlib.compress, tile=(16, 32))
+    for name, blob, note in (
+            ("tif_count_short.tif", tiff_counts(three, {1: 100}),
+             "palette, strip 2's byte count 100 of its 1,024 (libtiff works out all of them)"),
+            ("tif_count_last_short.tif", tiff_counts(three, {2: 100}),
+             "palette, the last strip's byte count 100 of its 512: Not enough data"),
+            ("tif_count_one_short.tif", tiff_counts(one, {0: 100}), "palette, its one strip's byte count 100: Bogus"),
+            ("tif_count_one_zero.tif", tiff_counts(one, {0: 0}), "palette, its one strip's byte count 0: Bogus"),
+            ("tif_count_zero.tif", tiff_counts(three, {2: 0}), "palette, the last strip's byte count 0"),
+            ("tif_count_first_zero.tif", tiff_counts(three, {0: 0}), "palette, the first strip's byte count 0"),
+            ("tif_count_long.tif", tiff_counts(three, {0: 1100}) + bytes(8),
+             "palette, the first strip's byte count 76 too many: Wrong"),
+            ("tif_count_deflate_short.tif", tiff_counts(packed, {1: 500}), "palette, deflate, strip 2's byte count 500"),
+            ("tif_count_deflate_huge.tif", tiff_counts(packed, {1: 1500000}) + bytes(1600000),
+             "palette, deflate, strip 2's byte count 1,500,000: Too large"),
+            ("tif_count_tile_zero.tif", tiff_counts(tiles, {3: 0}, 325), "palette, a tile not stored (byte count 0)"),
+            ("tif_count_tile_deflate_zero.tif", tiff_counts(packed_tiles, {3: 0}, 325),
+             "palette, deflate, a tile not stored (byte count 0)"),
+            ("tif_count_tile_first_short.tif", tiff_counts(tiles, {0: 300}, 325),
+             "palette, the first tile's byte count 300 of its 512 (libtiff works out all of them)"),
+            ("tif_count_tile_missing.tif", pal(0, tile=(16, 32), drop=2), "palette, 4 of its 6 tiles listed")):
+        put(name, blob, note)
+    rgb = photo(np, h, w, seed=5773)
+    turned = tiff_by_hand(w, h, 3, [rgb[y:y + 16].tobytes() for y in range(0, h, 16)], 16, 1, 2, [(274, 3, [6])])
+    put("tif_count_turn6_short.tif", tiff_counts(turned, {1: 300}), "RGB, Orientation 6, strip 2's byte count 300 of its 3,072")
+    put("tif_count_huge_page.tif", tiff_by_hand(600, 30000, 1, [bytes(64)], 1, 1, 3, [(320, 3, cmap)]),
+        "palette, 600 x 30,000 in strips of a row, one of 64 bytes listed")
+
+    # JPEG strips of 16 rows, the last of 8.
+    grey = (np.add.outer(np.arange(48), np.arange(w)) * 2 % 256).astype(np.uint8)
+    colour = photo(np, h, w, seed=5774)
+
+    def jpeg(arr, **kw):
+        b = io.BytesIO()
+        Image.fromarray(arr).save(b, "JPEG", quality=90, **kw)
+        return b.getvalue()
+
+    def sized(blob, rows):
+        at = blob.index(b"\xff\xc0") + 5
+        return blob[:at] + struct.pack(">H", rows) + blob[at + 2:]
+
+    good = [jpeg(grey[y:min(y + 16, h)]) for y in range(0, h, 16)]
+
+    def page(pieces, rows=16):
+        return tiff_by_hand(w, h, 1, pieces, rows, 7, 1, [(274, 3, [6])])
+
+    for name, pieces, note in (
+            ("tif_jpeg_strip_short.tif", [good[0], jpeg(grey[16:24]), good[2]], "strip 2's JPEG 8 rows of its 16: Improper"),
+            ("tif_jpeg_strip_narrow.tif", [good[0], jpeg(grey[16:32, :48]), good[2]], "strip 2's JPEG 48 columns of its 64"),
+            ("tif_jpeg_strip_tall.tif", [good[0], jpeg(grey[16:40]), good[2]], "strip 2's JPEG 24 rows for its 16: an error"),
+            ("tif_jpeg_strip_last_tall.tif", good[:2] + [jpeg(grey[32:48])], "the last strip's JPEG 16 rows for its 8"),
+            ("tif_jpeg_strip_last_huge.tif", good[:2] + [sized(jpeg(grey[32:48]), 65000)],
+             "the last strip's JPEG says 65,000 rows and holds 16")):
+        put(name, page(pieces), "grey JPEG strips, Orientation 6, " + note)
+    put("tif_jpeg_strip_last_cut.tif", page(good[:2] + [jpeg(grey[32:48])[:-120]]),
+        "grey JPEG strips, Orientation 6, the last strip's JPEG 16 rows for its 8 and cut")
+    wide = 4000
+    tall = jpeg(np.full((16000, wide), 128, np.uint8)) + bytes(1200000)
+    put("tif_jpeg_strip_16000_rows.tif", tiff_by_hand(wide, 8, 1, [tall], 8, 7, 1, [(274, 3, [6])]),
+        "a grey JPEG strip of 16,000 rows for its 8, its byte count more than ten times the strip")
+
+    def ycc(sampling, extra, tile=None):
+        if tile:
+            full = np.pad(colour, ((0, -h % 16), (0, 0), (0, 0)))
+            pieces = [jpeg(full[y:y + 16, x:x + 32], subsampling=sampling) for y in range(0, h, 16) for x in range(0, w, 32)]
+        else:
+            pieces = [jpeg(colour[y:min(y + 16, h)], subsampling=sampling) for y in range(0, h, 16)]
+        return tiff_by_hand(w, h, 3, pieces, 16, 7, 6, extra, tile=tile)
+
+    put("tif_jpeg_strip_sampling_corrected.tif", ycc("4:4:4", []),
+        "YCbCr JPEG strips sampled 1 x 1, no YCbCrSubSampling (libtiff puts its 2 x 2 right)")
+    put("tif_jpeg_strip_sampling_wrong.tif", ycc("4:4:4", [(530, 3, [2, 2])]),
+        "YCbCr JPEG strips sampled 1 x 1, YCbCrSubSampling 2 x 2: Improper JPEG sampling factors")
+    put("tif_jpeg_strip_sampling_none.tif", ycc("4:2:0", []), "YCbCr JPEG strips sampled 2 x 2, no YCbCrSubSampling")
+    put("tif_jpeg_tile_sampling.tif", ycc("4:4:4", [(530, 3, [2, 2])], tile=(16, 32)),
+        "YCbCr JPEG tiles sampled 1 x 1, YCbCrSubSampling 2 x 2 (libvips reads the tiles itself)")
+    tiles = [jpeg(np.pad(grey, ((0, 0), (0, 0)))[y:y + 16, x:x + 32]) for y in range(0, h, 16) for x in range(0, w, 32)]
+    put("tif_jpeg_tile_bad.tif", tiff_by_hand(w, h, 1, tiles[:2] + [b"\0\0" + tiles[2][2:]] + tiles[3:], 0, 7, 1,
+                                              [(274, 3, [6])], tile=(16, 32)),
+        "grey JPEG tiles, Orientation 6, tile 3 without its start marker: decompress error")
 
 
 def main():

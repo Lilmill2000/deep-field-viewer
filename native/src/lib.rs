@@ -100,20 +100,27 @@ pub(crate) fn grow<T: Clone + Default>(v: &mut Vec<T>, n: usize) -> Result<(), N
     Ok(())
 }
 
-/// Room for `more` entries behind those of `v`, or NoMemory. Windows refuses
-/// what it cannot back. macOS and Linux promise far more than there is and
-/// kill the process once it is written to, so there a buffer larger than the
-/// PC's whole memory is refused here.
+/// Room for exactly `more` entries behind those of `v`, or NoMemory.
 pub(crate) fn reserve<T>(v: &mut Vec<T>, more: usize) -> Result<(), NoMemory> {
+    could_be::<T>(v.len(), more)?;
+    v.try_reserve_exact(more).map_err(|_| NoMemory)
+}
+
+/// NoMemory when a buffer of `len + more` entries is more than this PC can
+/// have at all. Windows refuses such a buffer by itself. macOS and Linux
+/// promise far more than there is and kill the process once it is written
+/// to, so there one larger than the PC's whole memory is refused here.
+pub(crate) fn could_be<T>(len: usize, more: usize) -> Result<(), NoMemory> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let bytes = v.len().checked_add(more).and_then(|n| n.checked_mul(size_of::<T>().max(1)));
+        let bytes = len.checked_add(more).and_then(|n| n.checked_mul(size_of::<T>().max(1)));
         // Small ones are not worth the question.
         if bytes.is_none_or(|b| b > 64 << 20 && b > physical_memory()) {
             return Err(NoMemory);
         }
     }
-    v.try_reserve_exact(more).map_err(|_| NoMemory)
+    let _ = (len, more);
+    Ok(())
 }
 
 /// The bytes of memory in this PC (usize::MAX when the system does not say).

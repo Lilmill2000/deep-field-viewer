@@ -8,6 +8,7 @@ pub mod huffman;
 pub mod parallel;
 pub mod rare;
 pub mod segments;
+mod tail;
 pub mod turbo;
 pub mod two_stage;
 pub mod whole;

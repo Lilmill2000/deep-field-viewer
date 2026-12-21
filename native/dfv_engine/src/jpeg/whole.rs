@@ -137,10 +137,13 @@ pub(crate) fn plan_whole_from(
         (Err(_), Some(budget)) => return rare::plan(header, data, None, budget),
         (Err(e), None) => return Err(left_for_later(Some(format!("dfv_engine: {e}")))),
     };
+    let apart = scans_apart(&data, &jpeg);
     if let Some(budget) = rare_road {
-        if jpeg.frame.as_ref().is_some_and(|f| rare::takes(f.sof, f.precision, f.bands)) {
+        if apart || jpeg.frame.as_ref().is_some_and(|f| rare::takes(f.sof, f.precision, f.bands)) {
             return rare::plan(header, data, Some(&jpeg), budget);
         }
+    } else if apart {
+        return Err(left_for_later(Some("dfv_engine: a JPEG whose components have scans of their own".into())));
     }
     let (header, whole) = prepare(header, data, &jpeg)?;
     // A picture stored turned is decoded into a frame of its own first.
@@ -521,6 +524,18 @@ fn check_args(data: &[u8], jpeg: &JpegHeader) -> Option<Check> {
             _ => mcus,
         };
         Check { scan: jpeg.scan, restart: restart.max(1), mcus }
+    })
+}
+
+/// A sequential picture with subsampled colours whose components come in
+/// scans of their own: zune-jpeg gives wrong pixels for it, without an error
+/// (up to 255 levels, found 2026-12-21), so libjpeg reads it.
+fn scans_apart(data: &[u8], jpeg: &JpegHeader) -> bool {
+    jpeg.frame.as_ref().is_some_and(|f| {
+        matches!(f.sof, 0xC0 | 0xC1)
+            && f.bands > 1
+            && f.sampling.iter().any(|&s| s != (1, 1))
+            && sos_components(data, jpeg.scan).is_some_and(|n| n != f.bands)
     })
 }
 

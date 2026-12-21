@@ -252,11 +252,16 @@ pub enum Fit {
     /// tifffile's `reshape`: a tile exactly its size, a strip as wide and at
     /// least as tall (the rows past it dropped).
     Tifffile { tiled: bool },
-    /// libtiff's `JPEGPreDecode`: as wide, and as tall as the segment (the
-    /// picture's rows left, for the last strip), or taller only for the
-    /// picture's last strip ("JPEG strip/tile size exceeds expected
-    /// dimensions" otherwise).
-    Libtiff { last: bool },
+    /// libtiff's `JPEGPreDecode`, against the segment (a tile, or the
+    /// strip's rows within the picture): a picture smaller either way is
+    /// warned of and read, what it does not reach left black; the
+    /// picture's last strip (`last`, never a tile) may be taller, which is
+    /// warned of too, and no row past the segment's is asked for; any other
+    /// that is wider or taller is an error. Then its samples: as many
+    /// components as the page has, 8 bits each, the first one sampled as
+    /// `sampling` says (the page's YCbCrSubSampling; None: not looked at)
+    /// and the others 1 x 1.
+    Libtiff { last: bool, sampling: Option<(u8, u8)> },
 }
 
 /// The piece's markers before its first scan, with JPEGTables' segments
@@ -265,14 +270,16 @@ pub enum Fit {
 /// or every APP0 and APP14 segment is dropped and one is put in its place
 /// that makes libjpeg take the components as asked (Adobe's transform 0:
 /// RGB; JFIF: YCbCr), as TurboJPEG can't be told the colour space itself.
-fn patched(data: &[u8], tables: Option<&[u8]>, colour: Colour) -> Option<Vec<u8>> {
+/// None: as it is. Err: no memory for the copy.
+fn patched(data: &[u8], tables: Option<&[u8]>, colour: Colour) -> Result<Option<Vec<u8>>, String> {
     if tables.is_none() && colour == Colour::Guess {
-        return None;
+        return Ok(None);
     }
     if data.len() < 2 || data[..2] != [0xFF, 0xD8] {
-        return None; // libjpeg's own words for that
+        return Ok(None); // libjpeg's own words for that
     }
-    let mut out = Vec::with_capacity(data.len() + tables.map_or(0, |t| t.len()) + 18);
+    let mut out = Vec::new();
+    out.try_reserve_exact(data.len() + tables.map_or(0, |t| t.len()) + 18).map_err(|_| NO_ROOM.to_string())?;
     out.extend_from_slice(&data[..2]);
     match colour {
         Colour::Guess => {}
@@ -301,8 +308,11 @@ fn patched(data: &[u8], tables: Option<&[u8]>, colour: Colour) -> Option<Vec<u8>
         at = 2 + stop;
     }
     out.extend_from_slice(&data[at..]);
-    Some(out)
+    Ok(Some(out))
 }
+
+/// What a piece's decoder says when it can't get the memory it needs.
+pub(super) const NO_ROOM: &str = "there is not enough memory to decode a piece";
 
 /// The marker segments at the start of `data` (after an SOI), as (start,
 /// end, marker), up to the first scan header or anything that is not a
@@ -335,12 +345,25 @@ fn header_segments(data: &[u8]) -> Vec<(usize, usize, u8)> {
     segs
 }
 
+/// How each component is sampled (across, down), from the frame header of
+/// a JPEG stream; None when it has none before its first scan.
+pub(super) fn sampling_factors(data: &[u8]) -> Option<Vec<(u8, u8)>> {
+    let body = data.get(2..)?;
+    let (start, stop, _) = header_segments(body).into_iter().find(|&(_, _, m)| matches!(m, 0xC0..=0xCF) && !matches!(m, 0xC4 | 0xC8 | 0xCC))?;
+    // (Fill bytes may come before the marker's code.)
+    let code = body[start..stop].iter().position(|&b| b != 0xFF)?;
+    let p = &body[start + code + 1..stop]; // length, precision, height, width, components
+    let n = *p.get(7)? as usize;
+    (0..n).map(|c| p.get(9 + 3 * c).map(|&hv| (hv >> 4, hv & 15))).collect()
+}
+
 /// Decode a piece with libjpeg-turbo (TurboJPEG, libjpeg's defaults: the
 /// slow integer IDCT and fancy upsampling, as imagecodecs and libtiff leave
 /// them) into `out` (`rows` x `cols` pixels of `bands` samples, 1: grey, 3:
-/// RGB), with `tables` (JPEGTables) when the reader uses them. Ok:
-/// libjpeg's first warning, if any (imagecodecs passes it by; libtiff logs
-/// it). Err: libjpeg's words, or what tifffile or libtiff would refuse.
+/// RGB), with `tables` (JPEGTables) when the reader uses them. Ok: what was
+/// warned of, libtiff's word on the size and libjpeg's first warning
+/// (imagecodecs passes it by; libtiff logs it). Err: libjpeg's words, or
+/// what tifffile or libtiff would refuse.
 #[allow(clippy::too_many_arguments)]
 pub fn turbo_piece(
     data: &[u8],
@@ -352,9 +375,9 @@ pub fn turbo_piece(
     cols: usize,
     scratch: &mut Vec<u8>,
     out: &mut [u8],
-) -> Result<Option<String>, String> {
+) -> Result<Vec<String>, String> {
     use crate::jpeg::turbo::{Layout, Turbo};
-    let spliced = patched(data, tables, colour);
+    let spliced = patched(data, tables, colour)?;
     let stream = spliced.as_deref().unwrap_or(data);
     let mut t = Turbo::new()?;
     let f = t.header(stream)?;
@@ -363,40 +386,68 @@ pub fn turbo_piece(
         c if c == turbojpeg_sys::TJCS_TJCS_RGB as i32 || c == turbojpeg_sys::TJCS_TJCS_YCbCr as i32 => 3,
         _ => 4,
     };
-    if comps != bands {
-        return Err(format!("a JPEG of {comps} components in a piece of {bands} samples a pixel"));
-    }
-    if f.precision != 8 {
-        return Err(format!("a {}-bit JPEG in a piece of 8-bit samples", f.precision));
-    }
     let (w, h) = (f.width as usize, f.height as usize);
-    let fits = match fit {
-        Fit::Tifffile { tiled: true } => (w, h) == (cols, rows),
-        Fit::Tifffile { tiled: false } => w == cols && h >= rows,
-        Fit::Libtiff { last } => w >= cols && h >= rows && (w, h) == (cols, rows) || (last && w == cols && h > rows),
-    };
-    if !fits {
-        return Err(match fit {
-            Fit::Tifffile { .. } => format!("a {w} x {h} JPEG in a {cols} x {rows} piece"),
-            Fit::Libtiff { .. } => format!("JPEG strip/tile size exceeds expected dimensions, expected {cols}x{rows}, got {w}x{h}"),
-        });
-    }
     let layout = if bands == 1 { Layout::Grey } else { Layout::Rgb };
     let b = bands as usize;
     let want = rows * cols * b;
-    if h == rows {
-        return t.decode8(stream, &mut out[..want], cols * b, layout);
+    let mut said = Vec::new();
+    match fit {
+        Fit::Tifffile { tiled } => {
+            if comps != bands {
+                return Err(format!("a JPEG of {comps} components in a piece of {bands} samples a pixel"));
+            }
+            if f.precision != 8 {
+                return Err(format!("a {}-bit JPEG in a piece of 8-bit samples", f.precision));
+            }
+            if w != cols || h < rows || (tiled && h > rows) {
+                return Err(format!("a {w} x {h} JPEG in a {cols} x {rows} piece"));
+            }
+        }
+        Fit::Libtiff { last, sampling } => {
+            let sizes = format!("expected {cols}x{rows}, got {w}x{h}");
+            if w > cols || (h > rows && !(last && w == cols)) {
+                return Err(format!("JPEG strip/tile size exceeds expected dimensions, {sizes}"));
+            }
+            if comps != bands {
+                return Err("Improper JPEG component count".into());
+            }
+            if f.precision != 8 {
+                return Err("Improper JPEG data precision".into());
+            }
+            if let (Some(want), Some(got)) = (sampling, sampling_factors(data)) {
+                if let Some(&(sh, sv)) = got.first().filter(|&&g| g != want) {
+                    return Err(format!("Improper JPEG sampling factors {sh},{sv}\nApparently should be {},{}.", want.0, want.1));
+                }
+                if got.iter().skip(1).any(|&g| g != (1, 1)) {
+                    return Err("Improper JPEG sampling factors".into());
+                }
+            }
+            if w < cols || h < rows {
+                out[..want].fill(0);
+                said.push(format!("Improper JPEG strip/tile size, {sizes}"));
+            } else if h > rows {
+                said.push(format!("JPEG strip size exceeds expected dimensions, {sizes}"));
+                if let Some(heard) = t.decode8_top(stream, &mut out[..want], cols * b, layout, rows)? {
+                    said.extend(heard);
+                    return Ok(said);
+                }
+            }
+        }
+    }
+    if h <= rows {
+        said.extend(t.decode8(stream, &mut out[..want], cols * b, layout)?);
+        return Ok(said);
     }
     let size = w * h * b;
     if scratch.len() < size {
         if scratch.try_reserve_exact(size - scratch.len()).is_err() {
-            return Err("there is not enough memory to decode a piece".into());
+            return Err(NO_ROOM.into());
         }
         scratch.resize(size, 0);
     }
-    let warned = t.decode8(stream, &mut scratch[..size], w * b, layout)?;
+    said.extend(t.decode8(stream, &mut scratch[..size], w * b, layout)?);
     out[..want].copy_from_slice(&scratch[..want]);
-    Ok(warned)
+    Ok(said)
 }
 
 /// zune-jpeg's road for a clean piece; an [`UNSURE`] error for any other.
@@ -432,7 +483,7 @@ fn zune_decode(page: JpegPage, data: &[u8], rows: usize, cols: usize, scratch: &
     let mut room = |n: usize| -> Result<(), String> {
         if scratch.len() < n {
             if scratch.try_reserve_exact(n - scratch.len()).is_err() {
-                return Err("there is not enough memory to decode a piece".into());
+                return Err(NO_ROOM.into());
             }
             scratch.resize(n, 0);
         }

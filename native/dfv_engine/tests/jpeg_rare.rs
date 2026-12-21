@@ -4,7 +4,7 @@
 //! SOF5-7, SOF13, a damaged header), against the Python engine.
 //!
 //! Every such fixture `tests/fixtures/make.py` writes (`make_rare_jpeg_p57`,
-//! `jpeg_12bit.jpg`, `garbage.jpg`) opened and loaded through `Store`:
+//! `make_jpeg_damage_p57r`, `jpeg_12bit.jpg`, `garbage.jpg`) opened and loaded through `Store`:
 //! Python's pixels and facts (libjpeg-turbo on both sides: exact, though the
 //! design's pass mark is 2 levels), its warning, `how` and error text,
 //! whichever of its readers had the file (libvips, then Pillow or
@@ -21,9 +21,9 @@ use dfv_engine::{Kind, Store};
 
 #[test]
 fn every_rare_jpeg_fixture_as_python() {
-    let list = fixture::named(&["jpeg_arith", "jpeg_lossless", "jpeg_12bit", "jpeg_two_components", "jpeg_sof", "garbage.jpg"]);
+    let list = fixture::named(&["jpeg_arith", "jpeg_lossless", "jpeg_12bit", "jpeg_two_components", "jpeg_sof", "jpeg_scans_42", "jpeg_scans_440", "garbage.jpg"]);
     let read = fixture::check_all(&list, Kind::Jpeg, |_| Want::Python { tolerance: 0 });
-    assert!(read.len() >= 48, "only {} rare JPEG fixtures", read.len());
+    assert!(read.len() >= 74, "only {} rare JPEG fixtures", read.len());
     let how = |name: &str| list.iter().find(|(n, _)| n == name).and_then(|(_, e)| e.get("how").and_then(|h| h.str()).map(str::to_string));
     // Each of Python's roads is taken by some of them.
     for (name, road) in [
@@ -42,9 +42,75 @@ fn every_rare_jpeg_fixture_as_python() {
         ("jpeg_12bit_turn3.jpg", Some("JPEG via imagecodecs")),
         ("jpeg_sof5.jpg", None),
         ("garbage.jpg", None),
+        // The hundredth warning of libjpeg's is libvips' error.
+        ("jpeg_lossless_restart_far.jpg", Some("JPEG via libvips")),
+        ("jpeg_lossless_restart_101_bad.jpg", Some("JPEG via Pillow")),
     ] {
         assert_eq!(how(name).as_deref(), road, "{name}: Python's reader");
     }
+    // P5-7 review: what lies past the only scan is not read, and so is no
+    // damage; a file that ends inside the scan is.
+    let warning = |name: &str| {
+        assert!(read.iter().any(|n| n == name), "{name} was not compared");
+        let (_, e) = list.iter().find(|(n, _)| n == name).unwrap();
+        assert!(e.at("error").is_null(), "{name}");
+        e.at("warning").str().map(str::to_string)
+    };
+    for kind in ["jpeg_lossless", "jpeg_two_components"] {
+        for tail in ["tail_dqt", "tail_unknown", "tail_junk", "tail_scan"] {
+            assert_eq!(warning(&format!("{kind}_{tail}.jpg")), None);
+        }
+        assert_eq!(warning(&format!("{kind}_no_eoi.jpg")).as_deref(), Some(dfv_engine::messages::DAMAGED_PART));
+    }
+}
+
+/// `Turbo::decode8_top` (a last strip of a TIFF coded taller than its rows):
+/// the rows as a whole decode gives them, and of what libjpeg says only what
+/// it says before the last of them is out.
+#[test]
+fn the_first_rows_alone_are_the_whole_decodes_and_damage_past_them_is_not_heard() {
+    use dfv_engine::jpeg::turbo::{Layout, Turbo};
+    let dir = fixture::dir();
+    let mut t = Turbo::new().unwrap();
+    let mut damaged = 0;
+    for name in ["jpeg_grey.jpg", "jpeg_noise_420.jpg", "jpeg_444.jpg"] {
+        let data = std::fs::read(dir.join(name)).unwrap();
+        let f = t.header(&data).unwrap();
+        let (h, pitch) = (f.height as usize, f.width as usize * 3);
+        let mut all = vec![0u8; pitch * h];
+        assert_eq!(t.decode8(&data, &mut all, pitch, Layout::Rgb), Ok(None), "{name}");
+        for rows in [1, 16, h / 2, h] {
+            let mut top = vec![0u8; pitch * rows];
+            assert_eq!(t.decode8_top(&data, &mut top, pitch, Layout::Rgb, rows), Ok(Some(None)), "{name} {rows}");
+            assert!(top == all[..pitch * rows], "{name}: {rows} rows");
+        }
+        // Not left at a part of the picture for the next call.
+        let mut again = vec![0u8; pitch * h];
+        assert_eq!(t.decode8(&data, &mut again, pitch, Layout::Rgb), Ok(None));
+        assert!(again == all, "{name}");
+        // The file cut at 70 %: the first rows are all there, the last not.
+        let cut = &data[..data.len() * 7 / 10];
+        let mut top = vec![0u8; pitch * 16];
+        assert_eq!(t.decode8_top(cut, &mut top, pitch, Layout::Rgb, 16), Ok(Some(None)), "{name} cut");
+        assert!(top == all[..pitch * 16], "{name} cut");
+        let mut whole = vec![0u8; pitch * h];
+        let said = t.decode8(cut, &mut whole, pitch, Layout::Rgb);
+        assert_eq!(said, Ok(Some("Premature end of JPEG file".into())), "{name} cut");
+        let mut top = vec![0u8; pitch * h];
+        assert_eq!(t.decode8_top(cut, &mut top, pitch, Layout::Rgb, h), said.map(Some), "{name} cut");
+        assert!(top == whole, "{name} cut");
+        damaged += 1;
+        assert!(t.decode8_top(&data, &mut top, pitch, Layout::Rgb, h + 1).is_err());
+        assert!(t.decode8_top(&data, &mut top, pitch, Layout::Rgb, 0).is_err());
+        assert!(t.decode8_top(&data, &mut top[..pitch], pitch, Layout::Rgb, 2).is_err());
+    }
+    assert_eq!(damaged, 3);
+    // TurboJPEG can't leave rows out of a lossless picture.
+    let data = std::fs::read(dir.join("jpeg_lossless.jpg")).unwrap();
+    let f = t.header(&data).unwrap();
+    let pitch = f.width as usize * 3;
+    let mut top = vec![0u8; pitch * 4];
+    assert_eq!(t.decode8_top(&data, &mut top, pitch, Layout::Rgb, 4), Ok(None));
 }
 
 #[test]

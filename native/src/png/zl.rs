@@ -37,6 +37,7 @@ pub trait Sink {
 impl Sink for Vec<u8> {
     fn spare(&mut self, min: usize) -> Result<(*mut u8, usize), NoMemory> {
         if self.capacity() - self.len() < min {
+            crate::could_be::<u8>(self.len(), min.max(1 << 16))?;
             self.try_reserve(min.max(1 << 16)).map_err(|_| NoMemory)?;
         }
         let room = (self.capacity() - self.len()).min(1 << 30);
@@ -49,6 +50,7 @@ impl Sink for Vec<u8> {
     }
 
     fn expect(&mut self, n: usize) -> Result<(), NoMemory> {
+        crate::could_be::<u8>(self.len(), n)?;
         self.try_reserve(n).map_err(|_| NoMemory)
     }
 }

@@ -119,6 +119,7 @@ fn clean_baseline() -> Vec<(String, Vec<u8>, Json)> {
                 && !damaged(name, e)
                 && matches!(sof, Some((0xC0 | 0xC1, 1 | 3, 8)))
                 && !name.starts_with("hdr_adobe_transform0")
+                && !name.starts_with("jpeg_scans_") // a scan for each component
         })
         .collect()
 }

@@ -27,6 +27,7 @@ pub mod samples;
 pub mod strips;
 pub mod tone;
 pub(crate) mod view;
+pub(crate) mod libtiff;
 mod vips;
 /// The `how` of a TIFF Python reads with libvips (`tiff/vips.rs`).
 pub use vips::HOW as VIPS_HOW;
@@ -252,7 +253,12 @@ fn read_page(src: &dyn Source) -> Result<(Ifd, Page), PageError> {
         Ok(Vec::new())
     };
     let offsets = pick([324, 273, 513], "data offsets")?;
-    let counts = pick([325, 279, 514], "data byte counts")?;
+    let mut counts = pick([325, 279, 514], "data byte counts")?;
+    if let (true, Some(bits)) = (counts.is_empty(), bits) {
+        // tifffile puts the whole picture's size there: one piece.
+        let size = [height, spp, imagedepth, bits / 8].iter().fold(width, |a, &b| a.saturating_mul(b));
+        counts = vec![size];
+    }
     let extrasamples = match list(&ifd, src, 338)? {
         None => Vec::new(),
         Some(Ok(v)) => v,
@@ -895,11 +901,14 @@ fn compression_name(c: u64) -> &'static str {
     }
 }
 
-/// tifffile's `is_contiguous` for an uncompressed page in strips: all of its
-/// data in one run, in order.
+/// tifffile's `is_contiguous` for an uncompressed page: all of its data in
+/// one run, in order (tiles: as wide as the picture).
 fn contiguous(p: &Page) -> bool {
     let (offsets, counts) = (&p.offsets, &p.counts);
     if !matches!(p.bits, Some(8 | 16 | 32 | 64)) || (p.spp > 1 && !matches!(p.planar, 1 | 2)) {
+        return false;
+    }
+    if p.tiled() && (p.width != p.tilewidth || p.tilelength == 0 || p.height % p.tilelength != 0 || p.tilewidth % 16 != 0 || p.tilelength % 16 != 0) {
         return false;
     }
     match offsets.len() {
@@ -945,6 +954,12 @@ impl Spec {
     /// `packints_decode`), or 24-bit floats (`float24_decode`).
     fn packed(&self) -> bool {
         !matches!(self.bits, 8 | 16 | 32 | 64)
+    }
+
+    /// The codec's bytes go to a buffer of the piece's size first, the
+    /// samples are made from those.
+    pub(super) fn in_two_steps(&self) -> bool {
+        self.packed() || self.predictor == 3
     }
 
     /// 24-bit floats, widened to 32 (imagecodecs' `float24_decode`).
@@ -1001,7 +1016,10 @@ impl Spec {
         }
         let reversed: Vec<u8>;
         let data = if self.reverse {
-            reversed = data.iter().map(|b| b.reverse_bits()).collect();
+            let mut turned = Vec::new();
+            turned.try_reserve_exact(data.len()).map_err(|_| jpeg::NO_ROOM.to_string())?;
+            turned.extend(data.iter().map(|b| b.reverse_bits()));
+            reversed = turned;
             &reversed[..]
         } else {
             data
@@ -1010,7 +1028,7 @@ impl Spec {
         let total = self.samples_len(rows, cols);
         let out = &mut out[..total];
         let size = self.dtype.size;
-        if !self.packed() && self.predictor != 3 {
+        if !self.in_two_steps() {
             let n = self.codec_decode(data, out, warn)?;
             out[n..].fill(0);
             if !self.little {
@@ -1024,7 +1042,7 @@ impl Spec {
         // tifffile hands the codec room for the samples (out=size*itemsize).
         if scratch.len() < total {
             if scratch.try_reserve_exact(total - scratch.len()).is_err() {
-                return Err("there is not enough memory to decode a piece".into());
+                return Err(jpeg::NO_ROOM.into());
             }
             scratch.resize(total, 0);
         }

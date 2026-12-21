@@ -23,7 +23,7 @@ use turbojpeg_sys as tj;
 /// constants and `tjtransform` (ints and pointers only) are the crate's.
 mod ffi {
     use std::ffi::{c_char, c_int, c_void};
-    use turbojpeg_sys::tjtransform;
+    use turbojpeg_sys::{tjregion, tjtransform};
 
     pub type Handle = *mut c_void;
 
@@ -32,6 +32,7 @@ mod ffi {
         pub fn tj3Destroy(handle: Handle);
         pub fn tj3Get(handle: Handle, param: c_int) -> c_int;
         pub fn tj3Set(handle: Handle, param: c_int, value: c_int) -> c_int;
+        pub fn tj3SetCroppingRegion(handle: Handle, region: tjregion) -> c_int;
         pub fn tj3DecompressHeader(handle: Handle, jpeg_buf: *const u8, jpeg_size: usize) -> c_int;
         pub fn tj3Decompress8(handle: Handle, jpeg_buf: *const u8, jpeg_size: usize, dst: *mut u8, pitch: c_int, pixel_format: c_int) -> c_int;
         pub fn tj3Decompress12(handle: Handle, jpeg_buf: *const u8, jpeg_size: usize, dst: *mut i16, pitch: c_int, pixel_format: c_int) -> c_int;
@@ -210,6 +211,79 @@ impl Turbo {
             ffi::tj3Decompress8(self.handle, data.as_ptr(), data.len(), out.as_mut_ptr(), pitch as CInt, layout.pixel_format())
         };
         self.ended(rc)
+    }
+
+    /// The first `rows` rows of the picture into `out` (`pitch` bytes a
+    /// row), as a reader gets them that asks libjpeg for no row past them
+    /// and then drops the picture (libtiff, for a last strip coded taller
+    /// than its rows): what libjpeg says of the data after those rows is not
+    /// heard. TurboJPEG always goes through to the end (`tj3Decompress8`
+    /// skips the rows it is told to leave out, which reads their data), so
+    /// when it says anything, where it said it is found by decoding again:
+    /// the last row wanted has been written, or not, by then. None: TurboJPEG
+    /// can't leave rows out of this one (a lossless file, or a subsampling
+    /// it has no name for).
+    pub fn decode8_top(&mut self, data: &[u8], out: &mut [u8], pitch: usize, layout: Layout, rows: usize) -> Result<Option<Warned>, String> {
+        let f = self.header(data)?;
+        if rows == 0 || rows > f.height as usize {
+            return Err(format!("{rows} rows of a picture of {}", f.height));
+        }
+        check_room(out.len(), pitch, Facts { height: rows as u32, ..f }, layout)?;
+        let region = tj::tjregion { x: 0, y: 0, w: 0, h: rows as CInt };
+        // SAFETY: a plain struct on a live handle whose header was read.
+        if unsafe { ffi::tj3SetCroppingRegion(self.handle, region) } != 0 {
+            return Ok(None);
+        }
+        let done = self.top_rows(data, out, pitch, layout, rows);
+        let all = tj::tjregion { x: 0, y: 0, w: 0, h: 0 };
+        // SAFETY: as above (all zeros: the whole picture again).
+        unsafe {
+            ffi::tj3SetCroppingRegion(self.handle, all);
+            ffi::tj3Set(self.handle, tj::TJPARAM_TJPARAM_STOPONWARNING as CInt, 0);
+        }
+        done.map(Some)
+    }
+
+    fn top_rows(&mut self, data: &[u8], out: &mut [u8], pitch: usize, layout: Layout, rows: usize) -> Result<Warned, String> {
+        let row = self.facts().width as usize * layout.channels();
+        let last = (rows - 1) * pitch..(rows - 1) * pitch + row;
+        // One decode, ending at the first warning when `stop`. Gives how it
+        // ended, and whether the last row was written before that.
+        let mut run = |stop: bool| -> (Result<Warned, String>, bool) {
+            let mut ended = Ok(None);
+            // Written: the row does not keep what it was filled with, one
+            // way or the other (a black or a white row equals one filling).
+            for fill in [0x00u8, 0xFF] {
+                out[last.clone()].fill(fill);
+                // SAFETY: `out` holds `rows` rows of `pitch` bytes (checked
+                // by the caller), which is all the cropping region writes.
+                let rc = unsafe {
+                    ffi::tj3Set(self.handle, tj::TJPARAM_TJPARAM_STOPONWARNING as CInt, stop as CInt);
+                    ffi::tj3Decompress8(self.handle, data.as_ptr(), data.len(), out.as_mut_ptr(), pitch as CInt, layout.pixel_format())
+                };
+                ended = self.ended(rc);
+                if ended == Ok(None) || out[last.clone()].iter().any(|&b| b != fill) {
+                    return (ended, true);
+                }
+            }
+            (ended, false)
+        };
+        let (ended, written) = run(false);
+        let heard = match ended {
+            Ok(None) => return Ok(None),
+            Err(words) if !written => return Err(words),
+            _ => match run(true) {
+                // Heard only after the last row: libtiff has stopped by then.
+                (_, true) => None,
+                (Ok(first), false) => first,
+                (Err(words), false) => Some(words),
+            },
+        };
+        // The decode that stopped early left the last row filled: once more.
+        if heard.is_some() {
+            let _ = run(false);
+        }
+        Ok(heard)
     }
 
     /// Decode 9- to 12-bit samples into `out` (`pitch` samples a row).

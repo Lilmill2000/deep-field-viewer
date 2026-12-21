@@ -283,9 +283,10 @@ fn fixtures() -> PathBuf {
 }
 
 /// The rare kinds' fixtures (12-bit, lossless, arithmetic-coded,
-/// hierarchical, two components; P5-7), checked by `tests/jpeg_rare.rs`.
+/// hierarchical, two components; P5-7) and the subsampled ones with a scan for
+/// each component, checked by `tests/jpeg_rare.rs`.
 fn rare_fixture(name: &str) -> bool {
-    ["jpeg_arith", "jpeg_lossless", "jpeg_12bit", "jpeg_two_components", "jpeg_sof"].iter().any(|p| name.starts_with(p))
+    ["jpeg_arith", "jpeg_lossless", "jpeg_12bit", "jpeg_two_components", "jpeg_sof", "jpeg_scans_42", "jpeg_scans_440"].iter().any(|p| name.starts_with(p))
 }
 
 /// Every fixture that starts like a JPEG, with its expectations.

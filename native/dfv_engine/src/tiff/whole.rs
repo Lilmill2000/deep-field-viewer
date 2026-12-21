@@ -27,7 +27,7 @@ use std::sync::Mutex;
 use super::ifd::{FileSource, Ifd, Numbers};
 use super::samples::{self, Convert, Dtype, Num};
 use super::jpeg::{self as tiff_jpeg, Colour, Fit};
-use super::{compression_name, depth_words, facts, sample_step, spec_for, tone, Page, Pieces, Spec};
+use super::{compression_name, contiguous, depth_words, facts, sample_step, spec_for, tone, Page, Pieces, Spec};
 use crate::budget::Budget;
 use crate::error::Error;
 use crate::mapped::Mapped;
@@ -130,10 +130,32 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
     }
 
     let data = Mapped::open(&header.file, budget.ram, "TIFF")?;
+    let (mut offsets, mut counts) = (p.offsets.clone(), p.counts.clone());
+    if p.compression == 1 && contiguous(p) {
+        // tifffile reads the whole page from its first offset in one go,
+        // whatever the byte counts say (`FileHandle.read_array`), and raises
+        // when the file ends first.
+        if p.subsampled() {
+            return Err(Refused::Fails("chroma subsampling not supported".into()));
+        }
+        let nbytes = w as u128 * h as u128 * native;
+        let held = src.size.saturating_sub(offsets[0]);
+        if (held as u128) < nbytes {
+            return Err(Refused::Fails(format!("failed to read {nbytes} bytes, got {held}")));
+        }
+        let mut at = offsets[0];
+        for i in 0..needed as usize {
+            let top = (i as u128 % per_plane) as u64 * seg_h;
+            let rows = if p.tiled() { seg_h } else { seg_h.min(h - top) };
+            let size = rows * piece_w * (spp / planes) * dt.size as u64;
+            (offsets[i], counts[i]) = (at, size);
+            at += size;
+        }
+    }
     let pieces = Pieces {
         data: super::PieceData::Mapped(std::sync::Arc::new(data)),
-        offsets: p.offsets.clone(),
-        counts: p.counts.clone(),
+        offsets,
+        counts,
         width: w as u32,
         height: h as u32,
         seg_h: seg_h.min(u32::MAX as u64) as u32,
@@ -409,7 +431,9 @@ fn piece_into(
     if let Some(jp) = jpeg {
         let fit = Fit::Tifffile { tiled: pieces.tiled };
         tiff_jpeg::turbo_piece(data, jp.tables.as_deref(), jp.bands, jp.colour, fit, rows, cols, scratch, &mut buf[..n]).map_err(|e| {
-            if ljpeg_words(&e) {
+            if e == tiff_jpeg::NO_ROOM {
+                Refused::Error(Error::memory(messages::NO_MEMORY_TO_READ))
+            } else if ljpeg_words(&e) {
                 Refused::Later(format!("piece {i}: tifffile hands it to ljpeg_decode ({e})"))
             } else {
                 Refused::Fails(e)
@@ -417,7 +441,13 @@ fn piece_into(
         })?;
     } else {
         // What the codec gave short of the piece is zeros (tifffile's padding).
-        let (got, want) = spec.decode(data, rows, cols, scratch, buf).map_err(Refused::Fails)?;
+        let (got, want) = spec.decode(data, rows, cols, scratch, buf).map_err(|e| {
+            if e == tiff_jpeg::NO_ROOM {
+                Refused::Error(Error::memory(messages::NO_MEMORY_TO_READ))
+            } else {
+                Refused::Fails(e)
+            }
+        })?;
         short = got < want;
     }
     let (w, h) = (pieces.width as usize, pieces.height as usize);

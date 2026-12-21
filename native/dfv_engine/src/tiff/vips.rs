@@ -38,13 +38,30 @@
 //! `round(xres * 25.4, 4)` when over 26), the orientation 2 to 8, how
 //! "TIFF via libvips", streamable.
 //!
-//! The pieces are decoded as libtiff decodes them: what is short or
-//! missing is an error at the load, not black (tifffile's way), with
-//! libtiff's words; then `_load_again` reads the file whole (tifffile, here
-//! `whole::plan_whole`) and shows that, or gives the damaged-file text with
-//! libtiff's words (`_damaged`). Warnings: libtiff's tag-order warning (the
-//! only directory warning ported) and libjpeg's first warning on a JPEG
-//! piece are what libvips logs, taken as `_load_vips` takes them.
+//! The strips are decoded as libtiff decodes them, from the byte counts it
+//! goes by (`libtiff.rs`: the file's, or its own where the file's can't
+//! be): what is short or missing is an error at the load, not black
+//! (tifffile's way), with libtiff's words; then `_load_again` reads the file
+//! whole (tifffile, here `whole::plan_whole`) and shows that, or gives the
+//! damaged-file text with libtiff's words (`_damaged`). Warnings: libtiff's
+//! on the tags' order, on the byte counts and on the size of a JPEG strip,
+//! and libjpeg's first warning on a JPEG piece, are what libvips logs, taken
+//! as `_load_vips` takes them.
+//!
+//! JPEG tiles libvips decodes itself, with libjpeg: one that can't be read
+//! is an error ("decompress error tile 0 x 16", its column and row), and
+//! what libjpeg warned of is not logged. Here a cut or damaged one is told
+//! as a strip's is, and one smaller than its tile is drawn at its corner
+//! with libtiff's words for such a strip (libvips packs its rows together).
+//!
+//! Any other tile that can't be read is no error to libvips 8.18, and
+//! nothing is logged: one that is not stored (a byte count of 0, as sparse files
+//! leave tiles out) or lies past the end is zeros, and one that fails to
+//! decode is whatever the tile's buffer held, another tile's pixels as
+//! often as not. The first is followed here. The second can't be (what the
+//! buffer held depends on the order the tiles were read in) and is damage
+//! nobody is told of: here it is as far as it decoded, then zeros, with
+//! `DAMAGED_PART`.
 //!
 //! Not followed here (left for later, `needs_fallback`): CMYK (waiting on
 //! the colour table road, 4.8), CIELab and the other colour models, fax
@@ -54,15 +71,16 @@
 
 use std::fs::File;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::ifd::{FileSource, Ifd, Numbers};
+use super::ifd::{FileSource, Ifd, Numbers, Source};
 use super::jpeg::{self as tiff_jpeg, Colour, Fit};
+use super::libtiff::{self, Counts};
 use super::samples::{Dtype, Num};
 use super::strips::Codec;
 use super::{facts, later, spec_for, whole, Page, PieceData, Pieces, Spec};
-use crate::budget::Budget;
+use crate::budget::{available_ram, Budget};
 use crate::error::Error;
 use crate::first_look::open_failed;
 use crate::jpeg::rare;
@@ -71,7 +89,7 @@ use crate::messages;
 use crate::sink::{upright_at, upright_size};
 use crate::store::{Header, Plan, Whole};
 use crate::text::round4;
-use crate::{sane_ppi, BAND};
+use crate::{sane_ppi, BAND, RAM_SHARE};
 
 /// What `_to_srgb8`'s callers name the reader.
 pub const HOW: &str = "TIFF via libvips";
@@ -135,7 +153,54 @@ struct JpegRoad {
     tables: Option<Vec<u8>>,
     colour: Colour,
     bands: u8,
+    /// The first component's sampling libtiff holds every piece to.
+    sampling: Option<(u8, u8)>,
+    /// libtiff's warning when it took that from the first piece.
+    said: Option<String>,
 }
+
+/// The sampling libtiff goes by: 1 x 1 for grey; for YCbCr the page's
+/// YCbCrSubSampling, or without one 2 x 2, put right from the first piece's
+/// frame header (`JPEGFixupTagsSubsampling`), with a warning.
+fn jpeg_sampling(src: &FileSource, p: &Page, stored: &Counts) -> (Option<(u8, u8)>, Option<String>) {
+    if p.photometric != 6 {
+        return (Some((1, 1)), None);
+    }
+    if let Some(tag) = &p.subsampling {
+        return match tag[..] {
+            [h @ 1..=4, v @ 1..=4] => (Some((h as u8, v as u8)), None),
+            _ => (None, None),
+        };
+    }
+    let usual = (2u8, 2u8);
+    let first = match (stored.offsets.first(), stored.counts.first()) {
+        (Some(&o), Some(&c)) => {
+            let mut head = Vec::new();
+            // The tables and the frame header; a colour profile may be in front.
+            if !room(&mut head, c.min(src.size.saturating_sub(o)).min(1 << 22) as usize) {
+                return (None, None);
+            }
+            let n = src.read_at(o, &mut head).unwrap_or(0);
+            tiff_jpeg::sampling_factors(&head[..n])
+        }
+        _ => None,
+    };
+    let Some(got) = first.filter(|g| g.len() == 3) else { return (Some(usual), None) };
+    let fits = |n: u8| matches!(n, 1 | 2 | 4);
+    if got[1..] != [(1, 1), (1, 1)] || !fits(got[0].0) || !fits(got[0].1) {
+        return (Some(usual), Some(SAMPLING_UNKNOWN.to_string()));
+    }
+    if got[0] == usual {
+        return (Some(usual), None);
+    }
+    let (h, v) = got[0];
+    let said = format!("Auto-corrected former TIFF subsampling values [2,2] to match subsampling values inside JPEG compressed data [{h},{v}]");
+    (Some((h, v)), Some(said))
+}
+
+/// `JPEGFixupTagsSubsampling`'s warning on a first piece whose components
+/// are sampled as no YCbCrSubSampling can say.
+const SAMPLING_UNKNOWN: &str = "Subsampling values inside JPEG compressed data have no TIFF equivalent, auto-correction of TIFF subsampling values failed";
 
 /// The plan for a page `_tiff_plan` declined and `_vips_ok` let through:
 /// the header as libvips gives it, the pixels at the load.
@@ -214,7 +279,7 @@ pub(super) fn plan(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header, budge
         5 => return Err(Refused::Later("CMYK waits for the colour table road (PHASE5_DESIGN 4.8)".into())),
         other => return Err(Refused::Later(format!("photometric interpretation {other}"))),
     };
-    let road = if jpeg {
+    let mut road = if jpeg {
         let ok = matches!((p.photometric, spp), (1, 1) | (6, 3)) && (spp == 1 || p.planar == 1);
         if !ok {
             return Err(Refused::Later("JPEG pieces on a page other than grey or YCbCr".into()));
@@ -224,7 +289,7 @@ pub(super) fn plan(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header, budge
             _ => None,
         };
         let colour = if p.photometric == 6 { Colour::Ycc } else { Colour::Rgb };
-        Some(JpegRoad { tables, colour, bands: spp as u8 })
+        Some(JpegRoad { tables, colour, bands: spp as u8, sampling: None, said: None }) // (its sampling below)
     } else {
         None
     };
@@ -265,14 +330,24 @@ pub(super) fn plan(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header, budge
     header.band_h = BAND;
     header.streamable = true;
     header.how = HOW.to_string();
-    // A task's own: a row of pieces decoded, as libvips holds a strip.
-    let chunk = seg_h as u128 * p.width as u128 * spp as u128 * spec.dtype.size as u128;
-    let scratch = chunk * 2;
+    let chunks = p.height.div_ceil(seg_h);
+    let (per_row, per_piece) = (spec.coded_len(1, piece_w as usize) as u64, spec.coded_len(seg_h as usize, piece_w as usize) as u64);
+    let stored = libtiff::counts(ifd, p, chunks * across * planes as u64, per_row, per_piece, src.size).map_err(Refused::Header)?;
+    if let Some(road) = &mut road {
+        (road.sampling, road.said) = jpeg_sampling(src, p, &stored);
+    }
+    let straight = Straight::of(&model, &spec, p.tiled(), planes);
+    let task = task_memory(&stored, &spec, straight, jpeg, (seg_h, p.width, piece_w), spp);
+    // The store turns a picture stored turned from a frame of its own.
+    let frame = w as u128 * h as u128 * 3;
+    let turned = if turn != 1 { frame } else { 0 };
+    let tasks = tasks_for(budget, frame + turned, task, chunks);
     let decode = VipsTiff {
         file: header.file.clone(),
         ram: budget.ram,
-        offsets: p.offsets.clone(),
-        counts: p.counts.clone(),
+        stored,
+        straight,
+        tasks,
         width: w,
         height: h,
         seg_h: seg_h as u32,
@@ -289,7 +364,64 @@ pub(super) fn plan(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header, budge
         again: Again { ifd: ifd.clone(), page: p.clone(), header: whole_header, budget },
         how: Mutex::new(None),
     };
-    Ok((header, Plan::Whole { decode: Box::new(decode), scratch }))
+    Ok((header, Plan::Whole { decode: Box::new(decode), scratch: turned + task * tasks as u128 }))
+}
+
+/// Where a row of pieces is decoded, so that nothing is copied that need
+/// not be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Straight {
+    /// Each piece in a buffer, then into the row's samples (tiles, planes
+    /// stored apart), then to RGB.
+    No,
+    /// A strip is the row's samples.
+    Samples,
+    /// A strip is the picture's rows: 8-bit RGB as it stands.
+    Picture,
+}
+
+impl Straight {
+    fn of(m: &Model, spec: &Spec, tiled: bool, planes: usize) -> Straight {
+        if tiled || planes > 1 {
+            Straight::No
+        } else if matches!(m.colours, Colours::Three) && m.spp == 3 && spec.dtype.size == 1 {
+            Straight::Picture
+        } else {
+            Straight::Samples
+        }
+    }
+}
+
+/// What a task holds of its own (a row of pieces, `seg_h` rows): the row's
+/// samples, a piece's, what the codec unpacks a piece into first, and the
+/// copy of a stored piece (a JPEG with the page's tables put in, or bits the
+/// other way round). libjpeg's own rows are not counted.
+fn task_memory(stored: &Counts, spec: &Spec, straight: Straight, jpeg: bool, (seg_h, width, piece_w): (u64, u64, u64), spp: usize) -> u128 {
+    let samples = seg_h as u128 * width as u128 * spp as u128 * spec.dtype.size as u128;
+    let piece = seg_h as u128 * piece_w as u128 * spec.spp as u128 * spec.dtype.size as u128;
+    let mut held = match straight {
+        Straight::No => samples + piece,
+        Straight::Samples => samples,
+        Straight::Picture => 0,
+    };
+    if spec.in_two_steps() {
+        held += piece;
+    }
+    if jpeg || spec.reverse {
+        held += stored.most() as u128;
+    }
+    held
+}
+
+/// Rows of pieces decoded at once: as many as there is room for beside the
+/// frame (`task` bytes each, in the share of memory a whole-file decoder
+/// gets), at most a worker each, at least one. A picture held reduced (its
+/// frame is not in memory) leaves the share's half for them.
+fn tasks_for(budget: Budget, frame: u128, task: u128, chunks: u64) -> usize {
+    let share = (budget.ram as f64 * RAM_SHARE) as u128;
+    let room = if frame <= share { share - frame } else { share / 2 };
+    let fit = room / task.max(1);
+    (budget.workers as u128).min(chunks as u128).min(fit).max(1) as usize
 }
 
 /// The ppi libvips gives a TIFF: libtiff's XResolution in single
@@ -346,8 +478,10 @@ struct Again {
 struct VipsTiff {
     file: PathBuf,
     ram: u64,
-    offsets: Vec<u64>,
-    counts: Vec<u64>,
+    stored: Counts,
+    straight: Straight,
+    /// Rows of pieces decoded at once, at most (`tasks_for`).
+    tasks: usize,
     width: u32,
     height: u32,
     seg_h: u32,
@@ -366,16 +500,57 @@ struct VipsTiff {
     how: Mutex<Option<String>>,
 }
 
-/// Why a row of pieces did not decode: libtiff's words.
-struct Failed {
-    piece: usize,
-    words: String,
+/// Why a row of pieces did not decode.
+enum Failed {
+    /// No memory for it: nothing is said of the file.
+    Memory,
+    /// libtiff's words.
+    Said(String),
+}
+
+/// What was warned of while a row of pieces was read.
+#[derive(Default)]
+struct Said {
+    lines: Vec<String>,
+    /// A tile did not decode (libvips tells nobody).
+    tile_lost: bool,
+}
+
+/// What was warned of while the pieces were read, as far as
+/// `VipsTiff::warning` needs it: a picture can have a warning on each of
+/// millions of pieces.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Heard {
+    /// The first of any kind, and the first that does not count warnings
+    /// ("read gave 2 warnings"), with the row of pieces.
+    first: Option<(usize, String)>,
+    told: Option<(usize, String)>,
+    /// One of them was of data lost.
+    lost: bool,
+}
+
+impl Heard {
+    fn add(&mut self, r: usize, said: Said) {
+        self.lost |= said.tile_lost;
+        for l in said.lines {
+            if rare::harmless(&l) {
+                continue;
+            }
+            self.lost |= rare::lost(&l);
+            if !l.contains("warnings") && self.told.as_ref().is_none_or(|(at, _)| r < *at) {
+                self.told = Some((r, l.clone()));
+            }
+            if self.first.as_ref().is_none_or(|(at, _)| r < *at) {
+                self.first = Some((r, l));
+            }
+        }
+    }
 }
 
 impl Whole for VipsTiff {
     fn decode(&self, out: &mut [u8], _cancel: &AtomicI32, workers: usize) -> Result<Option<String>, Error> {
         match self.read(out, workers)? {
-            Ok(warned) => Ok(self.warning(warned)),
+            Ok(heard) => Ok(self.warning(heard)),
             Err(why) => self.load_again(out, &why),
         }
     }
@@ -388,14 +563,14 @@ impl Whole for VipsTiff {
 impl VipsTiff {
     /// Every row of pieces decoded and brought to 8-bit RGB into `out`
     /// (stored rows), a row of pieces a task. Inner Err: libtiff's words for
-    /// the first piece (top to bottom, as libvips reads) that failed. Ok:
-    /// libjpeg's first warning on the topmost piece that warned.
-    fn read(&self, out: &mut [u8], workers: usize) -> Result<Result<Option<String>, String>, Error> {
+    /// the first strip (top to bottom, as libvips reads) that failed. Ok:
+    /// what was warned of.
+    fn read(&self, out: &mut [u8], workers: usize) -> Result<Result<Heard, String>, Error> {
         let data = Arc::new(Mapped::open(&self.file, self.ram, "TIFF")?);
         let pieces = Pieces {
             data: PieceData::Mapped(data),
-            offsets: self.offsets.clone(),
-            counts: self.counts.clone(),
+            offsets: Vec::new(), // (`self.stored` says where they are)
+            counts: Vec::new(),
             width: self.width,
             height: self.height,
             seg_h: self.seg_h,
@@ -411,46 +586,50 @@ impl VipsTiff {
         let row_out = w * 3;
         let band = self.seg_h as usize * row_out;
         let work = Mutex::new(out.chunks_mut(band).enumerate());
-        let failed: Mutex<Option<Failed>> = Mutex::new(None);
-        let warned: Mutex<Option<(usize, String)>> = Mutex::new(None);
-        let memory: Mutex<Option<Error>> = Mutex::new(None);
+        let failed: Mutex<Option<(usize, String)>> = Mutex::new(None);
+        let heard = Mutex::new(Heard::default());
+        let no_memory = AtomicBool::new(false);
         std::thread::scope(|scope| {
-            for _ in 0..workers.max(1).min(chunks) {
+            for _ in 0..workers.max(1).min(chunks).min(self.tasks) {
                 scope.spawn(|| {
                     let (mut raw, mut buf, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
                     loop {
                         let next = work.lock().unwrap_or_else(|p| p.into_inner()).next();
                         let Some((r, dst)) = next else { return };
+                        if no_memory.load(Ordering::Relaxed) {
+                            return;
+                        }
                         // Rows past a failure are not needed (libvips stops there).
-                        if failed.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|f| f.piece < r * self.across as usize) {
+                        if failed.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|f| f.0 < r) {
                             continue;
                         }
                         let rows = rows_of(r);
-                        let need = rows * w * self.model.spp * self.spec.dtype.size;
-                        if raw.len() < need {
-                            if raw.try_reserve_exact(need - raw.len()).is_err() {
-                                *memory.lock().unwrap_or_else(|p| p.into_inner()) = Some(Error::memory(messages::NO_MEMORY_TO_READ));
-                                return;
-                            }
-                            raw.resize(need, 0);
-                        }
-                        match self.chunk(&pieces, r, per_plane, &mut raw[..need], &mut buf, &mut scratch) {
-                            Ok(said) => {
-                                if let Some(said) = said {
-                                    let mut wr = warned.lock().unwrap_or_else(|p| p.into_inner());
-                                    if wr.as_ref().is_none_or(|(at, _)| r < *at) {
-                                        *wr = Some((r, said));
+                        let px = self.model.spp * self.spec.dtype.size;
+                        let need = rows * w * px;
+                        let mut said = Said::default();
+                        let done = if self.straight == Straight::Picture {
+                            self.chunk(&pieces, r, per_plane, &mut dst[..need], &mut buf, &mut scratch, &mut said)
+                        } else if !room(&mut raw, need) {
+                            Err(Failed::Memory)
+                        } else {
+                            self.chunk(&pieces, r, per_plane, &mut raw[..need], &mut buf, &mut scratch, &mut said)
+                        };
+                        match done {
+                            Ok(()) => {
+                                if said.tile_lost || !said.lines.is_empty() {
+                                    heard.lock().unwrap_or_else(|p| p.into_inner()).add(r, said);
+                                }
+                                if self.straight != Straight::Picture {
+                                    for (y, d) in dst.chunks_exact_mut(row_out).enumerate().take(rows) {
+                                        self.row(&raw[y * w * px..(y + 1) * w * px], d);
                                     }
                                 }
-                                for (y, d) in dst.chunks_exact_mut(row_out).enumerate().take(rows) {
-                                    let px = self.model.spp * self.spec.dtype.size;
-                                    self.row(&raw[y * w * px..(y + 1) * w * px], d);
-                                }
                             }
-                            Err(f) => {
+                            Err(Failed::Memory) => no_memory.store(true, Ordering::Relaxed),
+                            Err(Failed::Said(words)) => {
                                 let mut slot = failed.lock().unwrap_or_else(|p| p.into_inner());
-                                if slot.as_ref().is_none_or(|g| f.piece < g.piece) {
-                                    *slot = Some(f);
+                                if slot.as_ref().is_none_or(|g| r < g.0) {
+                                    *slot = Some((r, words));
                                 }
                             }
                         }
@@ -458,98 +637,52 @@ impl VipsTiff {
                 });
             }
         });
-        if let Some(e) = memory.into_inner().unwrap_or_else(|p| p.into_inner()) {
-            return Err(e);
+        if no_memory.into_inner() {
+            return Err(Error::memory(messages::NO_MEMORY_TO_READ));
         }
-        if let Some(f) = failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
-            return Ok(Err(f.words));
+        if let Some((_, words)) = failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Ok(Err(words));
         }
-        Ok(Ok(warned.into_inner().unwrap_or_else(|p| p.into_inner()).map(|(_, s)| s)))
+        Ok(Ok(heard.into_inner().unwrap_or_else(|p| p.into_inner())))
     }
 
     /// Row of pieces `r` (every plane, every tile across) into `raw`, the
-    /// picture's rows there as samples. Ok: libjpeg's first warning.
-    fn chunk(&self, pieces: &Pieces, r: usize, per_plane: usize, raw: &mut [u8], buf: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<Option<String>, Failed> {
+    /// picture's rows there as samples; what is warned of on the way into
+    /// `said`.
+    #[allow(clippy::too_many_arguments)]
+    fn chunk(
+        &self,
+        pieces: &Pieces,
+        r: usize,
+        per_plane: usize,
+        raw: &mut [u8],
+        buf: &mut Vec<u8>,
+        scratch: &mut Vec<u8>,
+        said: &mut Said,
+    ) -> Result<(), Failed> {
         let (w, h) = (self.width as usize, self.height as usize);
         let size = self.spec.dtype.size;
         let spp = self.model.spp;
         let pspp = self.spec.spp;
-        let listed = self.offsets.len().min(self.counts.len());
-        let mut said = None;
-        let mut read = Vec::new();
         for plane in 0..self.planes {
             for tx in 0..self.across as usize {
                 let j = r * self.across as usize + tx;
                 let i = plane * per_plane + j;
-                let (y, x, rows, cols) = pieces.shape(j);
-                let what = if self.tiled { "tile" } else { "strip" };
-                if i >= listed || self.counts[i] == 0 {
-                    // libtiff pads the lists with zeros and refuses a zero count.
-                    return Err(Failed { piece: i, words: format!("Invalid {what} byte count 0, {what} {i}") });
-                }
+                let shape = pieces.shape(j);
+                let (y, x, rows, cols) = shape;
                 let n = rows * cols * pspp * size;
-                if buf.len() < n {
-                    if buf.try_reserve_exact(n - buf.len()).is_err() {
-                        return Err(Failed { piece: i, words: messages::NO_MEMORY_TO_READ.to_string() });
-                    }
-                    buf.resize(n, 0);
+                if self.straight != Straight::No {
+                    // The strip's samples are the row's.
+                    self.piece(pieces, i, shape, plane, &mut raw[..n], scratch, said)?;
+                    continue;
                 }
-                let first_row = y as usize;
-                let clip_rows = rows.min(h - first_row);
-                if let Some(road) = &self.jpeg {
-                    let data = pieces.bytes(i, &mut read).map_err(|e| Failed { piece: i, words: e.reason })?;
-                    let last = !self.tiled && first_row + rows >= h;
-                    // libtiff's segment: the strip's rows within the picture.
-                    let seg_rows = if self.tiled { rows } else { clip_rows };
-                    let got = tiff_jpeg::turbo_piece(
-                        data,
-                        road.tables.as_deref(),
-                        road.bands,
-                        road.colour,
-                        Fit::Libtiff { last },
-                        seg_rows,
-                        cols,
-                        scratch,
-                        &mut buf[..seg_rows * cols * pspp],
-                    )
-                    .map_err(|words| Failed { piece: i, words })?;
-                    if said.is_none() {
-                        said = got;
-                    }
-                } else {
-                    let data = if self.spec.codec == Codec::None {
-                        // libtiff reads an uncompressed strip's whole size from
-                        // its offset, whatever its byte count says.
-                        let want = self.spec.coded_len(rows, cols);
-                        let total = pieces.data.size();
-                        let start = self.offsets[i].min(total);
-                        let end = self.offsets[i].saturating_add(want as u64).min(total);
-                        if ((end - start) as usize) < want {
-                            return Err(Failed {
-                                piece: i,
-                                words: format!("Read error on {what} {i}; got {} bytes, expected {want}", end - start),
-                            });
-                        }
-                        match &pieces.data {
-                            PieceData::Mapped(m) | PieceData::Released(m) => &m[start as usize..end as usize],
-                            PieceData::Reads(_) => return Err(Failed { piece: i, words: "the file is not mapped".into() }),
-                        }
-                    } else {
-                        pieces.bytes(i, &mut read).map_err(|e| Failed { piece: i, words: e.reason })?
-                    };
-                    let mut warn = None;
-                    let (got, want) = self.spec.decode_warned(data, rows, cols, scratch, &mut buf[..n], &mut warn).map_err(|e| Failed {
-                        piece: i,
-                        words: libtiff_words(self.spec.codec, &e, first_row),
-                    })?;
-                    if got < want {
-                        return Err(Failed { piece: i, words: short_words(self.spec.codec, first_row, want - got) });
-                    }
-                    if said.is_none() {
-                        said = warn;
-                    }
+                if !room(buf, n) {
+                    return Err(Failed::Memory);
                 }
+                let buf = &mut buf[..n];
+                self.piece(pieces, i, shape, plane, buf, scratch, said)?;
                 // Into the chunk's rows (as `whole::piece_into`).
+                let clip_rows = rows.min(h - y as usize);
                 let cc = cols.min(w.saturating_sub(x as usize));
                 for row in 0..clip_rows {
                     let src = &buf[row * cols * pspp * size..];
@@ -566,7 +699,90 @@ impl VipsTiff {
                 }
             }
         }
-        Ok(said)
+        Ok(())
+    }
+
+    /// Piece `i` (its top row, its left column, its rows and columns)
+    /// decoded into `buf`. A tile that fails is no error unless it is a JPEG
+    /// (the module's notes): zeros.
+    #[allow(clippy::too_many_arguments)]
+    fn piece(
+        &self,
+        pieces: &Pieces,
+        i: usize,
+        (y, x, rows, cols): (u32, u32, usize, usize),
+        plane: usize,
+        buf: &mut [u8],
+        scratch: &mut Vec<u8>,
+        said: &mut Said,
+    ) -> Result<(), Failed> {
+        let words = |words: String| if words == tiff_jpeg::NO_ROOM { Failed::Memory } else { Failed::Said(words) };
+        // Where libtiff stands: at the strip before's first row.
+        let before = if plane > 0 { Some(y) } else { (y > 0).then(|| y.saturating_sub(self.seg_h)) };
+        let (at, count) = match self.stored.piece(i, before, &mut said.lines) {
+            Ok(place) => place,
+            Err(_) if self.tiled && self.jpeg.is_some() => return Err(words("unable to fetch from region".into())),
+            Err(_) if self.tiled => {
+                // `TIFFReadTile` clears the buffer.
+                buf.fill(0);
+                return Ok(());
+            }
+            Err(e) => return Err(words(e)),
+        };
+        let file = match &pieces.data {
+            PieceData::Mapped(m) | PieceData::Released(m) => &m[..],
+            PieceData::Reads(_) => return Err(words("the file is not mapped".into())),
+        };
+        // (`piece` has it within the file.)
+        let Some(data) = file.get(at as usize..(at + count) as usize) else { return Err(words("the file has changed".into())) };
+        match self.unpacked(data, (y, rows, cols), buf, scratch, said).map_err(words) {
+            Err(Failed::Said(_)) if self.tiled && self.jpeg.is_some() => Err(words(format!("decompress error tile {x} x {y}"))),
+            Err(Failed::Said(_)) if self.tiled => {
+                buf.fill(0);
+                said.tile_lost = true;
+                Ok(())
+            }
+            done => done,
+        }
+    }
+
+    /// `piece`'s decoding. Err: libtiff's words.
+    fn unpacked(&self, data: &[u8], (y, rows, cols): (u32, usize, usize), buf: &mut [u8], scratch: &mut Vec<u8>, said: &mut Said) -> Result<(), String> {
+        let row = y as usize;
+        if let Some(road) = &self.jpeg {
+            let last = !self.tiled && row + rows >= self.height as usize;
+            // (libvips' own reader of JPEG tiles does not look at the sampling.)
+            let fit = Fit::Libtiff { last, sampling: road.sampling.filter(|_| !self.tiled) };
+            let heard = tiff_jpeg::turbo_piece(data, road.tables.as_deref(), road.bands, road.colour, fit, rows, cols, scratch, buf)?;
+            said.lines.extend(heard);
+            return Ok(());
+        }
+        let codec = self.spec.codec;
+        let want = self.spec.coded_len(rows, cols);
+        let data = if codec == Codec::None {
+            // `DumpModeDecode`: no more than the byte count, however much lies there.
+            match libtiff::dump_mode(row, data.len() as u64, want as u64) {
+                Ok(()) => &data[..want],
+                Err(_) if self.tiled => data,
+                Err(words) => return Err(words),
+            }
+        } else {
+            data
+        };
+        let mut warn = None;
+        let (got, want) = self
+            .spec
+            .decode_warned(data, rows, cols, scratch, buf, &mut warn)
+            .map_err(|e| if e == tiff_jpeg::NO_ROOM { e } else { libtiff_words(codec, &e, row) })?;
+        if got < want {
+            let short = short_words(codec, row, want - got);
+            if !self.tiled {
+                return Err(short);
+            }
+            said.tile_lost = true;
+        }
+        said.lines.extend(warn);
+        Ok(())
     }
 
     /// One row of decoded samples to 8-bit RGB.
@@ -634,21 +850,24 @@ fn to_rgb(m: &Model, size: usize, src: &[u8], dst: &mut [u8]) {
 }
 
 impl VipsTiff {
-    /// `_load_vips`' warning: libtiff's tag-order warning (heard when the
-    /// load opens the file), then libjpeg's first warning on a piece.
-    fn warning(&self, warned: Option<String>) -> Option<String> {
+    /// `_load_vips`' warning: libtiff's on the tags' order and on the byte
+    /// counts and libvips' on the palette (heard when the load opens the
+    /// file), then those on the pieces.
+    fn warning(&self, heard: Heard) -> Option<String> {
+        if heard.lost {
+            return Some(messages::DAMAGED_PART.to_string());
+        }
         let mut said: Vec<String> = Vec::new();
         if self.unsorted {
             said.push(TAGS_UNSORTED.to_string());
         }
+        said.extend(self.stored.few.map(str::to_string));
+        said.extend(self.stored.said.map(str::to_string));
+        said.extend(self.jpeg.as_ref().and_then(|j| j.said.clone()));
         said.extend(self.palette_said.map(str::to_string));
-        said.extend(warned);
-        let said: Vec<String> = said.into_iter().filter(|l| !rare::harmless(l)).collect();
+        said.extend(heard.told.or(heard.first).map(|(_, l)| l));
         if said.is_empty() {
             return None;
-        }
-        if said.iter().any(|l| rare::lost(l)) {
-            return Some(messages::DAMAGED_PART.to_string());
         }
         let first = said.iter().find(|l| !l.contains("warnings")).unwrap_or(&said[0]);
         let line = rare::vips_words(first);
@@ -659,10 +878,12 @@ impl VipsTiff {
     /// of libvips', or `_damaged(why)`.
     fn load_again(&self, out: &mut [u8], why: &str) -> Result<Option<String>, Error> {
         let a = &self.again;
+        // Python asks for the free memory afresh here.
+        let budget = Budget { ram: a.budget.ram.min(available_ram()), ..a.budget };
         let file = File::open(&self.file).map_err(|e| open_failed(&e, &self.file))?;
         let size = file.metadata().map_err(|e| open_failed(&e, &self.file))?.len();
         let src = FileSource { file, size };
-        let (other, plan) = match whole::plan_whole(&src, &a.ifd, &a.page, &a.header, a.budget) {
+        let (other, plan) = match whole::plan_whole(&src, &a.ifd, &a.page, &a.header, budget) {
             Ok(planned) => planned,
             Err(whole::Refused::Later(w)) => {
                 // tifffile might read it: not followed here.
@@ -681,7 +902,10 @@ impl VipsTiff {
             // Upright already: straight into the frame (3.4, memory).
             decode.decode(out, &AtomicI32::new(0), 1).map_err(|_| rare::vips_damaged(why))?
         } else {
-            let mut pic = vec![0u8; uw as usize * uh as usize * 3];
+            let mut pic = Vec::new();
+            if !room(&mut pic, uw as usize * uh as usize * 3) {
+                return Err(Error::memory(messages::NO_MEMORY_TO_READ));
+            }
             let warning = decode.decode(&mut pic, &AtomicI32::new(0), 1).map_err(|_| rare::vips_damaged(why))?;
             // The store turns what is decoded here upright: each pixel goes
             // where that turn takes it from (the whole read's is upright).
@@ -705,6 +929,17 @@ impl VipsTiff {
         }
         Ok(Some(if !said.is_empty() && !rare::lost(&said) { messages::damaged_read(&said) } else { messages::DAMAGED_PART.to_string() }))
     }
+}
+
+/// At least `n` bytes in `v`; false: no memory for them.
+fn room(v: &mut Vec<u8>, n: usize) -> bool {
+    if v.len() < n {
+        if v.try_reserve_exact(n - v.len()).is_err() {
+            return false;
+        }
+        v.resize(n, 0);
+    }
+    true
 }
 
 /// libtiff's warning for tags out of order (`TIFFReadDirectoryCheckOrder`).

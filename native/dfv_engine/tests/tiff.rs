@@ -142,6 +142,15 @@ fn every_tiff_fixture_is_pythons_or_left_for_later() {
         "tif_jpeg_grey_cut_strip.tif", "tif_ojpeg_rgb.tif", "tif_ojpeg_grey.tif", "tif_tall_lzw.tif",
         "tif_missing_strips.tif", "tif_short_strip_turn6.tif", "tif_float24_grey.tif", "tif_float24_rgb_deflate.tif",
         "tif_old_lzw_wide.tif", "tif_rgb4.tif",
+        // P5-7 review: byte counts and JPEG strips that are not the strips'.
+        "tif_count_short.tif", "tif_count_last_short.tif", "tif_count_one_short.tif", "tif_count_one_zero.tif",
+        "tif_count_zero.tif", "tif_count_first_zero.tif", "tif_count_long.tif", "tif_count_deflate_short.tif",
+        "tif_count_deflate_huge.tif", "tif_count_tile_zero.tif", "tif_count_tile_deflate_zero.tif",
+        "tif_count_tile_first_short.tif", "tif_count_tile_missing.tif", "tif_count_turn6_short.tif",
+        "tif_count_huge_page.tif", "tif_jpeg_strip_short.tif", "tif_jpeg_strip_narrow.tif", "tif_jpeg_strip_tall.tif",
+        "tif_jpeg_strip_last_tall.tif", "tif_jpeg_strip_last_huge.tif", "tif_jpeg_strip_last_cut.tif",
+        "tif_jpeg_strip_16000_rows.tif", "tif_jpeg_strip_sampling_corrected.tif", "tif_jpeg_strip_sampling_wrong.tif",
+        "tif_jpeg_strip_sampling_none.tif", "tif_jpeg_tile_sampling.tif", "tif_jpeg_tile_bad.tif",
     ] {
         assert!(read.iter().any(|n| n == must), "{must} was not compared");
     }
@@ -667,7 +676,7 @@ fn every_codec_matches_tifffile_piece_by_piece() {
     assert!(status.success());
     let list = fs::read_to_string(out.join("cases.txt")).unwrap();
     let (mut checked, mut wrong, mut unsure) = (0, Vec::new(), 0);
-    let (mut jpeg_cases, mut jpeg_near) = (0, 0);
+    let (mut jpeg_cases, mut jpeg_near, mut deeper) = (0, 0, 0);
     for line in list.lines().filter(|l| !l.is_empty()) {
         let parts: Vec<&str> = line.split(' ').collect();
         let (n, codec, size) = (parts[0], parts[1], parts[2].parse::<usize>().unwrap());
@@ -695,6 +704,11 @@ fn every_codec_matches_tifffile_piece_by_piece() {
                     "case {n} (jpeg): decoded here; tifffile: {}",
                     fs::read_to_string(out.join(format!("{n}.err"))).unwrap_or_default()
                 )),
+                // A bit flipped in the frame header's depth (8 to 12 here):
+                // tifffile gives 16-bit samples, and Python puts their low
+                // bytes in the picture, noise without a warning. Refused
+                // here, on purpose (PHASE5_DESIGN 11, P5-7 review notes).
+                (Err(e), Ok(b)) if b.len() == 2 * size && e == "a 12-bit JPEG in a piece of 8-bit samples" => deeper += 1,
                 (Err(e), Ok(_)) => wrong.push(format!("case {n} (jpeg): failed here ({e}); tifffile decoded it")),
                 (Err(_), Err(_)) => {}
             }
@@ -734,9 +748,10 @@ fn every_codec_matches_tifffile_piece_by_piece() {
     assert!(checked > 200, "{checked}");
     assert!(unsure * 100 < checked, "{unsure} of {checked} cases are unsure ZSTD damage");
     println!(
-"{checked} cases, {unsure} unsure ZSTD damage; JPEG: {jpeg_cases}, {jpeg_near} within 2 levels but not exact"
+"{checked} cases, {unsure} unsure ZSTD damage; JPEG: {jpeg_cases}, {jpeg_near} within 2 levels but not exact, {deeper} of 12 bits refused"
     );
     assert!(jpeg_cases > 100, "{jpeg_cases} JPEG cases");
+    assert!(deeper * 100 < jpeg_cases, "{deeper} of {jpeg_cases} JPEG cases say 12 bits");
 }
 
 #[test]
@@ -798,4 +813,50 @@ fn strip_place(blob: &[u8], i: usize) -> (usize, usize) {
         }
     }
     (offset.unwrap(), count.unwrap())
+}
+
+/// P5-7 review, a difference from Python kept on purpose: a tile of a page
+/// libvips reads (stored turned here) that does not decode. libvips says
+/// nothing and shows what its buffer held from the tile before; here the
+/// tile is black past what was read, and the picture is said to be damaged.
+#[test]
+fn a_tile_that_does_not_decode_is_black_and_said_to_be_damaged() {
+    const T: usize = 32;
+    let dir = scratch("bad_tile");
+    let tile = |k: usize| -> Vec<u8> { (0..T * T * 3).map(|i| 1 + ((i + k * 37) % 250) as u8).collect() };
+    let whole: Vec<Vec<u8>> = (0..4).map(|k| packbits(&tile(k))).collect();
+    let mut tags = rgb_tags(2 * T as u32, 2 * T as u32, 0, 32773);
+    tags.retain(|t| t.0 != 278);
+    tags.extend([(274, 3, vec![3]), (322, 4, vec![T as u32]), (323, 4, vec![T as u32])]);
+    // Upside down: stored tile k is the picture's 3 - k, turned round.
+    let stored = |px: &[u8], k: usize, y: usize, x: usize| -> [u8; 3] {
+        let (sy, sx) = (2 * T - 1 - (k / 2 * T + y), 2 * T - 1 - (k % 2 * T + x));
+        let at = (sy * 2 * T + sx) * 3;
+        px[at..at + 3].try_into().unwrap()
+    };
+    // Tile 2 cut after 10 literal runs; not stored at all; whole.
+    for (name, second, kept, warning) in [
+        ("cut", whole[2][..10 * 129].to_vec(), 10 * 128, Some(dfv_engine::messages::DAMAGED_PART)),
+        ("none", Vec::new(), 0, None),
+        ("whole", whole[2].clone(), T * T * 3, None),
+    ] {
+        let mut pieces = whole.clone();
+        pieces[2] = second;
+        let path = dir.join(format!("{name}.tif"));
+        fs::write(&path, tiff_le(&pieces, 324, &tags)).unwrap();
+        let (store, px, outcome) = load(&path, PLENTY).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((outcome.how.as_str(), store.header().turn), (dfv_engine::tiff::VIPS_HOW, 3), "{name}");
+        assert_eq!(outcome.warning.as_deref(), warning, "{name}");
+        for k in 0..4 {
+            let want = tile(k);
+            for i in 0..T * T {
+                let got = stored(&px, k, i / T, i % T);
+                for c in 0..3 {
+                    let w = if k == 2 && i * 3 + c >= kept { 0 } else { want[i * 3 + c] };
+                    assert_eq!(got[c], w, "{name}: tile {k}, sample {}", i * 3 + c);
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
 }
