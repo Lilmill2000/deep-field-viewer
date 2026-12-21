@@ -430,16 +430,12 @@ fn a_long_stream_is_inflated_in_pieces() {
     assert!(used > 500, "the workers contributed only {used} pieces");
 }
 
-/// Whether the pool inflates a part of this 1500 x 1000 file ahead of the
-/// calling thread. The pool is shared with the tests that run beside this
-/// one, so on a PC of few CPUs a decode may find it busy and do it all
-/// itself (seen on a Mac of 3): one decode in fifty has to get it.
-fn inflated_ahead(file: &[u8], threads: i32) -> bool {
-    (0..50).any(|_| {
-        let (code, ..) = export(file, 1500, 1000, 4500, 0xFFFFFF, threads, 0, std::ptr::null(), None, std::ptr::null_mut());
-        assert_eq!(code, OK);
-        dfv_png_decode_units() > 0
-    })
+/// Whether a 1500 x 1000 RGB file (4.5 MB inflated) goes to many threads by
+/// itself. Below `MIN_POOL` CPUs only much bigger ones do (`par_min_for`),
+/// though the pool is padded to `MIN_POOL` threads there: its size doesn't
+/// tell (GitHub's Macs have 3 CPUs).
+fn goes_to_many_threads() -> bool {
+    crate::pool::usable_cpus() >= crate::pool::MIN_POOL
 }
 
 /// Through the exported function with nothing tuned: a picture big enough
@@ -455,11 +451,7 @@ fn the_exports_decode_from_memory_and_from_a_file() {
         let (code, rows, got) = export(&file, 1500, 1000, 4500, 0x010203, threads, 128, std::ptr::null(), None, std::ptr::null_mut());
         assert_eq!((code, rows), (OK, 1000));
         assert!(got == want, "{threads} threads");
-        if threads != 1 && pool().current_num_threads() >= 4 {
-            assert!(inflated_ahead(&file, threads), "{threads} threads: nothing was inflated ahead");
-        } else if threads == 1 {
-            assert_eq!(dfv_png_decode_units(), 0);
-        }
+        assert_eq!(dfv_png_decode_units() > 0, threads != 1 && goes_to_many_threads(), "{threads} threads: pieces inflated ahead");
     }
     let path = std::env::temp_dir().join(format!("dfv_core_read_test_{}.png", std::process::id()));
     std::fs::write(&path, &file).unwrap();
@@ -1118,9 +1110,8 @@ fn a_decode_from_inside_a_band_callback_keeps_off_the_pool() {
         assert!(!crate::pool::in_callback());
     }
     // (outside a callback the same call does use the pool)
-    if pool().current_num_threads() >= 4 {
-        assert!(inflated_ahead(&file, 0));
-    }
+    let (code, ..) = export(&file, 1500, 1000, 4500, 0xFFFFFF, 0, 0, std::ptr::null(), None, std::ptr::null_mut());
+    assert_eq!((code, dfv_png_decode_units() > 0), (OK, goes_to_many_threads()));
 }
 
 /// As many decodes at once as the pool has threads, each one's first task

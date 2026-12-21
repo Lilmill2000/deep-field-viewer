@@ -144,3 +144,15 @@ file = "vips-8.18.8.tar.xz"
 url = "https://github.com/libvips/libvips/releases/download/v8.18.8/vips-8.18.8.tar.xz"
 sha256 = "7871fc98498d90879d866b7de46cb52209dc859de7662dd6f596e7b0ff95014b"
 checked = "GitHub's release digest"
+
+[[source]]
+# Read only until the probe F9 (docs/PHASE6_DESIGN.md) has chosen between it
+# and the crate jxr-native; then "link", or out again.
+name = "jxrlib"
+version = "d7a003860601288f11038705e965fa71770b6bb5"
+use = "read"
+dir = "jxrlib-d7a00386"
+file = "jxrlib-d7a003860601288f11038705e965fa71770b6bb5.tar.gz"
+url = "https://codeload.github.com/mircomir/jxrlib/tar.gz/d7a003860601288f11038705e965fa71770b6bb5"
+sha256 = "93aa62e00b1528a9b68a1bb7f8d2a1e94029be28bc097fe17e72f08ccac81441"
+checked = "every file's git blob hash, commit d7a003860601288f11038705e965fa71770b6bb5"
