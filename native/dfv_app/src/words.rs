@@ -101,6 +101,10 @@ pub fn crop_and_box() -> String {
     "--crop and --box can't be used together".into()
 }
 
+pub fn angle_needs_a_crop() -> String {
+    "--angle needs --crop or --box".into()
+}
+
 pub fn bad_angle(v: &str) -> String {
     format!("--angle must be a number of degrees, not '{v}'")
 }
@@ -284,12 +288,12 @@ pub fn not_yet(what: &str) -> String {
 
 /// A.3 row 1: a format the native code does not write.
 pub fn not_yet_format(fmt_name: &str) -> String {
-    format!("Not yet: this tool can't save {fmt_name} yet. Deep Field Viewer's window can.")
+    format!("Not yet: this tool can't save {fmt_name} yet.")
 }
 
 /// A.3 row 2: the engine can't read this picture yet (`needs_fallback`).
 pub fn not_yet_read(name: &str, reason: &str) -> String {
-    format!("Not yet: this tool can't read {name} yet. Deep Field Viewer's window can.
+    format!("Not yet: this tool can't read {name} yet.
 ({reason})")
 }
 
@@ -326,7 +330,7 @@ pub fn decode_raw_named_like_side() -> String {
 
 // --- Notes and cancel (Appendix A.1, A.4) --------------------------------------
 
-/// A note on stderr: the load's warning.
+/// A note on stderr: the load's warning, or what the new file doesn't have.
 pub fn note(text: &str) -> String {
     format!("Note: {text}")
 }
@@ -336,11 +340,6 @@ pub const CANCELLED: &str = "Cancelled.";
 
 /// A.4, for `convert`.
 pub const CANCELLED_SAVE: &str = "Cancelled: nothing was saved.";
-
-/// A.1's second note: the window's save summary (deep_field_viewer.py:2740).
-pub fn note_bits(bits: u8) -> String {
-    note(&format!("The {bits}-bit original is saved with 8 bits per channel."))
-}
 
 // --- Success (Appendix A.1) ----------------------------------------------------
 
@@ -390,17 +389,6 @@ pub fn saved(name: &str, w: u32, h: u32, bytes: u64, seconds: f64, colour: &str)
     )
 }
 
-// --- Not yet, rows 3-5 (Appendix A.3, exit 3) ------------------------------------
-
-/// A.3 row 3: Python would stream the picture through libvips.
-pub const NOT_YET_MEMORY: &str = "Not yet: there isn't the free memory to make this picture in memory, and this \
-tool can't yet write it piece by piece. Deep Field Viewer's window can.";
-
-/// A.3 row 4: dfv_core refused (`what`: resampler, PNG writer, JPEG encoder).
-pub fn not_yet_core(what: &str, words: &str) -> String {
-    format!("Not yet: this tool's own {what} couldn't do this ({words}). Deep Field Viewer's window can.")
-}
-
 // --- Many pictures (PHASE6_DESIGN 6.5) ---------------------------------------------
 
 /// `n` in groups of three, and "picture" or "pictures".
@@ -410,6 +398,11 @@ fn pictures(n: usize) -> String {
 
 pub fn out_is_a_file(out: &str) -> String {
     format!("--out must be a folder to save the pictures in, and '{out}' is a file's name")
+}
+
+/// While one picture is converted: how much of it is done, 0 to 1. (Always as long.)
+pub fn share_done(share: f64) -> String {
+    format!("{:3.0} %", (share * 100.0).floor())
 }
 
 /// While folders are looked through, `n` pictures found so far.
@@ -480,7 +473,7 @@ pub fn not_yet_colour(profile: Option<&str>) -> String {
         Some(name) => format!("the colour profile {name}"),
         None => "this picture's colour profile".to_string(),
     };
-    format!("Not yet: this tool can't yet convert {which} to sRGB. Deep Field Viewer's window can.")
+    format!("Not yet: this tool can't yet convert {which} to sRGB.")
 }
 
 #[cfg(test)]
@@ -518,10 +511,9 @@ mod tests {
 
     #[test]
     fn not_yet_rows() {
-        assert!(NOT_YET_MEMORY.contains("in memory, and this tool can't yet write it"));
         assert_eq!(
             not_yet_colour(Some("Table RGB")),
-            "Not yet: this tool can't yet convert the colour profile Table RGB to sRGB. Deep Field Viewer's window can."
+            "Not yet: this tool can't yet convert the colour profile Table RGB to sRGB."
         );
     }
 }

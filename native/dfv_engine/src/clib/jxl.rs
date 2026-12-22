@@ -209,6 +209,9 @@ pub const ENC_NEED_MORE_OUTPUT: c_int = 2;
 pub const ENC_ERR_OOM: c_int = 2;
 /// `JXL_ENC_FRAME_SETTING_EFFORT`, 1 to 10.
 pub const FRAME_SETTING_EFFORT: c_int = 0;
+/// `JXL_ENC_FRAME_SETTING_OUTPUT_MODE`. 1: what is packed goes to the file at
+/// once, and the table of its parts, which comes first, is put in at the end.
+pub const FRAME_SETTING_OUTPUT_MODE: c_int = 40;
 
 extern "C" {
     /// major * 1000000 + minor * 1000 + patch, as the encoder's.

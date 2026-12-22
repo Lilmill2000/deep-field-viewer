@@ -191,12 +191,13 @@ unsafe fn tile_avx2(src: &Strided<U8x3>, dst: &Strided<U8x3>, across: &IntWindow
 
 /// Resize with the windows given (made by the caller from the crop box).
 /// The result does not depend on the tile size.
-pub(super) fn resize(src: Strided<U8x3>, dst: Strided<U8x3>, fa: &Windows, across: &IntWindows, down: &IntWindows,
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resize(src: Strided<U8x3>, dst: Strided<U8x3>, rows: (u32, u32), fa: &Windows, across: &IntWindows, down: &IntWindows,
                      sx: f64, support: f64, job: &Job, hooks: &Hooks) -> Result<(), pool::Stop> {
     let picked = wide_tile(sx, support);
     let tile_w = if job.tile.0 == 0 { picked.0 } else { job.tile.0 };
     let tile_h = if job.tile.1 == 0 { picked.1.max(64) } else { job.tile.1 };
-    let tiles = tiles(dst.w, dst.h, tile_w, tile_h);
+    let tiles = tiles(dst.w, rows, tile_w, tile_h);
     struct Scratch(Vec<i16>, Vec<(*const u8, *const u8)>);
     let init = || Scratch(Vec::new(), Vec::new());
     pool::for_each(job.threads, tiles.len(), hooks, (0.0, 100.0), init, |sc, i| {

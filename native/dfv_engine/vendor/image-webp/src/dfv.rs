@@ -35,7 +35,7 @@
 use std::io::Cursor;
 
 use crate::decoder::DecodingError;
-use crate::extended::{read_alpha_chunk, FilteringMethod};
+use crate::extended::FilteringMethod;
 use crate::lossless::LosslessDecoder;
 use crate::lossy::common::{
     AC_QUANT, COEFF_PROBS, COEFF_UPDATE_PROBS, DC_QUANT, KEYFRAME_BPRED_MODE_PROBS, ZIGZAG,
@@ -1842,13 +1842,23 @@ fn filter_mb_scalar(w: &mut FilterWin, info: &MbInfo, mb_x: usize, mb_y: usize, 
 /// that take one chroma row. `out`: `3 * width` bytes, `width` the luma row's
 /// length; the chroma rows at least `width.div_ceil(2)` long.
 pub fn rgb_row(y: &[u8], u1: &[u8], v1: &[u8], u2: Option<&[u8]>, v2: Option<&[u8]>, out: &mut [u8]) {
+    row_of::<3>(y, u1, v1, u2, v2, out);
+}
+
+/// As `rgb_row`, for RGBA (`4 * width` bytes): each pixel's fourth byte is left as it is.
+pub fn rgba_row(y: &[u8], u1: &[u8], v1: &[u8], u2: Option<&[u8]>, v2: Option<&[u8]>, out: &mut [u8]) {
+    row_of::<4>(y, u1, v1, u2, v2, out);
+}
+
+#[inline(always)]
+fn row_of<const BPP: usize>(y: &[u8], u1: &[u8], v1: &[u8], u2: Option<&[u8]>, v2: Option<&[u8]>, out: &mut [u8]) {
     let cw = y.len().div_ceil(2);
-    let out = &mut out[..3 * y.len()];
+    let out = &mut out[..BPP * y.len()];
     match (u2, v2) {
         (Some(u2), Some(v2)) => {
-            crate::lossy::yuv::fill_row_fancy_with_2_uv_rows::<3>(out, y, &u1[..cw], &u2[..cw], &v1[..cw], &v2[..cw])
+            crate::lossy::yuv::fill_row_fancy_with_2_uv_rows::<BPP>(out, y, &u1[..cw], &u2[..cw], &v1[..cw], &v2[..cw])
         }
-        _ => crate::lossy::yuv::fill_row_fancy_with_1_uv_row::<3>(out, y, &u1[..cw], &v1[..cw]),
+        _ => crate::lossy::yuv::fill_row_fancy_with_1_uv_row::<BPP>(out, y, &u1[..cw], &v1[..cw]),
     }
 }
 
@@ -1878,46 +1888,100 @@ pub fn decode_lossless(data: &[u8], width: u32, height: u32, rgba: &mut [u8]) ->
     d.decode_frame(width, height, false, rgba)
 }
 
-/// An `ALPH` payload decoded to one alpha byte a pixel, its filtering undone
-/// (`width * height` bytes). As libwebp's `ALPHInit`, the reserved bits must
-/// be 0.
-pub fn decode_alpha(data: &[u8], width: u16, height: u16) -> Result<Vec<u8>, DecodingError> {
-    if data.first().is_some_and(|b| b >> 6 != 0) {
+/// Whether an `ALPH` payload holds the plane as it is. If not, it is a lossless
+/// picture, which needs 4 bytes a pixel to be decoded in.
+pub fn alpha_is_plain(data: &[u8]) -> bool {
+    data.first().is_some_and(|head| head & 3 == 0)
+}
+
+/// `a` made to hold at least `n` bytes, whatever they are.
+fn at_least(a: &mut Vec<u8>, n: usize) -> Result<(), DecodingError> {
+    if a.len() < n {
+        *a = Vec::new();
+        a.try_reserve_exact(n).map_err(|_| DecodingError::MemoryLimitExceeded)?;
+        a.resize(n, 0);
+    }
+    Ok(())
+}
+
+/// An `ALPH` payload decoded to one alpha byte a pixel, its filtering undone,
+/// into the first `width * height` bytes of `a`, which grows to what the decoding
+/// takes (`alpha_is_plain`). As libwebp's `ALPHInit`, the reserved bits must be 0.
+pub fn decode_alpha(data: &[u8], width: u32, height: u32, a: &mut Vec<u8>) -> Result<(), DecodingError> {
+    let (&head, rest) = data.split_first().ok_or(DecodingError::InvalidChunkSize)?;
+    if head >> 5 != 0 {
         return Err(DecodingError::InvalidAlphaPreprocessing);
     }
-    let chunk = read_alpha_chunk(&mut Cursor::new(data), width, height)?;
-    let (w, h) = (usize::from(width), usize::from(height));
-    let mut a = chunk.data;
-    if a.len() < w * h {
-        return Err(DecodingError::InvalidChunkSize);
+    let n = width as usize * height as usize;
+    match head & 3 {
+        0 => {
+            let plane = rest.get(..n).ok_or(DecodingError::InvalidChunkSize)?;
+            if a.len() < n {
+                // (Not zeroed first: a still picture's plane is new.)
+                *a = Vec::new();
+                a.try_reserve_exact(n).map_err(|_| DecodingError::MemoryLimitExceeded)?;
+                a.extend_from_slice(plane);
+            } else {
+                a[..n].copy_from_slice(plane);
+            }
+        }
+        1 => {
+            at_least(a, 4 * n)?;
+            LosslessDecoder::new(Cursor::new(rest)).decode_frame(width, height, true, &mut a[..4 * n])?;
+            for i in 0..n {
+                a[i] = a[4 * i + 1];
+            }
+        }
+        _ => return Err(DecodingError::InvalidCompressionMethod),
     }
-    a.truncate(w * h);
-    for y in 0..h {
-        for x in 0..w {
-            let i = y * w + x;
-            let pred = match chunk.filtering_method {
-                FilteringMethod::None => 0,
-                FilteringMethod::Horizontal => match (x, y) {
-                    (0, 0) => 0,
-                    (0, _) => a[i - w],
-                    _ => a[i - 1],
-                },
-                FilteringMethod::Vertical => match (x, y) {
-                    (0, 0) => 0,
-                    (_, 0) => a[i - 1],
-                    _ => a[i - w],
-                },
-                FilteringMethod::Gradient => match (x, y) {
-                    (0, 0) => 0,
-                    (0, _) => a[i - w],
-                    (_, 0) => a[i - 1],
-                    _ => (i16::from(a[i - 1]) + i16::from(a[i - w]) - i16::from(a[i - w - 1])).clamp(0, 255) as u8,
-                },
-            };
-            a[i] = a[i].wrapping_add(pred);
+    let method = match (head >> 2) & 3 {
+        0 => FilteringMethod::None,
+        1 => FilteringMethod::Horizontal,
+        2 => FilteringMethod::Vertical,
+        _ => FilteringMethod::Gradient,
+    };
+    unfilter(&mut a[..n], width as usize, method);
+    Ok(())
+}
+
+/// Undo an alpha plane's filtering (rows of `w`): the first row counts from
+/// the left, the first column from above.
+fn unfilter(a: &mut [u8], w: usize, method: FilteringMethod) {
+    fn from_left(row: &mut [u8]) {
+        let mut left = 0u8;
+        for v in row {
+            left = left.wrapping_add(*v);
+            *v = left;
         }
     }
-    Ok(a)
+    if matches!(method, FilteringMethod::None) || w == 0 {
+        return;
+    }
+    from_left(&mut a[..w]);
+    for at in (w..a.len()).step_by(w) {
+        let (above, row) = a.split_at_mut(at);
+        let (above, row) = (&above[at - w..], &mut row[..w]);
+        match method {
+            FilteringMethod::Vertical => {
+                for (v, &up) in row.iter_mut().zip(above) {
+                    *v = v.wrapping_add(up);
+                }
+            }
+            FilteringMethod::Gradient => {
+                let mut left = i16::from(row[0].wrapping_add(above[0]));
+                row[0] = left as u8;
+                for (v, up) in row[1..].iter_mut().zip(above.windows(2)) {
+                    let pred = (left + i16::from(up[1]) - i16::from(up[0])).clamp(0, 255) as u8;
+                    *v = v.wrapping_add(pred);
+                    left = i16::from(*v);
+                }
+            }
+            _ => {
+                row[0] = row[0].wrapping_add(above[0]);
+                from_left(row);
+            }
+        }
+    }
 }
 
 /// The crate's own whole-frame decode of a `VP8 ` payload to RGB: the

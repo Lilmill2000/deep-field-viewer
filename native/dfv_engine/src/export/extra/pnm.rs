@@ -214,7 +214,8 @@ pub(super) fn too_big(p: &Picture, limit: &str) -> Refusal {
     )))
 }
 
-/// `h` rows cut in bands of about `BAND` bytes.
+/// `h` rows cut in bands of about `BAND` bytes, smaller for a smaller picture
+/// (every band written is a step of the bar).
 #[derive(Clone, Copy)]
 pub(super) struct Cut {
     h: u32,
@@ -224,7 +225,8 @@ pub(super) struct Cut {
 impl Cut {
     /// `row`: a row's bytes.
     pub fn new(h: u32, row: usize) -> Cut {
-        Cut { h, rows: BAND.div_ceil(row).min(h as usize) as u32 }
+        let band = (h as usize).saturating_mul(row) / 64;
+        Cut { h, rows: band.clamp(BAND / 8, BAND).div_ceil(row).min(h as usize) as u32 }
     }
 
     pub fn bands(self) -> usize {

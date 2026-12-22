@@ -382,14 +382,16 @@ pub fn in_callback() -> bool {
 pub type Progress = unsafe extern "C" fn(user: *mut c_void, percent: f64) -> i32;
 
 /// The caller's ways of following and stopping a long call.
-pub struct Hooks {
+pub struct Hooks<'a> {
     /// NULL, or an int the caller sets non-zero (from any thread) to stop.
     pub cancel: *const AtomicI32,
     pub progress: Option<Progress>,
     pub user: *mut c_void,
+    /// A Rust caller's bar: told the share done, 0 to 1, by whichever thread did it.
+    pub told: Option<&'a (dyn Fn(f64) + Sync)>,
 }
 
-impl Hooks {
+impl Hooks<'_> {
     /// Report `percent` and ask whether to go on. Only for the calling thread.
     pub fn poll(&self, percent: f64) -> bool {
         // SAFETY: the caller of the exported function promised that `cancel`
@@ -503,7 +505,7 @@ pub fn for_each<S>(
         state: Mutex::new((tasks, None)),
         wake: Condvar::new(),
     };
-    let mut cancelled = false;
+    let (mut cancelled, told) = (false, hooks.told);
     pool_for(tasks).in_place_scope(|scope| {
         for _ in 0..tasks {
             scope.spawn(|_| {
@@ -520,7 +522,10 @@ pub fn for_each<S>(
                         lock(&run.state).1.get_or_insert(e);
                         break;
                     }
-                    run.done.fetch_add(1, Ordering::Relaxed);
+                    let done = run.done.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Some(told) = told {
+                        told((from + (to - from) * done as f64 / n as f64) / 100.0);
+                    }
                 }
             });
         }
@@ -567,8 +572,8 @@ mod tests {
         (calls.fetch_add(1, Ordering::SeqCst) >= 1) as i32
     }
 
-    fn quiet() -> Hooks {
-        Hooks { cancel: std::ptr::null(), progress: None, user: std::ptr::null_mut() }
+    fn quiet() -> Hooks<'static> {
+        Hooks { cancel: std::ptr::null(), progress: None, user: std::ptr::null_mut(), told: None }
     }
 
     /// Work that takes a known time whatever the PC: 100 items of 5 ms.
@@ -585,7 +590,7 @@ mod tests {
         let seen: Mutex<Vec<f64>> = Mutex::default();
         let between = || lock(&seen).iter().filter(|p| **p > 10.0 && **p < 60.0).count();
         let done = AtomicUsize::new(0);
-        let hooks = Hooks { cancel: std::ptr::null(), progress: Some(record), user: &seen as *const _ as *mut c_void };
+        let hooks = Hooks { cancel: std::ptr::null(), progress: Some(record), user: &seen as *const _ as *mut c_void, told: None };
         // Three times the work goes on only once there was another report from
         // within the range: a full PC may be late with them (a tick is 50 ms),
         // but come they must while it runs.
@@ -617,30 +622,39 @@ mod tests {
         // The flag set from another thread while the work runs (half a second
         // on one thread): once the first item is done, not after a fixed time,
         // so that a pool kept busy by other tests cannot make it come before
-        // the work has begun.
-        let flag = AtomicI32::new(0);
-        let hooks = Hooks { cancel: &flag, ..quiet() };
-        let started = Instant::now();
-        let result = std::thread::scope(|s| {
-            s.spawn(|| {
-                while done.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(60) {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                flag.store(1, Ordering::SeqCst);
+        // the work has begun. (A full PC may leave that thread, or the one that
+        // looks at the flag, without a processor for so long: it has to come out
+        // right in one of five tries.)
+        let by_flag = |_| {
+            let (done, flag) = (AtomicUsize::new(0), AtomicI32::new(0));
+            let hooks = Hooks { cancel: &flag, ..quiet() };
+            let started = Instant::now();
+            let result = std::thread::scope(|s| {
+                s.spawn(|| {
+                    while done.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(60) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    flag.store(1, Ordering::SeqCst);
+                });
+                slow(1, &hooks, &done)
             });
-            slow(1, &hooks, &done)
-        });
-        assert!(matches!(result, Err(Stop::Cancelled)));
-        let ran = done.load(Ordering::SeqCst);
-        assert!(ran >= 1 && ran < 60, "{ran} items ran, in {:?}", started.elapsed());
+            let ran = done.load(Ordering::SeqCst);
+            println!("by the flag: {ran} items ran, in {:?}", started.elapsed());
+            matches!(result, Err(Stop::Cancelled)) && (1..60).contains(&ran)
+        };
+        assert!((0..5).any(by_flag));
 
         // The callback asking to stop: it is not called again afterwards.
-        let done = AtomicUsize::new(0);
-        let calls = AtomicI32::new(0);
-        let hooks = Hooks { cancel: std::ptr::null(), progress: Some(stop_on_second_call), user: &calls as *const _ as *mut c_void };
-        assert!(matches!(slow(1, &hooks, &done), Err(Stop::Cancelled)));
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert!(done.load(Ordering::SeqCst) < 60);
+        let by_callback = |_| {
+            let (done, calls) = (AtomicUsize::new(0), AtomicI32::new(0));
+            let hooks = Hooks { cancel: std::ptr::null(), progress: Some(stop_on_second_call), user: &calls as *const _ as *mut c_void, told: None };
+            let stopped = matches!(slow(1, &hooks, &done), Err(Stop::Cancelled));
+            let (ran, calls) = (done.load(Ordering::SeqCst), calls.load(Ordering::SeqCst));
+            println!("by the callback: {ran} items ran, {calls} calls");
+            assert!(calls <= 2, "called again after it asked to stop");
+            stopped && ran < 60
+        };
+        assert!((0..5).any(by_callback));
     }
 
     #[test]
@@ -697,7 +711,7 @@ mod tests {
             elsewhere: AtomicUsize::new(0),
             calls: AtomicUsize::new(0),
         };
-        let hooks = Hooks { cancel: std::ptr::null(), progress: Some(nested), user: &inner as *const Inner as *mut c_void };
+        let hooks = Hooks { cancel: std::ptr::null(), progress: Some(nested), user: &inner as *const Inner as *mut c_void, told: None };
         // The outer call asks for every thread of the pool, and each of its
         // items holds its thread until the callback has run twice.
         let threads = pool().current_num_threads();

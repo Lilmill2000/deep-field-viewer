@@ -94,13 +94,19 @@ impl Deflater {
     /// slow level can be abandoned within milliseconds: Ok(false) means it was.
     pub fn try_run<S: Sink + ?Sized>(&mut self, input: &[u8], last: bool, out: &mut S, stop: Option<&AtomicBool>)
                                      -> Result<bool, NoMemory> {
-        self.feed(true, input, last, out, stop)
+        self.feed(true, input, last, out, stop, &|_| ())
+    }
+
+    /// `try_run`, telling the bytes of each piece once it is compressed.
+    pub fn try_run_told<S: Sink + ?Sized>(&mut self, input: &[u8], last: bool, out: &mut S, stop: &AtomicBool, told: &dyn Fn(usize))
+                                          -> Result<bool, NoMemory> {
+        self.feed(true, input, last, out, Some(stop), told)
     }
 
     /// For the tests: try_run into a Vec, sure of the memory.
     #[cfg(test)]
     pub fn run(&mut self, input: &[u8], last: bool, out: &mut Vec<u8>, stop: Option<&AtomicBool>) -> bool {
-        self.feed(true, input, last, out, stop).expect("no memory")
+        self.feed(true, input, last, out, stop, &|_| ()).expect("no memory")
     }
 
     /// For the tests: the same, going on from what the last call was given
@@ -108,11 +114,11 @@ impl Deflater {
     /// from that one.
     #[cfg(test)]
     pub fn run_on(&mut self, input: &[u8], last: bool, out: &mut Vec<u8>) {
-        self.feed(false, input, last, out, None).expect("no memory");
+        self.feed(false, input, last, out, None, &|_| ()).expect("no memory");
     }
 
-    fn feed<S: Sink + ?Sized>(&mut self, fresh: bool, input: &[u8], last: bool, out: &mut S, stop: Option<&AtomicBool>)
-                              -> Result<bool, NoMemory> {
+    fn feed<S: Sink + ?Sized>(&mut self, fresh: bool, input: &[u8], last: bool, out: &mut S, stop: Option<&AtomicBool>,
+                              told: &dyn Fn(usize)) -> Result<bool, NoMemory> {
         const PIECE: usize = 256 << 10;
         assert!(input.len() < u32::MAX as usize);
         let s = &mut *self.strm;
@@ -147,6 +153,7 @@ impl Deflater {
                         break;
                     }
                 }
+                told(take);
                 if fed == input.len() {
                     return Ok(true);
                 }

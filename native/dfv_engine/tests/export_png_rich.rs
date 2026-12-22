@@ -22,7 +22,7 @@ use dfv_engine::export::geometry::View;
 use dfv_engine::export::{png, Refusal};
 use dfv_engine::png::HOW_ANY;
 use dfv_engine::rich::{Picture, Samples};
-use dfv_engine::{Budget, Store};
+use dfv_engine::{Budget, ErrorKind, Store};
 
 /// Refuses memory as a PC that has none left does: `MOST` bytes or more, or
 /// the one request, of those for `COUNTED` bytes or more, that brings `LEFT`
@@ -243,7 +243,7 @@ fn memory_that_is_refused_is_an_error_and_leaves_no_file() {
         write(&whole).unwrap(); // (the pool's threads are there from now on)
         let is_refused = |r: Result<u64, Refusal>, what: &str| {
             match r {
-                Err(Refusal::NotYet(why)) => assert!(format!("{why:?}").contains("not enough free memory"), "{why:?}"),
+                Err(Refusal::Words(e)) => assert!(e.kind == ErrorKind::Memory && e.reason.contains("enough free memory"), "{e:?}"),
                 other => panic!("{kind:?}, {what}: {other:?}"),
             }
             assert!(!part.exists(), "{kind:?}, {what}");

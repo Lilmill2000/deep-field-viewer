@@ -40,6 +40,8 @@ import subprocess
 import sys
 import zlib
 
+import moving
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", "..", ".."))
 DEFAULT_OUT = os.path.join(REPO, "native", "target", "fixtures")
@@ -976,6 +978,7 @@ def make_all(out, np, Image, tifffile, imagecodecs, jpeg_parallel, formats, adob
     make_small_t17(put, np, Image, imagecodecs)
     make_small_p56(put, np, Image, imagecodecs)
     make_webp_p5(put, np, Image)
+    moving.make(put, np, Image, adobe)
     make_avif_p53(put, np, Image, imagecodecs, adobe)
     make_wic_t17(put, out, np, Image, tifffile, imagecodecs)
     make_colour_t17(put, out, np, Image, formats, jpeg_parallel)
@@ -2190,6 +2193,12 @@ def make_webp_p5(put, np, Image):
     put("webp_lossy_alpha_16x300.webp", pillow(np.dstack([photo(np, 300, 16, seed=37), ramp]), quality=80),
         "lossy WebP with alpha (ALPH, a ramp down the rows), one macroblock wide")
     put("webp_lossy_1x1.webp", pillow(photo(np, 1, 1, seed=38), quality=80), "lossy WebP of one pixel")
+    see_through = np.dstack([photo(np, 60, 90, seed=40), np.add.outer(np.arange(60) * 3, np.arange(90)).astype(np.uint8)])
+    kept = webp_chunks(pillow(see_through, quality=80))
+    for method, how in enumerate(("not filtered", "filtered from the left", "filtered from above", "filtered from both")):
+        put(f"webp_lossy_alpha_plain{method}.webp",
+            webp_file([(tag, moving.plain_alpha(np, see_through[:, :, 3], method) if tag == b"ALPH" else data) for tag, data in kept]),
+            f"lossy WebP with alpha that is not compressed, {how}")
 
     H, W = 45, 61
     rgba = np.dstack([photo(np, H, W, seed=39),

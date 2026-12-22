@@ -560,8 +560,11 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
 pub fn checked(data: &[u8], budget: Budget) -> Result<Info, Refused> {
     let info = info(data)?;
     let native = info.samples * if info.embedded.is_some_and(|e| e.wide) { 2 } else { 1 };
-    let check = if bands_read(&info) { fits_room } else { check_room };
-    check(info.width, info.height, native, budget, "BMP")?;
+    if !bands_read(&info) {
+        check_room(info.width, info.height, native, budget, "BMP")?;
+    } else if !crate::how::asked().held {
+        fits_room(info.width, info.height, native, budget, "BMP")?;
+    }
     Ok(info)
 }
 

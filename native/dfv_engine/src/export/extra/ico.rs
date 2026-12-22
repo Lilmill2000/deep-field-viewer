@@ -11,13 +11,14 @@
 use super::quant::Image;
 use super::{io_refusal, Out, Page, Pixels};
 use crate::error::Error;
-use crate::export::geometry::{native_resized, View};
+use crate::export::geometry::{native_resized_told, View};
+use crate::export::progress::Told;
 use crate::export::{cancelled, resample_refused, Refusal};
 use crate::rich::{resize, Picture, Samples};
 
 pub const READY: bool = true;
 
-const SIZES: [usize; 7] = [256, 128, 64, 48, 32, 24, 16];
+pub const SIZES: [usize; 7] = [256, 128, 64, 48, 32, 24, 16];
 /// A larger picture is brought down to this once, and the icons made from that.
 const ONCE: usize = 1024;
 
@@ -32,12 +33,15 @@ pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
         }
     }
 
-    let fitted = |from: Pixels, side: usize| {
+    // To bring a picture down to `ONCE` is most of the work of a large one.
+    let first = if long > ONCE { 0.75 } else { 0.0 };
+    let told = |share: f64| (page.rows_done)((h as f64 * share) as u32);
+    let fitted = |from: Pixels, side: usize, share: f64| {
         let part = |n: usize| ((n * side + long / 2) / long).max(1) as u32;
-        resized(from, part(w), part(h), page)
+        resized(from, part(w), part(h), page, &|x| told(share * x))
     };
     let from = simplest(page.pixels);
-    let once = if long > ONCE { fitted(from, ONCE)? } else { None };
+    let once = if long > ONCE { fitted(from, ONCE, first)? } else { None };
     let from = once.as_ref().map_or(from, |p| simplest(Pixels::Rich(p)));
 
     // The directory, then the icons.
@@ -48,7 +52,7 @@ pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
         if cancelled(page.cancel) {
             return Err(Refusal::Cancelled);
         }
-        let fitted = fitted(from, side)?;
+        let fitted = fitted(from, side, 0.0)?;
         let square = squared(&Image::of(fitted.as_ref().map_or(from, Pixels::Rich))?, side);
         let at = file.len();
         if side == 256 { png(&square, &mut file)? } else { bitmap(&square, side, &mut file) };
@@ -58,6 +62,7 @@ pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
         entry[..8].copy_from_slice(&[side as u8, side as u8, 0, 0, 1, 0, 32, 0]);
         entry[8..12].copy_from_slice(&len.to_le_bytes());
         entry[12..].copy_from_slice(&(at as u32).to_le_bytes());
+        told(first + (1.0 - first) * (i + 1) as f64 / (sizes.len() + 1) as f64);
     }
     out.write_all(&file).map_err(io_refusal)?;
     (page.rows_done)(h as u32);
@@ -75,10 +80,10 @@ fn simplest(pixels: Pixels) -> Pixels {
 }
 
 /// `from` at `w` x `h` pixels, or None when it has that size.
-fn resized(from: Pixels, w: u32, h: u32, page: &Page) -> Result<Option<Picture>, Refusal> {
+fn resized(from: Pixels, w: u32, h: u32, page: &Page, told: Told) -> Result<Option<Picture>, Refusal> {
     match from {
         Pixels::Plain(v) if (v.w, v.h) != (w, h) => {
-            let samples = native_resized(&v, w, h, false, page.threads, page.cancel).map_err(|e| resample_refused(e, page.cancel))?;
+            let samples = native_resized_told(&v, (w, h), false, page.threads, page.cancel, told).map_err(|e| resample_refused(e, page.cancel))?;
             Ok(Some(Picture { width: w, height: h, alpha: false, samples: Samples::U8(samples) }))
         }
         Pixels::Rich(p) if (p.width, p.height) != (w, h) => {

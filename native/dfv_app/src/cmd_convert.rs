@@ -1,32 +1,34 @@
 //! `dfv_app convert <in> <out> [options]` (PHASE2_DESIGN §3.4): what
-//! `bench/tools/dfv_export.py` does in Python. The picture is opened into
-//! memory as the window opens it, then `dfv_engine::export::export` saves
-//! it, as `imaging.export_image(store, out, ...)` does.
+//! `bench/tools/dfv_export.py` does in Python.
 //!
-//! 1. A format whose writer isn't built, or a switch whose work isn't, gives
-//!    exit 3 before anything is opened (A.3 row 1).
-//! 2. `Store::open`: an error is `Can't open {name}:` (exit 1), or "not yet"
-//!    when the engine leaves the picture to a fallback (exit 3).
-//! 3. The load starts on its own thread; the export follows it (JPEG, TIFF and
-//!    JPEG XL on the shortest road, §6) or waits for it.
+//! 1. A format whose writer isn't built gives exit 3 before anything is opened
+//!    (A.3 row 1); a switch that the format has no use for, exit 2.
+//! 2. `Store::open_to_save`: an error is `Can't open {name}:` (exit 1), or "not
+//!    yet" when the engine leaves the picture to a fallback (exit 3).
+//! 3. `dfv_engine::export::save` does the rest: which writers there are, which
+//!    way the pixels take to them and what a format can't hold are its business.
 //! 4. A load error is `Couldn't read {name}:` (exit 1, or 3 likewise).
 //! 5. Saved: the success line on stdout, the notes on stderr. A refusal is
 //!    `Couldn't save {name}:` + `plain_words(e, Save)` (exit 1), "not yet"
 //!    (exit 3), or cancelled (exit 4).
 
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use dfv_engine::export::{self, formats, CoreWhat, NotYet, Refusal, Request};
-use dfv_engine::{plain_words, Budget, Doing, Error, ErrorKind, Frame, Store};
+use dfv_engine::export::{self, extra, formats, NotYet, Progress, Refusal, Request, Road};
+use dfv_engine::meta::Remove;
+use dfv_engine::{plain_words, Budget, Doing, Error, ErrorKind, How, Store};
 
 use crate::args::{Colour, Convert};
 use crate::cmd_decode::{cancel_asked, failure, name_of};
 use crate::trace::{ms, Trace};
-use crate::{console, json, words, EXIT_CANCELLED, EXIT_DONE, EXIT_FAILED, EXIT_NOT_YET};
+use crate::{console, json, words, EXIT_CANCELLED, EXIT_DONE, EXIT_FAILED, EXIT_NOT_YET, EXIT_USAGE};
 
-/// The engine's request for these arguments, on `threads` threads.
+/// The engine's request for these arguments, on `threads` threads: every switch
+/// goes over here, but for those that say how the picture is opened (`opening`).
 fn request(c: &Convert, fmt: &'static formats::SaveFormat, threads: usize, many: Option<OneOfMany>) -> Request {
     let (hs, vs) = c.subsampling.factors();
     Request {
@@ -50,22 +52,22 @@ fn request(c: &Convert, fmt: &'static formats::SaveFormat, threads: usize, many:
         dump_pixels: c.testing.dump_pixels.as_ref().map(PathBuf::from),
         folder_tried: many.as_ref().is_some_and(|m| m.folder_tried),
         part: many.map(|m| m.part),
+        eight_bits: c.eight_bits,
+        remove: Remove { location: c.remove.location, all: c.remove.all },
+        progress: None,
+        webp_refuse: c.testing.webp_refuse,
     }
+}
+
+/// The page to open, and of a RAW whether its camera's own JPEG.
+fn opening(c: &Convert) -> How {
+    How { page: c.page.unwrap_or(0), camera_preview: c.raw_preview, ..How::default() }
 }
 
 /// A.3's words for a "not yet".
 fn not_yet_words(n: &NotYet) -> String {
     match n {
         NotYet::Format(name) => words::not_yet_format(name),
-        NotYet::Memory => words::NOT_YET_MEMORY.to_string(),
-        NotYet::Core { what, words: said } => {
-            let what = match what {
-                CoreWhat::Resampler => "resampler",
-                CoreWhat::PngWriter => "PNG writer",
-                CoreWhat::JpegEncoder => "JPEG encoder",
-            };
-            words::not_yet_core(what, said)
-        }
         NotYet::Colour { profile } => words::not_yet_colour(profile.as_deref()),
     }
 }
@@ -76,6 +78,9 @@ pub struct OneOfMany {
     pub part: PathBuf,
     /// One was saved in the same folder before.
     pub folder_tried: bool,
+    /// Others are converted beside it: if it is too big for the memory it was
+    /// given, it is to be tried again with all there is.
+    pub beside: bool,
 }
 
 /// How the conversion of one picture went.
@@ -86,26 +91,68 @@ pub struct Done {
     pub saved: Option<export::Saved>,
     /// The load's warning.
     pub warning: Option<String>,
-    /// The picture's bits a channel.
-    pub bits: u8,
     /// It failed for want of memory: with more it may go.
     pub memory: bool,
 }
 
 impl Done {
     pub fn failed(exit: i32, said: String) -> Done {
-        Done { exit, said, saved: None, warning: None, bits: 8, memory: false }
+        Done { exit, said, saved: None, warning: None, memory: false }
     }
 
     pub fn error(e: &Error, doing: Doing, name: &str) -> Done {
         let f = failure(e, doing, name);
-        Done { memory: matches!(e.kind, ErrorKind::TooBig | ErrorKind::Memory), ..Done::failed(f.exit, f.said) }
+        Done { memory: short(e), ..Done::failed(f.exit, f.said) }
+    }
+}
+
+/// Whether more memory would help.
+fn short(e: &Error) -> bool {
+    matches!(e.kind, ErrorKind::TooBig | ErrorKind::Memory)
+}
+
+/// How far it is, for a person who looks on: a line that is written over and
+/// over once a second has gone by.
+struct Line {
+    progress: Arc<Progress>,
+    /// Something is on the line.
+    shown: Arc<AtomicBool>,
+}
+
+impl Line {
+    fn new() -> Option<Line> {
+        if !std::io::stderr().is_terminal() {
+            return None;
+        }
+        let shown = Arc::new(AtomicBool::new(false));
+        let (seen, last) = (Arc::clone(&shown), Mutex::new(Instant::now() + Duration::from_millis(900)));
+        let progress = Progress::telling(move |share| {
+            let mut last = last.lock().unwrap_or_else(|p| p.into_inner());
+            if last.elapsed() >= Duration::from_millis(100) {
+                *last = Instant::now();
+                seen.store(true, Ordering::Relaxed);
+                let mut err = std::io::stderr().lock();
+                let _ = write!(err, "\r{}\r", words::share_done(share)).and_then(|_| err.flush());
+            }
+        });
+        Some(Line { progress: Arc::new(progress), shown })
+    }
+
+    fn clear(&self) {
+        if self.shown.load(Ordering::Relaxed) {
+            let mut err = std::io::stderr().lock();
+            let _ = write!(err, "\r{:1$}\r", "", words::share_done(1.0).len()).and_then(|_| err.flush());
+        }
     }
 }
 
 /// Convert one picture and say how it went. Gives the exit code.
 pub fn run(c: &Convert, budget: Budget, trace: &mut Trace) -> i32 {
-    let done = convert(c, budget, None, None, trace);
+    let line = Line::new();
+    let done = convert(c, budget, None, None, line.as_ref().map(|l| Arc::clone(&l.progress)), trace);
+    if let Some(line) = line {
+        line.clear();
+    }
     if done.exit != EXIT_DONE {
         crate::tell(&done.said);
         return done.exit;
@@ -114,35 +161,34 @@ pub fn run(c: &Convert, budget: Budget, trace: &mut Trace) -> i32 {
     if let Some(w) = &done.warning {
         crate::tell(&words::note(w));
     }
-    if done.bits > 8 {
-        crate::tell(&words::note_bits(done.bits));
+    for lost in done.saved.iter().flat_map(|s| &s.lost) {
+        crate::tell(&words::note(&lost.words()));
     }
     done.exit
 }
 
-/// What isn't built of this conversion, in words, whatever the picture.
-pub fn not_built(c: &Convert) -> Option<String> {
-    match formats::save(c.format) {
-        Some(f) if export::WRITERS.contains(&f.key) => {}
-        f => return Some(words::not_yet_format(f.map_or(c.format, |f| f.name()))),
-    }
-    // The switches that E1 hands to the engine. (`--page 1`, `--depth 8` and
-    // the two removals need nothing yet: every save is of the first page, has
-    // 8 bits a channel and leaves the details out.)
-    if c.page.is_some_and(|page| page > 0) {
-        Some(words::not_yet("save a page after the first"))
-    } else if c.raw_preview {
-        Some(words::not_yet("save the camera's own JPEG of a RAW"))
-    } else {
-        None
-    }
+/// Why no picture can be converted like this, whatever it is: the exit code and
+/// the words.
+pub fn refused(c: &Convert) -> Option<(i32, String)> {
+    let Some(fmt) = formats::save(c.format).filter(|f| extra::ready(f.key)) else {
+        return Some((EXIT_NOT_YET, words::not_yet_format(formats::save(c.format).map_or(c.format, |f| f.name()))));
+    };
+    request(c, fmt, 1, None).no_such_thing().map(|said| (EXIT_USAGE, words::usage(&said)))
 }
 
 /// Convert one picture. `budget`: the memory and the threads to open it with, a
 /// share of the PC's for one of many at once (`batch`); the export runs on as
 /// many threads. What the export takes for free memory is `c.testing.ram`, else
-/// all that is free. `opened`: the picture, if it is open already.
-pub fn convert(c: &Convert, budget: Budget, opened: Option<Store>, many: Option<OneOfMany>, trace: &mut Trace) -> Done {
+/// all that is free. `opened`: the picture, if it is open already. `progress`:
+/// told how far it is.
+pub fn convert(
+    c: &Convert,
+    budget: Budget,
+    opened: Option<Store>,
+    many: Option<OneOfMany>,
+    progress: Option<Arc<Progress>>,
+    trace: &mut Trace,
+) -> Done {
     let input = PathBuf::from(&c.input);
     let output = PathBuf::from(&c.output);
     trace.set("in", json::str(&input.to_string_lossy()));
@@ -152,12 +198,13 @@ pub fn convert(c: &Convert, budget: Budget, opened: Option<Store>, many: Option<
         trace.set("overlap", json::str("off"));
     }
 
-    // 1. A format with no native writer: not yet, before anything is opened.
-    if let Some(said) = not_built(c) {
-        return Done::failed(EXIT_NOT_YET, said);
+    // 1. What can't be, before anything is opened.
+    if let Some((exit, said)) = refused(c) {
+        return Done::failed(exit, said);
     }
-    let fmt = formats::save(c.format).expect("not_built looked it up");
-    let req = request(c, fmt, budget.workers, many);
+    let fmt = formats::save(c.format).expect("`refused` looked it up");
+    let beside = many.as_ref().is_some_and(|m| m.beside);
+    let req = Request { progress, ..request(c, fmt, budget.workers, many) };
     trace.set("threads", req.threads.to_string());
     if cancel_asked() {
         return Done::failed(EXIT_CANCELLED, words::CANCELLED_SAVE.into());
@@ -165,8 +212,8 @@ pub fn convert(c: &Convert, budget: Budget, opened: Option<Store>, many: Option<
 
     // 2. Open.
     let t0 = Instant::now();
-    let store = match opened.map_or_else(|| Store::open(&input, budget), Ok) {
-        Ok(s) => s,
+    let store = match opened.map_or_else(|| Store::open_to_save(&input, budget, opening(c)), Ok) {
+        Ok(s) => Arc::new(s),
         Err(e) => {
             trace.set_ms("open_ms", ms(t0, Instant::now()));
             return Done::error(&e, Doing::Open, &name_of(&input));
@@ -177,17 +224,14 @@ pub fn convert(c: &Convert, budget: Budget, opened: Option<Store>, many: Option<
     let h = store.header().clone();
     trace.set("how", json::str(&h.how));
     let read_name = name_of(&h.path);
+    if beside && store.on_disk() {
+        // (It would go through the disk, for want of memory that others have.)
+        return Done::error(&Error::memory(""), Doing::Read, &read_name);
+    }
 
-    // 3. The load, on its own thread, into a frame of the upright size.
-    let frame = match Frame::new(h.width, h.height) {
-        Ok(f) => Arc::new(f),
-        Err(e) => return Done::error(&e, Doing::Read, &read_name),
-    };
-    let store = Arc::new(store);
+    // 3. Load and save.
     let t_load = Instant::now();
-    let loading = Arc::clone(&store).start(Arc::clone(&frame));
-    let result = export::export(&store, &frame, &req, &output, console::cancel_flag());
-    let _ = loading.join();
+    let result = export::save(&store, &req, &output, console::cancel_flag());
     let status = store.status();
     if let Some(s) = status.load_seconds() {
         trace.set_ms("load_ms", s * 1000.0);
@@ -229,6 +273,13 @@ pub fn convert(c: &Convert, budget: Budget, opened: Option<Store>, many: Option<
             trace.set("save_s", json::float(Some(saved.seconds)));
             trace.set("bytes", saved.bytes.to_string());
             trace.set("from_ram", saved.from_ram.to_string());
+            let road = match p.road {
+                Road::Memory => "memory",
+                Road::Scratch => "scratch",
+                Road::Parts => "parts",
+                Road::AsItIs => "as it is",
+            };
+            trace.set("road", json::str(road));
             trace.set("resampler", json::opt_str(saved.resampler));
             let said = words::saved(
                 &name_of(&saved.path),
@@ -238,16 +289,16 @@ pub fn convert(c: &Convert, budget: Budget, opened: Option<Store>, many: Option<
                 saved.seconds,
                 &saved.colour,
             );
-            Done { saved: Some(saved), warning: status.warning(), bits: h.bits, ..Done::failed(EXIT_DONE, said) }
+            // (A picture that is read as it is written has no load to warn.)
+            let warning = status.warning().or(h.note);
+            Done { saved: Some(saved), warning, ..Done::failed(EXIT_DONE, said) }
         }
         Err(Refusal::Load(e)) => Done::error(&e, Doing::Read, &read_name),
         Err(Refusal::Words(e)) => {
             let said = words::couldnt_save(&name_of(&output), &plain_words(&e, Doing::Save));
-            Done { memory: e.kind == ErrorKind::Memory, ..Done::failed(EXIT_FAILED, said) }
+            Done { memory: short(&e), ..Done::failed(EXIT_FAILED, said) }
         }
-        Err(Refusal::NotYet(n)) => {
-            Done { memory: matches!(n, NotYet::Memory), ..Done::failed(EXIT_NOT_YET, not_yet_words(&n)) }
-        }
+        Err(Refusal::NotYet(n)) => Done::failed(EXIT_NOT_YET, not_yet_words(&n)),
         Err(Refusal::Cancelled) => Done::failed(EXIT_CANCELLED, words::CANCELLED_SAVE.into()),
     }
 }

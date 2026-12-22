@@ -10,6 +10,8 @@
 
 #[path = "common/blocks.rs"]
 mod blocks;
+#[path = "common/tries.rs"]
+mod tries;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -943,32 +945,38 @@ fn damaged_files() {
 
 /// Files that ask for much more work than they are long: packed blocks that grow
 /// past all bounds, a thousand of them; what is looked through again and again.
-/// (Tried again while it takes longer: other programs may have the processor.)
+/// (Tried again while it takes longer: other programs may have the processor. And
+/// in the time of the PC the marks were made on: others are slower.)
 #[test]
 fn crafted_files() {
-    let least = |limit: f64, f: &mut dyn FnMut()| {
-        let mut time = f64::MAX;
+    fn timed(f: impl FnOnce()) -> f64 {
+        let start = Instant::now();
+        f();
+        start.elapsed().as_secs_f64() * 1e3
+    }
+    for (name, kind, file) in blocks::crafted() {
+        // (Reading the boxes is isobmff's, and a file that is shown pays for it
+        // anyway: measured before and after, as busy as the machine is then.)
+        let boxes = || if kind == Kind::Heif { timed(|| assert!(dfv_engine::isobmff::Heif::parse(&file).is_ok())) } else { 0.0 };
+        let (mut held, mut found) = (0, Meta::NONE);
+        let (mut own, mut of_boxes) = (f64::MAX, 0.0);
         for _ in 0..20 {
-            let start = Instant::now();
-            f();
-            time = time.min(start.elapsed().as_secs_f64() * 1e3);
-            if time < limit {
+            let (slower, before) = (tries::slower(), boxes());
+            let time = timed(|| {
+                let (meta, largest, most) = counted(|| Meta::read(kind, &file));
+                assert!(largest <= MAX_BLOCK, "{name}: a request for {largest} bytes");
+                (held, found) = (most, meta);
+            });
+            let boxes = before.min(boxes());
+            if (time - boxes) / slower < own {
+                (own, of_boxes) = ((time - boxes) / slower, boxes);
+            }
+            if own < 50.0 {
                 break;
             }
         }
-        time
-    };
-    for (name, kind, file) in blocks::crafted() {
-        // (Reading the boxes is isobmff's, and a file that is shown pays for it anyway.)
-        let boxes = if kind == Kind::Heif { least(0.0, &mut || assert!(dfv_engine::isobmff::Heif::parse(&file).is_ok())) } else { 0.0 };
-        let (mut held, mut found) = (0, Meta::NONE);
-        let time = least(boxes + 50.0, &mut || {
-            let (meta, largest, most) = counted(|| Meta::read(kind, &file));
-            assert!(largest <= MAX_BLOCK, "{name}: a request for {largest} bytes");
-            (held, found) = (most, meta);
-        });
-        println!("{name:44} {:>9} bytes {time:>6.1} ms, its boxes {boxes:>5.1}, {:>5} KB held", file.len(), held >> 10);
-        assert!(time < boxes + 50.0, "{name}: {time:.0} ms");
+        println!("{name:44} {:>9} bytes {own:>6.1} ms and its boxes {of_boxes:>5.1}, {:>5} KB held", file.len(), held >> 10);
+        assert!(own < 50.0, "{name}: {own:.0} ms");
         // What is sound in it is there: EXIF before the bombs, the main packet.
         assert_eq!((found.exif.is_some(), found.xmp.is_some()), (name.ends_with("behind EXIF"), kind == Kind::Jpeg), "{name}");
     }
@@ -988,18 +996,15 @@ fn crafted_packets() {
     let around = format!("<x>{}{}</x>", "<y/>".repeat(250_000), packet(250, "<r:D n000:a='1'/>"));
     for (name, text) in [("nodes", nodes), ("properties", flat), ("elements outside", around)] {
         for gone in [false, true] {
-            let mut time = f64::MAX;
-            for _ in 0..20 {
+            tries::one_of_five(name, || {
+                let slower = tries::slower();
                 let start = Instant::now();
                 let saved = xmp::for_saving(text.as_bytes(), 30, 20, gone).unwrap();
                 wrap::jpeg(&Meta { xmp: Some(saved), ..Meta::NONE });
-                time = time.min(start.elapsed().as_secs_f64() * 1e3);
-                if time < 50.0 {
-                    break;
-                }
-            }
-            println!("{name:18} {:>8} bytes, location {}: {time:.1} ms", text.len(), !gone);
-            assert!(time < 50.0, "{name}: {time:.0} ms");
+                let time = start.elapsed().as_secs_f64() * 1e3;
+                println!("{name:18} {:>8} bytes, location {}: {time:.1} ms (a machine {slower:.1} times slower)", text.len(), !gone);
+                if time < 50.0 * slower { Ok(()) } else { Err(format!("{time:.0} ms on a machine {slower:.1} times slower")) }
+            });
         }
     }
 }

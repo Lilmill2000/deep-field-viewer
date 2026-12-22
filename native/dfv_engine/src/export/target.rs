@@ -103,6 +103,11 @@ pub fn check_there(out: &Path, reading: Option<&Path>) -> Result<(), Error> {
     Ok(())
 }
 
+/// Whether both names are the same file's.
+pub(super) fn same_file(a: &Path, b: &Path) -> bool {
+    sys::samefile(&long_path(a), &long_path(b))
+}
+
 /// `check_target`'s second half: whether a file `out` can be made in its folder.
 pub fn check_folder(out: &Path, tried: bool) -> Result<(), Error> {
     let asked = long_path(out);

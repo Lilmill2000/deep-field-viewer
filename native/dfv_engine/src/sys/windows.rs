@@ -52,6 +52,48 @@ pub fn room_for(bytes: usize, spare: usize) -> bool {
     }
 }
 
+/// Room for `len` bytes among this process's addresses, without memory behind
+/// it (`commit`). To be given back with `unreserve`.
+pub fn reserve(len: usize) -> io::Result<*mut u8> {
+    use windows::Win32::System::Memory::{VirtualAlloc, MEM_RESERVE, PAGE_READWRITE};
+    // SAFETY: new addresses, wherever Windows likes.
+    let p = unsafe { VirtualAlloc(None, len, MEM_RESERVE, PAGE_READWRITE) };
+    if p.is_null() { Err(io::Error::last_os_error()) } else { Ok(p.cast()) }
+}
+
+/// Have memory behind the pages of `ptr..ptr + len`: zeros where there was
+/// none. False when there is none to be had.
+///
+/// # Safety
+/// The range lies inside one `reserve`.
+pub unsafe fn commit(ptr: *mut u8, len: usize) -> bool {
+    use windows::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, PAGE_READWRITE};
+    // SAFETY: the caller's promise.
+    len == 0 || !unsafe { VirtualAlloc(Some(ptr as *const _), len, MEM_COMMIT, PAGE_READWRITE) }.is_null()
+}
+
+/// Give the memory behind whole pages back; their addresses stay ours.
+///
+/// # Safety
+/// As `commit`; nothing uses what is there any more.
+pub unsafe fn decommit(ptr: *mut u8, len: usize) {
+    use windows::Win32::System::Memory::{VirtualFree, MEM_DECOMMIT};
+    if len > 0 {
+        // SAFETY: the caller's promise.
+        let _ = unsafe { VirtualFree(ptr.cast(), len, MEM_DECOMMIT) };
+    }
+}
+
+/// Give back what `reserve` gave, with the memory behind it.
+///
+/// # Safety
+/// `ptr` and `len` are `reserve`'s, and nothing uses them any more.
+pub unsafe fn unreserve(ptr: *mut u8, _len: usize) {
+    use windows::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
+    // SAFETY: the caller's promise.
+    let _ = unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE) };
+}
+
 /// The memory this process can still commit, in bytes, never more than a job
 /// that holds it allows; None when Windows doesn't say. (Its answer to a
 /// request can be a "yes" beyond this, where the paging file grows.)

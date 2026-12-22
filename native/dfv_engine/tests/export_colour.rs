@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use common::{sha256, Json, Parser};
+use common::{fixture, sha256, Json, Parser};
 use dfv_engine::colour::profile_is_srgb;
 use dfv_engine::export::colour_plan::{colour_plan, srgb_profile_bytes, Colour, Embed};
 use dfv_engine::export::formats;
@@ -59,12 +59,17 @@ fn colour_plan_like_python() {
     let mut profiles: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for name in list(j.at("profiles")) {
         let name = name.str().unwrap();
-        profiles.insert(name.into(), read(&format!("profiles/{name}.icc")));
+        if !fixture::windows_own(&dir().join(format!("profiles/{name}.icc"))) {
+            profiles.insert(name.into(), read(&format!("profiles/{name}.icc")));
+        }
     }
     profiles.insert(String::new(), Vec::new());
     let (mut equal, mut unsure) = (0, BTreeMap::<String, usize>::new());
     for case in list(j.at("cases")) {
         let key = case.at("profile").str().map(str::to_string);
+        if key.as_ref().is_some_and(|k| !profiles.contains_key(k)) {
+            continue;
+        }
         let icc = key.as_ref().map(|k| profiles[k].as_slice());
         let colour = match case.at("colour").str().unwrap() {
             "srgb" => Colour::Srgb,
@@ -72,6 +77,19 @@ fn colour_plan_like_python() {
         };
         let fkey = case.at("key").str().unwrap();
         let fmt = formats::save(fkey).unwrap();
+        // (Python's PDF had no profile and only a JPEG's colours, and its JPEG 2000
+        // no profile: here they are as TIFF is.)
+        if matches!(fkey, "pdf" | "jp2") {
+            let (grey, tiff) = (boolean(case.at("grey")), formats::save("tiff").unwrap());
+            for lossless in [false, true] {
+                let plans = [fmt, tiff].map(|f| colour_plan(icc, colour, f, grey, lossless).map(|p| (p.convert, format!("{:?}", p.embed), p.note)));
+                match plans {
+                    [Ok(ours), Ok(tiff)] => assert_eq!(ours, tiff, "{fkey}, {key:?}, {colour:?}, grey {grey}"),
+                    [ours, tiff] => assert!(ours.is_err() && tiff.is_err()),
+                }
+            }
+            continue;
+        }
         let (grey, lossless) = (boolean(case.at("grey")), boolean(case.at("lossless")));
         let what = format!("colour_plan({key:?}, {colour:?}, {fkey}, grey {grey}, lossless {lossless})");
         match colour_plan(icc, colour, fmt, grey, lossless) {

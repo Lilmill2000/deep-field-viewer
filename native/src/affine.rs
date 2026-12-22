@@ -246,28 +246,40 @@ pub unsafe extern "C" fn dfv_affine_rgb8(
     user: *mut c_void,
 ) -> i32 {
     guard(|| {
-        let (sw, sh) = check_image("affine: source", src, src_stride, src_w as i64, src_h as i64)?;
-        let (dw, dh) = check_image("affine: output", dst, dst_stride, dst_w as i64, dst_h as i64)?;
-        if m.is_null() || flags & !FLAG_BLACK_OUTSIDE != 0 {
-            return Err(Fail::args("affine: no matrix, or an unknown flag"));
-        }
-        let m: [f64; 6] = std::slice::from_raw_parts(m, 6).try_into().unwrap();
-        // Fixed-point positions hold +-2^31 pixels; refuse maps that leave that
-        // range (written so that a NaN or an infinity fails the test).
-        let reach = |a: f64, b: f64, c: f64| a.abs() * dw as f64 + b.abs() * dh as f64 + c.abs();
-        if !(reach(m[0], m[1], m[2]) <= 1.0e9 && reach(m[3], m[4], m[5]) <= 1.0e9) {
-            return Err(Fail::args("affine: the matrix is not finite, or reaches too far"));
-        }
-        let job = Job {
-            src: Strided::new(src as *mut u8, src_stride, sw as u32, sh as u32),
-            dst: Strided::new(dst, dst_stride, dw as u32, dh as u32),
-            m,
-            black_outside: flags & FLAG_BLACK_OUTSIDE != 0,
-        };
-        let hooks = Hooks { cancel: cancel as *const AtomicI32, progress, user };
-        affine(cpu::level(), &job, threads, &hooks)?;
-        Ok(OK)
+        let m = if m.is_null() { None } else { Some(&*(m as *const [f64; 6])) };
+        let hooks = Hooks { cancel: cancel as *const AtomicI32, progress, user, told: None };
+        checked((src, src_stride, src_w, src_h), (dst, dst_stride, dst_w, dst_h), m, flags, threads, &hooks)
     })
+}
+
+/// The resample that is asked for, once it is known to be one that can be done.
+pub(crate) fn checked(
+    (src, src_stride, src_w, src_h): (*const u8, isize, i32, i32),
+    (dst, dst_stride, dst_w, dst_h): (*mut u8, isize, i32, i32),
+    m: Option<&[f64; 6]>,
+    flags: u32,
+    threads: i32,
+    hooks: &Hooks,
+) -> Result<i32, Fail> {
+    let (sw, sh) = check_image("affine: source", src, src_stride, src_w as i64, src_h as i64)?;
+    let (dw, dh) = check_image("affine: output", dst, dst_stride, dst_w as i64, dst_h as i64)?;
+    let Some(&m) = m.filter(|_| flags & !FLAG_BLACK_OUTSIDE == 0) else {
+        return Err(Fail::args("affine: no matrix, or an unknown flag"));
+    };
+    // Fixed-point positions hold +-2^31 pixels; refuse maps that leave that
+    // range (written so that a NaN or an infinity fails the test).
+    let reach = |a: f64, b: f64, c: f64| a.abs() * dw as f64 + b.abs() * dh as f64 + c.abs();
+    if !(reach(m[0], m[1], m[2]) <= 1.0e9 && reach(m[3], m[4], m[5]) <= 1.0e9) {
+        return Err(Fail::args("affine: the matrix is not finite, or reaches too far"));
+    }
+    let job = Job {
+        src: Strided::new(src as *mut u8, src_stride, sw as u32, sh as u32),
+        dst: Strided::new(dst, dst_stride, dw as u32, dh as u32),
+        m,
+        black_outside: flags & FLAG_BLACK_OUTSIDE != 0,
+    };
+    affine(cpu::level(), &job, threads, hooks)?;
+    Ok(OK)
 }
 
 #[cfg(test)]

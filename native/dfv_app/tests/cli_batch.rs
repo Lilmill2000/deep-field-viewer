@@ -109,6 +109,45 @@ fn forty_with_three_bad_ones() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A small part of a big picture is read from its file as the new one is written,
+/// unless that is the file it takes the place of: alone, one of many, and also
+/// when the picture is too big for the memory.
+#[test]
+fn a_part_of_a_big_picture_over_its_own_file() {
+    let dir = scratch("over");
+    picture(&dir.join("p.ppm"), 5200, 4400, 1);
+    std::fs::create_dir(dir.join("in")).unwrap();
+    for to in ["in/a.tif", "in/b.bmp", "in/c.png"] {
+        assert_eq!(run(&dir, &["p.ppm", to]).0, 0, "{to}");
+    }
+    let part = ["--crop", "2000,900,1000,800"];
+    for (file, format) in [("in/a.tif", "tiff"), ("in/b.bmp", "bmp")] {
+        let kept = std::fs::read(dir.join(file)).unwrap();
+        for more in [&[][..], &["--test-ram", "90000000"]] {
+            let made = |to: &str| {
+                let args = [&[file, to, "--format", format], &part[..], more].concat();
+                let (code, out, err) = run(&dir, &args);
+                assert_eq!((code, err.as_str()), (0, ""), "{args:?}");
+                assert!(out.contains("1,000 \u{d7} 800 px"), "{out}");
+                std::fs::read(dir.join(to)).unwrap()
+            };
+            let beside = made("beside");
+            assert!(made(file) == beside, "{file} {more:?}: another file");
+            std::fs::write(dir.join(file), &kept).unwrap();
+        }
+    }
+    let many = |out: &str| {
+        let args = [&["in", "--to", "tiff", "--out", out, "--if-exists", "replace"][..], &part].concat();
+        let (code, said, err) = run(&dir, &args);
+        assert_eq!((code, err.as_str()), (0, ""), "{args:?}: {said}");
+        ["a.tif", "b.tif", "c.tif"].map(|name| std::fs::read(dir.join(out).join(name)).unwrap())
+    };
+    let beside = many("out");
+    assert!(many("in") == beside);
+    assert_eq!(below(&dir.join("in")), ["a.tif", "b.bmp", "b.tif", "c.png", "c.tif"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn a_line_of_json_for_each() {
     let dir = scratch("json");
@@ -155,7 +194,7 @@ fn names_folders_and_what_is_there_already() {
     // Into the pictures' own folder: never over one of them, but itself with `replace`.
     let pngs = dir.join("o");
     let before = std::fs::read(pngs.join("a.png")).unwrap();
-    let mut args = vec!["o", "--to", "png", "--out", "o", "--quality", "90"];
+    let mut args = vec!["o", "--to", "png", "--out", "o"];
     assert_eq!(run(&dir, &args).0, 0);
     assert_eq!(below(&pngs).iter().filter(|n| !n.contains('/')).count(), 12);
     assert_eq!(std::fs::read(pngs.join("a.png")).unwrap(), before);
@@ -181,7 +220,9 @@ fn what_cant_be_begun() {
     let (code, err) = refused(&["--to", "png", "--out", "b.png"]);
     assert_eq!((code, err.contains("--out must be a folder to save the pictures in, and 'b.png' is a file's name")), (2, true), "{err}");
     assert_eq!(refused(&["--to", "png", "--out", "a.ppm"]).0, 2, "a file that is there");
-    assert_eq!(refused(&["--to", "png", "--out", "o", "--page", "2"]).0, 3);
+    let (code, err) = refused(&["--to", "png", "--out", "o", "--quality", "90"]);
+    assert_eq!((code, err.contains("PNG (lossless) has no quality to choose") || err.contains("PNG has no quality to choose")), (2, true), "{err}");
+    assert_eq!(refused(&["--to", "jxr", "--out", "o"]).0, 3, "no writer yet");
     assert_eq!(below(&dir), ["a.ppm"]);
     // A folder may be called so if it is there.
     std::fs::create_dir(dir.join("old.png")).unwrap();
@@ -428,7 +469,7 @@ fn names_as_files_not_as_text() {
     // The last sigma of a word: one name to Windows, two to `to_lowercase`.
     let green = png("in/\u{3bf}\u{3b4}\u{3bf}\u{3c3} 1.png", 1);
     let red = png("in/\u{39f}\u{394}\u{39f}\u{3a3} 1.jpg", 2);
-    assert_eq!(run(&dir, &["in", "--to", "png", "--out", "in", "--if-exists", "replace", "--quality", "90"]).0, 0);
+    assert_eq!(run(&dir, &["in", "--to", "png", "--out", "in", "--if-exists", "replace"]).0, 0);
     let all: Vec<Vec<u8>> = below(&dir.join("in")).iter().map(|f| std::fs::read(dir.join("in").join(f)).unwrap()).collect();
     assert_eq!(all.len(), 3);
     assert!(all.contains(&green) && all.contains(&red));

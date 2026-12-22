@@ -85,8 +85,7 @@ fn what_is_to_be_removed_is_not_in_the_file() {
 fn what_is_not_built_yet_says_so_and_writes_nothing() {
     let dir = scratch("later");
     for (args, what) in [
-        (&["convert", "a.ppm", "b.png", "--page", "2"][..], "save a page after the first"),
-        (&["convert", "a.ppm", "b.png", "--raw", "preview"], "save the camera's own JPEG of a RAW"),
+        (&["convert", "a.ppm", "b.jxr"][..], "save JPEG XR"),
         (&["formats"], "list the formats"),
         (&["formats", "--json"], "list the formats"),
     ] {
@@ -96,6 +95,47 @@ fn what_is_not_built_yet_says_so_and_writes_nothing() {
     let (code, _, err) = run(Path::new(APP), &dir, &["convert", "a.ppm", "b.webp", "--test-webp-refuse"]);
     assert!(code == 3 || code == 1, "{code} {err}"); // (1, the encoder's giving up, from P5-10 on)
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// An icon holds the picture at 256 pixels a side at most, on squares.
+#[test]
+fn an_icon_has_the_size_that_is_told() {
+    let dir = scratch("icon");
+    for (size, side) in [("900x600", 256), ("30x20", 30)] {
+        let (code, out, err) = run(Path::new(APP), &dir, &["convert", "a.ppm", "a.ico", "--size", size]);
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert!(out.contains(&format!("  {side} \u{d7} {side} px  ")), "{out}");
+        // (The first of its directory; 256 is written as 0.)
+        assert_eq!(std::fs::read(dir.join("a.ico")).unwrap()[6..8], [side as u8; 2]);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Every switch does what it says, or is refused for a format that has no such thing.
+#[test]
+fn a_switch_is_used_or_refused_in_words() {
+    let dir = scratch("switches");
+    for (to, switches, words) in [
+        ("b.png", &["--quality", "90"][..], "PNG has no quality to choose"),
+        ("b.jpg", &["--lossless"], "JPEG can't be saved without loss"),
+        ("b.gif", &["--lossless"], "GIF can't be saved without loss: it has only 256 colours"),
+        ("b.png", &["--subsampling", "420"], "--subsampling is for JPEG only"),
+        ("b.qoi", &["--ppi", "300"], "QOI can't hold a resolution (PPI)"),
+        ("b.png", &["--angle", "90"], "--angle needs --crop or --box"),
+    ] {
+        let args = [&["convert", "a.ppm", to], switches].concat();
+        assert_eq!(run(Path::new(APP), &dir, &args), (2, String::new(), format!("dfv_app: {words}. See dfv_app --help.\n")), "{args:?}");
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    // (A page that isn't there, and the first, which is.)
+    let (code, _, err) = run(Path::new(APP), &dir, &["convert", "a.ppm", "b.png", "--page", "2"]);
+    assert!(code == 1 && err.contains("This file has no page 2"), "{code} {err}");
+    for switches in [&["--raw", "preview"][..], &["--ppi", "300"], &["--lossless"]] {
+        let args = [&["convert", "a.ppm", "b.png"], switches].concat();
+        let (code, _, err) = run(Path::new(APP), &dir, &args);
+        assert_eq!((code, err.as_str()), (0, ""), "{args:?}");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -110,5 +150,8 @@ fn the_program_calls_itself_by_its_files_name() {
     let (code, _, err) = run(&renamed, &dir, &["info", "--bogus"]);
     let want = "\"Deep Field Viewer\": unknown option '--bogus'. See \"Deep Field Viewer\" --help.\n";
     assert_eq!((code, err.as_str()), (2, want));
-    std::fs::remove_dir_all(&dir).unwrap();
+    // (Windows on Arm translates a program, and keeps it open for a while after
+    // it has ended.)
+    let gone = |_| std::fs::remove_dir_all(&dir).map_err(|_| std::thread::sleep(std::time::Duration::from_millis(100))).is_ok();
+    let _ = (0..50).any(gone);
 }

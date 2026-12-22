@@ -33,11 +33,11 @@ def main():
                 missing.append(f"{name} of {machine}")
 
     print("## Tests\n")
-    states = ("passed", "failed", "skipped", "ignored")
-    table(("machine", *states), ((m, *(sum(s == state for s, _ in t.values()) for state in states)) for m, t in tests.items()))
-    failed = [(m, name) for m, t in tests.items() for name, (state, _) in t.items() if state == "failed"]
+    states = ("passed", "failed", "known", "skipped", "ignored")
+    table(("machine", *("failed for a known reason" if s == "known" else s for s in states)), ((m, *(sum(s == state for s, _ in t.values()) for state in states)) for m, t in tests.items()))
+    failed = [(m, name, why) for m, t in tests.items() for name, (state, why) in t.items() if state in ("failed", "known")]
     if failed:
-        table(("failed on", "test"), failed)
+        table(("failed on", "test", "known"), failed)
     whys = collections.defaultdict(collections.Counter)
     for m, t in tests.items():
         for state, why in t.values():

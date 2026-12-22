@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use dfv_engine::export::geometry::View;
-use dfv_engine::export::{self, formats, jpeg, jxl, png, tiff, Colour, Refusal, Request};
+use dfv_engine::export::{self, formats, jpeg, jxl, png, tiff, Refusal, Request};
 use dfv_engine::{Budget, Frame, Store};
 
 /// 31 JPEG strips of 112 rows at this width: every strip is counted (32 or
@@ -216,25 +216,7 @@ fn done_with_source() {
 }
 
 fn request(key: &str, overlap: bool) -> Request {
-    Request {
-        fmt: formats::save(key).unwrap(),
-        quality: None,
-        lossless: false,
-        subsampling: (1, 1),
-        box_: None,
-        out_size: None,
-        angle: 0.0,
-        ppi: None,
-        colour: Colour::Auto,
-        linear: false,
-        threads: THREADS,
-        ram: None,
-        bigtiff_from: formats::TIFF_CLASSIC_MAX,
-        overlap,
-        dump_pixels: None,
-        part: None,
-        folder_tried: false,
-    }
+    Request { threads: THREADS, overlap, ..Request::new(formats::save(key).unwrap()) }
 }
 
 /// `dfv_app convert`'s way: open, load on a thread, export.

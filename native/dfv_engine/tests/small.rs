@@ -201,6 +201,7 @@ fn every_gif_and_webp_fixture() {
         "webp_vp8_simple_deltas.webp", "webp_vp8_seg_relative.webp", "webp_vp8_parts2.webp", "webp_vp8_parts4.webp",
         "webp_vp8_parts8.webp", "webp_lossy_16x300.webp", "webp_lossy_300x16.webp", "webp_lossy_alpha_16x300.webp",
         "webp_lossy_1x1.webp", "webp_x_vp8l_bit_noflag.webp", "webp_x_vp8l_flag_nobit.webp",
+        "webp_lossy_alpha_plain0.webp", "webp_lossy_alpha_plain1.webp", "webp_lossy_alpha_plain2.webp", "webp_lossy_alpha_plain3.webp",
         // every reader fails in Python: the engine gives its words
         "webp_cut.webp", "webp_junk_first.webp", "webp_alph_first.webp",
     ];

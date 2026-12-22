@@ -276,7 +276,7 @@ mod tests {
         let e = Error::new(ErrorKind::Unreadable, "nothing applied").fallback();
         let f = failure(&e, Doing::Open, "b.webp");
         assert_eq!(f.exit, EXIT_NOT_YET);
-        assert_eq!(f.said, "Not yet: this tool can't read b.webp yet. Deep Field Viewer's window can.\n(nothing applied)");
+        assert_eq!(f.said, "Not yet: this tool can't read b.webp yet.\n(nothing applied)");
         assert!(f.text.starts_with("Can't open b.webp:\n"));
     }
 }

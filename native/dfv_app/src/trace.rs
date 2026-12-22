@@ -10,7 +10,7 @@ use std::time::Instant;
 use crate::json;
 
 /// The fields of §7.3, in order.
-pub const FIELDS: [&str; 28] = [
+pub const FIELDS: [&str; 29] = [
     "cmd",
     "exit",
     "in",
@@ -35,6 +35,7 @@ pub const FIELDS: [&str; 28] = [
     "peak_private_mb",
     "bytes",
     "from_ram",
+    "road",
     "resampler",
     "how",
     "overlap",

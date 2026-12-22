@@ -16,8 +16,8 @@ fn noise(w: usize, h: usize, seed: u32) -> Vec<u8> {
         .collect()
 }
 
-fn quiet() -> Hooks {
-    Hooks { cancel: std::ptr::null(), progress: None, user: std::ptr::null_mut() }
+fn quiet() -> Hooks<'static> {
+    Hooks { cancel: std::ptr::null(), progress: None, user: std::ptr::null_mut(), told: None }
 }
 
 fn run(level: Level, src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize, m: [f64; 6], black_outside: bool) -> Vec<u8> {

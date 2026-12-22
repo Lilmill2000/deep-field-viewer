@@ -165,7 +165,7 @@ fn decode_errors_have_the_apps_words() {
         field(&line, "text"),
         "\"Can't open junk.jpg:\\nThis file isn't a picture this viewer can read: its contents don't match any picture format it knows, whatever the file's name says.\""
     );
-    assert!(err.starts_with("Not yet: this tool can't read junk.jpg yet. Deep Field Viewer's window can.\n("), "{err}");
+    assert!(err.starts_with("Not yet: this tool can't read junk.jpg yet.\n("), "{err}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

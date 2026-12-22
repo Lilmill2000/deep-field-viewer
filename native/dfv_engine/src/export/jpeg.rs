@@ -32,8 +32,9 @@ use dfv_core::api::{self, CoreError};
 use crate::error::{Error, ErrorKind};
 use crate::export::follow::Source;
 use crate::export::geometry::View;
+use crate::export::progress::Told;
 use crate::export::target;
-use crate::export::{CoreWhat, NotYet, Refusal};
+use crate::export::Refusal;
 use crate::text::round_half_even;
 
 /// `jpeg_parallel.MAX_SIDE`: libjpeg (and every reader) stops at 65,500.
@@ -296,9 +297,7 @@ pub(super) fn io_error(e: &std::io::Error) -> Error {
     }
 }
 
-/// What Python makes of a stop: a dfv_core refusal is the ValueError or
-/// MemoryError after which `save_array` writes libjpeg-turbo's strips, which
-/// native doesn't have (A.3 row 4).
+/// What a stop comes to.
 pub(super) fn refusal(stop: Stop, cancel: &AtomicI32) -> Refusal {
     if let Some(e) = not_followed(&stop) {
         return Refusal::Words(e);
@@ -306,9 +305,10 @@ pub(super) fn refusal(stop: Stop, cancel: &AtomicI32) -> Refusal {
     match stop {
         Stop::Cancelled => Refusal::Cancelled,
         Stop::Core(e) if e.code == dfv_core::CANCELLED || is_cancelled(cancel) => Refusal::Cancelled,
+        Stop::Core(e) if e.code == dfv_core::ERR_MEMORY => Refusal::Words(Error::memory(crate::messages::NO_MEMORY_SAVE)),
         Stop::Core(e) => {
             let words = if e.code == dfv_core::NO_ROOM { NO_ROOM.to_string() } else { e.message };
-            Refusal::NotYet(NotYet::Core { what: CoreWhat::JpegEncoder, words })
+            Refusal::Words(Error::internal(words))
         }
         Stop::Io(e) => Refusal::Words(io_error(&e)),
         Stop::Words(e) => Refusal::Words(e),
@@ -488,7 +488,7 @@ pub fn write_timed(
     cancel: &AtomicI32,
     times: &mut Times,
 ) -> Result<u64, Refusal> {
-    write_from(part, pixels, quality, sampling, icc, ppi, threads, cancel, times).map_err(|stop| refusal(stop, cancel))
+    write_from(part, pixels, quality, sampling, icc, ppi, threads, cancel, times, &|_| ()).map_err(|stop| refusal(stop, cancel))
 }
 
 /// `write` from any source of rows (a picture still loading, §6). On any
@@ -504,6 +504,7 @@ pub(super) fn write_from(
     threads: usize,
     cancel: &AtomicI32,
     times: &mut Times,
+    told: Told,
 ) -> Result<u64, Stop> {
     let (width, height) = (pixels.width(), pixels.height());
     if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) {
@@ -529,7 +530,7 @@ pub(super) fn write_from(
     }
     let file = File::create(part).map_err(Stop::Io)?;
     let mut sink = BufWriter::with_capacity(1 << 20, file);
-    let result = encode(&mut sink, pixels, quality, hs, vs, icc, ppi, threads, cancel, times);
+    let result = encode(&mut sink, pixels, quality, hs, vs, icc, ppi, threads, cancel, times, told);
     // The handle is closed before the file is removed or replaced.
     let closed = sink.into_inner().map(drop).map_err(|e| e.into_error());
     match (result, closed) {
@@ -548,8 +549,8 @@ pub(super) fn write_from(
 /// `_encode_native(fh, pool, job, "sample")`. A strip's tasks start once
 /// its rows are ready (at once for a picture held whole).
 #[allow(clippy::too_many_arguments)]
-fn encode(
-    out: &mut impl Write,
+pub(super) fn encode(
+    out: &mut (impl Write + ?Sized),
     pixels: &dyn Source,
     quality: i64,
     hs: u32,
@@ -559,6 +560,7 @@ fn encode(
     threads: usize,
     cancel: &AtomicI32,
     times: &mut Times,
+    told: Told,
 ) -> Result<u64, Stop> {
     let (width, height) = (pixels.width(), pixels.height());
     let stride = pixels.stride();
@@ -582,6 +584,9 @@ fn encode(
     // The symbols of every strip, or of every 8th.
     let every = layout.every as usize;
     let sampled: Vec<usize> = (0..layout.strips as usize).step_by(every).collect();
+    pixels.pass(&mut sampled.iter().map(|&n| span(n)));
+    // (Counting a strip takes about three quarters of what writing it does.)
+    let work = |counted: usize, written: usize| (3 * counted + 4 * written) as f64 / (3 * sampled.len() + 4 * layout.strips as usize) as f64;
     let mut total = Box::new([0u64; 1024]);
     let counting = Instant::now();
     let first_count = OnceLock::new();
@@ -594,12 +599,16 @@ fn encode(
         &wait,
         |i| {
             first_count.get_or_init(Instant::now);
+            let (y0, y1) = span(sampled[i]);
+            pixels.need(y0, y1)?;
             let (px, rows) = strip(sampled[i]);
             let mut freq = Box::new([0u64; 1024]);
             api::jpeg_count(px, stride, width, rows, 3, hs, vs, &quant, 1, &mut freq, cancel)?;
+            pixels.read(y0, y1);
             Ok(freq)
         },
-        |_, freq| {
+        |i, freq| {
+            told(work(i + 1, 0));
             for (t, f) in total.iter_mut().zip(freq.iter()) {
                 *t += f;
             }
@@ -632,6 +641,7 @@ fn encode(
     // to `spare` once written (Python keeps one per thread).
     let spare: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
     let strips = layout.strips as usize;
+    pixels.pass(&mut (0..strips).map(span));
     in_order_when(
         strips,
         2 * threads,
@@ -640,10 +650,13 @@ fn encode(
         &ready,
         &wait,
         |n| {
+            let (y0, y1) = span(n);
+            pixels.need(y0, y1)?;
             let (px, rows) = strip(n);
             let mut buf = spare.lock().unwrap_or_else(|p| p.into_inner()).pop().unwrap_or_default();
             let first_marker = ((n as u64 * layout.strip_mcus as u64) % 8) as u32;
             api::jpeg_strip(px, stride, width, rows, 3, hs, vs, &quant, &tables, 1, first_marker, &mut buf, cancel)?;
+            pixels.read(y0, y1);
             Ok(buf)
         },
         |n, buf| {
@@ -652,6 +665,7 @@ fn encode(
             let end = if n == strips - 1 { [0xFF, 0xD9] } else { [0xFF, 0xD0 + (last_row % 8) as u8] };
             out.write_all(&end).map_err(Stop::Io)?;
             bytes += buf.len() as u64 + 2;
+            told(work(sampled.len(), n + 1));
             spare.lock().unwrap_or_else(|p| p.into_inner()).push(buf);
             Ok(())
         },

@@ -13,15 +13,16 @@
 use std::cell::Cell;
 use std::fmt::{self, Write as _};
 use std::io::{self, Write};
+use std::path::Path;
 
 use dfv_core::api::{self, CoreError};
 
-use super::pnm::{in_order, start, Picture};
-use super::{io_refusal, Out, Page};
-use crate::error::Error;
+use super::pnm::{start, Picture};
+use super::{io_refusal, write_part, Out, Page};
+use crate::error::{Error, ErrorKind};
 use crate::export::formats::{check_size, save, PNG_EFFORT};
 use crate::export::geometry::View;
-use crate::export::jpeg::{self, Stop};
+use crate::export::jpeg;
 use crate::export::Refusal;
 use crate::jpeg::segments::{read_header, segments};
 use crate::jpeg::whole::walk_scans;
@@ -42,6 +43,24 @@ pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
     let mut document = Document::begin(out)?;
     document.page(page)?;
     document.finish()
+}
+
+/// A document of one page that is the JPEG file `jpeg` as it is, written to the
+/// `.part` file: whether it is, or its pixels have to be a page
+/// (`Document::jpeg`), as those of one in ink do that is wanted in sRGB.
+/// `turn`: what the picture is taken to be stored as, whatever its EXIF says.
+pub(in crate::export) fn of_jpeg(part: &Path, jpeg: &[u8], turn: u8, ppi: f64, srgb: bool) -> Result<bool, Refusal> {
+    let ink = || read_header(jpeg).is_ok_and(|head| head.frame.is_none_or(|f| f.bands == 4));
+    if srgb && ink() {
+        return Ok(false);
+    }
+    let mut taken = true;
+    let written = write_part(part, |out| {
+        let mut document = Document::begin(out)?;
+        document.jpeg_stored_as(jpeg, Some(turn), ppi).inspect_err(|e| taken = !matches!(e, Refusal::Words(e) if e.kind == ErrorKind::Value))?;
+        document.finish()
+    });
+    if taken { written.map(|()| true) } else { Ok(false) }
 }
 
 /// A document written page by page, so that only one picture is held at a time.
@@ -79,7 +98,7 @@ impl<'a> Document<'a> {
                 "/FlateDecode /DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns {width} >>"
             )
         } else {
-            check_size(save("pdf").expect("a save format"), width as u64, height as u64, None).map_err(Refusal::Words)?;
+            check_size(save("pdf").expect("a save format"), width as u64, height as u64, Some(false)).map_err(Refusal::Words)?;
             "/DCTDecode".into()
         };
         let colour = self.colour(page.icc, 3)?;
@@ -97,6 +116,10 @@ impl<'a> Document<'a> {
     /// in words, when it is of a kind PDF doesn't take (its pixels can be a
     /// page all the same).
     pub fn jpeg(&mut self, jpeg: &[u8], ppi: f64) -> Result<(), Refusal> {
+        self.jpeg_stored_as(jpeg, None, ppi)
+    }
+
+    fn jpeg_stored_as(&mut self, jpeg: &[u8], turn: Option<u8>, ppi: f64) -> Result<(), Refusal> {
         let words = |why: String| Refusal::Words(Error::value(format!("This JPEG can't be put in a PDF as it is: {why}.")));
         let head = read_header(jpeg).map_err(|e| words(e.words().into()))?;
         let frame = head.frame.ok_or_else(|| words("it holds no picture".into()))?;
@@ -108,7 +131,7 @@ impl<'a> Document<'a> {
         // Adobe's programs store ink upside down, and mark the file as theirs.
         let inks = if bands == 4 && head.facts.adobe_transform.is_some() { " /Decode [1 0 1 0 1 0 1 0]" } else { "" };
         let filter = format!("/DCTDecode{inks}");
-        self.picture((width, height), head.facts.turn, ppi, &colour, &filter, &mut |out| {
+        self.picture((width, height), turn.unwrap_or(head.facts.turn), ppi, &colour, &filter, &mut |out| {
             picture_alone(jpeg, head.scan).into_iter().try_for_each(|piece| start(out, piece))
         })
     }
@@ -278,77 +301,14 @@ fn picture_alone(jpeg: &[u8], scan: usize) -> Vec<&[u8]> {
 }
 
 /// The pixels as a JPEG, the file that `jpeg::write` makes (at 4:4:4, without
-/// the profile, which the PDF holds). `jpeg`'s own loop writes to a path only.
+/// the profile, which the PDF holds).
 fn encode(page: &Page, v: &View, out: &mut dyn Out) -> Result<(), Refusal> {
-    let threads = page.threads.max(1);
-    let quality = page.quality.clamp(1, 100);
-    let layout = jpeg::strip_layout(v.w, v.h, 1, 1);
-    let quant = jpeg::quant_tables(quality);
-    let strip = |n: usize| -> (&[u8], u32) {
-        let y0 = n as u32 * layout.rows;
-        let rows = layout.rows.min(v.h - y0);
-        (&v.data[y0 as usize * v.stride..], rows)
-    };
-    let strips = layout.strips as usize;
-    let every = layout.every as usize;
-    let counted = strips.div_ceil(every);
-    // Counting takes about as long as writing: both are told as rows done.
-    let steps = Cell::new(0);
-    let step = || {
-        steps.set(steps.get() + 1);
-        (page.rows_done)((v.h as u64 * steps.get() / (counted + strips) as u64) as u32);
-    };
-    let mut total = [0u64; 1024];
-    in_order(
-        page,
-        counted,
-        4 * threads,
-        &|i, buf| {
-            let (pixels, rows) = strip(i * every);
-            let mut freq = [0u64; 1024];
-            api::jpeg_count(pixels, v.stride, v.w, rows, 3, 1, 1, &quant, 1, &mut freq, page.cancel)?;
-            buf.clear();
-            buf.extend(freq.iter().flat_map(|f| f.to_le_bytes()));
-            Ok(0)
-        },
-        &mut |buf, _| {
-            total.iter_mut().zip(buf.as_chunks().0).for_each(|(t, f)| *t += u64::from_le_bytes(*f));
-            step();
-            Ok(())
-        },
-    )?;
-    let mut tables = [0u8; 4 * 272];
-    let mut dht = Vec::new();
-    for t in 0..4 {
-        // (A sample may have missed a symbol: every one gets a code then.)
-        let ensure = if every == 1 { 0 } else { 1 + (t % 2) as i32 };
-        let freq = total[t * 256..][..256].try_into().expect("256 counts");
-        let (table, used) = api::jpeg_optimal_table(freq, ensure, page.cancel).map_err(core_refusal)?;
-        tables[t * 272..][..272].copy_from_slice(&table);
-        dht.push([&[((t % 2) << 4 | t / 2) as u8], &table[..16 + used]].concat());
-    }
-    let head = jpeg::header(v.w, v.h, &layout, quality, None, page.ppi, &dht).map_err(Refusal::Words)?;
-    start(out, &head)?;
-    in_order(
-        page,
-        strips,
-        2 * threads,
-        &|n, buf| {
-            let (pixels, rows) = strip(n);
-            let first = n as u64 * layout.strip_mcus as u64;
-            let marker = (first % 8) as u32;
-            api::jpeg_strip(pixels, v.stride, v.w, rows, 3, 1, 1, &quant, &tables, 1, marker, buf, page.cancel)?;
-            // The marker between two strips, or the one that ends the file.
-            let last = first + layout.strip_mcus as u64 - 1;
-            buf.extend([0xFF, if n + 1 == strips { 0xD9 } else { 0xD0 + (last % 8) as u8 }]);
-            Ok(0)
-        },
-        &mut |buf, _| {
-            out.write_all(buf).map_err(Stop::Io)?;
-            step();
-            Ok(())
-        },
-    )
+    let high = v.h as f64;
+    let told = |x| (page.rows_done)((high * x) as u32);
+    let times = &mut jpeg::Times::default();
+    jpeg::encode(out, v, page.quality.clamp(1, 100), 1, 1, None, page.ppi, page.threads.max(1), page.cancel, times, &told)
+        .map(drop)
+        .map_err(|stop| jpeg::refusal(stop, page.cancel))
 }
 
 /// The pixels without loss: the zlib stream of the PNG that dfv_core writes.

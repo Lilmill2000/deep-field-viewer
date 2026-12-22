@@ -5,8 +5,11 @@ tests/export_pdf.rs wrote (P6-W3, P6-S5).
 
 As check_pdf.py does with pdfium: `turned.pdf` holds a JPEG as it is and turned
 in each way of EXIF, all drawn upright; `several.pdf` holds pages of many sizes,
-as JPEG and without loss. Drawn at one dot for each pixel, a lossless page must
-have the picture's pixels.
+as JPEG and without loss (their colour profiles are made up: poppler warns of
+them, and draws). Poppler lets every picture stand one dot over its edge, so at
+one dot for each pixel no picture comes out as it is. Each page is drawn five
+dots to a pixel, where poppler doesn't smooth, and the middle ones are taken: a
+lossless page must have the picture's pixels, a turned one the upright one's.
 """
 import os
 import subprocess
@@ -15,27 +18,36 @@ import tempfile
 
 FILES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "target", "extra-writers")
 SIZES = [(1, 1), (2, 3), (333, 211), (1, 999), (999, 1), (2001, 1503), (65500, 9), (65536, 2)]
+DOTS = 5
 
 
-def read_ppm(path):
-    with open(path, "rb") as fh:
-        data = fh.read()
-    head = data.split(b"\n", 3)
-    assert head[0] == b"P6" and head[2] == b"255", head[:3]
-    w, h = map(int, head[1].split())
-    assert len(head[3]) == w * h * 3
-    return w, h, head[3]
+def picture(name):
+    with open(os.path.join(FILES, name), "rb") as fh:
+        return fh.read()
 
 
-def draw(name, page, folder, *more):
+def draw(name, page, w, h, folder):
+    """The page's picture of w x h pixels."""
     root = os.path.join(folder, "page")
-    subprocess.run(["pdftoppm", "-f", str(page), "-l", str(page), "-singlefile", *more, os.path.join(FILES, name), root], check=True)
-    return read_ppm(root + ".ppm")
+    subprocess.run(["pdftoppm", "-f", str(page), "-l", str(page), "-singlefile", "-scale-to-x", str(w * DOTS), "-scale-to-y", str(h * DOTS),
+                    os.path.join(FILES, name), root], check=True, stderr=subprocess.DEVNULL)
+    with open(root + ".ppm", "rb") as fh:
+        head = [fh.readline() for _ in range(3)]
+        assert head == [b"P6\n", b"%d %d\n" % (w * DOTS, h * DOTS), b"255\n"], head
+        out, line = bytearray(w * h * 3), w * DOTS * 3
+        for y in range(h):
+            fh.seek(sum(map(len, head)) + (y * DOTS + DOTS // 2) * line)
+            row = fh.read(line)
+            assert len(row) == line
+            for c in range(3):
+                out[y * w * 3 + c:(y + 1) * w * 3:3] = row[DOTS // 2 * 3 + c::DOTS * 3]
+    return bytes(out)
 
 
 def apart(a, b):
     """The mean and the largest difference."""
-    far = [abs(p - q) for p, q in zip(a, b)]
+    assert len(a) == len(b)
+    far = [abs(p - q) for p, q in zip(a, b)] if a != b else [0]
     return sum(far) / len(far), max(far)
 
 
@@ -54,32 +66,29 @@ def turned(pixels, w, h, turn):
 
 def main():
     print(subprocess.run(["pdftoppm", "-v"], capture_output=True, text=True).stderr.splitlines()[0])
-    with tempfile.TemporaryDirectory() as folder:
-        w, h, upright = draw("turned.pdf", 1, folder, "-r", "72")
-        assert (w, h) == (240, 160), (w, h)
-        with open(os.path.join(FILES, "turned.rgb"), "rb") as fh:
-            mean, most = apart(upright, fh.read())
-        print(f"turned.pdf, as it is: {mean:.2f} levels from the picture on average, {most} at most")
-        assert mean < 3
-        for turn in range(1, 10):
-            want = turned(upright, w, h, turn if turn < 9 else 1)
-            got = draw("turned.pdf", turn + 1, folder, "-r", "72")
-            assert got[:2] == want[:2], (turn, got[:2], want[:2])
-            mean, most = apart(got[2], want[2])
-            print(f"turned.pdf, turn {turn}: {mean:.2f} on average, {most} at most")
-            assert mean < 3, turn
+    wrong = 0
 
+    def held(what, a, b, most_mean):
+        nonlocal wrong
+        mean, most = apart(a, b)
+        good = mean <= most_mean
+        wrong += not good
+        print(f"{'' if good else '::error::'}{what}: {mean:.2f} levels on average, {most} at most")
+
+    with tempfile.TemporaryDirectory() as folder:
+        w, h = 240, 160
+        upright = draw("turned.pdf", 1, w, h, folder)
+        held("turned.pdf, as it is", upright, picture("turned.rgb"), 3)
+        for turn in range(1, 10):
+            to_w, to_h, want = turned(upright, w, h, turn if turn < 9 else 1)
+            held(f"turned.pdf, turn {turn}", draw("turned.pdf", turn + 1, to_w, to_h, folder), want, 0)
         page = 0
         for w, h in SIZES:
-            with open(os.path.join(FILES, f"pdf-{w}x{h}.rgb"), "rb") as fh:
-                picture = fh.read()
             for lossless in (True,) if w > 65500 else (False, True):
                 page += 1
-                got = draw("several.pdf", page, folder, "-scale-to-x", str(w), "-scale-to-y", str(h))
-                assert got[:2] == (w, h), (page, got[:2], (w, h))
-                mean, most = apart(got[2], picture)
-                print(f"several.pdf, page {page}, {w} x {h}, {'lossless' if lossless else 'JPEG'}: {mean:.2f} on average, {most} at most")
-                assert most == 0 if lossless else mean < 12, page
+                held(f"several.pdf, page {page}, {w} x {h}, {'lossless' if lossless else 'JPEG'}",
+                     draw("several.pdf", page, w, h, folder), picture(f"pdf-{w}x{h}.rgb"), 0 if lossless else 3)
+    return 1 if wrong else 0
 
 
 if __name__ == "__main__":

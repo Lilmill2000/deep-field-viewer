@@ -439,6 +439,7 @@ mod tests {
             colour: "kept sRGB".into(),
             from_ram: true,
             format: tiff.label,
+            lost: Vec::new(),
             phases: Phases::default(),
         };
         let big = 2u64 << 30;

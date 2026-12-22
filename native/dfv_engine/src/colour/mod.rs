@@ -496,6 +496,18 @@ impl ToSrgb {
     /// of `width` pixels, on as many workers as its rows fill
     /// (`work::COLOUR_ROWS` each, PHASE4_DESIGN 3.6).
     pub fn convert_frame(&self, rgb: &mut [u8], width: usize) -> Result<(), Error> {
+        self.convert_frame_told(rgb, width, &std::sync::atomic::AtomicI32::new(0), &|_| ())
+    }
+
+    /// `convert_frame`; `told` the bytes of every part done, from any thread.
+    /// The rest is left as it is once `cancel` isn't 0.
+    pub fn convert_frame_told(
+        &self,
+        rgb: &mut [u8],
+        width: usize,
+        cancel: &std::sync::atomic::AtomicI32,
+        told: &(dyn Fn(usize) + Sync),
+    ) -> Result<(), Error> {
         let row = width * 3;
         if row == 0 || rgb.len() % row != 0 {
             return Err(Error::value("colour: not whole rows"));
@@ -506,11 +518,15 @@ impl ToSrgb {
         let parts: Vec<std::sync::Mutex<Option<&mut [u8]>>> =
             rgb.chunks_mut(rows_per * row).map(|p| std::sync::Mutex::new(Some(p))).collect();
         crate::work::spread(parts.len(), workers, |i| {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                return;
+            }
             // Each part is handed out once.
             if let Some(part) = parts[i].lock().unwrap_or_else(|p| p.into_inner()).take() {
                 if let Err(e) = self.convert(part) {
                     *failed.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
                 }
+                told(part.len());
             }
         });
         match failed.into_inner().unwrap() {

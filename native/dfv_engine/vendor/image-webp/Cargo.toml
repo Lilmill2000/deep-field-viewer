@@ -9,6 +9,8 @@
 #     decoders for the engine's other WebP pictures and its tests;
 #   - src/lossy/mod.rs and src/lossy/yuv.rs: modules and row functions
 #     pub(crate), for src/dfv.rs;
+#   - src/lossless/decoder/mod.rs: the buffers that grow with the picture are
+#     asked for, not taken for granted (P6-F8);
 #   - this manifest: the dev-dependencies are dropped (they would add crates
 #     to the workspace lock; the crate's own tests are not run here), and
 #     `homepage` (the same as `repository`: Cargo warns of it for a path

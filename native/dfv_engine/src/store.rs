@@ -131,6 +131,13 @@ pub(crate) trait Fill: Send + Sync {
     fn workers(&self, cap: usize) -> usize {
         cap
     }
+
+    /// The rows for one call of `fill` when only some of the picture is held
+    /// at a time (`export::parts`): it is asked for this many from a multiple
+    /// of them on, or for what is left at the end. Default: a band.
+    fn unit(&self, band_h: u32) -> u32 {
+        band_h
+    }
 }
 
 /// Decodes the whole picture as stored in one go (a decoder with no row
@@ -562,6 +569,11 @@ impl Status {
         *lock(&self.load_seconds)
     }
 
+    /// When that was: the load's end.
+    pub(crate) fn loaded_at(&self) -> Option<Instant> {
+        Some(*self.started.get()? + Duration::from_secs_f64(self.load_seconds()?))
+    }
+
     /// When the first band of this load was marked done, if one has been.
     pub fn first_band_at(&self) -> Option<Instant> {
         self.first_band.get().copied()
@@ -642,6 +654,20 @@ fn unpacked_whole(header: &Header, frame: u128, scratch: u128, budget: Budget) -
     Ok(())
 }
 
+/// Have the picture of `header` held as its file stores it.
+fn as_stored(header: &mut Header, plan: &mut Plan) {
+    if header.turn >= 5 {
+        (header.width, header.height) = (header.height, header.width);
+    }
+    header.turn = 1;
+    match plan {
+        // (A frame of their own to turn it in is not needed now.)
+        Plan::Whole { scratch, .. } | Plan::Png { scratch, .. } => *scratch = 0,
+        Plan::Parallel { jpeg, .. } => jpeg.as_stored(),
+        _ => {}
+    }
+}
+
 /// The budget rules `with_plan` puts a `Plan::Whole` through (the level
 /// plan, then the "unpacked whole" check), for a planner that has to decode
 /// at open: run before the decode, so that a picture with no room is
@@ -674,7 +700,15 @@ pub(crate) enum Hold {
     Whole,
     /// Level `top` and down when level 0 does not fit (`open_held`: the viewer).
     Reduced,
+    /// Level 0, in a scratch file when it does not fit (`open_to_save`).
+    /// `as_stored`: not turned upright, as `Reduced` holds it.
+    ToSave { as_stored: bool },
 }
+
+/// Rows of a picture stored turned that are turned at a time when the picture is
+/// in a scratch file: a page's worth of columns, so that each page of the file is
+/// written once and not for every band.
+const TURN_ROWS: u32 = 4096 / 3 + 1;
 
 /// What `Store::look` finds.
 pub enum Look {
@@ -697,6 +731,10 @@ pub struct Store {
     status: Status,
     /// The files its plan and its load map.
     reading: Reading,
+    /// Opened to be saved, and too big for memory: its frame is a scratch file's.
+    on_disk: bool,
+    /// Where that file goes when the temp folder won't do.
+    scratch_beside: OnceLock<PathBuf>,
 }
 
 impl Store {
@@ -709,11 +747,11 @@ impl Store {
         Store::open_how(path, budget, How::default())
     }
 
-    /// `open`, but a file that has to be decoded for that isn't: what doing
-    /// it takes is told instead. (Anything else is read at the load, and what
+    /// `open_to_save`, but a file that has to be decoded for that isn't: what
+    /// doing it takes is told instead. (Anything else is read at the load, and what
     /// that takes can be told from the header.)
     pub fn look(path: &Path, budget: Budget) -> Result<Look, Error> {
-        let (opened, decodes) = how::look(|| Store::open(path, budget));
+        let (opened, decodes) = how::look(|| Store::open_to_save(path, budget, How::default()));
         match decodes {
             Some(d) => Ok(Look::Decodes(d)),
             None => opened.map(|store| Look::Opened(Box::new(store))),
@@ -733,6 +771,57 @@ impl Store {
     /// JPEG of a RAW, the size to draw at (`How`). A RAW without such a JPEG
     /// gives its sensor data.
     pub fn open_how(path: &Path, budget: Budget, how: How) -> Result<Store, Error> {
+        Store::open_as(path, budget, how, if how.held { Hold::Reduced } else { Hold::Whole })
+    }
+
+    /// `open_how` for `export::save`: a picture too big for the memory there is
+    /// is neither refused nor held reduced. It is read a few rows at a time as
+    /// it is saved, or loaded into a scratch file (`on_disk`).
+    pub fn open_to_save(path: &Path, budget: Budget, how: How) -> Result<Store, Error> {
+        // (`held`: a kind that can only be read whole is refused in words that
+        // say so, not left to another reader.)
+        Store::open_as(path, budget, How { held: true, ..how }, Hold::ToSave { as_stored: false })
+    }
+
+    /// Whether the picture was opened to be saved and doesn't fit in memory.
+    pub fn on_disk(&self) -> bool {
+        self.on_disk
+    }
+
+    /// Have the scratch files of this picture made in `folder` when they can't
+    /// be made in the temp folder.
+    pub(crate) fn scratch_beside(&self, folder: PathBuf) {
+        let _ = self.scratch_beside.set(folder);
+    }
+
+    /// The picture's file opened once more, to be saved as this store holds it:
+    /// one held reduced is held as stored.
+    pub(crate) fn again_to_save(&self, budget: Budget) -> Result<Store, Error> {
+        let how = How { held: true, ..self.header.asked };
+        let store = Store::open_as(&self.header.path, budget, how, Hold::ToSave { as_stored: true })?;
+        if (store.header.width, store.header.height) != (self.header.width, self.header.height) {
+            return Err(Error::damaged(messages::DAMAGED_PART));
+        }
+        Ok(store)
+    }
+
+    /// For a picture that is stored upright and can be read a few rows at a
+    /// time: `read` with what reads them. The file is let go of afterwards.
+    pub(crate) fn by_parts<T>(&self, read: impl FnOnce(&dyn Fill) -> T) -> Option<T> {
+        if self.header.turn != 1 || !matches!(*lock(&self.plan), Some(Plan::Bands { .. })) {
+            return None;
+        }
+        let plan = lock(&self.plan).take();
+        let Some(Plan::Bands { fill, .. }) = &plan else { return None };
+        Some(read(fill.as_ref()))
+    }
+
+    /// `read` as part of this picture's reading (`Reading::run`).
+    pub(crate) fn reading<T>(&self, read: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+        self.reading.run(read)
+    }
+
+    fn open_as(path: &Path, budget: Budget, how: How, hold: Hold) -> Result<Store, Error> {
         let (_, file) = names(path);
         first_look(&file)?;
         let kind = identify(&file)?;
@@ -741,9 +830,12 @@ impl Store {
         }
         if how.camera_preview && how.page == 0 && kind == Some(Kind::Raw) {
             if let Some(p) = crate::raw_preview::find(&file, budget.ram)? {
-                let mut store = Store::open_preview(path, &p, budget)?;
-                store.header.asked = how;
-                return Ok(store);
+                let reading = Reading::default();
+                let (mut header, plan) = reading.run(|| Store::plan_preview(path, &p, budget))?;
+                header.asked = how;
+                // (Never held reduced: it is a RAW's own JPEG.)
+                let hold = if hold == Hold::Reduced { Hold::Whole } else { hold };
+                return Ok(Store { reading, ..Store::with_plan_as(header, plan, budget, hold)? });
             }
         }
         let reading = Reading::default();
@@ -752,7 +844,7 @@ impl Store {
             return Err(how::no_such_page(how.page, header.pages));
         }
         header.asked = how;
-        let mut store = Store::with_plan_as(header, plan, budget, if how.held { Hold::Reduced } else { Hold::Whole })?;
+        let mut store = Store::with_plan_as(header, plan, budget, hold)?;
         store.reading = reading;
         Ok(store)
     }
@@ -819,7 +911,13 @@ impl Store {
         if header.band_h < 1 {
             return Err(Error::internal("a plan with bands of no rows"));
         }
-        let over_file = matches!(plan, Plan::View { .. });
+        let to_save = matches!(hold, Hold::ToSave { .. });
+        if hold == (Hold::ToSave { as_stored: true }) && header.turn != 1 {
+            // (First: the bands, the workers and the scratch file go by it.)
+            as_stored(&mut header, &mut plan);
+        }
+        // (One that is to be saved is taken out of its file if there is room.)
+        let over_file = matches!(plan, Plan::View { .. }) && !to_save;
         let plan_levels = |h: &Header| {
             if over_file {
                 LevelPlan::over_file(h.width, h.height, budget.ram)
@@ -828,23 +926,18 @@ impl Store {
             }
         };
         let mut levels = plan_levels(&header);
+        let mut on_disk = to_save && levels.top > 0;
+        if to_save {
+            levels.top = 0;
+        }
         if levels.top > 0 && hold == Hold::Whole {
             return Err(Error::too_big(messages::TOO_BIG_FOR_ROWS).fallback());
         }
         if levels.top > 0 && header.turn != 1 {
             // Turning it upright needs the whole picture in memory: shown as
             // stored (imaging.py:862-867).
-            if header.turn >= 5 {
-                (header.width, header.height) = (header.height, header.width);
-            }
-            header.turn = 1;
+            as_stored(&mut header, &mut plan);
             levels = plan_levels(&header);
-            match &mut plan {
-                // (A frame of their own to turn it in is not needed now.)
-                Plan::Whole { scratch, .. } | Plan::Png { scratch, .. } => *scratch = 0,
-                Plan::Parallel { jpeg, .. } => jpeg.as_stored(),
-                _ => {}
-            }
         }
         if levels.top > 0 && header.band_h % (1 << levels.top) != 0 {
             // Every plan's bands are a multiple of BAND (2**MAX_LEVELS) rows.
@@ -855,7 +948,18 @@ impl Store {
         if header.top > 0 {
             return Ok(Store::reduced(header, plan, budget, &levels));
         }
-        let frame = header.width as u128 * header.height as u128 * 3;
+        let mut frame = header.width as u128 * header.height as u128 * 3;
+        if to_save {
+            if let Plan::Png { scratch, .. } | Plan::Whole { scratch, .. } = &mut plan {
+                on_disk |= unpacked_whole(&header, frame, *scratch, budget).is_err();
+                if on_disk && header.turn != 1 {
+                    *scratch = 0; // (the frame it is turned from: a scratch file's too)
+                }
+            }
+            if on_disk {
+                frame = 0;
+            }
+        }
         let workers = match &mut plan {
             Plan::Bands { scratch, .. } | Plan::Parallel { scratch, .. } => {
                 work_fit(budget.ram, frame, header.band_h, header.width, 0, *scratch, budget.workers)
@@ -892,8 +996,8 @@ impl Store {
             && header.turn == 1
             && header.width as u64 * header.height as u64 > SPREAD_PX
             && bands >= 2 * SPREAD;
-        status.spread.store(spread, Ordering::Release);
-        Ok(Store { header, plan: Mutex::new(Some(plan)), scratch, workers, status, reading: Reading::default() })
+        status.spread.store(spread && !to_save, Ordering::Release);
+        Ok(Store { header, plan: Mutex::new(Some(plan)), scratch, workers, status, reading: Reading::default(), on_disk, scratch_beside: OnceLock::new() })
     }
 
     /// A store whose picture is held from level `top` down (P4-13): the
@@ -930,7 +1034,7 @@ impl Store {
             && header.width as u64 * header.height as u64 > SPREAD_PX
             && bands >= 2 * SPREAD;
         status.spread.store(spread, Ordering::Release);
-        Store { header, plan: Mutex::new(Some(plan)), scratch, workers, status, reading: Reading::default() }
+        Store { header, plan: Mutex::new(Some(plan)), scratch, workers, status, reading: Reading::default(), on_disk: false, scratch_beside: OnceLock::new() }
     }
 
     /// The size of the frame the picture is held in: the picture's, or
@@ -1029,7 +1133,18 @@ impl Store {
         if let Some(Plan::View { view }) = lock(&self.plan).as_ref() {
             return view.frame();
         }
-        Frame::new(self.header.width, self.header.height)
+        self.whole_buffer(self.header.width, self.header.height)
+    }
+
+    /// The frame `export::save` loads this picture into: `frame`, but one of its
+    /// own whenever there is memory for it, or when the file is saved `over`.
+    pub(crate) fn frame_to_save(&self, over: bool) -> Result<Frame, Error> {
+        let (w, h) = (self.header.width, self.header.height);
+        match self.on_disk {
+            false => Frame::new(w, h),
+            true if over => self.whole_buffer(w, h),
+            true => self.frame(),
+        }
     }
 
     /// A load of a picture held reduced: level 0's rows go through a
@@ -1053,8 +1168,8 @@ impl Store {
     /// before its rows are put into a sink that has none to give: a new one,
     /// or for a picture held reduced a scratch file's mapping (P4-13).
     pub(crate) fn whole_buffer(&self, w: u32, h: u32) -> Result<Frame, Error> {
-        if self.header.top > 0 {
-            crate::reduced::spill_frame(w, h)
+        if self.header.top > 0 || self.on_disk {
+            crate::reduced::spill_frame(w, h, self.scratch_beside.get().map(|p| p.as_path()))
         } else {
             Frame::new(w, h)
         }
@@ -1175,18 +1290,37 @@ impl Store {
                 return Err(Error::internal("a picture stored turned can only be loaded into a Frame"));
             };
             let upright = Upright::new(frame, h.turn, sw, sh)?;
-            let stored = Frame::new(sw, sh)?;
+            let stored = self.whole_buffer(sw, sh)?;
             let rows = stored.direct(0, sh).ok_or_else(|| Error::internal("a new frame refused its rows"))?;
             // No row is final before the end; a coarse look can be shown, turned.
             let look = LookOnly { status: &self.status, turn: h.turn, sink };
             let warning = decode.decode_marking(rows.data, cancel, self.workers, &look)?;
-            upright.put(0, rows.data, row)?;
+            drop(rows);
+            self.turn_whole(&stored, &upright)?;
             warning
         };
         for b in 0..self.status.bands() {
             self.status.mark_band(b);
         }
         Ok(Outcome { warning, how: decode.how().unwrap_or_else(|| h.how.clone()), rows: h.height })
+    }
+
+    /// Put a picture decoded as stored through `upright`: at once, or a stretch
+    /// at a time when both are scratch files'.
+    pub(crate) fn turn_whole(&self, stored: &Frame, upright: &Upright) -> Result<(), Error> {
+        let (h, row) = (stored.height(), stored.stride());
+        // (In memory only so that a cancel is seen soon.)
+        let step = if self.on_disk { TURN_ROWS } else { 256 };
+        for y0 in (0..h).step_by(step as usize) {
+            if self.status.cancelled() {
+                return Err(Error::cancelled());
+            }
+            let y1 = h.min(y0 + step);
+            // SAFETY: the decode into `stored` has ended; nothing writes it.
+            upright.put(y0, unsafe { stored.rows_at(y0, y1) }, row)?;
+            stored.release_rows(y0, y1);
+        }
+        stored.kept()
     }
 
     /// Every band a task: decoded into the sink's own rows when it has them
@@ -1232,7 +1366,32 @@ impl Store {
                 return Err(Error::internal("a picture stored turned can only be loaded into a Frame"));
             };
             let upright = Upright::new(frame, h.turn, sw, sh)?;
-            run_tasks(tasks, workers, cancel, |b| into_buffer(&upright, b))?;
+            if self.on_disk {
+                let per = TURN_ROWS.div_ceil(band_h);
+                let stretch = |s: usize| {
+                    let y0 = s as u32 * per * band_h;
+                    let y1 = sh.min(y0 + per * band_h);
+                    let mut buf = Vec::new();
+                    buf.try_reserve_exact((y1 - y0) as usize * row).map_err(|_| Error::memory(messages::NO_MEMORY_TO_READ))?;
+                    buf.resize((y1 - y0) as usize * row, 0);
+                    let going_on = || if self.status.cancelled() { Err(Error::cancelled()) } else { Ok(()) };
+                    for (i, part) in buf.chunks_mut(band_h as usize * row).enumerate() {
+                        going_on()?;
+                        let y = y0 + i as u32 * band_h;
+                        fill.fill(part, row, y, y1.min(y + band_h))?;
+                    }
+                    // (A part at a time, for a cancel: the pages stay in memory in between.)
+                    for (i, part) in buf.chunks(TURN_ROWS.div_ceil(4) as usize * row).enumerate() {
+                        going_on()?;
+                        upright.put(y0 + i as u32 * TURN_ROWS.div_ceil(4), part, row)?;
+                    }
+                    Ok(())
+                };
+                // (Two such buffers, of 4 KB for each column, and no more.)
+                run_tasks(tasks.div_ceil(per as usize), workers.min(2), cancel, stretch)?;
+            } else {
+                run_tasks(tasks, workers, cancel, |b| into_buffer(&upright, b))?;
+            }
             for b in 0..self.status.bands() {
                 self.status.mark_band(b);
             }

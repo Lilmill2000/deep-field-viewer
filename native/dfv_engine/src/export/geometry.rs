@@ -15,6 +15,7 @@ use std::sync::atomic::AtomicI32;
 
 use dfv_core::api::{self, CoreError};
 
+use super::progress::Told;
 use crate::error::Error;
 use crate::text::round_half_even;
 
@@ -31,7 +32,7 @@ pub fn is_level(angle: f64) -> bool {
 }
 
 /// Python's `math.radians`: `x * (pi / 180)`.
-fn radians(angle: f64) -> f64 {
+pub(super) fn radians(angle: f64) -> f64 {
     angle * (std::f64::consts::PI / 180.0)
 }
 
@@ -360,58 +361,37 @@ pub fn pixels(w: u32, h: u32) -> Result<Vec<u8>, dfv_core::api::CoreError> {
     }
 }
 
-/// One `dfv_resize_rgb8` call of a plan, from `src` (the part `region` of it).
-fn run_resize(src: &View, call: &ResizeCall, threads: i32, cancel: &AtomicI32) -> Result<Vec<u8>, CoreError> {
+/// One resize of a plan, from `src` (the part `region` of it) into `out`, packed.
+pub(super) fn resize_into(src: &View, call: &ResizeCall, out: &mut [u8], threads: usize, cancel: &AtomicI32, told: Told) -> Result<(), CoreError> {
     let [rx, ry, rw, rh] = call.region;
     let part = src.crop(rx, ry, rw, rh);
     let crop = call.crop.unwrap_or([0.0, 0.0, rw as f64, rh as f64]);
-    let mut out = pixels(call.w, call.h)?;
-    api::resize_rgb8(
-        part.data,
-        part.stride,
-        part.w,
-        part.h,
-        crop,
-        &mut out,
-        call.w as usize * 3,
-        call.w,
-        call.h,
-        0,
-        call.linear as u32,
-        threads,
-        cancel,
-    )?;
-    Ok(out)
+    let (w, h, flags) = (call.w, call.h, call.linear as u32);
+    // SAFETY: `part` holds every row, and nobody writes them.
+    unsafe {
+        api::resize_rows(
+            part.data.as_ptr(), part.stride, rw, rh, crop, out, w as usize * 3, w, h, (0, h), flags, threads_arg(threads), cancel, Some(told),
+        )
+    }
 }
 
-/// One `dfv_affine_rgb8` call, the edge's colour outside (flags 0).
-fn run_affine(src: &View, call: &AffineCall, threads: i32, cancel: &AtomicI32) -> Result<Vec<u8>, CoreError> {
-    let mut out = pixels(call.w, call.h)?;
-    api::affine_rgb8(
-        src.data,
-        src.stride,
-        src.w,
-        src.h,
-        &mut out,
-        call.w as usize * 3,
-        call.w,
-        call.h,
-        &call.matrix,
-        0,
-        threads,
-        cancel,
-    )?;
-    Ok(out)
+/// One `dfv_affine_rgb8` call, the edge's colour outside (flags 0), into `out`, packed.
+pub(super) fn affine_into(src: &View, call: &AffineCall, out: &mut [u8], threads: usize, cancel: &AtomicI32, told: Told) -> Result<(), CoreError> {
+    let (w, h) = (call.w, call.h);
+    api::affine_rgb8_told(
+        src.data, src.stride, src.w, src.h, out, w as usize * 3, w, h, &call.matrix, 0, threads_arg(threads), cancel, Some(told),
+    )
 }
 
 /// `max(1, int(threads))`, as native.py passes it.
-fn threads_arg(threads: usize) -> i32 {
+pub(super) fn threads_arg(threads: usize) -> i32 {
     threads.clamp(1, i32::MAX as usize) as i32
 }
 
 /// `imaging._native_resized`: the level crop `view` resampled to exactly
 /// `out_w` x `out_h` by dfv_core (packed RGB), with the very calls and
-/// arguments `native.resize` and `native.affine` make.
+/// arguments `native.resize` and `native.affine` make. (A writer's own use,
+/// for a small picture; `export` makes its pixels in `made`.)
 pub fn native_resized(
     view: &View,
     out_w: u32,
@@ -420,12 +400,24 @@ pub fn native_resized(
     threads: usize,
     cancel: &AtomicI32,
 ) -> Result<Vec<u8>, CoreError> {
-    let threads = threads_arg(threads);
+    native_resized_told(view, (out_w, out_h), linear, threads, cancel, &|_| ())
+}
+
+pub(super) fn native_resized_told(
+    view: &View,
+    (out_w, out_h): (u32, u32),
+    linear: bool,
+    threads: usize,
+    cancel: &AtomicI32,
+    told: Told,
+) -> Result<Vec<u8>, CoreError> {
     let plan = resized_plan(view.w, view.h, out_w, out_h, linear);
-    let small = match &plan.resize {
-        Some(call) => Some(run_resize(view, call, threads, cancel)?),
-        None => None,
-    };
+    let mut small = None;
+    if let Some(call) = &plan.resize {
+        let mut out = pixels(call.w, call.h)?;
+        resize_into(view, call, &mut out, threads, cancel, told)?;
+        small = Some(out);
+    }
     let Some(affine) = &plan.affine else {
         // (resized_plan always makes one call or both for a size that differs.)
         return small.ok_or_else(|| CoreError { code: dfv_core::ERR_ARGS, message: "resize: nothing to do".into() });
@@ -434,47 +426,28 @@ pub fn native_resized(
         Some(rows) => View { data: rows, stride: affine.src.0 as usize * 3, w: affine.src.0, h: affine.src.1 },
         None => *view,
     };
-    run_affine(&src, affine, threads, cancel)
+    let mut out = pixels(out_w, out_h)?;
+    affine_into(&src, affine, &mut out, threads, cancel, &|_| ())?;
+    Ok(out)
 }
 
-/// Why `native_turned` made nothing: Python's own ValueError (the box lies
-/// outside the picture), or dfv_core's refusal.
-#[derive(Debug)]
-pub enum TurnFailed {
-    Python(Error),
-    Core(CoreError),
-}
-
-impl From<CoreError> for TurnFailed {
-    fn from(e: CoreError) -> TurnFailed {
-        TurnFailed::Core(e)
-    }
-}
-
-/// `imaging._native_turned`: a straightened, resampled copy of a turned box
-/// of the picture `full`, made by dfv_core (packed RGB, `out_w` x `out_h`).
-#[allow(clippy::too_many_arguments)]
-pub fn native_turned(
-    full: &View,
-    b: CropBox,
-    angle: f64,
-    out_w: u32,
-    out_h: u32,
-    linear: bool,
-    threads: usize,
-    cancel: &AtomicI32,
-) -> Result<Vec<u8>, TurnFailed> {
-    let threads = threads_arg(threads);
-    let plan = turned_plan(full.w, full.h, b, angle, out_w, out_h, linear).map_err(TurnFailed::Python)?;
-    let made = match &plan.resize {
-        Some(call) => Some(run_resize(full, call, threads, cancel)?),
-        None => None,
-    };
-    let src = match &made {
-        Some(rows) => View { data: rows, stride: plan.affine.src.0 as usize * 3, w: plan.affine.src.0, h: plan.affine.src.1 },
-        None => *full,
-    };
-    Ok(run_affine(&src, &plan.affine, threads, cancel)?)
+/// `imaging._native_turned`: a turned box of the picture `full`, straightened
+/// and resampled, all at once: what `made` makes from the same plan, for the
+/// tests of the rich road's resizer.
+#[cfg(test)]
+pub(crate) fn native_turned(full: &View, b: CropBox, angle: f64, (out_w, out_h): (u32, u32), linear: bool, threads: usize) -> Vec<u8> {
+    let go = AtomicI32::new(0);
+    let plan = turned_plan(full.w, full.h, b, angle, out_w, out_h, linear).unwrap();
+    let made = plan.resize.as_ref().map(|call| {
+        let mut out = pixels(call.w, call.h).unwrap();
+        resize_into(full, call, &mut out, threads, &go, &|_| ()).unwrap();
+        out
+    });
+    let (w, h) = plan.affine.src;
+    let src = made.as_ref().map_or(*full, |rows| View { data: rows, stride: w as usize * 3, w, h });
+    let mut out = pixels(out_w, out_h).unwrap();
+    affine_into(&src, &plan.affine, &mut out, threads, &go, &|_| ()).unwrap();
+    out
 }
 
 #[cfg(test)]

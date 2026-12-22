@@ -27,11 +27,14 @@ pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
     // (The sides are held in 16 bits.)
     check_size(save("gif").expect("a save format"), image.w as u64, image.h as u64, None).map_err(Refusal::Words)?;
     let mut counted = Counted::default();
+    // (The colours and drawing are the first half of the work, LZW and writing the second.)
+    let first = |share: f64| (page.rows_done)((image.h as f64 / 2.0 * share) as u32);
     counted.add(&image, page.threads, page.cancel)?;
+    first(0.08);
     let palette = counted.choose(256, page.threads, page.cancel)?;
     drop(counted); // (8 MB that the drawing can use)
-    // (Drawing is the first half of the work, LZW and writing the second.)
-    let pixels = palette.draw(&image, page.threads, page.cancel, &|rows| (page.rows_done)(rows / 2))?;
+    first(0.16);
+    let pixels = palette.draw(&image, page.threads, page.cancel, &|rows| first(0.16 + 0.84 * rows as f64 / image.h as f64))?;
     let palette = palette.drawn(); // (and those 2 MB the LZW)
     head(&palette, image.w, image.h, out).map_err(io_refusal)?;
     frame(page, &palette, &pixels, image.w, image.h, out)?;
@@ -72,19 +75,22 @@ fn frame(page: &Page, palette: &Palette, pixels: &[u8], w: usize, h: usize, out:
     let n = pixels.len().div_ceil(piece);
     let mut blocks = Blocks { out, bytes: Vec::new(), held: 0, bits: 0 };
     let made: Vec<Mutex<Codes>> = (0..HELD.min(n)).map(|_| Mutex::default()).collect();
+    let ready = Mutex::new(0);
     for from in (0..n).step_by(HELD) {
         let some = HELD.min(n - from);
         each(some, page.threads, page.cancel, &|i| {
             let k = from + i;
             let part = &pixels[k * piece..pixels.len().min((k + 1) * piece)];
             *lock(&made[i]) = codes(part, bits, k == 0, k + 1 == n);
+            // (One at a time, so that the rows done only rise.)
+            let mut ready = lock(&ready);
+            *ready += 1;
+            (page.rows_done)(((h + h * *ready / n) / 2) as u32);
             Ok(())
         })?;
         for codes in &made[..some] {
             blocks.put(&std::mem::take(&mut *lock(codes))).map_err(io_refusal)?;
         }
-        let rows = pixels.len().min((from + some) * piece) / w;
-        (page.rows_done)(((h + rows) / 2) as u32);
     }
     blocks.end().map_err(io_refusal)
 }

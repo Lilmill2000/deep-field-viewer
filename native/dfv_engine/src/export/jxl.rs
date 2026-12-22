@@ -19,7 +19,7 @@ use std::io::SeekFrom;
 use std::mem::zeroed;
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use crate::clib::jxl::*;
 use crate::error::Error;
@@ -28,12 +28,10 @@ use crate::export::follow::Source;
 use crate::export::formats::{jxl_distance, JXL_EFFORT, JXL_LOSSLESS_EFFORT};
 use crate::export::geometry::View;
 use crate::export::jpeg::{is_cancelled, refusal, Stop};
+use crate::export::progress::Told;
 use crate::export::{target, Refusal};
 use crate::jxl::{Memory, Workers};
 use crate::messages;
-
-/// Told how many rows are done, for a progress bar.
-pub type RowsDone<'a> = &'a (dyn Fn(u32) + Sync);
 
 /// How a picture is encoded (`formats.jxl_settings`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -69,13 +67,13 @@ pub(super) fn write_from(
     threads: usize,
     most: u64,
     cancel: &AtomicI32,
-    rows_done: RowsDone,
+    told: Told,
 ) -> Result<(), Stop> {
     if is_cancelled(cancel) {
         return Err(Stop::Cancelled);
     }
     let mut file = File::create(part).map_err(Stop::Io)?;
-    let written = encode(&mut file, pixels, settings, threads, most, cancel, rows_done);
+    let written = encode(&mut file, pixels, settings, threads, most, cancel, told);
     // (The handle is closed before the file is removed.)
     drop(file);
     written.inspect_err(|_| target::remove(part))
@@ -86,8 +84,43 @@ pub(super) fn write_from(
 struct Fetch<'a> {
     pixels: &'a dyn Source,
     cancel: &'a AtomicI32,
-    rows_done: RowsDone<'a>,
+    threads: usize,
+    done: &'a Chunks<'a>,
+    /// The first row of every piece that libjxl still reads, by its address.
+    held: Vec<(*const c_void, u32)>,
     stop: Option<Stop>,
+}
+
+/// How far libjxl is. It fetches the picture in pieces and works through each in
+/// steps of many tasks, which are counted; how many a piece has isn't known
+/// before, but it goes by its size (`TASKS`).
+struct Chunks<'a> {
+    told: Told<'a>,
+    /// Pixels of the picture, those of the pieces before this one, and its own.
+    all: f64,
+    before: AtomicU64,
+    this: AtomicU64,
+    tasks: AtomicU32,
+    /// Tasks for each million pixels.
+    each: f64,
+}
+
+/// Tasks for a million pixels, with loss and without (counted, 2026-12-22).
+const TASKS: (f64, f64) = (100.0, 100.0);
+
+impl Chunks<'_> {
+    fn begin(&self, pixels: u64) {
+        self.before.fetch_add(self.this.swap(pixels, Ordering::Relaxed), Ordering::Relaxed);
+        self.tasks.store(0, Ordering::Relaxed);
+        (self.told)(self.before.load(Ordering::Relaxed) as f64 / self.all);
+    }
+
+    fn task(&self) {
+        let tasks = self.tasks.fetch_add(1, Ordering::Relaxed) + 1;
+        let this = self.this.load(Ordering::Relaxed) as f64;
+        let share = (tasks as f64 / (self.each * this / 1e6)).min(1.0);
+        (self.told)((self.before.load(Ordering::Relaxed) as f64 + this * share) / self.all);
+    }
 }
 
 unsafe extern "C" fn format(_user: *mut c_void, format: *mut PixelFormat) {
@@ -106,6 +139,12 @@ unsafe extern "C" fn data_at(user: *mut c_void, x: usize, y: usize, w: usize, h:
     if h == 0 || y + h > pixels.height() as usize || x + w > pixels.width() as usize {
         return null();
     }
+    // (It fetches from the top down.)
+    pixels.passed(fetch.held.iter().map(|h| h.1).fold(y0, u32::min));
+    if let Err(e) = pixels.fetch(y0, y1, fetch.threads) {
+        fetch.stop = Some(Stop::Core(e));
+        return null();
+    }
     loop {
         if is_cancelled(fetch.cancel) {
             fetch.stop = Some(Stop::Cancelled);
@@ -119,9 +158,11 @@ unsafe extern "C" fn data_at(user: *mut c_void, x: usize, y: usize, w: usize, h:
             return null();
         }
     }
-    (fetch.rows_done)(y0);
+    fetch.done.begin(w as u64 * h as u64);
     *row_offset = pixels.stride();
-    pixels.rows(y0, y1)[x * 3..].as_ptr().cast()
+    let data = pixels.rows(y0, y1)[x * 3..].as_ptr().cast();
+    fetch.held.push((data, y0));
+    data
 }
 
 /// There are no further channels.
@@ -131,7 +172,13 @@ unsafe extern "C" fn no_data_at(_: *mut c_void, _: usize, _: usize, _: usize, _:
 
 unsafe extern "C" fn no_format(_: *mut c_void, _: usize, _: *mut PixelFormat) {}
 
-unsafe extern "C" fn release(_user: *mut c_void, _data: *const c_void) {}
+unsafe extern "C" fn release(user: *mut c_void, data: *const c_void) {
+    // SAFETY: as `data_at`.
+    let fetch = unsafe { &mut *(user as *mut Fetch) };
+    if let Some(i) = fetch.held.iter().position(|h| h.0 == data) {
+        fetch.held.swap_remove(i);
+    }
+}
 
 /// Where libjxl writes. After an error it gets no more room, and stops.
 struct Sink<'a> {
@@ -187,6 +234,11 @@ impl Drop for Encoder {
     }
 }
 
+/// Pixels of a picture without loss from which on libjxl doesn't hold what it
+/// has packed until the end. (Its parts then lie in the file in another order,
+/// which is all that differs.)
+const HOLD: u64 = 100_000_000;
+
 /// `pixels` as a JPEG XL file into `out`, which is empty.
 pub(super) fn encode(
     out: &mut dyn Out,
@@ -195,16 +247,20 @@ pub(super) fn encode(
     threads: usize,
     most: u64,
     cancel: &AtomicI32,
-    rows_done: RowsDone,
+    told: Told,
 ) -> Result<(), Stop> {
-    let mut fetch = Fetch { pixels, cancel, rows_done, stop: None };
+    let all = pixels.width() as f64 * pixels.height() as f64;
+    let each = if settings.distance.is_some() { TASKS.0 } else { TASKS.1 };
+    let done = Chunks { told, all, before: AtomicU64::new(0), this: AtomicU64::new(0), tasks: AtomicU32::new(0), each };
+    let mut fetch = Fetch { pixels, cancel, threads: threads.max(1), done: &done, held: Vec::new(), stop: None };
     let mut sink = Sink { out, room: Vec::new(), error: None };
     // SAFETY: reads a counter.
     let thrown = || unsafe { dfv_jxl_caught() };
     let before = thrown();
     // (Whether there is room was asked before: `export`, steps 9 to 12.)
     let memory = Memory::new(most as usize);
-    let done = run(&mut fetch, &mut sink, settings, &memory, &Workers { most: threads.max(1), cancel });
+    let task = || done.task();
+    let encoded = run(&mut fetch, &mut sink, settings, &memory, &Workers { most: threads.max(1), cancel, done: Some(&task) });
     if let Some(stop) = fetch.stop {
         return Err(stop);
     }
@@ -214,7 +270,7 @@ pub(super) fn encode(
     if let Some(e) = sink.error {
         return Err(Stop::Io(e));
     }
-    done.map_err(|(call, status)| {
+    encoded.map_err(|(call, status)| {
         // (What libjxl throws is std::bad_alloc.)
         if status == ENC_ERR_OOM || memory.refused() || thrown() != before {
             Stop::Words(Error::memory(messages::NO_MEMORY_SAVE))
@@ -222,7 +278,7 @@ pub(super) fn encode(
             Stop::Words(Error::value(format!("{call} failed (libjxl's error {status})")))
         }
     })?;
-    rows_done(pixels.height());
+    told(1.0);
     Ok(())
 }
 
@@ -262,6 +318,9 @@ fn run(fetch: &mut Fetch, sink: &mut Sink, settings: Settings, memory: &Memory, 
             return Err(("JxlEncoderFrameSettingsCreate", ENC_ERR_OOM));
         }
         ok(JxlEncoderFrameSettingsSetOption(frame, FRAME_SETTING_EFFORT, settings.effort), "JxlEncoderFrameSettingsSetOption")?;
+        if settings.distance.is_none() && width as u64 * height as u64 > HOLD {
+            ok(JxlEncoderFrameSettingsSetOption(frame, FRAME_SETTING_OUTPUT_MODE, 1), "JxlEncoderFrameSettingsSetOption")?;
+        }
         match settings.distance {
             Some(distance) => ok(JxlEncoderSetFrameDistance(frame, distance), "JxlEncoderSetFrameDistance")?,
             None => ok(JxlEncoderSetFrameLossless(frame, 1), "JxlEncoderSetFrameLossless")?,
@@ -319,9 +378,9 @@ mod tests {
         for settings in [Settings::new(90, false), Settings::new(90, true)] {
             let rows = Mutex::new(Vec::new());
             let mut whole = Cursor::new(Vec::new());
-            encode(&mut whole, &view, settings, 4, PLENTY, &never, &|y| rows.lock().unwrap().push(y)).unwrap_or_else(|_| panic!("{settings:?}"));
+            encode(&mut whole, &view, settings, 4, PLENTY, &never, &|x| rows.lock().unwrap().push(x)).unwrap_or_else(|_| panic!("{settings:?}"));
             let rows = rows.into_inner().unwrap();
-            assert!(rows.is_sorted() && rows.len() > 2 && rows.last() == Some(&(H as u32)), "{rows:?}");
+            assert!(rows.len() > 2 && rows.last() == Some(&1.0), "{rows:?}");
             let size = whole.into_inner().len();
             for room in [0, 1, size / 2, size - 1] {
                 match encode(&mut Full(Cursor::new(Vec::new()), room), &view, settings, 4, PLENTY, &never, &|_| ()) {

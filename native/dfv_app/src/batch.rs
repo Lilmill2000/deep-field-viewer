@@ -28,14 +28,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use dfv_engine::export::{formats, target};
+use dfv_engine::export::{formats, target, Lost};
 use dfv_engine::kinds::KINDS;
 use dfv_engine::paths::long_path;
 use dfv_engine::png::png_decode_work;
 use dfv_engine::{plain_words, worker_count, Budget, Decodes, Doing, Kind, Look, Store};
 
 use crate::args::{Colour, Convert};
-use crate::cmd_convert::{convert, not_built, Done, OneOfMany};
+use crate::cmd_convert::{self, convert, Done, OneOfMany};
 use crate::cmd_decode::{cancel_asked, name_of};
 use crate::find::{find, Left, Picture};
 use crate::gate::{Gate, Share};
@@ -164,8 +164,8 @@ fn needs(c: &Convert, f: &Facts, cores: usize, left: usize) -> Needs {
     let fmt = formats::save(c.format).expect("looked up before any is opened");
     let working = fmt.working_memory(out as f64, c.lossless, threads) as u64;
     let encoder = match fmt.key {
-        "jxl" => working,
-        _ => (4 * MB + out / 8).min(24 * MB) + threads as u64 * (out / 4).min(6 * MB),
+        "jpeg" | "png" | "tiff" => (4 * MB + out / 8).min(24 * MB) + threads as u64 * (out / 4).min(6 * MB),
+        _ => working,
     };
     let memory = raw + decoder.max(made + encoder) + 2 * MB;
     // The engine's own reckoning is higher; it wants to see that much and 10/6 of it.
@@ -285,8 +285,8 @@ impl Job<'_> {
             // (One worker alone decodes some JPEGs a little differently, and no
             // single `convert` has fewer than two.)
             let budget = Budget { ram: pass.memory, workers: wants.threads.max(2) };
-            let many = OneOfMany { part: part.into(), folder_tried: tried };
-            let done = convert(&c, budget, opened.take(), Some(many), &mut Trace::unread());
+            let many = OneOfMany { part: part.into(), folder_tried: tried, beside: pass.beside };
+            let done = convert(&c, budget, opened.take(), Some(many), None, &mut Trace::unread());
             if done.memory && pass.beside {
                 // It had less memory than there is: now by itself.
                 share = Share::ALL;
@@ -374,12 +374,15 @@ impl Told<'_> {
         }
         match done {
             None => self.skipped += 1,
-            Some(Done { saved: Some(saved), warning, bits, .. }) => {
+            Some(Done { saved: Some(saved), warning, .. }) => {
                 self.saved += 1;
                 self.bytes += saved.bytes;
                 self.warned.extend(warning.map(|w| (i, w)));
-                if bits > 8 {
-                    self.deep = (self.deep.0 + 1, self.deep.1.max(bits));
+                for lost in &saved.lost {
+                    match lost {
+                        Lost::Bits(bits) => self.deep = (self.deep.0 + 1, self.deep.1.max(*bits)),
+                        other => self.warned.push((i, other.words())),
+                    }
                 }
             }
             Some(d) => self.failed.push((i, d.said)),
@@ -400,7 +403,7 @@ pub fn run(batch: &Batch, trace: &mut Trace) -> i32 {
         return exit;
     }
     console::join();
-    let ext = formats::save(batch.each.format).expect("not_built looked it up").ext;
+    let ext = formats::save(batch.each.format).expect("`refused` looked it up").ext;
     let mut line = Line { shown: (!batch.json && std::io::stderr().is_terminal()).then(|| (started, 0)) };
     let found = find(&batch.inputs, batch.recurse, &out, &mut |n| {
         if line.due() {
@@ -539,7 +542,7 @@ fn refused(batch: &Batch, out: &Path) -> Result<(), (i32, String)> {
             _ => (EXIT_USAGE, words::usage(&words::out_is_a_file(&out.to_string_lossy()))),
         });
     }
-    not_built(&batch.each).map_or(Ok(()), |said| Err((EXIT_NOT_YET, said)))
+    cmd_convert::refused(&batch.each).map_or(Ok(()), Err)
 }
 
 /// A line of JSON about something that never was a picture to convert.

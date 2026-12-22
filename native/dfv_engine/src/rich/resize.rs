@@ -916,7 +916,7 @@ fn both(
 }
 
 /// The box `b` of `from`, turned by `angle` degrees about its centre, as
-/// `out_w` x `out_h` pixels, by the plan of `geometry::native_turned`.
+/// `out_w` x `out_h` pixels, by the plan of `geometry::turned_plan`.
 #[allow(clippy::too_many_arguments)]
 pub fn turned(
     from: &Picture,

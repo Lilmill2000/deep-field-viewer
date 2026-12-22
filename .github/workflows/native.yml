@@ -2,8 +2,8 @@
 # (PHASE6_DESIGN 7.1 and 7.2). It signs and publishes nothing.
 #
 #   fixtures      the test pictures, with Python's pixels, made as on the PC
-#   windows       builds; the tests and the program itself (x86-64)
-#   windows-arm   runs what `windows` built: Windows on Arm gets that program
+#   windows       builds the tests and the program itself (x86-64)
+#   on-windows    runs them on x86-64 and on Arm: Windows there gets that program
 #   unix          the same on two Macs, two Linux machines and two containers
 #                 with the oldest C library the program runs on
 #   report        their numbers side by side
@@ -111,8 +111,7 @@ jobs:
           retention-days: 1
 
   windows:
-    name: windows-2025
-    needs: fixtures
+    name: windows (build)
     runs-on: windows-2025
     timeout-minutes: 45
     steps:
@@ -128,6 +127,7 @@ jobs:
         run: |
           echo "perl=$(cygpath -m /usr/bin/perl.exe)" >> "$GITHUB_OUTPUT"
           echo "key=$(python -I third_party/build_deps.py --perl "$(cygpath -m /usr/bin/perl.exe)" --key)" | tee -a "$GITHUB_OUTPUT"
+          echo "rust=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
       - name: Libraries, kept
         id: kept
         uses: actions/cache/restore@v6
@@ -145,13 +145,33 @@ jobs:
         with:
           path: native/third_party/out
           key: libraries-windows-${{ steps.libraries.outputs.key }}
+      # The crates of others, as cargo built them: only what is ours is built anew.
+      - name: Crates, kept
+        id: crates
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            native/target/quick/release/build/*
+            native/target/release/build/*
+            !native/target/quick/release/build/dfv_*
+            !native/target/release/build/dfv_*
+          key: crates-windows-${{ steps.libraries.outputs.rust }}-${{ hashFiles('native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}
       - name: Build the tests
         id: tests
         run: python ci/run_tests.py build
       - name: Build the program
         id: program
         run: time cargo build -p dfv_app --release --locked
-      # What Windows on Arm runs.
+      - name: Keep the crates
+        if: ${{ steps.program.outcome == 'success' && steps.crates.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            native/target/quick/release/build/*
+            native/target/release/build/*
+            !native/target/quick/release/build/dfv_*
+            !native/target/release/build/dfv_*
+          key: ${{ steps.crates.outputs.cache-primary-key }}
       - name: Pack them
         run: |
           python ci/run_tests.py pack pack
@@ -162,28 +182,15 @@ jobs:
           path: native/pack
           compression-level: 1
           retention-days: 1
-      - uses: actions/download-artifact@v8
-        with:
-          name: fixtures
-          path: native/target/fixtures
-      - name: Fixtures
-        run: python dfv_engine/tests/fixtures/fixture_values.py arrived
-      - name: Tests
-        run: python ci/run_tests.py run --report report/tests.json
-      - name: The program over all fixtures
-        if: ${{ !cancelled() && steps.program.outcome == 'success' }}
-        run: python ci/sweep.py check target/release/dfv_app.exe --report report/sweep.json
-      - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() }}
-        with:
-          name: report-windows-2025
-          path: native/report
 
-  windows-arm:
-    name: windows-11-arm
-    needs: windows
-    if: ${{ !cancelled() && needs.windows.result != 'skipped' }}
-    runs-on: windows-11-arm
+  on-windows:
+    name: ${{ matrix.os }}
+    needs: [fixtures, windows]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
       - name: Files as they are in the repository
@@ -208,7 +215,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
-          name: report-windows-11-arm
+          name: report-${{ matrix.os }}
           path: native/report
 
   unix:
@@ -283,7 +290,9 @@ jobs:
           if [ "$RUNNER_OS" = macOS ]; then echo "NASMENV=!--before!build_version macos,11,0" >> "$GITHUB_ENV"; fi
       - name: What the libraries are built from
         id: libraries
-        run: echo "key=$(python3 -I third_party/build_deps.py --key)" | tee -a "$GITHUB_OUTPUT"
+        run: |
+          echo "key=$(python3 -I third_party/build_deps.py --key)" | tee -a "$GITHUB_OUTPUT"
+          echo "rust=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
       - name: Libraries, kept
         id: kept
         uses: actions/cache/restore@v6
@@ -303,6 +312,17 @@ jobs:
           path: native/third_party/out
           key: libraries-${{ matrix.os }}-${{ matrix.glibc }}-${{ steps.libraries.outputs.key }}
 
+      # The crates of others, as cargo built them: only what is ours is built anew.
+      - name: Crates, kept
+        id: crates
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            native/target/quick/release/build/*
+            native/target/release/build/*
+            !native/target/quick/release/build/dfv_*
+            !native/target/release/build/dfv_*
+          key: crates-${{ matrix.os }}-${{ matrix.glibc }}-${{ steps.libraries.outputs.rust }}-${{ hashFiles('native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}
       - name: Build the tests
         run: python3 ci/run_tests.py build
       - uses: actions/download-artifact@v8
@@ -317,6 +337,16 @@ jobs:
         id: program
         if: ${{ !cancelled() }}
         run: time cargo build -p dfv_app --release --locked
+      - name: Keep the crates
+        if: ${{ !cancelled() && steps.program.outcome == 'success' && steps.crates.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            native/target/quick/release/build/*
+            native/target/release/build/*
+            !native/target/quick/release/build/dfv_*
+            !native/target/release/build/dfv_*
+          key: ${{ steps.crates.outputs.cache-primary-key }}
       - name: The program over all fixtures
         if: ${{ !cancelled() && steps.program.outcome == 'success' }}
         run: python3 ci/sweep.py check target/release/dfv_app --report report/sweep.json
@@ -337,7 +367,7 @@ jobs:
 
   report:
     name: report
-    needs: [windows, windows-arm, unix]
+    needs: [on-windows, unix]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10

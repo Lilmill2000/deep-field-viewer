@@ -332,6 +332,9 @@ impl Given {
         if self.subsampling.is_some() && format != "jpeg" {
             return Err(Usage(words::subsampling_jpeg_only()));
         }
+        if self.box_.is_none() && self.angle.is_some_and(|a| a != 0.0) {
+            return Err(Usage(words::angle_needs_a_crop()));
+        }
         if self.testing.webp_refuse && format != "webp" {
             return Err(Usage(words::webp_refuse_webp_only()));
         }
@@ -884,7 +887,7 @@ mod tests {
     #[test]
     fn angle() {
         for (v, a) in [("0", 0.0), ("-45", -45.0), ("12.5", 12.5), ("1e-7", 1e-7), ("360.25", 360.25)] {
-            assert_eq!(convert(&["convert", "a", "b.png", "--angle", v]).angle, a);
+            assert_eq!(convert(&["convert", "a", "b.png", "--crop", "0,0,9,9", "--angle", v]).angle, a);
         }
     }
 
@@ -954,7 +957,7 @@ mod tests {
     fn options_anywhere_and_double_dash() {
         let c = convert(&["convert", "--quality", "80", "a.png", "--ppi", "300", "b.jpg", "--trace"]);
         assert_eq!((c.input, c.output, c.quality, c.ppi, c.trace), (os("a.png"), os("b.jpg"), Some(80), Some(300.0), true));
-        let c = convert(&["convert", "--angle", "-30", "--", "-in.png", "-out.png"]);
+        let c = convert(&["convert", "--box", "5,5,9,9", "--angle", "-30", "--", "-in.png", "-out.png"]);
         assert_eq!((c.input, c.output, c.angle, c.format), (os("-in.png"), os("-out.png"), -30.0, "png"));
         // A lone '-' is a file name.
         assert_eq!(convert(&["convert", "-", "b.png"]).input, os("-"));
@@ -1147,6 +1150,11 @@ mod tests {
 
     #[test]
     fn usage_bad_angle() {
+        let many: &[&str] = &["convert", "a", "--to", "png", "--out", "o", "--angle", "90"];
+        for args in [&["convert", "a", "b.png", "--angle", "90"][..], many] {
+            assert_eq!(err(args), "dfv_app: --angle needs --crop or --box. See dfv_app --help.");
+        }
+        assert_eq!(convert(&["convert", "a", "b.png", "--angle", "0"]).angle, 0.0);
         for v in ["inf", "-inf", "nan", "ten", "", "1e400"] {
             assert_eq!(
                 err(&["convert", "a", "b.png", "--angle", v]),

@@ -64,6 +64,23 @@ pub struct Options<'a> {
     pub ppm: u32,
     /// Most bytes in flight (see the top of this file).
     pub in_flight: usize,
+    /// Who gives the rows and is told how far the work is.
+    pub watch: Option<&'a dyn Watch>,
+}
+
+/// For a caller whose rows come as they are asked for, or who shows a bar.
+/// Called on the workers' threads.
+pub trait Watch: Sync {
+    /// Rows `y0..y1` are about to be read: false when they can't be had, and
+    /// the encode ends with `Stop::Failed`.
+    fn need(&self, _y0: usize, _y1: usize) -> bool {
+        true
+    }
+    /// The slab of rows `y0..y1` has been read: it comes back to them no more.
+    fn read(&self, _y0: usize, _y1: usize) {}
+    /// So many more bytes of the file's rows (each a byte longer than the
+    /// pixels') are compressed.
+    fn done(&self, _bytes: usize) {}
 }
 
 pub const DEFAULT_EFFORT: i32 = 5;
@@ -118,6 +135,7 @@ impl Default for Options<'_> {
             icc: None,
             ppm: 0,
             in_flight: IN_FLIGHT,
+            watch: None,
         }
     }
 }
@@ -348,6 +366,15 @@ impl<'a> Worker<'a> {
             filter::filter_slab(self.level, src.px, self.o.filter, src.ptr.offset(y0 as isize * src.pitch), src.pitch, stride, rows,
                                 &mut self.filtered, self.scratch.as_mut().unwrap());
         }
+        if let Some(watch) = self.o.watch {
+            watch.read(y0, y1);
+        }
+        let watch = self.o.watch;
+        let told = |bytes| {
+            if let Some(watch) = watch {
+                watch.done(bytes);
+            }
+        };
         let adler = zl::adler32(&self.filtered);
         let mut chunk = Pieces::new(n + 64);
         chunk.put(&[0, 0, 0, 0])?;
@@ -370,13 +397,14 @@ impl<'a> Worker<'a> {
                 let parts = self.filtered.len().div_ceil(run);
                 for (j, part) in self.filtered.chunks(run).enumerate() {
                     chunk.huffman(part, self.o.huff_block, last && j + 1 == parts)?;
+                    told(part.len());
                 }
             }
             Codec::Zlib => {
                 // Given up half-way when the encode is stopped: the slab is then never written.
                 let filtered = std::mem::take(&mut self.filtered);
                 let stop = self.stop;
-                let done = self.deflater().and_then(|d| d.try_run(&filtered, last, &mut chunk, Some(stop)));
+                let done = self.deflater().and_then(|d| d.try_run_told(&filtered, last, &mut chunk, stop, &told));
                 self.filtered = filtered;
                 done?;
             }
@@ -389,6 +417,7 @@ impl<'a> Worker<'a> {
                     head[3..].copy_from_slice(&(!(part.len() as u16)).to_le_bytes());
                     chunk.put(&head)?;
                     chunk.put(part)?;
+                    told(part.len());
                 }
             }
             Codec::Auto => unreachable!(),
@@ -532,8 +561,11 @@ pub fn encode(
         let never = AtomicBool::new(false);
         let mut worker = Worker::new(o, level, &never, stride);
         for i in 0..n_slabs {
-            let y0 = i * rows_per;
-            let slab = worker.slab(src, y0, (y0 + rows_per).min(h), i == 0, i + 1 == n_slabs)?;
+            let (y0, y1) = (i * rows_per, ((i + 1) * rows_per).min(h));
+            if o.watch.is_some_and(|w| !w.need(y0.saturating_sub(1), y1)) {
+                return Err(Stop::Failed);
+            }
+            let slab = worker.slab(src, y0, y1, i == 0, i + 1 == n_slabs)?;
             adler = zl::adler32_combine(adler, slab.adler, slab.raw);
             stats.lz_slabs += slab.lz as usize;
             for piece in slab.chunk.iter() {
@@ -601,8 +633,13 @@ pub fn encode(
                             q = shared.room.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    let y0 = i * rows_per;
-                    let made = worker.slab(src, y0, (y0 + rows_per).min(h), i == 0, i + 1 == n_slabs);
+                    let (y0, y1) = (i * rows_per, ((i + 1) * rows_per).min(h));
+                    // (The filters look at the row above.)
+                    if o.watch.is_some_and(|w| !w.need(y0.saturating_sub(1), y1)) {
+                        shared.halt();
+                        return;
+                    }
+                    let made = worker.slab(src, y0, y1, i == 0, i + 1 == n_slabs);
                     let mut q = lock(&shared.queue);
                     q.busy -= 1;
                     let slab = match made {
@@ -642,7 +679,7 @@ pub fn encode(
                     if shared.stop.load(Ordering::Relaxed) {
                         break None;
                     }
-                    let (guard, wait) = shared.ready.wait_timeout(q, pool::TICK).unwrap_or_else(|e| e.into_inner());
+                    let (guard, wait) = shared.ready.wait_timeout(q, pool::TICK / 4).unwrap_or_else(|e| e.into_inner());
                     q = guard;
                     if wait.timed_out() && q.done[i].is_none() && !poll(None) {
                         break None;

@@ -14,7 +14,7 @@ fn help_prints_the_usage_and_succeeds() {
         let text = String::from_utf8(out.stdout).unwrap();
         assert!(text.contains("Usage:"), "{text}");
         for option in ["--runs N", "--warmup N", "--threads N", "--ram BYTES", "--dump OUT.raw",
-                       "--no-check", "--label NAME", "--folder DIR"] {
+                       "--no-check", "--label NAME", "--folder DIR", "--webp-stages", "--frames"] {
             assert!(text.contains(option), "{option} missing from:\n{text}");
         }
     }

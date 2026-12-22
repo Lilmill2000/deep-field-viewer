@@ -28,7 +28,7 @@ use crate::budget::Budget;
 use crate::error::Error;
 use crate::mapped::Mapped;
 use crate::messages;
-use crate::sink::{Frame, RowSink, Upright};
+use crate::sink::{RowSink, Upright};
 use crate::sniff::Kind;
 use crate::store::{Fill, Header, Outcome, Plan, Store};
 use crate::text::round4;
@@ -593,10 +593,11 @@ pub(crate) fn load(store: &Store, png: &AnyPng, sink: &dyn RowSink) -> Result<Ou
             .as_frame()
             .ok_or_else(|| Error::internal("a picture stored turned can only be loaded into a Frame"))?;
         let upright = Upright::new(frame, h.turn, sw, sh)?;
-        let stored = Frame::new(sw, sh)?;
+        let stored = store.whole_buffer(sw, sh)?;
         let rows = stored.direct(0, sh).ok_or_else(|| Error::internal("a new frame refused its rows"))?;
         let warning = decode_into(store, png, rows.data, row, sw, sh, false)?;
-        upright.put(0, rows.data, row)?;
+        drop(rows);
+        store.turn_whole(&stored, &upright)?;
         warning
     };
     if status.cancelled() {

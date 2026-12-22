@@ -327,7 +327,11 @@ pub(crate) fn plan_array(path: &Path, kind: Kind, budget: Budget) -> Result<Opti
                 qoi::read(&data, budget).map(|d| Got::Decoded(d, "QOI via imagecodecs".into()))
             }
             Kind::Bmp => {
-                slurp_room(&data, budget, name)?;
+                // (One of which bands are read is never held whole, where a
+                // picture may be held reduced.)
+                if !(crate::how::asked().held && bmp::info(&data).is_ok_and(|info| bmp::bands_read(&info))) {
+                    slurp_room(&data, budget, name)?;
+                }
                 match bmp::checked(&data, budget) {
                     Ok(info) if bmp::bands_read(&info) => return Ok(Got::BmpBands(BmpBands { data, info })),
                     Ok(info) => bmp::decoded(&data, &info, budget).map(|d| Got::Decoded(d, "BMP via imagecodecs".into())),
@@ -377,8 +381,11 @@ pub(crate) fn plan_array(path: &Path, kind: Kind, budget: Budget) -> Result<Opti
             header.how = "BMP via imagecodecs".to_string();
             // The rules `with_plan` puts the whole decode through (its
             // `Plan::Whole`, scratch 0), so that a picture there is no room
-            // for gets the same answer as before.
-            crate::store::whole_fits(&header, 0, budget)?;
+            // for gets the same answer as before, but where one may be held
+            // reduced, or read as it is saved.
+            if !crate::how::asked().held {
+                crate::store::whole_fits(&header, 0, budget)?;
+            }
             return Ok(Some((header, Plan::Bands { fill: Box::new(bands), scratch: 0 })));
         }
         Err(Refused::Said(_)) | Err(Refused::Unidentified) => {

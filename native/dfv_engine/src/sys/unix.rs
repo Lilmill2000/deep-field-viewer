@@ -73,6 +73,47 @@ pub unsafe fn drop_pages(ptr: *const u8, len: usize) {
     unsafe { libc::madvise(ptr as *mut c_void, len, libc::MADV_DONTNEED) };
 }
 
+/// Room for `len` bytes among this process's addresses, without memory behind
+/// it (`commit`). To be given back with `unreserve`.
+pub fn reserve(len: usize) -> io::Result<*mut u8> {
+    let kind = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE;
+    // SAFETY: a new mapping, wherever the system likes, that nothing may touch.
+    let ptr = unsafe { libc::mmap(null_mut(), len, libc::PROT_NONE, kind, -1, 0) };
+    if ptr == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(ptr.cast()) }
+}
+
+/// Have memory behind the pages of `ptr..ptr + len`: zeros where there was
+/// none. False when there is none to be had.
+///
+/// # Safety
+/// The range lies inside one `reserve`.
+pub unsafe fn commit(ptr: *mut u8, len: usize) -> bool {
+    let from = ptr as usize / page() * page();
+    // SAFETY: whole pages of the caller's own mapping.
+    len == 0 || unsafe { libc::mprotect(from as *mut c_void, ptr as usize + len - from, libc::PROT_READ | libc::PROT_WRITE) } == 0
+}
+
+/// Give the memory behind whole pages back; their addresses stay ours.
+///
+/// # Safety
+/// As `commit`; nothing uses what is there any more.
+pub unsafe fn decommit(ptr: *mut u8, len: usize) {
+    let kind = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE | libc::MAP_FIXED;
+    if len > 0 {
+        // SAFETY: a new mapping over pages of the caller's own.
+        unsafe { libc::mmap(ptr.cast(), len, libc::PROT_NONE, kind, -1, 0) };
+    }
+}
+
+/// Give back what `reserve` gave, with the memory behind it.
+///
+/// # Safety
+/// `ptr` and `len` are `reserve`'s, and nothing uses them any more.
+pub unsafe fn unreserve(ptr: *mut u8, len: usize) {
+    // SAFETY: the caller's promise.
+    unsafe { libc::munmap(ptr.cast(), len) };
+}
+
 /// The size of a page of memory (16 KiB on Apple's processors).
 pub fn page() -> usize {
     // SAFETY: only asks.
@@ -85,10 +126,11 @@ pub fn read_at(file: &File, buf: &mut [u8], at: u64) -> io::Result<usize> {
 }
 
 /// `len` zeroed bytes in a file without a name on the disk, mapped to be read
-/// and written, so that they needn't stay in memory. To be given back with `unmap`.
-pub fn scratch(len: usize) -> io::Result<*mut u8> {
+/// and written, so that they needn't stay in memory. To be given back with
+/// `unmap`. `beside`: a folder for it when those for such files won't do.
+pub fn scratch(len: usize, beside: Option<&Path>) -> io::Result<*mut u8> {
     guard();
-    let file = nameless(len)?;
+    let file = nameless(len, beside)?;
     let prot = libc::PROT_READ | libc::PROT_WRITE;
     // SAFETY: a new mapping, wherever the system likes, of an open file; it
     // keeps the file by itself.
@@ -104,13 +146,33 @@ pub fn scratch(len: usize) -> io::Result<*mut u8> {
 
 /// A new file of `len` zeros that no folder lists, with its room on the disk
 /// taken now: a full disk is an error here, not a fault while it is written.
-fn nameless(len: usize) -> io::Result<File> {
+fn nameless(len: usize, beside: Option<&Path>) -> io::Result<File> {
+    let temp = std::env::temp_dir();
     // (Linux keeps /tmp in memory on many systems, /var/tmp never.)
     #[cfg(target_os = "linux")]
-    let file = new_in(Path::new("/var/tmp")).or_else(|_| new_in(&std::env::temp_dir()))?;
+    let folders = [Some(Path::new("/var/tmp")), beside, Some(&temp)];
     #[cfg(target_os = "macos")]
-    let file = new_in(&std::env::temp_dir())?;
+    let folders = [Some(&*temp), beside];
+    let mut answer = Err(io::ErrorKind::NotFound.into());
+    for folder in folders.into_iter().flatten() {
+        if cfg!(target_os = "linux") && folder == temp && matches!(&answer, Err(e) if full(e)) {
+            break; // (memory again, perhaps)
+        }
+        match nameless_in(folder, len) {
+            Err(e) if matches!(&answer, Err(first) if !full(first)) => answer = Err(e),
+            Err(_) => {}
+            made => return made,
+        }
+    }
+    answer
+}
 
+fn full(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT))
+}
+
+fn nameless_in(folder: &Path, len: usize) -> io::Result<File> {
+    let file = new_in(folder)?;
     #[cfg(target_os = "linux")]
     // SAFETY: an open file of ours.
     let take = || unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, len as libc::off_t) };
@@ -683,7 +745,7 @@ mod tests {
     fn a_scratch_page_the_disk_has_no_room_for() {
         guard();
         let (page, len) = (page(), 16 * page());
-        let file = nameless(len).unwrap();
+        let file = nameless(len, None).unwrap();
         let prot = libc::PROT_READ | libc::PROT_WRITE;
         // SAFETY: a mapping of our own, used inside its length and given back once.
         unsafe {
@@ -707,7 +769,7 @@ mod tests {
         guard();
         let (row, rows) = (3 * page(), 16);
         let len = row * rows;
-        let file = nameless(len).unwrap();
+        let file = nameless(len, None).unwrap();
         let prot = libc::PROT_READ | libc::PROT_WRITE;
         // SAFETY: a mapping of our own, for one frame that ends before it.
         unsafe {
@@ -734,7 +796,7 @@ mod tests {
     #[test]
     fn a_read_just_past_the_end_of_a_file_cut_short() {
         let len = 2 * page() + 100;
-        let file = nameless(len).unwrap();
+        let file = nameless(len, None).unwrap();
         let p = map(&file, len).unwrap();
         file.set_len(0).unwrap();
         // SAFETY: inside the last page of the mapping, given back once.
@@ -747,7 +809,7 @@ mod tests {
 
     #[test]
     fn a_fault_that_comes_again_and_again_is_not_mended() {
-        let file = nameless(4 * page()).unwrap();
+        let file = nameless(4 * page(), None).unwrap();
         let p = map(&file, 4 * page()).unwrap();
         let m = MAPS.iter().find(|m| m.start.load(Ordering::Relaxed) == p as usize).unwrap();
         assert_eq!((0..2 * FAULTS).filter(|_| mend(m, p as usize + 5)).count(), FAULTS);

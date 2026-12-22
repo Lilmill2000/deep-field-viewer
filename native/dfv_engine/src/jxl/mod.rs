@@ -509,6 +509,8 @@ unsafe extern "C" fn jxl_free(user: *mut c_void, address: *mut c_void) {
 pub(crate) struct Workers<'a> {
     pub(crate) most: usize,
     pub(crate) cancel: &'a AtomicI32,
+    /// Told of every value done, on whichever thread it was.
+    pub(crate) done: Option<&'a (dyn Fn() + Sync)>,
 }
 
 impl Workers<'_> {
@@ -542,6 +544,9 @@ unsafe extern "C" fn on_the_pool(user: *mut c_void, opaque: *mut c_void, init: R
                     break;
                 }
                 run(step as *mut c_void, value, thread);
+                if let Some(done) = workers.done {
+                    done();
+                }
             }
         };
         match lease {
@@ -733,7 +738,7 @@ impl Whole for JxlWhole {
         // (Measured, on 28 threads: up to 5.3 times the frame and 110 MB.)
         let asks = out.len().saturating_mul(12).saturating_add(256 << 20);
         let left = (self.ram as usize).saturating_sub(out.len()).max(asks);
-        let got = with_memory(left, |memory| decode(&self.data, &self.head, out, memory, &Workers { most: workers, cancel }, rows));
+        let got = with_memory(left, |memory| decode(&self.data, &self.head, out, memory, &Workers { most: workers, cancel, done: None }, rows));
         if cancel.load(Ordering::Acquire) != 0 {
             return Err(Error::cancelled());
         }
@@ -809,7 +814,7 @@ mod tests {
         assert_eq!(says(1000, &|_| ()), ErrorKind::Unreadable);
         // Its own `new` threw std::bad_alloc.
         let never = AtomicI32::new(0);
-        let runner = Workers { most: 2, cancel: &never };
+        let runner = Workers { most: 2, cancel: &never, done: None };
         // SAFETY: the runner and the number outlive the call.
         let throw = |_: &Arc<Memory>| assert_eq!(unsafe { dfv_probe_jxl_throws(&runner.runner(), 0, &mut 0) }, -1);
         assert_eq!(says(1000, &throw), ErrorKind::Memory);

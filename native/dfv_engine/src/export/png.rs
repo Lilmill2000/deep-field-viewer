@@ -16,13 +16,16 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicI32;
 
-use dfv_core::api::{self, CoreError, PngPixels, PngWritten};
+use dfv_core::api::{self, CoreError, PngPixels, PngWatch, PngWritten};
 
 use crate::error::{Error, ErrorKind};
+use crate::export::follow::Source;
 use crate::export::formats::PNG_EFFORT;
 use crate::export::geometry::View;
-use crate::export::target;
-use crate::export::{CoreWhat, NotYet, Refusal};
+use crate::export::jpeg::Stop;
+use crate::export::progress::{Meter, Told};
+use crate::export::{target, Refusal};
+use crate::messages;
 use crate::rich::{Picture, Samples};
 
 /// `dfv_png_write`'s filter argument for the app's files (5: the best of
@@ -34,8 +37,8 @@ const CODEC: i32 = 0;
 /// What Python makes of a writer's refusal. `ERR_IO` is native.py's
 /// `OSError("The PNG file could not be written: ...")`; `ERR_MEMORY` is the
 /// MemoryError after which `write_png` falls back to its own Python writer,
-/// which native doesn't have (A.3 row 4); any other code is native.py's
-/// ValueError with dfv_core's words.
+/// which native doesn't have; any other code is native.py's ValueError with
+/// dfv_core's words.
 fn refusal(e: CoreError, cancel: &AtomicI32) -> Refusal {
     if e.code == dfv_core::CANCELLED || cancel.load(std::sync::atomic::Ordering::Acquire) != 0 {
         return Refusal::Cancelled;
@@ -45,8 +48,35 @@ fn refusal(e: CoreError, cancel: &AtomicI32) -> Refusal {
             ErrorKind::Os,
             format!("The PNG file could not be written: {}", e.message),
         )),
-        dfv_core::ERR_MEMORY => Refusal::NotYet(NotYet::Core { what: CoreWhat::PngWriter, words: e.message }),
+        dfv_core::ERR_MEMORY => Refusal::Words(Error::memory(messages::NO_MEMORY_SAVE)),
         _ => Refusal::Words(Error::value(e.message)),
+    }
+}
+
+/// What a stop of the PNG writer comes to.
+pub(super) fn refused(stop: Stop, cancel: &AtomicI32) -> Refusal {
+    match stop {
+        Stop::Core(e) => refusal(e, cancel),
+        other => super::jpeg::refusal(other, cancel),
+    }
+}
+
+/// The encoder's side of a `Source`.
+struct Rows<'a> {
+    pixels: &'a dyn Source,
+    done: Meter<'a>,
+}
+
+impl PngWatch for Rows<'_> {
+    fn need(&self, y0: usize, y1: usize) -> bool {
+        self.pixels.need(y0 as u32, y1 as u32).is_ok()
+    }
+    fn read(&self, y0: usize, y1: usize) {
+        // (With the row above, which the filters look at.)
+        self.pixels.read(y0.saturating_sub(1) as u32, y1 as u32);
+    }
+    fn done(&self, bytes: usize) {
+        self.done.add(bytes as u64);
     }
 }
 
@@ -60,23 +90,45 @@ pub fn write(
     threads: usize,
     cancel: &AtomicI32,
 ) -> Result<u64, Refusal> {
-    let icc = icc.filter(|p| !p.is_empty());
+    write_from(part, pixels, icc, ppi, threads, cancel, &|_| ()).map_err(|stop| refused(stop, cancel))
+}
+
+/// `write` from any source of rows that need not be waited for. On any stop
+/// the part is closed and removed before this returns.
+pub(super) fn write_from(
+    part: &Path,
+    pixels: &dyn Source,
+    icc: Option<&[u8]>,
+    ppi: f64,
+    threads: usize,
+    cancel: &AtomicI32,
+    told: Told,
+) -> Result<u64, Stop> {
+    let (w, h) = (pixels.width(), pixels.height());
+    // The slabs, as dfv_core cuts them.
+    let slab = api::png_rows_per(w);
     finished(part, cancel, |sink| {
-        api::png_write(
-            sink,
-            pixels.data,
-            pixels.stride,
-            pixels.w,
-            pixels.h,
-            icc,
-            ppi,
-            FILTER,
-            CODEC,
-            PNG_EFFORT as i32,
-            0,
-            pool_threads(threads),
-            cancel,
-        )
+        pixels.pass(&mut (0..h).step_by(slab as usize).map(|y| (y.saturating_sub(1), h.min(y + slab))));
+        let rows = Rows { pixels, done: Meter::new(told, h as u64 * (w as u64 * 3 + 1)) };
+        // SAFETY: a `Source`'s rows may be read where they are from `need` on, until `read`.
+        unsafe {
+            api::png_write_from(
+                sink,
+                pixels.first_row(),
+                pixels.stride(),
+                w,
+                h,
+                icc.filter(|p| !p.is_empty()),
+                ppi,
+                FILTER,
+                CODEC,
+                PNG_EFFORT as i32,
+                slab,
+                pool_threads(threads),
+                Some(&rows),
+                cancel,
+            )
+        }
     })
 }
 
@@ -109,6 +161,7 @@ pub fn write_rich(
     finished(part, cancel, |sink| {
         api::png_write_rich(sink, pixels, row, w, h, icc, ppi, FILTER, CODEC, PNG_EFFORT as i32, 0, pool_threads(threads), cancel)
     })
+    .map_err(|stop| refused(stop, cancel))
 }
 
 fn pool_threads(threads: usize) -> i32 {
@@ -149,19 +202,16 @@ fn finished(
     part: &Path,
     cancel: &AtomicI32,
     write: impl FnOnce(&mut dyn Write) -> Result<PngWritten, CoreError>,
-) -> Result<u64, Refusal> {
+) -> Result<u64, Stop> {
     // A stop asked for before the call: dfv_png_write makes no file at all.
     if cancel.load(std::sync::atomic::Ordering::Acquire) != 0 {
-        return Err(Refusal::Cancelled);
+        return Err(Stop::Cancelled);
     }
-    let file = match File::create(part) {
-        Ok(f) => f,
-        Err(e) => {
-            // dfv_png_write's own words for a file it can't make: "{path}: {error}".
-            let words = format!("{}: {e}", part.to_string_lossy());
-            return Err(refusal(CoreError { code: dfv_core::ERR_IO, message: words }, cancel));
-        }
-    };
+    let file = File::create(part).map_err(|e| {
+        // dfv_png_write's own words for a file it can't make: "{path}: {error}".
+        let words = format!("{}: {e}", part.to_string_lossy());
+        Stop::Core(CoreError { code: dfv_core::ERR_IO, message: words })
+    })?;
     let mut sink = Sink { file, held: [0; 4 << 10], n: 0 };
     let result = write(&mut sink);
     // The handle is closed before the file is removed or replaced.
@@ -170,7 +220,7 @@ fn finished(
         Ok(done) => Ok(done.bytes),
         Err(e) => {
             target::remove(part);
-            Err(refusal(e, cancel))
+            Err(Stop::Core(e))
         }
     }
 }

@@ -1057,3 +1057,52 @@ fn the_writer_holds_its_memory_in_bounds_and_asks_for_it() {
     let (file, _) = encode_to_vec(&noise, w, h, w * 3, &opts(filter::NONE, encode::Codec::Huffman, 256));
     assert!(read_back(&file, w * 3).unwrap().1 == noise);
 }
+
+/// P6-E1: rows that come as they are asked for. The buffer holds noise until
+/// `need`, and again once the slab has been read; the file is the plain one's.
+#[test]
+fn the_watcher_gives_the_rows_and_is_told_of_every_byte() {
+    use std::sync::atomic::AtomicUsize;
+    struct Rows<'a> {
+        from: &'a [u8],
+        to: usize,
+        row: usize,
+        stop_at: usize,
+        done: AtomicUsize,
+        read: AtomicUsize,
+    }
+    impl encode::Watch for Rows<'_> {
+        fn need(&self, y0: usize, y1: usize) -> bool {
+            for y in y0..y1 {
+                // SAFETY: inside the buffer the test holds; every writer writes the same bytes.
+                unsafe { std::ptr::copy_nonoverlapping(self.from[y * self.row..].as_ptr(), (self.to as *mut u8).add(y * self.row), self.row) };
+            }
+            y1 <= self.stop_at
+        }
+        fn read(&self, y0: usize, y1: usize) {
+            self.read.fetch_add(y1 - y0, Ordering::Relaxed);
+        }
+        fn done(&self, bytes: usize) {
+            assert!(bytes <= 256 << 10);
+            self.done.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+    let (w, h) = (900, 1100);
+    let px = picture(w, h, 5);
+    let encode = |src: *const u8, watch: Option<&dyn encode::Watch>, codec| {
+        let opts = encode::Options { codec, rows_per: 128, watch, ..encode::Options::default() };
+        let mut out = Vec::new();
+        encode::encode(&encode::Source { px: Pixels::Rgb8, ptr: src, pitch: (w * 3) as isize, w, h }, &opts, &mut |b| { out.extend_from_slice(b); Ok(()) }, &mut |_| true)
+            .map(|_| out)
+    };
+    for codec in [encode::Codec::Zlib, encode::Codec::Huffman, encode::Codec::Stored] {
+        let want = encode(px.as_ptr(), None, codec).unwrap();
+        let mut held = vec![0x55u8; px.len()];
+        let rows = |stop_at, to| Rows { from: &px, to, row: w * 3, stop_at, done: AtomicUsize::new(0), read: AtomicUsize::new(0) };
+        let all = rows(h, held.as_mut_ptr() as usize);
+        assert!(encode(held.as_ptr(), Some(&all), codec).unwrap() == want);
+        assert_eq!((all.done.into_inner(), all.read.into_inner()), (h * (w * 3 + 1), h));
+        let some = rows(500, held.as_mut_ptr() as usize);
+        assert!(matches!(encode(held.as_ptr(), Some(&some), codec), Err(encode::Stop::Failed)));
+    }
+}

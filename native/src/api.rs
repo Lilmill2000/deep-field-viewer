@@ -12,13 +12,13 @@ pub use crate::png::read::PngProbe;
 pub use crate::png::PngInfo;
 
 use crate::png::read::{dfv_png_decode_mem, dfv_png_probe_mem};
-use crate::affine::dfv_affine_rgb8;
+use crate::affine;
 use crate::jpeg::{dfv_jpeg_count, dfv_jpeg_optimal_table, dfv_jpeg_strip};
 use crate::png::dfv_png_read_slab;
 use crate::png::filter::Pixels;
 use crate::png::{encode, zl};
 use crate::pool::Hooks;
-use crate::resize::dfv_resize_rgb8;
+use crate::resize::{self, dfv_resize_rgb8};
 use crate::{dfv_half_rgb8, Fail, CANCELLED, ERR_ARGS, ERR_DATA, ERR_INTERNAL, ERR_IO, ERR_MEMORY, NO_ROOM, OK, WARNED};
 use libz_rs_sys as z;
 use std::any::Any;
@@ -551,6 +551,9 @@ pub fn jpeg_strip(
     Err(CoreError::new(NO_ROOM, "the native JPEG encoder ran out of room for a strip"))
 }
 
+/// Who gives `png_write_from` its rows, and is told how far it is.
+pub use crate::png::encode::Watch as PngWatch;
+
 /// What `png_write` wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PngWritten {
@@ -591,7 +594,41 @@ pub fn png_write(
     threads: i32,
     cancel: &AtomicI32,
 ) -> Result<PngWritten, CoreError> {
-    write_png(sink, Pixels::Rgb8, src, pitch, width, height, icc, ppi, filter, codec, level, rows_per, threads, cancel)
+    fits("PNG", src.len(), pitch, width as usize * 3, height as usize)?;
+    // SAFETY: `src` holds every row.
+    unsafe { png_write_from(sink, src.as_ptr(), pitch, width, height, icc, ppi, filter, codec, level, rows_per, threads, None, cancel) }
+}
+
+/// The rows of a slab when `png_write` is given 0 for them.
+pub fn png_rows_per(width: u32) -> u32 {
+    encode::default_rows_per((width as usize * 3).max(1)) as u32
+}
+
+/// `png_write`, from rows that need not be there yet: `watch` is asked for them
+/// before they are read (`PngWatch::need`).
+///
+/// # Safety
+/// `src` is where row 0 is or would be, and every row that `watch` says is
+/// there may be read until its slab has been (`PngWatch::read`); without a
+/// `watch`, all of them.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn png_write_from(
+    sink: &mut dyn Write,
+    src: *const u8,
+    pitch: usize,
+    width: u32,
+    height: u32,
+    icc: Option<&[u8]>,
+    ppi: f64,
+    filter: i32,
+    codec: i32,
+    level: i32,
+    rows_per: u32,
+    threads: i32,
+    watch: Option<&dyn PngWatch>,
+    cancel: &AtomicI32,
+) -> Result<PngWritten, CoreError> {
+    write_png(sink, Pixels::Rgb8, src, pitch, width, height, icc, ppi, filter, codec, level, rows_per, threads, watch, cancel)
 }
 
 /// The pixels `png_write_rich` takes: rows of samples, a pixel's opacity last
@@ -629,7 +666,9 @@ pub fn png_write_rich(
         PngPixels::Rgba16(s) => (Pixels::Rgba16, bytes_of(s), 2),
     };
     let pitch = pitch.checked_mul(sample).ok_or_else(|| CoreError::args(format!("PNG: rows {pitch} samples apart")))?;
-    write_png(sink, px, bytes, pitch, width, height, icc, ppi, filter, codec, level, rows_per, threads, cancel)
+    fits("PNG", bytes.len(), pitch, width as usize * px.size(), height as usize)?;
+    // SAFETY: `bytes` holds every row.
+    unsafe { write_png(sink, px, bytes.as_ptr(), pitch, width, height, icc, ppi, filter, codec, level, rows_per, threads, None, cancel) }
 }
 
 fn bytes_of(samples: &[u16]) -> &[u8] {
@@ -637,11 +676,13 @@ fn bytes_of(samples: &[u16]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(samples.as_ptr().cast(), std::mem::size_of_val(samples)) }
 }
 
+/// # Safety
+/// As `png_write_from`.
 #[allow(clippy::too_many_arguments)]
-fn write_png(
+unsafe fn write_png(
     sink: &mut dyn Write,
     px: Pixels,
-    src: &[u8],
+    src: *const u8,
     pitch: usize,
     width: u32,
     height: u32,
@@ -652,16 +693,16 @@ fn write_png(
     level: i32,
     rows_per: u32,
     threads: i32,
+    watch: Option<&dyn PngWatch>,
     cancel: &AtomicI32,
 ) -> Result<PngWritten, CoreError> {
     let w = to_i32("PNG", width)?;
     let h = to_i32("PNG", height)?;
-    fits("PNG", src.len(), pitch, width as usize * px.size(), height as usize)?;
     let rows_per = to_i32("PNG", rows_per)?;
     let icc = icc.filter(|p| !p.is_empty());
     run(|| {
         // From here on, dfv_png_write's own checks and options (png/mod.rs).
-        let (w, h) = crate::check_pixels("PNG", src.as_ptr(), pitch as isize, w as i64, h as i64, px.size() as i64)?;
+        let (w, h) = crate::check_pixels("PNG", src, pitch as isize, w as i64, h as i64, px.size() as i64)?;
         if !(0..=6).contains(&filter) {
             return Err(Fail::args(format!("PNG: there is no filter {filter}")));
         }
@@ -683,6 +724,7 @@ fn write_png(
             rows_per: rows_per as usize,
             icc,
             ppm: if ppm.is_finite() && ppm >= 0.5 && ppm < 2147483647.0 { ppm.round() as u32 } else { 0 },
+            watch,
             ..encode::Options::default()
         };
         let opts = if level >= 0 {
@@ -690,8 +732,8 @@ fn write_png(
         } else {
             encode::Options { level: -level, strategy: zl::Z_DEFAULT_STRATEGY, tune: [0; 4], ..opts }
         };
-        let source = encode::Source { px, ptr: src.as_ptr(), pitch: pitch as isize, w, h };
-        let hooks = Hooks { cancel: cancel as *const AtomicI32, progress: None, user: std::ptr::null_mut() };
+        let source = encode::Source { px, ptr: src, pitch: pitch as isize, w, h };
+        let hooks = hooks(cancel, None);
         if !hooks.poll(0.0) {
             return Err(Fail::new(CANCELLED, "cancelled"));
         }
@@ -781,6 +823,51 @@ pub fn resize_rgb8(
     }
 }
 
+/// Told how much of a call is done, 0 to 1, by the threads that do it.
+pub type Told<'a> = &'a (dyn Fn(f64) + Sync);
+
+fn hooks<'a>(cancel: &AtomicI32, told: Option<Told<'a>>) -> Hooks<'a> {
+    Hooks { cancel, progress: None, user: std::ptr::null_mut(), told }
+}
+
+/// The rows of a source of `src_h` that `resize_rows` reads for the output's
+/// rows `rows`, when its `dst_h` rows are made from the stretch `y .. y + h`.
+pub fn resize_source_rows(src_h: u32, y: f64, h: f64, dst_h: u32, rows: (u32, u32)) -> (u32, u32) {
+    resize::source_rows(src_h, y, h.min(src_h as f64 - y), dst_h, rows)
+}
+
+/// `resize_rgb8` with Lanczos3, for the output's rows `rows` only: they come
+/// out as in the whole. `dst` is the whole output; its other rows are left
+/// alone. `told` how much of these rows is done.
+///
+/// # Safety
+/// `src` is where row 0 of the source is or would be; the rows that
+/// `resize_source_rows` names must be there to be read. They lie outside `dst`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn resize_rows(
+    src: *const u8,
+    src_stride: usize,
+    src_w: u32,
+    src_h: u32,
+    crop: [f64; 4],
+    dst: &mut [u8],
+    dst_stride: usize,
+    dst_w: u32,
+    dst_h: u32,
+    rows: (u32, u32),
+    flags: u32,
+    threads: i32,
+    cancel: &AtomicI32,
+    told: Option<Told>,
+) -> Result<(), CoreError> {
+    let source = (src, src_stride as isize, to_i32("resize: source", src_w)?, to_i32("resize: source", src_h)?);
+    let (dw, dh) = (to_i32("resize: output", dst_w)?, to_i32("resize: output", dst_h)?);
+    fits("resize: output", dst.len(), dst_stride, dst_w as usize * 3, dst_h as usize)?;
+    let output = (dst.as_mut_ptr(), dst_stride as isize, dw, dh);
+    let code = run(|| resize::checked(source, crop, output, Some(rows), 0, flags, threads, (0, 0), &hooks(cancel, told)))?;
+    if code == OK { Ok(()) } else { Err(failed(code)) }
+}
+
 /// Affine resample of 8-bit RGB with Catmull-Rom (`dfv_affine_rgb8`).
 ///
 /// `m` maps an output pixel index to a source one (pixel k centred on k):
@@ -801,6 +888,26 @@ pub fn affine_rgb8(
     threads: i32,
     cancel: &AtomicI32,
 ) -> Result<(), CoreError> {
+    affine_rgb8_told(src, src_stride, src_w, src_h, dst, dst_stride, dst_w, dst_h, m, flags, threads, cancel, None)
+}
+
+/// `affine_rgb8`, with `told` how much is done.
+#[allow(clippy::too_many_arguments)]
+pub fn affine_rgb8_told(
+    src: &[u8],
+    src_stride: usize,
+    src_w: u32,
+    src_h: u32,
+    dst: &mut [u8],
+    dst_stride: usize,
+    dst_w: u32,
+    dst_h: u32,
+    m: &[f64; 6],
+    flags: u32,
+    threads: i32,
+    cancel: &AtomicI32,
+    told: Option<Told>,
+) -> Result<(), CoreError> {
     let (sw, sh) = (to_i32("affine: source", src_w)?, to_i32("affine: source", src_h)?);
     let (dw, dh) = (to_i32("affine: output", dst_w)?, to_i32("affine: output", dst_h)?);
     fits("affine: source", src.len(), src_stride, src_w as usize * 3, src_h as usize)?;
@@ -808,30 +915,10 @@ pub fn affine_rgb8(
     if overlap(src, dst) {
         return Err(CoreError::args("affine: the source and the output overlap"));
     }
-    // SAFETY: as resize_rgb8; `m` is six doubles.
-    let code = unsafe {
-        dfv_affine_rgb8(
-            src.as_ptr(),
-            src_stride as isize,
-            sw,
-            sh,
-            dst.as_mut_ptr(),
-            dst_stride as isize,
-            dw,
-            dh,
-            m.as_ptr(),
-            flags,
-            threads,
-            cancel.as_ptr() as *const i32,
-            None,
-            std::ptr::null_mut(),
-        )
-    };
-    if code == OK {
-        Ok(())
-    } else {
-        Err(failed(code))
-    }
+    let source = (src.as_ptr(), src_stride as isize, sw, sh);
+    let output = (dst.as_mut_ptr(), dst_stride as isize, dw, dh);
+    let code = run(|| affine::checked(source, output, Some(m), flags, threads, &hooks(cancel, told)))?;
+    if code == OK { Ok(()) } else { Err(failed(code)) }
 }
 
 /// A zlib inflate stream that is ended when dropped.

@@ -88,7 +88,8 @@ impl HuffmanTree {
         let table_bits = (max_length as u16).min(u16::from(MAX_TABLE_BITS));
         let table_size = (1 << table_bits) as usize;
         let table_mask = table_size as u16 - 1;
-        let mut primary_table = vec![0; table_size];
+        let mut primary_table = super::room(table_size)?; // DFV CHANGE (there can be 65,536 of them)
+        primary_table.resize(table_size, 0);
 
         // Sort the symbols by code length.
         let mut next_index = offsets;

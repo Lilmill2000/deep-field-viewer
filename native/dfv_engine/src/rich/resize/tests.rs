@@ -450,7 +450,7 @@ fn plain_pictures_come_out_as_on_the_plain_road() {
                 ([100.0, 90.0, 260.0, 170.0], 45.0, 700, 458),
             ] {
                 let got = turned(&from, b, angle, out_w, out_h, linear, 4, &GO).unwrap();
-                let Ok(want) = geometry::native_turned(&view, b, angle, out_w, out_h, linear, 4, &GO) else { panic!() };
+                let want = geometry::native_turned(&view, b, angle, (out_w, out_h), linear, 4);
                 near(&format!("turned by {angle} to {out_w}, linear {linear}"), got, want);
             }
         }

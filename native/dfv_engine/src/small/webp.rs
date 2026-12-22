@@ -41,6 +41,8 @@
 //! Pillow's, which depends on the first chunk (Pillow's `_accept`): `VP8 `,
 //! `VP8L` or `VP8X` reach its decoder, which can't be made; anything else
 //! is a file Pillow can't identify, named in Python's `repr` ([`cant_open`]).
+//!
+//! The frames of an animation are read by [`frames`], at the end of this file.
 
 use std::ops::Range;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -52,6 +54,7 @@ use std::time::Duration;
 
 use image_webp::dfv::{self, Above, Filter, FilterWin, MbInfo, Parser, Recon, FUV_STRIDE, FY_STRIDE, MB_COEFFS};
 
+use crate::anim::{self, After, Alpha, Canvas, Info, Rect, Shown};
 use crate::budget::Budget;
 use crate::error::{Error, ErrorKind};
 use crate::mapped::Mapped;
@@ -60,7 +63,7 @@ use crate::paths;
 use crate::sniff::Kind;
 use crate::store::{whole_fits, Header, Plan, RowsDone, Whole};
 use crate::text;
-use crate::work::panic_error;
+use crate::work::{panic_error, spread, workers_for_in};
 use crate::{BAND, PAGE};
 
 // -----------------------------------------------------------------------------
@@ -121,6 +124,25 @@ struct FrameRec {
     lossless: bool,
     frame_num: u32,
     complete: bool,
+}
+
+impl FrameRec {
+    /// The frame in `data`, the file it was found in.
+    fn image(&self, data: &[u8]) -> Option<Image> {
+        let (start, size) = self.image?;
+        let image = Image {
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+            data: start + 8..start + 8 + u32::from_le_bytes(data[start + 4..start + 8].try_into().ok()?) as usize,
+            lossless: self.lossless,
+            alpha: self.alpha.map(|(s, n)| s + 8..s + 8 + (u32::from_le_bytes(data[s + 4..s + 8].try_into().unwrap()) as usize).min(n - 8)),
+            has_alpha: self.has_alpha,
+        };
+        debug_assert!(image.data.end <= start + size);
+        Some(image)
+    }
 }
 
 /// libwebp's `MemBuffer` for a whole file: `buf` ends at the RIFF's end.
@@ -480,19 +502,7 @@ pub fn demux(data: &[u8]) -> Option<Demuxed> {
         return None;
     }
     let (width, height) = d.canvas?;
-    let f = &d.frames[0];
-    let (start, size) = f.image?;
-    let first = Image {
-        x: f.x,
-        y: f.y,
-        width: f.width,
-        height: f.height,
-        data: start + 8..start + 8 + u32::from_le_bytes(data[start + 4..start + 8].try_into().ok()?) as usize,
-        lossless: f.lossless,
-        alpha: f.alpha.map(|(s, n)| s + 8..s + 8 + (u32::from_le_bytes(data[s + 4..s + 8].try_into().unwrap()) as usize).min(n - 8)),
-        has_alpha: f.has_alpha,
-    };
-    debug_assert!(first.data.end <= start + size);
+    let first = d.frames[0].image(data)?;
     Some(Demuxed {
         width,
         height,
@@ -553,6 +563,14 @@ fn cant_open(path: &Path, data: &[u8]) -> Error {
 /// Python's words when libvips opened the file and its pixels could not be read.
 fn cant_read() -> Error {
     Error::damaged(messages::damaged_said("unable to read pixels"))
+}
+
+/// `cant_read`, but for a lack of memory.
+fn undecoded(e: image_webp::DecodingError) -> Error {
+    match e {
+        image_webp::DecodingError::MemoryLimitExceeded => Error::memory(messages::NO_MEMORY_TO_READ),
+        _ => cant_read(),
+    }
 }
 
 /// `_vips_decode_memory`: what libvips' decoder holds besides the levels.
@@ -629,7 +647,7 @@ impl WholeWebp {
             // flag and VP8L alpha bit disagree goes by the flag).
             if f.lossless {
                 let mut rgba = rgba_scratch(fw, fh)?;
-                dfv::decode_lossless(data, f.width, f.height, &mut rgba).map_err(|_| cant_read())?;
+                dfv::decode_lossless(data, f.width, f.height, &mut rgba).map_err(undecoded)?;
                 for (o, p) in out.chunks_exact_mut(3).zip(rgba.chunks_exact(4)) {
                     if d.alpha_flag {
                         for k in 0..3 {
@@ -659,7 +677,7 @@ impl WholeWebp {
         rgb.truncate(fw * fh * 3);
         if f.lossless {
             let mut rgba = rgba_scratch(fw, fh)?;
-            dfv::decode_lossless(data, f.width, f.height, &mut rgba).map_err(|_| cant_read())?;
+            dfv::decode_lossless(data, f.width, f.height, &mut rgba).map_err(undecoded)?;
             for (o, p) in rgb.chunks_exact_mut(3).zip(rgba.chunks_exact(4)) {
                 for k in 0..3 {
                     o[k] = flat(p[k], p[3], PAGE[k]);
@@ -684,16 +702,17 @@ impl WholeWebp {
 
 /// `4 * w * h` zeroed bytes, or Python's words for no memory.
 fn rgba_scratch(w: usize, h: usize) -> Result<Vec<u8>, Error> {
-    let n = w * h * 4;
-    let mut v = Vec::new();
-    v.try_reserve_exact(n).map_err(|_| Error::memory(messages::NO_MEMORY_TO_READ))?;
-    v.resize(n, 0);
-    Ok(v)
+    anim::zeroed(w * h * 4)
 }
 
 /// The `ALPH` payload's plane (`w * h`), or the load's failure.
 fn alpha_plane(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>, Error> {
-    dfv::decode_alpha(data, w as u16, h as u16).map_err(|_| cant_read())
+    // (One that was compressed keeps the room it was decoded in, until the rows
+    // have it: to give that back early means to ask for memory once more.)
+    let mut a = Vec::new();
+    dfv::decode_alpha(data, w as u32, h as u32, &mut a).map_err(undecoded)?;
+    a.truncate(w * h);
+    Ok(a)
 }
 
 impl Whole for WholeWebp {
@@ -1001,14 +1020,32 @@ unsafe fn mb_two(g: &Geo, filter: Filter, cur: &Slot, prev: Option<&Slot>, info:
     }
 }
 
-/// The RGB rows of macroblock row `r` (luma rows `16r..` of the frame) into
-/// `out` (those rows, packed), laid on PAGE with `alpha` (the frame's plane)
-/// when given. `slot(k)`: the slot of macroblock row k.
+/// Where a frame's pixels go.
+#[derive(Clone, Copy)]
+enum Lay<'a> {
+    /// RGB, rows packed, laid on PAGE with the frame's alpha plane when given.
+    Page(Option<&'a [u8]>),
+    /// Into the canvas of an animation: its rows that the frame covers.
+    Canvas(&'a Laid<'a>),
+}
+
+impl Lay<'_> {
+    /// Bytes from row to row of `out`, for a frame `w` wide.
+    fn stride(&self, w: usize) -> usize {
+        match self {
+            Lay::Page(_) => w * 3,
+            Lay::Canvas(laid) => laid.cw * 4,
+        }
+    }
+}
+
+/// The colours of macroblock row `r` (luma rows `16r..` of the frame) into
+/// `out` (those rows), as `lay` says. `slot(k)`: the slot of macroblock row k.
 ///
 /// # Safety
 /// Rows r - 1 (if any), r and r + 1 (if any) are through stage two, and
 /// nothing writes the bytes read (`Slot`'s rules).
-unsafe fn rgb_rows<'s>(g: &Geo, r: usize, slot: impl Fn(usize) -> &'s Slot, out: &mut [u8], alpha: Option<&[u8]>) {
+unsafe fn rgb_rows<'s>(g: &Geo, r: usize, slot: impl Fn(usize) -> &'s Slot, out: &mut [u8], lay: Lay) {
     let (w, h) = (g.w, g.h);
     let cwr = w.div_ceil(2);
     let chroma = |c: usize| {
@@ -1016,7 +1053,9 @@ unsafe fn rgb_rows<'s>(g: &Geo, r: usize, slot: impl Fn(usize) -> &'s Slot, out:
         (s.row(g, 1, c % 8, 0, cwr), s.row(g, 2, c % 8, 0, cwr))
     };
     let s = slot(r);
-    for (j, line) in out.chunks_exact_mut(3 * w).enumerate() {
+    // A frame's row before it is laid over the canvas's.
+    let mut row = vec![0; if matches!(lay, Lay::Canvas(l) if l.over) { 4 * w } else { 0 }];
+    for (j, line) in out.chunks_exact_mut(lay.stride(w)).enumerate() {
         let yy = 16 * r + j;
         let (c1, c2) = dfv::chroma_rows(yy, h);
         let (u1, v1) = chroma(c1);
@@ -1027,7 +1066,23 @@ unsafe fn rgb_rows<'s>(g: &Geo, r: usize, slot: impl Fn(usize) -> &'s Slot, out:
             }
             None => (None, None),
         };
-        dfv::rgb_row(s.row(g, 0, j, 0, w), u1, v1, u2, v2, line);
+        let luma = s.row(g, 0, j, 0, w);
+        let alpha = match lay {
+            Lay::Page(alpha) => alpha,
+            Lay::Canvas(laid) => {
+                let px = if laid.over { &mut row[..] } else { laid.part(line) };
+                dfv::rgba_row(luma, u1, v1, u2, v2, px);
+                match laid.alpha {
+                    Some(a) => px.chunks_exact_mut(4).zip(&a[yy * w..]).for_each(|(p, &a)| p[3] = a),
+                    None => px.chunks_exact_mut(4).for_each(|p| p[3] = 255),
+                }
+                if laid.over {
+                    laid.put(yy, &row, line);
+                }
+                continue;
+            }
+        };
+        dfv::rgb_row(luma, u1, v1, u2, v2, line);
         if let Some(a) = alpha {
             for (p, &a) in line.chunks_exact_mut(3).zip(&a[yy * w..(yy + 1) * w]) {
                 if a != 255 {
@@ -1074,7 +1129,7 @@ struct Shared<'a> {
     stop: AtomicBool,
     cancel: &'a AtomicI32,
     chunks: Vec<Mutex<Option<&'a mut [u8]>>>,
-    alpha: Option<&'a [u8]>,
+    lay: Lay<'a>,
     rows_done: &'a (dyn Fn(usize) + Sync),
 }
 
@@ -1176,7 +1231,7 @@ impl Shared<'_> {
         // SAFETY: rows r - 1 to r + 1 are through stage two (the caller
         // finished row r + 1, or r is the last row), and none of the bytes
         // read is written by anyone now (Slot).
-        unsafe { rgb_rows(&self.g, r, |k| self.slot(k), out, self.alpha) };
+        unsafe { rgb_rows(&self.g, r, |k| self.slot(k), out, self.lay) };
         let mut s = self.lock();
         s.rgb[r] = true;
         let before = s.rgb_upto;
@@ -1284,9 +1339,26 @@ pub fn decode_vp8(
     workers: usize,
     rows_done: &(dyn Fn(usize) + Sync),
 ) -> Result<(), Error> {
+    decode_vp8_into(data, out, Lay::Page(alpha), cancel, workers, rows_done)
+}
+
+/// `decode_vp8`, its pixels laid into `out` as `lay` says.
+fn decode_vp8_into(
+    data: &[u8],
+    out: &mut [u8],
+    lay: Lay,
+    cancel: &AtomicI32,
+    workers: usize,
+    rows_done: &(dyn Fn(usize) + Sync),
+) -> Result<(), Error> {
     let mut parser = Parser::new(data).map_err(|_| cant_read())?;
     let g = Geo::new(usize::from(parser.width), usize::from(parser.height));
-    if g.w == 0 || g.h == 0 || out.len() != g.w * g.h * 3 || alpha.is_some_and(|a| a.len() < g.w * g.h) {
+    let (stride, alpha) = match lay {
+        Lay::Page(alpha) => (lay.stride(g.w), alpha),
+        Lay::Canvas(laid) if (laid.at.w as usize, laid.at.h as usize) == (g.w, g.h) => (lay.stride(g.w), laid.alpha),
+        Lay::Canvas(_) => return Err(cant_read()),
+    };
+    if g.w == 0 || g.h == 0 || out.len() != g.h * stride || alpha.is_some_and(|a| a.len() < g.w * g.h) {
         return Err(cant_read());
     }
     let helpers = workers.saturating_sub(1).min(HELPERS).min(g.mb_h.saturating_sub(1));
@@ -1302,8 +1374,8 @@ pub fn decode_vp8(
         waiter: (0..g.mb_h).map(|_| Mutex::new(None)).collect(),
         stop: AtomicBool::new(false),
         cancel,
-        chunks: out.chunks_mut(16 * g.w * 3).map(|c| Mutex::new(Some(c))).collect(),
-        alpha,
+        chunks: out.chunks_mut(16 * stride).map(|c| Mutex::new(Some(c))).collect(),
+        lay,
         rows_done,
     };
     let sh = &shared;
@@ -1416,7 +1488,7 @@ pub fn stage_two_alone(p: &mut Parsed, out: &mut [u8]) {
         let mut colour = |r: usize| {
             let out = chunks[r].take().expect("each row once");
             // SAFETY: one thread; rows r - 1 to r + 1 are done.
-            unsafe { rgb_rows(&g, r, |k| &ring[k % 3], out, None) };
+            unsafe { rgb_rows(&g, r, |k| &ring[k % 3], out, Lay::Page(None)) };
         };
         if y > 0 {
             colour(y - 1);
@@ -1424,6 +1496,341 @@ pub fn stage_two_alone(p: &mut Parsed, out: &mut [u8]) {
         if y + 1 == g.mb_h {
             colour(y);
         }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// The frames of an animation (P6-F8; the contract is `anim`'s).
+//
+// libwebp's `WebPAnimDecoder` (src/demux/anim_decode.c), which Pillow reads
+// animations with and whose picture browsers show: a frame's pixels are laid
+// over the canvas or take its place, its part may be cleared afterwards, and
+// the file's background colour is never looked at. libwebp keeps two canvases
+// and copies them whole for every frame; here is one, changed where the frame
+// lies. Unlike Pillow, which goes by the file's alpha flag, a canvas that is
+// see-through in places is said to be so whatever the flag says, as in Chrome.
+
+/// A frame as the file tells it.
+struct AnmFrame {
+    image: Image,
+    ms: u32,
+    /// Laid over the canvas; else it takes the canvas's place, see-through or not.
+    over: bool,
+    /// Its part is cleared before the next.
+    clears: bool,
+    /// The place after its chunk.
+    end: usize,
+}
+
+impl AnmFrame {
+    fn at(&self) -> Rect {
+        Rect { x: self.image.x, y: self.image.y, w: self.image.width, h: self.image.height }
+    }
+}
+
+/// The chunks of an animation from `at` on; None when nothing whole is left.
+/// `buf` ends with the RIFF, or with the file when that is cut short.
+fn next_chunk(buf: &[u8], at: usize) -> Option<(&[u8], Range<usize>, usize)> {
+    let tag = buf.get(at..at + 4)?;
+    let size = u32::from_le_bytes(buf.get(at + 4..at + 8)?.try_into().ok()?) as usize;
+    let end = at.checked_add(8)?.checked_add(size)?.checked_add(size & 1)?;
+    (end <= buf.len()).then(|| (tag, at + 8..at + 8 + size, end))
+}
+
+/// The frame in the ANMF chunk whose payload is `body` (with its padding, to
+/// `end`), by the demuxer's rules.
+fn anm_frame(buf: &[u8], body: Range<usize>, end: usize, flags: u32, canvas: (u32, u32)) -> Option<AnmFrame> {
+    let mut d = Demux {
+        mem: Mem { buf: &buf[..end], start: body.start },
+        is_ext: true,
+        flags,
+        canvas: Some(canvas),
+        frames: Vec::new(),
+        icc: None,
+        exif: None,
+    };
+    d.animation_frame((end - body.start) as u64).ok()?;
+    if !d.valid() {
+        return None;
+    }
+    let head = &buf[body.start..body.start + 16];
+    Some(AnmFrame {
+        image: d.frames[0].image(buf)?,
+        ms: u32::from_le_bytes([head[12], head[13], head[14], 0]),
+        over: head[15] & 2 == 0,
+        clears: head[15] & 1 != 0,
+        end,
+    })
+}
+
+/// How a frame's rows go into the canvas.
+struct Laid<'a> {
+    /// The frame's place, and the canvas's width.
+    at: Rect,
+    cw: usize,
+    alpha: Option<&'a [u8]>,
+    /// Laid over what is there; but not in the part just cleared, whose pixels
+    /// libwebp takes as they are (its blending with nothing isn't exact).
+    over: bool,
+    cleared: Rect,
+}
+
+impl Laid<'_> {
+    /// The frame's part of its row in `line`, the canvas's.
+    fn part<'l>(&self, line: &'l mut [u8]) -> &'l mut [u8] {
+        &mut line[self.at.x as usize * 4..][..self.at.w as usize * 4]
+    }
+
+    /// Row `y` of the frame, RGBA, into the canvas's row.
+    fn put(&self, y: usize, row: &[u8], line: &mut [u8]) {
+        let line = self.part(line);
+        if !self.over {
+            line.copy_from_slice(row);
+            return;
+        }
+        let c = self.cleared;
+        let bare = if (c.y..c.y + c.h).contains(&(self.at.y + y as u32)) {
+            let to = (c.x + c.w).saturating_sub(self.at.x).min(self.at.w) as usize;
+            (c.x.saturating_sub(self.at.x) as usize).min(to)..to
+        } else {
+            0..0
+        };
+        blend(&row[..bare.start * 4], &mut line[..bare.start * 4]);
+        line[bare.start * 4..bare.end * 4].copy_from_slice(&row[bare.start * 4..bare.end * 4]);
+        blend(&row[bare.end * 4..], &mut line[bare.end * 4..]);
+    }
+}
+
+/// `BlendPixelRowNonPremult`: RGBA `row` over `line`, neither premultiplied.
+fn blend(row: &[u8], line: &mut [u8]) {
+    for (s, d) in row.chunks_exact(4).zip(line.chunks_exact_mut(4)) {
+        let a = u32::from(s[3]);
+        if a == 255 {
+            d.copy_from_slice(s);
+        } else if a != 0 {
+            let below = (u32::from(d[3]) * (256 - a)) >> 8;
+            let all = a + below;
+            let scale = (1 << 24) / all;
+            for k in 0..3 {
+                d[k] = (((u32::from(s[k]) * a + u32::from(d[k]) * below) * scale) >> 24) as u8;
+            }
+            d[3] = all as u8;
+        }
+    }
+}
+
+/// A frame of this many pixels is laid into the canvas by one more thread.
+const LAY_PX: usize = 4 << 20;
+
+/// What the decoders take without asking, beside the canvas and the store: the
+/// rows between a lossy frame's two stages (`Slot`: under 1,280 bytes for 16
+/// pixels' width), tables, tasks. So before each frame it is seen whether it can be had.
+fn on_the_way(w: usize) -> usize {
+    (4 << 20) + w.div_ceil(16) * 1280 * SLOTS
+}
+
+/// The frame before, for the one to be drawn.
+#[derive(Clone, Copy)]
+struct Before {
+    at: Rect,
+    clears: bool,
+    /// The canvas holds nothing beside it.
+    alone: bool,
+}
+
+/// The frames of an animated WebP (`anim`).
+pub(crate) struct WebpFrames {
+    data: Mapped,
+    info: Info,
+    flags: u32,
+    /// The RIFF's end, or the file's.
+    len: usize,
+    /// The first chunk after the header, and the one to go on with.
+    first: usize,
+    at: usize,
+    canvas: Canvas,
+    /// One frame: its RGBA, or its opacity (and what that is decoded in).
+    store: Vec<u8>,
+    before: Option<Before>,
+    workers: usize,
+}
+
+/// The frames of the WebP at `path`; None when it has fewer than two whole ones.
+pub(crate) fn frames(path: &Path, budget: Budget) -> Result<Option<WebpFrames>, Error> {
+    WebpFrames::read(Mapped::open(path, budget.ram, "WebP")?, budget)
+}
+
+impl WebpFrames {
+    fn read(file: Mapped, budget: Budget) -> Result<Option<WebpFrames>, Error> {
+        let data = file.bytes();
+        if data.len() < 30 || &data[..4] != b"RIFF" || &data[8..16] != b"WEBPVP8X" {
+            return Ok(None);
+        }
+        let riff = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+        let len = riff.saturating_add(8).min(data.len());
+        let buf = &data[..len];
+        let Some((_, head, first)) = next_chunk(buf, 12).filter(|c| c.1.len() >= 10) else { return Ok(None) };
+        let head = &buf[head];
+        let flags = u32::from(head[0]);
+        if flags & ANIMATION_FLAG == 0 {
+            return Ok(None);
+        }
+        let side = |k: usize| 1 + u32::from_le_bytes([head[k], head[k + 1], head[k + 2], 0]);
+        let (w, h) = (side(4), side(7));
+        let mut alpha = Alpha::new(w, h);
+        let (mut at, mut frames, mut store) = (first, 0, 0);
+        let (mut loops, mut icc, mut exif) = (None, None, None);
+        while let Some((tag, body, end)) = next_chunk(buf, at) {
+            match tag {
+                b"ANIM" if body.len() >= 6 => _ = loops.get_or_insert(u16::from_le_bytes([buf[body.start + 4], buf[body.start + 5]])),
+                b"ICCP" if flags & ICCP_FLAG != 0 => _ = icc.get_or_insert(body),
+                b"EXIF" if flags & EXIF_FLAG != 0 => _ = exif.get_or_insert(body),
+                b"ANMF" => {
+                    // (The still picture's road refuses a file whose frames come before its ANIM.)
+                    if loops.is_none() {
+                        return Ok(None);
+                    }
+                    let Some(f) = anm_frame(buf, body, end, flags, (w, h)) else { break };
+                    alpha.frame(f.at(), f.image.has_alpha, !f.over, if f.clears { After::Clear } else { After::Stays });
+                    // (`draw`'s store, and the tables of a lossless frame's blocks of 4 x 4.)
+                    let px = u64::from(f.image.width) * u64::from(f.image.height);
+                    let straight = f.image.lossless && f.at() == Rect { x: 0, y: 0, w, h } && !(f.over && f.image.has_alpha);
+                    store = store.max(match &f.image.alpha {
+                        _ if straight => px,
+                        _ if f.image.lossless => 5 * px,
+                        Some(r) if dfv::alpha_is_plain(&buf[r.clone()]) => px,
+                        Some(_) => 5 * px,
+                        None => 0,
+                    });
+                    frames += 1;
+                }
+                _ => {}
+            }
+            at = end;
+        }
+        if frames < 2 {
+            return Ok(None);
+        }
+        anim::fits("WebP", w, h, store, budget)?;
+        let info = Info {
+            width: w,
+            height: h,
+            frames: Some(frames),
+            loops: loops.map_or(0, u32::from),
+            alpha: alpha.alpha,
+            turn: exif.map_or(1, |r| exif_turn(&buf[r])),
+            icc: icc.map(|r| buf[r].to_vec()),
+        };
+        let canvas = Canvas::new(&info);
+        Ok(Some(WebpFrames { data: file, info, flags, len, first, at: first, canvas, store: Vec::new(), before: None, workers: budget.workers }))
+    }
+
+    /// The next frame; None after the last.
+    fn find(&self) -> Result<Option<AnmFrame>, Error> {
+        let buf = &self.data[..self.len];
+        let mut at = self.at;
+        while let Some((tag, body, end)) = next_chunk(buf, at) {
+            if tag == b"ANMF" {
+                let f = anm_frame(buf, body, end, self.flags, (self.info.width, self.info.height));
+                return f.map(Some).ok_or_else(cant_read);
+            }
+            at = end;
+        }
+        let whole = at == buf.len() && u64::from(u32::from_le_bytes(self.data[4..8].try_into().unwrap())) + 8 <= self.data.len() as u64;
+        if whole {
+            Ok(None)
+        } else {
+            Err(cant_read())
+        }
+    }
+
+    /// Decode `f` and lay it into the canvas.
+    fn draw(&mut self, f: &AnmFrame, over: bool, cleared: Rect, cancel: &AtomicI32) -> Result<(), Error> {
+        let (at, image) = (f.at(), &f.image);
+        let (w, h) = (at.w as usize, at.h as usize);
+        let whole = at == self.canvas.whole();
+        let bits = &self.data[image.data.clone()];
+        // A lossless frame that is the canvas needs no store.
+        let straight = image.lossless && whole && !over;
+        // (All that this frame needs of it, so that what is asked for next comes on top.)
+        let need = match &image.alpha {
+            _ if straight => 0,
+            _ if image.lossless => w * h * 4,
+            Some(r) if dfv::alpha_is_plain(&self.data[r.clone()]) => w * h,
+            Some(_) => w * h * 4,
+            None => 0,
+        };
+        if self.store.len() < need {
+            self.store = Vec::new();
+            self.store = anim::zeroed(need)?;
+        }
+        drop(anim::room(on_the_way(w))?);
+        let cw = self.canvas.w as usize;
+        let rows = &mut self.canvas.px[at.y as usize * cw * 4..][..h * cw * 4];
+        if !image.lossless {
+            if let Some(r) = &image.alpha {
+                dfv::decode_alpha(&self.data[r.clone()], at.w, at.h, &mut self.store).map_err(undecoded)?;
+            }
+            let alpha = image.alpha.is_some().then(|| &self.store[..w * h]);
+            let laid = Laid { at, cw, alpha, over, cleared };
+            return decode_vp8_into(bits, rows, Lay::Canvas(&laid), cancel, self.workers, &|_| {});
+        }
+        let px = if straight { &mut *rows } else { &mut self.store[..w * h * 4] };
+        dfv::decode_lossless(bits, at.w, at.h, px).map_err(undecoded)?;
+        if !image.has_alpha {
+            // (The header's word counts, whatever the pixels say.)
+            px.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+        }
+        if !straight {
+            let laid = Laid { at, cw, alpha: None, over, cleared };
+            let step = h.div_ceil(workers_for_in(w * h, LAY_PX, self.workers));
+            let parts: Vec<_> = rows.chunks_mut(step * cw * 4).map(Mutex::new).collect();
+            let store = &self.store;
+            spread(parts.len(), parts.len(), |k| {
+                let mut part = parts[k].lock().unwrap_or_else(|p| p.into_inner());
+                for (y, line) in (k * step..).zip(part.chunks_exact_mut(cw * 4)) {
+                    laid.put(y, &store[y * w * 4..][..w * 4], line);
+                }
+            });
+        }
+        Ok(())
+    }
+}
+
+impl anim::Source for WebpFrames {
+    fn info(&self) -> &Info {
+        &self.info
+    }
+
+    fn step(&mut self, cancel: &AtomicI32) -> Result<Option<Shown>, Error> {
+        if cancel.load(Ordering::Relaxed) != 0 {
+            return Err(Error::cancelled());
+        }
+        let Some(f) = self.find()? else { return Ok(None) };
+        let (at, whole) = (f.at(), self.canvas.whole());
+        let over = f.over && f.image.has_alpha;
+        let before = self.before.take();
+        let cleared = before.filter(|b| b.clears).map_or(Rect::default(), |b| b.at);
+        // `IsKeyFrame`: the canvas holds nothing when the frame comes, or nothing that is seen after it.
+        let alone = (at == whole && !over) || before.is_none_or(|b| b.clears && (b.alone || b.at == whole));
+        if before.is_none() {
+            self.canvas.begin()?;
+        } else if at != whole || over {
+            self.canvas.clear(cleared);
+        }
+        self.draw(&f, over && !alone, cleared, cancel)?;
+        self.at = f.end;
+        self.before = Some(Before { at, clears: f.clears, alone });
+        Ok(Some(Shown { ms: f.ms, changed: if before.is_none() { whole } else { cleared.with(at) } }))
+    }
+
+    fn canvas(&self) -> &[u8] {
+        &self.canvas.px
+    }
+
+    fn rewind(&mut self) {
+        self.at = self.first;
+        self.before = None;
     }
 }
 

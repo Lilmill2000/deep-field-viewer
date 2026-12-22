@@ -30,6 +30,8 @@ Usage:
   engine_bench [--runs N] [--warmup N] [--threads N] [--ram BYTES]
                [--dump OUT.raw] [--no-check] [--label NAME] [--folder DIR] <file>...
   engine_bench --webp-stages [--runs N] [--warmup N] [--threads N] <file.webp>...
+  engine_bench --frames [--runs N] [--warmup N] [--threads N] [--ram BYTES]
+               [--dump OUT.raw] <file>...
 
 Options:
   --runs N       timed runs per file (default 10; 3 for files of 100 MB and more)
@@ -44,6 +46,10 @@ Options:
                  PHASE5_DESIGN 4.5): stage one alone, stage two alone on
                  one thread (from rows parsed before, into a frame already
                  faulted in), and the two-stage decode on --threads
+  --frames       a moving picture's frames (P6-F8), from the opening to the
+                 last: what the file says of them; then --runs times (default
+                 0) how long each takes. With --dump every frame's canvas,
+                 RGBA, one after the other
   -h, --help     show this text
 
 Prints one JSON line per file (and with --folder, one more for the folder).
@@ -63,6 +69,7 @@ struct Args {
     label: Option<String>,
     folder: Option<PathBuf>,
     webp_stages: bool,
+    frames: bool,
     files: Vec<PathBuf>,
 }
 
@@ -92,11 +99,12 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--label" => a.label = Some(value(&mut it, arg)?.clone()),
             "--folder" => a.folder = Some(PathBuf::from(value(&mut it, arg)?)),
             "--webp-stages" => a.webp_stages = true,
+            "--frames" => a.frames = true,
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             s => a.files.push(PathBuf::from(s)),
         }
     }
-    if a.runs == Some(0) {
+    if a.runs == Some(0) && !a.frames {
         return Err("--runs must be at least 1".into());
     }
     if a.files.is_empty() && a.folder.is_none() {
@@ -533,6 +541,104 @@ fn webp_stages(path: &Path, args: &Args) -> bool {
     true
 }
 
+/// `--frames`: one JSON line for a moving picture (false: it could not be opened as one).
+fn frames(path: &Path, args: &Args) -> bool {
+    use dfv_engine::anim;
+    use std::io::Write as _;
+    use std::sync::atomic::AtomicI32;
+    let label = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let mut o = Obj::new();
+    o.put("label", json_str(&label)).put("mode", json_str("frames"));
+    let file = long_path(path);
+    let budget = || {
+        let mut b = Budget::now();
+        b.workers = args.threads.unwrap_or(b.workers);
+        b.ram = args.ram.unwrap_or(b.ram);
+        b
+    };
+    let open = || match identify(&file)? {
+        Some(kind) => anim::open(&file, kind, budget()),
+        None => Ok(None),
+    };
+    let go = AtomicI32::new(0);
+    let mut first = match open() {
+        Ok(Some(f)) => f,
+        other => {
+            println!("{}", o.put("error", json_opt_str(other.err().map(|e| e.to_string()).as_deref())).put("moving", "false".into()).line());
+            return false;
+        }
+    };
+    // What they are.
+    let mut out = match args.dump.as_ref().map(std::fs::File::create).transpose() {
+        Ok(f) => f.map(std::io::BufWriter::new),
+        Err(e) => {
+            eprintln!("engine_bench: --dump {e}");
+            return false;
+        }
+    };
+    let (mut times, mut changed) = (Vec::new(), Vec::new());
+    let error = loop {
+        match first.next(&go) {
+            Ok(Some(s)) => {
+                times.push(s.ms.to_string());
+                changed.push(format!("[{},{},{},{}]", s.changed.x, s.changed.y, s.changed.w, s.changed.h));
+                if let Some(Err(e)) = out.as_mut().map(|f| f.write_all(first.canvas())) {
+                    eprintln!("engine_bench: --dump {e}");
+                    return false;
+                }
+            }
+            Ok(None) => break None,
+            Err(e) => break Some(e.to_string()),
+        }
+    };
+    let info = first.info().clone();
+    drop(first);
+    // How long they take.
+    let (mut opens, mut each, mut mean, mut cpu) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let runs = args.runs.unwrap_or(0);
+    for run in 0..if runs == 0 { 0 } else { args.warmup + runs } {
+        let t0 = Instant::now();
+        let Ok(Some(mut f)) = open() else { return false };
+        let opened = ms(t0, Instant::now());
+        let (cpu0, start) = (cpu_seconds(), Instant::now());
+        let mut took = Vec::new();
+        let mut t = start;
+        while let Ok(Some(_)) = f.next(&go) {
+            let now = Instant::now();
+            took.push(ms(t, now));
+            t = now;
+        }
+        if run >= args.warmup && !took.is_empty() {
+            opens.push(opened);
+            mean.push(ms(start, t) / took.len() as f64);
+            cpu.push((cpu_seconds() - cpu0) * 1000.0 / took.len() as f64);
+            each.extend(took);
+        }
+    }
+    let (ws, commit) = peak_memory();
+    let most = each.iter().copied().max_by(f64::total_cmp);
+    o.put("error", json_opt_str(error.as_deref()))
+        .put("moving", "true".into())
+        .put("width", info.width.to_string())
+        .put("height", info.height.to_string())
+        .put("frames", info.frames.map_or("null".into(), |n| n.to_string()))
+        .put("loops", info.loops.to_string())
+        .put("alpha", info.alpha.to_string())
+        .put("turn", info.turn.to_string())
+        .put("icc", info.icc.map_or("null".into(), |i| i.len().to_string()))
+        .put("ms", format!("[{}]", times.join(",")))
+        .put("changed", format!("[{}]", changed.join(",")))
+        .put("open_ms", json_num(median(&opens)))
+        .put("frame_mean_ms", json_num(median(&mean)))
+        .put("frame_median_ms", json_num(median(&each)))
+        .put("frame_most_ms", json_num(most))
+        .put("frame_cpu_ms", json_num(median(&cpu)))
+        .put("peak_ws", ws.to_string())
+        .put("peak_commit", commit.to_string());
+    println!("{}", o.line());
+    true
+}
+
 fn main() -> ExitCode {
     // Before the first thread (a file that shrinks while it is read).
     #[cfg(unix)]
@@ -550,10 +656,10 @@ fn main() -> ExitCode {
         }
     };
     set_damage_check(args.check);
-    if args.webp_stages {
+    if args.webp_stages || args.frames {
         let mut ok = true;
         for path in &args.files {
-            ok &= webp_stages(path, &args);
+            ok &= if args.frames { frames(path, &args) } else { webp_stages(path, &args) };
         }
         return if ok { ExitCode::SUCCESS } else { ExitCode::from(1) };
     }

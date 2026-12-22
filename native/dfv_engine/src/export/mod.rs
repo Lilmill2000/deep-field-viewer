@@ -10,11 +10,15 @@
 //! - `jxl`: the JPEG XL writer (P5-12);
 //! - `follow`: JPEG, TIFF and JPEG XL written while the picture still loads (§6, P2-9);
 //! - `extra`: the table of all save kinds, and the writers of the others;
-//! - `reduced`: a picture held reduced; `anim`: several pictures in one file.
+//! - `made`: the pixels a writer is given when they aren't the picture's own;
+//! - `parts` and `reduced`: a picture that is too big for the memory;
+//! - `progress`: how far a save is; `anim`: several pictures in one file.
 //!
-//! `export` is `export_image`'s decision tree (§4.2), step by step, with
-//! "not yet" (`Refusal::NotYet`) wherever Python takes a road the native
-//! code doesn't have (libvips' streaming, resampling or colour engine).
+//! `save` takes a picture from its file to the finished one: whoever saves
+//! calls that. `export` is its second half, for a picture that is being loaded
+//! or is held already: `export_image`'s decision tree (§4.2), step by step.
+//! Which formats can be saved is `extra`'s table's business alone: a writer
+//! that becomes READY there needs no change here (PHASE6_DESIGN 6.1).
 
 pub mod anim;
 pub mod colour_plan;
@@ -25,7 +29,10 @@ pub mod geometry;
 pub mod jpeg;
 pub mod jxl;
 pub mod lzw;
+mod made;
+mod parts;
 pub mod png;
+pub(crate) mod progress;
 mod reduced;
 pub mod target;
 pub mod tiff;
@@ -33,23 +40,35 @@ pub mod tiff;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dfv_core::api::CoreError;
 
+use crate::budget::ram_for_an_open;
 use crate::error::{Error, ErrorKind};
-use crate::paths::long_path;
+use crate::meta::{Meta, Remove};
+use crate::paths::{dirname, long_path};
 use crate::sink::Frame;
-use crate::store::{Header, Store};
+use crate::sniff::Kind;
+use crate::store::{Header, Status, Store};
 use crate::text::round_half_even;
-use crate::{available_ram, sane_ppi, RAM_SHARE};
+use crate::{messages, sane_ppi, RAM_SHARE};
 
 pub use colour_plan::Colour;
 use colour_plan::{colour_plan, srgb_profile_bytes, Embed};
-use formats::{check_size, memory_error, over_limit, saver, SaveFormat, STREAMED};
-use geometry::{axis_crop_pixels, is_level, native_resized, native_turned, turn_copy_bytes, TurnFailed, View};
+use extra::{Colours, Page, Pixels};
+use follow::Source;
+use formats::{check_memory, check_size, SaveFormat};
+use geometry::{axis_crop_pixels, is_level, View};
+use jpeg::Stop;
+use made::{Made, Maker, Whole};
+use progress::{Stage, Told};
+pub use progress::Progress;
 
-/// The formats whose writer is built (the rest answer "not yet", A.3 row 1).
+/// The formats written by a file of their own here, from rows as they come
+/// (`Job::write_rows`): from a picture that is still loading, or is too big
+/// for the memory. The others' writers are in `extra`'s table.
 pub const WRITERS: [&str; 4] = ["png", "jpeg", "tiff", "jxl"];
 
 /// Python's refusal of a store whose load was called off part-way
@@ -69,7 +88,7 @@ pub struct Request {
     /// (cx, cy, w, h) in source pixels; None: the whole picture.
     pub box_: Option<[f64; 4]>,
     pub out_size: Option<(u32, u32)>,
-    /// Degrees, clockwise.
+    /// Degrees that the box is turned by, clockwise. (Without a box: nothing.)
     pub angle: f64,
     /// None: the picture's own (`sane_ppi`), else 96.
     pub ppi: Option<f64>,
@@ -91,18 +110,101 @@ pub struct Request {
     pub part: Option<PathBuf>,
     /// The folder has just taken another file, so it isn't tried first.
     pub folder_tried: bool,
+    /// 8 bits a channel, whatever more the picture has and the format keeps.
+    /// (No format is given more yet: E5.)
+    pub eight_bits: bool,
+    /// What not to keep of the picture's details. (None are kept yet: E5.)
+    pub remove: Remove,
+    /// Told how far it is, for whoever looks on.
+    pub progress: Option<Arc<Progress>>,
+    /// Have libwebp refuse the picture (`--test-webp-refuse`; for P5-10's writer).
+    pub webp_refuse: bool,
 }
 
 impl Request {
-    /// JPEG's (hs, vs).
-    fn subsampling_u32(&self) -> (u32, u32) {
-        (self.subsampling.0 as u32, self.subsampling.1 as u32)
+    /// The whole picture as it is, in format `fmt`: the start for
+    /// `Request { .. }`.
+    pub fn new(fmt: &'static SaveFormat) -> Request {
+        Request {
+            fmt,
+            quality: None,
+            lossless: false,
+            subsampling: (1, 1),
+            box_: None,
+            out_size: None,
+            angle: 0.0,
+            ppi: None,
+            colour: Colour::Auto,
+            linear: false,
+            threads: crate::worker_count(),
+            ram: None,
+            bigtiff_from: formats::TIFF_CLASSIC_MAX,
+            overlap: true,
+            dump_pixels: None,
+            part: None,
+            folder_tried: false,
+            eight_bits: false,
+            remove: Remove::default(),
+            progress: None,
+            webp_refuse: false,
+        }
     }
+
+    /// Something asked for that the format has no such thing as, in words: a
+    /// person who asks is told, not left to find out. (`save` itself takes what
+    /// there is: a window's panel hands over all it has.)
+    pub fn no_such_thing(&self) -> Option<String> {
+        let (fmt, name) = (self.fmt, self.fmt.name());
+        let keeps = extra::of(fmt.key)?.keeps;
+        if self.lossless && !fmt.lossless && fmt.quality != 0 {
+            Some(format!("{name} can't be saved without loss"))
+        } else if self.lossless && keeps.colours != Colours::All {
+            let which = match keeps.colours {
+                Colours::Palette => "256 colours",
+                Colours::Grey => "shades of grey",
+                _ => "black and white",
+            };
+            Some(format!("{name} can't be saved without loss: it has only {which}"))
+        } else if self.quality.is_some() && fmt.quality == 0 {
+            Some(format!("{name} has no quality to choose"))
+        } else if self.subsampling != (1, 1) && fmt.key != "jpeg" {
+            Some(format!("{name} has no colour subsampling to choose (JPEG has)"))
+        } else if self.ppi.is_some() && !keeps.ppi {
+            Some(format!("{name} can't hold a resolution (PPI)"))
+        } else {
+            None
+        }
+    }
+
+    /// Asked for, and the format has it.
+    fn lossless(&self) -> bool {
+        self.lossless && self.fmt.lossless
+    }
+
+    /// `spec.quality or 90` unless asked for (save_array clamps it to 1..100).
+    fn quality(&self) -> i64 {
+        self.quality.map_or(if self.fmt.quality != 0 { self.fmt.quality as i64 } else { 90 }, i64::from)
+    }
+}
+
+/// Where the pixels came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Road {
+    /// The whole picture, held in memory.
+    #[default]
+    Memory,
+    /// The same in a scratch file: it is too big for the memory.
+    Scratch,
+    /// Its file, a few rows at a time, for the same reason.
+    Parts,
+    /// None were needed: the file's own data was put in the new one.
+    AsItIs,
 }
 
 /// How long each part of the export took, in ms (for `--trace`).
 #[derive(Clone, Debug, Default)]
 pub struct Phases {
+    pub road: Road,
     /// Waiting for rows: for the load to end, or (following it, §6) for
     /// the rows of the next strip.
     pub wait_ms: Option<f64>,
@@ -122,11 +224,29 @@ pub struct Phases {
     pub replace_ms: Option<f64>,
 }
 
+/// Something of the picture that the file saved from it doesn't have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Lost {
+    /// It has so many bits a channel, and 8 were written.
+    Bits(u8),
+}
+
+impl Lost {
+    /// The line about it.
+    pub fn words(&self) -> String {
+        match self {
+            Lost::Bits(bits) => format!("The {bits}-bit original is saved with 8 bits per channel."),
+        }
+    }
+}
+
 /// What was written: `export_image`'s dict (imaging.py:2562-2571).
 #[derive(Clone, Debug)]
 pub struct Saved {
     /// The output as given.
     pub path: PathBuf,
+    /// The size of the picture in the file (of an icon the largest).
     pub width: u32,
     pub height: u32,
     pub ppi: f64,
@@ -139,30 +259,21 @@ pub struct Saved {
     pub resampler: Option<&'static str>,
     /// colour_plan's note.
     pub colour: String,
+    /// The picture was held in memory (`Road::Memory`).
     pub from_ram: bool,
     /// The format's label.
     pub format: &'static str,
+    /// What the file doesn't have of the picture, for whoever is to be told.
+    pub lost: Vec<Lost>,
     pub phases: Phases,
 }
 
-/// What dfv_core was asked to do when it refused (A.3 row 4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CoreWhat {
-    Resampler,
-    PngWriter,
-    JpegEncoder,
-}
-
-/// Where Python takes a road native Phase 2 doesn't have (§11, A.3).
+/// What the engine doesn't do yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotYet {
-    /// Row 1: no writer for this format yet.
+    /// No writer for this format.
     Format(&'static str),
-    /// Row 3: no room to make the picture in memory; libvips would stream it.
-    Memory,
-    /// Row 4: dfv_core refused; Python's libvips or own writer would do it.
-    Core { what: CoreWhat, words: String },
-    /// Row 5: a colour conversion the engine can't match. The profile's name,
+    /// A colour conversion the engine can't match. The profile's name,
     /// when it has one that can be read.
     Colour { profile: Option<String> },
 }
@@ -187,24 +298,42 @@ fn ms_since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
 
-/// A dfv_core refusal of a resample: Cancelled, or "not yet" (Python catches
-/// the ValueError, MemoryError or OSError and lets libvips do the job).
+/// A dfv_core refusal of a resample.
 fn resample_refused(e: CoreError, cancel: &AtomicI32) -> Refusal {
     if e.code == dfv_core::CANCELLED || cancelled(cancel) {
         Refusal::Cancelled
+    } else if e.code == dfv_core::ERR_MEMORY {
+        Refusal::Words(Error::memory(messages::NO_MEMORY_SAVE))
     } else {
-        Refusal::NotYet(NotYet::Core { what: CoreWhat::Resampler, words: e.message })
+        Refusal::Words(Error::internal(e.message))
+    }
+}
+
+/// What a stop of the writer of `key`, one of `WRITERS`, comes to.
+fn refusal(key: &str, stop: Stop, cancel: &AtomicI32) -> Refusal {
+    match key {
+        "png" => png::refused(stop, cancel),
+        "tiff" => tiff::refusal(stop, cancel),
+        _ => jpeg::refusal(stop, cancel),
     }
 }
 
 /// Wait for the load (`while not store.done.wait(0.1)`), passing a cancel on
 /// to it; then Python's checks of the store (imaging.py:2496-2507).
-fn wait_for_load(store: &Store, cancel: &AtomicI32) -> Result<(), Refusal> {
+fn wait_for_load(store: &Store, cancel: &AtomicI32, stage: Stage) -> Result<(), Refusal> {
     let status = store.status();
-    while !status.wait_timeout(Duration::from_millis(50)) {
+    let loading = Loading::new(store, stage);
+    // (Where somebody looks on: Windows sleeps to the ms, but waits to 16 of them.)
+    let tick = || match stage.watched() {
+        true => std::thread::sleep(Duration::from_micros(500)),
+        false => drop(status.wait_timeout(Duration::from_millis(10))),
+    };
+    while !status.done() {
+        tick();
         if cancelled(cancel) {
             status.cancel();
         }
+        loading.tell();
     }
     if cancelled(cancel) {
         return Err(Refusal::Cancelled);
@@ -219,6 +348,59 @@ fn wait_for_load(store: &Store, cancel: &AtomicI32) -> Result<(), Refusal> {
         return Err(Refusal::Words(Error::value(NOT_LOADED)));
     }
     Ok(())
+}
+
+/// The bar while a picture loads.
+struct Loading<'a> {
+    status: &'a Status,
+    stage: Stage<'a>,
+    begun: Instant,
+    /// The seconds it is likely to take.
+    long: f64,
+}
+
+impl<'a> Loading<'a> {
+    fn new(store: &'a Store, stage: Stage<'a>) -> Loading<'a> {
+        Loading { status: store.status(), stage, begun: Instant::now(), long: 0.2 + loading_work(store.header()) / 1e9 }
+    }
+
+    /// Tell how far it is. A decoder that gives its rows all at once can't say:
+    /// the bar goes on ever more slowly by the time that has gone by.
+    fn tell(&self) {
+        let guess = 1.0 - (-self.begun.elapsed().as_secs_f64() / self.long).exp();
+        self.stage.follow(self.status.progress().max(0.8 * guess));
+    }
+}
+
+// What the parts of a save take, in ns for one thread, roughly: how the bar is
+// shared out between them. (As measured on photos, 2026-12-22.)
+
+fn loading_work(h: &Header) -> f64 {
+    let each = match h.kind {
+        Kind::Tiff | Kind::Bmp | Kind::Fits => 3.0,
+        Kind::Raw | Kind::Heif | Kind::JpegXl => 60.0,
+        _ => 12.0,
+    };
+    each * h.width as f64 * h.height as f64
+}
+
+fn writing_work(key: &str, lossless: bool, pixels: f64) -> f64 {
+    let each = match (key, lossless) {
+        ("jpeg", _) | ("pdf", false) => 12.0,
+        ("png", _) | ("pdf", true) => 60.0,
+        ("tiff", _) => 25.0,
+        ("jxl" | "webp" | "avif" | "gif" | "jp2" | "heic", _) => 150.0,
+        _ => 3.0,
+    };
+    each * pixels
+}
+
+/// How much of the work of `req` the rest of the load is.
+fn loading_share(store: &Store, req: &Request) -> f64 {
+    let h = store.header();
+    let loading = if store.status().done() { 0.0 } else { loading_work(h) };
+    let (wide, high) = req.out_size.unwrap_or((h.width, h.height));
+    loading / (loading + writing_work(req.fmt.key, req.lossless(), wide as f64 * high as f64))
 }
 
 /// Write the pixels handed to the encoder as raw RGB rows (`--test-dump-pixels`).
@@ -242,61 +424,104 @@ struct Job<'a> {
     out_w: u32,
     out_h: u32,
     ppi: f64,
-    /// `spec.quality or 90` unless asked for (save_array clamps it to 1..100).
     quality: i64,
-    /// Asked for, and the format has it.
     lossless: bool,
     embed: Option<&'a [u8]>,
     note: String,
+    threads: usize,
     /// The memory the writer may take beside the pixels (JPEG XL's asks).
     most: u64,
     cancel: &'a AtomicI32,
     started: Instant,
+    lost: Vec<Lost>,
     phases: Phases,
 }
 
-impl Job<'_> {
+impl<'a> Job<'a> {
+    fn new(req: &'a Request, out: &'a Path, s: &Steps<'a>, cancel: &'a AtomicI32) -> Job<'a> {
+        Job {
+            req,
+            out,
+            part: s.part.clone(),
+            out_w: s.out_w,
+            out_h: s.out_h,
+            ppi: s.ppi,
+            quality: req.quality(),
+            lossless: req.lossless(),
+            embed: s.embed,
+            note: s.note.clone(),
+            threads: req.threads.max(1),
+            most: s.free,
+            cancel,
+            started: Instant::now(),
+            lost: s.lost.clone(),
+            phases: Phases::default(),
+        }
+    }
+
     /// `save_pixels`: hand the pixels to the format's writer, which writes
     /// the `.part` file and removes it on any failure.
-    fn save_pixels(&mut self, pixels: &View) -> Result<(), Refusal> {
+    fn save_pixels(&mut self, pixels: &View, stage: Stage) -> Result<(), Refusal> {
         if let Some(path) = &self.req.dump_pixels {
             dump(path, pixels)?;
         }
+        let key = self.req.fmt.key;
+        let told = |x| stage.at(x);
+        if WRITERS.contains(&key) {
+            return self.write_rows(pixels, &told).map_err(|stop| refusal(key, stop, self.cancel));
+        }
+        let t = Instant::now();
+        let high = pixels.h.max(1) as f64;
+        let page = Page {
+            pixels: Pixels::Plain(*pixels),
+            icc: self.embed,
+            ppi: self.ppi,
+            quality: self.quality,
+            lossless: self.lossless,
+            meta: &Meta::NONE,
+            threads: self.threads,
+            cancel: self.cancel,
+            rows_done: &|rows| told(rows as f64 / high),
+        };
+        let r = extra::save(&self.part, key, &page);
+        self.phases.encode_ms = Some(ms_since(t));
+        r
+    }
+
+    /// One of `WRITERS` writes the `.part` file from rows as they come. Nothing
+    /// is left of it after any stop.
+    fn write_rows(&mut self, rows: &dyn Source, told: Told) -> Result<(), Stop> {
         let t = Instant::now();
         let r = match self.req.fmt.key {
-            "png" => png::write(&self.part, pixels, self.embed, self.ppi, self.req.threads, self.cancel).map(drop),
+            "png" => png::write_from(&self.part, rows, self.embed, self.ppi, self.threads, self.cancel, told).map(drop),
             "jpeg" => {
                 let mut times = jpeg::Times::default();
+                let (hs, vs) = self.req.subsampling;
                 let r = jpeg::write_from(
                     &self.part,
-                    pixels,
+                    rows,
                     self.quality,
-                    self.req.subsampling_u32(),
+                    (hs as u32, vs as u32),
                     self.embed,
                     self.ppi,
-                    self.req.threads,
+                    self.threads,
                     self.cancel,
                     &mut times,
+                    told,
                 );
                 self.phases.count_ms = times.count_ms;
                 self.phases.count_start = times.count_start;
-                r.map(drop).map_err(|stop| jpeg::refusal(stop, self.cancel))
+                r.map(drop)
             }
-            "tiff" => tiff::write(
-                &self.part,
-                pixels,
-                self.embed,
-                self.ppi,
-                self.req.threads,
-                self.req.bigtiff_from,
-                self.cancel,
-            )
-            .map(drop),
+            "tiff" => {
+                let options = tiff::options(rows.width(), rows.height(), self.req.bigtiff_from);
+                tiff::write_from(&self.part, rows, self.embed, self.ppi, self.threads, &options, self.cancel, told).map(drop)
+            }
             "jxl" => {
                 let settings = jxl::Settings::new(self.quality, self.lossless);
-                jxl::write(&self.part, pixels, settings, self.req.threads, self.most, self.cancel)
+                jxl::write_from(&self.part, rows, settings, self.threads, self.most, self.cancel, told)
             }
-            key => Err(Refusal::NotYet(NotYet::Format(formats::save(key).map_or(key, |f| f.name())))),
+            key => Err(Stop::Words(Error::internal(format!("{key} isn't written from rows as they come")))),
         };
         self.phases.encode_ms = Some(ms_since(t));
         r
@@ -316,44 +541,34 @@ impl Job<'_> {
             self.phases.replace_ms = Some(ms_since(t));
             self.out
         };
+        if let Some(progress) = &self.req.progress {
+            progress.finish();
+        }
         let bytes = std::fs::metadata(long_path(at)).map(|m| m.len()).unwrap_or(0);
+        let (width, height) = match extra::of(self.req.fmt.key).and_then(|row| row.keeps.square) {
+            Some(most) => [self.out_w.max(self.out_h).min(most); 2].into(),
+            None => (self.out_w, self.out_h),
+        };
         Ok(Saved {
             path: at.to_path_buf(),
-            width: self.out_w,
-            height: self.out_h,
+            width,
+            height,
             ppi: self.ppi,
             bytes,
             seconds: self.started.elapsed().as_secs_f64(),
             resampler,
             colour: self.note,
-            from_ram: true,
+            from_ram: self.phases.road == Road::Memory,
             format: self.req.fmt.label,
+            lost: self.lost,
             phases: self.phases,
         })
-    }
-
-    /// `_converted_to_srgb`, in place: the engine's port of LittleCMS, or
-    /// "not yet" where it can't match libvips (A.3 row 5).
-    fn convert(&mut self, rgb: &mut [u8], icc: Option<&[u8]>, grey: bool) -> Result<(), Refusal> {
-        let not_yet = || {
-            let profile = crate::colour::profile_name(icc).ok().flatten();
-            Refusal::NotYet(NotYet::Colour { profile })
-        };
-        let t = Instant::now();
-        let to_srgb = match crate::colour::plan_saving(icc, grey) {
-            Ok(Some(t)) => t,
-            // (colour_plan said convert: the engine's own test disagrees.)
-            Ok(None) | Err(_) => return Err(not_yet()),
-        };
-        to_srgb.convert_frame(rgb, self.out_w as usize).map_err(Refusal::Words)?;
-        self.phases.colour_ms = Some(ms_since(t));
-        Ok(())
     }
 }
 
 /// Steps 3 to 8 of the decision tree: what the header and the request
-/// decide, before any pixel is read. `ram`: the free memory the room checks
-/// see (None: `available_ram()` when asked).
+/// decide, before any pixel is read. `ram`: the free memory the decisions see
+/// (None: what is free now).
 struct Steps<'a> {
     icc: Option<&'a [u8]>,
     /// (cx, cy, w, h) and the angle.
@@ -366,53 +581,56 @@ struct Steps<'a> {
     convert: bool,
     note: String,
     part: PathBuf,
+    /// Bytes of the finished pixels, and what their writer takes beside them on
+    /// the threads asked for.
     raw: u64,
     working: f64,
-    /// The free memory the room checks see; None: `available_ram()` each time.
-    ram: Option<u64>,
+    /// The free memory.
+    free: u64,
+    lost: Vec<Lost>,
 }
 
 impl Steps<'_> {
-    /// `room(held)`: `working + held <= available_ram() * RAM_SHARE`.
-    fn room(&self, held: f64) -> bool {
-        self.working + held <= self.ram.unwrap_or_else(available_ram) as f64 * RAM_SHARE
-    }
-
-    /// The free memory once `held` bytes of pixels have been made.
-    fn left(&self, held: u64) -> u64 {
-        self.ram.map_or_else(available_ram, |ram| ram.saturating_sub(held))
+    /// How much of the free memory may be used.
+    fn room(&self) -> f64 {
+        self.free as f64 * RAM_SHARE
     }
 }
 
-fn steps<'a>(h: &'a Header, req: &Request, out: &Path, lossless: bool, ram: Option<u64>) -> Result<Steps<'a>, Refusal> {
-    let spec = req.fmt;
-    let (sw, sh, grey) = (h.width, h.height, h.grey);
+/// The box and the angle of `req`, and the size of the picture it asks for of
+/// one of `h`'s: refused in words when the format can't hold that.
+fn asked_for(h: &Header, req: &Request) -> Result<([f64; 4], f64, u32, u32), Refusal> {
+    let (sw, sh) = (h.width as f64, h.height as f64);
+    let (b, angle) = match req.box_ {
+        Some(b) => (b, req.angle),
+        None => ([sw / 2.0, sh / 2.0, sw, sh], 0.0),
+    };
+    let (w, h) = match req.out_size {
+        Some(size) => size,
+        None => (round_half_even(b[2]).max(0.0) as u32, round_half_even(b[3]).max(0.0) as u32),
+    };
+    check_size(req.fmt, w as u64, h as u64, Some(req.lossless())).map_err(Refusal::Words)?;
+    if w == 0 || h == 0 {
+        return Err(Refusal::Words(Error::value(messages::NOTHING_TO_SAVE)));
+    }
+    Ok((b, angle, w, h))
+}
+
+/// `reading`: the file the pixels are read from while the new one is written.
+fn steps<'a>(h: &'a Header, req: &Request, out: &Path, ram: Option<u64>, reading: Option<&Path>) -> Result<Steps<'a>, Refusal> {
+    let (spec, lossless) = (req.fmt, req.lossless());
 
     // 3. The picture's profile (vips_image sets it when there is one).
     let icc = h.icc.as_deref().filter(|i| !i.is_empty());
 
     // 4. Box and size.
-    let (b, angle) = match req.box_ {
-        Some(b) => (b, req.angle),
-        None => ([sw as f64 / 2.0, sh as f64 / 2.0, sw as f64, sh as f64], 0.0),
-    };
-    let (out_w, out_h) = match req.out_size {
-        Some(size) => size,
-        None => (round_half_even(b[2]).max(0.0) as u32, round_half_even(b[3]).max(0.0) as u32),
-    };
-    check_size(spec, out_w as u64, out_h as u64, Some(lossless)).map_err(Refusal::Words)?;
-    if out_w == 0 || out_h == 0 {
-        // A box under half a pixel wide: native.resize refuses it and Python
-        // goes on to libvips (or trips over the zero), never to a file.
-        let words = format!("can't make a picture of {out_w} x {out_h} pixels");
-        return Err(Refusal::NotYet(NotYet::Core { what: CoreWhat::Resampler, words }));
-    }
+    let (b, angle, out_w, out_h) = asked_for(h, req)?;
 
     // 5. ppi.
     let ppi = req.ppi.unwrap_or_else(|| h.ppi.and_then(sane_ppi).unwrap_or(96.0));
 
     // 6. Colour.
-    let plan = match colour_plan(icc, req.colour, spec, grey, lossless) {
+    let plan = match colour_plan(icc, req.colour, spec, h.grey, lossless) {
         Ok(p) => p,
         Err(_) => {
             let profile = crate::colour::profile_name(icc).ok().flatten();
@@ -425,180 +643,218 @@ fn steps<'a>(h: &'a Header, req: &Request, out: &Path, lossless: bool, ram: Opti
         Embed::Source => icc,
     };
 
-    // 7. Threads, the part file, memory.
+    // 7. The part file, memory.
     let out_file = long_path(out);
     let part = req.part.as_deref().map_or_else(|| target::part_path(&out_file), long_path);
     let raw = out_w as u64 * out_h as u64 * 3;
-    let working = spec.working_memory(raw as f64, lossless, req.threads);
+    let working = spec.working_memory(raw as f64, lossless, req.threads.max(1));
 
     // 8. Better to hear now that the file can't go there than after a long
-    // encode. (`reading` is None: the picture is held in memory.)
-    if req.part.is_none() {
-        target::check_there(out, None).map_err(Refusal::Words)?;
+    // encode.
+    if req.part.is_none() || reading.is_some() {
+        target::check_there(out, reading).map_err(Refusal::Words)?;
     }
     target::check_folder(out, req.folder_tried).map_err(Refusal::Words)?;
 
-    Ok(Steps {
-        icc,
-        b,
-        angle,
-        out_w,
-        out_h,
-        ppi,
-        embed,
-        convert: plan.convert,
-        note: plan.note,
-        part,
-        raw,
-        working,
-        ram,
-    })
+    let free = ram.unwrap_or_else(ram_for_an_open);
+    // (More than 8 bits aren't written yet: E5.)
+    let lost = Vec::from_iter((h.bits > 8).then_some(Lost::Bits(h.bits)));
+    Ok(Steps { lost, icc, b, angle, out_w, out_h, ppi, embed, convert: plan.convert, note: plan.note, part, raw, working, free })
+}
+
+/// Save the picture that `store` opened as `req` says: from its file, or with
+/// its pixels, whichever is the shortest way there. For one that is too big for
+/// the memory it is opened with `Store::open_to_save`.
+pub fn save(store: &Arc<Store>, req: &Request, out: &Path, cancel: &AtomicI32) -> Result<Saved, Refusal> {
+    written(req.fmt)?;
+    let h = store.header();
+    if h.top > 0 {
+        return reduced::save(store, req, out, cancel);
+    }
+    // (Before a long load.)
+    asked_for(h, req)?;
+    store.scratch_beside(dirname(&long_path(out)));
+    if store.on_disk() || reduced::small_part(h, req) {
+        if let Some(saved) = reduced::by_parts(store, req, out, cancel) {
+            return saved;
+        }
+    }
+    // (A frame that is the file itself won't do when another takes its place.)
+    let over = store.on_disk() && target::same_file(out, &h.path);
+    let frame = Arc::new(store.frame_to_save(over).map_err(Refusal::Load)?);
+    let loading = Arc::clone(store).start(Arc::clone(&frame));
+    let saved = export(store, &frame, req, out, cancel);
+    let _ = loading.join();
+    saved
+}
+
+/// Whether this format's writer is built.
+fn written(fmt: &'static SaveFormat) -> Result<(), Refusal> {
+    if extra::ready(fmt.key) { Ok(()) } else { Err(Refusal::NotYet(NotYet::Format(fmt.name()))) }
 }
 
 /// `imaging.export_image(store, out, ...)` for a picture held in `frame`,
 /// which `store` is loading (or has loaded) into. Waits for the load, or
 /// (JPEG, TIFF and JPEG XL on the shortest road, §6) encodes while it runs.
+/// One that `store` holds reduced is read again from its file.
 pub fn export(store: &Store, frame: &Frame, req: &Request, out: &Path, cancel: &AtomicI32) -> Result<Saved, Refusal> {
-    // 1. The format (the parser has checked the key) and its settings.
-    let spec = req.fmt;
-    if !WRITERS.contains(&spec.key) {
-        return Err(Refusal::NotYet(NotYet::Format(spec.name())));
-    }
-    let lossless = req.lossless && spec.lossless;
-    let quality = req.quality.map_or(if spec.quality != 0 { spec.quality as i64 } else { 90 }, i64::from);
+    // 1. The format (the parser has checked the key).
+    written(req.fmt)?;
     let h = store.header();
-    let (sw, sh, grey) = (h.width, h.height, h.grey);
+    if h.top > 0 {
+        return reduced::save(store, req, out, cancel);
+    }
 
     // §6: steps 3-8 worked out while the load runs. When they lead to the
     // shortest road with room, the encode follows the load; any other
     // answer (a refusal included) is worked out again once the load has
     // ended, so that the load's error comes first, as in Python.
-    if let Some(saved) = follow::try_follow(store, frame, req, out, cancel, lossless, quality) {
+    if let Some(saved) = follow::try_follow(store, frame, req, out, cancel) {
         return saved;
     }
 
-    // 2. The store: wait, raise its error, refuse a partial load. Native
-    // holds every picture it opens (a TooBig one is refused at open), so
-    // `in_ram` is always true.
+    // 2. The store: wait, raise its error, refuse a partial load.
+    let all = Stage::all(req.progress.as_deref());
     let waited = Instant::now();
-    wait_for_load(store, cancel)?;
+    wait_for_load(store, cancel, all.upto(loading_share(store, req)))?;
     let wait_ms = ms_since(waited);
-    let started = Instant::now();
-    if (frame.width(), frame.height()) != (sw, sh) {
+    if (frame.width(), frame.height()) != (h.width, h.height) {
         return Err(Refusal::Words(Error::internal("the frame is not the picture's size")));
     }
     // SAFETY: the load that writes the frame has finished (wait_for_load).
-    let full = View { data: unsafe { frame.rows_shared() }, stride: frame.stride(), w: sw, h: sh };
+    let full = View { data: unsafe { frame.rows_shared() }, stride: frame.stride(), w: h.width, h: h.height };
 
-    // 3-8.
-    let s = steps(h, req, out, lossless, req.ram)?;
-    let (b, angle, out_w, out_h, raw, working, convert, icc) =
-        (s.b, s.angle, s.out_w, s.out_h, s.raw, s.working, s.convert, s.icc);
-    let room = |held: f64| s.room(held);
-    // Without room for the pixels libvips streams JPEG, PNG and TIFF; for
-    // the others Python says what it would take, `need`.
-    let no_room = |need: f64| {
-        if STREAMED.contains(&spec.key) {
-            Refusal::NotYet(NotYet::Memory)
-        } else {
-            let ram = req.ram.unwrap_or_else(available_ram);
-            Refusal::Words(memory_error(spec, out_w.into(), out_h.into(), lossless, need, ram))
-        }
-    };
+    // 3-8. (A frame that is the file itself can't have the file written over.)
+    let s = steps(h, req, out, req.ram, frame.is_view().then_some(&*h.path))?;
+    let mut job = Job::new(req, out, &s, cancel);
+    job.phases.wait_ms = Some(wait_ms);
+    job.phases.road = if store.on_disk() { Road::Scratch } else { Road::Memory };
+    if job.jpeg_as_it_is(store, &s)? {
+        return job.finish(None);
+    }
+    job.make_and_write(&s, &Whole::Held(full), h.grey, all)?;
+    // (A page of a scratch file that didn't reach the disk was read as zeros.)
+    if let Err(e) = frame.kept() {
+        target::remove(&job.part);
+        return Err(Refusal::Words(e));
+    }
+    let resampler = job.phases.resample_ms.map(|_| "dfv_core");
+    job.finish(resampler)
+}
 
-    let mut job = Job {
-        req,
-        out,
-        part: s.part.clone(),
-        out_w,
-        out_h,
-        ppi: s.ppi,
-        quality,
-        lossless,
-        embed: s.embed,
-        note: s.note.clone(),
-        most: s.left(0),
-        cancel,
-        started,
-        phases: Phases { wait_ms: Some(wait_ms), ..Phases::default() },
-    };
-
-    // 9. The shortest road: the pixels in memory go straight to the encoder.
-    if is_level(angle) && !convert && saver(spec) == "array" {
-        let (x, y, w, hh) = axis_crop_pixels(b, sw, sh);
-        if (w, hh) == (out_w, out_h) {
-            // (The native writers read a crop in place: nothing is copied.)
-            if room(0.0) {
-                job.save_pixels(&full.crop(x, y, w, hh))?;
-                return job.finish(None);
-            }
-            return Err(no_room(working));
+/// `_converted_to_srgb`'s conversion: the engine's port of LittleCMS, or
+/// "not yet" where it can't match libvips.
+fn conversion(icc: Option<&[u8]>, grey: bool) -> Result<crate::colour::ToSrgb, Refusal> {
+    match crate::colour::plan_saving(icc, grey) {
+        Ok(Some(t)) => Ok(t),
+        // (colour_plan said convert: the engine's own test disagrees.)
+        Ok(None) | Err(_) => {
+            let profile = crate::colour::profile_name(icc).ok().flatten();
+            Err(Refusal::NotYet(NotYet::Colour { profile }))
         }
     }
+}
 
-    // 10. Memory before the picture is made.
-    if over_limit(raw as f64) || !room(raw as f64) {
-        return Err(no_room(working + raw as f64));
-    }
-
-    // 11. What makes the pixels.
-    let level = is_level(angle);
-    let (x, y, w, hh) = axis_crop_pixels(b, sw, sh);
-    let resampler = !level || (out_w, out_h) != (w, hh);
-
-    // 12. dfv_core makes them, when there is room to hold them.
-    if resampler {
-        let copy = if level {
-            0
-        } else {
-            // (Python's ValueError when the box lies outside the picture.)
-            turn_copy_bytes(sw, sh, b, angle, out_w).map_err(Refusal::Words)?
-        };
-        let again = if convert { raw } else { 0 };
-        let held = raw as f64 + (copy as f64 - working).max(again as f64);
-        if over_limit(raw.max(copy) as f64) || !room(held) {
-            return Err(Refusal::NotYet(NotYet::Memory));
+impl Job<'_> {
+    /// A sound JPEG file of which nothing is changed goes into a PDF as it is:
+    /// the exact picture, in no time. Whether it did.
+    fn jpeg_as_it_is(&mut self, store: &Store, s: &Steps) -> Result<bool, Refusal> {
+        let (h, req) = (store.header(), self.req);
+        let size = (self.out_w, self.out_h) == (h.width, h.height);
+        let whole = is_level(s.angle) && axis_crop_pixels(s.b, h.width, h.height) == (0, 0, h.width, h.height);
+        if !(req.fmt.key == "pdf" && h.kind == Kind::Jpeg && size && whole)
+            || s.convert
+            || req.quality.is_some()
+            || req.dump_pixels.is_some()
+            || store.status().warning().is_some()
+        {
+            return Ok(false);
         }
+        let Ok(jpeg) = std::fs::read(&h.file) else { return Ok(false) };
         let t = Instant::now();
-        let made = if level {
-            native_resized(&full.crop(x, y, w, hh), out_w, out_h, req.linear, req.threads, cancel)
-                .map_err(|e| resample_refused(e, cancel))
-        } else {
-            native_turned(&full, b, angle, out_w, out_h, req.linear, req.threads, cancel).map_err(|e| match e {
-                TurnFailed::Python(e) => Refusal::Words(e),
-                TurnFailed::Core(e) => resample_refused(e, cancel),
-            })
-        };
-        let mut made = made?;
-        job.phases.resample_ms = Some(ms_since(t));
-        if cancelled(cancel) {
-            return Err(Refusal::Cancelled);
+        match extra::pdf::of_jpeg(&self.part, &jpeg, h.turn, self.ppi, req.colour == Colour::Srgb)? {
+            false => Ok(false),
+            true => {
+                self.phases.encode_ms = Some(ms_since(t));
+                self.phases.road = Road::AsItIs;
+                self.note = "as the JPEG has it".into();
+                Ok(true)
+            }
         }
-        if convert {
-            // Converted in place: no second copy (D4).
-            job.convert(&mut made, icc, grey)?;
-        }
-        let view = View { data: &made, stride: out_w as usize * 3, w: out_w, h: out_h };
-        job.most = s.left(raw);
-        job.save_pixels(&view)?;
-        drop(made);
-        return job.finish(Some("dfv_core"));
     }
 
-    // 13. Level, the crop's own size, but converted: a copy of the crop
-    // (the `raw` bytes step 10 made room for), converted in place.
-    let mut copy = geometry::pixels(out_w, out_h).map_err(|e| resample_refused(e, cancel))?;
-    let crop = full.crop(x, y, w, hh);
-    let row = w as usize * 3;
-    for (yy, dst) in copy.chunks_exact_mut(row).enumerate() {
-        let at = yy * crop.stride;
-        dst.copy_from_slice(&crop.data[at..at + row]);
+    /// Steps 9 to 13: the pixels made of the picture `from`, if they aren't its
+    /// own, and written. Python streams a JPEG, PNG or TIFF for which there is
+    /// no memory through libvips and refuses the rest; here the pixels go to a
+    /// scratch file, and the writer has fewer threads.
+    fn make_and_write(&mut self, s: &Steps, from: &Whole, grey: bool, all: Stage) -> Result<(), Refusal> {
+        let (req, cancel) = (self.req, self.cancel);
+        let (raw, room) = (s.raw as f64, s.room());
+        let (w, h) = (self.out_w as u64, self.out_h as u64);
+        self.threads = check_memory(req.fmt, w, h, self.lossless, self.threads, s.free).map_err(Refusal::Words)?;
+        let working = req.fmt.working_memory(raw, self.lossless, self.threads);
+        let to_srgb = if s.convert { Some(conversion(s.icc, grey)?) } else { None };
+        let to_srgb = to_srgb.as_ref();
+
+        // 9. The picture's own pixels: from memory straight to the encoder
+        // (which reads a crop in place), from the file for a writer that takes
+        // rows as they come.
+        let (sw, sh) = from.size();
+        let crop = axis_crop_pixels(s.b, sw, sh);
+        let own = is_level(s.angle) && (crop.2, crop.3) == (self.out_w, self.out_h);
+        match from {
+            Whole::Held(full) if own && to_srgb.is_none() => {
+                return self.save_pixels(&full.crop(crop.0, crop.1, crop.2, crop.3), all);
+            }
+            Whole::Rows(rows) if own && WRITERS.contains(&req.fmt.key) && req.dump_pixels.is_none() => {
+                let parts = parts::Parts::new(*rows, crop, to_srgb, cancel).map_err(made::reading_failed)?;
+                return self.write_rows(&parts, &|x| all.at(x)).map_err(|stop| match parts.failure() {
+                    Some(e) if !cancelled(cancel) => made::reading_failed(e),
+                    _ => refusal(req.fmt.key, stop, cancel),
+                });
+            }
+            _ => {}
+        }
+
+        // 10 to 13. Pixels made for it: resampled, turned, converted, or copied
+        // from the file for a writer that takes them whole.
+        let beside = dirname(&s.part);
+        let maker = Maker { threads: req.threads.max(1), linear: req.linear, cancel, room, working, beside: &beside };
+        let making = {
+            let read = if matches!(from, Whole::Rows(_)) { 12.0 } else { 1.0 };
+            let looked_at = if is_level(s.angle) { crop.2 as f64 * crop.3 as f64 } else { s.b[2] * s.b[3] };
+            read * looked_at + if own { 0.0 } else { 8.0 * raw / 3.0 }
+        };
+        let colouring = if s.convert { 5.0 * raw / 3.0 } else { 0.0 };
+        let writing = writing_work(req.fmt.key, self.lossless, raw / 3.0);
+        let of = making + colouring + writing;
+        let t = Instant::now();
+        let mut made: Made = if own {
+            // (Copied and converted in one go.)
+            let made = maker.copied(from, crop, to_srgb, all.upto((making + colouring) / of))?;
+            if s.convert {
+                self.phases.colour_ms = Some(ms_since(t));
+            }
+            made
+        } else {
+            maker.resampled(from, s.b, s.angle, (self.out_w, self.out_h), all.upto(making / of))?
+        };
+        if !own {
+            self.phases.resample_ms = Some(ms_since(t));
+            if cancelled(cancel) {
+                return Err(Refusal::Cancelled);
+            }
+            if let Some(to_srgb) = to_srgb {
+                let t = Instant::now();
+                maker.convert(&mut made, self.out_w, to_srgb, all.upto((making + colouring) / of))?;
+                self.phases.colour_ms = Some(ms_since(t));
+            }
+        }
+        if matches!(made, Made::Ram(_)) {
+            self.most = self.most.saturating_sub(s.raw);
+        }
+        let view = View { data: &made, stride: self.out_w as usize * 3, w: self.out_w, h: self.out_h };
+        self.save_pixels(&view, all.upto(1.0))?;
+        made.kept().inspect_err(|_| target::remove(&self.part))
     }
-    job.convert(&mut copy, icc, grey)?;
-    let view = View { data: &copy, stride: row, w: out_w, h: out_h };
-    job.most = s.left(raw);
-    job.save_pixels(&view)?;
-    drop(copy);
-    // 14. In place.
-    job.finish(None)
 }

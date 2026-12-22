@@ -63,10 +63,23 @@ impl SaveFormat {
     /// Bytes the encoder needs for a picture of `raw` bytes on `threads`
     /// threads, on top of the pixels themselves.
     pub fn working_memory(&self, raw: f64, lossless: bool, threads: usize) -> f64 {
-        if self.key == "jxl" {
-            return jxl_memory(raw, lossless, threads);
+        const MB: f64 = 1e6;
+        let n = threads as f64;
+        match self.key {
+            "jxl" => jxl_memory(raw, lossless, threads),
+            // As measured (PHASE6_DESIGN 6.1, note of P6-E1), on 1 to 32
+            // threads, of a photo and of noise, the most of the two.
+            "pdf" | "jpeg" if !lossless => 3.0 * MB + (4.7 * MB * n).min(1.2 * raw),
+            "pdf" | "png" => 5.0 * MB + (18.0 * MB * n).min(2.2 * raw),
+            "tiff" => 5.0 * MB + (17.0 * MB * n).min(29.0 * MB + 9.0 * MB * n).min(2.8 * raw),
+            // (What is coded is held until all of it is.)
+            "jp2" => 12.0 * MB + 1.4 * raw + 1.7 * MB * n,
+            "gif" => 24.0 * MB + raw / 3.0 + 0.6 * MB * n,
+            "ico" => 5.0 * MB + 1.5 * MB * n,
+            "bmp" | "tga" | "qoi" | "ppm" | "pgm" | "pam" | "pfm" | "fits" => 2.0 * MB + (3.0 * MB * n).min(1.5 * raw),
+            // Not built yet: Python's numbers.
+            _ => raw * if lossless && self.memory_lossless != 0.0 { self.memory_lossless } else { self.memory },
         }
-        raw * if lossless && self.memory_lossless != 0.0 { self.memory_lossless } else { self.memory }
     }
 }
 
@@ -78,10 +91,13 @@ impl SaveFormat {
 fn jxl_memory(raw: f64, lossless: bool, threads: usize) -> f64 {
     const MB: f64 = 1e6;
     let threads = threads as f64;
+    // (604 megapixels, measured on 2 threads with P6-E1: 591 and 767 MB. From 100
+    // on, what is packed without loss is no longer held: `jxl::HOLD`.)
+    let large = 0.18 * (raw - 300.0 * MB).max(0.0);
     if lossless {
-        10.0 * MB + (22.0 * raw).min(260.0 * MB) + 0.6 * raw + 3.0 * MB * threads
+        10.0 * MB + (22.0 * raw).min(260.0 * MB) + 0.6 * raw.min(300.0 * MB) + large + 3.0 * MB * threads
     } else {
-        15.0 * MB + (40.0 * raw).min(415.0 * MB) + 4.0 * MB * threads
+        15.0 * MB + (40.0 * raw).min(415.0 * MB) + large + 4.0 * MB * threads
     }
 }
 
@@ -135,7 +151,6 @@ pub static SAVE: [SaveFormat; 16] = [
     SaveFormat {
         quality: 90,
         lossless: true,
-        // (Python's; the native writer goes by `jxl_memory`.)
         memory: 2.3,
         memory_lossless: 2.5,
         can_cancel: false,
@@ -156,6 +171,8 @@ pub static SAVE: [SaveFormat; 16] = [
     SaveFormat {
         quality: 90,
         lossless: true,
+        // (Not in Python.)
+        icc: true,
         memory: 11.0,
         can_cancel: false,
         note: "Used in archives, cinema and medical imaging.",
@@ -176,6 +193,9 @@ pub static SAVE: [SaveFormat; 16] = [
     SaveFormat { note: "8-bit RGB cube for astronomy software.", ..row("fits", "FITS (astronomy)", ".fits", "array") },
     SaveFormat {
         quality: 95,
+        // (Not in Python, which made a JPEG page in no particular colours.)
+        lossless: true,
+        icc: true,
         max_side: 65500,
         memory: 1.5,
         can_cancel: false,
@@ -257,22 +277,18 @@ pub fn saver(fmt: &SaveFormat) -> &'static str {
     }
 }
 
-/// `imaging.IN_RAM_LIMIT` (imaging.py:170): the largest picture an export
-/// builds in memory, in bytes; None, as big as the free memory allows.
-pub const IN_RAM_LIMIT: Option<u64> = None;
-
-/// `imaging._over_limit`: whether `count` bytes of pixels are more than
-/// IN_RAM_LIMIT, when that is set.
-pub fn over_limit(count: f64) -> bool {
-    IN_RAM_LIMIT.is_some_and(|limit| count > limit as f64)
-}
-
 /// `imaging.check_size`: Err (a ValueError) when a format can't hold a
 /// picture this big. `lossless`: None when it isn't decided yet.
 pub fn check_size(fmt: &SaveFormat, width: u64, height: u64, lossless: Option<bool>) -> Result<(), Error> {
     let (w, h) = (width as i128, height as i128);
     let name = fmt.name();
-    if fmt.max_side != 0 && width.max(height) > fmt.max_side {
+    let lossy = match lossless {
+        Some(l) => !(l && fmt.lossless),
+        None => !fmt.lossless,
+    };
+    // (A PDF's own pages have no such limit, only the JPEGs in them.)
+    let max_side = if fmt.key == "pdf" && !lossy { 0 } else { fmt.max_side };
+    if max_side != 0 && width.max(height) > max_side {
         return Err(Error::value(format!(
             "{name} can't hold more than {} px on a side (this is {} x {}). Use TIFF or PNG, or a smaller size.",
             thousands(fmt.max_side as i128),
@@ -289,10 +305,6 @@ pub fn check_size(fmt: &SaveFormat, width: u64, height: u64, lossless: Option<bo
             thousands(w * h)
         )));
     }
-    let lossy = match lossless {
-        Some(l) => !(l && fmt.lossless),
-        None => !fmt.lossless,
-    };
     if lossy && fmt.lossy_max_pixels != 0 && w * h > fmt.lossy_max_pixels as i128 {
         let instead = if fmt.lossless { "Tick Lossless, or use " } else { "Use " };
         return Err(Error::value(format!(
@@ -313,7 +325,7 @@ fn millions(x: f64) -> String {
     thousands(round_half_even(x) as i128)
 }
 
-/// `imaging._memory_error`: the ValueError for a save that needs more
+/// `imaging._memory_error`: the error (Python: a ValueError) for a save that needs more
 /// memory than is free; it names the formats that would work.
 /// `available_ram`: what `imaging.available_ram()` says.
 pub fn memory_error(fmt: &SaveFormat, width: u64, height: u64, lossless: bool, need: f64, available_ram: u64) -> Error {
@@ -331,13 +343,8 @@ pub fn memory_error(fmt: &SaveFormat, width: u64, height: u64, lossless: bool, n
     };
     let kind = format!("{}{}", if lossless && fmt.lossless { "lossless " } else { "" }, fmt.name());
     let spare = available_ram as f64 * RAM_SHARE;
-    let short = match IN_RAM_LIMIT {
-        Some(limit) if need <= spare => {
-            format!("more than this viewer builds in memory for one file ({} of pixels)", size_words(limit as f64))
-        }
-        _ => format!("but only {} can be spared right now", size_words(spare.max(0.0))),
-    };
-    Error::value(format!(
+    let short = format!("but only {} can be spared right now", size_words(spare.max(0.0)));
+    Error::too_big(format!(
         "Saving this as {kind} ({} x {} px) takes about {} of memory, {short}. {used} can be written however big \
          the picture is: use {} instead, or save a smaller size.",
         thousands(width as i128),
@@ -347,30 +354,21 @@ pub fn memory_error(fmt: &SaveFormat, width: u64, height: u64, lossless: bool, n
     ))
 }
 
-/// `imaging.check_memory`: Err when there isn't the free memory to save a
-/// picture this big in this format. `built`: the picture has to be made
-/// first (resampled, turned or converted). `threads`: the export's.
-/// `available_ram`: what `imaging.available_ram()` says.
-pub fn check_memory(
-    fmt: &SaveFormat,
-    width: u64,
-    height: u64,
-    lossless: bool,
-    built: bool,
-    threads: usize,
-    available_ram: u64,
-) -> Result<(), Error> {
+/// The threads a save goes on with that was to have `threads`: as many as there
+/// is memory for beside a picture of `raw` bytes, with `room` bytes to spare. Err
+/// when that is none. (Python refused where all of them had none, and went by the
+/// pixels too, which now go to a scratch file.) `STREAMED` are never refused: with
+/// one thread they take next to nothing.
+pub fn check_memory(fmt: &SaveFormat, width: u64, height: u64, lossless: bool, threads: usize, available_ram: u64) -> Result<usize, Error> {
     let raw = width as f64 * height as f64 * 3.0;
     let lossless = lossless && fmt.lossless;
-    if STREAMED.contains(&fmt.key) {
-        return Ok(());
+    let room = available_ram as f64 * RAM_SHARE;
+    let fits = |threads: &usize| fmt.working_memory(raw, lossless, *threads) <= room;
+    match (1..=threads.max(1)).rev().find(fits) {
+        Some(threads) => Ok(threads),
+        None if STREAMED.contains(&fmt.key) => Ok(1),
+        None => Err(memory_error(fmt, width, height, lossless, fmt.working_memory(raw, lossless, 1), available_ram)),
     }
-    let held = if built && saver(fmt) == "array" { raw } else { 0.0 };
-    let need = fmt.working_memory(raw, lossless, threads) + held;
-    if over_limit(held) || need > available_ram as f64 * RAM_SHARE {
-        return Err(memory_error(fmt, width, height, lossless, need, available_ram));
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------

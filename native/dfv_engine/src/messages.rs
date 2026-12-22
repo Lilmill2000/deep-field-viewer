@@ -97,6 +97,15 @@ pub fn unpacked_whole(w: u64, h: u64, scratch: f64, spare: f64) -> String {
     )
 }
 
+/// No room on the disk for the scratch file of a picture that is too big for
+/// the memory (`reduced::spill_frame`).
+pub fn no_room_to_unpack(bytes: u64) -> String {
+    format!(
+        "This picture is too big for the free memory, so it is unpacked to the disk first, and there is no room for that: it takes about {}. Free some disk space, or close other programs to free memory, and try again.",
+        size_words(bytes as f64)
+    )
+}
+
 /// `_to_vips` (TooBig).
 pub const TOO_BIG_FOR_ROWS: &str = "This picture is too big for the free memory, and this kind of file can't be read a few rows at a time. Close other programs to free memory and try again.";
 
@@ -275,6 +284,9 @@ pub const NO_MEMORY_OPEN: &str = "There isn't enough free memory to open this pi
 pub const NO_MEMORY_READ: &str = "The computer ran out of free memory while this picture was loading. Close other programs or other pictures and open it again.";
 /// `_NO_MEMORY["save"]`.
 pub const NO_MEMORY_SAVE: &str = "There isn't enough free memory to save this. Close other programs and try again, or save as TIFF or PNG, which need very little.";
+
+/// A crop so small that no pixel is left.
+pub const NOTHING_TO_SAVE: &str = "There is nothing to save: what is cut out is less than half a pixel wide or high.";
 
 /// `_UNEXPECTED["open"]`.
 pub const UNEXPECTED_OPEN: &str = "This file couldn't be opened. It may be damaged, or of a kind this viewer can't read: try opening it in the program that made it and saving it again as a TIFF or PNG.";

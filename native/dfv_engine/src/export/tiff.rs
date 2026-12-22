@@ -41,6 +41,7 @@ use crate::export::follow::Source;
 use crate::export::geometry::View;
 use crate::export::jpeg::{in_order_when, io_error, is_cancelled, not_followed, Stop};
 use crate::export::lzw;
+use crate::export::progress::{Meter, Told};
 use crate::export::target;
 use crate::export::Refusal;
 
@@ -349,7 +350,7 @@ pub fn write_with(
     options: &Options,
     cancel: &AtomicI32,
 ) -> Result<u64, Refusal> {
-    write_from(part, pixels, icc, ppi, threads, options, cancel).map_err(|stop| refusal(stop, cancel))
+    write_from(part, pixels, icc, ppi, threads, options, cancel, &|_| ()).map_err(|stop| refusal(stop, cancel))
 }
 
 /// What a stop of the TIFF writer comes to.
@@ -360,6 +361,7 @@ pub(super) fn refusal(stop: Stop, cancel: &AtomicI32) -> Refusal {
     match stop {
         Stop::Cancelled => Refusal::Cancelled,
         Stop::Core(e) if e.code == dfv_core::CANCELLED || is_cancelled(cancel) => Refusal::Cancelled,
+        Stop::Core(e) if e.code == dfv_core::ERR_MEMORY => Refusal::Words(Error::memory(crate::messages::NO_MEMORY_SAVE)),
         Stop::Core(e) => Refusal::Words(Error::internal(e.message)),
         Stop::Io(e) => Refusal::Words(io_error(&e)),
         Stop::Words(e) => Refusal::Words(e),
@@ -369,6 +371,7 @@ pub(super) fn refusal(stop: Stop, cancel: &AtomicI32) -> Refusal {
 
 /// `write_with` from any source of rows (a picture still loading, §6). On
 /// any stop the part is closed and removed before this returns.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn write_from(
     part: &Path,
     pixels: &dyn Source,
@@ -377,6 +380,7 @@ pub(super) fn write_from(
     threads: usize,
     options: &Options,
     cancel: &AtomicI32,
+    told: Told,
 ) -> Result<u64, Stop> {
     let (w, h) = (pixels.width(), pixels.height());
     if w == 0 || h == 0 {
@@ -388,7 +392,7 @@ pub(super) fn write_from(
     let plan = Plan::new(w, h, options.rows_per_strip, icc, ppi, options.bigtiff).map_err(Stop::Words)?;
     let file = File::create(part).map_err(Stop::Io)?;
     let mut sink = BufWriter::with_capacity(1 << 20, file);
-    let result = encode(&mut sink, pixels, &plan, threads.max(1), options, cancel);
+    let result = encode(&mut sink, pixels, &plan, threads.max(1), options, cancel, told);
     let finished = match result {
         Ok((offsets, counts, end)) => match sink.into_inner() {
             Ok(mut file) => patch(&mut file, &plan, &offsets, &counts).map(|()| end),
@@ -422,6 +426,7 @@ fn encode(
     threads: usize,
     options: &Options,
     cancel: &AtomicI32,
+    told: Told,
 ) -> Result<(Vec<u64>, Vec<u64>, u64), Stop> {
     let layout = &plan.layout;
     let mut head = plan.header();
@@ -443,6 +448,8 @@ fn encode(
     let mut offsets = Vec::with_capacity(layout.strips);
     let mut counts = Vec::with_capacity(layout.strips);
     let mut at = layout.data_at;
+    let done = Meter::new(told, height as u64);
+    pixels.pass(&mut (0..layout.strips).map(span));
     in_order_when(
         layout.strips,
         2 * threads,
@@ -463,18 +470,23 @@ fn encode(
             let mut buf = spare.lock().unwrap_or_else(|p| p.into_inner()).pop().unwrap_or_default();
             buf.clear();
             let (y0, y1) = span(n);
+            pixels.need(y0, y1)?;
             let stride = pixels.stride();
             let strip = pixels.rows(y0, y1);
             enc.begin(&mut buf);
             for y in 0..(y1 - y0) as usize {
-                if (y0 as usize + y) % 64 == 0 && is_cancelled(cancel) {
-                    return Err(CoreError { code: dfv_core::CANCELLED, message: "cancelled".into() });
+                if (y0 as usize + y) % 64 == 0 {
+                    if is_cancelled(cancel) {
+                        return Err(CoreError { code: dfv_core::CANCELLED, message: "cancelled".into() });
+                    }
+                    done.add(64.min(height - y0 as usize - y) as u64);
                 }
                 let start = y * stride;
                 lzw::predict_row(&strip[start..start + row_len], &mut scratch);
                 enc.push(&scratch, &mut buf);
             }
             enc.finish(&mut buf);
+            pixels.read(y0, y1);
             tools.lock().unwrap_or_else(|p| p.into_inner()).push((enc, scratch));
             Ok(buf)
         },

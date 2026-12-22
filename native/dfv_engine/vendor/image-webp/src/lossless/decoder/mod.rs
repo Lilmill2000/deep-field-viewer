@@ -37,6 +37,22 @@ pub(crate) fn subsample_size(size: u16, bits: u8) -> u16 {
 
 const NUM_TRANSFORM_TYPES: usize = 4;
 
+/// DFV CHANGE: the buffers whose size grows with the picture's are asked for,
+/// so that a lack of memory is an error and not the program's end.
+fn zeroed(n: usize) -> Result<Vec<u8>, DecodingError> {
+    let mut v = room(n)?;
+    v.resize(n, 0);
+    Ok(v)
+}
+
+/// DFV CHANGE: as `zeroed`, still empty.
+fn room<T>(n: usize) -> Result<Vec<T>, DecodingError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n)
+        .map_err(|_| DecodingError::MemoryLimitExceeded)?;
+    Ok(v)
+}
+
 //Decodes lossless WebP images
 #[derive(Debug)]
 pub(crate) struct LosslessDecoder<R> {
@@ -197,7 +213,7 @@ impl<R: BufRead> LosslessDecoder<R> {
                     let block_ysize = subsample_size(self.height, size_bits);
 
                     let mut predictor_data =
-                        vec![0; usize::from(block_xsize) * usize::from(block_ysize) * 4];
+                        zeroed(usize::from(block_xsize) * usize::from(block_ysize) * 4)?;
                     self.decode_image_stream(block_xsize, block_ysize, false, &mut predictor_data)?;
 
                     TransformType::PredictorTransform {
@@ -214,7 +230,7 @@ impl<R: BufRead> LosslessDecoder<R> {
                     let block_ysize = subsample_size(self.height, size_bits);
 
                     let mut transform_data =
-                        vec![0; usize::from(block_xsize) * usize::from(block_ysize) * 4];
+                        zeroed(usize::from(block_xsize) * usize::from(block_ysize) * 4)?;
                     self.decode_image_stream(block_xsize, block_ysize, false, &mut transform_data)?;
 
                     TransformType::ColorTransform {
@@ -289,22 +305,20 @@ impl<R: BufRead> LosslessDecoder<R> {
             huffman_xsize = subsample_size(xsize, huffman_bits);
             huffman_ysize = subsample_size(ysize, huffman_bits);
 
-            let mut data = vec![0; usize::from(huffman_xsize) * usize::from(huffman_ysize) * 4];
+            let mut data = zeroed(usize::from(huffman_xsize) * usize::from(huffman_ysize) * 4)?;
             self.decode_image_stream(huffman_xsize, huffman_ysize, false, &mut data)?;
 
-            entropy_image = data
-                .chunks_exact(4)
-                .map(|pixel| {
-                    let meta_huff_code = (u16::from(pixel[0]) << 8) | u16::from(pixel[1]);
-                    if u32::from(meta_huff_code) >= num_huff_groups {
-                        num_huff_groups = u32::from(meta_huff_code) + 1;
-                    }
-                    meta_huff_code
-                })
-                .collect::<Vec<u16>>();
+            entropy_image = room(data.len() / 4)?; // DFV CHANGE (was a collect)
+            entropy_image.extend(data.chunks_exact(4).map(|pixel| {
+                let meta_huff_code = (u16::from(pixel[0]) << 8) | u16::from(pixel[1]);
+                if u32::from(meta_huff_code) >= num_huff_groups {
+                    num_huff_groups = u32::from(meta_huff_code) + 1;
+                }
+                meta_huff_code
+            }));
         }
 
-        let mut hufftree_groups = Vec::new();
+        let mut hufftree_groups = room(num_huff_groups as usize)?; // DFV CHANGE
 
         for _i in 0..num_huff_groups {
             let mut group: HuffmanCodeGroup = Default::default();

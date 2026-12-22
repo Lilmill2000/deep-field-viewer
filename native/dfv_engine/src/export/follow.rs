@@ -22,19 +22,23 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use dfv_core::api::CoreError;
 
 use super::formats::saver;
 use super::geometry::{axis_crop_pixels, is_level, View};
-use super::jpeg::{self, Stop};
-use super::{cancelled, jxl, ms_since, steps, target, tiff, wait_for_load, Job, Phases, Refusal, Request, Saved};
-use crate::available_ram;
+use super::jpeg::Stop;
+use super::progress::Stage;
+use super::{cancelled, loading_share, ms_since, refusal, steps, target, wait_for_load, Job, Loading, Refusal, Request, Road, Saved};
+use crate::budget::ram_for_an_open;
+use crate::error::Error;
 use crate::sink::Frame;
 use crate::store::{Status, Store};
 
 /// How long to wait for the load before looking again (§6 step 2).
-pub(super) const LOOK_AGAIN: Duration = Duration::from_millis(50);
+pub(super) const LOOK_AGAIN: Duration = Duration::from_millis(10);
 
 /// Rows for a writer: a picture held whole, or one still loading.
 pub(super) trait Source: Sync {
@@ -54,9 +58,32 @@ pub(super) trait Source: Sync {
     fn wait(&self) -> Result<(), Stop> {
         Ok(())
     }
+    /// Where row 0 is, or would be.
+    fn first_row(&self) -> *const u8;
+
+    // For rows that are read from the file as they are asked for (`parts`).
+    // From elsewhere they are there already, once `ready`.
+
+    /// Each of `reads` is about to be read once, by a task of its own that asks
+    /// for it with `need`, and says `read` when it is done with it.
+    fn pass(&self, _reads: &mut dyn Iterator<Item = (u32, u32)>) {}
+    fn need(&self, _y0: u32, _y1: u32) -> Result<(), CoreError> {
+        Ok(())
+    }
+    fn read(&self, _y0: u32, _y1: u32) {}
+    /// Have rows `y0..y1` there, on `threads` threads (so not from a task on
+    /// the pool); they stay until `passed` them.
+    fn fetch(&self, _y0: u32, _y1: u32, _threads: usize) -> Result<(), CoreError> {
+        Ok(())
+    }
+    /// No row above `y` is read any more.
+    fn passed(&self, _y: u32) {}
 }
 
 impl Source for View<'_> {
+    fn first_row(&self) -> *const u8 {
+        self.data.as_ptr()
+    }
     fn width(&self) -> u32 {
         self.w
     }
@@ -88,10 +115,12 @@ pub(super) struct Follower<'a> {
     seen: AtomicU64,
     /// Time spent in `wait`.
     waited: Mutex<Duration>,
+    /// The bar until the first rows are taken; the writer tells it from then on.
+    loading: Loading<'a>,
 }
 
 impl<'a> Follower<'a> {
-    pub(super) fn new(store: &'a Store, frame: &'a Frame, crop: (u32, u32, u32, u32), cancel: &'a AtomicI32) -> Follower<'a> {
+    pub(super) fn new(store: &'a Store, frame: &'a Frame, crop: (u32, u32, u32, u32), cancel: &'a AtomicI32, stage: Stage<'a>) -> Follower<'a> {
         let status = store.status();
         Follower {
             status,
@@ -103,6 +132,7 @@ impl<'a> Follower<'a> {
             taken: AtomicBool::new(false),
             seen: AtomicU64::new(status.version()),
             waited: Mutex::new(Duration::ZERO),
+            loading: Loading::new(store, stage),
         }
     }
 
@@ -117,6 +147,11 @@ impl<'a> Follower<'a> {
 }
 
 impl Source for Follower<'_> {
+    fn first_row(&self) -> *const u8 {
+        let at = self.crop.1 as usize * self.stride() + self.crop.0 as usize * 3;
+        // SAFETY: the crop lies inside the frame.
+        unsafe { self.frame.as_ptr().add(at) }
+    }
     fn width(&self) -> u32 {
         self.crop.2
     }
@@ -169,11 +204,18 @@ impl Source for Follower<'_> {
             if self.status.error().is_some() || self.status.cancelled() || self.status.bands_left() != 0 {
                 return Err(Stop::LoadEnded);
             }
-            return Ok(()); // (every row is ready now)
+            // Every row is ready now, or never will be.
+            if self.crop.1 as u64 + self.crop.3 as u64 > self.status.bands() as u64 * self.band_h as u64 {
+                return Err(Stop::Words(Error::internal("the load has fewer rows than the picture")));
+            }
+            return Ok(());
         }
         let t = Instant::now();
         self.status.wait_change(self.seen.load(Ordering::Acquire), LOOK_AGAIN);
         *self.waited.lock().unwrap_or_else(|p| p.into_inner()) += t.elapsed();
+        if !self.taken.load(Ordering::Acquire) {
+            self.loading.tell();
+        }
         Ok(())
     }
 }
@@ -187,8 +229,6 @@ pub(super) fn try_follow(
     req: &Request,
     out: &Path,
     cancel: &AtomicI32,
-    lossless: bool,
-    quality: i64,
 ) -> Option<Result<Saved, Refusal>> {
     let h = store.header();
     let status = store.status();
@@ -204,75 +244,40 @@ pub(super) fn try_follow(
     // frame (§6, "Free memory during the overlap").
     let ram = req.ram.or_else(|| {
         let frame_bytes = h.width as u128 * h.height as u128 * 3;
+        // (A scratch file takes none.)
+        let frame_bytes = if store.on_disk() { 0 } else { frame_bytes };
         let left = frame_bytes * status.bands_left() as u128 / status.bands().max(1) as u128;
-        Some(available_ram().saturating_sub(left.min(u64::MAX as u128) as u64))
+        Some(ram_for_an_open().saturating_sub(left.min(u64::MAX as u128) as u64))
     });
-    let s = steps(h, req, out, lossless, ram).ok()?;
+    let s = steps(h, req, out, ram, None).ok()?;
     if !(is_level(s.angle) && !s.convert && saver(req.fmt) == "array") {
         return None;
     }
     let crop = axis_crop_pixels(s.b, h.width, h.height);
-    if (crop.2, crop.3) != (s.out_w, s.out_h) || !s.room(0.0) {
+    if (crop.2, crop.3) != (s.out_w, s.out_h) || s.working > s.room() {
         return None;
     }
-    let job = Job {
-        req,
-        out,
-        part: s.part.clone(),
-        out_w: s.out_w,
-        out_h: s.out_h,
-        ppi: s.ppi,
-        quality,
-        lossless,
-        embed: s.embed,
-        note: s.note.clone(),
-        most: s.left(0),
-        cancel,
-        started: Instant::now(),
-        phases: Phases::default(),
-    };
-    Some(follow(store, frame, job, crop))
+    Some(follow(store, frame, Job::new(req, out, &s, cancel), crop))
 }
 
 /// Encode the crop as its rows land, then put it in place once the load has
 /// ended well (§6 step 3).
 fn follow(store: &Store, frame: &Frame, mut job: Job, crop: (u32, u32, u32, u32)) -> Result<Saved, Refusal> {
     let (req, cancel) = (job.req, job.cancel);
-    let rows = Follower::new(store, frame, crop, cancel);
+    let all = Stage::all(req.progress.as_deref());
+    let rows = Follower::new(store, frame, crop, cancel, all.upto(loading_share(store, req)));
+    job.phases.road = if store.on_disk() { Road::Scratch } else { Road::Memory };
     let t = Instant::now();
-    let written = match req.fmt.key {
-        "jpeg" => {
-            let mut times = jpeg::Times::default();
-            let r = jpeg::write_from(
-                &job.part,
-                &rows,
-                job.quality,
-                req.subsampling_u32(),
-                job.embed,
-                job.ppi,
-                req.threads,
-                cancel,
-                &mut times,
-            );
-            job.phases.count_ms = times.count_ms;
-            job.phases.count_start = times.count_start;
-            r
-        }
-        "jxl" => {
-            let settings = jxl::Settings::new(job.quality, job.lossless);
-            jxl::write_from(&job.part, &rows, settings, req.threads, job.most, cancel, &|_| ()).map(|()| 0)
-        }
-        _ => {
-            let options = tiff::options(crop.2, crop.3, req.bigtiff_from);
-            tiff::write_from(&job.part, &rows, job.embed, job.ppi, req.threads, &options, cancel)
-        }
-    };
+    // (From where the bar stands when the first rows are there: of a decoder that
+    // gives them all at the end that is well on.)
+    let rest = OnceLock::new();
+    let written = job.write_rows(&rows, &|x| rest.get_or_init(|| all.upto(1.0)).at(x));
     job.phases.encode_ms = Some(ms_since(t));
 
     // The load's end: its error, or a cancel, is the answer (the writer has
     // removed the part on any stop; a finished part is removed here).
     let waited = Instant::now();
-    let ended = wait_for_load(store, cancel);
+    let ended = wait_for_load(store, cancel, Stage::NONE);
     job.phases.wait_ms = Some((rows.waited() + waited.elapsed()).as_secs_f64() * 1000.0);
     if let Err(refusal) = ended {
         if written.is_ok() {
@@ -280,11 +285,15 @@ fn follow(store: &Store, frame: &Frame, mut job: Job, crop: (u32, u32, u32, u32)
         }
         return Err(refusal);
     }
-    job.started = Instant::now();
-    let refuse = |stop| match req.fmt.key {
-        "jpeg" | "jxl" => jpeg::refusal(stop, cancel),
-        _ => tiff::refusal(stop, cancel),
-    };
+    // (Of a scratch file, whose pages may not have reached the disk.)
+    if let Err(e) = frame.kept() {
+        if written.is_ok() {
+            target::remove(&job.part);
+        }
+        return Err(Refusal::Words(e));
+    }
+    // (Rows that are there at once, as a mapped file's, are written after it.)
+    job.started = store.status().loaded_at().map_or_else(Instant::now, |at| at.max(job.started));
     match written {
         Ok(_) if rows.kept() => job.phases.followed = true,
         // Rows were drawn again after they were read (or the writer saw the
@@ -294,10 +303,10 @@ fn follow(store: &Store, frame: &Frame, mut job: Job, crop: (u32, u32, u32, u32)
             // SAFETY: the load that writes the frame has finished (wait_for_load).
             let full = View { data: unsafe { frame.rows_shared() }, stride: frame.stride(), w: frame.width(), h: frame.height() };
             let (x, y, w, h) = crop;
-            job.save_pixels(&full.crop(x, y, w, h))?;
+            job.save_pixels(&full.crop(x, y, w, h), Stage::all(req.progress.as_deref()))?;
             job.phases.redone = true;
         }
-        Err(stop) => return Err(refuse(stop)),
+        Err(stop) => return Err(refusal(req.fmt.key, stop, cancel)),
     }
     job.finish(None)
 }
@@ -306,12 +315,12 @@ fn follow(store: &Store, frame: &Frame, mut job: Job, crop: (u32, u32, u32, u32)
 mod tests {
     use super::*;
     use crate::budget::Budget;
-    use crate::error::{Error, ErrorKind};
-    use crate::export::{export, formats, Colour, NOT_LOADED};
+    use crate::error::ErrorKind;
+    use crate::export::{export, formats, Progress, NOT_LOADED};
     use crate::sniff::Kind;
-    use crate::store::{Fill, Header, Plan};
+    use crate::store::{Fill, Header, Plan, Whole};
     use std::path::PathBuf;
-    use std::sync::{Arc, OnceLock, Weak};
+    use std::sync::{Arc, Weak};
 
     const W: u32 = 4000;
     /// (Over two of the pieces libjxl fetches, of 2048 rows and a few more.)
@@ -356,29 +365,26 @@ mod tests {
 
     fn request(key: &str, overlap: bool, box_: Option<[f64; 4]>) -> Request {
         Request {
-            fmt: formats::save(key).unwrap(),
-            quality: None,
-            lossless: false,
-            subsampling: (1, 1),
             box_,
-            out_size: None,
-            angle: 0.0,
             ppi: Some(300.0),
-            colour: Colour::Auto,
-            linear: false,
             threads: 4,
-            ram: None,
-            bigtiff_from: formats::TIFF_CLASSIC_MAX,
             overlap,
-            dump_pixels: None,
-            part: None,
-            folder_tried: false,
+            ..Request::new(formats::save(key).unwrap())
         }
     }
 
     /// Load the pattern (one worker: bands in order) and export it to `out`
     /// while it loads.
     fn save(req: &Request, out: &Path, cancel: &AtomicI32, hook: Hook) -> Result<Saved, Refusal> {
+        let store = opened(hook);
+        let frame = Arc::new(Frame::new(W, H).unwrap());
+        let loading = store.clone().start(frame.clone());
+        let saved = export(&store, &frame, req, out, cancel);
+        loading.join().unwrap();
+        saved
+    }
+
+    fn opened(hook: Hook) -> Arc<Store> {
         let me = Arc::new(OnceLock::new());
         let header = Header {
             width: W,
@@ -390,11 +396,7 @@ mod tests {
         let plan = Plan::Bands { fill: Box::new(Pattern { me: me.clone(), hook }), scratch: 0 };
         let store = Arc::new(Store::with_plan(header, plan, Budget { ram: 64 << 30, workers: 1 }).unwrap());
         me.set(Arc::downgrade(&store)).unwrap();
-        let frame = Arc::new(Frame::new(W, H).unwrap());
-        let loading = store.clone().start(frame.clone());
-        let saved = export(&store, &frame, req, out, cancel);
-        loading.join().unwrap();
-        saved
+        store
     }
 
     fn slow(ms: u64) -> Hook {
@@ -511,6 +513,62 @@ mod tests {
             assert_eq!(leftovers(&d), Vec::<String>::new(), "{key}");
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A decoder that takes its time and gives all rows at the end.
+    struct AtOnce(Arc<Mutex<Option<usize>>>, Arc<Mutex<Vec<f64>>>);
+
+    impl Whole for AtOnce {
+        fn decode(&self, out: &mut [u8], _: &AtomicI32, _: usize) -> Result<Option<String>, Error> {
+            std::thread::sleep(Duration::from_millis(400));
+            out.iter_mut().enumerate().for_each(|(i, v)| *v = (i / 7 % 251) as u8);
+            *self.0.lock().unwrap() = Some(self.1.lock().unwrap().len());
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn the_bar_goes_on_while_a_decoder_says_nothing() {
+        let d = folder();
+        let never = AtomicI32::new(0);
+        for key in ["jpeg", "tiff", "jxl"] {
+            // (On a busy PC the threads may wait for their turn: the best of a few tries.)
+            let mut said = String::new();
+            let even = (0..4).any(|_| {
+                let (seen, loaded) = (Arc::new(Mutex::new(Vec::new())), Arc::default());
+                let header = Header { width: W, height: H, band_h: BAND_H, ..Header::new(Path::new("slow.jpg"), Kind::Jpeg) };
+                let plan = Plan::Whole { decode: Box::new(AtOnce(Arc::clone(&loaded), Arc::clone(&seen))), scratch: 0 };
+                let store = Arc::new(Store::with_plan(header, plan, Budget { ram: 64 << 30, workers: 1 }).unwrap());
+                let frame = Arc::new(Frame::new(W, H).unwrap());
+                let loading = store.clone().start(frame.clone());
+                let s = Arc::clone(&seen);
+                let progress = Some(Arc::new(Progress::telling(move |x| s.lock().unwrap().push(x))));
+                let saved = export(&store, &frame, &Request { progress, ..request(key, true, None) }, &d.join(key), &never).unwrap();
+                loading.join().unwrap();
+                assert!(saved.phases.followed, "{key}");
+                let seen = [vec![0.0], seen.lock().unwrap().clone()].concat();
+                let before = loaded.lock().unwrap().unwrap();
+                let most = seen.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
+                said = format!("{key}: {before} steps to {:.3} while it loads, the largest of all {most:.3}", seen[before]);
+                before > 8 && seen[before] > 0.03 && most <= 0.05
+            });
+            assert!(even, "{said}");
+            println!("{said}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rows_that_never_come_are_an_error_not_a_wait() {
+        // A picture said to be lower than it is: its last rows are no band's.
+        let store = opened(slow(0));
+        store.load(&Frame::new(W, H).unwrap()).unwrap();
+        let frame = Frame::new(W, H + BAND_H).unwrap();
+        let never = AtomicI32::new(0);
+        assert!(Follower::new(&store, &frame, (0, 0, W, H), &never, Stage::NONE).wait().is_ok());
+        let rows = Follower::new(&store, &frame, (0, 0, W, H + BAND_H), &never, Stage::NONE);
+        assert!(rows.ready(0, H) && !rows.ready(H, H + BAND_H));
+        assert!(matches!(rows.wait(), Err(Stop::Words(e)) if e.kind == ErrorKind::Internal));
     }
 
     #[test]

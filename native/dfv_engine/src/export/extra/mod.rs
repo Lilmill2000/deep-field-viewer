@@ -132,11 +132,17 @@ pub struct Keeps {
     pub colours: Colours,
     /// EXIF, XMP and IPTC.
     pub meta: bool,
+    /// The resolution (`Page::ppi`).
+    pub ppi: bool,
     pub several: Several,
+    /// An icon: the picture is put on squares, the largest at most so many
+    /// pixels a side.
+    pub square: Option<u32>,
 }
 
 /// What every format keeps at least.
-const PLAIN: Keeps = Keeps { alpha: Alpha::No, bits: 8, colours: Colours::All, meta: false, several: Several::First };
+const PLAIN: Keeps =
+    Keeps { alpha: Alpha::No, bits: 8, colours: Colours::All, meta: false, ppi: false, several: Several::First, square: None };
 const RGBA: Keeps = Keeps { alpha: Alpha::Yes, ..PLAIN };
 
 /// One format that a picture is saved in.
@@ -160,22 +166,22 @@ const fn row(key: &'static str, ready: bool, write: Writer, keeps: Keeps) -> Row
 
 /// Every save kind, in the order of `formats::SAVE` and then `MORE`.
 pub static TABLE: [Row; 32] = [
-    own("jpeg", Keeps { meta: true, ..PLAIN }),
-    own("png", Keeps { bits: 16, meta: true, several: Several::Animation, ..RGBA }),
-    own("tiff", Keeps { bits: 32, meta: true, several: Several::Pages, ..RGBA }),
-    own("webp", Keeps { meta: true, several: Several::Animation, ..RGBA }),
+    own("jpeg", Keeps { meta: true, ppi: true, ..PLAIN }),
+    own("png", Keeps { bits: 16, meta: true, ppi: true, several: Several::Animation, ..RGBA }),
+    own("tiff", Keeps { bits: 32, meta: true, ppi: true, several: Several::Pages, ..RGBA }),
+    own("webp", Keeps { meta: true, ppi: true, several: Several::Animation, ..RGBA }),
     own("jxl", Keeps { bits: 16, meta: true, ..RGBA }),
-    own("avif", Keeps { bits: 10, meta: true, ..RGBA }),
-    row("jp2", jp2::READY, jp2::write, Keeps { bits: 16, ..RGBA }),
+    own("avif", Keeps { bits: 10, meta: true, ppi: true, ..RGBA }),
+    row("jp2", jp2::READY, jp2::write, Keeps { bits: 16, ppi: true, ..RGBA }),
     row("jxr", jxr::READY, jxr::write, PLAIN),
     row("gif", gif::READY, gif::write, Keeps { alpha: Alpha::OnOff, colours: Colours::Palette, several: Several::Animation, ..PLAIN }),
-    row("bmp", bmp::READY, bmp::write, PLAIN),
+    row("bmp", bmp::READY, bmp::write, Keeps { ppi: true, ..PLAIN }),
     row("tga", tga::READY, tga::write, RGBA),
     row("qoi", qoi::READY, qoi::write, RGBA),
     row("ppm", pnm::READY, pnm::ppm, Keeps { bits: 16, ..PLAIN }),
     row("fits", fits::READY, fits::write, PLAIN),
-    row("pdf", pdf::READY, pdf::write, Keeps { several: Several::Pages, ..PLAIN }),
-    row("ico", ico::READY, ico::write, RGBA),
+    row("pdf", pdf::READY, pdf::write, Keeps { ppi: true, several: Several::Pages, ..PLAIN }),
+    row("ico", ico::READY, ico::write, Keeps { square: Some(ico::SIZES[0] as u32), ..RGBA }),
     row("heic", heic::READY, heic::write, Keeps { meta: true, ..PLAIN }),
     row("pgm", pnm::READY, pnm::pgm, Keeps { bits: 16, colours: Colours::Grey, ..PLAIN }),
     row("pam", pnm::READY, pnm::pam, Keeps { bits: 16, ..RGBA }),
@@ -250,8 +256,13 @@ pub fn ready(key: &str) -> bool {
 /// `.part` file. Nothing is left of it after a failure or a cancel.
 pub fn save(part: &Path, key: &'static str, page: &Page) -> Result<(), Refusal> {
     let Some(write) = of(key).filter(|r| r.ready).and_then(|r| r.write) else { return Err(not_yet(key)) };
+    write_part(part, |out| write(page, out))
+}
+
+/// What `write` writes, as the `.part` file: gone after a failure.
+fn write_part(part: &Path, write: impl FnOnce(&mut dyn Out) -> Result<(), Refusal>) -> Result<(), Refusal> {
     let mut out = BufWriter::with_capacity(1 << 20, File::create(part).map_err(io_refusal)?);
-    let written = write(page, &mut out).and_then(|()| out.flush().map_err(io_refusal));
+    let written = write(&mut out).and_then(|()| out.flush().map_err(io_refusal));
     // The file is closed before it is removed or replaced.
     drop(out);
     if written.is_err() {

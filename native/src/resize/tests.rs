@@ -162,8 +162,8 @@ fn stars(w: usize, h: usize) -> Vec<u8> {
     px
 }
 
-fn quiet() -> Hooks {
-    Hooks { cancel: std::ptr::null(), progress: None, user: std::ptr::null_mut() }
+fn quiet() -> Hooks<'static> {
+    Hooks { cancel: std::ptr::null(), progress: None, user: std::ptr::null_mut(), told: None }
 }
 
 fn job(level: Level, linear: bool, tile: (u32, u32)) -> Job {
@@ -881,4 +881,32 @@ fn the_whole_number_path_agrees_with_the_float_path() {
     }
     assert!(!int8::takes(&int_job(3, (0, 0)), false, 2.0, 2.0), "a kernel that does not ring");
     eprintln!("whole numbers vs float: at most {worst} level, {differ} of {samples} samples differ");
+}
+
+/// P6-E1: a picture resized a few rows at a time, from only the rows that
+/// `source_rows` names (the others hold noise), is the picture resized whole.
+#[test]
+fn a_few_rows_at_a_time_are_the_whole() {
+    for level in cpu::available() {
+        for (sw, sh, crop, dw, dh) in cases() {
+            let src = scene(sw, sh);
+            for linear in [false, true] {
+                let j = job(level, linear, (0, 0));
+                let want = run(&src, sw, sh, crop, dw, dh, &j);
+                let mut got = vec![7u8; want.len()];
+                for y0 in (0..dh as u32).step_by(5) {
+                    let rows = (y0, (y0 + 5).min(dh as u32));
+                    let (a, b) = source_rows(sh as u32, crop.y, crop.h, dh as u32, rows);
+                    let mut some: Vec<u8> = src.iter().map(|v| !v).collect();
+                    let there = a as usize * sw * 3..b as usize * sw * 3;
+                    some[there.clone()].copy_from_slice(&src[there]);
+                    let s = Strided::<U8x3>::new(some.as_ptr() as *mut u8, (sw * 3) as isize, sw as u32, sh as u32);
+                    let d = Strided::<U8x3>::new(got.as_mut_ptr(), (dw * 3) as isize, dw as u32, dh as u32);
+                    resize_rows(s, crop, d, rows, &j, &quiet()).expect("resize");
+                    assert!(got[rows.1 as usize * dw * 3..].iter().all(|&v| v == 7), "a row below the ones asked for");
+                }
+                assert!(got == want, "{level:?} {sw}x{sh} {crop:?} -> {dw}x{dh} linear {linear}");
+            }
+        }
+    }
 }

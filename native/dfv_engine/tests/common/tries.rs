@@ -26,6 +26,19 @@ pub fn one_of_five<T>(what: &str, mut run: impl FnMut() -> Result<T, String>) ->
     panic!("{what}: {TRIES} tries, each too slow:\n{}", said.join("\n"));
 }
 
+/// How many times slower one thread is just now than on the PC the marks in ms
+/// were made on (1.0 at least): for work of ours that waits for nothing, but
+/// takes longer on a slower or a fuller machine. Measured by work of the same
+/// kind each time, bytes looked at one after the other.
+pub fn slower() -> f64 {
+    /// What it takes there: a Ryzen 9950X3D with nothing else to do.
+    const THERE: f64 = 2.8;
+    let start = Instant::now();
+    let sum = (0..4_000_000u32).fold(0xCBF2_9CE4_8422_2325u64, |sum, i| (sum ^ u64::from(std::hint::black_box(i) & 255)).wrapping_mul(0x100_0000_01B3));
+    std::hint::black_box(sum);
+    (start.elapsed().as_secs_f64() * 1e3 / THERE).max(1.0)
+}
+
 /// Work of a given length, in pieces of 0.1 ms.
 pub fn work(pieces: usize) {
     for _ in 0..pieces {
