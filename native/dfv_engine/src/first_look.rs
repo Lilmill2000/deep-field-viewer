@@ -12,9 +12,10 @@
 //! appendix lacked, and `_read`'s own rules for 5, 109, 232 and EAGAIN).
 //! Linux and macOS give an errno themselves; the words are then the system's.
 
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{self, Read};
 use std::path::Path;
+use std::time::SystemTime;
 
 use crate::error::{Error, ErrorKind};
 use crate::messages;
@@ -155,6 +156,20 @@ pub fn read_failed(err: &io::Error, file: &Path) -> Option<Error> {
     }
 }
 
+/// A file's length and when it was written to last. With another one it may
+/// hold another picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    len: u64,
+    written: Option<SystemTime>,
+}
+
+impl Stamp {
+    pub fn of(meta: &Metadata) -> Stamp {
+        Stamp { len: meta.len(), written: meta.modified().ok() }
+    }
+}
+
 /// `file`, open. A pipe or a device is refused (Linux, macOS), and so is a link
 /// to one: opening it can wait for ever.
 pub(crate) fn open(file: &Path) -> Result<File, Error> {
@@ -170,6 +185,11 @@ pub(crate) fn open(file: &Path) -> Result<File, Error> {
 ///
 /// `file` is the name to open (Header::file, `long_path` of the user's path).
 pub fn first_look(file: &Path) -> Result<Vec<u8>, Error> {
+    look(file).map(|(head, _)| head)
+}
+
+/// `first_look`, and what the file's `Stamp` was before it was read.
+pub(crate) fn look(file: &Path) -> Result<(Vec<u8>, Stamp), Error> {
     if has_nul(file) {
         return Err(Error::value(EMBEDDED_NUL));
     }
@@ -199,7 +219,7 @@ pub fn first_look(file: &Path) -> Result<Vec<u8>, Error> {
     if head.is_empty() {
         return Err(Error::damaged(messages::EMPTY));
     }
-    Ok(head)
+    Ok((head, Stamp::of(&meta)))
 }
 
 #[cfg(windows)]

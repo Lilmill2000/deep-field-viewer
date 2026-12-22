@@ -642,6 +642,40 @@ fn a_stop_is_heard() {
     }
 }
 
+/// A file may list more strips than its picture has: those past its end say
+/// nothing, not of its scale either.
+#[test]
+fn more_strips_than_the_picture_has() {
+    let _all = with_memory();
+    let d = Scratch::new("surplus");
+    let budget = Budget { ram: 1 << 30, workers: 4 };
+    let mut taken = 0;
+    for (alpha, format, packed) in [false, true].into_iter().flat_map(|a| [1, 3].map(|f| (a, f))).flat_map(|(a, f)| [Packed::Not, Packed::Lzw, Packed::Deflate].map(|p| (a, f, p))) {
+        let p = picture(60, 96, alpha, 16);
+        let all = wide(&p, (format == 3).then_some(3.0));
+        for height in [16, 15] {
+            let mut data = tiff_of(&all, packed, 16, format);
+            // ImageLength is the second of its tags.
+            let at = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize + 2 + 12;
+            assert_eq!(data[at..at + 2], 257u16.to_le_bytes());
+            data[at + 8..at + 12].copy_from_slice(&(height as u32).to_le_bytes());
+            let mut alone = all.clone();
+            alone.height = height as u32;
+            let Samples::F32(s) = &mut alone.samples else { unreachable!() };
+            s.truncate(60 * height * p.channels());
+            let alone = rich(&d.file("alone.tif", &tiff_of(&alone, packed, 16, format)), budget).unwrap();
+            let got = rich(&d.file("surplus.tif", &data), budget).unwrap();
+            if (packed, height) == (Packed::Deflate, 15) {
+                assert!(got.is_none()); // (Deflate that holds more than its strip is the plain road's.)
+                continue;
+            }
+            assert!(got == alone, "{alpha} {format} {packed:?} {height}");
+            taken += alone.is_some() as u32;
+        }
+    }
+    assert!(taken >= 12, "{taken} of 20");
+}
+
 /// 2,000 damaged copies of each format: a picture, None or an error, soon,
 /// and no more memory than an open may take.
 #[test]

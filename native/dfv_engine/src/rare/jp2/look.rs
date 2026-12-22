@@ -10,10 +10,10 @@
 //! differ in depth, and signs in less than 8 or 16 bits; such a file is shown
 //! as it is meant.
 
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
-use super::boxes::{Sampling, Said, Source, Space};
-use super::tile::{Line, Lines, Work};
+use super::boxes::{Sampling, Said, Size, Source, Space};
+use super::tile::{Component, Line, Lines, Plane, Work};
 use super::wave::zeroes;
 use crate::error::Error;
 use crate::messages;
@@ -51,6 +51,8 @@ pub struct Look {
     /// The component that may be transparency: a bare codestream can't say. A
     /// plane of nothing but zeros is not.
     pub maybe_alpha: Option<usize>,
+    /// The samples are numbers of a palette's colours.
+    pub indexed: bool,
     /// Bits a sample, as the status line shows them.
     pub bits: u8,
 }
@@ -186,6 +188,7 @@ impl Look {
             alpha,
             premultiplied,
             lab,
+            indexed: boxes.palette.is_some(),
             bits: bits as u8,
         }
     }
@@ -204,8 +207,28 @@ impl Look {
         self.comps.iter().map(|c| c.precision).collect()
     }
 
+    /// The components with a sample for several pixels where those pixels are
+    /// not all in the sample's tile: the tiles don't begin at a sample, or the
+    /// picture begins after its tile's last one.
+    pub fn astride(&self, size: &Size) -> Vec<usize> {
+        // (The ends of tiles inside the picture; they repeat after `step`.)
+        let split = |own: u32, tile: u32, from: u32, to: u32, step: u32| {
+            let (step, first) = (step as u64, from.div_ceil(step) as u64 * step as u64);
+            let ends = (1..=step).map(|k| own as u64 + k * tile as u64);
+            ends.take_while(|&end| end < to as u64).any(|end| end % step != 0 || end <= first)
+        };
+        let across = |c: &Sampling| c.dx != self.step.0 && split(size.tile_x0, size.tile_w, size.x0, size.x1, c.dx);
+        let down = |c: &Sampling| c.dy != self.step.1 && split(size.tile_y0, size.tile_h, size.y0, size.y1, c.dy);
+        let has_samples = |c: &Sampling| c.grid(size)[2..].iter().all(|&v| v > 0);
+        let list = self.comps.iter().enumerate().filter(|(i, c)| self.needed[*i] && (across(c) || down(c)) && has_samples(c));
+        list.map(|(i, _)| i).collect()
+    }
+
     /// The transparency is none after all.
     pub fn no_alpha(&mut self) {
+        if let Some(a) = self.maybe_alpha {
+            self.needed[a] = false;
+        }
         (self.alpha, self.maybe_alpha) = (None, None);
     }
 
@@ -224,9 +247,54 @@ fn no_memory() -> Error {
     Error::memory(messages::NO_MEMORY_TO_READ)
 }
 
+/// A component of the whole picture, brought to whole numbers.
+pub struct Far {
+    /// On its own grid.
+    x0: i64,
+    y0: i64,
+    w: usize,
+    h: usize,
+    samples: Vec<u16>,
+    offset: i32,
+    precision: u32,
+}
+
+impl Far {
+    pub fn new(sampling: &Sampling, size: &Size) -> Result<Far, Error> {
+        let [x0, y0, w, h] = sampling.grid(size);
+        let (offset, precision) = offset_and_precision(*sampling);
+        let mut samples = zeroes::<u16>(w as usize * h as usize).ok_or_else(no_memory)?;
+        // (No colour, where a tile is missing.)
+        samples.fill((offset >> precision.saturating_sub(16)) as u16);
+        Ok(Far { x0: x0 as i64, y0: y0 as i64, w: w as usize, h: h as usize, samples, offset, precision })
+    }
+
+    /// A tile's part of it, which is put together already.
+    pub fn take(&mut self, c: &Component) -> Result<(), Error> {
+        let resolution = c.resolutions() - 1;
+        let ([x0, y0, ..], (w, h)) = (c.corners(resolution), c.size(resolution));
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        let mut lines = c.lines(resolution, 0)?;
+        let (x, y) = ((x0 as i64 - self.x0) as usize, (y0 as i64 - self.y0) as usize);
+        for row in self.samples.chunks_exact_mut(self.w).skip(y).take(h) {
+            whole(lines.next(), self.offset, self.precision, &mut row[x..x + w]);
+        }
+        Ok(())
+    }
+}
+
+/// Where a component's rows come from.
+enum Origin<'a> {
+    Tile(Lines<'a>),
+    /// And the first of its columns that the tile looks at.
+    Far(&'a Far, usize),
+}
+
 /// A component's rows, brought to whole numbers from 0 on, at most 16 bits.
 struct Hand<'a> {
-    lines: Lines<'a>,
+    lines: Origin<'a>,
     /// Its own row that lies in `row`, counted from its top.
     at: usize,
     row: Vec<u16>,
@@ -251,7 +319,30 @@ impl Hand<'_> {
     fn wanted(&self, y: i64, from: u32, to: u32) -> usize {
         row_for(y, from, to, self.top, self.height)
     }
+
+    /// Its row `wanted`, no earlier than the last one.
+    #[inline(always)]
+    fn go_to(&mut self, wanted: usize) {
+        match &mut self.lines {
+            Origin::Tile(lines) => {
+                while self.at != wanted {
+                    whole(lines.next(), self.offset, self.precision, &mut self.row);
+                    self.at = self.at.wrapping_add(1);
+                }
+            }
+            Origin::Far(far, x) => {
+                if self.at != wanted {
+                    let (from, n) = (wanted * far.w + *x, self.row.len());
+                    self.row.copy_from_slice(&far.samples[from..from + n]);
+                    self.at = wanted;
+                }
+            }
+        }
+    }
 }
+
+/// A sample of no colour, for a tile that has none of a component.
+static NOTHING: LazyLock<Plane> = LazyLock::new(|| Plane::Small(vec![0]));
 
 /// Paints rows of one tile, top to bottom.
 pub struct Brush<'a> {
@@ -266,15 +357,31 @@ pub struct Brush<'a> {
 }
 
 impl<'a> Brush<'a> {
-    /// `rows`: the first row to paint and how many, counted from the tile's top.
-    pub fn new(look: &'a Look, work: &'a Work, reduce: usize, first: usize) -> Result<Brush<'a>, Error> {
+    /// `far`: the components that are not the tile's own; `first`: the row to
+    /// begin with, counted from the tile's top.
+    pub fn new(look: &'a Look, work: &'a Work, far: &'a [Option<Far>], reduce: usize, first: usize) -> Result<Brush<'a>, Error> {
         let tile = work.corners();
         let on_grid = |v: i32, step: u32| ((v.max(0) as u32).div_ceil(step) as u64).div_ceil(1 << reduce) as i64;
         let (x0, x1) = (on_grid(tile[0], look.step.0), on_grid(tile[2], look.step.0));
         let y = on_grid(tile[1], look.step.1) + first as i64;
         let width = (x1 - x0).max(0) as usize;
         let mut hands = Vec::with_capacity(work.comps.len());
-        for (c, sampling) in work.comps.iter().zip(&look.comps) {
+        for (i, (c, sampling)) in work.comps.iter().zip(&look.comps).enumerate() {
+            // Of column `x` of the picture, the component's own.
+            let own = |x: i64| (x * look.step.0 as i64).div_euclid(sampling.dx as i64);
+            let (offset, precision) = offset_and_precision(*sampling);
+            let hand = |lines: Origin<'a>, w: usize, height: usize, columns: Option<Vec<u32>>, top: i64, at: usize| -> Result<Hand<'a>, Error> {
+                let wide = if columns.is_some() { width } else { 0 };
+                let (row, wide) = (zeroes(w).ok_or_else(no_memory)?, zeroes(wide).ok_or_else(no_memory)?);
+                Ok(Hand { lines, at, row, height, columns, top, wide, offset, precision })
+            };
+            if let Some(Some(far)) = far.get(i) {
+                let of = |x: i64| (own(x) - far.x0).clamp(0, far.w as i64 - 1) as usize;
+                let (from, to) = (of(x0), of(x1 - 1) + 1);
+                let columns = (x0..x1).map(|x| (of(x) - from) as u32).collect();
+                hands.push(Some(hand(Origin::Far(far, from), to - from, far.h, Some(columns), far.y0, usize::MAX)?));
+                continue;
+            }
             if c.idle {
                 hands.push(None);
                 continue;
@@ -282,27 +389,16 @@ impl<'a> Brush<'a> {
             let resolution = c.resolutions().checked_sub(1 + reduce).ok_or_else(|| Error::internal("a tile has too few resolutions"))?;
             let (w, h) = c.size(resolution);
             if w == 0 || h == 0 {
-                return Err(Error::damaged(messages::DAMAGED_PART));
+                let lines = Origin::Tile(Lines::Plain { plane: &NOTHING, w: 1, y: 0 });
+                hands.push(Some(hand(lines, 1, 1, Some(vec![0; width]), 0, usize::MAX)?));
+                continue;
             }
             let corners = c.corners(resolution);
-            let columns = (sampling.dx != look.step.0 || w != width).then(|| {
-                let of = |x: i64| ((x * look.step.0 as i64).div_euclid(sampling.dx as i64) - corners[0] as i64).clamp(0, w as i64 - 1);
-                (x0..x1).map(|x| of(x) as u32).collect()
-            });
+            let columns = (sampling.dx != look.step.0 || w != width)
+                .then(|| (x0..x1).map(|x| (own(x) - corners[0] as i64).clamp(0, w as i64 - 1) as u32).collect());
             let from = row_for(y, look.step.1, sampling.dy, corners[1] as i64, h);
-            let wide = if columns.is_some() { width } else { 0 };
-            let (offset, precision) = offset_and_precision(*sampling);
-            hands.push(Some(Hand {
-                lines: c.lines(resolution, from)?,
-                at: from.wrapping_sub(1),
-                row: zeroes(w).ok_or_else(no_memory)?,
-                height: h,
-                columns,
-                top: corners[1] as i64,
-                wide: zeroes(wide).ok_or_else(no_memory)?,
-                offset,
-                precision,
-            }));
+            let lines = Origin::Tile(c.lines(resolution, from)?);
+            hands.push(Some(hand(lines, w, h, columns, corners[1] as i64, from.wrapping_sub(1))?));
         }
         let row = |used: bool| zeroes::<u16>(if used { width } else { 0 }).ok_or_else(no_memory);
         let n = look.colours.len();
@@ -344,12 +440,7 @@ impl<'a> Brush<'a> {
         }
         for (i, hand) in self.hands.iter_mut().enumerate() {
             let Some(hand) = hand else { continue };
-            let wanted = hand.wanted(y, step, self.look.comps[i].dy);
-            while hand.at != wanted {
-                let (offset, precision) = (hand.offset, hand.precision);
-                whole(hand.lines.next(), offset, precision, &mut hand.row);
-                hand.at = hand.at.wrapping_add(1);
-            }
+            hand.go_to(hand.wanted(y, step, self.look.comps[i].dy));
             if let Some(columns) = &hand.columns {
                 hand.wide.iter_mut().zip(columns).for_each(|(o, &x)| *o = hand.row[x as usize]);
             }
@@ -406,7 +497,7 @@ pub fn any(work: &Work, component: usize, sampling: Sampling, reduce: usize) -> 
     let resolution = c.resolutions() - 1 - reduce;
     let (w, h) = c.size(resolution);
     if w == 0 || h == 0 {
-        return Ok(true);
+        return Ok(false);
     }
     let mut row = zeroes::<u16>(w).ok_or_else(no_memory)?;
     let mut lines = c.lines(resolution, 0)?;
@@ -464,7 +555,9 @@ fn unmix(hands: [&mut Hand; 3]) {
     let [a, b, c] = hands;
     let (offsets, precisions) = ([a.offset, b.offset, c.offset], [a.precision, b.precision, c.precision]);
     let rows = (&mut a.row[..], &mut b.row[..], &mut c.row[..]);
-    match (a.lines.next(), b.lines.next(), c.lines.next()) {
+    // (Those that were transformed together are the tile's own.)
+    let (Origin::Tile(a), Origin::Tile(b), Origin::Tile(c)) = (&mut a.lines, &mut b.lines, &mut c.lines) else { return };
+    match (a.next(), b.next(), c.next()) {
         (Line::Small(y), Line::Small(u), Line::Small(v)) => unmix_small(rows.0, rows.1, rows.2, y, u, v, offsets, precisions),
         (Line::Large(y), Line::Large(u), Line::Large(v)) => unmix_large(rows.0, rows.1, rows.2, y, u, v, offsets, precisions),
         (Line::Smooth(y), Line::Smooth(u), Line::Smooth(v)) => unmix_smooth(rows.0, rows.1, rows.2, y, u, v, offsets, precisions),

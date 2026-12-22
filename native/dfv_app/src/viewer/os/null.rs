@@ -2,12 +2,12 @@
 //! was given to show, and the tests post events to the viewer and look at its
 //! back buffer. A second window (`Win::second`) is one of these too: `run`
 //! serves it with the viewer's own, and a test tells it of the pointer and the
-//! keys with `hear`. Linux and macOS compile with it until L1.
-#![allow(dead_code)] // (not all of it has a test yet; elsewhere than on Windows until L1)
+//! keys with `hear`.
+#![allow(dead_code)] // (not all of it has a test yet)
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -64,6 +64,8 @@ pub struct Seen {
     /// The text in the clipboard: each window's own here, never the user's.
     pub clipboard: Option<String>,
     pub in_front: bool,
+    /// It hears neither pointer nor keys: a dialog is over it (`Win::dialog`).
+    pub disabled: bool,
     /// It is maximised (its size the test sets, too).
     pub maximised: bool,
     /// How often its place was asked for, to be kept for the next start, and
@@ -78,6 +80,13 @@ pub struct Seen {
     /// What `App::modal` was during the last question; None: a handler had
     /// the viewer's state, and no question may be asked from one.
     pub modal: Option<bool>,
+    /// A question's answer comes only when what waits for the window has been done,
+    /// as with a system's own box, which runs the window's messages while it is up.
+    pub box_runs: bool,
+    /// How long each thing took that `run` had this window do, for those who
+    /// ask: they put a list here.
+    /// (And how many cycles of this thread's own.)
+    pub took: Option<Vec<(Duration, u64)>>,
 }
 
 impl Seen {
@@ -95,6 +104,8 @@ struct Other {
     win: Win,
     inside: Rc<RefCell<dyn Second>>,
     buf: Option<BackBuffer>,
+    /// The window that hears nothing until this one has gone (`Win::dialog`).
+    over: Option<Win>,
 }
 
 thread_local! {
@@ -171,7 +182,9 @@ impl Win {
                 return false;
             }
             let others: Vec<Win> = SECONDS.with_borrow(|all| all.iter().map(|o| o.win).collect());
+            let began = (Instant::now(), cycles());
             if self.step() || others.into_iter().any(|w| w != self && w.step()) {
+                self.note(|s| s.took.iter_mut().for_each(|t| t.push((began.0.elapsed(), cycles() - began.1))));
                 continue;
             }
             // (A timer is looked at every 5 ms: near enough.)
@@ -236,7 +249,11 @@ impl Win {
 
     fn second_gone(self) {
         self.hear(Event::Closed);
+        let over = SECONDS.with_borrow(|all| all.iter().find(|o| o.win == self).and_then(|o| o.over));
         SECONDS.with_borrow_mut(|all| all.retain(|o| o.win != self));
+        if let Some(over) = over {
+            over.note(|s| (s.disabled, s.in_front) = (false, true));
+        }
         self.gone();
     }
 
@@ -440,7 +457,16 @@ impl Win {
             s.invalid.push(None);
         });
         self.note(|s| s.in_front = false);
-        SECONDS.with_borrow_mut(|all| all.push(Other { win, inside, buf: None }));
+        SECONDS.with_borrow_mut(|all| all.push(Other { win, inside, buf: None, over: None }));
+        Some(win)
+    }
+
+    /// The same as a dialog: this window hears neither pointer nor keys until
+    /// it has gone.
+    pub fn dialog(self, title: &str, client: (i32, i32), inside: Rc<RefCell<dyn Second>>) -> Option<Win> {
+        let win = self.second(title, client, inside)?;
+        self.note(|s| s.disabled = true);
+        SECONDS.with_borrow_mut(|all| all.iter_mut().filter(|o| o.win == win).for_each(|o| o.over = Some(self)));
         Some(win)
     }
 
@@ -584,11 +610,39 @@ pub fn dirs() -> Option<Dirs> {
     None
 }
 
+/// What this thread has had of a CPU, by the time-stamp counter.
+#[cfg(windows)]
+pub fn cycles() -> u64 {
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    extern "system" {
+        fn GetCurrentThread() -> *mut core::ffi::c_void;
+        fn QueryThreadCycleTime(thread: *mut core::ffi::c_void, cycles: *mut u64) -> i32;
+    }
+    let mut n = 0;
+    // SAFETY: this thread's own pseudo-handle and a u64 to write.
+    unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut n) };
+    n
+}
+
+#[cfg(not(windows))]
+pub fn cycles() -> u64 {
+    0
+}
+
 /// This thread gives way to every other from now on. (On Linux the tests
 /// look whether it does.)
 pub fn give_way() {
     #[cfg(target_os = "linux")]
     super::linux::give_way();
+}
+
+/// This thread goes before the others from now on, or no longer. (Off Windows
+/// only an administrator may ask for that; their schedulers let a thread that
+/// has slept go first.)
+pub fn come_first(on: bool) {
+    let _ = on;
+    #[cfg(windows)]
+    super::win::come_first(on);
 }
 
 /// Have the system's parts that the first show needs loaded by then.
@@ -603,9 +657,21 @@ pub fn loaded_modules() -> Vec<String> {
 pub fn ask(win: Win, question: &Ask) -> Answer {
     let mut answer = Answer::Cancelled;
     let modal = with_app(|a| a.modal);
+    let mut runs = false;
     win.note(|s| {
         s.modal = modal;
         s.asked.push(question.clone());
+        runs = s.box_runs;
+    });
+    if runs {
+        // (A timer may be due again and again: no longer than that.)
+        win.run(Duration::from_millis(50), || {
+            let mut all: Vec<Win> = SECONDS.with_borrow(|all| all.iter().map(|o| o.win).collect());
+            all.push(win);
+            all.into_iter().all(|w| w.seen(|s| s.posted.is_empty() && s.invalid.is_empty()))
+        });
+    }
+    win.note(|s| {
         if let Some(a) = s.answers.pop_front() {
             answer = a;
         }
@@ -613,12 +679,31 @@ pub fn ask(win: Win, question: &Ask) -> Answer {
     answer
 }
 
-pub fn reveal(path: &Path) -> bool {
-    let _ = path;
-    false
+/// What was to be started outside the viewer, by all tests: each looks for its
+/// own path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Started {
+    Folder(PathBuf),
+    Viewer(PathBuf),
+    Program(PathBuf),
 }
 
-pub fn open_with_default(path: &Path) -> bool {
-    let _ = path;
-    false
+pub static STARTED: Mutex<Vec<Started>> = Mutex::new(Vec::new());
+
+/// (A file that isn't there can't be opened, as with a system's own.)
+fn start(what: fn(PathBuf) -> Started, path: &Path) -> Result<(), String> {
+    STARTED.lock().unwrap_or_else(|p| p.into_inner()).push(what(path.into()));
+    std::fs::metadata(path).map(drop).map_err(|_| "No such file".into())
+}
+
+pub fn reveal(path: &Path) -> Result<(), String> {
+    start(Started::Folder, path)
+}
+
+pub fn open_in_viewer(path: &Path) -> Result<(), String> {
+    start(Started::Viewer, path)
+}
+
+pub fn open_with_default(path: &Path) -> Result<(), String> {
+    start(Started::Program, path)
 }

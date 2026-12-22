@@ -385,6 +385,38 @@ fn field_of(f: &[u8], tag: u16) -> usize {
         .unwrap_or_else(|| panic!("no tag {tag}"))
 }
 
+/// Transparency that a pixel has no sample for (ExtraSamples, with as many
+/// samples as there are colours) is none, whichever way the file is read; and
+/// a pixel of no samples at all is no picture.
+#[test]
+fn a_pixel_has_no_more_samples_than_it_says() {
+    let tmp = scratch("samples");
+    for (name, how) in [
+        ("tif_strip_none_p1.tif", HOW_RAW),
+        ("tif_strip_deflate_p1.tif", "deflate TIFF"),
+        ("tif_lzma_strips300.tif", "lzma TIFF"),
+        ("tif_turn6.tif", dfv_engine::tiff::VIPS_HOW),
+        ("tif_lzma_turn6.tif", "lzma TIFF read whole"),
+    ] {
+        let mut data = fs::read(fixtures().join(name)).unwrap();
+        // (The last tag, ResolutionUnit, makes room for it.)
+        let at = field_of(&data, 296);
+        let path = tmp.join(name);
+        for kind in [1u8, 2] {
+            data[at - 8..at + 4].copy_from_slice(&[(338 & 255) as u8, 1, 3, 0, 1, 0, 0, 0, kind, 0, 0, 0]);
+            fs::write(&path, &data).unwrap();
+            let (store, px, outcome) = load(&path, PLENTY).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!((store.header().how.as_str(), outcome.warning), (how, None), "{name}");
+            assert!(px == rgb(name), "{name}, ExtraSamples {kind}: other pixels");
+        }
+        let at = field_of(&data, 277);
+        data[at..at + 2].fill(0);
+        fs::write(&path, &data).unwrap();
+        assert_eq!(load(&path, PLENTY).err().map(|e| e.kind), Some(ErrorKind::Damaged), "{name}");
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn a_cut_tiff_gives_the_incomplete_text_with_its_numbers() {
     let tmp = scratch("cut");

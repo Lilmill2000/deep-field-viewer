@@ -19,7 +19,7 @@ use crate::viewer::render::WINDOW;
 use crate::viewer::ui::boxfont::BoxFont;
 use crate::viewer::ui::paint::SystemFont;
 use crate::viewer::ui::style::Style;
-use crate::viewer::ui::tests::{check_places, compare_in, random_letter, random_text, write_png, Dice};
+use crate::viewer::ui::tests::{compare_in, random_letter, random_text, write_png, Dice};
 use crate::viewer::ui::{combo, Letters};
 
 const NONE: Mods = Mods { shift: false, ctrl: false };
@@ -213,22 +213,6 @@ fn each_control_has_its_place() {
     let rig = Rig::new(96, 1.0, 900.0, boxes);
     let nodes = &rig.panel.host.tree.nodes;
     assert!(nodes.len() == id::SHOW_IN_FOLDER as usize + 1 && nodes.iter().enumerate().all(|(i, n)| n.id as usize == i));
-}
-
-/// Its words have room in the system's font. (On Linux `os::text_linux` has it
-/// tried with every font there is.)
-#[test]
-pub fn its_words_have_their_places() {
-    for dpi in [96, 144, 192] {
-        let mut rig = Rig::new(dpi, 1.0, 860.0, system);
-        rig.open(photo());
-        rig.click(id::CROP);
-        for mode in [id::RESOLUTION, id::PRINT, id::FREEFORM] {
-            rig.click(mode);
-            let host = &rig.panel.host;
-            check_places(&host.tree, host.tree.view, host.style(), &*system(host.style()), &format!("the panel at {dpi} dpi, mode {mode}"));
-        }
-    }
 }
 
 /// The panel with the system's font as PNG files, to look at: `DFV_LOOK=folder`.

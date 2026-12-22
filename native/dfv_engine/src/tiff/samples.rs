@@ -152,6 +152,14 @@ pub fn swap(buf: &mut [u8], size: usize) {
 pub fn unpack_bits(data: &[u8], bits: u32, run: usize, size: usize, out: &mut [u8]) -> usize {
     let per_run = (run * bits as usize).div_ceil(8);
     let room = out.len() / size;
+    if size == 1 && run > 0 {
+        match bits {
+            1 => return unpack_small::<1, 8>(data, run, per_run, out),
+            2 => return unpack_small::<2, 4>(data, run, per_run, out),
+            4 => return unpack_small::<4, 2>(data, run, per_run, out),
+            _ => {}
+        }
+    }
     let mut n = 0;
     for chunk in data.chunks(per_run.max(1)) {
         let (mut acc, mut have, mut i) = (0u64, 0u32, 0usize);
@@ -173,6 +181,24 @@ pub fn unpack_bits(data: &[u8], bits: u32, run: usize, size: usize, out: &mut [u
             out[n * size..(n + 1) * size].copy_from_slice(&v.to_le_bytes()[..size]);
             n += 1;
         }
+    }
+    n
+}
+
+/// `unpack_bits` where a byte has `PER` samples of `BITS` bits, a byte at a time.
+fn unpack_small<const BITS: usize, const PER: usize>(data: &[u8], run: usize, per_run: usize, out: &mut [u8]) -> usize {
+    let split = |b: u8| -> [u8; PER] { std::array::from_fn(|k| b >> (8 - BITS * (k + 1)) & ((1 << BITS) - 1)) };
+    let mut n = 0;
+    for (chunk, out) in data.chunks(per_run).zip(out.chunks_mut(run)) {
+        let mut samples = out.chunks_exact_mut(PER);
+        for (o, &b) in samples.by_ref().zip(chunk) {
+            o.copy_from_slice(&split(b));
+        }
+        let (whole, rest) = (out.len() / PER, out.len() % PER);
+        if let (Some(&b), 1..) = (chunk.get(whole), rest) {
+            out[whole * PER..].copy_from_slice(&split(b)[..rest]);
+        }
+        n += out.len().min(chunk.len() * PER);
     }
     n
 }
@@ -367,6 +393,16 @@ impl Convert {
         matches!(self, Convert::Bytes(p) if p.plain())
     }
 
+    /// Where every sample is a byte and a colour of its own: what each gives.
+    pub fn each_byte(&self) -> Option<[u8; 256]> {
+        match self {
+            Convert::General(g) if g.dtype.size == 1 && g.alpha.is_none() && g.colours == 3 && g.spp == 3 => {
+                Some(std::array::from_fn(|v| g.ink(&[v as u8])))
+            }
+            _ => None,
+        }
+    }
+
     /// Samples a pixel.
     pub fn spp(&self) -> usize {
         match self {
@@ -517,6 +553,35 @@ mod tests {
         let mut out = [0u8; 6];
         assert_eq!(unpack_bits(&[0b01_10_11_00, 0b11_00_01_00], 2, 3, 1, &mut out), 6);
         assert_eq!(out, [1, 2, 3, 3, 0, 1]);
+    }
+
+    /// What a byte gives is what it gives in a row.
+    #[test]
+    fn bytes_by_a_table() {
+        let all: Vec<u8> = (0..=255).flat_map(|v: u8| [v, v.wrapping_add(1), v.wrapping_mul(3)]).collect();
+        for bits in [1, 2, 4, 7, 9] {
+            let convert = Convert::new(Dtype::U8, bits, 3, 3, None, false, None);
+            let (table, mut row) = (convert.each_byte().unwrap(), vec![0; all.len()]);
+            convert.row(&all, &mut row, 256);
+            assert!(all.iter().zip(&row).all(|(&v, &r)| table[v as usize] == r), "{bits} bits");
+        }
+        // Not where a pixel is more than its three colours, or one of them is all.
+        assert!(Convert::new(Dtype::U8, 4, 4, 3, Some(3), false, None).each_byte().is_none());
+        assert!(Convert::new(Dtype::U8, 4, 3, 1, None, false, None).each_byte().is_none());
+    }
+
+    /// Those of less than a byte, taken a byte at a time, are what they are
+    /// taken one by one, wherever the data or the room ends.
+    #[test]
+    fn small_samples_a_byte_at_a_time() {
+        let data: Vec<u8> = (0..40u32).map(|i| (i * 73 + 41) as u8).collect();
+        for (bits, run, len, room) in [1, 2, 4].iter().flat_map(|&b| (1..20).map(move |r| (b, r))).flat_map(|(b, r)| [(b, r, 40, 100), (b, r, 7, 100), (b, r, 40, 37)]) {
+            // (Samples of two bytes take the other way.)
+            let (mut one, mut two) = (vec![9u8; room], vec![9u8; room * 2]);
+            let n = unpack_bits(&data[..len], bits, run, 1, &mut one);
+            assert_eq!(n, unpack_bits(&data[..len], bits, run, 2, &mut two), "{bits} bits, {run} a row, {len} bytes, room for {room}");
+            assert!(one[..n].iter().zip(two.chunks_exact(2)).all(|(a, b)| *a == b[0]) && one[n..].iter().all(|&v| v == 9));
+        }
     }
 
     #[test]

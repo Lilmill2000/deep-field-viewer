@@ -63,7 +63,7 @@ pub fn decode(codec: Codec, data: &[u8], out: &mut [u8]) -> Result<usize, String
         Codec::Deflate => inflate_zlib_into(data, out),
         Codec::PackBits => packbits(data, out),
         Codec::Zstd => zstd(data, out),
-        Codec::Lzma => lzma(data, out),
+        Codec::Lzma => lzma(data, out, Dictionaries::ANY),
         Codec::Jpeg => Err("JPEG pieces are decoded by tiff::jpeg".into()),
     }
 }
@@ -134,8 +134,23 @@ pub(super) fn zstd_until(mut data: &[u8], out: &mut [u8], stop: impl Fn() -> boo
 
 /// A piece's LZMA decoder takes the dictionary that the piece asks for at once,
 /// up to 4 GB; `xz -9` asks for 65 MB. Those over this are decoded one at a time.
-const LZMA_USUAL: u64 = 256 << 20;
+pub const LZMA_USUAL: u64 = 256 << 20;
 static LZMA_HUGE: Mutex<()> = Mutex::new(());
+
+/// What LZMA decoders may take.
+#[derive(Clone, Copy, Debug)]
+pub struct Dictionaries {
+    /// Each of the threads, as the plan has counted it; those over it are
+    /// decoded one at a time too.
+    pub each: u64,
+    /// One of them, of the memory told.
+    pub most: u64,
+}
+
+impl Dictionaries {
+    pub const ANY: Dictionaries = Dictionaries { each: LZMA_USUAL, most: u64::MAX };
+}
+
 /// What the decoders leave free of the memory that the system has: the other
 /// threads' small needs, whose failure ends the program.
 const SPARE: usize = 64 << 20;
@@ -143,13 +158,13 @@ const SPARE: usize = 64 << 20;
 /// An .xz stream into `out`, as imagecodecs' `lzma_decode(data, out=n)`:
 /// what the stream holds past `out`, or the data past the stream, is not
 /// looked at.
-pub fn lzma(data: &[u8], out: &mut [u8]) -> Result<usize, String> {
-    lzma_until(data, out, usize::MAX, || false)
+pub fn lzma(data: &[u8], out: &mut [u8], may: Dictionaries) -> Result<usize, String> {
+    lzma_until(data, out, may, usize::MAX, || false)
 }
 
 /// The same, asking `stop` before every `step` bytes of output.
-pub(super) fn lzma_until(data: &[u8], out: &mut [u8], step: usize, stop: impl Fn() -> bool) -> Result<usize, String> {
-    let mut stream = LzmaStream::new(data)?;
+pub(super) fn lzma_until(data: &[u8], out: &mut [u8], may: Dictionaries, step: usize, stop: impl Fn() -> bool) -> Result<usize, String> {
+    let mut stream = LzmaStream::new(data, may)?;
     let mut n = 0;
     for part in out.chunks_mut(step) {
         if stop() {
@@ -165,8 +180,9 @@ pub struct LzmaStream<'a> {
     stream: Box<lib::Stream>,
     ended: bool,
     data: std::marker::PhantomData<&'a [u8]>,
+    may: Dictionaries,
     /// Let go once the memory is (fields are dropped after `drop`).
-    _alone: Option<MutexGuard<'static, ()>>,
+    alone: Option<MutexGuard<'static, ()>>,
 }
 
 impl Drop for LzmaStream<'_> {
@@ -177,31 +193,65 @@ impl Drop for LzmaStream<'_> {
 }
 
 impl<'a> LzmaStream<'a> {
-    pub fn new(data: &'a [u8]) -> Result<LzmaStream<'a>, String> {
-        let takes = lzma_memory(data);
-        let alone = (takes > LZMA_USUAL).then(|| LZMA_HUGE.lock().unwrap_or_else(|p| p.into_inner()));
-        if !crate::sys::room_for(takes as usize, SPARE) {
-            return Err(super::jpeg::NO_ROOM.into());
-        }
+    pub fn new(data: &'a [u8], may: Dictionaries) -> Result<LzmaStream<'a>, String> {
         // SAFETY: all zero is what liblzma wants of a new stream.
         let stream: Box<lib::Stream> = Box::new(unsafe { std::mem::zeroed() });
-        let mut new = LzmaStream { stream, ended: false, data: std::marker::PhantomData, _alone: alone };
-        (new.stream.next_in, new.stream.avail_in) = (data.as_ptr(), data.len());
-        // SAFETY: as above; it uses malloc, and answers a null with LZMA_MEM_ERROR.
-        match unsafe { lib::lzma_stream_decoder(&mut *new.stream, u64::MAX, 0) } {
-            lib::OK => Ok(new),
+        let mut new = LzmaStream { stream, ended: false, data: std::marker::PhantomData, may, alone: None };
+        new.begin(data).map(|()| new)
+    }
+
+    /// Goes to the start of the .xz stream `data`.
+    fn begin(&mut self, data: &'a [u8]) -> Result<(), String> {
+        (self.stream.next_in, self.stream.avail_in) = (data.as_ptr(), data.len());
+        // SAFETY: all zero, or a stream before this one; it uses malloc, and
+        // answers a null with LZMA_MEM_ERROR. (No memory allowed: `step` is
+        // asked for all of it.)
+        match unsafe { lib::lzma_stream_decoder(&mut *self.stream, 1, 0) } {
+            lib::OK => Ok(()),
             status => Err(lzma_words(status)),
         }
     }
 
+    /// Goes on, up to the end of the input, the output or the stream. Each of
+    /// a stream's blocks names its own dictionary.
+    fn step(&mut self) -> i32 {
+        // SAFETY: the stream is set up, its input lives as long as `self`, and
+        // the caller says where its output goes.
+        let status = unsafe { lib::lzma_code(&mut *self.stream, lib::FINISH) };
+        if status != lib::MEMLIMIT_ERROR {
+            return status;
+        }
+        // SAFETY: as above.
+        let takes = unsafe { lib::lzma_memusage(&*self.stream) };
+        if takes > self.may.most {
+            return lib::MEM_ERROR;
+        }
+        if takes > self.may.each.min(LZMA_USUAL) && self.alone.is_none() {
+            self.alone = Some(LZMA_HUGE.lock().unwrap_or_else(|p| p.into_inner()));
+        }
+        if !crate::sys::room_for(takes as usize, SPARE) {
+            return lib::MEM_ERROR;
+        }
+        // SAFETY: as above; the block's header is read again.
+        unsafe { lib::lzma_memlimit_set(&mut *self.stream, takes) }
+    }
+
     /// The next bytes, `out` full of them; fewer when the stream ends first.
     pub fn read(&mut self, out: &mut [u8]) -> Result<usize, String> {
+        // (One stream may have ended just where the last part did.)
+        if let (true, false, Some(next)) = (self.ended, out.is_empty(), self.after()) {
+            self.begin(next)?;
+            self.ended = false;
+        }
         (self.stream.next_out, self.stream.avail_out) = (out.as_mut_ptr(), out.len());
         while self.stream.avail_out > 0 && !self.ended {
-            // SAFETY: the stream is set up, its input lives as long as `self`,
-            // and its output is the rest of `out`.
-            match unsafe { lib::lzma_code(&mut *self.stream, lib::FINISH) } {
+            match self.step() {
                 lib::OK => {}
+                lib::STREAM_END if self.stream.avail_out > 0 => match self.after() {
+                    // (`xz` writes such, and its readers read on.)
+                    Some(next) => self.begin(next)?,
+                    None => self.ended = true,
+                },
                 lib::STREAM_END => self.ended = true,
                 status => return Err(lzma_words(status)),
             }
@@ -209,12 +259,20 @@ impl<'a> LzmaStream<'a> {
         Ok(out.len() - std::mem::take(&mut self.stream.avail_out))
     }
 
+    /// The .xz stream that follows the one that has ended, after zeros or none.
+    fn after(&self) -> Option<&'a [u8]> {
+        // SAFETY: what is left of the data that `begin` was given.
+        let rest = unsafe { std::slice::from_raw_parts(self.stream.next_in, self.stream.avail_in) };
+        let zeros = rest.iter().position(|&b| b != 0)?;
+        Some(&rest[zeros..]).filter(|next| next.starts_with(b"\xFD7zXZ\0"))
+    }
+
     /// After the last `read`: what the stream says of its contents is checked,
     /// if nothing more is in it.
     pub fn end(mut self) -> Result<(), String> {
         while !self.ended {
-            // SAFETY: as in `read`, without room for output.
-            match unsafe { lib::lzma_code(&mut *self.stream, lib::FINISH) } {
+            // (Without room for output.)
+            match self.step() {
                 lib::OK => {}
                 // (More than was asked for: not looked at. When it is the data
                 // that ends, no byte of it is left.)
@@ -234,7 +292,8 @@ fn lzma_words(status: i32) -> String {
     }
 }
 
-/// The memory it takes to decode an .xz stream, by its header; 0 when that can't be read.
+/// The memory it takes to decode an .xz stream, by the header of its first
+/// block; 0 when that can't be read.
 pub fn lzma_memory(data: &[u8]) -> u64 {
     let (mut limit, mut used, mut made) = (1, 0, 0);
     // SAFETY: the pointers and sizes describe `data`, and no room for output;
@@ -679,20 +738,27 @@ mod tests {
         // 32 x 20 x 3 bytes (tests/clib/make.py).
         let xz: &[u8] = include_bytes!("../../tests/clib/small.xz");
         let mut out = vec![0u8; 5000];
-        assert_eq!(lzma(xz, &mut out), Ok(1920));
+        assert_eq!(lzma(xz, &mut out, Dictionaries::ANY), Ok(1920));
         let whole = out[..1920].to_vec();
         // Room for less, or data after the stream: fine.
         let mut less = vec![0u8; 1000];
-        assert_eq!(lzma(xz, &mut less), Ok(1000));
+        assert_eq!(lzma(xz, &mut less, Dictionaries::ANY), Ok(1000));
         assert_eq!(less, whole[..1000]);
-        assert_eq!(lzma(&[xz, b"junk"].concat(), &mut out), Ok(1920));
+        assert_eq!(lzma(&[xz, b"junk"].concat(), &mut out, Dictionaries::ANY), Ok(1920));
+        // Two streams, in parts of any size: also when one ends with a part.
+        let two = [xz, &[0; 4], xz].concat();
+        for step in [1920, 960, 1000, 1, 5000] {
+            let mut both = vec![0u8; 3840];
+            assert_eq!(lzma_until(&two, &mut both, Dictionaries::ANY, step, || false), Ok(3840), "{step}");
+            assert_eq!(both, [&whole[..], &whole].concat(), "{step}");
+        }
         // Cut, changed, or not an .xz stream: not.
         for bad in [&xz[..xz.len() / 2], &xz[1..], b""] {
-            assert!(lzma(bad, &mut out).is_err());
+            assert!(lzma(bad, &mut out, Dictionaries::ANY).is_err());
         }
         let mut flipped = xz.to_vec();
         flipped[xz.len() / 2] ^= 1;
-        assert!(lzma(&flipped, &mut out).is_err());
+        assert!(lzma(&flipped, &mut out, Dictionaries::ANY).is_err());
         assert!((1 << 20..LZMA_USUAL).contains(&lzma_memory(xz)), "{}", lzma_memory(xz));
         assert_eq!(lzma_memory(b"junk"), 0);
         // A dictionary of 4 GB: its size is the byte after the filter's number and length.
@@ -705,10 +771,13 @@ mod tests {
         assert!(lzma_memory(&huge) >= 4 << 30, "{}", lzma_memory(&huge));
         // (Taken, but not written to: this much is there or not.)
         out.fill(0);
-        match lzma(&huge, &mut out) {
+        match lzma(&huge, &mut out, Dictionaries::ANY) {
             Ok(n) => assert_eq!(out[..n], whole),
             Err(e) => assert_eq!(e, super::super::jpeg::NO_ROOM),
         }
+        let told = Dictionaries { each: 0, most: lzma_memory(xz) };
+        assert_eq!(lzma(xz, &mut out, told), Ok(1920));
+        assert_eq!(lzma(&huge, &mut out, told), Err(super::super::jpeg::NO_ROOM.into()));
     }
 
     fn crc32(data: &[u8]) -> u32 {

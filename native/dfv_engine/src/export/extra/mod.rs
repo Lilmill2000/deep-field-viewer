@@ -29,6 +29,7 @@ use super::formats::{self, SaveFormat};
 use super::geometry::View;
 use super::{jpeg, target, NotYet, Refusal, WRITERS};
 use crate::error::Error;
+use crate::messages;
 use crate::meta::Meta;
 use crate::rich::Picture;
 
@@ -261,7 +262,12 @@ pub fn save(part: &Path, key: &'static str, page: &Page) -> Result<(), Refusal> 
 
 /// What `write` writes, as the `.part` file: gone after a failure.
 fn write_part(part: &Path, write: impl FnOnce(&mut dyn Out) -> Result<(), Refusal>) -> Result<(), Refusal> {
-    let mut out = BufWriter::with_capacity(1 << 20, File::create(part).map_err(io_refusal)?);
+    // (The buffer can't say that there is no memory for it: the program would end.)
+    let buffer = 1 << 20;
+    if Vec::<u8>::new().try_reserve_exact(2 * buffer).is_err() {
+        return Err(Refusal::Words(Error::memory(messages::NO_MEMORY_SAVE)));
+    }
+    let mut out = BufWriter::with_capacity(buffer, File::create(part).map_err(io_refusal)?);
     let written = write(&mut out).and_then(|()| out.flush().map_err(io_refusal));
     // The file is closed before it is removed or replaced.
     drop(out);
