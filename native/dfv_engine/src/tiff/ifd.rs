@@ -19,7 +19,6 @@
 
 use std::fs::File;
 use std::io;
-use std::os::windows::fs::FileExt;
 
 /// Somewhere to read a TIFF from: a file (positional reads) or bytes.
 pub trait Source {
@@ -54,12 +53,10 @@ impl Source for FileSource {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         let mut got = 0;
         while got < buf.len() {
-            match self.file.seek_read(&mut buf[got..], offset + got as u64) {
+            match crate::sys::read_at(&self.file, &mut buf[got..], offset + got as u64) {
                 Ok(0) => break,
                 Ok(n) => got += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                // Reading at or past the end of a file is an error on Windows (38).
-                Err(e) if e.raw_os_error() == Some(38) => break,
                 Err(e) => return Err(e),
             }
         }

@@ -16,6 +16,7 @@ use crate::budget::{refuse_impossible_png, work_fit, Budget, LevelPlan};
 use crate::error::{Error, ErrorKind};
 use crate::first_look::first_look;
 use crate::how::{self, How};
+use crate::mapped::Reading;
 use crate::messages;
 use crate::paths::{long_path, short_path};
 use crate::planner;
@@ -679,6 +680,8 @@ pub struct Store {
     scratch: u128,
     workers: usize,
     status: Status,
+    /// The files its plan and its load map.
+    reading: Reading,
 }
 
 impl Store {
@@ -717,12 +720,15 @@ impl Store {
                 return Ok(store);
             }
         }
-        let (mut header, plan) = how::planning(how, || planner::plan(path, kind, budget))?;
+        let reading = Reading::default();
+        let (mut header, plan) = reading.run(|| how::planning(how, || planner::plan(path, kind, budget)))?;
         if how.page >= header.pages {
             return Err(how::no_such_page(how.page, header.pages));
         }
         header.asked = how;
-        Store::with_plan_as(header, plan, budget, if how.held { Hold::Reduced } else { Hold::Whole })
+        let mut store = Store::with_plan_as(header, plan, budget, if how.held { Hold::Reduced } else { Hold::Whole })?;
+        store.reading = reading;
+        Ok(store)
     }
 
     /// `len` bytes of `path` from `offset`, opened as a JPEG (PHASE3_DESIGN
@@ -734,14 +740,19 @@ impl Store {
     pub fn open_range(path: &Path, offset: u64, len: u64, budget: Budget) -> Result<Store, Error> {
         let (_, file) = names(path);
         first_look(&file)?;
-        let data = Arc::new(crate::mapped::Mapped::open_range(&file, offset, len, budget.ram, "JPEG")?);
-        let header = Header::new(path, Kind::Jpeg);
-        let walk = crate::jpeg::segments::read_header(&data);
-        if let Some(planned) = crate::jpeg::parallel::plan_parallel_from(header.clone(), data.clone(), walk.clone())? {
-            return Store::with_plan(planned.0, planned.1, budget);
-        }
-        let (header, plan) = crate::jpeg::whole::plan_whole_from(header, data, walk, None)?;
-        Store::with_plan(header, plan, budget)
+        let reading = Reading::default();
+        let (header, plan) = reading.run(|| {
+            let data = Arc::new(crate::mapped::Mapped::open_range(&file, offset, len, budget.ram, "JPEG")?);
+            let header = Header::new(path, Kind::Jpeg);
+            let walk = crate::jpeg::segments::read_header(&data);
+            if let Some(planned) = crate::jpeg::parallel::plan_parallel_from(header.clone(), data.clone(), walk.clone())? {
+                return Ok(planned);
+            }
+            crate::jpeg::whole::plan_whole_from(header, data, walk, None)
+        })?;
+        let mut store = Store::with_plan(header, plan, budget)?;
+        store.reading = reading;
+        Ok(store)
     }
 
     /// The store for a plan a planner chose, after the rules every plan
@@ -834,7 +845,7 @@ impl Store {
             && header.width as u64 * header.height as u64 > SPREAD_PX
             && bands >= 2 * SPREAD;
         status.spread.store(spread, Ordering::Release);
-        Ok(Store { header, plan: Mutex::new(Some(plan)), scratch, workers, status })
+        Ok(Store { header, plan: Mutex::new(Some(plan)), scratch, workers, status, reading: Reading::default() })
     }
 
     /// A store whose picture is held from level `top` down (P4-13): the
@@ -871,7 +882,7 @@ impl Store {
             && header.width as u64 * header.height as u64 > SPREAD_PX
             && bands >= 2 * SPREAD;
         status.spread.store(spread, Ordering::Release);
-        Store { header, plan: Mutex::new(Some(plan)), scratch, workers, status }
+        Store { header, plan: Mutex::new(Some(plan)), scratch, workers, status, reading: Reading::default() }
     }
 
     /// The size of the frame the picture is held in: the picture's, or
@@ -932,11 +943,11 @@ impl Store {
             self.status.spread.store(false, Ordering::Release);
         }
         let plan = lock(&self.plan).take();
-        let result = match &plan {
+        let result = self.reading.run(|| match &plan {
             Some(plan) if self.header.top > 0 => self.run_reduced(plan, sink),
             Some(plan) => self.run(plan, sink),
             None => Err(Error::internal("the picture has been loaded already")),
-        };
+        });
         drop(plan);
         self.status.finish(&result, started.elapsed().as_secs_f64());
         result
@@ -1007,7 +1018,7 @@ impl Store {
             buf.release_rows(y0, y1);
             y0 = y1;
         }
-        Ok(())
+        buf.kept()
     }
 
     /// Allocate a Frame (upright size) and load into it.

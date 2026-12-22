@@ -200,15 +200,18 @@ pub fn split(path: &Path) -> (PathBuf, PathBuf) {
     (from_wide(&p[..head_end]), from_wide(&p[i..]))
 }
 
-/// Not Windows: `posixpath.split`, near enough (only `/`).
+/// Not Windows: `posixpath.split`, on the name's bytes (any but NUL and `/`
+/// may stand in it, not only UTF-8).
 #[cfg(not(windows))]
 pub fn split(path: &Path) -> (PathBuf, PathBuf) {
-    let s = path.to_string_lossy();
-    let i = s.rfind('/').map_or(0, |i| i + 1);
-    let head = &s[..i];
-    let trimmed = head.trim_end_matches('/');
-    let head = if trimmed.is_empty() { head } else { trimmed };
-    (PathBuf::from(head), PathBuf::from(&s[i..]))
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let s = path.as_os_str().as_bytes();
+    let (head, tail) = s.split_at(s.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1));
+    // (A head of slashes only stays as it is.)
+    let end = head.iter().rposition(|&b| b != b'/').map_or(head.len(), |i| i + 1);
+    let path = |b| PathBuf::from(OsStr::from_bytes(b));
+    (path(&head[..end]), path(tail))
 }
 
 /// `os.path.dirname`.
@@ -283,10 +286,52 @@ pub fn py_code_points(path: &Path) -> Vec<u32> {
         .collect()
 }
 
-/// Not Windows: the name's characters (an undecodable byte as U+FFFD).
+/// Not Windows: the name's characters; a byte that is no part of any as
+/// U+DC00 and the byte (Python's `surrogateescape`).
 #[cfg(not(windows))]
 pub fn py_code_points(path: &Path) -> Vec<u32> {
-    path.to_string_lossy().chars().map(u32::from).collect()
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = Vec::new();
+    for part in path.as_os_str().as_bytes().utf8_chunks() {
+        out.extend(part.valid().chars().map(u32::from));
+        out.extend(part.invalid().iter().map(|&b| 0xDC00 + u32::from(b)));
+    }
+    out
+}
+
+#[cfg(all(test, not(windows)))]
+mod unix_tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn split_like_posixpath() {
+        for (path, head, tail) in [
+            ("/a/b.jpg", "/a", "b.jpg"),
+            ("/b.jpg", "/", "b.jpg"),
+            ("b.jpg", "", "b.jpg"),
+            ("a//b", "a", "b"),
+            ("//b", "//", "b"),
+            ("/a/b/", "/a/b", ""),
+            ("", "", ""),
+        ] {
+            assert_eq!(split(Path::new(path)), (PathBuf::from(head), PathBuf::from(tail)), "{path}");
+        }
+        // A name that is not UTF-8 comes through whole.
+        let name = Path::new(OsStr::from_bytes(b"/pictures/caf\xe9/caf\xe9.jpg"));
+        assert_eq!(dirname(name).join(basename(name)), name);
+        assert_eq!(py_code_points(&basename(name)), [0x63, 0x61, 0x66, 0xDCE9, 0x2E, 0x6A, 0x70, 0x67]);
+    }
+
+    #[test]
+    fn absolute_paths() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(abspath(Path::new("")), cwd);
+        assert_eq!(long_path(Path::new("./x.jpg")), cwd.join("x.jpg"));
+        assert_eq!(long_path(Path::new("/a//b.jpg")), Path::new("/a/b.jpg"));
+        assert_eq!(short_path(Path::new("/a/b.jpg")), Path::new("/a/b.jpg"));
+    }
 }
 
 #[cfg(all(test, windows))]

@@ -1,28 +1,250 @@
-//! The program's allocator on Linux and macOS, where asking for more memory
-//! than there is isn't refused by the system. Item S2 fills this in: it will
-//! count what is held in big blocks and refuse a request there is no room for
-//! (PHASE6_DESIGN 3). Until then it hands everything on to the system.
-//! `dfv_app` and `engine_bench` switch it on.
+//! The program's allocator on Linux and macOS (PHASE6_DESIGN 3). Windows
+//! refuses memory it can't give; these systems promise it and end the program
+//! when it is used. So this one counts what it has promised in big blocks
+//! and answers "no" to a request there is no room for: every `try_reserve`
+//! then fails as on Windows. The rest is the system's own allocator.
+//! C libraries take their memory past it: for them the planner counts.
+//!
+//! It takes no lock and no memory of its own. `dfv_app` and `engine_bench`
+//! switch it on.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::ptr::null_mut;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::{fence, AtomicUsize};
+
+/// Blocks from this size on are counted; smaller ones only pass through.
+const COUNTED: usize = 1 << 20;
+
+/// A request for this much more is checked: it asks the system how much there
+/// is (15 to 50 us; writing to 64 MB for the first time takes about 12 ms).
+const CHECKED: usize = 64 << 20;
+
+/// The system's own allocator can grow a block of this alignment or less in
+/// place (std's `MIN_ALIGN` for 64-bit processors).
+const PLAIN_ALIGN: usize = 16;
+
+/// Bytes ever promised in counted blocks, and bytes ever given back: two
+/// counts, so that `take` sees that something came back while it judged.
+static TAKEN: AtomicUsize = AtomicUsize::new(0);
+static GIVEN: AtomicUsize = AtomicUsize::new(0);
+
+/// The most this process may have in all, whatever the system has.
+static ALLOWED: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Judge requests as on a PC that has `bytes` for this process and no more.
+pub fn allow(bytes: usize) {
+    ALLOWED.store(bytes, Relaxed);
+}
+
+/// Bytes handed out in blocks of 1 MB and more.
+pub fn held() -> usize {
+    let given = GIVEN.load(Acquire);
+    TAKEN.load(Relaxed).wrapping_sub(given)
+}
+
+/// What a block of `size` adds to the count.
+fn counts(size: usize) -> usize {
+    if size < COUNTED {
+        0
+    } else {
+        size
+    }
+}
+
+// -- Where the counted blocks are --------------------------------------------------
+
+/// A counted block, for `written` to find: a block's memory is only taken
+/// from the system page by page, as it is written to.
+struct Block {
+    /// 0: a free place; 1: one being filled in.
+    start: AtomicUsize,
+    size: AtomicUsize,
+}
+
+/// Far more than are held at once; one that finds no place counts as never
+/// written to, which can only make an answer stricter.
+static BLOCKS: [Block; 512] = [const { Block { start: AtomicUsize::new(0), size: AtomicUsize::new(0) } }; 512];
+
+/// The places for a block at `ptr`, the likeliest first.
+fn places(ptr: usize) -> impl Iterator<Item = &'static Block> {
+    let first = (ptr >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (usize::BITS - 9);
+    (0..BLOCKS.len()).map(move |i| &BLOCKS[(first + i) % BLOCKS.len()])
+}
+
+fn enter(ptr: usize, size: usize) {
+    let free = |b: &&Block| b.start.load(Relaxed) == 0 && b.start.compare_exchange(0, 1, Acquire, Relaxed).is_ok();
+    if let Some(b) = places(ptr).find(free) {
+        b.size.store(size, Relaxed);
+        b.start.store(ptr, Release);
+    }
+}
+
+/// Forget the block at `ptr`: before it goes back, when its place in memory
+/// can become another's.
+fn leave(ptr: usize) {
+    if let Some(b) = places(ptr).find(|b| b.start.load(Relaxed) == ptr) {
+        b.start.store(0, Release);
+    }
+}
+
+/// How much of the counted blocks is in memory. (Pages in the swap file count
+/// as never written to: they want their room again.)
+fn written() -> usize {
+    let one = |b: &Block| {
+        let (start, size) = (b.start.load(Acquire), b.size.load(Relaxed));
+        if start < 2 {
+            return 0;
+        }
+        let found = super::resident(start, size);
+        // Given back meanwhile: what was seen there may be another's.
+        fence(Acquire);
+        let same = b.start.load(Relaxed) == start && b.size.load(Relaxed) == size;
+        if same {
+            found
+        } else {
+            0
+        }
+    };
+    // (Linux shows a page that was only read as there, though it takes none,
+    // and some containers show every page so: never more than the process has.)
+    BLOCKS.iter().map(one).sum::<usize>().min(super::own() as usize)
+}
+
+/// What this process could still fill.
+fn left() -> usize {
+    let left = super::memory().map_or(usize::MAX, |n| n as usize);
+    match ALLOWED.load(Relaxed) {
+        usize::MAX => left,
+        all => left.min(all.saturating_sub(super::own() as usize)),
+    }
+}
+
+/// Count `more` bytes; false, and nothing counted, when there is no room:
+/// what is left must hold all that was promised and not yet written to, and
+/// `more`. (Other memory of ours, small blocks or a C library's, is only in
+/// what is left.)
+fn take(more: usize) -> bool {
+    if more < CHECKED {
+        TAKEN.fetch_add(more, Relaxed);
+        return true;
+    }
+    for go in 0.. {
+        // In this order, so that whatever other threads take, write to or
+        // give back in between can only make the answer stricter.
+        let given = GIVEN.load(Acquire);
+        let fits = |room: usize| {
+            let grow = |taken: usize| {
+                let held = taken.wrapping_sub(given).checked_add(more)?;
+                (held <= room).then(|| taken.wrapping_add(more))
+            };
+            TAKEN.try_update(Relaxed, Relaxed, grow).is_ok()
+        };
+        // Mostly there is room for all of it, written to or not.
+        if fits(left()) {
+            return true;
+        }
+        let written = written();
+        if fits(left().saturating_add(written)) {
+            return true;
+        }
+        // No; but what was freed may still lie in the system's allocator, or
+        // have come back just now.
+        if go == 0 {
+            super::trim();
+        } else if go == 4 || GIVEN.load(Acquire) == given {
+            break;
+        }
+    }
+    false
+}
+
+fn give(back: usize) {
+    GIVEN.fetch_add(back, Release);
+}
+
+/// A counted block: `get` asks the system for it.
+#[cold]
+#[inline(never)]
+fn big(size: usize, get: impl FnOnce() -> *mut u8) -> *mut u8 {
+    if !take(size) {
+        return null_mut();
+    }
+    let ptr = get();
+    if ptr.is_null() {
+        give(size);
+    } else {
+        enter(ptr as usize, size);
+    }
+    ptr
+}
 
 pub struct Alloc;
 
-// SAFETY: every call goes to `System` as it came.
+// SAFETY: every block is `System`'s, asked for and given back with the layout
+// the caller names; a refusal is a null pointer and leaves the old block as it was.
 unsafe impl GlobalAlloc for Alloc {
+    #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        System.alloc(layout)
+        if layout.size() < COUNTED {
+            return System.alloc(layout);
+        }
+        big(layout.size(), || System.alloc(layout))
     }
 
+    #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        System.alloc_zeroed(layout)
+        if layout.size() < COUNTED {
+            return System.alloc_zeroed(layout);
+        }
+        big(layout.size(), || System.alloc_zeroed(layout))
     }
 
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        System.realloc(ptr, layout, new_size)
-    }
-
+    #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        System.dealloc(ptr, layout)
+        if layout.size() < COUNTED {
+            return System.dealloc(ptr, layout);
+        }
+        leave(ptr as usize);
+        System.dealloc(ptr, layout);
+        give(layout.size());
     }
+
+    #[inline]
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if layout.size() < COUNTED && new_size < COUNTED {
+            return System.realloc(ptr, layout, new_size);
+        }
+        resize(ptr, layout, new_size)
+    }
+}
+
+/// `realloc` from or to a counted block.
+#[cold]
+#[inline(never)]
+unsafe fn resize(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+    if layout.align() > PLAIN_ALIGN {
+        // The system would move it through a second block: that one counts too.
+        let new = Alloc.alloc(Layout::from_size_align_unchecked(new_size, layout.align()));
+        if !new.is_null() {
+            std::ptr::copy_nonoverlapping(ptr, new, layout.size().min(new_size));
+            Alloc.dealloc(ptr, layout);
+        }
+        return new;
+    }
+    let (old, new) = (counts(layout.size()), counts(new_size));
+    if new > old && !take(new - old) {
+        return null_mut();
+    }
+    if old > 0 {
+        leave(ptr as usize);
+    }
+    let moved = System.realloc(ptr, layout, new_size);
+    // What there is now: the new block, or the old one as it was.
+    let (at, size) = if moved.is_null() { (ptr, old) } else { (moved, new) };
+    if size > 0 {
+        enter(at as usize, size);
+    }
+    give(old.max(new) - size);
+    moved
 }

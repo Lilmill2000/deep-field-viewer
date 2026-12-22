@@ -32,6 +32,12 @@ jobs:
         run: rustup show && cargo --version && cmake --version | head -1
       - name: Core tests
         run: cargo test -p dfv_core --release --locked
+      # What the engine asks of Linux and macOS (P6-S2), as a crate of its own
+      # until the whole engine links there (S5). Not run on a Mac or on Arm
+      # before: to be confirmed on the runners.
+      - name: Engine's system layer
+        if: always() && runner.os != 'Windows'
+        run: cargo test --manifest-path dfv_engine/tests/unix/Cargo.toml --target-dir target --release --locked
       # Being ported: shows what still ties the engine to Windows, and does
       # not fail the run yet.
       - name: Assembler

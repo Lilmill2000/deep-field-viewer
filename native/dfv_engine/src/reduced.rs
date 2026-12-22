@@ -22,6 +22,7 @@ use std::sync::Mutex;
 
 use crate::budget::Budget;
 use crate::error::Error;
+use crate::mapped::Reading;
 use crate::messages;
 use crate::sink::{rows_in, Frame, RowSink};
 use crate::store::{Fill, Header, Plan};
@@ -155,7 +156,10 @@ impl RowSink for LevelSink<'_> {
 /// What keeps a scratch file's mapping (`spill_frame`) alive.
 struct Spilled {
     view: usize,
+    #[cfg(windows)]
     _file: std::fs::File,
+    #[cfg(not(windows))]
+    len: usize,
 }
 
 impl Drop for Spilled {
@@ -166,13 +170,18 @@ impl Drop for Spilled {
             // SAFETY: the base of the view mapped in `spill_frame`, unmapped once, here.
             let _ = unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.view as *mut _ }) };
         }
+        #[cfg(not(windows))]
+        // SAFETY: the mapping `sys::scratch` made in `spill_frame`, given back once, here.
+        unsafe {
+            crate::sys::unmap(self.view as *const u8, self.len);
+        }
     }
 }
 
 /// A black `w` x `h` frame in a scratch file's mapping (in the temp folder,
 /// deleted when the frame goes): the whole picture a decoder has to unpack
 /// before it hands over a row, without taking that much of the process's
-/// commit. A Memory error when Windows gives no such file or mapping.
+/// commit. A Memory error when the system gives no such file or mapping.
 pub(crate) fn spill_frame(w: u32, h: u32) -> Result<Frame, Error> {
     let no = || Error::memory(messages::NO_MEMORY_TO_READ);
     let len = (w as u64).checked_mul(h as u64).and_then(|n| n.checked_mul(3)).ok_or_else(no)?;
@@ -219,8 +228,12 @@ pub(crate) fn spill_frame(w: u32, h: u32) -> Result<Frame, Error> {
     }
     #[cfg(not(windows))]
     {
-        let _ = len;
-        Frame::new(w, h)
+        let len = usize::try_from(len).map_err(|_| no())?;
+        let ptr = NonNull::new(crate::sys::scratch(len).map_err(|_| no())?).ok_or_else(no)?;
+        let keep = Spilled { view: ptr.as_ptr() as usize, len };
+        // SAFETY: `len` writable bytes, zero (a new file's), alive while
+        // `keep` is, and only the frame writes them.
+        unsafe { Frame::spill(ptr, w, h, Box::new(keep)) }
     }
 }
 
@@ -230,6 +243,7 @@ pub(crate) fn spill_frame(w: u32, h: u32) -> Result<Frame, Error> {
 pub struct RegionReader {
     header: Header,
     plan: Plan,
+    reading: Reading,
 }
 
 impl RegionReader {
@@ -239,11 +253,12 @@ impl RegionReader {
     /// picture read a few rows at a time); any other is refused (the viewer
     /// then shows level `top` there, as Python does).
     pub(crate) fn new(header: &Header, budget: Budget) -> Result<RegionReader, Error> {
-        let (h, plan) = crate::planner::plan(&header.path, Some(header.kind), budget)?;
+        let reading = Reading::default();
+        let (h, plan) = reading.run(|| crate::planner::plan(&header.path, Some(header.kind), budget))?;
         if !matches!(plan, Plan::Bands { .. } | Plan::View { .. }) || h.stored_size() != stored(header) {
             return Err(Error::internal("this picture's reader can't read a region"));
         }
-        Ok(RegionReader { header: h, plan })
+        Ok(RegionReader { header: h, plan, reading })
     }
 
     /// The picture's size as held (stored: a picture held reduced is shown
@@ -273,7 +288,7 @@ impl RegionReader {
         out.resize(rw * (y1 - y0) as usize, 0);
         let base = out.as_mut_ptr() as usize;
         let tasks = (b1 - b0 + 1) as usize;
-        run_tasks(tasks, workers.clamp(1, tasks), cancel, |i| {
+        let read = |i: usize| {
             let b = b0 + i as u32;
             let (ry0, ry1) = (b * band_h, sh.min(b * band_h + band_h));
             let mut buf = Vec::new();
@@ -288,7 +303,8 @@ impl RegionReader {
                 unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr().add(s), (base as *mut u8).add(d), rw) };
             }
             Ok(())
-        })?;
+        };
+        self.reading.run(|| run_tasks(tasks, workers.clamp(1, tasks), cancel, read))?;
         Ok(out)
     }
 }

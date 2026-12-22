@@ -5,7 +5,9 @@
 //! The encoders write `out + ".part"` only; `replace` then puts it in place
 //! of `out` with `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`, which is what
 //! Python's `os.replace` calls (std's `rename` first tries POSIX-semantics
-//! renames, which can replace a file another program holds open).
+//! renames, which can replace a file another program holds open). On Linux
+//! and macOS a file that is open can be replaced: whoever holds it keeps the
+//! old one.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -92,18 +94,22 @@ pub fn check_target(out: &Path, reading: Option<&Path>) -> Result<(), Error> {
 pub fn replace(part: &Path, out: &Path) -> Result<(), Error> {
     let name = text(&basename(out));
     let (part, out) = (long_path(part), long_path(out));
+    let mut why = 0;
     for attempt in 0..5u64 {
         match sys::move_replace(&part, &out) {
             Ok(()) => return Ok(()),
-            Err(13) => std::thread::sleep(Duration::from_millis(50 * (attempt + 1))),
-            Err(_) => break,
+            Err(e) => why = e,
         }
+        if why != 13 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50 * (attempt + 1)));
     }
     remove(&part);
     if exists(&out) && !sys::writable(&out) {
         return Err(Error::value(read_only(&name)));
     }
-    Err(Error::value(in_use(&name)))
+    Err(Error::value(sys::cant_replace(&name, why)))
 }
 
 /// `imaging._remove(path)`: delete a half-written file, retrying briefly
@@ -181,6 +187,11 @@ mod sys {
             .map_err(|_| last_errno())
     }
 
+    /// Why `move_replace` failed: some program holds the file.
+    pub fn cant_replace(name: &str, _errno: i32) -> String {
+        super::in_use(name)
+    }
+
     /// `os.remove(path)`: DeleteFileW; the errno on failure (2: not there).
     pub fn delete(path: &Path) -> Result<(), i32> {
         let name = wide(path);
@@ -254,26 +265,93 @@ mod sys {
 
 #[cfg(not(windows))]
 mod sys {
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
+    use crate::sys::words;
+
+    /// `os.access(path, os.W_OK)`. (A file that is not ours to write could
+    /// still be replaced in a folder that is; it is not.)
     pub fn writable(path: &Path) -> bool {
-        std::fs::metadata(path).is_ok_and(|m| !m.permissions().readonly())
+        // SAFETY: a name with its NUL.
+        std::ffi::CString::new(path.as_os_str().as_bytes()).is_ok_and(|p| unsafe { libc::access(p.as_ptr(), libc::W_OK) } == 0)
     }
-    pub fn rename_to_itself(path: &Path) -> Result<(), i32> {
-        std::fs::rename(path, path).map_err(|e| e.raw_os_error().unwrap_or(22))
+    /// (A file that is open can be renamed and replaced.)
+    pub fn rename_to_itself(_path: &Path) -> Result<(), i32> {
+        Ok(())
     }
+    /// `os.replace(part, out)`; the new file may be read by those who could
+    /// read the old one, no others.
     pub fn move_replace(part: &Path, out: &Path) -> Result<(), i32> {
+        if let Ok(old) = std::fs::metadata(out) {
+            let _ = std::fs::set_permissions(part, old.permissions());
+        }
         std::fs::rename(part, out).map_err(|e| e.raw_os_error().unwrap_or(22))
+    }
+    pub fn cant_replace(name: &str, errno: i32) -> String {
+        format!("{name} can't be replaced ({}). Save under another name.", words(&io::Error::from_raw_os_error(errno)))
     }
     pub fn delete(path: &Path) -> Result<(), i32> {
         std::fs::remove_file(path).map_err(|e| e.raw_os_error().unwrap_or(22))
     }
     pub fn probe_part(part: &Path) -> Result<(), String> {
-        std::fs::File::create(part).map_err(|e| e.to_string())?;
-        std::fs::remove_file(part).map_err(|e| e.to_string())
+        std::fs::File::create(part).map_err(|e| words(&e))?;
+        std::fs::remove_file(part).map_err(|e| words(&e))
     }
     pub fn samefile(a: &Path, b: &Path) -> bool {
         use std::os::unix::fs::MetadataExt;
         matches!((std::fs::metadata(a), std::fs::metadata(b)), (Ok(x), Ok(y)) if x.dev() == y.dev() && x.ino() == y.ino())
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod unix_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_save_on_unix() {
+        let dir = std::env::temp_dir().join(format!("dfv_target_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("a.jpg");
+        let part = part_path(&out);
+        let mode = |p: &Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        check_target(&out, None).unwrap();
+        assert!(!out.exists() && !part.exists(), "the check leaves nothing");
+        // Over an open file: whoever holds it keeps the old one, and the new
+        // one is as private as the old was.
+        fs::write(&out, b"old").unwrap();
+        mode(&out, 0o600);
+        let mut held = fs::File::open(&out).unwrap();
+        check_target(&out, None).unwrap();
+        fs::write(&part, b"new").unwrap();
+        replace(&part, &out).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"new");
+        assert_eq!(fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o600);
+        let mut old = String::new();
+        std::io::Read::read_to_string(&mut held, &mut old).unwrap();
+        assert_eq!(old, "old");
+        assert!(!part.exists());
+        // The file being read, also under another name for it.
+        fs::hard_link(&out, dir.join("b.jpg")).unwrap();
+        let e = check_target(&out, Some(&dir.join("b.jpg"))).unwrap_err();
+        assert!(e.reason.contains("is the picture being saved"), "{e}");
+        // A folder in the place of the file.
+        fs::write(&part, b"new").unwrap();
+        let e = replace(&part, &dir).unwrap_err();
+        assert!(e.reason.contains("can't be replaced (") && !e.reason.contains("os error"), "{e}");
+        assert!(!part.exists(), "the part goes when it can't be put in place");
+        // Read-only files and folders (root may write to them all the same).
+        mode(&out, 0o444);
+        if fs::OpenOptions::new().write(true).open(&out).is_err() {
+            assert_eq!(check_target(&out, None).unwrap_err().reason, read_only("a.jpg"));
+            mode(&dir, 0o555);
+            let e = check_target(&dir.join("c.jpg"), None).unwrap_err();
+            assert!(e.reason.ends_with("(Permission denied). Pick another place to save."), "{e}");
+            mode(&dir, 0o755);
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

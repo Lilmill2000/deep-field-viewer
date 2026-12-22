@@ -156,6 +156,7 @@ dependencies = [
  "gif",
  "image-webp",
  "jxl-oxide",
+ "libc",
  "libz-rs-sys",
  "moxcms",
  "rayon-core",

@@ -236,8 +236,8 @@ impl Frame {
         let stride = self.stride();
         let start = self.ptr.as_ptr() as usize + y0 as usize * stride;
         let end = self.ptr.as_ptr() as usize + y1 as usize * stride;
-        const PAGE: usize = 4096;
-        let (a, b) = (start.div_ceil(PAGE) * PAGE, end / PAGE * PAGE);
+        let page = crate::sys::page();
+        let (a, b) = (start.div_ceil(page) * page, end / page * page);
         if a >= b {
             return;
         }
@@ -249,6 +249,23 @@ impl Frame {
             // set (it reports ERROR_NOT_LOCKED, which is expected here).
             let _ = unsafe { VirtualUnlock(a as *const std::ffi::c_void, b - a) };
         }
+        #[cfg(not(windows))]
+        // SAFETY: a..b lies inside the mapping of a file that `keep` holds.
+        unsafe {
+            crate::sys::drop_pages(a as *const u8, b - a);
+        }
+    }
+
+    /// Whether a frame in a scratch file (`spill`) still holds what was
+    /// written to it: once a page didn't reach the disk (it filled up after
+    /// all, or is failing), a Memory error, and the picture made of it is to
+    /// be thrown away. Windows ends the program there.
+    pub(crate) fn kept(&self) -> Result<(), Error> {
+        #[cfg(not(windows))]
+        if self.spill && crate::sys::broken(self.as_ptr()) {
+            return Err(Error::memory(messages::NO_MEMORY_TO_READ));
+        }
+        Ok(())
     }
 
     /// A view's rows `y0..y1` are what is drawn now: the rows kept before

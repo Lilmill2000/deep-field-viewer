@@ -10,6 +10,10 @@
 //!
 //! A file cut short while it is mapped makes reading the lost pages raise an
 //! in-page error (EXCEPTION_IN_PAGE_ERROR), as with Python's `mmap` (design §11).
+//!
+//! On Linux and macOS (`sys::map`, PHASE6_DESIGN 3) the lost pages read as
+//! zeros, and `Reading` turns what was read into the damaged-file error.
+//! Files under `SMALL` are read there, not mapped.
 
 use std::fs::File;
 use std::io::Read;
@@ -18,11 +22,17 @@ use std::path::Path;
 use crate::error::Error;
 use crate::first_look::{open_failed, read_failed};
 use crate::messages;
+use crate::sys;
 use crate::RAM_SHARE;
 
 /// Files larger than this and than `ram * RAM_SHARE` are not read into
 /// memory when they can't be mapped (`1 << 28`, formats.py:481).
 pub const SLURP_FLOOR: u64 = 1 << 28;
+
+/// Files smaller than this are read on Linux and macOS: one that is read can't
+/// be cut short under us, and reading costs 0.2 ms more than mapping at most.
+#[cfg(not(windows))]
+const SMALL: u64 = 1 << 20;
 
 /// A whole file, mapped or read into memory.
 pub struct Mapped {
@@ -34,6 +44,9 @@ pub struct Mapped {
     /// The file, kept open while the view lives (`open_view`: its share
     /// mode lets no one else write to it meanwhile); None otherwise.
     _file: Option<File>,
+    /// The open or load that mapped it, to be told of lost pages.
+    #[cfg(not(windows))]
+    reading: Option<Reading>,
 }
 
 enum Inner {
@@ -52,6 +65,8 @@ impl Mapped {
     /// Map `file` (Header::file) whole. `ram` is the free memory and `kind`
     /// the kind's name for the words of the refusal ("JPEG", "PNG", ...),
     /// both used only when the file can't be mapped and has to be read.
+    /// To be called on the thread that opens or loads, never in a task on the
+    /// pool: so a file cut short later is told (`Reading`).
     pub fn open(file: &Path, ram: u64, kind: &str) -> Result<Mapped, Error> {
         let mut fh = File::open(file).map_err(|e| open_failed(&e, file))?;
         let size = fh.metadata().map_err(|e| open_failed(&e, file))?.len();
@@ -91,7 +106,19 @@ impl Mapped {
             Inner::View { len, .. } => *len,
             Inner::Read(v) => v.len(),
         };
-        Mapped { inner, start: 0, len, _file: None }
+        #[cfg(not(windows))]
+        let reading = match inner {
+            Inner::View { ptr, .. } => Reading::of(ptr),
+            Inner::Read(_) => None,
+        };
+        Mapped {
+            inner,
+            start: 0,
+            len,
+            _file: None,
+            #[cfg(not(windows))]
+            reading,
+        }
     }
 
     /// `file` mapped whole and kept open with read sharing only, for a
@@ -101,6 +128,9 @@ impl Mapped {
     /// it is refused as a file in use).
     /// None when the file can't be opened so (someone has it open to write)
     /// or can't be mapped: the caller reads it another way.
+    /// Linux and macOS have no such lock: there a program that writes into
+    /// the file changes the pixels shown, and one that puts a new file in its
+    /// place doesn't. A file under `SMALL` comes read into memory.
     pub fn open_view(file: &Path) -> Option<Mapped> {
         #[cfg(windows)]
         {
@@ -118,8 +148,14 @@ impl Mapped {
         }
         #[cfg(not(windows))]
         {
-            let _ = file;
-            None
+            let mut fh = File::open(file).ok()?;
+            let size = fh.metadata().ok()?.len();
+            if size == 0 || size >= SMALL {
+                return map(&fh, size).map(Mapped::whole);
+            }
+            let mut data = Vec::new();
+            fh.read_to_end(&mut data).ok()?;
+            Some(Mapped::whole(Inner::Read(data)))
         }
     }
 
@@ -154,20 +190,27 @@ impl Mapped {
     /// as soft faults): `VirtualUnlock` on pages that are not locked. Only
     /// pages wholly inside go. Nothing when the file was read into memory.
     pub fn release(&self, start: usize, len: usize) {
-        #[cfg(windows)]
         if let Inner::View { ptr, .. } = self.inner {
             let end = (start.saturating_add(len)).min(self.len);
             if start >= end {
                 return;
             }
-            const PAGE: usize = 4096;
+            let page = sys::page();
             let base = ptr as usize + self.start;
-            let (a, b) = ((base + start).div_ceil(PAGE) * PAGE, (base + end) / PAGE * PAGE);
+            let (a, b) = ((base + start).div_ceil(page) * page, (base + end) / page * page);
             if a < b {
-                use windows::Win32::System::Memory::VirtualUnlock;
-                // SAFETY: a..b lies inside the live view; unlocking pages that
-                // are not locked only takes them out of the working set.
-                let _ = unsafe { VirtualUnlock(a as *const std::ffi::c_void, b - a) };
+                #[cfg(windows)]
+                {
+                    use windows::Win32::System::Memory::VirtualUnlock;
+                    // SAFETY: a..b lies inside the live view; unlocking pages that
+                    // are not locked only takes them out of the working set.
+                    let _ = unsafe { VirtualUnlock(a as *const std::ffi::c_void, b - a) };
+                }
+                #[cfg(not(windows))]
+                // SAFETY: a..b lies inside the live view.
+                unsafe {
+                    sys::drop_pages(a as *const u8, b - a);
+                }
             }
         }
     }
@@ -199,6 +242,84 @@ impl Drop for Mapped {
             // SAFETY: `ptr` is the base of a view from MapViewOfFile, unmapped once, here.
             let _ = unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: ptr as *mut _ }) };
         }
+        #[cfg(not(windows))]
+        if let Inner::View { ptr, len } = self.inner {
+            if let Some(reading) = &self.reading {
+                reading.leave(ptr);
+            }
+            // SAFETY: the mapping `map` made, given back once, here.
+            unsafe { sys::unmap(ptr, len) };
+        }
+    }
+}
+
+/// The files one open maps, and its load: what was read of them is the
+/// damaged-file error when one was cut short (or its drive went away)
+/// meanwhile, since from there on zeros were read. Another mapping of the
+/// same file, older or newer, has no say in it. Windows doesn't let a mapped
+/// file be cut short: there this is nothing.
+#[derive(Clone, Default)]
+pub(crate) struct Reading(#[cfg(not(windows))] std::sync::Arc<std::sync::Mutex<Views>>);
+
+#[cfg(windows)]
+impl Reading {
+    #[inline(always)]
+    pub(crate) fn run<T>(&self, read: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+        read()
+    }
+}
+
+/// Where the files of a `Reading` are mapped now, and whether one that is
+/// gone had lost pages.
+#[cfg(not(windows))]
+#[derive(Default)]
+struct Views {
+    now: Vec<usize>,
+    lost: bool,
+}
+
+#[cfg(not(windows))]
+thread_local! {
+    /// The reading whose files this thread maps.
+    static READING: std::cell::RefCell<Option<Reading>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(not(windows))]
+impl Reading {
+    /// Run `read`. What it maps on this thread belongs to this reading, with
+    /// what earlier calls mapped.
+    pub(crate) fn run<T>(&self, read: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+        let was = READING.replace(Some(self.clone()));
+        let got = read();
+        READING.set(was);
+        match got {
+            Err(e) if e.kind == crate::ErrorKind::Cancelled => Err(e),
+            _ if self.lost() => Err(Error::damaged(messages::DAMAGED_PART)),
+            got => got,
+        }
+    }
+
+    fn views(&self) -> std::sync::MutexGuard<'_, Views> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn lost(&self) -> bool {
+        let views = self.views();
+        views.lost || views.now.iter().any(|&view| sys::broken(view as *const u8))
+    }
+
+    /// This thread's reading, with the new mapping `view` put to it.
+    fn of(view: *const u8) -> Option<Reading> {
+        let reading = READING.with_borrow(|r| r.clone())?;
+        reading.views().now.push(view as usize);
+        Some(reading)
+    }
+
+    /// `view` is about to be unmapped.
+    fn leave(&self, view: *const u8) {
+        let mut views = self.views();
+        views.lost |= sys::broken(view);
+        views.now.retain(|&v| v != view as usize);
     }
 }
 
@@ -233,8 +354,12 @@ fn map(fh: &File, size: u64) -> Option<Inner> {
 }
 
 #[cfg(not(windows))]
-fn map(_fh: &File, _size: u64) -> Option<Inner> {
-    None
+fn map(fh: &File, size: u64) -> Option<Inner> {
+    if size < SMALL {
+        return None;
+    }
+    let len = usize::try_from(size).ok()?;
+    Some(Inner::View { ptr: sys::map(fh, len)?, len })
 }
 
 #[cfg(test)]
@@ -268,7 +393,7 @@ mod tests {
         let data: Vec<u8> = (0..100_000u32).map(|i| (i * 7 % 251) as u8).collect();
         fs::write(&p, &data).unwrap();
         let m = Mapped::open(&p, 1 << 30, "JPEG").unwrap();
-        assert!(m.is_mapped());
+        assert_eq!(m.is_mapped(), cfg!(windows), "elsewhere a file this small is read");
         assert_eq!(m.bytes(), &data[..]);
         // Read from other threads.
         let m = std::sync::Arc::new(m);
@@ -284,6 +409,105 @@ mod tests {
         drop(m);
         // Unmapped: the file can be deleted now.
         fs::remove_file(&p).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_file_cut_short_is_a_damaged_file() {
+        let dir = Scratch::new("cut");
+        let (p, q) = (dir.0.join("a.tif"), dir.0.join("b.tif"));
+        for file in [&p, &q] {
+            fs::write(file, vec![9u8; 3 << 20]).unwrap();
+        }
+        let (first, other) = (Reading::default(), Reading::default());
+        let a = opened(&first, &p);
+        let b = opened(&other, &q);
+        assert!(a.is_mapped() && a[2 << 20] == 9 && said(&first, Ok(())).is_ok());
+        cut(&p);
+        assert!(said(&first, Ok(())).is_ok(), "nothing was read of what is gone");
+        assert_eq!((a[2 << 20], b[2 << 20]), (0, 9));
+        // Whatever the reader made of the zeros; but a cancel is a cancel.
+        assert_eq!(said(&first, Ok(())), damaged());
+        assert_eq!(said(&first, Err(Error::internal("a strange marker"))), damaged());
+        assert_eq!(said(&first, Err(Error::cancelled())).unwrap_err().0, ErrorKind::Cancelled);
+        assert!(said(&other, Ok(())).is_ok(), "the other file is sound");
+        // A planner that has let its mapping go is told too.
+        drop(a);
+        assert_eq!(said(&first, Ok(())), damaged());
+        assert!(b.iter().all(|&b| b == 9));
+    }
+
+    /// Another program saves over the picture that is shown: the file is cut,
+    /// the window reads a lost page, the save ends, the file is opened again.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_file_saved_anew_is_sound_while_its_old_self_is_shown() {
+        let dir = Scratch::new("anew");
+        let p = dir.0.join("a.tif");
+        fs::write(&p, vec![9u8; 3 << 20]).unwrap();
+        let (old, new) = (Reading::default(), Reading::default());
+        let shown = opened(&old, &p);
+        cut(&p);
+        assert_eq!(shown[2 << 20], 0);
+        fs::write(&p, vec![8u8; 3 << 20]).unwrap();
+        let again = opened(&new, &p);
+        assert!(again.is_mapped() && again.iter().all(|&b| b == 8));
+        assert!(said(&new, Ok(())).is_ok());
+        assert_eq!(said(&old, Ok(())), damaged(), "the old one is told, whoever asks first");
+        drop(shown);
+        assert!(said(&new, Ok(())).is_ok());
+        assert_eq!(said(&old, Ok(())), damaged());
+        // The other way round: a newer mapping that breaks, an older one read whole.
+        let newest = Reading::default();
+        let last = opened(&newest, &p);
+        let copy = again.to_vec();
+        drop(again);
+        cut(&p);
+        assert_eq!(last[2 << 20], 0);
+        assert!(said(&new, Ok(())).is_ok() && copy.iter().all(|&b| b == 8));
+        assert_eq!(said(&newest, Ok(())), damaged());
+    }
+
+    /// `convert a.webp out.jpg`: two readers open the name as it was given.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_file_opened_by_a_relative_name_is_told_too() {
+        let dir = Scratch::new("relative");
+        let p = dir.0.join("a.webp");
+        fs::write(&p, vec![9u8; 3 << 20]).unwrap();
+        let here = std::env::current_dir().unwrap();
+        let up: PathBuf = here.ancestors().skip(1).map(|_| "..").collect();
+        let name = up.join(p.strip_prefix("/").unwrap());
+        assert!(name.is_relative());
+        let read = Reading::default().run(|| {
+            let a = Mapped::open(&name, 1 << 30, "WebP")?;
+            cut(&name);
+            Ok(a[2 << 20])
+        });
+        assert_eq!(read.map_err(|e| e.kind), Err(ErrorKind::Damaged));
+        // What is mapped after it is not its own.
+        assert!(READING.with_borrow(|r| r.is_none()));
+    }
+
+    #[cfg(not(windows))]
+    fn opened(reading: &Reading, file: &Path) -> Mapped {
+        reading.run(|| Mapped::open(file, 1 << 30, "TIFF")).unwrap()
+    }
+
+    /// What `reading` makes of `got`.
+    #[cfg(not(windows))]
+    fn said(reading: &Reading, got: Result<(), Error>) -> Result<(), (ErrorKind, String)> {
+        reading.run(|| got).map_err(|e| (e.kind, e.reason))
+    }
+
+    #[cfg(not(windows))]
+    fn damaged() -> Result<(), (ErrorKind, String)> {
+        Err((ErrorKind::Damaged, messages::DAMAGED_PART.to_string()))
+    }
+
+    #[cfg(not(windows))]
+    fn cut(file: &Path) {
+        File::options().write(true).open(file).unwrap().set_len(100).unwrap();
     }
 
     #[test]

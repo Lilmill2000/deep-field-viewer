@@ -10,6 +10,7 @@
 //! Windows error from 0 to 69,999 and reading what Python's `open()` and
 //! `read()` raised (design Appendix A.3, plus 1113 -> EILSEQ, which the
 //! appendix lacked, and `_read`'s own rules for 5, 109, 232 and EAGAIN).
+//! Linux and macOS give an errno themselves; the words are then the system's.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -89,11 +90,35 @@ fn from_errno(errno: i32, file: &Path) -> Error {
     match errno {
         ENOENT => Error::new(ErrorKind::FileNotFound, messages::GONE),
         EACCES | EPERM => permission(file),
+        #[cfg(windows)]
         e => Error::new(
             ErrorKind::Os,
             messages::windows_couldnt_read(messages::crt_strerror(e).unwrap_or("Unknown error")),
         ),
+        #[cfg(not(windows))]
+        e => Error::new(ErrorKind::Os, messages::windows_couldnt_read(&crate::sys::words(&io::Error::from_raw_os_error(e)))),
     }
+}
+
+/// The errno for the system's error `e` from opening a file.
+fn open_errno(e: i32) -> i32 {
+    #[cfg(windows)]
+    return crt_errno(e as u32);
+    #[cfg(not(windows))]
+    match e {
+        // A file where the path needs a folder, or a name longer than the
+        // system takes: no such file, as Windows' errors 3 and 206.
+        libc::ENOTDIR | libc::ENAMETOOLONG => ENOENT,
+        e => e,
+    }
+}
+
+/// The errno for the system's error `e` from reading a file; None: see `crt_read_errno`.
+fn read_errno(e: i32) -> Option<i32> {
+    #[cfg(windows)]
+    return crt_read_errno(e as u32);
+    #[cfg(not(windows))]
+    Some(e)
 }
 
 /// A PermissionError: a folder (Python cannot open one), or a file someone
@@ -106,7 +131,7 @@ fn permission(file: &Path) -> Error {
     }
 }
 
-/// An error that did not come from Windows (no raw OS error): Python's
+/// An error that did not come from the system (no raw OS error): Python's
 /// `exc.strerror or exc`, which here is the error's own words.
 fn not_windows(err: &io::Error) -> Error {
     Error::new(ErrorKind::Os, messages::windows_couldnt_read(&err.to_string()))
@@ -116,7 +141,7 @@ fn not_windows(err: &io::Error) -> Error {
 /// asking about it once it is open).
 pub fn open_failed(err: &io::Error, file: &Path) -> Error {
     match err.raw_os_error() {
-        Some(win) => from_errno(crt_errno(win as u32), file),
+        Some(e) => from_errno(open_errno(e), file),
         None => not_windows(err),
     }
 }
@@ -125,7 +150,7 @@ pub fn open_failed(err: &io::Error, file: &Path) -> Error {
 /// Python's read would have stopped quietly (see `crt_read_errno`).
 pub fn read_failed(err: &io::Error, file: &Path) -> Option<Error> {
     match err.raw_os_error() {
-        Some(win) => crt_read_errno(win as u32).map(|e| from_errno(e, file)),
+        Some(e) => read_errno(e).map(|e| from_errno(e, file)),
         None => Some(not_windows(err)),
     }
 }
@@ -138,11 +163,16 @@ pub fn first_look(file: &Path) -> Result<Vec<u8>, Error> {
     if has_nul(file) {
         return Err(Error::value(EMBEDDED_NUL));
     }
+    // A pipe or a device: opening one can wait for ever.
+    #[cfg(not(windows))]
+    if std::fs::metadata(file).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+        return Err(Error::unreadable(messages::NOT_A_PICTURE, Vec::<String>::new()));
+    }
     let mut fh = File::open(file).map_err(|e| open_failed(&e, file))?;
     // The design (§4.2) expected Rust to open a folder here. It does not:
     // File::open fails on one with Windows error 5, as _wopen does, and the
-    // folder sentence comes from `permission`. This check stays for a
-    // folder some other way of opening lets through.
+    // folder sentence comes from `permission`. This check stays for Linux
+    // and macOS, which do open one, and for any other way of opening.
     let meta = fh.metadata().map_err(|e| open_failed(&e, file))?;
     if meta.is_dir() {
         return Err(Error::value(messages::FOLDER));
@@ -232,6 +262,36 @@ mod tests {
         assert_eq!(crt_read_errno(1113), Some(EILSEQ));
         assert_eq!(crt_read_errno(1), Some(EINVAL));
         assert_eq!(crt_read_errno(1117), Some(EINVAL));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn what_unix_says_in_our_words() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dfv_first_look_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let of = |p: &Path| first_look(p).unwrap_err();
+        assert_eq!(of(&dir.join("gone.jpg")).reason, messages::GONE);
+        assert_eq!(of(&dir.join("x".repeat(300))).reason, messages::GONE);
+        assert_eq!(of(&dir).reason, messages::FOLDER);
+        let file = dir.join("a.jpg");
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(of(&file).reason, messages::EMPTY);
+        assert_eq!(of(&file.join("b.jpg")).reason, messages::GONE);
+        std::fs::write(&file, b"abc").unwrap();
+        assert_eq!(first_look(&file).unwrap(), b"abc");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0)).unwrap();
+        if File::open(&file).is_err() {
+            // (root reads it all the same)
+            assert_eq!((of(&file).kind, of(&file).reason.as_str()), (ErrorKind::Permission, messages::LOCKED));
+        }
+        let e = open_failed(&io::Error::from_raw_os_error(libc::EIO), &file);
+        assert_eq!((e.kind, e.reason), (ErrorKind::Os, messages::windows_couldnt_read("Input/output error")));
+        // A pipe nobody writes to: refused, not waited for.
+        let pipe = dir.join("pipe.jpg");
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        assert_eq!(of(&pipe).reason, messages::NOT_A_PICTURE);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

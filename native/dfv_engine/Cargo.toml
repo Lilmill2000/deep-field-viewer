@@ -58,6 +58,12 @@ exr = { version = "=1.74.3", default-features = false }
 # and zlib (libjpeg-turbo's LICENSE.md); the crate is MIT or Unlicense.
 turbojpeg-sys = { version = "=1.2.0", default-features = false, features = ["cmake", "require-simd"] }
 
+# The Unix half of the engine's system layer (src/sys/unix.rs, PHASE6_DESIGN
+# section 3): files in memory, memory counts, the global allocator. Not part of
+# the Windows program. Licence: MIT or Apache-2.0.
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
 # windows 0.60 and later declare their imports through windows-link's
 # `raw-dylib`, so on the GNU target rustc runs `dlltool` (GNU binutils) while
 # building: put %USERPROFILE%\dev-tools\binutils on PATH first.

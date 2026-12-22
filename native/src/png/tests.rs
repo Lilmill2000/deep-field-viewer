@@ -420,6 +420,19 @@ unsafe extern "C" fn stop_at_half(user: *mut c_void, percent: f64) -> i32 {
     (percent >= 50.0) as i32
 }
 
+struct Late {
+    flag: AtomicI32,
+    seen: Vec<f64>,
+}
+
+/// Goes on itself, but sets the cancel flag, as another thread would.
+unsafe extern "C" fn set_the_flag(user: *mut c_void, percent: f64) -> i32 {
+    let late = user as *mut Late;
+    (*late).seen.push(percent);
+    (*late).flag.store(1, Ordering::SeqCst);
+    0
+}
+
 #[test]
 fn progress_rises_to_100_and_cancel_removes_the_file() {
     let (w, h) = (200, 400);
@@ -442,23 +455,19 @@ fn progress_rises_to_100_and_cancel_removes_the_file() {
     assert_eq!(code, CANCELLED);
     assert!(!std::path::Path::new(&path).exists(), "a cancelled file is deleted");
 
-    // The flag set from another thread while a slow write runs.
+    // The flag set while a write runs: from the first progress call, so that it
+    // does not depend on how fast or how busy the PC is.
     let path = temp_file("cancel-late.png");
-    let flag = AtomicI32::new(0);
+    let mut late = Late { flag: AtomicI32::new(0), seen: Vec::new() };
     let big = picture(1200, 2400, 2);
-    let code = std::thread::scope(|s| {
-        s.spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            flag.store(1, Ordering::SeqCst);
-        });
-        let c_path = CString::new(path.clone()).unwrap();
-        // Effort 9 on one thread takes a second or more; the cancel must cut it short.
-        unsafe {
-            dfv_png_write(c_path.as_ptr(), big.as_ptr(), 3600, 1200, 2400, std::ptr::null(), 0, 0.0, 5, 2, 9, 0, 1,
-                          flag.as_ptr(), None, null, null as *mut u64, null as *mut u32)
-        }
-    });
+    let c_path = CString::new(path.clone()).unwrap();
+    let late_ptr = &mut late as *mut Late;
+    let code = unsafe {
+        dfv_png_write(c_path.as_ptr(), big.as_ptr(), 3600, 1200, 2400, std::ptr::null(), 0, 0.0, 5, 2, 9, 0, 1,
+                      (*late_ptr).flag.as_ptr(), Some(set_the_flag), late_ptr as *mut c_void, null as *mut u64, null as *mut u32)
+    };
     assert_eq!(code, CANCELLED);
+    assert!(late.seen.first().is_some_and(|p| *p < 100.0) && late.seen.last().is_some_and(|p| *p < 100.0), "{:?}", late.seen);
     assert!(!std::path::Path::new(&path).exists());
 
     // The callback asking to stop.

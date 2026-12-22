@@ -1,5 +1,6 @@
-//! What the engine asks of the system it runs on (PHASE6_DESIGN 3). Item S2
-//! fills in `unix.rs` and `alloc.rs` and moves the files that ask over to it.
+//! What the engine asks of the system it runs on (PHASE6_DESIGN 3): the Unix
+//! half, and what is asked for on every system under one name. Windows' own
+//! calls stay in the files that need them.
 
 #[cfg(unix)]
 pub mod alloc;
