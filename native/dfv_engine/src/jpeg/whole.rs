@@ -238,6 +238,9 @@ pub struct WholeJpeg {
     /// What the check needs, when rule 1 applies to the frame and first
     /// scan header (one scan with every component is still to be seen).
     check: Option<Check>,
+    /// The coefficients of a progressive JPEG, all held until its last scan:
+    /// 6 bytes a pixel, 3 where the colours are halved both ways.
+    coefficients: u64,
 }
 
 /// The Huffman check's arguments (rule 1), less the scan's end.
@@ -254,7 +257,11 @@ impl WholeJpeg {
     fn new(data: Arc<Mapped>, jpeg: &JpegHeader) -> WholeJpeg {
         let f = jpeg.frame.as_ref().expect("checked");
         let check = check_args(&data[..], jpeg);
-        WholeJpeg { data, width: f.width, height: f.height, scan: jpeg.scan, check }
+        let most = |of: fn(&(u8, u8)) -> u8| f.sampling.iter().map(of).max().unwrap_or(1).max(1) as u32;
+        let mcus = f.width.div_ceil(8 * most(|s| s.0)) as u64 * f.height.div_ceil(8 * most(|s| s.1)) as u64;
+        let blocks = mcus * f.sampling.iter().map(|&(h, v)| h as u64 * v as u64).sum::<u64>();
+        let coefficients = if f.sof == 0xC2 { blocks * 64 * 2 } else { 0 };
+        WholeJpeg { data, width: f.width, height: f.height, scan: jpeg.scan, check, coefficients }
     }
 
     /// Whether the damage rules find the file damaged (rules 1 and 2).
@@ -347,6 +354,10 @@ impl RowsDone for NoMarks {
 impl Whole for WholeJpeg {
     fn spreads(&self) -> bool {
         true
+    }
+
+    fn holds(&self) -> u64 {
+        self.coefficients
     }
 
     fn decode(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize) -> Result<Option<String>, Error> {

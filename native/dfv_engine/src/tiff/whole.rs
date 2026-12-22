@@ -27,7 +27,7 @@ use std::sync::Mutex;
 use super::ifd::{FileSource, Ifd, Numbers};
 use super::samples::{self, Convert, Dtype, Num};
 use super::jpeg::{self as tiff_jpeg, Colour, Fit};
-use super::{compression_name, contiguous, depth_words, facts, sample_step, spec_for, tone, Page, Pieces, Spec};
+use super::{compression_name, contiguous, depth_words, facts, on_threads, sample_step, spec_for, tone, Page, Pieces, Spec};
 use crate::budget::Budget;
 use crate::error::Error;
 use crate::mapped::Mapped;
@@ -183,7 +183,7 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
     let mut colours = f.colours as usize;
     let mut alpha = f.alpha.map(|a| a as usize);
     if p.photometric == 0 {
-        white_is_zero(&mut raw, dt, bits);
+        white_is_zero(&mut raw, dt, bits, spp, alpha);
     }
     if p.photometric == 6 {
         colours = spp.min(3);
@@ -282,12 +282,14 @@ fn alloc(n: usize) -> Result<Vec<u8>, Refused> {
     Ok(v)
 }
 
-/// MinIsWhite: 0 is white, so the scale is turned over, alpha too
-/// (imaging.py:1084-1086): `~raw` for bits, `(1 << bits) - 1 - raw` in the
-/// type for unsigned numbers, `-raw` otherwise.
-fn white_is_zero(raw: &mut [u8], dt: Dtype, bits: u64) {
+/// MinIsWhite: 0 is white, so the scale is turned over (imaging.py:1084-1086):
+/// `~raw` for bits, `(1 << bits) - 1 - raw` in the type for unsigned numbers,
+/// `-raw` otherwise. Of each pixel's `spp` samples not `alpha`, its opacity,
+/// which Python turns over as well.
+fn white_is_zero(raw: &mut [u8], dt: Dtype, bits: u64, spp: usize, alpha: Option<usize>) {
     let size = dt.size;
-    for s in raw.chunks_exact_mut(size) {
+    let colours = |(i, s)| (alpha.is_none() || alpha != Some(i % spp)).then_some(s);
+    for s in raw.chunks_exact_mut(size).enumerate().filter_map(colours) {
         match (dt.num, size) {
             (Num::Bool, _) => s[0] = (s[0] == 0) as u8,
             (Num::U, _) => {
@@ -374,32 +376,28 @@ fn decode_all(
     let across = pieces.across as usize;
     let work = Mutex::new(raw.chunks_mut(band).enumerate());
     let failed: Mutex<Option<Refused>> = Mutex::new(None);
-    std::thread::scope(|scope| {
-        for _ in 0..workers.max(1) {
-            scope.spawn(|| {
-                let (mut buf, mut scratch) = (Vec::new(), Vec::new());
-                loop {
-                    if failed.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
-                        return;
-                    }
-                    let next = work.lock().unwrap_or_else(|p| p.into_inner()).next();
-                    let Some((r, chunk)) = next else { return };
-                    for plane in 0..planes {
-                        for tx in 0..across {
-                            let j = r * across + tx;
-                            let i = plane * per_plane + j;
-                            match piece_into(pieces, jpeg, i, j, plane, chunk, spp, &mut buf, &mut scratch) {
-                                Ok(true) => short.store(true, std::sync::atomic::Ordering::Relaxed),
-                                Ok(false) => {}
-                                Err(e) => {
-                                    *failed.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
-                                    return;
-                                }
-                            }
+    on_threads(workers.max(1), || {
+        let (mut buf, mut scratch) = (Vec::new(), Vec::new());
+        loop {
+            if failed.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+                return;
+            }
+            let next = work.lock().unwrap_or_else(|p| p.into_inner()).next();
+            let Some((r, chunk)) = next else { return };
+            for plane in 0..planes {
+                for tx in 0..across {
+                    let j = r * across + tx;
+                    let i = plane * per_plane + j;
+                    match piece_into(pieces, jpeg, i, j, plane, chunk, spp, &mut buf, &mut scratch) {
+                        Ok(true) => short.store(true, std::sync::atomic::Ordering::Relaxed),
+                        Ok(false) => {}
+                        Err(e) => {
+                            *failed.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                            return;
                         }
                     }
                 }
-            });
+            }
         }
     });
     match failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
@@ -485,15 +483,11 @@ fn piece_into(
 fn convert_rows(convert: &Convert, raw: &[u8], out: &mut [u8], w: usize, row_in: usize, workers: usize) {
     let rows = BAND as usize;
     let work = Mutex::new(raw.chunks(rows * row_in).zip(out.chunks_mut(rows * w * 3)));
-    std::thread::scope(|scope| {
-        for _ in 0..workers.max(1) {
-            scope.spawn(|| loop {
-                let next = work.lock().unwrap_or_else(|p| p.into_inner()).next();
-                let Some((src, dst)) = next else { return };
-                for (s, d) in src.chunks_exact(row_in).zip(dst.chunks_exact_mut(w * 3)) {
-                    convert.row(s, d, w);
-                }
-            });
+    on_threads(workers.max(1), || loop {
+        let next = work.lock().unwrap_or_else(|p| p.into_inner()).next();
+        let Some((src, dst)) = next else { return };
+        for (s, d) in src.chunks_exact(row_in).zip(dst.chunks_exact_mut(w * 3)) {
+            convert.row(s, d, w);
         }
     });
 }

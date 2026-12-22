@@ -8,7 +8,9 @@ use super::dct;
 use super::dct::Quant;
 use super::entropy::{optimal_table, Codes, Counter, Writer};
 use super::*;
-use crate::cpu::{self, Level};
+use crate::cpu;
+#[cfg(target_arch = "x86_64")]
+use crate::cpu::Level;
 use crate::{ERR_ARGS, ERR_DATA, NO_ROOM, OK};
 
 /// A small deterministic generator, so the tests need no crates.

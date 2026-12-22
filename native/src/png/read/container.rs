@@ -2,12 +2,51 @@
 //! one byte stream.
 use super::super::zl;
 use super::inflate::Error;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use crate::zeroed;
+use std::io::{Read, Seek, SeekFrom};
 
 pub trait ReadSeek: Read + Seek + Send {}
 impl<T: Read + Seek + Send> ReadSeek for T {}
 
-pub type Input = BufReader<Box<dyn ReadSeek>>;
+/// std's BufReader, but for memory that is refused: that ends the program there.
+pub struct Input {
+    r: Box<dyn ReadSeek>,
+    buf: Vec<u8>,
+    /// What of `buf` was read and not yet handed on.
+    at: usize,
+    end: usize,
+}
+
+impl Input {
+    pub fn new(r: Box<dyn ReadSeek>, room: usize) -> Result<Input, Error> {
+        Ok(Input { r, buf: zeroed(room)?, at: 0, end: 0 })
+    }
+
+    fn skip(&mut self, n: u64) -> std::io::Result<()> {
+        let here = (self.end - self.at) as u64;
+        self.at += n.min(here) as usize;
+        if n > here {
+            self.r.seek(SeekFrom::Current((n - here) as i64))?;
+        }
+        Ok(())
+    }
+}
+
+impl Read for Input {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.at == self.end {
+            if out.len() >= self.buf.len() {
+                return self.r.read(out);
+            }
+            (self.at, self.end) = (0, 0);
+            self.end = self.r.read(&mut self.buf)?;
+        }
+        let n = out.len().min(self.end - self.at);
+        out[..n].copy_from_slice(&self.buf[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
 
 /// A cursor over memory the caller keeps alive for the whole call.
 pub struct RawCursor {
@@ -253,7 +292,7 @@ pub fn read_header(r: &mut Input) -> Result<Header, Error> {
             }
             b"IEND" => return Err(Error::Truncated),
             b"PLTE" if len <= 768 && len % 3 == 0 => {
-                h.palette = vec![0u8; len];
+                h.palette = zeroed(len)?;
                 read_exact(r, &mut h.palette)?;
                 h.crc_bad |= !crc_ok(r, &tag, &h.palette)?;
             }
@@ -261,7 +300,7 @@ pub fn read_header(r: &mut Input) -> Result<Header, Error> {
             // the one that counts; any other is stepped over like a chunk
             // nobody knows.
             b"tRNS" if !h.has_trns && trns_fits(h.color_type, len) => {
-                h.trns = vec![0u8; len];
+                h.trns = zeroed(len)?;
                 read_exact(r, &mut h.trns)?;
                 h.has_trns = true;
                 h.crc_bad |= !crc_ok(r, &tag, &h.trns)?;
@@ -312,7 +351,7 @@ pub fn read_header(r: &mut Input) -> Result<Header, Error> {
 }
 
 fn skip(r: &mut Input, n: u64) -> Result<(), Error> {
-    r.seek_relative(n as i64).map_err(|_| Error::Io)
+    r.skip(n).map_err(|_| Error::Io)
 }
 
 /// The IDAT chunks' payload as one stream.

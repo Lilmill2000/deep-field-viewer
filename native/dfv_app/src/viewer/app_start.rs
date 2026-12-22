@@ -217,22 +217,6 @@ impl Start {
         });
     }
 
-    /// P4-5: the first frame is drawn off this thread while the show runs, for
-    /// the client area the window will have once shown. (Once: on Linux and
-    /// macOS it is known before there is a window, and this called then.)
-    pub(super) fn draw_first(&self, win: Win, client: impl FnOnce() -> (i32, i32)) {
-        if self.path.is_none() || self.traced.exit_at.is_some() || with_app(|a| a.first.is_some()) == Some(true) {
-            return;
-        }
-        let (w, h) = client();
-        let dpi = with_app(|a| {
-            a.win = win;
-            a.dpi()
-        });
-        let f = first::start(self.opener, first::Target { w, h, dpi: dpi.unwrap_or(96) }, win, self.started, self.first_ms);
-        with_app(|a| a.first = f);
-    }
-
     /// The last before the show. `client`: the client area's size the window
     /// will have once shown.
     pub(super) fn before_show(&self, win: Win, client: impl FnOnce() -> (i32, i32)) {
@@ -241,7 +225,14 @@ impl Start {
             let m = os::loaded_modules();
             with_app(|a| a.modules_before_show = Some(m));
         }
-        self.draw_first(win, client);
+        // P4-5: the first frame is drawn off this thread while the show runs,
+        // for the client area the window will have once shown.
+        if self.path.is_some() && self.traced.exit_at.is_none() {
+            let (w, h) = client();
+            let dpi = with_app(|a| a.dpi()).unwrap_or(96);
+            let f = first::start(self.opener, first::Target { w, h, dpi }, win, self.started, self.first_ms);
+            with_app(|a| a.first = f);
+        }
         if first::lost_variant() == first::Lost::Cloak {
             // Lost-paint variant b: shown cloaked, uncloaked by the first frame's paint.
             win.cloak(true);
@@ -374,8 +365,7 @@ impl App {
             first_paint_done: None,
             full_paint_done: None,
             last_paint: None,
-            // (Paints are lost only on Windows.)
-            repaint_asked: cfg!(not(any(windows, test))),
+            repaint_asked: false,
             first: None,
             first_adopted: false,
             first_miss: "",

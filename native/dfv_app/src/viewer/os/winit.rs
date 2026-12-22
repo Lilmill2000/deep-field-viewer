@@ -1,38 +1,17 @@
-//! The window on Linux and macOS, on winit, and what it shows on softbuffer
-//! (macOS: on `mac_present`'s layer). `win32.rs` and `win.rs` are the same for
-//! Windows: the viewer above them doesn't know the difference.
-//!
-//! - `window`: what the viewer asks of its window (`Win`, `Paint`).
-//! - `events`: what the window hears, and the loop.
-//! - `hands`, `place`, `shown`: keys, wheel, clicks and drops; where a window
-//!   goes; what is copied for the screen. These three the tests run on their own.
-//! - `probe`: for the tests of the real window (`ci/window.py`).
-//!
-//! (The tests' viewer has the null window here too.)
+//! The window on Linux and macOS, on winit: item L1 fills this in, with a
+//! `Win` and a `Paint` of its own. Until then the null window's stand in.
+//! What `win32::run` and its window procedure do with `app_start` and
+//! `app_events` is done here with the same calls.
+
+use std::path::PathBuf;
 
 #[cfg(not(test))]
-mod events;
-#[cfg_attr(test, allow(dead_code))]
-mod hands;
-#[cfg_attr(test, allow(dead_code))]
-mod place;
-#[cfg(not(test))]
-mod probe;
-#[cfg_attr(test, allow(dead_code))]
-mod shown;
-#[cfg(not(test))]
-mod window;
+pub use super::null::{loaded_modules, preload, Paint, Win};
 
-#[cfg(not(test))]
-pub use events::run;
-#[cfg(not(test))]
-pub use probe::ask as probe;
-#[cfg(not(test))]
-pub use window::{loaded_modules, preload, Paint, Win};
-
-/// The tests start no viewer of the system's.
-#[cfg(test)]
-pub fn run(path: Option<std::path::PathBuf>) -> i32 {
+/// The viewer from its start to its end, with the file named if one was: the
+/// exit code. (On Windows that is `win32::run`.)
+pub fn run(path: Option<PathBuf>) -> i32 {
     let _ = path;
+    crate::tell("The window isn't built for this system yet; the commands work (see --help).");
     crate::EXIT_NO_WINDOW
 }

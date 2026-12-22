@@ -98,8 +98,8 @@ mod sys {
 
     /// Be on the parent's console even if nothing goes there. `attach` saw no
     /// need for it when the output is redirected, but Ctrl+C only reaches the
-    /// programs on the console. For work that takes long (`batch`): a single
-    /// `convert` is over sooner than anyone presses it.
+    /// programs on the console. For work that takes a while (`batch`, a large
+    /// picture): the rest is over sooner than anyone presses it.
     pub fn join() {
         // SAFETY: plain Win32 calls. The standard handles are put back as they
         // were, whatever joining made of them.

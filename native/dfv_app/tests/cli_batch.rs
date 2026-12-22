@@ -272,11 +272,18 @@ fn any_memory_and_any_number_of_cores() {
 /// middle of it: soon over, exit code 4, no `.part`, and what was saved is whole.
 #[test]
 fn ctrl_c_leaves_no_part() {
-    let dir = scratch("stop");
+    stopped("stop", &["in", "--to", "png", "--out", "o", "--test-workers", "3"], "not saved.");
+    stopped("stop one", &["in/0.ppm", "o/0.png", "--test-workers", "2"], "Cancelled");
+}
+
+/// 8 pictures are in `in`; Ctrl+C comes when the first is being written to `o`.
+fn stopped(name: &str, args: &[&str], says: &str) {
+    let dir = scratch(name);
     for n in 0..8 {
         picture(&dir.join(format!("in/{n}.ppm")), 5000, 4000, n);
     }
-    let mut child = convert(&dir, &["in", "--to", "png", "--out", "o", "--test-workers", "3"]);
+    std::fs::create_dir_all(dir.join("o")).unwrap();
+    let mut child = convert(&dir, args);
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut child, 0x200); // CREATE_NEW_PROCESS_GROUP
     let mut child = child.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
@@ -286,7 +293,7 @@ fn ctrl_c_leaves_no_part() {
         assert!(began.elapsed() < Duration::from_secs(60) && child.try_wait().unwrap().is_none(), "no .part seen");
     }
     if !stop(child.id()) {
-        eprintln!("not tested: no console to press Ctrl+Break on");
+        println!("no console to press Ctrl+Break on: skipped");
         let _ = child.kill();
         return;
     }
@@ -294,7 +301,7 @@ fn ctrl_c_leaves_no_part() {
     let (code, out, err) = said(child.wait_with_output().unwrap());
     assert_eq!(code, 4, "{out}{err}");
     assert!(pressed.elapsed() < Duration::from_secs(5), "{:?}", pressed.elapsed());
-    assert!(err.contains("Cancelled: ") && err.contains("not saved."), "{err}");
+    assert!(err.contains("Cancelled") && err.contains(says), "{err}");
     let made = below(&dir.join("o"));
     assert!(made.len() < 8 && !made.iter().any(|f| f.ends_with(".part")), "{made:?}");
     std::fs::remove_dir_all(&dir).unwrap();
@@ -311,9 +318,11 @@ fn ctrl_c_while_it_looks() {
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut child, 0x200); // CREATE_NEW_PROCESS_GROUP
     let mut child = child.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    std::thread::sleep(Duration::from_millis(700));
+    let heard = listens(&mut child);
+    std::thread::sleep(Duration::from_millis(300));
     assert!(child.try_wait().unwrap().is_none(), "it is through already");
-    if !stop(child.id()) {
+    if !heard || !stop(child.id()) {
+        println!("no console to press Ctrl+Break on: skipped");
         let _ = child.kill();
         return;
     }
@@ -342,6 +351,7 @@ fn a_pipe_and_a_second_ctrl_c() {
     assert_eq!(code, 1);
     assert!(err.contains("Can't open b.ppm"), "{err}");
     let mut child = convert(&dir, &["@in/b.ppm", "--to", "png", "--out", "o"]).spawn().unwrap();
+    assert!(listens(&mut child));
     for _ in 0..2 {
         std::thread::sleep(Duration::from_millis(700));
         assert!(child.try_wait().unwrap().is_none());
@@ -351,8 +361,107 @@ fn a_pipe_and_a_second_ctrl_c() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Kinds that are decoded to be opened, small as files: told little memory,
-/// they take their turns.
+/// A TIFF of these pages, a strip each: NewSubfileType, width, height, whether it
+/// is grey floats or 8-bit RGB, the compression, the strip.
+fn tiff(pages: &[(u32, usize, usize, bool, u16, &[u8])]) -> Vec<u8> {
+    let mut file = b"II*\0\0\0\0\0".to_vec();
+    let mut link = 4;
+    for &(subfile, w, h, float, compression, strip) in pages {
+        let at = file.len();
+        file.extend(strip);
+        file.resize(file.len().next_multiple_of(2), 0);
+        let depths = file.len();
+        file.extend([8u16; 3].map(u16::to_le_bytes).concat());
+        let here = file.len() as u32;
+        file[link..link + 4].copy_from_slice(&here.to_le_bytes());
+        let (w, h, spp) = (w as u32, h as u32, if float { 1 } else { 3 });
+        let tags = [
+            (254u16, 4u16, 1u32, subfile), (256, 4, 1, w), (257, 4, 1, h),
+            (258, 3, spp, if float { 32 } else { depths as u32 }), (259, 3, 1, compression.into()),
+            (262, 3, 1, if float { 1 } else { 2 }), (273, 4, 1, at as u32), (277, 3, 1, spp), (278, 4, 1, h),
+            (279, 4, 1, strip.len() as u32), (339, 3, 1, if float { 3 } else { 1 }),
+        ];
+        file.extend((tags.len() as u16).to_le_bytes());
+        for (tag, kind, count, value) in tags {
+            file.extend([&tag.to_le_bytes()[..], &kind.to_le_bytes(), &count.to_le_bytes(), &value.to_le_bytes()].concat());
+        }
+        link = file.len();
+        file.extend([0; 4]);
+    }
+    file
+}
+
+/// A file of pages, or an animation, is never replaced by its first picture.
+#[test]
+fn a_file_of_several_pictures_is_not_saved_over() {
+    let dir = scratch("several");
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    let strip = vec![90u8; 5 * 4 * 3];
+    let page = |subfile| (subfile, 5, 4, false, 1, &strip[..]);
+    std::fs::write(dir.join("in/pages.tif"), tiff(&[page(0), page(0)])).unwrap();
+    std::fs::write(dir.join("in/after small.tif"), tiff(&[page(0), page(1), page(2)])).unwrap();
+    std::fs::write(dir.join("in/one.tif"), tiff(&[page(0)])).unwrap();
+    std::fs::write(dir.join("in/small too.tif"), tiff(&[page(0), page(1)])).unwrap();
+    // A PNG with an animation's chunk before its pixels.
+    std::fs::write(dir.join("p.ppm"), [b"P6\n5 4\n255\n", &strip[..]].concat()).unwrap();
+    assert_eq!(run(&dir, &["p.ppm", "p.png"]).0, 0);
+    let png = std::fs::read(dir.join("p.png")).unwrap();
+    let actl = b"\0\0\0\x08acTL\0\0\0\x02\0\0\0\0\xF3\x8D\x93\x70";
+    std::fs::write(dir.join("in/moves.png"), [&png[..33], actl, &png[33..]].concat()).unwrap();
+    let jxl = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/fixtures/jxl_lossless_anim.jxl");
+    std::fs::copy(jxl, dir.join("in/moves.jxl")).expect("dfv_engine/tests/fixtures/make.py makes it");
+
+    let all: Vec<(String, Vec<u8>)> = below(&dir.join("in")).into_iter().map(|f| (f.clone(), std::fs::read(dir.join("in").join(f)).unwrap())).collect();
+    for (to, kept, saved) in [("tiff", vec!["after small.tif", "pages.tif"], 2), ("png", vec!["moves.png"], 0), ("jxl", vec!["moves.jxl"], 0)] {
+        let ext = if to == "tiff" { "tif" } else { to };
+        let (code, out, err) = run(&dir, &[&format!("in/*.{ext}"), "--to", to, "--out", "in", "--if-exists", "replace"]);
+        assert_eq!(code, 1, "{out}{err}");
+        assert!(saved == 0 || out.starts_with(&format!("Saved {saved} pictures")), "{out}");
+        for (name, was) in &all {
+            if kept.contains(&name.as_str()) {
+                assert!(err.contains(&format!("Couldn't save {name}:\n  The file holds several pictures")), "{err}");
+                assert!(std::fs::read(dir.join("in").join(name)).unwrap() == *was, "{name}");
+                // One alone, and under another name.
+                let path = format!("in/{name}");
+                let (code, _, err) = run(&dir, &[&path, &path]);
+                assert!(code == 1 && err.contains("The file holds several pictures"), "{err}");
+                assert!(std::fs::read(dir.join(&path)).unwrap() == *was, "{name}");
+                assert_eq!(run(&dir, &[&path, &format!("new.{ext}")]).0, 0);
+            }
+        }
+    }
+    assert_eq!(below(&dir.join("in")).len(), all.len());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What a person should know of the folder and the names, at the end.
+#[test]
+fn numbers_and_unfinished_files_are_told() {
+    let dir = scratch("told");
+    picture(&dir.join("in/a.ppm"), 9, 9, 0);
+    picture(&dir.join("in/b.ppm"), 9, 9, 1);
+    assert_eq!(run(&dir, &["in/a.ppm", "in/a.png"]).0, 0);
+    let left = "dfv-0123456789abcdef-12.part";
+    for f in [left, "dfv-0123-1.part", "mine.part"] {
+        std::fs::write(dir.join("in").join(f), b"half").unwrap();
+    }
+    let replace = ["in", "--to", "png", "--out", "in", "--if-exists", "replace"];
+    let (code, out, err) = run(&dir, &replace);
+    assert_eq!(code, 0);
+    assert!(out.ends_with("\n1 picture saved with a number after the name: another one given has that name, and is never written over.\n"), "{out}");
+    assert!(err.starts_with("1 unfinished file was in the folder before.") && err.matches(".part").count() == 1 && err.contains(left), "{err}");
+    // (Again: a-2.png is a picture given now, too.)
+    let (_, out, _) = run(&dir, &[&replace[..], &["--json"]].concat());
+    let sum = out.lines().last().unwrap();
+    assert!(sum.contains("\"saved\":5,") && sum.contains(",\"numbered\":2,\"unfinished\":1,"), "{sum}");
+    let (_, out, err) = run(&dir, &["in/b.ppm", "--to", "png", "--out", "o"]);
+    assert_eq!((out.lines().count(), err.as_str()), (1, ""), "{out}");
+    assert_eq!(std::fs::read(dir.join("in").join(left)).unwrap(), b"half", "and left alone");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Kinds that are decoded to be opened, small as files, and those that take more
+/// than their size tells: told little memory, they take their turns.
 #[test]
 fn little_memory_for_files_that_unpack_big() {
     let dir = scratch("memory");
@@ -379,7 +488,14 @@ fn little_memory_for_files_that_unpack_big() {
     qoi.extend([0xFD].repeat(runs));
     qoi.push(0xC0 | (rest - 1) as u8);
     qoi.extend([0, 0, 0, 0, 0, 0, 0, 1]);
-    for (name, data) in [("one.bmp", bmp(1)), ("grey.bmp", bmp(8)), ("rle.tga", tga), ("run.qoi", qoi)] {
+    // A sample of its numbers is looked at to open it: 2 million of 24 bytes.
+    let floats: Vec<u8> = (0..1400 * 1400).flat_map(|n| (n as f32).to_le_bytes()).collect();
+    let floats = tiff(&[(0, 1400, 1400, true, 1, &floats)]);
+    // One strip, which each task of the load unpacks for itself (PackBits: runs of 128).
+    let strip = tiff(&[(0, W, H, false, 32773, &[0x81, 77].repeat(W * H * 3 / 128))]);
+    for (name, data) in
+        [("one.bmp", bmp(1)), ("grey.bmp", bmp(8)), ("rle.tga", tga), ("run.qoi", qoi), ("float.tif", floats), ("strip.tif", strip)]
+    {
         let (stem, ext) = name.split_once('.').unwrap();
         std::fs::create_dir_all(dir.join(stem)).unwrap();
         std::fs::write(dir.join(name), &data).unwrap();
@@ -389,7 +505,7 @@ fn little_memory_for_files_that_unpack_big() {
         // (Each takes 60 MB. All at once: 900.)
         let args = [stem, "--to", "jpeg", "--out", "o", "--if-exists", "replace", "--test-workers", "16", "--test-ram", "250000000", "--trace"];
         let (code, out, err) = run(&dir, &args);
-        assert_eq!((code, err.as_str()), (0, ""), "{name}: {out}");
+        assert!(code == 0 && (err.is_empty() || err.starts_with("Note: 16 pictures with more bits")), "{name}: {out}{err}");
         let trace = out.lines().last().unwrap();
         let of = |key: &str| trace.split_once(&format!("\"{key}\":")).and_then(|(_, v)| v.split([',', '}']).next().unwrap().parse::<f64>().ok());
         let peak = of("peak_private_mb").or_else(|| of("peak_ws_mb")).expect("a peak");
@@ -498,7 +614,56 @@ fn names_as_files_not_as_text() {
     let (code, out, err) = run(&dir, &["long", "--to", "png", "--out", "l"]);
     assert_eq!((code, err.as_str()), (0, ""), "{out}");
     assert_eq!(below(&dir.join("l")), [format!("{long}.png")]);
+    // Too long with a number, or with the new ending: the name is cut.
+    for _ in 0..2 {
+        assert_eq!(run(&dir, &["long", "--to", "png", "--out", "l"]).0, 0);
+    }
+    assert_eq!(run(&dir, &["long", "--to", "tiff", "--out", "l"]).0, 0);
+    let cut = &long[..249];
+    assert_eq!(below(&dir.join("l")), [format!("{cut}-2.png"), format!("{cut}-3.png"), format!("{long}.png"), format!("{long}.tif")]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Waits until the program is there to be told to stop: before that nothing of
+/// Ctrl+C reaches it on Windows, and elsewhere it would just end. (A busy
+/// machine takes a second and more to start one.) False: there is no console.
+fn listens(child: &mut std::process::Child) -> bool {
+    let began = Instant::now();
+    loop {
+        match hears(child.id()) {
+            // (Should macOS' ps not tell, five seconds are long enough.)
+            Some(false) if cfg!(target_os = "macos") && began.elapsed() > Duration::from_secs(5) => return true,
+            Some(false) => assert!(began.elapsed() < Duration::from_secs(60) && child.try_wait().unwrap().is_none(), "it never listened"),
+            there => return there.is_some(),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Whether it is on our console; None: we have none.
+#[cfg(windows)]
+fn hears(process: u32) -> Option<bool> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, room: u32) -> u32;
+    }
+    let mut list = [0u32; 4096];
+    // SAFETY: a plain Win32 call that writes no more than there is room for.
+    let n = unsafe { GetConsoleProcessList(list.as_mut_ptr(), list.len() as u32) };
+    (n > 0).then(|| list.contains(&process))
+}
+
+/// Whether it takes care of SIGINT itself.
+#[cfg(unix)]
+fn hears(process: u32) -> Option<bool> {
+    let told = if cfg!(target_os = "linux") {
+        let status = std::fs::read_to_string(format!("/proc/{process}/status")).unwrap_or_default();
+        status.lines().find_map(|l| l.strip_prefix("SigCgt:")).unwrap_or_default().to_string()
+    } else {
+        let out = Command::new("ps").args(["-o", "caught=", "-p", &process.to_string()]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    Some(u64::from_str_radix(told.trim(), 16).is_ok_and(|signals| signals & 1 << (2 - 1) != 0))
 }
 
 #[cfg(windows)]

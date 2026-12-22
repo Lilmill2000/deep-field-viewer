@@ -47,6 +47,7 @@ use dfv_core::api::CoreError;
 
 use crate::budget::ram_for_an_open;
 use crate::error::{Error, ErrorKind};
+use crate::mapped::Mapped;
 use crate::meta::{Meta, Remove};
 use crate::paths::{dirname, long_path};
 use crate::sink::Frame;
@@ -668,6 +669,7 @@ fn steps<'a>(h: &'a Header, req: &Request, out: &Path, ram: Option<u64>, reading
 pub fn save(store: &Arc<Store>, req: &Request, out: &Path, cancel: &AtomicI32) -> Result<Saved, Refusal> {
     written(req.fmt)?;
     let h = store.header();
+    keeps_pictures(h, req, out)?;
     if h.top > 0 {
         return reduced::save(store, req, out, cancel);
     }
@@ -693,6 +695,35 @@ fn written(fmt: &'static SaveFormat) -> Result<(), Refusal> {
     if extra::ready(fmt.key) { Ok(()) } else { Err(Refusal::NotYet(NotYet::Format(fmt.name()))) }
 }
 
+/// Why a file of several pictures isn't saved over: every page that a save
+/// leaves out would be gone.
+const ONLY_THE_FIRST: &str = "The file holds several pictures (pages, or an animation's), and only the first would be \
+    kept. Save under another name, or in another folder.";
+
+/// Whether saving as `out` would replace the very file that was opened, and that
+/// holds more pictures than the one saved.
+fn loses_pictures(h: &Header, req: &Request, out: &Path) -> bool {
+    use crate::small::{nsgif, webp};
+    if !matches!(h.kind, Kind::Tiff | Kind::Png | Kind::Apng | Kind::JpegXl | Kind::Webp | Kind::Gif) || !target::same_file(out, &h.file) {
+        return false;
+    }
+    let holds = |more: fn(&[u8]) -> bool| {
+        Mapped::open(&h.file, req.ram.unwrap_or_else(ram_for_an_open), "picture").is_ok_and(|data| more(&data))
+    };
+    match h.kind {
+        Kind::Tiff => crate::tiff::more_pages(&h.file),
+        Kind::JpegXl => holds(crate::jxl::animated),
+        Kind::Webp => holds(|data| webp::demux(data).is_some_and(|d| d.animated)),
+        Kind::Gif => holds(|data| nsgif::scan(data).count > 1),
+        _ => holds(crate::png::apng::several),
+    }
+}
+
+/// The refusal of that.
+fn keeps_pictures(h: &Header, req: &Request, out: &Path) -> Result<(), Refusal> {
+    if loses_pictures(h, req, out) { Err(Refusal::Words(Error::value(ONLY_THE_FIRST))) } else { Ok(()) }
+}
+
 /// `imaging.export_image(store, out, ...)` for a picture held in `frame`,
 /// which `store` is loading (or has loaded) into. Waits for the load, or
 /// (JPEG, TIFF and JPEG XL on the shortest road, §6) encodes while it runs.
@@ -701,6 +732,7 @@ pub fn export(store: &Store, frame: &Frame, req: &Request, out: &Path, cancel: &
     // 1. The format (the parser has checked the key).
     written(req.fmt)?;
     let h = store.header();
+    keeps_pictures(h, req, out)?;
     if h.top > 0 {
         return reduced::save(store, req, out, cancel);
     }

@@ -2,8 +2,8 @@
 //! was given to show, and the tests post events to the viewer and look at its
 //! back buffer. A second window (`Win::second`) is one of these too: `run`
 //! serves it with the viewer's own, and a test tells it of the pointer and the
-//! keys with `hear`.
-#![allow(dead_code)] // (not all of it has a test yet)
+//! keys with `hear`. Linux and macOS compile with it until L1.
+#![allow(dead_code)] // (not all of it has a test yet; elsewhere than on Windows until L1)
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -61,6 +61,8 @@ pub struct Seen {
     pub captured: bool,
     /// Where the test says the pointer is.
     pub pointer: Option<(i32, i32)>,
+    /// The text in the clipboard: each window's own here, never the user's.
+    pub clipboard: Option<String>,
     pub in_front: bool,
     /// It is maximised (its size the test sets, too).
     pub maximised: bool,
@@ -356,7 +358,13 @@ impl Win {
 
     /// The text in the clipboard.
     pub fn clipboard(self) -> Option<String> {
-        None
+        windows().get(&self.0).and_then(|s| s.clipboard.clone())
+    }
+
+    /// Put `text` into the clipboard. False: it can't be had.
+    pub fn set_clipboard(self, text: &str) -> bool {
+        self.note(|s| s.clipboard = Some(text.into()));
+        true
     }
 
     pub fn title(self, text: &str) {

@@ -157,7 +157,7 @@ fn pillow_starves_on_arithmetic_scans_past_its_first_64_kib() {
 /// time and hides the effect (P5-7 notes, 2026-12-21), so the bench corpus's
 /// photo.jpg (Huffman-coded, same IDCT and colour code) shows it best.
 #[test]
-#[ignore]
+#[ignore = "a measurement"]
 fn measure_the_sse2_hold() {
     use dfv_engine::jpeg::turbo::{hold_simd_to_sse2, simd_held_to_sse2, Layout, Turbo};
     use std::time::Instant;

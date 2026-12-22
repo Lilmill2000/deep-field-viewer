@@ -2,11 +2,12 @@
 //! (PHASE6_DESIGN 4.3). A panel is one `Tree` of nodes, and everything reads
 //! that: layout, drawing, clicks, the Tab key and the screen readers.
 //!
-//! Whoever shows a panel calls `layout::place` when the column's size, the
-//! style, words or what is shown have changed, `paint::draw` to draw, and for
-//! events `focus::{pointer, wheel, key, again, leave, cancel}`, which hand each to
-//! the file of its control and answer with the `Change`s. `tip` draws a node's tip
-//! when asked. R7 fills `access` in.
+//! Whoever shows a panel puts it into a `host::Host`, which takes the window's
+//! events and says what to draw again. It calls `layout::place` when the column's
+//! size, the style, words or what is shown have changed, `paint::draw` to draw,
+//! and for events `focus::{pointer, wheel, key, again, leave, cancel}`, which hand
+//! each to the file of its control and answer with the `Change`s. `tip` draws a
+//! node's tip when asked. R7 fills `access` in.
 #![allow(dead_code)] // (until V12)
 
 pub mod access;
@@ -15,13 +16,14 @@ pub mod button;
 pub mod combo;
 pub mod edit;
 pub mod focus;
+pub mod host;
 pub mod layout;
 pub mod paint;
 pub mod scroll;
 pub mod slider;
 pub mod style;
 #[cfg(test)]
-mod tests;
+pub mod tests;
 pub mod tip;
 
 use std::time::Instant;
@@ -189,6 +191,14 @@ impl Tree {
         self.nodes.iter().position(|n| n.id == id)
     }
 
+    /// What stands in node `id`, where something can be typed; else nothing.
+    pub fn text(&self, id: Id) -> &str {
+        match self.node(id).map(|n| &n.control) {
+            Some(Control::Field { text, .. } | Control::Number { text, .. } | Control::Combo { text, typed: true, .. }) => text,
+            _ => "",
+        }
+    }
+
     /// The group node `i` is in. (It stands before `i`: any other `inside` is
     /// taken for none, so nothing here goes round in circles.)
     pub fn group_of(&self, i: usize) -> Option<usize> {
@@ -259,6 +269,9 @@ pub enum Change {
     Slid(Id, i32),
 }
 
+/// Words for `Letters::draw_all`.
+pub type Line = (Rect, String, [u8; 3], Align);
+
 /// Words measured and drawn: by the system's font (`text`), in tests by
 /// `boxfont`, so that they give the same pixels on every system.
 pub trait Letters {
@@ -266,11 +279,11 @@ pub trait Letters {
     /// The height of a line.
     fn height(&self) -> i32;
     fn draw(&mut self, buf: &mut BackBuffer, r: Rect, s: &str, colour: [u8; 3], align: Align);
-    /// Many lines, each as `draw` draws it at the left: a font that has to get
-    /// ready for that does it once.
-    fn draw_all(&mut self, buf: &mut BackBuffer, lines: &[(Rect, &str, [u8; 3])]) {
-        for &(r, s, colour) in lines {
-            self.draw(buf, r, s, colour, Align::Left);
+    /// Many lines, each as `draw` draws it: a font that has to get ready for that
+    /// does it once.
+    fn draw_all(&mut self, buf: &mut BackBuffer, lines: &[Line]) {
+        for (r, s, colour, align) in lines {
+            self.draw(buf, *r, s, *colour, *align);
         }
     }
 }

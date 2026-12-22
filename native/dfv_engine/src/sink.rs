@@ -830,16 +830,28 @@ mod tests {
         // the OS when first touched (design §3.2): no memset, nothing committed
         // to RAM up front.
         let _alone = crate::room::ALONE.lock().unwrap_or_else(|p| p.into_inner());
-        let started = std::time::Instant::now();
-        let f = Frame::new(32768, 87382).unwrap();
-        let took = started.elapsed();
-        eprintln!("8 GB Frame::new took {:.3} ms", took.as_secs_f64() * 1000.0);
-        assert!(took.as_millis() < 10, "8 GB Frame::new took {took:?}");
-        // The far end is there and zero.
-        let d = f.direct(87381, 87382).unwrap();
-        assert!(d.data.iter().all(|&b| b == 0));
-        drop(d);
-        drop(f);
+        let gives = |gb: &usize| Vec::<u8>::new().try_reserve_exact(gb << 30).is_ok();
+        if cfg!(target_os = "macos") && !gives(&9) {
+            let most = (1..9).rev().find(gives);
+            println!("(It gives {most:?} GB.)\nthis machine doesn't give a program 9 GB at once: skipped");
+            return;
+        }
+        // (In one of five tries, and in no more than the 64 MB before it take to
+        // be written: a busy machine may stop any of them for longer. A memset of
+        // 8 GB takes 128 times that.)
+        assert!((0..5).any(|_| {
+            let started = std::time::Instant::now();
+            std::hint::black_box(vec![1u8; 64 << 20]);
+            let written = started.elapsed();
+            let started = std::time::Instant::now();
+            let f = Frame::new(32768, 87382).unwrap();
+            let took = started.elapsed();
+            eprintln!("8 GB Frame::new took {:.3} ms, 64 MB of writing {:.3}", took.as_secs_f64() * 1000.0, written.as_secs_f64() * 1000.0);
+            // The far end is there and zero.
+            let d = f.direct(87381, 87382).unwrap();
+            assert!(d.data.iter().all(|&b| b == 0));
+            took < written.max(std::time::Duration::from_millis(10))
+        }));
     }
 
     #[test]

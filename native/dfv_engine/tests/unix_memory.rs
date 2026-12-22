@@ -4,8 +4,6 @@
 //!
 //! What must end a process, or changes something for all of it, runs in one of
 //! its own: an ignored test of this file that another one starts (`alone`).
-//! Until S5 the whole engine doesn't link there; `unix/Cargo.toml` builds this
-//! file with the modules it needs.
 
 #![cfg(unix)]
 
@@ -487,7 +485,7 @@ fn kept_by_processors() -> i64 {
 /// The room that is left follows what this program takes, however often it
 /// is asked: a Mac repeats its last answer for a while.
 #[test]
-#[ignore = "run by itself in native.yml: the tests beside it take memory too"]
+#[ignore = "run by itself by ci/run_tests.py: the tests beside it take memory too"]
 fn what_is_left_is_not_an_old_answer() {
     // Other programs take and give as well: one round of these has to be
     // undisturbed. An old answer is 300 MB out in all.
@@ -717,7 +715,7 @@ fn left(pid: u32) -> Vec<PathBuf> {
 #[test]
 fn a_scratch_file_holds_its_bytes_and_leaves_nothing() {
     let len = 5 * MB + 12_345;
-    let p = sys::scratch(len).unwrap();
+    let p = sys::scratch(len, None).unwrap();
     // SAFETY: `len` bytes that are ours until `unmap`.
     unsafe {
         let all = std::slice::from_raw_parts_mut(p, len);
@@ -730,7 +728,7 @@ fn a_scratch_file_holds_its_bytes_and_leaves_nothing() {
         sys::unmap(p, len);
     }
     assert_eq!(left(std::process::id()), Vec::<PathBuf>::new());
-    assert!(sys::scratch(1 << 50).is_err(), "no disk holds a petabyte");
+    assert!(sys::scratch(1 << 50, None).is_err(), "no disk holds a petabyte");
 }
 
 #[test]
@@ -748,7 +746,7 @@ fn a_killed_process_leaves_no_scratch_file() {
 #[ignore = "run by a_killed_process_leaves_no_scratch_file"]
 fn holds_a_scratch_file() {
     let len = 32 * MB;
-    let p = sys::scratch(len).unwrap();
+    let p = sys::scratch(len, None).unwrap();
     // SAFETY: `len` bytes that are ours.
     unsafe { std::ptr::write_bytes(p, 7, len) };
     println!("\nscratch file written");

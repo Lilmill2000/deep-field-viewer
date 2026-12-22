@@ -304,9 +304,11 @@ fn run(file: &[u8], w: usize, h: usize, page: [u8; 3], level: cpu::Level, thread
     let job = Job {
         out: px.as_mut_ptr(),
         stride: pitch as isize,
+        step: 3,
         width: w,
         height: h,
         page,
+        more: None,
         threads,
         band_rows: 0,
         watch: unsafe { Watch::new(std::ptr::null(), None, std::ptr::null_mut()) },
@@ -643,6 +645,44 @@ fn the_stop_flag_stops_it() {
         // (a decode that got through before the flag was set is fine too)
         assert!(code == CANCELLED && rows < 1500 || code == OK && rows == 1500, "code {code}, {rows} rows");
     }
+}
+
+/// Paeth rows are done in twos, and step over every row that a look at the
+/// flag might be due at: it is looked at all the same.
+#[test]
+fn the_stop_flag_is_seen_between_pairs_of_rows() {
+    /// Three rows at a time; the flag is set when the fifth three are asked for.
+    struct Threes<'a>(Vec<u8>, usize, &'a AtomicI32);
+    impl pipe::ChunkSource for Threes<'_> {
+        fn next(&mut self) -> Result<Option<pipe::Parts>, inflate::Error> {
+            self.1 += 1;
+            if self.1 == 5 {
+                self.2.store(1, Ordering::Relaxed);
+            }
+            self.0[0] = if self.1 == 1 { 0 } else { 4 };
+            Ok(Some([(self.0.as_ptr(), self.0.len()), (std::ptr::null(), 0)]))
+        }
+        fn sum_bad(&self) -> bool {
+            false
+        }
+    }
+    let (w, h) = (100, 128);
+    let more = rich::PngMore { alpha: true, sixteen: false };
+    let head = Header { width: w as u32, height: h as u32, bit_depth: 8, color_type: 6, ..Header::default() };
+    let conv = Conv::rich(&head, more).unwrap();
+    let mut rows = vec![0u8; 3 * (4 * w + 1)];
+    rows.iter_mut().step_by(4 * w + 1).for_each(|filter| *filter = 4);
+    let stop = AtomicI32::new(0);
+    let mut out = vec![0u8; 4 * w * h];
+    let mut done = 0;
+    let r = unsafe {
+        let watch = Watch::new(&stop, None, std::ptr::null_mut());
+        let t = Target { dst: out.as_mut_ptr(), stride: 4 * w as isize, step: 4, band: usize::MAX, watch: &watch };
+        let scratch = rows::Scratch::new(&head, &conv, &t).unwrap();
+        rows::decode_rows(&head, &conv, Unfilter::new(crate::cpu::level()), &mut Threes(rows, 0, &stop), &t, scratch, &mut done)
+    };
+    assert_eq!(r, Err(inflate::Error::Cancelled));
+    assert!(done <= 66, "{done} rows");
 }
 
 /// Cut the file anywhere: an error (or, past the last row, a warning), the
@@ -1342,4 +1382,98 @@ fn a_small_pc_inflates_only_big_pictures_in_pieces() {
     assert_eq!(par_min_for(3), 128 << 20);
     assert_eq!(par_min_for(4), 4 << 20);
     assert_eq!(par_min_for(32), 4 << 20);
+}
+
+// ---------------------------------------------------------------------------
+// The rich road: all that the file holds (rich.rs)
+// ---------------------------------------------------------------------------
+
+/// By the book: every sample of the picture, RGB or RGBA; None when 8-bit
+/// RGB holds all of it.
+fn expected_rich(s: &Spec, px: &[u8]) -> Option<(rich::PngMore, Vec<u16>)> {
+    let wide = s.bd == 16;
+    let more = rich::PngMore { alpha: s.trns.is_some() || s.ct >= 4, sixteen: wide };
+    let most = if wide { 0xFFFF } else { 255 };
+    let mut out = Vec::new();
+    for p in px.chunks_exact(s.spp()) {
+        let v = |i: usize| if wide { u16::from_be_bytes([p[2 * i], p[2 * i + 1]]) } else { p[i] as u16 };
+        let key = |n: usize| s.trns.as_ref().is_some_and(|t| (0..n).all(|i| u16::from_be_bytes([t[2 * i], t[2 * i + 1]]) == v(i)));
+        let grey = if s.bd < 8 { v(0) * 255 / ((1 << s.bd) - 1) } else { v(0) };
+        let four = match s.ct {
+            0 => [grey, grey, grey, if key(1) { 0 } else { most }],
+            2 => [v(0), v(1), v(2), if key(3) { 0 } else { most }],
+            3 => {
+                let c = |c: usize| s.palette.get(3 * p[0] as usize + c).copied().unwrap_or(0) as u16;
+                [c(0), c(1), c(2), s.trns.as_ref().and_then(|t| t.get(p[0] as usize).copied()).unwrap_or(255) as u16]
+            }
+            4 => [v(0), v(0), v(0), v(1)],
+            _ => [v(0), v(1), v(2), v(3)],
+        };
+        out.extend_from_slice(&four[..3 + more.alpha as usize]);
+    }
+    (more.alpha || wide).then_some((more, out))
+}
+
+/// Pixel (x, y) as stored, of w x h, in a picture turned as `turn` says.
+fn turned(turn: usize, w: usize, h: usize, x: usize, y: usize) -> usize {
+    let (x, y) = if turn & 1 != 0 { (w - 1 - x, y) } else { (x, y) };
+    let (x, y) = if turn & 2 != 0 { (x, h - 1 - y) } else { (x, y) };
+    if turn & 4 != 0 { x * h + y } else { y * w + x }
+}
+
+#[test]
+fn every_format_keeps_all_it_holds() {
+    let mut files = 0;
+    for (n, (ct, bd)) in FORMATS.into_iter().enumerate() {
+        for (trns, interlace) in [(false, false), (false, true), (true, false), (true, true)] {
+            for (w, h) in [(1, 1), (5, 3), (3, 40), (67, 35)] {
+                let seed = (n * 100 + w) as u64;
+                let mut s = spec(w, h, ct, bd, trns && ct < 4, seed);
+                s.interlace = interlace;
+                let px = samples(&s, seed);
+                let file = make_png(&s, &px, seed);
+                let src = Source::Mem(file.as_ptr(), file.len());
+                let want = expected_rich(&s, &px);
+                let more = unsafe { rich::of_file(&src) }.unwrap_or_else(|_| panic!("no header"));
+                assert_eq!(more, want.as_ref().map(|w| w.0), "{ct} {bd} {trns}");
+                let Some((more, want)) = want else { continue };
+                files += 1;
+                let c = 3 + more.alpha as usize;
+                for (turn, threads) in (0..8).flat_map(|t| [(t, 1), (t, 4)]) {
+                    // Room for a pixel more on each side: nothing is written there.
+                    let mut out = vec![0xC3C3u16; (w * h + 2) * 4];
+                    let place = |x, y| turned(turn, w, h, x, y) as isize;
+                    let (first, size) = (place(0, 0), more.size() as isize);
+                    let job = Job {
+                        out: unsafe { (out.as_mut_ptr() as *mut u8).offset((first + 1) * size) },
+                        step: if w > 1 { place(1, 0) - first } else { 1 } * size,
+                        stride: if h > 1 { place(0, 1) - first } else { 1 } * size,
+                        width: w,
+                        height: h,
+                        page: [9; 3],
+                        more: Some(more),
+                        threads,
+                        band_rows: 0,
+                        watch: unsafe { Watch::new(std::ptr::null(), None, std::ptr::null_mut()) },
+                        level: cpu::level(),
+                        knobs: tiny_pieces(),
+                    };
+                    let done = unsafe { decode(&src, &job, &mut 0) }.map_err(|f| guard(|| Err(f)));
+                    assert_eq!(done, Ok(true), "{ct} {bd} {trns} {interlace} {w} x {h} turn {turn}");
+                    let bytes = unsafe { std::slice::from_raw_parts(out.as_ptr() as *const u8, out.len() * 2) };
+                    let got = |at: usize| if more.sixteen { out[at] } else { bytes[at] as u16 };
+                    let blank = if more.sixteen { 0xC3C3 } else { 0xC3 };
+                    for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
+                        let at = (place(x, y) as usize + 1) * c;
+                        for k in 0..c {
+                            assert_eq!(got(at + k), want[(y * w + x) * c + k], "{ct} {bd} {trns} {interlace} {w} x {h} turn {turn}: {x}, {y}");
+                        }
+                    }
+                    assert!((0..c).all(|k| got(k) == blank && got((w * h + 1) * c + k) == blank), "written outside");
+                }
+            }
+        }
+    }
+    // Of 15 formats, 9 only with a tRNS chunk, 6 without one too; 4 sizes.
+    assert_eq!(files, (9 * 2 + 6 * 4) * 4);
 }

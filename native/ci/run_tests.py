@@ -1,0 +1,237 @@
+"""Builds and runs the tests of dfv_core, dfv_engine and dfv_app, and says how
+many passed, failed and were skipped, and why (native.yml, PHASE6_DESIGN 7.2).
+
+    python3 native/ci/run_tests.py build     builds them; what is built stands in target/quick/tests.json
+    python3 native/ci/run_tests.py run       runs those; exit code 1 when one fails
+    python3 native/ci/run_tests.py pack DIR  copies them where another machine finds them (Windows on Arm
+                                             runs the x86-64 programs: that is what it gets)
+
+`run` takes --report FILE: the same as JSON, for report.py; and --part 1 or 2, for
+a slow machine: the few that take as long as all others together, or those others
+(two machines then share the work). Without the fat LTO of the program that
+ships: on 50 test programs that takes half an hour.
+
+A test that finds no corpus or codec says "...: skipped" in a line of its own;
+one that is for a person or for another test is `#[ignore = "why"]`.
+"""
+import argparse
+import collections
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+NATIVE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+QUICK = os.path.join(NATIVE, "target", "quick")
+LIST = os.path.join(QUICK, "tests.json")
+CRATES = ("dfv_core", "dfv_engine", "dfv_app")
+LIMIT = 900         # seconds for one program; the longest takes 100 on a slow machine
+
+# Half of the time of all: part 1.
+LONG = {"dfv_engine/export_save", "dfv_engine/jp2_life", "dfv_engine/colour"}
+
+# Ignored tests that only want to be alone in their process.
+ALONE = [("dfv_engine/unix_memory", "what_is_left_is_not_an_old_answer")]
+
+# Tests that may fail for a reason that is known and that another item mends: told
+# as a warning and counted by themselves. The list is to be empty.
+KNOWN = {
+    "dfv_engine/jp2_life a_cancel_stops_it": "100 ms on a machine that is slower or stops it (P6-W4b)",
+    "dfv_engine/jp2_life memory_that_runs_out_is_an_error_not_an_abort":
+        "a limit there isn't like memory that runs out, as in tests/clib.rs and tests/raw_beside.rs (P6-W4b)",
+}
+
+RESULT = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)(?:, (.*))?$", re.M)
+
+
+def build():
+    env = {**os.environ, "CARGO_PROFILE_RELEASE_LTO": "off", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16"}
+    args = ["cargo", "test", *(a for c in CRATES for a in ("-p", c)), "--release", "--locked", "--no-run", "--target-dir", QUICK,
+            "--message-format", "json-render-diagnostics", *(["--offline"] if os.environ.get("DFV_OFFLINE") else [])]
+    start = time.monotonic()
+    done = subprocess.run(args, cwd=NATIVE, env=env, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+    if done.returncode:
+        return done.returncode
+    tests, programs = [], []
+    for line in done.stdout.splitlines():
+        m = json.loads(line) if line.startswith("{") else {}
+        if m.get("reason") != "compiler-artifact" or not m.get("executable"):
+            continue
+        program = os.path.relpath(m["executable"], NATIVE).replace(os.sep, "/")
+        folder = os.path.relpath(os.path.dirname(m["manifest_path"]), NATIVE).replace(os.sep, "/")
+        if m["profile"]["test"]:
+            crate = "dfv_core" if folder == "." else folder
+            kind = "" if "test" in m["target"]["kind"] else " (inside)"
+            tests.append({"name": f'{crate}/{m["target"]["name"]}{kind}', "program": program, "folder": folder})
+        else:
+            programs.append(program)
+    tests.sort(key=lambda t: t["name"])
+    with open(LIST, "w", encoding="utf-8") as fh:
+        json.dump({"tests": tests, "programs": programs}, fh, indent=1)
+    print(f"{len(tests)} test programs built in {time.monotonic() - start:.0f} s")
+    return 0
+
+
+def pack(folder):
+    with open(LIST, encoding="utf-8") as fh:
+        made = json.load(fh)
+    size = 0
+    for name in [*(t["program"] for t in made["tests"]), *made["programs"], os.path.relpath(LIST, NATIVE)]:
+        to = os.path.join(folder, name)
+        os.makedirs(os.path.dirname(to), exist_ok=True)
+        shutil.copyfile(os.path.join(NATIVE, name), to)
+        size += os.path.getsize(to)
+    print(f"{len(made['tests'])} test programs and {len(made['programs'])} others, {size / 1e6:.0f} MB")
+    return 0
+
+
+def sections(text):
+    """What each test that passed or failed said: {name: text}."""
+    parts = re.split(r"^---- (\S+) stdout ----\n", text, flags=re.M)
+    return dict(zip(parts[1::2], parts[2::2]))
+
+
+def of_the_crash(program, since):
+    """What macOS noted of a program that it ended: why, and where the thread stood."""
+    folder, reports = os.path.expanduser("~/Library/Logs/DiagnosticReports"), []
+    for _ in range(20 if sys.platform == "darwin" else 0):      # (It is written a few seconds later.)
+        reports = [os.path.join(folder, f) for f in (os.listdir(folder) if os.path.isdir(folder) else ()) if f.startswith(os.path.basename(program)[:20])]
+        reports = [r for r in reports if r.endswith(".ips") and os.path.getmtime(r) >= since]
+        if reports:
+            break
+        time.sleep(1)
+    if not reports:
+        return ""
+    try:
+        with open(max(reports, key=os.path.getmtime), encoding="utf-8") as fh:
+            fh.readline()
+            told = json.load(fh)
+        frames = told["threads"][told.get("faultingThread", 0)]["frames"]
+        return "\n".join(["macOS says:", *(f"  {k}: {json.dumps(told[k])[:300]}" for k in ("exception", "termination", "asi", "vmSummary") if k in told),
+                          *(f"  {told['usedImages'][f['imageIndex']].get('name')} {f.get('symbol', hex(f['imageOffset']))}" for f in frames[:30])]) + "\n"
+    except (KeyError, IndexError, TypeError, ValueError) as e:
+        return f"macOS' report can't be read: {e!r}\n"
+
+
+def the_rest(test, results):
+    """A program that ended in the middle says nothing of the tests it hadn't come to, nor why one
+    before failed: each of those by itself. (more results, what to show)"""
+    listed = subprocess.run([os.path.join(NATIVE, test["program"]), "--list", "--format", "terse"], cwd=os.path.join(NATIVE, test["folder"]),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, encoding="utf-8", timeout=60).stdout
+    found, shows = {}, []
+    for name in re.findall(r"^(\S+): test$", listed, re.M):
+        if name in results and results[name][0] != "failed":
+            continue
+        alone, _, show = run_one(test, ("--exact", name))
+        state, why = alone.get(name, ("failed", ""))
+        if "(the program)" in alone:
+            state, why = "failed", alone["(the program)"][1]
+            show = run_one(test, ("--exact", name, "--nocapture"))[2]       # (What it said before is lost otherwise.)
+        print(f"  by itself: {name} {state} {why}", flush=True)
+        shows += [show] if state == "failed" else []
+        found[name] = ("failed", f"{state} by itself") if name in results else (state, why)
+    return found, "\n".join(shows)
+
+
+def run_one(test, more=()):
+    """(results {test: (state, why)}, seconds, what to show when it failed)."""
+    start, clock = time.monotonic(), time.time()
+    with tempfile.TemporaryFile() as out:
+        try:
+            code = subprocess.run([os.path.join(NATIVE, test["program"]), "--show-output", *more], cwd=os.path.join(NATIVE, test["folder"]),
+                                  stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, timeout=LIMIT).returncode
+        except subprocess.TimeoutExpired:
+            code = f"nothing after {LIMIT} s"
+        out.seek(0)
+        text = out.read().decode("utf-8", "replace").replace("\r\n", "\n")
+    results, said = {}, sections(text)
+    for name, state, why in RESULT.findall(text):
+        if state == "ok":
+            skipped = sorted({line.strip() for line in said.get(name, "").splitlines() if re.search(r"\bskipped$", line.strip())})
+            results[name] = ("skipped", "; ".join(skipped)) if skipped else ("passed", "")
+        else:
+            results[name] = ("failed", "") if state == "FAILED" else ("ignored", why or "no reason given")
+    failed = [n for n, (state, _) in results.items() if state == "failed"]
+    if code != 0 and not (failed and re.search(r"^test result: ", text, re.M)):
+        # It ended in the middle: which test it was, only what it said can tell.
+        show = "\n".join(text.splitlines()[-60:]) + f"\nended with {code}\n" + of_the_crash(test["program"], clock)
+        if not more:
+            found, shows = the_rest(test, results)
+            results.update(found)
+            show += shows
+        results["(the program)"] = ("failed", f"ended with {code}")
+    else:
+        show = "\n".join(f"---- {n}\n{said.get(n, '').strip()}" for n in failed)
+    return results, time.monotonic() - start, show
+
+
+def why_said(why):
+    """The reasons of one kind as one: which file is missing doesn't matter, nor which test runs another."""
+    if re.match(r"run (by|in a child)", why):
+        return "run by another test, in a process of its own"
+    if re.match(r"(a measurement|a timing run|by hand|prints times|writes (files|pictures))", why):
+        return "a measurement, or material for people and other programs: run by hand"
+    if re.search(r"(in the corpus|dfv-bench-data|corpus' JPEGs)", why):
+        return "the bench corpus, or a part of it, isn't on this machine"
+    if "Windows' own profile" in why:
+        return "Windows' own colour profile isn't on this machine (it is Microsoft's: not sent there)"
+    if "meta-made" in why:
+        return "make_meta.py's files aren't on this machine (made by hand: they want OpenCV)"
+    return why
+
+
+def run(report, part):
+    with open(LIST, encoding="utf-8") as fh:
+        tests = json.load(fh)["tests"]
+    os.makedirs(os.path.join(QUICK, "tmp"), exist_ok=True)      # (CARGO_TARGET_TMPDIR; cargo isn't always there)
+    everything, bad = {}, []
+    assert LONG <= {t["name"] for t in tests}, "a test program in LONG has another name now"
+    jobs = [(t, ()) for t in tests if not part or (t["name"] in LONG) == (part == 1)]
+    for test, more in jobs:     # (It grows.)
+        results, seconds, show = run_one(test, more)
+        jobs += [(test, ("--ignored", "--exact", name)) for n, name in ALONE if n == test["name"] and not more and name in results]
+        for name, (state, why) in results.items():
+            whole = f'{test["name"]} {name}'
+            if state == "failed" and whole in KNOWN:
+                results[name] = "known", KNOWN[whole]
+            everything[whole] = results[name]
+        count = collections.Counter(state for state, _ in results.values())
+        if not results and not more:
+            continue        # (Nothing in it is for this system.)
+        print(f'{test["name"]}: {", ".join(f"{n} {state}" for state, n in sorted(count.items()))} in {seconds:.1f} s', flush=True)
+        if count["failed"] or more and not count["passed"] or count["known"]:
+            bad += [test["name"]] if count["failed"] or more and not count["passed"] else []
+            print(f"::group::{test['name']} failed\n{show}\n::endgroup::", flush=True)
+    total = collections.Counter(state for state, _ in everything.values())
+    print(f"\n{total['passed']} passed, {total['failed']} failed, {total['skipped']} skipped in whole or in part, {total['ignored']} ignored, "
+          f"{total['known']} failed for a known reason")
+    for state in ("known", "skipped", "ignored"):
+        for why, n in collections.Counter(why_said(w) for s, w in everything.values() if s == state).most_common():
+            print(f"  {n} {state}: {why}")
+    for name, (state, why) in everything.items():
+        if state in ("failed", "known"):
+            print(f"::{'error' if state == 'failed' else 'warning'}::{name} failed {why}")
+    if report:
+        os.makedirs(os.path.dirname(os.path.abspath(report)), exist_ok=True)
+        with open(report, "w", encoding="utf-8") as fh:
+            json.dump({n: [s, why_said(w)] for n, (s, w) in everything.items()}, fh, indent=0)
+    return 1 if bad or total["failed"] or not total["passed"] else 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("what", choices=("build", "run", "pack"))
+    parser.add_argument("folder", nargs="?")
+    parser.add_argument("--report")
+    parser.add_argument("--part", type=int, choices=(0, 1, 2), default=0)
+    a = parser.parse_args()
+    return build() if a.what == "build" else pack(a.folder) if a.what == "pack" else run(a.report, a.part)
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.exit(main())

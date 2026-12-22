@@ -595,6 +595,11 @@ fn lane(p: &Picture, l: &Layer, i: usize) -> usize {
     i / l.grid.0 * l.tile.1 / p.colour.tile.1
 }
 
+/// A sample by its table; one that is too large (see [`Sample`]) as the largest.
+fn level(levels: &[u8], number: u16) -> u8 {
+    levels[usize::from(number).min(levels.len() - 1)]
+}
+
 /// A layer's decoded tiles as one picture.
 struct Tiles<'a> {
     layer: &'a Layer,
@@ -622,7 +627,7 @@ impl<'a> Tiles<'a> {
             Colours::Grey(levels) => {
                 for (at, part) in self.parts::<T>(0, x, y) {
                     for (px, &v) in out[3 * at..].chunks_exact_mut(3).zip(part) {
-                        px.fill(levels[usize::from(v.number())]);
+                        px.fill(level(levels, v.number()));
                     }
                 }
             }
@@ -632,7 +637,7 @@ impl<'a> Tiles<'a> {
                     for (((px, &g), &b), &r) in out[3 * at..].chunks_exact_mut(3).zip(g).zip(b).zip(r) {
                         let v = [r, g, b].map(Sample::number);
                         px.copy_from_slice(&match &p.colours {
-                            Colours::Plain(levels) => v.map(|v| levels[usize::from(v)]),
+                            Colours::Plain(levels) => v.map(|v| level(levels, v)),
                             _ => reversible(v[1], v[2], v[0], bits),
                         });
                     }
@@ -680,7 +685,7 @@ impl<'a> Tiles<'a> {
     fn cover<T: Sample>(&self, levels: &[u8], x: Range<usize>, y: usize, premultiplied: bool, out: &mut [u8]) {
         for (at, part) in self.parts::<T>(0, x, y) {
             for (px, &a) in out[3 * at..].chunks_exact_mut(3).zip(part) {
-                on_page(px, levels[usize::from(a.number())], premultiplied);
+                on_page(px, level(levels, a.number()), premultiplied);
             }
         }
     }

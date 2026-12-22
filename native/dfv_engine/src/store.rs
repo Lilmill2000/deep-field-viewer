@@ -169,6 +169,12 @@ pub(crate) trait Whole: Send + Sync {
         self.decode(out, cancel, workers)
     }
 
+    /// What `decode` holds besides, however many threads it has and beyond
+    /// what the plan counts (which decides what is refused).
+    fn holds(&self) -> u64 {
+        0
+    }
+
     /// The reader that gave the pixels, when it is not the one the header
     /// names: a GIF libvips opened and could not decode, read by Pillow
     /// instead (`_load_again` sets `how` from the other reader, P5-6).
@@ -1078,6 +1084,22 @@ impl Store {
     /// decode's own frame), beyond the picture: what `work_fit` was given.
     pub fn scratch(&self) -> u128 {
         self.scratch
+    }
+
+    /// The tasks of the load that each take `scratch`.
+    pub fn tasks(&self) -> u32 {
+        match &*self.plan.lock().unwrap_or_else(|p| p.into_inner()) {
+            Some(Plan::Whole { .. } | Plan::Png { .. }) => 1,
+            _ => self.header.stored_size().1.div_ceil(self.header.band_h),
+        }
+    }
+
+    /// What the load holds besides, once (`Whole::holds`).
+    pub fn holds(&self) -> u64 {
+        match &*self.plan.lock().unwrap_or_else(|p| p.into_inner()) {
+            Some(Plan::Whole { decode, .. }) => decode.holds(),
+            _ => 0,
+        }
     }
 
     pub fn status(&self) -> &Status {

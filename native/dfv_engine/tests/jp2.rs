@@ -17,6 +17,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use common::fixture::{self, load, Want, PLENTY};
+use dfv_engine::store::Look;
 use dfv_engine::{colour, messages, ErrorKind, Kind, Store};
 use jpeg2000::{decode, encode, Plane, Spec};
 
@@ -70,6 +71,15 @@ fn plane(dice: &mut Dice, spec: &Spec, dx: u32, dy: u32, bits: u32, signed: bool
     let w = (spec.x1.div_ceil(dx) - spec.x0.div_ceil(dx)) as usize;
     let h = (spec.y1.div_ceil(dy) - spec.y0.div_ceil(dy)) as usize;
     Plane { dx, dy, w, h, bits, signed, data: samples(dice, w, h, bits, signed) }
+}
+
+/// P6-B1's look finds the picture opened, with what its load takes: only a
+/// reader that decodes a file to open it ends a look by its check for room.
+#[test]
+fn a_look_opens_it() {
+    let Ok(Look::Opened(store)) = Store::look(&fixture::dir().join("jp2_rgb.jp2"), PLENTY) else { panic!("not opened") };
+    let hd = store.header();
+    assert!(store.scratch() >= hd.width as u128 * hd.height as u128 * 3 * 2, "{}", store.scratch());
 }
 
 /// A sample as a number from 0 on in 8 bits, as the engine is to show it.

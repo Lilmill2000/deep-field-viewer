@@ -145,7 +145,6 @@ fn rice_big_under(limit: usize, tag: &str) -> String {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "macOS holds no process to a limit")]
 fn a_huge_rice_tile_opens_as_python_within_the_room_its_check_approved() {
     // With the 2 GB budget all the memory there is: Python's picture, and
     // no more memory than the 0.6 * 2e9 the check approved (the tile was
@@ -160,7 +159,6 @@ fn a_huge_rice_tile_opens_as_python_within_the_room_its_check_approved() {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "macOS holds no process to a limit")]
 fn a_huge_rice_tile_short_of_memory_is_a_memory_error() {
     // 400 MB: room for the 256 MB picture, not for the tile's own 256 MB
     // as well. Python's MemoryError, never an abort of the process.

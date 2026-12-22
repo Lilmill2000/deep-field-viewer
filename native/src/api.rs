@@ -8,6 +8,7 @@
 //! the call. Nothing here lets a panic of dfv_core's own out: as in the
 //! exports, it becomes `ERR_INTERNAL`.
 
+pub use crate::png::read::rich::PngMore;
 pub use crate::png::read::PngProbe;
 pub use crate::png::PngInfo;
 
@@ -16,7 +17,7 @@ use crate::affine;
 use crate::jpeg::{dfv_jpeg_count, dfv_jpeg_optimal_table, dfv_jpeg_strip};
 use crate::png::dfv_png_read_slab;
 use crate::png::filter::Pixels;
-use crate::png::{encode, zl};
+use crate::png::{decode, encode, read, zl};
 use crate::pool::Hooks;
 use crate::resize::{self, dfv_resize_rgb8};
 use crate::{dfv_half_rgb8, Fail, CANCELLED, ERR_ARGS, ERR_DATA, ERR_INTERNAL, ERR_IO, ERR_MEMORY, NO_ROOM, OK, WARNED};
@@ -299,6 +300,109 @@ fn png_decode_with(
         WARNED => Ok(PngDone::Warned(last_error())),
         _ => Err((failed(code), rows)),
     }
+}
+
+/// What a PNG holds that 8-bit RGB does not; None: nothing. Rust only, as
+/// everything of the rich road.
+pub fn png_more(data: &[u8]) -> Result<Option<PngMore>, CoreError> {
+    // SAFETY: `data` is a live slice.
+    run(|| unsafe { read::rich::of_file(&read::Source::mem(data.as_ptr(), data.len())?) })
+}
+
+/// The most bytes of rows that a byte of a PNG can unpack to.
+pub const PNG_MOST_INFLATION: u64 = decode::MOST_INFLATION;
+
+/// The samples to fill with a picture that holds more than 8-bit RGB: RGB or
+/// RGBA, of 8 or of 16 bits, as its `PngMore` says.
+#[derive(Debug)]
+pub enum PngInto<'a> {
+    U8(&'a mut [u8]),
+    U16(&'a mut [u16]),
+}
+
+impl PngInto<'_> {
+    /// Where they lie and how many pixels of `more` they are; an error when
+    /// they are of the other size.
+    fn pixels(&mut self, more: PngMore) -> Result<(*mut u8, usize), CoreError> {
+        let (at, bytes, sixteen) = match self {
+            PngInto::U8(s) => (s.as_mut_ptr(), s.len(), false),
+            PngInto::U16(s) => (s.as_mut_ptr().cast(), std::mem::size_of_val(*s), true),
+        };
+        if sixteen != more.sixteen {
+            return Err(CoreError::args("PNG: samples of the wrong size"));
+        }
+        Ok((at, bytes / more.size()))
+    }
+}
+
+/// Decode a PNG with all that it holds (`more`, from `png_more`) into `out`:
+/// the file at `file`, read with buffered reads, or else `data`. `width` and
+/// `height` are its size as stored. `at`, in pixels of `out`: where the first
+/// one goes, how far it is from there to the next in its row, and from a row
+/// to the next, so that a picture stored turned is upright at once. The first
+/// call to `cancel` stops it. Ok(false): decoded, but damaged (as `Warned`).
+#[allow(clippy::too_many_arguments)]
+pub fn png_decode_rich(
+    file: Option<&std::path::Path>,
+    data: &[u8],
+    mut out: PngInto,
+    at: (usize, isize, isize),
+    width: u32,
+    height: u32,
+    more: PngMore,
+    threads: i32,
+    cancel: &AtomicI32,
+) -> Result<bool, CoreError> {
+    let (w, h) = (to_i32("PNG", width)? as i128, to_i32("PNG", height)? as i128);
+    let (start, room) = out.pixels(more)?;
+    // Every place lies between the picture's four corners.
+    let corner = |x: i128, y: i128| (0..room as i128).contains(&(at.0 as i128 + x * at.1 as i128 + y * at.2 as i128));
+    if w * h == 0 || !(corner(0, 0) && corner(w - 1, 0) && corner(0, h - 1) && corner(w - 1, h - 1)) {
+        return Err(CoreError::args(format!("PNG: {w} x {h} pixels do not fit in a buffer of {room}")));
+    }
+    let size = more.size();
+    run(|| {
+        let src = match file {
+            Some(f) => read::Source::Path(f.to_path_buf()),
+            None => read::Source::mem(data.as_ptr(), data.len())?,
+        };
+        // SAFETY: `data` and `cancel` are live; the places lie in `out`
+        // (checked), so these products are smaller than it.
+        unsafe {
+            let at = read::rich::Place { out: start.add(at.0 * size), step: at.1 * size as isize, stride: at.2 * size as isize };
+            read::rich::decode_rich(&src, more, at, w as usize, h as usize, threads, cancel)
+        }
+    })
+}
+
+/// Decode one slab (`png_read_slab`) of a picture of more than 8-bit RGB
+/// into `out`, its rows packed. The file must store what `more` says and
+/// nothing else: colour type 6, or 2 without a tRNS chunk.
+#[allow(clippy::too_many_arguments)]
+pub fn png_read_slab_rich(
+    file: &[u8],
+    slab: (u64, u64),
+    first: bool,
+    rows: u32,
+    width: u32,
+    more: PngMore,
+    mut out: PngInto,
+    cancel: &AtomicI32,
+) -> Result<(), CoreError> {
+    let (w, h) = (to_i32("PNG slab", width)? as usize, to_i32("PNG slab", rows)? as usize);
+    let (start, room) = out.pixels(more)?;
+    if w == 0 || h == 0 || w.checked_mul(h).is_none_or(|n| n > room) {
+        return Err(CoreError::args(format!("PNG slab: {w} x {h} pixels do not fit in a buffer of {room}")));
+    }
+    run(|| {
+        let damaged = |_| Fail::new(ERR_DATA, "This PNG file is damaged (a block of its pixel data).");
+        let mut data = decode::checked_idat(file, slab.0, slab.1).map_err(damaged)?;
+        if first {
+            data = decode::after_zlib_header(data).map_err(damaged)?;
+        }
+        // SAFETY: `out` holds the rows (checked).
+        unsafe { read::rich::read_slab(data, first, h, w, more, start, cancel) }
+    })
 }
 
 /// What `png_scan` finds.

@@ -1624,16 +1624,16 @@ def usual_warning(im, path, scrub, first):
     keeps one list of errors for the whole process, and its colour conversion on
     the pool now and then empties it, or adds to it, before libjpeg's words are
     taken from it: 1 to 8 opens in a hundred warn in other words (the pixels are
-    always the same). One open would record one of those now and then."""
+    always the same), on a full PC up to 40. One open would record one of those
+    now and then: 15 of them, or as many as it takes until one leads by 5."""
     said = [first]
-    for _ in range(14):
+    while len(said) < 15 or 2 * said.count(max(set(said), key=said.count)) < len(said) + 5:
+        if len(said) == 200:
+            raise SystemExit(f"make.py: {os.path.basename(path)}: no usual warning among {said}")
         store = im.ImageStore.open(path, workers=WORKERS, ram=RAM)
         store.done.wait(LOAD_TIMEOUT)
         said.append(scrub(store.warning) if store.warning else store.warning)
-    usual = max(set(said), key=said.count)
-    if said.count(usual) < 10:
-        raise SystemExit(f"make.py: {os.path.basename(path)}: no usual warning among {said}")
-    return usual
+    return max(set(said), key=said.count)
 
 
 def bmp_by_hand(w, h, bits, rows, palette=None, compression=0, header=40, masks=None, size_image=None,
@@ -2245,10 +2245,9 @@ def make_avif_p53(put, np, Image, imagecodecs, adobe):
     transparency, turns, crops, grids, sequences, profiles and film grain,
     each against what Python (libavif, dav1d) makes of it. imagecodecs and
     Pillow write the pictures; the boxes neither writes are added after
-    (bench/heif_edit.py). dfv_engine's tests/avif.rs has the marks: within 2
+    (heif_edit.py). dfv_engine's tests/avif.rs has the marks: within 2
     levels, exact where no matrix is needed (`avif_lossless*`, `avif_grey*`),
     and three files Python itself is further off (GATE1 1.4 item 33)."""
-    sys.path.insert(1, os.path.join(REPO, "bench"))
     import heif_edit as he
 
     H, W = 149, 203                             # halved chroma ends inside a pair both ways
