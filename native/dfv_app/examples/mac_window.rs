@@ -207,6 +207,117 @@ mod window {
         locked: bool,
     }
 
+    /// Each step of a `present` by itself, and one thing at a time done otherwise: what
+    /// is it that takes ten times as long as the copy?
+    unsafe fn steps(layer: &Layer) {
+        use crate::mac_present::Surface;
+        #[derive(Clone, Copy, PartialEq)]
+        enum Write {
+            /// As the program does.
+            Ours,
+            /// As it did: one pixel after the other.
+            ByPixel,
+            /// The system's own copy.
+            Plain,
+            /// A byte of each page.
+            Touch,
+            Nothing,
+        }
+        let (w, h) = (1920, 1080);
+        let mut b = BackBuffer::new(w, h).unwrap();
+        let whole = Rect { x: 0, y: 0, w, h };
+        let small = Rect { x: 611, y: 333, w: 90, h: 24 };
+        let plain = How { options: 0, threads: 1, again: false, locked: false };
+        let l = layer.layer.id() as usize;
+        let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+        // How long: contents given, committed.
+        let show = move |s: usize| {
+            let (transaction, t) = (class(c"CATransaction"), Instant::now());
+            send!(transaction, c"begin"; ());
+            send!(l as Id, c"setContents:", s as Id => Id; ());
+            let given = ms(t);
+            let t = Instant::now();
+            send!(transaction, c"commit"; ());
+            [given, ms(t)]
+        };
+        for (what, write, part, colours, pause, elsewhere) in [
+            ("as the program does", Write::Ours, whole, true, 0.012, false),
+            ("the same colours each time", Write::Ours, whole, false, 0.012, false),
+            ("pixel by pixel", Write::ByPixel, whole, true, 0.012, false),
+            ("the system's copy", Write::Plain, whole, true, 0.012, false),
+            ("the system's copy, the same colours", Write::Plain, whole, false, 0.012, false),
+            ("a byte of each page", Write::Touch, whole, true, 0.012, false),
+            ("nothing written, the other surface shown", Write::Nothing, whole, true, 0.012, false),
+            ("100 ms apart", Write::Ours, whole, true, 0.1, false),
+            ("committed on another thread", Write::Ours, whole, true, 0.012, true),
+            ("a small part", Write::Ours, small, true, 0.012, false),
+        ] {
+            let mut two = [Surface::new(w, h).unwrap(), Surface::new(w, h).unwrap()];
+            let mut n = 0u8;
+            let mut all = Vec::new();
+            for i in 0..46 {
+                n = n.wrapping_add(3);
+                b.fill(part, if colours { [n, 90, 200 - n / 2] } else { [9, 90, 200] });
+                let s = &mut two[i % 2];
+                let whole_time = Instant::now();
+                let pool = Pool::new();
+                let t = Instant::now();
+                match write {
+                    Write::Ours => {
+                        s.stale = vec![if i < 2 { whole } else { part }];
+                        assert!(s.write(&b, &[]));
+                    }
+                    Write::Plain => {
+                        rewrite(s.id(), b.bytes(), w as usize * 4, plain);
+                    }
+                    Write::ByPixel => {
+                        #[link(name = "IOSurface", kind = "framework")]
+                        extern "C" {
+                            fn IOSurfaceLock(surface: Id, options: u32, seed: *mut u32) -> i32;
+                            fn IOSurfaceUnlock(surface: Id, options: u32, seed: *mut u32) -> i32;
+                            fn IOSurfaceGetBaseAddress(surface: Id) -> *mut u8;
+                        }
+                        IOSurfaceLock(s.id(), 0, null_mut());
+                        let to = std::slice::from_raw_parts_mut(IOSurfaceGetBaseAddress(s.id()), b.bytes().len());
+                        for (to, from) in to.chunks_exact_mut(4).zip(b.bytes().chunks_exact(4)) {
+                            let px = u32::from_le_bytes([from[0], from[1], from[2], from[3]]) | 0xff00_0000;
+                            to.copy_from_slice(&px.to_le_bytes());
+                        }
+                        IOSurfaceUnlock(s.id(), 0, null_mut());
+                    }
+                    Write::Touch => touch(s.id()),
+                    Write::Nothing => (),
+                }
+                let written = ms(t);
+                let id = s.id() as usize;
+                let [given, committed] = if elsewhere {
+                    std::thread::spawn(move || {
+                        let _pool = Pool::new();
+                        show(id)
+                    })
+                    .join()
+                    .unwrap()
+                } else {
+                    show(id)
+                };
+                let t = Instant::now();
+                drop(pool);
+                let gone = ms(t);
+                let took = [written, given, committed, gone, ms(whole_time)];
+                wait(pause);
+                if i >= 6 {
+                    all.push(took);
+                }
+            }
+            let of = |i: usize| {
+                let mut v: Vec<f64> = all.iter().map(|a| a[i]).collect();
+                v.sort_by(f64::total_cmp);
+                v[v.len() / 2]
+            };
+            println!("STEPS {what}: written {:.3} ms, given {:.3}, committed {:.3}, let go {:.3}; in all {:.3}", of(0), of(1), of(2), of(3), of(4));
+        }
+    }
+
     /// Of 1920 x 1080 pixels handed over: what takes how long.
     unsafe fn where_it_goes(layer: &Layer) {
         use crate::mac_present::Surface;
@@ -342,6 +453,7 @@ mod window {
         }
         println!("SURFACES {} in turns", layer.surfaces.len());
         where_it_goes(&layer);
+        steps(&layer);
         // The other road, in the same layer.
         let space = srgb().unwrap();
         let mut b = BackBuffer::new(w, h).unwrap();

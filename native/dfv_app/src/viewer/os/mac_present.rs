@@ -61,7 +61,7 @@ const PARTS: usize = 8;
 pub(super) struct Surface {
     surface: Owned,
     /// What of it is older than the window's back buffer.
-    stale: Vec<Rect>,
+    pub(super) stale: Vec<Rect>,
 }
 
 impl Surface {
@@ -95,7 +95,7 @@ impl Surface {
 
     /// Bring what is stale up to date: `buf`, with `over` on top of it. False:
     /// the memory couldn't be had, and it is as stale as before.
-    fn write(&mut self, buf: &BackBuffer, over: &[(Rect, Vec<u8>)]) -> bool {
+    pub(super) fn write(&mut self, buf: &BackBuffer, over: &[(Rect, Vec<u8>)]) -> bool {
         // SAFETY: our own surface; unlocked below.
         let at = unsafe {
             if IOSurfaceLock(self.id(), 0, null_mut()) != 0 {
@@ -135,12 +135,23 @@ fn copy(from: &[u8], w: usize, corner: (i32, i32), to: *mut u8, stride: usize, p
         let from = &from[((y - corner.1 as usize) * w + x - corner.0 as usize) * 4..][..n * 4];
         // SAFETY: a part of the surface, which is locked; each row is one task's only.
         let to = unsafe { std::slice::from_raw_parts_mut((at + y * stride + x * 4) as *mut u8, n * 4) };
-        for (to, from) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
-            // (The buffer's fourth byte is nothing's; to the system it is how opaque a pixel is.)
-            let px = u32::from_le_bytes([from[0], from[1], from[2], from[3]]) | 0xff00_0000;
-            to.copy_from_slice(&px.to_le_bytes());
-        }
+        opaque(from, to);
     });
+}
+
+/// Pixels as they are but for the fourth byte: the buffer's is nothing's, to the
+/// system it is how opaque a pixel is. (Four pixels at a time: half as long as one by
+/// one, which the compiler gathers from single bytes.)
+pub(super) fn opaque(from: &[u8], to: &mut [u8]) {
+    const FOUR: u128 = 0xff00_0000_ff00_0000_ff00_0000_ff00_0000;
+    let rest = from.len() / 16 * 16;
+    for (to, from) in to.chunks_exact_mut(16).zip(from.chunks_exact(16)) {
+        let px = u128::from_le_bytes(from.try_into().unwrap_or_default()) | FOUR;
+        to.copy_from_slice(&px.to_le_bytes());
+    }
+    for (to, from) in to[rest..].chunks_exact_mut(4).zip(from[rest..].chunks_exact(4)) {
+        to.copy_from_slice(&[from[0], from[1], from[2], 255]);
+    }
 }
 
 /// One more part that has changed.
