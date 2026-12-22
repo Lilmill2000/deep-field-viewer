@@ -1,0 +1,646 @@
+//! What the window hears, and the loop: `win32::run` and its window procedure
+//! on winit. The viewer's part of it is `app_start` and `app_events`; here
+//! winit's events become their calls, in the order Windows gives its messages.
+//!
+//! winit hands over all that has come since the last time, then asks what to
+//! wait for (`about_to_wait`): there everything that was posted meanwhile, the
+//! painting and the timers have their turn (`settle`). So ten turns of the wheel
+//! that came at once are one picture.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use ::winit::application::ApplicationHandler;
+use ::winit::data_transfer::{DataTransferId, TypeHint, TypedData};
+use ::winit::dpi::{PhysicalPosition, PhysicalSize};
+use ::winit::event::{ElementState, KeyEvent, MouseButton, StartCause, WindowEvent};
+use ::winit::event_loop::{ActiveEventLoop, AsyncRequestSerial, ControlFlow, DndAction, EventLoop};
+use ::winit::keyboard::ModifiersState;
+use ::winit::window::WindowId;
+
+use super::super::{Cursor, Event, Key, Mods, Msg, Pointer};
+use super::hands::{self, Clicks, Turns};
+use super::place;
+use super::window::{self, other, state, window, wins, with_loop, within, Paint, Posted, State, Win};
+use crate::viewer::app_start::{Start, Traced};
+use crate::viewer::render::{BackBuffer, Rect};
+use crate::viewer::{app_events, steps, with_app};
+
+/// The viewer from its start to its end, with the file named if one was: the
+/// exit code.
+pub fn run(path: Option<PathBuf>) -> i32 {
+    // (While this is the only thread.)
+    #[cfg(target_os = "linux")]
+    let plain = super::super::linux::PlainLocale::begin();
+    // The same order as on Windows: the decode thread first of all.
+    let traced = Traced::begin();
+    let start = Rc::new(Start::read(traced, path));
+    let event_loop = match connect() {
+        Ok(l) => l,
+        Err(why) => {
+            crate::tell(&crate::words::no_screen(&why));
+            return crate::EXIT_NO_WINDOW;
+        }
+    };
+    steps::stamp(steps::Step::Class);
+    #[cfg(target_os = "linux")]
+    drop(plain);
+    window::begin(event_loop.create_proxy());
+    start.make_app();
+    let failed = Rc::new(RefCell::new(None));
+    let ran = event_loop.run_app(Box::new(Handler::new(start.clone(), failed.clone())));
+    window::all_gone();
+    start.end();
+    let failed = failed.take().or_else(|| ran.err().map(words_of));
+    match failed {
+        Some(why) => {
+            crate::tell(&crate::words::no_window(&why));
+            1
+        }
+        None => 0,
+    }
+}
+
+/// The screen's server: Wayland's where there is one, else X11's.
+#[cfg(target_os = "linux")]
+fn connect() -> Result<EventLoop, String> {
+    use super::super::linux::has_keyboard;
+    use ::winit::platform::x11::EventLoopBuilderExtX11;
+
+    let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    let wayland = set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET");
+    let first = match has_keyboard(!wayland).and_then(|()| EventLoop::new().map_err(words_of)) {
+        Err(why) if wayland && set("DISPLAY") => why,
+        done => return done,
+    };
+    // (Wayland is named, but nobody answers: after `sudo`, from a session that
+    // has ended, or without its library.)
+    let x11 = has_keyboard(true).and_then(|()| EventLoop::builder().with_x11().build().map_err(words_of));
+    x11.map_err(|e| format!("{first}; {e}"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn connect() -> Result<EventLoop, String> {
+    EventLoop::new().map_err(words_of)
+}
+
+/// What went wrong, without the place in winit's own code ("os error at
+/// /…/event_loop.rs:234: …") it puts before it.
+fn words_of(e: impl std::fmt::Display) -> String {
+    let all = e.to_string();
+    let words = all.rsplit_once(".rs:").and_then(|(_, rest)| rest.split_once(": ")).map_or(&*all, |(_, words)| words);
+    words.trim_end_matches('.').to_string()
+}
+
+/// What the user's hand does over one window.
+#[derive(Default)]
+struct Hand {
+    /// The buttons held, a bit for each.
+    down: u8,
+    /// It let go of the window while a button was held: the viewer hears of
+    /// that after the release.
+    outside: bool,
+    clicks: Clicks,
+    wheel: Turns,
+}
+
+struct Handler {
+    start: Rc<Start>,
+    /// Why there is no window.
+    failed: Rc<RefCell<Option<String>>>,
+    held: ModifiersState,
+    hands: BTreeMap<isize, Hand>,
+    /// Where the pointer moved to last, not told yet: of many moves that come
+    /// together the viewer hears the last.
+    moved: Option<(Win, i32, i32)>,
+    /// What was dropped, asked for and not here yet.
+    dropped: Option<(Win, DataTransferId)>,
+    /// Ctrl+V asked for the clipboard, and until when that is waited for;
+    /// the keys since then wait in their order.
+    pasting: Option<(AsyncRequestSerial, Instant)>,
+    keys: VecDeque<(Win, Key, Mods, bool)>,
+}
+
+/// The viewer's own window. (A second one has the next number.)
+const FIRST: Win = Win(1);
+
+/// How long everything but the user's hands may go on before winit is asked
+/// for what they did.
+const TURN: Duration = Duration::from_millis(8);
+
+/// How long a paste waits for the program that has the text.
+const PASTE: Duration = Duration::from_secs(1);
+
+impl Handler {
+    fn new(start: Rc<Start>, failed: Rc<RefCell<Option<String>>>) -> Handler {
+        Handler {
+            start,
+            failed,
+            held: ModifiersState::empty(),
+            hands: BTreeMap::new(),
+            moved: None,
+            dropped: None,
+            pasting: None,
+            keys: VecDeque::new(),
+        }
+    }
+
+    /// The window. The first frame is drawn by its own thread meanwhile, for the
+    /// size asked for: nearly always it is the one that comes.
+    fn open(&mut self, el: &dyn ActiveEventLoop) -> Result<(), String> {
+        let start = self.start.clone();
+        let screens = window::screens(el);
+        let mut plan = place::plan(start.saved, &screens, window::x11(el));
+        if let Some(size) = start.test_size {
+            (plan.client, plan.at) = (size, None);
+        }
+        FIRST.made(State::new(plan.client, plan.dpi, &start.title()));
+        state(FIRST, |s| s.normal = start.saved.map(|s| s.normal));
+        start.draw_first(FIRST, || plan.client);
+        let mut look = window::looks(el, &start.title(), plan.client, plan.dpi, None).with_maximized(plan.maximised);
+        if let Some((x, y)) = plan.at {
+            look = look.with_position(PhysicalPosition::new(x, y));
+        }
+        window::opened(FIRST, el.create_window(look).map_err(words_of)?, None);
+        start.created(FIRST);
+        // (It may have another size already: maximised, on Wayland.)
+        app_events::sized(FIRST);
+        window::show_on(FIRST)?;
+        steps::stamp(steps::Step::Dwm);
+        start.before_show(FIRST, || FIRST.client());
+        start.shown(FIRST, true);
+        Ok(())
+    }
+
+    fn mods(&self) -> Mods {
+        hands::mods(self.held)
+    }
+
+    fn hand(&mut self, win: Win) -> &mut Hand {
+        self.hands.entry(win.0).or_default()
+    }
+
+    fn hear(&mut self, win: Win, event: WindowEvent) {
+        if !matches!(event, WindowEvent::PointerMoved { .. }) {
+            self.tell_move();
+        }
+        match event {
+            WindowEvent::RedrawRequested => redraw(win),
+            WindowEvent::SurfaceResized(size) => resized(win, size),
+            WindowEvent::Moved(_) => {
+                state(win, |s| s.shifted = true);
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                let dpi = window::dpi_of(scale_factor);
+                if win.dpi() != dpi {
+                    scaled(win, dpi, None);
+                }
+            }
+            WindowEvent::Occluded(hidden) => {
+                state(win, |s| s.hidden = hidden);
+            }
+            WindowEvent::Focused(front) => {
+                state(win, |s| s.front = front);
+                if !front {
+                    self.hand(win).clicks.forget();
+                }
+                if !second(win) {
+                    app_events::front_changed();
+                }
+            }
+            WindowEvent::CloseRequested => close(win),
+            WindowEvent::ModifiersChanged(m) => self.held = m.state(),
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } if event.state == ElementState::Pressed => self.key(win, &event),
+            WindowEvent::PointerMoved { position, primary: true, .. } => {
+                let (x, y) = pixel(position);
+                state(win, |s| s.pointer = Some((x, y)));
+                if self.moved.is_some_and(|m| m.0 != win) {
+                    self.tell_move();
+                }
+                self.moved = Some((win, x, y));
+            }
+            WindowEvent::PointerEntered { position, primary: true, .. } => {
+                state(win, |s| s.pointer = Some(pixel(position)));
+                self.hand(win).outside = false;
+            }
+            WindowEvent::PointerLeft { primary: true, .. } => self.left(win),
+            WindowEvent::PointerButton { state: is, position, button, primary: true, .. } => {
+                if let Some(b) = button.mouse_button() {
+                    self.button(win, is == ElementState::Pressed, pixel(position), b);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => self.wheel(win, hands::turned(delta, win.dpi() as f64 / 96.0)),
+            WindowEvent::PinchGesture { delta, .. } => self.wheel(win, hands::pinched(delta)),
+            WindowEvent::DragEntered { id, .. } => {
+                with_loop(|el| el.set_valid_dnd_actions(id, &[DndAction::Copy]));
+            }
+            WindowEvent::DragDropped { id, .. } => {
+                let asked = with_loop(|el| el.fetch_data_transfer(id, &TypeHint::UriList).is_ok());
+                self.dropped = (asked == Some(true)).then_some((win, id));
+            }
+            WindowEvent::DataTransferReceived { id, serial, value } => self.received(id, serial, &*value),
+            _ => {}
+        }
+    }
+
+    // -------------------------------------------------------------- the pointer
+
+    fn tell_move(&mut self) {
+        let Some((win, x, y)) = self.moved.take() else { return };
+        let (mods, buttons) = (self.mods(), self.hand(win).down != 0);
+        if second(win) {
+            tell(win, Event::Pointer { what: Pointer::Move, x, y, mods });
+        } else {
+            app_events::moved(win, x, y, buttons, mods);
+        }
+        shape(win);
+    }
+
+    fn button(&mut self, win: Win, down: bool, at: (i32, i32), button: MouseButton) {
+        let bit = match button {
+            MouseButton::Left => 1,
+            MouseButton::Right => 2,
+            MouseButton::Middle => 4,
+            _ => return,
+        };
+        let (left, mods, dpi, (x, y)) = (bit == 1, self.mods(), win.dpi(), at);
+        state(win, |s| s.pointer = Some(at));
+        let hand = self.hand(win);
+        hand.down = if down { hand.down | bit } else { hand.down & !bit };
+        let again = down && left && hand.clicks.press(Instant::now(), at, dpi);
+        if !left {
+            hand.clicks.forget();
+        }
+        if second(win) {
+            if !left {
+                return;
+            }
+            state(win, |s| s.captured = down);
+            let what = match (down, again) {
+                (true, false) => Pointer::Press,
+                (true, true) => Pointer::DoubleClick,
+                (false, _) => Pointer::Release,
+            };
+            tell(win, Event::Pointer { what, x, y, mods });
+        } else if again {
+            app_events::double_clicked(win, x, y, mods);
+        } else if down {
+            app_events::pressed(win, x, y, left, mods);
+        } else {
+            app_events::released(win, x, y, left, mods);
+        }
+        if self.hand(win).outside && state(win, |s| s.captured) != Some(true) {
+            self.left(win);
+        } else {
+            shape(win);
+        }
+    }
+
+    /// The pointer left the window. While a button is held it still tells where
+    /// it is, and the viewer hears of this only after the release. (But Wayland
+    /// says it then only when it took the pointer away, and no release comes.)
+    fn left(&mut self, win: Win) {
+        let (held, taken) = state(win, |s| (s.captured, s.waits)).unwrap_or_default();
+        let hand = self.hand(win);
+        hand.outside = held && hand.down != 0 && !taken;
+        if hand.outside {
+            return;
+        }
+        if taken {
+            hand.down = 0;
+        }
+        if held && second(win) {
+            state(win, |s| s.captured = false);
+        } else if held {
+            win.capture(false);
+        }
+        state(win, |s| s.pointer = None);
+        if second(win) {
+            tell(win, Event::Left);
+        } else {
+            app_events::left();
+        }
+    }
+
+    fn wheel(&mut self, win: Win, turned: f64) {
+        let delta = self.hand(win).wheel.add(turned);
+        let (mods, at) = (self.mods(), state(win, |s| s.pointer).flatten());
+        let Some((x, y)) = at.filter(|_| delta != 0) else { return };
+        if second(win) {
+            tell(win, Event::Wheel { x, y, delta, mods });
+        } else {
+            app_events::wheel(win, x, y, delta, mods);
+        }
+    }
+
+    // -------------------------------------------------------------- the keys
+
+    fn key(&mut self, win: Win, event: &KeyEvent) {
+        let mut mods = self.mods();
+        // (Test only: `modifiers` says Ctrl is down.)
+        mods.ctrl |= with_app(|a| a.ctrl_override) == Some(true);
+        for key in hands::keys(event, self.held, mods.ctrl) {
+            if key == Key::Char('v') && mods.ctrl && self.pasting.is_none() {
+                let asked = with_loop(|el| el.fetch_data_transfer(el.clipboard().ok()??, &TypeHint::Plaintext).ok());
+                self.pasting = asked.flatten().map(|serial| (serial, Instant::now() + PASTE));
+            }
+            self.keys.push_back((win, key, mods, event.repeat));
+        }
+        if self.pasting.is_none() {
+            self.tell_keys(None);
+        }
+    }
+
+    /// The keys that waited, the first of them with the clipboard's text.
+    fn tell_keys(&mut self, mut text: Option<String>) {
+        while let Some((win, key, mods, repeat)) = self.keys.pop_front() {
+            window::PASTED.set(text.take());
+            if second(win) {
+                tell(win, Event::Key { key, mods, repeat });
+            } else {
+                app_events::key(win, key, mods, repeat);
+            }
+            window::PASTED.set(None);
+        }
+    }
+
+    /// What was asked for is here: the clipboard's text or the files dropped.
+    fn received(&mut self, id: DataTransferId, serial: AsyncRequestSerial, value: &dyn TypedData) {
+        // (Not all of it yet: this comes again.)
+        let waits = |e: &std::io::Error| e.kind() == std::io::ErrorKind::WouldBlock;
+        if self.pasting.is_some_and(|p| p.0 == serial) {
+            let text = value.try_as_string();
+            if !text.as_ref().is_err_and(waits) {
+                self.pasting = None;
+                self.tell_keys(text.ok());
+            }
+        } else if let Some((win, _)) = self.dropped.filter(|d| d.1 == id) {
+            let uris = value.try_as_uris();
+            if !uris.as_ref().is_err_and(waits) {
+                self.dropped = None;
+                let files = hands::files(&uris.unwrap_or_default());
+                if !second(win) && !files.is_empty() {
+                    app_events::dropped(files);
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------- the loop
+
+    /// All that waits, before the user's next word: what other threads wait for,
+    /// what was posted, the painting, the timers; then what to wait for.
+    fn settle(&mut self, el: &dyn ActiveEventLoop) {
+        self.tell_move();
+        let end = Instant::now() + TURN;
+        let mut more = true;
+        while more && Instant::now() < end {
+            more = wins().into_iter().any(turn);
+        }
+        if self.pasting.is_some_and(|p| Instant::now() >= p.1) {
+            self.pasting = None;
+            self.tell_keys(None);
+            more = true;
+        }
+        if wins().is_empty() {
+            return el.exit();
+        }
+        for win in wins() {
+            if state(win, |s| s.shifted) == Some(true) {
+                win.note_place();
+            }
+        }
+        let next = wins().into_iter().filter_map(|w| state(w, |s| s.timers.iter().map(|t| t.2).chain(s.size_by).min()).flatten());
+        let next = next.chain(self.pasting.map(|p| p.1)).min();
+        el.set_control_flow(match next {
+            _ if more => ControlFlow::Poll,
+            Some(t) => ControlFlow::WaitUntil(t),
+            None => ControlFlow::Wait,
+        });
+    }
+}
+
+impl ApplicationHandler for Handler {
+    fn new_events(&mut self, _: &dyn ActiveEventLoop, _: StartCause) {}
+
+    fn can_create_surfaces(&mut self, el: &dyn ActiveEventLoop) {
+        if !wins().is_empty() {
+            return;
+        }
+        if let Err(why) = within(el, || self.open(el)) {
+            *self.failed.borrow_mut() = Some(why);
+            wins().into_iter().for_each(window::gone);
+            el.exit();
+        }
+    }
+
+    fn window_event(&mut self, el: &dyn ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let Some(win) = window::win_of(id) {
+            within(el, || self.hear(win, event));
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &dyn ActiveEventLoop) {
+        within(el, || self.settle(el));
+    }
+}
+
+// ------------------------------------------------------------------ one window
+
+/// `win` is not the viewer's own.
+fn second(win: Win) -> bool {
+    win != FIRST
+}
+
+/// Tell a second window. (A call that is under way hears of nothing else.)
+fn tell(win: Win, event: Event) {
+    let Some(inside) = other(win, |o| o.inside.clone()) else { return };
+    if let Ok(mut s) = inside.try_borrow_mut() {
+        s.hear(event);
+    };
+}
+
+fn pixel(p: PhysicalPosition<f64>) -> (i32, i32) {
+    (p.x.floor() as i32, p.y.floor() as i32)
+}
+
+/// The pointer's shape where it is now. (While a button is held the viewer
+/// sees to it by itself.)
+fn shape(win: Win) {
+    if state(win, |s| s.captured) == Some(true) {
+        return;
+    }
+    let shape = match other(win, |o| o.inside.clone()) {
+        Some(inside) => inside.try_borrow().map_or(Cursor::Arrow, |s| s.cursor()),
+        None => app_events::cursor().unwrap_or(Cursor::Arrow),
+    };
+    win.cursor(shape);
+}
+
+/// The system wants the window painted: it has come onto the screen (X11), or
+/// the next picture may be shown (Wayland, which is asked: `to_paint`).
+fn redraw(win: Win) {
+    state(win, |s| {
+        s.asked = false;
+        s.free = true;
+        if !std::mem::replace(&mut s.ready, true) || cfg!(target_os = "linux") && !s.waits {
+            // (What X11 had of it is lost.)
+            s.invalid = vec![None];
+        } else if s.invalid.is_empty() {
+            // Its title bar has changed, and is shown with the window's next
+            // picture: so there is one.
+            s.invalid.push(Some(Rect { x: 0, y: 0, w: 1, h: 1 }));
+        }
+    });
+}
+
+/// The client area has a new size.
+pub(super) fn resized(win: Win, size: PhysicalSize<u32>) {
+    let real = (size.width as i32, size.height as i32);
+    if real.0 <= 0 || real.1 <= 0 {
+        return;
+    }
+    let new = state(win, |s| {
+        s.real = real;
+        s.shifted = true;
+        if s.client == real {
+            s.size_by = None;
+        }
+        // (On its way to another size, asked for: see `State::client`.)
+        let new = s.client != real && s.size_by.is_none();
+        if new {
+            s.client = real;
+        }
+        new
+    });
+    if new == Some(true) {
+        sized(win);
+    }
+}
+
+fn sized(win: Win) {
+    if second(win) {
+        win.invalidate(None);
+    } else {
+        app_events::sized(win);
+    }
+}
+
+/// The window's DPI is another one; with `size` the test pipe asks for that size too.
+pub(super) fn scaled(win: Win, dpi: u32, size: Option<(i32, i32)>) {
+    state(win, |s| s.dpi = dpi);
+    let ask = || {
+        let Some((w, h)) = size.filter(|s| s.0 > 0 && s.1 > 0) else { return };
+        let new = window(win).and_then(|x| x.request_surface_size(PhysicalSize::new(w, h).into()));
+        if let Some(size) = new {
+            resized(win, size);
+        }
+    };
+    if second(win) {
+        ask();
+        win.invalidate(None);
+    } else {
+        app_events::dpi_changed(win, dpi, ask);
+    }
+}
+
+/// Asked to close: a second window goes, the viewer's when it lets it, and the
+/// others with it.
+fn close(win: Win) {
+    if !second(win) {
+        if !app_events::closing() {
+            return;
+        }
+        wins().into_iter().filter(|w| second(*w)).for_each(close);
+    } else {
+        tell(win, Event::Closed);
+    }
+    window::gone(win);
+}
+
+/// The next thing that waits for `win`. False: nothing does.
+fn turn(win: Win) -> bool {
+    if let Some((f, told)) = state(win, |s| s.sent.pop_front()).flatten() {
+        f();
+        let _ = told.send(());
+        return true;
+    }
+    let now = Instant::now();
+    // The size it was to have by now didn't come: it is what it is.
+    let late = state(win, |s| {
+        let late = s.size_by.is_some_and(|t| now >= t);
+        if late {
+            s.size_by = None;
+            s.client = s.real;
+        }
+        late
+    });
+    if late == Some(true) {
+        sized(win);
+        return true;
+    }
+    if state(win, |s| s.urgent) == Some(true) && paint(win) {
+        return true;
+    }
+    if let Some(p) = state(win, |s| s.posted.pop_front()).flatten() {
+        match p {
+            Posted::Msg(Msg::Tool) if second(win) => tell(win, Event::Tool),
+            Posted::Msg(m) => app_events::message(win, m),
+            Posted::Timer(id) => timer(win, id),
+            Posted::Close => close(win),
+        }
+        return true;
+    }
+    if paint(win) {
+        return true;
+    }
+    let due = state(win, |s| {
+        let t = s.timers.iter_mut().filter(|t| t.2 <= now).min_by_key(|t| t.2)?;
+        t.2 = now + Duration::from_millis(t.1.max(1) as u64);
+        Some(t.0)
+    });
+    match due.flatten() {
+        Some(id) => timer(win, id),
+        None => return false,
+    }
+    true
+}
+
+fn timer(win: Win, id: usize) {
+    if second(win) {
+        tell(win, Event::Timer(id));
+    } else {
+        app_events::timer(win, id);
+    }
+}
+
+/// Paint what is to be painted. False: nothing is, or it can't be now.
+fn paint(win: Win) -> bool {
+    if !window::to_paint(win) {
+        return false;
+    }
+    if !second(win) {
+        if !app_events::paint() {
+            // (Busy, or gone: Windows takes such a paint for done, too.)
+            drop(Paint::begin(win));
+        }
+        return true;
+    }
+    let mut paint = Paint::begin(win);
+    let ((w, h), inside) = (win.client(), other(win, |o| (o.inside.clone(), o.buf.take())));
+    let Some((inside, kept)) = inside else { return true };
+    let kept = kept.filter(|b| (b.w, b.h) == (w, h));
+    if kept.is_none() {
+        paint.whole();
+    }
+    let part = paint.part().unwrap_or(Rect { x: 0, y: 0, w, h });
+    if let (Some(mut buf), Ok(mut s)) = (kept.or_else(|| BackBuffer::new(w, h)), inside.try_borrow_mut()) {
+        s.draw(&mut buf, part);
+        paint.show(&buf, &[]);
+        other(win, |o| o.buf = Some(buf));
+    }
+    true
+}

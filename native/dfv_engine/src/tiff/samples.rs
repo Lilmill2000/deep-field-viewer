@@ -264,22 +264,11 @@ pub fn unpredict_float(src: &mut [u8], out: &mut [u8], rows: usize, cols: usize,
         for i in spp..row {
             s[i] = s[i].wrapping_add(s[i - spp]);
         }
-        match size {
-            2 => together::<2>(s, o),
-            4 => together::<4>(s, o),
-            _ => together::<8>(s, o),
-        }
-    }
-}
-
-/// Samples whose bytes lie apart, the most significant ones first.
-fn together<const S: usize>(s: &[u8], o: &mut [u8]) {
-    let n = s.len() / S;
-    // Byte b of a sample in little-endian order is plane S-1-b.
-    let planes: [&[u8]; S] = std::array::from_fn(|b| &s[(S - 1 - b) * n..][..n]);
-    for (k, o) in o.chunks_exact_mut(S).enumerate() {
-        for b in 0..S {
-            o[b] = planes[b][k];
+        for k in 0..wc {
+            for b in 0..size {
+                // Byte b of the sample in little-endian order is plane size-1-b.
+                o[k * size + b] = s[(size - 1 - b) * wc + k];
+            }
         }
     }
 }

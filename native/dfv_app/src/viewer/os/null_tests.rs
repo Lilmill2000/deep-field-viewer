@@ -399,6 +399,21 @@ fn a_second_window() {
     assert_eq!(page.borrow().heard, [Event::Closed]);
 }
 
+/// What the null window shows of `DFV_PICTURE` in a window of `DFV_SIZE` ("WxH"),
+/// written to `DFV_OUT` (BGRX): `ci/window.py` compares a real screen with it.
+#[test]
+#[ignore = "for ci/window.py"]
+fn what_it_shows() {
+    let of = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} says what to do"));
+    let (picture, size) = (PathBuf::from(of("DFV_PICTURE")), of("DFV_SIZE"));
+    let (w, h) = size.split_once('x').map(|(w, h)| (w.parse().unwrap(), h.parse().unwrap())).unwrap();
+    let name = picture.file_name().unwrap().to_string_lossy().into_owned();
+    let v = Viewer::open_at(Some(picture), (w, h), 96);
+    v.until_shown(&name);
+    v.until("the levels drawn from", |a| !a.fallback.iter().any(|f| *f));
+    std::fs::write(of("DFV_OUT"), v.win.seen(|s| s.shown.clone()).unwrap()).unwrap();
+}
+
 /// What it takes to draw the back buffer of a 1920 x 1080 window: the canvas
 /// at another zoom, and both strips with their words. To be run by hand, two
 /// builds in turns: `-- --ignored measure_the_redraw --nocapture`.

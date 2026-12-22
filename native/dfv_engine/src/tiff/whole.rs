@@ -183,7 +183,7 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
     let mut colours = f.colours as usize;
     let mut alpha = f.alpha.map(|a| a as usize);
     if p.photometric == 0 {
-        white_is_zero(&mut raw, dt, bits, spp, alpha);
+        white_is_zero(&mut raw, dt, bits);
     }
     if p.photometric == 6 {
         colours = spp.min(3);
@@ -282,14 +282,12 @@ fn alloc(n: usize) -> Result<Vec<u8>, Refused> {
     Ok(v)
 }
 
-/// MinIsWhite: 0 is white, so the scale is turned over (imaging.py:1084-1086):
-/// `~raw` for bits, `(1 << bits) - 1 - raw` in the type for unsigned numbers,
-/// `-raw` otherwise. Of each pixel's `spp` samples not `alpha`, its opacity,
-/// which Python turns over as well.
-fn white_is_zero(raw: &mut [u8], dt: Dtype, bits: u64, spp: usize, alpha: Option<usize>) {
+/// MinIsWhite: 0 is white, so the scale is turned over, alpha too
+/// (imaging.py:1084-1086): `~raw` for bits, `(1 << bits) - 1 - raw` in the
+/// type for unsigned numbers, `-raw` otherwise.
+fn white_is_zero(raw: &mut [u8], dt: Dtype, bits: u64) {
     let size = dt.size;
-    let colours = |(i, s)| (alpha.is_none() || alpha != Some(i % spp)).then_some(s);
-    for s in raw.chunks_exact_mut(size).enumerate().filter_map(colours) {
+    for s in raw.chunks_exact_mut(size) {
         match (dt.num, size) {
             (Num::Bool, _) => s[0] = (s[0] == 0) as u8,
             (Num::U, _) => {

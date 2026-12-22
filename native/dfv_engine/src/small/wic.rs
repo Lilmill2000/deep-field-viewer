@@ -390,11 +390,10 @@ unsafe fn friendly_name(factory: &IWICImagingFactory, format: &GUID) -> Result<S
 // ---------------------------------------------------------------------------
 
 pub use super::heif::Failed;
-use super::heif::{decoder_memory, kind_from_ext, HeicFacts};
-use super::{decodes, fits_room, later, with_rgb, Decoded, Refused, Samples};
+use super::heif::{kind_from_ext, HeicFacts};
+use super::{check_room, later, Decoded, Refused, Samples};
 use crate::budget::Budget;
 use crate::error::Error;
-use crate::isobmff::Heif;
 use crate::messages;
 use crate::rare::tone::{inks_to_rgb8, Values};
 use crate::store::{Header, RowsDone};
@@ -417,18 +416,10 @@ fn samples(frame: Frame) -> Samples {
 }
 
 /// `_codec_header`'s check for wic_info's shape and dtype: `_check_room(w,
-/// h, channels * itemsize)`. Its refusal is `_check_room`'s TooBig. `own`: what
-/// the codec takes besides, which a look is told (`check_room`).
-fn room_check<'a>(
-    budget: Budget,
-    kind: &'a str,
-    own: impl Fn(usize, usize) -> u64 + Sync + 'a,
-) -> impl Fn(usize, usize, usize, usize) -> Result<(), String> + Sync + 'a {
+/// h, channels * itemsize)`. Its refusal is `_check_room`'s TooBig.
+fn room_check(budget: Budget, kind: &str) -> impl Fn(usize, usize, usize, usize) -> Result<(), String> + Sync + '_ {
     move |w, h, c, bits| {
-        let native = c * bits / 8;
-        // (The least that `how::decodes` counts for the pixels is six bytes each.)
-        let bytes = || w as u128 * h as u128 * with_rgb(native).max(6) as u128 + own(w, h) as u128;
-        fits_room(w, h, native, budget, kind).and_then(|()| decodes(w, h, bytes())).map_err(|r| match r {
+        check_room(w, h, c * bits / 8, budget, kind).map_err(|r| match r {
             Refused::Later(why) | Refused::Said(why) => why,
             Refused::Error(e) => e.reason,
             Refused::Unidentified => "unidentified".into(),
@@ -507,7 +498,7 @@ fn wic_pixels(frame: Frame, kind: Option<&str>) -> Result<(Decoded, String), Ref
 /// camera RAW: the picture and its `how`. (HEIC: `heif::plan`.)
 pub fn read_wic(data: &[u8], ext: &str, budget: Budget) -> Result<(Decoded, String), Refused> {
     let kind = kind_from_ext(ext);
-    let frame = decode(data, room_check(budget, kind.unwrap_or("picture"), |_, _| 0)).map_err(refused)?;
+    let frame = decode(data, room_check(budget, kind.unwrap_or("picture"))).map_err(refused)?;
     let (decoded, label) = wic_pixels(frame, kind)?;
     Ok((decoded, format!("{label} via Windows codecs")))
 }
@@ -517,7 +508,7 @@ pub fn read_wic(data: &[u8], ext: &str, budget: Budget) -> Result<(Decoded, Stri
 /// label is Python's `Decoded.kind` ("ICO", "JPEG XR").
 pub(crate) fn read_wic_words(data: &[u8], ext: &str, budget: Budget) -> Result<(Decoded, String), Refused> {
     let kind = kind_from_ext(ext);
-    let frame = decode(data, room_check(budget, kind.unwrap_or("picture"), |_, _| 0)).map_err(|f| match f {
+    let frame = decode(data, room_check(budget, kind.unwrap_or("picture"))).map_err(|f| match f {
         Failed::TooBig(_) | Failed::Memory => refused(f),
         // imagecodecs' wic_decode asks for frame 0 whatever the count: Windows'
         // JPEG XR codec answers E_INVALIDARG for a file of no frame (found
@@ -733,8 +724,7 @@ unsafe fn heic_in_apartment(ole: &Ole, data: &[u8], facts: &HeicFacts, out: &mut
 pub(super) fn heic_at_open(data: &[u8], header: &Header, budget: Budget) -> Result<(Decoded, String), Error> {
     let ext = crate::sniff::extension(&header.file);
     let kind = kind_from_ext(&ext);
-    let own = |w: usize, h: usize| decoder_memory(Heif::parse(data).ok().as_ref(), w, h);
-    let frame = decode(data, room_check(budget, kind.unwrap_or("picture"), own)).map_err(|f| match f {
+    let frame = decode(data, room_check(budget, kind.unwrap_or("picture"))).map_err(|f| match f {
         Failed::TooBig(why) => Error::too_big(why).final_(),
         Failed::Memory => Error::memory(messages::NO_MEMORY_TO_READ),
         Failed::NotPorted(why) => {

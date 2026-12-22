@@ -32,8 +32,6 @@ pub enum LzwError {
     NoClear,
     /// A code that is not in the table yet (IMCD_LZW_CORRUPT).
     Corrupt,
-    /// `decode_until` was told to stop.
-    Stopped,
 }
 
 impl std::fmt::Display for LzwError {
@@ -41,7 +39,6 @@ impl std::fmt::Display for LzwError {
         f.write_str(match self {
             LzwError::NoClear => "the LZW data does not start with a clear code",
             LzwError::Corrupt => "the LZW data uses a code not yet in its table",
-            LzwError::Stopped => "stopped",
         })
     }
 }
@@ -58,12 +55,6 @@ pub fn old_style(data: &[u8]) -> bool {
 
 /// Decode `data` into `out`; the answer is how many bytes were written.
 pub fn decode(data: &[u8], out: &mut [u8]) -> Result<usize, LzwError> {
-    decode_until(data, out, || false)
-}
-
-/// The same, asking `stop` whenever the table starts anew: every 4,096 codes or so.
-#[inline]
-pub(super) fn decode_until(data: &[u8], out: &mut [u8], stop: impl Fn() -> bool) -> Result<usize, LzwError> {
     if data.is_empty() {
         return Ok(0);
     }
@@ -75,8 +66,8 @@ pub(super) fn decode_until(data: &[u8], out: &mut [u8], stop: impl Fn() -> bool)
     // (start in `out`, length) of codes FIRST..TABLE. Starts are full
     // output positions: a piece can be over 4 GiB, and a u32 start would
     // wrap there and copy the wrong bytes (lengths stay under 4097).
-    let mut start = [0usize; TABLE];
-    let mut len = [0u32; TABLE];
+    let mut start = vec![0usize; TABLE];
+    let mut len = vec![0u32; TABLE];
     let cap = out.len();
     let mut pos = 0usize;
     let old = old_style(data);
@@ -124,9 +115,6 @@ pub(super) fn decode_until(data: &[u8], out: &mut [u8], stop: impl Fn() -> bool)
             break;
         }
         if code == CLEAR {
-            if stop() {
-                return Err(LzwError::Stopped);
-            }
             width = 9;
             next = FIRST;
             prev = None;

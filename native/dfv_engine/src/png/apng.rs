@@ -35,23 +35,6 @@ pub(crate) enum Reader {
     Libvips { cut: bool },
 }
 
-/// Whether a PNG, whatever it is called, holds more pictures than the one that
-/// is read: `acTL` tells the frames, and that one is the first of them only
-/// where an `fcTL` comes before it.
-pub(crate) fn several(data: &[u8]) -> bool {
-    let (mut at, mut frames) = (8usize, 0);
-    while let Some(head) = data.get(at..).filter(|rest| rest.len() >= 12) {
-        match &head[4..8] {
-            b"acTL" => frames = be32(&head[8..]),
-            b"fcTL" => return frames > 1,
-            b"IDAT" => break,
-            _ => {}
-        }
-        at += 12 + be32(head) as usize;
-    }
-    frames > 0
-}
-
 struct Chunk {
     tag: [u8; 4],
     size: u64,
@@ -546,18 +529,6 @@ mod tests {
     }
 
     const ROWS: [u8; 6] = [0, 10, 20, 0, 30, 40];
-
-    #[test]
-    fn one_picture_or_several() {
-        let first = chunk(b"fcTL", &[0; 26]);
-        for (frames, extra, more) in [(0, vec![], false), (1, vec![first.clone()], false), (2, vec![first], true), (1, vec![], true)] {
-            let file = apng(frames, &extra, &zlib(&ROWS));
-            assert_eq!(several(&file), more, "{frames}");
-            // (Cut short, or with a length that leads far out of it.)
-            (0..file.len()).for_each(|n| _ = several(&file[..n]));
-            assert!(!several(&[&file[..8], &[0xFF; 20]].concat()));
-        }
-    }
 
     #[test]
     fn a_sound_apng_is_imagecodecs() {

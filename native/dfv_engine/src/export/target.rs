@@ -10,7 +10,6 @@
 //! holds it keeps the old one. `put_new` puts it in place only where there is
 //! nothing yet.
 
-use std::ffi::OsStr;
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,14 +42,6 @@ pub fn part_path(out: &Path) -> PathBuf {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let run = RUN.get_or_init(|| RandomState::new().hash_one(std::process::id()));
     dirname(out).join(format!("dfv-{run:016x}-{}.part", LAST.fetch_add(1, Ordering::Relaxed) + 1))
-}
-
-/// Whether a file's name is one of `part_path`'s.
-pub fn is_part(name: &OsStr) -> bool {
-    let middle = name.to_str().and_then(|name| name.strip_prefix("dfv-")?.strip_suffix(".part"));
-    middle.and_then(|m| m.split_once('-')).is_some_and(|(run, n)| {
-        run.len() == 16 && run.bytes().all(|b| b.is_ascii_hexdigit()) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
-    })
 }
 
 fn text(p: &Path) -> String {
@@ -112,10 +103,9 @@ pub fn check_there(out: &Path, reading: Option<&Path>) -> Result<(), Error> {
     Ok(())
 }
 
-/// Whether both names are there and are of one file.
+/// Whether both names are the same file's.
 pub(super) fn same_file(a: &Path, b: &Path) -> bool {
-    let (a, b) = (long_path(a), long_path(b));
-    exists(&a) && sys::samefile(&a, &b)
+    sys::samefile(&long_path(a), &long_path(b))
 }
 
 /// `check_target`'s second half: whether a file `out` can be made in its folder.
@@ -201,14 +191,6 @@ pub fn remove(path: &Path) {
             Ok(()) | Err(2) => return,
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
-    }
-}
-
-#[test]
-fn names_of_parts() {
-    assert!(is_part(part_path(Path::new("a/b.png")).file_name().unwrap()));
-    for not in ["dfv-0123456789abcdef-.part", "dfv-0123456789abcde-1.part", "dfv-0123456789abcdeg-1.part", "dfv-0123456789abcdef-1.png"] {
-        assert!(!is_part(not.as_ref()), "{not}");
     }
 }
 
@@ -405,51 +387,22 @@ mod sys {
         };
         match rename_new(part, out) {
             Ok(()) => return Ok(true),
-            // Not on this disk, or not in this system: a second name for the
-            // finished file, which there can't be where one is, and the first
-            // one taken from it.
+            // Not on this disk (a memory card's), or not in this system: the
+            // name is taken first, then given to the finished file.
             Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP | libc::EPERM)) => {}
             Err(e) => return failed(e),
         }
-        match link(part, out) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(part);
-                return Ok(true);
-            }
-            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => return Ok(false),
-            Err(_) => {}
+        if let Err(e) = std::fs::OpenOptions::new().write(true).create_new(true).open(out) {
+            return failed(e);
         }
-        // Nor that (a memory card's disk, some network drives): a file that
-        // another program makes between these two calls is replaced. (To take
-        // the name first with an empty file left that file behind for a
-        // program killed there, in the place of a picture.)
-        if std::fs::symlink_metadata(out).is_ok() {
-            return Ok(false);
-        }
-        std::fs::rename(part, out).map(|()| true).or_else(failed)
-    }
-
-    #[cfg(test)]
-    thread_local! {
-        /// What the disk lacks, for the tests: 1 the rename that never
-        /// replaces, 2 second names too.
-        pub static LACKS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
-    }
-
-    fn link(part: &Path, out: &Path) -> io::Result<()> {
-        #[cfg(test)]
-        if LACKS.get() > 1 {
-            return Err(io::Error::from_raw_os_error(libc::EPERM));
-        }
-        std::fs::hard_link(part, out)
+        std::fs::rename(part, out).map(|()| true).or_else(|e| {
+            let _ = std::fs::remove_file(out);
+            failed(e)
+        })
     }
 
     /// The system's own rename that never replaces.
     fn rename_new(part: &Path, out: &Path) -> io::Result<()> {
-        #[cfg(test)]
-        if LACKS.get() > 0 {
-            return Err(io::Error::from_raw_os_error(libc::EINVAL));
-        }
         let name = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| io::Error::from_raw_os_error(22));
         let (from, to) = (name(part)?, name(out)?);
         // SAFETY: names with their NULs. (Linux: the call itself, as older C
@@ -519,33 +472,6 @@ mod unix_tests {
         assert!(e.reason.ends_with("(No such file or directory). Pick another place to save."), "{e}");
         let e = check_target(&dir.join("x".repeat(300)), None).unwrap_err();
         assert!(e.reason.ends_with("(File name too long). Pick another place to save."), "{e}");
-        // Also on a disk that lacks the rename for it, and at no time is there
-        // an empty or a half-made file of the new name.
-        for lacks in [1, 2] {
-            sys::LACKS.set(lacks);
-            fs::write(&part, b"other").unwrap();
-            assert!(!put_new(&part, &out).unwrap() && fs::read(&out).unwrap() == b"new");
-            let to = dir.join(format!("lacks{lacks}.jpg"));
-            let whole = vec![7u8; 1 << 20];
-            let stop = std::sync::atomic::AtomicBool::new(false);
-            std::thread::scope(|s| {
-                let whole_always = s.spawn(|| {
-                    let mut always = true;
-                    while !stop.load(Ordering::Relaxed) {
-                        always &= fs::metadata(&to).map_or(true, |m| m.len() == whole.len() as u64);
-                    }
-                    always
-                });
-                let put = (0..200).all(|_| {
-                    fs::write(&part, &whole).is_ok()
-                        && put_new(&part, &to).is_ok_and(|put| put && !part.exists())
-                        && fs::remove_file(&to).is_ok()
-                });
-                stop.store(true, Ordering::Relaxed);
-                assert!(put && whole_always.join().unwrap(), "{lacks}");
-            });
-            sys::LACKS.set(0);
-        }
         // The file being read, also under another name for it.
         fs::hard_link(&out, dir.join("b.jpg")).unwrap();
         let e = check_target(&out, Some(&dir.join("b.jpg"))).unwrap_err();

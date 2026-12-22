@@ -77,40 +77,9 @@ pub const ZSTD_UNSURE: &str = "the ZSTD data's literals don't add up";
 /// frames may not hold more than `out.len()` bytes, and a frame's content
 /// checksum, when it has one, must match.
 pub fn zstd(data: &[u8], out: &mut [u8]) -> Result<usize, String> {
-    zstd_until(data, out, || false)
-}
-
-/// The same, asking `stop` before every MiB or so of output.
-pub(super) fn zstd_until(mut data: &[u8], out: &mut [u8], stop: impl Fn() -> bool) -> Result<usize, String> {
-    use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError::SkipFrame};
-    use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
-    use std::io::Read;
+    use ruzstd::decoding::FrameDecoder;
     let mut dec = FrameDecoder::new();
-    // (`FrameDecoder::decode_all`, but for the question)
-    let mut all = || {
-        let mut n = 0;
-        while !data.is_empty() && !stop() {
-            match dec.init(&mut data) {
-                Err(FrameDecoderError::ReadFrameHeaderError(SkipFrame { length, .. })) => {
-                    data = data.get(length as usize..).ok_or(FrameDecoderError::FailedToSkipFrame)?;
-                    continue;
-                }
-                begun => begun?,
-            }
-            while !stop() {
-                dec.decode_blocks(&mut data, BlockDecodingStrategy::UptoBytes(1 << 20))?;
-                n += dec.read(&mut out[n..]).map_err(FrameDecoderError::FailedToDrainDecodebuffer)?;
-                if dec.can_collect() != 0 {
-                    return Err(FrameDecoderError::TargetTooSmall);
-                }
-                if dec.is_finished() {
-                    break;
-                }
-            }
-        }
-        Ok(n)
-    };
-    let n = all().map_err(|e: FrameDecoderError| {
+    let n = dec.decode_all(data, out).map_err(|e| {
         let e = e.to_string();
         if e.contains("DecodedLiteralCountMismatch")
             || (e.contains("DecompressLiteralsError") && e.contains("BitstreamReadMismatch"))
@@ -144,19 +113,8 @@ const SPARE: usize = 64 << 20;
 /// what the stream holds past `out`, or the data past the stream, is not
 /// looked at.
 pub fn lzma(data: &[u8], out: &mut [u8]) -> Result<usize, String> {
-    lzma_until(data, out, usize::MAX, || false)
-}
-
-/// The same, asking `stop` before every `step` bytes of output.
-pub(super) fn lzma_until(data: &[u8], out: &mut [u8], step: usize, stop: impl Fn() -> bool) -> Result<usize, String> {
     let mut stream = LzmaStream::new(data)?;
-    let mut n = 0;
-    for part in out.chunks_mut(step) {
-        if stop() {
-            return Err("stopped".into());
-        }
-        n += stream.read(part)?;
-    }
+    let n = stream.read(out)?;
     stream.end().map(|()| n)
 }
 
@@ -338,20 +296,8 @@ pub const LIBTIFF_ZLIB: &str = "ZLib error: ";
 /// bytes the data does not have, or room `out` does not have, is an error;
 /// output shorter than `out` is not.
 pub fn packbits(data: &[u8], out: &mut [u8]) -> Result<usize, String> {
-    packbits_until(data, out, || false)
-}
-
-/// The same, asking `stop` every 256 KiB of `data`.
-#[inline]
-pub(super) fn packbits_until(data: &[u8], out: &mut [u8], stop: impl Fn() -> bool) -> Result<usize, String> {
-    let (mut i, mut pos, mut ask) = (0usize, 0usize, 0usize);
+    let (mut i, mut pos) = (0usize, 0usize);
     while i < data.len() {
-        if i >= ask {
-            if stop() {
-                return Err("stopped".into());
-            }
-            ask = i + (256 << 10);
-        }
         let n = data[i] as i8;
         i += 1;
         if n >= 0 {
@@ -404,9 +350,6 @@ impl Inflater {
         let r = unsafe {
             z::inflateInit2_(strm.as_mut_ptr(), bits, z::zlibVersion(), std::mem::size_of::<z::z_stream>() as i32)
         };
-        if r == z::Z_MEM_ERROR {
-            return Err(super::jpeg::NO_ROOM.into());
-        }
         if r != z::Z_OK {
             return Err(format!("inflateInit2 gave {r}"));
         }
@@ -456,22 +399,13 @@ impl Drop for Inflater {
 /// `out.len()` bytes; bytes after its end are ignored, and output shorter
 /// than `out` is fine.
 pub fn inflate_zlib_into(data: &[u8], out: &mut [u8]) -> Result<usize, String> {
-    inflate_until(data, out, usize::MAX, || false)
-}
-
-/// The same, asking `stop` before every `step` bytes of output.
-pub(super) fn inflate_until(data: &[u8], out: &mut [u8], step: usize, stop: impl Fn() -> bool) -> Result<usize, String> {
     let mut inf = Inflater::new()?;
     let (mut used, mut made) = (0usize, 0usize);
     let mut spare = [0u8; 1];
     loop {
-        if stop() {
-            return Err("stopped".into());
-        }
         let r = if made < out.len() {
             let before = (used, made);
-            let end = made.saturating_add(step).min(out.len());
-            let r = inf.step(data, &mut used, &mut out[..end], &mut made);
+            let r = inf.step(data, &mut used, out, &mut made);
             if r != z::Z_STREAM_END && r != z::Z_OK && r != z::Z_BUF_ERROR {
                 return Err(zlib_words(r));
             }

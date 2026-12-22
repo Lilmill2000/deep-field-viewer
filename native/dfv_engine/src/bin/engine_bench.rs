@@ -30,7 +30,6 @@ Usage:
   engine_bench [--runs N] [--warmup N] [--threads N] [--ram BYTES]
                [--dump OUT.raw] [--no-check] [--label NAME] [--folder DIR] <file>...
   engine_bench --webp-stages [--runs N] [--warmup N] [--threads N] <file.webp>...
-  engine_bench --rich [--runs N] [--warmup N] [--threads N] [--ram BYTES] <file>...
   engine_bench --frames [--runs N] [--warmup N] [--threads N] [--ram BYTES]
                [--dump OUT.raw] <file>...
 
@@ -47,8 +46,6 @@ Options:
                  PHASE5_DESIGN 4.5): stage one alone, stage two alone on
                  one thread (from rows parsed before, into a frame already
                  faulted in), and the two-stage decode on --threads
-  --rich         the picture with its transparency and all its bits, as a
-                 conversion reads it (PHASE6_DESIGN 6.3)
   --frames       a moving picture's frames (P6-F8), from the opening to the
                  last: what the file says of them; then --runs times (default
                  0) how long each takes. With --dump every frame's canvas,
@@ -72,7 +69,6 @@ struct Args {
     label: Option<String>,
     folder: Option<PathBuf>,
     webp_stages: bool,
-    rich: bool,
     frames: bool,
     files: Vec<PathBuf>,
 }
@@ -103,7 +99,6 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--label" => a.label = Some(value(&mut it, arg)?.clone()),
             "--folder" => a.folder = Some(PathBuf::from(value(&mut it, arg)?)),
             "--webp-stages" => a.webp_stages = true,
-            "--rich" => a.rich = true,
             "--frames" => a.frames = true,
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             s => a.files.push(PathBuf::from(s)),
@@ -546,44 +541,6 @@ fn webp_stages(path: &Path, args: &Args) -> bool {
     true
 }
 
-/// `--rich`: one JSON line for a picture read by `rich::read` (false: an error).
-fn rich_times(path: &Path, args: &Args) -> bool {
-    use dfv_engine::{how::How, rich::read::read};
-    let now = Budget::now();
-    let budget = Budget { ram: args.ram.unwrap_or(now.ram), workers: args.threads.unwrap_or(now.workers) };
-    let (mut total, mut cpu) = (Vec::new(), Vec::new());
-    let mut o = Obj::new();
-    o.put("label", json_str(&path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()))).put("mode", json_str("rich"));
-    let mut got = Ok(None);
-    for i in 0..args.warmup + args.runs.unwrap_or(10) {
-        drop(std::mem::replace(&mut got, Ok(None))); // (the run before's picture first)
-        let (t, c) = (Instant::now(), cpu_seconds());
-        got = identify(&long_path(path))
-            .and_then(|kind| kind.map_or(Ok(None), |kind| read(path, kind, How::default(), false, budget, &std::sync::atomic::AtomicI32::new(0))));
-        if i >= args.warmup {
-            total.push(ms(t, Instant::now()));
-            cpu.push(cpu_seconds() - c);
-        }
-        if got.is_err() {
-            break;
-        }
-    }
-    let (peak_ws, peak_private) = peak_memory();
-    if let Ok(Some(p)) = &got {
-        o.put("width", p.width.to_string()).put("height", p.height.to_string()).put("alpha", p.alpha.to_string()).put("bits", p.bits().to_string());
-    }
-    o.put("error", json_opt_str(got.as_ref().err().map(|e| e.to_string()).as_deref()))
-        .put("total_ms", json_list(&total))
-        .put("median_total_ms", json_num(median(&total)))
-        .put("min_total_ms", json_num(min(&total)))
-        .put("median_cpu_s", json_num(median(&cpu)))
-        .put("peak_ws_mb", json_num(Some(peak_ws as f64 / 1048576.0)))
-        .put("peak_private_mb", json_num(Some(peak_private as f64 / 1048576.0)))
-        .put("threads", budget.workers.to_string());
-    println!("{}", o.line());
-    got.is_ok()
-}
-
 /// `--frames`: one JSON line for a moving picture (false: it could not be opened as one).
 fn frames(path: &Path, args: &Args) -> bool {
     use dfv_engine::anim;
@@ -699,17 +656,10 @@ fn main() -> ExitCode {
         }
     };
     set_damage_check(args.check);
-    if args.webp_stages || args.rich || args.frames {
-        let one = if args.rich {
-            rich_times
-        } else if args.frames {
-            frames
-        } else {
-            webp_stages
-        };
+    if args.webp_stages || args.frames {
         let mut ok = true;
         for path in &args.files {
-            ok &= one(path, &args);
+            ok &= if args.frames { frames(path, &args) } else { webp_stages(path, &args) };
         }
         return if ok { ExitCode::SUCCESS } else { ExitCode::from(1) };
     }

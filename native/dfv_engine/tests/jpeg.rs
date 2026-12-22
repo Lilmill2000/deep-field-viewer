@@ -1041,20 +1041,6 @@ mod whole {
         assert_eq!(max_diff(frame.rows(), &rgb("jpeg_444.jpg")), 0);
     }
 
-    /// The coefficients of a progressive picture are told besides the plan's
-    /// memory: 6 bytes a pixel, less where the colours have fewer.
-    #[test]
-    fn a_progressive_picture_tells_what_it_holds() {
-        for (name, a_pixel) in [("jpeg_444.jpg", 0), ("jpeg_progressive.jpg", 3), ("jpeg_progressive_422_even.jpg", 4)] {
-            let store = Store::open(&fixtures().join(name), PLENTY).unwrap();
-            let h = store.header();
-            let whole = h.width.next_multiple_of(16) as u64 * h.height.next_multiple_of(16) as u64 * a_pixel;
-            let least = h.width as u64 * h.height as u64 * a_pixel;
-            assert!((least..=whole).contains(&store.holds()), "{name}: {}", store.holds());
-            assert_eq!((store.scratch(), store.tasks()), (0, 1));
-        }
-    }
-
     /// A turned picture loaded into a sink that is not a Frame is refused
     /// (design §3.2); an upright one is put row by row into any sink.
     #[test]

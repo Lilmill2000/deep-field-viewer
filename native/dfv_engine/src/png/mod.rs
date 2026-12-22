@@ -16,8 +16,7 @@
 //!   stored turned, is decoded here too, where Python hands it to libvips
 //!   (`how = "PNG via dfv_core"` either way, design §7, §10.6).
 
-pub(crate) mod apng;
-pub(crate) mod rich;
+mod apng;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -140,11 +139,6 @@ pub fn inflate_iccp(payload: &[u8]) -> Option<Vec<u8>> {
 /// returns None. An Err is what Python would raise (a `struct.error` on a
 /// header cut short), which the planner collects.
 pub fn read_png_slabs(data: &[u8]) -> Result<Option<SlabInfo>, Error> {
-    find_slabs(data, (8, 2))
-}
-
-/// The same for a file of the bit depth and colour type `kind`.
-fn find_slabs(data: &[u8], kind: (u8, u8)) -> Result<Option<SlabInfo>, Error> {
     let mut fh = Cursor { data, pos: 0 };
     if fh.read(8) != SIG {
         return Ok(None);
@@ -168,7 +162,7 @@ fn find_slabs(data: &[u8], kind: (u8, u8)) -> Result<Option<SlabInfo>, Error> {
                 }
                 width = be32(d);
                 height = be32(&d[4..]);
-                if (d[8], d[9]) != kind || d[12] != 0 {
+                if (d[8], d[9], d[12]) != (8, 2, 0) {
                     return Ok(None);
                 }
                 fh.skip(4);

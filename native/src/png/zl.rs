@@ -179,18 +179,10 @@ unsafe impl Send for Inflater {}
 
 impl Inflater {
     pub fn new() -> Inflater {
-        Self::try_new().expect("no memory for zlib")
-    }
-
-    /// A decompressor, or NoMemory when zlib cannot get its state.
-    pub fn try_new() -> Result<Inflater, NoMemory> {
         let mut strm = new_stream();
         let r = unsafe { z::inflateInit2_(&mut *strm, -15, z::zlibVersion(), size_of::<z::z_stream>() as i32) };
-        if r == z::Z_MEM_ERROR {
-            return Err(NoMemory);
-        }
         assert_eq!(r, z::Z_OK, "inflateInit2 failed");
-        Ok(Inflater { strm })
+        Inflater { strm }
     }
 
     /// Inflate `input` into `out`; true when it held exactly `out.len()` bytes
@@ -226,52 +218,6 @@ impl Inflater {
             let r = z::inflate(s, z::Z_SYNC_FLUSH);
             fine(r) && s.avail_out == 1 && s.avail_in == 0
         }
-    }
-}
-
-/// One piece of raw deflate, inflated a part at a time.
-pub struct Inflating<'a> {
-    inf: Inflater,
-    data: &'a [u8],
-    /// The end of the stream was seen.
-    over: bool,
-}
-
-impl<'a> Inflating<'a> {
-    pub fn new(data: &'a [u8]) -> Result<Inflating<'a>, NoMemory> {
-        Ok(Inflating { inf: Inflater::try_new()?, data, over: false })
-    }
-
-    /// What `out` is filled to of the stream's next bytes, at most 1 GB.
-    fn go(&mut self, out: &mut [u8]) -> Option<usize> {
-        let s = &mut *self.inf.strm;
-        let (give, room) = (self.data.len().min(1 << 30), out.len().min(1 << 30));
-        s.next_in = self.data.as_ptr() as *mut u8;
-        s.avail_in = give as u32;
-        s.next_out = out.as_mut_ptr();
-        s.avail_out = room as u32;
-        // SAFETY: `strm` was made by `try_new` and never moves (it is boxed);
-        // both runs are live slices of at least the lengths given.
-        let r = unsafe { z::inflate(s, z::Z_SYNC_FLUSH) };
-        self.data = &self.data[give - s.avail_in as usize..];
-        self.over = r == z::Z_STREAM_END;
-        matches!(r, z::Z_OK | z::Z_STREAM_END | z::Z_BUF_ERROR).then(|| room - s.avail_out as usize)
-    }
-
-    /// The next bytes, as many as `out` takes; false when there aren't that many.
-    pub fn fill(&mut self, mut out: &mut [u8]) -> bool {
-        while !out.is_empty() {
-            match self.go(out) {
-                Some(n) if n > 0 => out = &mut out[n..],
-                _ => return false,
-            }
-        }
-        true
-    }
-
-    /// Nothing more comes, and the data holds nothing else (as `Inflater::run`).
-    pub fn ends(&mut self) -> bool {
-        (self.over || self.go(&mut [0]) == Some(0)) && self.data.is_empty()
     }
 }
 

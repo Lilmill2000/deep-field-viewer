@@ -191,8 +191,8 @@ pub fn convert(
 ) -> Done {
     let input = PathBuf::from(&c.input);
     let output = PathBuf::from(&c.output);
-    trace.set("in", json::path(&input));
-    trace.set("out", json::path(&output));
+    trace.set("in", json::str(&input.to_string_lossy()));
+    trace.set("out", json::str(&output.to_string_lossy()));
     trace.set("fmt", json::str(c.format));
     if c.testing.no_overlap {
         trace.set("overlap", json::str("off"));
@@ -203,7 +203,6 @@ pub fn convert(
         return Done::failed(exit, said);
     }
     let fmt = formats::save(c.format).expect("`refused` looked it up");
-    let alone = many.is_none();
     let beside = many.as_ref().is_some_and(|m| m.beside);
     let req = Request { progress, ..request(c, fmt, budget.workers, many) };
     trace.set("threads", req.threads.to_string());
@@ -225,11 +224,6 @@ pub fn convert(
     let h = store.header().clone();
     trace.set("how", json::str(&h.how));
     let read_name = name_of(&h.path);
-    // One that takes a while can be stopped by Ctrl+C also when what it says goes
-    // elsewhere. (Joining the console takes 0.4 ms.)
-    if alone && h.width as u64 * h.height as u64 >= 4_000_000 {
-        console::join();
-    }
     if beside && store.on_disk() {
         // (It would go through the disk, for want of memory that others have.)
         return Done::error(&Error::memory(""), Doing::Read, &read_name);

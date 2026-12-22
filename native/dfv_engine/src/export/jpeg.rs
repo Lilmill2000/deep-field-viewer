@@ -680,14 +680,6 @@ pub(super) fn encode(
 mod tests {
     use super::*;
 
-    /// A disk that fills up, in the words of the PC it is on (Windows' own
-    /// number for it is another).
-    #[test]
-    fn a_full_disk_is_told_of() {
-        let full = std::io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 });
-        assert_eq!(crate::plain_words(&io_error(&full), crate::Doing::Save), crate::messages::DISK_FULL);
-    }
-
     #[test]
     fn quality_scaling_is_libjpegs() {
         assert_eq!(quality_scaling(1), 5000);

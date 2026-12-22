@@ -226,7 +226,7 @@ fn drawn(t: &Tree, area: Rect, style: &Style, letters: &mut dyn Letters) -> Back
     buf
 }
 
-pub fn read_png(file: &Path, (w, h): (usize, usize)) -> Option<Vec<u8>> {
+fn read_png(file: &Path, (w, h): (usize, usize)) -> Option<Vec<u8>> {
     let data = std::fs::read(file).ok()?;
     let head = dfv_core::api::png_probe(&data).ok()?;
     if (head.width as usize, head.height as usize) != (w, h) {
@@ -237,7 +237,7 @@ pub fn read_png(file: &Path, (w, h): (usize, usize)) -> Option<Vec<u8>> {
     got.is_ok().then_some(rgb)
 }
 
-pub fn write_png(file: &Path, (w, h): (usize, usize), rgb: &[u8]) {
+fn write_png(file: &Path, (w, h): (usize, usize), rgb: &[u8]) {
     let mut out = Vec::new();
     // (Filter 0, zlib at its hardest: the smallest for so few colours.)
     dfv_core::api::png_write(&mut out, rgb, w * 3, w as u32, h as u32, None, 0.0, 0, 2, 9, h as u32, 1, &AtomicI32::new(0)).unwrap();
@@ -246,14 +246,9 @@ pub fn write_png(file: &Path, (w, h): (usize, usize), rgb: &[u8]) {
 
 /// The column's pixels of `buf`, against the picture kept as `name`.
 fn compare(buf: &BackBuffer, area: Rect, name: &str) {
-    compare_in("ui/tests", buf, area, name);
-}
-
-/// The same with one kept in another folder of the viewer's.
-pub fn compare_in(dir: &str, buf: &BackBuffer, area: Rect, name: &str) {
     let rgb: Vec<u8> = buf.copy_rect(area).chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
     let size = (area.w as usize, area.h as usize);
-    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/viewer/{dir}/{name}.png"));
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/viewer/ui/tests/{name}.png"));
     if std::env::var_os("DFV_KEEP_SHOTS").is_some() {
         return write_png(&file, size, &rgb);
     }
@@ -2417,7 +2412,7 @@ fn many_lines_are_as_one_by_one() {
         for (name, mut letters) in fonts(&style) {
             let h = letters.height() + 4;
             let lines = ["JPEG 2000 (lossless)", "", "\u{1f30c}\u{e9} \u{d7} and more than there is room for", "PNG"];
-            let lines: Vec<_> = lines.iter().enumerate().map(|(k, s)| (Rect { x: 3, y: k as i32 * h, w: 150, h }, s.to_string(), [230, 60 * k as u8, 90], if k == 3 { Align::Centre } else { Align::Left })).collect();
+            let lines: Vec<_> = lines.iter().enumerate().map(|(k, s)| (Rect { x: 3, y: k as i32 * h, w: 150, h }, *s, [230, 60 * k as u8, 90])).collect();
             let new = || {
                 let mut buf = BackBuffer::new(170, 4 * h).unwrap();
                 buf.fill(Rect { x: 0, y: 0, w: 170, h: 4 * h }, [40, 40, 44]);
@@ -2426,8 +2421,8 @@ fn many_lines_are_as_one_by_one() {
             let (mut all, mut one) = (new(), new());
             letters.draw_all(&mut all, &lines);
             letters.draw_all(&mut all, &[]);
-            for (r, s, c, align) in &lines {
-                letters.draw(&mut one, *r, s, *c, *align);
+            for &(r, s, c) in &lines {
+                letters.draw(&mut one, r, s, c, Align::Left);
             }
             assert!(all.pixels() == one.pixels(), "{name} at {dpi}");
             // (Linux' and macOS' fonts draw nothing until L2 and L3.)
@@ -2438,22 +2433,22 @@ fn many_lines_are_as_one_by_one() {
 
 // ------------------------------------------------------------------ anything at all
 
-pub struct Dice(pub u64);
+struct Dice(u64);
 
 impl Dice {
-    pub fn next(&mut self) -> u64 {
+    fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0
     }
-    pub fn below(&mut self, n: usize) -> usize {
+    fn below(&mut self, n: usize) -> usize {
         (self.next() >> 20) as usize % n
     }
-    pub fn one(&mut self, of: usize) -> bool {
+    fn one(&mut self, of: usize) -> bool {
         self.below(of) == 0
     }
-    pub fn of<T: Clone>(&mut self, all: &[T]) -> T {
+    fn of<T: Clone>(&mut self, all: &[T]) -> T {
         all[self.below(all.len())].clone()
     }
 }
@@ -2504,19 +2499,19 @@ fn random_control(d: &mut Dice) -> Control {
 }
 
 /// A few letters from anywhere in Unicode, or many.
-pub fn random_text(d: &mut Dice) -> String {
+fn random_text(d: &mut Dice) -> String {
     let n = if d.one(9) { d.below(130) } else { d.below(6) };
     (0..n).map(|_| random_letter(d)).collect()
 }
 
-pub fn random_letter(d: &mut Dice) -> char {
+fn random_letter(d: &mut Dice) -> char {
     // Digits and signs; what is put onto the letter before, written to the left,
     // of two units in UTF-16; and all there is.
     let from: (u32, u32) = d.of(&[(0x20, 0x5f), (0x2c, 0x0e), (0x2c, 0x0e), (0x300, 0x70), (0x5d0, 0x90), (0x1f300, 0x400), (0, 0x110000)]);
     char::from_u32(from.0 + d.below(from.1 as usize) as u32).unwrap_or('\u{fffd}')
 }
 
-pub fn random_tree(d: &mut Dice) -> Tree {
+fn random_tree(d: &mut Dice) -> Tree {
     let n = d.below(40);
     let words = ["", "OK", "a few words here", "one_very_long_name_without_a_space_in_it.tif", "two\nlines ", "  ", "\u{1f30c}\u{e9} \u{d7}", "\n\n"];
     let nodes = (0..n).map(|i| Node {

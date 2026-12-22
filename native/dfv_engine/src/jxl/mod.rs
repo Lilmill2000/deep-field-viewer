@@ -59,16 +59,6 @@ pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan),
     Ok((header, Plan::Whole { decode: Box::new(JxlWhole { data, head, ram: budget.ram }), scratch: 0 }))
 }
 
-/// Whether the file is an animation.
-pub(crate) fn animated(data: &[u8]) -> bool {
-    let read = |memory: &Arc<Memory>| {
-        let dec = Decoder::new(data, DEC_BASIC_INFO, memory.clone(), None)?;
-        dec.expect(DEC_BASIC_INFO)?;
-        Ok(dec.basic_info()?.have_animation != 0)
-    };
-    with_memory(64 << 20, read).unwrap_or(false)
-}
-
 /// Python's answer for a file libjxl does not read (`_unreadable`).
 fn unreadable(why: &str) -> Error {
     Error::unreadable(messages::unreadable_kind(Some(NAME)), [format!("imagecodecs: {why}")]).final_()

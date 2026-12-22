@@ -43,13 +43,6 @@ fn picked(tree: &Tree, i: usize) -> (usize, usize, usize) {
     (from.min(at), from.max(at), at)
 }
 
-/// Whether the node with the keyboard has a text to select from: Ctrl+C and
-/// Ctrl+X are its own then.
-pub fn has_text(tree: &Tree) -> bool {
-    let i = tree.focus.and_then(|id| tree.index(id)).filter(|&i| tree.usable(i));
-    i.is_some_and(|i| text_of(&tree.nodes[i].control).is_some())
-}
-
 /// What is selected in the node with the keyboard: what Ctrl+C and Ctrl+X are
 /// about, which `focus::key` leaves to whoever can write to the clipboard.
 pub fn selected(tree: &Tree) -> &str {
@@ -435,12 +428,10 @@ pub(super) fn draw_text(tree: &Tree, i: usize, r: Rect, look: Look, ink: &mut In
     let area = ink.area;
     ink.area = clip(clip(Rect { x: room.x - line, w: room.w + 2 * line, ..words }, r), area);
     ink.words(words, &all, role, Align::Left);
-    ink.flush();
     let cut = ink.area;
     ink.area = clip(Rect { x: start, w: end - start, ..words }, cut);
     ink.fill(ink.area, ink.colour(Role::Highlight));
     ink.words(words, &all, Role::Picked, Align::Left);
-    ink.flush();
     ink.area = cut;
     ink.fill(Rect { x: at, w: line, ..words }, ink.colour(Role::Text));
     ink.area = area;

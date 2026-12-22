@@ -36,7 +36,7 @@ use crate::budget::Budget;
 use crate::error::Error;
 use crate::mapped::Mapped;
 use crate::messages;
-use crate::small::{fits_room, slurp, Refused};
+use crate::small::{check_room, slurp, Refused};
 use crate::store::{Coarse, Header, Plan, RowsDone, Whole};
 use crate::work::run_tasks;
 use crate::{BAND, PAGE, RAM_SHARE};
@@ -65,7 +65,7 @@ pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan),
     if look.width == 0 || look.height == 0 {
         return Err(unreadable("the picture has no pixels"));
     }
-    fits_room(look.width as usize, look.height as usize, 3, budget, NAME).map_err(refused)?;
+    check_room(look.width as usize, look.height as usize, 3, budget, NAME).map_err(refused)?;
     let stream = &data[said.boxes.stream.clone()];
     // Every 2^20 pixels of a picture that isn't blank take a byte and more,
     // five wavelets down: a few bytes that promise a huge one are refused

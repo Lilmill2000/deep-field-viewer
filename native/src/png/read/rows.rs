@@ -1,12 +1,10 @@
-//! From the inflated stream to rows of 8-bit RGB in the caller's buffer (or,
-//! for the rich road, of what rich.rs makes): unfilter, convert the colour
-//! type, de-interlace, report progress.
+//! From the inflated stream to rows of 8-bit RGB in the caller's buffer:
+//! unfilter, convert the colour type, de-interlace, report progress.
 use super::container::{pass_size, Header, A7_DX, A7_DY, A7_XS, A7_YS};
 #[cfg(target_arch = "x86_64")]
 use super::convert;
 use super::inflate::Error;
 use super::pipe::{ChunkSource, Parts, Watch};
-use super::rich::{PngMore, Rich};
 use super::unfilter::Unfilter;
 use crate::cpu::Level;
 use crate::zeroed;
@@ -14,9 +12,6 @@ use crate::zeroed;
 pub struct Target<'a> {
     pub dst: *mut u8,
     pub stride: isize,
-    /// Bytes from a pixel to the next in its row: a pixel's own size, or
-    /// others when the picture is turned as it is decoded (rich.rs).
-    pub step: isize,
     /// Rows in a band (usize::MAX: one call at the end).
     pub band: usize,
     pub watch: &'a Watch,
@@ -41,15 +36,11 @@ enum Kind {
     Gray16(Option<[u8; 2]>),
     Ga8,
     Ga16,
-    /// Not RGB on a page, but all that is there.
-    Rich(Rich),
 }
 
 /// How this file's samples become RGB. What is transparent shows the page.
 pub struct Conv {
     kind: Kind,
-    /// Bytes of a pixel it makes: 3 but for `Rich`.
-    px: usize,
     page: [u8; 3],
     /// The vector routines may be used (the CPU level allows SSSE3).
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
@@ -119,17 +110,12 @@ impl Conv {
             }
             _ => return Err(Error::BadHeader),
         };
-        Ok(Conv { kind, px: 3, page, fast: level >= Level::Sse41 })
+        Ok(Conv { kind, page, fast: level >= Level::Sse41 })
     }
 
-    /// Everything the file holds, as `more` says.
-    pub fn rich(h: &Header, more: PngMore) -> Result<Conv, Error> {
-        Ok(Conv { kind: Kind::Rich(Rich::new(h, more)?), px: more.size(), page: [0; 3], fast: false })
-    }
-
-    /// Are the unfiltered samples the target's bytes already, and in its order?
-    pub fn direct(&self, t: &Target) -> bool {
-        matches!(self.kind, Kind::Rgb8 | Kind::Rich(Rich::Same)) && t.step == self.px as isize
+    /// Are the unfiltered samples RGB bytes already?
+    pub fn direct(&self) -> bool {
+        matches!(self.kind, Kind::Rgb8)
     }
 
     /// The pixels the vector routines do at the start of a row.
@@ -166,10 +152,7 @@ impl Conv {
 
     /// Convert `w` pixels of unfiltered samples to RGB.
     pub fn row(&self, src: &[u8], w: usize, dst: &mut [u8]) {
-        let dst = &mut dst[..w * self.px];
-        if let Kind::Rich(r) = &self.kind {
-            return r.row(src, w, dst);
-        }
+        let dst = &mut dst[..w * 3];
         // The vector routines do most of the row; `x` pixels are done.
         let x = self.row_fast(src, w, dst);
         let dst = &mut dst[x * 3..];
@@ -275,7 +258,6 @@ impl Conv {
                     d[2] = over(s[0], s[2], page[2]);
                 }
             }
-            Kind::Rich(_) => {}
         }
     }
 }
@@ -386,47 +368,19 @@ pub struct Scratch {
     /// of RGB rows unfilter straight into the caller's picture and only use
     /// the second: the row of zeros above the first row.
     rows: [Vec<u8>; 2],
-    /// One converted row, for the passes of an interlaced picture; `TURNED`
-    /// of them for a picture that is turned.
+    /// One row of RGB, for the passes of an interlaced picture.
     tmp: Vec<u8>,
 }
 
-/// Rows put in place together when a row of the file is a column of the
-/// picture (or runs backwards): each column's pixels lie together then.
-const TURNED: usize = 16;
-
 impl Scratch {
-    pub fn new(h: &Header, conv: &Conv, t: &Target) -> Result<Scratch, Error> {
+    pub fn new(h: &Header, conv: &Conv) -> Result<Scratch, Error> {
         let row_of_zeros = |n: usize| zeroed(n).map_err(|_| Error::NoMemory);
         let rb = h.row_bytes(h.width as usize);
-        let tmp = if h.interlace != 0 { 1 } else if t.step == conv.px as isize { 0 } else { TURNED };
-        Ok(Scratch {
-            rows: [row_of_zeros(if h.interlace == 0 && conv.direct(t) { 0 } else { rb })?, row_of_zeros(rb)?],
-            tmp: row_of_zeros((h.width as usize * conv.px).checked_mul(tmp).ok_or(Error::NoMemory)?)?,
-        })
-    }
-}
-
-/// Put packed rows of `w` pixels in place: pixel `x` of row `j` at
-/// `at + j * stride + x * step`.
-///
-/// # Safety
-/// Those places must be writable for a pixel of `px` bytes each.
-unsafe fn place(px: usize, rows: &[u8], w: usize, at: *mut u8, step: isize, stride: isize) {
-    unsafe fn sized<const PX: usize>(rows: &[u8], w: usize, at: *mut u8, step: isize, stride: isize) {
-        let n = rows.len() / (w * PX);
-        for x in 0..w {
-            for j in 0..n {
-                // SAFETY: inside `rows`; the place is the caller's word.
-                std::ptr::copy_nonoverlapping(rows.as_ptr().add((j * w + x) * PX), at.offset(j as isize * stride + x as isize * step), PX);
-            }
+        if h.interlace == 0 {
+            Ok(Scratch { rows: [row_of_zeros(if conv.direct() { 0 } else { rb })?, row_of_zeros(rb)?], tmp: Vec::new() })
+        } else {
+            Ok(Scratch { rows: [row_of_zeros(rb)?, row_of_zeros(rb)?], tmp: row_of_zeros(h.width as usize * 3)? })
         }
-    }
-    match px {
-        3 => sized::<3>(rows, w, at, step, stride),
-        4 => sized::<4>(rows, w, at, step, stride),
-        6 => sized::<6>(rows, w, at, step, stride),
-        _ => sized::<8>(rows, w, at, step, stride),
     }
 }
 
@@ -434,58 +388,36 @@ unsafe fn place(px: usize, rows: &[u8], w: usize, at: *mut u8, step: isize, stri
 /// are complete, whatever happens.
 ///
 /// # Safety
-/// `t.dst` must be writable for `h.height` rows of `h.width` pixels of
-/// `conv`'s size, `t.stride` bytes apart and their pixels `t.step`, and the
-/// CPU must support `unf`'s and `conv`'s level.
-/// `scratch` must have been made for this header, `conv` and `t`.
+/// `t.dst` must be writable for `h.height` rows of `h.width * 3` bytes,
+/// `t.stride` bytes apart, and the CPU must support `unf`'s and `conv`'s level.
+/// `scratch` must have been made for this header and `conv`.
 pub unsafe fn decode_rows(h: &Header, conv: &Conv, unf: Unfilter, src: &mut dyn ChunkSource, t: &Target,
                           scratch: Scratch, rows_done: &mut u32) -> Result<(), Error> {
     let w = h.width as usize;
     let hgt = h.height as usize;
     let bpp = h.bpp();
     let rb = h.row_bytes(w);
-    let px = conv.px;
     let Scratch { rows: mut scratch, mut tmp } = scratch;
     let mut stream = Stream { src, parts: [(std::ptr::null(), 0), (std::ptr::null(), 0)], pi: 1, strad: Vec::new() };
     let mut bands = Bands { t, y0: 0 };
     // Row `y` of the caller's picture (`y < hgt`, see this function's contract).
     let dst_row = |y: usize| -> *mut u8 { unsafe { t.dst.offset(y as isize * t.stride) } };
     // A stop asked for from another thread is seen within this many rows even
-    // when no band is due (the bands of an interlaced picture come last): 64,
-    // or a MiB of them.
-    let look = ((1 << 20) / (rb + 1)).clamp(1, 64);
+    // when no band is due (the bands of an interlaced picture come last).
+    const LOOK: usize = 64;
     if h.interlace == 0 {
-        let direct = conv.direct(t);
-        // Row `y`, unfiltered, becomes the picture's: at once, or with the
-        // rows around it.
-        let mut put = |row: &[u8], y: usize| {
-            if t.step == px as isize {
-                // SAFETY: `w` pixels of the picture's row `y`.
-                conv.row(row, w, unsafe { std::slice::from_raw_parts_mut(dst_row(y), w * px) });
-                return;
-            }
-            let i = y % TURNED;
-            conv.row(row, w, &mut tmp[i * w * px..]);
-            if i + 1 == TURNED || y + 1 == hgt {
-                // SAFETY: rows `y - i` to `y` of the picture.
-                unsafe { place(px, &tmp[..(i + 1) * w * px], w, dst_row(y - i), t.step, t.stride) };
-            }
-        };
+        let direct = conv.direct();
         // Rows that need converting are unfiltered into two rows of scratch
         // by turns (each is the row above for the next); RGB rows go straight
-        // into the picture, where `rb == w * px`. Above the first row there is
+        // into the picture, where `rb == w * 3`. Above the first row there is
         // a row of zeros: the second row of scratch as it starts out, or, for
         // RGB rows, a row made for it (as long as a row of the picture).
         let mut prev_ptr: *const u8 = scratch[1].as_ptr();
         let pairs = unf.pairs(bpp, rb);
-        let (mut y, mut looks) = (0, 0);
+        let mut y = 0;
         while y < hgt {
-            // (Rows done in twos step over a row that is a multiple of `look`.)
-            if y >= looks {
-                looks = y + look;
-                if t.watch.stopped() {
-                    return Err(Error::Cancelled);
-                }
+            if y % LOOK == 0 && t.watch.stopped() {
+                return Err(Error::Cancelled);
             }
             // SAFETY: `take` gives `rb + 1` readable bytes: the filter type and the row.
             let row = stream.take(rb + 1)?;
@@ -505,8 +437,8 @@ pub unsafe fn decode_rows(h: &Header, conv: &Conv, unf: Unfilter, src: &mut dyn 
                     unsafe { unf.paeth_rows2(bpp, prev_ptr, row.add(1), out_ptr, row1.add(1), out1, rb) };
                     if !direct {
                         // the second row took the place of the row above the first
-                        put(&scratch[y & 1], y);
-                        put(&scratch[(y + 1) & 1], y + 1);
+                        conv.row(&scratch[y & 1], w, unsafe { std::slice::from_raw_parts_mut(dst_row(y), w * 3) });
+                        conv.row(&scratch[(y + 1) & 1], w, unsafe { std::slice::from_raw_parts_mut(dst_row(y + 1), w * 3) });
                     }
                     prev_ptr = out1;
                     y += 2;
@@ -522,7 +454,7 @@ pub unsafe fn decode_rows(h: &Header, conv: &Conv, unf: Unfilter, src: &mut dyn 
                 return Err(Error::Corrupt);
             }
             if !direct {
-                put(out, y);
+                conv.row(out, w, unsafe { std::slice::from_raw_parts_mut(dst_row(y), w * 3) });
             }
             prev_ptr = out_ptr;
             y += 1;
@@ -541,7 +473,7 @@ pub unsafe fn decode_rows(h: &Header, conv: &Conv, unf: Unfilter, src: &mut dyn 
         // Above a pass's first row there are zeros.
         scratch[1][..prb].fill(0);
         for j in 0..ph {
-            if j % look == 0 && t.watch.stopped() {
+            if j % LOOK == 0 && t.watch.stopped() {
                 return Err(Error::Cancelled);
             }
             // SAFETY: `take` gives `prb + 1` readable bytes.
@@ -562,10 +494,12 @@ pub unsafe fn decode_rows(h: &Header, conv: &Conv, unf: Unfilter, src: &mut dyn 
             // SAFETY: pass pixel i lies at column `xs + i * dx`, which is below
             // `w` for every i below `pw` (that is how `pw` is worked out), in
             // row `y < hgt`.
-            if dx == 1 && t.step == px as isize {
-                unsafe { std::ptr::copy_nonoverlapping(tmp.as_ptr(), drow, pw * px) };
+            if dx == 1 {
+                unsafe { std::ptr::copy_nonoverlapping(tmp.as_ptr(), drow, pw * 3) };
             } else {
-                unsafe { place(px, &tmp[..pw * px], pw, drow.offset(xs as isize * t.step), dx as isize * t.step, 0) };
+                for (i, px) in tmp[..pw * 3].chunks_exact(3).enumerate() {
+                    unsafe { std::ptr::copy_nonoverlapping(px.as_ptr(), drow.add((xs + i * dx) * 3), 3) };
+                }
             }
             if p == 6 {
                 // the last pass fills the odd rows, in order: rows up to here are final
