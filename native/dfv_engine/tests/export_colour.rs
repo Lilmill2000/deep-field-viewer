@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use common::{sha256, Json, Parser};
+use common::{fixture, sha256, Json, Parser};
 use dfv_engine::colour::profile_is_srgb;
 use dfv_engine::export::colour_plan::{colour_plan, srgb_profile_bytes, Colour, Embed};
 use dfv_engine::export::formats;
@@ -59,12 +59,17 @@ fn colour_plan_like_python() {
     let mut profiles: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for name in list(j.at("profiles")) {
         let name = name.str().unwrap();
-        profiles.insert(name.into(), read(&format!("profiles/{name}.icc")));
+        if !fixture::windows_own(&dir().join(format!("profiles/{name}.icc"))) {
+            profiles.insert(name.into(), read(&format!("profiles/{name}.icc")));
+        }
     }
     profiles.insert(String::new(), Vec::new());
     let (mut equal, mut unsure) = (0, BTreeMap::<String, usize>::new());
     for case in list(j.at("cases")) {
         let key = case.at("profile").str().map(str::to_string);
+        if key.as_ref().is_some_and(|k| !profiles.contains_key(k)) {
+            continue;
+        }
         let icc = key.as_ref().map(|k| profiles[k].as_slice());
         let colour = match case.at("colour").str().unwrap() {
             "srgb" => Colour::Srgb,

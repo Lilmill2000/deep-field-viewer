@@ -14,7 +14,7 @@
 //! `cargo check` can look at the code for any target (`build_app.ps1 -Check`).
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::{env, fs};
 
 /// Each source and the libraries it gives, users before what they use: GNU
@@ -97,10 +97,7 @@ fn check(dir: &Path, libs: &[&str], sources: &HashMap<String, Source>) {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=DFV_CHECK_ONLY");
-    let here = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    // (tests/unix uses this file too, two folders further down.)
-    let third_party = here.ancestors().map(|d| d.join("third_party")).find(|d| d.join("sources.toml").is_file());
-    let third_party = third_party.expect("native/third_party");
+    let third_party = Path::new(&env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("..").join("third_party");
     let list = third_party.join("sources.toml");
     println!("cargo:rerun-if-changed={}", list.display());
     if env::var_os("DFV_CHECK_ONLY").is_some_and(|v| v == "1") {

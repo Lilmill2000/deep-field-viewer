@@ -338,7 +338,7 @@ mod tests {
     /// level), the time to write every byte once (fill=1, as a load and the
     /// level builder do), and the process's peak working set and private bytes.
     #[test]
-    #[ignore]
+    #[ignore = "a measurement"]
     fn measure_against_alloc_zeroed() {
         use std::alloc::{alloc_zeroed, dealloc, Layout};
         use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};

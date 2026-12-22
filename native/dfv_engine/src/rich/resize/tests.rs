@@ -2,6 +2,9 @@
 //! plain road, and against what goes wrong at see-through edges, with numbers
 //! that aren't, without memory, and when stopped.
 
+#[path = "../../../tests/common/tries.rs"]
+mod tries;
+
 use super::*;
 use crate::error::ErrorKind;
 use crate::export::geometry::View;
@@ -506,22 +509,24 @@ fn it_stops_when_told_to() {
     ];
     for (what, run) in runs {
         assert_eq!(run(&set).unwrap_err().kind, ErrorKind::Cancelled);
-        let stop = AtomicI32::new(0);
-        let (told, late) = std::thread::scope(|s| {
-            let teller = s.spawn(|| {
-                std::thread::sleep(Duration::from_millis(30));
-                stop.store(1, Ordering::Relaxed);
-                Instant::now()
+        tries::within(what, Duration::from_millis(50), 1, || {
+            let stop = AtomicI32::new(0);
+            let (told, back) = std::thread::scope(|s| {
+                let teller = s.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(30));
+                    stop.store(1, Ordering::Relaxed);
+                    Instant::now()
+                });
+                let result = run(&stop);
+                let back = Instant::now();
+                let told = teller.join().unwrap();
+                assert_eq!(result.map(|_| ()).unwrap_err().kind, ErrorKind::Cancelled, "{what} was done in under 30 ms");
+                (told, back)
             });
-            let result = run(&stop);
-            let back = Instant::now();
-            let told = teller.join().unwrap();
-            assert_eq!(result.map(|_| ()).unwrap_err().kind, ErrorKind::Cancelled, "{what} was done in under 30 ms");
-            (told, back)
+            let late = back.saturating_duration_since(told);
+            println!("{what}: back {:.1} ms after the stop", late.as_secs_f64() * 1000.0);
+            Some(late)
         });
-        let late = late.saturating_duration_since(told);
-        println!("{what}: back {:.1} ms after the stop", late.as_secs_f64() * 1000.0);
-        assert!(late < Duration::from_millis(200), "{what}: {late:?}"); // (50 on a PC that has nothing else to do)
     }
 }
 
