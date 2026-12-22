@@ -103,7 +103,9 @@ TARGETS = {
     "x86_64-unknown-linux-gnu": Target(["-march=x86-64", "-mtune=generic", *_LINUX], _UNIX),
     "aarch64-unknown-linux-gnu": Target(["-march=armv8-a", *_LINUX], _UNIX, nasm=False),
     # clang takes a Core 2 for the oldest Mac unless told otherwise.
-    "x86_64-apple-darwin": Target(["-march=x86-64", "-mtune=generic"], _UNIX, "clang", "clang++", env=_MACOS),
+    # NASM writes no oldest macOS into its objects unless told to, and the linker remarks on each.
+    "x86_64-apple-darwin": Target(["-march=x86-64", "-mtune=generic"], _UNIX, "clang", "clang++",
+                                  env={**_MACOS, "NASMENV": "!--reproducible!--before!build_version macos,11,0"}),
     # Here clang's own choice, an M1, is the oldest there is.
     "aarch64-apple-darwin": Target([], {**_UNIX, **_NO_SVE}, "clang", "clang++", nasm=False, env=_MACOS),
 }

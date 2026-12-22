@@ -430,6 +430,15 @@ fn asks_while_a_block_goes_back() {
     assert!(asked > 20 && refused == 0, "{refused} of {asked} refused");
 }
 
+/// Free memory that each processor keeps for itself: since Linux 6.7 up to an
+/// eighth of the PC's for all of them, until it runs short. The system counts
+/// it neither as free nor as used, so `memory` is too low by it.
+fn kept_by_processors() -> i64 {
+    let text = if cfg!(target_os = "linux") { std::fs::read_to_string("/proc/zoneinfo").unwrap() } else { String::new() };
+    let pages = |line: &str| line.trim().strip_prefix("count:").map(|n| n.trim().parse::<i64>().unwrap());
+    text.lines().filter_map(pages).sum::<i64>() * sys::page() as i64
+}
+
 /// The room that is left follows what this program takes, however often it
 /// is asked: a Mac repeats its last answer for a while.
 #[test]
@@ -438,12 +447,18 @@ fn what_is_left_is_not_an_old_answer() {
     // Other programs take and give as well: one round of these has to be
     // undisturbed. An old answer is 300 MB out in all.
     let out = (0..20).map(|_| {
-        let first = (0..20).map(|_| sys::memory().unwrap()).last().unwrap() as i64;
+        let mut kept = vec![];
+        let mut left = |times: usize| {
+            let left = (0..times).map(|_| sys::memory().unwrap()).last().unwrap() as i64;
+            kept.push(kept_by_processors() >> 20);
+            left + (kept.last().unwrap() << 20)
+        };
+        let first = left(20);
         let v = std::hint::black_box(vec![1u8; 300 * MB]);
-        let beside = sys::memory().unwrap() as i64;
+        let beside = left(1);
         drop(v);
-        let after = sys::memory().unwrap() as i64;
-        println!("{} MB left, {} beside 300 more, {} after them", first >> 20, beside >> 20, after >> 20);
+        let after = left(1);
+        println!("{} MB left, {} beside 300 more, {} after them; {kept:?} of it kept by the processors", first >> 20, beside >> 20, after >> 20);
         (first - beside - 300 * MB as i64).abs().max((after - first).abs()) >> 20
     });
     let best = out.min().unwrap();

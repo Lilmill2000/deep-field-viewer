@@ -86,7 +86,7 @@ jobs:
           if [ ! -x ~/nasm/nasm ]; then
             mkdir -p ~/nasm/src && cd ~/nasm/src
             curl -fsSL --retry 3 -o ../nasm.tar.xz "https://www.nasm.us/pub/nasm/releasebuilds/$NASM/nasm-$NASM.tar.xz"
-            echo "$NASM_SHA256  ../nasm.tar.xz" | shasum -a 256 -c -
+            echo "$NASM_SHA256  ../nasm.tar.xz" | $(command -v sha256sum || echo shasum -a 256) -c -
             tar -xf ../nasm.tar.xz --strip-components=1
             ./configure > /dev/null
             make -j4 nasm > /dev/null
@@ -96,6 +96,8 @@ jobs:
           fi
           ~/nasm/nasm -v
           echo ~/nasm >> "$GITHUB_PATH"
+          # For libjpeg-turbo, as build_deps.py does for the others.
+          if [ "$RUNNER_OS" = macOS ]; then echo "NASMENV=!--before!build_version macos,11,0" >> "$GITHUB_ENV"; fi
       - name: What the libraries are built from
         id: libraries
         if: always() && runner.os != 'Windows'
@@ -106,7 +108,9 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: native/third_party/out
-          key: libraries-${{ matrix.os }}-${{ steps.libraries.outputs.key }}
+          key: libraries-${{ matrix.os }}-${{ matrix.glibc }}-${{ steps.libraries.outputs.key }}
+          # Else the last ones: only what has changed is built again.
+          restore-keys: libraries-${{ matrix.os }}-${{ matrix.glibc }}-
       - name: Build the libraries
         id: built
         if: always() && steps.libraries.outputs.key && steps.kept.outputs.cache-hit != 'true'
@@ -116,7 +120,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: native/third_party/out
-          key: libraries-${{ matrix.os }}-${{ steps.libraries.outputs.key }}
+          key: libraries-${{ matrix.os }}-${{ matrix.glibc }}-${{ steps.libraries.outputs.key }}
       # These and what the engine asks of Linux and macOS (P6-S2), as a crate
       # of its own until the whole engine links there (S5).
       - name: Libraries link and work
@@ -134,9 +138,23 @@ jobs:
           [ -n "$programs" ]
           for f in $programs; do
             echo "$f: $(objdump -p "$f" | awk '$1 == "NEEDED" { printf "%s ", $2 }')"
-            newest=$(objdump -T "$f" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
-            echo "  $newest"
-            [ "$(printf '%s\n' GLIBC_2.28 "$newest" | sort -V | tail -1)" = GLIBC_2.28 ]
+            # GCC 8's runtime came with glibc 2.28.
+            for most in GLIBC_2.28 GCC_8.0.0; do
+              newest=$(objdump -T "$f" | grep -oE "\b${most%%_*}_[0-9.]+" | sort -uV | tail -1)
+              echo "  $newest"
+              [ "$(printf '%s\n' $most "$newest" | sort -V | tail -1)" = $most ]
+            done
+          done
+      - name: No newer macOS is needed
+        if: always() && runner.os == 'macOS'
+        run: |
+          programs=$(find target/release -type f -perm -u+x \( -name 'clib-*' -o -name 'cxx_probe-*' \))
+          [ -n "$programs" ]
+          otool -L $programs
+          for f in $programs third_party/out/*/*/lib/*.a $(find target/release -name 'libturbojpeg.a'); do
+            newest=$(otool -l "$f" | awk '$1 == "minos" { print $2 }' | sort -uV | tail -1)
+            echo "$f: ${newest:-assembly only}"
+            [ "$(printf '%s\n' $MACOSX_DEPLOYMENT_TARGET $newest | sort -V | tail -1)" = $MACOSX_DEPLOYMENT_TARGET ]
           done
 
       # Being ported: shows what still ties the engine to Windows, and does
