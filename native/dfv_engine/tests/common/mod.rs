@@ -6,26 +6,6 @@
 
 use std::collections::BTreeMap;
 
-/// Windows on Arm, which translates this x86-64 program. It counts with 53 bits
-/// where an x86 processor has 64 for its own sine, cosine and logarithm, so the
-/// C library's are off by the last bit now and then, as on Linux and macOS.
-pub fn translated() -> bool {
-    #[cfg(windows)]
-    {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetCurrentProcess() -> isize;
-            fn IsWow64Process2(process: isize, runs_as: *mut u16, machine: *mut u16) -> i32;
-        }
-        const ARM64: u16 = 0xAA64;
-        let (mut runs_as, mut machine) = (0, 0);
-        // SAFETY: this process, and two places to write to.
-        return unsafe { IsWow64Process2(GetCurrentProcess(), &mut runs_as, &mut machine) } != 0 && machine == ARM64;
-    }
-    #[cfg(not(windows))]
-    false
-}
-
 // -- A small JSON reader (the crate has no JSON dependency) -----------------------
 
 #[derive(Clone, Debug, PartialEq)]
@@ -275,21 +255,6 @@ pub mod fixture {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("target").join("fixtures")
     }
 
-    /// Whether a fixture isn't here because a colour profile of Windows' own is in
-    /// it: such files aren't sent to other systems (fixture_values.py, P6-S5).
-    pub fn windows_own(path: &Path) -> bool {
-        let away = !cfg!(windows) && path.to_string_lossy().contains("windows_") && !path.exists();
-        if away {
-            println!("{}: Windows' own profile isn't on this machine: skipped", path.file_name().unwrap().to_string_lossy());
-        }
-        away
-    }
-
-    /// Damaged so that numbers far too large come out, and libjpeg-turbo makes
-    /// something else of those with NEON than with SSE2 (and with neither: seen on
-    /// Windows with JSIMD_FORCENONE=1, 85 of 2,745 pixels).
-    const BY_THE_CPU: &str = "jpeg_arith_cut60_eoi.jpg";
-
     /// make.py's `scrub`, on the engine's words: the fixtures folder (as
     /// Python's abspath, long_path and short_path give it, each also with `/`
     /// and with doubled `\`, as a `repr` writes it) put as `<fixtures>`.
@@ -477,7 +442,7 @@ pub mod fixture {
         let want = fs::read(dir().join(format!("{name}.rgb"))).unwrap();
         assert_eq!(px.len(), want.len(), "{name}: frame size");
         let worst = px.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
-        if worst > tolerance && !(cfg!(target_arch = "aarch64") && name == BY_THE_CPU) {
+        if worst > tolerance {
             let first = px.iter().zip(&want).position(|(a, b)| a.abs_diff(*b) > tolerance).unwrap();
             panic!(
                 "{name}: differs from Python's pixels by up to {worst}, first at byte {first} (row {}): {} against {}",

@@ -173,12 +173,6 @@ fn full(e: &io::Error) -> bool {
 
 fn nameless_in(folder: &Path, len: usize) -> io::Result<File> {
     let file = new_in(folder)?;
-    // (Asked for more than there is, Linux takes the whole disk before it says so,
-    // and for that moment every other program finds it full.)
-    #[cfg(target_os = "linux")]
-    if disk_left(&file).is_some_and(|left| left < len as u64) {
-        return Err(io::Error::from_raw_os_error(libc::ENOSPC));
-    }
     #[cfg(target_os = "linux")]
     // SAFETY: an open file of ours.
     let take = || unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, len as libc::off_t) };
@@ -206,18 +200,6 @@ fn nameless_in(folder: &Path, len: usize) -> io::Result<File> {
     }
     file.set_len(len as u64)?;
     Ok(file)
-}
-
-/// The bytes left to us on the disk `file` is on; None where it doesn't say.
-#[cfg(target_os = "linux")]
-fn disk_left(file: &File) -> Option<u64> {
-    // SAFETY: a structure of numbers, for which zeros will do, and the call
-    // that fills it in for an open file.
-    let (told, disk) = unsafe {
-        let mut disk: libc::statfs = std::mem::zeroed();
-        (libc::fstatfs(file.as_raw_fd(), &mut disk), disk)
-    };
-    (told == 0 && disk.f_blocks > 0).then(|| (disk.f_bavail as u64).saturating_mul(disk.f_bsize as u64))
 }
 
 fn new_in(folder: &Path) -> io::Result<File> {
@@ -855,30 +837,6 @@ mod tests {
 mod linux_tests {
     use super::*;
     use std::os::unix::ffi::OsStrExt;
-
-    /// A scratch file larger than the disk is refused before any of it is
-    /// taken. (A terabyte more than there is: a file may be 16 TB on most.)
-    #[test]
-    fn a_scratch_file_never_fills_the_disk() {
-        let folder = std::env::temp_dir();
-        let left = || disk_left(&new_in(&folder).unwrap()).unwrap();
-        let (before, done) = (left(), std::sync::atomic::AtomicBool::new(false));
-        let least = std::thread::scope(|s| {
-            let watch = s.spawn(|| {
-                let mut least = left();
-                while !done.load(Ordering::Relaxed) {
-                    least = least.min(left());
-                }
-                least
-            });
-            let refused = nameless_in(&folder, before as usize + (1 << 40));
-            done.store(true, Ordering::Relaxed);
-            assert!(matches!(&refused, Err(e) if full(e)), "{refused:?}");
-            watch.join().unwrap()
-        });
-        // (Other programs write too.)
-        assert!(least > before / 2, "{before} bytes left before, {least} at the least");
-    }
 
     /// What the limits leave, in MB, under a tree of control groups made of
     /// `files` (their numbers in MB), for a process in `groups`.

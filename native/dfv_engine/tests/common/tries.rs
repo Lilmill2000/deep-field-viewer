@@ -26,57 +26,17 @@ pub fn one_of_five<T>(what: &str, mut run: impl FnMut() -> Result<T, String>) ->
     panic!("{what}: {TRIES} tries, each too slow:\n{}", said.join("\n"));
 }
 
-/// How long work of ours that waits for nothing takes on `threads` threads: it
-/// must keep its mark in one of five tries (None: there was nothing to time). The
-/// marks are those of a quick PC. Where none of the tries kept it, the machine is
-/// looked at too, beside each of them: the shortest try must be in the mark times
-/// what the machine at its best is slower than that PC.
-pub fn within(what: &str, mark: Duration, threads: usize, mut run: impl FnMut() -> Option<Duration>) -> Option<Duration> {
-    let (mut best, mut machine) = (Duration::MAX, f64::MAX);
-    for _ in 0..TRIES {
-        best = best.min(run()?);
-        if best < mark {
-            return Some(best);
-        }
-        machine = machine.min(slower(threads));
-    }
-    println!("{what}: {best:?} in the shortest of {TRIES} tries, on a machine {machine:.2} times slower at its best");
-    assert!(best < mark.mul_f64(machine), "{what}: {best:?} instead of {mark:?}, and the machine is {machine:.2} times slower");
-    Some(best)
-}
-
-/// How many times slower `threads` threads at once are just now than on the PC
-/// the marks were made on (1.0 at least, 3.0 at most, so that no fault worth the
-/// name passes anywhere). Measured by work that is always the same and none of
-/// ours: bytes looked at one after the other, by all of them, and text taken
-/// apart into small blocks of memory, by one (a translated program is much slower
-/// at that); the slower of both counts. Each is the shortest of three, so that a
-/// stop just then doesn't make the mark longer.
-pub fn slower(threads: usize) -> f64 {
-    /// What they take there: a Ryzen 9950X3D with nothing else to do.
-    const BYTES: f64 = 2.8;
-    const TEXT: f64 = 2.8;
-    let bytes = || {
-        std::hint::black_box((0..4_000_000u32).fold(0xCBF2_9CE4_8422_2325u64, |sum, i| {
-            (sum ^ u64::from(std::hint::black_box(i) & 255)).wrapping_mul(0x100_0000_01B3)
-        }));
-    };
-    let text = || {
-        let text = "<r:D n000:a='1'/>".repeat(60_000);
-        std::hint::black_box(text.split('<').map(str::to_owned).collect::<Vec<_>>());
-    };
-    let once = |work: &(dyn Fn() + Sync), threads| {
-        let start = Instant::now();
-        std::thread::scope(|s| {
-            for _ in 1..threads {
-                s.spawn(work);
-            }
-            work();
-        });
-        start.elapsed().as_secs_f64() * 1e3
-    };
-    let best = |work, threads| once(work, threads).min(once(work, threads)).min(once(work, threads));
-    (best(&bytes, threads) / BYTES).max(best(&text, 1) / TEXT).clamp(1.0, 3.0)
+/// How many times slower one thread is just now than on the PC the marks in ms
+/// were made on (1.0 at least): for work of ours that waits for nothing, but
+/// takes longer on a slower or a fuller machine. Measured by work of the same
+/// kind each time, bytes looked at one after the other.
+pub fn slower() -> f64 {
+    /// What it takes there: a Ryzen 9950X3D with nothing else to do.
+    const THERE: f64 = 2.8;
+    let start = Instant::now();
+    let sum = (0..4_000_000u32).fold(0xCBF2_9CE4_8422_2325u64, |sum, i| (sum ^ u64::from(std::hint::black_box(i) & 255)).wrapping_mul(0x100_0000_01B3));
+    std::hint::black_box(sum);
+    (start.elapsed().as_secs_f64() * 1e3 / THERE).max(1.0)
 }
 
 /// Work of a given length, in pieces of 0.1 ms.

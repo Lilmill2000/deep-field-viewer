@@ -18,8 +18,7 @@ use crate::PAGE;
 /// sample in sixteenths by 13.
 const BITS: i32 = 17;
 
-/// A plane's sample: a byte, or a 16-bit word for 10 and 12 bits. (From a damaged
-/// picture dav1d gives more than so many bits in one now and then: seen on Arm.)
+/// A plane's sample: a byte, or a 16-bit word for 10 and 12 bits.
 pub(crate) trait Sample: Copy + Send + Sync + 'static {
     fn number(self) -> u16;
     /// The sample `number`, which it can hold.

@@ -88,8 +88,7 @@ fn chunk(name: &[u8; 4], parts: &[&[u8]]) -> Option<Vec<u8>> {
     put(&mut out, name)?;
     parts.iter().try_for_each(|p| put(&mut out, p))?;
     // SAFETY: the pointer has the bytes behind it that the length says.
-    // (zlib's answer is C's long: 8 bytes on Linux and macOS.)
-    let sum = unsafe { z::crc32(0, out[4..].as_ptr(), u32::try_from(len + 4).ok()?) } as u32;
+    let sum = unsafe { z::crc32(0, out[4..].as_ptr(), u32::try_from(len + 4).ok()?) };
     put(&mut out, &sum.to_be_bytes())?;
     Some(out)
 }

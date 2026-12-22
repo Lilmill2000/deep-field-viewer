@@ -194,8 +194,6 @@ fn is_child() -> bool {
 /// near the start, or in the last bytes (a TIFF's directory), where the
 /// headers are. The memory is a small PC's: some say they are gigapixels.
 fn damaged(name: &str, files: &[PathBuf], seed: u64) {
-    // (Some say they are 1,900 megapixels: that much white takes seconds.)
-    const MOST: Duration = Duration::from_secs(30);
     // (What asks for more than that must not get it from the PC the tests run on.)
     static LIMIT: OnceLock<job::Job> = OnceLock::new();
     LIMIT.get_or_init(|| {
@@ -242,22 +240,13 @@ fn damaged(name: &str, files: &[PathBuf], seed: u64) {
                 refused += 1;
             }
         }
-        let mut took = started.elapsed();
-        // (A Mac without room for so much white stood still for 47 s, once: it is given two more tries.)
-        for _ in 0..2 {
-            if took > MOST {
-                println!("{name}, copy {i}: {took:?}");
-                let started = Instant::now();
-                let _ = load(&path, budget);
-                took = took.min(started.elapsed());
-            }
-        }
-        longest = longest.max(took);
+        longest = longest.max(started.elapsed());
     }
     let _ = fs::remove_file(&path);
     println!("{name}: {opened} opened, {warned} of them with a warning, {refused} refused, the longest {longest:?}");
     assert!(refused > many / 20 && opened > 0);
-    assert!(longest < MOST, "{longest:?}");
+    // (Some say they are 1,900 megapixels: that much white takes seconds.)
+    assert!(longest < Duration::from_secs(30), "{longest:?}");
 }
 
 #[test]
@@ -713,7 +702,7 @@ fn bands_land_one_by_one(path: &Path, look_first: bool) -> bool {
 /// goes well, and the same picture then.
 fn stepped(job: &job::Job, name: &str, from: u64, step: u64, mut run: impl FnMut() -> Result<bool, dfv_engine::Error>) -> usize {
     assert!(run().unwrap(), "{name}: another picture with plenty");
-    let (start, held) = (job::committed(), job::held());
+    let start = job::committed();
     let (mut spare, mut errors, mut good) = (from, 0, 0);
     while good < 3 {
         assert!(spare < 900 * MB, "{name}: still an error with {} MB to spare", spare / MB);
@@ -734,7 +723,7 @@ fn stepped(job: &job::Job, name: &str, from: u64, step: u64, mut run: impl FnMut
     }
     // (Windows' heap keeps what is freed for a moment.)
     std::thread::sleep(Duration::from_millis(300));
-    let left = job::held().saturating_sub(held);
+    let left = job::committed().saturating_sub(start);
     println!("{name}: {errors} errors, then well with {} MB to spare; {} KB left behind", spare / MB, left >> 10);
     assert!(left < 40 * MB, "{name}: {} MB left behind", left / MB);
     errors
@@ -874,7 +863,6 @@ fn same(path: &Path, want: &[u8]) -> bool {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "macOS holds no C library to a limit")]
 fn memory_that_runs_out_is_an_error_not_an_abort() {
     child("low_memory_child", &[]);
 }

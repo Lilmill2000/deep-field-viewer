@@ -136,6 +136,13 @@ impl BackBuffer {
         unsafe { std::slice::from_raw_parts_mut(self.bits, self.stride() * self.h as usize) }
     }
 
+    /// The same, only to read.
+    #[cfg(not(windows))]
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: as in `pixels`; nobody writes while this is borrowed.
+        unsafe { std::slice::from_raw_parts(self.bits, self.stride() * self.h as usize) }
+    }
+
     /// Fill a rectangle (clipped to the buffer) with one colour.
     pub fn fill(&mut self, r: Rect, c: [u8; 3]) {
         let (x0, y0) = (r.x.max(0), r.y.max(0));
@@ -450,7 +457,7 @@ fn drawing(workers: usize, pieces: usize) -> usize {
 }
 
 /// `row(y)` for each y below `rows`, once, on up to `workers` threads.
-fn in_rows(rows: usize, workers: usize, row: &(dyn Fn(usize) + Sync)) {
+pub fn in_rows(rows: usize, workers: usize, row: &(dyn Fn(usize) + Sync)) {
     let next = AtomicUsize::new(0);
     const ROWS: usize = 16;
     let chunks = rows.div_ceil(ROWS);
@@ -1566,7 +1573,7 @@ mod tests {
     /// carina.png fitted into a 1920 x 1018 canvas. Needs the corpus:
     ///     cargo test -p dfv_app --release -- --ignored --nocapture measure_resamplers
     #[test]
-    #[ignore = "a measurement"]
+    #[ignore]
     fn measure_resamplers() {
         use std::time::Instant;
         let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dfv-bench-data/corpus");

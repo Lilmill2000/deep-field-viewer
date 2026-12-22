@@ -107,7 +107,6 @@ fn older_cpu_child() {
 fn the_same_on_an_older_cpu() {
     let want = every_digest();
     for (cpu, level) in [("sse41", 2), ("sse2", 1)] {
-        let level = level.min(dfv_core::api::cpu_level());      // (Arm knows one level only.)
         let to = std::env::temp_dir().join(format!("dfv-avif-{}-{cpu}.txt", std::process::id()));
         let status = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "older_cpu_child", "--test-threads=1"])

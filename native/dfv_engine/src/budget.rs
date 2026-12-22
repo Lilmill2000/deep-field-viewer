@@ -40,9 +40,11 @@ pub fn cpu_count() -> Option<usize> {
             Some(n as usize)
         }
     }
+    // (On Linux that reads five files of the control groups, and every drawing asks.)
     #[cfg(not(windows))]
     {
-        std::thread::available_parallelism().ok().map(|n| n.get())
+        static ALL: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        *ALL.get_or_init(|| std::thread::available_parallelism().ok().map(|n| n.get()))
     }
 }
 
@@ -366,12 +368,11 @@ mod tests {
 
     const GB96: u64 = 96 * 1024 * 1024 * 1024;
 
-    /// The formula as imaging.py writes it, in f64. (Windows on Arm counts this
-    /// program's logarithms with fewer bits: that of 8 is under 3 by the last one.)
+    /// The formula as imaging.py writes it, in f64.
     fn python_deepest(w: u32, h: u32) -> u32 {
-        let log2 = |v: f64| (v.max(1.0).log2() + 1e-12) as i64;
-        let d = log2(w.max(h) as f64 / 256.0).clamp(0, MAX_LEVELS as i64) as u32;
-        d.min(log2(w.min(h) as f64) as u32)
+        let long = (w.max(h) as f64 / 256.0).max(1.0);
+        let d = (long.log2() as i64).clamp(0, MAX_LEVELS as i64) as u32;
+        d.min((w.min(h) as f64).max(1.0).log2() as u32)
     }
 
     #[test]

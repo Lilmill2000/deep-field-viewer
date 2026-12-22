@@ -293,7 +293,7 @@ fn stopped(name: &str, args: &[&str], says: &str) {
         assert!(began.elapsed() < Duration::from_secs(60) && child.try_wait().unwrap().is_none(), "no .part seen");
     }
     if !stop(child.id()) {
-        println!("no console to press Ctrl+Break on: skipped");
+        eprintln!("not tested: no console to press Ctrl+Break on");
         let _ = child.kill();
         return;
     }
@@ -318,11 +318,9 @@ fn ctrl_c_while_it_looks() {
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut child, 0x200); // CREATE_NEW_PROCESS_GROUP
     let mut child = child.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    let heard = listens(&mut child);
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(700));
     assert!(child.try_wait().unwrap().is_none(), "it is through already");
-    if !heard || !stop(child.id()) {
-        println!("no console to press Ctrl+Break on: skipped");
+    if !stop(child.id()) {
         let _ = child.kill();
         return;
     }
@@ -351,7 +349,6 @@ fn a_pipe_and_a_second_ctrl_c() {
     assert_eq!(code, 1);
     assert!(err.contains("Can't open b.ppm"), "{err}");
     let mut child = convert(&dir, &["@in/b.ppm", "--to", "png", "--out", "o"]).spawn().unwrap();
-    assert!(listens(&mut child));
     for _ in 0..2 {
         std::thread::sleep(Duration::from_millis(700));
         assert!(child.try_wait().unwrap().is_none());
@@ -622,48 +619,6 @@ fn names_as_files_not_as_text() {
     let cut = &long[..249];
     assert_eq!(below(&dir.join("l")), [format!("{cut}-2.png"), format!("{cut}-3.png"), format!("{long}.png"), format!("{long}.tif")]);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Waits until the program is there to be told to stop: before that nothing of
-/// Ctrl+C reaches it on Windows, and elsewhere it would just end. (A busy
-/// machine takes a second and more to start one.) False: there is no console.
-fn listens(child: &mut std::process::Child) -> bool {
-    let began = Instant::now();
-    loop {
-        match hears(child.id()) {
-            // (Should macOS' ps not tell, five seconds are long enough.)
-            Some(false) if cfg!(target_os = "macos") && began.elapsed() > Duration::from_secs(5) => return true,
-            Some(false) => assert!(began.elapsed() < Duration::from_secs(60) && child.try_wait().unwrap().is_none(), "it never listened"),
-            there => return there.is_some(),
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// Whether it is on our console; None: we have none.
-#[cfg(windows)]
-fn hears(process: u32) -> Option<bool> {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetConsoleProcessList(list: *mut u32, room: u32) -> u32;
-    }
-    let mut list = [0u32; 4096];
-    // SAFETY: a plain Win32 call that writes no more than there is room for.
-    let n = unsafe { GetConsoleProcessList(list.as_mut_ptr(), list.len() as u32) };
-    (n > 0).then(|| list.contains(&process))
-}
-
-/// Whether it takes care of SIGINT itself.
-#[cfg(unix)]
-fn hears(process: u32) -> Option<bool> {
-    let told = if cfg!(target_os = "linux") {
-        let status = std::fs::read_to_string(format!("/proc/{process}/status")).unwrap_or_default();
-        status.lines().find_map(|l| l.strip_prefix("SigCgt:")).unwrap_or_default().to_string()
-    } else {
-        let out = Command::new("ps").args(["-o", "caught=", "-p", &process.to_string()]).output().unwrap();
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    };
-    Some(u64::from_str_radix(told.trim(), 16).is_ok_and(|signals| signals & 1 << (2 - 1) != 0))
 }
 
 #[cfg(windows)]

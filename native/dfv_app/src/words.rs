@@ -30,6 +30,29 @@ fn typed(first: Option<OsString>) -> String {
     }
 }
 
+/// The viewer was started where there is no screen (Linux and macOS: over ssh,
+/// say, or in a container). `why`: the system's own words.
+#[cfg(unix)]
+#[cfg_attr(test, allow(dead_code))]
+pub fn no_screen(why: &str) -> String {
+    let p = program();
+    format!("{p}: there is no screen here to show a picture on ({why}). To convert pictures {p} needs none: see {p} --help.")
+}
+
+/// The screen is there, but gives no window.
+#[cfg(unix)]
+#[cfg_attr(test, allow(dead_code))]
+pub fn no_window(why: &str) -> String {
+    format!("{}: the window can't be opened ({why})", program())
+}
+
+/// The window was there, and the screen's server went away under it.
+#[cfg(unix)]
+#[cfg_attr(test, allow(dead_code))]
+pub fn screen_lost(why: &str) -> String {
+    format!("{}: the screen went away ({why})", program())
+}
+
 /// The whole usage error line (exit 2, stderr).
 pub fn usage(problem: &str) -> String {
     let p = program();
@@ -449,9 +472,9 @@ pub fn left_out(why: Left, paths: &[&PathBuf]) -> String {
         Left::OnlineOnly => format!("{} left out: online only, and opening one downloads it.", pictures(n)),
         Left::LinkToFolder if n == 1 => "1 link to a folder not followed.".into(),
         Left::LinkToFolder => format!("{} links to folders not followed.", grouped(n as f64, 0)),
-        Left::OddName if n == 1 => "1 folder left out: its name ends in a dot or a space, and this system can't find it so.".into(),
+        Left::OddName if n == 1 => "1 folder left out: its name ends in a dot or a space, and Windows can't find it so.".into(),
         Left::OddName => {
-            format!("{} folders left out: their names end in a dot or a space, and this system can't find them so.", grouped(n as f64, 0))
+            format!("{} folders left out: their names end in a dot or a space, and Windows can't find them so.", grouped(n as f64, 0))
         }
     };
     text += &first_few(paths);
