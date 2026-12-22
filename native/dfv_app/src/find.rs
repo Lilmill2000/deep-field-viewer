@@ -49,16 +49,19 @@ pub enum Left {
     /// Its contents aren't on this computer.
     OnlineOnly,
     LinkToFolder,
+    /// A folder whose name Windows' own way with names doesn't reach.
+    OddName,
 }
 
 impl Left {
-    pub const ALL: [Left; 2] = [Left::OnlineOnly, Left::LinkToFolder];
+    pub const ALL: [Left; 3] = [Left::OnlineOnly, Left::LinkToFolder, Left::OddName];
 
     /// Its name in `--json`.
     pub fn key(self) -> &'static str {
         match self {
             Left::OnlineOnly => "online_only",
             Left::LinkToFolder => "link_to_folder",
+            Left::OddName => "folder_name",
         }
     }
 }
@@ -225,6 +228,17 @@ impl Look<'_> {
     /// `under`: the way from the folder given to this one. `like`: what the
     /// pictures' names have to match (nothing: any).
     fn folder(&mut self, dir: &Path, under: &Path, like: &[char]) {
+        // (Folders lie in folders deeper than a thread's stack goes.)
+        let mut next = vec![(dir.to_path_buf(), under.to_path_buf())];
+        while let Some((dir, under)) = next.pop() {
+            let inside = self.one_folder(&dir, &under, like);
+            next.extend(inside.into_iter().rev());
+        }
+    }
+
+    /// The pictures in `dir` itself. Gives the folders to go into.
+    fn one_folder(&mut self, dir: &Path, under: &Path, like: &[char]) -> Vec<(PathBuf, PathBuf)> {
+        let mut inside = Vec::new();
         let (entries, read) = self.listing(dir);
         let listing = self.listings;
         if let Err(e) = read {
@@ -232,7 +246,7 @@ impl Look<'_> {
         }
         for e in entries.iter().filter(|e| e.file || e.link) {
             if cancel_asked() {
-                return;
+                return inside;
             }
             if !self.exts.contains(e.ext().as_str()) || !(like.is_empty() || matches(like, &e.text)) {
                 continue;
@@ -251,19 +265,22 @@ impl Look<'_> {
             }
         }
         if !self.recurse {
-            return;
+            return inside;
         }
         for e in entries.iter().filter(|e| e.folder || e.link) {
             if cancel_asked() {
-                return;
+                break;
             }
             let path = dir.join(&e.name);
             if e.link && std::fs::metadata(long_path(&path)).is_ok_and(|m| m.is_dir()) {
                 self.found.left_out.push((path, Left::LinkToFolder));
+            } else if e.folder && e.odd() {
+                self.found.left_out.push((path, Left::OddName));
             } else if e.folder && !e.link && (self.out.is_none() || Some(self.real(&path)) != self.out) {
-                self.folder(&path, &under.join(&e.name), like);
+                inside.push((path, under.join(&e.name)));
             }
         }
+        inside
     }
 
     /// `photos/2024-*/IMG*.jpg`: every part may be a pattern. With `recurse`
@@ -285,7 +302,7 @@ impl Look<'_> {
             let mut deeper = Vec::new();
             for (dir, under) in dirs {
                 let mut names = self.listing(&dir).0;
-                names.retain(|e| (e.folder || e.link) && matches(&like, &e.text));
+                names.retain(|e| (e.folder || e.link) && !e.odd() && matches(&like, &e.text));
                 deeper.extend(names.into_iter().map(|e| (dir.join(&e.name), under.join(&e.name))));
             }
             dirs = deeper;
@@ -331,6 +348,12 @@ impl Entry {
             name,
             text,
         }
+    }
+
+    /// Whether the name ends in a dot or a space, which Windows takes off: what it
+    /// then finds, if anything, is another folder.
+    fn odd(&self) -> bool {
+        cfg!(windows) && self.text.ends_with(['.', ' '])
     }
 
     fn ext(&self) -> String {
@@ -592,6 +615,51 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Deeper than a walk that calls itself could go, and on Windows a folder that
+    /// is told as left out.
+    #[test]
+    fn deep_folders_and_names_that_end_in_a_dot() {
+        let dir = scratch("deep", &["in/z/z.jpg"]);
+        // (A path on a Mac has 1,024 bytes at most.)
+        let deep = if cfg!(target_os = "macos") { 400 } else { 600 };
+        let mut at = dir.join("in");
+        for _ in 0..deep {
+            at.push("d");
+            std::fs::create_dir(long_path(&at)).unwrap();
+        }
+        std::fs::write(long_path(&at.join("a.jpg")), b"x").unwrap();
+        let found = std::thread::scope(|s| {
+            let small = std::thread::Builder::new().stack_size(128 << 10);
+            small.spawn_scoped(s, || look(&dir, &["in"], true, "o").1).unwrap().join().unwrap()
+        });
+        let under: Vec<usize> = found.pictures.iter().map(|p| p.under.components().count()).collect();
+        assert_eq!(under, [deep, 1], "in the order of the names");
+        // (`remove_dir_all` calls itself.)
+        std::fs::remove_file(long_path(&at.join("a.jpg"))).unwrap();
+        for _ in 0..deep {
+            std::fs::remove_dir(long_path(&at)).unwrap();
+            at.pop();
+        }
+        #[cfg(windows)]
+        {
+            let odd = |name: &str| PathBuf::from(format!(r"\\?\{}\in\{name}", dir.display()));
+            for name in ["z.", "y "] {
+                std::fs::create_dir(odd(name)).unwrap();
+                std::fs::write(odd(name).join("b.jpg"), b"x").unwrap();
+            }
+            let (names, found) = look(&dir, &["in"], true, "o");
+            assert_eq!(names, ["in/z/z.jpg < z"]);
+            let left = ["y ", "z."].map(|name| (dir.join("in").join(name), Left::OddName));
+            assert_eq!(found.left_out, left);
+            assert_eq!(look(&dir, &["in/z*/*.jpg"], false, "o").0, ["in/z/z.jpg"]);
+            for name in ["z.", "y "] {
+                std::fs::remove_file(odd(name).join("b.jpg")).unwrap();
+                std::fs::remove_dir(odd(name)).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     #[cfg(unix)]
     fn links_to_files_and_odd_names() {
@@ -628,10 +696,12 @@ mod tests {
         }
         // (The folder twice, too.)
         let found = look(&dir, &["in", "in", "in/k.jpg"], false, "o").1.pictures;
-        assert_eq!(found.len(), names.len() + 2, "{found:?}");
+        // (A Mac's file system takes the Kelvin sign for a K, and a K for a k.)
+        let kelvin = std::fs::read_dir(dir.join("in")).unwrap().count() - names.len() - 1;
+        assert_eq!(found.len(), names.len() + 1 + kelvin, "{found:?}");
         assert!(names.iter().all(|n| found.iter().any(|p| p.path.file_name() == Some(n))));
         let other = look(&dir, &["in/k.jpg", "in/K.jpg", "in"], false, "o").1.pictures;
-        let more = if std::fs::exists(dir.join("in/K.jpg")).unwrap() { 2 } else { 3 };
+        let more = kelvin + if std::fs::exists(dir.join("in/K.jpg")).unwrap() { 1 } else { 2 };
         assert_eq!(other.len(), names.len() + more, "{other:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }

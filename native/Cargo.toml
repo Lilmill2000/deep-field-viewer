@@ -51,9 +51,7 @@ flashraw-formats.opt-level = "s"
 flashraw-camera-db.opt-level = "s"
 flashraw-core.opt-level = "s"
 
-# Changed by us, what and why in their Cargo.toml: of the flashraw crates the one
-# with Canon's white level (the others are the published ones), and the title bar
-# that winit draws on GNOME (it is asked for by winit, so it is patched here).
+# The one flashraw crate with a change of ours: Canon's white level (what and
+# why: its Cargo.toml). The others are the published ones.
 [patch.crates-io]
 flashraw-formats = { path = "dfv_engine/vendor/flashraw-formats" }
-sctk-adwaita = { path = "dfv_app/vendor/sctk-adwaita" }

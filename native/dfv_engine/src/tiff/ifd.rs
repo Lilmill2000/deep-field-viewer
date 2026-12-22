@@ -118,9 +118,17 @@ impl Layout {
     }
 }
 
+/// The items as a list, or the OutOfMemory error.
+pub(super) fn list<T>(items: impl ExactSizeIterator<Item = T>) -> io::Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(items.len())?;
+    v.extend(items);
+    Ok(v)
+}
+
 /// Read exactly `n` bytes at `offset`, or fewer at the end of the source.
 fn read(src: &dyn Source, offset: u64, n: usize) -> io::Result<Vec<u8>> {
-    let mut buf = vec![0u8; n];
+    let mut buf = list((0..n).map(|_| 0u8))?;
     let got = src.read_at(offset, &mut buf)?;
     buf.truncate(got);
     Ok(buf)
@@ -260,7 +268,8 @@ pub fn first_ifd(src: &dyn Source, lay: Layout) -> Result<Ifd, IfdError> {
     if data.len() < want {
         return Err(IfdError::Structure("corrupted IFD structure".into()));
     }
-    let mut entries: Vec<Entry> = Vec::with_capacity(tagno as usize);
+    let mut entries: Vec<Entry> = Vec::new();
+    entries.try_reserve_exact(tagno as usize).map_err(io::Error::from)?;
     let (mut unsorted, mut least) = (false, 0u32);
     for raw in data[..want].chunks_exact(lay.tag_size()) {
         let tag = lay.u16(raw);
@@ -332,30 +341,30 @@ impl Ifd {
         };
         let l = &self.layout;
         let out: Vec<f64> = match typ {
-            1 => raw.iter().map(|&b| b as f64).collect(),
-            6 => raw.iter().map(|&b| b as i8 as f64).collect(),
-            3 => raw.chunks_exact(2).map(|c| l.u16(c) as f64).collect(),
-            8 => raw.chunks_exact(2).map(|c| l.u16(c) as i16 as f64).collect(),
-            4 | 13 => raw.chunks_exact(4).map(|c| l.u32(c) as f64).collect(),
-            9 => raw.chunks_exact(4).map(|c| l.u32(c) as i32 as f64).collect(),
-            5 => raw.chunks_exact(4).map(|c| l.u32(c) as f64).collect(),
-            10 => raw.chunks_exact(4).map(|c| l.u32(c) as i32 as f64).collect(),
-            11 => raw.chunks_exact(4).map(|c| f32::from_bits(l.u32(c)) as f64).collect(),
-            12 => raw.chunks_exact(8).map(|c| f64::from_bits(l.u64(c))).collect(),
+            1 => list(raw.iter().map(|&b| b as f64))?,
+            6 => list(raw.iter().map(|&b| b as i8 as f64))?,
+            3 => list(raw.chunks_exact(2).map(|c| l.u16(c) as f64))?,
+            8 => list(raw.chunks_exact(2).map(|c| l.u16(c) as i16 as f64))?,
+            4 | 13 => list(raw.chunks_exact(4).map(|c| l.u32(c) as f64))?,
+            9 => list(raw.chunks_exact(4).map(|c| l.u32(c) as i32 as f64))?,
+            5 => list(raw.chunks_exact(4).map(|c| l.u32(c) as f64))?,
+            10 => list(raw.chunks_exact(4).map(|c| l.u32(c) as i32 as f64))?,
+            11 => list(raw.chunks_exact(4).map(|c| f32::from_bits(l.u32(c)) as f64))?,
+            12 => list(raw.chunks_exact(8).map(|c| f64::from_bits(l.u64(c))))?,
             16 | 18 => {
                 // Exact as u64: kept apart (`whole`), as f64 would round them.
-                let whole: Vec<u64> = raw.chunks_exact(8).map(|c| l.u64(c)).collect();
+                let whole: Vec<u64> = list(raw.chunks_exact(8).map(|c| l.u64(c)))?;
                 return Ok(Numbers::Whole(whole));
             }
-            17 => raw.chunks_exact(8).map(|c| l.u64(c) as i64 as f64).collect(),
+            17 => list(raw.chunks_exact(8).map(|c| l.u64(c) as i64 as f64))?,
             _ => return Ok(Numbers::Other),
         };
         // Whole numbers that fit in a u64 exactly are given as such.
         if matches!(typ, 1 | 3 | 4 | 13) {
-            return Ok(Numbers::Whole(out.iter().map(|&v| v as u64).collect()));
+            return Ok(Numbers::Whole(list(out.iter().map(|&v| v as u64))?));
         }
         if matches!(typ, 6 | 8 | 9 | 17) {
-            return Ok(Numbers::Signed(out.iter().map(|&v| v as i64).collect()));
+            return Ok(Numbers::Signed(list(out.iter().map(|&v| v as i64))?));
         }
         Ok(Numbers::Float(out))
     }

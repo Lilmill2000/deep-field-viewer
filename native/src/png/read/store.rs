@@ -9,6 +9,7 @@
 use super::container::IdatReader;
 use super::inflate::{Error, Seg, SegSource, PAD};
 use crate::pool::TICK;
+use crate::zeroed;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -62,7 +63,7 @@ impl Feeder {
     /// Read one more segment; returns the segments now complete, in order.
     fn step(&mut self) -> Result<Vec<Seg>, Error> {
         let s = self.s;
-        let mut b = vec![0u8; s + PAD];
+        let mut b = zeroed(s + PAD)?;
         let n = self.reader.fill(&mut b[..s])?;
         let mut out = Vec::with_capacity(2);
         if let Some(mut a) = self.held.take() {

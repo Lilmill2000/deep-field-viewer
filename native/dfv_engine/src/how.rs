@@ -62,8 +62,10 @@ pub struct Decodes {
     /// The bytes held at the peak of the open or the load, the frame that the
     /// pixels go to counted in. Rather more than less.
     pub bytes: u64,
-    /// What each task of the load takes besides (`Plan`'s `scratch`).
+    /// What each task of the load takes besides (`Plan`'s `scratch`), and how
+    /// many tasks there are.
     pub scratch: u64,
+    pub tasks: u32,
     /// Whether that keeps several threads busy.
     pub spreads: bool,
 }
@@ -105,17 +107,28 @@ pub(crate) fn look<T>(open: impl FnOnce() -> T) -> (T, Option<Decodes>) {
 /// To be called by a reader before it takes the memory to decode a file that
 /// is only being opened. A look ends here.
 pub(crate) fn decodes(width: usize, height: usize, bytes: u128, scratch: u128, spreads: bool) -> Result<(), Error> {
-    let Some(found) = looking() else { return Ok(()) };
     let side = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-    let long = |n: u128| u64::try_from(n).unwrap_or(u64::MAX);
     // (At least the pixels as read, 3 bytes each, and the frame.)
     let bytes = long(bytes.max(width as u128 * height as u128 * 6));
+    let (width, height) = (side(width), side(height));
+    takes(Decodes { width, height, bytes, scratch: long(scratch), tasks: height.div_ceil(crate::BAND), spreads })
+}
+
+/// `decodes` by a reader that goes through some of the pixels to open a file,
+/// and reads the picture at the load.
+pub(crate) fn takes(d: Decodes) -> Result<(), Error> {
+    let Some(found) = looking() else { return Ok(()) };
     let mut found = found.lock().unwrap_or_else(PoisonError::into_inner);
     // (Another reader's turn, when the first one's refusal wasn't the last word.)
-    if found.is_none_or(|was: Decodes| was.bytes < bytes) {
-        *found = Some(Decodes { width: side(width), height: side(height), bytes, scratch: long(scratch), spreads });
+    if found.is_none_or(|was: Decodes| was.bytes < d.bytes) {
+        *found = Some(d);
     }
     Err(Error::cancelled().final_())
+}
+
+/// `n` bytes, as `Decodes` tells them.
+pub(crate) fn long(n: u128) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
 }
 
 /// The refusal of page `page` (from 0) of a file that has `pages`.
@@ -147,8 +160,10 @@ mod tests {
             (first, second)
         });
         assert_eq!((answer.0.unwrap_err().final_, answer.1.is_err()), (true, true));
-        assert_eq!(found, Some(Decodes { width: 100, height: 20, bytes: u64::MAX, scratch: 0, spreads: false }));
-        assert_eq!(look(|| decodes(10, 20, 5, 1, true)).1, Some(Decodes { width: 10, height: 20, bytes: 1200, scratch: 1, spreads: true }));
+        assert_eq!(found, Some(Decodes { width: 100, height: 20, bytes: u64::MAX, scratch: 0, tasks: 1, spreads: false }));
+        let d = Decodes { width: 10, height: 129, bytes: 7740, scratch: 1, tasks: 2, spreads: true };
+        assert_eq!(look(|| decodes(10, 129, 5, 1, true)).1, Some(d));
+        assert_eq!(look(|| takes(Decodes { bytes: 5, ..d })).1, Some(Decodes { bytes: 5, ..d }));
         assert_eq!(look(|| 7), (7, None));
         let _ = std::panic::catch_unwind(|| look(|| panic!("a reader")));
         assert!(decodes(10, 10, 5, 0, false).is_ok());

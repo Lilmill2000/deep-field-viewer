@@ -39,7 +39,7 @@ use crate::cmd_convert::{self, convert, Done, OneOfMany};
 use crate::cmd_decode::{cancel_asked, name_of};
 use crate::find::{find, Left, Picture};
 use crate::gate::{Gate, Share};
-use crate::names::{Names, Place};
+use crate::names::{numbered, Names, Place};
 use crate::trace::Trace;
 use crate::{console, files, json, words, EXIT_CANCELLED, EXIT_DONE, EXIT_FAILED, EXIT_NOT_YET, EXIT_USAGE};
 
@@ -103,9 +103,11 @@ fn threads(px: u64, cores: usize) -> (usize, usize) {
 struct Facts {
     width: u32,
     height: u32,
-    /// What the reader takes besides the frame, once and for each thread.
+    /// What the reader takes besides the frame, once and for each of its tasks
+    /// that a thread is at.
     decoder: u64,
     scratch: u64,
+    tasks: u32,
     /// A PNG's takes more the more threads it is given.
     png: bool,
     /// Whether its colours may have to be brought to sRGB.
@@ -120,24 +122,25 @@ impl Facts {
         let h = store.header();
         let raw = h.width as u64 * h.height as u64 * 3;
         let decoder = match h.kind {
-            Kind::Heif => raw * 2,
+            Kind::Heif => raw * 2 + store.holds(),
             // (libjxl's: `dfv_engine`'s `jxl`.)
             Kind::JpegXl => raw * 5 + 110 * MB,
-            _ => 0,
+            _ => store.holds(),
         };
         // (One stored turned is decoded into a frame of its own first, which is
         // the scratch of most.)
         let scratch = store.scratch().min(1 << 40) as u64;
         let decoder = if h.turn > 1 && scratch < raw { decoder + raw } else { decoder };
         let (png, colours) = (matches!(h.kind, Kind::Png | Kind::Apng), h.icc.is_some());
-        Facts { width: h.width, height: h.height, decoder, scratch, png, colours, spreads: store.spreads() }
+        Facts { width: h.width, height: h.height, decoder, scratch, tasks: store.tasks(), png, colours, spreads: store.spreads() }
     }
 
     /// Of one that has to be decoded to be opened. (Its colours aren't told.)
     fn before(d: &Decodes) -> Facts {
         let raw = d.width as u64 * d.height as u64 * 3;
         let decoder = d.bytes.saturating_sub(raw);
-        Facts { width: d.width, height: d.height, decoder, scratch: d.scratch, png: false, colours: true, spreads: d.spreads }
+        let (scratch, tasks) = (d.scratch.min(1 << 40), d.tasks);
+        Facts { width: d.width, height: d.height, decoder, scratch, tasks, png: false, colours: true, spreads: d.spreads }
     }
 }
 
@@ -157,7 +160,9 @@ fn needs(c: &Convert, f: &Facts, cores: usize, left: usize) -> Needs {
     let count = if f.spreads { count } else { 1 };
     let threads = worth.max(cores / left.max(1));
     let png = if f.png { (png_decode_work(threads) as u64).min(raw * 12 / 5) } else { 0 };
-    let decoder = f.decoder + png + f.scratch.max((f.scratch * threads as u64).min(raw));
+    // (It is opened with two threads at least. A task of a TIFF holds a whole
+    // strip or tile, however much larger than the task's own rows that is.)
+    let decoder = f.decoder + png + f.scratch * (threads.max(2) as u64).min(f.tasks as u64);
     // Another picture made of it, and what the encoder takes.
     let made = if c.size.is_some() || c.box_.is_some() { out } else { 0 }
         + if f.colours && c.colour == Colour::Srgb { out } else { 0 };
@@ -338,6 +343,9 @@ struct Told<'a> {
     all: usize,
     ended: usize,
     saved: usize,
+    /// Those of them that are saved with a number after their name.
+    numbered: usize,
+    ext: &'static str,
     skipped: usize,
     bytes: u64,
     /// Those with more bits a channel than are saved, and the most of them.
@@ -362,9 +370,9 @@ impl Told<'_> {
             let saved = done.as_ref().and_then(|d| d.saved.as_ref());
             let number = |n: Option<u64>| n.map_or_else(|| "null".into(), |n| n.to_string());
             let mut o = json::Obj::new();
-            o.put("in", json::str(&self.pictures[i].path.to_string_lossy()))
+            o.put("in", json::path(&self.pictures[i].path))
                 .put("result", json::str(how))
-                .put("out", json::str(&at.to_string_lossy()))
+                .put("out", json::path(&at))
                 .put("width", number(saved.map(|s| s.width.into())))
                 .put("height", number(saved.map(|s| s.height.into())))
                 .put("bytes", number(saved.map(|s| s.bytes)))
@@ -376,6 +384,7 @@ impl Told<'_> {
             None => self.skipped += 1,
             Some(Done { saved: Some(saved), warning, .. }) => {
                 self.saved += 1;
+                self.numbered += usize::from(at.file_name() != Some(&numbered(&self.pictures[i].path, 1, self.ext)));
                 self.bytes += saved.bytes;
                 self.warned.extend(warning.map(|w| (i, w)));
                 for lost in &saved.lost {
@@ -419,6 +428,8 @@ pub fn run(batch: &Batch, trace: &mut Trace) -> i32 {
         all: found.pictures.len(),
         ended: 0,
         saved: 0,
+        numbered: 0,
+        ext,
         skipped: 0,
         bytes: 0,
         deep: (0, 8),
@@ -470,7 +481,7 @@ pub fn run(batch: &Batch, trace: &mut Trace) -> i32 {
         EXIT_DONE
     };
     let seconds = started.elapsed().as_secs_f64();
-    trace.set("out", json::str(&out.to_string_lossy()));
+    trace.set("out", json::path(&out));
     trace.set("fmt", json::str(batch.each.format));
     trace.set("threads", cores.to_string());
     trace.set("save_s", json::float(Some(seconds)));
@@ -490,6 +501,8 @@ pub fn run(batch: &Batch, trace: &mut Trace) -> i32 {
             .put("left_out", found.left_out.len().to_string())
             .put("not_begun", (told.all - told.ended).to_string())
             .put("bytes", told.bytes.to_string())
+            .put("numbered", told.numbered.to_string())
+            .put("unfinished", job.names.unfinished.len().to_string())
             .put("seconds", json::ms(Some(seconds)))
             .put("exit", exit.to_string());
         crate::say(&o.line());
@@ -510,6 +523,9 @@ pub fn run(batch: &Batch, trace: &mut Trace) -> i32 {
             crate::tell(&words::left_out(left, &paths));
         }
     }
+    if !job.names.unfinished.is_empty() {
+        crate::tell(&words::unfinished(&job.names.unfinished.iter().collect::<Vec<_>>()));
+    }
     for (path, why) in &found.failed {
         crate::tell(&words::of_picture(&path.to_string_lossy(), why));
     }
@@ -517,6 +533,9 @@ pub fn run(batch: &Batch, trace: &mut Trace) -> i32 {
         crate::tell(&line(*i, said));
     }
     crate::say(&words::saved_many(told.saved, &out.to_string_lossy(), told.bytes, seconds));
+    if told.numbered > 0 && batch.if_exists == IfExists::Replace {
+        crate::say(&words::numbered(told.numbered));
+    }
     if told.skipped > 0 {
         crate::say(&words::skipped(told.skipped));
     }
@@ -548,6 +567,6 @@ fn refused(batch: &Batch, out: &Path) -> Result<(), (i32, String)> {
 /// A line of JSON about something that never was a picture to convert.
 fn told_apart(path: &Path, how: &str, why: Option<&str>) {
     let mut o = json::Obj::new();
-    o.put("in", json::str(&path.to_string_lossy())).put("result", json::str(how)).put("error", json::opt_str(why));
+    o.put("in", json::path(path)).put("result", json::str(how)).put("error", json::opt_str(why));
     crate::say(&o.line());
 }
