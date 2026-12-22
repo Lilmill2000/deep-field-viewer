@@ -727,9 +727,6 @@ def main():
                      "tifffile": tifffile.__version__, "Pillow": PIL.__version__},
     })
     print(f"srgb.icc: {len(srgb)} bytes, sha256 {sha(srgb)}")
-    if out == DEFAULT_OUT:
-        import make_rich                        # the rich readers' fixtures, beside make.py's
-        make_rich.main([])
     return 0
 
 

@@ -354,6 +354,7 @@ pub fn draw_list(tree: &Tree, i: usize, ink: &mut Ink) {
     let pad = ink.px(FIELD_PAD);
     let w = all.w - if bar.is_some() { ink.px(MARGIN) } else { 0 };
     ink.fill(all, ink.colour(Role::Field));
+    let mut words = Vec::with_capacity(rows.seen);
     for (k, item) in items(tree, i).iter().enumerate().skip(rows.first).take(rows.seen) {
         let r = Rect { y: all.y + (k - rows.first) as i32 * rows.high, w, h: rows.high, ..all };
         let role = if pick == Some(k) {
@@ -365,8 +366,9 @@ pub fn draw_list(tree: &Tree, i: usize, ink: &mut Ink) {
             }
             Role::Text
         };
-        ink.words(Rect { x: r.x + pad, w: r.w - 2 * pad, ..r }, item, role, Align::Left);
+        words.push((Rect { x: r.x + pad, w: r.w - 2 * pad, ..r }, item.as_str(), role));
     }
+    ink.words_all(&words);
     if let Some(bar) = bar {
         bar.draw(tree.part.is_some(), ink);
     }

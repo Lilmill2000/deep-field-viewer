@@ -27,6 +27,7 @@
 //! `WM_DPICHANGED` sent from this thread, so its RECT is this process's,
 //! through the real window procedure). P3-9 adds `hold_raw` (a camera RAW's
 //! real decode waits while on; `DFV_TEST_HOLD_RAW=1` turns it on at start).
+//! P6-L1 has `key`, `resize` and `second` where the window is winit's.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
@@ -341,7 +342,7 @@ mod sys {
     pub fn answer_only(win: Win, socket: &UnixListener, user: libc::uid_t) {
         for client in socket.incoming() {
             match client {
-                Ok(client) if from(&client, user) => talk(win, &client),
+                Ok(client) if from(&client, user) => talk::<UnixStream>(win, &client),
                 Ok(_) => {}
                 // (No room for another, say: it is tried again.)
                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
@@ -477,6 +478,9 @@ fn answer(win: Win, line: &str) -> String {
             win.say_dpi(dpi, to);
             return "{\"ok\":true}".into();
         }
+        // P6-L1: what no test can do from outside on every system (`os/winit/probe.rs`).
+        #[cfg(all(unix, not(test)))]
+        "key" | "resize" | "second" => return super::os::probe(win, &op, get),
         "to_widget" => match (num("x"), num("y")) {
             (Ok(x), Ok(y)) => Op::ToWidget { x, y },
             (Err(e), _) | (_, Err(e)) => return error(&e),
@@ -840,8 +844,6 @@ mod tests {
             assert!(!reply.is_empty() && (name.is_empty() || names.iter().any(|n| n == name)), "{line}: {reply}");
             assert_eq!(names.iter().any(|n| n == "error"), *name == "error", "{line}: {reply}");
         }
-        // (The answer to "close" is there before the window has had its turn.)
-        v.win.run(std::time::Duration::from_secs(10), || false);
         assert!(v.win.seen(|s| s.closed));
         if let Some(Value::Str(dump)) = parse(&replies[1]).ok().and_then(|f| f.into_iter().find(|(n, _)| n == "path")).map(|f| f.1) {
             std::fs::remove_file(dump).unwrap();

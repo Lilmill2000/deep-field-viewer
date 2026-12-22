@@ -245,9 +245,7 @@ fn ten_thousand_frames_take_the_memory_of_one() {
         assert_eq!((info.frames, n), (Some(10_000), 10_000));
         let one = w * h * if dispose == 3 { 4 } else { 1 };
         println!("GIF of 10,000 frames, disposal {dispose}: {most} bytes, the canvas being {}", w * h * 4);
-        // (Elsewhere than on Windows a file as small as this is read, not mapped: `mapped.rs`.)
-        let file = if cfg!(windows) { 0 } else { fs::metadata(&path).unwrap().len() as usize };
-        assert!(most <= w * h * 4 + one + file + BESIDE, "{most}");
+        assert!(most <= w * h * 4 + one + BESIDE, "{most}");
     }
     let path = t.with(&small_webp(61, 45, 10_000)).clone();
     let start = Instant::now();

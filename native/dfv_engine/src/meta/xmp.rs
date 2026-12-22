@@ -494,8 +494,6 @@ struct Name<'a> {
     prefix: &'a str,
     /// A number made of the prefix: every name in the packet is looked for here.
     key: u64,
-    /// The one before it in its row (`Walk::rows`), counted from 1; 0: none.
-    before: u16,
     space: Space,
     written: &'a str,
 }
@@ -506,16 +504,13 @@ struct Walk<'a> {
     at: usize,
     open: Vec<Open<'a>>,
     names: Vec<Name<'a>>,
-    /// Of the namespaces in reach that share the last bits of `key`, the one that
-    /// came last, counted from 1: a packet asks for each name, among 256 of them.
-    rows: [u16; 64],
     /// The element opened last is empty.
     empty: bool,
 }
 
 impl<'a> Walk<'a> {
     fn new(text: &'a str) -> Walk<'a> {
-        Walk { text, at: 0, open: Vec::new(), names: Vec::new(), rows: [0; 64], empty: false }
+        Walk { text, at: 0, open: Vec::new(), names: Vec::new(), empty: false }
     }
 
     /// The next piece; None when it isn't well formed.
@@ -553,10 +548,7 @@ impl<'a> Walk<'a> {
 
     fn close(&mut self, from: usize, to: usize) -> Option<Step<'a>> {
         let last = self.open.pop()?;
-        while self.names.len() > last.outer {
-            let name = self.names.pop()?;
-            self.rows[row(name.key)] = name.before;
-        }
+        self.names.truncate(last.outer);
         Some(Step::Close { from, to, place: last.place })
     }
 
@@ -575,10 +567,7 @@ impl<'a> Walk<'a> {
                 }
                 self.names.try_reserve(1).ok()?;
                 let prefix = a.name.strip_prefix("xmlns:").unwrap_or("");
-                let key = key(prefix);
-                let before = self.rows[row(key)];
-                self.names.push(Name { prefix, key, before, space: Space::of(a.value), written: &text[a.from..a.to] });
-                self.rows[row(key)] = self.names.len() as u16;
+                self.names.push(Name { prefix, key: key(prefix), space: Space::of(a.value), written: &text[a.from..a.to] });
             }
         }
         let tail = text[at..].trim_ascii_start();
@@ -609,15 +598,7 @@ impl<'a> Walk<'a> {
             return (Space::Xml, local);
         }
         let key = key(prefix);
-        let mut at = self.rows[row(key)];
-        while at > 0 {
-            let name = &self.names[at as usize - 1];
-            if name.key == key && name.prefix == prefix {
-                return (name.space, local);
-            }
-            at = name.before;
-        }
-        (Space::Other, local)
+        (self.names.iter().rev().find(|n| n.key == key && n.prefix == prefix).map_or(Space::Other, |n| n.space), local)
     }
 
     /// How many namespaces were in reach outside the innermost element.
@@ -641,11 +622,6 @@ impl<'a> Walk<'a> {
 
 fn key(prefix: &str) -> u64 {
     prefix.bytes().fold(0, |key, b| key.wrapping_mul(257).wrapping_add(b as u64 + 1))
-}
-
-fn row(key: u64) -> usize {
-    // (Prefixes that end alike differ further up.)
-    (key ^ key >> 8 ^ key >> 16) as usize % 64
 }
 
 /// `name="value"`, with the space before it from `from` on.

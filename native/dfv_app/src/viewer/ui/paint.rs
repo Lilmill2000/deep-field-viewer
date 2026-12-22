@@ -5,12 +5,9 @@
 //! draw with an `Ink`, which keeps to the column: also words, half of which are
 //! above its top.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-
 use super::layout::{wrap, RING, TITLE_PAD};
 use super::style::{Role, Style};
-use super::{button, combo, edit, scroll, slider, Control, Letters, Line, Tree};
+use super::{button, combo, edit, scroll, slider, Control, Letters, Tree};
 use crate::viewer::arrows::{over, seg_dist};
 use crate::viewer::chrome::clip;
 use crate::viewer::render::{BackBuffer, Rect};
@@ -39,8 +36,6 @@ pub fn draw(tree: &Tree, area: Rect, style: &Style, letters: &mut dyn Letters, b
                 let title = tree.scrolled(n.hit);
                 let frame = Rect { y: title.y + title.h, h: r.h - title.h, ..r };
                 ink.frame(frame, style.line(), style.faint());
-                // (A title that has just become longer has no room yet: not over what is below.)
-                ink.area = clip(ringed(title, style), ink.area);
                 match on {
                     Some(_) => button::draw(tree, i, title, look, ink),
                     None => {
@@ -66,7 +61,6 @@ pub fn draw(tree: &Tree, area: Rect, style: &Style, letters: &mut dyn Letters, b
         }
     }
     ink.area = area;
-    ink.flush();
     scroll::draw(tree, ink);
     if let Some(i) = tree.open() {
         combo::draw_list(tree, i, ink);
@@ -131,28 +125,13 @@ pub struct Ink<'a> {
     /// Inside the buffer; nothing is drawn outside it. (Made smaller for a
     /// while, it cuts what is within a field.)
     pub area: Rect,
-    /// Words that wait: the font gets ready once for all of them, which takes
-    /// longer than a word.
-    waiting: Vec<Line>,
-}
-
-impl Drop for Ink<'_> {
-    fn drop(&mut self) {
-        self.flush();
-    }
 }
 
 impl<'a> Ink<'a> {
     /// To draw in `area` of `buf`, as far as it is inside.
     pub fn new(style: &'a Style, letters: &'a mut dyn Letters, buf: &'a mut BackBuffer, area: Rect) -> Ink<'a> {
         let area = clip(area, Rect { x: 0, y: 0, w: buf.w, h: buf.h });
-        Ink { style, letters, buf, area, waiting: Vec::new() }
-    }
-
-    /// Draw the words that wait: before anything is drawn over them, and at the end.
-    pub fn flush(&mut self) {
-        self.letters.draw_all(self.buf, &self.waiting);
-        self.waiting.clear();
+        Ink { style, letters, buf, area }
     }
 
     pub fn px(&self, logical: f64) -> i32 {
@@ -164,19 +143,7 @@ impl<'a> Ink<'a> {
     }
 
     pub fn fill(&mut self, r: Rect, c: [u8; 3]) {
-        let r = clip(r, self.area);
-        if r.w == 0 || r.h == 0 {
-            return;
-        }
-        // The first row, and that one again and again: a whole column at 192 dpi
-        // takes a fraction of what it takes pixel by pixel (`BackBuffer::fill`).
-        self.buf.fill(Rect { h: 1, ..r }, c);
-        let (stride, n) = (self.buf.stride(), r.w as usize * 4);
-        let first = r.y as usize * stride + r.x as usize * 4;
-        let all = self.buf.pixels();
-        for y in 1..r.h as usize {
-            all.copy_within(first..first + n, first + y * stride);
-        }
+        self.buf.fill(clip(r, self.area), c);
     }
 
     /// A frame along the inside of `r`, `t` pixels thick.
@@ -209,7 +176,7 @@ impl<'a> Ink<'a> {
         }
         let c = self.colour(role);
         if seen == r {
-            return self.waiting.push((r, s.into(), c, align));
+            return self.letters.draw(self.buf, r, s, c, align);
         }
         // Partly outside: `Letters` cuts words only where their rectangle ends,
         // so the whole line is drawn apart, over what is there, and the part
@@ -219,6 +186,18 @@ impl<'a> Ink<'a> {
         copy(self.buf, seen, &mut whole, there);
         self.letters.draw(&mut whole, Rect { x: 0, y: 0, ..r }, s, c, align);
         copy(&whole, there, self.buf, seen);
+    }
+
+    /// Lines of words at the left, each as `words` draws it, but the font gets
+    /// ready for them only once.
+    pub fn words_all(&mut self, lines: &[(Rect, &str, Role)]) {
+        let whole = |r: &Rect| r.w > 0 && r.h > 0 && clip(*r, self.area) == *r;
+        let (whole, cut): (Vec<_>, Vec<_>) = lines.iter().partition(|(r, ..)| whole(r));
+        let whole: Vec<_> = whole.iter().map(|&&(r, s, role)| (r, s, self.colour(role))).collect();
+        self.letters.draw_all(self.buf, &whole);
+        for &&(r, s, role) in &cut {
+            self.words(r, s, role, Align::Left);
+        }
     }
 
     /// Words from `r`'s top down, on as many lines as its width needs.
@@ -287,34 +266,19 @@ fn copy(from: &BackBuffer, a: Rect, to: &mut BackBuffer, b: Rect) {
 pub struct SystemFont {
     font: Font,
     height: i32,
-    /// Of all words asked for so far: the layout asks for the same again with
-    /// each change.
-    widths: RefCell<HashMap<Box<str>, i32>>,
 }
-
-/// More widths than these are forgotten: a day of read-outs.
-const WIDTHS: usize = 5_000;
 
 impl SystemFont {
     pub fn new(style: &Style) -> Option<SystemFont> {
         let font = Font::new(style.font_dpi())?;
         let height = font.height();
-        Some(SystemFont { font, height, widths: RefCell::default() })
+        Some(SystemFont { font, height })
     }
 }
 
 impl Letters for SystemFont {
     fn width(&self, s: &str) -> i32 {
-        let mut widths = self.widths.borrow_mut();
-        if let Some(&w) = widths.get(s) {
-            return w;
-        }
-        if widths.len() >= WIDTHS {
-            widths.clear();
-        }
-        let w = self.font.width(s);
-        widths.insert(s.into(), w);
-        w
+        self.font.width(s)
     }
 
     fn height(&self) -> i32 {
@@ -327,13 +291,13 @@ impl Letters for SystemFont {
         }
     }
 
-    fn draw_all(&mut self, buf: &mut BackBuffer, lines: &[Line]) {
+    fn draw_all(&mut self, buf: &mut BackBuffer, lines: &[(Rect, &str, [u8; 3])]) {
         if lines.is_empty() {
             return;
         }
         if let Some(mut p) = Painter::new(buf, &self.font) {
-            for (r, s, colour, align) in lines {
-                p.text(*r, s, *colour, *align);
+            for &(r, s, colour) in lines {
+                p.text(r, s, colour, Align::Left);
             }
         }
     }

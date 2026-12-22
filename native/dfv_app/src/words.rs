@@ -30,6 +30,29 @@ fn typed(first: Option<OsString>) -> String {
     }
 }
 
+/// The viewer was started where there is no screen (Linux and macOS: over ssh,
+/// say, or in a container). `why`: the system's own words.
+#[cfg(unix)]
+#[cfg_attr(test, allow(dead_code))]
+pub fn no_screen(why: &str) -> String {
+    let p = program();
+    format!("{p}: there is no screen here to show a picture on ({why}). To convert pictures {p} needs none: see {p} --help.")
+}
+
+/// The screen is there, but gives no window.
+#[cfg(unix)]
+#[cfg_attr(test, allow(dead_code))]
+pub fn no_window(why: &str) -> String {
+    format!("{}: the window can't be opened ({why})", program())
+}
+
+/// The window was there, and the screen's server went away under it.
+#[cfg(unix)]
+#[cfg_attr(test, allow(dead_code))]
+pub fn screen_lost(why: &str) -> String {
+    format!("{}: the screen went away ({why})", program())
+}
+
 /// The whole usage error line (exit 2, stderr).
 pub fn usage(problem: &str) -> String {
     let p = program();
@@ -249,8 +272,7 @@ Many pictures at once:
   --recurse            go into the folders inside the folders given, too
   --if-exists WHAT     when a file of the new name is there: skip the picture,
                        rename (save it beside that file; the default) or
-                       replace (another picture given is never replaced: the
-                       new one then gets a number)
+                       replace
 
 KEY is one of:
   {keys}
@@ -444,44 +466,20 @@ pub fn cancelled_many(left: usize) -> String {
 
 /// What a walk through the folders left out: how many, and the first few.
 pub fn left_out(why: Left, paths: &[&PathBuf]) -> String {
+    const FEW: usize = 5;
     let n = paths.len();
     let mut text = match why {
         Left::OnlineOnly => format!("{} left out: online only, and opening one downloads it.", pictures(n)),
         Left::LinkToFolder if n == 1 => "1 link to a folder not followed.".into(),
         Left::LinkToFolder => format!("{} links to folders not followed.", grouped(n as f64, 0)),
-        Left::OddName if n == 1 => "1 folder left out: its name ends in a dot or a space, and this system can't find it so.".into(),
-        Left::OddName => {
-            format!("{} folders left out: their names end in a dot or a space, and this system can't find them so.", grouped(n as f64, 0))
-        }
     };
-    text += &first_few(paths);
-    text + "\n"
-}
-
-/// The first few of `paths`, a line each.
-fn first_few(paths: &[&PathBuf]) -> String {
-    const FEW: usize = 5;
-    let (n, mut text) = (paths.len(), String::new());
     for path in paths.iter().take(FEW) {
         text += &format!("\n  {}", path.to_string_lossy());
     }
     if n > FEW {
         text += &format!("\n  and {} more", grouped((n - FEW) as f64, 0));
     }
-    text
-}
-
-/// Files that a run which was ended, or is still at work, has left.
-pub fn unfinished(paths: &[&PathBuf]) -> String {
-    let n = paths.len();
-    let files = if n == 1 { "1 unfinished file was".into() } else { format!("{} unfinished files were", grouped(n as f64, 0)) };
-    let text = first_few(paths);
-    format!("{files} in the folder before. If nothing else is being saved there now, delete what is left of them:{text}\n")
-}
-
-/// With `replace`: pictures whose new name is that of another picture given.
-pub fn numbered(n: usize) -> String {
-    format!("{} saved with a number after the name: another one given has that name, and is never written over.", pictures(n))
+    text + "\n"
 }
 
 pub fn note_bits_of_many(n: usize, bits: u8) -> String {

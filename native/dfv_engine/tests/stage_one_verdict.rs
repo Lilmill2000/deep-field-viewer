@@ -163,7 +163,7 @@ fn stage_ones_verdict_is_the_checks_on_every_fixture_and_damaged_copy() {
 fn stage_ones_verdict_is_the_checks_on_every_corpus_jpeg() {
     let dir = corpus();
     if !dir.is_dir() {
-        eprintln!("the corpus' JPEGs are not there: skipped");
+        eprintln!("{}: no corpus, skipped", dir.display());
         return;
     }
     let mut files = Vec::new();

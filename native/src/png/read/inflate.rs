@@ -8,7 +8,6 @@
 //!     is represented by marker symbols 256 + i, which are resolved later,
 //!     once the bytes before the starting point are known. That is what lets
 //!     many threads inflate one stream at once.
-use crate::{zeroed, NoMemory};
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
@@ -32,12 +31,6 @@ pub enum Error {
     Limit,
     /// Working memory could not be had.
     NoMemory,
-}
-
-impl From<NoMemory> for Error {
-    fn from(_: NoMemory) -> Error {
-        Error::NoMemory
-    }
 }
 
 pub struct Seg {
@@ -468,8 +461,8 @@ impl Inflater {
             final_block: false,
             fixed: false,
             stored_left: 0,
-            lt: zeroed(LT_SIZE)?,
-            dt: zeroed(DT_SIZE)?,
+            lt: vec![0u32; LT_SIZE],
+            dt: vec![0u32; DT_SIZE],
             max_seg: usize::MAX,
             blocks_done: 0,
         };

@@ -109,26 +109,6 @@ fn eight_bit_colour(file: &Heif, item: u32) -> bool {
     (1..=3).contains(&h.chroma_format) && h.bit_depth_luma == 8 && h.bit_depth_chroma == 8 && pixi_ok
 }
 
-/// What decoding the `w` x `h` picture of `file` takes besides the picture and
-/// its samples, for those who have to know before it is decoded (`how`). An
-/// HEVC decoder holds several pictures of the size that is coded, a tile's or
-/// the whole. Measured with Windows' (2026-12-22, 0.3 to 12 megapixels): 42
-/// bytes a pixel, 68 where a colour has more than 8 bits; the small ones 5 to
-/// 60 MB. (For another system's decoder: its own numbers.)
-pub(super) fn decoder_memory(file: Option<&Heif>, w: usize, h: usize) -> u64 {
-    const LEAST: u64 = 60 << 20;
-    let coded = file.and_then(|file| {
-        let item = file.primary_item()?;
-        let one = if item.kind == *b"grid" { *file.references_from(b"dimg", item.id).first()? } else { item.id };
-        let (w, h) = file.ispe(one)?;
-        // (Transparency is a picture of its own.)
-        let pictures = if file.has_alpha(item.id) { 2 } else { 1 };
-        Some((w as u64 * h as u64 * pictures, eight_bit_colour(file, one)))
-    });
-    let (pixels, eight) = coded.unwrap_or((w as u64 * h as u64, false));
-    pixels.saturating_mul(if eight { 42 } else { 68 }).max(LEAST)
-}
-
 /// The picture Windows' codec gives for the primary item of `file`, when
 /// the boxes foresee it; None when they do not, and the file is decoded at
 /// open as Python decodes it.
@@ -234,8 +214,6 @@ pub(crate) struct HeicWhole {
     data: Mapped,
     facts: HeicFacts,
     tiles: Option<heic::Picture>,
-    /// `decoder_memory`.
-    holds: u64,
 }
 
 /// The picture of a HEIC file's bytes as this engine decodes it itself
@@ -265,10 +243,6 @@ impl RowsDone for NoRows {
 }
 
 impl Whole for HeicWhole {
-    fn holds(&self) -> u64 {
-        self.holds
-    }
-
     fn decode(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize) -> Result<Option<String>, Error> {
         self.decode_marking(out, cancel, workers, &NoRows)
     }
@@ -308,7 +282,6 @@ pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan),
     let facts = boxes.as_ref().and_then(heic_facts);
     let size = facts.as_ref().map(|f| (f.width as usize, f.height as usize));
     let tiles = boxes.as_ref().filter(|_| hevc_decoder::READY && facts.is_some()).and_then(heic::plan).filter(|p| Some(p.size()) == size);
-    let holds = size.map_or(0, |(w, h)| decoder_memory(boxes.as_ref(), w, h));
     drop(boxes);
     header.icc = icc;
     header.ppi = None;
@@ -325,7 +298,7 @@ pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan),
         header.height = facts.height;
         header.bits = 8;
         header.grey = false;
-        return Ok((header, Plan::Whole { decode: Box::new(HeicWhole { data, facts, tiles, holds }), scratch: 0 }));
+        return Ok((header, Plan::Whole { decode: Box::new(HeicWhole { data, facts, tiles }), scratch: 0 }));
     }
     // Decoded at open, as Python decodes it.
     let (decoded, label) = system::heic_at_open(&data, &header, budget)?;
@@ -392,7 +365,7 @@ mod tests {
         let facts = heic_facts(&boxes).unwrap();
         let tiles = heic::plan(&boxes);
         assert!(tiles.is_some(), "photo.heic is the engine's own to decode");
-        Some(HeicWhole { data, facts, tiles, holds: 0 })
+        Some(HeicWhole { data, facts, tiles })
     }
 
     #[test]
@@ -425,10 +398,8 @@ mod tests {
         let size = whole.facts.width as usize * whole.facts.height as usize * 3;
         let mut out = vec![0u8; size];
         // On a busy PC the first rows can be the last done (the decoder that has
-        // them starts late), and the word to stop comes too late: once more
-        // then. (Five times weren't enough on a full one; one that never
-        // stops comes to the end every time, in 6 s here.)
-        for _ in 0..40 {
+        // them starts late), and the word to stop comes too late: once more then.
+        for _ in 0..5 {
             let cancel = AtomicI32::new(0);
             let told = Told { upto: Default::default(), cancel: Some(&cancel) };
             let e = whole.decode_marking(&mut out, &cancel, 4, &told).unwrap_err();

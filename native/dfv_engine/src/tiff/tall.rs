@@ -27,9 +27,8 @@ const PART: usize = 1 << 18;
 pub(super) struct Tall {
     pieces: Pieces,
     colour: Colour,
-    /// Strips decoded at the same time, at most, and what each takes.
+    /// Strips decoded at the same time, at most.
     at_once: usize,
-    own: u128,
 }
 
 /// How samples become colours.
@@ -59,12 +58,7 @@ impl Tall {
         if at_once == 0 {
             return Err(pieces);
         }
-        Ok((Tall { pieces, colour, at_once, own }, samples + at_once as u128 * own))
-    }
-
-    /// The memory `try_first` takes.
-    pub(super) fn opening(&self) -> u128 {
-        self.own
+        Ok((Tall { pieces, colour, at_once }, samples + at_once as u128 * own))
     }
 
     /// Whether the first strip that isn't empty begins as it should.
@@ -167,14 +161,6 @@ impl Tall {
 impl Whole for Tall {
     fn spreads(&self) -> bool {
         self.at_once > 1
-    }
-
-    /// (With more threads than it was opened with, more strips at once; and the
-    /// sample for the stretch.)
-    fn holds(&self) -> u64 {
-        let more = count(&self.pieces).saturating_sub(self.at_once) as u128 * self.own;
-        let sample = if matches!(self.colour, Colour::Stretched(..)) { 2_000_000 * super::STRETCHED } else { 0 };
-        crate::how::long(more + sample)
     }
 
     fn decode(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize) -> Result<Option<String>, Error> {

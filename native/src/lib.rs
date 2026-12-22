@@ -145,21 +145,11 @@ fn physical_memory() -> usize {
     })
 }
 
-/// `n` zeros, or NoMemory. A big buffer comes from the system as it is: what
-/// is never written to takes no memory.
-pub(crate) fn zeroed<T: Copy + From<u8>>(n: usize) -> Result<Vec<T>, NoMemory> {
-    could_be::<T>(0, n)?;
-    let layout = std::alloc::Layout::array::<T>(n).map_err(|_| NoMemory)?;
-    if layout.size() == 0 {
-        return Ok(Vec::new());
-    }
-    // SAFETY: the layout is not empty; all bits zero is a value of every type
-    // that a u8 can be turned into (they are numbers), and the vector takes
-    // over an allocation of exactly its own layout.
-    unsafe {
-        let p = std::alloc::alloc_zeroed(layout) as *mut T;
-        if p.is_null() { Err(NoMemory) } else { Ok(Vec::from_raw_parts(p, n, n)) }
-    }
+/// `n` zero bytes, or NoMemory.
+pub(crate) fn zeroed(n: usize) -> Result<Vec<u8>, NoMemory> {
+    let mut v = Vec::new();
+    grow(&mut v, n)?;
+    Ok(v)
 }
 
 /// Run the body of an exported function: no panic gets past this.
@@ -319,11 +309,10 @@ mod tests {
 
     #[test]
     fn memory_that_is_not_there_is_an_error_not_an_abort() {
-        assert_eq!(zeroed::<u16>(1000), Ok(vec![0u16; 1000]));
-        assert_eq!(zeroed::<u8>(0), Ok(vec![]));
+        assert_eq!(zeroed(1000).map(|v| v.len()), Ok(1000));
         // More than any PC has (and more than an allocation may be at all).
-        assert_eq!(zeroed::<u8>(usize::MAX / 2).map(|v| v.len()), Err(NoMemory));
-        assert_eq!(zeroed::<u8>(1usize << 46).map(|v| v.len()), Err(NoMemory));
+        assert_eq!(zeroed(usize::MAX / 2).map(|v| v.len()), Err(NoMemory));
+        assert_eq!(zeroed(1usize << 46).map(|v| v.len()), Err(NoMemory));
         let mut v = vec![7u16; 10];
         assert_eq!(grow(&mut v, (isize::MAX as usize) / 2), Err(NoMemory));
         assert_eq!(v, vec![7u16; 10], "a buffer that could not grow is left as it was");

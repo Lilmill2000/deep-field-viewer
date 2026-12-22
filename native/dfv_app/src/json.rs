@@ -2,36 +2,22 @@
 //! line, keys in the order given.
 
 use std::fmt::Write as _;
-use std::path::Path;
 
 /// A JSON string.
 pub fn str(s: &str) -> String {
-    of(s.chars().map(u32::from), s.len())
-}
-
-/// A file's name as a JSON string. What isn't text in it is written so that a
-/// reader gets the name back: half a pair of UTF-16 on Windows as that half,
-/// a byte that isn't UTF-8 as U+DC00 and the byte (Python's `os.fsencode`
-/// makes it the byte again).
-pub fn path(p: &Path) -> String {
-    of(dfv_engine::paths::py_code_points(p).into_iter(), p.as_os_str().len())
-}
-
-fn of(points: impl Iterator<Item = u32>, about: usize) -> String {
-    let mut out = String::with_capacity(about + 2);
+    let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
-    for p in points {
-        match char::from_u32(p) {
-            Some('"') => out.push_str("\\\""),
-            Some('\\') => out.push_str("\\\\"),
-            Some('\n') => out.push_str("\\n"),
-            Some('\r') => out.push_str("\\r"),
-            Some('\t') => out.push_str("\\t"),
-            Some(c) if p >= 0x20 => out.push(c),
-            // (Half a pair is no character.)
-            _ => {
-                let _ = write!(out, "\\u{p:04x}");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
             }
+            c => out.push(c),
         }
     }
     out.push('"');
@@ -91,13 +77,6 @@ mod tests {
     fn strings_are_escaped() {
         assert_eq!(str("a\"b\\c\nd\u{1}é"), "\"a\\\"b\\\\c\\nd\\u0001é\"");
         assert_eq!(opt_str(None), "null");
-        assert_eq!(path(Path::new("a\"\u{1F600}\t.png")), "\"a\\\"\u{1F600}\\t.png\"");
-        #[cfg(windows)]
-        let (odd, want) = (std::os::windows::ffi::OsStringExt::from_wide(&[0x61, 0xD800, 0x62]), "\"a\\ud800b\"");
-        #[cfg(not(windows))]
-        let (odd, want) = (std::os::unix::ffi::OsStringExt::from_vec(b"a\xE9b".to_vec()), "\"a\\udce9b\"");
-        let odd: std::ffi::OsString = odd;
-        assert_eq!(path(Path::new(&odd)), want);
     }
 
     #[test]

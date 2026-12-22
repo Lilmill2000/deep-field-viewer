@@ -37,7 +37,7 @@ STORAGE = {0xFE, 0xFF, *range(0x102, 0x107), 0x10A, 0x111, 0x115, 0x116, 0x117, 
 DESCRIBE = {0x10D, 0x10E, 0x10F, 0x110, 0x131, 0x132, 0x13B, 0x8298, 0x9C9B, 0x9C9C, 0x9C9D, 0x9C9E, 0x9C9F, 0x9003, 0x829A, 0x829D, 0x8827, 0x920A,
             0xC614, 0xC62F}
 TRACES = [t for v in (581234, 563412) for t in (struct.pack("<I", v), struct.pack(">I", v))]
-TRACES += [t.encode() for t in ("51,8.96", "10,2.93", "51.1494", "10.0489", "Newtown", "NEWTOWN", "Somewhere", "United States", "Grand")]
+TRACES += [t.encode() for t in ("35,8.96", "90,2.93", "35.1494", "90.0489", "Memphis", "MEMPHIS", "Tennessee", "United States", "Beale")]
 
 Tags = collections.namedtuple("Tags", "main exif gps interop")
 
@@ -181,7 +181,7 @@ def cameras():
             assert got.main[0x10F] == b.main[0x10F] and got.exif[NOTE] == b.exif[NOTE] and got.gps == b.gps, path
             v = pyvips.Image.new_from_file(path)
             assert v.get("exif-ifd0-Orientation").startswith("1 "), path
-            assert v.get("exif-ifd3-GPSLatitude").startswith("51/1 8/1 581234/10000"), path
+            assert v.get("exif-ifd3-GPSLatitude").startswith("35/1 8/1 581234/10000"), path
             assert b"An Artist" in bytes(v.get("xmp-data")), path
             assert cv2.imread(path) is not None
         for end in ("tif", "big.tif"):

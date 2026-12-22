@@ -103,7 +103,7 @@ pub fn dropped_kind(kind: Kind) -> Error {
     let name = kind.display_name().unwrap_or("picture");
     let why = if kind == Kind::JpegXr {
         let system = if cfg!(target_os = "macos") { "macOS" } else { "Linux" };
-        messages::not_here_yet(name, system, "it has no decoder of its own for them")
+        messages::not_here_yet(name, system, "only Windows brings a codec for them")
     } else {
         messages::dropped_kind(name, name)
     };

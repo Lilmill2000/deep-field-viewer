@@ -10,14 +10,14 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{GlobalFree, COLORREF, HGLOBAL, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HGLOBAL, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleDC, CreateRectRgn, CreateSolidBrush, DeleteDC, DeleteObject,
     EndPaint, ExcludeClipRect, FillRect, GdiFlush, GetDC, GetUpdateRect, InvalidateRect, InvalidateRgn, ReleaseDC,
     RestoreDC, SaveDC, ScreenToClient, SelectObject, UpdateWindow, HBRUSH, HDC, HGDIOBJ, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::ProcessStatus::{K32EnumProcessModules, K32GetModuleBaseNameW};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
@@ -47,13 +47,8 @@ use crate::viewer::{chrome, fullscreen, input, placement, startup, steps, taskba
 extern "system" {
     fn OpenClipboard(owner: HWND) -> i32;
     fn GetClipboardData(format: u32) -> *mut c_void;
-    fn EmptyClipboard() -> i32;
-    fn SetClipboardData(format: u32, block: *mut c_void) -> *mut c_void;
     fn CloseClipboard() -> i32;
 }
-
-/// The clipboard's plain text (CF_UNICODETEXT).
-const UNICODE_TEXT: u32 = 13;
 
 // ------------------------------------------------------------------ the messages
 
@@ -288,8 +283,9 @@ impl Win {
     }
 
     /// The text in the clipboard.
-    #[allow(dead_code)] // (until V12)
+    #[allow(dead_code)] // (until V6)
     pub fn clipboard(self) -> Option<String> {
+        const UNICODE_TEXT: u32 = 13;
         // SAFETY: opened for our own window and closed again; the block
         // belongs to the clipboard and is only read while it is open.
         unsafe {
@@ -299,27 +295,6 @@ impl Win {
             let text = text_in(HGLOBAL(GetClipboardData(UNICODE_TEXT)));
             CloseClipboard();
             text
-        }
-    }
-
-    /// Put `text` into the clipboard, in the place of what is there: only when
-    /// the user has pressed the key for it. False: another program has it open
-    /// (it keeps what it had), or there is no memory.
-    #[allow(dead_code)] // (until V12)
-    pub fn set_clipboard(self, text: &str) -> bool {
-        let Some(block) = block_of(text) else { return false };
-        // SAFETY: opened for our own window and closed again; the block is the
-        // clipboard's once it has taken it, and freed when it hasn't.
-        unsafe {
-            let mut taken = false;
-            if OpenClipboard(self.hwnd()) != 0 {
-                taken = EmptyClipboard() != 0 && !SetClipboardData(UNICODE_TEXT, block.0).is_null();
-                CloseClipboard();
-            }
-            if !taken {
-                let _ = GlobalFree(Some(block));
-            }
-            taken
         }
     }
 
@@ -547,23 +522,6 @@ unsafe fn text_in(block: HGLOBAL) -> Option<String> {
         let text = String::from_utf16_lossy(&all[..n]);
         let _ = GlobalUnlock(block);
         Some(text)
-    }
-}
-
-/// `text` as the clipboard wants it: a block of its own, with a NUL at the end.
-fn block_of(text: &str) -> Option<HGLOBAL> {
-    let units = wide(text);
-    // SAFETY: a block of the size written, locked while it is.
-    unsafe {
-        let block = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2).ok()?;
-        let p = GlobalLock(block) as *mut u16;
-        if p.is_null() {
-            let _ = GlobalFree(Some(block));
-            return None;
-        }
-        std::ptr::copy_nonoverlapping(units.as_ptr(), p, units.len());
-        let _ = GlobalUnlock(block);
-        Some(block)
     }
 }
 
@@ -1174,6 +1132,7 @@ mod tests {
     /// A block as the clipboard gives it (never the user's own clipboard).
     #[test]
     fn the_text_of_a_block() {
+        use windows::Win32::System::Memory::{GlobalAlloc, GMEM_MOVEABLE};
         let block = |units: &[u16]| {
             // SAFETY: a block of the size written, locked while it is.
             unsafe {
@@ -1190,10 +1149,6 @@ mod tests {
             // Without its NUL: no further than the block.
             assert!(text_in(block(&[b'7' as u16; 8])).unwrap().starts_with("77777777"));
             assert_eq!(text_in(HGLOBAL::default()), None);
-            // And as it is given one.
-            for text in ["", "12.5 \u{2033}", "\u{1f600} a\r\nb"] {
-                assert_eq!(text_in(block_of(text).unwrap()).as_deref(), Some(text));
-            }
         }
     }
 }

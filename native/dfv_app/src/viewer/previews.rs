@@ -34,17 +34,27 @@ pub const KEEP_BYTES: u64 = 400 << 20;
 const PART_AGE_S: f64 = 600.0;
 
 /// `previews.CACHE_DIR`: `%LOCALAPPDATA%` (else the home folder) +
-/// `DeepFieldViewer\previews`. (Under `cargo test` a folder of the tests':
-/// theirs never touch the user's.)
+/// `DeepFieldViewer\previews`; elsewhere the system's own place for it, or
+/// none ("") for a user without a home. (Under `cargo test` a folder of the
+/// tests': theirs never touch the user's.)
 pub fn cache_dir() -> PathBuf {
     if cfg!(test) {
         return std::env::temp_dir().join(format!("dfv-previews-{}", std::process::id()));
     }
+    #[cfg(not(windows))]
+    return super::os::dirs().map(|d| d.cache).unwrap_or_default();
+    #[cfg(windows)]
+    windows_cache_dir()
+}
+
+#[cfg(windows)]
+fn windows_cache_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(home);
     base.join("DeepFieldViewer").join("previews")
 }
 
 /// `os.path.expanduser("~")` on Windows: USERPROFILE, else HOMEDRIVE + HOMEPATH.
+#[cfg(windows)]
 fn home() -> PathBuf {
     if let Some(p) = std::env::var_os("USERPROFILE") {
         return PathBuf::from(p);
@@ -75,6 +85,10 @@ pub fn cache_key(path: &Path) -> io::Result<String> {
 /// `previews.preview_cache_path(path)`; an error when the file can't be looked at.
 pub fn cache_path(path: &Path) -> io::Result<PathBuf> {
     let key = cache_key(path)?;
+    #[cfg(not(windows))]
+    if cache_dir().as_os_str().is_empty() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
     Ok(cache_dir().join(format!("{}.jpg", sha1::hex(key.as_bytes()))))
 }
 

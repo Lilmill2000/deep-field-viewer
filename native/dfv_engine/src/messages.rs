@@ -1,8 +1,6 @@
 //! Every user-facing string of the engine, verbatim from the Python engine
 //! (design Appendix B). Fixed texts are consts; texts with numbers or words
-//! in them are functions. Apostrophes are plain `'`. Where Python's text names
-//! Windows or a drive, the other systems have words of their own (P6-S5;
-//! `tests/windows_only.rs` looks for more).
+//! in them are functions. Apostrophes are plain `'`.
 
 use crate::text::{py_cut, py_first_line, py_strip, size_words, thousands};
 
@@ -11,10 +9,7 @@ use crate::text::{py_cut, py_first_line, py_strip, size_words, thousands};
 // ---------------------------------------------------------------------------
 
 /// FileNotFound.
-#[cfg(windows)]
 pub const GONE: &str = "This file is no longer there. It may have been moved, renamed or deleted, or its drive unplugged.";
-#[cfg(not(windows))]
-pub const GONE: &str = "This file is no longer there. It may have been moved, renamed or deleted, or its disk unplugged.";
 
 /// A folder (Value).
 pub const FOLDER: &str = "This is a folder, not a picture.";
@@ -23,13 +18,8 @@ pub const FOLDER: &str = "This is a folder, not a picture.";
 pub const LOCKED: &str = "This file can't be read just now: another program has it open and isn't sharing it, or you don't have permission to read it. Close it in the other program (or wait until that has finished saving) and try again.";
 
 /// Any other OS error (Os); `strerror` is the CRT's `strerror(errno)` text.
-#[cfg(windows)]
-pub fn system_couldnt_read(strerror: &str) -> String {
+pub fn windows_couldnt_read(strerror: &str) -> String {
     format!("Windows couldn't read this file ({strerror}). Check that its drive is connected and try again.")
-}
-#[cfg(not(windows))]
-pub fn system_couldnt_read(strerror: &str) -> String {
-    format!("This file couldn't be read ({strerror}). Check that its disk is connected and try again.")
 }
 
 /// An empty file (Damaged).
@@ -225,7 +215,6 @@ pub const NOT_A_PICTURE: &str = "This file isn't a picture this viewer can read:
 /// `_unreadable("heif")`'s reason (formats.py:1426-1439): `have` says, for
 /// each of the Store packages named `names`, whether it is installed (None:
 /// it can't be found out, which counts as not).
-#[cfg(windows)]
 pub fn heic_unreadable(have: &[Option<bool>], names: &[&str]) -> String {
     if have.iter().all(|h| *h == Some(true)) {
         return "Windows' HEIF and HEVC extensions are installed but can't read this HEIC file: it is damaged, or of a kind they don't support. Get a fresh copy of the file, or convert it to JPEG on the phone or computer it came from.".to_string();
@@ -298,10 +287,7 @@ pub const UNEXPECTED_SAVE: &str = "The file couldn't be written, so nothing was 
 pub const UNEXPECTED_START: &str = "A part of this program couldn't be started, so it can't open or save pictures. Install Deep Field Viewer again to repair it.";
 
 /// `_DISK_FULL`.
-#[cfg(windows)]
 pub const DISK_FULL: &str = "The disk is full, so the file couldn't be saved. Free some space on it, or save to another drive.";
-#[cfg(not(windows))]
-pub const DISK_FULL: &str = "The disk is full, so the file couldn't be saved. Free some space on it, or save to another disk.";
 
 /// `who` in the wrapper line, for save.
 pub const WHO_WRITER: &str = "What the writer said";

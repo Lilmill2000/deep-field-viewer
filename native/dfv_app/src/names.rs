@@ -52,32 +52,14 @@ pub fn fold(name: &OsStr) -> String {
     name.to_string_lossy().chars().flat_map(char::to_uppercase).flat_map(char::to_lowercase).collect()
 }
 
-/// The `n`th name of `path`'s picture: `stem.png`, `stem-2.png`... A stem that is
-/// too long for that is cut.
+/// The `n`th name of `path`'s picture: `stem.png`, `stem-2.png`...
 pub fn numbered(path: &Path, n: u32, ext: &str) -> OsString {
-    let stem = path.file_stem().unwrap_or_default();
-    let end = if n > 1 { format!("-{n}{ext}") } else { ext.into() };
-    let mut name = match stem.to_str() {
-        Some(text) => fitting(text, LONGEST.saturating_sub(end.len())).into(),
-        None => stem.to_os_string(),
-    };
-    name.push(end);
-    name
-}
-
-/// The longest name: in UTF-16's units on Windows, in bytes elsewhere.
-const LONGEST: usize = 255;
-
-/// As much of `text` as is no longer than `most`, in whole characters.
-fn fitting(text: &str, most: usize) -> &str {
-    let mut long = 0;
-    for (at, c) in text.char_indices() {
-        long += if cfg!(windows) { c.len_utf16() } else { c.len_utf8() };
-        if long > most {
-            return &text[..at];
-        }
+    let mut name = path.file_stem().unwrap_or_default().to_os_string();
+    if n > 1 {
+        name.push(format!("-{n}"));
     }
-    text
+    name.push(ext);
+    name
 }
 
 /// A folder that is written to: what it holds, the pictures to read among
@@ -119,9 +101,6 @@ pub struct Names<'a> {
     /// The files that were saved, and where each is. (Once a file is gone, some
     /// systems give its number to the next one, which may be another program's.)
     results: Mutex<HashMap<FileId, Vec<PathBuf>>>,
-    /// Unfinished files that were in the folders before: of a run that was
-    /// ended, or of one that is still at work.
-    pub unfinished: Vec<PathBuf>,
 }
 
 /// What to do about a name that is taken.
@@ -151,15 +130,13 @@ impl<'a> Names<'a> {
             known.entry(dir).or_insert_with_key(find).clone()
         };
         let mut plan = Plan { goals: HashMap::new(), names: Vec::new(), places: Vec::new() };
-        let (mut homes, mut unfinished) = (Vec::new(), Vec::new());
+        let mut homes = Vec::new();
         for p in pictures {
             let (home, goal) = (real(p.path.parent().unwrap_or(Path::new("")).into()), real(out.join(&p.under)));
             let (own, plain) = (fold(p.path.file_name().unwrap_or_default()), fold(&numbered(&p.path, 1, ext)));
             plan.goals.entry(goal.clone()).or_insert_with(|| {
-                let folder = out.join(&p.under);
-                let names = std::fs::read_dir(long_path(&folder)).into_iter().flatten().flatten().map(|e| e.file_name());
-                let note = |name: &OsString| if target::is_part(name) { unfinished.push(folder.join(name)) };
-                Goal { there: names.inspect(note).map(|name| fold(&name)).collect(), ..Goal::default() }
+                let names = std::fs::read_dir(long_path(&out.join(&p.under))).into_iter().flatten().flatten();
+                Goal { there: names.map(|e| fold(&e.file_name())).collect(), ..Goal::default() }
             });
             plan.names.push(Name { itself: home == goal && own == plain, goal, own, plain });
             homes.push(home);
@@ -169,8 +146,8 @@ impl<'a> Names<'a> {
                 goal.sources.insert(name.own.clone());
             }
         }
-        let (plan, sources, results) = (Mutex::new(plan), OnceLock::new(), Mutex::default());
-        let names = Names { pictures, out, ext, if_exists, plan, sources, results, unfinished };
+        let names =
+            Names { pictures, out, ext, if_exists, plan: Mutex::new(plan), sources: OnceLock::new(), results: Mutex::default() };
         names.give_out();
         names
     }
@@ -465,11 +442,5 @@ mod tests {
             assert_eq!(numbered(Path::new(name), 1, ".png"), new);
         }
         assert_eq!(numbered(Path::new("a.jpg"), 12, ".png"), "a-12.png");
-        // Too long with the number, or with the new ending: whole characters go.
-        let long = "\u{1F600}".repeat(if cfg!(windows) { 127 } else { 63 });
-        let cut = |n: usize| long.chars().take(long.chars().count() - n).collect::<String>();
-        assert_eq!(numbered(Path::new(&long), 1, ".png"), (cut(if cfg!(windows) { 2 } else { 1 }) + ".png").as_str());
-        assert_eq!(numbered(Path::new(&long), 1000, ".png"), (cut(if cfg!(windows) { 4 } else { 2 }) + "-1000.png").as_str());
-        assert_eq!(numbered(Path::new(&("a".repeat(251) + ".jpg")), 1, ".png"), ("a".repeat(251) + ".png").as_str());
     }
 }
