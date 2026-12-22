@@ -351,6 +351,40 @@ fn blocks() {
     assert_eq!(sys::alloc::held(), before);
 }
 
+/// What the system says this program holds: a Mac's own count, which rises
+/// and falls with it.
+#[cfg(target_os = "macos")]
+fn footprint() -> usize {
+    // SAFETY: the structure this flavour fills in.
+    unsafe {
+        let mut now: libc::rusage_info_v2 = std::mem::zeroed();
+        assert_eq!(libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V2, &mut now as *mut _ as *mut libc::rusage_info_t), 0);
+        now.ri_phys_footprint as usize
+    }
+}
+
+/// The allocator of Macs with an Apple chip keeps big blocks that were freed.
+#[cfg(target_os = "macos")]
+#[test]
+fn freed_blocks_go_back_to_the_system() {
+    passes("three_blocks_come_and_go");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "run by freed_blocks_go_back_to_the_system"]
+fn three_blocks_come_and_go() {
+    let first = footprint();
+    for size in [2 * MB, 20 * MB, 300 * MB] {
+        let blocks: Vec<Vec<u8>> = (1..4).map(|i| vec![i; size]).collect();
+        let full = footprint();
+        drop(std::hint::black_box(blocks));
+        let after = footprint();
+        println!("three blocks of {} MB: {} MB, freed {} MB", size / MB, (full - first) / MB, after.saturating_sub(first) / MB);
+        assert!(full - first >= 3 * size - MB && after <= first + MB, "{first} {full} {after}");
+    }
+}
+
 // -- Files that change while they are mapped ---------------------------------------
 
 #[test]
@@ -633,93 +667,66 @@ fn what_it_costs() {
     drop(half);
 }
 
-// TEMPORARY: what an Apple-chip Mac says while big blocks come and go.
-#[cfg(target_os = "macos")]
-fn now(what: &str, blocks: &[&[u8]]) {
-    // SAFETY: the structure this flavour fills in; mincore only asks.
-    unsafe {
-        let mut r: libc::rusage_info_v2 = std::mem::zeroed();
-        libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V2, &mut r as *mut _ as *mut libc::rusage_info_t);
-        let page = sys::page();
-        let seen: Vec<String> = blocks
-            .iter()
-            .map(|b| {
-                let mut v = vec![0u8; b.len() / page + 2];
-                let at = b.as_ptr() as usize / page * page;
-                let e = libc::mincore(at as *mut _, b.len(), v.as_mut_ptr().cast());
-                let n = v.iter().filter(|&&p| p & 0x21 != 0).count() * page / MB;
-                format!("{n}{}", if e == 0 { "" } else { "!" })
-            })
-            .collect();
-        println!("{what:<28} footprint {:5} resident {:5} left {:6} held {:5} in memory {seen:?}",
-                 r.ri_phys_footprint as usize / MB, r.ri_resident_size as usize / MB,
-                 sys::memory().unwrap() as usize / MB, sys::alloc::held() / MB);
-    }
-}
-
-#[cfg(target_os = "macos")]
+// TEMPORARY: a block got, written to page by page and freed, the system's
+// allocator and pages of our own.
+#[cfg(unix)]
 #[test]
 #[ignore = "temporary"]
 fn diag_child() {
-    extern "C" {
-        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
-    }
-    let full = |i: u8| {
-        let mut v = ask(300 * MB).unwrap();
-        v.resize(300 * MB, i);
-        v
-    };
-    println!("page {}", sys::page());
-    now("start", &[]);
-    let mut got: Vec<Vec<u8>> = (1..4).map(full).collect();
-    now("three written", &got.iter().map(|v| &v[..]).collect::<Vec<_>>());
-    for round in 0..3 {
-        got.pop();
-        now(&format!("{round}: one dropped"), &[]);
-        if round > 0 {
-            // SAFETY: may be called at any time.
-            let n = unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
-            now(&format!("{round}: relief gave {}", n / MB), &[]);
+    use std::alloc::{GlobalAlloc, System};
+    let page = sys::page();
+    #[cfg(target_os = "macos")]
+    for size in [MB, 4 * MB, 20 * MB, 40 * MB] {
+        extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
         }
-        for ms in [1, 10, 100, 1000] {
-            std::thread::sleep(std::time::Duration::from_millis(ms));
-            now(&format!("{round}: {ms} ms later"), &[]);
+        let layout = Layout::from_size_align(size, 8).unwrap();
+        let first = footprint() / MB;
+        // SAFETY: blocks used inside their size and freed as they were got.
+        unsafe {
+            let all: Vec<*mut u8> = (0..400 * MB / size).map(|_| System.alloc(layout)).collect();
+            all.iter().for_each(|p| p.write_bytes(1, size));
+            let full = footprint() / MB;
+            all.iter().for_each(|&p| System.dealloc(p, layout));
+            let freed = footprint() / MB;
+            let gave = malloc_zone_pressure_relief(std::ptr::null_mut(), 0) / MB;
+            println!("400 MB in blocks of {} MB, the system's: from {first} to {full}, freed {freed}, relief gave {gave}: {}", size / MB, footprint() / MB);
         }
-        let v = ask(300 * MB).unwrap();
-        // SAFETY: only asked about, never read.
-        now(&format!("{round}: asked again"), &[unsafe { std::slice::from_raw_parts(v.as_ptr(), 300 * MB) }]);
-        drop(v);
-        got.push(full(9));
-        now(&format!("{round}: and written"), &[&got[2]]);
     }
-    drop(got);
-    now("all dropped", &[]);
-    // The same by hand.
-    // SAFETY: a new mapping, written inside its length, then given back.
-    unsafe {
-        let p = libc::mmap(std::ptr::null_mut(), 300 * MB, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0);
-        libc::memset(p, 1, 300 * MB);
-        now("mmap written", &[]);
-        libc::munmap(p, 300 * MB);
-        now("munmap", &[]);
+    let touch = |p: *mut u8, size: usize| (0..size).step_by(page).for_each(|i| unsafe { *p.add(i) = 1 });
+    for threads in [1, 3] {
+        for mb in [1, 2, 4, 8, 16, 32, 100] {
+            let layout = Layout::from_size_align(mb * MB, 8).unwrap();
+            let n = (400 / mb).clamp(3, 100);
+            let run = |ours: bool| {
+                let t = std::time::Instant::now();
+                std::thread::scope(|s| {
+                    for _ in 0..threads {
+                        s.spawn(|| {
+                            for _ in 0..n {
+                                // SAFETY: a block used inside its size and freed as it was got.
+                                unsafe {
+                                    let p = if ours { Alloc.alloc(layout) } else { System.alloc(layout) };
+                                    touch(p, layout.size());
+                                    if ours { Alloc.dealloc(p, layout) } else { System.dealloc(p, layout) }
+                                }
+                            }
+                        });
+                    }
+                });
+                t.elapsed().as_secs_f64() / n as f64 * 1e6
+            };
+            let mut best = [f64::MAX; 2];
+            for _ in 0..5 {
+                best[0] = best[0].min(run(false));
+                best[1] = best[1].min(run(true));
+            }
+            println!("{threads} threads, {mb:3} MB: the system's {:8.1} us, ours {:8.1} us", best[0], best[1]);
+        }
     }
-    // And told it may have 1 GB, as the test that failed.
-    sys::alloc::allow(1 << 30);
-    let mut got: Vec<Vec<u8>> = (1..4).map(full).collect();
-    now("1 GB: three written", &[]);
-    println!("a fourth: {}", ask(300 * MB).is_some());
-    got.pop();
-    now("1 GB: one dropped", &[]);
-    for i in 0..5 {
-        let again = ask(300 * MB);
-        now(&format!("1 GB: try {i}: {}", again.is_some()), &[]);
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let again = ask(300 * MB);
-    println!("again: {}; one more: {}", again.is_some(), ask(300 * MB).is_some());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[test]
 fn diag() {
     let done = alone("diag_child").output().unwrap();

@@ -24,6 +24,15 @@ const CHECKED: usize = 64 << 20;
 /// place (std's `MIN_ALIGN` for 64-bit processors).
 const PLAIN_ALIGN: usize = 16;
 
+/// Blocks from this size on come straight from the system on a Mac, and go
+/// straight back. The allocator of Macs with an Apple chip keeps big blocks
+/// that were freed, and the system goes on counting them as this program's:
+/// 900 MB of them, all freed, for good (macos-26 runner, 2026-12-21). Linux'
+/// own allocator does the same as this from 32 MB on. (`dfv_direct`: to try
+/// it on Linux.)
+#[allow(unexpected_cfgs)]
+const DIRECT: usize = if cfg!(any(target_os = "macos", dfv_direct)) { COUNTED } else { usize::MAX };
+
 /// Bytes ever promised in counted blocks, and bytes ever given back: two
 /// counts, so that `take` sees that something came back while it judged.
 static TAKEN: AtomicUsize = AtomicUsize::new(0);
@@ -179,17 +188,43 @@ fn big(size: usize, get: impl FnOnce() -> *mut u8) -> *mut u8 {
     ptr
 }
 
+/// Whether a block is of the direct kind: told from what it was asked with,
+/// which every later call names again. (No page is smaller than 4 KB.)
+#[inline]
+fn direct(layout: &Layout) -> bool {
+    layout.size() >= DIRECT && layout.align() <= 4096
+}
+
+/// A counted block, from where its kind comes from.
+unsafe fn get(layout: Layout, zeroed: bool) -> *mut u8 {
+    if direct(&layout) {
+        super::take_pages(layout.size())
+    } else if zeroed {
+        System.alloc_zeroed(layout)
+    } else {
+        System.alloc(layout)
+    }
+}
+
+unsafe fn put(ptr: *mut u8, layout: Layout) {
+    if direct(&layout) {
+        super::give_pages(ptr, layout.size());
+    } else {
+        System.dealloc(ptr, layout);
+    }
+}
+
 pub struct Alloc;
 
 // SAFETY: every block is `System`'s, asked for and given back with the layout
-// the caller names; a refusal is a null pointer and leaves the old block as it was.
+// the caller names, or pages of its own (`direct`, by that same layout); a refusal is a null pointer and leaves the old block as it was.
 unsafe impl GlobalAlloc for Alloc {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if layout.size() < COUNTED {
             return System.alloc(layout);
         }
-        big(layout.size(), || System.alloc(layout))
+        big(layout.size(), || get(layout, false))
     }
 
     #[inline]
@@ -197,7 +232,7 @@ unsafe impl GlobalAlloc for Alloc {
         if layout.size() < COUNTED {
             return System.alloc_zeroed(layout);
         }
-        big(layout.size(), || System.alloc_zeroed(layout))
+        big(layout.size(), || get(layout, true))
     }
 
     #[inline]
@@ -206,7 +241,7 @@ unsafe impl GlobalAlloc for Alloc {
             return System.dealloc(ptr, layout);
         }
         leave(ptr as usize);
-        System.dealloc(ptr, layout);
+        put(ptr, layout);
         give(layout.size());
     }
 
@@ -219,13 +254,31 @@ unsafe impl GlobalAlloc for Alloc {
     }
 }
 
+/// A direct block made longer or shorter where it is; false, and nothing
+/// changed, when there is no room for it or something lies behind it.
+unsafe fn in_place(ptr: *mut u8, old: usize, new: usize) -> bool {
+    if new > old && !take(new - old) {
+        return false;
+    }
+    leave(ptr as usize);
+    let done = super::resize_pages(ptr, old, new);
+    let size = if done { new } else { old };
+    enter(ptr as usize, size);
+    give(old.max(new) - size);
+    done
+}
+
 /// `realloc` from or to a counted block.
 #[cold]
 #[inline(never)]
 unsafe fn resize(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-    if layout.align() > PLAIN_ALIGN {
-        // The system would move it through a second block: that one counts too.
-        let new = Alloc.alloc(Layout::from_size_align_unchecked(new_size, layout.align()));
+    let wanted = Layout::from_size_align_unchecked(new_size, layout.align());
+    if direct(&layout) && direct(&wanted) && in_place(ptr, layout.size(), new_size) {
+        return ptr;
+    }
+    if layout.align() > PLAIN_ALIGN || direct(&layout) || direct(&wanted) {
+        // It moves through a second block: that one counts too.
+        let new = Alloc.alloc(wanted);
         if !new.is_null() {
             std::ptr::copy_nonoverlapping(ptr, new, layout.size().min(new_size));
             Alloc.dealloc(ptr, layout);
