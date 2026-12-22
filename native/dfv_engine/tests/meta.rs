@@ -1198,7 +1198,7 @@ fn real_files() {
 /// How long the blocks take, from opening the file to what a JPEG is given:
 /// for a quiet PC and a plain release build (`-- --ignored --nocapture how_long`).
 #[test]
-#[ignore]
+#[ignore = "a measurement"]
 fn how_long() {
     let data = bench_data();
     let at = |name: &str| data.join(name);

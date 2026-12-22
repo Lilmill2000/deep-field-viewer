@@ -370,7 +370,7 @@ fn cancel_and_progress() {
 /// How long the writer takes, to memory, on the picture named by DFV_PHOTO,
 /// else a made one of 18 megapixels.
 #[test]
-#[ignore]
+#[ignore = "a measurement"]
 fn speed() {
     let (pixels, w, h) = match std::env::var_os("DFV_PHOTO") {
         Some(path) => {

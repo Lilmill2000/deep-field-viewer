@@ -116,8 +116,10 @@ def why_said(why):
         return "run by another test, in a process of its own"
     if re.match(r"(a measurement|a timing run|by hand|prints times|writes (files|pictures))", why):
         return "a measurement, or material for people and other programs: run by hand"
-    if re.search(r"(in the corpus|in dfv-bench-data|corpus' JPEGs)", why):
-        return "the bench corpus isn't on this machine"
+    if re.search(r"(in the corpus|dfv-bench-data|corpus' JPEGs)", why):
+        return "the bench corpus, or a part of it, isn't on this machine"
+    if "meta-made" in why:
+        return "make_meta.py's files aren't on this machine (made by hand: they want OpenCV)"
     return why
 
 
