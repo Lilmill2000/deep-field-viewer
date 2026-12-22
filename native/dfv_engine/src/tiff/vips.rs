@@ -356,7 +356,6 @@ pub(super) fn plan(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header, budge
             reverse: false,
             jpeg: None,
             libtiff: true,
-            lzma: super::strips::Dictionaries::ANY,
         }
     } else {
         Spec { libtiff: true, ..spec_for(p, dt, bits, spp / planes).map_err(Refused::Later)? }

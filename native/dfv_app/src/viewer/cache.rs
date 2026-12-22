@@ -48,16 +48,12 @@
 //!   it, the disk too). The store's decode workers are the
 //!   pool's and keep their priority; they are a quarter of `worker_count()`,
 //!   which counts the usable CPUs.
-//!
-//! P6-V9: a picture held here may be shown straight from its file, which then
-//! can't be replaced: a save over one has the cache let go of it first (`let_go`).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use dfv_engine::export::target::same_file;
 use dfv_engine::{available_ram, worker_count, Budget, Frame, Kind, Store};
 
 use super::bands::Levels;
@@ -216,11 +212,6 @@ struct Shared {
     /// where its `Stamp` of now comes.
     late: Option<(PathBuf, Option<Stamp>, folder::Coming<Option<Stamp>>)>,
     inflight: Option<Inflight>,
-    /// The file whose picture the worker has in its hands now, not in `entries`:
-    /// it reads it, or makes its view.
-    at: Option<PathBuf>,
-    /// Above 0: it reads no other one ahead (`let_go`).
-    off: u32,
     running: bool,
     /// The weak-PC rule held at the last `set_current`.
     weak: bool,
@@ -257,31 +248,6 @@ pub struct Cache {
     on: AtomicBool,
     /// Test only: ms the worker waits before each prefetch's load.
     delay_ms: AtomicU64,
-}
-
-/// While one lives the cache reads nothing ahead (`Cache::let_go`); then it goes on
-/// where it was.
-pub struct HandsOff(&'static Cache);
-
-impl Drop for HandsOff {
-    fn drop(&mut self) {
-        let mut g = self.0.lock();
-        g.off -= 1;
-        g.dirty = true;
-        drop(g);
-        self.0.changed.notify_all();
-    }
-}
-
-/// While one lives the worker has the picture of `Shared::at` in its hands. (Made
-/// before that picture is, so that it goes after it.)
-struct At<'a>(&'a Cache);
-
-impl Drop for At<'_> {
-    fn drop(&mut self) {
-        self.0.lock().at = None;
-        self.0.changed.notify_all();
-    }
 }
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
@@ -610,70 +576,6 @@ impl Cache {
         drop(dropped);
     }
 
-    /// Have the picture of `file` let go of, by the cache and the worker, and none
-    /// read ahead until what this gives is dropped: another file is to take the
-    /// place of that one, and Windows lets nobody replace a file that a picture is
-    /// shown straight from (`Plan::View`). None: nothing to do for a name there is no
-    /// file of. It may wait for the worker, so it isn't for the window's thread;
-    /// `stop`: no longer.
-    pub fn let_go(&'static self, file: &Path, stop: &dyn Fn() -> bool) -> Option<HandsOff> {
-        /// Longer than any picture read ahead takes to stop.
-        const LONGEST: Duration = Duration::from_secs(10);
-        const LOOK: Duration = Duration::from_millis(10);
-        if !self.on() || std::fs::metadata(file).is_err() {
-            return None;
-        }
-        let limit = Instant::now() + LONGEST;
-        let enough = || stop() || Instant::now() > limit;
-        self.lock().off += 1;
-        let off = HandsOff(self);
-        // (The files are looked at outside the lock, which the window's thread takes
-        // too. Once the worker begins no other, both only get fewer.)
-        let is = |path: &Path| same_file(path, file);
-        while !enough() {
-            let (held, at) = {
-                let g = self.lock();
-                (g.entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>(), g.at.clone())
-            };
-            if let Some(path) = held.into_iter().find(|p| is(p)) {
-                let gone = {
-                    let mut g = self.lock();
-                    let i = g.entries.iter().position(|e| e.path == path);
-                    i.map(|i| g.entries.swap_remove(i))
-                };
-                // (Of the picture shown before, what built its levels or wrote its
-                // preview may be stopping still.)
-                let mut frame = gone.map(|e| e.frame);
-                while let Some(f) = frame.take_if(|_| !enough()) {
-                    frame = Arc::try_unwrap(f).err();
-                    if frame.is_some() {
-                        std::thread::sleep(LOOK);
-                    }
-                }
-                continue;
-            }
-            let Some(at) = at.filter(|p| is(p)) else { break };
-            let mut g = self.lock();
-            if g.inflight.as_ref().is_some_and(|f| f.path == at) {
-                self.stop_inflight(&mut g);
-            }
-            if g.at.as_ref() == Some(&at) {
-                drop(self.changed.wait_timeout(g, LOOK));
-            }
-        }
-        Some(off)
-    }
-
-    /// The worker takes up the picture of `path`. None: not now (`let_go`).
-    fn begin(&self, path: &Path) -> Option<At<'_>> {
-        let mut g = self.lock();
-        if g.off > 0 {
-            return None;
-        }
-        g.at = Some(path.into());
-        Some(At(self))
-    }
-
     /// Tell a prefetch running to stop (unless the test keeps it running).
     /// One whose load has started is handed to the opener, whose next open
     /// waits for it; one not started yet never loads (its worker sees the
@@ -820,7 +722,6 @@ impl Cache {
             seen.push(to.clone());
             let have = self.lock().entries.iter().any(|e| e.path == to);
             if !have {
-                let Some(_at) = self.begin(&to) else { return false };
                 self.prefetch(gen, &to, canvas, next_ahead.as_ref() == Some(&to));
             }
             if self.lock().gen != gen {
@@ -834,18 +735,13 @@ impl Cache {
     fn remake_views(&self, gen: u64, canvas: Canvas) {
         loop {
             // One entry at a time, taken out while its view is made.
-            let _at = At(self);
             let entry = {
                 let mut g = self.lock();
                 if g.gen != gen {
                     return;
                 }
                 match g.entries.iter().position(|e| e.premade.as_ref().is_none_or(|p| p.canvas != canvas)) {
-                    Some(i) => {
-                        let entry = g.entries.swap_remove(i);
-                        g.at = Some(entry.path.clone());
-                        entry
-                    }
+                    Some(i) => g.entries.swap_remove(i),
                     None => return,
                 }
             };
@@ -1247,7 +1143,6 @@ mod tests {
     /// The worker's own pass over a folder of HEIC files, no window: only
     /// the file ahead is opened and kept; on a weak PC's one step too.
     #[test]
-    #[cfg_attr(not(windows), ignore = "HEIC comes there with F11")]
     fn a_pass_takes_the_heic_ahead_and_no_other() {
         let data = std::env::var_os("DFV_BENCH_DATA").map(PathBuf::from);
         let data = data.unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../dfv-bench-data"));

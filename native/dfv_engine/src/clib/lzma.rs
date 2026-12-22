@@ -39,10 +39,6 @@ extern "C" {
     pub fn lzma_stream_decoder(stream: *mut Stream, memlimit: u64, flags: u32) -> c_int;
     pub fn lzma_code(stream: *mut Stream, action: c_int) -> c_int;
     pub fn lzma_end(stream: *mut Stream);
-    /// What the decoder needs, after `MEMLIMIT_ERROR`.
-    pub fn lzma_memusage(stream: *const Stream) -> u64;
-    /// Then it goes on where it stopped.
-    pub fn lzma_memlimit_set(stream: *mut Stream, memlimit: u64) -> c_int;
     /// Decodes one whole .xz stream; `*memlimit` in bytes, `u64::MAX` for
     /// none. The positions say how far it got when it returns `OK`.
     pub fn lzma_stream_buffer_decode(

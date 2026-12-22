@@ -10,13 +10,13 @@
 use std::path::PathBuf;
 
 mod ask;
-#[cfg(test)]
+#[cfg(any(test, unix))]
 pub mod null;
 #[cfg(test)]
 mod null_tests;
 
 #[cfg(windows)]
-#[cfg_attr(test, allow(dead_code))]
+#[allow(dead_code)] // (until V9)
 mod reveal;
 // (The tests' viewer sits on the null window: of this one they use parts.)
 #[cfg(windows)]
@@ -26,7 +26,6 @@ pub mod win;
 #[cfg(unix)]
 mod dialogs;
 #[cfg(unix)]
-#[cfg_attr(test, allow(dead_code))]
 mod shell;
 #[cfg(unix)]
 mod winit;
@@ -45,6 +44,10 @@ pub mod mac;
 #[cfg(target_os = "macos")]
 pub mod mac_present;
 #[cfg(target_os = "macos")]
+mod mac_sys;
+#[cfg(all(test, target_os = "macos"))]
+mod mac_tests;
+#[cfg(target_os = "macos")]
 pub mod mac_text;
 
 pub use ask::{Answer, Ask, Buttons, Filter};
@@ -53,30 +56,31 @@ use super::render::{BackBuffer, Rect};
 
 // The tests have a window that only writes down what it is asked.
 #[cfg(test)]
-pub use null::{ask, come_first, give_way, loaded_modules, preload, Paint, Win};
+pub use null::{ask, give_way, loaded_modules, preload, Paint, Win};
 #[cfg(test)]
-#[allow(unused_imports)] // (until V10)
-pub use null::{dirs, open_in_viewer, open_with_default, reveal};
+#[allow(unused_imports)] // (until V9 and V10)
+pub use null::{dirs, open_with_default, reveal};
 
 #[cfg(all(windows, not(test)))]
 pub use ask::ask;
 #[cfg(all(windows, not(test)))]
-pub use reveal::{open_in_viewer, open_with_default, reveal};
+#[allow(unused_imports)] // (until V9)
+pub use reveal::{open_with_default, reveal};
 #[cfg(all(windows, not(test)))]
 #[allow(unused_imports)] // (until V10)
 pub use win::dirs;
 #[cfg(all(windows, not(test)))]
-pub use win::{come_first, give_way, loaded_modules, preload, Paint, Win};
+pub use win::{give_way, loaded_modules, preload, Paint, Win};
 
 #[cfg(all(unix, not(test)))]
 pub use dialogs::ask;
 #[cfg(all(unix, not(test)))]
-pub use shell::{open_in_viewer, open_with_default, reveal};
-// (`self`: the crate has the same name.)
+#[allow(unused_imports)] // (until V9)
+pub use shell::{open_with_default, reveal};
 #[cfg(unix)]
-pub use self::winit::run;
+pub use winit::run;
 #[cfg(all(unix, not(test)))]
-pub use self::winit::{come_first, loaded_modules, preload, probe, Paint, Win};
+pub use winit::{loaded_modules, preload, Paint, Win};
 
 #[cfg(all(target_os = "linux", not(test)))]
 pub use linux::{dirs, give_way};

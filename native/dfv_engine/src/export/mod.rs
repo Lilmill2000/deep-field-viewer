@@ -765,8 +765,7 @@ pub fn export(store: &Store, frame: &Frame, req: &Request, out: &Path, cancel: &
         return job.finish(None);
     }
     job.make_and_write(&s, &Whole::Held(full), h.grey, all)?;
-    // (A page of a scratch file that didn't reach the disk was read as zeros, and
-    // so was one of the picture's own file that was cut short.)
+    // (A page of a scratch file that didn't reach the disk was read as zeros.)
     if let Err(e) = frame.kept() {
         target::remove(&job.part);
         return Err(Refusal::Words(e));
@@ -803,8 +802,7 @@ impl Job<'_> {
         {
             return Ok(false);
         }
-        // (Its pixels are here: they are saved when the file is another by now.)
-        let Some(jpeg) = store.file_again() else { return Ok(false) };
+        let Ok(jpeg) = std::fs::read(&h.file) else { return Ok(false) };
         let t = Instant::now();
         match extra::pdf::of_jpeg(&self.part, &jpeg, h.turn, self.ppi, req.colour == Colour::Srgb)? {
             false => Ok(false),
