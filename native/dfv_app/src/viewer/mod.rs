@@ -85,12 +85,8 @@
 //! P6-V2: `handoff`, `input`, `section`, `startup` and `win32` are Windows'
 //! whole. Every other file has what it needs of Windows in blocks marked
 //! `cfg(windows)`, with its counterpart beside them (the test looks for that
-//! too).
-//!
-//! P6-L5: `folder`, `cache`, `steps`, `trace`, `remote` and `testctl` too, and
-//! so the viewer compiles for Linux and macOS, on the null window until L1.
-//! There a folder is paged in Explorer's order (`folder/order.rs`) and the
-//! window never waits for a disk; the test pipe is a socket.
+//! too); `folder`, `cache`, `steps`, `trace`, `remote` and `testctl` follow
+//! with L5, and then the viewer compiles for Linux and macOS.
 
 mod app_bars;
 mod app_events;
@@ -260,8 +256,6 @@ struct Picture {
     /// The opener's token it was asked for with, and when its load returned.
     token: u64,
     times: Arc<OnceLock<(f64, f64)>>,
-    /// The file as it was just before it was read (`cache::stamp`).
-    stamp: Option<cache::Stamp>,
     /// When it was asked for (Unix s): `took` of the Loaded line counts from here.
     asked_at: f64,
     /// Levels 1 and down (§5.2), made after the first frame and built once
@@ -289,10 +283,6 @@ struct Picture {
     real_asked: bool,
     /// Its real decode failed: the preview stays, nothing more is coming.
     real_failed: bool,
-    /// Rows of it are gone with its file (`look_for_loss`); true: and the file has
-    /// been opened anew for it.
-    #[cfg(unix)]
-    lost: Option<bool>,
 }
 
 /// Start-up times, the same on every trace line.
@@ -323,8 +313,6 @@ struct App {
     /// P4-11: the step of the last page key (PgDn / PgUp / arrow) since the
     /// last other open (None: none yet); the weak-PC prefetch rule follows it.
     page_key: Option<i64>,
-    /// Page keys whose folder hasn't answered yet (P6-L5).
-    looking: folder::Looking,
     /// The newest request, and the one the picture on screen came from.
     request: Option<Request>,
     /// What the line goes back to after a failed open (`loaded_note`).
@@ -708,10 +696,12 @@ mod tests {
     }
 
     /// P6-V2's mark: whatever is Windows' stands in a file or a block that only
-    /// Windows compiles, so that the rest can compile without it.
+    /// Windows compiles, so that the rest can compile without it. L5's files
+    /// are still to come.
     #[test]
     fn what_is_windows_is_marked() {
         let all = sources(false);
+        let l5 = ["folder.rs", "cache.rs", "steps.rs", "trace.rs", "remote.rs", "testctl.rs"];
         // The files named behind a mark.
         let mut whole = Vec::new();
         for (name, lines) in all.iter().filter(|(n, _)| n.ends_with("mod.rs")) {
@@ -725,7 +715,7 @@ mod tests {
         whole.sort();
         assert_eq!(whole, ["handoff.rs", "input.rs", "os/reveal.rs", "os/win.rs", "section.rs", "startup.rs", "win32.rs"]);
         let mut out = Vec::new();
-        for (name, lines) in all.iter().filter(|(n, _)| !whole.contains(n)) {
+        for (name, lines) in all.iter().filter(|(n, _)| !l5.contains(&n.as_str()) && !whole.contains(n)) {
             let only_windows = marked(lines);
             // What the marked `use` lines bring in must not be used outside the marks.
             let mut theirs: Vec<&str> = Vec::new();

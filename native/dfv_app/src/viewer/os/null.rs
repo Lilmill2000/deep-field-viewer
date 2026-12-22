@@ -576,12 +576,8 @@ pub fn dirs() -> Option<Dirs> {
     None
 }
 
-/// This thread gives way to every other from now on. (On Linux the tests
-/// look whether it does.)
-pub fn give_way() {
-    #[cfg(target_os = "linux")]
-    super::linux::give_way();
-}
+/// This thread gives way to every other from now on.
+pub fn give_way() {}
 
 /// Have the system's parts that the first show needs loaded by then.
 pub fn preload() {}

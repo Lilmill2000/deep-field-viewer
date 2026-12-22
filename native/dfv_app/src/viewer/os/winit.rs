@@ -6,12 +6,11 @@
 use std::path::PathBuf;
 
 #[cfg(not(test))]
-pub use super::null::{loaded_modules, preload, Paint, Win};
+pub use super::null::{give_way, loaded_modules, preload, Paint, Win};
 
 /// The viewer from its start to its end, with the file named if one was: the
 /// exit code. (On Windows that is `win32::run`.)
 pub fn run(path: Option<PathBuf>) -> i32 {
     let _ = path;
-    crate::tell("The window isn't built for this system yet; the commands work (see --help).");
-    crate::EXIT_NO_WINDOW
+    crate::EXIT_NOT_YET
 }

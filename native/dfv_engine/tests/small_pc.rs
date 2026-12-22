@@ -300,7 +300,8 @@ fn small_pc_child() {
     // DFV_SIM_RAM_MB=4096: at most 45 % of 4 GiB free.
     assert!(available_ram() <= 4096 * 1048576 * 45 / 100, "{}", available_ram());
     // DFV_SIM_CPU=sse41, applied at the first budget call above.
-    assert_eq!(dfv_core::api::cpu_level(), 2);
+    // (Arm's processors have one level only.)
+    assert_eq!(dfv_core::api::cpu_level(), if cfg!(target_arch = "x86_64") { 2 } else { 1 });
     assert!(!zune_jpeg::dfv::dfv_avx2_allowed());
     // libjpeg-turbo's own switch, as its getenv (msvcrt's copy) sees it (3.4).
     assert!(dfv_engine::jpeg::turbo::simd_held_to_sse2());

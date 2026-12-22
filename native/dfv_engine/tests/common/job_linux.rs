@@ -1,7 +1,14 @@
-//! `job.rs` for Linux: a limit on the addresses this process may use
-//! (`RLIMIT_AS`), as the system's own when it promises no more memory. macOS
-//! takes such a limit and holds nobody to it: tests of it are left out there.
+//! `job.rs` for Linux and macOS. On Linux a limit on the addresses this
+//! process may use (`RLIMIT_AS`), as the system's own when it promises no more
+//! memory. macOS takes such a limit and holds nobody to it: there the
+//! program's allocator is told (P6-S5). It answers for this program's own big
+//! blocks; what a C library takes for itself passes it by.
 #![allow(dead_code)]
+
+/// As the program has it: macOS never refuses memory by itself, and Linux
+/// too late.
+#[global_allocator]
+static ALLOC: dfv_engine::sys::alloc::Alloc = dfv_engine::sys::alloc::Alloc;
 
 /// For as long as the process runs.
 pub struct Job(libc::rlim_t);
@@ -21,6 +28,9 @@ impl Job {
 
     /// The process may use no more than `bytes` in all; None for no limit.
     pub fn set(&self, bytes: Option<u64>) {
+        if cfg!(target_os = "macos") {
+            return dfv_engine::sys::alloc::allow(bytes.map_or(usize::MAX, |n| n as usize));
+        }
         let new = libc::rlimit { rlim_cur: bytes.unwrap_or(self.0), rlim_max: limit().rlim_max };
         // SAFETY: as above.
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &new) }, 0);
@@ -31,6 +41,12 @@ impl Job {
 /// each thread's small blocks and keeps large ones for the next time.
 pub fn felt(run: &mut std::process::Command) -> &mut std::process::Command {
     run.env("GLIBC_TUNABLES", "glibc.malloc.arena_max=1:glibc.malloc.mmap_threshold=131072")
+}
+
+/// What was freed goes back to the system, whose allocator may keep it for the
+/// next time: before a test measures what the next step holds.
+pub fn settle() {
+    dfv_engine::sys::trim();
 }
 
 /// What this process uses of it now.

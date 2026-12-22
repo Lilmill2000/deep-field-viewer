@@ -1,34 +1,17 @@
-//! The next picture in the folder (PHASE3_DESIGN §6.3), and which files
-//! count: `formats.READ_EXTS` (formats.py:78-95) less the kinds this version
-//! drops (PHASE5_DESIGN 4.10).
+//! The next picture in the folder (PHASE3_DESIGN §6.3): an exact port of
+//! `neighbour()` (deep_field_viewer.py:169-196) and of `formats.READ_EXTS`
+//! (formats.py:78-95) less the kinds this version drops (PHASE5_DESIGN 4.10).
 //!
-//! **Windows** has an exact port of `neighbour()` (deep_field_viewer.py:169-196),
-//! as 1.1.0 pages. Python works on `str` paths with `ntpath.split` /
-//! `ntpath.join`, sorts the folder's names by `str.lower` (a stable sort: names
-//! whose lower-case forms are equal keep `os.listdir`'s order, which is the
-//! order `FindFirstFileW` gives, as `std::fs::read_dir` does) and steps round at
-//! the ends. Rust's `str::to_lowercase` is the same Unicode default case mapping
-//! as Python's `str.lower` (both with the final-sigma rule), and both compare
-//! strings by code point; `tests_native/test_viewer_paging.py` checks the two
-//! on random names with mixed case and letters outside ASCII. A name that is not
-//! valid UTF-16 (a lone surrogate) is taken with U+FFFD in its place, where
-//! Python would keep the surrogate: such names are not made by Windows' own tools.
-//!
-//! **Linux and macOS** (P6-L5) have Explorer's order (`order.rs`: numbers by
-//! their value), names as the bytes they are, and leave out what is hidden and
-//! what is no file. `A.jpg` and `a.jpg` are two files where the disk says so.
-//!
-//! There the window doesn't wait for a folder, either: one on a network drive
-//! that is slow, or gone, is read by a thread of its own, and the window
-//! goes on without it after `PATIENCE` (`Looking`).
-
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-
-use super::opener::Trigger;
-
-#[cfg(any(test, not(windows)))]
-mod order;
+//! Python works on `str` paths with `ntpath.split` / `ntpath.join`, sorts the
+//! folder's names by `str.lower` (a stable sort: names whose lower-case forms
+//! are equal keep `os.listdir`'s order, which is the order `FindFirstFileW`
+//! gives, as `std::fs::read_dir` does) and steps round at the ends. Rust's
+//! `str::to_lowercase` is the same Unicode default case mapping as Python's
+//! `str.lower` (both with the final-sigma rule), and both compare strings by
+//! code point; `tests_native/test_viewer_paging.py` checks the two on random
+//! names with mixed case and letters outside ASCII. A name that is not valid
+//! UTF-16 (a lone surrogate) is taken with U+FFFD in its place, where Python
+//! would keep the surrogate: such names are not made by Windows' own tools.
 
 /// `formats.READ_EXTS`: TIFF_EXTS + FITS_EXTS + VIPS_EXTS + ARRAY_FIRST, in
 /// order, less the extensions of the kinds this version drops (PHASE5_DESIGN
@@ -54,642 +37,119 @@ pub const READ_EXTS: [&str; 66] = [
     ".kdc", ".dcr", ".mrw", ".3fr", ".x3f",
 ];
 
-/// The pictures of a folder, in the order they are paged through.
-pub struct Listing(Vec<sys::Picture>);
-
-impl Listing {
-    /// Those beside `path`; None when the folder can't be read.
-    pub fn beside(path: &Path) -> Option<Listing> {
-        #[cfg(test)]
-        slow::wait(path);
-        sys::list(path).map(Listing)
-    }
-
-    /// The picture `step` places from `path`, going round at the ends; None
-    /// when there is no other. From a file that isn't there, or is no picture,
-    /// it steps from where it would sort.
-    pub fn step(&self, path: &Path, step: i64) -> Option<PathBuf> {
-        sys::step(&self.0, path, step)
-    }
+fn is_sep(c: char) -> bool {
+    c == '\\' || c == '/'
 }
 
-/// Which of `all` is `step` places from the file that is number `here`, or
-/// that is none of them and has those before it for which `before` is true.
-fn place<P>(all: &[P], here: Option<usize>, before: impl Fn(&P) -> bool, step: i64) -> Option<usize> {
-    let n = all.len() as i64;
-    let at = match here {
-        Some(_) if n < 2 => return None,
-        Some(i) => i as i64,
-        None if n == 0 => return None,
-        // Not there: the next is the first name that sorts after it, the
-        // previous the last one before it (bisect_left on the keys).
-        None => all.partition_point(before) as i64 - i64::from(step > 0),
-    };
-    Some((at + step).rem_euclid(n) as usize)
+/// `ntpath.splitroot`: the byte lengths of the drive and of the root.
+fn split_root(p: &str) -> (usize, usize) {
+    let norm: String = p.chars().map(|c| if c == '/' { '\\' } else { c }).collect();
+    let b = norm.as_bytes();
+    if b.first() == Some(&b'\\') {
+        if b.get(1) == Some(&b'\\') {
+            // UNC or a device path: \\server\share, \\?\UNC\server\share, \\?\C:
+            let start = if norm.len() >= 8 && norm[2..8].eq_ignore_ascii_case("?\\UNC\\") { 8 } else { 2 };
+            let Some(i) = norm[start..].find('\\').map(|i| i + start) else { return (p.len(), 0) };
+            let Some(j) = norm[i + 1..].find('\\').map(|j| j + i + 1) else { return (p.len(), 0) };
+            return (j, 1);
+        }
+        return (0, 1);
+    }
+    if b.get(1) == Some(&b':') && b[0].is_ascii() {
+        let root = usize::from(b.get(2) == Some(&b'\\'));
+        return (2, root);
+    }
+    (0, 0)
 }
 
-/// `Listing::step` of a listing made for it.
-pub fn neighbour(path: &Path, step: i64) -> Option<PathBuf> {
-    Listing::beside(path)?.step(path, step)
+/// `ntpath.split`: (head, tail).
+pub fn split(p: &str) -> (String, String) {
+    let (d, r) = split_root(p);
+    let (dr, rest) = p.split_at(d + r);
+    let i = rest.rfind(is_sep).map_or(0, |i| i + 1);
+    let (head, tail) = rest.split_at(i);
+    (format!("{dr}{}", head.trim_end_matches(is_sep)), tail.to_string())
 }
 
-#[cfg(windows)]
-pub use sys::{join, split};
-
-/// Python's `neighbour`, name for name.
-#[cfg(windows)]
-mod sys {
-    use super::*;
-
-    /// `str.lower` of its name, and the name.
-    pub type Picture = (String, String);
-
-    fn is_sep(c: char) -> bool {
-        c == '\\' || c == '/'
+/// `ntpath.join(folder, name)` for a plain name (no drive, no root).
+pub fn join(folder: &str, name: &str) -> String {
+    let (d, r) = split_root(folder);
+    let (drive, rest) = folder.split_at(d);
+    let (root, path) = rest.split_at(r);
+    let mut path = path.to_string();
+    if path.chars().last().is_some_and(|c| !is_sep(c)) {
+        path.push('\\');
     }
-
-    /// `ntpath.splitroot`: the byte lengths of the drive and of the root.
-    fn split_root(p: &str) -> (usize, usize) {
-        let norm: String = p.chars().map(|c| if c == '/' { '\\' } else { c }).collect();
-        let b = norm.as_bytes();
-        if b.first() == Some(&b'\\') {
-            if b.get(1) == Some(&b'\\') {
-                // UNC or a device path: \\server\share, \\?\UNC\server\share, \\?\C:
-                let start = if norm.len() >= 8 && norm[2..8].eq_ignore_ascii_case("?\\UNC\\") { 8 } else { 2 };
-                let Some(i) = norm[start..].find('\\').map(|i| i + start) else { return (p.len(), 0) };
-                let Some(j) = norm[i + 1..].find('\\').map(|j| j + i + 1) else { return (p.len(), 0) };
-                return (j, 1);
-            }
-            return (0, 1);
-        }
-        if b.get(1) == Some(&b':') && b[0].is_ascii() {
-            let root = usize::from(b.get(2) == Some(&b'\\'));
-            return (2, root);
-        }
-        (0, 0)
+    path.push_str(name);
+    if !path.is_empty() && root.is_empty() && drive.chars().last().is_some_and(|c| c != ':' && !is_sep(c)) {
+        return format!("{drive}\\{path}");
     }
+    format!("{drive}{root}{path}")
+}
 
-    /// `ntpath.split`: (head, tail).
-    pub fn split(p: &str) -> (String, String) {
-        let (d, r) = split_root(p);
-        let (dr, rest) = p.split_at(d + r);
-        let i = rest.rfind(is_sep).map_or(0, |i| i + 1);
-        let (head, tail) = rest.split_at(i);
-        (format!("{dr}{}", head.trim_end_matches(is_sep)), tail.to_string())
+/// `str.lower`.
+pub fn lower(s: &str) -> String {
+    s.to_lowercase()
+}
+
+/// The names in `folder` (`os.listdir`), or None when it can't be listed.
+fn list(folder: &str) -> Option<Vec<String>> {
+    if folder.is_empty() {
+        return None; // os.listdir('') raises FileNotFoundError
     }
+    let dir = std::fs::read_dir(folder).ok()?;
+    Some(dir.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+}
 
-    /// `ntpath.join(folder, name)` for a plain name (no drive, no root).
-    pub fn join(folder: &str, name: &str) -> String {
-        let (d, r) = split_root(folder);
-        let (drive, rest) = folder.split_at(d);
-        let (root, path) = rest.split_at(r);
-        let mut path = path.to_string();
-        if path.chars().last().is_some_and(|c| !is_sep(c)) {
-            path.push('\\');
-        }
-        path.push_str(name);
-        if !path.is_empty() && root.is_empty() && drive.chars().last().is_some_and(|c| c != ':' && !is_sep(c)) {
-            return format!("{drive}\\{path}");
-        }
-        format!("{drive}{root}{path}")
-    }
-
-    /// `str.lower`.
-    pub fn lower(s: &str) -> String {
-        s.to_lowercase()
-    }
-
-    /// The names beside `path` (`os.listdir`), sorted; None when they can't be listed.
-    pub fn list(path: &Path) -> Option<Vec<Picture>> {
-        let folder = split(&path.to_string_lossy()).0;
-        if folder.is_empty() {
-            return None; // os.listdir('') raises FileNotFoundError
-        }
-        let dir = std::fs::read_dir(folder).ok()?;
-        Some(sorted(dir.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned())))
-    }
-
-    /// The pictures among `names`, which are in `os.listdir`'s order.
-    pub fn sorted(names: impl Iterator<Item = String>) -> Vec<Picture> {
-        let picture = |n: String| {
+/// The core of `neighbour` on a listing: `names` in `os.listdir` order.
+pub fn neighbour_in(folder: &str, name: &str, names: Vec<String>, step: i64, exts: &[&str]) -> Option<String> {
+    let mut named: Vec<(String, String)> = names
+        .into_iter()
+        .filter_map(|n| {
             let k = lower(&n);
-            READ_EXTS.iter().any(|e| k.ends_with(e)).then_some((k, n))
-        };
-        let mut all: Vec<Picture> = names.filter_map(picture).collect();
-        // sorted(..., key=str.lower): stable, by the lower-case form.
-        all.sort_by(|a, b| a.0.cmp(&b.0));
-        all
-    }
-
-    pub fn step(all: &[Picture], path: &Path, step: i64) -> Option<PathBuf> {
-        let (folder, name) = split(&path.to_string_lossy());
-        let lname = lower(&name);
-        let here = all.iter().position(|(_, x)| *x == name).or_else(|| all.iter().position(|(k, _)| *k == lname));
-        place(all, here, |(k, _)| *k < lname, step).map(|i| join(&folder, &all[i].1).into())
-    }
-}
-
-/// Linux and macOS.
-#[cfg(not(windows))]
-mod sys {
-    use std::ffi::{OsStr, OsString};
-    use std::os::unix::ffi::OsStrExt;
-
-    use super::*;
-    use crate::files::samefile;
-
-    /// What `order::key` gives, and the name itself: so no two are equal.
-    pub type Picture = (Vec<u8>, OsString);
-
-    fn keyed(name: OsString) -> Picture {
-        (order::key(&name.to_string_lossy()), name)
-    }
-
-    fn is_picture(name: &[u8]) -> bool {
-        // (A name that starts with a dot is a hidden one, here as in every
-        // file manager; so are a Mac's `._IMG_1.jpg` on another system's disk.)
-        let dot = name.iter().rposition(|&b| b == b'.').filter(|&dot| dot > 0 && name[0] != b'.');
-        dot.is_some_and(|dot| READ_EXTS.iter().any(|e| name[dot..].eq_ignore_ascii_case(e.as_bytes())))
-    }
-
-    /// The pictures beside `path`, sorted; None when they can't be listed.
-    pub fn list(path: &Path) -> Option<Vec<Picture>> {
-        let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let files = std::fs::read_dir(folder).ok()?.filter_map(|e| e.ok()).filter_map(|e| {
-            let name = e.file_name();
-            // A folder is none, nor what may never answer: a pipe, a device.
-            // (The listing says it; what a link leads to, only opening does.)
-            let file = is_picture(name.as_bytes()) && e.file_type().is_ok_and(|t| t.is_file() || t.is_symlink());
-            (file && !hidden(&e)).then(|| keyed(name))
-        });
-        let mut all: Vec<Picture> = files.collect();
-        all.sort_unstable();
-        Some(all)
-    }
-
-    /// Finder's other mark for a hidden file. (It isn't in the listing: each
-    /// picture is asked for it.)
-    #[cfg(target_os = "macos")]
-    fn hidden(e: &std::fs::DirEntry) -> bool {
-        use std::os::macos::fs::MetadataExt;
-        const UF_HIDDEN: u32 = 0x8000;
-        e.metadata().is_ok_and(|m| m.st_flags() & UF_HIDDEN != 0)
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn hidden(_: &std::fs::DirEntry) -> bool {
-        false
-    }
-
-    pub fn step(all: &[Picture], path: &Path, step: i64) -> Option<PathBuf> {
-        let me = keyed(path.file_name()?.into());
-        // Its name in capitals, or `é` as two characters in place of one, is
-        // the same file on some disks and another one on others: they are asked.
-        let alike = || {
-            let from = all.partition_point(|x| x.0 < me.0);
-            let same = |x: &Picture| samefile(path, &path.with_file_name(&x.1));
-            all[from..].iter().take_while(|x| x.0 == me.0).position(same).map(|i| from + i)
-        };
-        let here = all.binary_search(&me).ok().or_else(alike);
-        place(all, here, |x| *x < me, step).map(|i| path.with_file_name(&all[i].1))
-    }
-}
-
-// ------------------------------------------------------------- without waiting
-
-/// How long the window waits for a folder, or for a look at a file, before it
-/// goes on without. (20,000 names of a disk of its own take a third of
-/// that.) None: as long as it takes, as on Windows (nothing changes there; the
-/// rest of this works there too, and is tested there).
-const PATIENCE: Option<Duration> = if cfg!(windows) { None } else { Some(Duration::from_millis(50)) };
-
-/// `PATIENCE`, and in a test's slow folder that of Linux on Windows, too.
-pub fn patience() -> Option<Duration> {
-    #[cfg(all(test, windows))]
-    if slow::on() {
-        return Some(Duration::from_millis(50));
-    }
-    PATIENCE
-}
-
-use later::within;
-pub use later::Coming;
-
-/// What a thread of its own finds.
-#[cfg(any(test, not(windows)))]
-mod later {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, TryRecvError};
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    pub struct Coming<T>(pub(super) Receiver<T>);
-
-    impl<T> Coming<T> {
-        /// What was found (None: nothing, the thread is gone), once it is there.
-        pub fn now(&self) -> Option<Option<T>> {
-            match self.0.try_recv() {
-                Err(TryRecvError::Empty) => None,
-                found => Some(found.ok()),
-            }
-        }
-    }
-
-    /// Have `look` done by a thread, and give what it finds within
-    /// `patience`. Else where that will come, and `tell` is called once it has.
-    /// None: no thread could be made.
-    pub fn within<T: Send + 'static>(
-        patience: Duration,
-        look: impl FnOnce() -> T + Send + 'static,
-        tell: impl FnOnce() + Send + 'static,
-    ) -> Option<Result<T, Coming<T>>> {
-        let (tx, rx) = channel();
-        let late = Arc::new(AtomicBool::new(false));
-        let is_late = late.clone();
-        let work = move || {
-            let _ = tx.send(look());
-            if is_late.load(Ordering::SeqCst) {
-                tell();
-            }
-        };
-        std::thread::Builder::new().name("dfv-folder".into()).spawn(work).ok()?;
-        super::super::steps::spawned();
-        match rx.recv_timeout(patience) {
-            Ok(found) => Some(Ok(found)),
-            Err(RecvTimeoutError::Disconnected) => None,
-            Err(RecvTimeoutError::Timeout) => {
-                late.store(true, Ordering::SeqCst);
-                // (It may have come just before the thread could know.)
-                Some(rx.try_recv().map_err(|_| Coming(rx)))
-            }
-        }
-    }
-}
-
-/// The program on Windows never waits so: there is no such thing as a
-/// `Coming`, and what is done with one isn't in it (13 KB).
-#[cfg(all(windows, not(test)))]
-mod later {
-    pub struct Coming<T>(std::convert::Infallible, std::marker::PhantomData<T>);
-
-    impl<T> Coming<T> {
-        pub fn now(&self) -> Option<Option<T>> {
-            match self.0 {}
-        }
-    }
-
-    pub fn within<T>(_: std::time::Duration, _: impl FnOnce() -> T, _: impl FnOnce()) -> Option<Result<T, Coming<T>>> {
-        None
-    }
-}
-
-/// `look` at a file, on the window's thread. Err: it takes too long, and
-/// `tell` is called once it is there. (None: no thread could be made.)
-pub fn look<T: Send + 'static>(
-    patience: Option<Duration>,
-    look: impl FnOnce() -> T + Send + 'static,
-    tell: impl FnOnce() + Send + 'static,
-) -> Result<T, Option<Coming<T>>> {
-    match patience {
-        None => Ok(look()),
-        Some(p) => within(p, look, tell).ok_or(None)?.map_err(Some),
-    }
-}
-
-/// Paging in a folder that hasn't answered yet.
-#[derive(Default)]
-pub struct Looking(Option<Asked>);
-
-struct Asked {
-    from: PathBuf,
-    /// The keys pressed so far, together.
-    step: i64,
-    trigger: Trigger,
-    found: Coming<Option<Listing>>,
-}
-
-/// The picture to open now, and what asked for it.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Next {
-    pub path: PathBuf,
-    pub step: i64,
-    pub trigger: Trigger,
-}
-
-impl Looking {
-    /// Whether the folder of `from` is being looked at already: then `step`
-    /// more are taken from there once it answers.
-    pub fn more(&mut self, from: &Path, step: i64, trigger: Trigger) -> bool {
-        match &mut self.0 {
-            Some(a) if a.from == from => {
-                a.step += step;
-                a.trigger = trigger;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// The picture `step` from `from`; None: there is none, or the folder
-    /// is slow, and `tell` is called when `came` has it.
-    pub fn next(
-        &mut self,
-        patience: Option<Duration>,
-        from: &Path,
-        step: i64,
-        trigger: Trigger,
-        tell: impl FnOnce() + Send + 'static,
-    ) -> Option<Next> {
-        self.0 = None;
-        let path = match patience.and_then(|p| {
-            let beside = from.to_path_buf();
-            within(p, move || Listing::beside(&beside), tell)
-        }) {
-            None => neighbour(from, step),
-            Some(Ok(found)) => found?.step(from, step),
-            Some(Err(found)) => {
-                self.0 = Some(Asked { from: from.into(), step, trigger, found });
-                None
-            }
-        };
-        path.map(|path| Next { path, step, trigger })
-    }
-
-    /// The folder has answered: the picture to open, if `here` is still where
-    /// paging goes on from.
-    pub fn came(&mut self, here: Option<&Path>) -> Option<Next> {
-        let a = self.0.as_ref()?;
-        if here != Some(&*a.from) {
-            self.0 = None;
+            exts.iter().any(|e| k.ends_with(e)).then_some((k, n))
+        })
+        .collect();
+    // sorted(..., key=str.lower): stable, by the lower-case form.
+    named.sort_by(|a, b| a.0.cmp(&b.0));
+    let n = named.len() as i64;
+    let lname = lower(name);
+    let at = if let Some(i) = named.iter().position(|(_, x)| x == name) {
+        if n < 2 {
             return None;
         }
-        let found = a.found.now()?.flatten();
-        let a = self.0.take()?;
-        // (Back and forth is where it was.)
-        let path = found.filter(|_| a.step != 0)?.step(&a.from, a.step).filter(|p| *p != a.from)?;
-        Some(Next { path, step: a.step, trigger: a.trigger })
-    }
+        i as i64
+    } else if let Some(i) = named.iter().position(|(k, _)| *k == lname) {
+        if n < 2 {
+            return None;
+        }
+        i as i64
+    } else if n > 0 {
+        // Not there: the next is the first name that sorts after it, the
+        // previous the last one before it (bisect_left on the keys).
+        let b = named.partition_point(|(k, _)| k.as_str() < lname.as_str()) as i64;
+        b - i64::from(step > 0)
+    } else {
+        return None;
+    };
+    let i = (at + step).rem_euclid(n) as usize;
+    Some(join(folder, &named[i].1))
 }
 
-/// A test's folder that takes its time to answer, as one on a network does.
-#[cfg(test)]
-pub mod slow {
-    use super::*;
-    use std::sync::Mutex;
-
-    static SLOW: Mutex<Option<(PathBuf, Duration)>> = Mutex::new(None);
-
-    fn now() -> Option<(PathBuf, Duration)> {
-        SLOW.lock().unwrap_or_else(|p| p.into_inner()).clone()
-    }
-
-    /// Every look into `dir` takes `long` from now on (None: as long as it takes).
-    pub fn set(dir: &Path, long: Option<Duration>) {
-        *SLOW.lock().unwrap_or_else(|p| p.into_inner()) = long.map(|l| (dir.into(), l));
-    }
-
-    #[cfg(windows)]
-    pub fn on() -> bool {
-        now().is_some()
-    }
-
-    pub fn wait(path: &Path) {
-        if let Some((_, long)) = now().filter(|(dir, _)| path.starts_with(dir)) {
-            std::thread::sleep(long);
-        }
-    }
+/// `neighbour(path, step, exts)`: the picture `step` places from `path`
+/// among the files of its folder whose names end in one of `exts` (whatever
+/// their case), in name order, going round at the ends; None when there is
+/// no other.
+pub fn neighbour(path: &str, step: i64, exts: &[&str]) -> Option<String> {
+    let (folder, name) = split(path);
+    let names = list(&folder)?;
+    neighbour_in(&folder, &name, names, step, exts)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::app_events::key;
-    use super::super::app_start::{pictures, Viewer};
-    #[cfg(unix)]
-    use super::super::os::Ask;
-    use super::super::os::{Key, Mods};
     use super::*;
-    use std::sync::mpsc::channel;
-    use std::time::Instant;
 
-    fn folder(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("dfv-folder-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    /// What is paged through from `first`, until it comes again.
-    #[cfg(unix)]
-    fn paged(first: &Path) -> Vec<PathBuf> {
-        let mut out = vec![first.to_path_buf()];
-        while let Some(next) = neighbour(out.last().unwrap(), 1).filter(|n| n != first) {
-            assert_eq!(neighbour(&next, -1).as_ref(), out.last(), "and back");
-            out.push(next);
-        }
-        out
-    }
-
-    /// On Linux and macOS: Explorer's order, and pictures that are files and
-    /// not hidden.
-    #[cfg(unix)]
-    #[test]
-    fn a_folder_of_everything() {
-        let dir = folder("all");
-        let pictures = ["_x.png", "0.PNG", "\u{c9}t\u{e9}.png", "IMG_9.jpg", "IMG_10.jpg", "img_11.JPG", "z.gif", "\u{416}.tif"];
-        for name in pictures.iter().rev() {
-            std::fs::write(dir.join(name), "").unwrap();
-        }
-        for name in [".hidden.png", "._IMG_9.jpg", "notes.txt", "png", "x.png.part", ".png"] {
-            std::fs::write(dir.join(name), "").unwrap();
-        }
-        std::fs::create_dir(dir.join("a.png")).unwrap();
-        let pipe = std::ffi::CString::new(dir.join("b.png").to_str().unwrap()).unwrap();
-        // SAFETY: a name that ends in a zero.
-        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
-        // A link is what it leads to, when it is opened.
-        std::os::unix::fs::symlink("nowhere", dir.join("IMG_12.png")).unwrap();
-        let mut want: Vec<PathBuf> = pictures.iter().map(|n| dir.join(n)).collect();
-        want.insert(6, dir.join("IMG_12.png"));
-        assert_eq!(paged(&want[0]), want);
-        // From one that isn't there, or is no picture: where it would sort.
-        for (from, next, previous) in [("IMG_9a.jpg", "IMG_10.jpg", "IMG_9.jpg"), ("notes.txt", "z.gif", "IMG_12.png"), ("~", "0.PNG", "_x.png")] {
-            assert_eq!((neighbour(&dir.join(from), 1), neighbour(&dir.join(from), -1)), (Some(dir.join(next)), Some(dir.join(previous))), "{from}");
-        }
-        assert_eq!(neighbour(&want[0], -1).as_ref(), want.last());
-        assert_eq!(neighbour(&want[0], 11), Some(want[2].clone()));
-        // One alone has no other, but is one from elsewhere.
-        std::fs::create_dir(dir.join("one")).unwrap();
-        std::fs::write(dir.join("one/a.gif"), "").unwrap();
-        assert_eq!(neighbour(&dir.join("one/a.gif"), 1), None);
-        assert_eq!(neighbour(&dir.join("one/b.gif"), 1), Some(dir.join("one/a.gif")));
-        assert_eq!(neighbour(&dir.join("none/b.gif"), 1), None);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// Names that differ in capitals, or in how `\u{e9}` is written, or that are
-    /// no text at all: each is a file of its own where the disk has it so.
-    #[cfg(unix)]
-    #[test]
-    fn names_are_the_bytes_they_are() {
-        use std::os::unix::ffi::OsStrExt;
-        let dir = folder("bytes");
-        let names: [&[u8]; 6] = [b"A.jpg", b"a.jpg", "e\u{301}.jpg".as_bytes(), "\u{e9}.jpg".as_bytes(), b"x\xfe.jpg", b"x\xff.jpg"];
-        let at = |n: &[u8]| dir.join(std::ffi::OsStr::from_bytes(n));
-        if names.iter().any(|n| std::fs::write(at(n), n).is_err()) {
-            // (A Mac's disk takes text only.)
-            std::fs::remove_dir_all(&dir).unwrap();
-            return eprintln!("this disk has no such names");
-        }
-        // Where two of them are one file, it is there once.
-        let there: Vec<PathBuf> = names.iter().map(|n| at(n)).filter(|p| std::fs::read_dir(&dir).unwrap().any(|e| e.unwrap().path() == *p)).collect();
-        assert_eq!(paged(&there[0]), there);
-        if there.len() == 6 {
-            assert_eq!(neighbour(&at(b"X\xfe.jpg"), 1), Some(at(b"x\xfe.jpg")), "another name is no other file's");
-        } else {
-            assert_eq!(neighbour(&at(b"A.JPG"), 1), Some(there[1].clone()), "the same file by another name");
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// As many files as a full card has, in 60 ms at the most (Linux; Windows
-    /// as long as it always took).
-    #[test]
-    #[ignore = "a measurement: run it alone"]
-    fn twenty_thousand_files() {
-        let dir = folder("many");
-        for i in 0..20_000u32 {
-            let i = i * 7919 % 20_000;
-            std::fs::write(dir.join(format!("DSC_{:04} {}.JPG", i % 9999, i / 9999)), "").unwrap();
-        }
-        let from = dir.join("DSC_5000 0.JPG");
-        let mut ms: Vec<f64> = (0..21)
-            .map(|_| {
-                let t = Instant::now();
-                assert!(neighbour(&from, 1).is_some());
-                t.elapsed().as_secs_f64() * 1e3
-            })
-            .collect();
-        ms.sort_by(f64::total_cmp);
-        println!("20,000 files listed and ordered: {:.1} ms (the fastest {:.1}, the slowest {:.1})", ms[10], ms[0], ms[20]);
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert!(cfg!(windows) || ms[10] <= 60.0);
-    }
-
-    #[test]
-    fn what_takes_too_long_is_told_later() {
-        assert_eq!(PATIENCE.map(|p| p.as_millis()), if cfg!(windows) { None } else { Some(50) });
-        let long = Duration::from_secs(20);
-        assert!(matches!(within(long, || 7, || panic!("it was in time")), Some(Ok(7))));
-        assert!(matches!(look(None, || 7, || panic!("it was waited for")), Ok(7)));
-        let (go, wait) = channel::<()>();
-        let (told, tell) = channel();
-        let t = Instant::now();
-        let look = move || {
-            let _ = wait.recv();
-            7
-        };
-        let Some(Err(found)) = within(Duration::from_millis(5), look, move || told.send(()).unwrap()) else { panic!("it can't be") };
-        assert!(t.elapsed() < long && found.now().is_none());
-        go.send(()).unwrap();
-        tell.recv_timeout(long).unwrap();
-        assert_eq!(found.now(), Some(Some(7)));
-    }
-
-    #[test]
-    fn keys_wait_for_a_folder_together() {
-        let dir = folder("wait");
-        let file = |n: usize| dir.join(format!("{n}.png"));
-        for n in 1..=5 {
-            std::fs::write(file(n), "").unwrap();
-        }
-        let here = file(2);
-        // (Two keys on, then back again: nothing to open.)
-        for (keys, step, open) in [(&[1, 1, 1, -1][..], 2, Some(4)), (&[1, -1], 0, None), (&[-1], -1, Some(1)), (&[1, 1, 1, 1, 1], 5, None)] {
-            let (tx, found) = channel();
-            let mut l = Looking(Some(Asked { from: here.clone(), step: keys[0], trigger: Trigger::Key, found: later::Coming(found) }));
-            for &k in &keys[1..] {
-                assert!(l.more(&here, k, Trigger::Arrow));
-            }
-            assert_eq!(l.came(Some(&here)), None, "not yet");
-            assert!(l.0.is_some() && !Looking::default().more(&here, 1, Trigger::Key));
-            tx.send(Listing::beside(&here)).unwrap();
-            let trigger = if keys.len() > 1 { Trigger::Arrow } else { Trigger::Key };
-            assert_eq!(l.came(Some(&here)), open.map(|n| Next { path: file(n), step, trigger }), "{keys:?}");
-            assert!(l.0.is_none());
-        }
-        // Another picture was opened meanwhile, or the folder can't be read.
-        for (now, answer) in [(Some(file(3)), Listing::beside(&here)), (None, None), (Some(here.clone()), None)] {
-            let (tx, found) = channel();
-            tx.send(answer).unwrap();
-            let mut l = Looking(Some(Asked { from: here.clone(), step: 1, trigger: Trigger::Key, found: later::Coming(found) }));
-            assert!(!l.more(&file(3), 1, Trigger::Key));
-            assert_eq!(l.came(now.as_deref()), None);
-            assert!(l.0.is_none());
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// The window goes on while a folder takes a second to answer, and the
-    /// keys pressed meanwhile count.
-    #[test]
-    fn a_slow_folder_holds_up_nothing() {
-        const NONE: Mods = Mods { shift: false, ctrl: false };
-        let dir = pictures("slow", &[("1.tif", 90, 60, [200, 0, 0]), ("2.tif", 90, 60, [0, 200, 0]), ("3.tif", 90, 60, [0, 0, 200])]);
-        let v = Viewer::open(Some(dir.join("1.tif")), (300, 241));
-        v.until_shown("1.tif");
-        let second = Duration::from_secs(1);
-        slow::set(&dir, Some(second));
-        let t = Instant::now();
-        for _ in 0..2 {
-            assert!(key(v.win, Key::PageDown, NONE, false));
-        }
-        assert!(v.app(|a| a.pending_path.is_none()));
-        // (Half of it, for a PC that is busy: it is 50 ms.)
-        assert!(t.elapsed() < second / 2, "{:?}", t.elapsed());
-        v.until_shown("3.tif");
-        assert!(t.elapsed() >= second);
-        // Another picture opened meanwhile: the answer comes too late for its keys.
-        assert!(key(v.win, Key::PageDown, NONE, false));
-        slow::set(&dir, None);
-        v.app(|a| a.open_path(dir.join("2.tif"), Trigger::Open));
-        v.until_shown("2.tif");
-        v.win.run(second * 5 / 4, || false);
-        v.until_shown("2.tif");
-        v.end(dir);
-    }
-
-    /// What opening would wait for for ever is refused, by whatever way it is
-    /// asked for, and the next picture opens.
-    #[cfg(unix)]
-    #[test]
-    fn a_pipe_among_the_pictures() {
-        const NONE: Mods = Mods { shift: false, ctrl: false };
-        let dir = pictures("pipe-in", &[("1.tif", 90, 60, [200, 0, 0]), ("3.tif", 90, 60, [0, 0, 200])]);
-        let pipe = std::ffi::CString::new(dir.join("pipe").to_str().unwrap()).unwrap();
-        // SAFETY: a name that ends in a zero.
-        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
-        std::os::unix::fs::symlink("pipe", dir.join("2.png")).unwrap();
-        let v = Viewer::open(Some(dir.join("1.tif")), (300, 241));
-        v.until_shown("1.tif");
-        let refused = |name: &str| {
-            v.until(name, |a| a.pending_path.is_none());
-            let asked = v.win.seen(|s| std::mem::take(&mut s.asked));
-            let [Ask::Message { text, .. }] = &asked[..] else { panic!("{asked:?}") };
-            assert!(text.starts_with(&format!("Can't open {name}")), "{text}");
-        };
-        assert!(key(v.win, Key::PageDown, NONE, false));
-        refused("2.png");
-        assert!(key(v.win, Key::PageDown, NONE, false));
-        v.until_shown("3.tif");
-        for name in ["pipe", "2.png"] {
-            v.app(|a| a.open_path(dir.join(name), Trigger::Drop));
-            refused(name);
-        }
-        v.app(|a| a.open_path(dir.join("1.tif"), Trigger::Open));
-        v.until_shown("1.tif");
-        v.end(dir);
-    }
-
-    #[cfg(windows)]
     #[test]
     fn split_and_join_as_ntpath() {
         assert_eq!(split(r"C:\a\b.png"), (r"C:\a".into(), "b.png".into()));
@@ -710,19 +170,16 @@ mod tests {
         assert_eq!(join(r"\\srv\share\", "b.png"), r"\\srv\share\b.png");
     }
 
-    #[cfg(windows)]
-    fn neighbour_in(folder: &str, name: &str, names: &[&str], step: i64) -> Option<String> {
-        let path = join(folder, name);
-        let found = Listing(sys::sorted(names.iter().map(|s| s.to_string()))).step(Path::new(&path), step)?;
-        Some(found.to_str().unwrap().into())
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
     }
 
     /// The cases of tests/test_window_paging.py on a listing.
-    #[cfg(windows)]
     #[test]
     fn neighbour_cases_of_the_python_test() {
         let d = r"C:\pics";
-        let nb = |name: &str, step| neighbour_in(d, name, &["a.png", "B.png", "c.tif", "notes.txt", "d.jpg"], step);
+        let list = names(&["a.png", "B.png", "c.tif", "notes.txt", "d.jpg"]);
+        let nb = |name: &str, step| neighbour_in(d, name, list.clone(), step, &READ_EXTS);
         let at = |name: &str| Some(join(d, name));
         assert_eq!(nb("a.png", 1), at("B.png"));
         assert_eq!(nb("a.png", -1), at("d.jpg"));
@@ -736,33 +193,33 @@ mod tests {
         assert_eq!(nb("notes.txt", 1), at("a.png"), "a name that isn't a picture steps from where it would sort");
         assert_eq!(nb("a.png", 2), at("c.tif"));
         assert_eq!(nb("a.png", -6), at("c.tif"));
-        assert_eq!(neighbour_in(d, "only.png", &["only.png"], 1), None);
-        assert_eq!(neighbour_in(d, "ONLY.PNG", &["only.png"], 1), None);
-        assert_eq!(neighbour_in(d, "other.png", &["only.png"], 1), at("only.png"));
-        assert_eq!(neighbour_in(d, "x.png", &["a.txt"], 1), None);
-        assert_eq!(neighbour(Path::new(r"C:\no\such\folder\dfv\x.png"), 1), None);
-        assert_eq!(neighbour(Path::new("x.png"), 1), None, "os.listdir('') fails");
+        let one = names(&["only.png"]);
+        assert_eq!(neighbour_in(d, "only.png", one.clone(), 1, &READ_EXTS), None);
+        assert_eq!(neighbour_in(d, "ONLY.PNG", one.clone(), 1, &READ_EXTS), None);
+        assert_eq!(neighbour_in(d, "other.png", one, 1, &READ_EXTS), at("only.png"));
+        assert_eq!(neighbour_in(d, "x.png", names(&["a.txt"]), 1, &READ_EXTS), None);
+        assert_eq!(neighbour(r"C:\no\such\folder\dfv\x.png", 1, &READ_EXTS), None);
+        assert_eq!(neighbour("x.png", 1, &READ_EXTS), None, "os.listdir('') fails");
     }
 
-    #[cfg(windows)]
     #[test]
     fn stable_by_lower_case_and_by_code_point() {
         // "K.png" and "\u{212a}.png" (Kelvin) are both "k.png" lowered: listing order kept.
         let d = r"C:\p";
-        let list = ["\u{212a}.png", "K.png", "\u{e9}.png", "z.png", "Z1.PNG"];
+        let list = names(&["\u{212a}.png", "K.png", "\u{e9}.png", "z.png", "Z1.PNG"]);
         let order: Vec<String> = {
             let mut cur = "\u{212a}.png".to_string();
             let mut seen = vec![cur.clone()];
             for _ in 0..4 {
-                let next = neighbour_in(d, &cur, &list, 1).unwrap();
+                let next = neighbour_in(d, &cur, list.clone(), 1, &READ_EXTS).unwrap();
                 cur = split(&next).1;
                 seen.push(cur.clone());
             }
             seen
         };
         assert_eq!(order, ["\u{212a}.png", "K.png", "z.png", "Z1.PNG", "\u{e9}.png"]);
-        assert_eq!(sys::lower("\u{3a3}A\u{3a3}"), "\u{3c3}a\u{3c2}", "final sigma, as Python's str.lower");
-        assert_eq!(sys::lower("\u{130}"), "i\u{307}");
+        assert_eq!(lower("\u{3a3}A\u{3a3}"), "\u{3c3}a\u{3c2}", "final sigma, as Python's str.lower");
+        assert_eq!(lower("\u{130}"), "i\u{307}");
     }
 
     /// formats.READ_EXTS less READ_EXTS (PHASE5_DESIGN 4.10).

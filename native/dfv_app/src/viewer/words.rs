@@ -67,12 +67,6 @@ pub fn open_failed_box(name: &str, words: &str) -> String {
     format!("Can't open {name}:\n{words}")
 }
 
-/// A picture shown straight from its file, which another program has cut short
-/// since (Linux, macOS; new).
-pub fn cut_short(name: &str) -> String {
-    format!("Another program changed {name} while it was shown: part of the picture is gone.")
-}
-
 /// 1713: the status line's warning.
 pub fn warning(name: &str, warning: &str) -> String {
     format!("\u{26a0} {name}: {warning}")

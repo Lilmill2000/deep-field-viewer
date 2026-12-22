@@ -546,6 +546,18 @@ pub(crate) fn plan_tiff(path: &Path, kind: Kind, budget: Budget) -> Result<Optio
     }
 }
 
+/// `work` on `n` threads of its own that share what there is to do, or on as many
+/// as the system gives: one that is out of memory may refuse a thread, and then
+/// the others do its part, at the last this one.
+fn on_threads(n: usize, work: impl Fn() + Sync) {
+    std::thread::scope(|scope| {
+        let start = |_: &usize| std::thread::Builder::new().spawn_scoped(scope, &work).is_ok();
+        if (0..n).take_while(start).count() == 0 {
+            work();
+        }
+    })
+}
+
 /// What a strip or a tile unpacks to, in bytes: as the file has it, and its
 /// samples (of less than 8 bits one a byte).
 fn piece_bytes(p: &Page) -> (u128, u128) {

@@ -282,7 +282,7 @@ fn rows_done_comes_in_order_up_to_the_height() {
 /// two stages on `DFV_T16_FILE` (a corpus JPEG), median of 15. Run alone:
 /// `cargo test --release --test two_stage -- --ignored --nocapture`.
 #[test]
-#[ignore]
+#[ignore = "a measurement"]
 fn time_the_stages() {
     use std::time::Instant;
     let Ok(path) = std::env::var("DFV_T16_FILE") else {
@@ -323,7 +323,7 @@ fn time_the_stages() {
 /// 21 times each;
 /// prints the median and minimum ms of each, and that the pixels agree.
 #[test]
-#[ignore]
+#[ignore = "a measurement"]
 fn measure_ring_slots() {
     use dfv_engine::jpeg::two_stage::{decode_into_marking_on, SLOTS_FEW};
     use std::time::Instant;
@@ -388,7 +388,7 @@ fn ring_size_by_cpus() {
 /// job allows, alternated, 21 times each after one warm-up round; prints the
 /// median and minimum ms of each, and that the pixels agree.
 #[test]
-#[ignore]
+#[ignore = "a measurement"]
 fn measure_stage_two_workers() {
     use dfv_engine::jpeg::two_stage::{decode_into_marking_on, slots_for};
     use std::time::Instant;

@@ -93,6 +93,9 @@ fn every_profile_as_python() {
     let mut off: Vec<String> = Vec::new();
     println!("{:18} {:>10} {:>10} {:>10} {:>10}", "profile", "vs lcms", "vs vips", "grey lcms", "grey vips");
     for (key, p) in profiles {
+        if fixture::windows_own(&dir().join(p.at("file").str().unwrap())) {
+            continue;
+        }
         let icc = read(p.at("file").str().unwrap());
         assert_eq!(p.at("file_sha256").str(), Some(sha256(&icc).as_str()), "{key}: changed since make.py");
         assert_eq!(colour::profile_name(Some(&icc)).unwrap().as_deref(), p.at("name").str(), "{key}: name");
@@ -317,6 +320,9 @@ fn pictures_with_profiles_as_python() {
     let pictures = map(e.at("pictures"));
     assert!(pictures.len() >= 10, "{}", pictures.len());
     for (name, p) in pictures {
+        if fixture::windows_own(&fixture::dir().join(name)) {
+            continue;
+        }
         let facts = fixture::expect(name);
         let width = facts.at("width").num().unwrap() as usize;
         let python = fs::read(fixture::dir().join(format!("{name}.rgb"))).unwrap();
@@ -377,6 +383,9 @@ fn inks_as_libvips() {
     let mut off = Vec::new();
     println!("{:24} {:>6} {:>6}  {:>8}  said", "profile", "8 bit", "16 bit", "moxcms");
     for (key, p) in map(e.at("cmyk")) {
+        if p.at("file").str().is_some_and(|f| fixture::windows_own(&dir().join(f))) {
+            continue;
+        }
         let icc = p.at("file").str().map(read);
         let inks = Inks::new(icc.as_deref()).unwrap_or_else(|err| panic!("{key}: {err}"));
         assert_eq!(inks.said(), p.at("said").str(), "{key}: what libvips logs");

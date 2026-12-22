@@ -8,8 +8,7 @@
 //! viewer attaches no console and sets up nothing of the command line.
 //!
 //! Exit codes (§2.6): 0 done, 1 the picture could not be opened, read or
-//! saved, 2 usage error, 3 not yet, 4 cancelled, 5 there is no window on this
-//! system yet (Linux and macOS).
+//! saved, 2 usage error, 3 not yet, 4 cancelled.
 
 #![windows_subsystem = "windows"]
 
@@ -26,8 +25,8 @@ mod gate;
 mod json;
 mod names;
 mod trace;
-// (Elsewhere it is compiled and tested, and nothing starts it until L1.)
-#[cfg_attr(not(windows), allow(dead_code, unused_imports))]
+// (The window is Windows' only until L5 has it compile everywhere.)
+#[cfg(windows)]
 mod viewer;
 mod words;
 
@@ -46,8 +45,6 @@ pub const EXIT_FAILED: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_NOT_YET: i32 = 3;
 pub const EXIT_CANCELLED: i32 = 4;
-#[cfg(unix)] // (until L1)
-pub const EXIT_NO_WINDOW: i32 = 5;
 
 /// A line on stdout. A closed or missing stream is not an error.
 fn say(text: &str) {
@@ -99,8 +96,15 @@ fn run(trace: &mut trace::Trace, args: Vec<std::ffi::OsString>) -> i32 {
 }
 
 /// The viewer window, with the file named if one was.
+#[cfg(windows)]
 fn view(path: Option<std::ffi::OsString>) -> i32 {
     viewer::run(path.map(std::path::PathBuf::from))
+}
+
+#[cfg(not(windows))]
+fn view(_path: Option<std::ffi::OsString>) -> i32 {
+    tell("The window isn't built for this system yet; the commands work (see --help).");
+    EXIT_NOT_YET
 }
 
 fn main() {

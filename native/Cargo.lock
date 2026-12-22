@@ -103,7 +103,6 @@ version = "0.1.0"
 dependencies = [
  "dfv_core",
  "dfv_engine",
- "libc",
  "windows",
 ]
 

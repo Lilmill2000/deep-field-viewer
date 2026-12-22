@@ -726,9 +726,9 @@ mod tests {
             let changed = c.update(&mut buf, Rect { x: 0, y: 0, w: 900, h: 31 }, strip, false).status;
             (changed, c.status.pages.map(|r| buf.copy_rect(r)))
         };
-        let (first, second) = (draw("Page 9 of 10"), draw("Page 10 of 10"));
+        let (first, second) = (draw("Page 2 of 5"), draw("Page 3 of 5"));
         assert!(first.0 && second.0 && first.1.is_some() && first.1 != second.1);
-        assert_eq!(draw("Page 10 of 10"), (false, second.1));
+        assert_eq!(draw("Page 3 of 5"), (false, second.1));
         assert_eq!(draw(""), (true, None));
     }
 

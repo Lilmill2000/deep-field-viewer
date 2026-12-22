@@ -504,7 +504,7 @@ impl App {
                 "{\"ok\":true}".into()
             }
             Op::Neighbour { path, step } => {
-                format!("{{\"path\":{}}}", opt_str(folder::neighbour(path.as_ref(), *step).as_ref().map(|p| p.to_string_lossy()).as_deref()))
+                format!("{{\"path\":{}}}", opt_str(folder::neighbour(path, *step, &folder::READ_EXTS).as_deref()))
             }
             Op::ReadExts => format!("{{\"exts\":{}}}", str_list(folder::READ_EXTS)),
             Op::HoldOpen { on } => {
