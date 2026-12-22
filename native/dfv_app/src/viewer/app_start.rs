@@ -334,6 +334,7 @@ impl App {
             pending_path: path.clone(),
             paging_from: path,
             page_key: None,
+            looking: Default::default(),
             request: start.request.clone(),
             loaded_note: String::new(),
             fail_text: None,
@@ -486,6 +487,15 @@ impl Viewer {
     /// The whole start, as `win32::run` does it, with this client area at 96 dpi.
     pub(super) fn open(path: Option<PathBuf>, client: (i32, i32)) -> Viewer {
         Viewer::open_at(path, client, 96)
+    }
+
+    /// The same, reading ahead.
+    pub(super) fn open_ahead(path: PathBuf, client: (i32, i32)) -> Viewer {
+        let read = || {
+            let start = Start::of_test(Some(path));
+            Start { cache: Box::leak(Box::new(cache::Cache::new(start.opener, true))), ..start }
+        };
+        Viewer::start(read, client, 96, true, || ())
     }
 
     pub(super) fn open_at(path: Option<PathBuf>, client: (i32, i32), dpi: u32) -> Viewer {

@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use dfv_engine::budget::ram_for_an_open;
 use dfv_engine::{worker_count, Budget, Error, Frame, Store};
 
+use super::cache::{self, Stamp};
 use super::colour::Screen;
 use super::os::{Msg, Win};
 use super::trace;
@@ -82,6 +83,9 @@ pub struct Loading {
     pub colour: Option<Arc<Screen>>,
     /// (decode_done, decode_ms), set when the load has returned.
     pub times: Arc<OnceLock<(f64, f64)>>,
+    /// The file as it was just before it was opened: what the next-picture
+    /// cache knows the picture by when it is kept.
+    pub stamp: Option<Stamp>,
 }
 
 /// What the opener hands the window.
@@ -441,6 +445,7 @@ impl Opener {
             }
             let decode_started = trace::now();
             let t0 = Instant::now();
+            let stamp = cache::stamp(&path);
             let result = self.open_one(&path, real);
             let read_ms = t0.elapsed().as_secs_f64() * 1e3;
             let mut raw = if real { Raw::Real } else { Raw::No };
@@ -473,7 +478,7 @@ impl Opener {
                         continue;
                     }
                     match colour {
-                        Ok(colour) => Ok(Loading { store, frame, colour, times }),
+                        Ok(colour) => Ok(Loading { store, frame, colour, times, stamp }),
                         Err(e) => {
                             self.retire(&store);
                             Err(e)

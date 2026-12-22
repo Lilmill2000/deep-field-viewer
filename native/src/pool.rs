@@ -344,6 +344,11 @@ pub fn want(n: usize) {
     DEFERRED.want(n);
 }
 
+/// Start all of the shared pool's threads that haven't yet.
+pub fn want_all() {
+    want(usize::MAX);
+}
+
 /// How many tasks a call asking for `threads` may run at once.
 pub fn tasks_for(threads: i32) -> usize {
     (threads.max(1) as usize).min(pool().current_num_threads())
@@ -622,39 +627,30 @@ mod tests {
         // The flag set from another thread while the work runs (half a second
         // on one thread): once the first item is done, not after a fixed time,
         // so that a pool kept busy by other tests cannot make it come before
-        // the work has begun. (A full PC may leave that thread, or the one that
-        // looks at the flag, without a processor for so long: it has to come out
-        // right in one of five tries.)
-        let by_flag = |_| {
-            let (done, flag) = (AtomicUsize::new(0), AtomicI32::new(0));
-            let hooks = Hooks { cancel: &flag, ..quiet() };
-            let started = Instant::now();
-            let result = std::thread::scope(|s| {
-                s.spawn(|| {
-                    while done.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(60) {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    flag.store(1, Ordering::SeqCst);
-                });
-                slow(1, &hooks, &done)
+        // the work has begun.
+        let flag = AtomicI32::new(0);
+        let hooks = Hooks { cancel: &flag, ..quiet() };
+        let started = Instant::now();
+        let result = std::thread::scope(|s| {
+            s.spawn(|| {
+                while done.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(60) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                flag.store(1, Ordering::SeqCst);
             });
-            let ran = done.load(Ordering::SeqCst);
-            println!("by the flag: {ran} items ran, in {:?}", started.elapsed());
-            matches!(result, Err(Stop::Cancelled)) && (1..60).contains(&ran)
-        };
-        assert!((0..5).any(by_flag));
+            slow(1, &hooks, &done)
+        });
+        assert!(matches!(result, Err(Stop::Cancelled)));
+        let ran = done.load(Ordering::SeqCst);
+        assert!(ran >= 1 && ran < 60, "{ran} items ran, in {:?}", started.elapsed());
 
         // The callback asking to stop: it is not called again afterwards.
-        let by_callback = |_| {
-            let (done, calls) = (AtomicUsize::new(0), AtomicI32::new(0));
-            let hooks = Hooks { cancel: std::ptr::null(), progress: Some(stop_on_second_call), user: &calls as *const _ as *mut c_void, told: None };
-            let stopped = matches!(slow(1, &hooks, &done), Err(Stop::Cancelled));
-            let (ran, calls) = (done.load(Ordering::SeqCst), calls.load(Ordering::SeqCst));
-            println!("by the callback: {ran} items ran, {calls} calls");
-            assert!(calls <= 2, "called again after it asked to stop");
-            stopped && ran < 60
-        };
-        assert!((0..5).any(by_callback));
+        let done = AtomicUsize::new(0);
+        let calls = AtomicI32::new(0);
+        let hooks = Hooks { cancel: std::ptr::null(), progress: Some(stop_on_second_call), user: &calls as *const _ as *mut c_void, told: None };
+        assert!(matches!(slow(1, &hooks, &done), Err(Stop::Cancelled)));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(done.load(Ordering::SeqCst) < 60);
     }
 
     #[test]

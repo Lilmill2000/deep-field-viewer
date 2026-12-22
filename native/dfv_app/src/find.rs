@@ -8,7 +8,7 @@
 //!   kind that can be opened (`dfv_engine::kinds`) are taken, in natural order
 //!   (`IMG_9` before `IMG_10`); hidden ones aren't, nor what a Mac puts beside
 //!   a file on a foreign disk (`._IMG_9.jpg`).
-//! - A picture that is online only (OneDrive, iCloud) is never
+//! - A picture that is online only (OneDrive, iCloud and their like) is never
 //!   opened by a folder walk, which would download it: it is told as left out.
 //!   What the folder's listing says of it is enough to know; nothing is opened.
 //! - What isn't a file at all (a pipe, a device) is left alone in a folder:
@@ -628,12 +628,10 @@ mod tests {
         }
         // (The folder twice, too.)
         let found = look(&dir, &["in", "in", "in/k.jpg"], false, "o").1.pictures;
-        // (A Mac's file system takes the Kelvin sign for a K, and a K for a k.)
-        let kelvin = std::fs::read_dir(dir.join("in")).unwrap().count() - names.len() - 1;
-        assert_eq!(found.len(), names.len() + 1 + kelvin, "{found:?}");
+        assert_eq!(found.len(), names.len() + 2, "{found:?}");
         assert!(names.iter().all(|n| found.iter().any(|p| p.path.file_name() == Some(n))));
         let other = look(&dir, &["in/k.jpg", "in/K.jpg", "in"], false, "o").1.pictures;
-        let more = kelvin + if std::fs::exists(dir.join("in/K.jpg")).unwrap() { 1 } else { 2 };
+        let more = if std::fs::exists(dir.join("in/K.jpg")).unwrap() { 2 } else { 3 };
         assert_eq!(other.len(), names.len() + more, "{other:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -44,6 +44,10 @@ pub mod mac;
 #[cfg(target_os = "macos")]
 pub mod mac_present;
 #[cfg(target_os = "macos")]
+mod mac_sys;
+#[cfg(all(test, target_os = "macos"))]
+mod mac_tests;
+#[cfg(target_os = "macos")]
 pub mod mac_text;
 
 pub use ask::{Answer, Ask, Buttons, Filter};
@@ -76,12 +80,12 @@ pub use shell::{open_with_default, reveal};
 #[cfg(unix)]
 pub use winit::run;
 #[cfg(all(unix, not(test)))]
-pub use winit::{give_way, loaded_modules, preload, Paint, Win};
+pub use winit::{loaded_modules, preload, Paint, Win};
 
 #[cfg(all(target_os = "linux", not(test)))]
-pub use linux::dirs;
+pub use linux::{dirs, give_way};
 #[cfg(all(target_os = "macos", not(test)))]
-pub use mac::dirs;
+pub use mac::{dirs, give_way};
 
 /// What the viewer's own threads tell its window (`Win::post`), and what it
 /// tells itself for after the messages waiting now.

@@ -3,8 +3,9 @@
 //! `bench/open_bench.py`'s `read_trace` / `trace_fields` read it unchanged.
 //!
 //! Times are Unix seconds from `GetSystemTimePreciseAsFileTime`, except
-//! `process_created` (`GetProcessTimes`). The file is opened, and `DwmFlush`
-//! waited on, by a `trace` thread that starts at the first traced paint: the
+//! `process_created` (`GetProcessTimes`); on Linux and macOS from their clock,
+//! and what they know of the process (Linux: in steps of 10 ms). The file is
+//! opened, and `DwmFlush` waited on, by a `trace` thread that starts at the first traced paint: the
 //! window's thread never waits for DWM or the file, and an untraced run takes
 //! the same way to the first picture as a traced one.
 
@@ -12,10 +13,6 @@ use std::fs::File;
 use std::io::Write;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-
-use windows::Win32::Foundation::FILETIME;
-use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
-use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 
 use crate::json;
 
@@ -56,26 +53,71 @@ pub const FIELDS: [&str; 29] = [
     "modules_before_show",
 ];
 
-fn filetime_to_unix(ft: FILETIME) -> f64 {
-    let t = ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
-    // 100 ns ticks since 1601-01-01; the Unix epoch is 11644473600 s later.
-    let ticks = t as i64 - 116_444_736_000_000_000;
-    (ticks / 10_000_000) as f64 + (ticks % 10_000_000) as f64 / 1e7
+pub use sys::{now, process_created};
+
+#[cfg(windows)]
+mod sys {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    fn filetime_to_unix(ft: FILETIME) -> f64 {
+        let t = ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
+        // 100 ns ticks since 1601-01-01; the Unix epoch is 11644473600 s later.
+        let ticks = t as i64 - 116_444_736_000_000_000;
+        (ticks / 10_000_000) as f64 + (ticks % 10_000_000) as f64 / 1e7
+    }
+
+    /// Now, in Unix seconds.
+    pub fn now() -> f64 {
+        // SAFETY: no arguments.
+        filetime_to_unix(unsafe { GetSystemTimePreciseAsFileTime() })
+    }
+
+    /// The process's creation time, in Unix seconds.
+    pub fn process_created() -> f64 {
+        let (mut c, mut e, mut k, mut u) = Default::default();
+        // SAFETY: four FILETIMEs to write into; the pseudo-handle needs no closing.
+        match unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) } {
+            Ok(()) => filetime_to_unix(c),
+            Err(_) => f64::NAN,
+        }
+    }
 }
 
-/// Now, in Unix seconds.
-pub fn now() -> f64 {
-    // SAFETY: no arguments.
-    filetime_to_unix(unsafe { GetSystemTimePreciseAsFileTime() })
-}
+#[cfg(unix)]
+mod sys {
+    /// Now, in Unix seconds.
+    pub fn now() -> f64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(f64::NAN, |t| t.as_secs_f64())
+    }
 
-/// The process's creation time, in Unix seconds.
-pub fn process_created() -> f64 {
-    let (mut c, mut e, mut k, mut u) = Default::default();
-    // SAFETY: four FILETIMEs to write into; the pseudo-handle needs no closing.
-    match unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) } {
-        Ok(()) => filetime_to_unix(c),
-        Err(_) => f64::NAN,
+    /// The process's creation time, in Unix seconds.
+    pub fn process_created() -> f64 {
+        created().unwrap_or(f64::NAN)
+    }
+
+    /// Linux counts it from the PC's own start, in clock ticks.
+    #[cfg(target_os = "linux")]
+    fn created() -> Option<f64> {
+        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+        let ticks: f64 = stat[stat.rfind(')')? + 1..].split_whitespace().nth(19)?.parse().ok()?;
+        let mut up = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: a number is asked for, and one timespec to write.
+        let (hz, ok) = unsafe { (libc::sysconf(libc::_SC_CLK_TCK), libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut up)) };
+        (ok == 0 && hz > 0).then(|| now() - (up.tv_sec as f64 + up.tv_nsec as f64 / 1e9) + ticks / hz as f64)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn created() -> Option<f64> {
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        // SAFETY: numbers only; one of them to write, its size given.
+        let i = unsafe {
+            let mut i: libc::proc_bsdinfo = std::mem::zeroed();
+            let to = (&mut i as *mut libc::proc_bsdinfo).cast();
+            (libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDTBSDINFO, 0, to, size) == size).then_some(i)?
+        };
+        Some(i.pbi_start_tvsec as f64 + i.pbi_start_tvusec as f64 / 1e6)
     }
 }
 
@@ -292,6 +334,8 @@ fn run(path: std::ffi::OsString, rx: mpsc::Receiver<Job>) {
     for job in rx {
         match job {
             Job::Painted(seq) => {
+                // (Elsewhere the time it was handed over is the last there is.)
+                #[cfg(windows)]
                 let _ = super::startup::dwm_flush();
                 flushed.push((seq, now()));
             }
@@ -366,6 +410,8 @@ mod tests {
         let later = c.at + Duration::from_millis(250);
         assert!((c.unix(later) - c.unix - 0.25).abs() < 1e-9);
         assert!((now() - c.unix).abs() < 5.0);
-        assert!(process_created() <= now());
+        // (Of a program that has just been started, by whatever clock.)
+        let age = now() - process_created();
+        assert!((-0.02..86_400.0).contains(&age), "{age}");
     }
 }

@@ -61,9 +61,6 @@ pub fn felt(run: &mut std::process::Command) -> &mut std::process::Command {
     run
 }
 
-/// What was freed goes back to the system: Windows keeps none of it.
-pub fn settle() {}
-
 fn counters() -> windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS {
     use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows::Win32::System::Threading::GetCurrentProcess;

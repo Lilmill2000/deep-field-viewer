@@ -830,17 +830,16 @@ mod tests {
         // the OS when first touched (design §3.2): no memset, nothing committed
         // to RAM up front.
         let _alone = crate::room::ALONE.lock().unwrap_or_else(|p| p.into_inner());
-        // (In one of five tries: a busy machine may stop any of them for longer.)
-        assert!((0..5).any(|_| {
-            let started = std::time::Instant::now();
-            let f = Frame::new(32768, 87382).unwrap();
-            let took = started.elapsed();
-            eprintln!("8 GB Frame::new took {:.3} ms", took.as_secs_f64() * 1000.0);
-            // The far end is there and zero.
-            let d = f.direct(87381, 87382).unwrap();
-            assert!(d.data.iter().all(|&b| b == 0));
-            took.as_millis() < 10
-        }));
+        let started = std::time::Instant::now();
+        let f = Frame::new(32768, 87382).unwrap();
+        let took = started.elapsed();
+        eprintln!("8 GB Frame::new took {:.3} ms", took.as_secs_f64() * 1000.0);
+        assert!(took.as_millis() < 10, "8 GB Frame::new took {took:?}");
+        // The far end is there and zero.
+        let d = f.direct(87381, 87382).unwrap();
+        assert!(d.data.iter().all(|&b| b == 0));
+        drop(d);
+        drop(f);
     }
 
     #[test]

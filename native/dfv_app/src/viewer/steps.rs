@@ -19,18 +19,19 @@
 //! - The messages the window gets during the show (`show_begin` to
 //!   `show_end`), at most 64, for the trace's `show_messages`.
 //! - `cpu_json`: CPU by thread, summed by name (the test pipe's `cpu`).
+//!
+//! On Linux and macOS the same are counted, as those systems have them (`sys.rs`).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
-use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
-use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
-use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThreadId, GetProcessTimes, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
-};
-
 use crate::json;
+
+#[cfg(unix)]
+mod sys;
+
+pub use sys::{memory, process_cpu, process_cycles, threads_now, tsc};
+use sys::{here, thread_cpu, thread_cycles, Handle};
 
 /// The steps, in the order of §3.1 (the later ones may come in any order).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,7 +115,7 @@ static STAMPS: Mutex<Vec<Stamp>> = Mutex::new(Vec::new());
 /// Threads the app itself has started (the pool counts its own).
 static THREADS: AtomicUsize = AtomicUsize::new(0);
 /// The UI thread: its id and a handle any thread may ask its times with.
-static UI: OnceLock<(u32, isize)> = OnceLock::new();
+static UI: OnceLock<(u32, Handle)> = OnceLock::new();
 /// The time-stamp counter and the clock at `init`: `tsc_hz`.
 static TSC0: OnceLock<(u64, f64)> = OnceLock::new();
 
@@ -125,10 +126,7 @@ static SHOW_LOST: AtomicUsize = AtomicUsize::new(0);
 
 /// Called first thing on the UI thread: stamps are taken from now on when `on`.
 pub fn init(on: bool) {
-    // SAFETY: no arguments; the handle is kept for the process's life.
-    let id = unsafe { GetCurrentThreadId() };
-    let h = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, id) }.map_or(0, |h| h.0 as isize);
-    let _ = UI.set((id, h));
+    let _ = UI.set(here());
     let _ = TSC0.set((tsc(), super::trace::now()));
     ON.store(on, Ordering::Release);
 }
@@ -152,66 +150,12 @@ pub fn threads() -> usize {
     THREADS.load(Ordering::Relaxed) + dfv_core::api::pool_threads_started()
 }
 
-/// The time-stamp counter (the unit of Windows' cycle times).
-pub fn tsc() -> u64 {
-    // SAFETY: RDTSC exists on every x86-64 CPU.
-    unsafe { core::arch::x86_64::_rdtsc() }
-}
-
 /// The counter's rate, measured against the system clock since `init`;
 /// None until 5 ms have passed.
 pub fn tsc_hz() -> Option<f64> {
     let (c0, t0) = *TSC0.get()?;
     let (c1, t1) = (tsc(), super::trace::now());
     (t1 - t0 >= 0.005 && c1 > c0).then(|| (c1 - c0) as f64 / (t1 - t0))
-}
-
-/// The process's cycles (every thread, user and kernel).
-pub fn process_cycles() -> u64 {
-    let mut c = 0u64;
-    // SAFETY: the pseudo-handle and a u64 to write.
-    unsafe { QueryProcessCycleTime(windows::Win32::System::Threading::GetCurrentProcess(), &mut c) };
-    c
-}
-
-fn thread_cycles(h: HANDLE) -> u64 {
-    let mut c = 0u64;
-    // SAFETY: a thread handle with query rights and a u64 to write.
-    unsafe { QueryThreadCycleTime(h, &mut c) };
-    c
-}
-
-fn secs(ft: FILETIME) -> f64 {
-    (((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64) as f64 / 1e7
-}
-
-/// The process's user and kernel CPU-seconds.
-pub fn process_cpu() -> (f64, f64) {
-    let (mut c, mut e, mut k, mut u) = Default::default();
-    // SAFETY: four FILETIMEs to write; the pseudo-handle.
-    match unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) } {
-        Ok(()) => (secs(u), secs(k)),
-        Err(_) => (f64::NAN, f64::NAN),
-    }
-}
-
-fn thread_cpu(h: HANDLE) -> Option<(f64, f64)> {
-    let (mut c, mut e, mut k, mut u) = Default::default();
-    // SAFETY: a thread handle with query rights; four FILETIMEs to write.
-    unsafe { GetThreadTimes(h, &mut c, &mut e, &mut k, &mut u) }.ok().map(|_| (secs(u), secs(k)))
-}
-
-/// (page faults, private bytes, working set, peak working set, peak private).
-pub fn memory() -> (u32, u64, u64, u64, u64) {
-    let mut m = PROCESS_MEMORY_COUNTERS_EX { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
-    // SAFETY: the EX struct begins with PROCESS_MEMORY_COUNTERS; its size is given.
-    let ok = unsafe {
-        K32GetProcessMemoryInfo(GetCurrentProcess(), (&mut m as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(), m.cb)
-    };
-    if !ok.as_bool() {
-        return (0, 0, 0, 0, 0);
-    }
-    (m.PageFaultCount, m.PrivateUsage as u64, m.WorkingSetSize as u64, m.PeakWorkingSetSize as u64, m.PeakPagefileUsage as u64)
 }
 
 /// Stamp `step` the first time it is reached (any thread).
@@ -225,9 +169,9 @@ pub fn stamp(step: Step) {
     }
     let t = super::trace::now();
     let (pu, pk) = process_cpu();
-    let (uu, uk) = UI.get().filter(|u| u.1 != 0).and_then(|u| thread_cpu(HANDLE(u.1 as *mut _))).unwrap_or((f64::NAN, f64::NAN));
+    let (uu, uk) = UI.get().filter(|u| u.1 != 0).and_then(|u| thread_cpu(u.1)).unwrap_or((f64::NAN, f64::NAN));
     let (faults, private, ws, _, _) = memory();
-    let ui_cycles = UI.get().filter(|u| u.1 != 0).map_or(0, |u| thread_cycles(HANDLE(u.1 as *mut _)));
+    let ui_cycles = UI.get().filter(|u| u.1 != 0).map_or(0, |u| thread_cycles(u.1));
     let s = Stamp {
         step: step as usize,
         t,
@@ -332,43 +276,12 @@ pub fn show_messages_json() -> String {
 
 // ------------------------------------------------------------------ CPU by thread
 
-// GetThreadDescription, declared here: the `windows` crate's wrapper turns
-// the HRESULT into an Error, whose conversion would make oleaut32.dll a
-// load-time import (startup.rs explains; §1.2 of PHASE3_DESIGN).
-#[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
-    fn GetThreadDescription(thread: HANDLE, description: *mut *mut u16) -> i32;
-    fn QueryProcessCycleTime(process: HANDLE, cycles: *mut u64) -> i32;
-    fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> i32;
-    fn LocalFree(mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
-}
-
-fn description(h: HANDLE) -> String {
-    let mut p: *mut u16 = std::ptr::null_mut();
-    // SAFETY: a thread handle with query rights; Windows allocates the text, freed below.
-    let hr = unsafe { GetThreadDescription(h, &mut p) };
-    if hr < 0 || p.is_null() {
-        return String::new();
-    }
-    // SAFETY: a NUL-terminated wide string from GetThreadDescription.
-    let s = unsafe {
-        let mut n = 0;
-        while *p.add(n) != 0 && n < 512 {
-            n += 1;
-        }
-        String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
-    };
-    // SAFETY: allocated by GetThreadDescription with LocalAlloc.
-    unsafe { LocalFree(p.cast()) };
-    s
-}
-
 /// The group a thread's name is summed under.
 pub fn group(name: &str, is_ui: bool) -> String {
     if is_ui {
         "ui".into()
     } else if name.is_empty() {
-        "windows".into()
+        if cfg!(windows) { "windows" } else { "system" }.into()
     } else if name.starts_with("dfv-core-") {
         "dfv-core".into()
     } else {
@@ -376,32 +289,8 @@ pub fn group(name: &str, is_ui: bool) -> String {
     }
 }
 
-/// Every live thread of this process: (id, name, user s, kernel s, cycles).
-pub fn threads_now() -> Vec<(u32, String, f64, f64, u64)> {
-    let pid = std::process::id();
-    let mut out = Vec::new();
-    // SAFETY: a snapshot of every thread, walked and closed here.
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else { return out };
-        let mut e = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
-        let mut ok = Thread32First(snap, &mut e).is_ok();
-        while ok {
-            if e.th32OwnerProcessID == pid {
-                if let Ok(h) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, e.th32ThreadID) {
-                    let (u, k) = thread_cpu(h).unwrap_or((0.0, 0.0));
-                    out.push((e.th32ThreadID, description(h), u, k, thread_cycles(h)));
-                    let _ = CloseHandle(h);
-                }
-            }
-            ok = Thread32Next(snap, &mut e).is_ok();
-        }
-        let _ = CloseHandle(snap);
-    }
-    out
-}
-
 /// The pipe's `cpu`: the process's CPU, and the live threads' summed by
-/// group (`ui`, `dfv-core`, `dfv-open`, ..., `windows` for unnamed ones);
+/// group (`ui`, `dfv-core`, `dfv-open`, ..., `windows` or `system` for unnamed ones);
 /// `exited` is the process's CPU less the live threads' (threads that ended).
 pub fn cpu_json() -> String {
     let (pu, pk) = process_cpu();
@@ -452,9 +341,195 @@ pub fn cpu_json() -> String {
     )
 }
 
+#[cfg(windows)]
+mod sys {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
+    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThreadId, GetProcessTimes, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+    };
+
+    // GetThreadDescription, declared here: the `windows` crate's wrapper turns
+    // the HRESULT into an Error, whose conversion would make oleaut32.dll a
+    // load-time import (startup.rs explains; §1.2 of PHASE3_DESIGN).
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    extern "system" {
+        fn GetThreadDescription(thread: HANDLE, description: *mut *mut u16) -> i32;
+        fn QueryProcessCycleTime(process: HANDLE, cycles: *mut u64) -> i32;
+        fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> i32;
+        fn LocalFree(mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+
+    /// A thread's handle; 0: none.
+    pub type Handle = isize;
+
+    /// This thread's id, and a handle that is kept for the process's life.
+    pub fn here() -> (u32, Handle) {
+        // SAFETY: no arguments, and this thread's own id.
+        let id = unsafe { GetCurrentThreadId() };
+        (id, unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, id) }.map_or(0, |h| h.0 as isize))
+    }
+
+    /// The time-stamp counter (the unit of Windows' cycle times).
+    pub fn tsc() -> u64 {
+        // SAFETY: RDTSC exists on every x86-64 CPU.
+        unsafe { core::arch::x86_64::_rdtsc() }
+    }
+
+    /// The process's cycles (every thread, user and kernel).
+    pub fn process_cycles() -> u64 {
+        let mut c = 0u64;
+        // SAFETY: the pseudo-handle and a u64 to write.
+        unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut c) };
+        c
+    }
+
+    pub fn thread_cycles(h: Handle) -> u64 {
+        let mut c = 0u64;
+        // SAFETY: a thread handle with query rights and a u64 to write.
+        unsafe { QueryThreadCycleTime(HANDLE(h as *mut _), &mut c) };
+        c
+    }
+
+    fn secs(ft: FILETIME) -> f64 {
+        (((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64) as f64 / 1e7
+    }
+
+    /// The process's user and kernel CPU-seconds.
+    pub fn process_cpu() -> (f64, f64) {
+        let (mut c, mut e, mut k, mut u) = Default::default();
+        // SAFETY: four FILETIMEs to write; the pseudo-handle.
+        match unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) } {
+            Ok(()) => (secs(u), secs(k)),
+            Err(_) => (f64::NAN, f64::NAN),
+        }
+    }
+
+    pub fn thread_cpu(h: Handle) -> Option<(f64, f64)> {
+        let (mut c, mut e, mut k, mut u) = Default::default();
+        // SAFETY: a thread handle with query rights; four FILETIMEs to write.
+        unsafe { GetThreadTimes(HANDLE(h as *mut _), &mut c, &mut e, &mut k, &mut u) }.ok().map(|_| (secs(u), secs(k)))
+    }
+
+    /// (page faults, private bytes, working set, peak working set, peak private).
+    pub fn memory() -> (u32, u64, u64, u64, u64) {
+        let mut m = PROCESS_MEMORY_COUNTERS_EX { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+        // SAFETY: the EX struct begins with PROCESS_MEMORY_COUNTERS; its size is given.
+        let ok = unsafe {
+            K32GetProcessMemoryInfo(GetCurrentProcess(), (&mut m as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(), m.cb)
+        };
+        if !ok.as_bool() {
+            return (0, 0, 0, 0, 0);
+        }
+        (m.PageFaultCount, m.PrivateUsage as u64, m.WorkingSetSize as u64, m.PeakWorkingSetSize as u64, m.PeakPagefileUsage as u64)
+    }
+
+    fn description(h: HANDLE) -> String {
+        let mut p: *mut u16 = std::ptr::null_mut();
+        // SAFETY: a thread handle with query rights; Windows allocates the text, freed below.
+        let hr = unsafe { GetThreadDescription(h, &mut p) };
+        if hr < 0 || p.is_null() {
+            return String::new();
+        }
+        // SAFETY: a NUL-terminated wide string from GetThreadDescription.
+        let s = unsafe {
+            let mut n = 0;
+            while *p.add(n) != 0 && n < 512 {
+                n += 1;
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
+        };
+        // SAFETY: allocated by GetThreadDescription with LocalAlloc.
+        unsafe { LocalFree(p.cast()) };
+        s
+    }
+
+    /// Every live thread of this process: (id, name, user s, kernel s, cycles).
+    pub fn threads_now() -> Vec<(u32, String, f64, f64, u64)> {
+        let pid = std::process::id();
+        let mut out = Vec::new();
+        // SAFETY: a snapshot of every thread, walked and closed here.
+        unsafe {
+            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else { return out };
+            let mut e = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
+            let mut ok = Thread32First(snap, &mut e).is_ok();
+            while ok {
+                if e.th32OwnerProcessID == pid {
+                    if let Ok(h) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, e.th32ThreadID) {
+                        let at = h.0 as isize;
+                        let (u, k) = thread_cpu(at).unwrap_or((0.0, 0.0));
+                        out.push((e.th32ThreadID, description(h), u, k, thread_cycles(at)));
+                        let _ = CloseHandle(h);
+                    }
+                }
+                ok = Thread32Next(snap, &mut e).is_ok();
+            }
+            let _ = CloseHandle(snap);
+        }
+        out
+    }
+}
+
+/// For a test that needs a process of its own (`test`: its whole name). True in
+/// that one; in the one that starts it false, once the test has passed there.
+#[cfg(test)]
+pub fn alone(test: &str) -> bool {
+    const THERE: &str = "DFV_TEST_ALONE";
+    if std::env::var_os(THERE).is_some() {
+        return true;
+    }
+    let me = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(me).args([test, "--exact", "--nocapture"]).env(THERE, "1").output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    print!("{said}");
+    assert!(out.status.success() && said.contains("test result: ok. 1 passed"), "{said}");
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The counts are right, not only there: a block of memory of a known size,
+    /// and a thread that has worked for a known time.
+    #[test]
+    fn the_counts_are_what_was_used() {
+        if !alone("viewer::steps::tests::the_counts_are_what_was_used") {
+            return;
+        }
+        const BLOCK: u64 = 200 << 20;
+        let (faults, private, ws, _, _) = memory();
+        let block = vec![1u8; std::hint::black_box(BLOCK as usize)];
+        let now = memory();
+        drop(std::hint::black_box(block));
+        let after = memory();
+        let near = |n: u64, of: u64| n.abs_diff(of) < BLOCK / 10;
+        assert!(near(now.1 - private, BLOCK) && near(now.2 - ws, BLOCK) && now.0 > faults, "{private} {ws} {now:?}");
+        assert!(near(now.1 - after.1, BLOCK) && after.3 >= now.2 && after.4 >= now.1, "{now:?} {after:?}");
+
+        // It works for 400 ms by its own clock, nearly all of it outside the kernel.
+        let (ticks, t) = (tsc(), std::time::Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let hz = (tsc() - ticks) as f64 / t.elapsed().as_secs_f64();
+        let start = process_cpu();
+        let work = std::thread::Builder::new().name("dfv-work".into()).spawn(move || {
+            let (id, at) = here();
+            let (mut n, from) = (1u64, thread_cycles(at));
+            while ((thread_cycles(at) - from) as f64) < 0.4 * hz {
+                n = std::hint::black_box((0..200_000).fold(n, |n, i| n.wrapping_mul(6364136223846793005).wrapping_add(i)));
+            }
+            let listed = threads_now().into_iter().find(|t| t.0 == id).unwrap();
+            (thread_cpu(at).unwrap(), listed)
+        });
+        let ((user, kernel), listed) = work.unwrap().join().unwrap();
+        let all = process_cpu();
+        println!("a thread: {user:.3} + {kernel:.3} s; {listed:?}; the process: {all:?} after {start:?}");
+        // (Counted in ticks of 10 ms, on Windows of 16.)
+        assert!((user + kernel - 0.4).abs() < 0.08 && user > 0.3, "{user} {kernel}");
+        assert!((listed.2 - user).abs() < 0.04 && (listed.3 - kernel).abs() < 0.04 && listed.1 == "dfv-work", "{listed:?}");
+        assert!((all.0 + all.1 - start.0 - start.1 - 0.4).abs() < 0.08, "{start:?} {all:?}");
+    }
 
     #[test]
     fn names_follow_the_enum() {
@@ -491,10 +566,51 @@ mod tests {
         assert!(threads_now().len() >= 1);
     }
 
+    /// While nothing happens no thread of the viewer runs, not even to look at
+    /// a clock: five seconds, in a process of its own (the other tests' threads
+    /// are not the viewer's), counted by the kernel.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nothing_wakes_an_idle_viewer() {
+        use std::collections::BTreeMap;
+        use std::time::Duration;
+        if !alone("viewer::steps::tests::nothing_wakes_an_idle_viewer") {
+            return;
+        }
+        use super::super::app_start::{pictures, Viewer};
+        let dir = pictures("asleep", &[("1.tif", 900, 600, [200, 0, 0]), ("2.tif", 900, 600, [0, 200, 0]), ("3.tif", 900, 600, [0, 0, 200])]);
+        let v = Viewer::open_ahead(dir.join("1.tif"), (900, 641));
+        v.until_shown("1.tif");
+        // (A weak PC reads nothing ahead here.)
+        let ahead = if super::super::cache::weak_pc() { 0 } else { 2 };
+        v.until("the pictures ahead", |a| a.cache.report().entries.iter().filter(|e| e.2.is_some()).count() == ahead);
+        v.until("no timer", |a| a.win.seen(|s| s.timers.is_empty() && s.posted.is_empty()));
+        // How often each thread was put on a processor.
+        let runs = || -> BTreeMap<u32, u64> {
+            let count = |t: u32| {
+                let s = std::fs::read_to_string(format!("/proc/self/task/{t}/status")).unwrap();
+                s.lines().filter_map(|l| l.split_once("ctxt_switches:")?.1.trim().parse::<u64>().ok()).sum::<u64>()
+            };
+            threads_now().iter().map(|t| (t.0, count(t.0))).collect()
+        };
+        // (What ends just now is not counted: the second second is quiet.)
+        std::thread::sleep(Duration::from_secs(1));
+        let before = runs();
+        let cycles = process_cycles();
+        std::thread::sleep(Duration::from_secs(5));
+        let used = process_cycles() - cycles;
+        let after = runs();
+        let woken: Vec<(u32, u64)> = after.iter().map(|(t, n)| (*t, n - before.get(t).unwrap_or(&0))).filter(|(t, n)| *n > 0 && *t != here().0).collect();
+        println!("{} threads, 5 s: {} woken; {:.3} ms of processor time", after.len(), woken.len(), used as f64 / 1e6);
+        assert!(woken.is_empty() && after.len() == before.len(), "{woken:?} of {:?}", threads_now());
+        assert!(v.win.seen(|s| s.timers.is_empty() && s.posted.is_empty()));
+        v.end(dir);
+    }
+
     #[test]
     fn groups_by_name() {
         assert_eq!(group("dfv-core-12", false), "dfv-core");
-        assert_eq!(group("", false), "windows");
+        assert_eq!(group("", false), if cfg!(windows) { "windows" } else { "system" });
         assert_eq!(group("anything", true), "ui");
         assert_eq!(group("dfv-open", false), "dfv-open");
     }

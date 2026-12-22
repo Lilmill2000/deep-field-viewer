@@ -76,11 +76,6 @@ pub fn sane_ppi(ppi: f64) -> Option<f64> {
     }
 }
 
-/// As `dfv_app` has it: Linux and macOS never refuse memory by themselves.
-#[cfg(all(test, unix))]
-#[global_allocator]
-static ALLOC: sys::alloc::Alloc = sys::alloc::Alloc;
-
 #[cfg(test)]
 mod tests {
     use super::*;

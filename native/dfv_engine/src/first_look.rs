@@ -93,10 +93,10 @@ fn from_errno(errno: i32, file: &Path) -> Error {
         #[cfg(windows)]
         e => Error::new(
             ErrorKind::Os,
-            messages::system_couldnt_read(messages::crt_strerror(e).unwrap_or("Unknown error")),
+            messages::windows_couldnt_read(messages::crt_strerror(e).unwrap_or("Unknown error")),
         ),
         #[cfg(not(windows))]
-        e => Error::new(ErrorKind::Os, messages::system_couldnt_read(&crate::sys::words(&io::Error::from_raw_os_error(e)))),
+        e => Error::new(ErrorKind::Os, messages::windows_couldnt_read(&crate::sys::words(&io::Error::from_raw_os_error(e)))),
     }
 }
 
@@ -134,7 +134,7 @@ fn permission(file: &Path) -> Error {
 /// An error that did not come from the system (no raw OS error): Python's
 /// `exc.strerror or exc`, which here is the error's own words.
 fn not_windows(err: &io::Error) -> Error {
-    Error::new(ErrorKind::Os, messages::system_couldnt_read(&err.to_string()))
+    Error::new(ErrorKind::Os, messages::windows_couldnt_read(&err.to_string()))
 }
 
 /// What the first look makes of an error from opening `file` (or from
@@ -155,6 +155,16 @@ pub fn read_failed(err: &io::Error, file: &Path) -> Option<Error> {
     }
 }
 
+/// `file`, open. A pipe or a device is refused (Linux, macOS), and so is a link
+/// to one: opening it can wait for ever.
+pub(crate) fn open(file: &Path) -> Result<File, Error> {
+    #[cfg(not(windows))]
+    if std::fs::metadata(file).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+        return Err(Error::unreadable(messages::NOT_A_PICTURE, Vec::<String>::new()));
+    }
+    File::open(file).map_err(|e| open_failed(&e, file))
+}
+
 /// The file's first `HEAD_BYTES` bytes (fewer for a smaller file), or the
 /// sentence that says why there are none (imaging.py:716-738).
 ///
@@ -163,12 +173,7 @@ pub fn first_look(file: &Path) -> Result<Vec<u8>, Error> {
     if has_nul(file) {
         return Err(Error::value(EMBEDDED_NUL));
     }
-    // A pipe or a device: opening one can wait for ever.
-    #[cfg(not(windows))]
-    if std::fs::metadata(file).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
-        return Err(Error::unreadable(messages::NOT_A_PICTURE, Vec::<String>::new()));
-    }
-    let mut fh = File::open(file).map_err(|e| open_failed(&e, file))?;
+    let mut fh = open(file)?;
     // The design (§4.2) expected Rust to open a folder here. It does not:
     // File::open fails on one with Windows error 5, as _wopen does, and the
     // folder sentence comes from `permission`. This check stays for Linux
@@ -286,11 +291,15 @@ mod tests {
             assert_eq!((of(&file).kind, of(&file).reason.as_str()), (ErrorKind::Permission, messages::LOCKED));
         }
         let e = open_failed(&io::Error::from_raw_os_error(libc::EIO), &file);
-        assert_eq!((e.kind, e.reason), (ErrorKind::Os, messages::system_couldnt_read("Input/output error")));
-        // A pipe nobody writes to: refused, not waited for.
-        let pipe = dir.join("pipe.jpg");
+        assert_eq!((e.kind, e.reason), (ErrorKind::Os, messages::windows_couldnt_read("Input/output error")));
+        // A pipe nobody writes to, and a link to it: refused, not waited for.
+        let (pipe, link) = (dir.join("pipe.jpg"), dir.join("link.jpg"));
         assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
-        assert_eq!(of(&pipe).reason, messages::NOT_A_PICTURE);
+        std::os::unix::fs::symlink(&pipe, &link).unwrap();
+        for file in [&pipe, &link, Path::new("/dev/zero")] {
+            assert_eq!(of(file).reason, messages::NOT_A_PICTURE);
+            assert_eq!(crate::identify(file).unwrap_err().reason, messages::NOT_A_PICTURE);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

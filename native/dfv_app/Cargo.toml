@@ -14,7 +14,12 @@ path = "src/main.rs"
 dfv_engine = { path = "../dfv_engine" }
 dfv_core = { path = ".." }
 
-[dependencies.windows]
+# The viewer's counts, its thread priorities and its test socket on Linux and
+# macOS (P6-L5); the version is dfv_engine's.
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
+[target.'cfg(windows)'.dependencies.windows]
 version = "=0.101.0"            # the version already in the lock (dfv_engine's)
 default-features = false
 features = [

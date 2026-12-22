@@ -422,11 +422,11 @@ fn ask(win: Win, question: &Ask) -> Answer {
 /// starting in `folder`: `Images (*.ext ...)` with every extension of
 /// `READ_EXTS` (Python's less the kinds this version drops, PHASE5_DESIGN
 /// 4.10), then `All files (*.*)`.
-fn which_image(folder: String) -> Ask {
+fn which_image(folder: std::path::PathBuf) -> Ask {
     let patterns: Vec<String> = READ_EXTS.iter().map(|e| format!("*{e}")).collect();
     let images = Filter { label: words::open_filter(&patterns.join(" ")), patterns };
     let all = Filter { label: words::ALL_FILES.into(), patterns: vec!["*.*".into()] };
-    Ask::Open { title: words::OPEN_TITLE.into(), folder: folder.into(), filters: vec![images, all] }
+    Ask::Open { title: words::OPEN_TITLE.into(), folder, filters: vec![images, all] }
 }
 
 /// `toggle_fullscreen` (2197-2210), outside every handler: the window's

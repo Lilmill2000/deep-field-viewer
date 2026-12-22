@@ -8,6 +8,12 @@
 //! reply is one consistent snapshot. Without `DFV_TEST=1` none of this runs:
 //! no thread, no pipe.
 //!
+//! On Linux and macOS (P6-L5) the pipe is a socket, `dfv-test-{pid}.sock` in
+//! `$XDG_RUNTIME_DIR` or else in `dfv-test-{uid}` in the temp folder: a folder
+//! that is this user's and closed to every other (it is looked at first), the
+//! socket of mode 600, and who connects is asked for the user, too. The lines
+//! are the same.
+//!
 //! P3-2 has the ops the start-up test needs: `state`, `dump`, `to_widget`,
 //! `boxes` and `close`. P3-3 adds `sync` (every message posted to the window
 //! before it has been handled: input the test posts is answered in order)
@@ -22,19 +28,8 @@
 //! through the real window procedure). P3-9 adds `hold_raw` (a camera RAW's
 //! real decode waits while on; `DFV_TEST_HOLD_RAW=1` turns it on at start).
 
-use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
-use std::mem::ManuallyDrop;
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
-
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
-use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-    PIPE_WAIT,
-};
 
 use super::os::{Msg, Win};
 
@@ -83,9 +78,6 @@ pub fn answer_job(job: usize, answer: impl FnOnce(&Op) -> Option<String>) {
         job.reply = answer(&job.op);
     }
 }
-
-/// `ERROR_PIPE_CONNECTED` as an HRESULT: the client came between create and connect.
-const PIPE_CONNECTED: u32 = 0x8007_0217;
 
 /// A value of a request (the requests are flat objects).
 #[derive(Clone, Debug, PartialEq)]
@@ -152,78 +144,208 @@ pub struct Job {
     pub reply: Option<String>,
 }
 
-/// The pipe's name for this process.
-pub fn pipe_name() -> String {
-    format!(r"\\.\pipe\dfv-test-{}", std::process::id())
-}
-
 /// Start the pipe thread. False when it could not be started.
 pub fn start(win: Win) -> bool {
-    let ok = std::thread::Builder::new().name("dfv-test".into()).spawn(move || serve(win)).is_ok();
+    let ok = std::thread::Builder::new().name("dfv-test".into()).spawn(move || sys::serve(win)).is_ok();
     if ok {
         super::steps::spawned();
     }
     ok
 }
 
-fn serve(win: Win) {
-    let name: Vec<u16> = pipe_name().encode_utf16().chain(Some(0)).collect();
-    // SAFETY: a NUL-terminated name; the default security (the creator and
-    // administrators can write; remote clients are refused).
-    let handle = unsafe {
-        CreateNamedPipeW(
-            PCWSTR(name.as_ptr()),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1,
-            1 << 16,
-            1 << 16,
-            0,
-            None,
-        )
-    };
-    if handle.is_invalid() {
-        return;
-    }
-    // The handle lives as long as the process (the thread never returns
-    // while the window is up); std's File gives buffered reads and writes on it.
-    // SAFETY: a pipe handle this thread owns.
-    let file = ManuallyDrop::new(unsafe { File::from_raw_handle(handle.0) });
+/// Answer one client, until it goes.
+fn talk<S>(win: Win, stream: &S)
+where
+    for<'a> &'a S: Read + Write,
+{
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
     loop {
-        // SAFETY: our pipe handle, synchronous.
-        if let Err(e) = unsafe { ConnectNamedPipe(handle, None) } {
-            if e.code().0 as u32 != PIPE_CONNECTED {
-                // E.g. ERROR_NO_DATA: a client came and went before the
-                // connect. The instance must be disconnected before it can
-                // listen again, else every later connect fails the same way.
-                // SAFETY: our pipe handle.
-                unsafe {
-                    let _ = DisconnectNamedPipe(handle);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                continue;
-            }
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
         }
-        let mut reader = BufReader::new(&*file);
-        let mut line = String::new();
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = answer(win, line.trim());
+        let mut out = stream;
+        if out.write_all(reply.as_bytes()).and_then(|_| out.write_all(b"\n")).and_then(|_| out.flush()).is_err() {
+            break;
+        }
+    }
+}
+
+#[cfg(windows)]
+mod sys {
+    use std::fs::File;
+    use std::mem::ManuallyDrop;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+        PIPE_WAIT,
+    };
+
+    use super::{talk, Win};
+
+    /// `ERROR_PIPE_CONNECTED` as an HRESULT: the client came between create and connect.
+    const PIPE_CONNECTED: u32 = 0x8007_0217;
+
+    pub fn name() -> String {
+        format!(r"\\.\pipe\dfv-test-{}", std::process::id())
+    }
+
+    pub fn serve(win: Win) {
+        let name: Vec<u16> = name().encode_utf16().chain(Some(0)).collect();
+        // SAFETY: a NUL-terminated name; the default security (the creator and
+        // administrators can write; remote clients are refused).
+        let handle = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(name.as_ptr()),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                1 << 16,
+                1 << 16,
+                0,
+                None,
+            )
+        };
+        if handle.is_invalid() {
+            return;
+        }
+        // The handle lives as long as the process (the thread never returns
+        // while the window is up); std's File gives buffered reads and writes on it.
+        // SAFETY: a pipe handle this thread owns.
+        let file = ManuallyDrop::new(unsafe { File::from_raw_handle(handle.0) });
         loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
+            // SAFETY: our pipe handle, synchronous.
+            if let Err(e) = unsafe { ConnectNamedPipe(handle, None) } {
+                if e.code().0 as u32 != PIPE_CONNECTED {
+                    // E.g. ERROR_NO_DATA: a client came and went before the
+                    // connect. The instance must be disconnected before it can
+                    // listen again, else every later connect fails the same way.
+                    // SAFETY: our pipe handle.
+                    unsafe {
+                        let _ = DisconnectNamedPipe(handle);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    continue;
+                }
             }
-            if line.trim().is_empty() {
-                continue;
-            }
-            let reply = answer(win, line.trim());
-            let mut out = &*file;
-            if out.write_all(reply.as_bytes()).and_then(|_| out.write_all(b"\n")).and_then(|_| out.flush()).is_err() {
-                break;
+            talk(win, &*file);
+            // SAFETY: our pipe handle.
+            unsafe {
+                let _ = DisconnectNamedPipe(HANDLE(file.as_raw_handle()));
             }
         }
-        // SAFETY: our pipe handle.
-        unsafe {
-            let _ = DisconnectNamedPipe(HANDLE(file.as_raw_handle()));
+    }
+}
+
+#[cfg(unix)]
+mod sys {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+
+    use super::{talk, Win};
+
+    pub fn me() -> libc::uid_t {
+        // SAFETY: no arguments, and it can't fail.
+        unsafe { libc::geteuid() }
+    }
+
+    /// Whether `dir` is a folder (no link to one) of this user's that no
+    /// other gets into.
+    pub fn ours(dir: &Path) -> bool {
+        std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == me() && m.mode() & 0o077 == 0)
+    }
+
+    /// The folder for the socket; None: there is none that is safe.
+    fn folder() -> Option<PathBuf> {
+        let session = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        session.filter(|d| d.is_absolute() && ours(d)).or_else(|| {
+            let own = std::env::temp_dir().join(format!("dfv-test-{}", me()));
+            // (There already, somebody else's perhaps: that is looked at.)
+            let _ = std::fs::DirBuilder::new().mode(0o700).create(&own);
+            ours(&own).then_some(own)
+        })
+    }
+
+    pub fn name() -> Option<PathBuf> {
+        Some(folder()?.join(format!("dfv-test-{}.sock", std::process::id())))
+    }
+
+    /// Whether `user` is at the other end.
+    fn from(stream: &UnixStream, user: libc::uid_t) -> bool {
+        use std::os::fd::AsRawFd;
+        #[cfg(target_os = "linux")]
+        // SAFETY: numbers only; one ucred to write, its size given.
+        let uid = unsafe {
+            let mut who = libc::ucred { pid: 0, uid: libc::uid_t::MAX, gid: 0 };
+            let mut n = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+            let to = (&mut who as *mut libc::ucred).cast();
+            let ok = libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, to, &mut n) == 0;
+            ok.then_some(who.uid)
+        };
+        #[cfg(target_os = "macos")]
+        // SAFETY: two numbers to write.
+        let uid = unsafe {
+            let (mut uid, mut gid) = (libc::uid_t::MAX, 0);
+            (libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) == 0).then_some(uid)
+        };
+        uid == Some(user)
+    }
+
+    /// The socket's name, for `gone`.
+    static AT: OnceLock<CString> = OnceLock::new();
+
+    /// The process ends: a socket's file stays otherwise.
+    extern "C" fn gone() {
+        if let Some(at) = AT.get() {
+            // SAFETY: a name that ends in a zero.
+            unsafe {
+                libc::unlink(at.as_ptr());
+            }
+        }
+    }
+
+    pub fn serve(win: Win) {
+        let Some(at) = name() else { return };
+        // (Left by one that was stopped and had this number.)
+        let _ = std::fs::remove_file(&at);
+        let Ok(socket) = UnixListener::bind(&at) else { return };
+        if let Ok(name) = CString::new(at.as_os_str().as_bytes()) {
+            if AT.set(name).is_ok() {
+                // SAFETY: `gone` does only what it may then.
+                unsafe {
+                    libc::atexit(gone);
+                }
+            }
+        }
+        if std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o600)).is_err() {
+            return;
+        }
+        answer_only(win, &socket, me());
+    }
+
+    /// Answer `user`, one client after the other, and hang up on anybody else.
+    pub fn answer_only(win: Win, socket: &UnixListener, user: libc::uid_t) {
+        for client in socket.incoming() {
+            match client {
+                Ok(client) if from(&client, user) => talk(win, &client),
+                Ok(_) => {}
+                // (No room for another, say: it is tried again.)
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
         }
     }
 }
@@ -599,6 +721,190 @@ mod tests {
         }
         win.gone();
         pipe.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    fn connect() -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new().read(true).write(true).open(sys::name())
+    }
+
+    #[cfg(unix)]
+    fn connect() -> std::io::Result<std::os::unix::net::UnixStream> {
+        std::os::unix::net::UnixStream::connect(sys::name().ok_or(std::io::ErrorKind::NotFound)?)
+    }
+
+    /// (Another test's socket, whose viewer has gone, stays until the process ends.)
+    #[cfg(unix)]
+    fn none_yet() {
+        let _ = std::fs::remove_file(sys::name().unwrap());
+    }
+
+    /// What `lines` are answered, by one client after the other as they are given.
+    fn asked<const N: usize>(clients: [Vec<String>; N]) -> Vec<String> {
+        let mut out = Vec::new();
+        for lines in clients {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            // (It is there a moment after the thread; Windows' takes the next
+            // client a moment after the last has gone.)
+            let pipe = loop {
+                match connect() {
+                    Ok(pipe) => break pipe,
+                    Err(e) => assert!(std::time::Instant::now() < end, "{e}"),
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            let mut replies = BufReader::new(&pipe);
+            for line in lines {
+                (&pipe).write_all((line + "\n").as_bytes()).unwrap();
+                let mut reply = String::new();
+                replies.read_line(&mut reply).unwrap();
+                out.push(reply.trim_end().to_string());
+            }
+        }
+        out
+    }
+
+    /// The names in an object, not those in what it holds.
+    fn names(json: &str) -> Vec<String> {
+        let (mut out, mut depth, mut text, mut last) = (Vec::new(), 0, None::<String>, String::new());
+        let mut chars = json.chars();
+        while let Some(c) = chars.next() {
+            match (&mut text, c) {
+                (Some(t), '\\') => t.extend(chars.next()),
+                (Some(_), '"') => last = text.take().unwrap(),
+                (Some(t), c) => t.push(c),
+                (None, '"') => text = Some(String::new()),
+                (None, '{' | '[') => depth += 1,
+                (None, '}' | ']') => depth -= 1,
+                (None, ':') if depth == 1 => out.push(std::mem::take(&mut last)),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Every command through the pipe itself (Linux, macOS: the socket), by two
+    /// clients: the replies are the same objects on every system.
+    #[test]
+    fn every_command_through_the_pipe() {
+        let dir = super::super::app_start::pictures("pipe", &[("1.tif", 90, 60, [200, 0, 0]), ("2.tif", 90, 60, [0, 200, 0])]);
+        let file = |n: &str| crate::json::str(&dir.join(n).to_string_lossy());
+        let v = Viewer::open(Some(dir.join("1.tif")), (300, 241));
+        v.until_shown("1.tif");
+        #[cfg(unix)]
+        none_yet();
+        assert!(start(v.win));
+        // (What it holds, and a name that must be there.)
+        let first: Vec<(String, &str)> = [
+            (r#""op":"state""#.to_string(), "dpi"),
+            (r#""op":"dump","overlay":true"#.into(), "path"),
+            (r#""op":"read_exts""#.into(), "exts"),
+            (format!(r#""op":"neighbour","step":1,"path":{}"#, file("1.tif")), "path"),
+            (format!(r#""op":"open","path":{}"#, file("2.tif")), "ok"),
+            (r#""op":"sync""#.into(), "ok"),
+            (r#""op":"hold_open","on":false"#.into(), "ok"),
+            (r#""op":"hold_raw","on":false"#.into(), "ok"),
+            (r#""op":"linger","ms":0"#.into(), "ok"),
+            (r#""op":"pointer","x":3,"y":4"#.into(), "ok"),
+            (r#""op":"boxes""#.into(), "boxes"),
+            (r#""op":"clear_pan_log""#.into(), "ok"),
+            (r#""op":"words""#.into(), ""),
+            (format!(r#""op":"preview_name","path":{}"#, file("1.tif")), "path"),
+            (r#""op":"colour","mode":"identity""#.into(), "ok"),
+            (r#""op":"view","fit":true"#.into(), ""),
+            (r#""op":"colour_time","w":64,"h":64,"reps":1"#.into(), ""),
+        ]
+        .into();
+        let second: Vec<(String, &str)> = [
+            (r#""op":"cpu""#.to_string(), "groups"),
+            (r#""op":"memory""#.into(), "private"),
+            (r#""op":"foreground","on":true"#.into(), "ok"),
+            (r#""op":"cache""#.into(), "entries"),
+            (r#""op":"modifiers","ctrl":false"#.into(), "ok"),
+            (r#""op":"prefetch","delay_ms":0,"reset":true"#.into(), "ok"),
+            (r#""op":"to_widget","x":1,"y":1"#.into(), "x"),
+            (r#""op":"dpi_changed","dpi":192"#.into(), "ok"),
+            (r#""op":"nonsense""#.into(), "error"),
+            (r#""op""#.into(), "error"),
+            (r#""op":"close""#.into(), "ok"),
+        ]
+        .into();
+        let lines = |of: &[(String, &str)]| of.iter().map(|(l, _)| format!("{{{l}}}")).collect::<Vec<_>>();
+        let clients = [lines(&first), lines(&second)];
+        let client = std::thread::spawn(move || asked(clients));
+        v.win.run(std::time::Duration::from_secs(60), || client.is_finished());
+        let replies = client.join().unwrap();
+        for ((line, name), reply) in first.iter().chain(&second).zip(&replies) {
+            let names = names(reply);
+            println!("{}: {}", line.split(',').next().unwrap(), names.join(" "));
+            assert!(!reply.is_empty() && (name.is_empty() || names.iter().any(|n| n == name)), "{line}: {reply}");
+            assert_eq!(names.iter().any(|n| n == "error"), *name == "error", "{line}: {reply}");
+        }
+        assert!(v.win.seen(|s| s.closed));
+        if let Some(Value::Str(dump)) = parse(&replies[1]).ok().and_then(|f| f.into_iter().find(|(n, _)| n == "path")).map(|f| f.1) {
+            std::fs::remove_file(dump).unwrap();
+        }
+        v.end(dir);
+    }
+
+    /// The socket is in a folder that only this user gets into, and no other
+    /// could open it if it were not.
+    #[cfg(unix)]
+    #[test]
+    fn nobody_else_gets_at_the_socket() {
+        use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("dfv-ours-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        assert!(sys::ours(&dir));
+        for mode in [0o755, 0o750, 0o707, 0o701, 0o710] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(!sys::ours(&dir), "{mode:o}");
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // A link (whose target another user could change), a file, another user's.
+        symlink(&dir, dir.join("link")).unwrap();
+        std::fs::write(dir.join("file"), "").unwrap();
+        for not in [dir.join("link"), dir.join("file"), dir.join("none"), "/".into(), "/tmp".into()] {
+            assert!(!sys::ours(&not), "{}", not.display());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        // The one of this process, made by `serve`: its folder and its mode.
+        let v = Viewer::open(None, (300, 241));
+        none_yet();
+        assert!(start(v.win));
+        let at = sys::name().unwrap();
+        assert!(sys::ours(at.parent().unwrap()));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !std::fs::metadata(&at).is_ok_and(|m| m.permissions().mode() & 0o777 == 0o600) {
+            assert!(std::time::Instant::now() < end, "no socket of mode 600: {}", at.display());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// One who gets at the socket all the same is asked who it is: this user
+    /// has an answer, and where another one's is wanted this one has none.
+    #[cfg(unix)]
+    #[test]
+    fn another_user_is_not_answered() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        let dir = std::env::temp_dir().join(format!("dfv-who-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (user, replies) in [(sys::me(), 1), (sys::me() + 1, 0)] {
+            let at = dir.join(user.to_string());
+            let socket = UnixListener::bind(&at).unwrap();
+            // (What it is asked needs no window.)
+            std::thread::spawn(move || sys::answer_only(Win(0), &socket, user));
+            let client = UnixStream::connect(&at).unwrap();
+            client.set_read_timeout(Some(std::time::Duration::from_secs(20))).unwrap();
+            let _ = (&client).write_all(b"{\"op\":\"nonsense\"}\n");
+            let mut reply = String::new();
+            // (Hung up on: the end, or "connection reset".)
+            let _ = BufReader::new(&client).read_line(&mut reply);
+            assert_eq!(reply.lines().count(), replies, "{user}: {reply}");
+            assert!(replies == 0 || reply.contains("error"), "{reply}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use crate::error::Error;
-use crate::first_look::{open_failed, read_failed, HEAD_BYTES};
+use crate::first_look::{self, open_failed, read_failed, HEAD_BYTES};
 
 /// What a file is, by its contents (formats.sniff's names, plus identify's
 /// `raw?` and `pillow`).
@@ -499,7 +499,7 @@ pub fn identify_head(file: &Path, head: &[u8], size: u64) -> Result<Option<Kind>
 /// however big it is. `file` is the name to open (Header::file); errors are
 /// put in the first look's words.
 pub fn identify(file: &Path) -> Result<Option<Kind>, Error> {
-    let mut fh = File::open(file).map_err(|e| open_failed(&e, file))?;
+    let mut fh = first_look::open(file)?;
     let head = read_up_to(&mut fh, HEAD_BYTES, file)?;
     let size = fh.metadata().map_err(|e| open_failed(&e, file))?.len();
     drop(fh);

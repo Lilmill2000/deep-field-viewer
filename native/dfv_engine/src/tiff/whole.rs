@@ -27,7 +27,7 @@ use std::sync::Mutex;
 use super::ifd::{FileSource, Ifd, Numbers};
 use super::samples::{self, Convert, Dtype, Num};
 use super::jpeg::{self as tiff_jpeg, Colour, Fit};
-use super::{compression_name, contiguous, depth_words, facts, on_threads, sample_step, spec_for, tone, Page, Pieces, Spec};
+use super::{compression_name, contiguous, depth_words, facts, sample_step, spec_for, tone, Page, Pieces, Spec};
 use crate::budget::Budget;
 use crate::error::Error;
 use crate::mapped::Mapped;
@@ -374,28 +374,32 @@ fn decode_all(
     let across = pieces.across as usize;
     let work = Mutex::new(raw.chunks_mut(band).enumerate());
     let failed: Mutex<Option<Refused>> = Mutex::new(None);
-    on_threads(workers.max(1), || {
-        let (mut buf, mut scratch) = (Vec::new(), Vec::new());
-        loop {
-            if failed.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
-                return;
-            }
-            let next = work.lock().unwrap_or_else(|p| p.into_inner()).next();
-            let Some((r, chunk)) = next else { return };
-            for plane in 0..planes {
-                for tx in 0..across {
-                    let j = r * across + tx;
-                    let i = plane * per_plane + j;
-                    match piece_into(pieces, jpeg, i, j, plane, chunk, spp, &mut buf, &mut scratch) {
-                        Ok(true) => short.store(true, std::sync::atomic::Ordering::Relaxed),
-                        Ok(false) => {}
-                        Err(e) => {
-                            *failed.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
-                            return;
+    std::thread::scope(|scope| {
+        for _ in 0..workers.max(1) {
+            scope.spawn(|| {
+                let (mut buf, mut scratch) = (Vec::new(), Vec::new());
+                loop {
+                    if failed.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+                        return;
+                    }
+                    let next = work.lock().unwrap_or_else(|p| p.into_inner()).next();
+                    let Some((r, chunk)) = next else { return };
+                    for plane in 0..planes {
+                        for tx in 0..across {
+                            let j = r * across + tx;
+                            let i = plane * per_plane + j;
+                            match piece_into(pieces, jpeg, i, j, plane, chunk, spp, &mut buf, &mut scratch) {
+                                Ok(true) => short.store(true, std::sync::atomic::Ordering::Relaxed),
+                                Ok(false) => {}
+                                Err(e) => {
+                                    *failed.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                                    return;
+                                }
+                            }
                         }
                     }
                 }
-            }
+            });
         }
     });
     match failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
@@ -481,11 +485,15 @@ fn piece_into(
 fn convert_rows(convert: &Convert, raw: &[u8], out: &mut [u8], w: usize, row_in: usize, workers: usize) {
     let rows = BAND as usize;
     let work = Mutex::new(raw.chunks(rows * row_in).zip(out.chunks_mut(rows * w * 3)));
-    on_threads(workers.max(1), || loop {
-        let next = work.lock().unwrap_or_else(|p| p.into_inner()).next();
-        let Some((src, dst)) = next else { return };
-        for (s, d) in src.chunks_exact(row_in).zip(dst.chunks_exact_mut(w * 3)) {
-            convert.row(s, d, w);
+    std::thread::scope(|scope| {
+        for _ in 0..workers.max(1) {
+            scope.spawn(|| loop {
+                let next = work.lock().unwrap_or_else(|p| p.into_inner()).next();
+                let Some((src, dst)) = next else { return };
+                for (s, d) in src.chunks_exact(row_in).zip(dst.chunks_exact_mut(w * 3)) {
+                    convert.row(s, d, w);
+                }
+            });
         }
     });
 }

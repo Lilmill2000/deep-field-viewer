@@ -22,9 +22,10 @@ still built by build.ps1, which this does not touch.
   -Env        only print the build environment below (as PowerShell and as
               Git Bash lines), so that a direct `cargo` call can set the same
               variables; nothing is built
-  -Check      only look whether the Rust code of the engine, the command line
-              and their tests compiles for Linux and macOS (`cargo check` with DFV_CHECK_ONLY=1: no C library is
-              needed or linked; about 15 seconds each). Needs the targets of
+  -Check      only look whether the engine and the program, with their tests,
+              compile for Linux and macOS (`cargo check` with
+              DFV_CHECK_ONLY=1: no C library is needed or linked; about half a
+              minute each), and say what is left. Needs the targets of
               Rust's GNU toolchain: rustup target add --toolchain
               stable-x86_64-pc-windows-gnu <target>; one that is not there is
               skipped
@@ -129,13 +130,17 @@ try {
     if ($Check) {
         $there = & rustup target list --installed --toolchain $gnu
         $failed = @()
+        $passed = @()
         foreach ($target in 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'x86_64-apple-darwin', 'aarch64-apple-darwin') {
             if ($there -notcontains $target) { Write-Host "${target}: skipped, Rust's part for it is not installed"; continue }
-            & cargo @toolchain check -p dfv_core -p dfv_engine -p dfv_app --tests --release --locked --keep-going --message-format short --target $target
-            if ($LASTEXITCODE -ne 0) { $failed += $target }
+            foreach ($package in 'dfv_engine', 'dfv_app') {
+                & cargo @toolchain check -p $package --all-targets --release --locked --keep-going --message-format short --target $target
+                if ($LASTEXITCODE -eq 0) { $passed += "$package for $target" } else { $failed += "$package for $target" }
+            }
         }
-        if ($failed) { throw "The engine, the command line or their tests do not compile for $($failed -join ', ')" }
-        Write-Host 'The engine, the command line and their tests compile for Linux and macOS'
+        if ($passed) { Write-Host "Compile, program and tests: $($passed -join ', ')" }
+        if ($failed) { throw "Left (see above): $($failed -join ', ')" }
+        if (-not $passed) { throw 'None of the targets is installed: nothing was looked at' }
         return
     }
     if ($Test) {

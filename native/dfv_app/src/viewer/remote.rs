@@ -11,8 +11,9 @@
 //! it uncovered (`Win::scroll`); progressive repaints come at most every
 //! `PRESENT_MS`. Everything else is the local path. Sunshine sessions are
 //! console sessions: local rules.
-
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+//!
+//! On Linux what the session's own variables say (`shown_elsewhere`). macOS
+//! tells nobody that its screen is shared: local rules.
 
 use super::render::Rect;
 
@@ -21,9 +22,36 @@ use super::render::Rect;
 pub const PRESENT_MS: f64 = 33.0;
 
 /// Whether this session is a Remote Desktop one.
+#[cfg(windows)]
 pub fn session_is_remote() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
     // SAFETY: no pointers.
     unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
+}
+
+/// Whether the window is shown over a network.
+#[cfg(unix)]
+pub fn session_is_remote() -> bool {
+    cfg!(target_os = "linux") && shown_elsewhere(|name| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()))
+}
+
+/// Linux: whether what `var` says of the session's variables means that its
+/// windows are shown over a network. X11 is where `DISPLAY` names a host
+/// (`ssh -X`: `localhost:10.0`). A Wayland desktop's is a file of this PC, which
+/// only a program carries further (waypipe, over ssh). A desktop that is served
+/// as a whole says so by a variable of its own.
+#[cfg(any(test, unix))]
+fn shown_elsewhere(var: impl Fn(&str) -> Option<String>) -> bool {
+    let var = |name: &str| var(name).filter(|v| !v.is_empty());
+    if ["XRDP_SESSION", "CHROME_REMOTE_DESKTOP_SESSION", "VNCDESKTOP"].iter().any(|n| var(n).is_some()) {
+        return true;
+    }
+    if var("WAYLAND_DISPLAY").or_else(|| var("WAYLAND_SOCKET")).is_some() {
+        return var("SSH_CONNECTION").is_some();
+    }
+    // (`unix:0` and a path are of this PC, too.)
+    let host = var("DISPLAY").and_then(|d| Some(d.rsplit_once(':')?.0.to_string()));
+    host.is_some_and(|h| !h.is_empty() && !h.starts_with('/') && h.split('/').next() != Some("unix"))
 }
 
 /// The rule in force, and whether it was forced on (`DFV_TEST_REMOTE=1`).
@@ -84,6 +112,26 @@ mod tests {
         assert_eq!(uncovered(a, 0, 4), vec![Rect { x: 0, y: 31, w: 900, h: 4 }]);
         assert_eq!(uncovered(a, 900, 0), vec![a]);
         assert_eq!(uncovered(a, 0, -640), vec![a]);
+    }
+
+    #[test]
+    fn what_is_shown_over_a_network() {
+        let on = |vars: &[(&str, &str)]| shown_elsewhere(|n| vars.iter().find(|v| v.0 == n).map(|v| v.1.to_string()));
+        let ssh = ("SSH_CONNECTION", "192.0.2.7 50022 192.0.2.9 22");
+        for here in [":0", ":0.0", "unix:0", "unix/pc:0", "/private/tmp/launch/org.xquartz:0", "", "nonsense"] {
+            assert!(!on(&[("DISPLAY", here)]), "{here}");
+            // (Started from a shell over ssh, to be seen on this PC's screen.)
+            assert!(!on(&[("DISPLAY", here), ssh]), "{here}");
+        }
+        for there in ["localhost:10.0", "192.0.2.7:0", "pc.example:0.0", "[::1]:11.0", "tcp/localhost:10"] {
+            assert!(on(&[("DISPLAY", there)]), "{there}");
+        }
+        assert!(!on(&[]) && !on(&[("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")]));
+        // (The window goes to Wayland where both are there.)
+        assert!(!on(&[("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", "localhost:10.0")]));
+        assert!(on(&[("WAYLAND_DISPLAY", "wayland-1"), ssh]) && on(&[("WAYLAND_SOCKET", "5"), ssh]));
+        assert!(on(&[("WAYLAND_DISPLAY", ""), ("DISPLAY", "localhost:10.0")]));
+        assert!(on(&[("XRDP_SESSION", "1"), ("DISPLAY", ":10.0")]));
     }
 
     #[test]
