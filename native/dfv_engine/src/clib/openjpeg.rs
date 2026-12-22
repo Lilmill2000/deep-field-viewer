@@ -1,5 +1,6 @@
 //! OpenJPEG 2.5.4 (JPEG 2000, PHASE5_DESIGN 4.9). Declarations from
-//! `openjpeg.h`; BSD-2-Clause. Its SIMD is chosen when it is compiled (SSE2
+//! `openjpeg.h`, and from `third_party/shim/opj_shim.c`, through which it
+//! hands over the code blocks undecoded; BSD-2-Clause. Its SIMD is chosen when it is compiled (SSE2
 //! here), so it has nothing to hold back on a small PC.
 
 use std::ffi::{c_char, c_int, c_uint, c_void};
@@ -92,4 +93,128 @@ extern "C" {
     pub fn opj_decode(codec: *mut c_void, stream: *mut c_void, image: *mut Image) -> c_int;
     pub fn opj_end_decompress(codec: *mut c_void, stream: *mut c_void) -> c_int;
     pub fn opj_image_destroy(image: *mut Image);
+    pub fn opj_stream_create(buffer: usize, is_input: c_int) -> *mut c_void;
+    /// 0: what a cut or damaged file still holds is decoded.
+    pub fn opj_decoder_set_strict_mode(codec: *mut c_void, strict: c_int) -> c_int;
+    pub fn opj_set_error_handler(codec: *mut c_void, f: Option<SayFn>, user: *mut c_void) -> c_int;
+    pub fn opj_set_warning_handler(codec: *mut c_void, f: Option<SayFn>, user: *mut c_void) -> c_int;
+    pub fn opj_set_info_handler(codec: *mut c_void, f: Option<SayFn>, user: *mut c_void) -> c_int;
+    pub fn opj_set_decode_area(codec: *mut c_void, image: *mut Image, x0: i32, y0: i32, x1: i32, y1: i32) -> c_int;
+
+    pub fn dfv_opj_layout(out: *mut usize) -> usize;
+    /// Reads no more packets once `*stop` isn't 0.
+    pub fn dfv_opj_next_tile(codec: *mut c_void, stream: *mut c_void, stop: *const i32, out: *mut TileCounts) -> c_int;
+    pub fn dfv_opj_take_tile(
+        codec: *mut c_void,
+        stream: *mut c_void,
+        tile: *const TileCounts,
+        comps: *mut TileComponent,
+        bands: *mut Band,
+        blocks: *mut CodeBlock,
+        segments: *mut Segment,
+        chunks: *mut Chunk,
+        data: *mut *mut u8,
+        size: *mut usize,
+    ) -> c_int;
+    pub fn dfv_opj_free(p: *mut c_void);
+    pub fn dfv_opj_ht_create() -> *mut c_void;
+    pub fn dfv_opj_ht_destroy(handle: *mut c_void);
+    pub fn dfv_opj_ht_decode(
+        handle: *mut c_void,
+        data: *mut u8,
+        len: u32,
+        segments: *const Segment,
+        count: u32,
+        w: u32,
+        h: u32,
+        bitplanes: u32,
+        most: u32,
+        style: u32,
+    ) -> *const i32;
+}
+
+/// Told of an error or a warning, a line of text.
+pub type SayFn = unsafe extern "C" fn(text: *const c_char, user: *mut c_void);
+
+/// `dfv_opj_tile`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TileCounts {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+    pub index: u32,
+    /// 0 none, 1 the usual colour transform, 2 one of the file's own.
+    pub mct: u32,
+    pub comps: u32,
+    pub bands: u32,
+    pub blocks: u32,
+    pub segments: u32,
+    pub chunks: u32,
+}
+
+/// `dfv_opj_comp`: a component of a tile, on its own grid.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TileComponent {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+    pub resolutions: u32,
+    pub reversible: u32,
+    pub block_style: u32,
+    pub block_w: u32,
+    pub block_h: u32,
+    pub roi_shift: i32,
+    pub level_shift: i32,
+    pub bands: u32,
+}
+
+/// `dfv_opj_band`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Band {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+    /// 0 LL, 1 HL, 2 LH, 3 HH.
+    pub orient: u32,
+    /// Exponents of the grid its code blocks lie on.
+    pub block_w: u32,
+    pub block_h: u32,
+    pub bitplanes: i32,
+    pub step: f32,
+    pub blocks: u32,
+}
+
+/// `dfv_opj_block`: a code block that has data.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CodeBlock {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+    pub bitplanes: u32,
+    pub segments: u32,
+    pub chunks: u32,
+}
+
+/// `dfv_opj_segment`: consecutive passes that share one run of bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Segment {
+    pub len: u32,
+    pub passes: u32,
+}
+
+/// `dfv_opj_chunk`: bytes of the tile's data.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Chunk {
+    pub at: u32,
+    pub len: u32,
 }

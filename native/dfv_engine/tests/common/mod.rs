@@ -318,6 +318,15 @@ pub mod fixture {
         out
     }
 
+    /// A TIFF of make.py's with ZSTD inside, as one with WebP: tag 259 says 50001.
+    pub fn said_to_be_webp(zstd: &[u8]) -> Vec<u8> {
+        let mut data = zstd.to_vec();
+        let entry = |value: u16| [&[3, 1, 3, 0, 1, 0, 0, 0][..], &value.to_le_bytes()].concat();
+        let at = data.windows(10).position(|w| w == entry(50000)).expect("ZSTD inside");
+        data[at..at + 10].copy_from_slice(&entry(50001));
+        data
+    }
+
     pub fn load(path: &Path, budget: Budget) -> Result<(Store, Vec<u8>, Outcome), Error> {
         let store = Store::open(path, budget)?;
         let (mut frame, outcome) = store.load_frame()?;

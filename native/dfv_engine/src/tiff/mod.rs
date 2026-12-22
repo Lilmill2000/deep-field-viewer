@@ -7,8 +7,8 @@
 //! (`tone.rs`).
 //!
 //! - Grey or RGB in strips or tiles, samples of any type tifffile reads
-//!   (1 to 64 bits, signed, floats), uncompressed, LZW, deflate, PackBits or
-//!   ZSTD, predictor 1, 2 or 3: the band-by-band plan, as `_tiff_plan`.
+//!   (1 to 64 bits, signed, floats), uncompressed, LZW, deflate, PackBits,
+//!   ZSTD or LZMA, predictor 1, 2 or 3: the band-by-band plan, as `_tiff_plan`.
 //! - JPEG pieces (compression 7, and 6) on 8-bit grey or RGB pages, as
 //!   `_tiff_plan` decodes them (`jpeg.rs`).
 //! - What `_tiff_plan` leaves (palette, CMYK, YCbCr, MinIsWhite, planes
@@ -16,7 +16,7 @@
 //!   (`whole.rs`) when libvips can't take it (`_vips_ok` false), as Python's
 //!   planner order has it (`_plan_vips` comes first).
 //!
-//! Anything else (what libvips reads in Python, LZMA inside, ...)
+//! Anything else (what libvips reads in Python, ...)
 //! gives an error with `needs_fallback`, after the facts and the incomplete
 //! check have been read as Python reads them (design §5.3, "Order matters").
 
@@ -25,6 +25,7 @@ pub mod jpeg;
 pub mod lzw;
 pub mod samples;
 pub mod strips;
+mod tall;
 pub mod tone;
 pub(crate) mod view;
 pub(crate) mod libtiff;
@@ -512,6 +513,10 @@ pub(crate) fn plan_tiff(path: &Path, kind: Kind, budget: Budget) -> Result<Optio
     if header.width as u64 != p.width || header.height as u64 != p.height {
         return Err(later(kind, "it is wider or taller than 4,294,967,295 pixels"));
     }
+    // (Rows as they are may lie past what a strip is said to have.)
+    if p.compression != 1 && cannot_hold(&p) {
+        return Err(Error::damaged(messages::INCOMPLETE));
+    }
     let whole_header = header.clone();
     match tiff_plan(&src, &p, &f, &mut header, budget, Roads::default()) {
         Ok(plan) => Ok(Some((header, plan))),
@@ -539,6 +544,55 @@ pub(crate) fn plan_tiff(path: &Path, kind: Kind, budget: Budget) -> Result<Optio
             }
         }
     }
+}
+
+/// What a strip or a tile unpacks to, in bytes: as the file has it, and its
+/// samples (of less than 8 bits one a byte).
+fn piece_bytes(p: &Page) -> (u128, u128) {
+    let (rows, cols) = if p.tiled() { (p.tilelength, p.tilewidth) } else { (p.rowsperstrip.min(p.height), p.width) };
+    let row = (cols as u128).saturating_mul(if p.planar == 2 { 1 } else { p.spp } as u128);
+    let bits = p.bits.unwrap_or(0) as u128;
+    let of = |row: u128| row.saturating_mul(rows as u128);
+    (of(row.saturating_mul(bits).div_ceil(8)), of(row.saturating_mul(bits.div_ceil(8))))
+}
+
+/// Whether a strip or tile is said to be larger than any of the file's can
+/// unpack to: a changed byte in a header can ask for more memory than there
+/// is. Small ones are read, for what they hold.
+fn cannot_hold(p: &Page) -> bool {
+    const SMALL: u128 = 256 << 20;
+    // Of a byte at most, by compression.
+    let most = match p.compression {
+        1 => 1,
+        // 128 bytes in two.
+        32773 => 64,
+        // The longest string of 4,096 codes, in 12 bits.
+        5 => 4096,
+        // 258 bytes in two bits.
+        8 | 32946 => 1032,
+        // A block of 128 KB in four bytes.
+        50000 => 1 << 15,
+        // 273 bytes in 14 decisions, each of a 45th of a bit at least: 7,090.
+        34925 => 8192,
+        _ => return false,
+    };
+    let (piece, longest) = (piece_bytes(p).0, p.counts.iter().copied().max().unwrap_or(0));
+    longest > 0 && piece > SMALL && piece > longest as u128 * most
+}
+
+/// The refusal of a page of which not even one piece can be had: the file
+/// hasn't got it, or it doesn't fit into the memory, unpacked, and once more
+/// where its samples are made of what that gives.
+fn piece_fits(p: &Page, spec: &Spec, budget: Budget) -> Result<(), Error> {
+    if cannot_hold(p) {
+        return Err(Error::damaged(messages::INCOMPLETE));
+    }
+    let (stored, samples) = piece_bytes(p);
+    let need = samples.saturating_add(if spec.in_two_steps() { stored } else { 0 });
+    if need > budget.ram as u128 {
+        return Err(Error::too_big(messages::check_need("TIFF", p.width, p.height, need as f64, budget.ram as f64)));
+    }
+    Ok(())
 }
 
 /// Whether the first listed piece starts `FF D8` (tifffile reads a page's
@@ -748,6 +802,7 @@ fn tiff_plan(src: &FileSource, p: &Page, f: &Facts, header: &mut Header, budget:
         Some(spec) => spec,
         None => jpeg_spec_for(p, f, dt, bits, data.jfif(&p.offsets, &p.counts)).map_err(NoPlan::Later)?,
     };
+    piece_fits(p, &spec, budget).map_err(NoPlan::Error)?;
     let reads = matches!(data, PieceData::Reads(_));
     let pieces = Pieces {
         data,
@@ -761,9 +816,25 @@ fn tiff_plan(src: &FileSource, p: &Page, f: &Facts, header: &mut Header, budget:
         tiled: p.tiled(),
         spec,
     };
+    let premultiplied = f.premultiplied;
+    let by = move |stretch| Convert::new(dt, bits, spp, colours, alpha, premultiplied, stretch);
+    let colour = if wide { tall::Colour::Stretched(colours, Box::new(move |s| by(Some(s)))) } else { tall::Colour::Known(by(None)) };
+    header.band_h = band_h as u32;
+    header.how = format!("{depth}{} TIFF", compression_name(p.compression));
+    let pieces = match tall::Tall::new(pieces, colour, header, budget) {
+        Err(pieces) => pieces,
+        Ok((tall, scratch)) => {
+            tall.try_first().map_err(|words| match &words[..] {
+                jpeg::NO_ROOM => NoPlan::Error(Error::memory(messages::NO_MEMORY_TO_READ)),
+                _ => NoPlan::Python(format!("its first piece can't be decoded ({words})")),
+            })?;
+            return Ok(Plan::Whole { decode: Box::new(tall), scratch });
+        }
+    };
     let stretch = if wide {
         let sample = pieces.sample(colours).map_err(|e| match e {
             // `sample()` raises in `_tiff_plan`: the next reader is asked.
+            Sampled::Memory => NoPlan::Error(Error::memory(messages::NO_MEMORY_TO_READ)),
             Sampled::Failed(e) => NoPlan::Python(format!("its pixels can't be sampled ({e})")),
             Sampled::Short(e) => NoPlan::Later(format!("its pixels can't be sampled ({e})")),
         })?;
@@ -771,8 +842,7 @@ fn tiff_plan(src: &FileSource, p: &Page, f: &Facts, header: &mut Header, budget:
     } else {
         None
     };
-    let convert = Convert::new(dt, bits, spp, colours, alpha, f.premultiplied, stretch);
-    let fill = Strips { pieces, convert };
+    let fill = Strips { pieces, convert: by(stretch) };
     // Make sure the first listed piece decodes before committing to the plan.
     let listed = fill.pieces.offsets.len().min(fill.pieces.counts.len());
     if let (false, Some(first)) = (wide, fill.pieces.counts[..listed].iter().position(|&n| n != 0)) {
@@ -787,14 +857,13 @@ fn tiff_plan(src: &FileSource, p: &Page, f: &Facts, header: &mut Header, budget:
         buf.resize(n, 0);
         if let Err(e) = fill.piece(first, piece, &mut Vec::new(), &mut buf) {
             let words = match e {
+                PieceError::Memory => return Err(NoPlan::Error(Error::memory(messages::NO_MEMORY_TO_READ))),
                 PieceError::Decode(words) | PieceError::Shape(words) | PieceError::Unsure(words) => words,
             };
             // `_tiff_plan` raises: `_plan_tiff` gives None and the next reader is asked.
             return Err(NoPlan::Python(format!("its first piece can't be decoded ({words})")));
         }
     }
-    header.band_h = band_h as u32;
-    header.how = format!("{depth}{} TIFF", compression_name(p.compression));
     let piece = seg_h as u128 * piece_w as u128 * spp as u128 * dt.size as u128;
     let mut scratch = piece * if fill.convert.plain() { 1 } else if wide { 4 } else { 2 };
     if let (Some(page), Some(first)) = (spec.jpeg, fill.pieces.counts[..listed].iter().position(|&n| n != 0)) {
@@ -810,6 +879,10 @@ fn tiff_plan(src: &FileSource, p: &Page, f: &Facts, header: &mut Header, budget:
         let direct = !p.tiled() && fill.convert.plain() && band_h % seg_h == 0;
         let own = if direct { 0 } else { scratch };
         scratch = scratch.max(own + extra);
+    }
+    if let (Codec::Lzma, Some(first)) = (spec.codec, fill.pieces.counts[..listed].iter().position(|&n| n != 0)) {
+        // Each task's decoder, with the dictionary the pieces ask for.
+        scratch += strips::lzma_memory(fill.pieces.bytes(first, &mut Vec::new()).map_err(NoPlan::Error)?) as u128;
     }
     if reads {
         // Each task's buffer for the piece's bytes, as large as the largest.
@@ -1026,16 +1099,10 @@ impl Spec {
         let expected = self.coded_len(rows, cols);
         let total = self.samples_len(rows, cols);
         let out = &mut out[..total];
-        let size = self.dtype.size;
         if !self.in_two_steps() {
             let n = self.codec_decode(data, out, warn)?;
             out[n..].fill(0);
-            if !self.little {
-                samples::swap(out, size);
-            }
-            if self.predictor == 2 {
-                samples::unpredict(out, rows, cols, self.spp, size);
-            }
+            self.finish(n, rows, cols, &mut [], out);
             return Ok((n, expected));
         }
         // tifffile hands the codec room for the samples (out=size*itemsize).
@@ -1048,6 +1115,25 @@ impl Spec {
         let room = &mut scratch[..total];
         let n = self.codec_decode(data, room, warn)?;
         room[n..].fill(0);
+        self.finish(n, rows, cols, room, out);
+        Ok((n, expected))
+    }
+
+    /// Makes samples of the `n` bytes the codec gave for `rows` rows, zeros
+    /// behind them: they lie in `room` (`samples_len` bytes) when there are
+    /// two steps, else in `out`.
+    fn finish(&self, n: usize, rows: usize, cols: usize, room: &mut [u8], out: &mut [u8]) {
+        let (expected, total, size) = (self.coded_len(rows, cols), self.samples_len(rows, cols), self.dtype.size);
+        if !self.in_two_steps() {
+            if !self.little {
+                samples::swap(out, size);
+            }
+            if self.predictor == 2 {
+                samples::unpredict(out, rows, cols, self.spp, size);
+            }
+            return;
+        }
+        let room = &mut room[..total];
         if self.float24() {
             // tifffile hands float24_decode what the codec gave.
             let values = samples::float24_decode(&room[..n], self.little, out);
@@ -1061,7 +1147,6 @@ impl Spec {
         } else {
             samples::unpredict_float(room, out, rows, cols, self.spp, size);
         }
-        Ok((n, expected))
     }
 }
 
@@ -1276,6 +1361,36 @@ impl Pieces {
     /// 64 pieces spread evenly over the picture, each piece cut to the
     /// picture and stepped through so that about 2,000,000 values come back.
     fn sample(&self, colours: usize) -> Result<Vec<f64>, Sampled> {
+        let few = self.few();
+        let mut out = Vec::new();
+        let (mut scratch, mut buf, mut read) = (Vec::new(), Vec::new(), Vec::new());
+        for &i in &few {
+            let (_, _, rows, cols) = self.shape(i);
+            buf.clear();
+            tall::grow(&mut buf, self.spec.samples_len(rows, cols)).map_err(|_| Sampled::Memory)?;
+            let data = self.bytes(i, &mut read).map_err(|e| Sampled::Failed(e.reason))?;
+            let failed = |words: String| if words == jpeg::NO_ROOM { Sampled::Memory } else { Sampled::Failed(words) };
+            let (got, want) = self.spec.decode(data, rows, cols, &mut scratch, &mut buf).map_err(failed)?;
+            if got < want {
+                return Err(Sampled::Short(format!("piece {i} decodes to {got} of its {want} bytes")));
+            }
+            self.pick(i, few.len(), colours, &buf, &mut out);
+        }
+        Ok(out)
+    }
+
+    /// What is said when piece `i` can't be decoded.
+    fn failed(&self, i: usize, why: PieceError) -> Error {
+        let row = (i / self.across as usize) as u64 * self.seg_h as u64;
+        match why {
+            PieceError::Decode(_) | PieceError::Unsure(_) => Error::damaged(messages::tiff_piece_damaged(row, self.seg_h.into(), self.height.into())),
+            PieceError::Shape(words) => Error::value(words),
+            PieceError::Memory => Error::memory(messages::NO_MEMORY_TO_READ),
+        }
+    }
+
+    /// The pieces that are sampled.
+    fn few(&self) -> std::collections::BTreeSet<usize> {
         let n = self.offsets.len().min(self.counts.len());
         let listed: Vec<usize> = (0..n).filter(|&i| self.counts[i] != 0).collect();
         let mut few = std::collections::BTreeSet::new();
@@ -1285,35 +1400,30 @@ impl Pieces {
                 few.insert(listed[at]);
             }
         }
+        few
+    }
+
+    /// The values taken from piece `i`, one of `few`, decoded to `buf`.
+    fn pick(&self, i: usize, few: usize, colours: usize, buf: &[u8], out: &mut Vec<f64>) {
         let (spp, size, dt) = (self.spec.spp, self.spec.dtype.size, self.spec.dtype);
-        let mut out = Vec::new();
-        let (mut scratch, mut buf, mut read) = (Vec::new(), Vec::new(), Vec::new());
-        for &i in &few {
-            let (y, x, rows, cols) = self.shape(i);
-            buf.resize(self.spec.samples_len(rows, cols), 0);
-            let data = self.bytes(i, &mut read).map_err(|e| Sampled::Failed(e.reason))?;
-            let (got, want) = self.spec.decode(data, rows, cols, &mut scratch, &mut buf).map_err(Sampled::Failed)?;
-            if got < want {
-                return Err(Sampled::Short(format!("piece {i} decodes to {got} of its {want} bytes")));
-            }
-            let crow = rows.min(self.height.saturating_sub(y) as usize);
-            let ccol = cols.min(self.width.saturating_sub(x) as usize);
-            let pixels = crow * ccol;
-            let step = (few.len() * pixels * colours / 2_000_000).max(1);
-            for k in (0..pixels).step_by(step) {
-                let (r, c) = (k / ccol.max(1), k % ccol.max(1));
-                let at = (r * cols + c) * spp;
-                for s in 0..colours {
-                    out.push(samples::value(dt, &buf[(at + s) * size..(at + s + 1) * size]));
-                }
+        let (y, x, rows, cols) = self.shape(i);
+        let crow = rows.min(self.height.saturating_sub(y) as usize);
+        let ccol = cols.min(self.width.saturating_sub(x) as usize);
+        let pixels = crow * ccol;
+        let step = (few * pixels * colours / 2_000_000).max(1);
+        for k in (0..pixels).step_by(step) {
+            let (r, c) = (k / ccol.max(1), k % ccol.max(1));
+            let at = (r * cols + c) * spp;
+            for s in 0..colours {
+                out.push(samples::value(dt, &buf[(at + s) * size..(at + s + 1) * size]));
             }
         }
-        Ok(out)
     }
 }
 
 /// Why `Pieces::sample` gave no sample.
 enum Sampled {
+    Memory,
     /// A piece can't be read or decoded: Python's `sample()` raises.
     Failed(String),
     /// A piece decodes short (tifffile pads it): not followed here.
@@ -1391,6 +1501,8 @@ impl Fill for RawRows {
 
 /// Why a piece could not be decoded.
 enum PieceError {
+    /// The codec's own memory isn't there (`jpeg::NO_ROOM`).
+    Memory,
     /// The codec failed: the "part of this TIFF file is damaged" error.
     Decode(String),
     /// A tile that decoded to a size numpy can't put in its shape: Python's
@@ -1416,7 +1528,9 @@ impl Strips {
         let p = &self.pieces;
         let (y, x, rows, cols) = p.shape(i);
         let (n, want) = p.spec.decode(data, rows, cols, scratch, out).map_err(|words| {
-            if words.starts_with(strips::ZSTD_UNSURE) {
+            if words == jpeg::NO_ROOM {
+                PieceError::Memory
+            } else if words.starts_with(strips::ZSTD_UNSURE) {
                 PieceError::Unsure(words)
             } else {
                 PieceError::Decode(words)
@@ -1439,12 +1553,6 @@ impl Strips {
             }
         }
         Ok(())
-    }
-
-    fn damaged(&self, i: usize) -> Error {
-        let p = &self.pieces;
-        let row = (i / p.across as usize) as u64 * p.seg_h as u64;
-        Error::damaged(messages::tiff_piece_damaged(row, p.seg_h.into(), p.height.into()))
     }
 }
 
@@ -1487,8 +1595,7 @@ impl Fill for Strips {
                 p.done(i);
                 match done {
                     Ok(()) => continue,
-                    Err(PieceError::Decode(_) | PieceError::Unsure(_)) => return Err(self.damaged(i)),
-                    Err(PieceError::Shape(words)) => return Err(Error::value(words)),
+                    Err(e) => return Err(p.failed(i, e)),
                 }
             }
             let size = p.spec.samples_len(prow, pcol);
@@ -1502,8 +1609,7 @@ impl Fill for Strips {
             p.done(i);
             match done {
                 Ok(()) => {}
-                Err(PieceError::Decode(_) | PieceError::Unsure(_)) => return Err(self.damaged(i)),
-                Err(PieceError::Shape(words)) => return Err(Error::value(words)),
+                Err(e) => return Err(p.failed(i, e)),
             }
             if bottom <= top || cols == 0 {
                 continue;

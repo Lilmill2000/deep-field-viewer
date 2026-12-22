@@ -62,8 +62,7 @@ pub static KINDS: [KindRow; 40] = [
     row("avif", "AVIF", &[".avif", ".avifs"], "image/avif", 1, avif::READY, &["avif"]),
     row("jpegxl", "JPEG XL", &[".jxl"], "image/jxl", 1, true, &["jxl"]),
     row("heif", "HEIC", &[".heic", ".heif", ".hif", ".heics"], "image/heic", 1, true, &["heic"]),
-    // (F4 turns it on, once Phase 5's reader is in.)
-    row("jpeg2k", "JPEG 2000", &[".jp2", ".j2k", ".j2c", ".jpc", ".jpf", ".jpx", ".jph"], "image/jp2", 1, false, &["jp2"]),
+    row("jpeg2k", "JPEG 2000", &[".jp2", ".j2k", ".j2c", ".jpc", ".jpf", ".jpx", ".jph"], "image/jp2", 1, true, &["jp2"]),
     row("jpegxr", "JPEG XR", &[".jxr", ".wdp", ".hdp"], "image/jxr", 1, jxr::READY, &["jxr"]),
     row(
         "raw",

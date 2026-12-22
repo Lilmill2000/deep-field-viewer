@@ -247,7 +247,9 @@ RECIPES = [
         licences=("LICENSE",),
         own_licence=("src/lib/openjp2/ht_dec.c",),
         holders=("src/lib/openjp2/*.[ch]",),
-        shims=(Shim("dfv_probe_openjp2", "probe_openjp2.c", include=("s/src/lib/openjp2", "b/src/lib/openjp2"),
+        shims=(Shim("dfv_opj_shim", "opj_shim.c", include=("s/src/lib/openjp2", "b/src/lib/openjp2"),
+                    flags=("-std=c11", "-DOPJ_STATIC", "-DMUTEX_win32")),
+               Shim("dfv_probe_openjp2", "probe_openjp2.c", include=("s/src/lib/openjp2", "b/src/lib/openjp2"),
                     flags=("-std=c11", "-DOPJ_STATIC")),),
     ),
     # liblzma's decoders (LZMA in TIFF, 4.8). No threads: a strip is one

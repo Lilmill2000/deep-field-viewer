@@ -19,8 +19,8 @@
 /// Pillow reads (`.icns .sgi .rgb .bw .xbm .xpm .ras .im .msp .dcx .blp
 /// .pcd`). The viewer pages onto, and the open dialog offers, only files it
 /// can show; such a file opened by name gets the dropped-kind message.
-/// JPEG 2000 stays: it waits on download 9.C1.
-pub const READ_EXTS: [&str; 65] = [
+/// `.jph` (High-Throughput JPEG 2000), which Python does not list, is read too (P6-W4).
+pub const READ_EXTS: [&str; 66] = [
     // TIFF_EXTS
     ".tif", ".tiff", ".btf", ".tf8",
     // FITS_EXTS
@@ -30,7 +30,7 @@ pub const READ_EXTS: [&str; 65] = [
     // ARRAY_FIRST = HEIF_EXTS + JXL_EXTS + JP2_EXTS + CODEC_EXTS + PILLOW_EXTS + RAW_EXTS (less the dropped)
     ".avif", ".heic", ".heif",
     ".jxl",
-    ".jp2", ".j2k", ".j2c", ".jpc", ".jpf", ".jpx",
+    ".jp2", ".j2k", ".j2c", ".jpc", ".jpf", ".jpx", ".jph",
     ".jxr", ".wdp", ".hdp", ".qoi", ".bmp", ".dib", ".tga", ".dds", ".exr", ".hdr", ".pcx", ".apng",
     ".psd", ".psb", ".ico", ".cur", ".ppm", ".pgm", ".pbm", ".pnm", ".pfm", ".pam",
     ".dng", ".cr2", ".cr3", ".nef", ".nrw", ".arw", ".srf", ".sr2", ".raf", ".orf", ".rw2", ".pef", ".srw", ".erf",
@@ -231,7 +231,7 @@ mod tests {
         assert!(READ_EXTS.iter().all(|e| e.starts_with('.') && *e == e.to_lowercase()));
         let mut seen = std::collections::HashSet::new();
         assert!(READ_EXTS.iter().chain(&DROPPED_EXTS).all(|e| seen.insert(*e)), "no extension twice");
-        // formats.READ_EXTS has 79: these and the dropped ones
-        assert_eq!(READ_EXTS.len() + DROPPED_EXTS.len(), 79);
+        // formats.READ_EXTS has 79: these but `.jph`, and the dropped ones
+        assert_eq!(READ_EXTS.len() + DROPPED_EXTS.len(), 79 + 1);
     }
 }

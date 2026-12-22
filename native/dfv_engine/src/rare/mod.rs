@@ -14,6 +14,7 @@
 //! | pfm, pam | this viewer's readers (PFM: then Pillow) | `pfm.rs`, `pam.rs` |
 //! | ico, cur | this viewer's icon reader, Pillow, WIC | `icon.rs` |
 //! | pcx | Pillow, then imagecodecs | `pcx.rs` |
+//! | jpeg2k | imagecodecs (OpenJPEG), Pillow | `jp2.rs`: a plan of its own, decoded at load |
 //! | apng | imagecodecs (frame 0), Pillow | the PNG module's decoder (`apng`) |
 //! | the ten old kinds, and new ones | Pillow | `legacy/`, `more.rs`: each once its reader is built |
 //!
@@ -29,6 +30,7 @@
 pub mod dds;
 pub mod exr;
 pub mod icon;
+pub mod jp2;
 pub mod jxr;
 pub mod legacy;
 pub mod more;
@@ -84,6 +86,7 @@ pub fn reads(kind: Kind) -> bool {
         Kind::Dds | Kind::Exr | Kind::Rgbe | Kind::Psd | Kind::Pfm | Kind::Pam | Kind::Ico | Kind::Cur | Kind::Pcx
     ) || (kind == Kind::JpegXr && jxr::READY)
         || (kind == Kind::JpegLs && jls::READY)
+        || kind == Kind::Jpeg2k
         || legacy::ready(kind)
         || more::ready(kind)
 }
@@ -118,6 +121,9 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<(He
         return Ok(None);
     }
     let mut header = Header::new(path, kind);
+    if kind == Kind::Jpeg2k {
+        return jp2::plan(header, budget).map(Some);
+    }
     let file = header.file.clone();
     let name = kind.display_name().unwrap_or("picture");
     // Every reader here reads the file whole: mapped once. A mapping that

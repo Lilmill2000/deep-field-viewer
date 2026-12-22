@@ -656,7 +656,7 @@ mod tests {
         assert_eq!((title.as_str(), folder), ("Open image", &dir));
         let [images, all] = &filters[..] else { panic!("{filters:?}") };
         assert!(images.label.starts_with("Images (*.tif *.tiff *.btf ") && images.label.ends_with(" *.x3f)"), "{images:?}");
-        assert_eq!((images.patterns.len(), READ_EXTS.len()), (65, 65));
+        assert_eq!((images.patterns.len(), READ_EXTS.len()), (66, 66));
         assert_eq!(images.label, format!("Images ({})", images.patterns.join(" ")));
         for dropped in ["*.svg", "*.jls", "*.icns", "*.pcd"] {
             assert!(!images.patterns.iter().any(|e| e == dropped), "{dropped}");

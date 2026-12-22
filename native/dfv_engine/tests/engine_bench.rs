@@ -2,6 +2,8 @@
 //! refusals, on the fixtures of `tests/fixtures/make.py`
 //! (`native/target/fixtures/`; run make.py first).
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -149,9 +151,19 @@ fn no_check_turns_the_damage_check_off() {
     assert_eq!(field(line, "median_check_ms"), "null");
 }
 
+/// A TIFF with WebP inside, which the engine doesn't read yet.
+fn left_for_later(dir: &Path) -> PathBuf {
+    let path = dir.join("tif_webp.tif");
+    fs::write(&path, common::fixture::said_to_be_webp(&fs::read(fixture("tif_zstd_strips.tif")).unwrap())).unwrap();
+    path
+}
+
 #[test]
 fn files_left_for_later_say_so_without_failing() {
-    let out = run(&["--runs", "1", "--warmup", "0"], &[&fixture("tif_lzma_strips.tif"), &fixture("raw_like.nef")]);
+    let dir = std::env::temp_dir().join(format!("dfv-engine-bench-later-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let out = run(&["--runs", "1", "--warmup", "0"], &[&left_for_later(&dir), &fixture("raw_like.nef")]);
+    fs::remove_dir_all(&dir).unwrap();
     let l = lines(&out);
     assert_eq!(l.len(), 2, "{l:?}");
     // (A camera RAW neither flashraw nor Windows' codec reads is refused for
@@ -192,7 +204,7 @@ fn dump_writes_the_frame_and_its_facts() {
     assert_eq!(num(&side, "icc") as usize, icc.len());
 
     // A file left for later: the sidecar says why, and no frame is left behind.
-    run(&["--runs", "1", "--warmup", "0", "--dump", raw.to_str().unwrap()], &[&fixture("tif_lzma_strips.tif")]);
+    run(&["--runs", "1", "--warmup", "0", "--dump", raw.to_str().unwrap()], &[&left_for_later(&dir)]);
     let side = fs::read_to_string(dir.join("out.json")).unwrap();
     assert_eq!(field(&side, "needs_fallback"), "true");
     assert!(!raw.exists() && !dir.join("out.icc").exists());

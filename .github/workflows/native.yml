@@ -86,7 +86,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          time python dfv_engine/tests/fixtures/make.py > "$RUNNER_TEMP/make.txt" || { tail -50 "$RUNNER_TEMP/make.txt"; exit 1; }
+          time python dfv_engine/tests/fixtures/make.py > "$RUNNER_TEMP/make.txt" || { tail -50 "$RUNNER_TEMP/make.txt" | cut -c1-2000; exit 1; }
           time python dfv_engine/tests/fixtures/make_export.py | tail -20
       # When some come out otherwise (another processor): these, for `keep`.
       - name: As recorded

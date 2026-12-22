@@ -151,9 +151,11 @@ def check():
         with tarfile.open(KEPT) as tar:
             tar.extractall(FIXTURES, filter="data")
             print(f"put in place from kept.tar.xz: {len(tar.getnames())}")
-    for name in sorted(set(there()) - set(values)):
-        print(f"  not recorded, removed: {name}")
-        os.remove(path(name))
+    new = sorted(set(there()) - set(values))
+    for name in new:
+        print(f"  not recorded: {name}")
+    if new:
+        print(f"::error::{len(new)} fixtures are not recorded: run `fixture_values.py record` where the others were made")
     missing, other = wrong(values)
     left = [n for n in missing + other if n not in WINDOWS]
     if left:
@@ -161,7 +163,7 @@ def check():
               f"where the others were made; if not, `fixture_values.py keep {' '.join(left)}`")
     elif missing or other:
         print(f"this Windows has other profiles: {', '.join(missing + other)}")
-    return 1 if left else 0
+    return 1 if left or new else 0
 
 
 def send():

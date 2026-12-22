@@ -111,6 +111,7 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
         },
         None => spec_for(p, dt, bits, (spp / planes) as usize).map_err(Refused::Later)?,
     };
+    super::piece_fits(p, &spec, budget)?;
     if ifd.has(42113) {
         return Err(Refused::Later("it names a no-data value (GDAL_NODATA)".into()));
     }

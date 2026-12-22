@@ -29,7 +29,7 @@ const LIBRARIES: &[(&str, &[&str])] = &[
     ),
     ("libwebp", &["dfv_webp", "dfv_sharpyuv"]),
     ("libaom", &["dfv_aom"]),
-    ("openjpeg", &["dfv_openjp2"]),
+    ("openjpeg", &["dfv_opj_shim", "dfv_openjp2"]),
     ("xz", &["dfv_lzma"]),
 ];
 

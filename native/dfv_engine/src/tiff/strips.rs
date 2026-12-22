@@ -1,14 +1,16 @@
 //! Decoding one strip or tile of a TIFF (tifffile's `TiffPage.decode` with
-//! imagecodecs' codecs: design §5.3, and ZSTD from T15), the horizontal
+//! imagecodecs' codecs: design §5.3, ZSTD from T15, LZMA from P6-W4), the horizontal
 //! predictor for bytes, and bringing decoded 8-bit samples to 8-bit RGB
 //! (`_tiff_pixels`, imaging.py:489-517, with `to_rgb8`'s alpha step,
 //! Appendix A.4). Other sample types are in `samples.rs`.
 
 use std::mem::MaybeUninit;
+use std::sync::{Mutex, MutexGuard};
 
 use libz_rs_sys as z;
 
 use super::lzw;
+use crate::clib::lzma as lib;
 
 /// The compressions read here (tifffile's codes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +25,8 @@ pub enum Codec {
     PackBits,
     /// 50000 (T15).
     Zstd,
+    /// 34925: an .xz stream.
+    Lzma,
     /// 7, and old-style 6 holding whole JPEG streams: each piece is decoded
     /// by `tiff::jpeg`, never by [`decode`] (and never named by `from_tiff`,
     /// so the whole-TIFF reader does not take it).
@@ -37,6 +41,7 @@ impl Codec {
             8 | 32946 => Codec::Deflate,
             32773 => Codec::PackBits,
             50000 => Codec::Zstd,
+            34925 => Codec::Lzma,
             _ => return None,
         })
     }
@@ -58,6 +63,7 @@ pub fn decode(codec: Codec, data: &[u8], out: &mut [u8]) -> Result<usize, String
         Codec::Deflate => inflate_zlib_into(data, out),
         Codec::PackBits => packbits(data, out),
         Codec::Zstd => zstd(data, out),
+        Codec::Lzma => lzma(data, out),
         Codec::Jpeg => Err("JPEG pieces are decoded by tiff::jpeg".into()),
     }
 }
@@ -93,6 +99,122 @@ pub fn zstd(data: &[u8], out: &mut [u8]) -> Result<usize, String> {
         }
     }
     Ok(n)
+}
+
+/// A piece's LZMA decoder takes the dictionary that the piece asks for at once,
+/// up to 4 GB; `xz -9` asks for 65 MB. Those over this are decoded one at a time.
+const LZMA_USUAL: u64 = 256 << 20;
+static LZMA_HUGE: Mutex<()> = Mutex::new(());
+/// What the decoders leave free of the memory that the system has: the other
+/// threads' small needs, whose failure ends the program.
+const SPARE: usize = 64 << 20;
+
+/// An .xz stream into `out`, as imagecodecs' `lzma_decode(data, out=n)`:
+/// what the stream holds past `out`, or the data past the stream, is not
+/// looked at.
+pub fn lzma(data: &[u8], out: &mut [u8]) -> Result<usize, String> {
+    let mut stream = LzmaStream::new(data)?;
+    let n = stream.read(out)?;
+    stream.end().map(|()| n)
+}
+
+/// An .xz stream that is decoded a part at a time.
+pub struct LzmaStream<'a> {
+    stream: Box<lib::Stream>,
+    ended: bool,
+    data: std::marker::PhantomData<&'a [u8]>,
+    /// Let go once the memory is (fields are dropped after `drop`).
+    _alone: Option<MutexGuard<'static, ()>>,
+}
+
+impl Drop for LzmaStream<'_> {
+    fn drop(&mut self) {
+        // SAFETY: set up by `new`, or all zero, which it takes too.
+        unsafe { lib::lzma_end(&mut *self.stream) }
+    }
+}
+
+impl<'a> LzmaStream<'a> {
+    pub fn new(data: &'a [u8]) -> Result<LzmaStream<'a>, String> {
+        let takes = lzma_memory(data);
+        let alone = (takes > LZMA_USUAL).then(|| LZMA_HUGE.lock().unwrap_or_else(|p| p.into_inner()));
+        if !crate::sys::room_for(takes as usize, SPARE) {
+            return Err(super::jpeg::NO_ROOM.into());
+        }
+        // SAFETY: all zero is what liblzma wants of a new stream.
+        let stream: Box<lib::Stream> = Box::new(unsafe { std::mem::zeroed() });
+        let mut new = LzmaStream { stream, ended: false, data: std::marker::PhantomData, _alone: alone };
+        (new.stream.next_in, new.stream.avail_in) = (data.as_ptr(), data.len());
+        // SAFETY: as above; it uses malloc, and answers a null with LZMA_MEM_ERROR.
+        match unsafe { lib::lzma_stream_decoder(&mut *new.stream, u64::MAX, 0) } {
+            lib::OK => Ok(new),
+            status => Err(lzma_words(status)),
+        }
+    }
+
+    /// The next bytes, `out` full of them; fewer when the stream ends first.
+    pub fn read(&mut self, out: &mut [u8]) -> Result<usize, String> {
+        (self.stream.next_out, self.stream.avail_out) = (out.as_mut_ptr(), out.len());
+        while self.stream.avail_out > 0 && !self.ended {
+            // SAFETY: the stream is set up, its input lives as long as `self`,
+            // and its output is the rest of `out`.
+            match unsafe { lib::lzma_code(&mut *self.stream, lib::FINISH) } {
+                lib::OK => {}
+                lib::STREAM_END => self.ended = true,
+                status => return Err(lzma_words(status)),
+            }
+        }
+        Ok(out.len() - std::mem::take(&mut self.stream.avail_out))
+    }
+
+    /// After the last `read`: what the stream says of its contents is checked,
+    /// if nothing more is in it.
+    pub fn end(mut self) -> Result<(), String> {
+        while !self.ended {
+            // SAFETY: as in `read`, without room for output.
+            match unsafe { lib::lzma_code(&mut *self.stream, lib::FINISH) } {
+                lib::OK => {}
+                // (More than was asked for: not looked at. When it is the data
+                // that ends, no byte of it is left.)
+                lib::BUF_ERROR if self.stream.avail_in > 0 => break,
+                lib::STREAM_END => self.ended = true,
+                status => return Err(lzma_words(status)),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn lzma_words(status: i32) -> String {
+    match status {
+        lib::MEM_ERROR => super::jpeg::NO_ROOM.into(),
+        status => format!("the LZMA data is damaged or cut short (liblzma: {status})"),
+    }
+}
+
+/// The memory it takes to decode an .xz stream, by its header; 0 when that can't be read.
+pub fn lzma_memory(data: &[u8]) -> u64 {
+    let (mut limit, mut used, mut made) = (1, 0, 0);
+    // SAFETY: the pointers and sizes describe `data`, and no room for output;
+    // without an allocator it uses malloc.
+    let status = unsafe {
+        lib::lzma_stream_buffer_decode(
+            &mut limit,
+            0,
+            std::ptr::null(),
+            data.as_ptr(),
+            &mut used,
+            data.len(),
+            [].as_mut_ptr(),
+            &mut made,
+            0,
+        )
+    };
+    if status == lib::MEMLIMIT_ERROR {
+        limit
+    } else {
+        0
+    }
 }
 
 /// PackBits as libtiff's `PackBitsDecode` decodes a strip for libvips (the
@@ -484,6 +606,49 @@ mod tests {
         assert_eq!(packbits(b"\x01ab\x80", &mut two), Ok(2)); // a no-op after the end is fine
         assert!(packbits(b"\x01ab\x00c", &mut two).is_err()); // more than the piece
         assert!(packbits(b"\xfda", &mut two).is_err());
+    }
+
+    #[test]
+    fn lzma_like_imagecodecs() {
+        // 32 x 20 x 3 bytes (tests/clib/make.py).
+        let xz: &[u8] = include_bytes!("../../tests/clib/small.xz");
+        let mut out = vec![0u8; 5000];
+        assert_eq!(lzma(xz, &mut out), Ok(1920));
+        let whole = out[..1920].to_vec();
+        // Room for less, or data after the stream: fine.
+        let mut less = vec![0u8; 1000];
+        assert_eq!(lzma(xz, &mut less), Ok(1000));
+        assert_eq!(less, whole[..1000]);
+        assert_eq!(lzma(&[xz, b"junk"].concat(), &mut out), Ok(1920));
+        // Cut, changed, or not an .xz stream: not.
+        for bad in [&xz[..xz.len() / 2], &xz[1..], b""] {
+            assert!(lzma(bad, &mut out).is_err());
+        }
+        let mut flipped = xz.to_vec();
+        flipped[xz.len() / 2] ^= 1;
+        assert!(lzma(&flipped, &mut out).is_err());
+        assert!((1 << 20..LZMA_USUAL).contains(&lzma_memory(xz)), "{}", lzma_memory(xz));
+        assert_eq!(lzma_memory(b"junk"), 0);
+        // A dictionary of 4 GB: its size is the byte after the filter's number and length.
+        let mut huge = xz.to_vec();
+        let at = xz.windows(2).position(|w| w == [0x21, 1]).unwrap() + 2;
+        let end = 12 + (xz[12] as usize + 1) * 4 - 4;
+        huge[at] = 40;
+        let sum = crc32(&huge[12..end]);
+        huge[end..end + 4].copy_from_slice(&sum.to_le_bytes());
+        assert!(lzma_memory(&huge) >= 4 << 30, "{}", lzma_memory(&huge));
+        // (Taken, but not written to: this much is there or not.)
+        out.fill(0);
+        match lzma(&huge, &mut out) {
+            Ok(n) => assert_eq!(out[..n], whole),
+            Err(e) => assert_eq!(e, super::super::jpeg::NO_ROOM),
+        }
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        !data.iter().fold(!0u32, |c, &b| {
+            (0..8).fold(c ^ b as u32, |c, _| if c & 1 != 0 { c >> 1 ^ 0xEDB8_8320 } else { c >> 1 })
+        })
     }
 
     #[test]

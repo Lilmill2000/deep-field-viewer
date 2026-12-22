@@ -983,6 +983,7 @@ def make_all(out, np, Image, tifffile, imagecodecs, jpeg_parallel, formats, adob
     make_rare_jpeg_p57(put, np, imagecodecs, exif)
     make_tiff_p57(put, tiff, np, tifffile, imagecodecs)
     make_cmyk_p57(put, tiff, np, imagecodecs, exif, adobe)
+    make_jp2_w4(put, np, Image, imagecodecs, adobe)
     make_tiff_libtiff_codecs_p57(put, np)
     make_jpeg_damage_p57r(put, np, imagecodecs)
     make_tiff_counts_p57r(put, np, Image)
@@ -1125,6 +1126,31 @@ def make_tiff_t15(put, tiff, np, tifffile, imagecodecs):
           extratags=[(274, "H", 1, 6, True)])
         t(f"tif_{codec}_grey16_turn3.tif", lgrey.astype(np.uint16) * 257, f"{codec}, 16-bit grey, Orientation 3",
           compression=codec, extratags=[(274, "H", 1, 3, True)])
+    t("tif_lzma_tiles.tif", lrgb, "lzma, tiles of 48 x 32", compression="lzma", tile=(32, 48))
+    t("tif_lzma_predictor.tif", lrgb, "lzma, 16-row strips, predictor", compression="lzma", rowsperstrip=16, predictor=True)
+    t("tif_lzma_rgb16_tiles.tif", (lrgb.astype(np.uint16) * 257) ^ (lgrey[:, :, None] >> 3), "lzma, 16-bit tiles, predictor",
+      compression="lzma", tile=(64, 64), predictor=True)
+    t("tif_lzma_f32_predictor.tif", (lgrey / 255).astype(np.float32), "lzma, float, predictor 3", compression="lzma",
+      predictor=True)
+    # Strips that no band's rows are a multiple of: decoded once each, a part at a time.
+    more = photo(np, 700, 500, seed=642)
+    deep = (more.astype(np.uint16) * 257) ^ (more[:, :, 1:2] >> 2)
+    tall = dict(compression="lzma", predictor=True)
+    t("tif_lzma_one_strip.tif", more, "lzma, one strip of 700 rows, predictor", rowsperstrip=700, **tall)
+    t("tif_lzma_one_strip16.tif", deep, "lzma, 16 bits, one strip, predictor", rowsperstrip=700, **tall)
+    t("tif_lzma_one_strip_f32.tif", (more[:, :, 0] / 300).astype(np.float32), "lzma, float, one strip, predictor 3", rowsperstrip=700, **tall)
+    t("tif_lzma_one_strip_big.tif", photo(np, 2000, 2600, seed=643), "lzma, one strip, half a second's work", compression="lzma",
+      rowsperstrip=2000)
+    t("tif_lzma_strips300.tif", more, "lzma, strips of 300 rows", compression="lzma", rowsperstrip=300)
+    t("tif_lzma_strips300_grey16_be.tif", deep[:, :, 0], "lzma, big-endian 16-bit grey, strips of 300 rows", compression="lzma",
+      rowsperstrip=300, byteorder=">")
+    t("tif_lzma_strips300_rgba.tif", np.dstack([more, more[::-1, :, 0]]), "lzma, transparency, strips of 300 rows", compression="lzma",
+      rowsperstrip=300, extrasamples=["unassalpha"], photometric="rgb")
+    hole = bytearray(tiff(more, compression="lzma", rowsperstrip=300))
+    with tifffile.TiffFile(io.BytesIO(hole)) as tif:
+        at = tif.pages[0].tags["StripByteCounts"]
+    struct.pack_into("<I", hole, at.valueoffset + 4, 0)
+    put("tif_lzma_strips300_hole.tif", bytes(hole), "lzma, strips of 300 rows, the second one empty")
     for turn in (2, 4, 5, 7, 8):
         t(f"tif_zstd_turn{turn}.tif", lrgb[:50, :70], f"zstd, Orientation {turn}", compression="zstd",
           extratags=[(274, "H", 1, turn, True)])
@@ -1595,16 +1621,16 @@ def usual_warning(im, path, scrub, first):
     keeps one list of errors for the whole process, and its colour conversion on
     the pool now and then empties it, or adds to it, before libjpeg's words are
     taken from it: 1 to 8 opens in a hundred warn in other words (the pixels are
-    always the same). One open would record one of those now and then."""
+    always the same), on a full PC up to 40. One open would record one of those
+    now and then: 15 of them, or as many as it takes until one leads by 5."""
     said = [first]
-    for _ in range(14):
+    while len(said) < 15 or 2 * said.count(max(set(said), key=said.count)) < len(said) + 5:
+        if len(said) == 200:
+            raise SystemExit(f"make.py: {os.path.basename(path)}: no usual warning among {said}")
         store = im.ImageStore.open(path, workers=WORKERS, ram=RAM)
         store.done.wait(LOAD_TIMEOUT)
         said.append(scrub(store.warning) if store.warning else store.warning)
-    usual = max(set(said), key=said.count)
-    if said.count(usual) < 10:
-        raise SystemExit(f"make.py: {os.path.basename(path)}: no usual warning among {said}")
-    return usual
+    return max(set(said), key=said.count)
 
 
 def bmp_by_hand(w, h, bits, rows, palette=None, compression=0, header=40, masks=None, size_image=None,
@@ -2303,6 +2329,181 @@ def make_avif_p53(put, np, Image, imagecodecs, adobe):
     put("avif_1x1.avif", enc(pic[:1, :1], layout="420"), "one pixel, 4:2:0")
     put("avif_1x37.avif", enc(np.ascontiguousarray(pic[40:77, 100:101]), layout="420"), "one pixel wide, 4:2:0")
     put("avif_37x2.avif", enc(np.ascontiguousarray(pic[40:42, 100:137]), layout="420"), "two rows, 4:2:0")
+
+
+def jp2_box(kind, body):
+    return struct.pack(">I4s", len(body) + 8, kind) + body
+
+
+def jp2_file(stream, w, h, comps, bits=8, colr=b"", extra=b""):
+    """A .jp2 by hand around a bare codestream; `colr`: the body of its colour
+    box, None for a file without one."""
+    ihdr = jp2_box(b"ihdr", struct.pack(">IIHBBBB", h, w, comps, bits - 1, 7, 0, 0))
+    said = b"" if colr is None else jp2_box(b"colr", colr or b"\1\0\0" + struct.pack(">I", 16 if comps >= 3 else 17))
+    header = ihdr + said + extra
+    return (jp2_box(b"jP  ", b"\r\n\x87\n") + jp2_box(b"ftyp", b"jp2 \0\0\0\0jp2 ") + jp2_box(b"jp2h", header)
+            + jp2_box(b"jp2c", stream))
+
+
+def j2k_markers(stream):
+    """(marker, start, end) of the main header, and where the first tile part begins."""
+    at, found = 2, []
+    while stream[at:at + 2] != b"\xff\x90":
+        n = struct.unpack_from(">H", stream, at + 2)[0] + 2
+        found.append((stream[at + 1], at, at + n))
+        at += n
+    return found, at
+
+
+def j2k_join(streams, steps):
+    """One codestream of several bare ones of a component each, of one tile
+    and coded alike: component after component (progression CPRL), the first
+    one's grid the picture's, `steps`: (dx, dy) of each."""
+    parts = [j2k_markers(s) for s in streams]
+    (head, _), first = parts[0], streams[0]
+    siz = next(first[a:b] for m, a, b in head if m == 0x51)
+    siz = (siz[:2] + struct.pack(">H", 38 + 3 * len(streams)) + siz[4:38] + struct.pack(">H", len(streams))
+           + b"".join(siz[40:41] + bytes(step) for step in steps))
+    cod = bytearray(next(first[a:b] for m, a, b in head if m == 0x52))
+    cod[5], cod[8] = 4, 0       # CPRL, no colour transform
+    rest = b"".join(first[a:b] for m, a, b in head if m == 0x5C)
+    # (After SOT, 12 bytes, and SOD, 2; the end marker off.)
+    body = b"".join(s[at + 14:-2] for s, (_, at) in zip(streams, parts))
+    sot = b"\xff\x90" + struct.pack(">HHIBB", 10, 0, len(body) + 14, 0, 1)
+    return b"\xff\x4f" + siz + bytes(cod) + rest + sot + b"\xff\x93" + body + b"\xff\xd9"
+
+
+def make_jp2_w4(put, np, Image, imagecodecs, adobe):
+    """JPEG 2000 (PHASE6_DESIGN W4): by imagecodecs (OpenJPEG), Pillow (tiles,
+    layers, progressions) and OpenJPH (high throughput); what none of them
+    writes, boxes and subsampled colours, by hand. `jp2_lossy_` files are
+    within a level or two of Python, all others exact, but for `jp2_icc_`,
+    whose profile Python's decoder applies itself, and `jp2_own_`, where
+    Python has another picture or none, checked against what is written here."""
+    w, h = 211, 157
+    rgb = photo(np, h, w, seed=640)
+    grey = rgb[:, :, 1]
+    rng = np.random.default_rng(641)
+    fade = np.linspace(0, 255, w).astype(np.uint8)[None, :].repeat(h, 0)
+    fade[40:60] = rng.integers(0, 256, (20, w))
+    deep = rgb.astype(np.uint16) * 257
+    deep ^= rng.integers(0, 64, deep.shape, dtype=np.uint16)
+    rgba, la = np.dstack([rgb, fade]), np.dstack([grey, fade])
+
+    def enc(arr, **kw):
+        return bytes(imagecodecs.jpeg2k_encode(arr, **kw))
+
+    def pillow(arr, **kw):
+        out = io.BytesIO()
+        Image.fromarray(arr).save(out, "JPEG2000", **kw)
+        return out.getvalue()
+
+    put("jp2_rgb.jp2", enc(rgb), "lossless RGB")
+    put("jp2_rgb.j2k", enc(rgb, codecformat="j2k"), "a bare codestream, lossless RGB")
+    put("jp2_grey.jp2", enc(grey), "lossless grey")
+    put("jp2_rgba.jp2", enc(rgba), "lossless RGB with transparency")
+    put("jp2_rgba.j2k", enc(rgba, codecformat="j2k"), "a bare codestream of four components: the fourth is transparency")
+    clear = np.dstack([rgb, np.zeros_like(grey)])
+    put("jp2_rgba_zero.j2k", enc(clear, codecformat="j2k"), "the same, the fourth all zeros: not transparency")
+    put("jp2_rgba_zero.jp2", enc(clear), "all zeros, and said to be transparency: a white picture")
+    put("jp2_rgb_spot.jp2", enc(rgba, extrasample="unspecified"), "a fourth component that is none of the picture's")
+    put("jp2_la.jp2", enc(la), "grey with transparency")
+    put("jp2_rgb16.jp2", enc(deep), "16-bit RGB")
+    put("jp2_rgba16.jp2", enc(np.dstack([deep, fade.astype(np.uint16) * 257])), "16-bit RGB with transparency")
+    put("jp2_grey16.j2k", enc(deep[:, :, 0], codecformat="j2k"), "a bare codestream, 16-bit grey")
+    put("jp2_grey16_signed.jp2", enc((deep[:, :, 0].astype(np.int32) - 32768).astype(np.int16)), "16-bit signed grey")
+    put("jp2_rgb10.jp2", enc(deep >> 6, bitspersample=10), "10-bit RGB")
+    put("jp2_grey12.jp2", enc(deep[:, :, 0] >> 4, bitspersample=12), "12-bit grey")
+    put("jp2_grey4.jp2", enc(grey >> 4, bitspersample=4), "4-bit grey")
+    put("jp2_grey1.jp2", enc((grey > 100).astype(np.uint8), bitspersample=1), "1-bit grey")
+    put("jp2_1x1.jp2", enc(rgb[:1, :1]), "one pixel")
+    put("jp2_row.jp2", enc(rgb[:1]), "one row")
+    put("jp2_column.j2k", enc(grey[:, :1], codecformat="j2k"), "one column")
+    put("jp2_sycc.jp2", enc(rgb, colorspace="sycc"), "lossless, its colours said to be sYCC")
+    put("jp2_cmyk.jp2", enc(np.dstack([255 - rgb, grey // 3]), colorspace="cmyk"), "lossless CMYK")
+    premultiplied = np.dstack([(rgb.astype(np.uint32) * fade[:, :, None] // 255).astype(np.uint8), fade])
+    said = enc(premultiplied)
+    at = said.index(b"cdef") + 6 + 3 * 6 + 2
+    put("jp2_rgba_premultiplied.jp2", said[:at] + b"\0\2" + said[at + 2:], "its colours multiplied by its transparency")
+
+    put("jp2_tiles.jp2", pillow(rgb, tile_size=(64, 48)), "tiles of 64 x 48")
+    put("jp2_tiles_offset.jp2", pillow(rgb, tile_size=(64, 48), tile_offset=(10, 7), offset=(20, 13)),
+        "tiles, the picture not at the grid's corner")
+    put("jp2_tiles_grey16.jp2", pillow(deep[:, :, 0], tile_size=(100, 100)), "16-bit grey in tiles")
+    put("jp2_pcrl.j2k", pillow(rgb, no_jp2=True, progression="PCRL", precinct_size=(64, 64), codeblock_size=(32, 32),
+                               num_resolutions=4), "place by place, precincts of 64, blocks of 32")
+    put("jp2_ycbcr.jp2", (lambda out: (Image.fromarray(rgb).convert("YCbCr").save(out, "JPEG2000"), out.getvalue())[1])(io.BytesIO()),
+        "Pillow's YCbCr")
+
+    put("jp2_lossy_rgb.jp2", enc(rgb, level=42), "lossy, 42 dB")
+    put("jp2_lossy_rough.jp2", enc(rgb, level=26), "lossy, 26 dB")
+    put("jp2_lossy_grey.j2k", enc(grey, level=40, codecformat="j2k"), "a bare codestream, lossy grey")
+    put("jp2_lossy_rgba.jp2", enc(rgba, level=42), "lossy RGB with transparency")
+    put("jp2_lossy_rgb16.jp2", enc(deep, level=60), "lossy 16-bit RGB")
+    put("jp2_lossy_layers.jp2", pillow(rgb, irreversible=True, quality_mode="rates", quality_layers=[60, 20, 6], mct=1,
+                                       tile_size=(128, 128), progression="RPCL"), "lossy, three layers, tiles, by resolution")
+
+    put("jp2_ht_rgb.j2c", bytes(imagecodecs.htj2k_encode(rgb)), "high throughput, lossless, its colours transformed")
+    put("jp2_ht_grey16.j2c", bytes(imagecodecs.htj2k_encode(deep[:, :, 0], tile=(100, 100))), "high throughput, 16-bit grey, tiles")
+    put("jp2_lossy_ht.j2c", bytes(imagecodecs.htj2k_encode(rgb, level=90.0)), "high throughput, lossy")
+
+    # Boxes by hand.
+    bare = enc(rgb, codecformat="j2k")
+    res = jp2_box(b"res ", jp2_box(b"resc", struct.pack(">HHHHbb", 300, 254, 300, 254, 2, 2))
+                  + jp2_box(b"resd", struct.pack(">HHHHbb", 720, 254, 720, 254, 2, 2)))
+    put("jp2_own_resolution.jp2", jp2_file(bare, w, h, 3, extra=res), "for a screen of 72 pixels an inch, taken at 30")
+    put("jp2_icc_adobe.jp2", jp2_file(bare, w, h, 3, colr=b"\2\0\0" + adobe), "the Adobe RGB profile")
+    index = (grey // 16).astype(np.uint8)
+    colours = rng.integers(0, 256, (16, 3), dtype=np.uint8)
+    table = struct.pack(">HB", 16, 3) + b"\7\7\7" + colours.tobytes()
+    maps = b"".join(struct.pack(">HBB", 0, 1, i) for i in range(3))
+    put("jp2_palette.jp2", jp2_file(enc(index, codecformat="j2k"), w, h, 1, colr=b"\1\0\0" + struct.pack(">I", 16),
+                                    extra=jp2_box(b"pclr", table) + jp2_box(b"cmap", maps)), "a palette of 16 colours")
+    cdef = struct.pack(">H", 3) + b"".join(struct.pack(">HHH", i, 0, 3 - i) for i in range(3))
+    put("jp2_bgr.jp2", jp2_file(enc(rgb[:, :, ::-1], codecformat="j2k", mct=False), w, h, 3, extra=jp2_box(b"cdef", cdef)),
+        "blue first, by its channel definitions")
+
+    # Subsampled: luminance, and colour differences of half the columns, or half of both.
+    y, cb, cr = (np.asarray(c) for c in Image.fromarray(rgb[:156, :210]).convert("YCbCr").split())
+    ycc = b"\1\0\0" + struct.pack(">I", 18)
+    kw = dict(codecformat="j2k", resolutions=3)     # (of more, a small picture gets fewer, and they are to have the same)
+    half = [enc(c[::2, ::2], **kw) for c in (cb, cr)]
+    put("jp2_sycc420.jp2", jp2_file(j2k_join([enc(y, **kw), *half], [(1, 1), (2, 2), (2, 2)]), 210, 156, 3, colr=ycc),
+        "sYCC, half the colour both ways")
+    wide = [enc(c[:, ::2], **kw) for c in (cb, cr)]
+    put("jp2_sycc422.jp2", jp2_file(j2k_join([enc(y, **kw), *wide], [(1, 1), (2, 1), (2, 1)]), 210, 156, 3, colr=ycc),
+        "sYCC, half the colour across")
+
+    # The same without a word of their being sYCC, or with another.
+    s420, s422 = (j2k_join([enc(y, **kw), *c], [(1, 1), s, s]) for c, s in ((half, (2, 2)), (wide, (2, 1))))
+    put("jp2_sub420.j2k", s420, "a bare codestream, half the colour both ways")
+    put("jp2_sub422.j2k", s422, "a bare codestream, half the colour across")
+    put("jp2_sub420_srgb.jp2", jp2_file(s420, 210, 156, 3), "half the colour both ways, said to be sRGB")
+    put("jp2_sub420_nocolr.jp2", jp2_file(s420, 210, 156, 3, colr=None), "half the colour both ways, without a colour box")
+    put("jp2_icc_sub420.jp2", jp2_file(s420, 210, 156, 3, colr=b"\2\0\0" + adobe), "half the colour both ways, the Adobe RGB profile")
+    for name, sx, sy in (("440", 1, 2), ("411", 4, 1)):
+        put(f"jp2_own_sub{name}.j2k", j2k_join([enc(y, **kw), *(enc(c[::sy, ::sx], **kw) for c in (cb, cr))],
+                                               [(1, 1), (sx, sy), (sx, sy)]), f"4:{name[1]}:{name[2]}, which imagecodecs refuses")
+
+    # CIELab: L* of 0 to 100, a* and b* of the usual ranges, or of the colour box's own.
+    c = rgb / 255.0
+    c = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    xyz = c @ np.array([[0.4360747, 0.2225045, 0.0139322], [0.3850649, 0.7168786, 0.0971045], [0.1430804, 0.0606169, 0.7141733]])
+    f = xyz / np.array([0.9642, 1.0, 0.8249])
+    f = np.where(f > 216 / 24389, np.cbrt(f), (24389 / 27 * f + 16) / 116)
+    lab = np.stack([116 * f[..., 1] - 16, 500 * (f[..., 0] - f[..., 1]), 200 * (f[..., 1] - f[..., 2])], -1)
+    for name, bits, ranges in (("jp2_own_lab8", 8, None), ("jp2_own_lab16", 16, None), ("jp2_own_lab_ranges", 8, (120, 10, 300, 120, 280, 100)),
+                               ("jp2_own_lab12", 12, None)):
+        most = (1 << bits) - 1
+        span = ranges or (100, 0, 170, 1 << (bits - 1), 200, (1 << (bits - 2)) + (1 << (bits - 3)))
+        v = np.clip(np.rint(lab * most / np.array(span[::2]) + np.array(span[1::2])), 0, most).astype(np.uint8 if bits == 8 else np.uint16)
+        colr = b"\1\0\0" + struct.pack(">I", 14) + (struct.pack(">7I", *ranges, 0x00443530) if ranges else b"")
+        put(name + ".jp2", jp2_file(enc(v, codecformat="j2k", mct=False, bitspersample=bits), w, h, 3, bits=bits, colr=colr),
+            f"CIELab, {bits} bits" + (", its own ranges" if ranges else ""))
+
+    put("jp2_own_cut.jp2", enc(rgb)[:33000], "lossless, cut")
+    put("jp2_own_tiles_cut.j2k", (lambda d: d[:len(d) * 6 // 10])(pillow(rgb, no_jp2=True, tile_size=(64, 48))), "tiles, cut at 60%")
+    put("jp2_header_only.jp2", enc(rgb)[:150], "cut before the picture")
 
 
 def make_wic_t17(put, out, np, Image, tifffile, imagecodecs):

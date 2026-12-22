@@ -5,7 +5,7 @@
 //!   exactly Python's `.rgb` (within 2 levels for JPEG pieces) and the facts
 //!   and warning as `imaging.ImageStore` had them, or Python's own error
 //!   text, whichever of Python's readers took it (its own strips, libvips,
-//!   tifffile whole; P5-7); or, for what waits (LZMA),
+//!   tifffile whole; P5-7); or, for what waits (WebP inside),
 //!   `needs_fallback` rather than the "can't be opened" text.
 //! - The cut TIFF's `incomplete` text; the planner's TIFF replacement rule;
 //!   a damaged strip; a camera-named TIFF; `plain_tiff`.
@@ -96,28 +96,13 @@ fn scratch(tag: &str) -> PathBuf {
     dir
 }
 
-/// Fixtures Python reads and the engine leaves for a later reader, with
-/// why: these must give `needs_fallback`, never "can't be opened"
-/// (PHASE5_DESIGN 4.8, the P5-7 notes in 11).
-const LATER: [(&str, &str); 5] = [
-    ("tif_lzma_strips.tif", "LZMA: waits on download C2"),
-    ("tif_lzma_tall_strip.tif", "LZMA: waits on download C2"),
-    ("tif_lzma_planar.tif", "LZMA: waits on download C2"),
-    ("tif_lzma_turn6.tif", "LZMA: waits on download C2"),
-    ("tif_lzma_grey16_turn3.tif", "LZMA: waits on download C2"),
-];
-
 #[test]
-fn every_tiff_fixture_is_pythons_or_left_for_later() {
+fn every_tiff_fixture_is_pythons() {
     // raw_like.nef is a camera RAW to both, refused in other words here
     // (P6-F10: `a_camera_named_tiff_is_a_raw_and_a_plain_one_is_read`).
     let list: Vec<_> = tiff_fixtures().into_iter().filter(|(n, _)| n != "raw_like.nef").collect();
     let read = fixture::check_all(&list, Kind::Tiff, |name| {
-        if LATER.iter().any(|(n, _)| *n == name) {
-            Want::Later
-        } else {
-            Want::Python { tolerance: if jpeg_fixture(name) { 2 } else { 0 } }
-        }
+        Want::Python { tolerance: if jpeg_fixture(name) { 2 } else { 0 } }
     });
     for must in [
         "tif_strip_none_p1.tif", "tif_strip_lzw_p1.tif", "tif_strip_lzw_p2.tif", "tif_strip_deflate_p1.tif",
@@ -502,18 +487,19 @@ fn a_damaged_strip_names_its_rows_and_a_damaged_first_strip_goes_to_libvips() {
 
 #[test]
 fn what_is_not_read_yet_is_not_yet_not_damaged() {
-    // LZMA (Python: imagecodecs; waits on download C2): needs_fallback, with
-    // the reason, never the TIFF rule's "can't be opened".
-    for (name, why) in [
-        ("tif_lzma_strips.tif", "compression 34925 (lzma)"),
-        ("tif_lzma_turn6.tif", "compression 34925 (lzma)"),
-    ] {
-        let e = Store::open(&fixtures().join(name), PLENTY).err().unwrap();
+    // WebP inside (Python: imagecodecs): needs_fallback, with the reason,
+    // never the TIFF rule's "can't be opened".
+    let tmp = scratch("later");
+    for name in ["tif_zstd_strips.tif", "tif_zstd_tall_strip.tif"] {
+        let path = tmp.join(name);
+        fs::write(&path, fixture::said_to_be_webp(&fs::read(fixtures().join(name)).unwrap())).unwrap();
+        let e = Store::open(&path, PLENTY).err().unwrap();
         assert!(e.needs_fallback, "{name}");
         assert_eq!(e.kind, ErrorKind::Unreadable, "{name}");
         assert_eq!(e.reason, messages::unreadable_kind(Some("TIFF")), "{name}");
-        assert!(e.to_string().contains(why), "{name}: {e}");
+        assert!(e.to_string().contains("compression 50001 (webp)"), "{name}: {e}");
     }
+    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
