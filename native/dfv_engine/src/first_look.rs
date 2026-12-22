@@ -93,10 +93,10 @@ fn from_errno(errno: i32, file: &Path) -> Error {
         #[cfg(windows)]
         e => Error::new(
             ErrorKind::Os,
-            messages::windows_couldnt_read(messages::crt_strerror(e).unwrap_or("Unknown error")),
+            messages::system_couldnt_read(messages::crt_strerror(e).unwrap_or("Unknown error")),
         ),
         #[cfg(not(windows))]
-        e => Error::new(ErrorKind::Os, messages::windows_couldnt_read(&crate::sys::words(&io::Error::from_raw_os_error(e)))),
+        e => Error::new(ErrorKind::Os, messages::system_couldnt_read(&crate::sys::words(&io::Error::from_raw_os_error(e)))),
     }
 }
 
@@ -134,7 +134,7 @@ fn permission(file: &Path) -> Error {
 /// An error that did not come from the system (no raw OS error): Python's
 /// `exc.strerror or exc`, which here is the error's own words.
 fn not_windows(err: &io::Error) -> Error {
-    Error::new(ErrorKind::Os, messages::windows_couldnt_read(&err.to_string()))
+    Error::new(ErrorKind::Os, messages::system_couldnt_read(&err.to_string()))
 }
 
 /// What the first look makes of an error from opening `file` (or from
@@ -286,7 +286,7 @@ mod tests {
             assert_eq!((of(&file).kind, of(&file).reason.as_str()), (ErrorKind::Permission, messages::LOCKED));
         }
         let e = open_failed(&io::Error::from_raw_os_error(libc::EIO), &file);
-        assert_eq!((e.kind, e.reason), (ErrorKind::Os, messages::windows_couldnt_read("Input/output error")));
+        assert_eq!((e.kind, e.reason), (ErrorKind::Os, messages::system_couldnt_read("Input/output error")));
         // A pipe nobody writes to: refused, not waited for.
         let pipe = dir.join("pipe.jpg");
         assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());

@@ -130,7 +130,8 @@ fn decode_errors_have_the_apps_words() {
     let dir = scratch("errors");
     let missing = dir.join("missing.jpg");
     let (code, line, err) = decode_error(&dir, &missing);
-    let text = "Can't open missing.jpg:\nThis file is no longer there. It may have been moved, renamed or deleted, or its drive unplugged.";
+    let disk = if cfg!(windows) { "drive" } else { "disk" };
+    let text = format!("Can't open missing.jpg:\nThis file is no longer there. It may have been moved, renamed or deleted, or its {disk} unplugged.");
     assert_eq!(code, 1);
     assert_eq!(err, format!("{text}\n"));
     assert_eq!(field(&line, "text"), format!("\"{}\"", text.replace('\n', "\\n")));

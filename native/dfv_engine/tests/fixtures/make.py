@@ -2210,10 +2210,9 @@ def make_avif_p53(put, np, Image, imagecodecs, adobe):
     transparency, turns, crops, grids, sequences, profiles and film grain,
     each against what Python (libavif, dav1d) makes of it. imagecodecs and
     Pillow write the pictures; the boxes neither writes are added after
-    (bench/heif_edit.py). dfv_engine's tests/avif.rs has the marks: within 2
+    (heif_edit.py). dfv_engine's tests/avif.rs has the marks: within 2
     levels, exact where no matrix is needed (`avif_lossless*`, `avif_grey*`),
     and three files Python itself is further off (GATE1 1.4 item 33)."""
-    sys.path.insert(1, os.path.join(REPO, "bench"))
     import heif_edit as he
 
     H, W = 149, 203                             # halved chroma ends inside a pair both ways

@@ -1,0 +1,74 @@
+"""The reports of all machines side by side, as Markdown (native.yml).
+
+    python3 native/ci/report.py FOLDER
+
+FOLDER has a folder report-MACHINE for each, with run_tests.py's tests.json and
+sweep.py's sweep.json. Ends with 1 when a machine's report is missing.
+"""
+import collections
+import json
+import os
+import sys
+
+MACHINES = ("windows-2025", "windows-11-arm", "macos-26", "macos-26-intel", "ubuntu-24.04", "ubuntu-24.04-arm",
+            "ubuntu-24.04-glibc-2.28", "ubuntu-24.04-arm-glibc-2.28")
+
+
+def table(head, rows):
+    print("| " + " | ".join(head) + " |\n|" + "---|" * len(head))
+    for row in rows:
+        print("| " + " | ".join(str(c) for c in row) + " |")
+    print()
+
+
+def main():
+    tests, sweeps, missing = {}, {}, []
+    for machine in MACHINES:
+        for name, to in (("tests.json", tests), ("sweep.json", sweeps)):
+            path = os.path.join(sys.argv[1], f"report-{machine}", name)
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as fh:
+                    to[machine] = json.load(fh)
+            else:
+                missing.append(f"{name} of {machine}")
+
+    print("## Tests\n")
+    states = ("passed", "failed", "skipped", "ignored")
+    table(("machine", *states), ((m, *(sum(s == state for s, _ in t.values()) for state in states)) for m, t in tests.items()))
+    failed = [(m, name) for m, t in tests.items() for name, (state, _) in t.items() if state == "failed"]
+    if failed:
+        table(("failed on", "test"), failed)
+    whys = collections.defaultdict(collections.Counter)
+    for m, t in tests.items():
+        for state, why in t.values():
+            if state in ("skipped", "ignored"):
+                whys[state, why][m] += 1
+    table(("why not run (skipped: in whole or in part)", *tests), ((f"{state}: {why}", *(n[m] or "" for m in tests)) for (state, why), n in sorted(whys.items())))
+    whose = [(name, ", ".join(m for m, t in tests.items() if name not in t)) for name in sorted({n for t in tests.values() for n in t})]
+    print(f"<details><summary>Tests that only some machines have</summary>\n")
+    table(("test", "not on"), (row for row in whose if row[1]))
+    print("</details>\n\n## The program over the fixtures\n")
+
+    print("Files that open / largest difference from Windows' pixels, in levels:\n")
+    kinds = sorted({k for s in sweeps.values() for k in s["kinds"]})
+
+    def cell(row):
+        return f"{row['open']} / {row['largest']}" if row and row["open"] else "-"
+    table(("kind", *sweeps), ((k, *(cell(s["kinds"].get(k)) for s in sweeps.values())) for k in kinds))
+    print("What a system can't read yet (files here):\n")
+    table(("kind", *sweeps), ((k, *((s["kinds"].get(k) or {}).get("not_yet") or "" for s in sweeps.values()))
+                              for k in kinds if any((s["kinds"].get(k) or {}).get("not_yet") for s in sweeps.values())))
+    print("Saved and read back (mean difference in levels):\n")
+    table(("format", *sweeps), ((f, *(s["formats"].get(f, "") for s in sweeps.values()))
+                                for f in dict.fromkeys(f for s in sweeps.values() for f in s["formats"])))
+    faults = [(m, f.replace("|", "/").replace("\n", " ")) for m, s in sweeps.items() for f in s["faults"]]
+    if faults:
+        table(("machine", "fault"), faults)
+    if missing:
+        print("Missing: " + ", ".join(missing))
+    return 1 if missing else 0
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.exit(main())

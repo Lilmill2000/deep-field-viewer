@@ -22,7 +22,19 @@ fn scratch(name: &str) -> PathBuf {
 /// takes at most one argument, and not a command or an option.
 fn run(app: &Path, dir: &Path, args: &[&str]) -> (i32, String, String) {
     assert!(args.len() > 1 || ["--help", "formats"].contains(&args[0]));
-    let out = Command::new(app).args(args).current_dir(dir).output().expect("dfv_app runs");
+    let mut run = Command::new(app);
+    run.args(args).current_dir(dir);
+    let mut out = run.output();
+    // Linux runs no program that is open for writing: a copy just made still
+    // is in what another test starts at that moment, until its own program runs.
+    for _ in 0..100 {
+        if !matches!(&out, Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        out = run.output();
+    }
+    let out = out.expect("dfv_app runs");
     (out.status.code().unwrap_or(-1), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
 }
 
