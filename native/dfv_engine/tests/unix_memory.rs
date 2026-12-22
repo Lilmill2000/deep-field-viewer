@@ -319,9 +319,10 @@ fn blocks() {
         // Around the size counted from; the first thread also the one checked from.
         let mut sizes = vec![1, 40, 5000, MB / 3, MB - 1, MB, MB + 1, 3 * MB, 2 * MB + 17];
         if t == 0 {
-            sizes.extend([64 * MB - 1, 64 * MB, 130 * MB]);
+            // And the one from which an Apple chip's come straight from the system.
+            sizes.extend([8 * MB - 1, 8 * MB, 8 * MB + 1, 20 * MB, 64 * MB - 1, 64 * MB, 130 * MB]);
         }
-        for align in [1, 8, 16, 32, 64, 4096] {
+        for align in [1, 8, 16, 32, 64, 4096, 16384, 65536] {
             for (i, &size) in sizes.iter().enumerate() {
                 let next = sizes[(i * 5 + t) % sizes.len()];
                 let layout = Layout::from_size_align(size, align).unwrap();
@@ -349,6 +350,139 @@ fn blocks() {
         }
     });
     assert_eq!(sys::alloc::held(), before);
+}
+
+/// Blocks made shorter and longer again: where they are, and with something
+/// right behind them, so that they have to move.
+#[test]
+fn blocks_that_grow_and_shrink() {
+    passes("grows_and_shrinks");
+}
+
+#[test]
+#[ignore = "run by blocks_that_grow_and_shrink"]
+fn grows_and_shrinks() {
+    let before = sys::alloc::held();
+    let is = |size: usize| Layout::from_size_align(size * MB, 16).unwrap();
+    let fill = |p: *mut u8, from: usize, to: usize| (from * MB..to * MB).step_by(4096).for_each(|i| unsafe { *p.add(i) = (i >> 12) as u8 });
+    let holds = |p: *mut u8, to: usize| (0..to * MB).step_by(4096).all(|i| unsafe { *p.add(i) } == (i >> 12) as u8);
+    // SAFETY: blocks used inside their size, with their own layout, freed once;
+    // pages of our own put where nothing is.
+    unsafe {
+        let p = alloc(is(20));
+        fill(p, 0, 20);
+        let q = realloc(p, is(20), 10 * MB);
+        assert!(holds(q, 10) && sys::alloc::held() == before + 10 * MB);
+        let r = realloc(q, is(10), 20 * MB);
+        assert!(holds(r, 10) && sys::alloc::held() == before + 20 * MB);
+        // (There is room where it was cut.)
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        assert!(p == q && q == r);
+        fill(r, 10, 20);
+        let behind = libc::mmap(r.add(20 * MB).cast(), MB, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0);
+        assert!(behind != libc::MAP_FAILED);
+        behind.write_bytes(7, MB);
+        let s = realloc(r, is(20), 40 * MB);
+        println!("behind it: {}, moved: {}", behind == r.add(20 * MB).cast(), s != r);
+        assert!(holds(s, 20) && sys::alloc::held() == before + 40 * MB);
+        fill(s, 20, 40);
+        assert!(holds(s, 40) && (0..MB).all(|i| *behind.cast::<u8>().add(i) == 7));
+        libc::munmap(behind, MB);
+        dealloc(s, is(40));
+    }
+    assert_eq!(sys::alloc::held(), before);
+}
+
+/// While one thread gives a big block back, there is still room for what
+/// another asks for.
+#[test]
+fn nothing_is_refused_while_a_block_goes_back() {
+    passes("asks_while_a_block_goes_back");
+}
+
+#[test]
+#[ignore = "run by nothing_is_refused_while_a_block_goes_back"]
+fn asks_while_a_block_goes_back() {
+    sys::alloc::allow(1 << 30);
+    let over = std::sync::atomic::AtomicBool::new(false);
+    let (asked, refused) = std::thread::scope(|s| {
+        let asks = s.spawn(|| {
+            let (mut asked, mut refused) = (0, 0);
+            while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                asked += 1;
+                refused += ask(100 * MB).is_none() as usize;
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            (asked, refused)
+        });
+        for round in 0..12 {
+            let mut v = vec![1u8; 500 * MB];
+            if round % 2 == 0 {
+                v.truncate(20 * MB);
+                v.shrink_to_fit();
+            }
+            drop(std::hint::black_box(v));
+        }
+        over.store(true, std::sync::atomic::Ordering::Relaxed);
+        asks.join().unwrap()
+    });
+    println!("{asked} asked, {refused} refused");
+    assert!(asked > 20 && refused == 0, "{refused} of {asked} refused");
+}
+
+/// The room that is left follows what this program takes, however often it
+/// is asked: a Mac repeats its last answer for a while.
+#[test]
+#[ignore = "run by itself in native.yml: the tests beside it take memory too"]
+fn what_is_left_is_not_an_old_answer() {
+    // Other programs take and give as well: one round of these has to be
+    // undisturbed. An old answer is 300 MB out in all.
+    let out = (0..20).map(|_| {
+        let first = (0..20).map(|_| sys::memory().unwrap()).last().unwrap() as i64;
+        let v = std::hint::black_box(vec![1u8; 300 * MB]);
+        let beside = sys::memory().unwrap() as i64;
+        drop(v);
+        let after = sys::memory().unwrap() as i64;
+        println!("{} MB left, {} beside 300 more, {} after them", first >> 20, beside >> 20, after >> 20);
+        (first - beside - 300 * MB as i64).abs().max((after - first).abs()) >> 20
+    });
+    let best = out.min().unwrap();
+    assert!(best < 60, "{best} MB out at best");
+}
+
+/// What the system says this program holds: a Mac's own count, which rises
+/// and falls with it.
+#[cfg(target_os = "macos")]
+fn footprint() -> usize {
+    // SAFETY: the structure this flavour fills in.
+    unsafe {
+        let mut now: libc::rusage_info_v2 = std::mem::zeroed();
+        assert_eq!(libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V2, &mut now as *mut _ as *mut libc::rusage_info_t), 0);
+        now.ri_phys_footprint as usize
+    }
+}
+
+/// The allocator of Macs with an Apple chip keeps what was freed: big blocks
+/// don't come from it.
+#[cfg(target_os = "macos")]
+#[test]
+fn freed_blocks_go_back_to_the_system() {
+    passes("three_blocks_come_and_go");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "run by freed_blocks_go_back_to_the_system"]
+fn three_blocks_come_and_go() {
+    let first = footprint();
+    for size in [20 * MB, 300 * MB] {
+        let blocks: Vec<Vec<u8>> = (1..4).map(|i| vec![i; size]).collect();
+        let full = footprint();
+        drop(std::hint::black_box(blocks));
+        let after = footprint();
+        println!("three blocks of {} MB: {} MB, freed {} MB", size / MB, (full - first) / MB, after.saturating_sub(first) / MB);
+        assert!(full - first >= 3 * size - MB && after <= first + MB, "{first} {full} {after}");
+    }
 }
 
 // -- Files that change while they are mapped ---------------------------------------

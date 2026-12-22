@@ -34,8 +34,8 @@ pub mod text;
 #[path = "../../src/work.rs"]
 pub mod work;
 
+#[path = "../../src/jpeg"]
 pub mod jpeg {
-    #[path = "../../../src/jpeg/turbo.rs"]
     pub mod turbo;
 }
 

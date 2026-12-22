@@ -2,6 +2,9 @@
  * C compiler sees them, against the hand-written bindings, and which
  * instruction set an open decoder really dispatches to. Built by
  * `build_app.ps1 -Deps` against dav1d's own headers. */
+#ifdef __linux__
+#define _GNU_SOURCE /* as dav1d's own build says: mem.h needs posix_memalign */
+#endif
 #include "config.h"
 
 #include <stddef.h>

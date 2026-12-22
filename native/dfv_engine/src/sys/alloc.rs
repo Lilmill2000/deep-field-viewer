@@ -24,10 +24,27 @@ const CHECKED: usize = 64 << 20;
 /// place (std's `MIN_ALIGN` for 64-bit processors).
 const PLAIN_ALIGN: usize = 16;
 
+/// On a Mac with an Apple chip, blocks from this size on come straight from
+/// the system and go straight back. Its allocator keeps what is freed, and the
+/// system goes on counting it as this program's: 900 MB of 900, for good, and
+/// `trim` gets nothing back (macos-26 runner, 2026-12-21). It costs what new
+/// memory costs, 0.1 ms for each MB written to; smaller blocks, which come and
+/// go much more often, stay with the allocator. An Intel Mac's counts right
+/// and is four times as fast as this; Linux' own does the same as this from
+/// 32 MB on at the latest. (`dfv_direct`: to try it on Linux.)
+#[allow(unexpected_cfgs)]
+const DIRECT: usize = if cfg!(any(all(target_os = "macos", target_arch = "aarch64"), dfv_direct)) { 8 << 20 } else { usize::MAX };
+
 /// Bytes ever promised in counted blocks, and bytes ever given back: two
 /// counts, so that `take` sees that something came back while it judged.
 static TAKEN: AtomicUsize = AtomicUsize::new(0);
 static GIVEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Blocks on their way back, begun and done: such a one still counts as
+/// promised, but no longer as written to, until the system has it (3 to 4 ms
+/// for 500 MB). `take` waits for them before it answers "no".
+static BEGUN: AtomicUsize = AtomicUsize::new(0);
+static DONE: AtomicUsize = AtomicUsize::new(0);
 
 /// The most this process may have in all, whatever the system has.
 static ALLOWED: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -129,9 +146,11 @@ fn take(more: usize) -> bool {
         TAKEN.fetch_add(more, Relaxed);
         return true;
     }
-    for go in 0.. {
+    let (mut trimmed, mut again) = (false, 0);
+    for _ in 0..400 {
         // In this order, so that whatever other threads take, write to or
         // give back in between can only make the answer stricter.
+        let done = DONE.load(Acquire);
         let given = GIVEN.load(Acquire);
         let fits = |room: usize| {
             let grow = |taken: usize| {
@@ -148,12 +167,17 @@ fn take(more: usize) -> bool {
         if fits(left().saturating_add(written)) {
             return true;
         }
-        // No; but what was freed may still lie in the system's allocator, or
-        // have come back just now.
-        if go == 0 {
+        // No; but some may be on its way back, lie in the system's allocator,
+        // or have come back just now.
+        if BEGUN.load(Acquire) != done {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        } else if !trimmed {
             super::trim();
-        } else if go == 4 || GIVEN.load(Acquire) == given {
+            trimmed = true;
+        } else if again == 4 || GIVEN.load(Acquire) == given {
             break;
+        } else {
+            again += 1;
         }
     }
     false
@@ -161,6 +185,16 @@ fn take(more: usize) -> bool {
 
 fn give(back: usize) {
     GIVEN.fetch_add(back, Release);
+}
+
+/// Before `leave`; and, when the block's memory is back and the count is
+/// right again, `done`. Nothing in between may ask for memory.
+fn begin() {
+    BEGUN.fetch_add(1, Release);
+}
+
+fn done() {
+    DONE.fetch_add(1, Release);
 }
 
 /// A counted block: `get` asks the system for it.
@@ -179,17 +213,43 @@ fn big(size: usize, get: impl FnOnce() -> *mut u8) -> *mut u8 {
     ptr
 }
 
+/// Whether a block is of the direct kind: told from what it was asked with,
+/// which every later call names again. (No page is smaller than 4 KB.)
+#[inline]
+fn direct(layout: &Layout) -> bool {
+    layout.size() >= DIRECT && layout.align() <= 4096
+}
+
+/// A counted block, from where its kind comes from.
+unsafe fn get(layout: Layout, zeroed: bool) -> *mut u8 {
+    if direct(&layout) {
+        super::take_pages(layout.size())
+    } else if zeroed {
+        System.alloc_zeroed(layout)
+    } else {
+        System.alloc(layout)
+    }
+}
+
+unsafe fn put(ptr: *mut u8, layout: Layout) {
+    if direct(&layout) {
+        super::give_pages(ptr, layout.size());
+    } else {
+        System.dealloc(ptr, layout);
+    }
+}
+
 pub struct Alloc;
 
 // SAFETY: every block is `System`'s, asked for and given back with the layout
-// the caller names; a refusal is a null pointer and leaves the old block as it was.
+// the caller names, or pages of its own (`direct`, by that same layout); a refusal is a null pointer and leaves the old block as it was.
 unsafe impl GlobalAlloc for Alloc {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if layout.size() < COUNTED {
             return System.alloc(layout);
         }
-        big(layout.size(), || System.alloc(layout))
+        big(layout.size(), || get(layout, false))
     }
 
     #[inline]
@@ -197,7 +257,7 @@ unsafe impl GlobalAlloc for Alloc {
         if layout.size() < COUNTED {
             return System.alloc_zeroed(layout);
         }
-        big(layout.size(), || System.alloc_zeroed(layout))
+        big(layout.size(), || get(layout, true))
     }
 
     #[inline]
@@ -205,9 +265,11 @@ unsafe impl GlobalAlloc for Alloc {
         if layout.size() < COUNTED {
             return System.dealloc(ptr, layout);
         }
+        begin();
         leave(ptr as usize);
-        System.dealloc(ptr, layout);
+        put(ptr, layout);
         give(layout.size());
+        done();
     }
 
     #[inline]
@@ -219,13 +281,36 @@ unsafe impl GlobalAlloc for Alloc {
     }
 }
 
+/// A direct block made longer or shorter where it is; false, and nothing
+/// changed, when something lies behind it. (Its growth is counted already.)
+unsafe fn in_place(ptr: *mut u8, old: usize, new: usize) -> bool {
+    begin();
+    leave(ptr as usize);
+    let fits = super::resize_pages(ptr, old, new);
+    let size = if fits { new } else { old };
+    enter(ptr as usize, size);
+    give(old.max(new) - size);
+    done();
+    fits
+}
+
 /// `realloc` from or to a counted block.
 #[cold]
 #[inline(never)]
 unsafe fn resize(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-    if layout.align() > PLAIN_ALIGN {
-        // The system would move it through a second block: that one counts too.
-        let new = Alloc.alloc(Layout::from_size_align_unchecked(new_size, layout.align()));
+    let wanted = Layout::from_size_align_unchecked(new_size, layout.align());
+    if direct(&layout) && direct(&wanted) {
+        // (No room for its growth: none for a second block either.)
+        if new_size > layout.size() && !take(new_size - layout.size()) {
+            return null_mut();
+        }
+        if in_place(ptr, layout.size(), new_size) {
+            return ptr;
+        }
+    }
+    if layout.align() > PLAIN_ALIGN || direct(&layout) || direct(&wanted) {
+        // It moves through a second block: that one counts too.
+        let new = Alloc.alloc(wanted);
         if !new.is_null() {
             std::ptr::copy_nonoverlapping(ptr, new, layout.size().min(new_size));
             Alloc.dealloc(ptr, layout);
@@ -236,6 +321,7 @@ unsafe fn resize(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
     if new > old && !take(new - old) {
         return null_mut();
     }
+    begin();
     if old > 0 {
         leave(ptr as usize);
     }
@@ -246,5 +332,6 @@ unsafe fn resize(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         enter(at as usize, size);
     }
     give(old.max(new) - size);
+    done();
     moved
 }

@@ -369,6 +369,53 @@ pub(super) fn resident(at: usize, len: usize) -> usize {
     found.min(len)
 }
 
+/// Pages of our own for `len` bytes, all zero, straight from the system; null
+/// when it has none. (The allocator's: takes no other memory.)
+pub(super) fn take_pages(len: usize) -> *mut u8 {
+    map_pages(null_mut(), len)
+}
+
+/// Pages for `len` bytes, at `at` if there is room.
+fn map_pages(at: *mut u8, len: usize) -> *mut u8 {
+    let Some(len) = len.checked_next_multiple_of(page()) else { return null_mut() };
+    // SAFETY: new pages, where nothing else is.
+    let p = unsafe { libc::mmap(at.cast(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
+    if p == libc::MAP_FAILED {
+        null_mut()
+    } else {
+        p.cast()
+    }
+}
+
+/// # Safety
+/// `at` and `len` are what `take_pages` gave, or `resize_pages` made of it.
+pub(super) unsafe fn give_pages(at: *mut u8, len: usize) {
+    libc::munmap(at.cast(), len.next_multiple_of(page()));
+}
+
+/// Make pages for `old` bytes into pages for `new`, where they are; false,
+/// and nothing changed, when something lies behind them.
+///
+/// # Safety
+/// As `give_pages`; what lies past `new` is gone then.
+pub(super) unsafe fn resize_pages(at: *mut u8, old: usize, new: usize) -> bool {
+    let Some(want) = new.checked_next_multiple_of(page()) else { return false };
+    let have = old.next_multiple_of(page());
+    if want < have {
+        libc::munmap(at.add(want).cast(), have - want);
+    } else if want > have {
+        let end = at.add(have);
+        let more = map_pages(end, want - have);
+        if more != end {
+            if !more.is_null() {
+                give_pages(more, want - have);
+            }
+            return false;
+        }
+    }
+    true
+}
+
 /// Have the system's allocator give back what it keeps of freed blocks:
 /// Linux' keeps those up to 32 MB for each thread, as memory that is neither
 /// left nor held. (Locks each thread's part in turn, for a moment.)
@@ -509,13 +556,24 @@ fn field(text: &[u8], name: &[u8]) -> Option<u64> {
 /// say. Free pages alone are few on a healthy Mac: those not used lately and
 /// those a program marked as unneeded make way too. (The free ones include
 /// the "speculative" ones, read ahead and never used.)
+///
+/// A program that asks often gets the same answer again for up to about a
+/// second (`rate_limit_host_statistics` in XNU's osfmk/kern/host.c). So what
+/// this process has taken or given back since an answer first came is
+/// reckoned in. It came late itself when another program had asked before:
+/// then this can be out by what we did in that second, which on a Mac means
+/// some swapping at worst.
 #[cfg(target_os = "macos")]
 pub fn memory() -> Option<u64> {
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicU32, AtomicU64};
     // Asked for once: every call would count another reference to it.
     static HOST: AtomicU32 = AtomicU32::new(0);
+    // The last new answer, in pages, and in the lower half this process' own
+    // memory when it came.
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let seen = SEEN.load(Ordering::Relaxed);
     // SAFETY: the structure and its size, as this call takes them.
-    unsafe {
+    let left = unsafe {
         if HOST.load(Ordering::Relaxed) == 0 {
             #[allow(deprecated)] // (libc names another crate for it.)
             HOST.store(libc::mach_host_self(), Ordering::Relaxed);
@@ -526,9 +584,18 @@ pub fn memory() -> Option<u64> {
         if libc::host_statistics64(HOST.load(Ordering::Relaxed), libc::HOST_VM_INFO64, at, &mut len) != libc::KERN_SUCCESS {
             return None;
         }
-        let pages = now.free_count as u64 + now.inactive_count as u64 + now.purgeable_count as u64;
-        Some(pages * page() as u64)
-    }
+        now.free_count as u64 + now.inactive_count as u64 + now.purgeable_count as u64
+    };
+    let page = page() as u64;
+    let own = own() / page;
+    let then = if seen >> 32 == left {
+        seen & u32::MAX as u64
+    } else {
+        // (Unless another thread has put a newer one there meanwhile.)
+        let _ = SEEN.compare_exchange(seen, left << 32 | own, Ordering::Relaxed, Ordering::Relaxed);
+        own
+    };
+    Some((left + then).saturating_sub(own) * page)
 }
 
 /// The memory this process holds itself, in bytes, without files' pages.
