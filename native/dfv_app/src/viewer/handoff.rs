@@ -326,12 +326,14 @@ mod tests {
     #[test]
     fn which_refusals_go_to_python() {
         use dfv_engine::{messages, Error, ErrorKind};
-        assert!(goes_to_python(&Error::unreadable("This JPEG layout isn't read here yet.", Vec::<String>::new()).fallback()));
-        assert!(goes_to_python(&Error::new(ErrorKind::TooBig, "too big").fallback()));
+        // (Said here, not with the engine's own method, which P5-9 takes away.)
+        let left = |e: Error| Error { needs_fallback: true, ..e };
+        assert!(goes_to_python(&left(Error::unreadable("This JPEG layout isn't read here yet.", Vec::<String>::new()))));
+        assert!(goes_to_python(&left(Error::new(ErrorKind::TooBig, "too big"))));
         assert!(!goes_to_python(&Error::unreadable("x", Vec::<String>::new())));
-        assert!(!goes_to_python(&Error::unreadable(messages::NOT_A_PICTURE, Vec::<String>::new()).fallback()));
-        assert!(!goes_to_python(&Error::damaged("This PNG file is damaged.").fallback()));
-        assert!(!goes_to_python(&Error::new(ErrorKind::FileNotFound, messages::GONE).fallback()));
+        assert!(!goes_to_python(&left(Error::unreadable(messages::NOT_A_PICTURE, Vec::<String>::new()))));
+        assert!(!goes_to_python(&left(Error::damaged("This PNG file is damaged."))));
+        assert!(!goes_to_python(&left(Error::new(ErrorKind::FileNotFound, messages::GONE))));
         // A kind this version drops is said so here (PHASE5_DESIGN 4.10, P5-8).
         for k in dfv_engine::Kind::ALL.into_iter().filter(|k| k.dropped()) {
             assert!(!goes_to_python(&dfv_engine::rare::dropped_kind(k)), "{k:?}");

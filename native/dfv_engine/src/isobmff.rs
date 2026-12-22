@@ -218,6 +218,15 @@ pub enum Colour {
     Other(FourCc),
 }
 
+/// What of an `nclx` says how YCbCr becomes RGB ([`Heif::nclx`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Nclx {
+    pub primaries: u16,
+    pub transfer: u16,
+    pub matrix: u16,
+    pub full_range: bool,
+}
+
 /// What an `hvcC` box says of its HEVC stream (HEVCDecoderConfigurationRecord).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HvcC {
@@ -672,6 +681,18 @@ impl<'a> Heif<'a> {
     /// for a reader that needs only its head. Every extent is checked as
     /// [`Heif::item_data`] checks it; only `most` bytes are copied.
     pub fn item_data_head(&self, id: u32, most: usize) -> Result<Vec<u8>, Bad> {
+        let mut out = Vec::new();
+        for (from, to) in self.item_ranges(id)? {
+            let take = (to - from).min(most - out.len());
+            out.extend_from_slice(&self.data[from..from + take]);
+        }
+        Ok(out)
+    }
+
+    /// Where item `id`'s data lies in the file: its extents in order, each
+    /// from its first byte to the one after its last, checked as
+    /// [`Heif::item_data`] says.
+    pub fn item_ranges(&self, id: u32) -> Result<Vec<(usize, usize)>, Bad> {
         let Some(item) = self.item(id) else { return bad(format!("no item {id}")) };
         if item.data_reference != 0 {
             return bad(format!("item {id}'s data is in another file"));
@@ -684,7 +705,7 @@ impl<'a> Heif<'a> {
             },
             m => return bad(format!("item {id}'s data is built by construction method {m}")),
         };
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(item.extents.len());
         let mut total = 0u64;
         for &(offset, length) in &item.extents {
             let end = if length == 0 { Some(size as u64) } else { offset.checked_add(length) };
@@ -696,8 +717,7 @@ impl<'a> Heif<'a> {
             if total > size as u64 {
                 return bad(format!("item {id}'s extents add up to more than the {size} bytes they lie in"));
             }
-            let take = (to - from).min(most - out.len());
-            out.extend_from_slice(&self.data[base + from..base + from + take]);
+            out.push((base + from, base + to));
         }
         Ok(out)
     }
@@ -753,6 +773,23 @@ impl<'a> Heif<'a> {
             }
         }
         None
+    }
+
+    /// Item `id`'s `nclx` (its last one); a grid with none takes its first
+    /// tile's, as [`Heif::icc`] does. None: neither has one.
+    pub fn nclx(&self, id: u32) -> Option<Nclx> {
+        let of = |id: u32| {
+            self.properties_of(id).into_iter().rev().find_map(|(p, _)| match p {
+                Property::Colr(Colour::Nclx { primaries, transfer, matrix, full_range }) => {
+                    Some(Nclx { primaries: *primaries, transfer: *transfer, matrix: *matrix, full_range: *full_range })
+                }
+                _ => None,
+            })
+        };
+        of(id).or_else(|| {
+            let grid = self.item(id).is_some_and(|i| i.kind == *b"grid");
+            grid.then(|| self.references_from(b"dimg", id).first().and_then(|&t| of(t))).flatten()
+        })
     }
 }
 

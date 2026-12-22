@@ -8,7 +8,8 @@
 //! Python's pixels and facts (libjpeg-turbo on both sides: exact, though the
 //! design's pass mark is 2 levels), its warning, `how` and error text,
 //! whichever of its readers had the file (libvips, then Pillow or
-//! imagecodecs). CMYK waits for reference D2 (`jpeg_cmyk.jpg`, tests/jpeg.rs).
+//! imagecodecs). And CMYK and YCCK (`make_cmyk_p57`): with a press profile of
+//! their own, none, or one libvips does not take, exact too.
 //!
 //! Run `.venv\Scripts\python.exe native\dfv_engine\tests\fixtures\make.py`
 //! first; the tests fail if the folder is missing.
@@ -21,9 +22,12 @@ use dfv_engine::{Kind, Store};
 
 #[test]
 fn every_rare_jpeg_fixture_as_python() {
-    let list = fixture::named(&["jpeg_arith", "jpeg_lossless", "jpeg_12bit", "jpeg_two_components", "jpeg_sof", "jpeg_scans_42", "jpeg_scans_440", "garbage.jpg"]);
+    let list = fixture::named(&[
+        "jpeg_arith", "jpeg_lossless", "jpeg_12bit", "jpeg_two_components", "jpeg_sof", "jpeg_cmyk", "jpeg_scans_42", "jpeg_scans_440",
+        "garbage.jpg",
+    ]);
     let read = fixture::check_all(&list, Kind::Jpeg, |_| Want::Python { tolerance: 0 });
-    assert!(read.len() >= 74, "only {} rare JPEG fixtures", read.len());
+    assert!(read.len() >= 111, "only {} rare JPEG fixtures", read.len());
     let how = |name: &str| list.iter().find(|(n, _)| n == name).and_then(|(_, e)| e.get("how").and_then(|h| h.str()).map(str::to_string));
     // Each of Python's roads is taken by some of them.
     for (name, road) in [
@@ -40,6 +44,9 @@ fn every_rare_jpeg_fixture_as_python() {
         ("jpeg_arith_turn6.jpg", Some("JPEG via Pillow")),
         ("jpeg_lossless_turn6.jpg", Some("JPEG via libvips")),
         ("jpeg_12bit_turn3.jpg", Some("JPEG via imagecodecs")),
+        ("jpeg_cmyk.jpg", Some("JPEG via libvips")),
+        ("jpeg_cmyk_ycck_press.jpg", Some("JPEG via libvips")),
+        ("jpeg_cmyk_arith.jpg", Some("JPEG via Pillow")),
         ("jpeg_sof5.jpg", None),
         ("garbage.jpg", None),
         // The hundredth warning of libjpeg's is libvips' error.

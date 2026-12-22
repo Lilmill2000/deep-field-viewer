@@ -26,17 +26,29 @@
 //! - JPEG pieces (compression 7) as libtiff's JPEG codec decodes them, with
 //!   JPEGTables: libjpeg-turbo (`tiff::jpeg::turbo_piece`), YCbCr to RGB for a
 //!   YCbCr page (libvips sets `JPEGCOLORMODE_RGB`), grey as it is;
+//! - CMYK (JPEG pieces too: the components as they are, the planes apart or
+//!   not), by the page's own profile or libvips' (`colour::cmyk`), whose word
+//!   on the profile is the load's warning: 8- and 16-bit unsigned samples as
+//!   they are, any other type cut to 8 bits first (`uchar`: a float of 0 to
+//!   1 is all but no ink, and Python shows it so). With alpha or any fifth
+//!   sample the load fails, and the whole-TIFF read has it, the plain way;
+//! - separated pages that are not CMYK (an InkSet other than 1, or fewer than
+//!   four samples): "multiband", which `_to_srgb8` shows as the first three
+//!   samples, or the first alone as grey, `>> 8` for up to four 16-bit
+//!   unsigned ones and cut to 8 bits for the rest;
+//! - more than 32 bits a sample: "samples out of range" at the header, and
+//!   the whole-TIFF read has it;
 //! - more than one sample a pixel at fewer than 8 bits: libvips refuses it
 //!   at the header ("samples_per_pixel not a whole number of bytes"), and
 //!   the whole-TIFF read has it.
 //!
 //! Then `_to_srgb8`: alpha laid on PAGE (white) in the image's own numbers,
 //! `(c * a + max * (max - a)) / max` in whole numbers; 16-bit samples
-//! `>> 8`; one band made three. The header: `bits` 8 or 16 (libvips' uchar
-//! or ushort), `grey` when one band is left besides alpha, the ppi as
-//! libvips takes it from libtiff (single precision, per millimetre, then
-//! `round(xres * 25.4, 4)` when over 26), the orientation 2 to 8, how
-//! "TIFF via libvips", streamable.
+//! `>> 8`; one band made three. The header: `bits` 8, 16 or 32 (libvips'
+//! chars, its shorts, the rest), `grey` when one band is left besides alpha,
+//! the ppi as libvips takes it from libtiff (single precision, per
+//! millimetre, then `round(xres * 25.4, 4)` when over 26), the orientation 2
+//! to 8, how "TIFF via libvips", streamable.
 //!
 //! The strips are decoded as libtiff decodes them, from the byte counts it
 //! goes by (`libtiff.rs`: the file's, or its own where the file's can't
@@ -63,11 +75,13 @@
 //! nobody is told of: here it is as far as it decoded, then zeros, with
 //! `DAMAGED_PART`.
 //!
-//! Not followed here (left for later, `needs_fallback`): CMYK (waiting on
-//! the colour table road, 4.8), CIELab and the other colour models, fax
-//! (CCITT) and WebP compression, JPEG pieces on an RGB page or with alpha
-//! or planes apart, grey below 8 bits with alpha, MinIsWhite with alpha, 16-bit
-//! YCbCr, palettes with extra samples.
+//! Not followed here (left for later, `needs_fallback`): CIELab and the other
+//! colour models, fax (CCITT) and WebP compression, JPEG pieces on an RGB page
+//! or with alpha, or of YCbCr planes apart, grey below 8 bits with alpha,
+//! MinIsWhite with alpha, 16-bit YCbCr, palettes with extra samples; and of
+//! separated pages: associated alpha (libvips divides the inks by it), an
+//! InkSet tag libtiff passes over, JPEG pieces of 2 or more than 4 inks
+//! together, or of samples that are not 8-bit unsigned.
 
 use std::fs::File;
 use std::path::PathBuf;
@@ -77,10 +91,11 @@ use std::sync::{Arc, Mutex};
 use super::ifd::{FileSource, Ifd, Numbers, Source};
 use super::jpeg::{self as tiff_jpeg, Colour, Fit};
 use super::libtiff::{self, Counts};
-use super::samples::{Dtype, Num};
+use super::samples::{self, Dtype, Num};
 use super::strips::Codec;
 use super::{facts, later, spec_for, whole, Page, PieceData, Pieces, Spec};
 use crate::budget::{available_ram, Budget};
+use crate::colour::cmyk::Inks;
 use crate::error::Error;
 use crate::first_look::open_failed;
 use crate::jpeg::rare;
@@ -115,6 +130,14 @@ enum Colours {
     /// Indices into a colour map: `table` holds red, green and blue, `n`
     /// entries each, already as libvips scales them; `mono`: one band.
     Palette { table: Vec<u16>, n: usize, mono: bool },
+    /// Four inks, brought to 8-bit RGB by the page's own profile or libvips'.
+    Inks(Arc<Inks>),
+    /// Inks libvips does not take for CMYK: the first samples as they are.
+    Multiband,
+    /// Inks with alpha, or more than four: `_to_srgb8` can't lay them on the
+    /// page, and the load fails with these words (`_load_again` reads the
+    /// file whole, the plain way).
+    NoPage(String),
 }
 
 #[derive(Clone, Debug)]
@@ -134,6 +157,7 @@ impl Model {
         match &self.colours {
             Colours::Grey { .. } => 1,
             Colours::Palette { mono: true, .. } => 1,
+            Colours::Multiband => self.spp,
             _ => 3,
         }
     }
@@ -216,9 +240,17 @@ pub(super) fn plan(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header, budge
     if !jpeg && Codec::from_tiff(p.compression).is_none() {
         return Err(Refused::Later(format!("compression {} is not followed here", p.compression)));
     }
-    if spp > 1 && bits < 8 {
+    if bits > 32 {
+        return Err(Refused::Header("tiff2vips: samples out of range".into()));
+    }
+    if (spp > 1 || p.photometric == 5) && bits < 8 {
         // rtiff_parse_copy's check (found with libvips 8.18).
         return Err(Refused::Header("tiff2vips: samples_per_pixel not a whole number of bytes".into()));
+    }
+    let planes = if p.planar == 2 && spp > 1 { spp } else { 1 };
+    if planes > 1 && dt == (Dtype { num: Num::F, size: 2 }) {
+        // Its planes are put together as if they were 32-bit floats: noise.
+        return Err(Refused::Later("16-bit floats with their planes apart, which libvips reads wrongly".into()));
     }
     let alpha_at = f.alpha.map(|a| a as usize);
     let alpha = alpha_at.map(|a| (a, f.premultiplied));
@@ -276,31 +308,49 @@ pub(super) fn plan(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header, budge
             }
             Colours::Three
         }
-        5 => return Err(Refused::Later("CMYK waits for the colour table road (PHASE5_DESIGN 4.8)".into())),
+        5 => {
+            let cmyk = spp >= 4 && inkset(src, ifd)? == 1;
+            if cmyk && spp > 4 {
+                // libvips takes any fifth sample for alpha, and PAGE's three
+                // colours do not fit the inks.
+                Colours::NoPage(format!("linear: vector must have 1 or {} elements", spp - 1))
+            } else if p.extrasamples.contains(&1) {
+                return Err(Refused::Later("inks with associated alpha".into()));
+            } else if cmyk {
+                Colours::Inks(Arc::new(Inks::new(p.icc.as_deref()).map_err(Refused::Error)?))
+            } else {
+                Colours::Multiband
+            }
+        }
         other => return Err(Refused::Later(format!("photometric interpretation {other}"))),
     };
     let mut road = if jpeg {
-        let ok = matches!((p.photometric, spp), (1, 1) | (6, 3)) && (spp == 1 || p.planar == 1);
+        let ok = match (p.photometric, spp / planes) {
+            (1, _) => spp == 1,
+            (6, comps) => comps == 3,
+            // (Four components are what libvips asks of a JPEG tile of inks.)
+            (5, comps) => dt == Dtype::U8 && (comps == 4 || (matches!(comps, 1 | 3) && !p.tiled())),
+            _ => false,
+        };
         if !ok {
-            return Err(Refused::Later("JPEG pieces on a page other than grey or YCbCr".into()));
+            return Err(Refused::Later("JPEG pieces on a page other than grey, YCbCr or CMYK".into()));
         }
         let tables = match ifd.value(src, 347) {
             Ok(super::ifd::Value::Bytes(b)) => Some(b),
             _ => None,
         };
         let colour = if p.photometric == 6 { Colour::Ycc } else { Colour::Rgb };
-        Some(JpegRoad { tables, colour, bands: spp as u8, sampling: None, said: None }) // (its sampling below)
+        Some(JpegRoad { tables, colour, bands: (spp / planes) as u8, sampling: None, said: None }) // (its sampling below)
     } else {
         None
     };
     let model = Model { colours, wide, spp, alpha };
-    let planes = if p.planar == 2 && spp > 1 { spp } else { 1 };
     let spec = if jpeg {
         Spec {
             codec: Codec::Jpeg,
             dtype: Dtype::U8,
             bits: 8,
-            spp,
+            spp: spp / planes,
             little: p.little,
             predictor: 1,
             reverse: false,
@@ -323,7 +373,11 @@ pub(super) fn plan(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header, budge
     header.width = uw;
     header.height = uh;
     header.turn = turn;
-    header.bits = if model.wide { 16 } else { 8 };
+    header.bits = match (dt.size, dt.num) {
+        (1, _) => 8,
+        (2, Num::U | Num::I) => 16,
+        _ => 32, // (libvips' 16-bit floats are 32-bit ones)
+    };
     header.grey = model.bands() == 1;
     header.icc = p.icc.clone();
     header.ppi = libvips_ppi(src, ifd);
@@ -365,6 +419,16 @@ pub(super) fn plan(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header, budge
         how: Mutex::new(None),
     };
     Ok((header, Plan::Whole { decode: Box::new(decode), scratch: turned + task * tasks as u128 }))
+}
+
+/// InkSet (tag 332) as libtiff has it: 1 (CMYK) when the file says nothing.
+fn inkset(src: &FileSource, ifd: &Ifd) -> Result<u64, Refused> {
+    match ifd.numbers(src, 332) {
+        Ok(Numbers::Absent) => Ok(1),
+        Ok(Numbers::Whole(v)) if v.len() == 1 && v[0] <= u16::MAX as u64 => Ok(v[0]),
+        Ok(_) => Err(Refused::Later("its InkSet tag (332) holds a value libtiff passes over".into())),
+        Err(e) => Err(Refused::Error(Error::value(e.to_string()))),
+    }
 }
 
 /// Where a row of pieces is decoded, so that nothing is copied that need
@@ -548,8 +612,11 @@ impl Heard {
 }
 
 impl Whole for VipsTiff {
-    fn decode(&self, out: &mut [u8], _cancel: &AtomicI32, workers: usize) -> Result<Option<String>, Error> {
-        match self.read(out, workers)? {
+    fn decode(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize) -> Result<Option<String>, Error> {
+        if let Colours::NoPage(why) = &self.model.colours {
+            return self.load_again(out, why);
+        }
+        match self.read(out, cancel, workers)? {
             Ok(heard) => Ok(self.warning(heard)),
             Err(why) => self.load_again(out, &why),
         }
@@ -564,8 +631,9 @@ impl VipsTiff {
     /// Every row of pieces decoded and brought to 8-bit RGB into `out`
     /// (stored rows), a row of pieces a task. Inner Err: libtiff's words for
     /// the first strip (top to bottom, as libvips reads) that failed. Ok:
-    /// what was warned of.
-    fn read(&self, out: &mut [u8], workers: usize) -> Result<Result<Heard, String>, Error> {
+    /// what was warned of. `cancel` is looked at before every row of pieces
+    /// and, as bringing inks to RGB takes its time, before every row.
+    fn read(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize) -> Result<Result<Heard, String>, Error> {
         let data = Arc::new(Mapped::open(&self.file, self.ram, "TIFF")?);
         let pieces = Pieces {
             data: PieceData::Mapped(data),
@@ -589,6 +657,7 @@ impl VipsTiff {
         let failed: Mutex<Option<(usize, String)>> = Mutex::new(None);
         let heard = Mutex::new(Heard::default());
         let no_memory = AtomicBool::new(false);
+        let cancelled = || cancel.load(Ordering::Relaxed) != 0;
         std::thread::scope(|scope| {
             for _ in 0..workers.max(1).min(chunks).min(self.tasks) {
                 scope.spawn(|| {
@@ -596,7 +665,7 @@ impl VipsTiff {
                     loop {
                         let next = work.lock().unwrap_or_else(|p| p.into_inner()).next();
                         let Some((r, dst)) = next else { return };
-                        if no_memory.load(Ordering::Relaxed) {
+                        if no_memory.load(Ordering::Relaxed) || cancelled() {
                             return;
                         }
                         // Rows past a failure are not needed (libvips stops there).
@@ -621,6 +690,9 @@ impl VipsTiff {
                                 }
                                 if self.straight != Straight::Picture {
                                     for (y, d) in dst.chunks_exact_mut(row_out).enumerate().take(rows) {
+                                        if cancelled() {
+                                            return;
+                                        }
                                         self.row(&raw[y * w * px..(y + 1) * w * px], d);
                                     }
                                 }
@@ -637,6 +709,9 @@ impl VipsTiff {
                 });
             }
         });
+        if cancelled() {
+            return Err(Error::cancelled());
+        }
         if no_memory.into_inner() {
             return Err(Error::memory(messages::NO_MEMORY_TO_READ));
         }
@@ -787,7 +862,54 @@ impl VipsTiff {
 
     /// One row of decoded samples to 8-bit RGB.
     fn row(&self, src: &[u8], dst: &mut [u8]) {
-        to_rgb(&self.model, self.spec.dtype.size, src, dst);
+        let dt = self.spec.dtype;
+        match &self.model.colours {
+            Colours::Inks(inks) if dt == Dtype::U8 => inks.rgb8(src, false, dst),
+            Colours::Inks(inks) if dt == Dtype::U16 => inks.rgb16(src, dst),
+            Colours::Inks(inks) => {
+                // `vips_colour_code_build` casts to uchar what is not 16-bit.
+                const PART: usize = 256;
+                let mut cut = [0u8; PART * 4];
+                for (s, d) in src.chunks(PART * 4 * dt.size).zip(dst.chunks_mut(PART * 3)) {
+                    for (s, c) in s.chunks_exact(dt.size).zip(&mut cut) {
+                        *c = uchar(dt, s);
+                    }
+                    inks.rgb8(&cut[..d.len() / 3 * 4], false, d);
+                }
+            }
+            Colours::Multiband => multiband(dt, self.model.spp, src, dst),
+            _ => to_rgb(&self.model, dt.size, src, dst),
+        }
+    }
+}
+
+/// libvips' `cast("uchar")` of a sample: cut to 0 to 255, then towards zero;
+/// 0 for what is not a number. A 32-bit unsigned number goes through a signed
+/// one, so 2^31 and more give 0, and a 16-bit float that is not a number is
+/// an infinity by the time it gets here (`half_2_float`).
+fn uchar(dt: Dtype, s: &[u8]) -> u8 {
+    match (dt.num, dt.size) {
+        (Num::U, 1) => s[0],
+        (Num::U, 4) => i32::from_le_bytes([s[0], s[1], s[2], s[3]]).clamp(0, 255) as u8,
+        (Num::F, 2) if s[1] & 0x7C == 0x7C => if s[1] < 0x80 { 255 } else { 0 },
+        _ => samples::value(dt, s) as u8,
+    }
+}
+
+/// `_to_srgb8` on libvips' "multiband" image of `spp` samples a pixel:
+/// `colourspace` takes up to four 16-bit unsigned ones for grey or RGB
+/// (`>> 8`), and leaves the rest or fails, which Python passes over; then
+/// the cast, and the first three bands or the first one three times.
+fn multiband(dt: Dtype, spp: usize, src: &[u8], dst: &mut [u8]) {
+    let one = |s: &[u8]| if dt == Dtype::U16 && spp <= 4 { s[1] } else { uchar(dt, s) };
+    for (px, d) in src.chunks_exact(spp * dt.size).zip(dst.chunks_exact_mut(3)) {
+        if spp < 3 {
+            d.fill(one(px));
+        } else {
+            for (s, d) in px.chunks_exact(dt.size).zip(d) {
+                *d = one(s);
+            }
+        }
     }
 }
 
@@ -819,6 +941,8 @@ fn to_rgb(m: &Model, size: usize, src: &[u8], dst: &mut [u8]) {
                     *ck = sample(px, k);
                 }
             }
+            // (`row` and `decode` have these.)
+            Colours::Inks(_) | Colours::Multiband | Colours::NoPage(_) => {}
             Colours::Palette { table, n, .. } => {
                 let at = (sample(px, 0) as usize).min(n - 1);
                 for (k, ck) in c.iter_mut().enumerate() {
@@ -865,6 +989,9 @@ impl VipsTiff {
         said.extend(self.stored.said.map(str::to_string));
         said.extend(self.jpeg.as_ref().and_then(|j| j.said.clone()));
         said.extend(self.palette_said.map(str::to_string));
+        if let Colours::Inks(inks) = &self.model.colours {
+            said.extend(inks.said().map(str::to_string)); // (heard as the picture is brought to sRGB)
+        }
         said.extend(heard.told.or(heard.first).map(|(_, l)| l));
         if said.is_empty() {
             return None;

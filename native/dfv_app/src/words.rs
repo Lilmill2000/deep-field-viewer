@@ -2,9 +2,36 @@
 //! The usage problems are the `{problem}` of `usage`; the texts are the
 //! design's, word for word.
 
+use std::ffi::OsString;
+use std::path::Path;
+
+use dfv_engine::export::extra::TABLE;
+use dfv_engine::export::formats;
+
+/// The name to type to start this program: its own file's.
+pub fn program() -> String {
+    typed(std::env::args_os().next())
+}
+
+/// `first`, the program as it was started, without its folder and without
+/// Windows' ".exe" (or its console helper's ".com"); quoted if it has a space.
+fn typed(first: Option<OsString>) -> String {
+    let path = first.unwrap_or_default();
+    let path = Path::new(&path);
+    let ending = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("com"));
+    let name = if ending { path.file_stem() } else { path.file_name() };
+    let name = name.map_or("dfv_app".into(), |n| n.to_string_lossy());
+    if name.contains(' ') {
+        format!("\"{name}\"")
+    } else {
+        name.into_owned()
+    }
+}
+
 /// The whole usage error line (exit 2, stderr).
 pub fn usage(problem: &str) -> String {
-    format!("dfv_app: {problem}. See dfv_app --help.")
+    let p = program();
+    format!("{p}: {problem}. See {p} --help.")
 }
 
 // --- Usage problems (§3.3) -------------------------------------------------
@@ -84,14 +111,49 @@ pub fn bad_colour(v: &str) -> String {
     format!("--colour must be auto or srgb, not '{v}'")
 }
 
-pub fn bad_format(v: &str) -> String {
-    format!(
-        "--format must be one of jpeg, png, tiff, webp, jxl, avif, jp2, jxr, gif, bmp, tga, qoi, ppm, fits, pdf, ico, not '{v}'"
-    )
+/// `opt`: `--format` or `--to`.
+pub fn bad_format(opt: &str, v: &str) -> String {
+    format!("{opt} must be one of {}, not '{v}'", format_keys().join(", "))
 }
 
 pub fn format_from_name(name: &str) -> String {
     format!("can't tell the format from the name '{name}': add --format")
+}
+
+// The switches of PHASE6_DESIGN 5.2 and 6.
+
+pub fn bad_depth(v: &str) -> String {
+    format!("--depth must be 8, not '{v}'")
+}
+
+pub fn bad_page(v: &str) -> String {
+    format!("--page must be a whole number, 1 or more, not '{v}'")
+}
+
+/// `convert`'s `--raw`.
+pub fn bad_raw(v: &str) -> String {
+    format!("--raw must be preview, not '{v}'")
+}
+
+pub fn bad_if_exists(v: &str) -> String {
+    format!("--if-exists must be skip, rename or replace, not '{v}'")
+}
+
+pub fn convert_needs_any() -> String {
+    "convert needs pictures or folders to read".into()
+}
+
+pub fn to_and_out() -> String {
+    "--to and --out go together: a format, and a folder to save in".into()
+}
+
+pub fn format_and_to() -> String {
+    "--format and --to can't be used together".into()
+}
+
+/// An option for many files without `--to` and `--out`.
+pub fn many_only(opt: &str) -> String {
+    format!("{opt} needs --to and --out")
 }
 
 // Not listed in §3.3: a file name too many, and the hidden test options' values.
@@ -104,34 +166,54 @@ pub fn bad_test_bytes(opt: &str, v: &str) -> String {
     format!("{opt} must be a whole number of bytes, not '{v}'")
 }
 
+pub fn webp_refuse_webp_only() -> String {
+    "--test-webp-refuse is for WebP only".into()
+}
+
 pub fn bad_test_workers(v: &str) -> String {
     format!("--test-workers must be a whole number from 1 to 1024, not '{v}'")
 }
 
 // --- Help and version (§3.3) -------------------------------------------------
 
-pub const HELP: &str = "\
+/// The keys of `--format` and `--to`: 1.1.0's sixteen, and each newer format
+/// once its writer is built.
+fn format_keys() -> Vec<&'static str> {
+    TABLE.iter().map(|r| r.key).filter(|key| formats::save(key).is_some()).collect()
+}
+
+pub fn help() -> String {
+    let p = program();
+    let keys: Vec<String> = format_keys().chunks(12).map(|line| line.join(", ")).collect();
+    let keys = keys.join(",\n  ");
+    format!(
+        "\
 Deep Field Viewer, native command line.
 
 Usage:
-  dfv_app convert <in> <out> [--format KEY] [--quality N] [--lossless]
-                  [--subsampling 444|422|420] [--size WxH]
-                  [--crop X,Y,W,H | --box CX,CY,W,H] [--angle DEG]
-                  [--ppi N] [--linear] [--colour auto|srgb] [--trace]
-  dfv_app decode <in> --raw <out.raw> [--trace]
-  dfv_app info <in> [--json] [--trace]
-  dfv_app --help | -h
-  dfv_app --version
+  {p} convert <in> <out> [--format KEY] [--quality N] [--lossless]
+      [--subsampling 444|422|420] [--size WxH]
+      [--crop X,Y,W,H | --box CX,CY,W,H] [--angle DEG]
+      [--ppi N] [--linear] [--colour auto|srgb] [--depth 8]
+      [--page N] [--raw preview] [--remove-location] [--remove-details]
+      [--trace]
+  {p} convert <files or folders>... --to KEY --out FOLDER [--recurse]
+      [--if-exists skip|rename|replace] [any option above but --format]
+  {p} decode <in> --raw <out.raw> [--trace]
+  {p} info <in> [--json] [--trace]
+  {p} formats [--json]
+  {p} --help | -h
+  {p} --version
 
-convert   saves the picture <in> as <out>, as Deep Field Viewer's Save does.
+convert   saves the picture <in> as <out>, as Deep Field Viewer's Save does;
+          with --to and --out, many pictures into one folder.
 decode    writes the decoded pixels of <in> to <out.raw> (8-bit RGB), with
           a .json beside it (and a .icc when the picture has a profile).
 info      tells what <in> is, from its header, without decoding it.
+formats   lists the kinds of pictures, and what can be done with each.
 
 Options of convert:
-  --format KEY         jpeg, png, tiff, webp, jxl, avif, jp2, jxr, gif, bmp,
-                       tga, qoi, ppm, fits, pdf or ico (default: from <out>'s
-                       extension)
+  --format KEY         the format to save in (default: from <out>'s extension)
   --quality N          1 to 100 (default: the format's own, JPEG 95)
   --lossless           lossless, for the formats that have it
   --subsampling S      JPEG colour subsampling: 444 (default), 422 or 420
@@ -145,15 +227,38 @@ Options of convert:
   --linear             average in linear light when shrinking
   --colour auto|srgb   auto keeps the picture's colour profile (default);
                        srgb converts to sRGB (--color works too)
+  --depth 8            save 8 bits a channel, also where the picture and the
+                       format have more
+  --page N             the page to save, of a file with several (the first
+                       is 1)
+  --raw preview        save the camera's own JPEG inside a RAW file, not the
+                       sensor's data
+  --remove-location    leave out where the picture was taken
+  --remove-details     leave out all EXIF, XMP and IPTC data, the location
+                       too
+
+Many pictures at once:
+  --to KEY             the format to save them in
+  --out FOLDER         the folder to save them in
+  --recurse            go into the folders inside the folders given, too
+  --if-exists WHAT     when a file of the new name is there: skip the picture,
+                       rename (save it beside that file; the default) or
+                       replace
+
+KEY is one of:
+  {keys}
 
 Other options:
-  --json               info: print the facts as one line of JSON
+  --json               info: print the facts as one line of JSON; formats:
+                       print the list as JSON
   --trace              print timings as one line of JSON, last
   --                   ends the options (for file names starting with -)
 
-Exit codes: 0 done, 1 the picture could not be opened, read or saved,
-2 usage error, 3 not yet done by this tool, 4 cancelled.
-";
+Exit codes: 0 done, 1 the picture (or one of many) could not be opened, read
+or saved, 2 usage error, 3 not yet done by this tool, 4 cancelled.
+"
+    )
+}
 
 /// `dfv_app {version} (dfv_core {a.b})`.
 pub fn version() -> String {
@@ -167,6 +272,11 @@ pub fn version() -> String {
 }
 
 // --- Not yet (Appendix A.3, exit 3) ----------------------------------------
+
+/// A switch, or a command, whose work isn't built.
+pub fn not_yet(what: &str) -> String {
+    format!("Not yet: this tool can't {what} yet.")
+}
 
 /// A.3 row 1: a format the native code does not write.
 pub fn not_yet_format(fmt_name: &str) -> String {
@@ -299,6 +409,22 @@ pub fn not_yet_colour(profile: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_program_by_its_own_file_name() {
+        for (started, name) in [
+            ("dfv_app", "dfv_app"),
+            ("dfv_app.exe", "dfv_app"),
+            ("bin/dfv_app.EXE", "dfv_app"),
+            ("some folder/Deep Field Viewer.com", "\"Deep Field Viewer\""),
+            ("/opt/deep-field-viewer-2.0", "deep-field-viewer-2.0"),
+            ("", "dfv_app"),
+        ] {
+            assert_eq!(typed(Some(started.into())), name, "{started}");
+        }
+        assert_eq!(typed(None), "dfv_app");
+        assert_eq!(usage("x"), format!("{0}: x. See {0} --help.", program()));
+    }
 
     #[test]
     fn success_line_as_the_window_writes_it() {

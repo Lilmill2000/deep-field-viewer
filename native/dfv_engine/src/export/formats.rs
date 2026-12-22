@@ -10,6 +10,7 @@
 
 use std::path::Path;
 
+use super::extra;
 use crate::error::Error;
 use crate::text::{round_half_even, size_words, thousands};
 use crate::RAM_SHARE;
@@ -66,7 +67,7 @@ impl SaveFormat {
     }
 }
 
-const fn row(key: &'static str, label: &'static str, ext: &'static str, saver: &'static str) -> SaveFormat {
+pub(super) const fn row(key: &'static str, label: &'static str, ext: &'static str, saver: &'static str) -> SaveFormat {
     SaveFormat {
         key,
         label,
@@ -165,9 +166,10 @@ pub static SAVE: [SaveFormat; 16] = [
     SaveFormat { note: "Shrunk onto a square 256 px icon.", ..row("ico", "ICO (Windows icon)", ".ico", "array") },
 ];
 
-/// `formats.SAVE[key]`.
+/// `formats.SAVE[key]`, or the row of a format that 1.1.0 didn't have, once
+/// its writer is built.
 pub fn save(key: &str) -> Option<&'static SaveFormat> {
-    SAVE.iter().find(|f| f.key == key)
+    SAVE.iter().find(|f| f.key == key).or_else(|| extra::more(|f| f.key == key))
 }
 
 /// `formats.EXT_TO_KEY` (formats.py:2327-2329), in its order.
@@ -199,6 +201,9 @@ pub const EXT_TO_KEY: [(&str, &str); 25] = [
     (".hdp", "jxr"),
 ];
 
+/// More names for what `SAVE` and `extra::MORE` write.
+const MORE_EXTS: [(&str, &str); 4] = [(".heif", "heic"), (".pnm", "ppm"), (".dib", "bmp"), (".apng", "png")];
+
 /// Formats libvips writes a strip at a time, however big (formats.py:2331).
 pub const STREAMED: [&str; 3] = ["tiff", "png", "jpeg"];
 /// Formats written from the array a band at a time (formats.py:2332).
@@ -216,8 +221,10 @@ pub fn format_for_path(path: &Path) -> Option<&'static SaveFormat> {
         return None;
     }
     let ext = name[dot..].to_lowercase();
-    let key = EXT_TO_KEY.iter().find(|(e, _)| *e == ext)?.1;
-    save(key)
+    match EXT_TO_KEY.iter().chain(&MORE_EXTS).find(|(e, _)| *e == ext) {
+        Some((_, key)) => save(key),
+        None => extra::more(|f| f.ext == ext),
+    }
 }
 
 /// `formats.saver`: how a picture held in memory is written. JPEG is an

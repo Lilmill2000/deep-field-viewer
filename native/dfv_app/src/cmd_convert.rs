@@ -3,8 +3,8 @@
 //! memory as the window opens it, then `dfv_engine::export::export` saves
 //! it, as `imaging.export_image(store, out, ...)` does.
 //!
-//! 1. A format whose writer isn't built gives exit 3 before anything is
-//!    opened (A.3 row 1).
+//! 1. A format whose writer isn't built, or a switch whose work isn't, gives
+//!    exit 3 before anything is opened (A.3 row 1).
 //! 2. `Store::open`: an error is `Can't open {name}:` (exit 1), or "not yet"
 //!    when the engine leaves the picture to a fallback (exit 3).
 //! 3. The load starts on its own thread; the export follows it (JPEG and
@@ -19,15 +19,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use dfv_engine::export::{self, formats, CoreWhat, NotYet, Refusal, Request};
-use dfv_engine::{plain_words, worker_count, Budget, Doing, Frame, Store};
+use dfv_engine::{plain_words, Budget, Doing, Frame, Store};
 
-use crate::args::{self, Colour, Convert};
+use crate::args::{Colour, Convert};
 use crate::cmd_decode::{cancel_asked, failure, name_of};
 use crate::trace::{ms, Trace};
 use crate::{console, json, words, EXIT_CANCELLED, EXIT_DONE, EXIT_FAILED, EXIT_NOT_YET};
 
-/// The engine's request for these arguments.
-fn request(c: &Convert, fmt: &'static formats::SaveFormat) -> Request {
+/// The engine's request for these arguments, on `threads` threads.
+fn request(c: &Convert, fmt: &'static formats::SaveFormat, threads: usize) -> Request {
     let (hs, vs) = c.subsampling.factors();
     Request {
         fmt,
@@ -43,7 +43,7 @@ fn request(c: &Convert, fmt: &'static formats::SaveFormat) -> Request {
             Colour::Srgb => export::Colour::Srgb,
         },
         linear: c.linear,
-        threads: c.testing.workers.unwrap_or_else(worker_count),
+        threads: c.testing.workers.unwrap_or(threads),
         ram: c.testing.ram,
         bigtiff_from: c.testing.bigtiff_from.unwrap_or(formats::TIFF_CLASSIC_MAX),
         overlap: !c.testing.no_overlap,
@@ -68,7 +68,11 @@ fn not_yet_words(n: &NotYet) -> String {
     }
 }
 
-pub fn run(c: &Convert, trace: &mut Trace) -> i32 {
+/// Convert one picture and say how it went. Gives the exit code. `budget`: the
+/// memory and the threads to open it with, a share of the PC's for one of many
+/// at once (`batch`); the export runs on as many threads. What the export takes
+/// for free memory is `c.testing.ram`, else all that is free.
+pub fn run(c: &Convert, budget: Budget, trace: &mut Trace) -> i32 {
     let input = PathBuf::from(&c.input);
     let output = PathBuf::from(&c.output);
     trace.set("in", json::str(&input.to_string_lossy()));
@@ -81,12 +85,26 @@ pub fn run(c: &Convert, trace: &mut Trace) -> i32 {
     // 1. A format with no native writer: not yet, before anything is opened.
     let fmt = match formats::save(c.format) {
         Some(f) if export::WRITERS.contains(&f.key) => f,
-        _ => {
-            crate::tell(&words::not_yet_format(args::format_name(c.format)));
+        f => {
+            crate::tell(&words::not_yet_format(f.map_or(c.format, |f| f.name())));
             return EXIT_NOT_YET;
         }
     };
-    let req = request(c, fmt);
+    // The switches that E1 hands to the engine. (`--page 1`, `--depth 8` and
+    // the two removals need nothing yet: every save is of the first page, has
+    // 8 bits a channel and leaves the details out.)
+    let later = if c.page.is_some_and(|page| page > 0) {
+        Some("save a page after the first")
+    } else if c.raw_preview {
+        Some("save the camera's own JPEG of a RAW")
+    } else {
+        None
+    };
+    if let Some(what) = later {
+        crate::tell(&words::not_yet(what));
+        return EXIT_NOT_YET;
+    }
+    let req = request(c, fmt, budget.workers);
     trace.set("threads", req.threads.to_string());
     if cancel_asked() {
         crate::tell(words::CANCELLED_SAVE);
@@ -95,7 +113,7 @@ pub fn run(c: &Convert, trace: &mut Trace) -> i32 {
 
     // 2. Open.
     let t0 = Instant::now();
-    let store = match Store::open(&input, Budget::now()) {
+    let store = match Store::open(&input, budget) {
         Ok(s) => s,
         Err(e) => {
             trace.set_ms("open_ms", ms(t0, Instant::now()));

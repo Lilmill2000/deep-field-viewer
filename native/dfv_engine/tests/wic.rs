@@ -5,8 +5,8 @@
 //!   opened and loaded through `Store`: camera RAW (TIFFs a camera's name or
 //!   tags keep from being plain TIFFs, which Windows' TIFF codec reads) and
 //!   JPEG XR (P5-8: every layout, `rare/jxr.rs`) must give exactly Python's
-//!   pixels and facts; what Python reads another way (CMYK RAW) or not at
-//!   all must be needs_fallback, except a HEIC Windows can't read, which gets Python's
+//!   pixels and facts; what Python does not read
+//!   must be needs_fallback, except a HEIC Windows can't read, which gets Python's
 //!   words (`_unreadable("heif")`, PHASE5_DESIGN 4.2 and 6.1 row 12), and a
 //!   picture over the memory, Python's TooBig (6.1 row 6).
 //! - `wicraw/`: the step under `_read_wic` alone. For every file Windows
@@ -52,9 +52,10 @@ fn every_camera_raw_fixture() {
             "wic_raw_rgb.dng", "wic_raw_rgb.cr2", "wic_raw_grey.dng", "wic_raw_rgba.dng", "wic_raw_assoc.dng",
             "wic_raw_rgb16.dng", "wic_raw_grey16.dng", "wic_raw_bilevel.dng", "wic_raw_palette.dng",
             "wic_raw_subifd.nef", "wic_raw_odd.arw", "wic_raw_cut.dng",
+            // All black, or nearly: Python takes the RGBA Windows makes of the inks for inks (`wic_pixels`).
+            "wic_raw_cmyk.dng", "wic_raw_cmyka.dng",
         ],
-        // CMYK: Python lays Windows' RGBA-converted inks through _inks_to_rgb8 (not ported).
-        &["wic_raw_cmyk.dng"],
+        &[],
     );
 }
 
@@ -142,12 +143,13 @@ fn too_big_for_the_memory_is_pythons_too_big() {
 }
 
 /// The layouts `wic::target` must follow: one file of each.
-const MUST_READ: [&str; 32] = [
+const MUST_READ: [&str; 34] = [
     "bmp_32.bmp", "bmp_555.bmp", "bmp_565.bmp", "bmp_bilevel.bmp", "bmp_palette8.bmp", "bmp_rgb.bmp", "gif.gif",
     "ico.ico", "jpeg_grey.jpg", "jpeg_rgb.jpg", "jxr_grey.jxr", "jxr_grey16.jxr", "jxr_rgb.jxr", "jxr_rgb16.jxr",
     "jxr_rgba16.jxr", "png_bilevel.png", "png_grey.png", "png_grey16.png", "png_grey2.png", "png_grey4.png",
     "png_grey_alpha.png", "png_palette.png", "png_palette_trns.png", "png_rgb.png", "png_rgb16.png", "png_rgba.png",
-    "png_rgba16.png", "tif_assoc.tif", "tif_grey.tif", "tif_rgb.tif", "tif_rgba.tif", "webp.webp",
+    "png_rgba16.png", "tif_assoc.tif", "tif_grey.tif", "tif_rgb.tif", "tif_rgba.tif", "webp.webp", "tif_cmyk.tif",
+    "jpeg_cmyk.jpg",
 ];
 
 #[test]
@@ -198,7 +200,7 @@ fn wic_decode_as_imagecodecs() {
     }
     // Every layout refused is one this port leaves out on purpose.
     for r in &refused {
-        assert!(["CMYK", "float", "pRGBA"].iter().any(|k| r.contains(k)), "refused: {r}");
+        assert!(["float", "pRGBA"].iter().any(|k| r.contains(k)), "refused: {r}");
     }
 }
 

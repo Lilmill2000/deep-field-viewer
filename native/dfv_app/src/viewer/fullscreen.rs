@@ -19,7 +19,7 @@
 //!   the canvas at paint time, as the arrows are (`overlay`), from a small
 //!   buffer of its own, at `y` (from `-h`, hidden, to 0, down).
 //! - The watch (every `WATCH_MS` in full screen, `_watch_top`) and the slide
-//!   (`SLIDE_MS`, linear, `_slide_top_bar`) are the window's (mod.rs); this
+//!   (`SLIDE_MS`, linear, `_slide_top_bar`) are the window's (app_bars.rs); this
 //!   module has the bar's state and drawing. Under Remote Desktop the bar
 //!   jumps (§12a).
 

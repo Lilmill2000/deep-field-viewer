@@ -7,19 +7,24 @@
 //! - `png`: the PNG writer (P2-6);
 //! - `jpeg`: the JPEG writer (P2-7);
 //! - `tiff` and `lzw`: the TIFF writer (P2-8);
-//! - `follow`: JPEG and TIFF written while the picture still loads (§6, P2-9).
+//! - `follow`: JPEG and TIFF written while the picture still loads (§6, P2-9);
+//! - `extra`: the table of all save kinds, and the writers of the others;
+//! - `reduced`: a picture held reduced; `anim`: several pictures in one file.
 //!
 //! `export` is `export_image`'s decision tree (§4.2), step by step, with
 //! "not yet" (`Refusal::NotYet`) wherever Python takes a road the native
 //! code doesn't have (libvips' streaming, resampling or colour engine).
 
+pub mod anim;
 pub mod colour_plan;
+pub mod extra;
 mod follow;
 pub mod formats;
 pub mod geometry;
 pub mod jpeg;
 pub mod lzw;
 pub mod png;
+mod reduced;
 pub mod target;
 pub mod tiff;
 
@@ -314,7 +319,7 @@ impl Job<'_> {
             Refusal::NotYet(NotYet::Colour { profile })
         };
         let t = Instant::now();
-        let to_srgb = match crate::colour::plan(icc, grey) {
+        let to_srgb = match crate::colour::plan_saving(icc, grey) {
             Ok(Some(t)) => t,
             // (colour_plan said convert: the engine's own test disagrees.)
             Ok(None) | Err(_) => return Err(not_yet()),

@@ -60,15 +60,20 @@
 //! (`first_component`) when libvips decodes the file and the first
 //! component is at full size.
 //!
-//! What is not read here: CMYK and YCCK files that need the colour table
-//! road (P5-7 step 1, waiting on reference D2), and two-component files
-//! whose first component is subsampled: left for later.
+//! CMYK and YCCK: libjpeg's four samples, YCCK turned to CMYK, say how much
+//! paper shows (libvips and Pillow both take every such file so, whatever
+//! its Adobe marker says). libvips brings them to sRGB by the file's profile
+//! or its own (`colour::cmyk::Inks`), Pillow by its plain rule.
+//!
+//! What is not read here: two-component files whose first component is
+//! subsampled: left for later.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::budget::{available_ram, Budget};
+use crate::colour::cmyk::{self, Inks};
 use crate::error::Error;
 use crate::jpeg::segments::{FrameInfo, JpegHeader};
 use crate::jpeg::tail::{finishes, one_scan, tail, Tail};
@@ -133,9 +138,9 @@ fn later(why: impl Into<String>) -> Error {
 
 /// Whether a frame is one the main path leaves to this reader: not
 /// baseline, extended or progressive Huffman, not 8 bits a sample, or of
-/// two components. (CMYK at 8 bits stays the main path's to refuse.)
+/// two components or four (CMYK, YCCK).
 pub(crate) fn takes(sof: u8, precision: u8, bands: u8) -> bool {
-    !matches!(sof, 0xC0..=0xC2) || precision != 8 || bands == 2
+    !matches!(sof, 0xC0..=0xC2) || precision != 8 || matches!(bands, 2 | 4)
 }
 
 /// Arithmetic-coded frames.
@@ -334,7 +339,6 @@ pub(crate) fn plan(mut header: Header, data: Arc<Mapped>, jpeg: Option<&JpegHead
     } else {
         Road::Vips
     };
-    let eight = facts.precision == 8;
     let first = match layout {
         Some(_) => None,
         // A colour space libjpeg has no name for: libvips gives the
@@ -352,12 +356,13 @@ pub(crate) fn plan(mut header: Header, data: Arc<Mapped>, jpeg: Option<&JpegHead
         None if road != Road::Vips && frame.bands == 2 => None,
         None => return Err(later(format!("a JPEG of {} components in a colour space libjpeg has no name for", frame.bands))),
     };
-    if layout == Some(Layout::Cmyk) && eight {
-        // libvips' CMYK conversion, or Pillow's CMYK: the colour table road
-        // (P5-7 step 1) and the CMYK rule of 4.8 wait for reference D2.
-        return Err(later("a CMYK or YCCK JPEG (waits for the colour table road, PHASE5_DESIGN 4.8)"));
-    }
     let facts_walk = &jpeg.facts;
+    // CMYK and YCCK as libvips reads them: by the file's own profile, or
+    // libvips' (`_to_srgb8`).
+    let inks = match layout {
+        Some(Layout::Cmyk) if road == Road::Vips => Some(Inks::new(facts_walk.icc.as_deref())?),
+        _ => None,
+    };
     let (uw, uh) = upright_size(facts_walk.turn, frame.width, frame.height);
     header.width = uw;
     header.height = uh;
@@ -371,15 +376,19 @@ pub(crate) fn plan(mut header: Header, data: Arc<Mapped>, jpeg: Option<&JpegHead
     header.how = VIPS.to_string();
     header.band_h = BAND;
     header.streamable = true;
-    // The stored picture the store turns upright, and what the decoder holds.
-    let stored = if header.turn != 1 { frame.width as u128 * frame.height as u128 * 3 } else { 0 };
-    let scratch = stored + working(&data, frame, facts.precision, first.is_some());
+    // The stored picture the store turns upright, what the decoder holds,
+    // and four components' samples, before they are brought to RGB.
+    let size = frame.width as u128 * frame.height as u128;
+    let stored = if header.turn != 1 { size * 3 } else { 0 };
+    let samples = if layout == Some(Layout::Cmyk) { size * 4 } else { 0 };
+    let scratch = stored + samples + working(&data, frame, facts.precision, first.is_some());
     let rare = RareJpeg {
         data,
         file: header.file.clone(),
         road,
         layout,
         first,
+        inks,
         width: frame.width,
         height: frame.height,
         turn: header.turn,
@@ -478,6 +487,8 @@ struct RareJpeg {
     layout: Option<Layout>,
     /// Two components: the first one's quantisation table, natural order.
     first: Option<[u16; 64]>,
+    /// Four components, read as libvips reads them.
+    inks: Option<Inks>,
     /// As stored.
     width: u32,
     height: u32,
@@ -487,13 +498,23 @@ struct RareJpeg {
     how: Mutex<Option<String>>,
 }
 
+/// The load a decode belongs to: whether it was cancelled (looked at while
+/// inks are brought to RGB, which can take as long as the decode), and its
+/// workers.
+#[derive(Clone, Copy)]
+struct Run<'a> {
+    cancel: &'a AtomicI32,
+    workers: usize,
+}
+
 impl Whole for RareJpeg {
-    fn decode(&self, out: &mut [u8], cancel: &AtomicI32, _workers: usize) -> Result<Option<String>, Error> {
+    fn decode(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize) -> Result<Option<String>, Error> {
         if cancel.load(Ordering::Relaxed) != 0 {
             return Err(Error::cancelled());
         }
+        let run = Run { cancel, workers };
         let why = match &self.road {
-            Road::Vips => match self.strict(out)? {
+            Road::Vips => match self.strict(out, run)? {
                 Ok(warning) => return Ok(warning),
                 Err(words) => words,
             },
@@ -502,7 +523,7 @@ impl Whole for RareJpeg {
         if cancel.load(Ordering::Relaxed) != 0 {
             return Err(Error::cancelled());
         }
-        let done = self.again(out, &why);
+        let done = self.again(out, &why, run);
         if cancel.load(Ordering::Relaxed) != 0 {
             return Err(Error::cancelled());
         }
@@ -517,8 +538,24 @@ impl Whole for RareJpeg {
 impl RareJpeg {
     /// `_load_vips()`: the picture and the warning Python shows with it, or
     /// libvips' words where it stops (`fail_on="error"`).
-    fn strict(&self, out: &mut [u8]) -> Result<Result<Option<String>, String>, Error> {
-        let mut said = self.vips_decode(&self.data, out)?;
+    fn strict(&self, out: &mut [u8], run: Run) -> Result<Result<Option<String>, String>, Error> {
+        let done = self.strict_decode(out, run)?;
+        // libvips' word on a CMYK picture's profile is heard first, as the
+        // picture is brought to sRGB, and `_load_vips` shows the first line.
+        Ok(match self.profile_said() {
+            Some(said) => done.map(|_| Some(messages::damaged_read(said))),
+            None => done,
+        })
+    }
+
+    /// What libvips says of a CMYK picture's profile, if anything.
+    fn profile_said(&self) -> Option<&str> {
+        self.inks.as_ref().and_then(Inks::said)
+    }
+
+    /// `strict`, with the warning for what libjpeg said.
+    fn strict_decode(&self, out: &mut [u8], run: Run) -> Result<Result<Option<String>, String>, Error> {
+        let mut said = self.vips_decode(&self.data, out, run)?;
         if said == Ok(None) {
             return Ok(Ok(None));
         }
@@ -533,7 +570,7 @@ impl RareJpeg {
         }
         let cut = t.cut(&self.data)?;
         if let Some(copy) = &cut {
-            said = self.vips_decode(copy, out)?;
+            said = self.vips_decode(copy, out, run)?;
         }
         Ok(said.map(|w| w.and_then(|w| self.warning(&w, &t, cut.is_some()))))
     }
@@ -557,11 +594,16 @@ impl RareJpeg {
     }
 
     /// libvips' 8-bit decode of `data`, as stored, into the frame: RGB or
-    /// grey, or a two-component file's first component. All are written
-    /// straight into `out` (PHASE5_DESIGN 3.4, memory); what a failed decode
-    /// left there is written over by the next. libjpeg's warning or its
-    /// words; too little memory is the engine's error.
-    fn vips_decode(&self, data: &[u8], out: &mut [u8]) -> Result<Heard, Error> {
+    /// grey, a two-component file's first component, or four inks brought to
+    /// RGB. All but the inks are written straight into `out` (PHASE5_DESIGN
+    /// 3.4, memory); what a failed decode left there is written over by the
+    /// next. libjpeg's warning or its words; too little memory is the
+    /// engine's error.
+    fn vips_decode(&self, data: &[u8], out: &mut [u8], run: Run) -> Result<Heard, Error> {
+        if let Some(inks) = &self.inks {
+            let to_rgb = |px: &[u8], rgb: &mut [u8]| inks.frame8(px, true, rgb, run.workers, run.cancel);
+            return inks_into(data, self.width, self.height, out, to_rgb);
+        }
         let done = match (self.layout, self.first) {
             (Some(layout), _) if layout.channels() <= 3 => rgb_into(data, layout, self.width, self.height, out),
             (None, Some(q)) => first_component(data, &q, self.width, self.height, out),
@@ -572,7 +614,7 @@ impl RareJpeg {
 
     /// `_load_again(why)` for a JPEG: the array readers' picture put in
     /// place as they give it, else what libvips can still read of it.
-    fn again(&self, out: &mut [u8], why: &str) -> Result<Option<String>, Error> {
+    fn again(&self, out: &mut [u8], why: &str, run: Run) -> Result<Option<String>, Error> {
         // Python asks for the free memory afresh here.
         let budget = Budget { ram: self.budget.ram.min(available_ram()), ..self.budget };
         let to = Stored { out: &mut *out, turn: self.turn, w: self.width, h: self.height };
@@ -580,7 +622,7 @@ impl RareJpeg {
         let pic = match array_read(&self.data, &self.file, budget, Some(to)) {
             Ok(Ok(pic)) if (pic.width, pic.height) == size => pic,
             // No reader got through, or the picture is not the store's size.
-            _ if self.road == Road::Vips => return self.lax(out, why),
+            _ if self.road == Road::Vips => return self.lax(out, why, run),
             // libvips again without fail_on fails as before.
             _ => return Err(vips_damaged(why)),
         };
@@ -598,7 +640,7 @@ impl RareJpeg {
     /// `_load_vips(strict=False)`: the file as far as libvips reads it, with
     /// `DAMAGED_PART`; the damaged-file error with the strict read's words
     /// when that fails too, or gives a picture with nothing in it.
-    fn lax(&self, out: &mut [u8], why: &str) -> Result<Option<String>, Error> {
+    fn lax(&self, out: &mut [u8], why: &str, run: Run) -> Result<Option<String>, Error> {
         let t = tail(&self.data);
         if t.as_ref().is_some_and(|t| t.hundredth.is_some()) {
             return Err(vips_damaged(why));
@@ -607,10 +649,10 @@ impl RareJpeg {
             Some(t) => t.cut(&self.data)?,
             None => None,
         };
-        let Ok(warned) = self.vips_decode(cut.as_deref().unwrap_or(&self.data), out)? else {
+        let Ok(warned) = self.vips_decode(cut.as_deref().unwrap_or(&self.data), out, run)? else {
             return Err(vips_damaged(why));
         };
-        let heard = warned.is_some() || t.is_some_and(|t| t.ran_out);
+        let heard = warned.is_some() || t.is_some_and(|t| t.ran_out) || self.profile_said().is_some();
         if heard && small::vips::uniform(out, self.width as usize, self.height as usize)? {
             return Err(vips_damaged(why));
         }
@@ -670,6 +712,37 @@ fn rgb_into(data: &[u8], layout: Layout, w: u32, h: u32, out: &mut [u8]) -> Hear
         }
     }
     Ok(warned)
+}
+
+/// libjpeg's 8-bit decode of a CMYK or YCCK file to its four samples as
+/// stored (how much paper shows), brought to RGB in `out` (`w` x `h` x 3) by
+/// `to_rgb`.
+fn inks_into(
+    data: &[u8],
+    w: u32,
+    h: u32,
+    out: &mut [u8],
+    to_rgb: impl Fn(&[u8], &mut [u8]) -> Result<(), Error>,
+) -> Result<Heard, Error> {
+    let n = w as usize * h as usize;
+    if n * 3 != out.len() {
+        return Ok(Err("the JPEG and the frame differ in size".into()));
+    }
+    let mut px: Vec<u8> = zeroed(n * 4)?;
+    let done = no_memory(Turbo::new().and_then(|mut t| t.decode8(data, &mut px, w as usize * 4, Layout::Cmyk)))?;
+    if done.is_ok() {
+        to_rgb(&px, out)?;
+    }
+    Ok(done)
+}
+
+/// Pillow's CMYK JPEG: "CMYK;I" (whatever the Adobe marker says, the samples
+/// say how much paper shows), then `convert("RGB")`.
+fn pillow_inks(px: &[u8], rgb: &mut [u8]) -> Result<(), Error> {
+    for (p, out) in px.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
+        out.copy_from_slice(&cmyk::pillow([255 - p[0], 255 - p[1], 255 - p[2], 255 - p[3]]));
+    }
+    Ok(())
 }
 
 /// libjpeg's zigzag order: the natural index of the k-th coefficient.
@@ -820,13 +893,10 @@ fn pillow_read(data: &[u8], file: &Path, budget: Budget, to: Option<&mut Stored<
     if !scan {
         return Ok(Err(PILLOW_NO_TILE.into()));
     }
-    if layers == 4 {
-        return Err(later("a CMYK JPEG Pillow reads (waits for the CMYK rule of PHASE5_DESIGN 4.8)"));
-    }
     // libjpeg decodes the frame it reads (the first; Pillow's size is that
     // of the last frame header it passed, the same in any file libjpeg reads).
     let frame = crate::jpeg::segments::read_header(data).ok().and_then(|j| j.frame);
-    let Some(frame) = frame.filter(|f| f.precision == 8 && matches!(f.bands, 1 | 3)) else {
+    let Some(frame) = frame.filter(|f| f.precision == 8 && matches!(f.bands, 1 | 3 | 4)) else {
         return Err(later("a JPEG Pillow opens whose frame the engine's header walk reads otherwise"));
     };
     if arithmetic(frame.sof) && pillow_starves(data) {
@@ -840,18 +910,22 @@ fn pillow_read(data: &[u8], file: &Path, budget: Budget, to: Option<&mut Stored<
     if !finishes(data) {
         return Ok(Err(PILLOW_CUT.into()));
     }
-    let layout = if frame.bands == 1 { Layout::Grey } else { Layout::Rgb };
     let (sw, sh) = (frame.width, frame.height);
+    let read = |out: &mut [u8]| match frame.bands {
+        4 => inks_into(data, sw, sh, out, pillow_inks),
+        1 => no_memory(rgb_into(data, Layout::Grey, sw, sh, out)),
+        _ => no_memory(rgb_into(data, Layout::Rgb, sw, sh, out)),
+    };
     let (width, height) = upright_size(turn, sw, sh);
     let mut pic = Pic { width, height, rgb: Vec::new(), how: PILLOW, bits: 8, grey: frame.bands == 1, warning: None };
     let bytes = sw as usize * sh as usize * 3;
     let done = match to {
         Some(to) if to.size() != (width, height) => return Ok(Ok(pic)),
         // Turned the same way by the store: decoded where it stays.
-        Some(to) if (to.turn, to.w, to.h) == (turn, sw, sh) => rgb_into(data, layout, sw, sh, to.out),
+        Some(to) if (to.turn, to.w, to.h) == (turn, sw, sh) => read(to.out)?,
         Some(to) => {
             let mut rgb = zeroed(bytes)?;
-            let done = rgb_into(data, layout, sw, sh, &mut rgb);
+            let done = read(&mut rgb)?;
             if done.is_ok() {
                 // Pillow's upright picture, pixel by pixel from the stored one.
                 let back = stored_at(turn, sw, sh);
@@ -865,12 +939,12 @@ fn pillow_read(data: &[u8], file: &Path, budget: Budget, to: Option<&mut Stored<
         }
         None => {
             let mut rgb = zeroed(bytes)?;
-            let done = rgb_into(data, layout, sw, sh, &mut rgb);
+            let done = read(&mut rgb)?;
             pic.rgb = if turn == 1 || done.is_err() { rgb } else { upright_rgb(&rgb, turn, sw, sh)? };
             done
         }
     };
-    Ok(match no_memory(done)? {
+    Ok(match done {
         Ok(_) => Ok(pic),
         Err(_) => Err(PILLOW_BROKEN.into()),
     })

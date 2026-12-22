@@ -24,12 +24,15 @@ import sys
 import tifffile
 
 
+EARLIER_CMYK = ("tif_cmyk_lzw.tif", "tif_cmyk_zstd.tif", "tif_cmyk16_zstd.tif")
+
+
 def main():
     out, fixtures = sys.argv[1], sys.argv[2]
     os.makedirs(out, exist_ok=True)
     for name in os.listdir(out):
         os.remove(os.path.join(out, name))
-    rng = random.Random(14)
+    shared = random.Random(14)
     lines, n = [], 0
 
     def case(codec, comp, data, size):
@@ -78,6 +81,10 @@ def main():
     for fixture in sorted(os.listdir(fixtures)):
         if not fixture.endswith(".tif") or "old_lzw" in fixture:
             continue
+        # One stream of random damage for all; the CMYK fixtures of P5-7, made
+        # later, draw from their own, so that the others' damage stays as it was.
+        own = fixture.startswith("tif_cmyk") and fixture not in EARLIER_CMYK
+        rng = random.Random(fixture) if own else shared
         path = os.path.join(fixtures, fixture)
         try:
             tif = tifffile.TiffFile(path)
@@ -133,6 +140,7 @@ def main():
                     case(names[comp], comp, bytes(bad), size)
                     case(names[comp], comp, data, max(1, size // 2))
                     case(names[comp], comp, data + bytes(rng.randrange(256) for _ in range(16)), size)
+    rng = shared
     for codec, comp in (("lzw", 5), ("deflate", 8), ("packbits", 32773), ("zstd", 50000)):
         for k in range(40):
             junk = bytes(rng.randrange(256) for _ in range(rng.randrange(0, 200)))

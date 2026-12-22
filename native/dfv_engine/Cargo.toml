@@ -43,12 +43,6 @@ gif = { version = "=0.14.2", default-features = false, features = ["std"] }
 # two-stage VP8 decoding of PHASE5_DESIGN 4.5 in its src/dfv.rs.
 image-webp = { path = "vendor/image-webp", version = "=0.2.5", default-features = false }
 
-# Colour profiles (T17, SPEED_PLAN 1.8; src/colour/): pure Rust. 0.9.3 is
-# the version the design names and still the newest on crates.io on
-# 2026-12-12; fetched that day (it pulls pxfm 0.2.1 and num-traits 0.2.19,
-# both already in the cache).
-moxcms = { version = "=0.9.3" }
-
 # OpenEXR (P5-8, PHASE5_DESIGN 4.9): pure Rust, in the cache; without its
 # default "rayon" feature it reads on the calling thread (no pool of its own).
 exr = { version = "=1.74.3", default-features = false }
@@ -58,8 +52,8 @@ exr = { version = "=1.74.3", default-features = false }
 # SOF9 and SOF10), and JPEG pieces in a TIFF that libjpeg-turbo draws in its
 # own way. turbojpeg-sys builds the library from the source inside the crate
 # (in the cargo cache: nothing is downloaded) with CMake, NASM and WinLibs'
-# gcc, which `native\build_app.ps1 -Env` puts on PATH; statically linked by
-# Rust's own linker. Not its default features: "pkg-config" could pick up
+# gcc, which `native\build_app.ps1 -Env` puts on PATH, and statically linked.
+# Not its default features: "pkg-config" could pick up
 # another build of the library (WinLibs has pkgconf). Licence: IJG, BSD-3
 # and zlib (libjpeg-turbo's LICENSE.md); the crate is MIT or Unlicense.
 turbojpeg-sys = { version = "=1.2.0", default-features = false, features = ["cmake", "require-simd"] }
@@ -83,4 +77,14 @@ features = [
     "Win32_Graphics_Imaging",
     "Win32_System_Com",               # IStream, IWICStream's base
     "Win32_System_LibraryLoader",     # LoadLibraryExW, GetProcAddress
+    # Windows' HEVC decoder (small/mf.rs, P5-2b): the interfaces only, and
+    # mfplat.dll likewise loaded on first use.
+    "Win32_Media_MediaFoundation",
 ]
+
+[dev-dependencies]
+# Colour profiles by another hand, for the record only (tests/colour.rs
+# prints how far its CMYK conversion is from libvips'): the engine reads and
+# converts profiles with its own port of LittleCMS (src/colour/). Pure Rust;
+# 0.9.3 was the newest on crates.io on 2026-12-12.
+moxcms = { version = "=0.9.3" }

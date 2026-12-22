@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use common::fixture;
 use dfv_engine::raw_preview::{find, find_in, RawPreview};
-use dfv_engine::{Kind, Store};
+use dfv_engine::{How, Kind, Store};
 
 fn jpeg(name: &str) -> Vec<u8> {
     fs::read(fixture::dir().join(name)).unwrap_or_else(|e| panic!("{name}: {e} (run make.py)"))
@@ -261,6 +261,17 @@ fn find_reads_the_file() {
     fs::write(&path, &b.data).unwrap();
     want(find(&path, fixture::PLENTY.ram).unwrap(), b.at[1], b.blobs[1].len(), (1500, 1200), 6, 10);
     assert!(find(&scratch("never_there.nef"), fixture::PLENTY.ram).is_err());
+}
+
+#[test]
+fn open_how_takes_the_cameras_jpeg() {
+    let b = nef_like();
+    let path = scratch("asked.nef");
+    fs::write(&path, &b.data).unwrap();
+    let how = How { camera_preview: true, ..How::default() };
+    let store = Store::open_how(&path, fixture::PLENTY, how).unwrap();
+    let h = store.header();
+    assert_eq!((h.kind, h.asked, h.stored_size()), (Kind::Jpeg, how, (1500, 1200)));
 }
 
 /// `open_range` on `raw` at the blob gives what the blob opened as a file does.

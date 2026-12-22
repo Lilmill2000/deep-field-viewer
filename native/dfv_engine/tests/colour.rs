@@ -4,13 +4,15 @@
 //!
 //! - Every profile (libvips' own Display P3 and sRGB, Windows' sRGB and SWOP
 //!   CMYK, LittleCMS's sRGB, and hand-built Adobe RGB, P3, ProPhoto, linear,
-//!   grey and table profiles): the name, `profile_is_srgb` and `needs_srgb`
-//!   for a colour and a grey picture exactly as Python, and the conversion
-//!   within 2 levels of LittleCMS (the window) and of libvips (export and
-//!   the preview) on 44,000 probe colours.
-//! - About 2,000 broken and odd variants: where the engine answers, the
+//!   grey and near-sRGB ones, and every kind of table): the name,
+//!   `profile_is_srgb` and `needs_srgb` for a colour and a grey picture
+//!   exactly as Python, and the conversion within 2 levels of LittleCMS (the
+//!   window) and of libvips (export and the preview) on 44,000 probe colours.
+//! - About 3,600 broken and odd variants: where the engine answers, the
 //!   answer is Python's (name, `needs_srgb`, and the conversion within 2 of
 //!   LittleCMS); where it cannot be sure, it says needs_fallback.
+//! - CMYK numbers with every kind of profile a CMYK picture may carry, as
+//!   libvips brings them to sRGB, and the line it logs of the profile.
 //! - Picture fixtures with profiles: the profile the engine reads from the
 //!   file, and levels[0] converted as Python converts it.
 //!
@@ -19,19 +21,22 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicI32;
 
 use common::fixture;
 use common::{sha256, Json, Parser};
+use dfv_engine::colour::cmyk::Inks;
 use dfv_engine::colour::{self, ToSrgb};
 
 /// SPEED_PLAN 1.8: within 2 levels of today's output.
 const TOLERANCE: u8 = 2;
 
-/// The fixture profiles made of tables (A2Bx), which the engine leaves for
-/// later.
-const TABLES: [&str; 2] = ["table_adobe", "table_two"];
+/// The fixture profiles LittleCMS opens but can't convert from: a table it
+/// can't read, and none that a relative colorimetric transform can use.
+const UNREADABLE: [&str; 2] = ["tab_unreadable", "tab_a2b2_only"];
 
 fn dir() -> PathBuf {
     fixture::dir().join("colour")
@@ -46,7 +51,7 @@ fn read(name: &str) -> Vec<u8> {
     fs::read(dir().join(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
-fn map(j: &Json) -> &std::collections::BTreeMap<String, Json> {
+fn map(j: &Json) -> &BTreeMap<String, Json> {
     match j {
         Json::Map(m) => m,
         _ => panic!("not a map"),
@@ -85,19 +90,19 @@ fn every_profile_as_python() {
     for key in ["vips_p3", "adobe", "grey_g22", "vips_srgb"] {
         assert!(profiles.contains_key(key), "{key}");
     }
+    let mut off: Vec<String> = Vec::new();
     println!("{:18} {:>10} {:>10} {:>10} {:>10}", "profile", "vs lcms", "vs vips", "grey lcms", "grey vips");
     for (key, p) in profiles {
         let icc = read(p.at("file").str().unwrap());
         assert_eq!(p.at("file_sha256").str(), Some(sha256(&icc).as_str()), "{key}: changed since make.py");
         assert_eq!(colour::profile_name(Some(&icc)).unwrap().as_deref(), p.at("name").str(), "{key}: name");
         assert!(colour::lcms_opens(&icc), "{key}");
-        if TABLES.contains(&key.as_str()) {
-            // Table (A2Bx) profiles: LittleCMS's road through them is not
-            // ported, so every answer that needs it is left for later.
-            assert!(colour::profile_is_srgb(&icc).unwrap_err().needs_fallback, "{key}");
+        if UNREADABLE.contains(&key.as_str()) {
+            // Python fails on these (`imaging.needs_srgb` says yes, then both
+            // LittleCMS and libvips refuse): never converted here either.
+            assert!(p.get("lcms").is_none(), "{key}: Python converts it");
             assert!(colour::plan(Some(&icc), false).unwrap_err().needs_fallback, "{key}");
-            assert!(colour::plan(Some(&icc), true).unwrap_err().needs_fallback, "{key}");
-            println!("{key:18} {:>10}", "later");
+            println!("{key:18} {:>10}", "refused");
             continue;
         }
         assert_eq!(colour::profile_is_srgb(&icc).unwrap(), flag(p, "is_srgb"), "{key}: profile_is_srgb");
@@ -116,36 +121,45 @@ fn every_profile_as_python() {
                 assert_eq!(converted(&t, &probe), converted(&colour::plan(Some(&icc), false).unwrap().unwrap(), &probe));
                 continue;
             };
-            let got = converted(&t, input);
+            let saved = colour::plan_saving(Some(&icc), grey).unwrap().unwrap();
             for (k, file) in files.iter().enumerate() {
+                let got = converted(if k == 0 { &t } else { &saved }, input);
                 let want = read(p.at(file).str().unwrap_or_else(|| panic!("{key}: no {file}")));
                 let d = most(&got, &want);
                 cells[at + k] = d.to_string();
-                assert!(d <= TOLERANCE, "{key}: {d} levels from {file}");
+                if d > TOLERANCE {
+                    off.push(format!("{key}: {d} levels from {file}"));
+                }
             }
         }
         println!("{key:18} {:>10} {:>10} {:>10} {:>10}", cells[0], cells[1], cells[2], cells[3]);
     }
+    assert!(off.is_empty(), "{off:#?}");
 }
 
-#[test]
-fn broken_and_odd_profiles_as_python_or_left_for_later() {
-    let e = expect();
-    let blob = read("variants.bin");
-    assert_eq!(e.at("variants_sha256").str(), Some(sha256(&blob).as_str()), "variants.bin changed since make.py");
-    let Json::List(list) = e.at("variants") else { panic!() };
-    assert!(list.len() > 1500, "{}", list.len());
-    let short: Vec<u8> = read("probe.rgb")[..72 * 3].to_vec();
-    let greys = read("probe_grey.rgb");
-    let (mut answered, mut later, mut names, mut names_later, mut converts, mut worst) = (0, 0, 0, 0, 0, 0u8);
-    // Per Python answer: [answered, left for later].
-    let mut by_python = std::collections::BTreeMap::<&str, [usize; 2]>::new();
-    let mut later_why = std::collections::BTreeMap::<String, usize>::new();
-    let mut wrong: Vec<String> = Vec::new();
+/// What `check_variants` counted.
+#[derive(Default)]
+struct Tally {
+    answered: usize,
+    later: usize,
+    names: usize,
+    names_later: usize,
+    converts: usize,
+    /// The most levels from LittleCMS.
+    worst: u8,
+    /// Per Python answer: [answered, left for later].
+    by_python: BTreeMap<&'static str, [usize; 2]>,
+    later_why: BTreeMap<String, usize>,
+    wrong: Vec<String>,
+}
+
+/// Every answer the engine gives on `list`, against Python's.
+fn check_variants(list: &[Json], blob: &[u8], short: &[u8], greys: &[u8]) -> Tally {
+    let mut n = Tally::default();
     macro_rules! check {
         ($cond:expr, $($fmt:tt)*) => {
             if !$cond {
-                wrong.push(format!($($fmt)*));
+                n.wrong.push(format!($($fmt)*));
             }
         };
     }
@@ -164,11 +178,11 @@ fn broken_and_odd_profiles_as_python_or_left_for_later() {
         match colour::profile_name(Some(icc)) {
             Ok(name) => {
                 check!(name.as_deref() == py_name, "{label}: name {name:?}, Python {py_name:?}");
-                names += 1;
+                n.names += 1;
             }
             Err(err) => {
                 assert!(err.needs_fallback, "{label}: {err}");
-                names_later += 1;
+                n.names_later += 1;
             }
         }
         for (grey, key) in [(false, "needs_colour"), (true, "needs_grey")] {
@@ -190,68 +204,111 @@ fn broken_and_odd_profiles_as_python_or_left_for_later() {
                 }
             };
             let answer = colour::plan(Some(icc), grey);
-            by_python.entry(python).or_default()[answer.is_err() as usize] += 1;
+            n.by_python.entry(python).or_default()[answer.is_err() as usize] += 1;
             match answer {
                 Ok(plan) => {
-                    answered += 1;
+                    n.answered += 1;
                     check!(plan.is_some() == flag(v, key), "{label} grey={grey}: needs_srgb {}", plan.is_some());
                     if let Some(t) = plan {
                         // Python converts this one: both its ways must work,
                         // and the engine must agree with LittleCMS.
                         let (input, l, vv) = if t.grey() {
-                            (&greys, "grey_lcms", "grey_vips")
+                            (greys, "grey_lcms", "grey_vips")
                         } else {
-                            (&short, "short_lcms", "short_vips")
+                            (short, "short_lcms", "short_vips")
                         };
                         let lcms = v.get(l).and_then(Json::str);
                         let vips = v.get(vv).and_then(Json::str);
                         if lcms.is_none() || vips.is_none() {
-                            wrong.push(format!("{label}: converted where Python fails"));
+                            n.wrong.push(format!("{label}: converted where Python fails"));
                             continue;
                         }
-                        let got = converted(&t, input);
-                        let d = most(&got, &hex(lcms.unwrap()));
+                        let d = most(&converted(&t, input), &hex(lcms.unwrap()));
                         check!(d <= TOLERANCE, "{label}: {d} levels from LittleCMS");
-                        let dv = most(&got, &hex(vips.unwrap()));
+                        let saved = colour::plan_saving(Some(icc), grey).unwrap().unwrap();
+                        let dv = most(&converted(&saved, input), &hex(vips.unwrap()));
                         check!(dv <= TOLERANCE, "{label}: {dv} levels from libvips");
-                        worst = worst.max(d);
-                        converts += 1;
+                        n.worst = n.worst.max(d);
+                        n.converts += 1;
                     }
                 }
                 Err(err) => {
                     assert!(err.needs_fallback, "{label}: {err}");
-                    later += 1;
-                    *later_why.entry(err.reason.clone()).or_default() += 1;
+                    n.later += 1;
+                    *n.later_why.entry(err.reason.clone()).or_default() += 1;
                 }
             }
         }
     }
+    n
+}
+
+#[test]
+fn broken_and_odd_profiles_as_python_or_left_for_later() {
+    let e = expect();
+    let blob = read("variants.bin");
+    assert_eq!(e.at("variants_sha256").str(), Some(sha256(&blob).as_str()), "variants.bin changed since make.py");
+    let Json::List(list) = e.at("variants") else { panic!() };
+    assert!(list.len() > 3000, "{}", list.len());
+    let short: Vec<u8> = read("probe.rgb")[..72 * 3].to_vec();
+    let greys = read("probe_grey.rgb");
+    // (A table profile's transform takes some 15 ms to build.)
+    let mut n = Tally::default();
+    std::thread::scope(|s| {
+        let parts: Vec<_> = list
+            .chunks(list.len().div_ceil(8))
+            .map(|part| s.spawn(|| check_variants(part, &blob, &short, &greys)))
+            .collect();
+        for part in parts {
+            let t = part.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+            n.answered += t.answered;
+            n.later += t.later;
+            n.names += t.names;
+            n.names_later += t.names_later;
+            n.converts += t.converts;
+            n.worst = n.worst.max(t.worst);
+            for (python, [yes, no]) in t.by_python {
+                let sum = n.by_python.entry(python).or_default();
+                *sum = [sum[0] + yes, sum[1] + no];
+            }
+            for (why, k) in t.later_why {
+                *n.later_why.entry(why).or_default() += k;
+            }
+            n.wrong.extend(t.wrong);
+        }
+    });
     println!(
-        "{} variants: needs_srgb answered {answered}, left for later {later}; names answered {names}, \
-         left {names_later}; {converts} conversions checked, worst {worst} levels from LittleCMS",
-        list.len()
+        "{} variants: needs_srgb answered {}, left for later {}; names answered {}, left {}; {} conversions \
+         checked, worst {} levels from LittleCMS",
+        list.len(),
+        n.answered,
+        n.later,
+        n.names,
+        n.names_later,
+        n.converts,
+        n.worst
     );
-    for (why, n) in &later_why {
-        println!("  later {n:5}  {why}");
+    for (why, k) in &n.later_why {
+        println!("  later {k:5}  {why}");
     }
-    for w in wrong.iter().take(80) {
+    for w in n.wrong.iter().take(80) {
         println!("WRONG {w}");
     }
-    assert!(wrong.is_empty(), "{} answers differ from Python", wrong.len());
-    for (python, [yes, no]) in &by_python {
+    assert!(n.wrong.is_empty(), "{} answers differ from Python", n.wrong.len());
+    for (python, [yes, no]) in &n.by_python {
         println!("  Python {python:30} engine answers {yes:5}, later {no:5}");
     }
     // A fallback for everything would pass the checks above and port
     // nothing: every profile LittleCMS refuses must be answered, and so
     // must most of those Python converts or leaves alone.
-    assert_eq!(by_python["unreadable: left alone"][1], 0);
+    assert_eq!(n.by_python["unreadable: left alone"][1], 0);
     for python in ["converted", "converted (grey profile)", "readable: left alone"] {
-        let [yes, no] = by_python[python];
-        assert!(yes > no * 2, "{python}: answered {yes}, later {no}");
+        let [yes, no] = n.by_python[python];
+        assert!(yes > no * 5, "{python}: answered {yes}, later {no}");
     }
     // Where Python's own conversion fails, the engine never converts.
-    assert_eq!(by_python.get("converted, but Python fails").map_or(0, |c| c[0]), 0);
-    assert!(converts > 100, "{converts}");
+    assert_eq!(n.by_python.get("converted, but Python fails").map_or(0, |c| c[0]), 0);
+    assert!(n.converts > 2000, "{}", n.converts);
 }
 
 #[test]
@@ -310,4 +367,128 @@ fn convert_frame_matches_convert() {
     assert_eq!(whole, converted(&t, &probe[..n]));
     let mut odd = vec![0u8; 10];
     assert!(t.convert(&mut odd).is_err());
+}
+
+/// CMYK as libvips brings it to sRGB, by every kind of profile.
+#[test]
+fn inks_as_libvips() {
+    let e = expect();
+    let (ink8, ink16) = (read("ink8.raw"), read("ink16.raw"));
+    let mut off = Vec::new();
+    println!("{:24} {:>6} {:>6}  {:>8}  said", "profile", "8 bit", "16 bit", "moxcms");
+    for (key, p) in map(e.at("cmyk")) {
+        let icc = p.at("file").str().map(read);
+        let inks = Inks::new(icc.as_deref()).unwrap_or_else(|err| panic!("{key}: {err}"));
+        assert_eq!(inks.said(), p.at("said").str(), "{key}: what libvips logs");
+        let mut rgb8 = vec![0u8; ink8.len() / 4 * 3];
+        inks.rgb8(&ink8, false, &mut rgb8);
+        let mut rgb16 = vec![0u8; ink16.len() / 8 * 3];
+        inks.rgb16(&ink16, &mut rgb16);
+        let want = read(p.at("rgb8").str().unwrap());
+        let d = [most(&rgb8, &want), most(&rgb16, &read(p.at("rgb16").str().unwrap()))];
+        // A JPEG's samples say how much paper shows; and the pool's way.
+        let paper: Vec<u8> = ink8.iter().map(|v| 255 - v).collect();
+        let mut again = vec![0u8; rgb8.len()];
+        inks.frame8(&paper, true, &mut again, 4, &AtomicI32::new(0)).unwrap();
+        assert_eq!(again, rgb8, "{key}");
+        let other = icc.as_deref().and_then(|icc| by_moxcms(icc, &ink8)).map(|got| most(&got, &want));
+        println!(
+            "{key:24} {:>6} {:>6}  {:>8}  {}",
+            d[0],
+            d[1],
+            other.map_or("-".into(), |d| d.to_string()),
+            inks.said().unwrap_or("")
+        );
+        if d.iter().any(|&d| d > TOLERANCE) {
+            off.push(format!("{key}: {d:?} levels from libvips"));
+        }
+    }
+    assert!(off.is_empty(), "{off:#?}");
+}
+
+/// A cancelled load does not bring its inks to RGB.
+#[test]
+fn inks_stop_when_cancelled() {
+    let inks = Inks::new(None).unwrap();
+    let px = vec![0u8; 4 << 18];
+    let mut rgb = vec![7u8; 3 << 18];
+    for cap in [1, 4] {
+        let err = inks.frame8(&px, false, &mut rgb, cap, &AtomicI32::new(1)).unwrap_err();
+        assert_eq!(err.kind, dfv_engine::ErrorKind::Cancelled);
+        assert!(rgb.iter().all(|&v| v == 7));
+    }
+}
+
+/// For the record (PHASE5_DESIGN 4.8): how far moxcms's own CMYK conversion,
+/// by the same profile, is from Python's on the two CMYK pictures the design
+/// names; and the engine's.
+#[test]
+fn moxcms_on_the_two_cmyk_pictures() {
+    use dfv_engine::jpeg::turbo::{Layout, Turbo};
+    let icc = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/src/colour/cmyk.icc")).unwrap();
+    let inks = Inks::new(None).unwrap();
+    let mut jpeg = Turbo::new().unwrap();
+    let data = fs::read(fixture::dir().join("jpeg_cmyk.jpg")).unwrap();
+    let f = jpeg.header(&data).unwrap();
+    let mut paper = vec![0u8; f.width as usize * f.height as usize * 4];
+    jpeg.decode8(&data, &mut paper, f.width as usize * 4, Layout::Cmyk).unwrap();
+    let ink: Vec<u8> = paper.iter().map(|v| 255 - v).collect();
+    for (name, ink) in [("jpeg_cmyk.jpg", ink), ("tif_cmyk_lzw.tif", read("tif_cmyk_lzw.inks"))] {
+        let want = fs::read(fixture::dir().join(format!("{name}.rgb"))).unwrap();
+        let mut ours = vec![0u8; want.len()];
+        inks.rgb8(&ink, false, &mut ours);
+        let theirs = by_moxcms(&icc, &ink).unwrap();
+        println!("{name}: from Python's pixels, ours {} levels, moxcms's {}", most(&ours, &want), most(&theirs, &want));
+        assert_eq!(ours, want, "{name}");
+    }
+}
+
+/// The same numbers by moxcms's own conversion, for the record: the engine
+/// does not use it.
+fn by_moxcms(icc: &[u8], ink8: &[u8]) -> Option<Vec<u8>> {
+    use moxcms::{ColorProfile, DataColorSpace, Layout, RenderingIntent, TransformOptions};
+    let from = ColorProfile::new_from_slice(icc).ok().filter(|p| p.color_space == DataColorSpace::Cmyk)?;
+    let options = TransformOptions { rendering_intent: RenderingIntent::RelativeColorimetric, ..Default::default() };
+    let t = from.create_transform_8bit(Layout::Rgba, &ColorProfile::new_srgb(), Layout::Rgb, options).ok()?;
+    let mut out = vec![0u8; ink8.len() / 4 * 3];
+    t.transform(ink8, &mut out).ok()?;
+    Some(out)
+}
+
+/// The time a table profile takes (PHASE5_DESIGN 4.8), for the record:
+/// `cargo test --release --test colour measure -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement"]
+fn measure_24_megapixels() {
+    use std::time::Instant;
+    let probe = read("probe.rgb");
+    let frame: Vec<u8> = probe.iter().copied().cycle().take(6000 * 4000 * 3).collect();
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+    let middle = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    for name in ["tab_lut16", "tab_srgb", "tab_mab_16", "table_adobe", "adobe"] {
+        let icc = read(&format!("{name}.icc"));
+        let plan = middle((0..9).map(|_| { let t = Instant::now(); let _ = colour::plan(Some(&icc), false); ms(t) }).collect());
+        let Some(t) = colour::plan(Some(&icc), false).unwrap() else {
+            println!("{name:14} plan {plan:6.2} ms, no conversion");
+            continue;
+        };
+        let mut px = frame.clone();
+        let one = middle((0..3).map(|_| { let s = Instant::now(); t.convert(&mut px).unwrap(); ms(s) }).collect());
+        let pool = middle((0..5).map(|_| { let s = Instant::now(); t.convert_frame(&mut px, 6000).unwrap(); ms(s) }).collect());
+        println!("{name:14} plan {plan:6.2} ms, 24 MP on one thread {one:7.1} ms, on the pool {pool:6.1} ms");
+    }
+    let ink: Vec<u8> = read("ink8.raw").into_iter().cycle().take(6000 * 4000 * 4).collect();
+    let mut px = vec![0u8; 6000 * 4000 * 3];
+    let go = AtomicI32::new(0);
+    for name in ["none", "press", "press_v4"] {
+        let icc = (name != "none").then(|| read(&format!("ink_{name}.icc")));
+        let plan = middle((0..9).map(|_| { let t = Instant::now(); let _ = Inks::new(icc.as_deref()); ms(t) }).collect());
+        let inks = Inks::new(icc.as_deref()).unwrap();
+        let one = middle((0..3).map(|_| { let s = Instant::now(); inks.frame8(&ink, true, &mut px, 1, &go).unwrap(); ms(s) }).collect());
+        let pool = middle((0..5).map(|_| { let s = Instant::now(); inks.frame8(&ink, true, &mut px, 28, &go).unwrap(); ms(s) }).collect());
+        println!("CMYK {name:9} plan {plan:6.2} ms, 24 MP on one thread {one:7.1} ms, on the pool {pool:6.1} ms");
+    }
 }

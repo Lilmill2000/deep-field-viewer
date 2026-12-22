@@ -145,7 +145,7 @@ fn no_check_turns_the_damage_check_off() {
 
 #[test]
 fn files_left_for_later_say_so_without_failing() {
-    let out = run(&["--runs", "1", "--warmup", "0"], &[&fixture("jpeg_cmyk.jpg"), &fixture("raw_like.nef")]);
+    let out = run(&["--runs", "1", "--warmup", "0"], &[&fixture("tif_lzma_strips.tif"), &fixture("raw_like.nef")]);
     let l = lines(&out);
     assert_eq!(l.len(), 2, "{l:?}");
     for line in &l {
@@ -184,7 +184,7 @@ fn dump_writes_the_frame_and_its_facts() {
     assert_eq!(num(&side, "icc") as usize, icc.len());
 
     // A file left for later: the sidecar says why, and no frame is left behind.
-    run(&["--runs", "1", "--warmup", "0", "--dump", raw.to_str().unwrap()], &[&fixture("jpeg_cmyk.jpg")]);
+    run(&["--runs", "1", "--warmup", "0", "--dump", raw.to_str().unwrap()], &[&fixture("tif_lzma_strips.tif")]);
     let side = fs::read_to_string(dir.join("out.json")).unwrap();
     assert_eq!(field(&side, "needs_fallback"), "true");
     assert!(!raw.exists() && !dir.join("out.icc").exists());

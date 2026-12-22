@@ -286,7 +286,8 @@ fn fixtures() -> PathBuf {
 /// hierarchical, two components; P5-7) and the subsampled ones with a scan for
 /// each component, checked by `tests/jpeg_rare.rs`.
 fn rare_fixture(name: &str) -> bool {
-    ["jpeg_arith", "jpeg_lossless", "jpeg_12bit", "jpeg_two_components", "jpeg_sof", "jpeg_scans_42", "jpeg_scans_440"].iter().any(|p| name.starts_with(p))
+    let rare = ["jpeg_arith", "jpeg_lossless", "jpeg_12bit", "jpeg_two_components", "jpeg_sof", "jpeg_cmyk", "jpeg_scans_42", "jpeg_scans_440"];
+    rare.iter().any(|p| name.starts_with(p))
 }
 
 /// Every fixture that starts like a JPEG, with its expectations.
@@ -694,8 +695,8 @@ mod whole {
                 continue; // the engine warns: damaged_baseline_noise_is_pythons_above_the_damage
             }
             let py_how = e.at("how").str().unwrap();
-            if rare_fixture(name) || name == "jpeg_cmyk.jpg" {
-                continue; // the rare kinds (tests/jpeg_rare.rs); CMYK is left for later (see below)
+            if rare_fixture(name) {
+                continue; // the rare kinds (tests/jpeg_rare.rs)
             }
             let (store, px, outcome) = load(&dir.join(name)).unwrap_or_else(|err| panic!("{name}: {err}"));
             let h = store.header();
@@ -931,20 +932,14 @@ mod whole {
         }
     }
 
-    /// CMYK JPEGs wait for the colour table road (PHASE5_DESIGN 4.8, reference
-    /// D2): left for the fallback readers, with `_unreadable("jpeg")`'s text.
-    /// 12-bit ones and a header nothing reads are Python's now (P5-7,
-    /// `tests/jpeg_rare.rs`).
+    /// CMYK and 12-bit files, and a header nothing reads, are Python's now
+    /// (P5-7, `tests/jpeg_rare.rs`), with `_unreadable("jpeg")`'s text for
+    /// the last.
     #[test]
-    fn cmyk_needs_the_fallback() {
+    fn rare_kinds_need_no_fallback() {
         let dir = fixtures();
-        let e = Store::open(&dir.join("jpeg_cmyk.jpg"), PLENTY).err().unwrap_or_else(|| panic!("jpeg_cmyk.jpg opened"));
-        assert_eq!(e.kind, ErrorKind::Unreadable);
-        assert!(e.needs_fallback);
-        assert_eq!(e.reason, messages::unreadable_kind(Some("JPEG")));
-        assert!(e.reason.starts_with("This JPEG file can't be opened: it is damaged, or of a variety"));
-        // (An 8-bit CMYK file stays the main path's to refuse.)
-        assert_eq!(e.said, vec!["dfv_engine: 4 components".to_string()]);
+        let (store, _, outcome) = load(&dir.join("jpeg_cmyk.jpg")).unwrap();
+        assert_eq!((store.header().how.as_str(), outcome.how.as_str()), ("JPEG via libvips", "JPEG via libvips"));
         let (store, _, outcome) = load(&dir.join("jpeg_12bit.jpg")).unwrap();
         assert_eq!((store.header().how.as_str(), outcome.how.as_str()), ("JPEG via libvips", "JPEG via imagecodecs"));
         let e = Store::open(&dir.join("garbage.jpg"), PLENTY).err().unwrap();

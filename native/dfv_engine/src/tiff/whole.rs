@@ -311,10 +311,11 @@ pub(super) struct JpegPieces {
 
 /// tifffile's JPEG decoding for this page: JPEGTables, and the colour
 /// spaces of `jpeg_decode_colorspace` (an RGB page whose first piece is not
-/// JFIF: RGB components; planes apart: grey; otherwise libjpeg's guess).
+/// JFIF: RGB components; planes apart: grey; CMYK: to CMYK, which libjpeg
+/// brings four components to by its own guess; otherwise that guess).
 fn jpeg_pieces(src: &FileSource, ifd: &Ifd, p: &Page, planes: u64, bits: u64, dt: Dtype) -> Result<JpegPieces, Refused> {
     let bands = p.spp / planes;
-    if bits != 8 || dt != Dtype::U8 || !matches!(bands, 1 | 3) || p.photometric == 5 {
+    if bits != 8 || dt != Dtype::U8 || !(matches!(bands, 1 | 3) || (bands == 4 && p.photometric == 5)) {
         return Err(Refused::Later(format!("JPEG pieces of {bands} {bits}-bit samples (photometric {})", p.photometric)));
     }
     let tables = match ifd.value(src, 347) {

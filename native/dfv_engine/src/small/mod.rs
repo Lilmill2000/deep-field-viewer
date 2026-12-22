@@ -10,7 +10,7 @@
 //! | tga | imagecodecs' `tga_decode` (its tga.c) | `tga.rs` |
 //! | pnm | Pillow's PpmImagePlugin | `pnm.rs` |
 //! | jpegxl | imagecodecs' `jpegxl_decode` (libjxl) | `jxl.rs`: lossless 8-bit sRGB only |
-//! | heif, raw, raw? | Windows' codecs (`_read_wic`) | `wic.rs` |
+//! | heif, raw, raw? | Windows' codecs (`_read_wic`) | `wic.rs`; most HEIC pictures `heic.rs` |
 //!
 //! Each port follows the first reader exactly, including where it gives up.
 //! When it gives up, Python goes on to the kind's next reader: for QOI, BMP
@@ -29,7 +29,7 @@
 //! RGB by a port of `formats.to_rgb8` for 8-bit samples (and `_to8` for the
 //! 16-bit grey of `pnm`): grey spread over three channels, transparency laid
 //! on PAGE (white). (A HEIC whose boxes foresee its picture is decoded at
-//! load instead, straight into the frame: `wic::plan_heif`.)
+//! load instead, straight into the frame: `wic::plan_heif`, `heic.rs`.)
 //!
 //! `vips.rs` reads GIF and WebP, which Python reads with libvips.
 //!
@@ -37,8 +37,12 @@
 //! are read in `crate::rare` (P5-8).
 
 pub mod bmp;
+mod heic;
+pub mod hevc;
 pub mod jxl;
+mod mf;
 pub mod nsgif;
+pub mod nv12;
 pub mod pil;
 pub mod pnm;
 pub mod qoi;
@@ -178,6 +182,10 @@ pub(crate) fn check_need(width: usize, height: usize, per_pixel: usize, per_row:
     }
     Ok(())
 }
+
+/// HEIC is read on this system (`kinds` asks, on every one): F11 turns the
+/// others on.
+pub const HEIF_READY: bool = cfg!(windows);
 
 /// The kinds read here.
 pub fn reads(kind: Kind) -> bool {

@@ -980,6 +980,7 @@ def make_all(out, np, Image, tifffile, imagecodecs, jpeg_parallel, formats, adob
     make_rare_p58(put, np, Image, imagecodecs)
     make_rare_jpeg_p57(put, np, imagecodecs, exif)
     make_tiff_p57(put, tiff, np, tifffile, imagecodecs)
+    make_cmyk_p57(put, tiff, np, imagecodecs, exif, adobe)
     make_tiff_libtiff_codecs_p57(put, np)
     make_jpeg_damage_p57r(put, np, imagecodecs)
     make_tiff_counts_p57r(put, np, Image)
@@ -1587,6 +1588,23 @@ def expectations(im, formats, jpeg_parallel, path, scrub):
     return facts, rgb
 
 
+def usual_warning(im, path, scrub, first):
+    """The warning Python gives of a damaged CMYK JPEG most of the time. libvips
+    keeps one list of errors for the whole process, and its colour conversion on
+    the pool now and then empties it, or adds to it, before libjpeg's words are
+    taken from it: 1 to 8 opens in a hundred warn in other words (the pixels are
+    always the same). One open would record one of those now and then."""
+    said = [first]
+    for _ in range(14):
+        store = im.ImageStore.open(path, workers=WORKERS, ram=RAM)
+        store.done.wait(LOAD_TIMEOUT)
+        said.append(scrub(store.warning) if store.warning else store.warning)
+    usual = max(set(said), key=said.count)
+    if said.count(usual) < 10:
+        raise SystemExit(f"make.py: {os.path.basename(path)}: no usual warning among {said}")
+    return usual
+
+
 def bmp_by_hand(w, h, bits, rows, palette=None, compression=0, header=40, masks=None, size_image=None,
                 filesize=None, clr_used=None):
     """A BMP of `rows` (the pixel bytes as stored, already padded) and its header."""
@@ -2177,6 +2195,8 @@ def make_wic_t17(put, out, np, Image, tifffile, imagecodecs):
                                                       np.full(256, 30000)], np.uint16), extratags=dng),
         "8-bit palette, DNGVersion")
     put("wic_raw_cmyk.dng", tif(np.dstack([pic, ramp]), photometric="separated", extratags=dng), "CMYK, DNGVersion")
+    put("wic_raw_cmyka.dng", tif(np.dstack([pic, ramp, ramp[::-1]]), photometric="separated", extrasamples=[2],
+                                 extratags=dng), "CMYK with alpha, DNGVersion")
     blob = io.BytesIO()
     with tifffile.TiffWriter(blob) as t:
         t.write(pic, photometric="rgb", subifds=1)
@@ -2278,7 +2298,8 @@ def make_colour_t17(put, out, np, Image, formats, jpeg_parallel):
     - profiles: real ones (libvips' own Display P3 and sRGB, Windows' sRGB
       and SWOP CMYK when the PC has them) and hand-built ones from
       tests/_util.py (Adobe RGB (1998) with Adobe's published colourants,
-      Display P3, ProPhoto, grey gammas, linear, table profiles). For each:
+      Display P3, ProPhoto, grey gammas, linear, table profiles) and from
+      icc_profiles.py (every kind of table LittleCMS reads). For each:
       what imaging.profile_name, profile_is_srgb and needs_srgb (colour and
       grey picture) say, and, where needs_srgb is true, what the window
       (LittleCMS through Pillow, ScreenColour._littlecms) and export/preview
@@ -2286,8 +2307,11 @@ def make_colour_t17(put, out, np, Image, formats, jpeg_parallel):
       grey profile on a grey picture, of probe_grey.rgb).
     - variants: broken and odd profiles (cut at every length, every header
       byte set to 0 and 255, tag table damage, versions, classes, names in
-      every tag type), with what Python says of each and, where needs_srgb
+      every tag type, small tables with each byte changed), with what Python says of each and, where needs_srgb
       is true, LittleCMS's answer for a short probe (or the error).
+    - cmyk: CMYK numbers with every kind of profile a CMYK picture may
+      carry, as libvips brings them to sRGB (imaging._to_srgb8), 8 and 16
+      bits, and the first line it logs of the profile.
     - pictures: picture fixtures carrying profiles; for each, levels[0]
       converted by libvips and by LittleCMS, as above.
     """
@@ -2296,6 +2320,7 @@ def make_colour_t17(put, out, np, Image, formats, jpeg_parallel):
     from PIL import ImageCms
     sys.path.insert(1, os.path.join(REPO, "tests"))
     from _util import rgb_profile, grey_profile, table_profile
+    import icc_profiles
     folder = os.path.join(out, "colour")
     os.makedirs(folder, exist_ok=True)
     expect = {"profiles": {}, "variants": [], "pictures": {}}
@@ -2380,6 +2405,10 @@ def make_colour_t17(put, out, np, Image, formats, jpeg_parallel):
     }
     profiles["table_adobe"] = table_profile("Adobe RGB as a table", profiles["adobe"])
     profiles["table_two"] = table_profile("Proofing table", profiles["prophoto"], profiles["adobe"])
+    # Every other kind of table, and the CMYK profiles the CMYK pictures carry (P5-7).
+    profiles.update(icc_profiles.rgb_profiles())
+    profiles.update(icc_profiles.grey_profiles())
+    profiles.update(icc_profiles.cmyk_profiles())
     colour_dir = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "spool", "drivers", "color")
     for key, file in (("windows_srgb", "sRGB Color Space Profile.icm"), ("windows_swop", "RSWOP.icm")):
         try:
@@ -2393,6 +2422,58 @@ def make_colour_t17(put, out, np, Image, formats, jpeg_parallel):
         e = {"file": key + ".icc", "file_sha256": sha(icc), **facts(icc)}
         outputs(key, icc, e)
         expect["profiles"][key] = e
+
+    # -- CMYK, as libvips' readers bring it to sRGB (imaging._to_srgb8) ----------------
+    def at(icc, where, data):
+        return icc[:where] + data + icc[where + len(data):]
+
+    press, a2b0 = profiles["cmyk_lut16"], profiles["cmyk_lut16_a2b0"]
+    inks = {
+        "none": None, "press": press, "press_lut8": profiles["cmyk_lut8"], "press_v4": profiles["cmyk_mab"],
+        # Without the relative table: the header's intent, with black point compensation.
+        "press_a2b0": a2b0, "press_a2b0_v4": at(a2b0, 8, b"\x04\x20"),
+        "press_a2b0_relative": at(a2b0, 64, struct.pack(">I", 1)), "press_a2b0_saturation": at(a2b0, 64, struct.pack(">I", 2)),
+        "press_a2b0_absolute": at(a2b0, 64, struct.pack(">I", 3)), "press_a2b0_intent9": at(a2b0, 64, struct.pack(">I", 9)),
+        # Profiles libvips does not take for inks, or LittleCMS makes nothing of.
+        "rgb": profiles["adobe"], "grey": profiles["grey_g22"], "rgb_a2b0": at(profiles["tab_lut16_a2b0"], 64, struct.pack(">I", 2)),
+        "junk": b"junk" * 40, "cut": press[:300], "version5": at(press, 8, b"\x05\0"), "unknown_space": at(press, 16, b"zzzz"),
+        "lab_space": at(press, 16, b"Lab "), "six_inks": at(press, 16, b"6CLR"), "four_colours": at(press, 16, b"4CLR"),
+        "unknown_pcs": at(press, 20, b"zzzz"),
+        "unreadable": press.replace(b"mft2", b"zzzz", 1),
+    }
+    inks.update(icc_profiles.odd_cmyk_profiles())
+    if "windows_swop" in profiles:
+        inks["windows_swop"] = profiles["windows_swop"]
+    nine = np.linspace(0, 255, 9).round().astype(np.uint8)
+    ink8 = np.concatenate([np.stack(np.meshgrid(nine, nine, nine, nine, indexing="ij"), -1).reshape(-1, 4),
+                           rng.integers(0, 256, (16384, 4), dtype=np.uint8)])[None]
+    ink16 = np.concatenate([ink8[0, :4096].astype(np.uint16) * 257, rng.integers(0, 65536, (16384, 4), dtype=np.uint16)])[None]
+    for name, arr in (("ink8.raw", ink8), ("ink16.raw", ink16)):
+        with open(os.path.join(folder, name), "wb") as fh:
+            fh.write(np.ascontiguousarray(arr).tobytes())
+    import tifffile
+    with open(os.path.join(folder, "tif_cmyk_lzw.inks"), "wb") as fh:       # (that picture's own samples)
+        fh.write(tifffile.imread(os.path.join(out, "tif_cmyk_lzw.tif")).tobytes())
+    expect["cmyk"] = {}
+    for key, icc in inks.items():
+        e = {"file": None}
+        if icc is not None:
+            e["file"] = f"ink_{key}.icc"
+            with open(os.path.join(folder, e["file"]), "wb") as fh:
+                fh.write(icc)
+        for label, arr, fmt in (("rgb8", ink8, "uchar"), ("rgb16", ink16, "ushort")):
+            img = pyvips.Image.new_from_memory(np.ascontiguousarray(arr).tobytes(), arr.shape[1], 1, 4, fmt)
+            img = img.copy(interpretation="cmyk")
+            if icc is not None:
+                img.set_type(pyvips.GValue.blob_type, "icc-profile-data", icc)
+            with im._VipsWarnings() as heard:
+                data = im._to_srgb8(img).write_to_memory()
+            pyvips.vips_lib.vips_error_clear()
+            e[label] = f"ink_{key}.{label}"
+            with open(os.path.join(folder, e[label]), "wb") as fh:
+                fh.write(data)
+            e["said"] = im._vips_words(heard.said[0]) if heard.said else None
+        expect["cmyk"][key] = e
 
     # -- variants ----------------------------------------------------------------------
     def tag_table(icc):
@@ -2485,6 +2566,15 @@ def make_colour_t17(put, out, np, Image, formats, jpeg_parallel):
             b[64:68] = struct.pack(">I", intent)
             var(f"{base_key} intent {intent}", b)
         var(f"{base_key} with junk after", base + bytes(range(256)))
+    # Tables damaged a byte at a time: the first 260 of the tag (of lut8 its head), each two ways.
+    for base_key, (base, sig) in icc_profiles.small_profiles().items():
+        var(f"small {base_key}", base)
+        _, _, off, size = next(t for t in tag_table(base) if t[1] == sig)
+        for at in range(min(size, 64 if base_key == "lut8" else 260)):
+            for v in (0 if base[off + at] else 255, base[off + at] ^ 2):
+                b = bytearray(base)
+                b[off + at] = v
+                var(f"small {base_key} table byte {at} = {v}", b)
     # Names, in every tag type a description can have.
     desc_ascii = lambda text, count=None: (b"desc\0\0\0\0" + struct.pack(">I", len(text) + 1 if count is None else count)
                                            + text + b"\0" + bytes(4 + 4 + 2 + 1 + 67))
@@ -2544,6 +2634,7 @@ def make_colour_t17(put, out, np, Image, formats, jpeg_parallel):
                 e["short_vips"] = vips(icc, short, False).tobytes().hex()
             except Exception as exc:
                 e["short_vips_error"] = f"{type(exc).__name__}: {exc}"
+                pyvips.vips_lib.vips_error_clear()    # (words that are not UTF-8 stay in it, and fail the next call)
         if e["needs_grey"] and e["space"] == "GRAY":
             try:
                 e["grey_lcms"] = littlecms(icc, greys, "L").tobytes().hex()
@@ -2553,6 +2644,7 @@ def make_colour_t17(put, out, np, Image, formats, jpeg_parallel):
                 e["grey_vips"] = vips(icc, np.repeat(greys[..., None], 3, 2), True).tobytes().hex()
             except Exception as exc:
                 e["grey_vips_error"] = f"{type(exc).__name__}: {exc}"
+                pyvips.vips_lib.vips_error_clear()
         expect["variants"].append(e)
     with open(os.path.join(folder, "variants.bin"), "wb") as fh:
         fh.write(blob)
@@ -2578,6 +2670,12 @@ def make_colour_t17(put, out, np, Image, formats, jpeg_parallel):
         ("colour_rgb_greyprofile.png", png_file(np, pic, 8, 2, [png_iccp(grey22)]),
          "RGB PNG with a grey profile (can't be used)"),
         ("colour_srgb.png", png_file(np, pic, 8, 2, [png_iccp(profiles["vips_srgb"])]), "RGB PNG, sRGB profile (kept)"),
+        ("colour_lut16.jpg", pillow(pic, "JPEG", quality=92, icc_profile=profiles["tab_lut16"]),
+         "RGB JPEG, a lut16 table profile"),
+        ("colour_mab.png", png_file(np, pic, 8, 2, [png_iccp(profiles["tab_mab_16"])]), "RGB PNG, a lutAtoB table profile"),
+        ("colour_lab.tif", pillow(pic, "TIFF", icc_profile=profiles["mat_lab"]), "RGB TIFF, a matrix-shaper into Lab"),
+        ("colour_grey_table.png", png_file(np, grey, 8, 0, [png_iccp(profiles["grey_lut16"])]),
+         "grey PNG, a grey table profile"),
         ("colour_broken.png", png_file(np, pic, 8, 2, [png_iccp(adobe[:100])]), "RGB PNG, a cut profile (unreadable)"),
         ("colour_broken.jpg", pillow(pic, "JPEG", quality=92, icc_profile=b"junk" * 64), "RGB JPEG, junk for a profile"),
     ]
@@ -3364,6 +3462,174 @@ def make_rare_jpeg_p57(put, np, imagecodecs, exif):
     put("jpeg_two_components_cut60.jpg", two_noise[:len(two_noise) * 6 // 10], "two components of noise, cut at 60%")
 
 
+def make_cmyk_p57(put, tiff, np, imagecodecs, exif, adobe):
+    """P5-7: CMYK and YCCK JPEGs, and CMYK TIFFs libvips reads: with a press
+    profile of their own, none, one that is not for inks, and one only the
+    header's intent finds a table in; turned, damaged, cut; and those Python
+    reads the plain way (Pillow, tifffile) after libvips gives up."""
+    from icc_profiles import cmyk_profiles, odd_cmyk_profiles
+    presses, odd = cmyk_profiles(), odd_cmyk_profiles()
+    press, a2b0 = presses["cmyk_lut16"], presses["cmyk_lut16_a2b0"]
+    cjpeg, jpegtran = libjpeg_tools()
+    h, w = 99, 141
+    rgb = photo(np, h, w, seed=77).astype(np.int16)
+    black = (255 - rgb.max(axis=2)) * 3 // 4
+    ink = np.dstack([255 - rgb - black[:, :, None], black]).clip(0, 255).astype(np.uint8)
+    # Full and no ink, each ink alone, and every ink at once.
+    for i, patch in enumerate([(0, 0, 0, 0), (255, 0, 0, 0), (0, 255, 0, 0), (0, 0, 255, 0), (0, 0, 0, 255), (255,) * 4]):
+        ink[:8, 8 * i:8 * i + 8] = patch
+    paper = 255 - ink
+
+    def enc(arr, **kw):
+        return imagecodecs.jpeg8_encode(np.ascontiguousarray(arr), **{"level": 92, "colorspace": "CMYK", **kw})
+
+    def jt(args, data):
+        r = subprocess.run([jpegtran] + args, input=data, capture_output=True)
+        if r.returncode not in (0, 2):
+            raise SystemExit(f"make.py: jpegtran {args}: {r.stderr.decode()}")
+        return r.stdout
+
+    def with_icc(blob, icc):
+        return jpeg_splice(blob, icc_segments(icc, [1, 2], 2))
+
+    # -- JPEG ----------------------------------------------------------------------------
+    base = enc(paper)
+    ycck = enc(paper, outcolorspace="YCCK", subsampling="420")
+    put("jpeg_cmyk_press.jpg", with_icc(base, press), "CMYK, its own press profile (16-bit table)")
+    put("jpeg_cmyk_press_lut8.jpg", with_icc(base, presses["cmyk_lut8"]), "CMYK, a press profile of 8-bit tables")
+    put("jpeg_cmyk_press_v4.jpg", with_icc(base, presses["cmyk_mab"]), "CMYK, a version 4 press profile")
+    put("jpeg_cmyk_press_a2b0.jpg", with_icc(base, a2b0),
+        "CMYK, a press profile without the relative table (libvips says so)")
+    put("jpeg_cmyk_adobe_rgb.jpg", with_icc(base, adobe), "CMYK carrying the Adobe RGB profile")
+    put("jpeg_cmyk_junk_icc.jpg", with_icc(base, b"not a profile" * 20), "CMYK carrying a profile that is none")
+    put("jpeg_cmyk_unreadable_icc.jpg", with_icc(base, press.replace(b"mft2", b"zzzz", 1)),
+        "CMYK, a press profile whose table can't be read")
+    for name in ("empty_mft2_xyz", "empty_mab_lab", "gives_1_lab", "full_l100_v2_intent0"):
+        put(f"jpeg_cmyk_{name}.jpg", with_icc(base, odd[name]), f"CMYK, a profile no press has ({name}, icc_profiles.py)")
+    put("jpeg_cmyk_no_adobe.jpg", enc(paper, colorspace=None), "four components, no Adobe marker")
+    put("jpeg_cmyk_ycck.jpg", ycck, "YCCK (Adobe transform 2), 4:2:0")
+    put("jpeg_cmyk_ycck_press.jpg", with_icc(ycck, press), "YCCK, its own press profile")
+    put("jpeg_cmyk_progressive.jpg", with_icc(jt(["-progressive"], ycck), press), "YCCK, progressive, a press profile")
+    put("jpeg_cmyk_restart.jpg", jt(["-restart", "1"], ycck), "YCCK with restart markers")
+    for turn in (3, 6):
+        put(f"jpeg_cmyk_turn{turn}.jpg", jpeg_splice(with_icc(ycck, press), [jpeg_segment(0xE1, exif(x0112=turn))]),
+            f"YCCK, a press profile, EXIF orientation {turn}")
+    for name, blob in (("", base), ("_adobe_rgb", with_icc(base, adobe))):
+        put(f"jpeg_cmyk{name}_cut60.jpg", blob[:len(blob) * 6 // 10], f"CMYK{name}, cut at 60%")
+        hit = bytearray(blob)
+        at = len(blob) * 7 // 10
+        hit[at:at + 60] = b"\xff\xd0" * 30
+        put(f"jpeg_cmyk{name}_hit.jpg", hit, f"CMYK{name}, 60 bytes of restart markers in its scan")
+        put(f"jpeg_cmyk{name}_padded.jpg", blob[:-2] + bytes(7) + blob[-2:], f"CMYK{name}, 7 bytes before its end marker")
+    # What `make_jpeg_damage_p57r` does to the other kinds: what is wrong past
+    # the last row, restart markers lost or wrong, nothing of the picture left.
+    each = jt(["-restart", "1B"], base)                     # (a marker after every block of pixels)
+    table = jpeg_segment(0xDB, bytes([7]) + bytes(64))
+    for name, icc in (("", None), ("_adobe_rgb", adobe)):
+        blob, marked = (with_icc(b, icc) if icc else b for b in (base, each))
+        sos = blob.rfind(b"\xff\xda")
+        put(f"jpeg_cmyk{name}_tail_dqt.jpg", blob[:-2] + table + b"\xff\xd9",
+            f"CMYK{name}, a quantisation table numbered 7 between the scan and the end marker")
+        put(f"jpeg_cmyk{name}_tail_scan.jpg", blob[:-2] + blob[sos:], f"CMYK{name}, its scan twice")
+        put(f"jpeg_cmyk{name}_no_eoi.jpg", blob[:-2], f"CMYK{name}, no end marker")
+        put(f"jpeg_cmyk{name}_no_scan.jpg", blob[:sos + 2 + int.from_bytes(blob[sos + 2:sos + 4], "big")],
+            f"CMYK{name}, cut before the first byte of its scan")
+        at = [i for i in range(marked.rfind(b"\xff\xda") + 2, len(marked) - 2)
+              if marked[i] == 0xFF and 0xD0 <= marked[i + 1] <= 0xD7]
+        mid = at[len(at) // 2]
+        put(f"jpeg_cmyk{name}_restart_gone.jpg", marked[:mid] + marked[mid + 2:], f"CMYK{name}, a restart marker left out")
+        many = bytearray(marked)
+        for i in at[:101]:
+            many[i + 1] = 0xD0 + (many[i + 1] - 0xD0 + 4) % 8
+        put(f"jpeg_cmyk{name}_restart_101_bad.jpg", many,
+            f"CMYK{name}, 101 restart markers wrong (libvips gives up at libjpeg's hundredth warning)")
+    put("jpeg_cmyk_arith.jpg", with_icc(jt(["-arithmetic"], ycck), press), "YCCK, arithmetic-coded (Pillow reads it)")
+    put("jpeg_cmyk_arith_no_eoi.jpg", jt(["-arithmetic"], ycck)[:-2], "YCCK, arithmetic-coded, no end marker")
+    put("jpeg_cmyk_arith_turn6.jpg", jpeg_splice(jt(["-arithmetic"], base), [jpeg_segment(0xE1, exif(x0112=6))]),
+        "CMYK, arithmetic-coded, EXIF orientation 6")
+    put("jpeg_cmyk_12bit.jpg", enc(paper.astype(np.uint16) * 16 + 7, bitspersample=12), "12-bit CMYK (no reader has it)")
+
+    # -- TIFF ----------------------------------------------------------------------------
+    def t(name, arr, note, icc=None, spare=None, **kw):
+        tags = kw.pop("extratags", [])
+        if icc is not None:
+            tags = tags + [(34675, "B", len(icc), icc, True)]
+        put(name, tiff(arr, photometric="separated", extratags=tags, **{"compression": "lzw", "rowsperstrip": 16, **kw}), note)
+
+    deep = ink.astype(np.uint16) * 257
+    deep[8:] ^= np.random.default_rng(78).integers(0, 256, deep[8:].shape, dtype=np.uint16)
+    t("tif_cmyk_press_lzw.tif", ink, "CMYK, LZW, its own press profile", press)
+    t("tif_cmyk16_press_lzw.tif", deep, "16-bit CMYK, LZW, predictor, a press profile", press, predictor=True)
+    t("tif_cmyk16_none.tif", deep, "16-bit CMYK, uncompressed, no profile", compression=None)
+    t("tif_cmyk16_unreadable_icc.tif", deep, "16-bit CMYK, a press profile whose table can't be read",
+      press.replace(b"mft2", b"zzzz", 1))
+    t("tif_cmyk_adobe_rgb_tile.tif", ink, "CMYK, deflate tiles, the Adobe RGB profile", adobe, compression="zlib",
+      rowsperstrip=None, tile=(32, 48))
+    t("tif_cmyk_press_a2b0.tif", ink, "CMYK, PackBits, a press profile without the relative table", a2b0,
+      compression="packbits")
+    t("tif_cmyk_planar.tif", np.moveaxis(ink, 2, 0), "CMYK, planes apart, LZW", planarconfig="separate")
+    t("tif_cmyk_turn6.tif", ink, "CMYK, LZW, Orientation 6, a press profile", press, extratags=[(274, "H", 1, 6, True)])
+    alpha = np.dstack([ink, np.arange(w, dtype=np.uint8)[None, :].repeat(h, 0)])
+    t("tif_cmyk_alpha.tif", alpha, "CMYK with alpha, LZW", press, extrasamples=["unassalpha"])
+    t("tif_cmyk_spot.tif", alpha, "CMYK with a fifth, unspecified sample, LZW", extrasamples=["unspecified"])
+    t("tif_cmyk_jpeg.tif", ink, "CMYK, JPEG strips, a press profile", press, compression="jpeg",
+      compressionargs={"level": 92})
+    t("tif_cmyk_jpeg_tile.tif", ink, "CMYK, JPEG tiles", compression="jpeg", rowsperstrip=None, tile=(32, 48))
+    t("tif_cmyk_jpeg_adobe2.tif", ink, "CMYK, JPEG strips whose Adobe marker says YCCK (not looked at)",
+      compression="jpeg", compressionargs={"level": 92, "colorspace": "CMYK", "outcolorspace": "YCCK", "subsampling": "444"})
+    good = tiff(ink, photometric="separated", compression="lzw", rowsperstrip=16)
+    put("tif_cmyk_cut60.tif", good[:len(good) * 6 // 10], "CMYK, LZW, cut at 60%")
+    # Separated, and not CMYK to libvips: an InkSet other than 1, or fewer than four inks.
+    not_cmyk = [(332, "H", 1, 2, True)]
+    t("tif_cmyk_inkset2.tif", ink, "four inks, InkSet 2 (not CMYK), a press profile", press, extratags=not_cmyk)
+    t("tif_cmyk16_inkset2.tif", deep, "four 16-bit inks, InkSet 2", extratags=not_cmyk)
+    t("tif_cmyk16_inkset2_five.tif", np.dstack([deep // 200, deep[:, :, 0]]), "five 16-bit inks, InkSet 2",
+      extratags=not_cmyk, extrasamples=["unspecified"])
+    for n in (1, 3):
+        few = tiff(ink[:, :, 0] if n == 1 else ink[:, :, :n], photometric="minisblack" if n == 1 else "rgb",
+                   compression="lzw", rowsperstrip=16)
+        put(f"tif_separated_{n}.tif", tiff_short_tag(few, 262, 5), f"separated, {n} ink{'s' if n > 1 else ''} a pixel")
+    # Every other type of sample: libvips cuts it to 8 bits before the profile (0 to 1 is
+    # no ink); what is out of range, infinite or not a number too.
+    real = ink * np.float32(1.05) - np.float32(4.5)
+    real[40:60] = ink[40:60] / 255
+    real[60, :6] = np.array([np.nan, np.inf, -np.inf, 1e9, -1e9, 255.99], np.float32)[:, None]
+    t("tif_cmyk_float.tif", real, "32-bit float CMYK, a press profile", press)
+    t("tif_cmyk_half.tif", real.astype(np.float16), "16-bit float CMYK, no profile")
+    t("tif_cmyk_i8.tif", (ink.astype(np.int16) - 100).clip(-128, 127).astype(np.int8), "8-bit signed CMYK", press)
+    t("tif_cmyk_i16.tif", ink.astype(np.int16) * 2 - 100, "16-bit signed CMYK, uncompressed", compression=None)
+    wide = ink.astype(np.uint32) + 20
+    wide[40:60] <<= 24
+    t("tif_cmyk_u32.tif", wide, "32-bit CMYK, a press profile", press)
+    t("tif_cmyk_i32_unreadable_icc.tif", wide.astype(np.int64).astype(np.int32),
+      "32-bit signed CMYK, a press profile whose table can't be read", press.replace(b"mft2", b"zzzz", 1))
+    t("tif_cmyk_float_alpha.tif", np.dstack([real, real[:, :, :1]]), "32-bit float CMYK with alpha (no reader has it)",
+      extrasamples=["unassalpha"])
+    # JPEG pieces with the planes apart: libtiff's strips, and tiles, which only tifffile reads.
+    apart = np.moveaxis(ink, 2, 0)
+    t("tif_cmyk_jpeg_planar.tif", apart, "CMYK, JPEG strips, planes apart, a press profile", press, compression="jpeg",
+      planarconfig="separate", compressionargs={"level": 92})
+    t("tif_cmyk_jpeg_planar_inkset2.tif", apart, "four inks, InkSet 2, JPEG strips, planes apart", compression="jpeg",
+      planarconfig="separate", extratags=not_cmyk)
+    t("tif_cmyk_jpeg_planar_tile.tif", apart, "CMYK, JPEG tiles, planes apart (tifffile reads it)", press, compression="jpeg",
+      planarconfig="separate", rowsperstrip=None, tile=(32, 48))
+    t("tif_cmyk_jpeg_420.tif", ink, "CMYK, JPEG strips of YCCK 4:2:0 (libtiff refuses the sampling, tifffile reads it)",
+      compression="jpeg", rowsperstrip=32,
+      compressionargs={"level": 92, "colorspace": "CMYK", "outcolorspace": "YCCK", "subsampling": "420"})
+
+
+def tiff_short_tag(blob, tag, value):
+    """A little-endian TIFF with its first page's one-value SHORT `tag` set to `value`."""
+    out = bytearray(blob)
+    ifd = struct.unpack_from("<I", out, 4)[0]
+    for i in range(struct.unpack_from("<H", out, ifd)[0]):
+        at = ifd + 2 + 12 * i
+        if struct.unpack_from("<HHI", out, at) == (tag, 3, 1):
+            struct.pack_into("<H", out, at + 8, value)
+            return bytes(out)
+    raise SystemExit(f"make.py: no SHORT tag {tag}")
+
+
 def pack_rows(np, arr, bits):
     """Rows of samples below 8 bits packed MSB-first, each row from a new byte."""
     return b"".join(np.packbits(np.unpackbits(row.astype(np.uint8)[:, None], axis=1)[:, 8 - bits:].ravel()).tobytes()
@@ -3773,6 +4039,8 @@ def main():
             index.append({"name": name, "note": note, "made": False})
             continue
         facts, rgb = expectations(im, formats, jpeg_parallel, path, scrub)
+        if name.startswith("jpeg_cmyk") and facts.get("warning"):
+            facts["warning"] = usual_warning(im, path, scrub, facts["warning"])
         facts = {"name": name, "note": note, **facts, "rgb": None, "rgb_sha256": None}
         if rgb is not None:
             with open(path + ".rgb", "wb") as fh:

@@ -15,26 +15,28 @@
 //!   profile it refuses is Python's "unreadable profile", and the pixels
 //!   stay as they are. The name is a port of LittleCMS's description-tag
 //!   readers and Pillow's `getProfileDescription`.
-//! - moxcms 0.9.3 parses the profiles (colorants and curves).
-//! - The conversion follows LittleCMS's own 8-bit roads (`lcms.rs`): RGB
-//!   matrix-shaper profiles and grey profiles, which match Python exactly on
-//!   every fixture. moxcms's own transforms are not used for pixels: on
-//!   the fixtures they are 2 levels from LittleCMS on matrix-shaper profiles,
-//!   10 on a linear grey (LittleCMS's 33-point grey table) and 12 on table
-//!   profiles.
-//! - Where the engine cannot be sure it gives Python's answer (table (A2Bx)
-//!   profiles, a damaged tag directory, a header no real profile has, a tag
-//!   of a type LittleCMS may refuse, a probe colour too near the
-//!   `profile_is_srgb` limit), it answers with a `needs_fallback` error,
-//!   never a guess.
+//! - The conversion is a port of LittleCMS's own way from a profile to its
+//!   sRGB, from its source: `icc.rs` reads the tags as LittleCMS does (tone
+//!   curves, colorants, and the lut8, lut16, lutAtoB and floating-point
+//!   tables), `pipe.rs` builds its pipeline and optimises it as it does, and
+//!   `lcms.rs` runs the finished 8-bit transform. On every fixture it gives
+//!   LittleCMS's numbers exactly. moxcms's own transforms, on the fixtures,
+//!   are 2 levels from LittleCMS on matrix-shaper profiles, 10 on a linear
+//!   grey (LittleCMS's 33-point grey table) and 12 on table profiles.
+//! - Where LittleCMS opens a profile but builds no transform from it (tags
+//!   missing or damaged; on every fixture Python's conversion fails there),
+//!   and on the few kinds not followed (device links), the answer is a
+//!   `needs_fallback` error, never a guess.
 //! - `libpng_iccp`: what libvips keeps of a PNG's profile, for the PNG
 //!   reader's header (`png/mod.rs`).
 
-use moxcms::ColorProfile;
-
 use crate::error::Error;
 
+pub mod cmyk;
+mod icc;
 mod lcms;
+mod pipe;
+use icc::{Icc, No};
 use lcms::Lcms;
 
 /// `imaging._SRGB_PROBE`: colours spread over the cube, dark ones included.
@@ -43,14 +45,13 @@ pub const SRGB_PROBE: [u8; 24] = [
 ];
 
 /// `profile_is_srgb`'s limit: every probe colour within this many levels.
+/// The engine's numbers are LittleCMS's own on every fixture, so they decide
+/// as Python's do, right up to the limit.
 const SRGB_LIMIT: i32 = 2;
 
-/// How far the engine may be from LittleCMS on one probe sample and still
-/// be trusted with `profile_is_srgb`'s answer (it matches exactly on the
-/// fixtures, but that is not proven for every profile): a difference within
-/// `SRGB_LIMIT - SLACK` is sRGB, one above `SRGB_LIMIT + SLACK` is not, and
-/// anything between is left to the fallback.
-const SLACK: i32 = 1;
+/// The newest version the LittleCMS inside libvips opens (2.20; the one
+/// inside Pillow, 2.19, goes up to 5.0).
+const LCMS_2_20: u32 = 0x0440_0000;
 
 /// LittleCMS's `MAX_TABLE_TAG`.
 const MAX_TAGS: u32 = 100;
@@ -70,12 +71,16 @@ struct Tag {
 /// A profile's header and tag directory as LittleCMS 2.19 reads them.
 #[derive(Debug)]
 struct Header {
+    /// The version as LittleCMS corrects it (`_validatedVersion`).
+    version: u32,
     /// Tags kept (zero, empty and out-of-range entries are skipped).
     tags: Vec<Tag>,
-    /// Some directory entry was skipped, the size field claims more bytes
-    /// than there are, or the header is one no real profile has: LittleCMS
-    /// and moxcms may part ways on such a profile.
-    odd: bool,
+}
+
+impl Header {
+    fn has(&self, sig: &[u8; 4]) -> bool {
+        self.tags.iter().any(|t| &t.sig == sig)
+    }
 }
 
 /// `_cmsReadHeader` of LittleCMS 2.19 (cmsio0.c), on a profile held in
@@ -91,7 +96,8 @@ fn lcms_header(icc: &[u8]) -> Option<Header> {
     // the last two bytes cleared; above 5.0 is "Unsupported profile version".
     let major = icc[8].min(9) as u32;
     let minor = ((icc[9] & 0xF0).min(0x90) | (icc[9] & 0x0F).min(0x09)) as u32;
-    if (major << 24 | minor << 16) > 0x0500_0000 {
+    let version = major << 24 | minor << 16;
+    if version > 0x0500_0000 {
         return None;
     }
     // validDeviceClass: 0 (older LittleCMS) or one of the seven classes.
@@ -103,15 +109,6 @@ fn lcms_header(icc: &[u8]) -> Option<Header> {
     let declared = be32(icc, 0)?;
     let reported = icc.len() as u64;
     let header_size = if declared as u64 >= reported { reported } else { declared as u64 };
-    let mut odd = declared as u64 > reported;
-    // Headers no real profile has (a version other than 2.x or 4.x up to
-    // 4.4, a link, abstract or named-colour class, a PCS that is neither XYZ
-    // nor Lab): LittleCMS opens them, but what it and libvips then do differs
-    // from moxcms and from each other.
-    let version_ok = matches!(icc[8], 2 | 4) && icc[9] <= 0x4F;
-    let class_ok = [b"scnr", b"mntr", b"prtr", b"spac"].iter().any(|c| class == *c);
-    let pcs_ok = &icc[20..24] == b"XYZ " || &icc[20..24] == b"Lab ";
-    odd |= !(version_ok && class_ok && pcs_ok);
     let count = be32(icc, 128)?;
     if count > MAX_TAGS {
         return None; // "Too many tags"
@@ -123,12 +120,10 @@ fn lcms_header(icc: &[u8]) -> Option<Header> {
         let offset = be32(icc, at + 4)?;
         let size = be32(icc, at + 8)?;
         if size == 0 || offset == 0 {
-            odd = true;
             continue;
         }
         let end = offset.wrapping_add(size);
         if end as u64 > header_size || end < offset {
-            odd = true;
             continue;
         }
         let sig = [sig[0], sig[1], sig[2], sig[3]];
@@ -137,7 +132,7 @@ fn lcms_header(icc: &[u8]) -> Option<Header> {
         }
         tags.push(Tag { sig, offset, size });
     }
-    Some(Header { tags, odd })
+    Some(Header { version, tags })
 }
 
 /// Whether LittleCMS 2.19 opens the profile (`ImageCms.ImageCmsProfile`
@@ -270,94 +265,54 @@ pub fn profile_name(icc: Option<&[u8]>) -> Result<Option<String>, Error> {
     Ok(Some(if name.is_empty() { "unnamed profile".into() } else { name.into() }))
 }
 
-/// The profile through moxcms, refused (to the fallback) where LittleCMS
-/// and moxcms may read it differently.
-fn moxcms_profile(icc: &[u8], head: &Header) -> Result<ColorProfile, Error> {
-    if head.odd {
-        return Err(unsure("a damaged or unusual header or tag directory"));
+/// The road LittleCMS takes to sRGB from an RGB profile, or from a grey one
+/// for a grey picture.
+fn road(icc: &[u8], head: &Header) -> Result<How, Error> {
+    if &icc[20..24] != b"XYZ " && &icc[20..24] != b"Lab " {
+        return Err(unsure("a connection space that is neither XYZ nor Lab"));
     }
-    ColorProfile::new_from_slice(icc).map_err(|e| unsure(&format!("moxcms can't read it ({e:?})")))
+    if [b"link", b"abst", b"nmcl"].iter().any(|c| &icc[12..16] == *c) {
+        return Err(unsure("a device link, an abstract profile or named colours"));
+    }
+    let icc = Icc { data: icc, tags: &head.tags };
+    let grey = &icc.data[16..20] == b"GRAY";
+    let stages = pipe::link(&icc, if grey { 1 } else { 3 }).map_err(|no| match no {
+        No::Refused(why) | No::NotPorted(why) => unsure(why),
+    })?;
+    Ok(if grey { How::Grey(Box::new(pipe::grey8(stages))) } else { How::Lcms(pipe::rgb8(stages)) })
 }
 
-impl Header {
-    fn has(&self, sig: &[u8; 4]) -> bool {
-        self.tags.iter().any(|t| &t.sig == sig)
-    }
-}
-
-/// The tags `sigs` hold one of the types `types` and at least `least`
-/// bytes (LittleCMS refuses a tag of a type its signature can't have, where
-/// moxcms may read it anyway).
-fn typed(icc: &[u8], head: &Header, sigs: &[&[u8; 4]], types: &[&[u8; 4]], least: u32) -> Result<(), Error> {
-    for sig in sigs {
-        let tag = head.tags.iter().find(|t| &t.sig == *sig).ok_or_else(|| unsure("a tag is missing"))?;
-        let at = tag.offset as usize;
-        if tag.size < least || !types.iter().any(|ty| &icc[at..at + 4] == *ty) {
-            return Err(unsure("a tag of a type or size LittleCMS may refuse"));
-        }
-    }
-    Ok(())
-}
-
-/// The road LittleCMS takes from an RGB profile to sRGB, followed here.
-fn rgb_road(icc: &[u8], head: &Header) -> Result<How, Error> {
-    if head.has(b"D2B0") || head.has(b"D2B1") {
-        return Err(unsure("a floating-point (D2Bx) table"));
-    }
-    if head.has(b"A2B0") || head.has(b"A2B1") {
-        // A table profile (LittleCMS: A2B1, else A2B0). moxcms's own
-        // conversion of these is 12 levels from LittleCMS on the fixtures
-        // (LittleCMS reads lut8/lut16 Lab in the version 2 encoding and
-        // interpolates it its own way); its road is not ported.
-        return Err(unsure("a table (A2Bx) profile"));
-    }
-    let matrix_tags: [&[u8; 4]; 6] = [b"rXYZ", b"gXYZ", b"bXYZ", b"rTRC", b"gTRC", b"bTRC"];
-    if !matrix_tags.iter().all(|t| head.has(t)) {
-        return Err(unsure("neither a table nor a matrix-shaper"));
-    }
-    if &icc[20..24] != b"XYZ " {
-        return Err(unsure("a matrix-shaper into Lab"));
-    }
-    typed(icc, head, &[b"rXYZ", b"gXYZ", b"bXYZ"], &[b"XYZ "], 20)?;
-    typed(icc, head, &[b"rTRC", b"gTRC", b"bTRC"], &[b"curv", b"para"], 12)?;
-    let profile = moxcms_profile(icc, head)?;
-    Lcms::rgb(&profile).map(How::Lcms).ok_or_else(|| unsure("curves or colorants this port does not follow"))
-}
-
-/// The road for a grey profile on a grey picture.
-fn grey_road(icc: &[u8], head: &Header) -> Result<How, Error> {
-    if ["A2B0", "A2B1", "D2B0", "D2B1"].iter().any(|t| head.has(t.as_bytes().try_into().unwrap())) {
-        return Err(unsure("a grey profile with tables"));
-    }
-    if !head.has(b"kTRC") {
-        return Err(unsure("a grey profile without a curve"));
-    }
-    if &icc[20..24] != b"XYZ " {
-        return Err(unsure("a grey profile into Lab"));
-    }
-    typed(icc, head, &[b"kTRC"], &[b"curv", b"para"], 12)?;
-    let profile = moxcms_profile(icc, head)?;
-    Lcms::grey(&profile).map(|t| How::Grey(Box::new(t))).ok_or_else(|| unsure("a grey curve this port does not follow"))
-}
-
-/// `imaging.profile_is_srgb` for a profile LittleCMS opens: Ok(true) when
-/// the probe colours come back within 2 levels. Err (fallback) when the
-/// engine cannot tell for sure what LittleCMS would.
-fn is_srgb(icc: &[u8], head: &Header) -> Result<bool, Error> {
-    if &icc[16..20] != b"RGB " {
-        return Ok(false); // LittleCMS can't build an RGB to RGB transform
-    }
-    let how = rgb_road(icc, head)?;
+/// `imaging.profile_is_srgb` on the way an RGB profile's numbers go to
+/// sRGB: whether the probe colours come back within 2 levels.
+fn is_srgb(how: &How) -> bool {
     let mut out = SRGB_PROBE;
-    how.run(&mut out)?;
-    let most = SRGB_PROBE.iter().zip(&out).map(|(&a, &b)| (a as i32 - b as i32).abs()).max().unwrap();
-    if most <= SRGB_LIMIT - SLACK {
-        Ok(true)
-    } else if most > SRGB_LIMIT + SLACK {
-        Ok(false)
-    } else {
-        Err(unsure("too near profile_is_srgb's limit to tell"))
+    how.run(&mut out);
+    SRGB_PROBE.iter().zip(&out).all(|(&a, &b)| (a as i32 - b as i32).abs() <= SRGB_LIMIT)
+}
+
+/// LittleCMS's `cmsIsMatrixShaper`.
+fn matrix_shaper(icc: &[u8], head: &Header) -> bool {
+    match &icc[16..20] {
+        b"GRAY" => head.has(b"kTRC"),
+        b"RGB " => [b"rXYZ", b"gXYZ", b"bXYZ", b"rTRC", b"gTRC", b"bTRC"].iter().all(|t| head.has(t)),
+        _ => false,
     }
+}
+
+/// Whether libvips' `icc_transform` takes the profile a picture carries
+/// (`vips_icc_load_profile_blob` with LittleCMS's `cmsIsIntentSupported`): its
+/// LittleCMS (2.20) opens nothing newer than version 4.4; then it asks for
+/// the relative colorimetric table or a matrix-shaper, else for the table of
+/// the intent the header names.
+fn libvips_takes(icc: &[u8], head: &Header) -> bool {
+    if head.version > LCMS_2_20 {
+        return false;
+    }
+    if head.has(b"A2B1") || matrix_shaper(icc, head) {
+        return true;
+    }
+    let named = [b"A2B0", b"A2B1", b"A2B2", b"A2B1"].get(be32(icc, 64).unwrap() as usize).copied();
+    named.is_some_and(|t| head.has(t))
 }
 
 /// `imaging.profile_is_srgb`: false for no profile or one LittleCMS
@@ -365,7 +320,9 @@ fn is_srgb(icc: &[u8], head: &Header) -> Result<bool, Error> {
 pub fn profile_is_srgb(icc: &[u8]) -> Result<bool, Error> {
     match lcms_header(icc) {
         None => Ok(false),
-        Some(head) => is_srgb(icc, &head),
+        // LittleCMS can't build an RGB to RGB transform from another space.
+        Some(_) if &icc[16..20] != b"RGB " => Ok(false),
+        Some(head) => Ok(is_srgb(&road(icc, &head)?)),
     }
 }
 
@@ -375,14 +332,16 @@ pub struct ToSrgb {
 }
 
 enum How {
-    /// RGB numbers through a matrix-shaper profile, LittleCMS's way.
+    /// RGB numbers through an RGB profile, LittleCMS's way.
     Lcms(Lcms),
     /// A grey profile on a grey picture: channel 0 through this table.
     Grey(Box<[[u8; 3]; 256]>),
+    /// The numbers as they are (`plan_saving`).
+    Same,
 }
 
 impl How {
-    fn run(&self, rgb: &mut [u8]) -> Result<(), Error> {
+    fn run(&self, rgb: &mut [u8]) {
         match self {
             How::Grey(table) => {
                 for px in rgb.chunks_exact_mut(3) {
@@ -390,8 +349,8 @@ impl How {
                 }
             }
             How::Lcms(l) => l.run(rgb),
+            How::Same => {}
         }
-        Ok(())
     }
 }
 
@@ -421,15 +380,27 @@ pub fn plan(icc: Option<&[u8]>, grey: bool) -> Result<Option<ToSrgb>, Error> {
         if !grey {
             return Ok(None); // a one-channel profile on a colour picture
         }
-        return Ok(Some(ToSrgb { how: grey_road(icc, &head)? }));
+        return Ok(Some(ToSrgb { how: road(icc, &head)? }));
     }
     if space != b"RGB " {
         return Ok(None); // CMYK, Lab ...: brought to sRGB when read, or not at all
     }
-    if is_srgb(icc, &head)? {
-        return Ok(None);
+    let how = road(icc, &head)?;
+    Ok((!is_srgb(&how)).then_some(ToSrgb { how }))
+}
+
+/// `plan` for a saved file, which Python converts with libvips
+/// (`_converted_to_srgb`), not with LittleCMS as Pillow has it. The two part
+/// where libvips does not take the profile: it then takes the numbers for
+/// sRGB already and leaves them as they are.
+pub fn plan_saving(icc: Option<&[u8]>, grey: bool) -> Result<Option<ToSrgb>, Error> {
+    let plan = plan(icc, grey)?;
+    if let (Some(_), Some(icc)) = (&plan, icc) {
+        if lcms_header(icc).is_some_and(|head| !libvips_takes(icc, &head)) {
+            return Ok(Some(ToSrgb { how: How::Same }));
+        }
     }
-    Ok(Some(ToSrgb { how: rgb_road(icc, &head)? }))
+    Ok(plan)
 }
 
 /// What libvips keeps of a PNG's iCCP profile as the picture's profile
@@ -494,7 +465,8 @@ impl ToSrgb {
         if rgb.len() % 3 != 0 {
             return Err(Error::value("colour: not whole RGB pixels"));
         }
-        self.how.run(rgb)
+        self.how.run(rgb);
+        Ok(())
     }
 
     /// Convert 8-bit BGRX pixels (4 bytes each: blue, green, red, and a
@@ -515,6 +487,7 @@ impl ToSrgb {
                 }
             }
             How::Lcms(l) => l.run_bgrx(px),
+            How::Same => {}
         }
         Ok(())
     }

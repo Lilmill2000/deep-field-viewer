@@ -49,7 +49,7 @@ struct Uncap;
 
 impl Drop for Uncap {
     fn drop(&mut self) {
-        set_cpu_level_cap(3);
+        set_cpu_level_cap(0);
     }
 }
 
@@ -173,7 +173,7 @@ fn closeness(a: &[u8], b: &[u8]) -> (u8, f64) {
 #[test]
 fn every_cpu_level_gives_identical_pixels() {
     let _uncap = Uncap;
-    let best = set_cpu_level_cap(3); // no cap: the level this CPU has
+    let best = set_cpu_level_cap(0); // no cap: the level this CPU has
     let levels: Vec<i32> = (1..=best).collect();
     let mut first: Option<(i32, Vec<(String, Got)>)> = None;
     let (mut ringing, mut ringing_differ, mut worst) = (0usize, 0usize, (0u8, f64::INFINITY));

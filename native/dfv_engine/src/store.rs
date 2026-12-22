@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use crate::budget::{refuse_impossible_png, work_fit, Budget, LevelPlan};
 use crate::error::{Error, ErrorKind};
 use crate::first_look::first_look;
+use crate::how::{self, How};
 use crate::messages;
 use crate::paths::{long_path, short_path};
 use crate::planner;
@@ -51,6 +52,12 @@ pub struct Header {
     /// held as stored, `turn` 1, as Python does).
     pub deepest: u8,
     pub top: u8,
+    /// How the file was opened (`Store::open_how`): it is read again the same
+    /// way (`Store::region_reader`).
+    pub asked: How,
+    /// The pictures `How::page` can name: 1, unless the reader counted more
+    /// (a TIFF's pages, F6; a PDF's, F18).
+    pub pages: u32,
 }
 
 impl Header {
@@ -73,6 +80,8 @@ impl Header {
             streamable: false,
             deepest: 0,
             top: 0,
+            asked: How::default(),
+            pages: 1,
         }
     }
 
@@ -641,15 +650,10 @@ pub(crate) fn whole_fits(header: &Header, scratch: u128, budget: Budget) -> Resu
     unpacked_whole(header, header.width as u128 * header.height as u128 * 3, scratch, budget)
 }
 
-thread_local! {
-    /// An `open_held` is planning on this thread (`holding`).
-    static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 /// Whether the open now planning on this thread may hold the picture
 /// reduced (`Store::open_held`).
 pub(crate) fn holding() -> bool {
-    HOLDING.with(|h| h.get())
+    how::asked().held
 }
 
 /// How a store may hold its picture.
@@ -684,7 +688,7 @@ impl Store {
     /// The planners are in `planner.rs` (design §4.6); a kind none of them
     /// reads yet gets the "nothing applied" error with `needs_fallback`.
     pub fn open(path: &Path, budget: Budget) -> Result<Store, Error> {
-        Store::open_as(path, budget, Hold::Whole)
+        Store::open_how(path, budget, How::default())
     }
 
     /// `open`, for a reader that can show a picture held reduced (the
@@ -693,21 +697,32 @@ impl Store {
     /// (`Header::top`), as Python holds it, and is not refused. Its frame
     /// (`frame`) is level `top`; `region_reader` reads level 0 again.
     pub fn open_held(path: &Path, budget: Budget) -> Result<Store, Error> {
-        Store::open_as(path, budget, Hold::Reduced)
+        Store::open_how(path, budget, How { held: true, ..How::default() })
     }
 
-    fn open_as(path: &Path, budget: Budget, hold: Hold) -> Result<Store, Error> {
+    /// `open`, with the choices some kinds leave: a page, the camera's own
+    /// JPEG of a RAW, the size to draw at (`How`). A RAW without such a JPEG
+    /// gives its sensor data.
+    pub fn open_how(path: &Path, budget: Budget, how: How) -> Result<Store, Error> {
         let (_, file) = names(path);
         first_look(&file)?;
         let kind = identify(&file)?;
         if matches!(kind, Some(Kind::Png | Kind::Apng)) {
             refuse_impossible_png(&file)?;
         }
-        let was = HOLDING.with(|h| h.replace(hold == Hold::Reduced));
-        let planned = planner::plan(path, kind, budget);
-        HOLDING.with(|h| h.set(was));
-        let (header, plan) = planned?;
-        Store::with_plan_as(header, plan, budget, hold)
+        if how.camera_preview && how.page == 0 && kind == Some(Kind::Raw) {
+            if let Some(p) = crate::raw_preview::find(&file, budget.ram)? {
+                let mut store = Store::open_range(path, p.offset, p.len, budget)?;
+                store.header.asked = how;
+                return Ok(store);
+            }
+        }
+        let (mut header, plan) = how::planning(how, || planner::plan(path, kind, budget))?;
+        if how.page >= header.pages {
+            return Err(how::no_such_page(how.page, header.pages));
+        }
+        header.asked = how;
+        Store::with_plan_as(header, plan, budget, if how.held { Hold::Reduced } else { Hold::Whole })
     }
 
     /// `len` bytes of `path` from `offset`, opened as a JPEG (PHASE3_DESIGN
@@ -873,7 +888,9 @@ impl Store {
         if self.header.top == 0 {
             return Err(Error::internal("the picture is held whole"));
         }
-        crate::reduced::RegionReader::new(&self.header, Budget::now())
+        // (Planned as `open` plans: what is read here is never held reduced.)
+        let how = How { held: false, ..self.header.asked };
+        how::planning(how, || crate::reduced::RegionReader::new(&self.header, Budget::now()))
     }
 
     pub fn header(&self) -> &Header {
@@ -1777,6 +1794,22 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_how_is_open_with_choices() {
+        let p = std::env::temp_dir().join(format!("dfv_open_how_{}.ppm", std::process::id()));
+        std::fs::write(&p, b"P6 2 1 255\n\x01\x02\x03\x04\x05\x06").unwrap();
+        let budget = Budget { ram: PLENTY, workers: 4 };
+        let open = Store::open(&p, budget).unwrap();
+        assert_eq!((open.header().pages, open.header().asked), (1, How::default()));
+        // What a picture has no use for changes nothing.
+        let how = How { camera_preview: true, size: Some((9, 9)), ..How::default() };
+        let same = Store::open_how(&p, budget, how).unwrap();
+        assert_eq!(*same.header(), Header { asked: how, ..open.header().clone() });
+        let e = Store::open_how(&p, budget, How { page: 1, ..How::default() }).err().unwrap();
+        assert_eq!(e.reason, how::no_such_page(1, 1).reason);
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

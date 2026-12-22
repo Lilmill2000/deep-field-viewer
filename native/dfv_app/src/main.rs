@@ -1,7 +1,7 @@
 //! `dfv_app.exe`: Deep Field Viewer, native. Started with nothing, or with one
 //! lone file name, it is the viewer window (PHASE3_DESIGN.md §2.1); anything
 //! else is the command line of PHASE2_DESIGN.md: `convert`, `decode --raw`,
-//! `info`.
+//! `info`, `formats`.
 //!
 //! A Windows-subsystem program, so that the viewer opens without a console
 //! window; `console::attach` gives the command line its output (§2.5). The
@@ -13,19 +13,29 @@
 #![windows_subsystem = "windows"]
 
 mod args;
+mod batch;
 mod cmd_convert;
 mod cmd_decode;
+mod cmd_formats;
 mod cmd_info;
 mod console;
 mod files;
 mod json;
 mod trace;
+// (The window is Windows' only until L5 has it compile everywhere.)
+#[cfg(windows)]
 mod viewer;
 mod words;
 
 use std::io::Write;
 
 use args::Command;
+use dfv_engine::Budget;
+
+/// Linux and macOS never refuse memory by themselves (PHASE6_DESIGN 3).
+#[cfg(unix)]
+#[global_allocator]
+static ALLOC: dfv_engine::sys::alloc::Alloc = dfv_engine::sys::alloc::Alloc;
 
 pub const EXIT_DONE: i32 = 0;
 pub const EXIT_FAILED: i32 = 1;
@@ -63,7 +73,7 @@ fn run(trace: &mut trace::Trace, args: Vec<std::ffi::OsString>) -> i32 {
         Ok(Command::View(_)) => EXIT_USAGE,
         Ok(Command::Help) => {
             let mut out = std::io::stdout().lock();
-            let _ = out.write_all(words::HELP.as_bytes());
+            let _ = out.write_all(words::help().as_bytes());
             EXIT_DONE
         }
         Ok(Command::Version) => {
@@ -74,16 +84,32 @@ fn run(trace: &mut trace::Trace, args: Vec<std::ffi::OsString>) -> i32 {
             tell(&usage.text());
             EXIT_USAGE
         }
-        Ok(Command::Convert(c)) => traced("convert", c.trace, trace, |t| cmd_convert::run(&c, t)),
+        Ok(Command::Convert(c)) => traced("convert", c.trace, trace, |t| cmd_convert::run(&c, Budget::now(), t)),
+        Ok(Command::Batch(b)) => traced("convert", b.each.trace, trace, |t| batch::run(&b, t)),
         Ok(Command::Decode(d)) => traced("decode", d.trace, trace, |t| cmd_decode::run(&d, t)),
         Ok(Command::Info(i)) => traced("info", i.trace, trace, |t| cmd_info::run(&i, t)),
+        Ok(Command::Formats { json }) => cmd_formats::run(json),
     }
 }
 
+/// The viewer window, with the file named if one was.
+#[cfg(windows)]
+fn view(path: Option<std::ffi::OsString>) -> i32 {
+    viewer::run(path.map(std::path::PathBuf::from))
+}
+
+#[cfg(not(windows))]
+fn view(_path: Option<std::ffi::OsString>) -> i32 {
+    tell("The window isn't built for this system yet; the commands work (see --help).");
+    EXIT_NOT_YET
+}
+
 fn main() {
+    #[cfg(unix)]
+    dfv_engine::sys::guard();
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if let Some(Command::View(path)) = args::viewer(&args) {
-        std::process::exit(viewer::run(path.map(std::path::PathBuf::from)));
+        std::process::exit(view(path));
     }
     let mut trace = trace::Trace::begin();
     console::attach();

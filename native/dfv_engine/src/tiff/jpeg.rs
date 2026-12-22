@@ -360,7 +360,7 @@ pub(super) fn sampling_factors(data: &[u8]) -> Option<Vec<(u8, u8)>> {
 /// Decode a piece with libjpeg-turbo (TurboJPEG, libjpeg's defaults: the
 /// slow integer IDCT and fancy upsampling, as imagecodecs and libtiff leave
 /// them) into `out` (`rows` x `cols` pixels of `bands` samples, 1: grey, 3:
-/// RGB), with `tables` (JPEGTables) when the reader uses them. Ok: what was
+/// RGB, 4: CMYK), with `tables` (JPEGTables) when the reader uses them. Ok: what was
 /// warned of, libtiff's word on the size and libjpeg's first warning
 /// (imagecodecs passes it by; libtiff logs it). Err: libjpeg's words, or
 /// what tifffile or libtiff would refuse.
@@ -387,7 +387,11 @@ pub fn turbo_piece(
         _ => 4,
     };
     let (w, h) = (f.width as usize, f.height as usize);
-    let layout = if bands == 1 { Layout::Grey } else { Layout::Rgb };
+    let layout = match bands {
+        1 => Layout::Grey,
+        4 => Layout::Cmyk,
+        _ => Layout::Rgb,
+    };
     let b = bands as usize;
     let want = rows * cols * b;
     let mut said = Vec::new();

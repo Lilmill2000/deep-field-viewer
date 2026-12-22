@@ -1,72 +1,23 @@
-//! The command line (PHASE2_DESIGN §3): `convert`, `decode`, `info`,
-//! `--help`, `--version`, and the hidden test-only options of §3.2.
+//! The command line (PHASE2_DESIGN §3, PHASE6_DESIGN 6.5): `convert`,
+//! `decode`, `info`, `formats`, `--help`, `--version`, and the hidden
+//! test-only options of §3.2.
 //!
 //! - The command comes first. Options may come before, between or after the
 //!   file names; `--` ends the options. Every option may be given once;
 //!   `--color` is accepted for `--colour`.
 //! - File names stay `OsString`s, so any Windows name works.
 //! - Every problem is a usage error (exit 2) with the words of §3.3.
+//! - An option that is right but whose work isn't built is not refused here:
+//!   the command answers "not yet" (exit 3).
 
 use std::ffi::OsString;
+use std::path::Path;
 
+use dfv_engine::export::formats;
+use dfv_engine::meta::Remove;
+
+use crate::batch::{Batch, IfExists};
 use crate::words;
-
-/// The formats of `formats.SAVE` (key, `SaveFormat.label`), in its order
-/// (formats.py:2289-2326). The export's own table comes with P2-5.
-pub const FORMATS: [(&str, &str); 16] = [
-    ("jpeg", "JPEG"),
-    ("png", "PNG (lossless)"),
-    ("tiff", "TIFF (lossless, LZW)"),
-    ("webp", "WebP"),
-    ("jxl", "JPEG XL"),
-    ("avif", "AVIF"),
-    ("jp2", "JPEG 2000"),
-    ("jxr", "JPEG XR"),
-    ("gif", "GIF (256 colours)"),
-    ("bmp", "BMP (uncompressed)"),
-    ("tga", "TGA (uncompressed)"),
-    ("qoi", "QOI (lossless, fast)"),
-    ("ppm", "PPM (uncompressed)"),
-    ("fits", "FITS (astronomy)"),
-    ("pdf", "PDF (one page)"),
-    ("ico", "ICO (Windows icon)"),
-];
-
-/// `formats.EXT_TO_KEY` (formats.py:2327-2329).
-const EXT_TO_KEY: [(&str, &str); 25] = [
-    (".jpg", "jpeg"),
-    (".png", "png"),
-    (".tif", "tiff"),
-    (".webp", "webp"),
-    (".jxl", "jxl"),
-    (".avif", "avif"),
-    (".jp2", "jp2"),
-    (".jxr", "jxr"),
-    (".gif", "gif"),
-    (".bmp", "bmp"),
-    (".tga", "tga"),
-    (".qoi", "qoi"),
-    (".ppm", "ppm"),
-    (".fits", "fits"),
-    (".pdf", "pdf"),
-    (".ico", "ico"),
-    (".jpeg", "jpeg"),
-    (".jpe", "jpeg"),
-    (".jfif", "jpeg"),
-    (".tiff", "tiff"),
-    (".fit", "fits"),
-    (".fts", "fits"),
-    (".j2k", "jp2"),
-    (".wdp", "jxr"),
-    (".hdp", "jxr"),
-];
-
-/// `SaveFormat.name` of a key from `FORMATS`: the label up to " ("
-/// (formats.py `SaveFormat.name`), "GIF" from "GIF (256 colours)".
-pub fn format_name(key: &str) -> &'static str {
-    let label = FORMATS.iter().find(|(k, _)| *k == key).map_or("", |(_, label)| label);
-    label.split(" (").next().unwrap_or(label)
-}
 
 /// `os.path.basename` (ntpath): the part after the last `\` or `/`, and
 /// after a drive's colon.
@@ -76,20 +27,6 @@ pub fn base_name(path: &str) -> &str {
         _ => path,
     };
     after_drive.rsplit(['\\', '/']).next().unwrap_or(after_drive)
-}
-
-/// `formats.format_for_path`: the key a file name's extension asks for
-/// (`os.path.splitext`, lowered), or None. ntpath's splitext looks only at
-/// the separators, not at a drive: "C:.png" has the extension ".png".
-pub fn format_for_path(path: &str) -> Option<&'static str> {
-    let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
-    let dot = name.rfind('.')?;
-    // splitext: leading dots are part of the name, not an extension.
-    if name[..dot].bytes().all(|b| b == b'.') {
-        return None;
-    }
-    let ext = name[dot..].to_lowercase();
-    EXT_TO_KEY.iter().find(|(e, _)| *e == ext).map(|(_, k)| *k)
 }
 
 /// JPEG chroma subsampling (`jpeg_parallel.SUBSAMPLING`, jpeg_parallel.py:89).
@@ -127,15 +64,18 @@ pub struct Testing {
     pub workers: Option<usize>,
     pub no_overlap: bool,
     pub dump_pixels: Option<OsString>,
+    /// The WebP encoder gives up (PHASE5_DESIGN 5).
+    pub webp_refuse: bool,
 }
 
-/// `convert`: the arguments of `export_image` (§3.1's table).
+/// `convert`: the arguments of `export_image` (§3.1's table), and what 1.1.0
+/// didn't have (PHASE6_DESIGN 5.2 and 6).
 #[derive(Debug, Clone, PartialEq)]
 #[allow(dead_code)] // read by the convert command from P2-6 on
 pub struct Convert {
     pub input: OsString,
     pub output: OsString,
-    /// A key of `FORMATS`.
+    /// A key of `formats::save`.
     pub format: &'static str,
     /// None: the format's default (`spec.quality or 90`).
     pub quality: Option<u32>,
@@ -151,6 +91,14 @@ pub struct Convert {
     pub ppi: Option<f64>,
     pub linear: bool,
     pub colour: Colour,
+    /// `--depth 8`: 8 bits a channel, also where picture and format have more.
+    pub eight_bits: bool,
+    /// The one page to save, counted from 0 as in `How::page`. None: what the
+    /// format can hold of them.
+    pub page: Option<u32>,
+    /// `--raw preview`: a camera RAW's own JPEG (`How::camera_preview`).
+    pub raw_preview: bool,
+    pub remove: Remove,
     pub trace: bool,
     pub testing: Testing,
 }
@@ -180,11 +128,13 @@ pub enum Command {
     Help,
     Version,
     Convert(Convert),
+    Batch(Batch),
     Decode(Decode),
     Info(Info),
+    Formats { json: bool },
 }
 
-/// A usage error: the `{problem}` of `dfv_app: {problem}. See dfv_app --help.`
+/// A usage error: the `problem` of `words::usage`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Usage(pub String);
 
@@ -200,6 +150,7 @@ enum Cmd {
     Convert,
     Decode,
     Info,
+    Formats,
 }
 
 impl Cmd {
@@ -208,6 +159,7 @@ impl Cmd {
             Cmd::Convert => "convert",
             Cmd::Decode => "decode",
             Cmd::Info => "info",
+            Cmd::Formats => "formats",
         }
     }
 }
@@ -225,6 +177,14 @@ enum Opt {
     Ppi,
     Linear,
     Colour,
+    Depth,
+    Page,
+    RemoveLocation,
+    RemoveDetails,
+    To,
+    Out,
+    Recurse,
+    IfExists,
     Trace,
     Raw,
     Json,
@@ -233,6 +193,7 @@ enum Opt {
     TestWorkers,
     TestNoOverlap,
     TestDumpPixels,
+    TestWebpRefuse,
 }
 
 impl Opt {
@@ -249,6 +210,14 @@ impl Opt {
             "--ppi" => Opt::Ppi,
             "--linear" => Opt::Linear,
             "--colour" | "--color" => Opt::Colour,
+            "--depth" => Opt::Depth,
+            "--page" => Opt::Page,
+            "--remove-location" => Opt::RemoveLocation,
+            "--remove-details" => Opt::RemoveDetails,
+            "--to" => Opt::To,
+            "--out" => Opt::Out,
+            "--recurse" => Opt::Recurse,
+            "--if-exists" => Opt::IfExists,
             "--trace" => Opt::Trace,
             "--raw" => Opt::Raw,
             "--json" => Opt::Json,
@@ -257,19 +226,32 @@ impl Opt {
             "--test-workers" => Opt::TestWorkers,
             "--test-no-overlap" => Opt::TestNoOverlap,
             "--test-dump-pixels" => Opt::TestDumpPixels,
+            "--test-webp-refuse" => Opt::TestWebpRefuse,
             _ => return None,
         })
     }
 
     fn takes_value(self) -> bool {
-        !matches!(self, Opt::Lossless | Opt::Linear | Opt::Trace | Opt::Json | Opt::TestNoOverlap)
+        !matches!(
+            self,
+            Opt::Lossless
+                | Opt::Linear
+                | Opt::RemoveLocation
+                | Opt::RemoveDetails
+                | Opt::Recurse
+                | Opt::Trace
+                | Opt::Json
+                | Opt::TestNoOverlap
+                | Opt::TestWebpRefuse
+        )
     }
 
     fn for_command(self, cmd: Cmd) -> bool {
         match self {
-            Opt::Trace => true,
-            Opt::Raw => cmd == Cmd::Decode,
-            Opt::Json => cmd == Cmd::Info,
+            Opt::Trace => cmd != Cmd::Formats,
+            // (`decode` takes the file to write, `convert` "preview".)
+            Opt::Raw => matches!(cmd, Cmd::Decode | Cmd::Convert),
+            Opt::Json => matches!(cmd, Cmd::Info | Cmd::Formats),
             _ => cmd == Cmd::Convert,
         }
     }
@@ -311,6 +293,12 @@ fn parse_size(v: &str) -> Option<(u32, u32)> {
     (w >= 1 && h >= 1).then_some((w, h))
 }
 
+/// The format that `--format` or `--to` (`opt`) names.
+fn parse_format(opt: &str, v: &str) -> Result<&'static str, Usage> {
+    // (A name that isn't Unicode has U+FFFD here, which no key has.)
+    formats::save(&v.to_lowercase()).map(|f| f.key).ok_or_else(|| Usage(words::bad_format(opt, v)))
+}
+
 /// What the options set, before the command's own checks.
 #[derive(Default)]
 struct Given {
@@ -324,22 +312,62 @@ struct Given {
     ppi: Option<f64>,
     linear: bool,
     colour: Option<Colour>,
+    eight_bits: bool,
+    page: Option<u32>,
+    raw_preview: bool,
+    remove: Remove,
+    to: Option<&'static str>,
+    out: Option<OsString>,
+    recurse: bool,
+    if_exists: Option<IfExists>,
     trace: bool,
     raw: Option<OsString>,
     json: bool,
     testing: Testing,
 }
 
+impl Given {
+    /// `convert` of one picture, or of each one of many.
+    fn convert(self, input: OsString, output: OsString, format: &'static str) -> Result<Convert, Usage> {
+        if self.subsampling.is_some() && format != "jpeg" {
+            return Err(Usage(words::subsampling_jpeg_only()));
+        }
+        if self.testing.webp_refuse && format != "webp" {
+            return Err(Usage(words::webp_refuse_webp_only()));
+        }
+        Ok(Convert {
+            input,
+            output,
+            format,
+            quality: self.quality,
+            lossless: self.lossless,
+            subsampling: self.subsampling.unwrap_or(Subsampling::S444),
+            size: self.size,
+            box_: self.box_,
+            angle: self.angle.unwrap_or(0.0),
+            ppi: self.ppi,
+            linear: self.linear,
+            colour: self.colour.unwrap_or(Colour::Auto),
+            eight_bits: self.eight_bits,
+            page: self.page,
+            raw_preview: self.raw_preview,
+            remove: self.remove,
+            trace: self.trace,
+            testing: self.testing,
+        })
+    }
+}
+
 /// The lone-path rule (PHASE3_DESIGN §2.1): no arguments opens the viewer
 /// empty; exactly one that does not start with `-` and is not `convert`,
-/// `decode` or `info` opens the viewer on that file. Anything else is the
-/// command line. Looks at the arguments only, so `main` can call it before
-/// anything of the command line is set up.
+/// `decode`, `info` or `formats` opens the viewer on that file. Anything
+/// else is the command line. Looks at the arguments only, so `main` can call
+/// it before anything of the command line is set up.
 pub fn viewer(args: &[OsString]) -> Option<Command> {
     match args {
         [] => Some(Command::View(None)),
         [one] if !one.as_encoded_bytes().starts_with(b"-")
-            && !matches!(one.to_str(), Some("convert" | "decode" | "info")) =>
+            && !matches!(one.to_str(), Some("convert" | "decode" | "info" | "formats")) =>
         {
             Some(Command::View(Some(one.clone())))
         }
@@ -372,6 +400,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Usage
         Some("convert") => Cmd::Convert,
         Some("decode") => Cmd::Decode,
         Some("info") => Cmd::Info,
+        Some("formats") => Cmd::Formats,
         _ if is_option(first) => {
             let name = lossy(first);
             return Err(Usage(if name == "--" || Opt::lookup(&name).is_some() {
@@ -413,15 +442,19 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Usage
             match opt {
                 Opt::Lossless => given.lossless = true,
                 Opt::Linear => given.linear = true,
+                Opt::RemoveLocation => given.remove.location = true,
+                Opt::RemoveDetails => given.remove.all = true,
+                Opt::Recurse => given.recurse = true,
                 Opt::Trace => given.trace = true,
                 Opt::Json => given.json = true,
                 Opt::TestNoOverlap => given.testing.no_overlap = true,
+                Opt::TestWebpRefuse => given.testing.webp_refuse = true,
                 _ => unreachable!("an option without a value"),
             }
             continue;
         }
         let Some(value) = rest.next() else {
-            return Err(Usage(if opt == Opt::Raw {
+            return Err(Usage(if opt == Opt::Raw && cmd == Cmd::Decode {
                 words::decode_needs_raw()
             } else {
                 words::needs_value(&name)
@@ -432,10 +465,22 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Usage
         // A value that is not Unicode fails every check below but a path's.
         let text = value.to_str();
         match opt {
-            Opt::Format => {
-                let lower = v.to_lowercase();
-                let key = FORMATS.iter().find(|(k, _)| *k == lower).filter(|_| text.is_some());
-                given.format = Some(key.ok_or_else(|| Usage(words::bad_format(v)))?.0);
+            Opt::Format => given.format = Some(parse_format(&name, v)?),
+            Opt::To => given.to = Some(parse_format(&name, v)?),
+            Opt::Out => given.out = Some(value.clone()),
+            Opt::IfExists => {
+                given.if_exists = Some(match text {
+                    Some("skip") => IfExists::Skip,
+                    Some("rename") => IfExists::Rename,
+                    Some("replace") => IfExists::Replace,
+                    _ => return Err(Usage(words::bad_if_exists(v))),
+                });
+            }
+            Opt::Depth if text == Some("8") => given.eight_bits = true,
+            Opt::Depth => return Err(Usage(words::bad_depth(v))),
+            Opt::Page => {
+                let n = text.and_then(|t| t.trim().parse::<u32>().ok()).and_then(|n| n.checked_sub(1));
+                given.page = Some(n.ok_or_else(|| Usage(words::bad_page(v)))?);
             }
             Opt::Quality => {
                 let q = text.and_then(|t| t.trim().parse::<u32>().ok()).filter(|q| (1..=100).contains(q));
@@ -477,7 +522,9 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Usage
                     _ => return Err(Usage(words::bad_colour(v))),
                 });
             }
-            Opt::Raw => given.raw = Some(value.clone()),
+            Opt::Raw if cmd == Cmd::Decode => given.raw = Some(value.clone()),
+            Opt::Raw if text == Some("preview") => given.raw_preview = true,
+            Opt::Raw => return Err(Usage(words::bad_raw(v))),
             Opt::TestDumpPixels => given.testing.dump_pixels = Some(value.clone()),
             Opt::TestRam | Opt::TestBigtiffFrom => {
                 let n = text.and_then(|t| t.trim().parse::<u64>().ok());
@@ -492,13 +539,46 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Usage
                 let n = text.and_then(|t| t.trim().parse::<usize>().ok()).filter(|n| (1..=1024).contains(n));
                 given.testing.workers = Some(n.ok_or_else(|| Usage(words::bad_test_workers(v)))?);
             }
-            Opt::Lossless | Opt::Linear | Opt::Trace | Opt::Json | Opt::TestNoOverlap => unreachable!(),
+            Opt::Lossless
+            | Opt::Linear
+            | Opt::RemoveLocation
+            | Opt::RemoveDetails
+            | Opt::Recurse
+            | Opt::Trace
+            | Opt::Json
+            | Opt::TestNoOverlap
+            | Opt::TestWebpRefuse => unreachable!(),
         }
+    }
+
+    // Many files into a folder (PHASE6_DESIGN 6.5).
+    match (given.to, given.out.take()) {
+        (Some(format), Some(out)) => {
+            if given.format.is_some() {
+                return Err(Usage(words::format_and_to()));
+            }
+            if files.is_empty() {
+                return Err(Usage(words::convert_needs_any()));
+            }
+            return Ok(Command::Batch(Batch {
+                inputs: files,
+                out,
+                recurse: given.recurse,
+                // (Loses nothing: no file is written over, none is left out.)
+                if_exists: given.if_exists.unwrap_or(IfExists::Rename),
+                each: given.convert(OsString::new(), OsString::new(), format)?,
+            }));
+        }
+        (None, None) if given.recurse => return Err(Usage(words::many_only("--recurse"))),
+        (None, None) if given.if_exists.is_some() => return Err(Usage(words::many_only("--if-exists"))),
+        (None, None) => {}
+        _ => return Err(Usage(words::to_and_out())),
     }
 
     let wanted = match cmd {
         Cmd::Convert => 2,
         Cmd::Decode | Cmd::Info => 1,
+        Cmd::Formats => 0,
     };
     if files.len() < wanted {
         return Err(Usage(match cmd {
@@ -510,41 +590,24 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Usage
         return Err(Usage(words::unexpected_argument(&lossy(extra))));
     }
     let mut files = files.into_iter();
-    let input = files.next().expect("counted");
+    let mut file = || files.next().expect("counted");
 
     match cmd {
         Cmd::Convert => {
-            let output = files.next().expect("counted");
-            let out = lossy(&output);
+            let (input, output) = (file(), file());
+            let named = formats::format_for_path(Path::new(&output));
             let format = match given.format {
                 Some(key) => key,
-                None => format_for_path(&out).ok_or_else(|| Usage(words::format_from_name(base_name(&out))))?,
+                None => named.ok_or_else(|| Usage(words::format_from_name(base_name(&lossy(&output)))))?.key,
             };
-            if given.subsampling.is_some() && format != "jpeg" {
-                return Err(Usage(words::subsampling_jpeg_only()));
-            }
-            Ok(Command::Convert(Convert {
-                input,
-                output,
-                format,
-                quality: given.quality,
-                lossless: given.lossless,
-                subsampling: given.subsampling.unwrap_or(Subsampling::S444),
-                size: given.size,
-                box_: given.box_,
-                angle: given.angle.unwrap_or(0.0),
-                ppi: given.ppi,
-                linear: given.linear,
-                colour: given.colour.unwrap_or(Colour::Auto),
-                trace: given.trace,
-                testing: given.testing,
-            }))
+            Ok(Command::Convert(given.convert(input, output, format)?))
         }
         Cmd::Decode => {
             let raw = given.raw.ok_or_else(|| Usage(words::decode_needs_raw()))?;
-            Ok(Command::Decode(Decode { input, raw, trace: given.trace }))
+            Ok(Command::Decode(Decode { input: file(), raw, trace: given.trace }))
         }
-        Cmd::Info => Ok(Command::Info(Info { input, json: given.json, trace: given.trace })),
+        Cmd::Info => Ok(Command::Info(Info { input: file(), json: given.json, trace: given.trace })),
+        Cmd::Formats => Ok(Command::Formats { json: given.json }),
     }
 }
 
@@ -556,10 +619,15 @@ mod tests {
         parse(args.iter().map(OsString::from))
     }
 
+    /// `text` with this test program's own name put back to dfv_app.
+    fn as_dfv_app(text: String) -> String {
+        text.replace(&words::program(), "dfv_app")
+    }
+
     /// The full stderr line of a usage error.
     fn err(args: &[&str]) -> String {
         match parse_strs(args) {
-            Err(u) => u.text(),
+            Err(u) => as_dfv_app(u.text()),
             Ok(c) => panic!("{args:?} parsed as {c:?}"),
         }
     }
@@ -567,6 +635,13 @@ mod tests {
     fn convert(args: &[&str]) -> Convert {
         match parse_strs(args) {
             Ok(Command::Convert(c)) => c,
+            other => panic!("{args:?}: {other:?}"),
+        }
+    }
+
+    fn batch(args: &[&str]) -> Batch {
+        match parse_strs(args) {
+            Ok(Command::Batch(b)) => b,
             other => panic!("{args:?}: {other:?}"),
         }
     }
@@ -590,9 +665,12 @@ mod tests {
             assert_eq!(parse_strs(&[name]), Ok(Command::View(Some(os(name)))), "{name}");
         }
         // Not Unicode: still a file name.
-        use std::os::windows::ffi::OsStringExt;
-        let odd = OsString::from_wide(&[0x61, 0xD800, 0x2E, 0x70, 0x6E, 0x67]);
-        assert_eq!(parse(vec![odd.clone()]), Ok(Command::View(Some(odd))));
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let odd = OsString::from_wide(&[0x61, 0xD800, 0x2E, 0x70, 0x6E, 0x67]);
+            assert_eq!(parse(vec![odd.clone()]), Ok(Command::View(Some(odd))));
+        }
     }
 
     #[test]
@@ -602,13 +680,14 @@ mod tests {
         assert_eq!(err(&["info"]), "dfv_app: info needs a picture to read. See dfv_app --help.");
         assert_eq!(err(&["decode"]), "dfv_app: decode needs a picture to read. See dfv_app --help.");
         assert_eq!(err(&["-"]), "dfv_app: unknown command '-'. See dfv_app --help.");
+        assert_eq!(parse_strs(&["formats"]), Ok(Command::Formats { json: false }));
         assert_eq!(err(&["--"]), "dfv_app: no command given. See dfv_app --help.");
         assert_eq!(err(&["--trace"]), "dfv_app: no command given. See dfv_app --help.");
         assert_eq!(err(&["--bogus"]), "dfv_app: unknown option '--bogus'. See dfv_app --help.");
         assert_eq!(parse_strs(&["--help"]), Ok(Command::Help));
         assert_eq!(parse_strs(&["-h"]), Ok(Command::Help));
         assert_eq!(parse_strs(&["--version"]), Ok(Command::Version));
-        for args in [&["convert"][..], &["-"], &["--help"], &["photo.jpg", "more.jpg"]] {
+        for args in [&["convert"][..], &["formats"], &["-"], &["--help"], &["photo.jpg", "more.jpg"]] {
             let args: Vec<OsString> = args.iter().map(OsString::from).collect();
             assert_eq!(viewer(&args), None, "{args:?}");
         }
@@ -629,19 +708,30 @@ mod tests {
 
     #[test]
     fn help_text_has_the_grammar_and_hides_test_options() {
+        let help = as_dfv_app(words::help());
         for line in [
             "dfv_app convert <in> <out> [--format KEY] [--quality N] [--lossless]",
             "[--subsampling 444|422|420] [--size WxH]",
             "[--crop X,Y,W,H | --box CX,CY,W,H] [--angle DEG]",
-            "[--ppi N] [--linear] [--colour auto|srgb] [--trace]",
+            "[--ppi N] [--linear] [--colour auto|srgb] [--depth 8]",
+            "[--page N] [--raw preview] [--remove-location] [--remove-details]",
+            "dfv_app convert <files or folders>... --to KEY --out FOLDER [--recurse]",
+            "[--if-exists skip|rename|replace] [any option above but --format]",
             "dfv_app decode <in> --raw <out.raw> [--trace]",
             "dfv_app info <in> [--json] [--trace]",
+            "dfv_app formats [--json]",
             "dfv_app --help | -h",
             "dfv_app --version",
         ] {
-            assert!(words::HELP.contains(line), "{line}");
+            assert!(help.contains(line), "{line}");
         }
-        assert!(!words::HELP.contains("--test-"));
+        assert!(help.lines().all(|line| line.len() < 80));
+        assert!(!help.contains("--test-"));
+        // 1.1.0's sixteen formats, then the newer ones that can be written.
+        let (_, keys) = help.split_once("KEY is one of:").unwrap();
+        let (keys, _) = keys.split_once("Other").unwrap();
+        let keys: Vec<&str> = keys.split(',').map(str::trim).collect();
+        assert!(keys.starts_with(&formats::SAVE.each_ref().map(|f| f.key)), "{keys:?}");
     }
 
     #[test]
@@ -655,7 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_and_info() {
+    fn decode_info_and_formats() {
         assert_eq!(
             parse_strs(&["decode", "a.jpg", "--raw", "o.raw"]),
             Ok(Command::Decode(Decode { input: os("a.jpg"), raw: os("o.raw"), trace: false }))
@@ -672,6 +762,7 @@ mod tests {
             parse_strs(&["info", "--json", "a.jpg", "--trace"]),
             Ok(Command::Info(Info { input: os("a.jpg"), json: true, trace: true }))
         );
+        assert_eq!(parse_strs(&["formats", "--json"]), Ok(Command::Formats { json: true }));
         // `--raw` takes any value as its path, even one starting with '-'.
         assert!(matches!(parse_strs(&["decode", "a", "--raw", "-x.raw"]), Ok(Command::Decode(d)) if d.raw == os("-x.raw")));
     }
@@ -696,6 +787,10 @@ mod tests {
                 ppi: None,
                 linear: false,
                 colour: Colour::Auto,
+                eight_bits: false,
+                page: None,
+                raw_preview: false,
+                remove: Remove { location: false, all: false },
                 trace: false,
                 testing: Testing::default(),
             }
@@ -704,8 +799,8 @@ mod tests {
 
     #[test]
     fn format_option_and_names() {
-        for (key, _) in FORMATS {
-            assert_eq!(convert(&["convert", "a", "b.out", "--format", key]).format, key);
+        for f in &formats::SAVE {
+            assert_eq!(convert(&["convert", "a", "b.out", "--format", f.key]).format, f.key);
         }
         assert_eq!(convert(&["convert", "a", "b", "--format", "PNG"]).format, "png");
         // --format wins over the name.
@@ -721,11 +816,10 @@ mod tests {
             // ntpath.splitext ignores the drive: ('C:', '.png'), ('C:.', '.png').
             ("C:.png", "png"), ("C:..png", "png"),
         ] {
-            assert_eq!(format_for_path(name), Some(key), "{name}");
             assert_eq!(convert(&["convert", "a", name]).format, key, "{name}");
         }
         for name in ["o", "o.raw", ".png", "..png", r"dir.png\o", "dir.png/o", "o.png.", "C:", r"C:x\.png"] {
-            assert_eq!(format_for_path(name), None, "{name}");
+            assert_eq!(formats::format_for_path(Path::new(name)), None, "{name}");
         }
     }
 
@@ -805,10 +899,45 @@ mod tests {
             "convert", "a", "b.tif", "--test-ram", "123456789", "--test-bigtiff-from", "1000",
             "--test-workers", "3", "--test-no-overlap", "--test-dump-pixels", "p.rgb",
         ]);
+        assert!(convert(&["convert", "a", "b.webp", "--test-webp-refuse"]).testing.webp_refuse);
         assert_eq!(
             c.testing,
-            Testing { ram: Some(123456789), bigtiff_from: Some(1000), workers: Some(3), no_overlap: true, dump_pixels: Some(os("p.rgb")) }
+            Testing { ram: Some(123456789), bigtiff_from: Some(1000), workers: Some(3), no_overlap: true, dump_pixels: Some(os("p.rgb")), webp_refuse: false }
         );
+    }
+
+    #[test]
+    fn depth_page_raw_and_the_removals() {
+        assert!(convert(&["convert", "a", "b.png", "--depth", "8"]).eight_bits);
+        // Counted from 1 on the command line, from 0 after it.
+        for (v, page) in [("1", 0), ("12", 11), ("4294967295", u32::MAX - 1)] {
+            assert_eq!(convert(&["convert", "a", "b.png", "--page", v]).page, Some(page));
+        }
+        assert!(convert(&["convert", "a.cr2", "b.jpg", "--raw", "preview"]).raw_preview);
+        let removed = |args: &[&str]| convert(&[&["convert", "a", "b.png"], args].concat()).remove;
+        assert_eq!(removed(&["--remove-location"]), Remove { location: true, all: false });
+        assert_eq!(removed(&["--remove-details"]), Remove { location: false, all: true });
+        assert_eq!(removed(&["--remove-details", "--remove-location"]), Remove { location: true, all: true });
+    }
+
+    #[test]
+    fn many_files() {
+        let b = batch(&["convert", "a.tif", "folder", "--to", "PNG", "--out", "o", "c.jpg"]);
+        assert_eq!((b.inputs, b.out), (vec![os("a.tif"), os("folder"), os("c.jpg")], os("o")));
+        assert_eq!((b.recurse, b.if_exists), (false, IfExists::Rename));
+        // Each file is saved as a single `convert` without options saves it.
+        assert_eq!(b.each, Convert { input: os(""), output: os(""), ..convert(&["convert", "a", "b.png"]) });
+
+        for (v, what) in [("skip", IfExists::Skip), ("rename", IfExists::Rename), ("replace", IfExists::Replace)] {
+            assert_eq!(batch(&["convert", "a", "--to", "png", "--out", "o", "--if-exists", v]).if_exists, what);
+        }
+        let b = batch(&[
+            "convert", "--recurse", "--to", "jpeg", "--out", "o", "--quality", "80", "--subsampling", "420", "--size", "9x8",
+            "--page", "2", "--remove-location", "--trace", "--", "-a",
+        ]);
+        assert_eq!((b.inputs, b.recurse), (vec![os("-a")], true));
+        assert_eq!((b.each.format, b.each.quality, b.each.subsampling), ("jpeg", Some(80), Subsampling::S420));
+        assert_eq!((b.each.size, b.each.page, b.each.remove.location, b.each.trace), (Some((9, 8)), Some(1), true, true));
     }
 
     #[test]
@@ -885,8 +1014,13 @@ mod tests {
             (&["convert", "a", "b.png", "-q"], "-q"),
             (&["convert", "a", "b.png", "--quality=5"], "--quality=5"),
             (&["convert", "a", "b.png", "--json"], "--json"),
-            (&["convert", "a", "b.png", "--raw", "x"], "--raw"),
             (&["info", "a", "--quality", "5"], "--quality"),
+            (&["info", "a", "--page", "2"], "--page"),
+            (&["decode", "a", "--raw", "o", "--depth", "8"], "--depth"),
+            (&["decode", "a", "--raw", "o", "--out", "o"], "--out"),
+            (&["info", "a", "--remove-location"], "--remove-location"),
+            (&["formats", "--trace"], "--trace"),
+            (&["formats", "--to", "png"], "--to"),
             (&["info", "a", "--raw", "x"], "--raw"),
             (&["info", "a", "--test-ram", "5"], "--test-ram"),
             (&["decode", "a", "--json"], "--json"),
@@ -900,7 +1034,8 @@ mod tests {
     fn usage_needs_a_value() {
         for opt in [
             "--format", "--quality", "--subsampling", "--size", "--crop", "--box", "--angle", "--ppi",
-            "--colour", "--color", "--test-ram", "--test-bigtiff-from", "--test-workers", "--test-dump-pixels",
+            "--colour", "--color", "--depth", "--page", "--raw", "--to", "--out", "--if-exists",
+            "--test-ram", "--test-bigtiff-from", "--test-workers", "--test-dump-pixels",
         ] {
             assert_eq!(err(&["convert", "a", "b.jpg", opt]), format!("dfv_app: {opt} needs a value. See dfv_app --help."));
         }
@@ -925,6 +1060,9 @@ mod tests {
             (&["convert", "a", "b.jpg", "--color", "auto", "--colour", "auto"], "--colour"),
             (&["convert", "a", "b.jpg", "--test-no-overlap", "--test-no-overlap"], "--test-no-overlap"),
             (&["convert", "a", "b.jpg", "--test-ram", "1", "--test-ram", "1"], "--test-ram"),
+            (&["convert", "a", "b.jpg", "--page", "1", "--page", "1"], "--page"),
+            (&["convert", "a", "--to", "png", "--to", "png"], "--to"),
+            (&["convert", "a", "--recurse", "--recurse"], "--recurse"),
             (&["info", "a", "--json", "--json"], "--json"),
             (&["decode", "a", "--raw", "o", "--raw", "o"], "--raw"),
             // Twice is found before the value is looked at.
@@ -1030,15 +1168,51 @@ mod tests {
 
     #[test]
     fn usage_bad_format() {
+        // formats::SAVE's keys, in order, then the newer formats that can be written.
         for v in ["jpg", "tif", "raw", ""] {
-            assert_eq!(
-                err(&["convert", "a", "b.png", "--format", v]),
-                format!("dfv_app: --format must be one of jpeg, png, tiff, webp, jxl, avif, jp2, jxr, gif, bmp, tga, qoi, ppm, fits, pdf, ico, not '{v}'. See dfv_app --help.")
-            );
+            for args in [["convert", "a", "b.png", "--format", v], ["convert", "a", "b", "--to", v]] {
+                let said = err(&args);
+                let start = format!(
+                    "dfv_app: {} must be one of jpeg, png, tiff, webp, jxl, avif, jp2, jxr, gif, bmp, tga, qoi, ppm, fits, pdf, ico",
+                    args[3]
+                );
+                assert!(said.starts_with(&start), "{said}");
+                assert!(said.ends_with(&format!(", not '{v}'. See dfv_app --help.")), "{said}");
+            }
         }
-        // The list in the words is FORMATS' keys, in order.
-        let keys: Vec<&str> = FORMATS.iter().map(|(k, _)| *k).collect();
-        assert!(words::bad_format("x").contains(&keys.join(", ")));
+    }
+
+    #[test]
+    fn usage_bad_depth_page_raw_and_if_exists() {
+        for (opt, must, bad) in [
+            ("--depth", "8", &["16", "10", "0", "eight", ""][..]),
+            ("--page", "a whole number, 1 or more", &["0", "-1", "1.5", "2-4", "all", "4294967296", ""]),
+            ("--raw", "preview", &["Preview", "o.raw", ""]),
+            ("--if-exists", "skip, rename or replace", &["overwrite", "Skip", ""]),
+        ] {
+            for v in bad {
+                assert_eq!(
+                    err(&["convert", "a", "b.png", opt, v]),
+                    format!("dfv_app: {opt} must be {must}, not '{v}'. See dfv_app --help.")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn usage_many_files() {
+        for (args, said) in [
+            (&["convert", "a", "b", "--to", "png"][..], "--to and --out go together: a format, and a folder to save in"),
+            (&["convert", "a", "b.png", "--out", "o"], "--to and --out go together: a format, and a folder to save in"),
+            (&["convert", "a", "b.png", "--recurse"], "--recurse needs --to and --out"),
+            (&["convert", "a", "b.png", "--if-exists", "skip"], "--if-exists needs --to and --out"),
+            (&["convert", "a", "--to", "png", "--out", "o", "--format", "png"], "--format and --to can't be used together"),
+            (&["convert", "--to", "png", "--out", "o"], "convert needs pictures or folders to read"),
+            (&["convert", "a", "--to", "png", "--out", "o", "--subsampling", "420"], "--subsampling is for JPEG only"),
+            (&["convert", "a", "b.png", "--test-webp-refuse"], "--test-webp-refuse is for WebP only"),
+        ] {
+            assert_eq!(err(args), format!("dfv_app: {said}. See dfv_app --help."), "{args:?}");
+        }
     }
 
     #[test]
@@ -1082,22 +1256,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn format_names() {
-        // [(k, f.name) for k, f in formats.SAVE.items()], printed by the .venv Python.
-        let python = [
-            ("jpeg", "JPEG"), ("png", "PNG"), ("tiff", "TIFF"), ("webp", "WebP"), ("jxl", "JPEG XL"),
-            ("avif", "AVIF"), ("jp2", "JPEG 2000"), ("jxr", "JPEG XR"), ("gif", "GIF"), ("bmp", "BMP"),
-            ("tga", "TGA"), ("qoi", "QOI"), ("ppm", "PPM"), ("fits", "FITS"), ("pdf", "PDF"), ("ico", "ICO"),
-        ];
-        assert_eq!(FORMATS.map(|(k, _)| (k, format_name(k))), python);
-        assert_eq!(
-            words::not_yet_format(format_name("gif")),
-            "Not yet: this tool can't save GIF yet. Deep Field Viewer's window can."
-        );
-        assert_eq!(
-            words::not_yet_format(format_name("webp")),
-            "Not yet: this tool can't save WebP yet. Deep Field Viewer's window can."
-        );
-    }
 }

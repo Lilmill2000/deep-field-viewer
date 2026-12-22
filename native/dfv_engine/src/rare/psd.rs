@@ -506,16 +506,8 @@ pub fn read_pillow(_file: &Path, data: &[u8], budget: Budget) -> Read {
         PilMode::Cmyk => {
             // the ";I" unpackers turn the stored paper back into ink; then cmyk2rgb
             let mut rgb = super::zeroed::<u8>(n * 3)?;
-            let mul = |a: u32, b: u32| {
-                let t = a * b + 128;
-                ((t >> 8) + t) >> 8
-            };
-            for i in 0..n {
-                let nk = bands[3][i] as u32; // 255 - (255 - stored)
-                for k in 0..3 {
-                    let ink = 255 - bands[k][i] as u32;
-                    rgb[i * 3 + k] = nk.saturating_sub(mul(ink, nk)).min(255) as u8;
-                }
+            for (i, px) in rgb.chunks_exact_mut(3).enumerate() {
+                px.copy_from_slice(&crate::colour::cmyk::pillow([0, 1, 2, 3].map(|k| 255 - bands[k][i])));
             }
             drop(bands);
             Got::new(Array { width, height, channels: 3, values: Values::U8(rgb) })

@@ -12,10 +12,12 @@
 //! screen colour conversion, §11) into a BGRX buffer of the canvas's size, so
 //! that showing it is a copy into the back buffer and one `SetDIBitsToDevice`.
 //!
-//! Kinds that need Windows' codecs (HEIC/HEIF, AVIF, camera RAW, JPEG XR)
-//! and files the engine refuses (`needs_fallback` among them) are never
-//! prefetched; neither is a picture whose profile the screen conversion
-//! refuses.
+//! Kinds that need Windows' codecs (AVIF, camera RAW, JPEG XR) and files the
+//! engine refuses (`needs_fallback` among them) are never prefetched; neither
+//! is a picture whose profile the screen conversion refuses. HEIC is, one
+//! picture ahead (PHASE5_DESIGN 4.2 step 4, P5-2b): the next picture in the
+//! paging direction (the last page key's; before one, the folder's next),
+//! never the one behind. A decode of one costs about what a large JPEG's does.
 //!
 //! The window looks entries up by "the file paged from, and the step"
 //! (`take`): the worker records, for the picture on screen, which file is
@@ -202,6 +204,8 @@ struct Shared {
     /// On a weak PC: the one step prefetched (the last page key's); None:
     /// both (next first).
     only: Option<i64>,
+    /// The paging direction, 1 or -1 (`ahead`), at the last `set_current`.
+    ahead: i64,
     /// The worker runs in background mode.
     background: bool,
     /// Test only: a prefetch running when everything is dropped is not told
@@ -250,10 +254,25 @@ pub fn workers() -> usize {
     (worker_count() / 4).max(1)
 }
 
-/// Kinds never prefetched: those read through Windows' codecs (COM, long
-/// decodes in the background; §9), and anything not a picture.
-fn kind_prefetched(kind: Option<Kind>) -> bool {
-    !matches!(kind, None | Some(Kind::Heif | Kind::Avif | Kind::Raw | Kind::RawMaybe | Kind::JpegXr))
+/// Whether a file of `kind` is prefetched, `ahead` saying that it is the
+/// next picture in the paging direction. Never: the kinds read through
+/// Windows' codecs (COM, long decodes in the background; §9), and anything
+/// not a picture. HEIC: only ahead (PHASE5_DESIGN 4.2 step 4).
+fn kind_prefetched(kind: Option<Kind>, ahead: bool) -> bool {
+    match kind {
+        None | Some(Kind::Avif | Kind::Raw | Kind::RawMaybe | Kind::JpegXr) => false,
+        Some(Kind::Heif) => ahead,
+        Some(_) => true,
+    }
+}
+
+/// The paging direction after page key `key` (its step; None: no page key
+/// yet, and the folder's next picture is ahead).
+fn ahead(key: Option<i64>) -> i64 {
+    match key {
+        Some(step) if step < 0 => -1,
+        _ => 1,
+    }
 }
 
 /// Bytes of a `w` x `h` picture's frame and levels 1..=deepest.
@@ -370,10 +389,12 @@ impl Cache {
                 g.stats.weak_skipped += 1;
                 return;
             }
-            if g.current.as_deref() != Some(from.as_str()) || g.only != only {
+            let ahead = ahead(key);
+            if g.current.as_deref() != Some(from.as_str()) || g.only != only || g.ahead != ahead {
                 g.gen += 1;
             }
             g.only = only;
+            g.ahead = ahead;
             g.current = Some(from);
             g.canvas = Some(canvas);
             g.dirty = true;
@@ -582,19 +603,19 @@ impl Cache {
         }
         self.lock().background = background;
         loop {
-            let (gen, current, canvas, only) = {
+            let (gen, current, canvas, only, ahead) = {
                 let mut g = self.lock();
                 while !g.dirty {
                     g = self.changed.wait(g).unwrap_or_else(|p| p.into_inner());
                 }
                 g.dirty = false;
-                (g.gen, g.current.clone(), g.canvas, g.only)
+                (g.gen, g.current.clone(), g.canvas, g.only, g.ahead)
             };
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if let Some(canvas) = canvas {
                     self.remake_views(gen, canvas);
                     if let Some(from) = current {
-                        if self.pass(gen, &from, canvas, only) {
+                        if self.pass(gen, &from, canvas, only, ahead) {
                             // P4-1: the first pass that ran to its end.
                             super::steps::stamp(super::steps::Step::PrefetchDone);
                         }
@@ -605,9 +626,9 @@ impl Cache {
     }
 
     /// Prefetch the next, then the previous picture of `from` (`only`: just
-    /// the one step, the weak-PC rule). True when the pass ran to its end
-    /// (nothing else was asked for meanwhile).
-    fn pass(&self, gen: u64, from: &str, canvas: Canvas, only: Option<i64>) -> bool {
+    /// the one step, the weak-PC rule; `ahead`: the paging direction). True
+    /// when the pass ran to its end (nothing else was asked for meanwhile).
+    fn pass(&self, gen: u64, from: &str, canvas: Canvas, only: Option<i64>, ahead: i64) -> bool {
         let wanted = |step: i64| only.is_none_or(|o| o == step);
         let next = wanted(1).then(|| folder::neighbour(from, 1, &folder::READ_EXTS)).flatten().filter(|p| p != from);
         let prev = wanted(-1).then(|| folder::neighbour(from, -1, &folder::READ_EXTS)).flatten().filter(|p| p != from);
@@ -632,6 +653,8 @@ impl Cache {
             drop(g);
             drop(gone);
         }
+        // (In a folder of two files the one ahead is also the one behind.)
+        let next_ahead = if ahead < 0 { prev.clone() } else { next.clone() };
         let mut seen: Vec<String> = Vec::new();
         for to in [next, prev].into_iter().flatten() {
             if seen.contains(&to) {
@@ -640,7 +663,7 @@ impl Cache {
             seen.push(to.clone());
             let have = self.lock().entries.iter().any(|e| e.path == to);
             if !have {
-                self.prefetch(gen, &to, canvas);
+                self.prefetch(gen, &to, canvas, next_ahead.as_ref() == Some(&to));
             }
             if self.lock().gen != gen {
                 return false;
@@ -695,14 +718,14 @@ impl Cache {
         }
     }
 
-    fn prefetch(&self, gen: u64, path: &str, canvas: Canvas) {
+    fn prefetch(&self, gen: u64, path: &str, canvas: Canvas, ahead: bool) {
         let file = dfv_engine::paths::long_path(std::path::Path::new(path));
         // Taken before anything is read: a change while it is read makes it stale.
         let Some(stamped) = stamp(path) else {
             self.lock().stats.refused += 1;
             return;
         };
-        if !kind_prefetched(dfv_engine::identify(&file).ok().flatten()) {
+        if !kind_prefetched(dfv_engine::identify(&file).ok().flatten(), ahead) {
             self.lock().stats.kinds_skipped += 1;
             return;
         }
@@ -848,13 +871,59 @@ mod tests {
 
     #[test]
     fn kinds_read_through_windows_codecs_are_not_prefetched() {
-        for k in [Kind::Heif, Kind::Avif, Kind::Raw, Kind::RawMaybe, Kind::JpegXr] {
-            assert!(!kind_prefetched(Some(k)), "{k:?}");
+        for ahead in [true, false] {
+            for k in [Kind::Avif, Kind::Raw, Kind::RawMaybe, Kind::JpegXr] {
+                assert!(!kind_prefetched(Some(k), ahead), "{k:?}");
+            }
+            assert!(!kind_prefetched(None, ahead));
+            for k in [Kind::Jpeg, Kind::Png, Kind::Tiff, Kind::Webp, Kind::Gif, Kind::Fits, Kind::Bmp] {
+                assert!(kind_prefetched(Some(k), ahead), "{k:?}");
+            }
         }
-        assert!(!kind_prefetched(None));
-        for k in [Kind::Jpeg, Kind::Png, Kind::Tiff, Kind::Webp, Kind::Gif, Kind::Fits, Kind::Bmp] {
-            assert!(kind_prefetched(Some(k)), "{k:?}");
+    }
+
+    #[test]
+    fn heic_is_prefetched_only_ahead() {
+        assert!(kind_prefetched(Some(Kind::Heif), true));
+        assert!(!kind_prefetched(Some(Kind::Heif), false));
+        // Ahead: the last page key's direction; the folder's next before one.
+        assert_eq!([None, Some(1), Some(3), Some(0), Some(-1), Some(-2)].map(ahead), [1, 1, 1, 1, -1, -1]);
+    }
+
+    /// The worker's own pass over a folder of HEIC files, no window: only
+    /// the file ahead is opened and kept; on a weak PC's one step too.
+    #[test]
+    fn a_pass_takes_the_heic_ahead_and_no_other() {
+        let data = std::env::var_os("DFV_BENCH_DATA").map(std::path::PathBuf::from);
+        let data = data.unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../dfv-bench-data"));
+        let photo = data.join("corpus/open/photo_heic/photo.heic");
+        if !photo.is_file() {
+            eprintln!("photo.heic not in the corpus: skipped");
+            return;
         }
+        let dir = std::env::temp_dir().join(format!("dfv-ahead-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        for n in ["1.heic", "2.heic", "3.heic"] {
+            std::fs::copy(&photo, file(n)).unwrap();
+        }
+        let canvas = Canvas { w: 300, h: 200, dpi: 96 };
+        let opener = super::super::opener::get(0, 0);
+        for (only, step, kept, skipped) in [(None, 1, "3.heic", 1), (None, -1, "1.heic", 1), (Some(-1), -1, "1.heic", 0)] {
+            let cache = Cache {
+                shared: Mutex::new(Shared::default()),
+                changed: Condvar::new(),
+                opener,
+                on: AtomicBool::new(true),
+                delay_ms: AtomicU64::new(0),
+            };
+            assert!(cache.pass(0, &file("2.heic"), canvas, only, step));
+            let r = cache.report();
+            let held: Vec<&String> = r.entries.iter().map(|e| &e.0).collect();
+            assert_eq!(held, [&file(kept)], "{only:?} {step}");
+            assert_eq!((r.stats.made, r.stats.kinds_skipped), (1, skipped), "{only:?} {step}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

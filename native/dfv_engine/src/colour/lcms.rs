@@ -1,232 +1,81 @@
-//! LittleCMS 2.19's own 8-bit roads from a profile to its built-in sRGB, as
-//! Pillow's `ImageCms.buildTransform(..., "RGB"/"L", "RGB",
-//! RELATIVE_COLORIMETRIC)` takes them (flags 0), for the two kinds of
-//! profile nearly every picture carries:
+//! LittleCMS 2.19's finished 8-bit transforms from a profile to its built-in
+//! sRGB, as Pillow's `ImageCms.buildTransform(..., "RGB"/"L", "RGB",
+//! RELATIVE_COLORIMETRIC)` gives them (flags 0), and how they run over
+//! pixels. `pipe.rs` builds them from a profile, following LittleCMS's
+//! optimiser:
 //!
-//! - **RGB matrix-shaper** (three colorants and three curves, no A2B
-//!   table): `OptimizeMatrixShaper` (cmsopt.c). The input curves sampled at
-//!   256 points into 1.14 fixed point, one 3x3 matrix in 1.14, and the
-//!   output curves sampled at 16385 points and rounded to 8 bits. When the
-//!   matrix comes out as the identity, `OptimizeByJoiningCurves` instead:
-//!   both curves joined into a 4096-point 16-bit table.
-//! - **Grey** (one curve): no matrix-shaper road exists for one channel, so
-//!   LittleCMS resamples the whole pipeline into a 33-point 16-bit table
-//!   (`OptimizeByResampling`, `_cmsReasonableGridpointsByColorspace`) and
-//!   interpolates (`Eval1Input`). Near black on a linear grey this is up to
-//!   7 levels from the exact answer, which is what Python shows and saves.
+//! - **Matrix-shaper** (three colorants and three curves; nearly every
+//!   picture's profile): `MatShaperEval16` (cmsopt.c). The input curves
+//!   sampled at 256 points into 1.14 fixed point, one 3x3 matrix in 1.14,
+//!   and the output curves sampled at 16385 points and rounded to 8 bits.
+//! - **Curves**: where the matrix comes out as the identity, both curves
+//!   joined into a 4096-point 16-bit table (`FastEvaluateCurves8`).
+//! - **Grid** (tables): a curve per channel, 33 x 33 x 33 nodes of 16 bits
+//!   and the tetrahedral interpolation of `PrelinEval8`.
+//! - **Grey** (one channel): no such road exists for it, so LittleCMS
+//!   samples the whole pipeline at 33 points and interpolates
+//!   (`Eval1Input`); here that is a table of the 256 greys. Near black on a
+//!   linear grey this is up to 7 levels from the exact answer, which is what
+//!   Python shows and saves.
 //!
-//! The profile's colorants and curves come from moxcms's parse. The sRGB end
-//! is LittleCMS's `cmsCreate_sRGBProfile`: Rec. 709 primaries and D65,
-//! Bradford-adapted to D50, and the IEC 61966-2.1 curve. libvips does the
-//! same with its own sRGB profile (within 1 level of this one on every
-//! fixture).
-
-use moxcms::{ColorProfile, ToneReprCurve};
+//! The sRGB end is LittleCMS's `cmsCreate_sRGBProfile`: Rec. 709 primaries
+//! and D65, Bradford-adapted to D50, and the IEC 61966-2.1 curve. libvips
+//! does the same with its own sRGB profile (within 1 level of this one on
+//! every fixture).
 
 type Mat = [[f64; 3]; 3];
 
-const MATRIX_DET_TOLERANCE: f64 = 0.0001;
-const D50: [f64; 3] = [0.9642, 1.0, 0.8249];
+pub(super) const MATRIX_DET_TOLERANCE: f64 = 0.0001;
+pub(super) const D50: [f64; 3] = [0.9642, 1.0, 0.8249];
 
-/// `_cmsQuickSaturateWord`.
-fn sat_word(d: f64) -> u16 {
+/// `_cmsQuickSaturateWord`, with `_cmsQuickFloor`'s own rounding: a number
+/// within 1/131072 below a whole one counts as that one, and a NaN is
+/// 32767.
+pub(super) fn sat_word(d: f64) -> u16 {
     let d = d + 0.5;
     if d <= 0.0 {
         0
     } else if d >= 65535.0 {
         0xFFFF
     } else {
-        d.floor() as u16
+        // 2^36 * 1.5: the sum keeps 16 bits after the point.
+        let sum = (d - 32767.0) + 103_079_215_104.0;
+        ((sum.to_bits() as u32 as i32 >> 16) as u16).wrapping_add(32767)
+    }
+}
+
+/// C's conversion of a double to an int on x86: a NaN or a number no int
+/// holds is the least one.
+pub(super) fn c_int(d: f64) -> i32 {
+    if d > -2_147_483_649.0 && d < 2_147_483_648.0 {
+        d as i32
+    } else {
+        i32::MIN
     }
 }
 
 /// `FROM_16_TO_8`.
-fn to8(w: u16) -> u8 {
+pub(super) fn to8(w: u16) -> u8 {
     ((w as u32 * 65281 + 8_388_608) >> 24) as u8
 }
 
 /// `FROM_8_TO_16`.
-fn to16(b: u8) -> u16 {
+pub(super) fn to16(b: u8) -> u16 {
     (b as u16) << 8 | b as u16
 }
 
 /// `_cmsToFixedDomain`.
-fn to_fixed_domain(a: i32) -> i32 {
+pub(super) fn to_fixed_domain(a: i32) -> i32 {
     a + ((a + 0x7FFF) / 0xFFFF)
 }
 
 /// `LinearInterp`.
-fn linear_interp(a: i32, l: i32, h: i32) -> u16 {
-    let dif = (h - l) * a + 0x8000;
-    ((dif >> 16) + l) as u16
+pub(super) fn linear_interp(a: i32, l: i32, h: i32) -> u16 {
+    let dif = ((h - l) as u32).wrapping_mul(a as u32).wrapping_add(0x8000);
+    ((dif >> 16) as i32 + l) as u16
 }
 
-/// `LinLerp1D` on a 16-bit table.
-fn lerp16(table: &[u16], v: u16) -> u16 {
-    let domain = table.len() as i32 - 1;
-    if v == 0xFFFF || domain == 0 {
-        return table[domain as usize];
-    }
-    let val3 = to_fixed_domain(domain * v as i32);
-    let cell0 = (val3 >> 16) as usize;
-    let rest = val3 & 0xFFFF;
-    linear_interp(rest, table[cell0] as i32, table[cell0 + 1] as i32)
-}
-
-/// A tone curve as LittleCMS holds it.
-#[derive(Clone, Debug)]
-pub(super) enum Curve {
-    /// cmsBuildParametricToneCurve(type, params); type < 0 is the inverse.
-    Para(i32, [f64; 7]),
-    /// A 16-bit table (`curv` with more than one entry).
-    Table(Vec<u16>),
-}
-
-impl Curve {
-    /// `Type_Curve_Read` / `Type_ParametricCurve_Read` of what moxcms read;
-    /// None for a curve this port does not know.
-    pub(super) fn from_moxcms(c: &ToneReprCurve) -> Option<Curve> {
-        let mut p = [0f64; 7];
-        match c {
-            ToneReprCurve::Lut(t) if t.is_empty() => {
-                p[0] = 1.0;
-                Some(Curve::Para(1, p))
-            }
-            ToneReprCurve::Lut(t) if t.len() == 1 => {
-                p[0] = t[0] as f64 / 256.0; // u8Fixed8
-                Some(Curve::Para(1, p))
-            }
-            ToneReprCurve::Lut(t) => Some(Curve::Table(t.clone())),
-            ToneReprCurve::Parametric(params) => {
-                let ty = match params.len() {
-                    1 => 1,
-                    3 => 2,
-                    4 => 3,
-                    5 => 4,
-                    7 => 5,
-                    _ => return None,
-                };
-                for (d, &s) in p.iter_mut().zip(params) {
-                    *d = s as f64;
-                }
-                Some(Curve::Para(ty, p))
-            }
-        }
-    }
-
-    /// LittleCMS's sRGB curve (`Build_sRGBGamma`), reversed.
-    fn srgb_reversed() -> Curve {
-        Curve::Para(-4, [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045, 0.0, 0.0])
-    }
-
-    /// `DefaultEvalParametricFn` for the types used here.
-    fn para(ty: i32, p: &[f64; 7], r: f64) -> f64 {
-        match ty {
-            1 => {
-                if r < 0.0 {
-                    if (p[0] - 1.0).abs() < MATRIX_DET_TOLERANCE {
-                        r
-                    } else {
-                        0.0
-                    }
-                } else {
-                    r.powf(p[0])
-                }
-            }
-            2 => {
-                if p[1].abs() < MATRIX_DET_TOLERANCE {
-                    return 0.0;
-                }
-                let disc = -p[2] / p[1];
-                if r >= disc {
-                    let e = p[1] * r + p[2];
-                    if e > 0.0 {
-                        e.powf(p[0])
-                    } else {
-                        0.0
-                    }
-                } else {
-                    0.0
-                }
-            }
-            3 => {
-                if p[1].abs() < MATRIX_DET_TOLERANCE {
-                    return 0.0;
-                }
-                let disc = (-p[2] / p[1]).max(0.0);
-                if r >= disc {
-                    let e = p[1] * r + p[2];
-                    if e > 0.0 {
-                        e.powf(p[0]) + p[3]
-                    } else {
-                        0.0
-                    }
-                } else {
-                    p[3]
-                }
-            }
-            4 => {
-                if r >= p[4] {
-                    let e = p[1] * r + p[2];
-                    if e > 0.0 {
-                        e.powf(p[0])
-                    } else {
-                        0.0
-                    }
-                } else {
-                    r * p[3]
-                }
-            }
-            5 => {
-                if r >= p[4] {
-                    let e = p[1] * r + p[2];
-                    if e > 0.0 {
-                        e.powf(p[0]) + p[5]
-                    } else {
-                        p[5]
-                    }
-                } else {
-                    r * p[3] + p[6]
-                }
-            }
-            -4 => {
-                let e = p[1] * p[4] + p[2];
-                let disc = if e < 0.0 { 0.0 } else { e.powf(p[0]) };
-                if r >= disc {
-                    if p[0].abs() < MATRIX_DET_TOLERANCE || p[1].abs() < MATRIX_DET_TOLERANCE {
-                        0.0
-                    } else {
-                        (r.powf(1.0 / p[0]) - p[2]) / p[1]
-                    }
-                } else if p[3].abs() < MATRIX_DET_TOLERANCE {
-                    0.0
-                } else {
-                    r / p[3]
-                }
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    /// `cmsEvalToneCurveFloat`.
-    fn eval(&self, v: f32) -> f32 {
-        match self {
-            Curve::Para(ty, p) => Curve::para(*ty, p, v as f64) as f32,
-            Curve::Table(t) => {
-                let w = sat_word(v as f64 * 65535.0);
-                (lerp16(t, w) as f64 / 65535.0) as f32
-            }
-        }
-    }
-
-    /// Whether the curve gives finite numbers over 0..=1 (LittleCMS would
-    /// carry infinities and NaNs through its tables in ways not ported).
-    fn tame(&self) -> bool {
-        (0..=64).all(|i| self.eval(i as f32 / 64.0).is_finite())
-    }
-}
-
-fn mul(a: &Mat, b: &Mat) -> Mat {
+pub(super) fn mul(a: &Mat, b: &Mat) -> Mat {
     let mut r = [[0f64; 3]; 3];
     for i in 0..3 {
         for j in 0..3 {
@@ -241,7 +90,7 @@ fn mul_vec(a: &Mat, v: [f64; 3]) -> [f64; 3] {
 }
 
 /// `_cmsMAT3inverse`.
-fn inverse(a: &Mat) -> Option<Mat> {
+pub(super) fn inverse(a: &Mat) -> Option<Mat> {
     let c0 = a[1][1] * a[2][2] - a[1][2] * a[2][1];
     let c1 = -a[1][0] * a[2][2] + a[1][2] * a[2][0];
     let c2 = a[1][0] * a[2][1] - a[1][1] * a[2][0];
@@ -271,7 +120,7 @@ fn bradford(from: [f64; 3], to: [f64; 3]) -> Mat {
 
 /// The colorants of `cmsCreate_sRGBProfile` (`_cmsBuildRGB2XYZtransferMatrix`
 /// with Rec. 709 primaries and D65, then `_cmsAdaptMatrixToD50`).
-fn srgb_colorants() -> Mat {
+pub(super) fn srgb_colorants() -> Mat {
     let (xn, yn) = (0.3127, 0.3290);
     let [(xr, yr), (xg, yg), (xb, yb)] = [(0.64, 0.33), (0.30, 0.60), (0.15, 0.06)];
     let prim: Mat = [[xr, xg, xb], [yr, yg, yb], [1.0 - xr - yr, 1.0 - xg - yg, 1.0 - xb - yb]];
@@ -285,8 +134,8 @@ fn srgb_colorants() -> Mat {
 }
 
 /// `DOUBLE_TO_1FIXED14`.
-fn fixed14(x: f64) -> i32 {
-    (x * 16384.0 + 0.5).floor() as i32
+pub(super) fn fixed14(x: f64) -> i32 {
+    c_int((x * 16384.0 + 0.5).floor())
 }
 
 /// A finished 8-bit transform, as LittleCMS would run it.
@@ -295,102 +144,157 @@ pub(super) enum Lcms {
     MatShaper { shaper1: [[i32; 256]; 3], mat: [[i32; 3]; 3], shaper2: Box<[[u8; 16385]; 3]> },
     /// FastEvaluateCurves8, then 16 to 8 bits.
     Curves(Box<[[u8; 256]; 3]>),
+    /// PrelinEval8, then 16 to 8 bits.
+    Grid(Box<Grid>),
+}
+
+/// Where a channel's 8-bit value falls in the grid: the node before it and
+/// the rest to the next, 16 bits.
+#[derive(Clone, Copy, Default)]
+struct Cell {
+    node: u16,
+    rest: u16,
+}
+
+/// Nodes a grid holds room for: a `u16` can't miss them.
+const NODES: usize = 1 << 16;
+
+/// A table transform: `Prelin8Data` and its nodes.
+pub(super) struct Grid {
+    x: [[Cell; 256]; 3],
+    /// `ways`: `PrelinEval8`'s six tetrahedra.
+    way: [[u16; 2]; 8],
+    /// From a cell's first node to its last.
+    across: u16,
+    /// Red, green, blue and an unused 0, so that a node is read at once. A
+    /// value on a grid's last node has a rest of 0, so what stands past the
+    /// end counts for nothing.
+    nodes: Box<[[u16; 4]; NODES]>,
+}
+
+/// By `Grid::order`, the two nodes on the way from a cell's first node to its
+/// last, whose steps along the three channels are `step`. (Two of the eight
+/// orders can't happen; where two rests are equal either way gives the same
+/// sum.)
+pub(super) fn ways(step: [usize; 3]) -> [[usize; 2]; 8] {
+    std::array::from_fn(|k| {
+        let (rg, gb, rb) = (k & 1 != 0, k & 2 != 0, k & 4 != 0);
+        let (first, second) = match (rg, gb, rb) {
+            (true, true, _) => (0, 1),
+            (true, false, true) => (0, 2),
+            (true, false, false) => (2, 0),
+            (false, true, true) => (1, 0),
+            (false, true, false) => (1, 2),
+            (false, false, _) => (2, 1),
+        };
+        [step[first], step[first] + step[second]]
+    })
+}
+
+/// Three rests from the greatest to the least.
+#[inline(always)]
+pub(super) fn falling(rx: u32, ry: u32, rz: u32) -> [u32; 3] {
+    let most = rx.max(ry).max(rz);
+    let least = rx.min(ry).min(rz);
+    [most, rx + ry + rz - most - least, least]
+}
+
+/// Between the four nodes on the way through a cell, by the rests from the
+/// greatest to the least: LittleCMS's (v1 - v0) w1 + (v2 - v1) w2 +
+/// (v3 - v2) w3 in C's int arithmetic, which it lets wrap; gathered by node.
+#[inline(always)]
+pub(super) fn blend([v0, v1, v2, v3]: [&[u16; 4]; 4], [w1, w2, w3]: [u32; 3]) -> [u32; 4] {
+    let mut out = [0u32; 4];
+    for c in 0..4 {
+        let rest = (v1[c] as u32)
+            .wrapping_mul(w1 - w2)
+            .wrapping_add((v2[c] as u32).wrapping_mul(w2 - w3))
+            .wrapping_add((v3[c] as u32).wrapping_mul(w3))
+            .wrapping_sub((v0[c] as u32).wrapping_mul(w1))
+            .wrapping_add(0x8001) as i32;
+        out[c] = (v0[c] as i32 + (rest.wrapping_add(rest >> 16) >> 16)) as u32 & 0xFFFF;
+    }
+    out
+}
+
+impl Grid {
+    /// `n` nodes along each channel: `curve` is a channel's 8-bit value on
+    /// its way in (`PrelinOpt8alloc`), `sample` the colour of a node, and
+    /// `at` a node's place as 16 bits.
+    pub(super) fn new(
+        n: usize,
+        curve: impl Fn(usize, u8) -> u16,
+        sample: impl Fn([u16; 3]) -> [u16; 3],
+        at: impl Fn(usize, usize) -> u16,
+    ) -> Grid {
+        let step = [n * n, n, 1];
+        let across = step.iter().sum::<usize>();
+        assert!(n * n * n + across <= NODES);
+        let mut nodes: Box<[[u16; 4]; NODES]> = vec![[0u16; 4]; NODES].into_boxed_slice().try_into().unwrap();
+        let at: Vec<u16> = (0..n).map(|i| at(i, n)).collect();
+        for (i, node) in nodes[..n * n * n].iter_mut().enumerate() {
+            let [r, g, b] = sample([at[i / (n * n)], at[i / n % n], at[i % n]]);
+            *node = [r, g, b, 0];
+        }
+        let mut x = [[Cell::default(); 256]; 3];
+        for (c, x) in x.iter_mut().enumerate() {
+            for (v, cell) in x.iter_mut().enumerate() {
+                let f = to_fixed_domain(curve(c, v as u8) as i32 * (n as i32 - 1));
+                *cell = Cell { node: ((f >> 16) as usize * step[c]) as u16, rest: (f & 0xFFFF) as u16 };
+            }
+        }
+        Grid { x, way: ways(step).map(|w| w.map(|w| w as u16)), across: across as u16, nodes }
+    }
+
+    /// One colour as 16 bits, before `FROM_16_TO_8` (the fourth is unused).
+    #[inline(always)]
+    fn words(&self, r: u8, g: u8, b: u8) -> [u32; 4] {
+        let (x, y, z) = (self.x[0][r as usize], self.x[1][g as usize], self.x[2][b as usize]);
+        let (rx, ry, rz) = (x.rest as u32, y.rest as u32, z.rest as u32);
+        let way = self.way[Grid::order(rx, ry, rz)];
+        let at = x.node.wrapping_add(y.node).wrapping_add(z.node);
+        blend(
+            [
+                &self.nodes[at as usize],
+                &self.nodes[at.wrapping_add(way[0]) as usize],
+                &self.nodes[at.wrapping_add(way[1]) as usize],
+                &self.nodes[at.wrapping_add(self.across) as usize],
+            ],
+            falling(rx, ry, rz),
+        )
+    }
+
+    /// Which rests are not below which: bit 0 red and green, bit 1 green
+    /// and blue, bit 2 red and blue.
+    #[inline(always)]
+    fn order(rx: u32, ry: u32, rz: u32) -> usize {
+        (rx >= ry) as usize | (ry >= rz) as usize * 2 | (rx >= rz) as usize * 4
+    }
+
+    /// One colour as 8 bits: `PrelinEval8`, then `FROM_16_TO_8`.
+    #[inline(always)]
+    fn colour(&self, r: u8, g: u8, b: u8) -> [u8; 4] {
+        self.words(r, g, b).map(|w| (w.wrapping_mul(65281).wrapping_add(8_388_608) >> 24) as u8)
+    }
+
+    /// One colour as 16 bits.
+    pub(super) fn eval(&self, rgb: [u8; 3]) -> [u16; 3] {
+        let [r, g, b, _] = self.words(rgb[0], rgb[1], rgb[2]);
+        [r as u16, g as u16, b as u16]
+    }
+
+    /// The node a colour falls on exactly, if it does.
+    pub(super) fn exact_node(&self, rgb: [u8; 3]) -> Option<usize> {
+        let cells = [0, 1, 2].map(|c| self.x[c][rgb[c] as usize]);
+        cells.iter().all(|c| c.rest == 0).then(|| cells.iter().map(|c| c.node as usize).sum())
+    }
+
+    pub(super) fn set(&mut self, node: usize, to: [u16; 3]) {
+        self.nodes[node][..3].copy_from_slice(&to);
+    }
 }
 
 impl Lcms {
-    /// The road LittleCMS takes for an RGB matrix-shaper profile, or None
-    /// where this port does not follow it.
-    pub(super) fn rgb(p: &ColorProfile) -> Option<Lcms> {
-        let curves: Vec<Curve> = [&p.red_trc, &p.green_trc, &p.blue_trc]
-            .iter()
-            .map(|c| c.as_ref().and_then(Curve::from_moxcms))
-            .collect::<Option<_>>()?;
-        if !curves.iter().all(Curve::tame) {
-            return None;
-        }
-        let (r, g, b) = (p.red_colorant, p.green_colorant, p.blue_colorant);
-        let cin: Mat = [[r.x, g.x, b.x], [r.y, g.y, b.y], [r.z, g.z, b.z]];
-        let res = mul(&inverse(&srgb_colorants())?, &cin);
-        if res.iter().flatten().any(|v| !v.is_finite() || v.abs() > 1000.0) {
-            return None;
-        }
-        let out = Curve::srgb_reversed();
-        // PreOptimize: a product within 1e-5 of the identity is dropped,
-        // leaving curves only (isFloatMatrixIdentity).
-        let identity = (0..3).all(|i| (0..3).all(|j| (res[i][j] - if i == j { 1.0 } else { 0.0 }).abs() < 0.00001));
-        if identity {
-            let mut tables = Box::new([[0u8; 256]; 3]);
-            for (c, curve) in curves.iter().enumerate() {
-                let joined: Vec<u16> = (0..4096)
-                    .map(|i| {
-                        let x = (i as f64 / 4095.0) as f32;
-                        sat_word(out.eval(curve.eval(x)) as f64 * 65535.0)
-                    })
-                    .collect();
-                for j in 0..256 {
-                    tables[c][j] = to8(lerp16(&joined, to16(j as u8)));
-                }
-            }
-            return Some(Lcms::Curves(tables));
-        }
-        let mut shaper1 = [[0i32; 256]; 3];
-        for (c, curve) in curves.iter().enumerate() {
-            for i in 0..256 {
-                let y = curve.eval((i as f64 / 255.0) as f32);
-                shaper1[c][i] = if (y as f64) < 131072.0 { fixed14(y as f64) } else { 0x7FFF_FFFF };
-            }
-        }
-        let mut shaper2 = Box::new([[0u8; 16385]; 3]);
-        for i in 0..16385 {
-            let v = out.eval((i as f64 / 16384.0) as f32).clamp(0.0, 1.0);
-            let b = to8(sat_word(v as f64 * 65535.0));
-            for s in shaper2.iter_mut() {
-                s[i] = b;
-            }
-        }
-        let mat = [0, 1, 2].map(|i| [0, 1, 2].map(|j| fixed14(res[i][j])));
-        Some(Lcms::MatShaper { shaper1, mat, shaper2 })
-    }
-
-    /// The road for a grey profile on a grey picture: a 256-entry table.
-    pub(super) fn grey(p: &ColorProfile) -> Option<[[u8; 3]; 256]> {
-        let curve = p.gray_trc.as_ref().and_then(Curve::from_moxcms)?;
-        if !curve.tame() {
-            return None;
-        }
-        // Grey to XYZ (D50 white times Y), XYZ to sRGB: the scale each
-        // channel gets.
-        let inv = inverse(&srgb_colorants())?;
-        let scale = mul_vec(&inv, D50);
-        let out = Curve::srgb_reversed();
-        const GRID: usize = 33;
-        let mut nodes = [[0u16; 3]; GRID];
-        for (k, node) in nodes.iter_mut().enumerate() {
-            let input = sat_word(k as f64 * 65535.0 / (GRID - 1) as f64);
-            let y = curve.eval((input as f64 / 65535.0) as f32);
-            for c in 0..3 {
-                let v = (y as f64 * scale[c]) as f32;
-                node[c] = sat_word(out.eval(v) as f64 * 65535.0);
-            }
-        }
-        // FixWhiteMisalignment: white in gives white out.
-        nodes[GRID - 1] = [0xFFFF; 3];
-        let mut table = [[0u8; 3]; 256];
-        for (g, entry) in table.iter_mut().enumerate() {
-            let input = to16(g as u8);
-            let (k0, k1, rk) = if input == 0xFFFF {
-                (GRID - 1, GRID - 1, 0)
-            } else {
-                let fk = to_fixed_domain(input as i32 * (GRID as i32 - 1));
-                ((fk >> 16) as usize, (fk >> 16) as usize + 1, fk & 0xFFFF)
-            };
-            for c in 0..3 {
-                entry[c] = to8(linear_interp(rk, nodes[k0][c] as i32, nodes[k1][c] as i32));
-            }
-        }
-        Some(table)
-    }
-
     /// Convert 8-bit BGRX pixels (4 bytes each, the fourth left as it is)
     /// in place: `run` on another layout (the viewer's back buffer).
     pub(super) fn run_bgrx(&self, px: &mut [u8]) {
@@ -400,6 +304,14 @@ impl Lcms {
                     p[0] = t[2][p[0] as usize];
                     p[1] = t[1][p[1] as usize];
                     p[2] = t[0][p[2] as usize];
+                }
+            }
+            Lcms::Grid(grid) => {
+                for p in px.chunks_exact_mut(4) {
+                    let [r, g, b, _] = grid.colour(p[2], p[1], p[0]);
+                    p[0] = b;
+                    p[1] = g;
+                    p[2] = r;
                 }
             }
             Lcms::MatShaper { shaper1, mat, shaper2 } => {
@@ -430,6 +342,12 @@ impl Lcms {
                     for c in 0..3 {
                         px[c] = t[c][px[c] as usize];
                     }
+                }
+            }
+            Lcms::Grid(grid) => {
+                for px in rgb.chunks_exact_mut(3) {
+                    let [r, g, b, _] = grid.colour(px[0], px[1], px[2]);
+                    px.copy_from_slice(&[r, g, b]);
                 }
             }
             Lcms::MatShaper { shaper1, mat, shaper2 } => {
@@ -465,6 +383,12 @@ mod tests {
         assert_eq!(sat_word(-1.0), 0);
         assert_eq!(sat_word(70000.0), 0xFFFF);
         assert_eq!(sat_word(1.5), 2);
+        assert_eq!(sat_word(1.4999), 1);
+        // Within 1/131072 below: rounded up, as LittleCMS's quick floor does.
+        assert_eq!(sat_word(1.499999), 2);
+        assert_eq!(sat_word(f64::NAN), 32767);
+        assert_eq!(c_int(-2.5), -2);
+        assert_eq!([c_int(f64::NAN), c_int(3e9), c_int(-3e9)], [i32::MIN; 3]);
     }
 
     #[test]
@@ -475,13 +399,77 @@ mod tests {
         }
     }
 
+    /// The gathered, branch-free form of `Grid::words` against
+    /// `PrelinEval8` as LittleCMS writes it, on nodes of noise (so that the
+    /// sums wrap) and on colours with equal rests.
     #[test]
-    fn srgb_curve_round_trip() {
-        let out = Curve::srgb_reversed();
-        let fwd = Curve::Para(4, [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045, 0.0, 0.0]);
-        for i in 0..=100 {
-            let x = i as f32 / 100.0;
-            assert!((out.eval(fwd.eval(x)) - x).abs() < 1e-5, "{x}");
+    fn a_grid_reads_as_prelineval8() {
+        let mut seed = 99u32;
+        let mut noise = move || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) as u16
+        };
+        const N: usize = 33;
+        let table: Vec<[u16; 3]> = (0..N * N * N)
+            .map(|_| {
+                [(); 3].map(|_| match noise() & 3 {
+                    0 => 0,
+                    1 => 0xFFFF,
+                    _ => noise().wrapping_mul(2),
+                })
+            })
+            .collect();
+        let index = std::cell::Cell::new(0);
+        let grid = Grid::new(
+            N,
+            |_, v| to16(v),
+            |_| {
+                index.set(index.get() + 1);
+                table[index.get() - 1]
+            },
+            |i, _| i as u16,
+        );
+        let littlecms = |rgb: [u8; 3]| {
+            let f = rgb.map(|v| to_fixed_domain(to16(v) as i32 * 32));
+            let [rx, ry, rz] = f.map(|f| f & 0xFFFF);
+            let p = f.map(|f| (f >> 16) as usize);
+            let d = |x: usize, y: usize, z: usize, c: usize| {
+                let up = |k: usize, on: usize| p[k] + if f[k] & 0xFFFF == 0 { 0 } else { on };
+                table[(up(0, x) * N + up(1, y)) * N + up(2, z)][c] as i32
+            };
+            [0, 1, 2].map(|c| {
+                let c0 = d(0, 0, 0, c);
+                let (c1, c2, c3) = if rx >= ry && ry >= rz {
+                    (d(1, 0, 0, c) - c0, d(1, 1, 0, c) - d(1, 0, 0, c), d(1, 1, 1, c) - d(1, 1, 0, c))
+                } else if rx >= rz && rz >= ry {
+                    (d(1, 0, 0, c) - c0, d(1, 1, 1, c) - d(1, 0, 1, c), d(1, 0, 1, c) - d(1, 0, 0, c))
+                } else if rz >= rx && rx >= ry {
+                    (d(1, 0, 1, c) - d(0, 0, 1, c), d(1, 1, 1, c) - d(1, 0, 1, c), d(0, 0, 1, c) - c0)
+                } else if ry >= rx && rx >= rz {
+                    (d(1, 1, 0, c) - d(0, 1, 0, c), d(0, 1, 0, c) - c0, d(1, 1, 1, c) - d(1, 1, 0, c))
+                } else if ry >= rz && rz >= rx {
+                    (d(1, 1, 1, c) - d(0, 1, 1, c), d(0, 1, 0, c) - c0, d(0, 1, 1, c) - d(0, 1, 0, c))
+                } else {
+                    (d(1, 1, 1, c) - d(0, 1, 1, c), d(0, 1, 1, c) - d(0, 0, 1, c), d(0, 0, 1, c) - c0)
+                };
+                let rest = c1
+                    .wrapping_mul(rx)
+                    .wrapping_add(c2.wrapping_mul(ry))
+                    .wrapping_add(c3.wrapping_mul(rz))
+                    .wrapping_add(0x8001);
+                (c0 + (rest.wrapping_add(rest >> 16) >> 16)) as u16
+            })
+        };
+        for i in 0..300_000u32 {
+            let v = noise();
+            let rgb = match i % 4 {
+                0 => [v as u8; 3],
+                1 => [v as u8, v as u8, noise() as u8],
+                _ => [v as u8, (v >> 8) as u8, noise() as u8],
+            };
+            assert_eq!(grid.eval(rgb), littlecms(rgb), "{rgb:?}");
+            let [r, g, b, _] = grid.colour(rgb[0], rgb[1], rgb[2]);
+            assert_eq!([r, g, b], littlecms(rgb).map(to8), "{rgb:?}");
         }
     }
 }

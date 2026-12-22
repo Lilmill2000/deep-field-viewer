@@ -5,10 +5,9 @@
 //!
 //! - **Plan** ([`plan_whole`]): the header walk of `segments.rs` gives the
 //!   frame and the facts libvips gave Python (turn, ICC, ppi). Frames zune
-//!   can't match libvips on are left for the fallback readers of 1.7
-//!   (`needs_fallback`): 4 components (CMYK/YCCK), precision other than 8,
-//!   and every frame type but SOF0, SOF1 and SOF2 (lossless, hierarchical,
-//!   arithmetic-coded).
+//!   can't match libvips on go to `rare.rs`: 4 components (CMYK/YCCK),
+//!   precision other than 8, and every frame type but SOF0, SOF1 and SOF2
+//!   (lossless, hierarchical, arithmetic-coded).
 //! - **Load** ([`WholeJpeg`]): zune-jpeg in non-strict mode, RGB out, into
 //!   one `w*h*3` buffer (the frame itself when the picture is stored
 //!   upright). Grey files are decoded to RGB by zune directly. A baseline

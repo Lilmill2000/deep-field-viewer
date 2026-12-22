@@ -1,5 +1,6 @@
-//! HEIC (PHASE5_DESIGN 4.1, 4.2, P5-2): the boxes `isobmff.rs` reads, the
-//! header at open and the pixels Windows' codec gives at load.
+//! HEIC (PHASE5_DESIGN 4.1, 4.2, P5-2 and P5-2b): the boxes `isobmff.rs`
+//! reads, the header at open, and the pixels at load: the engine's own from
+//! Windows' HEVC decoder (`small/heic.rs`), or Windows' HEIF codec's.
 //!
 //! - photo.heic from the bench corpus (a grid of 77 tiles of 512 x 512, no
 //!   `colr`) and the same file with libvips' Display P3 profile put in a
@@ -8,6 +9,9 @@
 //!   both. Skipped when the corpus is not on this PC. Both are compared
 //!   with Python by `bench\engine_compare.py` (with the files
 //!   `bench\make_heic_samples.py` makes).
+//! - The engine's own pixels: the marks of P5-2b against Windows' codec's
+//!   (`bench\heic_rule.py` has them for the harness), the same on any
+//!   number of threads, turned and cropped as the boxes say.
 //! - What the boxes foresee (`wic::heic_facts`) on small files built here:
 //!   only what Windows' codec is known to give.
 //! - A picture over the memory: Python's TooBig, at open, before Windows'
@@ -22,7 +26,7 @@ use std::path::PathBuf;
 
 use common::fixture;
 use dfv_engine::isobmff::{Heif, Property};
-use dfv_engine::small::wic::{heic_facts, HeicFacts};
+use dfv_engine::small::wic::{self, heic_facts, heic_own, HeicFacts};
 use dfv_engine::{messages, Budget, ErrorKind, Store};
 
 fn corpus_heic() -> Option<PathBuf> {
@@ -251,7 +255,7 @@ fn photo_heic_with_a_display_p3_profile() {
 /// profile (the whole parse failed on the bytes after `meta`). libheif keeps
 /// it (Python shows it: 480 bytes, measured 2026-12-20), so it is kept here;
 /// Windows' codec decodes such a file at open, as in Python, to the pixels it
-/// gives photo.heic.
+/// gives photo.heic (within P5-2b's marks of the engine's own).
 #[test]
 fn photo_heic_with_a_profile_and_damage_after_meta() {
     let Some(path) = corpus_heic() else {
@@ -264,7 +268,7 @@ fn photo_heic_with_a_profile_and_damage_after_meta() {
     let with = add_property(&data, &colr_prof(&p3), grid_id, false);
     let cut_free = [with.clone(), 4096u32.to_be_bytes().to_vec(), b"free".to_vec(), vec![0; 92]].concat();
     let pad4 = [with.clone(), vec![0; 4]].concat();
-    let (_, plain_px, _) = fixture::load(&path, fixture::PLENTY).unwrap();
+    let windows_px = windows(&data);
     for (name, file) in [("pad4", pad4), ("cut_free", cut_free)] {
         let h = Heif::parse(&file).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(h.icc(grid_id), Some(&p3[..]), "{name}");
@@ -278,9 +282,108 @@ fn photo_heic_with_a_profile_and_damage_after_meta() {
         assert_eq!(hd.how, "HEIC via Windows codecs", "{name}");
         assert_eq!(hd.icc.as_ref(), Some(&p3), "{name}");
         assert_eq!(outcome.warning, None, "{name}");
-        assert!(px == plain_px, "{name}: the pixels Windows' codec gives photo.heic");
+        assert!(px == windows_px, "{name}: the pixels Windows' codec gives photo.heic");
         let _ = fs::remove_file(&p);
     }
+}
+
+/// Windows' HEIF codec's pixels of a file, RGB.
+fn windows(data: &[u8]) -> Vec<u8> {
+    let f = wic::decode(data, |_, _, _, _| Ok(())).unwrap();
+    assert_eq!((f.channels, f.bits), (3, 8));
+    f.samples
+}
+
+/// P5-2b's marks for the engine's own pixels against Windows' codec's
+/// (`bench\heic_rule.py`; PHASE5_DESIGN 4.2, the decision of 2026-12-21).
+fn within_the_marks(ours: &[u8], theirs: &[u8], what: &str) {
+    assert_eq!(ours.len(), theirs.len(), "{what}");
+    let n = (ours.len() / 3) as f64;
+    let (mut size, mut signed, mut over) = ([0u64; 3], [0i64; 3], 0u64);
+    for (a, b) in ours.chunks_exact(3).zip(theirs.chunks_exact(3)) {
+        let mut most = 0;
+        for c in 0..3 {
+            let d = i64::from(a[c]) - i64::from(b[c]);
+            signed[c] += d;
+            size[c] += d.unsigned_abs();
+            most = most.max(d.abs());
+        }
+        over += u64::from(most > 4);
+    }
+    for c in 0..3 {
+        assert!(size[c] as f64 / n <= 0.6, "{what}: a mean difference of {:.3} in channel {c}", size[c] as f64 / n);
+        assert!((signed[c] as f64 / n).abs() <= 0.6, "{what}: a colour cast of {:.3} in channel {c}", signed[c] as f64 / n);
+    }
+    assert!(over as f64 / n <= 0.005, "{what}: {over} pixels over 4 levels");
+}
+
+/// `px` (rows of `w` pixels) turned a quarter anticlockwise.
+fn quarter(px: &[u8], w: usize) -> Vec<u8> {
+    let h = px.len() / 3 / w;
+    let mut out = Vec::with_capacity(px.len());
+    for x in (0..w).rev() {
+        for y in 0..h {
+            out.extend_from_slice(&px[(y * w + x) * 3..][..3]);
+        }
+    }
+    out
+}
+
+#[test]
+fn photo_heic_is_the_engines_own() {
+    let Some(path) = corpus_heic() else {
+        eprintln!("photo.heic not in the corpus: skipped");
+        return;
+    };
+    let data = fs::read(&path).unwrap();
+    let own = |data: &[u8], workers: usize| heic_own(data, workers).expect("the engine's own").unwrap();
+    let (w, h, px) = own(&data, 8);
+    assert_eq!((w, h), (5202, 3464));
+    within_the_marks(&px, &windows(&data), "photo.heic");
+    // The same pixels on any number of threads, and in a store's frame.
+    for workers in [1, 2, 3, 28] {
+        assert!(own(&data, workers).2 == px, "{workers} workers");
+    }
+    let (store, loaded, _) = fixture::load(&path, fixture::PLENTY).unwrap();
+    assert!(loaded == px && store.header().turn == 1);
+    // Turned, mirrored and cropped: the same pixels in their places.
+    let grid = Heif::parse(&data).unwrap().primary.unwrap();
+    let with = |props: &[Vec<u8>]| props.iter().fold(data.clone(), |d, p| add_property(&d, p, grid, true));
+    let turned = own(&with(&[bx(b"irot", &[1])]), 8);
+    let quarter_px = quarter(&px, w);
+    assert!((turned.0, turned.1) == (h, w) && turned.2 == quarter_px);
+    let mirrored = own(&with(&[bx(b"irot", &[1]), bx(b"imir", &[0])]), 8);
+    let flipped: Vec<u8> = quarter_px.chunks_exact(3 * h).rev().flatten().copied().collect();
+    assert!((mirrored.0, mirrored.1) == (h, w) && mirrored.2 == flipped);
+    let cropped = own(&with(&[clap(5002, 3000)]), 8);
+    let part: Vec<u8> = (232..3232).flat_map(|y| &px[(y * w + 100) * 3..(y * w + 5102) * 3]).copied().collect();
+    assert!((cropped.0, cropped.1) == (5002, 3000) && cropped.2 == part);
+    // Left to Windows' codec: a crop from an odd column, a mirror before a
+    // turn, a curve that is not sRGB's without a profile, a matrix of none.
+    let left = |file: &[u8], what: &str| {
+        assert!(heic_facts(&Heif::parse(file).unwrap()).is_some(), "{what}: foreseen all the same");
+        assert!(heic_own(file, 8).is_none(), "{what}");
+    };
+    let nclx = |t: u8, m: u8| bx(b"colr", &[b"nclx".as_slice(), &[0, 1, 0, t, 0, m, 0x80]].concat());
+    for props in [vec![clap(5000, 3000)], vec![bx(b"imir", &[0]), bx(b"irot", &[1])], vec![nclx(1, 6)], vec![nclx(13, 0)]] {
+        left(&with(&props), &format!("{props:?}"));
+    }
+    // And a tile with a turn, mirror or crop of its own, whichever tile it
+    // is: the picture is the one Windows' codec gives, that tile turned.
+    let tiles = Heif::parse(&data).unwrap().references_from(b"dimg", grid);
+    for (t, prop) in [(0, bx(b"irot", &[2])), (12, bx(b"irot", &[2])), (76, bx(b"imir", &[1])), (12, clap(510, 510))] {
+        left(&add_property(&data, &prop, tiles[t], true), &format!("tile {t}: {prop:?}"));
+    }
+    let file = add_property(&data, &bx(b"irot", &[2]), tiles[12], true);
+    let path = temp("photo_tile_irot2.heic");
+    fs::write(&path, &file).unwrap();
+    let (_, loaded, _) = fixture::load(&path, fixture::PLENTY).unwrap();
+    let _ = fs::remove_file(&path);
+    assert!(loaded == windows(&file), "a turned tile: Windows' codec's picture");
+    // (Tile 12 is the second of the second row.)
+    let tile = |px: &[u8]| -> Vec<u8> { (512..1024).flat_map(|y| px[(y * w + 512) * 3..(y * w + 1024) * 3].to_vec()).collect() };
+    let turned: Vec<u8> = tile(&px).rchunks_exact(3).flatten().copied().collect();
+    within_the_marks(&tile(&loaded), &turned, "tile 12, turned half round");
 }
 
 // ---------------------------------------------------------------------------

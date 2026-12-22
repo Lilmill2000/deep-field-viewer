@@ -14,6 +14,7 @@
 //! | ico, cur | this viewer's icon reader, Pillow, WIC | `icon.rs` |
 //! | pcx | Pillow, then imagecodecs | `pcx.rs` |
 //! | apng | imagecodecs (frame 0), Pillow | the PNG module's decoder (`apng`) |
+//! | the ten old kinds, and new ones | Pillow | `legacy/`, `more.rs`: each once its reader is built |
 //!
 //! Each reader hands back an [`tone::Array`] and the `to_rgb8` settings of
 //! Python's `Decoded`; [`tone::to_rgb8`] brings it to 8-bit RGB on the page.
@@ -28,6 +29,8 @@ pub mod dds;
 pub mod exr;
 pub mod icon;
 pub mod jxr;
+pub mod legacy;
+pub mod more;
 pub mod pam;
 pub mod pcx;
 pub mod pfm;
@@ -77,7 +80,8 @@ pub fn reads(kind: Kind) -> bool {
     matches!(
         kind,
         Kind::JpegXr | Kind::Dds | Kind::Exr | Kind::Rgbe | Kind::Psd | Kind::Pfm | Kind::Pam | Kind::Ico | Kind::Cur | Kind::Pcx
-    )
+    ) || legacy::ready(kind)
+        || more::ready(kind)
 }
 
 /// The dropped-kind message for a variety of `kind` this version does not
@@ -139,6 +143,8 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<(He
             ("Windows codecs", Box::new(|| icon::read_wic(d, budget))),
         ],
         Kind::Pcx => vec![("Pillow", Box::new(|| pcx::read(&file, d, budget)))],
+        k if legacy::ready(k) => vec![("this viewer's reader", Box::new(|| legacy::read(kind, &file, d, budget)))],
+        k if more::ready(k) => vec![("this viewer's reader", Box::new(|| more::read(kind, &file, d, budget)))],
         _ => unreachable!("reads() lists the kinds"),
     };
     let mut said: Vec<String> = Vec::new();

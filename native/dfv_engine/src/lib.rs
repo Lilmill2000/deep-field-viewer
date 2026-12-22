@@ -4,33 +4,46 @@
 //!
 //! The modules come task by task (design section 9).
 
+pub mod anim;
 pub mod budget;
+pub mod clib;
 pub mod colour;
 pub mod error;
 pub mod export;
+pub mod fax;
 pub mod first_look;
 pub mod fits;
+pub mod how;
 pub mod isobmff;
+pub mod jls;
 pub mod jpeg;
+pub mod kinds;
 pub mod mapped;
 pub mod messages;
+pub mod meta;
 pub mod paths;
+pub mod pdf;
 pub mod planner;
 pub mod png;
 mod py_printable;
 pub mod rare;
+pub mod raw;
 pub mod raw_preview;
 pub mod reduced;
+pub mod rich;
 pub mod sink;
 pub mod small;
 pub mod sniff;
 pub mod store;
+pub mod svg;
+pub mod sys;
 pub mod text;
 pub mod tiff;
 pub mod work;
 
 pub use budget::{available_ram, worker_count, Budget};
 pub use error::{plain_words, Doing, Error, ErrorKind};
+pub use how::How;
 pub use sink::{Frame, RowSink, RowsMut};
 pub use sniff::{identify, sniff, Kind};
 pub use reduced::RegionReader;

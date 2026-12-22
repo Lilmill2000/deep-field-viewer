@@ -17,11 +17,14 @@
 //! **HEIC** (PHASE5_DESIGN 4.2, P5-2). The file's boxes (`isobmff.rs`) give
 //! the profile, as Python's libvips header does, and, for the files whose
 //! picture they foresee (8-bit colour, no alpha, a turn and crop Windows is
-//! known to apply), the size at open: Windows' codec then decodes at load
-//! straight into the frame ([`HeicWhole`]), with no picture of its own in
-//! between. Any other HEIC is decoded at open as Python decodes it. Where
-//! Windows' codec fails, the words are Python's, naming the Store
-//! extensions that are missing ([`store_package`]).
+//! known to apply), the size at open: the picture is then decoded at load
+//! straight into the frame ([`HeicWhole`]). Since P5-2b that is the engine's
+//! own work (`heic.rs`: the tiles through Windows' HEVC decoder, the colours
+//! by `nv12.rs`) wherever it can do it; what it leaves, and any picture it
+//! fails on, Windows' HEIF codec decodes into the frame from its first row.
+//! Any other HEIC is decoded at open as Python decodes it. Where Windows'
+//! codec fails, the words are Python's, naming the Store extensions that are
+//! missing ([`store_package`]).
 //!
 //! **Loaded on first use.** Nothing here is linked at start-up: ole32.dll
 //! (and advapi32.dll for the Store check) is loaded with `LoadLibraryExW`
@@ -88,7 +91,7 @@ impl std::fmt::Display for Failed {
 /// for the frame formats this port reads (wic.cpp `determine_target_format`:
 /// the six it copies as they are; grey below 8 bits to 8-bit grey; palettes
 /// and 8-bit colour without alpha to 24bppRGB; 8-bit colour with alpha,
-/// premultiplied or not, to 32bppRGBA).
+/// premultiplied or not, and 8-bit CMYK, with alpha or without, to 32bppRGBA).
 pub fn target(native: &GUID) -> Option<(GUID, usize, usize)> {
     let n = *native;
     let same = [
@@ -113,7 +116,13 @@ pub fn target(native: &GUID) -> Option<(GUID, usize, usize)> {
         GUID_WICPixelFormat16bppBGR555,
         GUID_WICPixelFormat16bppBGR565,
     ];
-    let rgba32 = [GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppPBGRA, GUID_WICPixelFormat32bppPRGBA];
+    let rgba32 = [
+        GUID_WICPixelFormat32bppBGRA,
+        GUID_WICPixelFormat32bppPBGRA,
+        GUID_WICPixelFormat32bppPRGBA,
+        GUID_WICPixelFormat32bppCMYK,
+        GUID_WICPixelFormat40bppCMYKAlpha,
+    ];
     if grey8.contains(&n) {
         Some((GUID_WICPixelFormat8bppGray, 1, 8))
     } else if rgb24.contains(&n) {
@@ -148,14 +157,14 @@ type CoInitializeEx = unsafe extern "system" fn(*const c_void, u32) -> HRESULT;
 type CoUninitialize = unsafe extern "system" fn();
 type CoCreateInstance = unsafe extern "system" fn(*const GUID, *mut c_void, u32, *const GUID, *mut *mut c_void) -> HRESULT;
 
-struct Ole {
+pub(super) struct Ole {
     init: CoInitializeEx,
     uninit: CoUninitialize,
     create: CoCreateInstance,
 }
 
 /// A system DLL, loaded the first time it is wanted.
-fn system_dll(name: &str) -> Result<windows::Win32::Foundation::HMODULE, String> {
+pub(super) fn system_dll(name: &str) -> Result<windows::Win32::Foundation::HMODULE, String> {
     let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     // SAFETY: a nul-terminated name; only System32 is searched.
     unsafe { LoadLibraryExW(windows::core::PCWSTR(wide.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
@@ -185,7 +194,7 @@ fn ole() -> Result<&'static Ole, Failed> {
 const COINIT_MULTITHREADED: u32 = 0;
 const CLSCTX_INPROC_SERVER: u32 = 1;
 
-fn check(what: &'static str, hr: HRESULT) -> Result<(), Failed> {
+pub(super) fn check(what: &'static str, hr: HRESULT) -> Result<(), Failed> {
     if hr.0 < 0 {
         Err(Failed::Hresult(what, hr.0))
     } else {
@@ -194,7 +203,7 @@ fn check(what: &'static str, hr: HRESULT) -> Result<(), Failed> {
 }
 
 /// `work` on a thread of its own in the multithreaded apartment.
-fn in_apartment<T: Send>(work: impl FnOnce(&Ole) -> Result<T, Failed> + Send) -> Result<T, Failed> {
+pub(super) fn in_apartment<T: Send>(work: impl FnOnce(&Ole) -> Result<T, Failed> + Send) -> Result<T, Failed> {
     let ole = ole()?;
     std::thread::scope(|s| {
         s.spawn(|| unsafe {
@@ -406,12 +415,13 @@ unsafe fn friendly_name(factory: &IWICImagingFactory, format: &GUID) -> Result<S
 // formats.py's readers around wic_decode
 // ---------------------------------------------------------------------------
 
-use super::{check_room, later, Decoded, Refused, Samples};
+use super::{check_room, heic, later, Decoded, Refused, Samples};
 use crate::budget::Budget;
 use crate::error::Error;
 use crate::isobmff::{Heif, Property};
 use crate::mapped::Mapped;
 use crate::messages;
+use crate::rare::tone::{inks_to_rgb8, Values};
 use crate::store::{Header, Plan, RowsDone, Whole};
 use crate::BAND;
 
@@ -464,14 +474,20 @@ pub fn kind_from_ext(ext: &str) -> Option<&'static str> {
 /// `_read_wic`'s pixels, before `to_rgb8`: the frame with a fourth
 /// channel Windows doesn't call alpha left out, and its label (Python's
 /// `Decoded.kind`).
+///
+/// CMYK (a DNG of photometric 5; no camera writes one): imagecodecs has
+/// Windows turn the inks into RGBA, but says the file's own layout ("32bpp
+/// CMYK"), so `_read_wic` takes red, green, blue and alpha for four inks:
+/// where alpha is full, that is all black. Python's picture, black and all,
+/// is given here too (found 2026-12-21; PHASE5_DESIGN 11, P5-7).
 fn wic_pixels(frame: Frame, kind: Option<&str>) -> Result<(Decoded, String), Refused> {
     let mut channels = frame.channels;
     let layout = frame.layout.clone();
+    let mut inks = false;
     if channels >= 4 {
         if layout.contains("CMYK") {
-            return Err(later("Windows codecs: CMYK (_inks_to_rgb8) is not ported"));
-        }
-        if !layout.is_empty() && !layout.ends_with('A') {
+            inks = true;
+        } else if !layout.is_empty() && !layout.ends_with('A') {
             channels = 3; // "a fourth channel Windows doesn't call alpha is padding"
         }
     }
@@ -491,7 +507,17 @@ fn wic_pixels(frame: Frame, kind: Option<&str>) -> Result<(Decoded, String), Ref
     };
     let (width, height, have) = (frame.width, frame.height, frame.channels);
     let mut s = samples(frame);
-    if channels != have {
+    if inks {
+        let deep = matches!(s, Samples::U16(_));
+        let v = match s {
+            Samples::U8(v) => Values::U8(v),
+            Samples::U16(v) => Values::U16(v),
+        };
+        let rgb = inks_to_rgb8(width, height, have, &v, if deep { 16 } else { 8 }, false)?;
+        // `Decoded(bits=depth)`: 16-bit numbers whose top byte is the picture's.
+        s = if deep { Samples::U16(rgb.iter().map(|&v| (v as u16) << 8).collect()) } else { Samples::U8(rgb) };
+        channels = 3;
+    } else if channels != have {
         s = match s {
             Samples::U8(v) => Samples::U8(v.chunks_exact(have).flat_map(|p| p[..channels].to_vec()).collect()),
             Samples::U16(v) => Samples::U16(v.chunks_exact(have).flat_map(|p| p[..channels].to_vec()).collect()),
@@ -840,9 +866,14 @@ pub fn heic_facts(file: &Heif) -> Option<HeicFacts> {
 /// any other picture in one copy (route (a)). Measured on photo.heic
 /// 2026-12-20, 7 fresh processes each: (b) 358.5 ms to the last band, its
 /// first band at 167.6 ms; (a) 370.9 ms, its first band at its end.
+///
+/// Since P5-2b this is the second way: a picture the engine can decode
+/// itself (`tiles`, `small/heic.rs`: three to four times as fast) comes to
+/// Windows' codec only when that fails, and then whole, from the top.
 pub(crate) struct HeicWhole {
     data: Mapped,
     facts: HeicFacts,
+    tiles: Option<heic::Picture>,
 }
 
 impl HeicWhole {
@@ -881,6 +912,24 @@ impl HeicWhole {
     }
 }
 
+/// The picture of a HEIC file's bytes as this engine decodes it itself
+/// (`small/heic.rs`), with nothing to fall back on: its width, height and
+/// RGB, or why it failed; None for a file it leaves to Windows' HEIF codec.
+/// For tests and checks: a `Store` does not say which way a picture came.
+#[doc(hidden)]
+pub fn heic_own(data: &[u8], workers: usize) -> Option<Result<(usize, usize, Vec<u8>), String>> {
+    let boxes = Heif::parse(data).ok()?;
+    heic_facts(&boxes)?;
+    let own = heic::plan(&boxes)?;
+    let (w, h) = own.size();
+    let mut out = vec![0u8; w * h * 3];
+    Some(match own.decode(data, &mut out, &AtomicI32::new(0), workers, &NoRows) {
+        Ok(()) => Ok((w, h, out)),
+        Err(heic::Stopped::Cancelled) => Err("cancelled".to_string()),
+        Err(heic::Stopped::Failed(f)) => Err(f.to_string()),
+    })
+}
+
 /// Holds a `RowsDone` that is not told anything (a plain `decode`).
 struct NoRows;
 
@@ -894,9 +943,17 @@ impl Whole for HeicWhole {
         self.decode_marking(out, cancel, workers, &NoRows)
     }
 
-    fn decode_marking(&self, out: &mut [u8], cancel: &AtomicI32, _workers: usize, rows: &dyn RowsDone) -> Result<Option<String>, Error> {
+    fn decode_marking(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize, rows: &dyn RowsDone) -> Result<Option<String>, Error> {
         if cancel.load(Ordering::Acquire) != 0 {
             return Err(Error::cancelled());
+        }
+        if let Some(tiles) = &self.tiles {
+            match tiles.decode(&self.data, out, cancel, workers, rows) {
+                Ok(()) => return Ok(None),
+                Err(heic::Stopped::Cancelled) => return Err(Error::cancelled()),
+                // Windows' HEIF codec draws all of it again, or says what is wrong.
+                Err(heic::Stopped::Failed(_)) => rows.again(),
+            }
         }
         let mut got = Ok(());
         let ran = in_apartment(|ole| {
@@ -925,6 +982,8 @@ pub(crate) fn plan_heif(mut header: Header, budget: Budget) -> Result<(Header, P
     let boxes = Heif::parse(&data).ok();
     let icc = boxes.as_ref().and_then(|b| b.primary.and_then(|p| b.icc(p))).map(<[u8]>::to_vec);
     let facts = boxes.as_ref().and_then(heic_facts);
+    let size = facts.as_ref().map(|f| (f.width as usize, f.height as usize));
+    let tiles = boxes.as_ref().filter(|_| facts.is_some()).and_then(heic::plan).filter(|p| Some(p.size()) == size);
     drop(boxes);
     header.icc = icc;
     header.ppi = None;
@@ -941,7 +1000,7 @@ pub(crate) fn plan_heif(mut header: Header, budget: Budget) -> Result<(Header, P
         header.height = facts.height;
         header.bits = 8;
         header.grey = false;
-        return Ok((header, Plan::Whole { decode: Box::new(HeicWhole { data, facts }), scratch: 0 }));
+        return Ok((header, Plan::Whole { decode: Box::new(HeicWhole { data, facts, tiles }), scratch: 0 }));
     }
     // Decoded at open, as Python decodes it.
     let frame = decode(&data, room_check(budget, name)).map_err(|f| match f {
@@ -997,6 +1056,80 @@ mod tests {
             plain_failed(&Failed::Hresult("GetFrame", 0x80004005u32 as i32)),
             "Windows' codec could not decode the file (Windows error 0x80004005)"
         );
+    }
+
+    /// What a load is told, and when it is to be cancelled.
+    struct Told<'a> {
+        upto: std::sync::Mutex<Vec<Option<u32>>>,
+        cancel: Option<&'a AtomicI32>,
+    }
+
+    impl RowsDone for Told<'_> {
+        fn rows_done(&self, upto: u32) {
+            self.upto.lock().unwrap().push(Some(upto));
+            if let Some(c) = self.cancel {
+                c.store(1, Ordering::Release);
+            }
+        }
+
+        fn again(&self) {
+            self.upto.lock().unwrap().push(None);
+        }
+    }
+
+    /// photo.heic from the bench corpus as `plan_heif` plans it.
+    fn photo_heic() -> Option<HeicWhole> {
+        let data = std::env::var_os("DFV_BENCH_DATA").map(std::path::PathBuf::from);
+        let data = data.unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../dfv-bench-data"));
+        let path = data.join("corpus/open/photo_heic/photo.heic");
+        if !path.is_file() {
+            eprintln!("photo.heic not in the corpus: skipped");
+            return None;
+        }
+        let data = Mapped::open(&path, 8 << 30, "HEIC").unwrap();
+        let boxes = Heif::parse(&data).unwrap();
+        let facts = heic_facts(&boxes).unwrap();
+        let tiles = heic::plan(&boxes);
+        assert!(tiles.is_some(), "photo.heic is the engine's own to decode");
+        Some(HeicWhole { data, facts, tiles })
+    }
+
+    #[test]
+    fn a_failure_after_rows_were_told_is_drawn_again_by_windows() {
+        let Some(mut whole) = photo_heic() else { return };
+        let size = whole.facts.width as usize * whole.facts.height as usize * 3;
+        let quiet = AtomicI32::new(0);
+        // Windows' codec's picture, the engine's own way switched off.
+        let tiles = whole.tiles.take().unwrap();
+        let mut windows = vec![0u8; size];
+        whole.decode(&mut windows, &quiet, 8).unwrap();
+        for (spoiled, some_rows) in [(tiles.tiles() - 1, true), (0, false)] {
+            let mut bad = tiles.clone();
+            bad.spoil(spoiled);
+            whole.tiles = Some(bad);
+            let told = Told { upto: Default::default(), cancel: None };
+            let mut out = vec![77u8; size];
+            assert_eq!(whole.decode_marking(&mut out, &quiet, 2, &told).unwrap(), None);
+            assert!(out == windows, "tile {spoiled}: the whole picture is Windows' codec's");
+            let told = told.upto.into_inner().unwrap();
+            let at = told.iter().position(|t| t.is_none()).expect("the rows told are taken back");
+            assert_eq!(at > 0, some_rows, "{told:?}");
+            assert_eq!(told.last(), Some(&Some(whole.facts.height)), "{told:?}");
+        }
+    }
+
+    #[test]
+    fn a_heic_load_stops_when_told_to() {
+        let Some(whole) = photo_heic() else { return };
+        let size = whole.facts.width as usize * whole.facts.height as usize * 3;
+        let mut out = vec![0u8; size];
+        let cancel = AtomicI32::new(0);
+        let told = Told { upto: Default::default(), cancel: Some(&cancel) };
+        let e = whole.decode_marking(&mut out, &cancel, 4, &told).unwrap_err();
+        assert_eq!(e.kind, crate::ErrorKind::Cancelled);
+        let told = told.upto.into_inner().unwrap();
+        assert!(!told.contains(&None), "a cancel is no failure: {told:?}");
+        assert_ne!(told.last(), Some(&Some(whole.facts.height)), "it stopped before the end");
     }
 
     #[test]

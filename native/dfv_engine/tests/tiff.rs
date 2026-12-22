@@ -5,7 +5,7 @@
 //!   exactly Python's `.rgb` (within 2 levels for JPEG pieces) and the facts
 //!   and warning as `imaging.ImageStore` had them, or Python's own error
 //!   text, whichever of Python's readers took it (its own strips, libvips,
-//!   tifffile whole; P5-7); or, for what waits (LZMA, CMYK through libvips),
+//!   tifffile whole; P5-7); or, for what waits (LZMA),
 //!   `needs_fallback` rather than the "can't be opened" text.
 //! - The cut TIFF's `incomplete` text; the planner's TIFF replacement rule;
 //!   a damaged strip; a camera-named TIFF; `plain_tiff`.
@@ -99,14 +99,13 @@ fn scratch(tag: &str) -> PathBuf {
 /// Fixtures Python reads and the engine leaves for a later reader, with
 /// why: these must give `needs_fallback`, never "can't be opened"
 /// (PHASE5_DESIGN 4.8, the P5-7 notes in 11).
-const LATER: [(&str, &str); 7] = [
+const LATER: [(&str, &str); 6] = [
     ("raw_like.nef", "a camera RAW's preview (kind raw)"),
     ("tif_lzma_strips.tif", "LZMA: waits on download C2"),
     ("tif_lzma_tall_strip.tif", "LZMA: waits on download C2"),
     ("tif_lzma_planar.tif", "LZMA: waits on download C2"),
     ("tif_lzma_turn6.tif", "LZMA: waits on download C2"),
     ("tif_lzma_grey16_turn3.tif", "LZMA: waits on download C2"),
-    ("tif_cmyk_lzw.tif", "CMYK through libvips: waits on reference D2 (the colour table road)"),
 ];
 
 #[test]
@@ -151,6 +150,11 @@ fn every_tiff_fixture_is_pythons_or_left_for_later() {
         "tif_jpeg_strip_last_tall.tif", "tif_jpeg_strip_last_huge.tif", "tif_jpeg_strip_last_cut.tif",
         "tif_jpeg_strip_16000_rows.tif", "tif_jpeg_strip_sampling_corrected.tif", "tif_jpeg_strip_sampling_wrong.tif",
         "tif_jpeg_strip_sampling_none.tif", "tif_jpeg_tile_sampling.tif", "tif_jpeg_tile_bad.tif",
+        // P5-7 colour review: separated pages of every kind Python shows.
+        "tif_cmyk_inkset2.tif", "tif_cmyk16_inkset2.tif", "tif_cmyk16_inkset2_five.tif", "tif_separated_1.tif",
+        "tif_separated_3.tif", "tif_cmyk_float.tif", "tif_cmyk_half.tif", "tif_cmyk_i8.tif", "tif_cmyk_i16.tif",
+        "tif_cmyk_u32.tif", "tif_cmyk_i32_unreadable_icc.tif", "tif_cmyk_float_alpha.tif", "tif_cmyk_jpeg_planar.tif",
+        "tif_cmyk_jpeg_planar_inkset2.tif", "tif_cmyk_jpeg_planar_tile.tif", "tif_cmyk_jpeg_420.tif",
     ] {
         assert!(read.iter().any(|n| n == must), "{must} was not compared");
     }
@@ -337,6 +341,53 @@ fn strips_that_share_no_handy_multiple_with_the_bands_go_by_rows() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+/// Separated pages whose colours libvips makes in a way not followed (named
+/// in the P5-7 colour notes): left for later, never shown another way.
+#[test]
+fn separated_pages_not_followed_are_left_for_later() {
+    let tmp = scratch("separated");
+    let page = |bits: u32, samples: u32, more: &[(u16, u16, Vec<u32>)]| {
+        let strip = vec![7u8; (4 * 4 * samples * bits / 8) as usize];
+        let mut tags = rgb_tags(4, 4, 4, 1);
+        tags.retain(|t| !matches!(t.0, 258 | 262 | 277));
+        tags.extend([(258, 3, vec![bits; samples as usize]), (262, 3, vec![5]), (277, 3, vec![samples])]);
+        tags.extend_from_slice(more);
+        // (Planes apart: a strip each.)
+        let pieces = if more.iter().any(|t| t.0 == 284) {
+            strip.chunks(strip.len() / samples as usize).map(<[u8]>::to_vec).collect()
+        } else {
+            vec![strip]
+        };
+        tiff_le(&pieces, 273, &tags)
+    };
+    let open = |name: &str, data: &[u8]| {
+        let path = tmp.join(name);
+        fs::write(&path, data).unwrap();
+        Store::open(&path, PLENTY)
+    };
+    let read = [
+        ("cmyk.tif", page(8, 4, &[])),
+        ("inkset1.tif", page(8, 4, &[(332, 3, vec![1])])),
+        ("inkset2_long.tif", page(8, 4, &[(332, 4, vec![2])])),
+        ("half.tif", page(16, 4, &[(339, 3, vec![3; 4])])),
+    ];
+    for (name, data) in &read {
+        assert_eq!(open(name, data).unwrap_or_else(|e| panic!("{name}: {e}")).header().how, dfv_engine::tiff::VIPS_HOW, "{name}");
+    }
+    for (name, data) in [
+        ("inkset_past_16_bits.tif", page(8, 4, &[(332, 4, vec![65538])])),
+        ("inkset_of_two.tif", page(8, 4, &[(332, 3, vec![1, 1])])),
+        ("associated_alpha.tif", page(8, 4, &[(338, 3, vec![1])])),
+        ("associated_alpha_inkset2.tif", page(8, 5, &[(332, 3, vec![2]), (338, 3, vec![1])])),
+        ("half_planes_apart.tif", page(16, 4, &[(284, 3, vec![2]), (339, 3, vec![3; 4])])),
+        ("64_bits.tif", page(64, 4, &[(339, 3, vec![3; 4])])),
+    ] {
+        let e = open(name, &data).err().unwrap_or_else(|| panic!("{name} was read"));
+        assert!(e.needs_fallback, "{name}: {e}");
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 /// The entry for `tag` in a classic little-endian TIFF's first IFD: where its value field is.
 fn field_of(f: &[u8], tag: u16) -> usize {
     let ifd = u32::from_le_bytes(f[4..8].try_into().unwrap()) as usize;
@@ -450,13 +501,11 @@ fn a_damaged_strip_names_its_rows_and_a_damaged_first_strip_goes_to_libvips() {
 
 #[test]
 fn what_is_not_read_yet_is_not_yet_not_damaged() {
-    // LZMA (Python: imagecodecs; waits on download C2) and CMYK through
-    // libvips (waits on reference D2): needs_fallback, with the reason,
-    // never the TIFF rule's "can't be opened".
+    // LZMA (Python: imagecodecs; waits on download C2): needs_fallback, with
+    // the reason, never the TIFF rule's "can't be opened".
     for (name, why) in [
         ("tif_lzma_strips.tif", "compression 34925 (lzma)"),
         ("tif_lzma_turn6.tif", "compression 34925 (lzma)"),
-        ("tif_cmyk_lzw.tif", "colour table road"),
     ] {
         let e = Store::open(&fixtures().join(name), PLENTY).err().unwrap();
         assert!(e.needs_fallback, "{name}");

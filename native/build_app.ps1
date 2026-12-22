@@ -5,20 +5,30 @@ native\target\release: this script copies nothing anywhere. dfv_core.dll is
 still built by build.ps1, which this does not touch.
 
     powershell -ExecutionPolicy Bypass -File native\build_app.ps1 [-Test]
+    powershell -ExecutionPolicy Bypass -File native\build_app.ps1 -Deps
     powershell -ExecutionPolicy Bypass -File native\build_app.ps1 -Env
 
   -Test       also run the engine's and the app's tests
+  -Deps       build the C and C++ libraries the engine links (dav1d, libjxl,
+              libwebp, libaom, OpenJPEG, liblzma) and nothing else: once
+              after a checkout, and again when third_party changes. Offline,
+              from the archives in third_party\src, each checked against its
+              SHA-256 in third_party\sources.toml; a library already built
+              from the same source, options and tools is skipped (about 4
+              minutes for all on this PC). See third_party\build_deps.py.
+              Needs Python 3.11 or later (the repository's .venv, else the
+              one on PATH) and Git for Windows, whose perl libaom's build uses
   -Env        only print the build environment below (as PowerShell and as
               Git Bash lines), so that a direct `cargo` call can set the same
               variables; nothing is built
 
-The toolchain is chosen as build.ps1 chooses it: the default (MSVC) one when
-Visual Studio's C++ tools are there, else Rust's GNU toolchain. The `windows`
-crate declares its imports through raw-dylib, so with the GNU toolchain rustc
-runs dlltool (GNU binutils) while building: %USERPROFILE%\dev-tools\binutils
-is put first on PATH for the build only.
+Always Rust's GNU toolchain: the C and C++ libraries are built by GCC (WinLibs
+16.2), whose C++ objects Microsoft's linker cannot take. The `windows` crate
+declares its imports through raw-dylib, so rustc runs dlltool (GNU binutils)
+while building: %USERPROFILE%\dev-tools\binutils is put first on PATH for the
+build only.
 
-The engine compiles C (PHASE5_DESIGN 0.2 and 3.3; from P5-7, libjpeg-turbo
+The engine compiles C itself too (PHASE5_DESIGN 0.2 and 3.3; libjpeg-turbo
 through turbojpeg-sys), so the build also gets, for the build only:
   - dev-tools\cmake\bin (CMake 4.5.1) and dev-tools\nasm-3.02 (NASM 3.02),
     then dev-tools\mingw64\bin (WinLibs GCC, msvcrt build; mingw32-make) on
@@ -28,15 +38,14 @@ through turbojpeg-sys), so the build also gets, for the build only:
     compiler first, and would take WinLibs' NASM 3.01);
   - CMAKE_GENERATOR=MinGW Makefiles (CMake ignores a CMAKE_MAKE_PROGRAM
     variable);
-  - with the GNU toolchain, CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER set to
-    Rust's own linker (the gcc in the toolchain's self-contained folder).
-    WinLibs has an x86_64-w64-mingw32-gcc.exe too, and rustc takes the first
-    one on PATH that is not its own: the C is compiled by WinLibs' gcc and
-    still linked by Rust's (3.3; WinLibs' gcc becomes the linker only with
-    the first C++ library, P5-4).
-Never -march=native: libjpeg-turbo picks its SIMD code at run time.
+  - CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER set to WinLibs' gcc.exe
+    (P5-3a): libjxl is C++, and its objects, libstdc++, libgcc_eh and
+    winpthreads must all come from the one GCC. Seeing a linker outside its
+    own folders, rustc also takes the C runtime's start-up objects from it.
+    build.ps1 (dfv_core.dll) keeps Rust's own linker.
+Never -march=native: every library picks its SIMD code at run time.
 #>
-param([switch]$Test, [switch]$Env)
+param([switch]$Test, [switch]$Deps, [switch]$Env)
 $ErrorActionPreference = 'Stop'
 
 $cargo = Get-Command cargo -ErrorAction SilentlyContinue
@@ -44,21 +53,13 @@ if (-not $cargo) {
     throw 'Rust is not installed. Install it from https://rustup.rs and run this again.'
 }
 
-# The default (MSVC) toolchain can only link when Visual Studio's C++ tools are there.
-$toolchain = @()
-$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-$msvc = if (Test-Path $vswhere) {
-    & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-}
 $gnu = 'stable-x86_64-pc-windows-gnu'
-if (-not $msvc) {
-    if (-not ((& rustup toolchain list) -match [regex]::Escape($gnu))) {
-        Write-Host "Installing Rust's GNU toolchain (it has its own linker)..."
-        & rustup toolchain install $gnu --profile minimal
-        if ($LASTEXITCODE -ne 0) { throw 'Could not install the Rust GNU toolchain' }
-    }
-    $toolchain = @("+$gnu")
+if (-not ((& rustup toolchain list) -match [regex]::Escape($gnu))) {
+    Write-Host "Installing Rust's GNU toolchain..."
+    & rustup toolchain install $gnu --profile minimal
+    if ($LASTEXITCODE -ne 0) { throw 'Could not install the Rust GNU toolchain' }
 }
+$toolchain = @("+$gnu")
 
 # The build environment (see above).
 $tools = "$env:USERPROFILE\dev-tools"
@@ -67,12 +68,10 @@ $cPath = @("$tools\cmake\bin", "$tools\nasm-3.02", "$tools\mingw64\bin")
 foreach ($dir in $cPath) {
     if (-not (Test-Path $dir)) { throw "The C build tools are missing: $dir (PHASE5_DESIGN 0.2)" }
 }
-$vars = [ordered]@{ 'CMAKE_GENERATOR' = 'MinGW Makefiles'; 'ASM_NASM' = "$tools\nasm-3.02\nasm.exe" }
-if (-not $msvc) {
-    $sysroot = (& rustup run $gnu rustc --print sysroot).Trim()
-    $linker = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained\x86_64-w64-mingw32-gcc.exe'
-    if (-not (Test-Path $linker)) { throw "Rust's own linker is missing: $linker" }
-    $vars['CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER'] = $linker
+$vars = [ordered]@{
+    'CMAKE_GENERATOR' = 'MinGW Makefiles'
+    'ASM_NASM' = "$tools\nasm-3.02\nasm.exe"
+    'CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER' = "$tools\mingw64\bin\gcc.exe"
 }
 $front = @($binutils) + $cPath
 
@@ -84,6 +83,23 @@ if ($Env) {
     $bash = $front | ForEach-Object { '/' + ($_ -replace '^([A-Za-z]):', '$1').ToLower().Substring(0, 1) + ($_ -replace '^[A-Za-z]:', '' -replace '\\', '/') }
     Write-Host ('export PATH="{0}:$PATH"' -f ($bash -join ':'))
     foreach ($k in $vars.Keys) { Write-Host ('export {0}="{1}"' -f $k, $vars[$k]) }
+    exit 0
+}
+
+if ($Deps) {
+    $python = Join-Path (Split-Path -Parent $PSScriptRoot) '.venv\Scripts\python.exe'
+    if (-not (Test-Path $python)) {
+        $found = Get-Command python -ErrorAction SilentlyContinue
+        if (-not $found) { throw 'Python 3.11 or later is needed to build the libraries: no .venv and no python on PATH' }
+        $python = $found.Source
+    }
+    $git = Get-Command git -ErrorAction SilentlyContinue
+    $perl = @("$env:ProgramFiles\Git\usr\bin\perl.exe")
+    if ($git) { $perl += Join-Path (Split-Path -Parent (Split-Path -Parent $git.Source)) 'usr\bin\perl.exe' }
+    $perl = $perl | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $perl) { throw 'perl is missing: libaom''s build uses the one in Git for Windows (Git\usr\bin\perl.exe)' }
+    & $python -I (Join-Path $PSScriptRoot 'third_party\build_deps.py') --tools $tools --perl $perl
+    if ($LASTEXITCODE -ne 0) { throw 'Building the C and C++ libraries failed (see above)' }
     exit 0
 }
 

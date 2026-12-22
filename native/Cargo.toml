@@ -22,8 +22,11 @@ resolver = "2"
 # source with the dev-tools (native\build_app.ps1 -Env puts them on PATH),
 # statically linked, at a pinned version, with their licences in the
 # third-party notices; pure Rust stays the first choice where it measures as
-# fast. The first is libjpeg-turbo 3.1.0 through turbojpeg-sys (dfv_engine,
-# P5-7). The versions are exact, and Cargo.lock is committed: the PNG effort
+# fast. libjpeg-turbo 3.1.0 comes through turbojpeg-sys (P5-7). The others
+# (dav1d, libjxl, libwebp, libaom, OpenJPEG, liblzma: P5-3a) are no crates:
+# `native\build_app.ps1 -Deps` builds them, once after a checkout, from the
+# archives third_party/sources.toml pins, and dfv_engine/build.rs links them.
+# The crates' versions are exact, and Cargo.lock is committed: the PNG effort
 # scale leans on how this zlib-rs release treats its levels.
 [dependencies]
 crc32fast = "=1.5.6"

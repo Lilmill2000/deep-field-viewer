@@ -75,9 +75,9 @@ struct Embedded {
 /// What the first frame header (SOF) of an embedded JPEG says, when it is a
 /// kind the engine's JPEG road refuses (`jpeg/whole.rs`'s `check_frame`):
 /// not baseline, extended or progressive Huffman, not 8-bit, or not 1 or 3
-/// components. imagecodecs' libjpeg-turbo reads the 12-bit, lossless and
-/// CMYK ones (the P5-6 review's fixtures), and has no hierarchical mode;
-/// all wait for libjpeg-turbo in the engine (P5-7, PHASE5_DESIGN 4.8).
+/// components. libjpeg-turbo itself (`jpeg/turbo.rs`, P5-7), as imagecodecs'
+/// does, reads the 12-bit, lossless and CMYK ones (the P5-6 review's
+/// fixtures), and has no hierarchical mode.
 /// None when the header walk fails or finds no frame
 /// (zune-jpeg's own check follows).
 fn jpeg_kind_for_later(stream: &[u8]) -> Option<String> {

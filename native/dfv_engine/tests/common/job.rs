@@ -1,0 +1,65 @@
+//! A limit on what this process may commit, as a full or a small PC gives:
+//! for tests that run in a child process of their own. A module by itself
+//! (`#[path = "common/job.rs"] mod job;`).
+
+/// JOBOBJECT_EXTENDED_LIMIT_INFORMATION.
+#[repr(C)]
+#[derive(Default)]
+struct Limits {
+    times: [i64; 2],
+    flags: u32,
+    working_set: [usize; 2],
+    processes: u32,
+    affinity: usize,
+    classes: [u32; 2],
+    io: [u64; 6],
+    process_memory: usize,
+    rest: [usize; 3],
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateJobObjectW(attributes: *const u8, name: *const u16) -> isize;
+    fn SetInformationJobObject(job: isize, class: i32, info: *const Limits, size: u32) -> i32;
+    fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+    fn GetCurrentProcess() -> isize;
+}
+
+/// A job that holds this process alone, for as long as it runs.
+pub struct Job(isize);
+
+impl Job {
+    /// No limit on memory yet. A crash ends the process without Windows' error box.
+    pub fn of_this_process() -> Job {
+        // SAFETY: plain calls; the job's handle stays open.
+        unsafe {
+            let job = Job(CreateJobObjectW(std::ptr::null(), std::ptr::null()));
+            assert_ne!(job.0, 0);
+            job.set(None);
+            assert_ne!(AssignProcessToJobObject(job.0, GetCurrentProcess()), 0);
+            job
+        }
+    }
+
+    /// The process may commit no more than `bytes` in all; None for no limit.
+    pub fn set(&self, bytes: Option<u64>) {
+        // JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, _PROCESS_MEMORY.
+        let limits = Limits {
+            flags: 0x400 | if bytes.is_some() { 0x100 } else { 0 },
+            process_memory: bytes.unwrap_or(0) as usize,
+            ..Default::default()
+        };
+        // SAFETY: class 9 takes this struct, of this size.
+        assert_ne!(unsafe { SetInformationJobObject(self.0, 9, &limits, std::mem::size_of::<Limits>() as u32) }, 0);
+    }
+}
+
+/// What this process has committed now.
+pub fn committed() -> u64 {
+    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut m = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: this process's pseudo handle and a live struct of the size it says.
+    assert!(unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb) }.as_bool());
+    m.PagefileUsage as u64
+}

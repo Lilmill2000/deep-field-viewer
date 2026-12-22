@@ -154,18 +154,23 @@ pub fn sim_cpu_level(value: Option<&str>) -> Option<i32> {
 }
 
 /// Hold the engine's own vector code to `level` or below (1, 2 or 3 as
-/// `sim_cpu_level`; anything else lifts the cap): dfv_core's routines
+/// `sim_cpu_level`; anything else lifts the cap; only dav1d has AVX-512
+/// code that 3 keeps from running): dfv_core's routines
 /// (resize, affine, halving, PNG unfilter and encode, the JPEG encoder,
 /// fast_image_resize through dfv_core) by its limit, and the vendored
 /// zune-jpeg (IDCT, colour, upsampling, the two-stage decoder's pieces) by
 /// its DFV CHANGE, and libjpeg-turbo (the rare JPEG kinds, P5-7) by its own
 /// `JSIMD_FORCESSE2` (on threads that have not decoded with it yet,
-/// `jpeg::turbo::hold_simd_to_sse2`). Applies to work started afterwards.
+/// `jpeg::turbo::hold_simd_to_sse2`), and the libraries of `clib` (dav1d,
+/// libjxl, libwebp, libaom, P5-3a) by theirs. Applies to work started
+/// afterwards (libaom: only before the process's first encoder; libjxl: not
+/// while it is at work on any thread).
 /// Returns dfv_core's level now in use. zlib-rs, moxcms and jxl-oxide choose
 /// for themselves and are not held (PHASE4_DESIGN 5.2).
 pub fn set_cpu_level_cap(level: i32) -> i32 {
     zune_jpeg::dfv::dfv_set_avx2(!(1..=2).contains(&level));
     crate::jpeg::turbo::hold_simd_to_sse2((1..=2).contains(&level));
+    crate::clib::hold_simd(level);
     dfv_core::dfv_set_cpu_limit(level)
 }
 

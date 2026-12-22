@@ -11,9 +11,9 @@
 //!   changed, and no pixel moves (the conversion is per pixel, in place).
 //! - MEASURE (P3-6): `ToSrgb` per pixel needs no lattice or table; the time
 //!   for a 3840 x 2160 view is in the commit body and `measure_4k` below.
-//! - `plan` refusing a profile (`needs_fallback`: a table (A2Bx) profile, a
-//!   damaged directory, anything the engine cannot be sure to convert as
-//!   Python does) is not painted unconverted: Python would convert it, so
+//! - `plan` refusing a profile (`needs_fallback`: a table or a directory
+//!   LittleCMS can't read, a device link, anything the engine cannot be sure
+//!   to convert as Python does) is not painted unconverted: Python would convert it, so
 //!   that would be a wrong picture. The opener refuses the picture with
 //!   that error instead (the hand-off of §14 takes such files, P3-11).
 
@@ -25,8 +25,8 @@ use dfv_engine::{Error, Header};
 /// How a picture's colours get to the screen (the pipe's `colour.means`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Means {
-    /// RGB numbers through a matrix-shaper profile (Python: "qt", checked
-    /// against LittleCMS; here LittleCMS's road itself).
+    /// RGB numbers through a matrix-shaper or a table profile (Python: "qt",
+    /// checked against LittleCMS; here LittleCMS's road itself).
     Lcms,
     /// A grey profile on a grey picture: 256 entries (Python: "greys").
     Greys,

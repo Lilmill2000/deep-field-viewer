@@ -30,6 +30,10 @@ use crate::sniff::Kind;
 use windows::core::GUID;
 use windows::Win32::Graphics::Imaging::*;
 
+/// JPEG XR is read on this system (`kinds` asks, on every one): F12 turns the
+/// others on.
+pub const READY: bool = cfg!(windows);
+
 /// The type of the samples jpegxr_decode gives for a layout.
 #[derive(Clone, Copy, PartialEq)]
 enum Sample {
