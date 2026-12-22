@@ -5,7 +5,8 @@
 //!
 //! | kind | Python's readers | here |
 //! |---|---|---|
-//! | jpegxr | imagecodecs (WIC for 8-bit RGB, else jxrlib), WIC | `jxr.rs`: Windows' own codec for every layout, Python's channel rules |
+//! | jpegxr | imagecodecs (WIC for 8-bit RGB, else jxrlib), WIC | `jxr/wic.rs`: Windows' own codec for every layout, Python's channel rules; elsewhere to come (F12) |
+//! | jpegls | imagecodecs | `crate::jls`, once it is built (F13) |
 //! | dds | imagecodecs (bcdec), Pillow | `dds.rs`: bcdec's BC1-BC5 and Pillow's uncompressed layouts, ported |
 //! | exr | imagecodecs (OpenEXR) | `exr.rs`: the `exr` crate, Python's channel choice |
 //! | rgbe | imagecodecs | `rgbe.rs` |
@@ -44,6 +45,7 @@ use std::sync::Mutex;
 
 use crate::budget::Budget;
 use crate::error::Error;
+use crate::jls;
 use crate::mapped::Mapped;
 use crate::messages;
 use crate::small::{self, Refused};
@@ -79,8 +81,10 @@ pub type Read = Result<Got, Refused>;
 pub fn reads(kind: Kind) -> bool {
     matches!(
         kind,
-        Kind::JpegXr | Kind::Dds | Kind::Exr | Kind::Rgbe | Kind::Psd | Kind::Pfm | Kind::Pam | Kind::Ico | Kind::Cur | Kind::Pcx
-    ) || legacy::ready(kind)
+        Kind::Dds | Kind::Exr | Kind::Rgbe | Kind::Psd | Kind::Pfm | Kind::Pam | Kind::Ico | Kind::Cur | Kind::Pcx
+    ) || (kind == Kind::JpegXr && jxr::READY)
+        || (kind == Kind::JpegLs && jls::READY)
+        || legacy::ready(kind)
         || more::ready(kind)
 }
 
@@ -91,10 +95,16 @@ pub fn dropped(kind: Kind, variety: &str) -> Refused {
     Refused::Error(Error::unreadable(messages::dropped_kind(name, variety), Vec::<String>::new()).final_())
 }
 
-/// The error for a whole kind this version does not read.
+/// The error for a whole kind this version does not read, or not on this system.
 pub fn dropped_kind(kind: Kind) -> Error {
     let name = kind.display_name().unwrap_or("picture");
-    Error::unreadable(messages::dropped_kind(name, name), Vec::<String>::new()).final_()
+    let why = if kind == Kind::JpegXr {
+        let system = if cfg!(target_os = "macos") { "macOS" } else { "Linux" };
+        messages::not_here_yet(name, system, "only Windows brings a codec for them")
+    } else {
+        messages::dropped_kind(name, name)
+    };
+    Error::unreadable(why, Vec::<String>::new()).final_()
 }
 
 /// One reader: its label in `_unreadable`'s list (`formats._READ`) and the read.
@@ -120,8 +130,10 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<(He
     let readers: Vec<Reader<'_>> = match kind {
         Kind::JpegXr => vec![
             ("imagecodecs", Box::new(|| jxr::read(d, budget))),
+            #[cfg(windows)]
             ("Windows codecs", Box::new(|| jxr::read_wic(d, budget))),
         ],
+        Kind::JpegLs => vec![("this viewer's JPEG-LS reader", Box::new(|| jls::read(d, budget)))],
         Kind::Dds => vec![
             ("imagecodecs", Box::new(|| dds::read_codec(d, budget))),
             ("Pillow", Box::new(|| dds::read_pillow(&file, d, budget))),
@@ -140,6 +152,7 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<(He
         Kind::Ico | Kind::Cur => vec![
             ("this viewer's icon reader", Box::new(|| icon::read(d, budget))),
             ("Pillow", Box::new(|| icon::read_pillow(&file, d, budget))),
+            #[cfg(windows)]
             ("Windows codecs", Box::new(|| icon::read_wic(d, budget))),
         ],
         Kind::Pcx => vec![("Pillow", Box::new(|| pcx::read(&file, d, budget)))],

@@ -236,7 +236,7 @@ fn every_state(client: (i32, i32), screen: (i32, i32), dpi: u32) {
 
     // 150%, dragged: the canvas moved, and only what that uncovers drawn.
     for c in ['1', '+'] {
-        assert!(key(win, Key::Char(c), NONE));
+        assert!(key(win, Key::Char(c), NONE, false));
     }
     pressed(win, x, y, true, NONE);
     moved(win, x - 37, y + 21, true, NONE);
@@ -250,7 +250,7 @@ fn every_state(client: (i32, i32), screen: (i32, i32), dpi: u32) {
     shots.take(&v, "zoom");
     left();
 
-    assert!(key(win, Key::PageDown, NONE));
+    assert!(key(win, Key::PageDown, NONE, false));
     v.until_shown("2.tif");
     v.app(|a| {
         a.chrome.texts.pixel.clear();
@@ -260,7 +260,7 @@ fn every_state(client: (i32, i32), screen: (i32, i32), dpi: u32) {
 
     // The next one is held back: its name in the line, the bar on its way.
     v.app(|a| a.opener.set_hold(true));
-    assert!(key(win, Key::PageDown, NONE));
+    assert!(key(win, Key::PageDown, NONE, false));
     v.app(|a| {
         a.chrome.texts.bar.phase = 20;
         a.refresh_chrome(false);
@@ -283,7 +283,7 @@ fn every_state(client: (i32, i32), screen: (i32, i32), dpi: u32) {
     dropped(vec![file("1.tif")]);
     v.until_shown("1.tif");
     win.seen(|s| s.screen = screen);
-    assert!(key(win, Key::F11, NONE));
+    assert!(key(win, Key::F11, NONE, false));
     v.until("the levels drawn from", whole);
     shots.take(&v, "full");
     win.seen(|s| (s.in_front, s.pointer) = (true, Some((40, 0))));
@@ -291,7 +291,7 @@ fn every_state(client: (i32, i32), screen: (i32, i32), dpi: u32) {
     let (bx, by) = v.app(|a| middle(a.bar.items[fullscreen::EXIT]));
     moved(win, bx, by, false, NONE);
     shots.take(&v, "bar");
-    assert!(key(win, Key::Escape, NONE));
+    assert!(key(win, Key::Escape, NONE, false));
     left();
     v.until("the levels drawn from", whole);
     shots.take(&v, "open");

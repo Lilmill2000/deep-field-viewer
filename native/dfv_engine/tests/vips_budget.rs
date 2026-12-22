@@ -11,6 +11,10 @@ use std::path::PathBuf;
 use dfv_engine::paths::long_path;
 use dfv_engine::{Budget, ErrorKind, Store};
 
+#[cfg_attr(windows, path = "common/job.rs")]
+#[cfg_attr(not(windows), path = "common/job_linux.rs")]
+mod job;
+
 /// Made by Pillow (venv): `Image.new('RGBA', (16383, 16383), (10, 20, 30,
 /// 128)).save(f, 'WEBP', lossless=True, method=0)`.
 const BIG_WEBP: &str = "524946461e000000574542505650384c110000002ffebfff1f07508a2ad4a3808188e87f0000";
@@ -33,14 +37,6 @@ fn big_gif() -> Vec<u8> {
     g.extend([2, 1, 0x2c, 0]); // LZW, 3-bit codes: clear (4), end (5)
     g.push(0x3b);
     g
-}
-
-fn peak_private() -> u64 {
-    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-    use windows::Win32::System::Threading::GetCurrentProcess;
-    let mut m = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
-    assert!(unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb) }.as_bool());
-    m.PeakPagefileUsage as u64
 }
 
 #[test]
@@ -76,7 +72,7 @@ fn a_tiny_file_asking_for_a_huge_picture_is_refused_before_its_decode() {
     }
 
     // None of it was unpacked: the decode alone would take over 1 GB.
-    let peak = peak_private();
+    let peak = job::peak();
     assert!(peak < 200_000_000, "peak private memory {} MB", peak / 1_000_000);
     let _ = fs::remove_dir_all(&dir);
 }

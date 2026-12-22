@@ -14,4 +14,6 @@ pub mod player;
 pub mod preview;
 pub mod save;
 pub mod slot;
+#[cfg(test)]
+pub mod slot_tests;
 pub mod words;

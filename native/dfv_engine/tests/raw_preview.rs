@@ -337,6 +337,7 @@ fn corpus_cr2() -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
+#[cfg(windows)]
 fn loaded(dll: &str) -> bool {
     let name: Vec<u16> = dll.encode_utf16().chain(Some(0)).collect();
     // SAFETY: a NUL-terminated name; the handle is not kept.
@@ -358,6 +359,7 @@ fn corpus_cr2_preview_is_ifd0s_5184_x_3456_jpeg_without_com() {
         eprintln!("built without link-time optimization, which is what leaves these DLLs out: skipped");
         return;
     }
+    #[cfg(windows)]
     for dll in ["ole32.dll", "combase.dll", "windowscodecs.dll", "oleaut32.dll"] {
         assert!(!loaded(dll), "{dll} loaded by the preview");
     }

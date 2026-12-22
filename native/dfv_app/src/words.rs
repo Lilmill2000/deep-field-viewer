@@ -3,10 +3,12 @@
 //! design's, word for word.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use dfv_engine::export::extra::TABLE;
 use dfv_engine::export::formats;
+
+use crate::find::Left;
 
 /// The name to type to start this program: its own file's.
 pub fn program() -> String {
@@ -250,7 +252,9 @@ KEY is one of:
 
 Other options:
   --json               info: print the facts as one line of JSON; formats:
-                       print the list as JSON
+                       print the list as JSON; convert with --to: print a
+                       line of JSON for each picture as it is done, and one
+                       with the sums at the end
   --trace              print timings as one line of JSON, last
   --                   ends the options (for file names starting with -)
 
@@ -396,6 +400,79 @@ tool can't yet write it piece by piece. Deep Field Viewer's window can.";
 pub fn not_yet_core(what: &str, words: &str) -> String {
     format!("Not yet: this tool's own {what} couldn't do this ({words}). Deep Field Viewer's window can.")
 }
+
+// --- Many pictures (PHASE6_DESIGN 6.5) ---------------------------------------------
+
+/// `n` in groups of three, and "picture" or "pictures".
+fn pictures(n: usize) -> String {
+    format!("{} picture{}", grouped(n as f64, 0), if n == 1 { "" } else { "s" })
+}
+
+pub fn out_is_a_file(out: &str) -> String {
+    format!("--out must be a folder to save the pictures in, and '{out}' is a file's name")
+}
+
+/// While folders are looked through, `n` pictures found so far.
+pub fn looking(n: usize) -> String {
+    format!("Looking through folders: {}", pictures(n))
+}
+
+/// How far it is, on one line that is written over and over.
+pub fn so_far(ended: usize, all: usize, failed: usize) -> String {
+    let failed = if failed > 0 { format!("  \u{b7}  {} couldn't be saved", grouped(failed as f64, 0)) } else { String::new() };
+    format!("{} of {}{failed}", grouped(ended as f64, 0), pictures(all))
+}
+
+/// `text`, about the picture `path`.
+pub fn of_picture(path: &str, text: &str) -> String {
+    let lines: Vec<String> = text.lines().map(|l| if l.is_empty() { l.into() } else { format!("  {l}") }).collect();
+    format!("{path}\n{}\n", lines.join("\n"))
+}
+
+pub fn saved_many(n: usize, out: &str, bytes: u64, seconds: f64) -> String {
+    if n == 0 {
+        return "No picture was saved.".into();
+    }
+    format!("Saved {} in {out}  \u{b7}  {}  \u{b7}  {seconds:.1} s", pictures(n), fmt_bytes(bytes))
+}
+
+pub fn skipped(n: usize) -> String {
+    format!("{} skipped: a file of the new name is there already.", pictures(n))
+}
+
+pub fn failed(n: usize) -> String {
+    format!("{} couldn't be saved; why is told above.", pictures(n))
+}
+
+pub fn cancelled_many(left: usize) -> String {
+    format!("Cancelled: {} not saved.", pictures(left))
+}
+
+/// What a walk through the folders left out: how many, and the first few.
+pub fn left_out(why: Left, paths: &[&PathBuf]) -> String {
+    const FEW: usize = 5;
+    let n = paths.len();
+    let mut text = match why {
+        Left::OnlineOnly => format!("{} left out: online only, and opening one downloads it.", pictures(n)),
+        Left::LinkToFolder if n == 1 => "1 link to a folder not followed.".into(),
+        Left::LinkToFolder => format!("{} links to folders not followed.", grouped(n as f64, 0)),
+    };
+    for path in paths.iter().take(FEW) {
+        text += &format!("\n  {}", path.to_string_lossy());
+    }
+    if n > FEW {
+        text += &format!("\n  and {} more", grouped((n - FEW) as f64, 0));
+    }
+    text + "\n"
+}
+
+pub fn note_bits_of_many(n: usize, bits: u8) -> String {
+    let (n, are) = (pictures(n), if n == 1 { "is" } else { "are" });
+    note(&format!("{n} with more bits per channel (up to {bits}) {are} saved with 8."))
+}
+
+/// A file of that name wasn't there when the names were given out.
+pub const BROKE: &str = "This picture can't be converted: the program made a mistake.";
 
 /// A.3 row 5: a colour conversion the engine can't match.
 pub fn not_yet_colour(profile: Option<&str>) -> String {

@@ -1,6 +1,6 @@
 //! Files the command line writes: the `.part` file and its replace
-//! (PHASE2_DESIGN §4.6, the rules `decode --raw` follows too), `samefile`,
-//! and removing a file.
+//! (PHASE2_DESIGN §4.6, the rules `decode --raw` follows too), removing a
+//! file, and which file a name leads to.
 //!
 //! The export's own `target.rs` (P2-5) ports the whole of `_check_target`;
 //! this is the part `decode --raw` needs.
@@ -8,31 +8,129 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Write};
-use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use dfv_engine::first_look::crt_errno;
 use dfv_engine::paths::long_path;
 use dfv_engine::Error;
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Storage::FileSystem::{
-    DeleteFileW, GetFileInformationByHandle, MoveFileExW, BY_HANDLE_FILE_INFORMATION, MOVEFILE_REPLACE_EXISTING,
-};
 
-/// ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND.
-const NOT_FOUND: [i32; 2] = [2, 3];
 /// errno 13 (EACCES), what Python's PermissionError is.
 const EACCES: i32 = 13;
-/// Lets a folder be opened for its file id.
-const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
-fn wide(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().chain(Some(0)).collect()
+/// Which file or folder it is, whatever name leads to it: its disk, and its
+/// number there.
+pub type FileId = (u64, u128);
+
+#[cfg(windows)]
+mod sys {
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+
+    use dfv_engine::first_look::crt_errno;
+    use dfv_engine::paths::long_path;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        DeleteFileW, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, MoveFileExW, BY_HANDLE_FILE_INFORMATION,
+        FILE_ID_INFO, MOVEFILE_REPLACE_EXISTING,
+    };
+
+    use super::FileId;
+
+    /// Lets a folder be opened for its file id.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    pub fn file_id(path: &Path) -> Option<FileId> {
+        let fh = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(7)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(long_path(path))
+            .ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: an open handle and a structure to write into.
+        unsafe { GetFileInformationByHandle(HANDLE(fh.as_raw_handle()), &mut info) }.ok()?;
+        match (info.nFileIndexHigh as u64) << 32 | info.nFileIndexLow as u64 {
+            // No number, or (ReFS) one that is too long for this.
+            0 | u64::MAX => {
+                let mut info = FILE_ID_INFO::default();
+                let size = size_of::<FILE_ID_INFO>() as u32;
+                // SAFETY: as above.
+                unsafe { GetFileInformationByHandleEx(HANDLE(fh.as_raw_handle()), FileIdInfo, (&raw mut info).cast(), size) }.ok()?;
+                Some((info.VolumeSerialNumber, u128::from_le_bytes(info.FileId.Identifier))).filter(|id| id.1 != 0)
+            }
+            index => Some((info.dwVolumeSerialNumber.into(), index.into())),
+        }
+    }
+
+    /// The name itself where `path` may be the short one that Windows gives a
+    /// file besides its own ("HOLIDA~1.JPG").
+    pub fn own_name(path: &Path) -> Option<std::ffi::OsString> {
+        if !path.file_name()?.as_encoded_bytes().contains(&b'~') || std::fs::symlink_metadata(long_path(path)).ok()?.is_symlink() {
+            return None;
+        }
+        std::fs::canonicalize(long_path(path)).ok()?.file_name().map(Into::into)
+    }
+
+    /// Python's errno for an io::Error from Windows (the UCRT's `_dosmaperr`).
+    pub fn errno(code: i32) -> i32 {
+        crt_errno(code as u32)
+    }
+
+    /// `DeleteFileW`.
+    pub fn delete(path: &Path) -> io::Result<()> {
+        let name = wide(path);
+        // SAFETY: a NUL-terminated wide string.
+        unsafe { DeleteFileW(PCWSTR(name.as_ptr())) }.map_err(|_| io::Error::last_os_error())
+    }
+
+    /// `os.replace`: `MoveFileExW(part, out, MOVEFILE_REPLACE_EXISTING)`.
+    pub fn move_replace(part: &Path, out: &Path) -> io::Result<()> {
+        let (from, to) = (wide(part), wide(out));
+        // SAFETY: NUL-terminated wide strings.
+        unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVEFILE_REPLACE_EXISTING) }
+            .map_err(|_| io::Error::last_os_error())
+    }
 }
+
+#[cfg(unix)]
+mod sys {
+    use std::io;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    use super::FileId;
+
+    pub fn file_id(path: &Path) -> Option<FileId> {
+        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino().into()))
+    }
+
+    pub fn own_name(_path: &Path) -> Option<std::ffi::OsString> {
+        None
+    }
+
+    pub fn errno(code: i32) -> i32 {
+        code
+    }
+
+    pub fn delete(path: &Path) -> io::Result<()> {
+        std::fs::remove_file(path)
+    }
+
+    pub fn move_replace(part: &Path, out: &Path) -> io::Result<()> {
+        std::fs::rename(part, out)
+    }
+}
+
+/// (None: it isn't there, or its disk numbers no files.)
+pub use sys::{file_id, own_name};
 
 /// `path` with `.part` added to its name (`out + ".part"`).
 pub fn part_name(path: &Path) -> PathBuf {
@@ -41,32 +139,18 @@ pub fn part_name(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// (volume serial, file index) of an existing file or folder.
-fn file_id(path: &Path) -> Option<(u32, u64)> {
-    let fh = std::fs::OpenOptions::new()
-        .access_mode(0)
-        .share_mode(7)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(long_path(path))
-        .ok()?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: an open handle and a structure to write into.
-    unsafe { GetFileInformationByHandle(HANDLE(fh.as_raw_handle()), &mut info) }.ok()?;
-    Some((info.dwVolumeSerialNumber, (info.nFileIndexHigh as u64) << 32 | info.nFileIndexLow as u64))
-}
-
 /// `os.path.samefile`: both exist and are the same file (st_dev, st_ino).
 /// False when either can't be looked at.
 pub fn samefile(a: &Path, b: &Path) -> bool {
-    match (file_id(a), file_id(b)) {
+    match (sys::file_id(a), sys::file_id(b)) {
         (Some(x), Some(y)) => x == y,
         _ => false,
     }
 }
 
-/// Python's errno for an io::Error from Windows (the UCRT's `_dosmaperr`).
+/// Python's errno for an io::Error.
 pub fn errno_of(e: &io::Error) -> Option<i32> {
-    e.raw_os_error().map(|w| crt_errno(w as u32))
+    e.raw_os_error().map(sys::errno)
 }
 
 /// An engine error for a failed write, as Python would raise it
@@ -78,20 +162,16 @@ pub fn save_error(e: &io::Error) -> Error {
     }
 }
 
-/// `imaging._remove`: up to 20 tries of DeleteFileW; not there is success;
+/// `imaging._remove`: up to 20 tries to delete it; not there is success;
 /// any other failure waits 100 ms and tries again.
 pub fn remove(path: &Path) -> io::Result<()> {
-    let name = wide(&long_path(path));
+    let name = long_path(path);
     let mut last = Ok(());
     for attempt in 0..20 {
-        // SAFETY: a NUL-terminated wide string.
-        match unsafe { DeleteFileW(PCWSTR(name.as_ptr())) } {
+        match sys::delete(&name) {
             Ok(()) => return Ok(()),
-            Err(_) => {
-                let e = io::Error::last_os_error();
-                if e.raw_os_error().is_some_and(|w| NOT_FOUND.contains(&w)) {
-                    return Ok(());
-                }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
                 last = Err(e);
                 if attempt < 19 {
                     std::thread::sleep(Duration::from_millis(100));
@@ -102,20 +182,17 @@ pub fn remove(path: &Path) -> io::Result<()> {
     last
 }
 
-/// `imaging._replace`: up to 5 tries of `MoveFileExW(part, out,
-/// MOVEFILE_REPLACE_EXISTING)` (`os.replace`); after a PermissionError
-/// (errno 13) wait 50 ms * (attempt + 1) and try again, any other error
-/// stops at once. On failure the part is removed.
+/// `imaging._replace`: up to 5 tries of `os.replace`; after a
+/// PermissionError (errno 13) wait 50 ms * (attempt + 1) and try again, any
+/// other error stops at once. On failure the part is removed.
 pub fn replace(part: &Path, out: &Path) -> io::Result<()> {
-    let from = wide(&long_path(part));
-    let to = wide(&long_path(out));
+    let (from, to) = (long_path(part), long_path(out));
     let mut last = io::Error::other("not tried");
     for attempt in 0..5 {
-        // SAFETY: NUL-terminated wide strings.
-        match unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVEFILE_REPLACE_EXISTING) } {
+        match sys::move_replace(&from, &to) {
             Ok(()) => return Ok(()),
-            Err(_) => {
-                last = io::Error::last_os_error();
+            Err(e) => {
+                last = e;
                 if errno_of(&last) != Some(EACCES) {
                     break;
                 }
@@ -161,7 +238,7 @@ mod tests {
 
     #[test]
     fn part_name_adds_to_the_name() {
-        assert_eq!(part_name(Path::new(r"C:\x\a.raw")), PathBuf::from(r"C:\x\a.raw.part"));
+        assert_eq!(part_name(Path::new("x/a.raw")), PathBuf::from("x/a.raw.part"));
         assert_eq!(part_name(Path::new("a")), PathBuf::from("a.part"));
     }
 
@@ -174,6 +251,7 @@ mod tests {
         std::fs::write(&b, b"1").unwrap();
         assert!(samefile(&a, &a));
         assert!(samefile(&a, &dir.join(".").join("a.bin")));
+        #[cfg(windows)]
         assert!(samefile(&a, &dir.join("A.BIN")));
         assert!(!samefile(&a, &b));
         assert!(!samefile(&a, &dir.join("missing")));

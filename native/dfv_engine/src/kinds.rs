@@ -4,7 +4,8 @@
 //! formats --json` use it; the packages' file types are made from the latter.
 //!
 //! A kind appears when the `READY` in its reader's own file is turned on: no
-//! item that adds a reader has to come here.
+//! item that adds a reader has to come here. What a system may or may not have
+//! is asked when the list is wanted: [`KindRow::ready`].
 
 use crate::rare::{jxr, legacy, more};
 use crate::sniff::Kind;
@@ -23,8 +24,8 @@ pub struct KindRow {
     pub mime: &'static str,
     /// 1: fast and tested in every release; 2: correct, not tuned.
     pub tier: u8,
-    /// It can be opened.
-    pub ready: bool,
+    /// This version has a reader for it.
+    reader: bool,
     /// The save keys that write it (`export::extra::TABLE`); whether each can be
     /// written yet, `export::extra::ready` says.
     pub saves: &'static [&'static str],
@@ -36,10 +37,17 @@ const fn row(
     exts: &'static [&'static str],
     mime: &'static str,
     tier: u8,
-    ready: bool,
+    reader: bool,
     saves: &'static [&'static str],
 ) -> KindRow {
-    KindRow { key, name, exts, mime, tier, ready, saves }
+    KindRow { key, name, exts, mime, tier, reader, saves }
+}
+
+impl KindRow {
+    /// It can be opened on this PC.
+    pub fn ready(&self) -> bool {
+        self.reader && (self.key != Kind::Heif.as_str() || small::heif_ready())
+    }
 }
 
 /// Tier 1, then tier 2. The MIME types are those registered or, where none
@@ -53,7 +61,7 @@ pub static KINDS: [KindRow; 40] = [
     row("gif", "GIF", &[".gif"], "image/gif", 1, true, &["gif"]),
     row("avif", "AVIF", &[".avif", ".avifs"], "image/avif", 1, avif::READY, &["avif"]),
     row("jpegxl", "JPEG XL", &[".jxl"], "image/jxl", 1, true, &["jxl"]),
-    row("heif", "HEIC", &[".heic", ".heif", ".hif", ".heics"], "image/heic", 1, small::HEIF_READY, &["heic"]),
+    row("heif", "HEIC", &[".heic", ".heif", ".hif", ".heics"], "image/heic", 1, true, &["heic"]),
     // (F4 turns it on, once Phase 5's reader is in.)
     row("jpeg2k", "JPEG 2000", &[".jp2", ".j2k", ".j2c", ".jpc", ".jpf", ".jpx", ".jph"], "image/jp2", 1, false, &["jp2"]),
     row("jpegxr", "JPEG XR", &[".jxr", ".wdp", ".hdp"], "image/jxr", 1, jxr::READY, &["jxr"]),
@@ -66,7 +74,7 @@ pub static KINDS: [KindRow; 40] = [
         ],
         "image/x-dcraw",
         1,
-        cfg!(windows) || raw::READY, // (Windows' own codec, until F10)
+        raw::READY,
         &[],
     ),
     row("bmp", "BMP", &[".bmp", ".dib"], "image/bmp", 1, true, &["bmp"]),
@@ -117,10 +125,17 @@ mod tests {
             let name = of(kind).map(|r| r.name);
             assert_eq!(name, kind.display_name(), "{kind:?}");
         }
-        for r in KINDS.iter().filter(|r| r.ready) {
+        for r in KINDS.iter().filter(|r| r.ready()) {
             let kind = Kind::from_name(r.key).unwrap_or_else(|| panic!("{} is ready but has no kind", r.key));
             assert!(!kind.dropped(), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn heic_is_listed_where_it_is_read() {
+        let heic = of(Kind::Heif).unwrap();
+        assert_eq!(heic.ready(), small::heif_ready());
+        assert!(heic.ready() || !cfg!(windows));
     }
 
     #[test]

@@ -595,8 +595,8 @@ fn a_camera_named_tiff_is_a_raw_and_a_plain_one_is_read() {
     let e = Store::open(&raw, PLENTY).err().unwrap();
     assert!(!e.needs_fallback && e.final_);
     assert_eq!((e.kind, e.reason.as_str()), (ErrorKind::Unreadable, messages::unreadable_kind(Some("camera RAW")).as_str()));
-    #[cfg(windows)]
-    assert!(e.to_string().contains("\n  flashraw: ") && e.to_string().contains("\n  Windows codecs: "), "{e}");
+    assert!(e.to_string().contains("\n  flashraw: "), "{e}");
+    assert!(!cfg!(windows) || e.to_string().contains("\n  Windows codecs: "), "{e}");
     // A file of kind raw runs no planner at all (the planner's own tests
     // show it with a file that is not there).
     assert!(dfv_engine::planner::array_first(Kind::Raw));

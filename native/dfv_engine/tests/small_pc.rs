@@ -26,12 +26,11 @@ mod common;
 
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::atomic::AtomicI32;
 
 use common::sha256;
 use dfv_engine::budget::{
-    available_ram, cpu_count, set_cpu_level_cap, sim_cpu_level, sim_ram_cap, usable_cpus, usable_cpus_in, worker_count,
+    cpu_count, set_cpu_level_cap, sim_cpu_level, sim_ram_cap, usable_cpus, usable_cpus_in,
 };
 use dfv_engine::jpeg::two_stage::{self, BAND_H, SLOTS};
 use dfv_engine::jpeg::whole;
@@ -253,14 +252,12 @@ fn no_limit_counts_every_cpu() {
     assert!(n.is_some() && n <= all, "{n:?} of {all:?}");
 }
 
+#[cfg(not(target_os = "macos"))]
 const CHILD: &str = "DFV_TEST_SMALL_PC_CHILD";
 
-/// Run only as the child of `a_child_held_to_two_cpus_sees_the_switches`.
-#[test]
-fn small_pc_child() {
-    if std::env::var_os(CHILD).is_none() {
-        return;
-    }
+/// Holds this process to two of its CPUs, not next to each other.
+#[cfg(windows)]
+fn hold_to_two_cpus() {
     use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask, SetProcessAffinityMask};
     let (mut mask, mut system) = (0usize, 0usize);
     // SAFETY: this process's pseudo handle and two live usizes.
@@ -271,6 +268,33 @@ fn small_pc_child() {
     let two = 1usize << bits[0] | 1usize << bits[2];
     // SAFETY: as above; the mask is a subset of the system's.
     unsafe { SetProcessAffinityMask(GetCurrentProcess(), two) }.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn hold_to_two_cpus() {
+    let size = std::mem::size_of::<libc::cpu_set_t>();
+    // SAFETY: a set of CPUs is plain bits, and none of them set is one; it is live, and of the size told.
+    unsafe {
+        let mut may: libc::cpu_set_t = std::mem::zeroed();
+        assert_eq!(libc::sched_getaffinity(0, size, &mut may), 0);
+        let cpus: Vec<usize> = (0..libc::CPU_SETSIZE as usize).filter(|&c| libc::CPU_ISSET(c, &may)).collect();
+        assert!(cpus.len() >= 3, "this test needs 3 CPUs");
+        let mut two: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(cpus[0], &mut two);
+        libc::CPU_SET(cpus[2], &mut two);
+        assert_eq!(libc::sched_setaffinity(0, size, &two), 0);
+    }
+}
+
+/// Run only as the child of `a_child_held_to_two_cpus_sees_the_switches`.
+#[cfg(not(target_os = "macos"))] // (which holds no process to some CPUs)
+#[test]
+fn small_pc_child() {
+    if std::env::var_os(CHILD).is_none() {
+        return;
+    }
+    use dfv_engine::budget::{available_ram, worker_count};
+    hold_to_two_cpus();
     assert_eq!(usable_cpus(), Some(2));
     assert_eq!(worker_count(), 2);
     // DFV_SIM_RAM_MB=4096: at most 45 % of 4 GiB free.
@@ -280,12 +304,13 @@ fn small_pc_child() {
     assert!(!zune_jpeg::dfv::dfv_avx2_allowed());
     // libjpeg-turbo's own switch, as its getenv (msvcrt's copy) sees it (3.4).
     assert!(dfv_engine::jpeg::turbo::simd_held_to_sse2());
-    println!("child ok: mask {two:#x}");
+    println!("child ok");
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn a_child_held_to_two_cpus_sees_the_switches() {
-    let out = Command::new(std::env::current_exe().unwrap())
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "small_pc_child", "--nocapture", "--test-threads=1"])
         .env(CHILD, "1")
         .env("DFV_SIM_RAM_MB", "4096")

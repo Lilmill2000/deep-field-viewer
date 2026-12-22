@@ -284,10 +284,14 @@ pub(super) fn is_cancelled(cancel: &AtomicI32) -> bool {
     cancel.load(Ordering::Acquire) != 0
 }
 
-/// Python's `OSError` from writing the file, in Windows' words.
+/// Python's `OSError` from writing the file, in Windows' words (elsewhere the
+/// system's own, whose error is the errno already).
 pub(super) fn io_error(e: &std::io::Error) -> Error {
     match e.raw_os_error() {
+        #[cfg(windows)]
         Some(win) => Error::from_errno(crate::first_look::crt_errno(win as u32)),
+        #[cfg(not(windows))]
+        Some(errno) => Error { reason: crate::sys::words(e), ..Error::from_errno(errno) },
         None => Error::new(ErrorKind::Os, e.to_string()),
     }
 }
@@ -386,7 +390,8 @@ where
         job(k);
     };
     let (runner, queue) = (&runner, &queue);
-    api::pool_for(threads).in_place_scope(|s| {
+    let lease = api::pool_for(threads);
+    lease.in_place_scope(|s| {
         let mut next = 0usize;
         let mut result = Ok(());
         'tasks: for i in 0..n {
@@ -425,7 +430,8 @@ where
                     }
                 } else {
                     drop(g);
-                    if let Err(e) = wait() {
+                    // (No task is under way: all before i have landed.)
+                    if let Err(e) = lease.lend(wait) {
                         result = Err(e);
                         break 'tasks;
                     }

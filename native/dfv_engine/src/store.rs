@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::budget::{refuse_impossible_png, work_fit, Budget, LevelPlan};
 use crate::error::{Error, ErrorKind};
 use crate::first_look::first_look;
-use crate::how::{self, How};
+use crate::how::{self, Decodes, How};
 use crate::mapped::Reading;
 use crate::messages;
 use crate::paths::{long_path, short_path};
@@ -141,6 +141,11 @@ pub(crate) trait Whole: Send + Sync {
     /// before and after, as the decoder can't be stopped half-way.
     /// `workers`: the load's workers (1: decode on the loading thread alone).
     fn decode(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize) -> Result<Option<String>, Error>;
+
+    /// Whether most of the work is spread over `workers` threads.
+    fn spreads(&self) -> bool {
+        false
+    }
 
     /// `decode`, telling `rows` as the rows at the top become final, so that
     /// their bands can be marked done before the whole picture is (an export
@@ -671,6 +676,12 @@ pub(crate) enum Hold {
     Reduced,
 }
 
+/// What `Store::look` finds.
+pub enum Look {
+    Opened(Box<Store>),
+    Decodes(Decodes),
+}
+
 /// A picture file, opened: its header, how it is read, and how loading it goes.
 pub struct Store {
     header: Header,
@@ -696,6 +707,17 @@ impl Store {
     /// reads yet gets the "nothing applied" error with `needs_fallback`.
     pub fn open(path: &Path, budget: Budget) -> Result<Store, Error> {
         Store::open_how(path, budget, How::default())
+    }
+
+    /// `open`, but a file that has to be decoded for that isn't: what doing
+    /// it takes is told instead. (Anything else is read at the load, and what
+    /// that takes can be told from the header.)
+    pub fn look(path: &Path, budget: Budget) -> Result<Look, Error> {
+        let (opened, decodes) = how::look(|| Store::open(path, budget));
+        match decodes {
+            Some(d) => Ok(Look::Decodes(d)),
+            None => opened.map(|store| Look::Opened(Box::new(store))),
+        }
     }
 
     /// `open`, for a reader that can show a picture held reduced (the
@@ -937,6 +959,15 @@ impl Store {
     /// Workers the load runs on at most.
     pub fn workers(&self) -> usize {
         self.workers
+    }
+
+    /// Whether the load keeps several threads busy. (Of the decoders that read
+    /// a file whole most don't, nor does the turning afterwards.)
+    pub fn spreads(&self) -> bool {
+        match &*self.plan.lock().unwrap_or_else(|p| p.into_inner()) {
+            Some(Plan::Whole { decode, .. }) => decode.spreads() && self.header.turn == 1,
+            _ => true,
+        }
     }
 
     /// The memory the plan counts for each worker (or for the whole

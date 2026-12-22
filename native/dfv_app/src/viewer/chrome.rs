@@ -113,6 +113,7 @@ pub struct StatusRects {
     pub warn: Option<Rect>,
     pub msg: Rect,
     pub bar: Option<Rect>,
+    pub pages: Option<Rect>,
     pub pixel: Rect,
     pub zoom: Rect,
 }
@@ -123,6 +124,8 @@ pub struct StatusWidths {
     /// The warning's advance; None when there is no warning.
     pub warn: Option<i32>,
     pub bar: bool,
+    /// The count of pages; None for a file with a single picture.
+    pub pages: Option<i32>,
     pub pixel: i32,
     pub zoom: i32,
 }
@@ -133,9 +136,10 @@ pub fn status_rects(strip: Rect, dpi: u32, maximised: bool, w: StatusWidths) -> 
     let width = strip.w as f64 / s;
     let right = width - if maximised { STATUS_RIGHT_MAXIMISED } else { STATUS_RIGHT };
     let (pixel, zoom) = (logical(w.pixel, s), logical(w.zoom, s));
+    let pages = w.pages.map(|a| logical(a, s));
     let bar = if w.bar { LOAD_BAR_W } else { 0.0 };
-    let n = 3 + w.warn.is_some() as usize + w.bar as usize;
-    let room = (right - STATUS_X0 - STATUS_GAP * (n - 1) as f64 - bar - pixel - zoom).max(0.0);
+    let n = 3 + w.warn.is_some() as usize + w.bar as usize + w.pages.is_some() as usize;
+    let room = (right - STATUS_X0 - STATUS_GAP * (n - 1) as f64 - bar - pages.unwrap_or(0.0) - pixel - zoom).max(0.0);
     let most = (room - TEXT_MIN).max(TEXT_MIN);
     let warn = w.warn.map(|a| logical(a, s).max(TEXT_MIN).min(most));
     let msg = (room - warn.unwrap_or(0.0)).max(TEXT_MIN);
@@ -152,13 +156,15 @@ pub fn status_rects(strip: Rect, dpi: u32, maximised: bool, w: StatusWidths) -> 
     let warn = warn.map(&mut next);
     let msg = next(msg);
     let bar = w.bar.then(|| next(LOAD_BAR_W));
+    let pages = pages.map(&mut next);
     let pixel = next(pixel);
     let zoom = next(zoom);
     // By way of logical px a place can come out a pixel or two narrower than
     // its words, which would be cut then: the gap beside it has that room.
     let whole = |r: Rect, words: i32| Rect { w: r.w.max(words), ..r };
     let warn = warn.zip(w.warn).map(|(r, a)| if logical(a, s) <= most { whole(r, a) } else { r });
-    StatusRects { warn, msg, bar, pixel: whole(pixel, w.pixel), zoom: whole(zoom, w.zoom) }
+    let pages = pages.zip(w.pages).map(|(r, a)| whole(r, a));
+    StatusRects { warn, msg, bar, pages, pixel: whole(pixel, w.pixel), zoom: whole(zoom, w.zoom) }
 }
 
 // ------------------------------------------------------------------ the state
@@ -183,6 +189,8 @@ pub struct Texts {
     /// The warning's slot holds the RAW preview's chip (`warn` is its text).
     pub chip: bool,
     pub msg: String,
+    /// "Page 2 of 5"; empty for a file with a single picture.
+    pub pages: String,
     pub pixel: String,
     pub zoom: String,
     pub bar: LoadBar,
@@ -219,7 +227,7 @@ pub struct Chrome {
 }
 
 type ToolbarKey = (Option<usize>, Option<usize>, bool, Vec<Rect>, Rect);
-type StatusKey = (String, String, String, String, LoadBar, StatusRects, Rect);
+type StatusKey = ([String; 5], LoadBar, StatusRects, Rect);
 
 /// Which strips changed when the chrome was brought up to date.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -270,6 +278,7 @@ impl Chrome {
                 font.width(&t.warn) + pad
             }),
             bar: t.bar.visible,
+            pages: (!t.pages.is_empty()).then(|| font.width(&t.pages)),
             pixel: font.width(&t.pixel),
             zoom: font.width(&t.zoom),
         };
@@ -302,7 +311,8 @@ impl Chrome {
         self.lay_out(toolbar, status);
         let t = &self.texts;
         let tb: ToolbarKey = (t.hot, t.down, t.checked, self.buttons.clone(), toolbar);
-        let st: StatusKey = (format!("{}{}", t.chip as u8, t.warn), t.msg.clone(), t.pixel.clone(), t.zoom.clone(), t.bar, self.status, status);
+        let words = [format!("{}{}", t.chip as u8, t.warn), t.msg.clone(), t.pages.clone(), t.pixel.clone(), t.zoom.clone()];
+        let st: StatusKey = (words, t.bar, self.status, status);
         let changed = Changed {
             toolbar: force || self.drawn_toolbar.as_ref() != Some(&tb),
             status: force || self.drawn_status.as_ref() != Some(&st),
@@ -386,6 +396,9 @@ impl Chrome {
             }
         }
         p.text(clip(self.status.msg, strip), &self.msg_shown, TEXT, Align::Left);
+        if let Some(r) = self.status.pages {
+            p.text(clip(r, strip), &t.pages, TEXT, Align::Left);
+        }
         p.text(clip(self.status.pixel, strip), &t.pixel, TEXT, Align::Left);
         p.text(clip(self.status.zoom, strip), &t.zoom, TEXT, Align::Left);
     }
@@ -412,7 +425,7 @@ impl Chrome {
 /// `r` cut to `bound`.
 pub fn clip(r: Rect, bound: Rect) -> Rect {
     let (x0, y0) = (r.x.max(bound.x), r.y.max(bound.y));
-    let (x1, y1) = ((r.x + r.w).min(bound.x + bound.w), (r.y + r.h).min(bound.y + bound.h));
+    let (x1, y1) = (r.x.saturating_add(r.w).min(bound.x + bound.w), r.y.saturating_add(r.h).min(bound.y + bound.h));
     Rect { x: x0, y: y0, w: (x1 - x0).max(0), h: (y1 - y0).max(0) }
 }
 
@@ -666,7 +679,7 @@ mod tests {
     fn status_rectangles_equal_the_probe() {
         let strip = Rect { x: 0, y: 671, w: 900, h: 29 };
         // Warning, message, loading bar, pixel and zoom labels (probe "all").
-        let r = status_rects(strip, 96, false, StatusWidths { warn: Some(172), bar: true, pixel: 109, zoom: 40 });
+        let r = status_rects(strip, 96, false, StatusWidths { warn: Some(172), bar: true, pages: None, pixel: 109, zoom: 40 });
         let at = |r: Rect| (r.x, r.y - 671, r.w, r.h);
         assert_eq!(at(r.warn.unwrap()), (2, 3, 172, 24));
         assert_eq!(at(r.msg), (180, 3, 389, 24));
@@ -674,23 +687,49 @@ mod tests {
         assert_eq!(at(r.pixel), (721, 3, 109, 24));
         assert_eq!(at(r.zoom), (836, 3, 40, 24));
         // A long warning leaves the message 40.
-        let r = status_rects(strip, 96, false, StatusWidths { warn: Some(3000), bar: true, pixel: 109, zoom: 40 });
+        let r = status_rects(strip, 96, false, StatusWidths { warn: Some(3000), bar: true, pages: None, pixel: 109, zoom: 40 });
         assert_eq!((at(r.warn.unwrap()), at(r.msg)), ((2, 3, 521, 24), (529, 3, 40, 24)));
         // A short one is 40 at least.
-        let r = status_rects(strip, 96, false, StatusWidths { warn: Some(9), bar: true, pixel: 0, zoom: 0 });
+        let r = status_rects(strip, 96, false, StatusWidths { warn: Some(9), bar: true, pages: None, pixel: 0, zoom: 0 });
         assert_eq!((at(r.warn.unwrap()), at(r.msg), at(r.bar.unwrap())), ((2, 3, 40, 24), (48, 3, 670, 24), (724, 3, 140, 24)));
         // Nothing but the message: empty labels keep their gaps (probe "both empty").
-        let r = status_rects(strip, 96, false, StatusWidths { warn: None, bar: false, pixel: 0, zoom: 0 });
+        let r = status_rects(strip, 96, false, StatusWidths { warn: None, bar: false, pages: None, pixel: 0, zoom: 0 });
         assert_eq!((at(r.msg), at(r.pixel), at(r.zoom)), ((2, 3, 862, 24), (870, 3, 0, 24), (876, 3, 0, 24)));
         // Maximised: no size grip, the labels end 1 px from the edge.
-        let r = status_rects(strip, 96, true, StatusWidths { warn: None, bar: false, pixel: 0, zoom: 34 });
+        let r = status_rects(strip, 96, true, StatusWidths { warn: None, bar: false, pages: None, pixel: 0, zoom: 34 });
         assert_eq!(at(r.zoom), (865, 3, 34, 24));
         // 144 dpi: everything 1.5 times.
         let strip = Rect { x: 0, y: 1000, w: 1350, h: 44 };
-        let r = status_rects(strip, 144, false, StatusWidths { warn: None, bar: true, pixel: 0, zoom: 60 });
+        let r = status_rects(strip, 144, false, StatusWidths { warn: None, bar: true, pages: None, pixel: 0, zoom: 60 });
         assert_eq!((r.msg.x, r.msg.y - 1000, r.msg.h), (3, 5, 36));
         assert_eq!(r.zoom.x + r.zoom.w, 1314); // (900 - 24) * 1.5
         assert_eq!(r.bar.unwrap().w, 210);
+    }
+
+    /// A file with pages has their count left of the pixel's place, and the
+    /// message gives it the room.
+    #[test]
+    fn the_count_of_pages() {
+        let strip = Rect { x: 0, y: 671, w: 900, h: 29 };
+        let widths = StatusWidths { warn: Some(172), bar: true, pages: None, pixel: 109, zoom: 40 };
+        let without = status_rects(strip, 96, false, widths);
+        let with = status_rects(strip, 96, false, StatusWidths { pages: Some(70), ..widths });
+        assert_eq!((without.pages, with.pages), (None, Some(Rect { x: 645, w: 70, ..without.msg })));
+        assert_eq!(with.msg, Rect { w: without.msg.w - 76, ..without.msg });
+        assert_eq!((with.warn, with.pixel, with.zoom), (without.warn, without.pixel, without.zoom));
+        // Its words are drawn, and drawn again when they change.
+        let mut c = Chrome::new();
+        assert!(c.ensure_font(96));
+        let mut buf = BackBuffer::new(900, 700).unwrap();
+        let mut draw = |pages: &str| {
+            c.texts.pages = pages.into();
+            let changed = c.update(&mut buf, Rect { x: 0, y: 0, w: 900, h: 31 }, strip, false).status;
+            (changed, c.status.pages.map(|r| buf.copy_rect(r)))
+        };
+        let (first, second) = (draw("Page 2 of 5"), draw("Page 3 of 5"));
+        assert!(first.0 && second.0 && first.1.is_some() && first.1 != second.1);
+        assert_eq!(draw("Page 3 of 5"), (false, second.1));
+        assert_eq!(draw(""), (true, None));
     }
 
     /// "100%" was "100..." at 144 dpi: its 65 px gave a place of 64.
@@ -701,7 +740,7 @@ mod tests {
                 let strip = Rect { x: 0, y: 0, w: width * dpi as i32 / 96, h: 99 };
                 for a in 0..250 {
                     let (warn, pixel, zoom) = (100 + 3 * a, a, 250 - a);
-                    let r = status_rects(strip, dpi, maximised, StatusWidths { warn: Some(warn), bar: true, pixel, zoom });
+                    let r = status_rects(strip, dpi, maximised, StatusWidths { warn: Some(warn), bar: true, pages: None, pixel, zoom });
                     let all = [r.warn.unwrap(), r.msg, r.bar.unwrap(), r.pixel, r.zoom];
                     let what = format!("{a} at {dpi} dpi, {width} wide: {all:?}");
                     assert!(all[0].w >= warn && r.pixel.w >= pixel && r.zoom.w >= zoom, "{what}");
@@ -712,7 +751,7 @@ mod tests {
         }
         // A warning there is no room for is still cut to what there is.
         let strip = Rect { x: 0, y: 0, w: 900, h: 44 };
-        let r = status_rects(strip, 144, false, StatusWidths { warn: Some(3000), bar: false, pixel: 65, zoom: 65 });
+        let r = status_rects(strip, 144, false, StatusWidths { warn: Some(3000), bar: false, pages: None, pixel: 65, zoom: 65 });
         assert!(r.warn.unwrap().w < 700 && r.msg.w == 60, "{r:?}");
     }
 

@@ -789,6 +789,52 @@ fn api_png_write_cancel_and_errors() {
     assert!(v.is_empty());
 }
 
+/// Transparency and 16 bits: the arguments are checked in samples, a crop of a
+/// bigger picture is read in place, and stops and failures are as for RGB.
+/// (What is in the files: png/tests.rs.)
+#[test]
+fn api_png_write_rich_checks_stops_and_fails() {
+    let go = AtomicI32::new(0);
+    let (w, h, pitch) = (201u32, 700u32, 270 * 3);
+    let eight = picture(270, h as usize, pitch, 60);
+    let sixteen: Vec<u16> = eight.iter().map(|&v| v as u16 * 251).collect();
+    let write = |sink: &mut dyn Write, src: PngPixels, pitch: usize, w: u32, threads: i32, cancel: &AtomicI32| {
+        png_write_rich(sink, src, pitch, w, h, None, 300.0, 5, 0, 5, 64, threads, cancel)
+    };
+    for (src, channels) in [(PngPixels::Rgba8(&eight), 4), (PngPixels::Rgb16(&sixteen), 3), (PngPixels::Rgba16(&sixteen), 4)] {
+        let mut whole = Vec::new();
+        let done = write(&mut whole, src, pitch, w, 4, &go).unwrap();
+        assert_eq!(done.bytes, whole.len() as u64);
+        // Packed rows give the same file.
+        let tight = |n: usize| -> Vec<usize> { (0..n).flat_map(|y| (0..w as usize * channels).map(move |x| y * pitch + x)).collect() };
+        let at = tight(h as usize);
+        let (e, s): (Vec<u8>, Vec<u16>) = (at.iter().map(|&i| eight[i]).collect(), at.iter().map(|&i| sixteen[i]).collect());
+        let packed = match src {
+            PngPixels::Rgba8(_) => PngPixels::Rgba8(&e),
+            PngPixels::Rgb16(_) => PngPixels::Rgb16(&s),
+            PngPixels::Rgba16(_) => PngPixels::Rgba16(&s),
+        };
+        let mut again = Vec::new();
+        write(&mut again, packed, w as usize * channels, w, 1, &go).unwrap();
+        assert!(again == whole);
+
+        let mut none = Vec::new();
+        assert_eq!(write(&mut none, src, pitch, w, 2, &AtomicI32::new(1)).unwrap_err().code, CANCELLED);
+        assert_eq!(write(&mut none, src, pitch + 1, w, 2, &go).unwrap_err().code, ERR_ARGS); // too few samples
+        assert_eq!(write(&mut none, src, w as usize * channels - 1, w, 2, &go).unwrap_err().code, ERR_ARGS);
+        assert_eq!(write(&mut none, src, usize::MAX / 2 + 1, w, 2, &go).unwrap_err().code, ERR_ARGS);
+        assert_eq!(write(&mut none, src, pitch, 0, 2, &go).unwrap_err().code, ERR_ARGS);
+        assert!(none.is_empty());
+        let flag = AtomicI32::new(0);
+        let mut sink = StopAtFirstWrite { flag: &flag, got: Vec::new() };
+        assert_eq!(write(&mut sink, src, pitch, w, 2, &flag).unwrap_err().code, CANCELLED);
+        assert!(!sink.got.is_empty() && sink.got.len() < whole.len());
+        let e = write(&mut Broken, src, pitch, w, 2, &go).unwrap_err();
+        assert_eq!(e.code, ERR_IO);
+        assert!(e.message.contains("disk on fire"), "{}", e.message);
+    }
+}
+
 #[test]
 fn api_resize_and_affine_match_c_exports() {
     let go = AtomicI32::new(0);

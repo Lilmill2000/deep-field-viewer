@@ -153,28 +153,30 @@ where
     F: Fn(usize) + Sync,
 {
     let next = AtomicUsize::new(0);
-    let work = || loop {
-        let i = next.fetch_add(1, Ordering::Relaxed);
-        if i >= n {
-            break;
+    let one = || Some(next.fetch_add(1, Ordering::Relaxed)).filter(|&i| i < n);
+    let work = || {
+        while let Some(i) = one() {
+            f(i);
         }
-        f(i);
     };
     let workers = workers.clamp(1, n.max(1));
     if workers == 1 {
-        work();
-    } else {
-        let lease = dfv_core::api::pool_for(workers - 1);
-        // Helpers only on pool threads no other call holds (`Lease::free`):
-        // one spawned beyond them waits for that call's tasks to end.
-        let helpers = lease.free();
-        lease.in_place_scope(|s| {
-            for _ in 0..helpers {
+        return work();
+    }
+    let lease = dfv_core::api::pool_for(0);
+    lease.in_place_scope(|s| {
+        let mut helpers = 0;
+        while let Some(i) = one() {
+            // Helpers only on pool threads no other call holds: one spawned
+            // beyond them waits for that call's tasks to end. Threads that are
+            // given back meanwhile join in (many pictures at once: P6-B1).
+            for _ in 0..lease.more((workers - 1 - helpers).min(n - 1 - i)) {
+                helpers += 1;
                 s.spawn(|_| work());
             }
-            work();
-        });
-    }
+            f(i);
+        }
+    });
 }
 
 /// The words of a panic, as an `Internal` error: a hostile file must not

@@ -4,6 +4,9 @@
 //! macOS winit's events do (L1), in the tests the test. The handlers of `App`
 //! run inside `with_app`; whatever makes the system call back at once (a paint
 //! asked for now, the mouse let go, full screen, a dialog) runs here, after them.
+//!
+//! P6-V3: the open tools (`app_tools`) are asked before the viewer acts itself,
+//! but after what lies over the picture: the full-screen bar and the arrows.
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -11,9 +14,10 @@ use std::time::Instant;
 
 use super::folder::READ_EXTS;
 use super::opener::Trigger;
-use super::os::{self, Answer, Ask, Buttons, Cursor, Filter, Key, Mods, Msg, Win};
+use super::os::{self, Answer, Ask, Buttons, Cursor, Filter, Key, Mods, Msg, Pointer, Win};
+use super::tools::slot::News;
 use super::words::{self, APP_NAME};
-use super::{bands, handoff, testctl, with_app};
+use super::{bands, handoff, testctl, with_app, App, TOOL_TIMER};
 
 /// A handler's answer: Some(true), paint what it changed before going on.
 pub(super) fn update(win: Win, now: Option<bool>) {
@@ -30,9 +34,28 @@ pub(super) fn paint() -> bool {
     with_app(|a| a.paint()).is_some()
 }
 
-/// The client area has a new size (not when minimised).
+/// Ask the tools; none is open: false, at once. What they changed is painted
+/// before this returns.
+#[inline(never)]
+fn tools(win: Win, f: &mut dyn FnMut(&mut App) -> bool) -> bool {
+    let asked = with_app(|a| (a.tools.any() || a.tools.holding()).then(|| (f(a), a.tools.any() && !a.tools.stale.borrow().is_empty())));
+    let Some(Some((took, new))) = asked else { return false };
+    update(win, Some(new));
+    took
+}
+
+/// The client area has a new size (not when minimised), or is back from there.
 pub(super) fn sized(win: Win) {
-    update(win, with_app(|a| a.on_size()));
+    update(
+        win,
+        with_app(|a| {
+            let new = a.on_size();
+            if !new {
+                a.tell(News::Layout);
+            }
+            new
+        }),
+    );
 }
 
 /// §10.3: the window's DPI is `dpi` from now on; then `take_place` gives it the
@@ -64,6 +87,7 @@ pub(super) fn dpi_changed(win: Win, dpi: u32, take_place: impl FnOnce()) {
             a.on_size();
             a.fit_bar();
             a.invalidate(None);
+            a.tell(News::Dpi);
             true
         }),
     );
@@ -82,23 +106,35 @@ pub(super) fn screens_changed(win: Win) {
 
 /// The program came to the front, or went from there.
 pub(super) fn front_changed() {
-    with_app(|a| a.check_remote());
+    with_app(|a| {
+        a.check_remote();
+        a.tell(News::Front);
+    });
 }
 
 /// The timer `id` (`Win::timer`).
 pub(super) fn timer(win: Win, id: usize) {
-    update(win, with_app(|a| a.on_timer(id)));
+    if id == TOOL_TIMER {
+        tick(win, true);
+    } else {
+        update(win, with_app(|a| a.on_timer(id)));
+    }
+}
+
+fn tick(win: Win, timed: bool) {
+    tools(win, &mut |a| {
+        a.tools_tick(timed);
+        true
+    });
 }
 
 /// The window is asked to close (its close button, `Win::close`). True: it
-/// goes, by the system's hand, right after this; false: it stays, and nothing
-/// has changed. §10.1: the place is saved (not in full screen, not under
-/// DFV_TEST_SIZE).
-///
-/// (Nothing refuses yet. A save under way will: V3 asks the tools here.)
+/// goes, by the system's hand, right after this; false: it stays, because a
+/// tool is not done yet. What that tool has to ask comes after this (`after`),
+/// and it may close the window then or later. §10.1: the place is saved (not
+/// in full screen, not under DFV_TEST_SIZE).
 pub(super) fn closing() -> bool {
-    with_app(|a| a.save_place());
-    true
+    with_app(|a| a.may_close()) != Some(false)
 }
 
 /// `Win::post`'s messages, and the test pipe's.
@@ -141,8 +177,10 @@ pub(super) fn message(win: Win, msg: Msg) {
             update(win, with_app(|a| a.on_handoff(what, code)));
             after(win);
         }
-        // (The tools' `tick`: V3.)
-        Msg::Tool => {}
+        Msg::Tool => {
+            tick(win, false);
+            after(win);
+        }
         Msg::Test { job } => testctl::answer_job(job, |op| with_app(|a| a.test_op(op))),
         Msg::Sync { n } => testctl::synced(n),
     }
@@ -150,12 +188,13 @@ pub(super) fn message(win: Win, msg: Msg) {
 
 // ------------------------------------------------------------------ the pointer
 
-// `mods` are for the tools (V3): the viewer itself does the same with any of
-// them held.
+// `mods` are for the tools: the viewer itself does the same with any of them held.
 
 /// The pointer moved to client (x, y); `buttons`: one is held.
 pub(super) fn moved(win: Win, x: i32, y: i32, buttons: bool, mods: Mods) {
-    let _ = mods;
+    if tools(win, &mut |a| a.tools_move(x, y, buttons, mods)) {
+        return;
+    }
     let t0 = Instant::now();
     let dragged = with_app(|a| {
         if a.drag.is_some() {
@@ -176,19 +215,27 @@ pub(super) fn moved(win: Win, x: i32, y: i32, buttons: bool, mods: Mods) {
     }
 }
 
-/// A button went down (`left`: the left one; the others only pan).
+/// A button went down (`left`: the left one; the others only pan, and nothing
+/// while a tool has the pointer).
 pub(super) fn pressed(win: Win, x: i32, y: i32, left: bool, mods: Mods) {
-    let _ = mods;
-    if with_app(|a| (left && (a.on_bar_press(x, y) || a.on_button_press(x, y) || a.on_arrow_press(x, y))) || a.on_press(x, y))
-        == Some(true)
+    if with_app(|a| {
+        !a.tools.holding()
+            && (left && (a.on_bar_press(x, y) || a.on_button_press(x, y) || a.on_arrow_press(x, y))
+                || a.tools_press(Pointer::Press, x, y, left, mods)
+                || a.on_press(x, y))
+    }) == Some(true)
     {
         win.capture(true);
     }
+    tools(win, &mut |_| true);
 }
 
 /// A button came up.
 pub(super) fn released(win: Win, x: i32, y: i32, left: bool, mods: Mods) {
-    let _ = mods;
+    if left && tools(win, &mut |a| a.tools_release(x, y, mods)) {
+        win.capture(false);
+        return;
+    }
     if left {
         if let Some(Some(now)) =
             with_app(|a| a.on_bar_release(x, y).or_else(|| a.on_button_release(x, y)).or_else(|| a.on_arrow_release(x, y)))
@@ -206,12 +253,15 @@ pub(super) fn released(win: Win, x: i32, y: i32, left: bool, mods: Mods) {
 
 /// The left button went down a second time.
 pub(super) fn double_clicked(win: Win, x: i32, y: i32, mods: Mods) {
-    let _ = mods;
     // Qt's buttons take a double-click as a second press (QWidget's
     // mouseDoubleClickEvent), and the full-screen bar is not the
     // canvas: only a double-click on the canvas itself zooms.
-    if with_app(|a| a.on_bar_press(x, y) || a.on_button_press(x, y) || a.on_arrow_press(x, y)) == Some(true) {
+    if with_app(|a| {
+        a.on_bar_press(x, y) || a.on_button_press(x, y) || a.on_arrow_press(x, y) || a.tools_press(Pointer::DoubleClick, x, y, true, mods)
+    }) == Some(true)
+    {
         win.capture(true);
+        tools(win, &mut |_| true);
         return;
     }
     update(win, with_app(|a| a.on_double_click(x, y)));
@@ -219,8 +269,9 @@ pub(super) fn double_clicked(win: Win, x: i32, y: i32, mods: Mods) {
 
 /// The wheel turned by `delta` (120 a notch, away from the user) over client (x, y).
 pub(super) fn wheel(win: Win, x: i32, y: i32, delta: i32, mods: Mods) {
-    let _ = mods;
-    update(win, with_app(|a| a.on_wheel(x, y, delta)));
+    if !tools(win, &mut |a| a.tools_wheel(x, y, delta, mods)) {
+        update(win, with_app(|a| a.on_wheel(x, y, delta)));
+    }
 }
 
 /// Another window took the mouse: the drag ends there.
@@ -236,26 +287,28 @@ pub(super) fn capture_lost() {
         if a.bar.down.take().is_some() {
             a.redraw_bar();
         }
+        a.tools_lost();
     });
 }
 
 /// The pointer left the window (`Win::hear_leave`).
 pub(super) fn left() {
-    with_app(|a| a.on_leave());
+    with_app(|a| {
+        a.on_leave();
+        a.tools_under(None);
+    });
 }
 
 /// The pointer's shape over the client area; None: the usual arrow.
 pub(super) fn cursor() -> Option<Cursor> {
-    with_app(|a| match a.drag {
-        Some(_) => Some(Cursor::Grab),
-        // The arrows' pointing hand (`PointingHandCursor`).
-        None => a.last_pointer.and_then(|(x, y)| a.arrow_at(x, y)).map(|_| Cursor::Hand),
-    })
-    .flatten()
+    with_app(|a| a.cursor()).flatten()
 }
 
 /// Files were dropped on the window: the first is opened.
 pub(super) fn dropped(files: Vec<PathBuf>) {
+    if with_app(|a| a.win).is_some_and(|win| tools(win, &mut |a| a.tools_drop(&files))) {
+        return;
+    }
     if let Some(first) = files.into_iter().next() {
         with_app(|a| a.open_path(first, Trigger::Drop));
     }
@@ -263,11 +316,16 @@ pub(super) fn dropped(files: Vec<PathBuf>) {
 
 // ------------------------------------------------------------------ the keys
 
-/// A key went down, or is repeating. False when it does nothing here.
+/// A key went down, or with `repeat` it is still held and the system sends it
+/// again. False when it does nothing here.
 ///
 /// With Ctrl held a letter or a digit is `Char` of the key (lower case);
 /// without it, `Char` is what was typed.
-pub(super) fn key(win: Win, key: Key, mods: Mods) -> bool {
+#[inline(never)] // (one copy, not one for each message)
+pub(super) fn key(win: Win, key: Key, mods: Mods, repeat: bool) -> bool {
+    if tools(win, &mut |a| a.tools_key(key, mods, repeat)) {
+        return true;
+    }
     let ctrl = mods.ctrl;
     match key {
         // PgDn / PgUp, held too: each press asks; only the newest is opened.
@@ -290,6 +348,10 @@ pub(super) fn key(win: Win, key: Key, mods: Mods) -> bool {
         // F11 toggles full screen; Esc leaves it (`keyPressEvent`, 2186-2195).
         Key::F11 => full_screen_key(win),
         Key::Escape if with_app(|a| a.full) == Some(true) => full_screen_key(win),
+        // Then a save that runs, then the crop tool (2186-2195): one for each
+        // press, however long it is held.
+        Key::Escape => tools(win, &mut |a| repeat || a.tools_escape()),
+        Key::Tab => tools(win, &mut |a| a.tools_tab(mods.shift)),
         Key::Left | Key::Right | Key::Up | Key::Down => handled(win, with_app(|a| a.on_arrow(key, mods.shift))),
         Key::Char(ch) if !ctrl => handled(win, with_app(|a| a.on_char(ch))),
         _ => false,
@@ -313,8 +375,9 @@ fn handled(win: Win, got: Option<Option<bool>>) -> bool {
 // ------------------------------------------------------------------ afterwards
 
 /// After a handler, with no borrow of the window's state: the message boxes
-/// it asked for, and the open dialog (both run modal loops that paint this
-/// window); the dialog's choice is opened.
+/// it asked for, the tools' questions and second windows (`Desk::outside`), and
+/// the open dialog (all but the windows run modal loops that paint this one);
+/// the dialog's choice is opened.
 pub(super) fn after(win: Win) {
     if with_app(|a| std::mem::take(&mut a.want_full)) == Some(true) {
         toggle_full_screen(win);
@@ -327,7 +390,11 @@ pub(super) fn after(win: Win) {
         // `QMessageBox.critical`: the app's name as title, the error icon, OK.
         ask(win, &Ask::Message { title: APP_NAME.into(), text, buttons: Buttons::Ok, error: true });
     }
-    if with_app(|a| std::mem::take(&mut a.want_dialog)) == Some(true) {
+    while let Some(Some((id, job))) = with_app(|a| a.next_job()) {
+        let told = job(win);
+        with_app(|a| a.job_done(id, told));
+    }
+    if with_app(|a| std::mem::take(&mut a.want_dialog) && !a.tools.busy()) == Some(true) {
         if let Some(folder) = with_app(|a| a.dialog_folder()) {
             if let Answer::File { path, .. } = ask(win, &which_image(folder)) {
                 with_app(|a| a.open_path(path, Trigger::Open));
@@ -338,9 +405,16 @@ pub(super) fn after(win: Win) {
 
 /// `os::ask`, the viewer knowing meanwhile that a box or a dialog is up.
 fn ask(win: Win, question: &Ask) -> Answer {
-    with_app(|a| a.modal = true);
+    // (A box of the viewer's may come while a tool's question is up.)
+    let before = with_app(|a| std::mem::replace(&mut a.modal, true));
     let answer = os::ask(win, question);
-    with_app(|a| a.modal = false);
+    with_app(|a| {
+        a.modal = before == Some(true);
+        if !a.tools.jobs.is_empty() {
+            // (Those of the tools waited meanwhile.)
+            win.post(Msg::Tool);
+        }
+    });
     answer
 }
 
@@ -384,7 +458,7 @@ mod tests {
     use super::super::render::{CANVAS, WINDOW};
     use super::super::view::View;
     use super::super::{
-        cache, fullscreen, previews, region, ACTIVATE_TIMER, FIRST_TIMER, REST_TIMER, SLIDE_TIMER, WATCH_TIMER,
+        cache, fullscreen, previews, region, ACTIVATE_TIMER, BANDS_TIMER, FIRST_TIMER, REST_TIMER, SLIDE_TIMER, WATCH_TIMER,
     };
     use super::*;
 
@@ -432,7 +506,7 @@ mod tests {
         assert!(v.app(|a| a.text_ready && a.repaint_asked) && v.win.seen(|s| s.paints) >= 2);
         let pages = [(Key::PageDown, "2.tif", GREEN), (Key::PageDown, "3.tif", BLUE), (Key::PageDown, "1.tif", RED), (Key::PageUp, "3.tif", BLUE), (Key::PageUp, "2.tif", GREEN)];
         for (k, name, colour) in pages {
-            assert!(key(v.win, k, NONE));
+            assert!(key(v.win, k, NONE, false));
             v.until_shown(name);
             assert_eq!(v.colour_at(MIDDLE.0, MIDDLE.1), colour, "{name}");
             assert_eq!(v.win.seen(|s| s.title.clone()), format!("{name} \u{2013} Deep Field Viewer"));
@@ -498,15 +572,26 @@ mod tests {
         v.end(dir);
     }
 
+    /// Its thread is later than the load and the 30 ms (a busy PC): the load is
+    /// over, so nobody would stop the timer that waits for more rows.
+    #[test]
+    fn no_timer_waits_for_rows_after_the_load() {
+        let (v, dir) = viewer("first_later");
+        v.app(|a| a.frame_made = false);
+        timer(v.win, FIRST_TIMER);
+        assert!(v.app(|a| a.frame_made && a.complete) && !timer_runs(v.win, BANDS_TIMER));
+        v.end(dir);
+    }
+
     #[test]
     fn without_a_picture_the_canvas_says_so() {
         let v = Viewer::open(None, (900, 641));
         assert_eq!(v.win.seen(|s| s.title.clone()), APP_NAME);
         v.until("the words on the canvas", |a| a.empty_text.is_some());
         for k in [Key::PageDown, Key::PageUp] {
-            assert!(key(v.win, k, NONE), "paging is this window's also when there is nothing to page to");
+            assert!(key(v.win, k, NONE, false), "paging is this window's also when there is nothing to page to");
         }
-        assert!(key(v.win, Key::Left, NONE) && !key(v.win, Key::Escape, NONE));
+        assert!(key(v.win, Key::Left, NONE, false) && !key(v.win, Key::Escape, NONE, false));
     }
 
     /// What each key did in the window procedure before the seam (WM_KEYDOWN
@@ -518,7 +603,7 @@ mod tests {
         let zoom = || v.app(|a| a.view.zoom);
         let fit = zoom();
         for (ch, want) in [('1', 1.0), ('+', 1.5), ('=', 2.25), ('-', 1.5), ('f', fit), ('1', 1.0), ('0', fit), ('1', 1.0), ('F', fit)] {
-            assert!(key(win, Key::Char(ch), NONE), "{ch}");
+            assert!(key(win, Key::Char(ch), NONE, false), "{ch}");
             assert!((zoom() - want).abs() < 1e-9, "{ch}: {}", zoom());
         }
         // The arrows: a tenth of the canvas, half with Shift; with Ctrl as without.
@@ -530,7 +615,7 @@ mod tests {
             (Key::Down, CTRL, 0.0, 90.0),
         ] {
             at(1.0);
-            assert!(key(win, k, mods), "{k:?}");
+            assert!(key(win, k, mods, false), "{k:?}");
             let (cx, cy) = v.app(|a| (a.view.cx, a.view.cy));
             assert!((cx - 1000.0 - dx).abs() < 1e-9 && (cy - 500.0 - dy).abs() < 1e-9, "{k:?}: {cx} {cy}");
         }
@@ -538,22 +623,22 @@ mod tests {
         // WM_CHAR is a control character), Esc outside full screen.
         let others = [Key::Enter, Key::Tab, Key::Backspace, Key::Delete, Key::Home, Key::End, Key::Escape];
         for k in others.into_iter().chain(['s', 'o', 'x', ' '].map(Key::Char)) {
-            assert!(!key(win, k, NONE), "{k:?}");
+            assert!(!key(win, k, NONE, false), "{k:?}");
         }
         for ch in ['f', '1', '0', 'c', 'x'] {
-            assert!(!key(win, Key::Char(ch), CTRL), "Ctrl+{ch}");
+            assert!(!key(win, Key::Char(ch), CTRL, false), "Ctrl+{ch}");
         }
         // F11 into full screen and out, Esc only out.
         for (k, full) in [(Key::F11, true), (Key::Escape, false), (Key::F11, true), (Key::F11, false)] {
-            assert!(key(win, k, NONE), "{k:?}");
+            assert!(key(win, k, NONE, false), "{k:?}");
             assert_eq!(v.app(|a| (a.full, a.layout.toolbar.h > 0)), (full, !full), "{k:?}");
             assert_eq!(v.app(|a| a.buf.as_ref().map(|b| (b.w, b.h))), Some(if full { (1920, 1080) } else { (900, 641) }));
         }
-        assert!(!key(win, Key::Escape, NONE));
+        assert!(!key(win, Key::Escape, NONE, false));
         // Ctrl+S and C want Python's tools, which no test has.
         for (k, mods) in [(Key::Char('s'), CTRL), (Key::Char('c'), NONE)] {
             v.app(|a| a.say(String::new()));
-            assert!(key(win, k, mods));
+            assert!(key(win, k, mods, false));
             v.until("the tools asked for", |a| a.chrome.texts.msg == words::TOOLS_MISSING);
         }
         v.end(dir);
@@ -564,7 +649,7 @@ mod tests {
     #[test]
     fn the_open_dialog() {
         let (v, dir) = viewer("dialog");
-        assert!(key(v.win, Key::Char('o'), CTRL));
+        assert!(key(v.win, Key::Char('o'), CTRL, false));
         let asked = v.win.seen(|s| std::mem::take(&mut s.asked));
         let [Ask::Open { title, folder, filters }] = &asked[..] else { panic!("{asked:?}") };
         assert_eq!(v.win.seen(|s| s.modal), Some(true), "known to the viewer meanwhile");
@@ -581,7 +666,7 @@ mod tests {
         // Cancelled: nothing changed. Answered: opened.
         assert!(v.app(|a| a.pending_path.is_none() && !a.modal));
         v.win.seen(|s| s.answers.push_back(Answer::File { path: dir.join("2.tif"), filter: 0 }));
-        assert!(key(v.win, Key::Char('o'), CTRL));
+        assert!(key(v.win, Key::Char('o'), CTRL, false));
         v.until_shown("2.tif");
         v.end(dir);
     }
@@ -691,10 +776,10 @@ mod tests {
     fn the_next_picture_from_the_cache() {
         let (v, dir) = viewer("hit");
         v.app(|a| a.cache = Box::leak(Box::new(cache::Cache::new(a.opener, true))));
-        assert!(key(v.win, Key::PageDown, NONE));
+        assert!(key(v.win, Key::PageDown, NONE, false));
         v.until_shown("2.tif");
         v.until("3.tif read ahead", |a| a.cache.report().entries.iter().any(|e| e.0.ends_with("3.tif") && e.2.is_some()));
-        assert!(key(v.win, Key::PageDown, NONE));
+        assert!(key(v.win, Key::PageDown, NONE, false));
         assert_eq!(v.colour_at(MIDDLE.0, MIDDLE.1), BLUE);
         assert!(v.win.seen(|s| s.title.starts_with("2.tif")));
         v.until_shown("3.tif");
@@ -710,7 +795,7 @@ mod tests {
         let win = v.win;
         let size = || v.app(|a| a.buf.as_ref().map(|b| (b.w, b.h)));
         let bar = || v.app(|a| (a.bar.visible, a.bar.h, a.bar.down));
-        assert!(key(win, Key::F11, NONE));
+        assert!(key(win, Key::F11, NONE, false));
         assert!(timer_runs(win, WATCH_TIMER));
         win.seen(|s| (s.in_front, s.pointer) = (true, Some((400, 0))));
         v.until("the bar down", |a| a.bar.down() && !a.bar.sliding());
@@ -841,7 +926,7 @@ mod tests {
         // The size stays: the strips are laid out again all the same.
         v.win.say_dpi(96, None);
         assert_eq!(v.app(|a| (a.layout.toolbar.h, a.buf.as_ref().map(|b| (b.w, b.h)))), (strip, Some((1000, 800))));
-        assert!(key(v.win, Key::F11, NONE));
+        assert!(key(v.win, Key::F11, NONE, false));
         let mut taken = false;
         dpi_changed(v.win, 96, || taken = true);
         assert!(!taken, "in full screen it covers its screen instead");

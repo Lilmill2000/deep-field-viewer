@@ -371,6 +371,8 @@ mod tests {
             bigtiff_from: formats::TIFF_CLASSIC_MAX,
             overlap,
             dump_pixels: None,
+            part: None,
+            folder_tried: false,
         }
     }
 
@@ -456,7 +458,8 @@ mod tests {
             assert!(saved.phases.redone && !saved.phases.followed, "{key}");
             save(&request(key, false, None), &b, &never, slow(0)).unwrap();
             assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap(), "{key}");
-            assert!(!d.join(format!("{key}-a.part")).exists());
+            let left = std::fs::read_dir(&d).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "part"));
+            assert_eq!(left.count(), 0, "{key}");
         }
         let _ = std::fs::remove_dir_all(&d);
     }

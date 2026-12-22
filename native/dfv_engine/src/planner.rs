@@ -9,7 +9,7 @@
 //! 5. `plan_any_png`: `png::plan_any_png`
 //! 6. `plan_jpeg_whole`, in the slot of `_plan_vips` (the reader of JPEGs
 //!    without restart markers): `jpeg::whole::plan_whole`
-//! 7. GIF and WebP as libvips reads them: `small::vips::plan_vips`
+//! 7. GIF and WebP as libvips reads them: `small::vips::plan_vips`; SVG: `svg::plan`
 //! 8. the array readers: `small::plan_array`, `avif::plan`, the PNG module for APNG and
 //!    `rare::plan` (run first for their kinds, as in Python; the kinds not
 //!    ported yet give needs_fallback). The kinds this version drops
@@ -28,6 +28,7 @@ use crate::rare;
 use crate::small;
 use crate::sniff::Kind;
 use crate::store::{Header, Plan};
+use crate::svg;
 use crate::tiff;
 
 /// What a planner gives: the header it read and how the rows are read.
@@ -95,6 +96,7 @@ pub(crate) fn plan(path: &Path, kind: Option<Kind>, budget: Budget) -> Result<Pl
         Box::new(move || png::plan_any_png(path, kind, budget)),
         Box::new(move || jpeg::whole::plan_whole(path, kind, budget)),
         Box::new(move || small::vips::plan_vips(path, kind, budget)),
+        Box::new(move || svg::plan(path, kind, budget)),
     ];
     run(kind, planners)
 }
@@ -263,7 +265,12 @@ mod tests {
             if k.dropped() {
                 // PHASE5_DESIGN 4.10 (P5-8): said before any reader is tried
                 let name = k.display_name().unwrap();
-                assert_eq!(e.reason, messages::dropped_kind(name, name), "{k:?}");
+                if k == Kind::JpegXr {
+                    // (Windows reads it: the words name the system that doesn't.)
+                    assert!(e.reason.contains(messages::DROPPED_WORDS) && e.reason.contains("JPEG XR pictures on "), "{e:?}");
+                } else {
+                    assert_eq!(e.reason, messages::dropped_kind(name, name), "{k:?}");
+                }
                 assert!(!e.needs_fallback && e.final_, "{k:?}: {e:?}");
                 continue;
             }

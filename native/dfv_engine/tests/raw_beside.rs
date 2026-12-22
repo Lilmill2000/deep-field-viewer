@@ -7,20 +7,20 @@
 //!
 //! What may end the program runs in children: this test's own program, held
 //! to so much memory by a job, on a pool of 32 threads, as each of them
-//! wants some.
-#![cfg(windows)] // (`raw::READY`)
+//! wants some. On Windows only: a limit on addresses, which Linux has, refuses
+//! small blocks too, and no real Linux does. In control groups of 100 to 800 MB
+//! a CR2 and a RAF were refused in words or came (WSL, 2026-12-22, by hand).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use dfv_engine::{raw, work, Budget, Error, ErrorKind, Store};
 
-#[path = "common/job.rs"]
-#[allow(dead_code)]
+#[cfg_attr(windows, path = "common/job.rs")]
+#[cfg_attr(not(windows), path = "common/job_linux.rs")]
 mod job;
 #[path = "common/raws.rs"]
 mod raws;
@@ -64,7 +64,7 @@ fn child() {
 /// words kept one from it.
 fn comes_in(files: &[&Path], mb: u64) -> bool {
     let told = files.iter().fold(mb.to_string(), |t, f| t + "\n" + f.to_str().unwrap());
-    let out = Command::new(std::env::current_exe().unwrap())
+    let out = job::felt(&mut Command::new(std::env::current_exe().unwrap()))
         .args(["child", "--exact", "--nocapture"])
         .env(CHILD, told)
         .env("DFV_POOL_THREADS", "32")
@@ -112,6 +112,7 @@ fn files(names: &[&str]) -> (Vec<PathBuf>, PathBuf) {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "no limit there is like a full PC")]
 fn too_little_memory_never_ends_the_program() {
     let _alone = ALONE.lock().unwrap_or_else(|p| p.into_inner());
     let (files, dir) = files(&["photo.CR2", "google_pixel_7_pro.dng", "fujifilm_x_t4.raf", "canon_eos_5d_mark_iii_sraw.cr2"]);
@@ -122,6 +123,7 @@ fn too_little_memory_never_ends_the_program() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "no limit there is like a full PC")]
 fn two_at_once_that_do_not_fit_come_one_after_the_other() {
     let _alone = ALONE.lock().unwrap_or_else(|p| p.into_inner());
     let (files, dir) = files(&["photo.CR2", "canon_eos_2000d.cr2"]);
@@ -158,16 +160,15 @@ fn a_drawing_meanwhile_waits_for_nobody() {
         // (Two workers: more of the pool is free by their count than is.)
         let store = Store::open(f, Budget { workers: 2, ..PLENTY }).unwrap();
         let frame = store.frame().unwrap();
-        let ended = AtomicBool::new(false);
         let start = Instant::now();
         let (drawings, whole) = std::thread::scope(|s| {
             let load = s.spawn(|| {
                 store.load(&frame).unwrap();
-                ended.store(true, Ordering::Release);
                 start.elapsed()
             });
             let mut drawings = Vec::new();
-            while !ended.load(Ordering::Acquire) {
+            // (Also when it fails: a PC with little free memory refuses it.)
+            while !load.is_finished() {
                 drawings.push((start.elapsed(), a_drawing()));
             }
             (drawings, load.join().unwrap())

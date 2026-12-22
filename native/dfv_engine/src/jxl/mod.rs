@@ -29,7 +29,7 @@ use crate::error::Error;
 use crate::mapped::Mapped;
 use crate::messages;
 use crate::rare::tone::{self, Array, Tone, Values};
-use crate::small::{check_room, slurp, Refused};
+use crate::small::{fits_room, slurp, Refused};
 use crate::store::{Header, Plan, RowsDone, Whole};
 use crate::{BAND, PAGE};
 
@@ -47,7 +47,7 @@ pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan),
     let head = with_memory(budget.ram as usize, |memory| Head::read(&data, memory))?;
     // The frame is all that this reader holds itself: libjxl's own memory is
     // counted while it works (`Memory`).
-    check_room(head.width as usize, head.height as usize, 3, budget, NAME).map_err(refused)?;
+    fits_room(head.width as usize, head.height as usize, 3, budget, NAME).map_err(refused)?;
     header.width = head.width;
     header.height = head.height;
     header.bits = head.shown_bits();

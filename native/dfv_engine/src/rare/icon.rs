@@ -1,7 +1,7 @@
 //! ICO and CUR: `formats._read_icon` (formats.py:1068-1095) with its checks
 //! (`_check_icon`, `_icon_pictures`, `_stream_size`), then Pillow's readers
-//! as `_read_pillow` uses them, then Windows' codec (`_read_wic`), as
-//! `formats.decode` tries them. Pillow's `IcoFile` is ported here: its list
+//! as `_read_pillow` uses them, then, on Windows, its codec (`_read_wic`),
+//! as `formats.decode` tries them. Pillow's `IcoFile` is ported here: its list
 //! of pictures sorted as it sorts them, and `frame`: a PNG picture (decoded
 //! by dfv_core, on the page as Python's RGBA is shown), or a bitmap
 //! (`small::pil`'s BMP port) with its AND mask or, at 32 bits, its own
@@ -283,7 +283,8 @@ pub fn read_pillow(file: &Path, data: &[u8], budget: Budget) -> Read {
     Ok(got)
 }
 
-/// `_read_wic`: Windows' ICO codec.
+/// `_read_wic`: Windows' ICO codec, the last road where there is one.
+#[cfg(windows)]
 pub fn read_wic(data: &[u8], budget: Budget) -> Read {
     let (d, label) = crate::small::wic::read_wic_words(data, ".ico", budget)?;
     let values = match d.samples {

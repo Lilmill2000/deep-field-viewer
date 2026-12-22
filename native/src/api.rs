@@ -15,6 +15,7 @@ use crate::png::read::{dfv_png_decode_mem, dfv_png_probe_mem};
 use crate::affine::dfv_affine_rgb8;
 use crate::jpeg::{dfv_jpeg_count, dfv_jpeg_optimal_table, dfv_jpeg_strip};
 use crate::png::dfv_png_read_slab;
+use crate::png::filter::Pixels;
 use crate::png::{encode, zl};
 use crate::pool::Hooks;
 use crate::resize::dfv_resize_rgb8;
@@ -590,14 +591,77 @@ pub fn png_write(
     threads: i32,
     cancel: &AtomicI32,
 ) -> Result<PngWritten, CoreError> {
+    write_png(sink, Pixels::Rgb8, src, pitch, width, height, icc, ppi, filter, codec, level, rows_per, threads, cancel)
+}
+
+/// The pixels `png_write_rich` takes: rows of samples, a pixel's opacity last
+/// and not multiplied into its colours.
+#[derive(Clone, Copy, Debug)]
+pub enum PngPixels<'a> {
+    Rgba8(&'a [u8]),
+    Rgb16(&'a [u16]),
+    Rgba16(&'a [u16]),
+}
+
+/// As `png_write`, for transparency and 16 bits: the same slabs, filters and
+/// compressor. `pitch` counts samples, not bytes. The slab chunk is written
+/// too, though `png_scan` leaves files of these kinds to the ordinary reader.
+/// Rust only, not a DLL export.
+#[allow(clippy::too_many_arguments)]
+pub fn png_write_rich(
+    sink: &mut dyn Write,
+    src: PngPixels,
+    pitch: usize,
+    width: u32,
+    height: u32,
+    icc: Option<&[u8]>,
+    ppi: f64,
+    filter: i32,
+    codec: i32,
+    level: i32,
+    rows_per: u32,
+    threads: i32,
+    cancel: &AtomicI32,
+) -> Result<PngWritten, CoreError> {
+    let (px, bytes, sample) = match src {
+        PngPixels::Rgba8(s) => (Pixels::Rgba8, s, 1),
+        PngPixels::Rgb16(s) => (Pixels::Rgb16, bytes_of(s), 2),
+        PngPixels::Rgba16(s) => (Pixels::Rgba16, bytes_of(s), 2),
+    };
+    let pitch = pitch.checked_mul(sample).ok_or_else(|| CoreError::args(format!("PNG: rows {pitch} samples apart")))?;
+    write_png(sink, px, bytes, pitch, width, height, icc, ppi, filter, codec, level, rows_per, threads, cancel)
+}
+
+fn bytes_of(samples: &[u16]) -> &[u8] {
+    // SAFETY: any two bytes of a u16 are bytes, and a u8 may lie anywhere.
+    unsafe { std::slice::from_raw_parts(samples.as_ptr().cast(), std::mem::size_of_val(samples)) }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_png(
+    sink: &mut dyn Write,
+    px: Pixels,
+    src: &[u8],
+    pitch: usize,
+    width: u32,
+    height: u32,
+    icc: Option<&[u8]>,
+    ppi: f64,
+    filter: i32,
+    codec: i32,
+    level: i32,
+    rows_per: u32,
+    threads: i32,
+    cancel: &AtomicI32,
+) -> Result<PngWritten, CoreError> {
     let w = to_i32("PNG", width)?;
     let h = to_i32("PNG", height)?;
-    fits("PNG", src.len(), pitch, width as usize * 3, height as usize)?;
+    fits("PNG", src.len(), pitch, width as usize * px.size(), height as usize)?;
     let rows_per = to_i32("PNG", rows_per)?;
     let icc = icc.filter(|p| !p.is_empty());
     run(|| {
         // From here on, dfv_png_write's own checks and options (png/mod.rs).
-        let (w, h) = crate::check_image("PNG", src.as_ptr(), pitch as isize, w as i64, h as i64)?;
+        let (w, h) = crate::check_pixels("PNG", src.as_ptr(), pitch as isize, w as i64, h as i64, px.size() as i64)?;
         if !(0..=6).contains(&filter) {
             return Err(Fail::args(format!("PNG: there is no filter {filter}")));
         }
@@ -626,7 +690,7 @@ pub fn png_write(
         } else {
             encode::Options { level: -level, strategy: zl::Z_DEFAULT_STRATEGY, tune: [0; 4], ..opts }
         };
-        let source = encode::Source { ptr: src.as_ptr(), pitch: pitch as isize, w, h };
+        let source = encode::Source { px, ptr: src.as_ptr(), pitch: pitch as isize, w, h };
         let hooks = Hooks { cancel: cancel as *const AtomicI32, progress: None, user: std::ptr::null_mut() };
         if !hooks.poll(0.0) {
             return Err(Fail::new(CANCELLED, "cancelled"));

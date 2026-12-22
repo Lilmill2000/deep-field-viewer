@@ -46,11 +46,11 @@ pub mod work;
 
 pub use budget::{available_ram, worker_count, Budget};
 pub use error::{plain_words, Doing, Error, ErrorKind};
-pub use how::How;
+pub use how::{Decodes, How};
 pub use sink::{Frame, RowSink, RowsMut};
 pub use sniff::{identify, sniff, Kind};
 pub use reduced::RegionReader;
-pub use store::{Coarse, Header, Outcome, Status, Store};
+pub use store::{Coarse, Header, Look, Outcome, Status, Store};
 
 /// Rows per band; also 2**MAX_LEVELS (imaging.py:159).
 pub const BAND: u32 = 128;

@@ -239,6 +239,14 @@ pub fn dropped_kind(name: &str, variety: &str) -> String {
     )
 }
 
+/// A kind that other systems' versions read and this one doesn't yet, as `why`
+/// (P6-S4). It has `DROPPED_WORDS`. Unreadable, final.
+pub fn not_here_yet(name: &str, system: &str, why: &str) -> String {
+    format!(
+        "This {name} file can't be opened: this version of Deep Field Viewer doesn't read {name} pictures on {system} yet, as {why}. Convert it to JPEG on the phone or computer it came from."
+    )
+}
+
 /// The words every dropped-kind message has (`dropped_kind`), by which the
 /// sweep (bench/format_check.py) knows a refusal is on the drop list.
 pub const DROPPED_WORDS: &str = "this version of Deep Field Viewer doesn't read";

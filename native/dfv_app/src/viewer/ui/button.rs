@@ -19,7 +19,7 @@ pub fn pointer(tree: &mut Tree, id: Id, what: Pointer, x: i32, y: i32) -> Option
         }
         // It counts when the button comes up where it went down.
         Pointer::Release if tree.active == Some(id) => {
-            tree.active = None;
+            tree.let_go();
             if focus::at(tree, x, y) == Some(id) { act(tree, id) } else { Some(Change::Look) }
         }
         _ => None,

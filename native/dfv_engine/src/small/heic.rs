@@ -1,12 +1,13 @@
-//! HEIC decoded by this engine with Windows' HEVC decoder (PHASE5_DESIGN
-//! 4.2, P5-2b): the coded pictures of the file (the tiles of a `grid`, or
-//! one `hvc1`) go to a few decoders at once (`mf.rs`), and what comes back
-//! is turned into RGB (`nv12.rs`) straight into the picture's own rows.
+//! HEIC decoded by this engine with an HEVC decoder (PHASE5_DESIGN 4.2,
+//! P5-2b): the coded pictures of the file (the tiles of a `grid`, or one
+//! `hvc1`) go to a few decoders at once (`hevc_decoder`: Windows' own,
+//! `mf.rs`; elsewhere `soft_hevc.rs`), and what comes back is turned into RGB
+//! (`nv12.rs`) straight into the picture's own rows.
 //!
 //! [`plan`] says from the file's boxes whether a picture can be read so; it
-//! is asked only for a file whose picture `wic::heic_facts` foresees. What
-//! it does not take, and any failure of [`Picture::decode`], is Windows'
-//! HEIF codec's to read, whole (`wic::HeicWhole`).
+//! is asked only for a file whose picture `heif::heic_facts` foresees. What
+//! it does not take, and any failure of [`Picture::decode`], is the system's
+//! HEIF codec's to read, whole (`heif::HeicWhole`).
 //!
 //! **No seams.** A pixel at a tile's edge is made from chroma samples of the
 //! tile beside it, so a tile is turned into RGB when it and every tile
@@ -24,10 +25,10 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use super::hevc::{self, Sps};
-use super::mf::{Decoder, Nv12, Session};
+use super::heif::{Failed, Nv12};
+use super::hevc_decoder::{with_session, Decoder, Session};
 use super::nv12::{blend, Look, Matrix, Rounding, Siting};
 use super::place::{crop_start, Canvas, Place};
-use super::wic::{in_apartment, Failed};
 use crate::isobmff::{Heif, Nclx, Property};
 use crate::store::RowsDone;
 use crate::work::spread;
@@ -55,7 +56,7 @@ const START: [u8; 4] = [0, 0, 0, 1];
 /// The picture of `file`'s primary item, when this engine can decode it:
 /// 8-bit 4:2:0 throughout, one set of parameters for all tiles, a matrix
 /// and chroma placement `nv12.rs` knows, and colours that need no more than
-/// the matrix ([`look`]). (`wic::heic_facts` has said yes to the file: one
+/// the matrix ([`look`]). (`heif::heic_facts` has said yes to the file: one
 /// `hvc1` or a `grid` of equal ones, no alpha, at most one crop, before the
 /// turns.) Three things are left to Windows' codec (all 2026-12-21, on copies
 /// of photo.heic): a crop that starts at an odd column or row, whose chroma it
@@ -202,7 +203,7 @@ fn look(nclx: Option<Nclx>, sps: &Sps, profile: bool, grid: bool) -> Option<Look
 #[derive(Debug)]
 pub(crate) enum Stopped {
     Cancelled,
-    /// Windows' HEIF codec is to read the file instead.
+    /// The system's HEIF codec is to read the file instead.
     Failed(Failed),
 }
 
@@ -235,13 +236,7 @@ impl Picture {
         }
         let job = Job::new(self, data, out, cancel, rows);
         let (n, threads) = decoders(workers, self.data.len());
-        let ran = in_apartment(|_| {
-            // SAFETY: this thread is in the multithreaded apartment, and so,
-            // while it is, is every pool thread (none enters another).
-            let session = unsafe { Session::start() }?;
-            spread(n, n, |_| job.work(&session, threads, workers));
-            Ok(())
-        });
+        let ran = with_session(|session| spread(n, n, |_| job.work(session, threads, workers)));
         if job.cancelled() {
             return Err(Stopped::Cancelled);
         }
@@ -403,7 +398,7 @@ impl<'a> Job<'a> {
             let Some(&i) = self.order.get(self.next.fetch_add(1, Ordering::Relaxed)) else { break };
             let d = match &mut decoder {
                 Some(d) => d,
-                // SAFETY: a thread of the apartment (`Picture::decode`).
+                // SAFETY: a thread of the session (`with_session`).
                 none => none.insert(unsafe { session.decoder(self.p.tile.0 as u32, self.p.tile.1 as u32, threads) }?),
             };
             mine.push(i);

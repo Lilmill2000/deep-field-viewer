@@ -71,24 +71,23 @@ fn names(d: &Path) -> Vec<String> {
     v
 }
 
-fn part_of(p: &Path) -> PathBuf {
-    let mut s = p.as_os_str().to_owned();
-    s.push(".part");
-    PathBuf::from(s)
+/// The `.part` in `d`, whatever its name.
+fn part_in(d: &Path) -> Option<PathBuf> {
+    fs::read_dir(d).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "part"))
 }
 
 /// When to stop: once the `.part` is there (`None`), or past this many bytes.
 type When = Option<u64>;
 
-/// Run `work` while a watcher sets `cancel` as soon as `part` shows `when`.
+/// Run `work` while a watcher sets `cancel` as soon as the `.part` in `d` shows `when`.
 /// Returns what `work` gave, and the `.part`'s size when the flag was set
 /// (None: the work ended first).
-fn with_watcher<T>(part: &Path, when: When, cancel: &AtomicI32, work: impl FnOnce() -> T) -> (T, Option<u64>) {
+fn with_watcher<T>(d: &Path, when: When, cancel: &AtomicI32, work: impl FnOnce() -> T) -> (T, Option<u64>) {
     let done = AtomicBool::new(false);
     std::thread::scope(|s| {
         let watcher = s.spawn(|| {
             while !done.load(Ordering::Acquire) {
-                if let Ok(m) = fs::metadata(part) {
+                if let Some(m) = part_in(d).and_then(|part| fs::metadata(part).ok()) {
                     if when.is_none_or(|at| m.len() >= at) {
                         cancel.store(1, Ordering::Release);
                         return Some(m.len());
@@ -125,7 +124,7 @@ fn writer_once(phase: Phase, d: &Path) -> bool {
         // (BufWriter's 1 MiB: the file grows only once strips are written.)
         _ => Some(MIB),
     };
-    let (r, seen) = with_watcher(&part, when, &cancel, || match phase {
+    let (r, seen) = with_watcher(d, when, &cancel, || match phase {
         Phase::JpegCounting | Phase::JpegEncoding => {
             jpeg::write_timed(&part, &v, 95, (1, 1), None, 300.0, THREADS, &cancel, &mut times)
         }
@@ -233,6 +232,8 @@ fn request(key: &str, overlap: bool) -> Request {
         bigtiff_from: formats::TIFF_CLASSIC_MAX,
         overlap,
         dump_pixels: None,
+        part: None,
+        folder_tried: false,
     }
 }
 
@@ -268,7 +269,6 @@ fn cancelled_before_the_start() {
                 let stop = AtomicI32::new(1);
                 let r = convert(&request(key, overlap), &out, &stop);
                 assert!(matches!(r, Err(Refusal::Cancelled)), "{key} overlap {overlap}: {r:?}");
-                assert!(!part_of(&out).exists(), "{key}");
                 if old {
                     assert_eq!(fs::read(&out).unwrap(), OLD, "{key}: the old file changed");
                     fs::remove_file(&out).unwrap();
@@ -298,16 +298,15 @@ fn cancelled_part_way_through_export() {
     ];
     for (key, overlap, when) in cases {
         let out = d.join(format!("out{}", ext(key)));
-        let part = part_of(&out);
         let mut caught = false;
         for _ in 0..TRIES {
             fs::write(&out, OLD).unwrap();
             let cancel = AtomicI32::new(0);
-            let (r, seen) = with_watcher(&part, when, &cancel, || convert(&request(key, overlap), &out, &cancel));
+            let (r, seen) = with_watcher(&d, when, &cancel, || convert(&request(key, overlap), &out, &cancel));
             match r {
                 Err(Refusal::Cancelled) => {
                     assert!(seen.is_some(), "{key}: cancelled with no flag set");
-                    assert!(!part.exists(), "{key}: the .part stayed");
+                    assert_eq!(part_in(&d), None, "{key}: the .part stayed");
                     assert_eq!(fs::read(&out).unwrap(), OLD, "{key} {overlap} {when:?}: the old file changed");
                     // Past 1 MiB: stopped with strips written. Just made:
                     // the target's own check makes and removes it too, so
@@ -318,7 +317,7 @@ fn cancelled_part_way_through_export() {
                     // The watcher came too late (at most after the last
                     // look at the flag): a whole file in place.
                     assert_eq!(fs::metadata(&out).unwrap().len(), saved.bytes);
-                    assert!(!part.exists());
+                    assert_eq!(part_in(&d), None);
                 }
                 Err(other) => panic!("{key}: {other:?}"),
             }

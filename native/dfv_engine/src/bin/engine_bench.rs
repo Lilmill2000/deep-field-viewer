@@ -18,6 +18,11 @@ use dfv_engine::mapped::Mapped;
 use dfv_engine::paths::long_path;
 use dfv_engine::{identify, Budget, Error, Frame, Kind, Store};
 
+/// As `dfv_app` has it: Linux and macOS never refuse memory by themselves.
+#[cfg(unix)]
+#[global_allocator]
+static ALLOC: dfv_engine::sys::alloc::Alloc = dfv_engine::sys::alloc::Alloc;
+
 const USAGE: &str = "\
 engine_bench: time dfv_engine's open and decode, in-process (Gate 1)
 
@@ -120,6 +125,20 @@ fn folder_jpegs(dir: &Path) -> Result<Vec<PathBuf>, String> {
 // -- Process counters ----------------------------------------------------------------
 
 /// User + kernel CPU seconds this process has used.
+#[cfg(unix)]
+fn cpu_seconds() -> f64 {
+    dfv_engine::sys::cpu().unwrap_or(f64::NAN)
+}
+
+/// The most memory this process has held, in bytes; what it has asked for,
+/// Unix doesn't say.
+#[cfg(unix)]
+fn peak_memory() -> (f64, f64) {
+    (dfv_engine::sys::peak().map_or(f64::NAN, |b| b as f64), f64::NAN)
+}
+
+/// User + kernel CPU seconds this process has used.
+#[cfg(windows)]
 fn cpu_seconds() -> f64 {
     use windows::Win32::Foundation::FILETIME;
     use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
@@ -133,16 +152,17 @@ fn cpu_seconds() -> f64 {
 }
 
 /// (PeakWorkingSetSize, PeakPagefileUsage) in bytes.
-fn peak_memory() -> (u64, u64) {
+#[cfg(windows)]
+fn peak_memory() -> (f64, f64) {
     use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows::Win32::System::Threading::GetCurrentProcess;
     let mut m = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
     // SAFETY: `m` is a PROCESS_MEMORY_COUNTERS of the size given.
     let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb) };
     if ok.as_bool() {
-        (m.PeakWorkingSetSize as u64, m.PeakPagefileUsage as u64)
+        (m.PeakWorkingSetSize as f64, m.PeakPagefileUsage as f64)
     } else {
-        (0, 0)
+        (0.0, 0.0)
     }
 }
 
@@ -400,8 +420,8 @@ fn bench_file(path: &Path, label: &str, args: &Args) -> Summary {
         .put("median_first_band_ms", json_num(median(&first)))
         .put("median_cpu_s", json_num(median(&cpu)))
         .put("median_check_ms", json_num(check_ms))
-        .put("peak_ws_mb", json_num(Some(peak_ws as f64 / 1048576.0)))
-        .put("peak_private_mb", json_num(Some(peak_private as f64 / 1048576.0)))
+        .put("peak_ws_mb", json_num(Some(peak_ws / 1048576.0)))
+        .put("peak_private_mb", json_num(Some(peak_private / 1048576.0)))
         .put(
             "threads",
             facts.as_ref().map(|f| f.threads).or(args.threads).unwrap_or(budget.workers).to_string(),
@@ -514,6 +534,9 @@ fn webp_stages(path: &Path, args: &Args) -> bool {
 }
 
 fn main() -> ExitCode {
+    // Before the first thread (a file that shrinks while it is read).
+    #[cfg(unix)]
+    dfv_engine::sys::guard();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() || argv.iter().any(|a| a == "-h" || a == "--help") {
         print!("{USAGE}");

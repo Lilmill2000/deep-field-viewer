@@ -255,7 +255,7 @@ static LEASED: AtomicUsize = AtomicUsize::new(0);
 /// made it (`pool_for(n).in_place_scope(..)`), after the scope has ended.
 pub struct Lease {
     pool: &'static rayon_core::ThreadPool,
-    tasks: usize,
+    tasks: AtomicUsize,
     /// Of `tasks`, how many found a pool thread no earlier lease holds.
     free: usize,
 }
@@ -270,6 +270,37 @@ impl Lease {
     /// decode; PHASE4_DESIGN 3.6, never wait on a full pool).
     pub fn free(&self) -> usize {
         self.free
+    }
+
+    /// Up to `tasks` more, as many as there are pool threads that no lease
+    /// holds now: how many, and those many are held from here on. A caller that
+    /// works in small steps asks again between them, for the threads that
+    /// others have given back.
+    pub fn more(&self, tasks: usize) -> usize {
+        let size = self.pool.current_num_threads();
+        let take = |held| Some(free_for(size, held, tasks)).filter(|&free| free > 0).map(|free| held + free);
+        let Ok(before) = LEASED.try_update(Ordering::AcqRel, Ordering::Acquire, take) else { return 0 };
+        let free = free_for(size, before, tasks);
+        self.tasks.fetch_add(free, Ordering::Relaxed);
+        want(before + free);
+        free
+    }
+
+    /// Run `wait` while none of the lease's tasks is on the pool: its threads
+    /// are free for others until `wait` returns. (An encoder that follows a
+    /// load waits for rows most of the time; held meanwhile, its threads were
+    /// missing where the rows are made: P6-B1.)
+    pub fn lend<T>(&self, wait: impl FnOnce() -> T) -> T {
+        struct Back(usize);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                want(LEASED.fetch_add(self.0, Ordering::AcqRel) + self.0);
+            }
+        }
+        let tasks = self.tasks.load(Ordering::Relaxed);
+        LEASED.fetch_sub(tasks, Ordering::AcqRel);
+        let _back = Back(tasks);
+        wait()
     }
 }
 
@@ -288,7 +319,7 @@ impl std::ops::Deref for Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        LEASED.fetch_sub(self.tasks, Ordering::AcqRel);
+        LEASED.fetch_sub(*self.tasks.get_mut(), Ordering::AcqRel);
     }
 }
 
@@ -304,7 +335,7 @@ pub fn pool_for(tasks: usize) -> Lease {
     let before = LEASED.fetch_add(tasks, Ordering::AcqRel);
     let held = before + tasks;
     want(held);
-    Lease { pool: p, tasks, free: free_for(p.current_num_threads(), before, tasks) }
+    Lease { pool: p, tasks: AtomicUsize::new(tasks), free: free_for(p.current_num_threads(), before, tasks) }
 }
 
 /// Start the shared pool's threads until at least `n` have (at most its size).
@@ -818,6 +849,9 @@ mod tests {
         // A lease never says more tasks are free than it asked for, or than the pool has.
         let one = pool_for(n.min(2));
         assert!(one.free() <= n.min(2));
+        // A few at a time: never more than asked for, nor than the pool has.
+        let taken = [one.more(2), one.more(2), one.more(n), one.more(n)];
+        assert!(taken[0] <= 2 && taken.iter().sum::<usize>() <= n && one.more(0) == 0, "{taken:?}");
         drop(one);
         assert!(DEFERRED.spawned() <= n);
     }
@@ -831,6 +865,22 @@ mod tests {
         assert_eq!(free_for(32, 28, 7), 4);
         assert_eq!(free_for(32, 0, 7), 7);
         assert_eq!(free_for(1, 0, 0), 0);
+    }
+
+    #[test]
+    fn who_waits_lends_the_threads_out() {
+        // (More than the other tests ever hold.)
+        const MANY: usize = 1 << 20;
+        let held = || LEASED.load(Ordering::Acquire) >= MANY;
+        let lease = pool_for(MANY);
+        assert!(held());
+        assert_eq!(lease.more(1), 0, "no thread is left");
+        assert!(!lease.lend(held));
+        assert!(held());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lease.lend(|| panic!("no rows"))));
+        assert!(held());
+        drop(lease);
+        assert!(!held());
     }
 
     /// `usable_cpus` follows an affinity mask: a child process whose mask

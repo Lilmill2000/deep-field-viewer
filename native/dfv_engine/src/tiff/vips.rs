@@ -612,6 +612,10 @@ impl Heard {
 }
 
 impl Whole for VipsTiff {
+    fn spreads(&self) -> bool {
+        true
+    }
+
     fn decode(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize) -> Result<Option<String>, Error> {
         if let Colours::NoPage(why) = &self.model.colours {
             return self.load_again(out, why);

@@ -87,6 +87,14 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
     if need as f64 > share {
         return Err(Refused::Error(Error::too_big(messages::check_need("TIFF", w, h, need as f64, share))));
     }
+    // What it holds: the samples, the RGB made of them (which is turned into
+    // another when they are gone), what the stretch looks at, and each worker's
+    // piece, unpacked and as it is stored.
+    let piece = seg_h.min(h) as u128 * piece_w as u128 * native / planes as u128 * needed.min(32);
+    let step = sample_step(h, w, f.colours) as u64;
+    let looked_at = if dt.narrow() { 0 } else { h.div_ceil(step) as u128 * w.div_ceil(step) as u128 * f.colours as u128 * 24 };
+    let bytes = w as u128 * h as u128 * (native + 3) + (piece * 2).max(looked_at);
+    crate::how::decodes(w as usize, h as usize, bytes, 0, true).map_err(Refused::Error)?;
     // What is not ported: the next reader decides.
     let jpeg = if matches!(p.compression, 6 | 7) { Some(jpeg_pieces(src, ifd, p, planes, bits, dt)?) } else { None };
     let spec = match &jpeg {

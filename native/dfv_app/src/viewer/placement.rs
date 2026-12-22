@@ -3,7 +3,9 @@
 //! made (one small file read, parsed in place), and written on close
 //! (`WM_CLOSE`; never in full screen or under `DFV_TEST_SIZE`) to a `.part`
 //! file moved over the old one with `MoveFileExW`. Unknown keys and sections
-//! are kept on rewrite. The Python app's registry settings
+//! are kept on rewrite. The tools' sections, `[export]` and `[preview]` (P6-V3),
+//! are read when a tool asks for them and written with the place; what their
+//! lines mean only the tools know. The Python app's registry settings
 //! (`HKCU\Software\DeepFieldViewer\Viewer`, §10.2) are never read or written.
 //! On the other systems the file is in `os::dirs().settings`.
 //!
@@ -19,6 +21,9 @@
 //! [view]
 //! fade=off
 //! prefetch=on
+//! [export]
+//! format=jpeg
+//! quality/jpeg=92
 //! ```
 
 use super::render::Rect;
@@ -112,17 +117,63 @@ pub fn data_dir() -> Option<std::path::PathBuf> {
 /// Read window.ini (one small read; missing or unreadable: the defaults).
 /// A saved rectangle that is on no monitor now is dropped.
 pub fn read() -> Settings {
-    data_dir().map_or_else(Settings::default, |d| read_in(&d))
+    folder().map_or_else(Settings::default, |d| read_in(&d))
+}
+
+/// Where window.ini is.
+#[cfg(not(test))]
+fn folder() -> Option<std::path::PathBuf> {
+    data_dir()
+}
+
+/// In a test only where it says (`FOLDER`): never the user's own.
+#[cfg(test)]
+fn folder() -> Option<std::path::PathBuf> {
+    FOLDER.with_borrow(Clone::clone)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub static FOLDER: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The file's text; empty when it is missing. None: it is there, but can't be
+/// read now or is too big for a settings file.
+fn text_in(dir: &std::path::Path) -> Option<String> {
+    match std::fs::read(dir.join("window.ini")) {
+        Ok(b) => (b.len() <= 64 * 1024).then(|| String::from_utf8_lossy(&b).into()),
+        Err(e) => (e.kind() == std::io::ErrorKind::NotFound).then(String::new),
+    }
+}
+
+/// The name in a section's header line.
+#[inline(never)]
+fn header(line: &str) -> Option<&str> {
+    line.trim_start_matches('\u{feff}').trim().strip_prefix('[')?.strip_suffix(']').map(str::trim)
+}
+
+/// The lines of section `name` as they are in window.ini now, but for comments:
+/// key and value.
+pub fn section(name: &str) -> Vec<(String, String)> {
+    folder().map_or_else(Vec::new, |d| lines_of(&text_in(&d).unwrap_or_default(), name))
+}
+
+fn lines_of(text: &str, name: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut inside = false;
+    for line in text.lines().map(str::trim) {
+        if let Some(h) = header(line) {
+            inside = h == name;
+        } else if inside && !line.starts_with([';', '#']) {
+            out.extend(line.split_once('=').map(|(k, v)| (k.trim().into(), v.trim().into())));
+        }
+    }
+    out
 }
 
 /// `read` from the folder `dir`.
 pub fn read_in(dir: &std::path::Path) -> Settings {
-    let path = dir.join("window.ini");
-    let Ok(bytes) = std::fs::read(&path) else { return Settings::default() };
-    if bytes.len() > 64 * 1024 {
-        return Settings::default();
-    }
-    let mut s = parse(&String::from_utf8_lossy(&bytes));
+    let mut s = parse(&text_in(dir).unwrap_or_default());
     s.saved = s.saved.filter(|saved| on_a_monitor(&saved.normal));
     s
 }
@@ -139,64 +190,83 @@ fn on_a_monitor(_: &Rect) -> bool {
     true
 }
 
-/// The keys of `[window]` this file writes (every other key is kept).
-const OURS: [&str; 7] = ["version", "left", "top", "right", "bottom", "maximized", "dpi"];
-
 /// The new text of window.ini: `old` with `[window]`'s own keys replaced by
 /// `s` (written right after its first `[window]` header, or in a `[window]`
 /// section put first when there is none); every other line kept as it was.
 pub fn render(old: &str, s: &Saved) -> String {
     let r = s.normal;
-    let block = format!(
-        "version=1\nleft={}\ntop={}\nright={}\nbottom={}\nmaximized={}\ndpi={}\n",
-        r.x, r.y, r.x + r.w, r.y + r.h, s.maximized as u8, s.dpi
-    );
+    let ours = [
+        ("version", 1),
+        ("left", r.x),
+        ("top", r.y),
+        ("right", r.x + r.w),
+        ("bottom", r.y + r.h),
+        ("maximized", s.maximized as i32),
+        ("dpi", s.dpi as i32),
+    ];
+    let ours: Vec<_> = ours.iter().map(|(key, v)| (key.to_string(), v.to_string())).collect();
+    match with_lines(old, "window", &ours) {
+        (text, true) => text,
+        (text, false) => with_lines(&("[window]\n".to_string() + &text), "window", &ours).0,
+    }
+}
+
+/// `render` for a tool's section: put at the end when there is none.
+fn render_section(old: &str, name: &str, lines: &[(String, String)]) -> String {
+    match with_lines(old, name, lines) {
+        (text, true) => text,
+        // (Its header first, then as above.)
+        (text, false) => with_lines(&[&text, "[", name, "]\n"].concat(), name, lines).0,
+    }
+}
+
+/// `old` with `lines` right after the first header of section `name`, in place
+/// of those with the same keys; and whether there was such a header.
+fn with_lines(old: &str, name: &str, lines: &[(String, String)]) -> (String, bool) {
     let mut out = String::new();
-    let mut in_window = false;
+    let mut inside = false;
     let mut wrote = false;
     for line in old.trim_start_matches('\u{feff}').lines() {
-        let t = line.trim();
-        if let Some(name) = t.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            in_window = name.trim() == "window";
-            out.push_str(line);
-            out.push('\n');
-            if in_window && !wrote {
-                out.push_str(&block);
-                wrote = true;
-            }
+        if let Some(h) = header(line) {
+            inside = h == name;
+        } else if inside && line.split_once('=').is_some_and(|(key, _)| lines.iter().any(|l| l.0 == key.trim())) {
             continue;
-        }
-        if in_window {
-            if let Some((key, _)) = t.split_once('=') {
-                if OURS.contains(&key.trim()) {
-                    continue;
-                }
-            }
         }
         out.push_str(line);
         out.push('\n');
+        if inside && !wrote {
+            for (key, value) in lines {
+                // (One line each, whatever a tool gives.)
+                let line = [key.as_str(), "=", value].concat();
+                out.extend(line.chars().map(|c| if c.is_control() { ' ' } else { c }));
+                out.push('\n');
+            }
+            wrote = true;
+        }
     }
-    if !wrote {
-        out.insert_str(0, &format!("[window]\n{block}"));
-    }
-    out
+    (out, wrote)
 }
 
-/// Write the place to window.ini: `window.ini.part` first, then moved over
-/// the old file. Gives whether it was written; a failure is ignored by the
-/// caller (the place is a convenience).
-pub fn write(s: &Saved) -> bool {
-    data_dir().is_some_and(|d| write_in(&d, s))
+/// Write the place, if there is one, and the tools' sections to window.ini:
+/// `window.ini.part` first, then moved over the old file. Gives whether it was
+/// written; a failure is ignored by the caller (it is a convenience).
+pub fn write(place: Option<&Saved>, sections: &[(&'static str, Vec<(String, String)>)]) -> bool {
+    folder().is_some_and(|d| write_in(&d, place, sections))
 }
 
 /// `write` into the folder `dir` (made if missing).
-pub fn write_in(dir: &std::path::Path, s: &Saved) -> bool {
-    let dir = dir.to_path_buf();
+pub fn write_in(dir: &std::path::Path, place: Option<&Saved>, sections: &[(&'static str, Vec<(String, String)>)]) -> bool {
     let path = dir.join("window.ini");
     let part = dir.join("window.ini.part");
-    let old = std::fs::read(&path).ok().filter(|b| b.len() <= 64 * 1024).unwrap_or_default();
-    let text = render(&String::from_utf8_lossy(&old), s);
-    if std::fs::create_dir_all(&dir).is_err() || std::fs::write(&part, text.as_bytes()).is_err() {
+    // (What others wrote there is not ours to lose.)
+    let Some(mut text) = text_in(dir) else { return false };
+    if let Some(s) = place {
+        text = render(&text, s);
+    }
+    for (name, lines) in sections {
+        text = render_section(&text, name, lines);
+    }
+    if std::fs::create_dir_all(dir).is_err() || std::fs::write(&part, text.as_bytes()).is_err() {
         let _ = std::fs::remove_file(&part);
         return false;
     }
@@ -419,15 +489,15 @@ mod tests {
         let dir = scratch.join("DeepFieldViewer");
         // The folder is made when missing.
         let s = Saved { normal: rect(60, 40, 860, 640), maximized: true, dpi: 96 };
-        assert!(write_in(&dir, &s));
+        assert!(write_in(&dir, Some(&s), &[]));
         assert_eq!(read_in(&dir).saved, Some(s));
         std::fs::write(dir.join("window.ini"), "[view]\nfade=windows\n[mine]\na=b\n").unwrap();
-        assert!(write_in(&dir, &s));
+        assert!(write_in(&dir, Some(&s), &[]));
         let back = read_in(&dir);
         let text = std::fs::read_to_string(dir.join("window.ini")).unwrap();
         let part_left = dir.join("window.ini.part").exists();
         // An off-screen place reads back as none (the default placement).
-        assert!(write_in(&dir, &Saved { normal: rect(-60000, -60000, -58800, -59200), maximized: false, dpi: 96 }));
+        assert!(write_in(&dir, Some(&Saved { normal: rect(-60000, -60000, -58800, -59200), maximized: false, dpi: 96 }), &[]));
         let off = read_in(&dir);
         let _ = std::fs::remove_dir_all(&scratch);
         assert!(!part_left, "the .part file is moved, not left");
@@ -437,6 +507,50 @@ mod tests {
         #[cfg(windows)]
         assert_eq!(off.saved, None);
         assert!(off.fade_on);
+    }
+
+    /// The tools' sections: only the keys given are new, all else stays.
+    #[test]
+    fn a_tools_section() {
+        let given = |all: &[(&str, &str)]| all.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let old = "\u{feff}[view]\r\nfade=windows\r\n[export]\r\n; mine\r\nquality/JPEG = 80\r\nlater=x=y\r\nformat=PNG\r\n\r\n[later]\r\nformat=1\r\n[ export ]\r\nformat=BMP\r\n";
+        assert_eq!(lines_of(old, "export"), given(&[("quality/JPEG", "80"), ("later", "x=y"), ("format", "PNG"), ("format", "BMP")]));
+        assert_eq!(lines_of(old, "preview"), []);
+        let new = given(&[("format", "TIFF"), ("quality/JPEG", "91"), ("bad", "two\nlines")]);
+        let text = render_section(old, "export", &new);
+        assert_eq!(
+            text,
+            "[view]\nfade=windows\n[export]\nformat=TIFF\nquality/JPEG=91\nbad=two lines\n; mine\nlater=x=y\n\n[later]\nformat=1\n[ export ]\n"
+        );
+        assert_eq!(render_section(&text, "export", &new), text);
+        // No such section yet: at the end, with nothing else moved.
+        let text = render_section(&text, "preview", &given(&[("side", "true")]));
+        assert!(text.ends_with("[ export ]\n[preview]\nside=true\n"), "{text}");
+        assert_eq!(render_section("", "preview", &given(&[("side", "true")])), "[preview]\nside=true\n");
+    }
+
+    /// A file that is there but can't be read, or is too big to be one of ours,
+    /// isn't written over.
+    #[test]
+    fn what_cannot_be_read_is_not_lost() {
+        let dir = std::env::temp_dir().join(format!("dfv-placement-locked-{}", std::process::id()));
+        // (A folder of that name: no system reads it as a file.)
+        std::fs::create_dir_all(dir.join("window.ini")).unwrap();
+        assert!(!write_in(&dir, None, &[("export", Vec::new())]));
+        assert_eq!(read_in(&dir), Settings::default());
+        assert!(!dir.join("window.ini.part").exists());
+        std::fs::remove_dir(dir.join("window.ini")).unwrap();
+        let place = Saved { normal: rect(60, 40, 860, 640), maximized: false, dpi: 96 };
+        for (long, kept) in [(65_000, true), (70_000, false)] {
+            let mut text = format!("[mine]\na=1\n; {}\n", "x".repeat(long));
+            std::fs::write(dir.join("window.ini"), &text).unwrap();
+            assert_eq!(write_in(&dir, Some(&place), &[]), kept, "{long}");
+            if kept {
+                text = render(&text, &place);
+            }
+            assert!(std::fs::read_to_string(dir.join("window.ini")).unwrap() == text, "{long}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

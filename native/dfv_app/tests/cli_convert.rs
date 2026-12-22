@@ -75,7 +75,6 @@ fn what_is_not_built_yet_says_so_and_writes_nothing() {
     for (args, what) in [
         (&["convert", "a.ppm", "b.png", "--page", "2"][..], "save a page after the first"),
         (&["convert", "a.ppm", "b.png", "--raw", "preview"], "save the camera's own JPEG of a RAW"),
-        (&["convert", "a.ppm", "--to", "png", "--out", "o"], "convert many pictures at once"),
         (&["formats"], "list the formats"),
         (&["formats", "--json"], "list the formats"),
     ] {

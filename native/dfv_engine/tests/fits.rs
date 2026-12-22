@@ -11,6 +11,9 @@
 //! first; the tests fail if the folder is missing.
 
 mod common;
+#[cfg_attr(windows, path = "common/job.rs")]
+#[cfg_attr(not(windows), path = "common/job_linux.rs")]
+mod job;
 
 use common::fixture::{self, Want, PLENTY};
 use dfv_engine::{Budget, ErrorKind, Kind, Store};
@@ -90,56 +93,6 @@ fn rice_big() -> Vec<u8> {
     file
 }
 
-/// Keep this process under `limit` bytes of private memory (a Job Object
-/// with JOB_OBJECT_LIMIT_PROCESS_MEMORY): as if that were all the memory.
-fn limit_this_process(limit: usize) {
-    #[repr(C)]
-    #[derive(Default)]
-    struct Limits {
-        per_process_user_time: i64,
-        per_job_user_time: i64,
-        flags: u32,
-        min_ws: usize,
-        max_ws: usize,
-        active_processes: u32,
-        affinity: usize,
-        priority_class: u32,
-        scheduling_class: u32,
-        io: [u64; 6],
-        process_memory: usize,
-        job_memory: usize,
-        peak_process_memory: usize,
-        peak_job_memory: usize,
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn CreateJobObjectW(attributes: *const u8, name: *const u16) -> isize;
-        fn SetInformationJobObject(job: isize, class: i32, info: *const Limits, size: u32) -> i32;
-        fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
-        fn GetCurrentProcess() -> isize;
-    }
-    let limits = Limits { flags: 0x100, process_memory: limit, ..Default::default() };
-    // SAFETY: plain Win32 calls with a JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-    // (class 9) of its own size; the job handle stays open for the process.
-    unsafe {
-        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        assert!(job != 0);
-        assert!(SetInformationJobObject(job, 9, &limits, std::mem::size_of::<Limits>() as u32) != 0);
-        assert!(AssignProcessToJobObject(job, GetCurrentProcess()) != 0);
-    }
-}
-
-fn peak_private() -> usize {
-    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-    use windows::Win32::System::Threading::GetCurrentProcess;
-    let mut m = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
-    // SAFETY: `m` is a PROCESS_MEMORY_COUNTERS of the size given.
-    unsafe {
-        assert!(K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb).as_bool());
-    }
-    m.PeakPagefileUsage
-}
-
 const CHILD: &str = "DFV_TEST_RICE_BIG";
 
 /// Run by `a_huge_rice_tile_*` in a process of its own, under a memory limit:
@@ -149,7 +102,9 @@ const CHILD: &str = "DFV_TEST_RICE_BIG";
 fn rice_big_child() {
     let Ok(spec) = std::env::var(CHILD) else { return };
     let (limit, path) = spec.split_once('|').unwrap();
-    limit_this_process(limit.parse().unwrap());
+    // As if that were all the memory.
+    let job = job::Job::of_this_process();
+    job.set(Some(limit.parse().unwrap()));
     let budget = Budget { ram: 2_000_000_000, workers: 8 };
     // (the pixels looked at where they are: a copy would add to the peak)
     match Store::open(std::path::Path::new(path), budget).and_then(|store| store.load_frame().map(|f| (store, f))) {
@@ -159,7 +114,7 @@ fn rice_big_child() {
             let sevens = px.iter().all(|&v| v == 7);
             println!(
                 "RESULT ok {}x{} how={} bytes={} sevens={sevens} warning={:?} peak={}",
-                h.width, h.height, outcome.how, px.len(), outcome.warning, peak_private()
+                h.width, h.height, outcome.how, px.len(), outcome.warning, job::peak()
             );
         }
         Err(e) => println!("RESULT err {:?} fallback={} {}", e.kind, e.needs_fallback, e.reason),
@@ -171,8 +126,9 @@ fn rice_big_child() {
 fn rice_big_under(limit: usize, tag: &str) -> String {
     let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("rice_big_{tag}.fits"));
     std::fs::write(&path, rice_big()).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["rice_big_child", "--exact", "--ignored", "--nocapture", "--test-threads", "1"])
+    let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+    run.args(["rice_big_child", "--exact", "--ignored", "--nocapture", "--test-threads", "1"]);
+    let out = job::felt(&mut run)
         .env(CHILD, format!("{limit}|{}", path.display()))
         .output()
         .unwrap();
@@ -189,6 +145,7 @@ fn rice_big_under(limit: usize, tag: &str) -> String {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS holds no process to a limit")]
 fn a_huge_rice_tile_opens_as_python_within_the_room_its_check_approved() {
     // With the 2 GB budget all the memory there is: Python's picture, and
     // no more memory than the 0.6 * 2e9 the check approved (the tile was
@@ -203,6 +160,7 @@ fn a_huge_rice_tile_opens_as_python_within_the_room_its_check_approved() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS holds no process to a limit")]
 fn a_huge_rice_tile_short_of_memory_is_a_memory_error() {
     // 400 MB: room for the 256 MB picture, not for the tile's own 256 MB
     // as well. Python's MemoryError, never an abort of the process.

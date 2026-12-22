@@ -8,7 +8,8 @@
 //! limited or counted, a small pool, another CPU) is a child of this binary.
 
 mod common;
-#[path = "common/job.rs"]
+#[cfg_attr(windows, path = "common/job.rs")]
+#[cfg_attr(not(windows), path = "common/job_linux.rs")]
 mod job;
 
 use std::fs;
@@ -64,7 +65,7 @@ impl Dice {
 
 /// Runs a child test of this binary with `vars`, and gives what it printed.
 fn child(test: &str, vars: &[(&str, &str)]) -> String {
-    let out = Command::new(std::env::current_exe().unwrap())
+    let out = job::felt(&mut Command::new(std::env::current_exe().unwrap()))
         .args(["--exact", test, "--nocapture", "--test-threads=1"])
         .env(CHILD, "1")
         .envs(vars.iter().copied())
@@ -195,14 +196,21 @@ fn a_cancel_stops_it() {
         let frame = Arc::new(store.frame().unwrap());
         let started = Instant::now();
         let stopper = store.clone();
-        let stop = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(after));
-            stopper.status().cancel();
-            Instant::now()
-        });
+        let mut stop = None;
+        if after == 0 {
+            // Here, not on a thread: on a busy PC the decode can be over before
+            // a new thread has run at all.
+            store.status().cancel();
+        } else {
+            stop = Some(std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(after));
+                stopper.status().cancel();
+                Instant::now()
+            }));
+        }
         let got = store.load(&*frame);
         let ended = Instant::now();
-        let asked = stop.join().unwrap();
+        let asked = stop.map_or(started, |s| s.join().unwrap());
         // (The decode may have won the race.)
         if let Err(e) = got {
             assert_eq!(e.kind, ErrorKind::Cancelled, "{e:?}");
@@ -317,7 +325,14 @@ fn low_memory_child() {
             }
             spare += step;
         }
-        let left = job::committed().saturating_sub(start);
+        // (The last decoder is let go on the pool: up to 78 ms later in 560 runs on a full PC.)
+        let left = || job::committed().saturating_sub(start);
+        for _ in 0..200 {
+            if left() >= 10 * MB {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let left = left();
         println!("{name}: {errors} errors, then well with {} MB to spare; {} KB left behind", spare / MB, left >> 10);
         assert!(left < 40 * MB, "{name}: {} MB left behind", left / MB);
         memory += errors;
@@ -327,6 +342,7 @@ fn low_memory_child() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS holds no process to a limit")]
 fn memory_that_runs_out_is_an_error_not_an_abort() {
     child("low_memory_child", &[]);
 }
@@ -334,7 +350,6 @@ fn memory_that_runs_out_is_an_error_not_an_abort() {
 /// Run only as the child of `a_hundred_opens_leave_nothing_behind`.
 #[test]
 fn hundred_opens_child() {
-    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
     if !is_child() {
         return;
     }
@@ -342,10 +357,7 @@ fn hundred_opens_child() {
     let held = || {
         // (The last decoder is let go on the pool.)
         std::thread::sleep(Duration::from_millis(100));
-        let mut handles = 0;
-        // SAFETY: this process's pseudo handle and a live number.
-        unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut handles) }.unwrap();
-        (handles, job::committed() >> 20)
+        (job::handles(), job::committed() >> 20)
     };
     let mut seen = Vec::new();
     for i in 1..=100 {

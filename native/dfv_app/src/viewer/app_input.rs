@@ -7,7 +7,7 @@ use super::{arrows, fullscreen, opener, words, App};
 
 impl App {
     /// `on_hover` (1802-1821): the pixel label for client (x, y).
-    fn hover(&mut self, x: i32, y: i32) {
+    pub(super) fn hover(&mut self, x: i32, y: i32) {
         let c = self.layout.canvas;
         let text = match &self.picture {
             Some(p) => {
@@ -15,7 +15,10 @@ impl App {
                 let (ix, iy) = self.view.to_image((x - c.x) as f64, (y - c.y) as f64, c.w as f64, c.h as f64);
                 if (0.0..h.width as f64).contains(&ix) && (0.0..h.height as f64).contains(&iy) {
                     let (xi, yi) = (ix as u32, iy as u32);
-                    let rgb = if h.top > 0 {
+                    let rgb = if let Some(f) = self.tools.frame(h.width, h.height) {
+                        let i = (yi as usize * h.width as usize + xi as usize) * 3;
+                        Some([f[i], f[i + 1], f[i + 2]])
+                    } else if h.top > 0 {
                         // Held reduced (P4-13): level 0's pixel where a region
                         // of it is read, else none (as Python, whose `full` is None).
                         self.regions.have.as_ref().filter(|_| self.regions.token() == p.token).and_then(|r| r.pixel(xi, yi))
@@ -45,13 +48,7 @@ impl App {
     /// The pointer moved to client (x, y) with no drag: the toolbar's hover,
     /// the tooltips (made now, the first time), the pixel label.
     pub(super) fn on_pointer(&mut self, x: i32, y: i32, buttons: bool) {
-        self.last_pointer = Some((x, y));
-        // In test mode the pointer is the test's (posted moves): the system
-        // would end the hover at once, the real pointer being elsewhere, so
-        // the test posts the leave itself.
-        if !self.tracking && !self.test_mode {
-            self.tracking = self.win.hear_leave();
-        }
+        self.track(x, y);
         if self.text_ready && self.chrome.tips.is_none() && self.chrome.has_tip_at(x, y) {
             self.chrome.tips = self.win.tips(&self.chrome);
         }
@@ -87,9 +84,25 @@ impl App {
         self.refresh_chrome(false);
     }
 
+    /// The pointer is at client (x, y), and its leaving is to be heard of.
+    pub(super) fn track(&mut self, x: i32, y: i32) {
+        self.last_pointer = Some((x, y));
+        // In test mode the pointer is the test's (posted moves): the system
+        // would end the hover at once, the real pointer being elsewhere, so
+        // the test posts the leave itself.
+        if !self.tracking && !self.test_mode {
+            self.tracking = self.win.hear_leave();
+        }
+    }
+
     /// The pointer left the window.
     pub(super) fn on_leave(&mut self) {
         self.tracking = false;
+        self.forget_pointer();
+    }
+
+    /// It is over nothing of the viewer's own any more.
+    pub(super) fn forget_pointer(&mut self) {
         self.chrome.texts.hot = None;
         if self.bar.hot.take().is_some() {
             self.redraw_bar();
@@ -215,6 +228,15 @@ impl App {
     }
 
     // -------------------------------------------------------------- input (§6.1, §6.2)
+
+    /// The pointer's shape over the client area; None: the usual arrow.
+    pub(super) fn cursor(&self) -> Option<Cursor> {
+        match self.drag {
+            Some(_) => Some(Cursor::Grab),
+            // The arrows' pointing hand (`PointingHandCursor`).
+            None => self.tools.cursor.or_else(|| self.last_pointer.and_then(|(x, y)| self.arrow_at(x, y)).map(|_| Cursor::Hand)),
+        }
+    }
 
     /// Client px to canvas device px.
     fn to_canvas(&self, x: i32, y: i32) -> (f64, f64) {

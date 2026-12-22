@@ -4,11 +4,9 @@
 //!
 //! Whoever shows a panel calls `layout::place` when the column's size, the
 //! style, words or what is shown have changed, `paint::draw` to draw, and for
-//! events `focus::{pointer, wheel, key, leave, cancel}`, which hand each to the
-//! file of its control and answer with the `Change`s. V5 made that with the
-//! groups, labels, buttons, ticks and radios; the other controls (V6) have
-//! their sizes and their calls already but draw nothing yet; R7 fills `access`
-//! in.
+//! events `focus::{pointer, wheel, key, again, leave, cancel}`, which hand each to
+//! the file of its control and answer with the `Change`s. `tip` draws a node's tip
+//! when asked. R7 fills `access` in.
 #![allow(dead_code)] // (until V12)
 
 pub mod access;
@@ -25,6 +23,8 @@ pub mod style;
 #[cfg(test)]
 mod tests;
 pub mod tip;
+
+use std::time::Instant;
 
 use super::render::{BackBuffer, Rect};
 use super::text::Align;
@@ -46,12 +46,18 @@ pub enum Control {
     /// One of several, of which one is on: those that follow each other in the
     /// same group with nothing between them.
     Radio { on: bool },
-    /// A list to pick from; with `typed`, a number may be typed instead, and
-    /// `chosen` is None then.
+    /// A list to pick from; with `typed`, something else may be typed instead:
+    /// `text` is what is shown then, and `chosen` None unless an item says the same.
     Combo { items: Vec<String>, chosen: Option<usize>, text: String, typed: bool },
+    /// Something typed and kept as it is, readable or not: whoever built the tree
+    /// reads it. As wide as so many digits.
+    Field { text: String, digits: u8 },
     /// A number typed, or stepped with the arrows and the wheel. `suffix` stands
-    /// behind it (" %"); with `wraps`, a step past one end goes on at the other.
-    Number { value: f64, text: String, min: f64, max: f64, step: f64, decimals: u8, suffix: &'static str, wraps: bool },
+    /// behind it (" %"); with `wraps`, a step at one end goes on at the other.
+    /// `text` is `edit::shown(value, decimals)`, but for what is being typed. With
+    /// `live` that counts with every letter, as far as it is a number within the
+    /// limits (1.1.0's qualities do so); else at Enter, Tab or a click elsewhere.
+    Number { value: f64, text: String, min: f64, max: f64, step: f64, decimals: u8, suffix: &'static str, wraps: bool, live: bool },
     Slider { value: i32, min: i32, max: i32 },
     /// How far a save is; None: under way, nobody knows how far.
     Progress { percent: Option<u8> },
@@ -121,20 +127,52 @@ pub struct Tree {
     pub hot: Option<Id>,
     /// The node a button is held down on, or whose list is open.
     pub active: Option<Id>,
+    /// The part of `active`, or without it the column's bar, that is held.
+    pub part: Option<Part>,
+    /// The open list, when `active` is a drop-down.
+    pub list: Option<List>,
     /// In the text of the node with the keyboard, in bytes: where the selection
     /// begins and where the caret is; the same when nothing is selected. (The
     /// panel can give that node another text: whoever reads it stays within.)
     pub caret: (usize, usize),
-    /// The row under the pointer or the arrow keys in the open list, which Esc
-    /// closes without choosing it.
-    pub pick: Option<usize>,
+    /// Something was typed there that doesn't count yet, or isn't shown yet as it
+    /// counts. (Give that node no new text while it is so, or it is lost.)
+    pub typed: bool,
+    /// The letters typed one soon after the other in a drop-down, small ones, and
+    /// until when the next one belongs to them.
+    pub word: (String, Option<Instant>),
+    /// How far that text is moved to the left in its field, in pixels.
+    pub slid: i32,
+    /// The wheel: what is left of less than a notch.
+    pub turned: i32,
     /// Where the column is shown: the area `layout::place` was given.
     pub view: Rect,
     /// How far the column is scrolled, and how high it is, in pixels.
     pub scroll: i32,
     pub height: i32,
-    /// The scroll bar is held, this many pixels below its handle's top.
-    pub handle: Option<i32>,
+}
+
+/// What of a control, or of the column's bar, a button is held down on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// The handle of a bar or a slider, so many pixels behind its start.
+    Handle(i32),
+    /// A bar or a slider, beside the handle.
+    Beside,
+    /// The arrow of a number that goes up, or down.
+    Arrow { up: bool },
+}
+
+/// An open list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct List {
+    /// The row under the pointer or the arrow keys, which Esc doesn't choose.
+    pub pick: Option<usize>,
+    /// The first row that is shown.
+    pub first: usize,
+    /// Where the press was that opened it, while the pointer has not gone further
+    /// from there than a hand does that only clicks.
+    pub from: Option<(i32, i32)>,
 }
 
 impl Tree {
@@ -170,6 +208,25 @@ impl Tree {
         n.shown && n.enabled && self.group_of(i).is_none_or(inside)
     }
 
+    /// The drop-down whose list is open, by its place in `nodes`.
+    pub fn open(&self) -> Option<usize> {
+        let i = self.list.and(self.active).and_then(|id| self.index(id))?;
+        (matches!(self.nodes[i].control, Control::Combo { .. }) && self.usable(i)).then_some(i)
+    }
+
+    /// Nothing is held any more, and no list is open.
+    pub fn let_go(&mut self) {
+        (self.active, self.part, self.list) = (None, None, None);
+    }
+
+    /// The wheel turned: how many whole steps of `per` that makes with what was
+    /// left before. (Some wheels tell less than a notch at a time.)
+    fn turn(&mut self, delta: i32, per: i32) -> i32 {
+        let all = self.turned.saturating_add(delta);
+        self.turned = all % per;
+        all / per
+    }
+
     /// A rectangle of a node where it is on the screen now.
     pub fn scrolled(&self, r: Rect) -> Rect {
         Rect { y: r.y.saturating_sub(self.scroll), ..r }
@@ -193,8 +250,12 @@ pub enum Change {
     /// A tick box, a group's tick, or a `Radio` (the others are off then).
     Ticked(Id, bool),
     Chosen(Id, usize),
-    /// Typed or stepped, and taken: Enter, Tab or a click elsewhere.
+    /// A `Number`'s value: stepped, or typed and taken at Enter, Tab or a click
+    /// elsewhere, or at once if it is `live`.
     Number(Id, f64),
+    /// The text is new: of a `Field` when it is taken, of a drop-down with every
+    /// letter.
+    Typed(Id),
     Slid(Id, i32),
 }
 
@@ -205,4 +266,11 @@ pub trait Letters {
     /// The height of a line.
     fn height(&self) -> i32;
     fn draw(&mut self, buf: &mut BackBuffer, r: Rect, s: &str, colour: [u8; 3], align: Align);
+    /// Many lines, each as `draw` draws it at the left: a font that has to get
+    /// ready for that does it once.
+    fn draw_all(&mut self, buf: &mut BackBuffer, lines: &[(Rect, &str, [u8; 3])]) {
+        for &(r, s, colour) in lines {
+            self.draw(buf, r, s, colour, Align::Left);
+        }
+    }
 }

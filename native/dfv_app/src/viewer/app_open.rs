@@ -10,6 +10,8 @@ use dfv_engine::{plain_words, Doing, Error};
 
 use super::opener::Trigger;
 use super::os::{self, Msg};
+use super::tools::pages;
+use super::tools::slot::News;
 use super::view::View;
 use super::{
     base_name, cache, chrome, folder, handoff, opener, preview_min_ms, previews, steps, title, trace, words, App,
@@ -23,6 +25,21 @@ impl App {
     /// `open_path`: ask the opener for `path` (made absolute); the line says
     /// `Opening {name}…` and the loading bar is busy until it is in.
     pub(super) fn open_path(&mut self, path: PathBuf, trigger: Trigger) {
+        self.open(path, trigger, 0);
+    }
+
+    /// Page `page` (from 0) of the file whose picture is on the screen.
+    pub(super) fn open_page(&mut self, page: u32) {
+        if let Some(path) = self.picture.as_ref().map(|p| p.store.header().path.clone()) {
+            self.open(path, Trigger::Key, page);
+        }
+    }
+
+    fn open(&mut self, path: PathBuf, trigger: Trigger, page: u32) {
+        if self.tools.busy() {
+            // Nothing else is opened while a file is saved, and nothing said (1.1.0).
+            return;
+        }
         let at = trace::now();
         let path = std::path::absolute(&path).unwrap_or(path);
         // Anything opened that is not a cache entry drops the cache (§9),
@@ -30,16 +47,25 @@ impl App {
         self.cache.drop_all();
         // Not a page key (`open_neighbour` sets it again after this).
         self.page_key = None;
-        let token = self.opener.want(path.clone());
+        let token = match page {
+            0 => self.opener.want(path.clone()),
+            n => match pages::want(self.opener, path.clone(), n) {
+                Some(token) => token,
+                None => return,
+            },
+        };
         self.request = Some(Request { token, trigger, file: path.to_string_lossy().into_owned(), at });
         self.say(words::opening(&base_name(&path)));
-        self.pending_path = Some(path.clone());
+        let began = self.pending_path.replace(path.clone()).is_none();
         self.paging_from = Some(path.clone());
         self.pending_preview = None;
         self.chrome.texts.bar = chrome::LoadBar { visible: true, busy: true, value: 0, phase: 0, still: false };
         self.refresh_chrome(false);
-        if self.after_first_done {
+        if self.after_first_done && page == 0 {
             self.read_preview(token, path);
+        }
+        if began {
+            self.tell(News::Opening);
         }
     }
 
@@ -105,8 +131,9 @@ impl App {
     /// built), shrunk to it, in sRGB, written; then the cache pruned.
     pub(super) fn write_preview(&mut self) {
         let Some(p) = self.picture.as_mut() else { return };
-        if p.preview_asked || self.fail_text.is_some() || p.raw == opener::Raw::Preview {
-            // (A RAW's embedded preview is not the picture: the real one's is written.)
+        if p.preview_asked || self.fail_text.is_some() || p.raw == opener::Raw::Preview || p.store.header().asked.page > 0 {
+            // (A RAW's embedded preview is not the picture: the real one's is
+            // written. Of a file with pages it is the first.)
             return;
         }
         let st = p.store.status();
@@ -190,6 +217,9 @@ impl App {
     /// A picture in the next-picture cache is put on screen here, in the
     /// key's own handler (§9): true then (update the window now).
     pub(super) fn open_neighbour(&mut self, step: i64, trigger: Trigger) -> bool {
+        if self.tools.busy() {
+            return false;
+        }
         let at = trace::now();
         let here = self
             .pending_path
@@ -306,6 +336,7 @@ impl App {
             real_asked: false,
             real_failed: false,
         });
+        self.drop_picture_tools();
         let canvas = self.cache_canvas();
         let c = self.layout.canvas;
         match (e.premade, self.geom()) {
@@ -346,6 +377,7 @@ impl App {
         self.complete = true;
         self.hit_after = Some((old, Some(here), step, token));
         self.win.post(Msg::Hit);
+        self.new_picture();
         true
     }
 
@@ -368,7 +400,7 @@ impl App {
             self.win.title(&title(Some(&h.path)));
             let note = words::reduced_note(h.top) + &p.colour.as_ref().map_or_else(String::new, |c| words::converted_note(&c.name));
             self.loaded_note = words::loaded(h.width as u64, h.height as u64, 0.0, &h.how, &note);
-            self.say(self.loaded_note.clone());
+            self.settle(self.loaded_note.clone());
         }
         self.chrome.texts.bar = chrome::LoadBar::default();
         self.refresh_chrome(false);
@@ -394,6 +426,7 @@ impl App {
         }
         self.write_preview();
         self.start_prefetch();
+        self.picture_tools();
     }
 
     /// Prefetch the neighbours of the picture on screen (§9), once its first
@@ -448,7 +481,7 @@ impl App {
             }
             return false;
         }
-        self.pending_path = None;
+        let awaited = self.pending_path.take().is_some();
         self.opened = Some((o.decode_started, o.read_ms));
         let req = self.request.clone().filter(|r| r.token == o.token);
         let name = base_name(&o.path);
@@ -458,13 +491,18 @@ impl App {
                 if o.raw == opener::Raw::Real {
                     // The preview stays (with its chip); what waited for the RAW data won't come.
                     self.raw_wait = None;
-                    if let Some(p) = self.picture.as_mut().filter(|p| p.token == o.token) {
+                    if let Some(p) = self.picture.as_mut() {
                         p.real_failed = true;
                     }
                     // The real decode's line: trigger `raw`, as when it succeeds.
                     req = req.map(|r| Request { trigger: Trigger::Raw, ..r });
                 }
-                self.open_failed(&name, &e, req, o.decode_started, o.read_ms, Some(&o.path))
+                let now = self.open_failed(&name, &e, req, o.decode_started, o.read_ms, Some(&o.path));
+                if awaited {
+                    self.real_again();
+                }
+                self.tell(if awaited { News::Opening } else { News::StandIn });
+                now
             }
             Ok(l) => self.show_store(l, o.token, req, o.decode_started, o.read_ms, o.raw),
         }
@@ -512,14 +550,11 @@ impl App {
             } else {
                 self.chrome.texts.bar.busy = false;
             }
-            let note = self.loaded_note.clone();
-            self.say(if fell {
-                words::fallback(name)
-            } else if note.is_empty() {
-                words::VIEW_HINT.into()
+            if fell {
+                self.say(words::fallback(name));
             } else {
-                note
-            });
+                self.settle(self.loaded_note.clone());
+            }
             if !fell {
                 self.queue_box(text);
             }
@@ -604,7 +639,7 @@ impl App {
             self.tool_wait = None;
         }
         if raw == opener::Raw::Real {
-            if let Some(old) = self.picture.as_ref().filter(|p| p.token == token && p.raw == opener::Raw::Preview) {
+            if let Some(old) = self.picture.as_ref().filter(|p| p.raw == opener::Raw::Preview) {
                 if !self.view.fitted {
                     let r = l.store.header().width as f64 / old.store.header().width.max(1) as f64;
                     keep_view = Some(View { zoom: self.view.zoom / r, cx: self.view.cx * r, cy: self.view.cy * r, fitted: false });
@@ -670,6 +705,7 @@ impl App {
             real_asked: false,
             real_failed: false,
         });
+        self.drop_picture_tools();
         self.opener.set_held(self.held_bytes());
         if raw == opener::Raw::Preview {
             // The last picture's Loaded line is not this one's: a failed real
@@ -707,6 +743,10 @@ impl App {
             // Its load ended before it was shown: its end now.
             self.win.post(Msg::Loaded { token });
         }
+        self.new_picture();
+        if self.after_first_done {
+            self.picture_tools();
+        }
         now
     }
 
@@ -718,7 +758,9 @@ impl App {
             return false;
         }
         let Some(&(decode_done, decode_ms)) = p.times.get() else { return false };
-        self.load_ended(Loaded { decode_done, decode_ms })
+        let now = self.load_ended(Loaded { decode_done, decode_ms });
+        self.tell(News::Loaded);
+        now
     }
 
     fn load_ended(&mut self, l: Loaded) -> bool {
@@ -761,7 +803,7 @@ impl App {
                     let took = (l.decode_done - p.asked_at).max(0.0);
                     let note = words::reduced_note(h.top) + &p.colour.as_ref().map_or_else(String::new, |c| words::converted_note(&c.name));
                     self.loaded_note = words::loaded(h.width as u64, h.height as u64, took, &h.how, &note);
-                    self.say(self.loaded_note.clone());
+                    self.settle(self.loaded_note.clone());
                 }
                 None => {}
             }
@@ -840,18 +882,37 @@ impl App {
 
     /// The real decode of the RAW whose preview is on screen starts only
     /// after the preview's first frame (and its load's end): so a CR2's
-    /// first frame is made with no COM DLL loaded (§3.2, §12b).
+    /// first frame is made with no COM DLL loaded (§3.2, §12b). Not while
+    /// another picture is being opened: `real_again`, if that fails.
     pub(super) fn maybe_ask_real(&mut self) {
         let Some(p) = self.picture.as_mut() else { return };
-        if p.raw != opener::Raw::Preview || p.real_asked || self.loaded.is_none() {
+        if p.raw != opener::Raw::Preview || p.real_asked || self.loaded.is_none() || self.pending_path.is_some() {
             return;
         }
         if self.shot.as_ref().is_none_or(|s| s.first_paint.is_none()) {
             return;
         }
         p.real_asked = true;
-        let (token, path) = (p.token, p.store.header().path.clone());
+        let (token, path) = (self.opener.token(), p.store.header().path.clone());
+        if p.token != token {
+            // (That one's request is over; this is timed from its own.)
+            self.request = Some(Request { token, trigger: Trigger::Raw, file: path.to_string_lossy().into_owned(), at: p.asked_at });
+        }
         self.opener.want_real(token, path);
+    }
+
+    /// A picture asked for can't be had, so the one on the screen stays. If that
+    /// is a RAW's preview, its real decode was given up for the other one: again.
+    fn real_again(&mut self) {
+        let Some(p) = self.picture.as_mut().filter(|p| p.raw == opener::Raw::Preview && !p.real_failed) else { return };
+        p.real_asked = false;
+        let name = base_name(&p.store.header().path);
+        if self.handoff.is_none() {
+            self.say(words::raw_preview_message(&name));
+        }
+        self.load_bar();
+        self.refresh_chrome(false);
+        self.maybe_ask_real();
     }
 
     /// `fail_load` (test only): the current load's error is an Internal

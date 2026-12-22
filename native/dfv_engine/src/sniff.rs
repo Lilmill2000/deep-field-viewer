@@ -83,24 +83,27 @@ impl Kind {
     ];
 
     /// The kinds this version does not read at all (PHASE5_DESIGN 4.10):
-    /// JPEG-LS, SVG and the twelve extensions only Pillow read. Each gives
-    /// the dropped-kind message (`messages::dropped_kind`).
+    /// JPEG-LS, SVG and the twelve extensions only Pillow read, each until its
+    /// reader is `READY`; and JPEG XR where the system brings no codec for it
+    /// (P6-S4). Each gives the dropped-kind message (`messages::dropped_kind`).
     pub fn dropped(self) -> bool {
-        matches!(
-            self,
-            Kind::JpegLs
-                | Kind::Svg
-                | Kind::Icns
-                | Kind::Sgi
-                | Kind::Xbm
-                | Kind::Xpm
-                | Kind::Sun
-                | Kind::Msp
-                | Kind::Dcx
-                | Kind::Blp
-                | Kind::Im
-                | Kind::Pcd
-        )
+        use crate::rare::{jxr, legacy};
+        match self {
+            Kind::JpegLs => !crate::jls::READY,
+            Kind::Svg => !crate::svg::READY,
+            Kind::JpegXr => !jxr::READY,
+            Kind::Icns
+            | Kind::Sgi
+            | Kind::Xbm
+            | Kind::Xpm
+            | Kind::Sun
+            | Kind::Msp
+            | Kind::Dcx
+            | Kind::Blp
+            | Kind::Im
+            | Kind::Pcd => !legacy::ready(self),
+            _ => false,
+        }
     }
 
     /// The Python engine's name for the kind (a key of formats.READERS).
@@ -513,9 +516,20 @@ mod tests {
             assert_eq!(Kind::from_name(k.as_str()), Some(k));
         }
         assert_eq!(Kind::from_name("dib"), None);
-        let dropped: Vec<Kind> = Kind::ALL.into_iter().filter(|k| k.dropped()).collect();
-        assert_eq!(dropped.len(), 12, "JPEG-LS, SVG and ten Pillow kinds (twelve extensions)");
-        assert!(dropped.iter().all(|k| k.display_name().is_some()));
+    }
+
+    #[test]
+    fn a_kind_is_dropped_until_its_reader_is_ready() {
+        // JPEG-LS, SVG and ten Pillow kinds (twelve extensions); JPEG XR where the system has no codec.
+        let later = [
+            Kind::JpegLs, Kind::Svg, Kind::JpegXr, Kind::Icns, Kind::Sgi, Kind::Xbm, Kind::Xpm, Kind::Sun, Kind::Msp,
+            Kind::Dcx, Kind::Blp, Kind::Im, Kind::Pcd,
+        ];
+        for k in Kind::ALL {
+            let ready = crate::kinds::of(k).is_some_and(|r| r.ready());
+            assert_eq!(k.dropped(), later.contains(&k) && !ready, "{k:?}");
+            assert!(!k.dropped() || k.display_name().is_some(), "{k:?}");
+        }
     }
 
     #[test]

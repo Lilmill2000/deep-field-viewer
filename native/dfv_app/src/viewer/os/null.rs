@@ -62,8 +62,12 @@ pub struct Seen {
     /// Where the test says the pointer is.
     pub pointer: Option<(i32, i32)>,
     pub in_front: bool,
-    /// How often its place was asked for, to be kept for the next start.
+    /// It is maximised (its size the test sets, too).
+    pub maximised: bool,
+    /// How often its place was asked for, to be kept for the next start, and
+    /// what it then says. (None: a test writes no window.ini.)
     pub places: u32,
+    pub place: Option<placement::Saved>,
     /// It has gone: asked to close, and `app_events::closing` let it.
     pub closed: bool,
     /// The questions asked, and the answers the test has put ready.
@@ -374,7 +378,7 @@ impl Win {
     }
 
     pub fn maximised(self) -> bool {
-        false
+        windows().get(&self.0).is_some_and(|s| s.maximised)
     }
 
     /// Into full screen on the screen the window is on, or back to what it
@@ -432,11 +436,14 @@ impl Win {
         Some(win)
     }
 
-    /// The window's place, to come back to at the next start. (None: a test
-    /// writes no window.ini.)
+    /// The window's place, to come back to at the next start.
     pub fn place(self) -> Option<placement::Saved> {
-        self.note(|s| s.places += 1);
-        None
+        let mut place = None;
+        self.note(|s| {
+            s.places += 1;
+            place = s.place;
+        });
+        place
     }
 
     /// Move what the screen shows of `area` by (`dx`, `dy`), and invalidate
@@ -540,11 +547,12 @@ impl Paint {
         let whole = [Rect { x: 0, y: 0, w: buf.w, h: buf.h }];
         self.win.note(|s| {
             let mut now = s.shown.take().filter(|p| p.len() == all.len()).unwrap_or_else(|| vec![0; all.len()]);
-            for r in self.parts.as_deref().unwrap_or(&whole) {
-                let (x0, x1) = (r.x.clamp(0, buf.w), (r.x + r.w).clamp(0, buf.w));
-                for y in r.y.max(0)..(r.y + r.h).min(buf.h) {
-                    let at = |x: i32| (y as usize * buf.w as usize + x as usize) * 4;
-                    now[at(x0)..at(x1)].copy_from_slice(&all[at(x0)..at(x1)]);
+            let parts = self.parts.as_deref().unwrap_or(&whole).iter();
+            for r in parts.map(|r| chrome::clip(*r, whole[0])).filter(|r| r.w > 0) {
+                for y in r.y..r.y + r.h {
+                    let at = (y as usize * buf.w as usize + r.x as usize) * 4;
+                    let n = r.w as usize * 4;
+                    now[at..at + n].copy_from_slice(&all[at..at + n]);
                 }
             }
             s.shown = Some(now);

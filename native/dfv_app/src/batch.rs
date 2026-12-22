@@ -1,18 +1,53 @@
 //! `convert` of many files into one folder (PHASE6_DESIGN 6.5). `args` reads
-//! the command line into a `Batch`, B1 fills in the work; the window's list of
-//! dropped files (B2) uses the same.
-#![allow(dead_code)] // (until B1)
+//! the command line into a `Batch`; the window's list of dropped files (B2)
+//! uses the same.
+//!
+//! 1. What was given is looked through (`find`) and every picture gets the
+//!    name it is to be saved under (`names`) before any is opened. It is
+//!    written under a name of its own and put in place when it is whole.
+//! 2. As many threads as there are cores to work with take the pictures, the
+//!    most work first, so that at the end small ones fill the cores up. Each
+//!    picture is converted as a single `convert` does it, by the same code.
+//!    What it spreads over several cores goes to the process's one pool, which
+//!    all share. (None of these threads is in the pool: what waits for the pool
+//!    must stay out of it, `dfv_engine::work`.)
+//! 3. Before a picture takes its memory it waits at the `gate` until there is
+//!    room for it beside the others. What it takes is worked out from its
+//!    header (`needs`), also where the file has to be decoded to be opened: it
+//!    is only looked at first (`Store::look`). One that had too little because
+//!    it shared is converted again by itself, so every picture comes out as it
+//!    would alone.
+//! 4. A picture that can't be converted is told, and the rest goes on.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
+use std::io::{IsTerminal, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
-use crate::args::Convert;
+use dfv_engine::export::{formats, target};
+use dfv_engine::kinds::KINDS;
+use dfv_engine::paths::long_path;
+use dfv_engine::png::png_decode_work;
+use dfv_engine::{plain_words, worker_count, Budget, Decodes, Doing, Kind, Look, Store};
+
+use crate::args::{Colour, Convert};
+use crate::cmd_convert::{convert, not_built, Done, OneOfMany};
+use crate::cmd_decode::{cancel_asked, name_of};
+use crate::find::{find, Left, Picture};
+use crate::gate::{Gate, Share};
+use crate::names::{Names, Place};
 use crate::trace::Trace;
+use crate::{console, files, json, words, EXIT_CANCELLED, EXIT_DONE, EXIT_FAILED, EXIT_NOT_YET, EXIT_USAGE};
 
 /// `--if-exists`: what to do when a file of the new name is there already.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IfExists {
     Skip,
-    /// Save beside it: "name (2).png".
+    /// Save beside it: "name-2.png".
     Rename,
     /// The only one that may write over a source.
     Replace,
@@ -21,21 +56,495 @@ pub enum IfExists {
 /// `convert <files or folders>... --to KEY --out FOLDER`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Batch {
-    /// Files and folders, as given.
+    /// Files, folders, patterns and lists, as given.
     pub inputs: Vec<OsString>,
     pub out: OsString,
     /// Folders inside the folders too.
     pub recurse: bool,
     pub if_exists: IfExists,
+    /// Tell of each picture in a line of JSON.
+    pub json: bool,
     /// The options for each file; `format` is `--to`'s. Its `input` and
     /// `output` are filled in for each file in turn.
     pub each: Convert,
 }
 
+const MB: u64 = 1 << 20;
+
+/// Pixels that keep one thread busy. Measured with 40 pictures of 0.4 to 11
+/// megapixels to PNG on 28 threads (2026-12-21): 2 and 8 million took about a
+/// tenth longer, 1 million a fifth.
+const PIXELS_A_THREAD: u64 = 4_000_000;
+
+/// The parts of a PC that big pictures take at a time. One big picture can't
+/// fill many cores (a JPEG is unpacked by about four, a PNG made by all): 12 of
+/// 36 and 45 megapixels to PNG on 28 threads took 1.29 s one at a time, 0.87 s
+/// two, 0.74 s three, 0.67 s four and 0.68 s six, which holds 1.4 times the memory.
+const BIG_AT_ONCE: usize = 4;
+
+/// How often a person is told how far it is.
+const TELL_EVERY: Duration = Duration::from_millis(100);
+
+/// What converting a picture takes.
+#[derive(Clone, Copy)]
+struct Needs {
+    share: Share,
+    /// The threads it is converted on.
+    threads: usize,
+}
+
+/// The threads that a picture of `px` pixels is worth, and those it counts for.
+fn threads(px: u64, cores: usize) -> (usize, usize) {
+    let worth = px.div_ceil(PIXELS_A_THREAD).clamp(1, cores as u64) as usize;
+    (worth, worth.min(cores.div_ceil(BIG_AT_ONCE)))
+}
+
+/// What is known of a picture before its memory is taken.
+struct Facts {
+    width: u32,
+    height: u32,
+    /// What the reader takes besides the frame, once and for each thread.
+    decoder: u64,
+    scratch: u64,
+    /// A PNG's takes more the more threads it is given.
+    png: bool,
+    /// Whether its colours may have to be brought to sRGB.
+    colours: bool,
+    /// Whether decoding it keeps several threads busy.
+    spreads: bool,
+}
+
+impl Facts {
+    /// Of a picture that is open. It is decoded at the load.
+    fn of(store: &Store) -> Facts {
+        let h = store.header();
+        let raw = h.width as u64 * h.height as u64 * 3;
+        let decoder = match h.kind {
+            Kind::Heif => raw * 2,
+            // (libjxl's: `dfv_engine`'s `jxl`.)
+            Kind::JpegXl => raw * 5 + 110 * MB,
+            _ => 0,
+        };
+        // (One stored turned is decoded into a frame of its own first, which is
+        // the scratch of most.)
+        let scratch = store.scratch().min(1 << 40) as u64;
+        let decoder = if h.turn > 1 && scratch < raw { decoder + raw } else { decoder };
+        let (png, colours) = (matches!(h.kind, Kind::Png | Kind::Apng), h.icc.is_some());
+        Facts { width: h.width, height: h.height, decoder, scratch, png, colours, spreads: store.spreads() }
+    }
+
+    /// Of one that has to be decoded to be opened. (Its colours aren't told.)
+    fn before(d: &Decodes) -> Facts {
+        let raw = d.width as u64 * d.height as u64 * 3;
+        let decoder = d.bytes.saturating_sub(raw);
+        Facts { width: d.width, height: d.height, decoder, scratch: d.scratch, png: false, colours: true, spreads: d.spreads }
+    }
+}
+
+/// What converting the picture of `f` as `c` says takes, on `cores` cores
+/// or, when only `left` pictures are left, more of them than it is worth.
+/// Measured from 1 to 45 megapixels on 1 to 28 threads (2026-12-21); rather more
+/// than less.
+fn needs(c: &Convert, f: &Facts, cores: usize, left: usize) -> Needs {
+    let raw = f.width as u64 * f.height as u64 * 3;
+    let (w, high) = c.size.unwrap_or(match c.box_ {
+        Some([_, _, w, h]) => (w as u32, h as u32),
+        None => (f.width, f.height),
+    });
+    let out = w as u64 * high as u64 * 3;
+    let (worth, count) = threads(raw.max(out) / 3, cores);
+    // (Its encoder's work is on the pool, which all share.)
+    let count = if f.spreads { count } else { 1 };
+    let threads = worth.max(cores / left.max(1));
+    let png = if f.png { (png_decode_work(threads) as u64).min(raw * 12 / 5) } else { 0 };
+    let decoder = f.decoder + png + f.scratch.max((f.scratch * threads as u64).min(raw));
+    // Another picture made of it, and what the encoder takes.
+    let made = if c.size.is_some() || c.box_.is_some() { out } else { 0 }
+        + if f.colours && c.colour == Colour::Srgb { out } else { 0 };
+    let fmt = formats::save(c.format).expect("looked up before any is opened");
+    let working = fmt.working_memory(out as f64, c.lossless, threads) as u64;
+    let encoder = match fmt.key {
+        "jxl" => working,
+        _ => (4 * MB + out / 8).min(24 * MB) + threads as u64 * (out / 4).min(6 * MB),
+    };
+    let memory = raw + decoder.max(made + encoder) + 2 * MB;
+    // The engine's own reckoning is higher; it wants to see that much and 10/6 of it.
+    let sees = (raw * 4 / 3).max(raw + f.decoder + f.scratch).max(made + working);
+    Needs { share: Share { memory, sees: sees / 6 * 10 + MB, cores: count }, threads }
+}
+
+/// A guess at the pixels in a file of `bytes` bytes, by its extension: what
+/// decides who is first, before any file is opened.
+fn pixels(path: &Path, bytes: u64) -> u64 {
+    let ext = path.extension().map_or_else(String::new, |e| format!(".{}", e.to_string_lossy().to_lowercase()));
+    let kind = KINDS.iter().find(|k| k.exts.contains(&ext.as_str())).map_or("", |k| k.key);
+    let (times, by) = match kind {
+        "webp" | "avif" | "heif" | "jpegxl" => (8, 1),
+        "jpeg" | "jpegxr" => (4, 1),
+        "raw" | "gif" => (1, 1),
+        _ => (1, 2),
+    };
+    bytes.saturating_mul(times) / by
+}
+
+/// How the work on a picture ended, and where it is or should have been.
+enum End {
+    Done(Done, PathBuf),
+    /// A file of its new name is there already.
+    Skipped(PathBuf),
+    /// Ctrl+C came first.
+    NotBegun,
+}
+
+struct Job<'a> {
+    batch: &'a Batch,
+    pictures: &'a [Picture],
+    names: Names<'a>,
+    /// The pictures' numbers, in the order they are begun.
+    order: Vec<usize>,
+    next: AtomicUsize,
+    ended: AtomicUsize,
+    cores: usize,
+    gate: Gate,
+    /// The folders to save in that are there, and whether they took a picture.
+    folders: Mutex<HashMap<PathBuf, bool>>,
+    told: Mutex<Told<'a>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Make `folder` if it isn't there. (Where that fails, saving says why.)
+fn make_folder(folder: &Path) {
+    // One that was removed just before may still be going, while a virus
+    // scanner looks at it: until then Windows denies a new one.
+    for wait in [0, 20, 40, 80, 160, 320] {
+        std::thread::sleep(Duration::from_millis(wait));
+        match std::fs::create_dir_all(long_path(folder)) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+            _ => return,
+        }
+    }
+}
+
+impl Job<'_> {
+    /// One thread's work: the next picture, until there is none.
+    fn work(&self) {
+        while !cancel_asked() {
+            let turn = self.next.fetch_add(1, Ordering::Relaxed);
+            let Some(&i) = self.order.get(turn) else { return };
+            let part = target::part_path(self.names.place(i).path());
+            let end = catch_unwind(AssertUnwindSafe(|| self.one(turn, i, &part))).unwrap_or_else(|_| {
+                // (The writer's own removal of it may not have been reached.)
+                let _ = files::remove(&part);
+                End::Done(Done::failed(EXIT_FAILED, words::BROKE.into()), self.names.place(i).path().into())
+            });
+            self.ended.fetch_add(1, Ordering::Relaxed);
+            lock(&self.told).tell(i, end);
+        }
+    }
+
+    /// Convert picture `i`, written as `part`. `turn`: its place in the order.
+    fn one(&self, turn: usize, i: usize, part: &Path) -> End {
+        let p = &self.pictures[i];
+        let couldnt_save = |to: &Path, e| {
+            let said = words::couldnt_save(&name_of(to), &plain_words(&e, Doing::Save));
+            End::Done(Done::failed(EXIT_FAILED, said), to.into())
+        };
+        let to = match self.names.ready(i) {
+            Ok(Place::Save(to)) => to,
+            Ok(Place::Taken(to)) => return End::Skipped(to),
+            Err(e) => return couldnt_save(self.names.place(i).path(), e),
+        };
+        let folder = to.parent().unwrap_or(&to);
+        let known = lock(&self.folders).get(folder).copied();
+        if known.is_none() {
+            make_folder(folder);
+            lock(&self.folders).entry(folder.into()).or_default();
+        }
+        let tried = known == Some(true);
+        let mut c = self.batch.each.clone();
+        (c.input, c.output) = (p.path.clone().into(), to.clone().into());
+
+        let ram = self.gate.memory();
+        let takes = |f: &Facts| needs(&self.batch.each, f, self.cores, self.order.len() - self.ended.load(Ordering::Relaxed));
+        let (mut opened, wants) = match Store::look(&p.path, Budget { ram, workers: 2 }) {
+            Ok(Look::Opened(store)) => {
+                let wants = takes(&Facts::of(&store));
+                (Some(*store).filter(|_| wants.threads <= 2), wants)
+            }
+            Ok(Look::Decodes(d)) => (None, takes(&Facts::before(&d))),
+            Err(e) => return End::Done(Done::error(&e, Doing::Open, &name_of(&p.path)), to),
+        };
+        let mut share = wants.share;
+        loop {
+            let Some(pass) = self.gate.enter(turn, share) else { return End::NotBegun };
+            c.testing.ram = Some(pass.memory);
+            c.testing.workers = Some(wants.threads);
+            // (One worker alone decodes some JPEGs a little differently, and no
+            // single `convert` has fewer than two.)
+            let budget = Budget { ram: pass.memory, workers: wants.threads.max(2) };
+            let many = OneOfMany { part: part.into(), folder_tried: tried };
+            let done = convert(&c, budget, opened.take(), Some(many), &mut Trace::unread());
+            if done.memory && pass.beside {
+                // It had less memory than there is: now by itself.
+                share = Share::ALL;
+                continue;
+            }
+            drop(pass);
+            if done.saved.is_none() {
+                return End::Done(done, to);
+            }
+            if !tried {
+                lock(&self.folders).insert(folder.into(), true);
+            }
+            return match self.names.put(i, part) {
+                Ok(Place::Save(to)) => End::Done(done, to),
+                Ok(Place::Taken(to)) => End::Skipped(to),
+                Err(e) => couldnt_save(self.names.place(i).path(), e),
+            };
+        }
+    }
+}
+
+/// How far it is, for a person who looks on: a line that is written over and over.
+struct Line {
+    /// When it was last written, and how long it is; None: nobody looks on.
+    shown: Option<(Instant, usize)>,
+}
+
+impl Line {
+    /// Whether it is time for another.
+    fn due(&self) -> bool {
+        self.shown.is_some_and(|(at, _)| at.elapsed() >= TELL_EVERY)
+    }
+
+    /// Put `text` in the place of the last one.
+    fn show(&mut self, text: &str) {
+        if let Some((at, long)) = &mut self.shown {
+            let mut err = std::io::stderr().lock();
+            let _ = write!(err, "\r{text:0$}\r", *long).and_then(|_| err.flush());
+            (*at, *long) = (Instant::now(), text.chars().count());
+        }
+    }
+}
+
+/// What became of the pictures.
+struct Told<'a> {
+    pictures: &'a [Picture],
+    json: bool,
+    /// Pictures to convert, and those done with.
+    all: usize,
+    ended: usize,
+    saved: usize,
+    skipped: usize,
+    bytes: u64,
+    /// Those with more bits a channel than are saved, and the most of them.
+    deep: (usize, u8),
+    failed: Vec<(usize, String)>,
+    warned: Vec<(usize, String)>,
+    line: Line,
+}
+
+impl Told<'_> {
+    /// Picture `i` is done with.
+    fn tell(&mut self, i: usize, end: End) {
+        self.ended += 1;
+        let (how, done, at) = match end {
+            End::NotBegun => return self.ended -= 1,
+            End::Skipped(at) => ("skipped", None, at),
+            End::Done(d, _) if d.exit == EXIT_CANCELLED => return self.ended -= 1,
+            End::Done(d, at) if d.saved.is_some() => ("saved", Some(d), at),
+            End::Done(d, at) => ("failed", Some(d), at),
+        };
+        if self.json {
+            let saved = done.as_ref().and_then(|d| d.saved.as_ref());
+            let number = |n: Option<u64>| n.map_or_else(|| "null".into(), |n| n.to_string());
+            let mut o = json::Obj::new();
+            o.put("in", json::str(&self.pictures[i].path.to_string_lossy()))
+                .put("result", json::str(how))
+                .put("out", json::str(&at.to_string_lossy()))
+                .put("width", number(saved.map(|s| s.width.into())))
+                .put("height", number(saved.map(|s| s.height.into())))
+                .put("bytes", number(saved.map(|s| s.bytes)))
+                .put("warning", json::opt_str(done.as_ref().and_then(|d| d.warning.as_deref())))
+                .put("error", json::opt_str(done.as_ref().filter(|_| saved.is_none()).map(|d| d.said.as_str())));
+            crate::say(&o.line());
+        }
+        match done {
+            None => self.skipped += 1,
+            Some(Done { saved: Some(saved), warning, bits, .. }) => {
+                self.saved += 1;
+                self.bytes += saved.bytes;
+                self.warned.extend(warning.map(|w| (i, w)));
+                if bits > 8 {
+                    self.deep = (self.deep.0 + 1, self.deep.1.max(bits));
+                }
+            }
+            Some(d) => self.failed.push((i, d.said)),
+        }
+        if self.line.due() {
+            self.line.show(&words::so_far(self.ended, self.all, self.failed.len()));
+        }
+    }
+}
+
 /// Convert them all; a bad file is named and the rest goes on. Gives the exit
 /// code: `EXIT_FAILED` when any failed, `EXIT_CANCELLED` after Ctrl+C.
 pub fn run(batch: &Batch, trace: &mut Trace) -> i32 {
-    let _ = (batch, trace);
-    crate::tell(&crate::words::not_yet("convert many pictures at once"));
-    crate::EXIT_NOT_YET
+    let started = Instant::now();
+    let out = PathBuf::from(&batch.out);
+    if let Err((exit, said)) = refused(batch, &out) {
+        crate::tell(&said);
+        return exit;
+    }
+    console::join();
+    let ext = formats::save(batch.each.format).expect("not_built looked it up").ext;
+    let mut line = Line { shown: (!batch.json && std::io::stderr().is_terminal()).then(|| (started, 0)) };
+    let found = find(&batch.inputs, batch.recurse, &out, &mut |n| {
+        if line.due() {
+            line.show(&words::looking(n));
+        }
+    });
+    let stopped = cancel_asked();
+    let names = Names::new(&found.pictures, &out, ext, batch.if_exists);
+    let mut order: Vec<usize> = Vec::new();
+    let mut told = Told {
+        pictures: &found.pictures,
+        json: batch.json,
+        all: found.pictures.len(),
+        ended: 0,
+        saved: 0,
+        skipped: 0,
+        bytes: 0,
+        deep: (0, 8),
+        failed: Vec::new(),
+        warned: Vec::new(),
+        line,
+    };
+    for i in 0..found.pictures.len() {
+        match names.place(i) {
+            _ if cancel_asked() => break,
+            Place::Save(_) => order.push(i),
+            Place::Taken(at) => told.tell(i, End::Skipped(at)),
+        }
+    }
+    order.sort_by_cached_key(|&i| std::cmp::Reverse(pixels(&found.pictures[i].path, found.pictures[i].bytes)));
+
+    let cores = batch.each.testing.workers.unwrap_or_else(worker_count);
+    let job = Job {
+        batch,
+        pictures: &found.pictures,
+        names,
+        next: AtomicUsize::new(0),
+        ended: AtomicUsize::new(0),
+        cores,
+        gate: Gate::new(batch.each.testing.ram, cores),
+        folders: Mutex::default(),
+        told: Mutex::new(told),
+        order,
+    };
+    #[cfg(unix)]
+    dfv_engine::sys::keep_little((job.gate.memory() as f64 * dfv_engine::RAM_SHARE) as u64, cores.min(job.order.len()));
+    std::thread::scope(|s| {
+        // (One that can't be started: the others do its work.)
+        for _ in 1..cores.min(job.order.len()) {
+            let _ = std::thread::Builder::new().spawn_scoped(s, || job.work());
+        }
+        job.work();
+    });
+
+    let mut told = job.told.into_inner().unwrap_or_else(PoisonError::into_inner);
+    // (Stopped while it looked for them: how many there are isn't known.)
+    let cancelled = cancel_asked() && (told.ended < told.all || stopped);
+    let failed = told.failed.len() + found.failed.len();
+    let exit = if cancelled {
+        EXIT_CANCELLED
+    } else if failed > 0 {
+        EXIT_FAILED
+    } else {
+        EXIT_DONE
+    };
+    let seconds = started.elapsed().as_secs_f64();
+    trace.set("out", json::str(&out.to_string_lossy()));
+    trace.set("fmt", json::str(batch.each.format));
+    trace.set("threads", cores.to_string());
+    trace.set("save_s", json::float(Some(seconds)));
+    trace.set("bytes", told.bytes.to_string());
+    if batch.json {
+        for (path, why) in &found.failed {
+            told_apart(path, "failed", Some(why));
+        }
+        for (path, left) in &found.left_out {
+            told_apart(path, left.key(), None);
+        }
+        let mut o = json::Obj::new();
+        o.put("result", json::str(if cancelled { "cancelled" } else { "done" }))
+            .put("saved", told.saved.to_string())
+            .put("failed", failed.to_string())
+            .put("skipped", told.skipped.to_string())
+            .put("left_out", found.left_out.len().to_string())
+            .put("not_begun", (told.all - told.ended).to_string())
+            .put("bytes", told.bytes.to_string())
+            .put("seconds", json::ms(Some(seconds)))
+            .put("exit", exit.to_string());
+        crate::say(&o.line());
+        return exit;
+    }
+    told.line.show("");
+    let line = |i: usize, text: &str| words::of_picture(&found.pictures[i].path.to_string_lossy(), text);
+    told.warned.sort_by_key(|w| w.0);
+    told.failed.sort_by_key(|f| f.0);
+    for (i, warning) in &told.warned {
+        crate::tell(&line(*i, &words::note(warning)));
+    }
+    if told.deep.0 > 0 {
+        crate::tell(&words::note_bits_of_many(told.deep.0, told.deep.1));
+    }
+    for (left, paths) in Left::ALL.map(|l| (l, found.left_out.iter().filter(|(_, was)| *was == l).map(|(p, _)| p).collect::<Vec<_>>())) {
+        if !paths.is_empty() {
+            crate::tell(&words::left_out(left, &paths));
+        }
+    }
+    for (path, why) in &found.failed {
+        crate::tell(&words::of_picture(&path.to_string_lossy(), why));
+    }
+    for (i, said) in &told.failed {
+        crate::tell(&line(*i, said));
+    }
+    crate::say(&words::saved_many(told.saved, &out.to_string_lossy(), told.bytes, seconds));
+    if told.skipped > 0 {
+        crate::say(&words::skipped(told.skipped));
+    }
+    if failed > 0 {
+        crate::say(&words::failed(failed));
+    }
+    if cancelled {
+        crate::tell(&if stopped { words::CANCELLED.into() } else { words::cancelled_many(told.all - told.ended) });
+    }
+    exit
+}
+
+/// Why this can't be begun at all: the exit code and the words.
+fn refused(batch: &Batch, out: &Path) -> Result<(), (i32, String)> {
+    let there = std::fs::metadata(long_path(out));
+    if there.as_ref().is_ok_and(|m| !m.is_dir()) {
+        return Err((EXIT_USAGE, words::usage(&words::out_is_a_file(&out.to_string_lossy()))));
+    }
+    // `--out album.pdf`: one file of many pages (F15) isn't written yet.
+    if let Some(f) = formats::format_for_path(out).filter(|_| there.is_err()) {
+        return Err(match f.key {
+            "pdf" | "tiff" => (EXIT_NOT_YET, words::not_yet("save several pictures as the pages of one file")),
+            _ => (EXIT_USAGE, words::usage(&words::out_is_a_file(&out.to_string_lossy()))),
+        });
+    }
+    not_built(&batch.each).map_or(Ok(()), |said| Err((EXIT_NOT_YET, said)))
+}
+
+/// A line of JSON about something that never was a picture to convert.
+fn told_apart(path: &Path, how: &str, why: Option<&str>) {
+    let mut o = json::Obj::new();
+    o.put("in", json::str(&path.to_string_lossy())).put("result", json::str(how)).put("error", json::opt_str(why));
+    crate::say(&o.line());
 }

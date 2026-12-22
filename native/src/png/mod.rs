@@ -118,7 +118,7 @@ pub unsafe extern "C" fn dfv_png_write(
         } else {
             encode::Options { level: -level, strategy: zl::Z_DEFAULT_STRATEGY, tune: [0; 4], ..opts }
         };
-        let src = encode::Source { ptr: pixels, pitch, w, h };
+        let src = encode::Source { px: filter::Pixels::Rgb8, ptr: pixels, pitch, w, h };
         let hooks = Hooks { cancel: cancel as *const AtomicI32, progress, user };
         // A stop asked for before the call: not even an empty file is made.
         if !hooks.poll(0.0) {

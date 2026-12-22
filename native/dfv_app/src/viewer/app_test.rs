@@ -535,15 +535,15 @@ impl App {
                 format!("{{\"x\":{},\"y\":{}}}", num(px), num(py))
             }
             Op::Dump { overlay } => {
+                self.compose();
                 let overlays = if *overlay { self.overlays() } else { Vec::new() };
-                let Some(buf) = self.buf.as_mut() else {
+                let Some(buf) = self.front() else {
                     return "{\"error\":\"no frame yet\"}".into();
                 };
+                let (w, h, stride) = (buf.w, buf.h, buf.stride());
+                let mut pixels = buf.copy_rect(Rect { x: 0, y: 0, w, h });
                 self.dumps += 1;
                 let path = std::env::temp_dir().join(format!("dfv-dump-{}-{}.bgrx", std::process::id(), self.dumps));
-                let (w, h) = (buf.w, buf.h);
-                let stride = buf.stride();
-                let mut pixels = buf.pixels().to_vec();
                 for (r, px) in &overlays {
                     for j in 0..r.h as usize {
                         let at = (r.y as usize + j) * stride + r.x as usize * 4;

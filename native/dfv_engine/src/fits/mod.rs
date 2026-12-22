@@ -498,7 +498,7 @@ pub fn fits_stretch(info: &Info) -> Shown {
         return Shown::Bytes { invert };
     }
     let (h, w, planes) = (info.height, info.width, info.planes);
-    let step = ((h as f64 * w as f64 * planes as f64 / 2_000_000.0).sqrt() as usize).max(1);
+    let step = sample_step(h, w, planes);
     // data[:planes, ::step, ::step], without the BLANK values
     let mut raw: Vec<&[u8]> = Vec::new();
     for c in 0..planes {
@@ -586,6 +586,27 @@ impl Shown {
 
 // -- _plan_fits and _fits_filler ----------------------------------------------------------
 
+/// What opening and loading the picture takes, for a look (`how::decodes`):
+/// the numbers unpacked from tiles, and what the stretch looks at, which is
+/// gone before the frame comes.
+fn takes(width: usize, height: usize, planes: usize, bitpix: i32, packed: bool) -> Result<(), Error> {
+    let px = width as u128 * height as u128;
+    let held = if packed { px * planes as u128 * (bitpix.unsigned_abs() / 8) as u128 } else { 0 };
+    let step = sample_step(height, width, planes.min(3));
+    let looked_at = height.div_ceil(step) as u128 * width.div_ceil(step) as u128 * planes.min(3) as u128 * 48;
+    crate::how::decodes(width, height, held + looked_at.max(px * 3), scratch(width), true)
+}
+
+/// How far apart the numbers are that the stretch looks at.
+fn sample_step(height: usize, width: usize, planes: usize) -> usize {
+    ((height as f64 * width as f64 * planes as f64 / 2_000_000.0).sqrt() as usize).max(1)
+}
+
+/// A worker's own share: the band's raw numbers as float64, and the stretch's workings.
+fn scratch(width: usize) -> u128 {
+    BAND as u128 * width as u128 * 16
+}
+
 /// `_plan_fits` (imaging.py:1196-1215): None unless the file starts with
 /// `SIMPLE`; then every error is final.
 pub(crate) fn plan_fits(path: &Path, kind: Kind, budget: Budget) -> Result<Option<(Header, Plan)>, Error> {
@@ -603,9 +624,11 @@ pub(crate) fn plan_fits(path: &Path, kind: Kind, budget: Budget) -> Result<Optio
     header.grey = false;
     header.band_h = BAND;
     header.how = format!("{}-bit FITS{}", header.bits, if info.packed { ", unpacked" } else { "" });
+    if info.bitpix != 8 {
+        takes(info.width, info.height, info.planes, info.bitpix, false)?;
+    }
     let shown = fits_stretch(&info);
-    // A worker's own share: the band's raw numbers as float64, and the stretch's workings.
-    let scratch = BAND as u128 * info.width as u128 * 16;
+    let scratch = scratch(info.width);
     Ok(Some((header, Plan::Bands { fill: Box::new(FitsFill { info, shown }), scratch })))
 }
 

@@ -4,14 +4,14 @@
 use std::path::PathBuf;
 
 use super::slot::{Shown, Tool};
-use crate::viewer::render::BackBuffer;
+use crate::viewer::render::{BackBuffer, Rect};
 
 pub struct Dropped {
     pub files: Vec<PathBuf>,
 }
 
 impl Tool for Dropped {
-    fn draw(&mut self, buf: &mut BackBuffer, shown: &Shown) {
-        let _ = (buf, shown);
+    fn draw(&mut self, buf: &mut BackBuffer, part: Rect, shown: &Shown) {
+        let _ = (buf, part, shown);
     }
 }

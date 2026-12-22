@@ -18,6 +18,7 @@
 //! pixels wide, whose slabs are tens of megabytes each, is written by fewer
 //! threads at a time rather than with gigabytes of working memory.
 
+use super::filter::Pixels;
 use super::zl::Sink;
 use super::{filter, huff, zl};
 use crate::cpu::{self, Level};
@@ -121,8 +122,9 @@ impl Default for Options<'_> {
     }
 }
 
-/// 8-bit RGB pixels: `h` rows of `w * 3` bytes, `pitch` bytes apart.
+/// Pixels: `h` rows of `w`, `pitch` bytes apart.
 pub struct Source {
+    pub px: Pixels,
     pub ptr: *const u8,
     pub pitch: isize,
     pub w: usize,
@@ -340,10 +342,10 @@ impl<'a> Worker<'a> {
             grow(&mut self.filtered, n)?;
         }
         if self.scratch.is_none() {
-            self.scratch = Some(filter::Scratch::try_new(stride)?);
+            self.scratch = Some(filter::Scratch::try_new(src.px, stride)?);
         }
         unsafe {
-            filter::filter_slab(self.level, self.o.filter, src.ptr.offset(y0 as isize * src.pitch), src.pitch, stride, rows,
+            filter::filter_slab(self.level, src.px, self.o.filter, src.ptr.offset(y0 as isize * src.pitch), src.pitch, stride, rows,
                                 &mut self.filtered, self.scratch.as_mut().unwrap());
         }
         let adler = zl::adler32(&self.filtered);
@@ -475,7 +477,7 @@ pub fn encode(
     if w == 0 || h == 0 || w > 0x7FFF_FFFF || h > 0x7FFF_FFFF {
         return Err(Stop::Bad("A PNG must be between 1 and 2,147,483,647 pixels on each side."));
     }
-    let stride = w * 3;
+    let stride = w * src.px.size();
     let rows_per = if o.rows_per == 0 { default_rows_per(stride) } else { o.rows_per };
     if (rows_per as u64) * (stride as u64 + 1) >= 1 << 31 {
         return Err(Stop::Bad("This picture is too wide to be saved as a PNG here."));
@@ -495,7 +497,8 @@ pub fn encode(
     let mut ihdr = Vec::new();
     ihdr.extend_from_slice(&(w as u32).to_be_bytes());
     ihdr.extend_from_slice(&(h as u32).to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    ihdr.extend_from_slice(&src.px.header());
+    ihdr.extend_from_slice(&[0, 0, 0]);
     put(&chunk(b"IHDR", &ihdr), &mut stats)?;
     match o.icc {
         Some(icc) if !icc.is_empty() => {

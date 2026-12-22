@@ -110,7 +110,13 @@ fn a_jpeg_without_restart_markers_is_timed_on_the_whole_file_path() {
     // Every band is done when zune finishes: first band = the whole load.
     assert_eq!(list(line, "first_band_ms").len(), 3);
     assert!(num(line, "median_check_ms") >= 0.0, "the check alone is timed: {line}");
-    assert!(num(line, "peak_ws_mb") > 0.0 && num(line, "peak_private_mb") > 0.0);
+    assert!(num(line, "peak_ws_mb") > 0.0);
+    // (Only Windows says how much a process has asked for.)
+    if cfg!(windows) {
+        assert!(num(line, "peak_private_mb") > 0.0);
+    } else {
+        assert_eq!(field(line, "peak_private_mb"), "null");
+    }
 }
 
 #[test]

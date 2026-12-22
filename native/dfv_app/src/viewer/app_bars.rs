@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use super::render::Rect;
+use super::tools::pages::Pages;
 use super::{
     arrows, base_name, chrome, fullscreen, opener, render, text, words, App, BUSY_MS, BUSY_TIMER, FADE_MS,
     FADE_TIMER, REST_TIMER, SLIDE_TIMER, WATCH_TIMER,
@@ -35,6 +36,7 @@ impl App {
     /// 2079) from the picture as it is now; then lay out and draw the strips
     /// that changed and invalidate them. `force`: both strips drawn anew.
     pub(super) fn refresh_chrome(&mut self, force: bool) {
+        let tool_bar = self.tool_bar();
         let t = &mut self.chrome.texts;
         match &self.picture {
             Some(p) => {
@@ -47,6 +49,7 @@ impl App {
                     st.warning().map_or_else(String::new, |w| words::warning(&base_name(&p.store.header().path), &w))
                 };
                 t.zoom = words::zoom_label(Some(self.view.zoom));
+                t.pages = Pages::in_file(p.store.header()).map_or_else(String::new, |p| p.words());
                 if t.bar.visible && !t.bar.busy {
                     t.bar.value = (st.progress() * 100.0).clamp(0.0, 100.0) as u32;
                 }
@@ -54,9 +57,22 @@ impl App {
             None => {
                 t.chip = false;
                 t.warn.clear();
+                t.pages.clear();
                 t.zoom.clear();
             }
         }
+        if let Some(bar) = tool_bar {
+            t.bar = bar;
+        }
+        // "Crop / export" is ticked while its tool is open.
+        t.checked = self.tools.of(words::Act::Crop).is_some();
+        if t.checked != self.bar.checked {
+            self.bar.checked = t.checked;
+            if self.full {
+                self.redraw_bar();
+            }
+        }
+        let t = &mut self.chrome.texts;
         // Under Remote Desktop the busy bar stands still (§12a): no timer.
         t.bar.still = self.remote.on;
         let busy = t.bar.visible && t.bar.busy && !self.remote.on;
@@ -164,9 +180,10 @@ impl App {
         self.rest_timer = on;
     }
 
-    /// `show_arrows`: fade in, for a moment, if there is a picture to page from.
+    /// `show_arrows`: fade in, for a moment, if there is a picture to page from
+    /// (the waiting preview is one too) and no crop box.
     pub(super) fn show_arrows(&mut self) {
-        if self.picture.is_none() {
+        if self.picture.is_none() && self.waiting.is_none() || self.tools.hide_arrows() {
             self.hide_arrows();
             return;
         }
@@ -208,10 +225,10 @@ impl App {
         }
     }
 
-    /// Each shown arrow, drawn over a copy of the back buffer beneath it
+    /// Each shown arrow, drawn over a copy of what is shown beneath it
     /// (client rectangle, BGRX pixels).
     pub(super) fn overlays(&self) -> Vec<(Rect, Vec<u8>)> {
-        let Some(buf) = &self.buf else { return Vec::new() };
+        let Some(buf) = self.front() else { return Vec::new() };
         if !self.frame_made {
             return Vec::new();
         }
@@ -335,8 +352,8 @@ impl App {
 
     /// `_watch_top` (2276-2287): the pointer at the top edge of this screen
     /// (not on a screen above it) with the window in front brings the bar
-    /// down; well below it, it goes back up (not while a box or the open
-    /// dialog is up).
+    /// down; well below it, it goes back up (not while a box, the open dialog
+    /// or a tool's list is up).
     pub(super) fn watch_top(&mut self) {
         if !self.full {
             return;
@@ -348,7 +365,7 @@ impl App {
             if (0..render::scaled(fullscreen::TOP_EDGE, dpi)).contains(&y) && (0..w).contains(&x) && self.is_foreground() {
                 self.slide_bar(true);
             }
-        } else if y > self.bar.h + render::scaled(fullscreen::HIDE_MARGIN, dpi) && !self.modal {
+        } else if y > self.bar.h + render::scaled(fullscreen::HIDE_MARGIN, dpi) && !self.modal && !self.tools.popup() {
             self.slide_bar(false);
         }
     }

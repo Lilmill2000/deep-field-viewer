@@ -23,7 +23,7 @@
 //!   compression=0)", the two fields 0 when the refusal comes before the
 //!   header is read; then Pillow tries (`pil.rs`).
 
-use super::{check_room, later, said, Decoded, Read, Refused, Samples};
+use super::{check_room, fits_room, later, said, Decoded, Read, Refused, Samples};
 use crate::budget::Budget;
 
 const RGB: u32 = 0;
@@ -560,7 +560,8 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
 pub fn checked(data: &[u8], budget: Budget) -> Result<Info, Refused> {
     let info = info(data)?;
     let native = info.samples * if info.embedded.is_some_and(|e| e.wide) { 2 } else { 1 };
-    check_room(info.width, info.height, native, budget, "BMP")?;
+    let check = if bands_read(&info) { fits_room } else { check_room };
+    check(info.width, info.height, native, budget, "BMP")?;
     Ok(info)
 }
 

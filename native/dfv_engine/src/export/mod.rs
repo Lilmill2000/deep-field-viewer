@@ -85,6 +85,12 @@ pub struct Request {
     pub overlap: bool,
     /// Also write the pixels handed to the encoder here, as raw RGB.
     pub dump_pixels: Option<PathBuf>,
+    /// One of many pictures (PHASE6_DESIGN 6.5): the file is written under this
+    /// name (`target::part_path`'s) and left there, for the caller to put in
+    /// its place. (What there is of the name `out` is the caller's affair.)
+    pub part: Option<PathBuf>,
+    /// The folder has just taken another file, so it isn't tried first.
+    pub folder_tried: bool,
 }
 
 impl Request {
@@ -302,12 +308,17 @@ impl Job<'_> {
             target::remove(&self.part);
             return Err(Refusal::Cancelled);
         }
-        let t = Instant::now();
-        target::replace(&self.part, self.out).map_err(Refusal::Words)?;
-        self.phases.replace_ms = Some(ms_since(t));
-        let bytes = std::fs::metadata(long_path(self.out)).map(|m| m.len()).unwrap_or(0);
+        let at = if self.req.part.is_some() {
+            &self.part
+        } else {
+            let t = Instant::now();
+            target::replace(&self.part, self.out).map_err(Refusal::Words)?;
+            self.phases.replace_ms = Some(ms_since(t));
+            self.out
+        };
+        let bytes = std::fs::metadata(long_path(at)).map(|m| m.len()).unwrap_or(0);
         Ok(Saved {
-            path: self.out.to_path_buf(),
+            path: at.to_path_buf(),
             width: self.out_w,
             height: self.out_h,
             ppi: self.ppi,
@@ -416,13 +427,16 @@ fn steps<'a>(h: &'a Header, req: &Request, out: &Path, lossless: bool, ram: Opti
 
     // 7. Threads, the part file, memory.
     let out_file = long_path(out);
-    let part = target::part_path(&out_file);
+    let part = req.part.as_deref().map_or_else(|| target::part_path(&out_file), long_path);
     let raw = out_w as u64 * out_h as u64 * 3;
     let working = spec.working_memory(raw as f64, lossless, req.threads);
 
     // 8. Better to hear now that the file can't go there than after a long
     // encode. (`reading` is None: the picture is held in memory.)
-    target::check_target(out, None).map_err(Refusal::Words)?;
+    if req.part.is_none() {
+        target::check_there(out, None).map_err(Refusal::Words)?;
+    }
+    target::check_folder(out, req.folder_tried).map_err(Refusal::Words)?;
 
     Ok(Steps {
         icc,

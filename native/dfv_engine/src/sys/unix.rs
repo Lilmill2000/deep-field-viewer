@@ -444,6 +444,23 @@ pub fn trim() {
     }
 }
 
+/// `threads` threads are about to work in `memory` bytes: with little of it for
+/// each, Linux' allocator is to keep only small freed blocks (see `trim`), not
+/// those up to 32 MB. (16 threads told 238 MB held 830, and 120 so. With enough
+/// it stays as it is: new memory for each block costs many small pictures time.)
+pub fn keep_little(memory: u64, threads: usize) {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let most = memory / (4 * threads.max(1) as u64);
+        if most < 32 << 20 {
+            // SAFETY: may be called at any time.
+            unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, most.max(1 << 20) as i32) };
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let _ = (memory, threads);
+}
+
 /// The memory this process holds itself, in bytes, without files' pages
 /// (which `memory` counts already).
 #[cfg(target_os = "linux")]

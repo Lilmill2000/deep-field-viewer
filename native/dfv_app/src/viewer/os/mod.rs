@@ -189,7 +189,8 @@ pub enum Event {
     Left,
     /// `delta`: 120 for a notch of the wheel, away from the user.
     Wheel { x: i32, y: i32, delta: i32, mods: Mods },
-    Key { key: Key, mods: Mods },
+    /// `repeat`: the key is still held and the system sends it again.
+    Key { key: Key, mods: Mods, repeat: bool },
     /// The time of `Win::timer` has come.
     Timer(usize),
     /// `Msg::Tool` was posted to it.

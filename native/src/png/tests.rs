@@ -2,6 +2,7 @@
 //! through a from-the-book decoder that knows nothing about slabs; damage is
 //! an error, never wrong pixels.
 
+use super::filter::Pixels;
 use super::scan::Scan;
 use super::*;
 use crate::cpu::{self, Level};
@@ -55,7 +56,11 @@ fn with_pitch(px: &[u8], w: usize, h: usize, pitch: usize) -> Vec<u8> {
 }
 
 fn encode_to_vec(px: &[u8], w: usize, h: usize, pitch: usize, opts: &encode::Options) -> (Vec<u8>, encode::Stats) {
-    let src = encode::Source { ptr: px.as_ptr(), pitch: pitch as isize, w, h };
+    encode_kind(Pixels::Rgb8, px, w, h, pitch, opts)
+}
+
+fn encode_kind(kind: Pixels, px: &[u8], w: usize, h: usize, pitch: usize, opts: &encode::Options) -> (Vec<u8>, encode::Stats) {
+    let src = encode::Source { px: kind, ptr: px.as_ptr(), pitch: pitch as isize, w, h };
     let mut file = Vec::new();
     let mut sink = |b: &[u8]| {
         file.extend_from_slice(b);
@@ -148,17 +153,17 @@ fn zlib_inflate(stream: &[u8], size: usize) -> Vec<u8> {
 }
 
 /// PNG unfiltering straight from the specification, one byte at a time.
-fn unfilter_by_the_book(lines: &[u8], w: usize, h: usize) -> (Vec<u8>, Vec<u8>) {
-    let stride = w * 3;
+fn unfilter_by_the_book(lines: &[u8], w: usize, h: usize, bpp: usize) -> (Vec<u8>, Vec<u8>) {
+    let stride = w * bpp;
     let mut px = vec![0u8; stride * h];
     let mut kinds = Vec::new();
     for y in 0..h {
         let line = &lines[y * (stride + 1)..(y + 1) * (stride + 1)];
         kinds.push(line[0]);
         for i in 0..stride {
-            let a = if i >= 3 { px[y * stride + i - 3] } else { 0 } as i32;
+            let a = if i >= bpp { px[y * stride + i - bpp] } else { 0 } as i32;
             let b = if y > 0 { px[(y - 1) * stride + i] } else { 0 } as i32;
-            let c = if y > 0 && i >= 3 { px[(y - 1) * stride + i - 3] } else { 0 } as i32;
+            let c = if y > 0 && i >= bpp { px[(y - 1) * stride + i - bpp] } else { 0 } as i32;
             let predict = match line[0] {
                 0 => 0,
                 1 => a,
@@ -180,20 +185,31 @@ fn unfilter_by_the_book(lines: &[u8], w: usize, h: usize) -> (Vec<u8>, Vec<u8>) 
 /// Decode a PNG file as a program that has never heard of slabs would.
 /// Returns the pixels and the filter type of every row.
 fn decode_by_the_book(file: &[u8]) -> (usize, usize, Vec<u8>, Vec<u8>) {
+    decode_kind(Pixels::Rgb8, file)
+}
+
+/// The same for a file of another kind: its pixels are the file's bytes.
+fn decode_kind(kind: Pixels, file: &[u8]) -> (usize, usize, Vec<u8>, Vec<u8>) {
     let list = chunks(file);
     let (tag, at, size) = list[0];
     assert_eq!((&tag, size), (b"IHDR", 13));
     let w = u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
     let h = u32::from_be_bytes(file[at + 4..at + 8].try_into().unwrap()) as usize;
-    assert_eq!(file[at + 8..at + 13], [8, 2, 0, 0, 0]);
+    let ihdr = match kind {
+        Pixels::Rgb8 => [8, 2, 0, 0, 0],
+        Pixels::Rgba8 => [8, 6, 0, 0, 0],
+        Pixels::Rgb16 => [16, 2, 0, 0, 0],
+        Pixels::Rgba16 => [16, 6, 0, 0, 0],
+    };
+    assert_eq!(file[at + 8..at + 13], ihdr);
     let mut stream = Vec::new();
     for (tag, at, size) in &list {
         if tag == b"IDAT" {
             stream.extend_from_slice(&file[*at..*at + *size]);
         }
     }
-    let lines = zlib_inflate(&stream, h * (w * 3 + 1));
-    let (px, kinds) = unfilter_by_the_book(&lines, w, h);
+    let lines = zlib_inflate(&stream, h * (w * kind.size() + 1));
+    let (px, kinds) = unfilter_by_the_book(&lines, w, h, kind.size());
     (w, h, px, kinds)
 }
 
@@ -329,8 +345,8 @@ fn the_filter_loops_agree_at_every_cpu_level() {
             let mut want: Option<Vec<u8>> = None;
             for level in cpu::available() {
                 let mut out = vec![0u8; rows * (stride + 1)];
-                let mut sc = filter::Scratch::new(stride);
-                unsafe { filter::filter_slab(level, mode, src.as_ptr(), pitch as isize, stride, rows, &mut out, &mut sc) };
+                let mut sc = filter::Scratch::new(Pixels::Rgb8, stride);
+                unsafe { filter::filter_slab(level, Pixels::Rgb8, mode, src.as_ptr(), pitch as isize, stride, rows, &mut out, &mut sc) };
                 match &want {
                     None => {
                         assert_eq!(level, Level::Sse2);
@@ -339,6 +355,124 @@ fn the_filter_loops_agree_at_every_cpu_level() {
                     Some(w) => assert!(*w == out, "stride {stride} filter {mode}: {level:?} differs from the plain loop"),
                 }
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transparency and 16 bits
+// ---------------------------------------------------------------------------
+
+const RICH: [Pixels; 3] = [Pixels::Rgba8, Pixels::Rgb16, Pixels::Rgba16];
+
+/// Samples as this computer holds them, of noise, flat colour, slopes (over
+/// all 16 bits, or all 8) and repeating texture.
+fn rich_picture(kind: Pixels, w: usize, h: usize, seed: u64) -> Vec<u8> {
+    let mut rng = Rng(seed * 2654435761 + 88172645463325252);
+    let (wide, channels) = match kind {
+        Pixels::Rgb8 => (false, 3),
+        Pixels::Rgba8 => (false, 4),
+        Pixels::Rgb16 => (true, 3),
+        Pixels::Rgba16 => (true, 4),
+    };
+    let mut px = Vec::with_capacity(w * h * kind.size());
+    for i in 0..w * h * channels {
+        let (x, y, c) = (i / channels % w, i / channels / w, i % channels);
+        let v = match (x * 5 / w + y * 5 / h + seed as usize) % 5 {
+            0 => rng.next() as u16,
+            1 => [50_000, 300, 65_535, 0][c],
+            2 => (x * 611 + c * 9_000) as u16,
+            3 => (y * 1_777 + x * 3 + c) as u16,
+            _ => ((x % 7) * 7_000 + (y % 3) * 2_801) as u16 + (rng.next() % 3) as u16,
+        };
+        if wide {
+            px.extend_from_slice(&v.to_ne_bytes());
+        } else {
+            px.push((v >> 8) as u8);
+        }
+    }
+    px
+}
+
+/// Those samples as a PNG has them.
+fn as_filed(kind: Pixels, px: &[u8]) -> Vec<u8> {
+    match kind {
+        Pixels::Rgb8 | Pixels::Rgba8 => px.to_vec(),
+        _ => px.chunks_exact(2).flat_map(|s| u16::from_ne_bytes([s[0], s[1]]).to_be_bytes()).collect(),
+    }
+}
+
+fn rich_round_trip(kind: Pixels, w: usize, h: usize, o: &encode::Options, pad: usize, seed: u64) {
+    let what = format!("{kind:?} {w}x{h} filter {} {:?} rows_per {} pad {pad}", o.filter, o.codec, o.rows_per);
+    let px = rich_picture(kind, w, h, seed);
+    let (row, pitch) = (w * kind.size(), w * kind.size() + pad);
+    let mut spread = vec![0xEEu8; pitch * h];
+    for (to, from) in spread.chunks_exact_mut(pitch).zip(px.chunks_exact(row)) {
+        to[..row].copy_from_slice(from);
+    }
+    let (file, stats) = encode_kind(kind, &spread, w, h, pitch, o);
+    let (dw, dh, decoded, filters) = decode_kind(kind, &file);
+    assert_eq!((dw, dh), (w, h), "{what}");
+    assert!(decoded == as_filed(kind, &px), "{what}: other pixels");
+    // Slabs stand alone here too, and are written down, but the slab reader
+    // knows 8-bit RGB only: it leaves these files to the ordinary one.
+    assert!(filters.iter().step_by(stats.rows_per).all(|k| *k <= 1), "{what}: {filters:?}");
+    let dfsl = chunks(&file).into_iter().find(|c| &c.0 == b"dfSL").expect("dfSL");
+    assert_eq!(file[dfsl.1 + 1..dfsl.1 + 5], (stats.rows_per as u32).to_be_bytes(), "{what}");
+    assert!(matches!(scan::scan(&file), Scan::NotOurs(_)), "{what}");
+}
+
+#[test]
+fn transparency_and_16_bits_come_back_exactly() {
+    for kind in RICH {
+        for filter in 0..=6u8 {
+            for (w, h, rows_per) in [(1, 1, 0), (1, 300, 7), (300, 1, 0), (3, 3, 1), (2, 5, 0)] {
+                rich_round_trip(kind, w, h, &opts(filter, encode::Codec::Auto, rows_per), 0, 1);
+            }
+            for codec in [encode::Codec::Auto, encode::Codec::Huffman, encode::Codec::Zlib, encode::Codec::Stored] {
+                rich_round_trip(kind, 97, 61, &opts(filter, codec, 16), 6, filter as u64);
+            }
+        }
+        // Rows of every length up to and around the steps of the loops.
+        for (n, w) in (1usize..=36).chain([63, 64, 65, 127, 128, 129]).enumerate() {
+            rich_round_trip(kind, w, 9, &opts(filter::ADAPTIVE, encode::Codec::Auto, 4), 2 * (n % 3), n as u64);
+        }
+        // The app's own slab rule; wide and tall; one picture of each sort of zone.
+        for seed in 0..5 {
+            rich_round_trip(kind, 701, 300, &opts(filter::ADAPTIVE, encode::Codec::Auto, 0), 0, seed);
+        }
+        rich_round_trip(kind, 30_011, 3, &opts(filter::ADAPTIVE, encode::Codec::Auto, 0), 0, 5);
+        rich_round_trip(kind, 5, 9_001, &opts(filter::ADAPTIVE, encode::Codec::Auto, 0), 0, 6);
+        for effort in 1..=9 {
+            rich_round_trip(kind, 200, 120, &opts(filter::ADAPTIVE, encode::Codec::Zlib, 32).effort(effort), 0, 9);
+        }
+    }
+}
+
+#[test]
+fn transparency_and_16_bits_are_one_file_on_every_cpu_and_any_threads() {
+    for kind in RICH {
+        for w in [1usize, 2, 5, 8, 11, 16, 21, 33, 64, 65, 700] {
+            let (rows, stride) = (6, w * kind.size());
+            let px = rich_picture(kind, w, rows, w as u64);
+            for mode in 0..=6u8 {
+                let mut want: Option<Vec<u8>> = None;
+                for level in cpu::available() {
+                    let mut out = vec![0u8; rows * (stride + 1)];
+                    let mut sc = filter::Scratch::new(kind, stride);
+                    unsafe { filter::filter_slab(level, kind, mode, px.as_ptr(), stride as isize, stride, rows, &mut out, &mut sc) };
+                    let want = want.get_or_insert_with(|| out.clone());
+                    assert!(*want == out, "{kind:?} {w} filter {mode}: {level:?} differs from the plain loop");
+                }
+            }
+        }
+        // Whatever the threads and the room, the bytes are the same.
+        let (w, h) = (300usize, 2000usize);
+        let px = rich_picture(kind, w, h, 9);
+        let o = encode::Options { threads: 6, ..opts(filter::ADAPTIVE, encode::Codec::Auto, 64) };
+        let (file, _) = encode_kind(kind, &px, w, h, w * kind.size(), &o);
+        for other in [encode::Options { threads: 1, ..o.clone() }, encode::Options { in_flight: 1, ..o.clone() }] {
+            assert!(encode_kind(kind, &px, w, h, w * kind.size(), &other).0 == file, "{kind:?}");
         }
     }
 }
@@ -582,8 +716,8 @@ fn a_slab_of_the_wrong_size_or_filter_is_an_error() {
     let line = w * 3 + 1;
     let px = picture(w, rows, 2);
     let mut lines = vec![0u8; rows * line];
-    let mut sc = filter::Scratch::new(w * 3);
-    unsafe { filter::filter_slab(Level::Sse2, filter::ADAPTIVE, px.as_ptr(), (w * 3) as isize, w * 3, rows, &mut lines, &mut sc) };
+    let mut sc = filter::Scratch::new(Pixels::Rgb8, w * 3);
+    unsafe { filter::filter_slab(Level::Sse2, Pixels::Rgb8, filter::ADAPTIVE, px.as_ptr(), (w * 3) as isize, w * 3, rows, &mut lines, &mut sc) };
     let deflate = |lines: &[u8], last: bool| {
         let mut out = Vec::new();
         huff::deflate_literals(lines, 4096, last, &mut out).unwrap();
@@ -648,7 +782,7 @@ fn unfiltering_matches_the_specification() {
     }
     for top_kind in 0..=4u8 {
         lines[0] = top_kind;
-        let (want, _) = unfilter_by_the_book(&lines, w, h);
+        let (want, _) = unfilter_by_the_book(&lines, w, h, 3);
         let mut out = vec![0u8; h * w * 3];
         unsafe { decode::unfilter_slab(&lines, true, h, w, out.as_mut_ptr(), (w * 3) as isize) }.unwrap();
         assert!(out == want, "first row filter {top_kind}");
@@ -869,7 +1003,7 @@ fn a_write_from_inside_a_progress_callback_keeps_off_the_pool() {
         assert!(inline == pooled.0 && stats.slabs == pooled.1.slabs && stats.lz_slabs == pooled.1.lz_slabs, "{pw} x {ph}");
     }
     let px = picture(90, 400, 3);
-    let src = encode::Source { ptr: px.as_ptr(), pitch: 270, w: 90, h: 400 };
+    let src = encode::Source { px: Pixels::Rgb8, ptr: px.as_ptr(), pitch: 270, w: 90, h: 400 };
     let mut polls = 0;
     let stopped = encode::encode(&src, &opts(filter::ADAPTIVE, encode::Codec::Auto, 8), &mut |_| Ok(()), &mut |_| {
         polls += 1;

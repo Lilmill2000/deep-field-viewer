@@ -1,5 +1,4 @@
 //! SVG and SVGZ, drawn by resvg: item F7 fills this in (PHASE6_DESIGN 5.3).
-#![allow(dead_code)] // (until S4 calls it)
 
 use std::path::Path;
 

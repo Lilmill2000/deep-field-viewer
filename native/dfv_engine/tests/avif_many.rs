@@ -3,6 +3,9 @@
 //! memory.
 
 mod common;
+#[cfg_attr(windows, path = "common/job.rs")]
+#[cfg_attr(not(windows), path = "common/job_linux.rs")]
+mod job;
 
 use common::fixture::{self, load, PLENTY};
 
@@ -10,15 +13,7 @@ use common::fixture::{self, load, PLENTY};
 /// each picture, opened, refused or left unloaded.
 #[test]
 fn many_avifs_leave_nothing_behind() {
-    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
-    let held = || unsafe {
-        let mut handles = 0;
-        GetProcessHandleCount(GetCurrentProcess(), &mut handles).unwrap();
-        let mut m = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
-        assert!(K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb).as_bool());
-        (handles as i64, m.PagefileUsage as i64 >> 10)
-    };
+    let held = || (job::handles() as i64, job::committed() as i64 >> 10);
     // One that ends in the middle of its picture data.
     let whole = std::fs::read(fixture::dir().join("avif_grid.avif")).unwrap();
     let cut = std::env::temp_dir().join(format!("dfv-avif-many-{}.avif", std::process::id()));

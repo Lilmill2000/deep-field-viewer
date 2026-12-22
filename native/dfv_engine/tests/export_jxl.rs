@@ -5,7 +5,8 @@
 //! `export_cancel.rs` cancels it.
 
 mod common;
-#[path = "common/job.rs"]
+#[cfg_attr(windows, path = "common/job.rs")]
+#[cfg_attr(not(windows), path = "common/job_linux.rs")]
 mod job;
 
 use std::path::{Path, PathBuf};
@@ -174,8 +175,9 @@ fn low_memory_child() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS holds no process to a limit")]
 fn memory_that_runs_out_is_an_error_not_an_abort() {
-    let out = Command::new(std::env::current_exe().unwrap())
+    let out = job::felt(&mut Command::new(std::env::current_exe().unwrap()))
         .args(["--exact", "low_memory_child", "--nocapture", "--test-threads=1"])
         .env(CHILD, "1")
         .output()

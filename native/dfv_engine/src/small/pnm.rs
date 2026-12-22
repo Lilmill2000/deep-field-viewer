@@ -17,7 +17,7 @@
 //! "cannot identify image file" (`Refused::Unidentified`). libvips, tried
 //! after, reads no PNM in the app's build.
 
-use super::{check_need, said, Decoded, Read, Refused, Samples};
+use super::{decodes, fits_need, said, Decoded, Read, Refused, Samples};
 use crate::budget::Budget;
 
 const SAFEBLOCK: usize = 1024 * 1024;
@@ -311,8 +311,13 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
         ('L', true) => 4 + 4 + 3 + 6,
         _ => 4 + 4,
     };
-    check_need(w, h, per_pixel, 16, budget, "PPM")?;
     let n = w * h;
+    fits_need(w, h, per_pixel, 16, budget, "PPM")?;
+    let channels = if mode == 'L' { 1 } else { 3 };
+    // What this reader takes: the samples and the frame, or the numbers read,
+    // four bytes each, in a list that doubles as it grows.
+    let each = if plain && mode != '1' { bands * 13 } else { channels * if wide { 2 } else { 1 } };
+    decodes(w, h, n as u128 * (each + 3) as u128)?;
     let start = fp.pos;
     // set_as_raw of too little; the raw decoder's words for a file that
     // ends part-way (what it had not taken: the start of a line).
@@ -375,7 +380,6 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
             Samples::U8(scaled.map(|v| v as u8).collect())
         }
     };
-    let channels = if mode == '1' || mode == 'R' { 3 } else { 1 };
     Ok(Decoded { width: w, height: h, channels, samples, warning: None })
 }
 
@@ -401,7 +405,8 @@ pub(crate) fn read_pf(data: &[u8], budget: Budget) -> Result<(usize, usize, Vec<
         return Err(Refused::Unidentified);
     }
     let (w, h) = (w as usize, h as usize);
-    check_need(w, h, 4 + 4 + 3 + 6, 16, budget, "PPM")?;
+    fits_need(w, h, 4 + 4 + 3 + 6, 16, budget, "PPM")?;
+    decodes(w, h, w as u128 * h as u128 * 8)?;
     let start = fp.pos;
     let line = w * 4;
     let avail = data.len() - start;

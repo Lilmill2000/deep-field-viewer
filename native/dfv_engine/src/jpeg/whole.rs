@@ -345,6 +345,10 @@ impl RowsDone for NoMarks {
 }
 
 impl Whole for WholeJpeg {
+    fn spreads(&self) -> bool {
+        true
+    }
+
     fn decode(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize) -> Result<Option<String>, Error> {
         self.decode_marking(out, cancel, workers, &NoMarks)
     }
@@ -571,6 +575,8 @@ pub struct ScanWalk {
     pub scans: u32,
     /// `FF D9` after the last scan's data.
     pub eoi: bool,
+    /// One past it, or the file's end.
+    pub end: usize,
 }
 
 /// Walk from the first scan's data (`start`) to the end marker: entropy
@@ -579,7 +585,7 @@ pub struct ScanWalk {
 /// DRI, SOS, APPn, COM, ...). A segment that runs past the end, or a
 /// marker cut in half, means the end marker is missing.
 pub fn walk_scans(data: &[u8], start: usize) -> ScanWalk {
-    let mut out = ScanWalk { first_end: data.len(), first_marker: None, scans: 1, eoi: false };
+    let mut out = ScanWalk { first_end: data.len(), first_marker: None, scans: 1, eoi: false, end: data.len() };
     let mut first = true;
     let mut i = start.min(data.len());
     while let Some(n) = data[i..].iter().position(|&b| b == 0xFF) {
@@ -604,6 +610,7 @@ pub fn walk_scans(data: &[u8], start: usize) -> ScanWalk {
         match m {
             0xD9 => {
                 out.eoi = true;
+                out.end = p + 2;
                 break;
             }
             0x01 | 0xD8 => i = p + 2, // markers that stand alone
@@ -636,10 +643,11 @@ mod tests {
         // Scan data with stuffing, restart markers and fill bytes, then EOI.
         let f = b"\x12\xff\x00\x34\xff\xd0\x56\xff\xff\xd1\x78\xff\xd9";
         let w = walk_scans(f, 0);
-        assert_eq!(w, ScanWalk { first_end: 11, first_marker: Some(0xD9), scans: 1, eoi: true });
+        assert_eq!(w, ScanWalk { first_end: 11, first_marker: Some(0xD9), scans: 1, eoi: true, end: 13 });
+        assert_eq!(walk_scans(&[&f[..], b"\0\xff\xd8\xff\xd9"].concat(), 0), w);
         // Cut short: in the data, or in half a marker.
-        assert_eq!(walk_scans(b"\x12\x34\x56", 0), ScanWalk { first_end: 3, first_marker: None, scans: 1, eoi: false });
-        assert_eq!(walk_scans(b"\x12\x34\xff", 0), ScanWalk { first_end: 3, first_marker: None, scans: 1, eoi: false });
+        assert_eq!(walk_scans(b"\x12\x34\x56", 0), ScanWalk { first_end: 3, first_marker: None, scans: 1, eoi: false, end: 3 });
+        assert_eq!(walk_scans(b"\x12\x34\xff", 0), ScanWalk { first_end: 3, first_marker: None, scans: 1, eoi: false, end: 3 });
         assert!(!walk_scans(b"\x12\xff\x00", 0).eoi);
         // Progressive: a DHT, then another scan, then EOI.
         let f = b"\x11\xff\xc4\x00\x04\xaa\xbb\xff\xda\x00\x03\x01\x22\xff\x00\xff\xd9";

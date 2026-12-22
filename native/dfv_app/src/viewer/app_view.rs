@@ -10,6 +10,7 @@ use dfv_engine::Frame;
 use super::bands::Levels;
 use super::os::{self, Msg};
 use super::render::{BackBuffer, Layout, Rect, CANVAS, WINDOW};
+use super::tools::slot::News;
 use super::view::{level_for, Geom, View};
 use super::{
     bands, colour, first, placement, previews, region, remote, render, steps, testctl, trace, App, ACTIVATE_TIMER,
@@ -30,21 +31,24 @@ impl App {
     }
 
     pub(super) fn invalidate(&self, part: Option<Rect>) {
+        if self.tools.any() {
+            self.tools.stale(part);
+        }
         self.win.invalidate(part);
+    }
+
+    /// The strips, the canvas and a tool's panel for a `w` x `h` client area
+    /// now: full screen has no strips (§6.8).
+    fn layout_for(&self, w: i32, h: i32) -> Layout {
+        let l = if self.full { Layout::full(w, h) } else { Layout::new(w, h, self.dpi()) };
+        match self.tools.panel() {
+            Some((_, width)) => l.with_panel(width, self.dpi()),
+            None => l,
+        }
     }
 
     /// A back buffer for the client area as it is now, with the strips and
     /// the canvas in their colours, and no canvas row drawn.
-    /// The strips and the canvas for a `w` x `h` client area now: full
-    /// screen has no strips (§6.8).
-    fn layout_for(&self, w: i32, h: i32) -> Layout {
-        if self.full {
-            Layout::full(w, h)
-        } else {
-            Layout::new(w, h, self.dpi())
-        }
-    }
-
     fn new_buffer(&mut self) -> bool {
         let (w, h) = self.win.client();
         self.layout = self.layout_for(w, h);
@@ -53,7 +57,12 @@ impl App {
         let Some(buf) = self.buf.as_mut() else { return false };
         buf.fill(self.layout.toolbar, WINDOW);
         buf.fill(self.layout.status, WINDOW);
-        buf.fill(self.layout.canvas, CANVAS);
+        let c = self.layout.canvas;
+        if c.w < w {
+            // The panel, and the gap beside it.
+            buf.fill(Rect { x: c.x + c.w, w: w - c.x - c.w, ..c }, WINDOW);
+        }
+        buf.fill(c, CANVAS);
         self.drawn = (0..self.layout.canvas.h.max(0)).map(|_| AtomicBool::new(false)).collect();
         self.fallback = vec![false; self.drawn.len()];
         self.preview_rows = vec![false; self.drawn.len()];
@@ -127,6 +136,9 @@ impl App {
     /// then set anew, else only added to).
     fn render(&mut self, todo: &[AtomicBool], cols: (usize, usize), drawn: &[AtomicBool], whole: bool) {
         let k = self.level();
+        if self.render_frame(todo, cols, drawn, k) {
+            return;
+        }
         self.want_levels_for(k);
         // A picture held reduced (P4-13): levels finer than `top` come from
         // level 0 read again (a region), else the held level stands in.
@@ -284,6 +296,26 @@ impl App {
         let ms = t.elapsed().as_secs_f64() * 1e3;
         self.scale_ms += ms;
         self.last_render_ms += ms;
+    }
+
+    /// Draw canvas rows `todo` from a tool's pixels in place of the picture's,
+    /// if one has any (`Tool::frame`): level `k` halved from them as it is drawn.
+    fn render_frame(&mut self, todo: &[AtomicBool], cols: (usize, usize), drawn: &[AtomicBool], k: u32) -> bool {
+        let screen = self.screen();
+        let (Some(p), Some(buf)) = (&self.picture, self.buf.as_mut()) else { return false };
+        let (w, h) = (p.store.header().width, p.store.header().height);
+        let Some(rgb) = self.tools.frame(w, h) else { return false };
+        let t = Instant::now();
+        let n = w as usize * 3;
+        let rows = move |y0: u32, y1: u32| rgb.get(y0 as usize * n..y1 as usize * n);
+        let src = render::Source::halved(w, h, n, &rows, k);
+        let v = self.view.at_level(k);
+        let stride = buf.stride();
+        let rows_c = todo.iter().filter(|t| t.load(Ordering::Relaxed)).count();
+        let workers = dfv_engine::work::draw_workers(rows_c, cols.1.saturating_sub(cols.0), self.view.zoom);
+        render::draw_canvas_with(&src, &v, buf.pixels(), stride, self.layout.canvas, cols, todo, drawn, workers, screen.as_deref());
+        self.last_render_ms += t.elapsed().as_secs_f64() * 1e3;
+        true
     }
 
     /// P4-13: draw canvas rows `todo` of a picture held reduced, at a level
@@ -536,7 +568,8 @@ impl App {
         // The uncovered rows (and any row whose bands came in meanwhile).
         let rows = self.draw_new_rows();
         let area = self.canvas_rect();
-        if self.remote.on && self.win.scroll(area, sx, sy) {
+        // (What a tool draws doesn't all move with the picture.)
+        if self.remote.on && !self.tools.draw() && self.win.scroll(area, sx, sy) {
             // Under Remote Desktop (§12a): the screen moved itself (a
             // screen-to-screen copy); present the strips it uncovered, the
             // rows drawn anew, and the overlays (moved with the canvas by the
@@ -771,8 +804,10 @@ impl App {
         }
     }
 
+    /// Look for new rows until the load ends. (Once it has ended nothing would
+    /// stop this: the 30 ms of the first frame can be over later than that.)
     pub(super) fn start_bands_timer(&mut self) {
-        if !self.bands_timer {
+        if !self.bands_timer && self.loaded.is_none() {
             self.bands_timer = true;
             self.win.timer(BANDS_TIMER, BANDS_MS);
         }
@@ -948,14 +983,16 @@ impl App {
         self.invalidate(None);
         // The cache's views are made again for this canvas (§9).
         self.cache.set_canvas(self.cache_canvas());
+        self.tell(News::Layout);
         true
     }
 
     pub(super) fn paint(&mut self) {
         let win = self.win;
         let paint = os::Paint::begin(win);
+        self.compose();
         let overlays = self.overlays();
-        let presented = match (&self.buf, self.frame_made) {
+        let presented = match (self.front(), self.frame_made) {
             (Some(buf), true) => {
                 paint.show(buf, &overlays);
                 true
@@ -1075,6 +1112,7 @@ impl App {
             self.invalidate(Some(self.canvas_rect()));
         }
         self.start_levels();
+        self.picture_tools();
         // The preview cache: the picture named at start, read now if it is
         // still coming (never before the first frame, §3.2), or written.
         if let Some(path) = self.pending_path.clone() {
@@ -1110,14 +1148,15 @@ impl App {
 
     /// The window is closed (§10.1): window.ini gets the window's normal
     /// rectangle and maximised state, except in full screen (as Python's
-    /// `closeEvent`) and under `DFV_TEST_SIZE` (a test's window is not the
-    /// user's place).
+    /// `closeEvent`), and what the tools gave for it. Nothing under
+    /// `DFV_TEST_SIZE` (a test's window is not the user's place).
     pub(super) fn save_place(&mut self) {
-        if self.full || self.test_size.is_some() {
+        if self.test_size.is_some() {
             return;
         }
-        if let Some(place) = self.win.place() {
-            let _ = placement::write(&place);
+        let place = if self.full { None } else { self.win.place() };
+        if place.is_some() || !self.tools.given.is_empty() {
+            let _ = placement::write(place.as_ref(), &self.tools.given);
         }
     }
 }

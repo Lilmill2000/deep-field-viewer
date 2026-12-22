@@ -5,8 +5,14 @@
 //! A planner that knows one of these choices asks `asked()` while it plans,
 //! on the thread that opens. So the planners keep their one signature, and
 //! those that leave no choice don't mention it.
+//!
+//! Some files have to be decoded to be opened. One of many (`dfv_app convert`
+//! of a folder) wants to know what that takes before it is taken: a look
+//! (`Store::look`) goes as far as a reader's own check for room and ends there,
+//! in `decodes`.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::error::Error;
 
@@ -48,6 +54,70 @@ pub(crate) fn planning<T>(how: How, plan: impl FnOnce() -> T) -> T {
     planned
 }
 
+/// What opening a file takes that has to be decoded for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Decodes {
+    pub width: u32,
+    pub height: u32,
+    /// The bytes held at the peak of the open or the load, the frame that the
+    /// pixels go to counted in. Rather more than less.
+    pub bytes: u64,
+    /// What each task of the load takes besides (`Plan`'s `scratch`).
+    pub scratch: u64,
+    /// Whether that keeps several threads busy.
+    pub spreads: bool,
+}
+
+/// Where a look puts down what it finds; None: this is no look.
+pub(crate) type Looking = Option<Arc<Mutex<Option<Decodes>>>>;
+
+thread_local! {
+    static LOOKING: RefCell<Looking> = const { RefCell::new(None) };
+}
+
+/// The look on this thread, for a thread that goes on with it.
+pub(crate) fn looking() -> Looking {
+    LOOKING.with(|l| l.borrow().clone())
+}
+
+/// Run `work` as part of the look `looking`.
+pub(crate) fn go_on<T>(looking: Looking, work: impl FnOnce() -> T) -> T {
+    /// (Put back though `work` panics.)
+    struct Was(Looking);
+    impl Drop for Was {
+        fn drop(&mut self) {
+            LOOKING.with(|l| l.replace(self.0.take()));
+        }
+    }
+    let _was = Was(LOOKING.with(|l| l.replace(looking)));
+    work()
+}
+
+/// Run `open`; also what it found out, if it had to decode the file and so
+/// was stopped before that (its own answer means nothing then).
+pub(crate) fn look<T>(open: impl FnOnce() -> T) -> (T, Option<Decodes>) {
+    let found = Arc::new(Mutex::new(None));
+    let opened = go_on(Some(found.clone()), open);
+    let found = *found.lock().unwrap_or_else(PoisonError::into_inner);
+    (opened, found)
+}
+
+/// To be called by a reader before it takes the memory to decode a file that
+/// is only being opened. A look ends here.
+pub(crate) fn decodes(width: usize, height: usize, bytes: u128, scratch: u128, spreads: bool) -> Result<(), Error> {
+    let Some(found) = looking() else { return Ok(()) };
+    let side = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    let long = |n: u128| u64::try_from(n).unwrap_or(u64::MAX);
+    // (At least the pixels as read, 3 bytes each, and the frame.)
+    let bytes = long(bytes.max(width as u128 * height as u128 * 6));
+    let mut found = found.lock().unwrap_or_else(PoisonError::into_inner);
+    // (Another reader's turn, when the first one's refusal wasn't the last word.)
+    if found.is_none_or(|was: Decodes| was.bytes < bytes) {
+        *found = Some(Decodes { width: side(width), height: side(height), bytes, scratch: long(scratch), spreads });
+    }
+    Err(Error::cancelled().final_())
+}
+
 /// The refusal of page `page` (from 0) of a file that has `pages`.
 pub(crate) fn no_such_page(page: u32, pages: u32) -> Error {
     Error::value(format!("This file has no page {}: it ends with page {pages}.", page as u64 + 1))
@@ -64,6 +134,24 @@ mod tests {
         let inside = planning(how, || (asked(), planning(How::default(), asked), asked()));
         assert_eq!(inside, (how, How::default(), how));
         assert_eq!(asked(), How::default());
+    }
+
+    #[test]
+    fn a_look_ends_where_a_reader_would_decode() {
+        assert!(decodes(10, 10, 5, 0, false).is_ok(), "no look: it goes on");
+        let (answer, found) = look(|| {
+            let first = decodes(10, 20, 5, 1, true);
+            // A reader that works on a thread of its own.
+            let with = looking();
+            let second = std::thread::scope(|s| s.spawn(|| go_on(with, || decodes(100, 20, 1 << 80, 0, false))).join().unwrap());
+            (first, second)
+        });
+        assert_eq!((answer.0.unwrap_err().final_, answer.1.is_err()), (true, true));
+        assert_eq!(found, Some(Decodes { width: 100, height: 20, bytes: u64::MAX, scratch: 0, spreads: false }));
+        assert_eq!(look(|| decodes(10, 20, 5, 1, true)).1, Some(Decodes { width: 10, height: 20, bytes: 1200, scratch: 1, spreads: true }));
+        assert_eq!(look(|| 7), (7, None));
+        let _ = std::panic::catch_unwind(|| look(|| panic!("a reader")));
+        assert!(decodes(10, 10, 5, 0, false).is_ok());
     }
 
     #[test]

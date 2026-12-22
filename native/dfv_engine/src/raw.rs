@@ -10,17 +10,18 @@
 //!
 //! What stands in when it can't be developed:
 //! - for data that is cut short or damaged the camera's preview, which is
-//!   whole, then what could be developed. Windows' codec comes last: it shows
-//!   such a file with the bad part made up or in noise, without a word
-//!   (10 of 29 cut samples and a CR2 damaged half-way, 2026-12-21).
-//! - for a variety flashraw doesn't read Windows' codec, then the preview.
+//!   whole, then what could be developed. The system's codec comes last:
+//!   Windows' shows such a file with the bad part made up or in noise, without
+//!   a word (10 of 29 cut samples and a CR2 damaged half-way, 2026-12-21).
+//! - for a variety flashraw doesn't read the system's codec (Linux has none:
+//!   `small::raw_by_system`), then the preview.
 //! - too little memory refuses, with the words of the other whole-file
 //!   readers. An allocation that fails would end the program, so the need is
 //!   checked against free memory first, at open and again at load, where it
 //!   stays promised until the development ends (`room`).
 //!
 //! `DFV_RAW=windows` reads RAW with Windows' codec alone, as before F10: for
-//! one release, should a camera's files come out wrong.
+//! one release, should a camera's files come out wrong. (On Windows only.)
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -41,15 +42,14 @@ use crate::messages;
 use crate::planner::Planned;
 use crate::raw_preview::{find_in, RawPreview};
 use crate::room::Room;
-use crate::small::{self, wic, Decoded, Refused, Samples};
+use crate::small::{self, Decoded, Refused, Samples, SYSTEM};
 use crate::sniff::{is_raw_ext, Kind};
 use crate::store::{Header, Plan, Store, Whole};
 use crate::work::{panic_error, run_tasks};
 use crate::{BAND, RAM_SHARE};
 
-/// The kind can be opened on this system. (Linux and macOS follow once their
-/// comparison with this one is done.)
-pub const READY: bool = cfg!(windows);
+/// The kind can be opened: on every system (P6-S4), as nothing here is any one's own.
+pub const READY: bool = true;
 
 /// The reader's name in the status line.
 pub const HOW: &str = "camera RAW via flashraw";
@@ -95,9 +95,9 @@ fn threads(workers: usize) -> usize {
 /// How often a cancel is looked for while flashraw works.
 const LOOK: Duration = Duration::from_millis(4);
 
-/// Whether RAW goes to flashraw at all (`DFV_RAW=windows`: it does not).
+/// Whether RAW goes to flashraw at all (`DFV_RAW=windows`, on Windows: it does not).
 fn wanted() -> bool {
-    READY && std::env::var_os("DFV_RAW").is_none_or(|v| !v.eq_ignore_ascii_case("windows"))
+    READY && (!cfg!(windows) || std::env::var_os("DFV_RAW").is_none_or(|v| !v.eq_ignore_ascii_case("windows")))
 }
 
 /// The longest side a preview has at least; anything smaller is a thumbnail,
@@ -424,7 +424,7 @@ fn develop(data: &[u8], output: OutputFormat, cancel: &AtomicI32, workers: usize
 /// A planned RAW: its file, and what its header said.
 struct Sensor {
     data: Mapped,
-    /// `Header::path` and the extension Windows' codec is told.
+    /// `Header::path` and the extension the system's codec is told.
     path: PathBuf,
     ext: String,
     look: Look,
@@ -433,6 +433,10 @@ struct Sensor {
 }
 
 impl Whole for Sensor {
+    fn spreads(&self) -> bool {
+        true
+    }
+
     fn decode(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize) -> Result<Option<String>, Error> {
         let w = self.look.width as usize;
         if out.len() != w * self.look.height as usize * 3 {
@@ -497,7 +501,7 @@ impl Sensor {
                     return Ok(Some(flawed.to_string()));
                 }
             } else {
-                match self.by_windows(out, budget) {
+                match self.by_system(out, budget) {
                     Ok(how) => {
                         self.read_by(how);
                         return Ok(damaged.then(|| flawed.to_string()));
@@ -513,14 +517,14 @@ impl Sensor {
         *self.how.lock().unwrap_or_else(|p| p.into_inner()) = Some(how);
     }
 
-    /// Windows' picture, whose edges are a few pixels wider than the
-    /// camera's: its middle.
-    fn by_windows(&self, out: &mut [u8], budget: Budget) -> Result<String, String> {
+    /// The picture of the system's codec. Windows' has edges a few pixels
+    /// wider than the camera's: its middle.
+    fn by_system(&self, out: &mut [u8], budget: Budget) -> Result<String, String> {
         let (w, h) = (self.look.width as usize, self.look.height as usize);
-        let (d, how) = wic::read_wic(&self.data, &self.ext, budget).map_err(words)?;
+        let (d, how) = small::raw_by_system(&self.data, &self.ext, budget).map_err(words)?;
         let over = |have: usize, want: usize| have.checked_sub(want).filter(|&d| d <= (want / 25).max(16));
         let (Some(dx), Some(dy)) = (over(d.width, w), over(d.height, h)) else {
-            return Err(format!("Windows codecs: a picture of {} x {} where the header says {w} x {h}", d.width, d.height));
+            return Err(format!("{SYSTEM}: a picture of {} x {} where the header says {w} x {h}", d.width, d.height));
         };
         let (rgb, _) = small::to_rgb8(&d);
         for (row, have) in out.chunks_exact_mut(w * 3).zip(rgb.chunks_exact(d.width * 3).skip(dy / 2)) {
@@ -579,12 +583,12 @@ fn without_alpha(px: &[u8], out: &mut [u8], w: usize, cancel: &AtomicI32, worker
     })
 }
 
-/// A refusal of Windows' codec in words.
+/// A refusal of the system's codec in words.
 fn words(r: Refused) -> String {
     match r {
         Refused::Later(why) | Refused::Said(why) => why,
-        Refused::Unidentified => "Windows codecs: not known".into(),
-        Refused::Error(e) => format!("Windows codecs: {}", e.reason),
+        Refused::Unidentified => format!("{SYSTEM}: not known"),
+        Refused::Error(e) => format!("{SYSTEM}: {}", e.reason),
     }
 }
 
@@ -597,8 +601,8 @@ fn unreadable(said: Vec<String>) -> Error {
 }
 
 /// The developed picture. (The camera's own JPEG is `Store::open_how`'s
-/// business: it never comes here.) `Ok(None)`: Windows' codec is to read the
-/// file, as before F10.
+/// business: it never comes here.) `Ok(None)`: the system's codec is to read
+/// the file, as before F10.
 pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<Planned>, Error> {
     let mut header = Header::new(path, kind);
     let ext = crate::sniff::extension(&header.file);
@@ -623,6 +627,9 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<Pla
                 let sensor = Sensor { data, path: header.path.clone(), ext, look, how: Mutex::new(None) };
                 return Ok(Some((header, Plan::Whole { decode: Box::new(sensor), scratch })));
             }
+            // (The finished rows are RGBA.)
+            let rows = look.width as u128 * look.height as u128 * 4;
+            crate::how::decodes(look.width as usize, look.height as usize, look.need + rows, 0, true)?;
             let room = Room::take(look.need, &never)?;
             let developed = develop(&data, OutputFormat::Rgba8, &never, budget.workers);
             drop(room);
@@ -666,13 +673,13 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<Pla
                 return as_developed(header, *f, Some(flawed.to_string())).map(Some);
             }
         } else {
-            match wic::read_wic(&data, &ext, budget) {
+            match small::raw_by_system(&data, &ext, budget) {
                 Ok((mut d, how)) if d.width > 0 && d.height > 0 => {
                     header.how = how;
                     d.warning = damaged.then(|| flawed.to_string());
                     return Ok(Some(small::whole_from_decoded(header, d)));
                 }
-                Ok(_) => said.push("Windows codecs: the picture has no pixels".into()),
+                Ok(_) => said.push(format!("{SYSTEM}: the picture has no pixels")),
                 Err(Refused::Error(e)) => return Err(e),
                 Err(other) => said.push(words(other)),
             }

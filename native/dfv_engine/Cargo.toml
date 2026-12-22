@@ -65,10 +65,11 @@ turbojpeg-sys = { version = "=1.2.0", default-features = false, features = ["cma
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
 
+# Windows' own half; nothing outside `cfg(windows)` names it (tests/windows_only.rs).
 # windows 0.60 and later declare their imports through windows-link's
 # `raw-dylib`, so on the GNU target rustc runs `dlltool` (GNU binutils) while
 # building: put %USERPROFILE%\dev-tools\binutils on PATH first.
-[dependencies.windows]
+[target.'cfg(windows)'.dependencies.windows]
 version = "=0.101.0"
 default-features = false
 features = [

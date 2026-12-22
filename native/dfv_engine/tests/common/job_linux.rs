@@ -1,5 +1,7 @@
 //! `job.rs` for Linux: a limit on the addresses this process may use
-//! (`RLIMIT_AS`), as the system's own when it promises no more memory.
+//! (`RLIMIT_AS`), as the system's own when it promises no more memory. macOS
+//! takes such a limit and holds nobody to it: tests of it are left out there.
+#![allow(dead_code)]
 
 /// For as long as the process runs.
 pub struct Job(libc::rlim_t);
@@ -25,9 +27,33 @@ impl Job {
     }
 }
 
+/// `run` such that the limit it sets itself is felt: glibc reserves 64 MB for
+/// each thread's small blocks and keeps large ones for the next time.
+pub fn felt(run: &mut std::process::Command) -> &mut std::process::Command {
+    run.env("GLIBC_TUNABLES", "glibc.malloc.arena_max=1:glibc.malloc.mmap_threshold=131072")
+}
+
 /// What this process uses of it now.
+#[cfg(target_os = "linux")]
 pub fn committed() -> u64 {
     let pages = std::fs::read_to_string("/proc/self/statm").unwrap();
     // SAFETY: asks for a number.
     pages.split(' ').next().unwrap().parse::<u64>().unwrap() * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64
+}
+
+/// (The most it ever had in memory: macOS tells no more without its own calls.)
+#[cfg(target_os = "macos")]
+pub fn committed() -> u64 {
+    peak()
+}
+
+/// The most this process ever had in memory; what it asked for and never
+/// wrote to doesn't count here, as it does on Windows.
+pub fn peak() -> u64 {
+    dfv_engine::sys::peak().unwrap()
+}
+
+/// How many files, pipes and the like it has open.
+pub fn handles() -> usize {
+    std::fs::read_dir("/dev/fd").unwrap().count()
 }

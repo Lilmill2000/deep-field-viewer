@@ -14,14 +14,9 @@ use std::process::Command;
 
 use dfv_engine::{Budget, Error, ErrorKind, Store};
 
-fn peak_private() -> u64 {
-    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-    use windows::Win32::System::Threading::GetCurrentProcess;
-    let mut m = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
-    // SAFETY: this process's pseudo handle and a live struct of the size it says.
-    assert!(unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb) }.as_bool());
-    m.PeakPagefileUsage as u64
-}
+#[cfg_attr(windows, path = "common/job.rs")]
+#[cfg_attr(not(windows), path = "common/job_linux.rs")]
+mod job;
 
 /// A JPEG of three components whose frame header says `w` x `h`, its tables
 /// one code each, its scan 64 zero bytes.
@@ -156,7 +151,7 @@ fn the_memory_held_is_no_more_than_the_plan_says() {
         let e = Store::open(&p, Budget { ram, workers: 4 }).err().expect("opened");
         assert_eq!(e.kind, ErrorKind::TooBig, "{e:?}");
     }
-    let start = peak_private();
+    let start = job::peak();
     assert!(start < 60 * MB, "{} MB for headers alone", start / MB);
 
     // 16-bit grey, upside down: each strip of 1,000 rows is unpacked into 6 MB
@@ -164,13 +159,13 @@ fn the_memory_held_is_no_more_than_the_plan_says() {
     // frame of its own. The budget says how many strips at once.
     let grey = file("grey16.tif", &tiff_of(3000, 8000, 1000, 1, true));
     let one = 3000 * 1000 * 2u64;
-    let start = peak_private();
+    let start = job::peak();
     let mut last = 0;
     for (ram, tasks) in [(265_000_000u64, 2), (64 << 30, 8)] {
         let (frame, scratch) = load(&grey, Budget { ram, workers: 8 }).unwrap_or_else(|e| panic!("ram {ram}: {e:?}"));
         assert_eq!(frame, 72_000_000);
         assert_eq!(scratch, frame + tasks * one, "ram {ram}");
-        let held = peak_private();
+        let held = job::peak();
         assert!(held < start + frame + scratch + 16 * MB, "ram {ram}: {} MB held, planned {}", held / MB, (frame + scratch) / MB);
         assert!(held >= last);
         last = held;
@@ -181,7 +176,7 @@ fn the_memory_held_is_no_more_than_the_plan_says() {
     let start = start.max(60 * MB);
     let (frame, scratch) = load(&tall, Budget { ram: 64 << 30, workers: 8 }).unwrap();
     assert_eq!((frame, scratch), (135_000_000, 0));
-    let held = peak_private();
+    let held = job::peak();
     assert!(held < start + frame + 16 * MB, "{} MB held, planned {}", held / MB, frame / MB);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -194,26 +189,6 @@ const CHILD: &str = "DFV_TEST_TURBO_CHILD";
 fn small_commit_child() {
     if std::env::var_os(CHILD).is_none() {
         return;
-    }
-    #[repr(C)]
-    #[derive(Default)]
-    struct Limits {
-        times: [i64; 2],
-        flags: u32,
-        working_set: [usize; 2],
-        processes: u32,
-        affinity: usize,
-        classes: [u32; 2],
-        io: [u64; 6],
-        process_memory: usize,
-        rest: [usize; 3],
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CreateJobObjectW(attributes: *const u8, name: *const u16) -> isize;
-        fn SetInformationJobObject(job: isize, class: i32, info: *const Limits, size: u32) -> i32;
-        fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
-        fn GetCurrentProcess() -> isize;
     }
     let dir = folder("child");
     let w = |name: &str, bytes: Vec<u8>| {
@@ -231,15 +206,8 @@ fn small_commit_child() {
         // Fits, now that its strips are unpacked straight into the picture.
         w("tall.tif", tiff_of(2000, 20000, 5000, 3, false)),
     ];
-    // SAFETY: a job of this process alone (JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    // class 9), with JOB_OBJECT_LIMIT_PROCESS_MEMORY.
-    unsafe {
-        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        assert_ne!(job, 0);
-        let limits = Limits { flags: 0x100, process_memory: 160 << 20, ..Default::default() };
-        assert_ne!(SetInformationJobObject(job, 9, &limits, std::mem::size_of::<Limits>() as u32), 0);
-        assert_ne!(AssignProcessToJobObject(job, GetCurrentProcess()), 0);
-    }
+    let job = job::Job::of_this_process();
+    job.set(Some(160 << 20));
     assert!(Vec::<u8>::new().try_reserve_exact(200 << 20).is_err(), "the limit does not hold");
     for p in &list {
         let name = p.file_name().unwrap().to_string_lossy();
@@ -259,8 +227,9 @@ fn small_commit_child() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS holds no process to a limit")]
 fn memory_that_runs_out_is_an_error_not_an_abort() {
-    let out = Command::new(std::env::current_exe().unwrap())
+    let out = job::felt(&mut Command::new(std::env::current_exe().unwrap()))
         .args(["--exact", "small_commit_child", "--nocapture", "--test-threads=1"])
         .env(CHILD, "1")
         .output()

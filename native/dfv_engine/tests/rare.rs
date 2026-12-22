@@ -43,6 +43,7 @@
 mod common;
 
 use common::fixture::{self, Want, PLENTY};
+use dfv_engine::rare::jxr;
 use dfv_engine::{messages, ErrorKind, Kind, Store};
 
 const DROPPED: [&str; 11] = [
@@ -59,7 +60,7 @@ const CUT: [&str; 2] = ["jxr_cut.jxr", "jxr_half_rgba_cut.jxr"];
 const SKEWED: [&str; 3] = ["jxr_wpf_bgr555.jxr", "jxr_wpf_bgr565.jxr", "jxr_wpf_bgr101010.jxr"];
 
 fn want(name: &str) -> Want {
-    if DROPPED.contains(&name) || name.starts_with("drop_") {
+    if DROPPED.contains(&name) || name.starts_with("drop_") || !jxr::READY && name.starts_with("jxr_") {
         Want::Dropped
     } else if HEADLINE.contains(&name) {
         Want::Headline
@@ -100,6 +101,7 @@ fn every_jpeg_xr_fixture() {
     every("jxr_", Kind::JpegXr, 34, &skip);
 }
 
+#[cfg(windows)]
 #[test]
 fn a_jpeg_xr_cut_short_is_damaged() {
     // jxr_half_rgba_cut: its alpha plane starts at 12,184 and holds 12,609 bytes
@@ -126,6 +128,7 @@ fn a_jpeg_xr_cut_short_is_damaged() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn a_jpeg_xr_cut_inside_its_directory_is_pythons_unreadable() {
     // jxrlib refuses it, and so does Windows' codec (with E_INVALIDARG, as imagecodecs asks for frame 0)
@@ -139,6 +142,7 @@ fn a_jpeg_xr_cut_inside_its_directory_is_pythons_unreadable() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn the_packed_layouts_jxrlib_skews_are_windows_codecs_pixels() {
     for name in SKEWED {
@@ -255,6 +259,7 @@ fn a_picture_over_the_memory_is_pythons_too_big() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(windows)]
 #[test]
 fn the_jpeg_xr_layouts_windows_does_not_decode_are_named() {
     for (name, layout) in [("jxr_uint8_rgba.jxr", "8-bit RGBA"), ("jxr_float32_rgb.jxr", "32-bit float RGB")] {
@@ -263,17 +268,31 @@ fn the_jpeg_xr_layouts_windows_does_not_decode_are_named() {
     }
 }
 
+/// Off Windows: the words say that it is this system that lacks the reader.
+#[cfg(not(windows))]
+#[test]
+fn jpeg_xr_is_refused_by_the_systems_name() {
+    let err = Store::open(&fixture::dir().join("jxr_uint8_rgb.jxr"), PLENTY).err().unwrap();
+    let system = if cfg!(target_os = "macos") { "macOS" } else { "Linux" };
+    assert_eq!(err.reason, messages::not_here_yet("JPEG XR", system, "only Windows brings a codec for them"));
+    assert!(err.final_ && !err.needs_fallback, "{err:?}");
+}
+
 #[test]
 fn every_dropped_kind_is_identified_and_told_so() {
     let list = fixture::named(&["drop_"]);
     assert!(list.len() >= 14, "{}", list.len());
     for (name, e) in &list {
+        // (One that has its reader by now is that reader's tests' to check.)
+        let kind = dfv_engine::identify(&fixture::dir().join(name)).unwrap();
+        if kind.and_then(dfv_engine::kinds::of).is_some_and(|r| r.ready()) {
+            continue;
+        }
         let err = Store::open(&fixture::dir().join(name), PLENTY).err().unwrap_or_else(|| panic!("{name} opened"));
         assert!(err.reason.contains(messages::DROPPED_WORDS) && err.final_ && !err.needs_fallback, "{name}: {err}");
         // The engine's kind is Python's, or for Pillow's kinds the one Pillow names.
-        let py = e.at("kind").str();
-        let ours = dfv_engine::identify(&fixture::dir().join(name)).unwrap();
-        match py {
+        let ours = kind;
+        match e.at("kind").str() {
             Some("pillow") => assert!(ours.is_some_and(|k| k.dropped()), "{name}: {ours:?}"),
             Some(k) => assert_eq!(ours.map(|o| o.as_str()), Some(k), "{name}"),
             None => panic!("{name}: Python did not identify it"),

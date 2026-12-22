@@ -56,6 +56,7 @@ impl Obj {
     }
 
     /// Add `key` with `value`, already written as JSON.
+    #[inline(never)] // (247 callers in the test pipe alone)
     pub fn put(&mut self, key: &'static str, value: String) -> &mut Obj {
         self.0.push((key, value));
         self

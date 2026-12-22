@@ -5,7 +5,6 @@
 //! samples that are not square. The camera files of dfv-bench-data (22 CC0
 //! files of 11 makers in `raw`, and the corpus' photo.CR2) run where they
 //! are: size, turn, 16 bits, cut and damaged data, highlights.
-#![cfg(windows)] // (`raw::READY`)
 
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -12,6 +12,7 @@ use super::app_events::update;
 use super::opener::{Opener, Trigger};
 use super::os::{self, Win};
 use super::render::Layout;
+use super::tools::slot::Tools;
 use super::trace::{Clock, Tracer};
 use super::view::View;
 use super::{
@@ -278,11 +279,8 @@ impl Start {
 
     /// The window is gone and its message loop over.
     pub(super) fn end(&self) {
-        // A load still running is told to stop; the process ends right after.
-        let tracer = APP.with(|a| a.borrow_mut().take()).and_then(|mut app| {
-            if let Some(p) = app.picture.take() {
-                app.retire_picture(p);
-            }
+        // The process ends right after.
+        let tracer = put_away().and_then(|mut app| {
             let t = app.tracer.take();
             // The pictures are left for the OS to free.
             std::mem::forget(app);
@@ -300,6 +298,20 @@ impl Start {
             t.finish(Duration::from_millis(500));
         }
     }
+}
+
+/// The viewer's state, taken out for good: its tools have gone (`Drop`: they
+/// stop their threads), and a load still running is told to stop.
+fn put_away() -> Option<App> {
+    // (Nothing is borrowed while they go; the topmost first.)
+    while let Some(Some(tool)) = with_app(|a| a.tools.open.pop()) {
+        drop(tool);
+    }
+    let mut app = APP.with(|a| a.borrow_mut().take())?;
+    if let Some(p) = app.picture.take() {
+        app.retire_picture(p);
+    }
+    Some(app)
 }
 
 impl App {
@@ -342,6 +354,7 @@ impl App {
             buf: None,
             spare: None,
             layout: Layout::new(0, 0, 96),
+            tools: Tools::default(),
             drawn: Vec::new(),
             resets_seen: 0,
             frame_made: false,
@@ -464,6 +477,7 @@ impl Start {
 #[cfg(test)]
 pub(super) struct Viewer {
     pub(super) win: Win,
+    start: Start,
     _alone: std::sync::MutexGuard<'static, ()>,
 }
 
@@ -497,7 +511,12 @@ impl Viewer {
         start.before_show(win, || client);
         showing();
         start.shown(win, activated);
-        Viewer { win, _alone: alone }
+        Viewer { win, start, _alone: alone }
+    }
+
+    /// What `win32::run` does last. (What is left of the viewer is never freed.)
+    pub(super) fn run_out(self) {
+        self.start.end();
     }
 
     /// The viewer's state, between two events.
@@ -548,11 +567,9 @@ impl Drop for Viewer {
     fn drop(&mut self) {
         // Its threads' messages are refused from here on.
         self.win.gone();
-        if let Some(mut app) = APP.with(|a| a.borrow_mut().take()) {
+        // (As `Start::end`, but its pictures' files are to be free.)
+        if let Some(app) = put_away() {
             app.cache.drop_all();
-            if let Some(p) = app.picture.take() {
-                app.retire_picture(p);
-            }
         }
         super::bands::POSTED.store(false, std::sync::atomic::Ordering::Release);
         super::PREVIEWS_IN.lock().unwrap_or_else(|p| p.into_inner()).clear();

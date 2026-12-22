@@ -20,7 +20,10 @@ mod cmd_formats;
 mod cmd_info;
 mod console;
 mod files;
+mod find;
+mod gate;
 mod json;
+mod names;
 mod trace;
 // (The window is Windows' only until L5 has it compile everywhere.)
 #[cfg(windows)]

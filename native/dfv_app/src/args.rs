@@ -251,7 +251,7 @@ impl Opt {
             Opt::Trace => cmd != Cmd::Formats,
             // (`decode` takes the file to write, `convert` "preview".)
             Opt::Raw => matches!(cmd, Cmd::Decode | Cmd::Convert),
-            Opt::Json => matches!(cmd, Cmd::Info | Cmd::Formats),
+            Opt::Json => cmd != Cmd::Decode,
             _ => cmd == Cmd::Convert,
         }
     }
@@ -560,17 +560,26 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Usage
             if files.is_empty() {
                 return Err(Usage(words::convert_needs_any()));
             }
+            // (A variable of a script that isn't set, not the current folder.)
+            if out.is_empty() {
+                return Err(Usage(words::needs_value("--out")));
+            }
+            if files.iter().any(|f| f.is_empty()) {
+                return Err(Usage(words::unexpected_argument("")));
+            }
             return Ok(Command::Batch(Batch {
                 inputs: files,
                 out,
                 recurse: given.recurse,
                 // (Loses nothing: no file is written over, none is left out.)
                 if_exists: given.if_exists.unwrap_or(IfExists::Rename),
+                json: given.json,
                 each: given.convert(OsString::new(), OsString::new(), format)?,
             }));
         }
         (None, None) if given.recurse => return Err(Usage(words::many_only("--recurse"))),
         (None, None) if given.if_exists.is_some() => return Err(Usage(words::many_only("--if-exists"))),
+        (None, None) if given.json && cmd == Cmd::Convert => return Err(Usage(words::many_only("--json"))),
         (None, None) => {}
         _ => return Err(Usage(words::to_and_out())),
     }
@@ -924,7 +933,8 @@ mod tests {
     fn many_files() {
         let b = batch(&["convert", "a.tif", "folder", "--to", "PNG", "--out", "o", "c.jpg"]);
         assert_eq!((b.inputs, b.out), (vec![os("a.tif"), os("folder"), os("c.jpg")], os("o")));
-        assert_eq!((b.recurse, b.if_exists), (false, IfExists::Rename));
+        assert_eq!((b.recurse, b.if_exists, b.json), (false, IfExists::Rename, false));
+        assert!(batch(&["convert", "a", "--to", "png", "--out", "o", "--json"]).json);
         // Each file is saved as a single `convert` without options saves it.
         assert_eq!(b.each, Convert { input: os(""), output: os(""), ..convert(&["convert", "a", "b.png"]) });
 
@@ -1013,7 +1023,6 @@ mod tests {
             (&["convert", "a", "b.png", "--bogus"][..], "--bogus"),
             (&["convert", "a", "b.png", "-q"], "-q"),
             (&["convert", "a", "b.png", "--quality=5"], "--quality=5"),
-            (&["convert", "a", "b.png", "--json"], "--json"),
             (&["info", "a", "--quality", "5"], "--quality"),
             (&["info", "a", "--page", "2"], "--page"),
             (&["decode", "a", "--raw", "o", "--depth", "8"], "--depth"),
@@ -1205,9 +1214,12 @@ mod tests {
             (&["convert", "a", "b", "--to", "png"][..], "--to and --out go together: a format, and a folder to save in"),
             (&["convert", "a", "b.png", "--out", "o"], "--to and --out go together: a format, and a folder to save in"),
             (&["convert", "a", "b.png", "--recurse"], "--recurse needs --to and --out"),
+            (&["convert", "a", "b.png", "--json"], "--json needs --to and --out"),
             (&["convert", "a", "b.png", "--if-exists", "skip"], "--if-exists needs --to and --out"),
             (&["convert", "a", "--to", "png", "--out", "o", "--format", "png"], "--format and --to can't be used together"),
             (&["convert", "--to", "png", "--out", "o"], "convert needs pictures or folders to read"),
+            (&["convert", "a", "--to", "png", "--out", ""], "--out needs a value"),
+            (&["convert", "a", "", "--to", "png", "--out", "o"], "unexpected argument ''"),
             (&["convert", "a", "--to", "png", "--out", "o", "--subsampling", "420"], "--subsampling is for JPEG only"),
             (&["convert", "a", "b.png", "--test-webp-refuse"], "--test-webp-refuse is for WebP only"),
         ] {

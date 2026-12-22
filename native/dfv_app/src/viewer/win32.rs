@@ -121,12 +121,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // (Test only: `modifiers` says Ctrl is down, for keys posted by
             // the test, which do not change the key state.)
             let ctrl = ctrl || with_app(|a| a.ctrl_override) == Some(true);
-            if key_of(wp.0 as u16, ctrl).is_some_and(|k| app_events::key(win, k, Mods { shift, ctrl })) {
+            if key_of(wp.0 as u16, ctrl).is_some_and(|k| app_events::key(win, k, Mods { shift, ctrl }, repeats(lp))) {
                 return LRESULT(0);
             }
         }
         WM_CHAR => {
-            if typed(wp.0 as u32).is_some_and(|k| app_events::key(win, k, Mods::default())) {
+            if typed(wp.0 as u32).is_some_and(|k| app_events::key(win, k, Mods::default(), repeats(lp))) {
                 return LRESULT(0);
             }
         }
@@ -184,6 +184,12 @@ pub(super) fn keys_held() -> Mods {
     // SAFETY: no arguments.
     let down = |vk: u16| unsafe { GetKeyState(vk as i32) } < 0;
     Mods { shift: down(VK_SHIFT.0), ctrl: down(VK_CONTROL.0) }
+}
+
+/// A WM_KEYDOWN or WM_CHAR is of a key that is still held (bit 30 of lParam:
+/// it was down before).
+pub(super) fn repeats(lp: LPARAM) -> bool {
+    lp.0 & 1 << 30 != 0
 }
 
 /// Signed coordinates of a mouse message's lParam.
@@ -288,6 +294,7 @@ mod tests {
 
     use super::super::app_start::{pictures, Viewer};
     use super::super::os::Cursor;
+    use super::super::tools::slot_tests::dummy;
     use super::*;
 
     #[test]
@@ -373,6 +380,22 @@ mod tests {
         // WM_CHAR.
         send(WM_CHAR, '1' as usize, 0);
         assert_eq!(zoom(), 1.0);
+        send(WM_CHAR, 'f' as usize, 0);
+        assert_eq!(zoom(), fit);
+        // A key held: a tool is told so (bit 30 of lParam), the viewer does the
+        // same again.
+        let (tool, hears) = dummy(|_| ());
+        let id = v.app(|a| a.open_tool(tool));
+        hears.borrow_mut().heard.clear();
+        for lp in [0x004E_0001, 0x404E_0001] {
+            send(WM_CHAR, '+' as usize, lp);
+        }
+        for lp in [0x014B_0001, 0x414B_0001] {
+            assert_eq!(send(WM_KEYDOWN, VK_LEFT.0 as usize, lp), 0);
+        }
+        assert_eq!(hears.borrow().heard, ["Char('+')", "Char('+') again", "Left", "Left again"]);
+        assert!((zoom() - fit * 2.25).abs() < 1e-9);
+        v.app(|a| a.close_tool(id));
         send(WM_CHAR, 'f' as usize, 0);
         assert_eq!(zoom(), fit);
         // The wheels: the vertical one's sign, the horizontal one's turned.

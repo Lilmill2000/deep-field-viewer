@@ -19,6 +19,7 @@
 //! Run `.venv\Scripts\python.exe native\dfv_engine\tests\fixtures\make.py`
 //! first. The corpus photos (photo.CR2, photo.heic) are compared with
 //! `bench\engine_compare.py`; photo.heic's boxes are checked in `heic.rs`.
+#![cfg(windows)]
 
 mod common;
 

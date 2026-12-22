@@ -6,6 +6,8 @@
 //! column of the usual width still shows everything. Only what is wider than
 //! the whole column by itself is cut.
 
+use super::edit::{follow, shown};
+use super::focus::let_go_lost;
 use super::style::Style;
 use super::{Control, Letters, Node, Tree};
 use crate::viewer::render::Rect;
@@ -56,6 +58,8 @@ pub fn place(tree: &mut Tree, area: Rect, style: &Style, letters: &dyn Letters) 
     tree.view = Rect { w: area.w.max(0), h: area.h.max(0), ..area };
     tree.height = end + m - area.y;
     tree.scroll_to(tree.scroll);
+    let_go_lost(tree);
+    follow(tree, style, letters);
 }
 
 /// `words` in lines of at most `width` pixels: broken where they say so, at
@@ -225,8 +229,9 @@ impl Placer<'_> {
             Control::Combo { items, .. } => {
                 narrows(items.iter().map(|s| wide(s)).max().unwrap_or(0) + field, COMBO_LEAST)
             }
+            Control::Field { digits, .. } => fixed(wide(&"0".repeat(*digits as usize)) + 2 * self.px(FIELD_PAD)),
             Control::Number { min, max, decimals, suffix, .. } => {
-                let of = |v: f64| wide(&format!("{v:.*}{suffix}", *decimals as usize));
+                let of = |v: f64| wide(&(shown(v, *decimals) + suffix));
                 fixed(of(*min).max(of(*max)) + field)
             }
             Control::Slider { .. } | Control::Progress { .. } => narrows(self.px(BAR), BAR_LEAST),
@@ -248,7 +253,7 @@ impl Placer<'_> {
                 lines(w - box_side(self.style, self.letters) - self.px(TICK_GAP)) + 2 * self.px(TITLE_PAD)
             }
             Control::Progress { .. } => self.px(12.0),
-            Control::Button | Control::Combo { .. } | Control::Number { .. } | Control::Slider { .. } => self.field(),
+            Control::Button | Control::Combo { .. } | Control::Field { .. } | Control::Number { .. } | Control::Slider { .. } => self.field(),
         }
     }
 }

@@ -139,6 +139,7 @@ impl Look {
     fn row_at<T: Sample>(&self, level: i32, y: &[T], uv: &[i16], out: &mut [u8]) {
         let w = y.len();
         assert!(uv.len() >= 2 * if self.across.is_some() { w.div_ceil(2) + 2 } else { w } && out.len() >= 3 * w);
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut x = 0;
         #[cfg(target_arch = "x86_64")]
         // SAFETY: the CPU has the instructions of `level`; the lengths were checked above.

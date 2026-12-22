@@ -156,6 +156,7 @@ impl Look {
         let w = y.len();
         assert!(w % 2 == 0 || uv.len() >= 2 * (w / 2 + 3));
         assert!(uv.len() >= 2 * (w / 2 + 2) && out.len() >= 3 * w);
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut x = 0;
         #[cfg(target_arch = "x86_64")]
         // SAFETY: the CPU has the instructions of `level`; the lengths were checked above.

@@ -31,6 +31,12 @@ pub const WINDOW: [u8; 3] = [37, 37, 40];
 /// Toolbar and status bar heights in logical px (PHASE3_DESIGN §6.5).
 pub const TOOLBAR_H: f64 = 31.0;
 pub const STATUS_H: f64 = 29.0;
+/// Beside a panel (1.1.0's window, probed 2026-12-21): the gap between it and
+/// the canvas, what the canvas keeps when the window is too narrow for both,
+/// and what the panel keeps when there is not even room for that.
+const PANEL_GAP: f64 = 6.0;
+const CANVAS_LEAST: f64 = 320.0;
+const PANEL_LEAST: f64 = 68.0;
 
 /// A rectangle in client pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,6 +55,8 @@ pub struct Layout {
     pub toolbar: Rect,
     pub canvas: Rect,
     pub status: Rect,
+    /// A tool's panel at the right of the canvas; empty while none is open.
+    pub panel: Rect,
 }
 
 /// A logical length at `dpi`, rounded to whole device px.
@@ -65,6 +73,7 @@ impl Layout {
             toolbar: Rect { x: 0, y: 0, w, h: tb },
             canvas: Rect { x: 0, y: tb, w, h: h - tb - sb },
             status: Rect { x: 0, y: h - sb, w, h: sb },
+            panel: Rect::default(),
         }
     }
 
@@ -72,7 +81,21 @@ impl Layout {
     /// whole client area (the slide-down bar is drawn over it).
     pub fn full(w: i32, h: i32) -> Layout {
         let (w, h) = (w.max(0), h.max(0));
-        Layout { toolbar: Rect { x: 0, y: 0, w, h: 0 }, canvas: Rect { x: 0, y: 0, w, h }, status: Rect { x: 0, y: h, w, h: 0 } }
+        let (toolbar, status) = (Rect { x: 0, y: 0, w, h: 0 }, Rect { x: 0, y: h, w, h: 0 });
+        Layout { toolbar, canvas: Rect { x: 0, y: 0, w, h }, status, panel: Rect::default() }
+    }
+
+    /// The same with a panel `width` logical px wide at the right, as high as
+    /// the canvas, which gives it the room. In a window too narrow for that it
+    /// is the panel that gets narrower, until the canvas has 320 px: as in
+    /// 1.1.0, whose window can't be made narrower than 394 then. This one can,
+    /// and there the canvas gives way after all.
+    pub fn with_panel(self, width: f64, dpi: u32) -> Layout {
+        let c = self.canvas;
+        let room = (c.w - scaled(PANEL_GAP, dpi)).max(0);
+        let least = scaled(PANEL_LEAST.min(width), dpi);
+        let w = scaled(width, dpi).min(room - scaled(CANVAS_LEAST, dpi)).max(least).min(room);
+        Layout { canvas: Rect { w: room - w, ..c }, panel: Rect { x: c.x + c.w - w, w, ..c }, ..self }
     }
 }
 
@@ -129,6 +152,21 @@ impl BackBuffer {
                 p.copy_from_slice(&px);
             }
         }
+    }
+
+    /// `part` (inside the buffer) as it is in `from`, a buffer of the same size.
+    pub fn copy_from(&mut self, from: &BackBuffer, part: Rect, workers: usize) {
+        assert!(self.w == from.w && self.h == from.h, "buffers of one size");
+        let (stride, n) = (self.stride(), part.w.max(0) as usize * 4);
+        // SAFETY: the memory holds w * h * 4 bytes, and is another's than ours.
+        let all = unsafe { std::slice::from_raw_parts(from.bits, from.stride() * from.h as usize) };
+        let base = self.pixels().as_mut_ptr() as usize;
+        in_rows(part.h.max(0) as usize, workers, &|y| {
+            let at = (part.y as usize + y) * stride + part.x as usize * 4;
+            let row = &all[at..at + n];
+            // SAFETY: as much as was read, at the same place; each row is one task's only.
+            unsafe { std::slice::from_raw_parts_mut((base + at) as *mut u8, n) }.copy_from_slice(row);
+        });
     }
 
     /// The pixels of `r` (inside the buffer), rows packed (`r.w * 4` bytes each).
@@ -352,43 +390,48 @@ pub fn shift_into(src: &[u8], dst: &mut [u8], stride: usize, canvas: Rect, sx: i
     let gone = sx.abs() >= cw || sy.abs() >= ch;
     let (dx0, dx1) = (sx.max(0), cw + sx.min(0));
     let base = dst.as_mut_ptr() as usize;
+    in_rows(rows_total, workers, &|r| {
+        // SAFETY: row r of `dst`, written by this task only.
+        let out = unsafe { std::slice::from_raw_parts_mut((base + r * stride) as *mut u8, stride) };
+        let inp = &src[r * stride..(r + 1) * stride];
+        let y = r as i32 - canvas.y;
+        if y < 0 || y >= ch {
+            out.copy_from_slice(inp);
+            return;
+        }
+        out[..cx0].copy_from_slice(&inp[..cx0]);
+        out[cx1..].copy_from_slice(&inp[cx1..]);
+        let from = y - sy;
+        let fill = |o: &mut [u8]| {
+            for p in o.chunks_exact_mut(4) {
+                p.copy_from_slice(&px);
+            }
+        };
+        if gone || from < 0 || from >= ch {
+            fill(&mut out[cx0..cx1]);
+            return;
+        }
+        let fr = &src[(canvas.y + from) as usize * stride..][..stride];
+        let (a, b) = (cx0 + dx0 as usize * 4, cx0 + dx1 as usize * 4);
+        // Destination x comes from x - sx.
+        let at = (a as isize - sx as isize * 4) as usize;
+        out[a..b].copy_from_slice(&fr[at..at + (b - a)]);
+        fill(&mut out[cx0..a]);
+        fill(&mut out[b..cx1]);
+    });
+}
+
+/// `row(y)` for each y below `rows`, once, on up to `workers` threads.
+fn in_rows(rows: usize, workers: usize, row: &(dyn Fn(usize) + Sync)) {
     let next = AtomicUsize::new(0);
     const ROWS: usize = 16;
-    let chunks = rows_total.div_ceil(ROWS);
+    let chunks = rows.div_ceil(ROWS);
     let work = || loop {
         let c = next.fetch_add(1, Ordering::Relaxed);
         if c >= chunks {
             break;
         }
-        for r in c * ROWS..((c + 1) * ROWS).min(rows_total) {
-            // SAFETY: row r of `dst`, written by this task only (chunks are handed out once).
-            let out = unsafe { std::slice::from_raw_parts_mut((base + r * stride) as *mut u8, stride) };
-            let inp = &src[r * stride..(r + 1) * stride];
-            let y = r as i32 - canvas.y;
-            if y < 0 || y >= ch {
-                out.copy_from_slice(inp);
-                continue;
-            }
-            out[..cx0].copy_from_slice(&inp[..cx0]);
-            out[cx1..].copy_from_slice(&inp[cx1..]);
-            let from = y - sy;
-            let fill = |o: &mut [u8]| {
-                for p in o.chunks_exact_mut(4) {
-                    p.copy_from_slice(&px);
-                }
-            };
-            if gone || from < 0 || from >= ch {
-                fill(&mut out[cx0..cx1]);
-                continue;
-            }
-            let fr = &src[(canvas.y + from) as usize * stride..][..stride];
-            let (a, b) = (cx0 + dx0 as usize * 4, cx0 + dx1 as usize * 4);
-            // Destination x comes from x - sx.
-            let at = (a as isize - sx as isize * 4) as usize;
-            out[a..b].copy_from_slice(&fr[at..at + (b - a)]);
-            fill(&mut out[cx0..a]);
-            fill(&mut out[b..cx1]);
-        }
+        (c * ROWS..((c + 1) * ROWS).min(rows)).for_each(row);
     };
     let workers = workers.clamp(1, chunks.max(1));
     if workers == 1 {

@@ -1617,19 +1617,20 @@ mod tests {
         ] {
             let (p, said) = open(name, &bytes);
             assert_eq!(said, identify(&p), "{name}");
-            assert!(said.contains(r"\\dfv_p55_words_"), "{said}");
+            assert!(said.contains(if cfg!(windows) { r"\\dfv_p55_words_" } else { "/dfv_p55_words_" }), "{said}");
             // (A name with a ' in it is quoted with ".)
             let quote = if name.contains('\'') { '"' } else { '\'' };
             assert!(said.starts_with(&format!("Pillow: cannot identify image file {quote}")), "{said}");
         }
-        // Long names: the \\?\ prefix, and the line cut at its last space
+        // Long names: the \\?\ prefix (Windows' only), and the line cut at its last space
         // within 300 characters (with no space in the name, before it).
-        let (p, said) = open(&format!("{}.webp", "n".repeat(240)), &riff(&chunk(b"JUNK", b"abcd")));
+        let (p, said) = open(&format!("{}.webp", "n".repeat(250)), &riff(&chunk(b"JUNK", b"abcd")));
         assert_eq!(said, identify(&p));
         assert_eq!(said, "Pillow: cannot identify image file ...");
-        let (p, said) = open(&format!("a b{}.webp", "n".repeat(237)), &riff(&chunk(b"JUNK", b"abcd")));
+        let (p, said) = open(&format!("a b{}.webp", "n".repeat(247)), &riff(&chunk(b"JUNK", b"abcd")));
         assert_eq!(said, identify(&p));
-        assert!(said.starts_with(r"Pillow: cannot identify image file '\\\\?\\") && said.ends_with(r"\\a ..."), "{said}");
+        let (first, last) = if cfg!(windows) { (r"'\\\\?\\", r"\\a ...") } else { ("'/", "/a ...") };
+        assert!(said.starts_with(&format!("Pillow: cannot identify image file {first}")) && said.ends_with(last), "{said}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

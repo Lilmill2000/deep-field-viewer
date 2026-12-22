@@ -598,6 +598,7 @@ pub(super) fn unpack(
         if need as f64 > room {
             return Err(Error::too_big(messages::check_need("packed FITS", dims[0] as u64, dims[1] as u64, need as f64, room)));
         }
+        super::takes(dims[0] as usize, dims[1] as usize, (native / bpp) as usize, bitpix as i32, true)?;
     }
     // The table's columns.
     let fields = int_of(cards, "TFIELDS", 0).map_err(bad)?;

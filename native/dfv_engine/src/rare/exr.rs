@@ -16,9 +16,9 @@
 //! The compressions the crate does not decode (HTJ2K, 10 and 11; and 12
 //! and 13, which OpenEXR 3.4 added) are dropped (PHASE5_DESIGN 4.10).
 
-use super::{check_room, dropped, slurp_room, Array, Got, Read, Tone, Values};
+use super::{dropped, slurp_room, Array, Got, Read, Tone, Values};
 use crate::budget::Budget;
-use crate::small::said;
+use crate::small::{decodes, fits_room, said};
 use crate::sniff::Kind;
 
 /// The first header's attribute `want`: its value's bytes (None: not
@@ -257,7 +257,7 @@ pub fn read(data: &[u8], budget: Budget, release: &dyn Fn()) -> Read {
         }
     }
     if let Some((w, h, per_pixel)) = raw_shape(data) {
-        check_room(w, h, per_pixel, budget, "OpenEXR")?;
+        fits_room(w, h, per_pixel, budget, "OpenEXR")?;
     }
     if let Some((attrs, _)) = &parsed {
         // imagecodecs' own refusal, after `exr_info`
@@ -275,7 +275,11 @@ pub fn read(data: &[u8], budget: Budget, release: &dyn Fn()) -> Read {
     let float32 = kinds.contains(&SampleType::F32);
     let half = kinds.contains(&SampleType::F16);
     let item = if float32 || !half { 4 } else { 2 };
-    check_room(size.0, size.1, kinds.len() * item, budget, "OpenEXR")?;
+    let native = kinds.len() * item;
+    fits_room(size.0, size.1, native, budget, "OpenEXR")?;
+    // (The crate's channels, each of its own type, and the array made of them.)
+    let channels: usize = kinds.iter().map(|k| if *k == SampleType::F16 { 2 } else { 4 }).sum();
+    decodes(size.0, size.1, size.0 as u128 * size.1 as u128 * (channels + native.max(3)) as u128)?;
     let image = exr::prelude::read()
         .no_deep_data()
         .largest_resolution_level()

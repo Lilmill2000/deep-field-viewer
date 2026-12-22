@@ -16,13 +16,18 @@ use crate::viewer::text::{Align, Font, Painter};
 /// Draw the tree where `layout::place` put it; nothing outside `area`, which is
 /// the whole column or the part of it that changed.
 pub fn draw(tree: &Tree, area: Rect, style: &Style, letters: &mut dyn Letters, buf: &mut BackBuffer) {
-    let area = clip(area, Rect { x: 0, y: 0, w: buf.w, h: buf.h });
-    let ink = &mut Ink { style, letters, buf, area };
-    ink.fill(area, ink.colour(Role::Window));
+    let list = combo::place(tree, None, style, letters).unwrap_or_default();
+    let ink = &mut Ink::new(style, letters, buf, area);
+    let area = ink.area;
+    // (What is all under the open list needn't be drawn first.)
+    let under = |r: Rect| clip(r, list) == r;
+    if !under(area) {
+        ink.fill(area, ink.colour(Role::Window));
+    }
     for (i, n) in tree.nodes.iter().enumerate() {
         let r = tree.scrolled(n.rect);
         ink.area = clip(area_of(tree, i, style), area);
-        if ink.area.w == 0 || ink.area.h == 0 || !tree.seen(i) {
+        if ink.area.w == 0 || ink.area.h == 0 || under(ink.area) || !tree.seen(i) {
             continue;
         }
         let look = Look::of(tree, i);
@@ -42,7 +47,7 @@ pub fn draw(tree: &Tree, area: Rect, style: &Style, letters: &mut dyn Letters, b
             Control::Label => ink.lines(r, &n.words, look.words(n.role)),
             Control::Button | Control::Tick { .. } | Control::Radio { .. } => button::draw(tree, i, r, look, ink),
             Control::Combo { .. } => combo::draw(tree, i, r, look, ink),
-            Control::Number { .. } => edit::draw(tree, i, r, look, ink),
+            Control::Field { .. } | Control::Number { .. } => edit::draw(tree, i, r, look, ink),
             Control::Slider { .. } => slider::draw(tree, i, r, look, ink),
             Control::Progress { percent } => {
                 ink.fill(r, ink.colour(Role::Field));
@@ -57,15 +62,14 @@ pub fn draw(tree: &Tree, area: Rect, style: &Style, letters: &mut dyn Letters, b
     }
     ink.area = area;
     scroll::draw(tree, ink);
-    let open = tree.active.and_then(|id| tree.index(id));
-    if let Some(i) = open.filter(|&i| matches!(tree.nodes[i].control, Control::Combo { .. }) && tree.usable(i)) {
+    if let Some(i) = tree.open() {
         combo::draw_list(tree, i, ink);
     }
 }
 
 /// All that node `i` can draw on, where it is on the screen now: the `area` for
 /// `draw` when only its look has changed. When the keyboard goes from one node
-/// to another both change. (An open list covers others: then draw all.)
+/// to another both change. (An open list has a place of its own, `combo::place`.)
 pub fn area_of(tree: &Tree, i: usize, style: &Style) -> Rect {
     clip(ringed(tree.scrolled(tree.nodes[i].rect), style), tree.view)
 }
@@ -123,7 +127,13 @@ pub struct Ink<'a> {
     pub area: Rect,
 }
 
-impl Ink<'_> {
+impl<'a> Ink<'a> {
+    /// To draw in `area` of `buf`, as far as it is inside.
+    pub fn new(style: &'a Style, letters: &'a mut dyn Letters, buf: &'a mut BackBuffer, area: Rect) -> Ink<'a> {
+        let area = clip(area, Rect { x: 0, y: 0, w: buf.w, h: buf.h });
+        Ink { style, letters, buf, area }
+    }
+
     pub fn px(&self, logical: f64) -> i32 {
         self.style.px(logical)
     }
@@ -178,6 +188,18 @@ impl Ink<'_> {
         copy(&whole, there, self.buf, seen);
     }
 
+    /// Lines of words at the left, each as `words` draws it, but the font gets
+    /// ready for them only once.
+    pub fn words_all(&mut self, lines: &[(Rect, &str, Role)]) {
+        let whole = |r: &Rect| r.w > 0 && r.h > 0 && clip(*r, self.area) == *r;
+        let (whole, cut): (Vec<_>, Vec<_>) = lines.iter().partition(|(r, ..)| whole(r));
+        let whole: Vec<_> = whole.iter().map(|&&(r, s, role)| (r, s, self.colour(role))).collect();
+        self.letters.draw_all(self.buf, &whole);
+        for &&(r, s, role) in &cut {
+            self.words(r, s, role, Align::Left);
+        }
+    }
+
     /// Words from `r`'s top down, on as many lines as its width needs.
     pub fn lines(&mut self, r: Rect, s: &str, role: Role) {
         let h = self.letters.height();
@@ -196,6 +218,20 @@ impl Ink<'_> {
     /// corner, with round ends, smooth; nothing of it outside `r`.
     pub fn stroke(&mut self, r: Rect, points: &[(f64, f64)], width: f64, c: [u8; 3]) {
         self.shape(r, c, |x, y| points.windows(2).map(|p| seg_dist(x, y, p[0], p[1])).fold(f64::MAX, f64::min) - width / 2.0);
+    }
+
+    /// An arrow without a shaft in the middle of `r`, up or down, `half` as high
+    /// as it is wide (at 96 dpi).
+    pub fn chevron(&mut self, r: Rect, half: f64, up: bool, role: Role) {
+        let (s, side) = (self.style.dpi as f64 / 96.0 * half, self.px(2.0 * half + 4.0));
+        // (A square of its own: only its pixels are looked at.)
+        let b = Rect { x: r.x + (r.w - side) / 2, y: r.y + (r.h - side) / 2, w: side, h: side };
+        let (mid, tip) = (side as f64 / 2.0, if up { -s / 2.0 } else { s / 2.0 });
+        let points = [(mid - s, mid - tip), (mid, mid + tip), (mid + s, mid - tip)];
+        let area = self.area;
+        self.area = clip(r, area);
+        self.stroke(b, &points, s * 0.45, self.colour(role));
+        self.area = area;
     }
 
     /// The pixels of `r` that are inside: `outside` says how many pixels a
@@ -252,6 +288,17 @@ impl Letters for SystemFont {
     fn draw(&mut self, buf: &mut BackBuffer, r: Rect, s: &str, colour: [u8; 3], align: Align) {
         if let Some(mut p) = Painter::new(buf, &self.font) {
             p.text(r, s, colour, align);
+        }
+    }
+
+    fn draw_all(&mut self, buf: &mut BackBuffer, lines: &[(Rect, &str, [u8; 3])]) {
+        if lines.is_empty() {
+            return;
+        }
+        if let Some(mut p) = Painter::new(buf, &self.font) {
+            for &(r, s, colour) in lines {
+                p.text(r, s, colour, Align::Left);
+            }
         }
     }
 }

@@ -152,9 +152,11 @@ fn load_copy(path: &Path) -> Vec<u8> {
 #[test]
 fn the_view_is_the_file_and_has_the_raw_paths_pixels() {
     let dir = Scratch::new("view");
-    let (path, px) = rgb_file(&dir.0, 1001, 333);
+    let (path, px) = rgb_file(&dir.0, 1001, 350); // over 1 MB: Linux and macOS read what is smaller
     // The raw path's plain reads (another program has the file open to
-    // write, so it can't be held for a view): the file's pixels.
+    // write, so it can't be held for a view): the file's pixels. (The other
+    // systems hold nothing: there it is a view all the same.)
+    #[cfg(windows)]
     {
         let _writer = OpenOptions::new().read(true).write(true).open(&path).unwrap();
         let (store, frame) = load_own(&path);
@@ -169,7 +171,7 @@ fn the_view_is_the_file_and_has_the_raw_paths_pixels() {
     assert!(st.done() && st.error().is_none());
     assert_eq!(st.bands_left(), 0);
     assert!((0..st.bands()).all(|b| st.band_done(b)));
-    assert_eq!(frame.ready_rows(st, 0, 333).unwrap(), &px[..]);
+    assert_eq!(frame.ready_rows(st, 0, 350).unwrap(), &px[..]);
     assert_eq!(frame_bytes(&frame), px);
     // Loaded into a frame of its own: the same bytes, copied.
     assert_eq!(load_copy(&path), px);
@@ -192,8 +194,8 @@ fn releasing_rows_keeps_the_bytes_and_the_file_is_held_while_shown() {
     frame.release_rows(699, 700);
     frame.release_rows(5, 5);
     assert_eq!(frame_bytes(&frame), px);
-    // Shown: no other program can open it to write (and so save over it).
-    assert!(OpenOptions::new().write(true).open(&path).is_err());
+    // Shown: on Windows no other program can open it to write (and so save over it).
+    assert_eq!(OpenOptions::new().write(true).open(&path).is_err(), cfg!(windows));
     let copy = Frame::new(4, 4).unwrap();
     copy.release_rows(0, 4); // not a view: nothing happens
     copy.keep_only(0, 4);

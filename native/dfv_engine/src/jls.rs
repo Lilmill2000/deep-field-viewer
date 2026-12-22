@@ -1,5 +1,5 @@
 //! JPEG-LS, through pure_jpegls: item F13 fills this in (PHASE6_DESIGN 5.3).
-//! S4 puts the call into `rare::plan`.
+//! `rare::plan` calls it.
 
 use crate::budget::Budget;
 use crate::rare::{dropped_kind, Read};

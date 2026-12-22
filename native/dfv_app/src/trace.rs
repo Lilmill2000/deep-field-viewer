@@ -7,11 +7,6 @@
 
 use std::time::Instant;
 
-use windows::Win32::Foundation::FILETIME;
-use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
-use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-
 use crate::json;
 
 /// The fields of §7.3, in order.
@@ -46,26 +41,78 @@ pub const FIELDS: [&str; 28] = [
     "threads",
 ];
 
-/// FILETIME as 100 ns units.
-fn ticks(f: FILETIME) -> u64 {
-    (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64
+#[cfg(windows)]
+mod sys {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    /// FILETIME as 100 ns units.
+    fn ticks(f: FILETIME) -> u64 {
+        (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64
+    }
+
+    /// (creation time, user + kernel CPU seconds) of this process.
+    fn process_times() -> Option<(u64, f64)> {
+        let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        // SAFETY: four FILETIMEs to write into; the pseudo-handle needs no closing.
+        unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) }.ok()?;
+        Some((ticks(c), (ticks(k) + ticks(u)) as f64 / 1e7))
+    }
+
+    /// Milliseconds since the process was made.
+    pub fn since_start() -> Option<f64> {
+        // SAFETY: a plain Win32 call returning a FILETIME.
+        let now = ticks(unsafe { GetSystemTimePreciseAsFileTime() });
+        process_times().map(|(created, _)| now.saturating_sub(created) as f64 / 1e4)
+    }
+
+    /// The CPU seconds it has used.
+    pub fn cpu() -> Option<f64> {
+        process_times().map(|(_, cpu)| cpu)
+    }
+
+    fn counters() -> Option<PROCESS_MEMORY_COUNTERS> {
+        let mut m = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        // SAFETY: `m` is a PROCESS_MEMORY_COUNTERS of the size given.
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb) }.as_bool().then_some(m)
+    }
+
+    /// (PeakWorkingSetSize, PeakPagefileUsage) in bytes, as engine_bench reads them.
+    pub fn peak_memory() -> (Option<u64>, Option<u64>) {
+        let m = counters();
+        (m.map(|m| m.PeakWorkingSetSize as u64), m.map(|m| m.PeakPagefileUsage as u64))
+    }
+
+    pub fn memory_now() -> Option<u64> {
+        counters().map(|m| m.PagefileUsage as u64)
+    }
 }
 
-/// (creation time, user + kernel CPU seconds) of this process.
-fn process_times() -> Option<(u64, f64)> {
-    let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
-    // SAFETY: four FILETIMEs to write into; the pseudo-handle needs no closing.
-    unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) }.ok()?;
-    Some((ticks(c), (ticks(k) + ticks(u)) as f64 / 1e7))
+/// Linux and macOS: the time before `main` isn't told, nor how much of the
+/// memory held is our own.
+#[cfg(unix)]
+mod sys {
+    pub fn since_start() -> Option<f64> {
+        None
+    }
+
+    pub fn cpu() -> Option<f64> {
+        dfv_engine::sys::cpu()
+    }
+
+    pub fn peak_memory() -> (Option<u64>, Option<u64>) {
+        (dfv_engine::sys::peak(), None)
+    }
+
+    pub fn memory_now() -> Option<u64> {
+        Some(dfv_engine::sys::alloc::held() as u64)
+    }
 }
 
-/// (PeakWorkingSetSize, PeakPagefileUsage) in bytes, as engine_bench reads them.
-fn peak_memory() -> Option<(u64, u64)> {
-    let mut m = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
-    // SAFETY: `m` is a PROCESS_MEMORY_COUNTERS of the size given.
-    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb) };
-    ok.as_bool().then_some((m.PeakWorkingSetSize as u64, m.PeakPagefileUsage as u64))
-}
+/// The memory this process holds now, in bytes.
+pub use self::sys::memory_now;
 
 /// Milliseconds between two instants.
 pub fn ms(a: Instant, b: Instant) -> f64 {
@@ -76,7 +123,7 @@ pub fn ms(a: Instant, b: Instant) -> f64 {
 pub struct Trace {
     /// When `main` began.
     main_at: Instant,
-    /// Process creation to `main`, in ms (None when Windows would not say).
+    /// Process creation to `main`, in ms (None when the system won't say).
     start_ms: Option<f64>,
     values: Vec<(&'static str, String)>,
 }
@@ -84,11 +131,12 @@ pub struct Trace {
 impl Trace {
     /// Call first thing in `main`.
     pub fn begin() -> Trace {
-        let main_at = Instant::now();
-        // SAFETY: a plain Win32 call returning a FILETIME.
-        let now = ticks(unsafe { GetSystemTimePreciseAsFileTime() });
-        let start_ms = process_times().map(|(created, _)| now.saturating_sub(created) as f64 / 1e4);
-        Trace { main_at, start_ms, values: Vec::new() }
+        Trace { main_at: Instant::now(), start_ms: sys::since_start(), values: Vec::new() }
+    }
+
+    /// One that nothing is read from: for each of many pictures (`batch`).
+    pub fn unread() -> Trace {
+        Trace { main_at: Instant::now(), start_ms: None, values: Vec::new() }
     }
 
     /// Set `key` (one of FIELDS) to `value`, already written as JSON.
@@ -108,19 +156,19 @@ impl Trace {
     /// The line: every field of FIELDS, those not set as null. Reads the
     /// clock, CPU time and peak memory now.
     pub fn line(&self, cmd: &str, exit: i32) -> String {
-        let total = self.start_ms.map(|s| s + ms(self.main_at, Instant::now()));
-        let cpu = process_times().map(|(_, cpu)| cpu);
-        let peak = peak_memory();
+        let total = self.start_ms.unwrap_or(0.0) + ms(self.main_at, Instant::now());
+        let (peak_ws, peak_private) = sys::peak_memory();
+        let mb = |bytes: Option<u64>| json::ms(bytes.map(|b| b as f64 / 1048576.0));
         let mut o = json::Obj::new();
         for key in FIELDS {
             let value = match key {
                 "cmd" => json::str(cmd),
                 "exit" => exit.to_string(),
                 "start_ms" => json::ms(self.start_ms),
-                "total_ms" => json::ms(total),
-                "cpu_s" => json::ms(cpu),
-                "peak_ws_mb" => json::ms(peak.map(|p| p.0 as f64 / 1048576.0)),
-                "peak_private_mb" => json::ms(peak.map(|p| p.1 as f64 / 1048576.0)),
+                "total_ms" => json::ms(Some(total)),
+                "cpu_s" => json::ms(sys::cpu()),
+                "peak_ws_mb" => mb(peak_ws),
+                "peak_private_mb" => mb(peak_private),
                 _ => self.values.iter().find(|(k, _)| *k == key).map_or_else(|| "null".into(), |(_, v)| v.clone()),
             };
             o.put(key, value);
@@ -153,6 +201,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn process_numbers_are_there() {
         let t = Trace::begin();
         let start = t.start_ms.expect("process creation time");

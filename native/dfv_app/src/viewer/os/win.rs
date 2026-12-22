@@ -38,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::{Cursor, Dirs, Event, Msg, Pointer, Second};
 use crate::viewer::render::{self, colorref, BackBuffer, Layout, Rect, CANVAS, WINDOW};
-use crate::viewer::win32::{held, key_of, keys_held, typed, wheel, xy};
+use crate::viewer::win32::{held, key_of, keys_held, repeats, typed, wheel, xy};
 use crate::viewer::{chrome, fullscreen, input, placement, startup, steps, taskbar};
 
 // The clipboard's calls, declared here: the `windows` crate has them behind a
@@ -654,9 +654,10 @@ unsafe extern "system" fn second_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_KEYDOWN => {
             let mods = keys_held();
-            key_of(wp.0 as u16, mods.ctrl).map_or(LRESULT(0), |key| hear(Event::Key { key, mods }))
+            key_of(wp.0 as u16, mods.ctrl).map_or(LRESULT(0), |key| hear(Event::Key { key, mods, repeat: repeats(lp) }))
         }
-        WM_CHAR => typed(wp.0 as u32).map_or(LRESULT(0), |key| hear(Event::Key { key, mods: Default::default() })),
+        WM_CHAR => typed(wp.0 as u32)
+            .map_or(LRESULT(0), |key| hear(Event::Key { key, mods: Default::default(), repeat: repeats(lp) })),
         WM_TIMER => hear(Event::Timer(wp.0)),
         TOOL => hear(Event::Tool),
         WM_DESTROY => {
@@ -924,13 +925,17 @@ mod tests {
         send(WM_KEYDOWN, 0x21, 0);
         send(WM_KEYDOWN, 0x41, 0);
         send(WM_CHAR, 'a' as usize, 0);
+        send(WM_CHAR, ' ' as usize, 1 << 30 | 1);
+        send(WM_KEYDOWN, 0x0D, 1 << 30 | 1);
         send(WM_TIMER, 9, 0);
         send(TOOL, 0, 0);
         let mods = Mods { shift: true, ctrl: false };
         let all = [
             Event::Wheel { x: 30, y: 40, delta: 240, mods },
-            Event::Key { key: Key::PageUp, mods: Default::default() },
-            Event::Key { key: Key::Char('a'), mods: Default::default() },
+            Event::Key { key: Key::PageUp, mods: Default::default(), repeat: false },
+            Event::Key { key: Key::Char('a'), mods: Default::default(), repeat: false },
+            Event::Key { key: Key::Char(' '), mods: Default::default(), repeat: true },
+            Event::Key { key: Key::Enter, mods: Default::default(), repeat: true },
             Event::Timer(9),
             Event::Tool,
         ];
@@ -964,6 +969,10 @@ mod tests {
         fn CloseDesktop(desktop: *mut c_void) -> i32;
         fn GetGuiResources(process: *mut c_void, what: u32) -> u32;
     }
+    #[link(name = "imm32", kind = "raw-dylib")]
+    extern "system" {
+        fn ImmDisableIME(thread: u32) -> i32;
+    }
 
     /// Do `f` on a desktop of its own, which no screen ever shows: windows can
     /// be shown there, painted and put in front, and the user sees none of it.
@@ -978,6 +987,10 @@ mod tests {
             let done = std::thread::spawn(move || {
                 // (Or no window is made: it would be on the user's desktop.)
                 assert!(SetThreadDesktop(desktop as *mut c_void) != 0, "not on it");
+                // (Windows' text input has a thread of its own for a desktop. It
+                // was seen spinning there for good on a busy PC, with
+                // DestroyWindow waiting for it.)
+                ImmDisableIME(0);
                 f();
             })
             .join();

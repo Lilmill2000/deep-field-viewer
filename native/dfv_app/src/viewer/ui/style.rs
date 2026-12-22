@@ -144,6 +144,7 @@ pub fn unreadable(s: &Style) -> Vec<String> {
         ("words on a button held", c(Text), s.held(Button), words),
         ("words in a field", c(Text), c(Field), words),
         ("words in a field under the pointer", c(Text), s.hot(Field), words),
+        ("words in a drop-down held", c(Text), s.held(Field), words),
         ("words in a field that is off", c(Dim), c(Window), words),
         ("small words in a field", c(Dim), c(Field), words),
         ("picked words, a tick's mark", c(Picked), c(Highlight), words),

@@ -10,8 +10,8 @@
 //! | tga | imagecodecs' `tga_decode` (its tga.c) | `tga.rs` |
 //! | pnm | Pillow's PpmImagePlugin | `pnm.rs` |
 //! | jpegxl | imagecodecs' `jpegxl_decode` (libjxl) | `crate::jxl` (libjxl), at load |
-//! | heif | Windows' codecs (`_read_wic`) | `wic.rs`; most HEIC pictures `heic.rs` |
-//! | raw, raw? | Windows' codecs (`_read_wic`) | `crate::raw` (P6-F10); `wic.rs` where that says so |
+//! | heif | Windows' codecs (`_read_wic`) | `heif.rs`: most pictures by `heic.rs`, the rest by the system's codec |
+//! | raw, raw? | Windows' codecs (`_read_wic`) | `crate::raw` (P6-F10); the system's codec where that says so |
 //!
 //! Each port follows the first reader exactly, including where it gives up.
 //! When it gives up, Python goes on to the kind's next reader: for QOI, BMP
@@ -24,13 +24,13 @@
 //! no other reader changes (PHASE5_DESIGN 6.1 row 6). A file only Pillow
 //! recognises (`Kind::Pillow`: a headerless DIB, a TGA under another name)
 //! is read by `pil.rs` alone. The kinds Windows' codecs read keep their own
-//! rules (`wic.rs`).
+//! rules (`wic.rs`), which only Windows has.
 //!
 //! The pixels are decoded at open, as Python's are, and brought to 8-bit
 //! RGB by a port of `formats.to_rgb8` for 8-bit samples (and `_to8` for the
 //! 16-bit grey of `pnm`): grey spread over three channels, transparency laid
 //! on PAGE (white). (A HEIC whose boxes foresee its picture is decoded at
-//! load instead, straight into the frame: `wic::plan_heif`, `heic.rs`. So is
+//! load instead, straight into the frame: `heif::plan`, `heic.rs`. So is
 //! every JPEG XL: `crate::jxl`.)
 //!
 //! `vips.rs` reads GIF and WebP, which Python reads with libvips.
@@ -38,9 +38,15 @@
 //! JPEG XR, ICO and CUR, and the other rare kinds of `formats.READERS`,
 //! are read in `crate::rare` (P5-8).
 
+#[cfg(target_os = "macos")]
+mod apple;
 pub mod bmp;
 mod heic;
+pub mod heif;
 pub mod hevc;
+#[cfg(not(any(windows, target_os = "macos")))]
+mod libheif;
+#[cfg(windows)]
 mod mf;
 pub mod nsgif;
 pub mod nv12;
@@ -48,10 +54,28 @@ pub mod pil;
 pub(crate) mod place;
 pub mod pnm;
 pub mod qoi;
+#[cfg(not(windows))]
+mod soft_hevc;
 pub mod tga;
 pub mod vips;
 pub mod webp;
+#[cfg(windows)]
 pub mod wic;
+
+/// Whole HEIC pictures by what the system itself has (`heif.rs` says what a
+/// file here offers).
+#[cfg(target_os = "macos")]
+use self::apple as system;
+#[cfg(not(any(windows, target_os = "macos")))]
+use self::libheif as system;
+#[cfg(windows)]
+use self::wic as system;
+
+/// The decoder of the HEVC pictures in a HEIC (likewise).
+#[cfg(windows)]
+use self::mf as hevc_decoder;
+#[cfg(not(windows))]
+use self::soft_hevc as hevc_decoder;
 
 use std::path::Path;
 use std::sync::atomic::AtomicI32;
@@ -169,25 +193,66 @@ fn slurp_room(data: &Mapped, budget: Budget, kind: &str) -> Result<(), Refused> 
 }
 
 /// `_check_room(width, height, native, budget, kind)` (formats.py:233-238):
-/// TooBig, Python's answer.
+/// TooBig, Python's answer. For a reader that goes on to decode the file, though
+/// it is only being opened: a look ends here (`how::decodes`).
 pub(crate) fn check_room(width: usize, height: usize, native: usize, budget: Budget, kind: &str) -> Result<(), Refused> {
-    let per_pixel = if native == 3 { 3 } else { native + 3 };
-    check_need(width, height, per_pixel, 0, budget, kind)
+    check_need(width, height, with_rgb(native), 0, budget, kind)
 }
 
-/// `_check_need(width, height, per_pixel, budget, kind, per_row)`.
+/// `check_room` where the pixels are read at the load, or by a reader that
+/// says itself what it takes.
+pub(crate) fn fits_room(width: usize, height: usize, native: usize, budget: Budget, kind: &str) -> Result<(), Refused> {
+    fits_need(width, height, with_rgb(native), 0, budget, kind).map(drop)
+}
+
+/// The bytes of a pixel of `native` bytes and of the RGB made of it.
+fn with_rgb(native: usize) -> usize {
+    if native == 3 { 3 } else { native + 3 }
+}
+
+/// `_check_need(width, height, per_pixel, budget, kind, per_row)`. A look ends
+/// here, as in `check_room`.
 pub(crate) fn check_need(width: usize, height: usize, per_pixel: usize, per_row: usize, budget: Budget, kind: &str) -> Result<(), Refused> {
+    let need = fits_need(width, height, per_pixel, per_row, budget, kind)?;
+    decodes(width, height, need)
+}
+
+/// `how::decodes` for the readers here.
+pub(crate) fn decodes(width: usize, height: usize, bytes: u128) -> Result<(), Refused> {
+    crate::how::decodes(width, height, bytes, 0, false).map_err(Refused::Error)
+}
+
+fn fits_need(width: usize, height: usize, per_pixel: usize, per_row: usize, budget: Budget, kind: &str) -> Result<u128, Refused> {
     let need = width as u128 * height as u128 * per_pixel as u128 + height as u128 * per_row as u128;
     let room = budget.ram as f64 * RAM_SHARE;
     if need as f64 > room {
         return Err(Refused::Error(Error::too_big(messages::check_need(kind, width as u64, height as u64, need as f64, room)).final_()));
     }
-    Ok(())
+    Ok(need)
 }
 
-/// HEIC is read on this system (`kinds` asks, on every one): F11 turns the
-/// others on.
-pub const HEIF_READY: bool = cfg!(windows);
+/// HEIC is read on this PC (`kinds::KindRow::ready` asks). A function, as on
+/// Linux the answer comes at run time: libheif is loaded when it is there.
+pub fn heif_ready() -> bool {
+    hevc_decoder::READY || system::ready()
+}
+
+/// What messages call the system's own codecs.
+pub(crate) const SYSTEM: &str = if cfg!(windows) { "Windows codecs" } else { "the system's codec" };
+
+/// A camera RAW by the system's own codec, and its `how`: what `raw` turns to
+/// for a file flashraw doesn't read. Linux has none.
+pub(crate) fn raw_by_system(data: &[u8], ext: &str, budget: Budget) -> Result<(Decoded, String), Refused> {
+    #[cfg(windows)]
+    return wic::read_wic(data, ext, budget);
+    #[cfg(target_os = "macos")]
+    return apple::read_raw(data, ext, budget);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (data, ext, budget);
+        Err(later("this system has no codec of its own for camera RAW"))
+    }
+}
 
 /// The kinds read here.
 pub fn reads(kind: Kind) -> bool {
@@ -206,7 +271,7 @@ pub fn reads(kind: Kind) -> bool {
 }
 
 /// `_plan_array` for the kinds read here: the whole picture decoded at
-/// open (HEIC: `wic::plan_heif`). `Ok(None)` for a kind not read here.
+/// open (HEIC: `heif::plan`). `Ok(None)` for a kind not read here.
 /// `formats.decode`'s readers for the kind in their order, each one's words
 /// kept for `_unreadable` when all fail; TooBig and MemoryError end it.
 pub(crate) fn plan_array(path: &Path, kind: Kind, budget: Budget) -> Result<Option<(Header, Plan)>, Error> {
@@ -220,7 +285,7 @@ pub(crate) fn plan_array(path: &Path, kind: Kind, budget: Budget) -> Result<Opti
     }
     let mut header = Header::new(path, kind);
     if kind == Kind::Heif {
-        return wic::plan_heif(header, budget).map(Some);
+        return heif::plan(header, budget).map(Some);
     }
     if kind == Kind::JpegXl {
         return crate::jxl::plan(header, budget).map(Some);
@@ -229,7 +294,7 @@ pub(crate) fn plan_array(path: &Path, kind: Kind, budget: Budget) -> Result<Opti
     // The name the reader gives the file in its refusals: `_read_wic`'s for
     // the kinds Windows' codecs read.
     let name = match kind {
-        Kind::Raw | Kind::RawMaybe => wic::kind_from_ext(&ext).unwrap_or("picture"),
+        Kind::Raw | Kind::RawMaybe => heif::kind_from_ext(&ext).unwrap_or("picture"),
         _ => kind.display_name().unwrap_or("picture"),
     };
     let file = header.file.clone();
@@ -277,7 +342,7 @@ pub(crate) fn plan_array(path: &Path, kind: Kind, budget: Budget) -> Result<Opti
             })(),
             Kind::Raw | Kind::RawMaybe => {
                 slurp_room(&data, budget, name)?;
-                let (d, how) = wic::read_wic(&data, &ext, budget)?;
+                let (d, how) = raw_by_system(&data, &ext, budget)?;
                 return Ok(Got::Decoded(d, how));
             }
             Kind::Pnm => Err(Refused::Said(String::new())), // Pillow only
@@ -328,8 +393,8 @@ pub(crate) fn plan_array(path: &Path, kind: Kind, budget: Budget) -> Result<Opti
     if decoded.width == 0 || decoded.height == 0 {
         // formats.decode's "the picture has no pixels", and no reader after
         // it: only the readers that are not followed by another get here
-        // (Windows' codecs); `_unreadable`, final (PHASE5_DESIGN 6.1 row 17).
-        said.push("Windows codecs: the picture has no pixels".to_string());
+        // (the system's codecs); `_unreadable`, final (PHASE5_DESIGN 6.1 row 17).
+        said.push(format!("{SYSTEM}: the picture has no pixels"));
         return Err(Error::unreadable(unreadable(kind, name), said).final_());
     }
     header.icc = None;

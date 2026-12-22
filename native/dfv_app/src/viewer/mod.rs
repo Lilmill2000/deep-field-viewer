@@ -94,6 +94,7 @@ mod app_input;
 mod app_open;
 mod app_start;
 mod app_test;
+mod app_tools;
 mod app_view;
 mod arrows;
 mod bands;
@@ -207,6 +208,8 @@ const ACTIVATE_TIMER: usize = 9;
 const ACTIVATE_MS: u32 = 200;
 const UNCLOAK_TIMER: usize = 10;
 const UNCLOAK_MS: u32 = 500;
+/// The tool that is due first (P6-V3, `Tool::due`); it runs only while one is.
+const TOOL_TIMER: usize = 11;
 
 // ------------------------------------------------------------------ opening
 
@@ -342,6 +345,8 @@ struct App {
     /// the moved canvas into it on every worker, then the two swap (§4.3).
     spare: Option<BackBuffer>,
     layout: Layout,
+    /// The crop box, the panel and the others (P6-V3, `app_tools`).
+    tools: tools::slot::Tools,
     /// Per canvas row: drawn from loaded rows (or outside the picture).
     drawn: Vec<AtomicBool>,
     resets_seen: u64,
@@ -639,7 +644,7 @@ mod tests {
         let clean = |n: &str| {
             n.starts_with("app_") || ["bands.rs", "opener.rs", "region.rs", "previews.rs", "first.rs"].contains(&n)
         };
-        assert_eq!(all.iter().filter(|(n, _)| clean(n)).count(), 12);
+        assert_eq!(all.iter().filter(|(n, _)| clean(n)).count(), 13);
         assert_eq!(found(&all, clean, &any), [""; 0]);
         // (Here only the one line that names `win32::run`.)
         assert_eq!(found(&all, |n| n == "mod.rs", &w(&[("windows", "::"), ("HW", "ND"), ("os::w", "in::")])), [""; 0]);

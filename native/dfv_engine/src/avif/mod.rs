@@ -38,7 +38,7 @@ use crate::mapped::Mapped;
 use crate::messages;
 use crate::small::nv12::Siting;
 use crate::small::place::{crop_start, Canvas, Place};
-use crate::small::{check_room, slurp, Refused};
+use crate::small::{fits_room, slurp, Refused};
 use crate::sniff::Kind;
 use crate::store::{Header, Plan, RowsDone, Whole};
 use crate::work::{spread, workers_for_in};
@@ -318,7 +318,7 @@ pub(crate) fn plan(path: &Path, budget: Budget) -> Result<(Header, Plan), Error>
     let grey = matches!(p.colours, Colours::Grey(_));
     let channels = if grey { 1 } else { 3 } + usize::from(p.alpha.is_some());
     let (w, h) = p.colour.size;
-    check_room(w, h, channels * if p.colour.stream.format.bits > 8 { 2 } else { 1 }, budget, "AVIF").map_err(refused)?;
+    fits_room(w, h, channels * if p.colour.stream.format.bits > 8 { 2 } else { 1 }, budget, "AVIF").map_err(refused)?;
     (header.width, header.height) = (p.place.size.0 as u32, p.place.size.1 as u32);
     header.bits = p.bits();
     header.grey = grey;

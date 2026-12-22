@@ -280,7 +280,20 @@ pub mod fixture {
         let text = fs::read_to_string(&path).unwrap_or_else(|e| {
             panic!(r"{} ({e}): run .venv\Scripts\python.exe native\dfv_engine\tests\fixtures\make.py", path.display())
         });
-        Parser::parse(&text)
+        let mut e = Parser::parse(&text);
+        if let (false, Json::Map(m)) = (cfg!(windows), &mut e) {
+            if let Some(Json::Str(said)) = m.get_mut("error") {
+                *said = as_elsewhere(said);
+            }
+        }
+        e
+    }
+
+    /// What Python said on Windows, as the engine says it on the other
+    /// systems: a path (as `repr` writes it) has `/`, and there is no reader of Windows'.
+    fn as_elsewhere(said: &str) -> String {
+        let said = said.replace(r"<fixtures>\\", "<fixtures>/");
+        said.split('\n').filter(|l| !l.starts_with("  Windows codecs: ")).collect::<Vec<_>>().join("\n")
     }
 
     /// Every fixture whose name starts with one of `prefixes`, checked

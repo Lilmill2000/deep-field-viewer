@@ -21,7 +21,8 @@ use windows::core::{Interface, GUID, HRESULT};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::LibraryLoader::GetProcAddress;
 
-use super::wic::{check, system_dll, Failed};
+use super::heif::{Failed, Nv12, Take};
+use super::wic::{check, in_apartment, system_dll};
 
 type Startup = unsafe extern "system" fn(u32, u32) -> HRESULT;
 type Shutdown = unsafe extern "system" fn() -> HRESULT;
@@ -82,6 +83,20 @@ const TICK: i64 = 400_000;
 
 fn wrong(what: &str) -> Failed {
     Failed::NotPorted(format!("the HEVC decoder {what}"))
+}
+
+/// This system decodes HEVC (`heif::plan` asks it of every decoder).
+pub const READY: bool = true;
+
+/// `work` with a session, on a thread of the multithreaded apartment.
+pub fn with_session(work: impl FnOnce(&Session) + Send) -> Result<(), Failed> {
+    in_apartment(|_| {
+        // SAFETY: this thread is in the multithreaded apartment, and so,
+        // while it is, is every pool thread (none enters another).
+        let session = unsafe { Session::start() }?;
+        work(&session);
+        Ok(())
+    })
 }
 
 /// Media Foundation running, and the HEVC decoder found. Used on threads of
@@ -187,19 +202,6 @@ impl Drop for Session {
         }
     }
 }
-
-/// A decoded picture in the decoder's buffer, at least as large as asked for.
-pub struct Nv12<'a> {
-    /// Rows of luma `stride` bytes apart, then from `uv` on rows of U, V
-    /// pairs as far apart.
-    pub bytes: &'a [u8],
-    pub stride: usize,
-    pub uv: usize,
-}
-
-/// What is done with a decoded picture: it is handed over with the number
-/// (0, 1, 2 ...) of the [`Decoder::give`] that gave it in.
-pub type Take<'a> = dyn FnMut(usize, Nv12) -> Result<(), Failed> + 'a;
 
 /// One HEVC decoder, with a buffer for one picture out.
 pub struct Decoder<'a> {

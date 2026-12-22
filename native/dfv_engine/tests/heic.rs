@@ -12,10 +12,14 @@
 //! - The engine's own pixels: the marks of P5-2b against Windows' codec's
 //!   (`bench\heic_rule.py` has them for the harness), the same on any
 //!   number of threads, turned and cropped as the boxes say.
-//! - What the boxes foresee (`wic::heic_facts`) on small files built here:
+//! - What the boxes foresee (`heif::heic_facts`) on small files built here:
 //!   only what Windows' codec is known to give.
 //! - A picture over the memory: Python's TooBig, at open, before Windows'
 //!   codec is asked.
+//! - Where the system can't read HEIC yet (P6-S4): the header all the same, and
+//!   a refusal in words for the pixels.
+//!
+//! What needs Windows' codec runs on Windows only; the rest runs everywhere.
 //!
 //! `target/fixtures/colour/vips_p3.icc` comes from `make.py`.
 
@@ -26,8 +30,11 @@ use std::path::PathBuf;
 
 use common::fixture;
 use dfv_engine::isobmff::{Heif, Property};
-use dfv_engine::small::wic::{self, heic_facts, heic_own, HeicFacts};
+use dfv_engine::small::heif::{heic_facts, HeicFacts};
+use dfv_engine::small::heif_ready;
 use dfv_engine::{messages, Budget, ErrorKind, Store};
+#[cfg(windows)]
+use dfv_engine::{small::{heif::heic_own, wic}, Look};
 
 fn corpus_heic() -> Option<PathBuf> {
     let data = std::env::var_os("DFV_BENCH_DATA")
@@ -231,14 +238,20 @@ fn photo_heic_with_a_display_p3_profile() {
     fs::write(&p3_path, &with).unwrap();
 
     // The header at open, before any decode; the pixels at load.
-    let (plain_store, plain_px, _) = fixture::load(&path, fixture::PLENTY).unwrap();
-    let (p3_store, p3_px, outcome) = fixture::load(&p3_path, fixture::PLENTY).unwrap();
-    for (store, icc) in [(&plain_store, None), (&p3_store, Some(&p3))] {
+    for (path, icc) in [(&path, None), (&p3_path, Some(&p3))] {
+        let store = Store::open(path, fixture::PLENTY).unwrap();
         let hd = store.header();
         assert_eq!((hd.width, hd.height, hd.turn, hd.bits, hd.grey), (5202, 3464, 1, 8, false));
-        assert_eq!(hd.how, "HEIC via Windows codecs");
+        assert_eq!(hd.how, if cfg!(windows) { "HEIC via Windows codecs" } else { "HEIC, its header only" });
         assert_eq!(hd.icc.as_ref(), icc);
         assert_eq!(hd.ppi, None);
+    }
+    if !heif_ready() {
+        return;
+    }
+    let (plain_store, plain_px, _) = fixture::load(&path, fixture::PLENTY).unwrap();
+    let (p3_store, p3_px, outcome) = fixture::load(&p3_path, fixture::PLENTY).unwrap();
+    for store in [&plain_store, &p3_store] {
         let status = store.status();
         assert!((0..status.bands()).all(|b| status.band_done(b)));
     }
@@ -256,6 +269,7 @@ fn photo_heic_with_a_display_p3_profile() {
 /// it (Python shows it: 480 bytes, measured 2026-12-20), so it is kept here;
 /// Windows' codec decodes such a file at open, as in Python, to the pixels it
 /// gives photo.heic (within P5-2b's marks of the engine's own).
+#[cfg(windows)]
 #[test]
 fn photo_heic_with_a_profile_and_damage_after_meta() {
     let Some(path) = corpus_heic() else {
@@ -287,7 +301,34 @@ fn photo_heic_with_a_profile_and_damage_after_meta() {
     }
 }
 
+/// P6-B1's look (`Store::look`) goes with the code that S4 moved: a picture
+/// foreseen by its boxes is opened, one that Windows' codec has to decode for
+/// that ends at the reader's check for room.
+#[cfg(windows)]
+#[test]
+fn a_look_ends_before_windows_codec_decodes() {
+    let told = |path: &std::path::Path| match Store::look(path, fixture::PLENTY).unwrap() {
+        Look::Opened(store) => (store.header().width, store.header().height, 0),
+        Look::Decodes(d) => (d.width, d.height, d.bytes / (u64::from(d.width) * u64::from(d.height))),
+    };
+    let jxr = fixture::dir().join("jxr_uint16_rgb.jxr");
+    let store = Store::open(&jxr, fixture::PLENTY).unwrap();
+    let hd = store.header();
+    // Six bytes a pixel from the codec, and as many for the values made of them.
+    assert_eq!(told(&jxr), (hd.width, hd.height, 12));
+    let Some(path) = corpus_heic() else {
+        eprintln!("photo.heic not in the corpus: skipped");
+        return;
+    };
+    assert_eq!(told(&path), (5202, 3464, 0));
+    let tail = temp("photo_tail.heic");
+    fs::write(&tail, [fs::read(&path).unwrap(), vec![0; 4]].concat()).unwrap();
+    assert_eq!(told(&tail), (5202, 3464, 6));
+    let _ = fs::remove_file(&tail);
+}
+
 /// Windows' HEIF codec's pixels of a file, RGB.
+#[cfg(windows)]
 fn windows(data: &[u8]) -> Vec<u8> {
     let f = wic::decode(data, |_, _, _, _| Ok(())).unwrap();
     assert_eq!((f.channels, f.bits), (3, 8));
@@ -296,6 +337,7 @@ fn windows(data: &[u8]) -> Vec<u8> {
 
 /// P5-2b's marks for the engine's own pixels against Windows' codec's
 /// (`bench\heic_rule.py`; PHASE5_DESIGN 4.2, the decision of 2026-12-21).
+#[cfg(windows)]
 fn within_the_marks(ours: &[u8], theirs: &[u8], what: &str) {
     assert_eq!(ours.len(), theirs.len(), "{what}");
     let n = (ours.len() / 3) as f64;
@@ -318,6 +360,7 @@ fn within_the_marks(ours: &[u8], theirs: &[u8], what: &str) {
 }
 
 /// `px` (rows of `w` pixels) turned a quarter anticlockwise.
+#[cfg(windows)]
 fn quarter(px: &[u8], w: usize) -> Vec<u8> {
     let h = px.len() / 3 / w;
     let mut out = Vec::with_capacity(px.len());
@@ -329,6 +372,7 @@ fn quarter(px: &[u8], w: usize) -> Vec<u8> {
     out
 }
 
+#[cfg(windows)]
 #[test]
 fn photo_heic_is_the_engines_own() {
     let Some(path) = corpus_heic() else {
@@ -488,6 +532,35 @@ fn the_boxes_foresee_only_what_windows_is_known_to_give() {
     assert_eq!(facts(&p, false), None);
     // No size.
     assert_eq!(facts(&[(hvcc(1, 8), true)], false), None);
+}
+
+/// P6-S4: what a system can't decode yet it tells of all the same, as far as
+/// the boxes say it, and refuses in one plain sentence.
+#[test]
+fn where_heic_is_not_read_yet_the_header_is_told_and_the_pixels_refused_in_words() {
+    if heif_ready() {
+        return;
+    }
+    let refused = |e: dfv_engine::Error| {
+        assert!(e.kind == ErrorKind::Unreadable && e.final_ && !e.needs_fallback, "{e:?}");
+        assert!(e.reason.contains(messages::DROPPED_WORDS) && e.reason.contains("HEIC pictures on"), "{e:?}");
+        assert!(!e.reason.contains('\n'), "{e:?}");
+    };
+    let path = temp("told.heic");
+    fs::write(&path, small_heif(&[(ispe(64, 48), false), (hvcc(1, 8), true), (bx(b"irot", &[1]), true)], false)).unwrap();
+    let store = Store::open(&path, fixture::PLENTY).unwrap();
+    let hd = store.header();
+    assert_eq!((hd.width, hd.height, hd.turn, hd.how.as_str()), (48, 64, 1, "HEIC, its header only"));
+    refused(store.load(&store.frame().unwrap()).unwrap_err());
+    // Ten bits: not foreseen, so it is refused at open.
+    fs::write(&path, small_heif(&[(ispe(64, 48), false), (hvcc(1, 10), true)], false)).unwrap();
+    refused(Store::open(&path, fixture::PLENTY).err().unwrap());
+    // Not a word about anything else: a cut file, junk under the name.
+    for bytes in [&b"\0\0\0\x18ftypheic\0\0\0\0heicmif1"[..], b"\0\0\0\x18ftypheic"] {
+        fs::write(&path, bytes).unwrap();
+        refused(Store::open(&path, fixture::PLENTY).err().unwrap());
+    }
+    let _ = fs::remove_file(&path);
 }
 
 #[test]

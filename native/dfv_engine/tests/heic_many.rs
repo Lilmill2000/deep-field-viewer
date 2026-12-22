@@ -1,10 +1,14 @@
 //! HEIC pictures leave nothing behind (PHASE5_DESIGN 4.2, P5-2b). A test
 //! binary of its own: it counts the whole process's handles and memory.
+#![cfg(windows)] // (Windows' decoders; F11 brings the other systems')
 
 use std::fs;
 use std::path::PathBuf;
 
-use dfv_engine::small::wic::heic_own;
+use dfv_engine::small::heif::heic_own;
+
+#[path = "common/job.rs"]
+mod job;
 
 /// The decoders and their buffers are let go after each picture: many
 /// pictures in one process end with the memory of a few, and with no more
@@ -13,8 +17,6 @@ use dfv_engine::small::wic::heic_own;
 /// Windows' own HEIF codec (8 and 8.7 a picture, 2026-12-21).
 #[test]
 fn many_heics_leave_nothing_behind() {
-    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
     let bench = std::env::var_os("DFV_BENCH_DATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("..").join("dfv-bench-data"));
@@ -24,13 +26,7 @@ fn many_heics_leave_nothing_behind() {
         return;
     }
     let data = fs::read(&path).unwrap();
-    let held = || unsafe {
-        let mut handles = 0;
-        GetProcessHandleCount(GetCurrentProcess(), &mut handles).unwrap();
-        let mut m = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
-        assert!(K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb).as_bool());
-        (handles, m.PagefileUsage as i64 >> 20)
-    };
+    let held = || (job::handles(), job::committed() as i64 >> 20);
     let mut seen = Vec::new();
     for i in 0..24 {
         heic_own(&data, 8).expect("the engine's own").unwrap();

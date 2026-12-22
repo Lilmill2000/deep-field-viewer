@@ -94,8 +94,12 @@ fn decode_trace_is_the_last_line() {
     assert_eq!(out.lines().count(), 1);
     let line = last_line(&out);
     assert!(line.starts_with("{\"cmd\":\"decode\",\"exit\":0,"), "{line}");
-    for key in ["start_ms", "open_ms", "load_ms", "total_ms", "cpu_s", "peak_ws_mb", "peak_private_mb"] {
+    for key in ["open_ms", "load_ms", "total_ms", "cpu_s", "peak_ws_mb"] {
         assert_ne!(field(line, key), "null", "{key}");
+    }
+    // (The others don't tell them.)
+    if cfg!(windows) {
+        assert!(field(line, "start_ms") != "null" && field(line, "peak_private_mb") != "null", "{line}");
     }
     assert_eq!(field(line, "bytes"), "18");
     assert_eq!(field(line, "wait_ms"), "null");
