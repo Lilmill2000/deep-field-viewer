@@ -103,6 +103,11 @@ fn f32_scaled(x: f32, scale: f32) -> f32 {
     x.max(0.0).min(1.0) * scale + 0.5
 }
 
+/// A float's display byte; `light`: it counts light.
+pub(crate) fn float_byte(v: f32, light: bool) -> u8 {
+    if light { To8::F32Light } else { To8::F32Plain }.f(v)
+}
+
 /// One sample to a display byte: `_to8(dtype, depth, linear)`'s function.
 enum To8 {
     Same,

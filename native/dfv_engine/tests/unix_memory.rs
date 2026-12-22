@@ -239,6 +239,54 @@ fn freed_by_threads() {
     if first > 1 << 30 {
         sys::alloc::allow(1 << 30);
     }
+    beside_freed_blocks(|| {
+        let kept = own_memory();
+        let one = ask(500 * MB).map(|mut v| v.resize(500 * MB, 1));
+        println!("all freed, {kept} MB kept; then 500 MB: {}", if one.is_some() { "given" } else { "refused" });
+        assert!(one.is_some());
+    });
+    assert!(sys::peak().unwrap() <= (1 << 30) + 16 * MB as u64);
+}
+
+/// The viewer opens one picture after another: where little is left (here
+/// `DFV_SIM_RAM_MB` says so), what the last ones took goes back before the
+/// next one's plan is made.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn an_open_plans_with_what_was_freed_before() {
+    for (mb, goes_back) in [("1500", true), ("16000", false)] {
+        let done = alone("plans_an_open").env("DFV_SIM_RAM_MB", mb).output().unwrap();
+        let said = String::from_utf8_lossy(&done.stdout).into_owned();
+        assert!(done.status.success(), "{}\n{said}{}", done.status, String::from_utf8_lossy(&done.stderr));
+        println!("{said}");
+        assert!(said.contains(if goes_back { "given back" } else { "left alone" }), "{mb} MB: {said}");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+#[ignore = "run by an_open_plans_with_what_was_freed_before"]
+fn plans_an_open() {
+    beside_freed_blocks(|| {
+        let before = own_memory();
+        let (ram, now) = (dfv_engine::budget::ram_for_an_open() >> 20, own_memory());
+        println!("{before} MB kept, {now} after the question: {ram} MB for an open");
+        assert!(before > 300, "the allocator kept nothing: this test no longer tries what it is for");
+        println!("{}", if now < 50 { "given back" } else { "left alone" });
+    });
+}
+
+/// This process' own memory, in MB.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn own_memory() -> usize {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find_map(|l| l.strip_prefix("RssAnon:")).unwrap();
+    line.trim().trim_end_matches(" kB").parse::<usize>().unwrap() >> 10
+}
+
+/// Runs `then` while the allocator still keeps what 16 threads have freed.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn beside_freed_blocks(then: impl FnOnce()) {
     let (freed, end) = (Barrier::new(17), Barrier::new(17));
     std::thread::scope(|s| {
         for _ in 0..16 {
@@ -256,14 +304,11 @@ fn freed_by_threads() {
             });
         }
         freed.wait();
-        let status = fs::read_to_string("/proc/self/status").unwrap();
-        let kept = status.lines().find(|l| l.starts_with("RssAnon")).unwrap().to_string();
-        let one = ask(500 * MB).map(|mut v| v.resize(500 * MB, 1));
-        println!("all freed, {kept}; then 500 MB: {}", if one.is_some() { "given" } else { "refused" });
+        // (Whatever it finds: the threads wait for the end.)
+        let went = std::panic::catch_unwind(std::panic::AssertUnwindSafe(then));
         end.wait();
-        assert!(one.is_some());
+        went.unwrap();
     });
-    assert!(sys::peak().unwrap() <= (1 << 30) + 16 * MB as u64);
 }
 
 /// The same as `told_1_gb` without being told, in a container that is written
@@ -430,9 +475,9 @@ fn asks_while_a_block_goes_back() {
     assert!(asked > 20 && refused == 0, "{refused} of {asked} refused");
 }
 
-/// Free memory that each processor keeps for itself: since Linux 6.7 up to an
-/// eighth of the PC's for all of them, until it runs short. The system counts
-/// it neither as free nor as used, so `memory` is too low by it.
+/// Free memory that each processor keeps for itself, since Linux 6.7 quite a
+/// lot (1.6 GB of 16 seen). The system counts it neither as free nor as used,
+/// so `memory` is too low by it.
 fn kept_by_processors() -> i64 {
     let text = if cfg!(target_os = "linux") { std::fs::read_to_string("/proc/zoneinfo").unwrap() } else { String::new() };
     let pages = |line: &str| line.trim().strip_prefix("count:").map(|n| n.trim().parse::<i64>().unwrap());

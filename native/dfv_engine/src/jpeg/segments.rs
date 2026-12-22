@@ -260,6 +260,9 @@ pub struct FrameInfo {
 pub struct Facts {
     /// EXIF orientation after `ImageStore`'s rule: 1-8.
     pub turn: u8,
+    /// The Exif block names an orientation (1..8): a `turn` of 1 is then
+    /// what the file says, not a default.
+    pub turn_given: bool,
     pub icc: Option<Vec<u8>>,
     pub ppi: Option<f64>,
     pub adobe_transform: Option<u8>,
@@ -553,6 +556,7 @@ fn facts(head: &[u8], segs: &[Segment]) -> Facts {
     let ppi = round4(xres * 25.4);
     Facts {
         turn,
+        turn_given: matches!(tags.orientation, Some(1..=8)),
         icc: if icc.is_empty() { None } else { Some(icc) },
         ppi: if ppi > 26.0 { sane_ppi(ppi) } else { None },
         adobe_transform,

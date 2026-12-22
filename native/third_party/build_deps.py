@@ -98,13 +98,17 @@ _MACOS = {"MACOSX_DEPLOYMENT_TARGET": "11.0", "ZERO_AR_DATE": "1"}
 # No Mac has SVE outside its SME mode, so nothing would ever call that code.
 _NO_SVE = {"libaom": (*_UNIX["libaom"], "-DENABLE_SVE=0", "-DENABLE_SVE2=0"),
            "libjxl": (*_UNIX["libjxl"], *(f"-DJPEGXL_ENABLE_HWY_{t}=OFF" for t in ("SVE", "SVE2", "SVE2_128")))}
+# With clang on x86-64 skcms gets AVX2 and AVX-512 copies that it picks by a
+# cpuid of its own, which DFV_SIM_CPU does not hold (as FJXL_ENABLE_AVX2 below);
+# GCC's builds have none. Its CMake takes these answers instead of asking.
+_NO_WIDE_SKCMS = {"libjxl": (*_UNIX["libjxl"], "-DCXX_MAVX2_SUPPORTED=OFF", "-DCXX_MAVX512F_SUPPORTED=OFF")}
 TARGETS = {
     WINDOWS: Target(C_FLAGS),
     "x86_64-unknown-linux-gnu": Target(["-march=x86-64", "-mtune=generic", *_LINUX], _UNIX),
     "aarch64-unknown-linux-gnu": Target(["-march=armv8-a", *_LINUX], _UNIX, nasm=False),
     # clang takes a Core 2 for the oldest Mac unless told otherwise.
     # NASM writes no oldest macOS into its objects unless told to, and the linker remarks on each.
-    "x86_64-apple-darwin": Target(["-march=x86-64", "-mtune=generic"], _UNIX, "clang", "clang++",
+    "x86_64-apple-darwin": Target(["-march=x86-64", "-mtune=generic"], {**_UNIX, **_NO_WIDE_SKCMS}, "clang", "clang++",
                                   env={**_MACOS, "NASMENV": "!--reproducible!--before!build_version macos,11,0"}),
     # Here clang's own choice, an M1, is the oldest there is.
     "aarch64-apple-darwin": Target([], {**_UNIX, **_NO_SVE}, "clang", "clang++", nasm=False, env=_MACOS),
@@ -259,8 +263,10 @@ RECIPES = [
         headers={"s/src/liblzma/api/lzma.h": "lzma.h", "s/src/liblzma/api/lzma": "lzma"},
         licences=("COPYING", "COPYING.0BSD"),
     ),
-    # The C++ probe of 3.3: exceptions across threads, and vectors by value.
-    Recipe("", "", shims=(Shim("dfv_probe_cxx", "probe_cxx.cc", flags=("-std=c++17",)),)),
+    # The C++ probe of 3.3: exceptions across threads, and vectors by value;
+    # and memory that runs out when a test says so.
+    Recipe("", "", shims=(Shim("dfv_probe_cxx", "probe_cxx.cc", flags=("-std=c++17",)),
+                          Shim("dfv_probe_new", "probe_new.cc", flags=("-std=c++17",)))),
 ]
 
 
@@ -498,8 +504,11 @@ class Builder:
             self.run(log, [self.tools["ar"], "rcs" if "apple" in self.target else "rcsD", new / "lib" / f"lib{shim.lib}.a", obj], work)
         if self.windows:
             self.check_moves(log, sorted((new / "lib").glob("*.a")))
-        elif r.name == "libjxl" and b"gcc_except_tab" not in (new / "lib" / "libdfv_jxl.a").read_bytes():
-            raise Stop("libjxl was built without C++ exceptions after all: memory that runs out would be lost (see _UNIX).")
+        elif r.name == "libjxl":
+            if b"gcc_except_tab" not in (new / "lib" / "libdfv_jxl.a").read_bytes():
+                raise Stop("libjxl was built without C++ exceptions after all: memory that runs out would be lost (see _UNIX).")
+            if any(b"skcms_Transform" + cpu in p.read_bytes() for p in (new / "lib").glob("*.a") for cpu in (b"Hsw", b"Skx")):
+                raise Stop("skcms was built with AVX2 or AVX-512 copies after all, which nothing holds (see _NO_WIDE_SKCMS).")
         for place, name_in in r.headers.items():
             root, _, rest = place.partition("/")
             path, to = {"s": s, "b": b}[root] / rest, new / "include" / name_in

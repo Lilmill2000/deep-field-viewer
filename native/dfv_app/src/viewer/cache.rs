@@ -735,7 +735,7 @@ impl Cache {
             return;
         }
         let quarter = workers();
-        let opened = std::panic::catch_unwind(|| Store::open_held(std::path::Path::new(path), Budget { ram: available_ram(), workers: quarter }));
+        let opened = std::panic::catch_unwind(|| Store::open_held(std::path::Path::new(path), Budget { ram: dfv_engine::budget::ram_for_an_open(), workers: quarter }));
         let store = match opened {
             Ok(Ok(s)) => Arc::new(s),
             _ => {

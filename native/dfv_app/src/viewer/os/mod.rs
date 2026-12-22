@@ -1,11 +1,11 @@
 //! Everything the viewer asks of the system it runs on (PHASE6_DESIGN 4.1).
 //! `cfg` picks the file; the calls are plain functions and `Win` is a plain
-//! number, so Windows pays nothing for it. The window's part has been brought
-//! over (V1: what the window hears is `app_events`, its start and end
-//! `app_start`); drawing, text and the start-up code follow with V2. The files
-//! of the other systems are filled in one by one, and nothing here changes for
-//! that.
-#![allow(dead_code, unused_imports)] // (until V2)
+//! number, so Windows pays nothing for it. What the window hears is
+//! `app_events`, its start and end `app_start` (V1). Drawing, text and what else
+//! needs the system in the viewer's other files has its Windows part in blocks
+//! marked `cfg(windows)` (V2); words come from `text_linux` and `mac_text`
+//! elsewhere. The files of the other systems are filled in one by one, and
+//! nothing here changes for that.
 
 use std::path::PathBuf;
 
@@ -16,8 +16,11 @@ pub mod null;
 mod null_tests;
 
 #[cfg(windows)]
+#[allow(dead_code)] // (until V9)
 mod reveal;
+// (The tests' viewer sits on the null window: of this one they use parts.)
 #[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
 pub mod win;
 
 #[cfg(unix)]
@@ -45,20 +48,30 @@ pub mod mac_text;
 
 pub use ask::{Answer, Ask, Buttons, Filter};
 
+use super::render::{BackBuffer, Rect};
+
 // The tests have a window that only writes down what it is asked.
 #[cfg(test)]
-pub use null::{ask, dirs, give_way, loaded_modules, open_with_default, preload, reveal, Paint, Win};
+pub use null::{ask, give_way, loaded_modules, preload, Paint, Win};
+#[cfg(test)]
+#[allow(unused_imports)] // (until V9 and V10)
+pub use null::{dirs, open_with_default, reveal};
 
 #[cfg(all(windows, not(test)))]
 pub use ask::ask;
 #[cfg(all(windows, not(test)))]
+#[allow(unused_imports)] // (until V9)
 pub use reveal::{open_with_default, reveal};
 #[cfg(all(windows, not(test)))]
-pub use win::{dirs, give_way, loaded_modules, preload, Paint, Win};
+#[allow(unused_imports)] // (until V10)
+pub use win::dirs;
+#[cfg(all(windows, not(test)))]
+pub use win::{give_way, loaded_modules, preload, Paint, Win};
 
 #[cfg(all(unix, not(test)))]
 pub use dialogs::ask;
 #[cfg(all(unix, not(test)))]
+#[allow(unused_imports)] // (until V9)
 pub use shell::{open_with_default, reveal};
 #[cfg(unix)]
 pub use winit::run;
@@ -107,6 +120,7 @@ pub enum Msg {
 }
 
 /// The pointer's shapes.
+#[allow(dead_code)] // (until V6 and V8)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Cursor {
     #[default]
@@ -164,7 +178,46 @@ pub struct Mods {
     pub ctrl: bool,
 }
 
+/// What a second window hears (`Win::second`). Positions are client pixels.
+#[allow(dead_code)] // (until V10)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// From a press to its release also from outside the window.
+    Pointer { what: Pointer, x: i32, y: i32, mods: Mods },
+    /// The pointer has left the window, or the system took it away while the
+    /// button was held: no `Release` comes.
+    Left,
+    /// `delta`: 120 for a notch of the wheel, away from the user.
+    Wheel { x: i32, y: i32, delta: i32, mods: Mods },
+    Key { key: Key, mods: Mods },
+    /// The time of `Win::timer` has come.
+    Timer(usize),
+    /// `Msg::Tool` was posted to it.
+    Tool,
+    /// It has gone: `Win::close`, its own close button, or the viewer's window went.
+    Closed,
+}
+
+/// What a second window shows and does. It is called on the viewer's thread,
+/// never before `Win::second` has given the window, and never while another
+/// call is under way: so from inside a call ask for `invalidate`, not `update`,
+/// and ask the user nothing.
+#[allow(dead_code)] // (until V10)
+pub trait Second {
+    /// Draw `part`; the rest of `buf`, which is as big as the window's client
+    /// area, is as it was drawn before. (In a new size it is all of it.)
+    fn draw(&mut self, buf: &mut BackBuffer, part: Rect);
+
+    fn hear(&mut self, event: Event);
+
+    /// The pointer's shape where it is now.
+    fn cursor(&self) -> Cursor {
+        Cursor::Arrow
+    }
+}
+
 /// The folders for the viewer's own files.
+#[allow(dead_code)] // (until V10)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dirs {
     pub settings: PathBuf,

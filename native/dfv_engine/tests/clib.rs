@@ -14,7 +14,7 @@ use std::ffi::{c_char, c_int, c_void, CStr};
 use std::mem::{offset_of, size_of, zeroed};
 use std::process::Command;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use dfv_engine::clib::{aom, dav1d, jxl, lzma, openjpeg, webp};
 
@@ -148,7 +148,7 @@ fn structs_have_the_layout_of_the_headers() {
     );
     // SAFETY: returns a constant.
     assert_eq!(unsafe { dfv_probe_aom_abi() }, aom::ENCODER_ABI);
-    use jxl::{BasicInfo, ColorEncoding, PixelFormat};
+    use jxl::{BasicInfo, BitDepth, ChunkedInput, ColorEncoding, ExtraChannelInfo, MemoryManager, OutputProcessor, PixelFormat};
     assert_eq!(
         layout(dfv_probe_jxl_layout),
         [
@@ -160,6 +160,11 @@ fn structs_have_the_layout_of_the_headers() {
             offset_of!(PixelFormat, endianness), offset_of!(PixelFormat, align), size_of::<ColorEncoding>(),
             offset_of!(ColorEncoding, white_point_xy), offset_of!(ColorEncoding, transfer_function),
             offset_of!(ColorEncoding, gamma), offset_of!(ColorEncoding, rendering_intent),
+            size_of::<BitDepth>(), offset_of!(BitDepth, bits_per_sample), size_of::<ExtraChannelInfo>(),
+            offset_of!(ExtraChannelInfo, alpha_premultiplied), offset_of!(ExtraChannelInfo, cfa_channel),
+            size_of::<MemoryManager>(), offset_of!(MemoryManager, free), size_of::<ChunkedInput>(),
+            offset_of!(ChunkedInput, data_at), offset_of!(ChunkedInput, release), size_of::<OutputProcessor>(),
+            offset_of!(OutputProcessor, seek), offset_of!(OutputProcessor, set_finalized_position),
         ],
         "libjxl"
     );
@@ -291,13 +296,33 @@ fn libaom_writes_and_dav1d_reads_av1() {
     assert!(av1_decode(&stream[..stream.len() / 3]).is_err());
 }
 
+/// Set only in `clib_throws_child`: libjxl takes its memory from the probe.
+static COUNTED: AtomicBool = AtomicBool::new(false);
+
+/// What a coder is made with: null for libjxl's own memory, or the probe's.
+fn memory<T>() -> *const T {
+    /// `JxlMemoryManager`.
+    #[repr(C)]
+    struct Memory {
+        user: usize,
+        alloc: unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void,
+        free: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    }
+    static PROBE: Memory = Memory { user: 0, alloc: dfv_probe_take, free: dfv_probe_give };
+    if COUNTED.load(Ordering::SeqCst) {
+        (&raw const PROBE).cast()
+    } else {
+        null()
+    }
+}
+
 /// `px` as a JPEG XL file in `out`: its size, or the call that failed.
 /// `distance` None: lossless. The efforts are DFV's own (PHASE5_DESIGN 5.3).
 fn jxl_encode_into(px: &[u8], w: usize, h: usize, distance: Option<f32>, runner: Option<&jxl::Runner>, out: &mut [u8]) -> Result<usize, &'static str> {
     // SAFETY: the calls in the order encode.h gives, up to the first that
     // fails; the encoder goes before `runner`.
     unsafe {
-        let enc = jxl::JxlEncoderCreate(null());
+        let enc = jxl::JxlEncoderCreate(memory());
         if enc.is_null() {
             return Err("JxlEncoderCreate");
         }
@@ -350,7 +375,7 @@ fn jxl_decode_into(file: &[u8], runner: Option<&jxl::Runner>, px: &mut Vec<u8>) 
     // fails; the buffer has the size of the picture the header states; the
     // decoder goes before `runner`.
     unsafe {
-        let dec = jxl::JxlDecoderCreate(null());
+        let dec = jxl::JxlDecoderCreate(memory());
         if dec.is_null() {
             return Err(-1);
         }
@@ -703,6 +728,101 @@ fn libjpeg_turbo_writes_and_reads_jpeg() {
 
 // ---- without memory ---------------------------------------------------------------------------
 
+#[link(name = "dfv_probe_new", kind = "static", modifiers = "-bundle")]
+extern "C" {
+    fn dfv_probe_take(_: *mut c_void, size: usize) -> *mut c_void;
+    fn dfv_probe_give(_: *mut c_void, block: *mut c_void);
+    fn dfv_probe_grant(n: i64) -> i64;
+    fn dfv_probe_held() -> i64;
+}
+extern "C" {
+    // (In the shim that ships, for this test alone.)
+    fn dfv_jxl_test_memory(take: unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void, give: unsafe extern "C" fn(*mut c_void, *mut c_void));
+}
+const THROWS: &str = "DFV_TEST_CLIB_THROWS";
+
+/// Run only as the child of `what_libjxl_throws_becomes_an_error_and_its_memory_comes_back`.
+#[test]
+fn clib_throws_child() {
+    if std::env::var_os(THROWS).is_none() {
+        return;
+    }
+    COUNTED.store(true, Ordering::SeqCst);
+    // SAFETY: both take what malloc gave, whoever asked it.
+    unsafe { dfv_jxl_test_memory(dfv_probe_take, dfv_probe_give) };
+    const ALL: i64 = i64::MAX;
+    // SAFETY: these read or set a counter each.
+    let caught = || unsafe { jxl::dfv_jxl_caught() };
+    let held = || unsafe { dfv_probe_held() };
+    // libjxl loses up to 9 small blocks by itself, where a constructor
+    // throws; one of the picture's planes would be 720 KB.
+    const SMALL: i64 = 16 << 10;
+    // Grant `n` more requests; how many were asked for since `ALL` were granted.
+    let grant = |n| ALL - unsafe { dfv_probe_grant(n) };
+    // More than one group of 256 x 256, so that the pool has something to do.
+    let (w, h) = (600, 300);
+    let px = busy(w, h);
+    let (mut out, mut back) = (vec![0u8; 2 * px.len()], vec![0u8; px.len()]);
+    let n = jxl_encode_into(&px, w, h, Some(1.0), None, &mut out).unwrap();
+    let file = out[..n].to_vec();
+    // How it is written; None: `file` is read.
+    let (lossy, lossless) = (Some(Some(1.0)), Some(None));
+    for (name, writes, runner) in [
+        ("reading, one thread", None, None),
+        ("reading, on the pool", None, Some(&POOL)),
+        ("writing, one thread", lossy, None),
+        ("writing, on the pool", lossy, Some(&POOL)),
+        ("writing without loss, one thread", lossless, None),
+        ("writing without loss, on the pool", lossless, Some(&POOL)),
+    ] {
+        let mut work = || match writes {
+            Some(distance) => jxl_encode_into(&px, w, h, distance, runner, &mut out).is_ok(),
+            None => jxl_decode_into(&file, runner, &mut back).is_ok(),
+        };
+        // (Once for what is made only once and stays.)
+        assert!(work(), "{name}");
+        let stays = held();
+        grant(ALL);
+        assert!(work(), "{name}");
+        let asked = grant(ALL);
+        assert!(held() - stays < SMALL, "{name}: {} bytes left behind by a good run", held() - stays);
+        let (mut tries, mut errors, mut thrown, mut most) = (0, 0, 0, 0);
+        for n in (0..asked).step_by(asked as usize / 50 + 1) {
+            let (start, before) = (held(), caught());
+            grant(n);
+            let ok = work();
+            grant(ALL);
+            // (On the pool a run asks for fewer when fewer threads take part.)
+            assert!(!ok || n > asked * 3 / 4, "{name}: well with only {n} of {asked} requests granted");
+            tries += 1;
+            errors += !ok as i32;
+            thrown += (caught() > before) as i32;
+            most = most.max(held() - start);
+        }
+        println!("{name}: {asked} requests; refused from one of {tries} on: {errors} errors, {thrown} by exceptions, at most {most} bytes lost");
+        assert!(thrown > tries / 2, "{name}: this test no longer tries what it is for");
+        assert!(most < SMALL, "{name}: {most} bytes lost after a refusal");
+        assert!(work(), "{name}: not well again");
+    }
+    println!("child ok");
+}
+
+/// The same on every system (macOS has no limit for a process that its malloc
+/// keeps to, as the next test needs): libjxl's own code throws, on the calling
+/// thread and on the pool, the shim answers with an error, and what was taken
+/// on the way is given back.
+#[test]
+fn what_libjxl_throws_becomes_an_error_and_its_memory_comes_back() {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "clib_throws_child", "--nocapture", "--test-threads=1"])
+        .env(THROWS, "1")
+        .output()
+        .unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    println!("{text}");
+    assert!(out.status.success() && text.contains("child ok"), "the child failed ({}):\n{text}", out.status);
+}
+
 // Not on macOS: it has no limit for a process that its malloc keeps to.
 #[cfg(not(target_os = "macos"))]
 const LOW: &str = "DFV_TEST_CLIB_LOW_MEMORY";
@@ -757,12 +877,13 @@ fn clib_low_memory_child() {
     let mut thrown = 0;
     // How it is written; None: `file` is read.
     let (lossy, lossless) = (Some(Some(1.0)), Some(None));
+    // (Reading first: it needs 10 MB, and the heap may keep 17 after writing.)
     for (name, writes, runner) in [
+        ("reading, one thread", None, None),
+        ("reading, on the pool", None, Some(&POOL)),
         ("writing, one thread", lossy, None),
         ("writing, on the pool", lossy, Some(&POOL)),
         ("writing without loss, on the pool", lossless, Some(&POOL)),
-        ("reading, one thread", None, None),
-        ("reading, on the pool", None, Some(&POOL)),
     ] {
         let (start, before) = (job::committed(), caught());
         let (mut spare, mut errors, mut good, mut written) = (0, 0, 0, 0);

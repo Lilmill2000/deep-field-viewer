@@ -7,8 +7,8 @@
 //!    exit 3 before anything is opened (A.3 row 1).
 //! 2. `Store::open`: an error is `Can't open {name}:` (exit 1), or "not yet"
 //!    when the engine leaves the picture to a fallback (exit 3).
-//! 3. The load starts on its own thread; the export follows it (JPEG and
-//!    TIFF on the shortest road, §6) or waits for it.
+//! 3. The load starts on its own thread; the export follows it (JPEG, TIFF and
+//!    JPEG XL on the shortest road, §6) or waits for it.
 //! 4. A load error is `Couldn't read {name}:` (exit 1, or 3 likewise).
 //! 5. Saved: the success line on stdout, the notes on stderr. A refusal is
 //!    `Couldn't save {name}:` + `plain_words(e, Save)` (exit 1), "not yet"

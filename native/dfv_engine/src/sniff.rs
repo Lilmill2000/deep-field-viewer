@@ -282,7 +282,7 @@ fn le_u32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
-fn is_raw_ext(ext: &str) -> bool {
+pub(crate) fn is_raw_ext(ext: &str) -> bool {
     RAW_EXTS.contains(&ext)
 }
 

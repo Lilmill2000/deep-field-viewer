@@ -118,6 +118,7 @@ impl Frame {
             .filter(|&n| n <= isize::MAX as usize)
             .ok_or_else(no_memory)?;
         let layout = Layout::array::<u8>(len).map_err(|_| no_memory())?;
+        let _held = crate::room::beside(len);
         // SAFETY: `layout` has a non-zero size (w, h >= 1).
         let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or_else(no_memory)?;
         let mut claimed = Vec::new();

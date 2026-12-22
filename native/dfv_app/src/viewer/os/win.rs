@@ -1,16 +1,16 @@
 //! The window on Windows: `Win` holds its HWND, and what the viewer asks of
 //! its window is asked here, call for call what the handlers called before
-//! (P6-V1). The Windows files beside it (`startup`, `fullscreen`, `taskbar`,
-//! `input`, `chrome`'s tooltips) do their part through it. Item V2 fills in
-//! a second window and the screen's size.
+//! (P6-V1). The Windows parts beside it (`startup`, `fullscreen`, `taskbar`,
+//! `input`, `chrome`'s tooltips) do their share through it.
 
 use core::ffi::c_void;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::OnceLock;
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HGLOBAL, HMODULE, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HGLOBAL, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleDC, CreateRectRgn, CreateSolidBrush, DeleteDC, DeleteObject,
     EndPaint, ExcludeClipRect, FillRect, GdiFlush, GetDC, GetUpdateRect, InvalidateRect, InvalidateRgn, ReleaseDC,
@@ -22,17 +22,23 @@ use windows::Win32::System::ProcessStatus::{K32EnumProcessModules, K32GetModuleB
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetWindowPlacement, GetWindowRect, GetWindowTextW, IsZoomed, KillTimer,
-    LoadCursorW, PostMessageW, ScrollDC, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowTextW,
-    HCURSOR, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
-    IDC_SIZEWE, WINDOWPLACEMENT, WM_APP, WM_CLOSE, WM_DPICHANGED, WM_TIMER,
+    CreateWindowExW, DefWindowProcW, GetCursorPos, GetForegroundWindow, GetWindowPlacement, GetWindowRect,
+    GetWindowTextW, IsZoomed, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, ScrollDC, SendMessageW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, CS_DBLCLKS, CS_HREDRAW,
+    CS_VREDRAW, HCURSOR, HTCLIENT, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WINDOWPLACEMENT, WINDOW_EX_STYLE, WM_APP,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_TIMER,
+    WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
-use super::{Cursor, Dirs, Msg};
+use super::{Cursor, Dirs, Event, Msg, Pointer, Second};
 use crate::viewer::render::{self, colorref, BackBuffer, Layout, Rect, CANVAS, WINDOW};
+use crate::viewer::win32::{held, key_of, keys_held, typed, wheel, xy};
 use crate::viewer::{chrome, fullscreen, input, placement, startup, steps, taskbar};
 
 // The clipboard's calls, declared here: the `windows` crate has them behind a
@@ -127,8 +133,13 @@ pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-fn rect(r: Rect) -> RECT {
+/// A rectangle as Windows has it, and back.
+pub fn rect(r: Rect) -> RECT {
     RECT { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h }
+}
+
+pub fn rect_of(r: RECT) -> Rect {
+    Rect { x: r.left, y: r.top, w: r.right.saturating_sub(r.left), h: r.bottom.saturating_sub(r.top) }
 }
 
 impl Win {
@@ -272,6 +283,7 @@ impl Win {
     }
 
     /// The text in the clipboard.
+    #[allow(dead_code)] // (until V6)
     pub fn clipboard(self) -> Option<String> {
         const UNICODE_TEXT: u32 = 13;
         // SAFETY: opened for our own window and closed again; the block
@@ -346,6 +358,35 @@ impl Win {
         unsafe {
             let _ = PostMessageW(Some(self.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
+    }
+
+    /// How much of the screen the window is on a window may fill (all but
+    /// the taskbar), in pixels.
+    #[allow(dead_code)] // (until V10)
+    pub fn screen(self) -> (i32, i32) {
+        let area = fullscreen::monitor(self.hwnd()).map_or(Rect::default(), |m| rect_of(m.rcWork));
+        (area.w, area.h)
+    }
+
+    /// A second window, in front of this one and gone with it, in the middle
+    /// of its screen: with a client area of `client` pixels, or what the
+    /// screen has room for. `inside` draws it and hears its events. The other
+    /// methods here do for it what they do for the viewer's own window, but for
+    /// what is the viewer's alone (its place, full screen, tooltips, test mode).
+    /// Like a question it is made outside any handler, with nothing of the
+    /// viewer borrowed: the viewer's window hears at once that it is no longer
+    /// in front.
+    #[allow(dead_code)] // (until V10)
+    pub fn second(self, title: &str, client: (i32, i32), inside: Rc<RefCell<dyn Second>>) -> Option<Win> {
+        let win = second_window(self.hwnd(), title, client)?;
+        let icon = std::env::current_exe().ok().and_then(|exe| taskbar::icon_file(&exe));
+        let icons = icon.map_or([0; 2], |i| taskbar::set_icon(win.hwnd(), &i, win.dpi(), [0; 2]));
+        SECONDS.with_borrow_mut(|all| all.push(Other { win, inside, buf: None, icons, held: false }));
+        // SAFETY: the window just made.
+        unsafe {
+            let _ = ShowWindow(win.hwnd(), SW_SHOW);
+        }
+        Some(win)
     }
 
     /// The window's place, to come back to at the next start.
@@ -484,6 +525,152 @@ unsafe fn text_in(block: HGLOBAL) -> Option<String> {
     }
 }
 
+// ------------------------------------------------------------------ a second window
+
+/// A second window: what is in it, and what it looks like.
+struct Other {
+    win: Win,
+    inside: Rc<RefCell<dyn Second>>,
+    buf: Option<BackBuffer>,
+    icons: [isize; 2],
+    /// The button was pressed in it and is still down.
+    held: bool,
+}
+
+thread_local! {
+    static SECONDS: RefCell<Vec<Other>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The second window, hidden still. (Its class is registered with the first one.)
+fn second_window(owner: HWND, title: &str, client: (i32, i32)) -> Option<Win> {
+    const CLASS: PCWSTR = w!("DeepFieldViewerSecond");
+    let title = wide(title);
+    let dpi = Win(owner.0 as isize).dpi();
+    let area = fullscreen::monitor(owner).map(|m| rect_of(m.rcWork))?;
+    // (No more than the screen before the frame is added, and with it.)
+    let mut r = RECT { left: 0, top: 0, right: client.0.min(area.w), bottom: client.1.min(area.h) };
+    // SAFETY: a class filled in with a static name (a second time it is
+    // refused: it is there); a RECT to adjust; a NUL-terminated title.
+    let hwnd = unsafe {
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            lpfnWndProc: Some(second_proc),
+            hInstance: startup::instance(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: make_brushes()[0],
+            lpszClassName: CLASS,
+            ..Default::default()
+        });
+        let _ = AdjustWindowRectExForDpi(&mut r, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE(0), dpi);
+        let (w, h) = ((r.right - r.left).min(area.w), (r.bottom - r.top).min(area.h));
+        let (x, y) = (area.x + (area.w - w) / 2, area.y + (area.h - h) / 2);
+        let owner = (!owner.is_invalid()).then_some(owner);
+        let title = PCWSTR(title.as_ptr());
+        CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, title, WS_OVERLAPPEDWINDOW, x, y, w, h, owner, None, Some(startup::instance()), None)
+    }
+    .ok()?;
+    startup::dwm(hwnd, false);
+    Some(Win(hwnd.0 as isize))
+}
+
+/// Do `f` with the second window `win`, if it is one.
+fn other<R>(win: Win, f: impl FnOnce(&mut Other) -> R) -> Option<R> {
+    SECONDS.with_borrow_mut(|all| all.iter_mut().find(|o| o.win == win).map(f))
+}
+
+unsafe extern "system" fn second_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let win = Win(hwnd.0 as isize);
+    // SAFETY: the message as it came.
+    let left_to_windows = || unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+    let Some(inside) = other(win, |o| o.inside.clone()) else { return left_to_windows() };
+    // (A call that is under way hears of nothing else: its paint is Windows'.)
+    let hear = |event: Event| {
+        if let Ok(mut s) = inside.try_borrow_mut() {
+            s.hear(event);
+        }
+        LRESULT(0)
+    };
+    let down = || other(win, |o| o.held) == Some(true);
+    let pointer = |what: Pointer| {
+        let (x, y) = xy(lp);
+        hear(Event::Pointer { what, x, y, mods: held(wp) })
+    };
+    match msg {
+        WM_ERASEBKGND => LRESULT(1), // WM_PAINT covers every pixel
+        WM_PAINT => {
+            let Ok(mut s) = inside.try_borrow_mut() else { return left_to_windows() };
+            let (w, h) = win.client();
+            let kept = other(win, |o| o.buf.take()).flatten().filter(|b| (b.w, b.h) == (w, h));
+            let paint = Paint::begin(win);
+            let part = if kept.is_some() { rect_of(paint.ps.rcPaint) } else { Rect { x: 0, y: 0, w, h } };
+            if let Some(mut buf) = kept.or_else(|| BackBuffer::new(w, h)) {
+                s.draw(&mut buf, part);
+                paint.show(&buf, &[]);
+                other(win, |o| o.buf = Some(buf));
+            }
+            paint.end();
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            // SAFETY: lParam of WM_DPICHANGED is the suggested RECT; our own window.
+            unsafe {
+                let r = *(lp.0 as *const RECT);
+                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            win.invalidate(None);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            other(win, |o| o.held = true);
+            win.capture(true);
+            pointer(if msg == WM_LBUTTONDOWN { Pointer::Press } else { Pointer::DoubleClick })
+        }
+        WM_LBUTTONUP => {
+            other(win, |o| o.held = false);
+            win.capture(false);
+            pointer(Pointer::Release);
+            // (Let go outside the window, it has left now.)
+            win.hear_leave();
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if !down() {
+                win.hear_leave();
+            }
+            pointer(Pointer::Move)
+        }
+        WM_CAPTURECHANGED if lp.0 != win.0 && down() => {
+            other(win, |o| o.held = false);
+            hear(Event::Left)
+        }
+        WM_MOUSELEAVE if !down() => hear(Event::Left),
+        WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
+            LRESULT(inside.try_borrow().is_ok_and(|s| win.cursor(s.cursor())) as isize)
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            let (x, y, delta) = wheel(hwnd, msg, wp, lp);
+            hear(Event::Wheel { x, y, delta, mods: held(wp) })
+        }
+        WM_KEYDOWN => {
+            let mods = keys_held();
+            key_of(wp.0 as u16, mods.ctrl).map_or(LRESULT(0), |key| hear(Event::Key { key, mods }))
+        }
+        WM_CHAR => typed(wp.0 as u32).map_or(LRESULT(0), |key| hear(Event::Key { key, mods: Default::default() })),
+        WM_TIMER => hear(Event::Timer(wp.0)),
+        TOOL => hear(Event::Tool),
+        WM_DESTROY => {
+            let gone = SECONDS.with_borrow_mut(|all| all.iter().position(|o| o.win == win).map(|i| all.remove(i)));
+            // (The window still has the icons until this message is over.)
+            hear(Event::Closed);
+            let r = left_to_windows();
+            gone.map(|o| taskbar::destroy_icons(o.icons));
+            r
+        }
+        _ => left_to_windows(),
+    }
+}
+
 // ------------------------------------------------------------------ painting
 
 /// The strips' and the canvas's brush, for `Paint::blank`.
@@ -566,6 +753,7 @@ impl Paint {
 // ------------------------------------------------------------------ the process
 
 /// `%LOCALAPPDATA%\DeepFieldViewer`, its preview cache and the temp folder.
+#[allow(dead_code)] // (until V10)
 pub fn dirs() -> Option<Dirs> {
     let settings = placement::data_dir()?;
     Some(Dirs { cache: settings.join("previews"), settings, temp: std::env::temp_dir() })
@@ -637,6 +825,7 @@ pub fn loaded_modules() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Mods;
     use super::*;
 
     /// Every `Msg` with the number and the parameters it had as `WM_APP_*`
@@ -676,6 +865,250 @@ mod tests {
     fn a_rectangle_as_windows_has_it() {
         let r = rect(Rect { x: -3, y: 31, w: 900, h: 640 });
         assert_eq!(r, RECT { left: -3, top: 31, right: 897, bottom: 671 });
+        assert_eq!(rect_of(r), Rect { x: -3, y: 31, w: 900, h: 640 });
+    }
+
+    /// A second window's procedure, on one that is made and never shown.
+    #[test]
+    fn what_a_second_window_hears() {
+        use super::super::null_tests::Page;
+        use super::super::Key;
+        let page = Rc::new(RefCell::new(Page::default()));
+        let win = second_window(HWND::default(), "Preview \u{2033}", (320, 200)).expect("a window");
+        SECONDS.with_borrow_mut(|all| all.push(Other { win, inside: page.clone(), buf: None, icons: [0; 2], held: false }));
+        // SAFETY: our own window; `lp` is an address only for WM_DPICHANGED.
+        let send = |msg: u32, wp: usize, lp: isize| unsafe { SendMessageW(win.hwnd(), msg, Some(WPARAM(wp)), Some(LPARAM(lp))) }.0;
+        let at = |x: i32, y: i32| ((y as u32 & 0xFFFF) << 16 | (x as u32 & 0xFFFF)) as isize;
+        let heard = || std::mem::take(&mut page.borrow_mut().heard);
+        let pointer = |what, x, y| Event::Pointer { what, x, y, mods: Default::default() };
+        let whole = Rect { x: 0, y: 0, w: 320, h: 200 };
+        assert_eq!((win.client(), win.title_now()), ((320, 200), "Preview \u{2033}".into()));
+        let (w, h) = win.screen();
+        assert!(w >= 640 && h >= 400, "{w} x {h}");
+
+        // The first paint is of all of it; what was drawn is kept for the next.
+        assert_eq!(send(WM_ERASEBKGND, 0, 0), 1);
+        send(WM_PAINT, 0, 0);
+        assert_eq!(std::mem::take(&mut page.borrow_mut().drawn), [whole]);
+        send(WM_PAINT, 0, 0);
+        assert_ne!(std::mem::take(&mut page.borrow_mut().drawn), [whole]);
+        let mut to = RECT { left: 10, top: 20, right: 400, bottom: 330 };
+        send(WM_DPICHANGED, 120 << 16 | 120, &mut to as *mut RECT as isize);
+        send(WM_PAINT, 0, 0);
+        let (w, h) = win.client();
+        assert!((w, h) != (320, 200) && w > 300 && h > 200, "{w} x {h}");
+        assert_eq!(std::mem::take(&mut page.borrow_mut().drawn), [Rect { x: 0, y: 0, w, h }], "all of it in a new size");
+        assert!(heard().is_empty());
+
+        // The button, with the pointer going outside while it is held.
+        send(WM_MOUSEMOVE, 0, at(5, 6));
+        send(WM_LBUTTONDOWN, 1, at(5, 6));
+        send(WM_MOUSELEAVE, 0, 0);
+        send(WM_MOUSEMOVE, 1, at(-7, 6));
+        send(WM_LBUTTONUP, 0, at(-7, 6));
+        send(WM_MOUSELEAVE, 0, 0);
+        let all = [pointer(Pointer::Move, 5, 6), pointer(Pointer::Press, 5, 6), pointer(Pointer::Move, -7, 6), pointer(Pointer::Release, -7, 6), Event::Left];
+        assert_eq!(heard(), all);
+        // Held, and the capture goes elsewhere.
+        send(WM_LBUTTONDBLCLK, 1, at(5, 6));
+        send(WM_CAPTURECHANGED, 0, win.0);
+        win.capture(false);
+        assert_eq!(heard(), [pointer(Pointer::DoubleClick, 5, 6), Event::Left]);
+        page.borrow_mut().cursor = Cursor::Hand;
+        assert_eq!(send(WM_SETCURSOR, 0, HTCLIENT as isize), 1);
+
+        let mut p = POINT { x: 30, y: 40 };
+        // SAFETY: our own window and a POINT.
+        let _ = unsafe { ClientToScreen(win.hwnd(), &mut p) };
+        send(WM_MOUSEWHEEL, 240 << 16 | 0x04, at(p.x, p.y));
+        send(WM_KEYDOWN, 0x21, 0);
+        send(WM_KEYDOWN, 0x41, 0);
+        send(WM_CHAR, 'a' as usize, 0);
+        send(WM_TIMER, 9, 0);
+        send(TOOL, 0, 0);
+        let mods = Mods { shift: true, ctrl: false };
+        let all = [
+            Event::Wheel { x: 30, y: 40, delta: 240, mods },
+            Event::Key { key: Key::PageUp, mods: Default::default() },
+            Event::Key { key: Key::Char('a'), mods: Default::default() },
+            Event::Timer(9),
+            Event::Tool,
+        ];
+        assert_eq!(heard(), all);
+
+        // While it is being told of one thing it hears of no other.
+        let busy = page.borrow_mut();
+        send(WM_TIMER, 9, 0);
+        send(WM_PAINT, 0, 0);
+        drop(busy);
+        assert!(page.borrow().drawn.is_empty() && heard().is_empty());
+
+        // Its close button; what stands in front of it goes with it, as it
+        // goes itself with the viewer's window.
+        let inner = Rc::new(RefCell::new(Page::default()));
+        let in_front = second_window(win.hwnd(), "In front", (90_000, 90_000)).expect("a window");
+        let ((w, h), room) = (in_front.client(), win.screen());
+        assert!(w <= room.0 && h < room.1, "{w} x {h} on {room:?}");
+        SECONDS.with_borrow_mut(|all| all.push(Other { win: in_front, inside: inner.clone(), buf: None, icons: [0; 2], held: false }));
+        send(WM_CLOSE, 0, 0);
+        assert_eq!((heard(), std::mem::take(&mut inner.borrow_mut().heard)), (vec![Event::Closed], vec![Event::Closed]));
+        assert!(SECONDS.with_borrow(|all| all.is_empty()) && Rc::strong_count(&page) == 1);
+        assert!(!win.post(Msg::Tool), "the window has gone");
+    }
+
+    // (Declared here: the crate has them behind a feature nothing else needs.)
+    #[link(name = "user32", kind = "raw-dylib")]
+    extern "system" {
+        fn CreateDesktopW(name: PCWSTR, device: *const c_void, mode: *const c_void, flags: u32, access: u32, security: *const c_void) -> *mut c_void;
+        fn SetThreadDesktop(desktop: *mut c_void) -> i32;
+        fn CloseDesktop(desktop: *mut c_void) -> i32;
+        fn GetGuiResources(process: *mut c_void, what: u32) -> u32;
+    }
+
+    /// Do `f` on a desktop of its own, which no screen ever shows: windows can
+    /// be shown there, painted and put in front, and the user sees none of it.
+    fn unseen(name: &str, f: impl FnOnce() + Send + 'static) {
+        const GENERIC_ALL: u32 = 0x1000_0000;
+        let name = wide(&format!("dfv-{name}-{}", std::process::id()));
+        // SAFETY: a NUL-terminated name. The desktop is the new thread's before
+        // it has any window, and closed once that is over.
+        unsafe {
+            let desktop = CreateDesktopW(PCWSTR(name.as_ptr()), std::ptr::null(), std::ptr::null(), 0, GENERIC_ALL, std::ptr::null()) as isize;
+            assert!(desktop != 0, "no desktop");
+            let done = std::thread::spawn(move || {
+                // (Or no window is made: it would be on the user's desktop.)
+                assert!(SetThreadDesktop(desktop as *mut c_void) != 0, "not on it");
+                f();
+            })
+            .join();
+            CloseDesktop(desktop as *mut c_void);
+            if let Err(e) = done {
+                std::panic::resume_unwind(e);
+            }
+        }
+    }
+
+    fn destroy(win: Win) {
+        // SAFETY: a window of this thread.
+        unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(win.hwnd()) }.unwrap();
+    }
+
+    /// A second window as `Win::second` gives it, shown: what it paints when.
+    /// (One only: from the third window on Windows takes 2 s to show any there.)
+    #[test]
+    fn a_second_window_that_is_shown() {
+        use super::super::null_tests::Page;
+        unseen("second", || {
+            let page = Rc::new(RefCell::new(Page::default()));
+            let drawn = || std::mem::take(&mut page.borrow_mut().drawn);
+            let win = Win::default().second("Preview", (320, 200), page.clone()).expect("a window");
+            let whole = Rect { x: 0, y: 0, w: 320, h: 200 };
+            win.update();
+            assert_eq!((win.client(), drawn()), ((320, 200), vec![whole]));
+            win.update();
+            assert_eq!(drawn(), [], "nothing to paint");
+            let part = Rect { x: 10, y: 20, w: 30, h: 40 };
+            win.invalidate(Some(part));
+            win.update();
+            assert_eq!(drawn(), [part]);
+            // Another scaling with a rectangle of the same size: all of it anew.
+            let mut r = RECT::default();
+            // SAFETY: our own window and a RECT, which outlives the message.
+            unsafe {
+                GetWindowRect(win.hwnd(), &mut r).unwrap();
+                SendMessageW(win.hwnd(), WM_DPICHANGED, Some(WPARAM(120 << 16 | 120)), Some(LPARAM(&r as *const RECT as isize)));
+            }
+            win.update();
+            assert_eq!((win.client(), drawn()), ((320, 200), vec![whole]));
+            destroy(win);
+            assert_eq!((page.borrow().heard.last(), Rc::strong_count(&page)), (Some(&Event::Closed), 1));
+        });
+    }
+
+    /// Hidden ones, as `second_window` makes them: sizes nobody means, and
+    /// nothing of a window stays behind.
+    #[test]
+    fn second_windows_come_and_go() {
+        use super::super::null_tests::Page;
+        for size in [(0, 0), (-5, 10), (100_000, 5), (i32::MAX, i32::MAX), (i32::MIN, i32::MIN)] {
+            let win = second_window(HWND::default(), "Preview", size).expect("a window");
+            let ((w, h), room) = (win.client(), win.screen());
+            assert!(w <= room.0 && h < room.1, "{size:?}: {w} x {h} on {room:?}");
+            assert!(size.0 != i32::MAX || w > room.0 / 2 && h > room.1 / 2, "{size:?}: {w} x {h} on {room:?}");
+            destroy(win);
+        }
+        // Its icons, its buffer and itself. (Other tests have handles
+        // meanwhile, but not a hundred more than before.)
+        let icon = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../icon.ico");
+        // SAFETY: this process's pseudo-handle; GDI's handles, then USER's.
+        let handles = || unsafe { [0, 1].map(|what| GetGuiResources(-1isize as *mut c_void, what)) };
+        let before = handles();
+        for _ in 0..100 {
+            let win = second_window(HWND::default(), "Preview", (320, 200)).expect("a window");
+            let icons = taskbar::set_icon(win.hwnd(), &icon, 96, [0; 2]);
+            assert!(!icons.contains(&0), "no icon");
+            let page = Rc::new(RefCell::new(Page::default()));
+            SECONDS.with_borrow_mut(|all| all.push(Other { win, inside: page.clone(), buf: None, icons, held: false }));
+            // SAFETY: our own window; WM_PAINT has no parameters.
+            unsafe { SendMessageW(win.hwnd(), WM_PAINT, None, None) };
+            assert_eq!(page.borrow().drawn.len(), 1);
+            destroy(win);
+        }
+        let after = handles();
+        assert!(after.iter().zip(before).all(|(a, b)| *a < b + 100), "GDI, USER: {before:?}, then {after:?}");
+    }
+
+    /// Full screen covers the taskbar's place too, and what the window was
+    /// comes back.
+    #[test]
+    fn into_full_screen_and_back() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_STYLE, WS_CAPTION, WS_POPUP};
+        unseen("full", || {
+            let page = Rc::new(RefCell::new(super::super::null_tests::Page::default()));
+            let win = Win::default().second("Full", (320, 200), page).expect("a window");
+            let now = || {
+                let mut r = RECT::default();
+                // SAFETY: our own window; a RECT to fill.
+                unsafe {
+                    GetWindowRect(win.hwnd(), &mut r).unwrap();
+                    (rect_of(r), GetWindowLongPtrW(win.hwnd(), GWL_STYLE) as u32)
+                }
+            };
+            let before = now();
+            assert!(before.1 & WS_CAPTION.0 == WS_CAPTION.0);
+            assert!(win.full_screen(true));
+            let screen = fullscreen::monitor(win.hwnd()).unwrap();
+            let (r, style) = now();
+            assert_eq!((r, win.client()), (rect_of(screen.rcMonitor), (r.w, r.h)));
+            assert!(style & WS_CAPTION.0 == 0 && style & WS_POPUP.0 != 0, "{style:#x}");
+            assert!(win.full_screen(false));
+            assert_eq!(now(), before);
+            destroy(win);
+        });
+    }
+
+    /// What reaches the window of a buffer: the part asked for, where it is.
+    #[test]
+    fn a_part_presented() {
+        let (w, h) = (37, 23);
+        let mut from = BackBuffer::new(w, h).unwrap();
+        from.pixels().iter_mut().enumerate().for_each(|(i, p)| *p = (i * 7 % 250) as u8 + 1);
+        for (x0, y0, x1, y1) in [(0, 0, w, h), (5, 3, 20, 11), (-4, -4, 60, 60), (36, 22, 37, 23), (9, 9, 9, 12)] {
+            let mut to = BackBuffer::new(w, h).unwrap();
+            // SAFETY: a memory DC of our own, `to`'s bitmap in it meanwhile.
+            unsafe {
+                let dc = CreateCompatibleDC(None);
+                let old = SelectObject(dc, HGDIOBJ(to.bitmap().0));
+                from.present(dc, x0, y0, x1, y1);
+                let _ = GdiFlush();
+                SelectObject(dc, old);
+                let _ = DeleteDC(dc);
+            }
+            let there = |i: usize| (x0..x1).contains(&(i as i32 % w)) && (y0..y1).contains(&(i as i32 / w));
+            for (i, (a, b)) in from.pixels().chunks_exact(4).zip(to.pixels().chunks_exact(4)).enumerate() {
+                assert_eq!(b[..3], if there(i) { [a[0], a[1], a[2]] } else { [0; 3] }, "{i} of {:?}", (x0, y0, x1, y1));
+            }
+        }
     }
 
     #[test]

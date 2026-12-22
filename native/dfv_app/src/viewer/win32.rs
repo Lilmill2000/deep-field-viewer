@@ -63,9 +63,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_ACTIVATEAPP => app_events::front_changed(),
         WM_DROPFILES => {
             // SAFETY: wParam of WM_DROPFILES is its HDROP.
-            if let Some(path) = unsafe { input::dropped(wp.0) } {
-                app_events::dropped(PathBuf::from(path));
-            }
+            app_events::dropped(unsafe { input::dropped(wp.0) });
             return LRESULT(0);
         }
         WM_TIMER => {
@@ -114,26 +112,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(0);
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-            // Screen px; Qt's angleDelta: the vertical delta, else the
-            // horizontal one with its sign turned (Qt's convention).
-            let delta = (wp.0 >> 16) as u16 as i16 as i32;
-            let delta = if msg == WM_MOUSEHWHEEL { -delta } else { delta };
-            let (x, y) = xy(lp);
-            let mut pt = POINT { x, y };
-            // SAFETY: our own window and a POINT.
-            unsafe {
-                let _ = ScreenToClient(hwnd, &mut pt);
-            }
-            app_events::wheel(win, pt.x, pt.y, delta, held(wp));
+            let (x, y, delta) = wheel(hwnd, msg, wp, lp);
+            app_events::wheel(win, x, y, delta, held(wp));
             return LRESULT(0);
         }
         WM_KEYDOWN => {
-            // SAFETY: no arguments.
-            let down = |vk: u16| unsafe { GetKeyState(vk as i32) } < 0;
-            let shift = down(VK_SHIFT.0);
+            let Mods { shift, ctrl } = keys_held();
             // (Test only: `modifiers` says Ctrl is down, for keys posted by
             // the test, which do not change the key state.)
-            let ctrl = down(VK_CONTROL.0) || with_app(|a| a.ctrl_override) == Some(true);
+            let ctrl = ctrl || with_app(|a| a.ctrl_override) == Some(true);
             if key_of(wp.0 as u16, ctrl).is_some_and(|k| app_events::key(win, k, Mods { shift, ctrl })) {
                 return LRESULT(0);
             }
@@ -177,8 +164,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
+/// Where a wheel message was, in client pixels, and how far it turned. Its
+/// lParam has screen pixels; Qt's angleDelta: the vertical delta, else the
+/// horizontal one with its sign turned (Qt's convention).
+pub(super) fn wheel(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (i32, i32, i32) {
+    let delta = (wp.0 >> 16) as u16 as i16 as i32;
+    let delta = if msg == WM_MOUSEHWHEEL { -delta } else { delta };
+    let (x, y) = xy(lp);
+    let mut pt = POINT { x, y };
+    // SAFETY: our own window and a POINT.
+    unsafe {
+        let _ = ScreenToClient(hwnd, &mut pt);
+    }
+    (pt.x, pt.y, delta)
+}
+
+/// Shift and Ctrl at the key message being handled.
+pub(super) fn keys_held() -> Mods {
+    // SAFETY: no arguments.
+    let down = |vk: u16| unsafe { GetKeyState(vk as i32) } < 0;
+    Mods { shift: down(VK_SHIFT.0), ctrl: down(VK_CONTROL.0) }
+}
+
 /// Signed coordinates of a mouse message's lParam.
-fn xy(lp: LPARAM) -> (i32, i32) {
+pub(super) fn xy(lp: LPARAM) -> (i32, i32) {
     ((lp.0 & 0xFFFF) as u16 as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32)
 }
 
@@ -187,13 +196,13 @@ fn xy(lp: LPARAM) -> (i32, i32) {
 const MK_BUTTONS: usize = 0x01 | 0x02 | 0x10 | 0x20 | 0x40;
 
 /// MK_SHIFT and MK_CONTROL of a mouse message's wParam.
-fn held(wp: WPARAM) -> Mods {
+pub(super) fn held(wp: WPARAM) -> Mods {
     Mods { shift: wp.0 & 0x04 != 0, ctrl: wp.0 & 0x08 != 0 }
 }
 
 /// The key a WM_KEYDOWN is about. A letter or a digit only with Ctrl: without
 /// it a WM_CHAR says what was typed (`typed`).
-fn key_of(vk: u16, ctrl: bool) -> Option<Key> {
+pub(super) fn key_of(vk: u16, ctrl: bool) -> Option<Key> {
     const NAMED: [(u16, Key); 14] = [
         (VK_NEXT.0, Key::PageDown),
         (VK_PRIOR.0, Key::PageUp),
@@ -219,7 +228,7 @@ fn key_of(vk: u16, ctrl: bool) -> Option<Key> {
 
 /// What a WM_CHAR typed: no control characters (Enter, Tab, Ctrl+letter: their
 /// WM_KEYDOWN has been heard), no half of a pair.
-fn typed(unit: u32) -> Option<Key> {
+pub(super) fn typed(unit: u32) -> Option<Key> {
     char::from_u32(unit).filter(|c| !c.is_control()).map(Key::Char)
 }
 

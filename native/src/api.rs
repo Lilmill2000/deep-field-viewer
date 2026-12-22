@@ -110,6 +110,12 @@ pub fn pool() -> &'static rayon_core::ThreadPool {
     crate::pool::pool()
 }
 
+/// The shared pool's size, also before it is made (it isn't for this):
+/// Rust only, not a DLL export.
+pub fn pool_threads() -> usize {
+    crate::pool::threads()
+}
+
 /// How many of the shared pool's threads have started so far (0 before the
 /// pool is): Rust only, not a DLL export (PHASE4_DESIGN 3.1).
 pub fn pool_threads_started() -> usize {

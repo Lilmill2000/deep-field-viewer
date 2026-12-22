@@ -18,7 +18,8 @@
 //! wins; on a tie, the longer; then the first found.
 //!
 //! Orientation is IFD0's tag 0x112 (values outside 1..8 count as 1). The
-//! JPEG's own EXIF turn, if it has one, is what `Store::open_range` uses.
+//! JPEG's own EXIF turn, if it names one, goes before it (`RawPreview::turn`,
+//! `Store::open_preview`).
 
 use std::path::Path;
 
@@ -40,6 +41,20 @@ pub struct RawPreview {
     pub orientation: u8,
     /// Where it was found: 0 IFD0, 1 IFD1, 10 + k SubIFD k.
     pub ifd: u8,
+}
+
+impl RawPreview {
+    /// The turn that brings the preview upright. `own`: the orientation its
+    /// own EXIF names; without one it lies as the sensor data does (Pixel 7
+    /// Pro) and turns with it, unless a picture to be stood on end stands
+    /// already.
+    pub fn turn(&self, own: Option<u8>) -> u8 {
+        match own {
+            Some(t) => t,
+            None if self.orientation >= 5 && self.height > self.width => 1,
+            None => self.orientation,
+        }
+    }
 }
 
 /// At most this many SubIFDs are looked at.

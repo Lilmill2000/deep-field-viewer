@@ -247,6 +247,10 @@ fn imports(path: &std::path::Path) -> Vec<String> {
 
 #[test]
 fn com_is_not_linked_at_start_up() {
+    if option_env!("CARGO_PROFILE_RELEASE_LTO") == Some("off") {
+        eprintln!("built without link-time optimization, which is what leaves these DLLs out: skipped");
+        return;
+    }
     let exe = std::path::Path::new(env!("CARGO_BIN_EXE_engine_bench"));
     let dlls = imports(exe);
     assert!(dlls.iter().any(|d| d == "kernel32.dll"), "{dlls:?}");

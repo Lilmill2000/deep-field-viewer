@@ -1,16 +1,20 @@
 //! A window that isn't there: it writes down what it is asked, keeps what it
 //! was given to show, and the tests post events to the viewer and look at its
-//! back buffer. It has what the seam's own tests need (P6-V1); item V1b goes
-//! on from here. Linux and macOS compile with it until L1.
+//! back buffer. A second window (`Win::second`) is one of these too: `run`
+//! serves it with the viewer's own, and a test tells it of the pointer and the
+//! keys with `hear`. Linux and macOS compile with it until L1.
+#![allow(dead_code)] // (not all of it has a test yet; elsewhere than on Windows until L1)
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-use super::{Answer, Ask, Cursor, Dirs, Msg};
+use super::{Answer, Ask, Cursor, Dirs, Event, Msg, Second};
 use crate::viewer::render::{BackBuffer, Layout, Rect};
 use crate::viewer::{app_events, chrome, placement, taskbar, with_app};
 
@@ -80,6 +84,18 @@ impl Seen {
 static WINDOWS: Mutex<BTreeMap<isize, Seen>> = Mutex::new(BTreeMap::new());
 static POSTED: Condvar = Condvar::new();
 
+/// What is in a second window.
+struct Other {
+    win: Win,
+    inside: Rc<RefCell<dyn Second>>,
+    buf: Option<BackBuffer>,
+}
+
+thread_local! {
+    /// The second windows open on this thread.
+    static SECONDS: RefCell<Vec<Other>> = const { RefCell::new(Vec::new()) };
+}
+
 fn windows() -> MutexGuard<'static, BTreeMap<isize, Seen>> {
     WINDOWS.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -136,49 +152,112 @@ impl Win {
     }
 
     /// Handle what is posted, what the timers bring and what is to be
-    /// painted, as a system's message loop does, until `done` says so (true),
-    /// or `limit` is over or the window has gone (false).
+    /// painted, as a system's message loop does (for the second windows too),
+    /// until `done` says so (true), or `limit` is over or the window has gone
+    /// (false).
     pub fn run(self, limit: Duration, mut done: impl FnMut() -> bool) -> bool {
         let end = Instant::now() + limit;
         loop {
             if done() {
                 return true;
             }
-            let now = Instant::now();
-            if now >= end || self.seen(|s| s.closed) {
+            if Instant::now() >= end || self.seen(|s| s.closed) {
                 return false;
             }
-            let sent = self.seen(|s| s.sent.pop_front());
-            if let Some((f, tell)) = sent {
-                f();
-                let _ = tell.send(());
-                continue;
-            }
-            let posted = self.seen(|s| s.posted.pop_front());
-            if let Some(p) = posted {
-                match p {
-                    Posted::Msg(m) => app_events::message(self, m),
-                    Posted::Close if app_events::closing() => self.gone(),
-                    Posted::Close => {}
-                }
-                continue;
-            }
-            if self.seen(|s| !s.invalid.is_empty()) {
-                app_events::paint();
-                continue;
-            }
-            let due = self.seen(|s| {
-                let t = s.timers.iter_mut().find(|t| t.2 <= now)?;
-                t.2 = now + Duration::from_millis(t.1 as u64);
-                Some(t.0)
-            });
-            if let Some(id) = due {
-                app_events::timer(self, id);
+            let others: Vec<Win> = SECONDS.with_borrow(|all| all.iter().map(|o| o.win).collect());
+            if self.step() || others.into_iter().any(|w| w != self && w.step()) {
                 continue;
             }
             // (A timer is looked at every 5 ms: near enough.)
             let _ = POSTED.wait_timeout(windows(), Duration::from_millis(5));
         }
+    }
+
+    /// Handle the next thing that waits for this window. False: nothing does.
+    fn step(self) -> bool {
+        let sent = self.seen(|s| s.sent.pop_front());
+        if let Some((f, tell)) = sent {
+            f();
+            let _ = tell.send(());
+            return true;
+        }
+        let posted = self.seen(|s| s.posted.pop_front());
+        let second = self.inside().is_some();
+        if let Some(p) = posted {
+            match p {
+                Posted::Msg(Msg::Tool) if second => self.hear(Event::Tool),
+                Posted::Msg(m) => app_events::message(self, m),
+                Posted::Close if second => self.second_gone(),
+                Posted::Close if app_events::closing() => {
+                    let others: Vec<Win> = SECONDS.with_borrow(|all| all.iter().map(|o| o.win).collect());
+                    others.into_iter().for_each(Win::second_gone);
+                    self.gone();
+                }
+                Posted::Close => {}
+            }
+            return true;
+        }
+        if self.seen(|s| !s.invalid.is_empty()) {
+            self.paint();
+            return true;
+        }
+        let now = Instant::now();
+        let due = self.seen(|s| {
+            let t = s.timers.iter_mut().find(|t| t.2 <= now)?;
+            t.2 = now + Duration::from_millis(t.1 as u64);
+            Some(t.0)
+        });
+        match due {
+            Some(id) if second => self.hear(Event::Timer(id)),
+            Some(id) => app_events::timer(self, id),
+            None => return false,
+        }
+        true
+    }
+
+    // ---------------------------------------------- a second window
+
+    fn inside(self) -> Option<Rc<RefCell<dyn Second>>> {
+        SECONDS.with_borrow(|all| all.iter().find(|o| o.win == self).map(|o| o.inside.clone()))
+    }
+
+    /// Tell a second window of `event`: a test's pointer, wheel or key.
+    pub fn hear(self, event: Event) {
+        if let Some(i) = self.inside() {
+            i.borrow_mut().hear(event);
+        }
+    }
+
+    fn second_gone(self) {
+        self.hear(Event::Closed);
+        SECONDS.with_borrow_mut(|all| all.retain(|o| o.win != self));
+        self.gone();
+    }
+
+    /// Paint what is to be painted. False: the viewer is busy.
+    fn paint(self) -> bool {
+        let Some(inside) = self.inside() else { return app_events::paint() };
+        let (w, h) = self.client();
+        let other = |f: &mut dyn FnMut(&mut Other)| SECONDS.with_borrow_mut(|all| all.iter_mut().filter(|o| o.win == self).for_each(f));
+        let mut kept = None;
+        other(&mut |o| kept = o.buf.take().filter(|b| (b.w, b.h) == (w, h)));
+        let mut paint = Paint::begin(self);
+        if kept.is_none() {
+            paint.parts = None;
+        }
+        // (One rectangle around all, as Windows gives it.)
+        let part = paint.parts.iter().flatten().copied().reduce(|a, b| {
+            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+            Rect { x, y, w: (a.x + a.w).max(b.x + b.w) - x, h: (a.y + a.h).max(b.y + b.h) - y }
+        });
+        if let Some(mut buf) = kept.or_else(|| BackBuffer::new(w, h)) {
+            inside.borrow_mut().draw(&mut buf, part.unwrap_or(Rect { x: 0, y: 0, w, h }));
+            paint.show(&buf, &[]);
+            let mut buf = Some(buf);
+            other(&mut |o| o.buf = buf.take());
+        }
+        paint.end();
+        true
     }
 
     // ---------------------------------------------- what the viewer asks
@@ -208,7 +287,7 @@ impl Win {
     /// Paint what was invalidated before this returns (nothing when nothing
     /// was): with the viewer's state free, as the paint needs it.
     pub fn update(self) {
-        if self.0 != 0 && self.seen(|s| !s.invalid.is_empty()) && !app_events::paint() {
+        if self.0 != 0 && self.seen(|s| !s.invalid.is_empty()) && !self.paint() {
             // (Busy: Windows takes such a paint for done, too.)
             self.note(|s| s.invalid.clear());
         }
@@ -330,6 +409,29 @@ impl Win {
         self.queue(Posted::Close);
     }
 
+    /// How much of the screen the window is on a window may fill (all but
+    /// the taskbar), in pixels.
+    pub fn screen(self) -> (i32, i32) {
+        windows().get(&self.0).map_or((0, 0), |s| s.screen)
+    }
+
+    /// A second window, in front of this one and gone with it: with a client
+    /// area of `client` pixels, or what the screen has room for. `inside` draws
+    /// it and hears its events. (`Win::second` in `win.rs` says more.)
+    pub fn second(self, title: &str, client: (i32, i32), inside: Rc<RefCell<dyn Second>>) -> Option<Win> {
+        let screen = self.screen();
+        let win = Win::open((client.0.min(screen.0), client.1.min(screen.1)), self.dpi());
+        win.seen(|s| {
+            s.screen = screen;
+            s.title = title.into();
+            s.in_front = true;
+            s.invalid.push(None);
+        });
+        self.note(|s| s.in_front = false);
+        SECONDS.with_borrow_mut(|all| all.push(Other { win, inside, buf: None }));
+        Some(win)
+    }
+
     /// The window's place, to come back to at the next start. (None: a test
     /// writes no window.ini.)
     pub fn place(self) -> Option<placement::Saved> {
@@ -384,10 +486,17 @@ impl Win {
     }
 
     /// Test pipe: tell the window that its DPI is `dpi` now, with `to` (left,
-    /// top, right, bottom) as the rectangle suggested, or the one it has.
+    /// top, right, bottom) as the rectangle suggested, or the one it has. (A
+    /// second window: it draws itself anew, as `win.rs` has it do.)
     pub fn say_dpi(self, dpi: u32, to: Option<[i32; 4]>) {
         self.on_its_thread(move || {
             self.note(|s| s.dpi = dpi);
+            if self.inside().is_some() {
+                return self.note(|s| {
+                    s.client = to.map_or(s.client, |[left, top, right, bottom]| (right - left, bottom - top));
+                    s.invalid.push(None);
+                });
+            }
             app_events::dpi_changed(self, dpi, || {
                 if let Some([left, top, right, bottom]) = to {
                     self.note(|s| s.client = (right - left, bottom - top));

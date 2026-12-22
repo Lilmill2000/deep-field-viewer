@@ -25,48 +25,16 @@
 //!   `LoadImageW(LR_LOADFROMFILE)` at the window's DPI and set with
 //!   `WM_SETICON` (big and small). An icon resource in the exe is Phase 4.
 
-use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
-use windows::core::{GUID, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, LoadImageW, SendMessageW, HICON, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_LOADFROMFILE,
-    SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
-};
-
-use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
-
-use super::lazy::{OLE32, SHELL32};
+#[cfg(windows)]
+pub use window::{destroy_icons, identify, set_icon};
 
 /// `deep_field_viewer.APP_ID`.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const APP_ID: &str = "DeepFieldViewer.Viewer";
 /// `deep_field_viewer.APP_NAME`.
 pub const APP_NAME: &str = "Deep Field Viewer";
-
-const IID_IPROPERTYSTORE: GUID = GUID::from_u128(0x886D8EEB_8CF2_4446_8D02_CDBA1DBDCF99);
-/// `PKEY_AppUserModel_*`'s format id; pids 2 to 5.
-const APPUSERMODEL: GUID = GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3);
-const VT_LPWSTR: u16 = 31;
-const CO_E_NOTINITIALIZED: i32 = 0x800401F0_u32 as i32;
-const COINIT_APARTMENTTHREADED: u32 = 0x2;
-
-#[repr(C)]
-struct PropertyKey {
-    fmtid: GUID,
-    pid: u32,
-}
-
-/// A PROPVARIANT holding a VT_LPWSTR (24 bytes on x64).
-#[repr(C)]
-struct PropVariant {
-    vt: u16,
-    r1: u16,
-    r2: u16,
-    r3: u16,
-    value: *const u16,
-    pad: usize,
-}
 
 /// What the identity step did (the test pipe's `taskbar`).
 #[derive(Clone, Debug, Default)]
@@ -88,12 +56,14 @@ pub struct Outcome {
 }
 
 /// The exe's own path.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn exe() -> PathBuf {
     std::env::current_exe().unwrap_or_default()
 }
 
 /// `icon.ico` beside the exe, else in the repository root (the exe's folder's
 /// third parent, `native\target\release` -> the root), else None.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn icon_file(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
     let here = dir.join("icon.ico");
@@ -106,6 +76,7 @@ pub fn icon_file(exe: &Path) -> Option<PathBuf> {
 
 /// The four values, as Python's `windows_relaunch_info` makes them, with
 /// this exe: `"{exe}"`, `{icon},0` (else `{exe},0`), the name, the ID.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn values(exe: &Path, icon: Option<&Path>) -> [String; 4] {
     let exe = exe.to_string_lossy();
     let icon_res = match icon {
@@ -115,94 +86,144 @@ pub fn values(exe: &Path, icon: Option<&Path>) -> [String; 4] {
     [format!("\"{exe}\""), icon_res, APP_NAME.to_string(), APP_ID.to_string()]
 }
 
-type GetStore = unsafe extern "system" fn(HWND, *const GUID, *mut *mut c_void) -> i32;
-type SetValue = unsafe extern "system" fn(*mut c_void, *const PropertyKey, *const PropVariant) -> i32;
-type Commit = unsafe extern "system" fn(*mut c_void) -> i32;
-type Release = unsafe extern "system" fn(*mut c_void) -> u32;
-type CoInitializeEx = unsafe extern "system" fn(*const c_void, u32) -> i32;
+/// Windows' side: the property store and the icons.
+#[cfg(windows)]
+mod window {
+    use std::ffi::c_void;
+    use std::path::Path;
 
-/// Set the window's relaunch properties and AppUserModel ID (§6.10).
-pub fn identify(hwnd: HWND) -> Outcome {
-    let mut out = Outcome::default();
-    let exe = exe();
-    let icon = icon_file(&exe);
-    let vals = values(&exe, icon.as_deref());
-    out.values = vals.to_vec();
-    out.icon = icon;
-    let Some(get) = SHELL32.proc(b"SHGetPropertyStoreForWindow\0") else { return out };
-    // SAFETY: the documented signature.
-    let get: GetStore = unsafe { std::mem::transmute(get) };
-    let mut store: *mut c_void = std::ptr::null_mut();
-    // SAFETY: our own window; an out pointer.
-    let mut hr = unsafe { get(hwnd, &IID_IPROPERTYSTORE, &mut store) };
-    out.first_hr = Some(hr);
-    if hr == CO_E_NOTINITIALIZED {
-        if let Some(init) = OLE32.proc(b"CoInitializeEx\0") {
-            // SAFETY: the documented signature; the STA lives as long as the
-            // thread (never uninitialised: the window's thread).
-            let r = unsafe { (std::mem::transmute::<*const c_void, CoInitializeEx>(init))(std::ptr::null(), COINIT_APARTMENTTHREADED) };
-            out.coinit = Some(r);
-            // SAFETY: as above.
-            hr = unsafe { get(hwnd, &IID_IPROPERTYSTORE, &mut store) };
-        }
-    }
-    out.hr = Some(hr);
-    if hr < 0 || store.is_null() {
-        return out;
-    }
-    // SAFETY: `store` is an IPropertyStore: IUnknown's three methods, then
-    // GetCount, GetAt, GetValue, SetValue (6), Commit (7).
-    unsafe {
-        let vtable = *(store as *const *const *const c_void);
-        let set: SetValue = std::mem::transmute(*vtable.add(6));
-        let commit: Commit = std::mem::transmute(*vtable.add(7));
-        let release: Release = std::mem::transmute(*vtable.add(2));
-        for (pid, text) in (2u32..=5).zip(vals.iter()) {
-            let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-            let key = PropertyKey { fmtid: APPUSERMODEL, pid };
-            let value = PropVariant { vt: VT_LPWSTR, r1: 0, r2: 0, r3: 0, value: wide.as_ptr(), pad: 0 };
-            out.set.push(set(store, &key, &value));
-        }
-        out.commit = Some(commit(store));
-        release(store);
-    }
-    out
-}
-
-/// The window's icons from `icon` at `dpi` (big and small); the ones they
-/// replace are destroyed. Gives the new handles (0 where loading failed).
-pub fn set_icon(hwnd: HWND, icon: &Path, dpi: u32, old: [isize; 2]) -> [isize; 2] {
-    use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = icon.as_os_str().encode_wide().chain(Some(0)).collect();
-    let load = |cx, cy| -> isize {
-        // SAFETY: a NUL-terminated file name.
-        unsafe {
-            LoadImageW(None, PCWSTR(wide.as_ptr()), IMAGE_ICON, GetSystemMetricsForDpi(cx, dpi), GetSystemMetricsForDpi(cy, dpi), LR_LOADFROMFILE)
-        }
-        .map_or(0, |h| h.0 as isize)
+    use windows::core::{GUID, PCWSTR};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyIcon, LoadImageW, SendMessageW, HICON, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_LOADFROMFILE, SM_CXICON,
+        SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
     };
-    let new = [load(SM_CXICON, SM_CYICON), load(SM_CXSMICON, SM_CYSMICON)];
-    for (i, which) in [ICON_BIG, ICON_SMALL].into_iter().enumerate() {
-        if new[i] != 0 {
-            // SAFETY: our own window and an icon we loaded.
-            unsafe {
-                SendMessageW(hwnd, WM_SETICON, Some(WPARAM(which as usize)), Some(LPARAM(new[i])));
+
+    use super::{exe, icon_file, values, Outcome};
+    use crate::viewer::lazy::{OLE32, SHELL32};
+
+    const IID_IPROPERTYSTORE: GUID = GUID::from_u128(0x886D8EEB_8CF2_4446_8D02_CDBA1DBDCF99);
+    /// `PKEY_AppUserModel_*`'s format id; pids 2 to 5.
+    const APPUSERMODEL: GUID = GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3);
+    const VT_LPWSTR: u16 = 31;
+    const CO_E_NOTINITIALIZED: i32 = 0x800401F0_u32 as i32;
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+
+    #[repr(C)]
+    struct PropertyKey {
+        fmtid: GUID,
+        pid: u32,
+    }
+
+    /// A PROPVARIANT holding a VT_LPWSTR (24 bytes on x64).
+    #[repr(C)]
+    struct PropVariant {
+        vt: u16,
+        r1: u16,
+        r2: u16,
+        r3: u16,
+        value: *const u16,
+        pad: usize,
+    }
+
+    const _: () = assert!(std::mem::size_of::<PropVariant>() == 24 && std::mem::size_of::<PropertyKey>() == 20);
+
+    type GetStore = unsafe extern "system" fn(HWND, *const GUID, *mut *mut c_void) -> i32;
+    type SetValue = unsafe extern "system" fn(*mut c_void, *const PropertyKey, *const PropVariant) -> i32;
+    type Commit = unsafe extern "system" fn(*mut c_void) -> i32;
+    type Release = unsafe extern "system" fn(*mut c_void) -> u32;
+    type CoInitializeEx = unsafe extern "system" fn(*const c_void, u32) -> i32;
+
+    /// Set the window's relaunch properties and AppUserModel ID (§6.10).
+    pub fn identify(hwnd: HWND) -> Outcome {
+        let mut out = Outcome::default();
+        let exe = exe();
+        let icon = icon_file(&exe);
+        let vals = values(&exe, icon.as_deref());
+        out.values = vals.to_vec();
+        out.icon = icon;
+        let Some(get) = SHELL32.proc(b"SHGetPropertyStoreForWindow\0") else { return out };
+        // SAFETY: the documented signature.
+        let get: GetStore = unsafe { std::mem::transmute(get) };
+        let mut store: *mut c_void = std::ptr::null_mut();
+        // SAFETY: our own window; an out pointer.
+        let mut hr = unsafe { get(hwnd, &IID_IPROPERTYSTORE, &mut store) };
+        out.first_hr = Some(hr);
+        if hr == CO_E_NOTINITIALIZED {
+            if let Some(init) = OLE32.proc(b"CoInitializeEx\0") {
+                // SAFETY: the documented signature; the STA lives as long as the
+                // thread (never uninitialised: the window's thread).
+                let r = unsafe { (std::mem::transmute::<*const c_void, CoInitializeEx>(init))(std::ptr::null(), COINIT_APARTMENTTHREADED) };
+                out.coinit = Some(r);
+                // SAFETY: as above.
+                hr = unsafe { get(hwnd, &IID_IPROPERTYSTORE, &mut store) };
             }
-            if old[i] != 0 {
-                // SAFETY: an icon this module loaded, no longer the window's.
+        }
+        out.hr = Some(hr);
+        if hr < 0 || store.is_null() {
+            return out;
+        }
+        // SAFETY: `store` is an IPropertyStore: IUnknown's three methods, then
+        // GetCount, GetAt, GetValue, SetValue (6), Commit (7).
+        unsafe {
+            let vtable = *(store as *const *const *const c_void);
+            let set: SetValue = std::mem::transmute(*vtable.add(6));
+            let commit: Commit = std::mem::transmute(*vtable.add(7));
+            let release: Release = std::mem::transmute(*vtable.add(2));
+            for (pid, text) in (2u32..=5).zip(vals.iter()) {
+                let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+                let key = PropertyKey { fmtid: APPUSERMODEL, pid };
+                let value = PropVariant { vt: VT_LPWSTR, r1: 0, r2: 0, r3: 0, value: wide.as_ptr(), pad: 0 };
+                out.set.push(set(store, &key, &value));
+            }
+            out.commit = Some(commit(store));
+            release(store);
+        }
+        out
+    }
+
+    /// The window's icons from `icon` at `dpi` (big and small); the ones they
+    /// replace are destroyed. Gives the new handles (0 where loading failed).
+    pub fn set_icon(hwnd: HWND, icon: &Path, dpi: u32, old: [isize; 2]) -> [isize; 2] {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = icon.as_os_str().encode_wide().chain(Some(0)).collect();
+        let load = |cx, cy| -> isize {
+            // SAFETY: a NUL-terminated file name.
+            unsafe {
+                LoadImageW(None, PCWSTR(wide.as_ptr()), IMAGE_ICON, GetSystemMetricsForDpi(cx, dpi), GetSystemMetricsForDpi(cy, dpi), LR_LOADFROMFILE)
+            }
+            .map_or(0, |h| h.0 as isize)
+        };
+        let new = [load(SM_CXICON, SM_CYICON), load(SM_CXSMICON, SM_CYSMICON)];
+        for (i, which) in [ICON_BIG, ICON_SMALL].into_iter().enumerate() {
+            if new[i] != 0 {
+                // SAFETY: our own window and an icon we loaded.
                 unsafe {
-                    let _ = DestroyIcon(HICON(old[i] as *mut c_void));
+                    SendMessageW(hwnd, WM_SETICON, Some(WPARAM(which as usize)), Some(LPARAM(new[i])));
                 }
+                destroy_icons([old[i], 0]);
+            }
+        }
+        [if new[0] != 0 { new[0] } else { old[0] }, if new[1] != 0 { new[1] } else { old[1] }]
+    }
+
+    /// The icons `set_icon` gave, once no window has them any more.
+    pub fn destroy_icons(icons: [isize; 2]) {
+        for i in icons.into_iter().filter(|i| *i != 0) {
+            // SAFETY: an icon this module loaded, no longer any window's.
+            unsafe {
+                let _ = DestroyIcon(HICON(i as *mut c_void));
             }
         }
     }
-    [if new[0] != 0 { new[0] } else { old[0] }, if new[1] != 0 { new[1] } else { old[1] }]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn values_as_python_makes_them() {
         let exe = Path::new(r"C:\x\native\target\release\dfv_app.exe");
@@ -235,11 +256,5 @@ mod tests {
         assert_eq!(none, None);
         assert_eq!(root, Some(scratch.join("icon.ico")));
         assert_eq!(here, Some(release.join("icon.ico")));
-    }
-
-    #[test]
-    fn struct_sizes() {
-        assert_eq!(std::mem::size_of::<PropVariant>(), 24);
-        assert_eq!(std::mem::size_of::<PropertyKey>(), 20);
     }
 }

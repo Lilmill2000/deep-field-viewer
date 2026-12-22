@@ -5,6 +5,7 @@
 //! file moved over the old one with `MoveFileExW`. Unknown keys and sections
 //! are kept on rewrite. The Python app's registry settings
 //! (`HKCU\Software\DeepFieldViewer\Viewer`, §10.2) are never read or written.
+//! On the other systems the file is in `os::dirs().settings`.
 //!
 //! ```text
 //! [window]
@@ -20,19 +21,16 @@
 //! prefetch=on
 //! ```
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONULL};
-use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
-use windows::Win32::UI::WindowsAndMessaging::{
-    SystemParametersInfoW, SPI_GETWORKAREA, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
-};
+use super::render::Rect;
+#[cfg(windows)]
+pub use window::{default_client, from_placement};
 
-/// A saved place: `WINDOWPLACEMENT.rcNormalPosition` and its `showCmd`.
+/// A saved place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Saved {
-    pub normal: RECT,
+    /// The window's own rectangle on the desktop when it isn't maximised
+    /// (`WINDOWPLACEMENT.rcNormalPosition`).
+    pub normal: Rect,
     pub maximized: bool,
     /// The window's DPI when saved (recorded; Windows rescales a placement
     /// restored on a monitor of another DPI itself).
@@ -90,8 +88,9 @@ pub fn parse(text: &str) -> Settings {
         }
     }
     if let (Some(1), [Some(left), Some(top), Some(right), Some(bottom)]) = (version, r) {
-        if right > left && bottom > top {
-            s.saved = Some(Saved { normal: RECT { left, top, right, bottom }, maximized, dpi });
+        let long = |from: i32, to: i32| to.checked_sub(from).filter(|n| *n > 0);
+        if let (Some(w), Some(h)) = (long(left, right), long(top, bottom)) {
+            s.saved = Some(Saved { normal: Rect { x: left, y: top, w, h }, maximized, dpi });
         }
     }
     s
@@ -99,9 +98,15 @@ pub fn parse(text: &str) -> Settings {
 
 /// The folder of the native viewer's own files: `%LOCALAPPDATA%\DeepFieldViewer`
 /// (Python's `DATA_DIR`, deep_field_viewer.py:32).
+#[cfg(windows)]
 pub fn data_dir() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
     Some(std::path::PathBuf::from(base).join("DeepFieldViewer"))
+}
+
+#[cfg(not(windows))]
+pub fn data_dir() -> Option<std::path::PathBuf> {
+    super::os::dirs().map(|d| d.settings)
 }
 
 /// Read window.ini (one small read; missing or unreadable: the defaults).
@@ -122,21 +127,16 @@ pub fn read_in(dir: &std::path::Path) -> Settings {
     s
 }
 
-/// The off-screen guard: whether any monitor now holds part of `r`
-/// (`MonitorFromRect(..., MONITOR_DEFAULTTONULL)`). A place saved on a
-/// monitor that is gone gives the default placement.
-pub fn on_a_monitor(r: &RECT) -> bool {
-    // SAFETY: a RECT to read.
-    !unsafe { MonitorFromRect(r, MONITOR_DEFAULTTONULL) }.is_invalid()
-}
+/// The off-screen guard: whether any monitor now holds part of `r`. A place
+/// saved on a monitor that is gone gives the default placement.
+#[cfg(windows)]
+use window::on_a_monitor;
 
-/// What `GetWindowPlacement` says, as saved: the normal rectangle, and
-/// maximised when shown so (or minimised from maximised).
-pub fn from_placement(wp: &WINDOWPLACEMENT, dpi: u32) -> Saved {
-    let cmd = wp.showCmd as i32;
-    let maximized = cmd == SW_SHOWMAXIMIZED.0
-        || (cmd == SW_SHOWMINIMIZED.0 && wp.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0);
-    Saved { normal: wp.rcNormalPosition, maximized, dpi }
+/// (Before the window library has started nobody can tell: `os::winit` looks
+/// when it makes the window.)
+#[cfg(not(windows))]
+fn on_a_monitor(_: &Rect) -> bool {
+    true
 }
 
 /// The keys of `[window]` this file writes (every other key is kept).
@@ -149,7 +149,7 @@ pub fn render(old: &str, s: &Saved) -> String {
     let r = s.normal;
     let block = format!(
         "version=1\nleft={}\ntop={}\nright={}\nbottom={}\nmaximized={}\ndpi={}\n",
-        r.left, r.top, r.right, r.bottom, s.maximized as u8, s.dpi
+        r.x, r.y, r.x + r.w, r.y + r.h, s.maximized as u8, s.dpi
     );
     let mut out = String::new();
     let mut in_window = false;
@@ -200,47 +200,92 @@ pub fn write_in(dir: &std::path::Path, s: &Saved) -> bool {
         let _ = std::fs::remove_file(&part);
         return false;
     }
-    let wide = |p: &std::path::Path| -> Vec<u16> {
-        use std::os::windows::ffi::OsStrExt;
-        p.as_os_str().encode_wide().chain(Some(0)).collect()
-    };
-    let (from, to) = (wide(&part), wide(&path));
-    // SAFETY: two NUL-terminated paths.
-    let moved = unsafe {
-        MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
-    }
-    .is_ok();
+    #[cfg(windows)]
+    let moved = window::replace(&part, &path);
+    #[cfg(not(windows))]
+    let moved = std::fs::rename(&part, &path).is_ok();
     if !moved {
         let _ = std::fs::remove_file(&part);
     }
     moved
 }
 
-/// The first-run client rectangle (`Main.__init__`, deep_field_viewer.py:1365-1369):
-/// 85% of the primary monitor's work area each way, centred on it.
-pub fn default_client() -> RECT {
-    let mut area = RECT { left: 0, top: 0, right: 1280, bottom: 800 };
-    // SAFETY: SPI_GETWORKAREA writes one RECT.
-    unsafe {
-        let _ = SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some((&mut area as *mut RECT).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        );
-    }
-    centred(area)
-}
-
 /// 85% of `area`, centred (Qt: `resize(int(w * 0.85), int(h * 0.85))`, then
 /// `move(area.center() - rect().center())`).
-pub fn centred(area: RECT) -> RECT {
-    let (aw, ah) = (area.right - area.left, area.bottom - area.top);
-    let (w, h) = ((aw as f64 * 0.85) as i32, (ah as f64 * 0.85) as i32);
+#[cfg_attr(not(windows), allow(dead_code))] // (until L1)
+pub fn centred(area: Rect) -> Rect {
+    let (w, h) = ((area.w as f64 * 0.85) as i32, (area.h as f64 * 0.85) as i32);
     // QRect::center() of a w-wide rect at x is x + (w - 1) / 2 (integer).
-    let left = area.left + (aw - 1) / 2 - (w - 1) / 2;
-    let top = area.top + (ah - 1) / 2 - (h - 1) / 2;
-    RECT { left, top, right: left + w, bottom: top + h }
+    let x = area.x + (area.w - 1) / 2 - (w - 1) / 2;
+    let y = area.y + (area.h - 1) / 2 - (h - 1) / 2;
+    Rect { x, y, w, h }
+}
+
+/// Windows' side: its screens, and its way to replace a file.
+#[cfg(windows)]
+mod window {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONULL};
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETWORKAREA, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+    };
+
+    use super::{centred, Saved};
+    use crate::viewer::os::win::{rect, rect_of};
+    use crate::viewer::render::Rect;
+
+    /// `MonitorFromRect(..., MONITOR_DEFAULTTONULL)`.
+    pub(super) fn on_a_monitor(r: &Rect) -> bool {
+        // SAFETY: a RECT to read.
+        !unsafe { MonitorFromRect(&rect(*r), MONITOR_DEFAULTTONULL) }.is_invalid()
+    }
+
+    /// What `GetWindowPlacement` says, as saved: the normal rectangle, and
+    /// maximised when shown so (or minimised from maximised).
+    pub fn from_placement(wp: &WINDOWPLACEMENT, dpi: u32) -> Saved {
+        let cmd = wp.showCmd as i32;
+        let maximized = cmd == SW_SHOWMAXIMIZED.0
+            || (cmd == SW_SHOWMINIMIZED.0 && wp.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0);
+        Saved { normal: rect_of(wp.rcNormalPosition), maximized, dpi }
+    }
+
+    /// Move `from` over `to`, on the disk when this returns.
+    pub(super) fn replace(from: &Path, to: &Path) -> bool {
+        let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(Some(0)).collect() };
+        let (from, to) = (wide(from), wide(to));
+        // SAFETY: two NUL-terminated paths.
+        unsafe {
+            MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+        }
+        .is_ok()
+    }
+
+    /// The primary monitor's work area.
+    pub(super) fn work_area() -> Rect {
+        let mut area = RECT { left: 0, top: 0, right: 1280, bottom: 800 };
+        // SAFETY: SPI_GETWORKAREA writes one RECT.
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some((&mut area as *mut RECT).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+        }
+        rect_of(area)
+    }
+
+    /// The first-run client rectangle (`Main.__init__`, deep_field_viewer.py:1365-1369):
+    /// 85% of the primary monitor's work area each way, centred on it.
+    pub fn default_client() -> Rect {
+        centred(work_area())
+    }
 }
 
 #[cfg(test)]
@@ -253,7 +298,7 @@ mod tests {
         assert_eq!(
             s,
             Settings {
-                saved: Some(Saved { normal: RECT { left: 213, top: 97, right: 1847, bottom: 1042 }, maximized: true, dpi: 144 }),
+                saved: Some(Saved { normal: rect(213, 97, 1847, 1042), maximized: true, dpi: 144 }),
                 fade_on: true,
                 prefetch_off: false,
             }
@@ -283,15 +328,16 @@ mod tests {
         assert!(place("", good).saved.is_none(), "no version");
         assert!(place("version=1\n", "left=0\ntop=0\nright=800\n").saved.is_none(), "no bottom");
         assert!(place("version=1\n", "left=900\ntop=0\nright=800\nbottom=600\n").saved.is_none(), "empty");
+        assert!(place("version=1\n", "left=-2147483648\ntop=0\nright=2147483647\nbottom=600\n").saved.is_none(), "no width");
         assert!(place("version=1\n", "left=a\ntop=0\nright=800\nbottom=600\n").saved.is_none(), "not a number");
         let s = place("version=1\nmaximized=0\ndpi=5\n", "left=-7\ntop=-7\nright=800\nbottom=600\n").saved.unwrap();
-        assert_eq!((s.maximized, s.dpi, s.normal.left), (false, 96, -7));
+        assert_eq!((s.maximized, s.dpi, s.normal.x), (false, 96, -7));
         assert_eq!(parse(""), Settings::default());
         assert_eq!(parse("garbage\n[[[\n=\n"), Settings::default());
     }
 
-    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
-        RECT { left, top, right, bottom }
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect { x: left, y: top, w: right - left, h: bottom - top }
     }
 
     #[test]
@@ -331,16 +377,21 @@ mod tests {
         assert!(twice.ends_with("[window]\nx=1\n"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn placement_to_saved() {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNORMAL, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+        };
         let mut wp = WINDOWPLACEMENT {
             length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
             showCmd: SW_SHOWMAXIMIZED.0 as u32,
-            rcNormalPosition: rect(1, 2, 3, 4),
+            rcNormalPosition: RECT { left: 1, top: 2, right: 3, bottom: 4 },
             ..Default::default()
         };
         assert_eq!(from_placement(&wp, 120), Saved { normal: rect(1, 2, 3, 4), maximized: true, dpi: 120 });
-        wp.showCmd = windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL.0 as u32;
+        wp.showCmd = SW_SHOWNORMAL.0 as u32;
         assert!(!from_placement(&wp, 96).maximized);
         // Minimised: maximised only if it goes back to maximised.
         wp.showCmd = SW_SHOWMINIMIZED.0 as u32;
@@ -349,21 +400,16 @@ mod tests {
         assert!(from_placement(&wp, 96).maximized);
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_off_screen_guard() {
-        let area = {
-            let mut a = RECT::default();
-            unsafe {
-                let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((&mut a as *mut RECT).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-            }
-            a
-        };
+        let area = window::work_area();
         assert!(on_a_monitor(&centred(area)), "the default place is on a monitor");
         assert!(on_a_monitor(&default_client()));
         assert!(!on_a_monitor(&rect(-60000, -60000, -58800, -59200)), "far off every monitor");
         assert!(!on_a_monitor(&rect(60000, 60000, 61200, 60800)));
         // Partly on a monitor counts as on it (Windows moves it the rest of the way).
-        assert!(on_a_monitor(&rect(area.left - 500, area.top + 10, area.left + 50, area.top + 400)));
+        assert!(on_a_monitor(&rect(area.x - 500, area.y + 10, area.x + 50, area.y + 400)));
     }
 
     #[test]
@@ -372,7 +418,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&scratch);
         let dir = scratch.join("DeepFieldViewer");
         // The folder is made when missing.
-        let s = Saved { normal: default_client(), maximized: true, dpi: 96 };
+        let s = Saved { normal: rect(60, 40, 860, 640), maximized: true, dpi: 96 };
         assert!(write_in(&dir, &s));
         assert_eq!(read_in(&dir).saved, Some(s));
         std::fs::write(dir.join("window.ini"), "[view]\nfade=windows\n[mine]\na=b\n").unwrap();
@@ -388,6 +434,7 @@ mod tests {
         assert_eq!(back.saved, Some(s));
         assert!(back.fade_on);
         assert!(text.ends_with("[mine]\na=b\n"), "{text}");
+        #[cfg(windows)]
         assert_eq!(off.saved, None);
         assert!(off.fade_on);
     }
@@ -395,12 +442,10 @@ mod tests {
     #[test]
     fn default_is_85_percent_centred() {
         // A 2560 x 1392 work area (taskbar at the bottom).
-        let r = centred(RECT { left: 0, top: 0, right: 2560, bottom: 1392 });
-        assert_eq!((r.right - r.left, r.bottom - r.top), (2176, 1183));
-        assert_eq!((r.left, r.top), (1279 - 1087, 695 - 591));
+        let r = centred(rect(0, 0, 2560, 1392));
+        assert_eq!(r, Rect { x: 1279 - 1087, y: 695 - 591, w: 2176, h: 1183 });
         // On a work area that does not start at 0.
-        let r = centred(RECT { left: 100, top: 48, right: 2020, bottom: 1128 });
-        assert_eq!((r.right - r.left, r.bottom - r.top), (1632, 918));
-        assert_eq!((r.left, r.top), (100 + 959 - 815, 48 + 539 - 458));
+        let r = centred(rect(100, 48, 2020, 1128));
+        assert_eq!(r, Rect { x: 100 + 959 - 815, y: 48 + 539 - 458, w: 1632, h: 918 });
     }
 }

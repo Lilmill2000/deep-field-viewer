@@ -31,11 +31,6 @@ ruzstd = { version = "=0.9.1", default-features = false, features = ["std", "has
 # up to 3 levels, more than the 2 the engine is allowed (design §11, T10).
 zune-jpeg = { path = "vendor/zune-jpeg", version = "=0.5.15", default-features = false, features = ["x86", "std"] }
 
-# JPEG XL (T17): jxl-oxide, pure Rust; only its decoder (no colour
-# management crate, no image crate glue). Fetched 2026-12-12; the newest
-# on crates.io that day.
-jxl-oxide = { version = "=0.12.6", default-features = false }
-
 # GIF and WebP (T17): pure Rust; the newest on crates.io on 2026-12-12
 # (gif 0.14.2 itself asks for weezl 0.1, which the lock pins at 0.1.12).
 gif = { version = "=0.14.2", default-features = false, features = ["std"] }
@@ -46,6 +41,12 @@ image-webp = { path = "vendor/image-webp", version = "=0.2.5", default-features 
 # OpenEXR (P5-8, PHASE5_DESIGN 4.9): pure Rust, in the cache; without its
 # default "rayon" feature it reads on the calling thread (no pool of its own).
 exr = { version = "=1.74.3", default-features = false }
+
+# Camera RAW (P6-F10, PHASE6_DESIGN 5.2): flashraw, pure Rust; no "mmap" (the
+# engine maps files itself) and no "icc". Its crate flashraw-formats is the
+# vendored copy with Canon's real white level (the workspace's [patch], see
+# vendor/flashraw-formats/Cargo.toml). Licence: MIT or Apache-2.0.
+flashraw = { version = "=0.7.0", default-features = false, features = ["rayon", "simd"] }
 
 # libjpeg-turbo 3.1.0 (P5-7, PHASE5_DESIGN 4.8 and 3.3): the JPEG kinds
 # zune-jpeg does not take (12- and 16-bit, lossless SOF3, arithmetic coding
@@ -74,10 +75,12 @@ features = [
     "Win32_Foundation",
     "Win32_Security",                 # CreateFileMappingW is cfg'd on it (its SECURITY_ATTRIBUTES argument)
     "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",        # QueryInformationJobObject (a job's limit on memory)
     "Win32_System_Memory",            # CreateFileMappingW, MapViewOfFile, UnmapViewOfFile
     "Win32_System_SystemInformation", # GlobalMemoryStatusEx, GetSystemInfo
     "Win32_System_Threading",         # GetProcessTimes, GetCurrentProcess
-    "Win32_System_ProcessStatus",     # K32GetProcessMemoryInfo (bench)
+    "Win32_System_ProcessStatus",     # K32GetProcessMemoryInfo
+    "Win32_System_JobObjects",        # QueryInformationJobObject (sys::room_for)
     # Windows' codecs (WIC; small/wic.rs, T17): the interfaces only. ole32.dll
     # is loaded on first use (LoadLibraryExW), never linked at start-up.
     "Win32_Graphics_Imaging",

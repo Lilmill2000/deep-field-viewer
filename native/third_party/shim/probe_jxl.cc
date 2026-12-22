@@ -11,6 +11,8 @@
 #include "hwy/targets.h"
 #include "jxl/codestream_header.h"
 #include "jxl/color_encoding.h"
+#include "jxl/encode.h"
+#include "jxl/memory_manager.h"
 #include "jxl/parallel_runner.h"
 #include "jxl/types.h"
 
@@ -80,6 +82,19 @@ extern "C" size_t dfv_probe_jxl_layout(size_t* out) {
       offsetof(JxlColorEncoding, transfer_function),
       offsetof(JxlColorEncoding, gamma),
       offsetof(JxlColorEncoding, rendering_intent),
+      sizeof(JxlBitDepth),
+      offsetof(JxlBitDepth, bits_per_sample),
+      sizeof(JxlExtraChannelInfo),
+      offsetof(JxlExtraChannelInfo, alpha_premultiplied),
+      offsetof(JxlExtraChannelInfo, cfa_channel),
+      sizeof(JxlMemoryManager),
+      offsetof(JxlMemoryManager, free),
+      sizeof(JxlChunkedFrameInputSource),
+      offsetof(JxlChunkedFrameInputSource, get_color_channel_data_at),
+      offsetof(JxlChunkedFrameInputSource, release_buffer),
+      sizeof(JxlEncoderOutputProcessor),
+      offsetof(JxlEncoderOutputProcessor, seek),
+      offsetof(JxlEncoderOutputProcessor, set_finalized_position),
   };
   for (size_t i = 0; i < sizeof(v) / sizeof(*v); i++) out[i] = v[i];
   return sizeof(v) / sizeof(*v);

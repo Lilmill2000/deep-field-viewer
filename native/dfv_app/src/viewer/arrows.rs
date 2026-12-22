@@ -117,7 +117,8 @@ pub struct Look {
     pub down: bool,
 }
 
-fn seg_dist(px: f64, py: f64, a: (f64, f64), b: (f64, f64)) -> f64 {
+/// The distance from a point to the line from `a` to `b`.
+pub fn seg_dist(px: f64, py: f64, a: (f64, f64), b: (f64, f64)) -> f64 {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let len2 = dx * dx + dy * dy;
     let t = if len2 > 0.0 { (((px - a.0) * dx + (py - a.1) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
@@ -126,7 +127,7 @@ fn seg_dist(px: f64, py: f64, a: (f64, f64), b: (f64, f64)) -> f64 {
 }
 
 /// Source-over of `rgb` at `alpha` (0..1) onto a BGRX pixel.
-fn over(px: &mut [u8], rgb: [u8; 3], alpha: f64) {
+pub fn over(px: &mut [u8], rgb: [u8; 3], alpha: f64) {
     if alpha <= 0.0 {
         return;
     }

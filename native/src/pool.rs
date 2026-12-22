@@ -240,6 +240,12 @@ pub fn pool() -> &'static rayon_core::ThreadPool {
     })
 }
 
+/// The threads the shared pool has, or will have once a call needs it: no
+/// thread is started to find out.
+pub fn threads() -> usize {
+    POOL.get().map_or_else(|| pool_size(std::env::var("DFV_POOL_THREADS").ok().as_deref()), |p| p.current_num_threads())
+}
+
 /// Tasks held on the shared pool by the leases alive now (`pool_for`).
 static LEASED: AtomicUsize = AtomicUsize::new(0);
 
@@ -521,7 +527,7 @@ mod tests {
     use std::time::Instant;
 
     unsafe extern "C" fn record(user: *mut c_void, percent: f64) -> i32 {
-        (*(user as *mut Vec<f64>)).push(percent);
+        lock(&*(user as *const Mutex<Vec<f64>>)).push(percent);
         0
     }
 
@@ -545,14 +551,26 @@ mod tests {
 
     #[test]
     fn progress_rises_through_its_range_while_the_work_runs() {
-        let mut seen: Vec<f64> = Vec::new();
+        let seen: Mutex<Vec<f64>> = Mutex::default();
+        let between = || lock(&seen).iter().filter(|p| **p > 10.0 && **p < 60.0).count();
         let done = AtomicUsize::new(0);
-        let hooks = Hooks { cancel: std::ptr::null(), progress: Some(record), user: &mut seen as *mut _ as *mut c_void };
-        assert!(slow(2, &hooks, &done).is_ok());
+        let hooks = Hooks { cancel: std::ptr::null(), progress: Some(record), user: &seen as *const _ as *mut c_void };
+        // Three times the work goes on only once there was another report from
+        // within the range: a full PC may be late with them (a tick is 50 ms),
+        // but come they must while it runs.
+        let late = Instant::now() + Duration::from_secs(20);
+        let got = for_each(2, 100, &hooks, (10.0, 60.0), || (), |_, i| {
+            while between() < i / 25 && Instant::now() < late {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            done.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(got.is_ok());
         assert_eq!(done.load(Ordering::SeqCst), 100);
+        let seen = lock(&seen);
         assert_eq!((seen[0], *seen.last().unwrap()), (10.0, 60.0));
         assert!(seen.windows(2).all(|p| p[0] <= p[1]), "{seen:?}");
-        // A quarter of a second of work is at least five ticks.
         assert!(seen.iter().filter(|p| **p > 10.0 && **p < 60.0).count() >= 3, "{seen:?}");
     }
 

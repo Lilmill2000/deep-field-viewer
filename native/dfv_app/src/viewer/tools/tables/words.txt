@@ -1,0 +1,143 @@
+panel	 %
+panel	(+ = clockwise)
+panel	1080 x 1920  (portrait / phone)
+panel	11 x 14
+panel	12 x 18
+panel	1200
+panel	1366 x 768  (laptop)
+panel	16 x 20
+panel	16 x 24
+panel	180
+panel	1920 x 1080  (Full HD)
+panel	1920 x 1200  (16:10)
+panel	20 x 30
+panel	24 x 36
+panel	24 x 48
+panel	240
+panel	2560 x 1440  (QHD)
+panel	2560 x 1600  (16:10)
+panel	30 x 40
+panel	30 x 45
+panel	300
+panel	32 x 48
+panel	3440 x 1440  (ultrawide)
+panel	360
+panel	3840 x 2160  (4K UHD)
+panel	40 x 60
+panel	450
+panel	48 x 72
+panel	48 x 96
+panel	5120 x 1440  (super ultrawide)
+panel	5120 x 2880  (5K)
+panel	600
+panel	720
+panel	7680 x 4320  (8K)
+panel	8 x 10
+panel	8 x 12
+panel	900
+panel	?
+panel	Angle
+panel	Auto (keep sRGB / Adobe RGB)
+panel	Cancel
+panel	Center
+panel	Colour
+panel	Convert to sRGB
+panel	Crop
+panel	Custom
+panel	Export
+panel	Export…
+panel	Format
+panel	Freeform
+panel	Height
+panel	Image
+panel	Largest
+panel	Level
+panel	Linear-light shrinking
+panel	Lossless
+panel	Native (no resampling)
+panel	No image open
+panel	Open result
+panel	Output file
+panel	Output size
+panel	PPI
+panel	Preview…
+panel	Print
+panel	Quality
+panel	Resolution
+panel	Scale
+panel	Screen
+panel	Show in folder
+panel	Size
+panel	Swap W/H
+panel	Thirds grid
+panel	Trim-safe line (¼")
+panel	Width
+panel	in
+panel	of the box's own pixels
+panel	px
+panel	°
+tip	A picture of so many pixels: a screen, a wallpaper, a web page
+tip	A print of so many inches at a chosen PPI
+tip	Drag the box's corners and edges to any shape; saved at its own pixels
+tip	Linear-light shrinking\n\nOnly matters when the export is smaller than the box: each new pixel is then an average of several of the original's.\n\nNormally that average is taken of the numbers as the file stores them, which are squeezed (gamma-encoded) to suit screens. Averaged that way, small bright points come out darker and smaller than they should: faint stars fade into the background.\n\nLinear-light averages the actual amounts of light instead, so stars and other fine bright detail keep their brightness. It isn't an edit: nothing else about the colours or tones changes, and on most pictures the difference is hard to see. Leave it off unless the picture is a star field or has fine bright detail on dark.
+tip	See what this format and quality do to the picture before saving: the saved result beside the original, zoomed and panned together
+tip	Tick to crop; unticked, Export saves the whole picture as it is
+hint	Drag the box to move it, a corner to resize (Freeform: an edge too), the round handle to turn it (Shift snaps to 15°)  ·  drag outside the box to pan  ·  scroll zooms, Shift+scroll resizes the box, Ctrl+scroll turns it  ·  arrow keys nudge
+picture	a.tif\n12,345 × 678 px\nno colour profile
+picture	a.tif\n12,345 × 678 px, 16-bit (shown and saved as 8-bit)\nDisplay P3 (shown as sRGB)
+picture	a.tif\n12,345 × 678 px, 12-bit (shown and saved as 8-bit)\nno colour profile
+export title	Export
+export filter	TIFF (lossless, LZW) (*.tif)
+save as title	Save as
+options	new.webp\n12,345 × 678 px
+options	new.webp\n12,345 × 678 px\nThe 16-bit original is saved with 8 bits per channel.
+options title	Save as WebP
+options lossless	Lossless (every pixel exact, bigger file)
+options button	Save
+options button	Cancel
+overwrite	Pick a different name: that would overwrite the original.
+no box	There is no crop box.
+saving tiff	Saving new.tif…  (Esc cancels)
+saved	Saved new.tif  ·  10,800 × 7,200 px  ·  117.7 MB  ·  2.2 s  ·  colour: kept sRGB
+saving jxl	Saving new.jxl…  (JPEG XL is encoded in one go and can't be stopped part-way: Esc only takes effect when that has finished)
+saved print	Saved new.tif  ·  10,800 × 7,200 px at 1,200 PPI  ·  2.00 GB  ·  2.2 s  ·  colour: kept sRGB
+saved big print	Saved new.tif  ·  10,800 × 7,200 px at 300 PPI  ·  2.00 GB  ·  2.2 s  ·  colour: kept sRGB  ·  over 2 GB, more than many print labs accept: lower the PPI or use JPEG
+saved big	Saved new.tif  ·  10,800 × 7,200 px  ·  5.17 GB  ·  61.0 s  ·  colour: kept sRGB
+saved small	Saved new.tif  ·  1 × 1 px  ·  0.0 MB  ·  0.0 s  ·  colour: kept sRGB
+cancelled	Save cancelled.
+not saved	new.tif was not saved.
+save failed	Couldn't save new.tif:\nThe reason is given in these words.
+cancelling tiff	Cancelling…
+closing	new.tif is still being saved.
+closing more	Let the save finish and close then, or stop it and close now: nothing is saved if it is stopped.
+closing button	Finish saving, then close
+closing button	Keep the window open
+closing button	Stop saving and close
+closing finish tiff	Saving new.tif…  The window closes when it is saved.
+closing stop tiff	Cancelling…  The window closes when the save has stopped.
+cancelling jxl	Cancelling…  JPEG XL can't be stopped part-way, so this waits for its encoder to finish; nothing will be saved.
+closing	new.jxl is still being saved.
+closing more	JPEG XL is encoded in one go and can't be stopped part-way, so either way the window closes when its encoder has finished. Let it finish to keep the file; stop it and nothing is saved.
+closing button	Finish saving, then close
+closing button	Keep the window open
+closing button	Stop saving and close
+closing finish jxl	Saving new.jxl…  The window closes when it is saved.
+closing stop jxl	Cancelling…  JPEG XL can't be stopped part-way: the window closes when its encoder has finished, and nothing will be saved.
+cancelling a preview	Cancelling…
+previewing	Making a preview of the JPEG XL export…  (Esc cancels)
+preview ready	Preview ready: JPEG XL, quality 90.
+preview cancelled	Preview cancelled.
+no preview	No preview.
+preview failed	Couldn't make the preview:\nThe reason is given in these words.
+bytes 0	0.0 MB
+bytes 52428.8	0.1 MB
+bytes 99999.5	0.1 MB
+bytes 1234567.89	1.2 MB
+bytes 1073741823	1,024.0 MB
+bytes 1073741824	1.00 GB
+bytes 1073741824.5	1.00 GB
+bytes 5555555555	5.17 GB
+bytes 5500000000000.0	5122.27 GB
+bytes 1700000000000000.0	1583248.38 GB
+cannot open	Windows couldn't open new.docx (No such file or directory). The file may have been moved or deleted, or no program is set up to open this kind of file.
+cannot show	Windows couldn't open the folder (No such file or directory). The file is at:\nx/new.docx

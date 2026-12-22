@@ -19,19 +19,9 @@ pub struct Budget {
 }
 
 impl Budget {
-    /// The budget now: `available_ram()` and `worker_count()` (ImageStore.open's defaults).
+    /// The budget now: `ram_for_an_open()` and `worker_count()` (ImageStore.open's defaults).
     pub fn now() -> Budget {
-        let ram = available_ram();
-        // Little left: what the system's allocator keeps of freed blocks (the
-        // last picture's) is given back first, which takes a few ms.
-        #[cfg(unix)]
-        let ram = if ram < 1 << 30 {
-            crate::sys::trim();
-            available_ram()
-        } else {
-            ram
-        };
-        Budget { ram, workers: worker_count() }
+        Budget { ram: ram_for_an_open(), workers: worker_count() }
     }
 }
 
@@ -130,6 +120,20 @@ pub fn available_ram() -> u64 {
     sim_ram().map_or(real, |cap| real.min(cap))
 }
 
+/// `available_ram()` for whoever is about to open a picture and plans with
+/// it. On Linux and macOS, when little is left, what the system's allocator
+/// keeps of freed blocks (the last picture's) is given back first: a few ms,
+/// so not under a lock and not on the window's thread.
+pub fn ram_for_an_open() -> u64 {
+    let ram = available_ram();
+    #[cfg(unix)]
+    if ram < 1 << 30 {
+        crate::sys::trim();
+        return available_ram();
+    }
+    ram
+}
+
 // -- The small-PC switches (PHASE4_DESIGN 5.1, 5.2) ------------------------------
 //
 // Hidden test-only options, read in any mode (not only with DFV_TEST=1),
@@ -176,8 +180,8 @@ pub fn sim_cpu_level(value: Option<&str>) -> Option<i32> {
 /// libjxl, libwebp, libaom, P5-3a) by theirs. Applies to work started
 /// afterwards (libaom: only before the process's first encoder; libjxl: not
 /// while it is at work on any thread).
-/// Returns dfv_core's level now in use. zlib-rs, moxcms and jxl-oxide choose
-/// for themselves and are not held (PHASE4_DESIGN 5.2).
+/// Returns dfv_core's level now in use. zlib-rs and moxcms choose for
+/// themselves and are not held (PHASE4_DESIGN 5.2).
 pub fn set_cpu_level_cap(level: i32) -> i32 {
     zune_jpeg::dfv::dfv_set_avx2(!(1..=2).contains(&level));
     crate::jpeg::turbo::hold_simd_to_sse2((1..=2).contains(&level));

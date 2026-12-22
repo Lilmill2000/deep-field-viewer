@@ -15,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_OVERLAPPEDWINDOW,
 };
 
+use super::os::win::rect;
 use super::placement::{default_client, Saved};
 use super::render::{colorref, CANVAS};
 
@@ -78,8 +79,8 @@ fn outer(client: RECT) -> RECT {
 /// that `show` can show it as it is without activating it.
 pub fn create(title: &[u16], saved: Option<Saved>, maximised: bool) -> Option<HWND> {
     let r = match saved {
-        Some(s) => s.normal,
-        None => outer(default_client()),
+        Some(s) => rect(s.normal),
+        None => outer(rect(default_client())),
     };
     // SAFETY: the class is registered; the title is NUL-terminated.
     unsafe {
@@ -182,7 +183,7 @@ pub fn show(hwnd: HWND, saved: Option<Saved>, activate: bool) -> bool {
                 let wp = WINDOWPLACEMENT {
                     length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
                     showCmd: cmd.0 as u32,
-                    rcNormalPosition: s.normal,
+                    rcNormalPosition: rect(s.normal),
                     ..Default::default()
                 };
                 if SetWindowPlacement(hwnd, &wp).is_err() {

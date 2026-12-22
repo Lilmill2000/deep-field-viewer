@@ -343,6 +343,13 @@ pub fn memory() -> Option<u64> {
     Some(groups.map_or(free, |g| g.min(free)))
 }
 
+/// Whether this process can have `bytes` more memory and `spare` besides. These
+/// systems give any block, and its pages as they are written to: only what is
+/// left now counts, against `spare`.
+pub fn room_for(_bytes: usize, spare: usize) -> bool {
+    memory().is_none_or(|left| left >= spare as u64)
+}
+
 /// How much of `len` bytes from `at`, memory of our own, takes memory now:
 /// a big block is given page by page, as it is written to. (Takes 30 to 60 us
 /// for 300 MB.) 0 when the system doesn't say.

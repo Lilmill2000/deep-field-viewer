@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicI32;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dfv_engine::{available_ram, worker_count, Budget, Store};
+use dfv_engine::budget::ram_for_an_open;
+use dfv_engine::{worker_count, Budget, Store};
 
 use super::sha1;
 
@@ -87,7 +88,7 @@ pub struct Preview {
 /// Decode the preview at `cache` (a JPEG this app or the Python app wrote);
 /// None when it is not there or can't be read.
 pub fn read(cache: &Path) -> Option<Preview> {
-    let store = Store::open(cache, Budget { ram: available_ram(), workers: worker_count() }).ok()?;
+    let store = Store::open(cache, Budget { ram: ram_for_an_open(), workers: worker_count() }).ok()?;
     let h = store.header();
     let (w, hh) = (h.width, h.height);
     if w == 0 || hh == 0 {

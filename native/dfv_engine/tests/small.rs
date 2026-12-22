@@ -143,32 +143,36 @@ fn too_big_for_the_memory_is_final() {
     assert!(Store::open(&fixture::dir().join("qoi_rgb.qoi"), PLENTY).is_ok());
 }
 
-/// JPEG XL: only the lossless (modular) 8-bit sRGB files are read (`small/jxl.rs`);
-/// the rest, lossy files included, are left for later, though libjxl reads
-/// them in Python.
+/// JPEG XL, read by libjxl of the version Python has (`src/jxl`, P5-4):
+/// lossless pictures exactly, the ones the decoder computes within 2 levels
+/// (another compiler's rounding: 1 found), and the cut file in Python's
+/// words, at load instead of open: the pixels are not decoded before.
 #[test]
 fn every_jpeg_xl_fixture() {
-    let list = fixture::named(&["jxl_"]);
-    let exact = [
-        "jxl_lossless_rgb.jxl", "jxl_lossless_grey.jxl", "jxl_lossless_rgba.jxl", "jxl_lossless_box.jxl",
-        "jxl_lossless_groups.jxl",
-    ];
-    let later = [
-        "jxl_lossless_cut.jxl", "jxl_lossless_16.jxl", "jxl_lossless_linear.jxl", "jxl_lossy.jxl", "jxl_lossy_alpha.jxl",
-        // a recompressed JPEG: VarDCT in YCbCr, not XYB; jxl-oxide is 1 level off libjxl there
-        "jxl_from_jpeg.jxl",
-    ];
+    let (cut, list): (Vec<_>, Vec<_>) = fixture::named(&["jxl_"]).into_iter().partition(|(n, _)| n == "jxl_lossless_cut.jxl");
     let read = fixture::check_all(&list, Kind::JpegXl, |name| {
-        if exact.contains(&name) {
-            Want::Python { tolerance: 0 }
-        } else {
-            assert!(later.contains(&name), "{name}: not sorted into exact or later");
-            Want::Later
-        }
+        Want::Python { tolerance: if name.starts_with("jxl_lossless_") { 0 } else { 2 } }
     });
-    for m in exact.iter().chain(&later) {
+    for m in [
+        "jxl_lossless_rgb.jxl", "jxl_lossless_grey.jxl", "jxl_lossless_rgba.jxl", "jxl_lossless_box.jxl",
+        "jxl_lossless_groups.jxl", "jxl_lossless_16.jxl", "jxl_lossless_linear.jxl", "jxl_lossy.jxl",
+        "jxl_lossy_alpha.jxl", "jxl_from_jpeg.jxl",
+        // every sample type, depth and colour description
+        "jxl_lossless_4.jxl", "jxl_lossless_10.jxl", "jxl_lossless_16_srgb.jxl", "jxl_lossless_la16.jxl",
+        "jxl_lossless_half.jxl", "jxl_lossless_float.jxl", "jxl_lossless_float_rgba.jxl", "jxl_lossless_p3.jxl",
+        "jxl_lossless_grey_gamma.jxl", "jxl_lossless_pq.jxl", "jxl_lossless_planar.jxl", "jxl_lossless_anim.jxl",
+        "jxl_lossless_1x1.jxl", "jxl_lossy_grey.jxl", "jxl_lossy_p3_10.jxl", "jxl_lossy_float.jxl", "jxl_lossy_pq.jxl",
+        "jxl_lossy_hlg.jxl", "jxl_lossy_anim.jxl", "jxl_from_jpeg_turn3.jxl", "jxl_from_jpeg_turn6.jxl",
+        "jxl_from_jpeg_turn7.jxl",
+    ] {
         assert!(read.iter().any(|n| n == m), "{m} was not compared");
     }
+    let (name, e) = &cut[0];
+    let store = Store::open(&fixture::dir().join(name), PLENTY).unwrap();
+    let err = store.load_frame().err().expect("the cut file loaded");
+    assert!(err.final_ && !err.needs_fallback, "{err:?}");
+    assert_eq!(Some(err.to_string().as_str()), e.at("error").str());
+    assert_eq!(Some(err.kind.python_name()), e.at("error_type").str());
 }
 
 /// GIF and WebP, which Python reads with libvips (`small/vips.rs`,

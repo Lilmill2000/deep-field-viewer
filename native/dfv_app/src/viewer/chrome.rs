@@ -17,25 +17,15 @@
 //!   size grip, not drawn here, §18), 1 px when the window is maximised
 //!   (Qt hides the grip then).
 //! At other DPIs the logical layout is scaled (`s` = dpi / 96) and rounded,
-//! with the text advances taken in logical px as Qt does.
+//! with the text advances taken in logical px as Qt does; no place in the
+//! status bar comes out narrower than its words for that.
 
-use std::cell::RefCell;
-
-use windows::core::PWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::UI::Controls::{
-    INITCOMMONCONTROLSEX, ICC_BAR_CLASSES, NMHDR, NMTTDISPINFOW, TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW,
-    TTM_NEWTOOLRECTW, TTN_GETDISPINFOW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, SendMessageW, SetWindowPos, CW_USEDEFAULT, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    WINDOW_STYLE, WS_EX_TOPMOST, WS_POPUP,
-};
-
-use super::lazy::COMCTL32;
 use super::render::{BackBuffer, Rect, WINDOW};
 use super::text::{Align, Font, Painter};
 use super::words::{self, TOOLBAR};
+#[cfg(windows)]
+pub use tips::on_notify;
+pub use tips::Tips;
 
 /// WindowText (`dark_palette` 2954).
 pub const TEXT: [u8; 3] = [225, 225, 230];
@@ -146,7 +136,8 @@ pub fn status_rects(strip: Rect, dpi: u32, maximised: bool, w: StatusWidths) -> 
     let bar = if w.bar { LOAD_BAR_W } else { 0.0 };
     let n = 3 + w.warn.is_some() as usize + w.bar as usize;
     let room = (right - STATUS_X0 - STATUS_GAP * (n - 1) as f64 - bar - pixel - zoom).max(0.0);
-    let warn = w.warn.map(|a| logical(a, s).max(TEXT_MIN).min((room - TEXT_MIN).max(TEXT_MIN)));
+    let most = (room - TEXT_MIN).max(TEXT_MIN);
+    let warn = w.warn.map(|a| logical(a, s).max(TEXT_MIN).min(most));
     let msg = (room - warn.unwrap_or(0.0)).max(TEXT_MIN);
     let rect = |a: f64, b: f64| {
         let (x, w) = span(a, b, s);
@@ -163,7 +154,11 @@ pub fn status_rects(strip: Rect, dpi: u32, maximised: bool, w: StatusWidths) -> 
     let bar = w.bar.then(|| next(LOAD_BAR_W));
     let pixel = next(pixel);
     let zoom = next(zoom);
-    StatusRects { warn, msg, bar, pixel, zoom }
+    // By way of logical px a place can come out a pixel or two narrower than
+    // its words, which would be cut then: the gap beside it has that room.
+    let whole = |r: Rect, words: i32| Rect { w: r.w.max(words), ..r };
+    let warn = warn.zip(w.warn).map(|(r, a)| if logical(a, s) <= most { whole(r, a) } else { r });
+    StatusRects { warn, msg, bar, pixel: whole(pixel, w.pixel), zoom: whole(zoom, w.zoom) }
 }
 
 // ------------------------------------------------------------------ the state
@@ -421,7 +416,7 @@ pub fn clip(r: Rect, bound: Rect) -> Rect {
     Rect { x: x0, y: y0, w: (x1 - x0).max(0), h: (y1 - y0).max(0) }
 }
 
-// ------------------------------------------------------------------ tooltips (lazy comctl32)
+// ------------------------------------------------------------------ tooltips
 
 /// Tool ids: toolbar item i is i + 1; the warning and the message these.
 pub const TIP_WARN: usize = 100;
@@ -431,12 +426,6 @@ pub const TIP_PREV: usize = 102;
 pub const TIP_NEXT: usize = 103;
 /// The full-screen bar's entry i is TIP_BAR + i (§6.8).
 pub const TIP_BAR: usize = 200;
-
-thread_local! {
-    /// Each tool's text, NUL-terminated, for `TTN_GETDISPINFOW` (kept apart
-    /// from the window's state: the tooltip may ask while a handler runs).
-    static TIP_TEXT: RefCell<Vec<(usize, Vec<u16>)>> = const { RefCell::new(Vec::new()) };
-}
 
 /// The text of tool `id` (as the tooltip shows it).
 pub fn tip_text(chrome: &Chrome, id: usize) -> String {
@@ -452,127 +441,170 @@ pub fn tip_text(chrome: &Chrome, id: usize) -> String {
     }
 }
 
-/// The tooltip window (one, with a tool per button, the warning and the message).
-pub struct Tips {
-    pub hwnd: HWND,
-    owner: HWND,
-    ids: Vec<usize>,
+/// The tools there are.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn tip_ids() -> Vec<usize> {
+    (1..=TOOLBAR.len())
+        .filter(|&i| TOOLBAR[i - 1].text.is_some())
+        .chain([TIP_WARN, TIP_MSG, TIP_PREV, TIP_NEXT])
+        .chain((0..TOOLBAR.len()).filter(|&i| super::fullscreen::entry_text(i).is_some()).map(|i| TIP_BAR + i))
+        .collect()
 }
 
-/// `TTTOOLINFOW` without `lpReserved`: the size comctl32 5.8 (no manifest) takes.
-const TOOLINFO_SIZE: u32 = std::mem::offset_of!(TTTOOLINFOW, lpReserved) as u32;
-/// `LPSTR_TEXTCALLBACKW`.
-const TEXT_CALLBACK: PWSTR = PWSTR(-1isize as *mut u16);
+/// Where tool `id` is now.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn tip_rect(chrome: &Chrome, id: usize) -> Rect {
+    match id {
+        TIP_WARN => chrome.status.warn.unwrap_or_default(),
+        TIP_MSG => chrome.status.msg,
+        TIP_PREV => chrome.arrow_tips[0],
+        TIP_NEXT => chrome.arrow_tips[1],
+        i if i >= TIP_BAR => chrome.bar_tips.get(i - TIP_BAR).copied().unwrap_or_default(),
+        i => chrome.buttons.get(i - 1).copied().unwrap_or_default(),
+    }
+}
 
-impl Tips {
-    /// Load comctl32 and make the tooltip window (the first hover, §6.5).
-    pub fn create(owner: HWND, chrome: &Chrome) -> Option<Tips> {
-        type InitCommonControlsEx = unsafe extern "system" fn(*const INITCOMMONCONTROLSEX) -> i32;
-        let init = COMCTL32.proc(b"InitCommonControlsEx\0")?;
-        // SAFETY: the documented signature of InitCommonControlsEx.
-        let init: InitCommonControlsEx = unsafe { std::mem::transmute(init) };
-        let icc = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_BAR_CLASSES };
-        // SAFETY: a filled-in INITCOMMONCONTROLSEX.
-        unsafe { init(&icc) };
-        // SAFETY: the class comctl32 registered; our window as owner.
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WS_EX_TOPMOST,
-                TOOLTIPS_CLASSW,
-                None,
-                WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX),
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                Some(owner),
-                None,
-                Some(super::startup::instance()),
-                None,
-            )
-        }
-        .ok()?;
-        // SAFETY: the tooltip window just made.
-        unsafe {
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
-        let ids: Vec<usize> = (1..=TOOLBAR.len())
-            .filter(|&i| TOOLBAR[i - 1].text.is_some())
-            .chain([TIP_WARN, TIP_MSG, TIP_PREV, TIP_NEXT])
-            .chain((0..TOOLBAR.len()).filter(|&i| super::fullscreen::entry_text(i).is_some()).map(|i| TIP_BAR + i))
-            .collect();
-        let tips = Tips { hwnd, owner, ids };
-        for &id in &tips.ids {
-            let mut ti = tips.info(id, tips.rect(chrome, id));
-            // SAFETY: a TTTOOLINFOW of the size given, alive for the call.
-            unsafe { SendMessageW(hwnd, TTM_ADDTOOLW, Some(WPARAM(0)), Some(LPARAM(&mut ti as *mut _ as isize))) };
-        }
-        tips.update(chrome);
-        Some(tips)
+/// No tooltips where the system has none to give: `Win::tips` makes none.
+#[cfg(not(windows))]
+mod tips {
+    pub struct Tips {}
+
+    impl Tips {
+        pub fn update(&self, _: &super::Chrome) {}
+    }
+}
+
+/// The tooltips of comctl32, which is loaded for the first of them.
+#[cfg(windows)]
+mod tips {
+    use std::cell::RefCell;
+
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+    use windows::Win32::UI::Controls::{
+        INITCOMMONCONTROLSEX, ICC_BAR_CLASSES, NMHDR, NMTTDISPINFOW, TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW,
+        TTM_NEWTOOLRECTW, TTN_GETDISPINFOW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, SendMessageW, SetWindowPos, CW_USEDEFAULT, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, WINDOW_STYLE, WS_EX_TOPMOST, WS_POPUP,
+    };
+
+    use super::{tip_ids, tip_rect, tip_text, Chrome, Rect};
+    use crate::viewer::lazy::COMCTL32;
+    use crate::viewer::startup;
+
+    thread_local! {
+        /// Each tool's text, NUL-terminated, for `TTN_GETDISPINFOW` (kept apart
+        /// from the window's state: the tooltip may ask while a handler runs).
+        static TIP_TEXT: RefCell<Vec<(usize, Vec<u16>)>> = const { RefCell::new(Vec::new()) };
     }
 
-    fn info(&self, id: usize, r: RECT) -> TTTOOLINFOW {
-        TTTOOLINFOW {
-            cbSize: TOOLINFO_SIZE,
-            uFlags: TTF_SUBCLASS,
-            hwnd: self.owner,
-            uId: id,
-            rect: r,
-            lpszText: TEXT_CALLBACK,
-            ..Default::default()
+    /// The tooltip window (one, with a tool per button, the warning and the message).
+    pub struct Tips {
+        pub hwnd: HWND,
+        owner: HWND,
+        ids: Vec<usize>,
+    }
+
+    /// `TTTOOLINFOW` without `lpReserved`: the size comctl32 5.8 (no manifest) takes.
+    const TOOLINFO_SIZE: u32 = std::mem::offset_of!(TTTOOLINFOW, lpReserved) as u32;
+    /// `LPSTR_TEXTCALLBACKW`.
+    const TEXT_CALLBACK: PWSTR = PWSTR(-1isize as *mut u16);
+
+    impl Tips {
+        /// Load comctl32 and make the tooltip window (the first hover, §6.5).
+        pub fn create(owner: HWND, chrome: &Chrome) -> Option<Tips> {
+            type InitCommonControlsEx = unsafe extern "system" fn(*const INITCOMMONCONTROLSEX) -> i32;
+            let init = COMCTL32.proc(b"InitCommonControlsEx\0")?;
+            // SAFETY: the documented signature of InitCommonControlsEx.
+            let init: InitCommonControlsEx = unsafe { std::mem::transmute(init) };
+            let icc = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_BAR_CLASSES };
+            // SAFETY: a filled-in INITCOMMONCONTROLSEX.
+            unsafe { init(&icc) };
+            // SAFETY: the class comctl32 registered; our window as owner.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOPMOST,
+                    TOOLTIPS_CLASSW,
+                    None,
+                    WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX),
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    Some(owner),
+                    None,
+                    Some(startup::instance()),
+                    None,
+                )
+            }
+            .ok()?;
+            // SAFETY: the tooltip window just made.
+            unsafe {
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            let tips = Tips { hwnd, owner, ids: tip_ids() };
+            for &id in &tips.ids {
+                let mut ti = tips.info(id, tip_rect(chrome, id));
+                // SAFETY: a TTTOOLINFOW of the size given, alive for the call.
+                unsafe { SendMessageW(hwnd, TTM_ADDTOOLW, Some(WPARAM(0)), Some(LPARAM(&mut ti as *mut _ as isize))) };
+            }
+            tips.update(chrome);
+            Some(tips)
+        }
+
+        fn info(&self, id: usize, r: Rect) -> TTTOOLINFOW {
+            TTTOOLINFOW {
+                cbSize: TOOLINFO_SIZE,
+                uFlags: TTF_SUBCLASS,
+                hwnd: self.owner,
+                uId: id,
+                rect: RECT { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h },
+                lpszText: TEXT_CALLBACK,
+                ..Default::default()
+            }
+        }
+
+        /// The tools' rectangles and texts as the chrome has them now.
+        pub fn update(&self, chrome: &Chrome) {
+            for &id in &self.ids {
+                let mut ti = self.info(id, tip_rect(chrome, id));
+                // SAFETY: as in create.
+                unsafe { SendMessageW(self.hwnd, TTM_NEWTOOLRECTW, Some(WPARAM(0)), Some(LPARAM(&mut ti as *mut _ as isize))) };
+            }
+            TIP_TEXT.with(|t| {
+                *t.borrow_mut() = self.ids.iter().map(|&id| (id, tip_text(chrome, id).encode_utf16().chain(Some(0)).collect())).collect();
+            });
         }
     }
 
-    fn rect(&self, chrome: &Chrome, id: usize) -> RECT {
-        let r = match id {
-            TIP_WARN => chrome.status.warn.unwrap_or_default(),
-            TIP_MSG => chrome.status.msg,
-            TIP_PREV => chrome.arrow_tips[0],
-            TIP_NEXT => chrome.arrow_tips[1],
-            i if i >= TIP_BAR => chrome.bar_tips.get(i - TIP_BAR).copied().unwrap_or_default(),
-            i => chrome.buttons.get(i - 1).copied().unwrap_or_default(),
-        };
-        RECT { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h }
-    }
-
-    /// The tools' rectangles and texts as the chrome has them now.
-    pub fn update(&self, chrome: &Chrome) {
-        for &id in &self.ids {
-            let mut ti = self.info(id, self.rect(chrome, id));
-            // SAFETY: as in create.
-            unsafe { SendMessageW(self.hwnd, TTM_NEWTOOLRECTW, Some(WPARAM(0)), Some(LPARAM(&mut ti as *mut _ as isize))) };
+    /// `WM_NOTIFY` from the tooltip: `TTN_GETDISPINFOW` is answered with the
+    /// tool's text. True when handled.
+    ///
+    /// # Safety
+    /// `lp` must be the lParam of a `WM_NOTIFY` (an `NMHDR`, and for
+    /// `TTN_GETDISPINFOW` an `NMTTDISPINFOW`).
+    pub unsafe fn on_notify(lp: LPARAM) -> bool {
+        // SAFETY: the caller's promise.
+        let hdr = unsafe { &*(lp.0 as *const NMHDR) };
+        if hdr.code != TTN_GETDISPINFOW {
+            return false;
         }
+        // SAFETY: TTN_GETDISPINFOW carries an NMTTDISPINFOW.
+        let info = unsafe { &mut *(lp.0 as *mut NMTTDISPINFOW) };
         TIP_TEXT.with(|t| {
-            *t.borrow_mut() = self.ids.iter().map(|&id| (id, tip_text(chrome, id).encode_utf16().chain(Some(0)).collect())).collect();
+            let t = t.borrow();
+            if let Some((_, text)) = t.iter().find(|(id, _)| *id == hdr.idFrom) {
+                // The text lives in TIP_TEXT until the next update.
+                info.lpszText = PWSTR(text.as_ptr() as *mut u16);
+            } else {
+                info.szText[0] = 0;
+                info.lpszText = PWSTR(info.szText.as_mut_ptr());
+            }
         });
+        true
     }
-}
-
-/// `WM_NOTIFY` from the tooltip: `TTN_GETDISPINFOW` is answered with the
-/// tool's text. True when handled.
-///
-/// # Safety
-/// `lp` must be the lParam of a `WM_NOTIFY` (an `NMHDR`, and for
-/// `TTN_GETDISPINFOW` an `NMTTDISPINFOW`).
-pub unsafe fn on_notify(lp: LPARAM) -> bool {
-    // SAFETY: the caller's promise.
-    let hdr = unsafe { &*(lp.0 as *const NMHDR) };
-    if hdr.code != TTN_GETDISPINFOW {
-        return false;
-    }
-    // SAFETY: TTN_GETDISPINFOW carries an NMTTDISPINFOW.
-    let info = unsafe { &mut *(lp.0 as *mut NMTTDISPINFOW) };
-    TIP_TEXT.with(|t| {
-        let t = t.borrow();
-        if let Some((_, text)) = t.iter().find(|(id, _)| *id == hdr.idFrom) {
-            // The text lives in TIP_TEXT until the next update.
-            info.lpszText = PWSTR(text.as_ptr() as *mut u16);
-        } else {
-            info.szText[0] = 0;
-            info.lpszText = PWSTR(info.szText.as_mut_ptr());
-        }
-    });
-    true
 }
 
 #[cfg(test)]
@@ -583,6 +615,7 @@ mod tests {
     const MEASURED: [(i32, i32); 12] =
         [(4, 43), (48, 52), (101, 20), (122, 20), (143, 6), (150, 27), (178, 42), (221, 22), (244, 22), (267, 6), (274, 84), (359, 70)];
 
+    #[cfg(windows)]
     #[test]
     fn toolbar_at_96_dpi_with_gdi_equals_the_measured_table() {
         let f = Font::new(96).expect("Segoe UI");
@@ -658,6 +691,54 @@ mod tests {
         assert_eq!((r.msg.x, r.msg.y - 1000, r.msg.h), (3, 5, 36));
         assert_eq!(r.zoom.x + r.zoom.w, 1314); // (900 - 24) * 1.5
         assert_eq!(r.bar.unwrap().w, 210);
+    }
+
+    /// "100%" was "100..." at 144 dpi: its 65 px gave a place of 64.
+    #[test]
+    fn no_place_is_narrower_than_its_words() {
+        for dpi in (96..=288).step_by(12) {
+            for (width, maximised) in (1500..1504).flat_map(|w| [(w, false), (w, true)]) {
+                let strip = Rect { x: 0, y: 0, w: width * dpi as i32 / 96, h: 99 };
+                for a in 0..250 {
+                    let (warn, pixel, zoom) = (100 + 3 * a, a, 250 - a);
+                    let r = status_rects(strip, dpi, maximised, StatusWidths { warn: Some(warn), bar: true, pixel, zoom });
+                    let all = [r.warn.unwrap(), r.msg, r.bar.unwrap(), r.pixel, r.zoom];
+                    let what = format!("{a} at {dpi} dpi, {width} wide: {all:?}");
+                    assert!(all[0].w >= warn && r.pixel.w >= pixel && r.zoom.w >= zoom, "{what}");
+                    // Nor does one reach the next, or the last one the edge.
+                    assert!(all.windows(2).all(|p| p[0].x + p[0].w < p[1].x) && r.zoom.x + r.zoom.w <= strip.w, "{what}");
+                }
+            }
+        }
+        // A warning there is no room for is still cut to what there is.
+        let strip = Rect { x: 0, y: 0, w: 900, h: 44 };
+        let r = status_rects(strip, 144, false, StatusWidths { warn: Some(3000), bar: false, pixel: 65, zoom: 65 });
+        assert!(r.warn.unwrap().w < 700 && r.msg.w == 60, "{r:?}");
+    }
+
+    #[test]
+    fn each_tooltip_is_where_its_words_belong() {
+        let mut c = Chrome::new();
+        let at = |x: usize| Rect { x: x as i32, y: 1, w: 2, h: 3 };
+        c.buttons = (0..TOOLBAR.len()).map(at).collect();
+        c.status.warn = Some(at(50));
+        c.status.msg = at(51);
+        // (`arrow_rects`: the previous picture's arrow first.)
+        c.arrow_tips = [at(52), at(53)];
+        c.bar_tips = (0..TOOLBAR.len()).map(|i| at(60 + i)).collect();
+        c.texts.warn = "careful".into();
+        for id in tip_ids() {
+            let (x, text) = (tip_rect(&c, id).x as usize, tip_text(&c, id));
+            let want = match x {
+                50 => "careful",
+                51 => words::VIEW_HINT,
+                52 => words::ARROW_PREV_TIP,
+                53 => words::ARROW_NEXT_TIP,
+                x if x >= 60 => super::super::fullscreen::entry_tip(x - 60),
+                x => TOOLBAR[x].tip,
+            };
+            assert_eq!(text, want, "{id}");
+        }
     }
 
     #[test]

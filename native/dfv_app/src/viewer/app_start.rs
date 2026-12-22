@@ -77,6 +77,8 @@ pub(super) struct Start {
     process_created: f64,
     clock: Clock,
     started: Instant,
+    /// `FIRST_MS`, but for a test that wants the whole picture in the first frame.
+    first_ms: f64,
     opener: &'static Opener,
     cache: &'static cache::Cache,
     request: Option<Request>,
@@ -172,6 +174,7 @@ impl Start {
             process_created,
             clock,
             started,
+            first_ms: FIRST_MS,
             opener,
             cache: cache::get(opener, prefetch_on),
             request,
@@ -226,7 +229,7 @@ impl Start {
         if self.path.is_some() && self.traced.exit_at.is_none() {
             let (w, h) = client();
             let dpi = with_app(|a| a.dpi()).unwrap_or(96);
-            let f = first::start(self.opener, first::Target { w, h, dpi }, win, self.started, FIRST_MS);
+            let f = first::start(self.opener, first::Target { w, h, dpi }, win, self.started, self.first_ms);
             with_app(|a| a.first = f);
         }
         if first::lost_variant() == first::Lost::Cloak {
@@ -261,7 +264,7 @@ impl Start {
             // The empty canvas is the first frame (§6.6; its text comes with P3-4).
             update(win, with_app(|a| a.first_frame()));
         } else {
-            let left = FIRST_MS - self.started.elapsed().as_secs_f64() * 1e3;
+            let left = self.first_ms - self.started.elapsed().as_secs_f64() * 1e3;
             if left >= 10.0 {
                 win.timer(FIRST_TIMER, left.ceil() as u32);
             } else {
@@ -442,6 +445,7 @@ impl Start {
             process_created: main_entered,
             clock: Clock::new(),
             started: Instant::now(),
+            first_ms: FIRST_MS,
             opener,
             cache: Box::leak(Box::new(cache::Cache::new(opener, false))),
             request,
@@ -467,17 +471,27 @@ pub(super) struct Viewer {
 impl Viewer {
     /// The whole start, as `win32::run` does it, with this client area at 96 dpi.
     pub(super) fn open(path: Option<PathBuf>, client: (i32, i32)) -> Viewer {
-        Viewer::show(path, client, true, || ())
+        Viewer::open_at(path, client, 96)
     }
 
-    /// The same; `showing` is what happens while the system shows the
-    /// window, which then has the keyboard or not (`activated`).
-    pub(super) fn show(path: Option<PathBuf>, client: (i32, i32), activated: bool, showing: impl FnOnce()) -> Viewer {
+    pub(super) fn open_at(path: Option<PathBuf>, client: (i32, i32), dpi: u32) -> Viewer {
+        Viewer::start(|| Start::of_test(path), client, dpi, true, || ())
+    }
+
+    /// The same at 96 dpi; `showing` is what happens while the system shows
+    /// the window, which then has the keyboard or not (`activated`). The first
+    /// frame waits for the whole picture: after 30 ms it would have only what
+    /// is in by then, as much as a busy PC has read.
+    pub(super) fn show(path: PathBuf, client: (i32, i32), activated: bool, showing: impl FnOnce()) -> Viewer {
+        Viewer::start(|| Start { first_ms: 1e6, ..Start::of_test(Some(path)) }, client, 96, activated, showing)
+    }
+
+    fn start(read: impl FnOnce() -> Start, client: (i32, i32), dpi: u32, activated: bool, showing: impl FnOnce()) -> Viewer {
         static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let alone = ALONE.lock().unwrap_or_else(|p| p.into_inner());
-        let start = Start::of_test(path);
+        let start = read();
         start.make_app();
-        let win = Win::open(client, 96);
+        let win = Win::open(client, dpi);
         win.title(&start.title());
         start.created(win);
         start.before_show(win, || client);
@@ -546,31 +560,37 @@ impl Drop for Viewer {
 }
 
 /// A folder of the test's own with the pictures named, each `w` x `h` of one
-/// colour (TIFF, not compressed: read by the engine itself).
+/// colour.
 #[cfg(test)]
 pub(super) fn pictures(test: &str, of: &[(&str, u32, u32, [u8; 3])]) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("dfv-null-{test}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for &(name, w, h, colour) in of {
-        let mut t = b"II*\0\x08\0\0\0\x09\0".to_vec();
-        let mut tag = |id: u16, kind: u16, n: u32, v: u32| {
-            t.extend([id.to_le_bytes(), kind.to_le_bytes()].concat());
-            t.extend([n.to_le_bytes(), v.to_le_bytes()].concat());
-        };
-        // The bits' three numbers are at 122, after the tags; the rows at 128.
-        tag(256, 4, 1, w);
-        tag(257, 4, 1, h);
-        tag(258, 3, 3, 122);
-        tag(259, 3, 1, 1);
-        tag(262, 3, 1, 2);
-        tag(273, 4, 1, 128);
-        tag(277, 3, 1, 3);
-        tag(278, 4, 1, h);
-        tag(279, 4, 1, w * h * 3);
-        t.extend([0, 0, 0, 0, 8, 0, 8, 0, 8, 0]);
-        assert_eq!(t.len(), 128);
-        t.extend(colour.repeat((w * h) as usize));
-        std::fs::write(dir.join(name), t).unwrap();
+        std::fs::write(dir.join(name), tiff(w, h, |_, _| colour)).unwrap();
     }
     dir
+}
+
+/// A TIFF file, not compressed: read by the engine itself.
+#[cfg(test)]
+pub(super) fn tiff(w: u32, h: u32, pixel: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> {
+    let mut t = b"II*\0\x08\0\0\0\x09\0".to_vec();
+    let mut tag = |id: u16, kind: u16, n: u32, v: u32| {
+        t.extend([id.to_le_bytes(), kind.to_le_bytes()].concat());
+        t.extend([n.to_le_bytes(), v.to_le_bytes()].concat());
+    };
+    // The bits' three numbers are at 122, after the tags; the rows at 128.
+    tag(256, 4, 1, w);
+    tag(257, 4, 1, h);
+    tag(258, 3, 3, 122);
+    tag(259, 3, 1, 1);
+    tag(262, 3, 1, 2);
+    tag(273, 4, 1, 128);
+    tag(277, 3, 1, 3);
+    tag(278, 4, 1, h);
+    tag(279, 4, 1, w * h * 3);
+    t.extend([0, 0, 0, 0, 8, 0, 8, 0, 8, 0]);
+    assert_eq!(t.len(), 128);
+    t.extend((0..h).flat_map(|y| (0..w).map(move |x| (x, y))).flat_map(|(x, y)| pixel(x, y)));
+    t
 }

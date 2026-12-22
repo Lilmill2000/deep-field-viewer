@@ -148,9 +148,11 @@ fn files_left_for_later_say_so_without_failing() {
     let out = run(&["--runs", "1", "--warmup", "0"], &[&fixture("tif_lzma_strips.tif"), &fixture("raw_like.nef")]);
     let l = lines(&out);
     assert_eq!(l.len(), 2, "{l:?}");
-    for line in &l {
+    // (A camera RAW neither flashraw nor Windows' codec reads is refused for
+    // good since P6-F10: Python has only the second.)
+    for (line, later) in l.iter().zip(["true", "false"]) {
         assert_shape(line);
-        assert_eq!(field(line, "needs_fallback"), "true", "{line}");
+        assert_eq!(field(line, "needs_fallback"), later, "{line}");
         assert_ne!(field(line, "error"), "null");
         assert_eq!(field(line, "how"), "null");
         assert_eq!(field(line, "runs"), "0");

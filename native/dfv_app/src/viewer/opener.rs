@@ -7,7 +7,7 @@
 //! started when none is running) takes the newest, waits (up to 30 s) until
 //! every store told to stop has stopped (`settle`: their memory is back
 //! before the next is budgeted), skips it if a newer one has been asked for,
-//! opens it (`Store::open` with `available_ram()` plus what the picture on
+//! opens it (`Store::open` with `ram_for_an_open()` plus what the picture on
 //! screen holds, which it gives back when replaced) and starts its load on a
 //! thread of its own (`dfv-load`), then hands it to the window and waits (up
 //! to 10 s) until the window has taken it before opening the next. A store
@@ -30,7 +30,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use dfv_engine::{available_ram, worker_count, Budget, Error, Frame, Store};
+use dfv_engine::budget::ram_for_an_open;
+use dfv_engine::{worker_count, Budget, Error, Frame, Store};
 
 use super::colour::Screen;
 use super::os::{Msg, Win};
@@ -458,12 +459,15 @@ impl Opener {
                         self.retire(&store);
                         continue;
                     }
+                    // A RAW is developed as it loads: one that fails there is
+                    // handed over as failed, and the preview stays.
+                    let went_wrong = if real { store.status().error() } else { None };
                     // Still off the window's thread, while the load runs: how
                     // its colours get to the screen (`_open_one` 1927-1934).
                     // A profile the engine can't be sure to convert as Python
                     // does is not shown unconverted: the picture is refused
                     // with that (needs_fallback) error.
-                    let colour = Screen::for_header(store.header());
+                    let colour = went_wrong.map_or_else(|| Screen::for_header(store.header()), Err);
                     if token != self.token() {
                         self.retire(&store);
                         continue;
@@ -584,7 +588,7 @@ impl Opener {
         let result = std::panic::catch_unwind(|| -> Result<(Arc<Store>, Arc<Frame>, bool), Error> {
             // The picture on screen gives its memory back when this one replaces it.
             let held = if real { 0 } else { self.held.load(Ordering::Acquire) };
-            let budget = Budget { ram: available_ram().saturating_add(held), workers: store_workers() };
+            let budget = Budget { ram: ram_for_an_open().saturating_add(held), workers: store_workers() };
             let (store, preview) = match (!real).then(|| raw_preview(path, budget)).flatten() {
                 Some(store) => (store, true),
                 // (A picture too big for memory is held reduced: P4-13.)
@@ -662,7 +666,7 @@ fn raw_preview(path: &std::path::Path, budget: Budget) -> Option<Store> {
         return None;
     }
     let p = dfv_engine::raw_preview::find(&file, budget.ram).ok()??;
-    Store::open_range(path, p.offset, p.len, budget).ok()
+    Store::open_preview(path, &p, budget).ok()
 }
 
 /// The store's decode workers for a picture opened in the window:

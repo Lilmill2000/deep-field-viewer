@@ -25,18 +25,12 @@
 
 use std::time::Instant;
 
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, GetWindowPlacement, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, GWL_STYLE, HWND_TOP,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, WINDOWPLACEMENT,
-    WS_OVERLAPPEDWINDOW, WS_POPUP,
-};
-
 use super::chrome::{self, pressed, BUTTON, BUTTON_PAD, BUTTON_X0, TEXT};
 use super::render::{scaled, BackBuffer, Rect, TOOLBAR_H, WINDOW};
 use super::text::{Align, Font, Painter};
 use super::words::{self, Act, TOOLBAR};
+#[cfg(windows)]
+pub use window::{cover, enter, keep, leave, monitor, Saved};
 
 /// Logical px from the top of the screen that bring the bar down (`TOP_EDGE`).
 pub const TOP_EDGE: f64 = 3.0;
@@ -102,69 +96,82 @@ pub fn bar_rects(w: i32, dpi: u32, advance: &dyn Fn(&str) -> i32) -> Vec<Rect> {
 
 // ------------------------------------------------------------------ the window
 
-/// What full screen keeps to come back to.
-#[derive(Clone, Copy)]
-pub struct Saved {
-    pub placement: WINDOWPLACEMENT,
-    pub style: isize,
-}
+/// Windows' side: the style and the place.
+#[cfg(windows)]
+mod window {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, GetWindowPlacement, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, GWL_STYLE,
+        HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+        WINDOWPLACEMENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    };
 
-/// The whole rectangle of the monitor the window is on (most of).
-pub fn monitor_rect(hwnd: HWND) -> Option<RECT> {
-    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    // SAFETY: our own window; a MONITORINFO of the size given.
-    unsafe {
-        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        GetMonitorInfoW(mon, &mut mi).as_bool().then_some(mi.rcMonitor)
+    /// What full screen keeps to come back to.
+    #[derive(Clone, Copy)]
+    pub struct Saved {
+        pub placement: WINDOWPLACEMENT,
+        pub style: isize,
     }
-}
 
-/// The window's placement and style now (to come back to).
-pub fn keep(hwnd: HWND) -> Option<Saved> {
-    let mut placement = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-    // SAFETY: our own window; a WINDOWPLACEMENT of the size given.
-    unsafe {
-        GetWindowPlacement(hwnd, &mut placement).ok()?;
-        Some(Saved { placement, style: GetWindowLongPtrW(hwnd, GWL_STYLE) })
+    /// The screen the window is on (most of): `rcMonitor` is all of it, `rcWork`
+    /// what the taskbar leaves.
+    pub fn monitor(hwnd: HWND) -> Option<MONITORINFO> {
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: our own window; a MONITORINFO of the size given.
+        unsafe {
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            GetMonitorInfoW(mon, &mut mi).as_bool().then_some(mi)
+        }
     }
-}
 
-/// Into full screen: `WS_POPUP` over the monitor. Sends `WM_SIZE`.
-pub fn enter(hwnd: HWND, saved: &Saved) {
-    let Some(m) = monitor_rect(hwnd) else { return };
-    let style = (saved.style & !(WS_OVERLAPPEDWINDOW.0 as isize)) | WS_POPUP.0 as isize;
-    // SAFETY: our own window.
-    unsafe {
-        SetWindowLongPtrW(hwnd, GWL_STYLE, style);
-        let _ = SetWindowPos(hwnd, Some(HWND_TOP), m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    /// The window's placement and style now (to come back to).
+    pub fn keep(hwnd: HWND) -> Option<Saved> {
+        let mut placement = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        // SAFETY: our own window; a WINDOWPLACEMENT of the size given.
+        unsafe {
+            GetWindowPlacement(hwnd, &mut placement).ok()?;
+            Some(Saved { placement, style: GetWindowLongPtrW(hwnd, GWL_STYLE) })
+        }
     }
-}
 
-/// Cover the monitor the window is on again (a DPI or display change while
-/// in full screen). Sends `WM_SIZE` when the size changes.
-pub fn cover(hwnd: HWND) {
-    let Some(m) = monitor_rect(hwnd) else { return };
-    // SAFETY: our own window.
-    unsafe {
-        let _ = SetWindowPos(hwnd, None, m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+    /// Into full screen: `WS_POPUP` over the monitor. Sends `WM_SIZE`.
+    pub fn enter(hwnd: HWND, saved: &Saved) {
+        let Some(m) = monitor(hwnd).map(|mi| mi.rcMonitor) else { return };
+        let style = (saved.style & !(WS_OVERLAPPEDWINDOW.0 as isize)) | WS_POPUP.0 as isize;
+        // SAFETY: our own window.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+            let _ = SetWindowPos(hwnd, Some(HWND_TOP), m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        }
     }
-}
 
-/// Out of full screen: the style, then the placement kept. Sends `WM_SIZE`.
-pub fn leave(hwnd: HWND, saved: &Saved) {
-    // SAFETY: our own window; the placement it had.
-    unsafe {
-        SetWindowLongPtrW(hwnd, GWL_STYLE, saved.style);
-        let _ = SetWindowPlacement(hwnd, &saved.placement);
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
-        );
+    /// Cover the monitor the window is on again (a DPI or display change while
+    /// in full screen). Sends `WM_SIZE` when the size changes.
+    pub fn cover(hwnd: HWND) {
+        let Some(m) = monitor(hwnd).map(|mi| mi.rcMonitor) else { return };
+        // SAFETY: our own window.
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+        }
+    }
+
+    /// Out of full screen: the style, then the placement kept. Sends `WM_SIZE`.
+    pub fn leave(hwnd: HWND, saved: &Saved) {
+        // SAFETY: our own window; the placement it had.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, saved.style);
+            let _ = SetWindowPlacement(hwnd, &saved.placement);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+            );
+        }
     }
 }
 

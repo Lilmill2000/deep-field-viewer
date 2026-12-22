@@ -20,6 +20,10 @@ env:
   # The newest NASM on 2026-12-21, by the hash in Homebrew's formula.
   NASM: "3.02"
   NASM_SHA256: 87336eba53b4acfe917424ab5d500d2b0054d9f5148d35c2273ccf2cfb712f0d
+  # Ninja for the container, from PyPI: its programs for x86-64 and Arm.
+  NINJA: ninja==1.13.2
+    --hash=sha256:65a24341b5ac09fcadcc37082660be40a94174e51a937fabf6e2cae26225fa2c
+    --hash=sha256:d775a5e43e9088f507a6250d57fcf5678eb31268c545feb5064ffeee33735622
 
 jobs:
   test:
@@ -55,14 +59,13 @@ jobs:
       - name: The container's tools
         if: matrix.glibc == '2.28'
         run: |
-          # Ninja is all the image lacks. Left to itself dnf waits a quarter of
-          # an hour for a mirror that hardly sends (Arm, 2026-12-21).
-          for i in 1 2 3; do
-            timeout 150 dnf install -yq --setopt=timeout=15 --setopt=minrate=100k ninja-build && break
-          done
-          command -v ninja
+          # Ninja is all the image lacks.
+          echo "$NINJA" > "$RUNNER_TEMP/ninja.txt"
+          python=/opt/python/cp312-cp312/bin
+          $python/python -m pip install -q --no-deps --only-binary :all: --require-hashes -r "$RUNNER_TEMP/ninja.txt"
+          $python/ninja --version
           { echo "RUSTUP_HOME=/opt/rustup"; echo "CARGO_HOME=/opt/cargo"; } >> "$GITHUB_ENV"
-          { echo /opt/python/cp312-cp312/bin; echo /opt/cargo/bin; } >> "$GITHUB_PATH"
+          { echo $python; echo /opt/cargo/bin; } >> "$GITHUB_PATH"
       - name: Versions
         run: rustup show && cargo --version && cmake --version | head -1
       - name: Core tests
@@ -71,17 +74,17 @@ jobs:
       # The C and C++ libraries (P6-S3). NASM, for x86-64's, from its own
       # source by hash: Homebrew has no packages for Intel Macs any more.
       - name: Ninja
-        if: always() && runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: command -v ninja || { sudo apt-get update -q && sudo apt-get install -yq ninja-build; }
       - name: NASM, kept
         id: nasm
-        if: always() && runner.os != 'Windows' && runner.arch == 'X64'
+        if: ${{ !cancelled() && runner.os != 'Windows' && runner.arch == 'X64' }}
         uses: actions/cache@v6
         with:
           path: ~/nasm
           key: nasm-${{ env.NASM_SHA256 }}-${{ matrix.os }}-${{ matrix.glibc }}
       - name: NASM
-        if: always() && runner.os != 'Windows' && runner.arch == 'X64'
+        if: ${{ !cancelled() && runner.os != 'Windows' && runner.arch == 'X64' }}
         run: |
           if [ ! -x ~/nasm/nasm ]; then
             mkdir -p ~/nasm/src && cd ~/nasm/src
@@ -100,11 +103,11 @@ jobs:
           if [ "$RUNNER_OS" = macOS ]; then echo "NASMENV=!--before!build_version macos,11,0" >> "$GITHUB_ENV"; fi
       - name: What the libraries are built from
         id: libraries
-        if: always() && runner.os != 'Windows'
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
         run: echo "key=$(python3 -I third_party/build_deps.py --key)" | tee -a "$GITHUB_OUTPUT"
       - name: Libraries, kept
         id: kept
-        if: always() && steps.libraries.outputs.key
+        if: ${{ !cancelled() && steps.libraries.outputs.key }}
         uses: actions/cache/restore@v6
         with:
           path: native/third_party/out
@@ -113,10 +116,10 @@ jobs:
           restore-keys: libraries-${{ matrix.os }}-${{ matrix.glibc }}-
       - name: Build the libraries
         id: built
-        if: always() && steps.libraries.outputs.key && steps.kept.outputs.cache-hit != 'true'
+        if: ${{ !cancelled() && steps.libraries.outputs.key && steps.kept.outputs.cache-hit != 'true' }}
         run: time python3 -I third_party/build_deps.py --fetch
       - name: Keep the libraries
-        if: always() && steps.built.outcome == 'success'
+        if: ${{ !cancelled() && steps.built.outcome == 'success' }}
         uses: actions/cache/save@v6
         with:
           path: native/third_party/out
@@ -124,15 +127,15 @@ jobs:
       # These and what the engine asks of Linux and macOS (P6-S2), as a crate
       # of its own until the whole engine links there (S5).
       - name: Libraries link and work
-        if: always() && runner.os != 'Windows'
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
         run: cargo test --manifest-path dfv_engine/tests/unix/Cargo.toml --target-dir target --release --locked --test clib --test cxx_probe -- --nocapture
       - name: Engine's system layer
-        if: always() && runner.os != 'Windows'
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
         run: |
           cargo test --manifest-path dfv_engine/tests/unix/Cargo.toml --target-dir target --release --locked --lib --test unix_memory
           cargo test --manifest-path dfv_engine/tests/unix/Cargo.toml --target-dir target --release --locked --test unix_memory -- --ignored --exact what_is_left_is_not_an_old_answer --nocapture
       - name: No newer C library is needed
-        if: always() && matrix.glibc == '2.28'
+        if: ${{ !cancelled() && matrix.glibc == '2.28' }}
         run: |
           programs=$(find target/release -type f -perm -u+x \( -name 'clib-*' -o -name 'cxx_probe-*' \))
           [ -n "$programs" ]
@@ -146,7 +149,7 @@ jobs:
             done
           done
       - name: No newer macOS is needed
-        if: always() && runner.os == 'macOS'
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: |
           programs=$(find target/release -type f -perm -u+x \( -name 'clib-*' -o -name 'cxx_probe-*' \))
           [ -n "$programs" ]
@@ -160,10 +163,10 @@ jobs:
       # Being ported: shows what still ties the engine to Windows, and does
       # not fail the run yet. Only the Rust code: no library is built or linked.
       - name: Engine check (being ported)
-        if: always()
+        if: ${{ !cancelled() }}
         continue-on-error: true
         env:
           DFV_CHECK_ONLY: "1"
           TURBOJPEG_SOURCE: explicit
           TURBOJPEG_LIB_DIR: .
-        run: cargo check -p dfv_engine --release --locked --keep-going --message-format short 2>&1 | tail -150; exit ${PIPESTATUS[0]}
+        run: cargo check -p dfv_engine --release --locked --keep-going --message-format short 2>&1 | tail -250; exit ${PIPESTATUS[0]}

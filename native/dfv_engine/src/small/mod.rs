@@ -9,8 +9,9 @@
 //! | bmp | imagecodecs' `bmp_decode` (its bmp.c) | `bmp.rs` |
 //! | tga | imagecodecs' `tga_decode` (its tga.c) | `tga.rs` |
 //! | pnm | Pillow's PpmImagePlugin | `pnm.rs` |
-//! | jpegxl | imagecodecs' `jpegxl_decode` (libjxl) | `jxl.rs`: lossless 8-bit sRGB only |
-//! | heif, raw, raw? | Windows' codecs (`_read_wic`) | `wic.rs`; most HEIC pictures `heic.rs` |
+//! | jpegxl | imagecodecs' `jpegxl_decode` (libjxl) | `crate::jxl` (libjxl), at load |
+//! | heif | Windows' codecs (`_read_wic`) | `wic.rs`; most HEIC pictures `heic.rs` |
+//! | raw, raw? | Windows' codecs (`_read_wic`) | `crate::raw` (P6-F10); `wic.rs` where that says so |
 //!
 //! Each port follows the first reader exactly, including where it gives up.
 //! When it gives up, Python goes on to the kind's next reader: for QOI, BMP
@@ -22,14 +23,15 @@
 //! memory a MemoryError, whichever reader finds it: Python's answer, which
 //! no other reader changes (PHASE5_DESIGN 6.1 row 6). A file only Pillow
 //! recognises (`Kind::Pillow`: a headerless DIB, a TGA under another name)
-//! is read by `pil.rs` alone. JPEG XL and the kinds Windows' codecs read
-//! keep their own rules (`jxl.rs`, `wic.rs`).
+//! is read by `pil.rs` alone. The kinds Windows' codecs read keep their own
+//! rules (`wic.rs`).
 //!
 //! The pixels are decoded at open, as Python's are, and brought to 8-bit
 //! RGB by a port of `formats.to_rgb8` for 8-bit samples (and `_to8` for the
 //! 16-bit grey of `pnm`): grey spread over three channels, transparency laid
 //! on PAGE (white). (A HEIC whose boxes foresee its picture is decoded at
-//! load instead, straight into the frame: `wic::plan_heif`, `heic.rs`.)
+//! load instead, straight into the frame: `wic::plan_heif`, `heic.rs`. So is
+//! every JPEG XL: `crate::jxl`.)
 //!
 //! `vips.rs` reads GIF and WebP, which Python reads with libvips.
 //!
@@ -39,7 +41,6 @@
 pub mod bmp;
 mod heic;
 pub mod hevc;
-pub mod jxl;
 mod mf;
 pub mod nsgif;
 pub mod nv12;
@@ -212,9 +213,17 @@ pub(crate) fn plan_array(path: &Path, kind: Kind, budget: Budget) -> Result<Opti
     if !reads(kind) {
         return Ok(None);
     }
+    if matches!(kind, Kind::Raw | Kind::RawMaybe) {
+        if let Some(planned) = crate::raw::plan(path, kind, budget)? {
+            return Ok(Some(planned));
+        }
+    }
     let mut header = Header::new(path, kind);
     if kind == Kind::Heif {
         return wic::plan_heif(header, budget).map(Some);
+    }
+    if kind == Kind::JpegXl {
+        return crate::jxl::plan(header, budget).map(Some);
     }
     let ext = crate::sniff::extension(&header.file);
     // The name the reader gives the file in its refusals: `_read_wic`'s for
@@ -266,10 +275,6 @@ pub(crate) fn plan_array(path: &Path, kind: Kind, budget: Budget) -> Result<Opti
                 slurp_room(&data, budget, name)?;
                 Ok(Got::Decoded(tga::read(&data, budget)?, "TGA via imagecodecs".into()))
             })(),
-            Kind::JpegXl => {
-                slurp_room(&data, budget, name)?;
-                return Ok(Got::Decoded(jxl::read(&data, budget)?, "JPEG XL via imagecodecs".into()));
-            }
             Kind::Raw | Kind::RawMaybe => {
                 slurp_room(&data, budget, name)?;
                 let (d, how) = wic::read_wic(&data, &ext, budget)?;
@@ -323,10 +328,8 @@ pub(crate) fn plan_array(path: &Path, kind: Kind, budget: Budget) -> Result<Opti
     if decoded.width == 0 || decoded.height == 0 {
         // formats.decode's "the picture has no pixels", and no reader after
         // it: only the readers that are not followed by another get here
-        // (JPEG XL's imagecodecs, Windows' codecs); `_unreadable`, final
-        // (PHASE5_DESIGN 6.1 row 17).
-        let label = if kind == Kind::JpegXl { "imagecodecs" } else { "Windows codecs" };
-        said.push(format!("{label}: the picture has no pixels"));
+        // (Windows' codecs); `_unreadable`, final (PHASE5_DESIGN 6.1 row 17).
+        said.push("Windows codecs: the picture has no pixels".to_string());
         return Err(Error::unreadable(unreadable(kind, name), said).final_());
     }
     header.icc = None;

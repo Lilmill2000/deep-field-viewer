@@ -115,7 +115,11 @@ fn table_and_names() {
         assert_eq!(f.carries_profile(true), boolean(&carries[1]), "{what}");
         for w in list(r.at("working")) {
             let w = list(w);
-            let got = f.working_memory(num(&w[0]), boolean(&w[1]));
+            // (JPEG XL's needs are the native encoder's own: `jpeg_xl_needs_what_it_was_measured_to_take`.)
+            if what == "jxl" {
+                continue;
+            }
+            let got = f.working_memory(num(&w[0]), boolean(&w[1]), 28);
             assert_eq!(got.to_bits(), num(&w[2]).to_bits(), "{what} working_memory{w:?}");
         }
     }
@@ -247,7 +251,10 @@ fn memory_like_python() {
         let (w, h) = (int(case.at("w")) as u64, int(case.at("h")) as u64);
         let (lossless, built) = (boolean(case.at("lossless")), boolean(case.at("built")));
         let key = s(case.at("key"));
-        let got = formats::check_memory(fmt(key), w, h, lossless, built, ram).err().map(|e| e.reason);
+        if key == "jxl" {
+            continue;
+        }
+        let got = formats::check_memory(fmt(key), w, h, lossless, built, 28, ram).err().map(|e| e.reason);
         assert_eq!(got.as_deref(), text(case.at("text")), "check_memory({key}, {w}, {h}, {lossless}, {built}) ram {ram}");
         refused += got.is_some() as usize;
     }
@@ -261,8 +268,51 @@ fn memory_like_python() {
         assert_eq!(got.reason, s(case.at("text")), "memory_error({key}, {w}, {h}, need {need}) ram {ram}");
     }
     for key in formats::STREAMED {
-        assert!(formats::check_memory(fmt(key), 1_000_000, 1_000_000, false, true, 0).is_ok());
+        assert!(formats::check_memory(fmt(key), 1_000_000, 1_000_000, false, true, 28, 0).is_ok());
     }
     println!("check_memory: {refused} refused; memory_error: {} texts equal", errors.len());
     assert!(refused > 100);
+}
+
+/// What saving as JPEG XL was measured to take beside the pixels (2026-12-21:
+/// the program's peak commit less the picture, in MB, with loss and without,
+/// on 1, 4 and 28 threads; the most of two or three runs, of a photo and up
+/// to 18 MP of noise), and what `working_memory` says: that much or more,
+/// but for 2%, and not half as much again beyond what small pictures leave
+/// unused.
+#[test]
+fn jpeg_xl_needs_what_it_was_measured_to_take() {
+    let jxl = fmt("jxl");
+    let threads = [1, 4, 28];
+    for (w, h, lossy, lossless) in [
+        (300u64, 200u64, [22, 34, 92], [10, 10, 14]),
+        (640, 480, [44, 66, 156], [34, 40, 46]),
+        (1000, 700, [80, 100, 214], [49, 61, 88]),
+        (1920, 1080, [207, 225, 324], [129, 136, 188]),
+        (4000, 3000, [430, 431, 505], [299, 302, 343]),
+        (5184, 3456, [398, 417, 482], [287, 301, 355]),
+        (8000, 6000, [440, 440, 516], [345, 359, 413]),
+        (12000, 9000, [437, 439, 516], [438, 457, 518]),
+    ] {
+        let raw = (w * h * 3) as f64;
+        for (without, measured) in [(false, lossy), (true, lossless)] {
+            for (n, took) in threads.into_iter().zip(measured) {
+                let says = jxl.working_memory(raw, without, n) / 1e6;
+                let took = took as f64;
+                let what = format!("{w}x{h}, {n} threads, lossless {without}: {says} for {took}");
+                assert!(says > 0.98 * took, "{what}");
+                assert!(says < 1.3 * took + 90.0, "{what}");
+            }
+        }
+    }
+    // As `check_memory` says it: 18 MP on 4 threads take 446 MB, a crop that
+    // has to be made first its own pixels more.
+    let (ram, spare) = (700_000_000, "but only 401 MB can be spared right now");
+    let e = formats::check_memory(jxl, 5184, 3456, false, false, 4, ram).unwrap_err().reason;
+    assert!(e.starts_with("Saving this as JPEG XL (5,184 x 3,456 px) takes about 425 MB of memory, ") && e.contains(spare), "{e}");
+    let e = formats::check_memory(jxl, 5184, 3456, false, true, 4, ram).unwrap_err().reason;
+    assert!(e.contains(" takes about 477 MB of memory, "), "{e}");
+    assert!(formats::check_memory(jxl, 5184, 3456, true, false, 4, ram).is_ok());
+    // A large picture is no longer refused for 2.3 times its size.
+    assert!(formats::check_memory(jxl, 12000, 9000, false, false, 4, 1 << 30).is_ok());
 }

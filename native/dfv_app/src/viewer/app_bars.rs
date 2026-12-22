@@ -22,7 +22,7 @@ impl App {
         if !self.chrome.ensure_font(dpi) {
             return;
         }
-        let (Some(buf), Some(font)) = (self.buf.as_ref(), self.chrome.font.as_ref()) else { return };
+        let (Some(buf), Some(font)) = (self.buf.as_mut(), self.chrome.font.as_ref()) else { return };
         if let Some(mut p) = text::Painter::new(buf, font) {
             p.text(c, words::EMPTY_CANVAS, chrome::EMPTY_TEXT, text::Align::Centre);
         }

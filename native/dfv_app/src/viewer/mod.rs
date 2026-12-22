@@ -81,6 +81,12 @@
 //! viewer starts and ends is `app_start`; `win32.rs` has only what Windows is
 //! asked in between. No Windows call or type in the `app_*.rs` files and here
 //! (the test below looks).
+//!
+//! P6-V2: `handoff`, `input`, `section`, `startup` and `win32` are Windows'
+//! whole. Every other file has what it needs of Windows in blocks marked
+//! `cfg(windows)`, with its counterpart beside them (the test looks for that
+//! too); `folder`, `cache`, `steps`, `trace`, `remote` and `testctl` follow
+//! with L5, and then the viewer compiles for Linux and macOS.
 
 mod app_bars;
 mod app_events;
@@ -97,9 +103,13 @@ mod first;
 mod colour;
 mod folder;
 mod fullscreen;
+#[cfg(windows)]
 mod handoff;
+#[cfg(windows)]
 mod input;
 mod lazy;
+#[cfg(not(windows))]
+mod no_handoff;
 mod opener;
 mod os;
 mod placement;
@@ -108,8 +118,10 @@ mod previews;
 mod remote;
 mod region;
 mod render;
+#[cfg(windows)]
 mod section;
 mod sha1;
+#[cfg(windows)]
 mod startup;
 mod steps;
 mod testctl;
@@ -136,6 +148,9 @@ use os::Win;
 use render::{BackBuffer, Layout, Rect};
 use trace::{Clock, Tracer};
 use view::View;
+// Python's program and the memory shared with it are Windows' only (until V13).
+#[cfg(not(windows))]
+use no_handoff::{self as handoff, self as section};
 
 #[cfg(unix)]
 pub use os::run;
@@ -517,28 +532,69 @@ fn env_is(name: &str, value: &str) -> bool {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    /// The viewer's sources, less `os/`: (name, lines without their comments).
-    fn sources() -> Vec<(String, Vec<String>)> {
+    /// The lines of `text` without their comments, and (but for `literals`)
+    /// without what stands in strings and characters: a brace there is none.
+    fn code(text: &str, literals: bool) -> Vec<String> {
+        let c: Vec<char> = text.chars().collect();
+        let is = |i: usize, s: &str| s.chars().enumerate().all(|(k, x)| c.get(i + k) == Some(&x));
+        let find = |from: usize, s: &str| (from..c.len()).find(|&i| is(i, s)).unwrap_or(c.len());
+        let mut out = String::new();
+        let mut i = 0;
+        while i < c.len() {
+            if is(i, "//") {
+                i = find(i, "\n");
+                continue;
+            }
+            // The quote that ends what begins here, if it is a literal.
+            let end = if c[i] == '"' {
+                let before = out.trim_end_matches('#');
+                if before.ends_with('r') {
+                    // (Raw: with as many `#` after it as before.)
+                    find(i + 1, &format!("\"{}", &out[before.len()..]))
+                } else {
+                    let mut k = i + 1;
+                    while k < c.len() && c[k] != '"' {
+                        k += 1 + (c[k] == '\\') as usize;
+                    }
+                    k
+                }
+            } else if is(i, "'\\") {
+                find(i + 3, "'")
+            } else if c[i] == '\'' && is(i + 2, "'") {
+                i + 2
+            } else {
+                i
+            };
+            out.push(c[i]);
+            if end > i {
+                out.extend(c.iter().take(end).skip(i + 1).filter(|x| literals || **x == '\n'));
+                out.extend(c.get(end));
+            }
+            i = end + 1;
+        }
+        out.lines().map(String::from).collect()
+    }
+
+    /// The viewer's sources: (name within its folder, their `code`).
+    fn sources(literals: bool) -> Vec<(String, Vec<String>)> {
         fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
             for e in std::fs::read_dir(dir).unwrap() {
                 let p = e.unwrap().path();
                 if p.is_dir() {
-                    if p.file_name().unwrap() != "os" {
-                        walk(&p, out);
-                    }
+                    walk(&p, out);
                 } else if p.extension().is_some_and(|x| x == "rs") {
                     out.push(p);
                 }
             }
         }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/viewer");
         let mut files = Vec::new();
-        walk(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/viewer"), &mut files);
+        walk(&root, &mut files);
         files
             .iter()
             .map(|p| {
                 let text = std::fs::read_to_string(p).unwrap();
-                let code = text.lines().map(|l| l.split("//").next().unwrap_or("").to_string()).collect();
-                (p.file_name().unwrap().to_string_lossy().into_owned(), code)
+                (p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/"), code(&text, literals))
             })
             .collect()
     }
@@ -557,7 +613,8 @@ mod tests {
     /// doesn't find itself.)
     #[test]
     fn windows_stays_behind_the_seam() {
-        let all = sources();
+        let mut all = sources(true);
+        all.retain(|(n, _)| !n.starts_with("os/"));
         assert!(all.len() > 30, "{} files", all.len());
         let w = |parts: &[(&str, &str)]| parts.iter().map(|(a, b)| format!("{a}{b}")).collect::<Vec<_>>();
         // Posting, timers and repainting: outside `os/` nowhere.
@@ -572,7 +629,7 @@ mod tests {
             ("WPA", "RAM"),
             ("VK", "_"),
             ("WM", "_"),
-            ("os::", "win::"),
+            ("os::w", "in::"),
             ("win3", "2::"),
             ("start", "up::"),
             ("fullscreen::", "Saved"),
@@ -585,6 +642,116 @@ mod tests {
         assert_eq!(all.iter().filter(|(n, _)| clean(n)).count(), 12);
         assert_eq!(found(&all, clean, &any), [""; 0]);
         // (Here only the one line that names `win32::run`.)
-        assert_eq!(found(&all, |n| n == "mod.rs", &w(&[("windows", "::"), ("HW", "ND"), ("os::", "win::")])), [""; 0]);
+        assert_eq!(found(&all, |n| n == "mod.rs", &w(&[("windows", "::"), ("HW", "ND"), ("os::w", "in::")])), [""; 0]);
+    }
+
+    /// Which lines only Windows compiles: those of an item, statement or field
+    /// behind a `cfg` that asks for Windows.
+    fn marked(lines: &[String]) -> Vec<bool> {
+        let marks = ["#[cfg(windows)]", "#[cfg(all(windows,", "#[cfg(all(test, windows))]"];
+        let mut out = vec![false; lines.len()];
+        let mut i = 0;
+        while i < lines.len() {
+            if !marks.iter().any(|m| lines[i].trim_start().starts_with(m)) {
+                i += 1;
+                continue;
+            }
+            // To the end of what follows: the `}` or `;` that ends it, or a field's comma.
+            let mut depth = 0;
+            loop {
+                out[i] = true;
+                let code = lines[i].trim();
+                i += 1;
+                if code.starts_with("#[") {
+                    continue;
+                }
+                let mut ended = false;
+                for c in code.chars() {
+                    match c {
+                        '{' | '(' | '[' => depth += 1,
+                        '}' | ')' | ']' => depth -= 1,
+                        _ => {}
+                    }
+                    ended |= depth == 0 && (c == '}' || c == ';');
+                }
+                if ended || depth < 0 || depth == 0 && code.ends_with(',') || i == lines.len() {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// The names in a line, each with whether `::` follows.
+    fn names(line: &str) -> impl Iterator<Item = (&str, bool)> {
+        line.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|n| !n.is_empty()).map(move |n| {
+            let end = n.as_ptr() as usize - line.as_ptr() as usize + n.len();
+            (n, line[end..].starts_with("::"))
+        })
+    }
+
+    /// P6-V2's mark: whatever is Windows' stands in a file or a block that only
+    /// Windows compiles, so that the rest can compile without it. L5's files
+    /// are still to come.
+    #[test]
+    fn what_is_windows_is_marked() {
+        let all = sources(false);
+        let l5 = ["folder.rs", "cache.rs", "steps.rs", "trace.rs", "remote.rs", "testctl.rs"];
+        // The files named behind a mark.
+        let mut whole = Vec::new();
+        for (name, lines) in all.iter().filter(|(n, _)| n.ends_with("mod.rs")) {
+            let dir = name.strip_suffix("mod.rs").unwrap();
+            for (l, m) in lines.iter().zip(marked(lines)) {
+                if let (true, Some(n)) = (m, l.trim().trim_start_matches("pub ").strip_prefix("mod ").and_then(|l| l.strip_suffix(';'))) {
+                    whole.push(format!("{dir}{n}.rs"));
+                }
+            }
+        }
+        whole.sort();
+        assert_eq!(whole, ["handoff.rs", "input.rs", "os/reveal.rs", "os/win.rs", "section.rs", "startup.rs", "win32.rs"]);
+        let mut out = Vec::new();
+        for (name, lines) in all.iter().filter(|(n, _)| !l5.contains(&n.as_str()) && !whole.contains(n)) {
+            let only_windows = marked(lines);
+            // What the marked `use` lines bring in must not be used outside the marks.
+            let mut theirs: Vec<&str> = Vec::new();
+            let mut in_use = false;
+            for l in lines {
+                in_use |= l.trim_start().starts_with(concat!("use win", "dows::")) || l.contains(concat!("std::os::win", "dows"));
+                if in_use {
+                    theirs.extend(names(l).filter(|(_, path)| !path).map(|(n, _)| n).filter(|n| *n != "use"));
+                }
+                in_use &= !l.contains(';');
+            }
+            for (i, l) in lines.iter().enumerate().filter(|(i, _)| !only_windows[*i]) {
+                for (n, path) in names(l) {
+                    let module = l.contains(concat!("win", "dows as ")) || path && [concat!("win", "dows"), concat!("win", "32"), concat!("start", "up"), concat!("in", "put"), concat!("w", "in")].contains(&n);
+                    if module || theirs.contains(&n) {
+                        out.push(format!("{name}:{}: {n}", i + 1));
+                    }
+                }
+            }
+        }
+        assert_eq!(out, [""; 0]);
+    }
+
+    #[test]
+    fn the_marks_are_read_right() {
+        let left = |text: &str| -> Vec<String> {
+            let lines = code(text, false);
+            lines.iter().zip(marked(&lines)).filter(|(_, m)| !m).map(|(l, _)| l.trim().to_string()).collect()
+        };
+        let text = "a;\n#[cfg(windows)]\nuse b::{\n    c,\n};\nd;\n#[cfg(windows)]\n#[test]\nfn e(f: G) -> H {\n    { i; }\n}\n\
+                    j;\nstruct K {\n    #[cfg(windows)]\n    l: M,\n    n: O,\n}\n#[cfg(not(windows))]\np;";
+        assert_eq!(left(text), ["a;", "d;", "j;", "struct K {", "n: O,", "}", "#[cfg(not(windows))]", "p;"]);
+        // What stands in a character or a string is no brace and no comment.
+        let text = r##"#[cfg(windows)]
+            mod a {
+                const B: [char; 4] = ['{', '\'', '"', '\\'];
+                fn c<'d>(e: &'d str) -> bool { e == "http://{\"" || e == r#"{""# || e == "\\" } // {
+            }
+            f("//", '/'); // g"##;
+        assert_eq!(left(text), [r#"f("", '');"#]);
+        assert_eq!(code(text, true)[5].trim(), r#"f("//", '/');"#);
+        assert_eq!(names("a::B(c_1)").collect::<Vec<_>>(), [("a", true), ("B", false), ("c_1", false)]);
     }
 }

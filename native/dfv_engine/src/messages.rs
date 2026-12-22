@@ -39,6 +39,17 @@ pub fn damaged_read(said: &str) -> String {
     format!("This file is slightly damaged ({said}), but the whole picture could still be read. Get a fresh copy of the file if anything looks wrong.")
 }
 
+/// A camera RAW shown by the camera's own preview, as its sensor data can't
+/// be read (P6-F10). `cut`: the file's end is missing.
+pub fn raw_is_preview(cut: bool) -> String {
+    let why = if cut {
+        "This camera RAW file is incomplete: its end is missing"
+    } else {
+        "The sensor data of this camera RAW file can't be read: it is damaged, or of a variety this viewer doesn't read"
+    };
+    format!("{why}. This is the camera's own preview instead. Get a fresh copy of the file if you can.")
+}
+
 /// formats.py:120.
 pub const INCOMPLETE: &str = "This file is incomplete: its end is missing, so part of the picture is blank or wrong. Get a fresh copy of the file if you can.";
 

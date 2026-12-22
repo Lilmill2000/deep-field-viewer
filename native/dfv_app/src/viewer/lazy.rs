@@ -6,18 +6,22 @@
 //! as the engine loads ole32 for Windows' codecs (`small/wic.rs`). A
 //! function of such a DLL is never called through the `windows` crate's
 //! bindings: that would make it a load-time import (raw-dylib).
+//!
+//! The other systems have none of these: there `loaded` is always false.
 
-#![allow(dead_code)] // `Lib::new` for tests, `loaded` for the test pipe
-
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
+#[cfg(windows)]
 use windows::core::{PCSTR, PCWSTR};
+#[cfg(windows)]
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
 /// A system DLL, loaded the first time one of its functions is asked for.
 pub struct Lib {
     /// The file name, NUL-terminated UTF-16 is made from it.
+    #[cfg(windows)]
     name: &'static str,
     module: OnceLock<Option<usize>>,
 }
@@ -27,11 +31,16 @@ pub static OLE32: Lib = Lib::new("ole32.dll");
 pub static COMCTL32: Lib = Lib::new("comctl32.dll");
 
 impl Lib {
-    pub const fn new(name: &'static str) -> Lib {
-        Lib { name, module: OnceLock::new() }
+    pub const fn new(_name: &'static str) -> Lib {
+        Lib {
+            #[cfg(windows)]
+            name: _name,
+            module: OnceLock::new(),
+        }
     }
 
     /// The module handle, loading it from System32 on first use.
+    #[cfg(windows)]
     fn module(&self) -> Option<usize> {
         *self.module.get_or_init(|| {
             let wide: Vec<u16> = self.name.encode_utf16().chain(Some(0)).collect();
@@ -45,6 +54,7 @@ impl Lib {
 
     /// The address of `name` (NUL-terminated ASCII), or None. Cast it to the
     /// function's own type with `std::mem::transmute` at the call site.
+    #[cfg(windows)]
     pub fn proc(&self, name: &'static [u8]) -> Option<*const c_void> {
         assert_eq!(name.last(), Some(&0), "function names end in a NUL");
         let module = self.module()?;
@@ -59,7 +69,7 @@ impl Lib {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 

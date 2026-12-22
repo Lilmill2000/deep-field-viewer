@@ -1,8 +1,9 @@
 //! Drawing (PHASE3_DESIGN §4): the window's BGRX back buffer, the layout of
 //! its strips, and the resampling of the picture into the canvas.
 //!
-//! - The back buffer is one 32-bpp top-down DIB section the size of the
-//!   client area; `WM_PAINT` hands it to Windows with `SetDIBitsToDevice`.
+//! - The back buffer is one 32-bpp top-down bitmap the size of the client
+//!   area: on Windows a DIB section (GDI draws the words into it), which
+//!   `WM_PAINT` hands over with `SetDIBitsToDevice`; elsewhere plain memory.
 //! - The canvas is filled from one zoom level `k` (`level_for`, §4.2; the
 //!   caller picks it and gives the level's rows) by scale `t = zoom * 2**k`:
 //!   an area average (box filter, with whole and partial source pixels)
@@ -16,14 +17,12 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Gdi::{
-    CreateDIBSection, DeleteObject, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
-    HDC, HGDIOBJ,
-};
-
 use super::colour::Screen;
 use super::view::View;
+#[cfg(windows)]
+use gdi::Memory;
+#[cfg(windows)]
+pub use gdi::{client_size, colorref, present_pixels};
 
 /// Canvas colour (`Canvas.paintEvent`, deep_field_viewer.py:589).
 pub const CANVAS: [u8; 3] = [16, 16, 18];
@@ -32,11 +31,6 @@ pub const WINDOW: [u8; 3] = [37, 37, 40];
 /// Toolbar and status bar heights in logical px (PHASE3_DESIGN §6.5).
 pub const TOOLBAR_H: f64 = 31.0;
 pub const STATUS_H: f64 = 29.0;
-
-/// COLORREF (0x00BBGGRR) of an RGB colour.
-pub fn colorref(c: [u8; 3]) -> u32 {
-    c[0] as u32 | (c[1] as u32) << 8 | (c[2] as u32) << 16
-}
 
 /// A rectangle in client pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -82,19 +76,21 @@ impl Layout {
     }
 }
 
-/// The window's back buffer: a DIB section of `w` x `h` BGRX pixels.
+/// The window's back buffer: `w` x `h` BGRX pixels.
 pub struct BackBuffer {
     pub w: i32,
     pub h: i32,
     bits: *mut u8,
-    bitmap: HBITMAP,
+    /// Holds the pixels, and frees them with the buffer.
+    memory: Memory,
 }
 
 // SAFETY: a DIB section's memory and handle belong to the process, not to a
 // thread (GDI objects are per process; only a DC must not be shared between
-// threads at once). The first frame (first.rs, P4-5) is drawn into a buffer
-// on the `dfv-first` thread and then moved, whole, to the window's thread;
-// no two threads use one buffer at the same time.
+// threads at once), and plain memory to nobody else. The first frame
+// (first.rs, P4-5) is drawn into a buffer on the `dfv-first` thread and then
+// moved, whole, to the window's thread; no two threads use one buffer at the
+// same time.
 unsafe impl Send for BackBuffer {}
 
 impl BackBuffer {
@@ -103,33 +99,17 @@ impl BackBuffer {
         if w <= 0 || h <= 0 {
             return None;
         }
-        let bmi = bitmap_info(w, h);
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        // SAFETY: a valid BITMAPINFO; `bits` receives the section's memory.
-        let bitmap = unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }.ok()?;
-        if bits.is_null() {
-            // SAFETY: the bitmap was just made and is not selected anywhere.
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(bitmap.0));
-            }
-            return None;
-        }
-        Some(BackBuffer { w, h, bits: bits.cast(), bitmap })
+        let (memory, bits) = Memory::new(w, h)?;
+        Some(BackBuffer { w, h, bits, memory })
     }
 
     pub fn stride(&self) -> usize {
         self.w as usize * 4
     }
 
-    /// The DIB section, for GDI text drawing (`text::Painter` selects it
-    /// into a memory DC of its own while it draws, and out again).
-    pub fn bitmap(&self) -> HBITMAP {
-        self.bitmap
-    }
-
     /// Every pixel, row after row.
     pub fn pixels(&mut self) -> &mut [u8] {
-        // SAFETY: the section holds w * h * 4 bytes for as long as `self` lives.
+        // SAFETY: the memory holds w * h * 4 bytes for as long as `self` lives.
         unsafe { std::slice::from_raw_parts_mut(self.bits, self.stride() * self.h as usize) }
     }
 
@@ -151,46 +131,13 @@ impl BackBuffer {
         }
     }
 
-    /// Hand the rectangle `x0..x1` x `y0..y1` of the buffer to the window's
-    /// DC at the same place.
-    pub fn present(&self, hdc: HDC, x0: i32, y0: i32, x1: i32, y1: i32) {
-        let (x0, x1) = (x0.max(0), x1.min(self.w));
-        let (y0, y1) = (y0.max(0), y1.min(self.h));
-        if y1 <= y0 || x1 <= x0 {
-            return;
-        }
-        let n = y1 - y0;
-        // The rows are described as a bitmap of their own (n rows, top-down,
-        // starting at row y0): no scan-line arithmetic.
-        let bmi = bitmap_info(self.w, n);
-        // SAFETY: `bits` holds the whole w x h buffer; rows y0..y1 are inside it.
-        unsafe {
-            SetDIBitsToDevice(
-                hdc,
-                x0,
-                y0,
-                (x1 - x0) as u32,
-                n as u32,
-                x0,
-                0,
-                0,
-                n as u32,
-                self.bits.add(y0 as usize * self.stride()).cast(),
-                &bmi,
-                DIB_RGB_COLORS,
-            );
-        }
-    }
-}
-
-impl BackBuffer {
     /// The pixels of `r` (inside the buffer), rows packed (`r.w * 4` bytes each).
     pub fn copy_rect(&self, r: Rect) -> Vec<u8> {
         let (x0, y0) = (r.x.clamp(0, self.w), r.y.clamp(0, self.h));
         let (x1, y1) = ((r.x + r.w).clamp(x0, self.w), (r.y + r.h).clamp(y0, self.h));
         let mut out = vec![0u8; r.w.max(0) as usize * r.h.max(0) as usize * 4];
         let stride = self.stride();
-        // SAFETY: the section holds w * h * 4 bytes; only rows and columns inside it are read.
+        // SAFETY: the memory holds w * h * 4 bytes; only rows and columns inside it are read.
         let all = unsafe { std::slice::from_raw_parts(self.bits, stride * self.h as usize) };
         for y in y0..y1 {
             let src = &all[y as usize * stride + x0 as usize * 4..y as usize * stride + x1 as usize * 4];
@@ -201,25 +148,144 @@ impl BackBuffer {
     }
 }
 
-/// Hand `pix` (BGRX, `r.w` x `r.h`, rows packed) to the window's DC at `r`.
-pub fn present_pixels(hdc: HDC, r: Rect, pix: &[u8]) {
-    if r.w <= 0 || r.h <= 0 || pix.len() < r.w as usize * r.h as usize * 4 {
-        return;
-    }
-    let bmi = bitmap_info(r.w, r.h);
-    // SAFETY: `pix` holds r.w x r.h BGRX pixels, top-down.
-    unsafe {
-        SetDIBitsToDevice(hdc, r.x, r.y, r.w as u32, r.h as u32, 0, 0, 0, r.h as u32, pix.as_ptr().cast(), &bmi, DIB_RGB_COLORS);
+/// A back buffer's pixels where no library of the system draws into them:
+/// plain memory, which comes zeroed at the first touch.
+#[cfg(not(windows))]
+struct Memory(*mut u8, std::alloc::Layout);
+
+#[cfg(not(windows))]
+impl Memory {
+    fn new(w: i32, h: i32) -> Option<(Memory, *mut u8)> {
+        let layout = std::alloc::Layout::array::<[u8; 4]>(w as usize * h as usize).ok()?.align_to(64).ok()?;
+        // SAFETY: `BackBuffer::new` gives no size of 0.
+        let bits = unsafe { std::alloc::alloc_zeroed(layout) };
+        (!bits.is_null()).then_some((Memory(bits, layout), bits))
     }
 }
 
-impl Drop for BackBuffer {
+#[cfg(not(windows))]
+impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: the bitmap is ours; a Painter (text.rs) borrows the buffer, so
-        // it is never selected into a DC when the buffer goes.
-        unsafe {
-            let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+        // SAFETY: from `new`, with the layout it was made with.
+        unsafe { std::alloc::dealloc(self.0, self.1) };
+    }
+}
+
+/// The back buffer's side of GDI.
+#[cfg(windows)]
+mod gdi {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        CreateDIBSection, DeleteObject, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        HBITMAP, HDC, HGDIOBJ,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+    use super::{BackBuffer, Rect};
+
+    /// The DIB section with a back buffer's pixels.
+    pub(super) struct Memory(HBITMAP);
+
+    impl Memory {
+        pub(super) fn new(w: i32, h: i32) -> Option<(Memory, *mut u8)> {
+            let bmi = bitmap_info(w, h);
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: a valid BITMAPINFO; `bits` receives the section's memory.
+            let bitmap = unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }.ok()?;
+            let memory = Memory(bitmap);
+            (!bits.is_null()).then_some((memory, bits.cast()))
         }
+    }
+
+    impl Drop for Memory {
+        fn drop(&mut self) {
+            // SAFETY: the bitmap is ours; a Painter (text.rs) borrows the buffer, so
+            // it is never selected into a DC when the buffer goes.
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.0 .0));
+            }
+        }
+    }
+
+    impl BackBuffer {
+        /// The DIB section, for GDI text drawing (`text::Painter` selects it
+        /// into a memory DC of its own while it draws, and out again).
+        pub fn bitmap(&self) -> HBITMAP {
+            self.memory.0
+        }
+
+        /// Hand the rectangle `x0..x1` x `y0..y1` of the buffer to the window's
+        /// DC at the same place.
+        pub fn present(&self, hdc: HDC, x0: i32, y0: i32, x1: i32, y1: i32) {
+            let (x0, x1) = (x0.max(0), x1.min(self.w));
+            let (y0, y1) = (y0.max(0), y1.min(self.h));
+            if y1 <= y0 || x1 <= x0 {
+                return;
+            }
+            let n = y1 - y0;
+            // The rows are described as a bitmap of their own (n rows, top-down,
+            // starting at row y0): no scan-line arithmetic.
+            let bmi = bitmap_info(self.w, n);
+            // SAFETY: `bits` holds the whole w x h buffer; rows y0..y1 are inside it.
+            unsafe {
+                SetDIBitsToDevice(
+                    hdc,
+                    x0,
+                    y0,
+                    (x1 - x0) as u32,
+                    n as u32,
+                    x0,
+                    0,
+                    0,
+                    n as u32,
+                    self.bits.add(y0 as usize * self.stride()).cast(),
+                    &bmi,
+                    DIB_RGB_COLORS,
+                );
+            }
+        }
+    }
+
+    /// Hand `pix` (BGRX, `r.w` x `r.h`, rows packed) to the window's DC at `r`.
+    pub fn present_pixels(hdc: HDC, r: Rect, pix: &[u8]) {
+        if r.w <= 0 || r.h <= 0 || pix.len() < r.w as usize * r.h as usize * 4 {
+            return;
+        }
+        let bmi = bitmap_info(r.w, r.h);
+        // SAFETY: `pix` holds r.w x r.h BGRX pixels, top-down.
+        unsafe {
+            SetDIBitsToDevice(hdc, r.x, r.y, r.w as u32, r.h as u32, 0, 0, 0, r.h as u32, pix.as_ptr().cast(), &bmi, DIB_RGB_COLORS);
+        }
+    }
+
+    fn bitmap_info(w: i32, h: i32) -> BITMAPINFO {
+        BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// The client size of a window.
+    pub fn client_size(hwnd: HWND) -> (i32, i32) {
+        let mut r = RECT::default();
+        // SAFETY: a RECT to write into.
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut r);
+        }
+        ((r.right - r.left).max(0), (r.bottom - r.top).max(0))
+    }
+
+    /// COLORREF (0x00BBGGRR) of an RGB colour.
+    pub fn colorref(c: [u8; 3]) -> u32 {
+        c[0] as u32 | (c[1] as u32) << 8 | (c[2] as u32) << 16
     }
 }
 
@@ -339,31 +405,6 @@ pub fn shift_into(src: &[u8], dst: &mut [u8], stride: usize, canvas: Rect, sx: i
             work();
         });
     }
-}
-
-fn bitmap_info(w: i32, h: i32) -> BITMAPINFO {
-    BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h, // top-down
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    }
-}
-
-/// The client size of a window.
-pub fn client_size(hwnd: HWND) -> (i32, i32) {
-    let mut r = windows::Win32::Foundation::RECT::default();
-    // SAFETY: a RECT to write into.
-    unsafe {
-        let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut r);
-    }
-    ((r.right - r.left).max(0), (r.bottom - r.top).max(0))
 }
 
 // ------------------------------------------------------------------ resampling

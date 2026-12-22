@@ -1,11 +1,11 @@
 //! A cancel leaves nothing behind (PHASE2_DESIGN §8.4, `export_cancel`; the
 //! port of the cancel part of `tests/test_save_encoders.py`, which the
 //! command line, having no progress bar, can't reach):
-//! - set before the start: for JPEG, PNG and TIFF, through `export` (with
+//! - set before the start: for every writer here, through `export` (with
 //!   and without following the load), no file, no `.part`, and an old
 //!   target as it was;
 //! - set during JPEG's counting, during JPEG's encoding of the strips,
-//!   during the TIFF strips and during the PNG write: the writer says
+//!   during the TIFF strips, the PNG write and JPEG XL's: the writer says
 //!   Cancelled, and no `.part` stays. Where the stop came is checked, not
 //!   assumed: the counting's time is None only when it was stopped, and a
 //!   writer that is stopped part-way answers Cancelled instead of a size;
@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use dfv_engine::export::geometry::View;
-use dfv_engine::export::{self, formats, jpeg, png, tiff, Colour, Refusal, Request};
+use dfv_engine::export::{self, formats, jpeg, jxl, png, tiff, Colour, Refusal, Request};
 use dfv_engine::{Budget, Frame, Store};
 
 /// 31 JPEG strips of 112 rows at this width: every strip is counted (32 or
@@ -110,6 +110,7 @@ enum Phase {
     JpegEncoding,
     TiffStrips,
     PngWrite,
+    JxlWrite,
 }
 
 /// One writer run with a watcher: whether the stop came in `phase` (false:
@@ -130,6 +131,7 @@ fn writer_once(phase: Phase, d: &Path) -> bool {
         }
         Phase::TiffStrips => tiff::write(&part, &v, None, 300.0, THREADS, formats::TIFF_CLASSIC_MAX, &cancel),
         Phase::PngWrite => png::write(&part, &v, None, 300.0, THREADS, &cancel),
+        Phase::JxlWrite => jxl::write(&part, &v, jxl::Settings::new(90, false), THREADS, 64 << 30, &cancel).map(|()| fs::metadata(&part).unwrap().len()),
     });
     match r {
         Ok(bytes) => {
@@ -150,7 +152,7 @@ fn writer_once(phase: Phase, d: &Path) -> bool {
                     assert!(times.count_ms.is_some(), "the counting ended before strips were written");
                     seen.unwrap() >= MIB
                 }
-                Phase::TiffStrips | Phase::PngWrite => seen.unwrap() >= MIB,
+                Phase::TiffStrips | Phase::PngWrite | Phase::JxlWrite => seen.unwrap() >= MIB,
             }
         }
         Err(other) => panic!("{phase:?}: {other:?}"),
@@ -182,6 +184,11 @@ fn cancelled_during_the_tiff_strips() {
 #[test]
 fn cancelled_during_the_png_write() {
     writer_phase(Phase::PngWrite);
+}
+
+#[test]
+fn cancelled_during_the_jpeg_xl_write() {
+    writer_phase(Phase::JxlWrite);
 }
 
 // -- end to end, through export ---------------------------------------------------
@@ -250,7 +257,7 @@ fn ext(key: &str) -> &'static str {
 #[test]
 fn cancelled_before_the_start() {
     let d = scratch("before");
-    for key in ["jpeg", "png", "tiff"] {
+    for key in ["jpeg", "png", "tiff", "jxl"] {
         for overlap in [false, true] {
             // A new file, and one over an old file.
             for old in [false, true] {
@@ -278,14 +285,16 @@ fn cancelled_before_the_start() {
 fn cancelled_part_way_through_export() {
     let d = scratch("export");
     // The picture held whole (no following): count, then strips; the TIFF
-    // strips; the PNG write. Then JPEG and TIFF following the load.
-    let cases: [(&str, bool, When); 6] = [
+    // strips; the PNG and JPEG XL writes. Then those that follow the load.
+    let cases: [(&str, bool, When); 8] = [
         ("jpeg", false, None),
         ("jpeg", false, Some(MIB)),
         ("tiff", false, Some(MIB)),
         ("png", false, Some(MIB)),
         ("jpeg", true, Some(MIB)),
         ("tiff", true, Some(MIB)),
+        ("jxl", false, Some(MIB)),
+        ("jxl", true, Some(MIB)),
     ];
     for (key, overlap, when) in cases {
         let out = d.join(format!("out{}", ext(key)));

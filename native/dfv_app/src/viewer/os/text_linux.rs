@@ -26,26 +26,21 @@ impl Font {
     pub fn height(&self) -> i32 {
         0
     }
-
-    /// `s` cut to `width` pixels, with "\u{2026}" after it when it was cut.
-    pub fn elided(&self, s: &str, width: i32) -> String {
-        let _ = width;
-        s.to_string()
-    }
 }
 
-/// Words drawn into a back buffer.
+/// Words drawn into a back buffer (`BackBuffer::pixels`).
 pub struct Painter<'a> {
-    buf: &'a BackBuffer,
+    buf: &'a mut BackBuffer,
     font: &'a Font,
 }
 
 impl<'a> Painter<'a> {
-    pub fn new(buf: &'a BackBuffer, font: &'a Font) -> Option<Painter<'a>> {
+    pub fn new(buf: &'a mut BackBuffer, font: &'a Font) -> Option<Painter<'a>> {
         Some(Painter { buf, font })
     }
 
+    /// Draw `s` in `r` (client pixels), as one line, cut where `r` ends.
     pub fn text(&mut self, r: Rect, s: &str, colour: [u8; 3], align: Align) {
-        let _ = (self.buf, self.font, r, s, colour, align);
+        let _ = (&mut self.buf, self.font, r, s, colour, align);
     }
 }

@@ -41,3 +41,17 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# Camera RAW (P6-F10): flashraw's largest crates hold tables, container readers
+# and one decoder per maker; built for size they cost 0.8 MB less, and the
+# decoding of a CR2 measured the same (PHASE6_DESIGN 5.2, "Result of F9").
+[profile.release.package]
+flashraw-codecs.opt-level = "s"
+flashraw-formats.opt-level = "s"
+flashraw-camera-db.opt-level = "s"
+flashraw-core.opt-level = "s"
+
+# The one flashraw crate with a change of ours: Canon's white level (what and
+# why: its Cargo.toml). The others are the published ones.
+[patch.crates-io]
+flashraw-formats = { path = "dfv_engine/vendor/flashraw-formats" }

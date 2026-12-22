@@ -62,6 +62,49 @@ pub struct PixelFormat {
 pub const TYPE_FLOAT: c_int = 0;
 pub const TYPE_UINT8: c_int = 2;
 pub const TYPE_UINT16: c_int = 3;
+pub const TYPE_FLOAT16: c_int = 5;
+
+/// `JxlBitDepth`: what range of numbers whole samples have.
+#[repr(C)]
+pub struct BitDepth {
+    /// `BIT_DEPTH_*`.
+    pub kind: c_int,
+    /// For a custom depth only.
+    pub bits_per_sample: u32,
+    pub exponent_bits_per_sample: u32,
+}
+
+/// The file's own: 0 to 1023 for a 10-bit picture. Without this the numbers
+/// fill the sample type (0 to 65535).
+pub const BIT_DEPTH_FROM_CODESTREAM: c_int = 1;
+
+/// `JxlExtraChannelInfo`: a channel that is not colour.
+#[repr(C)]
+pub struct ExtraChannelInfo {
+    /// `CHANNEL_*` and others.
+    pub kind: c_int,
+    pub bits_per_sample: u32,
+    pub exponent_bits_per_sample: u32,
+    pub dim_shift: u32,
+    pub name_length: u32,
+    pub alpha_premultiplied: c_int,
+    pub spot_color: [f32; 4],
+    pub cfa_channel: u32,
+}
+
+pub const CHANNEL_ALPHA: c_int = 0;
+/// CMYK's black (the colours are cyan, magenta and yellow).
+pub const CHANNEL_BLACK: c_int = 4;
+
+/// `JxlMemoryManager`: what the coders' buffers come from (small things take
+/// the C++ library's own memory). `alloc` may say no (null). Any thread calls
+/// them, several at once.
+#[repr(C)]
+pub struct MemoryManager {
+    pub user: *mut c_void,
+    pub alloc: unsafe extern "C" fn(user: *mut c_void, size: usize) -> *mut c_void,
+    pub free: unsafe extern "C" fn(user: *mut c_void, address: *mut c_void),
+}
 
 /// `JxlColorEncoding`.
 #[repr(C)]
@@ -77,6 +120,61 @@ pub struct ColorEncoding {
     pub transfer_function: c_int,
     pub gamma: f64,
     pub rendering_intent: c_int,
+}
+
+/// Values of [`ColorEncoding`]'s fields.
+pub const SPACE_RGB: c_int = 0;
+pub const SPACE_GRAY: c_int = 1;
+pub const WHITE_D65: c_int = 1;
+pub const PRIMARIES_SRGB: c_int = 1;
+pub const TRANSFER_LINEAR: c_int = 8;
+pub const TRANSFER_SRGB: c_int = 13;
+pub const TRANSFER_PQ: c_int = 16;
+pub const TRANSFER_HLG: c_int = 18;
+/// `JxlColorProfileTarget`: the colours of the file, and those of the pixels
+/// the decoder gives.
+pub const PROFILE_ORIGINAL: c_int = 0;
+pub const PROFILE_DATA: c_int = 1;
+
+/// `JxlImageOut*Callback`: `init` once, with how many threads there will be
+/// and the longest run of pixels; what it returns (never null when it went
+/// well) goes to `run` with one run of one row at a time, from several
+/// threads at once, and to `destroy`. None may panic.
+pub type OutInit = unsafe extern "C" fn(user: *mut c_void, threads: usize, longest: usize) -> *mut c_void;
+pub type OutRun = unsafe extern "C" fn(run: *mut c_void, thread: usize, x: usize, y: usize, count: usize, pixels: *const c_void);
+pub type OutDestroy = unsafe extern "C" fn(run: *mut c_void);
+
+/// `JxlChunkedFrameInputSource`: where the encoder fetches the picture, a
+/// rectangle at a time: 2048 x 2048 pixels with 8 more on each side, from the
+/// top down (a small picture whole). It asks on the thread that called it
+/// (0.13.0, enc_frame.cc's `CopyColorChannels`), and holds a rectangle until
+/// it releases it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ChunkedInput {
+    pub user: *mut c_void,
+    pub format: unsafe extern "C" fn(user: *mut c_void, format: *mut PixelFormat),
+    /// The first pixel of the rectangle, and in `row_offset` the bytes from
+    /// one of its rows to the next. Null: an error.
+    pub data_at: unsafe extern "C" fn(user: *mut c_void, x: usize, y: usize, w: usize, h: usize, row_offset: *mut usize) -> *const c_void,
+    pub extra_format: unsafe extern "C" fn(user: *mut c_void, index: usize, format: *mut PixelFormat),
+    pub extra_data_at:
+        unsafe extern "C" fn(user: *mut c_void, index: usize, x: usize, y: usize, w: usize, h: usize, row_offset: *mut usize) -> *const c_void,
+    pub release: unsafe extern "C" fn(user: *mut c_void, data: *const c_void),
+}
+
+/// `JxlEncoderOutputProcessor`: where the encoder puts the file. One buffer
+/// at a time; nothing before the finalised position is written again.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OutputProcessor {
+    pub user: *mut c_void,
+    /// A buffer at the place it writes at; `size` comes with what it would
+    /// like and leaves with what it gets. Null, and 0: stop.
+    pub get_buffer: unsafe extern "C" fn(user: *mut c_void, size: *mut usize) -> *mut c_void,
+    pub release_buffer: unsafe extern "C" fn(user: *mut c_void, written: usize),
+    pub seek: unsafe extern "C" fn(user: *mut c_void, position: u64),
+    pub set_finalized_position: unsafe extern "C" fn(user: *mut c_void, position: u64),
 }
 
 /// `JxlParallelRunner`: calls `init(opaque, threads)` once, and unless that
@@ -102,19 +200,22 @@ pub const DEC_ERROR: c_int = 1;
 pub const DEC_NEED_MORE_INPUT: c_int = 2;
 pub const DEC_NEED_IMAGE_OUT_BUFFER: c_int = 5;
 pub const DEC_BASIC_INFO: c_int = 0x40;
+pub const DEC_COLOR_ENCODING: c_int = 0x100;
 pub const DEC_FULL_IMAGE: c_int = 0x1000;
 /// `JxlEncoderStatus`.
 pub const ENC_SUCCESS: c_int = 0;
 pub const ENC_NEED_MORE_OUTPUT: c_int = 2;
+/// `JxlEncoderError`, from `JxlEncoderGetError`: no memory.
+pub const ENC_ERR_OOM: c_int = 2;
 /// `JXL_ENC_FRAME_SETTING_EFFORT`, 1 to 10.
 pub const FRAME_SETTING_EFFORT: c_int = 0;
 
 extern "C" {
     /// major * 1000000 + minor * 1000 + patch, as the encoder's.
     pub fn JxlDecoderVersion() -> u32;
-    /// Null for the library's own memory.
+    /// Null for the library's own memory; else it is copied.
     #[link_name = "dfv_JxlDecoderCreate"]
-    pub fn JxlDecoderCreate(memory: *const c_void) -> *mut c_void;
+    pub fn JxlDecoderCreate(memory: *const MemoryManager) -> *mut c_void;
     pub fn JxlDecoderDestroy(dec: *mut c_void);
     /// Null for the calling thread alone. `runner` must live until the decoder is destroyed.
     #[link_name = "dfv_JxlDecoderSetParallelRunner"]
@@ -132,11 +233,42 @@ extern "C" {
     pub fn JxlDecoderGetBasicInfo(dec: *const c_void, info: *mut BasicInfo) -> c_int;
     #[link_name = "dfv_JxlDecoderSetImageOutBuffer"]
     pub fn JxlDecoderSetImageOutBuffer(dec: *mut c_void, format: *const PixelFormat, buffer: *mut c_void, size: usize) -> c_int;
+    /// Instead of a buffer: every pixel comes once, in runs of one row.
+    #[link_name = "dfv_JxlDecoderSetMultithreadedImageOutCallback"]
+    pub fn JxlDecoderSetMultithreadedImageOutCallback(
+        dec: *mut c_void,
+        format: *const PixelFormat,
+        init: OutInit,
+        run: OutRun,
+        destroy: OutDestroy,
+        user: *mut c_void,
+    ) -> c_int;
+    /// After the buffer or the callback is set.
+    #[link_name = "dfv_JxlDecoderSetImageOutBitDepth"]
+    pub fn JxlDecoderSetImageOutBitDepth(dec: *mut c_void, depth: *const BitDepth) -> c_int;
+    /// Before the first event: colours multiplied by their alpha are divided by it.
+    #[link_name = "dfv_JxlDecoderSetUnpremultiplyAlpha"]
+    pub fn JxlDecoderSetUnpremultiplyAlpha(dec: *mut c_void, unpremultiply: c_int) -> c_int;
+    #[link_name = "dfv_JxlDecoderGetExtraChannelInfo"]
+    pub fn JxlDecoderGetExtraChannelInfo(dec: *const c_void, index: usize, info: *mut ExtraChannelInfo) -> c_int;
+    /// An error when the file has a raw ICC profile instead.
+    #[link_name = "dfv_JxlDecoderGetColorAsEncodedProfile"]
+    pub fn JxlDecoderGetColorAsEncodedProfile(dec: *const c_void, target: c_int, color: *mut ColorEncoding) -> c_int;
+    #[link_name = "dfv_JxlDecoderGetICCProfileSize"]
+    pub fn JxlDecoderGetICCProfileSize(dec: *const c_void, target: c_int, size: *mut usize) -> c_int;
+    #[link_name = "dfv_JxlDecoderGetColorAsICCProfile"]
+    pub fn JxlDecoderGetColorAsICCProfile(dec: *const c_void, target: c_int, icc: *mut u8, size: usize) -> c_int;
+    /// At DEC_COLOR_ENCODING: the colours a picture stored as XYB is given in.
+    #[link_name = "dfv_JxlDecoderSetPreferredColorProfile"]
+    pub fn JxlDecoderSetPreferredColorProfile(dec: *mut c_void, color: *const ColorEncoding) -> c_int;
 
     pub fn JxlEncoderVersion() -> u32;
+    /// As the decoder's.
     #[link_name = "dfv_JxlEncoderCreate"]
-    pub fn JxlEncoderCreate(memory: *const c_void) -> *mut c_void;
+    pub fn JxlEncoderCreate(memory: *const MemoryManager) -> *mut c_void;
     pub fn JxlEncoderDestroy(enc: *mut c_void);
+    /// Why the last call failed (`ENC_ERR_OOM` or others).
+    pub fn JxlEncoderGetError(enc: *mut c_void) -> c_int;
     /// As the decoder's.
     #[link_name = "dfv_JxlEncoderSetParallelRunner"]
     pub fn JxlEncoderSetParallelRunner(enc: *mut c_void, runner: *const Runner) -> c_int;
@@ -159,10 +291,22 @@ extern "C" {
     #[link_name = "dfv_JxlEncoderAddImageFrame"]
     pub fn JxlEncoderAddImageFrame(settings: *const c_void, format: *const PixelFormat, buffer: *const c_void, size: usize) -> c_int;
     pub fn JxlEncoderCloseInput(enc: *mut c_void);
+    /// Before a frame: the file goes there, not through `JxlEncoderProcessOutput`.
+    #[link_name = "dfv_JxlEncoderSetOutputProcessor"]
+    pub fn JxlEncoderSetOutputProcessor(enc: *mut c_void, output: OutputProcessor) -> c_int;
+    /// With an output processor this encodes and writes the frame, and the
+    /// file's end when it is the `last`.
+    #[link_name = "dfv_JxlEncoderAddChunkedFrame"]
+    pub fn JxlEncoderAddChunkedFrame(settings: *const c_void, last: c_int, input: ChunkedInput) -> c_int;
     /// Writes at `*next_out`, moving it on.
     #[link_name = "dfv_JxlEncoderProcessOutput"]
     pub fn JxlEncoderProcessOutput(enc: *mut c_void, next_out: *mut *mut u8, avail_out: *mut usize) -> c_int;
 
+    /// Whom the shim's `operator new` asks before it takes `size` more bytes.
+    pub fn dfv_jxl_set_room(room: extern "C" fn(size: usize) -> bool);
+    /// Takes what a throw needs on this thread (some stack, the C++ runtime's
+    /// record of it), so that one without memory can still be caught.
+    pub fn dfv_jxl_ready();
     /// How many C++ exceptions the shim has turned into errors in this process.
     pub fn dfv_jxl_caught() -> u32;
     fn dfv_hwy_hold(level: c_int);

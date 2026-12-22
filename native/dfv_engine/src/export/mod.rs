@@ -7,7 +7,8 @@
 //! - `png`: the PNG writer (P2-6);
 //! - `jpeg`: the JPEG writer (P2-7);
 //! - `tiff` and `lzw`: the TIFF writer (P2-8);
-//! - `follow`: JPEG and TIFF written while the picture still loads (§6, P2-9);
+//! - `jxl`: the JPEG XL writer (P5-12);
+//! - `follow`: JPEG, TIFF and JPEG XL written while the picture still loads (§6, P2-9);
 //! - `extra`: the table of all save kinds, and the writers of the others;
 //! - `reduced`: a picture held reduced; `anim`: several pictures in one file.
 //!
@@ -22,6 +23,7 @@ mod follow;
 pub mod formats;
 pub mod geometry;
 pub mod jpeg;
+pub mod jxl;
 pub mod lzw;
 pub mod png;
 mod reduced;
@@ -44,11 +46,11 @@ use crate::{available_ram, sane_ppi, RAM_SHARE};
 
 pub use colour_plan::Colour;
 use colour_plan::{colour_plan, srgb_profile_bytes, Embed};
-use formats::{check_size, over_limit, saver, SaveFormat, STREAMED};
+use formats::{check_size, memory_error, over_limit, saver, SaveFormat, STREAMED};
 use geometry::{axis_crop_pixels, is_level, native_resized, native_turned, turn_copy_bytes, TurnFailed, View};
 
 /// The formats whose writer is built (the rest answer "not yet", A.3 row 1).
-pub const WRITERS: [&str; 3] = ["png", "jpeg", "tiff"];
+pub const WRITERS: [&str; 4] = ["png", "jpeg", "tiff", "jxl"];
 
 /// Python's refusal of a store whose load was called off part-way
 /// (imaging.py:2505-2507).
@@ -236,8 +238,12 @@ struct Job<'a> {
     ppi: f64,
     /// `spec.quality or 90` unless asked for (save_array clamps it to 1..100).
     quality: i64,
+    /// Asked for, and the format has it.
+    lossless: bool,
     embed: Option<&'a [u8]>,
     note: String,
+    /// The memory the writer may take beside the pixels (JPEG XL's asks).
+    most: u64,
     cancel: &'a AtomicI32,
     started: Instant,
     phases: Phases,
@@ -280,6 +286,10 @@ impl Job<'_> {
                 self.cancel,
             )
             .map(drop),
+            "jxl" => {
+                let settings = jxl::Settings::new(self.quality, self.lossless);
+                jxl::write(&self.part, pixels, settings, self.req.threads, self.most, self.cancel)
+            }
             key => Err(Refusal::NotYet(NotYet::Format(formats::save(key).map_or(key, |f| f.name())))),
         };
         self.phases.encode_ms = Some(ms_since(t));
@@ -356,6 +366,11 @@ impl Steps<'_> {
     fn room(&self, held: f64) -> bool {
         self.working + held <= self.ram.unwrap_or_else(available_ram) as f64 * RAM_SHARE
     }
+
+    /// The free memory once `held` bytes of pixels have been made.
+    fn left(&self, held: u64) -> u64 {
+        self.ram.map_or_else(available_ram, |ram| ram.saturating_sub(held))
+    }
 }
 
 fn steps<'a>(h: &'a Header, req: &Request, out: &Path, lossless: bool, ram: Option<u64>) -> Result<Steps<'a>, Refusal> {
@@ -403,7 +418,7 @@ fn steps<'a>(h: &'a Header, req: &Request, out: &Path, lossless: bool, ram: Opti
     let out_file = long_path(out);
     let part = target::part_path(&out_file);
     let raw = out_w as u64 * out_h as u64 * 3;
-    let working = spec.working_memory(raw as f64, lossless);
+    let working = spec.working_memory(raw as f64, lossless, req.threads);
 
     // 8. Better to hear now that the file can't go there than after a long
     // encode. (`reading` is None: the picture is held in memory.)
@@ -428,7 +443,7 @@ fn steps<'a>(h: &'a Header, req: &Request, out: &Path, lossless: bool, ram: Opti
 
 /// `imaging.export_image(store, out, ...)` for a picture held in `frame`,
 /// which `store` is loading (or has loaded) into. Waits for the load, or
-/// (JPEG and TIFF on the shortest road, §6) encodes while it runs.
+/// (JPEG, TIFF and JPEG XL on the shortest road, §6) encodes while it runs.
 pub fn export(store: &Store, frame: &Frame, req: &Request, out: &Path, cancel: &AtomicI32) -> Result<Saved, Refusal> {
     // 1. The format (the parser has checked the key) and its settings.
     let spec = req.fmt;
@@ -466,6 +481,16 @@ pub fn export(store: &Store, frame: &Frame, req: &Request, out: &Path, cancel: &
     let (b, angle, out_w, out_h, raw, working, convert, icc) =
         (s.b, s.angle, s.out_w, s.out_h, s.raw, s.working, s.convert, s.icc);
     let room = |held: f64| s.room(held);
+    // Without room for the pixels libvips streams JPEG, PNG and TIFF; for
+    // the others Python says what it would take, `need`.
+    let no_room = |need: f64| {
+        if STREAMED.contains(&spec.key) {
+            Refusal::NotYet(NotYet::Memory)
+        } else {
+            let ram = req.ram.unwrap_or_else(available_ram);
+            Refusal::Words(memory_error(spec, out_w.into(), out_h.into(), lossless, need, ram))
+        }
+    };
 
     let mut job = Job {
         req,
@@ -475,8 +500,10 @@ pub fn export(store: &Store, frame: &Frame, req: &Request, out: &Path, cancel: &
         out_h,
         ppi: s.ppi,
         quality,
+        lossless,
         embed: s.embed,
         note: s.note.clone(),
+        most: s.left(0),
         cancel,
         started,
         phases: Phases { wait_ms: Some(wait_ms), ..Phases::default() },
@@ -491,16 +518,13 @@ pub fn export(store: &Store, frame: &Frame, req: &Request, out: &Path, cancel: &
                 job.save_pixels(&full.crop(x, y, w, hh))?;
                 return job.finish(None);
             }
-            // PNG and TIFF (and JPEG) would be written by libvips, piece by piece.
-            return Err(Refusal::NotYet(NotYet::Memory));
+            return Err(no_room(working));
         }
     }
 
-    // 10. Memory before the picture is made. JPEG, PNG and TIFF are all
-    // STREAMED: without room for the pixels, libvips streams them.
-    debug_assert!(STREAMED.contains(&spec.key));
+    // 10. Memory before the picture is made.
     if over_limit(raw as f64) || !room(raw as f64) {
-        return Err(Refusal::NotYet(NotYet::Memory));
+        return Err(no_room(working + raw as f64));
     }
 
     // 11. What makes the pixels.
@@ -541,6 +565,7 @@ pub fn export(store: &Store, frame: &Frame, req: &Request, out: &Path, cancel: &
             job.convert(&mut made, icc, grey)?;
         }
         let view = View { data: &made, stride: out_w as usize * 3, w: out_w, h: out_h };
+        job.most = s.left(raw);
         job.save_pixels(&view)?;
         drop(made);
         return job.finish(Some("dfv_core"));
@@ -557,6 +582,7 @@ pub fn export(store: &Store, frame: &Frame, req: &Request, out: &Path, cancel: &
     }
     job.convert(&mut copy, icc, grey)?;
     let view = View { data: &copy, stride: row, w: out_w, h: out_h };
+    job.most = s.left(raw);
     job.save_pixels(&view)?;
     drop(copy);
     // 14. In place.

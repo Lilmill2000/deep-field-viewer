@@ -91,11 +91,17 @@ fn round_int(x: f64) -> i64 {
     round_half_even(x) as i64
 }
 
+/// The cosine and sine of an angle in degrees, as Python has them.
+pub fn cos_sin(angle: f64) -> (f64, f64) {
+    let t = radians(angle);
+    (crt::cos(t), crt::sin(t))
+}
+
 /// `imaging.box_extent`: half width and half height of the upright
 /// rectangle around a turned box.
 pub fn box_extent(w: f64, h: f64, angle: f64) -> (f64, f64) {
-    let t = radians(angle);
-    let (c, s) = (crt::cos(t).abs(), crt::sin(t).abs());
+    let (c, s) = cos_sin(angle);
+    let (c, s) = (c.abs(), s.abs());
     ((w * c + h * s) / 2.0, (w * s + h * c) / 2.0)
 }
 

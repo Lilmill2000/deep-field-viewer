@@ -1,0 +1,858 @@
+//! JPEG XL, read with libjxl (PHASE5_DESIGN 4.4, P5-4), as Python reads it
+//! (`_codec_jxl`, formats.py:536-566, through imagecodecs' libjxl of the same
+//! version): every kind of file, lossless and lossy.
+//!
+//! The header, the size and the colours are read at open; the pixels are
+//! decoded at load, straight into the frame. libjxl gives them in runs of one
+//! row from the decode pool's threads ([`Canvas`]): 8-bit colour is copied,
+//! everything else (grey, transparency, other sample types) brought to 8-bit
+//! RGB on the way by `formats.to_rgb8`'s rules (`rare/tone.rs`), so no second
+//! picture is held. The bands are marked as their last pixel lands.
+//!
+//! Colours: a lossy file is kept in the format's own colour space (XYB), and
+//! libjxl gives it in any other: sRGB is asked for, whatever the file was made
+//! from. A lossless one keeps its numbers: linear light goes through the
+//! display curve, any other colours but sRGB keep their ICC profile.
+//!
+//! The first frame of an animation is shown. libjxl turns the picture upright.
+
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::ffi::{c_int, c_void};
+use std::mem::{size_of, zeroed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::budget::Budget;
+use crate::clib::jxl::{self as lib, *};
+use crate::error::Error;
+use crate::mapped::Mapped;
+use crate::messages;
+use crate::rare::tone::{self, Array, Tone, Values};
+use crate::small::{check_room, slurp, Refused};
+use crate::store::{Header, Plan, RowsDone, Whole};
+use crate::{BAND, PAGE};
+
+/// How messages name the file.
+const NAME: &str = "JPEG XL";
+
+/// `_plan_array` for a JPEG XL file: the header here, the pixels at load.
+pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan), Error> {
+    let refused = |r: Refused| match r {
+        Refused::Error(e) => e,
+        Refused::Later(why) | Refused::Said(why) => unreadable(&why),
+        Refused::Unidentified => Error::internal("unidentified"),
+    };
+    let data = slurp(&header.file, budget, NAME, true).map_err(refused)?;
+    let head = with_memory(budget.ram as usize, |memory| Head::read(&data, memory))?;
+    // The frame is all that this reader holds itself: libjxl's own memory is
+    // counted while it works (`Memory`).
+    check_room(head.width as usize, head.height as usize, 3, budget, NAME).map_err(refused)?;
+    header.width = head.width;
+    header.height = head.height;
+    header.bits = head.shown_bits();
+    header.grey = head.grey;
+    header.icc = head.icc.clone();
+    header.ppi = None;
+    header.band_h = BAND;
+    header.how = "JPEG XL via imagecodecs".to_string();
+    Ok((header, Plan::Whole { decode: Box::new(JxlWhole { data, head, ram: budget.ram }), scratch: 0 }))
+}
+
+/// Python's answer for a file libjxl does not read (`_unreadable`).
+fn unreadable(why: &str) -> Error {
+    Error::unreadable(messages::unreadable_kind(Some(NAME)), [format!("imagecodecs: {why}")]).final_()
+}
+
+// ---- the header ----------------------------------------------------------------------------
+
+/// The samples asked of libjxl: imagecodecs' choice for the file's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sample {
+    U8,
+    U16,
+    F16,
+    F32,
+}
+
+impl Sample {
+    /// libjxl's number for it.
+    fn data_type(self) -> c_int {
+        match self {
+            Sample::U8 => TYPE_UINT8,
+            Sample::U16 => TYPE_UINT16,
+            Sample::F16 => TYPE_FLOAT16,
+            Sample::F32 => TYPE_FLOAT,
+        }
+    }
+}
+
+/// What the file says about its picture.
+#[derive(Clone, Debug)]
+struct Head {
+    /// Upright, as libjxl gives it.
+    width: u32,
+    height: u32,
+    grey: bool,
+    alpha: bool,
+    sample: Sample,
+    /// Bits a whole number uses (1 to 16).
+    depth: u32,
+    /// The pixels are to be asked for in sRGB: a lossy picture in other colours.
+    ask_srgb: bool,
+    /// The pixels count light.
+    linear: bool,
+    icc: Option<Vec<u8>>,
+}
+
+impl Head {
+    fn read(data: &[u8], memory: &Arc<Memory>) -> Result<Head, Failed> {
+        let dec = Decoder::new(data, DEC_BASIC_INFO | DEC_COLOR_ENCODING, memory.clone(), None)?;
+        dec.expect(DEC_BASIC_INFO)?;
+        let info = dec.basic_info()?;
+        dec.expect(DEC_COLOR_ENCODING)?;
+        let grey = info.num_color_channels == 1;
+        let color = dec.color();
+        let srgb = color.as_ref().is_some_and(|c| {
+            c.transfer_function == TRANSFER_SRGB && (grey || (c.primaries == PRIMARIES_SRGB && c.white_point == WHITE_D65))
+        });
+        let xyb = info.uses_original_profile == 0;
+        let linear = !xyb && color.is_some_and(|c| c.transfer_function == TRANSFER_LINEAR);
+        let icc = if xyb || srgb || linear { None } else { dec.icc() };
+        let icc = icc.filter(|icc| icc.get(16..20) == Some(if grey { b"GRAY" } else { b"RGB " }));
+        let bits = info.bits_per_sample;
+        let sample = match (info.exponent_bits_per_sample, bits) {
+            (0, 0..=8) => Sample::U8,
+            (0, 9..=16) => Sample::U16,
+            (1.., 16) => Sample::F16,
+            _ => Sample::F32,
+        };
+        Ok(Head {
+            width: info.xsize,
+            height: info.ysize,
+            grey,
+            alpha: info.alpha_bits > 0,
+            sample,
+            depth: bits,
+            ask_srgb: xyb && !srgb,
+            linear,
+            icc,
+        })
+    }
+
+    /// `to_rgb8`'s settings. The alpha is divided out by libjxl where the
+    /// colours come multiplied by it.
+    fn tone(&self) -> Tone {
+        Tone { depth: Some(self.depth), premultiplied: false, linear: Some(self.linear) }
+    }
+
+    /// Bits a sample, as the status line shows them.
+    fn shown_bits(&self) -> u8 {
+        let values = match self.sample {
+            Sample::U8 => Values::U8(Vec::new()),
+            Sample::U16 => Values::U16(Vec::new()),
+            Sample::F16 => Values::F16(Vec::new()),
+            Sample::F32 => Values::F32(Vec::new()),
+        };
+        tone::bits_of(&Array { width: 0, height: 0, channels: 1, values }, self.tone())
+    }
+}
+
+// ---- the decoder ---------------------------------------------------------------------------
+
+/// Why libjxl gave no picture.
+enum Failed {
+    /// Its words, as imagecodecs puts them.
+    Said(String),
+    Memory,
+}
+
+impl Failed {
+    fn error(self) -> Error {
+        match self {
+            Failed::Said(why) => unreadable(&why),
+            Failed::Memory => Error::memory(messages::NO_MEMORY_TO_READ),
+        }
+    }
+}
+
+/// `work` with libjxl held to `left` bytes. libjxl calls a file damaged when
+/// it is memory that it lacks; here that is a memory error.
+fn with_memory<T>(left: usize, work: impl FnOnce(&Arc<Memory>) -> Result<T, Failed>) -> Result<T, Error> {
+    let memory = Arc::new(Memory::new(left));
+    // SAFETY: reads a counter.
+    let thrown = || unsafe { dfv_jxl_caught() };
+    let before = thrown();
+    // (What libjxl throws is std::bad_alloc.)
+    work(&memory).map_err(|f| if memory.refused() || thrown() != before { Failed::Memory.error() } else { f.error() })
+}
+
+/// imagecodecs' words for a call that did not go well.
+fn returned(call: &str, status: c_int) -> Failed {
+    let status = match status {
+        DEC_SUCCESS => "JXL_DEC_SUCCESS",
+        DEC_ERROR => "JXL_DEC_ERROR",
+        DEC_NEED_MORE_INPUT => "JXL_DEC_NEED_MORE_INPUT",
+        _ => return Failed::Said(format!("{call} returned status {status}")),
+    };
+    Failed::Said(format!("{call} returned {status}"))
+}
+
+/// libjxl's decoder over a whole file, let go with it. What it was given (the
+/// file, the runner, a canvas) must live as long as it is used.
+struct Decoder<'a> {
+    dec: Held,
+    _given: std::marker::PhantomData<&'a [u8]>,
+}
+
+/// The decoder itself, with the memory it takes from. Letting it go uses
+/// nothing else it was given: libjxl then only gives its buffers back, and
+/// calls `canvas_destroy`, which does nothing.
+struct Held {
+    dec: *mut c_void,
+    _memory: Arc<Memory>,
+}
+
+// SAFETY: a libjxl decoder may be used on any thread, one at a time.
+unsafe impl Send for Held {}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // SAFETY: made by JxlDecoderCreate, and nothing uses it any more.
+        unsafe { JxlDecoderDestroy(self.dec) }
+    }
+}
+
+impl<'a> Decoder<'a> {
+    /// The input is not closed: a file that ends too soon asks for more, and
+    /// is refused in Python's words.
+    fn new(data: &'a [u8], events: c_int, memory: Arc<Memory>, runner: Option<&'a Runner>) -> Result<Decoder<'a>, Failed> {
+        let ok = |status: c_int, call: &str| if status == DEC_SUCCESS { Ok(()) } else { Err(returned(call, status)) };
+        // SAFETY: libjxl's calls before the first event, in decode.h's order;
+        // `data` and `runner` live as long as the decoder ('a), and it holds
+        // `memory`. libjxl copies the manager.
+        unsafe {
+            let dec = JxlDecoderCreate(&memory.manager());
+            if dec.is_null() {
+                return Err(Failed::Memory);
+            }
+            let this = Decoder { dec: Held { dec, _memory: memory }, _given: std::marker::PhantomData };
+            if let Some(runner) = runner {
+                ok(JxlDecoderSetParallelRunner(dec, runner), "JxlDecoderSetParallelRunner")?;
+            }
+            ok(JxlDecoderSetUnpremultiplyAlpha(dec, 1), "JxlDecoderSetUnpremultiplyAlpha")?;
+            ok(JxlDecoderSubscribeEvents(dec, events), "JxlDecoderSubscribeEvents")?;
+            ok(JxlDecoderSetInput(dec, data.as_ptr(), data.len()), "JxlDecoderSetInput")?;
+            Ok(this)
+        }
+    }
+
+    /// Lets the decoder go on a pool thread, when one is free: giving 90 MB
+    /// back to Windows takes 6 of the 34 ms an 18 MP picture takes.
+    fn let_go(self, workers: usize) {
+        let lease = (workers > 1).then(|| dfv_core::api::pool_for(1)).filter(|l| l.free() > 0);
+        if let Some(lease) = lease {
+            let held = self.dec;
+            dfv_core::api::pool().spawn(move || {
+                drop(held);
+                drop(lease);
+            });
+        }
+    }
+
+    /// Goes on until `event`: any other answer is an error.
+    fn expect(&self, event: c_int) -> Result<(), Failed> {
+        // SAFETY: a live decoder with its input set.
+        match unsafe { JxlDecoderProcessInput(self.dec.dec) } {
+            got if got == event => Ok(()),
+            got => Err(returned("JxlDecoderProcessInput", got)),
+        }
+    }
+
+    fn basic_info(&self) -> Result<BasicInfo, Failed> {
+        // SAFETY: plain numbers, for which zeros will do; a live decoder.
+        unsafe {
+            let mut info: BasicInfo = zeroed();
+            match JxlDecoderGetBasicInfo(self.dec.dec, &mut info) {
+                DEC_SUCCESS => Ok(info),
+                got => Err(returned("JxlDecoderGetBasicInfo", got)),
+            }
+        }
+    }
+
+    /// The file's colours, unless it has them as an ICC profile.
+    fn color(&self) -> Option<ColorEncoding> {
+        // SAFETY: as `basic_info`.
+        unsafe {
+            let mut color: ColorEncoding = zeroed();
+            (JxlDecoderGetColorAsEncodedProfile(self.dec.dec, PROFILE_ORIGINAL, &mut color) == DEC_SUCCESS).then_some(color)
+        }
+    }
+
+    /// The file's colours as an ICC profile: its own, or one libjxl writes.
+    fn icc(&self) -> Option<Vec<u8>> {
+        let mut size = 0;
+        // SAFETY: a live decoder; the buffer has the size it said.
+        unsafe {
+            if JxlDecoderGetICCProfileSize(self.dec.dec, PROFILE_ORIGINAL, &mut size) != DEC_SUCCESS {
+                return None;
+            }
+            let mut icc = Vec::new();
+            icc.try_reserve_exact(size).ok()?;
+            icc.resize(size, 0u8);
+            (JxlDecoderGetColorAsICCProfile(self.dec.dec, PROFILE_ORIGINAL, icc.as_mut_ptr(), size) == DEC_SUCCESS).then_some(icc)
+        }
+    }
+}
+
+// ---- its memory ----------------------------------------------------------------------------
+
+/// What libjxl may take for its buffers: `left`, and never the last of what
+/// the system has ([`SPARE`]). Over it an allocation fails, libjxl gives up, and
+/// the picture is refused for want of memory rather than the PC brought to its
+/// knees. (libjxl itself does not say that memory was what it lacked, its
+/// encoder neither: `refused`.)
+///
+/// A large buffer that libjxl gives back is kept for the next of its size,
+/// until the picture is done. It asks for the same few sizes over and over,
+/// on every thread, and fresh memory comes from Windows page by page, each
+/// cleared first: with 28 threads the kernel had a third of an export's CPU
+/// time.
+pub(crate) struct Memory {
+    left: AtomicUsize,
+    refused: AtomicBool,
+    kept: Mutex<Kept>,
+}
+
+/// The buffers given back, the oldest first.
+#[derive(Default)]
+struct Kept {
+    blocks: VecDeque<Block>,
+    bytes: usize,
+}
+
+/// A buffer given back: where it starts, and its size with [`SIZE_ROOM`].
+struct Block(*mut u8, usize);
+
+// SAFETY: memory that nobody uses, freed or handed out once by whoever takes
+// it off the list.
+unsafe impl Send for Block {}
+
+/// libjxl's C++ side is no better at the last byte than Rust: a throw takes
+/// memory itself, and a stack that can't grow ends the program (jxl_shim.cc).
+/// So so much is always left, for that and for the rest of the program.
+const SPARE: usize = 64 << 20;
+/// How much libjxl takes, on all threads and for all pictures together, before
+/// it is looked at again.
+const LOOK_EVERY: usize = 4 << 20;
+
+/// Whether libjxl may take `size` more bytes. (`operator new` asks too.)
+extern "C" fn has_room(size: usize) -> bool {
+    static TAKEN: AtomicUsize = AtomicUsize::new(0);
+    let before = TAKEN.fetch_add(size, Ordering::Relaxed);
+    let has = before / LOOK_EVERY == before.wrapping_add(size) / LOOK_EVERY || crate::sys::room_for(size, SPARE);
+    if !has {
+        // (Not taken: whoever asks next has it looked at again.)
+        TAKEN.fetch_sub(size, Ordering::Relaxed);
+    }
+    has
+}
+
+/// To be called on every thread before libjxl works on it.
+fn ready() {
+    thread_local!(static READY: Cell<bool> = const { Cell::new(false) });
+    if !READY.replace(true) {
+        // SAFETY: needs 128 KB of the thread's stack, of 2 MB.
+        unsafe { dfv_jxl_ready() }
+    }
+}
+
+/// Each allocation has its size before it, in as many bytes as keep it aligned.
+const SIZE_ROOM: usize = 16;
+/// From this size on a buffer is kept (the heap itself is quick below it).
+const KEPT_FROM: usize = 32 << 10;
+/// And so many bytes in all. photo.jpg's export (18 MP), lossy and lossless:
+/// 591 and 416 ms with none kept, 503 and 354 with this, 505 and 313 with
+/// all; it holds 57 MB more at its peak than with none, against 240.
+const MOST_KEPT: usize = 128 << 20;
+
+fn layout(size: usize) -> std::alloc::Layout {
+    // SAFETY: a power of two, and only sizes that `Memory::take` checked.
+    unsafe { std::alloc::Layout::from_size_align_unchecked(size, SIZE_ROOM) }
+}
+
+impl Memory {
+    /// With `left` bytes to give, as far as the system has them. To be made
+    /// on the thread that libjxl is called on.
+    pub(crate) fn new(left: usize) -> Memory {
+        // SAFETY: only sets whom to ask.
+        unsafe { dfv_jxl_set_room(has_room) };
+        let left = if crate::sys::room_for(0, SPARE) { left } else { 0 };
+        ready();
+        Memory { left: AtomicUsize::new(left), refused: AtomicBool::new(false), kept: Mutex::default() }
+    }
+
+    /// Whether an allocation failed.
+    pub(crate) fn refused(&self) -> bool {
+        self.refused.load(Ordering::Relaxed)
+    }
+
+    /// It must outlive what it is handed to.
+    pub(crate) fn manager(&self) -> MemoryManager {
+        MemoryManager { user: self as *const Memory as *mut c_void, alloc: jxl_alloc, free: jxl_free }
+    }
+
+    fn kept(&self) -> std::sync::MutexGuard<'_, Kept> {
+        self.kept.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `size` bytes (with [`SIZE_ROOM`]): a kept buffer, or fresh memory.
+    fn take(&self, size: usize) -> Option<Block> {
+        std::alloc::Layout::from_size_align(size, SIZE_ROOM).ok()?;
+        if size >= KEPT_FROM {
+            let mut kept = self.kept();
+            // (The last one given back is likeliest still in the CPU's cache.)
+            if let Some(i) = kept.blocks.iter().rposition(|b| b.1 == size) {
+                kept.bytes -= size;
+                return kept.blocks.remove(i);
+            }
+        }
+        self.fresh(size).or_else(|| {
+            // What is kept in other sizes may be the memory that lacks.
+            self.let_go();
+            self.fresh(size)
+        })
+    }
+
+    fn fresh(&self, size: usize) -> Option<Block> {
+        self.left.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(size)).ok()?;
+        // SAFETY: not of size 0: SIZE_ROOM is in it.
+        let p = if has_room(size) { unsafe { std::alloc::alloc(layout(size)) } } else { std::ptr::null_mut() };
+        if p.is_null() {
+            self.left.fetch_add(size, Ordering::Relaxed);
+            return None;
+        }
+        Some(Block(p, size))
+    }
+
+    fn give_back(&self, block: Block) {
+        if block.1 >= KEPT_FROM {
+            let mut kept = self.kept();
+            if kept.blocks.try_reserve(1).is_ok() {
+                kept.bytes += block.1;
+                kept.blocks.push_back(block);
+                while kept.bytes > MOST_KEPT {
+                    let Some(oldest) = kept.blocks.pop_front() else { break };
+                    kept.bytes -= oldest.1;
+                    self.free(oldest);
+                }
+                return;
+            }
+        }
+        self.free(block);
+    }
+
+    fn free(&self, block: Block) {
+        // SAFETY: from `fresh`, with this size, and off the list.
+        unsafe { std::alloc::dealloc(block.0, layout(block.1)) };
+        self.left.fetch_add(block.1, Ordering::Relaxed);
+    }
+
+    /// Free what is kept.
+    fn let_go(&self) {
+        let kept = std::mem::take(&mut *self.kept());
+        kept.blocks.into_iter().for_each(|b| self.free(b));
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        self.let_go();
+    }
+}
+
+unsafe extern "C" fn jxl_alloc(user: *mut c_void, size: usize) -> *mut c_void {
+    // SAFETY: `user` is the `Memory` the manager was made from, which
+    // outlives the coder.
+    let memory = unsafe { &*(user as *const Memory) };
+    match size.checked_add(SIZE_ROOM).and_then(|size| memory.take(size)) {
+        // SAFETY: SIZE_ROOM bytes of the block hold its size, the rest is libjxl's.
+        Some(Block(p, size)) => unsafe {
+            (p as *mut usize).write(size);
+            p.add(SIZE_ROOM) as *mut c_void
+        },
+        None => {
+            memory.refused.store(true, Ordering::Relaxed);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+unsafe extern "C" fn jxl_free(user: *mut c_void, address: *mut c_void) {
+    if address.is_null() {
+        return;
+    }
+    // SAFETY: `address` came from `jxl_alloc` of the same `Memory`, with its
+    // size before it.
+    unsafe {
+        let p = (address as *mut u8).sub(SIZE_ROOM);
+        (*(user as *const Memory)).give_back(Block(p, (p as *const usize).read()));
+    }
+}
+
+// ---- its threads ---------------------------------------------------------------------------
+
+/// How libjxl's parallel steps run: on the calling thread, and on as many of
+/// the decode pool's threads as no other picture holds (`work::spread`'s
+/// rule), so that a step never waits for another picture's. Between two
+/// values the load can be cancelled.
+pub(crate) struct Workers<'a> {
+    pub(crate) most: usize,
+    pub(crate) cancel: &'a AtomicI32,
+}
+
+impl Workers<'_> {
+    pub(crate) fn runner(&self) -> Runner {
+        Runner { run: on_the_pool, user: self as *const Workers as *mut c_void }
+    }
+}
+
+/// `JxlParallelRunner` for [`Workers`]. Not 0 when cancelled.
+unsafe extern "C" fn on_the_pool(user: *mut c_void, opaque: *mut c_void, init: RunInit, run: RunFunction, start: u32, end: u32) -> c_int {
+    // SAFETY: `user` is the `Workers` the runner was made from. As
+    // parallel_runner.h asks: `init` once, then every value once (unless the
+    // step is given up), each task with its own thread number below the count
+    // `init` was given, and all of them over when this returns.
+    unsafe {
+        let workers = &*(user as *const Workers);
+        let count = (end.saturating_sub(start)) as usize;
+        let lease = (workers.most.min(count) > 1).then(|| dfv_core::api::pool_for(workers.most.min(count) - 1));
+        let helpers = lease.as_ref().map_or(0, |l| l.free().min(workers.most.min(count) - 1));
+        let status = init(opaque, helpers + 1);
+        if status != 0 {
+            return status;
+        }
+        let (next, step) = (AtomicU32::new(start), opaque as usize);
+        let cancelled = || workers.cancel.load(Ordering::Acquire) != 0;
+        let work = |thread: usize| {
+            ready();
+            while !cancelled() {
+                let value = next.fetch_add(1, Ordering::Relaxed);
+                if value >= end {
+                    break;
+                }
+                run(step as *mut c_void, value, thread);
+            }
+        };
+        match lease {
+            Some(lease) if helpers > 0 => lease.in_place_scope(|s| {
+                for thread in 1..=helpers {
+                    let work = &work;
+                    s.spawn(move |_| work(thread));
+                }
+                work(0);
+            }),
+            _ => work(0),
+        }
+        cancelled() as c_int
+    }
+}
+
+// ---- the pixels ----------------------------------------------------------------------------
+
+/// A sample's display byte.
+enum Ink {
+    Same,
+    /// By the sample's number, or a half float's bits.
+    Table(Vec<u8>),
+    /// A float; true: it counts light.
+    Float(bool),
+}
+
+impl Ink {
+    /// `to_rgb8`'s answer for every value a sample can have.
+    fn of(head: &Head, tone: Tone) -> Ink {
+        let values = match head.sample {
+            Sample::U8 if head.depth == 8 && tone.linear == Some(false) => return Ink::Same,
+            Sample::F32 => return Ink::Float(tone.linear == Some(true)),
+            Sample::U8 => Values::U8((0..=u8::MAX).collect()),
+            Sample::U16 => Values::U16((0..=u16::MAX).collect()),
+            Sample::F16 => Values::F16((0..=u16::MAX).collect()),
+        };
+        let width = if head.sample == Sample::U8 { 256 } else { 65536 };
+        let (rgb, _) = tone::to_rgb8(&Array { width, height: 1, channels: 1, values }, tone);
+        Ink::Table(rgb.chunks_exact(3).map(|p| p[0]).collect())
+    }
+}
+
+/// Where the runs go: the frame, `width * 3` bytes a row, and its bands.
+struct Canvas<'a> {
+    out: *mut u8,
+    width: usize,
+    height: usize,
+    sample: Sample,
+    channels: usize,
+    ink: Ink,
+    /// For the transparency, which never counts light.
+    cover: Ink,
+    /// Pixels still to come in each band.
+    left: Vec<AtomicUsize>,
+    /// Bands done from the top.
+    done: Mutex<usize>,
+    rows: &'a dyn RowsDone,
+}
+
+impl<'a> Canvas<'a> {
+    fn new(head: &Head, out: &mut [u8], rows: &'a dyn RowsDone) -> Canvas<'a> {
+        let (width, height, band) = (head.width as usize, head.height as usize, BAND as usize);
+        Canvas {
+            out: out.as_mut_ptr(),
+            width,
+            height,
+            sample: head.sample,
+            channels: if head.grey { 1 } else { 3 } + head.alpha as usize,
+            ink: Ink::of(head, head.tone()),
+            cover: if head.alpha { Ink::of(head, Tone { linear: Some(false), ..head.tone() }) } else { Ink::Same },
+            left: (0..height.div_ceil(band)).map(|b| AtomicUsize::new((height - b * band).min(band) * width)).collect(),
+            done: Mutex::new(0),
+            rows,
+        }
+    }
+
+    /// `count` pixels of row `y` have landed.
+    fn landed(&self, y: usize, count: usize) {
+        if self.left[y / BAND as usize].fetch_sub(count, Ordering::AcqRel) != count {
+            return;
+        }
+        let mut done = self.done.lock().unwrap_or_else(|p| p.into_inner());
+        let from = *done;
+        while self.left.get(*done).is_some_and(|left| left.load(Ordering::Acquire) == 0) {
+            *done += 1;
+        }
+        if *done > from {
+            self.rows.rows_done((*done * BAND as usize).min(self.height) as u32);
+        }
+    }
+}
+
+unsafe extern "C" fn canvas_init(user: *mut c_void, _threads: usize, _longest: usize) -> *mut c_void {
+    user
+}
+
+unsafe extern "C" fn canvas_destroy(_run: *mut c_void) {}
+
+/// One run of `count` pixels from (`x`, `y`) on.
+unsafe extern "C" fn canvas_run(run: *mut c_void, _thread: usize, x: usize, y: usize, count: usize, pixels: *const c_void) {
+    // SAFETY: `run` is the `Canvas` given with the callback. libjxl gives
+    // `count` pixels of the format asked for, each pixel of the picture once:
+    // no two runs share bytes of the frame, whose size `decode` has checked,
+    // and none lies outside it (looked at here once more).
+    unsafe {
+        let canvas = &*(run as *const Canvas);
+        if y >= canvas.height || x >= canvas.width || count > canvas.width - x {
+            return;
+        }
+        let out = std::slice::from_raw_parts_mut(canvas.out.add((y * canvas.width + x) * 3), count * 3);
+        let samples = count * canvas.channels;
+        match canvas.sample {
+            Sample::U8 => {
+                let v = std::slice::from_raw_parts(pixels as *const u8, samples);
+                match (&canvas.ink, canvas.channels) {
+                    (Ink::Same, 3) => out.copy_from_slice(v),
+                    _ => lay(canvas, v, out, |v| v as usize, |v, _| v),
+                }
+            }
+            Sample::U16 | Sample::F16 => {
+                let v = std::slice::from_raw_parts(pixels as *const u16, samples);
+                lay(canvas, v, out, |v| v as usize, |_, _| 0);
+            }
+            Sample::F32 => {
+                let v = std::slice::from_raw_parts(pixels as *const f32, samples);
+                lay(canvas, v, out, |_| 0, tone::float_byte);
+            }
+        }
+        canvas.landed(y, count);
+    }
+}
+
+/// The samples `v` as RGB on PAGE: `index` is a sample's place in a table,
+/// `direct` its byte where there is none (true: it counts light).
+#[inline(always)]
+fn lay<T: Copy>(canvas: &Canvas, v: &[T], out: &mut [u8], index: impl Fn(T) -> usize, direct: impl Fn(T, bool) -> u8) {
+    let byte = |ink: &Ink, v: T| match ink {
+        Ink::Same => direct(v, false),
+        Ink::Table(t) => t[index(v)],
+        Ink::Float(light) => direct(v, *light),
+    };
+    let colours = canvas.channels - (1 - canvas.channels % 2);
+    for (p, out) in v.chunks_exact(canvas.channels).zip(out.chunks_exact_mut(3)) {
+        for (k, o) in out.iter_mut().enumerate() {
+            *o = byte(&canvas.ink, p[if colours == 1 { 0 } else { k }]);
+        }
+        if colours < canvas.channels {
+            let a = byte(&canvas.cover, p[colours]) as u32;
+            if a < 255 {
+                for (o, page) in out.iter_mut().zip(PAGE) {
+                    *o = ((*o as u32 * a + page as u32 * (255 - a) + 127) / 255) as u8;
+                }
+            }
+        }
+    }
+}
+
+// ---- the load ------------------------------------------------------------------------------
+
+/// A JPEG XL file to decode at load.
+struct JxlWhole {
+    data: Mapped,
+    head: Head,
+    ram: u64,
+}
+
+/// Holds a `RowsDone` that is not told anything (a plain `decode`).
+struct NoRows;
+
+impl RowsDone for NoRows {
+    fn rows_done(&self, _upto: u32) {}
+    fn again(&self) {}
+}
+
+impl Whole for JxlWhole {
+    fn decode(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize) -> Result<Option<String>, Error> {
+        self.decode_marking(out, cancel, workers, &NoRows)
+    }
+
+    fn decode_marking(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize, rows: &dyn RowsDone) -> Result<Option<String>, Error> {
+        if out.len() != self.head.width as usize * self.head.height as usize * 3 {
+            return Err(Error::internal("the frame and the picture differ in size"));
+        }
+        // What is free beside the frame; and in any case what a sound picture
+        // asks for, though it is more. A lossless one takes 12 to 16 bytes a
+        // pixel that it hardly writes to, which Windows then never provides:
+        // held against the free memory, pictures that open well were refused.
+        // (Measured, on 28 threads: up to 5.3 times the frame and 110 MB.)
+        let asks = out.len().saturating_mul(12).saturating_add(256 << 20);
+        let left = (self.ram as usize).saturating_sub(out.len()).max(asks);
+        let got = with_memory(left, |memory| decode(&self.data, &self.head, out, memory, &Workers { most: workers, cancel }, rows));
+        if cancel.load(Ordering::Acquire) != 0 {
+            return Err(Error::cancelled());
+        }
+        got.map(|()| None)
+    }
+}
+
+/// The file's first frame into `out`.
+fn decode(data: &[u8], head: &Head, out: &mut [u8], memory: &Arc<Memory>, workers: &Workers, rows: &dyn RowsDone) -> Result<(), Failed> {
+    let (runner, canvas) = (workers.runner(), Canvas::new(head, out, rows));
+    let dec = Decoder::new(data, DEC_BASIC_INFO | DEC_COLOR_ENCODING | DEC_FULL_IMAGE, memory.clone(), Some(&runner))?;
+    dec.expect(DEC_BASIC_INFO)?;
+    let info = dec.basic_info()?;
+    if (info.xsize, info.ysize) != (head.width, head.height) {
+        return Err(Failed::Said("the file has changed since it was opened".to_string()));
+    }
+    dec.expect(DEC_COLOR_ENCODING)?;
+    if head.ask_srgb {
+        // SAFETY: plain numbers; a live decoder. A libjxl that won't gives
+        // the colours the file describes, as in Python.
+        unsafe {
+            let mut srgb: ColorEncoding = zeroed();
+            JxlColorEncodingSetToSRGB(&mut srgb, head.grey as c_int);
+            JxlDecoderSetPreferredColorProfile(dec.dec.dec, &srgb);
+        }
+    }
+    dec.expect(DEC_NEED_IMAGE_OUT_BUFFER)?;
+    let format = lib::PixelFormat { num_channels: canvas.channels as u32, data_type: head.sample.data_type(), endianness: 0, align: 0 };
+    // SAFETY: a live decoder; `canvas` outlives it (declared before it), and
+    // its callbacks are safe on any thread.
+    unsafe {
+        let user = &canvas as *const Canvas as *mut c_void;
+        let status = JxlDecoderSetMultithreadedImageOutCallback(dec.dec.dec, &format, canvas_init, canvas_run, canvas_destroy, user);
+        if status != DEC_SUCCESS {
+            return Err(returned("JxlDecoderSetMultithreadedImageOutCallback", status));
+        }
+        if matches!(head.sample, Sample::U8 | Sample::U16) {
+            let depth = lib::BitDepth { kind: BIT_DEPTH_FROM_CODESTREAM, bits_per_sample: 0, exponent_bits_per_sample: 0 };
+            let status = JxlDecoderSetImageOutBitDepth(dec.dec.dec, &depth);
+            if status != DEC_SUCCESS {
+                return Err(returned("JxlDecoderSetImageOutBitDepth", status));
+            }
+        }
+    }
+    dec.expect(DEC_FULL_IMAGE)?;
+    dec.let_go(workers.most);
+    Ok(())
+}
+
+const _: () = assert!(SIZE_ROOM >= size_of::<usize>());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorKind;
+
+    #[link(name = "dfv_probe_jxl", kind = "static")]
+    unsafe extern "C" {
+        /// Work for the runner that throws at the value `at` (probe_jxl.cc).
+        fn dfv_probe_jxl_throws(runner: *const Runner, at: c_int, done: *mut c_int) -> c_int;
+    }
+
+    /// At open and at load alike: libjxl only says JXL_DEC_ERROR.
+    #[test]
+    fn a_lack_of_memory_is_not_called_damage() {
+        let says = |left, work: &dyn Fn(&Arc<Memory>)| {
+            let got = with_memory(left, |memory| {
+                work(memory);
+                Err::<(), _>(returned("JxlDecoderProcessInput", DEC_ERROR))
+            });
+            got.unwrap_err().kind
+        };
+        assert_eq!(says(1000, &|_| ()), ErrorKind::Unreadable);
+        // Its own `new` threw std::bad_alloc.
+        let never = AtomicI32::new(0);
+        let runner = Workers { most: 2, cancel: &never };
+        // SAFETY: the runner and the number outlive the call.
+        let throw = |_: &Arc<Memory>| assert_eq!(unsafe { dfv_probe_jxl_throws(&runner.runner(), 0, &mut 0) }, -1);
+        assert_eq!(says(1000, &throw), ErrorKind::Memory);
+        // It asked for more than there is.
+        // SAFETY: the manager's own `Memory`; nothing was given.
+        let ask = |memory: &Arc<Memory>| assert!(unsafe { jxl_alloc(memory.manager().user, 1000) }.is_null());
+        assert_eq!(says(1000, &ask), ErrorKind::Memory);
+    }
+
+    #[test]
+    fn memory_given_back_is_kept_and_counted() {
+        const BIG: usize = 40 << 20;
+        let memory = Memory::new(200 << 20);
+        let all = memory.left.load(Ordering::Relaxed);
+        let user = &memory as *const Memory as *mut c_void;
+        // (The lock let go before anything else asks for it.)
+        let kept = || {
+            let kept = memory.kept();
+            (kept.blocks.len(), kept.bytes)
+        };
+        // SAFETY: each buffer is freed once, by the manager it came from.
+        unsafe {
+            let a = jxl_alloc(user, BIG);
+            jxl_free(user, a);
+            assert_eq!(kept(), (1, BIG + SIZE_ROOM));
+            assert_eq!(jxl_alloc(user, BIG), a, "the same buffer again");
+            assert_eq!(kept(), (0, 0));
+            let more = [jxl_alloc(user, BIG), jxl_alloc(user, BIG), jxl_alloc(user, BIG)];
+            assert!(more.iter().all(|p| !p.is_null()));
+            more.iter().chain([&a]).for_each(|&p| jxl_free(user, p));
+            assert_eq!(kept(), (3, 3 * (BIG + SIZE_ROOM)), "no more than MOST_KEPT");
+            assert_eq!(all - memory.left.load(Ordering::Relaxed), kept().1);
+            // Over what is left beside the kept ones: they are let go for it.
+            let large = jxl_alloc(user, 150 << 20);
+            assert!(!large.is_null() && !memory.refused());
+            assert_eq!(kept(), (0, 0));
+            assert!(jxl_alloc(user, 60 << 20).is_null() && memory.refused());
+            jxl_free(user, large);
+            // Small ones are not kept, and a size past all sense is refused.
+            jxl_free(user, jxl_alloc(user, 100));
+            assert_eq!(kept(), (0, 0));
+            assert!(jxl_alloc(user, usize::MAX - 3).is_null());
+        }
+        assert_eq!(memory.left.load(Ordering::Relaxed), all);
+    }
+}

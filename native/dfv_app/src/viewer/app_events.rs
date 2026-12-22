@@ -254,9 +254,11 @@ pub(super) fn cursor() -> Option<Cursor> {
     .flatten()
 }
 
-/// A file was dropped on the window.
-pub(super) fn dropped(path: PathBuf) {
-    with_app(|a| a.open_path(path, Trigger::Drop));
+/// Files were dropped on the window: the first is opened.
+pub(super) fn dropped(files: Vec<PathBuf>) {
+    if let Some(first) = files.into_iter().next() {
+        with_app(|a| a.open_path(first, Trigger::Drop));
+    }
 }
 
 // ------------------------------------------------------------------ the keys
@@ -450,8 +452,6 @@ mod tests {
         assert!(with_app(|_| ()).is_none() && !paint(), "gone");
     }
 
-    /// The first frame is drawn beside the show (`first.rs`): it is on the
-    /// screen when the show is over, before any message is handled.
     /// Wait until the first frame's own thread has drawn it.
     fn first_drawn() {
         let end = Instant::now() + Duration::from_secs(20);
@@ -461,10 +461,12 @@ mod tests {
         }
     }
 
+    /// The first frame is drawn beside the show (`first.rs`): it is on the
+    /// screen when the show is over, before any message is handled.
     #[test]
     fn the_first_frame_is_there_when_the_window_is() {
         let dir = pictures("first", &[("1.tif", 2000, 1000, RED)]);
-        let v = Viewer::show(Some(dir.join("1.tif")), (900, 641), false, first_drawn);
+        let v = Viewer::show(dir.join("1.tif"), (900, 641), false, first_drawn);
         assert!(v.app(|a| a.first_adopted));
         assert_eq!((v.win.seen(|s| s.paints), v.colour_at(MIDDLE.0, MIDDLE.1)), (1, RED));
         // The 30 ms rule is looked at all the same, for a picture that is late.
@@ -483,7 +485,7 @@ mod tests {
     fn the_first_frame_comes_after_the_window() {
         let dir = pictures("first_late", &[("1.tif", 2000, 1000, RED)]);
         let mut late = None;
-        let v = Viewer::show(Some(dir.join("1.tif")), (900, 641), true, || {
+        let v = Viewer::show(dir.join("1.tif"), (900, 641), true, || {
             first_drawn();
             late = with_app(|a| a.first.take()).unwrap();
         });
@@ -584,13 +586,25 @@ mod tests {
         v.end(dir);
     }
 
+    /// Several files dropped at once: the first is opened.
+    #[test]
+    fn the_first_file_of_a_drop() {
+        let (v, dir) = viewer("drop");
+        dropped(Vec::new());
+        assert!(v.app(|a| a.pending_path.is_none()));
+        dropped(vec![dir.join("2.tif"), dir.join("1.tif")]);
+        v.until_shown("2.tif");
+        assert!(v.app(|a| a.pending_path.is_none()));
+        v.end(dir);
+    }
+
     /// A box comes after the handler that wanted it, as an error over the
     /// window; the picture on screen stays.
     #[test]
     fn a_box_for_a_file_that_will_not_open() {
         let (v, dir) = viewer("box");
         std::fs::write(dir.join("bad.png"), b"\x89PNG\r\n\x1a\nnot a picture").unwrap();
-        dropped(dir.join("bad.png"));
+        dropped(vec![dir.join("bad.png")]);
         v.until("the answer", |a| a.pending_path.is_none());
         let asked = v.win.seen(|s| std::mem::take(&mut s.asked));
         let [Ask::Message { title, text, buttons: Buttons::Ok, error: true }] = &asked[..] else { panic!("{asked:?}") };
@@ -620,7 +634,7 @@ mod tests {
         let v = Viewer::open(Some(dir.join("bad.png")), (900, 641));
         v.until("the steps after the first frame", |a| a.after_first_done);
         assert!(words(&v).starts_with("Can't open bad.png"));
-        dropped(dir.join("cut.gif"));
+        dropped(vec![dir.join("cut.gif")]);
         v.until("the file open", |a| a.picture.is_some());
         v.until("its load's end", |a| a.loaded.is_some());
         let text = words(&v);
@@ -660,7 +674,7 @@ mod tests {
         let kept = previews::cache_path(&file).unwrap();
         previews::store(&kept, &yellow.repeat(300 * 200), 300, 200).unwrap();
         v.app(|a| a.opener.set_hold(true));
-        dropped(file);
+        dropped(vec![file]);
         v.until("the preview", |a| a.waiting.is_some());
         let seen = v.colour_at(MIDDLE.0, MIDDLE.1);
         assert!(seen.iter().zip(yellow).all(|(a, b)| a.abs_diff(b) < 6), "{seen:?} (a JPEG's yellow)");

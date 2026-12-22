@@ -10,6 +10,78 @@ pub fn page() -> usize {
     4096
 }
 
+/// Whether this process can have `bytes` more memory and `spare` besides: by
+/// what Windows has left to promise (memory and page file) and by the limit of
+/// the job the process runs in, if there is one. About 3 us.
+///
+/// Only when Windows has too little left is that much asked for and given back,
+/// which has it make the page file larger if it may (and when the limit is on
+/// all of the job's processes together: what they use, Windows doesn't say).
+/// Always asking would be simpler, but for that moment the other threads would
+/// find nothing.
+pub fn room_for(bytes: usize, spare: usize) -> bool {
+    use windows::Win32::System::JobObjects::*;
+    use windows::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    let wanted = bytes.saturating_add(spare);
+    let mut job = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    let mut used = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    let mut system = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: live structs of the sizes given; no job: this process's own. The
+    // new block of memory is nobody else's, and goes back at once.
+    unsafe {
+        let size = size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+        // (Fails, and leaves no limits, when there is no job.)
+        let _ = QueryInformationJobObject(None, JobObjectExtendedLimitInformation, &raw mut job as *mut _, size, None);
+        let limits = job.BasicLimitInformation.LimitFlags;
+        if limits.contains(JOB_OBJECT_LIMIT_PROCESS_MEMORY)
+            && K32GetProcessMemoryInfo(GetCurrentProcess(), &mut used, used.cb).as_bool()
+            && job.ProcessMemoryLimit.saturating_sub(used.PagefileUsage) < wanted
+        {
+            return false;
+        }
+        let left = GlobalMemoryStatusEx(&mut system).is_ok() && system.ullAvailPageFile >= wanted as u64;
+        if left && !limits.contains(JOB_OBJECT_LIMIT_JOB_MEMORY) {
+            return true;
+        }
+        let p = VirtualAlloc(None, wanted, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        !p.is_null() && VirtualFree(p, 0, MEM_RELEASE).is_ok()
+    }
+}
+
+/// The memory this process can still commit, in bytes, never more than a job
+/// that holds it allows; None when Windows doesn't say. (Its answer to a
+/// request can be a "yes" beyond this, where the paging file grows.)
+pub fn memory() -> Option<u64> {
+    use windows::Win32::System::JobObjects::{
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_JOB_MEMORY,
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    };
+    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut all = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    let mut job = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    let size = size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+    // SAFETY: live structures of the sizes given; no job named: this process's own.
+    let held = unsafe {
+        GlobalMemoryStatusEx(&mut all).ok()?;
+        QueryInformationJobObject(None, JobObjectExtendedLimitInformation, &mut job as *mut _ as *mut _, size, None).is_ok()
+    };
+    let limits = [(JOB_OBJECT_LIMIT_PROCESS_MEMORY, job.ProcessMemoryLimit), (JOB_OBJECT_LIMIT_JOB_MEMORY, job.JobMemoryLimit)];
+    let limit = limits.iter().filter(|(flag, _)| held && job.BasicLimitInformation.LimitFlags.contains(*flag)).map(|l| l.1 as u64).min();
+    let Some(limit) = limit else { return Some(all.ullAvailPageFile) };
+    let mut own = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: this process's pseudo handle and a live structure of the size it says.
+    if !unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut own, own.cb) }.as_bool() {
+        return None;
+    }
+    Some(all.ullAvailPageFile.min(limit.saturating_sub(own.PagefileUsage as u64)))
+}
+
 /// Read into `buf` from byte `at` of `file`: how many bytes came (0 at its end).
 pub fn read_at(file: &File, buf: &mut [u8], at: u64) -> io::Result<usize> {
     match file.seek_read(buf, at) {

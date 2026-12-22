@@ -1,11 +1,12 @@
 //! Encoding while the picture is still decoding (PHASE2_DESIGN §6).
 //!
 //! On the shortest road (level, no colour conversion, the crop's own size)
-//! to JPEG or TIFF, with the picture stored upright, the writer does not wait
-//! for the load: a strip's tasks start as soon as the bands under its rows
-//! (offset by the crop's `y`) are done. JPEG counts its sampled strips first
-//! (the tables need all of them), then encodes; TIFF encodes its strips in
-//! order. The bytes are the ones the writer makes from the finished frame:
+//! to JPEG, TIFF or JPEG XL, with the picture stored upright, the writer does
+//! not wait for the load: a strip's tasks start as soon as the bands under its
+//! rows (offset by the crop's `y`) are done. JPEG counts its sampled strips
+//! first (the tables need all of them), then encodes; TIFF encodes its strips
+//! in order; libjxl waits for the rows of each piece it fetches. The bytes are
+//! the ones the writer makes from the finished frame:
 //!
 //! - steps 3-8 of the decision tree are worked out while the load runs, with
 //!   free memory less the frame bytes not yet written; any other answer is
@@ -27,7 +28,7 @@ use std::time::{Duration, Instant};
 use super::formats::saver;
 use super::geometry::{axis_crop_pixels, is_level, View};
 use super::jpeg::{self, Stop};
-use super::{cancelled, ms_since, steps, target, tiff, wait_for_load, Job, Phases, Refusal, Request, Saved};
+use super::{cancelled, jxl, ms_since, steps, target, tiff, wait_for_load, Job, Phases, Refusal, Request, Saved};
 use crate::available_ram;
 use crate::sink::Frame;
 use crate::store::{Status, Store};
@@ -193,7 +194,7 @@ pub(super) fn try_follow(
     let status = store.status();
     if !req.overlap
         || h.turn != 1
-        || !matches!(req.fmt.key, "jpeg" | "tiff")
+        || !matches!(req.fmt.key, "jpeg" | "tiff" | "jxl")
         || req.dump_pixels.is_some()
         || (frame.width(), frame.height()) != (h.width, h.height)
     {
@@ -222,8 +223,10 @@ pub(super) fn try_follow(
         out_h: s.out_h,
         ppi: s.ppi,
         quality,
+        lossless,
         embed: s.embed,
         note: s.note.clone(),
+        most: s.left(0),
         cancel,
         started: Instant::now(),
         phases: Phases::default(),
@@ -255,6 +258,10 @@ fn follow(store: &Store, frame: &Frame, mut job: Job, crop: (u32, u32, u32, u32)
             job.phases.count_start = times.count_start;
             r
         }
+        "jxl" => {
+            let settings = jxl::Settings::new(job.quality, job.lossless);
+            jxl::write_from(&job.part, &rows, settings, req.threads, job.most, cancel, &|_| ()).map(|()| 0)
+        }
         _ => {
             let options = tiff::options(crop.2, crop.3, req.bigtiff_from);
             tiff::write_from(&job.part, &rows, job.embed, job.ppi, req.threads, &options, cancel)
@@ -275,7 +282,7 @@ fn follow(store: &Store, frame: &Frame, mut job: Job, crop: (u32, u32, u32, u32)
     }
     job.started = Instant::now();
     let refuse = |stop| match req.fmt.key {
-        "jpeg" => jpeg::refusal(stop, cancel),
+        "jpeg" | "jxl" => jpeg::refusal(stop, cancel),
         _ => tiff::refusal(stop, cancel),
     };
     match written {
@@ -307,7 +314,8 @@ mod tests {
     use std::sync::{Arc, OnceLock, Weak};
 
     const W: u32 = 4000;
-    const H: u32 = 2048;
+    /// (Over two of the pieces libjxl fetches, of 2048 rows and a few more.)
+    const H: u32 = 4352;
     const BAND_H: u32 = 128;
 
     fn pixel(y: u32, x: u32) -> [u8; 3] {
@@ -402,7 +410,7 @@ mod tests {
     fn the_same_bytes_with_and_without_following() {
         let d = folder();
         let never = AtomicI32::new(0);
-        for key in ["jpeg", "tiff"] {
+        for key in ["jpeg", "tiff", "jxl"] {
             for box_ in [None, Some([2001.5, 1100.0, 2999.0, 1500.0])] {
                 let (a, b) = (d.join(format!("{key}-a")), d.join(format!("{key}-b")));
                 let followed = save(&request(key, true, box_), &a, &never, slow(3)).map_err(|e| format!("{e:?}")).unwrap();
@@ -427,16 +435,18 @@ mod tests {
     fn rows_drawn_again_after_they_were_read_are_written_again() {
         let d = folder();
         let never = AtomicI32::new(0);
-        for key in ["jpeg", "tiff"] {
+        for key in ["jpeg", "tiff", "jxl"] {
             // At band 8 the road "gives up" and starts again: every band
-            // done before is done once more (the same rows, here).
-            let again: Hook = Box::new(|store, b| {
+            // done before is done once more (the same rows, here). For
+            // libjxl at band 24: it has its first 2056 rows then.
+            let at = if key == "jxl" { 24 } else { 8 };
+            let again: Hook = Box::new(move |store, b| {
                 std::thread::sleep(Duration::from_millis(3));
-                if b == 8 && store.status().resets() == 0 {
+                if b == at && store.status().resets() == 0 {
                     std::thread::sleep(Duration::from_millis(150)); // (strips above are taken)
                     store.status().reset_bands();
-                    for k in 0..8 {
-                        store.status().mark_band(k);
+                    for k in 0..at {
+                        store.status().mark_band(k as usize);
                     }
                 }
                 Ok(())
@@ -454,7 +464,7 @@ mod tests {
     #[test]
     fn the_loads_end_is_the_answer() {
         let d = folder();
-        for key in ["jpeg", "tiff"] {
+        for key in ["jpeg", "tiff", "jxl"] {
             let out = d.join(format!("{key}.out"));
             // A load error: "Couldn't read", the part removed.
             let never = AtomicI32::new(0);

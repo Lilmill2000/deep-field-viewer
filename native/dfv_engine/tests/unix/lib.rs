@@ -23,6 +23,8 @@ pub mod paths;
 mod py_printable;
 #[path = "../../src/reduced.rs"]
 pub mod reduced;
+#[path = "../../src/room.rs"]
+mod room;
 #[path = "../../src/sink.rs"]
 pub mod sink;
 #[path = "../../src/sys/mod.rs"]
@@ -47,7 +49,7 @@ pub const MAX_LEVELS: u32 = 7;
 pub const RAM_SHARE: f64 = 0.6;
 pub const WORK_SHARE: f64 = 0.5;
 
-// What `budget.rs`, `reduced.rs`, `sink.rs` and `work.rs` name of the rest of the engine.
+// What `budget.rs`, `reduced.rs`, `room.rs`, `sink.rs` and `work.rs` name of the rest of the engine.
 
 pub mod sniff {
     pub(crate) fn read_up_to(_: &mut std::fs::File, _: usize, _: &std::path::Path) -> Result<Vec<u8>, crate::Error> {

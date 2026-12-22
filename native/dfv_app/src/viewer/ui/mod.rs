@@ -1,7 +1,14 @@
 //! The controls of the crop and export panel, drawn by the viewer itself
 //! (PHASE6_DESIGN 4.3). A panel is one `Tree` of nodes, and everything reads
-//! that: layout, drawing, clicks, the Tab key and the screen readers. Items V5
-//! and V6 fill the files in, R7 `access`.
+//! that: layout, drawing, clicks, the Tab key and the screen readers.
+//!
+//! Whoever shows a panel calls `layout::place` when the column's size, the
+//! style, words or what is shown have changed, `paint::draw` to draw, and for
+//! events `focus::{pointer, wheel, key, leave, cancel}`, which hand each to the
+//! file of its control and answer with the `Change`s. V5 made that with the
+//! groups, labels, buttons, ticks and radios; the other controls (V6) have
+//! their sizes and their calls already but draw nothing yet; R7 fills `access`
+//! in.
 #![allow(dead_code)] // (until V12)
 
 pub mod access;
@@ -15,6 +22,8 @@ pub mod paint;
 pub mod scroll;
 pub mod slider;
 pub mod style;
+#[cfg(test)]
+mod tests;
 pub mod tip;
 
 use super::render::{BackBuffer, Rect};
@@ -34,7 +43,8 @@ pub enum Control {
     Label,
     Button,
     Tick { on: bool },
-    /// One of several beside each other, of which one is on.
+    /// One of several, of which one is on: those that follow each other in the
+    /// same group with nothing between them.
     Radio { on: bool },
     /// A list to pick from; with `typed`, a number may be typed instead, and
     /// `chosen` is None then.
@@ -52,6 +62,8 @@ pub enum Control {
 pub struct Node {
     pub id: Id,
     pub control: Control,
+    /// What it says. A field, a drop-down, a slider and a progress bar don't
+    /// show it: there it is the name for a screen reader.
     pub words: String,
     /// Shown when the pointer rests on it.
     pub tip: String,
@@ -66,8 +78,37 @@ pub struct Node {
     /// Takes a share of the room left on its line. (A label without words that
     /// does pushes what follows to the right.)
     pub grow: bool,
-    /// Where `layout::place` put it, in client pixels before scrolling.
+    /// Where `layout::place` put it, in client pixels before scrolling; empty
+    /// while it is not shown.
     pub rect: Rect,
+    /// The part of `rect` that is clicked: a group's tick and words, of
+    /// everything else all of it.
+    pub hit: Rect,
+}
+
+impl Node {
+    /// A control that is shown and on, on a line of its own.
+    pub fn new(id: Id, control: Control, words: &str) -> Node {
+        Node {
+            id,
+            control,
+            words: words.into(),
+            tip: String::new(),
+            role: Role::Text,
+            enabled: true,
+            shown: true,
+            inside: None,
+            beside: false,
+            grow: false,
+            rect: Rect::default(),
+            hit: Rect::default(),
+        }
+    }
+
+    /// Whether it does something when clicked, and can have the keyboard.
+    pub fn acts(&self) -> bool {
+        !matches!(self.control, Control::Label | Control::Progress { .. } | Control::Group { on: None })
+    }
 }
 
 /// A panel's nodes, top to bottom, which is also the order of the Tab key.
@@ -81,14 +122,19 @@ pub struct Tree {
     /// The node a button is held down on, or whose list is open.
     pub active: Option<Id>,
     /// In the text of the node with the keyboard, in bytes: where the selection
-    /// begins and where the caret is; the same when nothing is selected.
+    /// begins and where the caret is; the same when nothing is selected. (The
+    /// panel can give that node another text: whoever reads it stays within.)
     pub caret: (usize, usize),
     /// The row under the pointer or the arrow keys in the open list, which Esc
     /// closes without choosing it.
     pub pick: Option<usize>,
+    /// Where the column is shown: the area `layout::place` was given.
+    pub view: Rect,
     /// How far the column is scrolled, and how high it is, in pixels.
     pub scroll: i32,
     pub height: i32,
+    /// The scroll bar is held, this many pixels below its handle's top.
+    pub handle: Option<i32>,
 }
 
 impl Tree {
@@ -98,6 +144,42 @@ impl Tree {
 
     pub fn node_mut(&mut self, id: Id) -> Option<&mut Node> {
         self.nodes.iter_mut().find(|n| n.id == id)
+    }
+
+    /// The place of node `id` in `nodes`.
+    pub fn index(&self, id: Id) -> Option<usize> {
+        self.nodes.iter().position(|n| n.id == id)
+    }
+
+    /// The group node `i` is in. (It stands before `i`: any other `inside` is
+    /// taken for none, so nothing here goes round in circles.)
+    pub fn group_of(&self, i: usize) -> Option<usize> {
+        self.nodes[i].inside.filter(|&g| g < i && matches!(self.nodes[g].control, Control::Group { .. }))
+    }
+
+    /// Whether node `i` is shown, with the groups around it.
+    pub fn seen(&self, i: usize) -> bool {
+        self.nodes[i].shown && self.group_of(i).is_none_or(|g| self.seen(g))
+    }
+
+    /// Whether node `i` is shown and on: not switched off by itself, nor by a
+    /// group around it that is off or unticked.
+    pub fn usable(&self, i: usize) -> bool {
+        let n = &self.nodes[i];
+        let inside = |g: usize| self.usable(g) && self.nodes[g].control != Control::Group { on: Some(false) };
+        n.shown && n.enabled && self.group_of(i).is_none_or(inside)
+    }
+
+    /// A rectangle of a node where it is on the screen now.
+    pub fn scrolled(&self, r: Rect) -> Rect {
+        Rect { y: r.y.saturating_sub(self.scroll), ..r }
+    }
+
+    /// Scroll to `to` pixels from the top, or as far as the column goes. True:
+    /// something moved.
+    pub fn scroll_to(&mut self, to: i32) -> bool {
+        let to = to.min(self.height - self.view.h).max(0);
+        std::mem::replace(&mut self.scroll, to) != to
     }
 }
 

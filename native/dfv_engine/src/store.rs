@@ -20,6 +20,7 @@ use crate::mapped::Reading;
 use crate::messages;
 use crate::paths::{long_path, short_path};
 use crate::planner;
+use crate::raw_preview::RawPreview;
 use crate::sink::{upright_at, upright_size, Frame, RowSink, Upright};
 use crate::sniff::{identify, Kind};
 use crate::work::{run_tasks, run_tasks_in, spread_order, SPREAD};
@@ -59,6 +60,8 @@ pub struct Header {
     /// The pictures `How::page` can name: 1, unless the reader counted more
     /// (a TIFF's pages, F6; a PDF's, F18).
     pub pages: u32,
+    /// What the load is to warn of however it goes: known since the open.
+    pub note: Option<String>,
 }
 
 impl Header {
@@ -83,6 +86,7 @@ impl Header {
             top: 0,
             asked: How::default(),
             pages: 1,
+            note: None,
         }
     }
 
@@ -715,7 +719,7 @@ impl Store {
         }
         if how.camera_preview && how.page == 0 && kind == Some(Kind::Raw) {
             if let Some(p) = crate::raw_preview::find(&file, budget.ram)? {
-                let mut store = Store::open_range(path, p.offset, p.len, budget)?;
+                let mut store = Store::open_preview(path, &p, budget)?;
                 store.header.asked = how;
                 return Ok(store);
             }
@@ -738,21 +742,43 @@ impl Store {
     /// the rules every plan goes through. The header names `path` (the RAW
     /// file), kind JPEG; the turn is the embedded JPEG's own.
     pub fn open_range(path: &Path, offset: u64, len: u64, budget: Budget) -> Result<Store, Error> {
-        let (_, file) = names(path);
-        first_look(&file)?;
+        Store::of_planned(budget, || Store::plan_range(path, offset, len, budget, None))
+    }
+
+    /// `open_range` on the preview found in a camera RAW, upright: a JPEG
+    /// that doesn't name its own turn takes the RAW's.
+    pub fn open_preview(path: &Path, preview: &RawPreview, budget: Budget) -> Result<Store, Error> {
+        Store::of_planned(budget, || Store::plan_preview(path, preview, budget))
+    }
+
+    /// The store of what `plan` plans, with the files it maps.
+    fn of_planned(budget: Budget, plan: impl FnOnce() -> Result<(Header, Plan), Error>) -> Result<Store, Error> {
         let reading = Reading::default();
-        let (header, plan) = reading.run(|| {
-            let data = Arc::new(crate::mapped::Mapped::open_range(&file, offset, len, budget.ram, "JPEG")?);
-            let header = Header::new(path, Kind::Jpeg);
-            let walk = crate::jpeg::segments::read_header(&data);
-            if let Some(planned) = crate::jpeg::parallel::plan_parallel_from(header.clone(), data.clone(), walk.clone())? {
-                return Ok(planned);
-            }
-            crate::jpeg::whole::plan_whole_from(header, data, walk, None)
-        })?;
+        let (header, plan) = reading.run(plan)?;
         let mut store = Store::with_plan(header, plan, budget)?;
         store.reading = reading;
         Ok(store)
+    }
+
+    /// The plan `open_preview` makes a store of.
+    pub(crate) fn plan_preview(path: &Path, preview: &RawPreview, budget: Budget) -> Result<(Header, Plan), Error> {
+        Store::plan_range(path, preview.offset, preview.len, budget, Some(preview))
+    }
+
+    fn plan_range(path: &Path, offset: u64, len: u64, budget: Budget, raw: Option<&RawPreview>) -> Result<(Header, Plan), Error> {
+        let (_, file) = names(path);
+        first_look(&file)?;
+        let data = Arc::new(crate::mapped::Mapped::open_range(&file, offset, len, budget.ram, "JPEG")?);
+        let header = Header::new(path, Kind::Jpeg);
+        let mut walk = crate::jpeg::segments::read_header(&data);
+        if let (Ok(jpeg), Some(raw)) = (&mut walk, raw) {
+            let own = jpeg.facts.turn_given.then_some(jpeg.facts.turn);
+            jpeg.facts.turn = raw.turn(own);
+        }
+        if let Some(planned) = crate::jpeg::parallel::plan_parallel_from(header.clone(), data.clone(), walk.clone())? {
+            return Ok(planned);
+        }
+        crate::jpeg::whole::plan_whole_from(header, data, walk, None)
     }
 
     /// The store for a plan a planner chose, after the rules every plan
@@ -949,6 +975,11 @@ impl Store {
             None => Err(Error::internal("the picture has been loaded already")),
         });
         drop(plan);
+        let result = result.map(|o| match &self.header.note {
+            // (The note says more than a flaw found in the preview it is about.)
+            Some(note) => Outcome { warning: Some(note.clone()), how: self.header.how.clone(), ..o },
+            None => o,
+        });
         self.status.finish(&result, started.elapsed().as_secs_f64());
         result
     }

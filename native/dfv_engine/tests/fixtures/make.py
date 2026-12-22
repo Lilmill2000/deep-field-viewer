@@ -1842,6 +1842,41 @@ def make_small_t17(put, np, Image, imagecodecs):
     put("jxl_lossy_alpha.jxl", enc(alpha, distance=2.0), "lossy RGBA JPEG XL")
     put("jxl_from_jpeg.jxl", imagecodecs.jpegxl_encode_jpeg(pillow(big, "JPEG", quality=85)),
         "a JPEG recompressed into JPEG XL (VarDCT, not XYB)")
+    # P5-4: every sample type, depth and colour description libjxl gives
+    J = imagecodecs.JPEGXL
+    S, P3 = J.TRANSFER_FUNCTION.SRGB, J.PRIMARIES.P3
+    unit, wide = pic.astype(np.float32) / 255, dict(primaries=J.PRIMARIES.BT2100)
+    rgba = alpha.astype(np.float32) / 255
+    levels = lambda a, bits: (a * (2**bits - 1) + 0.5).astype(np.uint8 if bits <= 8 else np.uint16)
+    put("jxl_lossless_4.jxl", enc(levels(unit, 4), lossless=True, bitspersample=4, transfer=S), "lossless 4-bit JPEG XL")
+    put("jxl_lossless_10.jxl", enc(levels(unit, 10), lossless=True, bitspersample=10, transfer=S), "lossless 10-bit JPEG XL")
+    put("jxl_lossless_16_srgb.jxl", enc(levels(unit, 16), lossless=True, transfer=S), "lossless 16-bit JPEG XL tagged sRGB")
+    put("jxl_lossless_la16.jxl", enc(levels(rgba[..., 2:], 16), lossless=True), "lossless 16-bit grey JPEG XL with alpha, linear")
+    put("jxl_lossless_half.jxl", enc(unit.astype(np.float16), lossless=True), "lossless half-float JPEG XL, linear")
+    put("jxl_lossless_float.jxl", enc(unit * 1.2 - 0.1, lossless=True), "lossless float JPEG XL, linear, past 0 and 1")
+    put("jxl_lossless_float_rgba.jxl", enc(rgba, lossless=True, transfer=S), "lossless float RGBA JPEG XL tagged sRGB")
+    put("jxl_lossless_p3.jxl", enc(pic, lossless=True, primaries=P3), "lossless Display P3 JPEG XL: its profile travels")
+    put("jxl_lossless_grey_gamma.jxl", enc(grey, lossless=True, gamma=1 / 1.8), "lossless grey JPEG XL of gamma 1.8")
+    put("jxl_lossless_pq.jxl", enc(levels(unit, 10), lossless=True, bitspersample=10, transfer=J.TRANSFER_FUNCTION.PQ, **wide),
+        "lossless HDR (PQ) JPEG XL: its numbers as they are")
+    put("jxl_lossless_planar.jxl", enc(pic.transpose(2, 0, 1), lossless=True, planar=True, photometric="GRAY"),
+        "lossless grey JPEG XL with two further channels")
+    put("jxl_lossless_anim.jxl", enc(np.stack([pic, pic[::-1], pic[:, ::-1]]), lossless=True), "animated JPEG XL: its first frame")
+    put("jxl_lossless_1x1.jxl", enc(pic[:1, :1], lossless=True), "1 x 1 JPEG XL")
+    put("jxl_lossy_grey.jxl", enc(grey, distance=1.0), "lossy grey JPEG XL")
+    put("jxl_lossy_p3_10.jxl", enc(levels(unit, 10), distance=1.0, bitspersample=10, transfer=S, primaries=P3),
+        "lossy 10-bit Display P3 JPEG XL: libjxl makes it sRGB")
+    put("jxl_lossy_float.jxl", enc(rgba, distance=1.0), "lossy float RGBA JPEG XL, linear")
+    put("jxl_lossy_pq.jxl", enc(levels(unit, 10), distance=1.0, bitspersample=10, transfer=J.TRANSFER_FUNCTION.PQ, **wide),
+        "lossy HDR (PQ) JPEG XL")
+    put("jxl_lossy_hlg.jxl", enc(levels(unit, 10), distance=1.0, bitspersample=10, transfer=J.TRANSFER_FUNCTION.HLG, **wide),
+        "lossy HDR (HLG) JPEG XL")
+    put("jxl_lossy_anim.jxl", enc(np.stack([big, big[::-1]]), distance=1.0), "animated lossy JPEG XL of several groups")
+    for turn in (3, 6, 7):
+        exif = Image.Exif()
+        exif[0x0112] = turn
+        put(f"jxl_from_jpeg_turn{turn}.jxl", imagecodecs.jpegxl_encode_jpeg(pillow(big, "JPEG", quality=85, exif=exif)),
+            f"a JPEG with EXIF orientation {turn} recompressed into JPEG XL")
 
     # -- GIF and WebP (libvips in Python) -------------------------------------------------
     put("gif_photo.gif", pillow(pic, "GIF"), "GIF of a photo (Pillow, adaptive palette)")

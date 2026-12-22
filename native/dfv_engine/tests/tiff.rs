@@ -99,8 +99,7 @@ fn scratch(tag: &str) -> PathBuf {
 /// Fixtures Python reads and the engine leaves for a later reader, with
 /// why: these must give `needs_fallback`, never "can't be opened"
 /// (PHASE5_DESIGN 4.8, the P5-7 notes in 11).
-const LATER: [(&str, &str); 6] = [
-    ("raw_like.nef", "a camera RAW's preview (kind raw)"),
+const LATER: [(&str, &str); 5] = [
     ("tif_lzma_strips.tif", "LZMA: waits on download C2"),
     ("tif_lzma_tall_strip.tif", "LZMA: waits on download C2"),
     ("tif_lzma_planar.tif", "LZMA: waits on download C2"),
@@ -110,7 +109,9 @@ const LATER: [(&str, &str); 6] = [
 
 #[test]
 fn every_tiff_fixture_is_pythons_or_left_for_later() {
-    let list = tiff_fixtures();
+    // raw_like.nef is a camera RAW to both, refused in other words here
+    // (P6-F10: `a_camera_named_tiff_is_a_raw_and_a_plain_one_is_read`).
+    let list: Vec<_> = tiff_fixtures().into_iter().filter(|(n, _)| n != "raw_like.nef").collect();
     let read = fixture::check_all(&list, Kind::Tiff, |name| {
         if LATER.iter().any(|(n, _)| *n == name) {
             Want::Later
@@ -126,7 +127,7 @@ fn every_tiff_fixture_is_pythons_or_left_for_later() {
         "tif_strips2_lzw_p2.tif", "tif_one_strip_none.tif", "tif_grey.tif", "tif_rgba.tif", "tif_rgba_premult.tif",
         "tif_rgb_extra0.tif", "tif_rgb16.tif", "tif_ppi300_icc.tif", "tif_ppi_cm.tif", "tif_cut60.tif",
         "tif_strip_short.tif", "tif_old_lzw.tif", "tif_two_pages.tif", "tif_next_ifd_past_end.tif", "tif_turn6.tif",
-        "raw_like.nef", "plain_tiff_named.nef",
+        "plain_tiff_named.nef",
         // P5-7: what libvips reads, the whole-TIFF read's new layouts, and libtiff's and tifffile's damage.
         "tif_palette1.tif", "tif_palette2_lzw.tif", "tif_palette4_full.tif", "tif_palette4_small_values.tif",
         "tif_palette_grey.tif", "tif_palette16.tif", "tif_palette_unsorted.tif", "tif_palette4.tif",
@@ -583,16 +584,19 @@ fn jpeg_pieces_are_read_as_python_reads_them() {
 }
 
 #[test]
-fn a_camera_named_tiff_is_left_for_later_unread_and_a_plain_one_is_read() {
+fn a_camera_named_tiff_is_a_raw_and_a_plain_one_is_read() {
     let dir = fixtures();
     // NewSubfileType 1 under a .nef name: plain_tiff says no, so identify
-    // says raw, which no planner reads (design §4.6).
+    // says raw, which no planner reads (design §4.6). There is no sensor
+    // data in it: both of RAW's readers refuse it, for good (P6-F10).
     let raw = dir.join("raw_like.nef");
     assert!(!plain_tiff(&raw));
     assert_eq!(identify(&raw).unwrap(), Some(Kind::Raw));
     let e = Store::open(&raw, PLENTY).err().unwrap();
-    assert!(e.needs_fallback);
+    assert!(!e.needs_fallback && e.final_);
     assert_eq!((e.kind, e.reason.as_str()), (ErrorKind::Unreadable, messages::unreadable_kind(Some("camera RAW")).as_str()));
+    #[cfg(windows)]
+    assert!(e.to_string().contains("\n  flashraw: ") && e.to_string().contains("\n  Windows codecs: "), "{e}");
     // A file of kind raw runs no planner at all (the planner's own tests
     // show it with a file that is not there).
     assert!(dfv_engine::planner::array_first(Kind::Raw));

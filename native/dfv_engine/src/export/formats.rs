@@ -60,10 +60,28 @@ impl SaveFormat {
         self.icc && (self.lossless_icc || !lossless)
     }
 
-    /// Bytes the encoder needs for a picture of `raw` bytes, on top of the
-    /// pixels themselves.
-    pub fn working_memory(&self, raw: f64, lossless: bool) -> f64 {
+    /// Bytes the encoder needs for a picture of `raw` bytes on `threads`
+    /// threads, on top of the pixels themselves.
+    pub fn working_memory(&self, raw: f64, lossless: bool, threads: usize) -> f64 {
+        if self.key == "jxl" {
+            return jxl_memory(raw, lossless, threads);
+        }
         raw * if lossless && self.memory_lossless != 0.0 { self.memory_lossless } else { self.memory }
+    }
+}
+
+/// `working_memory` for JPEG XL, as measured (PHASE5_DESIGN 5.4), where
+/// Python's table has 2.3 and 2.5 times the pixels: libjxl works on 2048 x
+/// 2048 pixels at a time, so that a small picture takes many times its size
+/// and a large one hardly more than a middling one. (The most measured, of a
+/// photo and of noise, to within 2%; long thin pictures take much less.)
+fn jxl_memory(raw: f64, lossless: bool, threads: usize) -> f64 {
+    const MB: f64 = 1e6;
+    let threads = threads as f64;
+    if lossless {
+        10.0 * MB + (22.0 * raw).min(260.0 * MB) + 0.6 * raw + 3.0 * MB * threads
+    } else {
+        15.0 * MB + (40.0 * raw).min(415.0 * MB) + 4.0 * MB * threads
     }
 }
 
@@ -117,6 +135,7 @@ pub static SAVE: [SaveFormat; 16] = [
     SaveFormat {
         quality: 90,
         lossless: true,
+        // (Python's; the native writer goes by `jxl_memory`.)
         memory: 2.3,
         memory_lossless: 2.5,
         can_cancel: false,
@@ -330,14 +349,15 @@ pub fn memory_error(fmt: &SaveFormat, width: u64, height: u64, lossless: bool, n
 
 /// `imaging.check_memory`: Err when there isn't the free memory to save a
 /// picture this big in this format. `built`: the picture has to be made
-/// first (resampled, turned or converted). `available_ram`: what
-/// `imaging.available_ram()` says.
+/// first (resampled, turned or converted). `threads`: the export's.
+/// `available_ram`: what `imaging.available_ram()` says.
 pub fn check_memory(
     fmt: &SaveFormat,
     width: u64,
     height: u64,
     lossless: bool,
     built: bool,
+    threads: usize,
     available_ram: u64,
 ) -> Result<(), Error> {
     let raw = width as f64 * height as f64 * 3.0;
@@ -346,7 +366,7 @@ pub fn check_memory(
         return Ok(());
     }
     let held = if built && saver(fmt) == "array" { raw } else { 0.0 };
-    let need = fmt.working_memory(raw, lossless) + held;
+    let need = fmt.working_memory(raw, lossless, threads) + held;
     if over_limit(held) || need > available_ram as f64 * RAM_SHARE {
         return Err(memory_error(fmt, width, height, lossless, need, available_ram));
     }
