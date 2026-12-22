@@ -296,6 +296,8 @@ impl App {
         let ms = t.elapsed().as_secs_f64() * 1e3;
         self.scale_ms += ms;
         self.last_render_ms += ms;
+        #[cfg(unix)]
+        self.look_for_loss();
     }
 
     /// Draw canvas rows `todo` from a tool's pixels in place of the picture's,

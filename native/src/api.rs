@@ -123,6 +123,13 @@ pub fn pool_threads_started() -> usize {
     crate::pool::threads_started()
 }
 
+/// Start every thread of the shared pool now, for a caller whose own threads
+/// start with less than theirs should have (a `nice` value on Linux). Rust
+/// only, not a DLL export.
+pub fn pool_start_all() {
+    crate::pool::want_all();
+}
+
 pub use crate::pool::Lease;
 
 /// The shared pool, lent for `tasks` tasks: threads are started for them

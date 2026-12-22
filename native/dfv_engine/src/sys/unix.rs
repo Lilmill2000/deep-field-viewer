@@ -745,7 +745,7 @@ mod tests {
     fn a_scratch_page_the_disk_has_no_room_for() {
         guard();
         let (page, len) = (page(), 16 * page());
-        let file = nameless(len, None).unwrap();
+        let file = nameless(len).unwrap();
         let prot = libc::PROT_READ | libc::PROT_WRITE;
         // SAFETY: a mapping of our own, used inside its length and given back once.
         unsafe {
@@ -769,7 +769,7 @@ mod tests {
         guard();
         let (row, rows) = (3 * page(), 16);
         let len = row * rows;
-        let file = nameless(len, None).unwrap();
+        let file = nameless(len).unwrap();
         let prot = libc::PROT_READ | libc::PROT_WRITE;
         // SAFETY: a mapping of our own, for one frame that ends before it.
         unsafe {
@@ -796,7 +796,7 @@ mod tests {
     #[test]
     fn a_read_just_past_the_end_of_a_file_cut_short() {
         let len = 2 * page() + 100;
-        let file = nameless(len, None).unwrap();
+        let file = nameless(len).unwrap();
         let p = map(&file, len).unwrap();
         file.set_len(0).unwrap();
         // SAFETY: inside the last page of the mapping, given back once.
@@ -809,7 +809,7 @@ mod tests {
 
     #[test]
     fn a_fault_that_comes_again_and_again_is_not_mended() {
-        let file = nameless(4 * page(), None).unwrap();
+        let file = nameless(4 * page()).unwrap();
         let p = map(&file, 4 * page()).unwrap();
         let m = MAPS.iter().find(|m| m.start.load(Ordering::Relaxed) == p as usize).unwrap();
         assert_eq!((0..2 * FAULTS).filter(|_| mend(m, p as usize + 5)).count(), FAULTS);

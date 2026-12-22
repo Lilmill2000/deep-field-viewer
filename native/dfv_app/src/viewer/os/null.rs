@@ -2,8 +2,8 @@
 //! was given to show, and the tests post events to the viewer and look at its
 //! back buffer. A second window (`Win::second`) is one of these too: `run`
 //! serves it with the viewer's own, and a test tells it of the pointer and the
-//! keys with `hear`. Linux and macOS compile with it until L1.
-#![allow(dead_code)] // (not all of it has a test yet; elsewhere than on Windows until L1)
+//! keys with `hear`.
+#![allow(dead_code)] // (not all of it has a test yet)
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -576,8 +576,12 @@ pub fn dirs() -> Option<Dirs> {
     None
 }
 
-/// This thread gives way to every other from now on.
-pub fn give_way() {}
+/// This thread gives way to every other from now on. (On Linux the tests
+/// look whether it does.)
+pub fn give_way() {
+    #[cfg(target_os = "linux")]
+    super::linux::give_way();
+}
 
 /// Have the system's parts that the first show needs loaded by then.
 pub fn preload() {}

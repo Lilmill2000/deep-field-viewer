@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 
 mod ask;
-#[cfg(any(test, unix))]
+#[cfg(test)]
 pub mod null;
 #[cfg(test)]
 mod null_tests;
@@ -73,15 +73,16 @@ pub use dialogs::ask;
 #[cfg(all(unix, not(test)))]
 #[allow(unused_imports)] // (until V9)
 pub use shell::{open_with_default, reveal};
+// (`self`: the crate has the same name.)
 #[cfg(unix)]
-pub use winit::run;
+pub use self::winit::run;
 #[cfg(all(unix, not(test)))]
-pub use winit::{give_way, loaded_modules, preload, Paint, Win};
+pub use self::winit::{loaded_modules, preload, probe, Paint, Win};
 
 #[cfg(all(target_os = "linux", not(test)))]
-pub use linux::dirs;
+pub use linux::{dirs, give_way};
 #[cfg(all(target_os = "macos", not(test)))]
-pub use mac::dirs;
+pub use mac::{dirs, give_way};
 
 /// What the viewer's own threads tell its window (`Win::post`), and what it
 /// tells itself for after the messages waiting now.

@@ -44,19 +44,21 @@
 //!   kept after a hit (`size_skipped`).
 //! - The worker runs in background mode (`THREAD_MODE_BACKGROUND_BEGIN`:
 //!   lower CPU, I/O and memory priority, for this thread only; else
-//!   `THREAD_PRIORITY_BELOW_NORMAL`). The store's decode workers are the
+//!   `THREAD_PRIORITY_BELOW_NORMAL`; on Linux and macOS as `os::give_way` has
+//!   it, the disk too). The store's decode workers are the
 //!   pool's and keep their priority; they are a quarter of `worker_count()`,
 //!   which counts the usable CPUs.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dfv_engine::{available_ram, worker_count, Budget, Frame, Kind, Store};
 
 use super::bands::Levels;
 use super::colour::Screen;
-use super::folder;
+use super::folder::{self, Listing};
 use super::opener::Opener;
 use super::render::{self, Rect, CANVAS};
 use super::trace;
@@ -115,7 +117,7 @@ pub struct Premade {
 /// One picture held: loaded to the end, its levels built.
 pub struct Entry {
     /// The path as `neighbour` gives it (what paging asks for).
-    pub path: String,
+    pub path: PathBuf,
     pub store: Arc<Store>,
     pub frame: Arc<Frame>,
     pub levels: Option<Arc<Levels>>,
@@ -125,19 +127,28 @@ pub struct Entry {
     pub premade: Option<Premade>,
     /// Frame, levels and pre-made view.
     pub bytes: u64,
-    /// The file as it was when it was read (`stamp`): a file changed or
-    /// gone since is no hit, so a cached picture is never a stale one.
+    /// The file as it was just before it was read (`stamp`): a file changed or
+    /// gone since is no hit, so a cached picture is never a stale one. (None:
+    /// it couldn't be looked at then, and is no hit either.)
     pub stamp: Option<Stamp>,
 }
 
-/// A file's size and last write time (FILETIME ticks).
+/// A file's size and last write time (FILETIME ticks; elsewhere ns).
 pub type Stamp = (u64, u64);
 
 /// The `Stamp` of `path` now; None: it cannot be read (gone).
-pub fn stamp(path: &str) -> Option<Stamp> {
-    use std::os::windows::fs::MetadataExt;
-    let md = std::fs::metadata(dfv_engine::paths::long_path(std::path::Path::new(path))).ok()?;
-    md.is_file().then(|| (md.file_size(), md.last_write_time()))
+pub fn stamp(path: &Path) -> Option<Stamp> {
+    #[cfg(test)]
+    folder::slow::wait(path);
+    let md = std::fs::metadata(dfv_engine::paths::long_path(path)).ok()?;
+    #[cfg(windows)]
+    let at = {
+        use std::os::windows::fs::MetadataExt;
+        md.last_write_time()
+    };
+    #[cfg(unix)]
+    let at = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).unwrap_or_else(|e| e.duration()).as_nanos() as u64;
+    md.is_file().then(|| (md.len(), at))
 }
 
 /// What the cache has done, for the test pipe.
@@ -176,7 +187,7 @@ pub struct Stats {
 }
 
 struct Inflight {
-    path: String,
+    path: PathBuf,
     store: Arc<Store>,
     /// Its load has started.
     decoding: bool,
@@ -187,7 +198,7 @@ struct Inflight {
 #[derive(Default)]
 struct Shared {
     /// The file paged from (the picture on screen) and the canvas; None: idle.
-    current: Option<String>,
+    current: Option<PathBuf>,
     canvas: Option<Canvas>,
     /// +1 at every `drop_all` (and every new `current`): work for an older
     /// generation is thrown away.
@@ -196,7 +207,10 @@ struct Shared {
     dirty: bool,
     entries: Vec<Entry>,
     /// (from, step, to): `to` is the neighbour `step` of `from`.
-    links: Vec<(String, i64, String)>,
+    links: Vec<(PathBuf, i64, PathBuf)>,
+    /// The hit whose file didn't answer in time (`take`): what it was, and
+    /// where its `Stamp` of now comes.
+    late: Option<(PathBuf, Option<Stamp>, folder::Coming<Option<Stamp>>)>,
     inflight: Option<Inflight>,
     running: bool,
     /// The weak-PC rule held at the last `set_current`.
@@ -379,7 +393,7 @@ impl Cache {
     /// step of the page key that led here since the last other open (None:
     /// no page key yet); on a weak PC only that step is prefetched, and
     /// nothing without one.
-    pub fn set_current(&'static self, from: String, canvas: Canvas, key: Option<i64>) {
+    pub fn set_current(&'static self, from: PathBuf, canvas: Canvas, key: Option<i64>) {
         if !self.on() {
             return;
         }
@@ -395,7 +409,7 @@ impl Cache {
                 return;
             }
             let ahead = ahead(key);
-            if g.current.as_deref() != Some(from.as_str()) || g.only != only || g.ahead != ahead {
+            if g.current.as_ref() != Some(&from) || g.only != only || g.ahead != ahead {
                 g.gen += 1;
             }
             g.only = only;
@@ -436,7 +450,10 @@ impl Cache {
     }
 
     /// The entry `step` from `from`, taken out of the cache (a hit), or None.
-    pub fn take(&self, from: &str, step: i64) -> Option<Hit> {
+    /// A file that takes longer than `patience` to look at is shown as it was
+    /// read, and looked at when it answers: then `tell` is called, and
+    /// `late` says whether it has changed.
+    pub fn take(&self, from: &Path, step: i64, patience: Option<Duration>, tell: impl FnOnce() + Send + 'static) -> Option<Hit> {
         if !self.on() {
             return None;
         }
@@ -445,7 +462,10 @@ impl Cache {
         let i = g.entries.iter().position(|e| e.path == to)?;
         // The file as it was read, still (one look at its size and time):
         // else the entry is stale and goes, and the key opens the file anew.
-        if g.entries[i].stamp.is_none() || stamp(&to) != g.entries[i].stamp {
+        let read = g.entries[i].stamp;
+        let file = to.clone();
+        let now = if read.is_none() { Ok(None) } else { folder::look(patience, move || stamp(&file), tell) };
+        if read.is_none() || now.as_ref().is_ok_and(|now| *now != read) {
             let gone = g.entries.swap_remove(i);
             g.links.retain(|(f, s, _)| !(f == from && *s == step));
             g.stats.stale += 1;
@@ -453,6 +473,7 @@ impl Cache {
             drop(gone);
             return None;
         }
+        g.late = now.err().flatten().map(|rx| (to, read, rx));
         let entry = g.entries.swap_remove(i);
         g.stats.hits += 1;
         // The picture paged to is the one on screen from now on: nothing is
@@ -465,11 +486,29 @@ impl Cache {
         Some(Hit { entry })
     }
 
+    /// Whether the picture last given without its look (`take`) turns out
+    /// to be another file by now; `here` is the one on the screen.
+    pub fn late(&self, here: Option<&Path>) -> bool {
+        let mut g = self.lock();
+        let Some((path, read, rx)) = &g.late else { return false };
+        if here == Some(&**path) {
+            let Some(now) = rx.now() else { return false };
+            let now = now.flatten();
+            // (One that is gone stays: it is still the picture that was there.)
+            let changed = now.is_some() && now != *read;
+            g.stats.stale += u64::from(changed);
+            g.late = None;
+            return changed;
+        }
+        g.late = None;
+        false
+    }
+
     /// After a hit: the picture that was on screen (`old`, paged from
     /// `old_path`) is kept as the entry `step` from `from` (the picture now
     /// on screen), if it fits the budget; else it is given back (None:
     /// kept). Entries that are no neighbour of `from` go.
-    pub fn keep_old(&self, from: &str, step: i64, old: Entry) -> Option<Entry> {
+    pub fn keep_old(&self, from: &Path, step: i64, old: Entry) -> Option<Entry> {
         if !self.on() {
             return Some(old);
         }
@@ -495,7 +534,7 @@ impl Cache {
         // Only what is one step from the picture on screen stays; the link
         // the other way is the worker's to find (it lists the folder).
         g.links.retain(|(f, _, _)| f == from);
-        g.links.push((from.to_string(), step, to.clone()));
+        g.links.push((from.into(), step, to.clone()));
         g.entries.retain(|e| e.path == to);
         let limit = available_ram() / RAM_PART;
         g.stats.limit = limit;
@@ -557,13 +596,14 @@ impl Cache {
     }
 
     pub fn report(&self) -> Report {
+        let text = |p: &Path| p.to_string_lossy().into_owned();
         let g = self.lock();
         Report {
             on: self.on(),
-            entries: g.entries.iter().map(|e| (e.path.clone(), e.bytes, e.premade.as_ref().map(|p| p.canvas))).collect(),
+            entries: g.entries.iter().map(|e| (text(&e.path), e.bytes, e.premade.as_ref().map(|p| p.canvas))).collect(),
             bytes: g.held(),
-            inflight: g.inflight.as_ref().map(|f| (f.path.clone(), f.decoding)),
-            current: g.current.clone(),
+            inflight: g.inflight.as_ref().map(|f| (text(&f.path), f.decoding)),
+            current: g.current.as_deref().map(text),
             running: g.running,
             weak: g.weak,
             only: g.only,
@@ -591,13 +631,15 @@ impl Cache {
 
     // -------------------------------------------------------------- the worker
 
-    fn run(&'static self) {
+    /// The worker gives way to everything else from now on. True: Windows'
+    /// background mode (P4-11), which is lower CPU, I/O and memory priority for
+    /// this thread only (allowed for the calling thread's handle alone); if
+    /// Windows refuses it, below normal as before. The thread never leaves it.
+    #[cfg(windows)]
+    fn give_way() -> bool {
         use windows::Win32::System::Threading::{
             GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_PRIORITY_BELOW_NORMAL,
         };
-        // Background mode (P4-11): lower CPU, I/O and memory priority for this
-        // thread only (allowed for the calling thread's handle alone); if
-        // Windows refuses it, below normal as before. The thread never leaves it.
         // SAFETY: this thread's own pseudo-handle.
         let background = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) }.is_ok();
         if !background {
@@ -606,6 +648,17 @@ impl Cache {
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
         }
+        background
+    }
+
+    #[cfg(unix)]
+    fn give_way() -> bool {
+        super::os::give_way();
+        true
+    }
+
+    fn run(&'static self) {
+        let background = Cache::give_way();
         self.lock().background = background;
         loop {
             let (gen, current, canvas, only, ahead) = {
@@ -633,10 +686,11 @@ impl Cache {
     /// Prefetch the next, then the previous picture of `from` (`only`: just
     /// the one step, the weak-PC rule; `ahead`: the paging direction). True
     /// when the pass ran to its end (nothing else was asked for meanwhile).
-    fn pass(&self, gen: u64, from: &str, canvas: Canvas, only: Option<i64>, ahead: i64) -> bool {
+    fn pass(&self, gen: u64, from: &Path, canvas: Canvas, only: Option<i64>, ahead: i64) -> bool {
         let wanted = |step: i64| only.is_none_or(|o| o == step);
-        let next = wanted(1).then(|| folder::neighbour(from, 1, &folder::READ_EXTS)).flatten().filter(|p| p != from);
-        let prev = wanted(-1).then(|| folder::neighbour(from, -1, &folder::READ_EXTS)).flatten().filter(|p| p != from);
+        let beside = Listing::beside(from);
+        let at = |step: i64| beside.as_ref().filter(|_| wanted(step))?.step(from, step).filter(|p| p != from);
+        let (next, prev) = (at(1), at(-1));
         {
             let mut g = self.lock();
             if g.gen != gen {
@@ -645,10 +699,10 @@ impl Cache {
             g.links.clear();
             for (step, to) in [(1, &next), (-1, &prev)] {
                 if let Some(to) = to {
-                    g.links.push((from.to_string(), step, to.clone()));
+                    g.links.push((from.into(), step, to.clone()));
                 }
             }
-            let keep: Vec<&String> = [&next, &prev].into_iter().flatten().collect();
+            let keep: Vec<&PathBuf> = [&next, &prev].into_iter().flatten().collect();
             let gone: Vec<Entry> = {
                 let (stay, gone): (Vec<Entry>, Vec<Entry>) =
                     std::mem::take(&mut g.entries).into_iter().partition(|e| keep.contains(&&e.path));
@@ -660,7 +714,7 @@ impl Cache {
         }
         // (In a folder of two files the one ahead is also the one behind.)
         let next_ahead = if ahead < 0 { prev.clone() } else { next.clone() };
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: Vec<PathBuf> = Vec::new();
         for to in [next, prev].into_iter().flatten() {
             if seen.contains(&to) {
                 continue;
@@ -723,8 +777,8 @@ impl Cache {
         }
     }
 
-    fn prefetch(&self, gen: u64, path: &str, canvas: Canvas, ahead: bool) {
-        let file = dfv_engine::paths::long_path(std::path::Path::new(path));
+    fn prefetch(&self, gen: u64, path: &Path, canvas: Canvas, ahead: bool) {
+        let file = dfv_engine::paths::long_path(path);
         // Taken before anything is read: a change while it is read makes it stale.
         let Some(stamped) = stamp(path) else {
             self.lock().stats.refused += 1;
@@ -735,7 +789,7 @@ impl Cache {
             return;
         }
         let quarter = workers();
-        let opened = std::panic::catch_unwind(|| Store::open_held(std::path::Path::new(path), Budget { ram: dfv_engine::budget::ram_for_an_open(), workers: quarter }));
+        let opened = std::panic::catch_unwind(|| Store::open_held(path, Budget { ram: dfv_engine::budget::ram_for_an_open(), workers: quarter }));
         let store = match opened {
             Ok(Ok(s)) => Arc::new(s),
             _ => {
@@ -773,14 +827,14 @@ impl Cache {
                 g.stats.over_budget += 1;
                 return;
             }
-            g.inflight = Some(Inflight { path: path.to_string(), store: store.clone(), decoding: false, bytes: need });
+            g.inflight = Some(Inflight { path: path.into(), store: store.clone(), decoding: false, bytes: need });
         }
         // Test only: `delay_ms`, and the opener's `linger` (every load sleeps
         // first), before the load starts (a prefetch told to stop meanwhile
         // never loads).
         let delay = self.delay_ms.load(Ordering::Acquire).max(self.opener.linger_ms());
         if delay > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(delay));
+            std::thread::sleep(Duration::from_millis(delay));
         }
         let made = self.load(gen, path, store.clone(), colour, canvas, quarter, need, stamped);
         let mut g = self.lock();
@@ -810,7 +864,7 @@ impl Cache {
     fn load(
         &self,
         gen: u64,
-        path: &str,
+        path: &Path,
         store: Arc<Store>,
         colour: Option<Arc<Screen>>,
         canvas: Canvas,
@@ -857,13 +911,204 @@ impl Cache {
             return Ok(None);
         }
         let Some(premade) = make_view(&store, &frame, levels.as_deref(), colour.as_deref(), canvas, workers) else { return Err(()) };
-        Ok(Some(Entry { path: path.to_string(), store, frame, levels, colour, times, premade: Some(premade), bytes, stamp: Some(stamp) }))
+        Ok(Some(Entry { path: path.into(), store, frame, levels, colour, times, premade: Some(premade), bytes, stamp: Some(stamp) }))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::app_events::key;
+    use super::super::app_start::{pictures, Viewer};
+    use super::super::opener::Trigger;
+    use super::super::os::{Key, Mods};
     use super::*;
+
+    const NONE: Mods = Mods { shift: false, ctrl: false };
+
+    fn reads_ahead() -> bool {
+        // (A weak PC reads nothing ahead when a picture is opened.)
+        !weak_pc() || Some(eprintln!("this PC is weak now: not looked at")).is_none()
+    }
+
+    /// The picture `file`, 90 x 60 of one colour. (No TIFF: those stay in use.)
+    fn paint(file: &Path, colour: [u8; 3]) {
+        std::fs::write(file, [b"P6 90 60 255\n".to_vec(), colour.repeat(90 * 60)].concat()).unwrap();
+    }
+
+    /// Until `n` pictures are held and nothing more is on its way.
+    fn until_held(v: &Viewer, n: usize) {
+        v.until("the pictures ahead", |a| {
+            let g = a.cache.lock();
+            g.entries.len() == n && !g.dirty && g.inflight.is_none() && g.entries.iter().all(|e| e.premade.is_some())
+        });
+    }
+
+    /// Paging to what has been read ahead: shown in the key's own handler,
+    /// the one left kept, and one that has changed on the disk read anew.
+    #[test]
+    fn the_next_picture_is_there() {
+        if !reads_ahead() {
+            return;
+        }
+        let dir = pictures("ahead", &[("1.tif", 90, 60, [200, 0, 0]), ("2.tif", 90, 60, [0, 200, 0]), ("4.tif", 90, 60, [9, 9, 9])]);
+        paint(&dir.join("3.ppm"), [0, 0, 200]);
+        let v = Viewer::open_ahead(dir.join("1.tif"), (300, 241));
+        v.until_shown("1.tif");
+        until_held(&v, 2);
+        for (k, name, colour) in [(Key::PageDown, "2.tif", [0, 200, 0]), (Key::PageDown, "3.ppm", [0, 0, 200]), (Key::PageUp, "2.tif", [0, 200, 0])] {
+            assert!(key(v.win, k, NONE, false));
+            assert_eq!(v.colour_at(150, 120), colour, "{name}: at once");
+            v.until_shown(name);
+            until_held(&v, 2);
+        }
+        let stats = |v: &Viewer| v.app(|a| a.cache.report().stats);
+        assert_eq!((stats(&v).hits, stats(&v).stale, stats(&v).violations), (3, 0, 0));
+        paint(&dir.join("3.ppm"), [1, 2, 3]);
+        assert!(key(v.win, Key::PageDown, NONE, false));
+        v.until_shown("3.ppm");
+        assert_eq!(v.colour_at(150, 120), [1, 2, 3]);
+        assert_eq!((stats(&v).hits, stats(&v).stale), (3, 1));
+        v.end(dir);
+    }
+
+    /// A picture saved anew by another program is read anew: while it was on the
+    /// screen, and in the same second as before.
+    #[test]
+    fn a_picture_changed_on_the_disk() {
+        if !reads_ahead() {
+            return;
+        }
+        let dir = pictures("changed", &[]);
+        let file = |n: u32| dir.join(format!("{n}.ppm"));
+        let save = |n: u32, colour, ms: u64| {
+            paint(&file(n), colour);
+            let at = std::time::UNIX_EPOCH + Duration::from_millis(1_700_000_000_100 + ms);
+            std::fs::File::options().write(true).open(file(n)).unwrap().set_modified(at).unwrap();
+        };
+        for (n, colour) in [(1, [200, 0, 0]), (2, [0, 200, 0]), (3, [0, 0, 200])] {
+            save(n, colour, 0);
+        }
+        let v = Viewer::open_ahead(file(1), (300, 241));
+        v.until_shown("1.ppm");
+        until_held(&v, 2);
+        save(1, [1, 2, 3], 1);
+        let to = |k: Key, name: &str| {
+            assert!(key(v.win, k, NONE, false));
+            v.until_shown(name);
+            until_held(&v, 2);
+            let stats = v.app(|a| a.cache.report().stats);
+            (v.colour_at(150, 120), stats.hits, stats.stale)
+        };
+        assert_eq!(to(Key::PageDown, "2.ppm"), ([0, 200, 0], 1, 0));
+        assert_eq!(to(Key::PageUp, "1.ppm"), ([1, 2, 3], 1, 1), "not as it was read");
+        save(2, [4, 5, 6], 1);
+        assert_eq!(to(Key::PageDown, "2.ppm"), ([4, 5, 6], 1, 2));
+        // What hasn't changed is there at once.
+        assert_eq!(to(Key::PageUp, "1.ppm"), ([1, 2, 3], 2, 2));
+        v.end(dir);
+    }
+
+    /// A file on a slow network is shown as it was read, without waiting; that
+    /// it has changed since is seen once it answers.
+    #[test]
+    fn a_slow_file_is_shown_and_then_looked_at() {
+        if !reads_ahead() {
+            return;
+        }
+        let dir = pictures("lateness", &[("1.tif", 90, 60, [200, 0, 0]), ("2.tif", 90, 60, [0, 200, 0])]);
+        paint(&dir.join("3.ppm"), [0, 0, 200]);
+        let v = Viewer::open_ahead(dir.join("1.tif"), (300, 241));
+        v.until_shown("1.tif");
+        until_held(&v, 2);
+        let long = Duration::from_secs(1);
+        folder::slow::set(&dir, Some(long));
+        let t = Instant::now();
+        assert!(key(v.win, Key::PageDown, NONE, false));
+        assert_eq!(v.colour_at(150, 120), [0, 200, 0]);
+        assert!(t.elapsed() < long / 2, "{:?}", t.elapsed());
+        v.until("its look", |a| a.cache.lock().late.is_none());
+        assert_eq!(v.app(|a| (a.cache.report().stats.hits, a.cache.report().stats.stale, a.pending_path.is_some())), (1, 0, false));
+        folder::slow::set(&dir, None);
+        v.until_shown("2.tif");
+        until_held(&v, 2);
+        paint(&dir.join("3.ppm"), [1, 2, 3]);
+        folder::slow::set(&dir, Some(long));
+        assert!(key(v.win, Key::PageDown, NONE, false));
+        assert_eq!(v.colour_at(150, 120), [0, 0, 200], "as it was read");
+        v.until("the file as it is now", |a| a.cache.report().stats.stale == 1);
+        folder::slow::set(&dir, None);
+        v.until("it opened anew", |a| a.pending_path.is_none());
+        v.until_shown("3.ppm");
+        assert_eq!(v.colour_at(150, 120), [1, 2, 3]);
+        v.end(dir);
+    }
+
+    /// The picture asked for comes first: what is being read ahead is told to
+    /// stop, and its thread has less of the processor all along (Linux: that is
+    /// looked at; Windows' background mode is asked for the same way).
+    #[test]
+    fn reading_ahead_gives_way() {
+        if !reads_ahead() {
+            return;
+        }
+        let dir = pictures("yield", &[("1.tif", 90, 60, [200, 0, 0]), ("2.tif", 90, 60, [0, 200, 0]), ("3.tif", 90, 60, [0, 0, 200]), ("4.tif", 90, 60, [9, 9, 9])]);
+        let v = Viewer::open_ahead(dir.join("1.tif"), (300, 241));
+        // It has the next picture open, and waits a long time before it reads it.
+        v.app(|a| a.cache.set_delay(3_000));
+        v.until("reading ahead", |a| a.cache.report().inflight.is_some());
+        assert!(v.app(|a| a.cache.report().background));
+        #[cfg(target_os = "linux")]
+        {
+            // (And those of other tests.)
+            let all = nice("dfv-prefetch");
+            assert!(!all.is_empty() && all.iter().all(|n| *n == 10), "{all:?}");
+        }
+        let store = v.app(|a| a.cache.lock().inflight.as_ref().map(|f| f.store.clone())).unwrap();
+        v.app(|a| a.open_path(dir.join("3.tif"), Trigger::Open));
+        assert!(store.status().cancelled());
+        v.until_shown("3.tif");
+        let r = v.app(|a| a.cache.report());
+        assert_eq!((r.stats.cancelled, r.stats.made, store.status().done()), (1, 0, false));
+        drop(store);
+        v.app(|a| a.cache.set_delay(0));
+        v.until("its end", |a| a.cache.report().inflight.is_none());
+        v.end(dir);
+    }
+
+    /// The `nice` values of the threads whose names start so.
+    #[cfg(target_os = "linux")]
+    fn nice(name: &str) -> Vec<i32> {
+        let of = |t: u32| {
+            let stat = std::fs::read_to_string(format!("/proc/self/task/{t}/stat")).ok()?;
+            stat[stat.rfind(')')? + 1..].split_whitespace().nth(16)?.parse().ok()
+        };
+        super::super::steps::threads_now().iter().filter(|t| t.1.starts_with(name)).filter_map(|t| of(t.0)).collect()
+    }
+
+    /// The threads that decode for reading ahead decode what the user asks for, too:
+    /// they give way to nobody. (In a process of its own: here nothing else has
+    /// started them.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_shared_threads_do_not_give_way() {
+        if !super::super::steps::alone("viewer::cache::tests::the_shared_threads_do_not_give_way") || !reads_ahead() {
+            return;
+        }
+        let dir = pictures("shared", &[("1.tif", 90, 60, [200, 0, 0])]);
+        std::fs::write(dir.join("2.ppm"), [b"P6 6000 4000 255\n".to_vec(), [0, 200, 0].repeat(6000 * 4000)].concat()).unwrap();
+        let v = Viewer::open_ahead(dir.join("1.tif"), (900, 641));
+        v.until_shown("1.tif");
+        until_held(&v, 1);
+        assert_eq!(nice("dfv-prefetch"), [10]);
+        let shared = nice("dfv-core-");
+        println!("{} shared threads: {shared:?}", shared.len());
+        assert_eq!(shared, vec![0; dfv_core::api::pool_threads()]);
+        assert!(key(v.win, Key::PageDown, NONE, false));
+        v.until_shown("2.ppm");
+        assert!(nice("dfv-").iter().filter(|n| **n != 0).count() <= 2, "reading ahead, and writing a preview");
+        assert_eq!(nice("dfv-core-"), shared);
+        v.end(dir);
+    }
 
     #[test]
     fn picture_bytes_count_the_frame_and_every_level() {
@@ -898,9 +1143,10 @@ mod tests {
     /// The worker's own pass over a folder of HEIC files, no window: only
     /// the file ahead is opened and kept; on a weak PC's one step too.
     #[test]
+    #[cfg_attr(not(windows), ignore = "HEIC comes there with F11")]
     fn a_pass_takes_the_heic_ahead_and_no_other() {
-        let data = std::env::var_os("DFV_BENCH_DATA").map(std::path::PathBuf::from);
-        let data = data.unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../dfv-bench-data"));
+        let data = std::env::var_os("DFV_BENCH_DATA").map(PathBuf::from);
+        let data = data.unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../dfv-bench-data"));
         let photo = data.join("corpus/open/photo_heic/photo.heic");
         if !photo.is_file() {
             eprintln!("photo.heic not in the corpus: skipped");
@@ -908,24 +1154,18 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("dfv-ahead-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let file = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        let file = |n: &str| dir.join(n);
         for n in ["1.heic", "2.heic", "3.heic"] {
             std::fs::copy(&photo, file(n)).unwrap();
         }
         let canvas = Canvas { w: 300, h: 200, dpi: 96 };
         let opener = super::super::opener::get();
         for (only, step, kept, skipped) in [(None, 1, "3.heic", 1), (None, -1, "1.heic", 1), (Some(-1), -1, "1.heic", 0)] {
-            let cache = Cache {
-                shared: Mutex::new(Shared::default()),
-                changed: Condvar::new(),
-                opener,
-                on: AtomicBool::new(true),
-                delay_ms: AtomicU64::new(0),
-            };
+            let cache = Cache::new(opener, true);
             assert!(cache.pass(0, &file("2.heic"), canvas, only, step));
             let r = cache.report();
-            let held: Vec<&String> = r.entries.iter().map(|e| &e.0).collect();
-            assert_eq!(held, [&file(kept)], "{only:?} {step}");
+            let held: Vec<PathBuf> = r.entries.iter().map(|e| PathBuf::from(&e.0)).collect();
+            assert_eq!(held, [file(kept)], "{only:?} {step}");
             assert_eq!((r.stats.made, r.stats.kinds_skipped), (1, skipped), "{only:?} {step}");
         }
         std::fs::remove_dir_all(&dir).unwrap();

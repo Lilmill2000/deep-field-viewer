@@ -221,24 +221,79 @@ impl App {
             return false;
         }
         let at = trace::now();
-        let here = self
-            .pending_path
-            .clone()
-            .or_else(|| self.paging_from.clone())
-            .or_else(|| self.picture.as_ref().map(|p| p.store.header().path.clone()));
-        let Some(here) = here else { return false };
-        let from = here.to_string_lossy().into_owned();
+        let Some(here) = self.paging_here() else { return false };
+        if self.looking.more(&here, step, trigger) {
+            return false; // (its folder hasn't answered yet)
+        }
+        let win = self.win;
+        let tell = move || {
+            win.post(Msg::Opened);
+        };
         if self.pending_path.is_none() && self.waiting.is_none() && self.after_first_done && self.buf.is_some() {
-            if let Some(hit) = self.cache.take(&from, step) {
+            if let Some(hit) = self.cache.take(&here, step, folder::patience(), tell) {
                 self.page_key = Some(step);
                 return self.show_hit(hit.entry, at, trigger, here, step);
             }
         }
-        if let Some(target) = folder::neighbour(&from, step, &folder::READ_EXTS) {
-            self.open_path(PathBuf::from(target), trigger);
-            self.page_key = Some(step);
+        if let Some(next) = self.looking.next(folder::patience(), &here, step, trigger, tell) {
+            self.open_next(next);
         }
         false
+    }
+
+    /// The file the next page key steps from.
+    fn paging_here(&self) -> Option<PathBuf> {
+        let shown = || self.picture.as_ref().map(|p| p.store.header().path.clone());
+        self.pending_path.clone().or_else(|| self.paging_from.clone()).or_else(shown)
+    }
+
+    fn open_next(&mut self, next: folder::Next) {
+        self.open_path(next.path, next.trigger);
+        self.page_key = Some(next.step);
+    }
+
+    /// What a slow folder or file has answered in the end.
+    fn answered_late(&mut self) {
+        let here = self.paging_here();
+        if let Some(next) = self.looking.came(here.as_deref()) {
+            self.open_next(next);
+        } else if self.cache.late(here.as_deref()) {
+            if let Some(path) = here {
+                self.open_path(path, Trigger::Open);
+            }
+        }
+        #[cfg(unix)]
+        self.open_lost();
+    }
+
+    /// After a drawing: a picture shown straight from its file is black where
+    /// another program has cut the file short since. (On Windows none can, while
+    /// it is shown.)
+    #[cfg(unix)]
+    pub(super) fn look_for_loss(&mut self) {
+        let Some(p) = self.picture.as_mut().filter(|p| p.lost != Some(true)) else { return };
+        if dfv_engine::sys::broken(p.frame.as_ptr()) {
+            p.lost = Some(false);
+            // (`open_lost`, once this drawing is over.)
+            self.win.post(Msg::Opened);
+        }
+    }
+
+    /// The file of such a picture is opened anew, once: what it holds now is
+    /// shown, or why it can't be, and then the line says what became of the picture.
+    #[cfg(unix)]
+    fn open_lost(&mut self) {
+        if self.pending_path.is_some() || self.tools.busy() {
+            return; // (The next drawing asks again.)
+        }
+        let Some(p) = self.picture.as_mut().filter(|p| p.lost == Some(false)) else { return };
+        p.lost = Some(true);
+        let h = p.store.header();
+        let (path, page) = (h.path.clone(), h.asked.page);
+        self.loaded_note = words::cut_short(&base_name(&path));
+        self.settle(self.loaded_note.clone());
+        self.open(path, Trigger::Open, page);
+        self.refresh_chrome(false);
     }
 
     /// A picture the cache holds may be kept there (the one replaced by a
@@ -289,17 +344,17 @@ impl App {
             }
             None => None,
         };
-        let path = PathBuf::from(&e.path);
-        self.request = Some(Request { token, trigger, file: e.path.clone(), at });
+        let file = e.path.to_string_lossy().into_owned();
+        self.request = Some(Request { token, trigger, file: file.clone(), at });
         self.pending_path = None;
-        self.paging_from = Some(path);
+        self.paging_from = Some(e.path);
         self.pending_preview = None;
         self.waiting = None;
         let seq = self.take_seq();
         self.shot = Some(Shot {
             seq,
             trigger,
-            file: e.path.clone(),
+            file,
             key_pressed: Some(at),
             // Nothing was read or decoded for this open: it was done ahead.
             decode_started: at,
@@ -323,6 +378,7 @@ impl App {
             frame: e.frame,
             token,
             times: e.times,
+            stamp: e.stamp,
             asked_at: at,
             levels: e.levels,
             builder: None,
@@ -335,6 +391,8 @@ impl App {
             raw: opener::Raw::No,
             real_asked: false,
             real_failed: false,
+            #[cfg(unix)]
+            lost: None,
         });
         self.drop_picture_tools();
         let canvas = self.cache_canvas();
@@ -404,11 +462,12 @@ impl App {
         }
         self.chrome.texts.bar = chrome::LoadBar::default();
         self.refresh_chrome(false);
-        let from = self.paging_from.as_ref().map(|p| p.to_string_lossy().into_owned());
-        if let (Some(o), Some(op), Some(from)) = (old.filter(|o| o.store.header().top == 0), old_path, from.clone()) {
+        let from = self.paging_from.clone();
+        if let (Some(o), Some(op), Some(from)) = (old.filter(|o| o.store.header().top == 0), old_path, from) {
             let bytes = cache::picture_bytes(o.store.header().width, o.store.header().height, o.levels.as_ref().map_or(0, |l| if l.wanted() { l.deepest } else { 0 }));
             let entry = cache::Entry {
-                path: op.to_string_lossy().into_owned(),
+                path: op,
+                stamp: o.stamp,
                 store: o.store.clone(),
                 frame: o.frame.clone(),
                 levels: o.levels.clone(),
@@ -417,8 +476,6 @@ impl App {
                 // Its view is made by the worker (below normal priority).
                 premade: None,
                 bytes,
-                // (As the file is now: it was read a moment ago.)
-                stamp: cache::stamp(&op.to_string_lossy()),
             };
             if self.cache.keep_old(&from, -step, entry).is_some() {
                 self.opener.retire(&o.store);
@@ -440,26 +497,34 @@ impl App {
         if p.raw == opener::Raw::Preview || st.error().is_some() || st.cancelled() || self.fail_text.is_some() {
             return;
         }
-        let Some(from) = self.paging_from.as_ref().map(|p| p.to_string_lossy().into_owned()) else { return };
+        let Some(from) = self.paging_from.clone() else { return };
         let canvas = self.cache_canvas();
         self.cache.set_current(from, canvas, self.page_key);
     }
 
     /// Where the open dialog starts (`choose_image`): the folder of the
     /// picture being opened or shown, else Documents.
-    pub(super) fn dialog_folder(&self) -> String {
+    pub(super) fn dialog_folder(&self) -> PathBuf {
         let here = self.pending_path.clone().or_else(|| self.picture.as_ref().map(|p| p.store.header().path.clone()));
-        match here {
+        #[cfg(windows)]
+        return match here {
             Some(h) => folder::split(&h.to_string_lossy()).0,
             None => {
                 let home = std::env::var("USERPROFILE").unwrap_or_default();
                 folder::join(&home, "Documents")
             }
         }
+        .into();
+        #[cfg(unix)]
+        here.as_deref().and_then(std::path::Path::parent).map_or_else(
+            || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Documents"),
+            PathBuf::from,
+        )
     }
 
     /// What the opener has handed over (`_take` / `_opened`).
     pub(super) fn on_opened(&mut self) -> bool {
+        self.answered_late();
         let mut now = false;
         for o in self.opener.take() {
             let ok = o.result.is_ok();
@@ -692,6 +757,7 @@ impl App {
             frame: l.frame,
             token,
             times: l.times,
+            stamp: l.stamp,
             asked_at: req.at,
             levels: None,
             builder: None,
@@ -704,6 +770,8 @@ impl App {
             raw,
             real_asked: false,
             real_failed: false,
+            #[cfg(unix)]
+            lost: None,
         });
         self.drop_picture_tools();
         self.opener.set_held(self.held_bytes());
@@ -933,5 +1001,51 @@ impl App {
         } else {
             self.late_boxes.push(text);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::super::app_start::{pictures, tiff, Viewer};
+    use super::super::os::{Ask, Key, Mods};
+    use super::*;
+
+    /// A picture shown straight from its file, which another program cuts
+    /// short: at the next drawing the file is opened anew. Is the file whole
+    /// again by then, what it holds now is shown; else it is said that it is gone.
+    #[test]
+    fn a_file_cut_short_while_it_is_shown() {
+        let (red, blue) = ([200, 0, 0], [0, 0, 200]);
+        let dir = pictures("cut", &[("1.tif", 900, 600, red)]);
+        let file = dir.join("1.tif");
+        let v = Viewer::open(Some(file.clone()), (300, 241));
+        v.until_shown("1.tif");
+        let (first, line) = v.app(|a| (a.picture.as_ref().unwrap().token, a.chrome.texts.msg.clone()));
+        assert!(line.starts_with("Loaded 900"), "{line}");
+        let cut = || std::fs::File::options().write(true).open(&file).unwrap().set_len(5000).unwrap();
+        let one = || super::super::app_events::key(v.win, Key::Char('1'), Mods { shift: false, ctrl: false }, false);
+        // A drawing comes while the file is being written.
+        cut();
+        v.app(|a| a.redraw());
+        std::fs::write(&file, tiff(900, 600, |_, _| blue)).unwrap();
+        v.until("the file opened anew", |a| a.picture.as_ref().is_some_and(|p| p.token > first));
+        v.until_shown("1.tif");
+        assert_eq!((v.colour_at(150, 120), v.app(|a| a.chrome.texts.msg.starts_with("Loaded 900"))), (blue, true));
+        assert!(v.win.seen(|s| s.asked.is_empty()));
+        // It stays as it is, cut.
+        let second = v.app(|a| a.picture.as_ref().unwrap().token);
+        cut();
+        assert!(one());
+        v.until("the answer", |a| a.opener.token() > second && a.pending_path.is_none());
+        let asked = v.win.seen(|s| std::mem::take(&mut s.asked));
+        let [Ask::Message { text, .. }] = &asked[..] else { panic!("{asked:?}") };
+        assert!(text.starts_with("Can't open 1.tif"), "{text}");
+        assert_eq!(v.app(|a| a.chrome.texts.msg.clone()), words::cut_short("1.tif"));
+        // Once: the next drawings ask nothing.
+        assert!(one());
+        v.app(|a| a.redraw());
+        v.win.run(Duration::from_millis(200), || false);
+        assert_eq!(v.app(|a| (a.opener.token(), a.chrome.texts.msg.clone())), (second + 1, words::cut_short("1.tif")));
+        v.end(dir);
     }
 }

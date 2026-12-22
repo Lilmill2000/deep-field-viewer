@@ -30,6 +30,22 @@ fn typed(first: Option<OsString>) -> String {
     }
 }
 
+/// The viewer was started where there is no screen (Linux and macOS: over ssh,
+/// say, or in a container). `why`: the system's own words.
+#[cfg(unix)]
+#[cfg_attr(test, allow(dead_code))]
+pub fn no_screen(why: &str) -> String {
+    let p = program();
+    format!("{p}: there is no screen here to show a picture on ({why}). To convert pictures {p} needs none: see {p} --help.")
+}
+
+/// The screen is there, but gives no window.
+#[cfg(unix)]
+#[cfg_attr(test, allow(dead_code))]
+pub fn no_window(why: &str) -> String {
+    format!("{}: the window can't be opened ({why})", program())
+}
+
 /// The whole usage error line (exit 2, stderr).
 pub fn usage(problem: &str) -> String {
     let p = program();

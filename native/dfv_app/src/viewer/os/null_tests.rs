@@ -10,7 +10,8 @@
 //! one pixel out of place are off by far more). That would hide another colour
 //! of them, so a pixel of exactly their colour must be among them. Linux and
 //! macOS have words of their own size: there only the canvas is compared,
-//! without its words, and L2 and L3 have to look at the colours.
+//! without its words and without the full-screen bar, whose buttons are as wide
+//! as theirs, and L2 and L3 have to look at the colours.
 //!
 //! After a change that is meant to be seen, `DFV_KEEP_SHOTS=1 cargo test
 //! null_tests` writes the pictures anew; look at them before they are committed.
@@ -59,7 +60,7 @@ fn words_at(a: &App) -> (Vec<Rect>, Vec<[u8; 3]>) {
     let mut add = |r: Rect, s: &str, centred: bool, colour: [u8; 3]| {
         let (w, h) = (font.width(s), font.height());
         let x = if centred { r.x + (r.w - w) / 2 } else { r.x };
-        let r = chrome::clip(Rect { x: x - 3, y: r.y + (r.h - h) / 2 - 1, w: w + 6, h: h + 2 }, r);
+        let r = chrome::clip(Rect { x: x - 2, y: r.y + (r.h - h) / 2 - 1, w: w + 4, h: h + 2 }, r);
         if !s.trim().is_empty() && r.w > 0 {
             out.push((r, colour));
         }
@@ -148,9 +149,10 @@ impl Shots {
         }
         let mut differ = Vec::new();
         if let Some(kept) = read_png(&file, size) {
-            let canvas = v.app(|a| a.layout.canvas);
+            let (canvas, bar) = v.app(|a| (a.layout.canvas, Rect { x: 0, y: a.bar.y, w: a.bar.w, h: if a.bar.visible { a.bar.h } else { 0 } }));
+            let elsewhere = |(x, y)| !inside(&[canvas], x, y) || inside(&texts, x, y) || inside(&[bar], x, y);
             for (i, (a, b)) in rgb.chunks_exact(3).zip(kept.chunks_exact(3)).enumerate() {
-                if a == b || (!cfg!(windows) && (!inside(&[canvas], at(i).0, at(i).1) || inside(&texts, at(i).0, at(i).1))) {
+                if a == b || (!cfg!(windows) && elsewhere(at(i))) {
                     continue;
                 }
                 let off = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
@@ -395,6 +397,21 @@ fn a_second_window() {
     assert!(!v.win.run(std::time::Duration::from_secs(20), || false));
     assert!(v.win.seen(|s| s.closed) && other.seen(|s| s.closed));
     assert_eq!(page.borrow().heard, [Event::Closed]);
+}
+
+/// What the null window shows of `DFV_PICTURE` in a window of `DFV_SIZE` ("WxH"),
+/// written to `DFV_OUT` (BGRX): `ci/window.py` compares a real screen with it.
+#[test]
+#[ignore = "for ci/window.py"]
+fn what_it_shows() {
+    let of = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} says what to do"));
+    let (picture, size) = (PathBuf::from(of("DFV_PICTURE")), of("DFV_SIZE"));
+    let (w, h) = size.split_once('x').map(|(w, h)| (w.parse().unwrap(), h.parse().unwrap())).unwrap();
+    let name = picture.file_name().unwrap().to_string_lossy().into_owned();
+    let v = Viewer::open_at(Some(picture), (w, h), 96);
+    v.until_shown(&name);
+    v.until("the levels drawn from", |a| !a.fallback.iter().any(|f| *f));
+    std::fs::write(of("DFV_OUT"), v.win.seen(|s| s.shown.clone()).unwrap()).unwrap();
 }
 
 /// What it takes to draw the back buffer of a 1920 x 1080 window: the canvas
