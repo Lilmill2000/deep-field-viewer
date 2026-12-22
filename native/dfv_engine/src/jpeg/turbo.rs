@@ -52,17 +52,13 @@ mod ffi {
     }
 }
 
-/// msvcrt's own environment functions. libjpeg-turbo takes its SIMD
-/// switches from the C runtime's `getenv`, whose copy of the environment is
-/// made at start-up and is not changed by `SetEnvironmentVariableW` (what
-/// `std::env::set_var` calls); `_putenv_s` changes that copy. The exe, the
-/// Rust code and libjpeg-turbo all use the one msvcrt.dll (3.3's import
-/// check), which already exports both to libjpeg-turbo.
+/// The C runtime's own environment, from which libjpeg-turbo takes its SIMD
+/// switches (`clib::set_c_env` changes it). On Windows the exe, the Rust code
+/// and libjpeg-turbo all use the one msvcrt.dll (3.3's import check), which
+/// already exports this to libjpeg-turbo.
 mod crt {
-    use std::ffi::{c_char, c_int};
     extern "C" {
-        pub fn _putenv_s(name: *const c_char, value: *const c_char) -> c_int;
-        pub fn getenv(name: *const c_char) -> *const c_char;
+        pub fn getenv(name: *const std::ffi::c_char) -> *const std::ffi::c_char;
     }
 }
 
@@ -79,13 +75,10 @@ static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 pub fn hold_simd_to_sse2(hold: bool) {
     use std::sync::atomic::Ordering;
     if hold {
-        // SAFETY: two NUL-terminated strings; msvcrt copies them.
-        unsafe { crt::_putenv_s(c"JSIMD_FORCESSE2".as_ptr(), c"1".as_ptr()) };
+        crate::clib::set_c_env(c"JSIMD_FORCESSE2", c"1");
         HELD.store(true, Ordering::SeqCst);
     } else if HELD.swap(false, Ordering::SeqCst) {
-        // An empty value removes the variable.
-        // SAFETY: as above.
-        unsafe { crt::_putenv_s(c"JSIMD_FORCESSE2".as_ptr(), c"".as_ptr()) };
+        crate::clib::set_c_env(c"JSIMD_FORCESSE2", c"");
     }
 }
 

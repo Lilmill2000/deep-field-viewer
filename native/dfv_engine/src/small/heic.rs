@@ -26,59 +26,11 @@ use std::sync::{Mutex, OnceLock};
 use super::hevc::{self, Sps};
 use super::mf::{Decoder, Nv12, Session};
 use super::nv12::{blend, Look, Matrix, Rounding, Siting};
+use super::place::{crop_start, Canvas, Place};
 use super::wic::{in_apartment, Failed};
 use crate::isobmff::{Heif, Nclx, Property};
 use crate::store::RowsDone;
 use crate::work::spread;
-
-/// Where the coded picture's pixels go in the upright one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Place {
-    /// The part of the coded picture that is shown: left, top, and the
-    /// first column and row after it.
-    crop: [usize; 4],
-    /// The upright picture's size.
-    size: (usize, usize),
-    /// Its column for the coded pixel (x, y): `col[0] + x * col[1] + y * col[2]`.
-    col: [isize; 3],
-    /// Its row, likewise.
-    row: [isize; 3],
-}
-
-impl Place {
-    fn whole(w: usize, h: usize) -> Place {
-        Place { crop: [0, 0, w, h], size: (w, h), col: [0, 1, 0], row: [0, 0, 1] }
-    }
-
-    /// Cropped to `w` x `h` from (`left`, `top`), before any turn.
-    fn cropped(self, left: usize, top: usize, w: usize, h: usize) -> Place {
-        Place { crop: [left, top, left + w, top + h], size: (w, h), col: [-(left as isize), 1, 0], row: [-(top as isize), 0, 1] }
-    }
-
-    /// Turned a quarter anticlockwise.
-    fn quarter(self) -> Place {
-        let last = self.size.0 as isize - 1;
-        Place { crop: self.crop, size: (self.size.1, self.size.0), col: self.row, row: [last - self.col[0], -self.col[1], -self.col[2]] }
-    }
-
-    /// Mirrored (`imir`): axis 0 swaps top and bottom, 1 left and right, as
-    /// Windows' codec has it (checked 2026-12-21 on copies of photo.heic).
-    fn mirrored(mut self, axis: u8) -> Place {
-        let (line, n) = if axis == 0 { (&mut self.row, self.size.1) } else { (&mut self.col, self.size.0) };
-        *line = [n as isize - 1 - line[0], -line[1], -line[2]];
-        self
-    }
-
-    fn at(&self, x: usize, y: usize) -> (isize, isize) {
-        let of = |l: &[isize; 3]| l[0] + x as isize * l[1] + y as isize * l[2];
-        (of(&self.col), of(&self.row))
-    }
-
-    /// Neither turned nor mirrored.
-    fn upright(&self) -> bool {
-        self.col[1] == 1 && self.row[2] == 1
-    }
-}
 
 /// A HEIC picture this engine decodes, as its boxes describe it.
 #[derive(Clone, Debug)]
@@ -246,18 +198,6 @@ fn look(nclx: Option<Nclx>, sps: &Sps, profile: bool, grid: bool) -> Option<Look
     Some(Look { matrix: Matrix::new(u8::try_from(matrix).ok()?, full, rounding)?, siting: Siting::new(sps.chroma_loc)? })
 }
 
-/// Where a crop of `part` of `whole` pixels starts, its middle `off` from
-/// the whole's; None when that is not a whole pixel inside it.
-fn crop_start(whole: usize, part: usize, off: (i32, u32)) -> Option<usize> {
-    let d = i128::from(off.1);
-    let twice = (whole as i128 - part as i128) * d + 2 * i128::from(off.0);
-    if d == 0 || twice < 0 || twice % (2 * d) != 0 {
-        return None;
-    }
-    let start = (twice / (2 * d)) as usize;
-    (start + part <= whole).then_some(start)
-}
-
 /// Why [`Picture::decode`] gave no picture.
 #[derive(Debug)]
 pub(crate) enum Stopped {
@@ -381,23 +321,11 @@ struct Lane {
     upto: u32,
 }
 
-/// The rows to write: every pixel belongs to one tile, and each tile is
-/// converted by one thread.
-struct Canvas {
-    to: *mut u8,
-    len: usize,
-}
-
-// SAFETY: see above; `Job` hands out no pixel twice.
-unsafe impl Send for Canvas {}
-unsafe impl Sync for Canvas {}
-
 /// One picture being decoded.
 struct Job<'a> {
     p: &'a Picture,
     data: &'a [u8],
-    out: Canvas,
-    _out: std::marker::PhantomData<&'a mut [u8]>,
+    out: Canvas<'a>,
     cancel: &'a AtomicI32,
     rows: &'a dyn RowsDone,
     /// The tiles, from the upright picture's top.
@@ -418,10 +346,6 @@ struct Job<'a> {
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
-
-/// Rows of a tile that are turned or cropped at a time: 16 rows of a
-/// 512-pixel tile stay in the CPU's first cache.
-const BLOCK: usize = 16;
 
 impl<'a> Job<'a> {
     fn new(p: &'a Picture, data: &'a [u8], out: &'a mut [u8], cancel: &'a AtomicI32, rows: &'a dyn RowsDone) -> Job<'a> {
@@ -445,8 +369,7 @@ impl<'a> Job<'a> {
         Job {
             p,
             data,
-            out: Canvas { to: out.as_mut_ptr(), len: out.len() },
-            _out: std::marker::PhantomData,
+            out: Canvas::new(out, p.place),
             cancel,
             rows,
             order,
@@ -590,14 +513,6 @@ impl<'a> Job<'a> {
     /// Turn rows `rows` of a tile's visible part into RGB in the picture.
     fn convert(&self, part: Part, px: Pixels, around: &Around, rows: std::ops::Range<usize>) {
         let look = &self.p.look;
-        let place = &self.p.place;
-        let [left, top, right, bottom] = place.crop;
-        // The tile's columns and rows that are shown, from its own first.
-        let cols = left.max(part.x)..right.min(part.x + part.w);
-        let shown = top.max(part.y + rows.start)..bottom.min(part.y + rows.end);
-        if cols.is_empty() || shown.is_empty() {
-            return;
-        }
         let cw = part.w.div_ceil(2);
         let ch = (part.h.div_ceil(2)) as isize;
         // A chroma row's own samples, and those before and after it.
@@ -611,7 +526,8 @@ impl<'a> Job<'a> {
             }
         };
         let mut uv = vec![0u16; 2 * (cw + 2)];
-        let mut line = |y: usize, out: &mut [u8]| {
+        let line = |y: usize, out: &mut [u8]| {
+            let y = y - part.y;
             let ((a, wa), (b, wb)) = look.siting.rows(y);
             let (a, b) = (chroma(a), chroma(b));
             blend(a.0, wa, b.0, wb, &mut uv[2..2 + 2 * cw]);
@@ -619,64 +535,9 @@ impl<'a> Job<'a> {
             blend(&a.2, wa, &b.2, wb, &mut uv[2 + 2 * cw..]);
             look.row(&px.y[y * px.stride..][..part.w], &uv, out);
         };
-        let row = 3 * place.size.0;
-        // Where the picture's pixel (x, y) goes, checked to be in it.
-        let to = |x: usize, y: usize| {
-            let (c, r) = place.at(x, y);
-            assert!(c >= 0 && r >= 0 && (c as usize) < place.size.0 && (r as usize) < place.size.1);
-            let at = r as usize * row + c as usize * 3;
-            assert!(at + 3 <= self.out.len);
-            at
-        };
-        let width = 3 * part.w;
-        if place.upright() && cols == (part.x..part.x + part.w) {
-            for y in shown {
-                let (first, _) = (to(part.x, y), to(part.x + part.w - 1, y));
-                // SAFETY: the pixels from the first column's to the last's of
-                // one row, both checked to lie in the picture; this tile's alone.
-                let out = unsafe { std::slice::from_raw_parts_mut(self.out.to.add(first), width) };
-                line(y - part.y, out);
-            }
-            return;
-        }
-        let mut block = vec![0u8; BLOCK * width];
-        let along = |l: [isize; 2]| (l[1] * row as isize) + l[0] * 3;
-        let step_x = along([place.col[1], place.row[1]]);
-        let step_y = along([place.col[2], place.row[2]]);
-        for y0 in shown.clone().step_by(BLOCK) {
-            let n = BLOCK.min(shown.end - y0);
-            for (k, out) in block.chunks_exact_mut(width).take(n).enumerate() {
-                line(y0 + k - part.y, out);
-            }
-            let first = to(cols.start, y0);
-            // (The place of a pixel is linear in x and y: with its corners a
-            // rectangle lies in the picture.)
-            to(cols.end - 1, y0);
-            to(cols.start, y0 + n - 1);
-            to(cols.end - 1, y0 + n - 1);
-            let x0 = cols.start - part.x;
-            let put = |x: usize, k: usize| {
-                let from = &block[k * width + (x0 + x) * 3..][..3];
-                let at = first as isize + x as isize * step_x + k as isize * step_y;
-                // SAFETY: inside the picture (the corners were checked), and
-                // this tile's alone.
-                unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), self.out.to.offset(at), 3) };
-            };
-            // Along the picture's rows in the inner loop.
-            if step_x.unsigned_abs() == 3 {
-                for k in 0..n {
-                    for x in 0..cols.len() {
-                        put(x, k);
-                    }
-                }
-            } else {
-                for x in 0..cols.len() {
-                    for k in 0..n {
-                        put(x, k);
-                    }
-                }
-            }
-        }
+        // SAFETY: every pixel belongs to one tile, and each tile's rows are
+        // converted by one thread.
+        unsafe { self.out.put(part.x..part.x + part.w, part.y + rows.start..part.y + rows.end, line) }
     }
 
     /// Tile `i` is in the picture: tell of the rows now done from the top.
@@ -743,6 +604,7 @@ impl Picture {
 
 #[cfg(test)]
 mod tests {
+    use super::super::place::tests::{placed, TURNS};
     use super::*;
 
     struct Random(u32);
@@ -752,78 +614,6 @@ mod tests {
             self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (self.0 >> 8) as usize % below
         }
-    }
-
-    /// The turns and mirrors a file can have, as (quarter turns, axis).
-    const TURNS: [(u8, Option<u8>); 12] = [
-        (0, None),
-        (1, None),
-        (2, None),
-        (3, None),
-        (0, Some(0)),
-        (0, Some(1)),
-        (1, Some(0)),
-        (1, Some(1)),
-        (2, Some(0)),
-        (2, Some(1)),
-        (3, Some(0)),
-        (3, Some(1)),
-    ];
-
-    fn placed(mut p: Place, turn: (u8, Option<u8>)) -> Place {
-        for _ in 0..turn.0 {
-            p = p.quarter();
-        }
-        turn.1.map_or(p, |axis| p.mirrored(axis))
-    }
-
-    #[test]
-    fn pixels_go_where_the_turns_put_them() {
-        // Each step done on a picture of numbers, as the words of the
-        // standard have it, against the place worked out in one go.
-        type Grid = Vec<Vec<usize>>;
-        let quarter = |g: Grid| -> Grid { (0..g[0].len()).rev().map(|x| g.iter().map(|r| r[x]).collect()).collect() };
-        let picture: Grid = (0..6).map(|y| (0..8).map(|x| 10 * y + x).collect()).collect();
-        for crop in [None, Some((2, 1, 5, 4))] {
-            for turn in TURNS {
-                let mut want = picture.clone();
-                let mut place = Place::whole(8, 6);
-                if let Some((l, t, w, h)) = crop {
-                    want = want[t..t + h].iter().map(|r| r[l..l + w].to_vec()).collect();
-                    place = place.cropped(l, t, w, h);
-                }
-                for _ in 0..turn.0 {
-                    want = quarter(want);
-                }
-                match turn.1 {
-                    Some(0) => want.reverse(),
-                    Some(_) => want.iter_mut().for_each(|r| r.reverse()),
-                    None => {}
-                }
-                let place = placed(place, turn);
-                assert_eq!(place.size, (want[0].len(), want.len()), "{crop:?} {turn:?}");
-                let [l, t, r, b] = place.crop;
-                for y in t..b {
-                    for x in l..r {
-                        let (c, row) = place.at(x, y);
-                        assert_eq!(want[row as usize][c as usize], picture[y][x], "{crop:?} {turn:?} ({x}, {y})");
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn crops_start_on_whole_pixels() {
-        assert_eq!(crop_start(5202, 5000, (0, 1)), Some(101));
-        assert_eq!(crop_start(100, 41, (0, 1)), None, "half a pixel");
-        assert_eq!(crop_start(100, 41, (1, 2)), Some(30));
-        assert_eq!(crop_start(100, 41, (-59, 2)), Some(0));
-        assert_eq!(crop_start(100, 41, (-61, 2)), None);
-        assert_eq!(crop_start(100, 41, (59, 2)), Some(59));
-        assert_eq!(crop_start(100, 41, (61, 2)), None);
-        assert_eq!(crop_start(100, 40, (1, 0)), None);
-        assert_eq!(crop_start(100, 40, (i32::MIN, u32::MAX)), None);
     }
 
     #[test]

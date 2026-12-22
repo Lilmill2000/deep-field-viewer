@@ -26,6 +26,7 @@ twice gives identical files. It refuses to run while a benchmark is running
 """
 import argparse
 import ast
+import base64
 import gc
 import hashlib
 import io
@@ -975,6 +976,7 @@ def make_all(out, np, Image, tifffile, imagecodecs, jpeg_parallel, formats, adob
     make_small_t17(put, np, Image, imagecodecs)
     make_small_p56(put, np, Image, imagecodecs)
     make_webp_p5(put, np, Image)
+    make_avif_p53(put, np, Image, imagecodecs, adobe)
     make_wic_t17(put, out, np, Image, tifffile, imagecodecs)
     make_colour_t17(put, out, np, Image, formats, jpeg_parallel)
     make_rare_p58(put, np, Image, imagecodecs)
@@ -2149,6 +2151,124 @@ def make_webp_p5(put, np, Image):
         "a JUNK chunk before the image (refused by libwebp; Pillow can't identify it)")
     put("webp_alph_first.webp", webp_file([alph, lossy]),
         "ALPH, then VP8, no VP8X (refused by libwebp; Pillow can't identify it)")
+
+
+# An AV1 picture of 90 x 66 pixels in three spatial layers (0 at half the size,
+# 1 whole and coarse, 2 whole and fine), written by layers.c beside this file.
+AV1_LAYERS = """
+    EgAKDwAnAQGAgEBAzWYJtfMQgDYAZxIBYggCyAILQAGmjAChLgCAtVc1JSglgcyTgN5Gc9Fy/WyqkvObNHU2FfqbVfD8nthOUo/Z7KY/
+    nIuLC0QRYTzFfurvJ6BadqdcpBCC71M+ldo80BpCGdmfg3LULS+pT0Oe0tbPP2AKDwAnAQGAgEBAzWYJtfMQgDYI4QIQAI8gGGEECTrg
+    CN0rVxbeWv0IYH9xKS4LeVz7w2vM5ryOQ8ASSdia7DYeys0Mwobb5TDcMvSPcGOzDy6gkC8cPkEDLrPLUpBpkhmxzNjhXd6wSpIZ75uv
+    Irauvkp29qEsdjaHl4Rjf8IS7YqgwfhjVD1Xt+dF2POkPVMfJewHrwZbEScCgvDMwi3N5WoVspLe75xijrUtRjKBNCXmHa7KeUnVpBnr
+    yH3xNV+VD4CJHZCFK1w6vMDcuwyES6gfwvSYv8hQx7kL+L6JhbScOMNKQxCkdjzt+F3Qz4/DMRGScIQhETP9ketayv0/k4CVI+YQJVvi
+    r/NL3rz0SO4u9Zr3RHqOessl0XXcu0ScGsiuxyNzX8v7chEDhL7Eic5lSG5yPfPnCbZQXGEs73qoFPM7nSqpEvPQtpebBD8nSkrZTCpJ
+    n7AzVFurovUYYni50CTRhIjx84TRMZc5ITS+pCJTmDYQrwIwA8CAAABGhAAYYQQIQuAiAKAAxQjuAXf3C8ck6NZ+KLGTSTgCp1MCK29g
+    wFTQ5QKu48v/oUtNzTHl7u+wxHGfbQ4O9Z2ZOdgGlSb5lTm2SOkQJC1y0hqygf5EFLF3iCz8WWI8I7Jg++AcxGXnlopgKVsNVcRGkhx4
+    KFH11LnG+Gl7c+F6DBDAwVc5uq8i4CfevEWWWv5zcSqev+k0ZZYP/heqyf7GcUt8LuP/BAXO1CgRpD0D03nwOhd3n0yXdWVTZFa1rHID
+    dGe7kdyEWZ4YDGUZBnEnhvoBX/gqlWD0Izp3tlTUxKr5e95YblIVy2I6+H5N+Tv40L5y4HZqMgcqvS38tnXNFRA21IdOSILp54LMfqT6
+    ckZwpXBDcdH0psGJSaqJxINdkWalF5A1BOg=
+"""
+
+
+def make_avif_p53(put, np, Image, imagecodecs, adobe):
+    """P5-3: AVIF files of every layout, depth, matrix and range, with
+    transparency, turns, crops, grids, sequences, profiles and film grain,
+    each against what Python (libavif, dav1d) makes of it. imagecodecs and
+    Pillow write the pictures; the boxes neither writes are added after
+    (bench/heif_edit.py). dfv_engine's tests/avif.rs has the marks: within 2
+    levels, exact where no matrix is needed (`avif_lossless*`, `avif_grey*`),
+    and three files Python itself is further off (GATE1 1.4 item 33)."""
+    sys.path.insert(1, os.path.join(REPO, "bench"))
+    import heif_edit as he
+
+    H, W = 149, 203                             # halved chroma ends inside a pair both ways
+    pic = photo(np, H, W, seed=60)
+    ramp = np.tile(np.arange(W) * 255 // (W - 1), (H, 1)).astype(np.uint8)
+    grey = (pic.astype(np.uint16).sum(axis=2) // 3).astype(np.uint8)
+
+    def wide(p, bits):
+        """8-bit samples in `bits`, their upper bits again below."""
+        return (p.astype(np.uint16) << (bits - 8)) | (p >> (16 - bits))
+
+    def enc(p, bits=8, layout="444", level=80, **kw):
+        p = p if bits == 8 else wide(p, bits)
+        return imagecodecs.avif_encode(p, level=level, speed=8, bitspersample=bits, pixelformat="yuv" + layout, **kw)
+
+    def pillow(p, **kw):
+        blob = io.BytesIO()
+        Image.fromarray(p).save(blob, "AVIF", **{"quality": 80, "speed": 8, **kw})
+        return blob.getvalue()
+
+    def said(blob, **change):
+        """`blob` with other words in its `nclx` than its stream's."""
+        at = blob.index(b"colrnclx") + 8
+        words = dict(zip(("primaries", "transfer", "matrix", "full"), struct.unpack(">HHHB", blob[at:at + 7])))
+        words.update(change)
+        return blob[:at] + struct.pack(">HHHB", *words.values()) + blob[at + 7:]
+
+    for layout in ("420", "422", "444"):
+        put(f"avif_{layout}.avif", enc(pic, layout=layout), f"8-bit 4:{layout[1]}:{layout[2]}, full range, BT.601 (libavif)")
+    put("avif_grey.avif", enc(grey, layout="400"), "8-bit grey (monochrome)")
+    put("avif_grey_12.avif", enc(grey, bits=12, layout="400"), "12-bit grey")
+    put("avif_grey_limited.avif", said(enc(grey, layout="400"), full=0), "8-bit grey, limited range by its nclx")
+    for bits, layout in ((10, "420"), (10, "444"), (12, "420"), (12, "422")):
+        put(f"avif_{bits}_{layout}.avif", enc(pic, bits=bits, layout=layout), f"{bits}-bit 4:{layout[1]}:{layout[2]}")
+    for bits in (8, 10, 12):
+        put("avif_lossless" + ("" if bits == 8 else f"_{bits}") + ".avif", enc(pic, bits=bits, level=100),
+            f"{bits}-bit lossless: red, green and blue as they are (identity matrix)")
+    put("avif_limited_420.avif", pillow(pic, range="limited"), "8-bit 4:2:0, limited range (Pillow)")
+    put("avif_limited_444.avif", pillow(pic, range="limited", subsampling="4:4:4"), "8-bit 4:4:4, limited range (Pillow)")
+    put("avif_limited_10.avif", said(enc(pic, bits=10, layout="420"), full=0),
+        "10-bit 4:2:0, limited range by its nclx alone (the stream says full: the nclx counts)")
+    for name, primaries, transfer, matrix, bits in (
+            ("709", 1, 13, 1, 8), ("2020", 9, 13, 9, 8), ("ycgco", 1, 13, 8, 8), ("derived", 12, 13, 12, 8),
+            ("240m", 1, 13, 7, 8), ("p3", 12, 13, 6, 8), ("pq", 9, 16, 9, 10), ("hlg", 9, 18, 9, 10)):
+        put(f"avif_{name}.avif", enc(pic, bits=bits, primaries=primaries, transfer=transfer, matrix=matrix),
+            f"{bits}-bit 4:4:4, primaries {primaries}, transfer {transfer}, matrix {matrix}"
+            + (" (shown as Python shows it, as if the curve were sRGB's)" if transfer in (16, 18) else ""))
+    put("avif_icc.avif", enc(pic, layout="420", iccprofile=adobe), "8-bit 4:2:0 with an Adobe RGB profile")
+    rgba = np.dstack([pic, ramp])
+    put("avif_alpha.avif", enc(rgba), "8-bit 4:4:4 with transparency, a ramp across")
+    put("avif_alpha_420.avif", enc(rgba, layout="420"), "8-bit 4:2:0 with transparency")
+    put("avif_alpha_10.avif", enc(rgba, bits=10, layout="420"), "10-bit 4:2:0 with transparency")
+    put("avif_grey_alpha.avif", enc(np.dstack([grey, ramp]), layout="400"), "8-bit grey with transparency")
+    put("avif_alpha_prem.avif", pillow(rgba, alpha_premultiplied=True),
+        "8-bit 4:2:0, colours multiplied by the transparency (`prem`): libavif divides them in 8 bits first")
+    for turn in range(2, 9):
+        exif = Image.Exif()
+        exif[0x0112] = turn
+        put(f"avif_turn{turn}.avif", pillow(pic, exif=exif.tobytes()), f"irot and imir for EXIF orientation {turn} (Pillow)")
+    still = enc(pic, layout="420")
+    put("avif_clap.avif", he.add_properties(still, [he.clap((101, 1), (80, 1), (1, 1), (-5, 2)), he.irot(1)]),
+        "cropped to 101 x 80 from (52, 32) (`clap`), then turned: Python leaves the crop out")
+    put("avif_clap_half.avif", he.add_properties(still, [he.clap((100, 1), (80, 1))]),
+        "a crop that starts between two pixels: left out, as Python leaves out every crop")
+    whole = photo(np, 240, 390, seed=61)        # 3 x 2 tiles of 136 x 128, cut off on the right and below
+    padded = np.pad(whole, ((0, 16), (0, 18), (0, 0)), mode="edge")
+    cut = [np.ascontiguousarray(padded[y:y + 128, x:x + 136]) for y in (0, 128) for x in (0, 136, 272)]
+    veil = [np.tile(np.arange(x, x + 136) * 255 // 407, (128, 1)).astype(np.uint8) for _ in (0, 1) for x in (0, 136, 272)]
+    tiles, veils = [enc(c, layout="420") for c in cut], [enc(v, layout="400") for v in veil]
+    put("avif_grid.avif", he.grid_file(tiles, 3, 390, 240), "a grid of 3 x 2 tiles, 4:2:0")
+    put("avif_grid_10.avif", he.grid_file([enc(c, bits=10, layout="422") for c in cut], 3, 390, 240), "likewise, 10-bit 4:2:2")
+    put("avif_grid_irot.avif", he.grid_file(tiles, 3, 390, 240, props=[he.irot(1), he.imir(0)]), "likewise, turned and mirrored")
+    put("avif_grid_alpha.avif", he.grid_file(tiles, 3, 390, 240, alpha=veils), "likewise, with a grid of transparency")
+    put("avif_grid_tile_alpha.avif", he.grid_file(tiles, 3, 390, 240, alpha=veils, alpha_by_tile=True),
+        "likewise, with transparency tile by tile")
+    moving = dict(save_all=True, append_images=[Image.fromarray(pic[:, ::-1].copy())])
+    put("avif_seq.avif", pillow(pic, **moving), "a sequence of two pictures (`avis`): the first")
+    put("avif_seq_alpha.avif", pillow(rgba, save_all=True, append_images=[Image.fromarray(rgba[:, ::-1].copy())]),
+        "a sequence with a track of transparency")
+    grain = dict(quality=60, advanced=(("film-grain-test", "1"),))
+    put("avif_grain.avif", pillow(pic, subsampling="4:4:4", **grain), "film grain, 4:4:4")
+    put("avif_grain_420.avif", pillow(pic, **grain), "film grain, 4:2:0")
+    layers = he.with_data(enc(np.zeros((66, 90, 3), np.uint8), layout="420"), base64.b64decode(AV1_LAYERS))
+    put("avif_layers.avif", layers, "a picture in three layers: the best, the third")
+    put("avif_layer1.avif", he.add_properties(layers, [he.lsel(1)]), "likewise, naming the second (`lsel`), of the same size")
+    put("avif_layer0.avif", he.add_properties(layers, [he.lsel(0)]),
+        "likewise, naming the first, of half the size: made as large as the picture")
+    put("avif_1x1.avif", enc(pic[:1, :1], layout="420"), "one pixel, 4:2:0")
+    put("avif_1x37.avif", enc(np.ascontiguousarray(pic[40:77, 100:101]), layout="420"), "one pixel wide, 4:2:0")
+    put("avif_37x2.avif", enc(np.ascontiguousarray(pic[40:42, 100:137]), layout="420"), "two rows, 4:2:0")
 
 
 def make_wic_t17(put, out, np, Image, tifffile, imagecodecs):

@@ -1,7 +1,12 @@
-//! Part of the engine, for `../unix_memory.rs`: see `Cargo.toml`.
+//! Part of the engine, for `../unix_memory.rs`, `../clib.rs` and
+//! `../cxx_probe.rs`: see `Cargo.toml`.
 
 #![allow(dead_code)]
 
+#[path = "../../src/budget.rs"]
+pub mod budget;
+#[path = "../../src/clib/mod.rs"]
+pub mod clib;
 #[path = "../../src/error.rs"]
 pub mod error;
 #[path = "../../src/first_look.rs"]
@@ -29,19 +34,24 @@ pub mod text;
 #[path = "../../src/work.rs"]
 pub mod work;
 
+pub mod jpeg {
+    #[path = "../../../src/jpeg/turbo.rs"]
+    pub mod turbo;
+}
+
 pub use error::{Error, ErrorKind};
 pub use sink::{Frame, RowSink, RowsMut};
 
+// As in the engine's lib.rs.
+pub const MAX_LEVELS: u32 = 7;
 pub const RAM_SHARE: f64 = 0.6;
+pub const WORK_SHARE: f64 = 0.5;
 
-// What `reduced.rs`, `sink.rs` and `work.rs` name of the rest of the engine.
+// What `budget.rs`, `reduced.rs`, `sink.rs` and `work.rs` name of the rest of the engine.
 
-pub mod budget {
-    #[derive(Clone, Copy)]
-    pub struct Budget;
-
-    pub fn worker_count() -> usize {
-        4
+pub mod sniff {
+    pub(crate) fn read_up_to(_: &mut std::fs::File, _: usize, _: &std::path::Path) -> Result<Vec<u8>, crate::Error> {
+        Err(crate::Error::internal("no sniffing in here"))
     }
 }
 

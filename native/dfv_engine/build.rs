@@ -1,11 +1,17 @@
 //! Links the C and C++ libraries that `native\build_app.ps1 -Deps` built
-//! (PHASE5_DESIGN 3.3) into whatever uses the engine: all static, so the exe
-//! needs no DLL beyond Windows' own and `msvcrt.dll`.
+//! (PHASE5_DESIGN 3.3), on Linux and macOS `third_party/build_deps.py`
+//! (PHASE6_DESIGN 7.1), into whatever uses the engine: all static, so the exe
+//! needs no library beyond the system's own (on Windows its DLLs and
+//! `msvcrt.dll`).
 //!
 //! Which libraries, and in which versions, is read from
 //! `third_party/sources.toml`; each must stand built in
-//! `third_party/out/<name>-<version>/` from the very archives named there
-//! (its `built.txt` says from which). Nothing is built or downloaded here.
+//! `third_party/out/<name>-<version>/` (for Linux and macOS in
+//! `third_party/out/<target>/<name>-<version>/`) from the very archives named
+//! there (its `built.txt` says from which). Nothing is built or downloaded here.
+//!
+//! `DFV_CHECK_ONLY=1`: nothing is linked and no library is needed, so that
+//! `cargo check` can look at the code for any target (`build_app.ps1 -Check`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -27,9 +33,18 @@ const LIBRARIES: &[(&str, &[&str])] = &[
     ("xz", &["dfv_lzma"]),
 ];
 
-/// The C++ runtime of libjxl and highway, and the threads of libstdc++ and
-/// libaom, from the GCC that built them.
-const RUNTIME: &[&str] = &["stdc++", "winpthread"];
+/// The targets the libraries are built for, and what those need besides: the
+/// C++ runtime of libjxl and highway. From the GCC that built them on Windows
+/// (with winpthreads, for libstdc++ and libaom) and on Linux, where the PC
+/// may have an older one or none; macOS has its own, and only that one.
+const TARGETS: &[(&str, &[&str])] = &[
+    (WINDOWS, &["static:-bundle=stdc++", "static:-bundle=winpthread"]),
+    ("x86_64-unknown-linux-gnu", &["static:-bundle=stdc++"]),
+    ("aarch64-unknown-linux-gnu", &["static:-bundle=stdc++"]),
+    ("x86_64-apple-darwin", &["dylib=c++"]),
+    ("aarch64-apple-darwin", &["dylib=c++"]),
+];
+const WINDOWS: &str = "x86_64-pc-windows-gnu";
 
 struct Source {
     version: String,
@@ -55,7 +70,8 @@ fn sources(text: &str) -> HashMap<String, Source> {
 }
 
 fn fail(what: &str) -> ! {
-    panic!("\n\n{what}\nRun native\\build_app.ps1 -Deps to build the C and C++ libraries.\n");
+    let how = if cfg!(windows) { "native\\build_app.ps1 -Deps" } else { "python3 native/third_party/build_deps.py" };
+    panic!("\n\n{what}\nRun {how} to build the C and C++ libraries.\n");
 }
 
 /// Stops unless `dir` holds the libraries, built from the archives `sources.toml` names now.
@@ -80,23 +96,25 @@ fn check(dir: &Path, libs: &[&str], sources: &HashMap<String, Source>) {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=build.rs");
-    let third_party = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("..").join("third_party");
+    println!("cargo:rerun-if-env-changed=DFV_CHECK_ONLY");
+    let here = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    // (tests/unix uses this file too, two folders further down.)
+    let third_party = here.ancestors().map(|d| d.join("third_party")).find(|d| d.join("sources.toml").is_file());
+    let third_party = third_party.expect("native/third_party");
     let list = third_party.join("sources.toml");
     println!("cargo:rerun-if-changed={}", list.display());
-    let target = env::var("TARGET").unwrap_or_default();
-    if target != "x86_64-pc-windows-gnu" {
-        // Another system, or Microsoft's toolchain: the libraries are GCC's
-        // for 64-bit Windows. The engine can be checked there (native.yml
-        // does), but not linked.
-        println!(
-            "cargo:warning=no C and C++ libraries are linked for {target}: native/build_app.ps1 -Deps builds them for \
-             x86_64-pc-windows-gnu only"
-        );
+    if env::var_os("DFV_CHECK_ONLY").is_some_and(|v| v == "1") {
+        println!("cargo:warning=DFV_CHECK_ONLY=1: the C and C++ libraries are left out, so nothing can be linked");
         return;
     }
+    let target = env::var("TARGET").unwrap_or_default();
+    let Some((_, runtime)) = TARGETS.iter().find(|(name, _)| *name == target) else {
+        // Microsoft's toolchain among them, whose linker can't take GCC's C++.
+        let all: Vec<_> = TARGETS.iter().map(|(name, _)| *name).collect();
+        panic!("\n\nThe C and C++ libraries are not built for {target}, only for {}.\nDFV_CHECK_ONLY=1 lets `cargo check` run without them.\n", all.join(", "));
+    };
     let sources = sources(&fs::read_to_string(&list).expect("third_party/sources.toml"));
-    let out = third_party.join("out");
+    let out = if target == WINDOWS { third_party.join("out") } else { third_party.join("out").join(&target) };
     let folder = |name: &str| {
         let version = &sources.get(name).unwrap_or_else(|| panic!("{name} is not in sources.toml")).version;
         out.join(format!("{name}-{version}"))
@@ -114,7 +132,7 @@ fn main() {
     // For the tests alone (tests/cxx_probe.rs); nothing is linked from it here.
     check(&out.join("probe"), &["dfv_probe_cxx"], &sources);
     println!("cargo:rustc-link-search=native={}", out.join("probe").join("lib").display());
-    for lib in RUNTIME {
-        println!("cargo:rustc-link-lib=static:-bundle={lib}");
+    for lib in *runtime {
+        println!("cargo:rustc-link-lib={lib}");
     }
 }

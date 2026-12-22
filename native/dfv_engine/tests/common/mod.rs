@@ -334,6 +334,7 @@ pub mod fixture {
     pub fn native_how(py: &str) -> &str {
         match py {
             "WEBP via libvips" => "WebP",
+            "AVIF via imagecodecs" => "AVIF",
             other => other,
         }
     }

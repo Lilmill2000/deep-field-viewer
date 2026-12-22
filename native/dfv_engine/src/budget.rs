@@ -21,7 +21,17 @@ pub struct Budget {
 impl Budget {
     /// The budget now: `available_ram()` and `worker_count()` (ImageStore.open's defaults).
     pub fn now() -> Budget {
-        Budget { ram: available_ram(), workers: worker_count() }
+        let ram = available_ram();
+        // Little left: what the system's allocator keeps of freed blocks (the
+        // last picture's) is given back first, which takes a few ms.
+        #[cfg(unix)]
+        let ram = if ram < 1 << 30 {
+            crate::sys::trim();
+            available_ram()
+        } else {
+            ram
+        };
+        Budget { ram, workers: worker_count() }
     }
 }
 
@@ -96,7 +106,8 @@ pub fn worker_count() -> usize {
 }
 
 /// Free physical memory in bytes (imaging.available_ram, imaging.py:201-215):
-/// `ullAvailPhys`, or 8 GiB if Windows can't say; never more than the
+/// `ullAvailPhys`, elsewhere what `sys::memory` counts (never more than a
+/// container leaves), or 8 GiB if the system can't say; never more than the
 /// small-PC cap `DFV_SIM_RAM_MB` gives (`sim_ram_cap`).
 pub fn available_ram() -> u64 {
     apply_sim_cpu();
@@ -115,7 +126,7 @@ pub fn available_ram() -> u64 {
         }
     };
     #[cfg(not(windows))]
-    let real = FALLBACK;
+    let real = crate::sys::memory().unwrap_or(FALLBACK);
     sim_ram().map_or(real, |cap| real.min(cap))
 }
 

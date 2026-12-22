@@ -1,11 +1,18 @@
-"""Builds the C and C++ libraries the native engine links (docs/PHASE5_DESIGN.md 3.3).
+"""Builds the C and C++ libraries the native engine links (docs/PHASE5_DESIGN.md 3.3; for Linux and macOS
+docs/PHASE6_DESIGN.md 7.1).
 
-Run by `native\\build_app.ps1 -Deps`, which finds the tools and this Python:
+On Windows run by `native\\build_app.ps1 -Deps`, which finds the tools and this Python:
 
     python -I native\\third_party\\build_deps.py --tools C:\\...\\dev-tools --perl C:\\...\\perl.exe
         [--jobs 12] [--only libwebp ...] [--keep] [--check]
 
-What it does, all offline:
+On Linux and macOS by hand; the tools (gcc and g++, or Xcode's clang; CMake,
+Ninja, perl and, on x86-64, NASM) are those on PATH, looked for in the folder
+DFV_TOOLS first:
+
+    python3 -I native/third_party/build_deps.py [--fetch] [...]
+
+It builds for the system it runs on. What it does, all offline (but for `--fetch`):
 
 1. Reads `sources.toml` and checks the archive of every source to be linked
    or used as a build tool against its SHA-256. One that is missing or
@@ -17,9 +24,16 @@ What it does, all offline:
    `build.log`, and `built.txt`, which `dfv_engine\\build.rs` reads).
    A library already built from the same source, options, shims and tools
    is left alone. `--check` only says what would be built (exit 1 if any).
+   Linux' and macOS' libraries stand in `out/<target>/<name>-<version>/`.
 
-Every library is built for plain x86-64 (`-march=x86-64`, never
-`-march=native`); each picks its faster code at run time.
+`--fetch` first downloads the archives that are missing, from the addresses in
+`sources.toml` and checked like the others: for a machine that builds and
+throws all away again (native.yml's). `--key` only prints a hash of all that
+the libraries are built from, for that machine's cache.
+
+Every library is built for plain x86-64 or Armv8-A (`-march=x86-64`, never
+`-march=native`); each picks its faster code at run time. `TARGETS` holds what
+differs between the systems.
 
 `-Wa,-muse-unaligned-vector-move` is not optional. On Windows GCC keeps the
 stack aligned to 16 bytes only, but still writes a 32- or 64-byte vector it
@@ -28,13 +42,14 @@ probe crashed in 3 of 4 stack positions). The assembler option turns those
 moves into unaligned ones, which cost the same on aligned data. The
 hand-written NASM code aligns its own stack and is not touched. After each
 build the compiled objects are searched for aligned wide moves; one found
-stops the build.
+stops the build. (Linux and macOS align the stack as such a vector asks.)
 """
 import argparse
 import dataclasses
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -54,6 +69,53 @@ SHIM = HERE / "shim"
 STEPS = 2
 
 C_FLAGS = ["-march=x86-64", "-mtune=generic", "-Wa,-muse-unaligned-vector-move"]
+
+
+@dataclasses.dataclass
+class Target:
+    """What one system's build differs in; the recipes are the same for all."""
+    flags: list                     # for every C and C++ file
+    options: dict = dataclasses.field(default_factory=dict)  # more options, by library ("cmake": for all that CMake builds)
+    cc: str = "gcc"
+    cxx: str = "g++"
+    nasm: bool = True               # x86's assembler
+    env: dict = dataclasses.field(default_factory=dict)
+
+
+WINDOWS = "x86_64-pc-windows-gnu"
+# Position independent, as a Linux program is; without -fPIC's rule that
+# another library may take a function's place, which keeps GCC from inlining.
+_LINUX = ["-fPIC", "-fno-semantic-interposition"]
+# libjxl's CMakeLists.txt turns C++ exceptions off everywhere but on Windows.
+# std::vector throws all the same when memory runs out, jxl_shim.cc catches it,
+# and code built so would free nothing on the way: up to a whole picture lost
+# each time (P6-S3). CMake's own rule for a C++ file, with the last word.
+_UNIX = {"cmake": ("-DCMAKE_POSITION_INDEPENDENT_CODE=ON",), "libaom": ("-DCONFIG_PIC=1",),
+         "libjxl": ("-DCMAKE_CXX_COMPILE_OBJECT=<CMAKE_CXX_COMPILER> <DEFINES> <INCLUDES> <FLAGS> -fexceptions -o <OBJECT> -c <SOURCE>",)}
+# The oldest macOS the program runs on (1.1); 11 is the first on Apple's own
+# processors. (cargo takes it from MACOSX_DEPLOYMENT_TARGET, as native.yml sets it.)
+_MACOS = {"MACOSX_DEPLOYMENT_TARGET": "11.0", "ZERO_AR_DATE": "1"}
+# No Mac has SVE outside its SME mode, so nothing would ever call that code.
+_NO_SVE = {"libaom": (*_UNIX["libaom"], "-DENABLE_SVE=0", "-DENABLE_SVE2=0"),
+           "libjxl": (*_UNIX["libjxl"], *(f"-DJPEGXL_ENABLE_HWY_{t}=OFF" for t in ("SVE", "SVE2", "SVE2_128")))}
+TARGETS = {
+    WINDOWS: Target(C_FLAGS),
+    "x86_64-unknown-linux-gnu": Target(["-march=x86-64", "-mtune=generic", *_LINUX], _UNIX),
+    "aarch64-unknown-linux-gnu": Target(["-march=armv8-a", *_LINUX], _UNIX, nasm=False),
+    # clang takes a Core 2 for the oldest Mac unless told otherwise.
+    "x86_64-apple-darwin": Target(["-march=x86-64", "-mtune=generic"], _UNIX, "clang", "clang++", env=_MACOS),
+    # Here clang's own choice, an M1, is the oldest there is.
+    "aarch64-apple-darwin": Target([], {**_UNIX, **_NO_SVE}, "clang", "clang++", nasm=False, env=_MACOS),
+}
+
+
+def this_target():
+    """The target built for: the machine's own (64-bit Windows on Arm runs the x86-64 program)."""
+    cpu = {"amd64": "x86_64", "arm64": "aarch64"}.get(platform.machine().lower(), platform.machine().lower())
+    name = {"win32": WINDOWS, "linux": f"{cpu}-unknown-linux-gnu", "darwin": f"{cpu}-apple-darwin"}.get(sys.platform)
+    if name not in TARGETS:
+        raise Stop(f"The libraries are built for {', '.join(TARGETS)}, not for {sys.platform} on {cpu}.")
+    return name
 
 
 @dataclasses.dataclass
@@ -96,7 +158,7 @@ RECIPES = [
         headers={"s/include/dav1d": "dav1d"},
         licences=("COPYING",),
         own_licence=("src/ext/x86/x86inc.asm",),
-        holders=("src/*.[ch]", "src/x86/*", "src/win32/*", "include/*/*.h"),
+        holders=("src/*.[ch]", "src/x86/*", "src/arm/*.*", "src/arm/64/*", "src/win32/*", "include/*/*.h"),
         tools=("meson",),
         shims=(Shim("dfv_probe_dav1d", "probe_dav1d.c",
                     include=("b", "s", "s/include/dav1d", "s/include", "b/include/dav1d", "b/include"),
@@ -232,6 +294,18 @@ def check_archives(sources, src=SRC):
     return found
 
 
+def fetch(sources, src=SRC):
+    """Downloads the archives `check_archives` will ask for that are not there."""
+    for s in sources:
+        path = src / s["dir"] / s["file"]
+        if s["use"] in ("link", "tool") and not path.is_file():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            part = path.with_name(path.name + ".part")
+            if subprocess.run(["curl", "-fsSL", "--proto", "=https", "--retry", "3", "-o", str(part), s["url"]]).returncode:
+                raise Stop(f'{s["name"]} {s["version"]} could not be downloaded from {s["url"]}.')
+            move(part, path)
+
+
 def unpack(archive, to, only=None):
     """The archive's one top folder becomes `to` (which must not exist yet). `only` picks paths inside it."""
     to.mkdir(parents=True)
@@ -285,27 +359,21 @@ def tool_versions(tools):
     """What the tools say they are: part of each library's key."""
     out = {}
     for name, args in {"gcc": ["--version"], "g++": ["--version"], "as": ["--version"], "nasm": ["-v"], "cmake": ["--version"],
-                       "ninja": ["--version"]}.items():
-        out[name] = subprocess.run([str(tools[name]), *args], capture_output=True, text=True, check=True).stdout.splitlines()[0]
+                       "ninja": ["--version"], "ldd": ["--version"], "xcrun": ["--show-sdk-version"]}.items():
+        if name in tools:
+            out[name] = subprocess.run([str(tools[name]), *args], capture_output=True, text=True, check=True).stdout.splitlines()[0]
     return out
 
 
 class Builder:
-    def __init__(self, tools_dir, perl, jobs, keep):
-        d = Path(tools_dir)
-        gcc_bin = d / "mingw64" / "bin"
-        nasm_dir = next(iter(sorted(d.glob("nasm-*"))), gcc_bin)
-        self.tools = {"gcc": gcc_bin / "gcc.exe", "g++": gcc_bin / "g++.exe", "as": gcc_bin / "as.exe", "ar": gcc_bin / "ar.exe",
-                      "ranlib": gcc_bin / "ranlib.exe", "objdump": gcc_bin / "objdump.exe", "ninja": gcc_bin / "ninja.exe",
-                      "cmake": d / "cmake" / "bin" / "cmake.exe", "nasm": nasm_dir / "nasm.exe", "perl": Path(perl)}
-        for name, path in self.tools.items():
-            if not path.is_file():
-                raise Stop(f"The build tool {name} is missing: {path} (PHASE5_DESIGN 0.2).")
+    def __init__(self, tools_dir, perl, jobs, keep, target=None):
+        self.target = target or this_target()
+        self.t = TARGETS[self.target]
+        self.windows = self.target == WINDOWS
+        self.out = OUT if self.windows else OUT / self.target
         self.jobs, self.keep = jobs, keep
-        # Only the build tools and Windows itself on PATH, and none of the
-        # variables that change what a compiler or CMake does.
-        system = os.environ.get("SystemRoot", r"C:\Windows")
-        dirs = [self.tools["cmake"].parent, self.tools["nasm"].parent, gcc_bin, Path(system) / "System32", Path(system)]
+        dirs = self.windows_tools(tools_dir, perl) if self.windows else self.unix_tools(tools_dir)
+        # None of the variables that change what a compiler or CMake does.
         drop = re.compile(r"^(C|CXX|CPP|LD|AS|ASM_\w+)$|^\w*FLAGS$|^CMAKE_|^PKG_CONFIG|^(CPATH|C_INCLUDE_PATH|CPLUS_INCLUDE_PATH|"
                           r"LIBRARY_PATH|CC|MESON\w*|NINJA\w*|PERL\w*|PYTHON\w*|GIT_\w+)$", re.I)
         self.env = {k: v for k, v in os.environ.items() if not drop.match(k)}
@@ -315,7 +383,39 @@ class Builder:
         # the time into its objects unless told not to (GCC and ar do not).
         self.env["SOURCE_DATE_EPOCH"] = "0"
         self.env["NASMENV"] = "--reproducible"
+        self.env.update(self.t.env)
         self.versions = tool_versions(self.tools)
+
+    def windows_tools(self, tools_dir, perl):
+        """Finds the tools; the folders for PATH: only the build tools' and Windows' own."""
+        if not tools_dir or not perl:
+            raise Stop("On Windows the libraries are built by native\\build_app.ps1 -Deps, which says where the tools are.")
+        d = Path(tools_dir)
+        gcc_bin = d / "mingw64" / "bin"
+        nasm_dir = next(iter(sorted(d.glob("nasm-*"))), gcc_bin)
+        self.tools = {"gcc": gcc_bin / "gcc.exe", "g++": gcc_bin / "g++.exe", "as": gcc_bin / "as.exe", "ar": gcc_bin / "ar.exe",
+                      "ranlib": gcc_bin / "ranlib.exe", "objdump": gcc_bin / "objdump.exe", "ninja": gcc_bin / "ninja.exe",
+                      "cmake": d / "cmake" / "bin" / "cmake.exe", "nasm": nasm_dir / "nasm.exe", "perl": Path(perl)}
+        for name, path in self.tools.items():
+            if not path.is_file():
+                raise Stop(f"The build tool {name} is missing: {path} (PHASE5_DESIGN 0.2).")
+        system = os.environ.get("SystemRoot", r"C:\Windows")
+        return [self.tools["cmake"].parent, self.tools["nasm"].parent, gcc_bin, Path(system) / "System32", Path(system)]
+
+    def unix_tools(self, tools_dir):
+        """The same on Linux and macOS: the compiler and the rest from `tools_dir`, else from PATH."""
+        path = os.pathsep.join(p for p in (str(tools_dir or ""), os.environ.get("PATH", os.defpath)) if p)
+        names = {"gcc": self.t.cc, "g++": self.t.cxx, "ar": "ar", "ninja": "ninja", "cmake": "cmake", "perl": "perl",
+                 **({"nasm": "nasm"} if self.t.nasm else {}),
+                 # For the key alone: the C library's headers.
+                 **({"xcrun": "xcrun"} if "apple" in self.target else {"as": "as", "ldd": "ldd"})}
+        self.tools = {}
+        for name, program in names.items():
+            found = shutil.which(program, path=path)
+            if not found:
+                raise Stop(f"The build tool {program} is missing: it is neither in DFV_TOOLS nor on PATH (PHASE6_DESIGN 7.1).")
+            self.tools[name] = Path(found)
+        return path.split(os.pathsep)
 
     def run(self, log, args, cwd):
         args = [str(a) for a in args]
@@ -330,20 +430,26 @@ class Builder:
     def key(self, r, archives):
         """What a library is built from; built again when any of it changes."""
         used = [n for n in (r.name, *r.submodules, *r.tools) if n]
-        what = {"steps": STEPS, "recipe": dataclasses.asdict(r), "flags": C_FLAGS, "tools": self.versions,
+        what = {"steps": STEPS, "recipe": dataclasses.asdict(r), "flags": self.t.flags, "tools": self.versions,
                 "sources": {n: archives[n][0]["sha256"] for n in used},
                 # Git may have checked them out with either line end.
                 "shims": {s.file: hashlib.sha256((SHIM / s.file).read_bytes().replace(b"\r\n", b"\n")).hexdigest() for s in r.shims}}
+        if not self.windows:
+            what["target"] = [self.target, self.options(r), self.t.env]
         return hashlib.sha256(json.dumps(what, sort_keys=True).encode()).hexdigest()
 
     def flags(self, work):
         # The build folder's path (the user's name in it) must not end up in
         # the exe through __FILE__.
-        return [*C_FLAGS, f"-ffile-prefix-map={work.as_posix()}=."]
+        return [*self.t.flags, f"-ffile-prefix-map={work.as_posix()}=."]
+
+    def options(self, r):
+        """The build system's options: the recipe's and the target's own."""
+        return [*r.options, *(self.t.options.get("cmake", ()) if r.system == "cmake" else ()), *self.t.options.get(r.name, ())]
 
     def build(self, r, archives, dest, key):
         name = r.name or "probe"
-        work = OUT / "build" / name
+        work = self.out / "build" / name
         shutil.rmtree(work, ignore_errors=True)
         s, b, new = work / "s", work / "b", work / "out"
         (new / "lib").mkdir(parents=True)
@@ -362,32 +468,36 @@ class Builder:
                            f"-DCMAKE_MAKE_PROGRAM={self.tools['ninja'].as_posix()}",
                            f"-DCMAKE_C_COMPILER={self.tools['gcc'].as_posix()}",
                            f"-DCMAKE_CXX_COMPILER={self.tools['g++'].as_posix()}",
-                           f"-DCMAKE_ASM_NASM_COMPILER={self.tools['nasm'].as_posix()}",
+                           *([f"-DCMAKE_ASM_NASM_COMPILER={self.tools['nasm'].as_posix()}"] if self.t.nasm else []),
                            f"-DCMAKE_C_FLAGS={text}", f"-DCMAKE_CXX_FLAGS={text}",
-                           *(o.replace("@PERL@", self.tools["perl"].as_posix()) for o in r.options)], work)
+                           *(o.replace("@PERL@", self.tools["perl"].as_posix()) for o in self.options(r))], work)
             self.run(log, [self.tools["ninja"], "-C", b, "-j", self.jobs, *r.targets], work)
         elif r.system == "meson":
             meson = work / "meson"
             unpack(archives["meson"][1], meson, only=lambda p: p == "meson.py" or p.startswith("mesonbuild/"))
             native = work / "tools.ini"
-            quoted = {n: "'" + self.tools[n].as_posix() + "'" for n in ("gcc", "ar", "nasm", "ninja")}
+            tools = {"c": "gcc", "ar": "ar", **({"nasm": "nasm"} if self.t.nasm else {}), "ninja": "ninja"}
             args = ", ".join("'" + f + "'" for f in flags)
-            native.write_text("[binaries]\n" f"c = {quoted['gcc']}\nar = {quoted['ar']}\nnasm = {quoted['nasm']}\nninja = {quoted['ninja']}\n"
+            native.write_text("[binaries]\n" + "".join(f"{n} = '{self.tools[t].as_posix()}'\n" for n, t in tools.items()) +
                               f"[built-in options]\nc_args = [{args}]\n", encoding="utf-8")
             self.env["NINJA"] = str(self.tools["ninja"])
             # The library's own build tool runs from its folder (not -I).
-            self.run(log, [sys.executable, meson / "meson.py", "setup", b, s, "--native-file", native, *r.options], work)
+            self.run(log, [sys.executable, meson / "meson.py", "setup", b, s, "--native-file", native, *self.options(r)], work)
             self.run(log, [self.tools["ninja"], "-C", b, "-j", self.jobs], work)
         for built, lib in r.libs.items():
             shutil.copyfile(b / built, new / "lib" / f"lib{lib}.a")
         for shim in r.shims:
-            obj = work / (Path(shim.file).stem + ".obj")
+            obj = work / (Path(shim.file).stem + (".obj" if self.windows else ".o"))
             cc = self.tools["g++" if shim.file.endswith(".cc") else "gcc"]
             inc = [f"-I{ {'s': s, 'b': b}[i.partition('/')[0]] / i.partition('/')[2] }" for i in shim.include]
             self.run(log, [cc, "-O2", "-DNDEBUG", "-Wall", *flags, f"-ffile-prefix-map={SHIM.as_posix()}=shim", *shim.flags, *inc,
                            "-c", SHIM / shim.file, "-o", obj], work)
-            self.run(log, [self.tools["ar"], "rcsD", new / "lib" / f"lib{shim.lib}.a", obj], work)
-        self.check_moves(log, sorted((new / "lib").glob("*.a")))
+            # Apple's ar has no D; ZERO_AR_DATE does the same there.
+            self.run(log, [self.tools["ar"], "rcs" if "apple" in self.target else "rcsD", new / "lib" / f"lib{shim.lib}.a", obj], work)
+        if self.windows:
+            self.check_moves(log, sorted((new / "lib").glob("*.a")))
+        elif r.name == "libjxl" and b"gcc_except_tab" not in (new / "lib" / "libdfv_jxl.a").read_bytes():
+            raise Stop("libjxl was built without C++ exceptions after all: memory that runs out would be lost (see _UNIX).")
         for place, name_in in r.headers.items():
             root, _, rest = place.partition("/")
             path, to = {"s": s, "b": b}[root] / rest, new / "include" / name_in
@@ -412,6 +522,10 @@ class Builder:
         move(new, dest)
         if not self.keep:
             shutil.rmtree(work, ignore_errors=True)
+            try:
+                work.parent.rmdir()  # only when empty
+            except OSError:
+                pass
 
     def check_moves(self, log, libs):
         """No aligned 256- or 512-bit move to or from memory in a compiled object (GCC bug 54412, see the top). NASM's
@@ -452,25 +566,34 @@ def up_to_date(dest, key):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description="Builds the C and C++ libraries of the native engine.")
-    p.add_argument("--tools", required=True)
-    p.add_argument("--perl", required=True)
+    p.add_argument("--tools", default=os.environ.get("DFV_TOOLS"), help="the folder with the build tools (default: DFV_TOOLS)")
+    p.add_argument("--perl", help="on Windows: Git's perl.exe")
     p.add_argument("--jobs", type=int, default=min(12, os.cpu_count() or 1))
     p.add_argument("--only", nargs="*", metavar="NAME", help="these libraries only (dav1d, libjxl, ..., probe)")
     p.add_argument("--keep", action="store_true", help="keep the build folders (out\\build)")
     p.add_argument("--check", action="store_true", help="build nothing; exit 1 if something is not up to date")
+    p.add_argument("--fetch", action="store_true", help="download the archives that are missing")
+    p.add_argument("--key", action="store_true", help="build nothing; print one hash of all that is built from")
     a = p.parse_args(argv)
     names = [r.name or "probe" for r in RECIPES]
     for n in a.only or ():
         if n not in names:
             raise Stop(f"No library is named {n}: {', '.join(names)}.")
-    archives = check_archives(load_sources())
+    sources = load_sources()
+    if a.key:
+        b, named = Builder(a.tools, a.perl, a.jobs, a.keep), {s["name"]: (s, None) for s in sources if s["use"] != "read"}
+        print(hashlib.sha256("".join(b.key(r, named) for r in RECIPES).encode()).hexdigest())
+        return 0
+    if a.fetch:
+        fetch(sources)
+    archives = check_archives(sources)
     b = Builder(a.tools, a.perl, a.jobs, a.keep)
     stale = 0
     for r in RECIPES:
         name = r.name or "probe"
         if a.only and name not in a.only:
             continue
-        dest = OUT / (f'{name}-{archives[name][0]["version"]}' if r.name else name)
+        dest = b.out / (f'{name}-{archives[name][0]["version"]}' if r.name else name)
         key = b.key(r, archives)
         if up_to_date(dest, key):
             print(f"{dest.name}: already built", flush=True)
@@ -483,11 +606,6 @@ def main(argv=None):
         b.build(r, archives, dest, key)
         size = sum(f.stat().st_size for f in (dest / "lib").glob("*.a"))
         print(f"{dest.name}: built in {time.perf_counter() - t:.0f} s ({size / 1e6:.1f} MB of static libraries)", flush=True)
-    if not a.keep:
-        try:
-            (OUT / "build").rmdir()  # only when empty
-        except OSError:
-            pass
     return 1 if stale else 0
 
 

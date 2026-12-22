@@ -89,7 +89,7 @@ pub const LAYOUT_I444: c_int = 3;
 #[repr(C)]
 pub struct Picture {
     pub seq_hdr: *mut c_void,
-    pub frame_hdr: *mut c_void,
+    pub frame_hdr: *const FrameHeader,
     /// Y, U, V: bytes for 8 bits per sample, 16-bit words above.
     pub data: [*mut c_void; 3],
     /// Bytes from row to row: Y; U and V.
@@ -108,9 +108,51 @@ pub struct Picture {
     pub allocator_data: *mut c_void,
 }
 
+/// `Dav1dFrameHeader`, its first fields (checked on a picture in layers:
+/// `avif/decode.rs`).
+#[repr(C)]
+pub struct FrameHeader {
+    /// `Dav1dFilmGrainData`, and whether there is any.
+    film_grain: [u64; 29],
+    pub frame_type: c_int,
+    /// As coded, and as shown.
+    pub width: [c_int; 2],
+    pub height: c_int,
+    pub frame_offset: u8,
+    pub temporal_id: u8,
+    /// Which layer it is, of a picture in layers.
+    pub spatial_id: u8,
+}
+
+/// `Dav1dSequenceHeader`, as far as a reader asks: what the stream says of its
+/// pictures before any is decoded. (`rest` is room for what dav1d writes too.)
+#[repr(C)]
+pub struct SequenceHeader {
+    pub profile: u8,
+    /// The largest frame; a still picture's own size.
+    pub max_width: c_int,
+    pub max_height: c_int,
+    /// `LAYOUT_*`.
+    pub layout: c_int,
+    /// H.273's codes; 2: not said.
+    pub primaries: c_int,
+    pub transfer: c_int,
+    pub matrix: c_int,
+    /// Where 4:2:0 chroma lies: 0 not said, 1 level with the left luma sample
+    /// of its pair and midway between the rows, 2 on the first of its four.
+    pub chroma_position: c_int,
+    /// 0, 1 or 2: 8, 10 or 12 bits.
+    pub high_depth: u8,
+    pub full_range: u8,
+    rest: [u8; 774],
+}
+
 /// `DAV1D_ERR(EAGAIN)`: more input is wanted (or, from `dav1d_send_data`, a
 /// picture has to be taken first).
 pub const EAGAIN: c_int = if cfg!(target_vendor = "apple") { -35 } else { -11 };
+
+/// `DAV1D_ERR(ENOMEM)`.
+pub const ENOMEM: c_int = -12;
 
 extern "C" {
     pub fn dav1d_version() -> *const c_char;
@@ -118,12 +160,25 @@ extern "C" {
     /// 0 when it went well, else a negative errno, as the others here.
     pub fn dav1d_open(c_out: *mut *mut Context, s: *const Settings) -> c_int;
     pub fn dav1d_close(c_out: *mut *mut Context);
+    /// Forgets the stream so far and what of it is still to come.
+    pub fn dav1d_flush(c: *mut Context);
     /// Room for `sz` bytes in `data`, whose place it returns; null without memory.
     pub fn dav1d_data_create(data: *mut Data, sz: usize) -> *mut u8;
+    /// `data` on the caller's own bytes; `free` is called when dav1d needs
+    /// them no more, at the latest from `dav1d_close`.
+    pub fn dav1d_data_wrap(
+        data: *mut Data,
+        buf: *const u8,
+        sz: usize,
+        free: Option<unsafe extern "C" fn(buf: *const u8, cookie: *mut c_void)>,
+        cookie: *mut c_void,
+    ) -> c_int;
     pub fn dav1d_data_unref(data: *mut Data);
     pub fn dav1d_send_data(c: *mut Context, input: *mut Data) -> c_int;
     pub fn dav1d_get_picture(c: *mut Context, out: *mut Picture) -> c_int;
     pub fn dav1d_picture_unref(p: *mut Picture);
+    /// The sequence header among the first `sz` bytes of a stream.
+    pub fn dav1d_parse_sequence_header(out: *mut SequenceHeader, buf: *const u8, sz: usize) -> c_int;
     fn dav1d_set_cpu_flags_mask(mask: c_uint);
 }
 

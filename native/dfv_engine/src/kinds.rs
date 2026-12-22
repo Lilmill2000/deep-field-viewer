@@ -8,7 +8,7 @@
 
 use crate::rare::{jxr, legacy, more};
 use crate::sniff::Kind;
-use crate::{jls, pdf, raw, small, svg};
+use crate::{avif, jls, pdf, raw, small, svg};
 
 /// One kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,10 +51,10 @@ pub static KINDS: [KindRow; 40] = [
     row("tiff", "TIFF", &[".tif", ".tiff", ".btf", ".tf8"], "image/tiff", 1, true, &["tiff"]),
     row("webp", "WebP", &[".webp"], "image/webp", 1, true, &["webp"]),
     row("gif", "GIF", &[".gif"], "image/gif", 1, true, &["gif"]),
-    // (AVIF and JPEG 2000: F4 turns them on, once Phase 5's readers are in.)
-    row("avif", "AVIF", &[".avif", ".avifs"], "image/avif", 1, false, &["avif"]),
+    row("avif", "AVIF", &[".avif", ".avifs"], "image/avif", 1, avif::READY, &["avif"]),
     row("jpegxl", "JPEG XL", &[".jxl"], "image/jxl", 1, true, &["jxl"]),
     row("heif", "HEIC", &[".heic", ".heif", ".hif", ".heics"], "image/heic", 1, small::HEIF_READY, &["heic"]),
+    // (F4 turns it on, once Phase 5's reader is in.)
     row("jpeg2k", "JPEG 2000", &[".jp2", ".j2k", ".j2c", ".jpc", ".jpf", ".jpx", ".jph"], "image/jp2", 1, false, &["jp2"]),
     row("jpegxr", "JPEG XR", &[".jxr", ".wdp", ".hdp"], "image/jxr", 1, jxr::READY, &["jxr"]),
     row(

@@ -319,8 +319,7 @@ fn blocks() {
         // Around the size counted from; the first thread also the one checked from.
         let mut sizes = vec![1, 40, 5000, MB / 3, MB - 1, MB, MB + 1, 3 * MB, 2 * MB + 17];
         if t == 0 {
-            // And the one from which an Apple chip's come straight from the system.
-            sizes.extend([8 * MB - 1, 8 * MB, 8 * MB + 1, 20 * MB, 64 * MB - 1, 64 * MB, 130 * MB]);
+            sizes.extend([64 * MB - 1, 64 * MB, 130 * MB]);
         }
         for align in [1, 8, 16, 32, 64, 4096] {
             for (i, &size) in sizes.iter().enumerate() {
@@ -350,41 +349,6 @@ fn blocks() {
         }
     });
     assert_eq!(sys::alloc::held(), before);
-}
-
-/// What the system says this program holds: a Mac's own count, which rises
-/// and falls with it.
-#[cfg(target_os = "macos")]
-fn footprint() -> usize {
-    // SAFETY: the structure this flavour fills in.
-    unsafe {
-        let mut now: libc::rusage_info_v2 = std::mem::zeroed();
-        assert_eq!(libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V2, &mut now as *mut _ as *mut libc::rusage_info_t), 0);
-        now.ri_phys_footprint as usize
-    }
-}
-
-/// The allocator of Macs with an Apple chip keeps what was freed: big blocks
-/// don't come from it.
-#[cfg(target_os = "macos")]
-#[test]
-fn freed_blocks_go_back_to_the_system() {
-    passes("three_blocks_come_and_go");
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-#[ignore = "run by freed_blocks_go_back_to_the_system"]
-fn three_blocks_come_and_go() {
-    let first = footprint();
-    for size in [20 * MB, 300 * MB] {
-        let blocks: Vec<Vec<u8>> = (1..4).map(|i| vec![i; size]).collect();
-        let full = footprint();
-        drop(std::hint::black_box(blocks));
-        let after = footprint();
-        println!("three blocks of {} MB: {} MB, freed {} MB", size / MB, (full - first) / MB, after.saturating_sub(first) / MB);
-        assert!(full - first >= 3 * size - MB && after <= first + MB, "{first} {full} {after}");
-    }
 }
 
 // -- Files that change while they are mapped ---------------------------------------

@@ -34,7 +34,6 @@ pub use vips::HOW as VIPS_HOW;
 mod whole;
 
 use std::fs::File;
-use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -1172,7 +1171,7 @@ impl PieceData {
     }
 }
 
-/// A file read with positional reads (`FileExt::seek_read`), one handle a
+/// A file read with positional reads (`sys::read_at`), one handle a
 /// thread at a time, as `RawRows` reads.
 pub(crate) struct Reads {
     file: PathBuf,
@@ -1196,17 +1195,13 @@ impl Reads {
         let mut got = 0;
         let mut result = Ok(());
         while got < buf.len() {
-            match fh.seek_read(&mut buf[got..], at + got as u64) {
+            match crate::sys::read_at(&fh, &mut buf[got..], at + got as u64) {
                 Ok(0) => {
                     result = Err(Error::damaged(messages::TIFF_SHORT_READ));
                     break;
                 }
                 Ok(n) => got += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) if e.raw_os_error() == Some(38) => {
-                    result = Err(Error::damaged(messages::TIFF_SHORT_READ));
-                    break;
-                }
                 Err(e) => {
                     result = Err(read_failed(&e, &self.file).unwrap_or_else(|| Error::damaged(messages::TIFF_SHORT_READ)));
                     break;
@@ -1353,11 +1348,10 @@ impl RawRows {
     fn read(&self, fh: &File, buf: &mut [u8], at: u64) -> Result<(), Error> {
         let mut got = 0;
         while got < buf.len() {
-            match fh.seek_read(&mut buf[got..], at + got as u64) {
+            match crate::sys::read_at(fh, &mut buf[got..], at + got as u64) {
                 Ok(0) => return Err(Error::damaged(messages::TIFF_SHORT_READ)),
                 Ok(n) => got += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) if e.raw_os_error() == Some(38) => return Err(Error::damaged(messages::TIFF_SHORT_READ)),
                 Err(e) => {
                     return Err(read_failed(&e, &self.file).unwrap_or_else(|| Error::damaged(messages::TIFF_SHORT_READ)))
                 }

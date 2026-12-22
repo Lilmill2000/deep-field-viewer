@@ -14,17 +14,21 @@
 #include "jxl/parallel_runner.h"
 #include "jxl/types.h"
 
-// 1 SSE2, 2 SSE4, 3 AVX2, 4 AVX-512; 0 when nothing was dispatched since the
-// start or the last change of the hold.
+// 1 SSE2, 2 SSE4, 3 AVX2, 4 AVX-512, 5 any of NEON's, 6 any of SVE's; 0 when
+// nothing was dispatched since the start or the last change of the hold.
 extern "C" int dfv_probe_hwy_level() {
   const hwy::ChosenTarget& chosen = hwy::GetChosenTarget();
   if (!chosen.IsInitialized()) return 0;
   // Index 0 means "not chosen yet"; index 1 is the lowest of the shifted bits.
   const int64_t target = int64_t{1} << (chosen.GetIndex() - 1 + HWY_HIGHEST_TARGET_BIT + 1 - HWY_MAX_DYNAMIC_TARGETS);
+#if HWY_ARCH_X86
   if (target >= HWY_SSSE3) return 1;
   if (target == HWY_SSE4) return 2;
   if (target == HWY_AVX2) return 3;
   return 4;
+#else
+  return target & HWY_ALL_NEON ? 5 : target & HWY_ALL_SVE ? 6 : 1;
+#endif
 }
 
 extern "C" JxlParallelRetCode dfv_jxl_run(void* user, void* opaque, JxlParallelRunInit init, JxlParallelRunFunction run,

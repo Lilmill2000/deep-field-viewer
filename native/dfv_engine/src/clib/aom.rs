@@ -176,26 +176,6 @@ extern "C" {
     pub fn aom_img_free(img: *mut Image);
 }
 
-/// Sets a variable where the C library's `getenv` finds it: on Windows the C
-/// runtime has a copy of its own, which `std::env::set_var` does not reach.
-/// An empty value removes it.
-fn set_c_env(name: &std::ffi::CStr, value: &std::ffi::CStr) {
-    #[cfg(windows)]
-    {
-        extern "C" {
-            fn _putenv_s(name: *const c_char, value: *const c_char) -> c_int;
-        }
-        // SAFETY: two NUL-terminated strings, which msvcrt copies.
-        unsafe { _putenv_s(name.as_ptr(), value.as_ptr()) };
-    }
-    #[cfg(not(windows))]
-    match (name.to_str(), value.to_str()) {
-        (Ok(name), Ok("")) => std::env::remove_var(name),
-        (Ok(name), Ok(value)) => std::env::set_var(name, value),
-        _ => {}
-    }
-}
-
 /// Whether the engine itself set the variable: a value the user gave is not
 /// removed when the hold is lifted.
 static HELD: AtomicBool = AtomicBool::new(false);
@@ -215,5 +195,5 @@ pub fn hold_simd(level: i32) {
     if !mask.is_empty() {
         HELD.store(true, Ordering::SeqCst);
     }
-    set_c_env(c"AOM_SIMD_CAPS_MASK", mask);
+    super::set_c_env(c"AOM_SIMD_CAPS_MASK", mask);
 }

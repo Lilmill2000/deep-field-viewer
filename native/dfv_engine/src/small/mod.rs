@@ -44,6 +44,7 @@ mod mf;
 pub mod nsgif;
 pub mod nv12;
 pub mod pil;
+pub(crate) mod place;
 pub mod pnm;
 pub mod qoi;
 pub mod tga;

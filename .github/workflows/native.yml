@@ -14,42 +14,129 @@ concurrency:
   group: native-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # The oldest macOS the program runs on; nothing reads it elsewhere.
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+  # The newest NASM on 2026-12-21, by the hash in Homebrew's formula.
+  NASM: "3.02"
+  NASM_SHA256: 87336eba53b4acfe917424ab5d500d2b0054d9f5148d35c2273ccf2cfb712f0d
+
 jobs:
   test:
+    name: ${{ matrix.os }}${{ matrix.container && ' (glibc 2.28)' }}
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2025, macos-26, macos-26-intel, ubuntu-24.04, ubuntu-24.04-arm, windows-11-arm]
+        glibc: [own]
+        # Where the Linux program is to be built (PHASE6_DESIGN 7.1): a C
+        # library as old as the oldest it runs on, and a new GCC. The Rust
+        # there is the runner's.
+        include:
+          - os: ubuntu-24.04
+            glibc: "2.28"
+            container:
+              image: quay.io/pypa/manylinux_2_28_x86_64:2026.12.19-1@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7
+              volumes: ["/home/runner/.rustup:/opt/rustup", "/home/runner/.cargo:/opt/cargo"]
+          - os: ubuntu-24.04-arm
+            glibc: "2.28"
+            container:
+              image: quay.io/pypa/manylinux_2_28_aarch64:2026.12.19-1@sha256:1f465d74b21124b939ef162897c89b92d97d287e3e82480618edd5a9ae5126a6
+              volumes: ["/home/runner/.rustup:/opt/rustup", "/home/runner/.cargo:/opt/cargo"]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    container: ${{ matrix.container }}
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
         working-directory: native
     steps:
       - uses: actions/checkout@v4
+      - name: The container's tools
+        if: matrix.glibc == '2.28'
+        run: |
+          dnf install -yq cmake ninja-build perl-core
+          { echo "RUSTUP_HOME=/opt/rustup"; echo "CARGO_HOME=/opt/cargo"; } >> "$GITHUB_ENV"
+          { echo /opt/python/cp312-cp312/bin; echo /opt/cargo/bin; } >> "$GITHUB_PATH"
       - name: Versions
         run: rustup show && cargo --version && cmake --version | head -1
       - name: Core tests
         run: cargo test -p dfv_core --release --locked
-      # What the engine asks of Linux and macOS (P6-S2), as a crate of its own
-      # until the whole engine links there (S5). Not run on a Mac or on Arm
-      # before: to be confirmed on the runners.
+
+      # The C and C++ libraries (P6-S3). NASM, for x86-64's, from its own
+      # source by hash: Homebrew has no packages for Intel Macs any more.
+      - name: Ninja
+        if: always() && runner.os == 'Linux'
+        run: command -v ninja || { sudo apt-get update -q && sudo apt-get install -yq ninja-build; }
+      - name: NASM, kept
+        id: nasm
+        if: always() && runner.os != 'Windows' && runner.arch == 'X64'
+        uses: actions/cache@v6
+        with:
+          path: ~/nasm
+          key: nasm-${{ env.NASM_SHA256 }}-${{ matrix.os }}-${{ matrix.glibc }}
+      - name: NASM
+        if: always() && runner.os != 'Windows' && runner.arch == 'X64'
+        run: |
+          if [ ! -x ~/nasm/nasm ]; then
+            mkdir -p ~/nasm/src && cd ~/nasm/src
+            curl -fsSL --retry 3 -o ../nasm.tar.xz "https://www.nasm.us/pub/nasm/releasebuilds/$NASM/nasm-$NASM.tar.xz"
+            echo "$NASM_SHA256  ../nasm.tar.xz" | shasum -a 256 -c -
+            tar -xf ../nasm.tar.xz --strip-components=1
+            ./configure > /dev/null
+            make -j4 nasm > /dev/null
+            cp nasm ..
+            cd ..
+            rm -rf src nasm.tar.xz
+          fi
+          ~/nasm/nasm -v
+          echo ~/nasm >> "$GITHUB_PATH"
+      - name: What the libraries are built from
+        id: libraries
+        if: always() && runner.os != 'Windows'
+        run: echo "key=$(python3 -I third_party/build_deps.py --key)" | tee -a "$GITHUB_OUTPUT"
+      - name: Libraries, kept
+        id: kept
+        if: always() && steps.libraries.outputs.key
+        uses: actions/cache/restore@v6
+        with:
+          path: native/third_party/out
+          key: libraries-${{ matrix.os }}-${{ steps.libraries.outputs.key }}
+      - name: Build the libraries
+        id: built
+        if: always() && steps.libraries.outputs.key && steps.kept.outputs.cache-hit != 'true'
+        run: time python3 -I third_party/build_deps.py --fetch
+      - name: Keep the libraries
+        if: always() && steps.built.outcome == 'success'
+        uses: actions/cache/save@v6
+        with:
+          path: native/third_party/out
+          key: libraries-${{ matrix.os }}-${{ steps.libraries.outputs.key }}
+      # These and what the engine asks of Linux and macOS (P6-S2), as a crate
+      # of its own until the whole engine links there (S5).
+      - name: Libraries link and work
+        if: always() && runner.os != 'Windows'
+        run: cargo test --manifest-path dfv_engine/tests/unix/Cargo.toml --target-dir target --release --locked --test clib --test cxx_probe -- --nocapture
       - name: Engine's system layer
         if: always() && runner.os != 'Windows'
-        run: cargo test --manifest-path dfv_engine/tests/unix/Cargo.toml --target-dir target --release --locked
-      # Being ported: shows what still ties the engine to Windows, and does
-      # not fail the run yet.
-      - name: Assembler
-        if: always()
-        continue-on-error: true
+        run: cargo test --manifest-path dfv_engine/tests/unix/Cargo.toml --target-dir target --release --locked --lib --test unix_memory
+      - name: No newer C library is needed
+        if: always() && matrix.glibc == '2.28'
         run: |
-          case "${{ matrix.os }}" in
-            ubuntu-24.04) sudo apt-get update -q && sudo apt-get install -yq nasm ;;
-            macos-26-intel) brew install nasm ;;
-            windows-2025) choco install nasm -y --no-progress && echo "C:/Program Files/NASM" >> "$GITHUB_PATH" ;;
-          esac
+          for f in $(find target/release -type f -perm -u+x \( -name 'clib-*' -o -name 'cxx_probe-*' \)); do
+            echo "$f: $(objdump -p "$f" | awk '$1 == "NEEDED" { printf "%s ", $2 }')"
+            newest=$(objdump -T "$f" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+            echo "  $newest"
+            [ "$(printf '%s\n' GLIBC_2.28 "$newest" | sort -V | tail -1)" = GLIBC_2.28 ]
+          done
+
+      # Being ported: shows what still ties the engine to Windows, and does
+      # not fail the run yet. Only the Rust code: no library is built or linked.
       - name: Engine check (being ported)
         if: always()
         continue-on-error: true
+        env:
+          DFV_CHECK_ONLY: "1"
+          TURBOJPEG_SOURCE: explicit
+          TURBOJPEG_LIB_DIR: .
         run: cargo check -p dfv_engine --release --locked --keep-going --message-format short 2>&1 | tail -150; exit ${PIPESTATUS[0]}

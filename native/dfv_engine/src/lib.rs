@@ -5,6 +5,7 @@
 //! The modules come task by task (design section 9).
 
 pub mod anim;
+pub mod avif;
 pub mod budget;
 pub mod clib;
 pub mod colour;

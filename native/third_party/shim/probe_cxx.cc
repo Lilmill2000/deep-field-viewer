@@ -5,7 +5,12 @@
 // through its C functions, so jxl_shim.cc catches at that border, as
 // dfv_probe_cxx_guarded does here. An exception that reaches a Rust frame
 // ends the program.
+#ifdef __x86_64__
 #include <immintrin.h>
+#ifndef _WIN32
+#include <cpuid.h>
+#endif
+#endif
 
 #include <atomic>
 #include <cstdint>
@@ -100,7 +105,22 @@ extern "C" int dfv_probe_cxx_guarded(int fail) {
 // GCC bug 54412: a 32-byte vector passed by value is put on a stack that
 // Windows aligns to 16 bytes only. build_deps.py's assembler option makes
 // these moves unaligned; without it this crashes on about every second
-// stack position. `shift` moves the stack by 16 bytes at a time.
+// stack position. `shift` moves the stack by 16 bytes at a time. -1: this CPU
+// has no AVX2.
+#ifdef __x86_64__
+static bool has_avx2() {
+#ifdef _WIN32
+  return __builtin_cpu_supports("avx2");
+#else
+  // GCC's and clang's own test needs a part of their run-time libraries that
+  // Rust does not link.
+  unsigned a, b, c, d, low, high;
+  if (!__get_cpuid(1, &a, &b, &c, &d) || !(c & bit_OSXSAVE)) return false;
+  __asm__("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
+  return (low & 6) == 6 && __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & bit_AVX2);
+#endif
+}
+
 __attribute__((noinline, target("avx2"))) static __m256i add(__m256i* to, __m256i by, float) {
   to[1] = _mm256_add_epi8(to[1], by);
   return to[1];
@@ -118,7 +138,7 @@ __attribute__((noinline, target("avx2"))) static __m256i by_value(const uint8_t*
 }
 
 extern "C" int dfv_probe_cxx_vectors(int shift) {
-  if (!__builtin_cpu_supports("avx2")) return -1;
+  if (!has_avx2()) return -1;
   volatile char* moved = static_cast<volatile char*>(__builtin_alloca(16 * static_cast<size_t>(shift) + 16));
   moved[0] = 0;
   uint8_t in[128], out[32];
@@ -133,3 +153,6 @@ extern "C" int dfv_probe_cxx_vectors(int shift) {
   for (int i = 0; i < 32; i++) sum = sum * 31 + out[i];
   return static_cast<int>(sum & 0x7fffffff);
 }
+#else
+extern "C" int dfv_probe_cxx_vectors(int) { return -1; }
+#endif

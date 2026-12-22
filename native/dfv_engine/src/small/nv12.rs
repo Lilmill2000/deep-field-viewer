@@ -31,7 +31,7 @@ pub enum Rounding {
 
 /// The two numbers of a matrix (H.273 table 4), by its code; None for the
 /// codes this does not convert (identity, YCgCo, constant luminance ...).
-fn kr_kb(matrix: u8) -> Option<(f64, f64)> {
+pub(crate) fn kr_kb(matrix: u8) -> Option<(f64, f64)> {
     Some(match matrix {
         1 => (0.2126, 0.0722),
         4 => (0.30, 0.11),
@@ -110,6 +110,11 @@ impl Siting {
             _ => return None,
         };
         Some(Siting { across, down })
+    }
+
+    /// The weights across, for the left and the right pixel of a pair.
+    pub(crate) fn across(&self) -> [[u16; 3]; 2] {
+        self.across
     }
 
     /// The chroma rows luma row `y` is made from, with their weights: `y / 2`
@@ -195,12 +200,6 @@ impl Look {
         let luma = _mm_set1_epi32(self.matrix.luma);
         let m = self.matrix.rgb.map(|(m, off)| (_mm_set1_epi32(pair(m)), _mm_set1_epi32(off)));
         let zero = _mm_setzero_si128();
-        let (rg0, b0, rg1, b1) = (
-            _mm_setr_epi8(0, 8, -1, 1, 9, -1, 2, 10, -1, 3, 11, -1, 4, 12, -1, 5),
-            _mm_setr_epi8(-1, -1, 0, -1, -1, 1, -1, -1, 2, -1, -1, 3, -1, -1, 4, -1),
-            _mm_setr_epi8(13, -1, 6, 14, -1, 7, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1),
-            _mm_setr_epi8(-1, 5, -1, -1, 6, -1, -1, 7, -1, -1, -1, -1, -1, -1, -1, -1),
-        );
         while x + 8 <= w {
             let load = |at: usize| _mm_loadu_si128(uv.as_ptr().add(x + at) as *const __m128i);
             let (before, own, after) = (load(0), load(2), load(4));
@@ -219,9 +218,7 @@ impl Look {
             };
             let rg = _mm_packus_epi16(colour(m[0]), colour(m[1]));
             let b = _mm_packus_epi16(colour(m[2]), zero);
-            let to = out.as_mut_ptr().add(3 * x);
-            _mm_storeu_si128(to as *mut __m128i, _mm_or_si128(_mm_shuffle_epi8(rg, rg0), _mm_shuffle_epi8(b, b0)));
-            _mm_storel_epi64(to.add(16) as *mut __m128i, _mm_or_si128(_mm_shuffle_epi8(rg, rg1), _mm_shuffle_epi8(b, b1)));
+            pack8(rg, b, out.as_mut_ptr().add(3 * x));
             x += 8;
         }
         x
@@ -241,13 +238,6 @@ impl Look {
         let luma = _mm256_set1_epi32(self.matrix.luma);
         let m = self.matrix.rgb.map(|(m, off)| (_mm256_set1_epi32(pair(m)), _mm256_set1_epi32(off)));
         let zero = _mm256_setzero_si256();
-        let both = |v: __m128i| _mm256_broadcastsi128_si256(v);
-        let (rg0, b0, rg1, b1) = (
-            both(_mm_setr_epi8(0, 8, -1, 1, 9, -1, 2, 10, -1, 3, 11, -1, 4, 12, -1, 5)),
-            both(_mm_setr_epi8(-1, -1, 0, -1, -1, 1, -1, -1, 2, -1, -1, 3, -1, -1, 4, -1)),
-            both(_mm_setr_epi8(13, -1, 6, 14, -1, 7, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1)),
-            both(_mm_setr_epi8(-1, 5, -1, -1, 6, -1, -1, 7, -1, -1, -1, -1, -1, -1, -1, -1)),
-        );
         let mut x = 0;
         while x + 16 <= w {
             let load = |at: usize| _mm256_loadu_si256(uv.as_ptr().add(x + at) as *const __m256i);
@@ -267,22 +257,43 @@ impl Look {
             };
             let rg = _mm256_packus_epi16(colour(m[0]), colour(m[1]));
             let b = _mm256_packus_epi16(colour(m[2]), zero);
-            let first = _mm256_or_si256(_mm256_shuffle_epi8(rg, rg0), _mm256_shuffle_epi8(b, b0));
-            let rest = _mm256_or_si256(_mm256_shuffle_epi8(rg, rg1), _mm256_shuffle_epi8(b, b1));
-            let to = out.as_mut_ptr().add(3 * x);
-            _mm_storeu_si128(to as *mut __m128i, _mm256_castsi256_si128(first));
-            _mm_storel_epi64(to.add(16) as *mut __m128i, _mm256_castsi256_si128(rest));
-            _mm_storeu_si128(to.add(24) as *mut __m128i, _mm256_extracti128_si256::<1>(first));
-            _mm_storel_epi64(to.add(40) as *mut __m128i, _mm256_extracti128_si256::<1>(rest));
+            pack16(rg, b, out.as_mut_ptr().add(3 * x));
             x += 16;
         }
         x
     }
 }
 
+/// Eight pixels as 24 bytes of RGB at `to`: `rg` holds their reds, then
+/// their greens; `b` their blues in its lower half.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "ssse3")]
+pub(crate) unsafe fn pack8(rg: std::arch::x86_64::__m128i, b: std::arch::x86_64::__m128i, to: *mut u8) {
+    use std::arch::x86_64::*;
+    let (rg0, b0, rg1, b1) = (
+        _mm_setr_epi8(0, 8, -1, 1, 9, -1, 2, 10, -1, 3, 11, -1, 4, 12, -1, 5),
+        _mm_setr_epi8(-1, -1, 0, -1, -1, 1, -1, -1, 2, -1, -1, 3, -1, -1, 4, -1),
+        _mm_setr_epi8(13, -1, 6, 14, -1, 7, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1),
+        _mm_setr_epi8(-1, 5, -1, -1, 6, -1, -1, 7, -1, -1, -1, -1, -1, -1, -1, -1),
+    );
+    _mm_storeu_si128(to as *mut __m128i, _mm_or_si128(_mm_shuffle_epi8(rg, rg0), _mm_shuffle_epi8(b, b0)));
+    _mm_storel_epi64(to.add(16) as *mut __m128i, _mm_or_si128(_mm_shuffle_epi8(rg, rg1), _mm_shuffle_epi8(b, b1)));
+}
+
+/// [`pack8`] for sixteen pixels, 48 bytes: each half holds eight.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn pack16(rg: std::arch::x86_64::__m256i, b: std::arch::x86_64::__m256i, to: *mut u8) {
+    use std::arch::x86_64::*;
+    pack8(_mm256_castsi256_si128(rg), _mm256_castsi256_si128(b), to);
+    pack8(_mm256_extracti128_si256::<1>(rg), _mm256_extracti128_si256::<1>(b), to.add(24));
+}
+
 /// Two 16-bit weights in one 32-bit lane, the first in its low half.
 #[cfg(target_arch = "x86_64")]
-fn pair(m: [i16; 2]) -> i32 {
+pub(crate) fn pair(m: [i16; 2]) -> i32 {
     (m[0] as u16 as u32 | (m[1] as u16 as u32) << 16) as i32
 }
 

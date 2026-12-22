@@ -10,13 +10,14 @@
 //! 6. `plan_jpeg_whole`, in the slot of `_plan_vips` (the reader of JPEGs
 //!    without restart markers): `jpeg::whole::plan_whole`
 //! 7. GIF and WebP as libvips reads them: `small::vips::plan_vips`
-//! 8. the array readers: `small::plan_array`, the PNG module for APNG and
+//! 8. the array readers: `small::plan_array`, `avif::plan`, the PNG module for APNG and
 //!    `rare::plan` (run first for their kinds, as in Python; the kinds not
 //!    ported yet give needs_fallback). The kinds this version drops
 //!    (PHASE5_DESIGN 4.10) get the dropped-kind message before any of these.
 
 use std::path::Path;
 
+use crate::avif;
 use crate::budget::Budget;
 use crate::error::{Error, ErrorKind};
 use crate::fits;
@@ -71,6 +72,9 @@ pub(crate) fn plan(path: &Path, kind: Option<Kind>, budget: Budget) -> Result<Pl
             if let Some(planned) = small::plan_array(path, kind, budget)? {
                 return Ok(planned);
             }
+        }
+        if kind == Kind::Avif {
+            return avif::plan(path, budget);
         }
         if kind == Kind::Apng {
             // imagecodecs' first picture is the PNG module's (P5-8)
@@ -263,7 +267,7 @@ mod tests {
                 assert!(!e.needs_fallback && e.final_, "{k:?}: {e:?}");
                 continue;
             }
-            if small::reads(k) || rare::reads(k) {
+            if small::reads(k) || rare::reads(k) || k == Kind::Avif {
                 assert!(!e.needs_fallback && e.final_, "{k:?}: {e:?}");
                 assert_eq!(e.kind, ErrorKind::FileNotFound, "{k:?}");
                 continue;

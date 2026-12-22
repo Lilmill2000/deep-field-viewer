@@ -2,7 +2,8 @@
 //! AVIF (PHASE5_DESIGN 4.1). One parser for both: `ftyp`; `meta` with
 //! `hdlr`, `pitm`, `iinf`, `iloc`, `iref`, `idat`; `iprp` (`ipco`, `ipma`)
 //! with the properties `ispe`, `pixi`, `colr` (`nclx`, `prof`, `rICC`),
-//! `irot`, `imir`, `clap`, `av1C`, `hvcC` and `auxC`; and `grid` items.
+//! `irot`, `imir`, `clap`, `av1C`, `a1op`, `lsel`, `hvcC` and `auxC`; and
+//! `grid` items.
 //!
 //! It reads the boxes only, never a coded picture. Every box inside `meta`
 //! is checked to lie inside its parent and every field inside its box; any
@@ -17,6 +18,8 @@
 //! `meta` has been found, a box cut short, running past the end of the file,
 //! or running to it (size 0) makes the file [`Bad`]; after one, the walk
 //! just stops there, so trailing bytes or a cut last box keep the profile.
+//! (AVIF is Python's libavif's to read, which takes an only `meta` that runs
+//! to the end of the file: [`Heif::parse_avif`].)
 //! A `meta` that is cut short is always Bad. Whatever was wrong or unusual
 //! outside `meta` is kept in [`Heif::outside_meta`].
 //!
@@ -27,8 +30,8 @@
 //! longer than what it lies in ([`Heif::item_data`]). An `iref` reference
 //! to no item is Bad as well (libheif refuses the file).
 //!
-//! The first sample of an AVIF sequence (`avis`) without a still item comes
-//! with the AVIF reader (P5-3), and the writer with AVIF export (P5-11).
+//! A sequence (`avis`) has its pictures in tracks instead: [`tracks`] gives
+//! each track's first picture (P5-3). The writer comes with AVIF export (P5-11).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -256,6 +259,10 @@ pub enum Property {
     Clap { width: (u32, u32), height: (u32, u32), horiz_off: (i32, u32), vert_off: (i32, u32) },
     /// The AV1 configuration record, `len` bytes at `at`.
     Av1C { at: usize, len: usize },
+    /// The operating point of an AV1 stream to decode (`a1op`).
+    A1op(u8),
+    /// The layer of a picture in layers to show (`lsel`), 0xFFFF for none.
+    Lsel(u16),
     HvcC(HvcC),
     /// An auxiliary picture's type (`urn:mpeg:hevc:2015:auxid:1`: alpha).
     AuxC { urn: String },
@@ -331,6 +338,16 @@ impl<'a> Heif<'a> {
     /// The boxes of the file `data`: `ftyp` first, then the top level as
     /// libheif walks it (the module's notes), and the last `meta` read.
     pub fn parse(data: &'a [u8]) -> Result<Heif<'a>, Bad> {
+        Heif::walk(data, false)
+    }
+
+    /// [`Heif::parse`] for AVIF: a `meta` of size 0, the first, is read to
+    /// the end of the file, as libavif reads it.
+    pub fn parse_avif(data: &'a [u8]) -> Result<Heif<'a>, Bad> {
+        Heif::walk(data, true)
+    }
+
+    fn walk(data: &'a [u8], open_meta: bool) -> Result<Heif<'a>, Bad> {
         let end = data.len();
         let ftyp = match header(data, 0, end) {
             Ok((kind, _, _)) if kind == *b"ftyp" => one_box(data, 0, end)?,
@@ -356,7 +373,8 @@ impl<'a> Heif<'a> {
                 }
                 Err(e) => return Err(e),
             };
-            let Some(size) = size else {
+            let open = open_meta && meta.is_none() && kind == *b"meta";
+            let Some(size) = size.or(open.then_some((end - at) as u64)) else {
                 // Size 0, to the end of the file: libheif stops here, and a
                 // `meta` of that size is not taken (the earlier one is).
                 if meta.is_none() && kind == *b"meta" {
@@ -833,6 +851,8 @@ fn property(data: &[u8], span: Span) -> Result<Property, Bad> {
             let (at, len) = b.rest();
             Property::Av1C { at, len }
         }
+        b"a1op" => Property::A1op(b.u8()?),
+        b"lsel" => Property::Lsel(b.u16()?),
         b"hvcC" => Property::HvcC(hvcc(&mut b)?),
         b"auxC" => {
             b.full()?;
@@ -840,6 +860,97 @@ fn property(data: &[u8], span: Span) -> Result<Property, Bad> {
         }
         k => Property::Other(*k),
     })
+}
+
+/// A track of pictures (`trak`), as far as its first picture needs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Track {
+    pub id: u32,
+    /// The size it is shown at (`tkhd`), in whole pixels.
+    pub size: (u32, u32),
+    /// The kind of its first sample entry (`av01`), and that entry's boxes.
+    pub kind: FourCc,
+    pub properties: Vec<Property>,
+    /// The tracks it is an auxiliary picture of (`auxl`: their alpha), and
+    /// those it is the alpha of whose colours are multiplied by it (`prem`
+    /// names the alpha from the colour track).
+    pub references: Vec<(FourCc, Vec<u32>)>,
+    /// Where its first sample lies in the file, from its first byte to the
+    /// one after its last.
+    pub first: (usize, usize),
+}
+
+/// The tracks of the file `data` (`moov`) whose first sample can be found;
+/// those that say too little, or are of another kind, are left out.
+pub fn tracks(data: &[u8]) -> Result<Vec<Track>, Bad> {
+    let mut at = 0;
+    while at < data.len() {
+        let span = one_box(data, at, data.len())?;
+        if span.kind == *b"moov" {
+            let traks = boxes(data, span.start, span.end)?;
+            return Ok(traks.into_iter().filter(|s| s.kind == *b"trak").filter_map(|s| track(data, s).ok()).collect());
+        }
+        at = span.end;
+    }
+    bad("the file has no 'moov' box")
+}
+
+/// The one box of `kind` in `parent`, whose boxes start at `start`.
+fn child(data: &[u8], start: usize, parent: Span, kind: &FourCc) -> Result<Span, Bad> {
+    match boxes(data, start, parent.end)?.into_iter().find(|s| s.kind == *kind) {
+        Some(s) => Ok(s),
+        None => bad(format!("'{}' has no '{}' box", name(&parent.kind), name(kind))),
+    }
+}
+
+fn track(data: &[u8], trak: Span) -> Result<Track, Bad> {
+    let inside = boxes(data, trak.start, trak.end)?;
+    let mut head = Body::new(data, child(data, trak.start, trak, b"tkhd")?);
+    let (version, _) = head.full()?;
+    let times = if version == 1 { 8 } else { 4 };
+    head.take(2 * times)?;
+    let id = head.u32()?;
+    head.take(4 + times + 8 + 8 + 36)?; // duration, layer, group, volume, matrix
+    let size = (head.u32()? >> 16, head.u32()? >> 16);
+    let mut references = Vec::new();
+    for tref in inside.iter().filter(|s| s.kind == *b"tref") {
+        for r in boxes(data, tref.start, tref.end)? {
+            let to = data[r.start..r.end].chunks_exact(4).map(|b| u32::from_be_bytes(b.try_into().unwrap())).collect();
+            references.push((r.kind, to));
+        }
+    }
+    let mut stbl = trak;
+    for kind in [b"mdia", b"minf", b"stbl"] {
+        stbl = child(data, stbl.start, stbl, kind)?;
+    }
+    let table = |kind: &FourCc| -> Result<Body, Bad> {
+        let mut b = Body::new(data, child(data, stbl.start, stbl, kind)?);
+        b.full()?;
+        Ok(b)
+    };
+    let mut stsd = table(b"stsd")?;
+    if stsd.u32()? == 0 {
+        return bad("'stsd' has no entry");
+    }
+    let entry = one_box(data, stsd.at, stsd.end)?;
+    let mut e = Body::new(data, entry);
+    e.take(78)?; // a VisualSampleEntry's fields
+    let properties = boxes(data, e.at, entry.end)?.into_iter().map(|s| property(data, s)).collect::<Result<_, _>>()?;
+    let mut stsz = table(b"stsz")?;
+    let (each, count) = (stsz.u32()?, stsz.u32()?);
+    let len = if each == 0 && count > 0 { stsz.u32()? } else { each } as u64;
+    let (mut chunks, wide) = match table(b"stco") {
+        Ok(b) => (b, 4),
+        Err(_) => (table(b"co64")?, 8),
+    };
+    chunks.u32()?; // how many
+    let from = chunks.sized(wide)?;
+    match from.checked_add(len) {
+        Some(to) if count > 0 && len > 0 && to <= data.len() as u64 => {
+            Ok(Track { id, size, kind: entry.kind, properties, references, first: (from as usize, to as usize) })
+        }
+        _ => bad(format!("track {id}'s first picture runs past the end of the file")),
+    }
 }
 
 /// An HEVCDecoderConfigurationRecord (ISO/IEC 14496-15 8.3.3.1).
@@ -1016,6 +1127,58 @@ mod tests {
         assert_eq!(h.item_data(1).unwrap(), &data[0..4]);
     }
 
+    /// A track of a sequence: `kind`'s first sample entry with `props`, the
+    /// tables `sizes` (stsz after its flags) and `chunks`, and its references.
+    fn trak(version: u8, id: u32, kind: &[u8; 4], props: &[u8], sizes: &[u32], chunks: Vec<u8>, refs: Vec<u8>) -> Vec<u8> {
+        let numbers = |v: &[u32]| v.iter().flat_map(|n| n.to_be_bytes()).collect::<Vec<u8>>();
+        let time = if version == 1 { 8 } else { 4 };
+        let shown = numbers(&[320 << 16, 200 << 16]);
+        let tkhd = full(b"tkhd", version, 1, &cat(&[vec![0; 2 * time], numbers(&[id, 0]), vec![0; time + 16 + 36], shown]));
+        let entry = bx(kind, &cat(&[vec![0; 78], props.to_vec()]));
+        let stbl = bx(b"stbl", &cat(&[full(b"stsd", 0, 0, &cat(&[numbers(&[1]), entry])), full(b"stsz", 0, 0, &numbers(sizes)), chunks]));
+        bx(b"trak", &cat(&[tkhd, refs, bx(b"mdia", &bx(b"minf", &stbl))]))
+    }
+
+    #[test]
+    fn a_sequence_has_its_first_pictures_in_tracks() {
+        let numbers = |v: &[u32]| v.iter().flat_map(|n| n.to_be_bytes()).collect::<Vec<u8>>();
+        let stco = |at: u32| full(b"stco", 0, 0, &numbers(&[2, at, 9999]));
+        let co64 = full(b"co64", 0, 0, &numbers(&[1, 0, 12]));
+        let props = cat(&[bx(b"av1C", &[0x81, 0, 0, 0]), bx(b"a1op", &[3]), bx(b"colr", b"nclx\0\x09\0\x10\0\x09\0")]);
+        let refs = cat(&[bx(b"tref", &cat(&[bx(b"auxl", &numbers(&[1, 7])), bx(b"cdsc", &numbers(&[1]))]))]);
+        let ftyp = bx(b"ftyp", b"avis\0\0\0\0avis");
+        let file = |traks: &[Vec<u8>]| cat(&[ftyp.clone(), bx(b"moov", &cat(&[bx(b"mvhd", &[0; 100]), cat(traks)])), bx(b"mdat", &[5; 50])]);
+        let data = file(&[
+            trak(0, 1, b"av01", &props, &[0, 2, 30, 11], stco(20), vec![]),
+            trak(1, 2, b"av01", &[], &[25, 2], co64, refs),
+            trak(0, 3, b"mp4a", &[], &[1, 5], stco(16), vec![]),
+        ]);
+        let t = tracks(&data).unwrap();
+        assert_eq!(t.iter().map(|t| (t.id, t.kind, t.size, t.first)).collect::<Vec<_>>(), [
+            (1, *b"av01", (320, 200), (20, 50)),
+            (2, *b"av01", (320, 200), (12, 37)),
+            (3, *b"mp4a", (320, 200), (16, 17)),
+        ]);
+        assert!(t[0].properties.contains(&Property::A1op(3)));
+        assert!(t[0].properties.contains(&Property::Colr(Colour::Nclx { primaries: 9, transfer: 16, matrix: 9, full_range: false })));
+        assert_eq!((t[0].references.len(), &t[1].references), (0, &vec![(*b"auxl", vec![1, 7]), (*b"cdsc", vec![1])]));
+        // A track whose first picture is not in the file, or that says too little, is left out.
+        let odd = file(&[
+            trak(0, 1, b"av01", &[], &[0, 1, 30], stco(1 << 20), vec![]),
+            trak(0, 2, b"av01", &[], &[0, 0], stco(20), vec![]),
+            trak(0, 3, b"av01", &[], &[0, 1, 30], vec![], vec![]),
+            trak(0, 4, b"av01", &[], &[0, 1, 30], stco(20), vec![]),
+        ]);
+        assert_eq!(tracks(&odd).unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), [4]);
+        // Cut anywhere: tracks or none, never a panic; and no `moov`.
+        for n in 0..data.len() {
+            if let Ok(t) = tracks(&data[..n]) {
+                assert!(t.iter().all(|t| t.first.1 <= n));
+            }
+        }
+        assert!(tracks(&ftyp).is_err());
+    }
+
     #[test]
     fn the_profile_is_the_items_own_or_its_first_tiles() {
         for (on, want) in [(0u8, None), (1, Some(&b"ICCDATA"[..])), (2, Some(&b"ICCDATA"[..])), (3, Some(&b"ICCDATA"[..]))] {
@@ -1100,6 +1263,11 @@ mod tests {
         let mut zero = data.clone();
         zero[24..28].copy_from_slice(&[0; 4]);
         assert!(Heif::parse(&zero).unwrap_err().0.contains("gives no size"));
+        // libavif reads it: the same picture, when nothing comes after it.
+        zero.truncate(data.len() - 8);
+        let (h, whole) = (Heif::parse_avif(&zero).unwrap(), Heif::parse_avif(&data).unwrap());
+        assert_eq!((h.icc(2), h.grid(2), h.outside_meta.clone()), (ICC, whole.grid(2), None));
+        assert!(Heif::parse_avif(&before_meta(&zero, b"\0\0\0\0free")).is_err(), "another box that takes the rest");
         let d = before_meta(&data, b"\0\0\0\x0cfreeabcd");
         let h = Heif::parse(&d).unwrap();
         assert_eq!((h.icc(2), h.outside_meta), (ICC, None));

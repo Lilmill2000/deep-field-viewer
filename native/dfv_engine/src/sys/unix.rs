@@ -369,53 +369,6 @@ pub(super) fn resident(at: usize, len: usize) -> usize {
     found.min(len)
 }
 
-/// Pages of our own for `len` bytes, all zero, straight from the system; null
-/// when it has none. (The allocator's: takes no other memory.)
-pub(super) fn take_pages(len: usize) -> *mut u8 {
-    map_pages(null_mut(), len)
-}
-
-/// Pages for `len` bytes, at `at` if there is room.
-fn map_pages(at: *mut u8, len: usize) -> *mut u8 {
-    let Some(len) = len.checked_next_multiple_of(page()) else { return null_mut() };
-    // SAFETY: new pages, where nothing else is.
-    let p = unsafe { libc::mmap(at.cast(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
-    if p == libc::MAP_FAILED {
-        null_mut()
-    } else {
-        p.cast()
-    }
-}
-
-/// # Safety
-/// `at` and `len` are what `take_pages` gave, or `resize_pages` made of it.
-pub(super) unsafe fn give_pages(at: *mut u8, len: usize) {
-    libc::munmap(at.cast(), len.next_multiple_of(page()));
-}
-
-/// Make pages for `old` bytes into pages for `new`, where they are; false,
-/// and nothing changed, when something lies behind them.
-///
-/// # Safety
-/// As `give_pages`; what lies past `new` is gone then.
-pub(super) unsafe fn resize_pages(at: *mut u8, old: usize, new: usize) -> bool {
-    let Some(want) = new.checked_next_multiple_of(page()) else { return false };
-    let have = old.next_multiple_of(page());
-    if want < have {
-        libc::munmap(at.add(want).cast(), have - want);
-    } else if want > have {
-        let end = at.add(have);
-        let more = map_pages(end, want - have);
-        if more != end {
-            if !more.is_null() {
-                give_pages(more, want - have);
-            }
-            return false;
-        }
-    }
-    true
-}
-
 /// Have the system's allocator give back what it keeps of freed blocks:
 /// Linux' keeps those up to 32 MB for each thread, as memory that is neither
 /// left nor held. (Locks each thread's part in turn, for a moment.)

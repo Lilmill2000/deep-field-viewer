@@ -1,11 +1,14 @@
-//! P5-3a: the C and C++ libraries `native\build_app.ps1 -Deps` builds
-//! (PHASE5_DESIGN 3.3, 3.4). For each: it is the version `sources.toml`
-//! names; the hand-written structs have the layout its headers give; it
-//! encodes or decodes a small picture; damaged input gives an error, not a
-//! crash, and so does memory that runs out, libjxl's C++ exceptions
-//! included. And its switch works: held to AVX2, SSE4.1 or SSE2 by
-//! `DFV_SIM_CPU`, the code it really dispatched to (read from its own tables
-//! after the work) is no better than that, and the pictures are the same.
+//! P5-3a: the C and C++ libraries `native\build_app.ps1 -Deps` builds, and
+//! `build_deps.py` on Linux and macOS (P6-S3; PHASE5_DESIGN 3.3, 3.4,
+//! PHASE6_DESIGN 7.1), and libjpeg-turbo, which cargo builds. For each: it
+//! is the version `sources.toml` names; the hand-written structs have the
+//! layout its headers give; it encodes or decodes a small picture; damaged
+//! input gives an error, not a crash, and so does memory that runs out,
+//! libjxl's C++ exceptions included. And its switch works: held to AVX2,
+//! SSE4.1 or SSE2 by `DFV_SIM_CPU`, the code it really dispatched to (read
+//! from its own tables after the work) is no better than that, and the
+//! pictures are the same. On Arm nothing is held: there each of them must
+//! have used NEON or better.
 
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::mem::{offset_of, size_of, zeroed};
@@ -15,7 +18,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use dfv_engine::clib::{aom, dav1d, jxl, lzma, openjpeg, webp};
 
+#[cfg(windows)]
 #[path = "common/job.rs"]
+mod job;
+#[cfg(target_os = "linux")]
+#[path = "common/job_linux.rs"]
 mod job;
 
 const W: usize = 32;
@@ -105,7 +112,7 @@ fn layout(f: unsafe extern "C" fn(*mut usize) -> usize) -> Vec<usize> {
 
 #[test]
 fn structs_have_the_layout_of_the_headers() {
-    use dav1d::{Data, DataProps, Picture, Settings};
+    use dav1d::{Data, DataProps, Picture, SequenceHeader, Settings};
     assert_eq!(
         layout(dfv_probe_dav1d_layout),
         [
@@ -116,6 +123,10 @@ fn structs_have_the_layout_of_the_headers() {
             size_of::<Picture>(), offset_of!(Picture, data), offset_of!(Picture, stride), offset_of!(Picture, p),
             offset_of!(Picture, m), offset_of!(Picture, content_light), offset_of!(Picture, owner),
             offset_of!(Picture, allocator_data),
+            size_of::<SequenceHeader>(), offset_of!(SequenceHeader, max_width), offset_of!(SequenceHeader, max_height),
+            offset_of!(SequenceHeader, layout), offset_of!(SequenceHeader, primaries), offset_of!(SequenceHeader, transfer),
+            offset_of!(SequenceHeader, matrix), offset_of!(SequenceHeader, chroma_position),
+            offset_of!(SequenceHeader, high_depth), offset_of!(SequenceHeader, full_range),
         ],
         "dav1d"
     );
@@ -599,13 +610,107 @@ fn liblzma_reads_xz() {
     assert!(xz_decode(&bad, W * H * 3).is_err());
 }
 
+// The two libraries inside libjxl's, which it needs for compressed metadata
+// and for colour spaces other than sRGB: neither is used above.
+extern "C" {
+    fn BrotliEncoderCompress(quality: c_int, lgwin: c_int, mode: c_int, n: usize, from: *const u8, len: *mut usize, to: *mut u8) -> c_int;
+    fn BrotliDecoderDecompress(n: usize, from: *const u8, len: *mut usize, to: *mut u8) -> c_int;
+    fn skcms_sRGB_profile() -> *const c_void;
+    fn skcms_XYZD50_profile() -> *const c_void;
+    fn skcms_Transform(
+        from: *const c_void, format: c_int, alpha: c_int, profile: *const c_void,
+        to: *mut c_void, to_format: c_int, to_alpha: c_int, to_profile: *const c_void, pixels: usize,
+    ) -> bool;
+}
+
+#[test]
+fn brotli_packs_and_unpacks() {
+    let px = busy(96, 80);
+    let (mut packed, mut n) = (vec![0u8; px.len() * 2], px.len() * 2);
+    let (mut back, mut m) = (vec![0u8; px.len()], px.len());
+    // SAFETY: each length is its buffer's; quality 5, a window of 2^22 bytes, any kind of data.
+    unsafe {
+        assert_eq!(BrotliEncoderCompress(5, 22, 0, px.len(), px.as_ptr(), &mut n, packed.as_mut_ptr()), 1);
+        assert_eq!(BrotliDecoderDecompress(n, packed.as_ptr(), &mut m, back.as_mut_ptr()), 1);
+        assert!(n < px.len() && m == px.len() && back == px);
+        assert_ne!(BrotliDecoderDecompress(n / 2, packed.as_ptr(), &mut m, back.as_mut_ptr()), 1, "half of it");
+    }
+}
+
+#[test]
+fn skcms_changes_colours_and_back() {
+    const RGB_888: c_int = 10;
+    const RGB_FFF: c_int = 34;
+    let mut px = picture();
+    px[..3].fill(255);
+    let mut xyz = vec![0f32; px.len()];
+    let mut back = vec![0u8; px.len()];
+    // SAFETY: three samples a pixel on both sides, in buffers of that size; the profiles are constants.
+    unsafe {
+        let (srgb, d50) = (skcms_sRGB_profile(), skcms_XYZD50_profile());
+        assert!(skcms_Transform(px.as_ptr().cast(), RGB_888, 0, srgb, xyz.as_mut_ptr().cast(), RGB_FFF, 0, d50, W * H));
+        assert!(skcms_Transform(xyz.as_ptr().cast(), RGB_FFF, 0, d50, back.as_mut_ptr().cast(), RGB_888, 0, srgb, W * H));
+    }
+    // White is D50's own colour there.
+    assert!(xyz[..3].iter().zip([0.9642, 1.0, 0.8249]).all(|(a, b)| (a - b).abs() < 0.001), "{:?}", &xyz[..3]);
+    assert!(px.iter().zip(&back).all(|(a, b)| a.abs_diff(*b) <= 1));
+}
+
+/// libjpeg-turbo comes with turbojpeg-sys, not from `sources.toml`.
+#[test]
+fn libjpeg_turbo_writes_and_reads_jpeg() {
+    use dfv_engine::jpeg::turbo::{Layout, Turbo};
+    use turbojpeg_sys as tj;
+    extern "C" {
+        // As turbo.rs says: the crate's own declarations have the wrong size_t on Windows.
+        fn tj3Compress8(handle: *mut c_void, from: *const u8, w: c_int, pitch: c_int, h: c_int, format: c_int, to: *mut *mut u8, size: *mut usize) -> c_int;
+    }
+    let write = |px: &[u8], w: usize, h: usize, settings: &[(tj::TJPARAM, c_int)]| {
+        // SAFETY: a compressor of its own, `h` rows of `w` pixels, and the buffer TurboJPEG makes, copied and freed.
+        unsafe {
+            let handle = tj::tj3Init(tj::TJINIT_TJINIT_COMPRESS as c_int);
+            assert!(!handle.is_null());
+            for &(name, value) in settings {
+                assert_eq!(tj::tj3Set(handle, name as c_int, value), 0);
+            }
+            let (mut out, mut size) = (null_mut(), 0usize);
+            let rc = tj3Compress8(handle, px.as_ptr(), w as c_int, 0, h as c_int, tj::TJPF_TJPF_RGB as c_int, &mut out, &mut size);
+            assert_eq!(rc, 0, "{}", text(tj::tj3GetErrorStr(handle)));
+            let file = std::slice::from_raw_parts(out, size).to_vec();
+            tj::tj3Free(out.cast());
+            tj::tj3Destroy(handle);
+            file
+        }
+    };
+    let (w, h) = (197, 130);
+    let px = busy(w, h);
+    let read = |file: &[u8]| {
+        let mut out = vec![0u8; px.len()];
+        let mut turbo = Turbo::new().unwrap();
+        let facts = turbo.header(file).unwrap();
+        assert_eq!((facts.width, facts.height), (w as u32, h as u32));
+        turbo.decode8(file, &mut out, w * 3, Layout::Rgb).map(|warned| (facts.lossless, warned, out))
+    };
+    let (lossless, warned, out) = read(&write(&px, w, h, &[(tj::TJPARAM_TJPARAM_LOSSLESS, 1)])).unwrap();
+    assert!(lossless && warned.is_none() && out == px, "a lossless picture comes back exactly");
+    let file = write(&px, w, h, &[(tj::TJPARAM_TJPARAM_QUALITY, 100), (tj::TJPARAM_TJPARAM_SUBSAMP, tj::TJSAMP_TJSAMP_444 as c_int)]);
+    let (lossless, warned, out) = read(&file).unwrap();
+    let far = px.iter().zip(&out).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    println!("libjpeg-turbo at quality 100: at most {far} levels away");
+    assert!(!lossless && warned.is_none() && far <= 4);
+    assert!(!matches!(read(&file[..file.len() / 2]), Ok((_, None, _))), "half a file is not read as a whole one");
+}
+
 // ---- without memory ---------------------------------------------------------------------------
 
+// Not on macOS: it has no limit for a process that its malloc keeps to.
+#[cfg(not(target_os = "macos"))]
 const LOW: &str = "DFV_TEST_CLIB_LOW_MEMORY";
 
 /// Grow this thread's stack by 1 MB. Windows commits a stack page by page as
 /// it is used, and ends the process when it can't: any code's fate on any
 /// thread, and not what this test is about.
+#[cfg(not(target_os = "macos"))]
 #[inline(never)]
 fn grow_stack() {
     let mut room = [0u8; 1 << 20];
@@ -620,6 +725,7 @@ fn grow_stack() {
 /// the same picture written and read again and again, each time with a
 /// little more memory to spare (as many KB as `LOW` says), until it goes well
 /// three times running.
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn clib_low_memory_child() {
     let Some(step) = std::env::var(LOW).ok().map(|kb| kb.parse::<u64>().unwrap() << 10) else {
@@ -690,11 +796,15 @@ fn clib_low_memory_child() {
 
 /// libjxl throws std::bad_alloc through its C functions; before the shim
 /// (`third_party/shim/jxl_shim.cc`) that ended the process.
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn memory_that_runs_out_in_libjxl_is_an_error_not_an_abort() {
     let out = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "clib_low_memory_child", "--nocapture", "--test-threads=1"])
         .env(LOW, "1024")
+        // glibc reserves 64 MB for each thread's small blocks and keeps large
+        // ones for the next time: no limit would be felt.
+        .env("GLIBC_TUNABLES", "glibc.malloc.arena_max=1:glibc.malloc.mmap_threshold=131072")
         .output()
         .unwrap();
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -709,20 +819,31 @@ extern "C" {
     // that fill it in for each instruction set (its src/dsp/lossless_enc.c).
     #[link_name = "VP8LSubtractGreenFromBlueAndRed"]
     static mut WEBP_SUBTRACT_GREEN: *const c_void;
+}
+#[cfg(target_arch = "x86_64")]
+extern "C" {
     fn VP8LEncDspInitSSE2();
     fn VP8LEncDspInitSSE41();
     fn VP8LEncDspInitAVX2();
 }
+#[cfg(target_arch = "aarch64")]
+extern "C" {
+    fn VP8LEncDspInitNEON();
+}
 
 /// Which of libwebp's functions the last lossless picture was encoded with.
 fn webp_level() -> c_int {
+    #[cfg(target_arch = "x86_64")]
+    let inits = [(1, VP8LEncDspInitSSE2 as unsafe extern "C" fn()), (2, VP8LEncDspInitSSE41), (3, VP8LEncDspInitAVX2)];
+    #[cfg(target_arch = "aarch64")]
+    let inits = [(5, VP8LEncDspInitNEON as unsafe extern "C" fn())];
     // SAFETY: the pointer is read on the one thread that encoded; each Init
     // only stores the addresses of its own functions, on any CPU, and the
     // next encode does not use them (this is the child's last use).
     unsafe {
         let used = std::ptr::read_volatile(&raw const WEBP_SUBTRACT_GREEN);
         let mut found = 0;
-        for (level, init) in [(1, VP8LEncDspInitSSE2 as unsafe extern "C" fn()), (2, VP8LEncDspInitSSE41), (3, VP8LEncDspInitAVX2)] {
+        for (level, init) in inits {
             init();
             if used == std::ptr::read_volatile(&raw const WEBP_SUBTRACT_GREEN) && found == 0 {
                 found = level;
@@ -782,14 +903,37 @@ fn child(dir: &std::path::Path, cpu: &str) -> Vec<i32> {
     line.split_whitespace().filter_map(|w| w.parse().ok()).collect()
 }
 
-#[test]
-fn held_to_a_level_every_library_does_the_same_work() {
+/// A folder with the files the children read.
+fn for_the_children() -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("dfv-clib-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (w, h) = BUSY;
     let px = busy(w, h);
     std::fs::write(dir.join("in.obu"), av1_encode(&px, w, h, Some(20))).unwrap();
     std::fs::write(dir.join("in.jxl"), jxl_encode(&px, w, h, Some(1.0))).unwrap();
+    dir
+}
+
+/// `DFV_SIM_CPU` names x86's instruction sets: on Arm it changes nothing, and
+/// each library uses NEON (5; highway, for libjxl, also SVE: 6).
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn every_library_uses_neon_whatever_is_held() {
+    let dir = for_the_children();
+    let free = child(&dir, "");
+    let held = child(&dir, "sse2");
+    assert!(free == held && free.len() == 5 && free.iter().all(|&l| l >= 5), "{free:?} {held:?}");
+    for name in ["av1", "obu", "jxl", "jxl_lossless", "webp"] {
+        let read = |cpu: &str| std::fs::read(dir.join(format!("{name}.{cpu}"))).unwrap();
+        assert!(read("") == read("sse2"), "{name} differs");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn held_to_a_level_every_library_does_the_same_work() {
+    let dir = for_the_children();
     // Levels: 1 SSE2 (or plain C), 2 SSE4.1, 3 AVX2, 4 AVX-512, of dav1d,
     // libjxl reading, libjxl writing, libaom and libwebp.
     let avx2 = is_x86_feature_detected!("avx2");

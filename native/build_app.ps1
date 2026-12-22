@@ -7,6 +7,7 @@ still built by build.ps1, which this does not touch.
     powershell -ExecutionPolicy Bypass -File native\build_app.ps1 [-Test]
     powershell -ExecutionPolicy Bypass -File native\build_app.ps1 -Deps
     powershell -ExecutionPolicy Bypass -File native\build_app.ps1 -Env
+    powershell -ExecutionPolicy Bypass -File native\build_app.ps1 -Check
 
   -Test       also run the engine's and the app's tests
   -Deps       build the C and C++ libraries the engine links (dav1d, libjxl,
@@ -21,12 +22,20 @@ still built by build.ps1, which this does not touch.
   -Env        only print the build environment below (as PowerShell and as
               Git Bash lines), so that a direct `cargo` call can set the same
               variables; nothing is built
+  -Check      only look whether the engine's Rust code compiles for Linux and
+              macOS (`cargo check` with DFV_CHECK_ONLY=1: no C library is
+              needed or linked; about 15 seconds each). Needs the targets of
+              Rust's GNU toolchain: rustup target add --toolchain
+              stable-x86_64-pc-windows-gnu <target>; one that is not there is
+              skipped
+
+The build tools are looked for in the folder DFV_TOOLS names, else in
+dev-tools in the user's own folder.
 
 Always Rust's GNU toolchain: the C and C++ libraries are built by GCC (WinLibs
 16.2), whose C++ objects Microsoft's linker cannot take. The `windows` crate
 declares its imports through raw-dylib, so rustc runs dlltool (GNU binutils)
-while building: %USERPROFILE%\dev-tools\binutils is put first on PATH for the
-build only.
+while building: dev-tools\binutils is put first on PATH for the build only.
 
 The engine compiles C itself too (PHASE5_DESIGN 0.2 and 3.3; libjpeg-turbo
 through turbojpeg-sys), so the build also gets, for the build only:
@@ -45,7 +54,7 @@ through turbojpeg-sys), so the build also gets, for the build only:
     build.ps1 (dfv_core.dll) keeps Rust's own linker.
 Never -march=native: every library picks its SIMD code at run time.
 #>
-param([switch]$Test, [switch]$Deps, [switch]$Env)
+param([switch]$Test, [switch]$Deps, [switch]$Env, [switch]$Check)
 $ErrorActionPreference = 'Stop'
 
 $cargo = Get-Command cargo -ErrorAction SilentlyContinue
@@ -62,7 +71,8 @@ if (-not ((& rustup toolchain list) -match [regex]::Escape($gnu))) {
 $toolchain = @("+$gnu")
 
 # The build environment (see above).
-$tools = "$env:USERPROFILE\dev-tools"
+$tools = $env:DFV_TOOLS
+if (-not $tools) { $tools = "$env:USERPROFILE\dev-tools" }
 $binutils = "$tools\binutils"
 $cPath = @("$tools\cmake\bin", "$tools\nasm-3.02", "$tools\mingw64\bin")
 foreach ($dir in $cPath) {
@@ -72,6 +82,12 @@ $vars = [ordered]@{
     'CMAKE_GENERATOR' = 'MinGW Makefiles'
     'ASM_NASM' = "$tools\nasm-3.02\nasm.exe"
     'CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER' = "$tools\mingw64\bin\gcc.exe"
+}
+if ($Check) {
+    # turbojpeg-sys would build libjpeg-turbo for the other system: it is told there is one.
+    $vars['DFV_CHECK_ONLY'] = '1'
+    $vars['TURBOJPEG_SOURCE'] = 'explicit'
+    $vars['TURBOJPEG_LIB_DIR'] = $PSScriptRoot
 }
 $front = @($binutils) + $cPath
 
@@ -110,6 +126,18 @@ Push-Location $PSScriptRoot
 try {
     $env:PATH = (($front -join ';') + ";$oldPath")
     foreach ($k in $vars.Keys) { [Environment]::SetEnvironmentVariable($k, $vars[$k], 'Process') }
+    if ($Check) {
+        $there = & rustup target list --installed --toolchain $gnu
+        $failed = @()
+        foreach ($target in 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'x86_64-apple-darwin', 'aarch64-apple-darwin') {
+            if ($there -notcontains $target) { Write-Host "${target}: skipped, Rust's part for it is not installed"; continue }
+            & cargo @toolchain check -p dfv_engine --release --locked --keep-going --message-format short --target $target
+            if ($LASTEXITCODE -ne 0) { $failed += $target }
+        }
+        if ($failed) { throw "The engine does not compile for $($failed -join ', ')" }
+        Write-Host 'The engine compiles for Linux and macOS'
+        return
+    }
     if ($Test) {
         & cargo @toolchain test -p dfv_engine -p dfv_app --release --locked
         if ($LASTEXITCODE -ne 0) { throw 'The engine or app tests failed' }
