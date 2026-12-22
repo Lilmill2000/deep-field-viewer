@@ -17,7 +17,20 @@ mod job;
 mod raws;
 
 /// Whether `decode` opened `file`; a panic unless it did or refused politely.
+/// When the PC itself is short of memory (Windows' count of what is free, not
+/// the job's), the refusal is another: tried again, for a minute.
 fn decodes(file: &Path, mb: u64) -> bool {
+    for _ in 0..60 {
+        if let Some(did) = tried(file, mb) {
+            return did;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    panic!("the PC has too little free memory for this test")
+}
+
+/// None: refused because of the PC's own free memory.
+fn tried(file: &Path, mb: u64) -> Option<bool> {
     let to = std::env::temp_dir().join(format!("dfv_cli_memory_{}.raw", std::process::id()));
     let out = Command::new(env!("CARGO_BIN_EXE_dfv_app"))
         .arg("decode")
@@ -31,8 +44,9 @@ fn decodes(file: &Path, mb: u64) -> bool {
         let _ = std::fs::remove_file(made);
     }
     match out.status.code() {
-        Some(0) => true,
-        Some(1) if said.contains("ran out of free memory") => false,
+        Some(0) => Some(true),
+        Some(1) if said.contains("ran out of free memory") => Some(false),
+        Some(1) if said.contains("of memory, but only") => None,
         other => panic!("{file:?} in {mb} MB ended with {other:x?}: {said}"),
     }
 }

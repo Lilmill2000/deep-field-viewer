@@ -829,6 +829,7 @@ mod tests {
         // 32768 x 87382 x 3 = 8,590,196,736 bytes. The pages come zeroed from
         // the OS when first touched (design §3.2): no memset, nothing committed
         // to RAM up front.
+        let _alone = crate::room::ALONE.lock().unwrap_or_else(|p| p.into_inner());
         let started = std::time::Instant::now();
         let f = Frame::new(32768, 87382).unwrap();
         let took = started.elapsed();

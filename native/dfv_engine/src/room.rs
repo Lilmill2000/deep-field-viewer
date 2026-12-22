@@ -89,14 +89,19 @@ pub(crate) fn beside(len: usize) -> MutexGuard<'static, u128> {
     held
 }
 
+/// Held by the tests that promise most of the memory, and by those that a
+/// frame waiting for it would fail: the promises are the whole process's.
+#[cfg(test)]
+pub(crate) static ALONE: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Instant;
 
-    /// One test, as the promises are the whole process's.
     #[test]
     fn what_is_promised_is_not_promised_twice() {
+        let _alone = ALONE.lock().unwrap_or_else(|p| p.into_inner());
         let go = AtomicI32::new(0);
         // Most of what there is: two of these never fit side by side.
         let most = (available_ram() as f64 * 0.6) as u128;
