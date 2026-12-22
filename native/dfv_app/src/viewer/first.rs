@@ -10,7 +10,7 @@
 //! 30 ms from `main`), and draws the fitted first frame into a back buffer
 //! of its own, of the size the client area will have after the show. The
 //! window's thread takes that buffer as its own when the show returns (or
-//! when the thread says it is ready, `WM_APP_FIRST`) and presents it: one
+//! when the thread says it is ready, `Msg::First`) and presents it: one
 //! `SetDIBitsToDevice`. If the client area, the DPI or the store's resets
 //! differ from what the frame was drawn for, the window draws it again
 //! itself, as before. The pixels are the ones `App::render` draws for a
@@ -37,10 +37,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use dfv_engine::{Frame, Store};
-use windows::Win32::Foundation::HWND;
 
 use super::colour::Screen;
 use super::opener::Opener;
+use super::os::{Msg, Win};
 use super::render::{self, BackBuffer, Layout, CANVAS, WINDOW};
 use super::view::{level_for, Geom, View};
 
@@ -176,39 +176,6 @@ pub fn variant_name() -> String {
     format!("{s}+{l}")
 }
 
-/// The DLLs Windows loads into the process during the first show
-/// (`modules_at_first_frame` less `modules_before_show`, P4-1's runs).
-pub const SHOW_DLLS: [&str; 10] = [
-    "advapi32.dll",
-    "sechost.dll",
-    "kernel.appcore.dll",
-    "cryptbase.dll",
-    "oleaut32.dll",
-    "wintypes.dll",
-    "coremessaging.dll",
-    "coreuicomponents.dll",
-    "textinputframework.dll",
-    "oleacc.dll",
-];
-
-/// Variant (c): load `SHOW_DLLS` from System32 on a thread of its own
-/// (never freed), so the show finds them mapped.
-pub fn preload() {
-    let spawned = std::thread::Builder::new().name("dfv-preload".into()).spawn(|| {
-        use windows::core::PCWSTR;
-        use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
-        for name in SHOW_DLLS {
-            let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
-            // SAFETY: a NUL-terminated name; the module stays loaded for the
-            // life of the process.
-            let _ = unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) };
-        }
-    });
-    if spawned.is_ok() {
-        super::steps::spawned();
-    }
-}
-
 /// What the first frame is drawn for: the client area after the show and its DPI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Target {
@@ -243,7 +210,7 @@ pub struct Drawn {
 enum State {
     /// The thread waits for the picture, or for the first frame's rule.
     Waiting,
-    /// The thread draws: the window waits for `WM_APP_FIRST`.
+    /// The thread draws: the window waits for `Msg::First`.
     Drawing,
     Ready(Box<Drawn>),
     /// Taken, given up, or the window drew the first frame itself.
@@ -254,7 +221,7 @@ enum State {
 pub enum Claim {
     /// The frame, drawn: present it (or draw again if it does not fit).
     Ready(Box<Drawn>),
-    /// Being drawn: `WM_APP_FIRST` comes when it is.
+    /// Being drawn: `Msg::First` comes when it is.
     Pending,
     /// The window draws the first frame itself (the thread was stopped, or
     /// gave up, or never started).
@@ -313,7 +280,7 @@ impl First {
             }
             // The picture is handed over and the thread is about to paint
             // it (its buffer may still be in the making): it hands over at
-            // once, or gives up and posts; either way `WM_APP_FIRST` comes.
+            // once, or gives up and posts; either way `Msg::First` comes.
             State::Waiting if opener.first_handed(opener.token()) => {
                 *g = State::Waiting;
                 self.asap.store(true, Ordering::Release);
@@ -330,10 +297,10 @@ impl First {
     }
 }
 
-/// Start the `dfv-first` thread for the picture named at start: it posts
-/// `msg` to `hwnd` once its frame is ready (or it gave up). `started` is
+/// Start the `dfv-first` thread for the picture named at start: it tells
+/// `win` (`Msg::First`) once its frame is ready (or it gave up). `started` is
 /// `main`'s instant, `first_ms` the 30 ms rule.
-pub fn start(opener: &'static Opener, target: Target, hwnd: HWND, msg: u32, started: Instant, first_ms: f64) -> Option<Arc<First>> {
+pub fn start(opener: &'static Opener, target: Target, win: Win, started: Instant, first_ms: f64) -> Option<Arc<First>> {
     if target.w <= 0 || target.h <= 0 {
         return None;
     }
@@ -345,7 +312,6 @@ pub fn start(opener: &'static Opener, target: Target, hwnd: HWND, msg: u32, star
         why: Mutex::new(""),
     });
     let f = first.clone();
-    let h = hwnd.0 as isize;
     opener.arm_first();
     let spawned = std::thread::Builder::new().name("dfv-first".into()).spawn(move || {
         let made = run(opener, &f, target, started, first_ms);
@@ -353,7 +319,7 @@ pub fn start(opener: &'static Opener, target: Target, hwnd: HWND, msg: u32, star
         let mut g = f.lock();
         // A thread that gave up while waiting says so too (`Over`), so a
         // window that asked for its frame (`Claim::Pending`) draws it
-        // itself on `WM_APP_FIRST` instead of waiting for nothing.
+        // itself on `Msg::First` instead of waiting for nothing.
         if matches!(*g, State::Drawing | State::Waiting) {
             *g = match made {
                 Some(d) => State::Ready(Box::new(d)),
@@ -361,7 +327,7 @@ pub fn start(opener: &'static Opener, target: Target, hwnd: HWND, msg: u32, star
             };
         }
         drop(g);
-        super::post(h, msg);
+        win.post(Msg::First);
     });
     match spawned {
         Ok(_) => {
@@ -623,30 +589,14 @@ pub static PAINTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// Test mode (P4-5, PHASE4_DESIGN §12 item 1): right after the first
 /// `DwmFlush` that follows the first picture paint, and before the repaint
 /// that would hide a lost paint, the canvas as the screen shows it
-/// (`GetDC(NULL)` + `BitBlt`) is compared with `want`, the canvas the paint
+/// (`Win::on_screen`) is compared with `want`, the canvas the paint
 /// presented (BGRX rows, `c.w` px each). Runs on the repaint thread.
-pub fn check_screen(hwnd: isize, c: render::Rect, want: &[u8], painted: f64, paints: u64) {
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::Graphics::Gdi::{BitBlt, ClientToScreen, CreateCompatibleDC, DeleteDC, GetDC, ReleaseDC, SelectObject, HGDIOBJ, SRCCOPY};
+pub fn check_screen(win: Win, c: render::Rect, want: &[u8], painted: f64, paints: u64) {
     let flushed = super::trace::now();
     if c.w <= 0 || c.h <= 0 {
         return;
     }
-    let mut pt = POINT { x: c.x, y: c.y };
-    let Some(mut cap) = BackBuffer::new(c.w, c.h) else { return };
-    // SAFETY: the window's handle (a gone window fails the calls); a DIB
-    // section of c.w x c.h selected into a memory DC of our own while the
-    // screen's DC is copied into it, then everything released.
-    unsafe {
-        let _ = ClientToScreen(HWND(hwnd as *mut _), &mut pt);
-        let screen = GetDC(None);
-        let dc = CreateCompatibleDC(Some(screen));
-        let old = SelectObject(dc, HGDIOBJ(cap.bitmap().0));
-        let _ = BitBlt(dc, 0, 0, c.w, c.h, Some(screen), pt.x, pt.y, SRCCOPY);
-        SelectObject(dc, old);
-        let _ = DeleteDC(dc);
-        ReleaseDC(None, screen);
-    }
+    let Some(mut cap) = win.on_screen(c) else { return };
     let captured = super::trace::now();
     let paints_between = PAINTS.load(Ordering::Acquire).saturating_sub(paints);
     let got = cap.pixels();

@@ -1,26 +1,20 @@
 //! The window's drawing: the layout and the back buffer, the canvas at the
-//! view's level, the first frame, the timers, the size and `WM_PAINT`.
+//! view's level, the first frame, the timers, the size and the painting.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use dfv_engine::Frame;
-use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, ExcludeClipRect, FillRect, GdiFlush, InvalidateRect, RestoreDC, SaveDC, PAINTSTRUCT,
-};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, KillTimer, PostMessageW, SetTimer, WINDOWPLACEMENT};
 
 use super::bands::Levels;
+use super::os::{self, Msg};
 use super::render::{BackBuffer, Layout, Rect, CANVAS, WINDOW};
 use super::view::{level_for, Geom, View};
 use super::{
-    bands, colour, first, input, loaded_modules, placement, post, previews, region, remote, render, startup, steps,
-    taskbar, testctl, trace, App, ACTIVATE_TIMER, BANDS_MS, BANDS_TIMER, BUSY_TIMER, CAP_TIMER, FADE_TIMER,
-    FIRST_TIMER, REST_TIMER, SLIDE_TIMER, UNCLOAK_TIMER, WATCH_TIMER, WM_APP_ACTIVATE, WM_APP_AFTER_FIRST,
-    WM_APP_BANDS, WM_APP_REGION, WM_APP_REPAINT,
+    bands, colour, first, placement, previews, region, remote, render, steps, testctl, trace, App, ACTIVATE_TIMER,
+    BANDS_MS, BANDS_TIMER, BUSY_TIMER, CAP_TIMER, FADE_TIMER, FIRST_TIMER, REST_TIMER, SLIDE_TIMER, UNCLOAK_TIMER,
+    WATCH_TIMER,
 };
 
 impl App {
@@ -29,23 +23,14 @@ impl App {
             return d;
         }
         if let Some(d) = self.dpi_seen {
-            // WM_DPICHANGED's new DPI (the window's, from then on).
+            // The last change's (the window's, from then on).
             return d;
         }
-        // SAFETY: our own window.
-        let d = unsafe { GetDpiForWindow(self.hwnd) };
-        if d == 0 {
-            96
-        } else {
-            d
-        }
+        self.win.dpi()
     }
 
-    pub(super) fn invalidate(&self, r: Option<RECT>) {
-        // SAFETY: our own window.
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), r.as_ref().map(|r| r as *const RECT), false);
-        }
+    pub(super) fn invalidate(&self, part: Option<Rect>) {
+        self.win.invalidate(part);
     }
 
     /// A back buffer for the client area as it is now, with the strips and
@@ -53,7 +38,7 @@ impl App {
     /// The strips and the canvas for a `w` x `h` client area now: full
     /// screen has no strips (§6.8).
     fn layout_for(&self, w: i32, h: i32) -> Layout {
-        if self.full.is_some() {
+        if self.full {
             Layout::full(w, h)
         } else {
             Layout::new(w, h, self.dpi())
@@ -61,7 +46,7 @@ impl App {
     }
 
     fn new_buffer(&mut self) -> bool {
-        let (w, h) = render::client_size(self.hwnd);
+        let (w, h) = self.win.client();
         self.layout = self.layout_for(w, h);
         self.buf = BackBuffer::new(w, h);
         self.spare = None;
@@ -119,7 +104,7 @@ impl App {
     /// and the builder that follows the load. False when there are none to
     /// want or no memory for them.
     pub(super) fn want_levels(&mut self) -> bool {
-        let hwnd = self.hwnd;
+        let win = self.win;
         let Some(p) = self.picture.as_mut() else { return false };
         let Some(l) = p.levels.clone() else { return false };
         if l.wanted() {
@@ -129,7 +114,7 @@ impl App {
             return false;
         }
         self.levels_cleared = l.cleared.load(Ordering::Acquire);
-        p.builder = bands::start(hwnd, WM_APP_BANDS, p.store.clone(), p.frame.clone(), l);
+        p.builder = bands::start(win, p.store.clone(), p.frame.clone(), l);
         self.opener.set_held(self.held_bytes());
         true
     }
@@ -304,20 +289,20 @@ impl App {
     /// P4-13: draw canvas rows `todo` of a picture held reduced, at a level
     /// `k` finer than the one held, from the region of level 0 the view
     /// needs (halved on the fly to level `k`): true when it was there and
-    /// was drawn. Else the region is asked for (`WM_APP_REGION` says when it
+    /// was drawn. Else the region is asked for (`Msg::Region` says when it
     /// is in; the canvas is then drawn again) and false is given: the held
     /// level stands in meanwhile.
     fn render_region(&mut self, todo: &[AtomicBool], cols: (usize, usize), drawn: &[AtomicBool], k: u32) -> bool {
         let screen = self.screen();
         let screen = screen.as_deref();
-        let hwnd = self.hwnd;
+        let win = self.win;
         let (Some(p), Some(buf)) = (&self.picture, self.buf.as_mut()) else { return false };
         let h = p.store.header();
         let canvas = self.layout.canvas;
         let Some((need, ask)) = region::wanted(&self.view, canvas, h.width, h.height, h.top as u32) else { return false };
         let token = p.token;
         let Some(have) = self.regions.covering(token, &need) else {
-            self.regions.ask(token, &p.store, ask, hwnd, WM_APP_REGION);
+            self.regions.ask(token, &p.store, ask, win);
             return false;
         };
         let t = Instant::now();
@@ -445,9 +430,8 @@ impl App {
     }
 
     /// The canvas's rectangle in client px.
-    pub(super) fn canvas_rect(&self) -> RECT {
-        let c = self.layout.canvas;
-        RECT { left: c.x, top: c.y, right: c.x + c.w, bottom: c.y + c.h }
+    pub(super) fn canvas_rect(&self) -> Rect {
+        self.layout.canvas
     }
 
     /// Draw the whole canvas again (a new zoom, new levels).
@@ -552,7 +536,7 @@ impl App {
         // The uncovered rows (and any row whose bands came in meanwhile).
         let rows = self.draw_new_rows();
         let area = self.canvas_rect();
-        if self.remote.on && remote::scroll(self.hwnd, area, sx, sy) {
+        if self.remote.on && self.win.scroll(area, sx, sy) {
             // Under Remote Desktop (§12a): the screen moved itself (a
             // screen-to-screen copy); present the strips it uncovered, the
             // rows drawn anew, and the overlays (moved with the canvas by the
@@ -562,7 +546,7 @@ impl App {
                 self.invalidate(Some(r));
             }
             if let Some((y0, y1)) = rows {
-                self.invalidate(Some(RECT { left: area.left, top: y0, right: area.right, bottom: y1 }));
+                self.invalidate(Some(Rect { x: area.x, y: y0, w: area.w, h: y1 - y0 }));
             }
             let mut over: Vec<Rect> = self.arrow_rects().to_vec();
             if self.bar.visible {
@@ -570,7 +554,7 @@ impl App {
             }
             for r in over {
                 for (dx, dy) in [(0, 0), (sx, sy)] {
-                    self.invalidate(Some(RECT { left: r.x + dx, top: r.y + dy, right: r.x + r.w + dx, bottom: r.y + r.h + dy }));
+                    self.invalidate(Some(Rect { x: r.x + dx, y: r.y + dy, w: r.w, h: r.h }));
                 }
             }
         } else {
@@ -664,7 +648,7 @@ impl App {
         }
         if let Some(f) = self.first.clone() {
             match f.claim(self.opener) {
-                first::Claim::Pending => return false, // WM_APP_FIRST comes
+                first::Claim::Pending => return false, // Msg::First comes
                 first::Claim::Ready(d) => {
                     self.first = None;
                     if self.adopt(*d) {
@@ -704,10 +688,10 @@ impl App {
             self.first_miss = "no picture";
             return false;
         };
-        let (w, h) = render::client_size(self.hwnd);
+        let (w, h) = self.win.client();
         let miss = if p.token != d.token {
             "token"
-        } else if self.waiting.is_some() || self.full.is_some() {
+        } else if self.waiting.is_some() || self.full {
             "waiting"
         } else if (w, h) != (d.target.w, d.target.h) || (d.buf.w, d.buf.h) != (w, h) {
             "size"
@@ -751,7 +735,7 @@ impl App {
         true
     }
 
-    /// `WM_APP_FIRST`: the thread's frame is ready: the picture taken from
+    /// `Msg::First`: the thread's frame is ready: the picture taken from
     /// the opener (if it is not yet) and the frame presented.
     pub(super) fn on_first(&mut self) -> bool {
         let Some(f) = self.first.clone() else { return false };
@@ -790,18 +774,14 @@ impl App {
     pub(super) fn start_bands_timer(&mut self) {
         if !self.bands_timer {
             self.bands_timer = true;
-            // SAFETY: our own window.
-            unsafe { SetTimer(Some(self.hwnd), BANDS_TIMER, BANDS_MS, None) };
+            self.win.timer(BANDS_TIMER, BANDS_MS);
         }
     }
 
     pub(super) fn stop_bands_timer(&mut self) {
         if self.bands_timer {
             self.bands_timer = false;
-            // SAFETY: our own window.
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), BANDS_TIMER);
-            }
+            self.win.stop_timer(BANDS_TIMER);
         }
     }
 
@@ -829,8 +809,7 @@ impl App {
             if !self.cap_timer {
                 self.cap_timer = true;
                 let wait = (remote::PRESENT_MS - since).ceil().max(1.0) as u32;
-                // SAFETY: our own window.
-                unsafe { SetTimer(Some(self.hwnd), CAP_TIMER, wait, None) };
+                self.win.timer(CAP_TIMER, wait);
             }
             return false;
         }
@@ -841,7 +820,7 @@ impl App {
 
     fn rows_now(&mut self, y0: i32, y1: i32) {
         let c = self.layout.canvas;
-        self.invalidate(Some(RECT { left: c.x, top: y0, right: c.x + c.w, bottom: y1 }));
+        self.invalidate(Some(Rect { x: c.x, y: y0, w: c.w, h: y1 - y0 }));
         self.rows_presented = Some(Instant::now());
         if self.test_mode && self.row_presents.len() < 10_000 {
             self.row_presents.push(trace::now());
@@ -851,10 +830,7 @@ impl App {
     pub(super) fn on_timer(&mut self, id: usize) -> bool {
         match id {
             FIRST_TIMER => {
-                // SAFETY: our own window.
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), FIRST_TIMER);
-                }
+                self.win.stop_timer(FIRST_TIMER);
                 self.first_due = true;
                 if self.frame_made || self.picture.is_none() {
                     // Not opened yet: the open starts the band watch (on_opened).
@@ -894,10 +870,7 @@ impl App {
             }
             REST_TIMER => {
                 self.rest_timer = false;
-                // SAFETY: our own window.
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), REST_TIMER);
-                }
+                self.win.stop_timer(REST_TIMER);
                 self.rest_arrows();
                 false
             }
@@ -919,30 +892,21 @@ impl App {
                 false
             }
             ACTIVATE_TIMER => {
-                // SAFETY: our own window.
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), ACTIVATE_TIMER);
-                }
+                self.win.stop_timer(ACTIVATE_TIMER);
                 self.activate();
                 false
             }
             UNCLOAK_TIMER => {
-                // SAFETY: our own window.
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), UNCLOAK_TIMER);
-                }
+                self.win.stop_timer(UNCLOAK_TIMER);
                 if self.cloaked {
                     self.cloaked = false;
-                    startup::cloak(self.hwnd, false);
+                    self.win.cloak(false);
                 }
                 false
             }
             CAP_TIMER => {
                 self.cap_timer = false;
-                // SAFETY: our own window.
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), CAP_TIMER);
-                }
+                self.win.stop_timer(CAP_TIMER);
                 let presented = self.flush_rows();
                 self.maybe_send_trace();
                 presented
@@ -953,24 +917,21 @@ impl App {
 
     /// Show variant b (P4-5): the window, shown without activation, is
     /// activated (once): the process was started by the foreground one, so
-    /// it may take the foreground (`SetForegroundWindow`'s rules).
+    /// it may take the foreground (Windows' rules for that).
     pub(super) fn activate(&mut self) {
         if !self.activate_pending {
             return;
         }
         self.activate_pending = false;
-        // SAFETY: our own window.
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd), ACTIVATE_TIMER);
-            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(self.hwnd);
-        }
+        self.win.stop_timer(ACTIVATE_TIMER);
+        self.win.front();
     }
 
     pub(super) fn on_size(&mut self) -> bool {
         if !self.frame_made {
             return false;
         }
-        let (w, h) = render::client_size(self.hwnd);
+        let (w, h) = self.win.client();
         if w == 0 || h == 0 {
             return false;
         }
@@ -991,57 +952,24 @@ impl App {
     }
 
     pub(super) fn paint(&mut self) {
-        let hwnd = self.hwnd;
-        let mut ps = PAINTSTRUCT::default();
-        // SAFETY: our own window, in WM_PAINT.
-        let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+        let win = self.win;
+        let paint = os::Paint::begin(win);
         let overlays = self.overlays();
         let presented = match (&self.buf, self.frame_made) {
             (Some(buf), true) => {
-                let r = ps.rcPaint;
-                if overlays.is_empty() {
-                    buf.present(hdc, r.left, r.top, r.right, r.bottom);
-                } else {
-                    // The canvas around the arrows, then each arrow over a
-                    // copy of what is beneath it: no pixel is handed over twice.
-                    // SAFETY: the paint DC.
-                    unsafe {
-                        let saved = SaveDC(hdc);
-                        for (a, _) in &overlays {
-                            ExcludeClipRect(hdc, a.x, a.y, a.x + a.w, a.y + a.h);
-                        }
-                        buf.present(hdc, r.left, r.top, r.right, r.bottom);
-                        let _ = RestoreDC(hdc, saved);
-                    }
-                    for (a, px) in &overlays {
-                        render::present_pixels(hdc, *a, px);
-                    }
-                }
+                paint.show(buf, &overlays);
                 true
             }
             _ => {
                 // Before the first frame: the strips and the canvas, no text.
-                let (w, h) = render::client_size(hwnd);
-                let l = Layout::new(w, h, self.dpi());
-                let r = |r: Rect| RECT { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h };
-                // SAFETY: the paint DC and our brushes.
-                unsafe {
-                    FillRect(hdc, &r(l.toolbar), self.window_brush);
-                    FillRect(hdc, &r(l.canvas), self.canvas_brush);
-                    FillRect(hdc, &r(l.status), self.window_brush);
-                }
+                let (w, h) = win.client();
+                paint.blank(&Layout::new(w, h, self.dpi()));
                 false
             }
         };
-        // SAFETY: no arguments.
-        unsafe {
-            let _ = GdiFlush();
-        }
+        paint.flush();
         let painted = trace::now();
-        // SAFETY: the BeginPaint above.
-        unsafe {
-            let _ = EndPaint(hwnd, &ps);
-        }
+        paint.end();
         if !presented {
             return;
         }
@@ -1050,25 +978,19 @@ impl App {
         if self.cloaked {
             // Lost-paint variant b (P4-5): the window appears with its first frame.
             self.cloaked = false;
-            startup::cloak(hwnd, false);
+            win.cloak(false);
         }
         if self.activate_pending {
             // Show variant b (P4-5): activated once the first frame is up.
-            // SAFETY: our own window.
-            unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_APP_ACTIVATE, WPARAM(0), LPARAM(0));
-            }
+            win.post(Msg::Activate);
         }
         if self.first_paint_done.is_none() {
             self.first_paint_done = Some(painted);
             steps::stamp(steps::Step::FirstPaint);
             if self.test_mode {
-                self.modules = Some(loaded_modules());
+                self.modules = Some(os::loaded_modules());
             }
-            // SAFETY: our own window.
-            unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_APP_AFTER_FIRST, WPARAM(0), LPARAM(0));
-            }
+            win.post(Msg::AfterFirst);
         }
         // The lost-paint fix (§3.4, PHASE4_DESIGN 3.7): once per window,
         // after the first picture paint, wait off-thread for the next
@@ -1082,7 +1004,6 @@ impl App {
         // composition after `DwmFlush` returns.
         if !self.repaint_asked {
             self.repaint_asked = true;
-            let h = hwnd.0 as isize;
             // Test mode (P4-5): what was presented, to be compared with the
             // screen at the next composition, before the repaint.
             let check = if self.test_mode { self.buf.as_ref().map(|b| (self.layout.canvas, b.copy_rect(self.layout.canvas))) } else { None };
@@ -1091,7 +1012,11 @@ impl App {
                 let c = composed.clone();
                 if std::thread::Builder::new()
                     .name("present".into())
-                    .spawn(move || first::present_until(&c, || post(h, WM_APP_REPAINT)))
+                    .spawn(move || {
+                        first::present_until(&c, || {
+                            win.post(Msg::Repaint);
+                        });
+                    })
                     .is_ok()
                 {
                     steps::spawned();
@@ -1100,12 +1025,12 @@ impl App {
             if std::thread::Builder::new()
                 .name("repaint".into())
                 .spawn(move || {
-                    let _ = startup::dwm_flush();
+                    win.wait_composed();
                     composed.store(true, Ordering::Release);
                     if let Some((c, want)) = check {
-                        first::check_screen(h, c, &want, painted, paints);
+                        first::check_screen(win, c, &want, painted, paints);
                     }
-                    post(h, WM_APP_REPAINT);
+                    win.post(Msg::Repaint);
                 })
                 .is_ok()
             {
@@ -1138,7 +1063,7 @@ impl App {
 
     /// §3.5 after the first frame (what exists so far): text, the levels,
     /// drag and drop, the test pipe, then the boxes waiting (shown by the
-    /// window procedure outside the handler: their modal loop paints this window).
+    /// `app_events::after`, outside the handler: their modal loop paints this window).
     pub(super) fn after_first(&mut self) {
         steps::stamp(steps::Step::AfterFirstBegin);
         // 1. Fonts and text: the toolbar, the status bar, the empty canvas.
@@ -1166,17 +1091,15 @@ impl App {
             self.start_prefetch();
         }
         // 3. Drag and drop (lazy shell32).
-        self.drop_on = input::accept_files(self.hwnd);
+        self.drop_on = self.win.accept_files();
         // The taskbar's relaunch properties and ID, and the window icon (§6.10).
-        let t = taskbar::identify(self.hwnd);
+        let t = self.win.identify();
         if let Some(icon) = &t.icon {
-            // SAFETY: our own window.
-            let dpi = unsafe { GetDpiForWindow(self.hwnd) };
-            self.icons = taskbar::set_icon(self.hwnd, icon, dpi, self.icons);
+            self.icons = self.win.set_icons(icon, self.win.dpi(), self.icons);
         }
         self.taskbar = Some(t);
         if self.test_mode && !self.pipe {
-            self.pipe = testctl::start(self.hwnd);
+            self.pipe = testctl::start(self.win);
         }
         for text in std::mem::take(&mut self.pending_boxes) {
             self.queue_box(text);
@@ -1185,20 +1108,16 @@ impl App {
         steps::stamp(steps::Step::AfterFirstEnd);
     }
 
-    /// `WM_CLOSE` (§10.1): window.ini gets the window's normal rectangle and
-    /// maximised state, except in full screen (as Python's `closeEvent`) and
-    /// under `DFV_TEST_SIZE` (a test's window is not the user's place).
+    /// The window is closed (§10.1): window.ini gets the window's normal
+    /// rectangle and maximised state, except in full screen (as Python's
+    /// `closeEvent`) and under `DFV_TEST_SIZE` (a test's window is not the
+    /// user's place).
     pub(super) fn save_place(&mut self) {
-        if self.full.is_some() || self.test_size.is_some() {
+        if self.full || self.test_size.is_some() {
             return;
         }
-        let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        // SAFETY: our own window; a WINDOWPLACEMENT to fill.
-        if unsafe { GetWindowPlacement(self.hwnd, &mut wp) }.is_err() {
-            return;
+        if let Some(place) = self.win.place() {
+            let _ = placement::write(&place);
         }
-        // SAFETY: our own window.
-        let dpi = unsafe { GetDpiForWindow(self.hwnd) };
-        let _ = placement::write(&placement::from_placement(&wp, dpi));
     }
 }

@@ -2,10 +2,6 @@
 
 use std::time::Instant;
 
-use windows::Win32::Foundation::{POINT, RECT};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, IsZoomed, KillTimer, SetTimer};
-
 use super::render::Rect;
 use super::{
     arrows, base_name, chrome, fullscreen, opener, render, text, words, App, BUSY_MS, BUSY_TIMER, FADE_MS,
@@ -66,13 +62,10 @@ impl App {
         let busy = t.bar.visible && t.bar.busy && !self.remote.on;
         if busy != self.busy_timer {
             self.busy_timer = busy;
-            // SAFETY: our own window.
-            unsafe {
-                if busy {
-                    SetTimer(Some(self.hwnd), BUSY_TIMER, BUSY_MS, None);
-                } else {
-                    let _ = KillTimer(Some(self.hwnd), BUSY_TIMER);
-                }
+            if busy {
+                self.win.timer(BUSY_TIMER, BUSY_MS);
+            } else {
+                self.win.stop_timer(BUSY_TIMER);
             }
         }
         if !self.text_ready || !self.frame_made {
@@ -82,18 +75,16 @@ impl App {
         if !self.chrome.ensure_font(dpi) {
             return;
         }
-        // SAFETY: our own window.
-        self.chrome.maximised = unsafe { IsZoomed(self.hwnd) }.as_bool();
-        self.chrome.hidden = self.full.is_some();
+        self.chrome.maximised = self.win.maximised();
+        self.chrome.hidden = self.full;
         let (tb, sb) = (self.layout.toolbar, self.layout.status);
         let Some(buf) = self.buf.as_mut() else { return };
         let changed = self.chrome.update(buf, tb, sb, force);
-        let r = |r: Rect| RECT { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h };
         if changed.toolbar {
-            self.invalidate(Some(r(tb)));
+            self.invalidate(Some(tb));
         }
         if changed.status {
-            self.invalidate(Some(r(sb)));
+            self.invalidate(Some(sb));
         }
     }
 
@@ -123,18 +114,12 @@ impl App {
         if self.test_mode && !self.pointer_real {
             return self.last_pointer;
         }
-        let mut pt = POINT::default();
-        // SAFETY: a POINT to write into; our own window.
-        unsafe {
-            GetCursorPos(&mut pt).ok()?;
-            let _ = ScreenToClient(self.hwnd, &mut pt);
-        }
-        Some((pt.x, pt.y))
+        self.win.pointer()
     }
 
     pub(super) fn invalidate_arrows(&self) {
         for r in self.arrow_rects() {
-            self.invalidate(Some(RECT { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h }));
+            self.invalidate(Some(r));
         }
     }
 
@@ -162,8 +147,7 @@ impl App {
         }
         if self.arrows.iter().any(|a| a.fading()) && !self.fade_timer {
             self.fade_timer = true;
-            // SAFETY: our own window.
-            unsafe { SetTimer(Some(self.hwnd), FADE_TIMER, FADE_MS, None) };
+            self.win.timer(FADE_TIMER, FADE_MS);
         }
         if changed {
             self.arrow_tips();
@@ -172,13 +156,10 @@ impl App {
     }
 
     fn set_rest_timer(&mut self, on: bool) {
-        // SAFETY: our own window.
-        unsafe {
-            if on {
-                SetTimer(Some(self.hwnd), REST_TIMER, arrows::REST_MS, None);
-            } else if self.rest_timer {
-                let _ = KillTimer(Some(self.hwnd), REST_TIMER);
-            }
+        if on {
+            self.win.timer(REST_TIMER, arrows::REST_MS);
+        } else if self.rest_timer {
+            self.win.stop_timer(REST_TIMER);
         }
         self.rest_timer = on;
     }
@@ -216,10 +197,7 @@ impl App {
         }
         if !self.arrows.iter().any(|a| a.fading()) {
             self.fade_timer = false;
-            // SAFETY: our own window.
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), FADE_TIMER);
-            }
+            self.win.stop_timer(FADE_TIMER);
         }
         if changed {
             if !self.arrows.iter().any(|a| a.visible) {
@@ -268,8 +246,7 @@ impl App {
     // -------------------------------------------------------------- full screen (§6.8)
 
     pub(super) fn is_foreground(&self) -> bool {
-        // SAFETY: no arguments.
-        self.foreground_override || unsafe { GetForegroundWindow() } == self.hwnd
+        self.foreground_override || self.win.is_front()
     }
 
     fn timer(&mut self, id: usize, ms: u32, on: bool) {
@@ -282,20 +259,17 @@ impl App {
             return;
         }
         *flag = on;
-        // SAFETY: our own window.
-        unsafe {
-            if on {
-                SetTimer(Some(self.hwnd), id, ms, None);
-            } else {
-                let _ = KillTimer(Some(self.hwnd), id);
-            }
+        if on {
+            self.win.timer(id, ms);
+        } else {
+            self.win.stop_timer(id);
         }
     }
 
     /// Lay the bar out for the window as it is (once it has been made: on
     /// the first full screen), and draw it.
     pub(super) fn fit_bar(&mut self) {
-        if self.full.is_none() && !self.bar.built {
+        if !self.full && !self.bar.built {
             return;
         }
         let Some(buf) = &self.buf else { return };
@@ -317,8 +291,7 @@ impl App {
     }
 
     fn invalidate_bar(&self) {
-        let r = self.bar.band();
-        self.invalidate(Some(RECT { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h }));
+        self.invalidate(Some(self.bar.band()));
     }
 
     /// The bar's tooltips follow it (shown only while it is down and still).
@@ -365,11 +338,11 @@ impl App {
     /// down; well below it, it goes back up (not while a box or the open
     /// dialog is up).
     pub(super) fn watch_top(&mut self) {
-        if self.full.is_none() {
+        if !self.full {
             return;
         }
         let Some((x, y)) = self.pointer() else { return };
-        let (w, _) = render::client_size(self.hwnd);
+        let (w, _) = self.win.client();
         let dpi = self.dpi();
         if !self.bar.down() {
             if (0..render::scaled(fullscreen::TOP_EDGE, dpi)).contains(&y) && (0..w).contains(&x) && self.is_foreground() {
@@ -383,7 +356,7 @@ impl App {
     /// Just in or out of full screen (the window has its new style and
     /// size): the timers, the bar, and the canvas laid out again.
     pub(super) fn full_changed(&mut self) -> bool {
-        if self.full.is_some() {
+        if self.full {
             self.bar.log = self.test_mode;
             self.timer(WATCH_TIMER, fullscreen::WATCH_MS, true);
         } else {
@@ -391,7 +364,7 @@ impl App {
             self.timer(SLIDE_TIMER, 0, false);
             self.bar.hide();
         }
-        self.chrome.hidden = self.full.is_some();
+        self.chrome.hidden = self.full;
         self.on_size();
         self.fit_bar();
         self.bar_tips();

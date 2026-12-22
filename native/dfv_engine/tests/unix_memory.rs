@@ -319,7 +319,8 @@ fn blocks() {
         // Around the size counted from; the first thread also the one checked from.
         let mut sizes = vec![1, 40, 5000, MB / 3, MB - 1, MB, MB + 1, 3 * MB, 2 * MB + 17];
         if t == 0 {
-            sizes.extend([64 * MB - 1, 64 * MB, 130 * MB]);
+            // And the one from which an Apple chip's come straight from the system.
+            sizes.extend([8 * MB - 1, 8 * MB, 8 * MB + 1, 20 * MB, 64 * MB - 1, 64 * MB, 130 * MB]);
         }
         for align in [1, 8, 16, 32, 64, 4096] {
             for (i, &size) in sizes.iter().enumerate() {
@@ -363,7 +364,8 @@ fn footprint() -> usize {
     }
 }
 
-/// The allocator of Macs with an Apple chip keeps big blocks that were freed.
+/// The allocator of Macs with an Apple chip keeps what was freed: big blocks
+/// don't come from it.
 #[cfg(target_os = "macos")]
 #[test]
 fn freed_blocks_go_back_to_the_system() {
@@ -375,7 +377,7 @@ fn freed_blocks_go_back_to_the_system() {
 #[ignore = "run by freed_blocks_go_back_to_the_system"]
 fn three_blocks_come_and_go() {
     let first = footprint();
-    for size in [2 * MB, 20 * MB, 300 * MB] {
+    for size in [20 * MB, 300 * MB] {
         let blocks: Vec<Vec<u8>> = (1..4).map(|i| vec![i; size]).collect();
         let full = footprint();
         drop(std::hint::black_box(blocks));
@@ -665,70 +667,4 @@ fn what_it_costs() {
     time("300 MB beside 600 MB written, of 1 GB", 100, &mut || assert!(ask(300 * MB).is_some()));
     time("500 MB beside them, refused", 100, &mut || assert!(ask(500 * MB).is_none()));
     drop(half);
-}
-
-// TEMPORARY: a block got, written to page by page and freed, the system's
-// allocator and pages of our own.
-#[cfg(unix)]
-#[test]
-#[ignore = "temporary"]
-fn diag_child() {
-    use std::alloc::{GlobalAlloc, System};
-    let page = sys::page();
-    #[cfg(target_os = "macos")]
-    for size in [MB, 4 * MB, 20 * MB, 40 * MB] {
-        extern "C" {
-            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
-        }
-        let layout = Layout::from_size_align(size, 8).unwrap();
-        let first = footprint() / MB;
-        // SAFETY: blocks used inside their size and freed as they were got.
-        unsafe {
-            let all: Vec<*mut u8> = (0..400 * MB / size).map(|_| System.alloc(layout)).collect();
-            all.iter().for_each(|p| p.write_bytes(1, size));
-            let full = footprint() / MB;
-            all.iter().for_each(|&p| System.dealloc(p, layout));
-            let freed = footprint() / MB;
-            let gave = malloc_zone_pressure_relief(std::ptr::null_mut(), 0) / MB;
-            println!("400 MB in blocks of {} MB, the system's: from {first} to {full}, freed {freed}, relief gave {gave}: {}", size / MB, footprint() / MB);
-        }
-    }
-    let touch = |p: *mut u8, size: usize| (0..size).step_by(page).for_each(|i| unsafe { *p.add(i) = 1 });
-    for threads in [1, 3] {
-        for mb in [1, 2, 4, 8, 16, 32, 100] {
-            let layout = Layout::from_size_align(mb * MB, 8).unwrap();
-            let n = (400 / mb).clamp(3, 100);
-            let run = |ours: bool| {
-                let t = std::time::Instant::now();
-                std::thread::scope(|s| {
-                    for _ in 0..threads {
-                        s.spawn(|| {
-                            for _ in 0..n {
-                                // SAFETY: a block used inside its size and freed as it was got.
-                                unsafe {
-                                    let p = if ours { Alloc.alloc(layout) } else { System.alloc(layout) };
-                                    touch(p, layout.size());
-                                    if ours { Alloc.dealloc(p, layout) } else { System.dealloc(p, layout) }
-                                }
-                            }
-                        });
-                    }
-                });
-                t.elapsed().as_secs_f64() / n as f64 * 1e6
-            };
-            let mut best = [f64::MAX; 2];
-            for _ in 0..5 {
-                best[0] = best[0].min(run(false));
-                best[1] = best[1].min(run(true));
-            }
-            println!("{threads} threads, {mb:3} MB: the system's {:8.1} us, ours {:8.1} us", best[0], best[1]);
-        }
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn diag() {
-    let done = alone("diag_child").output().unwrap();
-    panic!("{}\n{}{}", done.status, String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
 }

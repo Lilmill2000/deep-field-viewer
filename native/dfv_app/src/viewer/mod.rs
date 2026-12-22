@@ -62,7 +62,7 @@
 //! quarter of the workers (2 pictures, a tenth of the free memory at most),
 //! each with its fitted view made ahead; a PgDn / PgUp / arrow to one is
 //! shown in the key's own handler (`show_hit`: one copy, the window's
-//! update), its texts after its paint (`WM_APP_HIT`). Anything else opened
+//! update), its texts after its paint (`Msg::Hit`). Anything else opened
 //! drops the cache. `DFV_NO_PREFETCH=1` / `prefetch=off`. The pipe's `cache`
 //! and `prefetch`. P4-11 (PHASE4_DESIGN §7): on a weak PC nothing until a
 //! page key (`page_key`), then only the next picture in its direction; no
@@ -75,10 +75,18 @@
 //! is up (variants by `DFV_SHOW` / `DFV_LOST_PAINT`, chosen by measurement).
 //! Test mode: the screen at the composition after the first paint is
 //! compared with that paint (the pipe's `first_on_screen`).
+//!
+//! P6-V1 (PHASE6_DESIGN §4.1): the window is behind `os::Win` and its messages
+//! are `os::Msg`. What the window hears comes in through `app_events`, how the
+//! viewer starts and ends is `app_start`; `win32.rs` has only what Windows is
+//! asked in between. No Windows call or type in the `app_*.rs` files and here
+//! (the test below looks).
 
 mod app_bars;
+mod app_events;
 mod app_input;
 mod app_open;
+mod app_start;
 mod app_test;
 mod app_view;
 mod arrows;
@@ -121,12 +129,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use dfv_engine::{Frame, Store};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Gdi::HBRUSH;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use bands::Levels;
 use opener::Trigger;
+use os::Win;
 use render::{BackBuffer, Layout, Rect};
 use trace::{Clock, Tracer};
 use view::View;
@@ -135,31 +141,6 @@ use view::View;
 pub use os::run;
 #[cfg(windows)]
 pub use win32::run;
-
-/// The decode thread has opened the file (header known) or failed to.
-const WM_APP_OPENED: u32 = WM_APP + 1;
-/// The load has ended.
-const WM_APP_LOADED: u32 = WM_APP + 2;
-/// One composition after the first picture paint (§3.4).
-const WM_APP_REPAINT: u32 = WM_APP + 3;
-/// Posted by the first picture paint: the steps of §3.5 (P3-2 on).
-const WM_APP_AFTER_FIRST: u32 = WM_APP + 4;
-/// The level builder has built more bands, or thrown them away (§5.2).
-const WM_APP_BANDS: u32 = WM_APP + 5;
-/// A cached preview has been read (§6.9).
-const WM_APP_PREVIEW: u32 = WM_APP + 6;
-/// After a next-picture cache hit's paint: its texts, and the cache's next steps (§9).
-const WM_APP_HIT: u32 = WM_APP + 7;
-/// A child started for the tools or the fallback is ready, or has exited
-/// (wParam `seq << 2 | kind`, lParam its exit code; §13, §14).
-const WM_APP_HANDOFF: u32 = WM_APP + 8;
-/// The first frame drawn by the `dfv-first` thread is ready, or the thread
-/// gave up (P4-5, first.rs).
-const WM_APP_FIRST: u32 = WM_APP + 9;
-/// Show variant b (P4-5): the first frame is up, activate the window now.
-const WM_APP_ACTIVATE: u32 = WM_APP + 10;
-/// A region of level 0 of a picture held reduced has been read (P4-13, region.rs).
-const WM_APP_REGION: u32 = WM_APP + 11;
 
 /// Previews read and not taken yet: (token, preview).
 static PREVIEWS_IN: std::sync::Mutex<Vec<(u64, Arc<previews::Preview>)>> = std::sync::Mutex::new(Vec::new());
@@ -182,9 +163,6 @@ fn preview_min_ms() -> f64 {
 /// The preview writer's buffer now and at its largest (bytes; the pipe's `memory`, P4-1).
 static PREVIEW_MEM_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PREVIEW_MEM_PEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// `DFV_TEST_SIZE` asked for a window that may be larger than the screen.
-static TEST_SIZE_ANY: AtomicBool = AtomicBool::new(false);
 
 /// The 30 ms rule (§3.3), one-shot.
 const FIRST_TIMER: usize = 1;
@@ -222,17 +200,6 @@ const UNCLOAK_MS: u32 = 500;
 struct Loaded {
     decode_done: f64,
     decode_ms: f64,
-}
-
-fn post(hwnd: isize, msg: u32) {
-    // SAFETY: posting to a window handle; a stale one is refused by Windows.
-    unsafe {
-        let _ = PostMessageW(Some(HWND(hwnd as *mut _)), msg, WPARAM(0), LPARAM(0));
-    }
-}
-
-fn the_opener() -> &'static opener::Opener {
-    opener::get(WM_APP_OPENED, WM_APP_LOADED)
 }
 
 /// One picture asked for (`open_path`): when, how, and for the trace.
@@ -310,13 +277,11 @@ struct Startup {
 }
 
 struct App {
-    hwnd: HWND,
+    win: Win,
     clock: Clock,
     startup: Startup,
     fade_off: bool,
     test_mode: bool,
-    window_brush: HBRUSH,
-    canvas_brush: HBRUSH,
     picture: Option<Picture>,
     open_error: Option<String>,
     opened: Option<(f64, f64)>,
@@ -407,7 +372,6 @@ struct App {
     /// A drag that pans: where the pointer was last, canvas device px
     /// (`Canvas.drag = ("pan", x, y)`).
     drag: Option<(f64, f64)>,
-    closed_hand: Option<windows::Win32::UI::WindowsAndMessaging::HCURSOR>,
     /// The levels' `cleared` count drawn from.
     levels_cleared: u64,
     /// Canvas draws: whole (zoom, resize, new levels) and moved (pans).
@@ -428,7 +392,7 @@ struct App {
     chrome: chrome::Chrome,
     /// Fonts and text may be made: the first frame is up (§3.2, §3.5 step 1).
     text_ready: bool,
-    /// `TrackMouseEvent(TME_LEAVE)` is asked for (the hover's end).
+    /// The pointer's leaving is asked for (`Win::hear_leave`: the hover's end).
     tracking: bool,
     busy_timer: bool,
     /// Where the empty canvas's text was drawn (client px), for the test pipe.
@@ -465,10 +429,9 @@ struct App {
     /// Test only (`colour`): the screen conversion in place of the picture's
     /// (Some(None): none; Some(Some): that one).
     colour_override: Option<Option<Arc<colour::Screen>>>,
-    /// Full screen (P3-7, §6.8): what it came from (None: not in full screen),
-    /// the bar, a toggle asked for (done outside the handler: it resizes the
-    /// window), and the timers.
-    full: Option<fullscreen::Saved>,
+    /// Full screen (P3-7, §6.8): in it or not, the bar, a toggle asked for
+    /// (done outside the handler: it resizes the window), and the timers.
+    full: bool,
     bar: fullscreen::Bar,
     want_full: bool,
     watch_timer: bool,
@@ -490,7 +453,7 @@ struct App {
     last_tick: Option<Instant>,
     /// Test mode: when rows were presented (Unix s), at most 10 000.
     row_presents: Vec<f64>,
-    /// The DPI the last `WM_DPICHANGED` gave (§10.3).
+    /// The DPI the last change of it gave (`app_events::dpi_changed`, §10.3).
     dpi_seen: Option<u32>,
     dpi_changes: u32,
     /// The taskbar identity step's outcome (§6.10), once done.
@@ -503,7 +466,7 @@ struct App {
     raw_waits_done: u32,
     /// The next-picture cache (§9; off with DFV_NO_PREFETCH=1 or prefetch=off).
     cache: &'static cache::Cache,
-    /// A hit's steps after its paint (`WM_APP_HIT`): the picture it replaced
+    /// A hit's steps after its paint (`Msg::Hit`): the picture it replaced
     /// (kept as the entry the other way if it may be), the path paged from,
     /// the step, and the hit's token.
     hit_after: Option<(Option<Picture>, Option<PathBuf>, i64, u64)>,
@@ -535,14 +498,10 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     })
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(Some(0)).collect()
-}
-
 /// `{name} – Deep Field Viewer` (deep_field_viewer.py:2061), or the app's name.
-fn title(path: Option<&std::path::Path>) -> Vec<u16> {
+fn title(path: Option<&std::path::Path>) -> String {
     let name = path.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
-    wide(&words::title(name.as_deref()))
+    words::title(name.as_deref())
 }
 
 /// A path's base name (`os.path.basename`).
@@ -554,30 +513,78 @@ fn env_is(name: &str, value: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| v == value)
 }
 
-/// The base names of every module loaded in this process now, lower case.
-fn loaded_modules() -> Vec<String> {
-    use windows::Win32::Foundation::HMODULE;
-    use windows::Win32::System::ProcessStatus::{K32EnumProcessModules, K32GetModuleBaseNameW};
-    use windows::Win32::System::Threading::GetCurrentProcess;
-    let mut mods = vec![HMODULE::default(); 1024];
-    let mut needed = 0u32;
-    // SAFETY: a buffer of HMODULEs of the size given; the pseudo-handle.
-    let ok = unsafe {
-        K32EnumProcessModules(GetCurrentProcess(), mods.as_mut_ptr(), (mods.len() * std::mem::size_of::<HMODULE>()) as u32, &mut needed)
-    };
-    if !ok.as_bool() {
-        return Vec::new();
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    /// The viewer's sources, less `os/`: (name, lines without their comments).
+    fn sources() -> Vec<(String, Vec<String>)> {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    if p.file_name().unwrap() != "os" {
+                        walk(&p, out);
+                    }
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/viewer"), &mut files);
+        files
+            .iter()
+            .map(|p| {
+                let text = std::fs::read_to_string(p).unwrap();
+                let code = text.lines().map(|l| l.split("//").next().unwrap_or("").to_string()).collect();
+                (p.file_name().unwrap().to_string_lossy().into_owned(), code)
+            })
+            .collect()
     }
-    let n = (needed as usize / std::mem::size_of::<HMODULE>()).min(mods.len());
-    let mut names: Vec<String> = mods[..n]
-        .iter()
-        .filter_map(|&m| {
-            let mut buf = [0u16; 260];
-            // SAFETY: a module of this process and a buffer to write into.
-            let len = unsafe { K32GetModuleBaseNameW(GetCurrentProcess(), Some(m), &mut buf) } as usize;
-            (len > 0).then(|| String::from_utf16_lossy(&buf[..len]).to_lowercase())
-        })
-        .collect();
-    names.sort();
-    names
+
+    fn found(sources: &[(String, Vec<String>)], files: impl Fn(&str) -> bool, words: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        for (name, lines) in sources.iter().filter(|(n, _)| files(n)) {
+            for (i, l) in lines.iter().enumerate() {
+                out.extend(words.iter().filter(|w| l.contains(w.as_str())).map(|w| format!("{name}:{}: {w}", i + 1)));
+            }
+        }
+        out
+    }
+
+    /// P6-V1's marks. (The words are put together here, so that this test
+    /// doesn't find itself.)
+    #[test]
+    fn windows_stays_behind_the_seam() {
+        let all = sources();
+        assert!(all.len() > 30, "{} files", all.len());
+        let w = |parts: &[(&str, &str)]| parts.iter().map(|(a, b)| format!("{a}{b}")).collect::<Vec<_>>();
+        // Posting, timers and repainting: outside `os/` nowhere.
+        let calls = w(&[("PostMess", "ageW"), ("SetTi", "mer"), ("KillTi", "mer"), ("Invalidate", "Rect"), ("Begin", "Paint")]);
+        assert_eq!(found(&all, |_| true, &calls), [""; 0]);
+        // Anything of Windows at all: not in the viewer's own state, its
+        // handlers and its threads, not by way of another module either.
+        let any = w(&[
+            ("windows", "::"),
+            ("HW", "ND"),
+            ("hw", "nd"),
+            ("WPA", "RAM"),
+            ("VK", "_"),
+            ("WM", "_"),
+            ("os::", "win::"),
+            ("win3", "2::"),
+            ("start", "up::"),
+            ("fullscreen::", "Saved"),
+            ("taskbar::", "identify"),
+            ("Tips::", "create"),
+        ]);
+        let clean = |n: &str| {
+            n.starts_with("app_") || ["bands.rs", "opener.rs", "region.rs", "previews.rs", "first.rs"].contains(&n)
+        };
+        assert_eq!(all.iter().filter(|(n, _)| clean(n)).count(), 12);
+        assert_eq!(found(&all, clean, &any), [""; 0]);
+        // (Here only the one line that names `win32::run`.)
+        assert_eq!(found(&all, |n| n == "mod.rs", &w(&[("windows", "::"), ("HW", "ND"), ("os::", "win::")])), [""; 0]);
+    }
 }

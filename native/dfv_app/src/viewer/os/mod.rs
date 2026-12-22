@@ -1,22 +1,24 @@
 //! Everything the viewer asks of the system it runs on (PHASE6_DESIGN 4.1).
 //! `cfg` picks the file; the calls are plain functions and `Win` is a plain
-//! number, so Windows pays nothing for it. Items V1 and V2 bring the viewer
-//! over to it; the files of the other systems are filled in one by one, and
-//! nothing here changes for that.
+//! number, so Windows pays nothing for it. The window's part has been brought
+//! over (V1: what the window hears is `app_events`, its start and end
+//! `app_start`); drawing, text and the start-up code follow with V2. The files
+//! of the other systems are filled in one by one, and nothing here changes for
+//! that.
 #![allow(dead_code, unused_imports)] // (until V2)
 
 use std::path::PathBuf;
 
 mod ask;
 #[cfg(any(test, unix))]
-mod null;
+pub mod null;
 #[cfg(test)]
 mod null_tests;
 
 #[cfg(windows)]
 mod reveal;
 #[cfg(windows)]
-mod win;
+pub mod win;
 
 #[cfg(unix)]
 mod dialogs;
@@ -45,14 +47,14 @@ pub use ask::{Answer, Ask, Buttons, Filter};
 
 // The tests have a window that only writes down what it is asked.
 #[cfg(test)]
-pub use null::{ask, dirs, open_with_default, reveal, Win};
+pub use null::{ask, dirs, give_way, loaded_modules, open_with_default, preload, reveal, Paint, Win};
 
 #[cfg(all(windows, not(test)))]
 pub use ask::ask;
 #[cfg(all(windows, not(test)))]
 pub use reveal::{open_with_default, reveal};
 #[cfg(all(windows, not(test)))]
-pub use win::{dirs, Win};
+pub use win::{dirs, give_way, loaded_modules, preload, Paint, Win};
 
 #[cfg(all(unix, not(test)))]
 pub use dialogs::ask;
@@ -61,7 +63,7 @@ pub use shell::{open_with_default, reveal};
 #[cfg(unix)]
 pub use winit::run;
 #[cfg(all(unix, not(test)))]
-pub use winit::Win;
+pub use winit::{give_way, loaded_modules, preload, Paint, Win};
 
 #[cfg(all(target_os = "linux", not(test)))]
 pub use linux::dirs;

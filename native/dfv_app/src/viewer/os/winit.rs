@@ -1,10 +1,12 @@
 //! The window on Linux and macOS, on winit: item L1 fills this in, with a
-//! `Win` of its own. Until then the null window's stands in.
+//! `Win` and a `Paint` of its own. Until then the null window's stand in.
+//! What `win32::run` and its window procedure do with `app_start` and
+//! `app_events` is done here with the same calls.
 
 use std::path::PathBuf;
 
 #[cfg(not(test))]
-pub use super::null::Win;
+pub use super::null::{give_way, loaded_modules, preload, Paint, Win};
 
 /// The viewer from its start to its end, with the file named if one was: the
 /// exit code. (On Windows that is `win32::run`.)

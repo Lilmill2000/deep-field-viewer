@@ -13,18 +13,18 @@
 //!   event the native window closes (the Python window is now the viewer).
 //!
 //! A thread per child (`dfv-handoff`) waits on the ready event and the
-//! process, and posts the window `msg` with wParam `seq << 2 | kind`
-//! (`READY` or `EXITED`, lParam the exit code).
+//! process, and posts the window `Msg::Handoff` with `seq << 2 | kind`
+//! (`READY` or `EXITED`) and the exit code.
 
 use std::path::{Path, PathBuf};
 
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
     CreateEventW, CreateProcessW, GetExitCodeProcess, WaitForMultipleObjects, WaitForSingleObject, CREATE_NO_WINDOW,
     INFINITE, PROCESS_INFORMATION, STARTUPINFOW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, PostMessageW};
+use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 use crate::json::{float, opt_str, str as js, Obj};
 
@@ -57,6 +57,9 @@ pub struct Child {
 /// four up from the exe's that has `dfv_attach.py` and
 /// `.venv\Scripts\pythonw.exe` (the development layout, §13.4).
 pub fn find_tools() -> Option<(String, Option<PathBuf>)> {
+    if cfg!(test) {
+        return None; // (`cargo test` starts no other program.)
+    }
     if let Some(cmd) = std::env::var_os("DFV_TOOLS_CMD").filter(|c| !c.is_empty()) {
         return Some((cmd.to_string_lossy().into_owned(), None));
     }
@@ -232,9 +235,9 @@ pub fn failed_box(code: Option<u32>) -> String {
 }
 
 /// Start `prefix args` with a new named ready event, and the thread that
-/// tells `hwnd` (`msg`) when the child is ready and when it has exited.
+/// tells `win` (`Msg::Handoff`) when the child is ready and when it has exited.
 /// The child's process id, or the Windows error that stopped it.
-pub fn start(hwnd: HWND, msg: u32, seq: u64, prefix: &str, cwd: Option<&Path>, args: &str, ready_name: &str) -> Result<u32, u32> {
+pub fn start(win: Win, seq: u64, prefix: &str, cwd: Option<&Path>, args: &str, ready_name: &str) -> Result<u32, u32> {
     let rn: Vec<u16> = ready_name.encode_utf16().chain(Some(0)).collect();
     // SAFETY: a NUL-terminated name; manual reset, not signalled.
     let ready = unsafe { CreateEventW(None, true, false, PCWSTR(rn.as_ptr())) }.map_err(|e| e.code().0 as u32)?;
@@ -270,10 +273,10 @@ pub fn start(hwnd: HWND, msg: u32, seq: u64, prefix: &str, cwd: Option<&Path>, a
         // Its window may come to the front (it was started by the foreground window).
         let _ = AllowSetForegroundWindow(pi.dwProcessId);
     }
-    let (h, process, ev) = (hwnd.0 as isize, pi.hProcess.0 as isize, ready.0 as isize);
+    let (process, ev) = (pi.hProcess.0 as isize, ready.0 as isize);
     let spawned = std::thread::Builder::new()
         .name("dfv-handoff".into())
-        .spawn(move || watch(h, msg, seq, HANDLE(process as *mut _), HANDLE(ev as *mut _)));
+        .spawn(move || watch(win, seq, HANDLE(process as *mut _), HANDLE(ev as *mut _)));
     if spawned.is_ok() {
         super::steps::spawned();
     }
@@ -289,20 +292,17 @@ pub fn start(hwnd: HWND, msg: u32, seq: u64, prefix: &str, cwd: Option<&Path>, a
     Ok(pi.dwProcessId)
 }
 
-fn tell(hwnd: isize, msg: u32, seq: u64, kind: usize, code: u32) {
-    // SAFETY: posting to a window handle; a stale one is refused by Windows.
-    unsafe {
-        let _ = PostMessageW(Some(HWND(hwnd as *mut _)), msg, WPARAM((seq as usize) << 2 | kind), LPARAM(code as isize));
-    }
+fn tell(win: Win, seq: u64, kind: usize, code: u32) {
+    win.post(Msg::Handoff { what: (seq as usize) << 2 | kind, code });
 }
 
-fn watch(hwnd: isize, msg: u32, seq: u64, process: HANDLE, ready: HANDLE) {
+fn watch(win: Win, seq: u64, process: HANDLE, ready: HANDLE) {
     // The ready event first: when both are signalled, ready is seen.
     // SAFETY: our two handles, alive until closed below.
     let first = unsafe { WaitForMultipleObjects(&[ready, process], false, INFINITE) };
     let was_ready = first == WAIT_OBJECT_0 || unsafe { WaitForSingleObject(ready, 0) } == WAIT_OBJECT_0;
     if was_ready {
-        tell(hwnd, msg, seq, READY, 0);
+        tell(win, seq, READY, 0);
         // SAFETY: as above.
         unsafe { WaitForSingleObject(process, INFINITE) };
     }
@@ -311,7 +311,7 @@ fn watch(hwnd: isize, msg: u32, seq: u64, process: HANDLE, ready: HANDLE) {
     unsafe {
         let _ = GetExitCodeProcess(process, &mut code);
     }
-    tell(hwnd, msg, seq, EXITED, code);
+    tell(win, seq, EXITED, code);
     // SAFETY: our handles, not used after this.
     unsafe {
         let _ = CloseHandle(process);
@@ -406,8 +406,9 @@ pub(super) fn goes_to_python(e: &dfv_engine::Error) -> bool {
         && e.reason != dfv_engine::messages::NOT_A_PICTURE
 }
 
+use super::os::{Msg, Win};
 use super::{words, App};
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible, IsZoomed, SetForegroundWindow, ShowWindow, SetWindowPos, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SWP_NOZORDER, SWP_SHOWWINDOW, WM_CLOSE};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible, IsZoomed, SetForegroundWindow, ShowWindow, SetWindowPos, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SWP_NOZORDER, SWP_SHOWWINDOW};
 
 /// What the window should do with itself, outside the handler (it sends
 /// WM_SIZE, which needs the window's state free).
@@ -418,8 +419,13 @@ pub enum Move {
     Show { rect: Option<RECT>, maximized: bool },
 }
 
-/// Do `m` to `hwnd` (from `after`, no borrow of the window's state held).
-pub fn apply(hwnd: HWND, m: Move) {
+fn hwnd(win: Win) -> HWND {
+    HWND(win.0 as *mut _)
+}
+
+/// Do `m` to `win` (from `after`, no borrow of the window's state held).
+pub fn apply(win: Win, m: Move) {
+    let hwnd = hwnd(win);
     // SAFETY: our own window.
     unsafe {
         match m {
@@ -448,12 +454,11 @@ pub fn apply(hwnd: HWND, m: Move) {
                 }
                 let _ = SetForegroundWindow(hwnd);
                 // The lost-paint fix (§3.4): a repaint after the next composition.
-                let h = hwnd.0 as isize;
                 if std::thread::Builder::new()
                     .name("repaint".into())
                     .spawn(move || {
-                        let _ = super::startup::dwm_flush();
-                        super::post(h, super::WM_APP_REPAINT);
+                        win.wait_composed();
+                        win.post(Msg::Repaint);
                     })
                     .is_ok()
                 {
@@ -517,11 +522,11 @@ impl App {
         let mut r = RECT::default();
         // SAFETY: our own window; a RECT to fill.
         unsafe {
-            let _ = GetWindowRect(self.hwnd, &mut r);
+            let _ = GetWindowRect(hwnd(self.win), &mut r);
         }
         // SAFETY: our own window.
-        let maximized = unsafe { IsZoomed(self.hwnd) }.as_bool();
-        Place { rect: r, maximized, full_screen: self.full.is_some(), dpi: self.dpi() }
+        let maximized = unsafe { IsZoomed(hwnd(self.win)) }.as_bool();
+        Place { rect: r, maximized, full_screen: self.full, dpi: self.dpi() }
     }
 
     fn next_handoff_seq(&mut self) -> u64 {
@@ -581,7 +586,7 @@ impl App {
         }
         section.set_state(super::section::HANDED_OFF);
         let args = format!("--attach {}", quote(&section.name));
-        match start(self.hwnd, super::WM_APP_HANDOFF, seq, &prefix, cwd.as_deref(), &args, &ready_name) {
+        match start(self.win, seq, &prefix, cwd.as_deref(), &args, &ready_name) {
             Ok(pid) => {
                 self.handoff = Some(Child { kind: Kind::Attach { tool }, seq, pid, ready: false, section: Some(section), ready_event: ready_name });
                 self.handoffs_started += 1;
@@ -660,7 +665,7 @@ impl App {
             quote(&ready_name)
         );
         let reason = e.reason.lines().next().unwrap_or("").to_string();
-        match start(self.hwnd, super::WM_APP_HANDOFF, seq, &prefix, cwd.as_deref(), &args, &ready_name) {
+        match start(self.win, seq, &prefix, cwd.as_deref(), &args, &ready_name) {
             Ok(pid) => {
                 let kind = Kind::Fallback { path: path.to_path_buf(), name: name.to_string(), reason };
                 self.handoff = Some(Child { kind, seq, pid, ready: false, section: None, ready_event: ready_name });
@@ -671,7 +676,7 @@ impl App {
         }
     }
 
-    /// `WM_APP_HANDOFF`: a child is ready, or has exited. True when the
+    /// `Msg::Handoff`: a child is ready, or has exited. True when the
     /// window should be updated now.
     pub(super) fn on_handoff(&mut self, wp: usize, code: u32) -> bool {
         let (seq, what) = ((wp >> 2) as u64, wp & 3);
@@ -682,10 +687,7 @@ impl App {
                 Kind::Attach { .. } => self.want_move = Some(Move::Hide),
                 Kind::Fallback { .. } => {
                     // The Python window is the viewer now (placement saved as on a close).
-                    // SAFETY: posting to our own window.
-                    unsafe {
-                        let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                    }
+                    self.win.close();
                 }
             }
             return false;
@@ -709,7 +711,7 @@ impl App {
                 self.let_section_go();
                 self.tools_failed(Some(code));
                 // SAFETY: our own window.
-                if !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+                if !unsafe { IsWindowVisible(hwnd(self.win)) }.as_bool() {
                     self.want_move = Some(Move::Show { rect: None, maximized: false });
                 }
             }
@@ -734,7 +736,7 @@ impl App {
             return;
         };
         // In full screen the window keeps its own place (§6.8).
-        let rect = if self.full.is_some() || r.full_screen { None } else { r.rect };
+        let rect = if self.full || r.full_screen { None } else { r.rect };
         self.want_move = Some(Move::Show { rect, maximized: r.maximized && rect.is_some() });
         let here = self.picture.as_ref().map(|p| p.store.header().path.to_string_lossy().to_lowercase());
         match r.path.as_deref() {
@@ -763,7 +765,7 @@ impl App {
         };
         let section = self.handoff.as_ref().and_then(|c| c.section.as_ref()).or(self.picture.as_ref().and_then(|p| p.section.as_ref()));
         // SAFETY: our own window.
-        let visible = unsafe { IsWindowVisible(self.hwnd) }.as_bool();
+        let visible = unsafe { IsWindowVisible(hwnd(self.win)) }.as_bool();
         o.put("state", js(state))
             .put("tool", opt_str(tool))
             .put("child_pid", pid.map_or_else(|| "null".into(), |p| p.to_string()))

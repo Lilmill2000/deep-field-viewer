@@ -475,7 +475,9 @@ mod tests {
         stamp(Step::Main);
         spawned();
         stamp(Step::Dpi);
-        let v = list();
+        // (The tests that run the whole viewer stamp too, but never these two.)
+        let mut v = list();
+        v.retain(|s| [Step::Main as usize, Step::Dpi as usize].contains(&s.step));
         let mains = v.iter().filter(|s| s.step == Step::Main as usize).count();
         assert_eq!(mains, 1, "{v:?}");
         let d = v.iter().find(|s| s.step == Step::Dpi as usize).unwrap();

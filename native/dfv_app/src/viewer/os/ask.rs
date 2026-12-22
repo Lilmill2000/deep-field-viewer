@@ -1,7 +1,7 @@
 //! The questions the viewer asks in a dialog of the system. They are asked
 //! outside any handler, with nothing of the viewer borrowed, as a dialog runs
-//! the window's messages itself. Item V2 fills in Windows' `ask` (from
-//! `input.rs` and the message boxes of today); L4 has the others in `dialogs`.
+//! the window's messages itself. On Windows `Open` and `Message` are here
+//! (P6-V1); item V2 fills in `Save`. L4 has the other systems' in `dialogs`.
 
 use std::path::PathBuf;
 
@@ -43,6 +43,34 @@ pub enum Answer {
 /// Ask over the window `win` and wait for the answer.
 #[cfg(windows)]
 pub fn ask(win: super::Win, question: &Ask) -> Answer {
-    let _ = (win, question);
-    Answer::Cancelled
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDNO, IDYES, MB_ICONERROR, MB_OK, MB_YESNO};
+    let owner = HWND(win.0 as *mut _);
+    match question {
+        Ask::Open { title, folder, filters } => {
+            match crate::viewer::input::choose_image(owner, title, &folder.to_string_lossy(), filters) {
+                Some(path) => Answer::File { path: path.into(), filter: 0 },
+                None => Answer::Cancelled,
+            }
+        }
+        // (V2.)
+        Ask::Save { .. } => Answer::Cancelled,
+        Ask::Message { title, text, buttons, error } => {
+            let (title, text) = (super::win::wide(title), super::win::wide(text));
+            let mut style = match buttons {
+                Buttons::Ok => MB_OK,
+                Buttons::YesNo => MB_YESNO,
+            };
+            if *error {
+                style |= MB_ICONERROR;
+            }
+            // SAFETY: NUL-terminated texts; our own window as owner.
+            match unsafe { MessageBoxW(Some(owner), PCWSTR(text.as_ptr()), PCWSTR(title.as_ptr()), style) } {
+                IDYES => Answer::Yes,
+                IDNO => Answer::No,
+                _ => Answer::Cancelled,
+            }
+        }
+    }
 }

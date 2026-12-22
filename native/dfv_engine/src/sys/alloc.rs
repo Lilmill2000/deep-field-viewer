@@ -24,14 +24,16 @@ const CHECKED: usize = 64 << 20;
 /// place (std's `MIN_ALIGN` for 64-bit processors).
 const PLAIN_ALIGN: usize = 16;
 
-/// Blocks from this size on come straight from the system on a Mac, and go
-/// straight back. The allocator of Macs with an Apple chip keeps big blocks
-/// that were freed, and the system goes on counting them as this program's:
-/// 900 MB of them, all freed, for good (macos-26 runner, 2026-12-21). Linux'
-/// own allocator does the same as this from 32 MB on. (`dfv_direct`: to try
-/// it on Linux.)
+/// On a Mac with an Apple chip, blocks from this size on come straight from
+/// the system and go straight back. Its allocator keeps what is freed, and the
+/// system goes on counting it as this program's: 900 MB of 900, for good, and
+/// `trim` gets nothing back (macos-26 runner, 2026-12-21). It costs what new
+/// memory costs, 0.1 ms for each MB written to; smaller blocks, which come and
+/// go much more often, stay with the allocator. An Intel Mac's counts right
+/// and is four times as fast as this; Linux' own does the same as this from
+/// 32 MB on at the latest. (`dfv_direct`: to try it on Linux.)
 #[allow(unexpected_cfgs)]
-const DIRECT: usize = if cfg!(any(target_os = "macos", dfv_direct)) { COUNTED } else { usize::MAX };
+const DIRECT: usize = if cfg!(any(all(target_os = "macos", target_arch = "aarch64"), dfv_direct)) { 8 << 20 } else { usize::MAX };
 
 /// Bytes ever promised in counted blocks, and bytes ever given back: two
 /// counts, so that `take` sees that something came back while it judged.

@@ -1,12 +1,10 @@
 //! Ctrl+O and drag and drop (PHASE3_DESIGN §6.2), through the lazy DLLs of
 //! §1.2: nothing here is linked at start-up.
 //!
-//! - The open dialog (`choose_image`, deep_field_viewer.py:1823-1832):
-//!   `IFileOpenDialog` from ole32's `CoCreateInstance`, COM started on the
-//!   window's thread (`COINIT_APARTMENTTHREADED`) the first time. Title
-//!   "Open image", the start folder given, the filters `Images (*.ext ...)`
-//!   with every extension of `READ_EXTS` (Python's less the kinds this
-//!   version drops, PHASE5_DESIGN 4.10), then `All files (*.*)`. The
+//! - The open dialog (`choose_image`): `IFileOpenDialog` from ole32's
+//!   `CoCreateInstance`, COM started on the window's thread
+//!   (`COINIT_APARTMENTTHREADED`) the first time. Its title, start folder and
+//!   filters are the question's (`os::Ask::Open`, asked by `app_events`). The
 //!   interface's methods are called through its vtable (the `windows`
 //!   crate's wrappers would build an `Error` from a failed HRESULT, which
 //!   imports oleaut32 at start-up).
@@ -25,9 +23,8 @@ use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH,
 };
 
-use super::folder::READ_EXTS;
 use super::lazy::{OLE32, SHELL32};
-use super::words;
+use super::os::Filter;
 
 const CLSCTX_INPROC_SERVER: u32 = 0x1;
 const COINIT_APARTMENTTHREADED: u32 = 0x2;
@@ -39,10 +36,10 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-/// `Images (*.tif *.tiff ...)` and its pattern list `*.tif;*.tiff;...`.
-pub fn image_filter() -> (String, String) {
-    let shown: Vec<String> = READ_EXTS.iter().map(|e| format!("*{e}")).collect();
-    (words::open_filter(&shown.join(" ")), shown.join(";"))
+/// Each filter's words and its pattern list (`*.tif;*.tiff;...`), as the
+/// dialog takes them.
+fn specs(filters: &[Filter]) -> Vec<(Vec<u16>, Vec<u16>)> {
+    filters.iter().map(|f| (wide(&f.label), wide(&f.patterns.join(";")))).collect()
 }
 
 /// A COM object's vtable.
@@ -101,7 +98,7 @@ fn folder_item(path: &str) -> *mut c_void {
 /// The open dialog over `owner`, starting in `start`: the path chosen, or
 /// None (cancelled, or the dialog could not be made). Runs a modal loop:
 /// call it with no borrow of the window's state held.
-pub fn choose_image(owner: HWND, start: &str) -> Option<String> {
+pub fn choose_image(owner: HWND, title: &str, start: &str, filters: &[Filter]) -> Option<String> {
     if !start_com() {
         return None;
     }
@@ -120,13 +117,10 @@ pub fn choose_image(owner: HWND, start: &str) -> Option<String> {
     // SAFETY: `dlg` is a live IFileOpenDialog until released below.
     let v = unsafe { vt::<IFileOpenDialog_Vtbl>(dlg) };
     let fd = &v.base__;
-    let (images, patterns) = image_filter();
-    let (images, patterns, all, any) = (wide(&images), wide(&patterns), wide(words::ALL_FILES), wide("*.*"));
-    let specs = [
-        COMDLG_FILTERSPEC { pszName: PCWSTR(images.as_ptr()), pszSpec: PCWSTR(patterns.as_ptr()) },
-        COMDLG_FILTERSPEC { pszName: PCWSTR(all.as_ptr()), pszSpec: PCWSTR(any.as_ptr()) },
-    ];
-    let title = wide(words::OPEN_TITLE);
+    let texts = specs(filters);
+    let specs: Vec<COMDLG_FILTERSPEC> =
+        texts.iter().map(|(name, spec)| COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) }).collect();
+    let title = wide(title);
     let mut chosen = None;
     // SAFETY: vtable calls on the live dialog with arguments that outlive them.
     unsafe {
@@ -204,15 +198,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn filter_lists_every_read_ext() {
-        let (shown, spec) = image_filter();
-        assert!(shown.starts_with("Images (*.tif *.tiff *.btf ") && shown.ends_with(" *.x3f)"), "{shown}");
-        assert_eq!(spec.split(';').count(), READ_EXTS.len());
-        assert_eq!(READ_EXTS.len(), 65);
-        assert!(spec.starts_with("*.tif;*.tiff;"));
-        for dropped in ["*.svg", "*.jls", "*.icns", "*.pcd"] {
-            assert!(!spec.split(';').any(|e| e == dropped), "{dropped}");
-        }
-        assert!(spec.split(';').any(|e| e == "*.jp2"), "JPEG 2000 waits on 9.C1, not dropped");
+    fn a_filter_as_the_dialog_takes_it() {
+        let f = Filter { label: "Images (*.tif *.png)".into(), patterns: vec!["*.tif".into(), "*.png".into()] };
+        assert_eq!(specs(&[f]), [(wide("Images (*.tif *.png)"), wide("*.tif;*.png"))]);
     }
 }

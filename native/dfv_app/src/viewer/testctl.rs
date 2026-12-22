@@ -1,10 +1,10 @@
 //! The test pipe (PHASE3_DESIGN §15.1), only with `DFV_TEST=1`.
 //!
-//! Started from `WM_APP_AFTER_FIRST` (after the first frame, never on the
+//! Started from `Msg::AfterFirst` (after the first frame, never on the
 //! start-up path), a thread named `dfv-test` serves `\\.\pipe\dfv-test-{pid}`
 //! (local clients only, one at a time): one JSON request a line, one JSON
 //! reply a line. Requests that need the window's state are sent to the
-//! window's thread (`SendMessageW(WM_APP_TEST)`) and answered there, so every
+//! window's thread (`Win::send(Msg::Test)`) and answered there, so every
 //! reply is one consistent snapshot. Without `DFV_TEST=1` none of this runs:
 //! no thread, no pipe.
 //!
@@ -29,35 +29,28 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
     PIPE_WAIT,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PostMessageW, SendMessageW, WM_APP, WM_CLOSE, WM_DPICHANGED};
 
-/// Sent by the pipe thread: lParam is a `*mut Job`, answered before
-/// `SendMessageW` returns.
-pub const WM_APP_TEST: u32 = WM_APP + 16;
-/// Posted by `sync`: wParam is its number, handled after every message
-/// posted before it (`synced`).
-pub const WM_APP_SYNC: u32 = WM_APP + 17;
+use super::os::{Msg, Win};
 
 static SYNC_SENT: AtomicU64 = AtomicU64::new(0);
 static SYNC_DONE: AtomicU64 = AtomicU64::new(0);
 
-/// The window has handled `WM_APP_SYNC` number `n`.
+/// The window has handled `Msg::Sync` number `n`.
 pub fn synced(n: u64) {
     SYNC_DONE.fetch_max(n, Ordering::AcqRel);
 }
 
-/// Post a `WM_APP_SYNC` behind everything posted so far and wait (up to
+/// Post a `Msg::Sync` behind everything posted so far and wait (up to
 /// 10 s) until the window has handled it.
-fn sync(hwnd: isize) -> String {
+fn sync(win: Win) -> String {
     let n = SYNC_SENT.fetch_add(1, Ordering::AcqRel) + 1;
-    // SAFETY: posting to the viewer's window.
-    if unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_SYNC, WPARAM(n as usize), LPARAM(0)) }.is_err() {
+    if !win.post(Msg::Sync { n }) {
         return error("the window is gone");
     }
     let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -71,14 +64,24 @@ fn sync(hwnd: isize) -> String {
 }
 
 /// The Job the pipe thread is asking about now (null otherwise). The window
-/// answers `WM_APP_TEST` only for this pointer, so a stray `WM_APP + 16` from
-/// another program (its lParam unknown) is ignored, never dereferenced.
+/// answers `Msg::Test` only for this address, so one another program sent
+/// (its number unknown) is ignored, never dereferenced.
 static ASKING: AtomicPtr<Job> = AtomicPtr::new(std::ptr::null_mut());
 
-/// The Job behind a `WM_APP_TEST` lParam, if the pipe thread sent it.
-pub fn job_for(lp: isize) -> Option<*mut Job> {
+/// The Job behind a `Msg::Test`'s address, if the pipe thread sent it.
+fn job_for(at: isize) -> Option<*mut Job> {
     let p = ASKING.load(Ordering::Acquire);
-    (!p.is_null() && p as isize == lp).then_some(p)
+    (!p.is_null() && p as isize == at).then_some(p)
+}
+
+/// `Msg::Test` on the window's thread: `answer` gives the reply to the pipe
+/// thread's Job at the address `job`, if it is that.
+pub fn answer_job(job: usize, answer: impl FnOnce(&Op) -> Option<String>) {
+    if let Some(p) = job_for(job as isize) {
+        // SAFETY: the pipe thread's Job, alive until `Win::send` returns.
+        let job = unsafe { &mut *p };
+        job.reply = answer(&job.op);
+    }
 }
 
 /// `ERROR_PIPE_CONNECTED` as an HRESULT: the client came between create and connect.
@@ -155,16 +158,15 @@ pub fn pipe_name() -> String {
 }
 
 /// Start the pipe thread. False when it could not be started.
-pub fn start(hwnd: HWND) -> bool {
-    let h = hwnd.0 as isize;
-    let ok = std::thread::Builder::new().name("dfv-test".into()).spawn(move || serve(h)).is_ok();
+pub fn start(win: Win) -> bool {
+    let ok = std::thread::Builder::new().name("dfv-test".into()).spawn(move || serve(win)).is_ok();
     if ok {
         super::steps::spawned();
     }
     ok
 }
 
-fn serve(hwnd: isize) {
+fn serve(win: Win) {
     let name: Vec<u16> = pipe_name().encode_utf16().chain(Some(0)).collect();
     // SAFETY: a NUL-terminated name; the default security (the creator and
     // administrators can write; remote clients are refused).
@@ -213,7 +215,7 @@ fn serve(hwnd: isize) {
             if line.trim().is_empty() {
                 continue;
             }
-            let reply = answer(hwnd, line.trim());
+            let reply = answer(win, line.trim());
             let mut out = &*file;
             if out.write_all(reply.as_bytes()).and_then(|_| out.write_all(b"\n")).and_then(|_| out.flush()).is_err() {
                 break;
@@ -231,7 +233,7 @@ fn error(text: &str) -> String {
 }
 
 /// The reply to one request line.
-fn answer(hwnd: isize, line: &str) -> String {
+fn answer(win: Win, line: &str) -> String {
     let fields = match parse(line) {
         Ok(f) => f,
         Err(e) => return error(&format!("bad request: {e}")),
@@ -319,7 +321,7 @@ fn answer(hwnd: isize, line: &str) -> String {
             }
             Op::ColourTime { w: w as u32, h: h as u32, reps: reps as u32 }
         }
-        "sync" => return sync(hwnd),
+        "sync" => return sync(win),
         // P4-1: CPU by thread, answered on this thread (no window state needed).
         "cpu" => return super::steps::cpu_json(),
         "memory" => Op::Memory,
@@ -345,28 +347,12 @@ fn answer(hwnd: isize, line: &str) -> String {
                 _ => return error("\"dpi\" must be 48 to 960"),
             };
             let given = [num("left"), num("top"), num("right"), num("bottom")];
-            let r = if given.iter().all(|v| v.is_ok()) {
-                let v: Vec<i32> = given.iter().map(|v| *v.as_ref().unwrap() as i32).collect();
-                RECT { left: v[0], top: v[1], right: v[2], bottom: v[3] }
-            } else {
-                // The window's own rectangle (the size it has).
-                let mut r = RECT::default();
-                // SAFETY: the viewer's window; a RECT to write.
-                unsafe {
-                    let _ = GetWindowRect(HWND(hwnd as *mut _), &mut r);
-                }
-                r
+            // Without all four, the window's own rectangle (the size it has).
+            let to = match given {
+                [Ok(l), Ok(t), Ok(r), Ok(b)] => Some([l as i32, t as i32, r as i32, b as i32]),
+                _ => None,
             };
-            // SAFETY: `r` lives until SendMessageW returns (the window's
-            // thread handles it before).
-            unsafe {
-                SendMessageW(
-                    HWND(hwnd as *mut _),
-                    WM_DPICHANGED,
-                    Some(WPARAM((dpi | dpi << 16) as usize)),
-                    Some(LPARAM(&r as *const RECT as isize)),
-                );
-            }
+            win.say_dpi(dpi, to);
             return "{\"ok\":true}".into();
         }
         "to_widget" => match (num("x"), num("y")) {
@@ -374,10 +360,7 @@ fn answer(hwnd: isize, line: &str) -> String {
             (Err(e), _) | (_, Err(e)) => return error(&e),
         },
         "close" => {
-            // SAFETY: posting to the viewer's window.
-            unsafe {
-                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
+            win.close();
             return "{\"ok\":true}".into();
         }
         other => return error(&format!("unknown op {other:?}")),
@@ -385,22 +368,20 @@ fn answer(hwnd: isize, line: &str) -> String {
     let mut job = Job { op, reply: None };
     let job_ptr: *mut Job = &mut job;
     ASKING.store(job_ptr, Ordering::Release);
-    let reply = ask(hwnd, job_ptr);
+    let reply = ask(win, job_ptr);
     ASKING.store(std::ptr::null_mut(), Ordering::Release);
     reply
 }
 
 /// `job`: alive for the whole call, touched only through this pointer.
-fn ask(hwnd: isize, job: *mut Job) -> String {
+fn ask(win: Win, job: *mut Job) -> String {
     // The window is busy (a handler running) only for as long as that
     // handler: try again a few times.
     for _ in 0..200 {
-        // SAFETY: `job` outlives the call; the window's thread answers before
-        // SendMessageW returns (a gone window answers nothing).
-        unsafe {
-            SendMessageW(HWND(hwnd as *mut _), WM_APP_TEST, Some(WPARAM(0)), Some(LPARAM(job as isize)));
-        }
-        // SAFETY: the window's thread is done with it (SendMessageW returned).
+        // (`job` outlives the call: the window's thread answers before it
+        // returns; a gone window answers nothing.)
+        win.send(Msg::Test { job: job as usize });
+        // SAFETY: the window's thread is done with it (`send` returned).
         if let Some(r) = unsafe { (*job).reply.take() } {
             return r;
         }
@@ -559,6 +540,7 @@ pub fn num(x: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::app_start::Viewer;
     use super::*;
 
     #[test]
@@ -598,6 +580,25 @@ mod tests {
         assert_eq!(job_for(p as isize + 8), None, "another lParam is not ours");
         ASKING.store(std::ptr::null_mut(), Ordering::Release);
         assert_eq!(job_for(p as isize), None);
+
+        // (In this test too, as `ASKING` is one for all.) The pipe's thread
+        // is answered on the window's, by its message loop.
+        let v = Viewer::open(None, (900, 641));
+        let win = v.win;
+        let pipe = std::thread::spawn(move || {
+            [r#"{"op":"dpi_changed","dpi":192}"#, r#"{"op":"state"}"#, r#"{"op":"sync"}"#].map(|line| answer(win, line))
+        });
+        v.until("the replies", |_| pipe.is_finished());
+        let [dpi, state, sync] = pipe.join().unwrap();
+        assert_eq!((dpi.as_str(), sync.as_str()), (r#"{"ok":true}"#, r#"{"ok":true}"#));
+        assert!(state.contains(r#""dpi":192,"#), "{state}");
+        // Nobody waits for a window that goes, or that has gone.
+        let pipe = std::thread::spawn(move || (0..2).for_each(|n| win.send(Msg::Sync { n })));
+        while !win.seen(|s| s.waited_for()) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        win.gone();
+        pipe.join().unwrap();
     }
 
     #[test]

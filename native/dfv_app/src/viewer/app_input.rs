@@ -1,13 +1,9 @@
 //! The mouse, the keys and the toolbar's actions.
 
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_LEFT, VK_RIGHT, VK_UP,
-};
-use windows::Win32::UI::WindowsAndMessaging::SetCursor;
-
 use super::opener::Trigger;
+use super::os::{Cursor, Key};
 use super::view::{Geom, View, ZOOM_STEP};
-use super::{arrows, chrome, fullscreen, opener, startup, words, App};
+use super::{arrows, fullscreen, opener, words, App};
 
 impl App {
     /// `on_hover` (1802-1821): the pixel label for client (x, y).
@@ -50,21 +46,14 @@ impl App {
     /// the tooltips (made now, the first time), the pixel label.
     pub(super) fn on_pointer(&mut self, x: i32, y: i32, buttons: bool) {
         self.last_pointer = Some((x, y));
-        // In test mode the pointer is the test's (posted moves): Windows would
-        // end the hover at once, the real pointer being elsewhere, so the
-        // test posts WM_MOUSELEAVE itself.
+        // In test mode the pointer is the test's (posted moves): the system
+        // would end the hover at once, the real pointer being elsewhere, so
+        // the test posts the leave itself.
         if !self.tracking && !self.test_mode {
-            let mut tme = TRACKMOUSEEVENT {
-                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: self.hwnd,
-                dwHoverTime: 0,
-            };
-            // SAFETY: a filled-in TRACKMOUSEEVENT for our own window.
-            self.tracking = unsafe { TrackMouseEvent(&mut tme) }.is_ok();
+            self.tracking = self.win.hear_leave();
         }
         if self.text_ready && self.chrome.tips.is_none() && self.chrome.has_tip_at(x, y) {
-            self.chrome.tips = chrome::Tips::create(self.hwnd, &self.chrome);
+            self.chrome.tips = self.win.tips(&self.chrome);
         }
         self.chrome.texts.hot = self.chrome.button_at(x, y);
         let bar_hot = self.bar.at(x, y);
@@ -73,7 +62,7 @@ impl App {
             self.redraw_bar();
         }
         if self.text_ready && self.chrome.tips.is_none() && bar_hot.is_some() {
-            self.chrome.tips = chrome::Tips::create(self.hwnd, &self.chrome);
+            self.chrome.tips = self.win.tips(&self.chrome);
         }
         // The bar is over the canvas: the canvas gets no moves under it.
         let in_canvas = self.in_canvas(x, y) && self.bar.rect().is_none_or(|r| !arrows::inside(r, x, y));
@@ -254,7 +243,7 @@ impl App {
             return false;
         }
         self.drag = Some(self.to_canvas(x, y));
-        self.set_closed_hand();
+        self.win.cursor(Cursor::Grab);
         true
     }
 
@@ -276,25 +265,9 @@ impl App {
     pub(super) fn on_release(&mut self) -> bool {
         let was = self.drag.take().is_some();
         if was {
-            // SAFETY: the class's arrow.
-            unsafe {
-                let arrow = windows::Win32::UI::WindowsAndMessaging::LoadCursorW(None, windows::Win32::UI::WindowsAndMessaging::IDC_ARROW).ok();
-                SetCursor(arrow);
-            }
+            self.win.cursor(Cursor::Arrow);
         }
         was
-    }
-
-    fn set_closed_hand(&mut self) {
-        if self.closed_hand.is_none() {
-            self.closed_hand = startup::closed_hand();
-        }
-        // SAFETY: a cursor of ours (or None: no cursor change).
-        unsafe {
-            if let Some(c) = self.closed_hand {
-                SetCursor(Some(c));
-            }
-        }
     }
 
     /// `Canvas.double_click` (a left double-click on the canvas).
@@ -318,13 +291,13 @@ impl App {
     }
 
     /// `Canvas.keyPressEvent`'s arrows: pan 10% of the canvas's width (50%
-    /// with Shift), along either axis. True when handled.
-    pub(super) fn on_arrow(&mut self, vk: u16, shift: bool) -> Option<bool> {
-        let (dx, dy) = match vk {
-            v if v == VK_LEFT.0 => (-1.0, 0.0),
-            v if v == VK_RIGHT.0 => (1.0, 0.0),
-            v if v == VK_UP.0 => (0.0, -1.0),
-            v if v == VK_DOWN.0 => (0.0, 1.0),
+    /// with Shift), along either axis. None when `key` is not one of them.
+    pub(super) fn on_arrow(&mut self, key: Key, shift: bool) -> Option<bool> {
+        let (dx, dy) = match key {
+            Key::Left => (-1.0, 0.0),
+            Key::Right => (1.0, 0.0),
+            Key::Up => (0.0, -1.0),
+            Key::Down => (0.0, 1.0),
             _ => return None,
         };
         Some(self.change_view(|v, g| {

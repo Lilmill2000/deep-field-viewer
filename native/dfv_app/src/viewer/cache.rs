@@ -240,13 +240,7 @@ static CACHE: OnceLock<Cache> = OnceLock::new();
 
 /// The process's cache; `on`: prefetching is allowed (set once, at start).
 pub fn get(opener: &'static Opener, on: bool) -> &'static Cache {
-    CACHE.get_or_init(|| Cache {
-        shared: Mutex::new(Shared::default()),
-        changed: Condvar::new(),
-        opener,
-        on: AtomicBool::new(on),
-        delay_ms: AtomicU64::new(0),
-    })
+    CACHE.get_or_init(|| Cache::new(opener, on))
 }
 
 /// The store's workers for a prefetch: a quarter of the pool.
@@ -360,6 +354,17 @@ pub struct Report {
 }
 
 impl Cache {
+    /// (One of a test's own, too; the viewer's is `get`'s.)
+    pub fn new(opener: &'static Opener, on: bool) -> Cache {
+        Cache {
+            shared: Mutex::new(Shared::default()),
+            changed: Condvar::new(),
+            opener,
+            on: AtomicBool::new(on),
+            delay_ms: AtomicU64::new(0),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Shared> {
         self.shared.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -908,7 +913,7 @@ mod tests {
             std::fs::copy(&photo, file(n)).unwrap();
         }
         let canvas = Canvas { w: 300, h: 200, dpi: 96 };
-        let opener = super::super::opener::get(0, 0);
+        let opener = super::super::opener::get();
         for (only, step, kept, skipped) in [(None, 1, "3.heic", 1), (None, -1, "1.heic", 1), (Some(-1), -1, "1.heic", 0)] {
             let cache = Cache {
                 shared: Mutex::new(Shared::default()),

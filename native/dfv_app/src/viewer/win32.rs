@@ -1,226 +1,100 @@
-//! The window procedure, what runs outside its handlers, and `run`.
+//! The viewer on Windows: the window procedure, which only turns Windows'
+//! messages into the calls of `app_events`, and `run`, which makes the window,
+//! shows it and runs its messages between the steps of `app_start`.
 
-use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateSolidBrush, InvalidateRect, ScreenToClient, UpdateWindow};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE, VK_F11, VK_NEXT, VK_PRIOR, VK_SHIFT,
+    GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F11, VK_HOME, VK_LEFT, VK_NEXT,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MessageBoxW, PostMessageW, PostQuitMessage,
-    SetCursor, SetTimer, SetWindowPos, TranslateMessage, HTCLIENT, MB_ICONERROR, MB_OK, MINMAXINFO, MSG,
-    SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NOTIFY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostQuitMessage, SetWindowPos, TranslateMessage,
+    HTCLIENT, MINMAXINFO, MSG, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, WM_ACTIVATEAPP, WM_CAPTURECHANGED,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER,
 };
 
-use super::opener::Trigger;
-use super::render::{colorref, Layout, CANVAS, WINDOW};
-use super::trace::{Clock, Tracer};
-use super::view::View;
-use super::words::APP_NAME;
-use super::{
-    arrows, bands, base_name, cache, chrome, env_is, first, fullscreen, handoff, input, loaded_modules, placement,
-    region, remote, startup, steps, taskbar, testctl, the_opener, title, trace, wide, with_app, words, App, Request,
-    Startup, ACTIVATE_MS, ACTIVATE_TIMER, APP, FIRST_MS, FIRST_TIMER, TEST_SIZE_ANY, UNCLOAK_MS, UNCLOAK_TIMER,
-    WM_APP_ACTIVATE, WM_APP_AFTER_FIRST, WM_APP_BANDS, WM_APP_FIRST, WM_APP_HANDOFF, WM_APP_HIT, WM_APP_LOADED,
-    WM_APP_OPENED, WM_APP_PREVIEW, WM_APP_REGION, WM_APP_REPAINT,
-};
+use super::app_start::{Start, Traced};
+use super::os::win::{make_brushes, msg_of, wide};
+use super::os::{Key, Mods, Win};
+use super::{app_events, chrome, first, input, startup, steps, with_app};
+
+/// `DFV_TEST_SIZE` asked for a window that may be larger than the screen.
+static TEST_SIZE_ANY: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    // Handlers run inside `with_app`; anything that sends a message back to
-    // this window synchronously (UpdateWindow, DestroyWindow) runs after it.
-    let update = |now: Option<bool>| {
-        if now == Some(true) {
-            // SAFETY: our own window.
-            unsafe {
-                let _ = UpdateWindow(hwnd);
-            }
-        }
-    };
+    let win = Win(hwnd.0 as isize);
     steps::message(msg);
     match msg {
         WM_ERASEBKGND => return LRESULT(1), // WM_PAINT covers every pixel
         WM_PAINT => {
-            if with_app(|a| a.paint()).is_some() {
+            if app_events::paint() {
                 return LRESULT(0);
             }
         }
         WM_SIZE => {
             if wp.0 as u32 != SIZE_MINIMIZED {
-                update(with_app(|a| a.on_size()));
+                app_events::sized(win);
             }
             return LRESULT(0);
         }
         WM_DPICHANGED => {
-            // §10.3: the new DPI (wParam's low word, X = Y for a window),
-            // then the suggested rectangle (or the monitor again in full
-            // screen); the WM_SIZE that sends, and on_size here when the size
-            // stayed, lay out the strips, the font and the bar at the new DPI
-            // and refit when fitted (else keep zoom and centre, then clamp).
-            let dpi = (wp.0 & 0xFFFF) as u32;
-            let full = with_app(|a| {
-                if (48..=960).contains(&dpi) {
-                    a.dpi_seen = Some(dpi);
-                    // The icons at the new DPI.
-                    if let Some(icon) = a.taskbar.as_ref().and_then(|t| t.icon.clone()) {
-                        a.icons = taskbar::set_icon(a.hwnd, &icon, dpi, a.icons);
+            // The new DPI is wParam's low word (X = Y for a window).
+            app_events::dpi_changed(win, (wp.0 & 0xFFFF) as u32, || {
+                if lp.0 != 0 {
+                    // SAFETY: lParam of WM_DPICHANGED is the suggested RECT.
+                    let r = unsafe { *(lp.0 as *const RECT) };
+                    // SAFETY: our own window.
+                    unsafe {
+                        let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
                     }
                 }
-                a.dpi_changes += 1;
-                a.check_remote();
-                a.full.is_some()
             });
-            if full == Some(true) {
-                fullscreen::cover(hwnd);
-            } else if lp.0 != 0 {
-                // SAFETY: lParam of WM_DPICHANGED is the suggested RECT.
-                let r = unsafe { *(lp.0 as *const RECT) };
-                unsafe {
-                    let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-                }
-            }
-            update(with_app(|a| {
-                a.on_size();
-                a.fit_bar();
-                a.invalidate(None);
-                true
-            }));
             return LRESULT(0);
         }
-        WM_DISPLAYCHANGE => {
-            if with_app(|a| {
-                a.check_remote();
-                a.full.is_some()
-            }) == Some(true)
-            {
-                fullscreen::cover(hwnd);
-            }
-        }
-        WM_ACTIVATEAPP => {
-            with_app(|a| a.check_remote());
-        }
-        WM_APP_OPENED => {
-            update(with_app(|a| a.on_opened()));
-            after(hwnd);
-            return LRESULT(0);
-        }
-        WM_APP_LOADED => {
-            update(with_app(|a| a.on_loaded(wp.0 as u64)));
-            after(hwnd);
-            return LRESULT(0);
-        }
-        WM_APP_FIRST => {
-            update(with_app(|a| a.on_first()));
-            after(hwnd);
-            return LRESULT(0);
-        }
-        WM_APP_ACTIVATE => {
-            with_app(|a| a.activate());
-            return LRESULT(0);
-        }
+        WM_DISPLAYCHANGE => app_events::screens_changed(win),
+        WM_ACTIVATEAPP => app_events::front_changed(),
         WM_DROPFILES => {
             // SAFETY: wParam of WM_DROPFILES is its HDROP.
             if let Some(path) = unsafe { input::dropped(wp.0) } {
-                with_app(|a| a.open_path(PathBuf::from(path), Trigger::Drop));
+                app_events::dropped(PathBuf::from(path));
             }
             return LRESULT(0);
         }
         WM_TIMER => {
-            update(with_app(|a| a.on_timer(wp.0)));
+            app_events::timer(win, wp.0);
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
-            let t0 = Instant::now();
             let (x, y) = xy(lp);
-            // MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2
-            let buttons = wp.0 & (0x01 | 0x02 | 0x10 | 0x20 | 0x40) != 0;
-            let dragged = with_app(|a| {
-                if a.drag.is_some() {
-                    a.on_move(x, y)
-                } else {
-                    a.on_pointer(x, y, buttons);
-                    false
-                }
-            });
-            if dragged == Some(true) {
-                // SAFETY: our own window.
-                unsafe {
-                    let _ = UpdateWindow(hwnd);
-                }
-                let total = t0.elapsed().as_secs_f64() * 1e3;
-                with_app(|a| {
-                    if a.test_mode && a.pan_log.len() < 10_000 {
-                        a.pan_log.push((total, a.last_render_ms));
-                    }
-                });
-            }
+            app_events::moved(win, x, y, wp.0 & MK_BUTTONS != 0, held(wp));
             return LRESULT(0);
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
             let (x, y) = xy(lp);
-            let left = msg == WM_LBUTTONDOWN;
-            if with_app(|a| (left && (a.on_bar_press(x, y) || a.on_button_press(x, y) || a.on_arrow_press(x, y))) || a.on_press(x, y))
-                == Some(true)
-            {
-                // SAFETY: our own window.
-                unsafe {
-                    SetCapture(hwnd);
-                }
-            }
+            app_events::pressed(win, x, y, msg == WM_LBUTTONDOWN, held(wp));
             return LRESULT(0);
         }
         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
             let (x, y) = xy(lp);
-            if msg == WM_LBUTTONUP {
-                if let Some(Some(now)) =
-                    with_app(|a| a.on_bar_release(x, y).or_else(|| a.on_button_release(x, y)).or_else(|| a.on_arrow_release(x, y)))
-                {
-                    // SAFETY: no arguments; the capture is ours.
-                    unsafe {
-                        let _ = ReleaseCapture();
-                    }
-                    update(Some(now));
-                    after(hwnd);
-                    return LRESULT(0);
-                }
-            }
-            if with_app(|a| a.on_release()) == Some(true) {
-                // SAFETY: no arguments; the capture is ours.
-                unsafe {
-                    let _ = ReleaseCapture();
-                }
-            }
+            app_events::released(win, x, y, msg == WM_LBUTTONUP, held(wp));
             return LRESULT(0);
         }
         WM_CAPTURECHANGED => {
-            // Another window took the mouse: the drag ends there.
             if lp.0 != hwnd.0 as isize {
-                with_app(|a| {
-                    a.on_release();
-                    if a.chrome.texts.down.take().is_some() {
-                        a.refresh_chrome(false);
-                    }
-                    if a.arrow_down.take().is_some() {
-                        a.invalidate_arrows();
-                    }
-                    if a.bar.down.take().is_some() {
-                        a.redraw_bar();
-                    }
-                });
+                app_events::capture_lost();
             }
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
-            with_app(|a| a.on_leave());
+            app_events::left();
             return LRESULT(0);
         }
         WM_NOTIFY => {
@@ -230,39 +104,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_SETCURSOR => {
-            if (lp.0 & 0xFFFF) as u32 == HTCLIENT {
-                if let Some(Some(c)) = with_app(|a| a.drag.and(a.closed_hand)) {
-                    // SAFETY: our own cursor.
-                    unsafe {
-                        SetCursor(Some(c));
-                    }
-                    return LRESULT(1);
-                }
-                // The arrows' pointing hand (`PointingHandCursor`).
-                if with_app(|a| a.drag.is_none() && a.last_pointer.and_then(|(x, y)| a.arrow_at(x, y)).is_some()) == Some(true) {
-                    // SAFETY: a system cursor.
-                    unsafe {
-                        if let Ok(c) = windows::Win32::UI::WindowsAndMessaging::LoadCursorW(None, windows::Win32::UI::WindowsAndMessaging::IDC_HAND) {
-                            SetCursor(Some(c));
-                        }
-                    }
-                    return LRESULT(1);
-                }
+            if (lp.0 & 0xFFFF) as u32 == HTCLIENT && app_events::cursor().is_some_and(|c| win.cursor(c)) {
+                return LRESULT(1);
             }
         }
         WM_LBUTTONDBLCLK => {
             let (x, y) = xy(lp);
-            // Qt's buttons take a double-click as a second press (QWidget's
-            // mouseDoubleClickEvent), and the full-screen bar is not the
-            // canvas: only a double-click on the canvas itself zooms.
-            if with_app(|a| a.on_bar_press(x, y) || a.on_button_press(x, y) || a.on_arrow_press(x, y)) == Some(true) {
-                // SAFETY: our own window.
-                unsafe {
-                    SetCapture(hwnd);
-                }
-                return LRESULT(0);
-            }
-            update(with_app(|a| a.on_double_click(x, y)));
+            app_events::double_clicked(win, x, y, held(wp));
             return LRESULT(0);
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
@@ -270,78 +118,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // horizontal one with its sign turned (Qt's convention).
             let delta = (wp.0 >> 16) as u16 as i16 as i32;
             let delta = if msg == WM_MOUSEHWHEEL { -delta } else { delta };
-            let mut pt = POINT { x: (lp.0 & 0xFFFF) as u16 as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32 };
+            let (x, y) = xy(lp);
+            let mut pt = POINT { x, y };
             // SAFETY: our own window and a POINT.
             unsafe {
                 let _ = ScreenToClient(hwnd, &mut pt);
             }
-            update(with_app(|a| a.on_wheel(pt.x, pt.y, delta)));
+            app_events::wheel(win, pt.x, pt.y, delta, held(wp));
             return LRESULT(0);
         }
         WM_KEYDOWN => {
             // SAFETY: no arguments.
-            let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-            // SAFETY: no arguments. (Test only: `modifiers` says Ctrl is down,
-            // for keys posted by the test, which do not change the key state.)
-            let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 || with_app(|a| a.ctrl_override) == Some(true);
-            let vk = wp.0 as u16;
-            if vk == VK_NEXT.0 || vk == VK_PRIOR.0 {
-                // PgDn / PgUp, held too: each press asks; only the newest is opened.
-                let step = if vk == VK_NEXT.0 { 1 } else { -1 };
-                // A cache hit is presented before the handler returns (§9).
-                update(with_app(|a| a.open_neighbour(step, Trigger::Key)));
-                return LRESULT(0);
-            }
-            if vk == b'S' as u16 && ctrl {
-                // Ctrl+S: Save as (waits for a RAW's real data, §12b).
-                update(with_app(|a| a.act(words::Act::SaveAs)));
-                return LRESULT(0);
-            }
-            if vk == b'O' as u16 && ctrl {
-                with_app(|a| a.want_dialog = true);
-                after(hwnd);
-                return LRESULT(0);
-            }
-            // F11 toggles full screen; Esc leaves it (`keyPressEvent`, 2186-2195).
-            if vk == VK_F11.0 || (vk == VK_ESCAPE.0 && with_app(|a| a.full.is_some()) == Some(true)) {
-                with_app(|a| a.want_full = true);
-                after(hwnd);
-                return LRESULT(0);
-            }
-            if let Some(Some(now)) = with_app(|a| a.on_arrow(wp.0 as u16, shift)) {
-                update(Some(now));
+            let down = |vk: u16| unsafe { GetKeyState(vk as i32) } < 0;
+            let shift = down(VK_SHIFT.0);
+            // (Test only: `modifiers` says Ctrl is down, for keys posted by
+            // the test, which do not change the key state.)
+            let ctrl = down(VK_CONTROL.0) || with_app(|a| a.ctrl_override) == Some(true);
+            if key_of(wp.0 as u16, ctrl).is_some_and(|k| app_events::key(win, k, Mods { shift, ctrl })) {
                 return LRESULT(0);
             }
         }
         WM_CHAR => {
-            if let Some(ch) = char::from_u32(wp.0 as u32) {
-                if let Some(Some(now)) = with_app(|a| a.on_char(ch)) {
-                    update(Some(now));
-                    return LRESULT(0);
-                }
+            if typed(wp.0 as u32).is_some_and(|k| app_events::key(win, k, Mods::default())) {
+                return LRESULT(0);
             }
-        }
-        WM_APP_BANDS => {
-            bands::POSTED.store(false, Ordering::Release);
-            update(with_app(|a| a.on_bands()));
-            return LRESULT(0);
-        }
-        WM_APP_PREVIEW => {
-            update(with_app(|a| a.on_preview()));
-            return LRESULT(0);
-        }
-        WM_APP_REGION => {
-            update(with_app(|a| a.on_region()));
-            return LRESULT(0);
-        }
-        WM_APP_HIT => {
-            with_app(|a| a.after_hit());
-            return LRESULT(0);
-        }
-        WM_APP_HANDOFF => {
-            update(with_app(|a| a.on_handoff(wp.0, lp.0 as u32)));
-            after(hwnd);
-            return LRESULT(0);
         }
         WM_GETMINMAXINFO => {
             if TEST_SIZE_ANY.load(Ordering::Relaxed) {
@@ -352,435 +152,115 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return LRESULT(0);
             }
         }
-        testctl::WM_APP_SYNC => {
-            testctl::synced(wp.0 as u64);
-            return LRESULT(0);
-        }
-        WM_APP_REPAINT => {
-            // The back buffer is kept: one SetDIBitsToDevice, no resample.
-            unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
-            return LRESULT(0);
-        }
-        WM_APP_AFTER_FIRST => {
-            // §3.5: the test pipe and a waiting box now; fonts and text, the
-            // band watcher, drag and drop, the taskbar identity come here
-            // with their tasks.
-            with_app(|a| a.after_first());
-            after(hwnd);
-            return LRESULT(0);
-        }
-        testctl::WM_APP_TEST => {
-            // Only the pipe thread's own Job (any other sender's lParam is
-            // not ours to read).
-            if let Some(p) = testctl::job_for(lp.0) {
-                // SAFETY: the pipe thread's Job, alive until SendMessageW returns.
-                let job = unsafe { &mut *p };
-                job.reply = with_app(|a| a.test_op(&job.op));
-            }
-            return LRESULT(0);
-        }
         WM_CLOSE => {
-            // §10.1: the place is saved (not in full screen, not under DFV_TEST_SIZE).
-            with_app(|a| a.save_place());
-            unsafe {
-                let _ = DestroyWindow(hwnd);
+            if app_events::closing() {
+                // SAFETY: our own window.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
             }
             return LRESULT(0);
         }
         WM_DESTROY => {
+            // SAFETY: no pointers.
             unsafe { PostQuitMessage(0) };
             return LRESULT(0);
         }
-        _ => {}
-    }
-    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
-}
-
-/// After a handler, with no borrow of the window's state: the message boxes
-/// it asked for, and the open dialog (both run modal loops that paint this
-/// window); the dialog's choice is opened.
-fn after(hwnd: HWND) {
-    if with_app(|a| std::mem::take(&mut a.want_full)) == Some(true) {
-        toggle_full_screen(hwnd);
-    }
-    if let Some(Some(m)) = with_app(|a| a.want_move.take()) {
-        // Hidden for the tools, or back from them (§13.1 steps 6-7).
-        handoff::apply(hwnd, m);
-    }
-    while let Some(Some(text)) = with_app(|a| (!a.late_boxes.is_empty()).then(|| a.late_boxes.remove(0))) {
-        with_app(|a| a.modal = true);
-        show_box(hwnd, &text);
-        with_app(|a| a.modal = false);
-    }
-    if with_app(|a| std::mem::take(&mut a.want_dialog)) == Some(true) {
-        if let Some(start) = with_app(|a| a.dialog_folder()) {
-            with_app(|a| a.modal = true);
-            let chosen = input::choose_image(hwnd, &start);
-            with_app(|a| a.modal = false);
-            if let Some(path) = chosen {
-                with_app(|a| a.open_path(PathBuf::from(path), Trigger::Open));
+        _ => {
+            if let Some(m) = msg_of(msg, wp, lp) {
+                app_events::message(win, m);
+                return LRESULT(0);
             }
         }
     }
+    // SAFETY: the message as it came.
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
-/// `toggle_fullscreen` (2197-2210), outside every handler: the window's
-/// style and size change here, and the WM_SIZE that sends is handled at once.
-fn toggle_full_screen(hwnd: HWND) {
-    let Some(saved) = with_app(|a| a.full) else { return };
-    match saved {
-        None => {
-            let Some(s) = fullscreen::keep(hwnd) else { return };
-            // In full screen from here on: the WM_SIZE lays out with no strips.
-            with_app(|a| a.full = Some(s));
-            fullscreen::enter(hwnd, &s);
-        }
-        Some(s) => {
-            with_app(|a| {
-                a.full = None;
-                a.bar.hide();
-            });
-            fullscreen::leave(hwnd, &s);
-        }
-    }
-    if with_app(|a| a.full_changed()) == Some(true) {
-        // SAFETY: our own window.
-        unsafe {
-            let _ = UpdateWindow(hwnd);
-        }
-    }
-}
-
-/// Signed client coordinates of a mouse message's lParam.
+/// Signed coordinates of a mouse message's lParam.
 fn xy(lp: LPARAM) -> (i32, i32) {
     ((lp.0 & 0xFFFF) as u16 as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32)
 }
 
-/// A message box over the window (`QMessageBox.critical`: the app's name as
-/// title, the error icon, OK).
-fn show_box(hwnd: HWND, text: &str) {
-    let t = wide(text);
-    let caption = wide(APP_NAME);
-    // SAFETY: NUL-terminated texts; our own window as owner.
-    unsafe {
-        MessageBoxW(Some(hwnd), PCWSTR(t.as_ptr()), PCWSTR(caption.as_ptr()), MB_OK | MB_ICONERROR);
-    }
+/// MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2 of a mouse
+/// message's wParam.
+const MK_BUTTONS: usize = 0x01 | 0x02 | 0x10 | 0x20 | 0x40;
+
+/// MK_SHIFT and MK_CONTROL of a mouse message's wParam.
+fn held(wp: WPARAM) -> Mods {
+    Mods { shift: wp.0 & 0x04 != 0, ctrl: wp.0 & 0x08 != 0 }
 }
 
-/// `DFV_TEST_SIZE=WxH`: a client size of at least 1 x 1.
-fn test_size() -> Option<(i32, i32)> {
-    let v = std::env::var("DFV_TEST_SIZE").ok()?;
-    let (w, h) = v.trim().split_once(['x', 'X'])?;
-    let (w, h) = (w.trim().parse::<i32>().ok()?, h.trim().parse::<i32>().ok()?);
-    (w > 0 && h > 0 && w <= 16384 && h <= 16384).then_some((w, h))
+/// The key a WM_KEYDOWN is about. A letter or a digit only with Ctrl: without
+/// it a WM_CHAR says what was typed (`typed`).
+fn key_of(vk: u16, ctrl: bool) -> Option<Key> {
+    const NAMED: [(u16, Key); 14] = [
+        (VK_NEXT.0, Key::PageDown),
+        (VK_PRIOR.0, Key::PageUp),
+        (VK_LEFT.0, Key::Left),
+        (VK_RIGHT.0, Key::Right),
+        (VK_UP.0, Key::Up),
+        (VK_DOWN.0, Key::Down),
+        (VK_HOME.0, Key::Home),
+        (VK_END.0, Key::End),
+        (VK_RETURN.0, Key::Enter),
+        (VK_ESCAPE.0, Key::Escape),
+        (VK_TAB.0, Key::Tab),
+        (VK_BACK.0, Key::Backspace),
+        (VK_DELETE.0, Key::Delete),
+        (VK_F11.0, Key::F11),
+    ];
+    if let Some((_, k)) = NAMED.iter().find(|(v, _)| *v == vk) {
+        return Some(*k);
+    }
+    let ch = u8::try_from(vk).ok().filter(|c| c.is_ascii_uppercase() || c.is_ascii_digit())?;
+    ctrl.then_some(Key::Char(ch.to_ascii_lowercase() as char))
+}
+
+/// What a WM_CHAR typed: no control characters (Enter, Tab, Ctrl+letter: their
+/// WM_KEYDOWN has been heard), no half of a pair.
+fn typed(unit: u32) -> Option<Key> {
+    char::from_u32(unit).filter(|c| !c.is_control()).map(Key::Char)
 }
 
 /// The viewer, on the main thread, until its window is closed. `path`: the
 /// file named on the command line (§2.1). Gives the exit code.
 pub fn run(path: Option<PathBuf>) -> i32 {
     // P4-1: the start-up steps, stamped only when traced (or a floor run).
-    let trace_path: Option<OsString> = std::env::var_os("DFV_TRACE").filter(|v| !v.is_empty());
-    let exit_at = std::env::var("DFV_SIM_EXIT_AT").ok().and_then(|v| steps::Step::exit_point(&v));
-    steps::init(trace_path.is_some() || exit_at.is_some());
-    steps::stamp(steps::Step::Main);
-    sim_exit(exit_at, steps::Step::Main, trace_path.as_ref());
+    let traced = Traced::begin();
     // 1. Per-monitor DPI awareness, first (fails harmlessly if a manifest set it).
+    // SAFETY: no pointers.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     steps::stamp(steps::Step::Dpi);
-    let main_entered = trace::now();
-    let clock = Clock::new();
-    let started = Instant::now();
-    // P4-2: the small-PC CPU cap (DFV_SIM_CPU, hidden; one variable read)
-    // before any picture is drawn, a preview included.
-    dfv_engine::budget::apply_sim_cpu();
-    // 2. The decode thread (the opener's), at once.
-    let opener = the_opener();
-    let test_mode = env_is("DFV_TEST", "1");
-    if first::show_variant() == first::Show::Preload {
-        // Show variant c (P4-5): the show's DLLs mapped before it needs them.
-        first::preload();
-    }
-    if test_mode {
-        // DFV_TEST_BAND_MS (test mode only): bands in order, each one late (bands.rs).
-        if let Some(ms) =
-            std::env::var("DFV_TEST_BAND_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&ms| ms > 0 && ms <= 10_000)
-        {
-            opener.set_band_ms(ms);
-        }
-        // DFV_TEST_SPREAD=1 (test mode only): band-by-band pictures of any
-        // size load in the spread order (PHASE4_DESIGN 8.1).
-        if env_is("DFV_TEST_SPREAD", "1") {
-            opener.set_spread(true);
-        }
-        // DFV_TEST_HOLD_RAW=1 (test mode only): a RAW's real decode waits
-        // until the pipe's `hold_raw` releases it, so the preview can be looked at.
-        if env_is("DFV_TEST_HOLD_RAW", "1") {
-            opener.set_hold_raw(true);
-        }
-    }
-    let request = path.as_ref().map(|p| Request {
-        token: opener.want(p.clone()),
-        trigger: Trigger::Argv,
-        file: p.to_string_lossy().into_owned(),
-        at: main_entered,
-    });
-    let process_created = trace::process_created();
-    // (Only the name of DFV_TRACE: the file is opened by the trace thread after the first paint.)
-    // 3. window.ini: the place and the fade switch.
-    let settings = placement::read();
-    steps::stamp(steps::Step::Ini);
-    // Decision 7 (2026-12-13): no fade by default. DFV_NO_FADE=0 or
-    // `fade=windows` keeps Windows' fade; DFV_NO_FADE=1 wins over window.ini.
-    let fade_off = if env_is("DFV_NO_FADE", "1") {
-        true
-    } else if env_is("DFV_NO_FADE", "0") {
-        false
-    } else {
-        !settings.fade_on
-    };
-    // The next-picture cache (§9).
-    let prefetch_on = !settings.prefetch_off && !env_is("DFV_NO_PREFETCH", "1");
-    let test_size = if test_mode { test_size() } else { None };
-    // DFV_TEST_DPI=n (test mode only): the layout and fonts at n dpi (the
-    // port of the colour test's QT_SCALE_FACTOR=1.5 run).
-    let test_dpi = if test_mode {
-        std::env::var("DFV_TEST_DPI").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|d| (48..=480).contains(d))
-    } else {
-        None
-    };
-    TEST_SIZE_ANY.store(test_size.is_some(), Ordering::Relaxed);
-    // The Remote Desktop rule (§12a): one user32 call; DFV_TEST_REMOTE=1
-    // (test mode only) forces it on.
-    let remote = remote::Remote::new(test_mode && env_is("DFV_TEST_REMOTE", "1"));
-
+    // 2., 3. The decode thread, at once; window.ini.
+    let start = Start::read(traced, path);
+    TEST_SIZE_ANY.store(start.test_size.is_some(), Ordering::Relaxed);
     // 4. The class.
     if !startup::register(Some(wndproc)) {
         return 1;
     }
     steps::stamp(steps::Step::Class);
-    // SAFETY: plain GDI calls.
-    let (window_brush, canvas_brush) =
-        unsafe { (CreateSolidBrush(COLORREF(colorref(WINDOW))), CreateSolidBrush(COLORREF(colorref(CANVAS)))) };
-    APP.with(|a| {
-        *a.borrow_mut() = Some(App {
-            hwnd: HWND::default(),
-            clock,
-            startup: Startup { process_created, main_entered, ..Default::default() },
-            fade_off,
-            test_mode,
-            window_brush,
-            canvas_brush,
-            picture: None,
-            open_error: None,
-            opened: None,
-            loaded: None,
-            opener,
-            cache: cache::get(opener, prefetch_on),
-            hit_after: None,
-            pending_path: path.as_ref().map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone())),
-            paging_from: path.as_ref().map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone())),
-            page_key: None,
-            request,
-            loaded_note: String::new(),
-            fail_text: None,
-            shot: None,
-            next_seq: 0,
-            arrows: [arrows::Arrow::new(-1), arrows::Arrow::new(1)],
-            arrow_hot: None,
-            arrow_down: None,
-            rest_timer: false,
-            fade_timer: false,
-            in_canvas_last: false,
-            last_pointer: None,
-            pointer_override: None,
-            pointer_real: false,
-            want_dialog: false,
-            drop_on: false,
-            view: View::default(),
-            buf: None,
-            spare: None,
-            layout: Layout::new(0, 0, 96),
-            drawn: Vec::new(),
-            resets_seen: 0,
-            frame_made: false,
-            complete: false,
-            bands_timer: false,
-            first_due: false,
-            first_paint_done: None,
-            full_paint_done: None,
-            last_paint: None,
-            repaint_asked: false,
-            first: None,
-            first_adopted: false,
-            first_miss: "",
-            activate_pending: false,
-            cloaked: false,
-            scale_ms: 0.0,
-            modules: None,
-            modules_before_show: None,
-            mem_peak: Vec::new(),
-            tracer: trace_path.clone().map(Tracer::new),
-            test_size,
-            pending_boxes: Vec::new(),
-            boxes: Vec::new(),
-            pipe: false,
-            dumps: 0,
-            drag: None,
-            closed_hand: None,
-            levels_cleared: 0,
-            full_draws: 0,
-            shifts: 0,
-            fallback_rows: 0,
-            fallback: Vec::new(),
-            last_render_ms: 0.0,
-            pan_log: Vec::new(),
-            chrome: chrome::Chrome::new(),
-            text_ready: false,
-            tracking: false,
-            busy_timer: false,
-            empty_text: None,
-            hovers: 0,
-            regions: region::Regions::default(),
-            region_drawn: false,
-            after_first_done: false,
-            late_boxes: Vec::new(),
-            test_dpi,
-            pending_preview: None,
-            waiting: None,
-            preview_rows: Vec::new(),
-            filled: Vec::new(),
-            fill_changed: Vec::new(),
-            coarse_for: None,
-            colour_override: None,
-            full: None,
-            bar: fullscreen::Bar::new(),
-            want_full: false,
-            watch_timer: false,
-            slide_timer: false,
-            foreground_override: false,
-            modal: false,
-            remote,
-            scrolls: 0,
-            held_rows: None,
-            rows_presented: None,
-            cap_timer: false,
-            last_tick: None,
-            row_presents: Vec::new(),
-            dpi_seen: None,
-            dpi_changes: 0,
-            taskbar: None,
-            icons: [0, 0],
-            raw_wait: None,
-            raw_waits_done: 0,
-            handoff: None,
-            handoff_seq: 0,
-            tool_wait: None,
-            want_move: None,
-            handoffs_started: 0,
-            handoffs_returned: 0,
-            last_child_exit: None,
-            ctrl_override: false,
-        })
-    });
-    if let Some(p) = &path {
-        // `open_path` (1861-1863): drawn once text may be (§3.5).
-        with_app(|a| {
-            a.say(words::opening(&base_name(p)));
-            a.chrome.texts.bar = chrome::LoadBar { visible: true, busy: true, value: 0, phase: 0, still: false };
-        });
-    }
+    make_brushes();
+    start.make_app();
     // 5. The window, hidden, already titled.
-    let t = title(path.as_deref());
-    let saved = if test_size.is_some() { None } else { settings.saved };
     // Show variant b (P4-5): a window shown maximised is made maximised.
-    let maximised = first::show_variant() == first::Show::NoActivate && startup::shows_maximised(saved);
-    let Some(hwnd) = startup::create(&t, saved, maximised) else { return 1 };
-    if let Some((w, h)) = test_size {
+    let maximised = first::show_variant() == first::Show::NoActivate && startup::shows_maximised(start.saved);
+    let Some(hwnd) = startup::create(&wide(&start.title()), start.saved, maximised) else { return 1 };
+    if let Some((w, h)) = start.test_size {
         // A normal window of that client size, at the work area's corner + 40.
         startup::place_test(hwnd, w, h);
     }
-    let window_created = trace::now();
-    steps::stamp(steps::Step::Created);
-    sim_exit(exit_at, steps::Step::Created, trace_path.as_ref());
-    with_app(|a| {
-        a.hwnd = hwnd;
-        a.startup.window_created = window_created;
-    });
+    let win = Win(hwnd.0 as isize);
+    start.created(win);
     // 6. DWM: dark title bar, and the fade switch (on by default, decision 7).
-    startup::dwm(hwnd, fade_off);
+    startup::dwm(hwnd, start.fade_off);
     steps::stamp(steps::Step::Dwm);
-    if test_mode && trace_path.is_some() {
-        // The DLLs Windows loads during the show are the difference (P4-1).
-        let m = loaded_modules();
-        with_app(|a| a.modules_before_show = Some(m));
-    }
-    // P4-5: the first frame is drawn off this thread while the show runs,
-    // for the client area the window will have once shown.
-    if path.is_some() && exit_at.is_none() {
-        let (w, h) = startup::client_after_show(hwnd, saved);
-        let dpi = with_app(|a| a.dpi()).unwrap_or(96);
-        let f = first::start(opener, first::Target { w, h, dpi }, hwnd, WM_APP_FIRST, started, FIRST_MS);
-        with_app(|a| a.first = f);
-    }
-    if first::lost_variant() == first::Lost::Cloak {
-        // Lost-paint variant b: shown cloaked, uncloaked by the first frame's paint.
-        startup::cloak(hwnd, true);
-        with_app(|a| a.cloaked = true);
-        // SAFETY: our own window.
-        unsafe { SetTimer(Some(hwnd), UNCLOAK_TIMER, UNCLOAK_MS, None) };
-    }
+    start.before_show(win, || startup::client_after_show(hwnd, start.saved));
     // 7. Show.
-    steps::show_begin();
-    let activated = startup::show(hwnd, saved, first::show_variant() != first::Show::NoActivate);
-    let window_shown = trace::now();
-    steps::show_end();
-    sim_exit(exit_at, steps::Step::ShowEnd, trace_path.as_ref());
-    with_app(|a| {
-        a.startup.window_shown = window_shown;
-        if !activated {
-            a.activate_pending = true;
-        }
-    });
-    if !activated {
-        // SAFETY: our own window.
-        unsafe { SetTimer(Some(hwnd), ACTIVATE_TIMER, ACTIVATE_MS, None) };
-    }
-    // 8. The decode thread may post now; the 30 ms rule from main_entered.
-    opener.publish(hwnd.0 as isize);
-    steps::stamp(steps::Step::Published);
-    // P4-5: the first frame, if the `dfv-first` thread has it, presented now.
-    if with_app(|a| a.on_first()) == Some(true) {
-        // SAFETY: our own window.
-        unsafe {
-            let _ = UpdateWindow(hwnd);
-        }
-    }
-    if path.is_none() {
-        // The empty canvas is the first frame (§6.6; its text comes with P3-4).
-        if with_app(|a| a.first_frame()) == Some(true) {
-            // SAFETY: our own window.
-            unsafe {
-                let _ = UpdateWindow(hwnd);
-            }
-        }
-    } else {
-        let left = FIRST_MS - started.elapsed().as_secs_f64() * 1e3;
-        // SAFETY: our own window.
-        unsafe {
-            if left >= 10.0 {
-                SetTimer(Some(hwnd), FIRST_TIMER, left.ceil() as u32, None);
-            } else {
-                // A timer would come a whole tick late (10 ms at the least,
-                // and Windows' 15.6 ms clock): look now, once the queue's
-                // messages before it are handled.
-                let _ = PostMessageW(Some(hwnd), WM_TIMER, WPARAM(FIRST_TIMER), LPARAM(0));
-            }
-        }
-    }
+    let activated = startup::show(hwnd, start.saved, first::show_variant() != first::Show::NoActivate);
+    start.shown(win, activated);
     let mut msg = MSG::default();
     // SAFETY: the standard message loop.
     unsafe {
@@ -789,49 +269,169 @@ pub fn run(path: Option<PathBuf>) -> i32 {
             DispatchMessageW(&msg);
         }
     }
-    // A load still running is told to stop; the process ends right after.
-    let tracer = APP.with(|a| a.borrow_mut().take()).and_then(|mut app| {
-        if let Some(p) = app.picture.take() {
-            app.retire_picture(p);
-        }
-        let t = app.tracer.take();
-        // The pictures are left for the OS to free.
-        std::mem::forget(app);
-        t
-    });
-    if let Some(mut t) = tracer {
-        // The steps line (P4-1): every step stamped, after the pictures' lines.
-        t.raw(trace::steps_line(
-            process_created,
-            main_entered,
-            None,
-            &steps::json(&steps::list()),
-            &steps::show_messages_json(),
-        ));
-        t.finish(Duration::from_millis(500));
-    }
+    start.end();
     0
 }
 
-/// `DFV_SIM_EXIT_AT=main|created|shown` (P4-1, PHASE4_DESIGN 3.1): at that
-/// step, write the steps line (when traced) and end the process at once:
-/// the floor of start-up for this exe.
-fn sim_exit(at: Option<steps::Step>, here: steps::Step, trace_path: Option<&OsString>) {
-    if at != Some(here) {
-        return;
-    }
-    if let Some(p) = trace_path {
-        let list = steps::list();
-        let main = list.first().map_or(f64::NAN, |s| s.t);
-        let name = match here {
-            steps::Step::ShowEnd => "shown",
-            s => s.name(),
-        };
-        let line = trace::steps_line(trace::process_created(), main, Some(name), &steps::json(&list), &steps::show_messages_json());
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-            use std::io::Write;
-            let _ = f.write_all(line.as_bytes());
+#[cfg(test)]
+mod tests {
+    use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, WM_APP};
+
+    use super::super::app_start::{pictures, Viewer};
+    use super::super::os::Cursor;
+    use super::*;
+
+    #[test]
+    fn the_keys_of_a_keydown() {
+        // (virtual-key code, what it is with Ctrl up, with Ctrl down): the
+        // numbers of WinUser.h, not the names used above.
+        let same = [
+            (0x08, Key::Backspace),
+            (0x09, Key::Tab),
+            (0x0D, Key::Enter),
+            (0x1B, Key::Escape),
+            (0x21, Key::PageUp),
+            (0x22, Key::PageDown),
+            (0x23, Key::End),
+            (0x24, Key::Home),
+            (0x25, Key::Left),
+            (0x26, Key::Up),
+            (0x27, Key::Right),
+            (0x28, Key::Down),
+            (0x2E, Key::Delete),
+            (0x7A, Key::F11),
+        ];
+        for vk in 0..=0x1FFu16 {
+            let named = same.iter().find(|s| s.0 == vk).map(|s| s.1);
+            let typed = match vk {
+                0x30..=0x39 | 0x41..=0x5A => Some(Key::Char((vk as u8).to_ascii_lowercase() as char)),
+                _ => None,
+            };
+            assert_eq!(key_of(vk, false), named, "{vk:#x}");
+            assert_eq!(key_of(vk, true), named.or(typed), "Ctrl+{vk:#x}");
         }
     }
-    std::process::exit(0);
+
+    #[test]
+    fn what_a_char_types() {
+        for c in ['f', 'F', '0', '+', '\u{b2}', ' ', '\u{20ac}'] {
+            assert_eq!(typed(c as u32), Some(Key::Char(c)));
+        }
+        // Backspace, Tab, Enter, Ctrl+S, Esc, Ctrl+Backspace; half a pair.
+        for c in [0x08, 0x09, 0x0D, 0x13, 0x1B, 0x7F, 0xD83D] {
+            assert_eq!(typed(c), None, "{c:#x}");
+        }
+    }
+
+    #[test]
+    fn the_numbers_of_a_mouse_message() {
+        let lp = |x: i16, y: i16| LPARAM(((y as u16 as u32) << 16 | x as u16 as u32) as isize);
+        for at in [(0, 0), (899, 640), (-5, 12), (-32768, 32767)] {
+            assert_eq!(xy(lp(at.0, at.1)), (at.0 as i32, at.1 as i32));
+        }
+        assert_eq!(held(WPARAM(0x01 | 0x04)), Mods { shift: true, ctrl: false });
+        assert_eq!(held(WPARAM(0x08 | 0x10)), Mods { shift: false, ctrl: true });
+        // (Shift and Ctrl are no buttons.)
+        assert_eq!(MK_BUTTONS & (0x04 | 0x08), 0);
+    }
+
+    /// The window procedure itself, fed by hand on a null window: which
+    /// message does what, and which one is left to Windows.
+    #[test]
+    fn the_window_procedure_only_translates() {
+        let red = [200, 30, 40];
+        let dir = pictures("wndproc", &[("1.tif", 2000, 1000, red), ("2.tif", 300, 200, [20, 180, 60])]);
+        let v = Viewer::open(Some(dir.join("1.tif")), (900, 641));
+        v.until_shown("1.tif");
+        let win = v.win;
+        let send = |msg: u32, wp: usize, lp: isize| {
+            // SAFETY: a number no window has; `lp` no address (but WM_DPICHANGED's below).
+            unsafe { wndproc(HWND(win.0 as *mut _), msg, WPARAM(wp), LPARAM(lp)) }.0
+        };
+        let at = |x: i32, y: i32| ((y as u32 & 0xFFFF) << 16 | (x as u32 & 0xFFFF)) as isize;
+        let (x, y) = (450, 325);
+        let zoom = || v.app(|a| a.view.zoom);
+        let fit = zoom();
+        let state = || win.seen(|s| (s.captured, s.cursor));
+
+        assert_eq!(send(WM_ERASEBKGND, 0, 0), 1);
+        // WM_APP + 3 (`Msg::Repaint`), then WM_PAINT.
+        send(WM_APP + 3, 0, 0);
+        assert_eq!(win.seen(|s| s.invalid.clone()), [None]);
+        let paints = win.seen(|s| s.paints);
+        assert_eq!(send(WM_PAINT, 0, 0), 0);
+        assert_eq!(win.seen(|s| (s.paints, s.invalid.len())), (paints + 1, 0));
+        // WM_CHAR.
+        send(WM_CHAR, '1' as usize, 0);
+        assert_eq!(zoom(), 1.0);
+        send(WM_CHAR, 'f' as usize, 0);
+        assert_eq!(zoom(), fit);
+        // The wheels: the vertical one's sign, the horizontal one's turned.
+        // (Not on any screen: the point stays as it is.)
+        for (msg, delta, up) in [(WM_MOUSEWHEEL, 120i16, true), (WM_MOUSEWHEEL, -120, false), (WM_MOUSEHWHEEL, -120, true), (WM_MOUSEHWHEEL, 120, false)] {
+            let before = zoom();
+            send(msg, (delta as u16 as usize) << 16, at(x, y));
+            assert_eq!(zoom() > before, up, "{msg:#x} {delta}");
+        }
+        // Each button: down, moved, up.
+        send(WM_LBUTTONDBLCLK, 1, at(x, y));
+        assert_eq!(zoom(), 1.0);
+        for (down, up, mk) in [(WM_LBUTTONDOWN, WM_LBUTTONUP, 0x01), (WM_RBUTTONDOWN, WM_RBUTTONUP, 0x02), (WM_MBUTTONDOWN, WM_MBUTTONUP, 0x10)] {
+            send(down, mk, at(x, y));
+            assert_eq!(state(), (true, Cursor::Grab));
+            assert_eq!(send(WM_SETCURSOR, 0, HTCLIENT as isize), 1);
+            assert_eq!(send(WM_SETCURSOR, 0, HTCAPTION as isize), 0, "over the title it is Windows'");
+            let cx = v.app(|a| a.view.cx);
+            send(WM_MOUSEMOVE, mk, at(x - 12, y));
+            assert_eq!(v.app(|a| a.view.cx), cx + 12.0);
+            // Its own capture is no loss; the capture going elsewhere is.
+            send(WM_CAPTURECHANGED, 0, win.0);
+            assert!(v.app(|a| a.drag.is_some()));
+            if mk == 0x10 {
+                send(WM_CAPTURECHANGED, 0, 0);
+                assert!(v.app(|a| a.drag.is_none()));
+            } else {
+                send(up, 0, at(x, y));
+                assert_eq!(state(), (false, Cursor::Arrow));
+            }
+        }
+        assert_eq!(send(WM_SETCURSOR, 0, HTCLIENT as isize), 0, "Windows' own arrow");
+        // A move with no button held shows the arrows; with one it doesn't.
+        v.app(|a| a.hide_arrows());
+        send(WM_MOUSEMOVE, 0x02, at(x, y));
+        assert!(!v.app(|a| a.rest_timer));
+        send(WM_MOUSEMOVE, 0x04, at(x, y));
+        assert!(v.app(|a| a.rest_timer && a.in_canvas_last));
+        send(WM_MOUSELEAVE, 0, 0);
+        assert!(!v.app(|a| a.in_canvas_last));
+        // WM_TIMER, with the timer's number.
+        let phase = || v.app(|a| a.chrome.texts.bar.phase);
+        let before = phase();
+        send(WM_TIMER, super::super::BUSY_TIMER, 0);
+        assert_eq!(phase(), before + 1);
+        // WM_SIZE; minimised is no size.
+        win.seen(|s| s.client = (500, 400));
+        let size = || v.app(|a| a.buf.as_ref().map(|b| (b.w, b.h)));
+        send(WM_SIZE, SIZE_MINIMIZED as usize, 0);
+        assert_eq!(size(), Some((900, 641)));
+        send(WM_SIZE, 0, 0);
+        assert_eq!(size(), Some((500, 400)));
+        // WM_DPICHANGED: the low word (lParam 0: no place suggested).
+        send(WM_DPICHANGED, 144 << 16 | 144, 0);
+        assert_eq!(v.app(|a| (a.dpi(), a.dpi_changes)), (144, 1));
+        let checks = || v.app(|a| a.remote.checks);
+        let before = checks();
+        send(WM_DISPLAYCHANGE, 0, 0);
+        send(WM_ACTIVATEAPP, 1, 0);
+        assert_eq!(checks(), before + 2);
+        // PgDn by WM_KEYDOWN; the load's end by WM_APP + 2 for another token: nothing.
+        send(WM_APP + 2, usize::MAX, 0);
+        assert_eq!(send(WM_KEYDOWN, VK_NEXT.0 as usize, 0), 0);
+        v.until_shown("2.tif");
+        // A test job this process did not ask for is not touched.
+        send(WM_APP + 16, 0, 0x1234);
+        // Closed: its place kept. (DestroyWindow finds no such window.)
+        assert_eq!((send(WM_CLOSE, 0, 0), win.seen(|s| s.places)), (0, 1));
+        v.end(dir);
+    }
 }

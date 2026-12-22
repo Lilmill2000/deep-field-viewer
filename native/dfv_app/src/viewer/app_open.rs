@@ -7,16 +7,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dfv_engine::{plain_words, Doing, Error};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SetWindowTextW};
 
 use super::opener::Trigger;
+use super::os::{self, Msg};
 use super::view::View;
 use super::{
-    base_name, cache, chrome, folder, handoff, opener, post, preview_min_ms, previews, steps, title, trace, words,
-    App, Loaded, Picture, Request, Shot, PREVIEWS_IN, PREVIEW_MEM_NOW, PREVIEW_MEM_PEAK, PREVIEW_READS,
-    PREVIEW_SKIPS, PREVIEW_TOUCHES, PREVIEW_WRITES, WM_APP_HIT, WM_APP_LOADED, WM_APP_PREVIEW,
+    base_name, cache, chrome, folder, handoff, opener, preview_min_ms, previews, steps, title, trace, words, App,
+    Loaded, Picture, Request, Shot, PREVIEWS_IN, PREVIEW_MEM_NOW, PREVIEW_MEM_PEAK, PREVIEW_READS, PREVIEW_SKIPS,
+    PREVIEW_TOUCHES, PREVIEW_WRITES,
 };
 
 impl App {
@@ -47,9 +45,9 @@ impl App {
 
     /// `read_preview` (1871-1883): the cached preview of a picture seen
     /// before, read and decoded on a thread of its own, handed to the window
-    /// (`WM_APP_PREVIEW`) only while it is still the newest asked for.
+    /// (`Msg::Preview`) only while it is still the newest asked for.
     pub(super) fn read_preview(&self, token: u64, path: PathBuf) {
-        let hwnd = self.hwnd.0 as isize;
+        let win = self.win;
         let opener = self.opener;
         let spawned = std::thread::Builder::new().name("dfv-preview-read".into()).spawn(move || {
             let Ok(cache) = previews::cache_path(&path) else { return };
@@ -62,7 +60,7 @@ impl App {
             }
             PREVIEW_READS.fetch_add(1, Ordering::Relaxed);
             PREVIEWS_IN.lock().unwrap_or_else(|p| p.into_inner()).push((token, Arc::new(p)));
-            post(hwnd, WM_APP_PREVIEW);
+            win.post(Msg::Preview);
         });
         if spawned.is_ok() {
             steps::spawned();
@@ -126,11 +124,7 @@ impl App {
         let pays = p.raw == opener::Raw::Real || took_ms >= preview_min_ms();
         let (store, frame, levels, colour) = (p.store.clone(), p.frame.clone(), p.levels.clone(), p.colour.clone());
         let spawned = std::thread::Builder::new().name("dfv-preview-write".into()).spawn(move || {
-            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-            // SAFETY: this thread's own pseudo-handle.
-            unsafe {
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
+            os::give_way();
             let h = store.header();
             let Ok(cache) = previews::cache_path(&h.path) else { return };
             if !previews::touch_or_needed(&cache) {
@@ -244,7 +238,7 @@ impl App {
     /// A cache hit (§9): the cached picture replaces the one on screen with
     /// no opener round trip; its pre-made view goes into the back buffer
     /// (one copy; the window's update presents it); its texts and the
-    /// cache's next steps follow its paint (`WM_APP_HIT`).
+    /// cache's next steps follow its paint (`Msg::Hit`).
     fn show_hit(&mut self, e: cache::Entry, at: f64, trigger: Trigger, here: PathBuf, step: i64) -> bool {
         if let Some((Some(o), ..)) = self.hit_after.take() {
             self.retire_picture(o);
@@ -351,7 +345,7 @@ impl App {
         }
         self.complete = true;
         self.hit_after = Some((old, Some(here), step, token));
-        post(self.hwnd.0 as isize, WM_APP_HIT);
+        self.win.post(Msg::Hit);
         true
     }
 
@@ -371,11 +365,7 @@ impl App {
         self.opener.set_held(self.held_bytes());
         if let Some(p) = &self.picture {
             let h = p.store.header();
-            let t = title(Some(&h.path));
-            // SAFETY: our own window; a NUL-terminated title.
-            unsafe {
-                let _ = SetWindowTextW(self.hwnd, PCWSTR(t.as_ptr()));
-            }
+            self.win.title(&title(Some(&h.path)));
             let note = words::reduced_note(h.top) + &p.colour.as_ref().map_or_else(String::new, |c| words::converted_note(&c.name));
             self.loaded_note = words::loaded(h.width as u64, h.height as u64, 0.0, &h.how, &note);
             self.say(self.loaded_note.clone());
@@ -547,11 +537,7 @@ impl App {
         self.open_error = Some(said);
         self.chrome.texts.bar = chrome::LoadBar::default();
         self.say(if fell { words::fallback(name) } else { words::VIEW_HINT.into() });
-        let t = title(None);
-        // SAFETY: our own window; a NUL-terminated title.
-        unsafe {
-            let _ = SetWindowTextW(self.hwnd, PCWSTR(t.as_ptr()));
-        }
+        self.win.title(&title(None));
         self.loaded = Some(Loaded { decode_done: trace::now(), decode_ms: 0.0 });
         if self.frame_made {
             if !fell {
@@ -695,11 +681,7 @@ impl App {
         let mut now = false;
         if self.frame_made {
             // The title (set at creation for the picture named at start).
-            let t = title(Some(&self.picture.as_ref().unwrap().store.header().path));
-            // SAFETY: our own window; a NUL-terminated title.
-            unsafe {
-                let _ = SetWindowTextW(self.hwnd, PCWSTR(t.as_ptr()));
-            }
+            self.win.title(&title(Some(&self.picture.as_ref().unwrap().store.header().path)));
             if let Some(g) = self.geom() {
                 self.view = match keep_view {
                     Some(mut v) => {
@@ -723,15 +705,12 @@ impl App {
         self.refresh_chrome(false);
         if self.picture.as_ref().is_some_and(|p| p.times.get().is_some()) {
             // Its load ended before it was shown: its end now.
-            // SAFETY: our own window.
-            unsafe {
-                let _ = PostMessageW(Some(self.hwnd), WM_APP_LOADED, WPARAM(token as usize), LPARAM(0));
-            }
+            self.win.post(Msg::Loaded { token });
         }
         now
     }
 
-    /// A load has ended (wParam: its token): for the picture on screen,
+    /// The load of the picture opened as `token` has ended: for the one on screen,
     /// `tick`'s end of a load (2081-2104).
     pub(super) fn on_loaded(&mut self, token: u64) -> bool {
         let Some(p) = &self.picture else { return false };
@@ -886,7 +865,7 @@ impl App {
     }
 
     /// A message box: in test mode its text is recorded (the test's
-    /// `boxes`), else it is shown by the window procedure once the handler is done.
+    /// `boxes`), else it is shown once the handler is done (`app_events::after`).
     pub(super) fn queue_box(&mut self, text: String) {
         if self.test_mode {
             self.boxes.push((text, trace::now()));

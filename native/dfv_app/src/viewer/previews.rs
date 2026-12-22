@@ -14,10 +14,9 @@
 //!   the purpose (a stand-in) is the same (§18 item 3).
 
 use std::io;
-use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicI32;
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use dfv_engine::{available_ram, worker_count, Budget, Store};
 
@@ -32,12 +31,14 @@ pub const KEEP: usize = 100;
 pub const KEEP_BYTES: u64 = 400 << 20;
 /// A `.part` older than this is left from a run that ended mid-write.
 const PART_AGE_S: f64 = 600.0;
-/// Seconds between 1601-01-01 (FILETIME) and 1970-01-01, in 100 ns.
-const EPOCH_DIFF: i128 = 116_444_736_000_000_000;
 
 /// `previews.CACHE_DIR`: `%LOCALAPPDATA%` (else the home folder) +
-/// `DeepFieldViewer\previews`.
+/// `DeepFieldViewer\previews`. (Under `cargo test` a folder of the tests':
+/// theirs never touch the user's.)
 pub fn cache_dir() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("dfv-previews-{}", std::process::id()));
+    }
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(home);
     base.join("DeepFieldViewer").join("previews")
 }
@@ -61,9 +62,12 @@ pub fn cache_key(path: &Path) -> io::Result<String> {
     // Python's `key.encode("utf-8")` fails on a lone surrogate: no preview.
     let text = abs.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "a path that isn't Unicode"))?;
     let md = std::fs::metadata(dfv_engine::paths::long_path(&abs))?;
-    let size = md.file_size();
-    // `st_mtime_ns`: FILETIME (100 ns from 1601) to ns from 1970.
-    let mtime_ns = (md.last_write_time() as i128 - EPOCH_DIFF) * 100;
+    let size = md.len();
+    // `st_mtime_ns`: ns from 1970, negative before it.
+    let mtime_ns = match md.modified()?.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    };
     Ok(format!("{text}|{size}|{mtime_ns}|{PREVIEW_MAX}|{PREVIEW_KIND}"))
 }
 
@@ -208,7 +212,7 @@ pub fn prune(keep: Option<&Path>) {
                 let _ = std::fs::remove_file(e.path());
             }
         } else {
-            found.push((mtime, md.file_size(), e.path()));
+            found.push((mtime, md.len(), e.path()));
         }
     }
     // Newest first (Python sorts the tuples (mtime, size, path) reversed).

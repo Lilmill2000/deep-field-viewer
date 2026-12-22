@@ -8,13 +8,13 @@
 //! With `remote`: no animations (the arrows switch between hidden and
 //! shown, the full-screen bar jumps, the busy loading bar stands still); a
 //! pan moves what is on screen with `ScrollDC` and presents only the strips
-//! it uncovered (`scroll`); progressive repaints come at most every
+//! it uncovered (`Win::scroll`); progressive repaints come at most every
 //! `PRESENT_MS`. Everything else is the local path. Sunshine sessions are
 //! console sessions: local rules.
 
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GetDC, GetUpdateRect, InvalidateRgn, ReleaseDC, HGDIOBJ};
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, ScrollDC, SM_REMOTESESSION};
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+
+use super::render::Rect;
 
 /// Progressive repaints at most this often under Remote Desktop (DWM
 /// composes at about 32 frames a second there: bench/open_bench.py).
@@ -50,51 +50,22 @@ impl Remote {
     }
 }
 
-/// Move what the screen shows of `area` (client px) by (`dx`, `dy`) with
-/// `ScrollDC` on the window's DC, and invalidate what that could not fill
-/// from the screen (ScrollDC's update region). False, with nothing done,
-/// when part of the window is still to be painted (what is on screen is not
-/// what the back buffer had before the move) or the scroll fails: the
-/// caller then presents the whole area.
-pub fn scroll(hwnd: HWND, area: RECT, dx: i32, dy: i32) -> bool {
-    // SAFETY: our own window; a NULL rectangle asks only whether one exists.
-    if unsafe { GetUpdateRect(hwnd, None, false) }.as_bool() {
-        return false;
-    }
-    // SAFETY: our own window's DC, released below; a region we delete.
-    unsafe {
-        let hdc = GetDC(Some(hwnd));
-        if hdc.is_invalid() {
-            return false;
-        }
-        let rgn = CreateRectRgn(0, 0, 0, 0);
-        let ok = ScrollDC(hdc, dx, dy, Some(&area), Some(&area), Some(rgn), None).is_ok();
-        ReleaseDC(Some(hwnd), hdc);
-        if ok {
-            let _ = InvalidateRgn(hwnd, Some(rgn), false);
-        }
-        let _ = DeleteObject(HGDIOBJ(rgn.0));
-        ok
-    }
-}
-
 /// The strips of `area` a move by (`dx`, `dy`) uncovers (none when the move
 /// is as large as the area: then all of it).
-pub fn uncovered(area: RECT, dx: i32, dy: i32) -> Vec<RECT> {
-    let (w, h) = (area.right - area.left, area.bottom - area.top);
-    if dx.abs() >= w || dy.abs() >= h {
+pub fn uncovered(area: Rect, dx: i32, dy: i32) -> Vec<Rect> {
+    if dx.abs() >= area.w || dy.abs() >= area.h {
         return vec![area];
     }
     let mut out = Vec::new();
     if dx > 0 {
-        out.push(RECT { right: area.left + dx, ..area });
+        out.push(Rect { w: dx, ..area });
     } else if dx < 0 {
-        out.push(RECT { left: area.right + dx, ..area });
+        out.push(Rect { x: area.x + area.w + dx, w: -dx, ..area });
     }
     if dy > 0 {
-        out.push(RECT { bottom: area.top + dy, ..area });
+        out.push(Rect { h: dy, ..area });
     } else if dy < 0 {
-        out.push(RECT { top: area.bottom + dy, ..area });
+        out.push(Rect { y: area.y + area.h + dy, h: -dy, ..area });
     }
     out
 }
@@ -105,15 +76,12 @@ mod tests {
 
     #[test]
     fn the_strips_a_move_uncovers() {
-        let a = RECT { left: 0, top: 31, right: 900, bottom: 671 };
+        let a = Rect { x: 0, y: 31, w: 900, h: 640 };
         assert!(uncovered(a, 0, 0).is_empty());
-        assert_eq!(uncovered(a, 5, 0), vec![RECT { left: 0, top: 31, right: 5, bottom: 671 }]);
-        assert_eq!(uncovered(a, -5, 0), vec![RECT { left: 895, top: 31, right: 900, bottom: 671 }]);
-        assert_eq!(
-            uncovered(a, 3, -7),
-            vec![RECT { left: 0, top: 31, right: 3, bottom: 671 }, RECT { left: 0, top: 664, right: 900, bottom: 671 }]
-        );
-        assert_eq!(uncovered(a, 0, 4), vec![RECT { left: 0, top: 31, right: 900, bottom: 35 }]);
+        assert_eq!(uncovered(a, 5, 0), vec![Rect { x: 0, y: 31, w: 5, h: 640 }]);
+        assert_eq!(uncovered(a, -5, 0), vec![Rect { x: 895, y: 31, w: 5, h: 640 }]);
+        assert_eq!(uncovered(a, 3, -7), vec![Rect { x: 0, y: 31, w: 3, h: 640 }, Rect { x: 0, y: 664, w: 900, h: 7 }]);
+        assert_eq!(uncovered(a, 0, 4), vec![Rect { x: 0, y: 31, w: 900, h: 4 }]);
         assert_eq!(uncovered(a, 900, 0), vec![a]);
         assert_eq!(uncovered(a, 0, -640), vec![a]);
     }

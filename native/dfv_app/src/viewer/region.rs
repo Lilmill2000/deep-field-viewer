@@ -9,9 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dfv_engine::{RegionReader, Store};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+use super::os::{Msg, Win};
 use super::render::Rect;
 use super::view::View;
 
@@ -153,8 +152,8 @@ impl Regions {
     }
 
     /// Ask for `span` of `store`'s level 0 (unless it is being read): a read
-    /// asked for before is told to stop. `msg` is posted to `hwnd` when it is in.
-    pub fn ask(&mut self, token: u64, store: &Arc<Store>, span: Span, hwnd: HWND, msg: u32) {
+    /// asked for before is told to stop. `win` is told when it is in (`Msg::Region`).
+    pub fn ask(&mut self, token: u64, store: &Arc<Store>, span: Span, win: Win) {
         self.picture(token);
         if self.cant() || self.asked.as_ref().is_some_and(|(s, _)| s.covers(&span)) {
             return;
@@ -167,7 +166,6 @@ impl Regions {
         let cancel = Arc::new(AtomicI32::new(0));
         self.asked = Some((span, cancel.clone()));
         let (reader, cant, done, store) = (self.reader.clone(), self.cant.clone(), self.done.clone(), store.clone());
-        let h = hwnd.0 as isize;
         let spawned = std::thread::Builder::new().name("dfv-region".into()).spawn(move || {
             let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let r = {
@@ -194,10 +192,7 @@ impl Regions {
                 return;
             }
             *done.lock().unwrap_or_else(|p| p.into_inner()) = Some((token, span, got));
-            // SAFETY: posting to the viewer's window; a gone window refuses it.
-            unsafe {
-                let _ = PostMessageW(Some(HWND(h as *mut _)), msg, WPARAM(0), LPARAM(0));
-            }
+            win.post(Msg::Region);
         });
         if spawned.is_err() {
             self.asked = None;

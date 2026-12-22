@@ -19,7 +19,7 @@
 //! during a load (SPEED_PLAN 1.1), so the viewer does it, from the first
 //! frame on: a watcher thread (`dfv-levels`) waits for bands, halves each new
 //! one down through every level on dfv_core's pool, and tells the window
-//! (`WM_APP_BANDS`, at most one in its queue).
+//! (`Msg::Bands`, at most one in its queue).
 //!
 //! All the levels of a band are built by one task, so one flag per band says
 //! they are in (the design's per-level flags would always be set together).
@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use dfv_engine::{Error, Frame, RowSink, RowsMut, Status, Store};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use super::os::{Msg, Win};
 
 /// Pictures with more pixels than this have their levels built from the
 /// first frame on (PHASE4_DESIGN 4.3: every move of such a picture needs a
@@ -46,7 +46,6 @@ pub const EAGER_PX: u64 = 100_000_000;
 pub fn eager(w: u32, h: u32) -> bool {
     w as u64 * h as u64 > EAGER_PX
 }
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// One level's pixels: `w` x `h` RGB8, rows packed, zeroed lazily by the OS.
 struct LevelBuf {
@@ -333,38 +332,32 @@ impl Builder {
     }
 }
 
-/// Set by the builder when it posts `WM_APP_BANDS`, cleared by the window
+/// Set by the builder when it posts `Msg::Bands`, cleared by the window
 /// when it takes it: at most one in the queue.
 pub static POSTED: AtomicBool = AtomicBool::new(false);
 
 /// Start the builder (`dfv-levels`): catch up on the bands already in, then
-/// follow the load until it ends, posting `msg` to `hwnd` after each batch.
-pub fn start(hwnd: HWND, msg: u32, store: Arc<Store>, frame: Arc<Frame>, levels: Arc<Levels>) -> Option<Builder> {
+/// follow the load until it ends, telling `win` after each batch.
+pub fn start(win: Win, store: Arc<Store>, frame: Arc<Frame>, levels: Arc<Levels>) -> Option<Builder> {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
-    let h = hwnd.0 as isize;
     std::thread::Builder::new()
         .name("dfv-levels".into())
         .spawn(move || {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| watch(h, msg, &store, &frame, &levels, &flag)));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| watch(win, &store, &frame, &levels, &flag)));
         })
         .ok()?;
     super::steps::spawned();
     Some(Builder { stop })
 }
 
-fn notify(hwnd: isize, msg: u32) {
-    if !POSTED.swap(true, Ordering::AcqRel) {
-        // SAFETY: posting to the viewer's window; a gone window refuses it.
-        unsafe {
-            if PostMessageW(Some(HWND(hwnd as *mut _)), msg, WPARAM(0), LPARAM(0)).is_err() {
-                POSTED.store(false, Ordering::Release);
-            }
-        }
+fn notify(win: Win) {
+    if !POSTED.swap(true, Ordering::AcqRel) && !win.post(Msg::Bands) {
+        POSTED.store(false, Ordering::Release);
     }
 }
 
-fn watch(hwnd: isize, msg: u32, store: &Store, frame: &Frame, levels: &Levels, stop: &AtomicBool) {
+fn watch(win: Win, store: &Store, frame: &Frame, levels: &Levels, stop: &AtomicBool) {
     let status = store.status();
     let units = levels.units();
     let mut handled = vec![false; units];
@@ -381,7 +374,7 @@ fn watch(hwnd: isize, msg: u32, store: &Store, frame: &Frame, levels: &Levels, s
             resets = r;
             levels.clear();
             handled.fill(false);
-            notify(hwnd, msg);
+            notify(win);
         }
         let new: Vec<usize> = (0..units).filter(|&u| !handled[u] && levels.unit_ready(u, status)).collect();
         if !new.is_empty() {
@@ -396,7 +389,7 @@ fn watch(hwnd: isize, msg: u32, store: &Store, frame: &Frame, levels: &Levels, s
             for u in new {
                 handled[u] = true;
             }
-            notify(hwnd, msg);
+            notify(win);
         }
         if done {
             if levels.built() == units {

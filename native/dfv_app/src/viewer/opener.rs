@@ -13,8 +13,8 @@
 //! to 10 s) until the window has taken it before opening the next. A store
 //! opened for a request that is no longer the newest is retired at once.
 //!
-//! The window is told through `inbox` + `WM_APP_OPENED`; a load's end through
-//! `WM_APP_LOADED` (wParam: its token) once `times` is set. Before the window
+//! The window is told through `inbox` + `Msg::Opened`; a load's end through
+//! `Msg::Loaded` (its token) once `times` is set. Before the window
 //! exists (the picture named at start, §3.1 step 2) nothing is posted; the
 //! window looks at the inbox when it publishes its handle.
 //!
@@ -31,10 +31,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use dfv_engine::{available_ram, worker_count, Budget, Error, Frame, Store};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use super::colour::Screen;
+use super::os::{Msg, Win};
 use super::trace;
 
 /// What asked for a picture (the trace's `trigger`, §3.6).
@@ -137,8 +136,8 @@ pub struct Opener {
     changed: Condvar,
     /// The newest token asked for (`open_token`).
     token: AtomicU64,
-    /// The window to post to; 0 until it exists.
-    hwnd: AtomicIsize,
+    /// The window to post to (`Win`); 0 until it exists.
+    win: AtomicIsize,
     /// Bytes the picture on screen holds (frame and levels).
     held: AtomicU64,
     /// Test only: ms every load sleeps before decoding, and every open before `Store::open`.
@@ -149,36 +148,13 @@ pub struct Opener {
     /// Test only: `DFV_TEST_SPREAD=1`, every picture whose plan decodes band
     /// by band loads in the spread order (PHASE4_DESIGN 8.1), whatever its size.
     spread: AtomicBool,
-    msg_opened: u32,
-    msg_loaded: u32,
 }
 
 static OPENER: OnceLock<Opener> = OnceLock::new();
 
 /// The process's opener (made on first use).
-pub fn get(msg_opened: u32, msg_loaded: u32) -> &'static Opener {
-    OPENER.get_or_init(|| Opener {
-        inner: Mutex::new(Inner::default()),
-        changed: Condvar::new(),
-        token: AtomicU64::new(0),
-        hwnd: AtomicIsize::new(0),
-        held: AtomicU64::new(0),
-        linger_ms: AtomicU64::new(0),
-        open_delay_ms: AtomicU64::new(0),
-        band_ms: AtomicU64::new(0),
-        spread: AtomicBool::new(false),
-        msg_opened,
-        msg_loaded,
-    })
-}
-
-fn post(hwnd: isize, msg: u32, wp: usize) {
-    if hwnd != 0 {
-        // SAFETY: posting to the viewer's window; a gone window refuses it.
-        unsafe {
-            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), msg, WPARAM(wp), LPARAM(0));
-        }
-    }
+pub fn get() -> &'static Opener {
+    OPENER.get_or_init(Opener::new)
 }
 
 /// The opener's counts, for the test pipe.
@@ -195,6 +171,26 @@ pub struct Counts {
 }
 
 impl Opener {
+    /// (One of a test's own, too; the viewer's is `get`'s.)
+    pub fn new() -> Opener {
+        Opener {
+            inner: Mutex::new(Inner::default()),
+            changed: Condvar::new(),
+            token: AtomicU64::new(0),
+            win: AtomicIsize::new(0),
+            held: AtomicU64::new(0),
+            linger_ms: AtomicU64::new(0),
+            open_delay_ms: AtomicU64::new(0),
+            band_ms: AtomicU64::new(0),
+            spread: AtomicBool::new(false),
+        }
+    }
+
+    /// Tell the window, if there is one yet.
+    fn post(&self, msg: Msg) {
+        Win(self.win.load(Ordering::Acquire)).post(msg);
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -258,7 +254,7 @@ impl Opener {
                         read_ms: 0.0,
                         raw: if real { Raw::Real } else { Raw::No },
                     });
-                    post(self.hwnd.load(Ordering::Acquire), self.msg_opened, 0);
+                    self.post(Msg::Opened);
                 }
             }
         }
@@ -266,11 +262,11 @@ impl Opener {
 
     /// The window exists: post to it from now on, and now if something is
     /// waiting already.
-    pub fn publish(&self, hwnd: isize) {
+    pub fn publish(&self, win: Win) {
         let g = self.lock();
-        self.hwnd.store(hwnd, Ordering::Release);
+        self.win.store(win.0, Ordering::Release);
         if !g.inbox.is_empty() {
-            post(hwnd, self.msg_opened, 0);
+            win.post(Msg::Opened);
         }
     }
 
@@ -495,7 +491,7 @@ impl Opener {
                     }
                 }
                 g.inbox.push_back(Opened { token, path, result, decode_started, read_ms, raw });
-                post(self.hwnd.load(Ordering::Acquire), self.msg_opened, 0);
+                self.post(Msg::Opened);
             }
             // The first frame's thread may be waiting for it (`wait_handed`).
             self.changed.notify_all();
@@ -648,7 +644,7 @@ impl Opener {
             }));
             let _ = times.set((trace::now(), t1.elapsed().as_secs_f64() * 1e3));
             drop(frame);
-            post(self.hwnd.load(Ordering::Acquire), self.msg_loaded, token as usize);
+            self.post(Msg::Loaded { token });
         }
     }
 }

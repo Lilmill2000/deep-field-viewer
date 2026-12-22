@@ -1,0 +1,576 @@
+//! The viewer's start and end, the same on every system (PHASE3_DESIGN §3.1;
+//! P6-V1). The system's part (`win32::run`) makes the window and shows it, and
+//! calls these in between, in this order: `Traced::begin`, `Start::read`,
+//! `Start::make_app`, `Start::created`, `Start::before_show`, `Start::shown`,
+//! its message loop, `Start::end`.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use super::app_events::update;
+use super::opener::{Opener, Trigger};
+use super::os::{self, Win};
+use super::render::Layout;
+use super::trace::{Clock, Tracer};
+use super::view::View;
+use super::{
+    arrows, base_name, cache, chrome, env_is, first, fullscreen, opener, placement, region, remote, steps, title,
+    trace, with_app, words, App, Request, Startup, ACTIVATE_MS, ACTIVATE_TIMER, APP, FIRST_MS, FIRST_TIMER,
+    UNCLOAK_MS, UNCLOAK_TIMER,
+};
+
+/// What the start-up steps are written down for (P4-1).
+#[derive(Default)]
+pub(super) struct Traced {
+    /// `DFV_TRACE`: only the name; the file is opened by the trace thread
+    /// after the first paint.
+    path: Option<OsString>,
+    /// `DFV_SIM_EXIT_AT` (`sim_exit`).
+    exit_at: Option<steps::Step>,
+}
+
+impl Traced {
+    /// The first thing of all: the steps are stamped only when traced (or a
+    /// floor run).
+    pub(super) fn begin() -> Traced {
+        let path: Option<OsString> = std::env::var_os("DFV_TRACE").filter(|v| !v.is_empty());
+        let exit_at = std::env::var("DFV_SIM_EXIT_AT").ok().and_then(|v| steps::Step::exit_point(&v));
+        steps::init(path.is_some() || exit_at.is_some());
+        steps::stamp(steps::Step::Main);
+        let traced = Traced { path, exit_at };
+        traced.sim_exit(steps::Step::Main);
+        traced
+    }
+
+    /// `DFV_SIM_EXIT_AT=main|created|shown` (P4-1, PHASE4_DESIGN 3.1): at that
+    /// step, write the steps line (when traced) and end the process at once:
+    /// the floor of start-up for this exe.
+    fn sim_exit(&self, here: steps::Step) {
+        if self.exit_at != Some(here) {
+            return;
+        }
+        if let Some(p) = &self.path {
+            let list = steps::list();
+            let main = list.first().map_or(f64::NAN, |s| s.t);
+            let name = match here {
+                steps::Step::ShowEnd => "shown",
+                s => s.name(),
+            };
+            let line = trace::steps_line(trace::process_created(), main, Some(name), &steps::json(&list), &steps::show_messages_json());
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+                use std::io::Write;
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+        std::process::exit(0);
+    }
+}
+
+/// What is known before there is a window: the file named, the switches, the
+/// settings; its decoding is under way.
+pub(super) struct Start {
+    traced: Traced,
+    /// The file named on the command line (§2.1).
+    path: Option<PathBuf>,
+    main_entered: f64,
+    process_created: f64,
+    clock: Clock,
+    started: Instant,
+    opener: &'static Opener,
+    cache: &'static cache::Cache,
+    request: Option<Request>,
+    test_mode: bool,
+    test_dpi: Option<u32>,
+    remote: remote::Remote,
+    /// `DFV_TEST_SIZE` (test mode only): the client size asked for.
+    pub(super) test_size: Option<(i32, i32)>,
+    /// The window's place the last time (not with `test_size`).
+    pub(super) saved: Option<placement::Saved>,
+    /// Windows' fade-in is turned off.
+    pub(super) fade_off: bool,
+}
+
+/// `DFV_TEST_SIZE=WxH`: a client size of at least 1 x 1.
+fn test_size() -> Option<(i32, i32)> {
+    let v = std::env::var("DFV_TEST_SIZE").ok()?;
+    let (w, h) = v.trim().split_once(['x', 'X'])?;
+    let (w, h) = (w.trim().parse::<i32>().ok()?, h.trim().parse::<i32>().ok()?);
+    (w > 0 && h > 0 && w <= 16384 && h <= 16384).then_some((w, h))
+}
+
+impl Start {
+    /// Steps 2 and 3 of §3.1: the decode thread at once, then window.ini.
+    pub(super) fn read(traced: Traced, path: Option<PathBuf>) -> Start {
+        let main_entered = trace::now();
+        let clock = Clock::new();
+        let started = Instant::now();
+        // P4-2: the small-PC CPU cap (DFV_SIM_CPU, hidden; one variable read)
+        // before any picture is drawn, a preview included.
+        dfv_engine::budget::apply_sim_cpu();
+        // 2. The decode thread (the opener's), at once.
+        let opener = opener::get();
+        let test_mode = env_is("DFV_TEST", "1");
+        if first::show_variant() == first::Show::Preload {
+            // Show variant c (P4-5): the show's DLLs mapped before it needs them.
+            os::preload();
+        }
+        if test_mode {
+            // DFV_TEST_BAND_MS (test mode only): bands in order, each one late (bands.rs).
+            if let Some(ms) =
+                std::env::var("DFV_TEST_BAND_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&ms| ms > 0 && ms <= 10_000)
+            {
+                opener.set_band_ms(ms);
+            }
+            // DFV_TEST_SPREAD=1 (test mode only): band-by-band pictures of any
+            // size load in the spread order (PHASE4_DESIGN 8.1).
+            if env_is("DFV_TEST_SPREAD", "1") {
+                opener.set_spread(true);
+            }
+            // DFV_TEST_HOLD_RAW=1 (test mode only): a RAW's real decode waits
+            // until the pipe's `hold_raw` releases it, so the preview can be looked at.
+            if env_is("DFV_TEST_HOLD_RAW", "1") {
+                opener.set_hold_raw(true);
+            }
+        }
+        let request = path.as_ref().map(|p| Request {
+            token: opener.want(p.clone()),
+            trigger: Trigger::Argv,
+            file: p.to_string_lossy().into_owned(),
+            at: main_entered,
+        });
+        let process_created = trace::process_created();
+        // 3. window.ini: the place and the fade switch.
+        let settings = placement::read();
+        steps::stamp(steps::Step::Ini);
+        // Decision 7 (2026-12-13): no fade by default. DFV_NO_FADE=0 or
+        // `fade=windows` keeps Windows' fade; DFV_NO_FADE=1 wins over window.ini.
+        let fade_off = if env_is("DFV_NO_FADE", "1") {
+            true
+        } else if env_is("DFV_NO_FADE", "0") {
+            false
+        } else {
+            !settings.fade_on
+        };
+        // The next-picture cache (§9).
+        let prefetch_on = !settings.prefetch_off && !env_is("DFV_NO_PREFETCH", "1");
+        let test_size = if test_mode { test_size() } else { None };
+        // DFV_TEST_DPI=n (test mode only): the layout and fonts at n dpi (the
+        // port of the colour test's QT_SCALE_FACTOR=1.5 run).
+        let test_dpi = if test_mode {
+            std::env::var("DFV_TEST_DPI").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|d| (48..=480).contains(d))
+        } else {
+            None
+        };
+        // The Remote Desktop rule (§12a): one user32 call; DFV_TEST_REMOTE=1
+        // (test mode only) forces it on.
+        let remote = remote::Remote::new(test_mode && env_is("DFV_TEST_REMOTE", "1"));
+        Start {
+            traced,
+            path,
+            main_entered,
+            process_created,
+            clock,
+            started,
+            opener,
+            cache: cache::get(opener, prefetch_on),
+            request,
+            test_mode,
+            test_dpi,
+            remote,
+            test_size,
+            saved: if test_size.is_some() { None } else { settings.saved },
+            fade_off,
+        }
+    }
+
+    /// The viewer's state, before there is a window; the line says
+    /// `Opening …` when a file is named.
+    pub(super) fn make_app(&self) {
+        APP.with(|a| *a.borrow_mut() = Some(App::new(self)));
+        if let Some(p) = &self.path {
+            // `open_path` (1861-1863): drawn once text may be (§3.5).
+            with_app(|a| {
+                a.say(words::opening(&base_name(p)));
+                a.chrome.texts.bar = chrome::LoadBar { visible: true, busy: true, value: 0, phase: 0, still: false };
+            });
+        }
+    }
+
+    /// 5. What the window is titled when it is made.
+    pub(super) fn title(&self) -> String {
+        title(self.path.as_deref())
+    }
+
+    /// The window exists (hidden).
+    pub(super) fn created(&self, win: Win) {
+        let window_created = trace::now();
+        steps::stamp(steps::Step::Created);
+        self.traced.sim_exit(steps::Step::Created);
+        with_app(|a| {
+            a.win = win;
+            a.startup.window_created = window_created;
+        });
+    }
+
+    /// The last before the show. `client`: the client area's size the window
+    /// will have once shown.
+    pub(super) fn before_show(&self, win: Win, client: impl FnOnce() -> (i32, i32)) {
+        if self.test_mode && self.traced.path.is_some() {
+            // The DLLs Windows loads during the show are the difference (P4-1).
+            let m = os::loaded_modules();
+            with_app(|a| a.modules_before_show = Some(m));
+        }
+        // P4-5: the first frame is drawn off this thread while the show runs,
+        // for the client area the window will have once shown.
+        if self.path.is_some() && self.traced.exit_at.is_none() {
+            let (w, h) = client();
+            let dpi = with_app(|a| a.dpi()).unwrap_or(96);
+            let f = first::start(self.opener, first::Target { w, h, dpi }, win, self.started, FIRST_MS);
+            with_app(|a| a.first = f);
+        }
+        if first::lost_variant() == first::Lost::Cloak {
+            // Lost-paint variant b: shown cloaked, uncloaked by the first frame's paint.
+            win.cloak(true);
+            with_app(|a| a.cloaked = true);
+            win.timer(UNCLOAK_TIMER, UNCLOAK_MS);
+        }
+        steps::show_begin();
+    }
+
+    /// The window is on the screen (`activated`: with the keyboard).
+    pub(super) fn shown(&self, win: Win, activated: bool) {
+        let window_shown = trace::now();
+        steps::show_end();
+        self.traced.sim_exit(steps::Step::ShowEnd);
+        with_app(|a| {
+            a.startup.window_shown = window_shown;
+            if !activated {
+                a.activate_pending = true;
+            }
+        });
+        if !activated {
+            win.timer(ACTIVATE_TIMER, ACTIVATE_MS);
+        }
+        // 8. The decode thread may post now; the 30 ms rule from main_entered.
+        self.opener.publish(win);
+        steps::stamp(steps::Step::Published);
+        // P4-5: the first frame, if the `dfv-first` thread has it, presented now.
+        update(win, with_app(|a| a.on_first()));
+        if self.path.is_none() {
+            // The empty canvas is the first frame (§6.6; its text comes with P3-4).
+            update(win, with_app(|a| a.first_frame()));
+        } else {
+            let left = FIRST_MS - self.started.elapsed().as_secs_f64() * 1e3;
+            if left >= 10.0 {
+                win.timer(FIRST_TIMER, left.ceil() as u32);
+            } else {
+                // A timer would come a whole tick late (10 ms at the least,
+                // and Windows' 15.6 ms clock): look now, once the queue's
+                // messages before it are handled.
+                win.timer_now(FIRST_TIMER);
+            }
+        }
+    }
+
+    /// The window is gone and its message loop over.
+    pub(super) fn end(&self) {
+        // A load still running is told to stop; the process ends right after.
+        let tracer = APP.with(|a| a.borrow_mut().take()).and_then(|mut app| {
+            if let Some(p) = app.picture.take() {
+                app.retire_picture(p);
+            }
+            let t = app.tracer.take();
+            // The pictures are left for the OS to free.
+            std::mem::forget(app);
+            t
+        });
+        if let Some(mut t) = tracer {
+            // The steps line (P4-1): every step stamped, after the pictures' lines.
+            t.raw(trace::steps_line(
+                self.process_created,
+                self.main_entered,
+                None,
+                &steps::json(&steps::list()),
+                &steps::show_messages_json(),
+            ));
+            t.finish(Duration::from_millis(500));
+        }
+    }
+}
+
+impl App {
+    /// The viewer as it is before its window exists.
+    fn new(start: &Start) -> App {
+        let path = start.path.as_ref().map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()));
+        App {
+            win: Win::default(),
+            clock: start.clock,
+            startup: Startup { process_created: start.process_created, main_entered: start.main_entered, ..Default::default() },
+            fade_off: start.fade_off,
+            test_mode: start.test_mode,
+            picture: None,
+            open_error: None,
+            opened: None,
+            loaded: None,
+            opener: start.opener,
+            cache: start.cache,
+            hit_after: None,
+            pending_path: path.clone(),
+            paging_from: path,
+            page_key: None,
+            request: start.request.clone(),
+            loaded_note: String::new(),
+            fail_text: None,
+            shot: None,
+            next_seq: 0,
+            arrows: [arrows::Arrow::new(-1), arrows::Arrow::new(1)],
+            arrow_hot: None,
+            arrow_down: None,
+            rest_timer: false,
+            fade_timer: false,
+            in_canvas_last: false,
+            last_pointer: None,
+            pointer_override: None,
+            pointer_real: false,
+            want_dialog: false,
+            drop_on: false,
+            view: View::default(),
+            buf: None,
+            spare: None,
+            layout: Layout::new(0, 0, 96),
+            drawn: Vec::new(),
+            resets_seen: 0,
+            frame_made: false,
+            complete: false,
+            bands_timer: false,
+            first_due: false,
+            first_paint_done: None,
+            full_paint_done: None,
+            last_paint: None,
+            repaint_asked: false,
+            first: None,
+            first_adopted: false,
+            first_miss: "",
+            activate_pending: false,
+            cloaked: false,
+            scale_ms: 0.0,
+            modules: None,
+            modules_before_show: None,
+            mem_peak: Vec::new(),
+            tracer: start.traced.path.clone().map(Tracer::new),
+            test_size: start.test_size,
+            pending_boxes: Vec::new(),
+            boxes: Vec::new(),
+            pipe: false,
+            dumps: 0,
+            drag: None,
+            levels_cleared: 0,
+            full_draws: 0,
+            shifts: 0,
+            fallback_rows: 0,
+            fallback: Vec::new(),
+            last_render_ms: 0.0,
+            pan_log: Vec::new(),
+            chrome: chrome::Chrome::new(),
+            text_ready: false,
+            tracking: false,
+            busy_timer: false,
+            empty_text: None,
+            hovers: 0,
+            regions: region::Regions::default(),
+            region_drawn: false,
+            after_first_done: false,
+            late_boxes: Vec::new(),
+            test_dpi: start.test_dpi,
+            pending_preview: None,
+            waiting: None,
+            preview_rows: Vec::new(),
+            filled: Vec::new(),
+            fill_changed: Vec::new(),
+            coarse_for: None,
+            colour_override: None,
+            full: false,
+            bar: fullscreen::Bar::new(),
+            want_full: false,
+            watch_timer: false,
+            slide_timer: false,
+            foreground_override: false,
+            modal: false,
+            remote: start.remote,
+            scrolls: 0,
+            held_rows: None,
+            rows_presented: None,
+            cap_timer: false,
+            last_tick: None,
+            row_presents: Vec::new(),
+            dpi_seen: None,
+            dpi_changes: 0,
+            taskbar: None,
+            icons: [0, 0],
+            raw_wait: None,
+            raw_waits_done: 0,
+            handoff: None,
+            handoff_seq: 0,
+            tool_wait: None,
+            want_move: None,
+            handoffs_started: 0,
+            handoffs_returned: 0,
+            last_child_exit: None,
+            ctrl_override: false,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Start {
+    /// As `read`, for a test: an opener and a (closed) cache of its own, no
+    /// window.ini, no switches.
+    pub(super) fn of_test(path: Option<PathBuf>) -> Start {
+        let opener: &'static Opener = Box::leak(Box::new(Opener::new()));
+        let main_entered = trace::now();
+        let request = path.as_ref().map(|p| Request {
+            token: opener.want(p.clone()),
+            trigger: Trigger::Argv,
+            file: p.to_string_lossy().into_owned(),
+            at: main_entered,
+        });
+        Start {
+            traced: Traced::default(),
+            path,
+            main_entered,
+            process_created: main_entered,
+            clock: Clock::new(),
+            started: Instant::now(),
+            opener,
+            cache: Box::leak(Box::new(cache::Cache::new(opener, false))),
+            request,
+            test_mode: false,
+            test_dpi: None,
+            remote: remote::Remote { on: false, forced: false, checks: 0 },
+            test_size: None,
+            saved: None,
+            fade_off: true,
+        }
+    }
+}
+
+/// The viewer on a null window, this test thread's until it is dropped. One at
+/// a time: `bands::POSTED` and `PREVIEWS_IN` are the process's.
+#[cfg(test)]
+pub(super) struct Viewer {
+    pub(super) win: Win,
+    _alone: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Viewer {
+    /// The whole start, as `win32::run` does it, with this client area at 96 dpi.
+    pub(super) fn open(path: Option<PathBuf>, client: (i32, i32)) -> Viewer {
+        Viewer::show(path, client, true, || ())
+    }
+
+    /// The same; `showing` is what happens while the system shows the
+    /// window, which then has the keyboard or not (`activated`).
+    pub(super) fn show(path: Option<PathBuf>, client: (i32, i32), activated: bool, showing: impl FnOnce()) -> Viewer {
+        static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let alone = ALONE.lock().unwrap_or_else(|p| p.into_inner());
+        let start = Start::of_test(path);
+        start.make_app();
+        let win = Win::open(client, 96);
+        win.title(&start.title());
+        start.created(win);
+        start.before_show(win, || client);
+        showing();
+        start.shown(win, activated);
+        Viewer { win, _alone: alone }
+    }
+
+    /// The viewer's state, between two events.
+    pub(super) fn app<R>(&self, f: impl FnOnce(&mut App) -> R) -> R {
+        with_app(f).expect("no handler runs")
+    }
+
+    /// The window's messages, until `done`; no longer than 20 s.
+    pub(super) fn until(&self, what: &str, mut done: impl FnMut(&mut App) -> bool) {
+        let limit = Duration::from_secs(20);
+        assert!(self.win.run(limit, || with_app(&mut done) == Some(true)), "never came: {what}");
+    }
+
+    /// Until the picture `name` is loaded and on screen, and nothing waits.
+    pub(super) fn until_shown(&self, name: &str) {
+        self.until(name, |a| {
+            let here = a.picture.as_ref().is_some_and(|p| base_name(&p.store.header().path) == name);
+            here && a.loaded.is_some() && a.complete && a.after_first_done && a.hit_after.is_none()
+        });
+        let win = self.win;
+        assert!(win.run(Duration::from_secs(20), || win.seen(|s| s.posted.is_empty() && s.invalid.is_empty())));
+    }
+
+    /// The viewer is closed, and `dir` goes (its pictures were in use till now).
+    pub(super) fn end(self, dir: PathBuf) {
+        drop(self);
+        for _ in 0..200 {
+            if std::fs::remove_dir_all(&dir).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("something still has {} open", dir.display());
+    }
+
+    /// The colour the window shows at client (x, y): red, green, blue.
+    pub(super) fn colour_at(&self, x: i32, y: i32) -> [u8; 3] {
+        self.win.seen(|s| {
+            let px = s.shown.as_ref().expect("a frame shown");
+            let i = (y as usize * s.client.0 as usize + x as usize) * 4;
+            [px[i + 2], px[i + 1], px[i]]
+        })
+    }
+}
+
+#[cfg(test)]
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        // Its threads' messages are refused from here on.
+        self.win.gone();
+        if let Some(mut app) = APP.with(|a| a.borrow_mut().take()) {
+            app.cache.drop_all();
+            if let Some(p) = app.picture.take() {
+                app.retire_picture(p);
+            }
+        }
+        super::bands::POSTED.store(false, std::sync::atomic::Ordering::Release);
+        super::PREVIEWS_IN.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+}
+
+/// A folder of the test's own with the pictures named, each `w` x `h` of one
+/// colour (TIFF, not compressed: read by the engine itself).
+#[cfg(test)]
+pub(super) fn pictures(test: &str, of: &[(&str, u32, u32, [u8; 3])]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("dfv-null-{test}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for &(name, w, h, colour) in of {
+        let mut t = b"II*\0\x08\0\0\0\x09\0".to_vec();
+        let mut tag = |id: u16, kind: u16, n: u32, v: u32| {
+            t.extend([id.to_le_bytes(), kind.to_le_bytes()].concat());
+            t.extend([n.to_le_bytes(), v.to_le_bytes()].concat());
+        };
+        // The bits' three numbers are at 122, after the tags; the rows at 128.
+        tag(256, 4, 1, w);
+        tag(257, 4, 1, h);
+        tag(258, 3, 3, 122);
+        tag(259, 3, 1, 1);
+        tag(262, 3, 1, 2);
+        tag(273, 4, 1, 128);
+        tag(277, 3, 1, 3);
+        tag(278, 4, 1, h);
+        tag(279, 4, 1, w * h * 3);
+        t.extend([0, 0, 0, 0, 8, 0, 8, 0, 8, 0]);
+        assert_eq!(t.len(), 128);
+        t.extend(colour.repeat((w * h) as usize));
+        std::fs::write(dir.join(name), t).unwrap();
+    }
+    dir
+}

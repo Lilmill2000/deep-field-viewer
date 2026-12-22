@@ -6,8 +6,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use dfv_engine::{plain_words, Doing, Error};
-use windows::Win32::Graphics::Gdi::UpdateWindow;
-use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
 
 use super::opener::Trigger;
 use super::render::{BackBuffer, Rect};
@@ -33,13 +31,6 @@ impl App {
             .put("values", format!("[{}]", t.values.iter().map(|v| js(v)).collect::<Vec<_>>().join(",")))
             .put("icon", opt_str(t.icon.as_ref().map(|p| p.to_string_lossy().into_owned()).as_deref()));
         o.line()
-    }
-
-    fn window_title(&self) -> String {
-        let mut buf = [0u16; 1024];
-        // SAFETY: our own window and a buffer to write into.
-        let n = unsafe { GetWindowTextW(self.hwnd, &mut buf) }.max(0) as usize;
-        String::from_utf16_lossy(&buf[..n.min(buf.len())])
     }
 
     /// One test-pipe request, answered on the window's thread (§15.1).
@@ -93,7 +84,7 @@ impl App {
                     }
                     None => "null".into(),
                 };
-                let (cw, ch) = render::client_size(self.hwnd);
+                let (cw, ch) = self.win.client();
                 let boxes: Vec<&str> = self.boxes.iter().map(|(t, _)| t.as_str()).collect();
                 let at: Vec<String> = self.boxes.iter().map(|(_, t)| num(*t)).collect();
                 let time = |t: Option<f64>| t.map_or_else(|| "null".into(), num);
@@ -116,7 +107,7 @@ impl App {
                     .put("status", rect(self.layout.status))
                     .put("client", format!("[{cw},{ch}]"))
                     .put("dpi", self.dpi().to_string())
-                    .put("title", js(&self.window_title()))
+                    .put("title", js(&self.win.title_now()))
                     .put("frame_made", self.frame_made.to_string())
                     .put("first_by", js(if self.first_adopted { "thread" } else { "window" }))
                     .put("first_miss", js(self.first_miss))
@@ -317,10 +308,10 @@ impl App {
                     .put("ys", format!("[{}]", b.ys.iter().map(|y| y.to_string()).collect::<Vec<_>>().join(",")))
                     .put("tips", format!("[{}]", self.chrome.bar_tips.iter().map(|r| rect(*r)).collect::<Vec<_>>().join(",")));
                 let presents: Vec<String> = self.row_presents.iter().map(|t| num(*t)).collect();
-                o.put("full_screen", self.full.is_some().to_string())
+                o.put("full_screen", self.full.to_string())
                     .put("bar", bar.line())
-                    .put("toolbar_visible", (self.full.is_none() && self.layout.toolbar.h > 0).to_string())
-                    .put("status_visible", (self.full.is_none() && self.layout.status.h > 0).to_string())
+                    .put("toolbar_visible", (!self.full && self.layout.toolbar.h > 0).to_string())
+                    .put("status_visible", (!self.full && self.layout.status.h > 0).to_string())
                     .put("watching", self.watch_timer.to_string())
                     .put("foreground", self.is_foreground().to_string())
                     .put("remote", self.remote.on.to_string())
@@ -354,10 +345,7 @@ impl App {
                     _ => None,
                 };
                 self.redraw();
-                // SAFETY: our own window.
-                unsafe {
-                    let _ = UpdateWindow(self.hwnd);
-                }
+                self.win.update();
                 "{\"ok\":true}".into()
             }
             Op::SetView { fit, zoom, pan } => {
@@ -373,10 +361,7 @@ impl App {
                         v.pan_by(pan.0, pan.1, g);
                     }
                 });
-                // SAFETY: our own window.
-                unsafe {
-                    let _ = UpdateWindow(self.hwnd);
-                }
+                self.win.update();
                 "{\"ok\":true}".into()
             }
             Op::ColourTime { w, h, reps } => {
