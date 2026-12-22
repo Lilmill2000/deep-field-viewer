@@ -29,6 +29,7 @@ mod tall;
 pub mod tone;
 pub(crate) mod view;
 pub(crate) mod libtiff;
+pub(crate) mod rich;
 mod vips;
 /// The `how` of a TIFF Python reads with libvips (`tiff/vips.rs`).
 pub use vips::HOW as VIPS_HOW;
@@ -41,10 +42,11 @@ use std::sync::{Arc, Mutex};
 use crate::budget::Budget;
 use crate::error::Error;
 use crate::first_look::{open_failed, read_failed};
+use crate::how;
 use crate::mapped::Mapped;
 use crate::messages;
 use crate::sniff::Kind;
-use crate::store::{Fill, Header, Plan};
+use crate::store::{Fill, Header, Plan, Whole};
 use crate::{sane_ppi, BAND};
 
 use ifd::{FileSource, Ifd, IfdError, Numbers, Source};
@@ -429,7 +431,8 @@ fn facts(p: &Page) -> Facts {
         5 => 4,
         _ => 1,
     };
-    let alpha = p.extrasamples.iter().position(|&e| e == 1 || e == 2).map(|i| colours + i as u64);
+    // (A damaged file may name one that no pixel has.)
+    let alpha = p.extrasamples.iter().position(|&e| e == 1 || e == 2).map(|i| colours + i as u64).filter(|&a| a < p.spp);
     let premultiplied = alpha.is_some_and(|a| p.extrasamples[(a - colours) as usize] == 1);
     let bits = p.bits;
     let dtype = samples::dtype(p.sampleformat, bits);
@@ -633,8 +636,9 @@ fn spec_for(p: &Page, dt: Dtype, bits: u64, spp: usize) -> Result<Spec, String> 
     }
     let predictor = if codec == Codec::None { 1 } else { p.predictor };
     match predictor {
-        1 => {}
-        2 if dt.num != Num::F => {}
+        // (2 on floats: their bits as whole numbers, as libtiff has it and
+        // libvips writes them.)
+        1 | 2 => {}
         3 if dt.num == Num::F => {}
         n => return Err(format!("predictor {n} on {bits}-bit samples is not read yet")),
     }
@@ -710,37 +714,55 @@ fn tiff_plan(src: &FileSource, p: &Page, f: &Facts, header: &mut Header, budget:
     let (colours, alpha) = (f.colours as usize, f.alpha.map(|a| a as usize));
     header.streamable = f.vips_ok;
     let depth = depth_words(bits, dt);
+    let premultiplied = f.premultiplied;
+    let converts = move |stretch| Convert::new(dt, bits, spp, colours, alpha, premultiplied, stretch);
+    // Whether the decoded samples are the picture already.
+    let plain = !wide && converts(None).plain();
+    // Before `opening` bytes are taken only to open the file: a look ends here,
+    // unless they are few. (Many files may be looked at at once.)
+    let look_at = |opening: u128, scratch: u128, band_h: u32| {
+        const FEW: u128 = 1 << 20;
+        if opening <= FEW {
+            return Ok(());
+        }
+        let bytes = how::long(opening.max(w as u128 * h as u128 * 3));
+        let (width, height, tasks) = (w as u32, h as u32, (h as u32).div_ceil(band_h));
+        how::takes(how::Decodes { width, height, bytes, scratch: how::long(scratch), tasks, spreads: true }).map_err(NoPlan::Error)
+    };
 
     // Stored as plain numbers in one run: read with plain file reads (imaging.py:968-986).
-    let raw = spec.is_some_and(|s| s.codec == Codec::None);
+    // (With its bits the other way round it is one strip after another.)
+    let raw = spec.is_some_and(|s| s.codec == Codec::None && !s.reverse);
     if raw && !p.tiled() && p.predictor == 1 && bits == dt.size as u64 * 8 && contiguous(p) {
         let offset = p.offsets[0];
         let need = offset as u128 + h as u128 * w as u128 * spp as u128 * dt.size as u128;
         if need > size as u128 {
             return Err(NoPlan::Error(Error::damaged(messages::incomplete("TIFF", size, need))));
         }
+        let scratch = if plain {
+            0
+        } else {
+            BAND as u128 * w as u128 * spp.max(3) as u128 * if wide { 24 } else { 4 }
+        };
         let stretch = if wide {
+            let step = sample_step(h, w, f.colours) as u64;
+            look_at(h.div_ceil(step) as u128 * w.div_ceil(step) as u128 * f.colours as u128 * STRETCHED, scratch, BAND)?;
             let sample = raw_sample(src, offset, w, h, spp, colours, dt, p.little)
                 .map_err(|e| NoPlan::Later(format!("its pixels can't be sampled ({e})")))?;
             Some(tone::tiff_stretch(sample, dt))
         } else {
             None
         };
-        let convert = Convert::new(dt, bits, spp, colours, alpha, f.premultiplied, stretch);
+        let convert = converts(stretch);
         header.band_h = BAND;
         header.how = format!("{depth}{HOW_RAW}");
-        if roads.view && convert.plain() && dt.size == 1 && spp == 3 {
+        if roads.view && plain && dt.size == 1 && spp == 3 {
             // The samples are the frame's already: shown from the mapping
             // (PHASE4_DESIGN 6.1). A file that can't be mapped so is read.
             if let Some(view) = Mapped::open_view(&header.file).and_then(|m| view::View::new(m, offset, w as u32, h as u32)) {
                 return Ok(Plan::View { view: Box::new(view) });
             }
         }
-        let scratch = if convert.plain() {
-            0
-        } else {
-            BAND as u128 * w as u128 * spp.max(3) as u128 * if wide { 24 } else { 4 }
-        };
         let fill = RawRows {
             file: header.file.clone(),
             offset,
@@ -816,14 +838,13 @@ fn tiff_plan(src: &FileSource, p: &Page, f: &Facts, header: &mut Header, budget:
         tiled: p.tiled(),
         spec,
     };
-    let premultiplied = f.premultiplied;
-    let by = move |stretch| Convert::new(dt, bits, spp, colours, alpha, premultiplied, stretch);
-    let colour = if wide { tall::Colour::Stretched(colours, Box::new(move |s| by(Some(s)))) } else { tall::Colour::Known(by(None)) };
     header.band_h = band_h as u32;
     header.how = format!("{depth}{} TIFF", compression_name(p.compression));
+    let colour = if wide { tall::Colour::Stretched(colours, Box::new(move |s| converts(Some(s)))) } else { tall::Colour::Known(converts(None)) };
     let pieces = match tall::Tall::new(pieces, colour, header, budget) {
         Err(pieces) => pieces,
         Ok((tall, scratch)) => {
+            look_at(tall.opening(), scratch + tall.holds() as u128, h as u32)?;
             tall.try_first().map_err(|words| match &words[..] {
                 jpeg::NO_ROOM => NoPlan::Error(Error::memory(messages::NO_MEMORY_TO_READ)),
                 _ => NoPlan::Python(format!("its first piece can't be decoded ({words})")),
@@ -831,6 +852,35 @@ fn tiff_plan(src: &FileSource, p: &Page, f: &Facts, header: &mut Header, budget:
             return Ok(Plan::Whole { decode: Box::new(tall), scratch });
         }
     };
+    let listed = pieces.offsets.len().min(pieces.counts.len());
+    let first = pieces.counts[..listed].iter().position(|&n| n != 0);
+    let piece = seg_h as u128 * piece_w as u128 * spp as u128 * dt.size as u128;
+    let mut scratch = piece * if plain { 1 } else if wide { 4 } else { 2 };
+    if let (Some(page), Some(first)) = (spec.jpeg, first) {
+        // Python's figure is libjpeg's decoded piece; the engine's decoders
+        // need more of their own (the two stages hold the whole piece's
+        // coefficients), counted from the first piece's header. A strip
+        // that is a band's rows already is decoded straight into them,
+        // with no piece of its own (`Strips::fill`'s `direct`).
+        let (_, _, rows, cols) = pieces.shape(first);
+        let mut read = Vec::new();
+        let first_bytes = pieces.bytes(first, &mut read).map_err(NoPlan::Error)?;
+        let extra = jpeg::extra_memory(page, first_bytes, rows, cols) as u128;
+        let direct = !p.tiled() && plain && band_h % seg_h == 0;
+        let own = if direct { 0 } else { scratch };
+        scratch = scratch.max(own + extra);
+    }
+    if let (Codec::Lzma, Some(first)) = (spec.codec, first) {
+        // Each task's decoder, with the dictionary the pieces ask for.
+        scratch += strips::lzma_memory(pieces.bytes(first, &mut Vec::new()).map_err(NoPlan::Error)?) as u128;
+    }
+    let largest = pieces.counts[..listed].iter().copied().max().unwrap_or(0).min(size) as u128;
+    if reads {
+        // Each task's buffer for the piece's bytes, as large as the largest.
+        scratch += largest;
+    }
+    let samples = if wide { pieces.sampled(colours) as u128 * STRETCHED } else { 0 };
+    look_at(scratch.max(piece * 2) + samples, scratch, band_h as u32)?;
     let stretch = if wide {
         let sample = pieces.sample(colours).map_err(|e| match e {
             // `sample()` raises in `_tiff_plan`: the next reader is asked.
@@ -842,10 +892,9 @@ fn tiff_plan(src: &FileSource, p: &Page, f: &Facts, header: &mut Header, budget:
     } else {
         None
     };
-    let fill = Strips { pieces, convert: by(stretch) };
+    let fill = Strips { pieces, convert: converts(stretch) };
     // Make sure the first listed piece decodes before committing to the plan.
-    let listed = fill.pieces.offsets.len().min(fill.pieces.counts.len());
-    if let (false, Some(first)) = (wide, fill.pieces.counts[..listed].iter().position(|&n| n != 0)) {
+    if let (false, Some(first)) = (wide, first) {
         let mut read = Vec::new();
         let piece = fill.pieces.bytes(first, &mut read).map_err(NoPlan::Error)?;
         let (_, _, rows, cols) = fill.pieces.shape(first);
@@ -864,32 +913,12 @@ fn tiff_plan(src: &FileSource, p: &Page, f: &Facts, header: &mut Header, budget:
             return Err(NoPlan::Python(format!("its first piece can't be decoded ({words})")));
         }
     }
-    let piece = seg_h as u128 * piece_w as u128 * spp as u128 * dt.size as u128;
-    let mut scratch = piece * if fill.convert.plain() { 1 } else if wide { 4 } else { 2 };
-    if let (Some(page), Some(first)) = (spec.jpeg, fill.pieces.counts[..listed].iter().position(|&n| n != 0)) {
-        // Python's figure is libjpeg's decoded piece; the engine's decoders
-        // need more of their own (the two stages hold the whole piece's
-        // coefficients), counted from the first piece's header. A strip
-        // that is a band's rows already is decoded straight into them,
-        // with no piece of its own (`Strips::fill`'s `direct`).
-        let (_, _, rows, cols) = fill.pieces.shape(first);
-        let mut read = Vec::new();
-        let first_bytes = fill.pieces.bytes(first, &mut read).map_err(NoPlan::Error)?;
-        let extra = jpeg::extra_memory(page, first_bytes, rows, cols) as u128;
-        let direct = !p.tiled() && fill.convert.plain() && band_h % seg_h == 0;
-        let own = if direct { 0 } else { scratch };
-        scratch = scratch.max(own + extra);
-    }
-    if let (Codec::Lzma, Some(first)) = (spec.codec, fill.pieces.counts[..listed].iter().position(|&n| n != 0)) {
-        // Each task's decoder, with the dictionary the pieces ask for.
-        scratch += strips::lzma_memory(fill.pieces.bytes(first, &mut Vec::new()).map_err(NoPlan::Error)?) as u128;
-    }
-    if reads {
-        // Each task's buffer for the piece's bytes, as large as the largest.
-        scratch += fill.pieces.counts[..listed].iter().copied().max().unwrap_or(0).min(size) as u128;
-    }
     Ok(Plan::Bands { fill: Box::new(fill), scratch })
 }
+
+/// What a value that the stretch looks at takes: `raw_sample` or
+/// `Pieces::sample`, the finite ones of it, and a step's workings.
+const STRETCHED: u128 = 24;
 
 /// The raw path's sample for `tiff_stretch` (imaging.py:973-975): every
 /// `step`-th row and column, the colour samples.
@@ -1081,6 +1110,19 @@ impl Spec {
         out: &mut [u8],
         warn: &mut Option<String>,
     ) -> Result<(usize, usize), String> {
+        self.decode_by(data, rows, cols, scratch, out, |data, out| self.codec_decode(data, out, warn))
+    }
+
+    /// [`Spec::decode`], with `codec` for the codec alone.
+    fn decode_by(
+        &self,
+        data: &[u8],
+        rows: usize,
+        cols: usize,
+        scratch: &mut Vec<u8>,
+        out: &mut [u8],
+        codec: impl FnOnce(&[u8], &mut [u8]) -> Result<usize, String>,
+    ) -> Result<(usize, usize), String> {
         if let Some(page) = self.jpeg {
             let total = self.samples_len(rows, cols);
             jpeg::decode(page, data, rows, cols, scratch, &mut out[..total])?;
@@ -1100,7 +1142,7 @@ impl Spec {
         let total = self.samples_len(rows, cols);
         let out = &mut out[..total];
         if !self.in_two_steps() {
-            let n = self.codec_decode(data, out, warn)?;
+            let n = codec(data, out)?;
             out[n..].fill(0);
             self.finish(n, rows, cols, &mut [], out);
             return Ok((n, expected));
@@ -1113,7 +1155,7 @@ impl Spec {
             scratch.resize(total, 0);
         }
         let room = &mut scratch[..total];
-        let n = self.codec_decode(data, room, warn)?;
+        let n = codec(data, room)?;
         room[n..].fill(0);
         self.finish(n, rows, cols, room, out);
         Ok((n, expected))
@@ -1357,6 +1399,20 @@ impl Pieces {
         }
     }
 
+    /// The pieces `sample` takes: up to 64 of those that are stored, spread evenly.
+    fn few(&self) -> Vec<usize> {
+        let n = self.offsets.len().min(self.counts.len());
+        let listed = || (0..n).filter(|&i| self.counts[i] != 0);
+        let last = (listed().count() as u64).saturating_sub(1);
+        let mut at = (0..64u64).map(|k| ((k * last) as f64 / 63.0).round_ties_even() as usize).peekable();
+        let taken = |&(nth, _): &(usize, usize)| {
+            let taken = at.peek() == Some(&nth);
+            while at.next_if_eq(&nth).is_some() {}
+            taken
+        };
+        listed().enumerate().filter(taken).map(|(_, i)| i).collect()
+    }
+
     /// `_tiff_plan`'s `sample()` (imaging.py:1012-1022): values from up to
     /// 64 pieces spread evenly over the picture, each piece cut to the
     /// picture and stepped through so that about 2,000,000 values come back.
@@ -1389,18 +1445,10 @@ impl Pieces {
         }
     }
 
-    /// The pieces that are sampled.
-    fn few(&self) -> std::collections::BTreeSet<usize> {
-        let n = self.offsets.len().min(self.counts.len());
-        let listed: Vec<usize> = (0..n).filter(|&i| self.counts[i] != 0).collect();
-        let mut few = std::collections::BTreeSet::new();
-        if !listed.is_empty() {
-            for k in 0..64u64 {
-                let at = ((k * (listed.len() as u64 - 1)) as f64 / 63.0).round_ties_even() as usize;
-                few.insert(listed[at]);
-            }
-        }
-        few
+    /// How many values `sample` gives, at most.
+    fn sampled(&self, colours: usize) -> usize {
+        let all = self.few().len() * self.seg_h as usize * self.piece_w.min(self.width) as usize * colours;
+        all / (all / 2_000_000).max(1)
     }
 
     /// The values taken from piece `i`, one of `few`, decoded to `buf`.
@@ -1632,6 +1680,40 @@ impl Fill for Strips {
     }
 }
 
+/// Whether the file has a page after its first. (Smaller ones of the same
+/// picture don't count.)
+pub(crate) fn more_pages(file: &Path) -> bool {
+    /// More than any picture has sizes.
+    const LOOKED_AT: usize = 64;
+    let Ok(fh) = File::open(file) else { return false };
+    let Ok(meta) = fh.metadata() else { return false };
+    let src = FileSource { file: fh, size: meta.len() };
+    let Ok(lay) = ifd::layout(&src) else { return false };
+    let mut at = ifd::first_ifd(&src, lay).ok();
+    for _ in 0..LOOKED_AT {
+        let Some(next) = at.and_then(|page| page.next.filter(|&n| n != page.offset)) else { return false };
+        let page = ifd::first_ifd(&src, ifd::Layout { first: next, ..lay }).ok();
+        if page.as_ref().is_some_and(|page| !reduced(page, &src)) {
+            return true;
+        }
+        at = page;
+    }
+    false
+}
+
+/// Whether a page is another's picture made smaller: NewSubfileType's bit 0,
+/// or the old SubfileType 2.
+fn reduced(page: &Ifd, src: &dyn Source) -> bool {
+    let one = |tag: u16| match page.numbers(src, tag) {
+        Ok(Numbers::Whole(v)) if v.len() == 1 => v[0],
+        _ => 0,
+    };
+    match one(254) {
+        0 => one(255) == 2,
+        new => new & 1 != 0,
+    }
+}
+
 // -- plain_tiff ---------------------------------------------------------------------------
 
 /// `formats._plain_tiff` (formats.py:1272-1281): whether a TIFF is one
@@ -1663,12 +1745,7 @@ pub fn plain_tiff_in(src: &dyn Source) -> bool {
         if present(330) && first.entry(330).is_some_and(|e| e.count > 0) {
             return Some(false);
         }
-        // NewSubfileType bit 0, or the old SubfileType 2 ("reduced image").
-        let mut subfile = whole(254).and_then(|v| (v.len() == 1).then(|| v[0])).unwrap_or(0);
-        if subfile == 0 && whole(255).is_some_and(|v| v.len() == 1 && v[0] == 2) {
-            subfile = 1;
-        }
-        if subfile & 1 != 0 {
+        if reduced(&first, src) {
             return Some(false);
         }
         if present(50706) {

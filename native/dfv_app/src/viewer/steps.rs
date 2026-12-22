@@ -519,16 +519,19 @@ mod tests {
             while ((thread_cycles(at) - from) as f64) < 0.4 * hz {
                 n = std::hint::black_box((0..200_000).fold(n, |n, i| n.wrapping_mul(6364136223846793005).wrapping_add(i)));
             }
+            // (To list the threads is work too: 100 ms where many programs run.)
+            let worked = thread_cpu(at).unwrap();
             let listed = threads_now().into_iter().find(|t| t.0 == id).unwrap();
-            (thread_cpu(at).unwrap(), listed)
+            (worked, listed, thread_cpu(at).unwrap())
         });
-        let ((user, kernel), listed) = work.unwrap().join().unwrap();
+        let ((user, kernel), listed, end) = work.unwrap().join().unwrap();
         let all = process_cpu();
-        println!("a thread: {user:.3} + {kernel:.3} s; {listed:?}; the process: {all:?} after {start:?}");
+        println!("a thread: {user:.3} + {kernel:.3} s; {listed:?}; at its end {end:?}; the process: {all:?} after {start:?}");
         // (Counted in ticks of 10 ms, on Windows of 16.)
         assert!((user + kernel - 0.4).abs() < 0.08 && user > 0.3, "{user} {kernel}");
-        assert!((listed.2 - user).abs() < 0.04 && (listed.3 - kernel).abs() < 0.04 && listed.1 == "dfv-work", "{listed:?}");
-        assert!((all.0 + all.1 - start.0 - start.1 - 0.4).abs() < 0.08, "{start:?} {all:?}");
+        let between = |n: f64, from: f64, to: f64| n > from - 0.02 && n < to + 0.02;
+        assert!(between(listed.2, user, end.0) && between(listed.3, kernel, end.1) && listed.1 == "dfv-work", "{listed:?} {end:?}");
+        assert!((all.0 + all.1 - start.0 - start.1 - end.0 - end.1).abs() < 0.08, "{start:?} {all:?} {end:?}");
     }
 
     #[test]

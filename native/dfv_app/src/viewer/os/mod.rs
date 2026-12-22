@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 
 mod ask;
-#[cfg(test)]
+#[cfg(any(test, unix))]
 pub mod null;
 #[cfg(test)]
 mod null_tests;
@@ -44,6 +44,10 @@ pub mod mac;
 #[cfg(target_os = "macos")]
 pub mod mac_present;
 #[cfg(target_os = "macos")]
+mod mac_sys;
+#[cfg(all(test, target_os = "macos"))]
+mod mac_tests;
+#[cfg(target_os = "macos")]
 pub mod mac_text;
 
 pub use ask::{Answer, Ask, Buttons, Filter};
@@ -73,11 +77,10 @@ pub use dialogs::ask;
 #[cfg(all(unix, not(test)))]
 #[allow(unused_imports)] // (until V9)
 pub use shell::{open_with_default, reveal};
-// (`self`: the crate has the same name.)
 #[cfg(unix)]
-pub use self::winit::run;
+pub use winit::run;
 #[cfg(all(unix, not(test)))]
-pub use self::winit::{loaded_modules, preload, probe, Paint, Win};
+pub use winit::{loaded_modules, preload, Paint, Win};
 
 #[cfg(all(target_os = "linux", not(test)))]
 pub use linux::{dirs, give_way};

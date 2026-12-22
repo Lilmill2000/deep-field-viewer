@@ -19,6 +19,7 @@ mod container;
 mod convert;
 mod inflate;
 mod pipe;
+pub(crate) mod rich;
 mod rows;
 mod store;
 mod unfilter;
@@ -35,7 +36,6 @@ use pipe::{Band, ChunkSource, SerialSource, Tuning, Watch};
 use rows::{Conv, Target};
 use std::cell::Cell;
 use std::ffi::{c_char, c_void, CStr};
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
@@ -132,7 +132,7 @@ thread_local! {
     static LAST_UNITS: Cell<u64> = const { Cell::new(0) };
 }
 
-enum Source {
+pub(crate) enum Source {
     Path(PathBuf),
     Mem(*const u8, usize),
 }
@@ -148,7 +148,7 @@ impl Source {
         Ok(Source::Path(PathBuf::from(name)))
     }
 
-    fn mem(data: *const u8, len: usize) -> Result<Source, Fail> {
+    pub(crate) fn mem(data: *const u8, len: usize) -> Result<Source, Fail> {
         if data.is_null() || len > isize::MAX as usize {
             return Err(Fail::args("PNG: the file pointer is NULL or the length is impossible"));
         }
@@ -165,11 +165,11 @@ impl Source {
                 let f = std::fs::File::open(p).map_err(|e| Fail::new(ERR_IO, format!("{}: {e}", p.display())))?;
                 let len = f.metadata().map(|m| m.len()).unwrap_or(0);
                 let b: Box<dyn ReadSeek> = Box::new(f);
-                Ok((BufReader::with_capacity(256 << 10, b), len))
+                Ok((Input::new(b, 256 << 10).map_err(fail)?, len))
             }
             Source::Mem(p, n) => {
                 let b: Box<dyn ReadSeek> = Box::new(RawCursor::new(*p, *n));
-                Ok((BufReader::with_capacity(64 << 10, b), *n as u64))
+                Ok((Input::new(b, 64 << 10).map_err(fail)?, *n as u64))
             }
         }
     }
@@ -222,9 +222,13 @@ unsafe fn probe(src: &Source, info: *mut PngProbe) -> Result<i32, Fail> {
 struct Job {
     out: *mut u8,
     stride: isize,
+    /// Bytes from a pixel to the next: see `rows::Target`.
+    step: isize,
     width: usize,
     height: usize,
     page: [u8; 3],
+    /// Not RGB on the page, but all that the file holds (rich.rs).
+    more: Option<rich::PngMore>,
     threads: i32,
     band_rows: i32,
     watch: Watch,
@@ -260,12 +264,17 @@ unsafe fn decode(src: &Source, job: &Job, done: &mut u32) -> Result<bool, Fail> 
     if src_len > 0 && h.row_bytes(job.width) as u64 + 1 > src_len.saturating_mul(MOST_INFLATION) {
         return Err(fail(Error::Truncated));
     }
-    let conv = Conv::new(&h, job.page, job.level).map_err(fail)?;
+    let conv = match job.more {
+        None => Conv::new(&h, job.page, job.level),
+        Some(more) => Conv::rich(&h, more),
+    }
+    .map_err(fail)?;
     let unf = Unfilter::new(job.level);
     let total = h.inflated_size();
     let target = Target {
         dst: job.out,
         stride: job.stride,
+        step: job.step,
         band: if job.band_rows <= 0 { usize::MAX } else { job.band_rows as usize },
         watch: &job.watch,
     };
@@ -288,7 +297,7 @@ unsafe fn decode(src: &Source, job: &Job, done: &mut u32) -> Result<bool, Fail> 
     let idat = IdatReader::new(r, h.first_idat_len, check);
     LAST_UNITS.with(|u| u.set(0));
     // (before any task is started on the pool: see rows::Scratch)
-    let scratch = rows::Scratch::new(&h, &conv).map_err(fail)?;
+    let scratch = rows::Scratch::new(&h, &conv, &target).map_err(fail)?;
     if threads < 2 || total < par_min || crate::pool::in_callback() {
         let s = knob(knobs.serial_seg, 128 << 10).max(128);
         let store = Arc::new(Store::new(s, 0, Feeder::new(idat, s), true));
@@ -376,9 +385,11 @@ unsafe fn decode_call(
         let job = Job {
             out,
             stride,
+            step: 3,
             width,
             height,
             page: [(page >> 16) as u8, (page >> 8) as u8, page as u8],
+            more: None,
             threads,
             band_rows,
             watch: Watch::new(cancel as *const AtomicI32, band, user),

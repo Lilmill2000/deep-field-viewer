@@ -323,7 +323,8 @@ fn a_look_ends_before_windows_codec_decodes() {
     assert_eq!(told(&path), (5202, 3464, 0));
     let tail = temp("photo_tail.heic");
     fs::write(&tail, [fs::read(&path).unwrap(), vec![0; 4]].concat()).unwrap();
-    assert_eq!(told(&tail), (5202, 3464, 6));
+    // (Six, and the 60 MB that Windows' codec takes for itself.)
+    assert_eq!(told(&tail), (5202, 3464, 9));
     let _ = fs::remove_file(&tail);
 }
 

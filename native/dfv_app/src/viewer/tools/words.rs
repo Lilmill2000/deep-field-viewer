@@ -81,6 +81,11 @@ pub const COLOUR: &str = "Colour";
 pub const COLOURS: [&str; 2] = ["Auto (keep sRGB / Adobe RGB)", "Convert to sRGB"];
 pub const LINEAR: &str = "Linear-light shrinking";
 pub const ABOUT: &str = "?";
+/// Not 1.1.0's, and hidden until item M2.
+pub const NO_LOCATION: &str = "Remove location";
+pub const NO_LOCATION_TIP: &str = "Leave out where the picture was taken; all else that the camera noted stays in the file";
+pub const NO_DETAILS: &str = "Remove all details";
+pub const NO_DETAILS_TIP: &str = "Leave out all that the camera and other programs noted: place, date, camera, title, copyright";
 /// The tip of the tick box and of its "?". (Its first line was bold.)
 pub const LINEAR_HELP: &str = "Linear-light shrinking\n\n\
     Only matters when the export is smaller than the box: each new pixel is then an average of several of the \

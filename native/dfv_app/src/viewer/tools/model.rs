@@ -70,6 +70,10 @@ pub struct Model {
     pub linear: bool,
     pub thirds: bool,
     pub safe: bool,
+    /// Leave out of the file where the picture was taken, and with `no_details`
+    /// everything else that is told beside it (6.4).
+    pub no_location: bool,
+    pub no_details: bool,
 }
 
 impl Default for Model {
@@ -91,6 +95,8 @@ impl Default for Model {
             linear: false,
             thirds: false,
             safe: false,
+            no_location: false,
+            no_details: false,
         }
     }
 }
@@ -202,7 +208,7 @@ impl Model {
     }
 }
 
-/// `[export]` in window.ini, under 1.1.0's own names.
+/// `[export]` in window.ini, under 1.1.0's own names; it had no "remove_...".
 impl Model {
     pub fn settings(&self) -> Vec<(String, String)> {
         let mut all = vec![
@@ -213,11 +219,18 @@ impl Model {
             all.push((format!("quality/{key}"), quality.to_string()));
             all.push((format!("lossless/{key}"), lossless.to_string()));
         }
+        all.push(("remove_location".into(), self.no_location.to_string()));
+        all.push(("remove_details".into(), self.no_details.to_string()));
         all
     }
 
     /// One line of it, read. What makes no sense (any more) is left out.
     pub fn restore(&mut self, name: &str, value: &str) {
+        match name {
+            "remove_location" => return self.no_location = value.parse().unwrap_or(self.no_location),
+            "remove_details" => return self.no_details = value.parse().unwrap_or(self.no_details),
+            _ => {}
+        }
         let (what, key) = name.split_once('/').unwrap_or((name, value));
         let Some(format) = offered().into_iter().find(|f| f.key == key) else { return };
         let (quality, lossless) = self.quality(format);

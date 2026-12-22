@@ -136,8 +136,8 @@ impl BackBuffer {
         unsafe { std::slice::from_raw_parts_mut(self.bits, self.stride() * self.h as usize) }
     }
 
-    /// The same, only to read.
-    #[cfg(not(windows))]
+    /// The same, only to read (for macOS' layer).
+    #[cfg(target_os = "macos")]
     pub fn bytes(&self) -> &[u8] {
         // SAFETY: as in `pixels`; nobody writes while this is borrowed.
         unsafe { std::slice::from_raw_parts(self.bits, self.stride() * self.h as usize) }
