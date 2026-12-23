@@ -107,6 +107,11 @@ fn a_heic_windows_cannot_read_gets_pythons_words() {
     let err = Store::open(&fixture::dir().join(name), fixture::PLENTY).err().expect("refused");
     assert_eq!(err.kind, ErrorKind::Unreadable, "{err:?}");
     assert!(!err.needs_fallback && !err.final_, "{err:?}");
+    let have = wic::HEIF_PACKAGES.map(|(package, _)| wic::store_package(package));
+    if have != [Some(true); 2] {
+        assert_eq!(err.reason, messages::heic_unreadable(&have, &wic::HEIF_PACKAGES.map(|(_, name)| name)));
+        return println!("this Windows has no HEIF and HEVC extensions: skipped");
+    }
     assert_eq!(err.reason, reason);
     assert_eq!(err.said.len(), 1, "{err:?}");
     assert!(said.contains(&err.said[0].as_str()), "{:?} is not one of Python's {said:?}", err.said);
@@ -160,7 +165,13 @@ fn wic_decode_as_imagecodecs() {
     let Json::Map(expect) = Parser::parse(&text) else { panic!("expect.json") };
     let mut read = Vec::new();
     let mut refused = Vec::new();
+    // (Windows Server comes without it.)
+    let webp = wic::store_package("Microsoft.WebpImageExtension") == Some(true);
     for (name, e) in &expect {
+        if name == "webp.webp" && !webp {
+            println!("this Windows has no WebP extension: {name} skipped");
+            continue;
+        }
         let data = fs::read(dir.join(name)).unwrap();
         assert_eq!(e.at("file_sha256").str(), Some(sha256(&data).as_str()), "{name}: changed since make.py");
         let got = wic::decode(&data, |_, _, _, _| Ok(()));
@@ -197,7 +208,7 @@ fn wic_decode_as_imagecodecs() {
         }
     }
     for m in MUST_READ {
-        assert!(read.iter().any(|r| r == m), "{m} was not read; refused: {refused:?}");
+        assert!(m == "webp.webp" && !webp || read.iter().any(|r| r == m), "{m} was not read; refused: {refused:?}");
     }
     // Every layout refused is one this port leaves out on purpose.
     for r in &refused {

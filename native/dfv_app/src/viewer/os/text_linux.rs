@@ -44,10 +44,8 @@ const LINES: usize = 8192;
 const VAST: f32 = 8.0;
 
 /// Ask for the fonts now, on a thread of its own: for the program's start, so
-/// that the first words needn't wait. `late` is called there, if the answer comes
-/// when there are words already that did without it.
-pub fn warm(late: fn()) {
-    let _ = find::LATE.set(late);
+/// that the first words needn't wait.
+pub fn warm() {
     find::start();
 }
 

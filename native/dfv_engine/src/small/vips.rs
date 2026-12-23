@@ -842,7 +842,7 @@ mod tests {
     /// the streamed load on one worker and on several. Run by hand:
     /// `DFV_GIF_FLOOR=photo.gif cargo test --release -p dfv_engine gif_lzw_floor -- --ignored --nocapture`.
     #[test]
-    #[ignore]
+    #[ignore = "a measurement"]
     fn gif_lzw_floor() {
         let path = std::env::var("DFV_GIF_FLOOR").expect("DFV_GIF_FLOOR names a GIF");
         let data = std::fs::read(path).unwrap();

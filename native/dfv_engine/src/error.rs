@@ -132,12 +132,14 @@ impl Error {
     }
 
     /// An OS error in Windows' words: `errno` set, the kind from the errno
-    /// (ENOENT FileNotFound, EACCES/EPERM Permission, else Os), and the text
-    /// the CRT's `strerror`.
+    /// (ENOENT FileNotFound, EACCES/EPERM Permission, ENOMEM Memory, else Os), and
+    /// the text the CRT's `strerror`. (For ENOMEM that is "Not enough space": Python's
+    /// `imaging` said the disk was full when a file couldn't be made for want of memory.)
     pub fn from_errno(errno: i32) -> Error {
         let kind = match errno {
             2 => ErrorKind::FileNotFound,
             1 | 13 => ErrorKind::Permission,
+            12 => ErrorKind::Memory,
             _ => ErrorKind::Os,
         };
         Error {
@@ -309,6 +311,7 @@ mod tests {
 
     #[test]
     fn memory_and_disk_full() {
+        assert_eq!(plain_words(&Error::from_errno(12), Doing::Save), messages::NO_MEMORY_SAVE);
         let e = Error::memory(messages::NO_MEMORY_TO_READ);
         assert_eq!(plain_words(&e, Doing::Open), messages::NO_MEMORY_OPEN);
         assert_eq!(plain_words(&e, Doing::Read), messages::NO_MEMORY_READ);

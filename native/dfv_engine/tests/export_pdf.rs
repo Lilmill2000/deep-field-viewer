@@ -474,6 +474,7 @@ fn jpeg_files_as_they_are() {
     let file = out.into_inner();
     std::fs::write(folder().join("turned.pdf"), &file).unwrap();
     std::fs::write(folder().join("turned.jpg"), &plain).unwrap();
+    std::fs::write(folder().join("turned.rgb"), &pixels).unwrap();
 
     let sheets = Pdf::read(file).sheets();
     assert_eq!(sheets.len(), files.len());
@@ -548,7 +549,7 @@ fn kinds_of_jpeg() {
 /// `cargo test --release -p dfv_engine --test export_pdf -- --ignored --nocapture speed`
 /// (DFV_RAW as in export_extra.rs)
 #[test]
-#[ignore]
+#[ignore = "a measurement"]
 fn speed() {
     let (pixels, w, h) = match std::env::var("DFV_RAW") {
         Ok(v) => {

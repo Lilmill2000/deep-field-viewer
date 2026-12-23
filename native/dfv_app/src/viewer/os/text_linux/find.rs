@@ -242,15 +242,10 @@ impl Found {
 struct Answer {
     asked: bool,
     found: Option<Arc<Found>>,
-    /// Somebody didn't wait for it, and has a guess.
-    guessed: bool,
 }
 
-static ANSWER: Mutex<Answer> = Mutex::new(Answer { asked: false, found: None, guessed: false });
+static ANSWER: Mutex<Answer> = Mutex::new(Answer { asked: false, found: None });
 static CAME: Condvar = Condvar::new();
-
-/// What to do when the answer comes after a guess was given out (`warm`).
-pub static LATE: OnceLock<fn()> = OnceLock::new();
 
 /// Have a thread ask, if none has yet.
 pub fn start() {
@@ -261,14 +256,8 @@ pub fn start() {
     drop(a);
     let ask = || {
         let found = catch_unwind(ask).unwrap_or_default();
-        let mut a = ANSWER.lock().unwrap_or_else(PoisonError::into_inner);
-        a.found = Some(Arc::new(found));
-        let guessed = a.guessed;
-        drop(a);
+        ANSWER.lock().unwrap_or_else(PoisonError::into_inner).found = Some(Arc::new(found));
         CAME.notify_all();
-        if let Some(late) = LATE.get().filter(|_| guessed) {
-            late();
-        }
     };
     if std::thread::Builder::new().name("fonts".into()).spawn(ask).is_err() {
         ask();
@@ -283,9 +272,8 @@ pub fn found() -> Arc<Found> {
 pub fn found_within(patience: Duration) -> Arc<Found> {
     start();
     let a = ANSWER.lock().unwrap_or_else(PoisonError::into_inner);
-    let (mut a, _) = CAME.wait_timeout_while(a, patience, |a| a.found.is_none()).unwrap_or_else(PoisonError::into_inner);
+    let (a, _) = CAME.wait_timeout_while(a, patience, |a| a.found.is_none()).unwrap_or_else(PoisonError::into_inner);
     let found = a.found.clone();
-    a.guessed |= found.is_none();
     drop(a);
     static GUESS: OnceLock<Arc<Found>> = OnceLock::new();
     found.unwrap_or_else(|| GUESS.get_or_init(|| Arc::new(guess())).clone())

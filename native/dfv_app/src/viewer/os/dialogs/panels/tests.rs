@@ -51,7 +51,10 @@ fn the_panels_can_be_made() {
 
 fn panels() {
     let main = MainThreadMarker::new().expect("the first thread");
+    // (Said as it goes: a slow Mac took more than the 60 s.)
+    let began = Instant::now();
     let _app = objc2_app_kit::NSApplication::sharedApplication(main);
+    println!("AppKit after {:?}", began.elapsed());
     let f = |label: &str, patterns: &[&str]| Filter { label: label.into(), patterns: patterns.iter().map(|p| p.to_string()).collect() };
     let filters = vec![f("PNG (*.png)", &["*.png"]), f("JPEG (*.jpg *.jpeg)", &["*.jpg", "*.jpeg"]), f("All files (*.*)", &["*.*"])];
     #[allow(deprecated)]
@@ -60,6 +63,7 @@ fn panels() {
 
     let open = Ask::Open { title: "Open image".into(), folder: tmp.clone(), filters: filters.clone() };
     let (panel, picks) = panel(&open, main).expect("a panel");
+    println!("a panel to open after {:?}", began.elapsed());
     assert_eq!((picks.picked(), types(&panel)), (0, Some(vec!["png".to_string()])));
     assert!(panel.downcast_ref::<NSOpenPanel>().is_some_and(|p| p.canChooseFiles() && !p.canChooseDirectories()));
     // Another kind is picked: the panel follows; every file has no ending.

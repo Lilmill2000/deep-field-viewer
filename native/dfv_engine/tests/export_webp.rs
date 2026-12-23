@@ -322,7 +322,9 @@ fn low_memory_child() {
         let (settings, px) = (Settings::new(90, lossless), picture(w, h, 30));
         let want = write(&part, &px, w, settings, threads).unwrap();
         let start = job::committed();
-        let (mut spare, mut errors, mut good) = (0, 0, 0);
+        // (With none at all there isn't enough to take the half-written file away, on four
+        // processors: the program keeps some back for what is small, this one doesn't.)
+        let (mut spare, mut errors, mut good) = (MB, 0, 0);
         while good < 3 {
             assert!(spare < 1500 * MB, "{settings:?}: still an error with {} MB to spare", spare / MB);
             job.set(Some(start + spare));

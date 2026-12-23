@@ -14,7 +14,7 @@
 use std::path::PathBuf;
 
 mod ask;
-#[cfg(test)]
+#[cfg(any(test, unix))]
 pub mod null;
 #[cfg(test)]
 mod null_tests;
@@ -84,11 +84,10 @@ pub use dialogs::{answer, ask, file_dialog, give_up};
 pub use null::{answer, file_dialog, give_up};
 #[cfg(all(unix, not(test)))]
 pub use shell::{open_in_viewer, open_with_default, reveal};
-// (`self`: the crate has the same name.)
 #[cfg(unix)]
-pub use self::winit::run;
+pub use winit::run;
 #[cfg(all(unix, not(test)))]
-pub use self::winit::{come_first, loaded_modules, preload, probe, Paint, Win};
+pub use winit::{come_first, loaded_modules, preload, Paint, Win};
 
 #[cfg(all(target_os = "linux", not(test)))]
 pub use linux::{dirs, give_way};

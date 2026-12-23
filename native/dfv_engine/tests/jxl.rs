@@ -342,7 +342,7 @@ fn low_memory_child() {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "macOS holds no process to a limit")]
+#[cfg_attr(target_os = "macos", ignore = "macOS holds no C library to a limit")]
 fn memory_that_runs_out_is_an_error_not_an_abort() {
     child("low_memory_child", &[]);
 }

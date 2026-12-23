@@ -24,6 +24,8 @@ use dfv_engine::{raw, work, Budget, Error, ErrorKind, Store};
 mod job;
 #[path = "common/raws.rs"]
 mod raws;
+#[path = "common/tries.rs"]
+mod tries;
 
 /// The child's files, one a line, after the MB it may have.
 const CHILD: &str = "DFV_TEST_RAW_CHILD";
@@ -102,12 +104,12 @@ fn least(files: &[&Path], step: u64) -> u64 {
     first
 }
 
-/// The files here that a test asks for, or, with none, one made up.
-fn files(names: &[&str]) -> (Vec<PathBuf>, PathBuf) {
+/// The files here that a test asks for, and one made up, `high` rows of 4,800.
+fn files(names: &[&str], high: u32) -> (Vec<PathBuf>, PathBuf) {
     let dir = std::env::temp_dir().join(format!("dfv_raw_beside_{}_{}", std::process::id(), names.len()));
     std::fs::create_dir_all(&dir).unwrap();
     let made = dir.join("made.dng");
-    std::fs::write(&made, raws::dng(4800, 3200, 1, false)).unwrap();
+    std::fs::write(&made, raws::dng(4800, high, 1, false)).unwrap();
     (names.iter().filter_map(|n| raws::sample(n)).chain([made]).collect(), dir)
 }
 
@@ -115,7 +117,7 @@ fn files(names: &[&str]) -> (Vec<PathBuf>, PathBuf) {
 #[cfg_attr(not(windows), ignore = "no limit there is like a full PC")]
 fn too_little_memory_never_ends_the_program() {
     let _alone = ALONE.lock().unwrap_or_else(|p| p.into_inner());
-    let (files, dir) = files(&["photo.CR2", "google_pixel_7_pro.dng", "fujifilm_x_t4.raf", "canon_eos_5d_mark_iii_sraw.cr2"]);
+    let (files, dir) = files(&["photo.CR2", "google_pixel_7_pro.dng", "fujifilm_x_t4.raf", "canon_eos_5d_mark_iii_sraw.cr2"], 3200);
     for f in &files {
         eprintln!("{f:?} comes from {} MB", least(&[f], 5));
     }
@@ -126,7 +128,7 @@ fn too_little_memory_never_ends_the_program() {
 #[cfg_attr(not(windows), ignore = "no limit there is like a full PC")]
 fn two_at_once_that_do_not_fit_come_one_after_the_other() {
     let _alone = ALONE.lock().unwrap_or_else(|p| p.into_inner());
-    let (files, dir) = files(&["photo.CR2", "canon_eos_2000d.cr2"]);
+    let (files, dir) = files(&["photo.CR2", "canon_eos_2000d.cr2"], 3200);
     // (Without the cameras' files the made one, twice.)
     let (a, b) = (&files[0], files.get(1).unwrap_or(&files[0]));
     let (one, other, both) = (least(&[a], 20), least(&[b], 20), least(&[a, b], 10));
@@ -143,45 +145,59 @@ fn a_drawing() -> (usize, Duration) {
     let start = Instant::now();
     work::spread(64, 3, |_| {
         threads.lock().unwrap().insert(std::thread::current().id());
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_micros(100) {
-            std::hint::spin_loop();
-        }
+        tries::work(1);
     });
     let took = start.elapsed();
     (threads.into_inner().unwrap().len(), took)
 }
 
+/// Drawings while `f` is developed, one after the other: what was wrong.
+fn drawings_meanwhile(f: &Path) -> Result<(), String> {
+    // A full pool alone holds a thread up on some systems, whatever it does
+    // (Linux: 34 ms on average beside 40 others, once 185).
+    let own = tries::the_machines_own(64, std::thread::available_parallelism().unwrap().get());
+    // (Two workers: more of the pool is free by their count than is.)
+    let store = Store::open(f, Budget { workers: 2, ..PLENTY }).unwrap();
+    let frame = store.frame().unwrap();
+    let start = Instant::now();
+    let (drawings, whole) = std::thread::scope(|s| {
+        let load = s.spawn(|| {
+            store.load(&frame).unwrap();
+            start.elapsed()
+        });
+        let mut drawings = Vec::new();
+        // (Also when it fails: a PC with little free memory refuses it.)
+        while !load.is_finished() {
+            drawings.push((start.elapsed(), a_drawing()));
+        }
+        (drawings, load.join().unwrap())
+    });
+    // At its start and end a load isn't developing (how long that takes
+    // depends on what else the PC does). In between every drawing is by
+    // its own thread alone: without a break for a third of the time.
+    let alone = drawings.chunk_by(|a, b| (a.1 .0 == 1) == (b.1 .0 == 1)).filter(|run| run[0].1 .0 == 1);
+    let alone = alone.map(|run| run.iter().map(|d| d.1 .1).sum::<Duration>()).max().unwrap_or_default();
+    let longest = drawings.iter().map(|d| d.1 .1).max().unwrap();
+    let said = format!("{whole:?}, {} drawings, the longest {longest:?} (the machine's own {own:?}), alone for {alone:?}", drawings.len());
+    eprintln!("{f:?}: {said}");
+    if alone <= whole / 3 {
+        return Err(format!("{said}: {drawings:?}"));
+    }
+    if longest >= Duration::from_millis(150) + own {
+        return Err(said);
+    }
+    Ok(())
+}
+
 #[test]
 fn a_drawing_meanwhile_waits_for_nobody() {
     let _alone = ALONE.lock().unwrap_or_else(|p| p.into_inner());
-    let (files, dir) = files(&["photo.CR2", "fujifilm_x_t4.raf"]);
+    // (Its development must last longer than the mark: 0.1 s for 3,200 rows on
+    // 32 processors, 3 s on an Intel Mac's four.)
+    let processors = std::thread::available_parallelism().unwrap().get() as u32;
+    let (files, dir) = files(&["photo.CR2", "fujifilm_x_t4.raf"], 3200 * (processors / 6).clamp(1, 5));
     for f in &files {
-        // (Two workers: more of the pool is free by their count than is.)
-        let store = Store::open(f, Budget { workers: 2, ..PLENTY }).unwrap();
-        let frame = store.frame().unwrap();
-        let start = Instant::now();
-        let (drawings, whole) = std::thread::scope(|s| {
-            let load = s.spawn(|| {
-                store.load(&frame).unwrap();
-                start.elapsed()
-            });
-            let mut drawings = Vec::new();
-            // (Also when it fails: a PC with little free memory refuses it.)
-            while !load.is_finished() {
-                drawings.push((start.elapsed(), a_drawing()));
-            }
-            (drawings, load.join().unwrap())
-        });
-        // At its start and end a load isn't developing (how long that takes
-        // depends on what else the PC does). In between every drawing is by
-        // its own thread alone: without a break for a third of the time.
-        let alone = drawings.chunk_by(|a, b| (a.1 .0 == 1) == (b.1 .0 == 1)).filter(|run| run[0].1 .0 == 1);
-        let alone = alone.map(|run| run.iter().map(|d| d.1 .1).sum::<Duration>()).max().unwrap_or_default();
-        let longest = drawings.iter().map(|d| d.1 .1).max().unwrap();
-        eprintln!("{f:?}: {whole:?}, {} drawings, the longest {longest:?}, alone for {alone:?}", drawings.len());
-        assert!(alone > whole / 3, "{f:?}: alone for {alone:?} of {whole:?}; {drawings:?}");
-        assert!(longest < Duration::from_millis(150), "{f:?}: {longest:?}");
+        tries::one_of_five(&f.to_string_lossy(), || drawings_meanwhile(f));
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

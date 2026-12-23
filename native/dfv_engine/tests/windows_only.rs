@@ -1,17 +1,24 @@
 //! P6-S4: whatever is Windows' stands in a file or a block that only Windows
 //! compiles (PHASE6_DESIGN 9.1). It reads the engine's sources, as the
 //! viewer's test of the same kind does (`dfv_app/src/viewer/mod.rs`), so it
-//! says so on Windows too, where such a line compiles.
+//! says so on Windows too, where such a line compiles. And no message that
+//! another system shows speaks of Windows, its drives or its Store (P6-S5).
 
 use std::path::{Path, PathBuf};
 
 /// The lines of `text` without their comments and without what stands in
 /// strings and characters: a brace there is none.
 fn code(text: &str) -> Vec<String> {
+    scan(text).0
+}
+
+/// `code`, and each string of `text` with the line it begins in (from 0).
+fn scan(text: &str) -> (Vec<String>, Vec<(usize, String)>) {
     let c: Vec<char> = text.chars().collect();
     let is = |i: usize, s: &str| s.chars().enumerate().all(|(k, x)| c.get(i + k) == Some(&x));
     let find = |from: usize, s: &str| (from..c.len()).find(|&i| is(i, s)).unwrap_or(c.len());
     let mut out = String::new();
+    let mut strings = Vec::new();
     let mut i = 0;
     while i < c.len() {
         if is(i, "//") {
@@ -38,6 +45,9 @@ fn code(text: &str) -> Vec<String> {
         } else {
             i
         };
+        if c[i] == '"' {
+            strings.push((out.matches('\n').count(), c[i + 1..end.min(c.len())].iter().collect()));
+        }
         out.push(c[i]);
         if end > i {
             out.extend(c.iter().take(end).skip(i + 1).filter(|x| **x == '\n'));
@@ -45,7 +55,7 @@ fn code(text: &str) -> Vec<String> {
         }
         i = end + 1;
     }
-    out.lines().map(String::from).collect()
+    (out.lines().map(String::from).collect(), strings)
 }
 
 /// Whether only Windows compiles the file: it begins with the mark (what stands
@@ -71,10 +81,16 @@ fn after_attributes(line: &str) -> &str {
     rest
 }
 
+const WINDOWS: [&str; 3] = ["#[cfg(windows)]", "#[cfg(all(windows,", "#[cfg(all(test, windows))]"];
+
 /// Which lines only Windows compiles: those of an item, statement, field or
 /// element behind a `cfg` that asks for Windows, or all of the file.
 fn marked(lines: &[String]) -> Vec<bool> {
-    let marks = ["#[cfg(windows)]", "#[cfg(all(windows,", "#[cfg(all(test, windows))]"];
+    marked_by(lines, &WINDOWS)
+}
+
+/// The same for these marks.
+fn marked_by(lines: &[String], marks: &[&str]) -> Vec<bool> {
     let mut out = vec![whole(lines); lines.len()];
     let mut i = 0;
     while i < lines.len() {
@@ -120,6 +136,11 @@ fn names(line: &str, modules: &[&str]) -> bool {
 
 /// The Rust files of the engine under `dir`: (name with `/`, `code`).
 fn sources(dir: &str) -> Vec<(String, Vec<String>)> {
+    texts(dir).into_iter().map(|(n, t)| (n, code(&t))).collect()
+}
+
+/// The same with all that is in them.
+fn texts(dir: &str) -> Vec<(String, String)> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         for e in std::fs::read_dir(dir).unwrap() {
             let p = e.unwrap().path();
@@ -135,7 +156,7 @@ fn sources(dir: &str) -> Vec<(String, Vec<String>)> {
     walk(&root.join(dir), &mut files);
     files.sort();
     let name = |p: &PathBuf| p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
-    files.iter().map(|p| (name(p), code(&std::fs::read_to_string(p).unwrap()))).collect()
+    files.iter().map(|p| (name(p), std::fs::read_to_string(p).unwrap())).collect()
 }
 
 /// The files that only Windows compiles: they say so themselves, or a marked `mod` line names them.
@@ -184,6 +205,54 @@ fn what_is_windows_is_marked() {
     all.extend(sources("tests"));
     let out = faults(&all, &whole);
     assert!(out.is_empty(), "outside cfg(windows):\n{}", out.join("\n"));
+}
+
+/// The strings of `all` with words of Windows' in them that another system can
+/// show: (where, what), but not those of tests.
+fn windows_words(all: &[(String, String)], whole: &[String]) -> Vec<String> {
+    const WORDS: [&str; 10] = ["windows", "microsoft", "explorer", "drive", "drives", "store", "registry", "taskbar", "pc", "recycle"];
+    // Names of file formats, which are the same everywhere.
+    const FORMATS: [&str; 2] = ["CUR (Windows pointer)", "ICO (Windows icon)"];
+    let mut out = Vec::new();
+    for (name, text) in all.iter().filter(|(n, _)| !whole.contains(n) && !n.ends_with("tests.rs")) {
+        let (lines, strings) = scan(text);
+        let left_out = marked_by(&lines, &[&WINDOWS[..], &["#[cfg(test)]", "#[test]"]].concat());
+        for (at, s) in strings {
+            let line = &lines[at];
+            // (`if cfg!(windows) { .. }` in one line, too.)
+            if left_out[at] || line.contains("cfg!(windows)") || FORMATS.contains(&s.as_str()) {
+                continue;
+            }
+            // A sentence for people: names of parts of the system are single words.
+            let mut words = s.split(|c: char| !c.is_alphanumeric());
+            if s.contains(' ') && words.any(|w| WORDS.contains(&w.to_lowercase().as_str())) {
+                out.push(format!("{name}:{}: {s}", at + 1));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn no_words_of_windows_on_other_systems() {
+    let engine = texts("src");
+    let whole = whole_files(&engine.iter().map(|(n, t)| (n.clone(), code(t))).collect::<Vec<_>>());
+    let mut all = engine;
+    all.extend(texts("../src"));
+    // (The viewer's words are its own item's: PHASE6_DESIGN 4.)
+    all.extend(texts("../dfv_app/src").into_iter().filter(|(n, _)| !n.contains("/viewer/")));
+    assert!(all.iter().any(|(n, _)| n.ends_with("cmd_convert.rs")) && all.len() > 130, "{} files", all.len());
+    let out = windows_words(&all, &whole);
+    assert!(out.is_empty(), "shown on Linux and macOS too:\n{}", out.join("\n"));
+}
+
+#[test]
+fn planted_words_are_found() {
+    let text = "#[cfg(windows)]\nconst A: &str = \"its drive\";\n#[cfg(not(windows))]\nconst A: &str = \"its Drive.\"; // \"a drive\"\n\
+                const B: &str = if cfg!(windows) { \"Windows codecs\" } else { \"x\" };\nconst C: &str = \"by this driver\";\nf(\"a\", \"in the\nMicrosoft Store\");\n\
+                const D: &str = \"ICO (Windows icon)\";\n#[cfg(test)]\nmod tests {\n    const E: &str = \"on this PC\";\n}\ng(r#\"Windows\"s \"x\"#);";
+    let found = windows_words(&[("a.rs".into(), text.into()), ("b.rs".into(), text.into()), ("c/tests.rs".into(), text.into())], &["b.rs".into()]);
+    assert_eq!(found, ["a.rs:4: its Drive.", "a.rs:7: in the\nMicrosoft Store", "a.rs:14: Windows\"s \"x"]);
 }
 
 #[test]

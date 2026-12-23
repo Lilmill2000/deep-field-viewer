@@ -175,7 +175,7 @@ fn low_memory_child() {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "macOS holds no process to a limit")]
+#[cfg_attr(target_os = "macos", ignore = "macOS holds no C library to a limit")]
 fn memory_that_runs_out_is_an_error_not_an_abort() {
     let out = job::felt(&mut Command::new(std::env::current_exe().unwrap()))
         .args(["--exact", "low_memory_child", "--nocapture", "--test-threads=1"])

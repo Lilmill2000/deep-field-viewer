@@ -357,7 +357,7 @@ say = "The length of a quadratic curve is after a page of malczak.linuxpl.com, w
 crate = "tiny-skia"
 words = ["from *Lokathor/wide*"]
 part = "wide, by Daniel Gee (Lokathor)"
-licence = "MIT"               # (Zlib, as tiny-skia says, or this: the text here is its MIT one)
+licence = "Zlib"
 say = "How it works on several numbers at once (src/wide) is based on it, changed."
 texts = ["wide.txt"]
 

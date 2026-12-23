@@ -93,7 +93,7 @@ use super::jpeg::{self as tiff_jpeg, Colour, Fit};
 use super::libtiff::{self, Counts};
 use super::samples::{self, Dtype, Num};
 use super::strips::Codec;
-use super::{facts, later, spec_for, whole, Page, PieceData, Pieces, Spec};
+use super::{facts, later, on_threads, spec_for, whole, Page, PieceData, Pieces, Spec};
 use crate::budget::{available_ram, Budget};
 use crate::colour::cmyk::Inks;
 use crate::error::Error;
@@ -663,55 +663,51 @@ impl VipsTiff {
         let heard = Mutex::new(Heard::default());
         let no_memory = AtomicBool::new(false);
         let cancelled = || cancel.load(Ordering::Relaxed) != 0;
-        std::thread::scope(|scope| {
-            for _ in 0..workers.max(1).min(chunks).min(self.tasks) {
-                scope.spawn(|| {
-                    let (mut raw, mut buf, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
-                    loop {
-                        let next = work.lock().unwrap_or_else(|p| p.into_inner()).next();
-                        let Some((r, dst)) = next else { return };
-                        if no_memory.load(Ordering::Relaxed) || cancelled() {
-                            return;
+        on_threads(workers.max(1).min(chunks).min(self.tasks), || {
+            let (mut raw, mut buf, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
+            loop {
+                let next = work.lock().unwrap_or_else(|p| p.into_inner()).next();
+                let Some((r, dst)) = next else { return };
+                if no_memory.load(Ordering::Relaxed) || cancelled() {
+                    return;
+                }
+                // Rows past a failure are not needed (libvips stops there).
+                if failed.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|f| f.0 < r) {
+                    continue;
+                }
+                let rows = rows_of(r);
+                let px = self.model.spp * self.spec.dtype.size;
+                let need = rows * w * px;
+                let mut said = Said::default();
+                let done = if self.straight == Straight::Picture {
+                    self.chunk(&pieces, r, per_plane, &mut dst[..need], &mut buf, &mut scratch, &mut said)
+                } else if !room(&mut raw, need) {
+                    Err(Failed::Memory)
+                } else {
+                    self.chunk(&pieces, r, per_plane, &mut raw[..need], &mut buf, &mut scratch, &mut said)
+                };
+                match done {
+                    Ok(()) => {
+                        if said.tile_lost || !said.lines.is_empty() {
+                            heard.lock().unwrap_or_else(|p| p.into_inner()).add(r, said);
                         }
-                        // Rows past a failure are not needed (libvips stops there).
-                        if failed.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|f| f.0 < r) {
-                            continue;
-                        }
-                        let rows = rows_of(r);
-                        let px = self.model.spp * self.spec.dtype.size;
-                        let need = rows * w * px;
-                        let mut said = Said::default();
-                        let done = if self.straight == Straight::Picture {
-                            self.chunk(&pieces, r, per_plane, &mut dst[..need], &mut buf, &mut scratch, &mut said)
-                        } else if !room(&mut raw, need) {
-                            Err(Failed::Memory)
-                        } else {
-                            self.chunk(&pieces, r, per_plane, &mut raw[..need], &mut buf, &mut scratch, &mut said)
-                        };
-                        match done {
-                            Ok(()) => {
-                                if said.tile_lost || !said.lines.is_empty() {
-                                    heard.lock().unwrap_or_else(|p| p.into_inner()).add(r, said);
+                        if self.straight != Straight::Picture {
+                            for (y, d) in dst.chunks_exact_mut(row_out).enumerate().take(rows) {
+                                if cancelled() {
+                                    return;
                                 }
-                                if self.straight != Straight::Picture {
-                                    for (y, d) in dst.chunks_exact_mut(row_out).enumerate().take(rows) {
-                                        if cancelled() {
-                                            return;
-                                        }
-                                        self.row(&raw[y * w * px..(y + 1) * w * px], d);
-                                    }
-                                }
-                            }
-                            Err(Failed::Memory) => no_memory.store(true, Ordering::Relaxed),
-                            Err(Failed::Said(words)) => {
-                                let mut slot = failed.lock().unwrap_or_else(|p| p.into_inner());
-                                if slot.as_ref().is_none_or(|g| r < g.0) {
-                                    *slot = Some((r, words));
-                                }
+                                self.row(&raw[y * w * px..(y + 1) * w * px], d);
                             }
                         }
                     }
-                });
+                    Err(Failed::Memory) => no_memory.store(true, Ordering::Relaxed),
+                    Err(Failed::Said(words)) => {
+                        let mut slot = failed.lock().unwrap_or_else(|p| p.into_inner());
+                        if slot.as_ref().is_none_or(|g| r < g.0) {
+                            *slot = Some((r, words));
+                        }
+                    }
+                }
             }
         });
         if cancelled() {

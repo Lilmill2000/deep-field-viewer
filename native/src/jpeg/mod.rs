@@ -210,26 +210,21 @@ unsafe fn encode_strip_avx2<S: Sink>(s: &Strip, quant: &[Quant; 2], sink: &mut S
 /// May the AVX2 build of the encoder run at this CPU level? It is compiled
 /// with the bit-twiddling instructions that came along with AVX2 switched on
 /// as well, so those are asked for by name.
+#[cfg(target_arch = "x86_64")]
 fn fast(level: Level) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        level == Level::Avx2
-            && std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("bmi1")
-            && std::is_x86_feature_detected!("bmi2")
-            && std::is_x86_feature_detected!("lzcnt")
-            && std::is_x86_feature_detected!("popcnt")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = level;
-        false
-    }
+    level == Level::Avx2
+        && std::is_x86_feature_detected!("avx2")
+        && std::is_x86_feature_detected!("bmi1")
+        && std::is_x86_feature_detected!("bmi2")
+        && std::is_x86_feature_detected!("lzcnt")
+        && std::is_x86_feature_detected!("popcnt")
 }
 
 /// # Safety
 /// As `encode_strip` (the CPU is looked at here).
 unsafe fn run<S: Sink>(s: &Strip, quant: &[Quant; 2], sink: &mut S, level: Level) -> bool {
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = level;
     #[cfg(target_arch = "x86_64")]
     if fast(level) {
         return encode_strip_avx2(s, quant, sink);

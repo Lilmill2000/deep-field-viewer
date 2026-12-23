@@ -1,7 +1,55 @@
-//! `job.rs` for Linux: a limit on the addresses this process may use
-//! (`RLIMIT_AS`), as the system's own when it promises no more memory. macOS
-//! takes such a limit and holds nobody to it: tests of it are left out there.
+//! `job.rs` for Linux and macOS. On Linux a limit on the addresses this
+//! process may use (`RLIMIT_AS`), as the system's own when it promises no more
+//! memory. macOS takes such a limit and holds nobody to it: there the
+//! program's allocator is told (P6-S5). It answers for this program's own big
+//! blocks; what a C library takes for itself passes it by.
 #![allow(dead_code)]
+
+use std::alloc::{GlobalAlloc, Layout};
+
+use dfv_engine::sys::alloc::Alloc;
+
+/// As the program has it: macOS never refuses memory by itself, and Linux
+/// too late.
+#[global_allocator]
+static ALLOC: Small = Small;
+
+/// A `Box`, an `Arc` or a `String` can't be told that there is no memory: the
+/// process ends. Linux never tells it for such small blocks, only the limit set
+/// here does; so up to `SMALL` it gives way. What asks for more has to take a
+/// no (a decoder's tables of 6 KB in a `Box` didn't), and a C library always.
+struct Small;
+
+const SMALL: usize = 4096;
+
+fn way(size: usize) -> bool {
+    if size > SMALL || !cfg!(target_os = "linux") {
+        return false;
+    }
+    let now = limit();
+    let new = libc::rlimit { rlim_cur: now.rlim_cur.saturating_add(1 << 20).min(now.rlim_max), ..now };
+    // SAFETY: a live struct of the kind asked for.
+    new.rlim_cur > now.rlim_cur && unsafe { libc::setrlimit(libc::RLIMIT_AS, &new) } == 0
+}
+
+// SAFETY: every request goes to `Alloc` as it came, once more when it was refused.
+unsafe impl GlobalAlloc for Small {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let p = unsafe { Alloc.alloc(layout) };
+        if p.is_null() && way(layout.size()) { unsafe { Alloc.alloc(layout) } } else { p }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let p = unsafe { Alloc.alloc_zeroed(layout) };
+        if p.is_null() && way(layout.size()) { unsafe { Alloc.alloc_zeroed(layout) } } else { p }
+    }
+    unsafe fn realloc(&self, old: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        let p = unsafe { Alloc.realloc(old, layout, size) };
+        if p.is_null() && way(size) { unsafe { Alloc.realloc(old, layout, size) } } else { p }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+        unsafe { Alloc.dealloc(p, layout) }
+    }
+}
 
 /// For as long as the process runs.
 pub struct Job(libc::rlim_t);
@@ -21,6 +69,9 @@ impl Job {
 
     /// The process may use no more than `bytes` in all; None for no limit.
     pub fn set(&self, bytes: Option<u64>) {
+        if cfg!(target_os = "macos") {
+            return dfv_engine::sys::alloc::allow(bytes.map_or(usize::MAX, |n| n as usize));
+        }
         let new = libc::rlimit { rlim_cur: bytes.unwrap_or(self.0), rlim_max: limit().rlim_max };
         // SAFETY: as above.
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &new) }, 0);
@@ -31,6 +82,12 @@ impl Job {
 /// each thread's small blocks and keeps large ones for the next time.
 pub fn felt(run: &mut std::process::Command) -> &mut std::process::Command {
     run.env("GLIBC_TUNABLES", "glibc.malloc.arena_max=1:glibc.malloc.mmap_threshold=131072")
+}
+
+/// What was freed goes back to the system, whose allocator may keep it for the
+/// next time: before a test measures what the next step holds.
+pub fn settle() {
+    dfv_engine::sys::trim();
 }
 
 /// What this process uses of it now.
@@ -44,6 +101,20 @@ pub fn committed() -> u64 {
 /// (The most it ever had in memory: macOS tells no more without its own calls.)
 #[cfg(target_os = "macos")]
 pub fn committed() -> u64 {
+    peak()
+}
+
+/// What this process has in memory now, files aside. (Addresses alone cost
+/// nothing: glibc keeps up to 40 MB of the stacks of threads that have ended.)
+#[cfg(target_os = "linux")]
+pub fn held() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find_map(|l| l.strip_prefix("RssAnon:")).unwrap();
+    line.trim().split(' ').next().unwrap().parse::<u64>().unwrap() << 10
+}
+
+#[cfg(target_os = "macos")]
+pub fn held() -> u64 {
     peak()
 }
 
