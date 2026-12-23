@@ -4,6 +4,8 @@
 //!
 //! What must end a process, or changes something for all of it, runs in one of
 //! its own: an ignored test of this file that another one starts (`alone`).
+//! Until S5 the whole engine doesn't link there; `unix/Cargo.toml` builds this
+//! file with the modules it needs.
 
 #![cfg(unix)]
 
@@ -485,7 +487,7 @@ fn kept_by_processors() -> i64 {
 /// The room that is left follows what this program takes, however often it
 /// is asked: a Mac repeats its last answer for a while.
 #[test]
-#[ignore = "run by itself by ci/run_tests.py: the tests beside it take memory too"]
+#[ignore = "run by itself in native.yml: the tests beside it take memory too"]
 fn what_is_left_is_not_an_old_answer() {
     // Other programs take and give as well: one round of these has to be
     // undisturbed. An old answer is 300 MB out in all.

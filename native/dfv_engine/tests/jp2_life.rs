@@ -230,9 +230,8 @@ fn damaged(name: &str, files: &[PathBuf], seed: u64) {
         }
         fs::write(&path, &data).unwrap();
         let started = Instant::now();
-        // (Not `load`: it copies the pixels, a gigabyte of them for some, and that is no time of ours.)
-        match Store::open(&path, budget).and_then(|store| store.load_frame().map(|(_, outcome)| outcome)) {
-            Ok(outcome) => {
+        match load(&path, budget) {
+            Ok((_, _, outcome)) => {
                 opened += 1;
                 warned += outcome.warning.is_some() as usize;
             }
@@ -703,7 +702,7 @@ fn bands_land_one_by_one(path: &Path, look_first: bool) -> bool {
 /// goes well, and the same picture then.
 fn stepped(job: &job::Job, name: &str, from: u64, step: u64, mut run: impl FnMut() -> Result<bool, dfv_engine::Error>) -> usize {
     assert!(run().unwrap(), "{name}: another picture with plenty");
-    let (start, held) = (job::committed(), job::held());
+    let start = job::committed();
     let (mut spare, mut errors, mut good) = (from, 0, 0);
     while good < 3 {
         assert!(spare < 900 * MB, "{name}: still an error with {} MB to spare", spare / MB);
@@ -724,7 +723,7 @@ fn stepped(job: &job::Job, name: &str, from: u64, step: u64, mut run: impl FnMut
     }
     // (Windows' heap keeps what is freed for a moment.)
     std::thread::sleep(Duration::from_millis(300));
-    let left = job::held().saturating_sub(held);
+    let left = job::committed().saturating_sub(start);
     println!("{name}: {errors} errors, then well with {} MB to spare; {} KB left behind", spare / MB, left >> 10);
     assert!(left < 40 * MB, "{name}: {} MB left behind", left / MB);
     errors
@@ -864,7 +863,6 @@ fn same(path: &Path, want: &[u8]) -> bool {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "macOS holds no C library to a limit")]
 fn memory_that_runs_out_is_an_error_not_an_abort() {
     child("low_memory_child", &[]);
 }

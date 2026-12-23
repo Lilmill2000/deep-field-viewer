@@ -27,6 +27,7 @@
 //! `WM_DPICHANGED` sent from this thread, so its RECT is this process's,
 //! through the real window procedure). P3-9 adds `hold_raw` (a camera RAW's
 //! real decode waits while on; `DFV_TEST_HOLD_RAW=1` turns it on at start).
+//! P6-L1 has `key`, `resize` and `second` where the window is winit's.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
@@ -477,6 +478,9 @@ fn answer(win: Win, line: &str) -> String {
             win.say_dpi(dpi, to);
             return "{\"ok\":true}".into();
         }
+        // P6-L1: what no test can do from outside on every system (`os/winit/probe.rs`).
+        #[cfg(all(unix, not(test)))]
+        "key" | "resize" | "second" | "pictures" => return super::os::probe(win, &op, get),
         "to_widget" => match (num("x"), num("y")) {
             (Ok(x), Ok(y)) => Op::ToWidget { x, y },
             (Err(e), _) | (_, Err(e)) => return error(&e),

@@ -274,7 +274,7 @@ fn the_jpeg_xr_layouts_windows_does_not_decode_are_named() {
 fn jpeg_xr_is_refused_by_the_systems_name() {
     let err = Store::open(&fixture::dir().join("jxr_uint8_rgb.jxr"), PLENTY).err().unwrap();
     let system = if cfg!(target_os = "macos") { "macOS" } else { "Linux" };
-    assert_eq!(err.reason, messages::not_here_yet("JPEG XR", system, "it has no decoder of its own for them"));
+    assert_eq!(err.reason, messages::not_here_yet("JPEG XR", system, "only Windows brings a codec for them"));
     assert!(err.final_ && !err.needs_fallback, "{err:?}");
 }
 

@@ -16,8 +16,7 @@
 //! write, and write to a console through `WriteConsoleW`, so `·` and `×` show.
 
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use std::sync::LazyLock;
-use std::time::Instant;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use self::sys::{attach, catch_ctrl_c, join};
 
@@ -31,19 +30,13 @@ pub fn cancel_flag() -> &'static AtomicI32 {
     &CANCEL
 }
 
-/// When this process began to listen for Ctrl+C.
-static BEGAN: LazyLock<Instant> = LazyLock::new(Instant::now);
-
 /// Asked to stop: set the flag. True: asked again, half a second or more after
 /// the first time. What the work waits for then never comes (a pipe nobody
 /// writes to), so the process is to be ended without it.
 fn stop() -> bool {
     static FIRST: AtomicU64 = AtomicU64::new(0);
     CANCEL.store(1, Ordering::Release);
-    // (Not the time of day: where that is set back, the second time came before
-    // the first, and Ctrl+C did nothing any more. `catch_ctrl_c` has begun it: a
-    // signal only reads.)
-    let now = BEGAN.elapsed().as_millis() as u64 + 1;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64);
     FIRST.compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire).is_err_and(|first| now.saturating_sub(first) >= 500)
 }
 
@@ -59,7 +52,7 @@ mod sys {
         STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     };
 
-    use super::{stop, LazyLock, BEGAN};
+    use super::stop;
 
     /// Whether a standard handle was given to us (redirected, or a console the
     /// process already has): valid and of a known file type.
@@ -138,7 +131,6 @@ mod sys {
     /// instead of ending the process: the work stops at its next check, removes
     /// its `.part` file, and the process exits 4. A second one ends it (`stop`).
     pub fn catch_ctrl_c() {
-        LazyLock::force(&BEGAN);
         // SAFETY: `on_ctrl` is a plain function that only stores to atomics.
         let _ = unsafe { SetConsoleCtrlHandler(Some(on_ctrl), true) };
     }
@@ -148,7 +140,7 @@ mod sys {
 mod sys {
     use std::ffi::c_int;
 
-    use super::{stop, LazyLock, BEGAN};
+    use super::stop;
 
     /// The closed window of a terminal, Ctrl+C, and `kill` (the same numbers
     /// on every system).
@@ -182,7 +174,6 @@ mod sys {
     /// exits 4. A second one ends it (`stop`). A signal that whoever started us
     /// has us ignore (`nohup`) stays ignored.
     pub fn catch_ctrl_c() {
-        LazyLock::force(&BEGAN);
         for which in STOPS {
             // SAFETY: the C library's own call; `on_signal` does only what a
             // signal may do at any time.

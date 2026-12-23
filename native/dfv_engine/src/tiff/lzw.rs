@@ -350,10 +350,6 @@ mod tests {
         // lzw_decode(pack(codes), out=Z + 4096) on the same codes gives
         // Z + 5 bytes: Z zeros, then [1, 1, 1, 1, 1].
         const Z: usize = 4_296_891_635;
-        if Vec::<u8>::new().try_reserve_exact(Z + 4096).is_err() {
-            println!("this machine doesn't give a program 4 GB at once: skipped");
-            return;
-        }
         let mut cycle = vec![256u32, 0, 258];
         cycle.extend(258..4095);
         let mut codes = Vec::with_capacity(cycle.len() * 1165 + 5);

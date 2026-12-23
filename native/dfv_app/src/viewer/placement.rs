@@ -282,7 +282,6 @@ pub fn write_in(dir: &std::path::Path, place: Option<&Saved>, sections: &[(&'sta
 
 /// 85% of `area`, centred (Qt: `resize(int(w * 0.85), int(h * 0.85))`, then
 /// `move(area.center() - rect().center())`).
-#[cfg_attr(not(windows), allow(dead_code))] // (until L1)
 pub fn centred(area: Rect) -> Rect {
     let (w, h) = ((area.w as f64 * 0.85) as i32, (area.h as f64 * 0.85) as i32);
     // QRect::center() of a w-wide rect at x is x + (w - 1) / 2 (integer).

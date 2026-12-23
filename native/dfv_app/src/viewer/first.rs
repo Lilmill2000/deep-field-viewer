@@ -230,6 +230,7 @@ pub enum Claim {
 
 pub struct First {
     state: Mutex<State>,
+    target: Mutex<Target>,
     /// The window drew the first frame itself: the thread stops.
     over: AtomicBool,
     /// The thread has the picture and draws its rows as they come.
@@ -243,6 +244,18 @@ pub struct First {
 impl First {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The window has another size or DPI than it was asked for with: the
+    /// frame is drawn for that. (Linux and macOS, where a window is made larger
+    /// by the desktop, and only after it was made. Windows says it before.)
+    #[cfg(any(test, not(windows)))]
+    pub fn aim(&self, target: Target) {
+        *self.target.lock().unwrap_or_else(|p| p.into_inner()) = target;
+    }
+
+    fn aimed(&self) -> Target {
+        *self.target.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Why the thread gave up ("" while it has not).
@@ -306,6 +319,7 @@ pub fn start(opener: &'static Opener, target: Target, win: Win, started: Instant
     }
     let first = Arc::new(First {
         state: Mutex::new(State::Waiting),
+        target: Mutex::new(target),
         over: AtomicBool::new(false),
         painting: AtomicBool::new(false),
         asap: AtomicBool::new(false),
@@ -314,7 +328,7 @@ pub fn start(opener: &'static Opener, target: Target, win: Win, started: Instant
     let f = first.clone();
     opener.arm_first();
     let spawned = std::thread::Builder::new().name("dfv-first".into()).spawn(move || {
-        let made = run(opener, &f, target, started, first_ms);
+        let made = run(opener, &f, started, first_ms);
         opener.disarm_first();
         let mut g = f.lock();
         // A thread that gave up while waiting says so too (`Over`), so a
@@ -347,8 +361,9 @@ fn gave(f: &First, why: &'static str) -> Option<Drawn> {
     None
 }
 
-fn run(opener: &Opener, f: &First, target: Target, started: Instant, first_ms: f64) -> Option<Drawn> {
+fn run(opener: &Opener, f: &First, started: Instant, first_ms: f64) -> Option<Drawn> {
     let stop = || f.over.load(Ordering::Acquire);
+    let mut target = f.aimed();
     // The buffer, its strips and canvas first: they need only the target,
     // and its pages are faulted in while the picture is opened.
     let Some(blank) = Blank::new(target) else { return gave(f, "buffer") };
@@ -375,6 +390,11 @@ fn run(opener: &Opener, f: &First, target: Target, started: Instant, first_ms: f
     loop {
         if stop() {
             return gave(f, "stopped");
+        }
+        let now = f.aimed();
+        if now != target {
+            let Some(blank) = Blank::new(now) else { return gave(f, "buffer") };
+            (p, target, drawn_at) = (Painter::new(&store, blank, now), now, 0);
         }
         let st = store.status();
         let elapsed = started.elapsed().as_secs_f64() * 1e3;
@@ -555,6 +575,31 @@ mod tests {
         assert_eq!(lost_from(Some("present")), Lost::Present);
         assert_eq!(LOST_DEFAULT, Lost::Present);
         assert_eq!(lost_from(Some("")), LOST_DEFAULT);
+    }
+
+    /// The desktop gives the window another size than it was asked for with,
+    /// and says so while the picture is opened: the frame is for that size.
+    #[test]
+    fn a_new_size_before_the_frame() {
+        let dir = super::super::app_start::pictures("first_aim", &[("1.tif", 2000, 1000, [200, 30, 40])]);
+        let opener: &'static Opener = Box::leak(Box::new(Opener::new()));
+        let win = Win::open((900, 641), 96);
+        opener.set_hold(true);
+        opener.want(dir.join("1.tif"));
+        let f = start(opener, Target { w: 900, h: 641, dpi: 96 }, win, Instant::now(), 1e6).unwrap();
+        let to = Target { w: 700, h: 500, dpi: 144 };
+        f.aim(to);
+        opener.set_hold(false);
+        let end = Instant::now() + Duration::from_secs(20);
+        while !f.ready() {
+            assert!(Instant::now() < end && !f.over(), "{}", f.why());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let Claim::Ready(d) = f.claim(opener) else { panic!("not ready") };
+        assert_eq!((d.target, d.buf.w, d.buf.h, d.layout), (to, 700, 500, Layout::new(700, 500, 144)));
+        assert!(d.drawn.len() == d.layout.canvas.h as usize && d.drawn.iter().all(|r| *r));
+        drop(d);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

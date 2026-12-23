@@ -125,12 +125,11 @@ struct Said {
 
 unsafe extern "C" fn error(text: *const c_char, user: *mut c_void) {
     // SAFETY: `user` is the reader's `Said`; the text ends with a null.
-    let (said, text) = unsafe { (&mut *(user as *mut Said), CStr::from_ptr(text)) };
-    // (Where there is no memory it says so, and none is asked for here to hear it.)
-    let has = |word: &[u8]| text.to_bytes().windows(word.len()).any(|w| w.eq_ignore_ascii_case(word));
-    said.memory |= has(b"memory") || has(b"allocat");
-    if said.first.is_none() && !said.memory {
-        said.first = Some(text.to_string_lossy().trim().to_string());
+    let (said, text) = unsafe { (&mut *(user as *mut Said), CStr::from_ptr(text).to_string_lossy()) };
+    let lower = text.to_ascii_lowercase();
+    said.memory |= lower.contains("memory") || lower.contains("allocat");
+    if said.first.is_none() {
+        said.first = Some(text.trim().to_string());
     }
 }
 
