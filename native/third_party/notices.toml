@@ -1,0 +1,1042 @@
+# What notices.py can't read from the sources themselves (docs/PHASE6_DESIGN.md 9.6, P6-R6a). Plain facts, each with
+# where it comes from. The texts named here are in notices/texts ("repo:" names a file under native/).
+#
+#   [[text]]        a crate whose package holds no text of its licence: the text, where it is from and why
+#   [[looked_at]]   what the sources of a crate or library say beside its licence files, looked at by a person
+#   [[library]]     how each linked C or C++ library is listed, and which of its files are printed
+#   [[ported]]      code or data taken over into our own files
+#   [[not_ported]]  our files whose comments only sound like it
+#   [[runtime]]     what the C and C++ compilers add
+#   [[kind]]        what each less usual licence asks, and how that is met
+#   [[open]]        what must be settled before a release: printed by every run, an error with --release
+
+# --- Crates without a text ---------------------------------------------------------------------------------------------
+
+[[text]]
+crates = ["zune-core", "zune-inflate", "zune-jpeg"]
+licence = "MIT"
+file = "zune-mit.txt"
+from = "MIT, from LICENSE-MIT of zune-core 0.5.4"
+why = "The text is that of another package of the same project (github.com/etemesi254/zune-image), whose licence is the same."
+
+[[text]]
+crates = ["turbojpeg-sys"]
+licence = "Unlicense"
+file = "unlicense.txt"
+from = "Unlicense, the standard text"
+why = "Its Cargo.toml offers MIT or the Unlicense; the Unlicense is used, as its text is the same for everyone and names no holder that would have to be guessed."
+
+[[text]]
+crates = ["objc2", "objc2-*", "block2", "dispatch2"]
+licence = "MIT"
+file = "mit.txt"
+from = "MIT, the standard text with the authors its Cargo.toml names"
+why = "Its README points to LICENSE.md of the project (github.com/madsmtm/objc2), which the package leaves out."
+
+# --- What crates and libraries say beside their licence files ------------------------------------------------------------
+# words: what notices.py found, with * for any: another licence's name ("GPL in src/x.c"; GPL, MPL, OFL, commercial, MIT,
+#        Apache-2.0, ...), "C code", "file x.ttf", and "from FILE: what it says", where a comment says that its code is another's.
+# licence, part, texts: that part is under another licence or has another holder: both are printed.  say: printed.
+# why: why there is nothing to print; it stays here.
+# Texts that the package itself doesn't hold come from another copy on this PC: libdeflate, snappy, zlib and libpng from the
+# folder licenses of the Python package imagecodecs 2026.11.11, libvpx from LICENSE-3RD-PARTY.txt of opencv-python-headless
+# 5.1.0, tokio from the crate tracing 0.1.44 of the same project, freetype and harfbuzz from the licence file of the Python
+# package Pillow 13.0.0, ttf-parser, skia (with tiny-skia's own holder) and miniz from the crates ttf-parser 0.25.1,
+# tiny-skia 0.12.0 and miniz_oxide 0.8.9, libavif from Pillow's too. lyon, wide, xorshift, libxcb-cursor and the MinGW-w64
+# runtime (with gdtoa) come from their projects' own pages, fetched on 2026-12-22 with the user's yes.
+
+[[looked_at]]
+crate = "turbojpeg-sys"
+words = ["C code"]
+say = "Its C code is libjpeg-turbo, which has an entry of its own."
+
+[[looked_at]]
+crate = "flashraw"
+words = ["file src/edgeaware/bayer.bin", "file src/edgeaware/xtrans.bin"]
+say = "Its two tables of filters (bayer.bin, xtrans.bin) are, by its own words, fitted by its author's program to training pictures."
+
+[[looked_at]]
+crate = "flashraw-codecs"
+words = ["from src/nikon_he.rs: *RAWmakase*"]
+say = "Its reader of Nikon's HE files took the place of one based on RAWmakase (MIT, Piotr Chmolowski and the RAWmakase contributors) and is, by its own words, an independent one."
+
+[[looked_at]]
+crate = "zune-inflate"
+words = ["from *libdeflate*"]
+part = "libdeflate, by Eric Biggers"
+licence = "MIT"
+say = "The crate is \"heavily based\" on it, as its README says, and has its CRC tables."
+texts = ["libdeflate.txt"]
+
+[[looked_at]]
+crate = "zune-jpeg"
+words = ["from *stb*"]
+say = "Its tables for reading Huffman codes, how it places blocks and one rounding are after stb_image, by Sean Barrett and others, which is in the public domain."
+
+[[looked_at]]
+crate = "zune-jpeg"
+words = ["from *newbedev.com*"]
+say = "How it turns a block of 8 x 8 numbers with AVX2 was translated, as it says, from an answer published at newbedev.com/transpose-an-8x8-float-using-avx-avx2: the usual order of these instructions."
+
+[[looked_at]]
+crate = "zune-jpeg"
+words = ["from *google/libultrahdr*"]
+why = "The four letters by which a marker is known."
+
+[[looked_at]]
+crate = "zlib-rs"
+words = ["from *stock zlib*"]
+part = "zlib, by Jean-loup Gailly and Mark Adler"
+licence = "Zlib"
+say = "The crate does what zlib and zlib-ng do; its checksum for Arm processors was ported from zlib."
+texts = ["zlib.txt"]
+
+[[looked_at]]
+crate = "zlib-rs"
+words = ["from *Agner Fog's vector library*"]
+part = "Vector class library, by Agner Fog"
+licence = "Apache-2.0"
+say = "Changed: one function, the sum of eight numbers in src/adler32/avx2.rs, written in Rust after it."
+texts = ["apache-2.0.txt"]
+
+[[looked_at]]
+crate = "zlib-rs"
+words = ["from *docs.rs/tokio*"]
+part = "tokio"
+licence = "MIT"
+say = "One small type (src/deflate/sym_buf.rs) was made from its ReadBuf."
+texts = ["tokio.txt"]
+
+[[looked_at]]
+crate = "zlib-rs"
+words = ["from *mcountryman/simd-adler32*"]
+why = "Only for WebAssembly; simd-adler32 is linked besides, with its text."
+
+[[looked_at]]
+crate = "zlib-rs"
+words = ["from *doc/crc-doc.1.0.pdf*"]
+why = "A published algorithm (Mark Adler's paper on CRCs)."
+
+[[looked_at]]
+crate = "image-webp"
+words = ["from *libwebp*"]
+part = "libwebp, by Google"
+licence = "BSD-3-Clause"
+say = "How it mixes pictures by their alpha and turns YUV into RGB are after its anim_decode.c and yuv.h."
+texts = ["libwebp.txt"]
+
+[[looked_at]]
+crate = "fast_image_resize"
+words = ["from *Pillow*"]
+part = "Pillow-SIMD, a faster version of Pillow by its contributors"
+licence = "MIT-CMU"
+say = "Its scaling (src/convolution) and how it finds the box to cut out for a given shape are based on code of theirs."
+texts = ["pillow.txt"]
+
+[[looked_at]]
+crate = "exr"
+words = ["from *[Oo]pen[Ee][Xx][Rr]*"]
+why = "Its LICENSE.md, which is printed, holds OpenEXR's text beside its own."
+
+[[looked_at]]
+crate = "rayon"
+words = ["from *orlp/pdqsort*"]
+say = "Its sort is after the one of Rust's standard library, whose text is here, and that after pattern-defeating quicksort by Orson Peters (Zlib licence)."
+
+[[looked_at]]
+crate = "rayon"
+words = ["from *itertools*"]
+why = "One adaptor (Update), which nothing in the program uses; code for any type is only in a program that uses it."
+
+[[looked_at]]
+crate = "adler2"
+words = ["from README.md: *jonas-schievink/adler*"]
+why = "The older crate is by the same author under the same licences; its text is this one."
+
+[[looked_at]]
+crate = "miniz_oxide"
+words = ["from *jonas-schievink/adler*", "from *zlib*"]
+why = "It speaks of adler2, which is linked with its own text, of tests, which are not compiled, and of an idea. (miniz, of which it is a port, is named in its own text.)"
+
+[[looked_at]]
+crate = "byteorder-lite"
+words = ["from *`byteorder`*"]
+why = "Its text names byteorder's author, Andrew Gallant."
+
+[[looked_at]]
+crate = "ruzstd"
+words = ["from src/dictionary/*"]
+why = "Only with its feature dict_builder, which is off."
+
+[[looked_at]]
+crate = "libc"
+words = ["from src/new/*", "from src/unix/nuttx/*", "from *src/unix/notbsd/*"]
+why = "Names and numbers of the systems' own C libraries, and of systems the program isn't made for."
+
+[[looked_at]]
+crate = "libc"
+words = ["from *torvalds/linux*"]
+why = "One line of arithmetic, how Linux numbers its requests to devices (the macro _IOC of its public headers), in functions that nothing in the program calls."
+
+[[looked_at]]
+crate = "libc"
+words = ["from *bytemuck*"]
+why = "Three lines of a macro that is used while compiling."
+
+[[looked_at]]
+library = "libjpeg-turbo"
+words = ["from *Markus Kuhn's JBIG implementation*"]
+say = "How its arithmetic coding (jcarith.c and jdarith.c, by Guido Vollbeding) stores the table of states comes, as they say, from Markus Kuhn's JBIG implementation; both files are published under the IJG licence."
+
+[[looked_at]]
+library = "libjpeg-turbo"
+words = ["from *XParseGeometry*"]
+why = "How its tool jpegtran reads a size written in words; neither the library nor the program calls it."
+
+[[looked_at]]
+library = "libjpeg-turbo"
+words = ["from src/jmemsys.h: *jconfig.h*"]
+why = "Its own file, made while it is built."
+
+[[looked_at]]
+library = "libjxl"
+words = ["from *vectormath_exp.h*", "Apache-2.0 in lib/jxl/base/fast_math-inl.h"]
+part = "Vector class library, by Agner Fog"
+licence = "Apache-2.0"
+say = "Changed: one function (CubeRootAndAdd in lib/jxl/base/fast_math-inl.h, for the colours) was made from its vectormath_exp.h."
+texts = ["apache-2.0.txt"]
+
+[[looked_at]]
+library = "libjxl"
+words = ["from *vpxyz/xorshift*", "from *xorshift128+-inl.h*", "MIT in lib/jxl/xorshift128plus-inl.h"]
+part = "xorshift, by Vincenzo Pupillo"
+licence = "MIT"
+say = "The random numbers for film grain and for sampling (lib/jxl/xorshift128plus-inl.h) were adapted from it."
+texts = ["xorshift.txt"]
+
+[[looked_at]]
+library = "libjxl"
+words = ["from *avx512fintrin.h*"]
+why = "One function for Clang before version 10 (Apple's before 12); no system's package is built with one."
+
+[[looked_at]]
+library = "libjxl"
+words = ["from *parallel_runner_thread.h*"]
+why = "Its own file."
+
+[[looked_at]]
+library = "brotli"
+words = ["from *google/snappy*"]
+part = "snappy, by Google"
+licence = "BSD-3-Clause"
+say = "The fastest way its encoder works (c/enc/compress_fragment.c) was adapted from it."
+texts = ["snappy.txt"]
+
+[[looked_at]]
+library = "brotli"
+words = ["from *nemequ/hedley*"]
+say = "A few macros that speak to the compiler are from hedley, by Evan Nemerson, with his permission."
+
+[[looked_at]]
+library = "highway"
+words = ["from *simde-detect-clang.h*", "from *Accelerating AES*", "from *bearssl.org*"]
+why = "Questions to the compiler, of which nothing is in the program; encryption (AES and its products), which nothing in the program uses."
+
+[[looked_at]]
+library = "highway"
+words = ["from *stackoverflow.com*"]
+why = "The idea of how to turn large numbers into floating point, put into Highway's own operations."
+
+[[looked_at]]
+library = "libwebp"
+words = ["from *libvpx*", "from *vp8/encoder/arm/neon*"]
+part = "libvpx, by the WebM Project"
+licence = "BSD-3-Clause"
+say = "Its transforms for Arm processors were adapted from it."
+texts = ["libvpx.txt"]
+
+[[looked_at]]
+library = "libwebp"
+words = ["from *Somnath Banerjee*"]
+why = "Google's own code for another processor, under the same text."
+
+[[looked_at]]
+library = "libaom"
+words = ["from aom_dsp/fastssim.c: *", "from aom_dsp/flow_estimation/ransac.c: *", "from aom_ports/x86_abi_support.asm: *"]
+why = "Four numbers and an idea from papers, and a word about the assembler."
+
+[[looked_at]]
+library = "xz"
+words = ["from *Igor Pavlov*", "from *cryptopp.com*"]
+say = "Based on code that Igor Pavlov (LZMA SDK) and Wei Dai (Crypto++'s SHA-256) placed in the public domain."
+
+[[looked_at]]
+library = "xz"
+words = ["from *microarchitecture.pdf*"]
+why = "How fast processors are."
+
+# Crates that the window on Linux (L1, L2, L4) and its texts (F7) bring.
+
+[[looked_at]]
+crate = "skrifa"
+words = ["from *freetype*"]
+part = "FreeType, by David Turner, Robert Wilhelm, Werner Lemberg and others"
+licence = "FTL"
+say = "How it fits letters to pixels (src/outline) is based in part on the work of the FreeType team. Portions of this software are copyright The FreeType Project (https://freetype.org). All rights reserved."
+texts = ["freetype.txt"]
+
+[[looked_at]]
+crate = "skrifa"
+words = ["from *harfbuzz*"]
+part = "HarfBuzz"
+licence = "MIT-Modern-Variant"
+say = "How it finds circles in a font (src/decycler.rs) is based on it."
+texts = ["harfbuzz.txt"]
+
+[[looked_at]]
+crate = "skrifa"
+words = ["from src/outline/cff/mod.rs: *fontations/issues*"]
+why = "A test's numbers."
+
+[[looked_at]]
+crate = "read-fonts"
+words = ["from *github.com/harfbuzz/harfbuzz/blob*"]
+part = "HarfBuzz"
+licence = "MIT-Modern-Variant"
+say = "How it finds circles in a font and the next member of a set are based on it."
+texts = ["harfbuzz.txt"]
+
+[[looked_at]]
+crate = "read-fonts"
+words = ["from *ttf_parser*"]
+part = "ttf-parser, by Yevhenii Reizner"
+licence = "MIT"
+say = "How it counts the points of a letter (src/tables/glyf.rs) is from it."
+texts = ["ttf-parser.txt"]
+
+[[looked_at]]
+crate = "read-fonts"
+words = ["from *skia.googlesource.com*"]
+part = "Skia, by Google"
+licence = "BSD-3-Clause"
+say = "Its table of the languages' numbers is from it."
+texts = ["skia.txt"]
+
+[[looked_at]]
+crate = "read-fonts"
+words = ["from *fontations/issues*", "from *HarfRuzz test font*"]
+why = "Numbers of tests."
+
+[[looked_at]]
+crate = "harfrust"
+words = ["from README.md: *", "from src/lib.rs: *HarfBuzz*"]
+why = "Its own text names HarfBuzz's developers, and RustyBuzz's author, Yevhenii Reizner."
+
+[[looked_at]]
+crate = "kurbo"
+words = ["from *fonttools*"]
+part = "cu2qu of fontTools, by Google"
+licence = "Apache-2.0"
+say = "Changed: how it makes quadratic curves from cubic ones (src/cubicbez.rs) was ported to Rust from it. Copyright 2015 Google Inc."
+texts = ["apache-2.0.txt"]
+
+[[looked_at]]
+crate = "kurbo"
+words = ["from *nical/lyon*"]
+part = "lyon, by Nicolas Silva"
+licence = "MIT"
+say = "How it draws an arc of SVG was adapted from it."
+texts = ["lyon.txt"]
+
+[[looked_at]]
+crate = "kurbo"
+words = ["from *malczak*", "from *pomax.github.io*"]
+say = "The length of a quadratic curve is after a page of malczak.linuxpl.com, with permission, as it says; the numbers of Gauss and Legendre are from pomax.github.io/bezierinfo."
+
+[[looked_at]]
+crate = "tiny-skia"
+words = ["from *Lokathor/wide*"]
+part = "wide, by Daniel Gee (Lokathor)"
+licence = "Zlib"
+say = "How it works on several numbers at once (src/wide) is based on it, changed."
+texts = ["wide.txt"]
+
+[[looked_at]]
+crate = "tiny-skia*"
+words = ["from *Sk*.cpp*"]
+why = "Its own text names Skia's holder, Google."
+
+[[looked_at]]
+crate = "yazi"
+words = ["from *miniz*"]
+part = "miniz, by Rich Geldreich and others, and miniz_oxide"
+licence = "MIT"
+say = "Its compressor is based on both."
+texts = ["miniz.txt"]
+
+[[looked_at]]
+crate = "yazi"
+words = ["from *libdeflate*"]
+part = "libdeflate, by Eric Biggers"
+licence = "MIT"
+say = "Its decompressor is based on the techniques in it."
+texts = ["libdeflate.txt"]
+
+[[looked_at]]
+crate = "x11rb"
+words = ["from src/cursor/*libxcb-cursor*"]
+part = "libxcb-cursor, by Michael Stapelberg and Keith Packard"
+licence = "MIT"
+say = "How it finds and reads the picture of a pointer is based on it. Copyright 2013 Michael Stapelberg; 2002 Keith Packard for the part that came from libXcursor."
+texts = ["libxcb-cursor.txt"]
+
+[[looked_at]]
+crate = "x11rb-protocol"
+words = ["from src/parse_display/*", "from src/resource_manager/*", "from *comes from the X11 server*"]
+why = "Tests, and where a message comes from."
+
+[[looked_at]]
+crate = "xkeysym"
+words = ["from *xkbcommon/libxkbcommon*"]
+say = "Its table of keys and letters is from libxkbcommon's keysym-utf.c, which is in the public domain, as it says."
+
+[[looked_at]]
+crate = "xcursor"
+words = ["from *xorg/lib/libxcursor*"]
+why = "Three comparisons with the limits of the file format."
+
+[[looked_at]]
+crate = "winit-common"
+words = ["from *linux*input-event-codes.h*"]
+why = "The numbers of the keys, from the public headers of Linux."
+
+[[looked_at]]
+crate = "calloop"
+words = ["from *bytecodealliance/rustix*"]
+why = "The names of the system's signals."
+
+[[looked_at]]
+crate = "rustix"
+words = ["from src/maybe_polyfill/no_std/mod.rs: *", "from src/weak.rs: *", "from src/types.rs: *rust-lang/libc*"]
+why = "Rust's own standard library and libc, whose texts are here."
+
+[[looked_at]]
+crate = "data-url"
+words = ["from *hyperium/mime*"]
+say = "Its table of the letters that a name may have in HTTP is from the crate mime."
+
+[[looked_at]]
+crate = "dpi"
+words = ["from *rust-lang/libm*"]
+why = "Its package has libm's text, LICENSE-LIBM-MIT, which is printed."
+
+[[looked_at]]
+crate = "fastrand"
+words = ["from src/lib.rs: *"]
+why = "Published ways (Daniel Lemire's for a number below another, long multiplication, picking some of a row) and the numbers of wyhash, which is in the public domain."
+
+[[looked_at]]
+crate = "once_cell"
+words = ["from src/lib.rs: *lazy_static*"]
+why = "Where its idea is from."
+
+[[looked_at]]
+crate = "ctor"
+words = ["from README.md: *neon*"]
+why = "An idea."
+
+[[looked_at]]
+crate = "tracing"
+words = ["from README.md: *"]
+why = "Examples in its description."
+
+[[looked_at]]
+crate = "imagesize"
+words = ["from src/formats/hdr.rs: *"]
+why = "Where the numbers of a picture's directions are explained."
+
+[[looked_at]]
+crate = "raw-window-handle"
+words = ["from *xproto.h*"]
+why = "The name of a type."
+
+[[looked_at]]
+crate = "block2"
+words = ["from *libobjc2*"]
+why = "It speaks of another system's library."
+
+[[looked_at]]
+crate = "objc2"
+words = ["from *libobjc2*"]
+why = "It speaks of another system's library."
+
+[[looked_at]]
+crate = "sctk-adwaita"
+words = ["from src/theme.rs: *"]
+why = "Which setting of the desktop it asks for."
+
+[[looked_at]]
+crate = "wayland-protocols-plasma"
+words = ["BSD in *surface-extension.xml"]
+say = "Its description of a protocol of Qt's (surface-extension.xml, BSD-3-Clause, Digia Plc and/or its subsidiaries) is not used."
+
+[[looked_at]]
+crate = "wayland-backend"
+words = ["C code"]
+say = "Its one C file (log_shim.c) is its own and under its licence."
+
+[[looked_at]]
+crate = "wayland-protocols-plasma"
+words = ["C code"]
+say = "The C file in its package is a test of KDE's that is not compiled."
+
+[[looked_at]]
+crate = "wayland-protocols-plasma"
+words = ["GPL in *"]
+part = "Its descriptions of KDE's Wayland protocols (blur.xml is the one used)"
+licence = "LGPL-2.1-or-later"
+asks = "that whoever has the program can have this part's source and put a changed one in its place."
+met = "the names and numbers of the protocol are made from the description while the program is built; the description is in the package on crates.io, and the program's whole source is public, so it can be built with a changed one."
+texts = ["lgpl-2.1.txt"]
+
+[[looked_at]]
+crate = "wayland-protocols-misc"
+words = ["GPL in *"]
+part = "Its description of KDE's server-decoration protocol"
+licence = "LGPL-2.1-or-later"
+asks = "that whoever has the program can have this part's source and put a changed one in its place."
+met = "the names and numbers of the protocol are made from the description while the program is built; the description is in the package on crates.io, and the program's whole source is public, so it can be built with a changed one."
+texts = ["lgpl-2.1.txt"]
+
+[[looked_at]]
+crate = "sctk-adwaita"
+words = ["MPL in src/lib.rs"]
+part = "The outline of its title bar (src/lib.rs, after github.com's snui)"
+licence = "MPL-2.0"
+asks = "that whoever has the program is told where the source of these files is, and that changes to them stay under it."
+met = "the source is public: the package on crates.io, to which the page above leads, and what this program changes in it in the program's own source."
+texts = ["mpl-2.0.txt"]
+
+[[looked_at]]
+crate = "sctk-adwaita"
+words = ["OFL in *", "file src/title/Cantarell-Regular.ttf"]
+say = "The font in its package (Cantarell, SIL Open Font License) is only compiled in with its feature ab_glyph, which is off."
+
+# --- C and C++ libraries --------------------------------------------------------------------------------------------------
+# texts: printed whole (cut: from the first words to the second). comments: the comment a source file opens with.
+# unused: kept by build_deps.py and not printed, with the reason. compiled: the files that are read for other holders,
+# other licences and code of others. declared: what it is offered under, where that is more than is used.
+
+[[library]]
+name = "libjpeg-turbo"
+crate = "turbojpeg-sys"
+folder = "libjpeg-turbo"
+version_from = "CMakeLists.txt"
+version_is = 'set\(VERSION ([\d.]+)\)'
+licence = "IJG AND BSD-3-Clause AND Zlib"
+page = "https://libjpeg-turbo.org"
+use = "This software is based in part on the work of the Independent JPEG Group. Unchanged, as the crate turbojpeg-sys brings it. IJG for the libjpeg library, BSD-3-Clause for the TurboJPEG API, Zlib for the SIMD code."
+texts = ["README.ijg", "LICENSE.md"]
+cut = { "README.ijg" = ["LEGAL ISSUES", "REFERENCES"] }
+comments = ["simd/nasm/jsimdext.inc"]
+compiled = '^(src/(?!rd|wr|cdjpeg|cjpeg|djpeg|jpegtran|md5|tj|example)[^/]+$|simd/(x86_64|nasm|arm/aarch64)/|simd/arm/[^/]+$)'
+
+[[library]]
+name = "dav1d"
+licence = "BSD-2-Clause AND ISC"
+page = "https://code.videolan.org/videolan/dav1d"
+use = "Reads AVIF. ISC for its assembly macros (x86inc.asm)."
+texts = ["COPYING"]
+comments = ["src/ext/x86/x86inc.asm"]
+compiled = '^(src/(?!loongarch|ppc|riscv)|include/(common|dav1d)/)'
+
+[[library]]
+name = "libjxl"
+licence = "BSD-3-Clause"
+page = "https://github.com/libjxl/libjxl"
+use = "Reads and writes JPEG XL."
+texts = ["LICENSE", "PATENTS"]
+compiled = '^lib/(jxl|threads|include)/'
+
+[[library]]
+name = "highway"
+licence = "BSD-3-Clause"
+page = "https://github.com/google/highway"
+use = "SIMD code inside libjxl."
+declared = "Apache-2.0 OR BSD-3-Clause"
+texts = ["LICENSE-BSD3"]
+unused = { LICENSE = "Apache-2.0, the licence not chosen" }
+compiled = '^hwy/(?!tests|examples|contrib)'
+
+[[library]]
+name = "brotli"
+licence = "MIT"
+page = "https://github.com/google/brotli"
+use = "Compression inside libjxl."
+texts = ["LICENSE"]
+compiled = '^c/(common|dec|enc|include)/'
+
+[[library]]
+name = "skcms"
+licence = "BSD-3-Clause"
+page = "https://skia.googlesource.com/skcms"
+use = "Colour conversion inside libjxl."
+texts = ["LICENSE"]
+compiled = '^(skcms[^/]*|src/.*)$'
+
+[[library]]
+name = "libwebp"
+licence = "BSD-3-Clause"
+page = "https://chromium.googlesource.com/webm/libwebp"
+use = "Writes WebP, with its part libsharpyuv."
+texts = ["COPYING", "PATENTS"]
+compiled = '^(src|sharpyuv)/'
+
+[[library]]
+name = "libaom"
+licence = "BSD-2-Clause AND LicenseRef-AOM-Patent-License-1.0 AND BSD-3-Clause AND MIT AND ISC"
+page = "https://aomedia.googlesource.com/aom"
+use = "Writes AVIF. BSD-3-Clause for fastfeat, MIT for vector, ISC for its assembly macros (x86inc), each inside it."
+texts = ["LICENSE", "PATENTS", "third_party/fastfeat/LICENSE", "third_party/vector/LICENSE", "third_party/x86inc/LICENSE"]
+compiled = '^(aom|aom_dsp|aom_mem|aom_ports|aom_scale|aom_util|av1|third_party/(fastfeat|vector|x86inc|SVT-AV1))/'
+
+[[library]]
+name = "openjpeg"
+licence = "BSD-2-Clause"
+page = "https://www.openjpeg.org"
+use = "Reads JPEG 2000."
+texts = ["LICENSE"]
+comments = ["src/lib/openjp2/ht_dec.c"]
+compiled = '^src/lib/openjp2/'
+
+[[library]]
+name = "xz"
+licence = "0BSD"
+page = "https://tukaani.org/xz"
+use = "Its library liblzma only: unpacks LZMA in TIFF files. The parts of the xz package that are under other licences (its tools) are not in the program."
+texts = ["COPYING.0BSD"]
+unused = { COPYING = "the package's overview; what is used is 0BSD" }
+compiled = '^src/(liblzma|common)/'
+
+# --- Taken over into our own files ---------------------------------------------------------------------------------------
+# files: under native/, * for any. covers: further names by which the files' comments call the same source.
+
+[[ported]]
+name = "Little CMS"
+version = "2.19"
+licence = "MIT"
+page = "https://www.littlecms.com"
+use = "Its colour conversion, written again in Rust after its source, step by step."
+files = ["dfv_engine/src/colour/*.rs"]
+texts = ["repo:dfv_engine/src/colour/LICENSE-LCMS2"]
+
+[[ported]]
+name = "libvips"
+version = "8.18.8"
+licence = "LGPL-2.1-or-later"
+page = "https://www.libvips.org"
+use = "How it turns a CMYK picture into sRGB (Inks in cmyk.rs), written again in Rust after its icc_transform.c, CMYK2XYZ.c, XYZ2scRGB.c, scRGB2sRGB.c and LabQ2sRGB.c. By John Cupitt and the libvips developers (each file says \"This file is part of VIPS\" and names no other holder)."
+files = ["dfv_engine/src/colour/cmyk.rs"]
+asks = "that this part stays under it and says so, with what was changed, and that whoever has the program can have its source and put a changed one in its place."
+met = "the program's whole source is public, so this part can be changed and the program built again; its text is here. Not met yet: that the file itself says its licence."
+texts = ["lgpl-2.1.txt"]
+
+[[ported]]
+name = "Pillow"
+version = "13.0.0"
+licence = "MIT-CMU"
+page = "https://python-pillow.github.io"
+use = "Its readers of BMP, TGA, QOI, PNM, PCX, PSD, DDS, ICO, CUR and other rare kinds, and what it accepts and says, written again in Rust."
+files = ["dfv_engine/src/small/*.rs", "dfv_engine/src/rare/*.rs", "dfv_engine/src/rare/legacy/*.rs", "dfv_engine/src/colour/cmyk.rs",
+         "dfv_engine/src/colour/mod.rs", "dfv_engine/src/png/apng.rs",
+         "dfv_engine/src/sniff.rs"]
+texts = ["pillow.txt"]
+
+[[ported]]
+name = "imagecodecs"
+version = "2026.11.11"
+licence = "BSD-3-Clause"
+page = "https://www.cgohlke.com"
+use = "Its codecs for BMP, TGA, PCX, RGBE, LZW, PackBits and others, written again in Rust; its bmp.c and tga.c are under 0BSD, which asks for nothing. Its rgbe.c is a changed copy of Bruce Walter's rgbe.c, published with the words \"use at your own risk\"."
+files = ["dfv_engine/src/small/*.rs", "dfv_engine/src/rare/*.rs", "dfv_engine/src/tiff/*.rs", "dfv_engine/src/export/lzw.rs", "dfv_engine/src/fits/tiles.rs",
+         "dfv_engine/src/png/apng.rs"]
+covers = ["rgbe.c"]
+texts = ["imagecodecs.txt"]
+
+[[ported]]
+name = "tifffile"
+version = "2026.11.26"
+licence = "BSD-3-Clause"
+page = "https://www.cgohlke.com"
+use = "How it reads a TIFF file's directories and pages, written again in Rust."
+files = ["dfv_engine/src/tiff/*.rs"]
+texts = ["tifffile.txt"]
+
+[[ported]]
+name = "libtiff"
+version = "4.7"
+licence = "libtiff"
+page = "https://libtiff.gitlab.io/libtiff/"
+use = "What it repairs and refuses in a TIFF file, with its words, written again in Rust."
+files = ["dfv_engine/src/tiff/libtiff.rs", "dfv_engine/src/tiff/lzw.rs", "dfv_engine/src/tiff/mod.rs", "dfv_engine/src/tiff/strips.rs"]
+texts = ["libtiff.txt"]
+
+[[ported]]
+name = "libnsgif"
+version = "in libvips 8.18.8"
+licence = "MIT"
+page = "https://www.netsurf-browser.org/projects/libnsgif/"
+use = "Its GIF reader, written again in Rust."
+files = ["dfv_engine/src/small/nsgif.rs", "dfv_engine/src/small/vips.rs"]
+covers = ["libvips"]
+texts = ["libnsgif.txt"]
+
+[[ported]]
+name = "libavif"
+version = "1.4.2"
+licence = "BSD-2-Clause"
+page = "https://github.com/AOMediaCodec/libavif"
+use = "The table that turns a quality of 0 to 100 into libaom's quantizer (its src/codec_aom.c; libheif, which Python saves with, has it from there and says so)."
+files = ["dfv_engine/src/export/avif.rs"]
+texts = ["libavif.txt"]
+
+[[ported]]
+name = "libwebp"
+version = "1.6.0"
+licence = "BSD-3-Clause"
+page = "https://chromium.googlesource.com/webm/libwebp"
+use = "Its demuxer and the rounding of its decoder, written again in Rust. (The library itself is linked too.)"
+files = ["dfv_engine/src/small/webp.rs", "dfv_engine/vendor/image-webp/src/dfv.rs"]
+covers = ["libvips"]
+texts = ["libwebp.txt"]
+
+[[ported]]
+name = "qoi.h"
+version = "1.0 of the format"
+licence = "MIT"
+page = "https://qoiformat.org"
+use = "Its reader and writer, written again in Rust."
+files = ["dfv_engine/src/small/qoi.rs", "dfv_engine/src/export/extra/qoi.rs"]
+texts = ["qoi.txt"]
+
+[[ported]]
+name = "bcdec"
+version = "0.98"
+licence = "MIT"
+page = "https://github.com/iOrange/bcdec"
+use = "Its BC1 to BC5 decoders, written again in Rust."
+files = ["dfv_engine/src/rare/dds.rs", "dfv_engine/src/rare/mod.rs"]
+texts = ["bcdec.txt"]
+
+[[ported]]
+name = "CFITSIO"
+version = "in imagecodecs 2026.11.11"
+licence = "LicenseRef-CFITSIO"
+page = "https://heasarc.gsfc.nasa.gov/fitsio/"
+use = "Its Rice decoder (ricecomp.c), written again in Rust."
+files = ["dfv_engine/src/fits/tiles.rs"]
+texts = ["cfitsio.txt"]
+
+[[ported]]
+name = "libjpeg"
+version = "in libjpeg-turbo 3.1.0"
+licence = "IJG"
+page = "https://libjpeg-turbo.org"
+use = "This software is based in part on the work of the Independent JPEG Group. The JPEG writer's arithmetic and parts of the reader's, written again in Rust after jccolor.c, jfdctint.c, jcdctmgr.c, jidctint.c, jdsample.c and jdmerge.c. (The library itself is linked too.)"
+files = ["src/jpeg/*.rs", "dfv_engine/src/jpeg/*.rs", "dfv_engine/src/tiff/jpeg.rs", "dfv_engine/vendor/zune-jpeg/src/idct/*.rs", "dfv_engine/vendor/zune-jpeg/src/color_convert/*.rs"]
+covers = ["Pillow", "libvips"]
+texts = ["ijg.txt"]
+
+[[ported]]
+name = "libpng"
+version = "1.6"
+licence = "Libpng"
+page = "http://www.libpng.org/pub/png/libpng.html"
+use = "Which colour profiles it refuses in a PNG file, written again in Rust after the checks in its png.c."
+files = ["dfv_engine/src/colour/mod.rs"]
+texts = ["libpng.txt"]
+
+[[ported]]
+name = "NumPy"
+version = "2.5.5"
+licence = "BSD-3-Clause"
+page = "https://numpy.org"
+use = "How it draws a line between points (interp, in its compiled_base.c) and finds percentiles, written again in Rust."
+files = ["dfv_engine/src/export/formats.rs", "dfv_engine/src/tiff/tone.rs"]
+texts = ["numpy.txt"]
+
+[[ported]]
+name = "CPython"
+version = "3.14.3"
+licence = "PSF-2.0"
+page = "https://www.python.org"
+use = "How it takes Windows' paths apart (ntpath.py), writes a text in quotes (unicodeobject.c) and finds the nearest fraction (fractions.py), written again in Rust."
+files = ["dfv_engine/src/paths.rs", "dfv_engine/src/text.rs", "dfv_engine/src/export/tiff.rs"]
+asks = "its text and notice in the package, and a short summary of what was changed."
+met = "its text is here; changed is that these few functions were written in Rust, for texts of Windows' 16-bit units and whole numbers of a fixed size."
+texts = ["cpython.txt"]
+
+[[ported]]
+name = "CMYK profile"
+version = "of libvips 8.18.8"
+licence = "LicenseRef-public-domain"
+page = "https://www.libvips.org"
+use = "cmyk.icm of libvips' source, by Graeme W. Gill, cut to the tables a conversion to the screen reads."
+files = ["dfv_engine/src/colour/cmyk.icc"]
+texts = ["cmyk-profile.txt"]
+
+[[ported]]
+name = "sRGB profile"
+version = "of Little CMS"
+licence = "LicenseRef-public-domain"
+page = "https://www.littlecms.com"
+use = "The profile Little CMS makes for sRGB, put into saved pictures."
+files = ["dfv_engine/src/export/srgb.icc"]
+texts = ["srgb-profile.txt"]
+
+# Files whose comments name a program near the word "port" without holding anything of it.
+
+[[not_ported]]
+file = "dfv_engine/src/export/avif.rs"
+names = ["libheif"]
+why = "Which of libaom's settings Python's libheif is seen to give it, and BT.601's matrix with the rounding that gives the same bytes; the calls are libaom's own interface. The quality table is libavif's and is told above."
+
+[[not_ported]]
+file = "dfv_engine/src/export/webp.rs"
+names = ["libwebp"]
+why = "It calls libwebp, which is linked, and its text is printed."
+
+[[not_ported]]
+file = "third_party/shim/webp_lossless.c"
+names = ["libwebp"]
+why = "It is libwebp's code with changes, compiled into libwebp, which is linked, and its text is printed; the file says so at its head."
+
+[[not_ported]]
+file = "third_party/shim/webp_shim.c"
+names = ["libwebp"]
+why = "It is built with libwebp, which is linked, and its text is printed."
+
+[[not_ported]]
+file = "dfv_engine/src/export/mod.rs"
+names = ["Little CMS", "libvips"]
+why = "It calls the port in src/colour."
+
+[[not_ported]]
+file = "dfv_engine/src/clib/jxl.rs"
+names = ["libjxl"]
+why = "It says how libjxl, which is linked, calls it."
+
+[[not_ported]]
+file = "third_party/shim/opj_shim.c"
+names = ["OpenJPEG"]
+why = "It declares a function of OpenJPEG, which is linked."
+
+[[not_ported]]
+file = "dfv_engine/src/rare/jp2/look.rs"
+names = ["OpenJPEG"]
+why = "The standard's formula and how OpenJPEG rounds it. (OpenJPEG is linked, and its text is printed.)"
+
+[[not_ported]]
+file = "dfv_engine/src/rare/exr.rs"
+names = ["OpenEXR"]
+why = "What OpenEXR refuses, found by trying each value."
+
+[[not_ported]]
+file = "dfv_engine/src/rare/mod.rs"
+names = ["OpenEXR"]
+why = "A table of what Python's readers were."
+
+[[not_ported]]
+file = "dfv_engine/src/sys/unix.rs"
+names = ["Linux"]
+why = "It says how often macOS counts its memory."
+
+[[not_ported]]
+file = "dfv_engine/src/tiff/samples.rs"
+names = ["NumPy"]
+why = "The order of bytes."
+
+[[not_ported]]
+file = "dfv_engine/src/tiff/jpeg.rs"
+names = ["libvips"]
+why = "It says what is left to libvips."
+
+[[not_ported]]
+file = "dfv_engine/src/tiff/mod.rs"
+names = ["libvips"]
+why = "It says what is left to libvips."
+
+# --- What the C and C++ compilers add ------------------------------------------------------------------------------------
+
+# The versions of WinLibs' package these entries were written for; notices.py compares them with the one on the PC.
+[windows_tools]
+GCC = "16.2.0"
+MinGW-w64 = "14.0.0"
+
+[[runtime]]
+name = "MinGW-w64 runtime"
+version = "14.0.0"
+targets = ["x86_64-pc-windows-gnu"]
+licence = "ZPL-2.1 AND LicenseRef-public-domain AND ISC AND MIT"
+page = "https://www.mingw-w64.org"
+use = "(Header files that MinGW-w64 took from Wine, under the LGPL, only describe Windows and put nothing into the program.) The start of the program and what C programs expect beyond Windows' own msvcrt.dll (libmingw32, libmingwex, libmsvcrt). ISC and the NetBSD Foundation's licence (BSD, two clauses) for getopt, MIT for some functions on text, memory and time (from musl), Sun Microsystems' notice for parts of its mathematics. Its texts are from COPYING.MinGW-w64-runtime.txt of its release 14.0.0."
+texts = ["mingw-w64.txt"]
+
+[[runtime]]
+name = "gdtoa, in the MinGW-w64 runtime"
+version = "14.0.0"
+targets = ["x86_64-pc-windows-gnu"]
+licence = "HPND"
+page = "https://www.netlib.org/fp/"
+use = "Numbers to text and back, in libmingwex. Its texts are from COPYING.MinGW-w64-runtime.txt of its release 14.0.0."
+texts = ["gdtoa.txt"]
+
+[[runtime]]
+name = "winpthreads"
+version = "14.0.0"
+targets = ["x86_64-pc-windows-gnu"]
+licence = "MIT AND BSD-3-Clause"
+page = "https://www.mingw-w64.org"
+use = "Threads for the C and C++ libraries. BSD-3-Clause for the parts from Lockless Inc."
+texts = ["winpthreads-mit.txt", "winpthreads-lockless.txt"]
+
+[[runtime]]
+name = "libstdc++ and libgcc"
+version = "GCC 16.2.0"
+targets = ["x86_64-pc-windows-gnu"]
+licence = "GPL-3.0-or-later WITH GCC-exception-3.1 AND HPND"
+page = "https://gcc.gnu.org"
+use = "The C++ runtime of libjxl and Highway. Copyright (C) the Free Software Foundation, Inc. and others. HPND for the parts of its containers that come from Hewlett-Packard and Silicon Graphics."
+texts = ["gcc-exception-3.1.txt", "gpl-3.0.txt", "stl-hp-sgi.txt"]
+
+[[runtime]]
+name = "libstdc++"
+version = "GCC 14"
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+licence = "GPL-3.0-or-later WITH GCC-exception-3.1 AND HPND"
+page = "https://gcc.gnu.org"
+use = "The C++ runtime of libjxl and Highway, from the container the program is built in (manylinux_2_28). Copyright (C) the Free Software Foundation, Inc. and others. HPND for the parts of its containers that come from Hewlett-Packard and Silicon Graphics. The C library (glibc) and libgcc_s are the system's own and not in the package; the few start-up instructions that glibc adds to every program may be passed on without conditions."
+texts = ["gcc-exception-3.1.txt", "gpl-3.0.txt", "stl-hp-sgi.txt"]
+
+[[runtime]]
+name = "libc++ (its headers)"
+version = "of the Xcode used"
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+licence = "Apache-2.0 WITH LLVM-exception"
+page = "https://libcxx.llvm.org"
+use = "What libjxl and Highway take from the headers of the C++ library. The library itself is the system's and not in the package."
+texts = ["apache-2.0.txt", "llvm-exception.txt"]
+
+# --- The less usual licences ------------------------------------------------------------------------------------------------
+
+[[kind]]
+licence = "IJG"
+asks = "the sentence \"This software is based in part on the work of the Independent JPEG Group\" in the documentation."
+met = "it stands in the entries of libjpeg-turbo and libjpeg."
+
+[[kind]]
+licence = "LicenseRef-AOM-Patent-License-1.0"
+asks = "nothing for using the library: it is the Alliance for Open Media's grant of patents, and ends for who sues over them."
+met = "its text is here."
+
+[[kind]]
+licence = "MIT-CMU"
+asks = "its notice in the package, and that the authors' names are not used to advertise."
+met = "its text is here."
+
+[[kind]]
+licence = "libtiff"
+asks = "its notice in the package, and that Sam Leffler's and Silicon Graphics' names are not used to advertise."
+met = "its text is here."
+
+[[kind]]
+licence = "Libpng"
+asks = "nothing of a program; in source, that the origin isn't misrepresented and changed versions are marked."
+met = "its text is here, and the source names what was taken from where."
+
+[[kind]]
+licence = "FTL"
+asks = "that its text goes with the program, and that the documentation says that the program is based in part on the work of the FreeType team."
+met = "its text is here, and the entry of the part says so."
+
+[[kind]]
+licence = "MIT-Modern-Variant"
+asks = "its notice and the paragraphs on liability in all copies."
+met = "its text is here."
+
+[[kind]]
+licence = "PSF-2.0"
+asks = "its notice in the package, a summary of the changes, and no use of the Python Software Foundation's marks."
+met = "its text is here, and CPython's entry holds the summary."
+
+[[kind]]
+licence = "HPND"
+asks = "its notice in the package, and that the holders' names are not used to advertise."
+met = "its text is here."
+
+[[kind]]
+licence = "ZPL-2.1"
+asks = "its notice in the package, no use of the holders' names or marks, and a notice in changed files."
+met = "its text is here and no file of it is changed."
+
+[[kind]]
+licence = "LicenseRef-CFITSIO"
+asks = "NASA's notice and disclaimer in every copy."
+met = "its text is here."
+
+[[kind]]
+licence = "LicenseRef-public-domain"
+asks = "nothing."
+met = "there is nothing to meet."
+
+[[kind]]
+licence = "Unicode-3.0"
+asks = "its notice in the package or its documentation, and that Unicode's name is not used to advertise."
+met = "its text is here."
+
+[[kind]]
+licence = "Apache-2.0 WITH LLVM-exception"
+asks = "nothing for the parts that a compiler puts into a program: the exception says so."
+met = "both texts are here all the same."
+
+[[kind]]
+licence = "GPL-3.0-or-later WITH GCC-exception-3.1"
+asks = "nothing for a program compiled with GCC: the exception allows it to hold these libraries and to be passed on under any terms."
+met = "every C and C++ file is compiled with GCC and no other program works on its code in between; both texts are here all the same."
+
+[[kind]]
+licence = "LGPL-2.1-or-later"
+asks = "that the part under it stays under it, that its text and holders are named, and that whoever has the program can have the part's source and put a changed one in its place."
+met = "the text is here; how the rest is met stands in the entry of each part."
+
+[[kind]]
+licence = "MPL-2.0"
+asks = "that whoever has the program is told where the source of the files under it is, and that those files stay under it."
+met = "how stands in the entry of each part."
+
+# --- To settle before a release ----------------------------------------------------------------------------------------------
+
+[[open]]
+file = "dfv_engine/src/colour/cmyk.rs"
+holds = "`Inks` is a port of that road from libvips"
+what = "dfv_engine/src/colour/cmyk.rs: Inks was written after libvips' source, which is under the LGPL 2.1 or later and no other licence (section 8.1: no copyleft-only part). Either write it again from the published rules alone (Bradford's matrix, IEC 61966-2-1), without libvips' source, or keep it, with libvips' holders, licence and the changes named at the top of the file."
+
+[[open]]
+file = "dfv_app/src/viewer/startup.rs"
+holds = "Qt's closed-hand cursor shape"
+what = "dfv_app/src/viewer/startup.rs: CLOSED_HAND is Qt's own cursor bitmap, copied. Qt is offered under the LGPL 3, the GPL or a commercial licence (rule 0.6: no commercial dual licence). Draw a hand of our own."
+
+[[open]]
+what = "flashraw's source is compared once more with LibRaw's and RawSpeed's before the release, as its versions before 0.3.0 followed LGPL code closely (section 5.2, rule 9), and the outcome is written down beside these texts. Neither source is on this PC. Its camera table (flashraw-camera-db, data/cameras.json) belongs to that: its README says that values no picture file could confirm \"are kept as stored\", and not where they come from."
+
+[[open]]
+crate = "wayland-protocols-plasma"
+what = "wayland-protocols-plasma holds protocol descriptions under the LGPL 2.1 or later alone, though its Cargo.toml says MIT (section 8.1: no copyleft-only part). Decide: allow it for Linux as its entry explains, or build winit without it."
+
+[[open]]
+crate = "wayland-protocols-misc"
+what = "wayland-protocols-misc holds KDE's server-decoration.xml, under the LGPL 2.1 or later alone, though its Cargo.toml says MIT. As for wayland-protocols-plasma: allow it for Linux as its entry explains, or build the window without it."
+
+[[open]]
+crate = "sctk-adwaita"
+what = "sctk-adwaita's src/lib.rs says of its title bar's outline that it should be under the MPL 2.0, though its Cargo.toml says MIT (section 8.1: no copyleft-only part). Decide: allow it for Linux as its entry explains, or draw the title bar ourselves."

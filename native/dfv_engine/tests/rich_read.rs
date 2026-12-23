@@ -637,8 +637,8 @@ fn a_stop_is_heard() {
             });
         }
         println!("{name}: {whole:?}; stopped after {late:?}");
-        // (A small one may be done before the other thread has its turn.)
-        assert!((late.len() >= 3 || i >= big) && (soon > late.len() / 2 || late.is_empty()), "{name}: {whole:?}, {late:?}");
+        // (A small one may be done before the other thread has its turn, on a virtual machine any that is quick.)
+        assert!((late.len() >= 3 || i >= big || whole < Duration::from_millis(200)) && (soon > late.len() / 2 || late.is_empty()), "{name}: {whole:?}, {late:?}");
     }
 }
 

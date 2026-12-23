@@ -252,9 +252,8 @@ impl Work {
 }
 
 /// What a thread needs to decode code blocks.
-#[derive(Default)]
 struct Bench {
-    decoder: Box<Decoder>,
+    decoder: Decoder,
     joined: Vec<u8>,
     fast: Option<Fast>,
 }
@@ -449,7 +448,11 @@ pub fn decode_blocks(works: &mut [Work], wanted: impl Fn(usize) -> std::ops::Ran
     let benches: Mutex<Vec<Bench>> = Mutex::new(Vec::new());
     let parts: Vec<Mutex<&mut [Job]>> = jobs.chunks_mut(BLOCKS).map(Mutex::new).collect();
     run_tasks(parts.len(), workers, cancel, |i| {
-        let mut bench = benches.lock().unwrap_or_else(|p| p.into_inner()).pop().unwrap_or_default();
+        let used = benches.lock().unwrap_or_else(|p| p.into_inner()).pop();
+        let mut bench = match used {
+            Some(bench) => bench,
+            None => Bench { decoder: Decoder::new().ok_or_else(no_memory)?, joined: Vec::new(), fast: None },
+        };
         for job in parts[i].lock().unwrap_or_else(|p| p.into_inner()).iter_mut() {
             if !job.run(&mut bench)? {
                 damaged.store(true, Ordering::Relaxed);

@@ -14,6 +14,7 @@ use dfv_engine::error::{plain_words, Doing};
 use dfv_engine::export::extra;
 use dfv_engine::export::formats::{self, SaveFormat};
 use dfv_engine::export::geometry::is_level;
+use dfv_engine::meta::KEEP_LOCATION;
 use dfv_engine::text::{py_float, py_strip, round_half_even};
 
 use super::cropbox::{output_size, whole, CropBox};
@@ -95,7 +96,7 @@ impl Default for Model {
             linear: false,
             thirds: false,
             safe: false,
-            no_location: false,
+            no_location: !KEEP_LOCATION,
             no_details: false,
         }
     }

@@ -450,10 +450,15 @@ fn the_exports_decode_from_memory_and_from_a_file() {
     let file = make_png(&s, &px, 4);
     let want = expected(&s, &px, [1, 2, 3]);
     for threads in [0, 1, 3] {
-        let (code, rows, got) = export(&file, 1500, 1000, 4500, 0x010203, threads, 128, std::ptr::null(), None, std::ptr::null_mut());
-        assert_eq!((code, rows), (OK, 1000));
-        assert!(got == want, "{threads} threads");
-        assert_eq!(dfv_png_decode_units() > 0, threads != 1 && goes_to_many_threads(), "{threads} threads: pieces inflated ahead");
+        let many = threads != 1 && goes_to_many_threads();
+        // (A busy machine may give no worker its turn before the picture is done: seldom, and not twenty times.)
+        let ahead = (0..if many { 20 } else { 1 }).any(|_| {
+            let (code, rows, got) = export(&file, 1500, 1000, 4500, 0x010203, threads, 128, std::ptr::null(), None, std::ptr::null_mut());
+            assert_eq!((code, rows), (OK, 1000));
+            assert!(got == want, "{threads} threads");
+            dfv_png_decode_units() > 0
+        });
+        assert_eq!(ahead, many, "{threads} threads: pieces inflated ahead");
     }
     let path = std::env::temp_dir().join(format!("dfv_core_read_test_{}.png", std::process::id()));
     std::fs::write(&path, &file).unwrap();

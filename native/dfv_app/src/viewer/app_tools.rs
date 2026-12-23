@@ -3,8 +3,8 @@
 //! event costs a look at an empty list, and nothing else here runs.
 
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use dfv_engine::work;
 
@@ -13,7 +13,7 @@ use super::os::{Cursor, Key, Mods, Msg, Pointer};
 use super::render::{BackBuffer, Rect};
 use super::tools::slot::{Desk, News, Open, Outside, Place, Progress, Showing, Shown, StandIn, Told, Took, Tool, Want};
 use super::tools::{pages, player};
-use super::{arrows, chrome, words, App, TOOL_TIMER};
+use super::{arrows, chrome, render, words, App, TOOL_TIMER};
 
 impl App {
     // ------------------------------------------------------------ coming and going
@@ -32,6 +32,9 @@ impl App {
         let (draws, frame) = (tool.draws(), tool.frame().is_some());
         self.tools.open.insert(at, Open { id, tool, with_picture });
         self.panel_owner();
+        if !with_picture {
+            self.tell_beside();
+        }
         self.inform(id, News::Picture);
         self.lay_tools(draws, frame);
         if self.tools.hint().is_some() {
@@ -49,7 +52,7 @@ impl App {
     #[inline(never)]
     fn lay_tools(&mut self, draws: bool, frame: bool) {
         if frame {
-            self.redraw_frame();
+            self.redraw_frame(WHOLE);
         }
         if !self.on_size() {
             if draws {
@@ -72,6 +75,7 @@ impl App {
         }
         self.lay_tools(gone.draws(), gone.frame().is_some());
         drop(gone);
+        self.tell_beside();
         self.show_cursor(None);
         self.refresh_chrome(false);
         self.arm_tools();
@@ -100,6 +104,8 @@ impl App {
     pub(super) fn drop_picture_tools(&mut self) {
         while let Some(id) = self.tools.open.iter().find(|o| o.with_picture).map(|o| o.id) {
             self.take_tool(id);
+            // (Nobody else would stop its timer.)
+            self.arm_tools();
         }
     }
 
@@ -155,10 +161,12 @@ impl App {
         let mut open = self.tools.open.remove(i);
         let mut desk = Desk {
             win: self.win,
-            now: Instant::now(),
+            now: self.tools.now(),
             shown: self.shown(),
             picture: self.showing(),
             opening: self.pending_path.is_some(),
+            tool_open: self.handoff.is_some() || self.tools.open.iter().any(|o| !o.with_picture),
+            remote: self.remote.on,
             in_panel: self.tools.keys.is_some(),
             given: &self.tools.given,
             ahead: Some(self.cache),
@@ -183,7 +191,7 @@ impl App {
         for want in wants {
             match want {
                 Want::Redraw(part) => self.invalidate(Some(part)),
-                Want::RedrawFrame => self.redraw_frame(),
+                Want::RedrawFrame(part) => self.redraw_frame(part),
                 Want::Relayout => {
                     self.panel_owner();
                     self.lay_tools(false, false);
@@ -193,6 +201,10 @@ impl App {
                         Some(text) => self.say(text),
                         None => self.settle(String::new()),
                     }
+                    self.refresh_chrome(false);
+                }
+                Want::Retell => {
+                    self.settle(self.loaded_note.clone());
                     self.refresh_chrome(false);
                 }
                 Want::Progress(p) => {
@@ -223,6 +235,14 @@ impl App {
     pub(super) fn tell(&mut self, news: News) {
         for id in self.tools.ids() {
             self.inform(id, news);
+        }
+    }
+
+    /// Another tool has come or gone: those of the picture hear of it.
+    pub(super) fn tell_beside(&mut self) {
+        let ids: Vec<u32> = self.tools.open.iter().filter(|o| o.with_picture).map(|o| o.id).collect();
+        for id in ids {
+            self.inform(id, News::Tools);
         }
     }
 
@@ -411,7 +431,7 @@ impl App {
             self.tools.armed = None;
         }
         // (A timer may come a moment early.)
-        let now = Instant::now() + Duration::from_millis(2);
+        let now = self.tools.now() + Duration::from_millis(2);
         for id in self.tools.ids() {
             let due = self.tools.open.iter().any(|o| o.id == id && o.tool.due().is_some_and(|t| t <= now));
             if due || !timed {
@@ -433,7 +453,7 @@ impl App {
         self.tools.armed = due;
         match due {
             Some(at) => {
-                let ms = at.saturating_duration_since(Instant::now()).as_secs_f64() * 1e3;
+                let ms = at.saturating_duration_since(self.tools.now()).as_secs_f64() * 1e3;
                 self.win.timer(TOOL_TIMER, ms.ceil().clamp(1.0, 1e9) as u32);
             }
             None => self.win.stop_timer(TOOL_TIMER),
@@ -483,11 +503,17 @@ impl App {
     // -------------------------------------------------------------- the strips
 
     /// The line when nothing else is to be said: a tool's hint, else `note`,
-    /// else how the picture is moved.
+    /// else how the picture is moved; of one that plays, how that is stopped.
     #[inline(never)]
     pub(super) fn settle(&mut self, note: String) {
         let hint = self.tools.hint().map(String::from);
-        self.say(hint.unwrap_or(if note.is_empty() { words::VIEW_HINT.into() } else { note }));
+        let plays = self.showing().is_some_and(|p| player::plays(&p)) && !self.tools.still();
+        self.say(hint.unwrap_or_else(|| match (note.is_empty(), plays) {
+            (true, false) => words::VIEW_HINT.into(),
+            (true, true) => format!("{}  \u{b7}  {}", player::HINT, words::VIEW_HINT),
+            (false, false) => note,
+            (false, true) => format!("{note}  \u{b7}  {}", player::HINT),
+        }));
     }
 
     /// The loading bar shows how far the tool is; afterwards the load again, if one runs.
@@ -573,21 +599,41 @@ impl App {
         self.tools.over.as_ref().or(self.buf.as_ref())
     }
 
-    /// A tool has other pixels for the picture (`Tool::frame`), or none any
-    /// more: draw it again, but not what is around it.
+    /// A tool has other pixels for `part` of the picture (`Tool::frame`), or
+    /// none any more: draw what of the canvas shows it, and nothing else.
     #[inline(never)]
-    fn redraw_frame(&mut self) {
+    fn redraw_frame(&mut self, part: Rect) {
         let Some(g) = self.geom().filter(|_| self.frame_made && self.waiting.is_none()) else { return };
-        for d in &self.drawn {
-            d.store(false, Ordering::Relaxed);
-        }
-        self.fallback.fill(false);
-        self.draw_new_rows();
+        let k = self.level();
+        let part = chrome::clip(part, Rect { x: 0, y: 0, w: g.w as i32, h: g.h as i32 });
         let c = self.layout.canvas;
-        let (x0, y0) = self.view.to_widget(0.0, 0.0, g.cw, g.ch);
-        let (x1, y1) = self.view.to_widget(g.w as f64, g.h as f64, g.cw, g.ch);
-        let (x, y) = (x0.floor() as i32, y0.floor() as i32);
-        let picture = Rect { x: c.x + x, y: c.y + y, w: x1.ceil() as i32 - x, h: y1.ceil() as i32 - y };
-        self.invalidate(Some(chrome::clip(picture, c)));
+        let to = render::shows(&self.view.at_level(k), part, k, (c.w.max(0), c.h.max(0)));
+        if to.w == 0 || to.h == 0 {
+            return;
+        }
+        if self.drawn.iter().all(|d| d.load(Ordering::Relaxed)) {
+            let rows = to.y..to.y + to.h;
+            let todo: Vec<AtomicBool> = (0..c.h).map(|y| AtomicBool::new(rows.contains(&y))).collect();
+            let done: Vec<AtomicBool> = (0..c.h).map(|_| AtomicBool::new(false)).collect();
+            self.render_part(&todo, (to.x as usize, (to.x + to.w) as usize), &done, k);
+            for y in rows.map(|y| y as usize).filter(|&y| !done[y].load(Ordering::Relaxed)) {
+                self.drawn[y].store(false, Ordering::Relaxed);
+            }
+        } else {
+            // (The picture itself isn't all on the canvas yet.)
+            self.drawn.iter().for_each(|d| d.store(false, Ordering::Relaxed));
+            self.fallback.fill(false);
+        }
+        self.draw_new_rows();
+        let to = Rect { x: c.x + to.x, y: c.y + to.y, ..to };
+        self.invalidate(Some(to));
+        // The pointer lies still over a pixel that is another now.
+        if let Some((x, y)) = self.last_pointer.filter(|p| !self.chrome.texts.pixel.is_empty() && arrows::inside(to, p.0, p.1)) {
+            self.hover(x, y);
+            self.refresh_chrome(false);
+        }
     }
 }
+
+/// All of any picture.
+const WHOLE: Rect = Rect { x: 0, y: 0, w: i32::MAX, h: i32::MAX };

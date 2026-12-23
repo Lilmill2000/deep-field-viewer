@@ -4,9 +4,9 @@
 //! `_memory_error` (imaging.py:2319-2385), and the encoder settings
 //! (formats.py:2359-2512).
 //!
-//! Every text is Python's, word for word. Only JPEG, PNG and TIFF drive an
-//! encoder in Phase 2; the other rows are data with tests, for the libvips
-//! and libjxl work to come.
+//! Every text is Python's, word for word. What a writer needs of memory is
+//! measured for those that have an arm in `working_memory`, WebP and AVIF among
+//! them; for the others Python's factors count.
 
 use std::path::Path;
 
@@ -67,6 +67,9 @@ impl SaveFormat {
         let n = threads as f64;
         match self.key {
             "jxl" => jxl_memory(raw, lossless, threads),
+            "webp" => webp_memory(raw, lossless, threads),
+            // (Of a square one: `working_memory_of` knows better.)
+            "avif" => avif_memory((raw / 3.0).sqrt(), (raw / 3.0).sqrt(), lossless, threads),
             // As measured (PHASE6_DESIGN 6.1, note of P6-E1), on 1 to 32
             // threads, of a photo and of noise, the most of the two.
             "pdf" | "jpeg" if !lossless => 3.0 * MB + (4.7 * MB * n).min(1.2 * raw),
@@ -80,6 +83,15 @@ impl SaveFormat {
             // Not built yet: Python's numbers.
             _ => raw * if lossless && self.memory_lossless != 0.0 { self.memory_lossless } else { self.memory },
         }
+    }
+
+    /// The same for a picture whose sides are known: libaom takes more for a
+    /// narrow one.
+    pub fn working_memory_of(&self, width: u64, height: u64, lossless: bool, threads: usize) -> f64 {
+        if self.key == "avif" {
+            return avif_memory(width as f64, height as f64, lossless, threads);
+        }
+        self.working_memory((width * height * 3) as f64, lossless, threads)
     }
 }
 
@@ -99,6 +111,41 @@ fn jxl_memory(raw: f64, lossless: bool, threads: usize) -> f64 {
     } else {
         15.0 * MB + (40.0 * raw).min(415.0 * MB) + large + 4.0 * MB * threads
     }
+}
+
+/// The same for WebP (PHASE5_DESIGN 5.1). Without loss, for a picture whose
+/// pixels repeat nowhere, as a photo's hardly do: 4 bytes for each as libwebp
+/// packs it, 4 for where it was before and 8 for how it is said. (Of up to 16
+/// colours: one more way is tried, on fewer numbers.) A smooth picture may take
+/// little more than half of it, which shows only while it is encoded.
+fn webp_memory(raw: f64, lossless: bool, threads: usize) -> f64 {
+    const MB: f64 = 1e6;
+    if lossless {
+        16.0 * MB + 5.5 * raw
+    } else {
+        8.3 * MB + 1.755 * raw + (0.16 * MB * threads as f64).min(0.18 * raw)
+    }
+}
+
+/// The same for AVIF (PHASE5_DESIGN 5.2), of a picture's sides: libaom keeps
+/// what it knows of every 4 x 4 pixels under 1080 rows or columns, and of
+/// every 8 x 8 from there; and its pictures have a border of 64.
+fn avif_memory(w: f64, h: f64, lossless: bool, threads: usize) -> f64 {
+    const MB: f64 = 1e6;
+    let raw = 3.0 * w * h / MB;
+    let border = 3.0 * (w + 128.0) * (h + 128.0) / MB - raw;
+    // (`avif::write` never has one alone.)
+    let t = threads.clamp(2, 64) as f64;
+    let (a_pixel, workers) = if lossless {
+        (9.1, (6.0 * t).min(35.0 + 2.7 * t) * (0.09 + (raw / 54.0).sqrt()).min(1.0))
+    } else {
+        (if w.min(h) < 1080.0 { 14.5 } else { 9.5 }, t * (0.3 + 0.2 * raw.min(3.0) + 0.01 * raw).min(1.4))
+    };
+    // What a picture taken for a screen (text, drawings, flat and smooth ones)
+    // has besides: 2 bytes a pixel for its palettes' colours, and a list for
+    // each 64 rows with room for 64 x 64 tiles.
+    let palettes = (2.0 * (w + 64.0) + 1024.0) * (h + 64.0) / MB;
+    MB * (10.0 + a_pixel * raw + 4.0 * border + palettes + workers)
 }
 
 pub(super) const fn row(key: &'static str, label: &'static str, ext: &'static str, saver: &'static str) -> SaveFormat {
@@ -355,19 +402,18 @@ pub fn memory_error(fmt: &SaveFormat, width: u64, height: u64, lossless: bool, n
 }
 
 /// The threads a save goes on with that was to have `threads`: as many as there
-/// is memory for beside a picture of `raw` bytes, with `room` bytes to spare. Err
+/// is memory for beside a picture of this size, of what `available_ram` spares. Err
 /// when that is none. (Python refused where all of them had none, and went by the
 /// pixels too, which now go to a scratch file.) `STREAMED` are never refused: with
 /// one thread they take next to nothing.
 pub fn check_memory(fmt: &SaveFormat, width: u64, height: u64, lossless: bool, threads: usize, available_ram: u64) -> Result<usize, Error> {
-    let raw = width as f64 * height as f64 * 3.0;
     let lossless = lossless && fmt.lossless;
     let room = available_ram as f64 * RAM_SHARE;
-    let fits = |threads: &usize| fmt.working_memory(raw, lossless, *threads) <= room;
-    match (1..=threads.max(1)).rev().find(fits) {
+    let needs = |threads| fmt.working_memory_of(width, height, lossless, threads);
+    match (1..=threads.max(1)).rev().find(|&n| needs(n) <= room) {
         Some(threads) => Ok(threads),
         None if STREAMED.contains(&fmt.key) => Ok(1),
-        None => Err(memory_error(fmt, width, height, lossless, fmt.working_memory(raw, lossless, 1), available_ram)),
+        None => Err(memory_error(fmt, width, height, lossless, needs(1), available_ram)),
     }
 }
 

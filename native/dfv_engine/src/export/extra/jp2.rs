@@ -12,7 +12,7 @@
 //!   where that makes them smaller: photos by 5 to 30 %. (Pictures of a few
 //!   plain colours and very dark ones are larger so.) Python can't: OpenJPEG
 //!   gives the mixed colours too few bits, and some pictures came back wrong.
-//! - the profile and the resolution are written.
+//! - the profile, the resolution, EXIF, XMP and IPTC are written.
 
 /// Makes `$name` run `$any` compiled for the instructions of CPUs since 2013
 /// where there are such.
@@ -50,6 +50,7 @@ use crate::error::Error;
 use crate::export::geometry::View;
 use crate::export::{jpeg, Refusal};
 use crate::messages;
+use crate::meta::wrap;
 use crate::rare::jp2::wave::SPARE;
 use crate::work::spread;
 use tile::{Band, Coded, Order, Stop};
@@ -121,10 +122,15 @@ pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
     let packets = packets::packets(&coded, &bands, w, h, levels, &planes, steep).map_err(refusal)?;
     let bytes: u64 = packets.iter().map(|p| p.header.len() as u64 + p.blocks.iter().map(|b| b.1 as u64).sum::<u64>()).sum();
     let head = codestream(view.w, view.h, levels, way, bytes);
-    let [before, after] = boxes(page, view.w, view.h, head.len() as u64 + bytes + 2);
+    let [before, after, last] = boxes(page, view.w, view.h, head.len() as u64 + bytes + 2);
     start(out, &before)?;
     start(out, page.icc.unwrap_or_default())?;
     start(out, &after)?;
+    for (head, block) in wrap::jp2(page.meta) {
+        start(out, &head)?;
+        start(out, block)?;
+    }
+    start(out, &last)?;
     start(out, &head)?;
     for packet in &packets {
         if jpeg::is_cancelled(page.cancel) {
@@ -291,8 +297,8 @@ fn codestream(w: u32, h: u32, levels: usize, way: Way, bytes: u64) -> Vec<u8> {
 }
 
 /// The boxes before the codestream of `bytes` (annex I): up to the profile, if
-/// the page has one, and after it.
-fn boxes(page: &Page, w: u32, h: u32, bytes: u64) -> [Vec<u8>; 2] {
+/// the page has one, after it, and what begins the codestream's own.
+fn boxes(page: &Page, w: u32, h: u32, bytes: u64) -> [Vec<u8>; 3] {
     /// A box, of which `more` bytes follow elsewhere.
     fn put(name: &[u8; 4], body: &[u8], more: usize) -> Vec<u8> {
         let mut b = ((body.len() + more) as u32 + 8).to_be_bytes().to_vec();
@@ -319,16 +325,9 @@ fn boxes(page: &Page, w: u32, h: u32, bytes: u64) -> [Vec<u8>; 2] {
     let mut before = put(b"jP  ", &[0x0D, 0x0A, 0x87, 0x0A], 0);
     before.extend(put(b"ftyp", b"jp2 \0\0\0\0jp2 ", 0));
     before.extend(put(b"jp2h", &head, profile + after.len()));
-    match u32::try_from(bytes + 8) {
-        Ok(n) => {
-            after.extend(n.to_be_bytes());
-            after.extend(b"jp2c");
-        }
-        Err(_) => {
-            after.extend([0, 0, 0, 1]);
-            after.extend(b"jp2c");
-            after.extend((bytes + 16).to_be_bytes());
-        }
-    }
-    [before, after]
+    let last = match u32::try_from(bytes + 8) {
+        Ok(n) => [&n.to_be_bytes()[..], b"jp2c"].concat(),
+        Err(_) => [&[0, 0, 0, 1][..], b"jp2c", &(bytes + 16).to_be_bytes()].concat(),
+    };
+    [before, after, last]
 }

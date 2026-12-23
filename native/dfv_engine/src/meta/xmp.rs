@@ -102,6 +102,7 @@ pub fn for_saving(block: &[u8], width: u32, height: u32, no_location: bool) -> O
                     }
                 }
                 if walk.open.is_empty() {
+                    without_nul(&text[..to])?;
                     out.keep(to)?;
                     break;
                 }
@@ -125,6 +126,28 @@ pub fn for_saving(block: &[u8], width: u32, height: u32, no_location: bool) -> O
         put(&mut out.out, b"\n<?xpacket end=\"w\"?>")?;
     }
     kept.then_some(out.out)
+}
+
+/// XML has no zero bytes, and one would end a GIF's block, with the file's
+/// rest taken for something else. (Behind the packet they are common.)
+fn without_nul(text: &str) -> Option<()> {
+    (!text.as_bytes().contains(&0)).then_some(())
+}
+
+/// Whether the packet can be read.
+pub fn is_sound(block: &[u8]) -> bool {
+    let read = || {
+        let text = as_utf8(block)?;
+        let mut walk = Walk::new(&text);
+        loop {
+            match walk.next()? {
+                Step::Close { to, .. } if walk.open.is_empty() => return without_nul(&text[..to]),
+                Step::End => return None,
+                _ => {}
+            }
+        }
+    };
+    read().is_some()
 }
 
 /// Where the elements around the first RDF element begin, the outermost first.
@@ -416,19 +439,21 @@ impl Judge {
 }
 
 /// Whether a property's name says that it holds a place: EXIF's GPS ones, those
-/// of Photoshop, IPTC core and extension, Dublin Core, schema.org and film (XMP
-/// DM), and what drones and others call theirs, whatever their namespace. It goes
+/// of Photoshop, IPTC core and extension, Dublin Core, Darwin Core, schema.org and
+/// film (XMP DM), and what drones and others call theirs, whatever their namespace. It goes
 /// by the words a name is made of: `LRFTargetLat` is one, `flatField` isn't.
 fn names_a_place(name: &str) -> bool {
     // A name that is one of these; has one in it; has one as a word; ends in one.
     const NAMES: [&str; 6] = ["state", "region", "worldregion", "coverage", "spatial", "spatialcoverage"];
-    const PARTS: [&str; 11] = [
+    const PARTS: [&str; 17] = [
         "latitude", "longitude", "altitude", "location", "coordinates", "country", "province", "address", "postalcode", "venue", "landmark",
+        "locality", "municipality", "continent", "waterbody", "geography", "gps",
     ];
-    const WORDS: [&str; 16] = [
+    const WORDS: [&str; 18] = [
         "lat", "lon", "lng", "latlon", "latlong", "latlng", "easting", "northing", "utm", "mgrs", "place", "placename", "city", "town", "county", "street",
+        "island", "wkt",
     ];
-    const ENDS: [&str; 2] = ["long", "alt"];
+    const ENDS: [&str; 3] = ["long", "alt", "elevation"];
     // Not where the picture was taken: where in it its subject is; where its
     // author (IPTC core) and who licenses it (PLUS) can be reached.
     if name.eq_ignore_ascii_case("SubjectLocation") || starts(name, "CiAdr") || starts(name, "Licensor") {
@@ -443,8 +468,7 @@ fn names_a_place(name: &str) -> bool {
         .chunk_by(|a, b| letter(a) == letter(b) && !(a.is_ascii_lowercase() && b.is_ascii_uppercase()))
         // (Of capitals with a word behind them, the word.)
         .map(|w| w.iter().rposition(u8::is_ascii_uppercase).filter(|&i| i + 1 < w.len()).map_or(w, |i| &w[i..]));
-    starts(name, "gps")
-        || starts(name, "geo")
+    starts(name, "geo")
         || is(name.as_bytes(), &NAMES)
         || PARTS.into_iter().any(has)
         || words.clone().any(|w| is(w, &WORDS))
@@ -494,6 +518,8 @@ struct Name<'a> {
     prefix: &'a str,
     /// A number made of the prefix: every name in the packet is looked for here.
     key: u64,
+    /// The one before it in its row (`Walk::rows`), counted from 1; 0: none.
+    before: u16,
     space: Space,
     written: &'a str,
 }
@@ -504,13 +530,16 @@ struct Walk<'a> {
     at: usize,
     open: Vec<Open<'a>>,
     names: Vec<Name<'a>>,
+    /// Of the namespaces in reach that share the last bits of `key`, the one that
+    /// came last, counted from 1: a packet asks for each name, among 256 of them.
+    rows: [u16; 64],
     /// The element opened last is empty.
     empty: bool,
 }
 
 impl<'a> Walk<'a> {
     fn new(text: &'a str) -> Walk<'a> {
-        Walk { text, at: 0, open: Vec::new(), names: Vec::new(), empty: false }
+        Walk { text, at: 0, open: Vec::new(), names: Vec::new(), rows: [0; 64], empty: false }
     }
 
     /// The next piece; None when it isn't well formed.
@@ -548,7 +577,10 @@ impl<'a> Walk<'a> {
 
     fn close(&mut self, from: usize, to: usize) -> Option<Step<'a>> {
         let last = self.open.pop()?;
-        self.names.truncate(last.outer);
+        while self.names.len() > last.outer {
+            let name = self.names.pop()?;
+            self.rows[row(name.key)] = name.before;
+        }
         Some(Step::Close { from, to, place: last.place })
     }
 
@@ -567,7 +599,10 @@ impl<'a> Walk<'a> {
                 }
                 self.names.try_reserve(1).ok()?;
                 let prefix = a.name.strip_prefix("xmlns:").unwrap_or("");
-                self.names.push(Name { prefix, key: key(prefix), space: Space::of(a.value), written: &text[a.from..a.to] });
+                let key = key(prefix);
+                let before = self.rows[row(key)];
+                self.names.push(Name { prefix, key, before, space: Space::of(a.value), written: &text[a.from..a.to] });
+                self.rows[row(key)] = self.names.len() as u16;
             }
         }
         let tail = text[at..].trim_ascii_start();
@@ -598,7 +633,15 @@ impl<'a> Walk<'a> {
             return (Space::Xml, local);
         }
         let key = key(prefix);
-        (self.names.iter().rev().find(|n| n.key == key && n.prefix == prefix).map_or(Space::Other, |n| n.space), local)
+        let mut at = self.rows[row(key)];
+        while at > 0 {
+            let name = &self.names[at as usize - 1];
+            if name.key == key && name.prefix == prefix {
+                return (name.space, local);
+            }
+            at = name.before;
+        }
+        (Space::Other, local)
     }
 
     /// How many namespaces were in reach outside the innermost element.
@@ -622,6 +665,11 @@ impl<'a> Walk<'a> {
 
 fn key(prefix: &str) -> u64 {
     prefix.bytes().fold(0, |key, b| key.wrapping_mul(257).wrapping_add(b as u64 + 1))
+}
+
+fn row(key: u64) -> usize {
+    // (Prefixes that end alike differ further up.)
+    (key ^ key >> 8 ^ key >> 16) as usize % 64
 }
 
 /// `name="value"`, with the space before it from `from` on.
@@ -782,7 +830,8 @@ mod tests {
             HomeLatE7 home_lat RTKLat TARGET_LON lat long lng alt Lat LatLng latlon UTMEasting spatial spatialCoverage coverage contentLocation Location \
             LocationCreated LocationShown LocationAreaCode locationName Sublocation shotLocation address streetAddress addressLocality postalCode venue \
             City LocationCity State Province ProvinceState Country CountryCode CountryName WorldRegion region Landmark geohash GeoURI GPSDestBearingRef \
-            PlaceName birthPlace county coordinates";
+            PlaceName birthPlace county coordinates locality verbatimLocality municipality continent island islandGroup waterBody higherGeography \
+            footprintWKT verbatimElevation ExifGPS CameraGPSInfo camera_gps_info";
         for name in places.split_whitespace() {
             assert!(names_a_place(name), "{name}");
         }

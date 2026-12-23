@@ -154,8 +154,27 @@ pub const USAGE_ALL_INTRA: c_uint = 2;
 /// `aome_enc_control_id`: the speed (0 slowest), and the quality of `RC_Q` (0 to 63).
 pub const SET_CPUUSED: c_int = 13;
 pub const SET_CQ_LEVEL: c_int = 25;
-/// `AV1E_SET_LOSSLESS`.
+/// `AV1E_SET_LOSSLESS` and others of `aomcx.h`.
 pub const SET_LOSSLESS: c_int = 31;
+pub const SET_ROW_MT: c_int = 32;
+/// Powers of two.
+pub const SET_TILE_COLUMNS: c_int = 33;
+pub const SET_TILE_ROWS: c_int = 34;
+pub const SET_COLOR_PRIMARIES: c_int = 45;
+pub const SET_TRANSFER_CHARACTERISTICS: c_int = 46;
+pub const SET_MATRIX_COEFFICIENTS: c_int = 47;
+pub const SET_CHROMA_SAMPLE_POSITION: c_int = 48;
+/// 1: all of 0 to 255.
+pub const SET_COLOR_RANGE: c_int = 52;
+pub const SET_ENABLE_INTRABC: c_int = 105;
+pub const SET_SKIP_POSTPROC_FILTERING: c_int = 157;
+/// `AOME_SET_TUNING` and two of its values.
+pub const SET_TUNING: c_int = 24;
+pub const TUNE_SSIM: c_int = 1;
+pub const TUNE_IQ: c_int = 10;
+/// `AOM_CODEC_ERROR` and `AOM_CODEC_MEM_ERROR`.
+pub const ERROR: c_int = 1;
+pub const ERROR_MEMORY: c_int = 2;
 /// `AOM_ENCODER_ABI_VERSION`: an encoder built from other headers refuses.
 pub const ENCODER_ABI: c_int = 29;
 
@@ -174,6 +193,46 @@ extern "C" {
     pub fn aom_codec_destroy(ctx: *mut Codec) -> c_int;
     pub fn aom_img_alloc(img: *mut Image, fmt: c_int, d_w: c_uint, d_h: c_uint, align: c_uint) -> *mut Image;
     pub fn aom_img_free(img: *mut Image);
+    pub fn aom_codec_err_to_string(err: c_int) -> *const c_char;
+    /// Before any encoder: how its workers run. 0 when it won't.
+    pub fn aom_set_worker_interface(interface: *const WorkerInterface) -> c_int;
+}
+
+/// `AVxWorker` (`aom_util/aom_thread.h`).
+#[repr(C)]
+pub struct Worker {
+    pub own: *mut c_void,
+    /// 0 without a thread, 1 waiting, 2 at work.
+    pub status: c_int,
+    pub name: *const c_char,
+    /// 0 when it failed.
+    pub hook: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
+    pub data: [*mut c_void; 2],
+    pub error: c_int,
+}
+
+/// `AVxWorkerInterface`.
+#[repr(C)]
+pub struct WorkerInterface {
+    pub init: unsafe extern "C" fn(*mut Worker),
+    pub reset: unsafe extern "C" fn(*mut Worker) -> c_int,
+    pub sync: unsafe extern "C" fn(*mut Worker) -> c_int,
+    pub launch: unsafe extern "C" fn(*mut Worker),
+    pub execute: unsafe extern "C" fn(*mut Worker),
+    pub end: unsafe extern "C" fn(*mut Worker),
+}
+
+pub type Spread = unsafe extern "C" fn(unsafe extern "C" fn(*mut c_void, c_int), *mut c_void, c_int);
+pub type Take = unsafe extern "C" fn(*const *mut u8, *const c_int, c_int, c_int, c_int) -> c_int;
+
+// `third_party/shim/aom_shim.c`, which says what each does, and `mem.c`.
+extern "C" {
+    pub fn dfv_aom_hooks(spread: Spread, take: Take, counts: unsafe extern "C" fn(*mut i64) -> c_int, row: extern "C" fn(c_int, c_int));
+    pub fn dfv_aom_count(y: *const u8, stride: isize, width: c_int, row: c_int, lossless: c_int, counts: *mut i64);
+    pub fn dfv_aom_set_room(room: Option<extern "C" fn(usize) -> bool>);
+    pub fn dfv_aom_set_keeper(keeps: Option<extern "C" fn(*mut c_void) -> bool>);
+    pub fn dfv_aom_let_go(p: *mut c_void);
+    pub fn dfv_aom_short_of() -> c_uint;
 }
 
 /// Whether the engine itself set the variable: a value the user gave is not

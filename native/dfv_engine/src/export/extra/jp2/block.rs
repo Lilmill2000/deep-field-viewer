@@ -690,7 +690,7 @@ mod tests {
     #[test]
     fn blocks_come_back() {
         let mut encoder = Encoder::new().unwrap();
-        let mut decoder = Decoder::new();
+        let mut decoder = Decoder::new().unwrap();
         for seed in 1..400u64 {
             let (w, h) = if seed % 3 == 0 { (64, 64) } else { (1 + seed as usize * 7 % 64, 1 + seed as usize * 13 % 64) };
             let (orient, most) = (seed as usize % 4, seed as u32 % 15);
@@ -727,7 +727,7 @@ mod tests {
     #[test]
     fn a_cut_leaves_what_was_measured() {
         let mut encoder = Encoder::new().unwrap();
-        let mut decoder = Decoder::new();
+        let mut decoder = Decoder::new().unwrap();
         for seed in 1..60u64 {
             let (w, h) = (64, 1 + seed as usize * 13 % 64);
             let from: Vec<f32> = coefficients(seed, 10, 2).iter().map(|&v| v as f32 * 0.37).collect();

@@ -356,8 +356,9 @@ const SPARE: usize = 64 << 20;
 /// it is looked at again.
 const LOOK_EVERY: usize = 4 << 20;
 
-/// Whether libjxl may take `size` more bytes. (`operator new` asks too.)
-extern "C" fn has_room(size: usize) -> bool {
+/// Whether libjxl may take `size` more bytes. (`operator new` asks too, and
+/// libwebp and libaom: `third_party/shim/mem.h`.)
+pub(crate) extern "C" fn has_room(size: usize) -> bool {
     static TAKEN: AtomicUsize = AtomicUsize::new(0);
     let before = TAKEN.fetch_add(size, Ordering::Relaxed);
     let has = before / LOOK_EVERY == before.wrapping_add(size) / LOOK_EVERY || crate::sys::room_for(size, SPARE);
@@ -366,6 +367,11 @@ extern "C" fn has_room(size: usize) -> bool {
         TAKEN.fetch_sub(size, Ordering::Relaxed);
     }
     has
+}
+
+/// Whether `size` bytes can be taken now and [`SPARE`] be left.
+pub(crate) fn leaves_room(size: usize) -> bool {
+    crate::sys::room_for(size, SPARE)
 }
 
 /// To be called on every thread before libjxl works on it.

@@ -43,6 +43,11 @@ pub fn for_saving(block: &[u8], no_location: bool) -> Option<Vec<u8>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Whether the records can be read, the first of them at least.
+pub fn is_sound(block: &[u8]) -> bool {
+    data_set(block).is_some()
+}
+
 /// The data set at the start of `data`: its record, its number and its length
 /// in all. None at the end, or where it isn't one or runs past it.
 fn data_set(data: &[u8]) -> Option<(u8, u8, usize)> {
@@ -80,7 +85,7 @@ mod tests {
     #[test]
     fn places_go_and_the_rest_stays_as_it_is() {
         let kept = [set(1, 90, b"\x1b%G"), set(2, 0, &[0, 4]), set(2, 5, b"Title"), set(2, 25, b"sea"), set(2, 116, b"(c) me")];
-        let places = [26, 27, 90, 92, 95, 100, 101].map(|n| set(2, n, b"Memphis"));
+        let places = [26, 27, 90, 92, 95, 100, 101].map(|n| set(2, n, b"Newtown"));
         let all = [kept.concat(), places.concat(), set(2, 120, b"caption")].concat();
         assert_eq!(for_saving(&all, false).as_deref(), Some(&all[..]));
         assert_eq!(for_saving(&all, true).unwrap(), [kept.concat(), set(2, 120, b"caption")].concat());

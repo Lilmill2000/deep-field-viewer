@@ -401,23 +401,26 @@ impl Shape {
     }
 }
 
-impl Default for Decoder {
-    fn default() -> Decoder {
-        Decoder::new()
-    }
+/// `N` times 0; None: no memory.
+fn room<T: Clone + Default, const N: usize>() -> Option<Box<[T; N]>> {
+    let mut all = Vec::new();
+    all.try_reserve_exact(N).ok()?;
+    all.resize(N, T::default());
+    all.into_boxed_slice().try_into().ok()
 }
 
 impl Decoder {
-    pub fn new() -> Decoder {
-        Decoder {
-            values: Box::new([0; 4096]),
-            significant: Box::new([0; BOARDS]),
-            negative: Box::new([0; BOARDS]),
-            visited: Box::new([0; BOARDS]),
-            refined: Box::new([0; BOARDS]),
+    /// None: no memory.
+    pub fn new() -> Option<Decoder> {
+        Some(Decoder {
+            values: room()?,
+            significant: room()?,
+            negative: room()?,
+            visited: room()?,
+            refined: room()?,
             contexts: Contexts::new(),
             shape: Shape::default(),
-        }
+        })
     }
 
     /// Decodes a block; false when it says something that can't be.

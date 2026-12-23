@@ -18,6 +18,9 @@ use super::{
     WATCH_TIMER,
 };
 
+/// Source pixels for each worker in `render_part`.
+const PER_WORKER: f64 = 4e6;
+
 impl App {
     pub(super) fn dpi(&self) -> u32 {
         if let Some(d) = self.test_dpi {
@@ -136,7 +139,7 @@ impl App {
     /// then set anew, else only added to).
     fn render(&mut self, todo: &[AtomicBool], cols: (usize, usize), drawn: &[AtomicBool], whole: bool) {
         let k = self.level();
-        if self.render_frame(todo, cols, drawn, k) {
+        if self.render_frame(todo, cols, drawn, k, usize::MAX) {
             return;
         }
         self.want_levels_for(k);
@@ -300,9 +303,21 @@ impl App {
         self.look_for_loss();
     }
 
+    /// `render` for a part that a tool has other pixels for, many times a second
+    /// in a film: on this thread alone unless it reads much (waking others for
+    /// 1 ms of work costs as much again).
+    pub(super) fn render_part(&mut self, todo: &[AtomicBool], cols: (usize, usize), done: &[AtomicBool], k: u32) {
+        let rows = todo.iter().filter(|t| t.load(Ordering::Relaxed)).count();
+        let read = (rows * (cols.1 - cols.0)) as f64 / self.view.zoom.min(1.0).powi(2);
+        if !self.render_frame(todo, cols, done, k, 1 + (read / PER_WORKER) as usize) {
+            self.render(todo, cols, done, false);
+        }
+    }
+
     /// Draw canvas rows `todo` from a tool's pixels in place of the picture's,
-    /// if one has any (`Tool::frame`): level `k` halved from them as it is drawn.
-    fn render_frame(&mut self, todo: &[AtomicBool], cols: (usize, usize), drawn: &[AtomicBool], k: u32) -> bool {
+    /// if one has any (`Tool::frame`): level `k` halved from them as it is drawn,
+    /// by `most` workers at most.
+    fn render_frame(&mut self, todo: &[AtomicBool], cols: (usize, usize), drawn: &[AtomicBool], k: u32, most: usize) -> bool {
         let screen = self.screen();
         let (Some(p), Some(buf)) = (&self.picture, self.buf.as_mut()) else { return false };
         let (w, h) = (p.store.header().width, p.store.header().height);
@@ -314,7 +329,7 @@ impl App {
         let v = self.view.at_level(k);
         let stride = buf.stride();
         let rows_c = todo.iter().filter(|t| t.load(Ordering::Relaxed)).count();
-        let workers = dfv_engine::work::draw_workers(rows_c, cols.1.saturating_sub(cols.0), self.view.zoom);
+        let workers = dfv_engine::work::draw_workers(rows_c, cols.1.saturating_sub(cols.0), self.view.zoom).min(most);
         render::draw_canvas_with(&src, &v, buf.pixels(), stride, self.layout.canvas, cols, todo, drawn, workers, screen.as_deref());
         self.last_render_ms += t.elapsed().as_secs_f64() * 1e3;
         true
@@ -966,10 +981,6 @@ impl App {
 
     pub(super) fn on_size(&mut self) -> bool {
         if !self.frame_made {
-            #[cfg(any(test, not(windows)))]
-            if let (Some(f), (w @ 1.., h @ 1..)) = (&self.first, self.win.client()) {
-                f.aim(first::Target { w, h, dpi: self.dpi() });
-            }
             return false;
         }
         let (w, h) = self.win.client();

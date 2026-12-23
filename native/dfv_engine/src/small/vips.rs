@@ -8,11 +8,11 @@
 //! WebP is `small::webp` (P5-5). A GIF is read as Python reads it
 //! (PHASE5_DESIGN 4.6, P5-6), its planners in their order:
 //! 1. libvips with `fail_on=error` (`small::nsgif`, libnsgif's scan and
-//!    first-frame decode, ported): the canvas, 3 or 4 bands, the warning
-//!    it logs; at load, the first frame's LZW. When that decode fails,
-//!    `_load_again`: the rows shown so far are to be drawn again, and
-//!    Pillow's whole picture (`pil::read_gif`) takes the place of all of
-//!    them, or the damaged-file error.
+//!    first-frame decode, ported): the canvas, the warning it logs; at load,
+//!    the first frame's LZW. When that decode fails, `_load_again`: the rows
+//!    shown so far are to be drawn again, and Pillow's whole picture
+//!    (`pil::read_gif`) takes the place of all of them, or the damaged-file
+//!    error.
 //! 2. Pillow (`_plan_array`), where libvips can't open the file.
 //! 3. libvips without `fail_on`: what there is of a first frame cut short,
 //!    with Python's warning, or its damaged-file error when nothing of the
@@ -293,10 +293,9 @@ impl GifStream {
                 // goes in place of what had arrived (`np.copyto`), with
                 // DAMAGED_READ and libvips' words. That includes the rows
                 // above `kept` the crate's road showed: Pillow colours some
-                // indices otherwise (one past the colour table, black where
-                // libvips has PAGE under 4 bands; a grey ramp it reads as
-                // L, where libvips has black past the table). Else libvips
-                // again without `fail_on`, whose decode fails the same way.
+                // indices otherwise (a grey ramp it reads as L, where libvips
+                // has black past the table). Else libvips again without
+                // `fail_on`, whose decode fails the same way.
                 marks.again();
                 if let Ok(d) = pil::read_gif(&self.path, &self.data, self.budget) {
                     if (d.width, d.height) == (w, h) {
@@ -393,7 +392,7 @@ fn plan_gif(path: &Path, budget: Budget) -> Result<(Header, Plan), Error> {
     let scanned = nsgif::scan(&data);
     let planned = |data: Mapped, scan: nsgif::Scan, strict: bool| -> Result<(Header, Plan), Error> {
         let (w, h) = (scan.width as usize, scan.height as usize);
-        let header = header_for(path, w, h);
+        let header = Header { moves: scan.count > 1, ..header_for(path, w, h) };
         whole_fits(&header, scratch(w, h), budget).map_err(|e| if e.needs_fallback { e } else { e.final_() })?;
         let stream = GifStream { data, scan, strict, path: path.to_path_buf(), budget, how: Mutex::new(None) };
         Ok((header, Plan::Whole { decode: Box::new(stream), scratch: scratch(w, h) }))
@@ -409,6 +408,7 @@ fn plan_gif(path: &Path, budget: Budget) -> Result<(Header, Plan), Error> {
         Ok(d) => {
             let mut header = Header::new(path, Kind::Gif);
             header.how = "GIF via Pillow".into();
+            header.moves = scanned.count > 1;
             return Ok(super::whole_from_decoded(header, d));
         }
         Err(Refused::Said(words)) => words,
@@ -647,6 +647,10 @@ mod tests {
         let local = (0..48u8).map(|i| i.wrapping_mul(37)).collect();
         same(&gif_file(&Frame1 { local: Some(local), colours: 16, interlaced: true, ..frame1(40, 150) }, false, 0), "a palette of its own");
         same(&gif_file(&frame1(40, 150), false, 3), "three later frames");
+        // See-through is the page, past the table is black, as in the frames of a film.
+        let data = gif_by_hand(4, 1, [200, 0, 0, 0, 200, 0], Some(0), false, 8, &lzw_literals(8, &[0, 1, 2, 255], None));
+        same(&data, "an index past the palette beside a transparent one");
+        assert_eq!(whole(&data).unwrap(), [crate::PAGE, [0, 200, 0], [0; 3], [0; 3]].concat());
     }
 
     #[test]
@@ -659,7 +663,7 @@ mod tests {
         tall[8] = 80; // screen height 40 -> 80
         tall[at + 7] = 80; // frame height 40 -> 80
         let want = whole(&tall).unwrap();
-        assert_eq!(&want[want.len() - 3..], &[0, 0, 0], "the rows past the data are black (3 bands)");
+        assert_eq!(&want[want.len() - 3..], &crate::PAGE, "the rows past the data are the page");
         for workers in [1, 4] {
             let (got, marks) = streamed_with(&tall, workers);
             let (px, warning) = got.unwrap();
@@ -776,9 +780,8 @@ mod tests {
         // shown the bands above it; libnsgif's decode fails there (Invalid
         // frame data); Pillow, fed the file 65536 bytes at a time, reads on
         // past the end code. `_load_again` puts Pillow's whole picture in
-        // place of what had arrived (imaging.py:1692-1706): index 2, past
-        // the 2-entry table, is black in Pillow's rows, where libvips (4
-        // bands: a transparent index) had PAGE.
+        // place of what had arrived (imaging.py:1692-1706). (Index 2, past
+        // the 2-entry table, is black in both.)
         use crate::store::Whole;
         let (w, h) = (128u16, 512u16);
         let values: Vec<u8> = (0..w as usize * h as usize).map(|i| if i % 3 == 0 { 1 } else { 2 }).collect();
@@ -839,7 +842,7 @@ mod tests {
     /// the streamed load on one worker and on several. Run by hand:
     /// `DFV_GIF_FLOOR=photo.gif cargo test --release -p dfv_engine gif_lzw_floor -- --ignored --nocapture`.
     #[test]
-    #[ignore]
+    #[ignore = "a measurement"]
     fn gif_lzw_floor() {
         let path = std::env::var("DFV_GIF_FLOOR").expect("DFV_GIF_FLOOR names a GIF");
         let data = std::fs::read(path).unwrap();

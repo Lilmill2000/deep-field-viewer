@@ -1,0 +1,2 @@
+# The same bytes on every PC, whatever git does to line ends elsewhere.
+* text eol=lf

@@ -27,6 +27,7 @@ use dfv_engine::export::geometry::View;
 use dfv_engine::export::{jpeg, Refusal};
 use dfv_engine::jpeg::segments::read_header;
 use dfv_engine::jpeg::turbo::{Layout, Turbo};
+use dfv_engine::jpeg::whole::walk_scans;
 use dfv_engine::{plain_words, Doing};
 
 fn folder() -> PathBuf {
@@ -361,6 +362,64 @@ fn a_jpeg_goes_in_without_its_details() {
     assert!(sheet.dict.contains("/ICCBased"));
 }
 
+/// Details can stand between a progressive JPEG's scans, and in what JFIF's
+/// segment holds beside the resolution: they are left out there too.
+#[test]
+fn details_in_odd_places_stay_out() {
+    let details = [
+        [&b"\xFF\xE1\0\x0E"[..], b"Exif\0\0SECRET"].concat(),
+        b"\xFF\xFE\0\x08SECRET".to_vec(),
+        // (With fill bytes before it, and what is in no segment behind it.)
+        b"\xFF\xFF\xFF\xED\0\x08SECRETSECRET\xFF\0".to_vec(),
+    ]
+    .concat();
+    let mut places = 0;
+    for name in ["jpeg_progressive.jpg", "jpeg_progressive_422_even.jpg", "jpeg_cmyk_progressive.jpg", "jpeg_progressive_noise_420_no_eoi.jpg"] {
+        let file = std::fs::read(fixture::dir().join(name)).unwrap();
+        let plain = one_jpeg(&file).unwrap().data;
+        let mut scan = read_header(&file).unwrap().scan;
+        let mut with = file[..scan].to_vec();
+        // Behind each scan's data, and behind each table that follows.
+        loop {
+            let walk = walk_scans(&file, scan);
+            with.extend(&file[scan..walk.first_end]);
+            let Some(marker) = walk.first_marker else { break };
+            with.extend(&details);
+            places += 1;
+            let at = walk.first_end;
+            if marker == 0xD9 {
+                with.extend(&file[at..]);
+                break;
+            }
+            scan = at + 2 + u16::from_be_bytes([file[at + 2], file[at + 3]]) as usize;
+            with.extend(&file[at..scan]);
+        }
+        let got = one_jpeg(&with).unwrap().data;
+        assert!(!got.windows(6).any(|w| w == b"SECRET"), "{name}");
+        // (Its two fill bytes stay before the next marker, in a scan's data; all else is the same.)
+        let without_fill = |b: &[u8]| b.iter().enumerate().filter(|(i, &x)| x != 0xFF || b.get(i + 1) != Some(&0xFF)).map(|(_, &x)| x).collect::<Vec<_>>();
+        assert!(without_fill(&got) == without_fill(&plain), "{name}: {} bytes, not {}", got.len(), plain.len());
+        // Another picture behind it, whether or not this one has its end.
+        for first in [&file[..], file.strip_suffix(b"\xFF\xD9").unwrap_or(&file)] {
+            let two = [first, b"\xFF\xD8", &details, &file[2..]].concat();
+            assert!(one_jpeg(&two).unwrap().data == one_jpeg(first).unwrap().data, "{name}");
+        }
+        // One that the file's end cuts off.
+        let cut = [&file[..file.len() - 2], b"\xFF\xE1\xFF\xFFExif\0\0SECRET"].concat();
+        assert!(!one_jpeg(&cut).unwrap().data.windows(6).any(|w| w == b"SECRET"), "{name}");
+    }
+    assert!(places > 30, "{places}");
+
+    let pixels = picture(240, 160);
+    let plain = jpeg_file(&Page { quality: 95, ..page(&pixels, 240, 160) }, 0.0);
+    assert_eq!(&plain[..11], b"\xFF\xD8\xFF\xE0\0\x10JFIF\0");
+    // (Its last two bytes are the small picture's size: 4 x 1 pixels.)
+    let small = [&plain[..4], &[0, 16 + 12], &plain[6..18], &[4, 1], b"SECRETSECRET", &plain[20..]].concat();
+    assert!(one_jpeg(&small).unwrap().data == plain);
+    let adobe = with_segment(&plain, 0xEE, b"Adobe\0\x64\0\0\0\0\x01SECRET");
+    assert!(one_jpeg(&adobe).unwrap().data == with_segment(&plain, 0xEE, b"Adobe\0\x64\0\0\0\0\x01"));
+}
+
 /// The files of the fixtures that a PDF takes: their pictures are the same
 /// ones as before, those of damaged files too.
 #[test]
@@ -415,6 +474,7 @@ fn jpeg_files_as_they_are() {
     let file = out.into_inner();
     std::fs::write(folder().join("turned.pdf"), &file).unwrap();
     std::fs::write(folder().join("turned.jpg"), &plain).unwrap();
+    std::fs::write(folder().join("turned.rgb"), &pixels).unwrap();
 
     let sheets = Pdf::read(file).sheets();
     assert_eq!(sheets.len(), files.len());
@@ -489,7 +549,7 @@ fn kinds_of_jpeg() {
 /// `cargo test --release -p dfv_engine --test export_pdf -- --ignored --nocapture speed`
 /// (DFV_RAW as in export_extra.rs)
 #[test]
-#[ignore]
+#[ignore = "a measurement"]
 fn speed() {
     let (pixels, w, h) = match std::env::var("DFV_RAW") {
         Ok(v) => {

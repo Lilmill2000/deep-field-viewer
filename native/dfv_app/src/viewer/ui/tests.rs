@@ -159,7 +159,7 @@ fn at(dpi: u32, text: f64) -> Style {
     Style { text, ..Style::dark(dpi) }
 }
 
-/// The box font and the system's (Linux and macOS have none until L2 and L3).
+/// The box font and the system's (macOS has none until L3).
 fn fonts(style: &Style) -> Vec<(&'static str, Box<dyn Letters>)> {
     let mut all: Vec<(&str, Box<dyn Letters>)> = vec![("boxes", Box::new(BoxFont::new(style)))];
     all.extend(SystemFont::new(style).map(|f| ("the system's", Box::new(f) as Box<dyn Letters>)));
@@ -642,13 +642,14 @@ fn the_states_look_different() {
 // ------------------------------------------------------------------ layout
 
 /// Every shown node within its group's frame, none over another, nothing cut.
-fn check_places(t: &Tree, area: Rect, style: &Style, letters: &dyn Letters, what: &str) {
+pub fn check_places(t: &Tree, area: Rect, style: &Style, letters: &dyn Letters, what: &str) {
     let within = |a: Rect, b: Rect| a.x >= b.x && a.y >= b.y && a.x + a.w <= b.x + b.w && a.y + a.h <= b.y + b.h;
     let shown: Vec<usize> = (0..t.nodes.len()).filter(|&i| t.seen(i)).collect();
     let all = Rect { h: t.height, ..area };
     for &i in &shown {
         let n = &t.nodes[i];
-        assert!(within(n.rect, t.group_of(i).map_or(all, |g| t.nodes[g].rect)), "{what}: {n:?}");
+        // (What only pushes others away can end up behind the edge, unseen.)
+        assert!(n.rect.w == 0 || within(n.rect, t.group_of(i).map_or(all, |g| t.nodes[g].rect)), "{what}: {n:?}");
         assert!(within(n.hit, n.rect), "{what}: {n:?}");
         let lines = |before: i32| {
             let lines = layout::wrap(letters, &n.words, n.hit.w - before);
@@ -673,7 +674,7 @@ fn check_places(t: &Tree, area: Rect, style: &Style, letters: &dyn Letters, what
 }
 
 #[test]
-fn everything_has_its_place() {
+pub fn everything_has_its_place() {
     for dpi in [96, 120, 144, 168, 192, 288] {
         for text in [1.0, 1.25, 1.5, 2.25] {
             let style = at(dpi, text);
@@ -2430,8 +2431,7 @@ fn many_lines_are_as_one_by_one() {
                 letters.draw(&mut one, *r, s, *c, *align);
             }
             assert!(all.pixels() == one.pixels(), "{name} at {dpi}");
-            // (Linux' and macOS' fonts draw nothing until L2 and L3.)
-            assert!(all.pixels() != new().pixels() || name != "boxes", "{dpi}");
+            assert!(all.pixels() != new().pixels(), "{name} at {dpi}");
         }
     }
 }

@@ -102,6 +102,7 @@ pub struct Demuxed {
     pub width: u32,
     pub height: u32,
     pub animated: bool,
+    pub frames: usize,
     /// `WEBP_FF_FORMAT_FLAGS & ALPHA_FLAG`, which libvips decides a still's
     /// alpha by (RGBA or RGB): a VP8X file's alpha flag; in a simple file
     /// the demuxer sets it from the frame (a `VP8L` header's alpha bit).
@@ -507,6 +508,7 @@ pub fn demux(data: &[u8]) -> Option<Demuxed> {
         width,
         height,
         animated: d.flags & ANIMATION_FLAG != 0,
+        frames: d.frames.len(),
         alpha_flag: d.flags & ALPHA_FLAG != 0,
         first,
         icc: d.icc,
@@ -604,7 +606,7 @@ pub(crate) fn plan_webp(path: &Path, budget: Budget) -> Result<Option<(Header, P
     let d = demux(&data).ok_or_else(|| cant_open(path, &data))?;
     let turn = d.exif.clone().map_or(1, |r| exif_turn(&data[r]));
     let icc = d.icc.clone().map(|r| data[r].to_vec());
-    let header = header_for(path, d.width, d.height, turn, icc);
+    let header = Header { moves: d.animated && d.frames > 1, ..header_for(path, d.width, d.height, turn, icc) };
     let scratch = scratch(d.width as usize, d.height as usize);
     whole_fits(&header, scratch, budget).map_err(|e| if e.needs_fallback { e } else { e.final_() })?;
     Ok(Some((header, Plan::Whole { decode: Box::new(WholeWebp { data, d }), scratch })))
@@ -1655,13 +1657,9 @@ pub(crate) struct WebpFrames {
     workers: usize,
 }
 
-/// The frames of the WebP at `path`; None when it has fewer than two whole ones.
-pub(crate) fn frames(path: &Path, budget: Budget) -> Result<Option<WebpFrames>, Error> {
-    WebpFrames::read(Mapped::open(path, budget.ram, "WebP")?, budget)
-}
-
 impl WebpFrames {
-    fn read(file: Mapped, budget: Budget) -> Result<Option<WebpFrames>, Error> {
+    /// The frames of this WebP; None when it has fewer than two whole ones.
+    pub(crate) fn read(file: Mapped, budget: Budget) -> Result<Option<WebpFrames>, Error> {
         let data = file.bytes();
         if data.len() < 30 || &data[..4] != b"RIFF" || &data[8..16] != b"WEBPVP8X" {
             return Ok(None);

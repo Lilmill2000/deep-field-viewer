@@ -209,7 +209,8 @@ fn every_gif_and_webp_fixture() {
         let list = fixture::named(&[prefix]);
         let read = fixture::check_all(&list, kind, |name| {
             assert!(exact.contains(&name), "{name}: not listed");
-            Want::Python { tolerance: 0 }
+            // (Its pixels: `around_a_small_first_frame_is_the_page`.)
+            Want::Python { tolerance: if ["gif_small_frame.gif", "gif_editor_screen.gif"].contains(&name) { 255 } else { 0 } }
         });
         for m in exact.iter().filter(|m| m.starts_with(prefix)) {
             assert!(read.iter().any(|n| n == m), "{m} was not compared");
@@ -221,5 +222,31 @@ fn every_gif_and_webp_fixture() {
         let store = Store::open(&fixture::dir().join(name), PLENTY).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(store.header().how, "GIF via libvips", "{name}: how at open");
         assert_eq!(fixture::expect(name).at("how").str(), Some("GIF via Pillow"), "{name}: Python's how after the load");
+    }
+}
+
+/// What a GIF's first frame doesn't cover is the page, as in browsers and as
+/// when it plays. libvips, and so Python, has it black in a file where no
+/// frame has a see-through colour (PHASE6_DESIGN 6.2, GATE1 1.4 item 40). The
+/// frame itself is Python's.
+#[test]
+fn around_a_small_first_frame_is_the_page() {
+    for (name, size, [x, y, w, h]) in [
+        ("gif_small_frame.gif", (61, 45), [0, 0, 30, 20]),
+        ("gif_editor_screen.gif", (35, 27), [5, 7, 30, 20]),
+        ("moving_small_first.gif", (61, 45), [5, 7, 20, 14]),
+        ("moving_first_outside.gif", (70, 51), [9, 6, 61, 45]),
+    ] {
+        let (store, px, _) = fixture::load(&fixture::dir().join(name), PLENTY).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((store.header().width, store.header().height), size, "{name}");
+        let python = std::fs::read(fixture::dir().join(format!("{name}.rgb"))).unwrap();
+        for (i, (a, b)) in px.chunks_exact(3).zip(python.chunks_exact(3)).enumerate() {
+            let (cx, cy) = (i % size.0 as usize, i / size.0 as usize);
+            if (x..x + w).contains(&cx) && (y..y + h).contains(&cy) {
+                assert_eq!(a, b, "{name} at {cx}, {cy}");
+            } else {
+                assert_eq!((a, b), (&dfv_engine::PAGE[..], &[0, 0, 0][..]), "{name} at {cx}, {cy}");
+            }
+        }
     }
 }

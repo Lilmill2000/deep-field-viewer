@@ -35,10 +35,16 @@ pub(super) fn paint() -> bool {
 }
 
 /// Ask the tools; none is open: false, at once. What they changed is painted
-/// before this returns.
+/// before this returns. (Not for a film's sake when it was asked in vain: with
+/// a key held that would be one paint more for each picture.)
 #[inline(never)]
 fn tools(win: Win, f: &mut dyn FnMut(&mut App) -> bool) -> bool {
-    let asked = with_app(|a| (a.tools.any() || a.tools.holding()).then(|| (f(a), a.tools.any() && !a.tools.stale.borrow().is_empty())));
+    let asked = with_app(|a| {
+        (a.tools.any() || a.tools.holding()).then(|| {
+            let took = f(a);
+            (took, a.tools.any() && (took || a.tools.draw()) && !a.tools.stale.borrow().is_empty())
+        })
+    });
     let Some(Some((took, new))) = asked else { return false };
     update(win, Some(new));
     took
@@ -134,6 +140,10 @@ fn tick(win: Win, timed: bool) {
 /// and it may close the window then or later. §10.1: the place is saved (not
 /// in full screen, not under DFV_TEST_SIZE).
 pub(super) fn closing() -> bool {
+    #[cfg(any(test, unix))]
+    if super::asked::closing() {
+        return false;
+    }
     with_app(|a| a.may_close()) != Some(false)
 }
 
@@ -190,8 +200,23 @@ pub(super) fn message(win: Win, msg: Msg) {
 
 // `mods` are for the tools: the viewer itself does the same with any of them held.
 
+/// A dialog of the system's is open and this window lives on under it (Linux and
+/// macOS; Windows' tells it nothing meanwhile): it hears neither pointer nor keys.
+fn held(win: Win) -> bool {
+    #[cfg(any(test, unix))]
+    return super::asked::open(win);
+    #[cfg(not(any(test, unix)))]
+    {
+        let _ = win;
+        false
+    }
+}
+
 /// The pointer moved to client (x, y); `buttons`: one is held.
 pub(super) fn moved(win: Win, x: i32, y: i32, buttons: bool, mods: Mods) {
+    if held(win) {
+        return;
+    }
     if tools(win, &mut |a| a.tools_move(x, y, buttons, mods)) {
         return;
     }
@@ -213,11 +238,18 @@ pub(super) fn moved(win: Win, x: i32, y: i32, buttons: bool, mods: Mods) {
             }
         });
     }
+    // (A film goes on while the picture is dragged.)
+    if with_app(|a| a.tools.overdue()) == Some(true) {
+        tick(win, true);
+    }
 }
 
 /// A button went down (`left`: the left one; the others only pan, and nothing
 /// while a tool has the pointer).
 pub(super) fn pressed(win: Win, x: i32, y: i32, left: bool, mods: Mods) {
+    if held(win) {
+        return;
+    }
     if with_app(|a| {
         !a.tools.holding()
             && (left && (a.on_bar_press(x, y) || a.on_button_press(x, y) || a.on_arrow_press(x, y))
@@ -232,6 +264,9 @@ pub(super) fn pressed(win: Win, x: i32, y: i32, left: bool, mods: Mods) {
 
 /// A button came up.
 pub(super) fn released(win: Win, x: i32, y: i32, left: bool, mods: Mods) {
+    if held(win) {
+        return;
+    }
     if left && tools(win, &mut |a| a.tools_release(x, y, mods)) {
         win.capture(false);
         return;
@@ -253,6 +288,9 @@ pub(super) fn released(win: Win, x: i32, y: i32, left: bool, mods: Mods) {
 
 /// The left button went down a second time.
 pub(super) fn double_clicked(win: Win, x: i32, y: i32, mods: Mods) {
+    if held(win) {
+        return;
+    }
     // Qt's buttons take a double-click as a second press (QWidget's
     // mouseDoubleClickEvent), and the full-screen bar is not the
     // canvas: only a double-click on the canvas itself zooms.
@@ -269,7 +307,7 @@ pub(super) fn double_clicked(win: Win, x: i32, y: i32, mods: Mods) {
 
 /// The wheel turned by `delta` (120 a notch, away from the user) over client (x, y).
 pub(super) fn wheel(win: Win, x: i32, y: i32, delta: i32, mods: Mods) {
-    if !tools(win, &mut |a| a.tools_wheel(x, y, delta, mods)) {
+    if !held(win) && !tools(win, &mut |a| a.tools_wheel(x, y, delta, mods)) {
         update(win, with_app(|a| a.on_wheel(x, y, delta)));
     }
 }
@@ -306,6 +344,8 @@ pub(super) fn cursor() -> Option<Cursor> {
 
 /// Files were dropped on the window: the first is opened.
 pub(super) fn dropped(files: Vec<PathBuf>) {
+    #[cfg(any(test, unix))]
+    let Some(files) = super::asked::dropped(files) else { return };
     if with_app(|a| a.win).is_some_and(|win| tools(win, &mut |a| a.tools_drop(&files))) {
         return;
     }
@@ -323,6 +363,10 @@ pub(super) fn dropped(files: Vec<PathBuf>) {
 /// without it, `Char` is what was typed.
 #[inline(never)] // (one copy, not one for each message)
 pub(super) fn key(win: Win, key: Key, mods: Mods, repeat: bool) -> bool {
+    #[cfg(any(test, unix))]
+    if held(win) {
+        return key == Key::Escape && !repeat && super::asked::give_up(win);
+    }
     if tools(win, &mut |a| a.tools_key(key, mods, repeat)) {
         return true;
     }
@@ -386,12 +430,24 @@ pub(super) fn after(win: Win) {
         // Hidden for the tools, or back from them (§13.1 steps 6-7).
         handoff::apply(win, m);
     }
+    #[cfg(any(test, unix))]
+    if !super::asked::over(win) {
+        // (What is to be asked next waits for its answer.)
+        return;
+    }
     while let Some(Some(text)) = with_app(|a| (!a.late_boxes.is_empty()).then(|| a.late_boxes.remove(0))) {
         // `QMessageBox.critical`: the app's name as title, the error icon, OK.
         ask(win, &Ask::Message { title: APP_NAME.into(), text, buttons: Buttons::Ok, error: true });
+        if held(win) {
+            return;
+        }
     }
     while let Some(Some((id, job))) = with_app(|a| a.next_job()) {
         let told = job(win);
+        #[cfg(any(test, unix))]
+        if super::asked::later(win, id, &told) {
+            return;
+        }
         with_app(|a| a.job_done(id, told));
     }
     if with_app(|a| std::mem::take(&mut a.want_dialog) && !a.tools.busy()) == Some(true) {
@@ -408,6 +464,12 @@ fn ask(win: Win, question: &Ask) -> Answer {
     // (A box of the viewer's may come while a tool's question is up.)
     let before = with_app(|a| std::mem::replace(&mut a.modal, true));
     let answer = os::ask(win, question);
+    #[cfg(any(test, unix))]
+    if answer == Answer::Later {
+        use super::asked::{wait, For};
+        wait(win, if matches!(question, Ask::Message { .. }) { For::Nobody } else { For::Open });
+        return answer;
+    }
     with_app(|a| {
         a.modal = before == Some(true);
         if !a.tools.jobs.is_empty() {

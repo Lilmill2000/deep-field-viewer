@@ -221,7 +221,7 @@ impl Mapped {
     }
 
     /// The bytes of `data`, held as if read from a file that could not be
-    /// mapped (for tests of the code that reads a `Mapped`).
+    /// mapped (`anim::open_bytes`; tests of the code that reads a `Mapped`).
     pub fn from_vec(data: Vec<u8>) -> Mapped {
         Mapped::whole(Inner::Read(data))
     }

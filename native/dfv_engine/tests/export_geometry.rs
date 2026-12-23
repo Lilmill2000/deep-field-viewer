@@ -43,12 +43,17 @@ fn nums(j: &Json) -> Vec<f64> {
     list(j).iter().map(num).collect()
 }
 
+/// Whether sine and cosine are those Python's were on Windows, to the last bit.
+fn exact() -> bool {
+    cfg!(windows) && !common::translated()
+}
+
 /// Exact equality, bit for bit (0.0 and -0.0 apart too). Elsewhere than on
 /// Windows the system's own sine and cosine may differ in the last bit.
 fn same(got: &[f64], want: &[f64], what: &str) {
     assert_eq!(got.len(), want.len(), "{what}");
     for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        let near = !cfg!(windows) && (g - w).abs() <= 1e-12 * (1.0 + w.abs());
+        let near = !exact() && (g - w).abs() <= 1e-12 * (1.0 + w.abs());
         assert!(near || g.to_bits() == w.to_bits(), "{what}[{i}]: {g:?} / {w:?} (all: {got:?} / {want:?})");
     }
 }
@@ -104,7 +109,7 @@ fn geometry_like_python() {
                 // (At 45 degrees an edge of the area can fall on a whole pixel:
                 // that last bit then reads one row or column more or less of
                 // the margin, and everything after it counts from there.)
-                if !cfg!(windows) && got != want[..] && got.iter().zip(&want).all(|(g, w)| (g - w).abs() <= 1.0) {
+                if !exact() && got != want[..] && got.iter().zip(&want).all(|(g, w)| (g - w).abs() <= 1.0) {
                     edge += 1;
                     continue;
                 }

@@ -1,0 +1,676 @@
+//! AVIF (PHASE5_DESIGN 5.2, P5-11): libaom set as Python's libheif sets it,
+//! and the file libheif writes round its frame ([`isobmff::still_av1`]).
+//! Byte for byte Python's where the tiles are Python's (`tiles`).
+//!
+//! libaom has the threads of the pool for its workers ([`WORKERS`]), and what
+//! it would do on one thread before they have work is done on all of them
+//! (`third_party/shim/aom_shim.c`): the picture goes from RGB straight into
+//! libaom's own buffer, in bands, as it is loaded ([`take`]).
+//!
+//! libaom has no way to be stopped, but it says so at once when there is no
+//! memory, on any thread: a cancel makes every request for memory fail
+//! ([`may_take`]), of which each 64 x 64 pixels make some.
+
+use std::cell::Cell;
+use std::ffi::{c_int, c_void, CStr};
+use std::fs::File;
+use std::path::Path;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering};
+use std::sync::{Mutex, Once};
+
+use crate::clib::aom::*;
+use crate::error::Error;
+use crate::export::extra::Out;
+use crate::export::follow::Source;
+use crate::export::formats::{avif_settings, Setting};
+use crate::export::geometry::View;
+use crate::export::jpeg::{in_order_when, is_cancelled, refusal, Stop};
+use crate::export::progress::Told;
+use crate::export::webp::{exif, no_memory, Shared, Tags};
+use crate::export::{target, Refusal};
+use crate::isobmff::{still_av1, StillAv1};
+use crate::meta::wrap;
+use crate::{jxl, work};
+
+/// libaom's `cq-level` for a quality of 0 to 100 (tune IQ), as Python's libheif
+/// has it: libavif's table (src/codec_aom.c), under libavif's licence (BSD, two
+/// clauses; third_party/notices/texts/libavif.txt).
+const CQ_LEVEL: [u8; 101] = [
+    63, 63, 63, 62, 62, 62, 61, 61, 60, 60, 59, 59, 58, 58, 57, 57, 56, 56, 55, 55, 54, 54, 53, 53, 52, 52, 51, 51, 50, 50, 49, 49, 48, 48,
+    47, 46, 46, 45, 45, 44, 43, 43, 42, 42, 41, 40, 40, 39, 39, 38, 37, 37, 36, 36, 35, 34, 33, 33, 32, 31, 30, 30, 29, 28, 27, 27, 26, 25,
+    24, 24, 23, 22, 21, 21, 20, 19, 18, 18, 17, 16, 15, 15, 14, 13, 12, 12, 11, 10, 9, 9, 8, 7, 6, 6, 5, 4, 3, 3, 2, 1, 0,
+];
+
+/// How a picture is encoded (`formats.avif_settings`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settings {
+    pub lossless: bool,
+    /// libaom's: 0 the best, 63 the worst.
+    pub cq_level: c_int,
+    /// 0 the slowest.
+    pub speed: c_int,
+}
+
+impl Settings {
+    pub fn new(quality: i64, lossless: bool) -> Settings {
+        let (mut q, mut effort) = (0, 0);
+        for (name, value) in avif_settings(quality.clamp(1, 100), lossless) {
+            match (name, value) {
+                ("Q", Setting::Int(v)) => q = v,
+                ("effort", Setting::Int(v)) => effort = v,
+                _ => {}
+            }
+        }
+        let cq = if lossless { 0 } else { CQ_LEVEL[q.clamp(0, 100) as usize] };
+        // (libvips: effort 0 to 9 is libaom's speed 9 to 0.)
+        Settings { lossless, cq_level: cq.into(), speed: 9 - effort as c_int }
+    }
+}
+
+/// Write `pixels` as an AVIF file to `part` (a long path). Nothing is left of
+/// it after a failure or a cancel.
+pub fn write(part: &Path, pixels: &View, settings: Settings, tags: Tags, threads: usize, cancel: &AtomicI32) -> Result<(), Refusal> {
+    write_from(part, pixels, settings, tags, threads, cancel, &|_| ()).map_err(|stop| refusal(stop, cancel))
+}
+
+/// `write` from any source of rows, which are read once each.
+pub(super) fn write_from(
+    part: &Path,
+    pixels: &dyn Source,
+    settings: Settings,
+    tags: Tags,
+    threads: usize,
+    cancel: &AtomicI32,
+    told: Told,
+) -> Result<(), Stop> {
+    if is_cancelled(cancel) {
+        return Err(Stop::Cancelled);
+    }
+    let mut file = File::create(part).map_err(Stop::Io)?;
+    let written = encode(&mut file, pixels, settings, tags, threads, cancel, told);
+    // (The handle is closed before the file is removed.)
+    drop(file);
+    written.inspect_err(|_| target::remove(part))
+}
+
+/// Tiles across and down, as powers of two. libaom's own rule (`auto-tiles`)
+/// for 32 threads, however many there are, so that the file doesn't depend on
+/// them; but with no tile under 2^17 pixels, where it goes down to 2^14:
+/// 32 tiles cost a picture of 1 MP 2.5% in size, and gain it nothing.
+fn tiles(w: u32, h: u32) -> (c_int, c_int) {
+    let area = u64::from(w) * u64::from(h);
+    let log2 = area.div_ceil(1 << 17).min(32).ilog2() as c_int;
+    let (more, fewer) = ((log2 + 1) / 2, log2 / 2);
+    if w >= h {
+        (more, fewer)
+    } else {
+        (fewer, more)
+    }
+}
+
+/// `pixels` as an AVIF file into `out`, which is empty.
+pub(super) fn encode(
+    out: &mut dyn Out,
+    pixels: &dyn Source,
+    settings: Settings,
+    tags: Tags,
+    threads: usize,
+    cancel: &AtomicI32,
+    told: Told,
+) -> Result<(), Stop> {
+    static HOOKS: Once = Once::new();
+    // SAFETY: before libaom has any thread of its own: nothing but this uses it.
+    HOOKS.call_once(|| unsafe {
+        aom_set_worker_interface(&WORKERS);
+        dfv_aom_hooks(spread, take, counted, row_done);
+        dfv_aom_set_room(Some(may_take));
+        dfv_aom_set_keeper(Some(keep));
+    });
+    if !jxl::leaves_room(0) {
+        return Err(no_memory());
+    }
+    let (w, h) = (pixels.width(), pixels.height());
+    let job = Job {
+        pixels,
+        lossless: settings.lossless,
+        threads: threads.max(1),
+        cancel,
+        told,
+        rows: Default::default(),
+        stop: Mutex::new(None),
+        over: AtomicBool::new(false),
+        // SAFETY: the shim's own counter.
+        short_of: unsafe { dfv_aom_short_of() },
+        counts: Default::default(),
+        launched: Mutex::new(Vec::with_capacity(MOST_WORKERS)),
+        ending: AtomicBool::new(false),
+        kept: None.into(),
+    };
+    let on = On::new(&job);
+    let mut encoder = Encoder::default();
+    let sent = encoder.open(w, h, settings, job.threads).and_then(|()| encoder.encode(w, h));
+    let frame = sent.and_then(|()| encoder.frame());
+    let written = match frame {
+        _ if is_cancelled(cancel) => Err(Stop::Cancelled),
+        Ok(frame) => file(out, frame, w, h, settings, tags),
+        Err(why) => Err(job.why(why)),
+    };
+    let mut kept = Vec::new();
+    if kept.try_reserve_exact(KEPT).is_ok() {
+        *job.kept.lock().unwrap_or_else(|p| p.into_inner()) = Some(kept);
+        job.ending.store(true, Ordering::Relaxed);
+    }
+    drop(encoder);
+    drop(on);
+    job.let_go();
+    written
+}
+
+/// The file round the frame.
+fn file(out: &mut dyn Out, frame: &[u8], w: u32, h: u32, settings: Settings, tags: Tags) -> Result<(), Stop> {
+    let own = exif(w, h, tags.ppi);
+    let exif = tags.meta.exif.as_deref().unwrap_or(&own);
+    let xmp = tags.meta.xmp.as_deref().unwrap_or_default();
+    let head = still_av1(&StillAv1 {
+        width: w,
+        height: h,
+        frame,
+        icc: tags.icc,
+        // BT.709's primaries, sRGB's curve; the colours as they are, or JPEG's YUV.
+        nclx: [1, 13, if settings.lossless { 0 } else { 6 }],
+        exif: wrap::HEIF_EXIF.len() + exif.len(),
+        xmp: xmp.len(),
+    })
+    .ok_or_else(|| Stop::Words(Error::value(TOO_BIG)))?;
+    for part in [&head, frame, wrap::HEIF_EXIF, exif, xmp] {
+        out.write_all(part).map_err(Stop::Io)?;
+    }
+    Ok(())
+}
+
+const TOO_BIG: &str = "This picture is too big for one AVIF file. Save a smaller size, or use TIFF.";
+
+// ---- the encoder ---------------------------------------------------------------------------
+
+/// libaom's, let go with it. (On the heap: libaom keeps its address.)
+struct Encoder(Box<Codec>);
+
+impl Default for Encoder {
+    fn default() -> Encoder {
+        // SAFETY: a struct of numbers and pointers.
+        Encoder(Box::new(unsafe { std::mem::zeroed() }))
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        if !self.0.iface.is_null() {
+            // SAFETY: opened; nothing uses it any more.
+            unsafe { aom_codec_destroy(&mut *self.0) };
+        }
+    }
+}
+
+/// libaom's error code, and what it said.
+struct Failed(c_int, String);
+
+impl Encoder {
+    fn check(&self, code: c_int) -> Result<(), Failed> {
+        if code == 0 {
+            return Ok(());
+        }
+        // SAFETY: texts of libaom's own, or null.
+        let said = unsafe {
+            let detail = self.0.err_detail;
+            let text = if detail.is_null() { aom_codec_err_to_string(code) } else { detail };
+            if text.is_null() { String::new() } else { CStr::from_ptr(text).to_string_lossy().into_owned() }
+        };
+        Err(Failed(code, said))
+    }
+
+    /// Set as libheif sets it for a still picture (encoder_aom.cc).
+    fn open(&mut self, w: u32, h: u32, settings: Settings, threads: usize) -> Result<(), Failed> {
+        let Settings { lossless, cq_level, speed } = settings;
+        // SAFETY: the calls in the order aom_encoder.h gives; every setting
+        // used takes one int.
+        unsafe {
+            let iface = aom_codec_av1_cx();
+            let mut cfg: EncoderConfig = std::mem::zeroed();
+            self.check(aom_codec_enc_config_default(iface, &mut cfg, USAGE_ALL_INTRA))?;
+            (cfg.g_w, cfg.g_h, cfg.g_limit, cfg.g_lag_in_frames) = (w, h, 1, 0);
+            (cfg.kf_mode, cfg.kf_max_dist) = (0, 0);
+            // Profile 1: 4:4:4.
+            (cfg.g_profile, cfg.g_bit_depth, cfg.g_input_bit_depth) = (1, 8, 8);
+            (cfg.rc_end_usage, cfg.rc_min_quantizer, cfg.rc_max_quantizer) = (RC_Q, 0, if lossless { 0 } else { 63 });
+            cfg.g_timebase = [1, 25];
+            // At least 2: one worker alone writes other bytes than several.
+            cfg.g_threads = threads.clamp(2, MOST_WORKERS) as u32;
+            let code = aom_codec_enc_init_ver(&mut *self.0, iface, &cfg, 0, ENCODER_ABI);
+            self.check(code)?;
+            let (across, down) = tiles(w, h);
+            let sets = [
+                (SET_CPUUSED, speed),
+                (SET_CQ_LEVEL, cq_level),
+                (SET_ROW_MT, 1),
+                (SET_TILE_COLUMNS, across),
+                (SET_TILE_ROWS, down),
+                (SET_COLOR_RANGE, 1),
+                (SET_CHROMA_SAMPLE_POSITION, 2),
+                (SET_COLOR_PRIMARIES, 1),
+                (SET_MATRIX_COEFFICIENTS, if lossless { 0 } else { 6 }),
+                (SET_TRANSFER_CHARACTERISTICS, 13),
+                (SET_TUNING, if lossless { TUNE_SSIM } else { TUNE_IQ }),
+                (SET_LOSSLESS, lossless as c_int),
+                (SET_SKIP_POSTPROC_FILTERING, 1),
+                (SET_ENABLE_INTRABC, 0),
+            ];
+            for (id, value) in sets {
+                let code = aom_codec_control(&mut *self.0, id, value);
+                self.check(code)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The picture of the encode under way (`take`).
+    fn encode(&mut self, w: u32, h: u32) -> Result<(), Failed> {
+        // libaom looks at the planes' addresses, not at what is there.
+        let nothing = [0u8; 64];
+        // SAFETY: a struct of numbers and pointers; of its planes only
+        // `dfv_aom_take` would read, which asks `take` instead.
+        unsafe {
+            let mut img: Image = std::mem::zeroed();
+            (img.fmt, img.range, img.csp, img.bit_depth, img.bps) = (FMT_I444, 1, 2, 8, 24);
+            (img.w, img.h, img.d_w, img.d_h) = (w, h, w, h);
+            (img.planes, img.stride) = ([nothing.as_ptr().cast_mut(); 3], [w as c_int; 3]);
+            let code = aom_codec_encode(&mut *self.0, &img, 0, 1, 0);
+            self.check(code)
+        }
+    }
+
+    /// The frame that `encode` made: libaom's own memory.
+    fn frame(&mut self) -> Result<&[u8], Failed> {
+        let mut at = null();
+        // SAFETY: a packet is good until the next call, and `self` is borrowed.
+        unsafe {
+            while let Some(p) = aom_codec_get_cx_data(&mut *self.0, &mut at).as_ref() {
+                if p.kind == PACKET_FRAME && !p.frame.buf.is_null() {
+                    return Ok(std::slice::from_raw_parts(p.frame.buf as *const u8, p.frame.sz));
+                }
+            }
+        }
+        Err(Failed(ERROR, "no frame came out of the encoder".into()))
+    }
+}
+
+// ---- what libaom calls ---------------------------------------------------------------------
+
+/// The encode under way, as libaom's calls need it.
+struct Job<'a> {
+    pixels: &'a dyn Source,
+    lossless: bool,
+    threads: usize,
+    cancel: &'a AtomicI32,
+    told: Told<'a>,
+    /// Rows of the tiles that are encoded, and that are written (`row_done`).
+    rows: [AtomicU32; 2],
+    /// Why there is no picture after all.
+    stop: Mutex<Option<Stop>>,
+    /// Set with `stop`: nothing more is worth doing.
+    over: AtomicBool,
+    /// How often libaom was given no memory before.
+    short_of: u32,
+    /// `dfv_aom_count`'s.
+    counts: [AtomicI64; 3],
+    /// Workers waiting for `run`.
+    launched: Mutex<Vec<*mut Worker>>,
+    /// Set for the end: memory that libaom lets go of is `kept`.
+    ending: AtomicBool,
+    kept: Mutex<Option<Vec<*mut c_void>>>,
+}
+
+/// More than libaom's pieces of a megabyte at the end (some 40).
+const KEPT: usize = 256;
+// SAFETY: but for the workers, which only the thread that called libaom looks
+// at, all of it may be shared.
+unsafe impl Sync for Job<'_> {}
+
+impl Job<'_> {
+    fn why(&self, Failed(code, said): Failed) -> Stop {
+        if let Some(stop) = self.stop.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            return stop;
+        }
+        // (Where it is given none, libaom doesn't always say why it failed. An
+        // encode beside this one may have had none: hardly anything else ends one.)
+        // SAFETY: the shim's own counter.
+        if code == ERROR_MEMORY || unsafe { dfv_aom_short_of() } != self.short_of {
+            return no_memory();
+        }
+        Stop::Words(Error::internal(format!("unable to call heifsave\n  heifsave: {said}")))
+    }
+
+    /// Give all memory back to the system, which takes a tenth of a photo's
+    /// time on one thread.
+    fn let_go(&self) {
+        let kept = self.kept.lock().unwrap_or_else(|p| p.into_inner()).take().unwrap_or_default();
+        let pieces = Shared(kept.as_ptr().cast_mut());
+        // SAFETY: each once, from libaom, which has forgotten them.
+        // (More than a few get in each other's way.)
+        work::spread(kept.len(), self.threads.min(8), |i| unsafe { dfv_aom_let_go(*pieces.at(i)) });
+    }
+}
+
+thread_local! {
+    /// The encode this thread works for, null for none.
+    static JOB: Cell<*const Job<'static>> = const { Cell::new(null()) };
+}
+
+fn job<'a>() -> Option<&'a Job<'a>> {
+    // SAFETY: set by an `On`, which goes before the job does.
+    unsafe { (JOB.get() as *const Job<'a>).as_ref() }
+}
+
+/// While it is there, this thread works for a job.
+struct On(*const Job<'static>);
+
+impl On {
+    fn new(job: &Job) -> On {
+        On(JOB.replace(job as *const Job as *const Job<'static>))
+    }
+}
+
+impl Drop for On {
+    fn drop(&mut self) {
+        JOB.set(self.0);
+    }
+}
+
+/// Whether libaom may take `size` more bytes (`third_party/shim/mem.h`).
+extern "C" fn may_take(size: usize) -> bool {
+    let job = job();
+    if job.is_some_and(|j| j.over.load(Ordering::Relaxed) || is_cancelled(j.cancel)) {
+        return false;
+    }
+    size < 4096 || jxl::has_room(size)
+}
+
+/// Whether what libaom lets go of is let go of later (`Job::let_go`).
+extern "C" fn keep(p: *mut c_void) -> bool {
+    let Some(job) = job() else { return false };
+    if !job.ending.load(Ordering::Relaxed) {
+        return false;
+    }
+    match &mut *job.kept.lock().unwrap_or_else(|p| p.into_inner()) {
+        Some(kept) if kept.len() < kept.capacity() => {
+            kept.push(p);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// More than libaom ever starts (its MAX_NUM_THREADS).
+const MOST_WORKERS: usize = 64;
+
+/// libaom's workers on the pool. It launches all but one of them, and then
+/// executes the last on its own thread: only then do they all start. (Each
+/// takes one row or tile after the other until there are none, so that any
+/// number of them may run at a time, or none until others are done.)
+static WORKERS: WorkerInterface =
+    WorkerInterface { init: worker_init, reset: worker_reset, sync: worker_sync, launch: worker_launch, execute: worker_run, end: worker_end };
+
+unsafe extern "C" fn worker_init(w: *mut Worker) {
+    // SAFETY: libaom's own worker, as in all of these.
+    unsafe { w.write(Worker { own: null_mut(), status: 0, name: null(), hook: None, data: [null_mut(); 2], error: 0 }) }
+}
+
+unsafe extern "C" fn worker_reset(w: *mut Worker) -> c_int {
+    // SAFETY: as above.
+    unsafe { ((*w).status, (*w).error) = (1, 0) };
+    1
+}
+
+unsafe extern "C" fn worker_launch(w: *mut Worker) {
+    match job() {
+        Some(job) => job.launched.lock().unwrap_or_else(|p| p.into_inner()).push(w),
+        // SAFETY: as above.
+        None => unsafe { run(w) },
+    }
+}
+
+unsafe extern "C" fn worker_run(w: *mut Worker) {
+    // SAFETY: `w` comes from libaom, as those it launched.
+    unsafe { run_all(w) }
+}
+
+unsafe extern "C" fn worker_sync(w: *mut Worker) -> c_int {
+    // SAFETY: as above.
+    unsafe {
+        run_all(null_mut());
+        ((*w).error == 0) as c_int
+    }
+}
+
+unsafe extern "C" fn worker_end(w: *mut Worker) {
+    // SAFETY: as above.
+    unsafe { (*w).status = 0 }
+}
+
+/// # Safety
+/// A worker of libaom's, not running.
+unsafe fn run(w: *mut Worker) {
+    // SAFETY: the caller's; libaom gives the hook the data it takes.
+    unsafe {
+        if let Some(hook) = (*w).hook {
+            if hook((*w).data[0], (*w).data[1]) == 0 {
+                (*w).error = 1;
+            }
+        }
+    }
+}
+
+/// `own`, if there is one, and all workers launched before it.
+///
+/// # Safety
+/// As `run`.
+unsafe fn run_all(own: *mut Worker) {
+    let Some(job) = job() else {
+        if !own.is_null() {
+            // SAFETY: the caller's.
+            unsafe { run(own) }
+        }
+        return;
+    };
+    let mut all = [null_mut(); MOST_WORKERS + 1];
+    let mut n = 0;
+    let launched = &mut *job.launched.lock().unwrap_or_else(|p| p.into_inner());
+    for w in (!own.is_null()).then_some(own).into_iter().chain(launched.drain(..).rev()).take(all.len()) {
+        all[n] = w;
+        n += 1;
+    }
+    let all = Shared(all.as_mut_ptr());
+    let edges = n > 0 && between(job);
+    work::spread(n, job.threads, |i| {
+        let _on = On::new(job);
+        // SAFETY: every worker once, by one thread.
+        unsafe { run(*all.at(i)) }
+    });
+    if edges && between(job) {
+        (job.told)(STAGES[2]);
+    }
+}
+
+/// `f(arg, i)` for `i` in `0..n`.
+unsafe extern "C" fn spread(f: unsafe extern "C" fn(*mut c_void, c_int), arg: *mut c_void, n: c_int) {
+    if let Some(job) = job().filter(|j| between(j)) {
+        (job.told)(STAGES[3]);
+    }
+    let arg = Shared(arg as *mut u8);
+    let go = |i: usize| {
+        // SAFETY: the shim's own function and what it takes; `i` differ.
+        unsafe { f(arg.at(0).cast(), i as c_int) }
+    };
+    work::spread(n.max(0) as usize, job().map_or(1, |j| j.threads), go);
+}
+
+unsafe extern "C" fn counted(out: *mut i64) -> c_int {
+    let Some(job) = job() else { return 0 };
+    for (i, n) in job.counts.iter().enumerate() {
+        // SAFETY: room for three.
+        unsafe { out.add(i).write(n.load(Ordering::Relaxed)) }
+    }
+    1
+}
+
+/// How far the picture is when libaom has it, when every tile is encoded, when
+/// what is left of the blocks' edges is looked at (with loss), and before and
+/// after its bits are written: of an 18 MP photo's time, on 8 threads and on one,
+/// but that no step is over a twentieth.
+const STAGES: [f64; 5] = [0.02, 0.84, 0.87, 0.91, 0.98];
+
+/// A row of a tile is encoded, or `written`; of `of`.
+extern "C" fn row_done(written: c_int, of: c_int) {
+    if let Some(job) = job() {
+        let done = job.rows[(written != 0) as usize].fetch_add(1, Ordering::Relaxed) + 1;
+        let (from, to) = match (written != 0, job.lossless) {
+            (false, _) => (STAGES[0], STAGES[1]),
+            (true, true) => (STAGES[1], STAGES[4]),
+            (true, false) => (STAGES[3], STAGES[4]),
+        };
+        (job.told)(from + (to - from) * done as f64 / of.max(1) as f64);
+    }
+}
+
+/// Whether the tiles are encoded, and nothing is written yet.
+fn between(job: &Job) -> bool {
+    job.rows[0].load(Ordering::Relaxed) > 0 && job.rows[1].load(Ordering::Relaxed) == 0
+}
+
+/// Rows a task takes: whole rows of the 16 x 16 blocks that are counted.
+const ROWS: usize = 64;
+
+/// The picture into libaom's planes, as `aom_shim.c`'s `take_fn` says.
+unsafe extern "C" fn take(planes: *const *mut u8, strides: *const c_int, w: c_int, h: c_int, border: c_int) -> c_int {
+    let Some(job) = job() else { return -1 };
+    let (w, h, border) = (w as usize, h as usize, border as usize);
+    let pixels = job.pixels;
+    if (w, h) != (pixels.width() as usize, pixels.height() as usize) {
+        return -1;
+    }
+    // SAFETY: three of each.
+    let planes = [0, 1, 2].map(|p| unsafe { (Shared(*planes.add(p)), *strides.add(p) as usize) });
+    let rows = |k: usize| (k * ROWS, ((k + 1) * ROWS).min(h));
+    pixels.pass(&mut (0..h.div_ceil(ROWS)).map(|k| (rows(k).0 as u32, rows(k).1 as u32)));
+    let put = |k: usize| {
+        let (y0, y1) = rows(k);
+        pixels.need(y0 as u32, y1 as u32)?;
+        let rgb = pixels.rows(y0 as u32, y1 as u32);
+        for y in y0..y1 {
+            let from = &rgb[(y - y0) * pixels.stride()..][..3 * w];
+            // SAFETY: row `y` of each plane with the border on its two sides,
+            // which no other task has.
+            let to = planes.map(|(p, stride)| unsafe { std::slice::from_raw_parts_mut(p.at(y * stride).sub(border), w + 2 * border) });
+            let [a, b, c] = to;
+            split(job.lossless, from, &mut a[border..][..w], &mut b[border..][..w], &mut c[border..][..w]);
+            for p in [a, b, c] {
+                let (first, last) = (p[border], p[border + w - 1]);
+                p[..border].fill(first);
+                p[border + w..].fill(last);
+            }
+        }
+        pixels.read(y0 as u32, y1 as u32);
+        let mut n = [0i64; 3];
+        for row in y0 / 16..y1 / 16 {
+            let (luma, stride) = planes[0];
+            // SAFETY: 16 rows of the luma, written above.
+            unsafe { dfv_aom_count(luma.at(row * 16 * stride), stride as isize, w as c_int, row as c_int, job.lossless as c_int, n.as_mut_ptr()) }
+        }
+        for (all, n) in job.counts.iter().zip(n) {
+            all.fetch_add(n, Ordering::Relaxed);
+        }
+        Ok(())
+    };
+    let ready = |k: usize| pixels.ready(rows(k).0 as u32, rows(k).1 as u32);
+    let done = in_order_when(h.div_ceil(ROWS), job.threads * 2, job.threads, job.cancel, &ready, &|| pixels.wait(), put, |k, ()| {
+        (job.told)(STAGES[0] * ((k + 1) * ROWS).min(h) as f64 / h as f64);
+        Ok(())
+    });
+    match done {
+        Ok(()) => 1,
+        Err(stop) => {
+            *job.stop.lock().unwrap_or_else(|p| p.into_inner()) = Some(stop);
+            job.over.store(true, Ordering::Relaxed);
+            0
+        }
+    }
+}
+
+// ---- RGB to planes -------------------------------------------------------------------------
+
+/// One row of RGB as Y, U and V, by libheif's formula; or, for no loss, as
+/// green, blue and red.
+fn split(lossless: bool, rgb: &[u8], y: &mut [u8], u: &mut [u8], v: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if dfv_core::api::cpu_level() >= 3 {
+        // SAFETY: the CPU has AVX2.
+        return unsafe { split_avx2(lossless, rgb, y, u, v) };
+    }
+    split_plain(lossless, rgb, y, u, v);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn split_avx2(lossless: bool, rgb: &[u8], y: &mut [u8], u: &mut [u8], v: &mut [u8]) {
+    split_plain(lossless, rgb, y, u, v);
+}
+
+/// What each of R, G and B gives to Y, U and V: BT.601's, computed as libheif
+/// does it. (Green's 0.58699995 is not the 0.587 of the books: with that one
+/// of 2,000 colours would have a Y off by one.)
+const TO_YUV: [[f32; 3]; 3] = {
+    let (r, b) = (0.299f32, 0.114f32);
+    let g = 1.0 - r - b;
+    [[r, g, b], [-r / (1.0 - b) / 2.0, -g / (1.0 - b) / 2.0, 0.5], [0.5, -g / (1.0 - r) / 2.0, -b / (1.0 - r) / 2.0]]
+};
+
+/// (Written so that the compiler does many pixels at a time.)
+#[inline(always)]
+fn split_plain(lossless: bool, rgb: &[u8], y: &mut [u8], u: &mut [u8], v: &mut [u8]) {
+    const N: usize = 32;
+    let w = y.len();
+    let mut x = 0;
+    while x < w {
+        let n = N.min(w - x);
+        let from = &rgb[3 * x..][..3 * n];
+        let mut c = [[0u8; N]; 3];
+        for (i, px) in from.chunks_exact(3).enumerate().take(N) {
+            (c[0][i], c[1][i], c[2][i]) = (px[0], px[1], px[2]);
+        }
+        let mut to = [[0u8; N]; 3];
+        if lossless {
+            to = [c[1], c[2], c[0]];
+        } else {
+            let mut wide = [[0f32; N]; 3];
+            for (wide, c) in wide.iter_mut().zip(&c) {
+                for i in 0..N {
+                    wide[i] = c[i].into();
+                }
+            }
+            let [r, g, b] = wide;
+            let round = |v: f32| (v + 0.5) as i32;
+            let [y, u, v] = TO_YUV;
+            for i in 0..N {
+                let (r, g, b) = (r[i], g[i], b[i]);
+                // (None of the three can leave 0 to 255.5; 255.5 is 256.)
+                to[0][i] = round(r * y[0] + g * y[1] + b * y[2]).min(255) as u8;
+                to[1][i] = round(r * u[0] + g * u[1] + b * u[2] + 128.0).min(255) as u8;
+                to[2][i] = round(r * v[0] + g * v[1] + b * v[2] + 128.0).min(255) as u8;
+            }
+        }
+        y[x..x + n].copy_from_slice(&to[0][..n]);
+        u[x..x + n].copy_from_slice(&to[1][..n]);
+        v[x..x + n].copy_from_slice(&to[2][..n]);
+        x += n;
+    }
+}

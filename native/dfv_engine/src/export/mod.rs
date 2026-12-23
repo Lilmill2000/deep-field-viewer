@@ -8,8 +8,11 @@
 //! - `jpeg`: the JPEG writer (P2-7);
 //! - `tiff` and `lzw`: the TIFF writer (P2-8);
 //! - `jxl`: the JPEG XL writer (P5-12);
-//! - `follow`: JPEG, TIFF and JPEG XL written while the picture still loads (§6, P2-9);
+//! - `webp`: the WebP writer (P5-10);
+//! - `avif`: the AVIF writer (P5-11);
+//! - `follow`: JPEG, TIFF, JPEG XL, WebP and AVIF written while the picture still loads (§6, P2-9);
 //! - `extra`: the table of all save kinds, and the writers of the others;
+//! - `details`: the EXIF, XMP and IPTC that each of them takes along;
 //! - `made`: the pixels a writer is given when they aren't the picture's own;
 //! - `parts` and `reduced`: a picture that is too big for the memory;
 //! - `progress`: how far a save is; `anim`: several pictures in one file.
@@ -22,6 +25,7 @@
 
 pub mod anim;
 pub mod colour_plan;
+mod details;
 pub mod extra;
 mod follow;
 pub mod formats;
@@ -36,6 +40,8 @@ pub(crate) mod progress;
 mod reduced;
 pub mod target;
 pub mod tiff;
+pub mod webp;
+pub mod avif;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -48,7 +54,7 @@ use dfv_core::api::CoreError;
 use crate::budget::ram_for_an_open;
 use crate::error::{Error, ErrorKind};
 use crate::mapped::Mapped;
-use crate::meta::{Meta, Remove};
+use crate::meta::{Blocks, Remove};
 use crate::paths::{dirname, long_path};
 use crate::sink::Frame;
 use crate::sniff::Kind;
@@ -58,6 +64,7 @@ use crate::{messages, sane_ppi, RAM_SHARE};
 
 pub use colour_plan::Colour;
 use colour_plan::{colour_plan, srgb_profile_bytes, Embed};
+use details::Details;
 use extra::{Colours, Page, Pixels};
 use follow::Source;
 use formats::{check_memory, check_size, SaveFormat};
@@ -66,11 +73,12 @@ use jpeg::Stop;
 use made::{Made, Maker, Whole};
 use progress::{Stage, Told};
 pub use progress::Progress;
+use webp::Tags;
 
 /// The formats written by a file of their own here, from rows as they come
 /// (`Job::write_rows`): from a picture that is still loading, or is too big
 /// for the memory. The others' writers are in `extra`'s table.
-pub const WRITERS: [&str; 4] = ["png", "jpeg", "tiff", "jxl"];
+pub const WRITERS: [&str; 6] = ["png", "jpeg", "tiff", "jxl", "webp", "avif"];
 
 /// Python's refusal of a store whose load was called off part-way
 /// (imaging.py:2505-2507).
@@ -114,11 +122,11 @@ pub struct Request {
     /// 8 bits a channel, whatever more the picture has and the format keeps.
     /// (No format is given more yet: E5.)
     pub eight_bits: bool,
-    /// What not to keep of the picture's details. (None are kept yet: E5.)
+    /// What not to keep of the picture's EXIF, XMP and IPTC (`details`).
     pub remove: Remove,
     /// Told how far it is, for whoever looks on.
     pub progress: Option<Arc<Progress>>,
-    /// Have libwebp refuse the picture (`--test-webp-refuse`; for P5-10's writer).
+    /// Have libwebp refuse the picture (`--test-webp-refuse`).
     pub webp_refuse: bool,
 }
 
@@ -231,6 +239,21 @@ pub struct Phases {
 pub enum Lost {
     /// It has so many bits a channel, and 8 were written.
     Bits(u8),
+    /// These of its EXIF, XMP and IPTC, or a part of them; and the format's name.
+    Details(Blocks, Why, &'static str),
+    /// All of them: its file isn't the one any more that was opened, or isn't there.
+    Source,
+}
+
+/// Why details are left out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// They can't be read.
+    Damaged,
+    /// The format has no place for them.
+    NoPlace,
+    /// The format has a place, and they are too long for it.
+    NoRoom,
 }
 
 impl Lost {
@@ -238,6 +261,15 @@ impl Lost {
     pub fn words(&self) -> String {
         match self {
             Lost::Bits(bits) => format!("The {bits}-bit original is saved with 8 bits per channel."),
+            Lost::Source => "The picture's file was changed or removed after it was opened: the details in it (EXIF, XMP, IPTC) were left out.".into(),
+            Lost::Details(blocks, why, format) => {
+                let what = blocks.words();
+                match why {
+                    Why::Damaged => format!("The picture's {what} details are damaged and were left out."),
+                    Why::NoPlace => format!("{format} has no place for the picture's {what} details: they were left out."),
+                    Why::NoRoom => format!("{format} has no room for all of the picture's {what} details: some were left out."),
+                }
+            }
         }
     }
 }
@@ -435,18 +467,23 @@ struct Job<'a> {
     cancel: &'a AtomicI32,
     started: Instant,
     lost: Vec<Lost>,
+    details: Details,
     phases: Phases,
 }
 
 impl<'a> Job<'a> {
-    fn new(req: &'a Request, out: &'a Path, s: &Steps<'a>, cancel: &'a AtomicI32) -> Job<'a> {
+    fn new(store: &Store, req: &'a Request, out: &'a Path, s: &Steps<'a>, cancel: &'a AtomicI32) -> Job<'a> {
+        let started = Instant::now();
+        let mut lost = s.lost.clone();
+        let details = Details::of(store, req, s, &mut lost);
         Job {
+            ppi: details.ppi,
+            details,
             req,
             out,
             part: s.part.clone(),
             out_w: s.out_w,
             out_h: s.out_h,
-            ppi: s.ppi,
             quality: req.quality(),
             lossless: req.lossless(),
             embed: s.embed,
@@ -454,8 +491,8 @@ impl<'a> Job<'a> {
             threads: req.threads.max(1),
             most: s.free,
             cancel,
-            started: Instant::now(),
-            lost: s.lost.clone(),
+            started,
+            lost,
             phases: Phases::default(),
         }
     }
@@ -479,7 +516,7 @@ impl<'a> Job<'a> {
             ppi: self.ppi,
             quality: self.quality,
             lossless: self.lossless,
-            meta: &Meta::NONE,
+            meta: &self.details.meta,
             threads: self.threads,
             cancel: self.cancel,
             rows_done: &|rows| told(rows as f64 / high),
@@ -493,8 +530,9 @@ impl<'a> Job<'a> {
     /// is left of it after any stop.
     fn write_rows(&mut self, rows: &dyn Source, told: Told) -> Result<(), Stop> {
         let t = Instant::now();
+        let details = &self.details.bytes[..];
         let r = match self.req.fmt.key {
-            "png" => png::write_from(&self.part, rows, self.embed, self.ppi, self.threads, self.cancel, told).map(drop),
+            "png" => png::write_from(&self.part, rows, self.embed, self.ppi, details, self.threads, self.cancel, told).map(drop),
             "jpeg" => {
                 let mut times = jpeg::Times::default();
                 let (hs, vs) = self.req.subsampling;
@@ -505,6 +543,7 @@ impl<'a> Job<'a> {
                     (hs as u32, vs as u32),
                     self.embed,
                     self.ppi,
+                    details,
                     self.threads,
                     self.cancel,
                     &mut times,
@@ -515,12 +554,21 @@ impl<'a> Job<'a> {
                 r.map(drop)
             }
             "tiff" => {
-                let options = tiff::options(rows.width(), rows.height(), self.req.bigtiff_from);
-                tiff::write_from(&self.part, rows, self.embed, self.ppi, self.threads, &options, self.cancel, told).map(drop)
+                let meta = &self.details.meta;
+                let options = tiff::options(rows.width(), rows.height(), self.req.bigtiff_from.saturating_sub(meta.len()));
+                tiff::write_from(&self.part, rows, self.embed, self.ppi, meta, self.threads, &options, self.cancel, told).map(drop)
             }
             "jxl" => {
                 let settings = jxl::Settings::new(self.quality, self.lossless);
-                jxl::write_from(&self.part, rows, settings, self.threads, self.most, self.cancel, told)
+                jxl::write_from(&self.part, rows, settings, details, self.threads, self.most, self.cancel, told)
+            }
+            "webp" => {
+                let settings = webp::Settings { refuse: self.req.webp_refuse, ..webp::Settings::new(self.quality, self.lossless) };
+                webp::write_from(&self.part, rows, settings, Tags { icc: self.embed, ppi: self.ppi, meta: &self.details.meta }, self.threads, self.cancel, told)
+            }
+            "avif" => {
+                let settings = avif::Settings::new(self.quality, self.lossless);
+                avif::write_from(&self.part, rows, settings, Tags { icc: self.embed, ppi: self.ppi, meta: &self.details.meta }, self.threads, self.cancel, told)
             }
             key => Err(Stop::Words(Error::internal(format!("{key} isn't written from rows as they come")))),
         };
@@ -596,6 +644,11 @@ impl Steps<'_> {
     fn room(&self) -> f64 {
         self.free as f64 * RAM_SHARE
     }
+
+    /// Whether all of the picture is saved, as it lies.
+    fn whole(&self, h: &Header) -> bool {
+        is_level(self.angle) && axis_crop_pixels(self.b, h.width, h.height) == (0, 0, h.width, h.height)
+    }
 }
 
 /// The box and the angle of `req`, and the size of the picture it asks for of
@@ -627,7 +680,7 @@ fn steps<'a>(h: &'a Header, req: &Request, out: &Path, ram: Option<u64>, reading
     // 4. Box and size.
     let (b, angle, out_w, out_h) = asked_for(h, req)?;
 
-    // 5. ppi.
+    // 5. ppi. (One that only the picture's EXIF says: `Details::of`.)
     let ppi = req.ppi.unwrap_or_else(|| h.ppi.and_then(sane_ppi).unwrap_or(96.0));
 
     // 6. Colour.
@@ -648,7 +701,7 @@ fn steps<'a>(h: &'a Header, req: &Request, out: &Path, ram: Option<u64>, reading
     let out_file = long_path(out);
     let part = req.part.as_deref().map_or_else(|| target::part_path(&out_file), long_path);
     let raw = out_w as u64 * out_h as u64 * 3;
-    let working = spec.working_memory(raw as f64, lossless, req.threads.max(1));
+    let working = spec.working_memory_of(out_w.into(), out_h.into(), lossless, req.threads.max(1));
 
     // 8. Better to hear now that the file can't go there than after a long
     // encode.
@@ -726,7 +779,7 @@ fn keeps_pictures(h: &Header, req: &Request, out: &Path) -> Result<(), Refusal> 
 
 /// `imaging.export_image(store, out, ...)` for a picture held in `frame`,
 /// which `store` is loading (or has loaded) into. Waits for the load, or
-/// (JPEG, TIFF and JPEG XL on the shortest road, §6) encodes while it runs.
+/// (what `follow` takes, on the shortest road, §6) encodes while it runs.
 /// One that `store` holds reduced is read again from its file.
 pub fn export(store: &Store, frame: &Frame, req: &Request, out: &Path, cancel: &AtomicI32) -> Result<Saved, Refusal> {
     // 1. The format (the parser has checked the key).
@@ -758,7 +811,7 @@ pub fn export(store: &Store, frame: &Frame, req: &Request, out: &Path, cancel: &
 
     // 3-8. (A frame that is the file itself can't have the file written over.)
     let s = steps(h, req, out, req.ram, frame.is_view().then_some(&*h.path))?;
-    let mut job = Job::new(req, out, &s, cancel);
+    let mut job = Job::new(store, req, out, &s, cancel);
     job.phases.wait_ms = Some(wait_ms);
     job.phases.road = if store.on_disk() { Road::Scratch } else { Road::Memory };
     if job.jpeg_as_it_is(store, &s)? {
@@ -794,8 +847,7 @@ impl Job<'_> {
     fn jpeg_as_it_is(&mut self, store: &Store, s: &Steps) -> Result<bool, Refusal> {
         let (h, req) = (store.header(), self.req);
         let size = (self.out_w, self.out_h) == (h.width, h.height);
-        let whole = is_level(s.angle) && axis_crop_pixels(s.b, h.width, h.height) == (0, 0, h.width, h.height);
-        if !(req.fmt.key == "pdf" && h.kind == Kind::Jpeg && size && whole)
+        if !(req.fmt.key == "pdf" && h.kind == Kind::Jpeg && size && s.whole(h))
             || s.convert
             || req.quality.is_some()
             || req.dump_pixels.is_some()
@@ -826,7 +878,7 @@ impl Job<'_> {
         let (raw, room) = (s.raw as f64, s.room());
         let (w, h) = (self.out_w as u64, self.out_h as u64);
         self.threads = check_memory(req.fmt, w, h, self.lossless, self.threads, s.free).map_err(Refusal::Words)?;
-        let working = req.fmt.working_memory(raw, self.lossless, self.threads);
+        let working = req.fmt.working_memory_of(w, h, self.lossless, self.threads);
         let to_srgb = if s.convert { Some(conversion(s.icc, grey)?) } else { None };
         let to_srgb = to_srgb.as_ref();
 

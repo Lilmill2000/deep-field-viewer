@@ -22,7 +22,19 @@ fn scratch(name: &str) -> PathBuf {
 /// takes at most one argument, and not a command or an option.
 fn run(app: &Path, dir: &Path, args: &[&str]) -> (i32, String, String) {
     assert!(args.len() > 1 || ["--help", "formats"].contains(&args[0]));
-    let out = Command::new(app).args(args).current_dir(dir).output().expect("dfv_app runs");
+    let mut run = Command::new(app);
+    run.args(args).current_dir(dir);
+    let mut out = run.output();
+    // Linux runs no program that is open for writing: a copy just made still
+    // is in what another test starts at that moment, until its own program runs.
+    for _ in 0..100 {
+        if !matches!(&out, Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        out = run.output();
+    }
+    let out = out.expect("dfv_app runs");
     (out.status.code().unwrap_or(-1), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
 }
 
@@ -41,8 +53,7 @@ fn the_first_page_with_eight_bits_is_what_a_save_writes() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Holds now because a save takes no details along at all, and must go on
-/// holding once it does (item M2).
+/// (All kinds of pictures and formats: tests_native/test_details.py.)
 #[test]
 fn what_is_to_be_removed_is_not_in_the_file() {
     let dir = scratch("remove");
@@ -65,7 +76,18 @@ fn what_is_to_be_removed_is_not_in_the_file() {
             let file = converted(&dir, "gps.jpg", to, &[option]);
             assert!(!has(&file, stamp), "{to} {option}");
         }
+        assert!(has(&converted(&dir, "gps.jpg", to, &["--keep-location"]), stamp), "{to}");
     }
+    // A batch says what it left out, for a person and for a program.
+    let many = |more: &[&str]| {
+        let c = Command::new(env!("CARGO_BIN_EXE_dfv_app")).args(["convert", "gps.jpg", "--to", "bmp", "--out", "o", "--keep-location"]).args(more).current_dir(&dir).output().unwrap();
+        assert!(c.status.success());
+        [c.stdout, c.stderr].map(|b| String::from_utf8(b).unwrap())
+    };
+    let said = "BMP has no place for the picture's EXIF details: they were left out.";
+    let [out, err] = many(&["--json"]);
+    assert!(out.contains(&format!("\"lost\":[\"{said}\"]")) && err.is_empty(), "{out}{err}");
+    assert!(many(&[])[1].contains(said));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -138,5 +160,8 @@ fn the_program_calls_itself_by_its_files_name() {
     let (code, _, err) = run(&renamed, &dir, &["info", "--bogus"]);
     let want = "\"Deep Field Viewer\": unknown option '--bogus'. See \"Deep Field Viewer\" --help.\n";
     assert_eq!((code, err.as_str()), (2, want));
-    std::fs::remove_dir_all(&dir).unwrap();
+    // (Windows on Arm translates a program, and keeps it open for a while after
+    // it has ended.)
+    let gone = |_| std::fs::remove_dir_all(&dir).map_err(|_| std::thread::sleep(std::time::Duration::from_millis(100))).is_ok();
+    let _ = (0..50).any(gone);
 }

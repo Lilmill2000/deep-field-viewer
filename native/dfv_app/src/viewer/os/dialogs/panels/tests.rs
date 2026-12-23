@@ -1,0 +1,89 @@
+//! AppKit's panels, made with all they are to show and not shown: a test can't press
+//! their buttons, and a runner has no user. (What a person has to try is in
+//! PHASE6_DESIGN 4.1, "As built, P6-L4".)
+//!
+//! They can be made on the program's first thread only, which the tests' own `main`
+//! keeps for itself: so this is done before it, in a process of its own.
+
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use super::*;
+
+const THERE: &str = "DFV_TEST_PANELS";
+
+/// Called by the system before `main`, on the first thread, in every process of the
+/// tests: it does nothing but in the one that asks for it.
+#[used]
+#[link_section = "__DATA,__mod_init_func"]
+static BEFORE_MAIN: extern "C" fn() = {
+    extern "C" fn before_main() {
+        if std::env::var_os(THERE).is_some() {
+            let made = std::panic::catch_unwind(panels);
+            std::process::exit(if made.is_ok() { 0 } else { 1 });
+        }
+    }
+    before_main
+};
+
+#[test]
+fn the_panels_can_be_made() {
+    let me = std::env::current_exe().unwrap();
+    let mut start = std::process::Command::new(me);
+    start.env(THERE, "1").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = start.spawn().unwrap();
+    // (AppKit may wait for ever for something that this PC doesn't have.)
+    let end = Instant::now() + Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let late = child.try_wait().unwrap().is_none();
+    if late {
+        child.kill().unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    println!("{said}");
+    assert!(!late, "not made in 60 s: {said}");
+    assert!(out.status.success() && said.contains("panels made"), "{:?}: {said}", out.status);
+}
+
+fn panels() {
+    let main = MainThreadMarker::new().expect("the first thread");
+    let _app = objc2_app_kit::NSApplication::sharedApplication(main);
+    let f = |label: &str, patterns: &[&str]| Filter { label: label.into(), patterns: patterns.iter().map(|p| p.to_string()).collect() };
+    let filters = vec![f("PNG (*.png)", &["*.png"]), f("JPEG (*.jpg *.jpeg)", &["*.jpg", "*.jpeg"]), f("All files (*.*)", &["*.*"])];
+    #[allow(deprecated)]
+    let types = |p: &NSSavePanel| p.allowedFileTypes().map(|t| (0..t.count()).map(|i| t.objectAtIndex(i).to_string()).collect::<Vec<_>>());
+    let tmp = std::env::temp_dir();
+
+    let open = Ask::Open { title: "Open image".into(), folder: tmp.clone(), filters: filters.clone() };
+    let (panel, picks) = panel(&open, main).expect("a panel");
+    assert_eq!((picks.picked(), types(&panel)), (0, Some(vec!["png".to_string()])));
+    assert!(panel.downcast_ref::<NSOpenPanel>().is_some_and(|p| p.canChooseFiles() && !p.canChooseDirectories()));
+    // Another kind is picked: the panel follows; every file has no ending.
+    let list = picks.ivars().list.clone();
+    assert_eq!(list.numberOfItems(), 3);
+    for (n, says) in [(1, Some(vec!["jpg".to_string(), "jpeg".into()])), (2, None), (0, Some(vec!["png".into()]))] {
+        list.selectItemAtIndex(n);
+        // SAFETY: the action it was given, by its own hand.
+        assert!(unsafe { list.sendAction_to(list.action(), list.target().as_deref()) });
+        assert_eq!((picks.picked(), types(&panel)), (n as usize, says));
+    }
+
+    let save = Ask::Save { title: "Save as".into(), start: tmp.join("a picture.jpg"), filters, chosen: 1 };
+    let (save_panel, picks) = super::panel(&save, main).expect("a panel");
+    assert_eq!((picks.picked(), types(&save_panel)), (1, Some(vec!["jpg".to_string(), "jpeg".into()])));
+    assert_eq!(save_panel.nameFieldStringValue().to_string(), "a picture.jpg");
+
+    let two = alert("Save", "Really?\nIt is gone then.", Buttons::YesNo, main);
+    let words = |b: &NSAlert| (0..b.buttons().count()).map(|i| b.buttons().objectAtIndex(i).title().to_string()).collect::<Vec<_>>();
+    assert_eq!((words(&two), two.messageText().to_string(), two.informativeText().to_string()), (vec!["Yes".to_string(), "No".into()], "Really?".into(), "It is gone then.".into()));
+    assert_eq!(words(&alert("a", "b", Buttons::Ok, main)), ["OK"]);
+
+    // Without a window nothing is shown, and it is said.
+    assert!(window(Owner::None).is_none() && window(Owner::AppKit(std::ptr::null_mut())).is_none());
+    let _: PathBuf = tmp;
+    println!("panels made");
+}

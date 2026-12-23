@@ -1,6 +1,7 @@
 //! The questions the viewer asks in a dialog of the system. They are asked
 //! outside any handler, with nothing of the viewer borrowed, as a dialog runs
-//! the window's messages itself. L4 has the other systems' in `dialogs`.
+//! the window's messages itself. The other systems' are in `dialogs`: those can't,
+//! and answer later (`viewer::asked`).
 
 use std::path::PathBuf;
 
@@ -42,6 +43,16 @@ pub enum Answer {
     /// Closed without an answer, or the dialog couldn't be shown. ("OK" too:
     /// there is nothing to decide.)
     Cancelled,
+    /// Linux and macOS: the dialog is open, and `os::answer` will say. What a
+    /// tool's `Desk::outside` gives back as `Told::Answer` it never sees as this;
+    /// nothing else may ask.
+    #[cfg(any(test, unix))]
+    Later,
+    /// Linux: the file dialog has gone without a file, and the desktop doesn't say
+    /// whether the user closed it or it broke. (Whoever asked gets `Cancelled`, and
+    /// the user a line about it: `viewer::asked`.)
+    #[cfg(any(test, target_os = "linux"))]
+    Ended,
 }
 
 /// Ask over the window `win` and wait for the answer.

@@ -73,7 +73,7 @@ impl Order {
         (at + 2..).step_by(12).find(|&e| out[e..e + 2] == self.n16(tag)).unwrap() + 8
     }
 
-    fn patch(self, out: &mut [u8], at: usize, tag: u16, value: usize) {
+    pub fn patch(self, out: &mut [u8], at: usize, tag: u16, value: usize) {
         let f = self.field(out, at, tag);
         out[f..f + 4].copy_from_slice(&self.n32(value as u32));
     }
@@ -104,7 +104,7 @@ pub struct Camera {
     pub storage: Vec<u16>,
 }
 
-pub const PLACE: &str = "MEMPHIS";
+pub const PLACE: &str = "NEWTOWN";
 
 impl Camera {
     pub fn note(&self) -> Vec<u8> {
@@ -171,9 +171,9 @@ impl Camera {
     }
 }
 
-/// 35 deg 8' 58.1234" N, 90 deg 2' 56.3412" W.
-pub const LATITUDE: [(u32, u32); 3] = [(35, 1), (8, 1), (581_234, 10_000)];
-pub const LONGITUDE: [(u32, u32); 3] = [(90, 1), (2, 1), (563_412, 10_000)];
+/// 51 deg 8' 58.1234" N, 10 deg 2' 56.3412" W.
+pub const LATITUDE: [(u32, u32); 3] = [(51, 1), (8, 1), (581_234, 10_000)];
+pub const LONGITUDE: [(u32, u32); 3] = [(10, 1), (2, 1), (563_412, 10_000)];
 
 /// Everything that gives the place away, in any block: the coordinates' last
 /// parts as rationals in both orders, and as text; the names.
@@ -184,7 +184,7 @@ pub fn traces() -> Vec<Vec<u8>> {
             all.push(order.n32(v).to_vec());
         }
     }
-    for text in ["35,8.96", "90,2.93", "35.1494", "90.0489", "8.968", "2.939", PLACE, "Memphis", "Tennessee", "United States", "Beale", "USA"] {
+    for text in ["51,8.96", "10,2.93", "51.1494", "10.0489", "8.968", "2.939", PLACE, "Newtown", "Somewhere", "United States", "Grand", "USA"] {
         all.push(text.into());
     }
     all
@@ -195,7 +195,18 @@ pub fn found_in(data: &[u8], what: &[u8]) -> bool {
 }
 
 pub fn places_in(data: &[u8]) -> Vec<String> {
-    traces().iter().filter(|t| found_in(data, t)).map(|t| String::from_utf8_lossy(t).into_owned()).collect()
+    let mut left = traces();
+    let mut found = Vec::new();
+    // (In one go: a saved picture has millions of bytes.)
+    let mut begins = [false; 256];
+    left.iter().for_each(|t| begins[t[0] as usize] = true);
+    for at in (0..data.len()).filter(|&i| begins[data[i] as usize]) {
+        while let Some(i) = left.iter().position(|t| data[at..].starts_with(t)) {
+            found.push(String::from_utf8_lossy(&left.swap_remove(i)).into_owned());
+        }
+    }
+    found.sort();
+    found
 }
 
 /// Six cameras, three in each byte order, each with its maker's kind of note.
@@ -264,7 +275,7 @@ pub fn cameras() -> Vec<Camera> {
                 (5, 1, 1, vec![0]),
                 o.ratio(6, &[(9_712, 100)]),
                 o.ratio(7, &[(1, 1), (15, 1), (30, 1)]),
-                o.raw(0x1B, b"ASCII\0\0\0Beale Street"),
+                o.raw(0x1B, b"ASCII\0\0\0Grand Street"),
                 o.text(0x1D, "2026:06:02"),
             ],
             interop: vec![o.text(1, "R98"), o.raw(2, b"0100"), o.short(0x1001, &[6000]), o.short(0x1002, &[4000])],
@@ -277,7 +288,7 @@ pub fn cameras() -> Vec<Camera> {
                     o.short(1, &(0..46).map(|v| v * 3 + 1).collect::<Vec<_>>()),
                     o.text(6, &format!("{maker} note of its own")),
                     o.long(0x0C, &[123_456]),
-                    o.raw(0x39, format!("0100\0{PLACE}\0Tennessee\0United States").as_bytes()),
+                    o.raw(0x39, format!("0100\0{PLACE}\0Somewhere\0United States").as_bytes()),
                     o.ratio(0x84, &[(24, 1), (70, 1), (28, 10), (28, 10)]),
                     o.raw(0x97, &(0..2400u32).map(|v| (v * 7) as u8).collect::<Vec<_>>()),
                 ],
@@ -379,7 +390,7 @@ pub fn packet() -> String {
         r#"<?xpacket begin="{bom}" id="W5M0MpCehiHzreSzNTczkc9d"?>
 <x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Adobe XMP Core 9.1">
  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-  <!-- taken in Memphis -->
+  <!-- taken in Newtown -->
   <rdf:Description rdf:about=""
     xmlns:tiff="http://ns.adobe.com/tiff/1.0/"
     xmlns:exif="http://ns.adobe.com/exif/1.0/"
@@ -395,23 +406,23 @@ pub fn packet() -> String {
    tiff:Orientation="6"
    tiff:ImageWidth='6000'
    tiff:BitsPerSample="16"
-   exif:GPSLatitude="35,8.968N"
-   q:GPSLongitude = "90,2.939W"
+   exif:GPSLatitude="51,8.968N"
+   q:GPSLongitude = "10,2.939W"
    exif:PixelXDimension="6000"
    exif:FNumber="28/10"
    drone:AbsoluteAltitude="+97.12 USA"
-   photoshop:City="Memphis"
+   photoshop:City="Newtown"
    photoshop:Headline="A &quot;bridge&quot; &gt; a road"
    crs:Exposure2012="+1.35"
    xmp:Rating="5">
    <tiff:ImageLength>4000</tiff:ImageLength>
    <q:PixelYDimension>4000</q:PixelYDimension>
    <exif:GPSTimeStamp>2026-06-02T01:15:30Z</exif:GPSTimeStamp>
-   <photoshop:State>Tennessee</photoshop:State>
-   <core:Location>Beale Street</core:Location>
+   <photoshop:State>Somewhere</photoshop:State>
+   <core:Location>Grand Street</core:Location>
    <core:CountryCode>USA</core:CountryCode>
-   <ext:LocationShown><rdf:Bag><rdf:li rdf:parseType="Resource"><ext:City>Memphis</ext:City></rdf:li></rdf:Bag></ext:LocationShown>
-   <ext:ArtworkOrObject><rdf:Bag><rdf:li ext:AOTitle="Statue" ext:City="Memphis"><exif:GPSAreaInformation/></rdf:li></rdf:Bag></ext:ArtworkOrObject>
+   <ext:LocationShown><rdf:Bag><rdf:li rdf:parseType="Resource"><ext:City>Newtown</ext:City></rdf:li></rdf:Bag></ext:LocationShown>
+   <ext:ArtworkOrObject><rdf:Bag><rdf:li ext:AOTitle="Statue" ext:City="Newtown"><exif:GPSAreaInformation/></rdf:li></rdf:Bag></ext:ArtworkOrObject>
    <xmp:Thumbnails><rdf:Alt><rdf:li rdf:parseType="Resource"><xmpG:image>/9j/4AAQSkZJRgABAgEASABIAAD</xmpG:image></rdf:li></rdf:Alt></xmp:Thumbnails>
    <crs:ToneCurvePV2012><rdf:Seq><rdf:li>0, 0</rdf:li><rdf:li>255, 255</rdf:li></rdf:Seq></crs:ToneCurvePV2012>
    <dc:title><rdf:Alt><rdf:li xml:lang="x-default">Br&#xFC;cke &amp; <![CDATA[<River>]]></rdf:li></rdf:Alt></dc:title>
@@ -435,9 +446,9 @@ pub fn records() -> Vec<u8> {
         set(2, 5, b"A bridge"),
         set(2, 25, b"bridge"),
         set(2, 25, b"evening"),
-        set(2, 90, b"Memphis"),
-        set(2, 92, b"Beale Street"),
-        set(2, 95, b"Tennessee"),
+        set(2, 90, b"Newtown"),
+        set(2, 92, b"Grand Street"),
+        set(2, 95, b"Somewhere"),
         set(2, 100, b"USA"),
         set(2, 101, b"United States"),
         set(2, 120, "Die Br\u{fc}cke am Abend".as_bytes()),

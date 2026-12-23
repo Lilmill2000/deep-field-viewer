@@ -18,18 +18,20 @@
 //!   image descriptor without its 0x2C, an LZW code size of 12 or more) is
 //!   a warning ("Invalid frame data") and ends the scan. No frame: "no
 //!   frames in GIF".
-//! - libvips gives 4 bands when any frame the scan counted has the
-//!   transparency flag, else 3; Python lays 4 on PAGE (transparent: PAGE).
-//! - The first frame is decoded onto a transparent canvas (0, 0, 0, 0):
-//!   its transparent index is left so, an index past its colour table is
-//!   (0, 0, 0, 0) too (a GIF without a global table has black and white
-//!   for 0 and 1). The LZW is libnsgif's: a first code after a clear that
-//!   is not a colour (the end code included) or a code past the table is
-//!   "Invalid frame data", an error at load with either setting; an end
-//!   code later, a block terminator, or data that runs out ends the frame
-//!   there, the rest left transparent.
+//! - The first frame is decoded onto a transparent canvas, which Python lays
+//!   on PAGE: its transparent index is left so (a GIF without a global table
+//!   has black and white for 0 and 1). The LZW is libnsgif's: a first code
+//!   after a clear that is not a colour (the end code included) or a code
+//!   past the table is "Invalid frame data", an error at load with either
+//!   setting; an end code later, a block terminator, or data that runs out
+//!   ends the frame there, the rest left transparent.
+//!
+//! Not as libvips (P6-V14's review, PHASE6_DESIGN 6.2; as browsers do, and as
+//! the frames of an animation below): what the first frame leaves is PAGE in
+//! every file. libvips gives 3 bands when no frame it counted has the
+//! transparency flag, and there it is black. And an index past the colour
+//! table is black in every file; under 4 bands libvips has it transparent.
 
-use std::path::Path;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::anim::{self, After, Alpha, Canvas, Info, Rect, Shown};
@@ -37,6 +39,7 @@ use crate::budget::Budget;
 use crate::error::Error;
 use crate::mapped::Mapped;
 use crate::messages;
+use crate::PAGE;
 
 /// libnsgif's words, as libvips gives them on.
 pub(crate) const CUT: &str = "Unexpected end of GIF source data";
@@ -126,11 +129,6 @@ impl Scan {
             return Err(NO_FRAMES);
         }
         Ok(s)
-    }
-
-    /// libvips' bands: 4 when a counted frame has transparency.
-    pub(crate) fn four(&self) -> bool {
-        self.frames[..self.count].iter().any(|f| f.transparency)
     }
 }
 
@@ -474,21 +472,17 @@ impl<'a> Lzw<'a> {
     }
 }
 
-/// libnsgif's colour table for the first frame: RGB for each index, or
-/// None for an entry with nothing in it (0, 0, 0, 0).
-fn colours(data: &[u8], scan: &Scan) -> [Option<[u8; 3]>; 256] {
-    let mut t = [None; 256];
+/// The first frame's colours: RGB for each index, black where the table has none.
+fn colours(data: &[u8], scan: &Scan) -> [[u8; 3]; 256] {
+    let mut t = [[0; 3]; 256];
     let table = scan.frames[0].lct.or(scan.gct);
     match table {
         Some((at, n)) => {
             for (i, c) in t.iter_mut().enumerate().take(n.min(256)) {
-                *c = Some([data[at + 3 * i], data[at + 3 * i + 1], data[at + 3 * i + 2]]);
+                *c = [data[at + 3 * i], data[at + 3 * i + 1], data[at + 3 * i + 2]];
             }
         }
-        None => {
-            t[0] = Some([0, 0, 0]);
-            t[1] = Some([255, 255, 255]);
-        }
+        None => t[1] = [255, 255, 255],
     }
     t
 }
@@ -502,24 +496,12 @@ fn rows(h: usize, interlaced: bool) -> Box<dyn Iterator<Item = usize>> {
     }
 }
 
-/// What a pixel left as libnsgif found it (0, 0, 0, 0) becomes: PAGE
-/// where libvips gives 4 bands, else black.
-pub(crate) fn blank(four: bool) -> [u8; 3] {
-    if four {
-        crate::PAGE
-    } else {
-        [0, 0, 0]
-    }
-}
-
 /// The first frame decoded into `out` (the canvas as RGB, `scan.width * 3`
-/// bytes a row) as libvips hands it to Python and Python lays it on PAGE.
+/// bytes a row) and laid on PAGE.
 /// Err: libvips' error at load ("Invalid frame data").
 pub(crate) fn decode(data: &[u8], scan: &Scan, out: &mut [u8]) -> Result<(), &'static str> {
-    let four = scan.four();
-    let none = blank(four);
     for px in out.chunks_exact_mut(3) {
-        px.copy_from_slice(&none);
+        px.copy_from_slice(&PAGE);
     }
     let f = &scan.frames[0];
     let (cw, ch) = (scan.width as usize, scan.height as usize);
@@ -531,7 +513,7 @@ pub(crate) fn decode(data: &[u8], scan: &Scan, out: &mut [u8]) -> Result<(), &'s
     if w == 0 || h == 0 || f.start == 0 {
         return Ok(());
     }
-    let lut: Vec<[u8; 3]> = colours(data, scan).iter().map(|c| c.unwrap_or(none)).collect();
+    let lut = colours(data, scan);
     let skip = if f.transparency { f.index.map(|i| i as usize) } else { None };
     let mut lzw = Lzw::new(data, f.start);
     match lzw.clear_codes() {
@@ -562,15 +544,10 @@ pub(crate) fn decode(data: &[u8], scan: &Scan, out: &mut [u8]) -> Result<(), &'s
 /// The lut the gif crate's indices go through on the fast road: the same
 /// colours as `decode` gives.
 pub(crate) fn lut(data: &[u8], scan: &Scan) -> [[u8; 3]; 256] {
-    let four = scan.four();
-    let none = blank(four);
     let f = &scan.frames[0];
-    let skip = if f.transparency { f.index } else { None };
-    let mut lut = [none; 256];
-    for (i, c) in colours(data, scan).iter().enumerate() {
-        if skip != Some(i as u8) {
-            lut[i] = c.unwrap_or(none);
-        }
+    let mut lut = colours(data, scan);
+    if let Some(i) = f.index.filter(|_| f.transparency) {
+        lut[i as usize] = PAGE;
     }
     lut
 }
@@ -910,13 +887,9 @@ pub(crate) struct GifFrames {
     before: Option<Before>,
 }
 
-/// The frames of the GIF at `path`; None when it has fewer than two whole ones.
-pub(crate) fn frames(path: &Path, budget: Budget) -> Result<Option<GifFrames>, Error> {
-    GifFrames::read(Mapped::open(path, budget.ram, "GIF")?, budget)
-}
-
 impl GifFrames {
-    fn read(file: Mapped, budget: Budget) -> Result<Option<GifFrames>, Error> {
+    /// The frames of this GIF; None when it has fewer than two whole ones.
+    pub(crate) fn read(file: Mapped, budget: Budget) -> Result<Option<GifFrames>, Error> {
         let data = file.bytes();
         if data.len() < 13 || !data.starts_with(b"GIF8") {
             return Ok(None);
@@ -1150,7 +1123,7 @@ mod tests {
         assert!(s.cut);
         assert_eq!(s.open(true).unwrap_err(), CUT);
         let loose = s.open(false).unwrap();
-        assert_eq!((loose.count, loose.four(), loose.warning), (1, true, Some(CUT)));
+        assert_eq!((loose.count, loose.frames[0].transparency, loose.warning), (1, true, Some(CUT)));
         // Cut in the descriptor: no frame either way.
         let s = scan(&whole[..13 + 12 + 5]);
         assert_eq!(s.open(true).unwrap_err(), CUT);
@@ -1170,9 +1143,9 @@ mod tests {
         };
         let red = [200, 0, 0];
         let blue = [0, 0, 200];
-        // clear, 1, 3, end: two pixels, the rest black (3 bands).
+        // clear, 1, 3, end: two pixels, the rest is the page.
         let got = dec(&[(4, 3), (1, 3), (3, 3), (5, 3)]).unwrap();
-        assert_eq!(got, [red, blue, [0, 0, 0], [0, 0, 0]].concat());
+        assert_eq!(got, [red, blue, PAGE, PAGE].concat());
         // An end code straight after a clear is bad data.
         assert_eq!(dec(&[(4, 3), (5, 3)]).unwrap_err(), BAD_FRAME);
         // A code past the table.

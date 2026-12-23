@@ -136,13 +136,6 @@ impl BackBuffer {
         unsafe { std::slice::from_raw_parts_mut(self.bits, self.stride() * self.h as usize) }
     }
 
-    /// The same, only to read.
-    #[cfg(not(windows))]
-    pub fn bytes(&self) -> &[u8] {
-        // SAFETY: as in `pixels`; nobody writes while this is borrowed.
-        unsafe { std::slice::from_raw_parts(self.bits, self.stride() * self.h as usize) }
-    }
-
     /// Fill a rectangle (clipped to the buffer) with one colour.
     pub fn fill(&mut self, r: Rect, c: [u8; 3]) {
         let (x0, y0) = (r.x.max(0), r.y.max(0));
@@ -457,7 +450,7 @@ fn drawing(workers: usize, pieces: usize) -> usize {
 }
 
 /// `row(y)` for each y below `rows`, once, on up to `workers` threads.
-pub fn in_rows(rows: usize, workers: usize, row: &(dyn Fn(usize) + Sync)) {
+fn in_rows(rows: usize, workers: usize, row: &(dyn Fn(usize) + Sync)) {
     let next = AtomicUsize::new(0);
     const ROWS: usize = 16;
     let chunks = rows.div_ceil(ROWS);
@@ -506,22 +499,21 @@ pub struct Source<'a> {
     /// Level rows a halved source makes at once beyond those asked for
     /// (`AHEAD`; `draw_from_level0` makes none for a view of a file).
     ahead: u32,
-    /// Level 0's width and row stride (for a halved source).
-    base_w: u32,
+    /// Level 0's row stride (for a halved source).
     base_stride: usize,
 }
 
 impl<'a> Source<'a> {
     /// The rows as `rows` gives them.
     pub fn new(w: u32, h: u32, stride: usize, rows: &'a (dyn Fn(u32, u32) -> Option<&'a [u8]> + Sync)) -> Source<'a> {
-        Source { w, h, stride, rows, halve: 0, ahead: AHEAD, base_w: w, base_stride: stride }
+        Source { w, h, stride, rows, halve: 0, ahead: AHEAD, base_stride: stride }
     }
 
     /// Level `k` of a `w` x `h` level 0 whose rows (`stride` apart) `rows`
     /// gives: `w >> k` x `h >> k`, made on the fly.
     pub fn halved(w: u32, h: u32, stride: usize, rows: &'a (dyn Fn(u32, u32) -> Option<&'a [u8]> + Sync), k: u32) -> Source<'a> {
         let (lw, lh) = (w >> k, h >> k);
-        Source { w: lw, h: lh, stride: lw as usize * 3, rows, halve: k, ahead: AHEAD, base_w: w, base_stride: stride }
+        Source { w: lw, h: lh, stride: lw as usize * 3, rows, halve: k, ahead: AHEAD, base_stride: stride }
     }
 }
 
@@ -625,8 +617,9 @@ pub fn draw_from_level0(
     }
 }
 
-/// A worker's halved rows: level rows `lo..hi` in `buf` (packed), and a
-/// second buffer for the halvings in between.
+/// A worker's halved rows: level rows `lo..hi` in `buf` (packed), of the
+/// columns the drawing reads (`Columns::from..to`), and a second buffer for the
+/// halvings in between.
 #[derive(Default)]
 struct Halved {
     lo: u32,
@@ -639,44 +632,40 @@ struct Halved {
 /// the next device rows (which read the rows just below) find them made.
 const AHEAD: u32 = 16;
 
-/// Rows `y0..y1` of `src` (as `src.rows` would give them): for a halved
-/// source, made from level 0 into `scratch` (kept for the next call).
-fn fetch<'s>(src: &'s Source<'_>, y0: u32, y1: u32, scratch: &'s mut Halved) -> Option<&'s [u8]> {
+/// Rows `y0..y1` of `src` from the column `cols.from` on, and their stride: for
+/// a halved source made from level 0 into `scratch` (kept for the next call),
+/// no more columns than `cols` reads and no rows below `below`.
+fn fetch<'s>(src: &'s Source<'_>, cols: &Columns, below: u32, y0: u32, y1: u32, scratch: &'s mut Halved) -> Option<(&'s [u8], usize)> {
     let k = src.halve;
     if k == 0 {
-        return (src.rows)(y0, y1);
+        return Some(((src.rows)(y0, y1)?.get(cols.from as usize * 3..)?, src.stride));
     }
+    let n = cols.to - cols.from;
     if !(scratch.lo <= y0 && y1 <= scratch.hi) {
         // Make y0..end, a few rows more when level 0 has them already.
-        let end = y1.max(y0.saturating_add(src.ahead)).min(src.h);
+        let end = y1.max(y0.saturating_add(src.ahead).min(below)).min(src.h);
         let (end, base) = match (src.rows)(y0 << k, end << k) {
             Some(b) => (end, b),
             None if end > y1 => (y1, (src.rows)(y0 << k, y1 << k)?),
             None => return None,
         };
+        let base = base.get((cols.from as usize * 3) << k..)?;
         scratch.lo = y0;
         scratch.hi = y0;
-        let n = end - y0;
         // Halve k times: from level 0 into buf, then buf into tmp and swap.
-        let mut above_w = src.base_w;
         for j in 1..=k {
-            let (ow, rows) = (src.base_w >> j, n << (k - j));
+            let (ow, rows) = (n << (k - j), (end - y0) << (k - j));
             let len = ow as usize * 3 * rows as usize;
             scratch.tmp.clear();
             scratch.tmp.resize(len, 0);
-            let ok = if j == 1 {
-                dfv_core::api::half_rgb8(base, src.base_stride, ow, rows, &mut scratch.tmp, ow as usize * 3)
-            } else {
-                dfv_core::api::half_rgb8(&scratch.buf, above_w as usize * 3, ow, rows, &mut scratch.tmp, ow as usize * 3)
-            };
-            ok.ok()?;
+            let (from, stride) = if j == 1 { (base, src.base_stride) } else { (&scratch.buf[..], ow as usize * 6) };
+            dfv_core::api::half_rgb8(from, stride, ow, rows, &mut scratch.tmp, ow as usize * 3).ok()?;
             std::mem::swap(&mut scratch.buf, &mut scratch.tmp);
-            above_w = ow;
         }
         scratch.hi = end;
     }
-    let s = src.stride;
-    scratch.buf.get((y0 - scratch.lo) as usize * s..(y1 - scratch.lo) as usize * s)
+    let s = n as usize * 3;
+    Some((scratch.buf.get((y0 - scratch.lo) as usize * s..(y1 - scratch.lo) as usize * s)?, s))
 }
 
 /// Where a run of device pixels takes its source pixels from, for the box
@@ -796,19 +785,18 @@ fn draw_canvas_tasks(
     let t = v.zoom;
     // The image coordinate of the canvas's left / top edge.
     let (ox, oy) = v.to_image(0.0, 0.0, cw as f64, ch as f64);
-    let filter = filter_for(t);
     let n = x1 - x0;
-    let cols = Columns::new(filter, ox, t, x0, x1, src.w);
-    // The columns (of the drawn ones) the picture covers, for the conversion.
-    let inside = cols.inside();
+    let cols = Columns::new(filter_for(t), ox, t, x0, x1, src.w);
+    // The source row below the last one that is read.
+    let wanted = (0..ch).rev().filter(|&y| todo[y].load(Ordering::Relaxed));
+    let below = wanted.filter_map(|y| made_of(filter_for(t), y as i64, oy, t, src.h)).map(|m| m.last + 1).next().unwrap_or(0);
     let base = out.as_mut_ptr() as usize;
     let len = out.len();
     let next = AtomicUsize::new(0);
     let rows_per_task = rows_per_task.max(1);
     let chunks = ch.div_ceil(rows_per_task);
     let work = || {
-        let mut halved = Halved::default();
-        let mut acc = vec![0f32; n * 3];
+        let mut kept = Kept::default();
         loop {
         let c = next.fetch_add(1, Ordering::Relaxed);
         if c >= chunks {
@@ -823,16 +811,26 @@ fn draw_canvas_tasks(
             // SAFETY: each device row is written by one task only (chunks are
             // handed out once), inside the buffer (checked just above).
             let row = unsafe { std::slice::from_raw_parts_mut((base + start) as *mut u8, n * 4) };
-            match draw_row(src, &cols, filter, oy, t, y, row, &mut acc, &mut halved) {
-                Row::Missing => {}
-                Row::Blank => drawn[y].store(true, Ordering::Relaxed),
+            match draw_row(src, &cols, below, oy, t, y, row, &mut kept) {
+                Row::Missing => continue,
+                Row::Blank => {}
                 Row::Picture => {
-                    if let (Some(c), Some((a, b))) = (colour, inside) {
-                        c.bgrx(&mut row[a * 4..b * 4]);
+                    if let Some(c) = colour {
+                        c.bgrx(&mut row[cols.a * 4..cols.b * 4]);
                     }
-                    drawn[y].store(true, Ordering::Relaxed);
+                    if t >= 3.0 {
+                        kept.above = Some((nearest(y as i64, oy, t, src.h), start));
+                    }
+                }
+                Row::AsAbove => {
+                    let above = kept.above.map_or(start, |a| a.1);
+                    // SAFETY: a row of the buffer (`start` was checked) that this
+                    // task's worker drew before this one, so it is another.
+                    let above = unsafe { std::slice::from_raw_parts((base + above) as *const u8, n * 4) };
+                    row.copy_from_slice(above);
                 }
             }
+            drawn[y].store(true, Ordering::Relaxed);
         }
         }
     };
@@ -853,38 +851,110 @@ fn draw_canvas_tasks(
     }
 }
 
+/// The part of a `cw` x `ch` canvas whose pixels are made of those in `part`,
+/// which is in level-0 pixels; `v` is the view at level `k`.
+pub fn shows(v: &View, part: Rect, k: u32, (cw, ch): (i32, i32)) -> Rect {
+    let reach = (filter_for(v.zoom) == Filter::Bilinear) as i64;
+    // (One device pixel more, for the rounding.)
+    let along = |at: i32, len: i32, c: f64, n: i32| {
+        let to_device = |p: i64| (p as f64 - c) * v.zoom + n as f64 / 2.0;
+        let (a, b) = (at as i64 >> k, (at as i64 + len as i64 - 1 >> k) + 1);
+        let a = (to_device(a - reach).floor() - 1.0).clamp(0.0, n as f64) as i32;
+        (a, (to_device(b + reach).ceil() + 1.0).clamp(a as f64, n as f64) as i32)
+    };
+    let ((x0, x1), (y0, y1)) = (along(part.x, part.w, v.cx, cw), along(part.y, part.h, v.cy, ch));
+    if part.w <= 0 || part.h <= 0 {
+        return Rect::default();
+    }
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+/// What device pixel (or row) `i` is made of along one axis: source pixels
+/// `x..=last`. Up to three of them have the weights `w` (none beyond them; the
+/// first and the last of more: `w[0]` and `w[2]`), and the sum is multiplied by `inv`.
+#[derive(Clone, Copy)]
+struct Made {
+    x: u32,
+    last: u32,
+    w: [f32; 3],
+    inv: f32,
+}
+
+#[inline(never)]
+fn made_of(filter: Filter, i: i64, o: f64, t: f64, n: u32) -> Option<Made> {
+    match filter {
+        Filter::Nearest => nearest(i, o, t, n).map(|x| Made { x, last: x, w: [1.0, 0.0, 0.0], inv: 1.0 }),
+        Filter::Bilinear => linear(i, o, t, n).map(|(x, last, f)| Made { x, last, w: [1.0 - f, f, 0.0], inv: 1.0 }),
+        Filter::Box => span(i, o, t, n).map(|s| {
+            let w = match s.last - s.first {
+                0 => [s.w_first, 0.0, 0.0],
+                1 if t > MANY => [s.w_first, s.w_last, 0.0],
+                _ => [s.w_first, 1.0, s.w_last],
+            };
+            Made { x: s.first, last: s.last, w, inv: s.inv }
+        }),
+    }
+}
+
+/// Up to this scale the box filter may take more than three pixels.
+const MANY: f64 = 0.5 + 1e-9;
+
 /// Per-column sampling, computed once per draw.
-enum Columns {
-    Box(Vec<Option<Span>>),
-    /// Bilinear: (left pixel, right pixel, weight of the right one).
-    Linear(Vec<Option<(u32, u32, f32)>>),
-    Nearest(Vec<Option<u32>>),
+struct Columns {
+    /// The columns (of those drawn, from 0) that the picture covers.
+    a: usize,
+    b: usize,
+    /// The source's columns they read. `at` counts from the first.
+    from: u32,
+    to: u32,
+    at: At,
+    /// What the sum of `Two` and `Three` is multiplied by.
+    inv: Vec<f32>,
+}
+
+enum At {
+    /// Bilinear.
+    Two(Vec<Few<2>>),
+    /// The box filter at more than half the level's size.
+    Three(Vec<Few<3>>),
+    /// The box filter out of any number.
+    Many(Vec<Made>),
+    Nearest(Vec<u32>),
+    /// One after the other (100%).
+    Each,
+}
+
+/// Pixels side by side from `x` on, and how much of each. (Beyond the
+/// picture's edge the last one again.)
+struct Few<const N: usize> {
+    x: u32,
+    w: [f32; N],
 }
 
 impl Columns {
-    /// The first and one-past-the-last column (from the first drawn) with
-    /// a picture pixel; None when the picture is not in these columns.
-    fn inside(&self) -> Option<(usize, usize)> {
-        fn run<T>(v: &[Option<T>]) -> Option<(usize, usize)> {
-            let a = v.iter().position(Option::is_some)?;
-            let b = v.iter().rposition(Option::is_some)? + 1;
-            Some((a, b))
-        }
-        match self {
-            Columns::Box(v) => run(v),
-            Columns::Linear(v) => run(v),
-            Columns::Nearest(v) => run(v),
-        }
-    }
-
     /// Device columns `x0..x1` of the canvas.
     fn new(filter: Filter, ox: f64, t: f64, x0: usize, x1: usize, n: u32) -> Columns {
-        let r = x0 as i64..x1 as i64;
-        match filter {
-            Filter::Box => Columns::Box(r.map(|i| span(i, ox, t, n)).collect()),
-            Filter::Bilinear => Columns::Linear(r.map(|i| linear(i, ox, t, n)).collect()),
-            Filter::Nearest => Columns::Nearest(r.map(|i| nearest(i, ox, t, n)).collect()),
+        // (Those that have one are side by side.)
+        let (mut a, mut all) = (0, Vec::with_capacity(x1 - x0));
+        for i in x0..x1 {
+            match made_of(filter, i as i64, ox, t, n) {
+                Some(m) => all.push(m),
+                None if all.is_empty() => a += 1,
+                None => break,
+            }
         }
+        let (from, to) = (all.first().map_or(0, |m| m.x), all.last().map_or(0, |m| m.last + 1));
+        all.iter_mut().for_each(|m| (m.x, m.last) = (m.x - from, m.last - from));
+        let inv = all.iter().map(|m| m.inv).collect();
+        let b = a + all.len();
+        let at = match filter {
+            Filter::Box if t <= MANY => At::Many(all),
+            Filter::Box => At::Three(all.iter().map(|m| Few { x: m.x, w: m.w }).collect()),
+            Filter::Bilinear => At::Two(all.iter().map(|m| Few { x: m.x, w: [m.w[0], m.w[1]] }).collect()),
+            Filter::Nearest if all.iter().zip(0..).all(|(m, i)| m.x == i) => At::Each,
+            Filter::Nearest => At::Nearest(all.iter().map(|m| m.x).collect()),
+        };
+        Columns { a, b, from, to, at, inv }
     }
 }
 
@@ -1030,123 +1100,339 @@ enum Row {
     Blank,
     /// Drawn from the picture (canvas colour left and right of it).
     Picture,
+    /// The same as the row this worker drew last (`Kept::above`), which is to be
+    /// copied, its colours converted already.
+    AsAbove,
 }
 
-/// One device row.
-#[allow(clippy::too_many_arguments)]
-fn draw_row(
-    src: &Source<'_>,
-    cols: &Columns,
-    filter: Filter,
-    oy: f64,
-    t: f64,
-    y: usize,
-    row: &mut [u8],
-    acc: &mut [f32],
-    halved: &mut Halved,
-) -> Row {
-    let canvas_px = [CANVAS[2], CANVAS[1], CANVAS[0], 0];
-    let blank = |row: &mut [u8]| {
-        for p in row.chunks_exact_mut(4) {
-            p.copy_from_slice(&canvas_px);
+/// What a worker keeps from one device row to the next.
+#[derive(Default)]
+struct Kept {
+    halved: Halved,
+    /// Source rows brought to the columns drawn, source row `y` at `y % 3`: the
+    /// device rows beside each other read the same ones.
+    lines: [(Option<u32>, Vec<F4>); 3],
+    /// A source row's pixels, before that; or (`At::Many`) the sums of the columns.
+    row: Vec<F4>,
+    /// What the row drawn last shows (hard pixels), and where it is in the buffer.
+    above: Option<(Option<u32>, usize)>,
+}
+
+impl Kept {
+    /// Have source row `y` in `lines`: what `across` makes of its `n` pixels
+    /// (`row`: from the first that is read) for `len` columns.
+    fn line(&mut self, y: u32, row: &[u8], n: usize, len: usize, across: &dyn Fn(&[F4], &mut [F4])) {
+        let (have, line) = &mut self.lines[y as usize % 3];
+        if *have != Some(y) {
+            *have = Some(y);
+            self.row.resize(n + 2, F4::all(0.0));
+            widen(row[..n * 3].as_chunks::<3>().0, &mut self.row);
+            // (`Few`: side by side beyond the edge too.)
+            self.row[n] = self.row[n - 1];
+            line.resize(len, F4::all(0.0));
+            across(&self.row, line);
         }
+    }
+}
+
+/// These loops are compiled twice, the second time for AVX2: the compiler makes
+/// the plain ones five times faster with it, the others by a tenth.
+macro_rules! with_avx2 {
+    ($($(#[$about:meta])* $vis:vis fn $name:ident$(<const $n:ident: usize>)?($($arg:ident: $t:ty),*) $body:block)*) => {$(
+        $(#[$about])*
+        $vis fn $name$(<const $n: usize>)?($($arg: $t),*) {
+            #[inline(always)]
+            fn plain$(<const $n: usize>)?($($arg: $t),*) $body
+            #[cfg(target_arch = "x86_64")]
+            #[target_feature(enable = "avx2")]
+            fn avx2$(<const $n: usize>)?($($arg: $t),*) {
+                plain($($arg),*)
+            }
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") {
+                // SAFETY: the processor has it.
+                return unsafe { avx2($($arg),*) };
+            }
+            plain($($arg),*)
+        }
+    )*};
+}
+
+with_avx2! {
+    /// RGBA without its opacities.
+    pub fn opaque(from: &[[u8; 4]], to: &mut [[u8; 3]]) {
+        to.iter_mut().zip(from).for_each(|(t, p)| *t = [p[0], p[1], p[2]]);
+    }
+
+    /// RGB as BGRX.
+    fn swapped(from: &[[u8; 3]], to: &mut [[u8; 4]]) {
+        to.iter_mut().zip(from).for_each(|(t, p)| *t = bgrx(*p));
+    }
+
+    /// Each column's share of a row.
+    fn across<const N: usize>(row: &[F4], xs: &[Few<N>], to: &mut [F4]) {
+        for (t, c) in to.iter_mut().zip(xs) {
+            let at: &[F4; N] = row[c.x as usize..].first_chunk().unwrap();
+            let px = |i: usize| at[i].times(F4::all(c.w[i]));
+            *t = if N == 2 { px(0).plus(px(1)) } else { px(0).plus(px(1).plus(px(2))) };
+        }
+    }
+}
+
+/// RGB as numbers.
+fn widen(from: &[[u8; 3]], to: &mut [F4]) {
+    /// Four at a time; how many it has done.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn fours(from: &[[u8; 3]], to: &mut [F4]) -> usize {
+        use std::arch::x86_64::*;
+        let apart = _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1);
+        let mut n = 0;
+        // (16 bytes are read for 12.)
+        for (to, from) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.windows(6).step_by(4)) {
+            // SAFETY: 16 of 18 bytes; four pixels of four numbers each.
+            unsafe {
+                let v = _mm_shuffle_epi8(_mm_loadu_si128(from.as_ptr().cast()), apart);
+                let two = |v| _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(v));
+                _mm256_storeu_ps(to.as_mut_ptr().cast(), two(v));
+                _mm256_storeu_ps(to[2..].as_mut_ptr().cast(), two(_mm_srli_si128::<8>(v)));
+            }
+            n += 4;
+        }
+        n
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: the processor has it.
+    let n = if is_x86_feature_detected!("avx2") { unsafe { fours(from, to) } } else { 0 };
+    #[cfg(not(target_arch = "x86_64"))]
+    let n = 0;
+    for (t, p) in to[n..].iter_mut().zip(&from[n..]) {
+        *t = F4::of(u32::from_le_bytes(with_0(*p)));
+    }
+}
+
+fn with_0(p: [u8; 3]) -> [u8; 4] {
+    [p[0], p[1], p[2], 0]
+}
+
+/// `out` from three rows (`lines`), each with its weight `w`: the sum is
+/// multiplied by `by` and by the column's `inv`.
+fn mix(lines: [&[F4]; 3], w: [f32; 3], inv: &[f32], by: f32, out: &mut [[u8; 4]]) {
+    let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has it.
+        i = unsafe { mix_eights(lines, w, inv, by, out) };
+    }
+    let n = out.len();
+    let (inv, a, b, c) = (&inv[..n], &lines[0][..n], &lines[1][..n], &lines[2][..n]);
+    let [wa, wb, wc] = w.map(F4::all);
+    let px = |i: usize| {
+        let sum = a[i].times(wa).plus(b[i].times(wb)).plus(c[i].times(wc));
+        sum.times(F4::all(inv[i] * by)).plus(F4::all(0.5))
     };
-    let stride = src.stride;
-    match (filter, cols) {
-        (Filter::Box, Columns::Box(xs)) => {
-            let Some(sy) = span(y as i64, oy, t, src.h) else {
-                blank(row);
-                return Row::Blank;
+    // (Four at once: to pack one takes as long.)
+    while i + 4 <= n {
+        out[i..i + 4].copy_from_slice(&F4::bgrx([px(i), px(i + 1), px(i + 2), px(i + 3)]));
+        i += 4;
+    }
+    for i in i..n {
+        out[i] = F4::bgrx([px(i); 4])[0];
+    }
+}
+
+/// `mix`, eight pixels at a time; how many it has done. (It takes 40% of the time.)
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn mix_eights(lines: [&[F4]; 3], w: [f32; 3], inv: &[f32], by: f32, out: &mut [[u8; 4]]) -> usize {
+    use std::arch::x86_64::*;
+    let [a, b, c] = lines.map(|l| l.as_chunks::<8>().0);
+    let (wa, wb, wc) = (_mm256_set1_ps(w[0]), _mm256_set1_ps(w[1]), _mm256_set1_ps(w[2]));
+    let (by, half) = (_mm256_set1_ps(by), _mm256_set1_ps(0.5));
+    let turn = _mm256_broadcastsi128_si256(_mm_setr_epi8(2, 1, 0, -1, 6, 5, 4, -1, 10, 9, 8, -1, 14, 13, 12, -1));
+    let outs = out.as_chunks_mut::<8>().0;
+    let n = outs.len() * 8;
+    for ((((o, a), b), c), inv) in outs.iter_mut().zip(a).zip(b).zip(c).zip(inv.as_chunks::<8>().0) {
+        // SAFETY: eight numbers.
+        let inv = _mm256_mul_ps(unsafe { _mm256_loadu_ps(inv.as_ptr()) }, by);
+        // Pixels `i` and `i + 1`.
+        let two = |i: usize| {
+            // SAFETY: two of the eight pixels, of four numbers each.
+            let of = |l: &[F4; 8]| unsafe { _mm256_loadu_ps(l[i..i + 2].as_ptr().cast()) };
+            let sum = _mm256_add_ps(_mm256_mul_ps(of(a), wa), _mm256_mul_ps(of(b), wb));
+            let sum = _mm256_add_ps(sum, _mm256_mul_ps(of(c), wc));
+            let (l, r) = (i as i32, i as i32 + 1);
+            let inv = _mm256_permutevar8x32_ps(inv, _mm256_setr_epi32(l, l, l, l, r, r, r, r));
+            _mm256_cvttps_epi32(_mm256_add_ps(_mm256_mul_ps(sum, inv), half))
+        };
+        // (Each half packed for itself: 0, 2, 4, 6 and 1, 3, 5, 7.)
+        let v = _mm256_packus_epi16(_mm256_packs_epi32(two(0), two(2)), _mm256_packs_epi32(two(4), two(6)));
+        let v = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(v, turn), _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+        // SAFETY: eight pixels of four bytes.
+        unsafe { _mm256_storeu_si256(o.as_mut_ptr().cast(), v) };
+    }
+    n
+}
+
+/// Four numbers worked on at once/// Four numbers worked on at once: a pixel's three. SSE2 is there on every
+/// x86-64; elsewhere the compiler finds the like (NEON).
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct F4(std::arch::x86_64::__m128);
+
+// SAFETY (all of it): SSE2, which every x86-64 has; no pointers.
+#[cfg(target_arch = "x86_64")]
+impl F4 {
+    /// The bytes of `v`, the lowest first.
+    #[inline(always)]
+    fn of(v: u32) -> F4 {
+        use std::arch::x86_64::*;
+        unsafe {
+            let z = _mm_setzero_si128();
+            F4(_mm_cvtepi32_ps(_mm_unpacklo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128(v as i32), z), z)))
+        }
+    }
+
+    #[inline(always)]
+    fn all(v: f32) -> F4 {
+        F4(unsafe { std::arch::x86_64::_mm_set1_ps(v) })
+    }
+
+    #[inline(always)]
+    fn plus(self, o: F4) -> F4 {
+        F4(unsafe { std::arch::x86_64::_mm_add_ps(self.0, o.0) })
+    }
+
+    #[inline(always)]
+    fn times(self, k: F4) -> F4 {
+        F4(unsafe { std::arch::x86_64::_mm_mul_ps(self.0, k.0) })
+    }
+
+    /// Four pixels' red, green and blue, none below 0, as BGRX: cut to whole
+    /// numbers, at most 255.
+    #[inline(always)]
+    fn bgrx(px: [F4; 4]) -> [[u8; 4]; 4] {
+        use std::arch::x86_64::*;
+        unsafe {
+            let two = |a: F4, b: F4| {
+                let v = _mm_packs_epi32(_mm_cvttps_epi32(a.0), _mm_cvttps_epi32(b.0));
+                _mm_shufflehi_epi16::<0b11_00_01_10>(_mm_shufflelo_epi16::<0b11_00_01_10>(v))
             };
-            let Some(rows) = fetch(src, sy.first, sy.last + 1, halved) else { return Row::Missing };
-            acc.fill(0.0);
-            for yy in sy.first..=sy.last {
-                let wy = if yy == sy.first {
-                    sy.w_first
-                } else if yy == sy.last {
-                    sy.w_last
-                } else {
-                    1.0
-                };
-                let r = &rows[(yy - sy.first) as usize * stride..];
-                for (a, s) in acc.chunks_exact_mut(3).zip(xs) {
-                    let Some(s) = s else { continue };
-                    let (f, l) = (s.first as usize * 3, s.last as usize * 3);
-                    let mut px = [r[f] as f32 * s.w_first, r[f + 1] as f32 * s.w_first, r[f + 2] as f32 * s.w_first];
-                    if l > f {
-                        let (mut m0, mut m1, mut m2) = (0u32, 0u32, 0u32);
-                        for p in r[f + 3..l].chunks_exact(3) {
-                            m0 += p[0] as u32;
-                            m1 += p[1] as u32;
-                            m2 += p[2] as u32;
-                        }
-                        px[0] += m0 as f32 + r[l] as f32 * s.w_last;
-                        px[1] += m1 as f32 + r[l + 1] as f32 * s.w_last;
-                        px[2] += m2 as f32 + r[l + 2] as f32 * s.w_last;
-                    }
-                    a[0] += px[0] * wy;
-                    a[1] += px[1] * wy;
-                    a[2] += px[2] * wy;
-                }
-            }
-            for ((o, a), s) in row.chunks_exact_mut(4).zip(acc.chunks_exact(3)).zip(xs) {
-                match s {
-                    Some(s) => {
-                        let k = s.inv * sy.inv;
-                        o.copy_from_slice(&[
-                            (a[2] * k + 0.5).min(255.0) as u8,
-                            (a[1] * k + 0.5).min(255.0) as u8,
-                            (a[0] * k + 0.5).min(255.0) as u8,
-                            0,
-                        ]);
-                    }
-                    None => o.copy_from_slice(&canvas_px),
-                }
-            }
+            let v = _mm_packus_epi16(two(px[0], px[1]), two(px[2], px[3]));
+            std::mem::transmute(_mm_and_si128(v, _mm_set1_epi32(0xFF_FFFF)))
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[derive(Clone, Copy)]
+struct F4([f32; 4]);
+
+#[cfg(not(target_arch = "x86_64"))]
+impl F4 {
+    #[inline(always)]
+    fn of(v: u32) -> F4 {
+        F4(v.to_le_bytes().map(|b| b as f32))
+    }
+
+    #[inline(always)]
+    fn all(v: f32) -> F4 {
+        F4([v; 4])
+    }
+
+    #[inline(always)]
+    fn plus(self, o: F4) -> F4 {
+        F4(std::array::from_fn(|i| self.0[i] + o.0[i]))
+    }
+
+    #[inline(always)]
+    fn times(self, k: F4) -> F4 {
+        F4(std::array::from_fn(|i| self.0[i] * k.0[i]))
+    }
+
+    #[inline(always)]
+    fn bgrx(px: [F4; 4]) -> [[u8; 4]; 4] {
+        px.map(|p| [p.0[2] as u8, p.0[1] as u8, p.0[0] as u8, 0])
+    }
+}
+
+/// RGB as BGRX.
+fn bgrx(p: [u8; 3]) -> [u8; 4] {
+    [p[2], p[1], p[0], 0]
+}
+
+/// One device row. (Its colours are the picture's own.)
+#[allow(clippy::too_many_arguments)]
+fn draw_row(src: &Source<'_>, cols: &Columns, below: u32, oy: f64, t: f64, y: usize, row: &mut [u8], kept: &mut Kept) -> Row {
+    let Some(of) = made_of(filter_for(t), y as i64, oy, t, src.h).filter(|_| cols.a < cols.b) else {
+        blank(row);
+        return Row::Blank;
+    };
+    if t >= 3.0 && kept.above.is_some_and(|a| a.0 == Some(of.x)) {
+        return Row::AsAbove;
+    }
+    // (`halved` apart from the rest, which is written while its rows are read.)
+    let mut halved = std::mem::take(&mut kept.halved);
+    let drawn = match fetch(src, cols, below, of.x, of.last + 1, &mut halved) {
+        Some((rows, stride)) => {
+            blank(&mut row[..cols.a * 4]);
+            blank(&mut row[cols.b * 4..]);
+            draw_pixels(cols, of, src.h, (rows, stride), &mut row[cols.a * 4..cols.b * 4], kept);
             Row::Picture
         }
-        (Filter::Bilinear, Columns::Linear(xs)) => {
-            let Some((y0, y1, fy)) = linear(y as i64, oy, t, src.h) else {
-                blank(row);
-                return Row::Blank;
-            };
-            let Some(rows) = fetch(src, y0, y1 + 1, halved) else { return Row::Missing };
-            let r0 = &rows[..];
-            let r1 = &rows[(y1 - y0) as usize * stride..];
-            for (o, c) in row.chunks_exact_mut(4).zip(xs) {
-                let Some((a, b, fx)) = *c else {
-                    o.copy_from_slice(&canvas_px);
-                    continue;
-                };
-                let (a, b) = (a as usize * 3, b as usize * 3);
-                let mut px = [0u8; 3];
-                for (ch, p) in px.iter_mut().enumerate() {
-                    let top = r0[a + ch] as f32 * (1.0 - fx) + r0[b + ch] as f32 * fx;
-                    let bot = r1[a + ch] as f32 * (1.0 - fx) + r1[b + ch] as f32 * fx;
-                    *p = (top * (1.0 - fy) + bot * fy + 0.5).min(255.0) as u8;
-                }
-                o.copy_from_slice(&[px[2], px[1], px[0], 0]);
+        None => Row::Missing,
+    };
+    kept.halved = halved;
+    drawn
+}
+
+/// The canvas colour.
+fn blank(row: &mut [u8]) {
+    row.as_chunks_mut::<4>().0.fill([CANVAS[2], CANVAS[1], CANVAS[0], 0]);
+}
+
+/// The part of a device row that the picture covers, made of the source rows
+/// `of` (`rows`: from the column `cols.from` on, `stride` apart).
+fn draw_pixels(cols: &Columns, of: Made, h: u32, (rows, stride): (&[u8], usize), out: &mut [u8], kept: &mut Kept) {
+    let n = (cols.to - cols.from) as usize;
+    let out = out.as_chunks_mut::<4>().0;
+    match &cols.at {
+        At::Two(_) | At::Three(_) => {
+            let ys = [0, 1, 2].map(|i| if of.w[i as usize] > 0.0 { (of.x + i).min(h - 1) } else { of.x });
+            for y in ys {
+                kept.line(y, &rows[(y - of.x) as usize * stride..], n, out.len(), &|row, to| match &cols.at {
+                    At::Two(xs) => across(row, xs, to),
+                    At::Three(xs) => across(row, xs, to),
+                    _ => {}
+                });
             }
-            Row::Picture
+            mix(ys.map(|y| &kept.lines[y as usize % 3].1[..]), of.w, &cols.inv, of.inv, out);
         }
-        (_, Columns::Nearest(xs)) => {
-            let Some(sy) = nearest(y as i64, oy, t, src.h) else {
-                blank(row);
-                return Row::Blank;
-            };
-            let Some(r) = fetch(src, sy, sy + 1, halved) else { return Row::Missing };
-            for (o, c) in row.chunks_exact_mut(4).zip(xs) {
-                match *c {
-                    Some(x) => {
-                        let x = x as usize * 3;
-                        o.copy_from_slice(&[r[x + 2], r[x + 1], r[x], 0]);
+        At::Many(xs) => {
+            kept.row.clear();
+            kept.row.resize(xs.len(), F4::all(0.0));
+            for y in of.x..=of.last {
+                let row = rows[(y - of.x) as usize * stride..][..n * 3].as_chunks::<3>().0;
+                let px = |i: u32| F4::of(u32::from_le_bytes(with_0(row[i as usize])));
+                let wy = F4::all(of.w[if y == of.x { 0 } else if y == of.last { 2 } else { 1 }]);
+                for (sum, m) in kept.row.iter_mut().zip(xs) {
+                    let mut own = px(m.x).times(F4::all(m.w[0]));
+                    if m.last > m.x {
+                        let between = (m.x + 1..m.last).fold(F4::all(0.0), |s, i| s.plus(px(i)));
+                        own = own.plus(between.plus(px(m.last).times(F4::all(m.w[2]))));
                     }
-                    None => o.copy_from_slice(&canvas_px),
+                    *sum = sum.plus(own.times(wy));
                 }
             }
-            Row::Picture
+            mix([&kept.row; 3], [1.0, 0.0, 0.0], &cols.inv, of.inv, out);
         }
-        _ => unreachable!("columns made for another filter"),
+        At::Nearest(xs) => {
+            let row = rows[..n * 3].as_chunks::<3>().0;
+            for (o, &x) in out.iter_mut().zip(xs) {
+                *o = bgrx(row[x as usize]);
+            }
+        }
+        At::Each => swapped(rows[..n * 3].as_chunks::<3>().0, out),
     }
 }
 
@@ -1257,6 +1543,89 @@ mod tests {
         let drawn: Vec<AtomicBool> = (0..ch).map(|_| AtomicBool::new(false)).collect();
         draw_canvas(&src, v, &mut out, cw as usize * 4, canvas, (0, cw as usize), &todo, &drawn, workers);
         (out, drawn.iter().map(|d| d.load(Ordering::Relaxed)).collect())
+    }
+
+    /// Device pixel (x, y) as the first scaler made it, a pixel at a time, in
+    /// f32: what `draw_row` does with whole rows is that to the last bit.
+    fn plain(img: &[u8], w: u32, h: u32, v: &View, cw: usize, ch: usize, x: usize, y: usize) -> [u8; 4] {
+        let t = v.zoom;
+        let (ox, oy) = v.to_image(0.0, 0.0, cw as f64, ch as f64);
+        let (i, j) = (x as i64, y as i64);
+        let at = |x: u32, y: u32, c: usize| img[(y * w + x) as usize * 3 + c];
+        let rgb = match filter_for(t) {
+            Filter::Nearest => nearest(i, ox, t, w).zip(nearest(j, oy, t, h)).map(|(x, y)| [0, 1, 2].map(|c| at(x, y, c))),
+            Filter::Bilinear => linear(i, ox, t, w).zip(linear(j, oy, t, h)).map(|((a, b, fx), (y0, y1, fy))| {
+                [0, 1, 2].map(|c| {
+                    let across = |y: u32| at(a, y, c) as f32 * (1.0 - fx) + at(b, y, c) as f32 * fx;
+                    (across(y0) * (1.0 - fy) + across(y1) * fy + 0.5).min(255.0) as u8
+                })
+            }),
+            Filter::Box => span(i, ox, t, w).zip(span(j, oy, t, h)).map(|(sx, sy)| {
+                [0, 1, 2].map(|c| {
+                    let mut sum = 0f32;
+                    for y in sy.first..=sy.last {
+                        let mut px = at(sx.first, y, c) as f32 * sx.w_first;
+                        if sx.last > sx.first {
+                            let between: u32 = (sx.first + 1..sx.last).map(|x| at(x, y, c) as u32).sum();
+                            px += between as f32 + at(sx.last, y, c) as f32 * sx.w_last;
+                        }
+                        sum += px * if y == sy.first { sy.w_first } else if y == sy.last { sy.w_last } else { 1.0 };
+                    }
+                    (sum * (sx.inv * sy.inv) + 0.5).min(255.0) as u8
+                })
+            }),
+        };
+        rgb.map_or([CANVAS[2], CANVAS[1], CANVAS[0], 0], |c| [c[2], c[1], c[0], 0])
+    }
+
+    /// P6-V14: the rows' quick way gives each pixel as before, at every scale,
+    /// and any part of the canvas drawn alone is as it is in the whole.
+    #[test]
+    fn rows_are_drawn_as_a_pixel_at_a_time() {
+        let mut seed = 77u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 8) % n
+        };
+        for (w, h, k) in [(131u32, 97u32, 0u32), (3, 200, 0), (200, 1, 0), (2, 64, 0), (263, 195, 1), (526, 391, 2)] {
+            // (`halved` makes the level on the way: from the file's picture.)
+            let (file, base_w) = (picture(w, h), w);
+            let (mut img, mut w, mut h) = (file.clone(), w, h);
+            for _ in 0..k {
+                (img, w, h) = half(&img, w, h);
+            }
+            let (cw, ch) = (113usize, 71usize);
+            for t in [0.02, 0.21, 0.49, 0.5, 0.51, 0.77, 0.999, 1.0, 1.01, 1.5, 2.0, 2.99, 3.0, 3.375, 8.0, 64.0] {
+                for i in 0..3 {
+                    let v = View { zoom: t, cx: w as f64 / 2.0 + i as f64 * 7.37, cy: h as f64 / 2.0 - i as f64 * 3.1, fitted: false };
+                    let rows = |y0: u32, y1: u32| file.get((y0 * base_w * 3) as usize..(y1 * base_w * 3) as usize);
+                    let src = Source::halved(base_w, file.len() as u32 / base_w / 3, base_w as usize * 3, &rows, k);
+                    let canvas = Rect { x: 2, y: 1, w: cw as i32, h: ch as i32 };
+                    let stride = (cw + 3) * 4;
+                    let mut all = vec![7u8; stride * (ch + 2)];
+                    let on = |r: std::ops::Range<usize>| -> Vec<AtomicBool> { (0..ch).map(|y| AtomicBool::new(r.contains(&y))).collect() };
+                    let done = on(0..0);
+                    draw_canvas(&src, &v, &mut all, stride, canvas, (0, cw), &on(0..ch), &done, 1 + i);
+                    for y in 0..ch {
+                        assert!(done[y].load(Ordering::Relaxed));
+                        for x in 0..cw {
+                            let at = (y + 1) * stride + (x + 2) * 4;
+                            assert_eq!(all[at..at + 4], plain(&img, w, h, &v, cw, ch, x, y), "{w} x {h} at {t}, pixel ({x}, {y})");
+                        }
+                    }
+                    // A part, over what isn't the picture.
+                    let (x0, y0) = (next(cw as u32) as usize, next(ch as u32) as usize);
+                    let (x1, y1) = (x0 + 1 + next((cw - x0) as u32) as usize, y0 + 1 + next((ch - y0) as u32) as usize);
+                    let mut part = vec![9u8; all.len()];
+                    draw_canvas(&src, &v, &mut part, stride, canvas, (x0, x1), &on(y0..y1), &on(0..0), 1);
+                    for (i, (p, a)) in part.chunks_exact(4).zip(all.chunks_exact(4)).enumerate() {
+                        let (x, y) = ((i % (stride / 4)) as i32 - 2, (i / (stride / 4)) as i32 - 1);
+                        let inside = (x0 as i32..x1 as i32).contains(&x) && (y0 as i32..y1 as i32).contains(&y);
+                        assert_eq!(p, if inside { a } else { &[9; 4] }, "{w} x {h} at {t}: ({x}, {y}) of {x0}..{x1}, {y0}..{y1}");
+                    }
+                }
+            }
+        }
     }
 
     /// Python's `_half`: (a + b + c + d + 2) >> 2 over 2x2 blocks, odd edges dropped.
@@ -1573,7 +1942,7 @@ mod tests {
     /// carina.png fitted into a 1920 x 1018 canvas. Needs the corpus:
     ///     cargo test -p dfv_app --release -- --ignored --nocapture measure_resamplers
     #[test]
-    #[ignore]
+    #[ignore = "a measurement"]
     fn measure_resamplers() {
         use std::time::Instant;
         let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dfv-bench-data/corpus");
@@ -1638,4 +2007,3 @@ mod tests {
         }
     }
 }
-

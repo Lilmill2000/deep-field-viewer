@@ -603,6 +603,7 @@ mod tests {
         {
             let mut link = std::process::Command::new("cmd");
             link.args(["/c", "mklink", "/J"]).arg(dir.join("in").join("loop")).arg(dir.join("in"));
+            std::os::windows::process::CommandExt::creation_flags(&mut link, 0x0800_0000); // CREATE_NO_WINDOW
             assert!(link.output().unwrap().status.success());
         }
         #[cfg(unix)]
@@ -620,7 +621,7 @@ mod tests {
     #[test]
     fn deep_folders_and_names_that_end_in_a_dot() {
         let dir = scratch("deep", &["in/z/z.jpg"]);
-        let deep = 600;
+        let deep = if cfg!(target_os = "macos") { 400 } else { 600 }; // (A path there has 1,024 bytes at most.)
         let mut at = dir.join("in");
         for _ in 0..deep {
             at.push("d");
@@ -695,10 +696,12 @@ mod tests {
         }
         // (The folder twice, too.)
         let found = look(&dir, &["in", "in", "in/k.jpg"], false, "o").1.pictures;
-        assert_eq!(found.len(), names.len() + 2, "{found:?}");
+        // (A Mac's file system takes the Kelvin sign for a K, and a K for a k.)
+        let kelvin = std::fs::read_dir(dir.join("in")).unwrap().count() - names.len() - 1;
+        assert_eq!(found.len(), names.len() + 1 + kelvin, "{found:?}");
         assert!(names.iter().all(|n| found.iter().any(|p| p.path.file_name() == Some(n))));
         let other = look(&dir, &["in/k.jpg", "in/K.jpg", "in"], false, "o").1.pictures;
-        let more = if std::fs::exists(dir.join("in/K.jpg")).unwrap() { 2 } else { 3 };
+        let more = kelvin + if std::fs::exists(dir.join("in/K.jpg")).unwrap() { 1 } else { 2 };
         assert_eq!(other.len(), names.len() + more, "{other:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -711,7 +714,9 @@ mod tests {
         assert!(online_attributes(0x1620) && online_attributes(0x40_0020) && online_attributes(0x4_0000));
         let dir = scratch("cloud", &["in/a.jpg", "in/b.jpg", "in/c.jpg"]);
         for (mark, file) in [("+O", "b.jpg"), ("+H", "c.jpg")] {
-            assert!(std::process::Command::new("attrib").arg(mark).arg(dir.join("in").join(file)).status().unwrap().success());
+            let mut attrib = std::process::Command::new("attrib");
+            std::os::windows::process::CommandExt::creation_flags(&mut attrib, 0x0800_0000); // CREATE_NO_WINDOW
+            assert!(attrib.arg(mark).arg(dir.join("in").join(file)).status().unwrap().success());
         }
         let (names, found) = look(&dir, &["in"], false, "o");
         assert_eq!(names, ["in/a.jpg"]);

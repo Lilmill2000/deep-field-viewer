@@ -32,10 +32,6 @@ use crate::viewer::ui::{focus, Change, Control, Id, Node, Tree};
 /// The panel's width at 96 dpi.
 pub const WIDTH: f64 = 357.0;
 
-/// Whether "Remove location" and "Remove all details" are shown: from item M2 on,
-/// when the engine can do it (6.4).
-const DETAILS: bool = false;
-
 /// The controls by their places in `Tree::nodes`, top to bottom. (`*_WORD` is what
 /// stands before the control, `*_ROOM` what pushes the next one to the right.)
 pub mod id {
@@ -150,6 +146,9 @@ pub struct Panel {
     set: [bool; 4],
     /// Whether linear light would do anything, as it was when that was known last.
     shrinks: bool,
+    /// Whether "Remove location" and "Remove all details" are shown: when the
+    /// engine can do it (6.4). (Not beside 1.1.0's panel, which has neither.)
+    details: bool,
     /// Its lines of window.ini have been read.
     begun: bool,
     /// The button went down on the panel and is still held.
@@ -179,6 +178,7 @@ impl Panel {
             wishes: Vec::new(),
             set: [false; 4],
             shrinks: true,
+            details: dfv_engine::meta::READY,
             begun: false,
             pressed: false,
             tab: false,
@@ -505,7 +505,7 @@ impl Panel {
         };
         c.on(id::LINEAR, self.shrinks);
         for id in [id::NO_LOCATION, id::NO_DETAILS] {
-            c.show(id, DETAILS);
+            c.show(id, self.details);
         }
         c.tick(id::NO_LOCATION, m.no_location || m.no_details);
         c.on(id::NO_LOCATION, !m.no_details);
@@ -864,6 +864,6 @@ impl Tool for Panel {
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;
 #[cfg(test)]
 mod window_tests;

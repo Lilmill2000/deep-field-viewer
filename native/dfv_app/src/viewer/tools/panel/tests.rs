@@ -10,6 +10,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use dfv_engine::export::formats;
+use dfv_engine::meta::KEEP_LOCATION;
 use dfv_engine::{Budget, Frame, Store};
 
 use super::super::slot::Want;
@@ -19,7 +20,7 @@ use crate::viewer::render::WINDOW;
 use crate::viewer::ui::boxfont::BoxFont;
 use crate::viewer::ui::paint::SystemFont;
 use crate::viewer::ui::style::Style;
-use crate::viewer::ui::tests::{compare_in, random_letter, random_text, write_png, Dice};
+use crate::viewer::ui::tests::{check_places, compare_in, random_letter, random_text, write_png, Dice};
 use crate::viewer::ui::{combo, Letters};
 
 const NONE: Mods = Mods { shift: false, ctrl: false };
@@ -62,7 +63,9 @@ impl Rig {
     /// `text`: the size of the words. The panel is `h` pixels high at 96 dpi.
     fn new(dpi: u32, text: f64, h: f64, font: fn(&Style) -> Box<dyn Letters>) -> Rig {
         let style = Style { text, ..Style::dark(dpi) };
-        let panel = Panel::new(of_1_1_0(), |tree| Host::with(tree, style.clone(), font));
+        let mut panel = Panel::new(of_1_1_0(), |tree| Host::with(tree, style.clone(), font));
+        // (Whichever way round `KEEP_LOCATION` is.)
+        panel.model.no_location = false;
         let win = Win::open((800, 600), dpi);
         let shown = Shown { panel: Rect { x: 40, y: 30, w: style.px(WIDTH), h: style.px(h) }, dpi, ..Shown::default() };
         let mut rig = Rig { panel, win, shown, in_panel: false, now: Instant::now(), stale: Vec::new(), picture: None };
@@ -215,6 +218,22 @@ fn each_control_has_its_place() {
     assert!(nodes.len() == id::SHOW_IN_FOLDER as usize + 1 && nodes.iter().enumerate().all(|(i, n)| n.id as usize == i));
 }
 
+/// Its words have room in the system's font. (On Linux `os::text_linux` has it
+/// tried with every font there is.)
+#[test]
+pub fn its_words_have_their_places() {
+    for dpi in [96, 144, 192] {
+        let mut rig = Rig::new(dpi, 1.0, 860.0, system);
+        rig.open(photo());
+        rig.click(id::CROP);
+        for mode in [id::RESOLUTION, id::PRINT, id::FREEFORM] {
+            rig.click(mode);
+            let host = &rig.panel.host;
+            check_places(&host.tree, host.tree.view, host.style(), &*system(host.style()), &format!("the panel at {dpi} dpi, mode {mode}"));
+        }
+    }
+}
+
 /// The panel with the system's font as PNG files, to look at: `DFV_LOOK=folder`.
 #[test]
 #[ignore = "writes pictures to look at"]
@@ -310,7 +329,7 @@ fn it_has_what_1_1_0_has() {
     let theirs: Vec<String> = table().take_while(|l| l[0] != "do").map(|l| l.join("\t")).collect();
     assert_eq!(ours, theirs);
     for n in nodes.iter().filter(|n| is_ours(n)) {
-        assert!(!n.shown);
+        assert_eq!(n.shown, n.id != id::LOSES);
     }
 }
 
@@ -387,6 +406,9 @@ fn of_the_model(m: &Model, angle: &str) -> String {
 #[test]
 fn it_does_what_1_1_0_does() {
     let mut rig = Rig::new(96, 1.0, 1100.0, boxes);
+    // (Tab stops at our own ticks too.)
+    rig.panel.details = false;
+    rig.panel.follow();
     let style = Style::dark(96);
     // The table counts what stands in the rows; of the groups too it says whether they are on.
     let of = |f: &dyn Fn(&&Node) -> bool| rig.panel.host.tree.nodes.iter().filter(|n| !is_room(n) && !is_ours(n) && f(n)).map(|n| n.id).collect::<Vec<Id>>();
@@ -572,10 +594,6 @@ fn it_looks_as_it_did() {
     rig.key(Key::Escape, NONE);
     rig.panel.act(Change::Ticked(id::NO_DETAILS, true));
     rig.tell(|n| (n.busy, n.progress, n.loses) = (true, Progress::Percent(40), "JPEG keeps 8 of the 14 bits, and no transparency.".into()));
-    for id in [id::NO_LOCATION, id::NO_DETAILS] {
-        rig.panel.host.tree.node_mut(id).unwrap().shown = true;
-    }
-    rig.panel.host.settle();
     compare_in("tools/panel", &rig.drawn(), rig.shown.panel, "saving_96");
 }
 
@@ -1034,12 +1052,11 @@ fn a_dragged_box_moves_no_control() {
     assert!(high(&rig) > 0 && high(&rig) < was);
 }
 
-/// The two ticks of 6.4, which nobody sees yet: without all details there is no
-/// location either.
+/// The two ticks of 6.4: without all details there is no location either.
 #[test]
 fn details_can_be_left_out() {
     let mut rig = Rig::cropping(id::PRINT);
-    assert!(!rig.node(id::NO_LOCATION).shown && !rig.node(id::NO_DETAILS).shown);
+    assert!(rig.node(id::NO_LOCATION).shown && rig.node(id::NO_DETAILS).shown);
     let said = |rig: &Rig| [id::NO_LOCATION, id::NO_DETAILS].map(|id| (rig.node(id).control.clone(), rig.node(id).enabled));
     let tick = |on| Control::Tick { on };
     rig.panel.act(Change::Ticked(id::NO_DETAILS, true));
@@ -1060,7 +1077,7 @@ fn details_can_be_left_out() {
 fn tab_goes_through_all_and_out() {
     let mut all = [
         id::PRINT, id::SIZE, id::SWAP_PRINT, id::WIDTH, id::HEIGHT, id::PPI, id::CROP, id::LARGEST, id::CENTRE, id::ANGLE, id::LEVEL,
-        id::THIRDS, id::SAFE, id::FORMAT, id::QUALITY, id::COLOUR, id::ABOUT, id::PREVIEW, id::EXPORT_NOW,
+        id::THIRDS, id::SAFE, id::FORMAT, id::QUALITY, id::COLOUR, id::ABOUT, id::NO_LOCATION, id::NO_DETAILS, id::PREVIEW, id::EXPORT_NOW,
     ];
     for mods in [NONE, SHIFT] {
         let mut rig = Rig::cropping(id::PRINT);
@@ -1286,7 +1303,7 @@ fn its_settings_come_back() {
     let new = read(&[("export", bad.to_vec())]);
     let old = read(&[]);
     assert_eq!(values(&new), values(&old));
-    assert!(!new.panel.model.no_location && !new.panel.model.no_details);
+    assert_eq!((new.panel.model.no_location, new.panel.model.no_details), (!KEEP_LOCATION, false));
 }
 
 // ------------------------------------------------------------------ anything at all

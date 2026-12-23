@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dfv_engine::{Frame, Header, Store};
 
@@ -89,6 +89,8 @@ pub enum News {
     /// Another picture has been asked for; or it was, and can't be had
     /// (`Desk::opening`). That it is there is `Picture`.
     Opening,
+    /// `Desk::tool_open` has changed. (Told to the tools that came with the picture.)
+    Tools,
     /// `Showing::stand_in` says `ForGood` from now on.
     StandIn,
     /// The canvas or the panel has another size, or the window is back from
@@ -163,9 +165,15 @@ pub trait Tool {
     fn draw(&mut self, buf: &mut BackBuffer, part: Rect, shown: &Shown);
 
     /// The pixels to show in place of the picture's own (a film's frame), as
-    /// many, RGB. When they are others: `Desk::redraw_frame`.
+    /// many, RGB. Where they are others than before: `Desk::redraw_frame`.
     fn frame(&self) -> Option<&[u8]> {
         None
+    }
+
+    /// Of the tool that plays the picture: there is no film after all. When
+    /// that has turned out: `Desk::retell`.
+    fn still(&self) -> bool {
+        false
     }
 
     /// The arrows over the canvas stay away.
@@ -270,9 +278,10 @@ pub trait Tool {
 /// What a tool wants of the viewer: the calls of `Desk` by their names.
 pub enum Want {
     Redraw(Rect),
-    RedrawFrame,
+    RedrawFrame(Rect),
     Relayout,
     Say(Option<String>),
+    Retell,
     Progress(Progress),
     Focus(bool),
     Open(PathBuf),
@@ -294,6 +303,11 @@ pub struct Desk<'a> {
     /// Another picture has been asked for and isn't there yet: no time to start
     /// a save or a preview of this one (1.1.0's `can_save_now`).
     pub opening: bool,
+    /// Another tool is open beside this one, not counting those that came with
+    /// the picture: a crop, an export, a preview, or Python's.
+    pub tool_open: bool,
+    /// What is drawn goes over the network (`remote`).
+    pub remote: bool,
     /// The keyboard is the panel's, not the picture's.
     pub in_panel: bool,
     /// What tools have given for window.ini since the start.
@@ -311,9 +325,10 @@ impl Desk<'_> {
         self.wants.push(Want::Redraw(part));
     }
 
-    /// `Tool::frame` gives other pixels than before.
-    pub fn redraw_frame(&mut self) {
-        self.wants.push(Want::RedrawFrame);
+    /// `Tool::frame` gives other pixels than before in `part`, which is in the
+    /// picture's pixels: what of the canvas shows them is drawn, no more.
+    pub fn redraw_frame(&mut self, part: Rect) {
+        self.wants.push(Want::RedrawFrame(part));
     }
 
     /// `Tool::panel` gives another width than before, or none any more.
@@ -324,6 +339,11 @@ impl Desk<'_> {
     /// The status line; None: the hint again.
     pub fn say(&mut self, text: Option<String>) {
         self.wants.push(Want::Say(text));
+    }
+
+    /// The status line as after the picture's load.
+    pub fn retell(&mut self) {
+        self.wants.push(Want::Retell);
     }
 
     pub fn progress(&mut self, how_far: Progress) {
@@ -396,7 +416,7 @@ impl Desk<'_> {
 impl Desk<'_> {
     pub fn of_test(shown: Shown) -> Desk<'static> {
         let (win, now) = (Win::default(), Instant::now());
-        Desk { win, now, shown, picture: None, opening: false, in_panel: false, given: &[], ahead: None, wants: Vec::new() }
+        Desk { win, now, shown, picture: None, opening: false, tool_open: false, remote: false, in_panel: false, given: &[], ahead: None, wants: Vec::new() }
     }
 }
 
@@ -441,11 +461,28 @@ pub struct Tools {
     /// Whose progress the status bar shows.
     pub progress: (u32, Progress),
     pub given: Vec<Section>,
+    /// The time as a test has it.
+    #[cfg(test)]
+    pub clock: Option<Instant>,
 }
 
 impl Tools {
     pub fn any(&self) -> bool {
         !self.open.is_empty()
+    }
+
+    pub fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(t) = self.clock {
+            return t;
+        }
+        Instant::now()
+    }
+
+    /// `TOOL_TIMER` ought to have come by now. (The system has it wait while
+    /// other events come, as when the pointer is dragged.)
+    pub fn overdue(&self) -> bool {
+        self.armed.is_some_and(|t| self.now() > t + Duration::from_millis(16))
     }
 
     /// One of them has the pointer, though it may have gone meanwhile.
@@ -468,6 +505,10 @@ impl Tools {
 
     pub fn draw(&self) -> bool {
         self.has(|t| t.draws())
+    }
+
+    pub fn still(&self) -> bool {
+        self.has(|t| t.still())
     }
 
     pub fn hide_arrows(&self) -> bool {

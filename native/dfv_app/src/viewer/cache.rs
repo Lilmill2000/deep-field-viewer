@@ -1247,7 +1247,6 @@ mod tests {
     /// The worker's own pass over a folder of HEIC files, no window: only
     /// the file ahead is opened and kept; on a weak PC's one step too.
     #[test]
-    #[cfg_attr(not(windows), ignore = "HEIC comes there with F11")]
     fn a_pass_takes_the_heic_ahead_and_no_other() {
         let data = std::env::var_os("DFV_BENCH_DATA").map(PathBuf::from);
         let data = data.unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../dfv-bench-data"));

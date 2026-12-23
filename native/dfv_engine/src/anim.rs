@@ -19,8 +19,10 @@ use std::sync::atomic::AtomicI32;
 
 use crate::budget::Budget;
 use crate::error::Error;
+use crate::mapped::Mapped;
 use crate::messages;
-use crate::small::{nsgif, webp};
+use crate::small::nsgif::GifFrames;
+use crate::small::webp::WebpFrames;
 use crate::sniff::Kind;
 use crate::work::panic_error;
 use crate::RAM_SHARE;
@@ -106,16 +108,27 @@ pub trait Frames: Send {
 /// kind whose frames aren't read yet). Nothing is drawn yet, and the canvas
 /// not taken; one that wouldn't fit in `budget` is refused.
 pub fn open(path: &Path, kind: Kind, budget: Budget) -> Result<Option<Box<dyn Frames>>, Error> {
+    opened(kind, budget, |name| Mapped::open(path, budget.ram, name))
+}
+
+/// The same of a file read into memory (it is not in `budget`). While one is
+/// mapped, Windows lets nobody put it in the recycle bin or write a shorter
+/// one over it, and a drive that goes away ends the program.
+pub fn open_bytes(file: Vec<u8>, kind: Kind, budget: Budget) -> Result<Option<Box<dyn Frames>>, Error> {
+    opened(kind, budget, |_| Ok(Mapped::from_vec(file)))
+}
+
+fn opened(kind: Kind, budget: Budget, file: impl FnOnce(&str) -> Result<Mapped, Error>) -> Result<Option<Box<dyn Frames>>, Error> {
     fn boxed<S: Source + 'static>(source: S) -> Box<dyn Frames> {
         Box::new(Reader { source, failed: None })
     }
     // (A panic here would be the player's thread's end.)
-    catch_unwind(|| match kind {
-        Kind::Gif => Ok(nsgif::frames(path, budget)?.map(boxed)),
-        Kind::Webp => Ok(webp::frames(path, budget)?.map(boxed)),
+    let read = AssertUnwindSafe(|| match kind {
+        Kind::Gif => Ok(GifFrames::read(file("GIF")?, budget)?.map(boxed)),
+        Kind::Webp => Ok(WebpFrames::read(file("WebP")?, budget)?.map(boxed)),
         _ => Ok(None),
-    })
-    .unwrap_or_else(|p| Err(panic_error(p)))
+    });
+    catch_unwind(read).unwrap_or_else(|p| Err(panic_error(p)))
 }
 
 // -----------------------------------------------------------------------------

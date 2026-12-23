@@ -19,23 +19,13 @@ dfv_core = { path = ".." }
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
 
-# The window on Linux and macOS (P6-L1, PHASE6_DESIGN 4.2). Linux: X11 and
-# Wayland, whose libraries are all looked for when the program runs, not when
-# it is linked; the title bar GNOME leaves to the program has no words in it
-# (they would need a font before the first picture).
+# The window's words on Linux (P6-L2). `os/text_linux.rs` finds the letters and
+# draws the glyphs with swash (Apache-2.0 or MIT, published 2026-12-14) and has
+# harfrust, HarfBuzz in Rust (MIT, published 2026-11-27), say where they stand:
+# swash's own rules get Indian letters wrong. (P6-F7's usvg brings it, too.)
 [target.'cfg(target_os = "linux")'.dependencies]
-winit = { version = "=0.31.0-beta.5", default-features = false, features = ["x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
-softbuffer = { version = "=0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
-# What winit doesn't say of the screens (os/linux.rs), over its own connections:
-# the crates it talks to them with, in the versions it has.
-wayland-client = { version = "=0.31.15", default-features = false }
-wayland-protocols = { version = "=0.32.13", default-features = false, features = ["client", "unstable"] }
-x11rb = { version = "=0.14.0", default-features = false, features = ["allow-unsafe-code", "dl-libxcb", "randr"] }
-sctk-adwaita = { version = "=0.12.0", default-features = false }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-winit = { version = "=0.31.0-beta.5", default-features = false }
-softbuffer = { version = "=0.4.8", default-features = false }
+swash = "=0.2.11"
+harfrust = "=0.16.2"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "=0.101.0"            # the version already in the lock (dfv_engine's)
@@ -67,4 +57,35 @@ features = [
     "Win32_System_Pipes",               # CreateNamedPipeW, ConnectNamedPipe, DisconnectNamedPipe
     "Win32_System_IO",                  # OVERLAPPED (in ConnectNamedPipe's signature)
     "Win32_Security",                   # SECURITY_ATTRIBUTES (in CreateNamedPipeW's signature)
+]
+
+# The questions on Linux and macOS (P6-L4), nothing that winit doesn't bring
+# (each in a table of its own, so that these lines stand apart from winit's).
+# Linux: the window's name for the portal's dialog on Wayland (xdg-foreign); the
+# library is looked for when the program runs, as winit has it. The portal itself
+# is asked over a D-Bus client of our own (viewer/os/dialogs/bus.rs).
+[target.'cfg(target_os = "linux")'.dependencies.wayland-client]
+version = "=0.31.15"
+[target.'cfg(target_os = "linux")'.dependencies.wayland-backend]
+version = "=0.3.17"
+features = ["client_system", "dlopen"]
+[target.'cfg(target_os = "linux")'.dependencies.wayland-protocols]
+version = "=0.32.13"
+features = ["client", "unstable"]
+
+# macOS: AppKit's panels, and NSWorkspace.
+[target.'cfg(target_os = "macos")'.dependencies.objc2]
+version = "=0.6.5"
+[target.'cfg(target_os = "macos")'.dependencies.block2]
+version = "=0.6.2"
+[target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
+version = "=0.3.2"
+default-features = false
+features = ["std", "NSArray", "NSGeometry", "NSString", "NSURL", "objc2-core-foundation"]
+[target.'cfg(target_os = "macos")'.dependencies.objc2-app-kit]
+version = "=0.3.2"
+default-features = false
+features = [
+    "std", "block2", "objc2-core-foundation", "NSResponder", "NSView", "NSWindow", "NSPanel", "NSControl",
+    "NSSavePanel", "NSOpenPanel", "NSButton", "NSPopUpButton", "NSAlert", "NSApplication", "NSWorkspace",
 ]

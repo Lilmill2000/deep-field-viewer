@@ -31,7 +31,9 @@
 //! to no item is Bad as well (libheif refuses the file).
 //!
 //! A sequence (`avis`) has its pictures in tracks instead: [`tracks`] gives
-//! each track's first picture (P5-3). The writer comes with AVIF export (P5-11).
+//! each track's first picture (P5-3).
+//!
+//! And the writer of AVIF export (P5-11): [`still_av1`].
 
 use std::collections::HashMap;
 use std::fmt;
@@ -974,6 +976,117 @@ fn hvcc(b: &mut Body) -> Result<HvcC, Bad> {
         }
     }
     Ok(HvcC { chroma_format, bit_depth_luma, bit_depth_chroma, length_size, nal_units })
+}
+
+/// A still AV1 picture to be written: the boxes libheif 1.23.7 writes for
+/// Python (measured 2026-12-22), in its order.
+pub struct StillAv1<'a> {
+    pub width: u32,
+    pub height: u32,
+    /// The encoder's bytes: a sequence header and a frame.
+    pub frame: &'a [u8],
+    /// With a profile there is no `nclx`, which libheif leaves out then.
+    pub icc: Option<&'a [u8]>,
+    /// Primaries, transfer and matrix, of the full range.
+    pub nclx: [u16; 3],
+    /// The bytes of the Exif item, which follows the frame.
+    pub exif: usize,
+    /// Those of XMP's, which follows that; 0: there is none.
+    pub xmp: usize,
+}
+
+/// The file up to the frame. None when the file would pass 4 GB.
+pub fn still_av1(p: &StillAv1) -> Option<Vec<u8>> {
+    fn boxed(kind: &FourCc, parts: &[&[u8]]) -> Vec<u8> {
+        let size = 8 + parts.iter().map(|p| p.len()).sum::<usize>();
+        [&(size as u32).to_be_bytes(), &kind[..]].iter().chain(parts).copied().collect::<Vec<_>>().concat()
+    }
+    // (Version and flags first.)
+    fn full(kind: &FourCc, version: u8, flags: u8, parts: &[&[u8]]) -> Vec<u8> {
+        let head = [version, 0, 0, flags];
+        boxed(kind, &[&[&head[..]], parts].concat())
+    }
+    let colour = match p.icc {
+        Some(icc) => boxed(b"colr", &[b"rICC", icc]),
+        None => {
+            let [a, b, c] = p.nclx.map(u16::to_be_bytes);
+            boxed(b"colr", &[b"nclx", &a, &b, &c, &[0x80]])
+        }
+    };
+    let (width, height) = (p.width.to_be_bytes(), p.height.to_be_bytes());
+    let properties = boxed(
+        b"ipco",
+        &[
+            &boxed(b"av1C", &[&av1c(p.frame)]),
+            &colour,
+            &full(b"ispe", 0, 0, &[&width, &height]),
+            &full(b"pixi", 0, 0, &[&[3, 8, 8, 8]]),
+        ],
+    );
+    let of_xmp = |what: Vec<u8>| if p.xmp > 0 { what } else { Vec::new() };
+    let items = if p.xmp > 0 { 3 } else { 2 };
+    // Item 1 has all four, the first of them essential.
+    let of_item = full(b"ipma", 0, 0, &[&1u32.to_be_bytes(), &[0, 1, 4, 0x81, 2, 3, 4]]);
+    let meta = |at: u32| {
+        let part = |id: u8, at: u32, size: usize| {
+            [&[0, id, 0, 0][..], &at.to_be_bytes(), &[0, 1, 0, 0, 0, 0], &(size as u32).to_be_bytes()].concat()
+        };
+        let exif = at.wrapping_add(p.frame.len() as u32);
+        full(
+            b"meta",
+            0,
+            0,
+            &[
+                &full(b"hdlr", 0, 0, &[&[0; 4], b"pict", &[0; 13]]),
+                // Places and sizes of 4 bytes: an item's own, its one part's in it.
+                &full(
+                    b"iloc",
+                    0,
+                    0,
+                    &[
+                        &[0x44, 0x40, 0, items],
+                        &part(1, at, p.frame.len()),
+                        &part(2, exif, p.exif),
+                        &of_xmp(part(3, exif.wrapping_add(p.exif as u32), p.xmp)),
+                    ],
+                ),
+                // (The Exif item is hidden, and so is XMP's.)
+                &full(
+                    b"iinf",
+                    0,
+                    0,
+                    &[
+                        &[0, items],
+                        &full(b"infe", 2, 0, &[&[0, 1, 0, 0], b"av01", &[0]]),
+                        &full(b"infe", 2, 1, &[&[0, 2, 0, 0], b"Exif", &[0]]),
+                        &of_xmp(full(b"infe", 2, 1, &[&[0, 3, 0, 0], b"mime", &[0], b"application/rdf+xml\0"])),
+                    ],
+                ),
+                &full(b"pitm", 0, 0, &[&[0, 1]]),
+                &boxed(b"iprp", &[&properties, &of_item]),
+                &full(b"iref", 0, 0, &[&boxed(b"cdsc", &[&[0, 2, 0, 1, 0, 1]]), &of_xmp(boxed(b"cdsc", &[&[0, 3, 0, 1, 0, 1]]))]),
+            ],
+        )
+    };
+    let data = p.frame.len() + p.exif + p.xmp;
+    let start = boxed(b"ftyp", &[b"avif", &[0; 4], b"mif1", b"avif", b"miaf"]);
+    let at = start.len() + meta(0).len() + 8;
+    u32::try_from(at as u64 + data as u64).ok()?;
+    let data = ((8 + data) as u32).to_be_bytes();
+    Some([start, meta(at as u32), data.to_vec(), b"mdat".to_vec()].concat())
+}
+
+/// `av1C` for a still picture of 8 bits, 4:4:4, whose level stands in the
+/// first bytes of its sequence header.
+fn av1c(frame: &[u8]) -> [u8; 4] {
+    // A temporal delimiter (12 00), the header's own two bytes, then the
+    // profile (3 bits), two that say "still", and the level.
+    let (profile, level) = match frame {
+        [0x12, 0, 0x0A, _, a, b, ..] if a & 0x18 == 0x18 => (a >> 5, (a & 7) << 2 | b >> 6),
+        _ => (1, 31),
+    };
+    // (Nothing in a 4:4:4 stream says where chroma lies: together, 2.)
+    [0x81, profile << 5 | level, 2, 0]
 }
 
 #[cfg(test)]

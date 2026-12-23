@@ -24,7 +24,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use dfv_engine::export::geometry::View;
-use dfv_engine::export::{self, formats, jpeg, jxl, png, tiff, Refusal, Request};
+use dfv_engine::export::{self, avif, formats, jpeg, jxl, png, tiff, webp, Refusal, Request};
+use dfv_engine::meta::Meta;
 use dfv_engine::{Budget, Frame, Store};
 
 /// 31 JPEG strips of 112 rows at this width: every strip is counted (32 or
@@ -110,6 +111,8 @@ enum Phase {
     TiffStrips,
     PngWrite,
     JxlWrite,
+    WebpWrite,
+    AvifWrite,
 }
 
 /// One writer run with a watcher: whether the stop came in `phase` (false:
@@ -121,6 +124,8 @@ fn writer_once(phase: Phase, d: &Path) -> bool {
     let mut times = jpeg::Times::default();
     let when = match phase {
         Phase::JpegCounting => None,
+        // (Its bytes come at the end, all at once.)
+        Phase::AvifWrite => None,
         // (BufWriter's 1 MiB: the file grows only once strips are written.)
         _ => Some(MIB),
     };
@@ -130,6 +135,8 @@ fn writer_once(phase: Phase, d: &Path) -> bool {
         }
         Phase::TiffStrips => tiff::write(&part, &v, None, 300.0, THREADS, formats::TIFF_CLASSIC_MAX, &cancel),
         Phase::PngWrite => png::write(&part, &v, None, 300.0, THREADS, &cancel),
+        Phase::WebpWrite => webp::write(&part, &v, webp::Settings::new(90, false), webp::Tags { icc: None, ppi: 300.0, meta: &Meta::NONE }, THREADS, &cancel).map(|()| fs::metadata(&part).unwrap().len()),
+        Phase::AvifWrite => avif::write(&part, &v, avif::Settings::new(90, false), webp::Tags { icc: None, ppi: 300.0, meta: &Meta::NONE }, THREADS, &cancel).map(|()| fs::metadata(&part).unwrap().len()),
         Phase::JxlWrite => jxl::write(&part, &v, jxl::Settings::new(90, false), THREADS, 64 << 30, &cancel).map(|()| fs::metadata(&part).unwrap().len()),
     });
     match r {
@@ -151,7 +158,8 @@ fn writer_once(phase: Phase, d: &Path) -> bool {
                     assert!(times.count_ms.is_some(), "the counting ended before strips were written");
                     seen.unwrap() >= MIB
                 }
-                Phase::TiffStrips | Phase::PngWrite | Phase::JxlWrite => seen.unwrap() >= MIB,
+                Phase::TiffStrips | Phase::PngWrite | Phase::JxlWrite | Phase::WebpWrite => seen.unwrap() >= MIB,
+                Phase::AvifWrite => true,
             }
         }
         Err(other) => panic!("{phase:?}: {other:?}"),
@@ -188,6 +196,16 @@ fn cancelled_during_the_png_write() {
 #[test]
 fn cancelled_during_the_jpeg_xl_write() {
     writer_phase(Phase::JxlWrite);
+}
+
+#[test]
+fn cancelled_during_the_webp_write() {
+    writer_phase(Phase::WebpWrite);
+}
+
+#[test]
+fn cancelled_during_the_avif_write() {
+    writer_phase(Phase::AvifWrite);
 }
 
 // -- end to end, through export ---------------------------------------------------
@@ -240,7 +258,7 @@ fn ext(key: &str) -> &'static str {
 #[test]
 fn cancelled_before_the_start() {
     let d = scratch("before");
-    for key in ["jpeg", "png", "tiff", "jxl"] {
+    for key in ["jpeg", "png", "tiff", "jxl", "webp", "avif"] {
         for overlap in [false, true] {
             // A new file, and one over an old file.
             for old in [false, true] {
@@ -268,7 +286,7 @@ fn cancelled_part_way_through_export() {
     let d = scratch("export");
     // The picture held whole (no following): count, then strips; the TIFF
     // strips; the PNG and JPEG XL writes. Then those that follow the load.
-    let cases: [(&str, bool, When); 8] = [
+    let cases: [(&str, bool, When); 12] = [
         ("jpeg", false, None),
         ("jpeg", false, Some(MIB)),
         ("tiff", false, Some(MIB)),
@@ -277,6 +295,10 @@ fn cancelled_part_way_through_export() {
         ("tiff", true, Some(MIB)),
         ("jxl", false, Some(MIB)),
         ("jxl", true, Some(MIB)),
+        ("webp", false, Some(MIB)),
+        ("webp", true, Some(MIB)),
+        ("avif", false, None),
+        ("avif", true, None),
     ];
     for (key, overlap, when) in cases {
         let out = d.join(format!("out{}", ext(key)));

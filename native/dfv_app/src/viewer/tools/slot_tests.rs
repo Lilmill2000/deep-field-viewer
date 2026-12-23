@@ -46,13 +46,13 @@ pub struct State {
     busy: bool,
     /// The window may not close.
     stays: bool,
-    hint: Option<String>,
+    pub hint: Option<String>,
     button: Option<Act>,
     frame: Option<Vec<u8>>,
     cursor: Option<Cursor>,
     hides_arrows: bool,
     popup: bool,
-    draws: bool,
+    pub draws: bool,
     /// It halves the picture's brightness; its panel is of one colour.
     drawn: Vec<Rect>,
     panel: [u8; 3],
@@ -1096,7 +1096,7 @@ fn a_tool_with_the_pictures_pixels() {
     v.app(|a| a.change_view(|v, g| *v = View::fitted(g)));
     quiet(&v);
     s.borrow_mut().frame = Some(GREEN.repeat(2000 * 1000));
-    next(&s, |d| d.redraw_frame());
+    next(&s, |d| d.redraw_frame(Rect { x: 0, y: 0, w: 2000, h: 1000 }));
     let part = v.app(|a| {
         a.tools_tick(false);
         let c = a.layout.canvas;
@@ -1105,13 +1105,18 @@ fn a_tool_with_the_pictures_pixels() {
         (c, r)
     });
     let (c, parts) = part;
-    let [Some(r)] = &parts[..] else { panic!("{parts:?}") };
-    assert!(r.x == c.x + 10 && r.w == c.w - 20 && r.h <= c.w / 2 && r.y > c.y, "{r:?} of {c:?}");
+    // (And the status line: the pointer lies over a pixel that is another now.)
+    let [Some(r), Some(status)] = &parts[..] else { panic!("{parts:?}") };
+    assert_eq!(*status, layout(&v).status);
+    let label = v.app(|a| a.chrome.texts.pixel.clone());
+    assert!(label.contains("20, 180, 60") || label.contains("20 180 60"), "{label}");
+    // (A pixel more all around, for the rounding.)
+    assert!(r.x == c.x + 9 && r.w == c.w - 18 && r.h <= c.w / 2 && r.y > c.y, "{r:?} of {c:?}");
     quiet(&v);
     assert_eq!((v.colour_at(x, y), v.colour_at(2, y)), (GREEN, CANVAS));
     // Not as many pixels as the picture has: not shown.
     s.borrow_mut().frame = Some(vec![0; 30]);
-    next(&s, |d| d.redraw_frame());
+    next(&s, |d| d.redraw_frame(Rect { x: 0, y: 0, w: 2000, h: 1000 }));
     message(win, Msg::Tool);
     assert_eq!(v.colour_at(x, y), RED);
     // It goes with its picture; the other tool stays, and hears of the new one.

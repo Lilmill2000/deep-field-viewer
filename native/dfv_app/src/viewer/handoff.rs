@@ -590,6 +590,7 @@ impl App {
             Ok(pid) => {
                 self.handoff = Some(Child { kind: Kind::Attach { tool }, seq, pid, ready: false, section: Some(section), ready_event: ready_name });
                 self.handoffs_started += 1;
+                self.tell_beside();
                 true
             }
             Err(code) => {
@@ -722,6 +723,7 @@ impl App {
             }
             (Kind::Fallback { .. }, true) => {}
         }
+        self.tell_beside();
         self.refresh_chrome(false);
         true
     }

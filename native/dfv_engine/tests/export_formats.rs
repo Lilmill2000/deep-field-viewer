@@ -359,3 +359,51 @@ fn jpeg_xl_needs_what_it_was_measured_to_take() {
     // A large picture is no longer refused for 2.3 times its size.
     assert_eq!(formats::check_memory(jxl, 12000, 9000, false, 4, 1 << 30).unwrap(), 4);
 }
+
+/// The same for AVIF and WebP, on 1 or 2, 8 and 32 threads: never less than
+/// measured, and at most 15% more, but for what those under 5 megapixels and long
+/// thin ones leave unused. The most of any kind: of WebP with loss a JPEG, which
+/// is saved while it loads; without, 16 colours at random, a photo or noise; of
+/// AVIF text, a drawing, or an even slope, which libaom takes for a screen and
+/// keeps more of.
+#[test]
+fn webp_and_avif_need_what_they_were_measured_to_take() {
+    const NONE: [u32; 3] = [0; 3];
+    for (key, w, h, lossy, lossless) in [
+        ("webp", 300u64, 200u64, [4, 4, 4], [5, 5, 5]),
+        ("webp", 1000, 700, [9, 9, 9], [18, 18, 18]),
+        ("webp", 1920, 1080, [17, 18, 18], [47, 47, 47]),
+        ("webp", 2600, 1700, [30, 31, 32], [75, 75, 75]),
+        ("webp", 3264, 2448, [49, 49, 52], [130, 131, 131]),
+        ("webp", 15000, 600, [48, 52, 53], NONE),
+        ("webp", 5202, 3464, [103, 103, 104], [303, 303, 303]),
+        ("webp", 10404, 6928, [374, 379, 379], [1199, 1199, 1200]),
+        ("webp", 11800, 8500, [520, 520, 521], [1664, 1664, 1664]),
+        ("avif", 300, 200, [10, 13, 19], [9, 12, 18]),
+        ("avif", 1000, 700, [40, 46, 60], [32, 46, 67]),
+        ("avif", 1920, 1080, [76, 81, 104], [73, 88, 127]),
+        ("avif", 2600, 1700, [152, 157, 180], [147, 160, 212]),
+        ("avif", 3264, 2448, [262, 267, 289], [250, 263, 312]),
+        ("avif", 3840, 2160, [269, 273, 296], [253, 267, 318]),
+        ("avif", 100, 15000, [116, 121, 131], [92, 100, 110]),
+        ("avif", 15000, 100, [105, 110, 113], [81, 87, 91]),
+        ("avif", 15000, 600, [434, 441, 462], [294, 310, 357]),
+        ("avif", 1070, 4000, [208, 210, 234], [145, 152, 207]),
+        ("avif", 5202, 3464, [578, 578, 597], [546, 562, 618]),
+        ("avif", 11800, 8500, [3055, 3063, 3087], [2897, 2958, 3091]),
+    ] {
+        for (without, measured) in [(false, lossy), (true, lossless)] {
+            for (n, took) in [2, 8, 32].into_iter().zip(measured).filter(|_| measured != NONE) {
+                let (says, took) = (fmt(key).working_memory_of(w, h, without, n) / 1e6, took as f64);
+                let what = format!("{key} {w}x{h}, {n} threads, lossless {without}: {says} for {took}");
+                assert!(says >= took, "{what}");
+                let unused = match (w * h, w.min(h)) {
+                    (_, 0..200) => 37.0, // (many threads, and no work for them)
+                    (0..5_000_000, _) | (_, 0..1000) => 12.0,
+                    _ => 0.0,
+                };
+                assert!(says < 1.15 * took + unused, "{what}");
+            }
+        }
+    }
+}

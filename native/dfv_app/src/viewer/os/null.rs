@@ -2,8 +2,8 @@
 //! was given to show, and the tests post events to the viewer and look at its
 //! back buffer. A second window (`Win::second`) is one of these too: `run`
 //! serves it with the viewer's own, and a test tells it of the pointer and the
-//! keys with `hear`.
-#![allow(dead_code)] // (not all of it has a test yet)
+//! keys with `hear`. Linux and macOS compile with it until L1.
+#![allow(dead_code)] // (not all of it has a test yet; elsewhere than on Windows until L1)
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -56,6 +56,8 @@ pub struct Seen {
     /// canvas, before the first frame.
     pub shown: Option<Vec<u8>>,
     pub paints: u32,
+    /// `shown` isn't kept: for a measurement, which that would be part of.
+    pub blind: bool,
     pub title: String,
     pub cursor: Cursor,
     pub captured: bool,
@@ -77,6 +79,12 @@ pub struct Seen {
     /// The questions asked, and the answers the test has put ready.
     pub asked: Vec<Ask>,
     pub answers: VecDeque<Answer>,
+    /// The answer to a question that was answered with `Later`; how often the
+    /// viewer gave one up.
+    pub late: Option<Answer>,
+    pub given_up: u32,
+    /// Linux, macOS: the questions go to the system's own dialogs.
+    pub real: bool,
     /// What `App::modal` was during the last question; None: a handler had
     /// the viewer's state, and no question may be asked from one.
     pub modal: Option<bool>,
@@ -132,6 +140,11 @@ impl Win {
     /// Look at what it was asked, or change what it is.
     pub fn seen<R>(self, f: impl FnOnce(&mut Seen) -> R) -> R {
         f(windows().get_mut(&self.0).expect("a window made by `open`"))
+    }
+
+    /// Whether it is a window that hasn't gone.
+    pub fn there(self) -> bool {
+        windows().get(&self.0).is_some_and(|s| !s.closed)
     }
 
     fn note(self, f: impl FnOnce(&mut Seen)) {
@@ -438,6 +451,12 @@ impl Win {
         self.queue(Posted::Close);
     }
 
+    /// What the system's dialogs are to stand over.
+    #[cfg(unix)]
+    pub fn owner(self) -> super::dialogs::Owner {
+        super::dialogs::Owner::None
+    }
+
     /// How much of the screen the window is on a window may fill (all but
     /// the taskbar), in pixels.
     pub fn screen(self) -> (i32, i32) {
@@ -570,6 +589,9 @@ impl Paint {
     /// top of it: only in the parts to be painted, as a system clips it. (A
     /// part forgotten keeps what it showed; in a new size it is black.)
     pub fn show(&self, buf: &BackBuffer, over: &[(Rect, Vec<u8>)]) {
+        if self.win.seen(|s| s.blind) {
+            return;
+        }
         let mut all = buf.copy_rect(Rect { x: 0, y: 0, w: buf.w, h: buf.h });
         for (r, px) in over {
             for y in 0..r.h as usize {
@@ -636,6 +658,11 @@ pub fn give_way() {
     super::linux::give_way();
 }
 
+/// Folders of this name are the tests' memory sticks.
+pub fn may_go_away(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str() == "stick")
+}
+
 /// This thread goes before the others from now on, or no longer. (Off Windows
 /// only an administrator may ask for that; their schedulers let a thread that
 /// has slept go first.)
@@ -657,11 +684,11 @@ pub fn loaded_modules() -> Vec<String> {
 pub fn ask(win: Win, question: &Ask) -> Answer {
     let mut answer = Answer::Cancelled;
     let modal = with_app(|a| a.modal);
-    let mut runs = false;
+    let (mut real, mut runs) = (false, false);
     win.note(|s| {
         s.modal = modal;
         s.asked.push(question.clone());
-        runs = s.box_runs;
+        (real, runs) = (s.real, s.box_runs);
     });
     if runs {
         // (A timer may be due again and again: no longer than that.)
@@ -676,7 +703,42 @@ pub fn ask(win: Win, question: &Ask) -> Answer {
             answer = a;
         }
     });
+    #[cfg(unix)]
+    if real {
+        return super::dialogs::ask(win, question);
+    }
     answer
+}
+
+/// What came of a question that was answered with `Later`.
+#[cfg(test)]
+pub fn answer(win: Win) -> Option<Answer> {
+    #[cfg(unix)]
+    if win.seen(|s| s.real) {
+        return super::dialogs::answer(win);
+    }
+    win.seen(|s| s.late.take())
+}
+
+/// What is open is a file dialog: here the last question asked, unless it is a box.
+#[cfg(test)]
+pub fn file_dialog(win: Win) -> bool {
+    #[cfg(unix)]
+    if win.seen(|s| s.real) {
+        return super::dialogs::file_dialog(win);
+    }
+    win.seen(|s| matches!(s.asked.last(), Some(Ask::Open { .. } | Ask::Save { .. })))
+}
+
+#[cfg(test)]
+pub fn give_up(win: Win) {
+    win.seen(|s| s.given_up += 1);
+    #[cfg(unix)]
+    if win.seen(|s| s.real) {
+        return super::dialogs::give_up(win);
+    }
+    win.seen(|s| s.late = Some(Answer::Cancelled));
+    win.post(Msg::Tool);
 }
 
 /// What was to be started outside the viewer, by all tests: each looks for its
@@ -692,8 +754,10 @@ pub static STARTED: Mutex<Vec<Started>> = Mutex::new(Vec::new());
 
 /// (A file that isn't there can't be opened, as with a system's own.)
 fn start(what: fn(PathBuf) -> Started, path: &Path) -> Result<(), String> {
+    // (Looked at first: a test that sees it started may take the file away.)
+    let there = std::fs::metadata(path).map(drop).map_err(|_| "No such file".into());
     STARTED.lock().unwrap_or_else(|p| p.into_inner()).push(what(path.into()));
-    std::fs::metadata(path).map(drop).map_err(|_| "No such file".into())
+    there
 }
 
 pub fn reveal(path: &Path) -> Result<(), String> {

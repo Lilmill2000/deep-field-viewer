@@ -1,0 +1,371 @@
+{
+ "adler2 2.0.1": {
+  "from": [
+   "README.md: This is a fork of the adler crate as the [original](https://github.com/jonas-schievink/adler) has been archived and is no longer updated b"
+  ]
+ },
+ "bit_field 0.10.4": {},
+ "bitflags 2.13.2": {
+  "holders": [
+   "Copyright 2014 The Rust Project Developers"
+  ]
+ },
+ "block2 0.6.2": {
+  "from": [
+   "src/lib.rs: [A fork](https://github.com/microsoft/libobjc2) based on GNUStep's `libobjc2` version 1.8."
+  ]
+ },
+ "bytemuck 1.25.2": {},
+ "byteorder-lite 0.1.0": {
+  "from": [
+   "README.md: This crate is a fork of the `byteorder` crate which sets `#![forbid(unsafe_code)]`. It includes all traits and most methods from the original cr"
+  ]
+ },
+ "cfg-if 1.0.5": {},
+ "crc32fast 1.5.6": {},
+ "crossbeam-deque 0.8.8": {},
+ "crossbeam-epoch 0.9.21": {},
+ "crossbeam-utils 0.8.23": {},
+ "dlib 0.5.3": {},
+ "downcast-rs 1.2.1": {},
+ "either 1.19.0": {},
+ "exr 1.74.3": {
+  "from": [
+   "src/math.rs: taken from https://github.com/openexr/openexr/blob/master/OpenEXR/IlmImf/ImfTiledMisc.cpp TODO does rust std not provide this?",
+   "src/math.rs: calculations inspired by https://github.com/AcademySoftwareFoundation/openexr/blob/master/OpenEXR/IlmImf/ImfTiledMisc.cpp",
+   "src/compression/pxr24.rs: This compressor is based on source code that was contributed to OpenEXR by Pixar Animation Studios",
+   "src/compression/rle.rs: inspired by https://github.com/openexr/openexr/blob/master/OpenEXR/IlmImf/ImfRle.cpp",
+   "src/compression/dwa/mod.rs:  DWAB (lossy DCT) compression and decompression, ported from OpenEXRCores internal_dwa_compressor.h and alike.",
+   "src/compression/dwa/discrete_cosine_transform/mod.rs: ported from OpenEXRCore's internal_dwa_simd.h",
+   "src/compression/dwa/lossy_dct/half_float_quantizer.rs: Port of OpenEXR's bit-count based half-float quantizer",
+   "src/compression/dwa/lossy_dct/mod.rs: with (the modified 709 coefficients from OpenEXRCore internal_dwa_simd.h).",
+   "src/compression/piz/mod.rs: based on the PIZ image format, customized for `OpenEXR`. inspired by https://github.com/AcademySoftwareFoundation/openexr/blob/ma",
+   "src/compression/piz/mod.rs: inspired by https://github.com/AcademySoftwareFoundation/openexr/blob/master/OpenEXR/IlmImf/ImfPizCompressor.cpp"
+  ]
+ },
+ "fast_image_resize 5.5.0": {
+  "from": [
+   "src/crop_box.rs: This function based on code of ImageOps.fit() from Pillow package. https://github.com/python-pillow/Pillow/blob/master/src/PIL/ImageOps.py",
+   "src/convolution/optimisations.rs: This code is based on C-implementation from Pillow-SIMD package for Python https://github.com/uploadcare/pillow-simd",
+   "src/convolution/u8x4/avx2.rs: This code is based on C-implementation from Pillow-SIMD package for Python https://github.com/uploadcare/pillow-simd",
+   "src/convolution/u8x4/sse4.rs: This code is based on C-implementation from Pillow-SIMD package for Python https://github.com/uploadcare/pillow-simd"
+  ]
+ },
+ "flashraw 0.7.0": {
+  "carried": [
+   "src/edgeaware/bayer.bin",
+   "src/edgeaware/xtrans.bin"
+  ]
+ },
+ "flashraw-camera-db 0.7.0": {},
+ "flashraw-codecs 0.7.0": {
+  "from": [
+   "src/nikon_he.rs: was based on the MIT-licensed Nikon HE decoder of RAWmakase (Piotr Chmolowski and the RAWmakase contributors, <https://github.com/pch"
+  ]
+ },
+ "flashraw-core 0.7.0": {},
+ "foldhash 0.2.0": {},
+ "font-types 0.12.7": {},
+ "gif 0.14.2": {},
+ "half 2.7.1": {},
+ "harfrust 0.16.2": {
+  "from": [
+   "README.md: HarfRust is a Rust port of [HarfBuzz](https://github.com/harfbuzz/harfbuzz) text shaping engine",
+   "README.md: HarfRust started as a fork of [RustyBuzz](https://docs.rs/rustybuzz) to explore porting from `ttf-parser` to [`read-fonts`](https://docs.rs/read-fonts",
+   "src/lib.rs: Text shaping with a Rust port of [HarfBuzz](https://harfbuzz.github.io/)."
+  ],
+  "holders": [
+   "© 2026 Unicode®, Inc"
+  ]
+ },
+ "lebe 0.5.3": {},
+ "libc 0.2.191": {
+  "from": [
+   "src/macros.rs: Taken from bytemuck, avoids accidentally calling on deref [allow(clippy::unneeded_wildcard_pattern)]",
+   "src/new/common/linux_like/mod.rs: API that primarily comes from Linux but is also used other platforms (e.g",
+   "src/unix/linux_like/mod.rs: adapted from https://github.com/torvalds/linux/blob/8a696a29c6905594e4abf78eaafcb62165ac61f1/rust/kernel/ioctl.rs",
+   "src/unix/linux_like/linux/uclibc/arm/mod.rs: Syscall table is copied from src/unix/notbsd/linux/musl/b32/arm.rs",
+   "src/unix/nuttx/mod.rs: Following definitions are based on NuttX 13.0.0. See https://github.com/apache/nuttx/tree/releases/13.0 for more details."
+  ]
+ },
+ "libloading 0.8.9": {},
+ "libz-rs-sys 0.6.9": {
+  "holders": [
+   "Copyright (C) 1995-2024 Jean-loup Gailly, Mark Adler"
+  ]
+ },
+ "linux-raw-sys 0.12.1": {},
+ "log 0.4.35": {
+  "holders": [
+   "Copyright 2014-2015 The Rust Project Developers",
+   "Copyright 2015 The Rust Project Developers"
+  ]
+ },
+ "miniz_oxide 0.8.9": {
+  "from": [
+   "Readme.md: ates/adler2) crate which features no unsafe code. (a fork of the [adler](https://github.com/jonas-schievink/adler) crate as that crate is archived and no longer maintained.)",
+   "src/inflate/core.rs: Port of inflate coverage tests from zlib-ng https://github.com/Dead2/zlib-ng/blob/develop/test/infcover.c",
+   "src/inflate/core.rs: This was inspired by a similar optimization in zlib, which uses this info to do faster unchecked copies of multiple bytes at a time"
+  ]
+ },
+ "multiversion 0.8.1": {},
+ "num-traits 0.2.19": {
+  "holders": [
+   "Copyright 2013-2014 The Rust Project Developers"
+  ]
+ },
+ "objc2 0.6.5": {
+  "from": [
+   "src/ffi/mod.rs: [A fork](https://github.com/microsoft/libobjc2) based on GNUStep's `libobjc2` version 1.8, with very few user-facing changes."
+  ]
+ },
+ "objc2-app-kit 0.3.2": {},
+ "objc2-core-foundation 0.3.2": {},
+ "objc2-encode 4.1.0": {},
+ "objc2-foundation 0.3.2": {},
+ "once_cell 1.21.4": {
+  "from": [
+   "src/lib.rs: The implementation is based on the [`lazy_static`](https://github.com/rust-lang-nursery/lazy-static.rs/) and [`lazy_cell`](https://github.com/indiv0/la"
+  ]
+ },
+ "quick-error 2.0.1": {},
+ "rayon 1.12.0": {
+  "from": [
+   "src/iter/update.rs: Standard Update adaptor, based on `itertools::adaptors::Update` [must_use = \"iterator adaptors are lazy and do nothing unless consumed\"] [derive(Debug, Cl",
+   "src/slice/sort.rs: This module contains a sorting algorithm based on Orson Peters' pattern-defeating quicksort, published at: <https://github.com/orlp/pdqsort>"
+  ]
+ },
+ "rayon-core 1.13.0": {},
+ "read-fonts 0.47.0": {
+  "from": [
+   "src/collections/int_set/bitset.rs: Port of `hb_bit_set_t::next()`: <https://github.com/harfbuzz/harfbuzz/blob/a69b43c1f/src/hb-bit-set.hh#L696>",
+   "src/model/glyph/color/decycler.rs: Based on `hb_decycler_t` in HarfBuzz (<https://github.com/harfbuzz/harfbuzz/blob/a2ea5d28cb5387f4de2049802474b817be15ad5b/src/hb-",
+   "src/ps/charstring.rs: A few points taken from the test font in <https://github.com/googlefonts/fontations/issues/1581> Inputs and expected values extracted from FreeT",
+   "src/ps/charstring.rs: A few points taken from the test font in <https://github.com/googlefonts/fontations/issues/1581> Inputs and expected values extracted from FreeT",
+   "src/tables/glyf.rs: taken from ttf_parser https://docs.rs/ttf-parser/latest/src/ttf_parser/tables/glyf.rs.html#1-677 Resolves coordinate arrays length.",
+   "src/tables/kern.rs: Kern version 1, format 2 kern table taken from HarfRuzz test font <https://github.com/harfbuzz/harfruzz/blob/b3704a4b51ec045a1acf531a3c4600db4aa55446/tests/fonts/in-ho",
+   "src/tables/name/language.rs: Borrowed from Skia: <https://skia.googlesource.com/skia/+/refs/heads/main/src/sfnt/SkOTTable_name.cpp#98>"
+  ]
+ },
+ "rules": 2,
+ "rustix 1.1.6": {
+  "from": [
+   "src/types.rs: Copied from https://github.com/rust-lang/libc/blob/008f905256d27eb5dd416d0976678ee6c2855554/src/types.rs",
+   "src/weak.rs: been dynamically linked to the library the symbol comes from , but that is currently always the case for things like libpthread/libc.",
+   "src/maybe_polyfill/no_std/mod.rs: All code in this subtree is derived from the standard library and licensed MIT or Apache 2.0 at your option."
+  ]
+ },
+ "ruzstd 0.9.1": {
+  "from": [
+   "src/dictionary/cover.rs: A translation of `COVER_epoch_info_t COVER_computeEpochs()` from facebook/zstd."
+  ]
+ },
+ "scoped-tls 1.0.1": {
+  "holders": [
+   "Copyright 2014-2015 The Rust Project Developers"
+  ]
+ },
+ "simd-adler32 0.3.10": {},
+ "skrifa 0.50.0": {
+  "from": [
+   "src/decycler.rs: This is based on `hb_decycler_t` in HarfBuzz (<https://github.com/harfbuzz/harfbuzz/blob/a2ea5d28cb5387f4de2049802474b817be15ad5b/src/hb-",
+   "src/outline/autohint/style.rs: Roughly based on <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/autofit/afglobal.c",
+   "src/outline/cff/hint.rs: Based on <https://gitlab.freedesktop.org/freetype/freetype/-/blob/80a507a6b8e3d2906ad2c8ba69329bd2fb2a85ef/src/psaux/pshints.c#L3",
+   "src/outline/cff/hint.rs: Based on <https://gitlab.freedesktop.org/freetype/freetype/-/blob/80a507a6b8e3d2906ad2c8ba69329bd2fb2a85ef/src/psaux/pshints.c#L6",
+   "src/outline/cff/hint.rs: Based on <https://gitlab.freedesktop.org/freetype/freetype/-/blob/80a507a6b8e3d2906ad2c8ba69329bd2fb2a85ef/src/psaux/pshints.c#L3",
+   "src/outline/cff/hint.rs: Based on <https://gitlab.freedesktop.org/freetype/freetype/-/blob/80a507a6b8e3d2906ad2c8ba69329bd2fb2a85ef/src/psaux/pshints.c#L8",
+   "src/outline/cff/mod.rs: A few points taken from the test font in <https://github.com/googlefonts/fontations/issues/1581> Inputs and expected values extracted from FreeT",
+   "src/outline/glyf/hint/instance.rs: Deltas are converted from 16.16 to 26.6 See <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/",
+   "src/outline/glyf/hint/math.rs: Based on <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/base/ftcalc.c#L200",
+   "src/outline/glyf/hint/math.rs: Based on <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.",
+   "src/outline/glyf/hint/math.rs: Direct port of <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/base/ftcalc.c#L800",
+   "src/outline/glyf/hint/projection.rs: Based on Compute_Funcs() at <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src",
+   "src/outline/glyf/hint/zone.rs: Based on <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.",
+   "src/outline/glyf/hint/zone.rs: Based on <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.",
+   "src/outline/glyf/hint/zone.rs: Based on <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp."
+  ]
+ },
+ "smallvec 1.16.6": {},
+ "stable_deref_trait 1.2.1": {
+  "holders": [
+   "Copyright 2017 Robert Grosse"
+  ]
+ },
+ "swash 0.2.11": {},
+ "target-features 0.1.6": {},
+ "thiserror 2.0.21": {},
+ "turbojpeg-sys 1.2.0": {},
+ "twox-hash 2.1.5": {},
+ "wayland-backend 0.3.17": {
+  "c": "src/sys/client_impl/log_shim.c"
+ },
+ "wayland-client 0.31.15": {
+  "holders": [
+   "Copyright © 2008-2011 Kristian Høgsberg",
+   "Copyright © 2010-2011 Intel Corporation",
+   "Copyright © 2012-2013 Collabora, Ltd"
+  ]
+ },
+ "wayland-protocols 0.32.13": {
+  "holders": [
+   "Copyright (C) 2015 Marco Martin",
+   "Copyright (C) 2015 Martin Gräßlin",
+   "Copyright (C) 2020 Vlad Zahorodnii",
+   "Copyright (C) 2024 Xaver Hugl",
+   "Copyright 2015-2016 © Red Hat, Inc",
+   "Copyright 2015-2024 © Red Hat, Inc",
+   "Copyright 2016 The Chromium Authors",
+   "Copyright 2017 Intel Corporation",
+   "Copyright 2018 Collabora, Ltd",
+   "Copyright 2018 Mike Blumenkrantz",
+   "Copyright 2018 Red Hat Inc",
+   "Copyright 2018 Samsung Electronics Co., Ltd",
+   "Copyright 2018 The Chromium Authors",
+   "Copyright 2019 Erwin Burema",
+   "Copyright 2019 Sebastian Wick",
+   "Copyright 2020 AMD",
+   "Copyright 2020-2024 Collabora, Ltd",
+   "Copyright 2021 Isaac Freund",
+   "Copyright 2021 Simon Ser",
+   "Copyright 2022 Collabora, Ltd",
+   "Copyright 2022 Red Hat, Inc",
+   "Copyright 2022 Simon Ser",
+   "Copyright 2022-2025 Red Hat, Inc",
+   "Copyright 2023 David Redondo",
+   "Copyright 2023 Simon Ser",
+   "Copyright 2024 Xaver Hugl",
+   "Copyright © 2008-2013 Kristian Høgsberg",
+   "Copyright © 2010-2013 Intel Corporation",
+   "Copyright © 2012, 2013 Intel Corporation",
+   "Copyright © 2013 Jasper St. Pierre",
+   "Copyright © 2013 Rafael Antognolli",
+   "Copyright © 2013-2014 Collabora, Ltd",
+   "Copyright © 2013-2016 Collabora, Ltd",
+   "Copyright © 2014 Jonas Ådahl",
+   "Copyright © 2014, 2015 Collabora, Ltd",
+   "Copyright © 2015 Jason Ekstrand",
+   "Copyright © 2015 Jonas Ådahl",
+   "Copyright © 2015 Martin Gräßlin",
+   "Copyright © 2015 Red Hat Inc",
+   "Copyright © 2015 Samsung Electronics Co., Ltd",
+   "Copyright © 2015, 2016 Jan Arne Petersen",
+   "Copyright © 2015, 2016 Red Hat",
+   "Copyright © 2015, 2021 Red Hat Inc",
+   "Copyright © 2015-2016 Red Hat Inc",
+   "Copyright © 2015-2017 Red Hat Inc",
+   "Copyright © 2015-2017 Samsung Electronics Co., Ltd",
+   "Copyright © 2016 Yong Bakos",
+   "Copyright © 2016, 2023 Red Hat",
+   "Copyright © 2017 Collabora, Ltd",
+   "Copyright © 2017 Red Hat Inc",
+   "Copyright © 2017, 2018 Red Hat, Inc",
+   "Copyright © 2018 Ilia Bozhinov",
+   "Copyright © 2018 NXP",
+   "Copyright © 2018 Purism SPC",
+   "Copyright © 2018 Simon Ser",
+   "Copyright © 2019 Christopher Billington",
+   "Copyright © 2019 Ivan Molodetskikh",
+   "Copyright © 2019 Status Research & Development GmbH",
+   "Copyright © 2020 - 2023 Andri Yngvason",
+   "Copyright © 2020 Aleix Pol Gonzalez",
+   "Copyright © 2020 Carlos Garnacho",
+   "Copyright © 2020 Ilia Bozhinov",
+   "Copyright © 2020 Isaac Freund",
+   "Copyright © 2021 Emmanuel Gil Peyrot",
+   "Copyright © 2021 Simon Ser",
+   "Copyright © 2021 Xaver Hugl",
+   "Copyright © 2021-2023 Andri Yngvason",
+   "Copyright © 2022 Andri Yngvason",
+   "Copyright © 2022 Joshua Ashton",
+   "Copyright © 2022 Kenny Levinsen",
+   "Copyright © 2022 Simon Ser",
+   "Copyright © 2022 Victoria Brekenfeld",
+   "Copyright © 2022 wb9688",
+   "Copyright © 2022 Xaver Hugl",
+   "Copyright © 2023 Carlos Garnacho",
+   "Copyright © 2023 i509VCB",
+   "Copyright © 2023 Valve Corporation",
+   "Copyright © 2023-2024 Matthias Klumpp",
+   "Copyright © 2024 David Edmundson",
+   "Copyright © 2024 Matthias Klumpp",
+   "Copyright © 2024 Neal Gompa",
+   "Copyright © 2024 Simon Ser",
+   "Copyright © 2024 Vlad Zahorodnii",
+   "Copyright © 2024 Xaver Hugl"
+  ]
+ },
+ "wayland-sys 0.31.11": {},
+ "weezl 0.1.12": {},
+ "windows 0.101.0": {},
+ "windows-collections 0.101.0": {},
+ "windows-core 0.101.0": {},
+ "windows-future 0.101.0": {},
+ "windows-link 0.101.0": {},
+ "windows-numerics 0.101.0": {},
+ "windows-reference 0.101.0": {},
+ "windows-result 0.101.0": {},
+ "windows-strings 0.101.0": {},
+ "windows-time 0.101.0": {},
+ "yazi 0.2.2": {
+  "from": [
+   "src/lib.rs: The compressor is based heavily on both [miniz](https://github.com/richgel999/miniz) by Rich Geldreich and [miniz_oxide](https://github.com/Frommi/miniz_ox",
+   "src/lib.rs: decompressor is based on the techniques in [libdeflate](https://github.com/ebiggers/libdeflate) by Eric Biggers."
+  ]
+ },
+ "yoke 0.8.4": {},
+ "zeno 0.3.3": {},
+ "zerocopy 0.8.66": {
+  "holders": [
+   "Copyright 2018 The Fuchsia Authors",
+   "Copyright 2019 The Fuchsia Authors",
+   "Copyright 2022 The Fuchsia Authors",
+   "Copyright 2023 The Fuchsia Authors",
+   "Copyright 2024 The Fuchsia Authors",
+   "Copyright 2025 The Fuchsia Authors"
+  ]
+ },
+ "zerofrom 0.1.8": {},
+ "zlib-rs 0.6.9": {
+  "from": [
+   "src/adler32/avx2.rs: 32 bit horizontal sum, adapted from Agner Fog's vector library. [target_feature(enable = \"avx2\")]",
+   "src/adler32/wasm.rs: Adapted from https://github.com/mcountryman/simd-adler32/blob/main/src/imp/wasm.rs",
+   "src/crc32/acle.rs: 3-way interleaved ARM CRC32, ported from stock zlib's ARMCRC32 path.",
+   "src/crc32/acle.rs: Based on the ARMCRC32 code path in stock zlib. [target_feature(enable = \"crc\")]",
+   "src/crc32/braid.rs: at a time, based on the algorithm in section 4.11 from https://github.com/zlib-ng/zlib-ng/blob/develop/doc/crc-doc.1.0.pdf.",
+   "src/deflate/sym_buf.rs: taken from https://docs.rs/tokio/latest/src/tokio/io/read_buf.rs.html#23-27 based on https://rust-lang.github.io/rfcs/2930-read-buf"
+  ]
+ },
+ "zune-core 0.4.12": {
+  "holders": [
+   "Copyright (c) 2023"
+  ]
+ },
+ "zune-core 0.5.4": {
+  "holders": [
+   "Copyright (c) 2023"
+  ]
+ },
+ "zune-inflate 0.2.54": {
+  "from": [
+   "README.md: The implementation is heavily based on Eric Biggers [libdeflate] and hence has similar characteristics.",
+   "src/lib.rs: This crate features a deflate/zlib decoder inspired by Eric Bigger's [libdeflate].",
+   "src/crc/crc_tables.rs: Gotten from Eric Biggers libdeflate."
+  ],
+  "holders": [
+   "Copyright (c) 2023"
+  ]
+ },
+ "zune-jpeg 0.4.21": {
+  "from": [
+   "src/bitstream.rs: 3. Accelerated AC table decoding borrowed from stb_image.h written by Fabian Gissen (@ rygorous), improved by me to handle more cases. 4. Safe and extensible routines(",
+   "src/bitstream.rs: (Credits to Sean T. Barrett stb library for this optimization) maxcode is pre-shifted 16 bytes long so that it has (16-code_length) ",
+   "src/mcu.rs: derived from stb and rewritten for my tastes",
+   "src/unsafe_utils_avx2.rs: This was translated from [here](https://newbedev.com/transpose-an-8x8-float-using-avx-avx2) [allow(unused_parens, clippy::too_many_arguments)] [t",
+   "src/worker.rs: Borrowed from stb [allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)] [inline]"
+  ],
+  "holders": [
+   "Copyright (c) 2023",
+   "Copyright (c) 2025"
+  ]
+ }
+}

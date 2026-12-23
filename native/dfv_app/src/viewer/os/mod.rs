@@ -6,11 +6,15 @@
 //! marked `cfg(windows)` (V2); words come from `text_linux` and `mac_text`
 //! elsewhere. The files of the other systems are filled in one by one, and
 //! nothing here changes for that.
+//!
+//! What every `Win` has to keep: `client` is (0, 0) while the window is
+//! minimised or wholly hidden, and `app_events::sized` is called when it is
+//! back. By that alone a film knows that it is to rest, and that it is to go on.
 
 use std::path::PathBuf;
 
 mod ask;
-#[cfg(test)]
+#[cfg(any(test, unix))]
 pub mod null;
 #[cfg(test)]
 mod null_tests;
@@ -24,7 +28,7 @@ mod reveal;
 pub mod win;
 
 #[cfg(unix)]
-mod dialogs;
+pub mod dialogs;
 #[cfg(unix)]
 #[cfg_attr(test, allow(dead_code))]
 mod shell;
@@ -53,7 +57,7 @@ use super::render::{BackBuffer, Rect};
 
 // The tests have a window that only writes down what it is asked.
 #[cfg(test)]
-pub use null::{ask, come_first, give_way, loaded_modules, preload, Paint, Win};
+pub use null::{ask, come_first, give_way, loaded_modules, may_go_away, preload, Paint, Win};
 #[cfg(test)]
 #[allow(unused_imports)] // (until V10)
 pub use null::{dirs, open_in_viewer, open_with_default, reveal};
@@ -66,17 +70,24 @@ pub use reveal::{open_in_viewer, open_with_default, reveal};
 #[allow(unused_imports)] // (until V10)
 pub use win::dirs;
 #[cfg(all(windows, not(test)))]
-pub use win::{come_first, give_way, loaded_modules, preload, Paint, Win};
+pub use win::{come_first, give_way, loaded_modules, may_go_away, preload, Paint, Win};
+
+/// (What is lost of a mapped file reads as zeros there: `dfv_engine::mapped`.)
+#[cfg(all(unix, not(test)))]
+pub fn may_go_away(_: &std::path::Path) -> bool {
+    false
+}
 
 #[cfg(all(unix, not(test)))]
-pub use dialogs::ask;
+pub use dialogs::{answer, ask, file_dialog, give_up};
+#[cfg(test)]
+pub use null::{answer, file_dialog, give_up};
 #[cfg(all(unix, not(test)))]
 pub use shell::{open_in_viewer, open_with_default, reveal};
-// (`self`: the crate has the same name.)
 #[cfg(unix)]
-pub use self::winit::run;
+pub use winit::run;
 #[cfg(all(unix, not(test)))]
-pub use self::winit::{come_first, loaded_modules, preload, probe, Paint, Win};
+pub use winit::{come_first, loaded_modules, preload, Paint, Win};
 
 #[cfg(all(target_os = "linux", not(test)))]
 pub use linux::{dirs, give_way};

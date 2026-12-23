@@ -1425,6 +1425,70 @@ fn a_name_that_gets_an_ending() {
     p.end();
 }
 
+/// A Linux desktop whose dialog leaves the name as it was when another format is
+/// picked in it (GTK's): the picture is saved in that format, under its ending. (The
+/// desktop is the tests' own, `os/dialogs/desktop.rs`.)
+#[cfg(target_os = "linux")]
+#[test]
+fn another_format_is_picked_in_the_portals_dialog() {
+    use crate::viewer::os::dialogs::desktop::{Desktop, Does, ALL};
+    let Some(desk) = Desktop::start("save", ALL) else { return };
+    let p = program("portal");
+    p.win().seen(|s| s.real = true);
+    p.s.borrow_mut().model.save_as = format("png");
+    let at = |key: &str| offered().iter().position(|f| f.key == key).unwrap();
+    for (name, key, makes, begins) in [("x.png", "tiff", "x.tif", &b"II"[..]), ("y.png", "png", "y.png", &b"\x89PNG"[..]), ("z", "bmp", "z.bmp", &b"BM"[..])] {
+        p.s.borrow_mut().model.save_as = format("png");
+        desk.next(Duration::ZERO, Does::As(name.into(), at(key)));
+        p.key('s');
+        p.until("its end", |s| s.saver.result.as_ref().is_some_and(|r| r.ends_with(makes)));
+        p.wait();
+        assert!(std::fs::read(p.path(makes)).unwrap().starts_with(begins), "{makes}");
+        assert_eq!(desk.state().got.pop().unwrap().name.as_deref(), Some("a.png"));
+    }
+    p.dir.has(&["a.tif", "b.tif", "x.tif", "y.png", "z.bmp"]);
+    p.end();
+}
+
+/// `tiff` with an XMP block that names a place and a camera.
+fn with_details(mut t: Vec<u8>) -> Vec<u8> {
+    let xmp = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/" xmlns:tiff="http://ns.adobe.com/tiff/1.0/" exif:GPSLatitude="35,8.964N" tiff:Model="Testkamera"/></rdf:RDF></x:xmpmeta>"#;
+    let count = u16::from_le_bytes([t[8], t[9]]) as usize;
+    let mut tags: Vec<Vec<u8>> = t[10..10 + 12 * count].chunks(12).map(<[u8]>::to_vec).collect();
+    let xmp_at = t.len() as u32;
+    tags.push([&700u16.to_le_bytes()[..], &1u16.to_le_bytes(), &(xmp.len() as u32).to_le_bytes(), &xmp_at.to_le_bytes()].concat());
+    tags.sort_by_key(|e| u16::from_le_bytes([e[0], e[1]]));
+    t.extend(xmp);
+    t.resize(t.len().next_multiple_of(2), 0);
+    let at = (t.len() as u32).to_le_bytes();
+    t[4..8].copy_from_slice(&at);
+    t.extend((tags.len() as u16).to_le_bytes());
+    t.extend(tags.concat());
+    t.extend([0; 4]);
+    t
+}
+
+/// The panel's two ticks reach the file.
+#[test]
+fn what_is_ticked_is_not_in_the_file() {
+    let p = program_with("details", with_details(tiff(300, 200, 8, None, photo)));
+    let has = |file: &str, what: &str| std::fs::read(p.path(file)).unwrap().windows(what.len()).any(|w| w == what.as_bytes());
+    for (location, all) in [(false, false), (true, false), (false, true), (true, true)] {
+        {
+            let mut s = p.s.borrow_mut();
+            (s.model.no_location, s.model.no_details) = (location, all);
+        }
+        for (key, end) in [("jpeg", "jpg"), ("webp", "webp"), ("tiff", "tif")] {
+            let name = format!("{key}-{location}-{all}.{end}");
+            p.export(&name, key);
+            p.wait();
+            assert_eq!(has(&name, "35,8.964N"), !location && !all, "the place in {name}");
+            assert_eq!(has(&name, "Testkamera"), !all, "the camera in {name}");
+        }
+    }
+    p.end();
+}
+
 // ------------------------------------------------------------ closing the window
 
 /// The window's close button during a save: each answer, with what is said, what

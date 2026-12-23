@@ -147,6 +147,7 @@ class Recipe:
     submodules: dict = dataclasses.field(default_factory=dict)  # another source -> its folder in this one
     tools: tuple = ()               # "tool" sources needed
     shims: tuple = ()
+    edits: tuple = ()               # (source file, what stands in it once, what it becomes)
 
 
 # The names the libraries are linked by all start with dfv_: WinLibs has a
@@ -212,29 +213,173 @@ RECIPES = [
                  "-DWEBP_BUILD_ANIM_UTILS=OFF", "-DWEBP_BUILD_CWEBP=OFF", "-DWEBP_BUILD_DWEBP=OFF",
                  "-DWEBP_BUILD_GIF2WEBP=OFF", "-DWEBP_BUILD_IMG2WEBP=OFF", "-DWEBP_BUILD_VWEBP=OFF",
                  "-DWEBP_BUILD_WEBPINFO=OFF", "-DWEBP_BUILD_LIBWEBPMUX=OFF", "-DWEBP_BUILD_WEBPMUX=OFF",
-                 "-DWEBP_BUILD_EXTRAS=OFF"),
+                 "-DWEBP_BUILD_EXTRAS=OFF",
+                 # (CMake's own, and its memory asks first.)
+                 '-DCMAKE_C_FLAGS_RELEASE=-O3 -DNDEBUG -DDFV_LIB=webp -include "@SHIM@/mem.h"'),
         targets=("webp", "sharpyuv"),
         libs={"libwebp.a": "dfv_webp", "libsharpyuv.a": "dfv_sharpyuv"},
         headers={"s/src/webp": "webp"},
         licences=("COPYING", "PATENTS"),
+        # Its lossy encoder on several threads.
+        shims=(Shim("dfv_webp_shim", "webp_shim.c", include=("s", "b/src", "b"),
+                    flags=("-std=gnu11", "-DHAVE_CONFIG_H", "-DDFV_LIB=webp", "-ffunction-sections", "-fdata-sections")),
+               # The lossless one: libwebp's files once more, changed.
+               Shim("dfv_webp_lossless", "webp_lossless.c", include=("s", "b/src", "b"),
+                    flags=("-std=gnu11", "-DHAVE_CONFIG_H", "-DDFV_LIB=webp", "-ffunction-sections", "-fdata-sections")),
+               Shim("dfv_webp_mem", "mem.c", flags=("-DDFV_LIB=webp",))),
+        # Names for what webp_lossless.c does another way; in libwebp itself
+        # they stand for its own.
+        edits=(
+            ("src/enc/vp8l_enc.c", "// Maximum number of histogram images (sub-blocks).\n",
+             "#ifndef DFV_COUNT\n#define DFV_COUNT(pic, argb, width, height, histo) 0\n#define DFV_COPY MakeInputImageCopy\n"
+             "#define DFV_STORE StoreImageToBitMask\n#define DFV_ROOM(size) (size)\n#define DFV_PALETTE ApplyPalette\n"
+             "#define DFV_PALETTE_ROOM AllocateTransformBuffer\n#endif\n\n// Maximum number of histogram images (sub-blocks).\n"),
+            ("src/enc/vp8l_enc.c", "static int AnalyzeEntropy(const uint32_t* argb,\n",
+             "static int AnalyzeEntropy(const WebPPicture* pic, const uint32_t* argb,\n"),
+            ("src/enc/vp8l_enc.c", "    if (!AnalyzeEntropy(pic->argb, width,", "    if (!AnalyzeEntropy(pic, pic->argb, width,"),
+            ("src/enc/vp8l_enc.c", "    for (y = 0; y < height; ++y) {\n      for (x = 0; x < width; ++x) {\n        const uint32_t pix = curr_row[x];\n",
+             "    (void)pic;\n    for (y = DFV_COUNT(pic, argb, width, height, histo->category); y < height; ++y) {\n"
+             "      for (x = 0; x < width; ++x) {\n        const uint32_t pix = curr_row[x];\n"),
+            ("src/enc/vp8l_enc.c", "      if (!MakeInputImageCopy(enc)) goto Error;\n", "      if (!DFV_COPY(enc)) goto Error;\n"),
+            ("src/enc/vp8l_enc.c", "      if (!StoreImageToBitMask(bw, width, histogram_bits,", "      if (!DFV_STORE(bw, width, histogram_bits,"),
+            ("src/enc/vp8l_enc.c", "  if (!AllocateTransformBuffer(enc, VP8LSubSampleSize(width, xbits), height)) {",
+             "  if (!DFV_PALETTE_ROOM(enc, VP8LSubSampleSize(width, xbits), height)) {"),
+            ("src/enc/vp8l_enc.c", "  if (!ApplyPalette(pic->argb, pic->argb_stride,", "  if (!DFV_PALETTE(pic->argb, pic->argb_stride,"),
+            ("src/enc/vp8l_enc.c", "VP8LBitWriterInit(&bw, initial_size)", "VP8LBitWriterInit(&bw, DFV_ROOM(initial_size))")),
     ),
     # AV1 encoder (AVIF export, 5.2). ENABLE_NASM: else it looks for yasm
     # first, and WinLibs has one. Without git its version comes from its
     # CHANGELOG, not from a repository around it. -O2, not CMake's -O3: that
     # makes 9.2 MB of the exe, mostly plain C that no x86-64 CPU runs, against
     # 5.5, for 4 to 5 % of its speed (P5-3a; -Os: 4.3 MB, but 30 to 40 %).
+    # Without the code for more than 8 bits, which nothing here saves: 1.6 MB
+    # less, and the same bytes (P5-11).
     Recipe(
         "libaom", "cmake",
-        options=("-DCMAKE_C_FLAGS_RELEASE=-O2 -DNDEBUG", "-DBUILD_SHARED_LIBS=0", "-DCONFIG_AV1_ENCODER=1", "-DCONFIG_AV1_DECODER=0",
+        options=('-DCMAKE_C_FLAGS_RELEASE=-O2 -DNDEBUG -DDFV_LIB=aom -include "@SHIM@/mem.h"',
+                 "-DBUILD_SHARED_LIBS=0", "-DCONFIG_AV1_ENCODER=1", "-DCONFIG_AV1_DECODER=0",
                  "-DENABLE_NASM=1", "-DENABLE_APPS=0", "-DENABLE_DOCS=0", "-DENABLE_EXAMPLES=0", "-DENABLE_TESTS=0",
                  "-DENABLE_TESTDATA=0", "-DENABLE_TOOLS=0", "-DCONFIG_WEBM_IO=0", "-DCONFIG_LIBYUV=0",
+                 "-DCONFIG_AV1_HIGHBITDEPTH=0", "-DCONFIG_DENOISE=0",
                  "-DCONFIG_RUNTIME_CPU_DETECT=1", "-DGIT_EXECUTABLE=no-git", "-DPERL_EXECUTABLE=@PERL@"),
         targets=("aom",),
         libs={"libaom.a": "dfv_aom"},
         headers={"s/aom": "aom"},
         licences=("LICENSE", "PATENTS", "third_party/fastfeat/LICENSE", "third_party/vector/LICENSE",
                   "third_party/x86inc/LICENSE"),
-        shims=(Shim("dfv_probe_aom", "probe_aom.c", include=("b", "s"), flags=("-std=c11",)),),
+        # What it does on one thread alone, on all of them (aom_shim.c), and
+        # its memory as the system gives it, zeroes that take no time.
+        shims=(Shim("dfv_probe_aom", "probe_aom.c", include=("b", "s"), flags=("-std=c11",)),
+               Shim("dfv_aom_shim", "aom_shim.c", include=("b", "s"), flags=("-std=gnu11", "-DDFV_LIB=aom")),
+               # (Every size asks: that is how an encode is cancelled.)
+               Shim("dfv_aom_mem", "mem.c", flags=("-DDFV_LIB=aom", "-DDFV_ASK_FROM=0"))),
+        edits=(
+            ("av1/encoder/lookahead.c", "  av1_copy_and_extend_frame(src, &buf->img);\n",
+             "  extern int dfv_aom_take(const YV12_BUFFER_CONFIG *src, YV12_BUFFER_CONFIG *dst);\n"
+             "  if (!dfv_aom_take(src, &buf->img)) return 1;\n"),
+            ("av1/encoder/encode_strategy.c", "    av1_set_screen_content_options(cpi, features);\n",
+             "    extern void dfv_aom_screen(AV1_COMP *cpi, FeatureFlags *features);\n    dfv_aom_screen(cpi, features);\n"),
+            ("av1/encoder/encoder.c", "    av1_set_mb_ssim_rdmult_scaling(cpi);\n",
+             "    extern void dfv_aom_scaling(AV1_COMP *cpi);\n    dfv_aom_scaling(cpi);\n"),
+            ("av1/encoder/block.h", "  tran_low_t *tcoeff[MAX_MB_PLANE];\n", "  int16_t *tcoeff[MAX_MB_PLANE];\n"),
+            ("av1/encoder/encoder.h", "  tran_low_t *tcoeff;\n", "  int16_t *tcoeff;\n"),
+            ("av1/encoder/encodetxb.c", "  tran_low_t *tcoeff_ptr = coeff_buf_pool->tcoeff;\n",
+             "  int16_t *tcoeff_ptr = coeff_buf_pool->tcoeff;\n"),
+            ("av1/encoder/encodetxb.c", """  const tran_low_t *tcoeff_txb =
+      cb_coef_buff->tcoeff[plane] + x->mbmi_ext_frame->cb_offset[plane_type];
+  const tran_low_t *tcoeff = tcoeff_txb + BLOCK_OFFSET(block);
+""", """  extern void dfv_aom_widen(tran_low_t *to, const int16_t *from, int n);
+  DECLARE_ALIGNED(32, tran_low_t, tcoeff[MAX_TX_SQUARE]);
+  dfv_aom_widen(tcoeff, cb_coef_buff->tcoeff[plane] + x->mbmi_ext_frame->cb_offset[plane_type] + BLOCK_OFFSET(block),
+                width * height);
+"""),
+            *(("av1/encoder/encodetxb.c", """    tran_low_t *tcoeff_txb =
+        cb_coef_buff->tcoeff[plane] + x->mbmi_ext_frame->cb_offset[plane_type];
+    tcoeff = tcoeff_txb + block_offset;
+    memcpy(tcoeff, qcoeff, sizeof(*tcoeff) * seg_eob);
+""" + after, """    extern void dfv_aom_narrow(int16_t *to, const tran_low_t *from, int n);
+    dfv_aom_narrow(cb_coef_buff->tcoeff[plane] + x->mbmi_ext_frame->cb_offset[plane_type] + block_offset, qcoeff,
+                   seg_eob);
+    tcoeff = qcoeff;
+""" + after) for after in ("\n    uint8_t levels_buf[TX_PAD_2D];\n", "\n#if CONFIG_ENTROPY_STATS\n")),
+            ("av1/encoder/encoder_utils.h", """  memset(mi_params->mi_alloc, 0,
+         mi_params->mi_alloc_size * sizeof(*mi_params->mi_alloc));
+  memset(mi_params->mi_grid_base, 0,
+         mi_grid_size * sizeof(*mi_params->mi_grid_base));
+""", """  extern void dfv_aom_zero(void *p, size_t size);
+  dfv_aom_zero(mi_params->mi_alloc, mi_params->mi_alloc_size * sizeof(*mi_params->mi_alloc));
+  dfv_aom_zero(mi_params->mi_grid_base, mi_grid_size * sizeof(*mi_params->mi_grid_base));
+"""),
+            ("av1/encoder/ethread.c", """      AOM_CHECK_MEM_ERROR(&ppi->error, td, aom_memalign(32, sizeof(*td)));
+      av1_zero(*td);
+""", """      extern void *dfv_aom_zeroed(size_t align, size_t size);
+      AOM_CHECK_MEM_ERROR(&ppi->error, td, dfv_aom_zeroed(32, sizeof(*td)));
+"""),
+            ("av1/encoder/ethread.c", "    av1_encode_sb_row(cpi, td, tile_row, tile_col, current_mi_row);\n",
+             "    av1_encode_sb_row(cpi, td, tile_row, tile_col, current_mi_row);\n"
+             "    extern void dfv_aom_row(const AV1_COMMON *cm, int written);\n    dfv_aom_row(cm, 0);\n"),
+            # (4 bytes for a size end at 256 MB, which 60 megapixels of noise
+            # without loss go over: "Unspecified internal error".)
+            ("av1/encoder/bitstream.c", "  if (aom_uleb_encode(obu_payload_size, sizeof(uint32_t), dest,\n",
+             "  if (aom_uleb_encode(obu_payload_size, sizeof(uint64_t), dest,\n"),
+            ("av1/encoder/bitstream.c", "                     cm->seq_params->sb_size);\n    }\n    assert(tok == tok_end);\n",
+             "                     cm->seq_params->sb_size);\n    }\n    assert(tok == tok_end);\n"
+             "    extern void dfv_aom_row(const AV1_COMMON *cm, int written);\n    dfv_aom_row(cm, 1);\n"),
+            ("av1/encoder/pickcdef.c", """  memset(tot_mse, 0, sizeof(tot_mse));
+  for (i = 0; i < sb_count; i++) {
+    int gi;
+    uint64_t best_mse = (uint64_t)1 << 63;
+    /* Find best mse among already selected options. */
+    for (gi = 0; gi < nb_strengths; gi++) {
+      uint64_t curr = mse[0][i][lev0[gi]];
+      curr +=""", """  memset(tot_mse, 0, sizeof(tot_mse));
+  extern int dfv_aom_strengths(const int *lev0, const int *lev1, int chosen, uint64_t (*const *mse)[TOTAL_STRENGTHS],
+                               int blocks, int all, uint64_t (*sums)[TOTAL_STRENGTHS]);
+  if (dfv_aom_strengths(lev0, lev1, nb_strengths, mse, sb_count, total_strengths, tot_mse)) sb_count = 0;
+  for (i = 0; i < sb_count; i++) {
+    int gi;
+    uint64_t best_mse = (uint64_t)1 << 63;
+    /* Find best mse among already selected options. */
+    for (gi = 0; gi < nb_strengths; gi++) {
+      uint64_t curr = mse[0][i][lev0[gi]];
+      curr +="""),
+            ("av1/encoder/av1_quantize.c", "  if (qm_ptr != NULL && iqm_ptr != NULL) {\n    quantize_fp_helper_c(",
+             "  extern int dfv_aom_quantize_fp(const tran_low_t *, intptr_t, const MACROBLOCK_PLANE *, tran_low_t *,\n"
+             "                                 tran_low_t *, uint16_t *, const SCAN_ORDER *, const QUANT_PARAM *);\n"
+             "  if (dfv_aom_quantize_fp(coeff_ptr, n_coeffs, p, qcoeff_ptr, dqcoeff_ptr, eob_ptr, sc, qparam)) return;\n"
+             "  if (qm_ptr != NULL && iqm_ptr != NULL) {\n    quantize_fp_helper_c("),
+            ("av1/encoder/av1_quantize.c", "  if (qm_ptr != NULL && iqm_ptr != NULL) {\n    aom_quantize_b_helper_c(",
+             "  extern int dfv_aom_quantize_b(const tran_low_t *, intptr_t, const MACROBLOCK_PLANE *, tran_low_t *,\n"
+             "                                tran_low_t *, uint16_t *, const SCAN_ORDER *, const QUANT_PARAM *);\n"
+             "  if (dfv_aom_quantize_b(coeff_ptr, n_coeffs, p, qcoeff_ptr, dqcoeff_ptr, eob_ptr, sc, qparam)) return;\n"
+             "  if (qm_ptr != NULL && iqm_ptr != NULL) {\n    aom_quantize_b_helper_c("),
+            ("av1/encoder/intra_mode_search_utils.h", "  lowbd_compute_gradient_info_sb(x, sb_size, plane);\n",
+             "  extern int dfv_aom_gradients(MACROBLOCK *x, BLOCK_SIZE sb_size, PLANE_TYPE plane);\n"
+             "  if (!dfv_aom_gradients(x, sb_size, plane)) lowbd_compute_gradient_info_sb(x, sb_size, plane);\n"),
+            ("aom_mem/aom_mem.c", """  const size_t total_size = num * size;
+  void *const x = aom_malloc(total_size);
+  if (x) memset(x, 0, total_size);
+  return x;
+}
+""", """  return dfv_aom_zeroed(DEFAULT_ALIGNMENT, num * size);
+}
+
+void *dfv_aom_zeroed(size_t align, size_t size) {
+  if (!check_size_argument_overflow(1, size, align)) return NULL;
+  void *const addr = calloc(1, size + GetAllocationPaddingSize(align));
+  if (!addr) return NULL;
+  void *const x = aom_align_addr((unsigned char *)addr + ADDRESS_STORAGE_SIZE, align);
+  SetActualMallocAddress(x, addr);
+  return x;
+}
+"""),
+            ("aom_mem/aom_mem.c", "static size_t GetAllocationPaddingSize(", "void *dfv_aom_zeroed(size_t align, size_t size);\n\n"
+             "static size_t GetAllocationPaddingSize("),
+            ("aom_scale/generic/yv12config.c", "      ybf->buffer_alloc = (uint8_t *)aom_memalign(32, (size_t)frame_size);\n",
+             "      extern void *dfv_aom_zeroed(size_t align, size_t size);\n"
+             "      ybf->buffer_alloc = (uint8_t *)dfv_aom_zeroed(32, (size_t)frame_size);\n"),
+            ("aom_scale/generic/yv12config.c", "      memset(ybf->buffer_alloc, 0, ybf->buffer_alloc_sz);\n", ""),
+        ),
     ),
     # JPEG 2000 (4.9, 5.5): the library only.
     Recipe(
@@ -440,10 +585,15 @@ class Builder:
     def key(self, r, archives):
         """What a library is built from; built again when any of it changes."""
         used = [n for n in (r.name, *r.submodules, *r.tools) if n]
-        what = {"steps": STEPS, "recipe": dataclasses.asdict(r), "flags": self.t.flags, "tools": self.versions,
+        recipe = dataclasses.asdict(r)
+        if not r.edits:  # (so that the others' keys stay as they were)
+            del recipe["edits"]
+        what = {"steps": STEPS, "recipe": recipe, "flags": self.t.flags, "tools": self.versions,
                 "sources": {n: archives[n][0]["sha256"] for n in used},
                 # Git may have checked them out with either line end.
                 "shims": {s.file: hashlib.sha256((SHIM / s.file).read_bytes().replace(b"\r\n", b"\n")).hexdigest() for s in r.shims}}
+        if any("@SHIM@" in o for o in r.options):
+            what["shims"]["mem.h"] = hashlib.sha256((SHIM / "mem.h").read_bytes().replace(b"\r\n", b"\n")).hexdigest()
         if not self.windows:
             what["target"] = [self.target, self.options(r), self.t.env]
             if any(self.shim_flags(s) != s.flags for s in r.shims):
@@ -473,6 +623,11 @@ class Builder:
         log.write_text(f"{dest.name}\n", encoding="utf-8")
         if r.name:
             unpack(archives[r.name][1], s)
+        for file, old, new_text in r.edits:
+            text = (s / file).read_bytes().decode("utf-8")
+            if text.count(old) != 1:
+                raise Stop(f"{r.name}: what an edit changes stands {text.count(old)} times in {file}, not once.")
+            (s / file).write_bytes(text.replace(old, new_text).encode("utf-8"))
         for sub, place in r.submodules.items():
             shutil.rmtree(s / place, ignore_errors=True)
             unpack(archives[sub][1], s / place)
@@ -486,7 +641,8 @@ class Builder:
                            f"-DCMAKE_CXX_COMPILER={self.tools['g++'].as_posix()}",
                            *([f"-DCMAKE_ASM_NASM_COMPILER={self.tools['nasm'].as_posix()}"] if self.t.nasm else []),
                            f"-DCMAKE_C_FLAGS={text}", f"-DCMAKE_CXX_FLAGS={text}",
-                           *(o.replace("@PERL@", self.tools["perl"].as_posix()) for o in self.options(r))], work)
+                           *(o.replace("@PERL@", self.tools["perl"].as_posix()).replace("@SHIM@", SHIM.as_posix())
+                             for o in self.options(r))], work)
             self.run(log, [self.tools["ninja"], "-C", b, "-j", self.jobs, *r.targets], work)
         elif r.system == "meson":
             meson = work / "meson"

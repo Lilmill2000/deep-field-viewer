@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
-use dfv_engine::anim::{open, Frames, Info, Rect, Shown};
-use dfv_engine::{Budget, ErrorKind, Kind};
+use dfv_engine::anim::{open, open_bytes, Frames, Info, Rect, Shown};
+use dfv_engine::{Budget, ErrorKind, Kind, Store};
 
 struct Counting;
 
@@ -245,7 +245,9 @@ fn ten_thousand_frames_take_the_memory_of_one() {
         assert_eq!((info.frames, n), (Some(10_000), 10_000));
         let one = w * h * if dispose == 3 { 4 } else { 1 };
         println!("GIF of 10,000 frames, disposal {dispose}: {most} bytes, the canvas being {}", w * h * 4);
-        assert!(most <= w * h * 4 + one + BESIDE, "{most}");
+        // (Elsewhere than on Windows a file as small as this is read, not mapped: `mapped.rs`.)
+        let file = if cfg!(windows) { 0 } else { fs::metadata(&path).unwrap().len() as usize };
+        assert!(most <= w * h * 4 + one + file + BESIDE, "{most}");
     }
     let path = t.with(&small_webp(61, 45, 10_000)).clone();
     let start = Instant::now();
@@ -424,4 +426,26 @@ fn one_picture_does_not_move() {
     }
     assert!(open(&fixtures().join("jpeg_420.jpg"), Kind::Jpeg, ROOMY).unwrap().is_none());
     assert!(open(&fixtures().join("no such.gif"), Kind::Gif, ROOMY).is_err());
+}
+
+/// P6-V14: the open of the still picture says whether there is a film to be
+/// played (`Header::moves`), so the player asks for no other; and one held in
+/// memory is the same film.
+#[test]
+fn the_open_says_whether_it_moves() {
+    let _alone = alone();
+    let still = ["moving_1.gif", "moving_1.webp", "gif_photo.gif", "gif_transparent.gif", "webp_lossy.webp", "webp_lossless_alpha.webp", "webp_exif.webp", "jpeg_420.jpg"];
+    for name in still {
+        assert!(!Store::open(&fixtures().join(name), ROOMY).unwrap().header().moves, "{name}");
+    }
+    for name in moving_fixtures() {
+        let Some(mut mapped) = open(&fixtures().join(&name), kind_of(&name), ROOMY).unwrap() else { continue };
+        // (A few of the damaged ones have no first picture.)
+        if let Ok(store) = Store::open(&fixtures().join(&name), ROOMY) {
+            assert!(store.header().moves, "{name}");
+        }
+        let mut f = open_bytes(read(&name), kind_of(&name), ROOMY).unwrap().unwrap();
+        assert_eq!(f.info(), mapped.info(), "{name}");
+        assert!(all(&mut *f) == all(&mut *mapped), "{name}");
+    }
 }

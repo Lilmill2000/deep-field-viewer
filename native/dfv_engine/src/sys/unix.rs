@@ -28,6 +28,11 @@ const PIECE: usize = 256 << 10;
 /// `len` bytes of `file`, mapped to be read; None when it can't be mapped
 /// (it is then read). To be given back with `unmap`.
 pub fn map(file: &File, len: usize) -> Option<*const u8> {
+    map_ahead(file, len, AHEAD)
+}
+
+/// As `map`; the system is asked for `ahead` bytes at once, from the start.
+pub fn map_ahead(file: &File, len: usize, ahead: usize) -> Option<*const u8> {
     guard();
     // Read-only, so the two kinds show the same. Some of Linux' network file
     // systems map only privately; macOS puts a layer of its own under that.
@@ -40,7 +45,7 @@ pub fn map(file: &File, len: usize) -> Option<*const u8> {
     if ptr == libc::MAP_FAILED {
         return None;
     }
-    for at in (0..len.min(AHEAD)).step_by(PIECE) {
+    for at in (0..len.min(ahead)).step_by(PIECE) {
         // SAFETY: a part of the mapping just made; only advice.
         unsafe { libc::madvise(ptr.byte_add(at), PIECE.min(len - at), libc::MADV_WILLNEED) };
     }
@@ -173,6 +178,12 @@ fn full(e: &io::Error) -> bool {
 
 fn nameless_in(folder: &Path, len: usize) -> io::Result<File> {
     let file = new_in(folder)?;
+    // (Asked for more than there is, Linux takes the whole disk before it says so,
+    // and for that moment every other program finds it full. Some say 0 and mean nothing by it.)
+    #[cfg(target_os = "linux")]
+    if disk_left(folder).is_some_and(|left| left > 0 && left < len as u64) {
+        return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+    }
     #[cfg(target_os = "linux")]
     // SAFETY: an open file of ours.
     let take = || unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, len as libc::off_t) };
@@ -837,6 +848,30 @@ mod tests {
 mod linux_tests {
     use super::*;
     use std::os::unix::ffi::OsStrExt;
+
+    /// A scratch file larger than the disk is refused before any of it is
+    /// taken. (A terabyte more than there is: a file may be 16 TB on most.)
+    #[test]
+    fn a_scratch_file_never_fills_the_disk() {
+        let folder = std::env::temp_dir();
+        let left = || disk_left(&folder).unwrap();
+        let (before, done) = (left(), std::sync::atomic::AtomicBool::new(false));
+        let least = std::thread::scope(|s| {
+            let watch = s.spawn(|| {
+                let mut least = left();
+                while !done.load(Ordering::Relaxed) {
+                    least = least.min(left());
+                }
+                least
+            });
+            let refused = nameless_in(&folder, before as usize + (1 << 40));
+            done.store(true, Ordering::Relaxed);
+            assert!(matches!(&refused, Err(e) if full(e)), "{refused:?}");
+            watch.join().unwrap()
+        });
+        // (Other programs write too.)
+        assert!(least > before / 2, "{before} bytes left before, {least} at the least");
+    }
 
     /// What the limits leave, in MB, under a tree of control groups made of
     /// `files` (their numbers in MB), for a process in `groups`.

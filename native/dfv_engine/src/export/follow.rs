@@ -27,7 +27,6 @@ use std::time::{Duration, Instant};
 
 use dfv_core::api::CoreError;
 
-use super::formats::saver;
 use super::geometry::{axis_crop_pixels, is_level, View};
 use super::jpeg::Stop;
 use super::progress::Stage;
@@ -234,7 +233,7 @@ pub(super) fn try_follow(
     let status = store.status();
     if !req.overlap
         || h.turn != 1
-        || !matches!(req.fmt.key, "jpeg" | "tiff" | "jxl")
+        || !matches!(req.fmt.key, "jpeg" | "tiff" | "jxl" | "webp" | "avif")
         || req.dump_pixels.is_some()
         || (frame.width(), frame.height()) != (h.width, h.height)
     {
@@ -250,14 +249,14 @@ pub(super) fn try_follow(
         Some(ram_for_an_open().saturating_sub(left.min(u64::MAX as u128) as u64))
     });
     let s = steps(h, req, out, ram, None).ok()?;
-    if !(is_level(s.angle) && !s.convert && saver(req.fmt) == "array") {
+    if !is_level(s.angle) || s.convert {
         return None;
     }
     let crop = axis_crop_pixels(s.b, h.width, h.height);
     if (crop.2, crop.3) != (s.out_w, s.out_h) || s.working > s.room() {
         return None;
     }
-    Some(follow(store, frame, Job::new(req, out, &s, cancel), crop))
+    Some(follow(store, frame, Job::new(store, req, out, &s, cancel), crop))
 }
 
 /// Encode the crop as its rows land, then put it in place once the load has
@@ -414,7 +413,7 @@ mod tests {
     fn the_same_bytes_with_and_without_following() {
         let d = folder();
         let never = AtomicI32::new(0);
-        for key in ["jpeg", "tiff", "jxl"] {
+        for key in ["jpeg", "tiff", "jxl", "webp", "avif"] {
             for box_ in [None, Some([2001.5, 1100.0, 2999.0, 1500.0])] {
                 let (a, b) = (d.join(format!("{key}-a")), d.join(format!("{key}-b")));
                 let followed = save(&request(key, true, box_), &a, &never, slow(3)).map_err(|e| format!("{e:?}")).unwrap();
@@ -439,7 +438,7 @@ mod tests {
     fn rows_drawn_again_after_they_were_read_are_written_again() {
         let d = folder();
         let never = AtomicI32::new(0);
-        for key in ["jpeg", "tiff", "jxl"] {
+        for key in ["jpeg", "tiff", "jxl", "webp", "avif"] {
             // At band 8 the road "gives up" and starts again: every band
             // done before is done once more (the same rows, here). For
             // libjxl at band 24: it has its first 2056 rows then.
@@ -469,7 +468,7 @@ mod tests {
     #[test]
     fn the_loads_end_is_the_answer() {
         let d = folder();
-        for key in ["jpeg", "tiff", "jxl"] {
+        for key in ["jpeg", "tiff", "jxl", "webp", "avif"] {
             let out = d.join(format!("{key}.out"));
             // A load error: "Couldn't read", the part removed.
             let never = AtomicI32::new(0);
@@ -531,7 +530,7 @@ mod tests {
     fn the_bar_goes_on_while_a_decoder_says_nothing() {
         let d = folder();
         let never = AtomicI32::new(0);
-        for key in ["jpeg", "tiff", "jxl"] {
+        for key in ["jpeg", "tiff", "jxl", "webp", "avif"] {
             // (On a busy PC the threads may wait for their turn: the best of a few tries.)
             let mut said = String::new();
             let even = (0..4).any(|_| {

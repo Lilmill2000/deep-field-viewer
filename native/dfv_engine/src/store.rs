@@ -67,6 +67,9 @@ pub struct Header {
     /// The pictures `How::page` can name: 1, unless the reader counted more
     /// (a TIFF's pages, F6; a PDF's, F18).
     pub pages: u32,
+    /// Further pictures follow the first, in time (`anim`): a GIF or a WebP
+    /// that moves. Found by the look at the file that every open takes.
+    pub moves: bool,
     /// What the load is to warn of however it goes: known since the open.
     pub note: Option<String>,
 }
@@ -93,6 +96,7 @@ impl Header {
             top: 0,
             asked: How::default(),
             pages: 1,
+            moves: false,
             note: None,
         }
     }
