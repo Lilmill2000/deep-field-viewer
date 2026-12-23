@@ -5,8 +5,11 @@
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::marker::PhantomData;
 use std::ptr::{null_mut, NonNull};
-use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex};
 
+use super::needs::{Asked, HEAVY, SEGMENT};
 use crate::clib::openjpeg::*;
 use crate::work::spread;
 
@@ -14,12 +17,22 @@ use crate::work::spread;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Trouble {
     Memory,
+    /// It asks for more than the file can have use for.
+    TooMuch,
     /// In OpenJPEG's words.
     Damaged(String),
 }
 
 /// Bytes a thread copies at once.
 const PART: usize = 1 << 20;
+/// Bytes OpenJPEG reads ahead for the headers (a tile's data it reads at once).
+const AHEAD: usize = 1 << 10;
+/// Bytes of lists that take OpenJPEG long, both to make and to free: a
+/// `cancel` doesn't wait for that.
+const LONG: u128 = 32 << 20;
+/// One such work at a time: when loads are cancelled one after the other,
+/// what they leave behind doesn't add up.
+static ONE: Mutex<()> = Mutex::new(());
 
 /// Where OpenJPEG reads.
 struct Source {
@@ -27,6 +40,28 @@ struct Source {
     len: usize,
     at: usize,
     workers: usize,
+    cancel: *const AtomicI32,
+    codec: *mut c_void,
+    comps: usize,
+    /// Work that markers may still ask for, in components (`HEAVY`).
+    heavy: usize,
+}
+
+impl Source {
+    /// Of `bytes` that headers may be in: whether what they ask for is still
+    /// little enough. `COD`, `QCD` and `MCO` are a few bytes each and speak of
+    /// every component; `TLM` has OpenJPEG copy a list, and there can be 256.
+    fn bears(&mut self, bytes: &[u8]) -> bool {
+        let asked = bytes.windows(2).filter(|b| b[0] == 0xFF).map(|b| match b[1] {
+            0x52 | 0x5C | 0x77 => self.comps,
+            0x55 => HEAVY / 256,
+            _ => 0,
+        });
+        let asked = asked.sum::<usize>();
+        // (Bytes that only look like it are few for the bytes there are.)
+        self.heavy = (self.heavy + 2 * bytes.len()).saturating_sub(asked);
+        self.heavy > 0
+    }
 }
 
 unsafe extern "C" fn read(buffer: *mut c_void, len: usize, user: *mut c_void) -> usize {
@@ -35,8 +70,14 @@ unsafe extern "C" fn read(buffer: *mut c_void, len: usize, user: *mut c_void) ->
     unsafe {
         let source = &mut *(user as *mut Source);
         let n = len.min(source.len - source.at);
-        if n == 0 {
+        if n == 0 || (*source.cancel).load(Ordering::Relaxed) != 0 {
             return usize::MAX;
+        }
+        if len <= AHEAD {
+            dfv_opj_forget_markers(source.codec);
+            if !source.bears(std::slice::from_raw_parts(source.data.add(source.at), n)) {
+                return usize::MAX;
+            }
         }
         // (A tile's bytes, all of them at once: a big one's come from the disk
         // and go into memory the system has yet to provide, a page at a time.)
@@ -74,8 +115,9 @@ unsafe extern "C" fn seek(to: i64, user: *mut c_void) -> c_int {
 
 /// Keeps the first error, whether one spoke of memory, and whether there was
 /// less of the picture than was promised.
-#[derive(Default)]
 struct Said {
+    codec: *mut c_void,
+    stream: *mut c_void,
     first: Option<String>,
     memory: bool,
     short: bool,
@@ -95,18 +137,54 @@ unsafe extern "C" fn warning(text: *const c_char, user: *mut c_void) {
     // SAFETY: as `error`.
     let (said, text) = unsafe { (&mut *(user as *mut Said), CStr::from_ptr(text).to_string_lossy()) };
     // (It warns of much that is no harm to the picture as well.)
-    said.short |= text.contains("inconsistent with stream length") || text.contains("segment too long");
+    said.short |= text.contains("segment too long");
+    if text.contains("inconsistent with stream length") {
+        said.short = true;
+        // SAFETY: OpenJPEG says so while it reads that part with these two.
+        unsafe { dfv_opj_cut_part(said.codec, said.stream) };
+    }
 }
 
-unsafe extern "C" fn info(_: *const c_char, _: *mut c_void) {}
+unsafe extern "C" fn info(text: *const c_char, user: *mut c_void) {
+    // SAFETY: as `error`; the main header has been read and is not in use.
+    unsafe {
+        if CStr::from_ptr(text).to_bytes().starts_with(b"Main header has been correctly decoded") {
+            dfv_opj_drop_transforms((*(user as *mut Said)).codec);
+        }
+    }
+}
+
+/// OpenJPEG's handle, with what it speaks to.
+struct Codec {
+    raw: *mut c_void,
+    said: NonNull<Said>,
+}
+
+// SAFETY: they belong to no thread, and whoever has the `Codec` is alone with them.
+unsafe impl Send for Codec {}
+
+impl Drop for Codec {
+    fn drop(&mut self) {
+        // SAFETY: made by `Reader::open`, used by nothing any more.
+        unsafe {
+            if !self.raw.is_null() {
+                opj_destroy_codec(self.raw);
+            }
+            drop(Box::from_raw(self.said.as_ptr()));
+        }
+    }
+}
 
 /// A codestream whose header has been read.
 pub struct Reader<'a> {
-    codec: *mut c_void,
+    /// (None after a `cancel`: another thread still makes its lists.)
+    codec: Option<Codec>,
     stream: *mut c_void,
     image: *mut Image,
     source: NonNull<Source>,
-    said: NonNull<Said>,
+    cancel: &'a AtomicI32,
+    asked: Asked,
+    limits: Limits,
     data: PhantomData<&'a [u8]>,
 }
 
@@ -115,58 +193,77 @@ unsafe impl Send for Reader<'_> {}
 
 impl Drop for Reader<'_> {
     fn drop(&mut self) {
+        let codec = self.codec.take();
+        if self.asked.held() > LONG {
+            // (Freed here when there can be no thread.)
+            let _ = thread(move || {
+                let _one = ONE.lock();
+                drop(codec);
+            });
+        }
         // SAFETY: made by `open`, used by nothing any more; OpenJPEG takes null.
         unsafe {
             opj_image_destroy(self.image);
-            if !self.codec.is_null() {
-                opj_destroy_codec(self.codec);
-            }
             if !self.stream.is_null() {
                 opj_stream_destroy(self.stream);
             }
             drop(Box::from_raw(self.source.as_ptr()));
-            drop(Box::from_raw(self.said.as_ptr()));
         }
     }
 }
 
+fn thread(f: impl FnOnce() + Send + 'static) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new().name("dfv jp2 lists".into()).spawn(f)
+}
+
 impl<'a> Reader<'a> {
-    /// `workers`: threads that may copy.
-    pub fn open(data: &'a [u8], workers: usize) -> Result<Reader<'a>, Trouble> {
-        let source = Box::new(Source { data: data.as_ptr(), len: data.len(), at: 0, workers });
+    /// `workers`: threads that may copy; `comps`: the picture's components;
+    /// `share`: bytes that OpenJPEG's lists may take. After a `cancel` the
+    /// next tile is an error, or not whole.
+    pub fn open(data: &'a [u8], comps: usize, share: u128, workers: usize, cancel: &'a AtomicI32) -> Result<Reader<'a>, Trouble> {
+        let (at, codec, stream) = (data.as_ptr(), null_mut(), null_mut());
+        let source = Box::new(Source { data: at, len: data.len(), at: 0, workers, cancel, codec, comps, heavy: HEAVY });
+        let mut said = NonNull::from(Box::leak(Box::new(Said { codec, stream, first: None, memory: false, short: false })));
+        let asked = Asked::new(data.len(), share);
+        let limits = Limits { stop: cancel.as_ptr(), blocks: asked.blocks(), segments: (share / SEGMENT) as u64 };
         // SAFETY: the calls in the order openjpeg.h gives, their nulls
         // checked; what they are given lives in the reader.
         unsafe {
             let mut reader = Reader {
-                codec: null_mut(),
-                stream: null_mut(),
+                codec: None,
+                stream,
                 image: null_mut(),
                 source: NonNull::from(Box::leak(source)),
-                said: NonNull::from(Box::leak(Box::<Said>::default())),
+                cancel,
+                asked,
+                limits,
                 data: PhantomData,
             };
-            reader.stream = opj_stream_create(64 << 10, 1);
-            reader.codec = opj_create_decompress(CODEC_J2K);
-            if reader.stream.is_null() || reader.codec.is_null() {
+            reader.stream = opj_stream_create(AHEAD, 1);
+            let codec = opj_create_decompress(CODEC_J2K);
+            reader.codec = Some(Codec { raw: codec, said });
+            if reader.stream.is_null() || codec.is_null() {
                 return Err(Trouble::Memory);
             }
+            reader.source.as_mut().codec = codec;
+            (said.as_mut().codec, said.as_mut().stream) = (codec, reader.stream);
             let user = reader.source.as_ptr() as *mut c_void;
             opj_stream_set_user_data(reader.stream, user, None);
             opj_stream_set_user_data_length(reader.stream, data.len() as u64);
             opj_stream_set_read_function(reader.stream, Some(read));
             opj_stream_set_skip_function(reader.stream, Some(skip));
             opj_stream_set_seek_function(reader.stream, Some(seek));
-            let said = reader.said.as_ptr() as *mut c_void;
-            opj_set_error_handler(reader.codec, Some(error), said);
-            opj_set_warning_handler(reader.codec, Some(warning), said);
-            opj_set_info_handler(reader.codec, Some(info), said);
+            let said = said.as_ptr() as *mut c_void;
+            opj_set_error_handler(codec, Some(error), said);
+            opj_set_warning_handler(codec, Some(warning), said);
+            opj_set_info_handler(codec, Some(info), said);
             let mut parameters: Box<DecoderParameters> = Box::new(std::mem::zeroed());
             opj_set_default_decoder_parameters(&mut *parameters);
-            if opj_setup_decoder(reader.codec, &mut *parameters) == 0
-                || opj_decoder_set_strict_mode(reader.codec, 0) == 0
-                || opj_read_header(reader.stream, reader.codec, &mut reader.image) == 0
+            if opj_setup_decoder(codec, &mut *parameters) == 0
+                || opj_decoder_set_strict_mode(codec, 0) == 0
+                || opj_read_header(reader.stream, codec, &mut reader.image) == 0
                 || reader.image.is_null()
-                || opj_set_decode_area(reader.codec, reader.image, 0, 0, 0, 0) == 0
+                || opj_set_decode_area(codec, reader.image, 0, 0, 0, 0) == 0
             {
                 return Err(reader.trouble());
             }
@@ -174,32 +271,103 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn trouble(&self) -> Trouble {
+    fn said(&self) -> Option<&Said> {
         // SAFETY: only OpenJPEG's calls write there, and none is running.
-        let said = unsafe { self.said.as_ref() };
-        if said.memory {
-            Trouble::Memory
-        } else {
-            Trouble::Damaged(said.first.clone().unwrap_or_else(|| "OpenJPEG gave no reason".into()))
+        self.codec.as_ref().map(|c| unsafe { c.said.as_ref() })
+    }
+
+    fn trouble(&self) -> Trouble {
+        if self.said().is_some_and(|s| s.memory) {
+            return Trouble::Memory;
         }
+        Trouble::Damaged(self.said().and_then(|s| s.first.clone()).unwrap_or_else(|| "OpenJPEG gave no reason".into()))
     }
 
-    /// Whether something was missing so far: the file is cut short.
+    /// Whether something was missing so far (or more was asked of the walk
+    /// over the packets than is sound): the file is cut short.
     pub fn short(&self) -> bool {
-        // SAFETY: as `trouble`.
-        unsafe { self.said.as_ref().short }
+        self.limits.blocks == 0 || self.said().is_some_and(|s| s.short)
     }
 
-    /// The next tile with its packets read; None after the last. After an
-    /// error there is none. After a `cancel` the tile isn't whole.
-    pub fn next_tile(&mut self, cancel: &AtomicI32) -> Result<Option<Tile>, Trouble> {
+    fn needs(&self, codec: *mut c_void, index: u32) -> Needs {
+        let mut needs = Needs::default();
+        // SAFETY: the header has been read, and has such a tile.
+        unsafe { dfv_opj_count(codec, index, self.asked.len().min(u32::MAX as usize) as u32, &mut needs) };
+        needs
+    }
+
+    /// Makes the lists of the next tile; false after a `cancel`, which finds
+    /// no way into OpenJPEG: another thread ends that work, and frees it all.
+    fn make_lists(&mut self, index: u32) -> Result<bool, Trouble> {
+        let Some(codec) = &self.codec else { return Ok(false) };
+        let (bytes, anew) = self.asked.take(&self.needs(codec.raw, index))?;
+        // SAFETY: that tile's headers have been read, and between two tiles
+        // nothing holds the old lists.
+        let make = move |codec: &Codec| unsafe { dfv_opj_make_lists(codec.raw, index, anew as i32) } != 0;
+        let made = if bytes > LONG || anew {
+            let Some(codec) = self.codec.take() else { return Ok(false) };
+            let (done, made) = std::sync::mpsc::channel();
+            let wanted = Arc::new(());
+            let still = wanted.clone();
+            thread(move || {
+                let _one = ONE.lock();
+                if Arc::strong_count(&still) == 1 {
+                    return drop(codec);
+                }
+                let made = make(&codec);
+                let _ = done.send((codec, made));
+            })
+            .map_err(|_| Trouble::Memory)?;
+            loop {
+                match made.recv_timeout(std::time::Duration::from_millis(5)) {
+                    Ok((codec, made)) => {
+                        self.codec = Some(codec);
+                        break made;
+                    }
+                    Err(RecvTimeoutError::Timeout) if self.cancel.load(Ordering::Relaxed) == 0 => {}
+                    Err(_) => return Ok(false),
+                }
+            }
+        } else {
+            self.codec.as_ref().is_some_and(make)
+        };
+        if made { Ok(true) } else { Err(self.trouble()) }
+    }
+
+    /// Bytes of the lists of the largest tile, as the main header has the
+    /// tiles, of which there are `across` by `down`: the first of a row or
+    /// column may begin before the picture, the second one doesn't. An error
+    /// when it asks for too much.
+    pub fn largest(&self, (across, down): (u64, u64)) -> Result<u128, Trouble> {
+        let mut most = 0;
+        let Some(codec) = self.codec.as_ref().map(|c| c.raw) else { return Ok(0) };
+        for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)].into_iter().filter(|&(x, y)| x < across && y < down) {
+            let mut asked = self.asked;
+            most = most.max(asked.take(&self.needs(codec, (y * across + x) as u32))?.0);
+        }
+        Ok(most)
+    }
+
+    /// The next tile with its packets read; None after the last, or a
+    /// `cancel`. After an error there is none.
+    pub fn next_tile(&mut self) -> Result<Option<Tile>, Trouble> {
         let mut counts = TileCounts::default();
-        // SAFETY: the header has been read; `counts` is the shim's to write,
-        // and `cancel` an i32 that it reads as an atomic.
-        match unsafe { dfv_opj_next_tile(self.codec, self.stream, cancel.as_ptr(), &mut counts) } {
+        let Some(codec) = self.codec.as_ref().map(|c| c.raw) else { return Ok(None) };
+        // SAFETY: the header has been read; `counts` is the shim's to write.
+        match unsafe { dfv_opj_next_tile(codec, self.stream, &mut counts) } {
             1 => {}
             0 => return Ok(None),
             _ => return Err(self.trouble()),
+        }
+        if counts.comps > 0 {
+            if !self.make_lists(counts.index)? {
+                return Ok(None);
+            }
+            // SAFETY: that tile's lists are there; `limits` points to the
+            // `cancel` of `open`, an i32 that the shim reads as an atomic.
+            if unsafe { dfv_opj_read_tile(codec, &mut self.limits, &mut counts) } == 0 {
+                return Err(self.trouble());
+            }
         }
         let mut tile = Tile {
             counts,
@@ -216,7 +384,7 @@ impl<'a> Reader<'a> {
         // becomes ours.
         unsafe {
             let on = dfv_opj_take_tile(
-                self.codec,
+                codec,
                 self.stream,
                 &counts,
                 tile.comps.as_mut_ptr(),

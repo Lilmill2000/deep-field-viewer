@@ -27,9 +27,9 @@ pub(crate) mod wave;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use self::boxes::Said;
+use self::boxes::{Said, Size};
 use self::codestream::{Reader, Trouble};
-use self::look::{Brush, Look};
+use self::look::{Brush, Far, Look};
 use self::tile::{decode_blocks, raise, Work};
 use self::wave::zeroes;
 use crate::budget::Budget;
@@ -70,13 +70,15 @@ pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan),
     // Every 2^20 pixels of a picture that isn't blank take a byte and more,
     // five wavelets down: a few bytes that promise a huge one are refused
     // before anything is taken for it.
+    // (A blank one that is whole ends as it should.)
     let pixels = look.width as u64 * look.height as u64;
-    if pixels > 1 << 26 && pixels >> 20 > stream.len() as u64 {
+    if pixels > 1 << 26 && pixels >> 20 > stream.len() as u64 && !stream.ends_with(&[0xFF, 0xD9]) {
         return Err(Error::damaged(messages::INCOMPLETE));
     }
     let share = (budget.ram as f64 * RAM_SHARE) as u128;
-    let scratch = needs::lists(&said, stream, share)? + coefficients(&said, &look);
-    drop(Reader::open(stream, 1).map_err(trouble)?);
+    let tables = needs::tables(&said, stream, share)?;
+    let largest = Reader::open(stream, said.size.comps.len(), share, 1, &AtomicI32::new(0)).and_then(|r| r.largest(said.size.tiles()));
+    let scratch = tables + largest.map_err(trouble)? + coefficients(&said, &look);
     header.width = look.width;
     header.height = look.height;
     header.bits = look.bits;
@@ -97,6 +99,7 @@ fn unreadable(why: &str) -> Error {
 fn trouble(t: Trouble) -> Error {
     match t {
         Trouble::Memory => no_memory(),
+        Trouble::TooMuch => Error::damaged(messages::INCOMPLETE),
         Trouble::Damaged(why) => unreadable(&why),
     }
 }
@@ -109,7 +112,8 @@ fn no_memory() -> Error {
 
 /// Bytes for the coefficients of the tiles that are decoded at the same
 /// time, and for the resolutions on the way (a quarter of the picture in
-/// numbers of twice the size, a sixteenth beside it).
+/// numbers of twice the size, a sixteenth beside it); and for the components
+/// that are gathered (`gather`).
 fn coefficients(said: &Said, look: &Look) -> u128 {
     let size = &said.size;
     let area = |w: u32, h: u32| {
@@ -120,7 +124,9 @@ fn coefficients(said: &Said, look: &Look) -> u128 {
     let tile = area(w.min(size.tile_w), h.min(size.tile_h));
     let samples = area(w, h).min(tile + BATCH as u128);
     let deep = size.comps.iter().zip(&look.needed).any(|(c, needed)| *needed && c.precision > 10);
-    samples * if deep { 4 } else { 2 } * 13 / 8
+    let whole = |c: usize| size.comps[c].grid(size).map(|v| v as u128).into_iter().skip(2).product::<u128>();
+    let gathered = look.astride(size).into_iter().map(whole).sum::<u128>();
+    samples * if deep { 4 } else { 2 } * 13 / 8 + gathered * 2
 }
 
 // ---- the load ------------------------------------------------------------------------------
@@ -159,8 +165,8 @@ impl Whole for Jp2Whole {
             return Err(no_memory());
         }
         let stream = &self.data[self.said.boxes.stream.clone()];
-        needs::tiles(&self.said, stream, self.share, cancel)?;
-        let result = decode(stream, &self.said, look, out, cancel, workers, rows);
+        let reader = Reader::open(stream, self.said.size.comps.len(), self.share, workers, cancel);
+        let result = reader.map_err(trouble).and_then(|r| decode(r, &self.said, look, out, cancel, workers, rows));
         if cancel.load(Ordering::Acquire) != 0 {
             return Err(Error::cancelled());
         }
@@ -232,7 +238,7 @@ impl<'a> Canvas<'a> {
 }
 
 fn decode(
-    stream: &[u8],
+    mut reader: Reader,
     said: &Said,
     mut look: Look,
     out: &mut [u8],
@@ -243,54 +249,47 @@ fn decode(
     let from = (said.size.x0, said.size.y0);
     let (width, height) = (look.width as usize, look.height as usize);
     // Every tile's lists: what is coded where.
-    let mut reader = Reader::open(stream, workers).map_err(trouble)?;
     let (across, down) = said.size.tiles();
     let count = (across * down) as usize;
     let mut seen = zeroes::<u8>(count).ok_or_else(no_memory)?;
     let precisions = look.precisions();
     let (mut works, mut damaged) = (Vec::new(), false);
     while cancel.load(Ordering::Relaxed) == 0 {
-        match reader.next_tile(cancel) {
+        match reader.next_tile() {
             Ok(Some(tile)) => {
                 let last = tile.last;
-                let new = seen.get_mut(tile.counts.index as usize).is_some_and(|s| std::mem::replace(s, 1) == 0);
-                if new && tile.counts.comps as usize == precisions.len() {
+                // (One without data has no components.)
+                let index = tile.counts.index as usize;
+                if tile.counts.comps as usize == precisions.len() && seen.get(index) == Some(&0) {
                     works.push(Work::new(tile, &precisions, &look.needed)?);
+                    seen[index] = 1;
                 }
                 if last {
                     break;
                 }
             }
             Ok(None) => break,
-            Err(Trouble::Damaged(_)) if !works.is_empty() => {
+            Err(Trouble::Damaged(_) | Trouble::TooMuch) if !works.is_empty() => {
                 damaged = true;
                 break;
             }
             Err(t) => return Err(trouble(t)),
         }
     }
-    let short = reader.short() || works.len() < count;
-    drop(reader);
     if cancel.load(Ordering::Relaxed) != 0 {
         return Err(Error::cancelled());
     }
+    let short = reader.short() || works.len() < count;
+    drop(reader);
     if works.is_empty() {
         return Err(Error::damaged(messages::INCOMPLETE));
     }
-    // (A tile that has nothing to show of a component is damaged.)
-    let whole = |w: &Work| w.comps.iter().all(|c| c.idle || (c.size(c.resolutions() - 1).0 > 0 && c.size(c.resolutions() - 1).1 > 0));
-    let all = works.len();
-    works.retain(|w| {
-        let whole = whole(w);
-        seen[w.index() as usize] &= whole as u8;
-        whole
-    });
-    damaged |= works.len() < all;
 
     // First the lowest resolutions of all of them, for a look.
     let least = works.iter().map(Work::resolutions).min().unwrap_or(1);
-    // (A small one's transparency is looked at in full.)
-    let less = if width * height < LOOK_PIXELS { 0 } else { LOOK_LESS.min(least - 1) };
+    // (A small one's transparency is looked at in full. And what lies between
+    // two entries of a palette is another colour altogether.)
+    let less = if width * height < LOOK_PIXELS || look.indexed { 0 } else { LOOK_LESS.min(least - 1) };
     let shown = less == LOOK_LESS;
     let first = shown || look.maybe_alpha.is_some();
     if first {
@@ -309,10 +308,20 @@ fn decode(
             }
         }
         if shown {
-            if let Some(coarse) = coarse(&works, &look, from) {
+            if let Some(coarse) = coarse(&works, &look, &said.size) {
                 rows.coarse(coarse);
             }
         }
+    }
+
+    let detail = |n: usize| if first { n - less..n } else { 0..n };
+    let mut far: Vec<Option<Far>> = look.needed.iter().map(|_| None).collect();
+    // (Components that were transformed together stay together.)
+    let mixed = works.iter().any(Work::is_mixed);
+    for c in look.astride(&said.size).into_iter().filter(|&c| c > 2 || !mixed) {
+        let (gathered, harmed) = gather(&mut works, c, &said.size, detail, workers, cancel)?;
+        far[c] = Some(gathered);
+        damaged |= harmed;
     }
 
     // Then the rest, as many tiles at a time as there is to be memory for.
@@ -321,17 +330,11 @@ fn decode(
         blank(&canvas, &look, from, said.size.tile(i as u64));
     }
     while !works.is_empty() {
-        let mut samples = 0;
-        let fits = works.iter().take_while(|w| {
-            samples += w.samples();
-            samples <= BATCH
-        });
-        let n = fits.count().max(1);
-        let rest = works.split_off(n);
+        let rest = works.split_off(batch(&works));
         let mut batch = std::mem::replace(&mut works, rest);
-        damaged |= decode_blocks(&mut batch, |n| if first { n - less..n } else { 0..n }, workers, cancel)?;
+        damaged |= decode_blocks(&mut batch, detail, workers, cancel)?;
         raise(&mut batch, |n| n.saturating_sub(2), workers, cancel)?;
-        paint(&batch, &look, from, 0, &canvas, workers, cancel)?;
+        paint(&batch, &look, &far, from, 0, &canvas, workers, cancel)?;
         let_go(batch, workers);
     }
     // (Of a file that ends early, the last block has no end either.)
@@ -342,6 +345,51 @@ fn decode(
     } else {
         None
     })
+}
+
+/// How many of the tiles are decoded at the same time.
+fn batch(works: &[Work]) -> usize {
+    let mut samples = 0;
+    let fits = works.iter().take_while(|w| {
+        samples += w.samples();
+        samples <= BATCH
+    });
+    fits.count().max(1)
+}
+
+/// Component `c` of the whole picture: some of its samples belong to pixels
+/// of two tiles, or a tile has pixels and no sample for them (`Look::astride`).
+/// From here on it is not the tiles' any more. Also whether a block was damaged.
+fn gather(
+    works: &mut [Work],
+    c: usize,
+    size: &Size,
+    detail: impl Fn(usize) -> std::ops::Range<usize>,
+    workers: usize,
+    cancel: &AtomicI32,
+) -> Result<(Far, bool), Error> {
+    let mut far = Far::new(&size.comps[c], size)?;
+    let mut damaged = false;
+    let mut left = works;
+    while !left.is_empty() {
+        let n = batch(left);
+        let (now, rest) = left.split_at_mut(n);
+        // (Only this one of them, for the while.)
+        let idle: Vec<Vec<bool>> = now.iter().map(|w| w.comps.iter().map(|c| c.idle).collect()).collect();
+        for work in now.iter_mut() {
+            work.comps.iter_mut().enumerate().for_each(|(i, own)| own.idle |= i != c);
+        }
+        damaged |= decode_blocks(now, &detail, workers, cancel)?;
+        raise(now, |n| n - 1, workers, cancel)?;
+        for (work, idle) in now.iter_mut().zip(idle) {
+            far.take(&work.comps[c])?;
+            work.comps[c].let_go();
+            work.comps.iter_mut().zip(idle).for_each(|(own, idle)| own.idle = idle);
+            work.comps[c].idle = true;
+        }
+        left = rest;
+    }
+    Ok((far, damaged))
 }
 
 /// Lets the memory go on a pool thread, when one is free: giving 100 MB back
@@ -370,8 +418,19 @@ fn blank(canvas: &Canvas, look: &Look, from: (u32, u32), tile: [i32; 4]) {
     canvas.landed(y0, y1, x1 - x0);
 }
 
-/// Paints the tiles, made `1 / 2^reduce` of their size.
-fn paint(works: &[Work], look: &Look, from: (u32, u32), reduce: usize, canvas: &Canvas, workers: usize, cancel: &AtomicI32) -> Result<(), Error> {
+/// Paints the tiles, made `1 / 2^reduce` of their size; `far`: what was
+/// gathered of the components, or empty.
+#[allow(clippy::too_many_arguments)]
+fn paint(
+    works: &[Work],
+    look: &Look,
+    far: &[Option<Far>],
+    from: (u32, u32),
+    reduce: usize,
+    canvas: &Canvas,
+    workers: usize,
+    cancel: &AtomicI32,
+) -> Result<(), Error> {
     let mut parts: Vec<(usize, usize, usize)> = Vec::new();
     for (i, work) in works.iter().enumerate() {
         let [_, y0, _, y1] = look.place(work.corners(), from, reduce);
@@ -385,7 +444,7 @@ fn paint(works: &[Work], look: &Look, from: (u32, u32), reduce: usize, canvas: &
         if x0 >= x1 || first >= end {
             return Ok(());
         }
-        let mut brush = Brush::new(look, &works[i], reduce, first - top)?;
+        let mut brush = Brush::new(look, &works[i], far, reduce, first - top)?;
         for y in first..end {
             // SAFETY: tiles don't overlap, no tile is here twice, and each of
             // its rows is in one part.
@@ -398,11 +457,27 @@ fn paint(works: &[Work], look: &Look, from: (u32, u32), reduce: usize, canvas: &
 
 /// The whole picture at an eighth of its size; None when there is no room
 /// for it (it is only a first look).
-fn coarse(works: &[Work], look: &Look, from: (u32, u32)) -> Option<Coarse> {
+fn coarse(works: &[Work], look: &Look, size: &Size) -> Option<Coarse> {
+    let (from, whole) = ((size.x0, size.y0), [size.x0, size.y0, size.x1, size.y1].map(|v| v as i32));
     let (width, height) = (look.width.div_ceil(Coarse::SCALE), look.height.div_ceil(Coarse::SCALE));
     let mut rgb = zeroes::<u8>(width as usize * height as usize * 3)?;
     rgb.fill(PAGE[0]);
     let canvas = Canvas::new(&mut rgb, width as usize, height as usize, &NoRows);
-    paint(works, look, from, LOOK_LESS, &canvas, 1, &AtomicI32::new(0)).ok()?;
+    paint(works, look, &[], from, LOOK_LESS, &canvas, 1, &AtomicI32::new(0)).ok()?;
+    // Where the picture begins between two of its pixels, there may be one
+    // more of them at its end: as the one beside it.
+    let [_, _, x1, y1] = look.place(whole, from, LOOK_LESS);
+    let (w, h, row) = (width as usize, height as usize, width as usize * 3);
+    if 0 < x1 && x1 < w {
+        for line in rgb.chunks_exact_mut(row) {
+            let (done, open) = line.split_at_mut(x1 * 3);
+            open.chunks_exact_mut(3).for_each(|p| p.copy_from_slice(&done[x1 * 3 - 3..]));
+        }
+    }
+    if 0 < y1 && y1 < h {
+        for y in y1..h {
+            rgb.copy_within((y1 - 1) * row..y1 * row, y * row);
+        }
+    }
     Some(Coarse { width, height, rgb })
 }

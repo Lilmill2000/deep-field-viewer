@@ -113,7 +113,7 @@ pub fn check_there(out: &Path, reading: Option<&Path>) -> Result<(), Error> {
 }
 
 /// Whether both names are there and are of one file.
-pub(super) fn same_file(a: &Path, b: &Path) -> bool {
+pub fn same_file(a: &Path, b: &Path) -> bool {
     let (a, b) = (long_path(a), long_path(b));
     exists(&a) && sys::samefile(&a, &b)
 }

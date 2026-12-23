@@ -54,7 +54,7 @@ mod each {
 
     pub fn here() -> (u32, Handle) {
         // SAFETY: no arguments.
-        let id = unsafe { libc::gettid() } as u32;
+        let id = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
         (id, id)
     }
 

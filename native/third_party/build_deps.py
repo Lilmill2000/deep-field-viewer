@@ -446,12 +446,18 @@ class Builder:
                 "shims": {s.file: hashlib.sha256((SHIM / s.file).read_bytes().replace(b"\r\n", b"\n")).hexdigest() for s in r.shims}}
         if not self.windows:
             what["target"] = [self.target, self.options(r), self.t.env]
+            if any(self.shim_flags(s) != s.flags for s in r.shims):
+                what["shim flags"] = [self.shim_flags(s) for s in r.shims]
         return hashlib.sha256(json.dumps(what, sort_keys=True).encode()).hexdigest()
 
     def flags(self, work):
         # The build folder's path (the user's name in it) must not end up in
         # the exe through __FILE__.
         return [*self.t.flags, f"-ffile-prefix-map={work.as_posix()}=."]
+
+    def shim_flags(self, shim):
+        """A shim's flags, with the system's own mutex where OpenJPEG's headers ask for its kind."""
+        return shim.flags if self.windows else tuple(f.replace("-DMUTEX_win32", "-DMUTEX_pthread") for f in shim.flags)
 
     def options(self, r):
         """The build system's options: the recipe's and the target's own."""
@@ -500,7 +506,7 @@ class Builder:
             obj = work / (Path(shim.file).stem + (".obj" if self.windows else ".o"))
             cc = self.tools["g++" if shim.file.endswith(".cc") else "gcc"]
             inc = [f"-I{ {'s': s, 'b': b}[i.partition('/')[0]] / i.partition('/')[2] }" for i in shim.include]
-            self.run(log, [cc, "-O2", "-DNDEBUG", "-Wall", *flags, f"-ffile-prefix-map={SHIM.as_posix()}=shim", *shim.flags, *inc,
+            self.run(log, [cc, "-O2", "-DNDEBUG", "-Wall", *flags, f"-ffile-prefix-map={SHIM.as_posix()}=shim", *self.shim_flags(shim), *inc,
                            "-c", SHIM / shim.file, "-o", obj], work)
             # Apple's ar has no D; ZERO_AR_DATE does the same there.
             self.run(log, [self.tools["ar"], "rcs" if "apple" in self.target else "rcsD", new / "lib" / f"lib{shim.lib}.a", obj], work)
