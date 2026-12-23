@@ -83,16 +83,21 @@ pub(super) struct State {
     pub(super) ready: bool,
     /// By when it has to be there, else it is asked for again; then after twice the time (X11).
     pub(super) shown_by: Option<(Instant, Duration)>,
-    /// Nothing of it is seen: it is painted when it is again.
-    pub(super) hidden: bool,
+    /// Nothing of it is seen, as another window covers it, or as it is minimised or on
+    /// another desktop: it is painted when it is again.
+    pub(super) covered: bool,
+    pub(super) put_away: bool,
+    /// The viewer has been told: its client area is (0, 0), as Windows has it for a
+    /// minimised window. (By that a film rests.)
+    away: bool,
     painted: bool,
     /// A dialog is over it: it hears neither pointer nor keys (`Win::dialog`).
     pub(super) disabled: bool,
     /// The system says when the next picture may come (Wayland); it may now,
-    /// or that has been asked for.
+    /// or that has been asked for, and when.
     pub(super) waits: bool,
     pub(super) free: bool,
-    pub(super) asked: bool,
+    pub(super) asked: Option<Instant>,
 }
 
 impl State {
@@ -103,7 +108,29 @@ impl State {
     /// Whether it can be painted now. (Its very first picture is painted even
     /// where nobody sees it: the viewer's further steps wait for that.)
     fn open(&self) -> bool {
-        self.ready && !(self.hidden && self.painted) && self.client == self.real
+        self.ready && !self.hidden() && self.client == self.real
+    }
+
+    fn hidden(&self) -> bool {
+        self.painted && (self.covered || self.put_away)
+    }
+
+    /// Whether it has just gone out of sight or come back, to be told to the viewer.
+    pub(super) fn turned(&mut self) -> bool {
+        let away = self.hidden();
+        std::mem::replace(&mut self.away, away) != away
+    }
+
+    /// Wayland tells no program that nobody sees its window: only the next picture is
+    /// not asked for. When that has gone on for this long, it is taken for hidden.
+    pub(super) fn unwanted(&self) -> Option<Instant> {
+        self.asked.filter(|_| !self.put_away).map(|t| t + UNWANTED)
+    }
+
+    /// When something of its own is due next.
+    pub(super) fn next(&self) -> Option<Instant> {
+        let timers = self.timers.iter().map(|t| t.2);
+        timers.chain(self.size_by).chain(self.shown_by.map(|t| t.0)).chain(self.unwanted()).min()
     }
 }
 
@@ -249,6 +276,18 @@ pub(super) fn looks(el: &dyn ActiveEventLoop, title: &str, client: (i32, i32), d
     }
     // SAFETY: the owner's window, which is open.
     unsafe { look.with_window_type(WindowType::Dialog).with_parent_window(raw) }
+}
+
+/// (`State::unwanted`)
+const UNWANTED: Duration = Duration::from_millis(500);
+
+/// Something has happened to it that winit has no word for: is it still to be seen?
+#[cfg(target_os = "linux")]
+pub(super) fn look(win: Win) {
+    // (Before its first `Expose` it isn't there yet, and Wayland tells nobody.)
+    let Some(w) = window(win).filter(|w| !wayland(&**w) && state(win, |s| s.ready) == Some(true)) else { return };
+    let gone = super::super::linux::unseen(&*w);
+    state(win, |s| s.put_away = gone);
 }
 
 /// How long an X11 window manager may take to show a window until it is asked again.
@@ -409,9 +448,9 @@ impl Win {
         self.note(|s| s.urgent = !s.invalid.is_empty());
     }
 
-    /// The client area's width and height in pixels.
+    /// The client area's width and height in pixels; (0, 0) while nothing of it is seen.
     pub fn client(self) -> (i32, i32) {
-        state(self, |s| s.client).unwrap_or((0, 0))
+        state(self, |s| if s.away { (0, 0) } else { s.client }).unwrap_or((0, 0))
     }
 
     /// 96 for a screen at 100%.
@@ -525,6 +564,8 @@ impl Win {
         let whole = if on { screen(&*w) } else { None };
         self.note(|s| {
             s.full = on;
+            // (Who asks for that sees it, or will.)
+            s.away = false;
             let to = if on { whole } else { s.before.take() };
             if on {
                 s.before = Some(s.client);
@@ -688,7 +729,7 @@ pub(super) fn to_paint(win: Win) -> bool {
     let (now, ask) = state(win, |s| {
         let wanted = !s.invalid.is_empty() && s.open();
         let now = wanted && (s.free || !s.waits);
-        (now, wanted && !now && !std::mem::replace(&mut s.asked, true))
+        (now, wanted && !now && s.asked.replace(s.asked.unwrap_or_else(Instant::now)).is_none())
     })
     .unwrap_or_default();
     if ask {

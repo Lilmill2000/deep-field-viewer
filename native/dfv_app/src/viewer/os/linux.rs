@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use super::Dirs;
 #[cfg(not(test))]
-pub use shown::{belongs_to, has_keyboard, loaded, maximised_at_once, named, show_again};
+pub use shown::{belongs_to, has_keyboard, loaded, maximised_at_once, named, show_again, unseen};
 
 /// The folder of the program's own files.
 const NAME: &str = "deep-field-viewer";
@@ -142,6 +142,29 @@ mod shown {
                 change(x.display, x.window, atoms[0], XA_ATOM, 32, 0, atoms[1..].as_ptr(), 2);
             }
         }
+    }
+
+    /// On X11: nothing of `window` can be seen, as it is minimised or on another of the
+    /// user's desktops: it is not mapped then, or it says so itself.
+    pub fn unseen(window: &dyn Window) -> bool {
+        /// `XWindowAttributes`, 136 bytes: its `map_state`, and room for the rest.
+        #[repr(C, align(8))]
+        struct Attributes {
+            before: [u8; 92],
+            map_state: c_int,
+            after: [u8; 104],
+        }
+        const VIEWABLE: c_int = 2;
+        let Some(x) = X11::of(window) else { return false };
+        let Some(read) = x.function(c"XGetWindowAttributes") else { return false };
+        let mut a = Attributes { before: [0; 92], map_state: VIEWABLE, after: [0; 104] };
+        // SAFETY: the function with its own types, on winit's display and its window,
+        // and more room than it writes (0: it wrote nothing).
+        let read = unsafe {
+            let read: unsafe extern "C" fn(*mut c_void, c_ulong, *mut Attributes) -> c_int = std::mem::transmute(read);
+            read(x.display, x.window, &mut a) != 0
+        };
+        read && a.map_state != VIEWABLE || window.is_minimized() == Some(true)
     }
 
     /// On X11: `window` was to be shown, and nothing of it has come onto the screen. If

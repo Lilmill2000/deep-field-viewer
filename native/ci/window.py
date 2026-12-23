@@ -20,6 +20,7 @@ import json
 import os
 import random
 import re
+import select
 import shutil
 import signal
 import socket
@@ -219,12 +220,21 @@ class Viewer:
         """ms until the program was gone, which must be in order."""
         since = since or time.time()
         try:
-            code = self.p.wait(seconds)
+            if self.p.returncode is None and hasattr(os, "pidfd_open"):
+                # (Python's own waiting only looks now and then: after 16, 32, 64 ms.)
+                end = os.pidfd_open(self.pid)
+                select.select([end], [], [], seconds)
+                os.close(end)
+                gone = time.time()
+                code = self.p.wait(0.5)
+            else:
+                code = self.p.wait(seconds)
+                gone = time.time()
         except subprocess.TimeoutExpired:
             text = self.stack()
             self.kill()
             raise Fault(f"it hangs: {seconds} s after it was closed it runs on; {text}") from None
-        took = (time.time() - since) * 1e3
+        took = (gone - since) * 1e3
         words = self.words()
         self.said.close()
         must(well(code, words), f"it ended with {code} and says {words!r}")
@@ -777,6 +787,64 @@ def grown(place, name):
         v.ended()
 
 
+def out_of_sight(place, name):
+    """While nobody sees its window the viewer is told that it is (0, 0) large (a film
+    rests by that), and its size again when somebody does."""
+    def away(how, v):
+        since = time.time()
+        v.until(how, lambda s: s["client"] == [0, 0], 5)
+        told = (time.time() - since) * 1e3
+        time.sleep(0.3)
+        before = v.cpu()
+        time.sleep(1)
+        now = v.cpu()
+        note(f"{name}: {how}: told after {told:.0f} ms, then {now[0] - before[0]:.2f} ms of CPU and {now[1] - before[1]} wake-ups in 1 s")
+
+    def back(how, v, picture, but=None):
+        v.until("back: " + how, lambda s: tuple(s["client"]) == SIZE, 5)
+        v.shows(picture)
+        same(v, place, name + "-" + how.replace(" ", "-"), but)
+    corner = (place.size[0] - 3, place.size[1] - 3)
+    place.move(*corner)
+    with Viewer(place, picture("1.jpg")) as v:
+        v.shows("1.jpg")
+        if place.wayland:
+            x0, y0 = same(v, place, name + "-1", corner)
+            place.click(x0 + SIZE[0] - 91, y0 - 17)                 # (the first of its three buttons)
+            place.move(*corner)
+            time.sleep(0.3)
+            must(place.at(v, v.dump(), place.shot()) is None, "it is still to be seen")
+            v.key("PageDown")
+            away("minimised, and paged then", v)
+            tab, held = place.code("Tab"), place.code("Super_L")
+            for kind, code in ((2, held), (2, tab), (3, tab), (3, held)):
+                place.x.fake(kind, code)
+                time.sleep(0.05)
+            back("minimised", v, "2.jpg", corner)
+            v.close()
+            return
+        w = place.windows(v.pid)[0]
+        place.tell(w, "WM_CHANGE_STATE", 3)
+        away("minimised", v)
+        v.key("PageDown")
+        place.tell(w, "_NET_ACTIVE_WINDOW", 2, 0)
+        back("minimised", v, "2.jpg")
+        place.tell(place.root, "_NET_CURRENT_DESKTOP", 1, 0)
+        away("on another desktop", v)
+        place.tell(place.root, "_NET_CURRENT_DESKTOP", 0, 0)
+        back("on another desktop", v, "2.jpg")
+        over = place.root.create_window(0, 0, *place.size, 0, place.d.screen().root_depth, override_redirect=1, background_pixel=0x336699)
+        over.map()
+        place.d.sync()
+        away("covered", v)
+        v.key("PageUp")
+        time.sleep(0.5)
+        over.destroy()
+        place.d.sync()
+        back("covered", v, "1.jpg")
+        v.close()
+
+
 def place_kept(place, name):
     """Without the test's size: its own place, kept from one start to the next."""
     with Viewer(place, picture("1.jpg"), size=None) as v:
@@ -1143,9 +1211,10 @@ def libraries(place, name):
 
 
 def with_its_desktop(name, times=12):
-    """It is started while the desktop is still starting itself: openbox then loses the
-    word to show a window now and then, any program's (the second half counts that)."""
-    took, lost, all_of_them = [], 0, 0
+    """It is started while the desktop is still starting itself: the word to show its window
+    then goes unheard now and then. Is that so for any window? One of nothing on each server
+    says it, shown 0 to 46 ms after openbox is there."""
+    took, lost = [], []
     for _ in range(times):
         with X() as place, Viewer(place, picture("1.jpg")) as v:
             v.until("its first picture", lambda s: s["first_paint_done"])
@@ -1153,19 +1222,16 @@ def with_its_desktop(name, times=12):
             v.shows("1.jpg")
             v.close()
     note(f"{name}: started with its window manager: its first picture after {ms(took)}")
-    for _ in range(times):
+    for after in range(0, 48, 2):
         with X() as place:
-            plain = []
-            for _ in range(8):
-                w = place.root.create_window(50, 50, 200, 100, 0, place.d.screen().root_depth)
-                w.map()
-                place.d.flush()
-                plain.append(w)
-                time.sleep(0.004)
-            time.sleep(0.7)
-            lost += sum(w.get_attributes().map_state == 0 for w in plain)
-            all_of_them += len(plain)
-    note(f"{name}: of {all_of_them} windows of nothing, made in the first 30 ms of openbox, {lost} never came")
+            w = place.root.create_window(50, 50, 200, 100, 0, place.d.screen().root_depth)
+            place.d.sync()
+            time.sleep(after / 1e3)
+            w.map()
+            place.d.flush()
+            time.sleep(0.5)
+            lost += [after] if w.get_attributes().map_state == 0 else []
+    note(f"{name}: of 24 windows of nothing {len(lost)} were not there after half a second: shown {lost} ms after openbox")
 
 
 def lost(name, make):
@@ -1366,6 +1432,7 @@ def tests():
                                     first_picture(w(), "Wayland, one core", 6, before=["taskset", "-c", "1"]))
     yield "x11-journey", lambda: journey(x(), "x11-journey")
     yield "x11-grown", lambda: grown(x(), "x11-grown")
+    yield "x11-unseen", lambda: out_of_sight(x(), "x11-unseen")
     yield "x11-place", lambda: place_kept(x(), "x11-place")
     yield "x11-place-strace", lambda: looked_into(x(), "x11-place-strace", size=None)
     yield "x11-null", lambda: null_window(x(), "x11-null")
@@ -1379,6 +1446,7 @@ def tests():
     yield "x11-rest", lambda: at_rest(x(), "x11-rest")
     yield "wayland-journey", lambda: of("wayland-journey", journey)
     yield "wayland-grown", lambda: of("wayland-grown", grown)
+    yield "wayland-unseen", lambda: of("wayland-unseen", out_of_sight)
     yield "wayland-second", lambda: of("wayland-second", second_window)
     yield "wayland-buttons", lambda: of("wayland-buttons", title_buttons)
     yield "wayland-keys", lambda: of("wayland-keys", keys_after_a_title)

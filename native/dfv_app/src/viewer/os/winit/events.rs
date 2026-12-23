@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use ::winit::application::ApplicationHandler;
 use ::winit::data_transfer::{DataTransferId, TypeHint, TypedData};
 use ::winit::dpi::{PhysicalPosition, PhysicalSize};
-use ::winit::event::{ElementState, KeyEvent, MouseButton, StartCause, WindowEvent};
+use ::winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, StartCause, WindowEvent};
 use ::winit::event_loop::{ActiveEventLoop, AsyncRequestSerial, ControlFlow, DndAction, EventLoop};
 use ::winit::keyboard::ModifiersState;
 use ::winit::window::WindowId;
@@ -116,6 +116,8 @@ struct Handler {
     /// the keys since then wait in their order.
     pasting: Option<(AsyncRequestSerial, Instant)>,
     keys: VecDeque<(Win, Key, Mods, bool)>,
+    /// winit has told us why it woke.
+    heard: bool,
 }
 
 /// The viewer's own window. (A second one has the next number.)
@@ -139,6 +141,7 @@ impl Handler {
             dropped: None,
             pasting: None,
             keys: VecDeque::new(),
+            heard: true,
         }
     }
 
@@ -212,10 +215,13 @@ impl Handler {
                 }
             }
             WindowEvent::Occluded(hidden) => {
-                state(win, |s| s.hidden = hidden);
+                state(win, |s| s.covered = hidden);
             }
             WindowEvent::Focused(front) => {
                 state(win, |s| s.front = front);
+                // (It comes with a window that is shown again, too.)
+                #[cfg(target_os = "linux")]
+                window::look(win);
                 if !front {
                     self.hand(win).clicks.forget();
                 }
@@ -406,6 +412,10 @@ impl Handler {
     /// All that waits, before the user's next word: what other threads wait for,
     /// what was posted, the painting, the timers; then what to wait for.
     fn settle(&mut self, el: &dyn ActiveEventLoop) {
+        #[cfg(target_os = "linux")]
+        if !std::mem::replace(&mut self.heard, true) {
+            wins().into_iter().for_each(window::look);
+        }
         self.tell_move();
         let end = Instant::now() + TURN;
         let mut more = true;
@@ -428,7 +438,7 @@ impl Handler {
                 window::ready(win);
             }
         }
-        let next = wins().into_iter().filter_map(|w| state(w, |s| s.timers.iter().map(|t| t.2).chain(s.size_by).chain(s.shown_by.map(|t| t.0)).min()).flatten());
+        let next = wins().into_iter().filter_map(|w| state(w, |s| s.next()).flatten());
         let next = next.chain(self.pasting.map(|p| p.1)).min();
         el.set_control_flow(match next {
             _ if more => ControlFlow::Poll,
@@ -439,7 +449,17 @@ impl Handler {
 }
 
 impl ApplicationHandler for Handler {
-    fn new_events(&mut self, _: &dyn ActiveEventLoop, _: StartCause) {}
+    fn new_events(&mut self, _: &dyn ActiveEventLoop, cause: StartCause) {
+        self.heard = !matches!(cause, StartCause::WaitCancelled { .. });
+    }
+
+    fn proxy_wake_up(&mut self, _: &dyn ActiveEventLoop) {
+        self.heard = true;
+    }
+
+    fn device_event(&mut self, _: &dyn ActiveEventLoop, _: Option<DeviceId>, _: DeviceEvent) {
+        self.heard = true;
+    }
 
     fn can_create_surfaces(&mut self, el: &dyn ActiveEventLoop) {
         if !wins().is_empty() {
@@ -456,6 +476,7 @@ impl ApplicationHandler for Handler {
     }
 
     fn window_event(&mut self, el: &dyn ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        self.heard = true;
         if let Some(win) = window::win_of(id) {
             within(el, || self.hear(win, event));
         }
@@ -519,8 +540,9 @@ fn shape(win: Win) {
 /// the next picture may be shown (Wayland, which is asked: `to_paint`).
 fn redraw(win: Win) {
     state(win, |s| {
-        s.asked = false;
+        s.asked = None;
         s.free = true;
+        s.put_away = false;
         s.shown_by = None;
         if !std::mem::replace(&mut s.ready, true) || cfg!(target_os = "linux") && !s.waits {
             // (What X11 had of it is lost.)
@@ -622,6 +644,14 @@ fn turn(win: Win) -> bool {
     #[cfg(target_os = "linux")]
     if state(win, |s| s.shown_by.is_some_and(|t| now >= t.0)) == Some(true) {
         window::show_again(win);
+        return true;
+    }
+    // Nobody asks for its next picture (Wayland): nobody sees it.
+    if state(win, |s| s.unwanted().is_some_and(|t| now >= t)) == Some(true) {
+        state(win, |s| s.put_away = true);
+    }
+    if state(win, |s| s.turned()) == Some(true) {
+        sized(win);
         return true;
     }
     if state(win, |s| s.urgent) == Some(true) && paint(win) {
