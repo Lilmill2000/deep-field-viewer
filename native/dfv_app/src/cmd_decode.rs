@@ -71,8 +71,16 @@ pub fn cancel_asked() -> bool {
 
 /// `store.load_frame()`, with Ctrl+C passed on to the load as a cancel.
 fn load_cancellable(store: &Store) -> Result<(Frame, Outcome), Error> {
+    /// (However the load ends, or the scope waits for ever.)
+    struct Ended<'a>(&'a AtomicBool);
+    impl Drop for Ended<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
     let done = AtomicBool::new(false);
     std::thread::scope(|s| {
+        let _ended = Ended(&done);
         s.spawn(|| {
             while !done.load(Ordering::Acquire) {
                 if cancel_asked() {
@@ -82,9 +90,7 @@ fn load_cancellable(store: &Store) -> Result<(Frame, Outcome), Error> {
                 std::thread::sleep(Duration::from_millis(20));
             }
         });
-        let result = store.load_frame();
-        done.store(true, Ordering::Release);
-        result
+        store.load_frame()
     })
 }
 

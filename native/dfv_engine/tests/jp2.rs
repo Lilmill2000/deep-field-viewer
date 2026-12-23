@@ -15,10 +15,13 @@ mod jpeg2000;
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use common::fixture::{self, load, Want, PLENTY};
+use dfv_engine::export::extra::{self, Page, Pixels};
+use dfv_engine::export::geometry::View;
 use dfv_engine::store::Look;
-use dfv_engine::{colour, messages, ErrorKind, Kind, Store};
+use dfv_engine::{colour, messages, Coarse, Error, ErrorKind, Frame, Kind, RowSink, RowsMut, Store};
 use jpeg2000::{decode, encode, Plane, Spec};
 
 fn temp(name: &str) -> PathBuf {
@@ -249,6 +252,139 @@ fn halved_colour_is_the_picture() {
     }
 }
 
+/// Tiles that begin between two samples of the halved colour: the pixels there
+/// take theirs from the tile before (Python has a seam of one pixel when they
+/// don't), and a tile may have none at all. As the picture without tiles.
+#[test]
+fn tiles_of_any_size_take_their_colour_from_the_whole_picture() {
+    let mut dice = Dice(0x1234_5678_9abc_def1);
+    for (dx, dy) in [(2, 2), (2, 1), (1, 2), (4, 1), (3, 3)] {
+        for (from, tile) in [
+            ((0, 0), (65, 65)),
+            ((0, 0), (299, 209)),
+            ((0, 0), (33, 210)),
+            // As a crop without loss leaves it.
+            ((255, 0), (256, 256)),
+            ((0, 255), (256, 256)),
+            ((255, 255), (256, 256)),
+            ((511, 3), (512, 512)),
+            ((254, 0), (256, 256)),
+        ] {
+            let mut spec = Spec::new(from.0 + 300, from.1 + 210);
+            (spec.x0, spec.y0) = from;
+            (spec.tile, spec.resolutions) = (Some(tile), 1);
+            let (luma, blue) = (plane(&mut dice, &spec, 1, 1, 8, false), plane(&mut dice, &spec, dx, dy, 8, false));
+            let red = plane(&mut dice, &spec, dx, dy, 8, false);
+            let file = encode(&spec, &[luma, blue, red]).unwrap();
+            let name = format!("astride_{dx}{dy}_{}_{}_{}.j2k", from.0, from.1, tile.0);
+            assert_eq!(against_openjpeg(&name, &file, &spec, None).0, 0, "{name}");
+        }
+    }
+}
+
+/// A component of which many tiles have no sample, though they have rows.
+#[test]
+fn a_tile_may_have_no_sample_of_a_component() {
+    let mut dice = Dice(0x7777_1234_9abc_def1);
+    let mut spec = Spec::new(211, 157);
+    (spec.tile, spec.resolutions) = (Some((64, 48)), 1);
+    let steps = [(1, 1), (1, 1), (119, 1), (1, 153)];
+    let planes = steps.map(|(dx, dy)| plane(&mut dice, &spec, dx, dy, 8, false));
+    for used in [&planes[..3], &[planes[0].clone(), planes[3].clone(), planes[2].clone()]] {
+        let file = encode(&spec, used).unwrap();
+        assert_eq!(against_openjpeg("few_samples.j2k", &file, &spec, None).0, 0);
+    }
+}
+
+/// A picture of one colour is a few hundred bytes, whatever its size.
+#[test]
+fn a_blank_picture_of_any_size_opens() {
+    const SIDE: u32 = 14_000;
+    let row = vec![128u8; SIDE as usize * 3];
+    let path = temp("blank.jp2");
+    // (Every row of the view is the same one.)
+    let blank = View { data: &row, stride: 0, w: SIDE, h: SIDE };
+    extra::save(&path, "jp2", &Page { lossless: true, threads: 8, ..Page::new(Pixels::Plain(blank)) }).unwrap();
+    assert!(fs::metadata(&path).unwrap().len() < 400);
+    let store = Store::open(&path, PLENTY).unwrap();
+    let (mut frame, outcome) = store.load_frame().unwrap();
+    assert_eq!(outcome.warning, None);
+    assert!(frame.rows().iter().all(|&v| v == 128));
+    drop(frame);
+    // Without its end it may be anything that was cut short.
+    let whole = fs::read(&path).unwrap();
+    fs::write(&path, &whole[..whole.len() - 2]).unwrap();
+    assert_eq!(Store::open(&path, PLENTY).err().unwrap().kind, ErrorKind::Damaged);
+    let _ = fs::remove_file(&path);
+}
+
+/// A sink that keeps the look a load gives.
+struct Watch<'a> {
+    frame: &'a Frame,
+    store: &'a Store,
+    seen: Mutex<Option<Arc<Coarse>>>,
+}
+
+impl RowSink for Watch<'_> {
+    fn put(&self, y0: u32, rows: &[u8], stride: usize) -> Result<(), Error> {
+        self.frame.put(y0, rows, stride)
+    }
+    fn direct(&self, y0: u32, y1: u32) -> Option<RowsMut<'_>> {
+        self.frame.direct(y0, y1)
+    }
+    fn as_frame(&self) -> Option<&Frame> {
+        Some(self.frame)
+    }
+    fn coarse_shown(&self) {
+        *self.seen.lock().unwrap() = self.store.status().coarse();
+    }
+}
+
+fn look_of(name: &str, file: &[u8]) -> Option<Arc<Coarse>> {
+    let path = temp(name);
+    fs::write(&path, file).unwrap();
+    let store = Store::open(&path, PLENTY).unwrap();
+    let frame = store.frame().unwrap();
+    let sink = Watch { frame: &frame, store: &store, seen: Mutex::new(None) };
+    assert_eq!(store.load(&sink).unwrap().warning, None);
+    let _ = fs::remove_file(&path);
+    sink.seen.into_inner().unwrap()
+}
+
+/// The look has a column and a row more than there are samples for it when
+/// the picture doesn't begin at an eighth of the grid: they are as those
+/// beside them, not white.
+#[test]
+fn the_look_goes_to_the_edge() {
+    for from in [(0, 0), (5, 3), (7, 0), (0, 1)] {
+        let mut spec = Spec::new(from.0 + 1700, from.1 + 1300);
+        (spec.x0, spec.y0) = from;
+        let dark = Plane { dx: 1, dy: 1, w: 1700, h: 1300, bits: 8, signed: false, data: vec![40; 1700 * 1300] };
+        let look = look_of(&format!("edge{}_{}.j2k", from.0, from.1), &encode(&spec, &[dark]).unwrap()).expect("a look");
+        assert_eq!((look.width, look.height), (213, 163));
+        assert!(look.rgb.iter().all(|v| v.abs_diff(40) < 3), "{from:?}");
+    }
+}
+
+/// What lies between two colours of a palette is any colour: there is no look
+/// at such a picture.
+#[test]
+fn a_palette_has_no_look() {
+    const SIDE: u32 = 1600;
+    let small = fs::read(fixture::dir().join("jp2_palette.jp2")).unwrap();
+    let at = |name: &[u8; 4]| small.windows(4).position(|b| b == name).unwrap() + 4;
+    let numbers: Vec<i32> = (0..SIDE * SIDE).map(|i| (i % SIDE / 200 + i / SIDE / 200) as i32).collect();
+    let plane = Plane { dx: 1, dy: 1, w: SIDE as usize, h: SIDE as usize, bits: 8, signed: false, data: numbers };
+    let stream = encode(&Spec::new(SIDE, SIDE), &[plane]).unwrap();
+    assert!(look_of("grey.j2k", &stream).is_some());
+    let (size, start) = (at(b"ihdr"), at(b"jp2c"));
+    let mut file = small[..start].to_vec();
+    file[size..size + 8].copy_from_slice(&[SIDE, SIDE].map(u32::to_be_bytes).concat());
+    // (To the end of the file.)
+    file[start - 8..start - 4].fill(0);
+    assert!(look_of("palette.jp2", &[file, stream].concat()).is_none());
+}
+
 /// Python's reader knows nothing of it.
 #[test]
 fn the_resolution_is_read() {
@@ -339,10 +475,12 @@ fn every_kind_that_openjpeg_writes() {
             (spec.x1, spec.y1) = (spec.x0 + w, spec.y0 + h);
         }
         if dice.one_in(3) {
-            // (Tiles that begin at a sample of every component: else those of
-            // the tile before belong to a pixel or two, and are not used.)
-            spec.tile_from = (dice.below(spec.x0 as usize / 6 + 1) as u32 * 6, dice.below(spec.y0 as usize / 6 + 1) as u32 * 6);
-            let to = |from: u32, own: u32, more: usize| (from - own + 16 + more as u32).div_ceil(6) * 6;
+            // (Most begin at a sample of every component; else a pixel or two
+            // belong to one of the tile before.)
+            let step = if dice.one_in(3) { 1 } else { 6 };
+            let from = |d: &mut Dice, most: u32| d.below((most / step) as usize + 1) as u32 * step;
+            spec.tile_from = (from(&mut dice, spec.x0), from(&mut dice, spec.y0));
+            let to = |from: u32, own: u32, more: usize| (from - own + 16 + more as u32).div_ceil(step) * step;
             spec.tile = Some((to(spec.x0, spec.tile_from.0, dice.below(200)), to(spec.y0, spec.tile_from.1, dice.below(150))));
         }
         spec.reversible = dice.one_in(2);
@@ -356,6 +494,8 @@ fn every_kind_that_openjpeg_writes() {
         };
         let (tile_w, tile_h) = spec.tile.unwrap_or((spec.x1, spec.y1));
         let side = least(spec.x0, spec.tile_from.0, spec.x1, tile_w).min(least(spec.y0, spec.tile_from.1, spec.y1, tile_h));
+        // (Every third column at most has a sample.)
+        let side = if alike { side } else { side / 3 };
         spec.resolutions = 1 + dice.below(8.min(side.max(1).ilog2() as usize + 1)) as u32;
         spec.block = dice.of(&[(64, 64), (64, 64), (32, 32), (4, 4), (16, 64), (1024, 4), (4, 1024), (8, 512)]);
         if dice.one_in(2) {

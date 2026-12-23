@@ -17,10 +17,11 @@ use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use dfv_engine::error::{plain_words, Doing};
 use dfv_engine::export::extra::{self, TABLE};
 use dfv_engine::export::geometry::View;
 use dfv_engine::export::{self, formats, jpeg, png, tiff, Colour, Progress, Refusal, Request, Road};
-use dfv_engine::{Budget, How, Store};
+use dfv_engine::{messages, Budget, Frame, How, Store};
 
 static NEVER: AtomicI32 = AtomicI32::new(0);
 
@@ -298,6 +299,98 @@ fn what_is_held_reduced_is_saved_as_it_is_shown() {
 /// A picture saved over its own file, whole or a small part of it, with memory
 /// for it and without, on each of the ways it may be read: it comes out as it
 /// does beside it.
+/// The file is another one than when it was opened: what is saved is the picture
+/// that is shown, or nothing, and never what lies there now.
+#[test]
+fn a_file_that_changed_since_it_was_opened() {
+    let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
+    let d = Folder::new("changed");
+    let (own, out) = (d.0.join("a.jpg"), d.0.join("x"));
+    let (w, h) = (700u32, 1900u32);
+    let jpeg = |px: &[u8], w: u32, h: u32| {
+        jpeg::write(&out, &View { data: px, stride: w as usize * 3, w, h }, 92, (2, 2), None, 300.0, 4, &NEVER).unwrap();
+        let file = fs::read(&out).unwrap();
+        fs::remove_file(&out).unwrap();
+        file
+    };
+    let shown = jpeg(&picture(w, h), w, h);
+    let upside_down: Vec<u8> = picture(w, h).into_iter().rev().collect();
+    let others = [jpeg(&upside_down, w, h), jpeg(&picture(300, 200), 300, 200), b"no picture at all".to_vec(), vec![]];
+    let open = |held: bool| {
+        fs::write(&own, &shown).unwrap();
+        let little = Budget { ram: 1 << 20, workers: 4 };
+        let store = if held { Store::open_held(&own, little) } else { Store::open(&own, Budget { ram: PLENTY, ..little }) };
+        let store = Arc::new(store.unwrap());
+        assert_eq!(store.header().top > 0, held);
+        let frame = store.frame().unwrap();
+        store.load(&frame).unwrap();
+        // (So that what is written now is written at another time.)
+        std::thread::sleep(Duration::from_millis(40));
+        (store, frame)
+    };
+    // As the viewer does it, which has loaded it.
+    let save = |held: &(Arc<Store>, Frame), key: &str| {
+        export::export(&held.0, &held.1, &request(key), &out, &NEVER).map(|_| fs::read(&out).unwrap())
+    };
+
+    // Held reduced it is read from its file again: that is refused, in words.
+    for other in &others {
+        let store = open(true);
+        fs::write(&own, other).unwrap();
+        let Err(Refusal::Load(e)) = save(&store, "png") else { panic!("saved from another file") };
+        assert_eq!(plain_words(&e, Doing::Read), messages::CHANGED);
+        assert_eq!(d.names(), ["a.jpg"]);
+    }
+    let store = open(true);
+    fs::remove_file(&own).unwrap();
+    let Err(Refusal::Load(e)) = save(&store, "png") else { panic!("saved from no file") };
+    assert_ne!(plain_words(&e, Doing::Read), messages::CHANGED);
+    let store = open(true);
+    save(&store, "png").unwrap();
+    fs::remove_file(&out).unwrap();
+
+    // Its pixels are held: a PDF is made of them, as when the file is gone. (With the
+    // file as it was the JPEG goes in as it is.)
+    let holds = |pdf: &[u8], jpeg: &[u8]| pdf.windows(4096).any(|p| p == &jpeg[jpeg.len() - 4096..]);
+    let store = open(false);
+    assert!(holds(&save(&store, "pdf").unwrap(), &shown));
+    fs::remove_file(&own).unwrap();
+    let from_pixels = save(&store, "pdf").unwrap();
+    assert!(!holds(&from_pixels, &shown));
+    for other in &others {
+        let store = open(false);
+        fs::write(&own, other).unwrap();
+        assert!(save(&store, "pdf").unwrap() == from_pixels, "another picture than is shown");
+    }
+}
+
+/// A picture that is shown straight from its file, which is cut short meanwhile (Windows
+/// lets nobody do that): what is missing reads as zeros, and that isn't saved.
+#[cfg(unix)]
+#[test]
+fn a_file_cut_short_under_its_picture() {
+    let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
+    let d = Folder::new("cut");
+    let own = d.0.join("a.tif");
+    let (w, h) = (900, 1200);
+    let file = plain_tiff(&picture(w, h), w, h, 1);
+    // (The follow road, and the other.)
+    for key in ["tiff", "jpeg", "png", "bmp", "pdf"] {
+        fs::write(&own, &file).unwrap();
+        let store = Store::open(&own, Budget { ram: PLENTY, workers: 4 }).unwrap();
+        let frame = store.frame().unwrap();
+        assert!(frame.is_view());
+        store.load(&frame).unwrap();
+        fs::OpenOptions::new().write(true).open(&own).unwrap().set_len(file.len() as u64 / 2).unwrap();
+        let out = d.0.join("x");
+        match export::export(&store, &frame, &request(key), &out, &NEVER) {
+            Err(Refusal::Words(e) | Refusal::Load(e)) => assert_eq!(plain_words(&e, Doing::Save), messages::DAMAGED_PART, "{key}"),
+            other => panic!("{key}: {other:?}"),
+        }
+        assert_eq!(d.names(), ["a.tif"], "{key}");
+    }
+}
+
 #[test]
 fn a_picture_is_saved_over_its_own_file() {
     let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());

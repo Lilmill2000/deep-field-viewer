@@ -14,7 +14,6 @@ pub struct Filter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Buttons {
     Ok,
-    #[allow(dead_code)] // (until V9)
     YesNo,
 }
 
@@ -26,7 +25,6 @@ pub enum Ask {
     /// filter picked at first. A name typed without an extension gets the
     /// picked filter's first one ("*.png": .png), and before a file is replaced
     /// the dialog asks by itself.
-    #[allow(dead_code)] // (until V9)
     Save { title: String, start: PathBuf, filters: Vec<Filter>, chosen: usize },
     /// A message box; `error`: with the sign of an error.
     Message { title: String, text: String, buttons: Buttons, error: bool },
@@ -37,7 +35,6 @@ pub enum Answer {
     /// The file, and the filter picked in the end.
     File {
         path: PathBuf,
-        #[allow(dead_code)] // (until V9)
         filter: usize,
     },
     Yes,

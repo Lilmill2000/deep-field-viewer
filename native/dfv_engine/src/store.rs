@@ -6,6 +6,8 @@
 //! follows it as Python's `band_done`, `version`, `done`, `error` and
 //! `warning` do. Zoom levels are not built during a load (design §10.1).
 
+use std::io::Read;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -14,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use crate::budget::{refuse_impossible_png, work_fit, Budget, LevelPlan};
 use crate::error::{Error, ErrorKind};
-use crate::first_look::first_look;
+use crate::first_look::{self, first_look, Stamp};
 use crate::how::{self, Decodes, How};
 use crate::mapped::Reading;
 use crate::messages;
@@ -23,8 +25,13 @@ use crate::planner;
 use crate::raw_preview::RawPreview;
 use crate::sink::{upright_at, upright_size, Frame, RowSink, Upright};
 use crate::sniff::{identify, Kind};
-use crate::work::{run_tasks, run_tasks_in, spread_order, SPREAD};
+use crate::work::{panic_error, run_tasks, run_tasks_in, spread_order, SPREAD};
 use crate::{BAND, RAM_SHARE, WORK_SHARE};
+
+/// What `read` gives; its panic as an error.
+fn caught<T>(read: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+    catch_unwind(AssertUnwindSafe(read)).unwrap_or_else(|p| Err(panic_error(p)))
+}
 
 /// What `open` learnt of the picture (design §3.1).
 #[derive(Clone, Debug, PartialEq)]
@@ -741,6 +748,8 @@ pub struct Store {
     on_disk: bool,
     /// Where that file goes when the temp folder won't do.
     scratch_beside: OnceLock<PathBuf>,
+    /// The file as it was when it was opened. (Not kept of a part of one.)
+    stamp: Option<Stamp>,
 }
 
 impl Store {
@@ -804,11 +813,33 @@ impl Store {
     /// one held reduced is held as stored.
     pub(crate) fn again_to_save(&self, budget: Budget) -> Result<Store, Error> {
         let how = How { held: true, ..self.header.asked };
-        let store = Store::open_as(&self.header.path, budget, how, Hold::ToSave { as_stored: true })?;
+        let store = Store::open_as(&self.header.path, budget, how, Hold::ToSave { as_stored: true });
+        // (Whatever became of that: another file's pixels aren't this picture's.)
+        if self.changed() {
+            return Err(Error::value(messages::CHANGED));
+        }
+        let store = store?;
         if (store.header.width, store.header.height) != (self.header.width, self.header.height) {
             return Err(Error::damaged(messages::DAMAGED_PART));
         }
         Ok(store)
+    }
+
+    /// Whether the picture's file is another one by now than was opened. (Ask when
+    /// it has been opened again. One that is gone isn't another.)
+    pub(crate) fn changed(&self) -> bool {
+        let now = std::fs::metadata(&self.header.file).ok().map(|m| Stamp::of(&m));
+        self.stamp.zip(now).is_some_and(|(then, now)| then != now)
+    }
+
+    /// The bytes of the picture's file, if it is still the one that was opened.
+    pub(crate) fn file_again(&self) -> Option<Vec<u8>> {
+        let mut file = first_look::open(&self.header.file).ok()?;
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).ok()?;
+        // (Afterwards: it may be written to while it is read.)
+        let now = Stamp::of(&file.metadata().ok()?);
+        self.stamp.is_none_or(|then| then == now).then_some(data)
     }
 
     /// For a picture that is stored upright and can be read a few rows at a
@@ -829,7 +860,7 @@ impl Store {
 
     fn open_as(path: &Path, budget: Budget, how: How, hold: Hold) -> Result<Store, Error> {
         let (_, file) = names(path);
-        first_look(&file)?;
+        let stamp = Some(first_look::look(&file)?.1);
         let kind = identify(&file)?;
         if matches!(kind, Some(Kind::Png | Kind::Apng)) {
             refuse_impossible_png(&file)?;
@@ -841,18 +872,16 @@ impl Store {
                 header.asked = how;
                 // (Never held reduced: it is a RAW's own JPEG.)
                 let hold = if hold == Hold::Reduced { Hold::Whole } else { hold };
-                return Ok(Store { reading, ..Store::with_plan_as(header, plan, budget, hold)? });
+                return Ok(Store { reading, stamp, ..Store::with_plan_as(header, plan, budget, hold)? });
             }
         }
         let reading = Reading::default();
-        let (mut header, plan) = reading.run(|| how::planning(how, || planner::plan(path, kind, budget)))?;
+        let (mut header, plan) = reading.run(|| caught(|| how::planning(how, || planner::plan(path, kind, budget))))?;
         if how.page >= header.pages {
             return Err(how::no_such_page(how.page, header.pages));
         }
         header.asked = how;
-        let mut store = Store::with_plan_as(header, plan, budget, hold)?;
-        store.reading = reading;
-        Ok(store)
+        Ok(Store { reading, stamp, ..Store::with_plan_as(header, plan, budget, hold)? })
     }
 
     /// `len` bytes of `path` from `offset`, opened as a JPEG (PHASE3_DESIGN
@@ -874,7 +903,7 @@ impl Store {
     /// The store of what `plan` plans, with the files it maps.
     fn of_planned(budget: Budget, plan: impl FnOnce() -> Result<(Header, Plan), Error>) -> Result<Store, Error> {
         let reading = Reading::default();
-        let (header, plan) = reading.run(plan)?;
+        let (header, plan) = reading.run(|| caught(plan))?;
         let mut store = Store::with_plan(header, plan, budget)?;
         store.reading = reading;
         Ok(store)
@@ -1003,7 +1032,7 @@ impl Store {
             && header.width as u64 * header.height as u64 > SPREAD_PX
             && bands >= 2 * SPREAD;
         status.spread.store(spread && !to_save, Ordering::Release);
-        Ok(Store { header, plan: Mutex::new(Some(plan)), scratch, workers, status, reading: Reading::default(), on_disk, scratch_beside: OnceLock::new() })
+        Ok(Store { header, plan: Mutex::new(Some(plan)), scratch, workers, status, reading: Reading::default(), on_disk, scratch_beside: OnceLock::new(), stamp: None })
     }
 
     /// A store whose picture is held from level `top` down (P4-13): the
@@ -1040,7 +1069,7 @@ impl Store {
             && header.width as u64 * header.height as u64 > SPREAD_PX
             && bands >= 2 * SPREAD;
         status.spread.store(spread, Ordering::Release);
-        Store { header, plan: Mutex::new(Some(plan)), scratch, workers, status, reading: Reading::default(), on_disk: false, scratch_beside: OnceLock::new() }
+        Store { header, plan: Mutex::new(Some(plan)), scratch, workers, status, reading: Reading::default(), on_disk: false, scratch_beside: OnceLock::new(), stamp: None }
     }
 
     /// The size of the frame the picture is held in: the picture's, or
@@ -1126,10 +1155,13 @@ impl Store {
             self.status.spread.store(false, Ordering::Release);
         }
         let plan = lock(&self.plan).take();
-        let result = self.reading.run(|| match &plan {
-            Some(plan) if self.header.top > 0 => self.run_reduced(plan, sink),
-            Some(plan) => self.run(plan, sink),
-            None => Err(Error::internal("the picture has been loaded already")),
+        // (A reader that panics must not leave those who wait on `status` waiting.)
+        let result = self.reading.run(|| {
+            caught(|| match &plan {
+                Some(plan) if self.header.top > 0 => self.run_reduced(plan, sink),
+                Some(plan) => self.run(plan, sink),
+                None => Err(Error::internal("the picture has been loaded already")),
+            })
         });
         drop(plan);
         let result = result.map(|o| match &self.header.note {
@@ -2101,6 +2133,28 @@ mod tests {
 
     /// A whole-file decoder of the stripes (stored rows, one go).
     struct WholeStripes(u32, u32);
+
+    /// A reader with a fault of its own.
+    struct Panics;
+
+    impl Whole for Panics {
+        fn decode(&self, _out: &mut [u8], _cancel: &AtomicI32, _workers: usize) -> Result<Option<String>, Error> {
+            panic!("a fault")
+        }
+    }
+
+    /// It is an error like others, and those who wait for the picture hear of it.
+    #[test]
+    fn a_reader_that_panics_ends_the_load() {
+        let mut header = Header::new(Path::new("fault.tif"), Kind::Tiff);
+        (header.width, header.height) = (64, 64);
+        let store = Store::with_plan(header, Plan::Whole { decode: Box::new(Panics), scratch: 0 }, Budget { ram: 1 << 30, workers: 2 }).unwrap();
+        let e = store.load_frame().map(|_| ()).unwrap_err();
+        assert_eq!(e.kind, crate::ErrorKind::Internal, "{e:?}");
+        assert!(store.status().done() && store.status().error().is_some());
+        let planned = Store::of_planned(Budget { ram: 1 << 30, workers: 2 }, || panic!("a fault"));
+        assert_eq!(planned.err().map(|e| e.kind), Some(crate::ErrorKind::Internal));
+    }
 
     impl Whole for WholeStripes {
         fn decode(&self, out: &mut [u8], _cancel: &AtomicI32, _workers: usize) -> Result<Option<String>, Error> {

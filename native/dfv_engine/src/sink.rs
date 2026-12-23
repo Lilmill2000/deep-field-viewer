@@ -257,14 +257,15 @@ impl Frame {
         }
     }
 
-    /// Whether a frame in a scratch file (`spill`) still holds what was
-    /// written to it: once a page didn't reach the disk (it filled up after
-    /// all, or is failing), a Memory error, and the picture made of it is to
-    /// be thrown away. Windows ends the program there.
+    /// Whether a frame in a file still holds what it did; if not, the picture
+    /// made of it is to be thrown away. In a scratch file (`spill`) a page may
+    /// not reach the disk (it filled up after all, or is failing): a Memory
+    /// error. (Windows ends the program there.) The picture's own file (a view)
+    /// may be cut short. (Windows lets nobody do that.)
     pub(crate) fn kept(&self) -> Result<(), Error> {
         #[cfg(not(windows))]
-        if self.spill && crate::sys::broken(self.as_ptr()) {
-            return Err(Error::memory(messages::NO_MEMORY_TO_READ));
+        if crate::sys::broken(self.as_ptr()) {
+            return Err(if self.spill { Error::memory(messages::NO_MEMORY_TO_READ) } else { Error::damaged(messages::DAMAGED_PART) });
         }
         Ok(())
     }
