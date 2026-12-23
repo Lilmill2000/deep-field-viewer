@@ -20,23 +20,20 @@ use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::ProcessStatus::{K32EnumProcessModules, K32GetModuleBaseNameW};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    GetCurrentProcess, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, GetForegroundWindow, GetWindowPlacement, GetWindowRect,
     GetWindowTextW, IsZoomed, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, ScrollDC, SendMessageW,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, CS_DBLCLKS, CS_HREDRAW,
     CS_VREDRAW, HCURSOR, HTCLIENT, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
-    IDC_SIZENWSE, IDC_SIZEWE, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_APP,
+    IDC_SIZENWSE, IDC_SIZEWE, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WINDOWPLACEMENT, WINDOW_EX_STYLE, WM_APP,
     WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_TIMER,
-    WNDCLASSEXW, WS_CAPTION, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
+    WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
 use super::{Cursor, Dirs, Event, Msg, Pointer, Second};
@@ -406,35 +403,15 @@ impl Win {
     /// in front.
     #[allow(dead_code)] // (until V10)
     pub fn second(self, title: &str, client: (i32, i32), inside: Rc<RefCell<dyn Second>>) -> Option<Win> {
-        self.show_second(second_window(self.hwnd(), title, client, WS_OVERLAPPEDWINDOW)?, inside, None)
-    }
-
-    /// The same as a dialog: of a fixed size, and this window hears neither
-    /// pointer nor keys until it has gone.
-    #[allow(dead_code)] // (until V12)
-    pub fn dialog(self, title: &str, client: (i32, i32), inside: Rc<RefCell<dyn Second>>) -> Option<Win> {
-        let win = second_window(self.hwnd(), title, client, WS_POPUP | WS_CAPTION | WS_SYSMENU)?;
-        self.enable(false);
-        self.show_second(win, inside, Some(self))
-    }
-
-    fn show_second(self, win: Win, inside: Rc<RefCell<dyn Second>>, over: Option<Win>) -> Option<Win> {
+        let win = second_window(self.hwnd(), title, client)?;
         let icon = std::env::current_exe().ok().and_then(|exe| taskbar::icon_file(&exe));
         let icons = icon.map_or([0; 2], |i| taskbar::set_icon(win.hwnd(), &i, win.dpi(), [0; 2]));
-        SECONDS.with_borrow_mut(|all| all.push(Other { win, inside, buf: None, icons, held: false, over }));
+        SECONDS.with_borrow_mut(|all| all.push(Other { win, inside, buf: None, icons, held: false }));
         // SAFETY: the window just made.
         unsafe {
             let _ = ShowWindow(win.hwnd(), SW_SHOW);
         }
         Some(win)
-    }
-
-    /// Whether the pointer and the keys are heard here.
-    fn enable(self, on: bool) {
-        // SAFETY: our own window (one that has gone fails the call).
-        unsafe {
-            let _ = EnableWindow(self.hwnd(), on);
-        }
     }
 
     /// The window's place, to come back to at the next start.
@@ -600,8 +577,6 @@ struct Other {
     icons: [isize; 2],
     /// The button was pressed in it and is still down.
     held: bool,
-    /// The window that hears nothing until this one has gone (`Win::dialog`).
-    over: Option<Win>,
 }
 
 thread_local! {
@@ -609,7 +584,7 @@ thread_local! {
 }
 
 /// The second window, hidden still. (Its class is registered with the first one.)
-fn second_window(owner: HWND, title: &str, client: (i32, i32), style: WINDOW_STYLE) -> Option<Win> {
+fn second_window(owner: HWND, title: &str, client: (i32, i32)) -> Option<Win> {
     const CLASS: PCWSTR = w!("DeepFieldViewerSecond");
     let title = wide(title);
     let dpi = Win(owner.0 as isize).dpi();
@@ -629,12 +604,12 @@ fn second_window(owner: HWND, title: &str, client: (i32, i32), style: WINDOW_STY
             lpszClassName: CLASS,
             ..Default::default()
         });
-        let _ = AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), dpi);
+        let _ = AdjustWindowRectExForDpi(&mut r, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE(0), dpi);
         let (w, h) = ((r.right - r.left).min(area.w), (r.bottom - r.top).min(area.h));
         let (x, y) = (area.x + (area.w - w) / 2, area.y + (area.h - h) / 2);
         let owner = (!owner.is_invalid()).then_some(owner);
         let title = PCWSTR(title.as_ptr());
-        CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, title, style, x, y, w, h, owner, None, Some(startup::instance()), None)
+        CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, title, WS_OVERLAPPEDWINDOW, x, y, w, h, owner, None, Some(startup::instance()), None)
     }
     .ok()?;
     startup::dwm(hwnd, false);
@@ -727,13 +702,6 @@ unsafe extern "system" fn second_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             .map_or(LRESULT(0), |key| hear(Event::Key { key, mods: Default::default(), repeat: repeats(lp) })),
         WM_TIMER => hear(Event::Timer(wp.0)),
         TOOL => hear(Event::Tool),
-        WM_CLOSE => {
-            // (Before it goes, or Windows gives the keyboard to another program.)
-            if let Some(over) = other(win, |o| o.over.take()).flatten() {
-                over.enable(true);
-            }
-            left_to_windows()
-        }
         WM_DESTROY => {
             let gone = SECONDS.with_borrow_mut(|all| all.iter().position(|o| o.win == win).map(|i| all.remove(i)));
             // (The window still has the icons until this message is over.)
@@ -840,23 +808,6 @@ pub fn give_way() {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
-}
-
-/// This thread goes before the others from now on, or no longer.
-pub fn come_first(on: bool) {
-    let priority = if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
-    // SAFETY: this thread's own pseudo-handle.
-    unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), priority);
-    }
-}
-
-/// Whether this thread goes before the others.
-#[cfg(test)]
-pub fn comes_first() -> bool {
-    use windows::Win32::System::Threading::GetThreadPriority;
-    // SAFETY: this thread's own pseudo-handle.
-    unsafe { GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_ABOVE_NORMAL.0 }
 }
 
 /// The DLLs Windows loads into the process during the first show
@@ -966,8 +917,8 @@ mod tests {
         use super::super::null_tests::Page;
         use super::super::Key;
         let page = Rc::new(RefCell::new(Page::default()));
-        let win = second_window(HWND::default(), "Preview \u{2033}", (320, 200), WS_OVERLAPPEDWINDOW).expect("a window");
-        SECONDS.with_borrow_mut(|all| all.push(Other { win, inside: page.clone(), buf: None, icons: [0; 2], held: false, over: None }));
+        let win = second_window(HWND::default(), "Preview \u{2033}", (320, 200)).expect("a window");
+        SECONDS.with_borrow_mut(|all| all.push(Other { win, inside: page.clone(), buf: None, icons: [0; 2], held: false }));
         // SAFETY: our own window; `lp` is an address only for WM_DPICHANGED.
         let send = |msg: u32, wp: usize, lp: isize| unsafe { SendMessageW(win.hwnd(), msg, Some(WPARAM(wp)), Some(LPARAM(lp))) }.0;
         let at = |x: i32, y: i32| ((y as u32 & 0xFFFF) << 16 | (x as u32 & 0xFFFF)) as isize;
@@ -1042,10 +993,10 @@ mod tests {
         // Its close button; what stands in front of it goes with it, as it
         // goes itself with the viewer's window.
         let inner = Rc::new(RefCell::new(Page::default()));
-        let in_front = second_window(win.hwnd(), "In front", (90_000, 90_000), WS_OVERLAPPEDWINDOW).expect("a window");
+        let in_front = second_window(win.hwnd(), "In front", (90_000, 90_000)).expect("a window");
         let ((w, h), room) = (in_front.client(), win.screen());
         assert!(w <= room.0 && h < room.1, "{w} x {h} on {room:?}");
-        SECONDS.with_borrow_mut(|all| all.push(Other { win: in_front, inside: inner.clone(), buf: None, icons: [0; 2], held: false, over: None }));
+        SECONDS.with_borrow_mut(|all| all.push(Other { win: in_front, inside: inner.clone(), buf: None, icons: [0; 2], held: false }));
         send(WM_CLOSE, 0, 0);
         assert_eq!((heard(), std::mem::take(&mut inner.borrow_mut().heard)), (vec![Event::Closed], vec![Event::Closed]));
         assert!(SECONDS.with_borrow(|all| all.is_empty()) && Rc::strong_count(&page) == 1);
@@ -1129,36 +1080,13 @@ mod tests {
         });
     }
 
-    /// A dialog over a window, which hears nothing meanwhile.
-    #[test]
-    fn a_dialog_that_is_shown() {
-        use super::super::null_tests::Page;
-        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
-        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_STYLE, WS_THICKFRAME};
-        unseen("dialog", || {
-            let under = second_window(HWND::default(), "Under", (640, 400), WS_OVERLAPPEDWINDOW).expect("a window");
-            // SAFETY: our own window.
-            let hears = || unsafe { IsWindowEnabled(under.hwnd()) }.as_bool();
-            let page = Rc::new(RefCell::new(Page::default()));
-            let win = under.dialog("Save as JPEG", (380, 170), page.clone()).expect("a window");
-            // SAFETY: our own window.
-            let style = unsafe { GetWindowLongPtrW(win.hwnd(), GWL_STYLE) } as u32;
-            assert!(style & WS_THICKFRAME.0 == 0 && style & WS_CAPTION.0 == WS_CAPTION.0, "{style:#x}");
-            assert_eq!((win.client(), hears()), ((380, 170), false));
-            // SAFETY: our own window; its close button's message.
-            unsafe { SendMessageW(win.hwnd(), WM_CLOSE, None, None) };
-            assert_eq!((page.borrow().heard.last(), Rc::strong_count(&page), hears()), (Some(&Event::Closed), 1, true));
-            destroy(under);
-        });
-    }
-
     /// Hidden ones, as `second_window` makes them: sizes nobody means, and
     /// nothing of a window stays behind.
     #[test]
     fn second_windows_come_and_go() {
         use super::super::null_tests::Page;
         for size in [(0, 0), (-5, 10), (100_000, 5), (i32::MAX, i32::MAX), (i32::MIN, i32::MIN)] {
-            let win = second_window(HWND::default(), "Preview", size, WS_OVERLAPPEDWINDOW).expect("a window");
+            let win = second_window(HWND::default(), "Preview", size).expect("a window");
             let ((w, h), room) = (win.client(), win.screen());
             assert!(w <= room.0 && h < room.1, "{size:?}: {w} x {h} on {room:?}");
             assert!(size.0 != i32::MAX || w > room.0 / 2 && h > room.1 / 2, "{size:?}: {w} x {h} on {room:?}");
@@ -1171,11 +1099,11 @@ mod tests {
         let handles = || unsafe { [0, 1].map(|what| GetGuiResources(-1isize as *mut c_void, what)) };
         let before = handles();
         for _ in 0..100 {
-            let win = second_window(HWND::default(), "Preview", (320, 200), WS_OVERLAPPEDWINDOW).expect("a window");
+            let win = second_window(HWND::default(), "Preview", (320, 200)).expect("a window");
             let icons = taskbar::set_icon(win.hwnd(), &icon, 96, [0; 2]);
             assert!(!icons.contains(&0), "no icon");
             let page = Rc::new(RefCell::new(Page::default()));
-            SECONDS.with_borrow_mut(|all| all.push(Other { win, inside: page.clone(), buf: None, icons, held: false, over: None }));
+            SECONDS.with_borrow_mut(|all| all.push(Other { win, inside: page.clone(), buf: None, icons, held: false }));
             // SAFETY: our own window; WM_PAINT has no parameters.
             unsafe { SendMessageW(win.hwnd(), WM_PAINT, None, None) };
             assert_eq!(page.borrow().drawn.len(), 1);

@@ -6,9 +6,7 @@
 pub mod batch;
 pub mod close;
 pub mod cropbox;
-pub mod dialog;
 pub mod model;
-pub mod options;
 pub mod overlay;
 pub mod pages;
 pub mod panel;

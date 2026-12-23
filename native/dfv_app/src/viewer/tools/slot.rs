@@ -17,7 +17,6 @@ use std::time::Instant;
 use dfv_engine::{Frame, Header, Store};
 
 use super::close::Choice;
-use crate::viewer::cache::Cache;
 use crate::viewer::colour::Screen;
 use crate::viewer::os::{self, Answer, Ask, Cursor, Key, Mods, Pointer, Second, Win};
 use crate::viewer::placement;
@@ -298,9 +297,6 @@ pub struct Desk<'a> {
     pub in_panel: bool,
     /// What tools have given for window.ini since the start.
     pub given: &'a [Section],
-    /// The pictures read ahead: whoever puts a file in the place of one of them has
-    /// it let go of first (`Cache::let_go`).
-    pub ahead: Option<&'static Cache>,
     /// Done in this order as soon as the call is over.
     pub wants: Vec<Want>,
 }
@@ -396,7 +392,7 @@ impl Desk<'_> {
 impl Desk<'_> {
     pub fn of_test(shown: Shown) -> Desk<'static> {
         let (win, now) = (Win::default(), Instant::now());
-        Desk { win, now, shown, picture: None, opening: false, in_panel: false, given: &[], ahead: None, wants: Vec::new() }
+        Desk { win, now, shown, picture: None, opening: false, in_panel: false, given: &[], wants: Vec::new() }
     }
 }
 

@@ -161,7 +161,6 @@ impl App {
             opening: self.pending_path.is_some(),
             in_panel: self.tools.keys.is_some(),
             given: &self.tools.given,
-            ahead: Some(self.cache),
             wants: Vec::new(),
         };
         let took = f(&mut *open.tool, &mut desk);

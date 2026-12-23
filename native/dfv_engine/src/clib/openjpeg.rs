@@ -102,17 +102,8 @@ extern "C" {
     pub fn opj_set_decode_area(codec: *mut c_void, image: *mut Image, x0: i32, y0: i32, x1: i32, y1: i32) -> c_int;
 
     pub fn dfv_opj_layout(out: *mut usize) -> usize;
-    pub fn dfv_opj_drop_transforms(codec: *mut c_void);
-    pub fn dfv_opj_forget_markers(codec: *mut c_void);
-    pub fn dfv_opj_cut_part(codec: *mut c_void, stream: *mut c_void);
-    /// `most`: bytes there are for the packets of tile `index`.
-    pub fn dfv_opj_count(codec: *mut c_void, index: u32, most: u32, out: *mut Needs);
-    /// 1: `out` says which tile it is, 0: there is none left, -1: an error.
-    pub fn dfv_opj_next_tile(codec: *mut c_void, stream: *mut c_void, out: *mut TileCounts) -> c_int;
-    /// Then its lists, which have to be there for its packets; `anew`: those
-    /// of the tiles before it go first. 0: an error.
-    pub fn dfv_opj_make_lists(codec: *mut c_void, index: u32, anew: c_int) -> c_int;
-    pub fn dfv_opj_read_tile(codec: *mut c_void, limits: *mut Limits, out: *mut TileCounts) -> c_int;
+    /// Reads no more packets once `*stop` isn't 0.
+    pub fn dfv_opj_next_tile(codec: *mut c_void, stream: *mut c_void, stop: *const i32, out: *mut TileCounts) -> c_int;
     pub fn dfv_opj_take_tile(
         codec: *mut c_void,
         stream: *mut c_void,
@@ -144,30 +135,6 @@ extern "C" {
 
 /// Told of an error or a warning, a line of text.
 pub type SayFn = unsafe extern "C" fn(text: *const c_char, user: *mut c_void);
-
-/// `dfv_opj_limits`: what the walks over the packets may still do.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct Limits {
-    /// No more once this isn't 0.
-    pub stop: *const i32,
-    /// Questions whether a code block comes in yet.
-    pub blocks: u64,
-    /// Runs of a code block's bytes.
-    pub segments: u64,
-}
-
-/// `dfv_opj_needs`: what a tile asks of OpenJPEG.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Needs {
-    /// Of its lists.
-    pub bytes: f64,
-    /// Each has a packet at least.
-    pub precincts: f64,
-    /// Of the walk from a packet to the next, at most.
-    pub steps: f64,
-}
 
 /// `dfv_opj_tile`.
 #[repr(C)]

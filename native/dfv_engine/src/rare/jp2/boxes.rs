@@ -28,15 +28,6 @@ pub struct Sampling {
     pub dy: u32,
 }
 
-impl Sampling {
-    /// The component's first sample of the picture on its own grid, column and
-    /// row, and how many there are across and down.
-    pub fn grid(&self, size: &Size) -> [u32; 4] {
-        let (x0, y0) = (size.x0.div_ceil(self.dx), size.y0.div_ceil(self.dy));
-        [x0, y0, size.x1.div_ceil(self.dx) - x0, size.y1.div_ceil(self.dy) - y0]
-    }
-}
-
 /// SIZ: the picture and its tiles on the reference grid.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Size {

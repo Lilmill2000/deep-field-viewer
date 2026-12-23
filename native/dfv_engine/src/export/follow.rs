@@ -285,7 +285,7 @@ fn follow(store: &Store, frame: &Frame, mut job: Job, crop: (u32, u32, u32, u32)
         }
         return Err(refusal);
     }
-    // (Of a file, scratch or the picture's own, whose pages may have been lost.)
+    // (Of a scratch file, whose pages may not have reached the disk.)
     if let Err(e) = frame.kept() {
         if written.is_ok() {
             target::remove(&job.part);
