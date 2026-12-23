@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Mutex;
 
 use super::samples::Convert;
-use super::strips::{Codec, LzmaStream};
+use super::strips::{self, Codec, LzmaStream};
 use super::{jpeg, tone, PieceError, Pieces};
 use crate::budget::{Budget, LevelPlan};
 use crate::error::Error;
@@ -48,8 +48,10 @@ impl Tall {
         if p.spec.codec != Codec::Lzma || p.spec.reverse || p.tiled || header.band_h % p.seg_h == 0 || !whole {
             return Err(pieces);
         }
+        let first = p.counts[..count(p)].iter().position(|&n| n != 0);
+        let dictionary = first.and_then(|i| p.bytes(i, &mut Vec::new()).ok().map(strips::lzma_memory)).unwrap_or(0);
         let row = p.spec.samples_len(1, p.width as usize) as u128;
-        let own = p.spec.lzma.each as u128 + 2 * row.max(PART as u128);
+        let own = dictionary as u128 + 2 * row.max(PART as u128);
         let samples = if matches!(colour, Colour::Stretched(..)) { row * p.height as u128 } else { 0 };
         let share = (budget.ram as f64 * RAM_SHARE) as u128;
         let room = share.saturating_sub(p.width as u128 * p.height as u128 * 3 + samples) / own;
@@ -70,7 +72,7 @@ impl Tall {
         let p = &self.pieces;
         let Some(first) = p.counts[..count(p)].iter().position(|&n| n != 0) else { return Ok(()) };
         let mut read = Vec::new();
-        let mut stream = LzmaStream::new(p.bytes(first, &mut read).map_err(|e| e.reason)?, p.spec.lzma)?;
+        let mut stream = LzmaStream::new(p.bytes(first, &mut read).map_err(|e| e.reason)?)?;
         let mut part = Vec::new();
         grow(&mut part, p.spec.coded_len(1, p.piece_w as usize)).map_err(|_| jpeg::NO_ROOM.to_string())?;
         stream.read(&mut part).map(|_| ())
@@ -92,7 +94,7 @@ impl Tall {
         if straight.is_none() {
             grow(&mut samples, most * row)?;
         }
-        let mut stream = LzmaStream::new(p.bytes(i, &mut read)?, p.spec.lzma).map_err(failed)?;
+        let mut stream = LzmaStream::new(p.bytes(i, &mut read)?).map_err(failed)?;
         for y in (0..height).step_by(most) {
             if cancel.load(Ordering::Relaxed) != 0 {
                 return Err(Error::cancelled());
@@ -133,7 +135,7 @@ impl Tall {
         run_tasks(parts.len(), workers.min(self.at_once), cancel, |i| {
             let mut part = parts[i].lock().unwrap_or_else(|p| p.into_inner());
             if p.counts[i] == 0 {
-                return Ok(());
+                return Ok(()); // (black)
             }
             self.strip(i, cancel, Some(&mut **part), |_, _, _| {})
         })?;
@@ -153,12 +155,8 @@ impl Tall {
         let bands: Vec<Mutex<&mut [u8]>> = out.chunks_mut(w * 3 * band).map(Mutex::new).collect();
         run_tasks(bands.len(), workers, cancel, |b| {
             let mut out = bands[b].lock().unwrap_or_else(|p| p.into_inner());
-            for (y, (from, to)) in all[b * band * row..].chunks_exact(row).zip(out.chunks_exact_mut(w * 3)).enumerate() {
-                if p.counts[(b * band + y) / p.seg_h as usize] == 0 {
-                    to.fill(0); // (A hole: black, whatever a sample of 0 is.)
-                } else {
-                    convert.row(from, to, w);
-                }
+            for (from, to) in all[b * band * row..].chunks_exact(row).zip(out.chunks_exact_mut(w * 3)) {
+                convert.row(from, to, w);
             }
             done.add(b, out.len() / (w * 3));
             Ok(())

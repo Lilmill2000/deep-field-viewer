@@ -34,7 +34,6 @@ use crate::mapped::Mapped;
 use crate::messages;
 use crate::sink::{upright_at, upright_size};
 use crate::store::{Header, Plan, Whole};
-use crate::work::run_tasks;
 use crate::{BAND, RAM_SHARE};
 
 /// Why the whole page was not read.
@@ -90,16 +89,11 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
     }
     // What it holds: the samples, the RGB made of them (which is turned into
     // another when they are gone), what the stretch looks at, and each worker's
-    // piece, twice where its samples are packed: as many as there is room for.
-    // (Three samples of a byte give way to their colours one row after the other.)
-    let in_place = native == 3 && !matches!(p.photometric, 3 | 5);
-    let picture = w as u128 * h as u128 * if in_place && f.turn == 1 { 3 } else { native + 3 };
-    let piece = super::piece_bytes(p).1.saturating_mul(2).max(1);
-    let room = (budget.ram as u128).saturating_sub(picture) / piece;
-    let workers = room.min(budget.workers as u128).min(h.div_ceil(seg_h) as u128).max(1);
+    // piece, unpacked and as it is stored.
+    let piece = seg_h.min(h) as u128 * piece_w as u128 * native / planes as u128 * needed.min(32);
     let step = sample_step(h, w, f.colours) as u64;
     let looked_at = if dt.narrow() { 0 } else { h.div_ceil(step) as u128 * w.div_ceil(step) as u128 * f.colours as u128 * 24 };
-    let bytes = picture + piece.saturating_mul(workers).max(looked_at);
+    let bytes = w as u128 * h as u128 * (native + 3) + (piece * 2).max(looked_at);
     crate::how::decodes(w as usize, h as usize, bytes, 0, true).map_err(Refused::Error)?;
     // What is not ported: the next reader decides.
     let jpeg = if matches!(p.compression, 6 | 7) { Some(jpeg_pieces(src, ifd, p, planes, bits, dt)?) } else { None };
@@ -114,11 +108,10 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
             reverse: false,
             jpeg: None,
             libtiff: false,
-            lzma: super::strips::Dictionaries::ANY,
         },
         None => spec_for(p, dt, bits, (spp / planes) as usize).map_err(Refused::Later)?,
     };
-    super::piece_fits(p, src.size, &spec, budget)?;
+    super::piece_fits(p, &spec, budget)?;
     if ifd.has(42113) {
         return Err(Refused::Later("it names a no-data value (GDAL_NODATA)".into()));
     }
@@ -168,7 +161,7 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
             at += size;
         }
     }
-    let mut pieces = Pieces {
+    let pieces = Pieces {
         data: super::PieceData::Mapped(std::sync::Arc::new(data)),
         offsets,
         counts,
@@ -180,15 +173,9 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
         tiled: p.tiled(),
         spec,
     };
-    let workers = if spec.codec == super::strips::Codec::Lzma {
-        pieces.dictionaries(budget, 3)?;
-        workers.min((budget.ram as u128).saturating_sub(picture) / piece.saturating_add(pieces.spec.lzma.each as u128)).max(1)
-    } else {
-        workers
-    };
     let (w, h, spp) = (w as usize, h as usize, spp as usize);
     let mut raw = alloc(w * h * spp * dt.size)?;
-    let short = decode_all(&pieces, jpeg.as_ref(), planes as usize, per_plane as usize, &mut raw, spp, workers as usize)?;
+    let short = decode_all(&pieces, jpeg.as_ref(), planes as usize, per_plane as usize, &mut raw, spp, budget.workers)?;
 
     // Bring the samples to 8-bit RGB (imaging.py:1080-1105).
     let mut dt = dt;
@@ -206,7 +193,7 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
         dt = Dtype::U8; // 0 and 1 in bytes, scaled up with the other low depths
     }
     let wide = !dt.narrow();
-    let mut stored = if in_place { Vec::new() } else { alloc(w * h * 3)? };
+    let mut stored = alloc(w * h * 3)?;
     let row_in = w * spp * dt.size;
     if let Some(table) = palette {
         let n = table.len() / 3;
@@ -257,12 +244,7 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
             None
         };
         let convert = Convert::new(dt, bits, spp, colours, alpha, f.premultiplied, stretch);
-        if in_place {
-            convert_in_place(&convert, &mut raw, w, budget.workers)?;
-            stored = std::mem::take(&mut raw);
-        } else {
-            convert_rows(&convert, &raw, &mut stored, w, row_in, budget.workers)?;
-        }
+        convert_rows(&convert, &raw, &mut stored, w, row_in, budget.workers);
     }
     drop(raw);
     let turn = f.turn as u8;
@@ -271,25 +253,13 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
         stored
     } else {
         let mut up = alloc(w * h * 3)?;
-        // Each upright row from where it is stored: turned the other way.
-        let back = match turn {
-            6 => 8,
-            8 => 6,
-            t => t,
-        };
-        let row = uw as usize * 3;
-        let bands: Vec<Mutex<&mut [u8]>> = up.chunks_mut(BAND as usize * row).map(Mutex::new).collect();
-        run_tasks(bands.len(), budget.workers, &AtomicI32::new(0), |b| {
-            let mut band = bands[b].lock().unwrap_or_else(|p| p.into_inner());
-            for (uy, row) in (b as u32 * BAND..).zip(band.chunks_exact_mut(row)) {
-                for (ux, px) in (0..).zip(row.chunks_exact_mut(3)) {
-                    let (y, x) = upright_at(back, uy, ux, uw, uh);
-                    px.copy_from_slice(&stored[(y as usize * w + x as usize) * 3..][..3]);
-                }
+        for y in 0..h {
+            for x in 0..w {
+                let (uy, ux) = upright_at(turn, y as u32, x as u32, w as u32, h as u32);
+                let (s, d) = ((y * w + x) * 3, (uy as usize * uw as usize + ux as usize) * 3);
+                up[d..d + 3].copy_from_slice(&stored[s..s + 3]);
             }
-            Ok(())
-        })?;
-        drop(bands);
+        }
         up
     };
     header.width = uw;
@@ -404,33 +374,39 @@ fn decode_all(
     let size = spec.dtype.size;
     let band = pieces.seg_h as usize * w * spp * size;
     let across = pieces.across as usize;
-    let bands: Vec<Mutex<&mut [u8]>> = raw.chunks_mut(band).map(Mutex::new).collect();
-    // The buffers of the tasks that are done, and the refusal of the first piece that has one.
-    let buffers: Mutex<Vec<(Vec<u8>, Vec<u8>)>> = Mutex::new(Vec::new());
-    let failed: Mutex<Option<(usize, Refused)>> = Mutex::new(None);
-    let done = run_tasks(bands.len(), workers, &AtomicI32::new(0), |r| {
-        let mut chunk = bands[r].lock().unwrap_or_else(|p| p.into_inner());
-        let (mut buf, mut scratch) = buffers.lock().unwrap_or_else(|p| p.into_inner()).pop().unwrap_or_default();
-        for i in (0..planes * across).map(|k| k / across * per_plane + r * across + k % across) {
-            let (plane, j) = (i / per_plane, i % per_plane);
-            match piece_into(pieces, jpeg, i, j, plane, &mut chunk, spp, &mut buf, &mut scratch) {
-                Ok(true) => short.store(true, std::sync::atomic::Ordering::Relaxed),
-                Ok(false) => {}
-                Err(e) => {
-                    let mut failed = failed.lock().unwrap_or_else(|p| p.into_inner());
-                    if failed.as_ref().is_none_or(|(at, _)| r < *at) {
-                        *failed = Some((r, e));
+    let work = Mutex::new(raw.chunks_mut(band).enumerate());
+    let failed: Mutex<Option<Refused>> = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..workers.max(1) {
+            scope.spawn(|| {
+                let (mut buf, mut scratch) = (Vec::new(), Vec::new());
+                loop {
+                    if failed.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+                        return;
                     }
-                    return Err(Error::internal("a piece that is refused")); // (`failed` says how)
+                    let next = work.lock().unwrap_or_else(|p| p.into_inner()).next();
+                    let Some((r, chunk)) = next else { return };
+                    for plane in 0..planes {
+                        for tx in 0..across {
+                            let j = r * across + tx;
+                            let i = plane * per_plane + j;
+                            match piece_into(pieces, jpeg, i, j, plane, chunk, spp, &mut buf, &mut scratch) {
+                                Ok(true) => short.store(true, std::sync::atomic::Ordering::Relaxed),
+                                Ok(false) => {}
+                                Err(e) => {
+                                    *failed.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                                    return;
+                                }
+                            }
+                        }
+                    }
                 }
-            }
+            });
         }
-        buffers.lock().unwrap_or_else(|p| p.into_inner()).push((buf, scratch));
-        Ok(())
     });
     match failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
-        Some((_, e)) => Err(e),
-        None => done.map(|()| short.into_inner()).map_err(Refused::Error),
+        Some(e) => Err(e),
+        None => Ok(short.into_inner()),
     }
 }
 
@@ -508,39 +484,20 @@ fn piece_into(
 }
 
 /// `_tiff_pixels`' function over every row, a band of rows a task.
-fn convert_rows(convert: &Convert, raw: &[u8], out: &mut [u8], w: usize, row_in: usize, workers: usize) -> Result<(), Error> {
+fn convert_rows(convert: &Convert, raw: &[u8], out: &mut [u8], w: usize, row_in: usize, workers: usize) {
     let rows = BAND as usize;
-    let bands: Vec<Mutex<&mut [u8]>> = out.chunks_mut(rows * w * 3).map(Mutex::new).collect();
-    run_tasks(bands.len(), workers, &AtomicI32::new(0), |b| {
-        let mut out = bands[b].lock().unwrap_or_else(|p| p.into_inner());
-        for (s, d) in raw[b * rows * row_in..].chunks_exact(row_in).zip(out.chunks_exact_mut(w * 3)) {
-            convert.row(s, d, w);
+    let work = Mutex::new(raw.chunks(rows * row_in).zip(out.chunks_mut(rows * w * 3)));
+    std::thread::scope(|scope| {
+        for _ in 0..workers.max(1) {
+            scope.spawn(|| loop {
+                let next = work.lock().unwrap_or_else(|p| p.into_inner()).next();
+                let Some((src, dst)) = next else { return };
+                for (s, d) in src.chunks_exact(row_in).zip(dst.chunks_exact_mut(w * 3)) {
+                    convert.row(s, d, w);
+                }
+            });
         }
-        Ok(())
-    })
-}
-
-/// `convert_rows` of samples that take as much as their colours, to where they are.
-fn convert_in_place(convert: &Convert, px: &mut [u8], w: usize, workers: usize) -> Result<(), Error> {
-    if convert.plain() {
-        return Ok(());
-    }
-    let bytes = convert.each_byte();
-    let bands: Vec<Mutex<&mut [u8]>> = px.chunks_mut(BAND as usize * w * 3).map(Mutex::new).collect();
-    run_tasks(bands.len(), workers, &AtomicI32::new(0), |b| {
-        if let Some(bytes) = &bytes {
-            bands[b].lock().unwrap_or_else(|p| p.into_inner()).iter_mut().for_each(|v| *v = bytes[*v as usize]);
-            return Ok(());
-        }
-        let mut row = Vec::new();
-        row.try_reserve_exact(w * 3).map_err(|_| Error::memory(messages::NO_MEMORY_TO_READ))?;
-        for px in bands[b].lock().unwrap_or_else(|p| p.into_inner()).chunks_exact_mut(w * 3) {
-            row.clear();
-            row.extend_from_slice(px);
-            convert.row(&row, px, w);
-        }
-        Ok(())
-    })
+    });
 }
 
 /// The finished pixels, handed over at load.

@@ -253,23 +253,6 @@ pub fn options(name: &str, (w, h): (u32, u32), bits: u8) -> String {
 pub const LOSSLESS_EXACT: &str = "Lossless (every pixel exact, bigger file)";
 pub const SAVE: &str = "Save";
 
-/// These three are not 1.1.0's. The name typed got an ending, and is a file's now.
-pub fn replace(name: &str) -> String {
-    format!("{name} already exists.\nDo you want to replace it?")
-}
-
-/// The file may take `most` bytes, and the disk has `left`.
-pub fn little_room(name: &str, most: u64, left: u64) -> String {
-    format!(
-        "There may be too little room for {name}: it can take up to {}, and the disk has {} left.\n\nSave it anyway?",
-        bytes(most as f64),
-        bytes(left as f64)
-    )
-}
-
-/// As `SAVE_AS_WAITS_FOR_RAW` in the viewer's words.
-pub const EXPORT_WAITS_FOR_RAW: &str = "Opening Export once the RAW data is in\u{2026}";
-
 /// `name`: the new file's, here and below.
 pub fn saving(name: &str, format: &SaveFormat) -> String {
     if format.can_cancel {
@@ -375,13 +358,6 @@ pub fn still_saving_more(format: &SaveFormat) -> String {
 pub const FINISH_THEN_CLOSE: &str = "Finish saving, then close";
 pub const STOP_AND_CLOSE: &str = "Stop saving and close";
 pub const KEEP_OPEN: &str = "Keep the window open";
-
-/// It has come to its end while that is asked. (1.1.0 goes on saying the first.)
-pub fn saved_meanwhile(name: &str) -> String {
-    format!("{name} is saved now.")
-}
-
-pub const NOTHING_IN_THE_WAY: &str = "The window can be closed.";
 
 pub fn closes_when_saved(name: &str) -> String {
     format!("Saving {name}\u{2026}  The window closes when it is saved.")

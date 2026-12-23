@@ -1149,15 +1149,11 @@ def make_tiff_t15(put, tiff, np, tifffile, imagecodecs):
       rowsperstrip=300, byteorder=">")
     t("tif_lzma_strips300_rgba.tif", np.dstack([more, more[::-1, :, 0]]), "lzma, transparency, strips of 300 rows", compression="lzma",
       rowsperstrip=300, extrasamples=["unassalpha"], photometric="rgb")
-    # (Black, though a sample of 0 is a grey one of the signed ones, and clear of the last.)
-    signed = ((more[:, :, 0].astype(np.int32) - 128) * 250).astype(np.int16)
-    clear = (np.dstack([more, more[::-1, :, 0]]) / 255).astype(np.float32)
-    for label, data, kw in (("", more, {}), ("_i16", signed, {}), ("_f32_rgba", clear, dict(extrasamples=["unassalpha"], photometric="rgb"))):
-        hole = bytearray(tiff(data, compression="lzma", rowsperstrip=300, **kw))
-        with tifffile.TiffFile(io.BytesIO(hole)) as tif:
-            at = tif.pages[0].tags["StripByteCounts"]
-        struct.pack_into("<I", hole, at.valueoffset + 4, 0)
-        put(f"tif_lzma_strips300{label}_hole.tif", bytes(hole), "lzma, strips of 300 rows, the second one empty")
+    hole = bytearray(tiff(more, compression="lzma", rowsperstrip=300))
+    with tifffile.TiffFile(io.BytesIO(hole)) as tif:
+        at = tif.pages[0].tags["StripByteCounts"]
+    struct.pack_into("<I", hole, at.valueoffset + 4, 0)
+    put("tif_lzma_strips300_hole.tif", bytes(hole), "lzma, strips of 300 rows, the second one empty")
     for turn in (2, 4, 5, 7, 8):
         t(f"tif_zstd_turn{turn}.tif", lrgb[:50, :70], f"zstd, Orientation {turn}", compression="zstd",
           extratags=[(274, "H", 1, turn, True)])

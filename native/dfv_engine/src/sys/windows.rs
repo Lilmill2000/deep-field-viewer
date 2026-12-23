@@ -4,7 +4,6 @@
 use std::fs::File;
 use std::io;
 use std::os::windows::fs::FileExt;
-use std::path::Path;
 
 /// The size of a page of memory.
 pub fn page() -> usize {
@@ -123,19 +122,6 @@ pub fn memory() -> Option<u64> {
         return None;
     }
     Some(all.ullAvailPageFile.min(limit.saturating_sub(own.PagefileUsage as u64)))
-}
-
-/// The bytes that this user can still write on the disk `folder` is on; None
-/// when Windows doesn't say. (A drive that sleeps or is far away takes its time.)
-pub fn disk_left(folder: &Path) -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    let name: Vec<u16> = crate::paths::long_path(folder).as_os_str().encode_wide().chain(Some(0)).collect();
-    let mut left = 0;
-    // SAFETY: a NUL-terminated name and a number to write to.
-    unsafe { GetDiskFreeSpaceExW(PCWSTR(name.as_ptr()), Some(&mut left), None, None) }.ok()?;
-    Some(left)
 }
 
 /// Read into `buf` from byte `at` of `file`: how many bytes came (0 at its end).
