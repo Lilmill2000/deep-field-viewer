@@ -73,7 +73,7 @@ pub(crate) fn read(path: &Path, floats: bool, budget: Budget, cancel: &AtomicI32
         Err(_) => return Ok(None),
     };
     let (w, h) = (p.width as u32, p.height as u32);
-    if w == 0 || h == 0 || (w as u64, h as u64) != (p.width, p.height) || p.odd.is_some() || p.imagedepth != 1 || data_end(&p) > size as u128 || (p.compression != 1 && cannot_hold(&p)) {
+    if w == 0 || h == 0 || (w as u64, h as u64) != (p.width, p.height) || p.odd.is_some() || p.imagedepth != 1 || data_end(&p) > size as u128 || (p.compression != 1 && cannot_hold(&p, size)) {
         return Ok(None);
     }
     let Some(conv) = Conv::of(&src, &ifd, &p, floats) else { return Ok(None) };
@@ -104,11 +104,10 @@ pub(crate) fn read(path: &Path, floats: bool, budget: Budget, cancel: &AtomicI32
         }
     };
     let turn = facts(&p).turn as u8;
-    let pieces = Pieces { data, offsets: p.offsets, counts: p.counts, width: w, height: h, seg_h: seg_h as u32, piece_w: piece_w as u32, across: across as u32, tiled: p.tilewidth > 0, spec };
-    let mut page = Reader { cooked: spec.packed() || spec.reverse, pieces, planes, per_plane: per_plane as usize, cancel, direct: false, dictionary: 0 };
-    if let (Codec::Lzma, Some(first)) = (spec.codec, page.pieces.counts[..listed].iter().position(|&n| n != 0)) {
-        page.dictionary = strips::lzma_memory(page.pieces.bytes(first, &mut Vec::new())?);
-    }
+    let mut pieces = Pieces { data, offsets: p.offsets, counts: p.counts, width: w, height: h, seg_h: seg_h as u32, piece_w: piece_w as u32, across: across as u32, tiled: p.tilewidth > 0, spec };
+    pieces.dictionaries(budget, (channels * dt.size.min(4)) as u64)?;
+    let dictionary = if spec.codec == Codec::Lzma { pieces.spec.lzma.each } else { 0 };
+    let mut page = Reader { cooked: spec.packed() || spec.reverse, pieces, planes, per_plane: per_plane as usize, cancel, direct: false, dictionary };
 
     let made = |bits: u8| w as u64 * h as u64 * channels as u64 * bits as u64 / 8;
     let direct = |bits: u8| turn == 1 && p.tilewidth == 0 && planes == 1 && conv.spp * dt.size <= channels * bits as usize / 8;
@@ -505,7 +504,7 @@ impl Reader<'_> {
                         Codec::Deflate => strips::inflate_until(data, out, STEP, stop),
                         Codec::PackBits => strips::packbits_until(data, out, stop),
                         Codec::Zstd => strips::zstd_until(data, out, stop),
-                        Codec::Lzma => strips::lzma_until(data, out, STEP / 4, stop),
+                        Codec::Lzma => strips::lzma_until(data, out, spec.lzma, STEP / 4, stop),
                         codec => strips::decode(codec, data, out),
                     };
                     if self.cooked { spec.decode_by(data, rows, cols, scratch, out, codec) } else { codec(data, out).map(|n| (n, want)) }
@@ -574,7 +573,8 @@ impl Reader<'_> {
         let colours = if conv.grey { 1 } else { 3 };
         let step = grid.then(|| sample_step(h as u64, w as u64, colours as u64));
         let few = match step {
-            None => p.few(),
+            // (A file may list more pieces than its picture has: they have no rows.)
+            None => p.few().into_iter().filter(|&j| j < self.per_plane).collect(),
             Some(step) => {
                 let asked = |&j: &usize| {
                     let (y, _, rows, _) = p.shape(j);

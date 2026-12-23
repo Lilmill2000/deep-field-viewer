@@ -81,6 +81,12 @@ impl Component {
         self.head.resolutions as usize
     }
 
+    /// Nothing of it is needed any more.
+    pub fn let_go(&mut self) {
+        self.plane = Plane::Small(Vec::new());
+        self.bands.iter_mut().for_each(|b| b.store = Store::Small(Vec::new()));
+    }
+
     /// The corners of a resolution on its own grid: x0, y0, x1, y1.
     pub fn corners(&self, resolution: usize) -> [i32; 4] {
         let down = self.resolutions() - 1 - resolution;
@@ -226,10 +232,6 @@ impl Work {
 
     pub fn is_mixed(&self) -> bool {
         self.mixed
-    }
-
-    pub fn index(&self) -> u32 {
-        self.tile.counts.index
     }
 
     /// On the reference grid: x0, y0, x1, y1.

@@ -182,14 +182,15 @@ fn structs_have_the_layout_of_the_headers() {
         ],
         "OpenJPEG"
     );
-    use openjpeg::{Band, Chunk, CodeBlock, Segment, TileComponent, TileCounts};
-    // (After them the sizes of four of OpenJPEG's own structs, for the memory plan.)
+    use openjpeg::{Band, Chunk, CodeBlock, Limits, Needs, Segment, TileComponent, TileCounts};
+    // (After them what OpenJPEG's own structs take, for the memory plan.)
     assert_eq!(
-        layout(openjpeg::dfv_opj_layout)[..10],
+        layout(openjpeg::dfv_opj_layout)[..14],
         [
             size_of::<TileComponent>(), offset_of!(TileComponent, bands), size_of::<Band>(), offset_of!(Band, step),
             size_of::<CodeBlock>(), offset_of!(CodeBlock, segments), size_of::<Segment>(), size_of::<Chunk>(),
-            size_of::<TileCounts>(), offset_of!(TileCounts, chunks),
+            size_of::<TileCounts>(), offset_of!(TileCounts, chunks), size_of::<Needs>(), offset_of!(Needs, steps),
+            size_of::<Limits>(), offset_of!(Limits, segments),
         ],
         "shim/opj_shim.c"
     );

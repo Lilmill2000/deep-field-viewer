@@ -428,6 +428,34 @@ pub fn shift_into(src: &[u8], dst: &mut [u8], stride: usize, canvas: Rect, sx: i
     });
 }
 
+/// Above 0: drawings have no helpers (`alone`).
+static ALONE: AtomicUsize = AtomicUsize::new(0);
+
+/// Until this is told `false` as often as `true`, whoever draws does it alone.
+/// While something long keeps every CPU of a small PC busy, a helper gets one
+/// only when that is interrupted, up to 33 ms later, and the drawing waits for
+/// it: longer than it takes alone. (P6-V9: a file being saved.)
+pub fn alone(on: bool) {
+    match on {
+        true => ALONE.fetch_add(1, Ordering::Relaxed),
+        false => ALONE.fetch_sub(1, Ordering::Relaxed),
+    };
+}
+
+/// How many have it so now.
+#[cfg(test)]
+pub fn is_alone() -> usize {
+    ALONE.load(Ordering::Relaxed)
+}
+
+/// How many threads draw what is in so many pieces, of those there may be.
+fn drawing(workers: usize, pieces: usize) -> usize {
+    match ALONE.load(Ordering::Relaxed) {
+        0 => workers.clamp(1, pieces.max(1)),
+        _ => 1,
+    }
+}
+
 /// `row(y)` for each y below `rows`, once, on up to `workers` threads.
 pub fn in_rows(rows: usize, workers: usize, row: &(dyn Fn(usize) + Sync)) {
     let next = AtomicUsize::new(0);
@@ -440,7 +468,7 @@ pub fn in_rows(rows: usize, workers: usize, row: &(dyn Fn(usize) + Sync)) {
         }
         (c * ROWS..((c + 1) * ROWS).min(rows)).for_each(row);
     };
-    let workers = workers.clamp(1, chunks.max(1));
+    let workers = drawing(workers, chunks);
     if workers == 1 {
         work();
     } else {
@@ -808,7 +836,7 @@ fn draw_canvas_tasks(
         }
         }
     };
-    let workers = workers.clamp(1, chunks.max(1));
+    let workers = drawing(workers, chunks);
     if workers == 1 {
         work();
     } else {

@@ -34,6 +34,9 @@ pub const EMBEDDED_OUTSIDE: &str = "This file is damaged or incomplete: the smal
 /// imaging.py:663.
 pub const DAMAGED_PART: &str = "This file is damaged or incomplete: part of the picture is missing or wrong. Get a fresh copy of the file if you can.";
 
+/// `Store::again_to_save` (new, P6-V9): the file isn't the one that was opened.
+pub const CHANGED: &str = "This picture's file has been changed since it was opened. The picture is too big for the free memory, so it is read from its file again to be saved, and what is there now may be another picture. Open the file again, then save it.";
+
 /// imaging.py:665, with `{said}` filled in.
 pub fn damaged_read(said: &str) -> String {
     format!("This file is slightly damaged ({said}), but the whole picture could still be read. Get a fresh copy of the file if anything looks wrong.")

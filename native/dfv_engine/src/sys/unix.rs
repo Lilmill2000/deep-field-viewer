@@ -729,6 +729,21 @@ pub fn cpu() -> Option<f64> {
     usage().map(|now| seconds(now.ru_utime) + seconds(now.ru_stime))
 }
 
+/// The bytes that this user can still write on the disk `folder` is on; None
+/// when the system doesn't say.
+#[allow(clippy::unnecessary_cast)] // (The numbers are of other sizes on macOS.)
+pub fn disk_left(folder: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(folder.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a structure of numbers only, a NUL-terminated name, and the
+    // structure written to by the call.
+    let disk = unsafe {
+        let mut disk: libc::statvfs = zeroed();
+        (libc::statvfs(name.as_ptr(), &mut disk) == 0).then_some(disk)
+    }?;
+    Some((disk.f_bavail as u64).saturating_mul(disk.f_frsize as u64))
+}
+
 /// The system's words for `e`, without the number Rust puts after them.
 pub fn words(e: &io::Error) -> String {
     let full = e.to_string();

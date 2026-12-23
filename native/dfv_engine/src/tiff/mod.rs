@@ -431,7 +431,7 @@ fn facts(p: &Page) -> Facts {
         5 => 4,
         _ => 1,
     };
-    // (A damaged file may name one that no pixel has.)
+    // (One that names more samples than a pixel has says nothing of those it has.)
     let alpha = p.extrasamples.iter().position(|&e| e == 1 || e == 2).map(|i| colours + i as u64).filter(|&a| a < p.spp);
     let premultiplied = alpha.is_some_and(|a| p.extrasamples[(a - colours) as usize] == 1);
     let bits = p.bits;
@@ -510,15 +510,20 @@ pub(crate) fn plan_tiff(path: &Path, kind: Kind, budget: Budget) -> Result<Optio
         // tifffile shapes no strips for it, and no reader opens it.
         return Err(Error::value(format!("the TIFF's first page is {w} x {h} pixels")));
     }
+    if p.spp == 0 {
+        return Err(Error::value("the TIFF's pixels have no samples"));
+    }
     if let Some(why) = &p.odd {
         return Err(later(kind, why));
     }
     if header.width as u64 != p.width || header.height as u64 != p.height {
         return Err(later(kind, "it is wider or taller than 4,294,967,295 pixels"));
     }
-    // (Rows as they are may lie past what a strip is said to have.)
-    if p.compression != 1 && cannot_hold(&p) {
+    if cannot_hold(&p, size) {
         return Err(Error::damaged(messages::INCOMPLETE));
+    }
+    if far_beyond(&p) {
+        return Err(Error::value("the TIFF's tiles are far larger than its picture"));
     }
     let whole_header = header.clone();
     match tiff_plan(&src, &p, &f, &mut header, budget, Roads::default()) {
@@ -559,11 +564,22 @@ fn piece_bytes(p: &Page) -> (u128, u128) {
     (of(row.saturating_mul(bits).div_ceil(8)), of(row.saturating_mul(bits.div_ceil(8))))
 }
 
-/// Whether a strip or tile is said to be larger than any of the file's can
-/// unpack to: a changed byte in a header can ask for more memory than there
-/// is. Small ones are read, for what they hold.
-fn cannot_hold(p: &Page) -> bool {
-    const SMALL: u128 = 256 << 20;
+/// Bytes of samples that the file doesn't have to answer for.
+const SMALL: u128 = 256 << 20;
+
+/// Whether tiles that are large ones show next to nothing of what is in them:
+/// that takes minutes to unpack, and no program makes them so.
+fn far_beyond(p: &Page) -> bool {
+    let all = p.tilelength as u128 * p.tilewidth as u128;
+    let seen = p.tilelength.min(p.height) as u128 * p.tilewidth.min(p.width) as u128;
+    p.tiled() && piece_bytes(p).1 > SMALL && all > 16 * seen
+}
+
+/// Whether a strip or tile, or all of them, is said to be larger than any of
+/// the file's `size` bytes can unpack to: a changed byte in a header can ask
+/// for more memory than there is, and for minutes. Small ones are read, for
+/// what they hold.
+fn cannot_hold(p: &Page, size: u64) -> bool {
     // Of a byte at most, by compression.
     let most = match p.compression {
         1 => 1,
@@ -579,15 +595,23 @@ fn cannot_hold(p: &Page) -> bool {
         34925 => 8192,
         _ => return false,
     };
-    let (piece, longest) = (piece_bytes(p).0, p.counts.iter().copied().max().unwrap_or(0));
-    longest > 0 && piece > SMALL && piece > longest as u128 * most
+    let ((piece, samples), longest) = (piece_bytes(p), p.counts.iter().copied().max().unwrap_or(0));
+    // (Rows as they are may go on past what a strip is said to have.)
+    let held = if p.compression == 1 { size.saturating_sub(p.offsets.iter().copied().min().unwrap_or(0)) } else { longest };
+    if longest > 0 && samples > SMALL && piece > held as u128 * most {
+        return true;
+    }
+    // (Those of no bytes are left out on purpose, by GDAL for one.)
+    let count = p.counts.iter().filter(|&&c| c > 0).count() as u128;
+    let held = if p.compression == 1 { size as u128 * 64 } else { p.counts.iter().map(|&c| c as u128).sum::<u128>() * most };
+    samples.saturating_mul(count) > SMALL && piece.saturating_mul(count) > held
 }
 
 /// The refusal of a page of which not even one piece can be had: the file
 /// hasn't got it, or it doesn't fit into the memory, unpacked, and once more
 /// where its samples are made of what that gives.
-fn piece_fits(p: &Page, spec: &Spec, budget: Budget) -> Result<(), Error> {
-    if cannot_hold(p) {
+fn piece_fits(p: &Page, size: u64, spec: &Spec, budget: Budget) -> Result<(), Error> {
+    if cannot_hold(p, size) {
         return Err(Error::damaged(messages::INCOMPLETE));
     }
     let (stored, samples) = piece_bytes(p);
@@ -652,6 +676,7 @@ fn spec_for(p: &Page, dt: Dtype, bits: u64, spp: usize) -> Result<Spec, String> 
         reverse: p.fillorder == 2,
         jpeg: None,
         libtiff: false,
+        lzma: strips::Dictionaries::ANY,
     })
 }
 
@@ -678,6 +703,7 @@ fn jpeg_spec_for(p: &Page, f: &Facts, dt: Dtype, bits: u64, jfif: bool) -> Resul
         reverse: false,
         jpeg: Some(jpeg::JpegPage { bands: p.spp as u8, force_rgb, tiled: p.tiled() }),
         libtiff: false,
+        lzma: strips::Dictionaries::ANY,
     })
 }
 
@@ -824,9 +850,9 @@ fn tiff_plan(src: &FileSource, p: &Page, f: &Facts, header: &mut Header, budget:
         Some(spec) => spec,
         None => jpeg_spec_for(p, f, dt, bits, data.jfif(&p.offsets, &p.counts)).map_err(NoPlan::Later)?,
     };
-    piece_fits(p, &spec, budget).map_err(NoPlan::Error)?;
+    piece_fits(p, size, &spec, budget).map_err(NoPlan::Error)?;
     let reads = matches!(data, PieceData::Reads(_));
-    let pieces = Pieces {
+    let mut pieces = Pieces {
         data,
         offsets: p.offsets.clone(),
         counts: p.counts.clone(),
@@ -838,6 +864,7 @@ fn tiff_plan(src: &FileSource, p: &Page, f: &Facts, header: &mut Header, budget:
         tiled: p.tiled(),
         spec,
     };
+    pieces.dictionaries(budget, 3).map_err(NoPlan::Error)?;
     header.band_h = band_h as u32;
     header.how = format!("{depth}{} TIFF", compression_name(p.compression));
     let colour = if wide { tall::Colour::Stretched(colours, Box::new(move |s| converts(Some(s)))) } else { tall::Colour::Known(converts(None)) };
@@ -870,9 +897,9 @@ fn tiff_plan(src: &FileSource, p: &Page, f: &Facts, header: &mut Header, budget:
         let own = if direct { 0 } else { scratch };
         scratch = scratch.max(own + extra);
     }
-    if let (Codec::Lzma, Some(first)) = (spec.codec, first) {
+    if spec.codec == Codec::Lzma {
         // Each task's decoder, with the dictionary the pieces ask for.
-        scratch += strips::lzma_memory(pieces.bytes(first, &mut Vec::new()).map_err(NoPlan::Error)?) as u128;
+        scratch += pieces.spec.lzma.each as u128;
     }
     let largest = pieces.counts[..listed].iter().copied().max().unwrap_or(0).min(size) as u128;
     if reads {
@@ -1048,6 +1075,7 @@ pub(crate) struct Spec {
     /// Deflate and PackBits decoded as libtiff decodes them (the libvips
     /// road, `vips.rs`), not as imagecodecs does (tifffile's).
     pub libtiff: bool,
+    pub lzma: strips::Dictionaries,
 }
 
 impl Spec {
@@ -1096,6 +1124,7 @@ impl Spec {
         match (self.libtiff, self.codec) {
             (true, Codec::Deflate) => strips::libtiff_inflate(data, out),
             (true, Codec::PackBits) => Ok(strips::libtiff_packbits(data, out, warn)),
+            (_, Codec::Lzma) => strips::lzma(data, out, self.lzma),
             _ => strips::decode(self.codec, data, out),
         }
     }
@@ -1357,6 +1386,20 @@ pub(crate) struct Pieces {
 }
 
 impl Pieces {
+    /// What the LZMA decoders may take: what the first piece asks for on each
+    /// thread, and of a dictionary of no usual size what the picture, of
+    /// `pixel` bytes a pixel, leaves of the memory told. (A picture may also
+    /// be shown without ever being whole.)
+    fn dictionaries(&mut self, budget: Budget, pixel: u64) -> Result<(), Error> {
+        let first = self.counts.iter().take(self.offsets.len()).position(|&n| n != 0);
+        if let (Codec::Lzma, Some(first)) = (self.spec.codec, first) {
+            let each = strips::lzma_memory(self.bytes(first, &mut Vec::new())?);
+            let left = budget.ram.saturating_sub(self.width as u64 * self.height as u64 * pixel);
+            self.spec.lzma = strips::Dictionaries { each, most: left.max(strips::LZMA_USUAL.min(budget.ram)) };
+        }
+        Ok(())
+    }
+
     /// Piece `j` of its plane: (its top row, its left column, its rows, its
     /// columns) as tifffile shapes it (strips: the last one only as tall as
     /// what is left).
@@ -1820,6 +1863,26 @@ mod tests {
         assert_eq!(f.turn, 1);
         let f = facts(&Page { orientation: Some(6), photometric: 1, spp: 1, ..page() });
         assert_eq!((f.turn, f.colours), (6, 1));
+    }
+
+    #[test]
+    fn what_no_file_can_hold() {
+        const MB: u64 = 1 << 20;
+        // Packed so that it can't be larger, and larger all the same.
+        let strip = |compression: u64, counts: Vec<u64>| Page { compression, width: 100_000, height: 1000, rowsperstrip: 1000, counts, ..page() };
+        assert!(cannot_hold(&strip(8, vec![200_000]), 200 * MB) && !cannot_hold(&strip(8, vec![300_000]), 200 * MB));
+        // Rows as they are go on past what the strip is said to have, but not
+        // past the end of the file.
+        let p = Page { offsets: vec![100 * MB], ..strip(1, vec![1]) };
+        assert!(!cannot_hold(&p, 100 * MB + 300_000_000) && cannot_hold(&p, 100 * MB + 299_999_999));
+        // No strip is large, but all together are; those left out are not counted.
+        let all = |counts| Page { rowsperstrip: 100, ..strip(8, counts) };
+        assert!(cannot_hold(&all(vec![25_000; 10]), 200 * MB) && !cannot_hold(&all(vec![30_000; 10]), 200 * MB));
+        assert!(!cannot_hold(&all([vec![30_000; 5], vec![0; 5]].concat()), 200 * MB));
+        assert!(cannot_hold(&Page { compression: 1, offsets: vec![8; 10], ..all(vec![100; 10]) }, 4 * MB));
+        // Tiles as large as the picture and larger, up to where it is absurd.
+        let tiles = |width, tilewidth| Page { width, height: 9000, tilewidth, tilelength: 16_384, ..page() };
+        assert!(!far_beyond(&tiles(9000, 16_384)) && !far_beyond(&tiles(10, 512)) && far_beyond(&tiles(1000, 16_384)));
     }
 
     #[test]
