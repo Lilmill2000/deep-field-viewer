@@ -102,7 +102,6 @@ pub fn for_saving(block: &[u8], width: u32, height: u32, no_location: bool) -> O
                     }
                 }
                 if walk.open.is_empty() {
-                    without_nul(&text[..to])?;
                     out.keep(to)?;
                     break;
                 }
@@ -126,28 +125,6 @@ pub fn for_saving(block: &[u8], width: u32, height: u32, no_location: bool) -> O
         put(&mut out.out, b"\n<?xpacket end=\"w\"?>")?;
     }
     kept.then_some(out.out)
-}
-
-/// XML has no zero bytes, and one would end a GIF's block, with the file's
-/// rest taken for something else. (Behind the packet they are common.)
-fn without_nul(text: &str) -> Option<()> {
-    (!text.as_bytes().contains(&0)).then_some(())
-}
-
-/// Whether the packet can be read.
-pub fn is_sound(block: &[u8]) -> bool {
-    let read = || {
-        let text = as_utf8(block)?;
-        let mut walk = Walk::new(&text);
-        loop {
-            match walk.next()? {
-                Step::Close { to, .. } if walk.open.is_empty() => return without_nul(&text[..to]),
-                Step::End => return None,
-                _ => {}
-            }
-        }
-    };
-    read().is_some()
 }
 
 /// Where the elements around the first RDF element begin, the outermost first.
@@ -439,21 +416,19 @@ impl Judge {
 }
 
 /// Whether a property's name says that it holds a place: EXIF's GPS ones, those
-/// of Photoshop, IPTC core and extension, Dublin Core, Darwin Core, schema.org and
-/// film (XMP DM), and what drones and others call theirs, whatever their namespace. It goes
+/// of Photoshop, IPTC core and extension, Dublin Core, schema.org and film (XMP
+/// DM), and what drones and others call theirs, whatever their namespace. It goes
 /// by the words a name is made of: `LRFTargetLat` is one, `flatField` isn't.
 fn names_a_place(name: &str) -> bool {
     // A name that is one of these; has one in it; has one as a word; ends in one.
     const NAMES: [&str; 6] = ["state", "region", "worldregion", "coverage", "spatial", "spatialcoverage"];
-    const PARTS: [&str; 17] = [
+    const PARTS: [&str; 11] = [
         "latitude", "longitude", "altitude", "location", "coordinates", "country", "province", "address", "postalcode", "venue", "landmark",
-        "locality", "municipality", "continent", "waterbody", "geography", "gps",
     ];
-    const WORDS: [&str; 18] = [
+    const WORDS: [&str; 16] = [
         "lat", "lon", "lng", "latlon", "latlong", "latlng", "easting", "northing", "utm", "mgrs", "place", "placename", "city", "town", "county", "street",
-        "island", "wkt",
     ];
-    const ENDS: [&str; 3] = ["long", "alt", "elevation"];
+    const ENDS: [&str; 2] = ["long", "alt"];
     // Not where the picture was taken: where in it its subject is; where its
     // author (IPTC core) and who licenses it (PLUS) can be reached.
     if name.eq_ignore_ascii_case("SubjectLocation") || starts(name, "CiAdr") || starts(name, "Licensor") {
@@ -468,7 +443,8 @@ fn names_a_place(name: &str) -> bool {
         .chunk_by(|a, b| letter(a) == letter(b) && !(a.is_ascii_lowercase() && b.is_ascii_uppercase()))
         // (Of capitals with a word behind them, the word.)
         .map(|w| w.iter().rposition(u8::is_ascii_uppercase).filter(|&i| i + 1 < w.len()).map_or(w, |i| &w[i..]));
-    starts(name, "geo")
+    starts(name, "gps")
+        || starts(name, "geo")
         || is(name.as_bytes(), &NAMES)
         || PARTS.into_iter().any(has)
         || words.clone().any(|w| is(w, &WORDS))
@@ -806,8 +782,7 @@ mod tests {
             HomeLatE7 home_lat RTKLat TARGET_LON lat long lng alt Lat LatLng latlon UTMEasting spatial spatialCoverage coverage contentLocation Location \
             LocationCreated LocationShown LocationAreaCode locationName Sublocation shotLocation address streetAddress addressLocality postalCode venue \
             City LocationCity State Province ProvinceState Country CountryCode CountryName WorldRegion region Landmark geohash GeoURI GPSDestBearingRef \
-            PlaceName birthPlace county coordinates locality verbatimLocality municipality continent island islandGroup waterBody higherGeography \
-            footprintWKT verbatimElevation ExifGPS CameraGPSInfo camera_gps_info";
+            PlaceName birthPlace county coordinates";
         for name in places.split_whitespace() {
             assert!(names_a_place(name), "{name}");
         }

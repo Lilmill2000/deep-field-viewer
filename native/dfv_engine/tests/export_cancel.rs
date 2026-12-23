@@ -25,7 +25,6 @@ use std::sync::{Arc, OnceLock};
 
 use dfv_engine::export::geometry::View;
 use dfv_engine::export::{self, avif, formats, jpeg, jxl, png, tiff, webp, Refusal, Request};
-use dfv_engine::meta::Meta;
 use dfv_engine::{Budget, Frame, Store};
 
 /// 31 JPEG strips of 112 rows at this width: every strip is counted (32 or
@@ -135,8 +134,8 @@ fn writer_once(phase: Phase, d: &Path) -> bool {
         }
         Phase::TiffStrips => tiff::write(&part, &v, None, 300.0, THREADS, formats::TIFF_CLASSIC_MAX, &cancel),
         Phase::PngWrite => png::write(&part, &v, None, 300.0, THREADS, &cancel),
-        Phase::WebpWrite => webp::write(&part, &v, webp::Settings::new(90, false), webp::Tags { icc: None, ppi: 300.0, meta: &Meta::NONE }, THREADS, &cancel).map(|()| fs::metadata(&part).unwrap().len()),
-        Phase::AvifWrite => avif::write(&part, &v, avif::Settings::new(90, false), webp::Tags { icc: None, ppi: 300.0, meta: &Meta::NONE }, THREADS, &cancel).map(|()| fs::metadata(&part).unwrap().len()),
+        Phase::WebpWrite => webp::write(&part, &v, webp::Settings::new(90, false), webp::Tags { icc: None, ppi: 300.0 }, THREADS, &cancel).map(|()| fs::metadata(&part).unwrap().len()),
+        Phase::AvifWrite => avif::write(&part, &v, avif::Settings::new(90, false), webp::Tags { icc: None, ppi: 300.0 }, THREADS, &cancel).map(|()| fs::metadata(&part).unwrap().len()),
         Phase::JxlWrite => jxl::write(&part, &v, jxl::Settings::new(90, false), THREADS, 64 << 30, &cancel).map(|()| fs::metadata(&part).unwrap().len()),
     });
     match r {

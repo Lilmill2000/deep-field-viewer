@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use dfv_engine::export::{formats, target, Lost, Why};
+use dfv_engine::export::{formats, target, Lost};
 use dfv_engine::kinds::KINDS;
 use dfv_engine::paths::long_path;
 use dfv_engine::png::png_decode_work;
@@ -351,8 +351,6 @@ struct Told<'a> {
     bytes: u64,
     /// Those with more bits a channel than are saved, and the most of them.
     deep: (usize, u8),
-    /// What the format can't hold of their details, and of how many.
-    fewer: Vec<(Lost, usize)>,
     failed: Vec<(usize, String)>,
     warned: Vec<(usize, String)>,
     line: Line,
@@ -380,7 +378,6 @@ impl Told<'_> {
                 .put("height", number(saved.map(|s| s.height.into())))
                 .put("bytes", number(saved.map(|s| s.bytes)))
                 .put("warning", json::opt_str(done.as_ref().and_then(|d| d.warning.as_deref())))
-                .put("lost", saved.map_or_else(|| "null".into(), |s| json::strs(s.lost.iter().map(Lost::words))))
                 .put("error", json::opt_str(done.as_ref().filter(|_| saved.is_none()).map(|d| d.said.as_str())));
             crate::say(&o.line());
         }
@@ -394,10 +391,6 @@ impl Told<'_> {
                 for lost in &saved.lost {
                     match lost {
                         Lost::Bits(bits) => self.deep = (self.deep.0 + 1, self.deep.1.max(*bits)),
-                        Lost::Details(_, Why::NoPlace | Why::NoRoom, _) => match self.fewer.iter_mut().find(|f| f.0 == *lost) {
-                            Some(f) => f.1 += 1,
-                            None => self.fewer.push((*lost, 1)),
-                        },
                         other => self.warned.push((i, other.words())),
                     }
                 }
@@ -442,7 +435,6 @@ pub fn run(batch: &Batch, trace: &mut Trace) -> i32 {
         bytes: 0,
         deep: (0, 8),
         failed: Vec::new(),
-        fewer: Vec::new(),
         warned: Vec::new(),
         line,
     };
@@ -526,9 +518,6 @@ pub fn run(batch: &Batch, trace: &mut Trace) -> i32 {
     }
     if told.deep.0 > 0 {
         crate::tell(&words::note_bits_of_many(told.deep.0, told.deep.1));
-    }
-    for (lost, n) in &told.fewer {
-        crate::tell(&words::note_of_many(*n, &lost.words()));
     }
     for (left, paths) in Left::ALL.map(|l| (l, found.left_out.iter().filter(|(_, was)| *was == l).map(|(p, _)| p).collect::<Vec<_>>())) {
         if !paths.is_empty() {

@@ -19,28 +19,6 @@ dfv_core = { path = ".." }
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
 
-# The window on Linux and macOS (P6-L1, PHASE6_DESIGN 4.2). Linux: X11 and
-# Wayland, whose libraries are all looked for when the program runs, not when
-# it is linked; the title bar GNOME leaves to the program has no words in it
-# (they would need a font before the first picture).
-[target.'cfg(target_os = "linux")'.dependencies]
-winit = { version = "=0.31.0-beta.5", default-features = false, features = ["x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
-softbuffer = { version = "=0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
-# What winit doesn't say of the screens is asked for in the crates it talks to them
-# with (os/linux.rs): this one, and Wayland's two below.
-x11rb = { version = "=0.14.0", default-features = false, features = ["allow-unsafe-code", "dl-libxcb", "randr"] }
-sctk-adwaita = { version = "=0.12.0", default-features = false }
-# The window's words on Linux (P6-L2). `os/text_linux.rs` finds the letters and
-# draws the glyphs with swash (Apache-2.0 or MIT, published 2026-12-14) and has
-# harfrust, HarfBuzz in Rust (MIT, published 2026-11-27), say where they stand:
-# swash's own rules get Indian letters wrong. (P6-F7's usvg brings it, too.)
-swash = "=0.2.11"
-harfrust = "=0.16.2"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-winit = { version = "=0.31.0-beta.5", default-features = false }
-softbuffer = { version = "=0.4.8", default-features = false }
-
 [target.'cfg(windows)'.dependencies.windows]
 version = "=0.101.0"            # the version already in the lock (dfv_engine's)
 default-features = false
@@ -75,8 +53,7 @@ features = [
 
 # The questions on Linux and macOS (P6-L4), nothing that winit doesn't bring
 # (each in a table of its own, so that these lines stand apart from winit's).
-# Linux: the window's name for the portal's dialog on Wayland (xdg-foreign), and
-# what the desktop says of its screens (os/linux.rs, P6-L1); the
+# Linux: the window's name for the portal's dialog on Wayland (xdg-foreign); the
 # library is looked for when the program runs, as winit has it. The portal itself
 # is asked over a D-Bus client of our own (viewer/os/dialogs/bus.rs).
 [target.'cfg(target_os = "linux")'.dependencies.wayland-client]

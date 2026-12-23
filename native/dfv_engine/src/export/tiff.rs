@@ -20,10 +20,6 @@
 //!   times the raw strip size (tifffile's `_bytecount_format`);
 //! - the offsets and counts are filled in once every strip is written.
 //!
-//! With EXIF, XMP or IPTC (`meta::wrap::tiff`), whose entries join the IFD's, the
-//! directories and values these lead to stand right behind the header, where a
-//! maker's note keeps the place it had, and the IFD behind them.
-//!
 //! Each strip is `lzw_encode(delta_encode(rows, axis=-2))` (lzw.rs). The
 //! strips are made on dfv_core's pool, at most `2*threads` at a time, each
 //! reading its rows in place (a crop needs no copy), and written in order.
@@ -48,7 +44,6 @@ use crate::export::lzw;
 use crate::export::progress::{Meter, Told};
 use crate::export::target;
 use crate::export::Refusal;
-use crate::meta::{wrap, Meta};
 
 /// The Save error when a classic file would need an offset past 4 GB
 /// (cannot happen while `TIFF_CLASSIC_MAX` holds).
@@ -176,12 +171,10 @@ fn pack(kind: u16, values: &[u64]) -> Vec<u8> {
 struct Plan {
     layout: Layout,
     entries: Vec<Entry>,
-    /// What stands between the header and the IFD, each from an even place.
-    details: Vec<Vec<u8>>,
 }
 
 impl Plan {
-    fn new(width: u32, height: u32, rows_per_strip: u32, icc: Option<&[u8]>, ppi: f64, meta: &Meta, bigtiff: bool) -> Result<Plan, Error> {
+    fn new(width: u32, height: u32, rows_per_strip: u32, icc: Option<&[u8]>, ppi: f64, bigtiff: bool) -> Result<Plan, Error> {
         let rows = rows_per_strip.clamp(1, height.max(1));
         let strips = height.div_ceil(rows) as usize;
         let offset_type = if bigtiff { LONG8 } else { LONG };
@@ -221,12 +214,10 @@ impl Plan {
         if let Some(icc) = icc.filter(|i| !i.is_empty()) {
             entries.push(Entry { tag: 34675, kind: UNDEFINED, count: icc.len() as u64, value: icc.to_vec() });
         }
-        let start: u64 = if bigtiff { 16 } else { 8 };
-        let (details, ifd_at) = add_details(&mut entries, meta, start, bigtiff);
+        let ifd_at: u64 = if bigtiff { 16 } else { 8 };
         let mut plan = Plan {
             layout: Layout { bigtiff, rows_per_strip: rows, strips, count_type, ifd_at, ifd_len: 0, data_at: 0 },
             entries,
-            details,
         };
         let ifd_len = plan.ifd(&[], &[])?.len() as u64;
         plan.layout.ifd_len = ifd_len;
@@ -238,11 +229,11 @@ impl Plan {
     fn header(&self) -> Vec<u8> {
         if self.layout.bigtiff {
             let mut h = b"II+\0\x08\0\0\0".to_vec();
-            h.extend_from_slice(&self.layout.ifd_at.to_le_bytes());
+            h.extend_from_slice(&16u64.to_le_bytes());
             h
         } else {
             let mut h = b"II*\0".to_vec();
-            h.extend_from_slice(&(self.layout.ifd_at as u32).to_le_bytes());
+            h.extend_from_slice(&8u32.to_le_bytes());
             h
         }
     }
@@ -308,30 +299,9 @@ impl Plan {
     }
 }
 
-/// Put `meta`'s entries among those of the IFD. What they lead to, for byte `at`
-/// of the file, is the answer, and where that ends. A long value goes there too,
-/// and its place into its entry, so that the IFD, which is written twice, stays short.
-fn add_details(entries: &mut Vec<Entry>, meta: &Meta, at: u64, bigtiff: bool) -> (Vec<Vec<u8>>, u64) {
-    let inline = if bigtiff { 8 } else { 4 };
-    let (tags, directories) = wrap::tiff(meta, at, bigtiff);
-    let mut end = at + directories.len().next_multiple_of(2) as u64;
-    let mut details = vec![directories];
-    for t in tags {
-        let mut value = t.value;
-        if value.len() > inline {
-            let place = end.to_le_bytes()[..inline].to_vec();
-            end += value.len().next_multiple_of(2) as u64;
-            details.push(std::mem::replace(&mut value, place));
-        }
-        let place = entries.partition_point(|e| e.tag < t.tag);
-        entries.insert(place, Entry { tag: t.tag, kind: t.kind, count: t.count, value });
-    }
-    (details, end)
-}
-
 /// The layout `write` would give a picture of this size (for tests).
 pub fn layout(width: u32, height: u32, rows_per_strip: u32, icc: Option<&[u8]>, ppi: f64, bigtiff: bool) -> Result<Layout, Error> {
-    Plan::new(width, height, rows_per_strip, icc, ppi, &Meta::NONE, bigtiff).map(|p| p.layout)
+    Plan::new(width, height, rows_per_strip, icc, ppi, bigtiff).map(|p| p.layout)
 }
 
 /// How to write: everything `formats.save_array` decides, plus the test-only
@@ -380,7 +350,7 @@ pub fn write_with(
     options: &Options,
     cancel: &AtomicI32,
 ) -> Result<u64, Refusal> {
-    write_from(part, pixels, icc, ppi, &Meta::NONE, threads, options, cancel, &|_| ()).map_err(|stop| refusal(stop, cancel))
+    write_from(part, pixels, icc, ppi, threads, options, cancel, &|_| ()).map_err(|stop| refusal(stop, cancel))
 }
 
 /// What a stop of the TIFF writer comes to.
@@ -407,7 +377,6 @@ pub(super) fn write_from(
     pixels: &dyn Source,
     icc: Option<&[u8]>,
     ppi: f64,
-    meta: &Meta,
     threads: usize,
     options: &Options,
     cancel: &AtomicI32,
@@ -420,7 +389,7 @@ pub(super) fn write_from(
     if is_cancelled(cancel) {
         return Err(Stop::Cancelled);
     }
-    let plan = Plan::new(w, h, options.rows_per_strip, icc, ppi, meta, options.bigtiff).map_err(Stop::Words)?;
+    let plan = Plan::new(w, h, options.rows_per_strip, icc, ppi, options.bigtiff).map_err(Stop::Words)?;
     let file = File::create(part).map_err(Stop::Io)?;
     let mut sink = BufWriter::with_capacity(1 << 20, file);
     let result = encode(&mut sink, pixels, &plan, threads.max(1), options, cancel, told);
@@ -447,7 +416,7 @@ fn patch(file: &mut File, plan: &Plan, offsets: &[u64], counts: &[u64]) -> Resul
     file.flush().map_err(Stop::Io)
 }
 
-/// Header, the details, a blank IFD, the padding, then the strips in order. Returns the
+/// Header, a blank IFD, the padding, then the strips in order. Returns the
 /// strips' offsets and counts, and the file's size.
 #[allow(clippy::type_complexity)]
 fn encode(
@@ -460,14 +429,10 @@ fn encode(
     told: Told,
 ) -> Result<(Vec<u64>, Vec<u64>, u64), Stop> {
     let layout = &plan.layout;
-    out.write_all(&plan.header()).map_err(Stop::Io)?;
-    for piece in &plan.details {
-        out.write_all(piece).map_err(Stop::Io)?;
-        out.write_all(&[0][..piece.len() % 2]).map_err(Stop::Io)?;
-    }
-    let mut ifd = plan.ifd(&[], &[]).map_err(Stop::Words)?;
-    ifd.resize((layout.data_at - layout.ifd_at) as usize, 0);
-    out.write_all(&ifd).map_err(Stop::Io)?;
+    let mut head = plan.header();
+    head.extend_from_slice(&plan.ifd(&[], &[]).map_err(Stop::Words)?);
+    head.resize(layout.data_at as usize, 0);
+    out.write_all(&head).map_err(Stop::Io)?;
 
     let (width, height) = (pixels.width() as usize, pixels.height() as usize);
     let rows = layout.rows_per_strip as usize;

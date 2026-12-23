@@ -257,7 +257,7 @@ impl Chrome {
 
     /// Make the font (again, when the DPI changed). False when there is none.
     pub fn ensure_font(&mut self, dpi: u32) -> bool {
-        if self.font.as_ref().is_some_and(|f| f.dpi == dpi && f.is_current()) {
+        if self.font.as_ref().is_some_and(|f| f.dpi == dpi) {
             return true;
         }
         self.font = Font::new(dpi);

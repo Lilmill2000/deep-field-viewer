@@ -488,12 +488,11 @@ pub fn write_timed(
     cancel: &AtomicI32,
     times: &mut Times,
 ) -> Result<u64, Refusal> {
-    write_from(part, pixels, quality, sampling, icc, ppi, &[], threads, cancel, times, &|_| ()).map_err(|stop| refusal(stop, cancel))
+    write_from(part, pixels, quality, sampling, icc, ppi, threads, cancel, times, &|_| ()).map_err(|stop| refusal(stop, cancel))
 }
 
-/// `write` from any source of rows (a picture still loading, §6), with the
-/// segments `details` (`meta::wrap::jpeg`). On any stop the part is closed and
-/// removed before this returns.
+/// `write` from any source of rows (a picture still loading, §6). On any
+/// stop the part is closed and removed before this returns.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_from(
     part: &Path,
@@ -502,7 +501,6 @@ pub(super) fn write_from(
     sampling: (u32, u32),
     icc: Option<&[u8]>,
     ppi: f64,
-    details: &[u8],
     threads: usize,
     cancel: &AtomicI32,
     times: &mut Times,
@@ -532,7 +530,7 @@ pub(super) fn write_from(
     }
     let file = File::create(part).map_err(Stop::Io)?;
     let mut sink = BufWriter::with_capacity(1 << 20, file);
-    let result = encode(&mut sink, pixels, quality, hs, vs, icc, ppi, details, threads, cancel, times, told);
+    let result = encode(&mut sink, pixels, quality, hs, vs, icc, ppi, threads, cancel, times, told);
     // The handle is closed before the file is removed or replaced.
     let closed = sink.into_inner().map(drop).map_err(|e| e.into_error());
     match (result, closed) {
@@ -559,7 +557,6 @@ pub(super) fn encode(
     vs: u32,
     icc: Option<&[u8]>,
     ppi: f64,
-    details: &[u8],
     threads: usize,
     cancel: &AtomicI32,
     times: &mut Times,
@@ -637,16 +634,8 @@ pub(super) fn encode(
     times.count_ms = Some(counting.elapsed().as_secs_f64() * 1000.0);
 
     let head = header(width, height, &layout, quality, icc, ppi, &dht).map_err(Stop::Words)?;
-    // (The details have the resolution among them: they take its segment's place.)
-    let (start, rest) = match details {
-        [] => (head.len(), head.len()),
-        _ => (2, 4 + u16::from_be_bytes([head[4], head[5]]) as usize),
-    };
-    let mut bytes = 0;
-    for part in [&head[..start], details, &head[rest..]] {
-        out.write_all(part).map_err(Stop::Io)?;
-        bytes += part.len() as u64;
-    }
+    out.write_all(&head).map_err(Stop::Io)?;
+    let mut bytes = head.len() as u64;
 
     // The strips, encoded on the pool, written in order. Buffers come back
     // to `spare` once written (Python keeps one per thread).

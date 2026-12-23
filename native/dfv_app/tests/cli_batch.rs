@@ -161,7 +161,6 @@ fn a_line_of_json_for_each() {
     assert_eq!((count("\"result\":\"saved\""), count("\"result\":\"failed\""), count("\"result\":\"skipped\"")), (36, 4, 1), "{out}");
     let seven = lines.iter().find(|l| l.contains("IMG_7.tif")).unwrap();
     assert!(seven.contains("\"result\":\"skipped\"") && seven.contains("\"error\":null"), "{seven}");
-    assert_eq!((count("\"lost\":[],\"error\""), count("\"lost\":null,")), (36, 5), "{out}");
     let one = lines.iter().find(|l| l.contains("bad1.jpg")).unwrap();
     assert!(one.contains("\"width\":null") && one.contains("\"error\":\"Can't open bad1.jpg:\\nThis file is empty"), "{one}");
     let sum = "{\"result\":\"done\",\"saved\":36,\"failed\":4,\"skipped\":1,\"left_out\":0,\"not_begun\":0,\"bytes\":";

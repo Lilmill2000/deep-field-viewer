@@ -367,13 +367,9 @@ fn hundred_opens_child() {
         }
     }
     println!("handles, MB after 20, 40, .. 100 pictures: {seen:?}");
-    assert!(seen[4].0 <= seen[0].0 + 10, "{seen:?}");
-    // The heap keeps freed blocks and gives them back when it likes (7 and 69
-    // MB on a full PC, up and down), so the least at the end against the most
-    // at the start, as in jp2_life.rs.
-    let most = seen[..3].iter().map(|s| s.1).max().unwrap();
-    let least = seen[3..].iter().map(|s| s.1).min().unwrap();
-    assert!(least <= most + 10, "{seen:?}");
+    let (first, last) = (seen[0], seen[4]);
+    assert!(last.0 <= first.0 + 10, "{seen:?}");
+    assert!(last.1 <= first.1 + 20, "{seen:?}");
     println!("child ok");
 }
 

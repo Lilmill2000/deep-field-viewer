@@ -13,7 +13,6 @@
 use std::cell::Cell;
 use std::fmt::{self, Write as _};
 use std::io::{self, Write};
-use std::ops::Range;
 use std::path::Path;
 
 use dfv_core::api::{self, CoreError};
@@ -26,6 +25,7 @@ use crate::export::geometry::View;
 use crate::export::jpeg;
 use crate::export::Refusal;
 use crate::jpeg::segments::{read_header, segments};
+use crate::jpeg::whole::walk_scans;
 
 pub const READY: bool = true;
 
@@ -278,76 +278,26 @@ impl<'a> Document<'a> {
 
 /// The pieces of a JPEG file that its picture is made of. A PDF keeps no EXIF,
 /// XMP or IPTC (6.2), which say where a photo was taken, so they are left out,
-/// wherever they stand (some do between a progressive one's scans), as are
-/// comments, other programs' segments, the small picture that JFIF's may hold, and
-/// what comes after the picture: phones put a second one there, with EXIF of its
-/// own, or a film.
+/// as are comments, other programs' segments and what comes after the picture:
+/// phones put a second picture there, with EXIF of its own, or a film.
 /// `scan`: where the first scan's data begins.
 fn picture_alone(jpeg: &[u8], scan: usize) -> Vec<&[u8]> {
-    // Frames, tables and scans.
-    let of_the_picture = |marker| matches!(marker, 0xC0..=0xC7 | 0xC9..=0xCF | 0xDA..=0xDD);
     let mut pieces = vec![&jpeg[..2]];
     for s in segments(&jpeg[..scan]).unwrap_or_default() {
-        let said = &jpeg[s.start..s.end];
-        match s.marker {
+        let name: &[u8] = match s.marker {
             // What the colours hang on.
-            0xE0 if said.starts_with(b"JFIF\0") && said.len() >= 14 => {
-                pieces.extend([&b"\xFF\xE0\0\x10"[..], &said[..12], &[0, 0]]);
-            }
-            0xEE if said.starts_with(b"Adobe") && said.len() >= 12 => pieces.extend([&b"\xFF\xEE\0\x0E"[..], &said[..12]]),
-            0xE2 if said.starts_with(b"ICC_PROFILE") => pieces.push(&jpeg[s.start - 4..s.end]),
-            marker if of_the_picture(marker) => pieces.push(&jpeg[s.start - 4..s.end]),
-            _ => {}
-        }
-    }
-    // From here on in ranges, one for what follows on another.
-    let mut kept: Vec<Range<usize>> = Vec::new();
-    let mut keep = |from: usize, to: usize| match kept.last_mut() {
-        Some(last) if last.end == from => last.end = to,
-        _ => kept.push(from..to),
-    };
-    let (mut at, mut data) = (scan, true);
-    loop {
-        // (What stands between two segments, and in no scan, isn't the picture's.)
-        let p = next_marker(jpeg, at).unwrap_or(jpeg.len());
-        if data {
-            keep(at, p);
-        }
-        let Some(&marker) = jpeg.get(p + 1) else { break };
-        let long = match (marker, jpeg.get(p + 2..p + 4)) {
-            (0xD9 | 0x01, _) => 0,
-            // (The next picture, where this one's end is missing.)
-            (0xD8, _) => break,
-            (_, Some(&[a, b])) if (a, b) > (0, 1) => u16::from_be_bytes([a, b]) as usize,
-            _ => break,
+            0xE0 => b"JFIF\0",
+            0xE2 => b"ICC_PROFILE",
+            0xEE => b"Adobe",
+            0xE1..=0xEF | 0xFE => continue,
+            _ => b"",
         };
-        // (One that the file's end cuts off is as good as none, and may say anything.)
-        let next = p + 2 + long;
-        if next > jpeg.len() {
-            break;
+        if jpeg[s.start..s.end].starts_with(name) {
+            pieces.push(&jpeg[s.start - 4..s.end]);
         }
-        if marker == 0xD9 || of_the_picture(marker) {
-            keep(p, next);
-        }
-        if marker == 0xD9 {
-            break;
-        }
-        (at, data) = (next, marker == 0xDA);
     }
-    pieces.extend(kept.into_iter().map(|r| &jpeg[r]));
+    pieces.push(&jpeg[scan..walk_scans(jpeg, scan).end]);
     pieces
-}
-
-/// Where the next marker is in `jpeg` from `at` on, in or behind a scan's data.
-fn next_marker(jpeg: &[u8], mut at: usize) -> Option<usize> {
-    loop {
-        let p = at + jpeg.get(at..)?.iter().position(|&b| b == 0xFF)?;
-        at = match jpeg.get(p + 1)? {
-            0x00 | 0xD0..=0xD7 => p + 2,
-            0xFF => p + 1,
-            _ => return Some(p),
-        };
-    }
 }
 
 /// The pixels as a JPEG, the file that `jpeg::write` makes (at 4:4:4, without
@@ -356,7 +306,7 @@ fn encode(page: &Page, v: &View, out: &mut dyn Out) -> Result<(), Refusal> {
     let high = v.h as f64;
     let told = |x| (page.rows_done)((high * x) as u32);
     let times = &mut jpeg::Times::default();
-    jpeg::encode(out, v, page.quality.clamp(1, 100), 1, 1, None, page.ppi, &[], page.threads.max(1), page.cancel, times, &told)
+    jpeg::encode(out, v, page.quality.clamp(1, 100), 1, 1, None, page.ppi, page.threads.max(1), page.cancel, times, &told)
         .map(drop)
         .map_err(|stop| jpeg::refusal(stop, page.cancel))
 }

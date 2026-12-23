@@ -62,7 +62,7 @@ pub(super) fn by_parts(store: &Store, req: &Request, out: &Path, cancel: &Atomic
 fn from_parts<'a>(store: &'a Store, fill: &dyn Fill, req: &'a Request, out: &'a Path, cancel: &'a AtomicI32) -> Result<Job<'a>, Refusal> {
     let h = store.header();
     let s = steps(h, req, out, req.ram, None)?;
-    let mut job = Job::new(store, req, out, &s, cancel);
+    let mut job = Job::new(req, out, &s, cancel);
     job.phases.road = Road::Parts;
     let whole = Whole::Rows(Rows { fill, size: (h.width, h.height), unit: fill.unit(h.band_h).max(1) });
     let mut refused = None;

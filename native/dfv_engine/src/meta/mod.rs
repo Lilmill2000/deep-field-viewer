@@ -2,8 +2,7 @@
 //! IPTC blocks, taken along when a picture is saved in another format
 //! (PHASE6_DESIGN 6.4). `holders` knows where each kind of file keeps them,
 //! `exif`, `xmp` and `iptc` read and correct one block each, and `wrap` puts
-//! them the way each target wants them. `export::details` calls all of it, once
-//! for each file saved.
+//! them the way each target wants them (M2 has the writers call it).
 //!
 //! A block that is damaged is left out, or its bad part is: it never stops a
 //! picture from being opened or saved. No block larger than [`MAX_BLOCK`] is
@@ -26,14 +25,6 @@ use crate::sniff::Kind;
 /// files, XMP up to some MB where a phone keeps a depth map in it.)
 pub const MAX_BLOCK: usize = 32 << 20;
 
-/// What is removed is removed: the panel may show its two ticks.
-pub const READY: bool = true;
-
-/// Whether a saved file says where the picture was taken unless the user has it
-/// left out. **This line alone decides it**, for `convert`, for its help and for
-/// whoever starts from `Remove::default()`.
-pub const KEEP_LOCATION: bool = true;
-
 /// The blocks of one file, each as the standards define it, without what a
 /// file format wraps around it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -46,49 +37,11 @@ pub struct Meta {
     pub iptc: Option<Vec<u8>>,
 }
 
-/// What the user wants left out of a saved file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What the user wants left out of a saved file. Neither by default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Remove {
     pub location: bool,
     pub all: bool,
-}
-
-impl Default for Remove {
-    fn default() -> Remove {
-        Remove { location: !KEEP_LOCATION, all: false }
-    }
-}
-
-/// Some of the three blocks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Blocks {
-    pub exif: bool,
-    pub xmp: bool,
-    pub iptc: bool,
-}
-
-impl Blocks {
-    pub fn any(self) -> bool {
-        self != Blocks::default()
-    }
-
-    /// Those of these that `other` hasn't.
-    pub fn without(self, other: Blocks) -> Blocks {
-        Blocks { exif: self.exif && !other.exif, xmp: self.xmp && !other.xmp, iptc: self.iptc && !other.iptc }
-    }
-
-    /// Their names in a sentence.
-    pub fn words(self) -> &'static str {
-        match (self.exif, self.xmp, self.iptc) {
-            (true, false, false) => "EXIF",
-            (false, true, false) => "XMP",
-            (false, false, true) => "IPTC",
-            (true, true, false) => "EXIF and XMP",
-            (true, false, true) => "EXIF and IPTC",
-            (false, true, true) => "XMP and IPTC",
-            _ => "EXIF, XMP and IPTC",
-        }
-    }
 }
 
 impl Meta {
@@ -105,22 +58,8 @@ impl Meta {
     /// hold the blocks, and the way to them, are read. One that can't be
     /// mapped (some network drives) is read up to 256 MB; a larger one, or one
     /// that can't be opened, has none.
-    /// (A RAW that is shown by its camera's JPEG counts as a JPEG, but its file
-    /// isn't one: that JPEG often says less than the RAW does.)
     pub fn of_file(kind: Kind, file: &Path) -> Meta {
-        let Ok(data) = Mapped::open(file, 0, "") else { return Meta::NONE };
-        let kind = if kind == Kind::Jpeg && !data.starts_with(b"\xFF\xD8") { Kind::Raw } else { kind };
-        Meta::read(kind, &data)
-    }
-
-    /// Their bytes in all.
-    pub fn len(&self) -> u64 {
-        [&self.exif, &self.xmp, &self.iptc].map(|b| b.as_ref().map_or(0, |b| b.len() as u64)).iter().sum()
-    }
-
-    /// Those that are there.
-    pub fn blocks(&self) -> Blocks {
-        Blocks { exif: self.exif.is_some(), xmp: self.xmp.is_some(), iptc: self.iptc.is_some() }
+        Mapped::open(file, 0, "").map_or(Meta::NONE, |data| Meta::read(kind, &data))
     }
 
     /// The blocks for a saved picture of `width` x `height` upright pixels,

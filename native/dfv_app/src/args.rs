@@ -180,7 +180,6 @@ enum Opt {
     Depth,
     Page,
     RemoveLocation,
-    KeepLocation,
     RemoveDetails,
     To,
     Out,
@@ -214,7 +213,6 @@ impl Opt {
             "--depth" => Opt::Depth,
             "--page" => Opt::Page,
             "--remove-location" => Opt::RemoveLocation,
-            "--keep-location" => Opt::KeepLocation,
             "--remove-details" => Opt::RemoveDetails,
             "--to" => Opt::To,
             "--out" => Opt::Out,
@@ -239,7 +237,6 @@ impl Opt {
             Opt::Lossless
                 | Opt::Linear
                 | Opt::RemoveLocation
-                | Opt::KeepLocation
                 | Opt::RemoveDetails
                 | Opt::Recurse
                 | Opt::Trace
@@ -449,8 +446,6 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Usage
                 Opt::Lossless => given.lossless = true,
                 Opt::Linear => given.linear = true,
                 Opt::RemoveLocation => given.remove.location = true,
-                // (Asked for both, it goes.)
-                Opt::KeepLocation => given.remove.location = seen.contains(&Opt::RemoveLocation),
                 Opt::RemoveDetails => given.remove.all = true,
                 Opt::Recurse => given.recurse = true,
                 Opt::Trace => given.trace = true,
@@ -550,7 +545,6 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Usage
             Opt::Lossless
             | Opt::Linear
             | Opt::RemoveLocation
-            | Opt::KeepLocation
             | Opt::RemoveDetails
             | Opt::Recurse
             | Opt::Trace
@@ -632,7 +626,6 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Usage
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dfv_engine::meta::KEEP_LOCATION;
 
     fn parse_strs(args: &[&str]) -> Result<Command, Usage> {
         parse(args.iter().map(OsString::from))
@@ -733,8 +726,7 @@ mod tests {
             "[--subsampling 444|422|420] [--size WxH]",
             "[--crop X,Y,W,H | --box CX,CY,W,H] [--angle DEG]",
             "[--ppi N] [--linear] [--colour auto|srgb] [--depth 8]",
-            if KEEP_LOCATION { "[--page N] [--raw preview] [--remove-location] [--remove-details]" } else { "[--keep-location]" },
-            if KEEP_LOCATION { "\n  --remove-location    leave out" } else { "\n  --keep-location      keep" },
+            "[--page N] [--raw preview] [--remove-location] [--remove-details]",
             "dfv_app convert <files or folders>... --to KEY --out FOLDER [--recurse]",
             "[--if-exists skip|rename|replace] [any option above but --format]",
             "dfv_app decode <in> --raw <out.raw> [--trace]",
@@ -810,7 +802,7 @@ mod tests {
                 eight_bits: false,
                 page: None,
                 raw_preview: false,
-                remove: Remove::default(),
+                remove: Remove { location: false, all: false },
                 trace: false,
                 testing: Testing::default(),
             }
@@ -936,10 +928,7 @@ mod tests {
         assert!(convert(&["convert", "a.cr2", "b.jpg", "--raw", "preview"]).raw_preview);
         let removed = |args: &[&str]| convert(&[&["convert", "a", "b.png"], args].concat()).remove;
         assert_eq!(removed(&["--remove-location"]), Remove { location: true, all: false });
-        assert_eq!(removed(&["--remove-details"]), Remove { location: !KEEP_LOCATION, all: true });
-        assert_eq!(removed(&["--keep-location"]), Remove { location: false, all: false });
-        assert_eq!(removed(&["--keep-location", "--remove-location"]), removed(&["--remove-location", "--keep-location"]));
-        assert!(removed(&["--keep-location", "--remove-location"]).location);
+        assert_eq!(removed(&["--remove-details"]), Remove { location: false, all: true });
         assert_eq!(removed(&["--remove-details", "--remove-location"]), Remove { location: true, all: true });
     }
 

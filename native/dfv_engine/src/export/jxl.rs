@@ -12,16 +12,10 @@
 //! place, and the encode follows a load that is still running (`Source`). It writes
 //! the file as it goes, into the `.part` file. A cancel is seen between two
 //! of its tasks. (Python can't stop it: `SaveFormat::can_cancel`.)
-//!
-//! A picture's EXIF and XMP need a file made of boxes, with the codestream in one of
-//! them. They are written here, not by libjxl: the codestream is the same either way.
-//! What the format's level 5 doesn't hold (over 2^28 pixels or 2^18 on a side; more
-//! than 12 bits without loss) libjxl puts in boxes itself, with one that says level 10.
-//! It alone knows when: the first bytes it writes say it (`Sink::put`).
 
 use std::ffi::{c_int, c_void};
 use std::fs::File;
-use std::io::{self, SeekFrom};
+use std::io::SeekFrom;
 use std::mem::zeroed;
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -62,17 +56,14 @@ impl Settings {
 /// of it after a failure or a cancel.
 /// `most`: the memory libjxl may take, beside the picture.
 pub fn write(part: &Path, pixels: &View, settings: Settings, threads: usize, most: u64, cancel: &AtomicI32) -> Result<(), Refusal> {
-    write_from(part, pixels, settings, &[], threads, most, cancel, &|_| ()).map_err(|stop| refusal(stop, cancel))
+    write_from(part, pixels, settings, threads, most, cancel, &|_| ()).map_err(|stop| refusal(stop, cancel))
 }
 
-/// `write`, from a picture that may still be loading, with the boxes `details`
-/// (`meta::wrap::jxl`).
-#[allow(clippy::too_many_arguments)]
+/// `write`, from a picture that may still be loading.
 pub(super) fn write_from(
     part: &Path,
     pixels: &dyn Source,
     settings: Settings,
-    details: &[u8],
     threads: usize,
     most: u64,
     cancel: &AtomicI32,
@@ -82,16 +73,11 @@ pub(super) fn write_from(
         return Err(Stop::Cancelled);
     }
     let mut file = File::create(part).map_err(Stop::Io)?;
-    let written = encode(&mut file, pixels, settings, details, threads, most, cancel, told);
+    let written = encode(&mut file, pixels, settings, threads, most, cancel, told);
     // (The handle is closed before the file is removed.)
     drop(file);
     written.inspect_err(|_| target::remove(part))
 }
-
-/// How a file of boxes begins: what it is, and by which version of the format.
-const BOXES: &[u8; 32] = b"\0\0\0\x0CJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl ";
-/// How a codestream begins.
-const BARE: &[u8; 2] = b"\xFF\x0A";
 
 /// The picture as libjxl fetches it, and why it was refused. Only the thread
 /// that encodes calls back here, one call at a time.
@@ -197,68 +183,8 @@ unsafe extern "C" fn release(user: *mut c_void, data: *const c_void) {
 /// Where libjxl writes. After an error it gets no more room, and stops.
 struct Sink<'a> {
     out: &'a mut dyn Out,
-    /// Where in `out` that which libjxl writes begins.
-    from: u64,
-    /// The boxes with the picture's details; none: the file is libjxl's alone.
-    details: &'a [u8],
-    made: Made,
     room: Vec<u8>,
-    error: Option<io::Error>,
-}
-
-/// What libjxl makes.
-#[derive(Clone, Copy, PartialEq)]
-enum Made {
-    /// It has written nothing yet.
-    Unknown,
-    /// A codestream, which is put in a box here where there are details.
-    Bare,
-    /// A file of boxes.
-    Boxes,
-}
-
-impl Sink<'_> {
-    /// The next `n` bytes, which are in `room`.
-    fn put(&mut self, n: usize) -> io::Result<()> {
-        if self.made == Made::Unknown && n > 0 {
-            self.begin(n)?;
-        }
-        self.out.write_all(&self.room[..n])
-    }
-
-    /// The first bytes have come: they say what it makes. The details stand before
-    /// a codestream, where a reader finds them soonest, and behind boxes of libjxl's own.
-    fn begin(&mut self, n: usize) -> io::Result<()> {
-        let first = &self.room[..n];
-        self.made = match (first.starts_with(BARE), first.starts_with(&BOXES[..12])) {
-            (true, _) => Made::Bare,
-            (_, true) => Made::Boxes,
-            // (Not a word of any version so far. A file that can't be opened isn't said to be saved.)
-            _ if !self.details.is_empty() => return Err(io::Error::other("libjxl's file begins in another way")),
-            _ => Made::Bare,
-        };
-        if self.made == Made::Bare && !self.details.is_empty() {
-            // The last box's length is in the 8 bytes behind its name, and known at the end.
-            for part in [&BOXES[..], self.details, b"\0\0\0\x01jxlc", &[0; 8]] {
-                self.out.write_all(part)?;
-                self.from += part.len() as u64;
-            }
-        }
-        Ok(())
-    }
-
-    /// libjxl has written all of it.
-    fn end(&mut self) -> io::Result<()> {
-        if self.details.is_empty() || self.made == Made::Unknown {
-            return Ok(());
-        }
-        let end = self.out.seek(SeekFrom::End(0))?;
-        if self.made == Made::Boxes {
-            return self.out.write_all(self.details);
-        }
-        self.out.seek(SeekFrom::Start(self.from - 8))?;
-        self.out.write_all(&(end - self.from + 16).to_be_bytes())
-    }
+    error: Option<std::io::Error>,
 }
 
 unsafe extern "C" fn get_buffer(user: *mut c_void, size: *mut usize) -> *mut c_void {
@@ -268,7 +194,7 @@ unsafe extern "C" fn get_buffer(user: *mut c_void, size: *mut usize) -> *mut c_v
     if sink.room.len() < *size {
         let more = *size - sink.room.len();
         if sink.room.try_reserve_exact(more).is_err() {
-            sink.error = Some(io::ErrorKind::OutOfMemory.into());
+            sink.error = Some(std::io::ErrorKind::OutOfMemory.into());
         } else {
             sink.room.resize(*size, 0);
         }
@@ -284,7 +210,7 @@ unsafe extern "C" fn release_buffer(user: *mut c_void, written: usize) {
     // SAFETY: as `get_buffer`.
     let sink = unsafe { &mut *(user as *mut Sink) };
     if sink.error.is_none() {
-        sink.error = sink.put(written).err();
+        sink.error = sink.out.write_all(&sink.room[..written]).err();
     }
 }
 
@@ -292,7 +218,7 @@ unsafe extern "C" fn seek(user: *mut c_void, position: u64) {
     // SAFETY: as `get_buffer`.
     let sink = unsafe { &mut *(user as *mut Sink) };
     if sink.error.is_none() {
-        sink.error = sink.out.seek(SeekFrom::Start(sink.from + position)).err();
+        sink.error = sink.out.seek(SeekFrom::Start(position)).err();
     }
 }
 
@@ -313,14 +239,11 @@ impl Drop for Encoder {
 /// which is all that differs.)
 const HOLD: u64 = 100_000_000;
 
-/// `pixels` as a JPEG XL file into `out`, from where that stands, its end: with the
-/// boxes `details`, or as libjxl makes it.
-#[allow(clippy::too_many_arguments)]
-fn encode(
+/// `pixels` as a JPEG XL file into `out`, which is empty.
+pub(super) fn encode(
     out: &mut dyn Out,
     pixels: &dyn Source,
     settings: Settings,
-    details: &[u8],
     threads: usize,
     most: u64,
     cancel: &AtomicI32,
@@ -330,8 +253,7 @@ fn encode(
     let each = if settings.distance.is_some() { TASKS.0 } else { TASKS.1 };
     let done = Chunks { told, all, before: AtomicU64::new(0), this: AtomicU64::new(0), tasks: AtomicU32::new(0), each };
     let mut fetch = Fetch { pixels, cancel, threads: threads.max(1), done: &done, held: Vec::new(), stop: None };
-    let from = out.stream_position().map_err(Stop::Io)?;
-    let mut sink = Sink { out, from, details, made: Made::Unknown, room: Vec::new(), error: None };
+    let mut sink = Sink { out, room: Vec::new(), error: None };
     // SAFETY: reads a counter.
     let thrown = || unsafe { dfv_jxl_caught() };
     let before = thrown();
@@ -356,7 +278,6 @@ fn encode(
             Stop::Words(Error::value(format!("{call} failed (libjxl's error {status})")))
         }
     })?;
-    sink.end().map_err(Stop::Io)?;
     told(1.0);
     Ok(())
 }
@@ -457,16 +378,14 @@ mod tests {
         for settings in [Settings::new(90, false), Settings::new(90, true)] {
             let rows = Mutex::new(Vec::new());
             let mut whole = Cursor::new(Vec::new());
-            encode(&mut whole, &view, settings, &[], 4, PLENTY, &never, &|x| rows.lock().unwrap().push(x)).unwrap_or_else(|_| panic!("{settings:?}"));
+            encode(&mut whole, &view, settings, 4, PLENTY, &never, &|x| rows.lock().unwrap().push(x)).unwrap_or_else(|_| panic!("{settings:?}"));
             let rows = rows.into_inner().unwrap();
             assert!(rows.len() > 2 && rows.last() == Some(&1.0), "{rows:?}");
             let size = whole.into_inner().len();
             for room in [0, 1, size / 2, size - 1] {
-                for details in [&[][..], b"\0\0\0\x0Cxml <a/>"] {
-                    match encode(&mut Full(Cursor::new(Vec::new()), room), &view, settings, details, 4, PLENTY, &never, &|_| ()) {
-                        Err(Stop::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::StorageFull),
-                        _ => panic!("{settings:?}: a disk with {room} bytes held {size}"),
-                    }
+                match encode(&mut Full(Cursor::new(Vec::new()), room), &view, settings, 4, PLENTY, &never, &|_| ()) {
+                    Err(Stop::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::StorageFull),
+                    _ => panic!("{settings:?}: a disk with {room} bytes held {size}"),
                 }
             }
         }

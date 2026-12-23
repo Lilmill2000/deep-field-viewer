@@ -90,19 +90,16 @@ pub fn write(
     threads: usize,
     cancel: &AtomicI32,
 ) -> Result<u64, Refusal> {
-    write_from(part, pixels, icc, ppi, &[], threads, cancel, &|_| ()).map_err(|stop| refused(stop, cancel))
+    write_from(part, pixels, icc, ppi, threads, cancel, &|_| ()).map_err(|stop| refused(stop, cancel))
 }
 
-/// `write` from any source of rows that need not be waited for, with the chunks
-/// `details` (`meta::wrap::png`). On any stop the part is closed and removed
-/// before this returns.
-#[allow(clippy::too_many_arguments)]
+/// `write` from any source of rows that need not be waited for. On any stop
+/// the part is closed and removed before this returns.
 pub(super) fn write_from(
     part: &Path,
     pixels: &dyn Source,
     icc: Option<&[u8]>,
     ppi: f64,
-    details: &[u8],
     threads: usize,
     cancel: &AtomicI32,
     told: Told,
@@ -110,7 +107,7 @@ pub(super) fn write_from(
     let (w, h) = (pixels.width(), pixels.height());
     // The slabs, as dfv_core cuts them.
     let slab = api::png_rows_per(w);
-    finished(part, details, cancel, |sink| {
+    finished(part, cancel, |sink| {
         pixels.pass(&mut (0..h).step_by(slab as usize).map(|y| (y.saturating_sub(1), h.min(y + slab))));
         let rows = Rows { pixels, done: Meter::new(told, h as u64 * (w as u64 * 3 + 1)) };
         // SAFETY: a `Source`'s rows may be read where they are from `need` on, until `read`.
@@ -161,7 +158,7 @@ pub fn write_rich(
         (Samples::F32(_), _) => return Err(Refusal::Words(Error::internal("PNG: a float picture"))),
     };
     let icc = icc.filter(|p| !p.is_empty());
-    finished(part, &[], cancel, |sink| {
+    finished(part, cancel, |sink| {
         api::png_write_rich(sink, pixels, row, w, h, icc, ppi, FILTER, CODEC, PNG_EFFORT as i32, 0, pool_threads(threads), cancel)
     })
     .map_err(|stop| refused(stop, cancel))
@@ -174,21 +171,14 @@ fn pool_threads(threads: usize) -> i32 {
 /// The file, with the short pieces at its start and its end gathered, so that
 /// each is not a call of its own; the slabs go straight through. In place: a
 /// `BufWriter` whose memory is refused ends the program and leaves the file.
-struct Sink<'a> {
+struct Sink {
     file: File,
     held: [u8; 4 << 10],
     n: usize,
-    /// Chunks to put in before the last one that comes before the pixels.
-    details: &'a [u8],
 }
 
-impl Write for Sink<'_> {
+impl Write for Sink {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        // (dfv_core hands over each of those chunks by itself.)
-        if !self.details.is_empty() && bytes.get(4..8) == Some(b"dfSL") {
-            let details = std::mem::take(&mut self.details);
-            self.write_all(details)?;
-        }
         if bytes.len() > self.held.len() - self.n {
             self.flush()?;
         }
@@ -210,7 +200,6 @@ impl Write for Sink<'_> {
 /// again if that fails.
 fn finished(
     part: &Path,
-    details: &[u8],
     cancel: &AtomicI32,
     write: impl FnOnce(&mut dyn Write) -> Result<PngWritten, CoreError>,
 ) -> Result<u64, Stop> {
@@ -223,12 +212,12 @@ fn finished(
         let words = format!("{}: {e}", part.to_string_lossy());
         Stop::Core(CoreError { code: dfv_core::ERR_IO, message: words })
     })?;
-    let mut sink = Sink { file, held: [0; 4 << 10], n: 0, details };
+    let mut sink = Sink { file, held: [0; 4 << 10], n: 0 };
     let result = write(&mut sink);
     // The handle is closed before the file is removed or replaced.
     drop(sink);
     match result {
-        Ok(done) => Ok(done.bytes + details.len() as u64),
+        Ok(done) => Ok(done.bytes),
         Err(e) => {
             target::remove(part);
             Err(Stop::Core(e))

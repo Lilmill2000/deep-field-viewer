@@ -1,8 +1,7 @@
 //! WebP (PHASE5_DESIGN 5.1, P5-10): libwebp set as Python sets it (libvips'
 //! webpsave with `formats.webp_settings`), and its file: VP8X, the profile,
 //! the frame, and libvips' Exif block, which alone holds the ppi. Byte for
-//! byte Python's, given the same pixels. (Of a picture with EXIF or XMP of its
-//! own those stand there.)
+//! byte Python's, given the same pixels.
 //!
 //! With loss, on every thread: libwebp's own functions, called a row of
 //! macroblocks at a time (`third_party/shim/webp_shim.c`), in three stages:
@@ -32,7 +31,6 @@ use crate::export::geometry::View;
 use crate::export::jpeg::{in_order_when, is_cancelled, refusal, Stop};
 use crate::export::progress::{Meter, Told};
 use crate::export::{target, Refusal};
-use crate::meta::{wrap, Meta};
 use crate::{jxl, messages, work};
 
 
@@ -73,8 +71,6 @@ impl Settings {
 pub struct Tags<'a> {
     pub icc: Option<&'a [u8]>,
     pub ppi: f64,
-    /// The picture's EXIF, with the ppi in it, and XMP.
-    pub meta: &'a Meta,
 }
 
 /// Write `pixels` as a WebP file to `part` (a long path). Nothing is left of
@@ -201,8 +197,7 @@ pub(super) fn encode(
     }
     let mut head = Vec::new();
     head.extend_from_slice(b"RIFF\0\0\0\0WEBPVP8X\x0A\0\0\0");
-    let has = |it: bool, flag: u8| if it { flag } else { 0 };
-    head.extend_from_slice(&[0x08 | has(tags.icc.is_some(), 0x20) | has(tags.meta.xmp.is_some(), 0x04), 0, 0, 0]);
+    head.extend_from_slice(&[if tags.icc.is_some() { 0x28 } else { 0x08 }, 0, 0, 0]);
     head.extend_from_slice(&(w - 1).to_le_bytes()[..3]);
     head.extend_from_slice(&(h - 1).to_le_bytes()[..3]);
     if let Some(icc) = tags.icc {
@@ -218,27 +213,22 @@ pub(super) fn encode(
     } else {
         lossy(out, pixels, settings, threads, cancel, told)?
     };
-    let own = [&b"Exif\0\0"[..], &exif(w, h, tags.ppi)].concat();
-    let end = || wrap::webp(tags.meta.exif.as_deref().unwrap_or(&own), tags.meta.xmp.as_deref());
-    let after = end().map(|(head, block, fill)| (head.len() + block.len() + fill.len()) as u64).sum::<u64>();
-    let all = chunk + 8 + size + size % 2 + after;
+    let mut end = Vec::with_capacity(200);
+    end.resize((size % 2) as usize, 0);
+    end.extend_from_slice(b"EXIF\xBA\0\0\0Exif\0\0");
+    end.extend_from_slice(&exif(w, h, tags.ppi));
+    let all = chunk + 8 + size + end.len() as u64;
     // (Neither can happen under WebP's 16,383 px a side.)
     let (Ok(size), Ok(all)) = (u32::try_from(size), u32::try_from(all - 8)) else {
         return Err(gave_up(settings.lossless, 0));
     };
-    let mut finish = || {
-        out.seek(SeekFrom::Start(chunk + 8 + size as u64))?;
-        out.write_all(&[0][..size as usize % 2])?;
-        for (head, block, fill) in end() {
-            [&head, block, fill].into_iter().try_for_each(|part| out.write_all(part))?;
-        }
-        for (at, n) in [(4, all), (chunk + 4, size)] {
-            out.seek(SeekFrom::Start(at))?;
-            out.write_all(&n.to_le_bytes())?;
-        }
-        Ok(())
+    let mut patch = |at, bytes: &[u8]| {
+        out.seek(SeekFrom::Start(at))?;
+        out.write_all(bytes)
     };
-    finish().map_err(Stop::Io)?;
+    patch(chunk + 8 + size as u64, &end).map_err(Stop::Io)?;
+    patch(4, &all.to_le_bytes()).map_err(Stop::Io)?;
+    patch(chunk + 4, &size.to_le_bytes()).map_err(Stop::Io)?;
     if is_cancelled(cancel) {
         return Err(Stop::Cancelled);
     }
@@ -805,8 +795,7 @@ mod tests {
         let px: Vec<u8> = (0..w * h * 3).map(|i| ((i / 3 % w) / 5 + (i * i) % 23) as u8).collect();
         let view = View { data: &px, stride: w * 3, w: w as u32, h: h as u32 };
         let never = AtomicI32::new(0);
-        let meta = Meta { xmp: Some(b"<a/>\n".to_vec()), ..Meta::NONE };
-        let tags = Tags { icc: None, ppi: 96.0, meta: &meta };
+        let tags = Tags { icc: None, ppi: 96.0 };
         for lossless in [false, true] {
             let settings = Settings::new(90, lossless);
             let mut whole = Cursor::new(Vec::new());

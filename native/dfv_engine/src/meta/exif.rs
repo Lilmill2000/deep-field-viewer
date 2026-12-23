@@ -25,9 +25,7 @@ use std::ops::Range;
 
 use super::holders::{Source, What};
 use super::{copy, MAX_BLOCK};
-use crate::sane_ppi;
 use crate::sniff::Kind;
-use crate::text::round4;
 
 /// The most entries a directory is believed to have; one that says more is
 /// left out. (Cameras write up to about 60.)
@@ -46,8 +44,6 @@ const GPS: usize = 2;
 const INTEROP: usize = 3;
 
 const ORIENTATION: u16 = 0x0112;
-const X_RESOLUTION: u16 = 0x011A;
-const RESOLUTION_UNIT: u16 = 0x0128;
 const SUB_IFD: [u16; 4] = [0, 0x8769, 0x8825, 0xA005];
 const NOTE: u16 = 0x927C;
 const OFFSET_SCHEMA: u16 = 0xEA1D;
@@ -110,57 +106,12 @@ pub fn for_saving(block: &[u8], width: u32, height: u32, no_location: bool) -> O
     tree.block(Form::block(tree.little))
 }
 
-/// Whether the block can be read.
-pub fn is_sound(block: &[u8]) -> bool {
-    tiff_in(block).and_then(|b| Tree::of(b, |_| false)).is_some()
-}
-
-/// Whether it says no more than any program writes for any picture: size,
-/// resolution, turn, the versions of the standards, and that the samples are
-/// sRGB. (One that can't be read says nothing.) The pixels say all that.
-pub fn is_plain(block: &[u8]) -> bool {
-    tiff_in(block).and_then(|b| Tree::of(b, |t| !of_the_file(t))).is_none_or(|tree| tree.is_plain())
-}
-
-/// The resolution it says, in pixels an inch, if it is one that can be.
-pub fn resolution(block: &[u8]) -> Option<f64> {
-    let tree = Tree::of(tiff_in(block)?, |t| matches!(t, X_RESOLUTION | RESOLUTION_UNIT))?;
-    let of = |tag| tree.dirs[MAIN].iter().find(|t| t.tag == tag);
-    let across = of(X_RESOLUTION).filter(|t| t.typ == RATIONAL && t.count == 1)?.value.bytes();
-    let [a, b] = [0..4, 4..8].map(|r| number(&across[r], tree.little).unwrap_or(0) as f64);
-    // (Inches where it isn't said; 1 is no unit at all, only a shape.)
-    let inch = match of(RESOLUTION_UNIT).map_or(Some(2), |t| tree.number(t))? {
-        2 => 1.0,
-        3 => 2.54,
-        _ => return None,
-    };
-    sane_ppi(round4(a / b * inch))
-}
-
-/// How many values it holds.
-pub fn values(block: &[u8]) -> usize {
-    let tree = tiff_in(block).and_then(|b| Tree::of(b, |_| true));
-    tree.map_or(0, |tree| tree.dirs.iter().flatten().filter(|t| t.tag != OFFSET_SCHEMA).count())
-}
-
-/// The block without what ties the pixels to the ground: for a saved picture
-/// that isn't the whole one, or lies otherwise, whatever its size.
-pub fn off_the_ground(block: Vec<u8>) -> Option<Vec<u8>> {
-    let mut tree = Tree::of(tiff_in(&block)?, |t| !of_the_file(t))?;
-    let all = tree.dirs[MAIN].len();
-    tree.dirs[MAIN].retain(|t| !on_the_ground(t.tag));
-    if tree.dirs[MAIN].len() < all {
-        return tree.block(Form::block(tree.little));
-    }
-    Some(block)
-}
-
 /// The block with what only the writer knows: the resolution (`ppi`, 0 for
-/// none), and with `srgb` that the saved samples are sRGB, which ColorSpace and
-/// the interoperability index say where they are there. (Without it they stay:
-/// the file has the profile that they speak of.) `block` as
-/// [`for_saving`] gave it; None makes a new one that holds the resolution alone,
-/// as `export::jpeg` writes. None when there is nothing to say.
+/// none), and whether the saved samples are sRGB, which ColorSpace and the
+/// interoperability index say where they are there: a file of Adobe RGB samples
+/// without a profile is known by them. `block` as [`for_saving`] gave it; None
+/// makes a new one that holds the resolution alone, as `export::jpeg` writes.
+/// None when there is nothing to say.
 pub fn for_writer(block: Option<&[u8]>, ppi: f64, srgb: bool) -> Option<Vec<u8>> {
     let old = block.and_then(tiff_in).and_then(|b| Tree::of(b, |t| !of_the_file(t)));
     if old.is_none() && ppi <= 0.0 {
@@ -184,10 +135,10 @@ pub fn for_writer(block: Option<&[u8]>, ppi: f64, srgb: bool) -> Option<Vec<u8>>
         tree.dirs[MAIN].try_reserve(new.len()).ok()?;
         tree.dirs[MAIN].extend(new);
     }
+    if let Some(i) = tree.dirs[EXIF].iter().position(|t| t.tag == 0xA001) {
+        tree.dirs[EXIF][i] = tree.own(0xA001, SHORT, 1, &[if srgb { 1 } else { 0xFFFF }]);
+    }
     if srgb {
-        if let Some(i) = tree.dirs[EXIF].iter().position(|t| t.tag == 0xA001) {
-            tree.dirs[EXIF][i] = tree.own(0xA001, SHORT, 1, &[1]);
-        }
         for t in tree.dirs[INTEROP].iter_mut().filter(|t| t.tag == 1 && t.value.bytes().starts_with(b"R03")) {
             *t = Tag { typ: ASCII, count: 4, value: Value::Own(*b"R98\0\0\0\0\0", 4), ..*t };
         }
@@ -252,7 +203,7 @@ pub fn for_tiff(block: &[u8], at: u64, big: bool) -> Option<(Vec<TiffTag>, Vec<u
     for t in &tree.dirs[MAIN] {
         let mut value = copy(t.value.bytes())?;
         if !tree.little {
-            turn_round(&mut value, t.tag, t.typ);
+            turn_round(&mut value, t.typ);
         }
         tags.push(TiffTag { tag: t.tag, kind: t.typ, count: t.count as u64, value });
     }
@@ -329,13 +280,13 @@ pub(super) fn of_cr3(parts: [Option<&[u8]>; 4]) -> Option<Vec<u8>> {
     let main = main?;
     let mut tree = Tree::new(main.little);
     let mut room = MAX_BLOCK;
-    tree.dirs[MAIN] = main.dir(main.first, &mut room, &|t| known(t) && !of_the_file(t))?;
+    tree.dirs[MAIN] = main.dir(main.first, &mut room, |t| known(t) && !of_the_file(t))?;
     let same = |f: &File| f.little == main.little;
     if let Some(f) = exif.filter(same) {
-        tree.dirs[EXIF] = f.dir(f.first, &mut room, &|t| !of_the_file(t) && !SUB_IFD.contains(&t) && t != NOTE).unwrap_or_default();
+        tree.dirs[EXIF] = f.dir(f.first, &mut room, |t| !of_the_file(t) && !SUB_IFD.contains(&t) && t != NOTE).unwrap_or_default();
     }
     if let Some(f) = gps.filter(same) {
-        tree.dirs[GPS] = f.dir(f.first, &mut room, &|t| t < 0x1000).unwrap_or_default();
+        tree.dirs[GPS] = f.dir(f.first, &mut room, |t| t < 0x1000).unwrap_or_default();
     }
     if let Some(f) = note.filter(same) {
         let at = usize::try_from(f.first).ok()?;
@@ -402,18 +353,15 @@ fn width(typ: u16) -> Option<u64> {
     })
 }
 
-/// Turn `value`, `tag`'s and of type `typ`, into the other byte order. (UserComment,
-/// GPSProcessingMethod and GPSAreaInformation name the letters they are written in; those
-/// of two bytes are taken to stand in the block's order.)
-fn turn_round(value: &mut [u8], tag: u16, typ: u16) {
-    let (from, unit) = match (typ, tag) {
-        (3 | 8, _) => (0, 2),
-        (4 | 5 | 9 | 10 | 11, _) => (0, 4),
-        (12, _) => (0, 8),
-        (UNDEFINED, 0x9286 | 0x001B | 0x001C) if value.starts_with(b"UNICODE\0") => (8, 2),
+/// Turn `value`, of type `typ`, into the other byte order.
+fn turn_round(value: &mut [u8], typ: u16) {
+    let unit = match typ {
+        3 | 8 => 2,
+        4 | 5 | 9 | 10 | 11 => 4,
+        12 => 8,
         _ => return,
     };
-    value[from..].chunks_exact_mut(unit).for_each(|v| v.reverse());
+    value.chunks_exact_mut(unit).for_each(|v| v.reverse());
 }
 
 /// The number that `bytes`, up to 8 of them, are.
@@ -514,7 +462,7 @@ impl<'a> File<'a> {
     /// The tags at `at` that `keep` names. `room`: how many bytes the values
     /// may still take, so that a thousand entries can't each name the same
     /// megabytes. One that is too large for it is left out.
-    fn dir(&self, at: u64, room: &mut usize, keep: &dyn Fn(u16) -> bool) -> Option<Vec<Tag<'a>>> {
+    fn dir(&self, at: u64, room: &mut usize, keep: impl Fn(u16) -> bool) -> Option<Vec<Tag<'a>>> {
         let mut tags = Vec::new();
         tags.try_reserve_exact(self.entries(at)?.count()).ok()?;
         for (nth, e) in self.entries(at)?.enumerate().filter(|(_, e)| keep(e.tag)) {
@@ -594,12 +542,12 @@ impl<'a> Tree<'a> {
     /// The directories of a TIFF structure, of IFD0 the tags `keep` names. IFD0
     /// must be readable. No directory leads back to one read before, so no
     /// chain of them has an end to look for.
-    fn of(data: &'a [u8], keep: fn(u16) -> bool) -> Option<Tree<'a>> {
+    fn of(data: &'a [u8], keep: impl Fn(u16) -> bool) -> Option<Tree<'a>> {
         let file = File::open(data)?;
         let mut tree = Tree::new(file.little);
         let mut room = data.len().min(MAX_BLOCK);
         let main = file.first;
-        tree.dirs[MAIN] = file.dir(main, &mut room, &|t| keep(t) && !SUB_IFD.contains(&t) && t != NOTE)?;
+        tree.dirs[MAIN] = file.dir(main, &mut room, |t| keep(t) && !SUB_IFD.contains(&t) && t != NOTE)?;
         let exif = file.leads(main, SUB_IFD[EXIF]).filter(|&at| at != main);
         // (Some programs put the GPS directory's pointer in the EXIF one.)
         let gps = file.leads(main, SUB_IFD[GPS]).or_else(|| file.leads(exif?, SUB_IFD[GPS]));
@@ -607,17 +555,17 @@ impl<'a> Tree<'a> {
         let interop = exif.and_then(|at| file.leads(at, SUB_IFD[INTEROP]));
         let interop = interop.filter(|&at| at != main && Some(at) != exif && Some(at) != gps);
         if let Some(at) = exif {
-            tree.dirs[EXIF] = file.dir(at, &mut room, &|t| !of_the_file(t) && !SUB_IFD.contains(&t)).unwrap_or_default();
+            tree.dirs[EXIF] = file.dir(at, &mut room, |t| !of_the_file(t) && !SUB_IFD.contains(&t)).unwrap_or_default();
             tree.note = tree.the_note().map(|b| b.as_ptr() as usize - data.as_ptr() as usize);
             tree.moved = tree.dirs[EXIF].iter().find(|t| t.tag == OFFSET_SCHEMA).and_then(|t| tree.number(t)).unwrap_or(0);
         }
         if let Some(at) = gps {
-            tree.dirs[GPS] = file.dir(at, &mut room, &|t| t < 0x1000).unwrap_or_default();
+            tree.dirs[GPS] = file.dir(at, &mut room, |t| t < 0x1000).unwrap_or_default();
             tree.gps = file.table(at).unwrap_or_default();
         }
         if let Some(at) = interop {
             // (Others are no tags of it, but of the GPS directory, or lead somewhere.)
-            tree.dirs[INTEROP] = file.dir(at, &mut room, &|t| matches!(t, 1 | 2 | 0x1000..=0x1FFF)).unwrap_or_default();
+            tree.dirs[INTEROP] = file.dir(at, &mut room, |t| matches!(t, 1 | 2 | 0x1000..=0x1FFF)).unwrap_or_default();
             tree.dirs[INTEROP].retain(|t| t.tag > 2 || t.value.bytes().len() <= 4);
         }
         Some(tree)
@@ -680,22 +628,11 @@ impl<'a> Tree<'a> {
         if self.the_note().is_some_and(|b| b.len() > MAX_NOTE) {
             self.leave_the_note();
         }
-        if self.is_plain() {
+        let plain = |t: &Tag| matches!(t.tag, 0x0100 | 0x0101 | ORIENTATION | 0x011A | 0x011B | 0x0128);
+        if self.dirs[MAIN].iter().all(plain) && self.dirs[EXIF].is_empty() && self.dirs[GPS].is_empty() {
             return None;
         }
         self.block(Form::block(self.little))
-    }
-
-    /// (See the function of this name.)
-    fn is_plain(&self) -> bool {
-        self.dirs.iter().enumerate().flat_map(|(dir, tags)| tags.iter().map(move |t| (dir, t))).all(|(dir, t)| match (dir, t.tag) {
-            (MAIN, 0x0100 | 0x0101 | ORIENTATION | 0x011A | 0x011B | 0x0128 | 0x0213) => true,
-            (MAIN | EXIF, tag) if SUB_IFD.contains(&tag) => true,
-            // (Of ColorSpace the profile, or its absence, says more: `for_writer`.)
-            (EXIF, 0x9000 | 0x9101 | 0xA000..=0xA003) | (GPS, 0) | (INTEROP, 2..) => true,
-            (INTEROP, 1) => t.value.bytes().starts_with(b"R98"),
-            _ => false,
-        })
     }
 
     /// The block's bytes; None when nothing is left.
@@ -769,13 +706,13 @@ impl<'a> Tree<'a> {
             Some(at) => Room { before: form.start()..at, behind: at.checked_add(self.the_note()?.len())? },
             None => Room { before: 0..0, behind: form.start() },
         };
-        let mut put = |at: usize, bytes: &[u8], tag: u16, typ: u16| -> Option<()> {
+        let mut put = |at: usize, bytes: &[u8], typ: u16| -> Option<()> {
             if let Some(out) = &mut out {
                 let at = at.checked_sub(form.origin)?;
                 let to = out.get_mut(at..at.checked_add(bytes.len())?)?;
                 to.copy_from_slice(bytes);
                 if self.little != form.little {
-                    turn_round(to, tag, typ);
+                    turn_round(to, typ);
                 }
             }
             Some(())
@@ -786,22 +723,22 @@ impl<'a> Tree<'a> {
         for (dir, tags) in self.dirs.iter().enumerate().filter(|(d, tags)| !tags.is_empty() && (form.main || *d != MAIN)) {
             let table = room.take(head + tags.len() * entry + inline)?;
             laid.dirs[dir] = table;
-            put(table, &bytes(tags.len(), head)[..head], 0, 0)?;
+            put(table, &bytes(tags.len(), head)[..head], 0)?;
             for (i, t) in tags.iter().enumerate() {
                 let at = table + head + i * entry;
                 let field = at + entry - inline;
-                put(at, &bytes(t.tag as usize, 2)[..2], 0, 0)?;
-                put(at + 2, &bytes(t.typ as usize, 2)[..2], 0, 0)?;
-                put(at + 4, &bytes(t.count as usize, inline)[..inline], 0, 0)?;
+                put(at, &bytes(t.tag as usize, 2)[..2], 0)?;
+                put(at + 2, &bytes(t.typ as usize, 2)[..2], 0)?;
+                put(at + 4, &bytes(t.count as usize, inline)[..inline], 0)?;
                 let value = t.value.bytes();
                 if value.len() <= inline {
-                    put(field, value, t.tag, t.typ)?;
+                    put(field, value, t.typ)?;
                 } else if t.tag == NOTE && note.is_none() {
                     note = Some((field, value));
                 } else {
                     let to = room.take(value.len())?;
-                    put(field, &bytes(to, inline)[..inline], 0, 0)?;
-                    put(to, value, t.tag, t.typ)?;
+                    put(field, &bytes(to, inline)[..inline], 0)?;
+                    put(to, value, t.typ)?;
                 }
             }
         }
@@ -810,8 +747,8 @@ impl<'a> Tree<'a> {
                 Some(at) => at,
                 None => room.take(value.len())?,
             };
-            put(field, &bytes(laid.note, inline)[..inline], 0, 0)?;
-            put(laid.note, value, NOTE, UNDEFINED)?;
+            put(field, &bytes(laid.note, inline)[..inline], 0)?;
+            put(laid.note, value, UNDEFINED)?;
         }
         laid.end = room.behind;
         Some(laid)

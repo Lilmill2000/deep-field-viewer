@@ -41,7 +41,8 @@ fn the_first_page_with_eight_bits_is_what_a_save_writes() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// (All kinds of pictures and formats: tests_native/test_details.py.)
+/// Holds now because a save takes no details along at all, and must go on
+/// holding once it does (item M2).
 #[test]
 fn what_is_to_be_removed_is_not_in_the_file() {
     let dir = scratch("remove");
@@ -64,18 +65,7 @@ fn what_is_to_be_removed_is_not_in_the_file() {
             let file = converted(&dir, "gps.jpg", to, &[option]);
             assert!(!has(&file, stamp), "{to} {option}");
         }
-        assert!(has(&converted(&dir, "gps.jpg", to, &["--keep-location"]), stamp), "{to}");
     }
-    // A batch says what it left out, for a person and for a program.
-    let many = |more: &[&str]| {
-        let c = Command::new(env!("CARGO_BIN_EXE_dfv_app")).args(["convert", "gps.jpg", "--to", "bmp", "--out", "o", "--keep-location"]).args(more).current_dir(&dir).output().unwrap();
-        assert!(c.status.success());
-        [c.stdout, c.stderr].map(|b| String::from_utf8(b).unwrap())
-    };
-    let said = "BMP has no place for the picture's EXIF details: they were left out.";
-    let [out, err] = many(&["--json"]);
-    assert!(out.contains(&format!("\"lost\":[\"{said}\"]")) && err.is_empty(), "{out}{err}");
-    assert!(many(&[])[1].contains(said));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

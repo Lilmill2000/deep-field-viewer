@@ -131,7 +131,7 @@ pub struct Keeps {
     /// The most bits a sample: 8, 10, 16 or 32 (float).
     pub bits: u8,
     pub colours: Colours,
-    /// EXIF, XMP and IPTC, or some of them (`details::places`).
+    /// EXIF, XMP and IPTC.
     pub meta: bool,
     /// The resolution (`Page::ppi`).
     pub ppi: bool,
@@ -173,14 +173,9 @@ pub static TABLE: [Row; 32] = [
     own("webp", Keeps { meta: true, ppi: true, several: Several::Animation, ..RGBA }),
     own("jxl", Keeps { bits: 16, meta: true, ..RGBA }),
     own("avif", Keeps { bits: 10, meta: true, ppi: true, ..RGBA }),
-    row("jp2", jp2::READY, jp2::write, Keeps { bits: 16, meta: true, ppi: true, ..RGBA }),
+    row("jp2", jp2::READY, jp2::write, Keeps { bits: 16, ppi: true, ..RGBA }),
     row("jxr", jxr::READY, jxr::write, PLAIN),
-    row(
-        "gif",
-        gif::READY,
-        gif::write,
-        Keeps { alpha: Alpha::OnOff, colours: Colours::Palette, meta: true, several: Several::Animation, ..PLAIN },
-    ),
+    row("gif", gif::READY, gif::write, Keeps { alpha: Alpha::OnOff, colours: Colours::Palette, several: Several::Animation, ..PLAIN }),
     row("bmp", bmp::READY, bmp::write, Keeps { ppi: true, ..PLAIN }),
     row("tga", tga::READY, tga::write, RGBA),
     row("qoi", qoi::READY, qoi::write, RGBA),

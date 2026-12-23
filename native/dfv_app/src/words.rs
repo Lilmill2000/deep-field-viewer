@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 
 use dfv_engine::export::extra::TABLE;
 use dfv_engine::export::formats;
-use dfv_engine::meta::KEEP_LOCATION;
 
 use crate::find::Left;
 
@@ -29,29 +28,6 @@ fn typed(first: Option<OsString>) -> String {
     } else {
         name.into_owned()
     }
-}
-
-/// The viewer was started where there is no screen (Linux and macOS: over ssh,
-/// say, or in a container). `why`: the system's own words.
-#[cfg(unix)]
-#[cfg_attr(test, allow(dead_code))]
-pub fn no_screen(why: &str) -> String {
-    let p = program();
-    format!("{p}: there is no screen here to show a picture on ({why}). To convert pictures {p} needs none: see {p} --help.")
-}
-
-/// The screen is there, but gives no window.
-#[cfg(unix)]
-#[cfg_attr(test, allow(dead_code))]
-pub fn no_window(why: &str) -> String {
-    format!("{}: the window can't be opened ({why})", program())
-}
-
-/// The window was there, and the screen's server went away under it.
-#[cfg(unix)]
-#[cfg_attr(test, allow(dead_code))]
-pub fn screen_lost(why: &str) -> String {
-    format!("{}: the screen went away ({why})", program())
 }
 
 /// The whole usage error line (exit 2, stderr).
@@ -212,25 +188,8 @@ fn format_keys() -> Vec<&'static str> {
     TABLE.iter().map(|r| r.key).filter(|key| formats::save(key).is_some()).collect()
 }
 
-/// The switch about the place and what it does, by what is done without it.
-const LOCATION: (&str, &str) = if KEEP_LOCATION {
-    (
-        "--remove-location",
-        "  --remove-location    leave out where the picture was taken (kept unless this
-                       is given), and the camera maker's own notes, which may
-                       say it too",
-    )
-} else {
-    (
-        "--keep-location",
-        "  --keep-location      keep where the picture was taken (left out unless this
-                       is given)",
-    )
-};
-
 pub fn help() -> String {
     let p = program();
-    let (location, about_location) = LOCATION;
     let keys: Vec<String> = format_keys().chunks(12).map(|line| line.join(", ")).collect();
     let keys = keys.join(",\n  ");
     format!(
@@ -242,7 +201,7 @@ Usage:
       [--subsampling 444|422|420] [--size WxH]
       [--crop X,Y,W,H | --box CX,CY,W,H] [--angle DEG]
       [--ppi N] [--linear] [--colour auto|srgb] [--depth 8]
-      [--page N] [--raw preview] [{location}] [--remove-details]
+      [--page N] [--raw preview] [--remove-location] [--remove-details]
       [--trace]
   {p} convert <files or folders>... --to KEY --out FOLDER [--recurse]
       [--if-exists skip|rename|replace] [any option above but --format]
@@ -280,8 +239,7 @@ Options of convert:
                        is 1)
   --raw preview        save the camera's own JPEG inside a RAW file, not the
                        sensor's data
-{about_location}. Titles, captions and keywords aren't
-                       searched: one that names the place stays
+  --remove-location    leave out where the picture was taken
   --remove-details     leave out all EXIF, XMP and IPTC data, the location
                        too
 
@@ -524,11 +482,6 @@ pub fn unfinished(paths: &[&PathBuf]) -> String {
 /// With `replace`: pictures whose new name is that of another picture given.
 pub fn numbered(n: usize) -> String {
     format!("{} saved with a number after the name: another one given has that name, and is never written over.", pictures(n))
-}
-
-/// `lost.words()`, of `n` pictures.
-pub fn note_of_many(n: usize, words: &str) -> String {
-    note(&format!("{words} ({})", pictures(n)))
 }
 
 pub fn note_bits_of_many(n: usize, bits: u8) -> String {
