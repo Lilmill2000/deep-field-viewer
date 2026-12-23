@@ -155,7 +155,9 @@ fn six_cameras() {
                 set("main", o.ratio(0x011B, &[((ppi * 1000.0) as u32, 1000)]));
                 set("main", o.short(0x0128, &[2]));
             }
-            set("exif", o.short(0xA001, &[if srgb { 1 } else { 0xFFFF }]));
+            if srgb {
+                set("exif", o.short(0xA001, &[1]));
+            }
             assert_eq!(read(&written), want, "{name} {ppi} {srgb}");
             assert_eq!(note_at(&written), Some(camera.note_at));
         }
@@ -191,6 +193,28 @@ fn colour_space_follows_the_samples() {
 }
 
 /// A note that can't stay: moved, with the distance noted, or left out.
+/// A comment in letters of two bytes stands in the block's byte order, and in a TIFF in the file's.
+#[test]
+fn a_comment_in_the_files_byte_order() {
+    let text = |little: bool| ["UNICODE\0".as_bytes().to_vec(), "Brücke".encode_utf16().flat_map(|c| if little { c.to_le_bytes() } else { c.to_be_bytes() }).collect()].concat();
+    for camera in cameras() {
+        let mut camera = camera;
+        let o = camera.order;
+        camera.exif.retain(|t| t.0 != 0x9286);
+        camera.exif.push(o.raw(0x9286, &text(o.little)));
+        camera.exif.sort_by_key(|t| t.0);
+        camera.gps.retain(|t| t.0 != 0x1B);
+        camera.gps.push(o.raw(0x1B, &text(o.little)));
+        camera.gps.sort_by_key(|t| t.0);
+        let block = camera.block();
+        let kept = read(&exif::for_saving(&block, 60, 40, false).unwrap());
+        assert_eq!((&kept[&("exif", 0x9286)].2, &kept[&("gps", 0x1B)].2), (&text(o.little), &text(o.little)), "{}", camera.name);
+        let (_, data) = exif::for_tiff(&block, 8, false).unwrap();
+        let count = |what: &[u8]| data.windows(what.len()).filter(|w| *w == what).count();
+        assert_eq!((count(&text(true)), count(&text(false))), (2, 0), "{}", camera.name);
+    }
+}
+
 #[test]
 fn notes_that_move() {
     let distance = |b: &[u8], o: Order| {
@@ -487,22 +511,18 @@ fn wrapped_for_every_target() {
         keep(&format!("{name}.png"), &png);
         assert_eq!(Meta::read(Kind::Png, &png), meta, "{name}");
 
-        let (flags, chunks) = wrap::webp(&meta);
-        assert_eq!(flags, 12);
-        let mut webp = [&b"RIFF\0\0\0\0WEBPVP8X\x0A\0\0\0"[..], &[flags, 0, 0, 0, 3, 0, 0, 1, 0, 0], SMALL_WEBP, &chunks].concat();
+        let chunks = wrap::webp(meta.exif.as_deref().unwrap(), meta.xmp.as_deref()).flat_map(|(a, b, c)| [&a, b, c].concat()).collect::<Vec<_>>();
+        let mut webp = [&b"RIFF\0\0\0\0WEBPVP8X\x0A\0\0\0"[..], &[12, 0, 0, 0, 3, 0, 0, 1, 0, 0], SMALL_WEBP, &chunks].concat();
         let len = webp.len() as u32 - 8;
         webp[4..8].copy_from_slice(&len.to_le_bytes());
         keep(&format!("{name}.webp"), &webp);
         assert_eq!(Meta::read(Kind::Webp, &webp), Meta { iptc: None, ..meta.clone() }, "{name}");
 
-        let (e, x) = (meta.exif.as_deref().unwrap(), meta.xmp.as_deref().unwrap());
-        assert_eq!(wrap::heif_exif(e).unwrap(), [b"\0\0\0\x06Exif\0\0", e].concat());
-        let boxes = [blocks::bmff(b"JXL ", b"\r\n\x87\n"), blocks::bmff(b"ftyp", b"jxl \0\0\0\0jxl "), blocks::bmff(b"Exif", &wrap::jxl_exif(e).unwrap()), blocks::bmff(b"xml ", x)].concat();
+        let boxes = [blocks::bmff(b"JXL ", b"\r\n\x87\n"), blocks::bmff(b"ftyp", b"jxl \0\0\0\0jxl "), wrap::jxl(&meta)].concat();
         assert_eq!(Meta::read(Kind::JpegXl, &boxes), Meta { iptc: None, ..meta.clone() }, "{name}");
     }
     assert_eq!(wrap::jpeg(&Meta::NONE), b"");
     assert_eq!(wrap::png(&Meta::NONE), b"");
-    assert_eq!(wrap::webp(&Meta::NONE), (0, vec![]));
     assert_eq!(wrap::tiff(&Meta::NONE, 8, false), (vec![], vec![]));
 }
 
@@ -876,6 +896,7 @@ fn damaged_xmp() {
             for gone in [false, true] {
                 if let Some(saved) = xmp::for_saving(&block, 3000, 2000, gone) {
                     left += 1;
+                    assert!(!saved.contains(&0), "{i}");
                     assert_eq!(xmp::for_saving(&saved, 3000, 2000, gone).as_ref(), Some(&saved), "{i}: once more changes something");
                     wrap::jpeg(&Meta { xmp: Some(saved), ..Meta::NONE });
                 }

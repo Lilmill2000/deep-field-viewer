@@ -6,7 +6,8 @@
 //! `export_cancel.rs` cancels it.
 
 mod common;
-#[path = "common/job.rs"]
+#[cfg_attr(windows, path = "common/job.rs")]
+#[cfg_attr(not(windows), path = "common/job_linux.rs")]
 mod job;
 
 use std::ffi::c_int;
@@ -23,6 +24,7 @@ use dfv_engine::export::geometry::View;
 use dfv_engine::export::webp::Tags;
 use dfv_engine::export::Refusal;
 use dfv_engine::isobmff::Heif;
+use dfv_engine::meta::Meta;
 use dfv_engine::ErrorKind;
 
 struct Noise(u32);
@@ -74,7 +76,7 @@ fn folder(tag: &str) -> PathBuf {
     d
 }
 
-const TAGS: Tags = Tags { icc: None, ppi: 96.0 };
+const TAGS: Tags = Tags { icc: None, ppi: 96.0, meta: &Meta::NONE };
 
 fn view(px: &[u8], w: usize) -> View<'_> {
     View { data: px, stride: w * 3, w: w as u32, h: (px.len() / 3 / w) as u32 }
@@ -216,7 +218,7 @@ fn a_crop_is_read_in_place_and_the_boxes_hold_what_they_should() {
     for lossless in [false, true] {
         let settings = Settings::new(90, lossless);
         let crop = View { data: &px[(y0 * w + x0) * 3..], stride: w * 3, w: cw as u32, h: ch as u32 };
-        let tags = Tags { icc: (!lossless).then_some(&[7; 301]), ppi: 300.0 };
+        let tags = Tags { icc: (!lossless).then_some(&[7; 301]), ppi: 300.0, meta: &Meta::NONE };
         avif::write(&d.join("crop"), &crop, settings, tags, 8, &AtomicI32::new(0)).unwrap();
         let file = std::fs::read(d.join("crop")).unwrap();
         let plain = write(&d.join("copy"), &copied, cw, settings, 8).unwrap();
@@ -264,7 +266,7 @@ fn cancelled_at_any_moment() {
     let to = d.join("a.avif.part");
     for (lossless, threads) in [(false, 1), (false, 8), (true, 4)] {
         let run = |cancel: &AtomicI32| {
-            avif::write(&to, &view(&px, w), Settings::new(90, lossless), Tags { icc: None, ppi: 96.0 }, threads, cancel)
+            avif::write(&to, &view(&px, w), Settings::new(90, lossless), Tags { icc: None, ppi: 96.0, meta: &Meta::NONE }, threads, cancel)
         };
         let start = Instant::now();
         run(&AtomicI32::new(0)).unwrap();
@@ -405,7 +407,7 @@ fn low_memory_child() {
 }
 
 fn child(test: &str, which: &str) {
-    let out = Command::new(std::env::current_exe().unwrap())
+    let out = job::felt(&mut Command::new(std::env::current_exe().unwrap()))
         .args(["--exact", test, "--nocapture", "--test-threads=1"])
         .env(CHILD, which)
         .output()
@@ -421,6 +423,7 @@ fn any_request_for_memory_may_be_refused() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS holds no process to a limit")]
 fn memory_that_runs_out_is_an_error_not_an_abort() {
     child("low_memory_child", "memory");
 }

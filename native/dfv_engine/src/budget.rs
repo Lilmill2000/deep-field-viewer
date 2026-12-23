@@ -40,9 +40,11 @@ pub fn cpu_count() -> Option<usize> {
             Some(n as usize)
         }
     }
+    // (On Linux that reads five files of the control groups, and every drawing asks.)
     #[cfg(not(windows))]
     {
-        std::thread::available_parallelism().ok().map(|n| n.get())
+        static ALL: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        *ALL.get_or_init(|| std::thread::available_parallelism().ok().map(|n| n.get()))
     }
 }
 

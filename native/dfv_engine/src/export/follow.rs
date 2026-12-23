@@ -256,7 +256,7 @@ pub(super) fn try_follow(
     if (crop.2, crop.3) != (s.out_w, s.out_h) || s.working > s.room() {
         return None;
     }
-    Some(follow(store, frame, Job::new(req, out, &s, cancel), crop))
+    Some(follow(store, frame, Job::new(store, req, out, &s, cancel), crop))
 }
 
 /// Encode the crop as its rows land, then put it in place once the load has

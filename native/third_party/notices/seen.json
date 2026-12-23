@@ -4,6 +4,13 @@
    "README.md: This is a fork of the adler crate as the [original](https://github.com/jonas-schievink/adler) has been archived and is no longer updated b"
   ]
  },
+ "arrayref 0.3.9": {},
+ "arrayvec 0.7.9": {
+  "holders": [
+   "Copyright 2012-2016 The Rust Project Developers"
+  ]
+ },
+ "as-raw-xcb-connection 1.0.1": {},
  "bit_field 0.10.4": {},
  "bitflags 2.13.2": {
   "holders": [
@@ -15,18 +22,55 @@
    "src/lib.rs: [A fork](https://github.com/microsoft/libobjc2) based on GNUStep's `libobjc2` version 1.8."
   ]
  },
+ "bytemuck 1.25.2": {},
  "byteorder-lite 0.1.0": {
   "from": [
    "README.md: This crate is a fork of the `byteorder` crate which sets `#![forbid(unsafe_code)]`. It includes all traits and most methods from the original cr"
   ]
  },
+ "calloop 0.14.5": {
+  "from": [
+   "src/sources/signals.rs: Copied from https://github.com/bytecodealliance/rustix/blob/main/src/backend/linux_raw/process/types.rs#L81-L161"
+  ]
+ },
+ "calloop-wayland-source 0.4.2": {},
  "cfg-if 1.0.5": {},
  "crc32fast 1.5.6": {},
  "crossbeam-deque 0.8.8": {},
  "crossbeam-epoch 0.9.21": {},
  "crossbeam-utils 0.8.23": {},
+ "ctor 0.10.1": {
+  "from": [
+   "README.md: Idea inspired by [this code](https://github.com/neon-bindings/neon/blob/2277e943a619579c144c1da543874f4a7ec39879/src/lib.rs#L42) in the N"
+  ]
+ },
+ "cursor-icon 1.2.0": {
+  "holders": [
+   "Copyright © 2018 W3C® (MIT, ERCIM, Keio, Beihang)",
+   "Copyright © 2023 World Wide Web Consortium, (Massachusetts Institute of"
+  ]
+ },
+ "dispatch2 0.3.1": {},
  "dlib 0.5.3": {},
  "downcast-rs 1.2.1": {},
+ "dpi 0.1.2": {
+  "from": [
+   "src/libm.rs: Adapted from : https://github.com/rust-lang/libm/blob/libm-v0.2.11/src/math/trunc.rs#L8-L12 [allow(clippy::needless_late_init /*, rea",
+   "src/libm.rs: Taken from https://github.com/rust-lang/libm/blob/master/src/math/mod.rs#L1",
+   "src/libm.rs: Taken from https://github.com/rust-lang/libm/blob/libm-v0.2.11/src/math/round.rs",
+   "src/libm.rs: Taken from https://github.com/rust-lang/libm/blob/libm-v0.2.11/src/math/copysign.rs"
+  ],
+  "holders": [
+   "Copyright (c) 2018 Jorge Aparicio",
+   "Copyright © 1993,2004 Sun Microsystems or",
+   "Copyright © 2003-2009 Bruce D. Evans or",
+   "Copyright © 2003-2009 Steven G. Kargl or",
+   "Copyright © 2003-2011 David Schultz or",
+   "Copyright © 2005-2020 Rich Felker, et al",
+   "Copyright © 2008 Stephen L. Moshier or",
+   "Copyright © 2017-2018 Arm Limited"
+  ]
+ },
  "either 1.19.0": {},
  "exr 1.74.3": {
   "from": [
@@ -50,6 +94,16 @@
    "src/convolution/u8x4/sse4.rs: This code is based on C-implementation from Pillow-SIMD package for Python https://github.com/uploadcare/pillow-simd"
   ]
  },
+ "fastrand 2.5.0": {
+  "from": [
+   "src/lib.rs: Adapted from : https://lemire.me/blog/2016/06/30/fast-random-shuffling/",
+   "src/lib.rs: Adapted from : https://lemire.me/blog/2016/06/30/fast-random-shuffling/",
+   "src/lib.rs: Adapted from : https://lemire.me/blog/2016/06/30/fast-random-shuffling/",
+   "src/lib.rs: Adapted from : https://stackoverflow.com/a/28904636",
+   "src/lib.rs: Adapted from : https://docs.rs/rand/latest/rand/seq/trait.IteratorRandom.html#method.choose_multiple",
+   "src/lib.rs: Constants for WyRand taken from : https://github.com/wangyi-fudan/wyhash/blob/master/wyhash.h#L151 Updated for the final v4.2 implementation with improv"
+  ]
+ },
  "flashraw 0.7.0": {
   "carried": [
    "src/edgeaware/bayer.bin",
@@ -63,8 +117,22 @@
   ]
  },
  "flashraw-core 0.7.0": {},
+ "foldhash 0.2.0": {},
+ "font-types 0.12.7": {},
+ "gethostname 1.1.0": {},
  "gif 0.14.2": {},
  "half 2.7.1": {},
+ "harfrust 0.16.2": {
+  "from": [
+   "README.md: HarfRust is a Rust port of [HarfBuzz](https://github.com/harfbuzz/harfbuzz) text shaping engine",
+   "README.md: HarfRust started as a fork of [RustyBuzz](https://docs.rs/rustybuzz) to explore porting from `ttf-parser` to [`read-fonts`](https://docs.rs/read-fonts",
+   "src/lib.rs: Text shaping with a Rust port of [HarfBuzz](https://harfbuzz.github.io/)."
+  ],
+  "holders": [
+   "© 2026 Unicode®, Inc"
+  ]
+ },
+ "keyboard-types 0.8.3": {},
  "lebe 0.5.3": {},
  "libc 0.2.191": {
   "from": [
@@ -76,6 +144,7 @@
   ]
  },
  "libloading 0.8.9": {},
+ "libloading 0.9.1": {},
  "libz-rs-sys 0.6.9": {
   "holders": [
    "Copyright (C) 1995-2024 Jean-loup Gailly, Mark Adler"
@@ -88,6 +157,7 @@
    "Copyright 2015 The Rust Project Developers"
   ]
  },
+ "memmap2 0.9.12": {},
  "miniz_oxide 0.8.9": {
   "from": [
    "Readme.md: ates/adler2) crate which features no unsafe code. (a fork of the [adler](https://github.com/jonas-schievink/adler) crate as that crate is archived and no longer maintained.)",
@@ -108,14 +178,29 @@
  },
  "objc2-app-kit 0.3.2": {},
  "objc2-core-foundation 0.3.2": {},
+ "objc2-core-graphics 0.3.2": {},
+ "objc2-core-video 0.3.2": {},
  "objc2-encode 4.1.0": {},
  "objc2-foundation 0.3.2": {},
+ "objc2-quartz-core 0.3.2": {},
  "once_cell 1.21.4": {
   "from": [
    "src/lib.rs: The implementation is based on the [`lazy_static`](https://github.com/rust-lang-nursery/lazy-static.rs/) and [`lazy_cell`](https://github.com/indiv0/la"
   ]
  },
+ "percent-encoding 2.3.2": {
+  "holders": [
+   "Copyright 2013-2016 The rust-url developers"
+  ]
+ },
+ "pin-project-lite 0.2.19": {},
+ "polling 3.12.0": {},
  "quick-error 2.0.1": {},
+ "raw-window-handle 0.6.2": {
+  "from": [
+   "src/unix.rs: pub window: NonZeroU32, // Based on xproto.h An X11 `xcb_visualid_t`."
+  ]
+ },
  "rayon 1.12.0": {
   "from": [
    "src/iter/update.rs: Standard Update adaptor, based on `itertools::adaptors::Update` [must_use = \"iterator adaptors are lazy and do nothing unless consumed\"] [derive(Debug, Cl",
@@ -123,6 +208,17 @@
   ]
  },
  "rayon-core 1.13.0": {},
+ "read-fonts 0.47.0": {
+  "from": [
+   "src/collections/int_set/bitset.rs: Port of `hb_bit_set_t::next()`: <https://github.com/harfbuzz/harfbuzz/blob/a69b43c1f/src/hb-bit-set.hh#L696>",
+   "src/model/glyph/color/decycler.rs: Based on `hb_decycler_t` in HarfBuzz (<https://github.com/harfbuzz/harfbuzz/blob/a2ea5d28cb5387f4de2049802474b817be15ad5b/src/hb-",
+   "src/ps/charstring.rs: A few points taken from the test font in <https://github.com/googlefonts/fontations/issues/1581> Inputs and expected values extracted from FreeT",
+   "src/ps/charstring.rs: A few points taken from the test font in <https://github.com/googlefonts/fontations/issues/1581> Inputs and expected values extracted from FreeT",
+   "src/tables/glyf.rs: taken from ttf_parser https://docs.rs/ttf-parser/latest/src/ttf_parser/tables/glyf.rs.html#1-677 Resolves coordinate arrays length.",
+   "src/tables/kern.rs: Kern version 1, format 2 kern table taken from HarfRuzz test font <https://github.com/harfbuzz/harfruzz/blob/b3704a4b51ec045a1acf531a3c4600db4aa55446/tests/fonts/in-ho",
+   "src/tables/name/language.rs: Borrowed from Skia: <https://skia.googlesource.com/skia/+/refs/heads/main/src/sfnt/SkOTTable_name.cpp#98>"
+  ]
+ },
  "rules": 2,
  "rustix 1.1.6": {
   "from": [
@@ -142,9 +238,81 @@
   ]
  },
  "simd-adler32 0.3.10": {},
+ "skrifa 0.50.0": {
+  "from": [
+   "src/decycler.rs: This is based on `hb_decycler_t` in HarfBuzz (<https://github.com/harfbuzz/harfbuzz/blob/a2ea5d28cb5387f4de2049802474b817be15ad5b/src/hb-",
+   "src/outline/autohint/style.rs: Roughly based on <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/autofit/afglobal.c",
+   "src/outline/cff/hint.rs: Based on <https://gitlab.freedesktop.org/freetype/freetype/-/blob/80a507a6b8e3d2906ad2c8ba69329bd2fb2a85ef/src/psaux/pshints.c#L3",
+   "src/outline/cff/hint.rs: Based on <https://gitlab.freedesktop.org/freetype/freetype/-/blob/80a507a6b8e3d2906ad2c8ba69329bd2fb2a85ef/src/psaux/pshints.c#L6",
+   "src/outline/cff/hint.rs: Based on <https://gitlab.freedesktop.org/freetype/freetype/-/blob/80a507a6b8e3d2906ad2c8ba69329bd2fb2a85ef/src/psaux/pshints.c#L3",
+   "src/outline/cff/hint.rs: Based on <https://gitlab.freedesktop.org/freetype/freetype/-/blob/80a507a6b8e3d2906ad2c8ba69329bd2fb2a85ef/src/psaux/pshints.c#L8",
+   "src/outline/cff/mod.rs: A few points taken from the test font in <https://github.com/googlefonts/fontations/issues/1581> Inputs and expected values extracted from FreeT",
+   "src/outline/glyf/hint/instance.rs: Deltas are converted from 16.16 to 26.6 See <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/",
+   "src/outline/glyf/hint/math.rs: Based on <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/base/ftcalc.c#L200",
+   "src/outline/glyf/hint/math.rs: Based on <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.",
+   "src/outline/glyf/hint/math.rs: Direct port of <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/base/ftcalc.c#L800",
+   "src/outline/glyf/hint/projection.rs: Based on Compute_Funcs() at <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src",
+   "src/outline/glyf/hint/zone.rs: Based on <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.",
+   "src/outline/glyf/hint/zone.rs: Based on <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.",
+   "src/outline/glyf/hint/zone.rs: Based on <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp."
+  ]
+ },
  "smallvec 1.16.6": {},
+ "smithay-client-toolkit 0.21.1": {},
+ "smol_str 0.3.7": {},
+ "softbuffer 0.4.8": {},
+ "stable_deref_trait 1.2.1": {
+  "holders": [
+   "Copyright 2017 Robert Grosse"
+  ]
+ },
+ "strict-num 0.1.1": {},
+ "swash 0.2.11": {},
  "target-features 0.1.6": {},
  "thiserror 2.0.21": {},
+ "tiny-skia 0.12.0": {
+  "from": [
+   "src/fixed_point.rs: Extracted from SkScan_Antihair.cpp",
+   "src/wide/f32x4_t.rs: Based on https://github.com/Lokathor/wide (Zlib)",
+   "src/wide/f32x8_t.rs: Based on https://github.com/Lokathor/wide (Zlib)",
+   "src/wide/i32x4_t.rs: Based on https://github.com/Lokathor/wide (Zlib)",
+   "src/wide/i32x8_t.rs: Based on https://github.com/Lokathor/wide (Zlib)",
+   "src/wide/u32x4_t.rs: Based on https://github.com/Lokathor/wide (Zlib)",
+   "src/wide/u32x8_t.rs: Based on https://github.com/Lokathor/wide (Zlib)"
+  ],
+  "holders": [
+   "Copyright 2006 The Android Open Source Project",
+   "Copyright 2009 The Android Open Source Project",
+   "Copyright 2011 Google Inc",
+   "Copyright 2011 The Android Open Source Project",
+   "Copyright 2012 Google Inc",
+   "Copyright 2016 Google Inc",
+   "Copyright 2018 Google Inc",
+   "Copyright 2020 Yevhenii Reizner"
+  ]
+ },
+ "tiny-skia-path 0.12.0": {
+  "from": [
+   "src/stroker.rs: Based on SkStroke.cpp"
+  ],
+  "holders": [
+   "Copyright 2006 The Android Open Source Project",
+   "Copyright 2008 The Android Open Source Project",
+   "Copyright 2014 Google Inc",
+   "Copyright 2020 Yevhenii Reizner"
+  ]
+ },
+ "tiny-xlib 0.2.5": {
+  "holders": [
+   "Copyright 2023 John Nunley"
+  ]
+ },
+ "tracing 0.1.44": {
+  "from": [
+   "README.md: (The examples below are borrowed from the `log` crate's yak-shaving [example](https://docs.rs/log/0.4.10/log/index.html#examples), modified to idiomatic `trac"
+  ]
+ },
+ "tracing-core 0.1.37": {},
  "turbojpeg-sys 1.2.0": {},
  "twox-hash 2.1.5": {},
  "wayland-backend 0.3.17": {
@@ -157,6 +325,8 @@
    "Copyright © 2012-2013 Collabora, Ltd"
   ]
  },
+ "wayland-csd-frame 0.3.0": {},
+ "wayland-cursor 0.31.14": {},
  "wayland-protocols 0.32.13": {
   "holders": [
    "Copyright (C) 2015 Marco Martin",
@@ -245,6 +415,107 @@
    "Copyright © 2024 Xaver Hugl"
   ]
  },
+ "wayland-protocols-experimental 20251230.0.3": {
+  "holders": [
+   "Copyright 2018 Mike Blumenkrantz",
+   "Copyright 2018 Red Hat Inc",
+   "Copyright 2018 Samsung Electronics Co., Ltd",
+   "Copyright 2025 DorotaC",
+   "Copyright © 2008-2011 Kristian Høgsberg",
+   "Copyright © 2010-2011 Intel Corporation",
+   "Copyright © 2012, 2013 Intel Corporation",
+   "Copyright © 2012-2013 Collabora, Ltd",
+   "Copyright © 2015, 2016 Jan Arne Petersen",
+   "Copyright © 2017, 2018 Red Hat, Inc",
+   "Copyright © 2018 Purism SPC",
+   "Copyright © 2025 DorotaC"
+  ]
+ },
+ "wayland-protocols-misc 0.3.12": {
+  "holders": [
+   "Copyright 2015 Martin Gräßlin",
+   "Copyright © 2008-2011 Kristian Høgsberg",
+   "Copyright © 2010-2011 Intel Corporation",
+   "Copyright © 2010-2013 Intel Corporation",
+   "Copyright © 2012, 2013 Intel Corporation",
+   "Copyright © 2012-2013 Collabora, Ltd",
+   "Copyright © 2015, 2016 Jan Arne Petersen",
+   "Copyright © 2015, 2016 Red Hat",
+   "Copyright © 2017, 2018 Red Hat, Inc",
+   "Copyright © 2018 Purism SPC"
+  ],
+  "words": {
+   "GPL": [
+    "protocols/server-decoration.xml"
+   ]
+  }
+ },
+ "wayland-protocols-plasma 0.3.12": {
+  "c": "plasma-wayland-protocols/autotests/build.c",
+  "holders": [
+   "Copyright 2008-2011 Kristian Høgsberg",
+   "Copyright 2010-2011 Intel Corporation",
+   "Copyright 2012 Digia Plc and/or its subsidiary(-ies)",
+   "Copyright 2012, 2013 Intel Corporation",
+   "Copyright 2012-2013 Collabora, Ltd",
+   "Copyright 2013-2014 Pier Luigi Fiorini",
+   "Copyright 2015 Marco Martin",
+   "Copyright 2015 Martin Gräßlin",
+   "Copyright 2015 Sebastian Kügler",
+   "Copyright 2015, 2016 Jan Arne Petersen",
+   "Copyright 2016 Oleg Chernovskiy",
+   "Copyright 2017 David Edmundson",
+   "Copyright 2017-2018, NVIDIA CORPORATION. All rights reserved",
+   "Copyright 2018 Marco Martin",
+   "Copyright 2019 Aleix Pol Gonzalez",
+   "Copyright 2020-2021 Aleix Pol Gonzalez",
+   "Copyright 2021 Aleix Pol Gonzalez",
+   "Copyright 2021 Méven Car",
+   "Copyright 2022 Aleix Pol Gonzalez",
+   "Copyright 2022 Xaver Hugl",
+   "Copyright 2023 Vlad Zahorodnii",
+   "Copyright 2023 Xaver Hugl",
+   "Copyright 2024 Xaver Hugl"
+  ],
+  "words": {
+   "BSD": [
+    "plasma-wayland-protocols/src/protocols/surface-extension.xml"
+   ],
+   "GPL": [
+    "plasma-wayland-protocols/src/protocols/appmenu.xml",
+    "plasma-wayland-protocols/src/protocols/blur.xml",
+    "plasma-wayland-protocols/src/protocols/contrast.xml",
+    "plasma-wayland-protocols/src/protocols/dpms.xml",
+    "plasma-wayland-protocols/src/protocols/fake-input.xml",
+    "plasma-wayland-protocols/src/protocols/idle.xml",
+    "plasma-wayland-protocols/src/protocols/kde-lockscreen-overlay-v1.xml",
+    "plasma-wayland-protocols/src/protocols/keystate.xml",
+    "plasma-wayland-protocols/src/protocols/org-kde-plasma-virtual-desktop.xml",
+    "plasma-wayland-protocols/src/protocols/plasma-shell.xml",
+    "plasma-wayland-protocols/src/protocols/plasma-window-management.xml",
+    "plasma-wayland-protocols/src/protocols/remote-access.xml",
+    "plasma-wayland-protocols/src/protocols/server-decoration-palette.xml",
+    "plasma-wayland-protocols/src/protocols/server-decoration.xml",
+    "plasma-wayland-protocols/src/protocols/shadow.xml",
+    "plasma-wayland-protocols/src/protocols/slide.xml",
+    "plasma-wayland-protocols/src/protocols/zkde-screencast-unstable-v1.xml"
+   ]
+  }
+ },
+ "wayland-protocols-wlr 0.3.12": {
+  "holders": [
+   "Copyright © 2015 Giulio camuffo",
+   "Copyright © 2017 Drew DeVault",
+   "Copyright © 2018 Drew DeVault",
+   "Copyright © 2018 Ilia Bozhinov",
+   "Copyright © 2018 Rostislav Pehlivanov",
+   "Copyright © 2018 Simon Ser",
+   "Copyright © 2019 Andri Yngvason",
+   "Copyright © 2019 Ivan Molodetskikh",
+   "Copyright © 2019 Josef Gajdusek",
+   "Copyright © 2019 Purism SPC"
+  ]
+ },
  "wayland-sys 0.31.11": {},
  "weezl 0.1.12": {},
  "windows 0.101.0": {},
@@ -257,6 +528,87 @@
  "windows-result 0.101.0": {},
  "windows-strings 0.101.0": {},
  "windows-time 0.101.0": {},
+ "winit 0.31.0-beta.5": {},
+ "winit-appkit 0.31.0-beta.5": {},
+ "winit-common 0.31.0-beta.5": {
+  "from": [
+   "src/xkb/keymap.rs: The keycode values are taken from linux/include/uapi/linux/input-event-codes.h, as libxkbcommon's documentation seems to suggest that the keycode values w"
+  ]
+ },
+ "winit-core 0.31.0-beta.5": {},
+ "winit-wayland 0.31.0-beta.5": {},
+ "winit-x11 0.31.0-beta.5": {},
+ "x11-dl 2.21.0": {},
+ "x11rb 0.13.2": {
+  "from": [
+   "src/cursor/find_cursor.rs: Based on libxcb-cursor's load_cursor.c which has:",
+   "src/cursor/parse_cursor.rs: This code is loosely based on parse_cursor_file.c from libxcb-cursor, which is: Copyright © 2013 Michael Stapelberg and is covered by MIT/X Consortium"
+  ],
+  "holders": [
+   "Copyright © 2002 Keith Packard",
+   "Copyright © 2013 Michael Stapelberg"
+  ]
+ },
+ "x11rb 0.14.0": {
+  "from": [
+   "src/cursor/find_cursor.rs: Based on libxcb-cursor's load_cursor.c which has:",
+   "src/cursor/parse_cursor.rs: This code is loosely based on parse_cursor_file.c from libxcb-cursor, which is: Copyright © 2013 Michael Stapelberg and is covered by MIT/X Consortium"
+  ],
+  "holders": [
+   "Copyright © 2002 Keith Packard",
+   "Copyright © 2013 Michael Stapelberg"
+  ]
+ },
+ "x11rb-protocol 0.13.2": {
+  "from": [
+   "src/parse_display/mod.rs: Based on libxcb's test suite; (C) 2001-2006 Bart Massey, Jamey Sharp, and Josh Triplett",
+   "src/parse_display/mod.rs: Based on libxcb's test suite; (C) 2001-2006 Bart Massey, Jamey Sharp, and Josh Triplett",
+   "src/protocol/mod.rs: If this function returns true, then this event comes from the X11 server",
+   "src/resource_manager/matcher.rs: Most tests in here are based on [1], which is: Copyright © 2016 Ingo Bürk [1]: https://github.com/Airblader/xcb-util-xrm/blob/master/tests/tests_match.c",
+   "src/resource_manager/parser.rs: Most tests in here are based on [1], which is: Copyright © 2016 Ingo Bürk [1]: https://github.com/Airblader/xcb-util-xrm/blob/master/tests/tests_parser."
+  ],
+  "holders": [
+   "Based on libxcb's test suite; (C) 2001-2006 Bart Massey, Jamey Sharp, and Josh Triplett",
+   "Most tests in here are based on [1], which is: Copyright © 2016 Ingo Bürk"
+  ]
+ },
+ "x11rb-protocol 0.14.0": {
+  "from": [
+   "src/parse_display/mod.rs: Based on libxcb's test suite; (C) 2001-2006 Bart Massey, Jamey Sharp, and Josh Triplett",
+   "src/parse_display/mod.rs: Based on libxcb's test suite; (C) 2001-2006 Bart Massey, Jamey Sharp, and Josh Triplett",
+   "src/protocol/mod.rs: If this function returns true, then this event comes from the X11 server",
+   "src/resource_manager/matcher.rs: Most tests in here are based on [1], which is: Copyright © 2016 Ingo Bürk [1]: https://github.com/Airblader/xcb-util-xrm/blob/master/tests/tests_match.c",
+   "src/resource_manager/parser.rs: Most tests in here are based on [1], which is: Copyright © 2016 Ingo Bürk [1]: https://github.com/Airblader/xcb-util-xrm/blob/master/tests/tests_parser."
+  ],
+  "holders": [
+   "Based on libxcb's test suite; (C) 2001-2006 Bart Massey, Jamey Sharp, and Josh Triplett",
+   "Most tests in here are based on [1], which is: Copyright © 2016 Ingo Bürk"
+  ]
+ },
+ "xcursor 0.3.12": {
+  "from": [
+   "src/parser.rs: Check image is well-formed. Taken from https://gitlab.freedesktop.org/xorg/lib/libxcursor/-/blob/09617bcc9a0f1b5072212da5f8fede92ab85d157/src/file.c#L456-463"
+  ]
+ },
+ "xkbcommon-dl 0.4.2": {},
+ "xkeysym 0.2.1": {
+  "from": [
+   "src/lib.rs: their comments, were taken from https://github.com/xkbcommon/libxkbcommon/blob/f3210cbf/src/keysym-utf.c which are under Public domain.",
+   "src/lib.rs: NOTE: Tests were taken from https://github.com/xkbcommon/libxkbcommon/blob/f3210cbf/test/keysym.c#L229 and are under MIT license."
+  ],
+  "holders": [
+   "Copyright 2022-2023 John Nunley",
+   "Copyright © 2009 Dan Nicholson"
+  ]
+ },
+ "yazi 0.2.2": {
+  "from": [
+   "src/lib.rs: The compressor is based heavily on both [miniz](https://github.com/richgel999/miniz) by Rich Geldreich and [miniz_oxide](https://github.com/Frommi/miniz_ox",
+   "src/lib.rs: decompressor is based on the techniques in [libdeflate](https://github.com/ebiggers/libdeflate) by Eric Biggers."
+  ]
+ },
+ "yoke 0.8.4": {},
+ "zeno 0.3.3": {},
  "zerocopy 0.8.66": {
   "holders": [
    "Copyright 2018 The Fuchsia Authors",
@@ -267,6 +619,7 @@
    "Copyright 2025 The Fuchsia Authors"
   ]
  },
+ "zerofrom 0.1.8": {},
  "zlib-rs 0.6.9": {
   "from": [
    "src/adler32/avx2.rs: 32 bit horizontal sum, adapted from Agner Fog's vector library. [target_feature(enable = \"avx2\")]",

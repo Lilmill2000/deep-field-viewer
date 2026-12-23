@@ -43,6 +43,11 @@ pub fn for_saving(block: &[u8], no_location: bool) -> Option<Vec<u8>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Whether the records can be read, the first of them at least.
+pub fn is_sound(block: &[u8]) -> bool {
+    data_set(block).is_some()
+}
+
 /// The data set at the start of `data`: its record, its number and its length
 /// in all. None at the end, or where it isn't one or runs past it.
 fn data_set(data: &[u8]) -> Option<(u8, u8, usize)> {

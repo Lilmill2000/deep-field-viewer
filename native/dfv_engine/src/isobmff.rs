@@ -991,6 +991,8 @@ pub struct StillAv1<'a> {
     pub nclx: [u16; 3],
     /// The bytes of the Exif item, which follows the frame.
     pub exif: usize,
+    /// Those of XMP's, which follows that; 0: there is none.
+    pub xmp: usize,
 }
 
 /// The file up to the frame. None when the file would pass 4 GB.
@@ -1021,12 +1023,15 @@ pub fn still_av1(p: &StillAv1) -> Option<Vec<u8>> {
             &full(b"pixi", 0, 0, &[&[3, 8, 8, 8]]),
         ],
     );
+    let of_xmp = |what: Vec<u8>| if p.xmp > 0 { what } else { Vec::new() };
+    let items = if p.xmp > 0 { 3 } else { 2 };
     // Item 1 has all four, the first of them essential.
     let of_item = full(b"ipma", 0, 0, &[&1u32.to_be_bytes(), &[0, 1, 4, 0x81, 2, 3, 4]]);
     let meta = |at: u32| {
         let part = |id: u8, at: u32, size: usize| {
             [&[0, id, 0, 0][..], &at.to_be_bytes(), &[0, 1, 0, 0, 0, 0], &(size as u32).to_be_bytes()].concat()
         };
+        let exif = at.wrapping_add(p.frame.len() as u32);
         full(
             b"meta",
             0,
@@ -1034,24 +1039,40 @@ pub fn still_av1(p: &StillAv1) -> Option<Vec<u8>> {
             &[
                 &full(b"hdlr", 0, 0, &[&[0; 4], b"pict", &[0; 13]]),
                 // Places and sizes of 4 bytes: an item's own, its one part's in it.
-                &full(b"iloc", 0, 0, &[&[0x44, 0x40, 0, 2], &part(1, at, p.frame.len()), &part(2, at.wrapping_add(p.frame.len() as u32), p.exif)]),
-                // (The Exif item is hidden.)
+                &full(
+                    b"iloc",
+                    0,
+                    0,
+                    &[
+                        &[0x44, 0x40, 0, items],
+                        &part(1, at, p.frame.len()),
+                        &part(2, exif, p.exif),
+                        &of_xmp(part(3, exif.wrapping_add(p.exif as u32), p.xmp)),
+                    ],
+                ),
+                // (The Exif item is hidden, and so is XMP's.)
                 &full(
                     b"iinf",
                     0,
                     0,
-                    &[&[0, 2], &full(b"infe", 2, 0, &[&[0, 1, 0, 0], b"av01", &[0]]), &full(b"infe", 2, 1, &[&[0, 2, 0, 0], b"Exif", &[0]])],
+                    &[
+                        &[0, items],
+                        &full(b"infe", 2, 0, &[&[0, 1, 0, 0], b"av01", &[0]]),
+                        &full(b"infe", 2, 1, &[&[0, 2, 0, 0], b"Exif", &[0]]),
+                        &of_xmp(full(b"infe", 2, 1, &[&[0, 3, 0, 0], b"mime", &[0], b"application/rdf+xml\0"])),
+                    ],
                 ),
                 &full(b"pitm", 0, 0, &[&[0, 1]]),
                 &boxed(b"iprp", &[&properties, &of_item]),
-                &full(b"iref", 0, 0, &[&boxed(b"cdsc", &[&[0, 2, 0, 1, 0, 1]])]),
+                &full(b"iref", 0, 0, &[&boxed(b"cdsc", &[&[0, 2, 0, 1, 0, 1]]), &of_xmp(boxed(b"cdsc", &[&[0, 3, 0, 1, 0, 1]]))]),
             ],
         )
     };
+    let data = p.frame.len() + p.exif + p.xmp;
     let start = boxed(b"ftyp", &[b"avif", &[0; 4], b"mif1", b"avif", b"miaf"]);
     let at = start.len() + meta(0).len() + 8;
-    u32::try_from(at as u64 + p.frame.len() as u64 + p.exif as u64).ok()?;
-    let data = ((8 + p.frame.len() + p.exif) as u32).to_be_bytes();
+    u32::try_from(at as u64 + data as u64).ok()?;
+    let data = ((8 + data) as u32).to_be_bytes();
     Some([start, meta(at as u32), data.to_vec(), b"mdat".to_vec()].concat())
 }
 

@@ -981,6 +981,10 @@ impl App {
 
     pub(super) fn on_size(&mut self) -> bool {
         if !self.frame_made {
+            #[cfg(any(test, not(windows)))]
+            if let (Some(f), (w @ 1.., h @ 1..)) = (&self.first, self.win.client()) {
+                f.aim(first::Target { w, h, dpi: self.dpi() });
+            }
             return false;
         }
         let (w, h) = self.win.client();

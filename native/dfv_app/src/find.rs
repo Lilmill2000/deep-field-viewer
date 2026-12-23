@@ -621,7 +621,7 @@ mod tests {
     #[test]
     fn deep_folders_and_names_that_end_in_a_dot() {
         let dir = scratch("deep", &["in/z/z.jpg"]);
-        let deep = if cfg!(target_os = "macos") { 400 } else { 600 }; // (A path there has 1,024 bytes at most.)
+        let deep = 600;
         let mut at = dir.join("in");
         for _ in 0..deep {
             at.push("d");
@@ -696,12 +696,10 @@ mod tests {
         }
         // (The folder twice, too.)
         let found = look(&dir, &["in", "in", "in/k.jpg"], false, "o").1.pictures;
-        // (A Mac's file system takes the Kelvin sign for a K, and a K for a k.)
-        let kelvin = std::fs::read_dir(dir.join("in")).unwrap().count() - names.len() - 1;
-        assert_eq!(found.len(), names.len() + 1 + kelvin, "{found:?}");
+        assert_eq!(found.len(), names.len() + 2, "{found:?}");
         assert!(names.iter().all(|n| found.iter().any(|p| p.path.file_name() == Some(n))));
         let other = look(&dir, &["in/k.jpg", "in/K.jpg", "in"], false, "o").1.pictures;
-        let more = kelvin + if std::fs::exists(dir.join("in/K.jpg")).unwrap() { 1 } else { 2 };
+        let more = if std::fs::exists(dir.join("in/K.jpg")).unwrap() { 2 } else { 3 };
         assert_eq!(other.len(), names.len() + more, "{other:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -57,6 +57,13 @@ pub enum Align {
 }
 
 impl Font {
+    /// False when there is a better font to be had than when this was made
+    /// (`os::text_linux`, whose answer may come late).
+    #[cfg(not(target_os = "linux"))]
+    pub fn is_current(&self) -> bool {
+        true
+    }
+
     /// `s` cut to `width` device px as Qt's `elidedText(ElideRight)` cuts
     /// it: `s` itself when it fits, else the longest start of it that fits
     /// with `…` (U+2026) after it (or `…` alone). GDI's own `DT_END_ELLIPSIS`

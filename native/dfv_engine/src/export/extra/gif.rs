@@ -14,6 +14,7 @@ use super::quant::{each, lock, Counted, Image, Palette};
 use super::{io_refusal, Out, Page};
 use crate::export::formats::{check_size, save};
 use crate::export::Refusal;
+use crate::meta::wrap;
 
 pub const READY: bool = true;
 
@@ -37,6 +38,10 @@ pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
     let pixels = palette.draw(&image, page.threads, page.cancel, &|rows| first(0.16 + 0.84 * rows as f64 / image.h as f64))?;
     let palette = palette.drawn(); // (and those 2 MB the LZW)
     head(&palette, image.w, image.h, out).map_err(io_refusal)?;
+    if let Some(xmp) = &page.meta.xmp {
+        let (before, behind) = &wrap::GIF_XMP;
+        [&before[..], xmp, behind].iter().try_for_each(|part| out.write_all(part)).map_err(io_refusal)?;
+    }
     frame(page, &palette, &pixels, image.w, image.h, out)?;
     out.write_all(&[0x3B]).map_err(io_refusal)
 }

@@ -28,6 +28,11 @@ const PIECE: usize = 256 << 10;
 /// `len` bytes of `file`, mapped to be read; None when it can't be mapped
 /// (it is then read). To be given back with `unmap`.
 pub fn map(file: &File, len: usize) -> Option<*const u8> {
+    map_ahead(file, len, AHEAD)
+}
+
+/// As `map`; the system is asked for `ahead` bytes at once, from the start.
+pub fn map_ahead(file: &File, len: usize, ahead: usize) -> Option<*const u8> {
     guard();
     // Read-only, so the two kinds show the same. Some of Linux' network file
     // systems map only privately; macOS puts a layer of its own under that.
@@ -40,7 +45,7 @@ pub fn map(file: &File, len: usize) -> Option<*const u8> {
     if ptr == libc::MAP_FAILED {
         return None;
     }
-    for at in (0..len.min(AHEAD)).step_by(PIECE) {
+    for at in (0..len.min(ahead)).step_by(PIECE) {
         // SAFETY: a part of the mapping just made; only advice.
         unsafe { libc::madvise(ptr.byte_add(at), PIECE.min(len - at), libc::MADV_WILLNEED) };
     }

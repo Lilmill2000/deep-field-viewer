@@ -73,7 +73,7 @@ impl Order {
         (at + 2..).step_by(12).find(|&e| out[e..e + 2] == self.n16(tag)).unwrap() + 8
     }
 
-    fn patch(self, out: &mut [u8], at: usize, tag: u16, value: usize) {
+    pub fn patch(self, out: &mut [u8], at: usize, tag: u16, value: usize) {
         let f = self.field(out, at, tag);
         out[f..f + 4].copy_from_slice(&self.n32(value as u32));
     }
@@ -195,7 +195,18 @@ pub fn found_in(data: &[u8], what: &[u8]) -> bool {
 }
 
 pub fn places_in(data: &[u8]) -> Vec<String> {
-    traces().iter().filter(|t| found_in(data, t)).map(|t| String::from_utf8_lossy(t).into_owned()).collect()
+    let mut left = traces();
+    let mut found = Vec::new();
+    // (In one go: a saved picture has millions of bytes.)
+    let mut begins = [false; 256];
+    left.iter().for_each(|t| begins[t[0] as usize] = true);
+    for at in (0..data.len()).filter(|&i| begins[data[i] as usize]) {
+        while let Some(i) = left.iter().position(|t| data[at..].starts_with(t)) {
+            found.push(String::from_utf8_lossy(&left.swap_remove(i)).into_owned());
+        }
+    }
+    found.sort();
+    found
 }
 
 /// Six cameras, three in each byte order, each with its maker's kind of note.

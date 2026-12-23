@@ -30,6 +30,7 @@ use crate::export::progress::Told;
 use crate::export::webp::{exif, no_memory, Shared, Tags};
 use crate::export::{target, Refusal};
 use crate::isobmff::{still_av1, StillAv1};
+use crate::meta::wrap;
 use crate::{jxl, work};
 
 /// libaom's `cq-level` for a quality of 0 to 100 (tune IQ), as Python's libheif
@@ -168,9 +169,9 @@ pub(super) fn encode(
 
 /// The file round the frame.
 fn file(out: &mut dyn Out, frame: &[u8], w: u32, h: u32, settings: Settings, tags: Tags) -> Result<(), Stop> {
-    let mut item = [0; 190];
-    item[..10].copy_from_slice(b"\0\0\0\x06Exif\0\0");
-    item[10..].copy_from_slice(&exif(w, h, tags.ppi));
+    let own = exif(w, h, tags.ppi);
+    let exif = tags.meta.exif.as_deref().unwrap_or(&own);
+    let xmp = tags.meta.xmp.as_deref().unwrap_or_default();
     let head = still_av1(&StillAv1 {
         width: w,
         height: h,
@@ -178,12 +179,14 @@ fn file(out: &mut dyn Out, frame: &[u8], w: u32, h: u32, settings: Settings, tag
         icc: tags.icc,
         // BT.709's primaries, sRGB's curve; the colours as they are, or JPEG's YUV.
         nclx: [1, 13, if settings.lossless { 0 } else { 6 }],
-        exif: item.len(),
+        exif: wrap::HEIF_EXIF.len() + exif.len(),
+        xmp: xmp.len(),
     })
     .ok_or_else(|| Stop::Words(Error::value(TOO_BIG)))?;
-    out.write_all(&head).map_err(Stop::Io)?;
-    out.write_all(frame).map_err(Stop::Io)?;
-    out.write_all(&item).map_err(Stop::Io)
+    for part in [&head, frame, wrap::HEIF_EXIF, exif, xmp] {
+        out.write_all(part).map_err(Stop::Io)?;
+    }
+    Ok(())
 }
 
 const TOO_BIG: &str = "This picture is too big for one AVIF file. Save a smaller size, or use TIFF.";

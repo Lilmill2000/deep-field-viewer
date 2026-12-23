@@ -104,6 +104,18 @@ impl App {
         }
     }
 
+    /// There is another font now: the system's answer came after the first words
+    /// were drawn without it.
+    #[cfg(target_os = "linux")]
+    pub(super) fn font_came(&mut self) {
+        if self.picture.is_none() {
+            self.redraw();
+            self.draw_empty_canvas();
+        }
+        self.refresh_chrome(false);
+        self.fit_bar();
+    }
+
     /// The message (`say`).
     pub(super) fn say(&mut self, text: String) {
         self.chrome.texts.msg = text;

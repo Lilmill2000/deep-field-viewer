@@ -43,6 +43,11 @@ pub fn opt_str(s: Option<&str>) -> String {
     s.map_or_else(|| "null".into(), str)
 }
 
+/// A list of strings.
+pub fn strs(all: impl Iterator<Item = String>) -> String {
+    format!("[{}]", all.map(|s| str(&s)).collect::<Vec<_>>().join(","))
+}
+
 /// A number with 3 decimals, or null when there is none (engine_bench's `json_num`).
 pub fn ms(x: Option<f64>) -> String {
     match x {
@@ -91,6 +96,7 @@ mod tests {
     fn strings_are_escaped() {
         assert_eq!(str("a\"b\\c\nd\u{1}é"), "\"a\\\"b\\\\c\\nd\\u0001é\"");
         assert_eq!(opt_str(None), "null");
+        assert_eq!((strs([].into_iter()), strs(["a\"".into(), "b".into()].into_iter())), ("[]".into(), "[\"a\\\"\",\"b\"]".into()));
         assert_eq!(path(Path::new("a\"\u{1F600}\t.png")), "\"a\\\"\u{1F600}\\t.png\"");
         #[cfg(windows)]
         let (odd, want) = (std::os::windows::ffi::OsStringExt::from_wide(&[0x61, 0xD800, 0x62]), "\"a\\ud800b\"");
