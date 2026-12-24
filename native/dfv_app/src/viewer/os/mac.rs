@@ -35,8 +35,8 @@ pub enum Heard {
     Full { window: usize, on: bool, there: bool },
     /// A window has gone into the Dock or come out of it, or the whole program is
     /// hidden or shown again (`is_away`). AppKit says that another window covers one,
-    /// but not on every Mac that one is in the Dock.
-    Away,
+    /// but not on every Mac that one is in the Dock. `there`: that has been done.
+    Away { there: bool },
 }
 
 /// Who hears it, on the main thread; the answer counts for `Quit` alone.
@@ -129,8 +129,10 @@ extern "C" fn full(_: Id, _: Id, told: Id) {
     }
 }
 
-extern "C" fn away(_: Id, _: Id, _told: Id) {
-    hear(Heard::Away);
+extern "C" fn away(_: Id, _: Id, told: Id) {
+    // SAFETY: AppKit's notification, for the length of this call, and its name.
+    let there = unsafe { !send!(send!(told, c"name"; Id), c"isEqualToString:", NSWindowWillMiniaturizeNotification => Id; bool) };
+    hear(Heard::Away { there });
 }
 
 extern "C" fn yes(_: Id, _: Id, _app: Id) -> bool {
@@ -265,7 +267,7 @@ pub fn start(hears: fn(Heard) -> bool) -> bool {
         for (name, ..) in full_names() {
             send!(told, c"addObserver:selector:name:object:", ours => Id, selector(c"dfvFull:") => Id, name => Id, any => Id; ());
         }
-        // (Looked at a moment after each, when it is so; a slow Mac takes its time from "will" to "did".)
+        // (GitHub's Intel Mac never comes from "will" to "did".)
         for name in [
             NSWindowWillMiniaturizeNotification,
             NSWindowDidMiniaturizeNotification,

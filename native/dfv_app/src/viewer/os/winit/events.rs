@@ -312,7 +312,7 @@ impl Handler {
             WindowEvent::Occluded(hidden) => {
                 state(win, |s| s.covered = hidden);
                 #[cfg(target_os = "macos")]
-                window::look(win);
+                window::look(win, None);
             }
             WindowEvent::Focused(front) => {
                 state(win, |s| s.front = front);
@@ -769,6 +769,8 @@ fn turn(win: Win) -> bool {
     if !second(win) && system::turn() || window::full_late(win) {
         return true;
     }
+    #[cfg(target_os = "macos")]
+    window::look_late(win);
     // (And a picture of that size at once: the next size may be there already.)
     if settled(win) {
         paint(win);

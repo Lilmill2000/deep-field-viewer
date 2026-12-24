@@ -90,6 +90,8 @@ pub(super) struct State {
     pub(super) put_away: bool,
     /// It is in the Dock, or hidden with the whole program (macOS: `mac::is_away`).
     pub(super) in_dock: bool,
+    /// AppKit hasn't said that it is there, or back: when to look again.
+    look_by: Option<Instant>,
     /// The viewer has been told: its client area is (0, 0), as Windows has it for a
     /// minimised window. (By that a film rests.)
     away: bool,
@@ -135,7 +137,7 @@ impl State {
     /// When something of its own is due next.
     pub(super) fn next(&self) -> Option<Instant> {
         let timers = self.timers.iter().map(|t| t.2);
-        timers.chain(self.size.by()).chain(self.shown_by.map(|t| t.0)).chain(self.unwanted()).chain(self.full_by).min()
+        timers.chain(self.size.by()).chain(self.shown_by.map(|t| t.0)).chain(self.unwanted()).chain(self.full_by).chain(self.look_by).min()
     }
 }
 
@@ -309,11 +311,24 @@ pub(super) fn look(win: Win) {
     state(win, |s| s.put_away = gone);
 }
 
-/// Whether AppKit has it in the Dock, or the program hidden.
+/// Whether AppKit has it in the Dock, or the program hidden. `sure`: AppKit has said that
+/// it is done; if not, it is looked at again until it is back, or that comes. (None: as before.)
 #[cfg(target_os = "macos")]
-pub(super) fn look(win: Win) {
+pub(super) fn look(win: Win, sure: Option<bool>) {
     let away = ns_window(win).is_some_and(super::super::mac::is_away);
-    state(win, |s| s.in_dock = away);
+    state(win, |s| {
+        s.in_dock = away;
+        let again = away && !sure.unwrap_or(s.look_by.is_none());
+        s.look_by = again.then(|| Instant::now() + Duration::from_millis(250));
+    });
+}
+
+/// (`look`, when it is time.)
+#[cfg(target_os = "macos")]
+pub(super) fn look_late(win: Win) {
+    if state(win, |s| s.look_by.is_some_and(|t| Instant::now() >= t)) == Some(true) {
+        look(win, None);
+    }
 }
 
 /// How long an X11 window manager may take to show a window until it is asked again.

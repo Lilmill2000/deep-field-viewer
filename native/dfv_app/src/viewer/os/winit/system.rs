@@ -55,7 +55,7 @@ pub(super) fn turn() -> bool {
         if disabled {
             a.retain(|h| !matches!(h, Heard::Open | Heard::SaveAs));
         }
-        let at = a.iter().position(|h| !disabled || matches!(h, Heard::Full { .. } | Heard::Away))?;
+        let at = a.iter().position(|h| !disabled || matches!(h, Heard::Full { .. } | Heard::Away { .. }))?;
         a.remove(at)
     });
     match next {
@@ -74,7 +74,7 @@ pub(super) fn turn() -> bool {
                 window::full_told(FIRST, on, there);
             }
         }
-        Some(Heard::Away) => window::look(FIRST),
+        Some(Heard::Away { there }) => window::look(FIRST, Some(there)),
         Some(Heard::Quit) => {}
     }
     true
@@ -89,7 +89,7 @@ fn press(letter: char) {
 fn seen() {
     if let Some(w) = window::window(FIRST).filter(|w| w.is_minimized() == Some(true)) {
         w.set_minimized(false);
-        window::look(FIRST);
+        window::look(FIRST, Some(false));
     }
 }
 
