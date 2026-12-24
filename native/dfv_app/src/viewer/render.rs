@@ -136,6 +136,13 @@ impl BackBuffer {
         unsafe { std::slice::from_raw_parts_mut(self.bits, self.stride() * self.h as usize) }
     }
 
+    /// The same, only to read.
+    #[cfg(not(windows))]
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: as in `pixels`; nobody writes while this is borrowed.
+        unsafe { std::slice::from_raw_parts(self.bits, self.stride() * self.h as usize) }
+    }
+
     /// Fill a rectangle (clipped to the buffer) with one colour.
     pub fn fill(&mut self, r: Rect, c: [u8; 3]) {
         let (x0, y0) = (r.x.max(0), r.y.max(0));
@@ -450,7 +457,7 @@ fn drawing(workers: usize, pieces: usize) -> usize {
 }
 
 /// `row(y)` for each y below `rows`, once, on up to `workers` threads.
-fn in_rows(rows: usize, workers: usize, row: &(dyn Fn(usize) + Sync)) {
+pub fn in_rows(rows: usize, workers: usize, row: &(dyn Fn(usize) + Sync)) {
     let next = AtomicUsize::new(0);
     const ROWS: usize = 16;
     let chunks = rows.div_ceil(ROWS);
@@ -987,6 +994,63 @@ pub fn draw_coarse(
     draw_canvas_with(&src, &lv, out, out_stride, canvas, (0, cols), todo, drawn, workers, colour);
 }
 
+/// The canvas of `old` (its place, its view) as `now`, another place and view of the
+/// same picture, has it, written into the canvas of `out`: each pixel from its four
+/// neighbours, and the canvas's colour where the old one had nothing. It stands in for
+/// what takes long to draw, for a moment. Gives the part of the canvas (from its own
+/// corner) that the old one had.
+pub fn stretch(old: (&mut BackBuffer, Rect, &View), out: &mut BackBuffer, now: (Rect, &View), workers: usize) -> Rect {
+    let ((from, was, v0), (canvas, v)) = (old, now);
+    let (stride0, stride) = (from.stride(), out.stride());
+    let (was, canvas) = (inside(was, from), inside(canvas, out));
+    let (w0, h0) = (was.w as usize, was.h as usize);
+    // A pixel's two neighbours one way: the first, and the second's share of 256.
+    let near = |at: i32, len: i32, c: f64, c0: f64, len0: usize| {
+        let p = ((at as f64 + 0.5 - len as f64 / 2.0) / v.zoom + c - c0) * v0.zoom + len0 as f64 / 2.0 - 0.5;
+        let first = p.clamp(0.0, len0.saturating_sub(2) as f64) as usize;
+        let share = p - first as f64;
+        ((-1.0..=2.0).contains(&share) && len0 > 1).then(|| (first, (share.clamp(0.0, 1.0) * 256.0).round() as u32))
+    };
+    let across: Vec<_> = (0..canvas.w).map(|x| near(x, canvas.w, v.cx, v0.cx, w0)).collect();
+    let x0 = across.iter().position(|a| a.is_some()).unwrap_or(across.len());
+    let across: Vec<(usize, u32)> = across.into_iter().flatten().collect();
+    let down: Vec<_> = (0..canvas.h).map(|y| near(y, canvas.h, v.cy, v0.cy, h0).filter(|_| !across.is_empty())).collect();
+    let empty = [CANVAS[2], CANVAS[1], CANVAS[0], 0];
+    let pixels: &[u8] = from.pixels();
+    let base = out.pixels().as_mut_ptr() as usize;
+    in_rows(canvas.h as usize, workers, &|y| {
+        let at = (canvas.y as usize + y) * stride + canvas.x as usize * 4;
+        // SAFETY: this row's part of the canvas, which lies in the buffer (`inside`);
+        // each row is one task's only.
+        let row = unsafe { std::slice::from_raw_parts_mut((base + at) as *mut u8, canvas.w as usize * 4) };
+        let (left, rest) = row.split_at_mut(if down[y].is_some() { x0 * 4 } else { 0 });
+        let (to, right) = rest.split_at_mut(if down[y].is_some() { across.len() * 4 } else { 0 });
+        for px in left.chunks_exact_mut(4).chain(right.chunks_exact_mut(4)) {
+            px.copy_from_slice(&empty);
+        }
+        let Some((j, f)) = down[y] else { return };
+        let line = |j: usize| &pixels[(was.y as usize + j) * stride0 + was.x as usize * 4..][..w0 * 4];
+        let between: Vec<u8> = line(j).iter().zip(line(j + 1)).map(|(a, b)| ((*a as u32 * (256 - f) + *b as u32 * f + 128) >> 8) as u8).collect();
+        for (to, &(i, f)) in to.chunks_exact_mut(4).zip(&across) {
+            let two = u64::from_le_bytes(between[i * 4..i * 4 + 8].try_into().unwrap());
+            // (Two of a pixel's four bytes at a time.)
+            let mix = |shift: u32| {
+                let (a, b) = ((two >> shift) as u32 & 0xff00ff, (two >> (shift + 32)) as u32 & 0xff00ff);
+                ((a * (256 - f) + b * f + 0x800080) >> 8) & 0xff00ff
+            };
+            to.copy_from_slice(&(mix(0) | mix(8) << 8).to_le_bytes());
+        }
+    });
+    let y0 = down.iter().position(|d| d.is_some()).unwrap_or(0);
+    Rect { x: x0 as i32, y: y0 as i32, w: across.len() as i32, h: down.iter().flatten().count() as i32 }
+}
+
+/// `r` as far as it lies in `buf`.
+fn inside(r: Rect, buf: &BackBuffer) -> Rect {
+    let (x, y) = (r.x.clamp(0, buf.w), r.y.clamp(0, buf.h));
+    Rect { x, y, w: (r.x + r.w).clamp(x, buf.w) - x, h: (r.y + r.h).clamp(y, buf.h) - y }
+}
+
 /// A canvas row not filled (`fill_rows`'s `from`).
 pub const NOT_FILLED: u32 = u32::MAX;
 
@@ -1439,6 +1503,53 @@ fn draw_pixels(cols: &Columns, of: Made, h: u32, (rows, stride): (&[u8], usize),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_canvas_is_stretched_to_another_place() {
+        let none = [CANVAS[2], CANVAS[1], CANVAS[0], 0];
+        let was = Rect { x: 0, y: 10, w: 260, h: 100 };
+        // 800 x 300 pixels at a quarter, with the canvas around them: a ramp each way.
+        let v0 = View { zoom: 0.25, cx: 400.0, cy: 150.0, fitted: true };
+        let ramp = |v: &View, c: Rect, x: i32, y: i32| {
+            let (ix, iy) = v.to_image((x - c.x) as f64 + 0.5, (y - c.y) as f64 + 0.5, c.w as f64, c.h as f64);
+            let inside = (0.0..800.0).contains(&ix) && (0.0..300.0).contains(&iy);
+            if inside { [(ix / 4.0) as u8, (iy / 2.0) as u8, 77, 0] } else { none }
+        };
+        let mut old = BackBuffer::new(260, 120).unwrap();
+        for (i, px) in old.pixels().chunks_exact_mut(4).enumerate() {
+            let (x, y) = ((i % 260) as i32, (i / 260) as i32);
+            px.copy_from_slice(&if (10..110).contains(&y) { ramp(&v0, was, x, y) } else { [200; 4] });
+        }
+        // Beside a panel, fitted again; larger; only moved, at one size; and with
+        // columns that the old canvas hadn't.
+        for (c, zoom, cx) in [(180, 0.2, 400.0), (260, 0.3, 400.0), (180, 0.25, 400.0), (260, 0.25, 700.0)] {
+            let (c, v) = (Rect { w: c, ..was }, View { zoom, cx, ..v0 });
+            for workers in [1, 3] {
+                let mut out = BackBuffer::new(260, 120).unwrap();
+                out.pixels().fill(9);
+                stretch((&mut old, was, &v0), &mut out, (c, &v), workers);
+                let (mut same, mut far) = (0, 0);
+                for (i, px) in out.pixels().chunks_exact(4).enumerate() {
+                    let (x, y) = ((i % 260) as i32, (i / 260) as i32);
+                    if !(10..110).contains(&y) || x >= c.w {
+                        assert_eq!(px, [9; 4], "beside the canvas: {x} {y}");
+                        continue;
+                    }
+                    let near = px.iter().zip(&ramp(&v, c, x, y)).all(|(a, b)| a.abs_diff(*b) <= 2);
+                    (same, far) = (same + near as u32, far + !near as u32);
+                }
+                // (At the picture's edge, two pixels wide, the two mix.)
+                let edge = 2.0 * 2.0 * (800.0 + 300.0) * zoom;
+                assert!((far as f64) < edge && same > 15_000, "{zoom}: {same} {far}");
+            }
+        }
+        // A place far off, and canvases of no use: the canvas's colour, nothing wrong.
+        for (was, c, cx) in [(was, was, 9000.0), (Rect { w: 1, ..was }, was, 400.0), (Rect::default(), was, 400.0), (was, Rect { w: 900, h: 900, ..was }, 400.0)] {
+            let mut out = BackBuffer::new(260, 120).unwrap();
+            stretch((&mut old, was, &v0), &mut out, (c, &View { cx, ..v0 }), 1);
+            assert!(c.w == 900 || out.copy_rect(c).chunks_exact(4).all(|px| px == none));
+        }
+    }
 
     #[test]
     fn nearest_row_fill() {
@@ -1942,7 +2053,7 @@ mod tests {
     /// carina.png fitted into a 1920 x 1018 canvas. Needs the corpus:
     ///     cargo test -p dfv_app --release -- --ignored --nocapture measure_resamplers
     #[test]
-    #[ignore = "a measurement"]
+    #[ignore]
     fn measure_resamplers() {
         use std::time::Instant;
         let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dfv-bench-data/corpus");

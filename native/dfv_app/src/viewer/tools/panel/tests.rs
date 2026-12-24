@@ -672,8 +672,9 @@ fn what_goes_on_outside_decides_what_can_be_done() {
     assert_eq!((rig.says(id::PICTURE), buttons(&rig), rig.panel.now.crop.is_none()), (words::NO_IMAGE, [false; 5], true));
 }
 
-/// What it says of a picture comes from the file's own header; while a RAW file is
-/// shown by its JPEG for now, nothing can be saved.
+/// What it says of a picture comes from the file's own header. A RAW file that is
+/// shown by its JPEG for now has no size yet, and no box; Export and Preview wait
+/// for the picture itself, so they are on.
 #[test]
 fn a_picture_as_the_viewer_gives_it() {
     let dir = std::env::temp_dir().join(format!("dfv-panel-{}", std::process::id()));
@@ -683,13 +684,16 @@ fn a_picture_as_the_viewer_gives_it() {
     let store = Arc::new(Store::open(&file, Budget::now()).unwrap());
     let frame = Arc::new(Frame::new(5, 3).unwrap());
     let mut rig = Rig::new(96, 1.0, 860.0, boxes);
-    for (stand_in, saves) in [(StandIn::ForNow, false), (StandIn::ForGood, true), (StandIn::ForNow, false), (StandIn::No, true)] {
+    rig.panel.model.cropping = true;
+    for (stand_in, known) in [(StandIn::ForNow, false), (StandIn::ForGood, true), (StandIn::ForNow, false), (StandIn::No, true)] {
         rig.picture = Some((store.clone(), frame.clone(), stand_in));
         rig.does(|p, d| p.news(if stand_in == StandIn::ForGood { News::StandIn } else { News::Picture }, d));
         let of = Picture { name: "Gr\u{fc}\u{df}e \u{1f600}.png".into(), size: (5, 3), bits: 8, profile: None, shown_as_srgb: false };
-        assert_eq!((rig.panel.now.picture.as_ref(), rig.on(id::EXPORT_NOW), rig.on(id::PREVIEW)), (Some(&of), saves, saves), "{stand_in:?}");
+        assert_eq!((rig.panel.now.picture.as_ref(), rig.on(id::EXPORT_NOW), rig.on(id::PREVIEW)), (Some(&of), true, true), "{stand_in:?}");
+        assert_eq!((rig.panel.now.crop.is_some(), rig.says(id::OUTPUT).is_empty(), rig.panel.wishes()), (known, !known, vec![Wish::Crop]), "{stand_in:?}");
+        let says = if known { "Gr\u{fc}\u{df}e \u{1f600}.png\n5 \u{d7} 3 px\nno colour profile" } else { "Gr\u{fc}\u{df}e \u{1f600}.png" };
+        assert_eq!(rig.says(id::PICTURE), says);
     }
-    assert_eq!(rig.says(id::PICTURE), "Gr\u{fc}\u{df}e \u{1f600}.png\n5 \u{d7} 3 px\nno colour profile");
     drop((rig, store));
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -554,8 +554,7 @@ impl App {
             Err(e) => {
                 let mut req = req;
                 if o.raw == opener::Raw::Real {
-                    // The preview stays (with its chip); what waited for the RAW data won't come.
-                    self.raw_wait = None;
+                    // The preview stays (with its chip).
                     if let Some(p) = self.picture.as_mut() {
                         p.real_failed = true;
                     }
@@ -822,7 +821,11 @@ impl App {
     /// `tick`'s end of a load (2081-2104).
     pub(super) fn on_loaded(&mut self, token: u64) -> bool {
         let Some(p) = &self.picture else { return false };
-        if p.token != token || self.loaded.is_some() {
+        if p.token != token {
+            return false;
+        }
+        if self.loaded.is_some() {
+            self.refresh_chrome(false); // (Told once more: its pages are counted.)
             return false;
         }
         let Some(&(decode_done, decode_ms)) = p.times.get() else { return false };
@@ -890,12 +893,7 @@ impl App {
             self.write_preview();
             self.start_prefetch();
         }
-        if let Some(act) = self.raw_wait.take() {
-            // The RAW data is in: what waited for it (§12b).
-            self.raw_waits_done += 1;
-            self.act(act);
-        }
-        // C or Ctrl+S pressed while the picture was still coming (§13.1 step 2).
+        // A hand-off asked for while the picture was still coming (§13.1 step 2).
         self.tool_wait_check();
         if !self.frame_made {
             return self.first_frame();

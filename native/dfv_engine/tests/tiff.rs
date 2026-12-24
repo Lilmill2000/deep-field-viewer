@@ -100,8 +100,23 @@ fn scratch(tag: &str) -> PathBuf {
 fn every_tiff_fixture_is_pythons() {
     // raw_like.nef is a camera RAW to both, refused in other words here
     // (P6-F10: `a_camera_named_tiff_is_a_raw_and_a_plain_one_is_read`).
-    let list: Vec<_> = tiff_fixtures().into_iter().filter(|(n, _)| n != "raw_like.nef").collect();
+    let mut list: Vec<_> = tiff_fixtures().into_iter().filter(|(n, _)| n != "raw_like.nef").collect();
+    // Rows are missing here, and Python doesn't say it, or says that the whole
+    // picture could still be read (P6-F6's review).
+    let lost = [
+        "tif_strip_short.tif", "tif_count_zero.tif", "tif_count_first_zero.tif", "tif_lzma_strips300_hole.tif",
+        "tif_lzma_strips300_i16_hole.tif", "tif_lzma_strips300_f32_rgba_hole.tif",
+    ];
+    for name in lost {
+        let Some((_, Json::Map(e))) = list.iter_mut().find(|(n, _)| n == name) else { panic!("{name}") };
+        e.insert("warning".into(), Json::Str(messages::DAMAGED_PART.into()));
+    }
     let read = fixture::check_all(&list, Kind::Tiff, |name| {
+        // Four inks libvips brings to RGB by a profile (InkSet 2 says the inks are others, shown as they are).
+        let how = list.iter().find(|(n, _)| n == name).and_then(|(_, e)| e.get("how").and_then(|h| h.str()));
+        if name.starts_with("tif_cmyk") && !name.contains("inkset2") && how == Some("TIFF via libvips") {
+            return Want::Inks;
+        }
         Want::Python { tolerance: if jpeg_fixture(name) { 2 } else { 0 } }
     });
     for must in [
@@ -519,17 +534,17 @@ fn a_damaged_strip_names_its_rows_and_a_damaged_first_strip_goes_to_libvips() {
 
 #[test]
 fn what_is_not_read_yet_is_not_yet_not_damaged() {
-    // WebP inside (Python: imagecodecs): needs_fallback, with the reason,
+    // LERC inside (Python: imagecodecs): needs_fallback, with the reason,
     // never the TIFF rule's "can't be opened".
     let tmp = scratch("later");
     for name in ["tif_zstd_strips.tif", "tif_zstd_tall_strip.tif"] {
         let path = tmp.join(name);
-        fs::write(&path, fixture::said_to_be_webp(&fs::read(fixtures().join(name)).unwrap())).unwrap();
+        fs::write(&path, fixture::said_to_be_lerc(&fs::read(fixtures().join(name)).unwrap())).unwrap();
         let e = Store::open(&path, PLENTY).err().unwrap();
         assert!(e.needs_fallback, "{name}");
         assert_eq!(e.kind, ErrorKind::Unreadable, "{name}");
         assert_eq!(e.reason, messages::unreadable_kind(Some("TIFF")), "{name}");
-        assert!(e.to_string().contains("compression 50001 (webp)"), "{name}: {e}");
+        assert!(e.to_string().contains("compression 34887 (lerc)"), "{name}: {e}");
     }
     let _ = fs::remove_dir_all(&tmp);
 }

@@ -159,14 +159,14 @@ impl<'a> Parts<'a> {
         let from = (self.first + u as u32) * self.rows.unit;
         let upto = sh.min(from + self.rows.unit);
         if (x, w) == (0, sw) && (from, upto) == (y + a, y + b) {
-            self.rows.fill.fill(out, row, from, upto)?;
+            self.rows.fill.fill_or_stop(out, row, from, upto, self.cancel)?;
         } else {
             let whole = sw as usize * 3;
             let len = (upto - from) as usize * whole;
             let mut buf = Vec::new();
             buf.try_reserve_exact(len).map_err(|_| no_memory())?;
             buf.resize(len, 0);
-            self.rows.fill.fill(&mut buf, whole, from, upto)?;
+            self.rows.fill.fill_or_stop(&mut buf, whole, from, upto, self.cancel)?;
             let skip = (y + a - from) as usize * whole + x as usize * 3;
             for (to, from) in out.chunks_exact_mut(row).zip(buf[skip..].chunks(whole)) {
                 to.copy_from_slice(&from[..row]);

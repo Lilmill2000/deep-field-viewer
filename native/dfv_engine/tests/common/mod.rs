@@ -6,26 +6,6 @@
 
 use std::collections::BTreeMap;
 
-/// Windows on Arm, which translates this x86-64 program. It counts with 53 bits
-/// where an x86 processor has 64 for its own sine, cosine and logarithm, so the
-/// C library's are off by the last bit now and then, as on Linux and macOS.
-pub fn translated() -> bool {
-    #[cfg(windows)]
-    {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetCurrentProcess() -> isize;
-            fn IsWow64Process2(process: isize, runs_as: *mut u16, machine: *mut u16) -> i32;
-        }
-        const ARM64: u16 = 0xAA64;
-        let (mut runs_as, mut machine) = (0, 0);
-        // SAFETY: this process, and two places to write to.
-        return unsafe { IsWow64Process2(GetCurrentProcess(), &mut runs_as, &mut machine) } != 0 && machine == ARM64;
-    }
-    #[cfg(not(windows))]
-    false
-}
-
 // -- A small JSON reader (the crate has no JSON dependency) -----------------------
 
 #[derive(Clone, Debug, PartialEq)]
@@ -260,11 +240,21 @@ pub fn sha256(data: &[u8]) -> String {
 
 pub mod fixture {
     use super::{sha256, Json, Parser};
+    use dfv_engine::colour::cmyk::SAID;
     use dfv_engine::{Budget, Error, Kind, Outcome, Store};
     use std::fs;
     use std::path::{Path, PathBuf};
 
     pub const PLENTY: Budget = Budget { ram: 64 << 30, workers: 8 };
+
+    /// How many levels the pixels of a picture of inks (CMYK) that a colour
+    /// profile brings to RGB may be from Python's (P6-R6b, PHASE6_DESIGN 9.6).
+    /// `colour::cmyk` goes that way in one exact step from the published
+    /// standards; the libvips that Python uses goes it in rounded steps of its
+    /// own, and 174 of the 255 places where its 8-bit value changes lie more
+    /// than a tenth of a level from where the sRGB curve has them. This road
+    /// only: every other picture keeps the limit it has.
+    pub const INKS: u8 = 1;
 
     /// make.py's folder; `DFV_FIXTURES` names another (a trial run of
     /// make.py's makers into a scratch folder).
@@ -274,21 +264,6 @@ pub mod fixture {
         }
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("target").join("fixtures")
     }
-
-    /// Whether a fixture isn't here because a colour profile of Windows' own is in
-    /// it: such files aren't sent to other systems (fixture_values.py, P6-S5).
-    pub fn windows_own(path: &Path) -> bool {
-        let away = !cfg!(windows) && path.to_string_lossy().contains("windows_") && !path.exists();
-        if away {
-            println!("{}: Windows' own profile isn't on this machine: skipped", path.file_name().unwrap().to_string_lossy());
-        }
-        away
-    }
-
-    /// Damaged so that numbers far too large come out, and libjpeg-turbo makes
-    /// something else of those with NEON than with SSE2 (and with neither: seen on
-    /// Windows with JSIMD_FORCENONE=1, 85 of 2,745 pixels).
-    const BY_THE_CPU: &str = "jpeg_arith_cut60_eoi.jpg";
 
     /// make.py's `scrub`, on the engine's words: the fixtures folder (as
     /// Python's abspath, long_path and short_path give it, each also with `/`
@@ -353,12 +328,12 @@ pub mod fixture {
         out
     }
 
-    /// A TIFF of make.py's with ZSTD inside, as one with WebP: tag 259 says 50001.
-    pub fn said_to_be_webp(zstd: &[u8]) -> Vec<u8> {
+    /// A TIFF of make.py's with ZSTD inside, as one with LERC: tag 259 says 34887.
+    pub fn said_to_be_lerc(zstd: &[u8]) -> Vec<u8> {
         let mut data = zstd.to_vec();
         let entry = |value: u16| [&[3, 1, 3, 0, 1, 0, 0, 0][..], &value.to_le_bytes()].concat();
         let at = data.windows(10).position(|w| w == entry(50000)).expect("ZSTD inside");
-        data[at..at + 10].copy_from_slice(&entry(50001));
+        data[at..at + 10].copy_from_slice(&entry(34887));
         data
     }
 
@@ -374,6 +349,10 @@ pub mod fixture {
         /// As Python: the error text, or the pixels within `tolerance` levels
         /// (0: exact) and every fact.
         Python { tolerance: u8 },
+        /// As Python, for a picture of inks brought to RGB by a profile: the
+        /// pixels within `INKS`, and where Python warns of the profile the
+        /// engine does too, in words of its own (`colour::cmyk::SAID`).
+        Inks,
         /// Left for a later reader: needs_fallback, whatever Python did.
         Later,
         /// A variety this version does not read (PHASE5_DESIGN 4.10): the
@@ -392,6 +371,16 @@ pub mod fixture {
         match py {
             "WEBP via libvips" => "WebP",
             "AVIF via imagecodecs" => "AVIF",
+            "SGI via Pillow" => "SGI via this viewer's reader",
+            "SUN via Pillow" => "Sun raster via this viewer's reader",
+            "MSP via Pillow" => "MSP via this viewer's reader",
+            "DCX via Pillow" => "DCX via this viewer's reader",
+            "XBM via Pillow" => "XBM via this viewer's reader",
+            "XPM via Pillow" => "XPM via this viewer's reader",
+            "ICNS via Pillow" => "ICNS via this viewer's reader",
+            "BLP via Pillow" => "BLP via this viewer's reader",
+            "IM via Pillow" => "IM via this viewer's reader",
+            "PCD via Pillow" => "Photo CD via this viewer's reader",
             other => other,
         }
     }
@@ -427,8 +416,12 @@ pub mod fixture {
                 return 0;
             }
             Want::Python { tolerance } => tolerance,
+            Want::Inks => INKS,
         };
-        assert_eq!(e.at("kind").str(), Some(kind.as_str()), "{name}: Python's kind");
+        let inks = matches!(want, Want::Inks);
+        // (Of the kinds that Pillow reads, Python knows only that.)
+        let theirs = e.at("kind").str();
+        assert!(theirs == Some(kind.as_str()) || theirs == Some("pillow"), "{name}: Python's kind {theirs:?}");
         if let Some(text) = e.at("error").str() {
             let err = match e.at("error_at").str() {
                 Some("open") => Store::open(&path, PLENTY).err().unwrap_or_else(|| panic!("{name} opened")),
@@ -458,7 +451,15 @@ pub mod fixture {
         if let Some(turn) = e.at("turn").num() {
             assert_eq!(h.turn as f64, turn, "{name}: turn");
         }
-        let warning = e.at("warning").str().map(|s| s.to_string());
+        let mut warning = e.at("warning").str().map(|s| s.to_string());
+        if inks {
+            assert!(how.ends_with(" via libvips"), "{name}: {how} knows no profiles of inks");
+            let said = |w: &str| SAID.iter().any(|s| w == dfv_engine::messages::damaged_read(s));
+            // (What libvips logs of a profile has that word in it, each time.)
+            if warning.as_deref().is_some_and(|w| w.contains("profile")) && outcome.warning.as_deref().is_some_and(said) {
+                warning = outcome.warning.clone();
+            }
+        }
         assert_eq!(outcome, Outcome { warning: warning.clone(), how: how.into(), rows: h.height }, "{name}");
         let n = |k: &str| e.at(k).num().unwrap_or_else(|| panic!("{name}: {k}"));
         assert_eq!((h.width as f64, h.height as f64), (n("width"), n("height")), "{name}: size");
@@ -477,7 +478,7 @@ pub mod fixture {
         let want = fs::read(dir().join(format!("{name}.rgb"))).unwrap();
         assert_eq!(px.len(), want.len(), "{name}: frame size");
         let worst = px.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
-        if worst > tolerance && !(cfg!(target_arch = "aarch64") && name == BY_THE_CPU) {
+        if worst > tolerance {
             let first = px.iter().zip(&want).position(|(a, b)| a.abs_diff(*b) > tolerance).unwrap();
             panic!(
                 "{name}: differs from Python's pixels by up to {worst}, first at byte {first} (row {}): {} against {}",
@@ -485,6 +486,10 @@ pub mod fixture {
                 px[first],
                 want[first]
             );
+        }
+        if inks {
+            let off = px.iter().zip(&want).filter(|(a, b)| a != b).count();
+            println!("{name}: {worst} level at most, {:.1} % of the samples", off as f64 * 100.0 / want.len() as f64);
         }
         worst
     }

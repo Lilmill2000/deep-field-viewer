@@ -8,7 +8,7 @@
 //! - `DROPPED`: a variety 4.10 drops (DDS's BC6H, BC7 and BC5S; OpenEXR's
 //!   HTJ2K, lossless JPEG 2000 and Zstandard compressions; Photoshop's
 //!   indexed and bitmap modes and ZIP-compressed pictures), and every
-//!   `drop_` file (JPEG-LS, SVG and Pillow's kinds): the dropped-kind
+//!   `drop_` file (JPEG-LS): the dropped-kind
 //!   message, final, whatever Python did. Two JPEG XR layouts jxrlib
 //!   writes, 8-bit RGBA and 32-bit float RGB, are among them: Windows' codec
 //!   finds no frame in them. (bench/drops.py holds the same list for the
@@ -274,14 +274,14 @@ fn the_jpeg_xr_layouts_windows_does_not_decode_are_named() {
 fn jpeg_xr_is_refused_by_the_systems_name() {
     let err = Store::open(&fixture::dir().join("jxr_uint8_rgb.jxr"), PLENTY).err().unwrap();
     let system = if cfg!(target_os = "macos") { "macOS" } else { "Linux" };
-    assert_eq!(err.reason, messages::not_here_yet("JPEG XR", system, "it has no decoder of its own for them"));
+    assert_eq!(err.reason, messages::not_here_yet("JPEG XR", system, "only Windows brings a codec for them"));
     assert!(err.final_ && !err.needs_fallback, "{err:?}");
 }
 
 #[test]
 fn every_dropped_kind_is_identified_and_told_so() {
     let list = fixture::named(&["drop_"]);
-    assert!(list.len() >= 14, "{}", list.len());
+    assert!(list.len() >= 2, "{}", list.len());
     for (name, e) in &list {
         // (One that has its reader by now is that reader's tests' to check.)
         let kind = dfv_engine::identify(&fixture::dir().join(name)).unwrap();

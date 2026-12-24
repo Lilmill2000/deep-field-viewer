@@ -163,7 +163,7 @@ impl Maker<'_> {
     }
 
     /// One resize of a plan, whose `region` lies in the picture.
-    fn resize(&self, from: &Whole, call: &ResizeCall, out: &mut [u8], stage: Stage) -> Result<(), Refusal> {
+    pub(super) fn resize(&self, from: &Whole, call: &ResizeCall, out: &mut [u8], stage: Stage) -> Result<(), Refusal> {
         let told = |s| stage.at(s);
         match from {
             Whole::Held(v) => resize_into(v, call, out, self.threads, self.cancel, &told).map_err(|e| resample_refused(e, self.cancel)),

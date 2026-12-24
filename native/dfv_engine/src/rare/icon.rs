@@ -89,14 +89,20 @@ fn check_icon(data: &[u8], kind: &str, budget: Budget) -> Result<(), Refused> {
     let Some(&(w, h)) = sizes.iter().reduce(|a, b| if b.0 as u128 * b.1 as u128 > a.0 as u128 * a.1 as u128 { b } else { a }) else {
         return Ok(());
     };
-    if w.max(h) > ICON_MAX_SIDE {
-        let t = |n: u128| crate::text::thousands(n as i128);
-        return Err(Refused::Error(Error::damaged(format!(
-            "This {kind} file is damaged: a picture inside it says it is {} x {} px, far bigger than any icon (the largest are {} px), so it isn't opened. Get a fresh copy of the file.",
-            t(w as u128), t(h as u128), t(ICON_MAX_SIDE as u128)
-        ))));
-    }
+    check_side(w, h, kind)?;
     check_room(w as usize, h as usize, 9, budget, kind)
+}
+
+/// Damaged for a picture far bigger than an icon.
+pub(super) fn check_side(w: u64, h: u64, kind: &str) -> Result<(), Refused> {
+    if w.max(h) <= ICON_MAX_SIDE {
+        return Ok(());
+    }
+    let t = |n: u64| crate::text::thousands(n as i128);
+    Err(Refused::Error(Error::damaged(format!(
+        "This {kind} file is damaged: a picture inside it says it is {} x {} px, far bigger than any icon (the largest are {} px), so it isn't opened. Get a fresh copy of the file.",
+        t(w), t(h), t(ICON_MAX_SIDE)
+    ))))
 }
 
 /// One entry of `IcoFile`'s list.
@@ -145,7 +151,7 @@ fn ico_file(data: &[u8]) -> Result<Vec<Entry>, String> {
 
 /// A PNG picture inside an icon: dfv_core's decode, on the page (as
 /// Python's RGBA is shown), and whether it is grey.
-fn png_frame(blob: &[u8]) -> Result<(usize, usize, Vec<u8>, bool), Refused> {
+pub(super) fn png_frame(blob: &[u8]) -> Result<(usize, usize, Vec<u8>, bool), Refused> {
     let probe = api::png_probe(blob).map_err(|e| said(e.message))?;
     let (w, h) = (probe.width as usize, probe.height as usize);
     let mut out = super::zeroed::<u8>(w * h * 3)?;

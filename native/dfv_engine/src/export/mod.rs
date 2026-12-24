@@ -35,6 +35,7 @@ pub mod jxl;
 pub mod lzw;
 mod made;
 mod parts;
+pub mod piece;
 pub mod png;
 pub(crate) mod progress;
 mod reduced;
@@ -53,6 +54,7 @@ use dfv_core::api::CoreError;
 
 use crate::budget::ram_for_an_open;
 use crate::error::{Error, ErrorKind};
+use crate::how::Count;
 use crate::mapped::Mapped;
 use crate::meta::{Blocks, Remove};
 use crate::paths::{dirname, long_path};
@@ -476,6 +478,11 @@ impl<'a> Job<'a> {
         let started = Instant::now();
         let mut lost = s.lost.clone();
         let details = Details::of(store, req, s, &mut lost);
+        Job { started, lost, ..Job::with(details, req, out, s, cancel) }
+    }
+
+    /// `new` with these details, and nothing told of any.
+    fn with(details: Details, req: &'a Request, out: &'a Path, s: &Steps<'a>, cancel: &'a AtomicI32) -> Job<'a> {
         Job {
             ppi: details.ppi,
             details,
@@ -491,8 +498,8 @@ impl<'a> Job<'a> {
             threads: req.threads.max(1),
             most: s.free,
             cancel,
-            started,
-            lost,
+            started: Instant::now(),
+            lost: Vec::new(),
             phases: Phases::default(),
         }
     }
@@ -722,7 +729,7 @@ fn steps<'a>(h: &'a Header, req: &Request, out: &Path, ram: Option<u64>, reading
 pub fn save(store: &Arc<Store>, req: &Request, out: &Path, cancel: &AtomicI32) -> Result<Saved, Refusal> {
     written(req.fmt)?;
     let h = store.header();
-    keeps_pictures(h, req, out)?;
+    keeps_pictures(h, req, out, cancel)?;
     if h.top > 0 {
         return reduced::save(store, req, out, cancel);
     }
@@ -752,6 +759,9 @@ fn written(fmt: &'static SaveFormat) -> Result<(), Refusal> {
 /// leaves out would be gone.
 const ONLY_THE_FIRST: &str = "The file holds several pictures (pages, or an animation's), and only the first would be \
     kept. Save under another name, or in another folder.";
+/// The same of a TIFF's further directories that are no pages.
+const NOT_THE_REST: &str = "The file holds another picture beside this one (a mask, or a small second picture), and it \
+    would be lost. Save under another name, or in another folder.";
 
 /// Whether saving as `out` would replace the very file that was opened, and that
 /// holds more pictures than the one saved.
@@ -764,7 +774,7 @@ fn loses_pictures(h: &Header, req: &Request, out: &Path) -> bool {
         Mapped::open(&h.file, req.ram.unwrap_or_else(ram_for_an_open), "picture").is_ok_and(|data| more(&data))
     };
     match h.kind {
-        Kind::Tiff => crate::tiff::more_pages(&h.file),
+        Kind::Tiff => crate::tiff::pages::others(&h.file, h.asked.page),
         Kind::JpegXl => holds(crate::jxl::animated),
         Kind::Webp => holds(|data| webp::demux(data).is_some_and(|d| d.animated)),
         Kind::Gif => holds(|data| nsgif::scan(data).count > 1),
@@ -773,8 +783,20 @@ fn loses_pictures(h: &Header, req: &Request, out: &Path) -> bool {
 }
 
 /// The refusal of that.
-fn keeps_pictures(h: &Header, req: &Request, out: &Path) -> Result<(), Refusal> {
-    if loses_pictures(h, req, out) { Err(Refusal::Words(Error::value(ONLY_THE_FIRST))) } else { Ok(()) }
+fn keeps_pictures(h: &Header, req: &Request, out: &Path, cancel: &AtomicI32) -> Result<(), Refusal> {
+    if !loses_pictures(h, req, out) {
+        return Ok(());
+    }
+    let pages = match h.more_pages {
+        true => crate::tiff::pages::count(&h.file, Duration::from_secs(1), cancel).unwrap_or(Count { pages: h.pages, more: true }),
+        false => Count { pages: h.pages, more: false },
+    };
+    let words = match (pages.pages, h.kind) {
+        (1, Kind::Tiff) => NOT_THE_REST.to_string(),
+        (1, _) => ONLY_THE_FIRST.to_string(),
+        _ => format!("The file has {pages} pages, and only one would be kept. Save under another name, or in another folder."),
+    };
+    Err(Refusal::Words(Error::value(words)))
 }
 
 /// `imaging.export_image(store, out, ...)` for a picture held in `frame`,
@@ -785,7 +807,7 @@ pub fn export(store: &Store, frame: &Frame, req: &Request, out: &Path, cancel: &
     // 1. The format (the parser has checked the key).
     written(req.fmt)?;
     let h = store.header();
-    keeps_pictures(h, req, out)?;
+    keeps_pictures(h, req, out, cancel)?;
     if h.top > 0 {
         return reduced::save(store, req, out, cancel);
     }

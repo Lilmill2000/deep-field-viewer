@@ -96,9 +96,11 @@ pub struct Now {
     pub crop: Option<CropBox>,
     /// The box is being dragged.
     pub held: bool,
-    /// No save and no preview can begin: another picture is being opened, or a RAW
-    /// file is shown by its JPEG for now.
+    /// No save and no preview can begin: another picture is being opened.
     pub waits: bool,
+    /// A RAW file is shown by its JPEG for now: its size is not known yet, and there is
+    /// no box. (Export and Preview ask for the picture itself, and wait for it.)
+    pub soon: bool,
     /// A save is under way, or a preview is being made.
     pub busy: bool,
     /// The bar's, also when it is over: 100 stands until the next picture.
@@ -190,6 +192,14 @@ impl Panel {
         panel
     }
 
+    /// Its lines of window.ini are read, once: at its first `news`, or before the model
+    /// is used without the panel.
+    pub fn begin(&mut self, desk: &Desk) {
+        if !std::mem::replace(&mut self.begun, true) {
+            desk.settings("export").iter().for_each(|(name, value)| self.model.restore(name, value));
+        }
+    }
+
     // ------------------------------------------------------------- what it is told
 
     /// Something is another outside: `change` puts it into `Now`, and the controls
@@ -210,9 +220,9 @@ impl Panel {
             // (Not when a RAW file's own picture takes the place of the JPEG in it.)
             self.host.close_list();
         }
-        let Now { waits, busy, progress, .. } = self.now;
+        let Now { waits, soon, busy, progress, .. } = self.now;
         let progress = if busy { progress } else { Progress::default() };
-        self.now = Now { picture, waits, busy, progress, ..Now::default() };
+        self.now = Now { picture, waits, soon, busy, progress, ..Now::default() };
         self.new_box(desk);
     }
 
@@ -241,7 +251,7 @@ impl Panel {
     }
 
     fn largest_box(&mut self) {
-        self.now.crop = self.now.picture.as_ref().and_then(|p| self.model.new_box(p.size));
+        self.now.crop = self.now.picture.as_ref().filter(|_| !self.now.soon).and_then(|p| self.model.new_box(p.size));
         self.another_box();
     }
 
@@ -443,8 +453,11 @@ impl Panel {
     fn follow(&mut self) {
         let (m, now) = (&self.model, &self.now);
         let mut c = Controls(&mut self.host);
-        let size = now.picture.as_ref().map(|p| p.size);
-        let picture = now.picture.as_ref().map(|p| words::picture(&p.name, p.size, p.bits, p.profile.as_deref(), p.shown_as_srgb));
+        let size = now.picture.as_ref().filter(|_| !now.soon).map(|p| p.size);
+        let picture = now.picture.as_ref().map(|p| match size {
+            Some(size) => words::picture(&p.name, size, p.bits, p.profile.as_deref(), p.shown_as_srgb),
+            None => p.name.clone(),
+        });
         c.0.say(id::PICTURE, picture.as_deref().unwrap_or(words::NO_IMAGE), false);
 
         for (mode, radio, rows) in [
@@ -511,7 +524,8 @@ impl Panel {
         c.on(id::NO_LOCATION, !m.no_details);
         c.tick(id::NO_DETAILS, m.no_details);
 
-        let ready = size.is_some() && (now.crop.is_some() || !m.cropping) && !now.busy && !now.waits;
+        let there = now.soon || size.is_some() && (now.crop.is_some() || !m.cropping);
+        let ready = there && !now.busy && !now.waits;
         c.on(id::PREVIEW, ready);
         c.on(id::EXPORT_NOW, ready);
         c.on(id::CANCEL, now.busy);
@@ -803,10 +817,10 @@ impl Tool for Panel {
     }
 
     fn news(&mut self, news: News, desk: &mut Desk) {
-        if !std::mem::replace(&mut self.begun, true) {
-            desk.settings("export").iter().for_each(|(name, value)| self.model.restore(name, value));
-        }
-        self.now.waits = desk.opening || desk.picture.is_some_and(|p| p.stand_in == StandIn::ForNow);
+        self.begin(desk);
+        self.now.waits = desk.opening;
+        let soon = desk.picture.is_some_and(|p| p.stand_in == StandIn::ForNow);
+        let stays = std::mem::replace(&mut self.now.soon, soon) && !soon;
         // (Empty while the window is minimised, and before it has its place. Not only
         // at `Layout`: another tool's panel, as wide, may have been here before.)
         if desk.shown.panel.w > 0 {
@@ -822,6 +836,8 @@ impl Tool for Panel {
                     self.picture(desk.picture.as_ref().map(Picture::of), desk);
                 }
             }
+            // (The picture itself can't be had: the box is for what is there.)
+            News::StandIn if stays => self.new_box(desk),
             News::Opening | News::StandIn => {
                 if desk.opening {
                     self.host.close_list();
@@ -865,5 +881,3 @@ impl Tool for Panel {
 
 #[cfg(test)]
 pub mod tests;
-#[cfg(test)]
-mod window_tests;

@@ -49,7 +49,7 @@ impl App {
                     st.warning().map_or_else(String::new, |w| words::warning(&base_name(&p.store.header().path), &w))
                 };
                 t.zoom = words::zoom_label(Some(self.view.zoom));
-                t.pages = Pages::in_file(p.store.header()).map_or_else(String::new, |p| p.words());
+                t.pages = Pages::in_file(p.store.header(), p.store.pages()).map_or_else(String::new, |p| p.words());
                 if t.bar.visible && !t.bar.busy {
                     t.bar.value = (st.progress() * 100.0).clamp(0.0, 100.0) as u32;
                 }
@@ -102,6 +102,18 @@ impl App {
         if changed.status {
             self.invalidate(Some(sb));
         }
+    }
+
+    /// There is another font now: the system's answer came after the first words
+    /// were drawn without it.
+    #[cfg(target_os = "linux")]
+    pub(super) fn font_came(&mut self) {
+        if self.picture.is_none() {
+            self.redraw();
+            self.draw_empty_canvas();
+        }
+        self.refresh_chrome(false);
+        self.fit_bar();
     }
 
     /// The message (`say`).
@@ -286,7 +298,7 @@ impl App {
     /// Lay the bar out for the window as it is (once it has been made: on
     /// the first full screen), and draw it.
     pub(super) fn fit_bar(&mut self) {
-        if !self.full && !self.bar.built {
+        if !fullscreen::BAR || !self.full && !self.bar.built {
             return;
         }
         let Some(buf) = &self.buf else { return };
@@ -375,7 +387,7 @@ impl App {
     pub(super) fn full_changed(&mut self) -> bool {
         if self.full {
             self.bar.log = self.test_mode;
-            self.timer(WATCH_TIMER, fullscreen::WATCH_MS, true);
+            self.timer(WATCH_TIMER, fullscreen::WATCH_MS, fullscreen::BAR);
         } else {
             self.timer(WATCH_TIMER, 0, false);
             self.timer(SLIDE_TIMER, 0, false);

@@ -270,8 +270,61 @@ impl Plain<'_> {
     }
 }
 
-/// Pillow's PPM reading, then `_read_pillow`.
-pub fn read(data: &[u8], budget: Budget) -> Read {
+/// What the text at the start of a PNM says.
+pub(crate) struct Head {
+    /// The samples are text (P1, P2, P3).
+    pub plain: bool,
+    /// Pillow's: '1', 'L' or 'R' (RGB).
+    pub mode: char,
+    pub w: usize,
+    pub h: usize,
+    pub maxval: i64,
+    /// Where the samples start.
+    pub start: usize,
+}
+
+impl Head {
+    fn bands(&self) -> usize {
+        if self.mode == 'R' { 3 } else { 1 }
+    }
+
+    /// The bytes of a row (of samples that aren't text).
+    pub fn row(&self) -> usize {
+        if self.mode == '1' { self.w.div_ceil(8) } else { self.w * self.bands() * if self.maxval > 255 { 2 } else { 1 } }
+    }
+
+    /// The text for `rows` of this picture's rows.
+    pub fn text(&self, rows: usize) -> String {
+        let magic = (if self.plain { 1 } else { 4 }) + "1LR".find(self.mode).unwrap_or(0);
+        let most = if self.mode == '1' { String::new() } else { format!("{}\n", self.maxval) };
+        format!("P{magic}\n{} {rows}\n{most}", self.w)
+    }
+
+    /// Where the text of `rows` more rows ends that begins at `at`; None: the
+    /// file ends before. (As `Plain` reads it: a comment ends no number.)
+    pub fn text_end(&self, data: &[u8], mut at: usize, rows: usize) -> Option<usize> {
+        let mut left = rows * self.w * self.bands();
+        let mut inside = false;
+        while let Some(&c) = data.get(at) {
+            at += 1;
+            if c == b'#' {
+                at += data[at..].iter().position(|&c| matches!(c, b'\n' | b'\r'))? + 1;
+            } else if self.mode == '1' && !ws(c) {
+                left -= 1;
+            } else if ws(c) && inside {
+                (left, inside) = (left - 1, false);
+            } else {
+                inside = !ws(c);
+            }
+            if left == 0 {
+                return Some(at);
+            }
+        }
+        (inside && left == 1).then_some(at)
+    }
+}
+
+pub(crate) fn head(data: &[u8]) -> Result<Head, Refused> {
     let mut fp = Fp { data, pos: 0 };
     let magic = fp.magic();
     let (plain, mode) = match magic.as_slice() {
@@ -300,10 +353,16 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
         // "not identified by this driver", and no other reader takes it
         return Err(Refused::Unidentified);
     }
-    let (w, h) = (w as usize, h as usize);
+    Ok(Head { plain, mode, w: w as usize, h: h as usize, maxval, start: fp.pos })
+}
+
+/// Pillow's PPM reading, then `_read_pillow`.
+pub fn read(data: &[u8], budget: Budget) -> Read {
+    let head = head(data)?;
+    let bands = head.bands();
+    let Head { plain, mode, w, h, maxval, start } = head;
     // Pillow's mode "I": grey with more than 8 bits.
     let wide = mode == 'L' && maxval > 255;
-    let bands = if mode == 'R' { 3 } else { 1 };
     // _check_need(w, h, per_pixel, budget, kind, per_row=16), as _read_pillow works it out.
     let per_pixel = match (mode, wide) {
         ('1', _) => 1 + 3,
@@ -318,7 +377,6 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
     // four bytes each, in a list that doubles as it grows.
     let each = if plain && mode != '1' { bands * 13 } else { channels * if wide { 2 } else { 1 } };
     decodes(w, h, n as u128 * (each + 3) as u128)?;
-    let start = fp.pos;
     // set_as_raw of too little; the raw decoder's words for a file that
     // ends part-way (what it had not taken: the start of a line).
     let cut = || said("not enough image data");

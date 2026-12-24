@@ -85,7 +85,7 @@ mod tests {
     #[test]
     fn places_go_and_the_rest_stays_as_it_is() {
         let kept = [set(1, 90, b"\x1b%G"), set(2, 0, &[0, 4]), set(2, 5, b"Title"), set(2, 25, b"sea"), set(2, 116, b"(c) me")];
-        let places = [26, 27, 90, 92, 95, 100, 101].map(|n| set(2, n, b"Newtown"));
+        let places = [26, 27, 90, 92, 95, 100, 101].map(|n| set(2, n, b"Memphis"));
         let all = [kept.concat(), places.concat(), set(2, 120, b"caption")].concat();
         assert_eq!(for_saving(&all, false).as_deref(), Some(&all[..]));
         assert_eq!(for_saving(&all, true).unwrap(), [kept.concat(), set(2, 120, b"caption")].concat());

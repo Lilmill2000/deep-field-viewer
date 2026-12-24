@@ -27,8 +27,8 @@ use super::{check_room, fits_room, later, said, Decoded, Read, Refused, Samples}
 use crate::budget::Budget;
 
 const RGB: u32 = 0;
-const RLE8: u32 = 1;
-const RLE4: u32 = 2;
+pub(crate) const RLE8: u32 = 1;
+pub(crate) const RLE4: u32 = 2;
 const BITFIELDS: u32 = 3;
 const JPEG: u32 = 4;
 const PNG: u32 = 5;
@@ -47,11 +47,11 @@ pub struct Info {
     pub width: usize,
     pub height: usize,
     pub samples: usize,
-    rowstride: usize,
-    topdown: bool,
-    offbits: u32,
-    compression: u32,
-    size_image: u32,
+    pub(crate) rowstride: usize,
+    pub(crate) topdown: bool,
+    pub(crate) offbits: u32,
+    pub(crate) compression: u32,
+    pub(crate) size_image: u32,
     clr_used: u32,
     bitcount: u16,
     masks: [u32; 4],
@@ -59,12 +59,12 @@ pub struct Info {
     bits: [u32; 4],
     palette: Vec<u8>,
     /// BI_JPEG or BI_PNG: the stream from `offbits` on, read by its own decoder.
-    embedded: Option<Embedded>,
+    pub(crate) embedded: Option<Embedded>,
 }
 
 /// What an embedded stream's header says.
 #[derive(Clone, Copy, Debug)]
-struct Embedded {
+pub(crate) struct Embedded {
     png: bool,
     /// 16-bit samples (a PNG's, or a JPEG's of more than 8 bits).
     wide: bool,
@@ -180,7 +180,7 @@ fn turbo_info(stream: &[u8]) -> Option<(usize, usize, usize, bool)> {
 }
 
 /// TurboJPEG's colour space as the layout libjpeg decodes it to.
-fn turbo_layout(colorspace: i32) -> Option<crate::jpeg::turbo::Layout> {
+pub(crate) fn turbo_layout(colorspace: i32) -> Option<crate::jpeg::turbo::Layout> {
     use crate::jpeg::turbo::Layout;
     use turbojpeg_sys as tj;
     match colorspace {
@@ -275,6 +275,12 @@ fn refused(what: &str, bitcount: u16, compression: u32) -> Refused {
 
 /// `bmp_info(src, srcsize, asrgb=-1, &info)`.
 pub fn info(src: &[u8]) -> Result<Info, Refused> {
+    info_of(src, false)
+}
+
+/// `info`; `to_the_end`: a picture packed run by run that doesn't say how long it is
+/// goes on to the file's end, as Pillow has it. (`bmp_info` refuses it.)
+pub(crate) fn info_of(src: &[u8], to_the_end: bool) -> Result<Info, Refused> {
     let size = src.len() as u64;
     if size > u32::MAX as u64 {
         return Err(refused("BMP_IMAGE_TOO_LARGE", 0, 0));
@@ -355,10 +361,11 @@ pub fn info(src: &[u8]) -> Result<Info, Refused> {
     }
     let mut size_image = size_image;
     if size_image == 0 {
-        if compression != RGB && compression != BITFIELDS {
+        let packed = compression != RGB && compression != BITFIELDS;
+        if packed && !to_the_end {
             return Err(refused("BMP_INVALID_HEADER", bitcount, compression));
         }
-        let s = height64 * rowstride;
+        let s = if packed { size - offbits as u64 } else { height64 * rowstride };
         if s > u32::MAX as u64 {
             return Err(refused("BMP_IMAGE_TOO_LARGE", bitcount, compression));
         }
@@ -490,7 +497,7 @@ fn decode_rle(src: &[u8], info: &Info, dst: &mut [u8]) {
 /// palette: Python's IndexError).
 pub fn decode(src: &[u8], info: &Info) -> Result<Vec<u8>, Refused> {
     let (width, height, samples) = (info.width, info.height, info.samples);
-    let mut dst = vec![0u8; height * width * samples];
+    let mut dst = crate::rare::zeroed::<u8>(height * width * samples)?;
     if info.compression == RLE8 || info.compression == RLE4 {
         decode_rle(src, info, &mut dst);
         return Ok(dst);

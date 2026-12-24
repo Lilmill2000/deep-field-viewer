@@ -252,7 +252,7 @@ fn a_late_answer() {
     let v = Viewer::open_at(Some(dir.join(PICTURE)), (900, 300), 96);
     v.until_shown(PICTURE);
     let now = |a: &mut App| {
-        a.refresh_chrome(false);
+        a.font_came();
         check_bars(a, "late");
         (a.chrome.font.as_ref().unwrap().pen.borrow().first, a.buf.as_mut().unwrap().pixels().to_vec())
     };
@@ -264,6 +264,25 @@ fn a_late_answer() {
     if find::found().first().is_some() {
         assert!(after.0 != BUILT_IN && after.1 != before.1);
     }
+    drop(v);
+    // And the words of an empty window.
+    INSTEAD.set(Some(Arc::default()));
+    let v = Viewer::open_at(None, (900, 300), 96);
+    v.until("the empty window's words", |a| a.empty_text.is_some());
+    let hint = |a: &mut App| {
+        a.font_came();
+        let (r, b) = (a.empty_text.unwrap(), a.buf.as_mut().unwrap());
+        let (wide, pixels) = (b.w, b.pixels());
+        let row = |y: i32| &pixels[((y * wide + r.x) * 4) as usize..][..r.w as usize * 4];
+        let all: Vec<u8> = (r.y..r.y + r.h).flat_map(row).copied().collect();
+        assert!(all.chunks_exact(4).any(|p| p[0] > 100), "no words in {r:?}");
+        all
+    };
+    let before = v.app(hint);
+    INSTEAD.set(Some(find::found()));
+    let after = v.app(hint);
+    INSTEAD.set(None);
+    assert!(find::found().first().is_none() || after != before);
     drop(v);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -900,7 +919,7 @@ fn measure_the_first_words() {
     let before = private_kb();
     let number = |name: &str| std::env::var(name).ok().and_then(|n| n.parse().ok()).map(Duration::from_millis);
     if let Some(time) = number("DFV_WARM") {
-        warm();
+        warm(|| ());
         std::thread::sleep(time);
     }
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;

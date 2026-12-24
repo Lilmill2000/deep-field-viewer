@@ -299,20 +299,26 @@ fn matrix_shaper(icc: &[u8], head: &Header) -> bool {
     }
 }
 
-/// Whether libvips' `icc_transform` takes the profile a picture carries
-/// (`vips_icc_load_profile_blob` with LittleCMS's `cmsIsIntentSupported`): its
-/// LittleCMS (2.20) opens nothing newer than version 4.4; then it asks for
-/// the relative colorimetric table or a matrix-shaper, else for the table of
-/// the intent the header names.
-fn libvips_takes(icc: &[u8], head: &Header) -> bool {
-    if head.version > LCMS_2_20 {
-        return false;
-    }
+/// The rendering intent a picture is shown by: relative colorimetric (ICC.1:
+/// colours as they are, on this paper) where the profile has the table for it
+/// or is a matrix-shaper; else the one its header asks for, if it has a table
+/// for that. (Absolute, 3, has the relative one's.)
+fn intent(icc: &[u8], head: &Header) -> Option<usize> {
     if head.has(b"A2B1") || matrix_shaper(icc, head) {
-        return true;
+        return Some(pipe::RELATIVE);
     }
-    let named = [b"A2B0", b"A2B1", b"A2B2", b"A2B1"].get(be32(icc, 64).unwrap() as usize).copied();
-    named.is_some_and(|t| head.has(t))
+    match be32(icc, 64) {
+        Some(0) if head.has(b"A2B0") => Some(0),
+        Some(2) if head.has(b"A2B2") => Some(2),
+        _ => None,
+    }
+}
+
+/// Whether libvips takes the profile a picture carries, as pictures saved by
+/// it show: none newer than version 4.4 (its LittleCMS is 2.20), and none
+/// without a table for one of the intents of `intent`.
+fn libvips_takes(icc: &[u8], head: &Header) -> bool {
+    head.version <= LCMS_2_20 && intent(icc, head).is_some()
 }
 
 /// `imaging.profile_is_srgb`: false for no profile or one LittleCMS

@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::error::Error;
 
 /// How to open a file. The default is what `Store::open` does.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct How {
     /// The picture in a file that holds several (a page of a TIFF or a PDF),
     /// counted from 0. A page the file doesn't have is refused.
@@ -27,12 +27,19 @@ pub struct How {
     /// The size in pixels to draw at, for a picture without pixels of its own
     /// (SVG, PDF); None: the size the file names. Any other reader ignores it.
     pub size: Option<(u32, u32)>,
+    /// The part of a drawing (SVG) that `size` is for, and all there is of it
+    /// then: left, top, width and height in pixels of its own size
+    /// (`svg::to_save`). Any other reader ignores it.
+    pub part: Option<[f64; 4]>,
     /// A picture too big for memory may be held reduced (`Store::open_held`).
     pub held: bool,
+    /// It is for the screen: a picture without pixels of its own and of a size
+    /// too small or too big for one (an icon) is drawn at another (`svg.rs`).
+    pub shown: bool,
 }
 
 thread_local! {
-    static ASKED: Cell<How> = const { Cell::new(How { page: 0, camera_preview: false, size: None, held: false }) };
+    static ASKED: Cell<How> = const { Cell::new(How { page: 0, camera_preview: false, size: None, part: None, held: false, shown: false }) };
 }
 
 /// How the file now being planned on this thread is to be opened.
@@ -129,6 +136,21 @@ pub(crate) fn takes(d: Decodes) -> Result<(), Error> {
 /// `n` bytes, as `Decodes` tells them.
 pub(crate) fn long(n: u128) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+/// How many pages a file has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Count {
+    pub pages: u32,
+    /// The count ended before the file did: there may be more.
+    pub more: bool,
+}
+
+impl std::fmt::Display for Count {
+    /// "12", or "12 or more".
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}", self.pages, if self.more { " or more" } else { "" })
+    }
 }
 
 /// The refusal of page `page` (from 0) of a file that has `pages`.

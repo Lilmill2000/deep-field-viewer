@@ -176,6 +176,10 @@ impl Win {
 
     /// Draw this part of the client area again; None: all of it.
     pub fn invalidate(self, part: Option<Rect>) {
+        if self.0 == 0 {
+            // (Asked of no window, Windows has every one drawn anew, other programs' too.)
+            return;
+        }
         let r = part.map(rect);
         // SAFETY: our own window; a RECT that outlives the call.
         unsafe {
@@ -632,7 +636,13 @@ fn second_window(owner: HWND, title: &str, client: (i32, i32), style: WINDOW_STY
         });
         let _ = AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), dpi);
         let (w, h) = ((r.right - r.left).min(area.w), (r.bottom - r.top).min(area.h));
-        let (x, y) = (area.x + (area.w - w) / 2, area.y + (area.h - h) / 2);
+        // In the middle of the window it belongs to, but nothing of it off the screen.
+        // (Of the screen when that is minimised, or there is none.)
+        let mut under = RECT::default();
+        let seen = GetWindowRect(owner, &mut under).is_ok() && Win(owner.0 as isize).client() != (0, 0);
+        let under = if seen { rect_of(under) } else { area };
+        let x = (under.x + (under.w - w) / 2).min(area.x + area.w - w).max(area.x);
+        let y = (under.y + (under.h - h) / 2).min(area.y + area.h - h).max(area.y);
         let owner = (!owner.is_invalid()).then_some(owner);
         let title = PCWSTR(title.as_ptr());
         CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, title, style, x, y, w, h, owner, None, Some(startup::instance()), None)
@@ -1164,7 +1174,7 @@ mod tests {
     fn a_dialog_that_is_shown() {
         use super::super::null_tests::Page;
         use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
-        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_STYLE, WS_THICKFRAME};
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_STYLE, SWP_NOSIZE, WS_THICKFRAME};
         unseen("dialog", || {
             let under = second_window(HWND::default(), "Under", (640, 400), WS_OVERLAPPEDWINDOW).expect("a window");
             // SAFETY: our own window.
@@ -1175,6 +1185,23 @@ mod tests {
             let style = unsafe { GetWindowLongPtrW(win.hwnd(), GWL_STYLE) } as u32;
             assert!(style & WS_THICKFRAME.0 == 0 && style & WS_CAPTION.0 == WS_CAPTION.0, "{style:#x}");
             assert_eq!((win.client(), hears()), ((380, 170), false));
+            // In the middle of that window, wherever it is; all of it on the screen.
+            let place = |win: Win| {
+                let mut r = RECT::default();
+                // SAFETY: our own window; a RECT to fill.
+                unsafe { GetWindowRect(win.hwnd(), &mut r) }.unwrap();
+                rect_of(r)
+            };
+            for (at, off) in [((40, 60), false), ((-500, -300), true), ((30_000, 90), true)] {
+                // SAFETY: our own window.
+                unsafe { SetWindowPos(under.hwnd(), None, at.0, at.1, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) }.unwrap();
+                let over = second_window(under.hwnd(), "Save as JPEG", (380, 170), WS_POPUP | WS_CAPTION).expect("a window");
+                let (a, b, (w, h)) = (place(under), place(over), under.screen());
+                let middle = (a.x + (a.w - b.w) / 2, a.y + (a.h - b.h) / 2);
+                assert_eq!((b.x, b.y) == middle, !off, "{a:?} {b:?}");
+                assert!(b.x >= 0 && b.y >= 0 && b.x + b.w <= w && b.y + b.h <= h + 200, "{b:?}");
+                destroy(over);
+            }
             // SAFETY: our own window; its close button's message.
             unsafe { SendMessageW(win.hwnd(), WM_CLOSE, None, None) };
             assert_eq!((page.borrow().heard.last(), Rc::strong_count(&page), hears()), (Some(&Event::Closed), 1, true));

@@ -113,8 +113,59 @@ fn packbits(blob: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
     Ok(o)
 }
 
-/// `_read_psd`.
-pub fn read(data: &[u8], budget: Budget) -> Read {
+/// What a Photoshop file says of its merged picture.
+pub(crate) struct Head<'a> {
+    label: &'static str,
+    /// Colour channels, and those that are read: with the transparency.
+    used: usize,
+    pub keep: usize,
+    pub transparent: bool,
+    pub mode: u16,
+    pub depth: u16,
+    pub channels: usize,
+    pub width: usize,
+    pub height: usize,
+    resources: &'a [u8],
+    /// 1: PackBits.
+    pub compression: u32,
+    /// Bytes a count of bytes takes, in the list of a packed picture's rows.
+    pub item: usize,
+    /// Where what follows the compression starts.
+    pub start: usize,
+}
+
+impl Head<'_> {
+    pub fn icc(&self) -> Option<Vec<u8>> {
+        if self.mode == 3 { profile(self.resources) } else { None }
+    }
+
+    /// The start of a file that holds `rows` rows of this picture, up to the
+    /// compression, and only the channels that are read.
+    pub fn text(&self, rows: usize) -> Vec<u8> {
+        let mut out = b"8BPS\0".to_vec();
+        let wide = self.item * 2;
+        out.push(self.item as u8 / 2);
+        out.extend([0; 6]);
+        out.extend((self.keep as u16).to_be_bytes());
+        out.extend((rows as u32).to_be_bytes());
+        out.extend((self.width as u32).to_be_bytes());
+        out.extend(self.depth.to_be_bytes());
+        out.extend(self.mode.to_be_bytes());
+        out.extend([0; 8]);
+        let count = |n: usize| (n as u64).to_be_bytes()[8 - wide..].to_vec();
+        if self.transparent {
+            out.extend(count(wide + 2));
+            out.extend(count(2));
+            out.extend([0xFF; 2]);
+        } else {
+            out.extend(count(0));
+        }
+        out.extend((self.compression as u16).to_be_bytes());
+        out
+    }
+}
+
+pub(crate) fn head(data: &[u8]) -> Result<Head<'_>, Refused> {
     let mut fh = Fh { data, pos: 0 };
     let head = fh.read(26);
     if head.len() < 26 || &head[..4] != b"8BPS" {
@@ -149,6 +200,14 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
         return Err(said(format!("compression {compression} with {channels} channels is not read here")));
     }
     let keep = used + (transparent && matches!(mode, 1 | 3) && channels > used) as usize;
+    Ok(Head { label, used, keep, transparent, mode, depth, channels, width, height, resources, compression, item: wide / 2, start: fh.pos })
+}
+
+/// `_read_psd`.
+pub fn read(data: &[u8], budget: Budget) -> Read {
+    let head = head(data)?;
+    let Head { label, used, keep, mode, depth, channels, width, height, compression, item, start, .. } = head;
+    let mut fh = Fh { data, pos: start };
     let size = (depth / 8) as usize;
     check_room(width, height, keep * size, budget, "Photoshop")?;
     let plane = height * width * size;
@@ -181,7 +240,6 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
         }
     } else {
         // Each row PackBits-packed, and the file lists how long each came out.
-        let item = wide / 2;
         let want = channels * height * item;
         let raw = fh.read(want);
         if raw.len() % item != 0 {
@@ -259,7 +317,7 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
     }
     let mut got = Got::new(Array { width, height, channels, values });
     got.kind = Some(kind);
-    got.icc = if mode == 3 { profile(resources) } else { None };
+    got.icc = head.icc();
     Ok(got)
 }
 

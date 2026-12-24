@@ -2,8 +2,8 @@
 //! was given to show, and the tests post events to the viewer and look at its
 //! back buffer. A second window (`Win::second`) is one of these too: `run`
 //! serves it with the viewer's own, and a test tells it of the pointer and the
-//! keys with `hear`. Linux and macOS compile with it until L1.
-#![allow(dead_code)] // (not all of it has a test yet; elsewhere than on Windows until L1)
+//! keys with `hear`.
+#![allow(dead_code)] // (not all of it has a test yet)
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -55,6 +55,8 @@ pub struct Seen {
     /// only where the window was to be painted. None: the strips and the
     /// canvas, before the first frame.
     pub shown: Option<Vec<u8>>,
+    /// The time that `Paint::show` took in all: the test's own, not the viewer's.
+    pub showing: Duration,
     pub paints: u32,
     /// `shown` isn't kept: for a measurement, which that would be part of.
     pub blind: bool,
@@ -119,6 +121,11 @@ struct Other {
 thread_local! {
     /// The second windows open on this thread.
     static SECONDS: RefCell<Vec<Other>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The second windows open on this thread.
+pub fn seconds() -> Vec<Win> {
+    SECONDS.with_borrow(|all| all.iter().map(|o| o.win).collect())
 }
 
 fn windows() -> MutexGuard<'static, BTreeMap<isize, Seen>> {
@@ -194,7 +201,7 @@ impl Win {
             if Instant::now() >= end || self.seen(|s| s.closed) {
                 return false;
             }
-            let others: Vec<Win> = SECONDS.with_borrow(|all| all.iter().map(|o| o.win).collect());
+            let others = seconds();
             let began = (Instant::now(), cycles());
             if self.step() || others.into_iter().any(|w| w != self && w.step()) {
                 self.note(|s| s.took.iter_mut().for_each(|t| t.push((began.0.elapsed(), cycles() - began.1))));
@@ -221,7 +228,7 @@ impl Win {
                 Posted::Msg(m) => app_events::message(self, m),
                 Posted::Close if second => self.second_gone(),
                 Posted::Close if app_events::closing() => {
-                    let others: Vec<Win> = SECONDS.with_borrow(|all| all.iter().map(|o| o.win).collect());
+                    let others = seconds();
                     others.into_iter().for_each(Win::second_gone);
                     self.gone();
                 }
@@ -317,6 +324,7 @@ impl Win {
 
     /// Draw this part of the client area again; None: all of it.
     pub fn invalidate(self, part: Option<Rect>) {
+        assert!(self.0 != 0, "of no window: Windows would have every one on the screen drawn anew");
         self.note(|s| s.invalid.push(part));
     }
 
@@ -592,6 +600,7 @@ impl Paint {
         if self.win.seen(|s| s.blind) {
             return;
         }
+        let began = Instant::now();
         let mut all = buf.copy_rect(Rect { x: 0, y: 0, w: buf.w, h: buf.h });
         for (r, px) in over {
             for y in 0..r.h as usize {
@@ -612,6 +621,7 @@ impl Paint {
                 }
             }
             s.shown = Some(now);
+            s.showing += began.elapsed();
         });
     }
 
@@ -693,7 +703,7 @@ pub fn ask(win: Win, question: &Ask) -> Answer {
     if runs {
         // (A timer may be due again and again: no longer than that.)
         win.run(Duration::from_millis(50), || {
-            let mut all: Vec<Win> = SECONDS.with_borrow(|all| all.iter().map(|o| o.win).collect());
+            let mut all = seconds();
             all.push(win);
             all.into_iter().all(|w| w.seen(|s| s.posted.is_empty() && s.invalid.is_empty()))
         });

@@ -654,6 +654,11 @@ impl Opener {
             let _ = times.set((trace::now(), t1.elapsed().as_secs_f64() * 1e3));
             drop(frame);
             self.post(Msg::Loaded { token });
+            // The pages that the open left uncounted (until the next picture stops it).
+            if store.pages().more {
+                store.count_pages(Duration::from_secs(60));
+                self.post(Msg::Loaded { token });
+            }
         }
     }
 }

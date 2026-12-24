@@ -25,6 +25,7 @@ use std::path::Path;
 
 use super::{check_need, Decoded, Read, Refused, Samples};
 use crate::budget::Budget;
+use crate::rare::legacy::{xbm, xpm};
 use crate::sniff::Kind;
 use crate::{paths, text};
 
@@ -508,6 +509,14 @@ fn pcx(data: &[u8]) -> Step {
     let mut img = Image::new("PCX", mode, w, h, Tile::Pcx { offset: 128, raw, bytes: planes * stride });
     img.palette = pal.take();
     Step::Open(img)
+}
+
+/// The size of a PCX, and the packed bytes of its rows.
+pub(crate) fn pcx_lies(data: &[u8]) -> Option<(usize, usize, usize)> {
+    match pcx(data) {
+        Step::Open(Image { width, height, tile: Tile::Pcx { bytes, .. }, .. }) => Some((width as usize, height as usize, bytes as usize)),
+        _ => None,
+    }
 }
 
 /// PcxDecode.c in ImageFile.load's loop: Err with Pillow's words.
@@ -1184,37 +1193,10 @@ fn try_reader(name: &'static str, data: &[u8]) -> Step {
         "SUN" => unported(p.len() >= 4 && u32be(p, 0) == 0x59A66A95),
         "TGA" => tga(data),
         "WEBP" => unported(starts(b"RIFF") && p.get(8..12) == Some(b"WEBP")),
-        // XBM's accept also takes "/*", but its parser wants the header's
-        // "#define ..._width" first: a C comment is not XBM (an XPM is next).
-        "XBM" => unported((starts(b"#define") || starts(b"\n#define") || starts(b"/*")) && xbm_head(data)),
-        "XPM" => unported(starts(b"/* XPM */")),
+        "XBM" => unported(xbm::head(data).is_some()),
+        "XPM" => unported(xpm::MAGICS.iter().any(|m| starts(m))),
         _ => Step::Decline,
     }
-}
-
-/// Whether the first 512 bytes match the start of `XbmImagePlugin.xbm_head`
-/// (leading whitespace, `#define ..._width N`, `#define ..._height N`, and
-/// `_bits[]` after them): the files Pillow's XBM reader opens.
-fn xbm_head(data: &[u8]) -> bool {
-    let head = &data[..data.len().min(512)];
-    let mut at = head.iter().take_while(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)).count();
-    for word in [&b"_width"[..], b"_height"] {
-        let Some(rest) = head.get(at..) else { return false };
-        if !rest.starts_with(b"#define") || !matches!(rest.get(7), Some(b' ' | b'\t')) {
-            return false;
-        }
-        let line_end = rest.iter().position(|&b| b == b'\n' || b == b'\r').unwrap_or(rest.len());
-        let line = &rest[..line_end];
-        let Some(w) = line.windows(word.len()).rposition(|w| w == word) else { return false };
-        let tail = &line[w + word.len()..];
-        let spaces = tail.iter().take_while(|b| matches!(b, b' ' | b'\t')).count();
-        let digits = tail[spaces..].iter().take_while(|b| b.is_ascii_digit()).count();
-        if spaces == 0 || digits == 0 || spaces + digits != tail.len() || line_end == rest.len() {
-            return false;
-        }
-        at += line_end + rest[line_end..].iter().take_while(|b| matches!(b, b'\n' | b'\r')).count();
-    }
-    head[at..].windows(7).any(|w| w == b"_bits[]")
 }
 
 /// The readers Pillow's `Image.open` imports for the file's extension

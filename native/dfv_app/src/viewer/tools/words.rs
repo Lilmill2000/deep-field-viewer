@@ -7,6 +7,7 @@ use dfv_engine::export::Saved;
 use dfv_engine::text::thousands;
 
 use crate::cmd_info::py_g;
+use crate::viewer::words::ctrl;
 
 // --- The panel, from top to bottom ----------------------------------------------
 
@@ -108,9 +109,9 @@ pub const OPEN_RESULT: &str = "Open result";
 pub const SHOW_IN_FOLDER: &str = "Show in folder";
 
 /// The status line while there is a crop box.
-pub const CROP_HINT: &str = "Drag the box to move it, a corner to resize (Freeform: an edge too), the round handle to \
+pub const CROP_HINT: &str = concat!("Drag the box to move it, a corner to resize (Freeform: an edge too), the round handle to \
     turn it (Shift snaps to 15\u{b0})  \u{b7}  drag outside the box to pan  \u{b7}  scroll zooms, Shift+scroll resizes \
-    the box, Ctrl+scroll turns it  \u{b7}  arrow keys nudge";
+    the box, ", ctrl!(), "+scroll turns it  \u{b7}  arrow keys nudge");
 
 /// A line of the list of screens.
 pub fn screen((pixels, name): (&str, &str)) -> String {
@@ -474,7 +475,7 @@ mod tests {
         let big = 2u64 << 30;
         let why = "No such file or directory";
         let mut ours: Vec<(&str, String)> = vec![
-            ("hint", CROP_HINT.into()),
+            ("hint", CROP_HINT.replace(ctrl!(), "Ctrl")),
             ("picture", picture("a.tif", size, 8, None, false)),
             ("picture", picture("a.tif", size, 16, Some("Display P3"), true)),
             ("picture", picture("a.tif", size, 12, None, false)),

@@ -24,6 +24,15 @@ pub(super) trait Measured: Sync {
     /// `take` the numbers of a part, some at a time. (Those that aren't
     /// finite don't count.)
     fn each(&self, part: usize, take: &mut dyn FnMut(&[f64]));
+
+    /// Whether there are any at all.
+    fn any(&self) -> bool {
+        (0..self.parts()).any(|part| {
+            let mut any = false;
+            self.each(part, &mut |some| any |= !some.is_empty());
+            any
+        })
+    }
 }
 
 /// Measured in a part, about: under a millisecond's work.

@@ -33,6 +33,19 @@ struct Channel {
     ink: Ink,
 }
 
+/// How a strip or tile of a TIFF is wanted (P6-F6): its components' numbers as
+/// they are, together for every pixel.
+#[derive(Clone, Copy, Debug)]
+pub struct Raw {
+    /// Bytes a sample, 1 or 2.
+    pub size: usize,
+    /// The samples have a sign.
+    pub signed: bool,
+    /// Three of them are luminance and colour differences, unless the tiles say
+    /// that they were transformed; red, green and blue are wanted.
+    pub ycc: bool,
+}
+
 /// How the picture's components become its colours.
 pub struct Look {
     pub width: u32,
@@ -55,6 +68,8 @@ pub struct Look {
     pub indexed: bool,
     /// Bits a sample, as the status line shows them.
     pub bits: u8,
+    /// No colours are made of the samples.
+    pub raw: Option<Raw>,
 }
 
 /// `to_rgb8`'s display byte for a number of `bits` bits (at most 16), counted
@@ -190,7 +205,36 @@ impl Look {
             lab,
             indexed: boxes.palette.is_some(),
             bits: bits as u8,
+            raw: None,
         }
+    }
+
+    /// All the components of a picture as they are.
+    pub fn raw(size: &Size, raw: Raw) -> Look {
+        let finest = |of: fn(&Sampling) -> u32| size.comps.iter().map(of).min().unwrap_or(1);
+        let step = (finest(|c| c.dx), finest(|c| c.dy));
+        let along = |from: u32, to: u32, step: u32| to.div_ceil(step) - from.div_ceil(step);
+        Look {
+            width: along(size.x0, size.x1, step.0),
+            height: along(size.y0, size.y1, step.1),
+            step,
+            comps: size.comps.clone(),
+            needed: vec![true; size.comps.len()],
+            space: Space::Unsaid,
+            maybe_alpha: None,
+            colours: Vec::new(),
+            alpha: None,
+            premultiplied: false,
+            lab: [(0.0, 0.0); 3],
+            indexed: true, // (No small look at it first.)
+            bits: size.comps[0].precision.min(16) as u8,
+            raw: Some(raw),
+        }
+    }
+
+    /// Bytes a pixel.
+    pub fn pixel(&self) -> usize {
+        self.raw.map_or(3, |raw| raw.size * self.comps.len())
     }
 
     pub fn grey(&self) -> bool {
@@ -401,12 +445,12 @@ impl<'a> Brush<'a> {
             hands.push(Some(hand(lines, w, h, columns, corners[1] as i64, from.wrapping_sub(1))?));
         }
         let row = |used: bool| zeroes::<u16>(if used { width } else { 0 }).ok_or_else(no_memory);
-        let n = look.colours.len();
+        let n = if look.raw.is_some_and(|raw| raw.ycc) { 3 } else { look.colours.len() };
         let inks = [row(true)?, row(n > 1)?, row(n > 1)?, row(n > 3)?, row(look.alpha.is_some())?];
         Ok(Brush { look, hands, mixed: work.is_mixed(), y, width, inks })
     }
 
-    /// The next row, into `out` (3 bytes a pixel).
+    /// The next row, into `out` (`Look::pixel` bytes a pixel).
     pub fn paint(&mut self, out: &mut [u8]) {
         #[cfg(target_arch = "x86_64")]
         if dfv_core::api::cpu_level() >= 3 {
@@ -423,8 +467,9 @@ impl<'a> Brush<'a> {
         self.paint_any(out)
     }
 
+    /// Every component's row for the next row of the picture.
     #[inline(always)]
-    fn paint_any(&mut self, out: &mut [u8]) {
+    fn go_on(&mut self) {
         let y = self.y;
         self.y += 1;
         let step = self.look.step.1;
@@ -445,6 +490,50 @@ impl<'a> Brush<'a> {
                 hand.wide.iter_mut().zip(columns).for_each(|(o, &x)| *o = hand.row[x as usize]);
             }
         }
+    }
+
+    /// The next row's samples as they are.
+    #[inline(always)]
+    fn samples(&mut self, raw: Raw, out: &mut [u8]) {
+        self.go_on();
+        let (look, w) = (self.look, self.width);
+        let n = self.hands.len();
+        let differences = raw.ycc && !self.mixed && n >= 3;
+        if differences {
+            for (ink, hand) in self.inks.iter_mut().zip(self.hands.iter().take(3).flatten()) {
+                ink[..w].copy_from_slice(&if hand.columns.is_some() { &hand.wide } else { &hand.row }[..w]);
+            }
+            let ([a, b, c, ..], most) = (&mut self.inks, ((1u32 << look.bits) - 1) as f32);
+            let none = (1u32 << (look.bits - 1)) as f32;
+            for ((y, cb), cr) in a.iter_mut().zip(b).zip(c) {
+                let (l, u, v) = (*y as f32, *cb as f32 - none, *cr as f32 - none);
+                let rgb = [l + 1.402 * v, l - 0.344136 * u - 0.714136 * v, l + 1.772 * u];
+                [*y, *cb, *cr] = rgb.map(|v| (v.clamp(0.0, most) + 0.5) as u16);
+            }
+        }
+        for (i, hand) in self.hands.iter().enumerate() {
+            let Some(hand) = hand else { continue };
+            let row = match &hand.columns {
+                _ if differences && i < 3 => &self.inks[i][..w],
+                Some(_) => &hand.wide[..w],
+                None => &hand.row[..w],
+            };
+            // (They are counted from 0 on.)
+            let least = if raw.signed { 1u16 << (hand.precision.clamp(1, 16) - 1) } else { 0 };
+            if raw.size == 1 {
+                out[i..].iter_mut().step_by(n).zip(row).for_each(|(o, &v)| *o = v.wrapping_sub(least) as u8);
+            } else {
+                out.chunks_exact_mut(2 * n).zip(row).for_each(|(o, &v)| o[2 * i..2 * i + 2].copy_from_slice(&v.wrapping_sub(least).to_le_bytes()));
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn paint_any(&mut self, out: &mut [u8]) {
+        if let Some(raw) = self.look.raw {
+            return self.samples(raw, out);
+        }
+        self.go_on();
         let (look, hands, w) = (self.look, &self.hands, self.width);
         let row_of = |c: &Channel| match &hands[c.comp] {
             Some(h) if h.columns.is_some() => &h.wide[..w],

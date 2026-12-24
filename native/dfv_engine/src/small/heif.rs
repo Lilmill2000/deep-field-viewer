@@ -425,10 +425,8 @@ mod tests {
         let size = whole.facts.width as usize * whole.facts.height as usize * 3;
         let mut out = vec![0u8; size];
         // On a busy PC the first rows can be the last done (the decoder that has
-        // them starts late), and the word to stop comes too late: once more
-        // then. (Five times weren't enough on a full one; one that never
-        // stops comes to the end every time, in 6 s here.)
-        for _ in 0..40 {
+        // them starts late), and the word to stop comes too late: once more then.
+        for _ in 0..5 {
             let cancel = AtomicI32::new(0);
             let told = Told { upto: Default::default(), cancel: Some(&cancel) };
             let e = whole.decode_marking(&mut out, &cancel, 4, &told).unwrap_err();

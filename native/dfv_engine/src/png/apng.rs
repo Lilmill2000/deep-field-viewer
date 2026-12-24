@@ -77,7 +77,8 @@ fn be32(b: &[u8]) -> u32 {
     u32::from_be_bytes([b[0], b[1], b[2], b[3]])
 }
 
-fn crc32(tag: &[u8], body: &[u8]) -> u32 {
+/// A chunk's checksum.
+pub fn crc32(tag: &[u8], body: &[u8]) -> u32 {
     let mut c: std::ffi::c_ulong = 0;
     for p in [tag, body] {
         for part in p.chunks(1 << 30) {

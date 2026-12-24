@@ -14,10 +14,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::big::Marks;
 use crate::budget::{refuse_impossible_png, work_fit, Budget, LevelPlan};
 use crate::error::{Error, ErrorKind};
 use crate::first_look::{self, first_look, Stamp};
-use crate::how::{self, Decodes, How};
+use crate::how::{self, Count, Decodes, How};
 use crate::mapped::Reading;
 use crate::messages;
 use crate::paths::{long_path, short_path};
@@ -67,6 +68,9 @@ pub struct Header {
     /// The pictures `How::page` can name: 1, unless the reader counted more
     /// (a TIFF's pages, F6; a PDF's, F18).
     pub pages: u32,
+    /// The count stopped there, not to hold up the open: there may be more of
+    /// them (`Store::count_pages`).
+    pub more_pages: bool,
     /// Further pictures follow the first, in time (`anim`): a GIF or a WebP
     /// that moves. Found by the look at the file that every open takes.
     pub moves: bool,
@@ -96,6 +100,7 @@ impl Header {
             top: 0,
             asked: How::default(),
             pages: 1,
+            more_pages: false,
             moves: false,
             note: None,
         }
@@ -149,6 +154,52 @@ pub(crate) trait Fill: Send + Sync {
     fn unit(&self, band_h: u32) -> u32 {
         band_h
     }
+
+    /// What is kept for all its rows together (`Whole::holds`).
+    fn holds(&self) -> u64 {
+        0
+    }
+
+    /// `fill`, for rows that may take long to come to: `cancel` is looked at on
+    /// the way. What reads rows asks for them by this name.
+    fn fill_or_stop(&self, rows: &mut [u8], stride: usize, y0: u32, y1: u32, cancel: &AtomicI32) -> Result<(), Error> {
+        let _ = cancel;
+        self.fill(rows, stride, y0, y1)
+    }
+
+    /// The order in which the bands cost least. Default: any does.
+    fn order(&self) -> Order {
+        Order::Any
+    }
+
+    /// What the rows read so far are to be shown with: they aren't all there.
+    fn warning(&self) -> Option<String> {
+        None
+    }
+
+    /// The places in the file that were found while rows were read, for a second
+    /// reader of it (`Store::region_reader`), and
+    fn marks(&self) -> Option<Marks> {
+        None
+    }
+
+    /// have this one go by them.
+    fn go_by(&mut self, _marks: &Marks) {}
+}
+
+/// How the rows of a picture lie in its file, as far as it matters to who reads
+/// them (`Fill::order`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Order {
+    /// Any band can be read by itself.
+    Any,
+    /// To come to a band, the file is gone through from its start: that is the
+    /// top of the picture, or
+    Down,
+    /// its foot, or
+    Up,
+    /// every eighth row of all of it, and what lies between them after (GIF).
+    Laced,
 }
 
 /// Decodes the whole picture as stored in one go (a decoder with no row
@@ -671,6 +722,15 @@ fn unpacked_whole(header: &Header, frame: u128, scratch: u128, budget: Budget) -
     Ok(())
 }
 
+/// Whether the bands of `plan` can be loaded in the spread order.
+fn in_any_order(plan: &Plan) -> bool {
+    match plan {
+        Plan::Bands { fill, .. } => fill.order() == Order::Any,
+        Plan::Parallel { .. } | Plan::View { .. } => true,
+        _ => false,
+    }
+}
+
 /// Have the picture of `header` held as its file stores it.
 fn as_stored(header: &mut Header, plan: &mut Plan) {
     if header.turn >= 5 {
@@ -695,10 +755,15 @@ pub(crate) fn whole_fits(header: &Header, scratch: u128, budget: Budget) -> Resu
     let levels = LevelPlan::new(header.width, header.height, budget.ram, false);
     if levels.top > 0 {
         // A decoder that unpacks the whole picture at open can't hold it
-        // reduced. The viewer (`open_held`) refuses it in Python's words
-        // itself (P4-13: nothing is handed to Python for this reason).
-        let e = Error::too_big(messages::TOO_BIG_FOR_ROWS);
-        return Err(if holding() { e } else { e.fallback() });
+        // reduced. The viewer (`open_held`) refuses it itself (P4-13: nothing
+        // is handed to Python for this reason), and says what it would take.
+        if !holding() {
+            return Err(Error::too_big(messages::TOO_BIG_FOR_ROWS).fallback());
+        }
+        let (w, h) = (header.width as u64, header.height as u64);
+        let kind = header.kind.display_name().unwrap_or("big");
+        let need = (w as u128 * h as u128 * 4 + scratch) as f64; // (with its smaller levels)
+        return Err(Error::too_big(messages::check_need(kind, w, h, need, budget.ram as f64 * RAM_SHARE)));
     }
     unpacked_whole(header, header.width as u128 * header.height as u128 * 3, scratch, budget)
 }
@@ -752,8 +817,12 @@ pub struct Store {
     on_disk: bool,
     /// Where that file goes when the temp folder won't do.
     scratch_beside: OnceLock<PathBuf>,
+    /// What the load leaves for `region_reader` (`Fill::marks`).
+    marks: Option<Marks>,
     /// The file as it was when it was opened. (Not kept of a part of one.)
     stamp: Option<Stamp>,
+    /// `count_pages`, once it has been asked.
+    counted: OnceLock<Count>,
 }
 
 impl Store {
@@ -770,7 +839,12 @@ impl Store {
     /// doing it takes is told instead. (Anything else is read at the load, and what
     /// that takes can be told from the header.)
     pub fn look(path: &Path, budget: Budget) -> Result<Look, Error> {
-        let (opened, decodes) = how::look(|| Store::open_to_save(path, budget, How::default()));
+        Store::look_how(path, budget, How::default())
+    }
+
+    /// `look`, with the choices some kinds leave (`How`).
+    pub fn look_how(path: &Path, budget: Budget, how: How) -> Result<Look, Error> {
+        let (opened, decodes) = how::look(|| Store::open_to_save(path, budget, how));
         match decodes {
             Some(d) => Ok(Look::Decodes(d)),
             None => opened.map(|store| Look::Opened(Box::new(store))),
@@ -783,7 +857,7 @@ impl Store {
     /// (`Header::top`), as Python holds it, and is not refused. Its frame
     /// (`frame`) is level `top`; `region_reader` reads level 0 again.
     pub fn open_held(path: &Path, budget: Budget) -> Result<Store, Error> {
-        Store::open_how(path, budget, How { held: true, ..How::default() })
+        Store::open_how(path, budget, How { held: true, shown: true, ..How::default() })
     }
 
     /// `open`, with the choices some kinds leave: a page, the camera's own
@@ -849,12 +923,19 @@ impl Store {
     /// For a picture that is stored upright and can be read a few rows at a
     /// time: `read` with what reads them. The file is let go of afterwards.
     pub(crate) fn by_parts<T>(&self, read: impl FnOnce(&dyn Fill) -> T) -> Option<T> {
-        if self.header.turn != 1 || !matches!(*lock(&self.plan), Some(Plan::Bands { .. })) {
+        // (What is read from the top down and leaves no marks to go on from is saved from a scratch file: the
+        // writers' tasks ask as they come.)
+        let as_they_come = |fill: &dyn Fill| fill.order() == Order::Any || fill.marks().is_some();
+        if self.header.turn != 1 || !matches!(&*lock(&self.plan), Some(Plan::Bands { fill, .. }) if as_they_come(fill.as_ref())) {
             return None;
         }
         let plan = lock(&self.plan).take();
         let Some(Plan::Bands { fill, .. }) = &plan else { return None };
-        Some(read(fill.as_ref()))
+        let done = read(fill.as_ref());
+        if let Some(warning) = fill.warning() {
+            *lock(&self.status.warning) = Some(warning);
+        }
+        Some(done)
     }
 
     /// `read` as part of this picture's reading (`Reading::run`).
@@ -1031,12 +1112,13 @@ impl Store {
         let status = Status::new(bands, header.band_h);
         // The spread order (PHASE4_DESIGN 8.1): a big picture decoded band by
         // band, upright, with bands enough for a pass to spread over.
-        let spread = matches!(plan, Plan::Bands { .. } | Plan::Parallel { .. })
+        let spread = in_any_order(&plan)
+            && !matches!(plan, Plan::View { .. })
             && header.turn == 1
             && header.width as u64 * header.height as u64 > SPREAD_PX
             && bands >= 2 * SPREAD;
         status.spread.store(spread && !to_save, Ordering::Release);
-        Ok(Store { header, plan: Mutex::new(Some(plan)), scratch, workers, status, reading: Reading::default(), on_disk, scratch_beside: OnceLock::new(), stamp: None })
+        Ok(Store { header, plan: Mutex::new(Some(plan)), scratch, workers, status, reading: Reading::default(), on_disk, scratch_beside: OnceLock::new(), marks: None, stamp: None, counted: OnceLock::new() })
     }
 
     /// A store whose picture is held from level `top` down (P4-13): the
@@ -1066,14 +1148,15 @@ impl Store {
             | Plan::Png { scratch, .. } => *scratch,
             Plan::View { .. } => 0,
         };
+        let marks = if let Plan::Bands { fill, .. } = &plan { fill.marks() } else { None };
         let bands = header.height.div_ceil(header.band_h) as usize;
         // The held frame's rows per band: level `top`'s share of a band.
         let status = Status::new(bands, header.band_h >> top);
-        let spread = matches!(plan, Plan::Bands { .. } | Plan::Parallel { .. } | Plan::View { .. })
+        let spread = in_any_order(&plan)
             && header.width as u64 * header.height as u64 > SPREAD_PX
             && bands >= 2 * SPREAD;
         status.spread.store(spread, Ordering::Release);
-        Store { header, plan: Mutex::new(Some(plan)), scratch, workers, status, reading: Reading::default(), on_disk: false, scratch_beside: OnceLock::new(), stamp: None }
+        Store { header, plan: Mutex::new(Some(plan)), scratch, workers, status, reading: Reading::default(), on_disk: false, scratch_beside: OnceLock::new(), marks, stamp: None, counted: OnceLock::new() }
     }
 
     /// The size of the frame the picture is held in: the picture's, or
@@ -1090,13 +1173,34 @@ impl Store {
         if self.header.top == 0 {
             return Err(Error::internal("the picture is held whole"));
         }
-        // (Planned as `open` plans: what is read here is never held reduced.)
+        // (Planned as `open` plans: what is read here is never held reduced.
+        // A kind of `big` is asked for its rows in any case.)
         let how = How { held: false, ..self.header.asked };
-        how::planning(how, || crate::reduced::RegionReader::new(&self.header, Budget::now()))
+        how::planning(how, || crate::reduced::RegionReader::new(&self.header, Budget::now(), self.marks.as_ref()))
     }
 
     pub fn header(&self) -> &Header {
         &self.header
+    }
+
+    /// How many pages the file has, as far as they have been counted.
+    pub fn pages(&self) -> Count {
+        let h = &self.header;
+        self.counted.get().copied().unwrap_or(Count { pages: h.pages, more: h.more_pages })
+    }
+
+    /// `pages`, counted to the end if the open stopped before it: for `within`
+    /// at most, and no longer than the load may go on (`Status::cancel`). The
+    /// first call counts.
+    pub fn count_pages(&self, within: Duration) -> Count {
+        if self.header.more_pages && self.counted.get().is_none() {
+            match crate::tiff::pages::count(&self.header.file, within, self.status.cancel_flag()) {
+                // (Fewer than there were: it isn't the file that was opened.)
+                Ok(count) if count.pages >= self.header.pages => drop(self.counted.set(count)),
+                _ => {}
+            }
+        }
+        self.pages()
     }
 
     /// Workers the load runs on at most.
@@ -1127,10 +1231,11 @@ impl Store {
         }
     }
 
-    /// What the load holds besides, once (`Whole::holds`).
+    /// What the load holds besides, once (`Whole::holds`, `Fill::holds`).
     pub fn holds(&self) -> u64 {
         match &*self.plan.lock().unwrap_or_else(|p| p.into_inner()) {
             Some(Plan::Whole { decode, .. }) => decode.holds(),
+            Some(Plan::Bands { fill, .. }) => fill.holds(),
             _ => 0,
         }
     }
@@ -1397,12 +1502,12 @@ impl Store {
             let y0 = b as u32 * band_h;
             let y1 = sh.min(y0 + band_h);
             if let Some(rows) = target.direct(y0, y1) {
-                return fill.fill(rows.data, rows.stride, y0, y1);
+                return fill.fill_or_stop(rows.data, rows.stride, y0, y1, cancel);
             }
             let mut buf = Vec::new();
             buf.try_reserve_exact((y1 - y0) as usize * row).map_err(|_| Error::memory(messages::NO_MEMORY_TO_READ))?;
             buf.resize((y1 - y0) as usize * row, 0);
-            fill.fill(&mut buf, row, y0, y1)?;
+            fill.fill_or_stop(&mut buf, row, y0, y1, cancel)?;
             target.put(y0, &buf, row)
         };
         if h.turn == 1 {
@@ -1416,6 +1521,8 @@ impl Store {
             if self.status.spread() {
                 // A big picture: a coarse whole first (PHASE4_DESIGN 8.1).
                 run_tasks_in(&spread_order(tasks), workers, cancel, band)?;
+            } else if fill.order() == Order::Up && !sink.in_order() {
+                run_tasks_in(&Vec::from_iter((0..tasks).rev()), workers, cancel, band)?;
             } else {
                 run_tasks(tasks, workers, cancel, band)?;
             }
@@ -1436,7 +1543,7 @@ impl Store {
                     for (i, part) in buf.chunks_mut(band_h as usize * row).enumerate() {
                         going_on()?;
                         let y = y0 + i as u32 * band_h;
-                        fill.fill(part, row, y, y1.min(y + band_h))?;
+                        fill.fill_or_stop(part, row, y, y1.min(y + band_h), cancel)?;
                     }
                     // (A part at a time, for a cancel: the pages stay in memory in between.)
                     for (i, part) in buf.chunks(TURN_ROWS.div_ceil(4) as usize * row).enumerate() {
@@ -1454,7 +1561,7 @@ impl Store {
                 self.status.mark_band(b);
             }
         }
-        Ok(Outcome { warning: None, how: h.how.clone(), rows: h.height })
+        Ok(Outcome { warning: fill.warning(), how: h.how.clone(), rows: h.height })
     }
 }
 
@@ -1880,19 +1987,8 @@ mod tests {
 
     #[test]
     fn lowest_failing_task_is_the_error() {
-        // Band 3 fails late, band 7 at once; both are under way together: 3 waits until 7
-        // has begun. (Beside other tests the shared threads may come after seconds.)
-        let begun = Arc::new((Mutex::new(false), Condvar::new()));
-        let told = begun.clone();
-        let hook: Hook = Box::new(move |b| match b {
-            3 => drop(told.1.wait_timeout_while(lock(&told.0), Duration::from_secs(60), |begun| !*begun)),
-            7 => {
-                *lock(&told.0) = true;
-                told.1.notify_all();
-            }
-            _ => {}
-        });
-        let s = Arc::new(Stripes { fail: [3, 7].into(), slow: [3].into(), hook: Some(hook), ..Stripes::new(10, 4) });
+        // Band 3 fails late, band 7 at once; both are under way together.
+        let s = Arc::new(Stripes { fail: [3, 7].into(), slow: [3].into(), ..Stripes::new(10, 4) });
         let st = store(&s, header(10, 80, 4, 1), 8);
         let e = st.load_frame().err().unwrap();
         assert_eq!(e.kind, ErrorKind::Damaged);

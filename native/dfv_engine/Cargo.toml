@@ -48,6 +48,21 @@ exr = { version = "=1.74.3", default-features = false }
 # vendor/flashraw-formats/Cargo.toml). Licence: MIT or Apache-2.0.
 flashraw = { version = "=0.7.0", default-features = false, features = ["rayon", "simd"] }
 
+# SVG (P6-F7, PHASE6_DESIGN 5.3), all pure Rust. usvg reads a file into a tree
+# (vendored, put in place by the workspace's [patch]: a limit for its work;
+# vendor/usvg/Cargo.toml). src/svg/draw.rs draws it: resvg's walk, by bands,
+# over the vendored tiny-skia (canvases that hold some of their rows, and a
+# faster filler of paths; vendor/tiny-skia/Cargo.toml) and filtra, resvg's own
+# filters (vendored likewise: they can be stopped). skrifa says whether a font has a letter; usvg reads fonts with it.
+# No "svgz" (unpacked by zlib-rs, src/svg/read.rs), no "system-fonts" (found
+# one by one, src/svg/fonts.rs). Licences: usvg, filtra, skrifa Apache-2.0 or
+# MIT, tiny-skia BSD-3-Clause.
+usvg = { version = "=0.51.0", default-features = false, features = ["text"] }
+tiny-skia = { path = "vendor/tiny-skia", version = "=0.12.0" }
+filtra = "=0.1.1"
+filtra_types = "=0.1.1"
+skrifa = { version = "=0.50.0", default-features = false, features = ["std"] }
+
 # libjpeg-turbo 3.1.0 (P5-7, PHASE5_DESIGN 4.8 and 3.3): the JPEG kinds
 # zune-jpeg does not take (12- and 16-bit, lossless SOF3, arithmetic coding
 # SOF9 and SOF10), and JPEG pieces in a TIFF that libjpeg-turbo draws in its
@@ -98,3 +113,6 @@ features = [
 # converts profiles with its own port of LittleCMS (src/colour/). Pure Rust;
 # 0.9.3 was the newest on crates.io on 2026-12-12.
 moxcms = { version = "=0.9.3" }
+# What an SVG looks like (tests/svg.rs): the whole of it drawn by resvg itself,
+# with the tiny-skia and the picture readers as published.
+resvg = { version = "=0.51.0", default-features = false, features = ["text", "raster-images"] }

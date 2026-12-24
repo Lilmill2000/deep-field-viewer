@@ -17,6 +17,7 @@ use dfv_engine::export::formats;
 use dfv_engine::meta::Remove;
 
 use crate::batch::{Batch, IfExists};
+use crate::shared::opens_viewer;
 use crate::words;
 
 /// `os.path.basename` (ntpath): the part after the last `\` or `/`, and
@@ -364,21 +365,12 @@ impl Given {
     }
 }
 
-/// The lone-path rule (PHASE3_DESIGN §2.1): no arguments opens the viewer
-/// empty; exactly one that does not start with `-` and is not `convert`,
-/// `decode`, `info` or `formats` opens the viewer on that file. Anything
-/// else is the command line. Looks at the arguments only, so `main` can call
-/// it before anything of the command line is set up.
+/// The viewer, if that is what these arguments ask for: `opens_viewer`, by
+/// which the console helper judges too. Looks at the arguments only, so `main`
+/// can call it before anything of the command line is set up.
 pub fn viewer(args: &[OsString]) -> Option<Command> {
-    match args {
-        [] => Some(Command::View(None)),
-        [one] if !one.as_encoded_bytes().starts_with(b"-")
-            && !matches!(one.to_str(), Some("convert" | "decode" | "info" | "formats")) =>
-        {
-            Some(Command::View(Some(one.clone())))
-        }
-        _ => None,
-    }
+    let first = args.first();
+    opens_viewer(args.len(), first.map_or(b"", |a| a.as_encoded_bytes())).then(|| Command::View(first.cloned()))
 }
 
 /// Parse the arguments (without the program's name).

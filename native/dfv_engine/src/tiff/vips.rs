@@ -25,7 +25,7 @@
 //! - YCbCr samples not subsampled and not JPEG: as they are (no conversion);
 //! - JPEG pieces (compression 7) as libtiff's JPEG codec decodes them, with
 //!   JPEGTables: libjpeg-turbo (`tiff::jpeg::turbo_piece`), YCbCr to RGB for a
-//!   YCbCr page (libvips sets `JPEGCOLORMODE_RGB`), grey as it is;
+//!   YCbCr page, grey as it is;
 //! - CMYK (JPEG pieces too: the components as they are, the planes apart or
 //!   not), by the page's own profile or libvips' (`colour::cmyk`), whose word
 //!   on the profile is the load's warning: 8- and 16-bit unsigned samples as
@@ -75,8 +75,14 @@
 //! nobody is told of: here it is as far as it decoded, then zeros, with
 //! `DAMAGED_PART`.
 //!
-//! Not followed here (left for later, `needs_fallback`): CIELab and the other
-//! colour models, fax (CCITT) and WebP compression, JPEG pieces on an RGB page
+//! Strips (not the planes of a page, nor JPEG pieces) are decoded a part at a
+//! time (`stream.rs`; P6-F6): the rows at the top are there early, and a page
+//! in one strip takes no more memory than its picture. Fax pages (`inside.rs`)
+//! keep every row that can be read: libtiff's would end at the first that
+//! can't, or leave it to a warning. CIELab is `lab.rs`'.
+//!
+//! Not followed here (left for later, `needs_fallback`): the other
+//! colour models, JPEG pieces on an RGB page
 //! or with alpha, or of YCbCr planes apart, grey below 8 bits with alpha,
 //! MinIsWhite with alpha, 16-bit YCbCr, palettes with extra samples; and of
 //! separated pages: associated alpha (libvips divides the inks by it), an
@@ -91,18 +97,21 @@ use std::sync::{Arc, Mutex};
 use super::ifd::{FileSource, Ifd, Numbers, Source};
 use super::jpeg::{self as tiff_jpeg, Colour, Fit};
 use super::libtiff::{self, Counts};
+use super::lab::{self, Lab};
 use super::samples::{self, Dtype, Num};
+use super::stream::Stream;
 use super::strips::Codec;
-use super::{facts, later, on_threads, spec_for, whole, Page, PieceData, Pieces, Spec};
+use super::tall::{Done, Nobody};
+use super::{facts, later, spec_for, whole, Page, PieceData, Pieces, Spec, Told};
 use crate::budget::{available_ram, Budget};
 use crate::colour::cmyk::Inks;
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
 use crate::first_look::open_failed;
 use crate::jpeg::rare;
 use crate::mapped::Mapped;
 use crate::messages;
 use crate::sink::{upright_at, upright_size};
-use crate::store::{Header, Plan, Whole};
+use crate::store::{Header, Plan, RowsDone, Whole};
 use crate::text::round4;
 use crate::{sane_ppi, BAND, RAM_SHARE};
 
@@ -134,6 +143,8 @@ enum Colours {
     Inks(Arc<Inks>),
     /// Inks libvips does not take for CMYK: the first samples as they are.
     Multiband,
+    /// CIELab, by the page's white (`lab.rs`: not as libvips has it).
+    Lab(Lab),
     /// Inks with alpha, or more than four: `_to_srgb8` can't lay them on the
     /// page, and the load fails with these words (`_load_again` reads the
     /// file whole, the plain way).
@@ -158,6 +169,7 @@ impl Model {
             Colours::Grey { .. } => 1,
             Colours::Palette { mono: true, .. } => 1,
             Colours::Multiband => self.spp,
+            Colours::Lab(lab) if lab.grey() => 1,
             _ => 3,
         }
     }
@@ -237,14 +249,11 @@ pub(super) fn plan(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header, budge
         return Err(Refused::Later("its page is a stack of pictures (ImageDepth)".into()));
     }
     let jpeg = p.compression == 7;
-    if !jpeg && Codec::from_tiff(p.compression).is_none() {
-        return Err(Refused::Later(format!("compression {} is not followed here", p.compression)));
-    }
     if bits > 32 {
         return Err(Refused::Header("tiff2vips: samples out of range".into()));
     }
     if (spp > 1 || p.photometric == 5) && bits < 8 {
-        // rtiff_parse_copy's check (found with libvips 8.18).
+        // (As libvips 8.18 refuses each such page it was given.)
         return Err(Refused::Header("tiff2vips: samples_per_pixel not a whole number of bytes".into()));
     }
     let planes = if p.planar == 2 && spp > 1 { spp } else { 1 };
@@ -322,18 +331,25 @@ pub(super) fn plan(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header, budge
                 Colours::Multiband
             }
         }
+        // (Of other samples: the whole-TIFF read says so.)
+        8..=10 => match Lab::of(src, ifd, p, dt).map_err(|e| Refused::Error(Error::value(e.to_string())))? {
+            Some(lab) => Colours::Lab(lab),
+            None => return Err(Refused::Header(format!("CIELab of {spp} samples of {bits} bits"))),
+        },
         other => return Err(Refused::Later(format!("photometric interpretation {other}"))),
     };
     let mut road = if jpeg {
         let ok = match (p.photometric, spp / planes) {
             (1, _) => spp == 1,
             (6, comps) => comps == 3,
+            // (Pillow's: red, green and blue as they are, with the tables in the page's JPEGTables.)
+            (2, comps) => spp == 3 && comps == 3,
             // (Four components are what libvips asks of a JPEG tile of inks.)
             (5, comps) => dt == Dtype::U8 && (comps == 4 || (matches!(comps, 1 | 3) && !p.tiled())),
             _ => false,
         };
         if !ok {
-            return Err(Refused::Later("JPEG pieces on a page other than grey, YCbCr or CMYK".into()));
+            return Err(Refused::Later("JPEG pieces on a page other than grey, RGB, YCbCr or CMYK".into()));
         }
         let tables = match ifd.value(src, 347) {
             Ok(super::ifd::Value::Bytes(b)) => Some(b),
@@ -380,7 +396,8 @@ pub(super) fn plan(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header, budge
         _ => 32, // (libvips' 16-bit floats are 32-bit ones)
     };
     header.grey = model.bands() == 1;
-    header.icc = p.icc.clone();
+    // (A profile of Lab numbers no longer describes what is made of them.)
+    header.icc = if lab::is_lab(p.photometric) { None } else { p.icc.clone() };
     header.ppi = libvips_ppi(src, ifd);
     header.band_h = BAND;
     header.streamable = true;
@@ -441,6 +458,9 @@ enum Straight {
     No,
     /// A strip is the row's samples.
     Samples,
+    /// The same of 1-bit grey: they stay eight to a byte (a fax page's are
+    /// mostly runs of white).
+    Bits,
     /// A strip is the picture's rows: 8-bit RGB as it stands.
     Picture,
 }
@@ -451,6 +471,8 @@ impl Straight {
             Straight::No
         } else if matches!(m.colours, Colours::Three) && m.spp == 3 && spec.dtype.size == 1 {
             Straight::Picture
+        } else if matches!(m.colours, Colours::Grey { bits: 1, .. }) && spec.bits == 1 && m.spp == 1 && spec.predictor == 1 && !spec.reverse {
+            Straight::Bits
         } else {
             Straight::Samples
         }
@@ -462,20 +484,42 @@ impl Straight {
 /// copy of a stored piece (a JPEG with the page's tables put in, or bits the
 /// other way round). libjpeg's own rows are not counted.
 fn task_memory(stored: &Counts, spec: &Spec, straight: Straight, jpeg: bool, (seg_h, width, piece_w): (u64, u64, u64), spp: usize) -> u128 {
+    let in_parts = in_parts(spec, straight, jpeg, seg_h);
+    // (A strip in parts: `PART` bytes of it, or a row.)
+    let seg_h = if in_parts { rows_of(spec, width as usize) as u64 } else { seg_h };
     let samples = seg_h as u128 * width as u128 * spp as u128 * spec.dtype.size as u128;
     let piece = seg_h as u128 * piece_w as u128 * spec.spp as u128 * spec.dtype.size as u128;
     let mut held = match straight {
         Straight::No => samples + piece,
         Straight::Samples => samples,
+        Straight::Bits => samples / 8 + seg_h as u128,
         Straight::Picture => 0,
     };
-    if spec.in_two_steps() {
+    if spec.in_two_steps() && straight != Straight::Bits {
         held += piece;
     }
+    held += match spec.codec {
+        Codec::Picture(of) => of.memory() as u128,
+        _ if in_parts => Stream::memory(spec) as u128,
+        _ => 0,
+    };
     if jpeg || spec.reverse {
         held += stored.most() as u128;
     }
     held
+}
+
+/// Decoded bytes of a strip between two looks at whether to stop.
+const PART: usize = 1 << 18;
+
+/// Whether the strips are decoded a part at a time (`stream.rs`).
+fn in_parts(spec: &Spec, straight: Straight, jpeg: bool, seg_h: u64) -> bool {
+    !jpeg && straight != Straight::No && Stream::takes(spec) && (seg_h > BAND as u64 / 4 || straight == Straight::Bits)
+}
+
+/// The rows of a part.
+fn rows_of(spec: &Spec, width: usize) -> usize {
+    (PART / spec.samples_len(1, width).max(1)).clamp(1, BAND as usize)
 }
 
 /// Rows of pieces decoded at once: as many as there is room for beside the
@@ -575,10 +619,13 @@ enum Failed {
 
 /// What was warned of while a row of pieces was read.
 #[derive(Default)]
-struct Said {
+struct Said<'a> {
     lines: Vec<String>,
     /// A tile did not decode (libvips tells nobody).
     tile_lost: bool,
+    /// How a picture in the file's strips is decoded (`inside.rs`).
+    cancel: Option<&'a AtomicI32>,
+    workers: usize,
 }
 
 /// What was warned of while the pieces were read, as far as
@@ -618,12 +665,19 @@ impl Whole for VipsTiff {
     }
 
     fn decode(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize) -> Result<Option<String>, Error> {
+        self.decode_marking(out, cancel, workers, &Nobody)
+    }
+
+    fn decode_marking(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize, rows: &dyn RowsDone) -> Result<Option<String>, Error> {
         if let Colours::NoPage(why) = &self.model.colours {
             return self.load_again(out, why);
         }
-        match self.read(out, cancel, workers)? {
+        match self.read(out, cancel, workers, rows)? {
             Ok(heard) => Ok(self.warning(heard)),
-            Err(why) => self.load_again(out, &why),
+            Err(why) => {
+                rows.again();
+                self.load_again(out, &why)
+            }
         }
     }
 
@@ -638,7 +692,7 @@ impl VipsTiff {
     /// the first strip (top to bottom, as libvips reads) that failed. Ok:
     /// what was warned of. `cancel` is looked at before every row of pieces
     /// and, as bringing inks to RGB takes its time, before every row.
-    fn read(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize) -> Result<Result<Heard, String>, Error> {
+    fn read(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize, rows: &dyn RowsDone) -> Result<Result<Heard, String>, Error> {
         let data = Arc::new(Mapped::open(&self.file, self.ram, "TIFF")?);
         let pieces = Pieces {
             data: PieceData::Mapped(data),
@@ -651,6 +705,7 @@ impl VipsTiff {
             across: self.across,
             tiled: self.tiled,
             spec: self.spec,
+            told: Told::default(),
         };
         let (w, h) = (self.width as usize, self.height as usize);
         let rows_of = |r: usize| (self.seg_h as usize).min(h - r * self.seg_h as usize);
@@ -663,51 +718,68 @@ impl VipsTiff {
         let heard = Mutex::new(Heard::default());
         let no_memory = AtomicBool::new(false);
         let cancelled = || cancel.load(Ordering::Relaxed) != 0;
-        on_threads(workers.max(1).min(chunks).min(self.tasks), || {
-            let (mut raw, mut buf, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
-            loop {
-                let next = work.lock().unwrap_or_else(|p| p.into_inner()).next();
-                let Some((r, dst)) = next else { return };
-                if no_memory.load(Ordering::Relaxed) || cancelled() {
-                    return;
-                }
-                // Rows past a failure are not needed (libvips stops there).
-                if failed.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|f| f.0 < r) {
-                    continue;
-                }
-                let rows = rows_of(r);
-                let px = self.model.spp * self.spec.dtype.size;
-                let need = rows * w * px;
-                let mut said = Said::default();
-                let done = if self.straight == Straight::Picture {
-                    self.chunk(&pieces, r, per_plane, &mut dst[..need], &mut buf, &mut scratch, &mut said)
-                } else if !room(&mut raw, need) {
-                    Err(Failed::Memory)
-                } else {
-                    self.chunk(&pieces, r, per_plane, &mut raw[..need], &mut buf, &mut scratch, &mut said)
-                };
-                match done {
-                    Ok(()) => {
-                        if said.tile_lost || !said.lines.is_empty() {
-                            heard.lock().unwrap_or_else(|p| p.into_inner()).add(r, said);
+        let marks = Done::new(h, self.seg_h as usize, rows);
+        let threads = workers.max(1).min(chunks).min(self.tasks);
+        // (One picture in one strip is decoded on all of them.)
+        let each = if threads == 1 { workers.max(1) } else { 1 };
+        let in_parts = in_parts(&self.spec, self.straight, self.jpeg.is_some(), self.seg_h as u64);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    let (mut raw, mut buf, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
+                    loop {
+                        let next = work.lock().unwrap_or_else(|p| p.into_inner()).next();
+                        let Some((r, dst)) = next else { return };
+                        if no_memory.load(Ordering::Relaxed) || cancelled() {
+                            return;
                         }
-                        if self.straight != Straight::Picture {
-                            for (y, d) in dst.chunks_exact_mut(row_out).enumerate().take(rows) {
-                                if cancelled() {
-                                    return;
+                        // Rows past a failure are not needed (libvips stops there).
+                        if failed.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|f| f.0 < r) {
+                            continue;
+                        }
+                        let rows = rows_of(r);
+                        let px = self.model.spp * self.spec.dtype.size;
+                        let need = rows * w * px;
+                        let mut said = Said { cancel: Some(cancel), workers: each, ..Said::default() };
+                        let mut finished = false;
+                        let done = if in_parts {
+                            finished = true;
+                            self.strip(&pieces, r, dst, (&mut raw, &mut scratch), &mut said, |n| marks.add(r, n))
+                        } else if self.straight == Straight::Picture {
+                            self.chunk(&pieces, r, per_plane, &mut dst[..need], &mut buf, &mut scratch, &mut said)
+                        } else if !room(&mut raw, need) {
+                            Err(Failed::Memory)
+                        } else {
+                            self.chunk(&pieces, r, per_plane, &mut raw[..need], &mut buf, &mut scratch, &mut said)
+                        };
+                        match done {
+                            Ok(()) => {
+                                if said.tile_lost || !said.lines.is_empty() {
+                                    heard.lock().unwrap_or_else(|p| p.into_inner()).add(r, said);
                                 }
-                                self.row(&raw[y * w * px..(y + 1) * w * px], d);
+                                if finished {
+                                    continue;
+                                }
+                                if self.straight != Straight::Picture {
+                                    for (y, d) in dst.chunks_exact_mut(row_out).enumerate().take(rows) {
+                                        if cancelled() {
+                                            return;
+                                        }
+                                        self.row(&raw[y * w * px..(y + 1) * w * px], d);
+                                    }
+                                }
+                                marks.add(r, rows);
+                            }
+                            Err(Failed::Memory) => no_memory.store(true, Ordering::Relaxed),
+                            Err(Failed::Said(words)) => {
+                                let mut slot = failed.lock().unwrap_or_else(|p| p.into_inner());
+                                if slot.as_ref().is_none_or(|g| r < g.0) {
+                                    *slot = Some((r, words));
+                                }
                             }
                         }
                     }
-                    Err(Failed::Memory) => no_memory.store(true, Ordering::Relaxed),
-                    Err(Failed::Said(words)) => {
-                        let mut slot = failed.lock().unwrap_or_else(|p| p.into_inner());
-                        if slot.as_ref().is_none_or(|g| r < g.0) {
-                            *slot = Some((r, words));
-                        }
-                    }
-                }
+                });
             }
         });
         if cancelled() {
@@ -720,6 +792,100 @@ impl VipsTiff {
             return Ok(Err(words));
         }
         Ok(Ok(heard.into_inner().unwrap_or_else(|p| p.into_inner())))
+    }
+
+    /// Strip `r` a part at a time (`stream.rs`) to `dst`, the picture's rows
+    /// in RGB; `rows` hears how many more there are. What `piece` says of a
+    /// strip is said of this one.
+    fn strip(&self, pieces: &Pieces, r: usize, dst: &mut [u8], (raw, scratch): (&mut Vec<u8>, &mut Vec<u8>), said: &mut Said, rows: impl Fn(usize)) -> Result<(), Failed> {
+        let words = |words: String| if words == tiff_jpeg::NO_ROOM { Failed::Memory } else { Failed::Said(words) };
+        let (y, _, height, cols) = pieces.shape(r);
+        let (spec, codec, top) = (&self.spec, self.spec.codec, y as usize);
+        let before = (y > 0).then(|| y.saturating_sub(self.seg_h));
+        let (at, count) = self.stored.piece(r, before, &mut said.lines).map_err(words)?;
+        let file = match &pieces.data {
+            PieceData::Mapped(m) | PieceData::Released(m) => &m[..],
+            PieceData::Reads(_) => return Err(words("the file is not mapped".into())),
+        };
+        let Some(mut data) = file.get(at as usize..(at + count) as usize) else { return Err(words("the file has changed".into())) };
+        let want = spec.coded_len(height, cols);
+        if codec == Codec::None {
+            libtiff::dump_mode(top, data.len() as u64, want as u64).map_err(words)?;
+            data = &data[..want];
+        }
+        let libtiff = |e: String| if e == tiff_jpeg::NO_ROOM { Failed::Memory } else { Failed::Said(libtiff_words(codec, &e, top)) };
+        let mut stream = Stream::new(spec, data, height, cols).map_err(libtiff)?;
+        let (most, row, row_out) = (rows_of(spec, cols), spec.samples_len(1, cols), cols * 3);
+        let bits = self.straight == Straight::Bits;
+        let mut got = 0;
+        for y in (0..height).step_by(most) {
+            if said.cancel.is_some_and(|c| c.load(Ordering::Relaxed) != 0) {
+                return Ok(()); // (`read` sees it too)
+            }
+            let n = most.min(height - y);
+            let out = &mut dst[y * row_out..(y + n) * row_out];
+            let (coded, samples) = (spec.coded_len(n, cols), n * row);
+            if bits {
+                if !room(raw, coded) {
+                    return Err(Failed::Memory);
+                }
+                let made = stream.read(&mut raw[..coded]).map_err(libtiff)?;
+                got += made;
+                raw[made..coded].fill(0);
+                self.bits(&raw[..coded], out, cols);
+            } else {
+                let picture = self.straight == Straight::Picture;
+                if (!picture && !room(raw, samples)) || (spec.in_two_steps() && !room(scratch, samples)) {
+                    return Err(Failed::Memory);
+                }
+                let into = if picture { &mut *out } else { &mut raw[..samples] };
+                let made = if spec.in_two_steps() {
+                    let made = stream.read(&mut scratch[..coded]).map_err(libtiff)?;
+                    scratch[made..samples].fill(0);
+                    spec.finish(made, n, cols, scratch, into);
+                    made
+                } else {
+                    let made = stream.read(into).map_err(libtiff)?;
+                    into[made..].fill(0);
+                    spec.finish(made, n, cols, &mut [], into);
+                    made
+                };
+                got += made;
+                if !picture {
+                    raw[..samples].chunks_exact(row).zip(out.chunks_exact_mut(row_out)).for_each(|(s, d)| self.row(s, d));
+                }
+            }
+            rows(n);
+        }
+        let warned = stream.end().map_err(libtiff)?;
+        self.heard(warned, got, want, top, said).map_err(words)
+    }
+
+    /// What a decoded piece from row `row` on comes to: its warning, and
+    /// whether it is short of rows. Of a fax page what is damaged is no
+    /// error: the other rows are shown, and its reader is told.
+    fn heard(&self, warned: Option<String>, got: usize, want: usize, row: usize, said: &mut Said) -> Result<(), String> {
+        let fax = matches!(self.spec.codec, Codec::Fax(_));
+        if got < want {
+            if !self.tiled && !fax {
+                return Err(short_words(self.spec.codec, row, want - got));
+            }
+            said.tile_lost = true;
+        }
+        if fax {
+            said.tile_lost |= warned.is_some();
+        } else {
+            said.lines.extend(warned);
+        }
+        Ok(())
+    }
+
+    /// 1-bit samples, eight to a byte, to 8-bit RGB.
+    fn bits(&self, src: &[u8], dst: &mut [u8], cols: usize) {
+        let turned = matches!(self.model.colours, Colours::Grey { invert: true, .. });
+        for (src, dst) in src.chunks_exact(cols.div_ceil(8)).zip(dst.chunks_exact_mut(cols * 3)) {
+            samples::bits(src, dst, turned);
+        }
     }
 
     /// Row of pieces `r` (every plane, every tile across) into `raw`, the
@@ -846,19 +1012,12 @@ impl VipsTiff {
             data
         };
         let mut warn = None;
-        let (got, want) = self
-            .spec
-            .decode_warned(data, rows, cols, scratch, buf, &mut warn)
-            .map_err(|e| if e == tiff_jpeg::NO_ROOM { e } else { libtiff_words(codec, &e, row) })?;
-        if got < want {
-            let short = short_words(codec, row, want - got);
-            if !self.tiled {
-                return Err(short);
-            }
-            said.tile_lost = true;
-        }
-        said.lines.extend(warn);
-        Ok(())
+        let idle = AtomicI32::new(0);
+        let (cancel, workers) = (said.cancel.unwrap_or(&idle), said.workers.max(1));
+        let spec = &self.spec;
+        let decoded = spec.decode_by(data, rows, cols, scratch, buf, |data, out| spec.codec_decode(data, (rows, cols), out, &mut warn, cancel, workers));
+        let (got, want) = decoded.map_err(|e| if e == tiff_jpeg::NO_ROOM { e } else { libtiff_words(codec, &e, row) })?;
+        self.heard(warn, got, want, row, said)
     }
 
     /// One row of decoded samples to 8-bit RGB.
@@ -868,7 +1027,8 @@ impl VipsTiff {
             Colours::Inks(inks) if dt == Dtype::U8 => inks.rgb8(src, false, dst),
             Colours::Inks(inks) if dt == Dtype::U16 => inks.rgb16(src, dst),
             Colours::Inks(inks) => {
-                // `vips_colour_code_build` casts to uchar what is not 16-bit.
+                // (What is not 16-bit is cut to 8 bits before the inks are
+                // looked up, as libvips' pixels show.)
                 const PART: usize = 256;
                 let mut cut = [0u8; PART * 4];
                 for (s, d) in src.chunks(PART * 4 * dt.size).zip(dst.chunks_mut(PART * 3)) {
@@ -879,15 +1039,16 @@ impl VipsTiff {
                 }
             }
             Colours::Multiband => multiband(dt, self.model.spp, src, dst),
+            Colours::Lab(lab) => lab.flat(src, dst),
             _ => to_rgb(&self.model, dt.size, src, dst),
         }
     }
 }
 
-/// libvips' `cast("uchar")` of a sample: cut to 0 to 255, then towards zero;
-/// 0 for what is not a number. A 32-bit unsigned number goes through a signed
-/// one, so 2^31 and more give 0, and a 16-bit float that is not a number is
-/// an infinity by the time it gets here (`half_2_float`).
+/// A sample as an 8-bit one, as libvips gives it: cut to 0 to 255, then
+/// towards zero; 0 for what is not a number. Two oddities its pixels show are
+/// kept: 32-bit unsigned numbers from 2^31 on give 0, and a 16-bit float that
+/// is not a number counts as an infinity of its sign.
 fn uchar(dt: Dtype, s: &[u8]) -> u8 {
     match (dt.num, dt.size) {
         (Num::U, 1) => s[0],
@@ -943,7 +1104,7 @@ fn to_rgb(m: &Model, size: usize, src: &[u8], dst: &mut [u8]) {
                 }
             }
             // (`row` and `decode` have these.)
-            Colours::Inks(_) | Colours::Multiband | Colours::NoPage(_) => {}
+            Colours::Inks(_) | Colours::Multiband | Colours::NoPage(_) | Colours::Lab(_) => {}
             Colours::Palette { table, n, .. } => {
                 let at = (sample(px, 0) as usize).min(n - 1);
                 for (k, ck) in c.iter_mut().enumerate() {
@@ -955,7 +1116,7 @@ fn to_rgb(m: &Model, size: usize, src: &[u8], dst: &mut [u8]) {
             let a = sample(px, ai);
             for ck in c.iter_mut().take(nb) {
                 if assoc {
-                    // vips_unpremultiply as tiffload does it, cast back.
+                    // (In single precision and cut, as libvips' pixels show.)
                     *ck = if a == 0 { 0 } else { ((*ck as f32 * (max as f32 / a as f32)) as u64).min(max) };
                 }
                 *ck = (*ck * a + max * (max - a)) / max;
@@ -997,9 +1158,7 @@ impl VipsTiff {
         if said.is_empty() {
             return None;
         }
-        let first = said.iter().find(|l| !l.contains("warnings")).unwrap_or(&said[0]);
-        let line = rare::vips_words(first);
-        Some(if line.is_empty() { messages::DAMAGED_PART.to_string() } else { messages::damaged_read(&line) })
+        Some(in_words(said.iter().find(|l| !l.contains("warnings")).unwrap_or(&said[0])))
     }
 
     /// `_load_again(why)` for a TIFF: the whole-TIFF read's picture in place
@@ -1017,6 +1176,8 @@ impl VipsTiff {
                 // tifffile might read it: not followed here.
                 return Err(later(a.header.kind, &format!("libvips fails on it ({why}), and {w}")));
             }
+            // (Not the file's fault.)
+            Err(whole::Refused::Error(e)) if matches!(e.kind, ErrorKind::Memory | ErrorKind::TooBig) => return Err(e),
             // `_plan_whole_tiff` raises: libvips' words.
             Err(whole::Refused::Error(_) | whole::Refused::Fails(_)) => return Err(rare::vips_damaged(why)),
         };
@@ -1057,6 +1218,13 @@ impl VipsTiff {
         }
         Ok(Some(if !said.is_empty() && !rare::lost(&said) { messages::damaged_read(&said) } else { messages::DAMAGED_PART.to_string() }))
     }
+}
+
+
+/// The note on a picture that was read all the same, after libvips' line.
+pub(super) fn in_words(line: &str) -> String {
+    let line = rare::vips_words(line);
+    if line.is_empty() { messages::DAMAGED_PART.to_string() } else { messages::damaged_read(&line) }
 }
 
 /// At least `n` bytes in `v`; false: no memory for them.

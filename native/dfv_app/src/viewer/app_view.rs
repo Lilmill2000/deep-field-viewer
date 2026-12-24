@@ -51,12 +51,14 @@ impl App {
     }
 
     /// A back buffer for the client area as it is now, with the strips and
-    /// the canvas in their colours, and no canvas row drawn.
-    fn new_buffer(&mut self) -> bool {
+    /// the canvas in their colours, and no canvas row drawn. (Not `blank`: the caller
+    /// writes the whole canvas.)
+    fn new_buffer(&mut self, blank: bool) -> bool {
         let (w, h) = self.win.client();
         self.layout = self.layout_for(w, h);
-        self.buf = BackBuffer::new(w, h);
-        self.spare = None;
+        // (One that is there is better than a new one, whose memory comes page by page.)
+        let kept = [self.tools.over.take(), self.spare.take()].into_iter().flatten().find(|b| (b.w, b.h) == (w, h));
+        self.buf = kept.or_else(|| BackBuffer::new(w, h));
         let Some(buf) = self.buf.as_mut() else { return false };
         buf.fill(self.layout.toolbar, WINDOW);
         buf.fill(self.layout.status, WINDOW);
@@ -65,7 +67,9 @@ impl App {
             // The panel, and the gap beside it.
             buf.fill(Rect { x: c.x + c.w, w: w - c.x - c.w, ..c }, WINDOW);
         }
-        buf.fill(c, CANVAS);
+        if blank {
+            buf.fill(c, CANVAS);
+        }
         self.drawn = (0..self.layout.canvas.h.max(0)).map(|_| AtomicBool::new(false)).collect();
         self.fallback = vec![false; self.drawn.len()];
         self.preview_rows = vec![false; self.drawn.len()];
@@ -714,7 +718,7 @@ impl App {
                 }
             }
         }
-        if !self.new_buffer() {
+        if !self.new_buffer(true) {
             return false;
         }
         self.frame_made = true;
@@ -981,6 +985,10 @@ impl App {
 
     pub(super) fn on_size(&mut self) -> bool {
         if !self.frame_made {
+            #[cfg(any(test, not(windows)))]
+            if let (Some(f), (w @ 1.., h @ 1..)) = (&self.first, self.win.client()) {
+                f.aim(first::Target { w, h, dpi: self.dpi() });
+            }
             return false;
         }
         let (w, h) = self.win.client();
@@ -990,18 +998,59 @@ impl App {
         if self.buf.as_ref().is_some_and(|b| (b.w, b.h) == (w, h)) && self.layout == self.layout_for(w, h) {
             return false;
         }
-        if !self.new_buffer() {
+        // In a window that keeps its size (a tool's panel comes or goes) the canvas as it
+        // was stands in for the new one, with what it didn't show of the picture drawn
+        // beside it: what came is there at once, and the picture is drawn when that is
+        // painted, however long it takes (`on_bands`).
+        let (canvas, view) = (self.layout.canvas, self.view);
+        let whole = self.loaded.is_some() && self.waiting.is_none() && self.drawn.iter().all(|d| d.load(Ordering::Relaxed));
+        let old = self.buf.take_if(|b| whole && (b.w, b.h) == (w, h));
+        if !self.new_buffer(old.is_none()) {
             return false;
         }
         if self.waiting.is_some() {
             self.draw_waiting();
         }
-        self.draw_new_rows();
+        match (old, self.buf.as_mut()) {
+            (Some(mut old), Some(buf)) => {
+                let c = self.layout.canvas;
+                let workers = dfv_engine::work::workers_for(c.h.max(0) as usize, dfv_engine::work::DRAW_ROWS);
+                let had = render::stretch((&mut old, canvas, &view), buf, (c, &self.view), workers);
+                // (Its memory is what the tools draw in next.)
+                self.tools.over = Some(old).filter(|_| self.tools.draw());
+                self.draw_beside(had);
+                self.win.post(Msg::Bands);
+            }
+            _ => drop(self.draw_new_rows()),
+        }
         self.invalidate(None);
         // The cache's views are made again for this canvas (§9).
         self.cache.set_canvas(self.cache_canvas());
         self.tell(News::Layout);
         true
+    }
+
+    /// The canvas has the picture in its part `had` (`render::stretch`): draw the rest
+    /// of the picture that it shows, where the panel was. (`drawn` hears nothing of it.)
+    fn draw_beside(&mut self, had: Rect) {
+        let Some(g) = self.geom() else { return };
+        let (x0, y0) = self.view.to_widget(0.0, 0.0, g.cw, g.ch);
+        let (x1, y1) = self.view.to_widget(g.w as f64, g.h as f64, g.cw, g.ch);
+        // The pixels whose middle is on the picture: before those that are there, and behind.
+        let missing = |from: f64, to: f64, all: f64, at: i32, n: i32| {
+            let end = |v: f64| (v - 0.5).ceil().clamp(0.0, all) as usize;
+            let (from, to, at, past) = (end(from), end(to), at as usize, (at + n) as usize);
+            [(from, to.min(at)), (from.max(past), to)]
+        };
+        let (rows, cols) = (missing(y0, y1, g.ch, had.y, had.h), missing(x0, x1, g.cw, had.x, had.w));
+        let whole = |all: f64| (0, all as usize);
+        for (rows, cols) in rows.map(|r| (r, whole(g.cw))).into_iter().chain(cols.map(|c| (whole(g.ch), c))) {
+            if rows.0 < rows.1 && cols.0 < cols.1 {
+                let todo: Vec<_> = (0..self.drawn.len()).map(|y| AtomicBool::new((rows.0..rows.1).contains(&y))).collect();
+                let done: Vec<_> = todo.iter().map(|_| AtomicBool::new(false)).collect();
+                self.render(&todo, cols, &done, false);
+            }
+        }
     }
 
     pub(super) fn paint(&mut self) {

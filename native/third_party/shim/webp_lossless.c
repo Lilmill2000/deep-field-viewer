@@ -1589,12 +1589,6 @@ static int make_indexes_room(VP8LEncoder *enc, int width, int height) {
 /* As many pieces as a thread writes at a time. */
 #define TOGETHER 16
 
-/* libwebp's writer hands on 32 bits at a time on x86-64, and 16 on everything
- * else. Threads meet at such words: one that began in the middle of a larger
- * one would first write zeros over the end of the one before it. */
-#define OUT_BITS VP8L_WRITER_BITS
-#define OUT_BYTES(at) ((at) / OUT_BITS * VP8L_WRITER_BYTES)
-
 typedef struct {
     /* The bits it takes; then where it begins, from `to` on. */
     uint64_t at;
@@ -1675,16 +1669,16 @@ static void store_work(void *arg, int i) {
     } else {
         /* (Its first word is another's too, whose bits come into it later; and
          * no writer here is ever short of room.) */
-        uint8_t *const to = p->to + OUT_BYTES(run->at);
-        VP8LBitWriter bw = { .buf = to, .cur = to, .end = p->end, .used = (int) (run->at % OUT_BITS) };
+        uint8_t *const to = p->to + run->at / 32 * 4;
+        VP8LBitWriter bw = { .buf = to, .cur = to, .end = p->end, .used = (int) (run->at % 32) };
         for (; piece < end; piece++) store_piece(p, piece, &bw);
-        if (bw.used >= OUT_BITS) VP8LPutBitsFlushBits(&bw);
+        if (bw.used >= 32) VP8LPutBitsFlushBits(&bw);
         run->left = (uint32_t) bw.bits;
         run->last = bw.cur;
     }
 }
 
-/* `bits` more in a word (and none in the next, where that is one of 16). */
+/* `bits` more in a word. */
 static void add_bits(uint8_t *const word, uint32_t bits) {
     uint32_t v;
     memcpy(&v, word, 4);
@@ -1703,7 +1697,7 @@ static int store_image(VP8LBitWriter *bw, int width, int bits, const VP8LBackwar
     p.runs = (Run *) WebPSafeMalloc(n, sizeof(*p.runs));
     if (p.runs == NULL) return no_memory(pic);
     spread(pic, store_work, &p, n);
-    if (bw->used >= OUT_BITS) VP8LPutBitsFlushBits(bw);
+    if (bw->used >= 32) VP8LPutBitsFlushBits(bw);
     uint64_t at = bw->used;
     for (int i = 0; i < n; i++) {
         const uint64_t begins = at;
@@ -1711,7 +1705,7 @@ static int store_image(VP8LBitWriter *bw, int width, int bits, const VP8LBackwar
         p.runs[i].at = begins;
     }
     /* (And some for the end of the file.) */
-    const size_t so_far = bw->cur - bw->buf, size = so_far + OUT_BYTES(at) + 64;
+    const size_t so_far = bw->cur - bw->buf, size = so_far + at / 32 * 4 + 64;
     int ok = !bw->error && !stopped(pic);
     if (ok && size > (size_t) (bw->end - bw->buf)) {
         uint8_t *const larger = (uint8_t *) WebPSafeMalloc(1, size);
@@ -1733,13 +1727,13 @@ static int store_image(VP8LBitWriter *bw, int width, int bits, const VP8LBackwar
     if (ok) {
         /* (Every other word was filled by somebody.) */
         uint32_t last = 0;
-        bw->cur = p.to + OUT_BYTES(at);
+        bw->cur = p.to + at / 32 * 4;
         memcpy(bw->cur, &last, 4);
         add_bits(p.to, (uint32_t) bw->bits);
         for (int i = 0; i < n; i++) add_bits(p.runs[i].last, p.runs[i].left);
         memcpy(&last, bw->cur, 4);
         bw->bits = last;
-        bw->used = (int) (at % OUT_BITS);
+        bw->used = (int) (at % 32);
     }
     WebPSafeFree(p.runs);
     return ok || (pic->error_code == VP8_ENC_OK && no_memory(pic));

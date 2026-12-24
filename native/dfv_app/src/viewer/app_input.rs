@@ -3,7 +3,7 @@
 use super::opener::Trigger;
 use super::os::{Cursor, Key};
 use super::view::{Geom, View, ZOOM_STEP};
-use super::{arrows, fullscreen, opener, words, App};
+use super::{arrows, fullscreen, words, App};
 
 impl App {
     /// `on_hover` (1802-1821): the pixel label for client (x, y).
@@ -160,8 +160,7 @@ impl App {
     }
 
     /// A toolbar action (1393-1408), from the toolbar or the full-screen
-    /// bar. True when the window should be updated now. Save as and Crop /
-    /// export hand the picture to the Python tools (§13, `handoff.rs`).
+    /// bar. True when the window should be updated now.
     pub(super) fn act(&mut self, act: words::Act) -> bool {
         match act {
             words::Act::Fit => self.change_view(|v, g| *v = View::fitted(g)),
@@ -184,16 +183,7 @@ impl App {
                 self.want_full = true;
                 false
             }
-            words::Act::SaveAs | words::Act::Crop => {
-                // Exports and the crop tool use the real decode only (§12b).
-                if self.picture.as_ref().is_some_and(|p| p.raw == opener::Raw::Preview) {
-                    self.raw_wait = Some(act);
-                    self.say(if act == words::Act::Crop { words::CROP_WAITS_FOR_RAW } else { words::SAVE_AS_WAITS_FOR_RAW }.into());
-                    self.refresh_chrome(false);
-                    return true;
-                }
-                self.request_tool(act)
-            }
+            words::Act::SaveAs | words::Act::Crop => self.tools_act(act),
         }
     }
 

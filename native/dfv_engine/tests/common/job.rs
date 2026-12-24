@@ -61,9 +61,6 @@ pub fn felt(run: &mut std::process::Command) -> &mut std::process::Command {
     run
 }
 
-/// What was freed goes back to the system: Windows keeps none of it.
-pub fn settle() {}
-
 fn counters() -> windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS {
     use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows::Win32::System::Threading::GetCurrentProcess;
@@ -71,11 +68,6 @@ fn counters() -> windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS 
     // SAFETY: this process's pseudo handle and a live struct of the size it says.
     assert!(unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb) }.as_bool());
     m
-}
-
-/// What this process holds now: on Windows all it has committed.
-pub fn held() -> u64 {
-    committed()
 }
 
 /// What this process has committed now.

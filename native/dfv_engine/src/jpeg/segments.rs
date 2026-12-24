@@ -511,7 +511,7 @@ fn subsampling_name(factors: &[(u8, u8)], hmax: u8, vmax: u8) -> &'static str {
 
 /// libvips' default resolution for a JPEG: 72 dpi, in pixels per mm.
 const DEFAULT_XRES: f64 = 72.0 / 25.4;
-/// libvips' most ICC chunks (`MAX_APP2_SECTIONS`; chunk 101 is dropped).
+/// The most ICC chunks libvips takes (found by trying: chunk 101 is dropped).
 const ICC_CHUNKS: usize = 100;
 
 /// The header facts, by libvips' rules (see [`Facts`]).

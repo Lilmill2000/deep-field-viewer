@@ -9,7 +9,8 @@
 //! design's pass mark is 2 levels), its warning, `how` and error text,
 //! whichever of its readers had the file (libvips, then Pillow or
 //! imagecodecs). And CMYK and YCCK (`make_cmyk_p57`): with a press profile of
-//! their own, none, or one libvips does not take, exact too.
+//! their own, none, or one libvips does not take, within 1 level (P6-R6b,
+//! `fixture::INKS`).
 //!
 //! Run `.venv\Scripts\python.exe native\dfv_engine\tests\fixtures\make.py`
 //! first; the tests fail if the folder is missing.
@@ -26,7 +27,11 @@ fn every_rare_jpeg_fixture_as_python() {
         "jpeg_arith", "jpeg_lossless", "jpeg_12bit", "jpeg_two_components", "jpeg_sof", "jpeg_cmyk", "jpeg_scans_42", "jpeg_scans_440",
         "garbage.jpg",
     ]);
-    let read = fixture::check_all(&list, Kind::Jpeg, |_| Want::Python { tolerance: 0 });
+    let read = fixture::check_all(&list, Kind::Jpeg, |name| {
+        // libvips brings the inks to RGB by a profile, Pillow by its own rule.
+        let how = list.iter().find(|(n, _)| n == name).and_then(|(_, e)| e.get("how").and_then(|h| h.str()));
+        if name.starts_with("jpeg_cmyk") && how == Some("JPEG via libvips") { Want::Inks } else { Want::Python { tolerance: 0 } }
+    });
     assert!(read.len() >= 111, "only {} rare JPEG fixtures", read.len());
     let how = |name: &str| list.iter().find(|(n, _)| n == name).and_then(|(_, e)| e.get("how").and_then(|h| h.str()).map(str::to_string));
     // Each of Python's roads is taken by some of them.
@@ -157,7 +162,7 @@ fn pillow_starves_on_arithmetic_scans_past_its_first_64_kib() {
 /// time and hides the effect (P5-7 notes, 2026-12-21), so the bench corpus's
 /// photo.jpg (Huffman-coded, same IDCT and colour code) shows it best.
 #[test]
-#[ignore = "a measurement"]
+#[ignore]
 fn measure_the_sse2_hold() {
     use dfv_engine::jpeg::turbo::{hold_simd_to_sse2, simd_held_to_sse2, Layout, Turbo};
     use std::time::Instant;

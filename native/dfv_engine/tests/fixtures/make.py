@@ -19,7 +19,7 @@ The files go into native/target/fixtures/ (or DIR). For every fixture
                       load ended without an error
 
 plus index.json, which lists them with the budget every store was opened with
-(fax.json is another index: make_fax.py).
+(fax.json is another index: make_fax.py; old/old.json too: make_legacy.py).
 
 Everything is made from fixed seeds and fixed settings, so running the script
 twice gives identical files. It refuses to run while a benchmark is running
@@ -42,6 +42,7 @@ import sys
 import zlib
 
 import make_fax
+import make_legacy
 import moving
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -993,6 +994,7 @@ def make_all(out, np, Image, tifffile, imagecodecs, jpeg_parallel, formats, adob
     make_jpeg_damage_p57r(put, np, imagecodecs)
     make_tiff_counts_p57r(put, np, Image)
     make_fax.make(out, np, Image)       # (strips for tests/fax.rs, no files to open)
+    make_legacy.make(out, np, Image, formats)      # (files for tests/legacy.rs, in a folder of their own)
     return made
 
 
@@ -1631,16 +1633,17 @@ def usual_warning(im, path, scrub, first):
     keeps one list of errors for the whole process, and its colour conversion on
     the pool now and then empties it, or adds to it, before libjpeg's words are
     taken from it: 1 to 8 opens in a hundred warn in other words (the pixels are
-    always the same), on a full PC up to 40. One open would record one of those
-    now and then: 15 of them, or as many as it takes until one leads by 5."""
+    always the same). One open would record one of those now and then."""
     said = [first]
-    while len(said) < 15 or 2 * said.count(max(set(said), key=said.count)) < len(said) + 5:
-        if len(said) == 200:
-            raise SystemExit(f"make.py: {os.path.basename(path)}: no usual warning among {said}")
+    # (On a full PC the other words come more often: then it is asked longer.)
+    while len(said) < 15 or (said.count(usual) * 3 < len(said) * 2 and len(said) < 90):
         store = im.ImageStore.open(path, workers=WORKERS, ram=RAM)
         store.done.wait(LOAD_TIMEOUT)
         said.append(scrub(store.warning) if store.warning else store.warning)
-    return max(set(said), key=said.count)
+        usual = max(set(said), key=said.count)
+    if said.count(usual) * 3 < len(said) * 2:
+        raise SystemExit(f"make.py: {os.path.basename(path)}: no usual warning among {said}")
+    return usual
 
 
 def bmp_by_hand(w, h, bits, rows, palette=None, compression=0, header=40, masks=None, size_image=None,
@@ -2252,9 +2255,10 @@ def make_avif_p53(put, np, Image, imagecodecs, adobe):
     transparency, turns, crops, grids, sequences, profiles and film grain,
     each against what Python (libavif, dav1d) makes of it. imagecodecs and
     Pillow write the pictures; the boxes neither writes are added after
-    (heif_edit.py). dfv_engine's tests/avif.rs has the marks: within 2
+    (bench/heif_edit.py). dfv_engine's tests/avif.rs has the marks: within 2
     levels, exact where no matrix is needed (`avif_lossless*`, `avif_grey*`),
     and three files Python itself is further off (GATE1 1.4 item 33)."""
+    sys.path.insert(1, os.path.join(REPO, "bench"))
     import heif_edit as he
 
     H, W = 149, 203                             # halved chroma ends inside a pair both ways
@@ -3650,21 +3654,22 @@ def make_rare_p58(put, np, Image, imagecodecs):
 
     # -- The dropped kinds (4.10): identified, and told so --------------------------------------------
     small = pic[:16, :16].copy()
-    bw = Image.fromarray(grey[:16, :16]).point(lambda v: 255 if v > 127 else 0).convert("1")
     put("drop_jls.jls", imagecodecs.jpegls_encode(small), "JPEG-LS")
     put("drop_jls_named.jpg", imagecodecs.jpegls_encode(small), "JPEG-LS named .jpg")
-    put("drop_svg.svg", b'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#3a6"/></svg>', "SVG")
-    put("drop_icns.icns", pil_img(Image.fromarray(np.dstack([small, small[:, :, 0]])).resize((32, 32)), "ICNS"), "ICNS")
-    put("drop_sgi.sgi", pillow(small, "SGI"), "SGI")
-    put("drop_sgi.bw", pillow(grey[:16, :16], "SGI"), "SGI named .bw")
-    put("drop_xbm.xbm", pil_img(bw, "XBM"), "XBM")
-    put("drop_xpm.xpm", b'/* XPM */\nstatic char *x[] = {\n"2 2 2 1",\n"a c #FFFFFF",\n"b c #000000",\n"ab",\n"ba"\n};\n', "XPM")
-    put("drop_ras.ras", struct.pack(">8I", 0x59A66A95, 16, 16, 24, 768, 1, 0, 0) + small[:, :, ::-1].tobytes(), "Sun raster")
-    put("drop_im.im", pil_img(Image.fromarray(small), "IM"), "IM")
-    put("drop_msp.msp", pil_img(bw, "MSP"), "MSP")
-    put("drop_dcx.dcx", struct.pack("<III", 0x3ADE68B1, 12, 0) + pillow(small, "PCX"), "DCX (one PCX page)")
-    put("drop_blp.blp", pil_img(Image.fromarray(small).quantize(16), "BLP"), "BLP")
-    put("drop_pcd.pcd", bytes(2048) + b"PCD_" + bytes(4096), "Photo CD (header only)")
+    # -- One of each of the ten old kinds (P6-F1, F2; all their varieties: make_legacy.py) -------------
+    bw = Image.fromarray(grey[:16, :16]).point(lambda v: 255 if v > 127 else 0).convert("1")
+    put("old_icns.icns", pil_img(Image.fromarray(np.dstack([small, small[:, :, 0]])).resize((32, 32)), "ICNS"), "ICNS")
+    put("old_sgi.sgi", pillow(small, "SGI"), "SGI")
+    put("old_sgi.bw", pillow(grey[:16, :16], "SGI"), "SGI named .bw")
+    put("old_xbm.xbm", pil_img(bw, "XBM"), "XBM")
+    put("old_xpm.xpm", b'/* XPM */\nstatic char *x[] = {\n"2 2 2 1",\n"a c #FFFFFF",\n"b c #000000",\n"ab",\n"ba"\n};\n', "XPM")
+    put("old_ras.ras", struct.pack(">8I", 0x59A66A95, 16, 16, 24, 768, 1, 0, 0) + small[:, :, ::-1].tobytes(), "Sun raster")
+    put("old_im.im", pil_img(Image.fromarray(small), "IM"), "IM")
+    put("old_msp.msp", pil_img(bw, "MSP"), "MSP")
+    put("old_dcx.dcx", struct.pack("<III", 0x3ADE68B1, 12, 0) + pillow(small, "PCX"), "DCX (one PCX page)")
+    put("old_blp.blp", pil_img(Image.fromarray(small).quantize(16), "BLP"), "BLP")
+    ramp = (np.add.outer(np.arange(512), np.arange(768)) // 5).astype(np.uint8)
+    put("old_pcd.pcd", make_legacy.pcd(np, ramp, 156 - ramp[::2, ::2] // 8, 120 + ramp[::2, ::2] // 8, 0), "Photo CD")
 
 
 # --------------------------------------------------------------------------------------

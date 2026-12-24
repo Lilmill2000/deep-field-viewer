@@ -189,12 +189,10 @@ fn every_file_comes_as_other_programs_read_it() {
             Ok(Some(again)) if bytes_of(&again) == samples => {}
             other => wrong.push(format!("{name}: on one worker {:?}", other.map(|p| p.is_some()))),
         }
-        // Laid on the page: the plain road's picture. (But for one that road
-        // brightens for what can't be seen: it is blank, or nearly.)
+        // Laid on the page: the plain road's picture.
         let hidden = *want.at("hidden") == Json::Bool(true);
         cut_out += hidden as usize;
         match plain {
-            Ok(_) if hidden => {}
             Ok((_, rgb, _)) => {
                 let off = |cut| on_the_page(&got, cut).iter().zip(&rgb).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
                 let worst = off(false).min(off(true));
@@ -209,7 +207,49 @@ fn every_file_comes_as_other_programs_read_it() {
     }
     println!("{some} pictures, {cut_out} of them cut out of the dark, {none} times None, {} left: {}", left.len(), left.join(" "));
     assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
-    assert!(some > 700 && none > 300 && cut_out > 80 && left.is_empty());
+    assert!(some > 800 && none > 300 && cut_out > 160 && left.is_empty());
+}
+
+/// A dark picture cut out, its colours multiplied by an opacity of a half and
+/// nothing or a very bright nothing around it: on the plain road each colour is
+/// the one it has in the same picture without a cut, half on the page.
+#[test]
+fn a_dark_cut_out_is_brightened_as_it_is_by_itself() {
+    let _m = with_memory();
+    let d = Scratch::new("dark");
+    let (w, h) = (301, 257);
+    let mut alone = picture(w, h, false, 32);
+    let Samples::F32(ink) = &mut alone.samples else { unreachable!() };
+    ink.iter_mut().for_each(|v| *v *= 0.03);
+    let ink = ink.clone();
+    let shown = |name: &str, data: &[u8], ram: u64| {
+        let path = d.file(name, data);
+        assert!(rich(&path, fixture::PLENTY).unwrap().is_none(), "{name}: brightened, so the plain road's");
+        fixture::load(&path, Budget { ram, workers: 2 }).unwrap_or_else(|e| panic!("{name}: {e}")).1
+    };
+    for (packed, rows) in [(Packed::Not, 64), (Packed::Lzw, 64), (Packed::Deflate, 900), (Packed::Deflate, 5 * h as usize)] {
+        let bright = shown("alone.tif", &tiff(&alone, packed, rows.min(h as usize)), 1 << 30);
+        assert!(bright.iter().map(|&v| v as u64).sum::<u64>() / bright.len() as u64 > 40, "not brightened");
+        for hidden in [0.0, 1e6] {
+            let mut cut = Picture::blank(w, 5 * h, true, 32).unwrap();
+            let Samples::F32(all) = &mut cut.samples else { unreachable!() };
+            for (i, px) in all.chunks_exact_mut(4).enumerate() {
+                match ink.get(i * 3..i * 3 + 3) {
+                    Some(v) => px.copy_from_slice(&[v[0] * 0.5, v[1] * 0.5, v[2] * 0.5, 0.5]),
+                    None => px.copy_from_slice(&[hidden, hidden, hidden, 0.0]),
+                }
+            }
+            let mut data = tiff(&cut, packed, rows);
+            let at = data.windows(8).rposition(|e| e == [82, 1, 4, 0, 1, 0, 0, 0]).expect("ExtraSamples") + 8;
+            data[at] = 1; // (multiplied in)
+            for ram in [1 << 30, w as u64 * h as u64 * 5 * 12 + (48 << 20)] {
+                let px = shown("cut.tif", &data, ram);
+                let off = px.iter().zip(&bright).map(|(a, b)| (*a as f32 - (*b as f32 + 255.0) / 2.0).abs()).fold(0.0, f32::max);
+                assert!(off <= 1.5, "{packed:?} {rows} hidden {hidden}: {off} levels away");
+                assert!(px[bright.len()..].iter().all(|&v| v == 255), "{packed:?} {rows}: the page");
+            }
+        }
+    }
 }
 
 /// Noise, slopes and flat colour, with every opacity.
@@ -637,8 +677,8 @@ fn a_stop_is_heard() {
             });
         }
         println!("{name}: {whole:?}; stopped after {late:?}");
-        // (A small one may be done before the other thread has its turn, on a virtual machine any that is quick.)
-        assert!((late.len() >= 3 || i >= big || whole < Duration::from_millis(200)) && (soon > late.len() / 2 || late.is_empty()), "{name}: {whole:?}, {late:?}");
+        // (A small one may be done before the other thread has its turn.)
+        assert!((late.len() >= 3 || i >= big) && (soon > late.len() / 2 || late.is_empty()), "{name}: {whole:?}, {late:?}");
     }
 }
 
@@ -665,15 +705,11 @@ fn more_strips_than_the_picture_has() {
             s.truncate(60 * height * p.channels());
             let alone = rich(&d.file("alone.tif", &tiff_of(&alone, packed, 16, format)), budget).unwrap();
             let got = rich(&d.file("surplus.tif", &data), budget).unwrap();
-            if (packed, height) == (Packed::Deflate, 15) {
-                assert!(got.is_none()); // (Deflate that holds more than its strip is the plain road's.)
-                continue;
-            }
             assert!(got == alone, "{alpha} {format} {packed:?} {height}");
             taken += alone.is_some() as u32;
         }
     }
-    assert!(taken >= 12, "{taken} of 20");
+    assert!(taken >= 12, "{taken} of 24");
 }
 
 /// 2,000 damaged copies of each format: a picture, None or an error, soon,

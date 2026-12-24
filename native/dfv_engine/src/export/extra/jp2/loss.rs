@@ -5,15 +5,22 @@
 
 use crate::export::geometry::View;
 use crate::export::jpeg::{quant_tables, NATURAL_ORDER};
+use crate::export::parts::Crop;
 
 /// The side of a tile that is tried.
 const SIDE: u32 = 768;
 
-/// Nine tiles spread over the picture; fewer of one that isn't larger.
-pub fn tiles<'a>(view: &View<'a>) -> Vec<View<'a>> {
+/// Where nine tiles lie that are spread over a picture; fewer of one that isn't
+/// larger.
+pub fn places((w, h): (u32, u32)) -> Vec<Crop> {
     let at = |n: u32, k: u32| (n.saturating_sub(SIDE) as u64 * k as u64 / 2) as u32;
-    let (across, down) = (if view.w > SIDE { 3 } else { 1 }, if view.h > SIDE { 3 } else { 1 });
-    (0..across * down).map(|k| view.crop(at(view.w, k % across), at(view.h, k / across), view.w.min(SIDE), view.h.min(SIDE))).collect()
+    let (across, down) = (if w > SIDE { 3 } else { 1 }, if h > SIDE { 3 } else { 1 });
+    (0..across * down).map(|k| (at(w, k % across), at(h, k / across), w.min(SIDE), h.min(SIDE))).collect()
+}
+
+/// These tiles.
+pub fn tiles<'a>(view: &View<'a>) -> Vec<View<'a>> {
+    places((view.w, view.h)).into_iter().map(|(x, y, w, h)| view.crop(x, y, w, h)).collect()
 }
 
 /// A number of each of 8 blocks that are worked on at the same time.

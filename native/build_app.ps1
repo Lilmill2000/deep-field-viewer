@@ -1,6 +1,7 @@
 <#
 Builds dfv_app.exe, the native command line of Deep Field Viewer (Phase 2 of
-docs/SPEED_PLAN.md; docs/PHASE2_DESIGN.md section 2.4). The exe stays in
+docs/SPEED_PLAN.md; docs/PHASE2_DESIGN.md section 2.4), and dfv_console.exe,
+its console helper (docs/PHASE6_DESIGN.md 7.4). Both stay in
 native\target\release: this script copies nothing anywhere. dfv_core.dll is
 still built by build.ps1, which this does not touch.
 
@@ -22,7 +23,7 @@ still built by build.ps1, which this does not touch.
   -Env        only print the build environment below (as PowerShell and as
               Git Bash lines), so that a direct `cargo` call can set the same
               variables; nothing is built
-  -Check      only look whether the core, the engine and the program, with their tests,
+  -Check      only look whether the engine and the program, with their tests,
               compile for Linux and macOS (`cargo check` with
               DFV_CHECK_ONLY=1: no C library is needed or linked; about half a
               minute each), and say what is left. Needs the targets of
@@ -133,7 +134,7 @@ try {
         $passed = @()
         foreach ($target in 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'x86_64-apple-darwin', 'aarch64-apple-darwin') {
             if ($there -notcontains $target) { Write-Host "${target}: skipped, Rust's part for it is not installed"; continue }
-            foreach ($package in 'dfv_core', 'dfv_engine', 'dfv_app') {
+            foreach ($package in 'dfv_engine', 'dfv_app') {
                 & cargo @toolchain check -p $package --all-targets --release --locked --keep-going --message-format short --target $target
                 if ($LASTEXITCODE -eq 0) { $passed += "$package for $target" } else { $failed += "$package for $target" }
             }
@@ -148,12 +149,17 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'The engine or app tests failed' }
     }
     & cargo @toolchain build -p dfv_app --release --locked
-    if ($LASTEXITCODE -ne 0) { throw 'Building dfv_app.exe failed' }
+    if ($LASTEXITCODE -ne 0) { throw 'Building dfv_app.exe and dfv_console.exe failed' }
 } finally {
     $env:PATH = $oldPath
     foreach ($k in $vars.Keys) { [Environment]::SetEnvironmentVariable($k, $oldVars[$k], 'Process') }
     Pop-Location
 }
 
-$exe = Join-Path $PSScriptRoot 'target\release\dfv_app.exe'
-Write-Host "Built $exe ($([math]::Round((Get-Item $exe).Length / 1KB)) KB)"
+foreach ($name in 'dfv_app.exe', 'dfv_console.exe') {
+    $exe = Join-Path $PSScriptRoot "target\release\$name"
+    $size = (Get-Item $exe).Length
+    Write-Host "Built $exe ($([math]::Round($size / 1KB)) KB)"
+    # (It starts before every command. 250 KB as it is; R2 adds its version.)
+    if ($name -eq 'dfv_console.exe' -and $size -gt 300KB) { throw "$name has $size bytes: at most 300 KB (docs/PHASE6_DESIGN.md 7.4)" }
+}

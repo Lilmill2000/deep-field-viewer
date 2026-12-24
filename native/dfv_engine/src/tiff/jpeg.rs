@@ -241,7 +241,7 @@ pub enum Colour {
     /// `JCS_UNKNOWN` for a page that is not YCbCr: the components are the
     /// samples, as they are.
     Rgb,
-    /// libtiff's `JPEGCOLORMODE_RGB` for a YCbCr page (libvips sets it):
+    /// libtiff's `JPEGCOLORMODE_RGB` for a YCbCr page (libvips' pictures of one are RGB):
     /// the components are YCbCr, whatever the piece's markers say.
     Ycc,
 }

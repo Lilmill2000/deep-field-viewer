@@ -1,0 +1,47 @@
+# The engine's system layer for Linux and macOS (src/sys), the modules that call
+# it, and the C and C++ libraries (src/clib, jpeg/turbo.rs), as a crate of their
+# own: the engine itself compiles there only with Windows' codecs behind `cfg`
+# (PHASE6_DESIGN 9.2, S4). It takes the engine's name, so that the tests need no
+# change when S5 runs them on the whole engine; this folder and its steps in
+# native.yml go then. The libraries come first:
+#
+#   python3 third_party/build_deps.py
+#   cargo test --manifest-path dfv_engine/tests/unix/Cargo.toml --target-dir target --release --locked
+
+[package]
+name = "dfv_engine"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+build = "../../build.rs"
+
+# Not a member of native/'s workspace: its own Cargo.lock (the same versions).
+[workspace]
+
+[lib]
+path = "lib.rs"
+
+[[test]]
+name = "unix_memory"
+path = "../unix_memory.rs"
+
+[[test]]
+name = "clib"
+path = "../clib.rs"
+
+[[test]]
+name = "cxx_probe"
+path = "../cxx_probe.rs"
+
+# As in ../../Cargo.toml.
+[dependencies]
+dfv_core = { path = "../../.." }
+zune-jpeg = { path = "../../vendor/zune-jpeg", version = "=0.5.15", default-features = false, features = ["x86", "std"] }
+turbojpeg-sys = { version = "=1.2.0", default-features = false, features = ["cmake", "require-simd"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
+[dev-dependencies]
+image-webp = { path = "../../vendor/image-webp", version = "=0.2.5", default-features = false }

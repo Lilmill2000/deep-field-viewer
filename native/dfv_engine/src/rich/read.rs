@@ -1,10 +1,10 @@
 //! Pictures read for the rich road: PNG (`png::rich`) and TIFF (`tiff::rich`)
-//! by item E4, WebP, AVIF, JPEG XL and JPEG 2000 by E6.
+//! by item E4, WebP, AVIF, JPEG XL and JPEG 2000 by E6; and drawings (SVG).
 
 use std::path::Path;
 use std::sync::atomic::AtomicI32;
 
-use super::Picture;
+use super::{Picture, Samples};
 use crate::budget::Budget;
 use crate::error::{Error, ErrorKind};
 use crate::how::How;
@@ -25,13 +25,19 @@ use crate::RAM_SHARE;
 pub fn read(path: &Path, kind: Kind, how: How, floats: bool, budget: Budget, cancel: &AtomicI32) -> Result<Option<Picture>, Error> {
     let read = Reading::default().run(|| match kind {
         Kind::Png | Kind::Apng => crate::png::rich::read(path, kind, budget, cancel),
-        Kind::Tiff if how.page == 0 => crate::tiff::rich::read(path, floats, budget, cancel),
+        Kind::Tiff => crate::tiff::rich::read(path, how.page, floats, budget, cancel),
+        Kind::Svg => crate::svg::picture(path, how, budget, cancel).map(|p| Some(p).filter(shows_the_page)),
         _ => Ok(None),
     });
     match read {
         Err(e) if e.kind == ErrorKind::Damaged => Ok(None),
         read => read,
     }
+}
+
+/// Whether anything of 8 bits with opacity isn't covered whole.
+fn shows_the_page(p: &Picture) -> bool {
+    matches!(&p.samples, Samples::U8(samples) if samples.chunks_exact(4).any(|p| p[3] < 255))
 }
 
 /// `Picture::blank` for a picture of `w` x `h` stored turned (`turn`), unless

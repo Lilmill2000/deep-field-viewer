@@ -19,6 +19,8 @@
 pub(crate) mod apng;
 pub(crate) mod rich;
 
+pub use apng::crc32;
+
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

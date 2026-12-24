@@ -31,6 +31,10 @@ pub enum Codec {
     /// by `tiff::jpeg`, never by [`decode`] (and never named by `from_tiff`,
     /// so the whole-TIFF reader does not take it).
     Jpeg,
+    /// 2, 3, 4 and 32771, and pictures of other formats (`inside.rs`; P6-F6).
+    /// `inside::codec` names them.
+    Fax(super::inside::FaxOf),
+    Picture(super::inside::Picture),
 }
 
 impl Codec {
@@ -40,7 +44,8 @@ impl Codec {
             5 => Codec::Lzw,
             8 | 32946 => Codec::Deflate,
             32773 => Codec::PackBits,
-            50000 => Codec::Zstd,
+            // (34926: the number it had at first.)
+            50000 | 34926 => Codec::Zstd,
             34925 => Codec::Lzma,
             _ => return None,
         })
@@ -65,6 +70,7 @@ pub fn decode(codec: Codec, data: &[u8], out: &mut [u8]) -> Result<usize, String
         Codec::Zstd => zstd(data, out),
         Codec::Lzma => lzma(data, out, Dictionaries::ANY),
         Codec::Jpeg => Err("JPEG pieces are decoded by tiff::jpeg".into()),
+        Codec::Fax(_) | Codec::Picture(_) => Err("these pieces are decoded by tiff::inside".into()),
     }
 }
 
@@ -73,9 +79,11 @@ pub fn decode(codec: Codec, data: &[u8], out: &mut [u8]) -> Result<usize, String
 pub const ZSTD_UNSURE: &str = "the ZSTD data's literals don't add up";
 
 /// ZSTD frames into `out`, as imagecodecs' `zstd_decode(data, out=n)`
-/// (libzstd's `ZSTD_decompress`): every byte must belong to a frame, the
-/// frames may not hold more than `out.len()` bytes, and a frame's content
-/// checksum, when it has one, must match.
+/// (libzstd's `ZSTD_decompress`): every byte must belong to a frame, and a
+/// frame's content checksum, when it has one, must match. But frames that hold
+/// more than `out.len()` bytes are no error (2026-12-22, P6-F6): some programs
+/// write a last strip as long as the others, and the picture is all there.
+/// Nothing is checked of such a one.
 pub fn zstd(data: &[u8], out: &mut [u8]) -> Result<usize, String> {
     zstd_until(data, out, || false)
 }
@@ -101,35 +109,44 @@ pub(super) fn zstd_until(mut data: &[u8], out: &mut [u8], stop: impl Fn() -> boo
                 dec.decode_blocks(&mut data, BlockDecodingStrategy::UptoBytes(1 << 20))?;
                 n += dec.read(&mut out[n..]).map_err(FrameDecoderError::FailedToDrainDecodebuffer)?;
                 if dec.can_collect() != 0 {
-                    return Err(FrameDecoderError::TargetTooSmall);
+                    return Ok((n, true));
                 }
                 if dec.is_finished() {
                     break;
                 }
             }
         }
-        Ok(n)
+        Ok((n, false))
     };
-    let n = all().map_err(|e: FrameDecoderError| {
-        let e = e.to_string();
-        if e.contains("DecodedLiteralCountMismatch")
-            || (e.contains("DecompressLiteralsError") && e.contains("BitstreamReadMismatch"))
-        {
-            // ruzstd checks the literals' count and that their bit stream
-            // ends where it should; libzstd (Python's imagecodecs) decodes
-            // some such damaged blocks anyway, to wrong bytes and no error.
-            // Seen on bit-flipped strips.
-            format!("{ZSTD_UNSURE} ({e})")
-        } else {
-            format!("the ZSTD data can't be decoded ({e})")
-        }
-    })?;
+    let (n, over) = all().map_err(zstd_words)?;
+    if !over {
+        zstd_sum(&dec)?;
+    }
+    Ok(n)
+}
+
+/// What is said of ZSTD data that can't be decoded.
+pub(super) fn zstd_words(e: ruzstd::decoding::errors::FrameDecoderError) -> String {
+    let e = e.to_string();
+    if e.contains("DecodedLiteralCountMismatch") || (e.contains("DecompressLiteralsError") && e.contains("BitstreamReadMismatch")) {
+        // ruzstd checks the literals' count and that their bit stream
+        // ends where it should; libzstd (Python's imagecodecs) decodes
+        // some such damaged blocks anyway, to wrong bytes and no error.
+        // Seen on bit-flipped strips.
+        format!("{ZSTD_UNSURE} ({e})")
+    } else {
+        format!("the ZSTD data can't be decoded ({e})")
+    }
+}
+
+/// The last frame's checksum, when it has one.
+pub(super) fn zstd_sum(dec: &ruzstd::decoding::FrameDecoder) -> Result<(), String> {
     if let (Some(said), Some(got)) = (dec.get_checksum_from_data(), dec.get_calculated_checksum()) {
         if said != got {
             return Err("the ZSTD data's checksum does not match".into());
         }
     }
-    Ok(n)
+    Ok(())
 }
 
 /// A piece's LZMA decoder takes the dictionary that the piece asks for at once,
@@ -339,7 +356,7 @@ pub fn libtiff_packbits(data: &[u8], out: &mut [u8], warn: &mut Option<String>) 
             }
             let mut run = (1 - n) as usize;
             if occ < run {
-                warn.get_or_insert_with(|| format!("Discarding {} bytes to avoid buffer overrun", run - occ));
+                warn.get_or_insert_with(|| discarding(run - occ));
                 run = occ;
             }
             let Some(&b) = data.get(i) else { break };
@@ -349,7 +366,7 @@ pub fn libtiff_packbits(data: &[u8], out: &mut [u8], warn: &mut Option<String>) 
         } else {
             let mut run = n as usize + 1;
             if occ < run {
-                warn.get_or_insert_with(|| format!("Discarding {} bytes to avoid buffer overrun", run - occ));
+                warn.get_or_insert_with(|| discarding(run - occ));
                 run = occ;
             }
             if data.len() - i < run {
@@ -361,6 +378,11 @@ pub fn libtiff_packbits(data: &[u8], out: &mut [u8], warn: &mut Option<String>) 
         }
     }
     pos
+}
+
+/// libtiff's warning of a run that is longer than what is left of the strip.
+pub(super) fn discarding(n: usize) -> String {
+    format!("Discarding {n} bytes to avoid buffer overrun")
 }
 
 /// zlib data as libtiff's `ZIPDecode` inflates a strip for libvips: until
@@ -375,27 +397,31 @@ pub fn libtiff_inflate(data: &[u8], out: &mut [u8]) -> Result<usize, String> {
     let (mut used, mut made) = (0usize, 0usize);
     loop {
         let r = inf.step(data, &mut used, out, &mut made);
-        if r == z::Z_STREAM_END {
+        libtiff_inflated(&inf, r)?;
+        if r == z::Z_STREAM_END || made == out.len() {
             return Ok(made);
         }
-        if r == z::Z_DATA_ERROR {
-            return Err(inf.msg());
-        }
-        if r != z::Z_OK {
-            return Err(format!("{LIBTIFF_ZLIB}{}", inf.msg()).trim_end().to_string());
-        }
-        if made == out.len() {
-            return Ok(made);
-        }
+    }
+}
+
+/// What libtiff says when `r` was inflate's answer.
+pub(super) fn libtiff_inflated(inf: &Inflater, r: i32) -> Result<(), String> {
+    match r {
+        z::Z_STREAM_END | z::Z_OK => Ok(()),
+        z::Z_DATA_ERROR => Err(inf.msg()),
+        _ => Err(format!("{LIBTIFF_ZLIB}{}", inf.msg()).trim_end().to_string()),
     }
 }
 
 /// How `libtiff_inflate`'s words begin when they are libtiff's whole words.
 pub const LIBTIFF_ZLIB: &str = "ZLib error: ";
 
+/// What is said of PackBits data that ends inside a run.
+pub(super) const PACKBITS_CUT: &str = "the PackBits data is cut short inside a run";
+
 /// PackBits as imagecodecs' `packbits_decode(data, out=n)`: a run that needs
-/// bytes the data does not have, or room `out` does not have, is an error;
-/// output shorter than `out` is not.
+/// bytes the data does not have is an error; output shorter than `out` is not.
+/// Nor (2026-12-22, P6-F6) is more of it: see `zstd`.
 pub fn packbits(data: &[u8], out: &mut [u8]) -> Result<usize, String> {
     packbits_until(data, out, || false)
 }
@@ -413,17 +439,18 @@ pub(super) fn packbits_until(data: &[u8], out: &mut [u8], stop: impl Fn() -> boo
         }
         let n = data[i] as i8;
         i += 1;
+        if pos == out.len() {
+            break;
+        }
         if n >= 0 {
             let run = n as usize + 1;
             if i + run > data.len() {
                 if n == 0 && i == data.len() {
                     break; // imagecodecs: a last byte of 0 ends the data quietly
                 }
-                return Err("the PackBits data is cut short inside a run".into());
+                return Err(PACKBITS_CUT.into());
             }
-            if pos + run > out.len() {
-                return Err("the PackBits data holds more than the piece".into());
-            }
+            let run = run.min(out.len() - pos);
             out[pos..pos + run].copy_from_slice(&data[i..i + run]);
             i += run;
             pos += run;
@@ -431,11 +458,9 @@ pub(super) fn packbits_until(data: &[u8], out: &mut [u8], stop: impl Fn() -> boo
             let run = 1 - n as isize;
             let run = run as usize;
             if i >= data.len() {
-                return Err("the PackBits data is cut short inside a run".into());
+                return Err(PACKBITS_CUT.into());
             }
-            if pos + run > out.len() {
-                return Err("the PackBits data holds more than the piece".into());
-            }
+            let run = run.min(out.len() - pos);
             out[pos..pos + run].fill(data[i]);
             i += 1;
             pos += run;
@@ -450,7 +475,7 @@ pub(crate) struct Inflater {
 }
 
 impl Inflater {
-    fn new() -> Result<Inflater, String> {
+    pub(super) fn new() -> Result<Inflater, String> {
         Inflater::with_bits(15)
     }
 
@@ -511,9 +536,9 @@ impl Drop for Inflater {
 
 /// A zlib stream into `out`, as imagecodecs' `deflate_decode(data, out=n)`
 /// (libdeflate's `zlib_decompress`): the header must be valid, the stream
-/// must end and its Adler-32 must match, and it may not hold more than
-/// `out.len()` bytes; bytes after its end are ignored, and output shorter
-/// than `out` is fine.
+/// must end and its Adler-32 must match; bytes after its end are ignored, and
+/// output shorter than `out` is fine. So is (2026-12-22, P6-F6) a stream that
+/// holds more than `out.len()` bytes: see `zstd`.
 pub fn inflate_zlib_into(data: &[u8], out: &mut [u8]) -> Result<usize, String> {
     inflate_until(data, out, usize::MAX, || false)
 }
@@ -531,31 +556,32 @@ pub(super) fn inflate_until(data: &[u8], out: &mut [u8], step: usize, stop: impl
             let before = (used, made);
             let end = made.saturating_add(step).min(out.len());
             let r = inf.step(data, &mut used, &mut out[..end], &mut made);
-            if r != z::Z_STREAM_END && r != z::Z_OK && r != z::Z_BUF_ERROR {
-                return Err(zlib_words(r));
-            }
-            if r != z::Z_STREAM_END && (used, made) == before {
-                return Err("the deflate data is cut short".into());
-            }
+            inflated(r, (used, made) != before)?;
             r
         } else {
-            // `out` is full: the stream must end here, without another byte.
+            // `out` is full: the stream ends here, or there are more rows in it.
             let (before, mut one) = (used, 0usize);
             let r = inf.step(data, &mut used, &mut spare, &mut one);
             if one > 0 {
-                return Err("the deflate data holds more than the piece".into());
+                return Ok(made);
             }
-            if r != z::Z_STREAM_END && r != z::Z_OK && r != z::Z_BUF_ERROR {
-                return Err(zlib_words(r));
-            }
-            if r != z::Z_STREAM_END && used == before {
-                return Err("the deflate data is cut short".into());
-            }
+            inflated(r, used != before)?;
             r
         };
         if r == z::Z_STREAM_END {
             return Ok(made);
         }
+    }
+}
+
+/// What `inflate_until` says when `r` was inflate's answer; `went_on`: some of
+/// the data was used, or some output made.
+pub(super) fn inflated(r: i32, went_on: bool) -> Result<(), String> {
+    match r {
+        z::Z_STREAM_END => Ok(()),
+        z::Z_OK | z::Z_BUF_ERROR if went_on => Ok(()),
+        z::Z_OK | z::Z_BUF_ERROR => Err("the deflate data is cut short".into()),
+        r => Err(zlib_words(r)),
     }
 }
 
@@ -729,8 +755,8 @@ mod tests {
         assert!(packbits(b"\x05", &mut out).is_err());
         let mut two = [0u8; 2];
         assert_eq!(packbits(b"\x01ab\x80", &mut two), Ok(2)); // a no-op after the end is fine
-        assert!(packbits(b"\x01ab\x00c", &mut two).is_err()); // more than the piece
-        assert!(packbits(b"\xfda", &mut two).is_err());
+        assert_eq!((packbits(b"\x01ab\x00c", &mut two), two), (Ok(2), *b"ab")); // more than the piece
+        assert_eq!((packbits(b"\xfdc", &mut two), two), (Ok(2), *b"cc"));
     }
 
     #[test]
@@ -842,7 +868,7 @@ mod tests {
         let mut exact = [0u8; 5];
         assert_eq!(inflate_zlib_into(&stream, &mut exact), Ok(5));
         let mut small = [0u8; 4];
-        assert!(inflate_zlib_into(&stream, &mut small).is_err());
+        assert_eq!(inflate_zlib_into(&stream, &mut small), Ok(small.len())); // more than the piece
         let mut junk = stream.clone();
         junk.extend_from_slice(b"junk");
         assert_eq!(inflate_zlib_into(&junk, &mut out), Ok(5));

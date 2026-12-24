@@ -121,19 +121,6 @@ fn folder(tag: &str) -> PathBuf {
 #[test]
 fn the_memory_held_is_no_more_than_the_plan_says() {
     const MB: u64 = 1 << 20;
-    // glibc keeps for each thread what it freed last, 6 MB of a strip here, and
-    // gives it back to no one: 50 MB of eight, more with an older one. This is
-    // about what the reader holds, so there it is measured where all threads
-    // share one store.
-    if cfg!(target_os = "linux") && std::env::var_os(CHILD).is_none() {
-        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
-        run.args(["--exact", "the_memory_held_is_no_more_than_the_plan_says", "--nocapture"]).env(CHILD, "1");
-        let out = job::felt(&mut run).output().unwrap();
-        let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
-        println!("{said}");
-        assert!(out.status.success() && said.contains("1 passed"), "{}", out.status);
-        return;
-    }
     let dir = folder("peak");
     let file = |name: &str, bytes: &[u8]| {
         let p = dir.join(name);
@@ -167,19 +154,21 @@ fn the_memory_held_is_no_more_than_the_plan_says() {
     let start = job::peak();
     assert!(start < 60 * MB, "{} MB for headers alone", start / MB);
 
-    // 16-bit grey, upside down: each strip of 1,000 rows is unpacked into 6 MB
-    // of its own before it becomes picture, and the picture is turned from a
-    // frame of its own. The budget says how many strips at once.
+    // 16-bit grey, upside down: each strip of 1,000 rows is unpacked 43 rows
+    // (256 KB) at a time before it becomes picture (P6-F6; it was 6 MB, all of
+    // its rows, and 265 MB were enough for two strips at once), and the picture
+    // is turned from a frame of its own. The budget says how many at once.
     let grey = file("grey16.tif", &tiff_of(3000, 8000, 1000, 1, true));
-    let one = 3000 * 1000 * 2u64;
+    let one = 43 * 3000 * 2 + (64 << 10);
+    // (The least memory it opens with: a step of `one` in the budget is a strip more, about.)
+    let opens = |ram: u64| Store::open(&grey, Budget { ram, workers: 8 }).map(|s| s.scratch() as u64);
+    let least = (200_000_000..265_000_000).step_by(100_000).find(|&ram| opens(ram).is_ok()).expect("opens with 265 MB");
     let start = job::peak();
     let mut last = 0;
-    job::settle();
-    for (ram, tasks) in [(265_000_000u64, 2), (64 << 30, 8)] {
-        job::settle();
+    for (ram, tasks) in [(least, 1..8), (265_000_000u64, 8..9), (64 << 30, 8..9)] {
         let (frame, scratch) = load(&grey, Budget { ram, workers: 8 }).unwrap_or_else(|e| panic!("ram {ram}: {e:?}"));
         assert_eq!(frame, 72_000_000);
-        assert_eq!(scratch, frame + tasks * one, "ram {ram}");
+        assert!((scratch - frame) % one == 0 && tasks.contains(&((scratch - frame) / one)), "ram {ram}: {scratch}");
         let held = job::peak();
         assert!(held < start + frame + scratch + 16 * MB, "ram {ram}: {} MB held, planned {}", held / MB, (frame + scratch) / MB);
         assert!(held >= last);
@@ -187,15 +176,13 @@ fn the_memory_held_is_no_more_than_the_plan_says() {
     }
     // RGB in strips over 4,096 rows: unpacked straight into the picture
     // (it took three copies of each strip, all strips at once).
-    job::settle();
     let tall = file("tall.tif", &tiff_of(1500, 30000, 5000, 3, false));
     let start = start.max(60 * MB);
     let (frame, scratch) = load(&tall, Budget { ram: 64 << 30, workers: 8 }).unwrap();
-    assert_eq!((frame, scratch), (135_000_000, 0));
+    // (What reads a strip in parts is counted since P6-F6: 64 KB for each of the six.)
+    assert_eq!((frame, scratch), (135_000_000, 6 * (64 << 10)));
     let held = job::peak();
-    // (The most there ever was: what the pictures before it took, where the
-    // system's allocator keeps more of it.)
-    assert!(held < last.max(start + frame + 16 * MB), "{} MB held, planned {}, {} before", held / MB, frame / MB, last / MB);
+    assert!(held < start + frame + 16 * MB, "{} MB held, planned {}", held / MB, frame / MB);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -245,6 +232,7 @@ fn small_commit_child() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS holds no process to a limit")]
 fn memory_that_runs_out_is_an_error_not_an_abort() {
     let out = job::felt(&mut Command::new(std::env::current_exe().unwrap()))
         .args(["--exact", "small_commit_child", "--nocapture", "--test-threads=1"])

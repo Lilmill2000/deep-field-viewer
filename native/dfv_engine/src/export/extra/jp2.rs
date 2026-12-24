@@ -36,7 +36,7 @@ macro_rules! newer {
 }
 
 mod block;
-mod loss;
+pub mod loss;
 mod packets;
 mod tile;
 mod wave;
@@ -105,6 +105,12 @@ impl Way {
 }
 
 pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
+    write_with(page, None, out)
+}
+
+/// `write` for a picture put together of parts of another (`export::piece`): with
+/// the error that a JPEG of that one has, `error`.
+pub fn write_with(page: &Page, error: Option<f64>, out: &mut dyn Out) -> Result<(), Refusal> {
     let view = page.plain()?;
     let (w, h) = (view.w as usize, view.h as usize);
     if w == 0 || h == 0 {
@@ -117,7 +123,7 @@ pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
     let levels = (w.min(h).ilog2() as usize).clamp(1, LEVELS);
     let bands = tile::bands(w, h, levels, if lossless { &|_, _| (1.0, [1.0; 3]) } else { &quantiser });
     let order = Order { view, levels, bands: &bands, threads: page.threads, cancel: page.cancel, rows_done: page.rows_done };
-    let (way, coded, steep) = if lossless { exact(&order).map_err(refusal)? } else { lossy(&order, page)? };
+    let (way, coded, steep) = if lossless { exact(&order).map_err(refusal)? } else { lossy(&order, page, error)? };
     let planes = |b: &Band| way.exponent(b.level, b.orient) + GUARD - 1;
     let packets = packets::packets(&coded, &bands, w, h, levels, &planes, steep).map_err(refusal)?;
     let bytes: u64 = packets.iter().map(|p| p.header.len() as u64 + p.blocks.iter().map(|b| b.1 as u64).sum::<u64>()).sum();
@@ -192,16 +198,17 @@ fn exact(order: &Order) -> Result<(Way, Coded, Option<f64>), Stop> {
     Ok((Way::Exact { mixed: k == 0 }, coded, None))
 }
 
-/// Coded with the error of a JPEG of the page's quality, less 2 dB
+/// Coded with the `error` of a JPEG of the page's quality, less 2 dB
 /// (`formats.jp2_level`), and how steep a block's last piece must be for it.
 ///
 /// Most bit planes are not needed for that, and they are the ones that take
 /// the time. So a small part of the picture is coded first: how steep its
 /// last pieces are says which planes needn't be coded in the whole.
-fn lossy(order: &Order, page: &Page) -> Result<(Way, Coded, Option<f64>), Refusal> {
+fn lossy(order: &Order, page: &Page, error: Option<f64>) -> Result<(Way, Coded, Option<f64>), Refusal> {
     let view = &order.view;
     let few = (view.w as u64 * view.h as u64) < 64 * PART.0 as u64 * PART.1 as u64;
-    let (tiles, parts) = (loss::tiles(view), parts(view, if few { 0 } else { 4 }));
+    let tiles = if error.is_none() { loss::tiles(view) } else { Vec::new() };
+    let parts = parts(view, if few { 0 } else { 4 });
     let errors: Vec<OnceLock<f64>> = tiles.iter().map(|_| OnceLock::new()).collect();
     let tried: Vec<OnceLock<Result<Coded, Stop>>> = parts.iter().map(|_| OnceLock::new()).collect();
     spread(tiles.len() + parts.len(), page.threads, |k| match k.checked_sub(tiles.len()) {
@@ -215,7 +222,7 @@ fn lossy(order: &Order, page: &Page) -> Result<(Way, Coded, Option<f64>), Refusa
             let _ = tried[k].set(tile::encode::<wave::Smooth, true>(&order, 0.0));
         }
     });
-    let mse = errors.iter().filter_map(OnceLock::get).sum::<f64>() / tiles.len() as f64;
+    let mse = error.unwrap_or_else(|| errors.iter().filter_map(OnceLock::get).sum::<f64>() / tiles.len() as f64);
     let mse = (mse / 10f64.powf(0.2)).max(255.0 * 255.0 / 1e7);
     let allowed = |view: &View| mse * 3.0 * view.w as f64 * view.h as f64;
     let mut coded = Vec::with_capacity(parts.len());

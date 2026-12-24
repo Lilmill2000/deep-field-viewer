@@ -32,6 +32,10 @@ use super::words::{self, Act, TOOLBAR};
 #[cfg(windows)]
 pub use window::{cover, enter, keep, leave, monitor, Saved};
 
+/// Whether there is one: a Mac's own menu bar comes down there, with the window's
+/// title and its buttons, and leaves full screen. (The tests' window has it everywhere.)
+pub const BAR: bool = cfg!(any(test, not(target_os = "macos")));
+
 /// Logical px from the top of the screen that bring the bar down (`TOP_EDGE`).
 pub const TOP_EDGE: f64 = 3.0;
 /// How often the pointer is looked at in full screen (`top_watch`).

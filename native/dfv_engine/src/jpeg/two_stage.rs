@@ -34,7 +34,7 @@
 //! stage two finishes them, so their upsampling is libjpeg's too.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Condvar, Mutex, RwLock, RwLockWriteGuard};
 
 use zune_core::bytestream::ZCursor;
@@ -132,6 +132,8 @@ struct Geometry {
     /// Three components that are R, G and B already (no conversion; only
     /// `decode_alone` sets it).
     rgb: bool,
+    /// Four components (`Inked`), the first three of which are YCbCr.
+    ycck: bool,
     /// Coefficients in one MCU row, all components.
     mcu_len: usize,
     /// Rows per band (a multiple of the MCU height), MCU rows per band, bands.
@@ -150,6 +152,7 @@ impl Geometry {
         let grey = match (l.colorspace, l.components.len()) {
             (ColorSpace::Luma, 1) => true,
             (ColorSpace::YCbCr, 3) => false,
+            (ColorSpace::CMYK | ColorSpace::YCCK, 4) => false,
             _ => return None,
         };
         if l.h_max > 2 || l.v_max > 2 || l.width == 0 || l.height == 0 {
@@ -197,6 +200,7 @@ impl Geometry {
             comps,
             grey,
             rgb: false,
+            ycck: l.colorspace == ColorSpace::YCCK,
             mcu_len: off,
             band_h,
             mpb: band_h / mcu_h,
@@ -663,7 +667,7 @@ pub fn decode_progressive_looking(
         }
         let y0 = k * step;
         let y1 = y0 + rows.len() / row;
-        if let Err(p) = catch_unwind(AssertUnwindSafe(|| stage_two(g, y0, y1, rows, s, block_row))) {
+        if let Err(p) = catch_unwind(AssertUnwindSafe(|| stage_two(g, y0, y1, rows, s, &block_row))) {
             failed.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(panic_error(p));
         }
     };
@@ -844,8 +848,8 @@ impl CoeffRows for Feed<'_> {
 /// TIFF strip's, about 100 MB) for the life of the process.
 #[derive(Default)]
 struct Scratch {
-    planes: [Vec<i16>; 3],
-    rows: [Vec<i16>; 3],
+    planes: [Vec<i16>; 4],
+    rows: [Vec<i16>; 4],
     sums: Vec<i32>,
 }
 
@@ -881,26 +885,27 @@ fn band(g: &Geometry, ring: &[RwLock<Slot>], u: Unit, out: &mut [u8], s: &mut Sc
         let base = c.off + (br % c.v) * c.blocks * 64;
         &coeffs(br / c.v)[base..base + c.blocks * 64]
     };
-    stage_two(g, y0, y1, out, s, block_row);
+    stage_two(g, y0, y1, out, s, &block_row);
     Ok(())
 }
 
 /// Stage two proper for picture rows `y0..y1` into `out`: dequantise, IDCT,
 /// upsample and convert. `block_row(c, r)`: component `c`'s block row `r`
-/// (`blocks * 64` coefficients), for every row the band needs.
+/// (`blocks * 64` coefficients), for every row the band needs. Four components
+/// come as four samples a pixel, as libjpeg gives CMYK.
 fn stage_two<'a>(
     g: &Geometry,
     y0: usize,
     y1: usize,
     out: &mut [u8],
     s: &mut Scratch,
-    block_row: impl Fn(usize, usize) -> &'a [i16],
+    block_row: &dyn Fn(usize, usize) -> &'a [i16],
 ) {
     let idct = idct();
     let convert = ycbcr_to_rgb16();
     {
         // Dequantise and IDCT every block row the band needs, component by component.
-        let mut first = [0usize; 3];
+        let mut first = [0usize; 4];
         for (ci, c) in g.comps.iter().enumerate() {
             let (r0, r1) = g.rows_needed(y0, y1, c);
             let (br0, br1) = (r0 / 8, r1.div_ceil(8));
@@ -976,7 +981,7 @@ fn stage_two<'a>(
                     }
                 }
             }
-            let mut full: [&[i16]; 3] = [&[], &[], &[]];
+            let mut full: [&[i16]; 4] = [&[]; 4];
             for (ci, c) in g.comps.iter().enumerate() {
                 full[ci] = match c.up {
                     Up::None => {
@@ -985,6 +990,10 @@ fn stage_two<'a>(
                     }
                     _ => &rows[ci][..],
                 };
+            }
+            if g.comps.len() == 4 {
+                to_inks(g.ycck.then_some(convert), &full, &mut out[(y - y0) * w * 4..(y - y0 + 1) * w * 4]);
+                continue;
             }
             let line = &mut out[(y - y0) * w * 3..(y - y0 + 1) * w * 3];
             if g.grey {
@@ -1000,6 +1009,150 @@ fn stage_two<'a>(
                 to_rgb(convert, full[0], full[1], full[2], w, line);
             }
         }
+    }
+}
+
+/// One row of four components to CMYK: libjpeg's `null_convert`, or
+/// for YCCK its `ycck_cmyk_convert` (RGB, turned over, and the fourth as it is).
+fn to_inks(ycck: Option<Convert16>, full: &[&[i16]; 4], line: &mut [u8]) {
+    if let Some(convert) = ycck {
+        let mut rgb = [0u8; 48];
+        for (k, px) in line.chunks_mut(64).enumerate() {
+            let (x, n) = (k * 16, px.len() / 4);
+            to_rgb(convert, &full[0][x..], &full[1][x..], &full[2][x..], n, &mut rgb[..n * 3]);
+            for (i, px) in px.chunks_exact_mut(4).enumerate() {
+                px.copy_from_slice(&[255 - rgb[i * 3], 255 - rgb[i * 3 + 1], 255 - rgb[i * 3 + 2], full[3][x + i] as u8]);
+            }
+        }
+    } else {
+        for (x, px) in line.chunks_exact_mut(4).enumerate() {
+            px.copy_from_slice(&[0, 1, 2, 3].map(|c| full[c][x] as u8));
+        }
+    }
+}
+
+/// A baseline scan of four components (CMYK, YCCK) whose rows are decoded a few
+/// at a time (`big::inks`).
+pub(crate) struct Inked {
+    scan: huffman::Scan,
+    layout: CoeffLayout,
+    g: Geometry,
+    /// Its data was found damaged, or to end early: from there on there is nothing.
+    pub cut: AtomicBool,
+}
+
+/// A place between two MCU rows of an `Inked`: before the row `row`, and before
+/// the one above it, which the rows below it are made smooth with (None: past
+/// damaged data).
+#[derive(Clone, Copy)]
+pub(crate) struct Between {
+    row: usize,
+    above: Option<huffman::Walk>,
+    here: Option<huffman::Walk>,
+}
+
+impl Between {
+    /// The place in the file.
+    pub fn at(&self) -> usize {
+        self.above.map_or(usize::MAX, |walk| walk.at())
+    }
+}
+
+/// The coefficients of the MCU rows from `first` on.
+struct Few<'a> {
+    g: &'a Geometry,
+    first: usize,
+    data: &'a mut [i16],
+}
+
+impl CoeffRows for Few<'_> {
+    fn begin(&mut self, row: usize) -> [&mut [i16]; 4] {
+        let mut left = &mut self.data[(row - self.first) * self.g.mcu_len..][..self.g.mcu_len];
+        [0, 1, 2, 3].map(|c| {
+            let (part, rest) = std::mem::take(&mut left).split_at_mut(self.g.comps[c].len);
+            left = rest;
+            part
+        })
+    }
+
+    fn end(&mut self, _row: usize) -> bool {
+        true
+    }
+}
+
+impl Inked {
+    /// None: a scan without all four, or a layout that isn't decoded here.
+    pub fn new(scan: huffman::Scan, layout: CoeffLayout) -> Option<Inked> {
+        let g = Geometry::new(&layout, 8 * layout.v_max)?;
+        let mut which: Vec<usize> = scan.comps.iter().map(|c| c.0).collect();
+        which.sort_unstable();
+        (which == [0, 1, 2, 3]).then_some(Inked { scan, layout, g, cut: AtomicBool::new(false) })
+    }
+
+    pub fn start(&self) -> Between {
+        let here = Some(huffman::Walk::new(&self.scan));
+        Between { row: 0, above: here, here }
+    }
+
+    /// Take `at` over MCU rows up to `to`, their coefficients into `into` (which
+    /// begins with row `first`), or each into the same place.
+    fn go(&self, data: &[u8], at: &mut Between, to: usize, first: Option<usize>, into: &mut [i16], cancel: &AtomicI32) -> Result<(), Error> {
+        while at.row < to {
+            if cancel.load(Ordering::Relaxed) != 0 {
+                return Err(Error::cancelled());
+            }
+            at.above = at.here;
+            if let Some(mut walk) = at.here {
+                let mut rows = Few { g: &self.g, first: first.unwrap_or(at.row), data: &mut *into };
+                let end = huffman::decode_rows(data, &self.scan, &self.layout, &mut walk, at.row..at.row + 1, &mut rows);
+                at.here = end.is_ok().then_some(walk);
+                let last = at.row + 1 == self.g.mcu_y;
+                let ends = || data[walk.at().min(data.len())..].windows(2).any(|m| m == [0xFF, 0xD9]);
+                if end.is_err() || last && !ends() {
+                    self.cut.store(true, Ordering::Relaxed);
+                }
+            }
+            at.row += 1;
+        }
+        Ok(())
+    }
+
+    /// Take `at` over `rows` rows of the picture (whole MCU rows, or the last).
+    pub fn pass(&self, data: &[u8], at: &mut Between, rows: usize, cancel: &AtomicI32) -> Result<(), Error> {
+        let to = (at.row + rows.div_ceil(self.g.band_h)).min(self.g.mcu_y);
+        let mut row = crate::rare::zeroed(self.g.mcu_len).map_err(|_| Error::memory(crate::messages::NO_MEMORY_TO_READ))?;
+        self.go(data, at, to, None, &mut row, cancel)
+    }
+
+    /// The samples of rows `y0..y1` into `out`, four a pixel. `at` stands before
+    /// them, and is taken past them.
+    pub fn rows(&self, data: &[u8], at: &mut Between, y0: usize, y1: usize, out: &mut [u8], cancel: &AtomicI32) -> Result<(), Error> {
+        let g = &self.g;
+        let (a, b) = (y0 / g.band_h, y1.div_ceil(g.band_h));
+        if at.row != a || y0 % g.band_h != 0 {
+            return Err(Error::internal("rows of a JPEG that aren't the next"));
+        }
+        let (first, last) = if g.vertical { (a.saturating_sub(1), (b + 1).min(g.mcu_y)) } else { (a, b) };
+        let mut coeffs = crate::rare::zeroed((last - first) * g.mcu_len).map_err(|_| Error::memory(crate::messages::NO_MEMORY_TO_READ))?;
+        let mut from = if first < a { Between { row: first, above: at.above, here: at.above } } else { *at };
+        self.go(data, &mut from, b, Some(first), &mut coeffs, cancel)?;
+        *at = from;
+        self.go(data, &mut from, last, Some(first), &mut coeffs, cancel)?;
+        let block_row = |ci: usize, br: usize| -> &[i16] {
+            let c = &g.comps[ci];
+            let base = (br / c.v - first) * g.mcu_len + c.off + (br % c.v) * c.blocks * 64;
+            &coeffs[base..base + c.blocks * 64]
+        };
+        // (Not all at once, so that a cancel is seen.)
+        let mut s = Scratch::default();
+        for (k, out) in out.chunks_mut(64 * g.width * 4).enumerate() {
+            if cancel.load(Ordering::Relaxed) != 0 {
+                return Err(Error::cancelled());
+            }
+            let y = y0 + k * 64;
+            stage_two(g, y, y1.min(y + 64), out, &mut s, &block_row);
+        }
+        Ok(())
     }
 }
 

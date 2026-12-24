@@ -299,7 +299,7 @@ fn low_memory_child() {
         let path = if name == "photo" { big() } else { dir().join(name) };
         let step = if name == "photo" { 4 * MB } else { MB / 2 };
         let want = load(&path, PLENTY).unwrap().1;
-        let (start, held) = (job::committed(), job::held());
+        let start = job::committed();
         // (With nothing at all to spare the 4 KB that every file's first look
         // reads into are not there, and Rust ends the process: so it is for
         // every format, before libjxl is asked anything.)
@@ -326,7 +326,7 @@ fn low_memory_child() {
             spare += step;
         }
         // (The last decoder is let go on the pool: up to 78 ms later in 560 runs on a full PC.)
-        let left = || job::held().saturating_sub(held);
+        let left = || job::committed().saturating_sub(start);
         for _ in 0..200 {
             if left() >= 10 * MB {
                 std::thread::sleep(Duration::from_millis(10));
@@ -342,7 +342,7 @@ fn low_memory_child() {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "macOS holds no C library to a limit")]
+#[cfg_attr(target_os = "macos", ignore = "macOS holds no process to a limit")]
 fn memory_that_runs_out_is_an_error_not_an_abort() {
     child("low_memory_child", &[]);
 }

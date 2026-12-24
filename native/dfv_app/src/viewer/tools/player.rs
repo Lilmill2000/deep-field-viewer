@@ -632,6 +632,7 @@ mod tests {
     use crate::viewer::app_start::{pictures, Viewer};
     use crate::viewer::colour::Screen;
     use crate::viewer::opener::Trigger;
+    use crate::viewer::os::Answer;
     use crate::viewer::view::View;
     use crate::viewer::words::VIEW_HINT;
     use crate::viewer::{App, TOOL_TIMER};
@@ -733,11 +734,7 @@ mod tests {
         }
 
         fn next(&mut self, cancel: &AtomicI32) -> Result<Option<anim::Shown>, Error> {
-            // (Work, not a sleep: macOS lets a thread that gives way sleep up to 130 ms longer.)
-            let start = Instant::now();
-            while start.elapsed() < self.slow {
-                std::hint::spin_loop();
-            }
+            std::thread::sleep(self.slow);
             while self.gate.as_ref().is_some_and(|g| g.0 == self.at && g.1.load(Ordering::Relaxed) == 0) {
                 if cancel.load(Ordering::Relaxed) != 0 {
                     return Err(Error::internal("told to stop"));
@@ -1222,6 +1219,43 @@ mod tests {
         assert_eq!(s.frame(), 4);
         s.at(3_150);
         assert_eq!(s.frame(), 0);
+        s.end();
+    }
+
+    /// The crop tool stays in the window once it was used: the film stands while it is
+    /// open, or a file is asked about, and goes on after.
+    #[test]
+    fn beside_the_crop_tool() {
+        let mut s = Show::of("film_crop", (900, 700), &small(Some(0)));
+        let win = s.v.win;
+        s.at(50);
+        s.at(due(4) + 50);
+        let line = |s: &Show| s.v.app(|a| a.chrome.texts.msg.clone());
+        assert!(s.frame() == 4 && line(&s).contains(HINT));
+        for k in 0..2 {
+            assert!(key(win, Key::Char('c'), NONE, false));
+            s.calm();
+            assert_eq!((s.frame(), s.timer(), line(&s)), (0, false, VIEW_HINT.into()), "{k}");
+            assert_eq!(s.v.app(|a| a.buf.as_ref().unwrap().copy_rect(a.layout.canvas)), {
+                s.v.app(|a| a.redraw());
+                s.v.app(|a| a.buf.as_ref().unwrap().copy_rect(a.layout.canvas))
+            });
+            assert!(key(win, Key::Char('c'), NONE, false));
+            s.calm();
+            assert!(s.frame() == 4 && s.timer() && line(&s).contains(HINT), "{k}");
+        }
+        // "Save as", given up at the question, and saved: it plays on after.
+        for name in [None, Some("x.png")] {
+            let answer = name.map(|n| Answer::File { path: s.dir.join(n), filter: 0 });
+            win.seen(|w| (w.asked.clear(), w.answers.extend(answer)));
+            assert!(key(win, Key::Char('s'), Mods { shift: false, ctrl: true }, false));
+            assert_eq!((s.v.app(|a| a.tools.beside), s.player(|p| p.beside)), (true, true));
+            s.v.until("its end", |a| !a.tools.beside);
+            s.calm();
+            assert_eq!((s.frame(), s.timer(), win.seen(|w| w.asked.len())), (4, true, 1));
+            assert!(name.is_none_or(|n| std::fs::remove_file(s.dir.join(n)).is_ok()));
+        }
+        assert!(key(win, SPACE, NONE, false));
         s.end();
     }
 

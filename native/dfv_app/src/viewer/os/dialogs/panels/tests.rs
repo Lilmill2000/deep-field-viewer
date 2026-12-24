@@ -36,15 +36,14 @@ static BEFORE_MAIN: extern "C" fn() = {
 #[test]
 fn the_panels_can_be_made() {
     // (A file panel is a program of the system's own. Where that doesn't answer, as on an
-    // Intel runner, AppKit waits for a minute and gives none, or stands still in making an
-    // alert: a second try, and then there is nothing here to look at.)
-    if !made_within(Duration::from_secs(90)) && !made_within(Duration::from_secs(90)) {
-        println!("AppKit makes no panels on this Mac: skipped");
+    // Intel runner, AppKit waits for a minute and gives none: a second try, and then there
+    // is nothing to look at but that we said so and went on.)
+    if !made_within(Duration::from_secs(120)) && !made_within(Duration::from_secs(120)) {
+        println!("this Mac gives no file panel: skipped");
     }
 }
 
-/// Whether they were made; not: the system gives none, or AppKit doesn't come to an end.
-/// (Standing still anywhere else is a fault of ours.)
+/// Whether they were made; not: the system has none. Where it stood is told if it takes longer.
 fn made_within(most: Duration) -> bool {
     let me = std::env::current_exe().unwrap();
     let mut start = std::process::Command::new(me);
@@ -54,24 +53,16 @@ fn made_within(most: Duration) -> bool {
         std::thread::sleep(Duration::from_millis(50));
     }
     let late = child.try_wait().unwrap().is_none();
-    let mut in_appkit = false;
     if late {
         if let Ok(stood) = std::process::Command::new("sample").args([&child.id().to_string(), "1", "-mayDie"]).output() {
-            let stood = String::from_utf8_lossy(&stood.stdout).into_owned();
-            // (The first thread is told first, and that is where the panels are made.)
-            let first = stood.split_once("Call graph:").map_or("", |s| s.1);
-            in_appkit = first.split(" Thread_").nth(1).is_some_and(|t| t.contains("(in AppKit)"));
-            println!("{}", stood.lines().take(70).collect::<Vec<_>>().join("\n"));
+            println!("{}", String::from_utf8_lossy(&stood.stdout).lines().take(70).collect::<Vec<_>>().join("\n"));
         }
         child.kill().unwrap();
     }
     let out = child.wait_with_output().unwrap();
     let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
     println!("after {:?}: {said}", began.elapsed());
-    assert!(!late || in_appkit, "not at an end after {most:?}: {said}");
-    if late {
-        return false;
-    }
+    assert!(!late, "not at an end after {most:?}: {said}");
     if out.status.code() == Some(NONE_GIVEN) {
         return false;
     }

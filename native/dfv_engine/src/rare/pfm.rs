@@ -74,6 +74,32 @@ fn number(d: &[u8]) -> u64 {
     d.iter().fold(0u64, |v, &c| v.saturating_mul(10).saturating_add((c - b'0') as u64))
 }
 
+/// What the text at the start of a PFM says.
+pub(crate) struct Head {
+    pub colour: bool,
+    pub width: usize,
+    pub height: usize,
+    scale: Vec<u8>,
+    /// Where the samples start.
+    pub start: usize,
+}
+
+impl Head {
+    /// The text for `rows` of this picture's rows.
+    pub fn text(&self, rows: usize) -> Vec<u8> {
+        let mut text = format!("P{}\n{} {rows}\n", if self.colour { 'F' } else { 'f' }, self.width).into_bytes();
+        text.extend_from_slice(&self.scale);
+        text.push(b'\n');
+        text
+    }
+}
+
+pub(crate) fn head(data: &[u8]) -> Option<Head> {
+    let (colour, w, h, scale, start) = header(&data[..data.len().min(512)])?;
+    let side = |d: &[u8]| usize::try_from(number(d)).ok().filter(|&n| n < 1 << 31);
+    Some(Head { colour, width: side(w)?, height: side(h)?, scale: scale.to_vec(), start })
+}
+
 /// `_read_pfm`: three words of text (PF for colour, Pf for grey, the size, a
 /// scale whose sign gives the byte order), then rows of 32-bit floats, the
 /// bottom row first; shown in linear light.

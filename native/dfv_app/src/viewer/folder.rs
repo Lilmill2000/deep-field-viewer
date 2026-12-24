@@ -32,24 +32,24 @@ mod order;
 
 /// `formats.READ_EXTS`: TIFF_EXTS + FITS_EXTS + VIPS_EXTS + ARRAY_FIRST, in
 /// order, less the extensions of the kinds this version drops (PHASE5_DESIGN
-/// 4.10, P5-8): SVG (resvg, 9.C3, not taken), JPEG-LS and the 12 kinds only
-/// Pillow reads (`.icns .sgi .rgb .bw .xbm .xpm .ras .im .msp .dcx .blp
-/// .pcd`). The viewer pages onto, and the open dialog offers, only files it
-/// can show; such a file opened by name gets the dropped-kind message.
-/// `.jph` (High-Throughput JPEG 2000), which Python does not list, is read too (P6-W4).
-pub const READ_EXTS: [&str; 66] = [
+/// 4.10, P5-8): JPEG-LS. The viewer pages
+/// onto, and the open dialog offers, only files it can show; such a file
+/// opened by name gets the dropped-kind message.
+/// `.jph` (High-Throughput JPEG 2000) and `.svgz`, which Python does not list, are read too (P6-W4, P6-F7).
+pub const READ_EXTS: [&str; 80] = [
     // TIFF_EXTS
     ".tif", ".tiff", ".btf", ".tf8",
     // FITS_EXTS
     ".fits", ".fit", ".fts",
-    // VIPS_EXTS (less .svg)
-    ".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".webp", ".gif",
+    // VIPS_EXTS
+    ".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".webp", ".gif", ".svg", ".svgz",
     // ARRAY_FIRST = HEIF_EXTS + JXL_EXTS + JP2_EXTS + CODEC_EXTS + PILLOW_EXTS + RAW_EXTS (less the dropped)
     ".avif", ".heic", ".heif",
     ".jxl",
     ".jp2", ".j2k", ".j2c", ".jpc", ".jpf", ".jpx", ".jph",
     ".jxr", ".wdp", ".hdp", ".qoi", ".bmp", ".dib", ".tga", ".dds", ".exr", ".hdr", ".pcx", ".apng",
-    ".psd", ".psb", ".ico", ".cur", ".ppm", ".pgm", ".pbm", ".pnm", ".pfm", ".pam",
+    ".psd", ".psb", ".ico", ".cur", ".icns", ".ppm", ".pgm", ".pbm", ".pnm", ".pfm", ".pam",
+    ".sgi", ".rgb", ".bw", ".xbm", ".xpm", ".ras", ".im", ".msp", ".dcx", ".blp", ".pcd",
     ".dng", ".cr2", ".cr3", ".nef", ".nrw", ".arw", ".srf", ".sr2", ".raf", ".orf", ".rw2", ".pef", ".srw", ".erf",
     ".kdc", ".dcr", ".mrw", ".3fr", ".x3f",
 ];
@@ -251,6 +251,10 @@ mod sys {
             all[from..].iter().take_while(|x| x.0 == me.0).position(same).map(|i| from + i)
         };
         let here = all.binary_search(&me).ok().or_else(alike);
+        // (The rule above knows the accents of Europe and Vietnam. A Mac's disk takes both
+        // ways of writing for one name in every script, and says which of them it has.)
+        #[cfg(target_os = "macos")]
+        let here = here.or_else(|| all.binary_search(&keyed(crate::viewer::os::name_on_disk(path)?)).ok());
         place(all, here, |x| *x < me, step).map(|i| path.with_file_name(&all[i].1))
     }
 }
@@ -550,6 +554,35 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Finder gives a name as the disk has it, `open` and other programs as they like: a
+    /// Mac's disk takes `が`, `한` and `é` as one letter or as its parts for the same.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_name_in_two_ways_of_writing() {
+        let dir = folder("two-ways");
+        // (On the disk by turns in one way and the other, and between two others.)
+        let ways = [("\u{e9}t\u{e9}", "e\u{301}te\u{301}"), ("\u{304b}\u{3099}", "\u{304c}"), ("\u{d55c}", "\u{1112}\u{1161}\u{11ab}"), ("a\u{327}", "a\u{327}")];
+        for (has, also) in ways {
+            let at = |n: &str| dir.join(format!("{n}.png"));
+            let all = [at("0"), at(has), at("\u{ffee}")];
+            for f in &all {
+                std::fs::write(f, "").unwrap();
+            }
+            let name = |p: &Path| p.file_name().map(|n| n.to_os_string());
+            assert_eq!(crate::viewer::os::name_on_disk(&at(also)), name(&all[1]), "{also:?}");
+            for from in [at(has), at(also)] {
+                assert_eq!((neighbour(&from, 1), neighbour(&from, -1)), (Some(all[2].clone()), Some(all[0].clone())), "{from:?}");
+            }
+            assert_eq!(neighbour(&all[0], 1).as_ref(), Some(&all[1]));
+            std::fs::remove_file(&all[1]).unwrap();
+        }
+        // A link has its own name; what isn't there has none.
+        std::os::unix::fs::symlink("0.png", dir.join("link.png")).unwrap();
+        assert_eq!(crate::viewer::os::name_on_disk(&dir.join("LINK.png")).as_deref(), Some("link.png".as_ref()));
+        assert_eq!(crate::viewer::os::name_on_disk(&dir.join("none.png")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// As many files as a full card has, in 60 ms at the most (Linux; Windows
     /// as long as it always took).
     #[test]
@@ -766,15 +799,14 @@ mod tests {
     }
 
     /// formats.READ_EXTS less READ_EXTS (PHASE5_DESIGN 4.10).
-    const DROPPED_EXTS: [&str; 14] =
-        [".svg", ".jls", ".icns", ".sgi", ".rgb", ".bw", ".xbm", ".xpm", ".ras", ".im", ".msp", ".dcx", ".blp", ".pcd"];
+    const DROPPED_EXTS: [&str; 1] = [".jls"];
 
     #[test]
     fn read_exts_lower_case_with_a_dot() {
         assert!(READ_EXTS.iter().all(|e| e.starts_with('.') && *e == e.to_lowercase()));
         let mut seen = std::collections::HashSet::new();
         assert!(READ_EXTS.iter().chain(&DROPPED_EXTS).all(|e| seen.insert(*e)), "no extension twice");
-        // formats.READ_EXTS has 79: these but `.jph`, and the dropped ones
-        assert_eq!(READ_EXTS.len() + DROPPED_EXTS.len(), 79 + 1);
+        // formats.READ_EXTS has 79: these but `.jph` and `.svgz`, and the dropped ones
+        assert_eq!(READ_EXTS.len() + DROPPED_EXTS.len(), 79 + 2);
     }
 }

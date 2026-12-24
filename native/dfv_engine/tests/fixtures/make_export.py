@@ -730,6 +730,8 @@ def main():
     if out == DEFAULT_OUT:
         import make_rich                        # the rich readers' fixtures, beside make.py's
         make_rich.main([])
+        import make_tiff as made_tiff           # TIFFs of several pages, and of every compression
+        made_tiff.main([])
     return 0
 
 

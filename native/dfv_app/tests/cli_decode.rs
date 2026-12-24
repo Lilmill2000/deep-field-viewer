@@ -130,8 +130,7 @@ fn decode_errors_have_the_apps_words() {
     let dir = scratch("errors");
     let missing = dir.join("missing.jpg");
     let (code, line, err) = decode_error(&dir, &missing);
-    let disk = if cfg!(windows) { "drive" } else { "disk" };
-    let text = format!("Can't open missing.jpg:\nThis file is no longer there. It may have been moved, renamed or deleted, or its {disk} unplugged.");
+    let text = "Can't open missing.jpg:\nThis file is no longer there. It may have been moved, renamed or deleted, or its drive unplugged.";
     assert_eq!(code, 1);
     assert_eq!(err, format!("{text}\n"));
     assert_eq!(field(&line, "text"), format!("\"{}\"", text.replace('\n', "\\n")));
@@ -235,7 +234,7 @@ fn info_plain_and_json() {
     let line = last_line(&out);
     assert_eq!(field(line, "kind"), "\"pnm\"");
     assert!(line.ends_with(
-        ",\"kind\":\"pnm\",\"width\":3,\"height\":2,\"bits\":8,\"grey\":false,\"ppi\":null,\"icc_len\":null,\"profile\":null,\"turn\":1,\"how\":\"PPM via Pillow\",\"streamable\":false}"
+        ",\"kind\":\"pnm\",\"width\":3,\"height\":2,\"bits\":8,\"grey\":false,\"ppi\":null,\"icc_len\":null,\"profile\":null,\"turn\":1,\"how\":\"PPM via Pillow\",\"streamable\":false,\"pages\":1}"
     ), "{line}");
     let (code, out, err) = run(&[os("info"), os("--json"), dir.join("gone.png").as_os_str()]);
     assert_eq!(code, 1);

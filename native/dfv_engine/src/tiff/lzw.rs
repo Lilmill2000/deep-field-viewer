@@ -34,6 +34,8 @@ pub enum LzwError {
     Corrupt,
     /// `decode_until` was told to stop.
     Stopped,
+    /// A `Stream` found no room.
+    Memory,
 }
 
 impl std::fmt::Display for LzwError {
@@ -42,6 +44,7 @@ impl std::fmt::Display for LzwError {
             LzwError::NoClear => "the LZW data does not start with a clear code",
             LzwError::Corrupt => "the LZW data uses a code not yet in its table",
             LzwError::Stopped => "stopped",
+            LzwError::Memory => super::jpeg::NO_ROOM,
         })
     }
 }
@@ -206,6 +209,201 @@ pub(super) fn decode_until(data: &[u8], out: &mut [u8], stop: impl Fn() -> bool)
     Ok(pos)
 }
 
+/// LZW data decoded a part at a time, to the same bytes and errors as
+/// `decode`. The strings of its table lie in a room of its own: what `read`
+/// gives is the caller's to change.
+pub(super) struct Stream<'a> {
+    data: &'a [u8],
+    old: bool,
+    acc: u64,
+    bits: u32,
+    at: usize,
+    width: u32,
+    next: u32,
+    /// Where a code's string starts in `room`, and how long it is.
+    start: [u32; TABLE],
+    len: [u32; TABLE],
+    prev: Option<(u32, u32)>,
+    first: bool,
+    /// The output since the table started anew: `made` bytes, `given` of them
+    /// handed on. Once the table is full only the first `kept` are looked at again.
+    room: Vec<u8>,
+    made: usize,
+    given: usize,
+    kept: usize,
+    /// A clear code was read, and not all before it is handed on.
+    clear: bool,
+    ended: bool,
+}
+
+/// Bytes decoded between two looks at what was asked for.
+const AHEAD: usize = 64 << 10;
+
+impl<'a> Stream<'a> {
+    /// The bytes that it holds at most: a table's strings, each one longer than
+    /// the last, and `AHEAD`.
+    pub(super) const HOLDS: u64 = ((TABLE * TABLE / 2 + AHEAD + 2 * TABLE) + 8 * TABLE) as u64;
+
+    pub(super) fn new(data: &'a [u8]) -> Result<Stream<'a>, LzwError> {
+        if data.len() == 1 {
+            return Err(LzwError::NoClear);
+        }
+        Ok(Stream {
+            data,
+            old: old_style(data),
+            acc: 0,
+            bits: 0,
+            at: 0,
+            width: 9,
+            next: FIRST,
+            start: [0; TABLE],
+            len: [0; TABLE],
+            prev: None,
+            first: true,
+            room: Vec::new(),
+            made: 0,
+            given: 0,
+            kept: 0,
+            clear: false,
+            ended: data.is_empty(),
+        })
+    }
+
+    /// The next bytes, `out` full of them; fewer where the data ends.
+    pub(super) fn read(&mut self, out: &mut [u8]) -> Result<usize, LzwError> {
+        let mut n = 0;
+        loop {
+            let some = (self.made - self.given).min(out.len() - n);
+            out[n..n + some].copy_from_slice(&self.room[self.given..self.given + some]);
+            self.given += some;
+            n += some;
+            if n == out.len() || (self.ended && self.given == self.made) {
+                return Ok(n);
+            }
+            self.more((out.len() - n).min(AHEAD))?;
+        }
+    }
+
+    /// After the last `read`: the next code, which no byte is wanted of, is looked at.
+    pub(super) fn end(mut self) -> Result<(), LzwError> {
+        if self.given < self.made || self.ended {
+            return Ok(());
+        }
+        self.read(&mut [0]).map(|_| ())
+    }
+
+    /// Decodes some `goal` bytes more, or up to where the table starts anew.
+    /// All before was handed on.
+    fn more(&mut self, goal: usize) -> Result<(), LzwError> {
+        if std::mem::take(&mut self.clear) {
+            (self.width, self.next, self.prev) = (9, FIRST, None);
+            (self.made, self.given, self.kept) = (0, 0, 0);
+        } else if self.next == TABLE as u32 {
+            // Nothing is added to the table any more.
+            (self.made, self.given) = (self.kept, self.kept);
+        }
+        let early = if self.old { 0 } else { 1 };
+        let until = self.made + goal;
+        // (A string is no longer than the table has codes.)
+        if self.room.len() < until + 2 * TABLE {
+            let n = (until + 2 * TABLE).max((self.room.len() * 2).min(Self::HOLDS as usize - 8 * TABLE));
+            self.room.try_reserve_exact(n - self.room.len()).map_err(|_| LzwError::Memory)?;
+            self.room.resize(n, 0);
+        }
+        let (data, room) = (self.data, &mut self.room[..]);
+        let (mut acc, mut bits, mut at, mut width, mut next) = (self.acc, self.bits, self.at, self.width, self.next);
+        let (mut pos, mut prev) = (self.made, self.prev);
+        let done = loop {
+            if pos >= until {
+                break Ok(());
+            }
+            if bits < width {
+                while bits <= 56 && at < data.len() {
+                    if self.old {
+                        acc |= (data[at] as u64) << bits;
+                    } else {
+                        acc = (acc << 8) | data[at] as u64;
+                    }
+                    at += 1;
+                    bits += 8;
+                }
+                if bits < width {
+                    self.ended = true;
+                    break Ok(());
+                }
+            }
+            let code = if self.old {
+                let c = (acc & ((1u64 << width) - 1)) as u32;
+                acc >>= width;
+                c
+            } else {
+                ((acc >> (bits - width)) & ((1u64 << width) - 1)) as u32
+            };
+            bits -= width;
+            if std::mem::take(&mut self.first) && code != CLEAR {
+                break Err(LzwError::NoClear);
+            }
+            if code == EOI {
+                self.ended = true;
+                break Ok(());
+            }
+            if code == CLEAR {
+                self.clear = true;
+                break Ok(());
+            }
+            let Some((p_start, p_len)) = prev else {
+                if code > 255 {
+                    break Err(LzwError::Corrupt);
+                }
+                room[pos] = code as u8;
+                prev = Some((pos as u32, 1));
+                pos += 1;
+                continue;
+            };
+            let (s_start, s_len) = if code < 256 {
+                (0, 1)
+            } else if code < next {
+                (self.start[code as usize], self.len[code as usize])
+            } else if code == next && next < TABLE as u32 {
+                (p_start, p_len + 1)
+            } else {
+                break Err(LzwError::Corrupt);
+            };
+            if next < TABLE as u32 {
+                self.start[next as usize] = p_start;
+                self.len[next as usize] = p_len + 1;
+                next += 1;
+                if next + early == 1 << width && width < 12 {
+                    width += 1;
+                }
+                // (The last entry's string ends with the byte after this.)
+                if next == TABLE as u32 {
+                    self.kept = pos + 1;
+                }
+            }
+            if code < 256 {
+                room[pos] = code as u8;
+                prev = Some((pos as u32, 1));
+                pos += 1;
+                continue;
+            }
+            let (from, n) = (s_start as usize, s_len as usize);
+            if n > 16 && from + n <= pos {
+                room.copy_within(from..from + n, pos);
+            } else {
+                for k in 0..n {
+                    room[pos + k] = room[from + k];
+                }
+            }
+            prev = Some((pos as u32, s_len));
+            pos += n;
+        };
+        (self.acc, self.bits, self.at, self.width, self.next) = (acc, bits, at, width, next);
+        (self.made, self.prev) = (pos, prev);
+        done
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,6 +539,60 @@ mod tests {
         assert_eq!(run(&codes, 100_000).unwrap(), want);
     }
 
+    /// Codes in any order, a wrong one now and then: a part at a time comes
+    /// what comes at once.
+    #[test]
+    fn a_part_at_a_time_is_the_same() {
+        let mut state = 7u32;
+        let mut any = move |n: u32| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 8) % n
+        };
+        let mut failed = 0;
+        for round in 0..400 {
+            let (mut codes, mut next, mut fresh) = (vec![CLEAR], FIRST, true);
+            for _ in 0..[20, 700, 9000][round % 3] {
+                let code = match any(1000) {
+                    0 => CLEAR,
+                    1 if round % 5 == 0 => next + 1 + any(9),
+                    2 if round % 7 == 0 => EOI,
+                    k if fresh || k < 300 => any(256),
+                    // (Long strings, by the newest ones.)
+                    k if k < 600 => next.min(4095),
+                    _ if next > FIRST => FIRST + any(next - FIRST),
+                    _ => 65,
+                };
+                codes.push(code.min(4095));
+                (next, fresh) = if code == CLEAR { (FIRST, true) } else if fresh { (next, false) } else { ((next + 1).min(4096), false) };
+            }
+            if round % 2 == 0 {
+                codes.push(EOI);
+            }
+            for data in [pack(&codes), pack_old(&codes)] {
+                let mut whole = vec![0u8; 1 + any(3_000_000) as usize];
+                let n = decode(&data, &mut whole);
+                let mut parts = vec![0u8; whole.len()];
+                let got = (|| {
+                    let (mut s, mut at) = (Stream::new(&data)?, 0);
+                    while at < parts.len() {
+                        let some = (1 + any([10, 5000, 400_000][round % 3]) as usize).min(parts.len() - at);
+                        let read = s.read(&mut parts[at..at + some])?;
+                        assert!(s.room.len() as u64 + 8 * TABLE as u64 <= Stream::HOLDS);
+                        at += read;
+                        if read < some {
+                            break;
+                        }
+                    }
+                    s.end().map(|()| at)
+                })();
+                assert_eq!(got, n, "round {round}");
+                failed += n.is_err() as u32;
+                assert!(n.is_err() || whole == parts, "round {round}");
+            }
+        }
+        assert!((50..700).contains(&failed), "{failed} of 800 failed");
+    }
+
     #[test]
     fn entries_made_past_4_gib_copy_from_the_right_place() {
         // 1165 cycles of zeros (clear, 0, then each new code once: 3,688,319
@@ -350,10 +602,6 @@ mod tests {
         // lzw_decode(pack(codes), out=Z + 4096) on the same codes gives
         // Z + 5 bytes: Z zeros, then [1, 1, 1, 1, 1].
         const Z: usize = 4_296_891_635;
-        if Vec::<u8>::new().try_reserve_exact(Z + 4096).is_err() {
-            println!("this machine doesn't give a program 4 GB at once: skipped");
-            return;
-        }
         let mut cycle = vec![256u32, 0, 258];
         cycle.extend(258..4095);
         let mut codes = Vec::with_capacity(cycle.len() * 1165 + 5);

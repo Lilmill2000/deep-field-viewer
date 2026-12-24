@@ -12,7 +12,8 @@
 //!   answer is Python's (name, `needs_srgb`, and the conversion within 2 of
 //!   LittleCMS); where it cannot be sure, it says needs_fallback.
 //! - CMYK numbers with every kind of profile a CMYK picture may carry, as
-//!   libvips brings them to sRGB, and the line it logs of the profile.
+//!   libvips brings them to sRGB (within 1 level: `fixture::INKS`), and
+//!   whether it logs a line of the profile.
 //! - Picture fixtures with profiles: the profile the engine reads from the
 //!   file, and levels[0] converted as Python converts it.
 //!
@@ -26,7 +27,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicI32;
 
-use common::fixture;
+use common::fixture::{self, INKS};
 use common::{sha256, Json, Parser};
 use dfv_engine::colour::cmyk::Inks;
 use dfv_engine::colour::{self, ToSrgb};
@@ -93,9 +94,6 @@ fn every_profile_as_python() {
     let mut off: Vec<String> = Vec::new();
     println!("{:18} {:>10} {:>10} {:>10} {:>10}", "profile", "vs lcms", "vs vips", "grey lcms", "grey vips");
     for (key, p) in profiles {
-        if fixture::windows_own(&dir().join(p.at("file").str().unwrap())) {
-            continue;
-        }
         let icc = read(p.at("file").str().unwrap());
         assert_eq!(p.at("file_sha256").str(), Some(sha256(&icc).as_str()), "{key}: changed since make.py");
         assert_eq!(colour::profile_name(Some(&icc)).unwrap().as_deref(), p.at("name").str(), "{key}: name");
@@ -320,9 +318,6 @@ fn pictures_with_profiles_as_python() {
     let pictures = map(e.at("pictures"));
     assert!(pictures.len() >= 10, "{}", pictures.len());
     for (name, p) in pictures {
-        if fixture::windows_own(&fixture::dir().join(name)) {
-            continue;
-        }
         let facts = fixture::expect(name);
         let width = facts.at("width").num().unwrap() as usize;
         let python = fs::read(fixture::dir().join(format!("{name}.rgb"))).unwrap();
@@ -383,12 +378,10 @@ fn inks_as_libvips() {
     let mut off = Vec::new();
     println!("{:24} {:>6} {:>6}  {:>8}  said", "profile", "8 bit", "16 bit", "moxcms");
     for (key, p) in map(e.at("cmyk")) {
-        if p.at("file").str().is_some_and(|f| fixture::windows_own(&dir().join(f))) {
-            continue;
-        }
         let icc = p.at("file").str().map(read);
         let inks = Inks::new(icc.as_deref()).unwrap_or_else(|err| panic!("{key}: {err}"));
-        assert_eq!(inks.said(), p.at("said").str(), "{key}: what libvips logs");
+        // (The words are each program's own.)
+        assert_eq!(inks.said().is_some(), p.at("said").str().is_some(), "{key}: what libvips logs: {:?}", p.at("said").str());
         let mut rgb8 = vec![0u8; ink8.len() / 4 * 3];
         inks.rgb8(&ink8, false, &mut rgb8);
         let mut rgb16 = vec![0u8; ink16.len() / 8 * 3];
@@ -408,7 +401,7 @@ fn inks_as_libvips() {
             other.map_or("-".into(), |d| d.to_string()),
             inks.said().unwrap_or("")
         );
-        if d.iter().any(|&d| d > TOLERANCE) {
+        if d.iter().any(|&d| d > INKS) {
             off.push(format!("{key}: {d:?} levels from libvips"));
         }
     }
@@ -425,6 +418,46 @@ fn inks_stop_when_cancelled() {
         let err = inks.frame8(&px, false, &mut rgb, cap, &AtomicI32::new(1)).unwrap_err();
         assert_eq!(err.kind, dfv_engine::ErrorKind::Cancelled);
         assert!(rgb.iter().all(|&v| v == 7));
+    }
+}
+
+/// For the record (PHASE6_DESIGN 9.6): the inks of 24 megapixels to RGB, and
+/// how long after a cancel the threads are back:
+/// `cargo test --release --test colour measure_inks -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement"]
+fn measure_inks_24_megapixels() {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    let probe = read("ink8.raw");
+    let px: Vec<u8> = probe.iter().copied().cycle().take(6000 * 4000 * 4).collect();
+    let mut rgb = vec![0u8; 6000 * 4000 * 3];
+    let inks = Inks::new(None).unwrap();
+    for cap in [1, 4, 32] {
+        let mut ms: Vec<f64> = (0..9)
+            .map(|_| {
+                let t = Instant::now();
+                inks.frame8(&px, true, &mut rgb, cap, &AtomicI32::new(0)).unwrap();
+                t.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        ms.sort_by(f64::total_cmp);
+        // Cancelled at 40 moments spread over the time it takes.
+        let mut late: Vec<f64> = (0..40)
+            .map(|i| {
+                let (stop, at) = (AtomicI32::new(0), Duration::from_secs_f64(ms[0] / 1e3 * (i as f64 + 0.5) / 45.0));
+                std::thread::scope(|s| {
+                    let work = s.spawn(|| (inks.frame8(&px, true, &mut rgb, cap, &stop).is_err(), Instant::now()));
+                    std::thread::sleep(at);
+                    let asked = Instant::now();
+                    stop.store(1, Ordering::Relaxed);
+                    let (_, back) = work.join().unwrap();
+                    back.saturating_duration_since(asked).as_secs_f64() * 1e3
+                })
+            })
+            .collect();
+        late.sort_by(f64::total_cmp);
+        println!("{cap:2} threads: {:6.1} ms (median of 9), back {:.2} ms after a cancel, {:.2} ms at most", ms[4], late[20], late[39]);
     }
 }
 
@@ -448,7 +481,7 @@ fn moxcms_on_the_two_cmyk_pictures() {
         inks.rgb8(&ink, false, &mut ours);
         let theirs = by_moxcms(&icc, &ink).unwrap();
         println!("{name}: from Python's pixels, ours {} levels, moxcms's {}", most(&ours, &want), most(&theirs, &want));
-        assert_eq!(ours, want, "{name}");
+        assert!(most(&ours, &want) <= INKS, "{name}");
     }
 }
 

@@ -275,8 +275,7 @@ impl App {
                 o.put("preview_tag", self.chrome.texts.chip.to_string())
                     .put("raw", js(raw))
                     .put("real_asked", self.picture.as_ref().is_some_and(|p| p.real_asked).to_string())
-                    .put("raw_wait", opt_str(self.raw_wait.map(|a| if a == words::Act::Crop { "crop" } else { "save_as" })))
-                    .put("raw_waits_done", self.raw_waits_done.to_string())
+
                     .put("handoff", self.handoff_json());
                 // Full screen, Remote Desktop, DPI changes (P3-7).
                 let b = &self.bar;
@@ -533,6 +532,14 @@ impl App {
                 // Device px from the canvas's top-left (Canvas.to_widget x devicePixelRatio).
                 let (px, py) = self.view.to_widget(*x, *y, c.w as f64, c.h as f64);
                 format!("{{\"x\":{},\"y\":{}}}", num(px), num(py))
+            }
+            Op::Tools => {
+                let all: Vec<String> = self.tools.open.iter().filter_map(|o| o.tool.stands()).collect();
+                format!("{{\"tools\":[{}]}}", all.join(","))
+            }
+            Op::Attach { crop } => {
+                let act = if *crop { words::Act::Crop } else { words::Act::SaveAs };
+                format!("{{\"ok\":{}}}", self.request_tool(act))
             }
             Op::Dump { overlay } => {
                 self.compose();

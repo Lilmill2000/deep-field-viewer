@@ -21,9 +21,11 @@ pub(crate) mod boxes;
 mod codestream;
 mod look;
 mod needs;
+pub(crate) mod samples;
 mod tile;
 pub(crate) mod wave;
 
+use std::path::Path;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -33,10 +35,12 @@ use self::look::{Brush, Far, Look};
 use self::tile::{decode_blocks, raise, Work};
 use self::wave::zeroes;
 use crate::budget::Budget;
-use crate::error::Error;
+use super::{zeroed, Array, Got, Read, Values};
+use crate::error::{Error, ErrorKind};
 use crate::mapped::Mapped;
 use crate::messages;
-use crate::small::{fits_room, slurp, Refused};
+use crate::small::{fits_room, said, slurp, Refused};
+use crate::sniff::Kind;
 use crate::store::{Coarse, Header, Plan, RowsDone, Whole};
 use crate::work::run_tasks;
 use crate::{BAND, PAGE, RAM_SHARE};
@@ -53,13 +57,41 @@ const LOOK_PIXELS: usize = 2_000_000;
 const LOOK_LESS: usize = Coarse::SCALE.trailing_zeros() as usize;
 
 /// `_plan_array` for a JPEG 2000 file: the header here, the pixels at load.
-pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan), Error> {
-    let refused = |r: Refused| match r {
+pub(crate) fn plan(header: Header, budget: Budget) -> Result<(Header, Plan), Error> {
+    let data = slurp(&header.file, budget, NAME, true).map_err(refused)?;
+    planned(header, data, budget)
+}
+
+/// A JPEG 2000 inside another file (an icon), decoded, if `check` has nothing
+/// against its size.
+pub(super) fn whole(blob: &[u8], budget: Budget, check: &dyn Fn(u32, u32) -> Result<(), Refused>) -> Read {
+    let bad = |e: Error| match e.kind {
+        ErrorKind::TooBig | ErrorKind::Memory | ErrorKind::Cancelled => Refused::Error(e),
+        _ => said("a JPEG 2000 that can't be read"),
+    };
+    if let Some(said) = Said::read(blob) {
+        let look = Look::new(&said);
+        check(look.width, look.height)?;
+    }
+    let (header, plan) = planned(Header::new(Path::new(""), Kind::Jpeg2k), Mapped::from_vec(blob.to_vec()), budget).map_err(bad)?;
+    let (width, height) = (header.width as usize, header.height as usize);
+    let Plan::Whole { decode, scratch } = plan else { return Err(said("a JPEG 2000 of another kind")) };
+    crate::how::decodes(width, height, scratch + width as u128 * height as u128 * 6, 0, true).map_err(bad)?;
+    let mut rgb = zeroed(width * height * 3)?;
+    let warning = decode.decode(&mut rgb, &AtomicI32::new(0), budget.workers).map_err(bad)?;
+    let array = Array { width, height, channels: 3, values: Values::U8(rgb) };
+    Ok(Got { icc: header.icc, warning, ..Got::new(array) })
+}
+
+fn refused(r: Refused) -> Error {
+    match r {
         Refused::Error(e) => e,
         Refused::Later(why) | Refused::Said(why) => unreadable(&why),
         Refused::Unidentified => Error::internal("unidentified"),
-    };
-    let data = slurp(&header.file, budget, NAME, true).map_err(refused)?;
+    }
+}
+
+fn planned(mut header: Header, data: Mapped, budget: Budget) -> Result<(Header, Plan), Error> {
     let said = Said::read(&data).ok_or_else(|| unreadable("there is no sound codestream in the file"))?;
     let look = Look::new(&said);
     if look.width == 0 || look.height == 0 {
@@ -179,6 +211,8 @@ struct Canvas<'a> {
     out: *mut u8,
     width: usize,
     height: usize,
+    /// Bytes a pixel.
+    pixel: usize,
     /// Pixels still to come in each band.
     left: Vec<AtomicUsize>,
     /// Bands done from the top.
@@ -191,13 +225,14 @@ struct Canvas<'a> {
 unsafe impl Sync for Canvas<'_> {}
 
 impl<'a> Canvas<'a> {
-    fn new(out: &'a mut [u8], width: usize, height: usize, rows: &'a dyn RowsDone) -> Canvas<'a> {
+    fn new(out: &'a mut [u8], width: usize, height: usize, pixel: usize, rows: &'a dyn RowsDone) -> Canvas<'a> {
         let band = BAND as usize;
-        assert_eq!(out.len(), width * height * 3);
+        assert_eq!(out.len(), width * height * pixel);
         Canvas {
             out: out.as_mut_ptr(),
             width,
             height,
+            pixel,
             left: (0..height.div_ceil(band)).map(|b| AtomicUsize::new((height - b * band).min(band) * width)).collect(),
             done: Mutex::new(0),
             rows,
@@ -212,7 +247,7 @@ impl<'a> Canvas<'a> {
     unsafe fn row(&self, y: usize, x0: usize, x1: usize) -> &mut [u8] {
         assert!(x0 <= x1 && x1 <= self.width && y < self.height);
         // SAFETY: inside the frame, as just checked; the rest is the caller's.
-        unsafe { std::slice::from_raw_parts_mut(self.out.add((y * self.width + x0) * 3), (x1 - x0) * 3) }
+        unsafe { std::slice::from_raw_parts_mut(self.out.add((y * self.width + x0) * self.pixel), (x1 - x0) * self.pixel) }
     }
 
     /// `width` pixels of each of the rows `y0..y1` have landed.
@@ -325,7 +360,7 @@ fn decode(
     }
 
     // Then the rest, as many tiles at a time as there is to be memory for.
-    let canvas = Canvas::new(out, width, height, rows);
+    let canvas = Canvas::new(out, width, height, look.pixel(), rows);
     for (i, _) in seen.iter().enumerate().filter(|s| *s.1 == 0) {
         blank(&canvas, &look, from, said.size.tile(i as u64));
     }
@@ -413,7 +448,11 @@ fn blank(canvas: &Canvas, look: &Look, from: (u32, u32), tile: [i32; 4]) {
     }
     for y in y0..y1 {
         // SAFETY: this runs before the tiles are painted, on one thread.
-        unsafe { canvas.row(y, x0, x1) }.chunks_exact_mut(3).for_each(|p| p.copy_from_slice(&PAGE));
+        let row = unsafe { canvas.row(y, x0, x1) };
+        match look.raw {
+            Some(_) => row.fill(0),
+            None => row.chunks_exact_mut(3).for_each(|p| p.copy_from_slice(&PAGE)),
+        }
     }
     canvas.landed(y0, y1, x1 - x0);
 }
@@ -462,7 +501,7 @@ fn coarse(works: &[Work], look: &Look, size: &Size) -> Option<Coarse> {
     let (width, height) = (look.width.div_ceil(Coarse::SCALE), look.height.div_ceil(Coarse::SCALE));
     let mut rgb = zeroes::<u8>(width as usize * height as usize * 3)?;
     rgb.fill(PAGE[0]);
-    let canvas = Canvas::new(&mut rgb, width as usize, height as usize, &NoRows);
+    let canvas = Canvas::new(&mut rgb, width as usize, height as usize, 3, &NoRows);
     paint(works, look, &[], from, LOOK_LESS, &canvas, 1, &AtomicI32::new(0)).ok()?;
     // Where the picture begins between two of its pixels, there may be one
     // more of them at its end: as the one beside it.

@@ -83,7 +83,7 @@ use crate::messages;
 use crate::sink::{upright_at, upright_size};
 use crate::small::{self, pil, Refused};
 use crate::sniff::Kind;
-use crate::store::{Header, Plan, Whole};
+use crate::store::{holding, Header, Plan, Whole};
 use crate::text::py_strip;
 use crate::{BAND, RAM_SHARE};
 
@@ -106,7 +106,7 @@ pub const PILLOW_TRUNCATED: &str = "Truncated File Read";
 /// (`ImageFile.load` with no tile).
 pub const PILLOW_NO_TILE: &str = "cannot load this image";
 
-/// What libvips says when its source runs out (`source_fill_input_buffer`):
+/// What libvips says when the file runs out:
 /// a strict open (`fail_on="error"`) stops on it (probed with pyvips 8.18,
 /// 2026-12-21: a JPEG cut in its headers gives these words strict, and
 /// libjpeg's own error when not).
@@ -348,7 +348,7 @@ pub(crate) fn plan(mut header: Header, data: Arc<Mapped>, jpeg: Option<&JpegHead
         None if frame.bands == 2 && road == Road::Vips && frame.sof != 0xC3 => {
             let full = frame.sampling.first().copied();
             let most = frame.sampling.iter().fold((1, 1), |m, s| (m.0.max(s.0), m.1.max(s.1)));
-            match (full, first_quant(&data, frame)) {
+            match (full, quant(&data, 0)) {
                 (Some(s), Some(q)) if s == most => Some(q),
                 _ => return Err(later("a JPEG of two components whose first is subsampled, or without its quantisation table")),
             }
@@ -381,7 +381,14 @@ pub(crate) fn plan(mut header: Header, data: Arc<Mapped>, jpeg: Option<&JpegHead
     let size = frame.width as u128 * frame.height as u128;
     let stored = if header.turn != 1 { size * 3 } else { 0 };
     let samples = if layout == Some(Layout::Cmyk) { size * 4 } else { 0 };
-    let scratch = stored + samples + working(&data, frame, facts.precision, first.is_some());
+    let held = samples + working(&data, frame, facts.precision, first.is_some());
+    let room = budget.ram as f64 * RAM_SHARE;
+    if holding() && held as f64 > room {
+        // (Its frame can lie in a scratch file, but not this.)
+        let (w, h) = (header.width.into(), header.height.into());
+        return Err(Error::too_big(messages::check_need("JPEG", w, h, held as f64, room)).final_());
+    }
+    let scratch = stored + held;
     let rare = RareJpeg {
         data,
         file: header.file.clone(),
@@ -752,12 +759,23 @@ const NATURAL: [usize; 64] = [
     47, 55, 62, 63,
 ];
 
-/// The quantisation table of the frame's first component, natural order,
+/// What `RareJpeg` would make of a four-component file libvips decodes: its inks'
+/// way to RGB, and whether they are stored as YCCK. None: it is no such file.
+pub(crate) fn inks_of(data: &[u8], jpeg: &JpegHeader) -> Option<(Inks, bool)> {
+    let frame = jpeg.frame.as_ref()?;
+    let facts = vips_header(data).ok()?;
+    let fits = (frame.width, frame.height) == (facts.width, facts.height) && facts.precision == 8 && !arithmetic(frame.sof);
+    if !fits || layout_of(facts.colorspace, frame.bands) != Some(Layout::Cmyk) {
+        return None;
+    }
+    Some((Inks::new(jpeg.facts.icc.as_deref()).ok()?, facts.colorspace == turbojpeg_sys::TJCS_TJCS_YCCK as i32))
+}
+
+/// The quantisation table of the frame's component `which`, natural order,
 /// as last defined before the first scan (libjpeg latches it there).
-fn first_quant(data: &[u8], frame: &FrameInfo) -> Option<[u16; 64]> {
+pub(crate) fn quant(data: &[u8], which: usize) -> Option<[u16; 64]> {
     let sof = find_sof(data)?;
-    let tq = *data.get(sof + 4 + 6 + 2)?;
-    let _ = frame;
+    let tq = *data.get(sof + 4 + 6 + which * 3 + 2)?;
     let mut table = None;
     let mut i = 2;
     while i + 4 <= data.len() && data[i] == 0xFF {

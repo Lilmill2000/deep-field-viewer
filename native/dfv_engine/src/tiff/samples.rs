@@ -8,6 +8,8 @@
 //! Decoded samples are held in the machine's byte order (little-endian),
 //! `size` bytes each, as numpy holds them after tifffile's `astype('=' ...)`.
 
+use std::sync::OnceLock;
+
 use super::strips::Pixels;
 use super::tone::Stretch;
 
@@ -183,6 +185,31 @@ pub fn unpack_bits(data: &[u8], bits: u32, run: usize, size: usize, out: &mut [u
         }
     }
     n
+}
+
+/// Eight pixels, white for a set bit, of every byte.
+fn bits_table() -> &'static [[u8; 24]; 256] {
+    static TABLE: OnceLock<Box<[[u8; 24]; 256]>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = Box::new([[0; 24]; 256]);
+        for (byte, px) in table.iter_mut().enumerate() {
+            px.chunks_exact_mut(3).enumerate().for_each(|(i, px)| px.fill(if byte << i & 0x80 != 0 { 255 } else { 0 }));
+        }
+        table
+    })
+}
+
+/// A row of 1-bit samples, eight to a byte, to the RGB pixels of `dst`: white
+/// for 1, or (`turned`) for 0.
+pub fn bits(src: &[u8], dst: &mut [u8], turned: bool) {
+    let (turn, table) = (if turned { 0xFF } else { 0 }, bits_table());
+    let (whole, rest) = dst.split_at_mut(dst.len() / 24 * 24);
+    for (s, d) in src.iter().zip(whole.chunks_exact_mut(24)) {
+        d.copy_from_slice(&table[(s ^ turn) as usize]);
+    }
+    if let (Some(s), true) = (src.last(), !rest.is_empty()) {
+        rest.copy_from_slice(&table[(s ^ turn) as usize][..rest.len()]);
+    }
 }
 
 /// `unpack_bits` where a byte has `PER` samples of `BITS` bits, a byte at a time.
@@ -388,6 +415,26 @@ impl Convert {
         Convert::General(General { dtype, spp, colours, alpha, premultiplied, depth, stretch, table })
     }
 
+    /// One sample of 0 or 1 a pixel: black and white, or (`turned`) white and black.
+    pub fn ink(turned: bool) -> Convert {
+        let table = Some(if turned { vec![255, 0] } else { vec![0, 255] });
+        Convert::General(General { dtype: Dtype::U8, spp: 1, colours: 1, alpha: None, premultiplied: false, depth: None, stretch: None, table })
+    }
+
+    /// Whether it is `ink`, and of which kind.
+    pub fn of_ink(&self) -> Option<bool> {
+        match self {
+            Convert::General(General { depth: None, stretch: None, table: Some(t), .. }) => Some(t[0] == 255),
+            _ => None,
+        }
+    }
+
+    /// What a strip that isn't in the file shows: samples of 0 on a page of ink
+    /// (white by most of them), else black, whatever a sample of 0 is.
+    pub fn nothing(&self) -> u8 {
+        if self.of_ink() == Some(true) { 255 } else { 0 }
+    }
+
     /// Whether the decoded samples are the picture already (no conversion).
     pub fn plain(&self) -> bool {
         matches!(self, Convert::Bytes(p) if p.plain())
@@ -469,6 +516,9 @@ impl General {
         let size = self.dtype.size;
         let px = self.spp * size;
         let page = crate::PAGE;
+        // A curve, or a black that isn't 0, was measured on the colours as they were
+        // before the opacity was multiplied in (`Scale::seen`): they are shown by it so.
+        let apart = self.stretch.filter(|s| self.premultiplied && (s.lo, s.c0, s.m) != (0.0, 0.0, 0.5));
         for (s, d) in src[..cols * px].chunks_exact(px).zip(dst[..cols * 3].chunks_exact_mut(3)) {
             let sample = |k: usize| &s[k * size..(k + 1) * size];
             let mut ink = [0u8; 3];
@@ -483,9 +533,15 @@ impl General {
                 None => d.copy_from_slice(&ink),
                 Some(a) => {
                     let al = self.cover(sample(a)) as u32;
+                    if let (Some(st), 1..) = (&apart, al) {
+                        let by = value(self.dtype, sample(a)) / if self.dtype.num == Num::F { 1.0 } else { self.dtype.int_range().1 };
+                        for (k, v) in ink.iter_mut().enumerate() {
+                            *v = st.byte(value(self.dtype, sample(k.min(self.colours - 1))) / by);
+                        }
+                    }
                     for k in 0..3 {
                         let c = ink[k] as u32;
-                        let c = if self.premultiplied { c.min(al) * 255 } else { c * al };
+                        let c = if self.premultiplied && apart.is_none() { c.min(al) * 255 } else { c * al };
                         d[k] = ((c + page[k] as u32 * (255 - al) + 127) / 255) as u8;
                     }
                 }

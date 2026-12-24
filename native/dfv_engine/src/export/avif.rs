@@ -229,7 +229,8 @@ impl Encoder {
         Err(Failed(code, said))
     }
 
-    /// Set as libheif sets it for a still picture (encoder_aom.cc).
+    /// Set to the values that libheif gives it for a still picture (read in its
+    /// encoder_aom.cc: notices.toml says what is taken from where).
     fn open(&mut self, w: u32, h: u32, settings: Settings, threads: usize) -> Result<(), Failed> {
         let Settings { lossless, cq_level, speed } = settings;
         // SAFETY: the calls in the order aom_encoder.h gives; every setting

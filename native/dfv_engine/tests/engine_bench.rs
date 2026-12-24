@@ -151,10 +151,10 @@ fn no_check_turns_the_damage_check_off() {
     assert_eq!(field(line, "median_check_ms"), "null");
 }
 
-/// A TIFF with WebP inside, which the engine doesn't read yet.
+/// A TIFF with LERC inside, which the engine doesn't read yet.
 fn left_for_later(dir: &Path) -> PathBuf {
-    let path = dir.join("tif_webp.tif");
-    fs::write(&path, common::fixture::said_to_be_webp(&fs::read(fixture("tif_zstd_strips.tif")).unwrap())).unwrap();
+    let path = dir.join("tif_lerc.tif");
+    fs::write(&path, common::fixture::said_to_be_lerc(&fs::read(fixture("tif_zstd_strips.tif")).unwrap())).unwrap();
     path
 }
 

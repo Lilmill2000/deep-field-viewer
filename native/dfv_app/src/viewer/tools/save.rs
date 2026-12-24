@@ -404,6 +404,11 @@ impl Saver {
         !matches!(self.step, Step::None | Step::Waits(..))
     }
 
+    /// An Export begins when a RAW file's own picture is there: it is to have a box then.
+    pub fn waits(&self) -> bool {
+        matches!(self.step, Step::Waits(Kind::Export, _))
+    }
+
     /// `Tool::hint`: the line of a save isn't written over by "Loaded ...".
     pub fn hint(&self) -> Option<&str> {
         matches!(self.step, Step::Saves(..)).then_some(&*self.line)
@@ -887,4 +892,4 @@ fn same(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod measure;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

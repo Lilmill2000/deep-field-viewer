@@ -8,8 +8,8 @@
 //! viewer attaches no console and sets up nothing of the command line.
 //!
 //! Exit codes (§2.6): 0 done, 1 the picture could not be opened, read or
-//! saved, 2 usage error, 3 not yet, 4 cancelled, 5 there is no window on this
-//! system yet (Linux and macOS).
+//! saved, 2 usage error, 3 not yet, 4 cancelled, 5 there is no screen to show
+//! a window on (Linux and macOS).
 
 #![windows_subsystem = "windows"]
 
@@ -25,8 +25,9 @@ mod find;
 mod gate;
 mod json;
 mod names;
+mod shared;
 mod trace;
-// (Elsewhere it is compiled and tested, and nothing starts it until L1.)
+// (Elsewhere what the tools ask of the system is filled in one by one.)
 #[cfg_attr(not(windows), allow(dead_code, unused_imports))]
 mod viewer;
 mod words;
@@ -46,7 +47,7 @@ pub const EXIT_FAILED: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_NOT_YET: i32 = 3;
 pub const EXIT_CANCELLED: i32 = 4;
-#[cfg(unix)] // (until L1)
+#[cfg(unix)]
 pub const EXIT_NO_WINDOW: i32 = 5;
 
 /// A line on stdout. A closed or missing stream is not an error.
@@ -57,8 +58,7 @@ fn say(text: &str) {
 
 /// A line on stderr.
 fn tell(text: &str) {
-    let mut err = std::io::stderr().lock();
-    let _ = writeln!(err, "{text}");
+    let _ = std::io::stderr().write_all(format!("{text}\n").as_bytes());
 }
 
 /// The command's work; with `--trace`, its JSON line goes last on stdout,
@@ -113,6 +113,7 @@ fn main() {
     let mut trace = trace::Trace::begin();
     console::attach();
     console::catch_ctrl_c();
+    console::follow_helper();
     let code = run(&mut trace, args);
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();

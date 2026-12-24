@@ -305,7 +305,8 @@ class Notices:
         targets = [t for _, ts in PACKAGES.values() for t in ts]
         meta = json.loads(self.cargo("cargo", "metadata", "--offline", "--locked", "--format-version", "1",
                                      *(x for t in targets for x in ("--filter-platform", t))))
-        self.crates = {(p["name"], p["version"]): p for p in meta["packages"]}
+        # Of a crate that is here twice our own changed copy: a tool of the tests (resvg) brings the other one.
+        self.crates = {(p["name"], p["version"]): p for p in sorted(meta["packages"], key=lambda p: not p["source"])}
         self.linked = {}
         for t in targets:
             tree = self.cargo("cargo", "tree", "--offline", "--locked", "--target", t, "-e", "normal,no-proc-macro", "-p", "dfv_app",
@@ -639,7 +640,10 @@ class Notices:
                 for f in self.native.glob(g):
                     listed.setdefault(f, set()).update((x["name"], *x.get("covers", ())))
         for x in self.table["not_ported"]:
-            excused.setdefault(self.native / x["file"], set()).update(x["names"])
+            for f in x.get("files", (x.get("file"),)):
+                if not (self.native / f).is_file():
+                    self.problem(f"notices.toml's [[not_ported]] names native/{f}, which is not there")
+                excused.setdefault(self.native / f, set()).update(x.get("names", ()))
         # The names of our own source files (of the Python program's and the tests', too: this script's own copy has them).
         ours = {f.name.lower() for root in (self.native, HERE.parents[1]) for g in ("*.*", "src/**/*.*", "dfv_engine/**/*.*", "dfv_app/**/*.*", "third_party/*.py", "ci/*.*",
                 "third_party/shim/*.*", "bench/**/*.*", "packaging/*.*", "tests*/*.py") for f in root.glob(g)}

@@ -29,8 +29,8 @@
 //!   the load in Python's words (Damaged, "unable to read pixels").
 //!
 //! Alpha as libvips takes it (P5-5's probes and its review's): a still has
-//! alpha exactly when the demuxer's format flags have `ALPHA_FLAG` (what
-//! libvips reads, `WEBP_FF_FORMAT_FLAGS`): in a VP8X file its alpha flag,
+//! alpha exactly when the demuxer's format flags (`WEBP_FF_FORMAT_FLAGS`)
+//! have `ALPHA_FLAG`: in a VP8X file its alpha flag,
 //! whatever the bitstream says (an `ALPH` without the flag is dropped, a
 //! `VP8L` alpha bit without it ignored, a cleared bit with it decoded as
 //! RGBA all the same); in a simple file the `VP8L` header's alpha bit, from
@@ -43,6 +43,8 @@
 //! is a file Pillow can't identify, named in Python's `repr` ([`cant_open`]).
 //!
 //! The frames of an animation are read by [`frames`], at the end of this file.
+
+pub(crate) mod samples;
 
 use std::ops::Range;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -516,9 +518,8 @@ pub fn demux(data: &[u8]) -> Option<Demuxed> {
     })
 }
 
-/// The way up libvips reads from a WebP's EXIF chunk (libexif through
-/// libvips, which puts `Exif\0\0` in front of data that does not start with
-/// "Exif"): IFD0's Orientation when 2 to 8, else 1.
+/// The way up libvips reads from a WebP's EXIF chunk, with `Exif\0\0` in
+/// front or without it: IFD0's Orientation when 2 to 8, else 1.
 pub fn exif_turn(exif: &[u8]) -> u8 {
     let tiff = match exif.strip_prefix(b"Exif") {
         Some(rest) => match rest.strip_prefix(b"\0\0") {

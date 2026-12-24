@@ -27,6 +27,8 @@
 //! `WM_DPICHANGED` sent from this thread, so its RECT is this process's,
 //! through the real window procedure). P3-9 adds `hold_raw` (a camera RAW's
 //! real decode waits while on; `DFV_TEST_HOLD_RAW=1` turns it on at start).
+//! P6-V12 adds `tools` and `attach`.
+//! P6-L1 has `key`, `resize` and `second` where the window is winit's.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
@@ -136,6 +138,11 @@ pub enum Op {
     Prefetch { keep_running: Option<bool>, delay_ms: Option<u64>, reset: bool },
     /// P4-1: the bytes held now and at peak by each owner (PHASE4_DESIGN 3.1).
     Memory,
+    /// P6-V12: how the open tools stand, and where the panel's controls are (`Tool::stands`).
+    Tools,
+    /// P6-V12: the hand-off to the Python tools (until V13), which nothing else
+    /// starts any more: "crop" or "save_as".
+    Attach { crop: bool },
 }
 
 /// One request for the window's thread, and its reply.
@@ -447,6 +454,11 @@ fn answer(win: Win, line: &str) -> String {
         // P4-1: CPU by thread, answered on this thread (no window state needed).
         "cpu" => return super::steps::cpu_json(),
         "memory" => Op::Memory,
+        "tools" => Op::Tools,
+        "attach" => match text("tool").as_deref() {
+            Ok(tool @ ("crop" | "save_as")) => Op::Attach { crop: tool == "crop" },
+            _ => return error("\"tool\" must be crop or save_as"),
+        },
         "foreground" => Op::Foreground { on: flag("on", true) },
         "cache" => Op::Cache,
         "section" => Op::Section { make: flag("make", true) },
@@ -477,6 +489,9 @@ fn answer(win: Win, line: &str) -> String {
             win.say_dpi(dpi, to);
             return "{\"ok\":true}".into();
         }
+        // P6-L1: what no test can do from outside on every system (`os/winit/probe.rs`).
+        #[cfg(all(unix, not(test)))]
+        "key" | "resize" | "second" | "pictures" | "mac" => return super::os::probe(win, &op, get),
         "to_widget" => match (num("x"), num("y")) {
             (Ok(x), Ok(y)) => Op::ToWidget { x, y },
             (Err(e), _) | (_, Err(e)) => return error(&e),

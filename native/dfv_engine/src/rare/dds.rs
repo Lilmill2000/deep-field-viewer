@@ -21,7 +21,7 @@ use crate::text;
 
 /// A block format of bcdec and Pillow: BC1 to BC5.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Bc {
+pub(crate) enum Bc {
     One,
     Two,
     Three,
@@ -30,7 +30,7 @@ enum Bc {
 }
 
 impl Bc {
-    fn size(self) -> usize {
+    pub(crate) fn size(self) -> usize {
         if matches!(self, Bc::One | Bc::Four) { 8 } else { 16 }
     }
 }
@@ -173,7 +173,7 @@ fn block(bc: Bc, b: &[u8], pillow: bool, out: &mut [u8; 64]) {
 }
 
 /// The first picture's blocks decoded and cut to `width` x `height`.
-fn decode_blocks(bc: Bc, blocks: &[u8], width: usize, height: usize, channels: usize, pillow: bool) -> Result<Vec<u8>, Refused> {
+pub(crate) fn decode_blocks(bc: Bc, blocks: &[u8], width: usize, height: usize, channels: usize, pillow: bool) -> Result<Vec<u8>, Refused> {
     let (bw, bh) = (width.div_ceil(4), height.div_ceil(4));
     let mut out = zeroed::<u8>(width * height * channels)?;
     let mut px = [0u8; 64];
@@ -192,8 +192,58 @@ fn decode_blocks(bc: Bc, blocks: &[u8], width: usize, height: usize, channels: u
     Ok(out)
 }
 
+/// How the first picture of a DDS lies in it.
+pub(crate) struct Lies {
+    pub width: usize,
+    pub height: usize,
+    pub start: usize,
+    /// Its rows come so many at a time (blocks), in so many bytes.
+    pub rows: usize,
+    pub bytes: usize,
+}
+
+/// What `read_codec`, or else `read_pillow`, would find in `data`.
+pub(crate) fn lies(data: &[u8]) -> Option<Lies> {
+    let of = |bc: Bc, w: usize| (4, w.div_ceil(4) * bc.size());
+    let codec = codec_head(data, crate::big::ROOM);
+    if let Ok(CodecHead { format: Format::Bc(bc), width, height, start, .. }) = codec {
+        let (rows, bytes) = of(bc, width);
+        return Some(Lies { width, height, start, rows, bytes });
+    }
+    if !matches!(codec, Err(Refused::Said(_))) {
+        return None;
+    }
+    let PillowHead { width, height, start, tile, .. } = pillow_head(data).ok()?;
+    let (rows, bytes) = match tile {
+        Tile::Rgb { bitcount, .. } => (1, width * (bitcount / 8) as usize),
+        Tile::Raw { bytes } => (1, width * bytes),
+        Tile::Bcn(bc) => of(bc, width),
+    };
+    Some(Lies { width, height, start, rows, bytes })
+}
+
+struct CodecHead {
+    format: Format,
+    width: usize,
+    height: usize,
+    start: usize,
+    channels: usize,
+}
+
 /// `dds_info` and `dds_decode`, then `_codec_dds`'s first picture.
 pub fn read_codec(data: &[u8], budget: Budget) -> Read {
+    let CodecHead { format, width: w, height: h, start, channels } = codec_head(data, budget)?;
+    let bc = match format {
+        Format::Bc(bc) => bc,
+        Format::Bc6h => return Err(dropped(Kind::Dds, "BC6H-compressed DDS")),
+        Format::Bc7 => return Err(dropped(Kind::Dds, "BC7-compressed DDS")),
+    };
+    let pixels = decode_blocks(bc, &data[start..], w, h, channels, false)?;
+    Ok(Got::new(Array { width: w, height: h, channels, values: Values::U8(pixels) }))
+}
+
+/// All of `read_codec` but the decoding.
+fn codec_head(data: &[u8], budget: Budget) -> Result<CodecHead, Refused> {
     slurp_room(data, budget, "DDS")?;
     if data.len() <= 128 {
         return Err(said(format!("input size {} out of bounds", data.len())));
@@ -282,13 +332,7 @@ pub fn read_codec(data: &[u8], budget: Budget) -> Read {
     if have < need {
         return Err(said(format!("incomplete DDS data stream, {} bytes missing", need - have)));
     }
-    let bc = match format {
-        Format::Bc(bc) => bc,
-        Format::Bc6h => return Err(dropped(Kind::Dds, "BC6H-compressed DDS")),
-        Format::Bc7 => return Err(dropped(Kind::Dds, "BC7-compressed DDS")),
-    };
-    let pixels = decode_blocks(bc, &data[start..], w, h, channels, false)?;
-    Ok(Got::new(Array { width: w, height: h, channels, values: Values::U8(pixels) }))
+    Ok(CodecHead { format, width: w, height: h, start, channels })
 }
 
 /// How Pillow's DDS reader decodes the picture.
@@ -300,9 +344,17 @@ enum Tile {
     Bcn(Bc),
 }
 
-/// Pillow's `DdsImageFile._open` and `ImageFile.load`, with `_read_pillow`'s
-/// memory check between.
-pub fn read_pillow(file: &Path, data: &[u8], budget: Budget) -> Read {
+struct PillowHead {
+    width: usize,
+    height: usize,
+    start: usize,
+    mode: Mode,
+    tile: Tile,
+    palette: Vec<[u8; 3]>,
+}
+
+/// Pillow's `DdsImageFile._open`.
+fn pillow_head(data: &[u8]) -> Result<PillowHead, Refused> {
     let raise = |s: String| Err(said(s));
     let header_size = le32(data, 4).unwrap_or(0);
     if data.len() < 8 {
@@ -371,9 +423,15 @@ pub fn read_pillow(file: &Path, data: &[u8], budget: Budget) -> Read {
     if width == 0 || height == 0 {
         return Err(Refused::Unidentified); // "not identified by this driver"
     }
-    let _ = file;
+    Ok(PillowHead { width, height, start: pos.min(data.len()), mode, tile, palette })
+}
+
+/// That and `ImageFile.load`, with `_read_pillow`'s memory check between.
+pub fn read_pillow(_file: &Path, data: &[u8], budget: Budget) -> Read {
+    let raise = |s: String| Err(said(s));
+    let PillowHead { width, height, start, mode, tile, palette } = pillow_head(data)?;
     check_need(width, height, mode.per_pixel(), 16, budget, "DDS")?;
-    let src = &data[pos.min(data.len())..];
+    let src = &data[start..];
     let truncated = |left: usize| said(format!("image file is truncated ({left} bytes not processed)"));
     let (channels, pixels) = match tile {
         Tile::Rgb { bitcount, masks } => {

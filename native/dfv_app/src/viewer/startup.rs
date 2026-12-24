@@ -263,25 +263,27 @@ pub fn place_test(hwnd: HWND, w: i32, h: i32) {
     }
 }
 
-/// Qt's closed-hand cursor shape (the pan cursor, `Canvas.press`), 16 x 16
-/// with the hot spot at its centre: `#` black, `.` white, space clear.
+/// A closed hand, the cursor while a picture is dragged, 16 x 16 with the hot
+/// spot, 8, 8, in the middle of the hand: `#` black, `.` white, space clear.
+/// Our own drawing (P6-R6b): a fist seen from the side it closes on, four
+/// fingers with the thumb across three of them.
 const CLOSED_HAND: [&str; 16] = [
     "                ",
-    "                ",
-    "                ",
-    "                ",
-    "    ## ## ##    ",
-    "   #..#..#..##  ",
-    "   #..#..#..#.# ",
-    "    #........#.#",
-    "   ##..........#",
-    "  #.#..........#",
+    "      ## ##     ",
+    "   ###..#..#    ",
+    "  #..#..#..###  ",
+    "  #..#..#..#..# ",
+    "  #..#..#..#..# ",
+    "   #########..# ",
+    "  #.........#.# ",
+    " #..........#.# ",
+    " #.........#..# ",
+    " #..#######...# ",
     "  #...........# ",
-    "   #..........# ",
-    "    #.........# ",
-    "     #.......#  ",
-    "     #.......#  ",
-    "                ",
+    "   #.........#  ",
+    "    #.......#   ",
+    "    #.......#   ",
+    "    #########   ",
 ];
 
 /// The closed-hand cursor, made from `CLOSED_HAND` (user32 only; made on the

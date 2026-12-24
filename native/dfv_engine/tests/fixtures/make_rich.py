@@ -12,8 +12,8 @@ every kind that native/dfv_engine/src/rich/read.rs reads, in every layout, and
                name begins with ../): null when it has no more than 8-bit RGB
                carries, or what comes of it: width, height, alpha, bits (8, 16,
                32 a float), `by`, the libraries whose samples these are, and
-               `hidden`: the plain road brightens it, for dark pixels that
-               can't be seen
+               `hidden`: pixels that can't be seen would have given it another
+               scale than those that can
   <name>.rich  those samples, rows packed, little-endian
 
 What comes of a file is worked out here from the arrays that tifffile and
@@ -116,9 +116,11 @@ def tiff_rich(path):
                 cover = ((raw[:, :, alpha:alpha + 1].astype(np.uint32) * full + near) // most).astype(out.dtype)
     elif photometric != 0:
         scale = straight(raw[:, :, :colours], dt)
-        if alpha is not None and not scale:
-            scale = straight(seen(raw, colours, alpha, extra[alpha - colours] == 1), dt)
-            HIDDEN.add(path)
+        if alpha is not None and not (dt.kind == "f" and scale == (0.0, 1.0)):
+            all_, some = scale, seen(raw, colours, alpha, extra[alpha - colours] == 1)
+            scale = straight(some, dt) if len(some) else scale
+            if scale != all_:
+                HIDDEN.add(path)
         if scale:
             lo, hi = scale
             wide = np.float32 if dt.kind == "f" and dt.itemsize <= 4 else np.float64
@@ -314,6 +316,11 @@ def make_tiffs(out, icc):
     cc = cf * (ac > 0)
     cc32, ac32 = c32 * (ac > 0), (ac.astype(np.float64) * (2**32 - 1)).astype(np.uint32)
 
+    half = (ac * 0.5).astype(np.float32)
+
+    def over(c, hidden):
+        return np.where(ac > 0, c, np.asarray(hidden, np.float64 if hidden > 1e39 else c.dtype))
+
     def times(c, a, full):
         return (c.astype(np.uint64) * a // full).astype(c.dtype)
 
@@ -340,6 +347,12 @@ def make_tiffs(out, icc):
         "cut_greyh": (np.dstack([cc[:, :, 1:2], ac]).astype(np.float16), un), "cutd_pre": (np.dstack([cc.astype(np.float64) * ac, ac]), pre),
         "cut32": (np.dstack([cc32, ac32]), un), "cut32_pre": (np.dstack([times(cc32, ac32, 2**32 - 1), ac32]), pre),
         "cutf_bright": (np.dstack([cc * 3, ac]), un), "cutf_dim": (np.dstack([cc / 40, ac]), un),
+        # Where nothing is to be seen a number brighter than any of the picture's: no data. (`half`: nowhere more than half opaque.)
+        "cutf_nodata": (np.dstack([over(cf, 1e6), ac]), un), "cutf_nodata_pre": (np.dstack([over(cf * ac, np.finfo(np.float32).max), ac]), pre),
+        "cuth_nodata": (np.dstack([over(cf, 65504), ac]).astype(np.float16), un), "cutd_nodata": (np.dstack([over(cf, 1e300), ac]).astype(np.float64), un),
+        "cut_heights": (np.dstack([over(cf[:, :, 1:2] * 3000, 65535), ac]), un),
+        "cut_heights_pre": (np.dstack([over(cf[:, :, 1:2] * 3000 * half, 1e6), half]), pre),
+        "cut32_nodata": (np.dstack([over(c16.astype(np.uint32), 2**32 - 1), ac32]), un),
     }
     layouts = {
         "raw": {}, "raw_be_planar": dict(byteorder=">", planarconfig="separate"), "raw_tile": dict(tile=(16, 32)),

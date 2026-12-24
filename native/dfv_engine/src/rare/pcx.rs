@@ -12,18 +12,83 @@ use super::{check_room, slurp_room, Array, Got, Read, Values};
 use crate::budget::Budget;
 use crate::error::Error;
 use crate::messages;
-use crate::small::{pil, said, Refused, Samples};
+use crate::small::{pil, said, Refused};
+
+/// How the rows of a packed PCX lie in it.
+pub(crate) struct Lies {
+    pub width: usize,
+    pub height: usize,
+    /// The bytes of a row, unpacked.
+    pub line: usize,
+    /// They are as many as the header says, which Pillow doesn't go by: for `read_as_said`.
+    pub as_said: bool,
+}
+
+/// None: neither reader has such a file, or it isn't packed, or its header says
+/// what Pillow takes for wrong and the rows don't bear out.
+pub(crate) fn lies(data: &[u8]) -> Option<Lies> {
+    if data.len() <= 128 || data[0] != 10 || data[2] == 0 {
+        return None;
+    }
+    let said = said_line(data);
+    if let Some((width, height, line)) = pil::pcx_lies(data) {
+        let as_said = line != said;
+        return (!as_said || filled_up(data)).then_some(Lies { width, height, line: said, as_said });
+    }
+    let le = |at: usize| u16::from_le_bytes([data[at], data[at + 1]]) as usize;
+    let (width, height) = ((le(8) + 1).checked_sub(le(4))?, (le(10) + 1).checked_sub(le(6))?);
+    let across = (said * 8).checked_div(data[3] as usize * data[65] as usize)?;
+    (said > 0).then_some(Lies { width: width.min(across), height, line: said, as_said: true })
+}
+
+/// The bytes of a row of all its planes, as the header of a file of 128 bytes
+/// or more says.
+fn said_line(data: &[u8]) -> usize {
+    data[65] as usize * u16::from_le_bytes([data[66], data[67]]) as usize
+}
+
+/// Whether the rows of a packed file are filled up to more bytes than Pillow takes
+/// them for (to 4 or 16, say; it doesn't trust the header further than to an even
+/// number), as the header says. Then Pillow's picture is sheared, or it fails, when a
+/// run goes over the end of what it takes for a row. (P6-F20a, 2026-12-22: noise of
+/// 2,001 x 1,501 in rows of 2,016 bytes a plane was shown sheared.) A lie would show
+/// in runs over the ends of the first rows, as an encoder ends one with its row.
+fn filled_up(data: &[u8]) -> bool {
+    let line = if data.len() > 128 && data[2] != 0 { said_line(data) } else { 0 };
+    if pil::pcx_lies(data).is_none_or(|(_, _, pillow)| line <= pillow) {
+        return false;
+    }
+    let (mut at, mut x) = (128, 0);
+    let mut rows = 0;
+    while let (Some(&b), true) = (data.get(at), rows < 64) {
+        (x, at) = if b >= 0xC0 { (x + (b & 0x3F) as usize, at + 2) } else { (x + 1, at + 1) };
+        if x >= line {
+            if x > line {
+                return false;
+            }
+            (x, rows) = (0, rows + 1);
+        }
+    }
+    true
+}
+
+/// `read` for a file whose rows are as long as its header says.
+pub(crate) fn read_as_said(data: &[u8], budget: Budget) -> Read {
+    let (mut got, whole) = read_codec(data, budget)?;
+    got.via = Some("imagecodecs");
+    got.warning = (!whole).then(|| messages::INCOMPLETE.to_string());
+    Ok(got)
+}
 
 /// `_read_pcx`: Pillow, then imagecodecs. The second's failures are this
 /// reader's (Python's label for it is "Pillow").
 pub fn read(file: &Path, data: &[u8], budget: Budget) -> Read {
+    if filled_up(data) {
+        return read_as_said(data, budget);
+    }
     let words = match pil::read(file, data, budget) {
         Ok((d, format)) => {
-            let values = match d.samples {
-                Samples::U8(v) => Values::U8(v),
-                Samples::U16(v) => Values::U16(v),
-            };
-            let mut got = Got::new(Array { width: d.width, height: d.height, channels: d.channels, values });
+            let mut got = Got::from(d);
             got.kind = Some(format.into());
             return Ok(got);
         }
@@ -33,7 +98,7 @@ pub fn read(file: &Path, data: &[u8], budget: Budget) -> Read {
         Err(Refused::Error(e)) => e.reason,
     };
     let cut = words.contains("truncated");
-    let mut got = read_codec(data, budget)?;
+    let (mut got, _) = read_codec(data, budget)?;
     got.via = Some("imagecodecs");
     got.warning = cut.then(|| messages::INCOMPLETE.to_string());
     Ok(got)
@@ -45,8 +110,9 @@ fn info_error(what: &str, bits: u8, planes: u8) -> Refused {
 }
 
 /// `_read_codec("pcx")`: `pcx_info`'s checks, `_codec_header`'s room check,
-/// `_codec_pcx`'s size check and `pcx_decode(data, index=0)`.
-fn read_codec(data: &[u8], budget: Budget) -> Read {
+/// `_codec_pcx`'s size check and `pcx_decode(data, index=0)`. And whether all of
+/// the rows are there.
+fn read_codec(data: &[u8], budget: Budget) -> Result<(Got, bool), Refused> {
     slurp_room(data, budget, "PCX")?;
     if data.len() < 128 {
         return Err(info_error("PCX_DATA_TRUNCATED", 0, 0));
@@ -93,11 +159,12 @@ fn read_codec(data: &[u8], budget: Budget) -> Read {
     // (imagecodecs reads up to the palette itself: its marker byte, 12, can
     // be a picture's last sample, checked 2026-12-21: `pcx_palette_marker.pcx`)
     let end = if palette256 { data.len() - 768 } else { data.len() };
+    let mut o = 0usize;
     if data[2] == 0 {
-        let n = total.min(end.saturating_sub(128));
-        buf[..n].copy_from_slice(&data[128..128 + n]);
+        o = total.min(end.saturating_sub(128));
+        buf[..o].copy_from_slice(&data[128..128 + o]);
     } else {
-        let (mut i, mut o) = (128usize, 0usize);
+        let mut i = 128usize;
         while o < total && i < end {
             let v = data[i];
             i += 1;
@@ -159,5 +226,5 @@ fn read_codec(data: &[u8], budget: Budget) -> Read {
         // a boolean picture: 1 bit
         got.bits = Some(1);
     }
-    Ok(got)
+    Ok((got, o == total))
 }

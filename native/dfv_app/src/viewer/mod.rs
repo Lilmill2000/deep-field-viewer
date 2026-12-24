@@ -88,9 +88,9 @@
 //! too).
 //!
 //! P6-L5: `folder`, `cache`, `steps`, `trace`, `remote` and `testctl` too, and
-//! so the viewer compiles for Linux and macOS, on the null window until L1.
-//! There a folder is paged in Explorer's order (`folder/order.rs`) and the
-//! window never waits for a disk; the test pipe is a socket.
+//! so the viewer compiles for Linux and macOS. There a folder is paged in
+//! Explorer's order (`folder/order.rs`) and the window never waits for a disk;
+//! the test pipe is a socket. P6-L1: and there the window is winit's (`os/winit.rs`).
 
 mod app_bars;
 mod app_events;
@@ -494,10 +494,6 @@ struct App {
     taskbar: Option<taskbar::Outcome>,
     /// The window's big and small icons (loaded from icon.ico), 0 if none.
     icons: [isize; 2],
-    /// C or Ctrl+S pressed while a RAW preview is shown: done once the RAW
-    /// data is in (§12b), and how many were done so (for the test pipe).
-    raw_wait: Option<words::Act>,
-    raw_waits_done: u32,
     /// The next-picture cache (§9; off with DFV_NO_PREFETCH=1 or prefetch=off).
     cache: &'static cache::Cache,
     /// A hit's steps after its paint (`Msg::Hit`): the picture it replaced

@@ -642,9 +642,9 @@ pub(super) fn link(icc: &Icc, inputs: usize) -> Result<Vec<Stage>, No> {
     Ok(stages)
 }
 
-/// The pipeline from an ink profile to XYZ as libvips' `icc_import` asks for
-/// it (`cmsCreateXYZProfile` at the other end), by the rendering intent it
-/// has settled on. With the perceptual and saturation intents LittleCMS
+/// The pipeline from an ink profile to XYZ (`cmsCreateXYZProfile` at the
+/// other end), by the rendering intent `cmyk.rs` has settled on. With the
+/// perceptual and saturation intents LittleCMS
 /// brings the profile's black to 0 (black point compensation, forced because
 /// the XYZ profile is version 4).
 pub(super) fn link_inks(icc: &Icc, version: u32, intent: usize) -> Result<Vec<Stage>, No> {

@@ -13,14 +13,14 @@
 //!    (exit 3), or cancelled (exit 4).
 
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dfv_engine::export::{self, extra, formats, NotYet, Progress, Refusal, Request, Road};
 use dfv_engine::meta::Remove;
-use dfv_engine::{plain_words, Budget, Doing, Error, ErrorKind, How, Store};
+use dfv_engine::{plain_words, svg, Budget, Doing, Error, ErrorKind, How, Store};
 
 use crate::args::{Colour, Convert};
 use crate::cmd_decode::{cancel_asked, failure, name_of};
@@ -59,9 +59,21 @@ fn request(c: &Convert, fmt: &'static formats::SaveFormat, threads: usize, many:
     }
 }
 
-/// The page to open, and of a RAW whether its camera's own JPEG.
-fn opening(c: &Convert) -> How {
-    How { page: c.page.unwrap_or(0), camera_preview: c.raw_preview, ..How::default() }
+/// The page to open, of a RAW whether its camera's own JPEG, and the size at which a
+/// drawing (SVG) is drawn, when the whole of it is saved (a part: `anew`).
+pub fn opening(c: &Convert) -> How {
+    let size = c.size.filter(|_| c.box_.is_none());
+    How { page: c.page.unwrap_or(0), camera_preview: c.raw_preview, size, ..How::default() }
+}
+
+/// `store` opened again if it is a drawing, for the part of it that `req` asks
+/// for at another size to be drawn at that size: `req`'s box is then one in that.
+fn anew(store: Store, input: &Path, budget: Budget, req: &mut Request) -> Result<Store, Error> {
+    let (Some(box_), Some(size)) = (req.box_, req.out_size) else { return Ok(store) };
+    let Some((how, box_)) = svg::to_save(store.header(), box_, req.angle, size) else { return Ok(store) };
+    drop(store);
+    req.box_ = box_;
+    Store::open_to_save(input, budget, how)
 }
 
 /// A.3's words for a "not yet".
@@ -140,8 +152,8 @@ impl Line {
 
     fn clear(&self) {
         if self.shown.load(Ordering::Relaxed) {
-            let mut err = std::io::stderr().lock();
-            let _ = write!(err, "\r{:1$}\r", "", words::share_done(1.0).len()).and_then(|_| err.flush());
+            // (In one piece, not blank by blank: see `batch`'s.)
+            let _ = std::io::stderr().write_all(format!("\r{:1$}\r", "", words::share_done(1.0).len()).as_bytes());
         }
     }
 }
@@ -205,7 +217,7 @@ pub fn convert(
     let fmt = formats::save(c.format).expect("`refused` looked it up");
     let alone = many.is_none();
     let beside = many.as_ref().is_some_and(|m| m.beside);
-    let req = Request { progress, ..request(c, fmt, budget.workers, many) };
+    let mut req = Request { progress, ..request(c, fmt, budget.workers, many) };
     trace.set("threads", req.threads.to_string());
     if cancel_asked() {
         return Done::failed(EXIT_CANCELLED, words::CANCELLED_SAVE.into());
@@ -213,7 +225,8 @@ pub fn convert(
 
     // 2. Open.
     let t0 = Instant::now();
-    let store = match opened.map_or_else(|| Store::open_to_save(&input, budget, opening(c)), Ok) {
+    let opened = opened.map_or_else(|| Store::open_to_save(&input, budget, opening(c)), Ok);
+    let store = match opened.and_then(|store| anew(store, &input, budget, &mut req)) {
         Ok(s) => Arc::new(s),
         Err(e) => {
             trace.set_ms("open_ms", ms(t0, Instant::now()));
@@ -296,7 +309,11 @@ pub fn convert(
                 &saved.colour,
             );
             // (A picture that is read as it is written has no load to warn.)
-            let warning = status.warning().or(h.note);
+            let one_of = || {
+                let count = store.count_pages(Duration::from_secs(1));
+                (count.pages > 1).then(|| words::one_page_of(count))
+            };
+            let warning = status.warning().or(h.note).or_else(|| if c.page.is_none() { one_of() } else { None });
             Done { saved: Some(saved), warning, ..Done::failed(EXIT_DONE, said) }
         }
         Err(Refusal::Load(e)) => Done::error(&e, Doing::Read, &read_name),

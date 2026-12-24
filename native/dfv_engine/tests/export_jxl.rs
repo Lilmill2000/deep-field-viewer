@@ -142,7 +142,7 @@ fn low_memory_child() {
     let mut memory = 0;
     for (settings, threads) in [(Settings::new(90, false), 1), (Settings::new(90, false), 8), (Settings::new(90, true), 8)] {
         let want = write(&part, &px, w, settings, threads).unwrap();
-        let (start, held) = (job::committed(), job::held());
+        let start = job::committed();
         let (mut spare, mut errors, mut good) = (0, 0, 0);
         while good < 3 {
             assert!(spare < 1500 * MB, "{settings:?}: still an error with {} MB to spare", spare / MB);
@@ -164,7 +164,7 @@ fn low_memory_child() {
             }
             spare += 12 * MB;
         }
-        let left = job::held().saturating_sub(held);
+        let left = job::committed().saturating_sub(start);
         println!("{settings:?}, {threads} threads: {errors} errors, then well with {} MB to spare; {} KB left behind", spare / MB, left >> 10);
         assert!(left < 40 * MB, "{} MB left behind", left / MB);
         memory += errors;
@@ -175,7 +175,7 @@ fn low_memory_child() {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "macOS holds no C library to a limit")]
+#[cfg_attr(target_os = "macos", ignore = "macOS holds no process to a limit")]
 fn memory_that_runs_out_is_an_error_not_an_abort() {
     let out = job::felt(&mut Command::new(std::env::current_exe().unwrap()))
         .args(["--exact", "low_memory_child", "--nocapture", "--test-threads=1"])

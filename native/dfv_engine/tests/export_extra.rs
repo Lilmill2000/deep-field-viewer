@@ -14,8 +14,6 @@
 //! compares them with the files Python writes.
 
 mod common;
-#[path = "common/tries.rs"]
-mod tries;
 
 use std::io::{self, Cursor, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -392,28 +390,25 @@ fn cancel_and_progress() {
     for (key, lossless) in all() {
         for threads in [1, 8] {
             let part = folder().join(format!("cancel-{key}-{threads}.part"));
-            let what = format!("{key} (lossless: {lossless}) on {threads} threads");
-            tries::within(&what, Duration::from_millis(50), threads, || {
-                let cancel = AtomicI32::new(0);
-                let asked: Mutex<Option<Instant>> = Mutex::new(None);
-                let page = Page {
-                    threads,
-                    lossless,
-                    cancel: &cancel,
-                    rows_done: &|rows| {
-                        if rows >= h / 3 && cancel.swap(1, Ordering::AcqRel) == 0 {
-                            *asked.lock().unwrap() = Some(Instant::now());
-                        }
-                    },
-                    ..Page::new(Pixels::Plain(view(&pixels, w, h)))
-                };
-                let r = extra::save(&part, key, &page);
-                let took = asked.lock().unwrap().unwrap().elapsed();
-                assert!(matches!(r, Err(Refusal::Cancelled)), "{key}: {r:?}");
-                assert!(!part.exists(), "{key}");
-                println!("{what} stopped after {took:?}");
-                Some(took)
-            });
+            let cancel = AtomicI32::new(0);
+            let asked: Mutex<Option<Instant>> = Mutex::new(None);
+            let page = Page {
+                threads,
+                lossless,
+                cancel: &cancel,
+                rows_done: &|rows| {
+                    if rows >= h / 3 && cancel.swap(1, Ordering::AcqRel) == 0 {
+                        *asked.lock().unwrap() = Some(Instant::now());
+                    }
+                },
+                ..Page::new(Pixels::Plain(view(&pixels, w, h)))
+            };
+            let r = extra::save(&part, key, &page);
+            let took = asked.lock().unwrap().unwrap().elapsed();
+            assert!(matches!(r, Err(Refusal::Cancelled)), "{key}: {r:?}");
+            assert!(!part.exists(), "{key}");
+            println!("{key} (lossless: {lossless}) on {threads} threads stopped after {took:?}");
+            assert!(took < Duration::from_millis(50), "{key} on {threads} threads: {took:?}");
 
             let told = Mutex::new(vec![0]);
             let page = Page {
@@ -471,13 +466,16 @@ fn cancel_in_a_long_run() {
                 }
             })
         };
-        // (Again for one that was slow: other programs may have had the cores.
+        // (Twice for one that was slow: other programs may have had the cores.
         // A loop that doesn't look is slow each time.)
+        let limit = Duration::from_millis(50);
         let stopped: Vec<Duration> = (1..8)
-            .filter_map(|part| tries::within(&format!("{threads} threads, cancelled at {part}/8"), Duration::from_millis(50), threads, || stop(whole * part / 8)))
+            .map(|part| whole * part / 8)
+            .filter_map(|when| stop(when).and_then(|t| if t < limit { Some(t) } else { stop(when) }))
             .collect();
         println!("one colour on {threads} threads: {whole:?}, stopped after {stopped:?}");
         assert!(stopped.len() > 2, "{stopped:?}");
+        assert!(stopped.iter().all(|t| *t < limit), "{threads} threads: {stopped:?}");
     }
 }
 
@@ -498,7 +496,7 @@ fn a_picture_without_pixels_is_refused() {
 /// How long each writer takes, to memory and to a file, on the raw RGB pixels
 /// named by DFV_RAW ("path;width;height"), else a made picture of 18 megapixels.
 #[test]
-#[ignore = "a measurement"]
+#[ignore]
 fn speed() {
     let (pixels, w, h) = match std::env::var("DFV_RAW") {
         Ok(v) => {

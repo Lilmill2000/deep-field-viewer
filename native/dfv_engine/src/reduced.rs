@@ -20,13 +20,15 @@ use std::ptr::NonNull;
 use std::sync::atomic::AtomicI32;
 use std::sync::Mutex;
 
-use crate::budget::Budget;
+use crate::big::Marks;
+use crate::budget::{work_fit, Budget, LevelPlan};
 use crate::error::{Error, ErrorKind};
 use crate::mapped::Reading;
 use crate::messages;
 use crate::sink::{rows_in, Frame, RowSink};
 use crate::store::{Fill, Header, Plan};
 use crate::work::run_tasks;
+use crate::RAM_SHARE;
 
 /// Halve `n` rows of `w` pixels (`stride` apart) `times` times: the rows of
 /// the level `times` below, packed (`(w >> times) * 3` bytes a row, `n >>
@@ -261,6 +263,7 @@ pub struct RegionReader {
     header: Header,
     plan: Plan,
     reading: Reading,
+    ram: u64,
 }
 
 impl RegionReader {
@@ -268,14 +271,24 @@ impl RegionReader {
     /// it. Only plans that decode band by band can give a region (a TIFF's
     /// strips or tiles, an uncompressed TIFF's mapping, a slab PNG, a
     /// picture read a few rows at a time); any other is refused (the viewer
-    /// then shows level `top` there, as Python does).
-    pub(crate) fn new(header: &Header, budget: Budget) -> Result<RegionReader, Error> {
+    /// then shows level `top` there, as Python does). `marks`: the places in the
+    /// file that its load has found (`Fill::marks`).
+    pub(crate) fn new(header: &Header, budget: Budget, marks: Option<&Marks>) -> Result<RegionReader, Error> {
+        // (Memory that has come free since would have a TIFF of tall strips read whole.)
+        let all = LevelPlan::new(header.width, header.height, u64::MAX, false).held_bytes() as f64;
+        let few = Budget { ram: budget.ram.min((all / RAM_SHARE) as u64 - 1), ..budget };
         let reading = Reading::default();
-        let (h, plan) = reading.run(|| crate::planner::plan(&header.path, Some(header.kind), budget))?;
+        let (h, mut plan) = reading.run(|| match crate::big::plan(&header.path, header.kind, budget, true)? {
+            Some(rows) => Ok(rows),
+            None => crate::planner::plan(&header.path, Some(header.kind), few),
+        })?;
         if !matches!(plan, Plan::Bands { .. } | Plan::View { .. }) || h.stored_size() != stored(header) {
             return Err(Error::internal("this picture's reader can't read a region"));
         }
-        Ok(RegionReader { header: h, plan, reading })
+        if let (Plan::Bands { fill, .. }, Some(marks)) = (&mut plan, marks) {
+            fill.go_by(marks);
+        }
+        Ok(RegionReader { header: h, plan, reading, ram: budget.ram })
     }
 
     /// The picture's size as held (stored: a picture held reduced is shown
@@ -292,9 +305,9 @@ impl RegionReader {
         if x0 >= x1 || y0 >= y1 {
             return Err(Error::value(messages::NO_PIXELS));
         }
-        let fill: &dyn Fill = match &self.plan {
-            Plan::Bands { fill, .. } => fill.as_ref(),
-            Plan::View { view } => view.as_ref(),
+        let (fill, scratch): (&dyn Fill, u128) = match &self.plan {
+            Plan::Bands { fill, scratch } => (fill.as_ref(), *scratch),
+            Plan::View { view } => (view.as_ref(), 0),
             _ => return Err(Error::internal("this picture's reader can't read a region")),
         };
         let band_h = self.header.band_h.max(1);
@@ -305,13 +318,15 @@ impl RegionReader {
         out.resize(rw * (y1 - y0) as usize, 0);
         let base = out.as_mut_ptr() as usize;
         let tasks = (b1 - b0 + 1) as usize;
+        // (Each holds a band, which of a very wide picture is much.)
+        let workers = work_fit(self.ram, 0, band_h, sw, 1, scratch, workers.clamp(1, tasks));
         let read = |i: usize| {
             let b = b0 + i as u32;
             let (ry0, ry1) = (b * band_h, sh.min(b * band_h + band_h));
             let mut buf = Vec::new();
             buf.try_reserve_exact((ry1 - ry0) as usize * row).map_err(|_| Error::memory(messages::NO_MEMORY_TO_READ))?;
             buf.resize((ry1 - ry0) as usize * row, 0);
-            fill.fill(&mut buf, row, ry0, ry1)?;
+            fill.fill_or_stop(&mut buf, row, ry0, ry1, cancel)?;
             for y in ry0.max(y0)..ry1.min(y1) {
                 let s = (y - ry0) as usize * row + x0 as usize * 3;
                 let d = (y - y0) as usize * rw;
@@ -321,7 +336,7 @@ impl RegionReader {
             }
             Ok(())
         };
-        self.reading.run(|| run_tasks(tasks, workers.clamp(1, tasks), cancel, read))?;
+        self.reading.run(|| run_tasks(tasks, fill.workers(workers).clamp(1, tasks), cancel, read))?;
         Ok(out)
     }
 }

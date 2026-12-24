@@ -79,7 +79,7 @@ impl Drop for Folder {
 
 /// A TIFF file as the engine reads it itself: not compressed, with 8 or 16 bits a
 /// channel and maybe a profile.
-pub(super) fn tiff(w: u32, h: u32, bits: u16, profile: Option<&[u8]>, pixel: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> {
+pub fn tiff(w: u32, h: u32, bits: u16, profile: Option<&[u8]>, pixel: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> {
     let deep = bits as u32 / 8;
     let icc = profile.unwrap_or_default();
     let tags = 9 + profile.is_some() as u16;
@@ -119,7 +119,7 @@ pub(super) fn tiff(w: u32, h: u32, bits: u16, profile: Option<&[u8]>, pixel: imp
 }
 
 /// Lines, curves and a little grain, as a photo has them.
-pub(super) fn photo(x: u32, y: u32) -> [u8; 3] {
+pub fn photo(x: u32, y: u32) -> [u8; 3] {
     let grain = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503).rotate_left(11)) >> 29;
     let ring = (x * x + y * y) / 4096;
     [(x / 5 + grain) as u8, (y / 4 + ring % 40) as u8, ((x ^ y) / 3) as u8 / 2 + grain as u8]
@@ -127,7 +127,7 @@ pub(super) fn photo(x: u32, y: u32) -> [u8; 3] {
 
 /// Another profile than sRGB, which print labs know: red and green the other way
 /// round, by the name of Adobe RGB.
-fn adobe() -> Vec<u8> {
+pub fn adobe() -> Vec<u8> {
     let mut icc = srgb_profile_bytes().to_vec();
     let (red, green) = (0xB4, 0xCC);
     assert_eq!((&icc[red..red + 4], &icc[green..green + 4]), (&b"rXYZ"[..], &b"gXYZ"[..]));
@@ -332,12 +332,7 @@ impl Program {
 
     /// The box of options, or the question at the close.
     pub(super) fn dialog(&self) -> Option<Rc<RefCell<Dialog>>> {
-        let s = self.s.borrow();
-        match (&s.saver.question, &s.saver.step) {
-            (Some(q), _) => Some(q.clone()),
-            (None, Step::Options(_, d)) => Some(d.clone()),
-            _ => None,
-        }
+        self.s.borrow().saver.dialog()
     }
 
     /// What the question at the close says.
@@ -390,6 +385,45 @@ impl Program {
         let percents: Vec<u32> = bar.iter().filter_map(|p| if let Progress::Percent(n) = p { Some(*n) } else { None }).collect();
         assert!(percents.is_sorted() && percents.last().is_none_or(|p| *p <= 100), "{bar:?}");
         assert_eq!(bar.last(), Some(&Progress::Over), "{bar:?}");
+    }
+}
+
+/// For the tests of the whole tool (../crop) too.
+impl Saver {
+    fn dialog(&self) -> Option<Rc<RefCell<Dialog>>> {
+        match (&self.question, &self.step) {
+            (Some(q), _) => Some(q.clone()),
+            (None, Step::Options(_, d)) => Some(d.clone()),
+            _ => None,
+        }
+    }
+
+    /// Its box that is open.
+    pub fn window(&self) -> Option<Win> {
+        self.dialog().map(|d| d.borrow().window()).filter(|w| *w != Win::default())
+    }
+
+    /// That box is the question whether to close the window.
+    pub fn asks_to_close(&self) -> bool {
+        self.question.is_some()
+    }
+
+    /// Where `button` is in it.
+    pub fn button_at(&self, button: Id) -> (i32, i32) {
+        let d = self.dialog().expect("a box is open");
+        let r = d.borrow().tree().node(button).unwrap().rect;
+        (r.x + 6, r.y + r.h / 2)
+    }
+
+    /// Each save from now on is going on until `let_go`, and saves nothing; or begins
+    /// as it does.
+    pub fn hold(&mut self, on: bool) {
+        self.begin = if on { held_saving } else { Saving::start };
+    }
+
+    /// One of those has ended, as given up.
+    pub fn let_go() {
+        ends(End::Refused(Refusal::Cancelled));
     }
 }
 
@@ -719,10 +753,10 @@ fn it_asks_and_saves_as_python_does() {
 
 // ---------------------------------------------------------- the same as `convert`
 
-/// What `dfv_app convert a.tif <out> <options>` writes: the file's bytes.
-fn converted(p: &Program, name: &str, options: &str) -> Vec<u8> {
-    let out = p.path(&format!("convert-{name}"));
-    let mut args: Vec<OsString> = vec!["convert".into(), p.path("a.tif").into(), out.clone().into()];
+/// What `dfv_app convert <from> <out> <options>` writes: the file's bytes.
+pub fn converted(from: &Path, name: &str, options: &str) -> Vec<u8> {
+    let out = from.with_file_name(format!("convert-{name}"));
+    let mut args: Vec<OsString> = vec!["convert".into(), from.into(), out.clone().into()];
     args.extend(options.split_whitespace().map(OsString::from));
     let crate::args::Command::Convert(c) = crate::args::parse(args).unwrap_or_else(|e| panic!("{options}: {}", e.text())) else { panic!() };
     let done = crate::cmd_convert::convert(&c, Budget::now(), None, None, None, &mut crate::trace::Trace::unread());
@@ -838,7 +872,7 @@ fn it_saves_what_convert_does() {
         p.wait();
         assert_eq!(p.boxes(), [""; 0], "{options}");
         let made = std::fs::read(p.path(&name)).unwrap_or_else(|e| panic!("{options}: {e}, {}", p.line()));
-        assert!(made == converted(&p, &name, &options), "{options}: other bytes");
+        assert!(made == converted(&p.path("a.tif"), &name, &options), "{options}: other bytes");
         assert!(p.line().starts_with(&format!("Saved {name}  \u{b7}  ")), "{}", p.line());
         assert_eq!(p.state(), State { busy: false, progress: Progress::Percent(100), result: true });
         p.bar_only_rises();
@@ -869,7 +903,7 @@ fn it_saves_what_convert_does() {
         }
         p.wait();
         let made = std::fs::read(p.path(&name)).unwrap_or_else(|e| panic!("{options}: {e}, {}", p.line()));
-        assert!(made == converted(&p, &name, &options), "{options}: other bytes");
+        assert!(made == converted(&p.path("a.tif"), &name, &options), "{options}: other bytes");
         assert_eq!(p.s.borrow().model.save_as.key, f.key);
         std::fs::remove_file(p.path(&name)).unwrap();
     }
@@ -1204,15 +1238,10 @@ fn a_target_that_cannot_be_written() {
         std::fs::set_permissions(p.path("only.png"), to).unwrap();
     };
     read_only(true);
-    if cfg!(windows) || std::fs::OpenOptions::new().write(true).open(p.path("only.png")).is_err() {
-        // (root writes it all the same)
-        p.export("only.png", "png");
-        p.wait();
-        failed("only.png");
-        assert_eq!(std::fs::read(p.path("only.png")).unwrap(), b"before");
-    } else {
-        println!("a read-only file, as this user is root: skipped");
-    }
+    p.export("only.png", "png");
+    p.wait();
+    failed("only.png");
+    assert_eq!(std::fs::read(p.path("only.png")).unwrap(), b"before");
     read_only(false);
     std::fs::remove_file(p.path("only.png")).unwrap();
     // In use by another program that shares nothing of it.

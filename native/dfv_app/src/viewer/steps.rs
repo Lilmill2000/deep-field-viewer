@@ -506,9 +506,7 @@ mod tests {
         let after = memory();
         let near = |n: u64, of: u64| n.abs_diff(of) < BLOCK / 10;
         assert!(near(now.1 - private, BLOCK) && near(now.2 - ws, BLOCK) && now.0 > faults, "{private} {ws} {now:?}");
-        // (Linux counts on each processor by itself and adds up now and then: the peak may be told a little lower.)
-        let reached = |peak: u64, n: u64| peak + BLOCK / 100 >= n;
-        assert!(near(now.1 - after.1, BLOCK) && reached(after.3, now.2) && reached(after.4, now.1), "{now:?} {after:?}");
+        assert!(near(now.1 - after.1, BLOCK) && after.3 >= now.2 && after.4 >= now.1, "{now:?} {after:?}");
 
         // It works for 400 ms by its own clock, nearly all of it outside the kernel.
         let (ticks, t) = (tsc(), std::time::Instant::now());

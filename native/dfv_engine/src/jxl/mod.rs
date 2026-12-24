@@ -33,6 +33,8 @@ use crate::small::{fits_room, slurp, Refused};
 use crate::store::{Header, Plan, RowsDone, Whole};
 use crate::{BAND, PAGE};
 
+pub(crate) mod samples;
+
 /// How messages name the file.
 const NAME: &str = "JPEG XL";
 

@@ -120,20 +120,54 @@ fn resolution(s: &[u8]) -> Option<(usize, usize, u8)> {
     Some((first, second, turn))
 }
 
+/// 2 to the power of `e - 136`, put together bit by bit (`powi` for every
+/// pixel took long).
+fn two_to(e: u8) -> f32 {
+    f32::from_bits(if e >= 10 { (e as u32 - 9) << 23 } else { 1 << (e + 13) })
+}
+
 /// rgbe2float, in float32.
 fn to_float(p: [u8; 4], out: &mut [f32]) {
     if p[3] == 0 {
         out[..3].fill(0.0);
         return;
     }
-    let f = 2f64.powi(p[3] as i32 - 136) as f32;
+    let f = two_to(p[3]);
     for k in 0..3 {
         out[k] = p[k] as f32 * f;
     }
 }
 
+/// Whether rows of this width may be run-length packed.
+pub(crate) fn packs(width: usize) -> bool {
+    (8..=0x7fff).contains(&width)
+}
+
+/// Where the packed row at `at` ends; `Some(None)`: it isn't one, and so none
+/// after it is; None: its data ends before, or makes no sense.
+pub(crate) fn row_end(data: &[u8], mut at: usize, width: usize) -> Option<Option<usize>> {
+    let p = data.get(at..at + 4)?;
+    at += 4;
+    if p[0] != 2 || p[1] != 2 || p[2] & 0x80 != 0 {
+        return Some(None);
+    }
+    for _ in 0..4 {
+        let mut left = width;
+        while left > 0 {
+            let b = *data.get(at)? as usize;
+            let (count, bytes) = if b > 128 { (b - 128, 2) } else { (b, b + 1) };
+            if count == 0 || count > left {
+                return None;
+            }
+            (left, at) = (left - count, at + bytes);
+        }
+    }
+    Some(Some(at))
+}
+
 /// `RGBE_ReadPixels_RLE(data, width, lines)` from `at`: the floats, and where the data was left.
-fn pixels(data: &[u8], mut at: usize, width: usize, lines: usize, out: &mut [f32]) -> Result<usize, &'static str> {
+/// `is_flat`: the rows aren't packed (any more).
+pub(crate) fn pixels(data: &[u8], mut at: usize, is_flat: &mut bool, width: usize, lines: usize, out: &mut [f32]) -> Result<usize, &'static str> {
     let flat = |at: usize, from: usize, out: &mut [f32]| -> Result<usize, &'static str> {
         let count = out.len() / 3 - from;
         let need = count * 4;
@@ -143,7 +177,7 @@ fn pixels(data: &[u8], mut at: usize, width: usize, lines: usize, out: &mut [f32
         }
         Ok(at + need)
     };
-    if !(8..=0x7fff).contains(&width) {
+    if *is_flat {
         return flat(at, 0, out);
     }
     let mut scan = vec![0u8; width * 4];
@@ -152,6 +186,7 @@ fn pixels(data: &[u8], mut at: usize, width: usize, lines: usize, out: &mut [f32
         at += 4;
         if p[0] != 2 || p[1] != 2 || p[2] & 0x80 != 0 {
             // this file is not run-length encoded: the rest is flat
+            *is_flat = true;
             to_float([p[0], p[1], p[2], p[3]], &mut out[y * width * 3..]);
             return flat(at, y * width + 1, out);
         }
@@ -202,7 +237,7 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
     let (first, second, turn, start) = header(data).map_err(header_error)?;
     check_room(second, first, 12, budget, "Radiance HDR")?;
     let mut stored = super::zeroed::<f32>(first * second * 3)?;
-    let end = pixels(data, start, second, first, &mut stored).map_err(pixels_error)?;
+    let end = pixels(data, start, &mut !packs(second), second, first, &mut stored).map_err(pixels_error)?;
     if end != data.len() {
         return Err(said("not all input decoded"));
     }
@@ -234,6 +269,11 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn powers_of_two_are_powis() {
+        assert!((1..=255).all(|e| two_to(e) == 2f64.powi(e as i32 - 136) as f32));
+    }
 
     #[test]
     fn resolution_lines_as_imagecodecs_reads_them() {

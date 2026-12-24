@@ -152,6 +152,13 @@ pub trait Tool {
         None
     }
 
+    /// A button of the toolbar that is a tool's was pressed, or its key. If none takes
+    /// it, `App::tools_act` opens the tool for it, and that hears it.
+    fn act(&mut self, act: Act, desk: &mut Desk) -> Took {
+        let _ = (act, desk);
+        Took::No
+    }
+
     /// False: it never draws, over the picture or in the panel. Then it costs
     /// no buffer.
     fn draws(&self) -> bool {
@@ -173,6 +180,12 @@ pub trait Tool {
     /// Of the tool that plays the picture: there is no film after all. When
     /// that has turned out: `Desk::retell`.
     fn still(&self) -> bool {
+        false
+    }
+
+    /// It stays in the window, but nothing of it is to be seen or under way: to those
+    /// that came with the picture it isn't there (`Desk::tool_open`).
+    fn rests(&self) -> bool {
         false
     }
 
@@ -272,6 +285,11 @@ pub trait Tool {
     /// What window.ini is to keep of it, asked when it goes or the window does.
     fn settings(&self) -> Vec<Section> {
         Vec::new()
+    }
+
+    /// For the test pipe: how it stands and where its controls are, as JSON.
+    fn stands(&self) -> Option<String> {
+        None
     }
 }
 
@@ -461,6 +479,8 @@ pub struct Tools {
     /// Whose progress the status bar shows.
     pub progress: (u32, Progress),
     pub given: Vec<Section>,
+    /// `Desk::tool_open` as those that came with the picture heard of it last.
+    pub beside: bool,
     /// The time as a test has it.
     #[cfg(test)]
     pub clock: Option<Instant>,
@@ -497,6 +517,11 @@ impl Tools {
 
     fn has(&self, what: impl Fn(&dyn Tool) -> bool) -> bool {
         self.open.iter().any(|o| what(&*o.tool))
+    }
+
+    /// One that didn't come with the picture is open, and does not rest.
+    pub fn others(&self) -> bool {
+        self.open.iter().any(|o| !o.with_picture && !o.tool.rests())
     }
 
     pub fn busy(&self) -> bool {

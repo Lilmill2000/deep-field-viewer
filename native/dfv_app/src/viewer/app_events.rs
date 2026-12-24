@@ -511,6 +511,15 @@ fn toggle_full_screen(win: Win) {
     update(win, with_app(|a| a.full_changed()));
 }
 
+/// The system has taken the window into full screen, or out, by a hand of its own: a Mac's
+/// green button, its menu. The viewer is there with it.
+#[cfg(any(test, target_os = "macos"))]
+pub(super) fn full_screen_is(win: Win, on: bool) {
+    if with_app(|a| a.full) == Some(!on) {
+        toggle_full_screen(win);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -586,6 +595,26 @@ mod tests {
         assert!(!v.win.post(Msg::Repaint));
         v.end(dir);
         assert!(with_app(|_| ()).is_none() && !paint(), "gone");
+    }
+
+    /// The ten old kinds (P6-F1, F2) are paged onto and shown as any other is.
+    #[test]
+    fn a_folder_of_old_kinds() {
+        let dir = pictures("old", &[("1.tif", 300, 200, RED)]);
+        let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/fixtures");
+        let names = ["blp", "dcx", "icns", "im", "msp", "pcd", "ras", "sgi", "xbm", "xpm"].map(|kind| format!("old_{kind}.{kind}"));
+        for name in &names {
+            std::fs::copy(from.join(name), dir.join(name)).expect("dfv_engine/tests/fixtures/make.py makes it");
+        }
+        let v = Viewer::open(Some(dir.join("1.tif")), (900, 641));
+        v.until_shown("1.tif");
+        for name in &names {
+            assert!(key(v.win, Key::PageDown, NONE, false));
+            v.until_shown(name);
+            assert_ne!(v.colour_at(MIDDLE.0, MIDDLE.1), RED, "{name}");
+        }
+        assert!(v.win.seen(|s| s.asked.is_empty()), "no box");
+        v.end(dir);
     }
 
     /// Wait until the first frame's own thread has drawn it.
@@ -697,11 +726,13 @@ mod tests {
             assert_eq!(v.app(|a| a.buf.as_ref().map(|b| (b.w, b.h))), Some(if full { (1920, 1080) } else { (900, 641) }));
         }
         assert!(!key(win, Key::Escape, NONE, false));
-        // Ctrl+S and C want Python's tools, which no test has.
-        for (k, mods) in [(Key::Char('s'), CTRL), (Key::Char('c'), NONE)] {
-            v.app(|a| a.say(String::new()));
-            assert!(key(win, k, mods, false));
-            v.until("the tools asked for", |a| a.chrome.texts.msg == words::TOOLS_MISSING);
+        // Ctrl+S asks where to, C brings the panel; no other program is started.
+        assert!(key(win, Key::Char('s'), CTRL, false));
+        v.until("the question", |_| win.seen(|s| matches!(s.asked[..], [Ask::Save { .. }])));
+        assert!(v.app(|a| a.layout.panel.w == 0));
+        for open in [true, false] {
+            assert!(key(win, Key::Char('c'), NONE, false));
+            assert_eq!(v.app(|a| (a.layout.panel.w > 0, a.chrome.texts.checked)), (open, open));
         }
         v.end(dir);
     }
@@ -718,9 +749,9 @@ mod tests {
         assert_eq!((title.as_str(), folder), ("Open image", &dir));
         let [images, all] = &filters[..] else { panic!("{filters:?}") };
         assert!(images.label.starts_with("Images (*.tif *.tiff *.btf ") && images.label.ends_with(" *.x3f)"), "{images:?}");
-        assert_eq!((images.patterns.len(), READ_EXTS.len()), (66, 66));
+        assert_eq!((images.patterns.len(), READ_EXTS.len()), (80, 80));
         assert_eq!(images.label, format!("Images ({})", images.patterns.join(" ")));
-        for dropped in ["*.svg", "*.jls", "*.icns", "*.pcd"] {
+        for dropped in ["*.jls"] {
             assert!(!images.patterns.iter().any(|e| e == dropped), "{dropped}");
         }
         assert!(images.patterns.iter().any(|e| e == "*.jp2"), "JPEG 2000 waits on 9.C1, not dropped");
@@ -730,6 +761,38 @@ mod tests {
         v.win.seen(|s| s.answers.push_back(Answer::File { path: dir.join("2.tif"), filter: 0 }));
         assert!(key(v.win, Key::Char('o'), CTRL, false));
         v.until_shown("2.tif");
+        v.end(dir);
+    }
+
+    /// A file Finder names before there is a window: the window comes with it, not empty.
+    #[test]
+    fn a_file_named_before_the_window() {
+        let dir = pictures("named", &[("1.tif", 2000, 1000, RED), ("2.tif", 300, 200, GREEN)]);
+        let v = Viewer::named(dir.join("1.tif"), (900, 641));
+        assert_eq!(v.win.seen(|s| s.title.clone()), "1.tif \u{2013} Deep Field Viewer");
+        assert!(v.app(|a| a.request.is_some() && a.empty_text.is_none()));
+        v.until_shown("1.tif");
+        assert_eq!(v.colour_at(MIDDLE.0, MIDDLE.1), RED);
+        assert!(key(v.win, Key::PageDown, NONE, false));
+        v.until_shown("2.tif");
+        v.end(dir);
+    }
+
+    /// The system takes the window into full screen by itself, and out: the viewer is there
+    /// with it, once, whoever began.
+    #[test]
+    fn full_screen_by_the_systems_hand() {
+        let (v, dir) = viewer("their_full");
+        let is = || v.app(|a| (a.full, a.layout.toolbar.h > 0, a.buf.as_ref().map(|b| (b.w, b.h))));
+        let (window, full) = ((false, true, Some((900, 641))), (true, false, Some((1920, 1080))));
+        for (on, want) in [(false, window), (true, full), (true, full), (false, window)] {
+            full_screen_is(v.win, on);
+            assert_eq!(is(), want);
+        }
+        // Out of the one the viewer asked for.
+        assert!(key(v.win, Key::F11, NONE, false) && is() == full);
+        full_screen_is(v.win, false);
+        assert_eq!(is(), window);
         v.end(dir);
     }
 

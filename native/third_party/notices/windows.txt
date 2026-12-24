@@ -2,8 +2,8 @@ DEEP FIELD VIEWER FOR WINDOWS: THE LICENCES OF WHAT IT CONTAINS
 ==============================================================================
 
 Deep Field Viewer itself is under the MIT licence, text [1]. It contains the
-97 parts below, each under a licence of its own, which stays as it is. First a
-table of them, then how many are under which licence, then what there is to
+134 parts below, each under a licence of its own, which stays as it is. First
+a table of them, then how many are under which licence, then what there is to
 say about each, and at the end every text once, with the parts it belongs to.
 
 Made by native/third_party/notices.py; don't edit it by hand. The texts are
@@ -41,114 +41,152 @@ Code and data taken over into the program's own files
   libnsgif                           in libvips 8.18.8          MIT  [32]
   libpng                             1.6                        Libpng  [33]
   libtiff                            4.7                        libtiff  [34]
-  libvips                            8.18.8                     LGPL-2.1-or-later  [35]
   libwebp                            1.6.0                      BSD-3-Clause  [19]
-  Little CMS                         2.19                       MIT  [36]
-  NumPy                              2.5.5                      BSD-3-Clause  [37]
-  Pillow                             13.0.0                     MIT-CMU  [38]
-  qoi.h                              1.0 of the format          MIT  [39]
+  Little CMS                         2.19                       MIT  [35]
+  NumPy                              2.5.5                      BSD-3-Clause  [36]
+  Pillow                             13.0.0                     MIT-CMU  [37]
+  qoi.h                              1.0 of the format          MIT  [38]
+  resvg                              0.51.0                     MIT  [39]
   sRGB profile                       of Little CMS              LicenseRef-public-domain  [40]
   tifffile                           2026.11.26                 BSD-3-Clause  [41]
 
 Rust crates
 
   adler2                             2.0.1                      MIT  [42]
-  bit_field                          0.10.4                     MIT  [43]
-  byteorder-lite                     0.1.0                      MIT  [44]
-  cfg-if                             1.0.5                      MIT  [45]
-  crc32fast                          1.5.6                      MIT  [46]
-  crossbeam-deque                    0.8.8                      MIT  [47]
-  crossbeam-epoch                    0.9.21                     MIT  [47]
-  crossbeam-utils                    0.8.23                     MIT  [47]
-  either                             1.19.0                     MIT  [48]
-  exr                                1.74.3                     BSD-3-Clause  [49]
-  fast_image_resize                  5.5.0                      MIT AND MIT-CMU  [50, 38]
-  flashraw                           0.7.0                      MIT  [51]
-  flashraw-camera-db                 0.7.0                      MIT  [51]
-  flashraw-codecs                    0.7.0                      MIT  [51]
-  flashraw-core                      0.7.0                      MIT  [51]
-  flashraw-formats                   0.7.0                      MIT  [51]
-  gif                                0.14.2                     MIT  [52]
-  half                               2.7.1                      MIT  [53]
-  image-webp                         0.2.5                      MIT AND BSD-3-Clause  [53, 19]
-  lebe                               0.5.3                      BSD-3-Clause  [54]
-  libc                               0.2.191                    MIT  [55]
-  libz-rs-sys                        0.6.9                      Zlib  [56]
-  miniz_oxide                        0.8.9                      MIT  [57]
-  multiversion                       0.8.1                      MIT  [58]
-  num-traits                         0.2.19                     MIT  [59]
-  quick-error                        2.0.1                      MIT  [60]
-  rayon                              1.12.0                     MIT  [61]
-  rayon-core                         1.13.0                     MIT  [61]
-  ruzstd                             0.9.1                      MIT  [62]
-  simd-adler32                       0.3.10                     MIT  [63]
-  smallvec                           1.16.6                     MIT  [64]
-  target-features                    0.1.6                      MIT  [65]
+  arrayref                           0.3.9                      BSD-2-Clause  [43]
+  arrayvec                           0.7.9                      MIT  [44]
+  base64                             0.23.1                     MIT  [45]
+  bit_field                          0.10.4                     MIT  [46]
+  bitflags                           2.13.2                     MIT  [47]
+  bytemuck                           1.25.2                     MIT  [48]
+  byteorder-lite                     0.1.0                      MIT  [49]
+  cfg-if                             1.0.5                      MIT  [50]
+  crc32fast                          1.5.6                      MIT  [51]
+  crossbeam-deque                    0.8.8                      MIT  [52]
+  crossbeam-epoch                    0.9.21                     MIT  [52]
+  crossbeam-utils                    0.8.23                     MIT  [52]
+  data-url                           0.3.2                      MIT  [53]
+  either                             1.19.0                     MIT  [54]
+  exr                                1.74.3                     BSD-3-Clause  [55]
+  fast_image_resize                  5.5.0                      MIT AND MIT-CMU  [56, 37]
+  fearless_simd                      1.3.0                      MIT  [57]
+  filtra                             0.1.1                      MIT  [58]
+  filtra_core                        0.1.1                      MIT  [58]
+  filtra_kernels                     0.1.1                      MIT  [58]
+  filtra_types                       0.1.1                      MIT  [58]
+  flashraw                           0.7.0                      MIT  [59]
+  flashraw-camera-db                 0.7.0                      MIT  [59]
+  flashraw-codecs                    0.7.0                      MIT  [59]
+  flashraw-core                      0.7.0                      MIT  [59]
+  flashraw-formats                   0.7.0                      MIT  [59]
+  float-cmp                          0.9.0                      MIT  [60]
+  foldhash                           0.2.0                      Zlib  [61]
+  font-types                         0.12.7                     MIT  [62]
+  gif                                0.14.2                     MIT  [63]
+  half                               2.7.1                      MIT  [64]
+  harfrust                           0.16.2                     MIT  [65, 66]
+  image-webp                         0.2.5                      MIT AND BSD-3-Clause  [64, 19]
+  imagesize                          0.15.0                     MIT  [67]
+  kurbo                              0.13.2                     MIT AND Apache-2.0  [57, 17, 68]
+  lebe                               0.5.3                      BSD-3-Clause  [69]
+  libc                               0.2.191                    MIT  [70]
+  libz-rs-sys                        0.6.9                      Zlib  [71]
+  log                                0.4.35                     MIT  [47]
+  memchr                             2.8.4                      MIT  [72, 49]
+  miniz_oxide                        0.8.9                      MIT  [73]
+  multiversion                       0.8.1                      MIT  [74]
+  num-traits                         0.2.19                     MIT  [47]
+  once_cell                          1.21.4                     MIT  [42]
+  polycool                           0.4.0                      MIT  [57]
+  quick-error                        2.0.1                      MIT  [75]
+  rayon                              1.12.0                     MIT  [76]
+  rayon-core                         1.13.0                     MIT  [76]
+  read-fonts                         0.47.0                     MIT AND MIT-Modern-Variant AND BSD-3-Clause  [62, 77, 78, 79]
+  roxmltree                          0.21.3                     MIT  [80]
+  ruzstd                             0.9.1                      MIT  [81]
+  simd-adler32                       0.3.10                     MIT  [82]
+  siphasher                          1.0.5                      MIT  [83, 42]
+  skrifa                             0.50.0                     MIT AND FTL AND MIT-Modern-Variant  [62, 84, 77]
+  smallvec                           1.16.6                     MIT  [85]
+  stable_deref_trait                 1.2.1                      MIT  [86]
+  strict-num                         0.1.1                      MIT  [87]
+  svgtypes                           0.16.2                     MIT  [78]
+  target-features                    0.1.6                      MIT  [88]
   thiserror                          2.0.21                     MIT  [42]
-  turbojpeg-sys                      1.2.0                      Unlicense  [66]
-  twox-hash                          2.1.5                      MIT  [67]
-  weezl                              0.1.12                     MIT  [68]
-  windows                            0.101.0                    MIT  [69]
-  windows-collections                0.101.0                    MIT  [69]
-  windows-core                       0.101.0                    MIT  [69]
-  windows-future                     0.101.0                    MIT  [69]
-  windows-link                       0.101.0                    MIT  [69]
-  windows-numerics                   0.101.0                    MIT  [69]
-  windows-reference                  0.101.0                    MIT  [69]
-  windows-result                     0.101.0                    MIT  [69]
-  windows-strings                    0.101.0                    MIT  [69]
-  windows-time                       0.101.0                    MIT  [69]
-  zerocopy                           0.8.66                     MIT  [70]
-  zlib-rs                            0.6.9                      Zlib AND Apache-2.0 AND MIT  [56, 71, 17, 72]
-  zune-core                          0.4.12                     MIT  [73]
-  zune-core                          0.5.4                      MIT  [73]
-  zune-inflate                       0.2.54                     MIT  [73, 74]
-  zune-jpeg                          0.4.21                     MIT  [73]
-  zune-jpeg                          0.5.15                     MIT  [73]
+  tiny-skia                          0.12.0                     BSD-3-Clause AND MIT  [79, 89]
+  tiny-skia-path                     0.12.0                     BSD-3-Clause  [79]
+  turbojpeg-sys                      1.2.0                      Unlicense  [90]
+  twox-hash                          2.1.5                      MIT  [91]
+  unicode-bidi                       0.3.18                     MIT  [92, 93]
+  unicode-script                     0.5.9                      MIT  [94]
+  unicode-vo                         0.1.0                      MIT  [95]
+  usvg                               0.51.0                     MIT  [39]
+  weezl                              0.1.12                     MIT  [96]
+  windows                            0.101.0                    MIT  [97]
+  windows-collections                0.101.0                    MIT  [97]
+  windows-core                       0.101.0                    MIT  [97]
+  windows-future                     0.101.0                    MIT  [97]
+  windows-link                       0.101.0                    MIT  [97]
+  windows-numerics                   0.101.0                    MIT  [97]
+  windows-reference                  0.101.0                    MIT  [97]
+  windows-result                     0.101.0                    MIT  [97]
+  windows-strings                    0.101.0                    MIT  [97]
+  windows-time                       0.101.0                    MIT  [97]
+  xmlwriter                          0.1.0                      MIT  [98]
+  yoke                               0.8.4                      Unicode-3.0  [99]
+  zerocopy                           0.8.66                     MIT  [100]
+  zerofrom                           0.1.8                      Unicode-3.0  [99]
+  zlib-rs                            0.6.9                      Zlib AND Apache-2.0 AND MIT  [71, 101, 17, 102]
+  zune-core                          0.4.12                     MIT  [103]
+  zune-core                          0.5.4                      MIT  [103]
+  zune-inflate                       0.2.54                     MIT  [103, 104]
+  zune-jpeg                          0.4.21                     MIT  [103]
+  zune-jpeg                          0.5.15                     MIT  [103]
 
 What the compilers add
 
-  addr2line, in Rust's library       0.27.1                     MIT  [75]
+  addr2line, in Rust's library       0.27.1                     MIT  [105]
   adler2, in Rust's library          of 1.100.1                 MIT  [42]
-  cfg-if, in Rust's library          1.0.4                      MIT  [45]
-  gdtoa, in the MinGW-w64 runtime    14.0.0                     HPND  [76]
-  gimli, in Rust's library           0.34.0                     MIT  [77]
-  hashbrown, in Rust's library       0.17.1                     MIT  [78]
-  libc, in Rust's library            0.2.189                    MIT  [55]
-  libstdc++ and libgcc               GCC 16.2.0                 GPL-3.0-or-later WITH GCC-exception-3.1 AND HPND  [79, 80, 81]
-  memchr, in Rust's library          2.8.3                      MIT  [44]
-  MinGW-w64 runtime                  14.0.0                     ZPL-2.1 AND LicenseRef-public-domain AND ISC AND MIT  [82]
-  miniz_oxide, in Rust's library     0.9.1                      MIT  [57]
-  object, in Rust's library          of 1.100.1                 MIT  [83]
-  Rust's standard library            1.100.1                    MIT AND Unicode-3.0 AND Apache-2.0 WITH LLVM-exception  [84, 85, 17, 86]
-  rustc-demangle, in Rust's library  0.1.28                     MIT  [45]
-  windows-link, in Rust's library    of 1.100.1                 MIT  [69]
-  winpthreads                        14.0.0                     MIT AND BSD-3-Clause  [87, 88]
+  cfg-if, in Rust's library          1.0.4                      MIT  [50]
+  gdtoa, in the MinGW-w64 runtime    14.0.0                     HPND  [106]
+  gimli, in Rust's library           0.34.0                     MIT  [93]
+  hashbrown, in Rust's library       0.17.1                     MIT  [107]
+  libc, in Rust's library            0.2.189                    MIT  [70]
+  libstdc++ and libgcc               GCC 16.2.0                 GPL-3.0-or-later WITH GCC-exception-3.1 AND HPND  [108, 109, 110]
+  memchr, in Rust's library          2.8.3                      MIT  [49]
+  MinGW-w64 runtime                  14.0.0                     ZPL-2.1 AND LicenseRef-public-domain AND ISC AND MIT  [111]
+  miniz_oxide, in Rust's library     0.9.1                      MIT  [73]
+  object, in Rust's library          of 1.100.1                 MIT  [112]
+  Rust's standard library            1.100.1                    MIT AND Unicode-3.0 AND Apache-2.0 WITH LLVM-exception  [113, 114, 17, 115]
+  rustc-demangle, in Rust's library  0.1.28                     MIT  [50]
+  windows-link, in Rust's library    of 1.100.1                 MIT  [97]
+  winpthreads                        14.0.0                     MIT AND BSD-3-Clause  [116, 117]
 
 
 HOW MANY ARE UNDER WHICH LICENCE
 ==============================================================================
 
-   70  MIT
-   15  BSD-3-Clause
-    4  BSD-2-Clause
+  103  MIT
+   18  BSD-3-Clause
+    5  BSD-2-Clause
+    4  Zlib
+    3  Apache-2.0
     3  ISC
-    3  Zlib
-    2  Apache-2.0
     1  0BSD
     1  Unlicense
     3  LicenseRef-public-domain
+    3  Unicode-3.0
     2  HPND
     2  IJG
     2  MIT-CMU
+    2  MIT-Modern-Variant
     1  Apache-2.0 WITH LLVM-exception
+    1  FTL
     1  GPL-3.0-or-later WITH GCC-exception-3.1
-    1  LGPL-2.1-or-later
     1  Libpng
     1  LicenseRef-AOM-Patent-License-1.0
     1  LicenseRef-CFITSIO
     1  PSF-2.0
-    1  Unicode-3.0
     1  ZPL-2.1
     1  libtiff
 
@@ -160,6 +198,10 @@ package, or for nothing. What the others ask, and how it is met:
     Asks: nothing for the parts that a compiler puts into a program: the
     exception says so.
     Met: both texts are here all the same.
+  FTL (skrifa 0.50.0)
+    Asks: that its text goes with the program, and that the documentation says
+    that the program is based in part on the work of the FreeType team.
+    Met: its text is here, and the entry of the part says so.
   GPL-3.0-or-later WITH GCC-exception-3.1 (libstdc++ and libgcc GCC 16.2.0)
     Asks: nothing for a program compiled with GCC: the exception allows it to
     hold these libraries and to be passed on under any terms.
@@ -173,12 +215,6 @@ package, or for nothing. What the others ask, and how it is met:
     Asks: the sentence "This software is based in part on the work of the
     Independent JPEG Group" in the documentation.
     Met: it stands in the entries of libjpeg-turbo and libjpeg.
-  LGPL-2.1-or-later (libvips 8.18.8)
-    Asks: that the part under it stays under it, that its text and holders are
-    named, and that whoever has the program can have the part's source and put
-    a changed one in its place.
-    Met: the text is here; how the rest is met stands in the entry of each
-    part.
   Libpng (libpng 1.6)
     Asks: nothing of a program; in source, that the origin isn't
     misrepresented and changed versions are marked.
@@ -197,11 +233,14 @@ package, or for nothing. What the others ask, and how it is met:
     Asks: its notice in the package, and that the authors' names are not used
     to advertise.
     Met: its text is here.
+  MIT-Modern-Variant (read-fonts 0.47.0, skrifa 0.50.0)
+    Asks: its notice and the paragraphs on liability in all copies.
+    Met: its text is here.
   PSF-2.0 (CPython 3.14.3)
     Asks: its notice in the package, a summary of the changes, and no use of
     the Python Software Foundation's marks.
     Met: its text is here, and CPython's entry holds the summary.
-  Unicode-3.0 (Rust's standard library 1.100.1)
+  Unicode-3.0 (Rust's standard library 1.100.1, yoke 0.8.4, zerofrom 0.1.8)
     Asks: its notice in the package or its documentation, and that Unicode's
     name is not used to advertise.
     Met: its text is here.
@@ -402,9 +441,9 @@ libpng 1.6
   http://www.libpng.org/pub/png/libpng.html
   Licence: Libpng
   Texts: [33] libpng
-  Which colour profiles it refuses in a PNG file, written again in Rust after
-    the checks in its png.c.
-  In native/dfv_engine/src/colour/mod.rs.
+  Which colour profiles it refuses in a PNG file, and how it reads the chunk
+    that holds one, written again in Rust after its png.c and pngrutil.c.
+  In native/dfv_engine/src/colour/mod.rs, native/dfv_engine/src/png/mod.rs.
 
 libtiff 4.7
   https://libtiff.gitlab.io/libtiff/
@@ -414,21 +453,6 @@ libtiff 4.7
     Rust.
   In native/dfv_engine/src/tiff/libtiff.rs, native/dfv_engine/src/tiff/lzw.rs,
     native/dfv_engine/src/tiff/mod.rs, native/dfv_engine/src/tiff/strips.rs.
-
-libvips 8.18.8
-  https://www.libvips.org
-  Licence: LGPL-2.1-or-later
-  Texts: [35] lgpl-2.1
-  How it turns a CMYK picture into sRGB (Inks in cmyk.rs), written again in
-    Rust after its icc_transform.c, CMYK2XYZ.c, XYZ2scRGB.c, scRGB2sRGB.c and
-    LabQ2sRGB.c. By John Cupitt and the libvips developers (each file says "This
-    file is part of VIPS" and names no other holder).
-  In native/dfv_engine/src/colour/cmyk.rs.
-  What its licence asks: that this part stays under it and says so, with what
-    was changed, and that whoever has the program can have its source and put a
-    changed one in its place. How it is met: the program's whole source is
-    public, so this part can be changed and the program built again; its text is
-    here. Not met yet: that the file itself says its licence.
 
 libwebp 1.6.0
   https://chromium.googlesource.com/webm/libwebp
@@ -442,14 +466,14 @@ libwebp 1.6.0
 Little CMS 2.19
   https://www.littlecms.com
   Licence: MIT
-  Texts: [36] LICENSE-LCMS2
+  Texts: [35] LICENSE-LCMS2
   Its colour conversion, written again in Rust after its source, step by step.
   In native/dfv_engine/src/colour/*.rs.
 
 NumPy 2.5.5
   https://numpy.org
   Licence: BSD-3-Clause
-  Texts: [37] numpy
+  Texts: [36] numpy
   How it draws a line between points (interp, in its compiled_base.c) and
     finds percentiles, written again in Rust.
   In native/dfv_engine/src/export/formats.rs,
@@ -458,9 +482,10 @@ NumPy 2.5.5
 Pillow 13.0.0
   https://python-pillow.github.io
   Licence: MIT-CMU
-  Texts: [38] pillow
-  Its readers of BMP, TGA, QOI, PNM, PCX, PSD, DDS, ICO, CUR and other rare
-    kinds, and what it accepts and says, written again in Rust.
+  Texts: [37] pillow
+  Its readers of BMP, TGA, QOI, PNM, PCX, PSD, DDS, ICO, CUR, SGI, Sun raster,
+    MSP, DCX, XBM, XPM, ICNS, BLP, IM, Photo CD and other rare kinds, and what
+    it accepts and says, written again in Rust.
   In native/dfv_engine/src/colour/cmyk.rs,
     native/dfv_engine/src/colour/mod.rs, native/dfv_engine/src/png/apng.rs,
     native/dfv_engine/src/rare/*.rs, native/dfv_engine/src/rare/legacy/*.rs,
@@ -469,10 +494,18 @@ Pillow 13.0.0
 qoi.h 1.0 of the format
   https://qoiformat.org
   Licence: MIT
-  Texts: [39] qoi
+  Texts: [38] qoi
   Its reader and writer, written again in Rust.
   In native/dfv_engine/src/export/extra/qoi.rs,
     native/dfv_engine/src/small/qoi.rs.
+
+resvg 0.51.0
+  https://github.com/linebender/resvg
+  Licence: MIT
+  Texts: [39] LICENSE-MIT
+  How a drawing that usvg has read is drawn, changed so that a part of its
+    rows can be drawn alone.
+  In native/dfv_engine/src/svg/draw.rs.
 
 sRGB profile of Little CMS
   https://www.littlecms.com
@@ -497,75 +530,136 @@ adler2 2.0.1
   Its MIT text names no holder. Authors, as its Cargo.toml has them: Jonas
     Schievink, oyvindln.
 
+arrayref 0.3.9
+  https://github.com/droundy/arrayref
+  Licence: BSD-2-Clause
+  Texts: [43] LICENSE
+
+arrayvec 0.7.9
+  https://github.com/bluss/arrayvec
+  Licence: MIT, chosen from: MIT OR Apache-2.0
+  Texts: [44] LICENSE-MIT
+  Its source files also name: 2012-2016 The Rust Project Developers.
+
+base64 0.23.1
+  https://github.com/marshallpierce/rust-base64
+  Licence: MIT, chosen from: MIT OR Apache-2.0
+  Texts: [45] LICENSE-MIT
+
 bit_field 0.10.4
   https://github.com/phil-opp/rust-bit-field
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [43] LICENSE-MIT
+  Texts: [46] LICENSE-MIT
+
+bitflags 2.13.2
+  https://github.com/bitflags/bitflags
+  Licence: MIT, chosen from: MIT OR Apache-2.0
+  Texts: [47] LICENSE-MIT
+
+bytemuck 1.25.2
+  https://github.com/Lokathor/bytemuck
+  Licence: MIT, chosen from: Zlib OR Apache-2.0 OR MIT
+  Texts: [48] LICENSE-MIT
 
 byteorder-lite 0.1.0
   https://github.com/image-rs/byteorder-lite
   Licence: MIT, chosen from: Unlicense OR MIT
-  Texts: [44] LICENSE-MIT
+  Texts: [49] LICENSE-MIT
 
 cfg-if 1.0.5
   https://github.com/rust-lang/cfg-if
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [45] LICENSE-MIT
+  Texts: [50] LICENSE-MIT
 
 crc32fast 1.5.6
   https://github.com/srijs/rust-crc32fast
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [46] LICENSE-MIT
+  Texts: [51] LICENSE-MIT
 
 crossbeam-deque 0.8.8
   https://github.com/crossbeam-rs/crossbeam
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [47] LICENSE-MIT
+  Texts: [52] LICENSE-MIT
 
 crossbeam-epoch 0.9.21
   https://github.com/crossbeam-rs/crossbeam
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [47] LICENSE-MIT
+  Texts: [52] LICENSE-MIT
 
 crossbeam-utils 0.8.23
   https://github.com/crossbeam-rs/crossbeam
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [47] LICENSE-MIT
+  Texts: [52] LICENSE-MIT
+
+data-url 0.3.2
+  https://github.com/servo/rust-url
+  Licence: MIT, chosen from: MIT OR Apache-2.0
+  Texts: [53] LICENSE-MIT
+  Its table of the letters that a name may have in HTTP is from the crate
+    mime.
 
 either 1.19.0
   https://github.com/rayon-rs/either
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [48] LICENSE-MIT
+  Texts: [54] LICENSE-MIT
 
 exr 1.74.3
   https://github.com/johannesvollmer/exrs
   Licence: BSD-3-Clause
-  Texts: [49] LICENSE.md
+  Texts: [55] LICENSE.md
 
 fast_image_resize 5.5.0
   https://github.com/cykooz/fast_image_resize
   Licence: MIT AND MIT-CMU, chosen from: MIT OR Apache-2.0
-  Texts: [50] LICENSE-MIT, [38] Pillow-SIMD, a faster version of Pillow by its contributors
+  Texts: [56] LICENSE-MIT, [37] Pillow-SIMD, a faster version of Pillow by its contributors
   Pillow-SIMD, a faster version of Pillow by its contributors: MIT-CMU. Its
     scaling (src/convolution) and how it finds the box to cut out for a given
     shape are based on code of theirs.
 
+fearless_simd 1.3.0
+  https://github.com/linebender/fearless_simd
+  Licence: MIT, chosen from: Apache-2.0 OR MIT
+  Texts: [57] LICENSE-MIT
+  Its source files also name: 2024-2026 the Fearless_SIMD Authors.
+
+filtra 0.1.1
+  https://github.com/LaurenzV/filtra
+  Licence: MIT, chosen from: Apache-2.0 OR MIT
+  Texts: [58] LICENSE-MIT
+  Changed for this program: the changes are listed in
+    native/dfv_engine/vendor/filtra/Cargo.toml.
+
+filtra_core 0.1.1
+  https://github.com/LaurenzV/filtra
+  Licence: MIT, chosen from: Apache-2.0 OR MIT
+  Texts: [58] LICENSE-MIT
+
+filtra_kernels 0.1.1
+  https://github.com/LaurenzV/filtra
+  Licence: MIT, chosen from: Apache-2.0 OR MIT
+  Texts: [58] LICENSE-MIT
+
+filtra_types 0.1.1
+  https://github.com/LaurenzV/filtra
+  Licence: MIT, chosen from: Apache-2.0 OR MIT
+  Texts: [58] LICENSE-MIT
+
 flashraw 0.7.0
   https://github.com/ybouane/flashraw
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [51] LICENSE-MIT
+  Texts: [59] LICENSE-MIT
   Its two tables of filters (bayer.bin, xtrans.bin) are, by its own words,
     fitted by its author's program to training pictures.
 
 flashraw-camera-db 0.7.0
   https://github.com/ybouane/flashraw
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [51] LICENSE-MIT
+  Texts: [59] LICENSE-MIT
 
 flashraw-codecs 0.7.0
   https://github.com/ybouane/flashraw
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [51] LICENSE-MIT
+  Texts: [59] LICENSE-MIT
   Its reader of Nikon's HE files took the place of one based on RAWmakase
     (MIT, Piotr Chmolowski and the RAWmakase contributors) and is, by its own
     words, an independent one.
@@ -573,104 +667,216 @@ flashraw-codecs 0.7.0
 flashraw-core 0.7.0
   https://github.com/ybouane/flashraw
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [51] LICENSE-MIT
+  Texts: [59] LICENSE-MIT
 
 flashraw-formats 0.7.0
   https://github.com/ybouane/flashraw
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [51] LICENSE-MIT
+  Texts: [59] LICENSE-MIT
   Changed for this program: the changes are listed in
     native/dfv_engine/vendor/flashraw-formats/Cargo.toml.
+
+float-cmp 0.9.0
+  https://github.com/mikedilger/float-cmp
+  Licence: MIT
+  Texts: [60] LICENSE
+
+foldhash 0.2.0
+  https://github.com/orlp/foldhash
+  Licence: Zlib
+  Texts: [61] LICENSE
+
+font-types 0.12.7
+  https://github.com/googlefonts/fontations
+  Licence: MIT, chosen from: MIT OR Apache-2.0
+  Texts: [62] LICENSE-MIT
 
 gif 0.14.2
   https://github.com/image-rs/image-gif
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [52] LICENSE-MIT
+  Texts: [63] LICENSE-MIT
 
 half 2.7.1
   https://github.com/VoidStarKat/half-rs
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [53] LICENSE-MIT
+  Texts: [64] LICENSE-MIT
   Its MIT text names no holder. Authors, as its Cargo.toml has them: Kathryn
     Long.
+
+harfrust 0.16.2
+  https://github.com/harfbuzz/harfrust
+  Licence: MIT
+  Texts: [65] LICENSE, [66] LICENSE-UNICODE
+  Its source files also name: 2026 Unicode®, Inc.
 
 image-webp 0.2.5
   https://github.com/image-rs/image-webp
   Licence: MIT AND BSD-3-Clause, chosen from: MIT OR Apache-2.0
-  Texts: [53] LICENSE-MIT, [19] libwebp, by Google
+  Texts: [64] LICENSE-MIT, [19] libwebp, by Google
   Its MIT text names no holder, and its Cargo.toml no author.
   Changed for this program: the changes are listed in
     native/dfv_engine/vendor/image-webp/Cargo.toml.
   libwebp, by Google: BSD-3-Clause. How it mixes pictures by their alpha and
     turns YUV into RGB are after its anim_decode.c and yuv.h.
 
+imagesize 0.15.0
+  https://github.com/Roughsketch/imagesize
+  Licence: MIT
+  Texts: [67] LICENSE
+
+kurbo 0.13.2
+  https://github.com/linebender/kurbo
+  Licence: MIT AND Apache-2.0, chosen from: Apache-2.0 OR MIT
+  Texts: [57] LICENSE-MIT, [17] cu2qu of fontTools, by Google, [68] lyon, by Nicolas Silva
+  cu2qu of fontTools, by Google: Apache-2.0. Changed: how it makes quadratic
+    curves from cubic ones (src/cubicbez.rs) was ported to Rust from it.
+    Copyright 2015 Google Inc.
+  lyon, by Nicolas Silva: MIT. How it draws an arc of SVG was adapted from it.
+  The length of a quadratic curve is after a page of malczak.linuxpl.com, with
+    permission, as it says; the numbers of Gauss and Legendre are from
+    pomax.github.io/bezierinfo.
+  Its source files also name: 2018-2026 the Kurbo Authors.
+
 lebe 0.5.3
   https://github.com/johannesvollmer/lebe
   Licence: BSD-3-Clause
-  Texts: [54] LICENSE-BSD-3-Clause
+  Texts: [69] LICENSE-BSD-3-Clause
 
 libc 0.2.191
   https://github.com/rust-lang/libc
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [55] LICENSE-MIT
+  Texts: [70] LICENSE-MIT
 
 libz-rs-sys 0.6.9
   https://github.com/trifectatechfoundation/zlib-rs
   Licence: Zlib
-  Texts: [56] LICENSE
+  Texts: [71] LICENSE
   Its source files also name: 1995-2024 Jean-loup Gailly, Mark Adler.
+
+log 0.4.35
+  https://github.com/rust-lang/log
+  Licence: MIT, chosen from: MIT OR Apache-2.0
+  Texts: [47] LICENSE-MIT
+
+memchr 2.8.4
+  https://github.com/BurntSushi/memchr
+  Licence: MIT, chosen from: Unlicense OR MIT
+  Texts: [72] COPYING, [49] LICENSE-MIT
 
 miniz_oxide 0.8.9
   https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide
   Licence: MIT, chosen from: MIT OR Zlib OR Apache-2.0
-  Texts: [57] LICENSE, [57] LICENSE-MIT.md
+  Texts: [73] LICENSE, [73] LICENSE-MIT.md
 
 multiversion 0.8.1
   https://github.com/calebzulawski/multiversion
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [58] LICENSE-MIT
+  Texts: [74] LICENSE-MIT
 
 num-traits 0.2.19
   https://github.com/rust-num/num-traits
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [59] LICENSE-MIT
+  Texts: [47] LICENSE-MIT
+
+once_cell 1.21.4
+  https://github.com/matklad/once_cell
+  Licence: MIT, chosen from: MIT OR Apache-2.0
+  Texts: [42] LICENSE-MIT
+  Its MIT text names no holder. Authors, as its Cargo.toml has them: Aleksey
+    Kladov.
+
+polycool 0.4.0
+  https://github.com/linebender/kurbo
+  Licence: MIT, chosen from: MIT OR Apache-2.0
+  Texts: [57] LICENSE-MIT
+  Its source files also name: 2025 the Kurbo Authors.
 
 quick-error 2.0.1
   http://github.com/tailhook/quick-error
   Licence: MIT, chosen from: MIT/Apache-2.0
-  Texts: [60] LICENSE-MIT
+  Texts: [75] LICENSE-MIT
 
 rayon 1.12.0
   https://github.com/rayon-rs/rayon
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [61] LICENSE-MIT
+  Texts: [76] LICENSE-MIT
   Its sort is after the one of Rust's standard library, whose text is here,
     and that after pattern-defeating quicksort by Orson Peters (Zlib licence).
 
 rayon-core 1.13.0
   https://github.com/rayon-rs/rayon
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [61] LICENSE-MIT
+  Texts: [76] LICENSE-MIT
+
+read-fonts 0.47.0
+  https://github.com/googlefonts/fontations
+  Licence: MIT AND MIT-Modern-Variant AND BSD-3-Clause, chosen from: MIT OR Apache-2.0
+  Texts: [62] LICENSE-MIT, [77] HarfBuzz, [78] ttf-parser, by Yevhenii Reizner, [79] Skia, by Google
+  HarfBuzz: MIT-Modern-Variant. How it finds circles in a font and the next
+    member of a set are based on it.
+  ttf-parser, by Yevhenii Reizner: MIT. How it counts the points of a letter
+    (src/tables/glyf.rs) is from it.
+  Skia, by Google: BSD-3-Clause. Its table of the languages' numbers is from
+    it.
+
+roxmltree 0.21.3
+  https://github.com/RazrFalcon/roxmltree
+  Licence: MIT, chosen from: MIT OR Apache-2.0
+  Texts: [80] LICENSE-MIT
 
 ruzstd 0.9.1
   https://github.com/KillingSpark/zstd-rs
   Licence: MIT
-  Texts: [62] LICENSE
+  Texts: [81] LICENSE
 
 simd-adler32 0.3.10
   https://github.com/mcountryman/simd-adler32
   Licence: MIT
-  Texts: [63] LICENSE.md
+  Texts: [82] LICENSE.md
+
+siphasher 1.0.5
+  https://github.com/jedisct1/rust-siphash
+  Licence: MIT, chosen from: MIT OR Apache-2.0
+  Texts: [83] COPYING, [42] LICENSE-MIT
+  Its MIT text names no holder. Authors, as its Cargo.toml has them: Frank
+    Denis.
+
+skrifa 0.50.0
+  https://github.com/googlefonts/fontations
+  Licence: MIT AND FTL AND MIT-Modern-Variant, chosen from: MIT OR Apache-2.0
+  Texts: [62] LICENSE-MIT, [84] FreeType, by David Turner, Robert Wilhelm, Werner Lemberg and others, [77] HarfBuzz
+  FreeType, by David Turner, Robert Wilhelm, Werner Lemberg and others: FTL.
+    How it fits letters to pixels (src/outline) is based in part on the work of
+    the FreeType team. Portions of this software are copyright The FreeType
+    Project (https://freetype.org). All rights reserved.
+  HarfBuzz: MIT-Modern-Variant. How it finds circles in a font
+    (src/decycler.rs) is based on it.
 
 smallvec 1.16.6
   https://github.com/smallvec/smallvec
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [64] LICENSE-MIT
+  Texts: [85] LICENSE-MIT
+
+stable_deref_trait 1.2.1
+  https://github.com/storyyeller/stable_deref_trait
+  Licence: MIT, chosen from: MIT OR Apache-2.0
+  Texts: [86] LICENSE-MIT
+
+strict-num 0.1.1
+  https://github.com/RazrFalcon/strict-num
+  Licence: MIT
+  Texts: [87] LICENSE
+
+svgtypes 0.16.2
+  https://github.com/linebender/svgtypes
+  Licence: MIT, chosen from: Apache-2.0 OR MIT
+  Texts: [78] LICENSE-MIT
+  Its source files also name: 2018-2024 the SVG Types Authors.
 
 target-features 0.1.6
   https://github.com/calebzulawski/target-features
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [65] LICENSE-MIT
+  Texts: [88] LICENSE-MIT
 
 thiserror 2.0.21
   https://github.com/dtolnay/thiserror
@@ -679,10 +885,27 @@ thiserror 2.0.21
   Its MIT text names no holder. Authors, as its Cargo.toml has them: David
     Tolnay.
 
+tiny-skia 0.12.0
+  https://github.com/linebender/tiny-skia
+  Licence: BSD-3-Clause AND MIT
+  Texts: [79] LICENSE, [89] wide, by Daniel Gee (Lokathor)
+  Changed for this program: the changes are listed in
+    native/dfv_engine/vendor/tiny-skia/Cargo.toml.
+  wide, by Daniel Gee (Lokathor): MIT. How it works on several numbers at once
+    (src/wide) is based on it, changed. (Its comments name the Zlib licence; the
+    project gives the MIT licence too.)
+  Its source files also name: 2006-2011 The Android Open Source Project.
+
+tiny-skia-path 0.12.0
+  https://github.com/linebender/tiny-skia/tree/master/path
+  Licence: BSD-3-Clause
+  Texts: [79] LICENSE
+  Its source files also name: 2006-2008 The Android Open Source Project.
+
 turbojpeg-sys 1.2.0
   https://github.com/honzasp/rust-turbojpeg/turbojpeg-sys
   Licence: Unlicense, chosen from: Unlicense OR MIT
-  Texts: [66] Unlicense, the standard text
+  Texts: [90] Unlicense, the standard text
   Its package holds no text of its licence. Its Cargo.toml offers MIT or the
     Unlicense; the Unlicense is used, as its text is the same for everyone and
     names no holder that would have to be guessed.
@@ -690,72 +913,112 @@ turbojpeg-sys 1.2.0
 twox-hash 2.1.5
   https://github.com/shepmaster/twox-hash
   Licence: MIT
-  Texts: [67] LICENSE.txt
+  Texts: [91] LICENSE.txt
+
+unicode-bidi 0.3.18
+  https://github.com/servo/unicode-bidi
+  Licence: MIT, chosen from: MIT OR Apache-2.0
+  Texts: [92] COPYRIGHT, [93] LICENSE-MIT
+  Its source files also name: 2023 The Mozilla Foundation. See the; 2015-2017
+    The Servo Project Developers. See the.
+
+unicode-script 0.5.9
+  https://github.com/unicode-rs/unicode-script
+  Licence: MIT, chosen from: MIT OR Apache-2.0
+  Texts: [94] LICENSE-MIT
+  Its source files also name: 2012-2018 The Rust Project Developers.
+
+unicode-vo 0.1.0
+  https://github.com/RazrFalcon/unicode-vo
+  Licence: MIT, chosen from: MIT/Apache-2.0
+  Texts: [95] LICENSE-MIT
+
+usvg 0.51.0
+  https://github.com/linebender/resvg
+  Licence: MIT, chosen from: Apache-2.0 OR MIT
+  Texts: [39] LICENSE-MIT
+  Changed for this program: the changes are listed in
+    native/dfv_engine/vendor/usvg/Cargo.toml.
 
 weezl 0.1.12
   https://github.com/image-rs/weezl
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [68] LICENSE-MIT
+  Texts: [96] LICENSE-MIT
 
 windows 0.101.0
   https://github.com/microsoft/windows-rs
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [69] license-mit
+  Texts: [97] license-mit
 
 windows-collections 0.101.0
   https://github.com/microsoft/windows-rs
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [69] license-mit
+  Texts: [97] license-mit
 
 windows-core 0.101.0
   https://github.com/microsoft/windows-rs
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [69] license-mit
+  Texts: [97] license-mit
 
 windows-future 0.101.0
   https://github.com/microsoft/windows-rs
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [69] license-mit
+  Texts: [97] license-mit
 
 windows-link 0.101.0
   https://github.com/microsoft/windows-rs
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [69] license-mit
+  Texts: [97] license-mit
 
 windows-numerics 0.101.0
   https://github.com/microsoft/windows-rs
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [69] license-mit
+  Texts: [97] license-mit
 
 windows-reference 0.101.0
   https://github.com/microsoft/windows-rs
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [69] license-mit
+  Texts: [97] license-mit
 
 windows-result 0.101.0
   https://github.com/microsoft/windows-rs
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [69] license-mit
+  Texts: [97] license-mit
 
 windows-strings 0.101.0
   https://github.com/microsoft/windows-rs
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [69] license-mit
+  Texts: [97] license-mit
 
 windows-time 0.101.0
   https://github.com/microsoft/windows-rs
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [69] license-mit
+  Texts: [97] license-mit
+
+xmlwriter 0.1.0
+  https://github.com/RazrFalcon/xmlwriter
+  Licence: MIT
+  Texts: [98] LICENSE
+
+yoke 0.8.4
+  https://github.com/unicode-org/icu4x
+  Licence: Unicode-3.0
+  Texts: [99] LICENSE
 
 zerocopy 0.8.66
   https://github.com/google/zerocopy
   Licence: MIT, chosen from: BSD-2-Clause OR Apache-2.0 OR MIT
-  Texts: [70] LICENSE-MIT
+  Texts: [100] LICENSE-MIT
+
+zerofrom 0.1.8
+  https://github.com/unicode-org/icu4x
+  Licence: Unicode-3.0
+  Texts: [99] LICENSE
 
 zlib-rs 0.6.9
   https://github.com/trifectatechfoundation/zlib-rs
   Licence: Zlib AND Apache-2.0 AND MIT
-  Texts: [56] LICENSE, [71] zlib, by Jean-loup Gailly and Mark Adler, [17] Vector class library, by Agner Fog, [72] tokio
+  Texts: [71] LICENSE, [101] zlib, by Jean-loup Gailly and Mark Adler, [17] Vector class library, by Agner Fog, [102] tokio
   zlib, by Jean-loup Gailly and Mark Adler: Zlib. The crate does what zlib and
     zlib-ng do; its checksum for Arm processors was ported from zlib.
   Vector class library, by Agner Fog: Apache-2.0. Changed: one function, the
@@ -766,7 +1029,7 @@ zlib-rs 0.6.9
 zune-core 0.4.12
   https://github.com/etemesi254/zune-image/tree/dev/zune-core
   Licence: MIT, chosen from: MIT OR Apache-2.0 OR Zlib
-  Texts: [73] MIT, from LICENSE-MIT of zune-core 0.5.4
+  Texts: [103] MIT, from LICENSE-MIT of zune-core 0.5.4
   Its package holds no text of its licence. The text is that of another
     package of the same project (github.com/etemesi254/zune-image), whose
     licence is the same.
@@ -774,12 +1037,12 @@ zune-core 0.4.12
 zune-core 0.5.4
   https://github.com/etemesi254/zune-image
   Licence: MIT, chosen from: MIT OR Apache-2.0 OR Zlib
-  Texts: [73] LICENSE-MIT
+  Texts: [103] LICENSE-MIT
 
 zune-inflate 0.2.54
   https://github.com/etemesi254/zune-image/tree/main/zune-inflate
   Licence: MIT, chosen from: MIT OR Apache-2.0 OR Zlib
-  Texts: [73] MIT, from LICENSE-MIT of zune-core 0.5.4, [74] libdeflate, by Eric Biggers
+  Texts: [103] MIT, from LICENSE-MIT of zune-core 0.5.4, [104] libdeflate, by Eric Biggers
   Its package holds no text of its licence. The text is that of another
     package of the same project (github.com/etemesi254/zune-image), whose
     licence is the same.
@@ -789,7 +1052,7 @@ zune-inflate 0.2.54
 zune-jpeg 0.4.21
   https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg
   Licence: MIT, chosen from: MIT OR Apache-2.0 OR Zlib
-  Texts: [73] MIT, from LICENSE-MIT of zune-core 0.5.4
+  Texts: [103] MIT, from LICENSE-MIT of zune-core 0.5.4
   Its package holds no text of its licence. The text is that of another
     package of the same project (github.com/etemesi254/zune-image), whose
     licence is the same.
@@ -804,7 +1067,7 @@ zune-jpeg 0.4.21
 zune-jpeg 0.5.15
   https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg
   Licence: MIT, chosen from: MIT OR Apache-2.0 OR Zlib
-  Texts: [73] LICENSE-MIT
+  Texts: [103] LICENSE-MIT
   Changed for this program: the changes are listed in
     native/dfv_engine/vendor/zune-jpeg/Cargo.toml.
   Its tables for reading Huffman codes, how it places blocks and one rounding
@@ -820,7 +1083,7 @@ WHAT THE COMPILERS ADD
 addr2line, in Rust's library 0.27.1
   https://crates.io/crates/addr2line
   Licence: MIT, chosen from: Apache-2.0 OR MIT
-  Texts: [75] LICENSE-MIT
+  Texts: [105] LICENSE-MIT
   Its texts are those the toolchain's notices give for addr2line 0.25.1.
 
 adler2, in Rust's library of 1.100.1
@@ -832,34 +1095,34 @@ adler2, in Rust's library of 1.100.1
 cfg-if, in Rust's library 1.0.4
   https://crates.io/crates/cfg-if
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [45] LICENSE-MIT
+  Texts: [50] LICENSE-MIT
 
 gdtoa, in the MinGW-w64 runtime 14.0.0
   https://www.netlib.org/fp/
   Licence: HPND
-  Texts: [76] gdtoa
+  Texts: [106] gdtoa
   Numbers to text and back, in libmingwex. Its texts are from
     COPYING.MinGW-w64-runtime.txt of its release 14.0.0.
 
 gimli, in Rust's library 0.34.0
   https://crates.io/crates/gimli
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [77] LICENSE-MIT
+  Texts: [93] LICENSE-MIT
 
 hashbrown, in Rust's library 0.17.1
   https://crates.io/crates/hashbrown
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [78] LICENSE-MIT
+  Texts: [107] LICENSE-MIT
 
 libc, in Rust's library 0.2.189
   https://crates.io/crates/libc
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [55] LICENSE-MIT
+  Texts: [70] LICENSE-MIT
 
 libstdc++ and libgcc GCC 16.2.0
   https://gcc.gnu.org
   Licence: GPL-3.0-or-later WITH GCC-exception-3.1 AND HPND
-  Texts: [79] gcc-exception-3.1, [80] gpl-3.0, [81] stl-hp-sgi
+  Texts: [108] gcc-exception-3.1, [109] gpl-3.0, [110] stl-hp-sgi
   The C++ runtime of libjxl and Highway. Copyright (C) the Free Software
     Foundation, Inc. and others. HPND for the parts of its containers that come
     from Hewlett-Packard and Silicon Graphics.
@@ -867,13 +1130,13 @@ libstdc++ and libgcc GCC 16.2.0
 memchr, in Rust's library 2.8.3
   https://crates.io/crates/memchr
   Licence: MIT, chosen from: Unlicense OR MIT
-  Texts: [44] LICENSE-MIT
+  Texts: [49] LICENSE-MIT
   Its texts are those the toolchain's notices give for memchr 2.8.0.
 
 MinGW-w64 runtime 14.0.0
   https://www.mingw-w64.org
   Licence: ZPL-2.1 AND LicenseRef-public-domain AND ISC AND MIT
-  Texts: [82] mingw-w64
+  Texts: [111] mingw-w64
   (Header files that MinGW-w64 took from Wine, under the LGPL, only describe
     Windows and put nothing into the program.) The start of the program and what
     C programs expect beyond Windows' own msvcrt.dll (libmingw32, libmingwex,
@@ -885,19 +1148,19 @@ MinGW-w64 runtime 14.0.0
 miniz_oxide, in Rust's library 0.9.1
   https://crates.io/crates/miniz_oxide
   Licence: MIT, chosen from: MIT OR Zlib OR Apache-2.0
-  Texts: [57] LICENSE, [57] LICENSE-MIT.md
+  Texts: [73] LICENSE, [73] LICENSE-MIT.md
   Its texts are those the toolchain's notices give for miniz_oxide 0.8.9.
 
 object, in Rust's library of 1.100.1
   https://crates.io/crates/object
   Licence: MIT, chosen from: Apache-2.0 OR MIT
-  Texts: [83] LICENSE-MIT
+  Texts: [112] LICENSE-MIT
   Its texts are those the toolchain's notices give for object 0.39.1.
 
 Rust's standard library 1.100.1
   https://github.com/rust-lang/rust
   Licence: MIT AND Unicode-3.0 AND Apache-2.0 WITH LLVM-exception, chosen from: (MIT OR Apache-2.0) AND Unicode-3.0 AND Apache-2.0 WITH LLVM-exception
-  Texts: [84] MIT, [85] Unicode-3.0, [17] Apache-2.0, [86] LLVM-exception
+  Texts: [113] MIT, [114] Unicode-3.0, [17] Apache-2.0, [115] LLVM-exception
   In every program made with Rust. Its parts, as the toolchain's own notices
     list them:
   - all other files: Apache-2.0 OR MIT: The Rust Project Developers (see
@@ -915,18 +1178,18 @@ Rust's standard library 1.100.1
 rustc-demangle, in Rust's library 0.1.28
   https://crates.io/crates/rustc-demangle
   Licence: MIT, chosen from: MIT/Apache-2.0
-  Texts: [45] LICENSE-MIT
+  Texts: [50] LICENSE-MIT
 
 windows-link, in Rust's library of 1.100.1
   https://crates.io/crates/windows-link
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [69] license-mit
+  Texts: [97] license-mit
   Its texts are those the toolchain's notices give for windows-link 0.2.1.
 
 winpthreads 14.0.0
   https://www.mingw-w64.org
   Licence: MIT AND BSD-3-Clause
-  Texts: [87] winpthreads-mit, [88] winpthreads-lockless
+  Texts: [116] winpthreads-mit, [117] winpthreads-lockless
   Threads for the C and C++ libraries. BSD-3-Clause for the parts from
     Lockless Inc.
 
@@ -1612,9 +1875,9 @@ rights granted to you under this License for this implementation of JPEG XL
 shall terminate as of the date such litigation is filed.
 
 ------------------------------------------------------------------------------
-[17] libjxl 0.13.0 (Vector class library, by Agner Fog); zlib-rs 0.6.9
-    (Vector class library, by Agner Fog); Rust's standard library 1.100.1
-    (Apache-2.0)
+[17] libjxl 0.13.0 (Vector class library, by Agner Fog); kurbo 0.13.2
+    (cu2qu of fontTools, by Google); zlib-rs 0.6.9 (Vector class library, by
+    Agner Fog); Rust's standard library 1.100.1 (Apache-2.0)
 ------------------------------------------------------------------------------
 
 Apache License
@@ -2308,514 +2571,7 @@ LIABILITY, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE
 OF THIS SOFTWARE.
 
 ------------------------------------------------------------------------------
-[35] libvips 8.18.8 (lgpl-2.1)
-------------------------------------------------------------------------------
-
-                  GNU LESSER GENERAL PUBLIC LICENSE
-                       Version 2.1, February 1999
-
- Copyright (C) 1991, 1999 Free Software Foundation, Inc.
- 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
- Everyone is permitted to copy and distribute verbatim copies
- of this license document, but changing it is not allowed.
-
-[This is the first released version of the Lesser GPL.  It also counts
- as the successor of the GNU Library Public License, version 2, hence
- the version number 2.1.]
-
-                            Preamble
-
-  The licenses for most software are designed to take away your
-freedom to share and change it.  By contrast, the GNU General Public
-Licenses are intended to guarantee your freedom to share and change
-free software--to make sure the software is free for all its users.
-
-  This license, the Lesser General Public License, applies to some
-specially designated software packages--typically libraries--of the
-Free Software Foundation and other authors who decide to use it.  You
-can use it too, but we suggest you first think carefully about whether
-this license or the ordinary General Public License is the better
-strategy to use in any particular case, based on the explanations below.
-
-  When we speak of free software, we are referring to freedom of use,
-not price.  Our General Public Licenses are designed to make sure that
-you have the freedom to distribute copies of free software (and charge
-for this service if you wish); that you receive source code or can get
-it if you want it; that you can change the software and use pieces of
-it in new free programs; and that you are informed that you can do
-these things.
-
-  To protect your rights, we need to make restrictions that forbid
-distributors to deny you these rights or to ask you to surrender these
-rights.  These restrictions translate to certain responsibilities for
-you if you distribute copies of the library or if you modify it.
-
-  For example, if you distribute copies of the library, whether gratis
-or for a fee, you must give the recipients all the rights that we gave
-you.  You must make sure that they, too, receive or can get the source
-code.  If you link other code with the library, you must provide
-complete object files to the recipients, so that they can relink them
-with the library after making changes to the library and recompiling
-it.  And you must show them these terms so they know their rights.
-
-  We protect your rights with a two-step method: (1) we copyright the
-library, and (2) we offer you this license, which gives you legal
-permission to copy, distribute and/or modify the library.
-
-  To protect each distributor, we want to make it very clear that
-there is no warranty for the free library.  Also, if the library is
-modified by someone else and passed on, the recipients should know
-that what they have is not the original version, so that the original
-author's reputation will not be affected by problems that might be
-introduced by others.
-
-  Finally, software patents pose a constant threat to the existence of
-any free program.  We wish to make sure that a company cannot
-effectively restrict the users of a free program by obtaining a
-restrictive license from a patent holder.  Therefore, we insist that
-any patent license obtained for a version of the library must be
-consistent with the full freedom of use specified in this license.
-
-  Most GNU software, including some libraries, is covered by the
-ordinary GNU General Public License.  This license, the GNU Lesser
-General Public License, applies to certain designated libraries, and
-is quite different from the ordinary General Public License.  We use
-this license for certain libraries in order to permit linking those
-libraries into non-free programs.
-
-  When a program is linked with a library, whether statically or using
-a shared library, the combination of the two is legally speaking a
-combined work, a derivative of the original library.  The ordinary
-General Public License therefore permits such linking only if the
-entire combination fits its criteria of freedom.  The Lesser General
-Public License permits more lax criteria for linking other code with
-the library.
-
-  We call this license the "Lesser" General Public License because it
-does Less to protect the user's freedom than the ordinary General
-Public License.  It also provides other free software developers Less
-of an advantage over competing non-free programs.  These disadvantages
-are the reason we use the ordinary General Public License for many
-libraries.  However, the Lesser license provides advantages in certain
-special circumstances.
-
-  For example, on rare occasions, there may be a special need to
-encourage the widest possible use of a certain library, so that it becomes
-a de-facto standard.  To achieve this, non-free programs must be
-allowed to use the library.  A more frequent case is that a free
-library does the same job as widely used non-free libraries.  In this
-case, there is little to gain by limiting the free library to free
-software only, so we use the Lesser General Public License.
-
-  In other cases, permission to use a particular library in non-free
-programs enables a greater number of people to use a large body of
-free software.  For example, permission to use the GNU C Library in
-non-free programs enables many more people to use the whole GNU
-operating system, as well as its variant, the GNU/Linux operating
-system.
-
-  Although the Lesser General Public License is Less protective of the
-users' freedom, it does ensure that the user of a program that is
-linked with the Library has the freedom and the wherewithal to run
-that program using a modified version of the Library.
-
-  The precise terms and conditions for copying, distribution and
-modification follow.  Pay close attention to the difference between a
-"work based on the library" and a "work that uses the library".  The
-former contains code derived from the library, whereas the latter must
-be combined with the library in order to run.
-
-                  GNU LESSER GENERAL PUBLIC LICENSE
-   TERMS AND CONDITIONS FOR COPYING, DISTRIBUTION AND MODIFICATION
-
-  0. This License Agreement applies to any software library or other
-program which contains a notice placed by the copyright holder or
-other authorized party saying it may be distributed under the terms of
-this Lesser General Public License (also called "this License").
-Each licensee is addressed as "you".
-
-  A "library" means a collection of software functions and/or data
-prepared so as to be conveniently linked with application programs
-(which use some of those functions and data) to form executables.
-
-  The "Library", below, refers to any such software library or work
-which has been distributed under these terms.  A "work based on the
-Library" means either the Library or any derivative work under
-copyright law: that is to say, a work containing the Library or a
-portion of it, either verbatim or with modifications and/or translated
-straightforwardly into another language.  (Hereinafter, translation is
-included without limitation in the term "modification".)
-
-  "Source code" for a work means the preferred form of the work for
-making modifications to it.  For a library, complete source code means
-all the source code for all modules it contains, plus any associated
-interface definition files, plus the scripts used to control compilation
-and installation of the library.
-
-  Activities other than copying, distribution and modification are not
-covered by this License; they are outside its scope.  The act of
-running a program using the Library is not restricted, and output from
-such a program is covered only if its contents constitute a work based
-on the Library (independent of the use of the Library in a tool for
-writing it).  Whether that is true depends on what the Library does
-and what the program that uses the Library does.
-
-  1. You may copy and distribute verbatim copies of the Library's
-complete source code as you receive it, in any medium, provided that
-you conspicuously and appropriately publish on each copy an
-appropriate copyright notice and disclaimer of warranty; keep intact
-all the notices that refer to this License and to the absence of any
-warranty; and distribute a copy of this License along with the
-Library.
-
-  You may charge a fee for the physical act of transferring a copy,
-and you may at your option offer warranty protection in exchange for a
-fee.
-
-  2. You may modify your copy or copies of the Library or any portion
-of it, thus forming a work based on the Library, and copy and
-distribute such modifications or work under the terms of Section 1
-above, provided that you also meet all of these conditions:
-
-    a) The modified work must itself be a software library.
-
-    b) You must cause the files modified to carry prominent notices
-    stating that you changed the files and the date of any change.
-
-    c) You must cause the whole of the work to be licensed at no
-    charge to all third parties under the terms of this License.
-
-    d) If a facility in the modified Library refers to a function or a
-    table of data to be supplied by an application program that uses
-    the facility, other than as an argument passed when the facility
-    is invoked, then you must make a good faith effort to ensure that,
-    in the event an application does not supply such function or
-    table, the facility still operates, and performs whatever part of
-    its purpose remains meaningful.
-
-    (For example, a function in a library to compute square roots has
-    a purpose that is entirely well-defined independent of the
-    application.  Therefore, Subsection 2d requires that any
-    application-supplied function or table used by this function must
-    be optional: if the application does not supply it, the square
-    root function must still compute square roots.)
-
-These requirements apply to the modified work as a whole.  If
-identifiable sections of that work are not derived from the Library,
-and can be reasonably considered independent and separate works in
-themselves, then this License, and its terms, do not apply to those
-sections when you distribute them as separate works.  But when you
-distribute the same sections as part of a whole which is a work based
-on the Library, the distribution of the whole must be on the terms of
-this License, whose permissions for other licensees extend to the
-entire whole, and thus to each and every part regardless of who wrote
-it.
-
-Thus, it is not the intent of this section to claim rights or contest
-your rights to work written entirely by you; rather, the intent is to
-exercise the right to control the distribution of derivative or
-collective works based on the Library.
-
-In addition, mere aggregation of another work not based on the Library
-with the Library (or with a work based on the Library) on a volume of
-a storage or distribution medium does not bring the other work under
-the scope of this License.
-
-  3. You may opt to apply the terms of the ordinary GNU General Public
-License instead of this License to a given copy of the Library.  To do
-this, you must alter all the notices that refer to this License, so
-that they refer to the ordinary GNU General Public License, version 2,
-instead of to this License.  (If a newer version than version 2 of the
-ordinary GNU General Public License has appeared, then you can specify
-that version instead if you wish.)  Do not make any other change in
-these notices.
-
-  Once this change is made in a given copy, it is irreversible for
-that copy, so the ordinary GNU General Public License applies to all
-subsequent copies and derivative works made from that copy.
-
-  This option is useful when you wish to copy part of the code of
-the Library into a program that is not a library.
-
-  4. You may copy and distribute the Library (or a portion or
-derivative of it, under Section 2) in object code or executable form
-under the terms of Sections 1 and 2 above provided that you accompany
-it with the complete corresponding machine-readable source code, which
-must be distributed under the terms of Sections 1 and 2 above on a
-medium customarily used for software interchange.
-
-  If distribution of object code is made by offering access to copy
-from a designated place, then offering equivalent access to copy the
-source code from the same place satisfies the requirement to
-distribute the source code, even though third parties are not
-compelled to copy the source along with the object code.
-
-  5. A program that contains no derivative of any portion of the
-Library, but is designed to work with the Library by being compiled or
-linked with it, is called a "work that uses the Library".  Such a
-work, in isolation, is not a derivative work of the Library, and
-therefore falls outside the scope of this License.
-
-  However, linking a "work that uses the Library" with the Library
-creates an executable that is a derivative of the Library (because it
-contains portions of the Library), rather than a "work that uses the
-library".  The executable is therefore covered by this License.
-Section 6 states terms for distribution of such executables.
-
-  When a "work that uses the Library" uses material from a header file
-that is part of the Library, the object code for the work may be a
-derivative work of the Library even though the source code is not.
-Whether this is true is especially significant if the work can be
-linked without the Library, or if the work is itself a library.  The
-threshold for this to be true is not precisely defined by law.
-
-  If such an object file uses only numerical parameters, data
-structure layouts and accessors, and small macros and small inline
-functions (ten lines or less in length), then the use of the object
-file is unrestricted, regardless of whether it is legally a derivative
-work.  (Executables containing this object code plus portions of the
-Library will still fall under Section 6.)
-
-  Otherwise, if the work is a derivative of the Library, you may
-distribute the object code for the work under the terms of Section 6.
-Any executables containing that work also fall under Section 6,
-whether or not they are linked directly with the Library itself.
-
-  6. As an exception to the Sections above, you may also combine or
-link a "work that uses the Library" with the Library to produce a
-work containing portions of the Library, and distribute that work
-under terms of your choice, provided that the terms permit
-modification of the work for the customer's own use and reverse
-engineering for debugging such modifications.
-
-  You must give prominent notice with each copy of the work that the
-Library is used in it and that the Library and its use are covered by
-this License.  You must supply a copy of this License.  If the work
-during execution displays copyright notices, you must include the
-copyright notice for the Library among them, as well as a reference
-directing the user to the copy of this License.  Also, you must do one
-of these things:
-
-    a) Accompany the work with the complete corresponding
-    machine-readable source code for the Library including whatever
-    changes were used in the work (which must be distributed under
-    Sections 1 and 2 above); and, if the work is an executable linked
-    with the Library, with the complete machine-readable "work that
-    uses the Library", as object code and/or source code, so that the
-    user can modify the Library and then relink to produce a modified
-    executable containing the modified Library.  (It is understood
-    that the user who changes the contents of definitions files in the
-    Library will not necessarily be able to recompile the application
-    to use the modified definitions.)
-
-    b) Use a suitable shared library mechanism for linking with the
-    Library.  A suitable mechanism is one that (1) uses at run time a
-    copy of the library already present on the user's computer system,
-    rather than copying library functions into the executable, and (2)
-    will operate properly with a modified version of the library, if
-    the user installs one, as long as the modified version is
-    interface-compatible with the version that the work was made with.
-
-    c) Accompany the work with a written offer, valid for at
-    least three years, to give the same user the materials
-    specified in Subsection 6a, above, for a charge no more
-    than the cost of performing this distribution.
-
-    d) If distribution of the work is made by offering access to copy
-    from a designated place, offer equivalent access to copy the above
-    specified materials from the same place.
-
-    e) Verify that the user has already received a copy of these
-    materials or that you have already sent this user a copy.
-
-  For an executable, the required form of the "work that uses the
-Library" must include any data and utility programs needed for
-reproducing the executable from it.  However, as a special exception,
-the materials to be distributed need not include anything that is
-normally distributed (in either source or binary form) with the major
-components (compiler, kernel, and so on) of the operating system on
-which the executable runs, unless that component itself accompanies
-the executable.
-
-  It may happen that this requirement contradicts the license
-restrictions of other proprietary libraries that do not normally
-accompany the operating system.  Such a contradiction means you cannot
-use both them and the Library together in an executable that you
-distribute.
-
-  7. You may place library facilities that are a work based on the
-Library side-by-side in a single library together with other library
-facilities not covered by this License, and distribute such a combined
-library, provided that the separate distribution of the work based on
-the Library and of the other library facilities is otherwise
-permitted, and provided that you do these two things:
-
-    a) Accompany the combined library with a copy of the same work
-    based on the Library, uncombined with any other library
-    facilities.  This must be distributed under the terms of the
-    Sections above.
-
-    b) Give prominent notice with the combined library of the fact
-    that part of it is a work based on the Library, and explaining
-    where to find the accompanying uncombined form of the same work.
-
-  8. You may not copy, modify, sublicense, link with, or distribute
-the Library except as expressly provided under this License.  Any
-attempt otherwise to copy, modify, sublicense, link with, or
-distribute the Library is void, and will automatically terminate your
-rights under this License.  However, parties who have received copies,
-or rights, from you under this License will not have their licenses
-terminated so long as such parties remain in full compliance.
-
-  9. You are not required to accept this License, since you have not
-signed it.  However, nothing else grants you permission to modify or
-distribute the Library or its derivative works.  These actions are
-prohibited by law if you do not accept this License.  Therefore, by
-modifying or distributing the Library (or any work based on the
-Library), you indicate your acceptance of this License to do so, and
-all its terms and conditions for copying, distributing or modifying
-the Library or works based on it.
-
-  10. Each time you redistribute the Library (or any work based on the
-Library), the recipient automatically receives a license from the
-original licensor to copy, distribute, link with or modify the Library
-subject to these terms and conditions.  You may not impose any further
-restrictions on the recipients' exercise of the rights granted herein.
-You are not responsible for enforcing compliance by third parties with
-this License.
-
-  11. If, as a consequence of a court judgment or allegation of patent
-infringement or for any other reason (not limited to patent issues),
-conditions are imposed on you (whether by court order, agreement or
-otherwise) that contradict the conditions of this License, they do not
-excuse you from the conditions of this License.  If you cannot
-distribute so as to satisfy simultaneously your obligations under this
-License and any other pertinent obligations, then as a consequence you
-may not distribute the Library at all.  For example, if a patent
-license would not permit royalty-free redistribution of the Library by
-all those who receive copies directly or indirectly through you, then
-the only way you could satisfy both it and this License would be to
-refrain entirely from distribution of the Library.
-
-If any portion of this section is held invalid or unenforceable under any
-particular circumstance, the balance of the section is intended to apply,
-and the section as a whole is intended to apply in other circumstances.
-
-It is not the purpose of this section to induce you to infringe any
-patents or other property right claims or to contest validity of any
-such claims; this section has the sole purpose of protecting the
-integrity of the free software distribution system which is
-implemented by public license practices.  Many people have made
-generous contributions to the wide range of software distributed
-through that system in reliance on consistent application of that
-system; it is up to the author/donor to decide if he or she is willing
-to distribute software through any other system and a licensee cannot
-impose that choice.
-
-This section is intended to make thoroughly clear what is believed to
-be a consequence of the rest of this License.
-
-  12. If the distribution and/or use of the Library is restricted in
-certain countries either by patents or by copyrighted interfaces, the
-original copyright holder who places the Library under this License may add
-an explicit geographical distribution limitation excluding those countries,
-so that distribution is permitted only in or among countries not thus
-excluded.  In such case, this License incorporates the limitation as if
-written in the body of this License.
-
-  13. The Free Software Foundation may publish revised and/or new
-versions of the Lesser General Public License from time to time.
-Such new versions will be similar in spirit to the present version,
-but may differ in detail to address new problems or concerns.
-
-Each version is given a distinguishing version number.  If the Library
-specifies a version number of this License which applies to it and
-"any later version", you have the option of following the terms and
-conditions either of that version or of any later version published by
-the Free Software Foundation.  If the Library does not specify a
-license version number, you may choose any version ever published by
-the Free Software Foundation.
-
-  14. If you wish to incorporate parts of the Library into other free
-programs whose distribution conditions are incompatible with these,
-write to the author to ask for permission.  For software which is
-copyrighted by the Free Software Foundation, write to the Free
-Software Foundation; we sometimes make exceptions for this.  Our
-decision will be guided by the two goals of preserving the free status
-of all derivatives of our free software and of promoting the sharing
-and reuse of software generally.
-
-                            NO WARRANTY
-
-  15. BECAUSE THE LIBRARY IS LICENSED FREE OF CHARGE, THERE IS NO
-WARRANTY FOR THE LIBRARY, TO THE EXTENT PERMITTED BY APPLICABLE LAW.
-EXCEPT WHEN OTHERWISE STATED IN WRITING THE COPYRIGHT HOLDERS AND/OR
-OTHER PARTIES PROVIDE THE LIBRARY "AS IS" WITHOUT WARRANTY OF ANY
-KIND, EITHER EXPRESSED OR IMPLIED, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
-PURPOSE.  THE ENTIRE RISK AS TO THE QUALITY AND PERFORMANCE OF THE
-LIBRARY IS WITH YOU.  SHOULD THE LIBRARY PROVE DEFECTIVE, YOU ASSUME
-THE COST OF ALL NECESSARY SERVICING, REPAIR OR CORRECTION.
-
-  16. IN NO EVENT UNLESS REQUIRED BY APPLICABLE LAW OR AGREED TO IN
-WRITING WILL ANY COPYRIGHT HOLDER, OR ANY OTHER PARTY WHO MAY MODIFY
-AND/OR REDISTRIBUTE THE LIBRARY AS PERMITTED ABOVE, BE LIABLE TO YOU
-FOR DAMAGES, INCLUDING ANY GENERAL, SPECIAL, INCIDENTAL OR
-CONSEQUENTIAL DAMAGES ARISING OUT OF THE USE OR INABILITY TO USE THE
-LIBRARY (INCLUDING BUT NOT LIMITED TO LOSS OF DATA OR DATA BEING
-RENDERED INACCURATE OR LOSSES SUSTAINED BY YOU OR THIRD PARTIES OR A
-FAILURE OF THE LIBRARY TO OPERATE WITH ANY OTHER SOFTWARE), EVEN IF
-SUCH HOLDER OR OTHER PARTY HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH
-DAMAGES.
-
-                     END OF TERMS AND CONDITIONS
-
-           How to Apply These Terms to Your New Libraries
-
-  If you develop a new library, and you want it to be of the greatest
-possible use to the public, we recommend making it free software that
-everyone can redistribute and change.  You can do so by permitting
-redistribution under these terms (or, alternatively, under the terms of the
-ordinary General Public License).
-
-  To apply these terms, attach the following notices to the library.  It is
-safest to attach them to the start of each source file to most effectively
-convey the exclusion of warranty; and each file should have at least the
-"copyright" line and a pointer to where the full notice is found.
-
-    <one line to give the library's name and a brief idea of what it does.>
-    Copyright (C) <year>  <name of author>
-
-    This library is free software; you can redistribute it and/or
-    modify it under the terms of the GNU Lesser General Public
-    License as published by the Free Software Foundation; either
-    version 2.1 of the License, or (at your option) any later version.
-
-    This library is distributed in the hope that it will be useful,
-    but WITHOUT ANY WARRANTY; without even the implied warranty of
-    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-    Lesser General Public License for more details.
-
-    You should have received a copy of the GNU Lesser General Public
-    License along with this library; if not, write to the Free Software
-    Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
-
-Also add information on how to contact you by electronic and paper mail.
-
-You should also get your employer (if you work as a programmer) or your
-school, if any, to sign a "copyright disclaimer" for the library, if
-necessary.  Here is a sample; alter the names:
-
-  Yoyodyne, Inc., hereby disclaims all copyright interest in the
-  library `Frob' (a library for tweaking knobs) written by James Random Hacker.
-
-  <signature of Ty Coon>, 1 April 1990
-  Ty Coon, President of Vice
-
-That's all there is to it!
-
-------------------------------------------------------------------------------
-[36] Little CMS 2.19 (LICENSE-LCMS2)
+[35] Little CMS 2.19 (LICENSE-LCMS2)
 ------------------------------------------------------------------------------
 
 MIT License
@@ -2842,7 +2598,7 @@ TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[37] NumPy 2.5.5 (numpy)
+[36] NumPy 2.5.5 (numpy)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2005-2025, NumPy Developers.
@@ -2877,7 +2633,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ------------------------------------------------------------------------------
-[38] Pillow 13.0.0 (pillow); fast_image_resize 5.5.0 (Pillow-SIMD, a
+[37] Pillow 13.0.0 (pillow); fast_image_resize 5.5.0 (Pillow-SIMD, a
     faster version of Pillow by its contributors)
 ------------------------------------------------------------------------------
 
@@ -2939,7 +2695,7 @@ THE SOFTWARE.
 FREETYPE LICENSES
 
 ------------------------------------------------------------------------------
-[39] qoi.h 1.0 of the format (qoi)
+[38] qoi.h 1.0 of the format (qoi)
 ------------------------------------------------------------------------------
 
 MIT License
@@ -2963,6 +2719,36 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+------------------------------------------------------------------------------
+[39] resvg 0.51.0 (LICENSE-MIT); usvg 0.51.0 (LICENSE-MIT)
+------------------------------------------------------------------------------
+
+Copyright 2017 the Resvg Authors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
 [40] sRGB profile of Little CMS (srgb-profile)
@@ -3008,8 +2794,9 @@ ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
 
 ------------------------------------------------------------------------------
-[42] adler2 2.0.1 (LICENSE-MIT); thiserror 2.0.21 (LICENSE-MIT); adler2,
-    in Rust's library of 1.100.1 (LICENSE-MIT)
+[42] adler2 2.0.1 (LICENSE-MIT); once_cell 1.21.4 (LICENSE-MIT); siphasher
+    1.0.5 (LICENSE-MIT); thiserror 2.0.21 (LICENSE-MIT); adler2, in Rust's
+    library of 1.100.1 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Permission is hereby granted, free of charge, to any
@@ -3037,7 +2824,94 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[43] bit_field 0.10.4 (LICENSE-MIT)
+[43] arrayref 0.3.9 (LICENSE)
+------------------------------------------------------------------------------
+
+Copyright (c) 2015 David Roundy <roundyd@physics.oregonstate.edu>
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the
+   distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+------------------------------------------------------------------------------
+[44] arrayvec 0.7.9 (LICENSE-MIT)
+------------------------------------------------------------------------------
+
+Copyright (c) Ulrik Sverdrup "bluss" 2015-2023
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+[45] base64 0.23.1 (LICENSE-MIT)
+------------------------------------------------------------------------------
+
+The MIT License (MIT)
+
+Copyright (c) 2025 Alice Maz, Marshall Pierce
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+------------------------------------------------------------------------------
+[46] bit_field 0.10.4 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 The MIT License (MIT)
@@ -3063,8 +2937,53 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[44] byteorder-lite 0.1.0 (LICENSE-MIT); memchr, in Rust's library 2.8.3
-    (LICENSE-MIT)
+[47] bitflags 2.13.2 (LICENSE-MIT); log 0.4.35 (LICENSE-MIT); num-traits
+    0.2.19 (LICENSE-MIT)
+------------------------------------------------------------------------------
+
+Copyright (c) 2014 The Rust Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+[48] bytemuck 1.25.2 (LICENSE-MIT)
+------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2019 Daniel "Lokathor" Gee.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice (including the next paragraph) shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+[49] byteorder-lite 0.1.0 (LICENSE-MIT); memchr 2.8.4 (LICENSE-MIT);
+    memchr, in Rust's library 2.8.3 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 The MIT License (MIT)
@@ -3090,7 +3009,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[45] cfg-if 1.0.5 (LICENSE-MIT); cfg-if, in Rust's library 1.0.4
+[50] cfg-if 1.0.5 (LICENSE-MIT); cfg-if, in Rust's library 1.0.4
     (LICENSE-MIT); rustc-demangle, in Rust's library 0.1.28 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
@@ -3121,7 +3040,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[46] crc32fast 1.5.6 (LICENSE-MIT)
+[51] crc32fast 1.5.6 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 MIT License
@@ -3147,7 +3066,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[47] crossbeam-deque 0.8.8 (LICENSE-MIT); crossbeam-epoch 0.9.21
+[52] crossbeam-deque 0.8.8 (LICENSE-MIT); crossbeam-epoch 0.9.21
     (LICENSE-MIT); crossbeam-utils 0.8.23 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
@@ -3180,7 +3099,37 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[48] either 1.19.0 (LICENSE-MIT)
+[53] data-url 0.3.2 (LICENSE-MIT)
+------------------------------------------------------------------------------
+
+Copyright (c) 2013-2025 The rust-url developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+[54] either 1.19.0 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2015
@@ -3210,7 +3159,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[49] exr 1.74.3 (LICENSE.md)
+[55] exr 1.74.3 (LICENSE.md)
 ------------------------------------------------------------------------------
 
 # Licenses
@@ -3248,7 +3197,7 @@ Redistribution and use in source and binary forms, with or without modification,
 THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ------------------------------------------------------------------------------
-[50] fast_image_resize 5.5.0 (LICENSE-MIT)
+[56] fast_image_resize 5.5.0 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 MIT License
@@ -3274,7 +3223,69 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[51] flashraw 0.7.0 (LICENSE-MIT); flashraw-camera-db 0.7.0 (LICENSE-MIT);
+[57] fearless_simd 1.3.0 (LICENSE-MIT); kurbo 0.13.2 (LICENSE-MIT);
+    polycool 0.4.0 (LICENSE-MIT)
+------------------------------------------------------------------------------
+
+Copyright (c) 2018 Raph Levien
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+[58] filtra 0.1.1 (LICENSE-MIT); filtra_core 0.1.1 (LICENSE-MIT);
+    filtra_kernels 0.1.1 (LICENSE-MIT); filtra_types 0.1.1 (LICENSE-MIT)
+------------------------------------------------------------------------------
+
+Copyright 2026 the filtra Authors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+[59] flashraw 0.7.0 (LICENSE-MIT); flashraw-camera-db 0.7.0 (LICENSE-MIT);
     flashraw-codecs 0.7.0 (LICENSE-MIT); flashraw-core 0.7.0 (LICENSE-MIT);
     flashraw-formats 0.7.0 (LICENSE-MIT)
 ------------------------------------------------------------------------------
@@ -3302,7 +3313,86 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[52] gif 0.14.2 (LICENSE-MIT)
+[60] float-cmp 0.9.0 (LICENSE)
+------------------------------------------------------------------------------
+
+Copyright (c) 2014-2020 Optimal Computing (NZ) Ltd
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+[61] foldhash 0.2.0 (LICENSE)
+------------------------------------------------------------------------------
+
+Copyright (c) 2024 Orson Peters
+
+This software is provided 'as-is', without any express or implied warranty. In
+no event will the authors be held liable for any damages arising from the use of
+this software.
+
+Permission is granted to anyone to use this software for any purpose, including
+commercial applications, and to alter it and redistribute it freely, subject to
+the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not claim
+    that you wrote the original software. If you use this software in a product,
+    an acknowledgment in the product documentation would be appreciated but is
+    not required.
+
+2. Altered source versions must be plainly marked as such, and must not be
+    misrepresented as being the original software.
+
+3. This notice may not be removed or altered from any source distribution.
+
+------------------------------------------------------------------------------
+[62] font-types 0.12.7 (LICENSE-MIT); read-fonts 0.47.0 (LICENSE-MIT);
+    skrifa 0.50.0 (LICENSE-MIT)
+------------------------------------------------------------------------------
+
+Copyright (c) 2019 Fontations Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+[63] gif 0.14.2 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 The MIT License (MIT)
@@ -3328,7 +3418,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[53] half 2.7.1 (LICENSE-MIT); image-webp 0.2.5 (LICENSE-MIT)
+[64] half 2.7.1 (LICENSE-MIT); image-webp 0.2.5 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 MIT License
@@ -3352,7 +3442,129 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[54] lebe 0.5.3 (LICENSE-BSD-3-Clause)
+[65] harfrust 0.16.2 (LICENSE)
+------------------------------------------------------------------------------
+
+The MIT License (MIT)
+
+Copyright (c) HarfBuzz developers
+Copyright (c) 2020 Yevhenii Reizner
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------------
+[66] harfrust 0.16.2 (LICENSE-UNICODE)
+------------------------------------------------------------------------------
+
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2026 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
+
+------------------------------------------------------------------------------
+[67] imagesize 0.15.0 (LICENSE)
+------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2017 Maiddog
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------------
+[68] kurbo 0.13.2 (lyon, by Nicolas Silva)
+------------------------------------------------------------------------------
+
+The MIT License (MIT)
+
+Copyright (c) 2013 Nicolas Silva
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+[69] lebe 0.5.3 (LICENSE-BSD-3-Clause)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2022 Contributors to the lebe Project. All rights reserved.
@@ -3383,7 +3595,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ------------------------------------------------------------------------------
-[55] libc 0.2.191 (LICENSE-MIT); libc, in Rust's library 0.2.189
+[70] libc 0.2.191 (LICENSE-MIT); libc, in Rust's library 0.2.189
     (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
@@ -3414,7 +3626,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[56] libz-rs-sys 0.6.9 (LICENSE); zlib-rs 0.6.9 (LICENSE)
+[71] libz-rs-sys 0.6.9 (LICENSE); zlib-rs 0.6.9 (LICENSE)
 ------------------------------------------------------------------------------
 
 (C) 2024 Trifecta Tech Foundation
@@ -3438,7 +3650,15 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 
 ------------------------------------------------------------------------------
-[57] miniz_oxide 0.8.9 (LICENSE); miniz_oxide 0.8.9 (LICENSE-MIT.md);
+[72] memchr 2.8.4 (COPYING)
+------------------------------------------------------------------------------
+
+This project is dual-licensed under the Unlicense and MIT licenses.
+
+You may use this code under the terms of either license.
+
+------------------------------------------------------------------------------
+[73] miniz_oxide 0.8.9 (LICENSE); miniz_oxide 0.8.9 (LICENSE-MIT.md);
     miniz_oxide, in Rust's library 0.9.1 (LICENSE); miniz_oxide, in Rust's
     library 0.9.1 (LICENSE-MIT.md)
 ------------------------------------------------------------------------------
@@ -3470,7 +3690,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[58] multiversion 0.8.1 (LICENSE-MIT)
+[74] multiversion 0.8.1 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright 2019 Caleb Zulawski
@@ -3482,37 +3702,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[59] num-traits 0.2.19 (LICENSE-MIT)
-------------------------------------------------------------------------------
-
-Copyright (c) 2014 The Rust Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-------------------------------------------------------------------------------
-[60] quick-error 2.0.1 (LICENSE-MIT)
+[75] quick-error 2.0.1 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2015 The quick-error Developers
@@ -3536,7 +3726,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[61] rayon 1.12.0 (LICENSE-MIT); rayon-core 1.13.0 (LICENSE-MIT)
+[76] rayon 1.12.0 (LICENSE-MIT); rayon-core 1.13.0 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2010 The Rust Project Developers
@@ -3566,7 +3756,141 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[62] ruzstd 0.9.1 (LICENSE)
+[77] read-fonts 0.47.0 (HarfBuzz); skrifa 0.50.0 (HarfBuzz)
+------------------------------------------------------------------------------
+
+HarfBuzz is licensed under the so-called "Old MIT" license.  Details follow.
+For parts of HarfBuzz that are licensed under different licenses see individual
+files names COPYING in subdirectories where applicable.
+
+Copyright © 2010-2022  Google, Inc.
+Copyright © 2015-2020  Ebrahim Byagowi
+Copyright © 2019,2020  Facebook, Inc.
+Copyright © 2012,2015  Mozilla Foundation
+Copyright © 2011  Codethink Limited
+Copyright © 2008,2010  Nokia Corporation and/or its subsidiary(-ies)
+Copyright © 2009  Keith Stribley
+Copyright © 2011  Martin Hosken and SIL International
+Copyright © 2007  Chris Wilson
+Copyright © 2005,2006,2020,2021,2022,2023  Behdad Esfahbod
+Copyright © 2004,2007,2008,2009,2010,2013,2021,2022,2023  Red Hat, Inc.
+Copyright © 1998-2005  David Turner and Werner Lemberg
+Copyright © 2016  Igalia S.L.
+Copyright © 2022  Matthias Clasen
+Copyright © 2018,2021  Khaled Hosny
+Copyright © 2018,2019,2020  Adobe, Inc
+Copyright © 2013-2015  Alexei Podtelezhnikov
+
+For full copyright notices consult the individual files in the package.
+
+
+Permission is hereby granted, without written agreement and without
+license or royalty fees, to use, copy, modify, and distribute this
+software and its documentation for any purpose, provided that the
+above copyright notice and the following two paragraphs appear in
+all copies of this software.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE TO ANY PARTY FOR
+DIRECT, INDIRECT, SPECIAL, INCIDENTAL, OR CONSEQUENTIAL DAMAGES
+ARISING OUT OF THE USE OF THIS SOFTWARE AND ITS DOCUMENTATION, EVEN
+IF THE COPYRIGHT HOLDER HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH
+DAMAGE.
+
+THE COPYRIGHT HOLDER SPECIFICALLY DISCLAIMS ANY WARRANTIES, INCLUDING,
+BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS FOR A PARTICULAR PURPOSE.  THE SOFTWARE PROVIDED HEREUNDER IS
+ON AN "AS IS" BASIS, AND THE COPYRIGHT HOLDER HAS NO OBLIGATION TO
+PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR MODIFICATIONS.
+
+------------------------------------------------------------------------------
+[78] read-fonts 0.47.0 (ttf-parser, by Yevhenii Reizner); svgtypes 0.16.2
+    (LICENSE-MIT)
+------------------------------------------------------------------------------
+
+Copyright (c) 2018 Yevhenii Reizner
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+------------------------------------------------------------------------------
+[79] read-fonts 0.47.0 (Skia, by Google); tiny-skia 0.12.0 (LICENSE);
+    tiny-skia-path 0.12.0 (LICENSE)
+------------------------------------------------------------------------------
+
+Copyright (c) 2011 Google Inc. All rights reserved.
+Copyright (c) 2020 Yevhenii Reizner All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+  * Redistributions of source code must retain the above copyright
+    notice, this list of conditions and the following disclaimer.
+
+  * Redistributions in binary form must reproduce the above copyright
+    notice, this list of conditions and the following disclaimer in
+    the documentation and/or other materials provided with the
+    distribution.
+
+  * Neither the name of the copyright holder nor the names of its
+    contributors may be used to endorse or promote products derived
+    from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+------------------------------------------------------------------------------
+[80] roxmltree 0.21.3 (LICENSE-MIT)
+------------------------------------------------------------------------------
+
+The MIT License (MIT)
+
+Copyright (c) 2018 Yevhenii Reizner
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------------
+[81] ruzstd 0.9.1 (LICENSE)
 ------------------------------------------------------------------------------
 
 MIT License
@@ -3592,7 +3916,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[63] simd-adler32 0.3.10 (LICENSE.md)
+[82] simd-adler32 0.3.10 (LICENSE.md)
 ------------------------------------------------------------------------------
 
 MIT License
@@ -3618,7 +3942,191 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[64] smallvec 1.16.6 (LICENSE-MIT)
+[83] siphasher 1.0.5 (COPYING)
+------------------------------------------------------------------------------
+
+Copyright 2012-2016 The Rust Project Developers.
+Copyright 2016-2026 Frank Denis.
+
+Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+<LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
+option.
+
+------------------------------------------------------------------------------
+[84] skrifa 0.50.0 (FreeType, by David Turner, Robert Wilhelm, Werner
+    Lemberg and others)
+------------------------------------------------------------------------------
+
+                    The FreeType Project LICENSE
+                    ----------------------------
+
+                            2006-Jan-27
+
+                    Copyright 1996-2002, 2006 by
+          David Turner, Robert Wilhelm, and Werner Lemberg
+
+
+
+Introduction
+============
+
+  The FreeType  Project is distributed in  several archive packages;
+  some of them may contain, in addition to the FreeType font engine,
+  various tools and  contributions which rely on, or  relate to, the
+  FreeType Project.
+
+  This  license applies  to all  files found  in such  packages, and
+  which do not  fall under their own explicit  license.  The license
+  affects  thus  the  FreeType   font  engine,  the  test  programs,
+  documentation and makefiles, at the very least.
+
+  This  license   was  inspired  by  the  BSD,   Artistic,  and  IJG
+  (Independent JPEG  Group) licenses, which  all encourage inclusion
+  and  use of  free  software in  commercial  and freeware  products
+  alike.  As a consequence, its main points are that:
+
+    o We don't promise that this software works. However, we will be
+      interested in any kind of bug reports. (`as is' distribution)
+
+    o You can  use this software for whatever you  want, in parts or
+      full form, without having to pay us. (`royalty-free' usage)
+
+    o You may not pretend that  you wrote this software.  If you use
+      it, or  only parts of it,  in a program,  you must acknowledge
+      somewhere  in  your  documentation  that  you  have  used  the
+      FreeType code. (`credits')
+
+  We  specifically  permit  and  encourage  the  inclusion  of  this
+  software, with  or without modifications,  in commercial products.
+  We  disclaim  all warranties  covering  The  FreeType Project  and
+  assume no liability related to The FreeType Project.
+
+
+  Finally,  many  people  asked  us  for  a  preferred  form  for  a
+  credit/disclaimer to use in compliance with this license.  We thus
+  encourage you to use the following text:
+
+   """
+    Portions of this software are copyright © <year> The FreeType
+    Project (https://freetype.org).  All rights reserved.
+   """
+
+  Please replace <year> with the value from the FreeType version you
+  actually use.
+
+
+Legal Terms
+===========
+
+0. Definitions
+--------------
+
+  Throughout this license,  the terms `package', `FreeType Project',
+  and  `FreeType  archive' refer  to  the  set  of files  originally
+  distributed  by the  authors  (David Turner,  Robert Wilhelm,  and
+  Werner Lemberg) as the `FreeType Project', be they named as alpha,
+  beta or final release.
+
+  `You' refers to  the licensee, or person using  the project, where
+  `using' is a generic term including compiling the project's source
+  code as  well as linking it  to form a  `program' or `executable'.
+  This  program is  referred to  as  `a program  using the  FreeType
+  engine'.
+
+  This  license applies  to all  files distributed  in  the original
+  FreeType  Project,   including  all  source   code,  binaries  and
+  documentation,  unless  otherwise  stated   in  the  file  in  its
+  original, unmodified form as  distributed in the original archive.
+  If you are  unsure whether or not a particular  file is covered by
+  this license, you must contact us to verify this.
+
+  The FreeType  Project is copyright (C) 1996-2000  by David Turner,
+  Robert Wilhelm, and Werner Lemberg.  All rights reserved except as
+  specified below.
+
+1. No Warranty
+--------------
+
+  THE FREETYPE PROJECT  IS PROVIDED `AS IS' WITHOUT  WARRANTY OF ANY
+  KIND, EITHER  EXPRESS OR IMPLIED,  INCLUDING, BUT NOT  LIMITED TO,
+  WARRANTIES  OF  MERCHANTABILITY   AND  FITNESS  FOR  A  PARTICULAR
+  PURPOSE.  IN NO EVENT WILL ANY OF THE AUTHORS OR COPYRIGHT HOLDERS
+  BE LIABLE  FOR ANY DAMAGES CAUSED  BY THE USE OR  THE INABILITY TO
+  USE, OF THE FREETYPE PROJECT.
+
+2. Redistribution
+-----------------
+
+  This  license  grants  a  worldwide, royalty-free,  perpetual  and
+  irrevocable right  and license to use,  execute, perform, compile,
+  display,  copy,   create  derivative  works   of,  distribute  and
+  sublicense the  FreeType Project (in  both source and  object code
+  forms)  and  derivative works  thereof  for  any  purpose; and  to
+  authorize others  to exercise  some or all  of the  rights granted
+  herein, subject to the following conditions:
+
+    o Redistribution of  source code  must retain this  license file
+      (`FTL.TXT') unaltered; any  additions, deletions or changes to
+      the original  files must be clearly  indicated in accompanying
+      documentation.   The  copyright   notices  of  the  unaltered,
+      original  files must  be  preserved in  all  copies of  source
+      files.
+
+    o Redistribution in binary form must provide a  disclaimer  that
+      states  that  the software is based in part of the work of the
+      FreeType Team,  in  the  distribution  documentation.  We also
+      encourage you to put an URL to the FreeType web page  in  your
+      documentation, though this isn't mandatory.
+
+  These conditions  apply to any  software derived from or  based on
+  the FreeType Project,  not just the unmodified files.   If you use
+  our work, you  must acknowledge us.  However, no  fee need be paid
+  to us.
+
+3. Advertising
+--------------
+
+  Neither the  FreeType authors and  contributors nor you  shall use
+  the name of the  other for commercial, advertising, or promotional
+  purposes without specific prior written permission.
+
+  We suggest,  but do not require, that  you use one or  more of the
+  following phrases to refer  to this software in your documentation
+  or advertising  materials: `FreeType Project',  `FreeType Engine',
+  `FreeType library', or `FreeType Distribution'.
+
+  As  you have  not signed  this license,  you are  not  required to
+  accept  it.   However,  as  the FreeType  Project  is  copyrighted
+  material, only  this license, or  another one contracted  with the
+  authors, grants you  the right to use, distribute,  and modify it.
+  Therefore,  by  using,  distributing,  or modifying  the  FreeType
+  Project, you indicate that you understand and accept all the terms
+  of this license.
+
+4. Contacts
+-----------
+
+  There are two mailing lists related to FreeType:
+
+    o freetype@nongnu.org
+
+      Discusses general use and applications of FreeType, as well as
+      future and  wanted additions to the  library and distribution.
+      If  you are looking  for support,  start in  this list  if you
+      haven't found anything to help you in the documentation.
+
+    o freetype-devel@nongnu.org
+
+      Discusses bugs,  as well  as engine internals,  design issues,
+      specific licenses, porting, etc.
+
+  Our home page can be found at
+
+    https://freetype.org
+
+------------------------------------------------------------------------------
+[85] smallvec 1.16.6 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2018 The Servo Project Developers
@@ -3648,7 +4156,61 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[65] target-features 0.1.6 (LICENSE-MIT)
+[86] stable_deref_trait 1.2.1 (LICENSE-MIT)
+------------------------------------------------------------------------------
+
+Copyright (c) 2017 Robert Grosse
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+[87] strict-num 0.1.1 (LICENSE)
+------------------------------------------------------------------------------
+
+Copyright (c) 2022 Yevhenii Reizner
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+------------------------------------------------------------------------------
+[88] target-features 0.1.6 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright 2022 Caleb Zulawski
@@ -3660,7 +4222,33 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[66] turbojpeg-sys 1.2.0 (Unlicense, the standard text)
+[89] tiny-skia 0.12.0 (wide, by Daniel Gee (Lokathor))
+------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2020 Daniel "Lokathor" Gee
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------------
+[90] turbojpeg-sys 1.2.0 (Unlicense, the standard text)
 ------------------------------------------------------------------------------
 
 This is free and unencumbered software released into the public domain.
@@ -3689,7 +4277,7 @@ OTHER DEALINGS IN THE SOFTWARE.
 For more information, please refer to <http://unlicense.org/>
 
 ------------------------------------------------------------------------------
-[67] twox-hash 2.1.5 (LICENSE.txt)
+[91] twox-hash 2.1.5 (LICENSE.txt)
 ------------------------------------------------------------------------------
 
 The MIT License (MIT)
@@ -3715,7 +4303,109 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[68] weezl 0.1.12 (LICENSE-MIT)
+[92] unicode-bidi 0.3.18 (COPYRIGHT)
+------------------------------------------------------------------------------
+
+This project is copyright 2015, The Servo Project Developers (given in the
+file AUTHORS).
+
+Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+http://www.apache.org/licenses/LICENSE-2.0> or the MIT license <LICENSE-MIT or
+http://opensource.org/licenses/MIT>, at your option. All files in the project
+carrying such notice may not be copied, modified, or distributed except
+according to those terms.
+
+------------------------------------------------------------------------------
+[93] unicode-bidi 0.3.18 (LICENSE-MIT); gimli, in Rust's library 0.34.0
+    (LICENSE-MIT)
+------------------------------------------------------------------------------
+
+Copyright (c) 2015 The Rust Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+[94] unicode-script 0.5.9 (LICENSE-MIT)
+------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2019 Manish Goregaokar
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+[95] unicode-vo 0.1.0 (LICENSE-MIT)
+------------------------------------------------------------------------------
+
+The MIT License (MIT)
+
+Copyright (c) 2018 Reizner Evgeniy
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------------
+[96] weezl 0.1.12 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 The MIT License (MIT)
@@ -3741,7 +4431,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[69] windows 0.101.0 (license-mit); windows-collections 0.101.0
+[97] windows 0.101.0 (license-mit); windows-collections 0.101.0
     (license-mit); windows-core 0.101.0 (license-mit); windows-future 0.101.0
     (license-mit); windows-link 0.101.0 (license-mit); windows-numerics
     0.101.0 (license-mit); windows-reference 0.101.0 (license-mit);
@@ -3773,7 +4463,84 @@ SOFTWARE.
     SOFTWARE
 
 ------------------------------------------------------------------------------
-[70] zerocopy 0.8.66 (LICENSE-MIT)
+[98] xmlwriter 0.1.0 (LICENSE)
+------------------------------------------------------------------------------
+
+The MIT License (MIT)
+
+Copyright (c) 2019 Reizner Evgeniy
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------------
+[99] yoke 0.8.4 (LICENSE); zerofrom 0.1.8 (LICENSE)
+------------------------------------------------------------------------------
+
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 2020-2024 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
+
+SPDX-License-Identifier: Unicode-3.0
+
+—
+
+Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
+ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
+
+------------------------------------------------------------------------------
+[100] zerocopy 0.8.66 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright 2023 The Fuchsia Authors
@@ -3803,7 +4570,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[71] zlib-rs 0.6.9 (zlib, by Jean-loup Gailly and Mark Adler)
+[101] zlib-rs 0.6.9 (zlib, by Jean-loup Gailly and Mark Adler)
 ------------------------------------------------------------------------------
 
 Copyright notice:
@@ -3830,7 +4597,7 @@ Copyright notice:
   jloup@gzip.org          madler@alumni.caltech.edu
 
 ------------------------------------------------------------------------------
-[72] zlib-rs 0.6.9 (tokio)
+[102] zlib-rs 0.6.9 (tokio)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2019 Tokio Contributors
@@ -3860,7 +4627,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[73] zune-core 0.4.12 (MIT, from LICENSE-MIT of zune-core 0.5.4);
+[103] zune-core 0.4.12 (MIT, from LICENSE-MIT of zune-core 0.5.4);
     zune-core 0.5.4 (LICENSE-MIT); zune-inflate 0.2.54 (MIT, from LICENSE-MIT
     of zune-core 0.5.4); zune-jpeg 0.4.21 (MIT, from LICENSE-MIT of zune-core
     0.5.4); zune-jpeg 0.5.15 (LICENSE-MIT)
@@ -3889,7 +4656,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[74] zune-inflate 0.2.54 (libdeflate, by Eric Biggers)
+[104] zune-inflate 0.2.54 (libdeflate, by Eric Biggers)
 ------------------------------------------------------------------------------
 
 Copyright 2016 Eric Biggers
@@ -3915,7 +4682,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[75] addr2line, in Rust's library 0.27.1 (LICENSE-MIT)
+[105] addr2line, in Rust's library 0.27.1 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2016-2018 The gimli Developers
@@ -3945,7 +4712,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[76] gdtoa, in the MinGW-w64 runtime 14.0.0 (gdtoa)
+[106] gdtoa, in the MinGW-w64 runtime 14.0.0 (gdtoa)
 ------------------------------------------------------------------------------
 
 The author of this software is David M. Gay.
@@ -4026,37 +4793,7 @@ ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
 THIS SOFTWARE.
 
 ------------------------------------------------------------------------------
-[77] gimli, in Rust's library 0.34.0 (LICENSE-MIT)
-------------------------------------------------------------------------------
-
-Copyright (c) 2015 The Rust Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-------------------------------------------------------------------------------
-[78] hashbrown, in Rust's library 0.17.1 (LICENSE-MIT)
+[107] hashbrown, in Rust's library 0.17.1 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2016 Amanieu d'Antras
@@ -4086,7 +4823,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[79] libstdc++ and libgcc GCC 16.2.0 (gcc-exception-3.1)
+[108] libstdc++ and libgcc GCC 16.2.0 (gcc-exception-3.1)
 ------------------------------------------------------------------------------
 
 GCC RUNTIME LIBRARY EXCEPTION
@@ -4163,7 +4900,7 @@ presumption that third-party software is unaffected by the copyleft
 requirements of the license of GCC.
 
 ------------------------------------------------------------------------------
-[80] libstdc++ and libgcc GCC 16.2.0 (gpl-3.0)
+[109] libstdc++ and libgcc GCC 16.2.0 (gpl-3.0)
 ------------------------------------------------------------------------------
 
                     GNU GENERAL PUBLIC LICENSE
@@ -4842,7 +5579,7 @@ Public License instead of this License.  But first, please read
 <http://www.gnu.org/philosophy/why-not-lgpl.html>.
 
 ------------------------------------------------------------------------------
-[81] libstdc++ and libgcc GCC 16.2.0 (stl-hp-sgi)
+[110] libstdc++ and libgcc GCC 16.2.0 (stl-hp-sgi)
 ------------------------------------------------------------------------------
 
 Copyright (c) 1996,1997
@@ -4869,7 +5606,7 @@ representations about the suitability of this software for any
 purpose.  It is provided "as is" without express or implied warranty.
 
 ------------------------------------------------------------------------------
-[82] MinGW-w64 runtime 14.0.0 (mingw-w64)
+[111] MinGW-w64 runtime 14.0.0 (mingw-w64)
 ------------------------------------------------------------------------------
 
 The files of the MinGW-w64 runtime that are placed in the public domain say:
@@ -5047,7 +5784,7 @@ TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[83] object, in Rust's library of 1.100.1 (LICENSE-MIT)
+[112] object, in Rust's library of 1.100.1 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2015 The Gimli Developers
@@ -5077,7 +5814,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[84] Rust's standard library 1.100.1 (MIT)
+[113] Rust's standard library 1.100.1 (MIT)
 ------------------------------------------------------------------------------
 
 MIT License
@@ -5091,7 +5828,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[85] Rust's standard library 1.100.1 (Unicode-3.0)
+[114] Rust's standard library 1.100.1 (Unicode-3.0)
 ------------------------------------------------------------------------------
 
 UNICODE LICENSE V3
@@ -5135,7 +5872,7 @@ dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
 ------------------------------------------------------------------------------
-[86] Rust's standard library 1.100.1 (LLVM-exception)
+[115] Rust's standard library 1.100.1 (LLVM-exception)
 ------------------------------------------------------------------------------
 
 ---- LLVM Exceptions to the Apache 2.0 License ----
@@ -5155,7 +5892,7 @@ authorization of the copyright holder.
    Software.
 
 ------------------------------------------------------------------------------
-[87] winpthreads 14.0.0 (winpthreads-mit)
+[116] winpthreads 14.0.0 (winpthreads-mit)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2011-2016 mingw-w64 project
@@ -5179,7 +5916,7 @@ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[88] winpthreads 14.0.0 (winpthreads-lockless)
+[117] winpthreads 14.0.0 (winpthreads-lockless)
 ------------------------------------------------------------------------------
 
 Parts of this library are derived by:

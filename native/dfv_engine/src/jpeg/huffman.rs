@@ -355,7 +355,7 @@ pub struct Scan {
     dc: [Option<Table>; 4],
     ac: [Option<Table>; 4],
     /// (frame index, DC table, AC table), in the scan's order.
-    comps: Vec<(usize, usize, usize)>,
+    pub(crate) comps: Vec<(usize, usize, usize)>,
     /// MCUs to a restart interval (0: none).
     restart: usize,
     /// Where the scan's data starts.
@@ -449,6 +449,44 @@ pub struct End {
 /// ended where it must, at a restart marker. [`End`] says how the last one
 /// ended (the damage verdict, decision 21).
 pub fn decode(data: &[u8], scan: &Scan, layout: &CoeffLayout, rows: &mut dyn CoeffRows) -> Result<End, Refused> {
+    decode_rows(data, scan, layout, &mut Walk::new(scan), 0..layout.mcu_y, rows)
+}
+
+/// How far a scan is read, between two MCU rows: all that the next goes by.
+#[derive(Clone, Copy)]
+pub(crate) struct Walk {
+    /// (`Bits`, but for the data)
+    pos: usize,
+    hold: u64,
+    n: u32,
+    pad: u32,
+    marker: Option<(usize, u8)>,
+    preds: [i32; 4],
+    /// MCUs left of the restart interval.
+    todo: usize,
+}
+
+impl Walk {
+    pub fn new(scan: &Scan) -> Walk {
+        Walk { pos: scan.start, hold: 0, n: 0, pad: 0, marker: None, preds: [0; 4], todo: scan.restart }
+    }
+
+    /// The place in the file.
+    pub fn at(&self) -> usize {
+        self.pos
+    }
+}
+
+/// `decode` for the MCU rows `which`, before the first of which `walk` stands;
+/// it is taken past the last. ([`End`] is that of the scan if they are its last.)
+pub(crate) fn decode_rows(
+    data: &[u8],
+    scan: &Scan,
+    layout: &CoeffLayout,
+    walk: &mut Walk,
+    which: std::ops::Range<usize>,
+    rows: &mut dyn CoeffRows,
+) -> Result<End, Refused> {
     let n = layout.components.len();
     if scan.comps.len() != n || scan.comps.iter().any(|c| c.0 >= n) {
         return Err("the scan does not hold every component");
@@ -462,13 +500,12 @@ pub fn decode(data: &[u8], scan: &Scan, layout: &CoeffLayout, rows: &mut dyn Coe
             (i, scan.dc[d].as_ref().unwrap(), scan.ac[a].as_ref().unwrap(), k.h, k.v)
         })
         .collect();
-    let mut preds = [0i32; 4];
-    let mut bits = Bits::new(data, scan.start);
+    let Walk { pos, hold, n: held, pad, marker, mut preds, mut todo } = *walk;
+    let mut bits = Bits { data, pos, hold, n: held, pad, marker };
     let (mcu_x, mcu_y) = (layout.mcu_x, layout.mcu_y);
     let total = mcu_x * mcu_y;
-    let mut todo = scan.restart;
-    let mut done = 0usize;
-    for row in 0..mcu_y {
+    let mut done = which.start * mcu_x;
+    for row in which {
         let out = rows.begin(row);
         for (i, buf) in out.iter().enumerate().take(n) {
             if buf.len() != layout.row_len(i) {
@@ -507,6 +544,7 @@ pub fn decode(data: &[u8], scan: &Scan, layout: &CoeffLayout, rows: &mut dyn Coe
             return Err("stopped");
         }
     }
+    *walk = Walk { pos: bits.pos, hold: bits.hold, n: bits.n, pad: bits.pad, marker: bits.marker, preds, todo };
     let (clean, at) = bits.last_end();
     let restart = if scan.restart > 0 { scan.restart as u64 } else { total as u64 };
     Ok(End { clean, at, mcus: total as u64, restart, start: scan.start })

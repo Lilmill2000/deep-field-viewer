@@ -6,7 +6,7 @@ Pillow, OpenCV, tifffile, libvips and brotli (P6-M1).
 They go to native/target/meta-made, with list.txt saying what each holds;
 tests/meta.rs (`other_writers`) reads them. What a library can't write here is
 left out, and said. The three blocks say the same in every file: maker, date,
-"An Artist", "A bridge", and a place in Newtown.
+"An Artist", "A bridge", and a place in Memphis.
 """
 import io
 import os
@@ -27,7 +27,7 @@ XMP = """<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>
 <x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
 <rdf:Description rdf:about="" xmlns:tiff="http://ns.adobe.com/tiff/1.0/" xmlns:exif="http://ns.adobe.com/exif/1.0/"
  xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" tiff:Orientation="6" tiff:Artist="An Artist"
- exif:GPSLatitude="51,8.968N" exif:GPSLongitude="10,2.939W" photoshop:City="Newtown"/>
+ exif:GPSLatitude="35,8.968N" exif:GPSLongitude="90,2.939W" photoshop:City="Memphis"/>
 </rdf:RDF></x:xmpmeta>
 <?xpacket end="w"?>""".encode()
 
@@ -35,7 +35,7 @@ XMP = """<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>
 def records():
     def one(number, value):
         return struct.pack(">BBBH", 0x1C, 2, number, len(value)) + value
-    return one(0, b"\0\4") + one(5, b"A bridge") + one(90, b"Newtown") + one(101, b"USA") + one(120, b"In the evening")
+    return one(0, b"\0\4") + one(5, b"A bridge") + one(90, b"Memphis") + one(101, b"USA") + one(120, b"In the evening")
 
 
 def resources():
@@ -47,7 +47,7 @@ def exif():
     e = Image.Exif()
     e[0x010F], e[0x0110], e[0x0112] = "Maker", "Model", 6
     e.get_ifd(0x8769).update({0x9003: "2026:06:01 20:15:30", 0x829A: 0.004, 0xA002: 60, 0xA003: 40})
-    e.get_ifd(0x8825).update({1: "N", 2: (51.0, 8.0, 58.1234), 3: "W", 4: (10.0, 2.0, 56.3412)})
+    e.get_ifd(0x8825).update({1: "N", 2: (35.0, 8.0, 58.1234), 3: "W", 4: (90.0, 2.0, 56.3412)})
     return e
 
 

@@ -18,11 +18,27 @@ pub fn title(name: Option<&str>) -> String {
     }
 }
 
+/// The key held for a command, by its name: `ctrl!()` in a string made by `concat!`.
+/// (What `Mods::ctrl` is, too.)
+#[cfg(not(target_os = "macos"))]
+macro_rules! ctrl {
+    () => {
+        "Ctrl"
+    };
+}
+#[cfg(target_os = "macos")]
+macro_rules! ctrl {
+    () => {
+        "Command"
+    };
+}
+pub(in crate::viewer) use ctrl;
+
 /// The canvas without a picture (597).
-pub const EMPTY_CANVAS: &str = "Open an image (Ctrl+O), or drop one here";
+pub const EMPTY_CANVAS: &str = concat!("Open an image (", ctrl!(), "+O), or drop one here");
 
 /// `VIEW_HINT` (52-53).
-pub const VIEW_HINT: &str = "Scroll to zoom  \u{b7}  drag to pan  \u{b7}  double-click for 100% / fit  \u{b7}  F fit, 1 = 100%  \u{b7}  C crop tool  \u{b7}  Ctrl+S save as another format  \u{b7}  PgUp / PgDn other images";
+pub const VIEW_HINT: &str = concat!("Scroll to zoom  \u{b7}  drag to pan  \u{b7}  double-click for 100% / fit  \u{b7}  F fit, 1 = 100%  \u{b7}  C crop tool  \u{b7}  ", ctrl!(), "+S save as another format  \u{b7}  PgUp / PgDn other images");
 
 /// 1861.
 pub fn opening(name: &str) -> String {
@@ -140,8 +156,8 @@ const SEPARATOR: Tool = Tool { text: None, tip: "", keys: &[], checkable: false,
 
 /// The toolbar, left to right (§6.5).
 pub const TOOLBAR: [Tool; 12] = [
-    button("Open\u{2026}", "Open an image (Ctrl+O)", &["Ctrl+O"], Act::Open),
-    button("Save as\u{2026}", "Save the whole image in another format (Ctrl+S)", &["Ctrl+S"], Act::SaveAs),
+    button("Open\u{2026}", concat!("Open an image (", ctrl!(), "+O)"), &[concat!(ctrl!(), "+O")], Act::Open),
+    button("Save as\u{2026}", concat!("Save the whole image in another format (", ctrl!(), "+S)"), &[concat!(ctrl!(), "+S")], Act::SaveAs),
     button("\u{25c0}", "Previous image in the folder (PgUp)", &["PgUp"], Act::Previous),
     button("\u{25b6}", "Next image in the folder (PgDown)", &["PgDown"], Act::Next),
     SEPARATOR,

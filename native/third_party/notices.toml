@@ -5,7 +5,7 @@
 #   [[looked_at]]   what the sources of a crate or library say beside its licence files, looked at by a person
 #   [[library]]     how each linked C or C++ library is listed, and which of its files are printed
 #   [[ported]]      code or data taken over into our own files
-#   [[not_ported]]  our files whose comments only sound like it
+#   [[not_ported]]  our files whose comments only sound like it (names), or that do what another program is seen to do (seen)
 #   [[runtime]]     what the C and C++ compilers add
 #   [[kind]]        what each less usual licence asks, and how that is met
 #   [[open]]        what must be settled before a release: printed by every run, an error with --release
@@ -357,8 +357,8 @@ say = "The length of a quadratic curve is after a page of malczak.linuxpl.com, w
 crate = "tiny-skia"
 words = ["from *Lokathor/wide*"]
 part = "wide, by Daniel Gee (Lokathor)"
-licence = "Zlib"
-say = "How it works on several numbers at once (src/wide) is based on it, changed."
+licence = "MIT"
+say = "How it works on several numbers at once (src/wide) is based on it, changed. (Its comments name the Zlib licence; the project gives the MIT licence too.)"
 texts = ["wide.txt"]
 
 [[looked_at]]
@@ -490,31 +490,37 @@ crate = "wayland-protocols-plasma"
 words = ["C code"]
 say = "The C file in its package is a test of KDE's that is not compiled."
 
+# Allowed, though it is under a copyleft licence alone (section 8.1), for the Linux window only: all of our source and our
+# build scripts are public, so anyone can put a changed one in its place (decided 2026-12-22, P6-R6b).
 [[looked_at]]
 crate = "wayland-protocols-plasma"
 words = ["GPL in *"]
 part = "Its descriptions of KDE's Wayland protocols (blur.xml is the one used)"
 licence = "LGPL-2.1-or-later"
 asks = "that whoever has the program can have this part's source and put a changed one in its place."
-met = "the names and numbers of the protocol are made from the description while the program is built; the description is in the package on crates.io, and the program's whole source is public, so it can be built with a changed one."
+met = "the names and numbers of the protocol are made from the description while the program is built; the description is in the package on crates.io, and all of the program's source and its build scripts are public, so anyone can put a changed one in its place."
 texts = ["lgpl-2.1.txt"]
 
+# Allowed, though it is under a copyleft licence alone (section 8.1), for the Linux window only: all of our source and our
+# build scripts are public, so anyone can put a changed one in its place (decided 2026-12-22, P6-R6b).
 [[looked_at]]
 crate = "wayland-protocols-misc"
 words = ["GPL in *"]
 part = "Its description of KDE's server-decoration protocol"
 licence = "LGPL-2.1-or-later"
 asks = "that whoever has the program can have this part's source and put a changed one in its place."
-met = "the names and numbers of the protocol are made from the description while the program is built; the description is in the package on crates.io, and the program's whole source is public, so it can be built with a changed one."
+met = "the names and numbers of the protocol are made from the description while the program is built; the description is in the package on crates.io, and all of the program's source and its build scripts are public, so anyone can put a changed one in its place."
 texts = ["lgpl-2.1.txt"]
 
+# Allowed, though it is under a copyleft licence alone (section 8.1), for the Linux window only: all of our source and our
+# build scripts are public, so anyone can put a changed one in its place (decided 2026-12-22, P6-R6b).
 [[looked_at]]
 crate = "sctk-adwaita"
 words = ["MPL in src/lib.rs"]
 part = "The outline of its title bar (src/lib.rs, after github.com's snui)"
 licence = "MPL-2.0"
 asks = "that whoever has the program is told where the source of these files is, and that changes to them stay under it."
-met = "the source is public: the package on crates.io, to which the page above leads, and what this program changes in it in the program's own source."
+met = "the source is public: the package on crates.io, to which the page above leads, and what this program changes in it in the program's own source; its build scripts are public too, so anyone can put a changed one in its place."
 texts = ["mpl-2.0.txt"]
 
 [[looked_at]]
@@ -631,22 +637,20 @@ files = ["dfv_engine/src/colour/*.rs"]
 texts = ["repo:dfv_engine/src/colour/LICENSE-LCMS2"]
 
 [[ported]]
-name = "libvips"
-version = "8.18.8"
-licence = "LGPL-2.1-or-later"
-page = "https://www.libvips.org"
-use = "How it turns a CMYK picture into sRGB (Inks in cmyk.rs), written again in Rust after its icc_transform.c, CMYK2XYZ.c, XYZ2scRGB.c, scRGB2sRGB.c and LabQ2sRGB.c. By John Cupitt and the libvips developers (each file says \"This file is part of VIPS\" and names no other holder)."
-files = ["dfv_engine/src/colour/cmyk.rs"]
-asks = "that this part stays under it and says so, with what was changed, and that whoever has the program can have its source and put a changed one in its place."
-met = "the program's whole source is public, so this part can be changed and the program built again; its text is here. Not met yet: that the file itself says its licence."
-texts = ["lgpl-2.1.txt"]
+name = "resvg"
+version = "0.51.0"
+licence = "MIT"
+page = "https://github.com/linebender/resvg"
+use = "How a drawing that usvg has read is drawn, changed so that a part of its rows can be drawn alone."
+files = ["dfv_engine/src/svg/draw.rs"]
+texts = ["repo:dfv_engine/vendor/usvg/LICENSE-MIT"]
 
 [[ported]]
 name = "Pillow"
 version = "13.0.0"
 licence = "MIT-CMU"
 page = "https://python-pillow.github.io"
-use = "Its readers of BMP, TGA, QOI, PNM, PCX, PSD, DDS, ICO, CUR and other rare kinds, and what it accepts and says, written again in Rust."
+use = "Its readers of BMP, TGA, QOI, PNM, PCX, PSD, DDS, ICO, CUR, SGI, Sun raster, MSP, DCX, XBM, XPM, ICNS, BLP, IM, Photo CD and other rare kinds, and what it accepts and says, written again in Rust."
 files = ["dfv_engine/src/small/*.rs", "dfv_engine/src/rare/*.rs", "dfv_engine/src/rare/legacy/*.rs", "dfv_engine/src/colour/cmyk.rs",
          "dfv_engine/src/colour/mod.rs", "dfv_engine/src/png/apng.rs",
          "dfv_engine/src/sniff.rs"]
@@ -752,8 +756,8 @@ name = "libpng"
 version = "1.6"
 licence = "Libpng"
 page = "http://www.libpng.org/pub/png/libpng.html"
-use = "Which colour profiles it refuses in a PNG file, written again in Rust after the checks in its png.c."
-files = ["dfv_engine/src/colour/mod.rs"]
+use = "Which colour profiles it refuses in a PNG file, and how it reads the chunk that holds one, written again in Rust after its png.c and pngrutil.c."
+files = ["dfv_engine/src/colour/mod.rs", "dfv_engine/src/png/mod.rs"]
 texts = ["libpng.txt"]
 
 [[ported]]
@@ -799,7 +803,7 @@ texts = ["srgb-profile.txt"]
 [[not_ported]]
 file = "dfv_engine/src/export/avif.rs"
 names = ["libheif"]
-why = "Which of libaom's settings Python's libheif is seen to give it, and BT.601's matrix with the rounding that gives the same bytes; the calls are libaom's own interface. The quality table is libavif's and is told above."
+why = "The values of libaom's settings are those libheif gives it, so that a file is Python's: read in its encoder_aom.cc, which was at hand as a reference only (PHASE5_DESIGN 9.D1), and checked against its files, as BT.601's matrix with the rounding that gives the same bytes was. Values alone: the calls are libaom's own interface, their order is aom_encoder.h's, and nothing of libheif's code is here. The quality table is libavif's and is told above."
 
 [[not_ported]]
 file = "dfv_engine/src/export/webp.rs"
@@ -819,7 +823,7 @@ why = "It is built with libwebp, which is linked, and its text is printed."
 [[not_ported]]
 file = "dfv_engine/src/export/mod.rs"
 names = ["Little CMS", "libvips"]
-why = "It calls the port in src/colour."
+why = "It calls the port of Little CMS in src/colour, and says where that is compared with libvips."
 
 [[not_ported]]
 file = "dfv_engine/src/clib/jxl.rs"
@@ -857,14 +861,103 @@ names = ["NumPy"]
 why = "The order of bytes."
 
 [[not_ported]]
-file = "dfv_engine/src/tiff/jpeg.rs"
-names = ["libvips"]
-why = "It says what is left to libvips."
-
-[[not_ported]]
 file = "dfv_engine/src/tiff/mod.rs"
 names = ["libvips"]
-why = "It says what is left to libvips."
+why = "It says what is left to the road that does what libvips does."
+
+# Every file of ours that names a program under a copyleft licence, read one by one on 2026-12-22 (P6-R6b, PHASE6_DESIGN
+# 9.6): does it do what that program is seen to do, or does it follow its source? None follows it. (seen: those programs.
+# It excuses nothing: a comment in these files that speaks of code ported from one of them is an error as in any other.)
+
+[[not_ported]]
+file = "dfv_engine/src/jpeg/rare.rs"
+seen = ["libvips"]
+why = "Our own calls of libjpeg-turbo. What libvips takes, warns of and gives up at (its 100 warnings, the shortest markers, its words) was found by giving it made files through pyvips."
+
+[[not_ported]]
+file = "dfv_engine/src/jpeg/segments.rs"
+seen = ["libvips"]
+why = "Which markers it reads and how many parts of a profile it joins, found on made files."
+
+[[not_ported]]
+file = "dfv_engine/src/jpeg/tail.rs"
+seen = ["libvips"]
+why = "libjpeg's own way of finding its place again after damage, and the number of warnings at which libvips stops, found by trying."
+
+[[not_ported]]
+files = ["dfv_engine/src/jpeg/parallel.rs", "dfv_engine/src/jpeg/turbo.rs", "dfv_engine/src/jpeg/whole.rs"]
+seen = ["libvips"]
+why = "They say what Python, which reads with libvips, shows and when."
+
+[[not_ported]]
+files = ["dfv_engine/src/png/mod.rs", "dfv_engine/src/png/apng.rs", "dfv_engine/src/png/rich.rs"]
+seen = ["libvips"]
+why = "Our own reader. What libvips makes of odd and damaged files was compared through pyvips; the rules for a profile's chunk are libpng's."
+
+[[not_ported]]
+file = "dfv_engine/src/tiff/vips.rs"
+seen = ["libvips"]
+why = "Our own reader of strips and tiles on all threads. How samples of each kind become 8-bit ones was found by comparing every pixel with libvips' pictures; each is a line of arithmetic."
+
+[[not_ported]]
+files = ["dfv_engine/src/tiff/jpeg.rs", "dfv_engine/src/tiff/libtiff.rs", "dfv_engine/src/tiff/mod.rs", "dfv_engine/src/tiff/strips.rs", "dfv_engine/src/tiff/whole.rs"]
+seen = ["libvips"]
+why = "They say which files are left to that road and what it answers; the rules themselves are libtiff's and tifffile's."
+
+[[not_ported]]
+files = ["dfv_engine/src/small/vips.rs", "dfv_engine/src/small/webp.rs", "dfv_engine/src/small/nsgif.rs", "dfv_engine/src/small/mod.rs", "dfv_engine/src/small/pil.rs", "dfv_engine/src/small/pnm.rs", "dfv_engine/src/small/heif.rs"]
+seen = ["libvips"]
+why = "What libvips takes and gives, tried with pyvips; what is ported there is libnsgif, libwebp and Pillow."
+
+[[not_ported]]
+files = ["dfv_engine/src/colour/mod.rs", "dfv_engine/src/colour/icc.rs", "dfv_engine/src/colour/lcms.rs", "dfv_engine/src/colour/pipe.rs"]
+seen = ["libvips"]
+why = "Which profiles it accepts, as pictures saved by it show, and which version of Little CMS it has; what is ported there is Little CMS and libpng."
+
+[[not_ported]]
+file = "dfv_engine/src/colour/cmyk.rs"
+seen = ["libvips"]
+why = "The way from inks to sRGB is worked out there from the published standards and Little CMS's way through a profile's tables; it names libvips as the program Python uses."
+
+[[not_ported]]
+files = ["dfv_engine/src/error.rs", "dfv_engine/src/messages.rs", "dfv_engine/src/planner.rs", "dfv_engine/src/reduced.rs", "dfv_engine/src/store.rs", "dfv_engine/src/export/formats.rs", "dfv_engine/src/export/mod.rs", "dfv_app/src/viewer/folder.rs"]
+seen = ["libvips"]
+why = "Names of readers and settings, as the Python program and its messages have them."
+
+[[not_ported]]
+files = ["src/affine.rs", "dfv_app/src/viewer/previews.rs"]
+seen = ["libvips"]
+why = "Published filters (Catmull and Rom's; Lanczos'); that the outside is black, and the settings of the saved preview, are what libvips shows."
+
+[[not_ported]]
+files = ["dfv_engine/src/meta/exif.rs", "dfv_engine/src/meta/holders.rs", "dfv_engine/src/meta/wrap.rs"]
+seen = ["libvips", "exiftool", "ImageMagick"]
+why = "File formats: where other programs put and look for Exif, XMP and ImageMagick's \"Raw profile type\" texts, as their files show."
+
+[[not_ported]]
+file = "dfv_engine/src/isobmff.rs"
+seen = ["libheif", "libvips"]
+why = "Our own reader of the boxes, after ISO/IEC 14496-12 and 23008-12. libheif's limits (1000 items, 32 extents, 100 boxes in one) and its answers were found on made files."
+
+[[not_ported]]
+files = ["dfv_engine/src/small/libheif.rs", "dfv_engine/src/small/heif.rs", "dfv_engine/src/small/mod.rs"]
+seen = ["libheif"]
+why = "It calls the libheif of the system it runs on, where there is one; nothing of it is in the program."
+
+[[not_ported]]
+file = "dfv_engine/src/kinds.rs"
+seen = ["dcraw"]
+why = "The name of a file type (image/x-dcraw)."
+
+[[not_ported]]
+file = "dfv_engine/src/rare/pam.rs"
+seen = ["Netpbm"]
+why = "The name of the PAM format, read after its description."
+
+[[not_ported]]
+files = ["dfv_app/src/viewer/app_events.rs", "dfv_app/src/viewer/app_input.rs", "dfv_app/src/viewer/arrows.rs", "dfv_app/src/viewer/chrome.rs", "dfv_app/src/viewer/fullscreen.rs", "dfv_app/src/viewer/placement.rs", "dfv_app/src/viewer/text.rs", "dfv_app/src/viewer/view.rs", "dfv_app/src/viewer/win32.rs", "dfv_app/src/viewer/words.rs", "dfv_app/src/viewer/tools/dialog.rs", "dfv_app/src/viewer/tools/panel.rs", "dfv_app/src/viewer/ui/combo.rs", "dfv_app/src/viewer/ui/edit.rs", "dfv_app/src/viewer/ui/focus.rs", "dfv_app/src/viewer/ui/host.rs", "dfv_app/src/viewer/ui/slider.rs"]
+seen = ["Qt"]
+why = "How the Python program's window looks and answers, measured on it or tried in it, so that ours does the same."
 
 # --- What the C and C++ compilers add ------------------------------------------------------------------------------------
 
@@ -1017,26 +1110,9 @@ met = "how stands in the entry of each part."
 # --- To settle before a release ----------------------------------------------------------------------------------------------
 
 [[open]]
-file = "dfv_engine/src/colour/cmyk.rs"
-holds = "`Inks` is a port of that road from libvips"
-what = "dfv_engine/src/colour/cmyk.rs: Inks was written after libvips' source, which is under the LGPL 2.1 or later and no other licence (section 8.1: no copyleft-only part). Either write it again from the published rules alone (Bradford's matrix, IEC 61966-2-1), without libvips' source, or keep it, with libvips' holders, licence and the changes named at the top of the file."
-
-[[open]]
-file = "dfv_app/src/viewer/startup.rs"
-holds = "Qt's closed-hand cursor shape"
-what = "dfv_app/src/viewer/startup.rs: CLOSED_HAND is Qt's own cursor bitmap, copied. Qt is offered under the LGPL 3, the GPL or a commercial licence (rule 0.6: no commercial dual licence). Draw a hand of our own."
-
-[[open]]
 what = "flashraw's source is compared once more with LibRaw's and RawSpeed's before the release, as its versions before 0.3.0 followed LGPL code closely (section 5.2, rule 9), and the outcome is written down beside these texts. Neither source is on this PC. Its camera table (flashraw-camera-db, data/cameras.json) belongs to that: its README says that values no picture file could confirm \"are kept as stored\", and not where they come from."
 
 [[open]]
-crate = "wayland-protocols-plasma"
-what = "wayland-protocols-plasma holds protocol descriptions under the LGPL 2.1 or later alone, though its Cargo.toml says MIT (section 8.1: no copyleft-only part). Decide: allow it for Linux as its entry explains, or build winit without it."
-
-[[open]]
-crate = "wayland-protocols-misc"
-what = "wayland-protocols-misc holds KDE's server-decoration.xml, under the LGPL 2.1 or later alone, though its Cargo.toml says MIT. As for wayland-protocols-plasma: allow it for Linux as its entry explains, or build the window without it."
-
-[[open]]
-crate = "sctk-adwaita"
-what = "sctk-adwaita's src/lib.rs says of its title bar's outline that it should be under the MPL 2.0, though its Cargo.toml says MIT (section 8.1: no copyleft-only part). Decide: allow it for Linux as its entry explains, or draw the title bar ourselves."
+file = "dfv_engine/src/rare/legacy/xpm.rs"
+holds = "X11's colours (its rgb.txt)"
+what = "dfv_engine/src/rare/legacy/x11_colours.txt holds the names and values of X.Org's rgb.txt (1.3, as Ubuntu's x11-common 7.7 has it), in an order of our own, and nine more of CSS. The package names no licence for that file, and its project's text isn't on this PC. Fetch the licence of X.Org's rgb and print it, or write down that a list of names and numbers needs none."

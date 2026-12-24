@@ -6,7 +6,9 @@
 //! itself: run those from the thread that called `load`.
 
 use std::any::Any;
+use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -245,6 +247,40 @@ where
     run_ordered(order.len(), Some(order), workers, cancel, f)
 }
 
+thread_local! {
+    /// What stops the tasks of which this thread does one.
+    static STOP: Cell<Option<NonNull<AtomicI32>>> = const { Cell::new(None) };
+}
+
+/// Run `work`, a part of a task, with the flag that stops the tasks: for one
+/// that takes long by itself.
+pub(crate) fn with_stop<T>(work: impl FnOnce(&AtomicI32) -> T) -> T {
+    let never = AtomicI32::new(0);
+    match STOP.get() {
+        // SAFETY: `run_ordered`, which this thread is in, borrows it, and takes it away before it ends.
+        Some(stop) => work(unsafe { stop.as_ref() }),
+        None => work(&never),
+    }
+}
+
+/// Run `work`, which asks `stopped()`, on this thread, to be stopped by `stop`.
+pub(crate) fn stopping<T>(stop: &AtomicI32, work: impl FnOnce() -> T) -> T {
+    /// (Put back though `work` panics: `stop` is only borrowed.)
+    struct Was(Option<NonNull<AtomicI32>>);
+    impl Drop for Was {
+        fn drop(&mut self) {
+            STOP.set(self.0);
+        }
+    }
+    let _was = Was(STOP.replace(Some(NonNull::from(stop))));
+    work()
+}
+
+/// Whether the tasks of which this thread does one are to stop.
+pub(crate) fn stopped() -> bool {
+    with_stop(|stop| stop.load(Ordering::Relaxed) != 0)
+}
+
 fn run_ordered<F>(n: usize, order: Option<&[usize]>, workers: usize, cancel: &AtomicI32, f: F) -> Result<(), Error>
 where
     F: Fn(usize) -> Result<(), Error> + Sync,
@@ -273,10 +309,12 @@ where
             }
             continue;
         }
+        let was = STOP.replace(Some(NonNull::from(cancel)));
         let result = match catch_unwind(AssertUnwindSafe(|| f(i))) {
             Ok(r) => r,
             Err(panic) => Err(panic_error(panic)),
         };
+        STOP.set(was);
         match result {
             Ok(()) => {
                 done.fetch_add(1, Ordering::Relaxed);
@@ -316,6 +354,31 @@ mod tests {
     use crate::ErrorKind;
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
+
+    #[test]
+    fn a_task_can_ask_whether_to_stop() {
+        assert!(!stopped());
+        let (outer, inner) = (AtomicI32::new(0), AtomicI32::new(0));
+        run_tasks(3, 1, &outer, |i| {
+            assert!(!stopped(), "{i}");
+            // (Tasks in a task have a flag of their own.)
+            let end = run_tasks(2, 1, &inner, |k| {
+                inner.store(1, Ordering::Relaxed);
+                assert!(stopped() && k == 0);
+                Ok(())
+            });
+            assert!(end.is_err() && !stopped());
+            inner.store(0, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+        let end = run_tasks(1, 1, &outer, |_| {
+            outer.store(1, Ordering::Relaxed);
+            if stopped() { Err(Error::cancelled()) } else { Ok(()) }
+        });
+        assert_eq!(end.unwrap_err().kind, crate::ErrorKind::Cancelled);
+        assert!(!stopped());
+    }
 
     #[test]
     fn workers_follow_the_work() {

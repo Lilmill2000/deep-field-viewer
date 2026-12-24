@@ -274,7 +274,7 @@ impl Job<'_> {
 
         let ram = self.gate.memory();
         let takes = |f: &Facts| needs(&self.batch.each, f, self.cores, self.order.len() - self.ended.load(Ordering::Relaxed));
-        let (mut opened, wants) = match Store::look(&p.path, Budget { ram, workers: 2 }) {
+        let (mut opened, wants) = match Store::look_how(&p.path, Budget { ram, workers: 2 }, cmd_convert::opening(&c)) {
             Ok(Look::Opened(store)) => {
                 let wants = takes(&Facts::of(&store));
                 (Some(*store).filter(|_| wants.threads <= 2), wants)
@@ -329,8 +329,9 @@ impl Line {
     /// Put `text` in the place of the last one.
     fn show(&mut self, text: &str) {
         if let Some((at, long)) = &mut self.shown {
-            let mut err = std::io::stderr().lock();
-            let _ = write!(err, "\r{text:0$}\r", *long).and_then(|_| err.flush());
+            // (In one piece: `write!` gives the console each blank by itself, and
+            // 30 of them took up to 0.7 s on a full PC, one write 0.06.)
+            let _ = std::io::stderr().write_all(format!("\r{text:0$}\r", *long).as_bytes());
             (*at, *long) = (Instant::now(), text.chars().count());
         }
     }

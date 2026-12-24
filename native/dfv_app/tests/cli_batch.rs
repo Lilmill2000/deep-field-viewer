@@ -4,10 +4,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
-#[path = "../../dfv_engine/tests/common/tries.rs"]
-mod tries;
-
 const APP: &str = env!("CARGO_BIN_EXE_dfv_app");
 
 /// A scratch folder of its own for each test.
@@ -298,7 +294,7 @@ fn stopped(name: &str, args: &[&str], says: &str) {
         assert!(began.elapsed() < Duration::from_secs(60) && child.try_wait().unwrap().is_none(), "no .part seen");
     }
     if !stop(child.id()) {
-        println!("no console to press Ctrl+Break on: skipped");
+        eprintln!("not tested: no console to press Ctrl+Break on");
         let _ = child.kill();
         return;
     }
@@ -323,11 +319,9 @@ fn ctrl_c_while_it_looks() {
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut child, 0x200); // CREATE_NEW_PROCESS_GROUP
     let mut child = child.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    let heard = listens(&mut child);
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(700));
     assert!(child.try_wait().unwrap().is_none(), "it is through already");
-    if !heard || !stop(child.id()) {
-        println!("no console to press Ctrl+Break on: skipped");
+    if !stop(child.id()) {
         let _ = child.kill();
         return;
     }
@@ -355,28 +349,13 @@ fn a_pipe_and_a_second_ctrl_c() {
     let (code, _, err) = run(&dir, &["in/b.ppm", "--to", "png", "--out", "o"]);
     assert_eq!(code, 1);
     assert!(err.contains("Can't open b.ppm"), "{err}");
-    // (A machine that stalls gives it the first signal so late that the second is no second one:
-    // another try. This test stood still for 15 minutes once, as the time of day was set back.)
-    tries::one_of_five("a second Ctrl+C", || {
-        let mut child = convert(&dir, &["@in/b.ppm", "--to", "png", "--out", "o"]).spawn().unwrap();
-        assert!(listens(&mut child));
-        for _ in 0..2 {
-            std::thread::sleep(Duration::from_millis(700));
-            assert!(child.try_wait().unwrap().is_none());
-            assert!(stop(child.id()));
-        }
-        let pressed = Instant::now();
-        while child.try_wait().unwrap().is_none() {
-            if pressed.elapsed() > Duration::from_secs(5) {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                return Err("still there after 5 s".into());
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(child.wait().unwrap().signal(), Some(2));
-        Ok(())
-    });
+    let mut child = convert(&dir, &["@in/b.ppm", "--to", "png", "--out", "o"]).spawn().unwrap();
+    for _ in 0..2 {
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(stop(child.id()));
+    }
+    assert_eq!(child.wait().unwrap().signal(), Some(2));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -431,25 +410,104 @@ fn a_file_of_several_pictures_is_not_saved_over() {
     std::fs::copy(jxl, dir.join("in/moves.jxl")).expect("dfv_engine/tests/fixtures/make.py makes it");
 
     let all: Vec<(String, Vec<u8>)> = below(&dir.join("in")).into_iter().map(|f| (f.clone(), std::fs::read(dir.join("in").join(f)).unwrap())).collect();
-    for (to, kept, saved) in [("tiff", vec!["after small.tif", "pages.tif"], 2), ("png", vec!["moves.png"], 0), ("jxl", vec!["moves.jxl"], 0)] {
+    for (to, kept, saved, why) in [
+        ("tiff", vec!["after small.tif", "pages.tif"], 2, "The file has 2 pages, and only one would be kept."),
+        ("png", vec!["moves.png"], 0, "The file holds several pictures"),
+        ("jxl", vec!["moves.jxl"], 0, "The file holds several pictures"),
+    ] {
         let ext = if to == "tiff" { "tif" } else { to };
         let (code, out, err) = run(&dir, &[&format!("in/*.{ext}"), "--to", to, "--out", "in", "--if-exists", "replace"]);
         assert_eq!(code, 1, "{out}{err}");
         assert!(saved == 0 || out.starts_with(&format!("Saved {saved} pictures")), "{out}");
         for (name, was) in &all {
             if kept.contains(&name.as_str()) {
-                assert!(err.contains(&format!("Couldn't save {name}:\n  The file holds several pictures")), "{err}");
+                assert!(err.contains(&format!("Couldn't save {name}:\n  {why}")), "{err}");
                 assert!(std::fs::read(dir.join("in").join(name)).unwrap() == *was, "{name}");
                 // One alone, and under another name.
                 let path = format!("in/{name}");
                 let (code, _, err) = run(&dir, &[&path, &path]);
-                assert!(code == 1 && err.contains("The file holds several pictures"), "{err}");
+                assert!(code == 1 && err.contains(why), "{err}");
                 assert!(std::fs::read(dir.join(&path)).unwrap() == *was, "{name}");
                 assert_eq!(run(&dir, &[&path, &format!("new.{ext}")]).0, 0);
             }
         }
     }
     assert_eq!(below(&dir.join("in")).len(), all.len());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Nor is one that holds a mask, or a small second picture that is no page: a save
+/// would throw it away.
+#[test]
+fn a_mask_is_not_saved_over_either() {
+    let dir = scratch("mask");
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    let (large, small) = (vec![90u8; 40 * 32 * 3], vec![20u8; 10 * 8 * 3]);
+    let page = |subfile| (subfile, 40, 32, false, 1, &large[..]);
+    let tiny = |subfile| (subfile, 10, 8, false, 1, &small[..]);
+    let files = [
+        ("mask.tif", tiff(&[page(0), page(4)]), true),
+        ("mask of a copy.tif", tiff(&[page(0), tiny(1), tiny(5), tiny(4)]), true),
+        ("small second.tif", tiff(&[page(0), tiny(0)]), true),
+        ("copies and a mask.tif", tiff(&[tiny(1), tiny(4)]), true),
+        ("copies.tif", tiff(&[page(0), tiny(1), tiny(5)]), false),
+        ("nothing but copies.tif", tiff(&[page(1), tiny(1)]), false),
+    ];
+    for (name, file, kept) in &files {
+        let path = format!("in/{name}");
+        std::fs::write(dir.join(&path), file).unwrap();
+        let (code, _, err) = run(&dir, &[&path, "new.tif"]);
+        assert_eq!((code, err.as_str()), (0, ""), "{name}");
+        let (code, _, err) = run(&dir, &[&path, &path]);
+        let same = std::fs::read(dir.join(&path)).unwrap() == *file;
+        let told = err.contains("The file holds another picture beside this one (a mask, or a small second picture), and it would be lost.");
+        assert_eq!((code == 1, told, same), (*kept, *kept, *kept), "{name}: {err}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `--page`, of one file and of many, and what `info` says of pages.
+#[test]
+fn a_page_of_a_tiff() {
+    let dir = scratch("page");
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    let grey = |level: u8, w: usize, h: usize| vec![level; w * h * 3];
+    let (a, b, c) = (grey(10, 5, 4), grey(90, 6, 3), grey(200, 6, 3));
+    let pages = tiff(&[(0, 5, 4, false, 1, &a), (1, 5, 4, false, 1, &a), (0, 6, 3, false, 1, &b), (0, 6, 3, false, 1, &c)]);
+    std::fs::write(dir.join("in/pages.tif"), &pages).unwrap();
+    std::fs::write(dir.join("in/one.tif"), tiff(&[(0, 5, 4, false, 1, &a)])).unwrap();
+    let ppm = |name: &str| std::fs::read(dir.join(name)).unwrap();
+    let (first, second, third) = ([&b"P6\n5 4\n255\n"[..], &a].concat(), [&b"P6\n6 3\n255\n"[..], &b].concat(), [&b"P6\n6 3\n255\n"[..], &c].concat());
+
+    // Without a wish the first is saved, and that there are more is said.
+    let (code, _, err) = run(&dir, &["in/pages.tif", "p0.ppm"]);
+    assert_eq!((code, err.as_str()), (0, "Note: The file has 3 pages, and the first is saved. --page saves another.\n"));
+    assert!(ppm("p0.ppm") == first);
+    for (n, want) in [("1", &first), ("2", &second), ("3", &third)] {
+        let (code, _, err) = run(&dir, &["in/pages.tif", "p.ppm", "--page", n]);
+        assert_eq!((code, err.as_str()), (0, ""), "page {n}");
+        assert!(ppm("p.ppm") == *want, "page {n}");
+    }
+    let (code, _, err) = run(&dir, &["in/pages.tif", "p4.ppm", "--page", "4"]);
+    assert!(code == 1 && err.contains("This file has no page 4: it ends with page 3."), "{code} {err}");
+    // Over itself no page may stay alone.
+    let (code, _, err) = run(&dir, &["in/pages.tif", "in/pages.tif", "--page", "2"]);
+    assert!(code == 1 && err.contains("The file has 3 pages, and only one would be kept."), "{code} {err}");
+    assert!(ppm("in/pages.tif") == pages);
+
+    // Of many: the second of each that has one.
+    let (code, out, err) = run(&dir, &["in", "--to", "ppm", "--out", "out", "--page", "2"]);
+    assert!(code == 1 && out.starts_with("Saved 1 picture"), "{out}{err}");
+    assert!(err.contains("Can't open one.tif:\n  This file has no page 2"), "{err}");
+    assert_eq!(below(&dir.join("out")), ["pages.ppm"]);
+    assert!(ppm("out/pages.ppm") == second);
+
+    let info = |more: &[&str]| said(Command::new(APP).arg("info").args(more).current_dir(&dir).stdin(Stdio::null()).output().unwrap()).1;
+    assert!(info(&["in/pages.tif"]).contains("\npages: 3: 1, 5 x 4 px; 2 to 3, each 6 x 3 px\n"), "{}", info(&["in/pages.tif"]));
+    assert!(info(&["in/pages.tif", "--json"]).contains(
+        r#""pages":3,"page_sizes":[{"from":1,"to":1,"width":5,"height":4},{"from":2,"to":3,"width":6,"height":3}]"#
+    ), "{}", info(&["in/pages.tif", "--json"]));
+    assert!(!info(&["in/one.tif"]).contains("pages") && info(&["in/one.tif", "--json"]).contains("\"pages\":1}"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -641,48 +699,6 @@ fn names_as_files_not_as_text() {
     let cut = &long[..249];
     assert_eq!(below(&dir.join("l")), [format!("{cut}-2.png"), format!("{cut}-3.png"), format!("{long}.png"), format!("{long}.tif")]);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Waits until the program is there to be told to stop: before that nothing of
-/// Ctrl+C reaches it on Windows, and elsewhere it would just end. (A busy
-/// machine takes a second and more to start one.) False: there is no console.
-fn listens(child: &mut std::process::Child) -> bool {
-    let began = Instant::now();
-    loop {
-        match hears(child.id()) {
-            // (Should macOS' ps not tell, five seconds are long enough.)
-            Some(false) if cfg!(target_os = "macos") && began.elapsed() > Duration::from_secs(5) => return true,
-            Some(false) => assert!(began.elapsed() < Duration::from_secs(60) && child.try_wait().unwrap().is_none(), "it never listened"),
-            there => return there.is_some(),
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// Whether it is on our console; None: we have none.
-#[cfg(windows)]
-fn hears(process: u32) -> Option<bool> {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetConsoleProcessList(list: *mut u32, room: u32) -> u32;
-    }
-    let mut list = [0u32; 4096];
-    // SAFETY: a plain Win32 call that writes no more than there is room for.
-    let n = unsafe { GetConsoleProcessList(list.as_mut_ptr(), list.len() as u32) };
-    (n > 0).then(|| list.contains(&process))
-}
-
-/// Whether it takes care of SIGINT itself.
-#[cfg(unix)]
-fn hears(process: u32) -> Option<bool> {
-    let told = if cfg!(target_os = "linux") {
-        let status = std::fs::read_to_string(format!("/proc/{process}/status")).unwrap_or_default();
-        status.lines().find_map(|l| l.strip_prefix("SigCgt:")).unwrap_or_default().to_string()
-    } else {
-        let out = Command::new("ps").args(["-o", "caught=", "-p", &process.to_string()]).output().unwrap();
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    };
-    Some(u64::from_str_radix(told.trim(), 16).is_ok_and(|signals| signals & 1 << (2 - 1) != 0))
 }
 
 #[cfg(windows)]

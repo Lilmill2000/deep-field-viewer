@@ -202,10 +202,11 @@ pub(super) fn falling(rx: u32, ry: u32, rz: u32) -> [u32; 3] {
 /// Between the four nodes on the way through a cell, by the rests from the
 /// greatest to the least: LittleCMS's (v1 - v0) w1 + (v2 - v1) w2 +
 /// (v3 - v2) w3 in C's int arithmetic, which it lets wrap; gathered by node.
+/// `N` numbers a node: four, or those of two nodes at once (`cmyk.rs`).
 #[inline(always)]
-pub(super) fn blend([v0, v1, v2, v3]: [&[u16; 4]; 4], [w1, w2, w3]: [u32; 3]) -> [u32; 4] {
-    let mut out = [0u32; 4];
-    for c in 0..4 {
+pub(super) fn blend<const N: usize>([v0, v1, v2, v3]: [&[u16; N]; 4], [w1, w2, w3]: [u32; 3]) -> [u32; N] {
+    let mut out = [0u32; N];
+    for c in 0..N {
         let rest = (v1[c] as u32)
             .wrapping_mul(w1 - w2)
             .wrapping_add((v2[c] as u32).wrapping_mul(w2 - w3))

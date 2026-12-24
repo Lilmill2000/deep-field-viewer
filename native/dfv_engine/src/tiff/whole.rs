@@ -1,7 +1,7 @@
 //! `_plan_whole_tiff` (imaging.py:1041-1115; T15): the last word on TIFFs
 //! that `_tiff_plan` leaves and libvips can't read (Python's planner runs
 //! `_plan_vips` first, so this is only reached when `_vips_ok` is false).
-//! The whole first page is decoded at open, whatever its layout (planes
+//! The whole page is decoded at open, whatever its layout (planes
 //! stored apart, a picture stored turned, one giant strip), and brought to
 //! 8-bit RGB as Python does: palette through its colour map, MinIsWhite
 //! turned over, CMYK the plain way, YCbCr samples as they are, the rest
@@ -25,9 +25,12 @@ use std::sync::atomic::AtomicI32;
 use std::sync::Mutex;
 
 use super::ifd::{FileSource, Ifd, Numbers};
+use super::lab::{self, Lab};
 use super::samples::{self, Convert, Dtype, Num};
+use super::scale::Scale;
+use super::strips::Codec;
 use super::jpeg::{self as tiff_jpeg, Colour, Fit};
-use super::{compression_name, contiguous, depth_words, facts, sample_step, spec_for, tone, Page, Pieces, Spec};
+use super::{compression_name, contiguous, depth_words, facts, sample_step, spec_for, Page, Pieces, Spec, Told};
 use crate::budget::Budget;
 use crate::error::Error;
 use crate::mapped::Mapped;
@@ -62,9 +65,13 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
     let f = facts(p);
     let bits = p.bits.unwrap_or(0);
     let (w, h, spp) = (p.width, p.height, p.spp);
-    let Some(dt) = f.dtype.filter(|_| spp >= f.colours && matches!(p.photometric, 0 | 1 | 2 | 3 | 5 | 6)) else {
+    let Some(dt) = f.dtype.filter(|_| spp >= f.colours && matches!(p.photometric, 0..=3 | 5 | 6 | 8..=10)) else {
         return Err(Refused::Fails("this TIFF's colour model is not one tifffile's pixels can be shown from".into()));
     };
+    let lab = Lab::of(src, ifd, p, dt).map_err(|e| Refused::Error(Error::value(e.to_string())))?;
+    if lab.is_none() && lab::is_lab(p.photometric) {
+        return Err(Refused::Fails(format!("its CIELab has {spp} samples of {bits} bits a pixel")));
+    }
     if p.imagedepth != 1 {
         return Err(Refused::Later("its page is a stack of pictures (ImageDepth)".into()));
     }
@@ -92,7 +99,7 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
     // another when they are gone), what the stretch looks at, and each worker's
     // piece, twice where its samples are packed: as many as there is room for.
     // (Three samples of a byte give way to their colours one row after the other.)
-    let in_place = native == 3 && !matches!(p.photometric, 3 | 5);
+    let in_place = native == 3 && !matches!(p.photometric, 3 | 5 | 8..=10);
     let picture = w as u128 * h as u128 * if in_place && f.turn == 1 { 3 } else { native + 3 };
     let piece = super::piece_bytes(p).1.saturating_mul(2).max(1);
     let room = (budget.ram as u128).saturating_sub(picture) / piece;
@@ -105,7 +112,7 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
     let jpeg = if matches!(p.compression, 6 | 7) { Some(jpeg_pieces(src, ifd, p, planes, bits, dt)?) } else { None };
     let spec = match &jpeg {
         Some(j) => Spec {
-            codec: super::strips::Codec::Jpeg,
+            codec: Codec::Jpeg,
             dtype: Dtype::U8,
             bits: 8,
             spp: j.bands as usize,
@@ -179,8 +186,11 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
         across: across as u32,
         tiled: p.tiled(),
         spec,
+        told: Told::default(),
     };
-    let workers = if spec.codec == super::strips::Codec::Lzma {
+    let workers = if let Codec::Picture(of) = spec.codec {
+        workers.min((budget.ram as u128).saturating_sub(picture) / piece.saturating_add(of.memory() as u128)).max(1)
+    } else if spec.codec == Codec::Lzma {
         pieces.dictionaries(budget, 3)?;
         workers.min((budget.ram as u128).saturating_sub(picture) / piece.saturating_add(pieces.spec.lzma.each as u128)).max(1)
     } else {
@@ -188,7 +198,7 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
     };
     let (w, h, spp) = (w as usize, h as usize, spp as usize);
     let mut raw = alloc(w * h * spp * dt.size)?;
-    let short = decode_all(&pieces, jpeg.as_ref(), planes as usize, per_plane as usize, &mut raw, spp, workers as usize)?;
+    let short = decode_all(&pieces, jpeg.as_ref(), planes as usize, per_plane as usize, &mut raw, spp, (workers as usize, budget.workers))?;
 
     // Bring the samples to 8-bit RGB (imaging.py:1080-1105).
     let mut dt = dt;
@@ -240,19 +250,28 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
             }
         }
         header.icc = None; // a CMYK profile no longer describes these pixels
+    } else if let Some(lab) = lab {
+        let bands: Vec<Mutex<&mut [u8]>> = stored.chunks_mut(BAND as usize * w * 3).map(Mutex::new).collect();
+        run_tasks(bands.len(), budget.workers, &AtomicI32::new(0), |b| {
+            let mut out = bands[b].lock().unwrap_or_else(|p| p.into_inner());
+            for (s, d) in raw[b * BAND as usize * row_in..].chunks_exact(row_in).zip(out.chunks_exact_mut(w * 3)) {
+                lab.flat(s, d);
+            }
+            Ok(())
+        })?;
+        drop(bands);
+        header.icc = None; // (as above)
     } else {
         let stretch = if wide {
+            let scale = Scale { dt, colours, alpha, premultiplied: f.premultiplied };
             let step = sample_step(h as u64, w as u64, colours as u64);
             let mut sample = Vec::new();
             for y in (0..h).step_by(step) {
-                for x in (0..w).step_by(step) {
-                    for c in 0..colours {
-                        let at = ((y * w + x) * spp + c) * dt.size;
-                        sample.push(samples::value(dt, &raw[at..at + dt.size]));
-                    }
+                for px in raw[y * row_in..][..row_in].chunks_exact(spp * dt.size).step_by(step) {
+                    scale.take(px, &mut sample);
                 }
             }
-            Some(tone::tiff_stretch(sample, dt))
+            Some(scale.stretch(&sample, budget.workers)?)
         } else {
             None
         };
@@ -396,7 +415,7 @@ fn decode_all(
     per_plane: usize,
     raw: &mut [u8],
     spp: usize,
-    workers: usize,
+    (workers, all): (usize, usize),
 ) -> Result<bool, Refused> {
     let spec: Spec = pieces.spec;
     let short = std::sync::atomic::AtomicBool::new(false);
@@ -408,12 +427,14 @@ fn decode_all(
     // The buffers of the tasks that are done, and the refusal of the first piece that has one.
     let buffers: Mutex<Vec<(Vec<u8>, Vec<u8>)>> = Mutex::new(Vec::new());
     let failed: Mutex<Option<(usize, Refused)>> = Mutex::new(None);
+    // (A picture that is all of the page is decoded on every thread; on a thread of the pool none may wait for others of it.)
+    let each = if bands.len() == 1 || workers == 1 { all.max(1) } else { 1 };
     let done = run_tasks(bands.len(), workers, &AtomicI32::new(0), |r| {
         let mut chunk = bands[r].lock().unwrap_or_else(|p| p.into_inner());
         let (mut buf, mut scratch) = buffers.lock().unwrap_or_else(|p| p.into_inner()).pop().unwrap_or_default();
         for i in (0..planes * across).map(|k| k / across * per_plane + r * across + k % across) {
             let (plane, j) = (i / per_plane, i % per_plane);
-            match piece_into(pieces, jpeg, i, j, plane, &mut chunk, spp, &mut buf, &mut scratch) {
+            match piece_into(pieces, jpeg, i, j, plane, &mut chunk, spp, &mut buf, &mut scratch, each) {
                 Ok(true) => short.store(true, std::sync::atomic::Ordering::Relaxed),
                 Ok(false) => {}
                 Err(e) => {
@@ -448,9 +469,11 @@ fn piece_into(
     spp: usize,
     buf: &mut Vec<u8>,
     scratch: &mut Vec<u8>,
+    workers: usize,
 ) -> Result<bool, Refused> {
     if pieces.counts[i] == 0 || pieces.offsets[i] == 0 {
-        return Ok(false);
+        // (A strip with a place and no length is lost; it isn't one that was left out.)
+        return Ok(!pieces.tiled && pieces.offsets[i] != 0);
     }
     let mut short = false;
     let spec = pieces.spec;
@@ -477,7 +500,8 @@ fn piece_into(
         })?;
     } else {
         // What the codec gave short of the piece is zeros (tifffile's padding).
-        let (got, want) = spec.decode(data, rows, cols, scratch, buf).map_err(|e| {
+        let codec = |data: &[u8], out: &mut [u8]| spec.codec_decode(data, (rows, cols), out, &mut None, &AtomicI32::new(0), workers);
+        let (got, want) = spec.decode_by(data, rows, cols, scratch, buf, codec).map_err(|e| {
             if e == tiff_jpeg::NO_ROOM {
                 Refused::Error(Error::memory(messages::NO_MEMORY_TO_READ))
             } else {

@@ -42,8 +42,8 @@ pub mod rgbe;
 pub mod tone;
 
 use std::path::Path;
-use std::sync::atomic::AtomicI32;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 
 use crate::budget::Budget;
 use crate::error::Error;
@@ -53,13 +53,21 @@ use crate::messages;
 use crate::small::{self, Refused};
 use crate::sniff::Kind;
 use crate::store::{Header, Plan, Whole};
+use crate::work::{spread, workers_for_in, COPY_BYTES};
 use crate::BAND;
 
 pub use tone::{to_rgb8, Array, Tone, Values};
 
+/// Makes rows of a picture in RGB, from the one of this number on; false when
+/// something of them is missing.
+pub type Rows = Box<dyn Fn(usize, &mut [u8]) -> bool + Send + Sync>;
+
 /// What a rare reader hands back (`formats.Decoded`).
 pub struct Got {
     pub array: Array,
+    /// The pixels when they are only made at the load, straight in the frame:
+    /// `array` says how many there are then, and holds none.
+    pub later: Option<Rows>,
     pub tone: Tone,
     /// `Decoded.kind`: what the file is, for `how` ("Photoshop (CMYK)"); None: the kind's name.
     pub kind: Option<String>,
@@ -69,11 +77,23 @@ pub struct Got {
     pub warning: Option<String>,
     /// `Decoded.bits`, when the pixels no longer show it (CMYK brought to RGB).
     pub bits: Option<u8>,
+    /// `Header::pages`.
+    pub pages: u32,
 }
 
 impl Got {
     pub fn new(array: Array) -> Got {
-        Got { array, tone: Tone::default(), kind: None, via: None, icc: None, warning: None, bits: None }
+        Got { array, later: None, tone: Tone::default(), kind: None, via: None, icc: None, warning: None, bits: None, pages: 1 }
+    }
+}
+
+impl From<small::Decoded> for Got {
+    fn from(d: small::Decoded) -> Got {
+        let values = match d.samples {
+            small::Samples::U8(v) => Values::U8(v),
+            small::Samples::U16(v) => Values::U16(v),
+        };
+        Got { warning: d.warning, ..Got::new(Array { width: d.width, height: d.height, channels: d.channels, values }) }
     }
 }
 
@@ -103,7 +123,7 @@ pub fn dropped_kind(kind: Kind) -> Error {
     let name = kind.display_name().unwrap_or("picture");
     let why = if kind == Kind::JpegXr {
         let system = if cfg!(target_os = "macos") { "macOS" } else { "Linux" };
-        messages::not_here_yet(name, system, "it has no decoder of its own for them")
+        messages::not_here_yet(name, system, "only Windows brings a codec for them")
     } else {
         messages::dropped_kind(name, name)
     };
@@ -128,10 +148,10 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<(He
     let name = kind.display_name().unwrap_or("picture");
     // Every reader here reads the file whole: mapped once. A mapping that
     // fails is the OS error's own kind, final (PHASE5_DESIGN 6.1 row 5).
-    let data = Mapped::open(&file, budget.ram, name).map_err(|e| match e.kind {
+    let data = Arc::new(Mapped::open(&file, budget.ram, name).map_err(|e| match e.kind {
         crate::ErrorKind::Memory => e,
         _ => e.final_(),
-    })?;
+    })?);
     let d: &[u8] = &data;
     let readers: Vec<Reader<'_>> = match kind {
         Kind::JpegXr => vec![
@@ -162,7 +182,7 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<(He
             ("Windows codecs", Box::new(|| icon::read_wic(d, budget))),
         ],
         Kind::Pcx => vec![("Pillow", Box::new(|| pcx::read(&file, d, budget)))],
-        k if legacy::ready(k) => vec![("this viewer's reader", Box::new(|| legacy::read(kind, &file, d, budget)))],
+        k if legacy::ready(k) => vec![("this viewer's reader", Box::new(|| legacy::read(kind, &file, &data, budget)))],
         k if more::ready(k) => vec![("this viewer's reader", Box::new(|| more::read(kind, &file, d, budget)))],
         _ => unreachable!("reads() lists the kinds"),
     };
@@ -182,11 +202,13 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<(He
                 header.grey = a.channels <= 2;
                 header.icc = got.icc;
                 header.ppi = None;
+                header.pages = got.pages;
                 header.band_h = BAND;
                 header.how = format!("{} via {}", got.kind.as_deref().unwrap_or(name), got.via.unwrap_or(label));
-                // The mapping is let go here; the array waits for the load,
-                // which brings it to 8-bit RGB in the frame's own rows.
-                let whole = ArrayPixels { array: Mutex::new(Some(got.array)), tone: got.tone, warning: got.warning };
+                // The mapping is let go here, but for rows made at the load; an
+                // array waits for that, which brings it to 8-bit RGB in the
+                // frame's own rows.
+                let whole = ArrayPixels { array: Mutex::new(Some(got.array)), later: got.later, tone: got.tone, warning: got.warning };
                 return Ok(Some((header, Plan::Whole { decode: Box::new(whole), scratch: 0 })));
             }
             Err(Refused::Said(why)) => said.push(format!("{label}: {why}")),
@@ -208,18 +230,41 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<(He
 /// twice in 8-bit RGB (Python's `_allocate` keeps `to_rgb8`'s own array).
 struct ArrayPixels {
     array: Mutex<Option<Array>>,
+    later: Option<Rows>,
     tone: Tone,
     warning: Option<String>,
 }
 
 impl Whole for ArrayPixels {
-    fn decode(&self, out: &mut [u8], _cancel: &AtomicI32, _workers: usize) -> Result<Option<String>, Error> {
+    fn decode(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize) -> Result<Option<String>, Error> {
         let array = self.array.lock().unwrap_or_else(|p| p.into_inner()).take();
         let Some(a) = array else { return Err(Error::internal("the pixels were handed over already")) };
-        if out.len() != a.width * a.height * 3 {
+        let out_len = out.len();
+        if out_len != a.width * a.height * 3 {
             return Err(Error::internal("the pixels and the frame differ in size"));
         }
-        tone::to_rgb8_into(&a, self.tone, out, a.width * 3);
+        if let Some(rows) = &self.later {
+            let whole = legacy::make(out, a.width * 3, workers, cancel, rows);
+            if cancel.load(Relaxed) != 0 {
+                return Err(Error::cancelled());
+            }
+            return Ok((!whole).then(|| messages::DAMAGED_PART.to_string()));
+        }
+        match &a.values {
+            // (Bytes without an opacity are shown as they are: nothing to work out.)
+            Values::U8(v) if a.channels % 2 == 1 && matches!(self.tone, Tone { depth: None | Some(8), linear: None | Some(false), .. }) => {
+                let parts: Vec<_> = out.chunks_mut(3 << 20).zip(v.chunks(a.channels << 20)).map(Mutex::new).collect();
+                spread(parts.len(), workers_for_in(out_len, COPY_BYTES, workers), |i| {
+                    let (out, from) = &mut *parts[i].lock().unwrap_or_else(|p| p.into_inner());
+                    if a.channels == 3 {
+                        out.copy_from_slice(from);
+                    } else {
+                        out.chunks_exact_mut(3).zip(*from).for_each(|(px, &v)| px.fill(v));
+                    }
+                });
+            }
+            _ => _ = tone::to_rgb8_into(&a, self.tone, out, a.width * 3),
+        }
         Ok(self.warning.clone())
     }
 }
@@ -253,4 +298,26 @@ pub(crate) fn zeroed<T: Clone + Default>(n: usize) -> Result<Vec<T>, Refused> {
 
 pub(crate) fn le32(d: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(d.get(at..at + 4)?.try_into().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_made_at_the_load_end_as_cancelled() {
+        let pixels = || ArrayPixels {
+            array: Mutex::new(Some(Array { width: 2, height: 2, channels: 3, values: Values::U8(Vec::new()) })),
+            later: Some(Box::new(|_, out| {
+                out.fill(7);
+                true
+            })),
+            tone: Tone::default(),
+            warning: None,
+        };
+        let mut out = [0; 12];
+        assert_eq!(pixels().decode(&mut out, &AtomicI32::new(0), 1).unwrap(), None);
+        assert_eq!(out, [7; 12]);
+        assert_eq!(pixels().decode(&mut out, &AtomicI32::new(1), 1).unwrap_err().kind, crate::ErrorKind::Cancelled);
+    }
 }

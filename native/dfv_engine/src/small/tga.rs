@@ -16,18 +16,18 @@ fn u16le(b: &[u8]) -> usize {
 }
 
 #[derive(Clone, Debug)]
-struct Info {
-    width: usize,
-    height: usize,
-    samples: usize,
-    pixel_size: usize,
-    pixel_offset: usize,
+pub(crate) struct Info {
+    pub width: usize,
+    pub height: usize,
+    pub samples: usize,
+    pub pixel_size: usize,
+    pub pixel_offset: usize,
     colormap_offset: usize,
     cmap_entry_size: usize,
-    alpha_bits: u8,
-    topdown: bool,
+    pub alpha_bits: u8,
+    pub topdown: bool,
     righttoleft: bool,
-    rle: bool,
+    pub rle: bool,
     colormapped: bool,
     colormap_origin: usize,
     colormap_length: usize,
@@ -41,7 +41,7 @@ fn refused(what: &str, src: &[u8]) -> Refused {
 }
 
 /// `tga_info`.
-fn info(src: &[u8]) -> Result<Info, Refused> {
+pub(crate) fn info(src: &[u8]) -> Result<Info, Refused> {
     if src.len() < HEADER {
         return Err(refused("TGA_DATA_TRUNCATED", src));
     }
@@ -163,7 +163,7 @@ fn place(info: &Info, n: usize) -> usize {
 }
 
 /// `tga_decode`.
-fn decode(src: &[u8], info: &Info) -> Result<Vec<u8>, Refused> {
+pub(crate) fn decode(src: &[u8], info: &Info) -> Result<Vec<u8>, Refused> {
     let (samples, pixel_size) = (info.samples, info.pixel_size);
     let npixels = info.width * info.height;
     let truncated = || said(format!("tga_decode returned TGA_DATA_TRUNCATED (image_type={}, pixel_depth={})", src[2], src[16]));

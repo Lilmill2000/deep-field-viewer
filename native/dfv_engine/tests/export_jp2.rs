@@ -15,8 +15,6 @@
 mod common;
 #[path = "common/jpeg2000.rs"]
 mod jpeg2000;
-#[path = "common/tries.rs"]
-mod tries;
 
 use std::io::{self, Cursor, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -332,27 +330,25 @@ fn cancel_and_progress() {
         let pixels = picture(look, w, h);
         for threads in [1, 8] {
             let part = folder().join(format!("cancel-{quality}-{threads}.part"));
-            tries::within(&format!("{look:?}, quality {quality} on {threads} threads"), Duration::from_millis(50), threads, || {
-                let cancel = AtomicI32::new(0);
-                let asked: Mutex<Option<Instant>> = Mutex::new(None);
-                let page = Page {
-                    threads,
-                    quality,
-                    cancel: &cancel,
-                    rows_done: &|rows| {
-                        if rows >= h / 3 && cancel.swap(1, Ordering::AcqRel) == 0 {
-                            *asked.lock().unwrap() = Some(Instant::now());
-                        }
-                    },
-                    ..Page::new(Pixels::Plain(view(&pixels, w, h)))
-                };
-                let r = extra::save(&part, "jp2", &page);
-                let took = asked.lock().unwrap().unwrap().elapsed();
-                assert!(matches!(r, Err(Refusal::Cancelled)), "{r:?}");
-                assert!(!part.exists());
-                println!("{look:?}, quality {quality} on {threads} threads stopped after {took:?}");
-                Some(took)
-            });
+            let cancel = AtomicI32::new(0);
+            let asked: Mutex<Option<Instant>> = Mutex::new(None);
+            let page = Page {
+                threads,
+                quality,
+                cancel: &cancel,
+                rows_done: &|rows| {
+                    if rows >= h / 3 && cancel.swap(1, Ordering::AcqRel) == 0 {
+                        *asked.lock().unwrap() = Some(Instant::now());
+                    }
+                },
+                ..Page::new(Pixels::Plain(view(&pixels, w, h)))
+            };
+            let r = extra::save(&part, "jp2", &page);
+            let took = asked.lock().unwrap().unwrap().elapsed();
+            assert!(matches!(r, Err(Refusal::Cancelled)), "{r:?}");
+            assert!(!part.exists());
+            println!("{look:?}, quality {quality} on {threads} threads stopped after {took:?}");
+            assert!(took < Duration::from_millis(50), "{look:?} on {threads} threads: {took:?}");
 
             let told = Mutex::new(vec![0]);
             let page = Page {
@@ -374,7 +370,7 @@ fn cancel_and_progress() {
 /// How long the writer takes, to memory, on the picture named by DFV_PHOTO,
 /// else a made one of 18 megapixels.
 #[test]
-#[ignore = "a measurement"]
+#[ignore]
 fn speed() {
     let (pixels, w, h) = match std::env::var_os("DFV_PHOTO") {
         Some(path) => {

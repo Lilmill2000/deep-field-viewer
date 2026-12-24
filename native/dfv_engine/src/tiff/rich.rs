@@ -1,5 +1,5 @@
-//! A TIFF for the rich road (`rich::read`): the first page with its opacity
-//! and all its bits. What its tags say, which reader takes it, how its strips
+//! A TIFF for the rich road (`rich::read`): a page with its opacity and all
+//! its bits. What its tags say, which reader takes it, how its strips
 //! and tiles are decoded, and whether it has to be brightened are the plain
 //! road's (`super`); a page this reader leaves gives None, and so does a
 //! damaged one.
@@ -11,14 +11,15 @@
 //!   are, or on the scale it shows them on; brighter than white stays;
 //! - wider whole numbers: 16 bits, when their white is one the plain road
 //!   knows (255, 65535, the type's own, ...); any other is brightening;
-//! - what `tone::tiff_stretch` puts a curve on is brightened: None. But a
-//!   picture that is only dark where it can't be seen is not: when the plain
-//!   road's answer is brightening, the pixels that can be seen are asked;
+//! - what `tone::tiff_stretch` puts a curve on is brightened: None. Where there
+//!   is opacity it is asked of the pixels that can be seen, unless all of them
+//!   say that the floats are shown as they are (`scale::as_is`);
 //! - a palette whose colours have more than 8 bits: 16;
 //! - opacity that the colours were multiplied by (ExtraSamples 1) is undone;
 //!   extra samples nobody explains (0) are left out, as on the plain road;
 //! - MinIsWhite turns the colours over, not the opacity;
-//! - inks, YCbCr, Lab and JPEG pieces: None.
+//! - CIELab as the plain road has it (`lab.rs`): as many bits as its samples;
+//! - inks, YCbCr and JPEG pieces: None.
 //!
 //! A strip whose pixels are no larger than the picture's is decoded in its own
 //! rows of the picture, and widened there: nothing is held twice.
@@ -27,12 +28,15 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use super::ifd::{list, FileSource, Ifd, Numbers};
+use super::lab::Lab;
 use super::samples::{self, Dtype, Num};
+use super::scale::as_is;
 use super::strips::{self, Codec};
 use super::tone::{self, Measured, Stretch};
-use super::{cannot_hold, contiguous, data_end, facts, jpeg, lzw, piece_road, read_page, sample_step, spec_for, Page, PageError, PieceData, PieceRoad, Pieces, Reads};
+use super::{cannot_hold, contiguous, data_end, facts, jpeg, lzw, piece_road, read_page, sample_step, spec_for, Page, PageError, PieceData, PieceRoad, Pieces, Reads, Told};
 use crate::budget::Budget;
 use crate::error::Error;
 use crate::first_look::{open_failed, read_failed};
@@ -42,7 +46,7 @@ use crate::rich::read::{blank, places};
 use crate::rich::{Picture, Samples};
 use crate::sniff::Kind;
 use crate::store::Header;
-use crate::work::{run_tasks, workers_for_in};
+use crate::work::{run_tasks, stopping, workers_for_in};
 use crate::WORK_SHARE;
 
 /// Bytes of the picture a worker makes at least.
@@ -57,8 +61,9 @@ const TAKEN: usize = 64 << 10;
 /// Rows put in a turned picture at a time.
 const TURNED: usize = 16;
 
-/// As `rich::read`. A damaged file is the Damaged error, or None.
-pub(crate) fn read(path: &Path, floats: bool, budget: Budget, cancel: &AtomicI32) -> Result<Option<Picture>, Error> {
+/// As `rich::read`, of page `page` (from 0). A damaged file is the Damaged
+/// error, or None.
+pub(crate) fn read(path: &Path, page: u32, floats: bool, budget: Budget, cancel: &AtomicI32) -> Result<Option<Picture>, Error> {
     let file = Header::new(path, Kind::Tiff).file;
     let fh = File::open(&file).map_err(|e| open_failed(&e, &file))?;
     let size = fh.metadata().map_err(|e| open_failed(&e, &file))?.len();
@@ -67,8 +72,9 @@ pub(crate) fn read(path: &Path, floats: bool, budget: Budget, cancel: &AtomicI32
         std::io::ErrorKind::OutOfMemory => no_room(),
         _ => read_failed(&e, &file).unwrap_or_else(|| Error::damaged(e.to_string())),
     };
-    let (ifd, p) = match read_page(&src) {
+    let (ifd, p, _) = match stopping(cancel, || read_page(&src, page, Duration::ZERO)) {
         Ok(page) => page,
+        Err(PageError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => return Err(Error::cancelled()),
         Err(PageError::Io(e)) => return Err(io(e)),
         Err(_) => return Ok(None),
     };
@@ -104,10 +110,16 @@ pub(crate) fn read(path: &Path, floats: bool, budget: Budget, cancel: &AtomicI32
         }
     };
     let turn = facts(&p).turn as u8;
-    let mut pieces = Pieces { data, offsets: p.offsets, counts: p.counts, width: w, height: h, seg_h: seg_h as u32, piece_w: piece_w as u32, across: across as u32, tiled: p.tilewidth > 0, spec };
+    let mut pieces = Pieces { data, offsets: p.offsets, counts: p.counts, width: w, height: h, seg_h: seg_h as u32, piece_w: piece_w as u32, across: across as u32, tiled: p.tilewidth > 0, spec, told: Told::default() };
     pieces.dictionaries(budget, (channels * dt.size.min(4)) as u64)?;
-    let dictionary = if spec.codec == Codec::Lzma { pieces.spec.lzma.each } else { 0 };
-    let mut page = Reader { cooked: spec.packed() || spec.reverse, pieces, planes, per_plane: per_plane as usize, cancel, direct: false, dictionary };
+    let dictionary = match spec.codec {
+        Codec::Lzma => pieces.spec.lzma.each,
+        Codec::Picture(of) => of.memory(),
+        _ => 0,
+    };
+    // (Tasks for several pieces are on the pool's threads: none may wait there for others of it.)
+    let each = if per_plane == 1 { budget.workers.max(1) } else { 1 };
+    let mut page = Reader { cooked: spec.packed() || spec.reverse, pieces, planes, per_plane: per_plane as usize, cancel, direct: false, dictionary, each };
 
     let made = |bits: u8| w as u64 * h as u64 * channels as u64 * bits as u64 / 8;
     let direct = |bits: u8| turn == 1 && p.tilewidth == 0 && planes == 1 && conv.spp * dt.size <= channels * bits as usize / 8;
@@ -135,15 +147,15 @@ pub(crate) fn read(path: &Path, floats: bool, budget: Budget, cancel: &AtomicI32
             early = make(&page, 32).ok();
         }
         let mut sample = page.sample(&conv, grid, early.as_ref().map(|e| &e.1), made(32), budget)?;
-        let ask = |sample: &Picked| -> Result<Option<Ink>, Error> {
-            let workers = workers_for_in(sample.parts(), 2, budget.workers);
-            Ok(Ink::wide(tone::stretch_of(sample, dt, workers, cancel)?, dt, alpha))
-        };
-        conv.ink = ask(&sample)?;
-        if conv.ink.is_none() && alpha {
+        let ask = |sample: &Picked| tone::stretch_of(sample, dt, workers_for_in(sample.parts(), 2, budget.workers), cancel);
+        let mut shown = ask(&sample)?;
+        if alpha && !as_is(shown, dt) {
             sample.seen = true;
-            conv.ink = ask(&sample)?;
+            if sample.any() {
+                shown = ask(&sample)?;
+            }
         }
+        conv.ink = Ink::wide(shown, dt, alpha);
         if conv.ink.is_none() {
             return Ok(None);
         }
@@ -193,6 +205,7 @@ enum Ink {
     Float { lo: f64, hi: f64 },
     /// Colours by number.
     Map(Vec<[u16; 3]>),
+    Lab(Lab),
 }
 
 impl Ink {
@@ -219,18 +232,24 @@ impl Conv {
     fn of(src: &FileSource, ifd: &Ifd, p: &Page, floats: bool) -> Option<std::io::Result<Conv>> {
         let f = facts(p);
         let (dt, bits) = (f.dtype?, p.bits?);
-        if p.spp < f.colours || !matches!(p.photometric, 0..=3) || !(dt.uif() || dt.num == Num::Bool) {
+        if p.spp < f.colours || !matches!(p.photometric, 0..=3 | 8..=10) || !(dt.uif() || dt.num == Num::Bool) {
             return None;
         }
         let alpha = f.alpha.filter(|&a| a < p.spp && p.photometric != 3).map(|a| a as usize);
         let most = ((1u64 << bits.min(16)) - 1) as u16;
         let flip = if p.photometric == 0 { most } else { 0 };
+        let used = if p.planar == 2 { alpha.map_or(f.colours as usize, |a| a + 1) } else { p.spp as usize };
         let ink = match (p.photometric, dt.num, dt.size) {
             (3, Num::U | Num::Bool, 1 | 2) if p.spp == 1 => match deep_map(src, ifd, 1 << bits)? {
                 Ok(map) => Some(Ink::Map(map)),
                 Err(e) => return Some(Err(e)),
             },
             (3, ..) => return None,
+            (8..=10, ..) => match Lab::of(src, ifd, p, dt) {
+                Ok(Some(lab)) if alpha.is_some() || lab.bits() > 8 => Some(Ink::Lab(lab.of_samples(used))),
+                Ok(_) => return None,
+                Err(e) => return Some(Err(e)),
+            },
             (_, Num::U | Num::Bool, 1) => {
                 alpha?;
                 Some(Ink::Byte { flip: flip as u8, most: most as u8 })
@@ -240,7 +259,6 @@ impl Conv {
             (_, Num::F, _) if floats => Some(Ink::Float { lo: 0.0, hi: 1.0 }),
             _ => None,
         };
-        let used = if p.planar == 2 { alpha.map_or(f.colours as usize, |a| a + 1) } else { p.spp as usize };
         Some(Ok(Conv { spp: used, grey: f.colours == 1, alpha, premultiplied: f.premultiplied, dt, ink }))
     }
 
@@ -252,6 +270,7 @@ impl Conv {
         match self.ink {
             Some(Ink::Byte { .. } | Ink::Whole { eight: true, .. }) => 8,
             Some(Ink::Short { .. } | Ink::Whole { .. } | Ink::Map(_)) => 16,
+            Some(Ink::Lab(ref lab)) => lab.bits(),
             Some(Ink::Float { .. }) | None => 32,
         }
     }
@@ -290,6 +309,7 @@ impl Conv {
             (Some(&Ink::Float { lo, hi }), _) => {
                 self.pixels(src, dst, |v| ((f64::from_le_bytes(v) - lo) / (hi - lo)) as f32, |v| f64::from_le_bytes(v) as f32)
             }
+            (Some(Ink::Lab(lab)), _) => lab.deep(src, dst),
             (None, _) => {}
         }
     }
@@ -410,8 +430,10 @@ struct Reader<'a> {
     cooked: bool,
     /// A strip is decoded in its rows of the picture.
     direct: bool,
-    /// Bytes that an LZMA decoder takes for itself.
+    /// Bytes that an LZMA decoder takes for itself, or a picture's (`inside.rs`).
     dictionary: u64,
+    /// Threads for a picture.
+    each: usize,
     cancel: &'a AtomicI32,
 }
 
@@ -505,7 +527,7 @@ impl Reader<'_> {
                         Codec::PackBits => strips::packbits_until(data, out, stop),
                         Codec::Zstd => strips::zstd_until(data, out, stop),
                         Codec::Lzma => strips::lzma_until(data, out, spec.lzma, STEP / 4, stop),
-                        codec => strips::decode(codec, data, out),
+                        _ => spec.codec_decode(data, (rows, cols), out, &mut None, self.cancel, self.each),
                     };
                     if self.cooked { spec.decode_by(data, rows, cols, scratch, out, codec) } else { codec(data, out).map(|n| (n, want)) }
                 }

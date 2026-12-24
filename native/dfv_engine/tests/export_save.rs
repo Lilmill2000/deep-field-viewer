@@ -11,9 +11,6 @@
 //!   file, and the old one stays as it was. (A full disk: export_extra.rs, and
 //!   for the scratch file reduced.rs.)
 
-#[path = "common/tries.rs"]
-mod tries;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
@@ -163,7 +160,7 @@ fn short_of_memory_the_files_are_the_same() {
     ];
     let mut roads = std::collections::BTreeMap::new();
     let mut files = 0;
-    for (name, from) in sources.iter().filter(|(n, _)| *n != "whole.qoi") {
+    for (name, from) in &sources {
         for (i, (shape, how)) in shapes.iter().enumerate() {
             // (Every writer for the whole; what comes before them is the same for all.)
             for key in ready().filter(|k| i == 0 || i == 1 && *name == "lzw.tif" || matches!(*k, "png" | "bmp")) {
@@ -192,8 +189,12 @@ fn short_of_memory_the_files_are_the_same() {
         }
     }
     // A kind that is decoded to be opened needs the memory for that.
-    let qoi = &sources.iter().find(|s| s.0 == "whole.qoi").unwrap().1;
-    let e = Store::open_to_save(qoi, Budget { ram: 20 << 20, workers: 4 }, How::default()).err().unwrap();
+    let webp = d.0.join("whole.webp");
+    let mut file = Vec::new();
+    image_webp::WebPEncoder::new(&mut file).encode(&picture(w, h), w, h, image_webp::ColorType::Rgb8).unwrap();
+    fs::write(&webp, file).unwrap();
+    let e = Store::open_to_save(&webp, Budget { ram: 20 << 20, workers: 4 }, How::default()).err().unwrap();
+    fs::remove_file(&webp).unwrap();
     assert!(e.kind == dfv_engine::ErrorKind::TooBig && e.reason.contains("can't be read piece by piece"), "{e:?}");
     println!("{files} files the same; by road: {roads:?}");
     assert!(roads["Parts"] > 40 && roads["Scratch"] > 40 && roads["AsItIs"] == 1);
@@ -603,7 +604,7 @@ fn a_cancel_on_every_road_is_quick_and_leaves_nothing() {
         ("shrunk", Request { out_size: Some((3000, 2000)), ..request("png") }),
         ("turned", Request { box_: Some([2500.0, 1700.0, 3001.0, 2003.0]), angle: 11.0, ..request("png") }),
     ];
-    let mut count = 0;
+    let mut tries = 0;
     let mut stop = |key, how: &Request, from: &Path, ram, share, what: &str| {
         // (On a busy PC any thread may wait for its turn: the best of a few tries.)
         let mut best: Option<Duration> = None;
@@ -611,7 +612,7 @@ fn a_cancel_on_every_road_is_quick_and_leaves_nothing() {
             let after = cancelled_at(share, from, ram, key, how, &d.0);
             assert_eq!(d.names().len(), sources.len(), "{what}: {:?}", d.names());
             assert_eq!(scratch_files(), 0, "{what}");
-            count += 1;
+            tries += 1;
             best = best.into_iter().chain(after).min();
             if best.is_none_or(|t| t <= SOON) {
                 break;
@@ -639,18 +640,12 @@ fn a_cancel_on_every_road_is_quick_and_leaves_nothing() {
         }
     }
     // (It may have been busy for all five: once more later. One that doesn't look
-    // at the flag is as slow then. And a machine that is slower at its best, or has
-    // fewer processors than the eight threads: in the time of the mark's PC.)
+    // at the flag is as slow then.)
     for (first, key, how, from, ram, share, what) in again {
         println!("{:.0} ms at first: {what}", first.as_secs_f64() * 1000.0);
         for pause in [0, 3, 10] {
             std::thread::sleep(Duration::from_secs(pause));
-            let mut best = stop(key, how, from, ram, share, &what);
-            if best.is_some_and(|t| t > SOON) {
-                let slower = (0..tries::TRIES).map(|_| tries::slower(8)).fold(f64::MAX, f64::min);
-                println!("{best:?} then, on a machine {slower:.2} times slower at its best: {what}");
-                best = best.map(|t| t.div_f64(slower));
-            }
+            let best = stop(key, how, from, ram, share, &what);
             if pause == 10 || best.is_none_or(|t| t <= SOON) {
                 took.extend(best.map(|t| (t, what)));
                 break;
@@ -658,7 +653,7 @@ fn a_cancel_on_every_road_is_quick_and_leaves_nothing() {
         }
     }
     took.sort_by(|a, b| b.0.cmp(&a.0));
-    println!("{} cancelled in {count} tries; the slowest:", took.len());
+    println!("{} cancelled in {tries} tries; the slowest:", took.len());
     took.iter().take(12).for_each(|t| println!("  {:.0} ms  {}", t.0.as_secs_f64() * 1000.0, t.1));
     assert!(took.len() > 200 && took[0].0 <= SOON);
 }

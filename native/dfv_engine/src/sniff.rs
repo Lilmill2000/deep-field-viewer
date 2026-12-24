@@ -376,7 +376,7 @@ pub fn sniff(head: &[u8], ext: &str) -> Option<Kind> {
         return Some(Kind::Rgbe);
     }
     let start = lstrip_bom_space(head);
-    if contains(head, b"<svg")
+    if has_svg_tag(head)
         || ((ext == ".svg" || ext == ".svgz") && (start.first() == Some(&b'<') || head.starts_with(b"\x1f\x8b")))
     {
         return Some(Kind::Svg);
@@ -442,9 +442,15 @@ pub fn looks_svg(file: &Path, head: &[u8]) -> Result<bool, Error> {
     if kind.is_none() && head.len() == HEAD_BYTES && lstrip_bom_space(head).first() == Some(&b'<') {
         let mut fh = File::open(file).map_err(|e| open_failed(&e, file))?;
         let text = read_up_to(&mut fh, SVG_SEARCH, file)?;
-        return Ok(contains(&text, b"<svg"));
+        return Ok(has_svg_tag(&text));
     }
     Ok(kind == Some(Kind::Svg))
+}
+
+/// An "<svg" tag in 8-bit text, or in UTF-16 that says so at its start.
+fn has_svg_tag(text: &[u8]) -> bool {
+    let wide = text.starts_with(b"\xff\xfe") || text.starts_with(b"\xfe\xff");
+    contains(text, b"<svg") || (wide && contains(text, b"<\0s\0v\0g"))
 }
 
 /// Whether a TIFF is one ordinary picture, not a camera RAW whose first page
@@ -520,9 +526,9 @@ mod tests {
 
     #[test]
     fn a_kind_is_dropped_until_its_reader_is_ready() {
-        // JPEG-LS, SVG and ten Pillow kinds (twelve extensions); JPEG XR where the system has no codec.
+        // JPEG-LS and ten Pillow kinds (twelve extensions); JPEG XR where the system has no codec.
         let later = [
-            Kind::JpegLs, Kind::Svg, Kind::JpegXr, Kind::Icns, Kind::Sgi, Kind::Xbm, Kind::Xpm, Kind::Sun, Kind::Msp,
+            Kind::JpegLs, Kind::JpegXr, Kind::Icns, Kind::Sgi, Kind::Xbm, Kind::Xpm, Kind::Sun, Kind::Msp,
             Kind::Dcx, Kind::Blp, Kind::Im, Kind::Pcd,
         ];
         for k in Kind::ALL {

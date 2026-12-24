@@ -330,6 +330,13 @@ impl Host {
         }
     }
 
+    /// What lies over all else now, for whoever draws in the column too: an open
+    /// list, a tip.
+    pub fn over(&self) -> Vec<Rect> {
+        let (list, tip) = (self.seen.list.iter().map(|l| l.0), self.seen.tip.iter().map(|t| t.1));
+        list.chain(tip).collect()
+    }
+
     /// What is another than it was goes to `stale`, and is what is seen now.
     fn compare(&mut self) {
         let Some(letters) = self.letters.as_deref() else { return };

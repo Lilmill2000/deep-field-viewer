@@ -237,6 +237,76 @@ fn raw_shape(data: &[u8]) -> Option<(usize, usize, usize)> {
     Some((width as usize, height as usize, count * item))
 }
 
+/// How the blocks of rows, or the tiles, of a one-part file lie in it.
+pub(crate) struct Lies {
+    pub width: usize,
+    pub height: usize,
+    /// Bytes a pixel takes.
+    pub pixel: usize,
+    /// The file's start, up to the table of the blocks' places, for `text`.
+    head: Vec<u8>,
+    /// Where the data window is in it, its first row, the byte of the tiles'
+    /// levels, and the count of the blocks.
+    window: usize,
+    top: i32,
+    levels: Option<usize>,
+    count: Option<usize>,
+    /// Rows to a block, and blocks beside each other.
+    pub rows: usize,
+    pub across: usize,
+}
+
+impl Lies {
+    pub fn tiled(&self) -> bool {
+        self.levels.is_some()
+    }
+
+    /// Where the table is.
+    pub fn table(&self) -> usize {
+        self.head.len()
+    }
+
+    /// The start of a file of the blocks of rows `y0..y1` only.
+    pub fn text(&self, y0: usize, y1: usize) -> Vec<u8> {
+        let mut head = self.head.clone();
+        let mut put = |at: usize, v: i32| head[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put(self.window + 4, self.top + y0 as i32);
+        put(self.window + 12, self.top + y1.min(self.height) as i32 - 1);
+        if let Some(at) = self.count {
+            put(at, ((y1 - y0).div_ceil(self.rows) * self.across) as i32);
+        }
+        if let Some(at) = self.levels {
+            head[at] = 0;
+        }
+        head
+    }
+}
+
+/// None: a file of several parts, of deep data, or one that `read` refuses.
+pub(crate) fn lies(data: &[u8]) -> Option<Lies> {
+    let flags = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?);
+    let (width, height, pixel) = raw_shape(data)?;
+    let (attrs, end) = attributes(data)?;
+    if flags & 0x800 != 0 || end > 1 << 20 || openexr_refuses(&attrs, data) {
+        return None;
+    }
+    let head = crate_header(&attrs, data, end).unwrap_or_else(|| data[..end].to_vec());
+    let (attrs, _) = attributes(&head)?;
+    let find = |name: &[u8], len: usize| attrs.iter().find(|(n, _, v)| *n == name && v.len() == len).map(|a| a.2.start);
+    let int = |at: usize| crate::rare::le32(&head, at).map(|v| v as i32);
+    let window = find(b"dataWindow", 16)?;
+    let (levels, count, top) = (find(b"tiles", 9), find(b"chunkCount", 4), int(window + 4)?);
+    let levels = if flags & 0x200 != 0 { Some(levels? + 8) } else { None };
+    let (rows, across) = match levels {
+        Some(at) => {
+            let side = |at: usize| int(at).filter(|&n| n > 0).map(|n| n as usize);
+            (side(at - 4)?, width.div_ceil(side(at - 8)?))
+        }
+        None => (match compression(&head)? { 0..=2 => 1, 3 | 5 => 16, 4 | 6..=8 => 32, 9 => 256, _ => return None }, 1),
+    };
+    Some(Lies { width, height, pixel, window, top, levels, count, rows, across, head })
+}
+
 /// `exr_decode` and `_codec_exr`. `release`: lets the file's pages go
 /// once the crate has read them (the mapping is let go at the plan's end).
 pub fn read(data: &[u8], budget: Budget, release: &dyn Fn()) -> Read {
@@ -267,9 +337,8 @@ pub fn read(data: &[u8], budget: Budget, release: &dyn Fn()) -> Read {
         }
     }
     let head = parsed.as_ref().and_then(|(attrs, end)| crate_header(attrs, data, *end)).unwrap_or_default();
-    let file = || Patched { head: head.clone(), data, pos: 0 };
-    let meta = exr::meta::MetaData::read_from_buffered(file(), false).map_err(|e| said(words(&e)))?;
-    let header = meta.headers.first().ok_or_else(|| said("the file holds no picture"))?;
+    let file = exr::block::read(Patched { head, data, pos: 0 }, false).map_err(|e| said(words(&e)))?;
+    let header = file.headers().first().ok_or_else(|| said("the file holds no picture"))?;
     let size = header.layer_size;
     let kinds: Vec<SampleType> = header.channels.list.iter().map(|c| c.sample_type).collect();
     let float32 = kinds.contains(&SampleType::F32);
@@ -287,7 +356,7 @@ pub fn read(data: &[u8], budget: Budget, release: &dyn Fn()) -> Read {
         .first_valid_layer()
         .all_attributes()
         .non_parallel()
-        .from_buffered(file())
+        .from_chunks(file)
         .map_err(|e| said(words(&e)))?;
     // The file is read: its pages leave the working set before the array is
     // filled (P5-8 review: a 6000 x 4000 half RGBA file peaked at 554.3 MB,

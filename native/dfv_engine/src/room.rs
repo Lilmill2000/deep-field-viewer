@@ -71,6 +71,20 @@ impl Room {
     }
 }
 
+impl Room {
+    /// `need` bytes at once or not at all: for work whose threads hold several
+    /// (they can't wait for each other), and take what they were promised
+    /// while others ask. So it is only asked for.
+    pub(crate) fn now(need: u64) -> Option<Room> {
+        let mut held = promised();
+        let all = need as u128 + *held;
+        said_to_be_had(all).then(|| {
+            *held = all;
+            Room(need as u128)
+        })
+    }
+}
+
 impl Drop for Room {
     fn drop(&mut self) {
         *promised() -= self.0;

@@ -589,12 +589,14 @@ type RegQueryInfoKeyW = unsafe extern "system" fn(
     *mut u64,
 ) -> i32;
 type RegEnumKeyExW = unsafe extern "system" fn(isize, u32, *mut u16, *mut u32, *const u32, *mut u16, *mut u32, *mut u64) -> i32;
+type RegEnumValueW = unsafe extern "system" fn(isize, u32, *mut u16, *mut u32, *const u32, *mut u32, *mut u8, *mut u32) -> i32;
 type RegCloseKey = unsafe extern "system" fn(isize) -> i32;
 
 struct Registry {
     open: RegOpenKeyExW,
     info: RegQueryInfoKeyW,
     enumerate: RegEnumKeyExW,
+    value: RegEnumValueW,
     close: RegCloseKey,
 }
 
@@ -609,10 +611,52 @@ fn registry() -> Option<&'static Registry> {
             open: std::mem::transmute::<Any, RegOpenKeyExW>(get(b"RegOpenKeyExW\0")?),
             info: std::mem::transmute::<Any, RegQueryInfoKeyW>(get(b"RegQueryInfoKeyW\0")?),
             enumerate: std::mem::transmute::<Any, RegEnumKeyExW>(get(b"RegEnumKeyExW\0")?),
+            value: std::mem::transmute::<Any, RegEnumValueW>(get(b"RegEnumValueW\0")?),
             close: std::mem::transmute::<Any, RegCloseKey>(get(b"RegCloseKey\0")?),
         })
     })
     .as_ref()
+}
+
+/// The texts in the key `path` of this PC and of this user, by name (the fonts
+/// for `svg/fonts.rs`).
+pub(crate) fn registry_values(path: &str) -> Vec<(String, String)> {
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+    const KEY_READ: u32 = 0x20019;
+    const REG_SZ: u32 = 1;
+    const NO_MORE: i32 = 259;
+    let mut values = Vec::new();
+    let Some(reg) = registry() else { return values };
+    let path: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+    // (A name has at most 16,383 characters, a font's file fewer.)
+    let (mut name, mut text) = (vec![0u16; 16_384], vec![0u16; 4_096]);
+    for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        // SAFETY: nul-terminated name, live buffers with their sizes, and the
+        // key is closed after its last use.
+        unsafe {
+            let mut key = 0isize;
+            if (reg.open)(root, path.as_ptr(), 0, KEY_READ, &mut key) != 0 {
+                continue;
+            }
+            for i in 0.. {
+                let (mut long, mut bytes, mut kind) = (name.len() as u32, text.len() as u32 * 2, 0u32);
+                let none = std::ptr::null();
+                match (reg.value)(key, i, name.as_mut_ptr(), &mut long, none, &mut kind, text.as_mut_ptr().cast(), &mut bytes) {
+                    0 if kind == REG_SZ => {
+                        let text = String::from_utf16_lossy(&text[..bytes as usize / 2]);
+                        values.push((String::from_utf16_lossy(&name[..long as usize]), text.trim_end_matches('\0').to_string()));
+                    }
+                    NO_MORE => break,
+                    // (Another kind, or too long.)
+                    _ if i < 100_000 => {}
+                    _ => break,
+                }
+            }
+            (reg.close)(key);
+        }
+    }
+    values
 }
 
 /// `formats._store_package`: whether a Microsoft Store package whose name

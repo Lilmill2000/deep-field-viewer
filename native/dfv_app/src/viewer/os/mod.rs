@@ -14,7 +14,7 @@
 use std::path::PathBuf;
 
 mod ask;
-#[cfg(any(test, unix))]
+#[cfg(test)]
 pub mod null;
 #[cfg(test)]
 mod null_tests;
@@ -48,6 +48,10 @@ mod access_mac;
 pub mod mac;
 #[cfg(target_os = "macos")]
 pub mod mac_present;
+#[cfg(target_os = "macos")]
+mod mac_sys;
+#[cfg(all(test, target_os = "macos"))]
+mod mac_tests;
 #[cfg(target_os = "macos")]
 pub mod mac_text;
 
@@ -84,15 +88,19 @@ pub use dialogs::{answer, ask, file_dialog, give_up};
 pub use null::{answer, file_dialog, give_up};
 #[cfg(all(unix, not(test)))]
 pub use shell::{open_in_viewer, open_with_default, reveal};
+// (`self`: the crate has the same name.)
 #[cfg(unix)]
-pub use winit::run;
+pub use self::winit::run;
 #[cfg(all(unix, not(test)))]
-pub use winit::{come_first, loaded_modules, preload, Paint, Win};
+pub use self::winit::{come_first, loaded_modules, preload, probe, Paint, Win};
 
 #[cfg(all(target_os = "linux", not(test)))]
 pub use linux::{dirs, give_way};
 #[cfg(all(target_os = "macos", not(test)))]
 pub use mac::{dirs, give_way};
+// (Asked of the disk: the tests ask it, too.)
+#[cfg(target_os = "macos")]
+pub use mac::name_on_disk;
 
 /// What the viewer's own threads tell its window (`Win::post`), and what it
 /// tells itself for after the messages waiting now.

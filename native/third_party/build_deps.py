@@ -92,9 +92,6 @@ _LINUX = ["-fPIC", "-fno-semantic-interposition"]
 # each time (P6-S3). CMake's own rule for a C++ file, with the last word.
 _UNIX = {"cmake": ("-DCMAKE_POSITION_INDEPENDENT_CODE=ON",), "libaom": ("-DCONFIG_PIC=1",),
          "libjxl": ("-DCMAKE_CXX_COMPILE_OBJECT=<CMAKE_CXX_COMPILER> <DEFINES> <INCLUDES> <FLAGS> -fexceptions -o <OBJECT> -c <SOURCE>",)}
-# libaom's files ask glibc for its own functions in their first lines; mem.h comes
-# before those, with glibc's headers. Without this GCC 13 warns, and 14 stops.
-_GLIBC = {**_UNIX, "libaom": (*_UNIX["libaom"], "-DAOM_EXTRA_C_FLAGS=-D_GNU_SOURCE")}
 # The oldest macOS the program runs on (1.1); 11 is the first on Apple's own
 # processors. (cargo takes it from MACOSX_DEPLOYMENT_TARGET, as native.yml sets it.)
 _MACOS = {"MACOSX_DEPLOYMENT_TARGET": "11.0", "ZERO_AR_DATE": "1"}
@@ -107,8 +104,8 @@ _NO_SVE = {"libaom": (*_UNIX["libaom"], "-DENABLE_SVE=0", "-DENABLE_SVE2=0"),
 _NO_WIDE_SKCMS = {"libjxl": (*_UNIX["libjxl"], "-DCXX_MAVX2_SUPPORTED=OFF", "-DCXX_MAVX512F_SUPPORTED=OFF")}
 TARGETS = {
     WINDOWS: Target(C_FLAGS),
-    "x86_64-unknown-linux-gnu": Target(["-march=x86-64", "-mtune=generic", *_LINUX], _GLIBC),
-    "aarch64-unknown-linux-gnu": Target(["-march=armv8-a", *_LINUX], _GLIBC, nasm=False),
+    "x86_64-unknown-linux-gnu": Target(["-march=x86-64", "-mtune=generic", *_LINUX], _UNIX),
+    "aarch64-unknown-linux-gnu": Target(["-march=armv8-a", *_LINUX], _UNIX, nasm=False),
     # clang takes a Core 2 for the oldest Mac unless told otherwise.
     # NASM writes no oldest macOS into its objects unless told to, and the linker remarks on each.
     "x86_64-apple-darwin": Target(["-march=x86-64", "-mtune=generic"], {**_UNIX, **_NO_WIDE_SKCMS}, "clang", "clang++",

@@ -306,7 +306,7 @@ fn frame(data: &[u8], s: &mut Scan, pos: &mut usize) -> Res {
 }
 
 /// How the LZW stopped short of a whole frame.
-enum Stop {
+pub(crate) enum Stop {
     /// An end code, a block terminator or the end of the data: the frame
     /// ends there.
     End,
@@ -315,23 +315,23 @@ enum Stop {
 }
 
 /// libnsgif's code reader: LZW codes from the sub-blocks after `start`.
-struct Codes<'a> {
-    data: &'a [u8],
+#[derive(Clone)]
+struct Codes {
     next_block: usize,
     block: usize,
     bit: usize,
     bits: usize,
 }
 
-impl Codes<'_> {
+impl Codes {
     /// `lzw__block_advance`: the next sub-block, or why there is none.
-    fn advance(&mut self) -> Result<(), Stop> {
+    fn advance(&mut self, data: &[u8]) -> Result<(), Stop> {
         let next = self.next_block;
-        if next >= self.data.len() {
+        if next >= data.len() {
             return Err(Stop::End);
         }
-        let size = self.data[next] as usize;
-        if next + size >= self.data.len() {
+        let size = data[next] as usize;
+        if next + size >= data.len() {
             return Err(Stop::End);
         }
         self.bit = 0;
@@ -346,14 +346,14 @@ impl Codes<'_> {
     }
 
     /// `width` bits, low bits first, across sub-blocks.
-    fn read(&mut self, width: u32) -> Result<u32, Stop> {
+    fn read(&mut self, data: &[u8], width: u32) -> Result<u32, Stop> {
         let (mut code, mut got) = (0u32, 0u32);
         while got < width {
             if self.bit >= self.bits {
-                self.advance()?;
+                self.advance(data)?;
                 continue;
             }
-            let byte = self.data[self.block + (self.bit >> 3)] as u32;
+            let byte = data[self.block + (self.bit >> 3)] as u32;
             let off = (self.bit & 7) as u32;
             let take = (8 - off).min(width - got);
             code |= ((byte >> off) & ((1 << take) - 1)) << got;
@@ -365,8 +365,9 @@ impl Codes<'_> {
 }
 
 /// libnsgif's LZW dictionary and output stack.
-struct Lzw<'a> {
-    codes: Codes<'a>,
+#[derive(Clone)]
+pub(crate) struct Lzw {
+    codes: Codes,
     clear: u32,
     eoi: u32,
     initial: u32,
@@ -381,8 +382,8 @@ struct Lzw<'a> {
     stack: Vec<u8>,
 }
 
-impl<'a> Lzw<'a> {
-    fn new(data: &'a [u8], start: usize) -> Lzw<'a> {
+impl Lzw {
+    pub(crate) fn new(data: &[u8], start: usize) -> Lzw {
         let m = data[start] as u32;
         let clear = 1u32 << m;
         let mut first = vec![0u8; 4096];
@@ -392,7 +393,7 @@ impl<'a> Lzw<'a> {
             last[i] = i as u8;
         }
         Lzw {
-            codes: Codes { data, next_block: start + 1, block: 0, bit: 0, bits: 0 },
+            codes: Codes { next_block: start + 1, block: 0, bit: 0, bits: 0 },
             clear,
             eoi: clear + 1,
             initial: m,
@@ -410,13 +411,13 @@ impl<'a> Lzw<'a> {
 
     /// `lzw__clear_codes`: the dictionary reset, clear codes skipped, and
     /// the first code, which must be a colour, on the stack.
-    fn clear_codes(&mut self) -> Result<(), Stop> {
+    pub(crate) fn clear_codes(&mut self, data: &[u8]) -> Result<(), Stop> {
         self.width = self.initial + 1;
         self.width_max = (1 << self.width) - 1;
         self.entry = (1 << self.initial) + 2;
         let mut code;
         loop {
-            code = self.codes.read(self.width)?;
+            code = self.codes.read(data, self.width)?;
             if code != self.clear {
                 break;
             }
@@ -432,10 +433,10 @@ impl<'a> Lzw<'a> {
 
     /// `lzw_decode_continue`: the next code's string on the stack (last
     /// value first, so that popping gives it in order).
-    fn next(&mut self) -> Result<(), Stop> {
-        let code = self.codes.read(self.width)?;
+    fn next(&mut self, data: &[u8]) -> Result<(), Stop> {
+        let code = self.codes.read(data, self.width)?;
         if code == self.clear {
-            return self.clear_codes();
+            return self.clear_codes(data);
         }
         if code == self.eoi {
             return Err(Stop::End);
@@ -469,6 +470,32 @@ impl<'a> Lzw<'a> {
         }
         self.stack.push(self.last[out as usize]);
         Ok(())
+    }
+
+    /// The next indices, as many as `out` holds: how many there are, before the
+    /// data ends or is damaged.
+    pub(crate) fn fill(&mut self, data: &[u8], out: &mut [u8]) -> usize {
+        let mut n = 0;
+        while n < out.len() {
+            if self.stack.is_empty() {
+                if self.next(data).is_err() {
+                    return n;
+                }
+            }
+            let k = self.stack.len().min(out.len() - n);
+            let from = self.stack.len() - k;
+            for (o, v) in out[n..n + k].iter_mut().zip(self.stack[from..].iter().rev()) {
+                *o = *v;
+            }
+            self.stack.truncate(from);
+            n += k;
+        }
+        n
+    }
+
+    /// The place in the file: everything before it is read.
+    pub(crate) fn at(&self) -> usize {
+        self.codes.block
     }
 }
 
@@ -516,7 +543,7 @@ pub(crate) fn decode(data: &[u8], scan: &Scan, out: &mut [u8]) -> Result<(), &'s
     let lut = colours(data, scan);
     let skip = if f.transparency { f.index.map(|i| i as usize) } else { None };
     let mut lzw = Lzw::new(data, f.start);
-    match lzw.clear_codes() {
+    match lzw.clear_codes(data) {
         Ok(()) => {}
         Err(Stop::End) => return Ok(()),
         Err(Stop::Bad) => return Err(BAD_FRAME),
@@ -525,7 +552,7 @@ pub(crate) fn decode(data: &[u8], scan: &Scan, out: &mut [u8]) -> Result<(), &'s
         let mut x = 0;
         while x < f.w as usize {
             let Some(v) = lzw.stack.pop() else {
-                match lzw.next() {
+                match lzw.next(data) {
                     Ok(()) => continue,
                     Err(Stop::End) => return Ok(()),
                     Err(Stop::Bad) => return Err(BAD_FRAME),

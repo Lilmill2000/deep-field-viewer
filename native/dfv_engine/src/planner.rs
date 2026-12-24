@@ -18,6 +18,7 @@
 use std::path::Path;
 
 use crate::avif;
+use crate::big;
 use crate::budget::Budget;
 use crate::error::{Error, ErrorKind};
 use crate::fits;
@@ -27,7 +28,7 @@ use crate::png;
 use crate::rare;
 use crate::small;
 use crate::sniff::Kind;
-use crate::store::{Header, Plan};
+use crate::store::{holding, Header, Plan};
 use crate::svg;
 use crate::tiff;
 
@@ -57,8 +58,27 @@ pub(crate) fn nothing_applied(kind: Option<Kind>) -> Error {
 }
 
 /// Run the planners for a file of `kind` (what `identify` said).
+///
+/// A picture that may be held reduced and is too big to be held whole is read a
+/// few rows at a time, where `big` does that for its kind.
 pub(crate) fn plan(path: &Path, kind: Option<Kind>, budget: Budget) -> Result<Planned, Error> {
     let Some(kind) = kind else { return Err(nothing_applied(None)) };
+    if !holding() {
+        return plan_whole(path, kind, budget);
+    }
+    if let Some(planned) = big::plan(path, kind, budget, false)? {
+        return Ok(planned);
+    }
+    match plan_whole(path, kind, budget) {
+        // (Its reader needs more than the picture itself: what it reads isn't
+        // RGB of 8 bits.)
+        Err(e) if e.kind == ErrorKind::TooBig => big::plan(path, kind, budget, true)?.ok_or(e),
+        planned => planned,
+    }
+}
+
+/// The planners, for a file of `kind`.
+fn plan_whole(path: &Path, kind: Kind, budget: Budget) -> Result<Planned, Error> {
     if kind.dropped() {
         // A kind this version does not read (PHASE5_DESIGN 4.10): said so,
         // before any reader is tried.

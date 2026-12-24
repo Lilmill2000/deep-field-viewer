@@ -1,0 +1,119 @@
+# Vendored by Deep Field Viewer (dfv_engine) from crates.io filtra 0.1.1
+# (https://github.com/LaurenzV/filtra, Apache-2.0 or MIT), the normalised
+# manifest as published. The workspace's [patch.crates-io] puts it in the place
+# of the published one. One change, marked "DFV CHANGE" in the source:
+#   - src/lib.rs, src/cpu/executor.rs: `Plan::apply_while`, which asks before
+#     each step whether to go on.
+# Why: a filter of 2,000 blurs took 24 s after a cancel (PHASE6_DESIGN 5.3).
+[package]
+edition = "2024"
+rust-version = "1.89"
+name = "filtra"
+version = "0.1.1"
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Applies SVG and CSS filter effects to pixmaps."
+readme = "README.md"
+keywords = [
+    "svg",
+    "css",
+    "filter",
+    "image",
+    "simd",
+]
+categories = [
+    "graphics",
+    "rendering",
+    "multimedia::images",
+]
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/LaurenzV/filtra"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+all = [
+    "blend",
+    "color-matrix",
+    "component-transfer",
+    "composite",
+    "convolve-matrix",
+    "diffuse-lighting",
+    "displacement-map",
+    "drop-shadow",
+    "flood",
+    "gaussian-blur",
+    "merge",
+    "morphology",
+    "offset",
+    "specular-lighting",
+    "tile",
+    "turbulence",
+]
+blend = ["filtra_kernels/blend"]
+color-matrix = ["filtra_kernels/color-matrix"]
+component-transfer = ["filtra_kernels/component-transfer"]
+composite = ["filtra_kernels/composite"]
+convolve-matrix = [
+    "filtra_core/convolve-matrix",
+    "filtra_kernels/convolve-matrix",
+]
+css-functions = [
+    "color-matrix",
+    "component-transfer",
+    "drop-shadow",
+    "gaussian-blur",
+]
+default = ["all"]
+diffuse-lighting = [
+    "filtra_core/lighting",
+    "filtra_kernels/diffuse-lighting",
+]
+displacement-map = ["filtra_kernels/displacement-map"]
+drop-shadow = [
+    "gaussian-blur",
+    "color-matrix",
+    "merge",
+    "offset",
+]
+flood = []
+gaussian-blur = [
+    "filtra_core/gaussian-blur",
+    "filtra_kernels/gaussian-blur",
+]
+merge = ["filtra_kernels/merge"]
+morphology = ["filtra_kernels/morphology"]
+offset = []
+specular-lighting = [
+    "filtra_core/lighting",
+    "filtra_kernels/specular-lighting",
+]
+tile = ["filtra_kernels/tile"]
+turbulence = [
+    "filtra_core/turbulence",
+    "filtra_kernels/turbulence",
+]
+
+[lib]
+name = "filtra"
+path = "src/lib.rs"
+
+[dependencies.filtra_core]
+version = "0.1.1"
+default-features = false
+
+[dependencies.filtra_kernels]
+version = "0.1.1"
+default-features = false
+
+[dependencies.filtra_types]
+version = "0.1.1"
+default-features = false
+
+[lints.rust]
+unreachable_pub = "warn"

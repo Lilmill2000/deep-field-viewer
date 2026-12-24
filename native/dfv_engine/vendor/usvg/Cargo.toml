@@ -1,0 +1,166 @@
+# Vendored by Deep Field Viewer (dfv_engine) from crates.io usvg 0.51.0
+# (https://github.com/linebender/resvg, Apache-2.0 or MIT), the normalised
+# manifest as published. The workspace's [patch.crates-io] puts it in the place
+# of the published one. Changes, each marked "DFV CHANGE" in the source:
+#   - src/dfv.rs (new): a limit for the work of one parse and a time when it has
+#     to have ended (`usvg::dfv::limited`), which also asks now and then whether
+#     there is memory;
+#   - src/parser/svgtree/css.rs (new), in the place of the crate simplecss, and
+#     parse.rs: style sheets and `style` attributes. A selector is matched as
+#     browsers do it (simplecss: a power of the depth of the file), a rule is
+#     looked up by its class, id or name, and a value that can't be read leaves
+#     the one before it (an attribute's, an earlier rule's) as in browsers.
+#     `var()`, `light-dark()`, `:root`, `[a^=b]`, `[a$=b]`, `[a*=b]`;
+#   - src/parser/svgtree/{mod,parse,text}.rs, converter.rs, filter.rs, mask.rs,
+#     paint_server.rs, shapes.rs, text.rs, text/layout.rs: the limit is asked for
+#     every element, path, mask, filter, text and copy made, and elements in
+#     elements (also those in a text, and those that a use, a mask or a clip path
+#     names) go no deeper than DEFAULT_MAX_DEPTH;
+#   - converter.rs, tree/mod.rs: the lists of a tree's gradients, patterns, clip
+#     paths, masks and filters aren't made: nothing here asks for them, and they
+#     took 28 s for a file of 6 KB;
+#   - tree/mod.rs, paint_server.rs, writer.rs: the stops of a gradient are shared
+#     by its copies, and those at one place are found in one go;
+#   - src/text/layout.rs, cache.rs: the place of a letter in its text is looked
+#     up, not counted from the start each time; a text is shaped once for all its
+#     spans of one font; and the letters a font lacks are shaped script by script
+#     with the fonts that have them, remembered for the texts to come (the crate
+#     took one other font for all of them, or none: boxes);
+#   - src/parser/units.rs: `font-size: x-large` is the size browsers give it, not
+#     one by the size around it;
+#   - no main.rs, and this manifest without the program, its pico-args and
+#     simplecss.
+# Why: the published crate takes minutes and gigabytes for some files of a few
+# KB (masks in masks, six steps in a selector, a text of 1 MB), can't be stopped,
+# overflows the stack for elements deep in a text, and the crash of an
+# allocation can't be caught. A drawing within the limit, with letters its fonts
+# have and values the crate can read, gives the same tree.
+[package]
+edition = "2024"
+rust-version = "1.89.0"
+name = "usvg"
+version = "0.51.0"
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "An SVG simplification library."
+documentation = "https://docs.rs/usvg/"
+readme = "README.md"
+keywords = ["svg"]
+categories = ["multimedia::images"]
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/linebender/resvg"
+resolver = "2"
+
+[features]
+default = [
+    "svgz",
+    "text",
+    "system-fonts",
+    "memmap-fonts",
+    "writer",
+]
+fontdb = [
+    "text",
+    "dep:fontdb",
+]
+memmap-fonts = [
+    "fontdb",
+    "fontdb/memmap",
+]
+svgz = ["flate2"]
+system-fonts = [
+    "fontdb",
+    "fontdb/fs",
+    "fontdb/fontconfig",
+]
+text = [
+    "harfrust",
+    "skrifa",
+    "unicode-bidi",
+    "unicode-script",
+    "unicode-vo",
+    "writer",
+]
+writer = [
+    "xmlwriter",
+    "base64",
+]
+
+[lib]
+name = "usvg"
+path = "src/lib.rs"
+
+[dependencies.base64]
+version = "0.23"
+optional = true
+
+[dependencies.data-url]
+version = "0.3"
+
+[dependencies.filtra_types]
+version = "0.1.0"
+
+[dependencies.flate2]
+version = "1.1"
+features = ["rust_backend"]
+optional = true
+default-features = false
+
+[dependencies.fontdb]
+version = "0.24"
+optional = true
+default-features = false
+
+[dependencies.harfrust]
+version = "0.16.1"
+optional = true
+
+[dependencies.imagesize]
+version = "0.15.0"
+
+[dependencies.kurbo]
+version = "0.13.0"
+
+[dependencies.log]
+version = "0.4"
+
+[dependencies.roxmltree]
+version = "0.21.1"
+
+[dependencies.siphasher]
+version = "1.0"
+
+[dependencies.skrifa]
+version = "0.50.0"
+features = ["std"]
+optional = true
+default-features = false
+
+[dependencies.strict-num]
+version = "0.1.1"
+
+[dependencies.svgtypes]
+version = "0.16.2"
+
+[dependencies.tiny-skia-path]
+version = "0.12.0"
+
+[dependencies.unicode-bidi]
+version = "0.3"
+optional = true
+
+[dependencies.unicode-script]
+version = "0.5"
+optional = true
+
+[dependencies.unicode-vo]
+version = "0.1"
+optional = true
+
+[dependencies.xmlwriter]
+version = "0.1"
+optional = true

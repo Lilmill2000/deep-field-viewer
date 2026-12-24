@@ -142,6 +142,7 @@ impl CropBox {
         (self.cx + a * ux + b * vx, self.cy + a * uy + b * vy)
     }
 
+    #[cfg(test)]
     pub fn contains(&self, x: f64, y: f64) -> bool {
         let ((ux, uy), (vx, vy)) = self.axes();
         let (dx, dy) = (x - self.cx, y - self.cy);

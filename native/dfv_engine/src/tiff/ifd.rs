@@ -91,29 +91,29 @@ pub struct Layout {
 }
 
 impl Layout {
-    fn u16(&self, b: &[u8]) -> u16 {
+    pub(super) fn u16(&self, b: &[u8]) -> u16 {
         let a = [b[0], b[1]];
         if self.little { u16::from_le_bytes(a) } else { u16::from_be_bytes(a) }
     }
-    fn u32(&self, b: &[u8]) -> u32 {
+    pub(super) fn u32(&self, b: &[u8]) -> u32 {
         let a = [b[0], b[1], b[2], b[3]];
         if self.little { u32::from_le_bytes(a) } else { u32::from_be_bytes(a) }
     }
-    fn u64(&self, b: &[u8]) -> u64 {
+    pub(super) fn u64(&self, b: &[u8]) -> u64 {
         let a = b[..8].try_into().unwrap();
         if self.little { u64::from_le_bytes(a) } else { u64::from_be_bytes(a) }
     }
     /// An offset (4 bytes classic, 8 BigTIFF).
-    fn offset(&self, b: &[u8]) -> u64 {
+    pub(super) fn offset(&self, b: &[u8]) -> u64 {
         if self.big { self.u64(b) } else { self.u32(b) as u64 }
     }
-    fn offset_size(&self) -> usize {
+    pub(super) fn offset_size(&self) -> usize {
         if self.big { 8 } else { 4 }
     }
-    fn tagno_size(&self) -> usize {
+    pub(super) fn tagno_size(&self) -> usize {
         if self.big { 8 } else { 2 }
     }
-    fn tag_size(&self) -> usize {
+    pub(super) fn tag_size(&self) -> usize {
         if self.big { 20 } else { 12 }
     }
 }

@@ -12,6 +12,7 @@ use super::opener::{self, Trigger};
 use super::os::{Cursor, Key, Mods, Msg, Pointer};
 use super::render::{BackBuffer, Rect};
 use super::tools::slot::{Desk, News, Open, Outside, Place, Progress, Showing, Shown, StandIn, Told, Took, Tool, Want};
+use super::tools::crop::Crop;
 use super::tools::{pages, player};
 use super::{arrows, chrome, render, words, App, TOOL_TIMER};
 
@@ -129,6 +130,22 @@ impl App {
         }
     }
 
+    /// Crop or "Save as", by its button or its key: whichever tool takes it, else
+    /// `Crop`, made now, which has both (nothing of it is there before). Not before the
+    /// first frame.
+    #[inline(never)]
+    pub(super) fn tools_act(&mut self, act: words::Act) -> bool {
+        if !self.after_first_done {
+            return false;
+        }
+        let mut hear = |t: &mut dyn Tool, d: &mut Desk| t.act(act, d);
+        if self.offer(Place::Picture, &mut hear).is_none() {
+            self.open_tool(Box::<Crop>::default());
+            self.offer(Place::Picture, &mut hear);
+        }
+        true
+    }
+
     // ------------------------------------------------------------------ asking
 
     /// What the window shows.
@@ -165,7 +182,7 @@ impl App {
             shown: self.shown(),
             picture: self.showing(),
             opening: self.pending_path.is_some(),
-            tool_open: self.handoff.is_some() || self.tools.open.iter().any(|o| !o.with_picture),
+            tool_open: self.tool_open(),
             remote: self.remote.on,
             in_panel: self.tools.keys.is_some(),
             given: &self.tools.given,
@@ -195,6 +212,12 @@ impl App {
                 Want::Relayout => {
                     self.panel_owner();
                     self.lay_tools(false, false);
+                    if self.tools.hide_arrows() {
+                        self.hide_arrows();
+                    }
+                    if let (Some(_), Some((x, y))) = (self.tools.cursor, self.last_pointer) {
+                        self.tools_cursor(x, y);
+                    }
                 }
                 Want::Say(text) => {
                     match text {
@@ -227,7 +250,16 @@ impl App {
                 Want::CloseWindow => self.win.close(),
             }
         }
+        if self.tools.beside != self.tool_open() {
+            // (One that stays in the window has come out, or rests again.)
+            self.tell_beside();
+        }
         self.arm_tools();
+    }
+
+    /// `Desk::tool_open`, for those that came with the picture.
+    fn tool_open(&self) -> bool {
+        self.handoff.is_some() || self.tools.others()
     }
 
     /// Every tool hears it.
@@ -240,6 +272,7 @@ impl App {
 
     /// Another tool has come or gone: those of the picture hear of it.
     pub(super) fn tell_beside(&mut self) {
+        self.tools.beside = self.tool_open();
         let ids: Vec<u32> = self.tools.open.iter().filter(|o| o.with_picture).map(|o| o.id).collect();
         for id in ids {
             self.inform(id, News::Tools);
@@ -507,7 +540,7 @@ impl App {
     #[inline(never)]
     pub(super) fn settle(&mut self, note: String) {
         let hint = self.tools.hint().map(String::from);
-        let plays = self.showing().is_some_and(|p| player::plays(&p)) && !self.tools.still();
+        let plays = self.showing().is_some_and(|p| player::plays(&p)) && !self.tools.still() && !self.tool_open();
         self.say(hint.unwrap_or_else(|| match (note.is_empty(), plays) {
             (true, false) => words::VIEW_HINT.into(),
             (true, true) => format!("{}  \u{b7}  {}", player::HINT, words::VIEW_HINT),

@@ -234,7 +234,12 @@ pub fn bits_of(a: &Array, t: Tone) -> u8 {
 /// `to_rgb8` into `out`: row `y` at `out[y * stride..]`, `width * 3` bytes
 /// of it (the frame's own rows); the bits per sample.
 pub fn to_rgb8_into(a: &Array, t: Tone, out: &mut [u8], stride: usize) -> u8 {
-    let (w, h) = (a.width, a.height);
+    rows_to_rgb8(a, t, 0, out, stride)
+}
+
+/// `to_rgb8_into` for the rows from `y0` on that `out` has room for.
+pub(crate) fn rows_to_rgb8(a: &Array, t: Tone, y0: usize, out: &mut [u8], stride: usize) -> u8 {
+    let w = a.width;
     let c = a.channels;
     let is_float = matches!(a.values, Values::F16(_) | Values::F32(_));
     let linear = t.linear.unwrap_or(is_float);
@@ -242,15 +247,26 @@ pub fn to_rgb8_into(a: &Array, t: Tone, out: &mut [u8], stride: usize) -> u8 {
     let alpha = c == 2 || c == 4;
     let colours = if alpha { c - 1 } else { c };
     if let (Values::U8(v), To8::Same, 3) = (&a.values, &colour, c) {
-        for y in 0..h {
-            out[y * stride..y * stride + w * 3].copy_from_slice(&v[y * w * 3..(y + 1) * w * 3]);
+        for (row, from) in out.chunks_mut(stride).zip(v[y0 * w * 3..].chunks_exact(w * 3)) {
+            row[..w * 3].copy_from_slice(from);
         }
         return bits;
     }
     let cover = if alpha { Some(to8(&a.values, t.depth, false).0) } else { None };
     let in_light = alpha && t.premultiplied && linear && is_float;
-    for p in 0..w * h {
-        let base = p * c;
+    if let (Values::U8(v), To8::Same, Some(To8::Same)) = (&a.values, &colour, &cover) {
+        // Bytes with an alpha: the same as below, without asking what each one is.
+        for (row, from) in out.chunks_mut(stride).zip(v[y0 * w * c..].chunks_exact(w * c)) {
+            for (px, from) in row.chunks_exact_mut(3).zip(from.chunks_exact(c)) {
+                let al = from[c - 1];
+                let ink = if c == 4 { [from[0], from[1], from[2]] } else { [from[0]; 3] };
+                px.copy_from_slice(&if al == 255 { ink } else { [0, 1, 2].map(|k| on_page(ink[k], al, k, t.premultiplied)) });
+            }
+        }
+        return bits;
+    }
+    for p in 0..w * (a.height - y0).min(out.len().div_ceil(stride)) {
+        let base = (y0 * w + p) * c;
         let at = (p / w) * stride + (p % w) * 3;
         let px = &mut out[at..at + 3];
         if in_light {
@@ -267,17 +283,23 @@ pub fn to_rgb8_into(a: &Array, t: Tone, out: &mut [u8], stride: usize) -> u8 {
             *o = get(&a.values, &colour, base + if colours == 1 { 0 } else { k });
         }
         if let Some(cover) = &cover {
-            let al = get(&a.values, cover, base + c - 1) as u32;
+            let al = get(&a.values, cover, base + c - 1);
             if al < 255 {
                 for (k, o) in px.iter_mut().enumerate() {
-                    let ink = *o as u32;
-                    let ink = if t.premultiplied { ink.min(al) * 255 } else { ink * al };
-                    *o = ((ink + PAGE[k] as u32 * (255 - al) + 127) / 255) as u8;
+                    *o = on_page(*o, al, k, t.premultiplied);
                 }
             }
         }
     }
     bits
+}
+
+/// `ink` of opacity `al` on the page, for colour `k`.
+#[inline(always)]
+fn on_page(ink: u8, al: u8, k: usize, premultiplied: bool) -> u8 {
+    let al = al as u32;
+    let ink = if premultiplied { (ink as u32).min(al) * 255 } else { ink as u32 * al };
+    ((ink + PAGE[k] as u32 * (255 - al) + 127) / 255) as u8
 }
 
 /// The page colour in linear light, as float32 (formats.py:404-405).
@@ -358,6 +380,19 @@ mod tests {
         assert_eq!((rgb[0], bits), (255, 2));
         let (rgb, bits) = to_rgb8(&arr(1, 1, Values::U32(vec![u32::MAX])), Tone::default());
         assert_eq!((rgb[0], bits), (255, 32));
+    }
+
+    #[test]
+    fn bytes_with_an_alpha_are_as_any_samples() {
+        for (c, premultiplied) in [(2, false), (2, true), (4, false), (4, true)] {
+            let v: Vec<u8> = (0..256 * 256 * c).map(|i| if i % c == c - 1 { (i / c / 256) as u8 } else { (i / c + i % c * 5) as u8 }).collect();
+            let t = Tone { premultiplied, ..Tone::default() };
+            let bytes = to_rgb8(&arr(256 * 256, c, Values::U8(v.clone())), t);
+            // (Of 16 bits, by the loop for all kinds.)
+            let words = to_rgb8(&arr(256 * 256, c, Values::U16(v.iter().map(|&b| b as u16 * 257).collect())), t);
+            assert!(bytes.0 == words.0, "{c} channels, {premultiplied}");
+            assert_eq!((bytes.1, words.1), (8, 16));
+        }
     }
 
     #[test]

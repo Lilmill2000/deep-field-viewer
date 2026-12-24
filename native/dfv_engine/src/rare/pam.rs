@@ -59,10 +59,33 @@ fn strip_start(b: &[u8]) -> &[u8] {
     &b[b.iter().position(|&c| !space(c)).unwrap_or(b.len())..]
 }
 
-/// `_read_pam`: a header of named values ending in ENDHDR, then the
-/// samples. TUPLTYPE says what the channels are; one that ends in _ALPHA
-/// has transparency last.
-pub fn read(data: &[u8], budget: Budget) -> Read {
+/// What the header of a PAM says.
+pub(crate) struct Head {
+    pub width: usize,
+    pub height: usize,
+    pub count: usize,
+    most: u32,
+    what: Vec<u8>,
+    /// Where the samples start.
+    pub start: usize,
+}
+
+impl Head {
+    /// Bytes a sample.
+    pub fn size(&self) -> usize {
+        if self.most > 255 { 2 } else { 1 }
+    }
+
+    /// The header for `rows` of this picture's rows.
+    pub fn text(&self, rows: usize) -> Vec<u8> {
+        let mut text = format!("P7\nWIDTH {}\nHEIGHT {rows}\nDEPTH {}\nMAXVAL {}\nTUPLTYPE ", self.width, self.count, self.most).into_bytes();
+        text.extend_from_slice(&self.what);
+        text.extend_from_slice(b"\nENDHDR\n");
+        text
+    }
+}
+
+pub(crate) fn head(data: &[u8]) -> Result<Head, crate::small::Refused> {
     let head = &data[..data.len().min(HEAD_BYTES)];
     let end = find(head, b"ENDHDR", 0);
     let start = end.and_then(|e| find(head, b"\n", e)).map_or(0, |i| i + 1);
@@ -89,23 +112,30 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
     if width < 1 || height < 1 || !(1..=64).contains(&count) || !(1..=65535).contains(&most) {
         return Err(said("the PAM header makes no sense"));
     }
-    let size = if most > 255 { 2 } else { 1 };
-    let (width, height, count) = (width as u64, height as u64, count as usize);
-    check_room(width as usize, height as usize, count * size, budget, "PAM")?;
+    let what = field(b"TUPLTYPE").unwrap_or(b"").to_vec();
+    Ok(Head { width: width as usize, height: height as usize, count: count as usize, most: most as u32, what, start })
+}
+
+/// `_read_pam`: a header of named values ending in ENDHDR, then the
+/// samples. TUPLTYPE says what the channels are; one that ends in _ALPHA
+/// has transparency last.
+pub fn read(data: &[u8], budget: Budget) -> Read {
+    let head = head(data)?;
+    let size = head.size();
+    let Head { width, height, count, most, what, start } = head;
+    check_room(width, height, count * size, budget, "PAM")?;
     let need = start as u128 + width as u128 * height as u128 * count as u128 * size as u128;
     if need > data.len() as u128 {
         return Err(incomplete("PAM", data.len() as u64, need));
     }
-    let what = field(b"TUPLTYPE").unwrap_or(b"");
     let colours = if what.starts_with(b"RGB") || (what.is_empty() && count >= 3) { 3 } else { 1 };
     let alpha = what.ends_with(b"_ALPHA") && count > colours;
     if count < colours {
         return Err(said("the PAM file has fewer channels than its TUPLTYPE names"));
     }
     let keep = colours + alpha as usize;
-    let n = width as usize * height as usize;
+    let n = width * height;
     let raster = &data[start..start + n * count * size];
-    let most = most as u32;
     let depth = 32 - most.leading_zeros();
     let odd = most != (1 << depth) - 1;
     // an odd top value (1000, say): spread to the type's full range

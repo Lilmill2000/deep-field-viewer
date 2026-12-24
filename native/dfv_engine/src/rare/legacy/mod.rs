@@ -9,15 +9,20 @@ mod icns;
 mod im;
 mod msp;
 mod pcd;
+mod rows;
 mod sgi;
 mod sun;
-mod xbm;
-mod xpm;
+pub(crate) mod xbm;
+pub(crate) mod xpm;
 
 use std::path::Path;
+use std::sync::Arc;
+
+pub(super) use rows::make;
 
 use super::{dropped_kind, Read};
 use crate::budget::Budget;
+use crate::mapped::Mapped;
 use crate::small::Refused;
 use crate::sniff::Kind;
 
@@ -39,13 +44,14 @@ pub const fn ready(kind: Kind) -> bool {
 }
 
 /// Read `data`, the whole of `file`, as `kind`. (The name is for messages.)
-pub fn read(kind: Kind, file: &Path, data: &[u8], budget: Budget) -> Read {
+pub fn read(kind: Kind, file: &Path, mapped: &Arc<Mapped>, budget: Budget) -> Read {
+    let data: &[u8] = mapped;
     match kind {
         Kind::Icns => icns::read(file, data, budget),
-        Kind::Sgi => sgi::read(file, data, budget),
+        Kind::Sgi => sgi::read(mapped, budget),
         Kind::Xbm => xbm::read(file, data, budget),
         Kind::Xpm => xpm::read(file, data, budget),
-        Kind::Sun => sun::read(file, data, budget),
+        Kind::Sun => sun::read(mapped, budget),
         Kind::Msp => msp::read(file, data, budget),
         Kind::Dcx => dcx::read(file, data, budget),
         Kind::Blp => blp::read(file, data, budget),

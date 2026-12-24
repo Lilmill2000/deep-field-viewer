@@ -92,6 +92,9 @@ pub(super) struct Start {
     pub(super) saved: Option<placement::Saved>,
     /// Windows' fade-in is turned off.
     pub(super) fade_off: bool,
+    /// The file that came later, and when (`name`).
+    #[cfg(any(test, target_os = "macos"))]
+    named: std::cell::OnceCell<(PathBuf, Request, Instant)>,
 }
 
 /// `DFV_TEST_SIZE=WxH`: a client size of at least 1 x 1.
@@ -185,6 +188,29 @@ impl Start {
             test_size,
             saved: if test_size.is_some() { None } else { settings.saved },
             fade_off,
+            #[cfg(any(test, target_os = "macos"))]
+            named: Default::default(),
+        }
+    }
+
+    /// The file named, what was asked for with it, and since when it is waited for: by
+    /// the command line, or else by `name`.
+    fn named(&self) -> (Option<&PathBuf>, Option<&Request>, Instant) {
+        #[cfg(any(test, target_os = "macos"))]
+        if let Some((path, request, at)) = self.named.get() {
+            return (Some(path), Some(request), *at);
+        }
+        (self.path.as_ref(), self.request.as_ref(), self.started)
+    }
+
+    /// Finder names its file only once the event loop runs, though before there is a window:
+    /// from here on all is as if it had been on the command line.
+    #[cfg(any(test, target_os = "macos"))]
+    pub(super) fn name(&self, path: PathBuf) {
+        let token = self.opener.want(path.clone());
+        let request = Request { token, trigger: Trigger::Argv, file: path.to_string_lossy().into_owned(), at: trace::now() };
+        if self.named.set((path, request, Instant::now())).is_ok() {
+            self.make_app();
         }
     }
 
@@ -192,7 +218,7 @@ impl Start {
     /// `Opening …` when a file is named.
     pub(super) fn make_app(&self) {
         APP.with(|a| *a.borrow_mut() = Some(App::new(self)));
-        if let Some(p) = &self.path {
+        if let Some(p) = self.named().0 {
             // `open_path` (1861-1863): drawn once text may be (§3.5).
             with_app(|a| {
                 a.say(words::opening(&base_name(p)));
@@ -203,7 +229,7 @@ impl Start {
 
     /// 5. What the window is titled when it is made.
     pub(super) fn title(&self) -> String {
-        title(self.path.as_deref())
+        title(self.named().0.map(|p| p.as_path()))
     }
 
     /// The window exists (hidden).
@@ -217,6 +243,23 @@ impl Start {
         });
     }
 
+    /// P4-5: the first frame is drawn off this thread while the show runs, for
+    /// the client area the window will have once shown. (Once: on Linux and
+    /// macOS it is known before there is a window, and this called then.)
+    pub(super) fn draw_first(&self, win: Win, client: impl FnOnce() -> (i32, i32)) {
+        let (path, _, since) = self.named();
+        if path.is_none() || self.traced.exit_at.is_some() || with_app(|a| a.first.is_some()) == Some(true) {
+            return;
+        }
+        let (w, h) = client();
+        let dpi = with_app(|a| {
+            a.win = win;
+            a.dpi()
+        });
+        let f = first::start(self.opener, first::Target { w, h, dpi: dpi.unwrap_or(96) }, win, since, self.first_ms);
+        with_app(|a| a.first = f);
+    }
+
     /// The last before the show. `client`: the client area's size the window
     /// will have once shown.
     pub(super) fn before_show(&self, win: Win, client: impl FnOnce() -> (i32, i32)) {
@@ -225,14 +268,7 @@ impl Start {
             let m = os::loaded_modules();
             with_app(|a| a.modules_before_show = Some(m));
         }
-        // P4-5: the first frame is drawn off this thread while the show runs,
-        // for the client area the window will have once shown.
-        if self.path.is_some() && self.traced.exit_at.is_none() {
-            let (w, h) = client();
-            let dpi = with_app(|a| a.dpi()).unwrap_or(96);
-            let f = first::start(self.opener, first::Target { w, h, dpi }, win, self.started, self.first_ms);
-            with_app(|a| a.first = f);
-        }
+        self.draw_first(win, client);
         if first::lost_variant() == first::Lost::Cloak {
             // Lost-paint variant b: shown cloaked, uncloaked by the first frame's paint.
             win.cloak(true);
@@ -261,11 +297,12 @@ impl Start {
         steps::stamp(steps::Step::Published);
         // P4-5: the first frame, if the `dfv-first` thread has it, presented now.
         update(win, with_app(|a| a.on_first()));
-        if self.path.is_none() {
+        let (path, _, since) = self.named();
+        if path.is_none() {
             // The empty canvas is the first frame (§6.6; its text comes with P3-4).
             update(win, with_app(|a| a.first_frame()));
         } else {
-            let left = self.first_ms - self.started.elapsed().as_secs_f64() * 1e3;
+            let left = self.first_ms - since.elapsed().as_secs_f64() * 1e3;
             if left >= 10.0 {
                 win.timer(FIRST_TIMER, left.ceil() as u32);
             } else {
@@ -317,7 +354,8 @@ fn put_away() -> Option<App> {
 impl App {
     /// The viewer as it is before its window exists.
     fn new(start: &Start) -> App {
-        let path = start.path.as_ref().map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()));
+        let (path, request, _) = start.named();
+        let path = path.map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()));
         App {
             win: Win::default(),
             clock: start.clock,
@@ -335,7 +373,7 @@ impl App {
             paging_from: path,
             page_key: None,
             looking: Default::default(),
-            request: start.request.clone(),
+            request: request.cloned(),
             loaded_note: String::new(),
             fail_text: None,
             shot: None,
@@ -365,7 +403,8 @@ impl App {
             first_paint_done: None,
             full_paint_done: None,
             last_paint: None,
-            repaint_asked: false,
+            // (Paints are lost only on Windows.)
+            repaint_asked: cfg!(not(any(windows, test))),
             first: None,
             first_adopted: false,
             first_miss: "",
@@ -425,8 +464,6 @@ impl App {
             dpi_changes: 0,
             taskbar: None,
             icons: [0, 0],
-            raw_wait: None,
-            raw_waits_done: 0,
             handoff: None,
             handoff_seq: 0,
             tool_wait: None,
@@ -469,6 +506,7 @@ impl Start {
             test_size: None,
             saved: None,
             fade_off: true,
+            named: Default::default(),
         }
     }
 }
@@ -508,6 +546,17 @@ impl Viewer {
     /// is in by then, as much as a busy PC has read.
     pub(super) fn show(path: PathBuf, client: (i32, i32), activated: bool, showing: impl FnOnce()) -> Viewer {
         Viewer::start(|| Start { first_ms: 1e6, ..Start::of_test(Some(path)) }, client, 96, activated, showing)
+    }
+
+    /// The same with the file named only once the viewer is there, as Finder does it.
+    pub(super) fn named(path: PathBuf, client: (i32, i32)) -> Viewer {
+        let read = || {
+            let start = Start::of_test(None);
+            start.make_app();
+            start.name(path);
+            start
+        };
+        Viewer::start(read, client, 96, true, || ())
     }
 
     fn start(read: impl FnOnce() -> Start, client: (i32, i32), dpi: u32, activated: bool, showing: impl FnOnce()) -> Viewer {
@@ -580,6 +629,18 @@ impl Drop for Viewer {
         // (As `Start::end`, but its pictures' files are to be free.)
         if let Some(app) = put_away() {
             app.cache.drop_all();
+            let (opener, began) = (app.opener, std::time::Instant::now());
+            drop(app);
+            // (A picture handed over as the window went, or still on its way to it.)
+            loop {
+                let now = opener.counts();
+                let none = opener.take().is_empty();
+                opener.taken();
+                if none && !now.running || now.hold || now.hold_raw || began.elapsed() > Duration::from_secs(10) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         super::bands::POSTED.store(false, std::sync::atomic::Ordering::Release);
         super::PREVIEWS_IN.lock().unwrap_or_else(|p| p.into_inner()).clear();
