@@ -89,6 +89,7 @@ fn press(letter: char) {
 fn seen() {
     if let Some(w) = window::window(FIRST).filter(|w| w.is_minimized() == Some(true)) {
         w.set_minimized(false);
+        window::look(FIRST);
     }
 }
 

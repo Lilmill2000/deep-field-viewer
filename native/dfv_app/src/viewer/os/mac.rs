@@ -52,6 +52,7 @@ extern "C" {
     static NSWindowDidEnterFullScreenNotification: Id;
     static NSWindowWillExitFullScreenNotification: Id;
     static NSWindowDidExitFullScreenNotification: Id;
+    static NSWindowWillMiniaturizeNotification: Id;
     static NSWindowDidMiniaturizeNotification: Id;
     static NSWindowDidDeminiaturizeNotification: Id;
     static NSApplicationDidHideNotification: Id;
@@ -264,7 +265,9 @@ pub fn start(hears: fn(Heard) -> bool) -> bool {
         for (name, ..) in full_names() {
             send!(told, c"addObserver:selector:name:object:", ours => Id, selector(c"dfvFull:") => Id, name => Id, any => Id; ());
         }
+        // (Looked at a moment after each, when it is so; a slow Mac takes its time from "will" to "did".)
         for name in [
+            NSWindowWillMiniaturizeNotification,
             NSWindowDidMiniaturizeNotification,
             NSWindowDidDeminiaturizeNotification,
             NSApplicationDidHideNotification,
