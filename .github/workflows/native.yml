@@ -8,6 +8,8 @@
 #                 with the oldest C library the program runs on
 #                 (Two machines of a slow kind share the tests: "part". One of them has the program.)
 #   report        their numbers side by side
+# What was kept of an earlier run may take 5 minutes to come: it stood still for 45 once.
+# Without it all is made anew.
 name: Native
 
 on:
@@ -54,6 +56,8 @@ jobs:
       - name: Fixtures, kept
         id: kept
         uses: actions/cache/restore@v6
+        timeout-minutes: 5
+        continue-on-error: true
         with:
           path: native/target/fixtures
           key: fixtures-${{ hashFiles('native/dfv_engine/tests/fixtures/*', '!native/dfv_engine/tests/fixtures/sweep.*', '*.py', 'tests/_util.py') }}
@@ -136,6 +140,8 @@ jobs:
       - name: Libraries, kept
         id: kept
         uses: actions/cache/restore@v6
+        timeout-minutes: 5
+        continue-on-error: true
         with:
           path: native/third_party/out
           key: libraries-windows-${{ steps.libraries.outputs.key }}
@@ -154,6 +160,8 @@ jobs:
       - name: Crates, kept
         id: crates
         uses: actions/cache/restore@v6
+        timeout-minutes: 5
+        continue-on-error: true
         with:
           path: |
             native/target/quick/release/build/*
@@ -272,6 +280,8 @@ jobs:
         id: nasm
         if: runner.arch == 'X64'
         uses: actions/cache@v6
+        timeout-minutes: 5
+        continue-on-error: true
         with:
           path: ~/nasm
           key: nasm-${{ env.NASM_SHA256 }}-${{ matrix.os }}-${{ matrix.glibc }}
@@ -301,6 +311,8 @@ jobs:
       - name: Libraries, kept
         id: kept
         uses: actions/cache/restore@v6
+        timeout-minutes: 5
+        continue-on-error: true
         with:
           path: native/third_party/out
           key: libraries-${{ matrix.os }}-${{ matrix.glibc }}-${{ steps.libraries.outputs.key }}
@@ -321,6 +333,8 @@ jobs:
       - name: Crates, kept
         id: crates
         uses: actions/cache/restore@v6
+        timeout-minutes: 5
+        continue-on-error: true
         with:
           path: |
             native/target/quick/release/build/*

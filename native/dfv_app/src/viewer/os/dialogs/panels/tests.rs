@@ -29,29 +29,40 @@ static BEFORE_MAIN: extern "C" fn() = {
 
 #[test]
 fn the_panels_can_be_made() {
+    // (AppKit may wait for ever for something that this PC doesn't have. A file panel is a
+    // program of the system's own, and a slow Mac that starts it for the first time took
+    // more than 60 s: so a second try.)
+    if !made_within(Duration::from_secs(120)) {
+        assert!(made_within(Duration::from_secs(120)), "not made in 120 s, twice");
+    }
+}
+
+/// Whether they were made in that time; where it stood is told if not.
+fn made_within(most: Duration) -> bool {
     let me = std::env::current_exe().unwrap();
     let mut start = std::process::Command::new(me);
     start.env(THERE, "1").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = start.spawn().unwrap();
-    // (AppKit may wait for ever for something that this PC doesn't have.)
-    let end = Instant::now() + Duration::from_secs(60);
-    while child.try_wait().unwrap().is_none() && Instant::now() < end {
+    let (began, mut child) = (Instant::now(), start.spawn().unwrap());
+    while child.try_wait().unwrap().is_none() && began.elapsed() < most {
         std::thread::sleep(Duration::from_millis(50));
     }
     let late = child.try_wait().unwrap().is_none();
     if late {
+        if let Ok(stood) = std::process::Command::new("sample").args([&child.id().to_string(), "1", "-mayDie"]).output() {
+            println!("{}", String::from_utf8_lossy(&stood.stdout).lines().take(70).collect::<Vec<_>>().join("\n"));
+        }
         child.kill().unwrap();
     }
     let out = child.wait_with_output().unwrap();
     let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
-    println!("{said}");
-    assert!(!late, "not made in 60 s: {said}");
-    assert!(out.status.success() && said.contains("panels made"), "{:?}: {said}", out.status);
+    println!("after {:?}: {said}", began.elapsed());
+    assert!(late || out.status.success() && said.contains("panels made"), "{:?}: {said}", out.status);
+    !late
 }
 
 fn panels() {
     let main = MainThreadMarker::new().expect("the first thread");
-    // (Said as it goes: a slow Mac took more than the 60 s.)
+    // (Said as it goes: a slow Mac may not come to the end.)
     let began = Instant::now();
     let _app = objc2_app_kit::NSApplication::sharedApplication(main);
     println!("AppKit after {:?}", began.elapsed());

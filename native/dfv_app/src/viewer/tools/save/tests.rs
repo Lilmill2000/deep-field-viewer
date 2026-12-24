@@ -1204,10 +1204,15 @@ fn a_target_that_cannot_be_written() {
         std::fs::set_permissions(p.path("only.png"), to).unwrap();
     };
     read_only(true);
-    p.export("only.png", "png");
-    p.wait();
-    failed("only.png");
-    assert_eq!(std::fs::read(p.path("only.png")).unwrap(), b"before");
+    if cfg!(windows) || std::fs::OpenOptions::new().write(true).open(p.path("only.png")).is_err() {
+        // (root writes it all the same)
+        p.export("only.png", "png");
+        p.wait();
+        failed("only.png");
+        assert_eq!(std::fs::read(p.path("only.png")).unwrap(), b"before");
+    } else {
+        println!("a read-only file, as this user is root: skipped");
+    }
     read_only(false);
     std::fs::remove_file(p.path("only.png")).unwrap();
     // In use by another program that shares nothing of it.

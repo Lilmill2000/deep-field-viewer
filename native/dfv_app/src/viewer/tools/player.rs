@@ -733,7 +733,11 @@ mod tests {
         }
 
         fn next(&mut self, cancel: &AtomicI32) -> Result<Option<anim::Shown>, Error> {
-            std::thread::sleep(self.slow);
+            // (Work, not a sleep: macOS lets a thread that gives way sleep up to 130 ms longer.)
+            let start = Instant::now();
+            while start.elapsed() < self.slow {
+                std::hint::spin_loop();
+            }
             while self.gate.as_ref().is_some_and(|g| g.0 == self.at && g.1.load(Ordering::Relaxed) == 0) {
                 if cancel.load(Ordering::Relaxed) != 0 {
                     return Err(Error::internal("told to stop"));

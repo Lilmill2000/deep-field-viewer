@@ -270,22 +270,30 @@ fn cancelled_at_any_moment() {
         };
         let start = Instant::now();
         run(&AtomicI32::new(0)).unwrap();
-        let whole = start.elapsed();
+        // (On a machine that was slower just then the moments come after the end:
+        // what an encode takes is the shortest of those that weren't stopped.)
+        let mut whole = start.elapsed();
         std::fs::remove_file(&to).unwrap();
         let mut stopped = 0;
         for i in 0..10 {
             let cancel = AtomicI32::new(0);
-            let (r, late) = std::thread::scope(|s| {
+            let start = Instant::now();
+            let (r, late, took) = std::thread::scope(|s| {
                 let at = s.spawn(|| {
                     std::thread::sleep(whole * i / 10);
                     cancel.store(1, Ordering::Relaxed);
                     Instant::now()
                 });
                 let r = run(&cancel);
-                (r, Instant::now().saturating_duration_since(at.join().unwrap()))
+                let end = Instant::now();
+                let at = at.join().unwrap();
+                (r, end.saturating_duration_since(at), end - start)
             });
             match r {
-                Ok(()) => std::fs::remove_file(&to).unwrap(),
+                Ok(()) => {
+                    whole = whole.min(took);
+                    std::fs::remove_file(&to).unwrap();
+                }
                 Err(Refusal::Cancelled) => {
                     stopped += 1;
                     assert!(late.as_secs_f64() < 3.0, "lossless {lossless}, {threads} threads, {i}: {late:?} late");
