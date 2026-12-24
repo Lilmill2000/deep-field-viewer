@@ -1880,27 +1880,30 @@ mod tests {
 
     #[test]
     fn lowest_failing_task_is_the_error() {
-        // Band 3 fails late, band 7 at once; both are under way together. (On a machine
-        // that gives the other threads no time meanwhile 7 doesn't begin: another try.)
-        for left in (0..5).rev() {
-            let s = Arc::new(Stripes { fail: [3, 7].into(), slow: [3].into(), ..Stripes::new(10, 4) });
-            let st = store(&s, header(10, 80, 4, 1), 8);
-            let e = st.load_frame().err().unwrap();
-            assert_eq!(e.kind, ErrorKind::Damaged);
-            assert_eq!(e.reason, "band 3 is damaged");
-            let ran = filled(&s);
-            assert!([0, 1, 2, 3].iter().all(|b| ran.contains(b)), "{ran:?}");
-            if !ran.contains(&7) {
-                assert!(left > 0, "{ran:?}");
-                continue;
+        // Band 3 fails late, band 7 at once; both are under way together: 3 waits until 7
+        // has begun. (Beside other tests the shared threads may come after seconds.)
+        let begun = Arc::new((Mutex::new(false), Condvar::new()));
+        let told = begun.clone();
+        let hook: Hook = Box::new(move |b| match b {
+            3 => drop(told.1.wait_timeout_while(lock(&told.0), Duration::from_secs(60), |begun| !*begun)),
+            7 => {
+                *lock(&told.0) = true;
+                told.1.notify_all();
             }
-            let status = st.status();
-            assert!((0..3).all(|b| status.band_done(b)));
-            assert!(!status.band_done(3) && !status.band_done(7));
-            assert_eq!(status.error().unwrap().reason, "band 3 is damaged");
-            assert!(status.done());
-            return;
-        }
+            _ => {}
+        });
+        let s = Arc::new(Stripes { fail: [3, 7].into(), slow: [3].into(), hook: Some(hook), ..Stripes::new(10, 4) });
+        let st = store(&s, header(10, 80, 4, 1), 8);
+        let e = st.load_frame().err().unwrap();
+        assert_eq!(e.kind, ErrorKind::Damaged);
+        assert_eq!(e.reason, "band 3 is damaged");
+        let ran = filled(&s);
+        assert!([0, 1, 2, 3, 7].iter().all(|b| ran.contains(b)), "{ran:?}");
+        let status = st.status();
+        assert!((0..3).all(|b| status.band_done(b)));
+        assert!(!status.band_done(3) && !status.band_done(7));
+        assert_eq!(status.error().unwrap().reason, "band 3 is damaged");
+        assert!(status.done());
     }
 
     #[test]

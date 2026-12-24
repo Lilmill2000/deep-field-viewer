@@ -897,7 +897,7 @@ fn clib_low_memory_child() {
         ("writing, on the pool", lossy, Some(&POOL)),
         ("writing without loss, on the pool", lossless, Some(&POOL)),
     ] {
-        let (start, before) = (job::committed(), caught());
+        let (start, held, before) = (job::committed(), job::held(), caught());
         let (mut spare, mut errors, mut good, mut written) = (0, 0, 0, 0);
         while good < 3 {
             assert!(spare < 400 * MB, "{name}: still an error with {} MB to spare", spare / MB);
@@ -910,7 +910,7 @@ fn clib_low_memory_child() {
             spare += step;
         }
         job.set(None);
-        let left = job::committed().saturating_sub(start);
+        let left = job::held().saturating_sub(held);
         let threw = caught() - before;
         println!("{name}: {errors} errors, {threw} of them exceptions, then well with {} MB to spare; {} KB left behind", spare / MB, left >> 10);
         assert!(errors > 3, "{name}: the limit did not hold");

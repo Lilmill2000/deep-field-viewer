@@ -106,8 +106,15 @@ pub fn committed() -> u64 {
 
 /// What this process has in memory now, files aside. (Addresses alone cost
 /// nothing: glibc keeps up to 40 MB of the stacks of threads that have ended.)
+/// What glibc keeps for the next request is given back first: 20 to 27 MB after an
+/// AVIF on eight threads, as much after nine errors as after a hundred.
 #[cfg(target_os = "linux")]
 pub fn held() -> u64 {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: only gives back what is free.
+    unsafe {
+        libc::malloc_trim(0);
+    }
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let line = status.lines().find_map(|l| l.strip_prefix("RssAnon:")).unwrap();
     line.trim().split(' ').next().unwrap().parse::<u64>().unwrap() << 10

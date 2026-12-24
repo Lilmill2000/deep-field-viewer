@@ -341,7 +341,7 @@ fn refusals_child() {
         ASKED.store(0, Ordering::Relaxed);
         write(&part, &px, w, settings, threads).unwrap();
         let all = ASKED.load(Ordering::Relaxed);
-        let start = job::committed();
+        let held = job::held();
         let (mut errors, mut well) = (0, 0);
         // All of the first, which are the big ones, then some, and the last: of
         // those libaom says only that something went wrong.
@@ -362,7 +362,7 @@ fn refusals_child() {
             }
         }
         REFUSED.store(usize::MAX, Ordering::Relaxed);
-        let left = job::committed().saturating_sub(start);
+        let left = job::held().saturating_sub(held);
         println!("{settings:?}, {threads} threads: {all} requests; {errors} errors, {well} well without; {} KB left behind", left >> 10);
         assert!(left < 20 << 20);
     }
@@ -385,7 +385,7 @@ fn low_memory_child() {
     for (lossless, threads, (w, h)) in [(false, 1, (1100, 900)), (false, 8, (2000, 1500)), (true, 8, (1100, 900))] {
         let (settings, px) = (Settings::new(90, lossless), picture(w, h, 9));
         let want = write(&part, &px, w, settings, threads).unwrap();
-        let start = job::committed();
+        let (start, held) = (job::committed(), job::held());
         let (mut spare, mut errors, mut good) = (0, 0, 0);
         while good < 3 {
             assert!(spare < 1500 * MB, "{settings:?}: still an error with {} MB to spare", spare / MB);
@@ -406,21 +406,9 @@ fn low_memory_child() {
             }
             spare += 4 * MB;
         }
-        let left = job::committed().saturating_sub(start);
+        let left = job::held().saturating_sub(held);
         println!("{settings:?}, {threads} threads: {errors} errors, then well with {} MB to spare; {} KB left behind", spare / MB, left >> 10);
-        assert!(errors > 5, "{errors} errors");
-        if left >= 20 * MB {
-            // Something of each of them, or what glibc keeps for the next thread? The same
-            // errors once more: that grows with them, this doesn't.
-            for i in 0..errors {
-                job.set(Some(job::committed() + 4 * MB * i));
-                let _ = avif::write(&part, &view(&px, w), settings, TAGS, threads, &AtomicI32::new(0));
-                job.set(None);
-            }
-            let after = job::committed().saturating_sub(start);
-            println!("after as many errors again: {} KB", after >> 10);
-            assert!(left < 40 * MB && after < left + left / 4, "{} MB left behind, then {}", left / MB, after / MB);
-        }
+        assert!(errors > 5 && left < 20 * MB, "{errors} errors, {} MB left behind", left / MB);
     }
     let _ = std::fs::remove_dir_all(&d);
     println!("child ok");

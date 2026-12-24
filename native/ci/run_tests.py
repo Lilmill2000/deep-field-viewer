@@ -214,8 +214,9 @@ def run(report, part):
         if not results and not more:
             continue        # (Nothing in it is for this system.)
         print(f'{test["name"]}: {", ".join(f"{n} {state}" for state, n in sorted(count.items()))} in {seconds:.1f} s', flush=True)
-        if count["failed"] or more and not count["passed"] or count["known"]:
-            bad += [test["name"]] if count["failed"] or more and not count["passed"] else []
+        nothing = more and not count["passed"] + count["skipped"]       # (It has another name now.)
+        if count["failed"] or nothing or count["known"]:
+            bad += [test["name"]] if count["failed"] or nothing else []
             print(f"::group::{test['name']} failed\n{show}\n::endgroup::", flush=True)
     total = collections.Counter(state for state, _ in everything.values())
     print(f"\n{total['passed']} passed, {total['failed']} failed, {total['skipped']} skipped in whole or in part, {total['ignored']} ignored, "
