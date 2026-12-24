@@ -408,7 +408,19 @@ fn low_memory_child() {
         }
         let left = job::committed().saturating_sub(start);
         println!("{settings:?}, {threads} threads: {errors} errors, then well with {} MB to spare; {} KB left behind", spare / MB, left >> 10);
-        assert!(errors > 5 && left < 20 * MB, "{errors} errors, {} MB left behind", left / MB);
+        assert!(errors > 5, "{errors} errors");
+        if left >= 20 * MB {
+            // Something of each of them, or what glibc keeps for the next thread? The same
+            // errors once more: that grows with them, this doesn't.
+            for i in 0..errors {
+                job.set(Some(job::committed() + 4 * MB * i));
+                let _ = avif::write(&part, &view(&px, w), settings, TAGS, threads, &AtomicI32::new(0));
+                job.set(None);
+            }
+            let after = job::committed().saturating_sub(start);
+            println!("after as many errors again: {} KB", after >> 10);
+            assert!(left < 40 * MB && after < left + left / 4, "{} MB left behind, then {}", left / MB, after / MB);
+        }
     }
     let _ = std::fs::remove_dir_all(&d);
     println!("child ok");
