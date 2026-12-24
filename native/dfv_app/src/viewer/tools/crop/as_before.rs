@@ -6,14 +6,14 @@ use super::super::panel::{id, WIDTH};
 use super::super::save::tests::{photo, tiff};
 use super::tests::{Rig, CTRL, NONE, SHIFT};
 use super::*;
-use crate::viewer::words::VIEW_HINT;
+use crate::viewer::words::{ctrl, VIEW_HINT};
 use crate::viewer::app_events::{double_clicked, moved, pressed, released, sized};
 use crate::viewer::os::{Answer, Ask};
 
 /// What this window does otherwise, on purpose. C during a save: 1.1.0 writes its hint
 /// over the line that says what is being saved; here that line stays.
 fn otherwise(column: usize, here: &str, there: &str) -> bool {
-    column == LINE && here.starts_with("Saving ") && [CROP_HINT, VIEW_HINT].contains(&there)
+    column == LINE && here.starts_with("Saving ") && [CROP_HINT, VIEW_HINT].iter().any(|h| *there == h.replace(ctrl!(), "Ctrl"))
 }
 
 /// Between the canvas and the panel.
@@ -239,7 +239,7 @@ impl Hand {
             Some(Cursor::Text) => "text",
         };
         // (1.1.0 says so of a Mac's Command, too.)
-        let line = rig.line().replace(crate::viewer::words::ctrl!(), "Ctrl");
+        let line = rig.line().replace(ctrl!(), "Ctrl");
         rig.v.app(|a| {
             let (v, c) = (a.view, a.layout.canvas);
             [

@@ -285,7 +285,7 @@ jobs:
       # The tests of dfv_app; words, the window's layer and the menu bar by themselves (P6-L3a).
       - name: The window's macOS side
         if: ${{ !cancelled() }}
-        run: python3 ci/mac_window.py --pictures
+        run: python3 ci/mac_window.py --pictures --times
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:

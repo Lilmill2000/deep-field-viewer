@@ -3,6 +3,7 @@
 //! events, never within one.
 
 use std::ffi::c_char;
+use std::cell::RefCell;
 use std::ptr::null_mut;
 
 use super::super::mac_sys::{bytes, class, send, string, Id, Pool};
@@ -13,6 +14,20 @@ use super::probe::PROBE;
 extern "C" {
     static _dispatch_main_q: u8;
     fn dispatch_async_f(queue: *const u8, context: *mut (), work: extern "C" fn(*mut ()));
+}
+
+thread_local! {
+    /// What AppKit has said of full screen: (into it, arrived, when).
+    static TOLD: RefCell<Vec<(bool, bool, f64)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn told(on: bool, there: bool) {
+    TOLD.with_borrow_mut(|t| {
+        if t.len() < 100 {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            t.push((on, there, now.map_or(0.0, |t| t.as_secs_f64())));
+        }
+    });
 }
 
 /// Have the main thread do `f` when its loop goes on.
@@ -42,6 +57,18 @@ pub(super) fn ask(win: Win, what: &str, text: &str, (a, b): (i32, i32)) -> Optio
         // The key with the number `a`, which types `text`, with `b` (NSEventModifierFlags >> 16)
         // held, into the window that has the keyboard.
         "press" => Some(press(text, a as u16, (b as usize) << 16).to_string()),
+        // How the system has its window.
+        "how" => {
+            let window = ns_window(win)? as Id;
+            const FULL: usize = 1 << 14; // NSWindowStyleMaskFullScreen
+            // SAFETY: a window that is there.
+            let (small, seen, key, mask) = unsafe {
+                let small = send!(window, c"isMiniaturized"; bool);
+                (small, send!(window, c"occlusionState"; usize) & 2 != 0, send!(window, c"isKeyWindow"; bool), send!(window, c"styleMask"; usize))
+            };
+            let told: Vec<String> = TOLD.with_borrow(|t| t.iter().map(|(on, there, at)| format!("[{on},{there},{at:.3}]")).collect());
+            Some(format!("{{\"minimised\":{small},\"seen\":{seen},\"key\":{key},\"full\":{},\"told\":[{}]}}", mask & FULL != 0, told.join(",")))
+        }
         // Whether the sheet over the window is the system's file panel.
         "panel" => {
             let window = ns_window(win)?;
@@ -54,19 +81,15 @@ pub(super) fn ask(win: Win, what: &str, text: &str, (a, b): (i32, i32)) -> Optio
             let (at, all, inside) = (w.outer_position().ok()?, w.outer_size(), w.surface_size());
             Some(format!("[{},{},{},{},{}]", at.x, at.y, all.width, all.height, all.height - inside.height))
         }
-        // The button that goes on in the file panel over the window, or the one that cancels.
-        "accept" | "refuse" => {
-            let (window, accept) = (ns_window(win)?, what == "accept");
+        // The button that cancels in the file panel over the window.
+        "refuse" => {
+            let window = ns_window(win)?;
             soon(move || {
-                // SAFETY: the window is there as long as its panel; an NSSavePanel has both.
+                // SAFETY: the window is there as long as its panel; an NSSavePanel has `cancel:`. (Not `ok:`, since macOS 26.)
                 unsafe {
                     let sheet = send!(window as Id, c"attachedSheet"; Id);
                     if send!(sheet, c"isKindOfClass:", class(c"NSSavePanel") => Id; bool) {
-                        if accept {
-                            send!(sheet, c"ok:", null_mut() => Id; ());
-                        } else {
-                            send!(sheet, c"cancel:", null_mut() => Id; ());
-                        }
+                        send!(sheet, c"cancel:", null_mut() => Id; ());
                     }
                 }
             });

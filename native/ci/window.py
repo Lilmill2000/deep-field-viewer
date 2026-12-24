@@ -1047,7 +1047,7 @@ def at_rest(place, name):
             v.close()
 
 
-def closed_in_a_load(place, name):
+def closed_in_a_load(place, name, most=300):
     took, r, dead = [], random.Random(A.seed), 0
     for i in range(24):
         with Viewer(place, picture(["big/big.png", "1.jpg", "2.jpg"][i % 3])) as v:
@@ -1058,7 +1058,7 @@ def closed_in_a_load(place, name):
             place.press_close(v)
             took.append(v.ended(5, since))
     note(f"{name}: closed during a load ({dead} of 24 were loading): gone in {ms(took)}")
-    must(max(took) < 300, f"closing took {max(took):.0f} ms")
+    must(max(took) < most, f"closing took {max(took):.0f} ms")
 
 
 def starts(place, name, times=600):

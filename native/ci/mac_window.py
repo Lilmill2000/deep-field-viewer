@@ -224,7 +224,7 @@ def main():
     viewer = built["dfv_app"]
 
     for name, program in sorted(built.items()):
-        if name == "mac_window":
+        if name in ("mac_window", "dfv_console"):  # (an example; Windows' alone)
             continue
         out = run([program])
         group(f"tests of {name}", out)

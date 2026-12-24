@@ -68,6 +68,8 @@ pub(super) fn turn() -> bool {
         Some(Heard::Open) => press('o'),
         Some(Heard::SaveAs) => press('s'),
         Some(Heard::Full { window, on, there }) => {
+            #[cfg(not(test))]
+            super::probe_mac::told(on, there);
             if window::ns_window(FIRST) == Some(window) {
                 window::full_told(FIRST, on, there);
             }
