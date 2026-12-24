@@ -78,11 +78,15 @@ pub fn file(owner: Owner, question: &Ask, to: Tell) -> Result<End, Tell> {
     Ok(Box::new(move || unsafe { panel.cancel(None) }))
 }
 
-/// The panel with everything it is to show, not shown. None: a question for a box.
+/// The panel with everything it is to show, not shown. None: a question for a box, or
+/// the system gives no panel. (It is a program of the system's own: where that doesn't
+/// answer, AppKit waits for a minute and then has none, which its Rust names don't know.)
 pub fn panel(question: &Ask, main: MainThreadMarker) -> Option<(Retained<NSSavePanel>, Retained<Picks>)> {
     let (panel, title, folder, filters, chosen) = match question {
         Ask::Open { title, folder, filters } => {
-            let open = NSOpenPanel::openPanel(main);
+            // SAFETY: a class method without arguments, on the main thread; it gives a panel or none.
+            let open: Option<Retained<NSOpenPanel>> = unsafe { msg_send![NSOpenPanel::class(), openPanel] };
+            let open = open?;
             open.setCanChooseFiles(true);
             open.setCanChooseDirectories(false);
             open.setAllowsMultipleSelection(false);
@@ -91,7 +95,9 @@ pub fn panel(question: &Ask, main: MainThreadMarker) -> Option<(Retained<NSSaveP
             (open.into_super(), title, Some(&**folder), filters, 0)
         }
         Ask::Save { title, start, filters, chosen } => {
-            let save = NSSavePanel::savePanel(main);
+            // SAFETY: as above.
+            let save: Option<Retained<NSSavePanel>> = unsafe { msg_send![NSSavePanel::class(), savePanel] };
+            let save = save?;
             if let Some(name) = start.file_name() {
                 save.setNameFieldStringValue(&NSString::from_str(&name.to_string_lossy()));
             }

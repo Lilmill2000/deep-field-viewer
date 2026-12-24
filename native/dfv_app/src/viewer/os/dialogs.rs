@@ -282,7 +282,7 @@ fn message(win: Win, title: &str, text: &str, buttons: Buttons, to: Tell) -> Res
 /// The system's file dialog. `Err`: why there is none.
 #[cfg(target_os = "macos")]
 fn file(win: Win, question: &Ask, to: Tell) -> Result<End, Option<String>> {
-    panels::file(win.owner(), question, to).map_err(|_| Some(NO_WINDOW.into()))
+    panels::file(win.owner(), question, to).map_err(|_| Some(NONE_GIVEN.into()))
 }
 
 #[cfg(target_os = "linux")]
@@ -336,7 +336,7 @@ fn cannot(why: &str) -> String {
 
 const BROKE: &str = "The system's file dialog can't be opened: the program made a mistake.";
 #[cfg(target_os = "macos")]
-const NO_WINDOW: &str = "The system's file dialog can't be opened: there is no window for it.";
+const NONE_GIVEN: &str = "The system's file dialog can't be opened: macOS gives none for this window.";
 const OPEN_WITHOUT: &str =
     "Drop a picture on this window instead, or name it when you start the program:\ndfv_app picture.jpg";
 const SAVE_WITHOUT: &str = "A picture can be saved on the command line instead:\ndfv_app convert picture.jpg picture.png";
