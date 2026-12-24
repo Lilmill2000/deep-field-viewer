@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::ptr::null_mut;
 
 use super::super::mac_sys::{bytes, class, send, string, Id, Pool};
+use super::super::super::env_is;
 use super::super::mac_text;
 use super::window::{ns_window, wins, Win};
 use super::probe::PROBE;
@@ -17,11 +18,14 @@ extern "C" {
 }
 
 thread_local! {
-    /// What was asked and said of full screen, and when.
+    /// What was asked and said of full screen, the keys that came, and when.
     static TOLD: RefCell<Vec<(String, f64)>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(super) fn told(what: String) {
+    if !env_is("DFV_TEST", "1") {
+        return;
+    }
     TOLD.with_borrow_mut(|t| {
         if t.len() < 200 {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);

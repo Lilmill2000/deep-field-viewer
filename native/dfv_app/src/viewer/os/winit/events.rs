@@ -328,7 +328,11 @@ impl Handler {
             }
             WindowEvent::CloseRequested => close(win),
             WindowEvent::ModifiersChanged(m) => self.held = m.state(),
-            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } if event.state == ElementState::Pressed => self.key(win, &event),
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } if event.state == ElementState::Pressed => {
+                #[cfg(all(target_os = "macos", not(test)))]
+                super::probe_mac::told("key".into());
+                self.key(win, &event);
+            }
             WindowEvent::PointerMoved { position, primary: true, .. } => {
                 let (x, y) = pixel(position);
                 state(win, |s| s.pointer = Some((x, y)));

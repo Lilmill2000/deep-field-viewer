@@ -405,6 +405,7 @@ NSLOG = set()                 # what macOS has said in the program's name
 PANELS = True                 # the system gives file panels
 FULL = True                   # the system takes a window into full screen
 DOCK = True                   # the system gets one into the Dock, and says so
+ABOUT = True                  # the system's window about a program comes
 MOST = 1                      # how far a colour on the screen may be off (3 with an Intel Mac's own profile)
 
 
@@ -449,7 +450,9 @@ final class Bare: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let p = NSOpenPanel()
         p.beginSheetModal(for: window) { _ in }
         say(window.attachedSheet is NSSavePanel ? "panel" : "no panel")
-        after(1) { say("end"); exit(0) }
+        say("about?")
+        NSApp.orderFrontStandardAboutPanel(nil)
+        after(1) { say("about"); exit(0) }
     }
     func windowDidMiniaturize(_ n: Notification) { say("dock") }
     func windowDidDeminiaturize(_ n: Notification) { say("undock") }
@@ -475,7 +478,7 @@ NSApplication.shared.run()
 
 def bare(place, name):
     """The same asked of the system by a program of thirty lines: what it doesn't get, the viewer can't."""
-    global FULL, DOCK
+    global FULL, DOCK, ABOUT
     source = W.TMP + "/bare.swift"
     with open(source, "w") as f:
         f.write(BARE)
@@ -486,7 +489,7 @@ def bare(place, name):
     except subprocess.TimeoutExpired as e:
         said = (e.stdout or b"").decode() + "\nNOTHING MORE in 240 s"
     W.note(f"{name}: a bare program of AppKit's (ms): {', '.join(said.split(chr(10)))}")
-    FULL, DOCK = (re.search(rf"^{word} ", said, re.M) is not None for word in ("in", "dock"))
+    FULL, DOCK, ABOUT = (re.search(rf"^{word} ", said, re.M) is not None for word in ("in", "dock", "about"))
 
 
 def into_the_dock(v, name, by):
@@ -666,13 +669,16 @@ def menus(place, name):
             time.sleep(0.3)
             did.append(entry)
         W.must(tuple(v.state()["client"]) == W.SIZE, "it has gone itself")
-        v.choose(f"About {NAME}")
-        time.sleep(1)
-        run("screencapture", "-x", os.path.join(W.A.out, name + "-about.png"))
-        v.choose("Close")                                           # (that window, which is in front)
-        time.sleep(0.5)
-        W.must(v.p.poll() is None, "it was closed with its About window")
-        did.append(f"About {NAME}")
+        if ABOUT:
+            v.choose(f"About {NAME}")
+            time.sleep(1)
+            run("screencapture", "-x", os.path.join(W.A.out, name + "-about.png"))
+            v.choose("Close")                                       # (that window, which is in front)
+            time.sleep(0.5)
+            W.must(v.p.poll() is None, "it was closed with its About window")
+            did.append(f"About {NAME}")
+        else:
+            W.note(f"{name}: About LEFT OUT: a bare program's doesn't come on this Mac either")
         shows_it(v, name + "-after-all")
         # By their keys.
         into_the_dock(v, name, lambda: v.press("m", COMMAND))
@@ -739,14 +745,23 @@ def full_screen(place, name):
         settled(v, True, "F11")
         v.press("Escape")
         settled(v, False, "Esc")
-        # One key after the other, faster than the system: the last word counts.
-        r = random.Random(W.A.seed)
+        # One key after the other, faster than the system: the last word that came counts.
+        # (While a window is on its way AppKit doesn't pass every key on.)
+        r, came = random.Random(W.A.seed), []
+
+        def told(what):
+            return [t[0] for t in v.mac("how")["told"] if t[0].startswith(what)]
         for n in (2, 3, 4, 5, 2, 3):
-            began = v.full()[0]
+            began, keys, wants = v.full()[0], len(told("key")), len(told("wants"))
             for _ in range(n):
                 v.press("F11")
                 time.sleep(r.choice([0, 0, 0.05, 0.3, 0.8]))
-            settled(v, began ^ bool(n % 2), f"F11 {n} times", 20)
+            time.sleep(1)
+            keys, wants = len(told("key")) - keys, len(told("wants")) - wants
+            W.must(keys == wants >= 1, f"F11 {n} times: {keys} keys came, and {wants} times it changed its mind; {v.mac('how')}")
+            settled(v, began ^ bool(keys % 2), f"F11 {n} times, of which {keys} came", 20)
+            came.append(f"{keys} of {n}")
+        W.note(f"{name}: F11 pressed in haste: {', '.join(came)} came through AppKit, and the last of them held")
         if v.full()[0]:
             v.press("F11")
             settled(v, False, "F11")

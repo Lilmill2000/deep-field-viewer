@@ -618,7 +618,11 @@ impl Win {
             s.size.ask(to.unwrap_or(was), Instant::now() + Duration::from_millis(400));
         });
         #[cfg(target_os = "macos")]
-        ask_full(self);
+        {
+            #[cfg(not(test))]
+            super::probe_mac::told(format!("wants {}", if on { "in" } else { "out" }));
+            ask_full(self);
+        }
         #[cfg(not(target_os = "macos"))]
         w.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
         // (Nobody there who does it: winit has moved it to the corner, or back.)
