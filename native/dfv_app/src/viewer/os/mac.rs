@@ -33,6 +33,10 @@ pub enum Heard {
     /// This NSWindow goes into the system's full screen (`on`) or out of it, by
     /// whatever hand; `there`: it has arrived.
     Full { window: usize, on: bool, there: bool },
+    /// A window has gone into the Dock or come out of it, or the whole program is
+    /// hidden or shown again (`is_away`). AppKit says that another window covers one,
+    /// but not on every Mac that one is in the Dock.
+    Away,
 }
 
 /// Who hears it, on the main thread; the answer counts for `Quit` alone.
@@ -48,6 +52,10 @@ extern "C" {
     static NSWindowDidEnterFullScreenNotification: Id;
     static NSWindowWillExitFullScreenNotification: Id;
     static NSWindowDidExitFullScreenNotification: Id;
+    static NSWindowDidMiniaturizeNotification: Id;
+    static NSWindowDidDeminiaturizeNotification: Id;
+    static NSApplicationDidHideNotification: Id;
+    static NSApplicationDidUnhideNotification: Id;
 }
 
 /// What AppKit says of full screen: (its name, into it, it has arrived).
@@ -120,6 +128,10 @@ extern "C" fn full(_: Id, _: Id, told: Id) {
     }
 }
 
+extern "C" fn away(_: Id, _: Id, _told: Id) {
+    hear(Heard::Away);
+}
+
 extern "C" fn yes(_: Id, _: Id, _app: Id) -> bool {
     true
 }
@@ -142,6 +154,7 @@ fn ours() -> Option<Id> {
             add(c"dfvOpen:", open as *const (), c"v@:@");
             add(c"dfvSaveAs:", save_as as *const (), c"v@:@");
             add(c"dfvFull:", full as *const (), c"v@:@");
+            add(c"dfvAway:", away as *const (), c"v@:@");
             add(c"applicationShouldTerminate:", should_end as *const (), c"Q@:@");
             let answer = if cfg!(target_arch = "x86_64") { c"c@:@" } else { c"B@:@" };
             add(c"applicationSupportsSecureRestorableState:", yes as *const (), answer);
@@ -247,9 +260,17 @@ pub fn start(hears: fn(Heard) -> bool) -> bool {
             }
         }
         let told = send!(class(c"NSNotificationCenter"), c"defaultCenter"; Id);
+        let any = std::ptr::null_mut();
         for (name, ..) in full_names() {
-            let any = std::ptr::null_mut();
             send!(told, c"addObserver:selector:name:object:", ours => Id, selector(c"dfvFull:") => Id, name => Id, any => Id; ());
+        }
+        for name in [
+            NSWindowDidMiniaturizeNotification,
+            NSWindowDidDeminiaturizeNotification,
+            NSApplicationDidHideNotification,
+            NSApplicationDidUnhideNotification,
+        ] {
+            send!(told, c"addObserver:selector:name:object:", ours => Id, selector(c"dfvAway:") => Id, name => Id, any => Id; ());
         }
         let Some(bar) = menu_bar(ours) else { return false };
         send!(app, c"setMainMenu:", bar.id() => Id; ());
@@ -261,6 +282,31 @@ pub fn start(hears: fn(Heard) -> bool) -> bool {
 pub fn window_of(view: std::ptr::NonNull<std::ffi::c_void>) -> usize {
     // SAFETY: winit's view, which lives as long as the window it was asked for.
     unsafe { send!(view.as_ptr(), c"window"; Id) as usize }
+}
+
+/// Whether AppKit has this NSWindow in full screen. (It says so from somewhere on its
+/// way in to somewhere on its way out.)
+pub fn is_full(window: usize) -> bool {
+    const FULL: usize = 1 << 14; // NSWindowStyleMaskFullScreen
+    // SAFETY: a window that is there.
+    unsafe { send!(window as Id, c"styleMask"; usize) & FULL != 0 }
+}
+
+/// Whether this NSWindow is in the Dock, or hidden with the whole program.
+pub fn is_away(window: usize) -> bool {
+    // SAFETY: a window that is there, and AppKit's application.
+    unsafe {
+        send!(window as Id, c"isMiniaturized"; bool) || send!(send!(class(c"NSApplication"), c"sharedApplication"; Id), c"isHidden"; bool)
+    }
+}
+
+/// Have AppKit take this NSWindow into full screen, or out, when its loop goes on.
+pub fn toggle_full(window: usize) {
+    let nothing = std::ptr::null_mut();
+    // SAFETY: a window that is there; the call that waits holds it.
+    unsafe {
+        send!(window as Id, c"performSelector:withObject:afterDelay:", selector(c"toggleFullScreen:") => Id, nothing => Id, 0.0 => f64; ());
+    }
 }
 
 /// The name of `path` as the disk has it: macOS takes `é` as one letter and as two for

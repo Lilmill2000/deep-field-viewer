@@ -63,6 +63,8 @@ pub(super) struct State {
     /// By when the system will have taken it into full screen or out (macOS, which takes its
     /// time for that, and does it of itself as well: `full_told`).
     full_by: Option<Instant>,
+    /// It has been asked for that this often, without having got there.
+    full_tries: u32,
     /// Where it was, and how large, when it was last neither maximised nor in
     /// full screen; it has moved or changed since that was noted.
     pub(super) normal: Option<Rect>,
@@ -86,6 +88,8 @@ pub(super) struct State {
     /// another desktop: it is painted when it is again.
     pub(super) covered: bool,
     pub(super) put_away: bool,
+    /// It is in the Dock, or hidden with the whole program (macOS: `mac::is_away`).
+    pub(super) in_dock: bool,
     /// The viewer has been told: its client area is (0, 0), as Windows has it for a
     /// minimised window. (By that a film rests.)
     away: bool,
@@ -113,7 +117,7 @@ impl State {
     }
 
     fn hidden(&self) -> bool {
-        self.painted && (self.covered || self.put_away)
+        self.painted && (self.covered || self.put_away || self.in_dock)
     }
 
     /// Whether it has just gone out of sight or come back, to be told to the viewer.
@@ -303,6 +307,13 @@ pub(super) fn look(win: Win) {
     let Some(w) = window(win).filter(|w| !wayland(&**w) && state(win, |s| s.ready) == Some(true)) else { return };
     let gone = super::super::linux::unseen(&*w);
     state(win, |s| s.put_away = gone);
+}
+
+/// Whether AppKit has it in the Dock, or the program hidden.
+#[cfg(target_os = "macos")]
+pub(super) fn look(win: Win) {
+    let away = ns_window(win).is_some_and(super::super::mac::is_away);
+    state(win, |s| s.in_dock = away);
 }
 
 /// How long an X11 window manager may take to show a window until it is asked again.
@@ -769,27 +780,37 @@ pub(super) fn is_full(win: Win) -> Option<bool> {
     None
 }
 
-/// How long macOS may take for its way into full screen or out. (Half a second; it
-/// refuses one while another is under way, and doesn't always say so.)
+/// How long macOS may take for its way into full screen or out (half a second), and until
+/// it says that it is on its way: it refuses one while another is under way, or just
+/// after it, without a word.
 #[cfg(target_os = "macos")]
-const FULL: Duration = Duration::from_secs(3);
+const FULL: (Duration, Duration) = (Duration::from_secs(3), Duration::from_secs(1));
 
 /// Have the system take `win` where the viewer has it (`State::full`): one at a time, the
 /// next when it has arrived. (To winit's own waiting line the first of two that
 /// come together is lost.)
 #[cfg(target_os = "macos")]
 fn ask_full(win: Win) {
-    let Some(w) = window(win) else { return };
-    let is = w.fullscreen().is_some();
+    let (Some(w), Some(ns)) = (window(win), ns_window(win)) else { return };
+    let is = super::super::mac::is_full(ns);
     let on = state(win, |s| {
+        if s.full == is {
+            s.full_tries = 0;
+        }
         let ask = s.full_by.is_none() && s.full != is;
         ask.then(|| {
-            s.full_by = Some(Instant::now() + FULL);
+            s.full_by = Some(Instant::now() + FULL.1);
+            s.full_tries += 1;
             s.full
         })
     });
-    if let Some(on) = on.flatten() {
-        w.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+    #[cfg(not(test))]
+    super::probe_mac::told(format!("asked {on:?}, is {is}, winit {}", w.fullscreen().is_some()));
+    match on.flatten() {
+        // (winit thinks that it is there: from a time when it was refused.)
+        Some(on) if w.fullscreen().is_some() == on => super::super::mac::toggle_full(ns),
+        Some(on) => w.set_fullscreen(on.then_some(Fullscreen::Borderless(None))),
+        None => {}
     }
 }
 
@@ -798,7 +819,7 @@ fn ask_full(win: Win) {
 /// time it is there, that is asked for next.
 #[cfg(target_os = "macos")]
 pub(super) fn full_told(win: Win, on: bool, there: bool) {
-    let by = (!there).then(|| Instant::now() + FULL);
+    let by = (!there).then(|| Instant::now() + FULL.0);
     let was = state(win, |s| (std::mem::replace(&mut s.full_by, by).is_some(), s.full));
     match was {
         Some((_, full)) if full != on && there => ask_full(win),
@@ -807,14 +828,18 @@ pub(super) fn full_told(win: Win, on: bool, there: bool) {
     }
 }
 
-/// It should have arrived by now: the viewer goes by where it is. False: nothing is late.
+/// It should have arrived by now: it is asked again, three times in all; then the viewer
+/// goes by where it is. False: nothing is late.
 #[cfg(target_os = "macos")]
 pub(super) fn full_late(win: Win) -> bool {
-    let late = state(win, |s| s.full_by.take_if(|t| Instant::now() >= *t).is_some()) == Some(true);
-    if let (true, Some(is)) = (late, is_full(win)) {
-        app_events::full_screen_is(win, is);
+    let Some(tries) = state(win, |s| s.full_by.take_if(|t| Instant::now() >= *t).map(|_| s.full_tries)).flatten() else { return false };
+    if tries < 3 {
+        ask_full(win);
+    } else if let Some(ns) = ns_window(win) {
+        state(win, |s| s.full_tries = 0);
+        app_events::full_screen_is(win, super::super::mac::is_full(ns));
     }
-    late
+    true
 }
 
 /// The NSWindow of `win`.

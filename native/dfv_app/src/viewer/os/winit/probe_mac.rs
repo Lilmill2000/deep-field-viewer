@@ -17,15 +17,15 @@ extern "C" {
 }
 
 thread_local! {
-    /// What AppKit has said of full screen: (into it, arrived, when).
-    static TOLD: RefCell<Vec<(bool, bool, f64)>> = const { RefCell::new(Vec::new()) };
+    /// What was asked and said of full screen, and when.
+    static TOLD: RefCell<Vec<(String, f64)>> = const { RefCell::new(Vec::new()) };
 }
 
-pub(super) fn told(on: bool, there: bool) {
+pub(super) fn told(what: String) {
     TOLD.with_borrow_mut(|t| {
-        if t.len() < 100 {
+        if t.len() < 200 {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-            t.push((on, there, now.map_or(0.0, |t| t.as_secs_f64())));
+            t.push((what, now.map_or(0.0, |t| t.as_secs_f64())));
         }
     });
 }
@@ -56,18 +56,17 @@ pub(super) fn ask(win: Win, what: &str, text: &str, (a, b): (i32, i32)) -> Optio
         }
         // The key with the number `a`, which types `text`, with `b` (NSEventModifierFlags >> 16)
         // held, into the window that has the keyboard.
-        "press" => Some(press(text, a as u16, (b as usize) << 16).to_string()),
+        "press" => Some(press(ns_window(win)?, text, a as u16, (b as usize) << 16).to_string()),
         // How the system has its window.
         "how" => {
             let window = ns_window(win)? as Id;
-            const FULL: usize = 1 << 14; // NSWindowStyleMaskFullScreen
             // SAFETY: a window that is there.
-            let (small, seen, key, mask) = unsafe {
+            let (small, seen, key) = unsafe {
                 let small = send!(window, c"isMiniaturized"; bool);
-                (small, send!(window, c"occlusionState"; usize) & 2 != 0, send!(window, c"isKeyWindow"; bool), send!(window, c"styleMask"; usize))
+                (small, send!(window, c"occlusionState"; usize) & 2 != 0, send!(window, c"isKeyWindow"; bool))
             };
-            let told: Vec<String> = TOLD.with_borrow(|t| t.iter().map(|(on, there, at)| format!("[{on},{there},{at:.3}]")).collect());
-            Some(format!("{{\"minimised\":{small},\"seen\":{seen},\"key\":{key},\"full\":{},\"told\":[{}]}}", mask & FULL != 0, told.join(",")))
+            let told: Vec<String> = TOLD.with_borrow(|t| t.iter().map(|(what, at)| format!("[{},{at:.3}]", crate::json::str(what))).collect());
+            Some(format!("{{\"minimised\":{small},\"seen\":{seen},\"key\":{key},\"full\":{},\"told\":[{}]}}", super::super::mac::is_full(window as usize), told.join(",")))
         }
         // Whether the sheet over the window is the system's file panel.
         "panel" => {
@@ -76,8 +75,8 @@ pub(super) fn ask(win: Win, what: &str, text: &str, (a, b): (i32, i32)) -> Optio
             Some(unsafe { send!(send!(window as Id, c"attachedSheet"; Id), c"isKindOfClass:", class(c"NSSavePanel") => Id; bool) }.to_string())
         }
         // Where it is on the screen, from the top left, with its title bar; and the bar's height.
-        "place" => {
-            let w = super::window::window(win)?;
+        "place" | "second's place" => {
+            let w = super::window::window(if what == "place" { win } else { PROBE.with_borrow(|p| *p)? })?;
             let (at, all, inside) = (w.outer_position().ok()?, w.outer_size(), w.surface_size());
             Some(format!("[{},{},{},{},{}]", at.x, at.y, all.width, all.height, all.height - inside.height))
         }
@@ -158,7 +157,7 @@ fn choose(words: &str) -> bool {
     entry.is_some()
 }
 
-fn press(text: &str, code: u16, held: usize) -> bool {
+fn press(first: usize, text: &str, code: u16, held: usize) -> bool {
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct Point(f64, f64);
@@ -168,7 +167,11 @@ fn press(text: &str, code: u16, held: usize) -> bool {
         // SAFETY: AppKit's own, on the main thread; the strings live until the event is made.
         unsafe {
             let app = send!(class(c"NSApplication"), c"sharedApplication"; Id);
-            let window = send!(app, c"keyWindow"; Id);
+            // (On the way into full screen and out none has it.)
+            let mut window = send!(app, c"keyWindow"; Id);
+            if window.is_null() {
+                window = first as Id;
+            }
             let Some(typed) = string(&text) else { return };
             for down in [DOWN, DOWN + 1] {
                 let event = send!(class(c"NSEvent"), c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:",

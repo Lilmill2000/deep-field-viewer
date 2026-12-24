@@ -55,7 +55,7 @@ pub(super) fn turn() -> bool {
         if disabled {
             a.retain(|h| !matches!(h, Heard::Open | Heard::SaveAs));
         }
-        let at = a.iter().position(|h| !disabled || matches!(h, Heard::Full { .. }))?;
+        let at = a.iter().position(|h| !disabled || matches!(h, Heard::Full { .. } | Heard::Away))?;
         a.remove(at)
     });
     match next {
@@ -69,11 +69,12 @@ pub(super) fn turn() -> bool {
         Some(Heard::SaveAs) => press('s'),
         Some(Heard::Full { window, on, there }) => {
             #[cfg(not(test))]
-            super::probe_mac::told(on, there);
+            super::probe_mac::told(format!("{} {}", if there { "is" } else { "goes" }, if on { "in" } else { "out" }));
             if window::ns_window(FIRST) == Some(window) {
                 window::full_told(FIRST, on, there);
             }
         }
+        Some(Heard::Away) => window::look(FIRST),
         Some(Heard::Quit) => {}
     }
     true

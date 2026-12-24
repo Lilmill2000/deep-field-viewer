@@ -311,6 +311,8 @@ impl Handler {
             }
             WindowEvent::Occluded(hidden) => {
                 state(win, |s| s.covered = hidden);
+                #[cfg(target_os = "macos")]
+                window::look(win);
             }
             WindowEvent::Focused(front) => {
                 state(win, |s| s.front = front);

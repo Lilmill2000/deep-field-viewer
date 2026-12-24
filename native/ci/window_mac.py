@@ -19,6 +19,7 @@ import statistics
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 
 W = None                      # window.py, as it runs
@@ -402,6 +403,7 @@ def mac(base):
 SRGB = "/System/Library/ColorSync/Profiles/sRGB Profile.icc"
 NSLOG = set()                 # what macOS has said in the program's name
 PANELS = True                 # the system gives file panels
+FULL = True                   # the system takes a window into full screen
 MOST = 1                      # how far a colour on the screen may be off (3 with an Intel Mac's own profile)
 
 
@@ -421,19 +423,94 @@ def settled(v, full, what, seconds=12.0):
     raise W.Fault(f"{what}: (the viewer, the system) are {is_}, {size}, and should be {full}; {v.mac('how')}; now {time.time():.3f}")
 
 
+# What this Mac does for a program with nothing of ours in it.
+CONTROL = """
+import AppKit
+let began = Date()
+func say(_ what: String) { print(String(format: "%@ %.0f", what, Date().timeIntervalSince(began) * 1000)); fflush(stdout) }
+final class Bare: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    var window: NSWindow!
+    var turns = 0
+    func after(_ s: Double, _ f: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + s, execute: f) }
+    func applicationDidFinishLaunching(_ n: Notification) {
+        window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 900, height: 600), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        window.collectionBehavior = [.fullScreenPrimary]
+        window.delegate = self
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        after(1) { say("dock?"); self.window.miniaturize(nil) }
+        after(4) { say("undock?"); self.window.deminiaturize(nil) }
+        after(7) { say("full?"); self.window.toggleFullScreen(nil) }
+        after(40) { self.panel() }
+    }
+    func panel() {
+        say("panel?")
+        let p = NSOpenPanel()
+        p.beginSheetModal(for: window) { _ in }
+        say(window.attachedSheet is NSSavePanel ? "panel" : "no panel")
+        after(1) { say("end"); exit(0) }
+    }
+    func windowDidMiniaturize(_ n: Notification) { say("dock") }
+    func windowDidDeminiaturize(_ n: Notification) { say("undock") }
+    func windowDidChangeOcclusionState(_ n: Notification) { say(window.occlusionState.contains(.visible) ? "seen" : "unseen") }
+    func windowWillEnterFullScreen(_ n: Notification) { say("goes-in") }
+    func windowDidFailToEnterFullScreen(_ w: NSWindow) { say("failed-in") }
+    func windowDidEnterFullScreen(_ n: Notification) {
+        say("in")
+        if turns < 3 { turns += 1; DispatchQueue.main.async { say("out?"); self.window.toggleFullScreen(nil) } }
+    }
+    func windowWillExitFullScreen(_ n: Notification) { say("goes-out") }
+    func windowDidExitFullScreen(_ n: Notification) {
+        say("out")
+        if turns < 3 { DispatchQueue.main.async { say("full?"); self.window.toggleFullScreen(nil) } }
+    }
+}
+let bare = Bare()
+NSApplication.shared.setActivationPolicy(.regular)
+NSApplication.shared.delegate = bare
+NSApplication.shared.run()
+"""
+
+
+def bare(place, name):
+    """The same asked of the system by a program of thirty lines: what it doesn't get, the viewer can't."""
+    global FULL
+    source = W.TMP + "/bare.swift"
+    with open(source, "w") as f:
+        f.write(CONTROL)
+    r = run("swiftc", "-O", "-o", W.TMP + "/bare", source, seconds=300)
+    W.must(r.returncode == 0, f"swiftc: {r.stderr[-1500:]}")
+    try:
+        said = run(W.TMP + "/bare", seconds=240).stdout
+    except subprocess.TimeoutExpired as e:
+        said = (e.stdout or b"").decode() + "\nNOTHING MORE in 240 s"
+    W.note(f"{name}: a bare program of AppKit's (ms): {', '.join(said.split(chr(10)))}")
+    FULL = re.search(r"^in ", said, re.M) is not None
+
+
 def gives_panels(place, name):
-    """A file panel is a program of the system's own. An Intel runner's doesn't answer:
-    AppKit waits for a minute then, and has none. What needs one is left out there."""
+    """A file panel is a program of the system's own. An Intel runner's doesn't always answer:
+    AppKit waits for minutes then, and may have none. What needs one is left out there."""
     global PANELS
     with opened(place, W.picture("1.jpg"), size=W.SIZE) as v:
-        v.patience = 200
+        v.patience = 150
         v.shows("1.jpg", 60)
+        # What the window's thread does while it waits.
+        look = threading.Timer(12, lambda: run("sample", str(v.pid), "2", "-file", os.path.join(W.A.out, name + ".txt")))
+        look.start()
         since = time.time()
         v.choose("Open\u2026")
-        W.wait("a panel, or a word that there is none", lambda: v.numbers()[2] > 0, 180, 0.2)
-        PANELS = v.mac("panel")
+        try:
+            W.wait("a panel, or a word that there is none", lambda: v.numbers()[2] > 0, 140, 0.2)
+            PANELS = v.mac("panel")
+        except TimeoutError:
+            PANELS = False
+            return W.note(f"{name}: NO FILE PANEL: AppKit hasn't come back with one after {time.time() - since:.0f} s")
+        finally:
+            look.cancel()
+        took = time.time() - since
         time.sleep(2)
-        W.note(f"{name}: {'a file panel' if PANELS else 'NO FILE PANEL: this Mac gives none, and the viewer says so'} after {time.time() - since:.1f} s")
+        W.note(f"{name}: {'a file panel' if PANELS else 'NO FILE PANEL: this Mac gives none, and the viewer says so'} after {took:.1f} s")
         run("screencapture", "-x", os.path.join(W.A.out, name + ".png"))
         if PANELS:
             v.mac("refuse")
@@ -554,13 +631,14 @@ def menus(place, name):
         do("Zoom", "larger", lambda s: s["client"][0] > W.SIZE[0] + 50)
         shows_it(v, name + "-zoomed")
         do("Zoom", "as before", lambda s: W.near(s["client"], W.SIZE))
-        v.choose("Enter Full Screen")
-        settled(v, True, "the menu's Enter Full Screen")
-        shows_it(v, name + "-full")
-        W.must(any("Exit Full Screen" in m for m in v.mac("menus")), f"no way out in {v.mac('menus')}")
-        v.choose("Exit Full Screen")
-        settled(v, False, "the menu's Exit Full Screen")
-        did.append("Enter/Exit Full Screen")
+        if FULL:
+            v.choose("Enter Full Screen")
+            settled(v, True, "the menu's Enter Full Screen")
+            shows_it(v, name + "-full")
+            W.must(any("Exit Full Screen" in m for m in v.mac("menus")), f"no way out in {v.mac('menus')}")
+            v.choose("Exit Full Screen")
+            settled(v, False, "the menu's Exit Full Screen")
+            did.append("Enter/Exit Full Screen")
         do("Minimize", "away", lambda s: s["client"] == [0, 0])
         give()
         v.until("it out of the Dock", lambda s: tuple(s["client"]) == W.SIZE)
@@ -606,6 +684,8 @@ def menus(place, name):
 
 
 def full_screen(place, name):
+    if not FULL:
+        return W.note(f"{name}: LEFT OUT: this Mac takes no program's window into full screen")
     with opened(place, W.picture("1.jpg"), size=W.SIZE) as v:
         v.shows("1.jpg", 40)
         W.wait("it to be in front", lambda: v.numbers()[3])
@@ -651,7 +731,7 @@ def full_screen(place, name):
             for _ in range(n):
                 v.press("F11")
                 time.sleep(r.choice([0, 0, 0.05, 0.3, 0.8]))
-            settled(v, began ^ bool(n % 2), f"F11 {n} times")
+            settled(v, began ^ bool(n % 2), f"F11 {n} times", 20)
         if v.full()[0]:
             v.press("F11")
             settled(v, False, "F11")
@@ -709,7 +789,7 @@ def colours(place, name):
     with W.Viewer(place, path) as v:
         v.shows("chart.ppm", 40)
         v.key("1")
-        for how in ("window", "full"):
+        for how in ("window", "full") if FULL else ("window",):
             if how == "full":
                 v.press("F11") if v.numbers()[3] else v.key("F11")
                 settled(v, True, "F11")
@@ -742,8 +822,9 @@ def colours(place, name):
             W.must(len(off) == 160 and max(buffer) == 0 and off[-1][0] <= MOST and screen[-1][0] <= MOST, f"the colours are off: {off[-5:]}, {screen[-5:]}")
         # And the whole screen, as anybody's picture of it has it.
         shot(name + "-screen")
-        v.key("F11")
-        settled(v, False, "F11")
+        if FULL:
+            v.key("F11")
+            settled(v, False, "F11")
         v.close()
 
 
@@ -758,10 +839,15 @@ def seconds(place, name):
             heard = v.ask("second")["ok"]
             W.must(heard["client"] == [500, 320] and heard["front"], f"{heard}")
             got = shot(f"{name}-{kind}", number)
+            # (A window over another belongs to it: on macOS 26 both are in the picture.)
+            left, top = 0, got.h - 320
+            if got.w != 500:
+                first, its = v.mac("place"), v.mac("second's place")
+                left, top = its[0] - first[0], its[1] - first[1] + its[4]
             worst = (-1, None)
             for y in range(3, 320 - 30, 7):
                 for x in range(3, 500, 7):
-                    is_, was = got.rgb(x, y + got.h - 320), (x & 255, y & 255, (x ^ y) & 255)
+                    is_, was = got.rgb(left + x, top + y), (x & 255, y & 255, (x ^ y) & 255)
                     worst = max(worst, (max(abs(a - b) for a, b in zip(is_, was)), (x, y, is_, was)))
             W.must(worst[0] <= MOST, f"{kind}: the second window's colours are off: {worst}")
             v.press("Return")
@@ -858,7 +944,8 @@ def leaks(place, name):
     """After a long life, of everything: what `leaks` finds, and whether each round holds more."""
     r = random.Random(W.A.seed)
     held = []
-    with W.Viewer(place, W.picture("1.jpg")) as v:
+    # (With where each thing was asked for: for one that nobody holds.)
+    with W.Viewer(place, W.picture("1.jpg"), MallocStackLogging="1") as v:
         v.shows("1.jpg", 40)
         for n in range(6):
             for _ in range(5):
@@ -899,7 +986,7 @@ def leaks(place, name):
 
 
 def at_rest(place, name):
-    for what in ("1.jpg", None, "full"):
+    for what in ("1.jpg", None, "full") if FULL else ("1.jpg", None):
         with W.Viewer(place, *([W.picture("1.jpg")] if what else [])) as v:
             v.shows("1.jpg", 40) if what else v.until("its words", lambda s: s["text_ready"], 40)
             if what == "full":
@@ -943,6 +1030,9 @@ def by_hand(place, name):
         # The keyboard as the user has it, through the window server and AppKit.
         place.hand.key("PageDown")
         v.shows("2.jpg")
+        if not FULL:
+            v.close()
+            return W.note(f"{name}: the wheel, a drag and the keyboard do their work; full screen LEFT OUT")
         place.hand.key("f", COMMAND | CONTROL)
         settled(v, True, "Control+Command+F by hand")
         place.hand.key("f", COMMAND | CONTROL)
@@ -972,7 +1062,7 @@ def tests(window):
     before = set(crashes())
     W.say("displays:", run("system_profiler", "SPDisplaysDataType").stdout)
     yield "mac", W.on_a_mac
-    for name, test in [("mac-panels", gives_panels), ("mac-finder", finder), ("mac-names", names), ("mac-menus", menus), ("mac-full", full_screen), ("mac-colours", colours),
+    for name, test in [("mac-bare", bare), ("mac-panels", gives_panels), ("mac-finder", finder), ("mac-names", names), ("mac-menus", menus), ("mac-full", full_screen), ("mac-colours", colours),
                        ("mac-second", seconds), ("mac-save", closed_in_a_save), ("mac-hand", by_hand), ("mac-closed", closed_in_a_load),
                        ("mac-rest", at_rest), ("mac-words", first_words), ("mac-leaks", leaks), ("mac-sequences", W.sequences)]:
         yield name, lambda: test(place, name)
