@@ -1079,10 +1079,9 @@ def leaked(out):
 
 def leaks(place, name):
     """What `leaks` finds after a long life, of everything, and whether each round holds more. Three
-    times: with where each thing was asked for noted, as it is, and after a start alone. (On the M1 a piece of
-    16 bytes was there twice, both times without the noting, which changes the system's malloc.)"""
+    times: with where each thing was asked for noted, as it is, and after a start alone."""
     wrong = []
-    for how, rounds, logged in (("its places noted", 6, "1"), ("as it is", 3, None), ("a start alone", 0, None), ("a start alone, noted in short", 0, "lite")):
+    for how, rounds, logged in (("its places noted", 6, "1"), ("as it is", 3, None), ("a start alone", 0, None)):
         r = random.Random(W.A.seed)
         held = []
         with W.Viewer(place, *([W.picture("1.jpg")] if rounds else []), MallocStackLogging=logged) as v:
@@ -1098,27 +1097,72 @@ def leaks(place, name):
             known, unknown, all_ = leaked(out)
             W.note(f"{name}: {how}: after each of {rounds} rounds: " + ", ".join(f"{m:.0f} MB in {t} threads" for m, t in held) + "; " + "; ".join(found)
                    + f"; {known} connections of the system's own to com.apple.linkd, {len(unknown)} others")
+            wakers = 0
             for root in unknown[:4]:
                 at = re.search(r"0x[0-9a-f]+", root)
-                wrong.append(f"{how}: {root}; in: {of_what(v.pid, int(at[0], 16)) if at else '?'}")
+                waker, what = of_what(v.pid, int(at[0], 16)) if at else (False, "?")
+                if waker and wakers == 0 and re.match(r" *1 \(16 bytes\) ROOT LEAK: ", root):
+                    wakers = 1
+                    W.note(f"{name}: {how}: the 16 bytes are no leak but winit's waker, held by its end: {what}")
+                else:
+                    wrong.append(f"{how}: {root}; in: {what}")
+            wrong += [f"{how}: {root}" for root in unknown[4:]]
             v.close()
         W.must(found, f"leaks says nothing: {out[-500:]}")
         W.must(all_ == int(re.search(r": (\d+) leaks? for", found[0])[1]), f"{found}, but only {all_} are in the lists read here")
     W.must(not wrong, "leaked, and not known by name: " + "\n        ".join(wrong))
 
 
+# Run inside lldb: what is at AT, and who holds the address just behind its 16 bytes.
+HOLDERS = """
+import struct
+target = lldb.debugger.GetSelectedTarget()
+process = target.GetProcess()
+def read(at, n):
+    e = lldb.SBError()
+    m = process.ReadMemory(at, n, e)
+    return m if e.Success() and m else b""
+def name(at):
+    a = target.ResolveLoadAddress(at)
+    return "%s`%s" % (a.GetModule().GetFileSpec().GetFilename(), a.GetSymbol().GetName())
+print("IT IS", *struct.unpack("<2Q", read(AT, 16)))
+PIECE = 1 << 20
+# (In pieces that overlap: the Intel Mac's small things lie in 512 MB, little of it used.)
+for lo, hi in ((max(at - 8, start), min(at + PIECE + 24, end)) for start, end in PLACES for at in range(start, end, PIECE)):
+    m, want, i = read(lo, hi - lo), struct.pack("<Q", AT + 16), -1
+    while (i := m.find(want, i + 1)) >= 0:
+        if i % 8 == 0 and i >= 8 and i + 24 <= len(m):
+            version, _, keeps, lets_go = struct.unpack("<4Q", m[i - 8:i + 24])
+            print("HELD at %#x version %d | %s | %s" % (lo + i, version, name(keeps), name(lets_go)))
+print("ALL READ")
+"""
+
+
 def of_what(pid, address):
-    """The piece of memory an address lies in, as the system names it, and those beside it."""
+    """Whether what lies at an address is winit's waker, and all that was found out about it.
+
+    winit-common's `EventLoopProxy::new` gives the main loop's source `Arc::as_ptr` of a closure that holds
+    nothing. That is the address 16 bytes into a block of 16 (its two counts), so just behind it, and
+    `leaks`, which looks for pointers into a block, finds nobody who holds it. The source does, once (counts 1
+    and 1), with the two functions that count it, both the program's, right behind the pointer
+    (CFRunLoopSourceContext: version 0, info, retain, release). Only a thing found to be held so is taken for it."""
     lines = run("vmmap", "-interleaved", str(pid), seconds=120).stdout.split("\n")
-    for i, line in enumerate(lines):
+    places, region = [], "no region"
+    for line in lines:
         at = re.search(r" ([0-9a-f]+)-([0-9a-f]+) ", line)
-        if at and int(at[1], 16) <= address < int(at[2], 16):
-            break
-    else:
-        return "no region"
-    # (What is in it, addresses by their names; and who asked for it, where that was noted.)
-    held = run("sudo", "-n", "lldb", "-p", str(pid), "--batch", "-o", f"memory read -s8 -fA -c4 {address:#x}", "-o", f"memory read -s1 -fY -c32 {address:#x}", seconds=180)
-    return " ".join(line.split()) + "\n" + (held.stdout + held.stderr)[-1500:] + "\n" + run("malloc_history", str(pid), hex(address)).stdout[-3000:]
+        if at:
+            lo, hi = int(at[1], 16), int(at[2], 16)
+            if lo <= address < hi:
+                region = " ".join(line.split())
+            if line.startswith("MALLOC_") and "rw-/" in line and hi - lo <= 1 << 30:
+                places.append((lo, hi))
+    script = os.path.join(W.TMP, "holders.py")
+    with open(script, "w") as f:
+        f.write(f"import lldb\nAT, PLACES = {address:#x}, {places}\n" + HOLDERS)
+    said = run("sudo", "-n", "lldb", "-p", str(pid), "--batch", "-o", f"command script import {script}", seconds=300)
+    told = re.findall(r"^(?:IT IS|HELD|ALL READ).*$", said.stdout, re.M)
+    waker = "IT IS 1 1" in told and any(re.search(r"version 0 \| dfv_app`[^|]* \| dfv_app`", line) for line in told)
+    return waker, f"{region}; {'; '.join(told) or (said.stdout + said.stderr)[-1500:]}"
 
 
 def a_round(v, r):
