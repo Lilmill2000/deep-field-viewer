@@ -1540,7 +1540,30 @@ def upright(name, make):
         if not place.wayland:
             must(same(v, place, name + "-2-full") == (0, 0), "full screen isn't at the corner")
         out_of_full(v, want)
+        if place.wayland:
+            in_and_out(v, want, name)
         v.close()
+
+
+def in_and_out(v, want, name):
+    """F11 twice, the second a moment after the first, before the desktop has said a word
+    or just after it: it ends as the window it was. (Weston doesn't answer some of the
+    second ones, 2026-12-25: `window::full_late` asks again after half a second.)"""
+    took = []
+    for i in range(40):
+        v.key("F11")
+        time.sleep(i * 0.001)
+        v.key("F11")
+        since, right = time.time(), [None]
+
+        def rests():
+            ok = not v.pictures()[2] and near((s := v.state())["client"], want) and not s["full_screen"]
+            right[0] = (right[0] or time.time()) if ok else None
+            return ok and time.time() - right[0] > 0.7
+        wait(f"the window again, {i} ms between F11 and F11", rests, 6)
+        took.append((right[0] - since) * 1e3)
+    late = [f"{t:.0f}" for t in took if t > 450]
+    note(f"{name}: 40 times F11 twice: a window again after {sorted(took)[20]:.0f} ms (median); asked again {len(late)} times: {' '.join(late)}")
 
 
 def scales_between(name):

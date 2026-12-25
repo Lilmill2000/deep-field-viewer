@@ -786,6 +786,8 @@ fn turn(win: Win) -> bool {
     }
     #[cfg(target_os = "macos")]
     window::look_late(win);
+    #[cfg(target_os = "linux")]
+    window::full_late(win);
     // (And a picture of that size at once: the next size may be there already.)
     if settled(win) {
         paint(win);

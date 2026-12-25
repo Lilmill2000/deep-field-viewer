@@ -61,7 +61,7 @@ pub(super) struct State {
     pub(super) front: bool,
     pub(super) full: bool,
     /// By when the system will have taken it into full screen or out (macOS, which takes its
-    /// time for that, and does it of itself as well: `full_told`).
+    /// time for that, and does it of itself as well: `full_told`; Wayland: `full_late`).
     full_by: Option<Instant>,
     /// It has been asked for that this often, without having got there.
     full_tries: u32,
@@ -599,7 +599,7 @@ impl Win {
     pub fn full_screen(self, on: bool) -> bool {
         let Some(w) = window(self) else { return false };
         // (By the system's own hand it is on its way already.)
-        if on && state(self, |s| s.full_by.is_none()) == Some(true) {
+        if on && (cfg!(not(target_os = "macos")) || state(self, |s| s.full_by.is_none()) == Some(true)) {
             self.note_place();
         }
         let whole = if on { screen(&*w) } else { None };
@@ -625,6 +625,10 @@ impl Win {
         }
         #[cfg(not(target_os = "macos"))]
         w.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+        #[cfg(target_os = "linux")]
+        if wayland(&*w) {
+            state(self, |s| (s.full_by, s.full_tries) = (Some(Instant::now() + ANSWER), 0));
+        }
         // (Nobody there who does it: winit has moved it to the corner, or back.)
         #[cfg(target_os = "linux")]
         if let Some(size) = state(self, |s| s.size.client).filter(|_| !super::super::linux::makes_full(&*w)) {
@@ -797,6 +801,32 @@ pub(super) fn is_full(win: Win) -> Option<bool> {
     return super::super::linux::in_full(&*w);
     #[cfg(not(target_os = "linux"))]
     None
+}
+
+/// How long a Wayland desktop may take to answer to full screen.
+#[cfg(target_os = "linux")]
+const ANSWER: Duration = Duration::from_millis(500);
+
+/// The desktop should have answered by now: where it has `win` otherwise than the viewer,
+/// it is asked again, three times at most. (2026-12-25, weston: F11 a moment after F11
+/// stayed without an answer, and the window over the whole screen, now and then. What it
+/// says of full screen is confirmed as it comes, but holds only with the next picture; it
+/// seems to take a wish that comes in between for what it has already.)
+#[cfg(target_os = "linux")]
+pub(super) fn full_late(win: Win) {
+    let Some(full) = state(win, |s| s.full_by.take_if(|t| Instant::now() >= *t).map(|_| s.full)).flatten() else { return };
+    let (Some(w), Some(is)) = (window(win), is_full(win)) else { return };
+    let again = state(win, |s| {
+        let again = is != full && s.full_tries < 3;
+        if again {
+            s.full_by = Some(Instant::now() + ANSWER);
+            s.full_tries += 1;
+        }
+        again
+    });
+    if again == Some(true) {
+        w.set_fullscreen(full.then_some(Fullscreen::Borderless(None)));
+    }
 }
 
 /// How long macOS may take for its way into full screen or out (half a second), and until

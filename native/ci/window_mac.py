@@ -498,6 +498,10 @@ def bare(place, name):
     p.kill()
     p.wait()
     FULL, DOCK, ABOUT = (re.search(rf"^{word} ", said, re.M) is not None for word in ("in", "dock", "about"))
+    # (An Intel Mac of GitHub's came with it after 48 s once, 2026-12-25, and not at all at
+    # other times: AppKit answers nothing meanwhile, and nothing else can be looked at.)
+    about = [float(t) for t in re.findall(r"^about\?? ([0-9.]+)", said, re.M)]
+    ABOUT = ABOUT and about[-1] - about[0] < 10_000
 
 
 def into_the_dock(v, name, by):
