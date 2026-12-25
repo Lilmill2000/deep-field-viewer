@@ -8,18 +8,32 @@
 //! colours differ from bcdec's by a level here and there (checked
 //! 2026-12-21). bcdec's BC1 to BC5 and Pillow's BCn were each checked
 //! against the .venv's imagecodecs 2026.11.11 and Pillow on random blocks,
-//! odd sizes included: equal. BC6H and BC7 (imagecodecs), and Pillow's
-//! BC5S, BC6H and BC7, are dropped (4.10's partial drop).
+//! odd sizes included: equal.
+//!
+//! BC6H and BC7 by the crate bcdec_rs (P6-F13), which gave imagecodecs' very
+//! samples for 65,536 random blocks of each of BC7's modes and both kinds of
+//! BC6H, in half the time. BC4 and BC5 with signed values are the unsigned ones
+//! with their two ends moved up by 128, as Pillow has BC5S (nothing in Python
+//! reads BC4S). Pillow shows BC6H's light as if it were display values, too dark:
+//! here it is light by whatever reader's rules the file is taken.
+//!
+//! Rows of blocks are decoded side by side.
 
 use std::path::Path;
+use std::sync::atomic::AtomicI32;
+use std::sync::Mutex;
 
-use super::{check_room, dropped, le32, slurp_room, zeroed, Array, Got, Read, Values};
+use super::{check_room, le32, slurp_room, zeroed, Array, Got, Read, Values};
 use crate::budget::Budget;
+use crate::error::Error;
 use crate::small::{check_need, pil::Mode, said, Refused};
-use crate::sniff::Kind;
 use crate::text;
+use crate::work::{run_tasks, workers_for_in};
 
-/// A block format of bcdec and Pillow: BC1 to BC5.
+/// Bytes of pixels that are worth a thread of their own: some 5 ms.
+const WORKER_BYTES: usize = 4 << 20;
+
+/// A block format: BC1 to BC7.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Bc {
     One,
@@ -27,29 +41,27 @@ pub(crate) enum Bc {
     Three,
     Four,
     Five,
+    /// With values from -1 to 1.
+    FourSigned,
+    FiveSigned,
+    /// Half floats that count light.
+    Six { signed: bool },
+    Seven,
 }
 
 impl Bc {
     pub(crate) fn size(self) -> usize {
-        if matches!(self, Bc::One | Bc::Four) { 8 } else { 16 }
+        if matches!(self, Bc::One | Bc::Four | Bc::FourSigned) { 8 } else { 16 }
     }
-}
 
-/// What imagecodecs makes of the format: a block format it decodes, or one
-/// read only to be dropped here.
-enum Format {
-    Bc(Bc),
-    Bc6h,
-    Bc7,
-}
-
-impl Format {
-    /// (bytes a block, channels, bytes a sample) of imagecodecs' output.
-    fn shape(&self) -> (usize, usize, usize) {
+    /// (channels, bytes a sample) of what a reader gives.
+    fn shape(self, pillow: bool) -> (usize, usize) {
         match self {
-            Format::Bc(b) => (b.size(), match b { Bc::Four => 1, Bc::Five => 2, _ => 4 }, 1),
-            Format::Bc6h => (16, 3, 2),
-            Format::Bc7 => (16, 4, 1),
+            Bc::Four | Bc::FourSigned => (1, 1),
+            Bc::Five if !pillow => (2, 1),
+            Bc::Five | Bc::FiveSigned => (3, 1),
+            Bc::Six { .. } => (3, 2),
+            _ => (4, 1),
         }
     }
 }
@@ -134,9 +146,18 @@ fn sharp(b: &[u8]) -> [u8; 16] {
     std::array::from_fn(|i| (((v >> (4 * i)) & 15) * 17) as u8)
 }
 
-/// One block's pixels as `channels` bytes each (bcdec's output, or Pillow's
-/// mode: BC4 "L", BC5 "RGB" with blue 0).
-fn block(bc: Bc, b: &[u8], pillow: bool, out: &mut [u8; 64]) {
+/// `smooth` for values from -1 to 1, -128 and 127 as black and white.
+fn smooth_signed(b: &[u8]) -> [u8; 16] {
+    let mut up = [0; 8];
+    up.copy_from_slice(&b[..8]);
+    up[0] ^= 0x80;
+    up[1] ^= 0x80;
+    smooth(&up)
+}
+
+/// One block's pixels as `Bc::shape`'s channels (bcdec's output, or
+/// Pillow's mode: BC4 "L", BC5 "RGB" with blue 0, or 128 where it is signed).
+fn block(bc: Bc, b: &[u8], pillow: bool, out: &mut [u8; 128]) {
     let color = |b: &[u8], flag: bool, px: &mut [[u8; 4]; 16]| if pillow { pillow_color(b, flag, px) } else { bcdec_color(b, flag, px) };
     let mut px = [[0u8; 4]; 16];
     match bc {
@@ -153,6 +174,24 @@ fn block(bc: Bc, b: &[u8], pillow: bool, out: &mut [u8; 64]) {
         }
         Bc::Four => {
             out[..16].copy_from_slice(&smooth(b));
+            return;
+        }
+        Bc::FourSigned => {
+            out[..16].copy_from_slice(&smooth_signed(b));
+            return;
+        }
+        Bc::FiveSigned => {
+            let (r, g) = (smooth_signed(b), smooth_signed(&b[8..]));
+            for i in 0..16 {
+                out[i * 3..i * 3 + 3].copy_from_slice(&[r[i], g[i], 128]);
+            }
+            return;
+        }
+        Bc::Seven => return bcdec_rs::bc7(b, out, 16),
+        Bc::Six { signed } => {
+            let mut px = [0u16; 48];
+            bcdec_rs::bc6h_half(b, &mut px, 12, signed);
+            out.as_chunks_mut::<2>().0.iter_mut().zip(px).for_each(|(two, v)| *two = v.to_ne_bytes());
             return;
         }
         Bc::Five => {
@@ -173,23 +212,47 @@ fn block(bc: Bc, b: &[u8], pillow: bool, out: &mut [u8; 64]) {
 }
 
 /// The first picture's blocks decoded and cut to `width` x `height`.
-pub(crate) fn decode_blocks(bc: Bc, blocks: &[u8], width: usize, height: usize, channels: usize, pillow: bool) -> Result<Vec<u8>, Refused> {
-    let (bw, bh) = (width.div_ceil(4), height.div_ceil(4));
-    let mut out = zeroed::<u8>(width * height * channels)?;
-    let mut px = [0u8; 64];
-    for by in 0..bh {
-        for bx in 0..bw {
-            let at = (by * bw + bx) * bc.size();
-            block(bc, &blocks[at..at + bc.size()], pillow, &mut px);
-            for y in 0..4.min(height - by * 4) {
-                for x in 0..4.min(width - bx * 4) {
-                    let to = ((by * 4 + y) * width + bx * 4 + x) * channels;
-                    out[to..to + channels].copy_from_slice(&px[(y * 4 + x) * channels..(y * 4 + x + 1) * channels]);
+pub(crate) fn decode_blocks(bc: Bc, blocks: &[u8], width: usize, height: usize, pillow: bool, workers: usize) -> Result<Array, Refused> {
+    let (channels, item) = bc.shape(pillow);
+    let len = width * height * channels;
+    let mut values = if item == 2 { Values::F16(zeroed(len)?) } else { Values::U8(zeroed(len)?) };
+    let out = match &mut values {
+        Values::U8(v) => &mut v[..],
+        // SAFETY: the same memory as bytes.
+        Values::F16(v) => unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), 2 * len) },
+        _ => return Err(Refused::Error(Error::internal("blocks are bytes or half floats"))),
+    };
+    let (across, wide, size) = (width.div_ceil(4), width * channels * item, bc.size());
+    let four = 4 * channels * item;
+    let workers = workers_for_in(out.len(), WORKER_BYTES, workers);
+    // (Rows of blocks a task: a few tasks for each thread.)
+    let rows = height.div_ceil(4).div_ceil(if workers > 1 { 4 * workers } else { 1 });
+    let parts: Vec<Mutex<&mut [u8]>> = out.chunks_mut(rows * 4 * wide).map(Mutex::new).collect();
+    let decode = |k: usize| {
+        let mut out = parts[k].lock().unwrap_or_else(|p| p.into_inner());
+        let mut px = [0u8; 128];
+        for (y, lines) in out.chunks_mut(4 * wide).enumerate() {
+            let row = &blocks[(k * rows + y) * across * size..][..across * size];
+            for (x, b) in row.chunks_exact(size).enumerate() {
+                block(bc, b, pillow, &mut px);
+                for (i, line) in lines.chunks_exact_mut(wide).enumerate() {
+                    let (from, to) = (&px[i * four..][..24], &mut line[x * four..]);
+                    if to.len() < 24 {
+                        let n = to.len().min(four);
+                        to[..n].copy_from_slice(&from[..n]);
+                    } else {
+                        // (Quicker than so many bytes as it has. What is too much
+                        // the next block mends.)
+                        to[..24].copy_from_slice(from);
+                    }
                 }
             }
         }
-    }
-    Ok(out)
+        Ok(())
+    };
+    run_tasks(parts.len(), workers, &AtomicI32::new(0), decode).map_err(Refused::Error)?;
+    drop(parts);
+    Ok(Array { width, height, channels, values })
 }
 
 /// How the first picture of a DDS lies in it.
@@ -206,7 +269,7 @@ pub(crate) struct Lies {
 pub(crate) fn lies(data: &[u8]) -> Option<Lies> {
     let of = |bc: Bc, w: usize| (4, w.div_ceil(4) * bc.size());
     let codec = codec_head(data, crate::big::ROOM);
-    if let Ok(CodecHead { format: Format::Bc(bc), width, height, start, .. }) = codec {
+    if let Ok(CodecHead { bc, width, height, start }) = codec {
         let (rows, bytes) = of(bc, width);
         return Some(Lies { width, height, start, rows, bytes });
     }
@@ -223,23 +286,16 @@ pub(crate) fn lies(data: &[u8]) -> Option<Lies> {
 }
 
 struct CodecHead {
-    format: Format,
+    bc: Bc,
     width: usize,
     height: usize,
     start: usize,
-    channels: usize,
 }
 
 /// `dds_info` and `dds_decode`, then `_codec_dds`'s first picture.
 pub fn read_codec(data: &[u8], budget: Budget) -> Read {
-    let CodecHead { format, width: w, height: h, start, channels } = codec_head(data, budget)?;
-    let bc = match format {
-        Format::Bc(bc) => bc,
-        Format::Bc6h => return Err(dropped(Kind::Dds, "BC6H-compressed DDS")),
-        Format::Bc7 => return Err(dropped(Kind::Dds, "BC7-compressed DDS")),
-    };
-    let pixels = decode_blocks(bc, &data[start..], w, h, channels, false)?;
-    Ok(Got::new(Array { width: w, height: h, channels, values: Values::U8(pixels) }))
+    let CodecHead { bc, width, height, start } = codec_head(data, budget)?;
+    Ok(Got::new(decode_blocks(bc, &data[start..], width, height, false, budget.workers)?))
 }
 
 /// All of `read_codec` but the decoding.
@@ -265,21 +321,21 @@ fn codec_head(data: &[u8], budget: Budget) -> Result<CodecHead, Refused> {
     let mut start = 128;
     let mut array = 1u32;
     let mut faces = if caps2 & 0x200 != 0 { (caps2 & 0xFC00).count_ones().max(1) } else { 1 };
-    let format = if fourcc == u32::from_le_bytes(*b"DX10") {
+    let bc = if fourcc == u32::from_le_bytes(*b"DX10") {
         if data.len() < 148 {
             return Err(said("incomplete DDS data stream"));
         }
         let (dxgi, misc) = (at(128), at(136));
         array = at(140);
         start = 148;
-        let format = match dxgi {
-            70..=72 => Format::Bc(Bc::One),
-            73..=75 => Format::Bc(Bc::Two),
-            76..=78 => Format::Bc(Bc::Three),
-            79 | 80 => Format::Bc(Bc::Four),
-            82 | 83 => Format::Bc(Bc::Five),
-            94..=96 => Format::Bc6h,
-            97..=99 => Format::Bc7,
+        let bc = match dxgi {
+            70..=72 => Bc::One,
+            73..=75 => Bc::Two,
+            76..=78 => Bc::Three,
+            79 | 80 => Bc::Four,
+            82 | 83 => Bc::Five,
+            94..=96 => Bc::Six { signed: dxgi == 96 },
+            97..=99 => Bc::Seven,
             _ => return Err(not_supported(dxgi)),
         };
         if array == 0 {
@@ -288,14 +344,14 @@ fn codec_head(data: &[u8], budget: Budget) -> Result<CodecHead, Refused> {
         if misc & 4 != 0 {
             faces = 6;
         }
-        format
+        bc
     } else {
         match &fourcc.to_le_bytes() {
-            b"DXT1" => Format::Bc(Bc::One),
-            b"DXT3" => Format::Bc(Bc::Two),
-            b"DXT5" => Format::Bc(Bc::Three),
-            b"BC4U" | b"ATI1" => Format::Bc(Bc::Four),
-            b"BC5U" | b"ATI2" => Format::Bc(Bc::Five),
+            b"DXT1" => Bc::One,
+            b"DXT3" => Bc::Two,
+            b"DXT5" => Bc::Three,
+            b"BC4U" | b"ATI1" => Bc::Four,
+            b"BC5U" | b"ATI2" => Bc::Five,
             _ => return Err(not_supported(fourcc)),
         }
     };
@@ -307,7 +363,7 @@ fn codec_head(data: &[u8], budget: Budget) -> Result<CodecHead, Refused> {
     if array as u64 * faces as u64 > 1 && mips > levels {
         return Err(said(format!("invalid mipMapCount {mips}")));
     }
-    let (size, channels, item) = format.shape();
+    let (size, (channels, item)) = (bc.size(), bc.shape(false));
     let (w, h) = (width as usize, height as usize);
     // `_codec_header`'s room check reads `shape` as (rows, columns,
     // channels) whatever it holds: for a cube, an array or a volume its
@@ -332,7 +388,7 @@ fn codec_head(data: &[u8], budget: Budget) -> Result<CodecHead, Refused> {
     if have < need {
         return Err(said(format!("incomplete DDS data stream, {} bytes missing", need - have)));
     }
-    Ok(CodecHead { format, width: w, height: h, start, channels })
+    Ok(CodecHead { bc, width: w, height: h, start })
 }
 
 /// How Pillow's DDS reader decodes the picture.
@@ -390,14 +446,15 @@ fn pillow_head(data: &[u8]) -> Result<PillowHead, Refused> {
         palette = p.chunks_exact(4).map(|c| [c[0], c[1], c[2]]).collect();
         (Mode::P, Tile::Raw { bytes: 1 })
     } else if pfflags & 0x4 != 0 {
-        let bcn = |bc: Bc| (match bc { Bc::Four => Mode::L, Bc::Five => Mode::Rgb, _ => Mode::Rgba }, Tile::Bcn(bc));
+        let bcn = |bc: Bc| (match bc.shape(true).0 { 1 => Mode::L, 3 => Mode::Rgb, _ => Mode::Rgba }, Tile::Bcn(bc));
         match &fourcc.to_le_bytes() {
             b"DXT1" => bcn(Bc::One),
             b"DXT3" => bcn(Bc::Two),
             b"DXT5" => bcn(Bc::Three),
             b"BC4U" | b"ATI1" => bcn(Bc::Four),
             b"BC5U" | b"ATI2" => bcn(Bc::Five),
-            b"BC5S" => return Err(dropped(Kind::Dds, "BC5S-compressed DDS")),
+            b"BC4S" => bcn(Bc::FourSigned),
+            b"BC5S" => bcn(Bc::FiveSigned),
             b"DX10" => {
                 let dxgi = le32(data, 128);
                 pos = data.len().min(148);
@@ -407,9 +464,10 @@ fn pillow_head(data: &[u8]) -> Result<PillowHead, Refused> {
                     Some(76 | 77) => bcn(Bc::Three),
                     Some(79 | 80) => bcn(Bc::Four),
                     Some(82 | 83) => bcn(Bc::Five),
-                    Some(84) => return Err(dropped(Kind::Dds, "BC5S-compressed DDS")),
-                    Some(95 | 96) => return Err(dropped(Kind::Dds, "BC6H-compressed DDS")),
-                    Some(97..=99) => return Err(dropped(Kind::Dds, "BC7-compressed DDS")),
+                    Some(81) => bcn(Bc::FourSigned),
+                    Some(84) => bcn(Bc::FiveSigned),
+                    Some(n @ (95 | 96)) => bcn(Bc::Six { signed: n == 96 }),
+                    Some(97..=99) => bcn(Bc::Seven),
                     Some(27..=29) => (Mode::Rgba, Tile::Raw { bytes: 4 }),
                     Some(n) => return raise(format!("Unimplemented DXGI format {n}")),
                     None => return Err(Refused::Unidentified), // struct.error
@@ -430,7 +488,8 @@ fn pillow_head(data: &[u8]) -> Result<PillowHead, Refused> {
 pub fn read_pillow(_file: &Path, data: &[u8], budget: Budget) -> Read {
     let raise = |s: String| Err(said(s));
     let PillowHead { width, height, start, mode, tile, palette } = pillow_head(data)?;
-    check_need(width, height, mode.per_pixel(), 16, budget, "DDS")?;
+    let half_floats = matches!(tile, Tile::Bcn(Bc::Six { .. }));
+    check_need(width, height, mode.per_pixel() * (1 + half_floats as usize), 16, budget, "DDS")?;
     let src = &data[start..];
     let truncated = |left: usize| said(format!("image file is truncated ({left} bytes not processed)"));
     let (channels, pixels) = match tile {
@@ -477,12 +536,9 @@ pub fn read_pillow(_file: &Path, data: &[u8], budget: Budget) -> Read {
             if src.len() < need {
                 return Err(truncated(src.len() % bc.size()));
             }
-            let c = match bc {
-                Bc::Four => 1,
-                Bc::Five => 3,
-                _ => 4,
-            };
-            (c, decode_blocks(bc, src, width, height, c, true)?)
+            let mut got = Got::new(decode_blocks(bc, src, width, height, true, budget.workers)?);
+            got.kind = Some("DDS".into());
+            return Ok(got);
         }
     };
     let mut got = Got::new(Array { width, height, channels, values: Values::U8(pixels) });

@@ -29,11 +29,15 @@
 //! LittleCMS 2.20 (libvips' own copy) builds the same numbers on this way;
 //! what differs is which profiles it opens (`icc.rs`, `cmyk.rs`).
 
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Mutex;
+
 use super::icc::{is_identity, Icc, No, IDENTITY};
 use super::lcms::{
     fixed14, inverse, linear_interp, mul, sat_word, srgb_colorants, to16, to8, to_fixed_domain, Grid, Lcms, D50,
     MATRIX_DET_TOLERANCE,
 };
+use crate::work::{spread, workers_for_in};
 
 /// LittleCMS's `MAX_ENCODEABLE_XYZ`: XYZ is held divided by this.
 pub(super) const MAX_XYZ: f64 = 1.0 + 32767.0 / 32768.0;
@@ -1114,16 +1118,31 @@ fn greys(mut stages: Vec<Stage>) -> Clut<u16> {
 /// Four inks to XYZ as 16 bits (`OptimizeByResampling`, 17 nodes an ink,
 /// the last ink moving quickest): the nodes of the table, as X, Y, Z
 /// and an unused 0. There is no white to fix: LittleCMS knows none for XYZ.
-pub(super) fn inks16(mut stages: Vec<Stage>) -> Vec<[u16; 4]> {
-    pre_optimize(&mut stages);
+/// (`stages`: after `pre_optimize`.)
+/// Each is worked out by itself, so `workers` threads share them (P6-N4: 15 ms
+/// on one, which a small picture waited for); None: `cancel` came first.
+pub(super) fn inks16(stages: &[Stage], workers: usize, cancel: &AtomicI32) -> Option<Vec<[u16; 4]>> {
+    /// Nodes of a part: 0.05 ms.
+    const PART: usize = GRID_CMYK * GRID_CMYK;
+    /// Nodes that are worth one more thread: 1 ms.
+    const PER_WORKER: usize = 1 << 12;
     let n = GRID_CMYK;
     let node: [u16; GRID_CMYK] = std::array::from_fn(|i| quantize(i, n));
-    (0..n * n * n * n)
-        .map(|i| {
-            let [x, y, z] = sample(&stages, &[i / (n * n * n), i / (n * n) % n, i / n % n, i % n].map(|k| node[k]));
-            [x, y, z, 0]
-        })
-        .collect()
+    let mut nodes = vec![[0u16; 4]; n * n * n * n];
+    let workers = workers_for_in(nodes.len(), PER_WORKER, workers);
+    let parts: Vec<_> = nodes.chunks_mut(PART).map(Mutex::new).collect();
+    let stopped = AtomicBool::new(false);
+    spread(parts.len(), workers, |part| {
+        if cancel.load(Ordering::Relaxed) != 0 {
+            return stopped.store(true, Ordering::Relaxed);
+        }
+        for (i, to) in parts[part].lock().unwrap_or_else(|p| p.into_inner()).iter_mut().enumerate() {
+            let [x, y, z] = sample(stages, &[part / n, part % n, i / n, i % n].map(|k| node[k]));
+            *to = [x, y, z, 0];
+        }
+    });
+    drop(parts);
+    (!stopped.into_inner()).then_some(nodes)
 }
 
 #[cfg(test)]

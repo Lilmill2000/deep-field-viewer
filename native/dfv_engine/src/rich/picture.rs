@@ -41,6 +41,19 @@ impl Samples {
             Samples::F32(v) => of(v),
         }
     }
+
+    /// The same, to be written to.
+    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
+        fn of<T>(v: &mut [T]) -> &mut [u8] {
+            // SAFETY: the bytes of numbers that have no padding, and may be any.
+            unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), std::mem::size_of_val(v)) }
+        }
+        match self {
+            Samples::U8(v) => v,
+            Samples::U16(v) => of(v),
+            Samples::F32(v) => of(v),
+        }
+    }
 }
 
 /// RGB or RGBA, upright. The colours are not multiplied by the transparency.

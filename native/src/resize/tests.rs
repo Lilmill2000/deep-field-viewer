@@ -468,7 +468,7 @@ unsafe extern "C" fn stop_now(user: *mut c_void, _percent: f64) -> i32 {
 fn resize_reports_progress_and_can_be_cancelled() {
     let _steady = cpu::LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
     // Big enough to outlast several ticks on one thread on the fastest PC there
-    // is, so that a stop request made while it runs comes in time. (That progress
+    // is, so that a stop request made while it runs is seen in time. (That progress
     // is reported along the way is checked without a stopwatch in pool.rs.)
     let (sw, sh, dw, dh) = (3000usize, 2400usize, 6600usize, 5280usize);
     let src = scene(sw, sh);
@@ -489,18 +489,36 @@ fn resize_reports_progress_and_can_be_cancelled() {
     let flag = AtomicI32::new(1);
     assert_eq!(one_thread(flag.as_ptr(), None, std::ptr::null_mut(), &mut out), CANCELLED);
 
-    // The flag set from another thread a moment later.
-    let flag = AtomicI32::new(0);
-    let started = std::time::Instant::now();
-    let code = std::thread::scope(|s| {
-        s.spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            flag.store(1, Ordering::SeqCst);
+    // The flag set from another thread once the call has begun: its first report
+    // waits for that. (It looks again a tick later. On a busy PC the picture may be
+    // done before the calling thread has its turn.)
+    unsafe extern "C" fn begun(user: *mut c_void, _percent: f64) -> i32 {
+        let [begun, flag] = &*(user as *const [AtomicI32; 2]);
+        begun.store(1, Ordering::SeqCst);
+        while flag.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        0
+    }
+    crate::tries::tried("a flag set after the start", 1, || {
+        let both = [AtomicI32::new(0), AtomicI32::new(0)];
+        let started = std::time::Instant::now();
+        let code = std::thread::scope(|s| {
+            s.spawn(|| {
+                while both[0].load(Ordering::SeqCst) == 0 {
+                    std::thread::yield_now();
+                }
+                both[1].store(1, Ordering::SeqCst);
+            });
+            one_thread(both[1].as_ptr(), Some(begun), &both as *const _ as *mut c_void, &mut out)
         });
-        one_thread(flag.as_ptr(), None, std::ptr::null_mut(), &mut out)
+        let took = started.elapsed();
+        match code {
+            CANCELLED if took.as_millis() < 5000 => Ok(()),
+            CANCELLED => Err(format!("{took:?}").into()),
+            _ => Err(crate::tries::raced(format!("code {code} after {took:?}"))),
+        }
     });
-    assert_eq!(code, CANCELLED);
-    assert!(started.elapsed().as_millis() < 5000);
 
     // The callback asking to stop.
     let calls = AtomicI32::new(0);

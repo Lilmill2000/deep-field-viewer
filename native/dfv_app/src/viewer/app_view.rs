@@ -11,6 +11,7 @@ use super::bands::Levels;
 use super::os::{self, Msg};
 use super::render::{BackBuffer, Layout, Rect, CANVAS, WINDOW};
 use super::tools::slot::News;
+use super::ui::style;
 use super::view::{level_for, Geom, View};
 use super::{
     bands, colour, first, placement, previews, region, remote, render, steps, testctl, trace, App, ACTIVATE_TIMER,
@@ -43,7 +44,7 @@ impl App {
     /// The strips, the canvas and a tool's panel for a `w` x `h` client area
     /// now: full screen has no strips (§6.8).
     fn layout_for(&self, w: i32, h: i32) -> Layout {
-        let l = if self.full { Layout::full(w, h) } else { Layout::new(w, h, self.dpi()) };
+        let l = if self.full { Layout::full(w, h) } else { Layout::new(w, h, style::strip_dpi(w, self.dpi())) };
         match self.tools.panel() {
             Some((_, width)) => l.with_panel(width, self.dpi()),
             None => l,
@@ -60,12 +61,13 @@ impl App {
         let kept = [self.tools.over.take(), self.spare.take()].into_iter().flatten().find(|b| (b.w, b.h) == (w, h));
         self.buf = kept.or_else(|| BackBuffer::new(w, h));
         let Some(buf) = self.buf.as_mut() else { return false };
-        buf.fill(self.layout.toolbar, WINDOW);
-        buf.fill(self.layout.status, WINDOW);
+        let behind = style::strips(WINDOW);
+        buf.fill(self.layout.toolbar, behind);
+        buf.fill(self.layout.status, behind);
         let c = self.layout.canvas;
         if c.w < w {
             // The panel, and the gap beside it.
-            buf.fill(Rect { x: c.x + c.w, w: w - c.x - c.w, ..c }, WINDOW);
+            buf.fill(Rect { x: c.x + c.w, w: w - c.x - c.w, ..c }, behind);
         }
         if blank {
             buf.fill(c, CANVAS);
@@ -82,6 +84,34 @@ impl App {
         self.draw_empty_canvas();
         self.refresh_chrome(true);
         self.fit_bar();
+        true
+    }
+
+    /// If the user has set other colours or another size of the text since this was
+    /// asked last, all that is ours is drawn anew (the picture stays as it is), and it
+    /// is true. A minimised window has no size to do it for: it is owed until `sized`.
+    /// So it is when the viewer was busy as Windows told of it, until the next paint.
+    pub(super) fn restyle(&mut self) -> bool {
+        let (times, (w, h)) = (style::wanted().0, self.win.client());
+        if self.styled == times || w == 0 || h == 0 {
+            return false;
+        }
+        self.styled = times;
+        if !self.on_size() {
+            // (Each in its place.)
+            let c = self.layout.canvas;
+            if let Some(buf) = self.buf.as_mut().filter(|b| self.frame_made && c.w < w && b.w == w) {
+                buf.fill(Rect { x: c.x + c.w, w: w - c.x - c.w, ..c }, style::strips(WINDOW));
+            }
+            if self.picture.is_none() {
+                self.redraw();
+                self.draw_empty_canvas();
+            }
+            self.refresh_chrome(true);
+        }
+        self.fit_bar();
+        self.invalidate(None);
+        self.tell(News::Dpi);
         true
     }
 
@@ -984,7 +1014,7 @@ impl App {
         if !self.frame_made {
             #[cfg(any(test, not(windows)))]
             if let (Some(f), (w @ 1.., h @ 1..)) = (&self.first, self.win.client()) {
-                f.aim(first::Target { w, h, dpi: self.dpi() });
+                f.aim(first::Target::new(w, h, self.dpi()));
             }
             return false;
         }
@@ -1051,6 +1081,7 @@ impl App {
     }
 
     pub(super) fn paint(&mut self) {
+        self.restyle();
         let win = self.win;
         let paint = os::Paint::begin(win);
         self.compose();
@@ -1063,7 +1094,7 @@ impl App {
             _ => {
                 // Before the first frame: the strips and the canvas, no text.
                 let (w, h) = win.client();
-                paint.blank(&Layout::new(w, h, self.dpi()));
+                paint.blank(&Layout::new(w, h, style::strip_dpi(w, self.dpi())));
                 false
             }
         };

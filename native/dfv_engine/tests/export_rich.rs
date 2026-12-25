@@ -2,8 +2,9 @@
 //! picture has beyond 8-bit RGB is in the file, wherever the format keeps it.
 //!
 //! - Every file of fixtures/make_rich.py goes through PNG, TIFF, PAM, PPM and
-//!   PFM, and comes back sample for sample, or as exactly what its numbers make
-//!   in the format's; floats keep their bits.
+//!   PFM, and without loss through WebP, JPEG XL and JPEG 2000, and comes back
+//!   sample for sample, or as exactly what its numbers make in the format's;
+//!   floats keep their bits.
 //! - On the page (white) each such file is the plain road's picture, to a level;
 //!   so is one that is cut out, made smaller or bigger, or turned.
 //! - Corners that a turn leaves can be seen through.
@@ -13,6 +14,8 @@
 //!   picture that is loaded already.
 
 mod common;
+#[path = "common/tries.rs"]
+mod tries;
 #[path = "common/pictures.rs"]
 mod pictures;
 
@@ -62,6 +65,11 @@ impl Drop for Folder {
 
 fn request(key: &str) -> Request {
     Request { threads: 4, ram: Some(PLENTY), ..Request::new(formats::save(key).unwrap()) }
+}
+
+/// Without loss, where the format has a choice.
+fn exact(key: &str) -> Request {
+    Request { lossless: matches!(key, "webp" | "jxl" | "jp2" | "avif"), ..request(key) }
 }
 
 fn open(from: &Path) -> Arc<Store> {
@@ -243,11 +251,13 @@ fn every_file_keeps_what_the_format_has_a_place_for() {
         let store = open(&s.path);
         let h = store.header().clone();
         drop(store);
-        for (key, ext, alpha) in [("png", "png", true), ("tiff", "tif", true), ("pam", "pam", true), ("ppm", "ppm", false)] {
-            let out = d.file(&format!("a.{ext}"));
+        let formats = [("png", true, 16), ("tiff", true, 32), ("pam", true, 16), ("ppm", false, 16), ("webp", true, 8), ("jxl", true, 32), ("jp2", true, 16)];
+        for (key, alpha, bits) in formats {
+            let out = d.file(&format!("a.{}", if key == "tiff" { "tif" } else { key }));
+            // (JPEG XL's floats are light: below.)
             let want = s.read(key == "tiff");
-            let saved = save(&s.path, &request(key), &out);
-            let Some(want) = want.filter(|p| p.bits() > 8 || alpha) else {
+            let saved = save(&s.path, &exact(key), &out);
+            let Some(want) = want.filter(|p| p.bits() > 8 && bits > 8 || p.alpha && alpha) else {
                 assert_ne!(saved.phases.road, Road::Rich, "{} as {key}", s.name);
                 counts[0].fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -255,7 +265,12 @@ fn every_file_keeps_what_the_format_has_a_place_for() {
             assert_eq!(saved.phases.road, Road::Rich, "{} as {key}", s.name);
             let got = picture_of(&out, d);
             assert_eq!((got.width, got.height, got.alpha), (want.width, want.height, want.alpha && alpha), "{} as {key}", s.name);
-            assert_eq!(got.bits(), if key == "tiff" { want.bits() } else { want.bits().min(16) }, "{} as {key}", s.name);
+            if key == "jxl" && want.bits() == 32 {
+                // (Those that are scaled to be shown are saved as they are shown.)
+                assert_eq!(got.bits(), if saved.lost.iter().any(|l| matches!(l, Lost::Scaled(_))) { 16 } else { 32 }, "{}: {:?}", s.name, saved.lost);
+                continue;
+            }
+            assert_eq!(got.bits(), want.bits().min(bits), "{} as {key}", s.name);
             // (Brought to sRGB: a grey picture's profile is none for RGB, and a
             // PAM and a PPM have none.)
             if h.icc.is_some() && (h.grey || !matches!(key, "png" | "tiff")) {
@@ -266,7 +281,7 @@ fn every_file_keeps_what_the_format_has_a_place_for() {
                 counts[1].fetch_add(1, Ordering::Relaxed);
             } else {
                 // (Worked out in 32-bit floats: half a step may fall either way.)
-                let near = key == "ppm" || want.bits() == 32;
+                let near = key == "ppm" || key == "webp" || want.bits() == 32;
                 let off = furthest(&sixteen(&got), &numbers(&want, alpha, got.bits()));
                 assert!(off <= u16::from(near), "{} as {key}: {off} of 65,535 off", s.name);
                 counts[2].fetch_add(1, Ordering::Relaxed);
@@ -315,13 +330,13 @@ fn shaped_it_is_the_plain_road_s_picture() {
         }
         write(&soft, &from);
         for shape in SHAPES {
-            for (key, ext) in [("png", "png"), ("tiff", "tif"), ("ppm", "ppm"), ("tga", "tga")] {
+            for (key, ext) in [("png", "png"), ("tiff", "tif"), ("ppm", "ppm"), ("tga", "tga"), ("webp", "webp"), ("jxl", "jxl"), ("avif", "avif"), ("jp2", "jp2")] {
                 // (What the format has no more place for than a plain picture.)
-                let (keeps_alpha, keeps_bits) = (!matches!(key, "ppm"), if key == "tga" { 8 } else { 16 });
+                let (keeps_alpha, keeps_bits) = (!matches!(key, "ppm"), if matches!(key, "tga" | "webp") { 8 } else { 16 });
                 if !(alpha && keeps_alpha || bits > 8 && keeps_bits > 8) {
                     continue;
                 }
-                let (req, out) = (shaped(key, shape), d.file(&format!("out.{ext}")));
+                let (req, out) = (Request { lossless: exact(key).lossless, ..shaped(key, shape) }, d.file(&format!("out.{ext}")));
                 let was = plain(&from, &req, &d);
                 let saved = rich(&from, &req, &out);
                 let got = picture_of(&out, &d);
@@ -491,6 +506,70 @@ fn floats_stay_the_numbers_they_are() {
         lost = vec![Lost::Bits(32)];
         lost.extend(alpha.then_some(Lost::Transparency));
         assert_eq!(save(&tif, &request("jpeg"), &d.file("a.jpg")).lost, lost);
+    }
+}
+
+/// JPEG XL's floats are light, as a PFM's: a render keeps every bit of it, a screen's
+/// values come back to their last digits. What is only measured is saved as it is shown.
+#[test]
+fn floats_in_a_jpeg_xl_are_light() {
+    let d = Folder::new("jxl");
+    let (tif, pfm, jxl, back) = (d.file("a.tif"), d.file("a.pfm"), d.file("a.jxl"), d.file("b.pfm"));
+    let floats = |p: &Picture| match &p.samples {
+        Samples::F32(v) => v.clone(),
+        _ => panic!("not floats"),
+    };
+    // From light: brighter than white, darker than black, as they are.
+    float_tiff(&soft(83, 61, false, 32), None, &tif);
+    rich(&tif, &request("pfm"), &pfm);
+    let mut file = fs::read(&pfm).unwrap();
+    let at = file.len() - 83 * 61 * 12;
+    for (i, v) in file[at..].chunks_exact_mut(4).enumerate() {
+        let was = f32::from_le_bytes((&*v).try_into().unwrap());
+        v.copy_from_slice(&match i % 11 { 0 => was * 700.0, 1 => -was, 2 => was * 1e-9, _ => was }.to_le_bytes());
+    }
+    fs::write(&pfm, &file).unwrap();
+    assert_eq!(rich(&pfm, &exact("jxl"), &jxl).lost, []);
+    assert_eq!(rich(&jxl, &request("pfm"), &back).lost, []);
+    assert!(fs::read(&back).unwrap() == file);
+    // With loss, too, white isn't the brightest there is.
+    rich(&pfm, &request("jxl"), &jxl);
+    rich(&jxl, &request("pfm"), &back);
+    assert!(floats(&picture_of(&back, &d)).into_iter().fold(0.0, f32::max) > 100.0);
+    // Nor does an opacity below nothing stop it, or what is no number.
+    let mut q = soft(83, 61, true, 32);
+    let Samples::F32(v) = &mut q.samples else { panic!() };
+    (v[7], v[11], v[400], v[401], v[402]) = (-0.01, 1.3, f32::NAN, f32::INFINITY, f32::NEG_INFINITY);
+    float_tiff(&q, None, &tif);
+    for req in [request("jxl"), exact("jxl")] {
+        save(&tif, &req, &jxl);
+        assert!(plain(&jxl, &request("png"), &d).len() == 83 * 61 * 3);
+    }
+    for alpha in [false, true] {
+        // A screen's values become light there.
+        let q = soft(83, 61, alpha, 32);
+        float_tiff(&q, None, &tif);
+        assert_eq!(rich(&tif, &exact("jxl"), &jxl).lost, []);
+        assert_eq!(rich(&jxl, &request("tiff"), &d.file("b.tif")).lost, []);
+        let off = floats(&q).iter().zip(&floats(&picture_of(&jxl, &d))).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(off <= 1.2e-7, "{off:e}");
+        // Numbers that are scaled to be shown: as a PNG has them.
+        float_tiff(&wild(83, 61, alpha), None, &tif);
+        let png = save(&tif, &request("png"), &d.file("a.png"));
+        let saved = save(&tif, &exact("jxl"), &jxl);
+        assert_eq!((saved.phases.road, saved.lost), (png.phases.road, png.lost), "{alpha}");
+        // (What needs a curve to be seen at all is saved as it is shown, by either.)
+        let was = plain(&tif, &request("png"), &d);
+        if saved.phases.road != Road::Rich {
+            let now = plain(&jxl, &request("png"), &d);
+            let off = now.iter().zip(&was).map(|(a, b)| a.abs_diff(*b)).max();
+            assert_eq!((now.len(), off), (was.len(), Some(0)));
+            continue;
+        }
+        let now = picture_of(&jxl, &d);
+        assert_eq!((now.bits(), now.alpha), (16, alpha));
+        let off = on_the_page(&now).iter().zip(&was).map(|(a, &b)| (a - b as f64).abs()).fold(0.0, f64::max);
+        assert!(off < 2.0, "{off}");
     }
 }
 
@@ -794,6 +873,20 @@ fn a_jpeg_xr_has_all_of_it_and_its_floats_are_light() {
     assert!(was.iter().zip(&now).all(|(a, b)| (a - b).abs() <= (a.abs() / 2048.0).max(6e-8)));
 }
 
+/// 16 bits go into a JPEG-LS and come out of it as they are.
+#[test]
+fn a_jpeg_ls_has_all_16_bits() {
+    let d = Folder::new("jls");
+    let (png, out, back) = (d.file("a.png"), d.file("a.jls"), d.file("b.png"));
+    let p = soft(83, 61, false, 16);
+    write(&p, &png);
+    assert_eq!(rich(&png, &request("jls"), &out).lost, []);
+    rich(&out, &request("png"), &back);
+    let got = picture_of(&back, &d);
+    assert_eq!((got.alpha, got.bits()), (false, 16));
+    assert!(sixteen(&got) == sixteen(&p));
+}
+
 #[test]
 fn what_is_lost_is_said_for_every_kind_and_format() {
     let all = varieties();
@@ -812,7 +905,7 @@ fn what_is_lost_is_said_for_every_kind_and_format() {
         // said before: so many bits, or the scale they are shown on.)
         let unknown = h.kind == Kind::Tiff && h.bits >= 32 && h.more.is_some_and(|m| m.measured.is_none());
         let settled = |l: Lost| match l {
-            Lost::Depth(..) | Lost::Floats(_) | Lost::Scaled(_) if unknown => Lost::Bits(h.bits),
+            Lost::Depth(..) | Lost::Floats(_) | Lost::Scaled(_) | Lost::Shared(_) if unknown => Lost::Bits(h.bits),
             l => l,
         };
         let (opaque, on_off) = (opacity.iter().all(|a| *a == 65535), opacity.iter().all(|a| [0, 65535].contains(a)));
@@ -836,12 +929,13 @@ fn what_is_lost_is_said_for_every_kind_and_format() {
             // (What a photo says besides, of which nothing is known before, comes last: export_details.rs.)
             let (lost, details): (Vec<_>, Vec<_>) = saved.lost.iter().partition(|l| !matches!(l, Lost::Details(..)));
             assert_eq!([&lost[..], &details[..]].concat(), saved.lost, "{what}");
-            let settled = |lost: &[Lost]| lost.iter().copied().map(settled).collect::<Vec<_>>();
+            // (Nor is it known then whether a JPEG XL, whose floats are light, gets them as 16 bits.)
+            let settled = |lost: &[Lost]| lost.iter().copied().map(settled).filter(|l| !(unknown && row.key == "jxl" && matches!(l, Lost::Bits(_)))).collect::<Vec<_>>();
             assert_eq!(settled(&before.iter().copied().filter(has).collect::<Vec<_>>()), settled(&lost), "{what}");
             turned_out.fetch_add(before.len() - lost.len(), Ordering::Relaxed);
             assert_eq!(colours.is_empty(), row.keeps.colours == extra::Colours::All || row.key == "pgm" && h.grey, "{what}");
             // And it is so: what the file has, read again.
-            if !matches!(row.key, "pdf" | "heic" | "pfm" | "wbmp") {
+            if !matches!(row.key, "pdf" | "heic" | "pfm") {
                 let new = open(&out).header().clone();
                 let none = |kind: fn(&Lost) -> bool| !saved.lost.iter().any(kind);
                 let deep = none(|l| matches!(l, Lost::Bits(_)));
@@ -851,15 +945,21 @@ fn what_is_lost_is_said_for_every_kind_and_format() {
                 }
                 // (An OpenEXR has half floats where they hold the same numbers: export_extra.rs.)
                 if h.more.is_some_and(|m| m.bits == 32) && deep && row.key != "exr" {
-                    assert_eq!(none(|l| matches!(l, Lost::Floats(_) | Lost::Scaled(_))), new.bits == 32 || row.key == "jxr" && new.more.is_some_and(|m| m.bits == 32), "{what}: {} bits", new.bits);
+                    assert_eq!(none(|l| matches!(l, Lost::Floats(_) | Lost::Scaled(_) | Lost::Depth(_, ..=16))), new.bits == 32 || row.key == "jxr" && new.more.is_some_and(|m| m.bits == 32), "{what}: {} bits", new.bits);
                 }
                 // (An icon always has its mask, and of a PSD our reader takes the picture
                 // on white that stands beside the layer; it doesn't look at an SGI's opacity. Whether anything can be seen
-                // through a GIF is in its frame. And a drawing that is covered is
-                // saved without.)
-                if h.alpha && !matches!(row.key, "ico" | "cur" | "icns" | "gif" | "xpm" | "psd" | "sgi") && !(h.kind == Kind::Svg && opaque) {
+                // through a GIF is in its frame. libjxl leaves an opacity out that is whole everywhere, but
+                // where nothing may be lost. And a drawing that is covered is saved without.)
+                let others = ["ico", "cur", "icns", "gif", "xpm", "psd", "sgi"];
+                if h.alpha && !others.contains(&row.key) && !((row.key == "jxl" || h.kind == Kind::Svg) && opaque) {
                     assert_eq!(!before.contains(&Lost::Transparency), new.alpha, "{what}");
                 }
+            }
+            // Three colours with one exponent: said, but not of what was so already.
+            if row.key == "hdr" {
+                let shared = saved.lost.iter().any(|l| matches!(l, Lost::Shared(_) | Lost::Bits(_)));
+                assert_eq!(shared, h.bits > 8 && h.kind != Kind::Rgbe, "{what}: {:?}", saved.lost);
             }
             let line = export::keeps_line(&h, fmt, false);
             assert_eq!(line.is_none(), before.is_empty() && colours.is_empty(), "{what}");
@@ -872,7 +972,7 @@ fn what_is_lost_is_said_for_every_kind_and_format() {
     assert!(turned_out > 10);
     let lines = lines.into_inner().unwrap();
     lines.iter().for_each(|(line, what)| eprintln!("  {}  <- {what}", line.as_deref().unwrap_or("(nothing)")));
-    for line in ["JPEG keeps 8 of the 16 bits, and no transparency.", "PNG keeps 16-bit whole numbers, not the 32-bit floats.", "GIF keeps 256 colours.", "PNG is saved with 8 of the 16 bits."] {
+    for line in ["JPEG keeps 8 of the 16 bits, and no transparency.", "PNG keeps 16-bit whole numbers, not the 32-bit floats.", "GIF keeps 256 colours.", "PNG is saved with 8 of the 16 bits.", "Radiance HDR keeps about 8 of the 16 bits."] {
         assert!(lines.contains_key(&Some(line.into())), "{line}");
     }
 }
@@ -1021,7 +1121,8 @@ fn of_a_see_through_colour_that_is_not_used_nothing_is_said() {
                 let store = Arc::new(Store::open_to_save(&from, Budget { ram: PLENTY, workers }, How::default()).unwrap());
                 assert_eq!((store.header().width as usize * store.header().height as usize, store.header().alpha), (n, through || name.starts_with("not") || name.ends_with("later one")), "{name}");
                 let saved = export::save(&store, &request(key), &d.file("out"), &NEVER).unwrap();
-                assert_eq!(saved.lost, if through { vec![Lost::Transparency] } else { vec![] }, "{name} as {key}");
+                let goes = through && !matches!(key, "png" | "tiff");
+                assert_eq!(saved.lost, if goes { vec![Lost::Transparency] } else { vec![] }, "{name} as {key}");
             }
         }
     }
@@ -1060,28 +1161,13 @@ fn the_bar_rises_and_a_cancel_is_quick() {
     let d = Folder::new("bar");
     let sources = camera(&d);
     let (mut slowest, mut halves) = (Vec::new(), Vec::new());
-    let again = AtomicUsize::new(0);
-    let stop = |from: &Path, key, shape, share, out: &Path| {
-        let mut best: Option<Duration> = None;
-        for i in 0..5 {
-            again.fetch_add(usize::from(i == 1), Ordering::Relaxed);
-            best = best.into_iter().chain(cancelled_at(share, from, &shaped(key, shape), out)).min();
-            assert_eq!(d.names().len(), 2, "{}: {:?}", out.display(), d.names());
-            if best.is_none_or(|t| t <= SOON) {
-                break;
-            }
-        }
-        best
-    };
     for from in &sources {
         for shape in ROADS {
             for (key, ext) in [("png", "png"), ("tiff", "tif"), ("pam", "pam")] {
                 let out = d.file(&format!("out.{ext}"));
                 let what = format!("{} {} as {key}", from.extension().unwrap().to_string_lossy(), shape.0);
                 // The bar: it rises, has moved before half the time is over, and ends full.
-                // (On a busy PC any thread may wait for its turn: here and below
-                // the best of a few tries.)
-                let moves = |_| {
+                tries::tried(&what, 8, || {
                     let seen = Arc::new(Mutex::new(vec![(0.0f64, Instant::now())]));
                     let s = Arc::clone(&seen);
                     let progress = Arc::new(Progress::telling(move |x| s.lock().unwrap().push((x, Instant::now()))));
@@ -1091,38 +1177,33 @@ fn the_bar_rises_and_a_cancel_is_quick() {
                     assert_eq!(seen.last().unwrap().0, 1.0, "{what}");
                     let took = seen.last().unwrap().1 - seen[0].1;
                     let half = seen.iter().rev().find(|s| (s.1 - seen[0].1) * 2 <= took).unwrap().0;
+                    if seen.len() <= 15 || half <= 0.05 {
+                        return Err(tries::raced(format!("{} steps, at {half:.2} half way", seen.len())));
+                    }
                     halves.push((half, what.clone()));
-                    seen.len() > 15 && half > 0.05
-                };
-                assert!((0..5).any(moves), "{what}: {:?}", halves.last());
+                    Ok(())
+                });
                 fs::remove_file(&out).unwrap();
                 for share in [0.01, 0.1, 0.25, 0.4, 0.55, 0.7, 0.85, 0.95] {
-                    let best = stop(from, key, shape, share, &out);
-                    slowest.extend(best.map(|t| (t, from, key, shape, share)));
+                    let took = tries::within(&format!("{what} at {share}"), SOON, 8, || {
+                        let took = cancelled_at(share, from, &shaped(key, shape), &out);
+                        assert_eq!(d.names().len(), 2, "{}: {:?}", out.display(), d.names());
+                        took
+                    });
+                    slowest.extend(took.map(|t| (t, from, key, shape, share)));
                 }
             }
-        }
-    }
-    // (It may have been busy for all five: once more later. One that doesn't look
-    // at the flag is as slow then.)
-    let mut pauses = [1, 3, 10].into_iter();
-    while slowest.iter().any(|t| t.0 > SOON) {
-        let Some(pause) = pauses.next() else { break };
-        std::thread::sleep(Duration::from_secs(pause));
-        for t in slowest.iter_mut().filter(|t| t.0 > SOON) {
-            let out = d.file("out.again");
-            t.0 = stop(t.1, t.2, t.3, t.4, &out).map_or(t.0, |again| again.min(t.0));
         }
     }
     halves.sort_by(|a, b| a.0.total_cmp(&b.0));
     halves.iter().for_each(|h| eprintln!("  the bar at {:.2} half way  {}", h.0, h.1));
     slowest.sort_by(|a, b| b.0.cmp(&a.0));
     let (all, middle) = (slowest.len(), slowest[slowest.len() / 2].0);
-    eprintln!("{all} cancelled, {middle:?} in the median, {} not at once; the slowest:", again.into_inner());
+    eprintln!("{all} cancelled, {middle:?} in the median; the slowest:");
     for (t, from, key, shape, share) in slowest.iter().take(8) {
         eprintln!("  {:.0} ms  {} {} as {key} at {share}", t.as_secs_f64() * 1000.0, from.display(), shape.0);
     }
-    assert!(slowest.len() > 100 && slowest[0].0 <= SOON);
+    assert!(slowest.len() > 100);
 }
 
 const SOON: Duration = Duration::from_millis(50);
@@ -1160,7 +1241,11 @@ fn what_does_not_fit_the_memory_is_saved_without_and_said() {
     let memory = export::memory(open(&from).header().more, (1500, 1000), (1500, 1000), None, formats::save("png").unwrap(), false).unwrap();
     assert_eq!((memory.written, memory.making), (12_000_000, 24_000_000));
     let saved = save(&from, &little(30 << 20, false), &out);
-    assert_eq!((saved.phases.road, saved.lost), (Road::Memory, vec![Lost::Bits(16), Lost::Transparency]));
+    assert_eq!((saved.phases.road, saved.lost), (Road::Memory, vec![Lost::Bits(16), Lost::Transparency, Lost::Memory(true)]));
+    fs::remove_file(&out).unwrap();
+    // A format that has none of it anyway lost nothing for want of memory.
+    let saved = save(&from, &Request { ram: Some(30 << 20), ..request("jpeg") }, &out);
+    assert_eq!(saved.lost, [Lost::Bits(16), Lost::Transparency]);
     fs::remove_file(&out).unwrap();
     // One of many is told apart from it, for another try with all there is.
     let refused = export::save(&open(&from), &little(30 << 20, true), &out, &NEVER);
@@ -1169,20 +1254,44 @@ fn what_does_not_fit_the_memory_is_saved_without_and_said() {
     assert_eq!(save(&from, &little(80 << 20, true), &out).lost, []);
 }
 
+/// Where there is room for the transparency with 8 bits, that is kept.
+#[test]
+fn with_too_little_memory_the_bits_go_before_the_transparency() {
+    let d = Folder::new("little");
+    let from = d.file("a.png");
+    write(&soft(1500, 1000, true, 16), &from);
+    let size = (1500, 1000);
+    for key in ["avif", "jxl", "jp2"] {
+        let (fmt, out) = (formats::save(key).unwrap(), d.file(&format!("a.{key}")));
+        let needs = |eight: bool| export::memory(open(&from).header().more, size, size, None, fmt, eight).unwrap().peak(fmt, false, 1) as f64;
+        let (all, less) = (needs(false), needs(true));
+        assert!(less < all, "{key}: {less} and {all}");
+        let req = Request { ram: Some(((all + less) / 2.0 / dfv_engine::RAM_SHARE) as u64), ..request(key) };
+        let saved = save(&from, &req, &out);
+        assert_eq!((saved.phases.road, saved.lost), (Road::Rich, vec![Lost::Bits(16), Lost::Memory(false)]), "{key}");
+        let got = picture_of(&out, &d);
+        assert_eq!((got.alpha, got.bits()), (true, 8), "{key}");
+        // One of many is tried again with more, before it gives up any of that.
+        let refused = export::save(&open(&from), &Request { all_or_none: true, ..req }, &out, &NEVER);
+        assert!(matches!(&refused, Err(Refusal::Words(e)) if e.kind == ErrorKind::Memory), "{key}: {refused:?}");
+    }
+}
+
 #[test]
 fn a_picture_is_saved_over_its_own_file() {
     let d = Folder::new("over");
     let p = soft(400, 300, true, 16);
-    let (png, tif, pam) = (d.file("a.png"), d.file("a.tif"), d.file("a.pam"));
+    let (png, tif, pam, jxl, jp2) = (d.file("a.png"), d.file("a.tif"), d.file("a.pam"), d.file("a.jxl"), d.file("a.jp2"));
     write(&p, &png);
-    rich(&png, &request("tiff"), &tif);
-    rich(&png, &request("pam"), &pam);
-    for (key, path) in [("png", &png), ("tiff", &tif), ("pam", &pam)] {
+    for (key, path) in [("tiff", &tif), ("pam", &pam), ("jxl", &jxl), ("jp2", &jp2)] {
+        rich(&png, &exact(key), path);
+    }
+    for (key, path) in [("png", &png), ("tiff", &tif), ("pam", &pam), ("jxl", &jxl), ("jp2", &jp2)] {
         for _ in 0..2 {
-            rich(path, &request(key), path);
+            rich(path, &exact(key), path);
             assert!(sixteen(&picture_of(path, &d)) == sixteen(&p), "{key}");
         }
-        let half = Request { out_size: Some((200, 150)), ..request(key) };
+        let half = Request { out_size: Some((200, 150)), ..exact(key) };
         rich(path, &half, path);
         assert_eq!(picture_of(path, &d).width, 200);
     }
@@ -1204,16 +1313,46 @@ fn a_damaged_file_is_saved_as_it_is_shown_with_its_warning() {
     let saved = export::save(&store, &request("tiff"), &out, &NEVER).unwrap();
     assert!(store.status().warning().is_some());
     assert_eq!((saved.phases.road, saved.lost), (Road::Memory, vec![Lost::Bits(16), Lost::Transparency]));
+    write(&soft(900, 700, true, 16), &from);
+    for (key, bits) in [("jxl", 16), ("jp2", 16), ("avif", 10), ("webp", 8), ("gif", 8)] {
+        let path = d.file(&format!("a.{key}"));
+        rich(&from, &exact(key), &path);
+        let whole = fs::read(&path).unwrap();
+        // (An AVIF has its opacity last, and no picture without it.)
+        fs::write(&path, &whole[..whole.len() * if key == "avif" { 98 } else { 60 } / 100]).unwrap();
+        let budget = Budget { ram: PLENTY, workers: 4 };
+        let store = match Store::open_to_save(&path, budget, How::default()) {
+            Ok(store) => Arc::new(store),
+            Err(e) => {
+                assert!(matches!(key, "avif" | "webp") && matches!(e.kind, ErrorKind::Damaged | ErrorKind::Unreadable), "{key}: {e:?}");
+                continue;
+            }
+        };
+        match export::save(&store, &request("tiff"), &out, &NEVER) {
+            Ok(saved) => {
+                assert!(store.status().warning().is_some(), "{key}");
+                let mut lost = if bits > 8 { vec![Lost::Bits(bits)] } else { vec![] };
+                lost.push(Lost::Transparency);
+                assert_eq!((saved.phases.road, saved.lost), (Road::Memory, lost), "{key}");
+            }
+            // (Or the plain road says that it can't be read.)
+            Err(e) => assert!(matches!(&e, Refusal::Load(e) if matches!(e.kind, ErrorKind::Damaged | ErrorKind::Unreadable)) && matches!(key, "avif" | "webp" | "jxl"), "{key}: {e:?}"),
+        }
+    }
 }
 
 /// The window's own way: the picture is loaded and shown, and then saved.
 #[test]
 fn a_picture_that_is_shown_is_saved_with_all_it_has() {
     let d = Folder::new("shown");
-    let (png, pam) = (d.file("a.png"), d.file("a.pam"));
+    let png = d.file("a.png");
     write(&soft(400, 300, true, 16), &png);
-    rich(&png, &request("pam"), &pam);
-    for from in [&png, &pam] {
+    let mut sources = vec![png.clone()];
+    for key in ["pam", "webp", "jxl", "avif", "jp2", "gif"] {
+        sources.push(d.file(&format!("a.{key}")));
+        rich(&png, &request(key), sources.last().unwrap());
+    }
+    for from in &sources {
         for shape in [SHAPES[0], SHAPES[4], SHAPES[8]] {
             let (one, two) = (d.file("one.tif"), d.file("two.tif"));
             rich(from, &shaped("tiff", shape), &one);

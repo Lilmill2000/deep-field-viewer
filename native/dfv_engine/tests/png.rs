@@ -420,3 +420,42 @@ fn a_png_dfv_core_cant_start_on_is_damaged() {
     assert_eq!(e.reason, messages::PNG_BAD_HEADER);
     let _ = fs::remove_dir_all(&tmp);
 }
+
+/// A PNG whose eXIf stands behind the picture data, as the standard allows, is
+/// turned as one that has it before (P6-N4; 1.1.0 showed it as stored). So is
+/// one of our own slab files that another program has turned since.
+#[test]
+fn an_exif_behind_the_pixels_turns_too() {
+    let read = |path: &Path| {
+        let store = Store::open(path, PLENTY).unwrap();
+        let (h, w) = (store.header().height, store.header().width);
+        let turn = store.header().turn;
+        let (mut frame, _) = store.load_frame().unwrap();
+        ((w, h, turn), store.header().how.clone(), frame.rows().to_vec())
+    };
+    let before = fixtures().join("png_exif_turn6.png");
+    let file = fs::read(&before).unwrap();
+    let at = file.windows(4).position(|t| t == b"eXIf").unwrap() - 4;
+    let size = u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize + 12;
+    let (exif, end) = (&file[at..at + size], file.len() - 12);
+    let path = std::env::temp_dir().join(format!("dfv_exif_behind_{}.png", std::process::id()));
+    fs::write(&path, [&file[..at], &file[at + size..end], exif, &file[end..]].concat()).unwrap();
+    let (want, got) = (read(&before), read(&path));
+    assert_eq!((got.0, &got.1), (want.0, &want.1));
+    assert_eq!(got.0.2, 6);
+    assert!(got.2 == want.2);
+
+    let slabs = fs::read(fixtures().join("png_dfv_slabs.png")).unwrap();
+    let end = slabs.len() - 12;
+    fs::write(&path, [&slabs[..end], exif, &slabs[end..]].concat()).unwrap();
+    let (((w, h, _), how, px), turned) = (read(&fixtures().join("png_dfv_slabs.png")), read(&path));
+    assert_eq!((how.as_str(), turned.1.as_str()), (HOW_SLABS, HOW_ANY));
+    assert_eq!(turned.0, (h, w, 6));
+    // (Its first row is the first column from below.)
+    let (w, h) = (w as usize, h as usize);
+    for x in 0..h {
+        let from = ((h - 1 - x) * w) * 3;
+        assert_eq!(turned.2[x * 3..x * 3 + 3], px[from..from + 3]);
+    }
+    fs::remove_file(&path).unwrap();
+}

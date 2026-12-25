@@ -27,7 +27,9 @@ use std::time::Instant;
 
 use super::chrome::{self, pressed, BUTTON, BUTTON_PAD, BUTTON_X0, TEXT};
 use super::render::{scaled, BackBuffer, Rect, TOOLBAR_H, WINDOW};
-use super::text::{Align, Font, Painter};
+use super::text::{Align, Font};
+use super::ui::strip::{Painter, Strip};
+use super::ui::style;
 use super::words::{self, Act, TOOLBAR};
 #[cfg(windows)]
 pub use window::{cover, enter, keep, leave, monitor, Saved};
@@ -55,7 +57,7 @@ pub fn entry_text(i: usize) -> Option<&'static str> {
     if i == EXIT {
         Some(words::EXIT_FULL_SCREEN)
     } else {
-        TOOLBAR.get(i).and_then(|t| t.text)
+        words::tool(i).and_then(|t| t.text)
     }
 }
 
@@ -68,7 +70,7 @@ pub fn entry_tip(i: usize) -> &'static str {
     if i == EXIT {
         words::EXIT_FULL_SCREEN_TIP
     } else {
-        TOOLBAR.get(i).map_or("", |t| t.tip)
+        words::tool(i).map_or("", |t| t.tip)
     }
 }
 
@@ -78,8 +80,13 @@ pub fn entry_act(i: usize) -> Option<Act> {
     if i == EXIT {
         None
     } else {
-        TOOLBAR.get(i).and_then(|t| t.act)
+        words::tool(i).and_then(|t| t.act)
     }
+}
+
+/// Whether entry `i` does anything: not an arrow at the first or the last page.
+fn leads(turns: [bool; 2], i: usize) -> bool {
+    i < TOOLBAR.len() || turns[i - TOOLBAR.len()]
 }
 
 /// The bar's entry rectangles for a bar `w` wide at `dpi` (bar px: the
@@ -188,7 +195,7 @@ struct Slide {
     at: Instant,
 }
 
-type Key = (i32, u32, Option<usize>, Option<usize>, bool);
+type Key = (i32, u32, Option<usize>, Option<usize>, bool, u32);
 
 /// The slide-down bar.
 pub struct Bar {
@@ -207,6 +214,13 @@ pub struct Bar {
     pub down: Option<usize>,
     /// The checkable entry's state (Crop / export), as the toolbar's.
     pub checked: bool,
+    /// "Page 2 of 5" and its arrows, as in the status bar, which full screen hides:
+    /// left of the exit button if there is room (their entries follow that one).
+    pages: String,
+    turns: [bool; 2],
+    pages_at: Option<Rect>,
+    /// They are others than the bar was laid out for.
+    other_pages: bool,
     slide: Option<Slide>,
     buf: Option<BackBuffer>,
     drawn: Option<Key>,
@@ -228,6 +242,10 @@ impl Bar {
             hot: None,
             down: None,
             checked: false,
+            pages: String::new(),
+            turns: [false; 2],
+            pages_at: None,
+            other_pages: false,
             slide: None,
             buf: None,
             drawn: None,
@@ -236,13 +254,34 @@ impl Bar {
         }
     }
 
+    /// What the status bar has of pages. True: it is another than before, and the
+    /// bar is to be laid out again (`fit`).
+    pub fn say_pages(&mut self, pages: &str, turns: [bool; 2]) -> bool {
+        if self.pages == pages && self.turns == turns {
+            return false;
+        }
+        (self.pages, self.turns, self.other_pages) = (pages.into(), turns, true);
+        true
+    }
+
+    /// The place of the pages in a bar with the items `items`.
+    fn place_pages(&self, dpi: u32, font: &Font) -> Option<Rect> {
+        let px = |n: f64| scaled(n, dpi);
+        let (exit, before) = (self.items[EXIT], self.items[EXIT - 1]);
+        let w = font.width(&self.pages) + 2 * px(chrome::PAGE_TURN_W) + px(chrome::BUTTON_PAD);
+        let x = exit.x - px(chrome::STATUS_GAP) - w;
+        (!self.pages.is_empty() && x > before.x + before.w).then_some(Rect { x, w, ..exit })
+    }
+
     /// Lay the bar out for a window `w` wide at `dpi` (made the first time),
     /// and draw it when anything it shows changed. A hidden bar stays at `-h`.
     pub fn fit(&mut self, w: i32, dpi: u32, font: &Font) {
         let h = scaled(TOOLBAR_H, dpi);
-        if !self.built || w != self.w || dpi != self.dpi || h != self.h {
+        if !self.built || w != self.w || dpi != self.dpi || h != self.h || std::mem::take(&mut self.other_pages) {
             let adv = |t: &str| font.width(t);
             self.items = bar_rects(w, dpi, &adv);
+            self.pages_at = self.place_pages(dpi, font);
+            self.items.extend(self.pages_at.into_iter().flat_map(|r| chrome::page_turns(r, dpi)));
             if !self.visible {
                 self.y = -h;
             } else if let Some(s) = self.slide.as_mut() {
@@ -263,18 +302,20 @@ impl Bar {
 
     /// Draw the bar into its buffer when what it shows changed.
     pub fn draw(&mut self, font: &Font) {
-        let key: Key = (self.w, self.dpi, self.hot, self.down, self.checked);
+        let key: Key = (self.w, self.dpi, self.hot, self.down, self.checked, style::wanted().0);
         if self.drawn == Some(key) {
             return;
         }
+        let turns = self.turns;
         let Some(buf) = self.buf.as_mut() else { return };
+        let buf = &mut Strip(buf);
         let strip = Rect { x: 0, y: 0, w: self.w, h: self.h };
         buf.fill(strip, WINDOW);
         for (i, r) in self.items.iter().enumerate() {
             if entry_text(i).is_none() {
                 continue;
             }
-            let checkable = i != EXIT && TOOLBAR[i].checkable;
+            let checkable = i != EXIT && words::tool(i).is_some_and(|t| t.checkable);
             if self.down == Some(i) || (checkable && self.checked) {
                 buf.fill(chrome::clip(*r, strip), pressed());
             } else if self.hot == Some(i) {
@@ -284,8 +325,12 @@ impl Bar {
         if let Some(mut p) = Painter::new(buf, font) {
             for (i, r) in self.items.iter().enumerate() {
                 if let Some(text) = entry_shown(i) {
-                    p.text(chrome::clip(*r, strip), text, TEXT, Align::Centre);
+                    let colour = if leads(turns, i) { TEXT } else { chrome::EMPTY_TEXT };
+                    p.text(chrome::clip(*r, strip), text, colour, Align::Centre);
                 }
+            }
+            if let Some(r) = self.pages_at {
+                p.text(chrome::clip(r, strip), &self.pages, TEXT, Align::Centre);
             }
         }
         self.drawn = Some(key);
@@ -330,7 +375,7 @@ impl Bar {
         self.items
             .iter()
             .position(|r| x >= r.x && x < r.x + r.w && by >= r.y && by < r.y + r.h)
-            .filter(|&i| entry_text(i).is_some())
+            .filter(|&i| entry_text(i).is_some() && leads(self.turns, i))
     }
 
     /// The entries' rectangles in client px while the bar is down and still

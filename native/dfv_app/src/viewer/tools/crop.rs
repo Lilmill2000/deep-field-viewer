@@ -1,6 +1,7 @@
 //! The crop tool (C) and "Save as" (Ctrl+S): the box on the picture (`overlay`),
 //! the panel beside it (`panel`), saving (`save`) and the preview of an export
-//! (`preview`), each made to stand alone, joined as one tool of the window.
+//! (`preview`), each made to stand alone, joined as one tool of the window. `batch`
+//! converts the pictures that are dropped on it.
 //!
 //! It is one for both and, once asked for, stays in the window as long as that is
 //! there. The crop tool being closed means that it is not to be seen (`open`): it has
@@ -16,6 +17,7 @@ use std::time::Instant;
 
 use dfv_engine::export::keeps_line;
 
+use super::batch::{several, Converter};
 use super::model::offered;
 use super::overlay::{Overlay, Place};
 use super::panel::{Panel, Wish};
@@ -26,8 +28,9 @@ use super::words::CROP_HINT;
 use crate::json::{float, str as js, Obj};
 use crate::viewer::os::{Cursor, Key, Mods, Pointer};
 use crate::viewer::render::{BackBuffer, Rect};
+use crate::viewer::ui::access::{Asked, Parts};
 use crate::viewer::ui::host::Host;
-use crate::viewer::ui::{edit, Control, Tree};
+use crate::viewer::ui::{edit, Control, Id, Tree};
 use crate::viewer::words::{Act, CROP_WAITS_FOR_RAW};
 
 pub struct Crop {
@@ -35,6 +38,7 @@ pub struct Crop {
     over: Overlay,
     saver: Saver,
     previewer: Previewer,
+    many: Converter,
     /// The panel and the box are in the window.
     open: bool,
     /// C was pressed while this RAW file was shown by the JPEG in it: the panel comes
@@ -70,6 +74,7 @@ impl Crop {
             over: Overlay::default(),
             saver: Saver::new(host),
             previewer: Previewer::new(host),
+            many: Converter::new(host),
             open: false,
             waits: None,
             bar: Progress::Over,
@@ -116,6 +121,7 @@ impl Crop {
             self.open = false;
             self.give_up_waiting(desk);
             self.panel.closed();
+            self.many.hidden();
             self.over.release();
             self.over.crop = None;
             desk.relayout();
@@ -187,6 +193,7 @@ impl Crop {
                     self.previewer.cancel(desk);
                     self.saver.export(model, crop, desk);
                 }
+                Wish::Many => self.many.press(model, desk),
                 Wish::Cancel if self.saver.state().busy => self.saver.cancel(desk),
                 Wish::Cancel => drop(self.previewer.cancel(desk)),
                 Wish::OpenResult => self.saver.open_result(desk),
@@ -232,15 +239,17 @@ impl Crop {
         // (Another once the picture is loaded: only then it is known of some whether
         // anything of them can be seen through.)
         let loses = desk.picture.filter(|_| self.open).and_then(|p| keeps_line(p.header(), model.format, false)).unwrap_or_default();
+        let many = if self.open { self.many.look(model) } else { None };
         let now = &self.panel.now;
-        let same = (now.busy, now.progress, now.result, now.held) == (busy, bar, save.result, held) && now.crop == self.over.crop && now.loses == loses;
+        let same = (now.busy, now.progress, now.result, now.held) == (busy, bar, save.result, held) && now.crop == self.over.crop && now.loses == loses && now.many == many;
         if self.open && (other || !same) {
             let crop = self.over.crop.clone();
             self.panel.tell(desk, |now| {
                 (now.busy, now.progress, now.result) = (busy, bar, save.result);
-                (now.crop, now.held, now.loses) = (crop, held, loses);
+                (now.crop, now.held, now.loses, now.many) = (crop, held, loses, many);
             });
         }
+        self.many.follow(self.open, save.busy || preview.busy, desk);
         let hint = self.own_hint();
         if hint != self.seen.hint {
             desk.say(None);
@@ -304,7 +313,7 @@ impl Tool for Crop {
     }
 
     fn hint(&self) -> Option<&str> {
-        self.saver.hint().or(self.previewer.hint()).or(self.own_hint())
+        self.saver.hint().or(self.previewer.hint()).or(self.many.hint()).or(self.own_hint())
     }
 
     fn pointer(&mut self, what: Pointer, x: i32, y: i32, mods: Mods, desk: &mut Desk) -> Took {
@@ -337,9 +346,9 @@ impl Tool for Crop {
         self.hand_on(desk, |p, d| p.key(key, mods, repeat, d), over)
     }
 
-    /// The save, the preview, the crop tool: one for each press.
+    /// The save, the preview, the pictures dropped, the crop tool: one for each press.
     fn escape(&mut self, desk: &mut Desk) -> Took {
-        let took = self.saver.escape(desk) == Took::Yes || self.previewer.escape(desk) == Took::Yes;
+        let took = self.saver.escape(desk) == Took::Yes || self.previewer.escape(desk) == Took::Yes || self.many.escape(self.open);
         if !took && !self.open && self.waits.is_none() {
             return Took::No;
         }
@@ -347,6 +356,17 @@ impl Tool for Crop {
             self.waits = None;
             self.hide(desk);
         }
+        self.agree(desk);
+        Took::Yes
+    }
+
+    /// One picture is opened, as without the panel.
+    fn dropped(&mut self, files: &[PathBuf], desk: &mut Desk) -> Took {
+        if !self.open || !several(files) {
+            return Took::No;
+        }
+        self.many.offer(files, desk);
+        self.panel.host.tree.scroll_to(0);
         self.agree(desk);
         Took::Yes
     }
@@ -385,11 +405,12 @@ impl Tool for Crop {
         }
         self.saver.tick(&mut self.panel.model, desk);
         self.previewer.tick(&mut self.panel.model, self.over.crop.as_ref(), &self.saver, desk);
+        self.many.tick(self.open, desk);
         self.agree(desk);
     }
 
     fn due(&self) -> Option<Instant> {
-        self.panel.due().filter(|_| self.open)
+        self.panel.due().filter(|_| self.open).into_iter().chain(self.many.due()).min()
     }
 
     fn told(&mut self, told: Told, desk: &mut Desk) {
@@ -398,6 +419,20 @@ impl Tool for Crop {
             self.saver.told(told, &mut self.panel.model, desk);
             self.agree(desk);
         }
+    }
+
+    fn parts(&self, parts: &mut Parts) {
+        if self.open {
+            self.panel.parts(parts);
+        }
+    }
+
+    fn asked(&mut self, id: Id, what: Asked, desk: &mut Desk) {
+        let panel = |p: &mut Panel, d: &mut Desk| {
+            p.asked(id, what, d);
+            Took::Yes
+        };
+        self.hand_on(desk, panel, |_, _| Took::No);
     }
 
     fn busy(&self) -> bool {
@@ -409,7 +444,7 @@ impl Tool for Crop {
             // (What is typed counts, as the question takes the keyboard.)
             self.panel.take(desk);
         }
-        let may = self.saver.closing(desk);
+        let may = self.saver.closing(desk) && self.many.closing(desk);
         self.agree(desk);
         may
     }
@@ -450,9 +485,15 @@ impl Tool for Crop {
 #[cfg(test)]
 mod as_before;
 #[cfg(test)]
+mod drops;
+#[cfg(test)]
 mod keeps;
 #[cfg(test)]
 mod measure;
+#[cfg(test)]
+mod pages;
+#[cfg(test)]
+mod reads;
 #[cfg(test)]
 mod saves;
 #[cfg(test)]

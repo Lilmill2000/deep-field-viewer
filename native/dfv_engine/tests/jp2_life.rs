@@ -89,7 +89,7 @@ fn cancelled(path: &Path, waits: [u64; 3]) {
     let mut stopped = 0;
     for (workers, after) in [1, 4].into_iter().flat_map(|w| waits.map(|a| (w, a))) {
         let what = format!("{}: {workers} workers, asked after {after} ms", path.display());
-        stopped += tries::one_of_five(&what, || cancelled_once(path, workers, after)) as usize;
+        stopped += tries::tried(&what, workers, || cancelled_once(path, workers, after)) as usize;
     }
     assert!(stopped > 0, "{}: never in time", path.display());
 }
@@ -665,13 +665,13 @@ fn a_look_comes_before_the_picture() {
     for path in big().iter().chain([&strip]) {
         // (On a busy PC the one who watches may sleep through the look or the
         // bands.)
-        assert!((0..5).any(|_| bands_land_one_by_one(path, *path != strip)), "{}: nothing before the end, five times", path.display());
+        tries::tried(&path.display().to_string(), 2, || bands_land_one_by_one(path, *path != strip));
     }
 }
 
 /// Opens the file and watches it: whether some bands were there before
 /// others, and the look, if there is to be one, in the first half.
-fn bands_land_one_by_one(path: &Path, look_first: bool) -> bool {
+fn bands_land_one_by_one(path: &Path, look_first: bool) -> Result<(), tries::Miss> {
     let store = Arc::new(Store::open(path, Budget { workers: 2, ..PLENTY }).unwrap());
     let frame = Arc::new(store.frame().unwrap());
     let bands = store.status().bands();
@@ -693,10 +693,11 @@ fn bands_land_one_by_one(path: &Path, look_first: bool) -> bool {
     loading.join().unwrap();
     let whole = started.elapsed();
     assert!((0..bands).all(|b| store.status().band_done(b)));
-    println!("{}: a look after {look:?}, all after {whole:?}, bands {seen:?}", path.display());
+    let said = format!("a look after {look:?}, all after {whole:?}, bands {seen:?}");
+    println!("{}: {said}", path.display());
     // (Of a strip the rows come one after another: they are the look.)
     let early = !look_first || look.is_some_and(|at| at < whole / 2);
-    early && seen.iter().any(|&n| n > 0 && n < bands)
+    if early && seen.iter().any(|&n| n > 0 && n < bands) { Ok(()) } else { Err(tries::raced(said)) }
 }
 
 /// A load with more and more memory to spare: errors in words up to where it
@@ -723,8 +724,7 @@ fn stepped(job: &job::Job, name: &str, from: u64, step: u64, mut run: impl FnMut
         spare += step;
     }
     // (Windows' heap keeps what is freed for a moment.)
-    std::thread::sleep(Duration::from_millis(300));
-    let left = job::held().saturating_sub(held);
+    let left = tries::settled(held + 40 * MB - 1, job::held).saturating_sub(held);
     println!("{name}: {errors} errors, then well with {} MB to spare; {} KB left behind", spare / MB, left >> 10);
     assert!(left < 40 * MB, "{name}: {} MB left behind", left / MB);
     errors
@@ -893,14 +893,14 @@ fn hundred_opens_child() {
             }
         }
         println!("{name}: handles, MB after 20, 40, .. 100 pictures: {seen:?}");
-        assert!(seen[4].0 <= seen[0].0 + 10, "{seen:?}");
+        assert!(tries::settled(seen[0].0 as u64 + 10, || held().0 as u64) <= seen[0].0 as u64 + 10, "{seen:?}");
         // The heap keeps freed blocks and gives them back when it likes: 27 to
         // 50 MB, up and down, over 800 pictures (and 12,000 small ones leave
         // nothing). So the least at the end against the most at the start: a
         // buffer forgotten with every picture is still found.
         let most = seen[..3].iter().map(|s| s.1).max().unwrap();
         let least = seen[3..].iter().map(|s| s.1).min().unwrap();
-        assert!(least <= most + 10, "{seen:?}");
+        assert!(tries::settled(most + 10, || held().1.min(least)) <= most + 10, "{seen:?}");
     }
     println!("child ok");
 }

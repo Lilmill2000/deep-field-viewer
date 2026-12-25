@@ -177,11 +177,18 @@ pub struct Packet {
 }
 
 /// The packets of a picture of `w` x `h`, in the order of the file: by
-/// resolution, place and component. `planes`: the most a band's block can
-/// have, by its orientation.
-pub fn packets(coded: &Coded, bands: &[Band], w: usize, h: usize, levels: usize, planes: &dyn Fn(&Band) -> u32, steep: Option<f64>) -> Result<Vec<Packet>, Stop> {
+/// resolution, place and component. `planes`: the most a block of a band and
+/// a component can have. `steep` is for the colours; opacity is kept whole.
+pub fn packets(
+    coded: &Coded,
+    bands: &[Band],
+    (w, h): (usize, usize),
+    levels: usize,
+    planes: &dyn Fn(&Band, usize) -> u32,
+    steep: Option<f64>,
+) -> Result<Vec<Packet>, Stop> {
     let mut packets = Vec::new();
-    let count = coded.blocks.len() / 3;
+    let count = bands.last().map_or(0, |b| b.first + b.across * b.down);
     for resolution in 0..=levels {
         let bands = if resolution == 0 { &bands[..1] } else { &bands[3 * resolution - 2..3 * resolution + 1] };
         let (w, h) = (size(w, levels - resolution), size(h, levels - resolution));
@@ -189,7 +196,8 @@ pub fn packets(coded: &Coded, bands: &[Band], w: usize, h: usize, levels: usize,
         let side = (1 << PRECINCT) / SIDE >> (resolution > 0) as u32;
         for precinct in 0..w.div_ceil(1 << PRECINCT) * h.div_ceil(1 << PRECINCT) {
             let (px, py) = (precinct % w.div_ceil(1 << PRECINCT), precinct / w.div_ceil(1 << PRECINCT));
-            for component in 0..3 {
+            for component in 0..coded.blocks.len() / count.max(1) {
+                let steep = steep.filter(|_| component < 3);
                 packets.try_reserve(1).map_err(|_| Stop::Memory)?;
                 let mut bits = Bits::default();
                 let mut held = Vec::new();
@@ -200,7 +208,7 @@ pub fn packets(coded: &Coded, bands: &[Band], w: usize, h: usize, levels: usize,
                     if x0 == x1 || y0 == y1 {
                         continue;
                     }
-                    let most = planes(band);
+                    let most = planes(band, component);
                     let places = || (y0..y1).flat_map(|y| (x0..x1).map(move |x| component * count + band.first + y * band.across + x));
                     let block = |at: usize| coded.blocks[at].get().ok_or_else(|| Stop::Words(Error::internal("a code block is missing")));
                     let mut cuts = Vec::new();

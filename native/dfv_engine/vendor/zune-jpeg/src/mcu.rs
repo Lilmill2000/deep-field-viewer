@@ -86,7 +86,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     )]
     #[inline(never)]
     pub(crate) fn decode_mcu_ycbcr_baseline(
-        &mut self, pixels: &mut [u8]
+        &mut self, pixels: &mut [u8], stop: &dyn Fn() -> bool
     ) -> Result<(), DecodeErrors> {
         setup_component_params(self)?;
 
@@ -199,6 +199,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             trace!("Decoding MCU width: {mcu_width}, height: {mcu_height}");
 
             for i in 0..mcu_height {
+                if stop() {
+                    return Err(crate::dfv::STOPPED); // DFV CHANGE: `dfv_decode_into_unless`
+                }
                 if stream.overread_by > 0 {
                     pixels.get_mut(pixels_written..).map(|v| v.fill(128));
                     if self.options.strict_mode() {

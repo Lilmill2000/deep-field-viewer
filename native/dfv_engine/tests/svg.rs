@@ -209,7 +209,7 @@ fn every_drawing_is_saved_in_every_format() {
                     }
                     Err(e) => panic!("{} to {}: {e:?}", file.display(), fmt.key),
                 }
-                if !matches!(fmt.key, "pdf" | "wbmp") {
+                if fmt.key != "pdf" {
                     let saved = Store::open(&out, PLENTY).unwrap_or_else(|e| panic!("{} to {}: {e:?}", file.display(), fmt.key));
                     let wants = if matches!(fmt.key, "ico" | "cur" | "icns") { (saved.header().width, saved.header().width) } else { (w, h) };
                     assert_eq!((saved.header().width, saved.header().height), wants, "{} to {}", file.display(), fmt.key);

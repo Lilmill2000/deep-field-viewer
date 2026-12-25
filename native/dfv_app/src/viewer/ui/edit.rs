@@ -334,6 +334,19 @@ pub fn enter(tree: &mut Tree, id: Id, by_tab: bool) {
     }
 }
 
+/// `words` in the place of all that stands in node `id`, which has the keyboard, and
+/// they count at once: as if they were pasted and the keyboard went on.
+pub(super) fn set(tree: &mut Tree, id: Id, words: &str) -> Vec<Change> {
+    let Some((i, (text, _))) = tree.index(id).and_then(|i| Some((i, text_of(&tree.nodes[i].control)?))) else { return Vec::new() };
+    tree.caret = (0, text.len());
+    let key = if words.trim().is_empty() { Key::Delete } else { Key::Char('v') };
+    let put = type_key(tree, i, key, Mods { ctrl: key != Key::Delete, shift: false }, &|| Some(words.into()));
+    let taken = take(tree, id);
+    let end = text_of(&tree.nodes[i].control).map_or(0, |t| t.0.len());
+    (tree.caret, tree.typed) = ((0, end), false);
+    put.into_iter().chain(taken).collect()
+}
+
 /// The keyboard leaves node `id`: what was typed there is taken now.
 pub fn leave(tree: &mut Tree, id: Id) -> Option<Change> {
     take(tree, id)

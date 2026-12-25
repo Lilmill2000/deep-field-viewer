@@ -425,6 +425,8 @@ fn what_the_format_loses() {
     is("JPEG keeps 8 of the 16 bits, and no transparency.");
     rig.format("tga");
     is("TGA keeps 8 of the 16 bits.");
+    rig.format("hdr");
+    is("Radiance HDR keeps about 8 of the 16 bits, and no transparency.");
     rig.format("tiff");
     is("");
     rig.format("jpeg");
@@ -1035,7 +1037,13 @@ fn the_window_and_the_picture_change() {
     // The next one has vanished: the picture and its box stay.
     rig.key(Key::Char('}'), NONE);
     let was = rig.crop();
-    std::fs::remove_file(rig.dir.join("2.tif")).unwrap();
+    // (While it is read ahead it can't be deleted by others, as any file that DFV maps.)
+    rig.v.until("the end of reading ahead", |a| a.cache.report().inflight.is_none());
+    let began = std::time::Instant::now();
+    while let Err(e) = std::fs::remove_file(rig.dir.join("2.tif")) {
+        assert!(e.raw_os_error() == Some(32) && !crate::tries::over(began, Duration::from_secs(2)), "somebody keeps it: {e}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     rig.v.app(|a| a.open_path(rig.dir.join("2.tif"), crate::viewer::opener::Trigger::Open));
     rig.until_there();
     assert_eq!((rig.name(), rig.crop()), ("1.tif".into(), was));

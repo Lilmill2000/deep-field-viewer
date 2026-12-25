@@ -10,7 +10,7 @@ use dfv_engine::{plain_words, Doing, Error};
 
 use super::opener::{Sensor, Trigger};
 use super::os::{self, Msg};
-use super::tools::pages;
+use super::tools::pages::{Pages, Turn};
 use super::tools::slot::News;
 use super::view::View;
 use super::{
@@ -28,11 +28,38 @@ impl App {
         self.open(path, trigger, 0);
     }
 
-    /// Page `page` (from 0) of the file whose picture is on the screen.
+    /// Page `page` (from 0) of the file whose picture is on the screen, if it is known
+    /// to have it.
     pub(super) fn open_page(&mut self, page: u32) {
-        if let Some(path) = self.picture.as_ref().map(|p| p.store.header().path.clone()) {
+        let p = self.picture.as_ref().filter(|p| page < p.store.pages().pages);
+        if let Some(path) = p.map(|p| p.store.header().path.clone()) {
             self.open(path, Trigger::Key, page);
         }
+    }
+
+    /// Where the next key for a page steps from: the page asked for last, though it
+    /// couldn't be opened (as `paging_here`). None: the file has one picture, or
+    /// another file is on its way.
+    pub(super) fn pages_here(&self) -> Option<Pages> {
+        let p = self.picture.as_ref()?;
+        let h = p.store.header();
+        let shown = Pages::in_file(h, p.store.pages())?;
+        if self.paging_from.as_ref() == Some(&h.path) {
+            return Some(Pages { page: self.page_asked, ..shown });
+        }
+        self.pending_path.is_none().then_some(shown)
+    }
+
+    /// To another page of the file. False: it has one picture.
+    pub(super) fn turn_page(&mut self, turn: Turn) -> bool {
+        // (While they are counted there may be more.)
+        if self.picture.as_ref().map(|p| p.store.pages()).is_none_or(|of| of.pages < 2 && !of.more) {
+            return false;
+        }
+        if let Some(page) = self.pages_here().and_then(|p| p.turn(turn)) {
+            self.open_page(page);
+        }
+        true
     }
 
     fn open(&mut self, path: PathBuf, trigger: Trigger, page: u32) {
@@ -47,13 +74,10 @@ impl App {
         self.cache.drop_all();
         // Not a page key (`open_neighbour` sets it again after this).
         self.page_key = None;
-        let token = match page {
-            0 => self.opener.want(path.clone()),
-            n => match pages::want(self.opener, path.clone(), n) {
-                Some(token) => token,
-                None => return,
-            },
-        };
+        let same = self.picture.as_ref().filter(|p| p.store.header().path == path);
+        let known = same.and_then(|p| p.stamp.zip(Some(p.store.pages()).filter(|of| !of.more)));
+        let token = self.opener.want_page(path.clone(), opener::Page { page, known });
+        self.page_asked = page;
         self.request = Some(Request { token, trigger, file: path.to_string_lossy().into_owned(), at });
         self.say(words::opening(&base_name(&path)));
         let began = self.pending_path.replace(path.clone()).is_none();
@@ -305,7 +329,9 @@ impl App {
     /// fail it. A RAW's real decode is not kept: coming back, its preview is shown.
     fn cacheable(&self, p: &Picture) -> bool {
         let st = p.store.status();
-        st.done()
+        // (Coming back to a file shows its first page.)
+        p.store.header().asked.page == 0
+            && st.done()
             && !st.cancelled()
             && st.error().is_none()
             && st.warning().is_none()
@@ -352,6 +378,7 @@ impl App {
         self.request = Some(Request { token, trigger, file: file.clone(), at });
         self.pending_path = None;
         self.paging_from = Some(e.path);
+        self.page_asked = 0;
         self.pending_preview = None;
         self.waiting = None;
         let seq = self.take_seq();
@@ -824,7 +851,15 @@ impl App {
             return false;
         }
         if self.loaded.is_some() {
-            self.refresh_chrome(false); // (Told once more: its pages are counted.)
+            // Told once more: its pages are counted.
+            if self.pages_here().is_some() && !self.loaded_note.is_empty() && !self.loaded_note.ends_with(words::PAGE_KEYS) {
+                let stands = self.chrome.texts.msg == self.loaded_note;
+                self.loaded_note += words::PAGE_KEYS;
+                if stands {
+                    self.settle(self.loaded_note.clone());
+                }
+            }
+            self.refresh_chrome(false);
             return false;
         }
         let Some(&(decode_done, decode_ms)) = p.times.get() else { return false };
@@ -925,6 +960,9 @@ impl App {
             // (With a warning it may be the JPEG again.)
             (opener::Raw::Real, Some(Sensor::Rests(..))) if p.store.status().warning().is_none() => note += words::RAW_DEVELOPED,
             _ => {}
+        }
+        if Pages::in_file(h, p.store.pages()).is_some() {
+            note += words::PAGE_KEYS;
         }
         words::loaded(h.width as u64, h.height as u64, took, &how, &note)
     }

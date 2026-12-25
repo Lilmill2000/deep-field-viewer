@@ -1174,13 +1174,14 @@ fn try_reader(name: &'static str, data: &[u8]) -> Step {
         "PNG" => unported(starts(b"\x89PNG\r\n\x1a\n")),
         "AVIF" => unported(p.get(4..8) == Some(b"ftyp") && matches!(p.get(8..12), Some(b"avif" | b"avis" | b"mif1" | b"msf1"))),
         "BLP" => unported(starts(b"BLP1") || starts(b"BLP2")),
-        "CUR" if starts(b"\0\0\x02\0") => cur(data),
+        // (Shorter ones than a head: `struct.error` in Python, which tries the next.)
+        "CUR" if starts(b"\0\0\x02\0") && p.len() >= 6 => cur(data),
         "PCX" if p.len() >= 2 && p[0] == 10 && matches!(p[1], 0 | 2 | 3 | 5) => pcx(data),
         "DCX" => unported(p.len() >= 4 && u32le(p, 0) == 0x3ADE68B1),
         "DDS" => unported(starts(b"DDS ")),
         "JPEG2000" => unported(starts(b"\xff\x4f\xff\x51") || starts(b"\x00\x00\x00\x0cjP  \x0d\x0a\x87\x0a")),
         "ICNS" => unported(starts(b"icns")),
-        "ICO" if starts(b"\0\0\x01\0") => ico(data),
+        "ICO" if starts(b"\0\0\x01\0") && p.len() >= 6 => ico(data),
         // IM has no accept: its header is lines of text ("Image type: ..."),
         // which no BMP, DIB, TGA or QOI begins with.
         "IM" => Step::Decline,

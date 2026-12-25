@@ -135,6 +135,33 @@ pub fn check_folder(out: &Path, tried: bool) -> Result<(), Error> {
     sys::probe_part(&part_path(&asked)).map_err(|why| cant_save_into(out, &why))
 }
 
+/// Make `folder` if it isn't there. Err: why it can't be, for people.
+pub fn make_folder(folder: &Path) -> Result<(), String> {
+    let folder = long_path(folder);
+    // One that was removed just before may still be going, while a virus
+    // scanner looks at it: until then Windows denies a new one.
+    let mut why = String::new();
+    for wait in [0, 20, 40, 80, 160, 320] {
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        match std::fs::create_dir_all(&folder) {
+            Ok(()) => return Ok(()),
+            Err(_) if exists(&folder) => return Err("a file of that name is there".into()),
+            Err(e) => {
+                why = sys::strerror(&e);
+                if e.kind() != std::io::ErrorKind::PermissionDenied {
+                    break;
+                }
+            }
+        }
+    }
+    Err(why)
+}
+
+/// Whether a file can be made in `folder`, which is there. Err: why not.
+pub fn try_folder(folder: &Path) -> Result<(), String> {
+    sys::probe_part(&part_path(&long_path(folder).join("a")))
+}
+
 /// The folder of `out`, as it is shown.
 fn folder_of(out: &Path) -> String {
     text(&short_path(&dirname(&abspath(out))))

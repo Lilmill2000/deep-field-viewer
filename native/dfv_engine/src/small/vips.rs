@@ -33,6 +33,7 @@ use crate::budget::{Budget, LevelPlan};
 use crate::error::{Error, ErrorKind};
 use crate::mapped::Mapped;
 use crate::messages;
+use crate::rich::{Got, More};
 use crate::sniff::Kind;
 use crate::store::{whole_fits, Coarse, Header, Opaque, Plan, RowsDone, Whole};
 use crate::BAND;
@@ -76,20 +77,21 @@ fn interlaced_rows(height: usize) -> impl Iterator<Item = usize> {
 }
 
 /// A band of the frame whose rows hold their indices in their last third
-/// (`3 * width` bytes a row): the palette expanded in place.
-fn expand_band(band: &mut [u8], width: usize, lut: &[[u8; 3]; 256], indices: &mut Vec<u8>) {
+/// (`3 * width` bytes a row): the palette expanded in place. `seen`: whether
+/// `skipped`, the index that isn't drawn, was met.
+fn expand_band(band: &mut [u8], width: usize, lut: &[[u8; 3]; 256], indices: &mut Vec<u8>, skipped: Option<u8>, seen: &AtomicBool) {
     indices.resize(width, 0);
+    let mut look = skipped.filter(|_| !seen.load(Ordering::Relaxed));
     for row in band.chunks_exact_mut(width * 3) {
         indices.copy_from_slice(&row[width * 2..]);
+        if look.is_some_and(|i| indices.contains(&i)) {
+            seen.store(true, Ordering::Relaxed);
+            look = None;
+        }
         for (o, &i) in row.chunks_exact_mut(3).zip(indices.iter()) {
             o.copy_from_slice(&lut[i as usize]);
         }
     }
-}
-
-/// Whether a pixel of such a band has the index `i`.
-fn holds(band: &[u8], width: usize, i: u8) -> bool {
-    band.chunks_exact(width * 3).any(|row| row[width * 2..].iter().fold(false, |found, &v| found | (v == i)))
 }
 
 /// Nothing to tell (`Whole::decode`).
@@ -125,13 +127,15 @@ pub(crate) struct GifStream {
     budget: Budget,
     /// "GIF via Pillow" once `_load_again` has read it so.
     how: Mutex<Option<String>>,
-    /// Told when the frame covers the canvas and no pixel of it has the see-through
-    /// index: many a program names one that it doesn't use. (By the crate's road only,
-    /// which nearly every such file takes.)
     opaque: Opaque,
 }
 
 impl GifStream {
+    /// A sound file whose picture may be seen through.
+    fn sees_through(&self) -> bool {
+        self.strict && self.scan.warning.is_none() && self.scan.see_through()
+    }
+
     /// The gif crate's road: a first frame (whole, as libvips opened the
     /// file with `fail_on=error`) at the canvas' corner and its size, with
     /// a code size the crate takes as libnsgif does.
@@ -152,18 +156,13 @@ impl GifStream {
         let lut = nsgif::lut(&self.data, &self.scan);
         let band_h = BAND as usize;
         let nb = h.div_ceil(band_h);
+        let (skipped, seen) = (self.scan.frames[0].skipped(), AtomicBool::new(false));
         let mut bands: Vec<Option<&'a mut [u8]>> = out.chunks_mut(band_h * row).map(Some).collect();
         let mut rows_in = vec![0usize; nb];
         // Bands expanded, and how many from the top are.
         let progress = Mutex::new((vec![false; nb], 0usize));
-        let frame = &self.scan.frames[0];
-        let clear = frame.index.filter(|_| frame.transparency);
-        let seen = AtomicBool::new(false);
         let finish = |b: usize, band: &mut [u8], indices: &mut Vec<u8>| {
-            if clear.is_some_and(|i| !seen.load(Ordering::Relaxed) && holds(band, w, i)) {
-                seen.store(true, Ordering::Relaxed);
-            }
-            expand_band(band, w, &lut, indices);
+            expand_band(band, w, &lut, indices, skipped, &seen);
             let mut p = progress.lock().unwrap_or_else(|p| p.into_inner());
             p.0[b] = true;
             while p.1 < nb && p.0[p.1] {
@@ -232,16 +231,13 @@ impl GifStream {
                 result = lzw(&mut |b, band| s.spawn(move |_| finish(b, band, &mut Vec::new())));
             });
         }
+        if result.is_ok() && !seen.load(Ordering::Relaxed) {
+            self.opaque.tell();
+        }
         match result {
             Err(Off::Crate(_)) => {
                 let p = progress.lock().unwrap_or_else(|p| p.into_inner());
                 Err(Off::Crate((p.1 * band_h).min(h)))
-            }
-            Ok(()) => {
-                if !seen.into_inner() {
-                    self.opaque.tell();
-                }
-                Ok(())
             }
             other => other,
         }
@@ -252,15 +248,16 @@ impl GifStream {
     /// not written again. Err(Ok(words)): libvips' error at load.
     fn libnsgif(&self, out: &mut [u8], kept: usize) -> Result<(), Result<&'static str, Error>> {
         let row = self.scan.width as usize * 3;
+        let told = |all: bool| if all { self.opaque.tell() };
         if kept == 0 {
-            return nsgif::decode(&self.data, &self.scan, out).map_err(Ok);
+            return nsgif::decode(&self.data, &self.scan, out).map(told).map_err(Ok);
         }
         let mut all = Vec::new();
         all.try_reserve_exact(out.len()).map_err(|_| Err(Error::memory(messages::NO_MEMORY_TO_READ)))?;
         all.resize(out.len(), 0);
         let r = nsgif::decode(&self.data, &self.scan, &mut all);
         out[kept * row..].copy_from_slice(&all[kept * row..]);
-        r.map_err(Ok)
+        r.map(told).map_err(Ok)
     }
 
     /// The warning libvips' scan leaves with `fail_on=error`: `_load_vips`'s
@@ -346,6 +343,10 @@ impl Whole for GifStream {
     fn how(&self) -> Option<String> {
         self.how.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
+
+    fn rich(&self, _floats: bool, budget: Budget, cancel: &AtomicI32) -> Option<Result<Got, Error>> {
+        self.sees_through().then(|| nsgif::decode_rgba(&self.data, &self.scan, budget, cancel).map(Got::shown))
+    }
 }
 
 /// `_load_vips`' test of a picture with nothing in it: its deepest level
@@ -413,10 +414,11 @@ fn plan_gif(path: &Path, budget: Budget) -> Result<(Header, Plan), Error> {
     let scanned = nsgif::scan(&data);
     let planned = |data: Mapped, scan: nsgif::Scan, strict: bool| -> Result<(Header, Plan), Error> {
         let (w, h) = (scan.width as usize, scan.height as usize);
-        let header = Header { alpha: scan.see_through(), moves: scan.count > 1, ..header_for(path, w, h) };
+        let mut header = Header { alpha: scan.see_through(), moves: scan.count > 1, ..header_for(path, w, h) };
         whole_fits(&header, scratch(w, h), budget)?;
         let opaque = header.opaque.clone();
         let stream = GifStream { data, scan, strict, path: path.to_path_buf(), budget, how: Mutex::new(None), opaque };
+        header.more = stream.sees_through().then_some(More { alpha: true, bits: 8, brightened: false, measured: Some(false) });
         Ok((header, Plan::Whole { decode: Box::new(stream), scratch: scratch(w, h) }))
     };
     let first = match scanned.open(true) {

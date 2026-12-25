@@ -2,7 +2,7 @@ DEEP FIELD VIEWER FOR MACOS: THE LICENCES OF WHAT IT CONTAINS
 ==============================================================================
 
 Deep Field Viewer itself is under the MIT licence, text [1]. It contains the
-147 parts below, each under a licence of its own, which stays as it is. First
+148 parts below, each under a licence of its own, which stays as it is. First
 a table of them, then how many are under which licence, then what there is to
 say about each, and at the end every text once, with the parts it belongs to.
 
@@ -56,130 +56,131 @@ Rust crates
   arrayref                           0.3.9                      BSD-2-Clause  [43]
   arrayvec                           0.7.9                      MIT  [44]
   base64                             0.23.1                     MIT  [45]
-  bit_field                          0.10.4                     MIT  [46]
-  bitflags                           2.13.2                     MIT  [47]
-  block2                             0.6.2                      MIT  [48]
-  bytemuck                           1.25.2                     MIT  [49]
-  byteorder-lite                     0.1.0                      MIT  [50]
-  cfg-if                             1.0.5                      MIT  [51]
-  crc32fast                          1.5.6                      MIT  [52]
-  crossbeam-deque                    0.8.8                      MIT  [53]
-  crossbeam-epoch                    0.9.21                     MIT  [53]
-  crossbeam-utils                    0.8.23                     MIT  [53]
-  cursor-icon                        1.2.0                      MIT  [54]
-  data-url                           0.3.2                      MIT  [55]
-  dispatch2                          0.3.1                      MIT  [56]
-  dpi                                0.1.2                      Apache-2.0 AND MIT  [57, 58]
-  either                             1.19.0                     MIT  [59]
-  exr                                1.74.3                     BSD-3-Clause  [60]
-  fast_image_resize                  5.5.0                      MIT AND MIT-CMU  [61, 37]
-  fearless_simd                      1.3.0                      MIT  [62]
-  filtra                             0.1.1                      MIT  [63]
-  filtra_core                        0.1.1                      MIT  [63]
-  filtra_kernels                     0.1.1                      MIT  [63]
-  filtra_types                       0.1.1                      MIT  [63]
-  flashraw                           0.7.0                      MIT  [64]
-  flashraw-camera-db                 0.7.0                      MIT  [64]
-  flashraw-codecs                    0.7.0                      MIT  [64]
-  flashraw-core                      0.7.0                      MIT  [64]
-  flashraw-formats                   0.7.0                      MIT  [64]
-  float-cmp                          0.9.0                      MIT  [65]
-  foldhash                           0.2.0                      Zlib  [66]
-  font-types                         0.12.7                     MIT  [67]
-  gif                                0.14.2                     MIT  [68]
-  half                               2.7.1                      MIT  [69]
-  harfrust                           0.16.2                     MIT  [70, 71]
-  image-webp                         0.2.5                      MIT AND BSD-3-Clause  [69, 19]
-  imagesize                          0.15.0                     MIT  [72]
-  j2k-core                           0.14.0                     MIT  [73]
-  jxr-core                           0.5.1                      MIT  [74]
-  jxr-math                           0.2.1                      MIT  [74]
-  jxr-native                         0.5.3                      MIT  [74]
-  keyboard-types                     0.8.3                      MIT  [75]
-  kurbo                              0.13.2                     MIT AND Apache-2.0  [62, 17, 76]
-  lebe                               0.5.3                      BSD-3-Clause  [77]
-  libc                               0.2.191                    MIT  [78]
-  libz-rs-sys                        0.6.9                      Zlib  [79]
-  log                                0.4.35                     MIT  [47]
-  memchr                             2.8.4                      MIT  [80, 50]
-  miniz_oxide                        0.8.9                      MIT  [81]
-  multiversion                       0.8.1                      MIT (Intel only)  [82]
-  num-traits                         0.2.19                     MIT  [47]
-  objc2                              0.6.5                      MIT  [48]
-  objc2-app-kit                      0.3.2                      MIT  [83]
-  objc2-core-foundation              0.3.2                      MIT  [83]
-  objc2-core-graphics                0.3.2                      MIT  [83]
-  objc2-core-video                   0.3.2                      MIT  [83]
-  objc2-encode                       4.1.0                      MIT  [48]
-  objc2-foundation                   0.3.2                      MIT  [83]
-  objc2-quartz-core                  0.3.2                      MIT  [83]
+  bcdec_rs                           0.2.1                      MIT  [46, 26]
+  bit_field                          0.10.4                     MIT  [47]
+  bitflags                           2.13.2                     MIT  [48]
+  block2                             0.6.2                      MIT  [49]
+  bytemuck                           1.25.2                     MIT  [50]
+  byteorder-lite                     0.1.0                      MIT  [51]
+  cfg-if                             1.0.5                      MIT  [52]
+  crc32fast                          1.5.6                      MIT  [53]
+  crossbeam-deque                    0.8.8                      MIT  [54]
+  crossbeam-epoch                    0.9.21                     MIT  [54]
+  crossbeam-utils                    0.8.23                     MIT  [54]
+  cursor-icon                        1.2.0                      MIT  [55]
+  data-url                           0.3.2                      MIT  [56]
+  dispatch2                          0.3.1                      MIT  [57]
+  dpi                                0.1.2                      Apache-2.0 AND MIT  [58, 59]
+  either                             1.19.0                     MIT  [60]
+  exr                                1.74.3                     BSD-3-Clause  [61]
+  fast_image_resize                  5.5.0                      MIT AND MIT-CMU  [62, 37]
+  fearless_simd                      1.3.0                      MIT  [63]
+  filtra                             0.1.1                      MIT  [64]
+  filtra_core                        0.1.1                      MIT  [64]
+  filtra_kernels                     0.1.1                      MIT  [64]
+  filtra_types                       0.1.1                      MIT  [64]
+  flashraw                           0.7.0                      MIT  [65]
+  flashraw-camera-db                 0.7.0                      MIT  [65]
+  flashraw-codecs                    0.7.0                      MIT  [65]
+  flashraw-core                      0.7.0                      MIT  [65]
+  flashraw-formats                   0.7.0                      MIT  [65]
+  float-cmp                          0.9.0                      MIT  [66]
+  foldhash                           0.2.0                      Zlib  [67]
+  font-types                         0.12.7                     MIT  [68]
+  gif                                0.14.2                     MIT  [69]
+  half                               2.7.1                      MIT  [70]
+  harfrust                           0.16.2                     MIT  [71, 72]
+  image-webp                         0.2.5                      MIT AND BSD-3-Clause  [70, 19]
+  imagesize                          0.15.0                     MIT  [73]
+  j2k-core                           0.14.0                     MIT  [74]
+  jxr-core                           0.5.1                      MIT  [75]
+  jxr-math                           0.2.1                      MIT  [75]
+  jxr-native                         0.5.3                      MIT  [75]
+  keyboard-types                     0.8.3                      MIT  [76]
+  kurbo                              0.13.2                     MIT AND Apache-2.0  [63, 17, 77]
+  lebe                               0.5.3                      BSD-3-Clause  [78]
+  libc                               0.2.191                    MIT  [79]
+  libz-rs-sys                        0.6.9                      Zlib  [80]
+  log                                0.4.35                     MIT  [48]
+  memchr                             2.8.4                      MIT  [81, 51]
+  miniz_oxide                        0.8.9                      MIT  [82]
+  multiversion                       0.8.1                      MIT (Intel only)  [83]
+  num-traits                         0.2.19                     MIT  [48]
+  objc2                              0.6.5                      MIT  [49]
+  objc2-app-kit                      0.3.2                      MIT  [84]
+  objc2-core-foundation              0.3.2                      MIT  [84]
+  objc2-core-graphics                0.3.2                      MIT  [84]
+  objc2-core-video                   0.3.2                      MIT  [84]
+  objc2-encode                       4.1.0                      MIT  [49]
+  objc2-foundation                   0.3.2                      MIT  [84]
+  objc2-quartz-core                  0.3.2                      MIT  [84]
   once_cell                          1.21.4                     MIT  [42]
   pin-project-lite                   0.2.19                     MIT  [42]
-  polycool                           0.4.0                      MIT  [62]
-  quick-error                        2.0.1                      MIT  [84]
-  raw-window-handle                  0.6.2                      MIT  [85]
-  rayon                              1.12.0                     MIT  [86]
-  rayon-core                         1.13.0                     MIT  [86]
-  read-fonts                         0.47.0                     MIT AND MIT-Modern-Variant AND BSD-3-Clause  [67, 87, 88, 89]
-  roxmltree                          0.21.3                     MIT  [90]
-  ruzstd                             0.9.1                      MIT  [91]
-  simd-adler32                       0.3.10                     MIT  [92]
-  siphasher                          1.0.5                      MIT  [93, 42]
-  skrifa                             0.50.0                     MIT AND FTL AND MIT-Modern-Variant  [67, 94, 87]
-  smallvec                           1.16.6                     MIT  [95]
+  polycool                           0.4.0                      MIT  [63]
+  quick-error                        2.0.1                      MIT  [85]
+  raw-window-handle                  0.6.2                      MIT  [86]
+  rayon                              1.12.0                     MIT  [87]
+  rayon-core                         1.13.0                     MIT  [87]
+  read-fonts                         0.47.0                     MIT AND MIT-Modern-Variant AND BSD-3-Clause  [68, 88, 89, 90]
+  roxmltree                          0.21.3                     MIT  [91]
+  ruzstd                             0.9.1                      MIT  [92]
+  simd-adler32                       0.3.10                     MIT  [93]
+  siphasher                          1.0.5                      MIT  [94, 42]
+  skrifa                             0.50.0                     MIT AND FTL AND MIT-Modern-Variant  [68, 95, 88]
+  smallvec                           1.16.6                     MIT  [96]
   smol_str                           0.3.7                      MIT  [42]
-  softbuffer                         0.4.8                      MIT  [96]
-  stable_deref_trait                 1.2.1                      MIT  [97]
-  strict-num                         0.1.1                      MIT  [98]
-  svgtypes                           0.16.2                     MIT  [88]
-  target-features                    0.1.6                      MIT (Intel only)  [99]
+  softbuffer                         0.4.8                      MIT  [97]
+  stable_deref_trait                 1.2.1                      MIT  [98]
+  strict-num                         0.1.1                      MIT  [99]
+  svgtypes                           0.16.2                     MIT  [89]
+  target-features                    0.1.6                      MIT (Intel only)  [100]
   thiserror                          2.0.21                     MIT  [42]
-  tiny-skia                          0.12.0                     BSD-3-Clause AND MIT  [89, 100]
-  tiny-skia-path                     0.12.0                     BSD-3-Clause  [89]
-  tracing                            0.1.44                     MIT  [101]
-  tracing-core                       0.1.37                     MIT  [101, 102]
-  turbojpeg-sys                      1.2.0                      Unlicense  [103]
-  twox-hash                          2.1.5                      MIT  [104]
-  unicode-bidi                       0.3.18                     MIT  [105, 106]
-  unicode-script                     0.5.9                      MIT  [107]
-  unicode-vo                         0.1.0                      MIT  [108]
+  tiny-skia                          0.12.0                     BSD-3-Clause AND MIT  [90, 101]
+  tiny-skia-path                     0.12.0                     BSD-3-Clause  [90]
+  tracing                            0.1.44                     MIT  [102]
+  tracing-core                       0.1.37                     MIT  [102, 103]
+  turbojpeg-sys                      1.2.0                      Unlicense  [104]
+  twox-hash                          2.1.5                      MIT  [105]
+  unicode-bidi                       0.3.18                     MIT  [106, 107]
+  unicode-script                     0.5.9                      MIT  [108]
+  unicode-vo                         0.1.0                      MIT  [109]
   usvg                               0.51.0                     MIT  [39]
-  weezl                              0.1.12                     MIT  [109]
-  winit                              0.31.0-beta.5              Apache-2.0  [57]
-  winit-appkit                       0.31.0-beta.5              Apache-2.0  [57]
-  winit-common                       0.31.0-beta.5              Apache-2.0  [57]
-  winit-core                         0.31.0-beta.5              Apache-2.0  [57]
-  xmlwriter                          0.1.0                      MIT  [110]
-  yoke                               0.8.4                      Unicode-3.0  [111]
-  zerocopy                           0.8.66                     MIT  [112]
-  zerofrom                           0.1.8                      Unicode-3.0  [111]
-  zlib-rs                            0.6.9                      Zlib AND Apache-2.0 AND MIT  [79, 113, 17, 101]
-  zune-core                          0.4.12                     MIT  [114]
-  zune-core                          0.5.4                      MIT  [114]
-  zune-inflate                       0.2.54                     MIT  [114, 115]
-  zune-jpeg                          0.4.21                     MIT  [114]
-  zune-jpeg                          0.5.15                     MIT  [114]
+  weezl                              0.1.12                     MIT  [110]
+  winit                              0.31.0-beta.5              Apache-2.0  [58]
+  winit-appkit                       0.31.0-beta.5              Apache-2.0  [58]
+  winit-common                       0.31.0-beta.5              Apache-2.0  [58]
+  winit-core                         0.31.0-beta.5              Apache-2.0  [58]
+  xmlwriter                          0.1.0                      MIT  [111]
+  yoke                               0.8.4                      Unicode-3.0  [112]
+  zerocopy                           0.8.66                     MIT  [113]
+  zerofrom                           0.1.8                      Unicode-3.0  [112]
+  zlib-rs                            0.6.9                      Zlib AND Apache-2.0 AND MIT  [80, 114, 17, 102]
+  zune-core                          0.4.12                     MIT  [115]
+  zune-core                          0.5.4                      MIT  [115]
+  zune-inflate                       0.2.54                     MIT  [115, 116]
+  zune-jpeg                          0.4.21                     MIT  [115]
+  zune-jpeg                          0.5.15                     MIT  [115]
 
 What the compilers add
 
-  addr2line, in Rust's library       0.27.1                     MIT  [116]
+  addr2line, in Rust's library       0.27.1                     MIT  [117]
   adler2, in Rust's library          of 1.100.1                 MIT  [42]
-  cfg-if, in Rust's library          1.0.4                      MIT  [51]
-  gimli, in Rust's library           0.34.0                     MIT  [106]
-  hashbrown, in Rust's library       0.17.1                     MIT  [117]
-  libc++ (its headers)               of the Xcode used          Apache-2.0 WITH LLVM-exception  [17, 118]
-  libc, in Rust's library            0.2.189                    MIT  [78]
-  memchr, in Rust's library          2.8.3                      MIT  [50]
-  miniz_oxide, in Rust's library     0.9.1                      MIT  [81]
-  object, in Rust's library          of 1.100.1                 MIT  [119]
-  Rust's standard library            1.100.1                    MIT AND Unicode-3.0 AND Apache-2.0 WITH LLVM-exception  [120, 121, 17, 118]
-  rustc-demangle, in Rust's library  0.1.28                     MIT  [51]
+  cfg-if, in Rust's library          1.0.4                      MIT  [52]
+  gimli, in Rust's library           0.34.0                     MIT  [107]
+  hashbrown, in Rust's library       0.17.1                     MIT  [118]
+  libc++ (its headers)               of the Xcode used          Apache-2.0 WITH LLVM-exception  [17, 119]
+  libc, in Rust's library            0.2.189                    MIT  [79]
+  memchr, in Rust's library          2.8.3                      MIT  [51]
+  miniz_oxide, in Rust's library     0.9.1                      MIT  [82]
+  object, in Rust's library          of 1.100.1                 MIT  [120]
+  Rust's standard library            1.100.1                    MIT AND Unicode-3.0 AND Apache-2.0 WITH LLVM-exception  [121, 122, 17, 119]
+  rustc-demangle, in Rust's library  0.1.28                     MIT  [52]
 
 
 HOW MANY ARE UNDER WHICH LICENCE
 ==============================================================================
 
-  113  MIT
+  114  MIT
    17  BSD-3-Clause
     8  Apache-2.0
     5  BSD-2-Clause
@@ -543,98 +544,110 @@ base64 0.23.1
   Licence: MIT, chosen from: MIT OR Apache-2.0
   Texts: [45] LICENSE-MIT
 
+bcdec_rs 0.2.1
+  https://github.com/ScanMountGoat/image_dds
+  Licence: MIT
+  Texts: [46] MIT, the standard text with the author its Cargo.toml names, [26] bcdec, by Sergii Kudlai
+  Its package holds no text of its licence. The package holds no licence file,
+    its Cargo.toml says MIT. What it is ported from, iOrange's bcdec.h, is
+    printed with its own text (bcdec).
+  bcdec, by Sergii Kudlai: MIT. The crate is that C library, written again in
+    Rust.
+  How it makes a float of a half one is after the published lines of Fabian
+    Giesen (gist.github.com/rygorous/2144712).
+
 bit_field 0.10.4
   https://github.com/phil-opp/rust-bit-field
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [46] LICENSE-MIT
+  Texts: [47] LICENSE-MIT
 
 bitflags 2.13.2
   https://github.com/bitflags/bitflags
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [47] LICENSE-MIT
+  Texts: [48] LICENSE-MIT
 
 block2 0.6.2
   https://github.com/madsmtm/objc2
   Licence: MIT
-  Texts: [48] MIT, the standard text with the authors its Cargo.toml names
+  Texts: [49] MIT, the standard text with the authors its Cargo.toml names
   Its package holds no text of its licence. Its README points to LICENSE.md of
     the project (github.com/madsmtm/objc2), which the package leaves out.
 
 bytemuck 1.25.2
   https://github.com/Lokathor/bytemuck
   Licence: MIT, chosen from: Zlib OR Apache-2.0 OR MIT
-  Texts: [49] LICENSE-MIT
+  Texts: [50] LICENSE-MIT
 
 byteorder-lite 0.1.0
   https://github.com/image-rs/byteorder-lite
   Licence: MIT, chosen from: Unlicense OR MIT
-  Texts: [50] LICENSE-MIT
+  Texts: [51] LICENSE-MIT
 
 cfg-if 1.0.5
   https://github.com/rust-lang/cfg-if
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [51] LICENSE-MIT
+  Texts: [52] LICENSE-MIT
 
 crc32fast 1.5.6
   https://github.com/srijs/rust-crc32fast
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [52] LICENSE-MIT
+  Texts: [53] LICENSE-MIT
 
 crossbeam-deque 0.8.8
   https://github.com/crossbeam-rs/crossbeam
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [53] LICENSE-MIT
+  Texts: [54] LICENSE-MIT
 
 crossbeam-epoch 0.9.21
   https://github.com/crossbeam-rs/crossbeam
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [53] LICENSE-MIT
+  Texts: [54] LICENSE-MIT
 
 crossbeam-utils 0.8.23
   https://github.com/crossbeam-rs/crossbeam
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [53] LICENSE-MIT
+  Texts: [54] LICENSE-MIT
 
 cursor-icon 1.2.0
   https://github.com/rust-windowing/cursor-icon
   Licence: MIT, chosen from: MIT OR Apache-2.0 OR Zlib
-  Texts: [54] LICENSE-MIT
+  Texts: [55] LICENSE-MIT
   Its source files also name: 2018 W3C® (MIT, ERCIM, Keio, Beihang); 2023
     World Wide Web Consortium, (Massachusetts Institute of.
 
 data-url 0.3.2
   https://github.com/servo/rust-url
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [55] LICENSE-MIT
+  Texts: [56] LICENSE-MIT
   Its table of the letters that a name may have in HTTP is from the crate
     mime.
 
 dispatch2 0.3.1
   https://github.com/madsmtm/objc2
   Licence: MIT, chosen from: Zlib OR Apache-2.0 OR MIT
-  Texts: [56] MIT, the standard text with the authors its Cargo.toml names
+  Texts: [57] MIT, the standard text with the authors its Cargo.toml names
   Its package holds no text of its licence. Its README points to LICENSE.md of
     the project (github.com/madsmtm/objc2), which the package leaves out.
 
 dpi 0.1.2
   https://github.com/rust-windowing/winit
   Licence: Apache-2.0 AND MIT
-  Texts: [57] LICENSE, [58] LICENSE-LIBM-MIT
+  Texts: [58] LICENSE, [59] LICENSE-LIBM-MIT
 
 either 1.19.0
   https://github.com/rayon-rs/either
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [59] LICENSE-MIT
+  Texts: [60] LICENSE-MIT
 
 exr 1.74.3
   https://github.com/johannesvollmer/exrs
   Licence: BSD-3-Clause
-  Texts: [60] LICENSE.md
+  Texts: [61] LICENSE.md
 
 fast_image_resize 5.5.0
   https://github.com/cykooz/fast_image_resize
   Licence: MIT AND MIT-CMU, chosen from: MIT OR Apache-2.0
-  Texts: [61] LICENSE-MIT, [37] Pillow-SIMD, a faster version of Pillow by its contributors
+  Texts: [62] LICENSE-MIT, [37] Pillow-SIMD, a faster version of Pillow by its contributors
   Pillow-SIMD, a faster version of Pillow by its contributors: MIT-CMU. Its
     scaling (src/convolution) and how it finds the box to cut out for a given
     shape are based on code of theirs.
@@ -642,47 +655,47 @@ fast_image_resize 5.5.0
 fearless_simd 1.3.0
   https://github.com/linebender/fearless_simd
   Licence: MIT, chosen from: Apache-2.0 OR MIT
-  Texts: [62] LICENSE-MIT
+  Texts: [63] LICENSE-MIT
   Its source files also name: 2024-2026 the Fearless_SIMD Authors.
 
 filtra 0.1.1
   https://github.com/LaurenzV/filtra
   Licence: MIT, chosen from: Apache-2.0 OR MIT
-  Texts: [63] LICENSE-MIT
+  Texts: [64] LICENSE-MIT
   Changed for this program: the changes are listed in
     native/dfv_engine/vendor/filtra/Cargo.toml.
 
 filtra_core 0.1.1
   https://github.com/LaurenzV/filtra
   Licence: MIT, chosen from: Apache-2.0 OR MIT
-  Texts: [63] LICENSE-MIT
+  Texts: [64] LICENSE-MIT
 
 filtra_kernels 0.1.1
   https://github.com/LaurenzV/filtra
   Licence: MIT, chosen from: Apache-2.0 OR MIT
-  Texts: [63] LICENSE-MIT
+  Texts: [64] LICENSE-MIT
 
 filtra_types 0.1.1
   https://github.com/LaurenzV/filtra
   Licence: MIT, chosen from: Apache-2.0 OR MIT
-  Texts: [63] LICENSE-MIT
+  Texts: [64] LICENSE-MIT
 
 flashraw 0.7.0
   https://github.com/ybouane/flashraw
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [64] LICENSE-MIT
+  Texts: [65] LICENSE-MIT
   Its two tables of filters (bayer.bin, xtrans.bin) are, by its own words,
     fitted by its author's program to training pictures.
 
 flashraw-camera-db 0.7.0
   https://github.com/ybouane/flashraw
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [64] LICENSE-MIT
+  Texts: [65] LICENSE-MIT
 
 flashraw-codecs 0.7.0
   https://github.com/ybouane/flashraw
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [64] LICENSE-MIT
+  Texts: [65] LICENSE-MIT
   Its reader of Nikon's HE files took the place of one based on RAWmakase
     (MIT, Piotr Chmolowski and the RAWmakase contributors) and is, by its own
     words, an independent one.
@@ -690,52 +703,52 @@ flashraw-codecs 0.7.0
 flashraw-core 0.7.0
   https://github.com/ybouane/flashraw
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [64] LICENSE-MIT
+  Texts: [65] LICENSE-MIT
 
 flashraw-formats 0.7.0
   https://github.com/ybouane/flashraw
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [64] LICENSE-MIT
+  Texts: [65] LICENSE-MIT
   Changed for this program: the changes are listed in
     native/dfv_engine/vendor/flashraw-formats/Cargo.toml.
 
 float-cmp 0.9.0
   https://github.com/mikedilger/float-cmp
   Licence: MIT
-  Texts: [65] LICENSE
+  Texts: [66] LICENSE
 
 foldhash 0.2.0
   https://github.com/orlp/foldhash
   Licence: Zlib
-  Texts: [66] LICENSE
+  Texts: [67] LICENSE
 
 font-types 0.12.7
   https://github.com/googlefonts/fontations
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [67] LICENSE-MIT
+  Texts: [68] LICENSE-MIT
 
 gif 0.14.2
   https://github.com/image-rs/image-gif
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [68] LICENSE-MIT
+  Texts: [69] LICENSE-MIT
 
 half 2.7.1
   https://github.com/VoidStarKat/half-rs
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [69] LICENSE-MIT
+  Texts: [70] LICENSE-MIT
   Its MIT text names no holder. Authors, as its Cargo.toml has them: Kathryn
     Long.
 
 harfrust 0.16.2
   https://github.com/harfbuzz/harfrust
   Licence: MIT
-  Texts: [70] LICENSE, [71] LICENSE-UNICODE
+  Texts: [71] LICENSE, [72] LICENSE-UNICODE
   Its source files also name: 2026 Unicode®, Inc.
 
 image-webp 0.2.5
   https://github.com/image-rs/image-webp
   Licence: MIT AND BSD-3-Clause, chosen from: MIT OR Apache-2.0
-  Texts: [69] LICENSE-MIT, [19] libwebp, by Google
+  Texts: [70] LICENSE-MIT, [19] libwebp, by Google
   Its MIT text names no holder, and its Cargo.toml no author.
   Changed for this program: the changes are listed in
     native/dfv_engine/vendor/image-webp/Cargo.toml.
@@ -745,12 +758,12 @@ image-webp 0.2.5
 imagesize 0.15.0
   https://github.com/Roughsketch/imagesize
   Licence: MIT
-  Texts: [72] LICENSE
+  Texts: [73] LICENSE
 
 j2k-core 0.14.0
   https://github.com/frames-sg/j2k
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [73] MIT, from LICENSE-MIT of its project (github.com/frames-sg/j2k, at the commit the package names)
+  Texts: [74] MIT, from LICENSE-MIT of its project (github.com/frames-sg/j2k, at the commit the package names)
   Its package holds no text of its licence. The package holds no licence file.
     Fetched on 2026-12-22 with the user's yes. What the project's own notices
     name as others' is in packages that aren't used here (j2k-native and test
@@ -759,7 +772,7 @@ j2k-core 0.14.0
 jxr-core 0.5.1
   https://github.com/frames-sg/jxr
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [74] MIT, from LICENSE-MIT of its project (github.com/frames-sg/jxr, at the commits the packages name)
+  Texts: [75] MIT, from LICENSE-MIT of its project (github.com/frames-sg/jxr, at the commits the packages name)
   Its package holds no text of its licence. The packages hold no licence file.
     Fetched on 2026-12-22 with the user's yes. The project's own notices say
     that its tables are those of the standard (ITU-T T.832) and that nothing of
@@ -769,7 +782,7 @@ jxr-core 0.5.1
 jxr-math 0.2.1
   https://github.com/frames-sg/jxr
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [74] MIT, from LICENSE-MIT of its project (github.com/frames-sg/jxr, at the commits the packages name)
+  Texts: [75] MIT, from LICENSE-MIT of its project (github.com/frames-sg/jxr, at the commits the packages name)
   Its package holds no text of its licence. The packages hold no licence file.
     Fetched on 2026-12-22 with the user's yes. The project's own notices say
     that its tables are those of the standard (ITU-T T.832) and that nothing of
@@ -779,7 +792,7 @@ jxr-math 0.2.1
 jxr-native 0.5.3
   https://github.com/frames-sg/jxr
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [74] MIT, from LICENSE-MIT of its project (github.com/frames-sg/jxr, at the commits the packages name)
+  Texts: [75] MIT, from LICENSE-MIT of its project (github.com/frames-sg/jxr, at the commits the packages name)
   Its package holds no text of its licence. The packages hold no licence file.
     Fetched on 2026-12-22 with the user's yes. The project's own notices say
     that its tables are those of the standard (ITU-T T.832) and that nothing of
@@ -789,12 +802,12 @@ jxr-native 0.5.3
 keyboard-types 0.8.3
   https://github.com/rust-windowing/keyboard-types
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [75] LICENSE-MIT
+  Texts: [76] LICENSE-MIT
 
 kurbo 0.13.2
   https://github.com/linebender/kurbo
   Licence: MIT AND Apache-2.0, chosen from: Apache-2.0 OR MIT
-  Texts: [62] LICENSE-MIT, [17] cu2qu of fontTools, by Google, [76] lyon, by Nicolas Silva
+  Texts: [63] LICENSE-MIT, [17] cu2qu of fontTools, by Google, [77] lyon, by Nicolas Silva
   cu2qu of fontTools, by Google: Apache-2.0. Changed: how it makes quadratic
     curves from cubic ones (src/cubicbez.rs) was ported to Rust from it.
     Copyright 2015 Google Inc.
@@ -807,97 +820,97 @@ kurbo 0.13.2
 lebe 0.5.3
   https://github.com/johannesvollmer/lebe
   Licence: BSD-3-Clause
-  Texts: [77] LICENSE-BSD-3-Clause
+  Texts: [78] LICENSE-BSD-3-Clause
 
 libc 0.2.191
   https://github.com/rust-lang/libc
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [78] LICENSE-MIT
+  Texts: [79] LICENSE-MIT
 
 libz-rs-sys 0.6.9
   https://github.com/trifectatechfoundation/zlib-rs
   Licence: Zlib
-  Texts: [79] LICENSE
+  Texts: [80] LICENSE
   Its source files also name: 1995-2024 Jean-loup Gailly, Mark Adler.
 
 log 0.4.35
   https://github.com/rust-lang/log
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [47] LICENSE-MIT
+  Texts: [48] LICENSE-MIT
 
 memchr 2.8.4
   https://github.com/BurntSushi/memchr
   Licence: MIT, chosen from: Unlicense OR MIT
-  Texts: [80] COPYING, [50] LICENSE-MIT
+  Texts: [81] COPYING, [51] LICENSE-MIT
 
 miniz_oxide 0.8.9
   https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide
   Licence: MIT, chosen from: MIT OR Zlib OR Apache-2.0
-  Texts: [81] LICENSE, [81] LICENSE-MIT.md
+  Texts: [82] LICENSE, [82] LICENSE-MIT.md
 
 multiversion 0.8.1 (Intel only)
   https://github.com/calebzulawski/multiversion
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [82] LICENSE-MIT
+  Texts: [83] LICENSE-MIT
 
 num-traits 0.2.19
   https://github.com/rust-num/num-traits
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [47] LICENSE-MIT
+  Texts: [48] LICENSE-MIT
 
 objc2 0.6.5
   https://github.com/madsmtm/objc2
   Licence: MIT
-  Texts: [48] MIT, the standard text with the authors its Cargo.toml names
+  Texts: [49] MIT, the standard text with the authors its Cargo.toml names
   Its package holds no text of its licence. Its README points to LICENSE.md of
     the project (github.com/madsmtm/objc2), which the package leaves out.
 
 objc2-app-kit 0.3.2
   https://github.com/madsmtm/objc2
   Licence: MIT, chosen from: Zlib OR Apache-2.0 OR MIT
-  Texts: [83] MIT, the standard text with the authors its Cargo.toml names
+  Texts: [84] MIT, the standard text with the authors its Cargo.toml names
   Its package holds no text of its licence. Its README points to LICENSE.md of
     the project (github.com/madsmtm/objc2), which the package leaves out.
 
 objc2-core-foundation 0.3.2
   https://github.com/madsmtm/objc2
   Licence: MIT, chosen from: Zlib OR Apache-2.0 OR MIT
-  Texts: [83] MIT, the standard text with the authors its Cargo.toml names
+  Texts: [84] MIT, the standard text with the authors its Cargo.toml names
   Its package holds no text of its licence. Its README points to LICENSE.md of
     the project (github.com/madsmtm/objc2), which the package leaves out.
 
 objc2-core-graphics 0.3.2
   https://github.com/madsmtm/objc2
   Licence: MIT, chosen from: Zlib OR Apache-2.0 OR MIT
-  Texts: [83] MIT, the standard text with the authors its Cargo.toml names
+  Texts: [84] MIT, the standard text with the authors its Cargo.toml names
   Its package holds no text of its licence. Its README points to LICENSE.md of
     the project (github.com/madsmtm/objc2), which the package leaves out.
 
 objc2-core-video 0.3.2
   https://github.com/madsmtm/objc2
   Licence: MIT, chosen from: Zlib OR Apache-2.0 OR MIT
-  Texts: [83] MIT, the standard text with the authors its Cargo.toml names
+  Texts: [84] MIT, the standard text with the authors its Cargo.toml names
   Its package holds no text of its licence. Its README points to LICENSE.md of
     the project (github.com/madsmtm/objc2), which the package leaves out.
 
 objc2-encode 4.1.0
   https://github.com/madsmtm/objc2
   Licence: MIT
-  Texts: [48] MIT, the standard text with the authors its Cargo.toml names
+  Texts: [49] MIT, the standard text with the authors its Cargo.toml names
   Its package holds no text of its licence. Its README points to LICENSE.md of
     the project (github.com/madsmtm/objc2), which the package leaves out.
 
 objc2-foundation 0.3.2
   https://github.com/madsmtm/objc2
   Licence: MIT
-  Texts: [83] MIT, the standard text with the authors its Cargo.toml names
+  Texts: [84] MIT, the standard text with the authors its Cargo.toml names
   Its package holds no text of its licence. Its README points to LICENSE.md of
     the project (github.com/madsmtm/objc2), which the package leaves out.
 
 objc2-quartz-core 0.3.2
   https://github.com/madsmtm/objc2
   Licence: MIT, chosen from: Zlib OR Apache-2.0 OR MIT
-  Texts: [83] MIT, the standard text with the authors its Cargo.toml names
+  Texts: [84] MIT, the standard text with the authors its Cargo.toml names
   Its package holds no text of its licence. Its README points to LICENSE.md of
     the project (github.com/madsmtm/objc2), which the package leaves out.
 
@@ -917,35 +930,35 @@ pin-project-lite 0.2.19
 polycool 0.4.0
   https://github.com/linebender/kurbo
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [62] LICENSE-MIT
+  Texts: [63] LICENSE-MIT
   Its source files also name: 2025 the Kurbo Authors.
 
 quick-error 2.0.1
   http://github.com/tailhook/quick-error
   Licence: MIT, chosen from: MIT/Apache-2.0
-  Texts: [84] LICENSE-MIT
+  Texts: [85] LICENSE-MIT
 
 raw-window-handle 0.6.2
   https://github.com/rust-windowing/raw-window-handle
   Licence: MIT, chosen from: MIT OR Apache-2.0 OR Zlib
-  Texts: [85] LICENSE-MIT.md
+  Texts: [86] LICENSE-MIT.md
 
 rayon 1.12.0
   https://github.com/rayon-rs/rayon
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [86] LICENSE-MIT
+  Texts: [87] LICENSE-MIT
   Its sort is after the one of Rust's standard library, whose text is here,
     and that after pattern-defeating quicksort by Orson Peters (Zlib licence).
 
 rayon-core 1.13.0
   https://github.com/rayon-rs/rayon
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [86] LICENSE-MIT
+  Texts: [87] LICENSE-MIT
 
 read-fonts 0.47.0
   https://github.com/googlefonts/fontations
   Licence: MIT AND MIT-Modern-Variant AND BSD-3-Clause, chosen from: MIT OR Apache-2.0
-  Texts: [67] LICENSE-MIT, [87] HarfBuzz, [88] ttf-parser, by Yevhenii Reizner, [89] Skia, by Google
+  Texts: [68] LICENSE-MIT, [88] HarfBuzz, [89] ttf-parser, by Yevhenii Reizner, [90] Skia, by Google
   HarfBuzz: MIT-Modern-Variant. How it finds circles in a font and the next
     member of a set are based on it.
   ttf-parser, by Yevhenii Reizner: MIT. How it counts the points of a letter
@@ -956,29 +969,29 @@ read-fonts 0.47.0
 roxmltree 0.21.3
   https://github.com/RazrFalcon/roxmltree
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [90] LICENSE-MIT
+  Texts: [91] LICENSE-MIT
 
 ruzstd 0.9.1
   https://github.com/KillingSpark/zstd-rs
   Licence: MIT
-  Texts: [91] LICENSE
+  Texts: [92] LICENSE
 
 simd-adler32 0.3.10
   https://github.com/mcountryman/simd-adler32
   Licence: MIT
-  Texts: [92] LICENSE.md
+  Texts: [93] LICENSE.md
 
 siphasher 1.0.5
   https://github.com/jedisct1/rust-siphash
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [93] COPYING, [42] LICENSE-MIT
+  Texts: [94] COPYING, [42] LICENSE-MIT
   Its MIT text names no holder. Authors, as its Cargo.toml has them: Frank
     Denis.
 
 skrifa 0.50.0
   https://github.com/googlefonts/fontations
   Licence: MIT AND FTL AND MIT-Modern-Variant, chosen from: MIT OR Apache-2.0
-  Texts: [67] LICENSE-MIT, [94] FreeType, by David Turner, Robert Wilhelm, Werner Lemberg and others, [87] HarfBuzz
+  Texts: [68] LICENSE-MIT, [95] FreeType, by David Turner, Robert Wilhelm, Werner Lemberg and others, [88] HarfBuzz
   FreeType, by David Turner, Robert Wilhelm, Werner Lemberg and others: FTL.
     How it fits letters to pixels (src/outline) is based in part on the work of
     the FreeType team. Portions of this software are copyright The FreeType
@@ -989,7 +1002,7 @@ skrifa 0.50.0
 smallvec 1.16.6
   https://github.com/smallvec/smallvec
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [95] LICENSE-MIT
+  Texts: [96] LICENSE-MIT
 
 smol_str 0.3.7
   https://github.com/rust-lang/rust-analyzer/tree/master/lib/smol_str
@@ -1001,28 +1014,28 @@ smol_str 0.3.7
 softbuffer 0.4.8
   https://github.com/rust-windowing/softbuffer
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [96] LICENSE-MIT
+  Texts: [97] LICENSE-MIT
 
 stable_deref_trait 1.2.1
   https://github.com/storyyeller/stable_deref_trait
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [97] LICENSE-MIT
+  Texts: [98] LICENSE-MIT
 
 strict-num 0.1.1
   https://github.com/RazrFalcon/strict-num
   Licence: MIT
-  Texts: [98] LICENSE
+  Texts: [99] LICENSE
 
 svgtypes 0.16.2
   https://github.com/linebender/svgtypes
   Licence: MIT, chosen from: Apache-2.0 OR MIT
-  Texts: [88] LICENSE-MIT
+  Texts: [89] LICENSE-MIT
   Its source files also name: 2018-2024 the SVG Types Authors.
 
 target-features 0.1.6 (Intel only)
   https://github.com/calebzulawski/target-features
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [99] LICENSE-MIT
+  Texts: [100] LICENSE-MIT
 
 thiserror 2.0.21
   https://github.com/dtolnay/thiserror
@@ -1034,7 +1047,7 @@ thiserror 2.0.21
 tiny-skia 0.12.0
   https://github.com/linebender/tiny-skia
   Licence: BSD-3-Clause AND MIT
-  Texts: [89] LICENSE, [100] wide, by Daniel Gee (Lokathor)
+  Texts: [90] LICENSE, [101] wide, by Daniel Gee (Lokathor)
   Changed for this program: the changes are listed in
     native/dfv_engine/vendor/tiny-skia/Cargo.toml.
   wide, by Daniel Gee (Lokathor): MIT. How it works on several numbers at once
@@ -1045,23 +1058,23 @@ tiny-skia 0.12.0
 tiny-skia-path 0.12.0
   https://github.com/linebender/tiny-skia/tree/master/path
   Licence: BSD-3-Clause
-  Texts: [89] LICENSE
+  Texts: [90] LICENSE
   Its source files also name: 2006-2008 The Android Open Source Project.
 
 tracing 0.1.44
   https://github.com/tokio-rs/tracing
   Licence: MIT
-  Texts: [101] LICENSE
+  Texts: [102] LICENSE
 
 tracing-core 0.1.37
   https://github.com/tokio-rs/tracing
   Licence: MIT
-  Texts: [101] LICENSE, [102] src/spin/LICENSE
+  Texts: [102] LICENSE, [103] src/spin/LICENSE
 
 turbojpeg-sys 1.2.0
   https://github.com/honzasp/rust-turbojpeg/turbojpeg-sys
   Licence: Unlicense, chosen from: Unlicense OR MIT
-  Texts: [103] Unlicense, the standard text
+  Texts: [104] Unlicense, the standard text
   Its package holds no text of its licence. Its Cargo.toml offers MIT or the
     Unlicense; the Unlicense is used, as its text is the same for everyone and
     names no holder that would have to be guessed.
@@ -1069,25 +1082,25 @@ turbojpeg-sys 1.2.0
 twox-hash 2.1.5
   https://github.com/shepmaster/twox-hash
   Licence: MIT
-  Texts: [104] LICENSE.txt
+  Texts: [105] LICENSE.txt
 
 unicode-bidi 0.3.18
   https://github.com/servo/unicode-bidi
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [105] COPYRIGHT, [106] LICENSE-MIT
+  Texts: [106] COPYRIGHT, [107] LICENSE-MIT
   Its source files also name: 2023 The Mozilla Foundation. See the; 2015-2017
     The Servo Project Developers. See the.
 
 unicode-script 0.5.9
   https://github.com/unicode-rs/unicode-script
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [107] LICENSE-MIT
+  Texts: [108] LICENSE-MIT
   Its source files also name: 2012-2018 The Rust Project Developers.
 
 unicode-vo 0.1.0
   https://github.com/RazrFalcon/unicode-vo
   Licence: MIT, chosen from: MIT/Apache-2.0
-  Texts: [108] LICENSE-MIT
+  Texts: [109] LICENSE-MIT
 
 usvg 0.51.0
   https://github.com/linebender/resvg
@@ -1099,52 +1112,52 @@ usvg 0.51.0
 weezl 0.1.12
   https://github.com/image-rs/weezl
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [109] LICENSE-MIT
+  Texts: [110] LICENSE-MIT
 
 winit 0.31.0-beta.5
   https://github.com/rust-windowing/winit
   Licence: Apache-2.0
-  Texts: [57] LICENSE
+  Texts: [58] LICENSE
 
 winit-appkit 0.31.0-beta.5
   https://github.com/rust-windowing/winit
   Licence: Apache-2.0
-  Texts: [57] LICENSE
+  Texts: [58] LICENSE
 
 winit-common 0.31.0-beta.5
   https://github.com/rust-windowing/winit
   Licence: Apache-2.0
-  Texts: [57] LICENSE
+  Texts: [58] LICENSE
 
 winit-core 0.31.0-beta.5
   https://github.com/rust-windowing/winit
   Licence: Apache-2.0
-  Texts: [57] LICENSE
+  Texts: [58] LICENSE
 
 xmlwriter 0.1.0
   https://github.com/RazrFalcon/xmlwriter
   Licence: MIT
-  Texts: [110] LICENSE
+  Texts: [111] LICENSE
 
 yoke 0.8.4
   https://github.com/unicode-org/icu4x
   Licence: Unicode-3.0
-  Texts: [111] LICENSE
+  Texts: [112] LICENSE
 
 zerocopy 0.8.66
   https://github.com/google/zerocopy
   Licence: MIT, chosen from: BSD-2-Clause OR Apache-2.0 OR MIT
-  Texts: [112] LICENSE-MIT
+  Texts: [113] LICENSE-MIT
 
 zerofrom 0.1.8
   https://github.com/unicode-org/icu4x
   Licence: Unicode-3.0
-  Texts: [111] LICENSE
+  Texts: [112] LICENSE
 
 zlib-rs 0.6.9
   https://github.com/trifectatechfoundation/zlib-rs
   Licence: Zlib AND Apache-2.0 AND MIT
-  Texts: [79] LICENSE, [113] zlib, by Jean-loup Gailly and Mark Adler, [17] Vector class library, by Agner Fog, [101] tokio
+  Texts: [80] LICENSE, [114] zlib, by Jean-loup Gailly and Mark Adler, [17] Vector class library, by Agner Fog, [102] tokio
   zlib, by Jean-loup Gailly and Mark Adler: Zlib. The crate does what zlib and
     zlib-ng do; its checksum for Arm processors was ported from zlib.
   Vector class library, by Agner Fog: Apache-2.0. Changed: one function, the
@@ -1155,7 +1168,7 @@ zlib-rs 0.6.9
 zune-core 0.4.12
   https://github.com/etemesi254/zune-image/tree/dev/zune-core
   Licence: MIT, chosen from: MIT OR Apache-2.0 OR Zlib
-  Texts: [114] MIT, from LICENSE-MIT of zune-core 0.5.4
+  Texts: [115] MIT, from LICENSE-MIT of zune-core 0.5.4
   Its package holds no text of its licence. The text is that of another
     package of the same project (github.com/etemesi254/zune-image), whose
     licence is the same.
@@ -1163,12 +1176,12 @@ zune-core 0.4.12
 zune-core 0.5.4
   https://github.com/etemesi254/zune-image
   Licence: MIT, chosen from: MIT OR Apache-2.0 OR Zlib
-  Texts: [114] LICENSE-MIT
+  Texts: [115] LICENSE-MIT
 
 zune-inflate 0.2.54
   https://github.com/etemesi254/zune-image/tree/main/zune-inflate
   Licence: MIT, chosen from: MIT OR Apache-2.0 OR Zlib
-  Texts: [114] MIT, from LICENSE-MIT of zune-core 0.5.4, [115] libdeflate, by Eric Biggers
+  Texts: [115] MIT, from LICENSE-MIT of zune-core 0.5.4, [116] libdeflate, by Eric Biggers
   Its package holds no text of its licence. The text is that of another
     package of the same project (github.com/etemesi254/zune-image), whose
     licence is the same.
@@ -1178,7 +1191,7 @@ zune-inflate 0.2.54
 zune-jpeg 0.4.21
   https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg
   Licence: MIT, chosen from: MIT OR Apache-2.0 OR Zlib
-  Texts: [114] MIT, from LICENSE-MIT of zune-core 0.5.4
+  Texts: [115] MIT, from LICENSE-MIT of zune-core 0.5.4
   Its package holds no text of its licence. The text is that of another
     package of the same project (github.com/etemesi254/zune-image), whose
     licence is the same.
@@ -1193,7 +1206,7 @@ zune-jpeg 0.4.21
 zune-jpeg 0.5.15
   https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg
   Licence: MIT, chosen from: MIT OR Apache-2.0 OR Zlib
-  Texts: [114] LICENSE-MIT
+  Texts: [115] LICENSE-MIT
   Changed for this program: the changes are listed in
     native/dfv_engine/vendor/zune-jpeg/Cargo.toml.
   Its tables for reading Huffman codes, how it places blocks and one rounding
@@ -1209,7 +1222,7 @@ WHAT THE COMPILERS ADD
 addr2line, in Rust's library 0.27.1
   https://crates.io/crates/addr2line
   Licence: MIT, chosen from: Apache-2.0 OR MIT
-  Texts: [116] LICENSE-MIT
+  Texts: [117] LICENSE-MIT
   Its texts are those the toolchain's notices give for addr2line 0.25.1.
 
 adler2, in Rust's library of 1.100.1
@@ -1221,52 +1234,52 @@ adler2, in Rust's library of 1.100.1
 cfg-if, in Rust's library 1.0.4
   https://crates.io/crates/cfg-if
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [51] LICENSE-MIT
+  Texts: [52] LICENSE-MIT
 
 gimli, in Rust's library 0.34.0
   https://crates.io/crates/gimli
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [106] LICENSE-MIT
+  Texts: [107] LICENSE-MIT
 
 hashbrown, in Rust's library 0.17.1
   https://crates.io/crates/hashbrown
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [117] LICENSE-MIT
+  Texts: [118] LICENSE-MIT
 
 libc++ (its headers) of the Xcode used
   https://libcxx.llvm.org
   Licence: Apache-2.0 WITH LLVM-exception
-  Texts: [17] apache-2.0, [118] llvm-exception
+  Texts: [17] apache-2.0, [119] llvm-exception
   What libjxl and Highway take from the headers of the C++ library. The
     library itself is the system's and not in the package.
 
 libc, in Rust's library 0.2.189
   https://crates.io/crates/libc
   Licence: MIT, chosen from: MIT OR Apache-2.0
-  Texts: [78] LICENSE-MIT
+  Texts: [79] LICENSE-MIT
 
 memchr, in Rust's library 2.8.3
   https://crates.io/crates/memchr
   Licence: MIT, chosen from: Unlicense OR MIT
-  Texts: [50] LICENSE-MIT
+  Texts: [51] LICENSE-MIT
   Its texts are those the toolchain's notices give for memchr 2.8.0.
 
 miniz_oxide, in Rust's library 0.9.1
   https://crates.io/crates/miniz_oxide
   Licence: MIT, chosen from: MIT OR Zlib OR Apache-2.0
-  Texts: [81] LICENSE, [81] LICENSE-MIT.md
+  Texts: [82] LICENSE, [82] LICENSE-MIT.md
   Its texts are those the toolchain's notices give for miniz_oxide 0.8.9.
 
 object, in Rust's library of 1.100.1
   https://crates.io/crates/object
   Licence: MIT, chosen from: Apache-2.0 OR MIT
-  Texts: [119] LICENSE-MIT
+  Texts: [120] LICENSE-MIT
   Its texts are those the toolchain's notices give for object 0.39.1.
 
 Rust's standard library 1.100.1
   https://github.com/rust-lang/rust
   Licence: MIT AND Unicode-3.0 AND Apache-2.0 WITH LLVM-exception, chosen from: (MIT OR Apache-2.0) AND Unicode-3.0 AND Apache-2.0 WITH LLVM-exception
-  Texts: [120] MIT, [121] Unicode-3.0, [17] Apache-2.0, [118] LLVM-exception
+  Texts: [121] MIT, [122] Unicode-3.0, [17] Apache-2.0, [119] LLVM-exception
   In every program made with Rust. Its parts, as the toolchain's own notices
     list them:
   - all other files: Apache-2.0 OR MIT: The Rust Project Developers (see
@@ -1284,7 +1297,7 @@ Rust's standard library 1.100.1
 rustc-demangle, in Rust's library 0.1.28
   https://crates.io/crates/rustc-demangle
   Licence: MIT, chosen from: MIT/Apache-2.0
-  Texts: [51] LICENSE-MIT
+  Texts: [52] LICENSE-MIT
 
 
 THE TEXTS
@@ -2294,7 +2307,7 @@ NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
 CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ------------------------------------------------------------------------------
-[26] bcdec 0.98 (bcdec)
+[26] bcdec 0.98 (bcdec); bcdec_rs 0.2.1 (bcdec, by Sergii Kudlai)
 ------------------------------------------------------------------------------
 
 This software is available under 2 licenses -- choose whichever you prefer.
@@ -3006,7 +3019,32 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[46] bit_field 0.10.4 (LICENSE-MIT)
+[46] bcdec_rs 0.2.1 (MIT, the standard text with the author its Cargo.toml
+    names)
+------------------------------------------------------------------------------
+
+Copyright (c) ScanMountGoat
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------------
+[47] bit_field 0.10.4 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 The MIT License (MIT)
@@ -3032,7 +3070,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[47] bitflags 2.13.2 (LICENSE-MIT); log 0.4.35 (LICENSE-MIT); num-traits
+[48] bitflags 2.13.2 (LICENSE-MIT); log 0.4.35 (LICENSE-MIT); num-traits
     0.2.19 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
@@ -3063,7 +3101,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[48] block2 0.6.2 (MIT, the standard text with the authors its Cargo.toml
+[49] block2 0.6.2 (MIT, the standard text with the authors its Cargo.toml
     names); objc2 0.6.5 (MIT, the standard text with the authors its
     Cargo.toml names); objc2-encode 4.1.0 (MIT, the standard text with the
     authors its Cargo.toml names)
@@ -3090,7 +3128,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[49] bytemuck 1.25.2 (LICENSE-MIT)
+[50] bytemuck 1.25.2 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 MIT License
@@ -3104,7 +3142,7 @@ The above copyright notice and this permission notice (including the next paragr
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[50] byteorder-lite 0.1.0 (LICENSE-MIT); memchr 2.8.4 (LICENSE-MIT);
+[51] byteorder-lite 0.1.0 (LICENSE-MIT); memchr 2.8.4 (LICENSE-MIT);
     memchr, in Rust's library 2.8.3 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
@@ -3131,7 +3169,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[51] cfg-if 1.0.5 (LICENSE-MIT); cfg-if, in Rust's library 1.0.4
+[52] cfg-if 1.0.5 (LICENSE-MIT); cfg-if, in Rust's library 1.0.4
     (LICENSE-MIT); rustc-demangle, in Rust's library 0.1.28 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
@@ -3162,7 +3200,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[52] crc32fast 1.5.6 (LICENSE-MIT)
+[53] crc32fast 1.5.6 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 MIT License
@@ -3188,7 +3226,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[53] crossbeam-deque 0.8.8 (LICENSE-MIT); crossbeam-epoch 0.9.21
+[54] crossbeam-deque 0.8.8 (LICENSE-MIT); crossbeam-epoch 0.9.21
     (LICENSE-MIT); crossbeam-utils 0.8.23 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
@@ -3221,7 +3259,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[54] cursor-icon 1.2.0 (LICENSE-MIT)
+[55] cursor-icon 1.2.0 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2023 Kirill Chibisov
@@ -3245,7 +3283,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[55] data-url 0.3.2 (LICENSE-MIT)
+[56] data-url 0.3.2 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2013-2025 The rust-url developers
@@ -3275,7 +3313,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[56] dispatch2 0.3.1 (MIT, the standard text with the authors its
+[57] dispatch2 0.3.1 (MIT, the standard text with the authors its
     Cargo.toml names)
 ------------------------------------------------------------------------------
 
@@ -3300,7 +3338,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[57] dpi 0.1.2 (LICENSE); winit 0.31.0-beta.5 (LICENSE); winit-appkit
+[58] dpi 0.1.2 (LICENSE); winit 0.31.0-beta.5 (LICENSE); winit-appkit
     0.31.0-beta.5 (LICENSE); winit-common 0.31.0-beta.5 (LICENSE); winit-core
     0.31.0-beta.5 (LICENSE)
 ------------------------------------------------------------------------------
@@ -3508,7 +3546,7 @@ Apache License
    limitations under the License.
 
 ------------------------------------------------------------------------------
-[58] dpi 0.1.2 (LICENSE-LIBM-MIT)
+[59] dpi 0.1.2 (LICENSE-LIBM-MIT)
 ------------------------------------------------------------------------------
 
 rust-lang/libm as a whole is available for use under the MIT license:
@@ -3564,7 +3602,7 @@ have been licensed under extremely permissive terms.
 ------------------------------------------------------------------------------
 
 ------------------------------------------------------------------------------
-[59] either 1.19.0 (LICENSE-MIT)
+[60] either 1.19.0 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2015
@@ -3594,7 +3632,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[60] exr 1.74.3 (LICENSE.md)
+[61] exr 1.74.3 (LICENSE.md)
 ------------------------------------------------------------------------------
 
 # Licenses
@@ -3632,7 +3670,7 @@ Redistribution and use in source and binary forms, with or without modification,
 THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ------------------------------------------------------------------------------
-[61] fast_image_resize 5.5.0 (LICENSE-MIT)
+[62] fast_image_resize 5.5.0 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 MIT License
@@ -3658,7 +3696,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[62] fearless_simd 1.3.0 (LICENSE-MIT); kurbo 0.13.2 (LICENSE-MIT);
+[63] fearless_simd 1.3.0 (LICENSE-MIT); kurbo 0.13.2 (LICENSE-MIT);
     polycool 0.4.0 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
@@ -3689,7 +3727,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[63] filtra 0.1.1 (LICENSE-MIT); filtra_core 0.1.1 (LICENSE-MIT);
+[64] filtra 0.1.1 (LICENSE-MIT); filtra_core 0.1.1 (LICENSE-MIT);
     filtra_kernels 0.1.1 (LICENSE-MIT); filtra_types 0.1.1 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
@@ -3720,7 +3758,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[64] flashraw 0.7.0 (LICENSE-MIT); flashraw-camera-db 0.7.0 (LICENSE-MIT);
+[65] flashraw 0.7.0 (LICENSE-MIT); flashraw-camera-db 0.7.0 (LICENSE-MIT);
     flashraw-codecs 0.7.0 (LICENSE-MIT); flashraw-core 0.7.0 (LICENSE-MIT);
     flashraw-formats 0.7.0 (LICENSE-MIT)
 ------------------------------------------------------------------------------
@@ -3748,7 +3786,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[65] float-cmp 0.9.0 (LICENSE)
+[66] float-cmp 0.9.0 (LICENSE)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2014-2020 Optimal Computing (NZ) Ltd
@@ -3772,7 +3810,7 @@ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[66] foldhash 0.2.0 (LICENSE)
+[67] foldhash 0.2.0 (LICENSE)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2024 Orson Peters
@@ -3796,7 +3834,7 @@ the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 
 ------------------------------------------------------------------------------
-[67] font-types 0.12.7 (LICENSE-MIT); read-fonts 0.47.0 (LICENSE-MIT);
+[68] font-types 0.12.7 (LICENSE-MIT); read-fonts 0.47.0 (LICENSE-MIT);
     skrifa 0.50.0 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
@@ -3827,7 +3865,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[68] gif 0.14.2 (LICENSE-MIT)
+[69] gif 0.14.2 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 The MIT License (MIT)
@@ -3853,7 +3891,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[69] half 2.7.1 (LICENSE-MIT); image-webp 0.2.5 (LICENSE-MIT)
+[70] half 2.7.1 (LICENSE-MIT); image-webp 0.2.5 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 MIT License
@@ -3877,7 +3915,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[70] harfrust 0.16.2 (LICENSE)
+[71] harfrust 0.16.2 (LICENSE)
 ------------------------------------------------------------------------------
 
 The MIT License (MIT)
@@ -3904,7 +3942,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[71] harfrust 0.16.2 (LICENSE-UNICODE)
+[72] harfrust 0.16.2 (LICENSE-UNICODE)
 ------------------------------------------------------------------------------
 
 UNICODE LICENSE V3
@@ -3948,7 +3986,7 @@ dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
 ------------------------------------------------------------------------------
-[72] imagesize 0.15.0 (LICENSE)
+[73] imagesize 0.15.0 (LICENSE)
 ------------------------------------------------------------------------------
 
 MIT License
@@ -3974,7 +4012,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[73] j2k-core 0.14.0 (MIT, from LICENSE-MIT of its project
+[74] j2k-core 0.14.0 (MIT, from LICENSE-MIT of its project
     (github.com/frames-sg/j2k, at the commit the package names))
 ------------------------------------------------------------------------------
 
@@ -4001,7 +4039,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[74] jxr-core 0.5.1 (MIT, from LICENSE-MIT of its project
+[75] jxr-core 0.5.1 (MIT, from LICENSE-MIT of its project
     (github.com/frames-sg/jxr, at the commits the packages name)); jxr-math
     0.2.1 (MIT, from LICENSE-MIT of its project (github.com/frames-sg/jxr, at
     the commits the packages name)); jxr-native 0.5.3 (MIT, from LICENSE-MIT
@@ -4032,7 +4070,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[75] keyboard-types 0.8.3 (LICENSE-MIT)
+[76] keyboard-types 0.8.3 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2017 Pyfisch
@@ -4056,7 +4094,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[76] kurbo 0.13.2 (lyon, by Nicolas Silva)
+[77] kurbo 0.13.2 (lyon, by Nicolas Silva)
 ------------------------------------------------------------------------------
 
 The MIT License (MIT)
@@ -4081,7 +4119,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[77] lebe 0.5.3 (LICENSE-BSD-3-Clause)
+[78] lebe 0.5.3 (LICENSE-BSD-3-Clause)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2022 Contributors to the lebe Project. All rights reserved.
@@ -4112,7 +4150,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ------------------------------------------------------------------------------
-[78] libc 0.2.191 (LICENSE-MIT); libc, in Rust's library 0.2.189
+[79] libc 0.2.191 (LICENSE-MIT); libc, in Rust's library 0.2.189
     (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
@@ -4143,7 +4181,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[79] libz-rs-sys 0.6.9 (LICENSE); zlib-rs 0.6.9 (LICENSE)
+[80] libz-rs-sys 0.6.9 (LICENSE); zlib-rs 0.6.9 (LICENSE)
 ------------------------------------------------------------------------------
 
 (C) 2024 Trifecta Tech Foundation
@@ -4167,7 +4205,7 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 
 ------------------------------------------------------------------------------
-[80] memchr 2.8.4 (COPYING)
+[81] memchr 2.8.4 (COPYING)
 ------------------------------------------------------------------------------
 
 This project is dual-licensed under the Unlicense and MIT licenses.
@@ -4175,7 +4213,7 @@ This project is dual-licensed under the Unlicense and MIT licenses.
 You may use this code under the terms of either license.
 
 ------------------------------------------------------------------------------
-[81] miniz_oxide 0.8.9 (LICENSE); miniz_oxide 0.8.9 (LICENSE-MIT.md);
+[82] miniz_oxide 0.8.9 (LICENSE); miniz_oxide 0.8.9 (LICENSE-MIT.md);
     miniz_oxide, in Rust's library 0.9.1 (LICENSE); miniz_oxide, in Rust's
     library 0.9.1 (LICENSE-MIT.md)
 ------------------------------------------------------------------------------
@@ -4207,7 +4245,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[82] multiversion 0.8.1 (LICENSE-MIT)
+[83] multiversion 0.8.1 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright 2019 Caleb Zulawski
@@ -4219,7 +4257,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[83] objc2-app-kit 0.3.2 (MIT, the standard text with the authors its
+[84] objc2-app-kit 0.3.2 (MIT, the standard text with the authors its
     Cargo.toml names); objc2-core-foundation 0.3.2 (MIT, the standard text
     with the authors its Cargo.toml names); objc2-core-graphics 0.3.2 (MIT,
     the standard text with the authors its Cargo.toml names); objc2-core-video
@@ -4250,7 +4288,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[84] quick-error 2.0.1 (LICENSE-MIT)
+[85] quick-error 2.0.1 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2015 The quick-error Developers
@@ -4274,7 +4312,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[85] raw-window-handle 0.6.2 (LICENSE-MIT.md)
+[86] raw-window-handle 0.6.2 (LICENSE-MIT.md)
 ------------------------------------------------------------------------------
 
 MIT License
@@ -4300,7 +4338,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[86] rayon 1.12.0 (LICENSE-MIT); rayon-core 1.13.0 (LICENSE-MIT)
+[87] rayon 1.12.0 (LICENSE-MIT); rayon-core 1.13.0 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2010 The Rust Project Developers
@@ -4330,7 +4368,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[87] read-fonts 0.47.0 (HarfBuzz); skrifa 0.50.0 (HarfBuzz)
+[88] read-fonts 0.47.0 (HarfBuzz); skrifa 0.50.0 (HarfBuzz)
 ------------------------------------------------------------------------------
 
 HarfBuzz is licensed under the so-called "Old MIT" license.  Details follow.
@@ -4377,7 +4415,7 @@ ON AN "AS IS" BASIS, AND THE COPYRIGHT HOLDER HAS NO OBLIGATION TO
 PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR MODIFICATIONS.
 
 ------------------------------------------------------------------------------
-[88] read-fonts 0.47.0 (ttf-parser, by Yevhenii Reizner); svgtypes 0.16.2
+[89] read-fonts 0.47.0 (ttf-parser, by Yevhenii Reizner); svgtypes 0.16.2
     (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
@@ -4402,7 +4440,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[89] read-fonts 0.47.0 (Skia, by Google); tiny-skia 0.12.0 (LICENSE);
+[90] read-fonts 0.47.0 (Skia, by Google); tiny-skia 0.12.0 (LICENSE);
     tiny-skia-path 0.12.0 (LICENSE)
 ------------------------------------------------------------------------------
 
@@ -4438,7 +4476,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ------------------------------------------------------------------------------
-[90] roxmltree 0.21.3 (LICENSE-MIT)
+[91] roxmltree 0.21.3 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 The MIT License (MIT)
@@ -4464,7 +4502,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[91] ruzstd 0.9.1 (LICENSE)
+[92] ruzstd 0.9.1 (LICENSE)
 ------------------------------------------------------------------------------
 
 MIT License
@@ -4490,7 +4528,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[92] simd-adler32 0.3.10 (LICENSE.md)
+[93] simd-adler32 0.3.10 (LICENSE.md)
 ------------------------------------------------------------------------------
 
 MIT License
@@ -4516,7 +4554,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[93] siphasher 1.0.5 (COPYING)
+[94] siphasher 1.0.5 (COPYING)
 ------------------------------------------------------------------------------
 
 Copyright 2012-2016 The Rust Project Developers.
@@ -4528,7 +4566,7 @@ http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 option.
 
 ------------------------------------------------------------------------------
-[94] skrifa 0.50.0 (FreeType, by David Turner, Robert Wilhelm, Werner
+[95] skrifa 0.50.0 (FreeType, by David Turner, Robert Wilhelm, Werner
     Lemberg and others)
 ------------------------------------------------------------------------------
 
@@ -4700,7 +4738,7 @@ Legal Terms
     https://freetype.org
 
 ------------------------------------------------------------------------------
-[95] smallvec 1.16.6 (LICENSE-MIT)
+[96] smallvec 1.16.6 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2018 The Servo Project Developers
@@ -4730,7 +4768,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[96] softbuffer 0.4.8 (LICENSE-MIT)
+[97] softbuffer 0.4.8 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright 2022 Kirill Chibisov
@@ -4754,7 +4792,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[97] stable_deref_trait 1.2.1 (LICENSE-MIT)
+[98] stable_deref_trait 1.2.1 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2017 Robert Grosse
@@ -4784,7 +4822,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[98] strict-num 0.1.1 (LICENSE)
+[99] strict-num 0.1.1 (LICENSE)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2022 Yevhenii Reizner
@@ -4808,7 +4846,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[99] target-features 0.1.6 (LICENSE-MIT)
+[100] target-features 0.1.6 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright 2022 Caleb Zulawski
@@ -4820,7 +4858,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[100] tiny-skia 0.12.0 (wide, by Daniel Gee (Lokathor))
+[101] tiny-skia 0.12.0 (wide, by Daniel Gee (Lokathor))
 ------------------------------------------------------------------------------
 
 MIT License
@@ -4846,7 +4884,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[101] tracing 0.1.44 (LICENSE); tracing-core 0.1.37 (LICENSE); zlib-rs
+[102] tracing 0.1.44 (LICENSE); tracing-core 0.1.37 (LICENSE); zlib-rs
     0.6.9 (tokio)
 ------------------------------------------------------------------------------
 
@@ -4877,7 +4915,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[102] tracing-core 0.1.37 (src/spin/LICENSE)
+[103] tracing-core 0.1.37 (src/spin/LICENSE)
 ------------------------------------------------------------------------------
 
 The MIT License (MIT)
@@ -4903,7 +4941,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[103] turbojpeg-sys 1.2.0 (Unlicense, the standard text)
+[104] turbojpeg-sys 1.2.0 (Unlicense, the standard text)
 ------------------------------------------------------------------------------
 
 This is free and unencumbered software released into the public domain.
@@ -4932,7 +4970,7 @@ OTHER DEALINGS IN THE SOFTWARE.
 For more information, please refer to <http://unlicense.org/>
 
 ------------------------------------------------------------------------------
-[104] twox-hash 2.1.5 (LICENSE.txt)
+[105] twox-hash 2.1.5 (LICENSE.txt)
 ------------------------------------------------------------------------------
 
 The MIT License (MIT)
@@ -4958,7 +4996,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[105] unicode-bidi 0.3.18 (COPYRIGHT)
+[106] unicode-bidi 0.3.18 (COPYRIGHT)
 ------------------------------------------------------------------------------
 
 This project is copyright 2015, The Servo Project Developers (given in the
@@ -4971,7 +5009,7 @@ carrying such notice may not be copied, modified, or distributed except
 according to those terms.
 
 ------------------------------------------------------------------------------
-[106] unicode-bidi 0.3.18 (LICENSE-MIT); gimli, in Rust's library 0.34.0
+[107] unicode-bidi 0.3.18 (LICENSE-MIT); gimli, in Rust's library 0.34.0
     (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
@@ -5002,7 +5040,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[107] unicode-script 0.5.9 (LICENSE-MIT)
+[108] unicode-script 0.5.9 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 MIT License
@@ -5034,7 +5072,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[108] unicode-vo 0.1.0 (LICENSE-MIT)
+[109] unicode-vo 0.1.0 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 The MIT License (MIT)
@@ -5060,7 +5098,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[109] weezl 0.1.12 (LICENSE-MIT)
+[110] weezl 0.1.12 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 The MIT License (MIT)
@@ -5086,7 +5124,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[110] xmlwriter 0.1.0 (LICENSE)
+[111] xmlwriter 0.1.0 (LICENSE)
 ------------------------------------------------------------------------------
 
 The MIT License (MIT)
@@ -5112,7 +5150,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[111] yoke 0.8.4 (LICENSE); zerofrom 0.1.8 (LICENSE)
+[112] yoke 0.8.4 (LICENSE); zerofrom 0.1.8 (LICENSE)
 ------------------------------------------------------------------------------
 
 UNICODE LICENSE V3
@@ -5163,7 +5201,7 @@ Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
 ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 
 ------------------------------------------------------------------------------
-[112] zerocopy 0.8.66 (LICENSE-MIT)
+[113] zerocopy 0.8.66 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright 2023 The Fuchsia Authors
@@ -5193,7 +5231,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[113] zlib-rs 0.6.9 (zlib, by Jean-loup Gailly and Mark Adler)
+[114] zlib-rs 0.6.9 (zlib, by Jean-loup Gailly and Mark Adler)
 ------------------------------------------------------------------------------
 
 Copyright notice:
@@ -5220,7 +5258,7 @@ Copyright notice:
   jloup@gzip.org          madler@alumni.caltech.edu
 
 ------------------------------------------------------------------------------
-[114] zune-core 0.4.12 (MIT, from LICENSE-MIT of zune-core 0.5.4);
+[115] zune-core 0.4.12 (MIT, from LICENSE-MIT of zune-core 0.5.4);
     zune-core 0.5.4 (LICENSE-MIT); zune-inflate 0.2.54 (MIT, from LICENSE-MIT
     of zune-core 0.5.4); zune-jpeg 0.4.21 (MIT, from LICENSE-MIT of zune-core
     0.5.4); zune-jpeg 0.5.15 (LICENSE-MIT)
@@ -5249,7 +5287,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[115] zune-inflate 0.2.54 (libdeflate, by Eric Biggers)
+[116] zune-inflate 0.2.54 (libdeflate, by Eric Biggers)
 ------------------------------------------------------------------------------
 
 Copyright 2016 Eric Biggers
@@ -5275,7 +5313,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-[116] addr2line, in Rust's library 0.27.1 (LICENSE-MIT)
+[117] addr2line, in Rust's library 0.27.1 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2016-2018 The gimli Developers
@@ -5305,7 +5343,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[117] hashbrown, in Rust's library 0.17.1 (LICENSE-MIT)
+[118] hashbrown, in Rust's library 0.17.1 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2016 Amanieu d'Antras
@@ -5335,7 +5373,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[118] libc++ (its headers) of the Xcode used (llvm-exception); Rust's
+[119] libc++ (its headers) of the Xcode used (llvm-exception); Rust's
     standard library 1.100.1 (LLVM-exception)
 ------------------------------------------------------------------------------
 
@@ -5356,7 +5394,7 @@ DEALINGS IN THE SOFTWARE.
    Software.
 
 ------------------------------------------------------------------------------
-[119] object, in Rust's library of 1.100.1 (LICENSE-MIT)
+[120] object, in Rust's library of 1.100.1 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2015 The Gimli Developers
@@ -5386,7 +5424,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[120] Rust's standard library 1.100.1 (MIT)
+[121] Rust's standard library 1.100.1 (MIT)
 ------------------------------------------------------------------------------
 
 MIT License
@@ -5400,7 +5438,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[121] Rust's standard library 1.100.1 (Unicode-3.0)
+[122] Rust's standard library 1.100.1 (Unicode-3.0)
 ------------------------------------------------------------------------------
 
 UNICODE LICENSE V3

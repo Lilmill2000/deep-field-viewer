@@ -7,7 +7,7 @@
 //! size, the style, words or what is shown have changed, `paint::draw` to draw,
 //! and for events `focus::{pointer, wheel, key, again, leave, cancel}`, which hand
 //! each to the file of its control and answer with the `Change`s. `tip` draws a
-//! node's tip when asked. R7 fills `access` in.
+//! node's tip when asked. `access` says for a screen reader what there is.
 #![allow(dead_code)] // (until V12)
 
 pub mod access;
@@ -21,6 +21,7 @@ pub mod layout;
 pub mod paint;
 pub mod scroll;
 pub mod slider;
+pub mod strip;
 pub mod style;
 #[cfg(test)]
 pub mod tests;

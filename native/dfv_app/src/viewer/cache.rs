@@ -22,7 +22,8 @@
 //! The window looks entries up by "the file paged from, and the step"
 //! (`take`): the worker records, for the picture on screen, which file is
 //! its next and which its previous, so a hit costs no folder listing in the
-//! key's handler. Everything is dropped at once (`drop_all`) when anything
+//! key's handler, unless a file was added, renamed or deleted there since
+//! (P6-F22: the folder's own time says so). Everything is dropped at once (`drop_all`) when anything
 //! else is opened; a prefetch still running then is told to stop
 //! (`Status::cancel`), and the next open doesn't wait for it (P5-9): not every
 //! reader can (dav1d inside a picture, Windows' codecs), and it holds a tenth
@@ -59,7 +60,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use dfv_engine::export::target::same_file;
 use dfv_engine::{available_ram, worker_count, Budget, Frame, Kind, Store};
@@ -162,6 +163,12 @@ pub fn stamp(path: &Path) -> Option<Stamp> {
     md.is_file().then(|| (md.len(), at))
 }
 
+/// When a file was last added to, renamed in or taken from the folder of
+/// `path`. (None: it can't be asked. A stick's FAT doesn't keep it: always the same.)
+fn folder_time(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(dfv_engine::paths::long_path(path.parent()?)).ok()?.modified().ok()
+}
+
 /// What the cache has done, for the test pipe.
 #[derive(Default, Clone)]
 pub struct Stats {
@@ -219,6 +226,8 @@ struct Shared {
     entries: Vec<Entry>,
     /// (from, step, to): `to` is the neighbour `step` of `from`.
     links: Vec<(PathBuf, i64, PathBuf)>,
+    /// The time of their folder just before it was listed for them (`folder_time`).
+    listed: Option<SystemTime>,
     /// The hit whose file didn't answer in time (`take`): what it was, and
     /// where its `Stamp` of now comes.
     late: Option<(PathBuf, Option<Stamp>, folder::Coming<Option<Stamp>>)>,
@@ -509,8 +518,14 @@ impl Cache {
         // The file as it was read, still (one look at its size and time):
         // else the entry is stale and goes, and the key opens the file anew.
         let read = g.entries[i].stamp;
-        let file = to.clone();
-        let now = if read.is_none() { Ok(None) } else { folder::look(patience, move || stamp(&file), tell) };
+        // Nor is it one if another has come between the two since.
+        let (file, beside, listed) = (to.clone(), from.to_path_buf(), g.listed);
+        let look = move || {
+            let now = stamp(&file)?;
+            let next = folder_time(&beside) == listed || folder::neighbour(&beside, step).as_ref() == Some(&file);
+            next.then_some(now)
+        };
+        let now = if read.is_none() { Ok(None) } else { folder::look(patience, look, tell) };
         if read.is_none() || now.as_ref().is_ok_and(|now| *now != read) {
             let gone = g.entries.swap_remove(i);
             g.links.retain(|(f, s, _)| !(f == from && *s == step));
@@ -798,6 +813,7 @@ impl Cache {
     /// when the pass ran to its end (nothing else was asked for meanwhile).
     fn pass(&self, gen: u64, from: &Path, canvas: Canvas, only: Option<i64>, ahead: i64) -> bool {
         let wanted = |step: i64| only.is_none_or(|o| o == step);
+        let listed = folder_time(from);
         let beside = Listing::beside(from);
         let at = |step: i64| beside.as_ref().filter(|_| wanted(step))?.step(from, step).filter(|p| p != from);
         let (next, prev) = (at(1), at(-1));
@@ -807,6 +823,7 @@ impl Cache {
                 return false;
             }
             g.links.clear();
+            g.listed = listed;
             for (step, to) in [(1, &next), (-1, &prev)] {
                 if let Some(to) = to {
                     g.links.push((from.into(), step, to.clone()));
@@ -1071,6 +1088,14 @@ mod tests {
     /// The picture `file`, 90 x 60 of one colour. (No TIFF: those stay in use.)
     fn paint(file: &Path, colour: [u8; 3]) {
         std::fs::write(file, [b"P6 90 60 255\n".to_vec(), colour.repeat(90 * 60)].concat()).unwrap();
+    }
+
+    impl Cache {
+        /// Nothing left to read ahead of the picture on the screen.
+        pub fn idle(&self) -> bool {
+            let g = self.lock();
+            !self.on() || g.weak || g.current.is_some() && !g.dirty && g.inflight.is_none() && g.at.is_none() && !g.links.is_empty()
+        }
     }
 
     /// Until `n` pictures are held and nothing more is on its way.

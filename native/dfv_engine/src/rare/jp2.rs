@@ -26,7 +26,7 @@ mod tile;
 pub(crate) mod wave;
 
 use std::path::Path;
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use self::boxes::{Said, Size};
@@ -39,9 +39,11 @@ use super::{zeroed, Array, Got, Read, Values};
 use crate::error::{Error, ErrorKind};
 use crate::mapped::Mapped;
 use crate::messages;
+use crate::rich::read::blank as blank_picture;
+use crate::rich::{More, Picture};
 use crate::small::{fits_room, said, slurp, Refused};
 use crate::sniff::Kind;
-use crate::store::{Coarse, Header, Plan, RowsDone, Whole};
+use crate::store::{Coarse, Header, Opaque, Plan, RowsDone, Whole};
 use crate::work::run_tasks;
 use crate::{BAND, PAGE, RAM_SHARE};
 
@@ -70,7 +72,7 @@ pub(super) fn whole(blob: &[u8], budget: Budget, check: &dyn Fn(u32, u32) -> Res
         _ => said("a JPEG 2000 that can't be read"),
     };
     if let Some(said) = Said::read(blob) {
-        let look = Look::new(&said);
+        let look = Look::new(&said, false);
         check(look.width, look.height)?;
     }
     let (header, plan) = planned(Header::new(Path::new(""), Kind::Jpeg2k), Mapped::from_vec(blob.to_vec()), budget).map_err(bad)?;
@@ -93,7 +95,7 @@ fn refused(r: Refused) -> Error {
 
 fn planned(mut header: Header, data: Mapped, budget: Budget) -> Result<(Header, Plan), Error> {
     let said = Said::read(&data).ok_or_else(|| unreadable("there is no sound codestream in the file"))?;
-    let look = Look::new(&said);
+    let look = Look::new(&said, false);
     if look.width == 0 || look.height == 0 {
         return Err(unreadable("the picture has no pixels"));
     }
@@ -121,7 +123,9 @@ fn planned(mut header: Header, data: Mapped, budget: Budget) -> Result<(Header, 
     header.ppi = said.boxes.ppi;
     header.band_h = BAND;
     header.how = "JPEG 2000 via imagecodecs".to_string();
-    Ok((header, Plan::Whole { decode: Box::new(Jp2Whole { data, said, share }), scratch }))
+    header.more = look.more().map(|(alpha, bits)| More { alpha, bits, brightened: false, measured: Some(false) });
+    let work = Jp2Whole { data, said, share, scratch, more: header.more.is_some(), opaque: header.opaque.clone() };
+    Ok((header, Plan::Whole { decode: Box::new(work), scratch }))
 }
 
 /// Python's answer for a file its decoder does not read (`_unreadable`).
@@ -170,6 +174,19 @@ struct Jp2Whole {
     said: Said,
     /// Bytes that a tile's lists may take.
     share: u128,
+    /// Bytes beside the frame.
+    scratch: u128,
+    /// It has more than the frame can.
+    more: bool,
+    opaque: Opaque,
+}
+
+/// Where the pixels go.
+enum Target<'a> {
+    /// 8-bit RGB, on the page.
+    Frame(&'a mut [u8]),
+    /// A picture with all that there is; None as long as that isn't more.
+    Rich(&'a mut Option<Picture>, Budget),
 }
 
 /// Holds a `RowsDone` that is not told anything (a plain `decode`).
@@ -190,16 +207,39 @@ impl Whole for Jp2Whole {
     }
 
     fn decode_marking(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize, rows: &dyn RowsDone) -> Result<Option<String>, Error> {
-        let look = Look::new(&self.said);
+        let look = Look::new(&self.said, false);
         if out.len() != look.width as usize * look.height as usize * 3 {
             return Err(Error::internal("the frame and the picture differ in size"));
         }
+        self.read(look, Target::Frame(out), cancel, workers, rows)
+    }
+
+    fn rich(&self, _floats: bool, budget: Budget, cancel: &AtomicI32) -> Option<Result<crate::rich::Got, Error>> {
+        let read = || {
+            let mut picture = None;
+            let share = budget.ram as f64 * RAM_SHARE;
+            if self.scratch as f64 > share {
+                let (w, h) = (self.said.size.x1 as u64, self.said.size.y1 as u64);
+                return Err(Error::too_big(messages::check_need(NAME, w, h, self.scratch as f64, share)));
+            }
+            let target = Target::Rich(&mut picture, Budget { ram: budget.ram - (self.scratch as f64 / RAM_SHARE) as u64, ..budget });
+            match self.read(Look::new(&self.said, true), target, cancel, budget.workers, &NoRows)? {
+                Some(warning) => Err(Error::damaged(warning)),
+                None => Ok(picture.map(crate::rich::Got::shown)),
+            }
+        };
+        self.more.then(read).and_then(Result::transpose)
+    }
+}
+
+impl Jp2Whole {
+    fn read(&self, look: Look, to: Target, cancel: &AtomicI32, workers: usize, rows: &dyn RowsDone) -> Result<Option<String>, Error> {
         if !crate::sys::room_for(0, wave::SPARE) {
             return Err(no_memory());
         }
         let stream = &self.data[self.said.boxes.stream.clone()];
         let reader = Reader::open(stream, self.said.size.comps.len(), self.share, workers, cancel);
-        let result = reader.map_err(trouble).and_then(|r| decode(r, &self.said, look, out, cancel, workers, rows));
+        let result = reader.map_err(trouble).and_then(|r| decode(r, &self.said, look, to, &self.opaque, cancel, workers, rows));
         if cancel.load(Ordering::Acquire) != 0 {
             return Err(Error::cancelled());
         }
@@ -212,8 +252,11 @@ struct Canvas<'a> {
     out: *mut u8,
     width: usize,
     height: usize,
-    /// Bytes a pixel.
-    pixel: usize,
+    /// Bytes a pixel, and whether they are a rich picture's.
+    size: usize,
+    rich: bool,
+    /// Something can be seen through.
+    through: AtomicBool,
     /// Pixels still to come in each band.
     left: Vec<AtomicUsize>,
     /// Bands done from the top.
@@ -226,14 +269,16 @@ struct Canvas<'a> {
 unsafe impl Sync for Canvas<'_> {}
 
 impl<'a> Canvas<'a> {
-    fn new(out: &'a mut [u8], width: usize, height: usize, pixel: usize, rows: &'a dyn RowsDone) -> Canvas<'a> {
+    fn new(out: &'a mut [u8], width: usize, height: usize, size: usize, rich: bool, rows: &'a dyn RowsDone) -> Canvas<'a> {
         let band = BAND as usize;
-        assert_eq!(out.len(), width * height * pixel);
+        assert_eq!(out.len(), width * height * size);
         Canvas {
             out: out.as_mut_ptr(),
             width,
             height,
-            pixel,
+            size,
+            rich,
+            through: AtomicBool::new(false),
             left: (0..height.div_ceil(band)).map(|b| AtomicUsize::new((height - b * band).min(band) * width)).collect(),
             done: Mutex::new(0),
             rows,
@@ -248,7 +293,7 @@ impl<'a> Canvas<'a> {
     unsafe fn row(&self, y: usize, x0: usize, x1: usize) -> &mut [u8] {
         assert!(x0 <= x1 && x1 <= self.width && y < self.height);
         // SAFETY: inside the frame, as just checked; the rest is the caller's.
-        unsafe { std::slice::from_raw_parts_mut(self.out.add((y * self.width + x0) * self.pixel), (x1 - x0) * self.pixel) }
+        unsafe { std::slice::from_raw_parts_mut(self.out.add((y * self.width + x0) * self.size), (x1 - x0) * self.size) }
     }
 
     /// `width` pixels of each of the rows `y0..y1` have landed.
@@ -273,11 +318,13 @@ impl<'a> Canvas<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode(
     mut reader: Reader,
     said: &Said,
     mut look: Look,
-    out: &mut [u8],
+    to: Target,
+    opaque: &Opaque,
     cancel: &AtomicI32,
     workers: usize,
     rows: &dyn RowsDone,
@@ -326,7 +373,7 @@ fn decode(
     // (A small one's transparency is looked at in full. And what lies between
     // two entries of a palette is another colour altogether.)
     let less = if width * height < LOOK_PIXELS || look.indexed { 0 } else { LOOK_LESS.min(least - 1) };
-    let shown = less == LOOK_LESS;
+    let shown = less == LOOK_LESS && matches!(to, Target::Frame(_));
     let first = shown || look.maybe_alpha.is_some();
     if first {
         damaged |= decode_blocks(&mut works, |n| 0..n - less, workers, cancel)?;
@@ -350,6 +397,16 @@ fn decode(
         }
     }
 
+    let (out, size, rich) = match to {
+        Target::Frame(out) => (out, look.pixel(), false),
+        Target::Rich(picture, budget) => {
+            let Some((alpha, bits)) = look.more() else { return Ok(None) };
+            let picture = picture.insert(blank_picture(Kind::Jpeg2k, 1, (look.width, look.height), alpha, bits, 0, budget)?);
+            let size = picture.channels() * bits as usize / 8;
+            (picture.samples.bytes_mut(), size, true)
+        }
+    };
+
     let detail = |n: usize| if first { n - less..n } else { 0..n };
     let mut far: Vec<Option<Far>> = look.needed.iter().map(|_| None).collect();
     // (Components that were transformed together stay together.)
@@ -361,7 +418,7 @@ fn decode(
     }
 
     // Then the rest, as many tiles at a time as there is to be memory for.
-    let canvas = Canvas::new(out, width, height, look.pixel(), rows);
+    let canvas = Canvas::new(out, width, height, size, rich, rows);
     for (i, _) in seen.iter().enumerate().filter(|s| *s.1 == 0) {
         blank(&canvas, &look, from, said.size.tile(i as u64));
     }
@@ -372,6 +429,9 @@ fn decode(
         raise(&mut batch, |n| n.saturating_sub(2), workers, cancel)?;
         paint(&batch, &look, &far, from, 0, &canvas, workers, cancel)?;
         let_go(batch, workers);
+    }
+    if !damaged && !short && !canvas.through.load(Ordering::Relaxed) {
+        opaque.tell();
     }
     // (Of a file that ends early, the last block has no end either.)
     Ok(if short {
@@ -485,11 +545,13 @@ fn paint(
             return Ok(());
         }
         let mut brush = Brush::new(look, &works[i], far, reduce, first - top)?;
+        let mut through = false;
         for y in first..end {
             // SAFETY: tiles don't overlap, no tile is here twice, and each of
             // its rows is in one part.
-            brush.paint(unsafe { canvas.row(y, x0, x1) });
+            through |= brush.paint(unsafe { canvas.row(y, x0, x1) }, canvas.rich);
         }
+        canvas.through.fetch_or(through, Ordering::Relaxed);
         canvas.landed(first, end, x1 - x0);
         Ok(())
     })
@@ -502,7 +564,7 @@ fn coarse(works: &[Work], look: &Look, size: &Size) -> Option<Coarse> {
     let (width, height) = (look.width.div_ceil(Coarse::SCALE), look.height.div_ceil(Coarse::SCALE));
     let mut rgb = zeroes::<u8>(width as usize * height as usize * 3)?;
     rgb.fill(PAGE[0]);
-    let canvas = Canvas::new(&mut rgb, width as usize, height as usize, 3, &NoRows);
+    let canvas = Canvas::new(&mut rgb, width as usize, height as usize, 3, false, &NoRows);
     paint(works, look, &[], from, LOOK_LESS, &canvas, 1, &AtomicI32::new(0)).ok()?;
     // Where the picture begins between two of its pixels, there may be one
     // more of them at its end: as the one beside it.

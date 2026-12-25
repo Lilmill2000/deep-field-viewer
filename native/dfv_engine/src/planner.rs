@@ -21,6 +21,7 @@ use crate::big;
 use crate::budget::Budget;
 use crate::error::{Error, ErrorKind};
 use crate::fits;
+use crate::foreign;
 use crate::jpeg;
 use crate::messages;
 use crate::png;
@@ -59,7 +60,7 @@ pub(crate) fn nothing_applied(kind: Option<Kind>) -> Error {
 /// A picture that may be held reduced and is too big to be held whole is read a
 /// few rows at a time, where `big` does that for its kind.
 pub(crate) fn plan(path: &Path, kind: Option<Kind>, budget: Budget) -> Result<Planned, Error> {
-    let Some(kind) = kind else { return Err(nothing_applied(None)) };
+    let Some(kind) = kind else { return Err(Error::unreadable(foreign::words(path), Vec::<String>::new()).final_()) };
     if !holding() {
         return plan_whole(path, kind, budget);
     }

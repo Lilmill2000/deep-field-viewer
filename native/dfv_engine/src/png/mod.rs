@@ -210,6 +210,13 @@ fn find_slabs(data: &[u8], kind: (u8, u8)) -> Result<Option<SlabInfo>, Error> {
                 slabs.push((fh.pos, size));
                 fh.skip(size + 4);
             }
+            b"eXIf" => {
+                // Turned by another program since: read, and turned, as any PNG.
+                if exif_facts(Some(fh.read(size))).0 != 1 {
+                    return Ok(None);
+                }
+                fh.skip(4);
+            }
             b"IEND" => break,
             _ => fh.skip(size + 4),
         }
@@ -251,10 +258,10 @@ impl Fill for SlabPng {
         }
     }
 
-    /// Workers by the picture's bytes (`work::SLAB_BYTES`), not every worker.
+    /// Workers by the picture's bytes, not every worker.
     fn workers(&self, cap: usize) -> usize {
         let bytes = self.width as usize * 3 * self.rows_per as usize * self.slabs.len();
-        crate::work::workers_for_in(bytes, crate::work::SLAB_BYTES, cap)
+        crate::work::slab_workers(bytes, cap)
     }
 }
 
@@ -289,7 +296,10 @@ pub(crate) fn plan_png_slabs(path: &Path, kind: Kind, budget: Budget) -> Result<
 /// What libvips' pngload reads before the pixels, as far as the header goes:
 /// the first pHYs of length 9 and the first eXIf, both before the first IDAT
 /// (libpng takes the first of each and skips a pHYs of any other length),
-/// and every iCCP chunk before the first IDAT, for [`libpng_icc`].
+/// and every iCCP chunk before the first IDAT, for [`libpng_icc`]. An eXIf
+/// may stand behind the picture data too, and some programs write it there:
+/// with none before it, that one is taken ([`exif_behind`]), so that the
+/// picture is the right way up from its first row (P6-N4, GATE1 1.4 number 66).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Before {
     pub phys: Option<(u32, u8)>,
@@ -306,7 +316,8 @@ pub struct Iccp {
     pub after_plte: bool,
 }
 
-/// Walk the chunks before the first IDAT (or to where the file stops).
+/// Walk the chunks before the first IDAT (or to where the file stops), and,
+/// with no eXIf among them, look for one behind.
 pub fn chunks_before_idat(data: &[u8]) -> Before {
     let mut out = Before::default();
     if data.len() < 8 || &data[..8] != SIG {
@@ -319,6 +330,9 @@ pub fn chunks_before_idat(data: &[u8]) -> Before {
         let tag = &head[4..8];
         let body = at + 8;
         if tag == b"IDAT" {
+            if out.exif.is_none() {
+                out.exif = exif_behind(data, at).map(<[u8]>::to_vec);
+            }
             break;
         }
         let payload = data.get(body..body.saturating_add(size));
@@ -337,6 +351,46 @@ pub fn chunks_before_idat(data: &[u8]) -> Before {
     }
     out
 }
+
+/// The first eXIf behind the IDAT at `first`. Encoders cut the picture data
+/// into pieces of one length, thousands of them in a large file, and each
+/// header is on a page of its own of a file that is only mapped yet: the last
+/// piece of the second one's length is looked for from the end of the file,
+/// and the walk begins there. (Pieces of many lengths are walked one by one,
+/// as far as [`MOST_PIECES`] go.)
+fn exif_behind(data: &[u8], first: usize) -> Option<&[u8]> {
+    let chunk = |at: usize| {
+        let head = data.get(at..at.checked_add(8)?)?;
+        Some((be32(head) as usize, &head[4..8]))
+    };
+    let after = |at: usize, size: usize| at.checked_add(size)?.checked_add(12);
+    let mut at = after(first, chunk(first)?.0)?;
+    if let (size, b"IDAT") = chunk(at)? {
+        let step = after(0, size)?;
+        let there = |n: usize| chunk(at + n * step) == Some((size, b"IDAT"));
+        let last = data.len().saturating_sub(at) / step;
+        let mut n = last;
+        while n > last.saturating_sub(64) && !there(n) {
+            n -= 1;
+        }
+        if there(n) {
+            at += n * step;
+        }
+    }
+    for _ in 0..MOST_PIECES {
+        let (size, tag) = chunk(at)?;
+        match tag {
+            b"eXIf" => return data.get(at + 8..(at + 8).checked_add(size)?),
+            b"IEND" => return None,
+            _ => at = after(at, size)?,
+        }
+    }
+    None
+}
+
+/// Chunks [`exif_behind`] looks at. (Of a file with more pieces of many
+/// lengths than this the walk would take longer than its other facts.)
+const MOST_PIECES: usize = 1 << 14;
 
 /// The profile libvips gives as a PNG's ICC (`imaging._plan_any_png` takes
 /// it from libvips' header), as the .venv's libvips 8.18 and its libpng
@@ -771,6 +825,41 @@ mod tests {
         assert_eq!(b.phys, Some((11811, 1)));
         assert_eq!(b.exif.as_deref(), Some(&b"MM\0*"[..]));
         assert_eq!(chunks_before_idat(b"short"), Before::default());
+    }
+
+    /// An eXIf behind the picture data, however that is cut into pieces.
+    #[test]
+    fn an_exif_behind_the_pixels() {
+        let turned = [&b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0"[..], &[0; 9000]].concat();
+        let pieces: [&dyn Fn(usize) -> usize; 5] = [&|_| 8192, &|n| if n == 0 { 2 } else { 700 }, &|n| 10 + n * 7 % 90, &|_| 1, &|n| 5000 - n];
+        for (k, size) in pieces.iter().enumerate() {
+            for count in [1, 2, 3, 300] {
+                let mut f = SIG.to_vec();
+                chunk(&mut f, b"IHDR", &ihdr(8, 8, 8, 2));
+                for n in 0..count {
+                    chunk(&mut f, b"IDAT", &vec![b'I'; size(n)]);
+                }
+                chunk(&mut f, b"IDAT", &[7; 5]);
+                let (idats, name) = (f.clone(), format!("pieces {k}, {count} of them"));
+                let of = |f: &[u8]| chunks_before_idat(f).exif;
+                assert_eq!(of(&f), None, "{name}");
+                chunk(&mut f, b"IEND", b"");
+                assert_eq!(of(&f), None, "{name}");
+                f = idats;
+                chunk(&mut f, b"tEXt", &[b'x'; 3000]);
+                chunk(&mut f, b"eXIf", &turned);
+                let cut = f.len() - 5;
+                chunk(&mut f, b"eXIf", b"II*\0");
+                chunk(&mut f, b"IEND", b"");
+                assert!(of(&f).as_ref() == Some(&turned), "{name}");
+                assert_eq!(exif_facts(of(&f).as_deref()).0, 6);
+                assert_eq!(of(&f[..cut]), None, "{name}: cut short");
+                // What comes behind the end is no part of it.
+                let end = f.len() - 12 - 16;
+                let ended = [&f[..end - turned.len() - 12], b"\0\0\0\0IEND\0\0\0\0", &f[end - turned.len() - 12..]].concat();
+                assert_eq!(of(&ended), None, "{name}: behind IEND");
+            }
+        }
     }
 
     #[test]

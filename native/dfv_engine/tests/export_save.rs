@@ -644,22 +644,18 @@ fn a_cancel_on_every_road_is_quick_and_leaves_nothing() {
         ("turned", Request { box_: Some([2500.0, 1700.0, 3001.0, 2003.0]), angle: 11.0, ..request("png") }),
     ];
     let mut count = 0;
+    // (Eight threads on fewer processors would make a machine look slower than it is.)
+    let threads = dfv_engine::budget::usable_cpus().unwrap_or(8).min(8);
     let mut stop = |key, how: &Request, from: &Path, ram, share, what: &str| {
-        // (On a busy PC any thread may wait for its turn: the best of a few tries.)
-        let mut best: Option<Duration> = None;
-        for _ in 0..5 {
+        tries::within(what, SOON, threads, || {
             let after = cancelled_at(share, from, ram, key, how, &d.0);
             assert_eq!(d.names().len(), sources.len(), "{what}: {:?}", d.names());
             assert_eq!(scratch_files(), 0, "{what}");
             count += 1;
-            best = best.into_iter().chain(after).min();
-            if best.is_none_or(|t| t <= SOON) {
-                break;
-            }
-        }
-        best
+            after
+        })
     };
-    let (mut took, mut again) = (Vec::new(), Vec::new());
+    let mut took = Vec::new();
     for (name, from) in sources.iter().filter(|(n, _)| matches!(*n, "lzw.tif" | "photo.jpg" | "turned.tif")) {
         for (shape, how) in &shapes {
             for key in ready() {
@@ -669,38 +665,16 @@ fn a_cancel_on_every_road_is_quick_and_leaves_nothing() {
                 for ram in [PLENTY, 60 << 20] {
                     for share in [0.05, 0.4, 0.8] {
                         let what = format!("{name}, {shape}, {key}, {} MB, at {share}", ram >> 20);
-                        match stop(key, how, from, ram, share, &what) {
-                            Some(t) if t > SOON => again.push((t, key, how, from, ram, share, what)),
-                            best => took.extend(best.map(|t| (t, what))),
-                        }
+                        took.extend(stop(key, how, from, ram, share, &what).map(|t| (t, what)));
                     }
                 }
-            }
-        }
-    }
-    // (It may have been busy for all five: once more later. One that doesn't look
-    // at the flag is as slow then. And a machine that is slower at its best: in
-    // the time of the mark's PC, 3 times at most.)
-    for (first, key, how, from, ram, share, what) in again {
-        println!("{:.0} ms at first: {what}", first.as_secs_f64() * 1000.0);
-        for pause in [0, 3, 10] {
-            std::thread::sleep(Duration::from_secs(pause));
-            let mut best = stop(key, how, from, ram, share, &what);
-            if best.is_some_and(|t| t > SOON) {
-                let slower = tries::allowed(8, dfv_engine::budget::usable_cpus().unwrap_or(8));
-                println!("{best:?} then, on a machine {slower:.2} times slower at its best: {what}");
-                best = best.map(|t| t.div_f64(slower));
-            }
-            if pause == 10 || best.is_none_or(|t| t <= SOON) {
-                took.extend(best.map(|t| (t, what)));
-                break;
             }
         }
     }
     took.sort_by(|a, b| b.0.cmp(&a.0));
     println!("{} cancelled in {count} tries; the slowest:", took.len());
     took.iter().take(12).for_each(|t| println!("  {:.0} ms  {}", t.0.as_secs_f64() * 1000.0, t.1));
-    assert!(took.len() > 200 && took[0].0 <= SOON);
+    assert!(took.len() > 200);
 }
 
 /// Another handle takes the file for itself once part of it is there: every

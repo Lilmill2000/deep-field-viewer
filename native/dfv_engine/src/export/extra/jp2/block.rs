@@ -7,6 +7,7 @@
 //! so nothing has to be guessed here: the bit is added to what follows and
 //! never asked for. The second runs the list through the arithmetic coder.
 
+use super::wave::Whole;
 use crate::rare::jp2::block::{near, window, FIRST, INNER, LAST, MORE, RUN, SIGNS, STATES, TOP, BOTTOM, UNIFORM, ZERO};
 
 /// A block's side at most.
@@ -23,6 +24,9 @@ const SYMBOLS: usize = 1 << 14;
 const BYTES: usize = 1 << 15;
 /// Bits kept below a coefficient of the 9/7 wavelet, to measure what is lost.
 pub const FINE: u32 = 6;
+/// Bit planes there is room for. (16 bits without loss, their colours mixed,
+/// have 19 at most.)
+const PLANES: usize = 32;
 
 /// Up to where a block may be cut off, and what that gives.
 #[derive(Clone, Copy, Debug)]
@@ -204,10 +208,11 @@ fn transpose(x: u64) -> u64 {
 pub struct Encoder {
     /// The coefficients' sizes, in rows of `SIDE`.
     size: [u16; SIDE * SIDE],
-    /// The same with `FINE` bits more, where that matters.
+    /// The same with `FINE` bits more, where that matters; those of 16 bits
+    /// without loss, as they are.
     fine: [u32; SIDE * SIDE],
     /// Each bit plane as boards.
-    planes: [[u64; BOARDS]; 16],
+    planes: [[u64; BOARDS]; PLANES],
     minus: [u64; BOARDS],
     significant: [u64; ROOM],
     negative: [u64; ROOM],
@@ -225,7 +230,7 @@ impl Encoder {
     /// None: no memory.
     pub fn new() -> Option<Box<Encoder>> {
         let mut cuts = Vec::new();
-        cuts.try_reserve_exact(3 * 16).ok()?;
+        cuts.try_reserve_exact(3 * PLANES).ok()?;
         let layout = std::alloc::Layout::new::<Encoder>();
         // SAFETY: the size is not 0; every field but `cuts` is made of
         // numbers for which all bits 0 is a value, and `cuts` is written
@@ -243,16 +248,28 @@ impl Encoder {
     /// Takes the coefficients of a block; rows are `stride` apart. Gives the
     /// number of its bit planes.
     #[inline(always)]
-    pub fn take_exact(&mut self, from: &[i16], stride: usize, w: usize, h: usize) -> u32 {
+    pub fn take_exact<T: Whole>(&mut self, from: &[T], stride: usize, w: usize, h: usize) -> u32 {
+        let negative = |y: usize, x: usize| from[y * stride + x].minus() as u64;
+        if T::DEEP {
+            let mut most = 0;
+            for y in 0..h {
+                let (from, to) = (&from[y * stride..][..w], &mut self.fine[y * SIDE..][..w]);
+                for (to, &v) in to.iter_mut().zip(from) {
+                    *to = v.size();
+                    most |= *to;
+                }
+            }
+            return self.board::<true>(w, h, most, negative);
+        }
         let mut most = 0;
         for y in 0..h {
             let (from, to) = (&from[y * stride..][..w], &mut self.size[y * SIDE..][..w]);
             for (to, &v) in to.iter_mut().zip(from) {
-                *to = v.unsigned_abs();
+                *to = v.size() as u16;
                 most |= *to;
             }
         }
-        self.board(w, h, most, |y, x| (from[y * stride + x] < 0) as u64)
+        self.board::<false>(w, h, most as u32, negative)
     }
 
     /// The same for the 9/7 wavelet; `scale`: `1 << FINE` by the quantiser's step.
@@ -269,13 +286,14 @@ impl Encoder {
                 most |= *size;
             }
         }
-        self.board(w, h, most, |y, x| (from[y * stride + x] < 0.0) as u64)
+        self.board::<false>(w, h, most as u32, |y, x| (from[y * stride + x] < 0.0) as u64)
     }
 
+    /// The boards of the block taken; `DEEP`: its sizes are in `fine`, of 24 bits at most.
     #[inline(always)]
-    fn board(&mut self, w: usize, h: usize, most: u16, negative: impl Fn(usize, usize) -> u64) -> u32 {
+    fn board<const DEEP: bool>(&mut self, w: usize, h: usize, most: u32, negative: impl Fn(usize, usize) -> u64) -> u32 {
         self.shape = Shape { w, h, across: w.div_ceil(8), stripes: h.div_ceil(4) };
-        let planes = 16 - most.leading_zeros();
+        let planes = 32 - most.leading_zeros();
         if planes == 0 {
             return 0;
         }
@@ -283,25 +301,33 @@ impl Encoder {
             for board in 0..self.shape.across {
                 let at = stripe * 8 + board;
                 let mut minus = 0;
-                let mut rows = [[0u64; 2]; 4];
+                let mut rows = [[0u64; 3]; 4];
                 for y in 0..(h - stripe * 4).min(4) {
                     let columns = (w - board * 8).min(8);
                     let first = (stripe * 4 + y) * SIDE + board * 8;
-                    let eight: [u16; 8] = self.size[first..first + 8].try_into().unwrap();
-                    let (mut low, mut high, mut signs) = (0, 0, 0);
-                    for x in 0..8 {
-                        low |= (eight[x] as u64 & 255) << (8 * x);
-                        high |= (eight[x] as u64 >> 8) << (8 * x);
+                    let (mut low, mut high, mut top, mut signs) = (0, 0, 0, 0);
+                    if DEEP {
+                        for (x, &v) in self.fine[first..first + 8].iter().enumerate() {
+                            low |= (v as u64 & 255) << (8 * x);
+                            high |= (v as u64 >> 8 & 255) << (8 * x);
+                            top |= (v as u64 >> 16 & 255) << (8 * x);
+                        }
+                    } else {
+                        let eight: [u16; 8] = self.size[first..first + 8].try_into().unwrap();
+                        for x in 0..8 {
+                            low |= (eight[x] as u64 & 255) << (8 * x);
+                            high |= (eight[x] as u64 >> 8) << (8 * x);
+                        }
                     }
                     for x in 0..columns {
                         signs |= negative(stripe * 4 + y, board * 8 + x) << x;
                     }
                     let within = if columns < 8 { (1 << (8 * columns)) - 1 } else { !0 };
-                    rows[y] = [transpose(low & within), transpose(high & within)];
+                    rows[y] = [transpose(low & within), transpose(high & within), if DEEP { transpose(top & within) } else { 0 }];
                     minus |= SPREAD[signs as usize] << y;
                 }
                 self.minus[at] = minus;
-                for (p, plane) in self.planes[..planes as usize].iter_mut().enumerate() {
+                for (p, plane) in self.planes[..(planes as usize).min(if DEEP { 24 } else { 16 })].iter_mut().enumerate() {
                     let mut all = 0;
                     for (y, row) in rows.iter().enumerate() {
                         all |= SPREAD[(row[p / 8] >> (p % 8 * 8)) as usize & 255] << y;
@@ -376,7 +402,7 @@ impl Encoder {
         let mut gain = 0.0;
         let mut passes = 0;
         // The coder after each pass.
-        let mut stands = [(Mq::START, 0); 3 * 16];
+        let mut stands = [(Mq::START, 0); 3 * PLANES];
         for plane in (last..planes).rev() {
             for pass in if plane == planes - 1 { 2..3 } else { 0..3 } {
                 let (count, gained) = match pass {
@@ -449,7 +475,7 @@ impl Encoder {
                     continue;
                 }
                 let mut all = todo;
-                let (bits, minus) = (self.planes[plane as usize & 15][own], self.minus[own]);
+                let (bits, minus) = (self.planes[plane as usize & PLANES - 1][own], self.minus[own]);
                 while todo != 0 {
                     let i = todo.trailing_zeros() as usize;
                     todo &= todo - 1;
@@ -492,7 +518,7 @@ impl Encoder {
                 let again = self.refined[own];
                 self.refined[own] = again | todo;
                 let near = near(s) & !again;
-                let bits = self.planes[plane as usize & 15][own];
+                let bits = self.planes[plane as usize & PLANES - 1][own];
                 while todo != 0 {
                     let i = todo.trailing_zeros() as usize;
                     todo &= todo - 1;
@@ -524,7 +550,7 @@ impl Encoder {
                 if done == !0 {
                     continue;
                 }
-                let (bits, minus) = (self.planes[plane as usize & 15][own], self.minus[own]);
+                let (bits, minus) = (self.planes[plane as usize & PLANES - 1][own], self.minus[own]);
                 // One bit for each column that is a run; of such a column
                 // only that bit is in `todo`.
                 let busy = done | near(s);
@@ -689,13 +715,21 @@ mod tests {
     /// Every block comes back as it was, through the reader's decoder.
     #[test]
     fn blocks_come_back() {
+        there_and_back(15, |v| v, |v| v as i16);
+        // Of 16 bits' numbers.
+        there_and_back(15, |v| v as i32, |v| v as i16);
+        there_and_back(15, |v| v as i32 * 31, |v| (v / 31) as i16);
+    }
+
+    fn there_and_back<T: Whole>(bits: u32, to: impl Fn(i16) -> T, back: impl Fn(i32) -> i16) {
         let mut encoder = Encoder::new().unwrap();
         let mut decoder = Decoder::new().unwrap();
         for seed in 1..400u64 {
             let (w, h) = if seed % 3 == 0 { (64, 64) } else { (1 + seed as usize * 7 % 64, 1 + seed as usize * 13 % 64) };
-            let (orient, most) = (seed as usize % 4, seed as u32 % 15);
+            let (orient, most) = (seed as usize % 4, seed as u32 % bits);
             let from = coefficients(seed, most, seed % 8);
-            let planes = encoder.take_exact(&from, SIDE, w, h);
+            let numbers: Vec<T> = from.iter().map(|&v| to(v)).collect();
+            let planes = encoder.take_exact(&numbers, SIDE, w, h);
             assert!(encoder.encode::<false>(orient, planes, 0));
             let end = encoder.cuts.last().copied().unwrap_or(Cut { passes: 0, bytes: 0, gain: 0.0 });
             assert_eq!(end.passes, (planes * 3).saturating_sub(2));
@@ -709,8 +743,8 @@ mod tests {
             let whole = encoder.bytes(end.bytes).to_vec();
             for (y, row) in show(end.passes, &whole).iter().enumerate() {
                 for (x, &v) in row.iter().enumerate() {
-                    let size = ((v & !(1 << 31)) / 2) as i16;
-                    let got = if v >> 31 != 0 { -size } else { size };
+                    let size = ((v & !(1 << 31)) / 2) as i32;
+                    let got = back(if v >> 31 != 0 { -size } else { size });
                     assert_eq!(got, from[y * SIDE + x], "block {seed}, {w} x {h}, at {x}, {y}");
                 }
             }

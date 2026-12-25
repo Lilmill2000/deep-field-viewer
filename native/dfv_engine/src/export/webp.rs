@@ -14,6 +14,10 @@
 //!
 //! Without loss libwebp has the whole picture; most of its steps are done by
 //! every thread (`third_party/shim/webp_lossless.c`).
+//!
+//! Of RGBA (the rich road) the opacity is kept as it is: without loss with the
+//! colours, also those that nobody sees; with loss in a chunk of its own,
+//! which that encoder makes too (`opacity`).
 
 use std::ffi::{c_int, c_void};
 use std::fs::File;
@@ -196,13 +200,14 @@ pub(super) fn encode(
         return Err(gave_up(settings.lossless, 0));
     }
     let (w, h) = (pixels.width(), pixels.height());
+    let alpha = pixels.shape().channels == 4;
     if !(1..=16383).contains(&w) || !(1..=16383).contains(&h) {
         return Err(gave_up(settings.lossless, 0));
     }
     let mut head = Vec::new();
     head.extend_from_slice(b"RIFF\0\0\0\0WEBPVP8X\x0A\0\0\0");
     let has = |it: bool, flag: u8| if it { flag } else { 0 };
-    head.extend_from_slice(&[0x08 | has(tags.icc.is_some(), 0x20) | has(tags.meta.xmp.is_some(), 0x04), 0, 0, 0]);
+    head.extend_from_slice(&[0x08 | has(tags.icc.is_some(), 0x20) | has(alpha, 0x10) | has(tags.meta.xmp.is_some(), 0x04), 0, 0, 0]);
     head.extend_from_slice(&(w - 1).to_le_bytes()[..3]);
     head.extend_from_slice(&(h - 1).to_le_bytes()[..3]);
     if let Some(icc) = tags.icc {
@@ -211,10 +216,13 @@ pub(super) fn encode(
         head.extend_from_slice(icc);
         head.resize(head.len().next_multiple_of(2), 0);
     }
-    let chunk = head.len() as u64;
+    let mut chunk = head.len() as u64;
     out.write_all(&head).map_err(Stop::Io)?;
     let size = if settings.lossless {
         lossless(out, pixels, settings, threads, cancel, told)?
+    } else if alpha {
+        chunk += opacity(out, pixels, settings, threads, cancel, &|x| told(OPACITY * x))?;
+        lossy(out, pixels, settings, threads, cancel, &|x| told(OPACITY + (1.0 - OPACITY) * x))?
     } else {
         lossy(out, pixels, settings, threads, cancel, told)?
     };
@@ -371,7 +379,8 @@ fn lossy(out: &mut dyn Out, pixels: &dyn Source, settings: Settings, threads: us
             let done = unsafe {
                 let (y, uv) = (planes.at(y0 * w), luma + y0 / 2 * half);
                 let (u, v) = (planes.at(uv), planes.at(uv + chroma));
-                dfv_webp_yuv(rgb.as_ptr(), pixels.stride(), w as c_int, (y1 - y0) as c_int, y, u, v, w as c_int, half as c_int)
+                let step = pixels.shape().channels as c_int;
+                dfv_webp_yuv(rgb.as_ptr(), step, pixels.stride(), w as c_int, (y1 - y0) as c_int, y, u, v, w as c_int, half as c_int)
             };
             pixels.read(y0 as u32, y1 as u32);
             if done == 0 {
@@ -746,8 +755,18 @@ fn lossless(out: &mut dyn Out, pixels: &dyn Source, settings: Settings, threads:
         let (y0, y1) = rows(k);
         pixels.need(y0 as u32, y1 as u32)?;
         let rgb = pixels.rows(y0 as u32, y1 as u32);
-        // SAFETY: the block's own rows.
-        unsafe { dfv_webp_argb(rgb.as_ptr(), pixels.stride(), w as c_int, (y1 - y0) as c_int, packed.at(y0 * w)) };
+        if pixels.shape().channels == 4 {
+            for (y, row) in (y0..y1).zip(rgb.chunks(pixels.stride())) {
+                // SAFETY: the block's own rows.
+                let to = unsafe { std::slice::from_raw_parts_mut(packed.at(y * w), w) };
+                for (to, p) in to.iter_mut().zip(row.chunks_exact(4)) {
+                    *to = u32::from_be_bytes([p[3], p[0], p[1], p[2]]);
+                }
+            }
+        } else {
+            // SAFETY: the block's own rows.
+            unsafe { dfv_webp_argb(rgb.as_ptr(), pixels.stride(), w as c_int, (y1 - y0) as c_int, packed.at(y0 * w)) };
+        }
         pixels.read(y0 as u32, y1 as u32);
         Ok(())
     };
@@ -759,8 +778,8 @@ fn lossless(out: &mut dyn Out, pixels: &dyn Source, settings: Settings, threads:
     let mut to = Sink { out, size: 0, chunk: 0, error: None, cancel, told };
     // SAFETY: `w` x `h` pixels, and a `Sink` that is there until this returns.
     let error = unsafe {
-        let user = &raw mut to as *mut c_void;
-        dfv_webp_lossless(argb.as_mut_ptr(), w as c_int, h as c_int, settings.quality, settings.method, sink, go_on, user, spread, threads as c_int)
+        let (user, cover) = (&raw mut to as *mut c_void, pixels.shape().channels == 4);
+        dfv_webp_lossless(argb.as_mut_ptr(), w as c_int, h as c_int, cover as c_int, settings.quality, settings.method, sink, go_on, user, spread, threads as c_int)
     };
     if is_cancelled(cancel) {
         return Err(Stop::Cancelled);
@@ -773,6 +792,52 @@ fn lossless(out: &mut dyn Out, pixels: &dyn Source, settings: Settings, threads:
         return Err(gave_up(true, error));
     }
     Ok(size)
+}
+
+/// What of a save with loss its opacity takes.
+const OPACITY: f64 = 0.5;
+
+/// The `ALPH` chunk of a picture with loss, whose opacity has none; returns its
+/// size with its header.
+fn opacity(out: &mut dyn Out, pixels: &dyn Source, settings: Settings, threads: usize, cancel: &AtomicI32, told: Told) -> Result<u64, Stop> {
+    let (w, h) = (pixels.width() as usize, pixels.height() as usize);
+    let threads = threads.clamp(1, 1 + w * h / (1 << 18));
+    let mut plane: Vec<u8> = room(w * h).ok_or_else(no_memory)?;
+    let rows = Shared(plane.as_mut_ptr());
+    work::spread(h, threads, |y| {
+        let row = pixels.rows(y as u32, y as u32 + 1);
+        // SAFETY: each row once.
+        let to = unsafe { std::slice::from_raw_parts_mut(rows.at(y * w), w) };
+        to.iter_mut().zip(row.chunks_exact(4)).for_each(|(to, p)| *to = p[3]);
+    });
+    let mut argb: Vec<u32> = room(w * h).ok_or_else(no_memory)?;
+    let mut to = Sink { out, size: 0, chunk: 0, error: None, cancel, told };
+    let (mut filter, mut packed, mut size) = (0, null_mut(), 0);
+    // SAFETY: both have `w` x `h`, and the `Sink` is there until this returns.
+    let error = unsafe {
+        let (user, m) = (&raw mut to as *mut c_void, settings.method);
+        let (a, argb) = (plane.as_mut_ptr(), argb.as_mut_ptr());
+        dfv_webp_alpha(a, argb, w as c_int, h as c_int, m, go_on, user, spread, threads as c_int, &mut filter, &mut packed, &mut size)
+    };
+    // (Lets go of it.)
+    let packed = Part { begins: 0, ends: 0, buf: packed, doubled: 0 };
+    if is_cancelled(cancel) {
+        return Err(Stop::Cancelled);
+    }
+    if error != 0 {
+        return Err(gave_up(false, error));
+    }
+    let (packing, data) = if size < plane.len() {
+        // SAFETY: as it was given.
+        (1, unsafe { std::slice::from_raw_parts(packed.buf, size) })
+    } else {
+        (0, &plane[..])
+    };
+    let head = (1 + data.len() as u32).to_le_bytes();
+    for part in [b"ALPH", &head[..], &[packing | (filter as u8) << 2], data, &[0][..(1 + data.len()) % 2]] {
+        out.write_all(part).map_err(Stop::Io)?;
+    }
+    Ok(8 + (1 + data.len() as u64).next_multiple_of(2))
 }
 
 #[cfg(test)]

@@ -1082,7 +1082,7 @@ fn held_to_a_level_every_library_does_the_same_work() {
         assert_eq!(held, [3, 3, 3, 3, 3], "DFV_SIM_CPU=avx2 did not reach every library");
     }
     let sse41 = child(&dir, "sse41");
-    // libaom's sum of differences has no SSE4.1 version.
+    // libaom's variance has no SSE4.1 version.
     assert_eq!(sse41, [2, 2, 2, 1, 2], "DFV_SIM_CPU=sse41 did not reach every library");
     let sse2 = child(&dir, "sse2");
     assert_eq!(sse2, [1, 1, 1, 1, 1], "DFV_SIM_CPU=sse2 did not reach every library");

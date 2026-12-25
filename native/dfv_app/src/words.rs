@@ -354,6 +354,11 @@ pub fn couldnt_save(name: &str, words: &str) -> String {
 {words}")
 }
 
+/// Nothing can be saved in the folder.
+pub fn no_folder(folder: &str, why: &str) -> String {
+    format!("Can't save into the folder {folder} ({why}).")
+}
+
 /// `decode --raw` refuses to write over the picture it reads (§7.1; a usage error).
 pub fn decode_over_picture() -> String {
     "decode --raw would write over the picture itself".into()
@@ -374,8 +379,11 @@ pub fn note(text: &str) -> String {
 
 /// `convert` of a file of several pages, without `--page`.
 pub fn one_page_of(pages: dfv_engine::how::Count) -> String {
-    format!("The file has {pages} pages, and the first is saved. --page saves another.")
+    format!("The file has {pages} pages, and the first is saved.{ANOTHER_PAGE}")
 }
+
+/// (Left out in the window.)
+pub const ANOTHER_PAGE: &str = " --page saves another.";
 
 /// A.4, for `decode` and `info`.
 pub const CANCELLED: &str = "Cancelled.";
@@ -533,6 +541,7 @@ pub fn note_lost_of_many(lost: Lost, n: usize) -> String {
         Lost::Depth(bits, to) => format!("{n} with more bits per channel (up to {bits}) {are} saved with {to}."),
         Lost::Floats(_) => format!("{n} of floats {are} saved with 16 bits per channel; what is brighter than white becomes white."),
         Lost::Scaled(_) => format!("{n} of floats {are} saved with 16 bits per channel, on the scale that shows them."),
+        Lost::Shared(bits) => format!("{n} with more bits per channel (up to {bits}): Radiance HDR keeps about 8 bits of detail in each colour."),
         Lost::Transparency => format!("{n} with transparency: what can be seen through becomes white."),
         Lost::Half => format!("{n} with transparency {are} saved with each pixel either seen through or not."),
         Lost::Details(..) => format!("{} ({n})", lost.words()),

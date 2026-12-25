@@ -69,6 +69,7 @@ use crate::{messages, sane_ppi, RAM_SHARE};
 
 pub use colour_plan::Colour;
 use colour_plan::{colour_plan, srgb_profile_bytes, Embed};
+pub use details::places;
 use details::Details;
 use extra::{Colours, Page, Pixels};
 use follow::Source;
@@ -78,7 +79,7 @@ use jpeg::Stop;
 use made::{Made, Maker, Whole};
 use progress::{Stage, Told};
 pub use progress::Progress;
-pub use rich::{keeps_line, loses, memory, Lost, Memory, Why};
+pub use rich::{keeps, keeps_line, loses, memory, Given, Lost, Memory, Why};
 use webp::Tags;
 
 /// The formats written by a file of their own here, from rows as they come
@@ -713,9 +714,16 @@ pub fn save(store: &Arc<Store>, req: &Request, out: &Path, cancel: &AtomicI32) -
     // (Before a long load.)
     asked_for(h, req)?;
     store.scratch_beside(dirname(&long_path(out)));
-    if let Some(saved) = rich::save(store, false, req, out, cancel, None) {
+    let mut short = false;
+    if let Some(saved) = rich::save(store, false, req, out, cancel, None, &mut short) {
         return saved;
     }
+    whole_or_by_parts(store, req, out, cancel).map(|saved| rich::told_why(saved, h, req, short))
+}
+
+/// `save` on the plain road.
+fn whole_or_by_parts(store: &Arc<Store>, req: &Request, out: &Path, cancel: &AtomicI32) -> Result<Saved, Refusal> {
+    let h = store.header();
     if store.on_disk() || reduced::small_part(h, req) {
         if let Some(saved) = reduced::by_parts(store, req, out, cancel) {
             return saved;
@@ -793,12 +801,13 @@ pub fn export(store: &Store, frame: &Frame, req: &Request, out: &Path, cancel: &
     }
     // (A picture that its load warned of is saved as it is shown.)
     let loading = Stage::all(req.progress.as_deref()).upto(0.2);
-    if rich::wanted(h, req) && wait_for_load(store, cancel, loading).is_ok() && store.status().warning().is_none() {
-        if let Some(saved) = rich::save(store, true, req, out, cancel, None) {
+    let mut short = false;
+    if rich::wanted(h, req) && wait_for_load(store, cancel, loading).is_ok() && !store.flawed() {
+        if let Some(saved) = rich::save(store, true, req, out, cancel, None, &mut short) {
             return saved;
         }
     }
-    plain(store, frame, req, out, cancel)
+    plain(store, frame, req, out, cancel).map(|saved| rich::told_why(saved, h, req, short))
 }
 
 /// `export` on the plain road: 8-bit RGB.
@@ -862,7 +871,7 @@ impl Job<'_> {
         let size = (self.out_w, self.out_h) == (h.width, h.height);
         if !(req.fmt.key == "pdf" && h.kind == Kind::Jpeg && size && s.whole(h))
             || s.convert
-            || req.quality.is_some()
+            || req.quality.is_some() && !req.lossless // (without loss it says nothing)
             || req.dump_pixels.is_some()
             || store.status().warning().is_some()
         {

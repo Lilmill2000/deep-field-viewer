@@ -975,18 +975,18 @@ fn crafted_files() {
         start.elapsed()
     }
     for (name, kind, file) in blocks::crafted() {
-        // (Reading the boxes is isobmff's, and a file that is shown pays for it
-        // anyway: measured before and after, as busy as the machine is then.)
-        let boxes = || if kind == Kind::Heif { timed(|| assert!(dfv_engine::isobmff::Heif::parse(&file).is_ok())) } else { Duration::ZERO };
+        // (Reading the boxes is isobmff's, and a file that is shown pays for it anyway.)
+        let boxes = match kind {
+            Kind::Heif => (0..20).map(|_| timed(|| assert!(dfv_engine::isobmff::Heif::parse(&file).is_ok()))).min().unwrap(),
+            _ => Duration::ZERO,
+        };
         let (mut held, mut found) = (0, Meta::NONE);
         tries::within(name, Duration::from_millis(50), 1, || {
-            let before = boxes();
             let time = timed(|| {
                 let (meta, largest, most) = counted(|| Meta::read(kind, &file));
                 assert!(largest <= MAX_BLOCK, "{name}: a request for {largest} bytes");
                 (held, found) = (most, meta);
             });
-            let boxes = before.min(boxes());
             let own = time.saturating_sub(boxes);
             println!("{name:44} {:>9} bytes in {own:.1?} and its boxes in {boxes:.1?}, {:>5} KB held", file.len(), held >> 10);
             Some(own)

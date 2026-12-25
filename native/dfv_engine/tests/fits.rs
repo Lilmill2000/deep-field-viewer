@@ -195,3 +195,48 @@ fn a_huge_rice_tile_short_of_memory_is_a_memory_error() {
         "RESULT err Memory There wasn't enough free memory to read this picture. Close other programs to free memory and open it again."
     );
 }
+
+/// The brightness scale is the same on however many threads it is measured
+/// (P6-N4), with values that are none and without any that is one.
+#[test]
+fn the_scale_does_not_depend_on_the_threads() {
+    let (w, h) = (1003usize, 907usize);
+    let bits = |i: usize| (i as u32).wrapping_mul(0x9E37_79B9) >> 8;
+    let float = |i: usize| match i % 97 {
+        0 => f32::NAN,
+        1 => f32::NEG_INFINITY,
+        _ => (bits(i) as f32 / 1e6).exp() - 1e5,
+    };
+    let path = std::env::temp_dir().join(format!("dfv_fits_threads_{}.fits", std::process::id()));
+    let whole = |i: usize| if i % 89 == 0 { -7 } else { (bits(i) >> (i % 11)) as i64 };
+    let kinds: [(i32, &dyn Fn(usize) -> Vec<u8>); 6] = [
+        (16, &|i| (whole(i) as i16).to_be_bytes().to_vec()),
+        (32, &|i| (whole(i) as i32).to_be_bytes().to_vec()),
+        (64, &|i| (whole(i) - (1 << 62)).to_be_bytes().to_vec()),
+        (-32, &|i| float(i).to_be_bytes().to_vec()),
+        (-64, &|i| (float(i) as f64).to_be_bytes().to_vec()),
+        (16, &|_| (-7i16).to_be_bytes().to_vec()),
+    ];
+    for (bitpix, number) in kinds {
+        for planes in [1, 3] {
+            let mut cards = vec![format!("{:<8}= {:>20}", "SIMPLE", "T"), format!("{:<8}= {bitpix:>20}", "BITPIX"), format!("{:<8}= {:>20}", "NAXIS", 3)];
+            cards.extend([(1, w), (2, h), (3, planes)].map(|(i, n)| format!("NAXIS{i}  = {n:>20}")));
+            if bitpix > 0 {
+                cards.push(format!("{:<8}= {:>20}", "BLANK", if bitpix == 64 { -7 - (1i64 << 62) } else { -7 }));
+            }
+            cards.push("END".into());
+            let mut file: Vec<u8> = cards.iter().flat_map(|c| format!("{c:<80}").into_bytes()).collect();
+            file.resize(2880, b' ');
+            file.extend((0..w * h * planes).flat_map(number));
+            file.resize(file.len().next_multiple_of(2880), 0);
+            std::fs::write(&path, &file).unwrap();
+            let [alone, more] = [1, 8].map(|workers| {
+                let store = Store::open(&path, Budget { ram: 4 << 30, workers }).unwrap();
+                let (mut frame, _) = store.load_frame().unwrap();
+                frame.rows().to_vec()
+            });
+            assert!(alone == more, "{bitpix}, {planes} planes");
+        }
+    }
+    std::fs::remove_file(&path).unwrap();
+}

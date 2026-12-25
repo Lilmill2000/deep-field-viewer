@@ -22,6 +22,8 @@ use crate::viewer::colour::Screen;
 use crate::viewer::os::{self, Answer, Ask, Cursor, Key, Mods, Pointer, Second, Win};
 use crate::viewer::placement;
 use crate::viewer::render::{BackBuffer, Rect};
+use crate::viewer::ui::access::{Asked, Parts};
+use crate::viewer::ui::Id;
 use crate::viewer::view::View;
 use crate::viewer::words::Act;
 
@@ -285,6 +287,18 @@ pub trait Tool {
     /// What window.ini is to keep of it, asked when it goes or the window does.
     fn settings(&self) -> Vec<Section> {
         Vec::new()
+    }
+
+    /// What it shows, for a screen reader: asked only while one listens. (Of a `Host`,
+    /// `Host::parts`.) `parts.of` and `parts.inside` are set.
+    fn parts(&self, parts: &mut Parts) {
+        let _ = parts;
+    }
+
+    /// A reader wants `what` done with control `id` of those: it does what a click or
+    /// the keys do (of a `Host`, it hears `Event::Asked`).
+    fn asked(&mut self, id: Id, what: Asked, desk: &mut Desk) {
+        let _ = (id, what, desk);
     }
 
     /// For the test pipe: how it stands and where its controls are, as JSON.

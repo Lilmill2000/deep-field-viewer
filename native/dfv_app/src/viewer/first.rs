@@ -42,6 +42,7 @@ use super::colour::Screen;
 use super::opener::Opener;
 use super::os::{Msg, Win};
 use super::render::{self, BackBuffer, Layout, CANVAS, WINDOW};
+use super::ui::style;
 use super::view::{level_for, Geom, View};
 
 /// How the window is shown (`DFV_SHOW`).
@@ -182,6 +183,15 @@ pub struct Target {
     pub w: i32,
     pub h: i32,
     pub dpi: u32,
+    /// The strips' own dpi and colour, as the user has set them.
+    pub strips: (u32, [u8; 3]),
+}
+
+impl Target {
+    /// Asked on the window's thread, which knows what the user has set.
+    pub fn new(w: i32, h: i32, dpi: u32) -> Target {
+        Target { w, h, dpi, strips: (style::strip_dpi(w, dpi), style::strips(WINDOW)) }
+    }
 }
 
 /// A first frame drawn off the window's thread.
@@ -469,10 +479,11 @@ pub struct Blank {
 
 impl Blank {
     pub fn new(target: Target) -> Option<Blank> {
-        let layout = Layout::new(target.w, target.h, target.dpi);
+        let (dpi, colour) = target.strips;
+        let layout = Layout::new(target.w, target.h, dpi);
         let mut buf = BackBuffer::new(target.w, target.h)?;
-        buf.fill(layout.toolbar, WINDOW);
-        buf.fill(layout.status, WINDOW);
+        buf.fill(layout.toolbar, colour);
+        buf.fill(layout.status, colour);
         buf.fill(layout.canvas, CANVAS);
         Some(Blank { layout, buf })
     }
@@ -586,8 +597,8 @@ mod tests {
         let win = Win::open((900, 641), 96);
         opener.set_hold(true);
         opener.want(dir.join("1.tif"));
-        let f = start(opener, Target { w: 900, h: 641, dpi: 96 }, win, Instant::now(), 1e6).unwrap();
-        let to = Target { w: 700, h: 500, dpi: 144 };
+        let f = start(opener, Target::new(900, 641, 96), win, Instant::now(), 1e6).unwrap();
+        let to = Target::new(700, 500, 144);
         f.aim(to);
         opener.set_hold(false);
         let end = Instant::now() + Duration::from_secs(20);

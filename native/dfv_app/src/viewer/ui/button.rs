@@ -41,7 +41,8 @@ pub fn key(tree: &mut Tree, id: Id, key: Key, mods: Mods, repeat: bool) -> Optio
     }
 }
 
-fn act(tree: &mut Tree, id: Id) -> Option<Change> {
+/// It is clicked.
+pub(super) fn act(tree: &mut Tree, id: Id) -> Option<Change> {
     let i = tree.index(id)?;
     match &mut tree.nodes[i].control {
         Control::Button => Some(Change::Pressed(id)),

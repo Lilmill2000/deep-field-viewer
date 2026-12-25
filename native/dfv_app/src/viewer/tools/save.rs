@@ -50,7 +50,7 @@ use super::cropbox::CropBox;
 use super::dialog::Dialog;
 use super::model::{offered, Mode, Model, Output};
 use super::slot::{Desk, News, Outside, Progress, StandIn, Told, Took};
-use super::{options, words};
+use super::{options, pages, words};
 use crate::viewer::cache::Cache;
 use crate::viewer::folder::READ_EXTS;
 use crate::viewer::os::{self, Answer, Ask, Buttons, Filter, Msg, Win};
@@ -428,7 +428,7 @@ impl Saver {
         };
         plan.job.req = request(model, crop, &out);
         plan.print = crop.is_some() && model.mode == Mode::Print;
-        let name = format!("{}{}", model.name(&plan.job.store.header().path, crop, &out), model.format.ext);
+        let name = format!("{}{}", model.name(&pages::name(&plan.job.store), crop, &out), model.format.ext);
         self.where_to(plan, words::EXPORT_TITLE, name, vec![model.format], 0, desk);
     }
 
@@ -437,7 +437,7 @@ impl Saver {
         let Some(plan) = self.plan(Kind::SaveAs, model.save_as, desk) else { return };
         let formats = (self.formats)();
         let chosen = formats.iter().position(|f| f.key == model.save_as.key).unwrap_or(0);
-        let stem = plan.job.store.header().path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let stem = pages::name(&plan.job.store).file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let name = stem + formats[chosen].ext;
         self.where_to(plan, words::SAVE_AS_TITLE, name, formats, chosen, desk);
     }
@@ -844,7 +844,7 @@ pub fn request(model: &Model, crop: Option<&CropBox>, out: &Output) -> Request {
 }
 
 /// A quality other than the format's own.
-fn wished(format: &SaveFormat, quality: u8) -> Option<u8> {
+pub(super) fn wished(format: &SaveFormat, quality: u8) -> Option<u8> {
     Some(quality).filter(|&q| format.quality != 0 && q != format.quality)
 }
 

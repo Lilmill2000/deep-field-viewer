@@ -6,7 +6,7 @@
 //! | kind | Python's readers | here |
 //! |---|---|---|
 //! | jpegxr | imagecodecs (WIC for 8-bit RGB, else jxrlib), WIC | `jxr.rs`: jxr-native, on Windows its own codec too; Python's channel rules |
-//! | jpegls | imagecodecs | `crate::jls`, once it is built (F13) |
+//! | jpegls | imagecodecs (CharLS) | `crate::jls`: a plan of its own, decoded at load |
 //! | dds | imagecodecs (bcdec), Pillow | `dds.rs`: bcdec's BC1-BC5 and Pillow's uncompressed layouts, ported |
 //! | exr | imagecodecs (OpenEXR) | `exr.rs`: the `exr` crate, Python's channel choice |
 //! | rgbe | imagecodecs | `rgbe.rs` |
@@ -76,6 +76,8 @@ pub struct Got {
     pub via: Option<&'static str>,
     pub icc: Option<Vec<u8>>,
     pub warning: Option<String>,
+    /// What is to be known of a sound file (`Header::note`): not a flaw in it.
+    pub note: Option<String>,
     /// `Decoded.bits`, when the pixels no longer show it (CMYK brought to RGB).
     pub bits: Option<u8>,
     /// `Header::pages`.
@@ -84,7 +86,7 @@ pub struct Got {
 
 impl Got {
     pub fn new(array: Array) -> Got {
-        Got { array, later: None, tone: Tone::default(), kind: None, via: None, icc: None, warning: None, bits: None, pages: 1 }
+        Got { array, later: None, tone: Tone::default(), kind: None, via: None, icc: None, warning: None, note: None, bits: None, pages: 1 }
     }
 }
 
@@ -106,8 +108,7 @@ pub fn reads(kind: Kind) -> bool {
         kind,
         Kind::Dds | Kind::Exr | Kind::Rgbe | Kind::Psd | Kind::Pfm | Kind::Pam | Kind::Ico | Kind::Cur | Kind::Pcx
     ) || (kind == Kind::JpegXr && jxr::READY)
-        || (kind == Kind::JpegLs && jls::READY)
-        || kind == Kind::Jpeg2k
+        || matches!(kind, Kind::JpegLs | Kind::Jpeg2k)
         || legacy::ready(kind)
         || more::ready(kind)
 }
@@ -139,6 +140,9 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<(He
     if kind == Kind::Jpeg2k {
         return jp2::plan(header, budget).map(Some);
     }
+    if kind == Kind::JpegLs {
+        return jls::plan(header, budget).map(Some);
+    }
     if kind == Kind::JpegXr {
         // (8-bit colour at the load; the rest is an array, as below.)
         header = match jxr::straight(header, budget)? {
@@ -157,7 +161,6 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<(He
     let d: &[u8] = &data;
     let readers: Vec<Reader<'_>> = match kind {
         Kind::JpegXr => jxr::readers(d, budget),
-        Kind::JpegLs => vec![("this viewer's JPEG-LS reader", Box::new(|| jls::read(d, budget)))],
         Kind::Dds => vec![
             ("imagecodecs", Box::new(|| dds::read_codec(d, budget))),
             ("Pillow", Box::new(|| dds::read_pillow(&file, d, budget))),
@@ -202,6 +205,7 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<(He
                 header.more = rich::rare::more(a);
                 header.icc = got.icc;
                 header.pages = got.pages;
+                header.note = got.note;
                 header.band_h = BAND;
                 header.how = format!("{} via {}", got.kind.as_deref().unwrap_or(name), got.via.unwrap_or(label));
                 // The mapping is let go here, but for rows made at the load; an
@@ -260,7 +264,7 @@ impl Whole for ArrayPixels {
                 });
             }
             _ => {
-                let (_, through) = tone::to_rgb8_into(&a, self.tone, out, a.width * 3);
+                let through = tone::to_rgb8_spread(&a, self.tone, out, workers, cancel)?;
                 if matches!(a.channels, 2 | 4) && !through {
                     self.opaque.tell();
                 }

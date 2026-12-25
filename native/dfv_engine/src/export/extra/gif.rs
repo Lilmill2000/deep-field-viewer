@@ -423,20 +423,22 @@ mod tests {
     fn cancel_is_quick_and_leaves_no_file() {
         let data = photo(5000, 3000);
         let part = temp("cancel.part");
-        // Told how many rows are done: always more, all of them at the end.
-        let rows = AtomicU32::new(0);
         let page = Page { threads: 4, ..Page::new(plain(&data, 5000)) };
-        let whole = Instant::now();
-        let more = |n: u32| assert!(rows.fetch_max(n, Ordering::Relaxed) <= n && n <= 3000);
-        save(&part, "gif", &Page { rows_done: &more, ..page }).unwrap();
-        let whole = whole.elapsed();
-        assert_eq!(rows.load(Ordering::Relaxed), 3000);
-        let mut all = Vec::new();
-        for tenth in 0..10 {
+        let whole = || {
+            // Told how many rows are done: always more, all of them at the end.
+            let rows = AtomicU32::new(0);
+            let more = |n: u32| assert!(rows.fetch_max(n, Ordering::Relaxed) <= n && n <= 3000);
+            let started = Instant::now();
+            save(&part, "gif", &Page { rows_done: &more, ..page }).unwrap();
+            let whole = started.elapsed();
+            assert_eq!(rows.load(Ordering::Relaxed), 3000);
+            whole
+        };
+        let stopped = |after: Duration| {
             let cancel = AtomicI32::new(0);
             let took = std::thread::scope(|s| {
                 let job = s.spawn(|| (save(&part, "gif", &Page { cancel: &cancel, ..page }), Instant::now()));
-                std::thread::sleep(whole * tenth / 11);
+                std::thread::sleep(after);
                 let asked = Instant::now();
                 cancel.store(1, Ordering::Relaxed);
                 let (done, at) = job.join().unwrap();
@@ -447,12 +449,21 @@ mod tests {
                 assert!(!part.exists());
                 Some(at.saturating_duration_since(asked))
             });
-            println!("cancelled at {tenth}/11: {took:?}");
-            all.extend(took);
-        }
-        // (Not every one of them: a busy PC may stop any program for longer.)
-        all.sort();
-        assert!(all[all.len() / 2] < Duration::from_millis(50), "{all:?}");
+            println!("cancelled after {after:?}: {took:?}");
+            took
+        };
+        // (The later ones may be over first.)
+        let mark = Duration::from_millis(50);
+        crate::tries::tried("cancelled ten times on the way", 4, || {
+            let whole = whole();
+            let mut all: Vec<Duration> = (0..10).filter_map(|tenth| stopped(whole * tenth / 11)).collect();
+            all.sort();
+            match all.len() {
+                0..=5 => Err(crate::tries::raced(format!("only {} came before the end", all.len()))),
+                n if all[n / 2] < mark => Ok(()),
+                _ => Err(format!("half of them within {mark:?}: {all:?}").into()),
+            }
+        });
         let _ = std::fs::remove_file(&part);
     }
 

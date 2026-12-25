@@ -1,15 +1,13 @@
 //! The rarer formats (PHASE6_DESIGN 6.1, tier 2; P6-F16): which of them are
 //! written, and by whom.
 
-use super::{not_yet, Out, Page};
-use crate::export::Refusal;
-
 pub use super::bits::{wbmp, xbm};
 pub use super::dds::write as dds;
 pub use super::exr::write as exr;
 pub use super::hdr::write as hdr;
 pub use super::icns::write as icns;
 pub use super::ico::pointer as cur;
+pub use super::jls::write as jls;
 pub use super::pcx::write as pcx;
 pub use super::psd::write as psd;
 pub use super::sgi::write as sgi;
@@ -43,11 +41,5 @@ pub const READY: Ready = Ready {
     wbmp: true,
     xbm: true,
     xpm: true,
-    jls: false,
+    jls: true,
 };
-
-/// JPEG-LS waits for a library (row F13).
-pub fn jls(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
-    let _ = (page, out);
-    Err(not_yet("jls"))
-}

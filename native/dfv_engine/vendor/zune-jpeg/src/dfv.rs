@@ -108,8 +108,10 @@ pub trait CoeffRows {
     fn end(&mut self, row: usize) -> bool;
 }
 
-/// Why stage one stopped short of the end.
-const STOPPED: DecodeErrors = DecodeErrors::FormatStatic("stopped by the caller");
+/// Why a decode stopped short of the end: its caller wanted no more of it
+/// ([`CoeffRows::end`], or the `stop` of `dfv_decode_into_unless` and of
+/// `dfv_progressive_coefficients_looking`).
+pub const STOPPED: DecodeErrors = DecodeErrors::FormatStatic("stopped by the caller");
 
 impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// DFV CHANGE (dfv_engine's JPEG-in-TIFF reader, `src/tiff/jpeg.rs`):

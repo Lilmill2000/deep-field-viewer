@@ -11,12 +11,12 @@
 //! takes would still be free with the first one in.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use dfv_engine::{available_ram, RAM_SHARE};
 
-use crate::cmd_decode::cancel_asked;
 use crate::trace;
 
 /// What a picture takes while it is converted.
@@ -46,17 +46,21 @@ struct State {
     waiting: BTreeMap<usize, Share>,
 }
 
-pub struct Gate {
+pub struct Gate<'a> {
     /// `--test-ram`: so much memory, whatever the PC has.
     told: Option<u64>,
+    /// What this process held before, for other things (the viewer's pictures).
+    held: u64,
     cores: usize,
+    /// Other than 0: nobody goes in any more.
+    stop: &'a AtomicI32,
     state: Mutex<State>,
     changed: Condvar,
 }
 
 /// A picture's leave to work; ends when dropped.
 pub struct Pass<'a> {
-    gate: &'a Gate,
+    gate: &'a Gate<'a>,
     share: Share,
     passed: bool,
     /// Others were at work when it went in.
@@ -65,8 +69,8 @@ pub struct Pass<'a> {
     pub memory: u64,
 }
 
-impl Gate {
-    pub fn new(told: Option<u64>, cores: usize) -> Gate {
+impl<'a> Gate<'a> {
+    pub fn new(told: Option<u64>, held: u64, cores: usize, stop: &'a AtomicI32) -> Gate<'a> {
         // (What `DFV_SIM_RAM_MB` leaves free doesn't shrink by what we take.)
         let told = told.or_else(|| std::env::var_os("DFV_SIM_RAM_MB").map(|_| available_ram()));
         let state = State {
@@ -77,7 +81,7 @@ impl Gate {
             working: 0,
             waiting: BTreeMap::new(),
         };
-        Gate { told, cores, state: Mutex::new(state), changed: Condvar::new() }
+        Gate { told, held, cores, stop, state: Mutex::new(state), changed: Condvar::new() }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -93,18 +97,20 @@ impl Gate {
 
     fn ask(&self, s: &mut State) {
         if s.asked.is_none_or(|at| at.elapsed() > Duration::from_millis(20)) {
-            s.memory = self.told.unwrap_or_else(|| available_ram() + trace::memory_now().unwrap_or(0));
+            s.memory = self.told.unwrap_or_else(|| {
+                available_ram() + ours(trace::memory_now().unwrap_or(0), self.held, s.taken.memory)
+            });
             s.asked = Some(Instant::now());
         }
     }
 
     /// Wait for room for `want`. `place`: its place in line, a number of its
-    /// own. None after Ctrl+C.
+    /// own. None once it is to stop.
     pub fn enter(&self, place: usize, want: Share) -> Option<Pass<'_>> {
         let mut s = self.lock();
         s.waiting.insert(place, want);
         loop {
-            let cancelled = cancel_asked();
+            let cancelled = self.stop.load(Ordering::Acquire) != 0;
             let passed = if cancelled { None } else { self.may_enter(&mut s, place, want) };
             if cancelled || passed.is_some() {
                 s.waiting.remove(&place);
@@ -150,6 +156,13 @@ impl Gate {
     }
 }
 
+/// What of the memory this process has `now` is the pictures'. In a process that
+/// `held` some before (the viewer), no more than they were given (`taken`): it may
+/// have taken more for itself since.
+fn ours(now: u64, held: u64, taken: u64) -> u64 {
+    now.saturating_sub(held).min(if held > 0 { taken } else { u64::MAX })
+}
+
 impl State {
     fn add(&mut self, share: Share, passed: bool) {
         self.working += 1;
@@ -178,9 +191,10 @@ impl Drop for Pass<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
 
     const MB: u64 = 1 << 20;
+    static GO: AtomicI32 = AtomicI32::new(0);
 
     fn share(mb: u64, cores: usize) -> Share {
         Share { memory: mb * MB, sees: mb * MB * 2, cores }
@@ -190,7 +204,7 @@ mod tests {
     #[test]
     fn many_in_little_room() {
         for (memory, cores, threads) in [(1000, 4, 32), (100, 1, 7), (3000, 28, 28), (1, 2, 5)] {
-            let gate = Gate::new(Some(memory * MB), cores);
+            let gate = Gate::new(Some(memory * MB), 0, cores, &GO);
             let (next, held, used, working) = (AtomicUsize::new(0), AtomicU64::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
             std::thread::scope(|scope| {
                 for _ in 0..threads {
@@ -220,9 +234,28 @@ mod tests {
         }
     }
 
+    /// The viewer opens a large picture while a batch runs: that isn't the batch's.
+    #[test]
+    fn others_in_the_process() {
+        assert_eq!(ours(900 * MB, 0, 300 * MB), 900 * MB, "the command line has it all");
+        assert_eq!(ours(700 * MB, 500 * MB, 300 * MB), 200 * MB);
+        assert_eq!(ours(3700 * MB, 500 * MB, 300 * MB), 300 * MB);
+        assert_eq!(ours(3700 * MB, 500 * MB, 0), 0);
+        assert_eq!(ours(400 * MB, 500 * MB, 300 * MB), 0);
+        // And as it is asked.
+        let held = trace::memory_now().unwrap();
+        let gate = Gate::new(None, held.max(1), 4, &GO);
+        let mut theirs = vec![0u8; 400 << 20];
+        theirs.iter_mut().step_by(4096).for_each(|b| *b = 1);
+        let (before, there, after) = (available_ram(), gate.memory(), available_ram());
+        // (Other programs take and give some in between.)
+        assert!(there <= before.max(after) + 200 * MB, "{there} of {before}..{after}");
+        assert!(theirs.iter().step_by(4096).all(|&b| b == 1));
+    }
+
     #[test]
     fn who_goes_first() {
-        let gate = Gate::new(Some(1000 * MB), 8);
+        let gate = Gate::new(Some(1000 * MB), 0, 8, &GO);
         let may = |place, want| {
             let mut s = gate.lock();
             s.waiting.insert(place, want);

@@ -2,7 +2,6 @@
 //! lacks (PHASE6_DESIGN 4.4), each in a file of its own. `crop` puts them into
 //! the window as one tool, `slot` says what a tool is.
 
-#[allow(dead_code)] // (until B2)
 pub mod batch;
 pub mod close;
 pub mod crop;
@@ -17,7 +16,7 @@ pub mod panel;
 pub mod player;
 pub mod preview;
 pub mod save;
-#[allow(dead_code)] // (all that a tool can want: some only V14 and B2 will)
+#[allow(dead_code)] // (all that a tool can want: some only V14 will)
 pub mod slot;
 #[cfg(test)]
 pub mod slot_tests;

@@ -14,6 +14,7 @@
 //! its writer was given as the viewer shows it, on white with 8 bits.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::atomic::AtomicI32;
@@ -75,6 +76,8 @@ impl Looked {
 pub fn save(store: &Store, frame: &Frame, req: &Request, piece: Option<Crop>, copy: bool, out: &Path, cancel: &AtomicI32) -> Result<Looked, Refusal> {
     written(req.fmt)?;
     let h = store.header();
+    // (Whether the rich road was given up for want of memory.)
+    let short = Cell::new(false);
     let go = |store: &Store, whole: &Whole, copy: bool| {
         let h = store.header();
         let s = steps(h, req, out, req.ram, None)?;
@@ -91,14 +94,17 @@ pub fn save(store: &Store, frame: &Frame, req: &Request, piece: Option<Crop>, co
         let (pixels, own, times) = looked.inspect_err(|_| if as_it_is { target::remove(&job.part) })?;
         let resampler = job.phases.resample_ms.map(|_| "dfv_core");
         let once = once(&job);
-        let saved = job.finish(resampler)?;
+        let saved = rich::told_why(job.finish(resampler)?, h, req, short.get());
         let whole = once + (saved.bytes as f64 - once).max(0.0) * times;
         Ok(Looked { saved, pixels, measured: false, own, converted: s.convert, whole })
     };
     // (As `export` and `save` go.)
     let rich = |store: &Store, loaded: Option<&Frame>| {
         let mut look = Look { piece, pixels: Vec::new(), measured: false };
-        let saved = rich::save(store, loaded.is_some(), req, out, cancel, Some(&mut look))?;
+        let mut little = false;
+        let saved = rich::save(store, loaded.is_some(), req, out, cancel, Some(&mut look), &mut little);
+        short.set(little);
+        let saved = saved?;
         Some(saved.map(|saved| {
             let (Look { pixels, measured, .. }, converted) = (look, saved.phases.colour_ms.is_some());
             let whole = match piece {
@@ -110,7 +116,7 @@ pub fn save(store: &Store, frame: &Frame, req: &Request, piece: Option<Crop>, co
     };
     if h.top == 0 {
         wait_for_load(store, cancel, Stage::NONE)?;
-        if store.status().warning().is_none() {
+        if !store.flawed() {
             if let Some(looked) = rich(store, Some(frame)) {
                 return looked;
             }

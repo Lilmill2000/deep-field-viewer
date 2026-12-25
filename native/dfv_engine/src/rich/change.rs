@@ -110,6 +110,63 @@ impl Samples {
     }
 }
 
+/// A row of one colour that was multiplied by the opacity, as it was before.
+/// (Whole numbers up to `whole`, both.)
+#[inline(always)]
+pub(crate) fn divided(ink: &mut [u16], cover: &[u16], whole: u16) {
+    for (o, &a) in ink.iter_mut().zip(cover) {
+        let a = a as u32;
+        // (Of 16 bits this just fits.)
+        *o = ((*o as u32).min(a).wrapping_mul(whole as u32).wrapping_add(a / 2) / a.max(1)) as u16;
+    }
+}
+
+/// Rows of red, green and blue, and of the opacity if there is any, as a
+/// picture's pixels: samples of 8 bits or, `wide`, of 16.
+#[inline(always)]
+pub(crate) fn woven([r, g, b]: [&[u16]; 3], cover: Option<&[u16]>, wide: bool, out: &mut [u8]) {
+    match (cover, wide) {
+        (Some(a), true) => {
+            for ((((o, &r), &g), &b), &a) in out.chunks_exact_mut(8).zip(r).zip(g).zip(b).zip(a) {
+                o.copy_from_slice(&(r as u64 | (g as u64) << 16 | (b as u64) << 32 | (a as u64) << 48).to_le_bytes());
+            }
+        }
+        (Some(a), false) => {
+            for ((((o, &r), &g), &b), &a) in out.chunks_exact_mut(4).zip(r).zip(g).zip(b).zip(a) {
+                o.copy_from_slice(&(r as u32 | (g as u32) << 8 | (b as u32) << 16 | (a as u32) << 24).to_le_bytes());
+            }
+        }
+        (None, true) => {
+            for (((o, &r), &g), &b) in out.chunks_exact_mut(6).zip(r).zip(g).zip(b) {
+                o[..2].copy_from_slice(&r.to_le_bytes());
+                o[2..4].copy_from_slice(&g.to_le_bytes());
+                o[4..].copy_from_slice(&b.to_le_bytes());
+            }
+        }
+        (None, false) => {
+            for (((o, &r), &g), &b) in out.chunks_exact_mut(3).zip(r).zip(g).zip(b) {
+                o.copy_from_slice(&[r as u8, g as u8, b as u8]);
+            }
+        }
+    }
+}
+
+/// Floats as a lossy writer can take them: what is no number is black, nothing
+/// brighter than a half float can be, and the opacity between none and all.
+pub(crate) fn tame(picture: &mut Picture, threads: usize, cancel: &AtomicI32) -> Result<(), Error> {
+    const MOST: f32 = 65504.0;
+    let (c, rows) = (picture.channels(), 0..picture.height);
+    let row = picture.width as usize * c;
+    by_rows(&mut picture.samples, rows, row, threads, cancel, &|_, row| {
+        if let Row::F32(row) = row {
+            for (i, v) in row.iter_mut().enumerate() {
+                let (least, most) = if i % c == 3 { (0.0, 1.0) } else { (-MOST, MOST) };
+                *v = if v.is_nan() { 0.0 } else { v.clamp(least, most) };
+            }
+        }
+    })
+}
+
 /// Samples that a task changes.
 pub(crate) enum Row<'a> {
     U8(&'a mut [u8]),
@@ -248,4 +305,123 @@ pub(crate) fn by_rows(samples: &mut Samples, rows: Range<u32>, row: usize, threa
         }
         Ok(())
     })
+}
+
+/// The side of `calm_unseen`'s cells.
+const CELL: usize = 8;
+
+/// The mean colour of what is seen in a cell, or one carried there, and from how far;
+/// `INFINITY`: from nowhere yet.
+type Calm = [f32; 4];
+
+/// The colours of pixels that can't be seen at all become those of what is seen
+/// nearest, about: so a writer with loss has no edges there that would show in the
+/// pixels beside them. (Whole numbers only: no writer with loss of the rich road that
+/// needs it takes floats.)
+pub(crate) fn calm_unseen(picture: &mut Picture, threads: usize, cancel: &AtomicI32) -> Result<(), Error> {
+    let wide = picture.width as usize;
+    match &mut picture.samples {
+        _ if !picture.alpha => Ok(()),
+        Samples::U8(v) => calmed(v, wide, threads, cancel),
+        Samples::U16(v) => calmed(v, wide, threads, cancel),
+        Samples::F32(_) => Ok(()),
+    }
+}
+
+fn calmed<T: Sample + PartialEq>(v: &mut [T], wide: usize, threads: usize, cancel: &AtomicI32) -> Result<(), Error> {
+    let (none, band, across) = (T::of(0.0), CELL * 4 * wide, wide.div_ceil(CELL));
+    let workers = workers_for_in(std::mem::size_of_val(v), WORKER, threads);
+    let bands = v.len().div_ceil(band);
+    let mut cells: Vec<Calm> = Vec::new();
+    cells.try_reserve_exact(bands * across).map_err(|_| Error::memory(crate::messages::NO_MEMORY_SAVE))?;
+    cells.resize(bands * across, [0.0, 0.0, 0.0, f32::INFINITY]);
+    // The mean of the seen ones among `side` x `side` pixels of the band `rows` from (x, y) on.
+    let mean = |rows: &[T], (x, y): (usize, usize), side: usize| -> Option<[f32; 3]> {
+        let (mut sum, mut n) = ([0f32; 3], 0f32);
+        for row in rows.chunks_exact(4 * wide).skip(y).take(side) {
+            for p in row[4 * x..4 * (x + side).min(wide)].chunks_exact(4) {
+                let seen = if p[3] != none { 1.0 } else { 0.0 };
+                (0..3).for_each(|k| sum[k] += p[k].light() * seen);
+                n += seen;
+            }
+        }
+        (n > 0.0).then(|| sum.map(|s| s / n))
+    };
+    let unseen = AtomicBool::new(false);
+    let work: Vec<_> = v.chunks(band).zip(cells.chunks_mut(across)).map(|b| Mutex::new(Some(b))).collect();
+    run_tasks(work.len(), workers, cancel, |i| {
+        let Some((rows, cells)) = work[i].lock().unwrap_or_else(|p| p.into_inner()).take() else { return Ok(()) };
+        if rows.chunks_exact(4).any(|p| p[3] == none) {
+            unseen.store(true, Ordering::Relaxed);
+        }
+        for (x, cell) in cells.iter_mut().enumerate() {
+            if let Some([r, g, b]) = mean(rows, (x * CELL, 0), CELL) {
+                *cell = [r, g, b, 0.0];
+            }
+        }
+        Ok(())
+    })?;
+    drop(work);
+    if !unseen.into_inner() {
+        return Ok(());
+    }
+    carried(&mut cells, across);
+    let (cells, work) = (&cells, v.chunks_mut(band).map(|b| Mutex::new(Some(b))).collect::<Vec<_>>());
+    run_tasks(work.len(), workers, cancel, |i| {
+        let Some(rows) = work[i].lock().unwrap_or_else(|p| p.into_inner()).take() else { return Ok(()) };
+        let down = rows.len() / (4 * wide);
+        for (x, cell) in cells[i * across..][..across].iter().enumerate() {
+            let xs = x * CELL..((x + 1) * CELL).min(wide);
+            if (0..down).all(|y| rows[4 * (y * wide + xs.start)..4 * (y * wide + xs.end)].chunks_exact(4).all(|p| p[3] != none)) {
+                continue;
+            }
+            // What the squares of 2 and of 4 in it have to show. (All of it is read
+            // before any of it is written: what is written isn't seen.)
+            let some = cell[3] == 0.0;
+            for y in 0..down {
+                for x in xs.clone() {
+                    let at = 4 * (y * wide + x);
+                    if rows[at + 3] != none {
+                        continue;
+                    }
+                    let near = |side: usize| mean(rows, (x / side * side, y / side * side), side);
+                    let colour = some.then(|| near(2).or_else(|| near(4))).flatten().unwrap_or([cell[0], cell[1], cell[2]]);
+                    (0..3).for_each(|k| rows[at + k] = T::of(colour[k]));
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Every cell that has no colour gets one, of those around it, from the nearest that has.
+fn carried(cells: &mut [Calm], across: usize) {
+    let down = cells.len() / across;
+    let mut sweep = |back: bool| {
+        for i in 0..cells.len() {
+            let i = if back { cells.len() - 1 - i } else { i };
+            let (x, y) = (i % across, i / across);
+            if cells[i][3] == 0.0 {
+                continue;
+            }
+            // (Those that this sweep has been over.)
+            let (next, last) = if back { (x + 1, y + 1) } else { (x.wrapping_sub(1), y.wrapping_sub(1)) };
+            let from = [(next, y), (x.wrapping_sub(1), last), (x, last), (x + 1, last)];
+            let from = from.into_iter().filter(|p| p.0 < across && p.1 < down).map(|(x, y)| cells[y * across + x]);
+            let own = cells[i];
+            let (mut sum, mut all, mut far) = ([0f32; 3], 0f32, f32::INFINITY);
+            for (c, d) in from.map(|c| (c, c[3] + 1.0)).chain([(own, own[3])]) {
+                if d.is_finite() {
+                    let weight = 1.0 / (d * d);
+                    (0..3).for_each(|k| sum[k] += c[k] * weight);
+                    (all, far) = (all + weight, far.min(d));
+                }
+            }
+            if all > 0.0 {
+                cells[i] = [sum[0] / all, sum[1] / all, sum[2] / all, far];
+            }
+        }
+    };
+    sweep(false);
+    sweep(true);
 }

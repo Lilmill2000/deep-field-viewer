@@ -74,8 +74,9 @@ pub struct BitDepth {
     pub exponent_bits_per_sample: u32,
 }
 
-/// The file's own: 0 to 1023 for a 10-bit picture. Without this the numbers
-/// fill the sample type (0 to 65535).
+/// The numbers fill the sample type (0 to 65535).
+pub const BIT_DEPTH_FROM_PIXEL_FORMAT: c_int = 0;
+/// The file's own: 0 to 1023 for a 10-bit picture.
 pub const BIT_DEPTH_FROM_CODESTREAM: c_int = 1;
 
 /// `JxlExtraChannelInfo`: a channel that is not colour.
@@ -209,6 +210,12 @@ pub const ENC_NEED_MORE_OUTPUT: c_int = 2;
 pub const ENC_ERR_OOM: c_int = 2;
 /// `JXL_ENC_FRAME_SETTING_EFFORT`, 1 to 10.
 pub const FRAME_SETTING_EFFORT: c_int = 0;
+/// `JXL_ENC_FRAME_SETTING_RESAMPLING`. 1: coded in its full size however large the
+/// distance; else libjxl halves it from a distance of 10 on. (An extra channel is never
+/// coded finer than the colours: `JXL_ENC_FRAME_SETTING_EXTRA_CHANNEL_RESAMPLING` alone does nothing.)
+pub const FRAME_SETTING_RESAMPLING: c_int = 2;
+/// `JXL_ENC_FRAME_SETTING_MODULAR_PREDICTOR`.
+pub const FRAME_SETTING_MODULAR_PREDICTOR: c_int = 27;
 /// `JXL_ENC_FRAME_SETTING_OUTPUT_MODE`. 1: what is packed goes to the file at
 /// once, and the table of its parts, which comes first, is put in at the end.
 pub const FRAME_SETTING_OUTPUT_MODE: c_int = 40;

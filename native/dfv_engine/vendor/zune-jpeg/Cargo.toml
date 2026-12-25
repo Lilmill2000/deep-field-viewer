@@ -20,6 +20,10 @@
 #     `dfv_dc_read`): the same, telling the caller once every component's
 #     first DC scan is read (from the scan headers), for dfv_engine's
 #     coarse look at a progressive file (PHASE4_DESIGN 6.7);
+#   - src/decoder.rs (`dfv_decode_into_unless`), src/mcu.rs, src/mcu_prog.rs
+#     and src/dfv.rs (`STOPPED` public): a `stop` asked before each row of MCUs or
+#     blocks, in the middle of a scan too, so that a cancelled load of a
+#     large progressive file ends at once (PHASE6_DESIGN 9, N4);
 #   - src/worker.rs (`dfv_replicate_edges`) and src/mcu.rs (`post_process`):
 #     libjpeg's edges for upsampling (the last real chroma column and row
 #     are repeated into the MCU padding before zune upsamples);

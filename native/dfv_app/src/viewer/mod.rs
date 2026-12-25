@@ -87,10 +87,10 @@
 //! too).
 //!
 //! P6-L5: `folder`, `cache`, `steps`, `trace`, `remote` and `testctl` too, and
-//! so the viewer compiles for Linux and macOS. There a folder is paged in
-//! Explorer's order (`folder/order.rs`) and the window never waits for a disk;
+//! so the viewer compiles for Linux and macOS. There the window never waits for a disk;
 //! the test pipe is a socket. P6-L1: and there the window is winit's (`os/winit.rs`).
 
+mod app_access;
 mod app_bars;
 mod app_events;
 mod app_input;
@@ -107,7 +107,7 @@ mod cache;
 mod chrome;
 mod first;
 mod colour;
-mod folder;
+pub mod folder;
 mod fullscreen;
 #[cfg(windows)]
 mod input;
@@ -332,6 +332,8 @@ struct App {
     /// (`paging_from`): paging steps from them (`open_neighbour`).
     pending_path: Option<PathBuf>,
     paging_from: Option<PathBuf>,
+    /// The page (from 0) of `paging_from` asked for last (`turn_page`).
+    page_asked: u32,
     /// P4-11: the step of the last page key (PgDn / PgUp / arrow) since the
     /// last other open (None: none yet); the weak-PC prefetch rule follows it.
     page_key: Option<i64>,
@@ -436,6 +438,8 @@ struct App {
     chrome: chrome::Chrome,
     /// Fonts and text may be made: the first frame is up (§3.2, §3.5 step 1).
     text_ready: bool,
+    /// The number of `style::wanted` that all of this was drawn for.
+    styled: u32,
     /// The pointer's leaving is asked for (`Win::hear_leave`: the hover's end).
     tracking: bool,
     busy_timer: bool,
@@ -653,7 +657,7 @@ mod tests {
         let clean = |n: &str| {
             n.starts_with("app_") || ["bands.rs", "opener.rs", "region.rs", "previews.rs", "first.rs"].contains(&n)
         };
-        assert_eq!(all.iter().filter(|(n, _)| clean(n)).count(), 13);
+        assert_eq!(all.iter().filter(|(n, _)| clean(n)).count(), 15);
         assert_eq!(found(&all, clean, &any), [""; 0]);
         // (Here only the one line that names `win32::run`.)
         assert_eq!(found(&all, |n| n == "mod.rs", &w(&[("windows", "::"), ("HW", "ND"), ("os::w", "in::")])), [""; 0]);
@@ -720,9 +724,11 @@ mod tests {
             }
         }
         whole.sort();
-        assert_eq!(whole, ["input.rs", "os/reveal.rs", "os/win.rs", "startup.rs", "win32.rs"]);
+        assert_eq!(whole, ["input.rs", "os/access_win.rs", "os/reveal.rs", "os/wants.rs", "os/win.rs", "startup.rs", "win32.rs"]);
+        // (A file's own folder with it.)
+        let within = |n: &str| whole.iter().any(|w| n == w || n.strip_prefix(w.trim_end_matches(".rs")).is_some_and(|n| n.starts_with('/')));
         let mut out = Vec::new();
-        for (name, lines) in all.iter().filter(|(n, _)| !whole.contains(n)) {
+        for (name, lines) in all.iter().filter(|(n, _)| !within(n)) {
             let only_windows = marked(lines);
             // What the marked `use` lines bring in must not be used outside the marks.
             let mut theirs: Vec<&str> = Vec::new();

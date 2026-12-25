@@ -15,6 +15,9 @@ exactly (the viewer; Pillow, imagecodecs), HDR to its own precision; WBMP and
 XBM hold the same black and white, XPM up to 256 colours; ICNS and CUR a
 picture of an icon's size exactly. WBMP is read here by its specification, and
 by ffmpeg where that is on this PC.
+
+CharLS (imagecodecs) reads the JPEG-LS files, those of tests/jls.rs in
+native/target/jls-tests too.
 """
 import os
 import re
@@ -28,6 +31,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", "..", ".."))
 FILES = os.path.join(REPO, "native", "target", "extra-writers")
+JLS = os.path.join(REPO, "native", "target", "jls-tests")
 sys.path.insert(0, REPO)
 
 import cv2                                      # noqa: E402
@@ -38,7 +42,7 @@ import formats                                  # noqa: E402
 import imaging                                  # noqa: E402
 
 Image.MAX_IMAGE_PIXELS = None
-EXTS = ("bmp", "tga", "qoi", "ppm", "pgm", "pam", "pfm", "fits")
+EXTS = ("bmp", "tga", "qoi", "ppm", "pgm", "pam", "pfm", "fits", "jls")
 PILLOW = ("bmp", "tga", "qoi", "ppm", "pgm")    # (it reads no PAM or colour PFM, and one plane of a FITS cube)
 
 
@@ -65,6 +69,13 @@ def by_python(ext, pixels, folder):
         data = fh.read()
     os.remove(path)
     return data
+
+
+def by_charls(path):
+    """The samples of a JPEG-LS file, three to a pixel."""
+    with open(path, "rb") as fh:
+        got = imagecodecs.jpegls_decode(fh.read())
+    return got if got.ndim == 3 else np.repeat(got[:, :, None], 3, 2)
 
 
 RARER = ("exr", "pcx", "psd", "dds", "sgi", "hdr", "wbmp", "xbm", "xpm")
@@ -270,7 +281,7 @@ def main():
             pixels = np.fromfile(os.path.join(FILES, name + ".rgb"), np.uint8).reshape(int(h), int(w), 3)
             for ext in EXTS:
                 path = os.path.join(FILES, f"{name}.{ext}")
-                if ext == "tga" and int(w) > 65535:
+                if ext in ("tga", "jls") and int(w) > 65535:
                     assert not os.path.exists(path)
                     continue
                 want = np.repeat(grey(pixels)[:, :, None], 3, 2) if ext == "pgm" else pixels
@@ -281,6 +292,8 @@ def main():
                         assert np.array_equal(np.asarray(im.convert("RGB")), want), f"{name}.{ext}: Pillow reads other pixels"
                         if ext == "bmp":
                             assert abs(im.info["dpi"][0] - 300) < 0.02, im.info
+                if ext == "jls":
+                    assert np.array_equal(by_charls(path), pixels), f"{name}.jls: CharLS reads other pixels"
                 read[ext] += 1
                 python = by_python(ext, pixels, folder)
                 if python is not None:
@@ -315,6 +328,13 @@ def main():
     print("read back:", ", ".join(f"{n} {ext}" for ext, n in read.items()))
     print("byte for byte Python's:", ", ".join(f"{n} {ext}" for ext, n in same.items()))
     print("rich: tga, qoi, pam (8 and 16 bit), ppm and pgm (16 bit), exr, psd, dds, sgi")
+    ours = [m.groups() for m in (re.fullmatch(r"((\d+)x(\d+)-(?:grey|rgb)-(8|16))\.jls", f) for f in os.listdir(JLS)) if m]
+    assert len(ours) >= 32, f"{len(ours)} files in {JLS}: run the cargo test jls first"
+    for name, w, h, bits in ours:
+        want = np.fromfile(os.path.join(JLS, name + ".raw"), np.uint8 if bits == "8" else np.uint16)
+        got = by_charls(os.path.join(JLS, name + ".jls"))
+        assert got.dtype == want.dtype and np.array_equal(got, want.reshape(int(h), int(w), 3)), f"{name}: CharLS reads other pixels"
+    print(len(ours), "JPEG-LS files of 8 and 16 bits, colour and grey: CharLS reads every sample as it was")
 
 
 if __name__ == "__main__":

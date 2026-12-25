@@ -4,6 +4,7 @@
 //! so that no region waits for another of the same level.
 
 use super::block::Encoder;
+use crate::export::tiff::Shape;
 use crate::rare::jp2::wave::{zeroes, Plain};
 
 /// A region's size, in samples of the level it is cut from: 4 code blocks
@@ -18,11 +19,22 @@ const STRIDE: usize = REGION_W + 2 * MARGIN + 8;
 pub const BAND_W: usize = REGION_W / 2;
 pub const BAND_H: usize = REGION_H / 2;
 
+/// What the components are made of the pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum How {
+    /// Three, mixed: brightness and two differences of colours.
+    Mixed,
+    /// Red, green and blue.
+    Apart,
+    /// One: the opacity.
+    Cover,
+}
+
 /// One of the wavelets, in the numbers it is worked out in.
 pub trait Wavelet: Send + Sync + 'static {
     type Value: Plain;
-    /// The colours of a row, without the middle value of 128.
-    fn colours(rgb: &[u8], out: [&mut [Self::Value]; 3]);
+    /// The components of a row of pixels, without their middle value.
+    fn colours(px: &[u8], shape: Shape, how: How, out: [&mut [Self::Value]; 3]);
     /// Rows `STRIDE` apart, the first an even one, made their low and high
     /// halves, each where it was.
     fn down(rows: &mut [Self::Value], count: usize, width: usize);
@@ -59,79 +71,126 @@ fn lift<T: Copy>(to: &mut [T], from: &[T], f: impl Fn(T, T, T) -> T) {
     }
 }
 
-/// The 5/3 wavelet, exact. (Colours have 9 bits here, and no band's numbers
-/// are more than 4 times as large as they are.)
-pub struct Exact;
+/// The whole numbers of the 5/3 wavelet. (Mixed colours have a bit more than
+/// the picture, and no band's numbers are more than 4 times as large as they
+/// are: `i16` for 8 bits, `i32` for 16.)
+pub trait Whole: Plain {
+    /// For 16 bits.
+    const DEEP: bool;
+    fn high(v: Self, a: Self, b: Self) -> Self;
+    fn low(v: Self, a: Self, b: Self) -> Self;
+    fn mixed(rgb: [Self; 3]) -> [Self; 3];
+    fn apart(v: Self) -> Self;
+    fn of(v: u16) -> Self;
+    fn size(self) -> u32;
+    fn minus(self) -> bool;
+}
 
+macro_rules! whole {
+    ($t:ty, $deep:literal, $middle:literal) => {
+        impl Whole for $t {
+            const DEEP: bool = $deep;
+
+            #[inline(always)]
+            fn high(v: $t, a: $t, b: $t) -> $t {
+                v.wrapping_sub(a.wrapping_add(b) >> 1)
+            }
+
+            #[inline(always)]
+            fn low(v: $t, a: $t, b: $t) -> $t {
+                v.wrapping_add(a.wrapping_add(b).wrapping_add(2) >> 2)
+            }
+
+            #[inline(always)]
+            fn mixed([r, g, b]: [$t; 3]) -> [$t; 3] {
+                [(r + 2 * g + b >> 2) - $middle, b - g, r - g]
+            }
+
+            #[inline(always)]
+            fn apart(v: $t) -> $t {
+                v - $middle
+            }
+
+            #[inline(always)]
+            fn of(v: u16) -> $t {
+                v as $t
+            }
+
+            #[inline(always)]
+            fn size(self) -> u32 {
+                self.unsigned_abs() as u32
+            }
+
+            #[inline(always)]
+            fn minus(self) -> bool {
+                self < 0
+            }
+        }
+    };
+}
+
+whole!(i16, false, 128);
+whole!(i32, true, 32768);
+
+/// The 5/3 wavelet, exact.
+pub struct Exact<T>(std::marker::PhantomData<T>);
+
+/// A row of pixels of `SIZE` bytes; `read` gives a pixel's sample.
 #[inline(always)]
-fn high(v: i16, a: i16, b: i16) -> i16 {
-    v.wrapping_sub(a.wrapping_add(b) >> 1)
+fn whole<T: Whole, const SIZE: usize>(px: &[u8], how: How, [x, y, z]: [&mut [T]; 3], read: impl Fn(&[u8; SIZE], usize) -> T) {
+    let px = px.as_chunks::<SIZE>().0.iter();
+    match how {
+        How::Mixed => {
+            for (((p, x), y), z) in px.zip(x).zip(y).zip(z) {
+                [*x, *y, *z] = T::mixed([read(p, 0), read(p, 1), read(p, 2)]);
+            }
+        }
+        How::Apart => {
+            for (((p, x), y), z) in px.zip(x).zip(y).zip(z) {
+                [*x, *y, *z] = [T::apart(read(p, 0)), T::apart(read(p, 1)), T::apart(read(p, 2))];
+            }
+        }
+        How::Cover => px.zip(x).for_each(|(p, x)| *x = T::apart(read(p, 3))),
+    }
 }
 
 #[inline(always)]
-fn low(v: i16, a: i16, b: i16) -> i16 {
-    v.wrapping_add(a.wrapping_add(b).wrapping_add(2) >> 2)
+pub fn sample16(p: &[u8], c: usize) -> u16 {
+    u16::from_ne_bytes([p[2 * c], p[2 * c + 1]])
 }
 
-impl Wavelet for Exact {
-    type Value = i16;
+impl<T: Whole> Wavelet for Exact<T> {
+    type Value = T;
 
     #[inline(always)]
-    fn colours(rgb: &[u8], [y, u, v]: [&mut [i16]; 3]) {
-        for (((p, y), u), v) in rgb.as_chunks::<3>().0.iter().zip(y).zip(u).zip(v) {
-            let [r, g, b] = p.map(|c| c as i16);
-            (*y, *u, *v) = ((r + 2 * g + b >> 2) - 128, b - g, r - g);
+    fn colours(px: &[u8], shape: Shape, how: How, out: [&mut [T]; 3]) {
+        match (T::DEEP, shape.channels) {
+            (false, 3) => whole::<T, 3>(px, how, out, |p, c| T::of(p[c] as u16)),
+            (false, _) => whole::<T, 4>(px, how, out, |p, c| T::of(p[c] as u16)),
+            (true, 3) => whole::<T, 6>(px, how, out, |p, c| T::of(sample16(p, c))),
+            (true, _) => whole::<T, 8>(px, how, out, |p, c| T::of(sample16(p, c))),
         }
     }
 
     #[inline(always)]
-    fn down(rows: &mut [i16], count: usize, width: usize) {
+    fn down(rows: &mut [T], count: usize, width: usize) {
         for y in (1..count - 1).step_by(2) {
-            step(rows, y, width, high);
+            step(rows, y, width, T::high);
             if y > 1 {
-                step(rows, y - 1, width, low);
+                step(rows, y - 1, width, T::low);
             }
         }
     }
 
     #[inline(always)]
-    fn across(lows: &mut [i16], highs: &mut [i16]) {
-        lift(highs, lows, high);
-        lift(&mut lows[1..], highs, low);
+    fn across(lows: &mut [T], highs: &mut [T]) {
+        lift(highs, lows, T::high);
+        lift(&mut lows[1..], highs, T::low);
     }
 
     #[inline(always)]
-    fn block(encoder: &mut Encoder, from: &[i16], w: usize, h: usize, _: f32) -> u32 {
+    fn block(encoder: &mut Encoder, from: &[T], w: usize, h: usize, _: f32) -> u32 {
         encoder.take_exact(from, BAND_W, w, h)
-    }
-}
-
-/// The same, the colours as they are.
-pub struct Apart;
-
-impl Wavelet for Apart {
-    type Value = i16;
-
-    #[inline(always)]
-    fn colours(rgb: &[u8], [r, g, b]: [&mut [i16]; 3]) {
-        for (((p, r), g), b) in rgb.as_chunks::<3>().0.iter().zip(r).zip(g).zip(b) {
-            [*r, *g, *b] = p.map(|c| c as i16 - 128);
-        }
-    }
-
-    #[inline(always)]
-    fn down(rows: &mut [i16], count: usize, width: usize) {
-        Exact::down(rows, count, width)
-    }
-
-    #[inline(always)]
-    fn across(lows: &mut [i16], highs: &mut [i16]) {
-        Exact::across(lows, highs)
-    }
-
-    #[inline(always)]
-    fn block(encoder: &mut Encoder, from: &[i16], w: usize, h: usize, scale: f32) -> u32 {
-        Exact::block(encoder, from, w, h, scale)
     }
 }
 
@@ -150,17 +209,30 @@ fn more(by: f32) -> impl Fn(f32, f32, f32) -> f32 {
     move |v, a, b| v + by * (a + b)
 }
 
+/// The mixed colours of a row of pixels of `SIZE` bytes, in levels of 8 bits.
+#[inline(always)]
+fn floats<const SIZE: usize>(px: &[u8], [y, u, v]: [&mut [f32]; 3], read: impl Fn(&[u8; SIZE], usize) -> f32) {
+    for (((p, y), u), v) in px.as_chunks::<SIZE>().0.iter().zip(y).zip(u).zip(v) {
+        let (r, g, b) = (read(p, 0), read(p, 1), read(p, 2));
+        // (Equation G-9, as OpenJPEG has it.)
+        *y = 0.299 * r + 0.587 * g + 0.114 * b - 128.0;
+        *u = -0.16875 * r - 0.331_260 * g + 0.5 * b;
+        *v = 0.5 * r - 0.41869 * g - 0.08131 * b;
+    }
+}
+
 impl Wavelet for Smooth {
     type Value = f32;
 
+    // (16 bits are counted in 8 bits' levels too, 256 of theirs to each: so are
+    // the quantiser's steps, which the file gives as parts of the whole range.)
     #[inline(always)]
-    fn colours(rgb: &[u8], [y, u, v]: [&mut [f32]; 3]) {
-        for (((p, y), u), v) in rgb.as_chunks::<3>().0.iter().zip(y).zip(u).zip(v) {
-            let [r, g, b] = p.map(|c| c as i32 as f32);
-            // (Equation G-9, as OpenJPEG has it.)
-            *y = 0.299 * r + 0.587 * g + 0.114 * b - 128.0;
-            *u = -0.16875 * r - 0.331_260 * g + 0.5 * b;
-            *v = 0.5 * r - 0.41869 * g - 0.08131 * b;
+    fn colours(px: &[u8], shape: Shape, _: How, out: [&mut [f32]; 3]) {
+        match shape.size() {
+            3 => floats::<3>(px, out, |p, c| p[c] as i32 as f32),
+            4 => floats::<4>(px, out, |p, c| p[c] as i32 as f32),
+            6 => floats::<6>(px, out, |p, c| sample16(p, c) as i32 as f32 / 256.0),
+            _ => floats::<8>(px, out, |p, c| sample16(p, c) as i32 as f32 / 256.0),
         }
     }
 
@@ -322,8 +394,10 @@ mod tests {
     #[test]
     fn the_exact_wavelet_comes_back() {
         for (w, h) in SIZES {
-            let (from, to) = there_and_back::<Exact, back::Exact<i16>>(w, h, |v| v, |v, _| back::Store::Small(v.to_vec()), |d| (d % 511) as i16 - 255);
+            let (from, to) = there_and_back::<Exact<i16>, back::Exact<i16>>(w, h, |v| v, |v, _| back::Store::Small(v.to_vec()), |d| (d % 511) as i16 - 255);
             assert!(from == to, "{w} x {h}");
+            let (from, to) = there_and_back::<Exact<i32>, back::Exact<i32>>(w, h, |v| v, |v, _| back::Store::Large(v.to_vec()), |d| (d % 131_071) as i32 - 65_535);
+            assert!(from == to, "{w} x {h}, 16 bits");
         }
     }
 

@@ -10,6 +10,9 @@
 //! libaom has no way to be stopped, but it says so at once when there is no
 //! memory, on any thread: a cancel makes every request for memory fail
 //! ([`may_take`]), of which each 64 x 64 pixels make some.
+//!
+//! The rich road's 16 bits become 10, the most that every program reads, and
+//! opacity a second frame without colours, encoded after the first.
 
 use std::cell::Cell;
 use std::ffi::{c_int, c_void, CStr};
@@ -66,6 +69,11 @@ impl Settings {
         // (libvips: effort 0 to 9 is libaom's speed 9 to 0.)
         Settings { lossless, cq_level: cq.into(), speed: 9 - effort as c_int }
     }
+
+    /// For the opacity of a picture that is encoded by these.
+    fn of_opacity(self) -> Settings {
+        Settings { lossless: true, cq_level: 0, ..self }
+    }
 }
 
 /// Write `pixels` as an AVIF file to `part` (a long path). Nothing is left of
@@ -109,6 +117,9 @@ fn tiles(w: u32, h: u32) -> (c_int, c_int) {
     }
 }
 
+/// What of the colours' time that of the opacity takes.
+const OPACITY: f64 = 0.3;
+
 /// `pixels` as an AVIF file into `out`, which is empty.
 pub(super) fn encode(
     out: &mut dyn Out,
@@ -118,6 +129,31 @@ pub(super) fn encode(
     threads: usize,
     cancel: &AtomicI32,
     told: Told,
+) -> Result<(), Stop> {
+    let (w, h) = (pixels.width(), pixels.height());
+    let head = Head { width: w, height: h, settings, bits: if pixels.shape().bits > 8 { 10 } else { 8 }, tags };
+    if pixels.shape().channels == 3 {
+        return framed(pixels, settings, false, threads, cancel, told, |frame| file(out, frame, None, &head));
+    }
+    let part = 1.0 / (1.0 + OPACITY);
+    let mut colours = Vec::new();
+    framed(pixels, settings, false, threads, cancel, &|x| told(part * x), |frame| {
+        colours.try_reserve_exact(frame.len()).map_err(|_| no_memory())?;
+        colours.extend_from_slice(frame);
+        Ok(())
+    })?;
+    framed(pixels, settings.of_opacity(), true, threads, cancel, &|x| told(part + (1.0 - part) * x), |frame| file(out, &colours, Some(frame), &head))
+}
+
+/// The frame of `pixels`, or of their `opacity`, for `then`.
+fn framed(
+    pixels: &dyn Source,
+    settings: Settings,
+    opacity: bool,
+    threads: usize,
+    cancel: &AtomicI32,
+    told: Told,
+    then: impl FnOnce(&[u8]) -> Result<(), Stop>,
 ) -> Result<(), Stop> {
     static HOOKS: Once = Once::new();
     // SAFETY: before libaom has any thread of its own: nothing but this uses it.
@@ -131,8 +167,10 @@ pub(super) fn encode(
         return Err(no_memory());
     }
     let (w, h) = (pixels.width(), pixels.height());
+    let kind = Kind { opacity, deep: pixels.shape().bits > 8 };
     let job = Job {
         pixels,
+        opacity,
         lossless: settings.lossless,
         threads: threads.max(1),
         cancel,
@@ -149,11 +187,11 @@ pub(super) fn encode(
     };
     let on = On::new(&job);
     let mut encoder = Encoder::default();
-    let sent = encoder.open(w, h, settings, job.threads).and_then(|()| encoder.encode(w, h));
+    let sent = encoder.open(w, h, settings, kind, job.threads).and_then(|()| encoder.encode(w, h, kind));
     let frame = sent.and_then(|()| encoder.frame());
     let written = match frame {
         _ if is_cancelled(cancel) => Err(Stop::Cancelled),
-        Ok(frame) => file(out, frame, w, h, settings, tags),
+        Ok(frame) => then(frame),
         Err(why) => Err(job.why(why)),
     };
     let mut kept = Vec::new();
@@ -167,15 +205,27 @@ pub(super) fn encode(
     written
 }
 
-/// The file round the frame.
-fn file(out: &mut dyn Out, frame: &[u8], w: u32, h: u32, settings: Settings, tags: Tags) -> Result<(), Stop> {
-    let own = exif(w, h, tags.ppi);
+/// What the file says of the picture.
+struct Head<'a> {
+    width: u32,
+    height: u32,
+    bits: u8,
+    settings: Settings,
+    tags: Tags<'a>,
+}
+
+/// The file round the frame, and round that of the `opacity`.
+fn file(out: &mut dyn Out, frame: &[u8], opacity: Option<&[u8]>, head: &Head) -> Result<(), Stop> {
+    let Head { width, height, bits, settings, tags } = *head;
+    let own = exif(width, height, tags.ppi);
     let exif = tags.meta.exif.as_deref().unwrap_or(&own);
     let xmp = tags.meta.xmp.as_deref().unwrap_or_default();
     let head = still_av1(&StillAv1 {
-        width: w,
-        height: h,
+        width,
+        height,
+        bits,
         frame,
+        opacity,
         icc: tags.icc,
         // BT.709's primaries, sRGB's curve; the colours as they are, or JPEG's YUV.
         nclx: [1, 13, if settings.lossless { 0 } else { 6 }],
@@ -183,7 +233,7 @@ fn file(out: &mut dyn Out, frame: &[u8], w: u32, h: u32, settings: Settings, tag
         xmp: xmp.len(),
     })
     .ok_or_else(|| Stop::Words(Error::value(TOO_BIG)))?;
-    for part in [&head, frame, wrap::HEIF_EXIF, exif, xmp] {
+    for part in [&head, frame, wrap::HEIF_EXIF, exif, xmp, opacity.unwrap_or_default()] {
         out.write_all(part).map_err(Stop::Io)?;
     }
     Ok(())
@@ -192,6 +242,15 @@ fn file(out: &mut dyn Out, frame: &[u8], w: u32, h: u32, settings: Settings, tag
 const TOO_BIG: &str = "This picture is too big for one AVIF file. Save a smaller size, or use TIFF.";
 
 // ---- the encoder ---------------------------------------------------------------------------
+
+/// What a frame has.
+#[derive(Clone, Copy)]
+struct Kind {
+    /// No colours, but how opaque they are.
+    opacity: bool,
+    /// 10 bits, not 8.
+    deep: bool,
+}
 
 /// libaom's, let go with it. (On the heap: libaom keeps its address.)
 struct Encoder(Box<Codec>);
@@ -231,7 +290,7 @@ impl Encoder {
 
     /// Set to the values that libheif gives it for a still picture (read in its
     /// encoder_aom.cc: notices.toml says what is taken from where).
-    fn open(&mut self, w: u32, h: u32, settings: Settings, threads: usize) -> Result<(), Failed> {
+    fn open(&mut self, w: u32, h: u32, settings: Settings, kind: Kind, threads: usize) -> Result<(), Failed> {
         let Settings { lossless, cq_level, speed } = settings;
         // SAFETY: the calls in the order aom_encoder.h gives; every setting
         // used takes one int.
@@ -241,15 +300,22 @@ impl Encoder {
             self.check(aom_codec_enc_config_default(iface, &mut cfg, USAGE_ALL_INTRA))?;
             (cfg.g_w, cfg.g_h, cfg.g_limit, cfg.g_lag_in_frames) = (w, h, 1, 0);
             (cfg.kf_mode, cfg.kf_max_dist) = (0, 0);
-            // Profile 1: 4:4:4.
-            (cfg.g_profile, cfg.g_bit_depth, cfg.g_input_bit_depth) = (1, 8, 8);
+            // Profile 1: 4:4:4; without colours it is 0.
+            let bits = if kind.deep { 10 } else { 8 };
+            (cfg.g_profile, cfg.g_bit_depth, cfg.g_input_bit_depth) = (!kind.opacity as u32, bits, bits);
+            cfg.monochrome = kind.opacity as u32;
             (cfg.rc_end_usage, cfg.rc_min_quantizer, cfg.rc_max_quantizer) = (RC_Q, 0, if lossless { 0 } else { 63 });
             cfg.g_timebase = [1, 25];
             // At least 2: one worker alone writes other bytes than several.
             cfg.g_threads = threads.clamp(2, MOST_WORKERS) as u32;
-            let code = aom_codec_enc_init_ver(&mut *self.0, iface, &cfg, 0, ENCODER_ABI);
+            let code = aom_codec_enc_init_ver(&mut *self.0, iface, &cfg, if kind.deep { USE_HIGH_BIT_DEPTH } else { 0 }, ENCODER_ABI);
             self.check(code)?;
             let (across, down) = tiles(w, h);
+            // (The opacity has no colours to speak of: 2 says nothing of them.)
+            let [primaries, matrix, transfer, place] = match (kind.opacity, lossless) {
+                (true, _) => [2, 2, 2, 0],
+                (_, lossless) => [1, if lossless { 0 } else { 6 }, 13, 2],
+            };
             let sets = [
                 (SET_CPUUSED, speed),
                 (SET_CQ_LEVEL, cq_level),
@@ -257,14 +323,17 @@ impl Encoder {
                 (SET_TILE_COLUMNS, across),
                 (SET_TILE_ROWS, down),
                 (SET_COLOR_RANGE, 1),
-                (SET_CHROMA_SAMPLE_POSITION, 2),
-                (SET_COLOR_PRIMARIES, 1),
-                (SET_MATRIX_COEFFICIENTS, if lossless { 0 } else { 6 }),
-                (SET_TRANSFER_CHARACTERISTICS, 13),
+                (SET_CHROMA_SAMPLE_POSITION, place),
+                (SET_COLOR_PRIMARIES, primaries),
+                (SET_MATRIX_COEFFICIENTS, matrix),
+                (SET_TRANSFER_CHARACTERISTICS, transfer),
                 (SET_TUNING, if lossless { TUNE_SSIM } else { TUNE_IQ }),
                 (SET_LOSSLESS, lossless as c_int),
                 (SET_SKIP_POSTPROC_FILTERING, 1),
+                // (It would compare blocks with what libaom is built without: build_deps.py.)
                 (SET_ENABLE_INTRABC, 0),
+                // (There is nothing to look at: `take`.)
+                (SET_VALIDATE_HBD_INPUT, 0),
             ];
             for (id, value) in sets {
                 let code = aom_codec_control(&mut *self.0, id, value);
@@ -275,16 +344,24 @@ impl Encoder {
     }
 
     /// The picture of the encode under way (`take`).
-    fn encode(&mut self, w: u32, h: u32) -> Result<(), Failed> {
+    fn encode(&mut self, w: u32, h: u32, kind: Kind) -> Result<(), Failed> {
         // libaom looks at the planes' addresses, not at what is there.
-        let nothing = [0u8; 64];
+        let nothing = [0u64; 8];
+        let bytes = 1 + kind.deep as c_int;
         // SAFETY: a struct of numbers and pointers; of its planes only
         // `dfv_aom_take` would read, which asks `take` instead.
         unsafe {
             let mut img: Image = std::mem::zeroed();
-            (img.fmt, img.range, img.csp, img.bit_depth, img.bps) = (FMT_I444, 1, 2, 8, 24);
+            (img.fmt, img.range, img.csp, img.bit_depth, img.bps) = (FMT_I444, 1, 2, 8, 24 * bytes);
             (img.w, img.h, img.d_w, img.d_h) = (w, h, w, h);
-            (img.planes, img.stride) = ([nothing.as_ptr().cast_mut(); 3], [w as c_int; 3]);
+            (img.planes, img.stride) = ([nothing.as_ptr().cast_mut().cast(); 3], [w as c_int * bytes; 3]);
+            if kind.opacity {
+                (img.fmt, img.csp, img.bps, img.monochrome) = (FMT_I420, 0, 12 * bytes, 1);
+                (img.x_chroma_shift, img.y_chroma_shift) = (1, 1);
+            }
+            if kind.deep {
+                (img.fmt, img.bit_depth) = (img.fmt | HIGH_BIT_DEPTH, 10);
+            }
             let code = aom_codec_encode(&mut *self.0, &img, 0, 1, 0);
             self.check(code)
         }
@@ -310,6 +387,8 @@ impl Encoder {
 /// The encode under way, as libaom's calls need it.
 struct Job<'a> {
     pixels: &'a dyn Source,
+    /// Theirs is encoded, not their colours.
+    opacity: bool,
     lossless: bool,
     threads: usize,
     cancel: &'a AtomicI32,
@@ -552,10 +631,25 @@ fn between(job: &Job) -> bool {
 const ROWS: usize = 64;
 
 /// The picture into libaom's planes, as `aom_shim.c`'s `take_fn` says.
-unsafe extern "C" fn take(planes: *const *mut u8, strides: *const c_int, w: c_int, h: c_int, border: c_int) -> c_int {
+unsafe extern "C" fn take(planes: *const *mut u8, strides: *const c_int, w: c_int, h: c_int, border: c_int, bytes: c_int) -> c_int {
     let Some(job) = job() else { return -1 };
+    // SAFETY: three of each, and what they say.
+    unsafe {
+        match (bytes, job.pixels.shape().bits) {
+            (1, 8) => take_as::<u8>(job, planes, strides, w, h, border),
+            (2, 16) => take_as::<u16>(job, planes.cast(), strides, w, h, border),
+            _ => -1,
+        }
+    }
+}
+
+/// `take` for planes of `T`.
+///
+/// # Safety
+/// As `take`'s.
+unsafe fn take_as<T: Level>(job: &Job, planes: *const *mut T, strides: *const c_int, w: c_int, h: c_int, border: c_int) -> c_int {
     let (w, h, border) = (w as usize, h as usize, border as usize);
-    let pixels = job.pixels;
+    let (pixels, size) = (job.pixels, job.pixels.shape().size());
     if (w, h) != (pixels.width() as usize, pixels.height() as usize) {
         return -1;
     }
@@ -566,26 +660,44 @@ unsafe extern "C" fn take(planes: *const *mut u8, strides: *const c_int, w: c_in
     let put = |k: usize| {
         let (y0, y1) = rows(k);
         pixels.need(y0 as u32, y1 as u32)?;
-        let rgb = pixels.rows(y0 as u32, y1 as u32);
+        let rows = pixels.rows(y0 as u32, y1 as u32);
         for y in y0..y1 {
-            let from = &rgb[(y - y0) * pixels.stride()..][..3 * w];
+            let from = &rows[(y - y0) * pixels.stride()..][..size * w];
             // SAFETY: row `y` of each plane with the border on its two sides,
             // which no other task has.
-            let to = planes.map(|(p, stride)| unsafe { std::slice::from_raw_parts_mut(p.at(y * stride).sub(border), w + 2 * border) });
-            let [a, b, c] = to;
-            split(job.lossless, from, &mut a[border..][..w], &mut b[border..][..w], &mut c[border..][..w]);
-            for p in [a, b, c] {
+            let row = |(p, stride): (Shared<T>, usize)| unsafe { std::slice::from_raw_parts_mut(p.at(y * stride).sub(border), w + 2 * border) };
+            let ends = |p: &mut [T]| {
                 let (first, last) = (p[border], p[border + w - 1]);
                 p[..border].fill(first);
                 p[border + w..].fill(last);
+            };
+            let a = row(planes[0]);
+            if job.opacity {
+                a[border..][..w].iter_mut().zip(from.chunks_exact(size)).for_each(|(to, p)| *to = T::read(p, 3).level());
+                ends(a);
+                continue;
             }
+            let (b, c) = (row(planes[1]), row(planes[2]));
+            if size == T::PIXEL {
+                split(job.lossless, from, &mut a[border..][..w], &mut b[border..][..w], &mut c[border..][..w]);
+            } else {
+                // Some at a time without their opacity.
+                const SOME: usize = 256;
+                let mut rgb = [0u8; 6 * SOME];
+                for (at, px) in from.chunks(SOME * size).enumerate().map(|(k, px)| (border + k * SOME, px)) {
+                    let n = px.len() / size;
+                    rgb.chunks_exact_mut(T::PIXEL).zip(px.chunks_exact(size)).for_each(|(to, p)| to.copy_from_slice(&p[..T::PIXEL]));
+                    split(job.lossless, &rgb, &mut a[at..][..n], &mut b[at..][..n], &mut c[at..][..n]);
+                }
+            }
+            [a, b, c].into_iter().for_each(ends);
         }
         pixels.read(y0 as u32, y1 as u32);
         let mut n = [0i64; 3];
         for row in y0 / 16..y1 / 16 {
             let (luma, stride) = planes[0];
             // SAFETY: 16 rows of the luma, written above.
-            unsafe { dfv_aom_count(luma.at(row * 16 * stride), stride as isize, w as c_int, row as c_int, job.lossless as c_int, n.as_mut_ptr()) }
+            unsafe { T::count(luma.at(row * 16 * stride), stride, w, row, job.lossless, &mut n) }
         }
         for (all, n) in job.counts.iter().zip(n) {
             all.fetch_add(n, Ordering::Relaxed);
@@ -609,21 +721,97 @@ unsafe extern "C" fn take(planes: *const *mut u8, strides: *const c_int, w: c_in
 
 // ---- RGB to planes -------------------------------------------------------------------------
 
+/// A sample of a plane: `u8`, or `u16` for 10 bits, which are made of 16.
+trait Level: Copy + Default + Send + Sync {
+    const MOST: i32;
+    /// The bytes of red, green and blue.
+    const PIXEL: usize = 3 * size_of::<Self>();
+    /// The sample `c` of a pixel, as it lies there.
+    fn read(p: &[u8], c: usize) -> Self;
+    /// The level of such a sample, exact and rounded, and back from the nearest.
+    fn wide(self) -> f32;
+    fn level(self) -> Self;
+    fn of(v: i32) -> Self;
+    /// `dfv_aom_count` of 16 rows.
+    ///
+    /// # Safety
+    /// They are there, `width` samples each.
+    unsafe fn count(y: *const Self, stride: usize, width: usize, row: usize, lossless: bool, n: &mut [i64; 3]);
+}
+
+impl Level for u8 {
+    const MOST: i32 = 255;
+    #[inline(always)]
+    fn read(p: &[u8], c: usize) -> u8 {
+        p[c]
+    }
+    #[inline(always)]
+    fn wide(self) -> f32 {
+        self.into()
+    }
+    #[inline(always)]
+    fn level(self) -> u8 {
+        self
+    }
+    #[inline(always)]
+    fn of(v: i32) -> u8 {
+        v as u8
+    }
+    unsafe fn count(y: *const u8, stride: usize, width: usize, row: usize, lossless: bool, n: &mut [i64; 3]) {
+        // SAFETY: the caller's.
+        unsafe { dfv_aom_count(y, stride as isize, width as c_int, row as c_int, lossless as c_int, n.as_mut_ptr()) }
+    }
+}
+
+impl Level for u16 {
+    const MOST: i32 = 1023;
+    #[inline(always)]
+    fn read(p: &[u8], c: usize) -> u16 {
+        u16::from_ne_bytes([p[2 * c], p[2 * c + 1]])
+    }
+    #[inline(always)]
+    fn wide(self) -> f32 {
+        self as f32 * (1023.0 / 65535.0)
+    }
+    #[inline(always)]
+    fn level(self) -> u16 {
+        ((self as u32 * 1023 + 32767) / 65535) as u16
+    }
+    #[inline(always)]
+    fn of(v: i32) -> u16 {
+        v as u16
+    }
+    /// (Of their upper 8 bits: whether it is a photo doesn't hang on the others.)
+    unsafe fn count(y: *const u16, stride: usize, width: usize, row: usize, lossless: bool, n: &mut [i64; 3]) {
+        let mut upper = [0u8; 16 * 256];
+        for x in (0..width / 16 * 16).step_by(256) {
+            let w = (width / 16 * 16 - x).min(256);
+            for (r, to) in upper.chunks_exact_mut(256).enumerate() {
+                // SAFETY: the caller's.
+                let from = unsafe { std::slice::from_raw_parts(y.add(r * stride + x), w) };
+                to.iter_mut().zip(from).for_each(|(to, v)| *to = (v >> 2) as u8);
+            }
+            // SAFETY: 16 rows of 256. (Which is an even number of blocks: every other one is counted.)
+            unsafe { dfv_aom_count(upper.as_ptr(), 256, w as c_int, row as c_int, lossless as c_int, n.as_mut_ptr()) }
+        }
+    }
+}
+
 /// One row of RGB as Y, U and V, by libheif's formula; or, for no loss, as
 /// green, blue and red.
-fn split(lossless: bool, rgb: &[u8], y: &mut [u8], u: &mut [u8], v: &mut [u8]) {
+fn split<T: Level>(lossless: bool, px: &[u8], y: &mut [T], u: &mut [T], v: &mut [T]) {
     #[cfg(target_arch = "x86_64")]
     if dfv_core::api::cpu_level() >= 3 {
         // SAFETY: the CPU has AVX2.
-        return unsafe { split_avx2(lossless, rgb, y, u, v) };
+        return unsafe { split_avx2(lossless, px, y, u, v) };
     }
-    split_plain(lossless, rgb, y, u, v);
+    split_plain(lossless, px, y, u, v);
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn split_avx2(lossless: bool, rgb: &[u8], y: &mut [u8], u: &mut [u8], v: &mut [u8]) {
-    split_plain(lossless, rgb, y, u, v);
+unsafe fn split_avx2<T: Level>(lossless: bool, px: &[u8], y: &mut [T], u: &mut [T], v: &mut [T]) {
+    split_plain(lossless, px, y, u, v);
 }
 
 /// What each of R, G and B gives to Y, U and V: BT.601's, computed as libheif
@@ -637,25 +825,26 @@ const TO_YUV: [[f32; 3]; 3] = {
 
 /// (Written so that the compiler does many pixels at a time.)
 #[inline(always)]
-fn split_plain(lossless: bool, rgb: &[u8], y: &mut [u8], u: &mut [u8], v: &mut [u8]) {
+fn split_plain<T: Level>(lossless: bool, px: &[u8], y: &mut [T], u: &mut [T], v: &mut [T]) {
     const N: usize = 32;
+    let middle = (T::MOST / 2 + 1) as f32;
     let w = y.len();
     let mut x = 0;
     while x < w {
         let n = N.min(w - x);
-        let from = &rgb[3 * x..][..3 * n];
-        let mut c = [[0u8; N]; 3];
-        for (i, px) in from.chunks_exact(3).enumerate().take(N) {
-            (c[0][i], c[1][i], c[2][i]) = (px[0], px[1], px[2]);
+        let from = &px[T::PIXEL * x..][..T::PIXEL * n];
+        let mut c = [[T::default(); N]; 3];
+        for (i, px) in from.chunks_exact(T::PIXEL).enumerate().take(N) {
+            (c[0][i], c[1][i], c[2][i]) = (T::read(px, 0), T::read(px, 1), T::read(px, 2));
         }
-        let mut to = [[0u8; N]; 3];
+        let mut to = [[T::default(); N]; 3];
         if lossless {
-            to = [c[1], c[2], c[0]];
+            to = [c[1], c[2], c[0]].map(|c| c.map(T::level));
         } else {
             let mut wide = [[0f32; N]; 3];
             for (wide, c) in wide.iter_mut().zip(&c) {
                 for i in 0..N {
-                    wide[i] = c[i].into();
+                    wide[i] = c[i].wide();
                 }
             }
             let [r, g, b] = wide;
@@ -664,9 +853,9 @@ fn split_plain(lossless: bool, rgb: &[u8], y: &mut [u8], u: &mut [u8], v: &mut [
             for i in 0..N {
                 let (r, g, b) = (r[i], g[i], b[i]);
                 // (None of the three can leave 0 to 255.5; 255.5 is 256.)
-                to[0][i] = round(r * y[0] + g * y[1] + b * y[2]).min(255) as u8;
-                to[1][i] = round(r * u[0] + g * u[1] + b * u[2] + 128.0).min(255) as u8;
-                to[2][i] = round(r * v[0] + g * v[1] + b * v[2] + 128.0).min(255) as u8;
+                to[0][i] = T::of(round(r * y[0] + g * y[1] + b * y[2]).min(T::MOST));
+                to[1][i] = T::of(round(r * u[0] + g * u[1] + b * u[2] + middle).min(T::MOST));
+                to[2][i] = T::of(round(r * v[0] + g * v[1] + b * v[2] + middle).min(T::MOST));
             }
         }
         y[x..x + n].copy_from_slice(&to[0][..n]);

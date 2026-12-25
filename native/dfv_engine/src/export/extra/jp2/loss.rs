@@ -3,6 +3,7 @@
 //! back; here only what loses something is done: the colours, the cosine
 //! transform and the quantiser.
 
+use super::Area;
 use crate::export::geometry::View;
 use crate::export::jpeg::{quant_tables, NATURAL_ORDER};
 use crate::export::parts::Crop;
@@ -19,7 +20,7 @@ pub fn places((w, h): (u32, u32)) -> Vec<Crop> {
 }
 
 /// These tiles.
-pub fn tiles<'a>(view: &View<'a>) -> Vec<View<'a>> {
+pub fn tiles<'a>(view: &Area<'a>) -> Vec<Area<'a>> {
     places((view.w, view.h)).into_iter().map(|(x, y, w, h)| view.crop(x, y, w, h)).collect()
 }
 

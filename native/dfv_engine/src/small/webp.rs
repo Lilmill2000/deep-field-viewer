@@ -62,8 +62,10 @@ use crate::error::{Error, ErrorKind};
 use crate::mapped::Mapped;
 use crate::messages;
 use crate::paths;
+use crate::rich::read::{blank, upright};
+use crate::rich::{Got, More, Picture, Samples};
 use crate::sniff::Kind;
-use crate::store::{whole_fits, Header, Plan, RowsDone, Whole};
+use crate::store::{whole_fits, Header, Opaque, Plan, RowsDone, Whole};
 use crate::text;
 use crate::work::{panic_error, spread, workers_for_in};
 use crate::{BAND, PAGE};
@@ -607,16 +609,25 @@ pub(crate) fn plan_webp(path: &Path, budget: Budget) -> Result<Option<(Header, P
     let d = demux(&data).ok_or_else(|| cant_open(path, &data))?;
     let turn = d.exif.clone().map_or(1, |r| exif_turn(&data[r]));
     let icc = d.icc.clone().map(|r| data[r].to_vec());
-    let header = Header { alpha: d.alpha_flag, moves: d.animated && d.frames > 1, ..header_for(path, d.width, d.height, turn, icc) };
+    // (Of an animation the frame itself says it, or leaves a part of the canvas bare.)
+    let f = &d.first;
+    let alpha = d.alpha_flag || d.animated && (f.has_alpha || (f.width, f.height) != (d.width, d.height));
+    let more = alpha.then_some(More { alpha, bits: 8, brightened: false, measured: Some(false) });
+    let header = Header { alpha, more, moves: d.animated && d.frames > 1, ..header_for(path, d.width, d.height, turn, icc) };
     let scratch = scratch(d.width as usize, d.height as usize);
     whole_fits(&header, scratch, budget)?;
-    Ok(Some((header, Plan::Whole { decode: Box::new(WholeWebp { data, d }), scratch })))
+    let opaque = header.opaque.clone();
+    Ok(Some((header, Plan::Whole { decode: Box::new(WholeWebp { data, d, turn, alpha, opaque }), scratch })))
 }
 
 /// A WebP's first frame, decoded at load into the frame (stored way up).
 pub(crate) struct WholeWebp {
     data: Mapped,
     d: Demuxed,
+    turn: u8,
+    /// Some of it may be seen through.
+    alpha: bool,
+    opaque: Opaque,
 }
 
 /// `RowsDone` that is told nothing.
@@ -651,14 +662,19 @@ impl WholeWebp {
             if f.lossless {
                 let mut rgba = rgba_scratch(fw, fh)?;
                 dfv::decode_lossless(data, f.width, f.height, &mut rgba).map_err(undecoded)?;
+                let mut least = 255;
                 for (o, p) in out.chunks_exact_mut(3).zip(rgba.chunks_exact(4)) {
                     if d.alpha_flag {
+                        least &= p[3];
                         for k in 0..3 {
                             o[k] = flat(p[k], p[3], PAGE[k]);
                         }
                     } else {
                         o.copy_from_slice(&p[..3]);
                     }
+                }
+                if least == 255 {
+                    self.opaque.tell();
                 }
                 rows.rows_done(ch as u32);
                 return Ok(());
@@ -669,6 +685,10 @@ impl WholeWebp {
                 Some(r) if d.alpha_flag => Some(alpha_plane(&self.data[r.clone()], fw, fh)?),
                 _ => None,
             };
+            let alpha = alpha.filter(|a| !is_opaque(a));
+            if alpha.is_none() {
+                self.opaque.tell();
+            }
             return decode_vp8(data, out, alpha.as_deref(), cancel, workers, &|upto| rows.rows_done(upto as u32));
         }
         // An animation's page 0: the first frame's RGBA at its offset on a
@@ -678,10 +698,12 @@ impl WholeWebp {
         }
         let mut rgb = rgba_scratch(fw, fh)?;
         rgb.truncate(fw * fh * 3);
+        let mut opaque = (fw, fh) == (cw, ch);
         if f.lossless {
             let mut rgba = rgba_scratch(fw, fh)?;
             dfv::decode_lossless(data, f.width, f.height, &mut rgba).map_err(undecoded)?;
             for (o, p) in rgb.chunks_exact_mut(3).zip(rgba.chunks_exact(4)) {
+                opaque &= p[3] == 255;
                 for k in 0..3 {
                     o[k] = flat(p[k], p[3], PAGE[k]);
                 }
@@ -691,7 +713,11 @@ impl WholeWebp {
                 Some(r) => Some(alpha_plane(&self.data[r.clone()], fw, fh)?),
                 None => None,
             };
+            opaque &= alpha.as_deref().is_none_or(is_opaque);
             decode_vp8(data, &mut rgb, alpha.as_deref(), cancel, workers, &|_| {})?;
+        }
+        if opaque {
+            self.opaque.tell();
         }
         let (x0, y0) = (f.x as usize, f.y as usize);
         for (j, src) in rgb.chunks_exact(fw * 3).enumerate() {
@@ -701,6 +727,53 @@ impl WholeWebp {
         rows.rows_done(ch as u32);
         Ok(())
     }
+}
+
+impl WholeWebp {
+    /// The first frame with its transparency, what lies beside it wholly
+    /// see-through, upright.
+    fn rgba(&self, budget: Budget, cancel: &AtomicI32) -> Result<Picture, Error> {
+        let (d, f) = (&self.d, &self.d.first);
+        let (cw, fw, fh) = (d.width as usize, f.width as usize, f.height as usize);
+        let at = Rect { x: f.x, y: f.y, w: f.width, h: f.height };
+        let whole = (fw, fh) == (cw, d.height as usize);
+        // Beside the picture: a frame that isn't all of it, or its opacity (and what
+        // that is decoded in), and the picture once more where it is turned.
+        let beside = match &f.alpha {
+            _ if f.lossless => if whole { 0 } else { 4 },
+            Some(r) if dfv::alpha_is_plain(&self.data[r.clone()]) => 1,
+            Some(_) => 4,
+            None => 0,
+        };
+        let turned = if self.turn > 1 { cw as u64 * u64::from(d.height) * 4 } else { 0 };
+        let work = (beside * fw as u64 * fh as u64).max(turned);
+        let mut picture = blank(Kind::Webp, 1, (d.width, d.height), true, 8, work, budget)?;
+        let Samples::U8(out) = &mut picture.samples else { return Err(Error::internal("a WebP of other samples")) };
+        let data = &self.data[f.data.clone()];
+        let rows = &mut out[at.y as usize * cw * 4..][..fh * cw * 4];
+        if !f.lossless {
+            let alpha = f.alpha.as_ref().map(|r| alpha_plane(&self.data[r.clone()], fw, fh)).transpose()?;
+            let laid = Laid { at, cw, alpha: alpha.as_deref(), over: false, cleared: Rect::default() };
+            decode_vp8_into(data, rows, Lay::Canvas(&laid), cancel, budget.workers, &|_| {})?;
+        } else if whole {
+            dfv::decode_lossless(data, f.width, f.height, rows).map_err(undecoded)?;
+        } else {
+            let mut rgba = rgba_scratch(fw, fh)?;
+            dfv::decode_lossless(data, f.width, f.height, &mut rgba).map_err(undecoded)?;
+            for (line, row) in rows.chunks_exact_mut(cw * 4).zip(rgba.chunks_exact(fw * 4)) {
+                line[f.x as usize * 4..][..fw * 4].copy_from_slice(row);
+            }
+        }
+        if cancel.load(Ordering::Relaxed) != 0 {
+            return Err(Error::cancelled());
+        }
+        upright(picture, self.turn, budget.workers, cancel)
+    }
+}
+
+/// Nothing can be seen through a plane of opacity.
+fn is_opaque(plane: &[u8]) -> bool {
+    plane.chunks(4096).all(|c| c.iter().fold(255, |all, a| all & a) == 255)
 }
 
 /// `4 * w * h` zeroed bytes, or Python's words for no memory.
@@ -725,6 +798,10 @@ impl Whole for WholeWebp {
 
     fn decode_marking(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize, rows: &dyn RowsDone) -> Result<Option<String>, Error> {
         self.decode_into(out, cancel, workers, rows).map(|()| None)
+    }
+
+    fn rich(&self, _floats: bool, budget: Budget, cancel: &AtomicI32) -> Option<Result<Got, Error>> {
+        self.alpha.then(|| self.rgba(budget, cancel).map(Got::shown))
     }
 }
 
@@ -1940,7 +2017,7 @@ mod tests {
         let file = fixture(name);
         let d = demux(&file).unwrap();
         assert!(d.alpha_flag && d.first.alpha.is_some());
-        let whole = WholeWebp { data: Mapped::from_vec(file), d };
+        let whole = WholeWebp { data: Mapped::from_vec(file), d, turn: 1, alpha: false, opaque: Opaque::default() };
         for workers in [1, 2, 8] {
             let mut out = vec![0u8; 16 * 300 * 3];
             whole.decode(&mut out, &AtomicI32::new(0), workers).unwrap();
@@ -1978,7 +2055,7 @@ mod tests {
         ] {
             let d = demux(&f).unwrap();
             assert_eq!(d.alpha_flag, flag);
-            let whole = WholeWebp { data: Mapped::from_vec(f), d };
+            let whole = WholeWebp { data: Mapped::from_vec(f), d, turn: 1, alpha: false, opaque: Opaque::default() };
             let mut out = vec![0u8; (w * h * 3) as usize];
             whole.decode(&mut out, &AtomicI32::new(0), 2).unwrap();
             assert!(&out == want, "alpha flag {flag}");
@@ -2198,7 +2275,7 @@ mod tests {
         let anim = chunk(b"ANIM", &[0; 6]);
         let f = riff(&[vp8x(0x02, 80, 60), anim, anmf(6, 4, 61, 45, &vp8)].concat());
         let d = demux(&f).unwrap();
-        let whole = WholeWebp { data: Mapped::from_vec(f), d };
+        let whole = WholeWebp { data: Mapped::from_vec(f), d, turn: 1, alpha: false, opaque: Opaque::default() };
         let mut out = vec![0u8; 80 * 60 * 3];
         whole.decode(&mut out, &AtomicI32::new(0), 4).unwrap();
         let (_, _, want) = dfv::reference_rgb(&image).unwrap();

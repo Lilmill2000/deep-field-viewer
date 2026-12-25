@@ -1,4 +1,40 @@
 {
+ "accesskit 0.25.2": {
+  "from": [
+   "src/geometry.rs: A 2D affine transform. Derived from [kurbo](https://github.com/linebender/kurbo). [derive(Clone, Copy, Debug, PartialEq)] [cfg_attr(feature = \"schemars\", de",
+   "src/geometry.rs: A 2D point. Derived from [kurbo](https://github.com/linebender/kurbo). [derive(Clone, Copy, Default, PartialEq)] [cfg_attr(feature = \"schemars\", ",
+   "src/geometry.rs: A rectangle. Derived from [kurbo](https://github.com/linebender/kurbo). [derive(Clone, Copy, Default, PartialEq)] [cfg_attr(feature = \"schemars\", ",
+   "src/geometry.rs: A 2D size. Derived from [kurbo](https://github.com/linebender/kurbo). [derive(Clone, Copy, Default, PartialEq)] [cfg_attr(feature = \"schemars\", ",
+   "src/geometry.rs: A 2D vector. Derived from [kurbo](https://github.com/linebender/kurbo).",
+   "src/lib.rs: The following is based on the technique described here: https://viruta.org/reducing-memory-consumption-in-librsvg-2.html"
+  ],
+  "holders": [
+   "Copyright 2018 The Chromium Authors. All rights reserved",
+   "Copyright 2018 The kurbo Authors",
+   "Copyright 2021 The AccessKit Authors. All rights reserved",
+   "Copyright 2023 The AccessKit Authors. All rights reserved"
+  ],
+  "words": {
+   "BSD": [
+    "src/lib.rs"
+   ]
+  }
+ },
+ "accesskit_consumer 0.39.3": {
+  "holders": [
+   "Copyright 2018 The Chromium Authors. All rights reserved",
+   "Copyright 2021 The AccessKit Authors. All rights reserved",
+   "Copyright 2021 The Chromium Authors. All rights reserved",
+   "Copyright 2022 The AccessKit Authors. All rights reserved",
+   "Copyright 2023 The AccessKit Authors. All rights reserved"
+  ],
+  "words": {
+   "BSD": [
+    "src/iterators.rs",
+    "src/node.rs"
+   ]
+  }
+ },
  "adler2 2.0.1": {
   "from": [
    "README.md: This is a fork of the adler crate as the [original](https://github.com/jonas-schievink/adler) has been archived and is no longer updated b"
@@ -12,6 +48,14 @@
  },
  "as-raw-xcb-connection 1.0.1": {},
  "base64 0.23.1": {},
+ "bcdec_rs 0.2.1": {
+  "from": [
+   "README.md: A safe, no_std, pure Rust port of the [bcdec](https://github.com/iOrange/bcdec) C library",
+   "src/lib.rs: modified half_to_float_fast4 from https://gist.github.com/rygorous/2144712 modified for Rust port to avoid unsafe unions and transmutes",
+   "src/lib.rs: A safe, no_std, pure Rust port of [bcdec](https://github.com/iOrange/bcdec).",
+   "src/lib.rs: A mostly 1:1 translation of the code and comments found here: https://github.com/iOrange/bcdec/blob/main/bcdec.h Names are shortened and pointer ari"
+  ]
+ },
  "bit_field 0.10.4": {},
  "bitflags 2.13.2": {
   "holders": [
@@ -151,6 +195,11 @@
   ],
   "holders": [
    "© 2026 Unicode®, Inc"
+  ]
+ },
+ "hashbrown 0.17.2": {
+  "from": [
+   "src/control/group/generic.rs: This algorithm is derived from https://graphics.stanford.edu/~seander/bithacks.html##ValueInWord"
   ]
  },
  "imagesize 0.15.0": {
@@ -331,6 +380,7 @@
    "Copyright 2017 Robert Grosse"
   ]
  },
+ "static_assertions 1.1.0": {},
  "strict-num 0.1.1": {},
  "svgtypes 0.16.2": {
   "holders": [
@@ -381,6 +431,12 @@
   ]
  },
  "unicode-vo 0.1.0": {},
+ "uuid 1.29.3": {
+  "holders": [
+   "Copyright 2013-2014 The Rust Project Developers",
+   "Copyright 2018 The Uuid Project Developers"
+  ]
+ },
  "wayland-backend 0.3.17": {
   "c": "src/sys/client_impl/log_shim.c"
  },
@@ -585,16 +641,24 @@
  "wayland-sys 0.31.11": {},
  "weezl 0.1.12": {},
  "windows 0.101.0": {},
+ "windows 0.62.2": {},
  "windows-collections 0.101.0": {},
+ "windows-collections 0.3.2": {},
  "windows-core 0.101.0": {},
+ "windows-core 0.62.2": {},
  "windows-future 0.101.0": {},
+ "windows-future 0.3.2": {},
  "windows-link 0.101.0": {},
  "windows-link 0.2.1": {},
  "windows-numerics 0.101.0": {},
+ "windows-numerics 0.3.1": {},
  "windows-reference 0.101.0": {},
  "windows-result 0.101.0": {},
+ "windows-result 0.4.1": {},
  "windows-strings 0.101.0": {},
+ "windows-strings 0.5.1": {},
  "windows-sys 0.61.2": {},
+ "windows-threading 0.2.1": {},
  "windows-time 0.101.0": {},
  "winit 0.31.0-beta.5": {},
  "winit-appkit 0.31.0-beta.5": {},
@@ -605,7 +669,6 @@
  },
  "winit-core 0.31.0-beta.5": {},
  "winit-wayland 0.31.0-beta.5": {},
- "winit-x11 0.31.0-beta.5": {},
  "x11-dl 2.21.0": {},
  "x11rb 0.13.2": {
   "from": [

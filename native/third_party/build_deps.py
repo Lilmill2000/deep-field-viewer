@@ -255,15 +255,15 @@ RECIPES = [
     # CHANGELOG, not from a repository around it. -O2, not CMake's -O3: that
     # makes 9.2 MB of the exe, mostly plain C that no x86-64 CPU runs, against
     # 5.5, for 4 to 5 % of its speed (P5-3a; -Os: 4.3 MB, but 30 to 40 %).
-    # Without the code for more than 8 bits, which nothing here saves: 1.6 MB
-    # less, and the same bytes (P5-11).
+    # 10 bits (P6-E6) have code of their own; a still picture needs little of it
+    # (the last edits).
     Recipe(
         "libaom", "cmake",
         options=('-DCMAKE_C_FLAGS_RELEASE=-O2 -DNDEBUG -DDFV_LIB=aom -include "@SHIM@/mem.h"',
                  "-DBUILD_SHARED_LIBS=0", "-DCONFIG_AV1_ENCODER=1", "-DCONFIG_AV1_DECODER=0",
                  "-DENABLE_NASM=1", "-DENABLE_APPS=0", "-DENABLE_DOCS=0", "-DENABLE_EXAMPLES=0", "-DENABLE_TESTS=0",
                  "-DENABLE_TESTDATA=0", "-DENABLE_TOOLS=0", "-DCONFIG_WEBM_IO=0", "-DCONFIG_LIBYUV=0",
-                 "-DCONFIG_AV1_HIGHBITDEPTH=0", "-DCONFIG_DENOISE=0",
+                 "-DCONFIG_AV1_HIGHBITDEPTH=1", "-DCONFIG_DENOISE=0",
                  "-DCONFIG_RUNTIME_CPU_DETECT=1", "-DGIT_EXECUTABLE=no-git", "-DPERL_EXECUTABLE=@PERL@"),
         targets=("aom",),
         libs={"libaom.a": "dfv_aom"},
@@ -382,6 +382,64 @@ void *dfv_aom_zeroed(size_t align, size_t size) {
              "      extern void *dfv_aom_zeroed(size_t align, size_t size);\n"
              "      ybf->buffer_alloc = (uint8_t *)dfv_aom_zeroed(32, (size_t)frame_size);\n"),
             ("aom_scale/generic/yv12config.c", "      memset(ybf->buffer_alloc, 0, ybf->buffer_alloc_sz);\n", ""),
+            # One still picture is never predicted from another: what only films
+            # need is the plainest there is, and what compares a block with
+            # those of other pictures isn't there. (Of the 1.1 MB that 10 bits
+            # would add to the exe, 0.12 are left.)
+            ("cmake/rtcd.pl", "    if ($n eq \"x\") {\n",
+             "    if ($n eq \"x\" || $fn =~ /^aom_(highbd_)?((8|10|12)_)?(sad|masked_|obmc_|sub_pixel_|i?fft|upsampled_|comp_|blend_a64_d16)\n"
+             "        |^aom_highbd_(8|12)_|^aom_lowbd_blend|^aom_compute_\n"
+             "        |^av1_(highbd_)?(dist_wtd_|warp_affine|convolve_(x|y|2d)|apply_temporal|build_compound|wedge_)/x) {\n"),
+            ("av1/encoder/encoder.c", """  ppi->fn_ptr[BT].sdaf = SDAF;                            \\
+  ppi->fn_ptr[BT].vf = VF;                                \\
+  ppi->fn_ptr[BT].svf = SVF;                              \\
+  ppi->fn_ptr[BT].svaf = SVAF;                            \\
+  ppi->fn_ptr[BT].sdx4df = SDX4DF;                        \\
+  ppi->fn_ptr[BT].sdx3df = SDX3DF;
+""", "  ppi->fn_ptr[BT].vf = VF;\n"),
+            ("av1/encoder/encoder.c", """  ppi->fn_ptr[BT].osdf = OSDF;    \\
+  ppi->fn_ptr[BT].ovf = OVF;      \\
+  ppi->fn_ptr[BT].osvf = OSVF;
+""", "\n"),
+            ("av1/encoder/encoder.c", "  ppi->fn_ptr[BT].msdf = MCSDF; \\\n  ppi->fn_ptr[BT].msvf = MCSVF;\n", "\n"),
+            ("av1/encoder/encoder.c", "  ppi->fn_ptr[BT].sdsf = SDSF;   \\\n  ppi->fn_ptr[BT].sdsx4df = SDSX4DF;\n", "\n"),
+            ("av1/encoder/encoder_utils.h", """  ppi->fn_ptr[BT].sdf = SDF;                                     \\
+  ppi->fn_ptr[BT].sdaf = SDAF;                                   \\
+  ppi->fn_ptr[BT].vf = VF;                                       \\
+  ppi->fn_ptr[BT].svf = SVF;                                     \\
+  ppi->fn_ptr[BT].svaf = SVAF;                                   \\
+  ppi->fn_ptr[BT].sdx4df = SDX4DF;                               \\
+  ppi->fn_ptr[BT].sdx3df = SDX3DF;
+""", """  {                                                              \\
+    ppi->fn_ptr[BT].sdf = SDF;                                   \\
+    ppi->fn_ptr[BT].vf = VF;                                     \\
+  }
+"""),
+            *(("av1/encoder/encoder_utils.h", f"#define {name}(WIDTH, HEIGHT, BD){' ' * n}\\\n  HIGHBD_BFP(",
+               f"#define {name}(WIDTH, HEIGHT, BD) \\\n  if (BD == 10) HIGHBD_BFP(") for name, n in (("HIGHBD_BFP_WRAPPER", 28), ("HIGHBD_BFP_WRAPPER_NO_SAD_AVG", 17))),
+            ("av1/encoder/encoder_utils.h", "  ppi->fn_ptr[BT].msdf = MCSDF;       \\\n  ppi->fn_ptr[BT].msvf = MCSVF;\n", "\n"),
+            ("av1/encoder/encoder_utils.h", "  ppi->fn_ptr[BT].sdsf = SDSF;          \\\n  ppi->fn_ptr[BT].sdsx4df = SDSX4DF;\n", "\n"),
+            ("av1/encoder/encoder_utils.h", "  ppi->fn_ptr[BT].osdf = OSDF;           \\\n  ppi->fn_ptr[BT].ovf = OVF;             \\\n  ppi->fn_ptr[BT].osvf = OSVF;\n", "\n"),
+            *((f"aom_dsp/{file}", first, "".join(f"#undef {name}\n#define {name}(w, h)\n" for name in names.split()) + first)
+              for file, first, names in (
+                  ("sad.c", "HIGHBD_SADMXN_ALL(128, 128)\n",
+                   "HIGHBD_SADMXN_AVG HIGHBD_SADMXN_SKIP HIGHBD_SAD_MXNX4D_NO_SKIP HIGHBD_SAD_MXNX4D HIGHBD_SAD_MXNX3D"),
+                  ("variance.c", "\nVARIANCES(128, 128)\n", "SUBPIX_VAR SUBPIX_AVG_VAR"),
+                  ("variance.c", "\nMASK_SUBPIX_VAR(4, 4)\n", "MASK_SUBPIX_VAR"),
+                  ("variance.c", "\nOBMC_VAR(4, 4)\n", "OBMC_VAR OBMC_SUBPIX_VAR"),
+                  ("variance.c", "HIGHBD_VARIANCES(128, 128)\n", "HIGHBD_SUBPIX_VAR HIGHBD_SUBPIX_AVG_VAR"),
+                  ("variance.c", "HIGHBD_MASK_SUBPIX_VAR(4, 4)\n", "HIGHBD_MASK_SUBPIX_VAR"),
+                  ("variance.c", "HIGHBD_OBMC_VAR(4, 4)\n", "HIGHBD_OBMC_VAR HIGHBD_OBMC_SUBPIX_VAR"),
+                  ("x86/highbd_variance_avx2.c", "HIGHBD_SUBPIX_VAR(128, 128)\n", "HIGHBD_SUBPIX_VAR"))),
+            # (10 bits only: those of 8 and 12 are nobody's.)
+            *(("aom_dsp/variance.c", f"  uint32_t aom_highbd_{bits}_variance##W##x##H##_c(", f"  static inline uint32_t unused_{bits}_##W##x##H(")
+              for bits in (8, 12)),
+            *(("aom_dsp/x86/highbd_variance_sse2.c", f"  uint32_t aom_highbd_{bits}_variance##w##x##h##_sse2(", f"  static inline uint32_t unused_{bits}_##w##x##h(")
+              for bits in (8, 12)),
+            ("aom_dsp/x86/highbd_variance_sse4.c", "uint32_t aom_highbd_8_sub_pixel_variance4x4_sse4_1(", "#if 0\nuint32_t aom_highbd_8_sub_pixel_variance4x4_sse4_1("),
+            ("aom_dsp/x86/highbd_variance_sse4.c", "  return aom_highbd_12_variance4x4(CONVERT_TO_BYTEPTR(temp3), 4, dst,\n                                   dst_stride, sse);\n}\n", "}\n#endif\n"),
+            *(("aom_dsp/x86/highbd_variance_sse2.c", f"FNS(sse2)\n\n#undef FNS\n#undef FN\n\n{after}", f"#undef FNS\n#undef FN\n\n{after}")
+              for after in ("// The 2 unused", "static uint64_t mse_4xh")),
         ),
     ),
     # JPEG 2000 (4.9, 5.5): the library only.

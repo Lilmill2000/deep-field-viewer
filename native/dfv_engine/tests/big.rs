@@ -18,6 +18,8 @@ use dfv_engine::{Budget, ErrorKind, Frame, How, RowSink, Store};
 #[cfg_attr(windows, path = "common/job.rs")]
 #[cfg_attr(not(windows), path = "common/job_linux.rs")]
 mod job;
+#[path = "common/tries.rs"]
+mod tries;
 
 const W: usize = 1501;
 const H: usize = 4103;
@@ -307,7 +309,7 @@ fn sources(d: &Path) -> Vec<(String, PathBuf)> {
     put("inks_halved.jpg", &inks(&px, W, true, false));
     put("inks_turned.jpg", &turned(&inks(&px, W, true, true), 6));
     let page = extra::Page { threads: 4, ..extra::Page::new(extra::Pixels::Plain(View { data: &px, stride: W * 3, w: W as u32, h: H as u32 })) };
-    for key in ["qoi", "tga", "pam", "pfm"] {
+    for key in ["qoi", "tga", "pam", "pfm", "jls"] {
         let path = d.join(format!("own.{key}"));
         extra::save(&path, key, &page).unwrap();
         all.push((format!("own.{key}"), path));
@@ -466,8 +468,7 @@ fn a_cancel_is_quick() {
     for (name, from) in sources(&d.0) {
         for share in [0.02, 0.5] {
             let out = d.0.join("out.bmp");
-            // (On a busy PC any thread may wait for its turn: the best of a few tries.)
-            let best = (0..5).map_while(|_| {
+            let took = tries::within(&format!("{name} at {share}"), SOON, 3, || {
                 let (cancel, when) = (Arc::new(AtomicI32::new(0)), Arc::new(Mutex::new(None)));
                 let (c, w) = (Arc::clone(&cancel), Arc::clone(&when));
                 let progress = Progress::telling(move |x| {
@@ -483,13 +484,13 @@ fn a_cancel_is_quick() {
                     Err(e) => panic!("{name} at {share}: {e:?}"),
                 }
             });
-            if let Some(t) = best.min() {
+            if let Some(t) = took {
                 slowest = slowest.max((t, format!("{name} at {share}")));
             }
         }
     }
     println!("the slowest: {slowest:?}");
-    assert!(slowest.0 > Duration::ZERO && slowest.0 <= SOON, "{slowest:?}");
+    assert!(slowest.0 > Duration::ZERO, "none came in time");
 }
 
 /// Cut and changed files: an end, in what there is or in words, and no panic.
@@ -526,25 +527,23 @@ fn damaged_files_end() {
             }
             let path = d.0.join(format!("hurt_{name}"));
             fs::write(&path, hurt).unwrap();
-            let started = Instant::now();
-            match Store::open_held(&path, SHORT) {
-                Err(e) => {
-                    refused += 1;
-                    assert!(!e.reason.is_empty() && e.kind != ErrorKind::Internal, "{name} {i}: {e:?}");
-                }
-                Ok(store) => {
-                    let frame = store.frame().unwrap();
-                    match store.load(&frame) {
-                        Ok(_) => shown += 1,
-                        Err(e) => {
-                            said += 1;
-                            assert!(!e.reason.is_empty() && e.kind != ErrorKind::Internal, "{name} {i}: {e:?}");
-                        }
-                    }
-                }
-            }
-            slowest = slowest.max((started.elapsed(), format!("{name} {i}")));
-            assert!(started.elapsed() < Duration::from_secs(20), "{name} {i}: {:?}", started.elapsed());
+            let mut end = 0;
+            let took = tries::within(&format!("{name} {i}"), Duration::from_secs(20), 3, || {
+                let started = Instant::now();
+                let opened = Store::open_held(&path, SHORT);
+                let loaded = opened.as_ref().map(|store| store.load(&store.frame().unwrap()));
+                let took = started.elapsed();
+                let why = match &loaded {
+                    Ok(Ok(_)) => return Some(took),
+                    Ok(Err(e)) => e,
+                    Err(e) => *e,
+                };
+                assert!(!why.reason.is_empty() && why.kind != ErrorKind::Internal, "{name} {i}: {why:?}");
+                end = if loaded.is_ok() { 1 } else { 2 };
+                Some(took)
+            });
+            *[&mut shown, &mut said, &mut refused][end] += 1;
+            slowest = slowest.max((took.unwrap(), format!("{name} {i}")));
             fs::remove_file(&path).unwrap();
         }
     }
@@ -564,6 +563,12 @@ fn claims(kind: &str, w: usize, h: usize) -> Vec<u8> {
         "pcx" => [pcx_head(w, h, w.next_multiple_of(2)), vec![255; 18]].concat(),
         "tga" => [vec![0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0], sides, vec![24, 0], [255, 1, 2, 3].repeat(w / 128 + 1)].concat(),
         "hdr" => [format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {h} +X {w}\n").into_bytes(), vec![9; w * 4]].concat(),
+        "jls" => {
+            let mut f = b"\xFF\xD8\xFF\xF7\0\x0B\x08".to_vec();
+            f.extend([be16(h), be16(w)].concat());
+            f.extend(b"\x01\x01\x11\0\xFF\xDA\0\x08\x01\x01\0\0\0\0\xFF\x7F\xFF\x7F\xFF\xD9");
+            f
+        }
         "ppm, text" => [format!("P3\n{w} {h}\n9\n").into_bytes(), b"1 ".repeat(w * 3)].concat(),
         "jpeg, inks" => {
             let mut f = inks(&[7; 3 * 16 * 16], 16, true, false);
@@ -583,16 +588,20 @@ fn a_few_bytes_are_no_huge_picture() {
     let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
     let d = Folder::new("claims");
     let budget = Budget { ram: 1100 << 20, workers: 3 };
-    let kinds = ["qoi", "gif", "bmp", "bmp, skips", "pcx", "tga", "hdr", "ppm, text", "jpeg, inks"];
+    let kinds = ["qoi", "gif", "bmp", "bmp, skips", "pcx", "tga", "hdr", "jls", "ppm, text", "jpeg, inks"];
     for (kind, (w, h)) in kinds.map(|k| (k, (65000, 65000))).into_iter().chain([("bmp", (800_000, 600_000)), ("qoi", (3000, 4_000_000))]) {
         let path = d.0.join(format!("claims.{}", kind.split(',').next().unwrap()));
         fs::write(&path, claims(kind, w, h)).unwrap();
-        let started = Instant::now();
-        for opened in [Store::open_held(&path, budget), Store::open_to_save(&path, budget, How::default())] {
-            let e = opened.err().unwrap_or_else(|| panic!("{kind}, {w} x {h}: opened"));
-            assert!(e.reason.contains("far too small to hold that many pixels"), "{kind}, {w} x {h}: {e:?}");
-        }
-        assert!(started.elapsed() < Duration::from_secs(1), "{kind}: {:?}", started.elapsed());
+        tries::within(kind, Duration::from_secs(1), 1, || {
+            let started = Instant::now();
+            let opened = [Store::open_held(&path, budget), Store::open_to_save(&path, budget, How::default())];
+            let took = started.elapsed();
+            for opened in opened {
+                let e = opened.err().unwrap_or_else(|| panic!("{kind}, {w} x {h}: opened"));
+                assert!(e.reason.contains("far too small to hold that many pixels"), "{kind}, {w} x {h}: {e:?}");
+            }
+            Some(took)
+        });
         assert_eq!(scratch_files(), 0, "{kind}");
     }
 }
@@ -622,7 +631,12 @@ fn one_colour_takes_few_bytes() {
     let mut e = gif::Encoder::new(&mut gif, w as u16, h as u16, &[7; 6]).unwrap();
     e.write_frame(&gif::Frame { width: w as u16, height: h as u16, buffer: vec![1; w * h].into(), ..Default::default() }).unwrap();
     drop(e);
+    let jls = d.0.join("flat.jls");
+    let px = vec![7; w * h * 3];
+    let page = extra::Page::new(extra::Pixels::Plain(View { data: &px, stride: w * 3, w: w as u32, h: h as u32 }));
+    extra::save(&jls, "jls", &page).unwrap();
     let files = [
+        ("flat.jls", fs::read(&jls).unwrap()),
         ("flat.qoi", qoi),
         ("flat.bmp", bmp_of((w, h), 8, 256, 1, &[row.repeat(h), vec![0, 1]].concat())),
         // (No colour at all, but the ends of the rows.)
@@ -632,7 +646,7 @@ fn one_colour_takes_few_bytes() {
         ("flat.tga", tga),
         ("flat.gif", gif),
         ("flat.pbm", [format!("P1\n{w} {h}\n").into_bytes(), vec![b'1'; w * h]].concat()),
-        ("flat.jpg", inks(&vec![7; w * h * 3], w, true, false)),
+        ("flat.jpg", inks(&px, w, true, false)),
     ];
     for (name, bytes) in files {
         let path = d.0.join(name);

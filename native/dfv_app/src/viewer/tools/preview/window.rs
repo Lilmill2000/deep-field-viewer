@@ -24,10 +24,11 @@ use crate::viewer::chrome::clip;
 use crate::viewer::os::{Cursor, Event, Key, Msg, Pointer, Second, Win};
 use crate::viewer::remote::uncovered;
 use crate::viewer::render::{draw_canvas_with, shift, BackBuffer, Rect, Source};
+use crate::viewer::ui::access::{Kind, Parts};
 use crate::viewer::ui::edit::shown;
 use crate::viewer::ui::host::Host;
 use crate::viewer::ui::layout::MARGIN;
-use crate::viewer::ui::style::Role;
+use crate::viewer::ui::style::{wanted, Role};
 use crate::viewer::ui::{Change, Control, Id, Node, Tree};
 use crate::viewer::view::{level_for, Geom, View, ZOOM_STEP};
 
@@ -45,6 +46,11 @@ pub mod id {
     pub const TURNS: Id = 8;
     pub const SWAP: Id = 9;
 }
+
+/// For a screen reader: the views, the text and the line below them.
+const VIEWS: Id = 100;
+const TEXT: Id = 102;
+const HINT_LINE: Id = 103;
 
 const UPDATE: &str = "Update preview";
 /// The settings are others than those of what is shown.
@@ -112,8 +118,9 @@ pub struct Window {
     pub(super) titles: [Words; 2],
     pub(super) text: Words,
     pub(super) hint: Words,
-    /// The size and dpi all that was placed for; None: it is to be placed anew.
-    laid: Option<(i32, i32, u32)>,
+    /// The size and dpi all that was placed for, and by which of the user's settings
+    /// (`style::wanted`); None: it is to be placed anew.
+    laid: Option<(i32, i32, u32, u32)>,
     formats: Vec<&'static SaveFormat>,
     win: Win,
     owner: Win,
@@ -379,10 +386,11 @@ impl Window {
     }
 
     fn place(&mut self, w: i32, h: i32, dpi: u32) {
-        if self.laid == Some((w, h, dpi)) {
+        let laid = Some((w, h, dpi, wanted().0));
+        if self.laid == laid {
             return;
         }
-        self.laid = Some((w, h, dpi));
+        self.laid = laid;
         self.strip.place(Rect { x: 0, y: 0, w, h }, dpi);
         self.strip.settle();
         let style = self.strip.style();
@@ -669,6 +677,19 @@ impl Second for Window {
         self.settle();
     }
 
+    /// The controls, and what is shown and said below them.
+    fn parts(&self, parts: &mut Parts) {
+        self.strip.parts(parts);
+        for i in (0..2).filter(|&i| self.canvases[i].w > 0) {
+            parts.add(VIEWS + i as Id, Kind::Picture, self.titles[i].says(), self.canvases[i]);
+        }
+        for (id, words, kind) in [(TEXT, &self.text, Kind::Words), (HINT_LINE, &self.hint, Kind::News)] {
+            if !words.says().trim().is_empty() {
+                parts.add(id, kind, words.says().trim(), words.at);
+            }
+        }
+    }
+
     fn cursor(&self) -> Cursor {
         match self.drag {
             Some(_) => Cursor::Grab,
@@ -728,7 +749,6 @@ impl Words {
         self.host.say(0, words, false);
     }
 
-    #[cfg(test)]
     pub(super) fn says(&self) -> &str {
         &self.host.tree.nodes[0].words
     }

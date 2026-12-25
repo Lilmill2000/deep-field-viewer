@@ -72,9 +72,9 @@ pub(crate) fn crop_start(whole: usize, part: usize, off: (i32, u32)) -> Option<u
 /// the CPU's first cache. (Rows that stay rows go one by one.)
 const BLOCK: usize = 16;
 
-/// The upright picture's rows (packed RGB), written by several threads at
-/// once, each its own part of the coded picture.
-pub(crate) struct Canvas<'a> {
+/// The upright picture's rows (packed RGB, or pixels of `PX` bytes), written by
+/// several threads at once, each its own part of the coded picture.
+pub(crate) struct Canvas<'a, const PX: usize = 3> {
     to: *mut u8,
     len: usize,
     place: Place,
@@ -83,11 +83,17 @@ pub(crate) struct Canvas<'a> {
 
 // SAFETY: whoever calls `Canvas::put` answers for giving no pixel to two
 // threads; nothing here is read back.
-unsafe impl Send for Canvas<'_> {}
-unsafe impl Sync for Canvas<'_> {}
+unsafe impl<const PX: usize> Send for Canvas<'_, PX> {}
+unsafe impl<const PX: usize> Sync for Canvas<'_, PX> {}
 
 impl<'a> Canvas<'a> {
     pub fn new(out: &'a mut [u8], place: Place) -> Canvas<'a> {
+        Canvas::of(out, place)
+    }
+}
+
+impl<'a, const PX: usize> Canvas<'a, PX> {
+    pub fn of(out: &'a mut [u8], place: Place) -> Canvas<'a, PX> {
         Canvas { to: out.as_mut_ptr(), len: out.len(), place, _out: PhantomData }
     }
 
@@ -104,16 +110,16 @@ impl<'a> Canvas<'a> {
         if cols.is_empty() || shown.is_empty() {
             return;
         }
-        let row = 3 * place.size.0;
+        let row = PX * place.size.0;
         // Where the picture's pixel (x, y) goes, checked to be in it.
         let to = |x: usize, y: usize| {
             let (c, r) = place.at(x, y);
             assert!(c >= 0 && r >= 0 && (c as usize) < place.size.0 && (r as usize) < place.size.1);
-            let at = r as usize * row + c as usize * 3;
-            assert!(at + 3 <= self.len);
+            let at = r as usize * row + c as usize * PX;
+            assert!(at + PX <= self.len);
             at
         };
-        let width = 3 * x.len();
+        let width = PX * x.len();
         if place.upright() && cols == x {
             for y in shown {
                 let (first, _) = (to(x.start, y), to(x.end - 1, y));
@@ -123,10 +129,10 @@ impl<'a> Canvas<'a> {
             }
             return;
         }
-        let along = |l: [isize; 2]| (l[1] * row as isize) + l[0] * 3;
+        let along = |l: [isize; 2]| (l[1] * row as isize) + l[0] * PX as isize;
         let step_x = along([place.col[1], place.row[1]]);
         let step_y = along([place.col[2], place.row[2]]);
-        let rows_stay = step_x.unsigned_abs() == 3;
+        let rows_stay = step_x.unsigned_abs() == PX;
         let rows = if rows_stay { 1 } else { BLOCK };
         let mut block = vec![0u8; rows * width];
         for y0 in shown.clone().step_by(rows) {
@@ -142,11 +148,11 @@ impl<'a> Canvas<'a> {
             to(cols.end - 1, y0 + n - 1);
             let x0 = cols.start - x.start;
             let put = |x: usize, k: usize| {
-                let from = &block[k * width + (x0 + x) * 3..][..3];
+                let from = &block[k * width + (x0 + x) * PX..][..PX];
                 let at = first as isize + x as isize * step_x + k as isize * step_y;
                 // SAFETY: inside the picture (the corners were checked), and
                 // this call's alone.
-                unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), self.to.offset(at), 3) };
+                unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), self.to.offset(at), PX) };
             };
             // Along the picture's rows in the inner loop.
             if rows_stay {

@@ -4,6 +4,7 @@
 //! Windows or a drive, the other systems have words of their own (P6-S5;
 //! `tests/windows_only.rs` looks for more).
 
+use crate::foreign::Foreign;
 use crate::text::{py_cut, py_first_line, py_strip, size_words, thousands};
 
 // ---------------------------------------------------------------------------
@@ -43,6 +44,11 @@ pub const EMPTY: &str = "This file is empty (0 bytes): there is no picture in it
 pub const EMBEDDED_OUTSIDE: &str = "This file is damaged or incomplete: the small picture inside it lies past the end of the file. Get a fresh copy of the file if you can.";
 /// imaging.py:663.
 pub const DAMAGED_PART: &str = "This file is damaged or incomplete: part of the picture is missing or wrong. Get a fresh copy of the file if you can.";
+
+/// A PICT that is more than pictures (new, P6-F17).
+pub const PICT_LEFT_OUT: &str = "This file also holds lines, shapes or text, which this viewer can't draw: only the pictures in it are shown.";
+/// Any EPS that is shown (new, P6-F17).
+pub const EPS_PREVIEW: &str = "This is only the small preview that the file has with it: the drawing itself is written in PostScript, which this viewer can't draw.";
 
 /// `Store::again_to_save` (new, P6-V9): the file isn't the one that was opened.
 pub const CHANGED: &str = "This picture's file has been changed since it was opened. The picture is too big for the free memory, so it is read from its file again to be saved, and what is there now may be another picture. Open the file again, then save it.";
@@ -257,6 +263,18 @@ pub const VIPS_CANT_SHOW: &str = "libvips can't show this file as it should look
 
 /// formats.py:1410-1411.
 pub const NOT_A_PICTURE: &str = "This file isn't a picture this viewer can read: its contents don't match any picture format it knows, whatever the file's name says.";
+
+/// A file that is no picture, or of a kind that no version opens (P6-F4).
+#[cold]
+pub fn foreign(what: Foreign) -> String {
+    let doesnt = "Deep Field Viewer doesn't open";
+    match what {
+        Foreign::Drawing(a) => format!("This is {a} file, a drawing or a page, which {doesnt}. Open it in the program that made it and export it as a PNG or SVG."),
+        Foreign::Packed(a) => format!("This is {a} file, a kind of picture {doesnt}. Open it in a program for such files and save it as a TIFF or PNG."),
+        Foreign::Volume(a) => format!("This is {a} volume, a body in many slices, which {doesnt}. Open it in a program for such files and export its slices as TIFF or PNG."),
+        Foreign::Video => format!("This is a video or a sound, and {doesnt} these, only pictures. Open it in a video player."),
+    }
+}
 
 /// `_unreadable("heif")`'s reason (formats.py:1426-1439): `have` says, for
 /// each of the Store packages named `names`, whether it is installed (None:

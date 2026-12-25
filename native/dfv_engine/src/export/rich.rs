@@ -6,7 +6,7 @@
 //!
 //! - `want` chooses, by the header alone (`Header::more`) and the format's row
 //!   of `extra::TABLE`, but only for the formats of `TAKES`, whose writers are
-//!   given more here. **To add one** (E6's four): its key there, its writer in
+//!   given more here. **To add one**: its key there, its writer in
 //!   `Job::write_rich` if it isn't one of `extra`'s, and, if it reads as rich,
 //!   its kind in `rich::read` and `Header::more`.
 //! - `save` is that road: `Store::rich` reads the picture, `Job::from_rich`
@@ -21,21 +21,21 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use super::colour_plan::Colour;
-use super::extra::{self, Alpha, Colours, Keeps, Page, Pixels};
+use super::extra::{self, Alpha, Colours, Keeps, Page, Pixels, Several};
 use super::follow::Source;
-use super::formats::SaveFormat;
+use super::formats::{self, SaveFormat};
 use super::geometry::{axis_crop_pixels, is_level};
 use super::parts::Crop;
 use super::piece::{no_room, Calls};
 use super::progress::{Stage, Told};
 use super::tiff::Shape;
-use super::{cancelled, conversion, loading_work, ms_since, png, steps, tiff, writing_work, Job, Refusal, Request, Road, Saved, Steps};
+use super::{cancelled, conversion, loading_work, ms_since, png, refusal, steps, writing_work, Job, Refusal, Request, Road, Saved, Steps};
 use crate::budget::Budget;
 use crate::colour::{plan_deep, profile_is_srgb, profile_name, shown};
 use crate::error::{Error, ErrorKind};
 use crate::messages;
 use crate::meta::Blocks;
-use crate::rich::change::{brought, by_rows, crop, cut_corners, reaches_out, seen_through, Mix, Row};
+use crate::rich::change::{brought, by_rows, calm_unseen, crop, cut_corners, reaches_out, seen_through, tame, Mix, Row};
 use crate::rich::resize::{called, resized, turned};
 use crate::rich::{Got, More, Picture, Samples};
 use crate::sniff::Kind;
@@ -45,9 +45,22 @@ use crate::tiff::tone::Stretch;
 
 /// The formats whose writers are given transparency and more than 8 bits here,
 /// as far as their rows in `extra::TABLE` say.
-const TAKES: [&str; 19] = [
-    "png", "tiff", "jxr", "tga", "qoi", "pam", "ppm", "pgm", "pfm", "gif", "ico", "exr", "hdr", "psd", "dds", "sgi", "icns", "cur", "xpm",
+const TAKES: [&str; 24] = [
+    "png", "tiff", "webp", "jxl", "avif", "jp2", "jxr", "tga", "qoi", "pam", "ppm", "pgm", "pfm", "gif", "ico", "exr", "hdr", "psd", "dds", "sgi",
+    "icns", "cur", "xpm", "jls",
 ];
+
+/// Those of them whose floats may be any numbers. Another's are light, and what is
+/// scaled to be shown (`More::measured`) it gets as it is shown.
+const NUMBERS: [&str; 5] = ["tiff", "jxr", "pfm", "exr", "hdr"];
+
+/// What a file of format `key` has of a picture today (`dfv_app formats`): its row of
+/// the table, less what no writer is given yet. (Several pictures: the first, until F15
+/// has them saved.)
+pub fn keeps(key: &str) -> Option<Keeps> {
+    let row = extra::of(key)?.keeps;
+    Some(Keeps { several: Several::First, ..formats::save(key).and_then(given).unwrap_or(row) })
+}
 
 /// What a file of `fmt` is given: what the format keeps, or a plain picture.
 fn given(fmt: &SaveFormat) -> Option<Keeps> {
@@ -60,7 +73,7 @@ fn given(fmt: &SaveFormat) -> Option<Keeps> {
 struct Want {
     /// With the picture's opacity.
     alpha: bool,
-    /// Of each sample, at most: 8, 16 or 32 (float).
+    /// Of each sample, at most, as the writer is given it: 8, 16 or 32 (float).
     bits: u8,
     /// The format has a place for opacity, whether the picture has any or not.
     holds_alpha: bool,
@@ -71,7 +84,14 @@ struct Want {
 /// its transparency.
 fn want(more: Option<More>, fmt: &SaveFormat, eight_bits: bool) -> Option<Want> {
     let (more, keeps) = (more?, given(fmt)?);
-    let bits = more.bits.min(if eight_bits { 8 } else { keeps.bits });
+    let most = match keeps.bits {
+        _ if eight_bits => 8,
+        32 if more.measured == Some(true) && !NUMBERS.contains(&fmt.key) => 16,
+        // (AVIF's 10 are made of 16.)
+        9..16 => 16,
+        bits => bits,
+    };
+    let bits = more.bits.min(most);
     // (A brightened one is saved as it is shown, but where the numbers are floats as before.)
     if more.brightened && bits != 32 {
         return None;
@@ -93,6 +113,9 @@ pub enum Lost {
     Floats(u8),
     /// The same, of numbers that are scaled to be shown (`More::measured`).
     Scaled(u8),
+    /// It has so many bits a channel, and the format's three colours share an
+    /// exponent: about 8 bits of each are left (Radiance HDR).
+    Shared(u8),
     /// It has opacity, and what can be seen through was saved on white. (After a
     /// save not said of a picture where that is nothing, if it is known.)
     Transparency,
@@ -102,6 +125,9 @@ pub enum Lost {
     /// The format has only these colours. (Said before saving only: whether the
     /// picture has more isn't known, and the format's name says it too.)
     Colours(Colours),
+    /// The format could have kept transparency (true), or more bits (false), but there
+    /// was too little memory for it. (Said after a save only, beside what was lost by it.)
+    Memory(bool),
     /// These of its EXIF, XMP and IPTC, or a part of them; and the format's name.
     /// (Said after a save only, as `Source` is: nothing looks for them before.)
     Details(Blocks, Why, &'static str),
@@ -131,9 +157,12 @@ impl Lost {
                 format!("The {bits}-bit float original is saved with 16 bits per channel; what is brighter than white becomes white.")
             }
             Lost::Scaled(bits) => format!("The {bits}-bit float original is saved with 16 bits per channel, on the scale it is shown on."),
+            Lost::Shared(bits) => format!("Radiance HDR keeps about 8 bits of detail in each colour of the {bits}-bit original."),
             Lost::Transparency => "Transparency is not kept: what can be seen through becomes white.".into(),
             Lost::Half => "Transparency is kept as on or off for each pixel, with nothing in between.".into(),
             Lost::Colours(_) => format!("The picture is saved with {}.", self.kept()),
+            Lost::Memory(true) => "Too little memory is free to keep the transparency.".into(),
+            Lost::Memory(false) => "Too little memory is free to keep more bits per channel.".into(),
             Lost::Details(blocks, why, format) => {
                 let what = blocks.words();
                 match why {
@@ -163,11 +192,13 @@ impl Lost {
             Lost::Bits(bits) => format!("8 of the {bits} bits"),
             Lost::Depth(of, to) => format!("{to} of the {of} bits"),
             Lost::Floats(bits) | Lost::Scaled(bits) => format!("16-bit whole numbers, not the {bits}-bit floats"),
+            Lost::Shared(bits) => format!("about 8 of the {bits} bits"),
             Lost::Transparency => "no transparency".into(),
             Lost::Half => "transparency only as on or off".into(),
             Lost::Colours(Colours::Palette) => "256 colours".into(),
             Lost::Colours(Colours::Grey) => "only shades of grey".into(),
             Lost::Colours(_) => "only black and white".into(),
+            Lost::Memory(_) => "what there is memory for".into(),
             Lost::Details(blocks, ..) => format!("no {} details", blocks.words()),
             Lost::Source => "no details".into(),
         }
@@ -209,15 +240,19 @@ pub fn keeps_line(h: &Header, fmt: &SaveFormat, eight_bits: bool) -> Option<Stri
 /// bits (None: 8-bit RGB).
 pub(super) fn lost(h: &Header, fmt: &SaveFormat, eight_bits: bool, written: Option<(bool, u8)>) -> Vec<Lost> {
     let (alpha, bits) = written.unwrap_or((false, 8));
+    let keeps = given(fmt);
+    let bits = keeps.map_or(bits, |k| bits.min(k.bits));
     let floats = h.more.filter(|m| m.bits == 32);
     let depth = match bits {
         _ if h.bits <= 8 || eight_bits => None,
         8 => Some(Lost::Bits(h.bits)),
+        // (What comes from such a file goes into one as it was.)
+        _ if fmt.key == "hdr" => (h.kind != Kind::Rgbe).then_some(Lost::Shared(h.bits)),
         16 if floats.is_some_and(|m| m.measured == Some(true)) => Some(Lost::Scaled(h.bits)),
         16 if floats.is_some() => Some(Lost::Floats(h.bits)),
         _ => (h.bits > bits).then_some(Lost::Depth(h.bits, bits)),
     };
-    let cover = match given(fmt).map(|k| k.alpha) {
+    let cover = match keeps.map(|k| k.alpha) {
         _ if !h.alpha || h.opaque.is() => None,
         Some(Alpha::OnOff) if alpha => Some(Lost::Half),
         _ => (!alpha).then_some(Lost::Transparency),
@@ -237,12 +272,34 @@ pub struct Memory {
     /// Those the writer is given, and what of the picture is still held then.
     pub written: u64,
     pub held: u64,
+    /// What it is given.
+    pub given: Given,
+}
+
+/// The pixels of a picture of the rich road.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Given {
+    pub width: u32,
+    pub height: u32,
+    pub alpha: bool,
+    /// Of each sample: 8, 16 or 32 (float).
+    pub bits: u8,
+}
+
+impl Given {
+    pub fn pixels(&self) -> f64 {
+        self.width as f64 * self.height as f64
+    }
+
+    pub fn bytes(&self) -> f64 {
+        self.pixels() * (3.0 + self.alpha as u8 as f64) * self.bits as f64 / 8.0
+    }
 }
 
 impl Memory {
-    /// With `writer(bytes written)`, for the writer.
-    pub fn peak(&self, writer: impl Fn(u64) -> u64) -> u64 {
-        self.making.max(self.held + writer(self.written))
+    /// With what the writer of `fmt` takes on `threads`.
+    pub fn peak(&self, fmt: &SaveFormat, lossless: bool, threads: usize) -> u64 {
+        self.making.max(self.held + fmt.working_memory_rich(self.given, lossless, threads) as u64)
     }
 }
 
@@ -263,13 +320,13 @@ pub fn memory(more: Option<More>, size: (u32, u32), cropped: (u32, u32), made: O
         making = making.max(read + last(part));
         held = last(part);
     }
-    let mut written = last(cropped);
     if let Some(made) = made {
-        written = last(made);
-        making = making.max(held + written);
-        held = written;
+        making = making.max(held + last(made));
+        held = last(made);
     }
-    Some(Memory { read, making, written, held })
+    let (width, height) = made.unwrap_or(cropped);
+    let given = Given { width, height, alpha: want.alpha, bits: want.bits };
+    Some(Memory { read, making, written: last((width, height)), held, given })
 }
 
 // -- The road -------------------------------------------------------------------------
@@ -293,35 +350,72 @@ pub(super) struct Look {
     pub measured: bool,
 }
 
+/// `saved` by any road, with a word about it where what was lost was lost for want of
+/// memory: `short`.
+pub(super) fn told_why(mut saved: Saved, h: &Header, req: &Request, short: bool) -> Saved {
+    let Some(want) = want(h.more, req.fmt, req.eight_bits).filter(|_| short) else { return saved };
+    let of = |l: &Lost| match l {
+        Lost::Transparency => want.alpha.then_some(true),
+        Lost::Bits(_) => (want.bits > 8).then_some(false),
+        _ => None,
+    };
+    if let Some(why) = saved.lost.iter().filter_map(of).max() {
+        let after = saved.lost.iter().rposition(|l| of(l).is_some()).map_or(0, |at| at + 1);
+        saved.lost.insert(after, Lost::Memory(why));
+    }
+    saved
+}
+
 /// `save` on the rich road; None: the plain one is to go on, and nothing was
 /// done. `loaded`: it has the picture already. `look`: as `piece::save` has it.
-pub(super) fn save(store: &Store, loaded: bool, req: &Request, out: &Path, cancel: &AtomicI32, mut look: Option<&mut Look>) -> Option<Result<Saved, Refusal>> {
+/// `short` becomes true when there is too little memory for that, or for more than 8 bits
+/// (`told_why`).
+pub(super) fn save(
+    store: &Store,
+    loaded: bool,
+    req: &Request,
+    out: &Path,
+    cancel: &AtomicI32,
+    mut look: Option<&mut Look>,
+    short: &mut bool,
+) -> Option<Result<Saved, Refusal>> {
     let h = store.header();
-    let want = want(h.more, req.fmt, req.eight_bits).filter(|_| wanted(h, req))?;
+    let mut eight_bits = req.eight_bits;
+    let mut want = want(h.more, req.fmt, eight_bits).filter(|_| wanted(h, req))?;
     // (What is refused here is refused there, in its turn.)
     let mut s = steps(h, req, out, req.ram, None).ok()?;
-    let how = How::new(h, &s, want);
+    let mut how = How::new(h, &s, want);
     let room = s.room();
     let made = (!how.own).then_some((s.out_w, s.out_h));
-    let takes = |cropped: (u32, u32), made: Option<(u32, u32)>, threads: usize| {
-        let writer = |raw| req.fmt.working_memory(raw as f64, req.lossless(), threads) as u64;
-        memory(h.more, (h.width, h.height), cropped, made, req.fmt, req.eight_bits).map(|m| m.peak(writer) as f64)
+    let takes = |cropped: (u32, u32), made: Option<(u32, u32)>, threads: usize, eight_bits: bool| {
+        memory(h.more, (h.width, h.height), cropped, made, req.fmt, eight_bits).map(|m| m.peak(req.fmt, req.lossless(), threads) as f64)
     };
     let cropped = (how.crop[2], how.crop[3]);
-    let Some(threads) = (1..=req.threads.max(1)).rev().find(|&t| takes(cropped, made, t).is_some_and(|m| m <= room)) else {
-        return req.all_or_none.then(|| Err(Refusal::Words(Error::memory(""))));
-    };
+    let fits = |eight_bits: bool| (1..=req.threads.max(1)).rev().find(|&t| takes(cropped, made, t, eight_bits).is_some_and(|m| m <= room));
+    let mut threads = fits(eight_bits);
+    if threads.is_none() {
+        if req.all_or_none {
+            return Some(Err(Refusal::Words(Error::memory(""))));
+        }
+        *short = true;
+        // (Transparency is missed more than the finer half of the bits.)
+        if let Some(less) = self::want(h.more, req.fmt, true).filter(|w| w.alpha) {
+            (eight_bits, want, how.want) = (true, less, less);
+            threads = fits(true);
+        }
+    }
+    let threads = threads?;
     // What is written: of one that is looked at maybe a part, which beside the rest
     // takes its own 8-bit pixels and those read back from the file, with their halves.
     let (_, _, out_w, out_h) = look.as_ref().and_then(|l| l.piece).unwrap_or((0, 0, s.out_w, s.out_h));
     if look.is_some() {
         let (cropped, made) = if how.own { ((out_w, out_h), None) } else { (cropped, Some((out_w, out_h))) };
-        let need = takes(cropped, made, threads)? + 2.0 * (out_w as f64 * out_h as f64 * 3.0) * 4.0 / 3.0;
+        let need = takes(cropped, made, threads, eight_bits)? + 2.0 * (out_w as f64 * out_h as f64 * 3.0) * 4.0 / 3.0;
         if need > room {
             return Some(Err(Refusal::Words(no_room(need, s.free))));
         }
     }
-    let memory = memory(h.more, (h.width, h.height), cropped, made, req.fmt, req.eight_bits)?;
+    let memory = memory(h.more, (h.width, h.height), cropped, made, req.fmt, eight_bits)?;
 
     let all = Stage::all(req.progress.as_deref());
     // (By the bytes, as if they were those of 8-bit RGB. A TIFF of these is
@@ -332,10 +426,23 @@ pub(super) fn save(store: &Store, loaded: bool, req: &Request, out: &Path, cance
     let share = reading / (reading + writing + if how.own { 0.0 } else { 10.0 * (s.out_w as f64 * s.out_h as f64) });
     let t = Instant::now();
     let budget = Budget { ram: s.free, workers: req.threads.max(1) };
-    let got = guessed(all.upto(share), reading, || store.rich(want.bits == 32, budget, cancel));
+    let mut got = guessed(all.upto(share), reading, || store.rich(want.bits == 32, budget, cancel));
+    // (Only now it is known what these numbers are: then as they are shown.)
+    let unknown = h.more.is_some_and(|m| m.measured.is_none());
+    let mut scaled = false;
+    if want.bits == 32
+        && unknown
+        && !NUMBERS.contains(&req.fmt.key)
+        && matches!(&got, Ok(Some(got)) if !got.light && !matches!(measured(&got.picture, h.icc.as_deref(), budget.workers), Ok(None)))
+    {
+        (how.want.bits, scaled) = (16, true);
+        drop(got);
+        got = store.rich(false, budget, cancel);
+    }
     if cancelled(cancel) {
         return Some(Err(Refusal::Cancelled));
     }
+    *short |= matches!(&got, Err(e) if e.kind == ErrorKind::Memory);
     let got = got.ok().flatten();
     if got.is_none() && !loaded && store.changed() {
         // (The plain road would read what is there now, too.)
@@ -353,7 +460,7 @@ pub(super) fn save(store: &Store, loaded: bool, req: &Request, out: &Path, cance
     };
     // (Before the job reads the details, which are to say of the colours what the file does.)
     let as_they_are = got.picture.bits().min(want.bits) == 32 && !got.light && stay(&mut s, req, measured);
-    let floats = Floats { measured, scale, as_they_are };
+    let floats = Floats { measured: measured || scaled, scale, as_they_are };
     let mut job = Job::new(store, req, out, &s, cancel);
     (job.out_w, job.out_h) = (out_w, out_h);
     job.phases.road = Road::Rich;
@@ -362,13 +469,16 @@ pub(super) fn save(store: &Store, loaded: bool, req: &Request, out: &Path, cance
     match job.from_rich(got, &how, &floats, &s, all, look.as_deref_mut()) {
         // (There was less memory than it had seemed. With fewer bits, there may
         // be enough; but not of a picture that is used up.)
-        Err(Refusal::Words(e)) if e.kind == ErrorKind::Memory && (loaded || store.unread()) => None,
+        Err(Refusal::Words(e)) if e.kind == ErrorKind::Memory && (loaded || store.unread()) => {
+            *short = true;
+            None
+        }
         Err(e) => Some(Err(e)),
         Ok(()) => {
             // (Its file may be the one that is replaced.)
             store.let_go();
             let resampler = job.phases.resample_ms.map(|_| "dfv_engine");
-            Some(job.finish(resampler))
+            Some(job.finish(resampler).map(|saved| told_why(saved, h, req, *short)))
         }
     }
 }
@@ -608,15 +718,22 @@ impl<'a> Job<'a> {
         let t = Instant::now();
         let told: Told = &|x| stage.at(x);
         let (key, embed, ppi, threads, cancel) = (self.req.fmt.key, self.embed, self.ppi, self.threads, self.cancel);
+        // (libjxl gives up on what is no number, where it isn't to keep every bit.)
+        if key == "jxl" && !self.lossless && picture.bits() == 32 {
+            tame(picture, threads, cancel).map_err(failed)?;
+        }
+        // (What can't be seen may be of any colour, and with loss it shows in what is beside
+        // it. libjxl sees to that itself; libwebp only where nothing is seen in a whole block.)
+        // (A JPEG 2000 of quality 100 has no loss.)
+        let mut area = area;
+        if !self.lossless && (matches!(key, "webp" | "avif") || key == "jp2" && self.quality < 100) {
+            crop(picture, area).map_err(failed)?;
+            area = picture.whole();
+            calm_unseen(picture, threads, cancel).map_err(failed)?;
+        }
         let written = match key {
             "png" => png::write_rich_told(&self.part, picture, area, embed, ppi, &self.details.bytes, threads, cancel, told).map(drop),
-            "tiff" => {
-                let (rows, meta) = (Rows { picture, area }, &self.details.meta);
-                let options = tiff::options(area[2], area[3], self.req.bigtiff_from, meta, rows.shape());
-                tiff::write_from(&self.part, &rows, embed, ppi, meta, threads, &options, cancel, told)
-                    .map(drop)
-                    .map_err(|stop| tiff::refusal(stop, cancel))
-            }
+            "tiff" | "webp" | "jxl" | "avif" => self.write_rows(&Rows { picture, area }, told).map_err(|stop| refusal(key, stop, cancel)),
             _ => {
                 // (These take a picture whole.)
                 crop(picture, area).map_err(failed)?;

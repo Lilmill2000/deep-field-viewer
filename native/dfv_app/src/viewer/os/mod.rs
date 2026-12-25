@@ -20,13 +20,19 @@ pub mod null;
 mod null_tests;
 
 #[cfg(windows)]
+pub mod access_win;
+#[cfg(windows)]
 #[cfg_attr(test, allow(dead_code))]
 mod reveal;
+#[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
+pub mod wants;
 // (The tests' viewer sits on the null window: of this one they use parts.)
 #[cfg(windows)]
 #[cfg_attr(test, allow(dead_code))]
 pub mod win;
 
+mod pictures;
 #[cfg(unix)]
 pub mod dialogs;
 #[cfg(unix)]
@@ -56,12 +62,14 @@ mod mac_tests;
 pub mod mac_text;
 
 pub use ask::{Answer, Ask, Buttons, Filter};
+pub use pictures::pictures;
 
 use super::render::{BackBuffer, Rect};
+use super::ui::access::{Asked, Parts};
 
 // The tests have a window that only writes down what it is asked.
 #[cfg(test)]
-pub use null::{ask, come_first, give_way, loaded_modules, may_go_away, preload, Paint, Win};
+pub use null::{ask, come_first, give_way, loaded_modules, may_go_away, preload, wants, Paint, Win};
 #[cfg(test)]
 #[allow(unused_imports)] // (until V10)
 pub use null::{dirs, open_in_viewer, open_with_default, reveal};
@@ -74,12 +82,21 @@ pub use reveal::{open_in_viewer, open_with_default, reveal};
 #[allow(unused_imports)] // (until V10)
 pub use win::dirs;
 #[cfg(all(windows, not(test)))]
+pub use wants::wants;
+#[cfg(all(windows, not(test)))]
 pub use win::{come_first, give_way, loaded_modules, may_go_away, preload, Paint, Win};
 
 /// (What is lost of a mapped file reads as zeros there: `dfv_engine::mapped`.)
 #[cfg(all(unix, not(test)))]
 pub fn may_go_away(_: &std::path::Path) -> bool {
     false
+}
+
+/// The colours and the size of the text that the user has set for all programs. (On
+/// Linux and macOS R7b asks for them.)
+#[cfg(all(unix, not(test)))]
+pub fn wants() -> super::ui::style::Wants {
+    super::ui::style::Wants::NOTHING
 }
 
 #[cfg(all(unix, not(test)))]
@@ -196,7 +213,7 @@ pub struct Mods {
 
 /// What a second window hears (`Win::second`). Positions are client pixels.
 #[allow(dead_code)] // (until V10)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Event {
     /// From a press to its release also from outside the window.
     Pointer { what: Pointer, x: i32, y: i32, mods: Mods },
@@ -211,6 +228,8 @@ pub enum Event {
     Timer(usize),
     /// `Msg::Tool` was posted to it.
     Tool,
+    /// A screen reader wants this done with control `id` of its `ui::Tree`.
+    Asked { id: u16, what: Asked },
     /// It has gone: `Win::close`, its own close button, or the viewer's window went.
     Closed,
 }
@@ -230,6 +249,12 @@ pub trait Second {
     /// The pointer's shape where it is now.
     fn cursor(&self) -> Cursor {
         Cursor::Arrow
+    }
+
+    /// What is in it, for a screen reader: asked only while one listens.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn parts(&self, parts: &mut Parts) {
+        let _ = parts;
     }
 }
 

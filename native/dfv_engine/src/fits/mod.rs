@@ -20,7 +20,7 @@ mod tiles;
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::budget::Budget;
 use crate::error::Error;
@@ -30,6 +30,7 @@ use crate::sniff::Kind;
 use crate::store::{Fill, Header, Plan};
 use crate::text::py_strip;
 use crate::tiff::tone::{black_white, tone, Stretch};
+use crate::work::{spread, workers_for_in};
 use crate::{BAND, RAM_SHARE};
 
 /// `formats._FITS_BAD_HEADER`.
@@ -482,53 +483,54 @@ fn f64_be(bitpix: i32, s: &[u8]) -> f64 {
     }
 }
 
-/// `formats.fits_stretch(info)`.
-pub fn fits_stretch(info: &Info) -> Shown {
+/// Numbers the stretch looks at that are worth one more thread: 2 ms of one here.
+const SAMPLE_WORKER: usize = 1 << 17;
+
+/// `formats.fits_stretch(info)`, on `workers` threads at most: the numbers it
+/// looks at are read, and gone through, in parts (P6-N4: on one thread that
+/// was most of the time a FITS takes to open). The scale is the same.
+pub fn fits_stretch(info: &Info, workers: usize) -> Shown {
     let (bitpix, blank, invert) = (info.bitpix, info.blank, info.invert);
     if bitpix == 8 {
         return Shown::Bytes { invert };
     }
     let (h, w, planes) = (info.height, info.width, info.planes);
     let step = sample_step(h, w, planes);
-    // data[:planes, ::step, ::step], without the BLANK values
-    let mut raw: Vec<&[u8]> = Vec::new();
-    for c in 0..planes {
-        for y in (0..h).step_by(step) {
-            for x in (0..w).step_by(step) {
-                let v = info.value_at(c, y, x);
-                if let Some(b) = blank {
-                    if int_be(v) as i128 == b {
-                        continue;
-                    }
-                }
-                raw.push(v);
-            }
-        }
-    }
-    let mut base: i64 = 0;
-    let mut sample: Vec<f64> = if bitpix == 64 {
+    // data[:planes, ::step, ::step], some rows of it at a time
+    let (across, down) = (w.div_ceil(step), h.div_ceil(step));
+    let workers = workers_for_in(planes * down * across, SAMPLE_WORKER, workers);
+    let each = (SAMPLE_WORKER / 8).div_ceil(across);
+    let value = |r: usize, x: usize| info.value_at(r / down, r % down * step, x * step);
+    let missing = |v: &[u8]| blank.is_some_and(|b| int_be(v) as i128 == b);
+    let mut sample = vec![0f64; planes * down * across];
+    let mut base = 0;
+    if bitpix == 64 {
         // Unsigned 64-bit files sit near -2**63: take the smallest off as
         // whole numbers first.
-        let ints: Vec<i64> = raw.iter().map(|v| int_be(v)).collect();
-        base = ints.iter().copied().min().unwrap_or(0);
-        ints.iter().map(|&v| v.wrapping_sub(base) as u64 as f64).collect()
-    } else {
-        raw.iter().map(|v| f64_be(bitpix, v)).collect()
-    };
-    sample.retain(|v| v.is_finite());
-    let (mut lo, mut hi, mut c0, mut m) = (0.0, 1.0, 0.0, 0.5);
-    if !sample.is_empty() {
-        if invert {
-            for v in sample.iter_mut() {
-                *v = -*v;
+        let whole = (0..sample.len()).map(|i| value(i / across, i % across));
+        base = whole.filter(|v| !missing(v)).map(int_be).min().unwrap_or(0);
+    }
+    // (What is not a number doesn't count below: so are BLANK values left out.)
+    let parts: Vec<Mutex<&mut [f64]>> = sample.chunks_mut(each * across).map(Mutex::new).collect();
+    spread(parts.len(), workers, |part| {
+        for (r, row) in parts[part].lock().unwrap_or_else(|p| p.into_inner()).chunks_mut(across).enumerate() {
+            for (x, out) in row.iter_mut().enumerate() {
+                let v = value(part * each + r, x);
+                let v = match bitpix {
+                    _ if missing(v) => f64::NAN,
+                    64 => int_be(v).wrapping_sub(base) as u64 as f64,
+                    _ => f64_be(bitpix, v),
+                };
+                *out = if invert { -v } else { v };
             }
         }
-        (lo, hi) = black_white(&mut sample);
-        if hi <= lo {
-            hi = lo + 1.0;
-        }
-        (c0, m) = tone(&sample, lo, hi);
+    });
+    drop(parts);
+    let (lo, mut hi) = black_white(&sample, workers);
+    if hi <= lo {
+        hi = lo + 1.0;
     }
+    let (c0, m) = tone(&sample, lo, hi, workers);
     let s = Stretch { lo, hi, c0, m, f32: bitpix == 16 || bitpix == -32 };
     if bitpix == 16 {
         let lut: Vec<u8> = (-32768i32..32768)
@@ -620,7 +622,7 @@ pub(crate) fn plan_fits(path: &Path, kind: Kind, budget: Budget) -> Result<Optio
     if info.bitpix != 8 && !facts {
         takes(info.width, info.height, info.planes, info.bitpix, false)?;
     }
-    let shown = if facts { Shown::Bytes { invert: info.invert } } else { fits_stretch(&info) };
+    let shown = if facts { Shown::Bytes { invert: info.invert } } else { fits_stretch(&info, budget.workers) };
     let scratch = scratch(info.width);
     Ok(Some((header, Plan::Bands { fill: Box::new(FitsFill { info, shown }), scratch })))
 }

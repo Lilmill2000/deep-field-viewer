@@ -22,7 +22,7 @@ fn value(tree: &Tree, id: Id) -> Option<(i64, i64, i64)> {
 }
 
 /// `to`, or the limit before it.
-fn set(tree: &mut Tree, id: Id, to: i64) -> Option<Change> {
+pub(super) fn set(tree: &mut Tree, id: Id, to: i64) -> Option<Change> {
     let Control::Slider { value, min, max } = &mut tree.node_mut(id)?.control else { return None };
     let to = to.min(*max as i64).max(*min as i64) as i32;
     Some(if std::mem::replace(value, to) == to { Change::Look } else { Change::Slid(id, to) })

@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use super::{Answer, Ask, Cursor, Dirs, Event, Msg, Second};
 use crate::viewer::render::{BackBuffer, Layout, Rect};
+use crate::viewer::ui::access::Parts;
+use crate::viewer::ui::style::Wants;
 use crate::viewer::{app_events, chrome, placement, taskbar, with_app};
 
 /// The viewer's window: a number that any thread may keep and post to; 0
@@ -108,6 +110,15 @@ impl Seen {
 
 static WINDOWS: Mutex<BTreeMap<isize, Seen>> = Mutex::new(BTreeMap::new());
 static POSTED: Condvar = Condvar::new();
+
+thread_local! {
+    /// What `os::wants` says on this thread: the test has set it (never what the user has).
+    pub static WANTS: std::cell::Cell<Wants> = const { std::cell::Cell::new(Wants::NOTHING) };
+}
+
+pub fn wants() -> Wants {
+    WANTS.get()
+}
 
 /// What is in a second window.
 struct Other {
@@ -258,6 +269,18 @@ impl Win {
 
     fn inside(self) -> Option<Rc<RefCell<dyn Second>>> {
         SECONDS.with_borrow(|all| all.iter().find(|o| o.win == self).map(|o| o.inside.clone()))
+    }
+
+    /// No box is up in front of it.
+    pub fn enabled(self) -> bool {
+        self.seen(|s| !s.disabled)
+    }
+
+    /// What a second window shows, for a screen reader. None: it is none, or busy.
+    pub fn parts(self) -> Option<Parts> {
+        let mut parts = Parts { of: 1, ..Parts::default() };
+        self.inside()?.try_borrow().ok()?.parts(&mut parts);
+        Some(parts)
     }
 
     /// Tell a second window of `event`: a test's pointer, wheel or key.

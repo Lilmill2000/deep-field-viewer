@@ -29,6 +29,8 @@ use dfv_engine::{Budget, Error, ErrorKind, Kind, PAGE, RAM_SHARE};
 use super::slot::{Desk, News, Showing, Shown, Took, Tool};
 use crate::viewer::os::{self, Key, Mods, Msg, Win};
 use crate::viewer::render::{self, BackBuffer, Rect};
+use crate::viewer::ui::access::{self, Asked, Parts};
+use crate::viewer::ui::Id;
 use crate::viewer::{remote, steps};
 
 /// Beside the line about the picture, or the viewer's hint.
@@ -583,6 +585,20 @@ impl Tool for Player {
             self.settle(desk);
         }
         Took::Yes
+    }
+
+    /// One button, which is Space.
+    fn parts(&self, parts: &mut Parts) {
+        if !self.beside && self.stage != Stage::Still {
+            let rests = self.paused || self.stage == Stage::Through;
+            parts.add(0, access::Kind::Button, if rests { "Play" } else { "Pause" }, Rect::default()).keys = "Space".into();
+        }
+    }
+
+    fn asked(&mut self, _: Id, what: Asked, desk: &mut Desk) {
+        if what == Asked::Press {
+            self.key(Key::Char(' '), Mods::default(), false, desk);
+        }
     }
 
     fn news(&mut self, _: News, desk: &mut Desk) {
@@ -1398,6 +1414,27 @@ mod tests {
         s.end();
     }
 
+    /// A screen reader has a button for Space.
+    #[test]
+    fn a_reader_pauses_it() {
+        let mut s = Show::of("film_read", (300, 200), &small(Some(0)));
+        s.at(60);
+        let button = || {
+            let p = crate::viewer::app_events::parts().unwrap();
+            crate::viewer::ui::access::tests::check(&p, "a film");
+            let b = p.list.iter().find(|p| p.key.of != 0).expect("a button").clone();
+            assert_eq!((b.kind, &b.keys[..], b.place), (access::Kind::Button, "Space", s.v.app(|a| a.layout.canvas)));
+            (b.name, b.key)
+        };
+        for (says, paused) in [("Pause", true), ("Play", false), ("Pause", true)] {
+            let (name, key) = button();
+            assert_eq!(name, says);
+            crate::viewer::app_events::asked(s.v.win, key, Asked::Press);
+            assert_eq!(s.player(|p| p.paused), paused);
+        }
+        s.end();
+    }
+
     /// A still picture of the same kinds: no tool, no timer, no thread; nor for a
     /// film that is left before it has stayed for a moment.
     #[test]
@@ -1431,6 +1468,11 @@ mod tests {
     /// The thread is told, not waited for, and lets everything go by itself.
     #[test]
     fn leaving_it_waits_for_nothing() {
+        crate::tries::within("left", Duration::from_millis(5), 1, || Some(leaving_it()));
+    }
+
+    /// How long that took.
+    fn leaving_it() -> Duration {
         let mut s = Show::of("film_leave", (300, 200), &small(Some(0)));
         let mut f = fake(50, 40, 0, &[(1, 40), (2, 40), (3, 40)]);
         f.gate = Some((2, Arc::default()));
@@ -1446,13 +1488,13 @@ mod tests {
         let t = Instant::now();
         s.v.app(|a| a.drop_picture_tools());
         let took = t.elapsed();
-        assert!(took < Duration::from_millis(5), "{took:?}");
         let end = Instant::now() + Duration::from_secs(10);
         while link.strong_count() > 0 {
             assert!(Instant::now() < end, "the thread lives on");
             std::thread::sleep(Duration::from_millis(1));
         }
         s.end();
+        took
     }
 
     /// The file is the user's while its film plays: overwritten, renamed,
@@ -1628,6 +1670,14 @@ mod tests {
     /// shown, none waits behind another, and the window has time for input.
     #[test]
     fn a_slow_reader() {
+        crate::tries::tried("a frame every 40 ms", 2, || {
+            let gaps = a_slow_readers_gaps();
+            if gaps.len() > 7 && gaps[gaps.len() / 2] < 70 { Ok(()) } else { Err(format!("{gaps:?} ms")) }
+        });
+    }
+
+    /// The times between its frames in 1.5 s, in ms, the shortest first.
+    fn a_slow_readers_gaps() -> Vec<u128> {
         let s = Show::of("film_slow", (300, 200), &small(Some(0)));
         let mut f = fake(50, 40, 0, &(1..=200).map(|c| (c, 20)).collect::<Vec<_>>());
         f.slow = Duration::from_millis(40);
@@ -1647,11 +1697,11 @@ mod tests {
             }
             Instant::now() > end
         });
-        assert!(seen.len() > 8 && seen.windows(2).all(|w| w[1] == w[0] + 1), "{seen:?}");
+        assert!(seen.windows(2).all(|w| w[1] == w[0] + 1), "{seen:?}");
         let mut gaps: Vec<u128> = at.windows(2).map(|w| (w[1] - w[0]).as_millis()).collect();
         gaps.sort();
-        assert!(gaps[gaps.len() / 2] < 70, "{gaps:?}");
         s.end();
+        gaps
     }
 
     /// What a film takes of the processor, without what Windows does to present

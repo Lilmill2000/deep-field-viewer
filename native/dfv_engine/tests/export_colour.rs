@@ -57,9 +57,12 @@ fn srgb_profile_is_pythons() {
 fn colour_plan_like_python() {
     let j = load("colour_plan.json");
     let mut profiles: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut without = 0;
     for name in list(j.at("profiles")) {
         let name = name.str().unwrap();
-        if !fixture::windows_own(&dir().join(format!("profiles/{name}.icc"))) {
+        if fixture::windows_own(&dir().join(format!("profiles/{name}.icc"))) {
+            without += 1;
+        } else {
             profiles.insert(name.into(), read(&format!("profiles/{name}.icc")));
         }
     }
@@ -115,5 +118,6 @@ fn colour_plan_like_python() {
         }
     }
     println!("colour_plan: {equal} answers equal; saved as they are: {no_way:?}");
-    assert!(equal > 2000, "{equal}");
+    // (Two of the profiles are Windows' own, and are not on every machine.)
+    assert!(equal > if without > 0 { 1500 } else { 2000 }, "{equal}");
 }

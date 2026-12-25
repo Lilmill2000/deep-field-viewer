@@ -25,7 +25,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    EnableWindow, IsWindowEnabled, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, GetForegroundWindow, GetWindowPlacement, GetWindowRect,
@@ -34,14 +34,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_VREDRAW, HCURSOR, HTCLIENT, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
     IDC_SIZENWSE, IDC_SIZEWE, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_TIMER,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETFOCUS, WM_TIMER,
     WNDCLASSEXW, WS_CAPTION, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
 };
 
-use super::{Cursor, Dirs, Event, Msg, Pointer, Second};
+use super::{access_win, Cursor, Dirs, Event, Msg, Pointer, Second};
 use crate::viewer::lazy::Lib;
 use crate::viewer::render::{self, colorref, BackBuffer, Layout, Rect, CANVAS, WINDOW};
+use crate::viewer::ui::access::{self, Parts};
+use crate::viewer::ui::style::strips;
 use crate::viewer::win32::{held, key_of, keys_held, repeats, typed, wheel, xy};
 use crate::viewer::{chrome, fullscreen, input, placement, startup, steps, taskbar};
 
@@ -75,6 +77,9 @@ const FIRST: u32 = WM_APP + 9;
 const ACTIVATE: u32 = WM_APP + 10;
 const REGION: u32 = WM_APP + 11;
 const TOOL: u32 = WM_APP + 12;
+/// (No `Msg`: a screen reader wants something done, `access_win::wanted`. Of any window
+/// of the viewer's.)
+pub const ASKED: u32 = WM_APP + 13;
 /// lParam: the job's address.
 const TEST: u32 = WM_APP + 16;
 /// wParam: its number.
@@ -159,6 +164,12 @@ impl Win {
         // (Posted to no window at all it would go to the calling thread.)
         // SAFETY: posting to a window handle; a stale one is refused by Windows.
         self.0 != 0 && unsafe { PostMessageW(Some(self.hwnd()), m, wp, lp) }.is_ok()
+    }
+
+    /// A screen reader wants something done here (`access_win::wanted`).
+    pub fn post_asked(self) {
+        // SAFETY: as in `post`.
+        let _ = unsafe { PostMessageW(Some(self.hwnd()), ASKED, WPARAM(0), LPARAM(0)) };
     }
 
     /// Have `msg` handled on the window's thread and wait until it has been.
@@ -430,6 +441,12 @@ impl Win {
         Some(win)
     }
 
+    /// Whether the pointer and the keys are heard here now.
+    pub fn enabled(self) -> bool {
+        // SAFETY: a window handle, or one that has gone.
+        unsafe { IsWindowEnabled(self.hwnd()) }.as_bool()
+    }
+
     /// Whether the pointer and the keys are heard here.
     fn enable(self, on: bool) {
         // SAFETY: our own window (one that has gone fails the call).
@@ -653,6 +670,25 @@ fn other<R>(win: Win, f: impl FnOnce(&mut Other) -> R) -> Option<R> {
     SECONDS.with_borrow_mut(|all| all.iter_mut().find(|o| o.win == win).map(f))
 }
 
+/// What a second window shows, for a screen reader. None: it is busy.
+fn parts_of(win: Win) -> Option<Parts> {
+    let inside = other(win, |o| o.inside.clone())?;
+    let mut parts = Parts { of: 1, ..Parts::default() };
+    inside.try_borrow().ok()?.parts(&mut parts);
+    Some(parts)
+}
+
+/// A second window has perhaps something new for a reader.
+fn tell(win: Win) {
+    access_win::tell(win.0, || parts_of(win));
+}
+
+/// The user has set other colours or another size of the text.
+pub fn restyle_seconds() {
+    let all = SECONDS.with_borrow(|all| all.iter().map(|o| o.win).collect::<Vec<_>>());
+    all.into_iter().for_each(|win| win.invalidate(None));
+}
+
 unsafe extern "system" fn second_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let win = Win(hwnd.0 as isize);
     // SAFETY: the message as it came.
@@ -684,7 +720,25 @@ unsafe extern "system" fn second_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 other(win, |o| o.buf = Some(buf));
             }
             paint.end();
+            drop(s);
+            tell(win);
             LRESULT(0)
+        }
+        WM_GETOBJECT => {
+            access_win::get_object(win.0, wp.0, lp.0, win.is_front(), || parts_of(win)).map_or_else(left_to_windows, LRESULT)
+        }
+        ASKED => {
+            for (key, what) in access_win::wanted(win.0).into_iter().filter(|_| win.enabled()) {
+                if let Some((id, what)) = access::of_node(key, what) {
+                    hear(Event::Asked { id, what });
+                }
+            }
+            tell(win);
+            LRESULT(0)
+        }
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            access_win::front(win.0, msg == WM_SETFOCUS);
+            left_to_windows()
         }
         WM_DPICHANGED => {
             // SAFETY: lParam of WM_DPICHANGED is the suggested RECT; our own window.
@@ -742,6 +796,7 @@ unsafe extern "system" fn second_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             left_to_windows()
         }
         WM_DESTROY => {
+            access_win::gone(win.0);
             let gone = SECONDS.with_borrow_mut(|all| all.iter().position(|o| o.win == win).map(|i| all.remove(i)));
             // (The window still has the icons until this message is over.)
             hear(Event::Closed);
@@ -755,14 +810,15 @@ unsafe extern "system" fn second_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 
 // ------------------------------------------------------------------ painting
 
-/// The strips' and the canvas's brush, for `Paint::blank`.
+/// The strips' and the canvas's brush, for `Paint::blank`, as the user had set the colours
+/// at the start.
 static BRUSHES: OnceLock<[isize; 2]> = OnceLock::new();
 
 /// Make them (at the start, before the window: PHASE3_DESIGN 3.1).
 pub fn make_brushes() -> [HBRUSH; 2] {
     BRUSHES
         // SAFETY: plain GDI calls.
-        .get_or_init(|| [WINDOW, CANVAS].map(|c| unsafe { CreateSolidBrush(COLORREF(colorref(c))) }.0 as isize))
+        .get_or_init(|| [strips(WINDOW), CANVAS].map(|c| unsafe { CreateSolidBrush(COLORREF(colorref(c))) }.0 as isize))
         .map(|b| HBRUSH(b as *mut _))
 }
 

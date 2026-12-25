@@ -17,13 +17,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostQuitMessage, SetWindowPos, TranslateMessage,
     HTCLIENT, MINMAXINFO, MSG, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, WM_ACTIVATEAPP, WM_CAPTURECHANGED,
     WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER,
+    WM_GETOBJECT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER,
 };
 
 use super::app_start::{Start, Traced};
-use super::os::win::{make_brushes, msg_of, wide};
+use super::os::access_win;
+use super::os::win::{make_brushes, msg_of, restyle_seconds, wide, ASKED};
 use super::os::{Key, Mods, Win};
+use super::ui::style;
 use super::{app_events, chrome, first, input, startup, steps, with_app};
 
 /// `DFV_TEST_SIZE` asked for a window that may be larger than the screen.
@@ -36,9 +39,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_ERASEBKGND => return LRESULT(1), // WM_PAINT covers every pixel
         WM_PAINT => {
             if app_events::paint() {
+                access_win::tell(win.0, app_events::parts);
                 return LRESULT(0);
             }
         }
+        WM_GETOBJECT => {
+            if let Some(answer) = access_win::get_object(win.0, wp.0, lp.0, win.is_front(), app_events::parts) {
+                return LRESULT(answer);
+            }
+        }
+        ASKED => {
+            // (Not while a box is up in front of it.)
+            let all = access_win::wanted(win.0).into_iter().filter(|_| win.enabled());
+            all.for_each(|(key, what)| app_events::asked(win, key, what));
+            access_win::tell(win.0, app_events::parts);
+            return LRESULT(0);
+        }
+        WM_SETFOCUS | WM_KILLFOCUS => access_win::front(win.0, msg == WM_SETFOCUS),
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => wants(win),
         WM_SIZE => {
             if wp.0 as u32 != SIZE_MINIMIZED {
                 app_events::sized(win);
@@ -60,7 +78,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(0);
         }
         WM_DISPLAYCHANGE => app_events::screens_changed(win),
-        WM_ACTIVATEAPP => app_events::front_changed(),
+        WM_ACTIVATEAPP => {
+            app_events::front_changed();
+            wants(win);
+        }
         WM_DROPFILES => {
             // SAFETY: wParam of WM_DROPFILES is its HDROP.
             app_events::dropped(unsafe { input::dropped(wp.0) });
@@ -116,6 +137,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             app_events::wheel(win, x, y, delta, held(wp));
             return LRESULT(0);
         }
+        WM_KEYUP => access_win::tell(win.0, app_events::parts),
         WM_KEYDOWN => {
             let Mods { shift, ctrl } = keys_held();
             // (Test only: `modifiers` says Ctrl is down, for keys posted by
@@ -149,6 +171,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(0);
         }
         WM_DESTROY => {
+            access_win::gone(win.0);
             // SAFETY: no pointers.
             unsafe { PostQuitMessage(0) };
             return LRESULT(0);
@@ -162,6 +185,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
     // SAFETY: the message as it came.
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+/// The user has perhaps set other colours or another size of the text.
+fn wants(win: Win) {
+    if app_events::wants(win) {
+        restyle_seconds();
+    }
 }
 
 /// Where a wheel message was, in client pixels, and how far it turned. Its
@@ -257,6 +287,8 @@ pub fn run(path: Option<PathBuf>) -> i32 {
         return 1;
     }
     steps::stamp(steps::Step::Class);
+    // (What the user has set, before anything of ours has a colour.)
+    style::want(super::os::wants());
     make_brushes();
     start.make_app();
     // 5. The window, hidden, already titled.
@@ -428,6 +460,21 @@ mod tests {
             }
         }
         assert_eq!(send(WM_SETCURSOR, 0, HTCLIENT as isize), 0, "Windows' own arrow");
+        // The user sets another size of the text: read again when Windows tells of
+        // anything of the kind, and when the program comes to the front.
+        let toolbar = || v.app(|a| a.layout.toolbar.h);
+        let usual = toolbar();
+        for (msg, text) in [(WM_SETTINGCHANGE, 1.5), (WM_SYSCOLORCHANGE, 1.0), (WM_THEMECHANGED, 1.25), (WM_ACTIVATEAPP, 1.0)] {
+            crate::viewer::os::null::WANTS.set(style::Wants { contrast: None, text });
+            assert_eq!(toolbar() == usual, text != 1.0, "not before it is told");
+            send(msg, 1, 0);
+            assert_eq!(toolbar(), (usual as f64 * text).round() as i32, "{msg:#x}");
+        }
+        send(WM_PAINT, 0, 0);
+        // No reader: what other programs ask of the window is Windows' to answer, and
+        // nothing has been made for one.
+        assert_eq!(send(WM_GETOBJECT, 0, -5), 0);
+        send(ASKED, 0, 0);
         // A move with no button held shows the arrows; with one it doesn't.
         v.app(|a| a.hide_arrows());
         send(WM_MOUSEMOVE, 0x02, at(x, y));

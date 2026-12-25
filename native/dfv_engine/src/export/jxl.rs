@@ -18,6 +18,10 @@
 //! What the format's level 5 doesn't hold (over 2^28 pixels or 2^18 on a side; more
 //! than 12 bits without loss) libjxl puts in boxes itself, with one that says level 10.
 //! It alone knows when: the first bytes it writes say it (`Sink::put`).
+//!
+//! The rich road's pictures have their opacity (without loss, but for one of floats
+//! beside colours with loss: 16 bits) and all of their 16 bits or floats. Those are
+//! light, 1 is white, and the file says so.
 
 use std::ffi::{c_int, c_void};
 use std::fs::File;
@@ -137,12 +141,18 @@ impl Chunks<'_> {
     }
 }
 
-unsafe extern "C" fn format(_user: *mut c_void, format: *mut PixelFormat) {
-    // SAFETY: libjxl's own struct to fill in.
-    unsafe { *format = RGB }
+unsafe extern "C" fn format(user: *mut c_void, format: *mut PixelFormat) {
+    // SAFETY: as `data_at`; libjxl's own struct to fill in.
+    unsafe {
+        let shape = (*(user as *const Fetch)).pixels.shape();
+        let data_type = match shape.bits {
+            8 => TYPE_UINT8,
+            16 => TYPE_UINT16,
+            _ => TYPE_FLOAT,
+        };
+        *format = PixelFormat { num_channels: shape.channels as u32, data_type, endianness: 0, align: 0 };
+    }
 }
-
-const RGB: PixelFormat = PixelFormat { num_channels: 3, data_type: TYPE_UINT8, endianness: 0, align: 0 };
 
 /// The rows of the rectangle in place, once they have been loaded.
 unsafe extern "C" fn data_at(user: *mut c_void, x: usize, y: usize, w: usize, h: usize, row_offset: *mut usize) -> *const c_void {
@@ -174,7 +184,7 @@ unsafe extern "C" fn data_at(user: *mut c_void, x: usize, y: usize, w: usize, h:
     }
     fetch.done.begin(w as u64 * h as u64);
     *row_offset = pixels.stride();
-    let data = pixels.rows(y0, y1)[x * 3..].as_ptr().cast();
+    let data = pixels.rows(y0, y1)[x * pixels.shape().size()..].as_ptr().cast();
     fetch.held.push((data, y0));
     data
 }
@@ -361,6 +371,15 @@ fn encode(
     Ok(())
 }
 
+/// libjxl's effort and predictor (Select) for floats of which some are `far_out`.
+const FAR_OUT: (i64, i64) = (5, 4);
+
+/// Whether some of the floats `pixels` have a sign, or are 2 or more.
+fn far_out(pixels: &dyn Source) -> bool {
+    let line = pixels.width() as usize * pixels.shape().size();
+    (0..pixels.height()).any(|y| pixels.rows(y, y + 1)[..line].iter().skip(3).step_by(4).any(|b| *b >= 0x40))
+}
+
 /// The calls, as imagecodecs makes them, up to the first that fails: its name
 /// and libjxl's error.
 fn run(fetch: &mut Fetch, sink: &mut Sink, settings: Settings, memory: &Memory, workers: &Workers) -> Result<(), (&'static str, c_int)> {
@@ -386,19 +405,41 @@ fn run(fetch: &mut Fetch, sink: &mut Sink, settings: Settings, memory: &Memory, 
         ok(JxlEncoderSetOutputProcessor(enc.0, output), "JxlEncoderSetOutputProcessor")?;
         let mut info: BasicInfo = zeroed();
         JxlEncoderInitBasicInfo(&mut info);
-        (info.xsize, info.ysize, info.bits_per_sample) = (width, height, 8);
+        let shape = fetch.pixels.shape();
+        let (bits, exponent) = (shape.bits as u32, if shape.bits == 32 { 8 } else { 0 });
+        (info.xsize, info.ysize, info.bits_per_sample, info.exponent_bits_per_sample) = (width, height, bits, exponent);
         info.uses_original_profile = settings.distance.is_none() as c_int;
+        if shape.channels == 4 {
+            // (Floats fail as below. Beside colours with loss, 16 bits are as good.)
+            let cover = if settings.distance.is_some() { (bits.min(16), 0) } else { (bits, exponent) };
+            (info.num_extra_channels, (info.alpha_bits, info.alpha_exponent_bits)) = (1, cover);
+        }
         ok(JxlEncoderSetBasicInfo(enc.0, &info), "JxlEncoderSetBasicInfo")?;
         let mut srgb: ColorEncoding = zeroed();
         JxlColorEncodingSetToSRGB(&mut srgb, 0);
+        if exponent > 0 {
+            srgb.transfer_function = TRANSFER_LINEAR;
+        }
         ok(JxlEncoderSetColorEncoding(enc.0, &srgb), "JxlEncoderSetColorEncoding")?;
         let frame = JxlEncoderFrameSettingsCreate(enc.0, null());
         if frame.is_null() {
             return Err(("JxlEncoderFrameSettingsCreate", ENC_ERR_OOM));
         }
-        ok(JxlEncoderFrameSettingsSetOption(frame, FRAME_SETTING_EFFORT, settings.effort), "JxlEncoderFrameSettingsSetOption")?;
+        // (libjxl fails where a float's bits and those of its neighbours are too far apart
+        // as whole numbers, as one below 0 is from all others, and one of 2 or more from 0;
+        // not so when set like this.)
+        let far = settings.distance.is_none() && exponent > 0 && far_out(fetch.pixels);
+        let effort = if far { FAR_OUT.0 } else { settings.effort };
+        ok(JxlEncoderFrameSettingsSetOption(frame, FRAME_SETTING_EFFORT, effort), "JxlEncoderFrameSettingsSetOption")?;
+        if far {
+            ok(JxlEncoderFrameSettingsSetOption(frame, FRAME_SETTING_MODULAR_PREDICTOR, FAR_OUT.1), "JxlEncoderFrameSettingsSetOption")?;
+        }
         if settings.distance.is_none() && width as u64 * height as u64 > HOLD {
             ok(JxlEncoderFrameSettingsSetOption(frame, FRAME_SETTING_OUTPUT_MODE, 1), "JxlEncoderFrameSettingsSetOption")?;
+        }
+        if settings.distance.is_some() && shape.channels == 4 {
+            // (With the colours libjxl would halve the opacity: at quality 17 and below.)
+            ok(JxlEncoderFrameSettingsSetOption(frame, FRAME_SETTING_RESAMPLING, 1), "JxlEncoderFrameSettingsSetOption")?;
         }
         match settings.distance {
             Some(distance) => ok(JxlEncoderSetFrameDistance(frame, distance), "JxlEncoderSetFrameDistance")?,

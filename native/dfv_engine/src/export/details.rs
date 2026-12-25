@@ -29,7 +29,7 @@ pub(super) struct Details {
 }
 
 /// The blocks that a file of format `key` has a place for.
-fn places(key: &str) -> Blocks {
+pub fn places(key: &str) -> Blocks {
     let (exif, xmp, iptc) = match key {
         "jpeg" | "png" | "tiff" | "jp2" | "jxr" | "psd" => (true, true, true),
         "webp" | "avif" | "heic" | "jxl" => (true, true, false),

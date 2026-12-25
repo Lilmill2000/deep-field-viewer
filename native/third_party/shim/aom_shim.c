@@ -40,8 +40,9 @@
 /* f(arg, i) for every i in 0..n, on the threads of the encode under way. */
 typedef void (*spread_fn)(void (*f)(void *arg, int i), void *arg, int n);
 /* The picture into the planes, with `border` more pixels at both ends of each
- * row; 1, 0 when there is none after all, -1 when nobody has one. */
-typedef int (*take_fn)(uint8_t *const planes[3], const int strides[3], int width, int height, int border);
+ * row, of 1 or 2 bytes a sample; NULL for those that it doesn't have. 1, 0 when
+ * there is none after all, -1 when nobody has one. */
+typedef int (*take_fn)(uint8_t *const planes[3], const int strides[3], int width, int height, int border, int bytes);
 /* What dfv_aom_count counted, all rows added up; 0 when nobody did. */
 typedef int (*counts_fn)(int64_t counts[3]);
 
@@ -69,20 +70,23 @@ void dfv_aom_row(const AV1_COMMON *cm, const int written) {
 
 int dfv_aom_take(const YV12_BUFFER_CONFIG *src, YV12_BUFFER_CONFIG *dst) {
     const take_fn t = take;
-    const int border = dst->border;
+    /* (`src` has no planes to speak of; without colours only the first is ever read.) */
+    const int border = dst->border, bytes = dst->flags & YV12_FLAG_HIGHBITDEPTH ? 2 : 1, planes = src->monochrome ? 1 : 3;
+    uint8_t *to[3];
+    for (int p = 0; p < 3; p++) to[p] = p >= planes ? NULL : bytes == 2 ? (uint8_t *) CONVERT_TO_SHORTPTR(dst->buffers[p]) : dst->buffers[p];
     int done = -1;
     /* (Below, the border is all there is: libaom's rows end at a multiple of 8.) */
-    if (t && !(dst->flags & YV12_FLAG_HIGHBITDEPTH) && !dst->subsampling_x && !dst->subsampling_y && border >= 64)
-        done = t(dst->buffers, (const int[3]){dst->y_stride, dst->uv_stride, dst->uv_stride}, dst->y_crop_width, dst->y_crop_height, border);
+    if (t && (planes == 1 || (!dst->subsampling_x && !dst->subsampling_y)) && border >= 64)
+        done = t(to, (const int[3]){dst->y_stride, dst->uv_stride, dst->uv_stride}, dst->y_crop_width, dst->y_crop_height, border, bytes);
     if (done < 0) {
         av1_copy_and_extend_frame(src, dst);
         return 1;
     }
     if (!done) return 0;
-    for (int p = 0; p < 3; p++) {
-        const ptrdiff_t stride = p ? dst->uv_stride : dst->y_stride;
-        uint8_t *const first = dst->buffers[p] - border, *const last = first + stride * (dst->y_crop_height - 1);
-        const size_t size = (size_t) dst->y_crop_width + 2 * (size_t) border;
+    for (int p = 0; p < planes; p++) {
+        const ptrdiff_t stride = (ptrdiff_t) (p ? dst->uv_stride : dst->y_stride) * bytes;
+        uint8_t *const first = to[p] - border * bytes, *const last = first + stride * (dst->y_crop_height - 1);
+        const size_t size = ((size_t) dst->y_crop_width + 2 * (size_t) border) * bytes;
         for (int i = 1; i <= border; i++) {
             memcpy(first - stride * i, first, size);
             memcpy(last + stride * i, last, size);

@@ -42,6 +42,8 @@ pub enum Kind {
     Cur,
     Pcx,
     Svg,
+    /// A document (`%PDF-` near its start), read once `pdf::READY` is on.
+    Pdf,
     Tga,
     /// Something only Pillow recognised, with a reader ported here (a
     /// headerless DIB, a TGA under another name: `small::pil`).
@@ -69,17 +71,35 @@ pub enum Kind {
     Im,
     /// Kodak Photo CD (`PCD_` 2048 bytes in).
     Pcd,
+    // Those of `rare::more`, which Python doesn't know (P6-F17).
+    /// Wireless bitmap, known by its name alone.
+    Wbmp,
+    /// SMPTE 268M (`SDPX`, `XPDS`).
+    Dpx,
+    /// The Amiga's ILBM, and PBM (`FORM`).
+    Iff,
+    /// GIMP's own (`gimp xcf `).
+    Xcf,
+    /// Pictures of hospitals (`DICM` 128 bytes in).
+    Dicom,
+    /// Moving pointers of Windows (`RIFF`, `ACON`).
+    Ani,
+    /// QuickDraw's drawings, 512 bytes in.
+    Pict,
+    /// The preview in an Encapsulated PostScript.
+    Eps,
 }
 
 impl Kind {
     /// Every kind, in declaration order.
-    pub const ALL: [Kind; 40] = [
+    pub const ALL: [Kind; 49] = [
         Kind::Png, Kind::Apng, Kind::Jpeg, Kind::JpegLs, Kind::Gif, Kind::JpegXl, Kind::Jpeg2k,
         Kind::JpegXr, Kind::Qoi, Kind::Dds, Kind::Exr, Kind::Rgbe, Kind::Psd, Kind::Fits, Kind::Raw,
         Kind::RawMaybe, Kind::Tiff, Kind::Webp, Kind::Avif, Kind::Heif, Kind::Bmp, Kind::Pfm,
-        Kind::Pam, Kind::Pnm, Kind::Ico, Kind::Cur, Kind::Pcx, Kind::Svg, Kind::Tga, Kind::Pillow,
+        Kind::Pam, Kind::Pnm, Kind::Ico, Kind::Cur, Kind::Pcx, Kind::Svg, Kind::Pdf, Kind::Tga, Kind::Pillow,
         Kind::Icns, Kind::Sgi, Kind::Xbm, Kind::Xpm, Kind::Sun, Kind::Msp, Kind::Dcx, Kind::Blp,
-        Kind::Im, Kind::Pcd,
+        Kind::Im, Kind::Pcd, Kind::Wbmp, Kind::Dpx, Kind::Iff, Kind::Xcf, Kind::Dicom, Kind::Ani,
+        Kind::Pict, Kind::Eps,
     ];
 
     /// The kinds this version does not read at all (PHASE5_DESIGN 4.10):
@@ -90,6 +110,7 @@ impl Kind {
         match self {
             Kind::JpegLs => !crate::jls::READY,
             Kind::Svg => !crate::svg::READY,
+            Kind::Pdf => !crate::pdf::READY,
             Kind::Icns
             | Kind::Sgi
             | Kind::Xbm
@@ -135,6 +156,7 @@ impl Kind {
             Kind::Cur => "cur",
             Kind::Pcx => "pcx",
             Kind::Svg => "svg",
+            Kind::Pdf => "pdf",
             Kind::Tga => "tga",
             Kind::Pillow => "pillow",
             // (native names only: Python's identify says "pillow")
@@ -148,6 +170,14 @@ impl Kind {
             Kind::Blp => "blp",
             Kind::Im => "im",
             Kind::Pcd => "pcd",
+            Kind::Wbmp => "wbmp",
+            Kind::Dpx => "dpx",
+            Kind::Iff => "iff",
+            Kind::Xcf => "xcf",
+            Kind::Dicom => "dicom",
+            Kind::Ani => "ani",
+            Kind::Pict => "pict",
+            Kind::Eps => "eps",
         }
     }
 
@@ -190,6 +220,7 @@ impl Kind {
             Kind::Raw => "camera RAW",
             Kind::Fits => "FITS",
             Kind::Svg => "SVG",
+            Kind::Pdf => "PDF",
             Kind::Icns => "ICNS",
             Kind::Sgi => "SGI",
             Kind::Xbm => "XBM",
@@ -200,15 +231,25 @@ impl Kind {
             Kind::Blp => "BLP",
             Kind::Im => "IM",
             Kind::Pcd => "Photo CD",
+            Kind::Wbmp => "WBMP",
+            Kind::Dpx => "DPX",
+            Kind::Iff => "IFF",
+            Kind::Xcf => "XCF",
+            Kind::Dicom => "DICOM",
+            Kind::Ani => "ANI",
+            Kind::Pict => "PICT",
+            Kind::Eps => "EPS",
             Kind::RawMaybe | Kind::Pillow => return None,
         })
     }
 }
 
-/// Camera RAW extensions (formats.py:88-89).
-pub const RAW_EXTS: [&str; 19] = [
+/// Camera RAW extensions: 1.1.0's (formats.py:88-89), and since P6-F4 the last
+/// line. The kinds' table has them from here.
+pub const RAW_EXTS: [&str; 27] = [
     ".dng", ".cr2", ".cr3", ".nef", ".nrw", ".arw", ".srf", ".sr2", ".raf", ".orf", ".rw2", ".pef",
     ".srw", ".erf", ".kdc", ".dcr", ".mrw", ".3fr", ".x3f",
+    ".crw", ".rwl", ".iiq", ".mos", ".mef", ".fff", ".gpr", ".raw",
 ];
 
 /// No camera's RAW file is anywhere near this (formats.py:1268).
@@ -247,6 +288,9 @@ const SIGNATURES: &[(&[u8], Kind)] = &[
     (b"IIRS", Kind::Raw),
     (b"MMOR", Kind::Raw),
     (b"IIU\0", Kind::Raw),
+    // Canon's before CR2.
+    (b"II\x1A\0\0\0HEAPCCDR", Kind::Raw),
+    (b"%PDF-", Kind::Pdf),
 ];
 
 const AVIF_BRANDS: [&[u8]; 2] = [b"avif", b"avis"];
@@ -312,6 +356,20 @@ fn iso_kind(head: &[u8]) -> Option<Kind> {
     (first == b"crx ").then_some(Kind::Raw)
 }
 
+/// Whether the first frame of a JPEG is one of JPEG-LS (SOF55), when it begins
+/// with other markers.
+fn jpeg_ls_frame(head: &[u8]) -> bool {
+    let mut at = 2;
+    while let Some(&[0xFF, code, high, low]) = head.get(at..at + 4) {
+        match code {
+            0xF7 => return true,
+            0xE0..=0xEF | 0xFE => at += 2 + u16::from_be_bytes([high, low]) as usize,
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// What kind of picture a file is, going by its first bytes (HEAD_BYTES of
 /// them are plenty), or None when they carry no signature known here
 /// (formats.sniff, formats.py:151-198). `ext` is the lower-cased extension
@@ -321,7 +379,7 @@ pub fn sniff(head: &[u8], ext: &str) -> Option<Kind> {
         return Some(match kind {
             Kind::Png if ext == ".apng" => Kind::Apng,
             // A JPEG-LS file that begins with an application marker.
-            Kind::Jpeg if ext == ".jls" => Kind::JpegLs,
+            Kind::Jpeg if ext == ".jls" || jpeg_ls_frame(head) => Kind::JpegLs,
             k => k,
         });
     }
@@ -379,6 +437,10 @@ pub fn sniff(head: &[u8], ext: &str) -> Option<Kind> {
     {
         return Some(Kind::Svg);
     }
+    // (Some have a line of something else before it: readers look in the first 1,024 bytes.)
+    if contains(&head[..head.len().min(1024)], b"%PDF-") {
+        return Some(Kind::Pdf);
+    }
     if ext == ".tga"
         && head.len() >= 18
         && [0, 1].contains(&head[1])
@@ -389,7 +451,7 @@ pub fn sniff(head: &[u8], ext: &str) -> Option<Kind> {
     {
         return Some(Kind::Tga);
     }
-    None
+    crate::rare::more::sniff(head, ext)
 }
 
 /// The lower-cased extension of `file` by `os.path.splitext` rules (Windows
@@ -524,10 +586,10 @@ mod tests {
 
     #[test]
     fn a_kind_is_dropped_until_its_reader_is_ready() {
-        // JPEG-LS and ten Pillow kinds (twelve extensions).
+        // JPEG-LS, ten Pillow kinds (twelve extensions) and PDF.
         let later = [
             Kind::JpegLs, Kind::Icns, Kind::Sgi, Kind::Xbm, Kind::Xpm, Kind::Sun, Kind::Msp,
-            Kind::Dcx, Kind::Blp, Kind::Im, Kind::Pcd,
+            Kind::Dcx, Kind::Blp, Kind::Im, Kind::Pcd, Kind::Pdf,
         ];
         for k in Kind::ALL {
             let ready = crate::kinds::of(k).is_some_and(|r| r.ready());

@@ -21,8 +21,9 @@
 //! status bar comes out narrower than its words for that.
 
 use super::render::{BackBuffer, Rect, WINDOW};
-use super::text::{Align, Font, Painter};
-use super::words::{self, TOOLBAR};
+use super::text::{Align, Font};
+use super::ui::strip::{Painter, Strip};
+use super::words::{self, PAGE_TURNS, TOOLBAR};
 #[cfg(windows)]
 pub use tips::on_notify;
 pub use tips::Tips;
@@ -68,6 +69,8 @@ pub const STATUS_RIGHT: f64 = 24.0;
 pub const STATUS_RIGHT_MAXIMISED: f64 = 1.0;
 pub const TEXT_MIN: f64 = 40.0;
 pub const LOAD_BAR_W: f64 = 140.0;
+/// The arrows beside the count of pages: as wide as the toolbar's.
+pub const PAGE_TURN_W: f64 = 20.0;
 /// The busy bar: a chunk this share of the track, moved this far a tick.
 const BUSY_CHUNK: f64 = 0.25;
 const BUSY_STEP: f64 = 4.0;
@@ -167,6 +170,12 @@ pub fn status_rects(strip: Rect, dpi: u32, maximised: bool, w: StatusWidths) -> 
     StatusRects { warn, msg, bar, pages, pixel: whole(pixel, w.pixel), zoom: whole(zoom, w.zoom) }
 }
 
+/// The arrows at both ends of the place of "Page 2 of 5".
+pub fn page_turns(pages: Rect, dpi: u32) -> [Rect; 2] {
+    let w = ((PAGE_TURN_W * s_of(dpi)).round() as i32).min(pages.w / 2);
+    [Rect { w, ..pages }, Rect { x: pages.x + pages.w - w, w, ..pages }]
+}
+
 // ------------------------------------------------------------------ the state
 
 /// The loading bar (`load_bar`: range 0-100, or 0-0 for busy).
@@ -191,10 +200,12 @@ pub struct Texts {
     pub msg: String,
     /// "Page 2 of 5"; empty for a file with a single picture.
     pub pages: String,
+    /// Whether there is a page before it, and one after it.
+    pub turns: [bool; 2],
     pub pixel: String,
     pub zoom: String,
     pub bar: LoadBar,
-    /// The toolbar button under the pointer, and the one held down (indices of TOOLBAR).
+    /// The button under the pointer, and the one held down (`words::tool`).
     pub hot: Option<usize>,
     pub down: Option<usize>,
     /// The checkable button's state (Crop / export).
@@ -227,7 +238,7 @@ pub struct Chrome {
 }
 
 type ToolbarKey = (Option<usize>, Option<usize>, bool, Vec<Rect>, Rect);
-type StatusKey = ([String; 5], LoadBar, StatusRects, Rect);
+type StatusKey = ([String; 5], LoadBar, StatusRects, Rect, [bool; 2], [Option<usize>; 2]);
 
 /// Which strips changed when the chrome was brought up to date.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -278,7 +289,7 @@ impl Chrome {
                 font.width(&t.warn) + pad
             }),
             bar: t.bar.visible,
-            pages: (!t.pages.is_empty()).then(|| font.width(&t.pages)),
+            pages: (!t.pages.is_empty()).then(|| font.width(&t.pages) + ((2.0 * PAGE_TURN_W + STATUS_GAP) * s_of(font.dpi)).round() as i32),
             pixel: font.width(&t.pixel),
             zoom: font.width(&t.zoom),
         };
@@ -310,9 +321,10 @@ impl Chrome {
         }
         self.lay_out(toolbar, status);
         let t = &self.texts;
-        let tb: ToolbarKey = (t.hot, t.down, t.checked, self.buttons.clone(), toolbar);
+        let (of_toolbar, of_pages) = (|i: &usize| *i < TOOLBAR.len(), |i: &usize| *i >= TOOLBAR.len());
+        let tb: ToolbarKey = (t.hot.filter(of_toolbar), t.down.filter(of_toolbar), t.checked, self.buttons.clone(), toolbar);
         let words = [format!("{}{}", t.chip as u8, t.warn), t.msg.clone(), t.pages.clone(), t.pixel.clone(), t.zoom.clone()];
-        let st: StatusKey = (words, t.bar, self.status, status);
+        let st: StatusKey = (words, t.bar, self.status, status, t.turns, [t.hot, t.down].map(|i| i.filter(of_pages)));
         let changed = Changed {
             toolbar: force || self.drawn_toolbar.as_ref() != Some(&tb),
             status: force || self.drawn_status.as_ref() != Some(&st),
@@ -335,6 +347,7 @@ impl Chrome {
 
     fn draw_toolbar(&self, buf: &mut BackBuffer, strip: Rect) {
         let Some(font) = &self.font else { return };
+        let buf = &mut Strip(buf);
         buf.fill(strip, WINDOW);
         for (i, r) in self.buttons.iter().enumerate() {
             let tool = &TOOLBAR[i];
@@ -358,6 +371,7 @@ impl Chrome {
 
     fn draw_status(&self, buf: &mut BackBuffer, strip: Rect) {
         let Some(font) = &self.font else { return };
+        let buf = &mut Strip(buf);
         buf.fill(strip, WINDOW);
         let t = &self.texts;
         if let (Some(r), true) = (self.status.bar, t.bar.visible) {
@@ -387,6 +401,15 @@ impl Chrome {
             buf.fill(r, CHIP_BORDER);
             buf.fill(Rect { x: r.x + b, y: r.y + b, w: (r.w - 2 * b).max(0), h: (r.h - 2 * b).max(0) }, CHIP_FACE);
         }
+        let turns = self.status.pages.map(|r| page_turns(r, font.dpi));
+        for (i, r) in turns.iter().flatten().enumerate() {
+            let on = |at: Option<usize>| at == Some(TOOLBAR.len() + i);
+            if on(t.down) {
+                buf.fill(clip(*r, strip), pressed());
+            } else if on(t.hot) {
+                buf.fill(clip(*r, strip), BUTTON);
+            }
+        }
         let Some(mut p) = Painter::new(buf, font) else { return };
         if let Some(r) = self.status.warn {
             if t.chip {
@@ -396,19 +419,28 @@ impl Chrome {
             }
         }
         p.text(clip(self.status.msg, strip), &self.msg_shown, TEXT, Align::Left);
-        if let Some(r) = self.status.pages {
-            p.text(clip(r, strip), &t.pages, TEXT, Align::Left);
+        if let (Some(r), Some(turns)) = (self.status.pages, turns) {
+            p.text(clip(Rect { x: r.x + turns[0].w, w: r.w - 2 * turns[0].w, ..r }, strip), &t.pages, TEXT, Align::Centre);
+            for (i, r) in turns.iter().enumerate() {
+                p.text(clip(*r, strip), PAGE_TURNS[i].text.unwrap_or(""), if t.turns[i] { TEXT } else { EMPTY_TEXT }, Align::Centre);
+            }
         }
         p.text(clip(self.status.pixel, strip), &t.pixel, TEXT, Align::Left);
         p.text(clip(self.status.zoom, strip), &t.zoom, TEXT, Align::Left);
     }
 
-    /// The toolbar item under client (x, y), a button (not a separator).
+    /// The toolbar item under client (x, y), a button (not a separator); or an
+    /// arrow beside the count of pages, if it leads anywhere (`words::tool`).
     pub fn button_at(&self, x: i32, y: i32) -> Option<usize> {
-        self.buttons
-            .iter()
-            .position(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
-            .filter(|&i| TOOLBAR[i].text.is_some())
+        let inside = |r: &Rect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+        let turn = || (0..2).find(|&i| self.texts.turns[i] && self.turns().is_some_and(|t| inside(&t[i])));
+        let there = self.buttons.iter().position(inside).filter(|&i| TOOLBAR[i].text.is_some());
+        there.or_else(|| turn().map(|i| TOOLBAR.len() + i))
+    }
+
+    /// The arrows beside the count of pages, while it is shown.
+    pub fn turns(&self) -> Option<[Rect; 2]> {
+        Some(page_turns(self.status.pages?, self.font.as_ref()?.dpi))
     }
 
     /// Whether client (x, y) is over something with a tooltip.
@@ -431,7 +463,7 @@ pub fn clip(r: Rect, bound: Rect) -> Rect {
 
 // ------------------------------------------------------------------ tooltips
 
-/// Tool ids: toolbar item i is i + 1; the warning and the message these.
+/// Tool ids: `words::tool` i is i + 1; the warning and the message these.
 pub const TIP_WARN: usize = 100;
 pub const TIP_MSG: usize = 101;
 /// The previous and next arrows over the canvas (§6.4).
@@ -448,31 +480,30 @@ pub fn tip_text(chrome: &Chrome, id: usize) -> String {
         TIP_MSG => chrome.texts.msg.clone(),
         TIP_PREV => words::ARROW_PREV_TIP.to_string(),
         TIP_NEXT => words::ARROW_NEXT_TIP.to_string(),
-        i if (1..=TOOLBAR.len()).contains(&i) => TOOLBAR[i - 1].tip.to_string(),
-        i if (TIP_BAR..TIP_BAR + TOOLBAR.len()).contains(&i) => super::fullscreen::entry_tip(i - TIP_BAR).to_string(),
-        _ => String::new(),
+        i if i >= TIP_BAR => super::fullscreen::entry_tip(i - TIP_BAR).to_string(),
+        i => words::tool(i.wrapping_sub(1)).map_or_else(String::new, |t| t.tip.to_string()),
     }
 }
 
 /// The tools there are.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn tip_ids() -> Vec<usize> {
-    (1..=TOOLBAR.len())
-        .filter(|&i| TOOLBAR[i - 1].text.is_some())
+pub fn tip_ids() -> Vec<usize> {
+    let all = TOOLBAR.len() + PAGE_TURNS.len();
+    (1..=all)
+        .filter(|&i| words::tool(i - 1).is_some_and(|t| t.text.is_some()))
         .chain([TIP_WARN, TIP_MSG, TIP_PREV, TIP_NEXT])
-        .chain((0..TOOLBAR.len()).filter(|&i| super::fullscreen::entry_text(i).is_some()).map(|i| TIP_BAR + i))
+        .chain((0..all).filter(|&i| super::fullscreen::entry_text(i).is_some()).map(|i| TIP_BAR + i))
         .collect()
 }
 
 /// Where tool `id` is now.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn tip_rect(chrome: &Chrome, id: usize) -> Rect {
+pub fn tip_rect(chrome: &Chrome, id: usize) -> Rect {
     match id {
         TIP_WARN => chrome.status.warn.unwrap_or_default(),
         TIP_MSG => chrome.status.msg,
         TIP_PREV => chrome.arrow_tips[0],
         TIP_NEXT => chrome.arrow_tips[1],
         i if i >= TIP_BAR => chrome.bar_tips.get(i - TIP_BAR).copied().unwrap_or_default(),
+        i if i > TOOLBAR.len() => chrome.turns().map_or(Rect::default(), |t| t[i - 1 - TOOLBAR.len()]),
         i => chrome.buttons.get(i - 1).copied().unwrap_or_default(),
     }
 }
@@ -764,7 +795,9 @@ mod tests {
         c.status.msg = at(51);
         // (`arrow_rects`: the previous picture's arrow first.)
         c.arrow_tips = [at(52), at(53)];
-        c.bar_tips = (0..TOOLBAR.len()).map(|i| at(60 + i)).collect();
+        c.bar_tips = (0..TOOLBAR.len() + 2).map(|i| at(60 + i)).collect();
+        assert!(c.ensure_font(96));
+        c.status.pages = Some(Rect { w: 100, ..at(200) });
         c.texts.warn = "careful".into();
         for id in tip_ids() {
             let (x, text) = (tip_rect(&c, id).x as usize, tip_text(&c, id));
@@ -773,6 +806,8 @@ mod tests {
                 51 => words::VIEW_HINT,
                 52 => words::ARROW_PREV_TIP,
                 53 => words::ARROW_NEXT_TIP,
+                200 => PAGE_TURNS[0].tip,
+                280 => PAGE_TURNS[1].tip,
                 x if x >= 60 => super::super::fullscreen::entry_tip(x - 60),
                 x => TOOLBAR[x].tip,
             };

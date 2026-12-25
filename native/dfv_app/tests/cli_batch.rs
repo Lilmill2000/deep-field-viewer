@@ -1,10 +1,10 @@
 //! `dfv_app convert` of many files (PHASE6_DESIGN 6.5), run as the exe.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
 #[path = "../../dfv_engine/tests/common/tries.rs"]
 mod tries;
 
@@ -228,6 +228,15 @@ fn what_cant_be_begun() {
     let (code, err) = refused(&["--to", "png", "--out", "o", "--quality", "90"]);
     assert_eq!((code, err.contains("PNG (lossless) has no quality to choose") || err.contains("PNG has no quality to choose")), (2, true), "{err}");
     assert_eq!(below(&dir), ["a.ppm"]);
+    // A folder that can't be made: why is told, and the rest goes on.
+    picture(&dir.join("in/a.ppm"), 4, 3, 0);
+    picture(&dir.join("in/2/b.ppm"), 4, 3, 0);
+    picture(&dir.join("o2/2"), 4, 3, 0);
+    let (code, out, err) = run(&dir, &["in", "--recurse", "--to", "png", "--out", "o2"]);
+    assert!(code == 1 && out.starts_with("Saved 1 picture in "), "{out}{err}");
+    assert!(err.contains("Couldn't save b.png:") && err.contains("(a file of that name is there)"), "{err}");
+    std::fs::remove_dir_all(dir.join("in")).unwrap();
+    std::fs::remove_dir_all(dir.join("o2")).unwrap();
     // A folder may be called so if it is there.
     std::fs::create_dir(dir.join("old.png")).unwrap();
     assert_eq!(run(&dir, &["a.ppm", "--to", "png", "--out", "old.png"]).0, 0);
@@ -310,66 +319,111 @@ fn many_jpeg_xrs_are_the_same_each_time() {
 /// middle of it: soon over, exit code 4, no `.part`, and what was saved is whole.
 #[test]
 fn ctrl_c_leaves_no_part() {
+    if elsewhere("ctrl_c_leaves_no_part") {
+        return;
+    }
     stopped("stop", &["in", "--to", "png", "--out", "o", "--test-workers", "3"], "not saved.");
     stopped("stop one", &["in/0.ppm", "o/0.png", "--test-workers", "2"], "Cancelled");
 }
 
 /// 8 pictures are in `in`; Ctrl+C comes when the first is being written to `o`.
+/// (On a busy PC what was being written may be done before that: another try.)
 fn stopped(name: &str, args: &[&str], says: &str) {
     let dir = scratch(name);
     for n in 0..8 {
         picture(&dir.join(format!("in/{n}.ppm")), 5000, 4000, n);
     }
-    std::fs::create_dir_all(dir.join("o")).unwrap();
-    let mut child = convert(&dir, args);
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut child, 0x200); // CREATE_NEW_PROCESS_GROUP
-    let mut child = child.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    // Once it writes.
-    let began = Instant::now();
-    while !below(&dir.join("o")).iter().any(|f| f.ends_with(".part")) {
-        assert!(began.elapsed() < Duration::from_secs(60) && child.try_wait().unwrap().is_none(), "no .part seen");
-    }
-    if !stop(child.id()) {
-        println!("no console to press Ctrl+Break on: skipped");
-        let _ = child.kill();
-        return;
-    }
-    let pressed = Instant::now();
-    let (code, out, err) = said(child.wait_with_output().unwrap());
-    assert_eq!(code, 4, "{out}{err}");
-    assert!(pressed.elapsed() < Duration::from_secs(5), "{:?}", pressed.elapsed());
-    assert!(err.contains("Cancelled") && err.contains(says), "{err}");
-    let made = below(&dir.join("o"));
-    assert!(made.len() < 8 && !made.iter().any(|f| f.ends_with(".part")), "{made:?}");
+    let o = dir.join("o");
+    tries::tried(name, 3, || {
+        let _ = std::fs::remove_dir_all(&o);
+        std::fs::create_dir_all(&o).unwrap();
+        let mut child = one_to_stop(&dir, args);
+        // Once it writes.
+        let began = Instant::now();
+        while !below(&o).iter().any(|f| f.ends_with(".part")) {
+            assert!(began.elapsed() < Duration::from_secs(60), "no .part seen");
+            if child.try_wait().unwrap().is_some() {
+                return Err(tries::raced("over before a .part was seen"));
+            }
+        }
+        assert!(stop(child.id()));
+        let pressed = Instant::now();
+        let (code, out, err) = ended(child);
+        let took = pressed.elapsed();
+        if took >= Duration::from_secs(5) {
+            return Err(format!("code {code} after {took:?}: {out}{err}").into());
+        }
+        if code == 0 {
+            return Err(tries::raced(format!("over before it heard: {out}{err}")));
+        }
+        assert_eq!(code, 4, "{out}{err}");
+        assert!(err.contains("Cancelled") && err.contains(says), "{err}");
+        let made = below(&o);
+        assert!(made.len() < 8 && !made.iter().any(|f| f.ends_with(".part")), "{made:?}");
+        Ok(())
+    });
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `convert` in a group of its own, for `stop`.
+fn one_to_stop(dir: &Path, args: &[&str]) -> std::process::Child {
+    let mut child = convert(dir, args);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut child, 0x200 | tries::first()); // CREATE_NEW_PROCESS_GROUP
+    child.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+}
+
+/// How it ends, and what it said till then. One that hasn't heard is ended
+/// after a minute: nobody waits for half an hour.
+fn ended(mut child: std::process::Child) -> (i32, String, String) {
+    fn read(mut from: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let mut said = String::new();
+            from.read_to_string(&mut said).unwrap();
+            said
+        })
+    }
+    let (out, err) = (read(child.stdout.take().unwrap()), read(child.stderr.take().unwrap()));
+    let began = Instant::now();
+    let code = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status.code().unwrap_or(-1);
+        }
+        if began.elapsed() > Duration::from_secs(60) {
+            let _ = child.kill();
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    (code, out.join().unwrap(), err.join().unwrap())
 }
 
 /// Ctrl+C while the folders are still looked through.
 #[test]
 fn ctrl_c_while_it_looks() {
+    if elsewhere("ctrl_c_while_it_looks") {
+        return;
+    }
     let dir = scratch("looks");
     picture(&dir.join("in/a.ppm"), 4, 3, 0);
     // (Minutes of folders.)
     std::fs::write(dir.join("list.txt"), "in\n".repeat(3_000_000)).unwrap();
-    let mut child = convert(&dir, &["@list.txt", "--to", "png", "--out", "o", "--json"]);
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut child, 0x200); // CREATE_NEW_PROCESS_GROUP
-    let mut child = child.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    let heard = listens(&mut child);
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(child.try_wait().unwrap().is_none(), "it is through already");
-    if !heard || !stop(child.id()) {
-        println!("no console to press Ctrl+Break on: skipped");
-        let _ = child.kill();
-        return;
-    }
-    let pressed = Instant::now();
-    let (code, out, err) = said(child.wait_with_output().unwrap());
-    assert_eq!((code, err.as_str()), (4, ""), "{out}");
-    assert!(pressed.elapsed() < Duration::from_secs(3), "{:?}", pressed.elapsed());
-    assert!(out.starts_with("{\"result\":\"cancelled\",\"saved\":0,") && out.contains(",\"not_begun\":1,"), "{out}");
-    assert!(!dir.join("o").exists());
+    tries::tried("Ctrl+C while it looks", 1, || {
+        let mut child = one_to_stop(&dir, &["@list.txt", "--to", "png", "--out", "o", "--json"]);
+        listens(&mut child);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(child.try_wait().unwrap().is_none(), "it is through already");
+        assert!(stop(child.id()));
+        let pressed = Instant::now();
+        let (code, out, err) = ended(child);
+        let took = pressed.elapsed();
+        if code as u32 == 0xC000_013A {
+            return Err(tries::raced("ended by Windows: on the console, but not listening yet"));
+        }
+        assert_eq!((code, err.as_str()), (4, ""), "{out}");
+        assert!(out.starts_with("{\"result\":\"cancelled\",\"saved\":0,") && out.contains(",\"not_begun\":1,"), "{out}");
+        assert!(!dir.join("o").exists());
+        if took < Duration::from_secs(3) { Ok(()) } else { Err(format!("{took:?}").into()) }
+    });
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -390,9 +444,9 @@ fn a_pipe_and_a_second_ctrl_c() {
     assert!(err.contains("Can't open b.ppm"), "{err}");
     // (A machine that stalls gives it the first signal so late that the second is no second one:
     // another try. This test stood still for 15 minutes once, as the time of day was set back.)
-    tries::one_of_five("a second Ctrl+C", || {
+    tries::tried("a second Ctrl+C", 1, || {
         let mut child = convert(&dir, &["@in/b.ppm", "--to", "png", "--out", "o"]).spawn().unwrap();
-        assert!(listens(&mut child));
+        listens(&mut child);
         for _ in 0..2 {
             std::thread::sleep(Duration::from_millis(700));
             assert!(child.try_wait().unwrap().is_none());
@@ -403,7 +457,7 @@ fn a_pipe_and_a_second_ctrl_c() {
             if pressed.elapsed() > Duration::from_secs(5) {
                 child.kill().unwrap();
                 child.wait().unwrap();
-                return Err("still there after 5 s".into());
+                return Err(tries::raced("still there after 5 s"));
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -757,18 +811,37 @@ fn names_as_files_not_as_text() {
 
 /// Waits until the program is there to be told to stop: before that nothing of
 /// Ctrl+C reaches it on Windows, and elsewhere it would just end. (A busy
-/// machine takes a second and more to start one.) False: there is no console.
-fn listens(child: &mut std::process::Child) -> bool {
+/// machine takes a second and more to start one.)
+fn listens(child: &mut std::process::Child) {
     let began = Instant::now();
-    loop {
-        match hears(child.id()) {
-            // (Should macOS' ps not tell, five seconds are long enough.)
-            Some(false) if cfg!(target_os = "macos") && began.elapsed() > Duration::from_secs(5) => return true,
-            Some(false) => assert!(began.elapsed() < Duration::from_secs(60) && child.try_wait().unwrap().is_none(), "it never listened"),
-            there => return there.is_some(),
+    while hears(child.id()) == Some(false) {
+        if cfg!(target_os = "macos") && began.elapsed() > Duration::from_secs(5) {
+            return; // (Should macOS' ps not tell, five seconds are long enough.)
         }
+        assert!(began.elapsed() < Duration::from_secs(60) && child.try_wait().unwrap().is_none(), "it never listened");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Whether the test was done in a process of its own that has a console, for want
+/// of one here to press Ctrl+Break on (started by a program without a window).
+#[cfg(windows)]
+fn elsewhere(test: &str) -> bool {
+    const AGAIN: &str = "DFV_TEST_ON_A_CONSOLE";
+    if hears(0).is_some() {
+        return false;
+    }
+    assert!(std::env::var_os(AGAIN).is_none(), "no console, and none can be made");
+    let mut again = Command::new(std::env::current_exe().unwrap());
+    std::os::windows::process::CommandExt::creation_flags(&mut again, 0x0800_0000); // CREATE_NO_WINDOW: a console without one
+    let done = said(again.args(["--exact", test, "--nocapture"]).env(AGAIN, "1").output().unwrap());
+    assert!(done.0 == 0 && done.1.contains("1 passed"), "{done:?}");
+    true
+}
+
+#[cfg(unix)]
+fn elsewhere(_: &str) -> bool {
+    false
 }
 
 /// Whether it is on our console; None: we have none.

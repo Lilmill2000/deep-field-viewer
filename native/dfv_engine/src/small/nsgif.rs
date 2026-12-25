@@ -39,6 +39,10 @@ use crate::budget::Budget;
 use crate::error::Error;
 use crate::mapped::Mapped;
 use crate::messages;
+use crate::rich::change::{by_rows, Row};
+use crate::rich::read::blank;
+use crate::rich::Picture;
+use crate::sniff::Kind;
 use crate::PAGE;
 
 /// libnsgif's words, as libvips gives them on.
@@ -77,6 +81,13 @@ pub(crate) struct Frame {
     pub start: usize,
     /// Bytes of LZW data the scan found (libnsgif's `lzw_data_length`).
     pub lzw: usize,
+}
+
+impl Frame {
+    /// The index that isn't drawn.
+    pub fn skipped(&self) -> Option<u8> {
+        self.index.filter(|_| self.transparency)
+    }
 }
 
 /// libnsgif's scan of a GIF, and what libvips makes of it at open.
@@ -530,9 +541,9 @@ fn rows(h: usize, interlaced: bool) -> Box<dyn Iterator<Item = usize>> {
 }
 
 /// The first frame decoded into `out` (the canvas as RGB, `scan.width * 3`
-/// bytes a row) and laid on PAGE.
+/// bytes a row) and laid on PAGE. Gives whether it covers all of that.
 /// Err: libvips' error at load ("Invalid frame data").
-pub(crate) fn decode(data: &[u8], scan: &Scan, out: &mut [u8]) -> Result<(), &'static str> {
+pub(crate) fn decode(data: &[u8], scan: &Scan, out: &mut [u8]) -> Result<bool, &'static str> {
     for px in out.chunks_exact_mut(3) {
         px.copy_from_slice(&PAGE);
     }
@@ -540,46 +551,81 @@ pub(crate) fn decode(data: &[u8], scan: &Scan, out: &mut [u8]) -> Result<(), &'s
     let (cw, ch) = (scan.width as usize, scan.height as usize);
     let (x0, y0) = (f.x as usize, f.y as usize);
     if x0 >= cw || y0 >= ch {
-        return Ok(());
+        return Ok(false);
     }
     let (w, h) = ((f.w as usize).min(cw - x0), (f.h as usize).min(ch - y0));
     if w == 0 || h == 0 || f.start == 0 {
-        return Ok(());
+        return Ok(false);
     }
     let lut = colours(data, scan);
-    let skip = if f.transparency { f.index.map(|i| i as usize) } else { None };
+    let skip = f.skipped().map(usize::from);
     let mut lzw = Lzw::new(data, f.start);
     match lzw.clear_codes(data) {
         Ok(()) => {}
-        Err(Stop::End) => return Ok(()),
+        Err(Stop::End) => return Ok(false),
         Err(Stop::Bad) => return Err(BAD_FRAME),
     }
+    let mut left = cw * ch;
     for y in rows(f.h as usize, f.interlaced) {
         let mut x = 0;
         while x < f.w as usize {
             let Some(v) = lzw.stack.pop() else {
                 match lzw.next(data) {
                     Ok(()) => continue,
-                    Err(Stop::End) => return Ok(()),
+                    Err(Stop::End) => return Ok(false),
                     Err(Stop::Bad) => return Err(BAD_FRAME),
                 }
             };
             if y < h && x < w && skip != Some(v as usize) {
                 let at = ((y0 + y) * cw + x0 + x) * 3;
                 out[at..at + 3].copy_from_slice(&lut[v as usize]);
+                left -= 1;
             }
             x += 1;
         }
     }
-    Ok(())
+    Ok(left == 0)
+}
+
+/// The first frame, what of it is see-through and what lies beside it empty,
+/// by the animations' decoder (below), which gives the same pixels. The
+/// Damaged error where its data end too soon: such a file is saved as `decode`
+/// shows it.
+pub(crate) fn decode_rgba(data: &[u8], scan: &Scan, budget: Budget, cancel: &AtomicI32) -> Result<Picture, Error> {
+    let f = &scan.frames[0];
+    let damaged = || Error::damaged(messages::damaged_said(BAD_FRAME));
+    let sound = f.start > 0 && data.get(f.start).is_some_and(|&size| size < 12) && skip(data, f.start + 1).is_some();
+    let (cw, ch, fw, fh) = (scan.width as usize, scan.height as usize, f.w as usize, f.h as usize);
+    if !sound || f.x as usize + fw > cw || f.y as usize + fh > ch {
+        return Err(damaged());
+    }
+    let len = ROOTS + fw * fh + SPARE;
+    let mut picture = blank(Kind::Gif, 1, (scan.width, scan.height), true, 8, len as u64, budget)?;
+    let mut store = anim::zeroed(len)?;
+    if unpack(data, f.start, &mut store, cancel)? < fw * fh {
+        return Err(damaged());
+    }
+    if fw == 0 || fh == 0 {
+        return Ok(picture);
+    }
+    // (Where in the file each row is.)
+    let mut place = vec![0u32; fh];
+    (0..fh).for_each(|k| place[row_at(k, fh, f.interlaced)] = k as u32);
+    let (lut, clear) = (palette(data, f.lct.or(scan.gct), f.skipped()), f.skipped());
+    by_rows(&mut picture.samples, f.y..f.y + f.h, cw * 4, budget.workers, cancel, &|y, line| {
+        if let Row::U8(line) = line {
+            let row = &store[ROOTS + place[y] as usize * fw..][..fw];
+            paint(&mut line[f.x as usize * 4..][..fw * 4], row, &lut, clear);
+        }
+    })?;
+    Ok(picture)
 }
 
 /// The lut the gif crate's indices go through on the fast road: the same
 /// colours as `decode` gives.
 pub(crate) fn lut(data: &[u8], scan: &Scan) -> [[u8; 3]; 256] {
-    let f = &scan.frames[0];
     let mut lut = colours(data, scan);
-    if let Some(i) = f.index.filter(|_| f.transparency) {
+    if let Some(i) = scan.frames[0].skipped() {
         lut[i as usize] = PAGE;
     }
     lut
@@ -1172,7 +1218,7 @@ mod tests {
             let g = file(4, 1, (0, 0, 4, 1), &pack(codes), None, true);
             let s = scan(&g).open(true).unwrap();
             let mut out = vec![0u8; 12];
-            decode(&g, &s, &mut out).map(|()| out)
+            decode(&g, &s, &mut out).map(|_| out)
         };
         let red = [200, 0, 0];
         let blue = [0, 0, 200];

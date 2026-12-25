@@ -42,6 +42,10 @@ image-webp = { path = "vendor/image-webp", version = "=0.2.5", default-features 
 # default "rayon" feature it reads on the calling thread (no pool of its own).
 exr = { version = "=1.74.3", default-features = false }
 
+# BC6H and BC7 blocks in a DDS (P6-F13, PHASE6_DESIGN 5.3): bcdec, the same
+# decoder as imagecodecs', in safe Rust. Licence: MIT.
+bcdec_rs = "=0.2.1"
+
 # Camera RAW (P6-F10, PHASE6_DESIGN 5.2): flashraw, pure Rust; no "mmap" (the
 # engine maps files itself) and no "icc". Its crate flashraw-formats is the
 # vendored copy with Canon's real white level (the workspace's [patch], see

@@ -2,12 +2,10 @@
 //! plain road, and against what goes wrong at see-through edges, with numbers
 //! that aren't, without memory, and when stopped.
 
-#[path = "../../../tests/common/tries.rs"]
-mod tries;
-
 use super::*;
 use crate::error::ErrorKind;
 use crate::export::geometry::View;
+use crate::tries;
 use std::f64::consts::PI;
 use std::time::{Duration, Instant};
 

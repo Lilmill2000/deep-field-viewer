@@ -43,6 +43,7 @@ import tifffile  # noqa: E402
 from PIL import Image  # noqa: E402
 
 import formats  # noqa: E402
+import make_rich_codecs  # noqa: E402
 from make import DEFAULT_OUT, photo, png_chunk, png_file, png_iccp  # noqa: E402
 
 TURN = {1: lambda a: a, 2: lambda a: a[:, ::-1], 3: lambda a: a[::-1, ::-1], 4: lambda a: a[::-1],
@@ -535,6 +536,7 @@ def main(argv=None):
         fh.write("\n")
     rich = [e for e in index if e["rich"]]
     print(f"{len(index)} files, {len(rich)} of them rich, {twice} of those read alike by two libraries or more")
+    make_rich_codecs.write(out, icc)
 
 
 if __name__ == "__main__":

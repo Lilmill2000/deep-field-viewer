@@ -245,8 +245,9 @@ pub struct WholeJpeg {
     /// What the check needs, when rule 1 applies to the frame and first
     /// scan header (one scan with every component is still to be seen).
     check: Option<Check>,
-    /// The coefficients of a progressive JPEG, all held until its last scan:
-    /// 6 bytes a pixel, 3 where the colours are halved both ways.
+    /// The coefficients held at once: of a progressive JPEG all of them, until
+    /// its last scan (6 bytes a pixel, 3 where the colours are halved both
+    /// ways); of any other those of the bands between the two stages.
     coefficients: u64,
 }
 
@@ -265,9 +266,14 @@ impl WholeJpeg {
         let f = jpeg.frame.as_ref().expect("checked");
         let check = check_args(&data[..], jpeg);
         let most = |of: fn(&(u8, u8)) -> u8| f.sampling.iter().map(of).max().unwrap_or(1).max(1) as u32;
-        let mcus = f.width.div_ceil(8 * most(|s| s.0)) as u64 * f.height.div_ceil(8 * most(|s| s.1)) as u64;
-        let blocks = mcus * f.sampling.iter().map(|&(h, v)| h as u64 * v as u64).sum::<u64>();
-        let coefficients = if f.sof == 0xC2 { blocks * 64 * 2 } else { 0 };
+        let mcu_h = 8 * most(|s| s.1);
+        let mut down = f.height.div_ceil(mcu_h);
+        if f.sof != 0xC2 {
+            let slots = crate::jpeg::two_stage::slots_for(crate::budget::usable_cpus()) as u32;
+            down = down.min((crate::jpeg::two_stage::BAND_H as u32).div_ceil(mcu_h) * slots);
+        }
+        let blocks = f.sampling.iter().map(|&(h, v)| h as u64 * v as u64).sum::<u64>();
+        let coefficients = f.width.div_ceil(8 * most(|s| s.0)) as u64 * down as u64 * blocks * 64 * 2;
         WholeJpeg { data, width: f.width, height: f.height, scan: jpeg.scan, check, coefficients }
     }
 
@@ -324,7 +330,7 @@ impl WholeJpeg {
         if crate::jpeg::two_stage::decode_progressive_looking(&self.data[..], self.width, self.height, out, cancel, workers, &look)? {
             return Ok(());
         }
-        self.decode_zune(out)
+        self.decode_zune(out, cancel)
     }
 
     /// Rules 1 and 2 from how stage one's walk ended (decision 21), without
@@ -337,8 +343,9 @@ impl WholeJpeg {
         damage_from_end(&self.data[..], self.check, end)
     }
 
-    /// zune's decode of the whole file into `out` (`w*h*3` bytes, packed).
-    fn decode_zune(&self, out: &mut [u8]) -> Result<(), Error> {
+    /// zune's decode of the whole file into `out` (`w*h*3` bytes, packed),
+    /// or until the load is cancelled (asked for each row of blocks).
+    fn decode_zune(&self, out: &mut [u8], cancel: &AtomicI32) -> Result<(), Error> {
         let mut dec = JpegDecoder::new_with_options(ZCursor::new(&self.data[..]), options());
         dec.decode_headers().map_err(|e| damaged(&zune_words(&e)))?;
         if dec.dimensions() != Some((self.width as usize, self.height as usize))
@@ -346,7 +353,12 @@ impl WholeJpeg {
         {
             return Err(Error::internal(messages::JPEG_RUN_WRONG_SIZE));
         }
-        dec.decode_into(out).map_err(|e| damaged(&zune_words(&e)))
+        let stop = || cancel.load(Ordering::Relaxed) != 0;
+        let done = dec.dfv_decode_into_unless(out, &stop);
+        if stop() {
+            return Err(Error::cancelled());
+        }
+        done.map_err(|e| damaged(&zune_words(&e)))
     }
 }
 

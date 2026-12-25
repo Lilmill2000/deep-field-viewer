@@ -1,6 +1,6 @@
 //! `convert` of many files into one folder (PHASE6_DESIGN 6.5). `args` reads
-//! the command line into a `Batch`; the window's list of dropped files (B2)
-//! uses the same.
+//! the command line into a `Batch`; the window's list of dropped files
+//! (`viewer::tools::batch`) uses the same `work` and `Sum`.
 //!
 //! 1. What was given is looked through (`find`) and every picture gets the
 //!    name it is to be saved under (`names`) before any is opened. It is
@@ -24,7 +24,7 @@ use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -32,10 +32,10 @@ use dfv_engine::export::extra::jxr;
 use dfv_engine::export::geometry::is_level;
 use dfv_engine::export::{self, formats, target, Lost, Why};
 use dfv_engine::kinds::KINDS;
-use dfv_engine::paths::long_path;
+use dfv_engine::paths::{long_path, short_path};
 use dfv_engine::png::png_decode_work;
 use dfv_engine::rich::More;
-use dfv_engine::{plain_words, worker_count, Budget, Decodes, Doing, How, Kind, Look, Store};
+use dfv_engine::{plain_words, worker_count, Budget, Decodes, Doing, Error, How, Kind, Look, Store};
 
 use crate::args::{Colour, Convert};
 use crate::cmd_convert::{self, convert, Done, OneOfMany};
@@ -183,10 +183,11 @@ fn needs(c: &Convert, f: &Facts, cores: usize, left: usize, many: bool) -> Needs
     // (Its encoder's work is on the pool, which all share.)
     let count = if f.spreads { count } else { 1 };
     let threads = worth.max(cores / left.max(1));
-    let png = if f.png { (png_decode_work(threads) as u64).min(raw * 12 / 5) } else { 0 };
     // (It is opened with two threads at least. A task of a TIFF holds a whole
     // strip or tile, however much larger than the task's own rows that is.)
-    let decoder = f.decoder + png + f.scratch * (threads.max(2) as u64).min(f.tasks as u64);
+    let opened = threads.max(2);
+    let png = if f.png { (png_decode_work(opened) as u64).min(raw * 12 / 5) } else { 0 };
+    let decoder = f.decoder + png + f.scratch * (opened as u64).min(f.tasks as u64);
     // Another picture made of it, and what the encoder takes.
     let made = if c.size.is_some() || c.box_.is_some() { out } else { 0 }
         + if f.colours && c.colour == Colour::Srgb { out } else { 0 };
@@ -200,16 +201,18 @@ fn needs(c: &Convert, f: &Facts, cores: usize, left: usize, many: bool) -> Needs
         "jpeg" | "png" | "tiff" => (4 * MB + out / 8).min(24 * MB) + threads as u64 * (out / 4).min(6 * MB),
         _ => working,
     };
-    let memory = raw + decoder.max(made + encoder) + 2 * MB;
+    // (WebP with loss is encoded while the picture is decoded: `follow` in the engine.)
+    let both = if fmt.key == "webp" && !c.lossless && c.size.is_none() { decoder } else { 0 };
+    let memory = raw + decoder.max(made + encoder + both) + 2 * MB;
     // The engine's own reckoning is higher; it wants to see that much and 10/6 of it.
-    let sees = (raw * 4 / 3).max(raw + f.decoder + f.scratch).max(made + working);
+    let sees = (raw * 4 / 3).max(raw + f.decoder + f.scratch).max(made + working + both);
     // With what the format keeps of it beyond 8-bit RGB. (If that can't be had
     // after all, it is saved without: there must be room for either.)
     let level = c.box_.is_none() || is_level(c.angle);
     let cropped = c.box_.map_or((f.width, f.height), |[_, _, w, h]| (w.ceil() as u32, h.ceil() as u32));
     let made = (c.size.is_some_and(|size| size != cropped) || !level).then_some((w, high));
     let rich = export::memory(f.more, (f.width, f.height), cropped, made, fmt, c.eight_bits);
-    let rich = rich.map_or(0, |m| m.peak(|raw| fmt.working_memory(raw as f64, c.lossless, threads) as u64));
+    let rich = rich.map_or(0, |m| m.peak(fmt, c.lossless, threads));
     let (memory, sees) = (memory.max(rich + 2 * MB), sees.max(rich));
     Needs { share: Share { memory, sees: sees / 6 * 10 + MB, cores: count }, threads, saved_on }
 }
@@ -229,50 +232,53 @@ fn pixels(path: &Path, bytes: u64) -> u64 {
 }
 
 /// How the work on a picture ended, and where it is or should have been.
-enum End {
+pub enum End {
     Done(Done, PathBuf),
     /// A file of its new name is there already.
     Skipped(PathBuf),
-    /// Ctrl+C came first.
+    /// It was stopped first.
     NotBegun,
 }
 
+impl End {
+    /// `--json`'s word for it, what is known of it, and where it is; None: it was
+    /// stopped, and nothing became of the picture.
+    fn told(&self) -> Option<(&'static str, Option<&Done>, &Path)> {
+        match self {
+            End::NotBegun => None,
+            End::Skipped(at) => Some(("skipped", None, at)),
+            End::Done(d, _) if d.exit == EXIT_CANCELLED => None,
+            End::Done(d, at) => Some((if d.saved.is_some() { "saved" } else { "failed" }, Some(d), at)),
+        }
+    }
+}
+
 struct Job<'a> {
-    batch: &'a Batch,
+    each: &'a Convert,
     pictures: &'a [Picture],
-    names: Names<'a>,
+    names: &'a Names<'a>,
     /// The pictures' numbers, in the order they are begun.
     order: Vec<usize>,
     next: AtomicUsize,
     ended: AtomicUsize,
     cores: usize,
-    gate: Gate,
-    /// The folders to save in that are there, and whether they took a picture.
-    folders: Mutex<HashMap<PathBuf, bool>>,
-    told: Mutex<Told<'a>>,
+    stop: &'a AtomicI32,
+    gate: Gate<'a>,
+    /// The folders to save in that are there, and whether they took a picture;
+    /// or why one can't be made.
+    folders: Mutex<HashMap<PathBuf, Result<bool, String>>>,
+    /// Told what became of each picture.
+    tell: &'a (dyn Fn(usize, End) + Sync),
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Make `folder` if it isn't there. (Where that fails, saving says why.)
-fn make_folder(folder: &Path) {
-    // One that was removed just before may still be going, while a virus
-    // scanner looks at it: until then Windows denies a new one.
-    for wait in [0, 20, 40, 80, 160, 320] {
-        std::thread::sleep(Duration::from_millis(wait));
-        match std::fs::create_dir_all(long_path(folder)) {
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
-            _ => return,
-        }
-    }
-}
-
 impl Job<'_> {
     /// One thread's work: the next picture, until there is none.
     fn work(&self) {
-        while !cancel_asked() {
+        while self.stop.load(Ordering::Acquire) == 0 {
             let turn = self.next.fetch_add(1, Ordering::Relaxed);
             let Some(&i) = self.order.get(turn) else { return };
             let part = target::part_path(self.names.place(i).path());
@@ -282,7 +288,7 @@ impl Job<'_> {
                 End::Done(Done::failed(EXIT_FAILED, words::BROKE.into()), self.names.place(i).path().into())
             });
             self.ended.fetch_add(1, Ordering::Relaxed);
-            lock(&self.told).tell(i, end);
+            (self.tell)(i, end);
         }
     }
 
@@ -299,18 +305,24 @@ impl Job<'_> {
             Err(e) => return couldnt_save(self.names.place(i).path(), e),
         };
         let folder = to.parent().unwrap_or(&to);
-        let known = lock(&self.folders).get(folder).copied();
-        if known.is_none() {
-            make_folder(folder);
-            lock(&self.folders).entry(folder.into()).or_default();
-        }
-        let tried = known == Some(true);
-        let mut c = self.batch.each.clone();
+        let known = lock(&self.folders).get(folder).cloned();
+        let known = known.unwrap_or_else(|| {
+            let made = target::make_folder(folder).map(|()| false);
+            lock(&self.folders).entry(folder.into()).or_insert(made).clone()
+        });
+        let tried = match known {
+            Ok(tried) => tried,
+            Err(why) => {
+                let why = words::no_folder(&short_path(folder).to_string_lossy(), &why);
+                return couldnt_save(&to, Error::value(why));
+            }
+        };
+        let mut c = self.each.clone();
         (c.input, c.output) = (p.path.clone().into(), to.clone().into());
 
         let ram = self.gate.memory();
         let left = self.order.len() - self.ended.load(Ordering::Relaxed);
-        let takes = |f: &Facts| needs(&self.batch.each, f, self.cores, left, self.order.len() > 1);
+        let takes = |f: &Facts| needs(self.each, f, self.cores, left, self.order.len() > 1);
         let cpus = cpus(self.cores, left);
         let (mut opened, wants) = match Store::look_how(&p.path, Budget { ram, workers: 2 }, How { cpus, ..cmd_convert::opening(&c) }) {
             Ok(Look::Opened(store)) => {
@@ -328,7 +340,7 @@ impl Job<'_> {
             // (One worker alone decodes some JPEGs a little differently, and no
             // single `convert` has fewer than two.)
             let budget = Budget { ram: pass.memory, workers: wants.threads.max(2) };
-            let many = OneOfMany { part: part.into(), folder_tried: tried, beside: pass.beside, cpus };
+            let many = OneOfMany { part: part.into(), folder_tried: tried, beside: pass.beside, cpus, stop: self.stop };
             let done = convert(&c, budget, opened.take(), Some(many), None, &mut Trace::unread());
             if done.memory && share != Share::ALL {
                 // It had less memory than there is: now by itself. (Of one that
@@ -341,7 +353,7 @@ impl Job<'_> {
                 return End::Done(done, to);
             }
             if !tried {
-                lock(&self.folders).insert(folder.into(), true);
+                lock(&self.folders).insert(folder.into(), Ok(true));
             }
             return match self.names.put(i, part) {
                 Ok(Place::Save(to)) => End::Done(done, to),
@@ -350,6 +362,45 @@ impl Job<'_> {
             };
         }
     }
+}
+
+/// Convert `pictures` as `each` says, on `cores` threads, and put them in their
+/// `names`. `tell` hears of each once it is done with, from whatever thread that is.
+/// Once `stop` is other than 0 no other is begun and those at work are given up;
+/// what is saved by then stays, and nothing else is left. `held`: what this process
+/// holds for other things (`Gate`).
+pub fn work(each: &Convert, pictures: &[Picture], names: &Names, cores: usize, held: u64, stop: &AtomicI32, tell: &(dyn Fn(usize, End) + Sync)) {
+    let mut order: Vec<usize> = Vec::new();
+    for i in 0..pictures.len() {
+        match names.place(i) {
+            _ if stop.load(Ordering::Acquire) != 0 => break,
+            Place::Save(_) => order.push(i),
+            Place::Taken(at) => tell(i, End::Skipped(at)),
+        }
+    }
+    order.sort_by_cached_key(|&i| std::cmp::Reverse(pixels(&pictures[i].path, pictures[i].bytes)));
+    let job = Job {
+        each,
+        pictures,
+        names,
+        next: AtomicUsize::new(0),
+        ended: AtomicUsize::new(0),
+        cores,
+        stop,
+        gate: Gate::new(each.testing.ram, held, cores, stop),
+        folders: Mutex::default(),
+        tell,
+        order,
+    };
+    #[cfg(unix)]
+    dfv_engine::sys::keep_little((job.gate.memory() as f64 * dfv_engine::RAM_SHARE) as u64, cores.min(job.order.len()));
+    std::thread::scope(|s| {
+        // (One that can't be started: the others do its work.)
+        for _ in 1..cores.min(job.order.len()) {
+            let _ = std::thread::Builder::new().spawn_scoped(s, || job.work());
+        }
+        job.work();
+    });
 }
 
 /// How far it is, for a person who looks on: a line that is written over and over.
@@ -376,56 +427,33 @@ impl Line {
 }
 
 /// What became of the pictures.
-struct Told<'a> {
-    pictures: &'a [Picture],
-    json: bool,
-    /// Pictures to convert, and those done with.
-    all: usize,
-    ended: usize,
-    saved: usize,
+#[derive(Default)]
+pub struct Sum {
+    /// Those done with.
+    pub ended: usize,
+    pub saved: usize,
     /// Those of them that are saved with a number after their name.
     numbered: usize,
-    ext: &'static str,
     skipped: usize,
-    bytes: u64,
+    pub bytes: u64,
     /// What was lost of them, and of how many.
     lost: Vec<(Lost, usize)>,
-    failed: Vec<(usize, String)>,
-    warned: Vec<(usize, String)>,
-    line: Line,
+    /// What is told of single ones, by their numbers.
+    pub failed: Vec<(usize, String)>,
+    pub warned: Vec<(usize, String)>,
 }
 
-impl Told<'_> {
-    /// Picture `i` is done with.
-    fn tell(&mut self, i: usize, end: End) {
-        self.ended += 1;
-        let (how, done, at) = match end {
-            End::NotBegun => return self.ended -= 1,
-            End::Skipped(at) => ("skipped", None, at),
-            End::Done(d, _) if d.exit == EXIT_CANCELLED => return self.ended -= 1,
-            End::Done(d, at) if d.saved.is_some() => ("saved", Some(d), at),
-            End::Done(d, at) => ("failed", Some(d), at),
-        };
-        if self.json {
-            let saved = done.as_ref().and_then(|d| d.saved.as_ref());
-            let number = |n: Option<u64>| n.map_or_else(|| "null".into(), |n| n.to_string());
-            let mut o = json::Obj::new();
-            o.put("in", json::path(&self.pictures[i].path))
-                .put("result", json::str(how))
-                .put("out", json::path(&at))
-                .put("width", number(saved.map(|s| s.width.into())))
-                .put("height", number(saved.map(|s| s.height.into())))
-                .put("bytes", number(saved.map(|s| s.bytes)))
-                .put("warning", json::opt_str(done.as_ref().and_then(|d| d.warning.as_deref())))
-                .put("lost", saved.map_or_else(|| "null".into(), |s| json::strs(s.lost.iter().map(Lost::words))))
-                .put("error", json::opt_str(done.as_ref().filter(|_| saved.is_none()).map(|d| d.said.as_str())));
-            crate::say(&o.line());
+impl Sum {
+    /// Picture `i`, which is `path`, is done with. `ext`: that of the new files.
+    pub fn add(&mut self, i: usize, path: &Path, ext: &str, end: End) {
+        if end.told().is_none() {
+            return;
         }
-        match done {
-            None => self.skipped += 1,
-            Some(Done { saved: Some(saved), warning, .. }) => {
+        self.ended += 1;
+        match end {
+            End::Done(Done { saved: Some(saved), warning, .. }, at) => {
                 self.saved += 1;
-                self.numbered += usize::from(at.file_name() != Some(&numbered(&self.pictures[i].path, 1, self.ext)));
+                self.numbered += usize::from(at.file_name() != Some(&numbered(path, 1, ext)));
                 self.bytes += saved.bytes;
                 self.warned.extend(warning.map(|w| (i, w)));
                 for lost in saved.lost {
@@ -440,10 +468,56 @@ impl Told<'_> {
                     }
                 }
             }
-            Some(d) => self.failed.push((i, d.said)),
+            End::Done(d, _) => self.failed.push((i, d.said)),
+            _ => self.skipped += 1,
         }
+    }
+
+    /// Those that are named, in the pictures' order: not in that they were done in.
+    pub fn sort(&mut self) {
+        self.warned.sort_by_key(|w| w.0);
+        self.failed.sort_by_key(|f| f.0);
+        self.lost.sort_by_key(|l| l.0);
+    }
+
+    /// What the new format couldn't hold of how many.
+    pub fn losses(&self) -> impl Iterator<Item = String> + '_ {
+        self.lost.iter().map(|&(lost, n)| words::note_lost_of_many(lost, n))
+    }
+}
+
+/// What the command line says of them.
+struct Told<'a> {
+    pictures: &'a [Picture],
+    json: bool,
+    ext: &'static str,
+    sum: Sum,
+    line: Line,
+}
+
+impl Told<'_> {
+    /// Picture `i` is done with.
+    fn tell(&mut self, i: usize, end: End) {
+        let Some((how, done, at)) = end.told() else { return };
+        let path = &self.pictures[i].path;
+        if self.json {
+            let saved = done.and_then(|d| d.saved.as_ref());
+            let number = |n: Option<u64>| n.map_or_else(|| "null".into(), |n| n.to_string());
+            let mut o = json::Obj::new();
+            o.put("in", json::path(path))
+                .put("result", json::str(how))
+                .put("out", json::path(at))
+                .put("width", number(saved.map(|s| s.width.into())))
+                .put("height", number(saved.map(|s| s.height.into())))
+                .put("bytes", number(saved.map(|s| s.bytes)))
+                .put("warning", json::opt_str(done.and_then(|d| d.warning.as_deref())))
+                .put("lost", saved.map_or_else(|| "null".into(), |s| json::strs(s.lost.iter().map(Lost::words))))
+                .put("error", json::opt_str(done.filter(|_| saved.is_none()).map(|d| d.said.as_str())));
+            crate::say(&o.line());
+        }
+        self.sum.add(i, path, self.ext, end);
         if self.line.due() {
-            self.line.show(&words::so_far(self.ended, self.all, self.failed.len()));
+            self.line.show(&words::so_far(self.sum.ended, self.pictures.len(), self.sum.failed.len()));
         }
     }
 }
@@ -460,65 +534,23 @@ pub fn run(batch: &Batch, trace: &mut Trace) -> i32 {
     console::join();
     let ext = formats::save(batch.each.format).expect("`refused` looked it up").ext;
     let mut line = Line { shown: (!batch.json && std::io::stderr().is_terminal()).then(|| (started, 0)) };
-    let found = find(&batch.inputs, batch.recurse, &out, &mut |n| {
+    let stop = console::cancel_flag();
+    let found = find(&batch.inputs, batch.recurse, &out, stop, &mut |n| {
         if line.due() {
             line.show(&words::looking(n));
         }
     });
     let stopped = cancel_asked();
     let names = Names::new(&found.pictures, &out, ext, batch.if_exists);
-    let mut order: Vec<usize> = Vec::new();
-    let mut told = Told {
-        pictures: &found.pictures,
-        json: batch.json,
-        all: found.pictures.len(),
-        ended: 0,
-        saved: 0,
-        numbered: 0,
-        ext,
-        skipped: 0,
-        bytes: 0,
-        lost: Vec::new(),
-        failed: Vec::new(),
-        warned: Vec::new(),
-        line,
-    };
-    for i in 0..found.pictures.len() {
-        match names.place(i) {
-            _ if cancel_asked() => break,
-            Place::Save(_) => order.push(i),
-            Place::Taken(at) => told.tell(i, End::Skipped(at)),
-        }
-    }
-    order.sort_by_cached_key(|&i| std::cmp::Reverse(pixels(&found.pictures[i].path, found.pictures[i].bytes)));
-
+    let told = Mutex::new(Told { pictures: &found.pictures, json: batch.json, ext, sum: Sum::default(), line });
     let cores = batch.each.testing.workers.unwrap_or_else(worker_count);
-    let job = Job {
-        batch,
-        pictures: &found.pictures,
-        names,
-        next: AtomicUsize::new(0),
-        ended: AtomicUsize::new(0),
-        cores,
-        gate: Gate::new(batch.each.testing.ram, cores),
-        folders: Mutex::default(),
-        told: Mutex::new(told),
-        order,
-    };
-    #[cfg(unix)]
-    dfv_engine::sys::keep_little((job.gate.memory() as f64 * dfv_engine::RAM_SHARE) as u64, cores.min(job.order.len()));
-    std::thread::scope(|s| {
-        // (One that can't be started: the others do its work.)
-        for _ in 1..cores.min(job.order.len()) {
-            let _ = std::thread::Builder::new().spawn_scoped(s, || job.work());
-        }
-        job.work();
-    });
+    work(&batch.each, &found.pictures, &names, cores, 0, stop, &|i, end| lock(&told).tell(i, end));
 
-    let mut told = job.told.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let Told { mut sum, mut line, .. } = told.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let all = found.pictures.len();
     // (Stopped while it looked for them: how many there are isn't known.)
-    let cancelled = cancel_asked() && (told.ended < told.all || stopped);
-    let failed = told.failed.len() + found.failed.len();
+    let cancelled = cancel_asked() && (sum.ended < all || stopped);
+    let failed = sum.failed.len() + found.failed.len();
     let exit = if cancelled {
         EXIT_CANCELLED
     } else if failed > 0 {
@@ -531,7 +563,7 @@ pub fn run(batch: &Batch, trace: &mut Trace) -> i32 {
     trace.set("fmt", json::str(batch.each.format));
     trace.set("threads", cores.to_string());
     trace.set("save_s", json::float(Some(seconds)));
-    trace.set("bytes", told.bytes.to_string());
+    trace.set("bytes", sum.bytes.to_string());
     if batch.json {
         for (path, why) in &found.failed {
             told_apart(path, "failed", Some(why));
@@ -541,57 +573,52 @@ pub fn run(batch: &Batch, trace: &mut Trace) -> i32 {
         }
         let mut o = json::Obj::new();
         o.put("result", json::str(if cancelled { "cancelled" } else { "done" }))
-            .put("saved", told.saved.to_string())
+            .put("saved", sum.saved.to_string())
             .put("failed", failed.to_string())
-            .put("skipped", told.skipped.to_string())
+            .put("skipped", sum.skipped.to_string())
             .put("left_out", found.left_out.len().to_string())
-            .put("not_begun", (told.all - told.ended).to_string())
-            .put("bytes", told.bytes.to_string())
-            .put("numbered", told.numbered.to_string())
-            .put("unfinished", job.names.unfinished.len().to_string())
+            .put("not_begun", (all - sum.ended).to_string())
+            .put("bytes", sum.bytes.to_string())
+            .put("numbered", sum.numbered.to_string())
+            .put("unfinished", names.unfinished.len().to_string())
             .put("seconds", json::ms(Some(seconds)))
             .put("exit", exit.to_string());
         crate::say(&o.line());
         return exit;
     }
-    told.line.show("");
-    let line = |i: usize, text: &str| words::of_picture(&found.pictures[i].path.to_string_lossy(), text);
-    told.warned.sort_by_key(|w| w.0);
-    told.failed.sort_by_key(|f| f.0);
-    for (i, warning) in &told.warned {
-        crate::tell(&line(*i, &words::note(warning)));
+    line.show("");
+    let of = |i: usize, text: &str| words::of_picture(&found.pictures[i].path.to_string_lossy(), text);
+    sum.sort();
+    for (i, warning) in &sum.warned {
+        crate::tell(&of(*i, &words::note(warning)));
     }
-    // (Not in the order the pictures were done in.)
-    while let Some(first) = (0..told.lost.len()).min_by_key(|&i| told.lost[i].0) {
-        let (lost, n) = told.lost.swap_remove(first);
-        crate::tell(&words::note_lost_of_many(lost, n));
-    }
+    sum.losses().for_each(|text| crate::tell(&text));
     for (left, paths) in Left::ALL.map(|l| (l, found.left_out.iter().filter(|(_, was)| *was == l).map(|(p, _)| p).collect::<Vec<_>>())) {
         if !paths.is_empty() {
             crate::tell(&words::left_out(left, &paths));
         }
     }
-    if !job.names.unfinished.is_empty() {
-        crate::tell(&words::unfinished(&job.names.unfinished.iter().collect::<Vec<_>>()));
+    if !names.unfinished.is_empty() {
+        crate::tell(&words::unfinished(&names.unfinished.iter().collect::<Vec<_>>()));
     }
     for (path, why) in &found.failed {
         crate::tell(&words::of_picture(&path.to_string_lossy(), why));
     }
-    for (i, said) in &told.failed {
-        crate::tell(&line(*i, said));
+    for (i, said) in &sum.failed {
+        crate::tell(&of(*i, said));
     }
-    crate::say(&words::saved_many(told.saved, &out.to_string_lossy(), told.bytes, seconds));
-    if told.numbered > 0 && batch.if_exists == IfExists::Replace {
-        crate::say(&words::numbered(told.numbered));
+    crate::say(&words::saved_many(sum.saved, &out.to_string_lossy(), sum.bytes, seconds));
+    if sum.numbered > 0 && batch.if_exists == IfExists::Replace {
+        crate::say(&words::numbered(sum.numbered));
     }
-    if told.skipped > 0 {
-        crate::say(&words::skipped(told.skipped));
+    if sum.skipped > 0 {
+        crate::say(&words::skipped(sum.skipped));
     }
     if failed > 0 {
         crate::say(&words::failed(failed));
     }
     if cancelled {
-        crate::tell(&if stopped { words::CANCELLED.into() } else { words::cancelled_many(told.all - told.ended) });
+        crate::tell(&if stopped { words::CANCELLED.into() } else { words::cancelled_many(all - sum.ended) });
     }
     exit
 }
@@ -623,6 +650,32 @@ fn told_apart(path: &Path, how: &str, why: Option<&str>) {
 mod tests {
     use super::*;
     use crate::args::{parse, Command};
+
+    /// WebP with loss is made while the picture is read, so both take their memory
+    /// at once. What `convert` took at most, in MB, on 2, 8 and 28 threads, five
+    /// times each in a job object (P6-N4): never more than is told, and that not
+    /// far off for a big one.
+    #[test]
+    fn webp_and_its_picture_are_told_together() {
+        let words = ["convert", "in", "--to", "webp", "--out", "o"].map(OsString::from);
+        let Ok(Command::Batch(batch)) = parse(words) else { panic!("not a batch") };
+        for (width, height, png, decoder, took) in [
+            (2400, 1600, true, 0, 34),
+            (3264, 2448, true, 0, 121),
+            (5202, 3464, true, 0, 198),
+            // (JPEGs: what lies between the two stages, `Store::holds`.)
+            (2400, 1600, false, 2400 * 512 * 3, 39),
+            (15000, 600, false, 15008 * 512 * 3, 103),
+            (5202, 3464, false, 5216 * 512 * 4, 160),
+        ] {
+            let facts = Facts { width, height, decoder, scratch: 0, tasks: 1, png, colours: false, spreads: true, more: None };
+            for cores in [2, 8, 28] {
+                let told = needs(&batch.each, &facts, cores, 1, false).share.memory / 1_000_000;
+                let most = if width * height > 5_000_000 { took * 3 / 2 } else { took + 45 };
+                assert!((took..most).contains(&told), "{width} x {height}, PNG {png}, on {cores}: {told} for {took}");
+            }
+        }
+    }
 
     /// The cores that a JPEG XR counts for, and the threads it is saved on.
     #[test]

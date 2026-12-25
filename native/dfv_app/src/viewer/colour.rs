@@ -183,6 +183,10 @@ mod tests {
         for (name, ours) in [("exif.jpg", true), ("srgb.jpg", false), ("none.jpg", false)] {
             let path = dir.join(name);
             let old = previews::cache_path(&path).unwrap();
+            // (On a full PC the window took long enough to keep one of its own.)
+            if let Some(own) = previews::kept(&path) {
+                std::fs::remove_file(long(&own)).unwrap();
+            }
             assert_eq!(previews::kept(&path), None);
             previews::store(&old, &[90; 30 * 20 * 3], 30, 20).unwrap();
             assert_eq!(previews::kept(&path), (!ours).then(|| old.clone()), "{name}");

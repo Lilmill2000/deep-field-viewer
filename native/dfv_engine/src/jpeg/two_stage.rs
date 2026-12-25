@@ -637,7 +637,14 @@ pub fn decode_progressive_looking(
             }
         }
     };
-    let Ok(Some((layout, planes))) = dec.dfv_progressive_coefficients_looking(&mut dc_in) else {
+    // (Asked before each row of blocks: the scans of 36 megapixels take 0.2
+    // to 0.4 s, and nobody waits for a page turned over; P6-N4.)
+    let stop = || cancel.load(Ordering::Relaxed) != 0;
+    let read = dec.dfv_progressive_coefficients_looking(&mut dc_in, &stop);
+    if stop() {
+        return Err(Error::cancelled());
+    }
+    let Ok(Some((layout, planes))) = read else {
         return Ok(false);
     };
     drop(dec);

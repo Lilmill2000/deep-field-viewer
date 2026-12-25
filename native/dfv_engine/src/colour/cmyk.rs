@@ -18,12 +18,14 @@
 //! risk."), cut down to what a conversion reads: its header, its name and
 //! copyright, and its A2B table (`tests/fixtures/make_cmyk_profile.py`).
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::icc::Icc;
 use super::lcms::{blend, inverse, linear_interp, srgb_colorants};
 use super::{intent, lcms_header, pipe, LCMS_2_20};
+use crate::budget::worker_count;
 use crate::error::Error;
 use crate::work::{spread, workers_for_in};
 
@@ -52,7 +54,7 @@ const OTHER_TABLE: &str = "its colour profile lacks the table for exact colours,
 /// All that `Inks::said` can say.
 pub const SAID: [&str; 5] = [UNREADABLE, TOO_NEW, NO_TABLE, NOT_INKS, OTHER_TABLE];
 
-/// How a CMYK picture is brought to sRGB by a profile, made once a picture.
+/// How a CMYK picture is brought to sRGB by a profile, found once a picture.
 ///
 /// The profile's own stages, joined by `pipe::link_inks`, are sampled into a
 /// table of XYZ, 17 nodes an ink (`pipe::inks16`); between its nodes a colour
@@ -60,13 +62,25 @@ pub const SAID: [&str; 5] = [UNREADABLE, TOO_NEW, NO_TABLE, NOT_INKS, OTHER_TABL
 /// is one matrix (`to_linear`) and sRGB's curve (`curve`), both worked out
 /// here from the published standards.
 ///
+/// The table is made at the load (`ready`): there are threads for it, and the
+/// load can be cancelled. That of a picture's own profile is made before, on the
+/// pool too: whether the profile may be used is seen by what it paints.
+///
 /// Where no way leads from the profile (it is damaged, for other inks, a
 /// device link) the general one is used and that is said. libvips shows the
 /// first three inks as red, green and blue then, a picture in wild colours
 /// (P5-9).
 pub struct Inks {
-    table: Arc<Table>,
+    way: Way,
     said: Option<&'static str>,
+}
+
+/// A profile's way to XYZ, and the table of it once that is made.
+struct Way {
+    icc: Cow<'static, [u8]>,
+    intent: usize,
+    stages: Vec<pipe::Stage>,
+    table: OnceLock<Arc<Table>>,
 }
 
 impl std::fmt::Debug for Inks {
@@ -96,12 +110,22 @@ impl Inks {
     fn of(icc: Option<&[u8]>, sensible: bool) -> Result<Inks, Error> {
         let own = icc.filter(|icc| !icc.is_empty()).map(|icc| own(icc, sensible));
         let said = match own {
-            Some(Ok((table, said))) => return Ok(Inks { table, said }),
+            Some(Ok((way, said))) => return Ok(Inks { way, said }),
             Some(Err(why)) => Some(why),
             None => None,
         };
-        let general = table_of(CMYK_ICC, pipe::RELATIVE).ok_or_else(|| Error::internal("the general profile for inks can't be read"))?;
-        Ok(Inks { table: general, said })
+        let way = Way::of(Cow::Borrowed(CMYK_ICC), pipe::RELATIVE).ok_or_else(|| Error::internal("the general profile for inks can't be read"))?;
+        Ok(Inks { way, said })
+    }
+
+    /// Have the table made, on `workers` threads of the pool at most, unless
+    /// it is there. (Whoever asks for colours before that waits for one.)
+    pub fn ready(&self, workers: usize, cancel: &AtomicI32) -> Result<(), Error> {
+        self.way.table(workers, cancel).map(|_| ()).ok_or_else(Error::cancelled)
+    }
+
+    fn table(&self) -> &Table {
+        self.way.table(1, &AtomicI32::new(0)).expect("nobody stops it")
     }
 
     /// Why the picture's own profile isn't used, or not as it is meant to be.
@@ -113,18 +137,19 @@ impl Inks {
     /// how much paper shows, not how much ink there is (every CMYK JPEG).
     pub fn rgb8(&self, px: &[u8], paper: bool, rgb: &mut [u8]) {
         let turn = if paper { 0xFF } else { 0 };
-        self.table.run::<false>(Level::best(), px, turn, rgb);
+        self.table().run::<false>(Level::best(), px, turn, rgb);
     }
 
     /// 16-bit samples (two bytes each, machine order), four a pixel, to
     /// 8-bit RGB.
     pub fn rgb16(&self, px: &[u8], rgb: &mut [u8]) {
-        self.table.run::<true>(Level::best(), px, 0, rgb);
+        self.table().run::<true>(Level::best(), px, 0, rgb);
     }
 
     /// A whole picture of 8-bit samples (`rgb8`) on the engine's pool, on
     /// `cap` threads at most. `cancel` is looked at before every part.
     pub fn frame8(&self, px: &[u8], paper: bool, rgb: &mut [u8], cap: usize, cancel: &AtomicI32) -> Result<(), Error> {
+        self.ready(cap, cancel)?;
         let workers = workers_for_in(rgb.len() / 3, PER_WORKER, cap);
         let parts: Vec<_> = px.chunks(PART * 4).zip(rgb.chunks_mut(PART * 3)).map(|p| Mutex::new(Some(p))).collect();
         let stopped = AtomicBool::new(false);
@@ -145,9 +170,9 @@ impl Inks {
     }
 }
 
-/// The table of a picture's own profile, and what is said of it; or why it has
+/// The way of a picture's own profile, and what is said of it; or why it has
 /// none that can be used. `sensible`: nor one that is not `believable`.
-fn own(icc: &[u8], sensible: bool) -> Result<(Arc<Table>, Option<&'static str>), &'static str> {
+fn own(icc: &[u8], sensible: bool) -> Result<(Way, Option<&'static str>), &'static str> {
     let head = lcms_header(icc).ok_or(UNREADABLE)?;
     if head.version > LCMS_2_20 {
         return Err(TOO_NEW);
@@ -161,11 +186,16 @@ fn own(icc: &[u8], sensible: bool) -> Result<(Arc<Table>, Option<&'static str>),
     if !matches!(&icc[20..24], b"XYZ " | b"Lab ") {
         return Err(UNREADABLE);
     }
-    let table = table_of(icc, intent).ok_or(UNREADABLE)?;
-    if sensible && !believable(&table, &icc[16..20] == b"CMYK") {
-        return Err(UNREADABLE);
+    let way = Way::of(Cow::Owned(icc.to_vec()), intent).ok_or(UNREADABLE)?;
+    if sensible {
+        // (`How::cpus`: others are converted beside this one.)
+        let workers = match crate::how::asked().cpus { 0 => worker_count(), cpus => cpus };
+        let table = way.table(workers, &AtomicI32::new(0)).ok_or(UNREADABLE)?;
+        if !believable(table, &icc[16..20] == b"CMYK") {
+            return Err(UNREADABLE);
+        }
     }
-    Ok((table, (intent != pipe::RELATIVE).then_some(OTHER_TABLE)))
+    Ok((way, (intent != pipe::RELATIVE).then_some(OTHER_TABLE)))
 }
 
 /// Whether a picture may go by `table`: no ink has to be light and nearly
@@ -209,28 +239,45 @@ fn believable(table: &Table, named: bool) -> bool {
 }
 
 /// The table made last, and the profile and intent it is of: making one takes
-/// some 15 ms, as long as a small picture takes to open, and one picture after
-/// another has the same profile (or none, which is the general one).
+/// some 15 ms of one thread, more than a small picture takes to open, and one
+/// picture after another has the same profile (or none, which is the general one).
 /// (A profile of more than `KEPT` bytes isn't kept.)
 static LAST: Mutex<Option<(Vec<u8>, usize, Arc<Table>)>> = Mutex::new(None);
 
 const KEPT: usize = 4 << 20;
 
-/// The table for `icc` by `intent`; None when no way leads from it.
-fn table_of(icc: &[u8], intent: usize) -> Option<Arc<Table>> {
-    let last = || LAST.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((of, by, table)) = &*last() {
-        if *by == intent && of == icc {
-            return Some(table.clone());
+impl Way {
+    /// The way from `icc` by `intent`; None when none leads from it.
+    fn of(icc: Cow<'static, [u8]>, intent: usize) -> Option<Way> {
+        let head = lcms_header(&icc)?;
+        let mut stages = pipe::link_inks(&Icc { data: &icc, tags: &head.tags }, head.version, intent).ok()?;
+        pipe::pre_optimize(&mut stages);
+        Some(Way { icc, intent, stages, table: OnceLock::new() })
+    }
+
+    /// Its table, made if it isn't there; None when `cancel` came first.
+    fn table(&self, workers: usize, cancel: &AtomicI32) -> Option<&Table> {
+        if self.table.get().is_none() {
+            let table = self.make(workers, cancel)?;
+            self.table.get_or_init(|| table);
         }
+        self.table.get().map(|table| &**table)
     }
-    let head = lcms_header(icc)?;
-    let stages = pipe::link_inks(&Icc { data: icc, tags: &head.tags }, head.version, intent).ok()?;
-    let table = Arc::new(Table::new(&pipe::inks16(stages)));
-    if icc.len() <= KEPT {
-        *last() = Some((icc.to_vec(), intent, table.clone()));
+
+    /// The last one made if that is it, else a new one.
+    fn make(&self, workers: usize, cancel: &AtomicI32) -> Option<Arc<Table>> {
+        let last = || LAST.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((of, by, table)) = &*last() {
+            if *by == self.intent && *of == *self.icc {
+                return Some(table.clone());
+            }
+        }
+        let table = Arc::new(Table::new(&pipe::inks16(&self.stages, workers, cancel)?));
+        if self.icc.len() <= KEPT {
+            *last() = Some((self.icc.to_vec(), self.intent, table.clone()));
+        }
+        Some(table)
     }
-    Some(table)
 }
 
 // -- From XYZ to sRGB -----------------------------------------------------------------
@@ -726,7 +773,8 @@ mod tests {
     #[test]
     fn colours_as_little_cms_finds_them() {
         let head = lcms_header(CMYK_ICC).unwrap();
-        let stages = pipe::link_inks(&Icc { data: CMYK_ICC, tags: &head.tags }, head.version, pipe::RELATIVE).unwrap();
+        let mut stages = pipe::link_inks(&Icc { data: CMYK_ICC, tags: &head.tags }, head.version, pipe::RELATIVE).unwrap();
+        pipe::pre_optimize(&mut stages);
         let mut next = noise(5);
         let wild: Vec<[u16; 4]> = (0..NODES.pow(4))
             .map(|_| {
@@ -738,7 +786,11 @@ mod tests {
                 [x, y, z, 0]
             })
             .collect();
-        for nodes in [pipe::inks16(stages), wild] {
+        // (The same nodes, however many threads make them.)
+        let [nodes, alone] = [7, 1].map(|workers| pipe::inks16(&stages, workers, &AtomicI32::new(0)).unwrap());
+        assert!(nodes == alone);
+        assert!(pipe::inks16(&stages, 7, &AtomicI32::new(1)).is_none());
+        for nodes in [nodes, wild] {
             let table = Table::new(&nodes);
             let mut ink: Vec<[u16; 4]> = Vec::new();
             for i in 0..60_000u32 {

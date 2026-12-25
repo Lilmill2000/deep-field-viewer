@@ -1,9 +1,12 @@
 //! Pictures read for the rich road: PNG (`png::rich`) and TIFF (`tiff::rich`)
-//! by item E4, WebP, AVIF, JPEG XL and JPEG 2000 by E6; and drawings (SVG).
+//! by item E4, drawings (SVG) by F7, JPEG-LS (`jls::rich`) by F13. The other kinds' own readers give theirs
+//! (`Whole::rich`): GIF, WebP, AVIF, JPEG XL and JPEG 2000 (E6), and those that
+//! hold their picture ready (`rich::rare`, E5).
 
 use std::path::Path;
 use std::sync::atomic::AtomicI32;
 
+use super::change::{by_rows, Row};
 use super::{Picture, Samples};
 use crate::budget::Budget;
 use crate::error::{Error, ErrorKind};
@@ -30,14 +33,13 @@ pub struct More {
     pub measured: Option<bool>,
 }
 
-/// The kinds `read` reads. (Of the others some hold their picture ready:
-/// `rich::rare`.)
+/// The kinds `read` reads. (Of the others the plan gives it: `Whole::rich`.)
 pub(crate) fn reads(kind: Kind) -> bool {
-    matches!(kind, Kind::Png | Kind::Apng | Kind::Tiff | Kind::Svg)
+    matches!(kind, Kind::Png | Kind::Apng | Kind::Tiff | Kind::JpegLs | Kind::Svg)
 }
 
 /// What `Store::rich` gives.
-pub(crate) struct Got {
+pub struct Got {
     pub picture: Picture,
     /// Its floats are light, as the kinds of files that hold it have them, not
     /// display values.
@@ -46,6 +48,13 @@ pub(crate) struct Got {
     /// colours were light when they were multiplied by the opacity (a render's, in
     /// OpenEXR), and so the plain road shows it.
     pub mixes_light: bool,
+}
+
+impl Got {
+    /// Of display values.
+    pub fn shown(picture: Picture) -> Got {
+        Got { picture, light: false, mixes_light: false }
+    }
 }
 
 /// The file's picture with its transparency and all its bits, upright; None
@@ -61,6 +70,7 @@ pub fn read(path: &Path, kind: Kind, how: How, floats: bool, budget: Budget, can
     let read = Reading::default().run(|| match kind {
         Kind::Png | Kind::Apng => crate::png::rich::read(path, kind, budget, cancel),
         Kind::Tiff => crate::tiff::rich::read(path, how.page, floats, budget, cancel),
+        Kind::JpegLs => crate::jls::rich(path, budget, cancel),
         Kind::Svg => crate::svg::picture(path, how, budget, cancel).map(|p| Some(covered(p))),
         _ => Ok(None),
     });
@@ -112,4 +122,54 @@ pub(crate) fn places(turn: u8, w: u32, h: u32) -> (usize, isize, isize) {
     };
     let first = at(0, 0);
     (first as usize, if w > 1 { at(0, 1) - first } else { 1 }, if h > 1 { at(1, 0) - first } else { across })
+}
+
+/// `picture`, which is as its file stores it, turned upright.
+pub(crate) fn upright(picture: Picture, turn: u8, threads: usize, cancel: &AtomicI32) -> Result<Picture, Error> {
+    if turn <= 1 {
+        return Ok(picture);
+    }
+    let (w, h) = upright_size(turn, picture.width, picture.height);
+    let mut to = Picture::blank(w, h, picture.alpha, picture.bits())?;
+    // (Where each pixel comes from: the same turn back.)
+    let (first, dx, dy) = places([1, 1, 2, 3, 4, 5, 8, 7, 6].get(turn as usize).copied().unwrap_or(1), w, h);
+    let c = picture.channels();
+    fn row<T: Copy>(from: &[T], to: &mut [T], c: usize, at: isize, dx: isize) {
+        for (x, d) in to.chunks_exact_mut(c).enumerate() {
+            let at = (at + x as isize * dx) as usize * c;
+            d.copy_from_slice(&from[at..at + c]);
+        }
+    }
+    by_rows(&mut to.samples, 0..h, w as usize * c, threads, cancel, &|y, to| {
+        let at = first as isize + y as isize * dy;
+        match (&picture.samples, to) {
+            (Samples::U8(from), Row::U8(to)) => row(from, to, c, at, dx),
+            (Samples::U16(from), Row::U16(to)) => row(from, to, c, at, dx),
+            (Samples::F32(from), Row::F32(to)) => row(from, to, c, at, dx),
+            _ => {}
+        }
+    })?;
+    Ok(to)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_turn_goes_where_the_rows_of_a_load_go() {
+        for turn in 1..=8u8 {
+            let mut p = Picture::blank(301, 200, true, 16).unwrap();
+            let Samples::U16(s) = &mut p.samples else { unreachable!() };
+            s.iter_mut().enumerate().for_each(|(i, v)| *v = (i * 7919) as u16);
+            let got = upright(p.clone(), turn, 3, &AtomicI32::new(0)).unwrap();
+            let (Samples::U16(from), Samples::U16(to)) = (&p.samples, &got.samples) else { unreachable!() };
+            assert_eq!((got.width, got.height), upright_size(turn, 301, 200));
+            for (y, x) in (0..200).flat_map(|y| (0..301).map(move |x| (y, x))) {
+                let (uy, ux) = upright_at(turn, y, x, 301, 200);
+                let (a, b) = ((y * 301 + x) as usize * 4, (uy * got.width + ux) as usize * 4);
+                assert_eq!(from[a..a + 4], to[b..b + 4], "turn {turn}, {x} {y}");
+            }
+        }
+    }
 }

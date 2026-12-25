@@ -16,6 +16,7 @@ mod hdr;
 pub mod heic;
 mod icns;
 pub mod ico;
+pub mod jls;
 pub mod jp2;
 pub mod jxr;
 pub mod more;
@@ -181,7 +182,7 @@ pub static TABLE: [Row; 32] = [
     own("png", Keeps { bits: 16, meta: true, ppi: true, several: Several::Animation, ..RGBA }),
     own("tiff", Keeps { bits: 32, meta: true, ppi: true, several: Several::Pages, ..RGBA }),
     own("webp", Keeps { meta: true, ppi: true, several: Several::Animation, ..RGBA }),
-    own("jxl", Keeps { bits: 16, meta: true, ..RGBA }),
+    own("jxl", Keeps { bits: 32, meta: true, ..RGBA }),
     own("avif", Keeps { bits: 10, meta: true, ppi: true, ..RGBA }),
     row("jp2", jp2::READY, jp2::write, Keeps { bits: 16, meta: true, ppi: true, ..RGBA }),
     row("jxr", jxr::READY, jxr::write, Keeps { bits: 32, meta: true, ppi: true, ..RGBA }),
@@ -213,7 +214,7 @@ pub static TABLE: [Row; 32] = [
     row("wbmp", more::READY.wbmp, more::wbmp, Keeps { colours: Colours::BlackAndWhite, ..PLAIN }),
     row("xbm", more::READY.xbm, more::xbm, Keeps { colours: Colours::BlackAndWhite, ..PLAIN }),
     row("xpm", more::READY.xpm, more::xpm, Keeps { alpha: Alpha::OnOff, colours: Colours::Palette, ..PLAIN }),
-    row("jls", more::READY.jls, more::jls, PLAIN),
+    row("jls", more::READY.jls, more::jls, Keeps { bits: 16, ..PLAIN }),
 ];
 
 /// The formats 1.1.0 didn't have, beside `formats::SAVE` (which stays as

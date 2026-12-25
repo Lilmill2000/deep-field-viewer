@@ -1,6 +1,6 @@
 //! Pictures too big for the memory whose readers fill one whole frame
 //! (PHASE6_DESIGN 6.3, note of P6-F20a): QOI, TGA, the PNM family, PCX, DDS,
-//! Photoshop, OpenEXR, Radiance HDR, GIF, BMP and CMYK JPEG, read a few rows at
+//! Photoshop, OpenEXR, Radiance HDR, GIF, BMP, JPEG-LS and CMYK JPEG, read a few rows at
 //! a time. So they are held reduced, saved and looked into as a big TIFF is
 //! (`reduced`, `export::reduced`).
 //!
@@ -21,6 +21,7 @@ mod cut;
 mod exr;
 mod gif;
 mod inks;
+mod jls;
 mod packed;
 
 use std::cell::Cell;
@@ -48,6 +49,7 @@ enum At {
     Byte(usize, usize, usize),
     Qoi(Box<qoi::State>),
     Gif(Box<gif::Mark>),
+    Jls(Box<crate::jls::Place>),
     Inks(Box<Between>),
 }
 
@@ -155,9 +157,9 @@ impl Found {
 }
 
 /// The kinds read here.
-const KINDS: [Kind; 13] = [
+const KINDS: [Kind; 14] = [
     Kind::Pnm, Kind::Pam, Kind::Pfm, Kind::Bmp, Kind::Dds, Kind::Psd, Kind::Tga, Kind::Pcx, Kind::Rgbe, Kind::Qoi,
-    Kind::Exr, Kind::Gif, Kind::Jpeg,
+    Kind::Exr, Kind::Gif, Kind::JpegLs, Kind::Jpeg,
 ];
 
 fn find(kind: Kind, from: &Source) -> Option<Found> {
@@ -174,6 +176,7 @@ fn find(kind: Kind, from: &Source) -> Option<Found> {
         Kind::Qoi => packed::qoi(from),
         Kind::Exr => exr::find(from),
         Kind::Gif => gif::find(from),
+        Kind::JpegLs => jls::find(from),
         Kind::Jpeg => inks::find(from),
         _ => None,
     }

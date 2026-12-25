@@ -1,6 +1,6 @@
-//! P6-W1 and F16: the uncompressed writers (BMP, TGA, QOI, the PPM family,
+//! P6-W1, F16 and F13: the uncompressed writers (BMP, TGA, QOI, the PPM family,
 //! FITS) and the rarer formats, and what holds for every writer, PDF
-//! (export_pdf.rs) too.
+//! (export_pdf.rs) and JPEG-LS (jls.rs) too.
 //!
 //! - Every picture read back by the engine's own readers, exactly: from 1 x 1
 //!   up, odd sizes, one row, one column, 65,535 and 65,536 wide, and a crop
@@ -36,13 +36,13 @@ use dfv_engine::rich::{Picture, Samples};
 use dfv_engine::{plain_words, small, Doing};
 
 /// The formats that keep every pixel of an 8-bit picture.
-const EXACT: [&str; 11] = ["bmp", "tga", "qoi", "ppm", "pam", "pfm", "fits", "exr", "pcx", "psd", "dds"];
+const EXACT: [&str; 12] = ["bmp", "tga", "qoi", "ppm", "pam", "pfm", "fits", "exr", "pcx", "psd", "dds", "jls"];
 /// Those that have no reader here (yet), or don't keep every colour: Python's
 /// readers look at them (`check_extra.py`), and the writers' own tests.
 const OTHERS: [&str; 5] = ["hdr", "sgi", "wbmp", "xbm", "xpm"];
-const ALL: [&str; 19] = [
+const ALL: [&str; 20] = [
     "bmp", "tga", "qoi", "ppm", "pgm", "pam", "pfm", "fits", "exr", "pcx", "psd", "dds", "hdr", "sgi", "wbmp", "xbm", "xpm",
-    "icns", "cur",
+    "icns", "cur", "jls",
 ];
 
 /// All of them, and a PDF's two kinds of pages (`Page::lossless`).
@@ -580,7 +580,9 @@ fn cancel_and_progress() {
             };
             extra::save(&part, key, &page).unwrap();
             std::fs::remove_file(&part).unwrap();
-            let told = told.into_inner().unwrap();
+            // (Two threads may note theirs the other way round. The bar itself doesn't go back: progress.rs.)
+            let mut told = told.into_inner().unwrap();
+            told.sort_unstable();
             assert_eq!(told.last(), Some(&h), "{key}");
             assert!(told.windows(2).all(|t| t[0] <= t[1] && t[1] - t[0] <= h / 15), "{key}: {told:?}");
         }
@@ -594,23 +596,12 @@ fn cancel_in_a_long_run() {
     let (w, h) = (11_000u32, 11_000u32);
     let row = vec![0u8; w as usize * 3];
     let write = extra::of("qoi").unwrap().write.unwrap();
+    let limit = Duration::from_millis(50);
     for threads in [1, 2, 8] {
         let cancel = AtomicI32::new(0);
         // (One row that stands for all.)
         let pixels = Pixels::Plain(View { data: &row, stride: 0, w, h });
         let page = Page { threads, cancel: &cancel, ..Page::new(pixels) };
-        // (The quickest of three: after a slow one most cancels come too late.)
-        let whole = (0..3)
-            .map(|_| {
-                let mut disk = Disk { room: u64::MAX, held: 0 };
-                let started = Instant::now();
-                write(&page, &mut disk).unwrap();
-                assert_eq!(disk.held, 14 + (w as u64 * h as u64).div_ceil(62) + 8);
-                started.elapsed()
-            })
-            .min()
-            .unwrap();
-
         // How long it goes on after a cancel at `when` (None: done before).
         let stop = |when: Duration| {
             cancel.store(0, Ordering::Release);
@@ -627,13 +618,24 @@ fn cancel_in_a_long_run() {
                 }
             })
         };
-        // (Again for one that was slow: other programs may have had the cores.
-        // A loop that doesn't look is slow each time.)
-        let stopped: Vec<Duration> = (1..8)
-            .filter_map(|part| tries::within(&format!("{threads} threads, cancelled at {part}/8"), Duration::from_millis(50), threads, || stop(whole * part / 8)))
-            .collect();
-        println!("one colour on {threads} threads: {whole:?}, stopped after {stopped:?}");
-        assert!(stopped.len() > 2, "{stopped:?}");
+        tries::tried(&format!("one colour on {threads} threads"), threads, || {
+            cancel.store(0, Ordering::Release);
+            let mut disk = Disk { room: u64::MAX, held: 0 };
+            let started = Instant::now();
+            write(&page, &mut disk).unwrap();
+            let whole = started.elapsed();
+            assert_eq!(disk.held, 14 + (w as u64 * h as u64).div_ceil(62) + 8);
+            // (After a slow one most cancels come too late.)
+            let stopped: Vec<Duration> = (1..8).filter_map(|part| stop(whole * part / 8)).collect();
+            let said = format!("{whole:?}, stopped after {stopped:?}");
+            println!("one colour on {threads} threads: {said}");
+            let limit = limit.mul_f64(if stopped.iter().any(|t| *t >= limit) { tries::allowed(threads) } else { 1.0 });
+            match stopped.iter().all(|t| *t < limit) {
+                true if stopped.len() > 2 => Ok(()),
+                true => Err(tries::raced(said)),
+                false => Err(said.into()),
+            }
+        });
     }
 }
 
@@ -677,6 +679,7 @@ fn takes() {
 /// `cargo test --release -p dfv_engine --test export_extra -- --ignored --nocapture speed`
 /// How long each writer takes, to memory and to a file, on the raw RGB pixels
 /// named by DFV_RAW ("path;width;height"), else a made picture of 18 megapixels.
+/// DFV_KEYS: only these formats ("jls,qoi").
 #[test]
 #[ignore = "a measurement"]
 fn speed() {

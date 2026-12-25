@@ -56,6 +56,10 @@ pub fn draw(tree: &Tree, area: Rect, style: &Style, letters: &mut dyn Letters, b
             Control::Slider { .. } => slider::draw(tree, i, r, look, ink),
             Control::Progress { percent } => {
                 ink.fill(r, ink.colour(Role::Field));
+                if ink.colour(Role::Field) == ink.colour(Role::Window) {
+                    // (A contrast theme: else nobody sees how far it still has to go.)
+                    ink.frame(r, style.line(), ink.colour(Role::Frame));
+                }
                 // How far; or, when nobody knows, a piece that stands in the middle.
                 let done = match percent {
                     Some(p) => Rect { w: r.w * (*p).min(100) as i32 / 100, ..r },

@@ -13,7 +13,7 @@
 
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,13 +22,13 @@ use dfv_engine::meta::Remove;
 use dfv_engine::{plain_words, svg, Budget, Doing, Error, ErrorKind, How, Store};
 
 use crate::args::{Colour, Convert};
-use crate::cmd_decode::{cancel_asked, failure, name_of};
+use crate::cmd_decode::{failure, name_of};
 use crate::trace::{ms, Trace};
 use crate::{console, json, words, EXIT_CANCELLED, EXIT_DONE, EXIT_FAILED, EXIT_NOT_YET, EXIT_USAGE};
 
 /// The engine's request for these arguments, on `threads` threads: every switch
 /// goes over here, but for those that say how the picture is opened (`opening`).
-fn request(c: &Convert, fmt: &'static formats::SaveFormat, threads: usize, many: Option<OneOfMany>) -> Request {
+fn request(c: &Convert, fmt: &'static formats::SaveFormat, threads: usize, many: Option<&OneOfMany>) -> Request {
     let (hs, vs) = c.subsampling.factors();
     Request {
         fmt,
@@ -49,9 +49,9 @@ fn request(c: &Convert, fmt: &'static formats::SaveFormat, threads: usize, many:
         bigtiff_from: c.testing.bigtiff_from.unwrap_or(formats::TIFF_CLASSIC_MAX),
         overlap: !c.testing.no_overlap,
         dump_pixels: c.testing.dump_pixels.as_ref().map(PathBuf::from),
-        folder_tried: many.as_ref().is_some_and(|m| m.folder_tried),
-        all_or_none: many.as_ref().is_some_and(|m| m.beside),
-        part: many.map(|m| m.part),
+        folder_tried: many.is_some_and(|m| m.folder_tried),
+        all_or_none: many.is_some_and(|m| m.beside),
+        part: many.map(|m| m.part.clone()),
         eight_bits: c.eight_bits,
         remove: Remove { location: c.remove.location, all: c.remove.all },
         progress: None,
@@ -84,7 +84,7 @@ fn not_yet_words(n: &NotYet) -> String {
 }
 
 /// What `batch` says of a picture that is one of many.
-pub struct OneOfMany {
+pub struct OneOfMany<'a> {
     /// The file to write, which `batch` puts in its place.
     pub part: PathBuf,
     /// One was saved in the same folder before.
@@ -94,6 +94,8 @@ pub struct OneOfMany {
     pub beside: bool,
     /// `How::cpus`.
     pub cpus: usize,
+    /// Other than 0: it is given up. (Of a single one that is Ctrl+C's.)
+    pub stop: &'a AtomicI32,
 }
 
 /// How the conversion of one picture went.
@@ -218,9 +220,10 @@ pub fn convert(
     let fmt = formats::save(c.format).expect("`refused` looked it up");
     let alone = many.is_none();
     let (beside, cpus) = many.as_ref().map_or((false, 0), |m| (m.beside, m.cpus));
-    let mut req = Request { progress, ..request(c, fmt, budget.workers, many) };
+    let mut req = Request { progress, ..request(c, fmt, budget.workers, many.as_ref()) };
+    let stop = many.as_ref().map_or(console::cancel_flag(), |m| m.stop);
     trace.set("threads", req.threads.to_string());
-    if cancel_asked() {
+    if stop.load(Ordering::Acquire) != 0 {
         return Done::failed(EXIT_CANCELLED, words::CANCELLED_SAVE.into());
     }
 
@@ -251,7 +254,7 @@ pub fn convert(
 
     // 3. Load and save.
     let t_load = Instant::now();
-    let result = export::save(&store, &req, &output, console::cancel_flag());
+    let result = export::save(&store, &req, &output, stop);
     let status = store.status();
     if let Some(s) = status.load_seconds() {
         trace.set_ms("load_ms", s * 1000.0);
@@ -307,7 +310,9 @@ pub fn convert(
                 saved.width,
                 saved.height,
                 saved.bytes,
-                saved.seconds,
+                // (From the opening on. `saved.seconds` begins when the picture is
+                // in memory, and that is when a save that follows its load is done.)
+                t0.elapsed().as_secs_f64(),
                 &saved.colour,
             );
             // (A picture that is read as it is written has no load to warn.)

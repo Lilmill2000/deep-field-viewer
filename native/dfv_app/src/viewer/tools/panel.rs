@@ -17,6 +17,7 @@ use dfv_engine::colour::profile_name;
 use dfv_engine::export::formats::SaveFormat;
 use dfv_engine::Store;
 
+use super::batch::Many;
 use super::cropbox::CropBox;
 use super::model::{offered, Mode, Model};
 use super::slot::{Desk, News, Progress, Section, Showing, Shown, StandIn, Took, Tool};
@@ -24,6 +25,7 @@ use super::words;
 use crate::viewer::arrows::inside;
 use crate::viewer::os::{Cursor, Event, Key, Mods, Pointer};
 use crate::viewer::render::{BackBuffer, Rect};
+use crate::viewer::ui::access::{Asked, Parts};
 use crate::viewer::ui::edit::shown;
 use crate::viewer::ui::host::Host;
 use crate::viewer::ui::style::Role;
@@ -45,6 +47,7 @@ pub mod id {
         };
     }
     ids! {
+        MANY MANY_LIST MANY_TO MANY_PROGRESS MANY_GO
         IMAGE PICTURE
         OUTPUT_SIZE RESOLUTION PRINT FREEFORM
         SIZE_WORD SIZE SIZE_ROOM SWAP_PRINT WIDTH_WORD WIDTH HEIGHT_WORD HEIGHT INCHES PPI_WORD PPI
@@ -82,6 +85,8 @@ pub enum Wish {
     Format,
     Preview,
     Export,
+    /// The button under the pictures that were dropped (`Now::many`).
+    Many,
     /// Give up the save or the preview that is under way.
     Cancel,
     OpenResult,
@@ -110,6 +115,8 @@ pub struct Now {
     pub result: bool,
     /// What the format can't keep of this picture (6.2); empty: nothing is lost.
     pub loses: String,
+    /// Several pictures were dropped, and are to be converted.
+    pub many: Option<Many>,
 }
 
 /// What the panel says of the picture.
@@ -222,8 +229,9 @@ impl Panel {
             self.host.close_list();
         }
         let Now { waits, soon, busy, progress, .. } = self.now;
+        let many = self.now.many.take();
         let progress = if busy { progress } else { Progress::default() };
-        self.now = Now { picture, waits, soon, busy, progress, ..Now::default() };
+        self.now = Now { picture, waits, soon, busy, progress, many, ..Now::default() };
         self.new_box(desk);
     }
 
@@ -287,9 +295,13 @@ impl Panel {
         // What is typed counts before a click or the wheel elsewhere does anything:
         // it can make another item of a list the current one. (Nothing moves yet, or
         // the pointer would be on something else.)
-        if let Event::Pointer { what: Pointer::Press, x, y, .. } | Event::Wheel { x, y, .. } = event {
-            let tree = &self.host.tree;
-            let at = focus::at(tree, x, y);
+        let tree = &self.host.tree;
+        let at = match event {
+            Event::Pointer { what: Pointer::Press, x, y, .. } | Event::Wheel { x, y, .. } => Some(focus::at(tree, x, y)),
+            Event::Asked { id, what } if what != Asked::Show => Some(Some(id)),
+            _ => None,
+        };
+        if let Some(at) = at {
             if tree.list.is_none() && at != tree.focus {
                 let left = field.filter(|_| self.takes_keyboard(at, matches!(event, Event::Wheel { .. })));
                 let changes = self.host.take();
@@ -428,6 +440,7 @@ impl Panel {
             Change::Ticked(id::NO_LOCATION, on) => m.no_location = on,
             Change::Ticked(id::NO_DETAILS, on) => m.no_details = on,
 
+            Change::Pressed(id::MANY_GO) => self.wish(Wish::Many),
             Change::Pressed(id::PREVIEW) => self.wish(Wish::Preview),
             Change::Pressed(id::EXPORT_NOW) => self.wish(Wish::Export),
             Change::Pressed(id::CANCEL) => self.wish(Wish::Cancel),
@@ -454,6 +467,15 @@ impl Panel {
     fn follow(&mut self) {
         let (m, now) = (&self.model, &self.now);
         let mut c = Controls(&mut self.host);
+        c.show(id::MANY, now.many.is_some());
+        if let Some(many) = &now.many {
+            c.0.say(id::MANY_LIST, &many.list, false);
+            c.0.say(id::MANY_TO, &many.to, false);
+            c.show(id::MANY_PROGRESS, many.percent.is_some());
+            c.set(id::MANY_PROGRESS, |n| n.control = Control::Progress { percent: many.percent });
+            c.show(id::MANY_GO, !many.button.is_empty());
+            c.set(id::MANY_GO, |n| n.words.replace_range(.., &many.button));
+        }
         let size = now.picture.as_ref().filter(|_| !now.soon).map(|p| p.size);
         let picture = now.picture.as_ref().map(|p| match size {
             Some(size) => words::picture(&p.name, size, p.bits, p.profile.as_deref(), p.shown_as_srgb),
@@ -640,6 +662,12 @@ fn controls(formats: &[&'static SaveFormat]) -> Vec<Node> {
         wraps: false,
         live: false,
     };
+
+    b.group(id::MANY, None, words::MANY).shown = false;
+    b.line(id::MANY_LIST, label(), "").grow = true;
+    b.line(id::MANY_TO, label(), "").grow = true;
+    b.line(id::MANY_PROGRESS, Control::Progress { percent: None }, words::MANY).grow = true;
+    b.line(id::MANY_GO, Control::Button, "").grow = true;
 
     b.group(id::IMAGE, None, words::IMAGE);
     b.line(id::PICTURE, label(), "").grow = true;
@@ -869,6 +897,17 @@ impl Tool for Panel {
 
     fn tick(&mut self, desk: &mut Desk) {
         self.hear(Event::Tool, desk);
+    }
+
+    fn parts(&self, parts: &mut Parts) {
+        self.host.parts(parts);
+    }
+
+    fn asked(&mut self, id: Id, what: Asked, desk: &mut Desk) {
+        self.hear(Event::Asked { id, what }, desk);
+        if !desk.in_panel && what != Asked::Show && self.host.tree.focus == Some(id) {
+            desk.focus(true);
+        }
     }
 
     fn due(&self) -> Option<std::time::Instant> {

@@ -61,3 +61,7 @@ usvg = { path = "dfv_engine/vendor/usvg" }
 # Its filters, which can be stopped between two steps (P6-F7; its Cargo.toml).
 filtra = { path = "dfv_engine/vendor/filtra" }
 sctk-adwaita = { path = "dfv_app/vendor/sctk-adwaita" }
+# winit's X11 half, which calls libXi once before events can come (its Cargo.toml).
+winit-x11 = { path = "dfv_app/vendor/winit-x11" }
+# AccessKit for Windows, which no caller can end with a panic (P6-R7; its Cargo.toml).
+accesskit_windows = { path = "dfv_app/vendor/accesskit_windows" }

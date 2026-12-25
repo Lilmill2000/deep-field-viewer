@@ -25,6 +25,9 @@ mod jpeg;
 mod png;
 mod pool;
 mod resize;
+#[cfg(test)]
+#[path = "../dfv_engine/tests/common/tries.rs"]
+mod tries;
 
 use std::cell::RefCell;
 use std::ffi::c_char;

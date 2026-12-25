@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use super::layout::{self, wrap, ARROWS, MARGIN};
 use super::paint::{self, ringed, Look, SystemFont};
-use super::style::Style;
+use super::style::{self, Style};
 use super::{boxfont, combo, edit, focus, tip, Change, Control, Id, Letters, List, Node, Part, Tree};
 use crate::viewer::chrome::clip;
 use crate::viewer::os::{Cursor, Event, Key, Pointer, Win};
@@ -36,6 +36,8 @@ pub struct Host {
     style: Style,
     /// None until it has been placed.
     letters: Option<Box<dyn Letters>>,
+    /// It looks as the user has set it (`style::wanted`), and is so since that number.
+    follows: Option<u32>,
     font: fn(&Style) -> Box<dyn Letters>,
     /// The pointer, where it was last.
     at: (i32, i32),
@@ -83,7 +85,14 @@ fn system(style: &Style) -> Box<dyn Letters> {
 
 impl Host {
     pub fn new(tree: Tree) -> Host {
-        Host::with(tree, Style::dark(96), system)
+        let (times, wants) = style::wanted();
+        Host { follows: Some(times), ..Host::with(tree, Style::of(96, &wants), system) }
+    }
+
+    /// The same with letters of the caller's (the tests' boxes).
+    #[cfg(test)]
+    pub fn new_with(tree: Tree, font: fn(&Style) -> Box<dyn Letters>) -> Host {
+        Host { font, ..Host::new(tree) }
     }
 
     /// In another style, with letters of its own (the tests' boxes).
@@ -92,6 +101,7 @@ impl Host {
             tree,
             style,
             letters: None,
+            follows: None,
             font,
             at: (0, 0),
             tip: None,
@@ -107,18 +117,27 @@ impl Host {
         &self.style
     }
 
+    /// None until it has been placed.
+    pub fn letters(&self) -> Option<&dyn Letters> {
+        self.letters.as_deref()
+    }
+
     // ------------------------------------------------------------ where it is
 
     /// The column is `area` of the window now, at `dpi`. (Nothing is done when it
-    /// was already.)
+    /// was already, and the user has set nothing else since.)
     pub fn place(&mut self, area: Rect, dpi: u32) {
         let area = Rect { w: area.w.max(0), h: area.h.max(0), ..area };
-        let same = self.style.dpi == dpi;
+        let (times, wants) = style::wanted();
+        let same = self.style.dpi == dpi && self.follows.is_none_or(|t| t == times);
         if same && self.letters.is_some() && self.tree.view == area {
             return;
         }
         if !same || self.letters.is_none() {
             self.style.dpi = dpi;
+            if let Some(since) = &mut self.follows {
+                (*since, self.style) = (times, Style::of(dpi, &wants));
+            }
             self.letters = Some((self.font)(&self.style));
         }
         self.stale = vec![self.tree.view, area];
@@ -222,6 +241,10 @@ impl Host {
                 if out.is_empty() {
                     return None;
                 }
+            }
+            Event::Asked { id, what } => {
+                (self.tip, self.rest) = (None, None);
+                out = focus::asked(tree, style, letters, id, what);
             }
             Event::Timer(_) | Event::Tool => {
                 let come = |t: Option<Instant>| t.is_some_and(|t| t <= now + EARLY);

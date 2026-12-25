@@ -277,9 +277,10 @@ pub(crate) trait Whole: Send + Sync {
         None
     }
 
-    /// For a reader that has decoded the picture already: what `rich::read`
-    /// gives of a file (`Store::rich`), in place of `decode`'s pixels. None: it
-    /// is still to be decoded, or is no longer here.
+    /// What `rich::read` gives of a PNG or a TIFF (`Store::rich`), in place of
+    /// `decode`'s pixels: the picture as it has it, upright. None: there is
+    /// nothing more, or it is decoded and no longer here. A damaged one is the
+    /// Damaged error.
     fn rich(&self, floats: bool, budget: Budget, cancel: &AtomicI32) -> Option<Result<rich::Got, Error>> {
         let _ = (floats, budget, cancel);
         None
@@ -413,6 +414,16 @@ pub(crate) enum Plan {
     /// it, and loading into that frame only marks its bands done. Into any
     /// other sink the rows are copied band by band from the mapping.
     View { view: Box<crate::tiff::view::View> },
+}
+
+impl Plan {
+    fn holds(&self) -> u64 {
+        match self {
+            Plan::Whole { decode, .. } => decode.holds(),
+            Plan::Bands { fill, .. } => fill.holds(),
+            _ => 0,
+        }
+    }
 }
 
 /// How a load is going, as the Python fields (design §3.1).
@@ -846,6 +857,8 @@ pub struct Store {
     plan: Mutex<Option<Plan>>,
     /// The plan's `scratch`, kept for `scratch()` after the plan is gone.
     scratch: u128,
+    /// What its decode holds besides (`Whole::holds`), kept likewise.
+    holds: u64,
     workers: usize,
     status: Status,
     /// The files its plan and its load map.
@@ -989,18 +1002,27 @@ impl Store {
     /// in place of a load. None: what a load gives is all that can be had, and
     /// nothing is changed. So it is, too, when the file, which is opened again by
     /// its name, is another one by then.
-    pub(crate) fn rich(&self, floats: bool, budget: Budget, cancel: &AtomicI32) -> Result<Option<rich::Got>, Error> {
+    pub fn rich(&self, floats: bool, budget: Budget, cancel: &AtomicI32) -> Result<Option<rich::Got>, Error> {
         let h = &self.header;
         let ready = |store: &Store| match &*lock(&store.plan) {
-            Some(Plan::Whole { decode, .. }) => decode.rich(floats, budget, cancel).transpose(),
+            Some(Plan::Whole { decode, .. }) => store.reading.run(|| caught(|| decode.rich(floats, budget, cancel).transpose())),
             _ => Ok(None),
         };
-        if let Some(got) = ready(self)? {
-            self.let_go(); // (That was all there is of it.)
-            return Ok(Some(got));
+        // (As `rich::read`: the plain road shows what there is of it, and has the words.)
+        let sound = |got: Result<Option<rich::Got>, Error>| match got {
+            Err(e) if e.kind == ErrorKind::Damaged => Ok(None),
+            got => got,
+        };
+        match ready(self) {
+            Ok(None) => {}
+            Ok(got) => {
+                self.let_go(); // (That was all there is of it.)
+                return Ok(got);
+            }
+            got => return sound(got),
         }
         if h.more.is_some() && !rich::read::reads(h.kind) {
-            let got = ready(&Store::open_how(&h.path, budget, h.asked)?)?;
+            let got = sound(ready(&Store::open_how(&h.path, budget, h.asked)?))?;
             return Ok(got.filter(|_| !self.changed()));
         }
         let read = rich::read::read(&h.path, h.kind, h.asked, floats, budget, cancel)?;
@@ -1207,7 +1229,8 @@ impl Store {
             && header.width as u64 * header.height as u64 > SPREAD_PX
             && bands >= 2 * SPREAD;
         status.spread.store(spread && !to_save, Ordering::Release);
-        Ok(Store { header, plan: Mutex::new(Some(plan)), scratch, workers, status, reading: Reading::default(), on_disk, scratch_beside: OnceLock::new(), marks: None, stamp: None, counted: OnceLock::new() })
+        let holds = plan.holds();
+        Ok(Store { header, plan: Mutex::new(Some(plan)), scratch, holds, workers, status, reading: Reading::default(), on_disk, scratch_beside: OnceLock::new(), marks: None, stamp: None, counted: OnceLock::new() })
     }
 
     /// A store whose picture is held from level `top` down (P4-13): the
@@ -1245,7 +1268,8 @@ impl Store {
             && header.width as u64 * header.height as u64 > SPREAD_PX
             && bands >= 2 * SPREAD;
         status.spread.store(spread, Ordering::Release);
-        Store { header, plan: Mutex::new(Some(plan)), scratch, workers, status, reading: Reading::default(), on_disk: false, scratch_beside: OnceLock::new(), marks, stamp: None, counted: OnceLock::new() }
+        let holds = plan.holds();
+        Store { header, plan: Mutex::new(Some(plan)), scratch, holds, workers, status, reading: Reading::default(), on_disk: false, scratch_beside: OnceLock::new(), marks, stamp: None, counted: OnceLock::new() }
     }
 
     /// The size of the frame the picture is held in: the picture's, or
@@ -1276,6 +1300,14 @@ impl Store {
     pub fn pages(&self) -> Count {
         let h = &self.header;
         self.counted.get().copied().unwrap_or(Count { pages: h.pages, more: h.more_pages })
+    }
+
+    /// Its pages were counted before, when another of them was shown. (Of the same
+    /// file: the caller has looked.)
+    pub fn pages_known(&self, count: Count) {
+        if self.header.more_pages && !count.more && count.pages >= self.header.pages {
+            let _ = self.counted.set(count);
+        }
     }
 
     /// `pages`, counted to the end if the open stopped before it: for `within`
@@ -1322,15 +1354,17 @@ impl Store {
 
     /// What the load holds besides, once (`Whole::holds`, `Fill::holds`).
     pub fn holds(&self) -> u64 {
-        match &*self.plan.lock().unwrap_or_else(|p| p.into_inner()) {
-            Some(Plan::Whole { decode, .. }) => decode.holds(),
-            Some(Plan::Bands { fill, .. }) => fill.holds(),
-            _ => 0,
-        }
+        self.holds
     }
 
     pub fn status(&self) -> &Status {
         &self.status
+    }
+
+    /// The load found something missing or wrong, which is more than the open's
+    /// own note on a sound file.
+    pub(crate) fn flawed(&self) -> bool {
+        self.status.warning().is_some_and(|w| self.header.note.as_ref() != Some(&w))
     }
 
     /// Load the bands in the spread order or not, whatever the size

@@ -153,9 +153,12 @@ fn a_drawing() -> (usize, Duration) {
 
 /// Drawings while `f` is developed, one after the other: what was wrong.
 fn drawings_meanwhile(f: &Path) -> Result<(), String> {
-    // A full pool alone holds a thread up on some systems, whatever it does
-    // (Linux: 34 ms on average beside 40 others, once 185).
-    let own = tries::the_machines_own(64, std::thread::available_parallelism().unwrap().get());
+    // On a runner a full pool alone holds a thread up, whatever it does (Linux:
+    // 34 ms on average beside 40 others, once 185).
+    let own = match std::env::var_os("CI") {
+        Some(_) => tries::the_machines_own(64, std::thread::available_parallelism().unwrap().get()),
+        None => Duration::ZERO,
+    };
     // (Two workers: more of the pool is free by their count than is.)
     let store = Store::open(f, Budget { workers: 2, ..PLENTY }).unwrap();
     let frame = store.frame().unwrap();
@@ -177,16 +180,10 @@ fn drawings_meanwhile(f: &Path) -> Result<(), String> {
     // its own thread alone: without a break for a third of the time.
     let alone = drawings.chunk_by(|a, b| (a.1 .0 == 1) == (b.1 .0 == 1)).filter(|run| run[0].1 .0 == 1);
     let alone = alone.map(|run| run.iter().map(|d| d.1 .1).sum::<Duration>()).max().unwrap_or_default();
-    let longest = drawings.iter().map(|d| d.1 .1).max().unwrap();
-    let said = format!("{whole:?}, {} drawings, the longest {longest:?} (the machine's own {own:?}), alone for {alone:?}", drawings.len());
+    let longest = drawings.iter().map(|d| d.1 .1).max().unwrap_or_default();
+    let said = format!("{whole:?}, {} drawings, the longest {longest:?}, alone for {alone:?}", drawings.len());
     eprintln!("{f:?}: {said}");
-    if alone <= whole / 3 {
-        return Err(format!("{said}: {drawings:?}"));
-    }
-    if longest >= Duration::from_millis(150) + own {
-        return Err(said);
-    }
-    Ok(())
+    if alone > whole / 3 && longest < Duration::from_millis(150) + own { Ok(()) } else { Err(said) }
 }
 
 #[test]
@@ -197,7 +194,7 @@ fn a_drawing_meanwhile_waits_for_nobody() {
     let processors = std::thread::available_parallelism().unwrap().get() as u32;
     let (files, dir) = files(&["photo.CR2", "fujifilm_x_t4.raf"], 3200 * (processors / 6).clamp(1, 5));
     for f in &files {
-        tries::one_of_five(&f.to_string_lossy(), || drawings_meanwhile(f));
+        tries::tried(&f.to_string_lossy(), 3, || drawings_meanwhile(f));
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

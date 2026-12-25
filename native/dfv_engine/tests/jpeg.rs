@@ -316,7 +316,7 @@ fn jpeg_fixtures() -> Vec<(String, Vec<u8>, Json)> {
         let e = Parser::parse(&fs::read_to_string(expect).unwrap());
         assert_eq!(e.at("file_sha256").str(), Some(sha256(&data).as_str()), "{name}: fixture changed since make.py");
         if e.at("kind").str() == Some("jpegls") {
-            continue; // JPEG-LS starts like a JPEG and is dropped (tests/rare.rs, P5-8)
+            continue; // JPEG-LS starts like a JPEG (tests/jls.rs)
         }
         out.push((name, data, e));
     }
@@ -882,6 +882,85 @@ mod whole {
         assert_eq!(max_diff(&px, &rgb(name)), 0, "{name}");
     }
 
+    /// A stop is asked for before every row of blocks, in each scan and in what
+    /// comes after (P6-N4). Whenever it comes, the decode ends there.
+    #[test]
+    fn a_stop_ends_a_decode_at_the_next_row_of_blocks() {
+        use std::cell::Cell;
+        use zune_jpeg::zune_core::bytestream::ZCursor;
+        use zune_jpeg::{dfv::STOPPED, JpegDecoder};
+        for name in ["jpeg_progressive.jpg", "jpeg_progressive_422_even.jpg", "jpeg_420.jpg", "jpeg_grey.jpg"] {
+            let data = fs::read(fixtures().join(name)).unwrap();
+            let scans = data.windows(2).filter(|m| m == b"\xFF\xDA").count();
+            // What it ended with, and how often it asked; a stop from the `at`th time on.
+            let run = |whole: bool, at: usize| {
+                let mut decoder = JpegDecoder::new(ZCursor::new(&data[..]));
+                decoder.decode_headers().unwrap();
+                let (_, h) = decoder.dimensions().unwrap();
+                let asked = Cell::new(0);
+                let stop = || {
+                    asked.set(asked.get() + 1);
+                    asked.get() > at
+                };
+                let ended = if whole {
+                    decoder.dfv_decode_into_unless(&mut vec![0; decoder.output_buffer_size().unwrap()], &stop)
+                } else {
+                    decoder.dfv_progressive_coefficients_looking(&mut |_, _| {}, &stop).map(|_| ())
+                };
+                (ended.err().map(|e| e.to_string()), asked.get(), h.div_ceil(16) * scans)
+            };
+            for whole in [true, false] {
+                if !whole && scans == 1 {
+                    continue;
+                }
+                let (ended, asked, least) = run(whole, usize::MAX);
+                assert!(ended.is_none() && asked >= least, "{name}: {ended:?}, asked {asked} times of {least}");
+                for at in (0..asked).step_by(1 + asked / 50) {
+                    let (ended, asked, _) = run(whole, at);
+                    assert_eq!(ended, Some(STOPPED.to_string()), "{name}, {at}");
+                    assert!(asked <= at + 2, "{name}: {asked} for {at}");
+                }
+            }
+        }
+    }
+
+    /// How long a load of DFV_FILE goes on after a cancel, at five places.
+    #[test]
+    #[ignore = "a measurement"]
+    fn measure_a_cancel() {
+        use std::time::{Duration, Instant};
+        let path = PathBuf::from(std::env::var_os("DFV_FILE").expect("DFV_FILE"));
+        let budget = Budget { workers: dfv_engine::budget::worker_count(), ..PLENTY };
+        let middle = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let load = |after: Option<Duration>| {
+            let store = Store::open(&path, budget).unwrap();
+            let frame = store.frame().unwrap();
+            let started = Instant::now();
+            let told = std::thread::scope(|s| {
+                let told = after.map(|after| {
+                    let status = store.status();
+                    s.spawn(move || {
+                        std::thread::sleep(after);
+                        status.cancel();
+                        Instant::now()
+                    })
+                });
+                let _ = store.load(&frame); // (May be done first, with little left to do: 0 ms.)
+                let back = Instant::now();
+                told.map_or(back - started, |t| back.saturating_duration_since(t.join().unwrap()))
+            });
+            told.as_secs_f64() * 1e3
+        };
+        let whole = middle((0..5).map(|_| load(None)).collect());
+        for tenth in [1, 3, 5, 7, 9] {
+            let after = Duration::from_secs_f64(whole / 1e4 * tenth as f64);
+            println!("{whole:.0} ms; cancelled at {tenth}0%: back {:.1} ms later", middle((0..9).map(|_| load(Some(after))).collect()));
+        }
+    }
+
     /// Baseline 4:2:0 random noise, 300 x 203 (an even width that is not a
     /// whole number of MCUs), without restart markers, clean and damaged in
     /// the middle (200 bytes zeroed; 40 bytes of 0x55). Python (libjpeg)
@@ -1041,10 +1120,11 @@ mod whole {
     }
 
     /// The coefficients of a progressive picture are told besides the plan's
-    /// memory: 6 bytes a pixel, less where the colours have fewer.
+    /// memory: 6 bytes a pixel, less where the colours have fewer. (So are any
+    /// other's between the stages: all of a picture as low as these.)
     #[test]
     fn a_progressive_picture_tells_what_it_holds() {
-        for (name, a_pixel) in [("jpeg_444.jpg", 0), ("jpeg_progressive.jpg", 3), ("jpeg_progressive_422_even.jpg", 4)] {
+        for (name, a_pixel) in [("jpeg_444.jpg", 6), ("jpeg_progressive.jpg", 3), ("jpeg_progressive_422_even.jpg", 4)] {
             let store = Store::open(&fixtures().join(name), PLENTY).unwrap();
             let h = store.header();
             let whole = h.width.next_multiple_of(16) as u64 * h.height.next_multiple_of(16) as u64 * a_pixel;

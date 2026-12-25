@@ -146,6 +146,8 @@ pub const PACKET_FRAME: c_int = 0;
 pub const FMT_I420: c_int = 0x102;
 pub const FMT_I444: c_int = 0x106;
 pub const HIGH_BIT_DEPTH: c_int = 0x800;
+/// `AOM_CODEC_USE_HIGHBITDEPTH`: an encoder of more than 8 bits.
+pub const USE_HIGH_BIT_DEPTH: c_long = 0x40000;
 /// `aom_rc_mode`: constant quality.
 pub const RC_Q: c_int = 3;
 /// `AOM_USAGE_*`.
@@ -168,6 +170,8 @@ pub const SET_CHROMA_SAMPLE_POSITION: c_int = 48;
 pub const SET_COLOR_RANGE: c_int = 52;
 pub const SET_ENABLE_INTRABC: c_int = 105;
 pub const SET_SKIP_POSTPROC_FILTERING: c_int = 157;
+/// 0: the samples of a 10-bit picture aren't looked at before it is encoded.
+pub const SET_VALIDATE_HBD_INPUT: c_int = 175;
 /// `AOME_SET_TUNING` and two of its values.
 pub const SET_TUNING: c_int = 24;
 pub const TUNE_SSIM: c_int = 1;
@@ -223,7 +227,7 @@ pub struct WorkerInterface {
 }
 
 pub type Spread = unsafe extern "C" fn(unsafe extern "C" fn(*mut c_void, c_int), *mut c_void, c_int);
-pub type Take = unsafe extern "C" fn(*const *mut u8, *const c_int, c_int, c_int, c_int) -> c_int;
+pub type Take = unsafe extern "C" fn(*const *mut u8, *const c_int, c_int, c_int, c_int, c_int) -> c_int;
 
 // `third_party/shim/aom_shim.c`, which says what each does, and `mem.c`.
 extern "C" {

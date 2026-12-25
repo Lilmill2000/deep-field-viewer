@@ -22,8 +22,10 @@ use crate::viewer::os::{Cursor, Event, Key, Mods, Pointer, Win};
 use crate::viewer::render::{BackBuffer, Rect};
 use crate::viewer::ui::boxfont::BoxFont;
 use crate::viewer::ui::host::Host;
-use crate::viewer::ui::style::Style;
-use crate::viewer::ui::tests::{compare_in, write_png};
+use crate::viewer::ui::access::tests::{check, covers, lines};
+use crate::viewer::ui::access::{Asked, Typed};
+use crate::viewer::ui::style::{self, themes, unreadable, Style, Wants};
+use crate::viewer::ui::tests::{check_places, compare_in, write_png};
 use crate::viewer::ui::{Id, Tree};
 
 const NONE: Mods = Mods { shift: false, ctrl: false };
@@ -159,6 +161,68 @@ fn they_look_as_they_did() {
             }
             compare_in("tools/dialog", &buf, area, &format!("{name}_{dpi}{text}"));
         }
+    }
+}
+
+/// What a screen reader finds in each, and does.
+#[test]
+fn a_reader_reads_them() {
+    for (name, make) in BOXES {
+        let o = open(make(boxes), 96);
+        let p = o.win.parts().expect("not busy");
+        check(&p, name);
+        covers(&p, 1, o.dialog.borrow().tree(), name);
+        println!("{name}\n{}\n", lines(&p).join("\n"));
+        assert!(p.asks && p.focus.is_some_and(|k| Some(k.id) == o.focus()), "{name}");
+    }
+    let o = options_of("jxl", (90, false));
+    o.win.hear(Event::Asked { id: id::SLIDER, what: Asked::Number(35.0) });
+    o.quiet();
+    o.says(35, false);
+    o.win.hear(Event::Asked { id: id::NUMBER, what: Asked::Text(Typed::new("72")) });
+    o.quiet();
+    o.says(72, false);
+    o.win.hear(Event::Asked { id: id::LOSSLESS, what: Asked::Press });
+    o.quiet();
+    assert_eq!(o.chosen(), (72, true));
+    // (Off now.)
+    o.win.hear(Event::Asked { id: id::SLIDER, what: Asked::Number(5.0) });
+    assert_eq!(o.chosen(), (72, true));
+    o.win.hear(Event::Asked { id: id::SAVE, what: Asked::Press });
+    o.quiet();
+    assert_eq!(o.ended(), Some(Some(id::SAVE)));
+}
+
+/// Changed while a box is up: it is drawn as the user has it now, and still has room.
+#[test]
+fn the_user_sets_something_else() {
+    for (name, make) in BOXES {
+        for (contrast, text) in [(Some(themes::DESERT), 1.0), (Some(themes::NIGHT), 1.5), (None, 2.25)] {
+            style::want(Wants { contrast, text });
+            let o = open(make(|tree| Host::new_with(tree, |s| Box::new(BoxFont::new(s)))), 96);
+            let (_, area) = shot(&o);
+            let d = o.dialog.borrow();
+            assert!(d.tree().height <= area.h, "{name} {text}");
+            let host = &d.host;
+            assert_eq!((host.style().text, unreadable(host.style())), (text, vec![]));
+            check_places(d.tree(), area, host.style(), host.letters().unwrap(), name);
+            drop(d);
+            style::want(Wants::NOTHING);
+            shot(&o);
+            assert_eq!(o.dialog.borrow().host.style().colours, Style::dark(96).colours);
+        }
+        // Larger while it is up: the window stays as it is, and its button is there by
+        // scrolling.
+        let o = open(make(|tree| Host::new_with(tree, |s| Box::new(BoxFont::new(s)))), 96);
+        style::want(Wants { contrast: None, text: 2.25 });
+        let (_, area) = shot(&o);
+        let usual = o.dialog.borrow().usual;
+        o.win.hear(Event::Asked { id: usual, what: Asked::Show });
+        let d = o.dialog.borrow();
+        let r = d.tree().scrolled(o.rect(usual));
+        assert!(r.y >= 0 && r.y + r.h <= area.h, "{name}: {r:?} in {area:?}");
+        drop(d);
+        style::want(Wants::NOTHING);
     }
 }
 

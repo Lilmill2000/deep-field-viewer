@@ -6,7 +6,7 @@
  * them. Here its own functions do that work once, in an order that threads
  * can share:
  *
- *   dfv_webp_yuv      RGB to YUV, any rows
+ *   dfv_webp_yuv      RGB or RGBA to YUV, any rows
  *   dfv_webp_analyse  a row of macroblocks, any row; then dfv_webp_segments
  *   dfv_webp_choose   the modes and levels; a row stays two macroblocks
  *                     behind the row above, whose pixels it predicts from
@@ -217,7 +217,10 @@ static void start_row(const Dfv *const s, VP8EncIterator *const it, int y) {
     VP8IteratorSetCountDown(it, s->enc->mb_w * s->enc->mb_h);
 }
 
-int dfv_webp_yuv(const uint8_t *rgb, size_t stride, int w, int rows, uint8_t *y, uint8_t *u, uint8_t *v, int y_stride, int uv_stride) {
+/* `step`: 3, or 4 with the opacity: then the colours are weighted by it, and
+ * what can't be seen is made smooth, as WebPEncode has both. (Rows from a
+ * multiple of 8 on.) */
+int dfv_webp_yuv(const uint8_t *rgb, int step, size_t stride, int w, int rows, uint8_t *y, uint8_t *u, uint8_t *v, int y_stride, int uv_stride) {
     WebPPicture p;
     memset(&p, 0, sizeof(p));
     p.width = w;
@@ -227,7 +230,13 @@ int dfv_webp_yuv(const uint8_t *rgb, size_t stride, int w, int rows, uint8_t *y,
     p.v = v;
     p.y_stride = y_stride;
     p.uv_stride = uv_stride;
-    return ImportYUVAFromRGBA(rgb, rgb + 1, rgb + 2, NULL, 3, (int) stride, 0.f, 0, &p);
+    if (step == 3) return ImportYUVAFromRGBA(rgb, rgb + 1, rgb + 2, NULL, 3, (int) stride, 0.f, 0, &p);
+    p.a = (uint8_t *) malloc((size_t) w * rows);
+    p.a_stride = w;
+    const int ok = p.a && ImportYUVAFromRGBA(rgb, rgb + 1, rgb + 2, rgb + 3, 4, (int) stride, 0.f, 0, &p);
+    if (ok && (p.colorspace & WEBP_CSP_ALPHA_BIT)) WebPCleanupTransparentArea(&p);
+    free(p.a);
+    return ok;
 }
 
 static void forget(Counted *const c) {

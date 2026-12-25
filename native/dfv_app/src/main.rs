@@ -27,6 +27,9 @@ mod json;
 mod names;
 mod shared;
 mod trace;
+#[cfg(test)]
+#[path = "../../dfv_engine/tests/common/tries.rs"]
+mod tries;
 // (Elsewhere what the tools ask of the system is filled in one by one.)
 #[cfg_attr(not(windows), allow(dead_code, unused_imports))]
 mod viewer;

@@ -1,19 +1,28 @@
-//! The pages of a TIFF or a PDF: keys to turn them and the count beside the
-//! name. Item V15 fills this in.
+//! The pages of a file that holds several pictures, a TIFF or a PDF: "Page 2 of 5"
+//! and what leads from one to another. There is no tool in the window for it:
+//! `App::turn_page` is asked by the keys (Ctrl or Shift with PgUp and PgDn, Ctrl
+//! with Home and End) and by the arrows beside the count, in the status bar and in
+//! the full-screen bar. What a kind of file has to give is in PHASE6_DESIGN 4.4.
 
 use std::path::PathBuf;
 
 use dfv_engine::how::Count;
-use dfv_engine::Header;
-
-use super::slot::{Showing, Tool};
-use crate::viewer::opener::Opener;
+use dfv_engine::{Header, Store};
 
 /// Which page is shown (from 0), of how many.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pages {
     pub page: u32,
     pub of: Count,
+}
+
+/// To another page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    Back,
+    On,
+    First,
+    Last,
 }
 
 impl Pages {
@@ -27,36 +36,33 @@ impl Pages {
     pub fn words(&self) -> String {
         format!("Page {} of {}", self.page + 1, self.of)
     }
+
+    /// The page `turn` leads to; None: it is this one, or nobody knows it yet.
+    /// (The last page has no next: only PgDn goes on to another file.)
+    pub fn turn(&self, turn: Turn) -> Option<u32> {
+        let last = self.of.pages - 1;
+        match turn {
+            Turn::Back => self.page.checked_sub(1),
+            Turn::On => (self.page < last).then_some(self.page + 1),
+            Turn::First => (self.page > 0).then_some(0),
+            Turn::Last => (self.page < last && !self.of.more).then_some(last),
+        }
+    }
 }
 
-/// The keys of a picture just shown, if its file has more pages. It goes with
-/// the picture.
-pub fn of(picture: &Showing) -> Option<Box<dyn Tool>> {
-    let _ = picture;
-    None
-}
-
-/// `Opener::want` for page `page` of the file; None: it can't be had.
-pub fn want(opener: &'static Opener, path: PathBuf, page: u32) -> Option<u64> {
-    let _ = (opener, path, page);
-    None
+/// The picture's file, as a save of the page shown is named after it: "scan_page2.tif",
+/// so that each page has a name of its own, and none the file's.
+pub fn name(store: &Store) -> PathBuf {
+    let h = store.header();
+    let Some(p) = Pages::in_file(h, store.pages()) else { return h.path.clone() };
+    let mut name = h.path.file_stem().unwrap_or_default().to_os_string();
+    name.push(format!("_page{}", p.page + 1));
+    if let Some(ext) = h.path.extension() {
+        name.push(".");
+        name.push(ext);
+    }
+    h.path.with_file_name(name)
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use dfv_engine::Kind;
-
-    use super::*;
-
-    #[test]
-    fn the_count() {
-        let mut h = Header::new(Path::new("scan.tif"), Kind::Tiff);
-        let of = |pages, more| Count { pages, more };
-        assert_eq!((h.pages, Pages::in_file(&h, of(1, false))), (1, None));
-        h.asked.page = 1;
-        assert_eq!(Pages::in_file(&h, of(12, false)).unwrap().words(), "Page 2 of 12");
-        assert_eq!(Pages::in_file(&h, of(12, true)).unwrap().words(), "Page 2 of 12 or more");
-    }
-}
+pub(super) mod tests;

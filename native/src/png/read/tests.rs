@@ -640,15 +640,32 @@ fn the_stop_flag_stops_it() {
     let px = samples(&big, 9);
     let file = make_png(&big, &px, 9);
     for threads in [1, 0] {
-        let stop = AtomicI32::new(0);
-        let flag = &stop;
-        let (code, rows) = std::thread::scope(|scope| {
-            scope.spawn(move || flag.store(1, Ordering::Relaxed));
-            let (code, rows, _) = export(&file, 2000, 1500, 6000, 0, threads, 0, stop.as_ptr(), None, std::ptr::null_mut());
-            (code, rows)
+        crate::tries::tried("a flag, and no bands", 2, || {
+            // (0 and 1: who sets it is there, the decode begins.)
+            let [stop, at] = [0, -1].map(AtomicI32::new);
+            let wait = |n| {
+                while at.load(Ordering::Acquire) < n {
+                    std::hint::spin_loop();
+                }
+            };
+            let (code, rows) = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    at.store(0, Ordering::Release);
+                    wait(1);
+                    stop.store(1, Ordering::Relaxed);
+                });
+                wait(0);
+                at.store(1, Ordering::Release);
+                let (code, rows, _) = export(&file, 2000, 1500, 6000, 0, threads, 0, stop.as_ptr(), None, std::ptr::null_mut());
+                (code, rows)
+            });
+            match (code, rows) {
+                (CANCELLED, 0..1500) => Ok(()),
+                // (Set after the last row, or after the end: its core was taken from it.)
+                (CANCELLED | OK, 1500) => Err(crate::tries::raced("the flag came too late")),
+                _ => panic!("code {code}, {rows} rows"),
+            }
         });
-        // (a decode that got through before the flag was set is fine too)
-        assert!(code == CANCELLED && rows < 1500 || code == OK && rows == 1500, "code {code}, {rows} rows");
     }
 }
 

@@ -4,8 +4,9 @@
 //! its events to, with the style and the letters the tree was placed with. The
 //! answer is what they changed, in order (a click can take a number typed
 //! elsewhere and press something); empty: nothing, and a key is still free for
-//! the viewer.
+//! the viewer. `asked` is what a screen reader wants done.
 
+use super::access::Asked;
 use super::style::Style;
 use super::{button, combo, edit, scroll, slider, Change, Control, Id, Letters, Tree};
 use crate::viewer::arrows::inside;
@@ -157,6 +158,66 @@ pub fn key(tree: &mut Tree, style: &Style, letters: &dyn Letters, key: Key, mods
     out
 }
 
+/// A screen reader wants `what` done with node `id`. It gets the keyboard, as with a
+/// click, and what was typed elsewhere counts first. A node that is off does nothing.
+pub fn asked(tree: &mut Tree, style: &Style, letters: &dyn Letters, id: Id, what: Asked) -> Vec<Change> {
+    let_go_lost(tree);
+    if what == Asked::Show {
+        let (i, before) = (tree.index(id).filter(|&i| tree.seen(i)), tree.scroll);
+        i.into_iter().for_each(|i| bring(tree, i));
+        return if tree.scroll == before { Vec::new() } else { vec![Change::Look] };
+    }
+    let Some(i) = tree.index(id).filter(|_| usable(tree, id)) else { return Vec::new() };
+    let mut out = Vec::new();
+    if tree.focus != Some(id) {
+        out.extend(taken(tree));
+        give(tree, Some(id), true);
+        out.push(Change::Look);
+    }
+    let is_open = tree.open() == Some(i);
+    // (Looked at before: what was typed elsewhere can't change of what kind it is.)
+    let control = tree.nodes[i].control.clone();
+    match (&control, what) {
+        (Control::Combo { .. }, Asked::Press | Asked::Open(_)) => {
+            let to = if let Asked::Open(to) = what { to } else { !is_open };
+            if to && !is_open {
+                out.extend(combo::open(tree, i, None));
+            } else if !to && is_open {
+                tree.let_go();
+                out.push(Change::Look);
+            }
+        }
+        (Control::Combo { .. }, Asked::Choose(k)) => {
+            tree.let_go();
+            out.push(Change::Look);
+            out.extend(combo::choose(tree, i, k));
+        }
+        (Control::Combo { items, typed, .. }, Asked::Text(words)) => {
+            let same = |item: &String| item.trim().eq_ignore_ascii_case(words.words().trim());
+            tree.let_go();
+            match items.iter().position(same) {
+                Some(k) => out.extend(combo::choose(tree, i, k)),
+                None if *typed => out.extend(edit::set(tree, id, words.words())),
+                None => {}
+            }
+        }
+        (Control::Field { .. } | Control::Number { .. }, Asked::Text(words)) => out.extend(edit::set(tree, id, words.words())),
+        (Control::Number { decimals, min, max, .. }, Asked::Number(to)) if to.is_finite() => {
+            out.extend(edit::set(tree, id, &edit::shown(to.max(*min).min(*max), *decimals)));
+        }
+        (Control::Slider { .. }, Asked::Number(to)) if to.is_finite() => out.extend(slider::set(tree, id, to.round() as i64)),
+        (Control::Slider { .. }, Asked::Text(words)) => {
+            let to = words.words().trim().parse::<f64>().ok().filter(|to| to.is_finite());
+            out.extend(to.and_then(|to| slider::set(tree, id, to.round() as i64)));
+        }
+        (Control::Button | Control::Tick { .. } | Control::Radio { .. } | Control::Group { .. }, Asked::Press) => out.extend(button::act(tree, id)),
+        _ => {}
+    }
+    reveal(tree);
+    edit::follow(tree, style, letters);
+    tidy(out)
+}
+
 /// The keyboard goes elsewhere (a click on the picture): what was typed is taken.
 pub fn leave(tree: &mut Tree) -> Vec<Change> {
     let mut out: Vec<Change> = taken(tree).into_iter().collect();
@@ -236,7 +297,11 @@ fn taken(tree: &mut Tree) -> Option<Change> {
 
 /// Scroll so that the node with the keyboard is seen whole, with some room.
 fn reveal(tree: &mut Tree) {
-    let Some(i) = tree.focus.and_then(|id| tree.index(id)).filter(|&i| tree.seen(i)) else { return };
+    let i = tree.focus.and_then(|id| tree.index(id)).filter(|&i| tree.seen(i));
+    i.into_iter().for_each(|i| bring(tree, i));
+}
+
+fn bring(tree: &mut Tree, i: usize) {
     let (r, view) = (tree.nodes[i].hit, tree.view);
     let room = (r.h / 2).min((view.h - r.h) / 2).max(0);
     let (top, end) = (r.y - room - view.y, r.y + r.h + room - view.y);

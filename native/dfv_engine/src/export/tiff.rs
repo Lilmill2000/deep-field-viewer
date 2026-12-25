@@ -189,7 +189,7 @@ impl Shape {
     pub const RGB8: Shape = Shape { channels: 3, bits: 8 };
 
     /// Bytes a pixel.
-    pub(super) fn size(self) -> usize {
+    pub fn size(self) -> usize {
         self.channels * self.bits as usize / 8
     }
 

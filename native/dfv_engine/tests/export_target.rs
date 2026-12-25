@@ -8,6 +8,8 @@
 #![cfg(windows)]
 
 mod common;
+#[path = "common/tries.rs"]
+mod tries;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -216,19 +218,23 @@ fn remove_retries_and_missing_is_fine() {
     remove(&t.p("a.part"));
     assert!(!t.p("a.part").exists());
     // Held without delete sharing: removed once it is let go (within the 2 s of tries).
-    put(&t.p("b.part"), b"x");
-    let held = hold(&t.p("b.part"));
-    let path = t.p("b.part");
-    let worker = std::thread::spawn(move || {
-        let start = std::time::Instant::now();
-        remove(&path);
-        start.elapsed()
+    tries::tried("let go after 350 ms", 1, || {
+        put(&t.p("b.part"), b"x");
+        let held = hold(&t.p("b.part"));
+        let (path, (begins, begun)) = (t.p("b.part"), std::sync::mpsc::channel());
+        let worker = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            begins.send(()).unwrap();
+            remove(&path);
+            start.elapsed()
+        });
+        begun.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        drop(held);
+        let took = worker.join().unwrap();
+        assert!(took.as_millis() >= 300, "{took:?}");
+        if t.p("b.part").exists() { Err(format!("still there after {took:?}")) } else { Ok(()) }
     });
-    std::thread::sleep(std::time::Duration::from_millis(350));
-    drop(held);
-    let took = worker.join().unwrap();
-    assert!(!t.p("b.part").exists());
-    assert!(took.as_millis() >= 300, "{took:?}");
 }
 
 #[test]

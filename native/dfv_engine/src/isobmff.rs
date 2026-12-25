@@ -983,8 +983,12 @@ fn hvcc(b: &mut Body) -> Result<HvcC, Bad> {
 pub struct StillAv1<'a> {
     pub width: u32,
     pub height: u32,
+    /// Of a sample: 8 or 10.
+    pub bits: u8,
     /// The encoder's bytes: a sequence header and a frame.
     pub frame: &'a [u8],
+    /// The same of its opacity, which comes last in the file.
+    pub opacity: Option<&'a [u8]>,
     /// With a profile there is no `nclx`, which libheif leaves out then.
     pub icc: Option<&'a [u8]>,
     /// Primaries, transfer and matrix, of the full range.
@@ -1014,19 +1018,28 @@ pub fn still_av1(p: &StillAv1) -> Option<Vec<u8>> {
         }
     };
     let (width, height) = (p.width.to_be_bytes(), p.height.to_be_bytes());
+    let of_opacity = |what: Vec<u8>| if p.opacity.is_some() { what } else { Vec::new() };
     let properties = boxed(
         b"ipco",
         &[
-            &boxed(b"av1C", &[&av1c(p.frame)]),
+            &boxed(b"av1C", &[&av1c(p.frame, p.bits, false)]),
             &colour,
             &full(b"ispe", 0, 0, &[&width, &height]),
-            &full(b"pixi", 0, 0, &[&[3, 8, 8, 8]]),
+            &full(b"pixi", 0, 0, &[&[3, p.bits, p.bits, p.bits]]),
+            &of_opacity(boxed(b"av1C", &[&av1c(p.opacity.unwrap_or_default(), p.bits, true)])),
+            &of_opacity(full(b"pixi", 0, 0, &[&[1, p.bits]])),
+            &of_opacity(full(b"auxC", 0, 0, &[b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\0"])),
         ],
     );
     let of_xmp = |what: Vec<u8>| if p.xmp > 0 { what } else { Vec::new() };
-    let items = if p.xmp > 0 { 3 } else { 2 };
-    // Item 1 has all four, the first of them essential.
-    let of_item = full(b"ipma", 0, 0, &[&1u32.to_be_bytes(), &[0, 1, 4, 0x81, 2, 3, 4]]);
+    let cover = if p.xmp > 0 { 4 } else { 3 };
+    let items = cover - p.opacity.is_none() as u8;
+    // Item 1 has the first four, the opacity its size and the others; what
+    // each is coded as is essential.
+    let of_item = match p.opacity {
+        None => full(b"ipma", 0, 0, &[&1u32.to_be_bytes(), &[0, 1, 4, 0x81, 2, 3, 4]]),
+        Some(_) => full(b"ipma", 0, 0, &[&2u32.to_be_bytes(), &[0, 1, 4, 0x81, 2, 3, 4], &[0, cover, 4, 0x85, 3, 6, 7]]),
+    };
     let meta = |at: u32| {
         let part = |id: u8, at: u32, size: usize| {
             [&[0, id, 0, 0][..], &at.to_be_bytes(), &[0, 1, 0, 0, 0, 0], &(size as u32).to_be_bytes()].concat()
@@ -1048,6 +1061,7 @@ pub fn still_av1(p: &StillAv1) -> Option<Vec<u8>> {
                         &part(1, at, p.frame.len()),
                         &part(2, exif, p.exif),
                         &of_xmp(part(3, exif.wrapping_add(p.exif as u32), p.xmp)),
+                        &of_opacity(part(cover, exif.wrapping_add((p.exif + p.xmp) as u32), p.opacity.map_or(0, <[u8]>::len))),
                     ],
                 ),
                 // (The Exif item is hidden, and so is XMP's.)
@@ -1060,15 +1074,25 @@ pub fn still_av1(p: &StillAv1) -> Option<Vec<u8>> {
                         &full(b"infe", 2, 0, &[&[0, 1, 0, 0], b"av01", &[0]]),
                         &full(b"infe", 2, 1, &[&[0, 2, 0, 0], b"Exif", &[0]]),
                         &of_xmp(full(b"infe", 2, 1, &[&[0, 3, 0, 0], b"mime", &[0], b"application/rdf+xml\0"])),
+                        &of_opacity(full(b"infe", 2, 0, &[&[0, cover, 0, 0], b"av01", &[0]])),
                     ],
                 ),
                 &full(b"pitm", 0, 0, &[&[0, 1]]),
                 &boxed(b"iprp", &[&properties, &of_item]),
-                &full(b"iref", 0, 0, &[&boxed(b"cdsc", &[&[0, 2, 0, 1, 0, 1]]), &of_xmp(boxed(b"cdsc", &[&[0, 3, 0, 1, 0, 1]]))]),
+                &full(
+                    b"iref",
+                    0,
+                    0,
+                    &[
+                        &boxed(b"cdsc", &[&[0, 2, 0, 1, 0, 1]]),
+                        &of_xmp(boxed(b"cdsc", &[&[0, 3, 0, 1, 0, 1]])),
+                        &of_opacity(boxed(b"auxl", &[&[0, cover, 0, 1, 0, 1]])),
+                    ],
+                ),
             ],
         )
     };
-    let data = p.frame.len() + p.exif + p.xmp;
+    let data = p.frame.len() + p.exif + p.xmp + p.opacity.map_or(0, <[u8]>::len);
     let start = boxed(b"ftyp", &[b"avif", &[0; 4], b"mif1", b"avif", b"miaf"]);
     let at = start.len() + meta(0).len() + 8;
     u32::try_from(at as u64 + data as u64).ok()?;
@@ -1076,17 +1100,18 @@ pub fn still_av1(p: &StillAv1) -> Option<Vec<u8>> {
     Some([start, meta(at as u32), data.to_vec(), b"mdat".to_vec()].concat())
 }
 
-/// `av1C` for a still picture of 8 bits, 4:4:4, whose level stands in the
-/// first bytes of its sequence header.
-fn av1c(frame: &[u8]) -> [u8; 4] {
+/// `av1C` for a still picture of 8 or 10 bits, 4:4:4 or without colours, whose
+/// level stands in the first bytes of its sequence header.
+fn av1c(frame: &[u8], bits: u8, grey: bool) -> [u8; 4] {
     // A temporal delimiter (12 00), the header's own two bytes, then the
     // profile (3 bits), two that say "still", and the level.
     let (profile, level) = match frame {
         [0x12, 0, 0x0A, _, a, b, ..] if a & 0x18 == 0x18 => (a >> 5, (a & 7) << 2 | b >> 6),
         _ => (1, 31),
     };
-    // (Nothing in a 4:4:4 stream says where chroma lies: together, 2.)
-    [0x81, profile << 5 | level, 2, 0]
+    // (Nothing in a 4:4:4 stream says where chroma lies: together, 2. One
+    // without is said to have it halved both ways.)
+    [0x81, profile << 5 | level, ((bits > 8) as u8) << 6 | if grey { 0x1C } else { 2 }, 0]
 }
 
 #[cfg(test)]

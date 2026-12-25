@@ -5,8 +5,11 @@
 //! for CMYK. Each step is numpy's, in numpy's number types: float32 sums stay
 //! float32 (NEP 50), tables are worked out in float64 as Python's are.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Mutex, OnceLock};
 
+use crate::error::Error;
+use crate::work::{spread, workers_for_in};
 use crate::PAGE;
 
 /// Samples as a reader hands them back, `channels` to a pixel.
@@ -225,7 +228,7 @@ fn nan_to_num(x: f32) -> f32 {
 /// sample of the source. `a.channels` is 1 to 4.
 pub fn to_rgb8(a: &Array, t: Tone) -> (Vec<u8>, u8) {
     let mut out = vec![0u8; a.width * a.height * 3];
-    let (bits, _) = to_rgb8_into(a, t, &mut out, a.width * 3);
+    let (bits, _) = rows_to_rgb8(a, t, 0, &mut out, a.width * 3);
     (out, bits)
 }
 
@@ -235,75 +238,126 @@ pub fn bits_of(a: &Array, t: Tone) -> u8 {
     to8(&a.values, t.depth, t.linear.unwrap_or(is_float)).1
 }
 
-/// `to_rgb8` into `out`: row `y` at `out[y * stride..]`, `width * 3` bytes
-/// of it (the frame's own rows); the bits per sample, and whether the page can be
-/// seen anywhere.
-pub fn to_rgb8_into(a: &Array, t: Tone, out: &mut [u8], stride: usize) -> (u8, bool) {
-    rows_to_rgb8(a, t, 0, out, stride)
+/// Pixels a part of `to_rgb8_spread` has: 1 ms of one thread here and a few
+/// on a slow PC, so a cancelled load ends soon.
+const PART: usize = 1 << 17;
+
+/// `to_rgb8` into the packed rows of a frame, on `workers` threads of the
+/// pool at most (P6-N4: one took 0.3 s for 24 megapixels); whether the page can
+/// be seen anywhere. `cancel` is looked at before every part.
+pub(crate) fn to_rgb8_spread(a: &Array, t: Tone, out: &mut [u8], workers: usize, cancel: &AtomicI32) -> Result<bool, Error> {
+    let way = Way::of(a, t);
+    let rows = (PART / a.width.max(1)).max(1);
+    let parts: Vec<_> = out.chunks_mut((rows * a.width * 3).max(1)).map(Mutex::new).collect();
+    let workers = workers_for_in(a.width * a.height, 4 * PART, workers);
+    let (stopped, through) = (AtomicBool::new(false), AtomicBool::new(false));
+    spread(parts.len(), workers, |i| {
+        if cancel.load(Ordering::Relaxed) != 0 {
+            return stopped.store(true, Ordering::Relaxed);
+        }
+        if way.rows(i * rows, &mut parts[i].lock().unwrap_or_else(|p| p.into_inner()), a.width * 3) {
+            through.store(true, Ordering::Relaxed);
+        }
+    });
+    if stopped.into_inner() { Err(Error::cancelled()) } else { Ok(through.into_inner()) }
 }
 
-/// `to_rgb8_into` for the rows from `y0` on that `out` has room for.
+/// `to_rgb8` for the rows from `y0` on that `out` has room for, row `y0 + i` at
+/// `out[i * stride..]`; the bits per sample, and whether the page can be seen.
 pub(crate) fn rows_to_rgb8(a: &Array, t: Tone, y0: usize, out: &mut [u8], stride: usize) -> (u8, bool) {
-    let w = a.width;
-    let c = a.channels;
-    let is_float = matches!(a.values, Values::F16(_) | Values::F32(_));
-    let linear = t.linear.unwrap_or(is_float);
-    let (mut colour, bits) = to8(&a.values, t.depth, linear);
-    if t.rounded && bits == 16 {
-        colour = To8::Rounded16;
-    }
-    let alpha = c == 2 || c == 4;
-    let colours = if alpha { c - 1 } else { c };
-    if let (Values::U8(v), To8::Same, 3) = (&a.values, &colour, c) {
-        for (row, from) in out.chunks_mut(stride).zip(v[y0 * w * 3..].chunks_exact(w * 3)) {
-            row[..w * 3].copy_from_slice(from);
+    let way = Way::of(a, t);
+    (way.bits, way.rows(y0, out, stride))
+}
+
+/// How a picture's samples become 8-bit RGB: `to_rgb8` worked out for it.
+struct Way<'a> {
+    a: &'a Array,
+    premultiplied: bool,
+    colour: To8,
+    /// Its transparency, if it has any.
+    cover: Option<To8>,
+    in_light: bool,
+    bits: u8,
+}
+
+impl Way<'_> {
+    fn of(a: &Array, t: Tone) -> Way<'_> {
+        let is_float = matches!(a.values, Values::F16(_) | Values::F32(_));
+        let linear = t.linear.unwrap_or(is_float);
+        let (mut colour, bits) = to8(&a.values, t.depth, linear);
+        if t.rounded && bits == 16 {
+            colour = To8::Rounded16;
         }
-        return (bits, false);
+        let alpha = a.channels == 2 || a.channels == 4;
+        let cover = if alpha { Some(to8(&a.values, t.depth, false).0) } else { None };
+        Way { a, premultiplied: t.premultiplied, colour, cover, in_light: alpha && t.premultiplied && linear && is_float, bits }
     }
-    let cover = if alpha { Some(to8(&a.values, t.depth, false).0) } else { None };
-    let in_light = alpha && t.premultiplied && linear && is_float;
-    let mut through = false;
-    if let (Values::U8(v), To8::Same, Some(To8::Same)) = (&a.values, &colour, &cover) {
-        // Bytes with an alpha: the same as below, without asking what each one is.
-        for (row, from) in out.chunks_mut(stride).zip(v[y0 * w * c..].chunks_exact(w * c)) {
-            for (px, from) in row.chunks_exact_mut(3).zip(from.chunks_exact(c)) {
-                let al = from[c - 1];
-                let ink = if c == 4 { [from[0], from[1], from[2]] } else { [from[0]; 3] };
-                through |= al < 255;
-                px.copy_from_slice(&if al == 255 { ink } else { [0, 1, 2].map(|k| on_page(ink[k], al, k, t.premultiplied)) });
+
+    /// The rows from `y0` on, as many as `out` has, `stride` bytes apart;
+    /// whether the page can be seen anywhere in them.
+    fn rows(&self, y0: usize, out: &mut [u8], stride: usize) -> bool {
+        let (w, c) = (self.a.width, self.a.channels);
+        if w == 0 {
+            return false;
+        }
+        let rows = out.chunks_mut(stride).take(self.a.height - y0).enumerate().map(|(i, row)| ((y0 + i) * w * c, &mut row[..w * 3]));
+        let mut through = false;
+        match (&self.a.values, &self.colour, &self.cover) {
+            (Values::U8(v), To8::Same, None) if c == 3 => {
+                for (from, row) in rows {
+                    row.copy_from_slice(&v[from..from + w * 3]);
+                }
             }
-        }
-        return (bits, through);
-    }
-    for p in 0..w * (a.height - y0).min(out.len().div_ceil(stride)) {
-        let base = (y0 * w + p) * c;
-        let at = (p / w) * stride + (p % w) * 3;
-        let px = &mut out[at..at + 3];
-        if in_light {
-            // The page added in light before the curve (OpenEXR's premultiplied colour).
-            let al = nan_to_num(as_f32(&a.values, base + c - 1)).clamp(0.0, 1.0);
-            let rest = 1.0f32 - al; // (page_light is 1.0 for the white page)
-            through |= rest > 0.0;
-            for (k, o) in px.iter_mut().enumerate() {
-                let ink = nan_to_num(as_f32(&a.values, base + if colours == 1 { 0 } else { k })) + rest * page_light(k);
-                *o = To8::F32Light.f(ink);
+            // Bytes with an alpha: the same as below, without asking what each one is.
+            (Values::U8(v), To8::Same, Some(To8::Same)) => {
+                for (from, row) in rows {
+                    for (px, from) in row.chunks_exact_mut(3).zip(v[from..].chunks_exact(c)) {
+                        let al = from[c - 1];
+                        let ink = if c == 4 { [from[0], from[1], from[2]] } else { [from[0]; 3] };
+                        through |= al < 255;
+                        px.copy_from_slice(&if al == 255 { ink } else { [0, 1, 2].map(|k| on_page(ink[k], al, k, self.premultiplied)) });
+                    }
+                }
             }
-            continue;
-        }
-        for (k, o) in px.iter_mut().enumerate() {
-            *o = get(&a.values, &colour, base + if colours == 1 { 0 } else { k });
-        }
-        if let Some(cover) = &cover {
-            let al = get(&a.values, cover, base + c - 1);
-            if al < 255 {
-                through = true;
-                for (k, o) in px.iter_mut().enumerate() {
-                    *o = on_page(*o, al, k, t.premultiplied);
+            _ => {
+                let colours = c - self.cover.is_some() as usize;
+                for (from, row) in rows {
+                    for (i, px) in row.chunks_exact_mut(3).enumerate() {
+                        through |= self.pixel(from + i * c, colours, px);
+                    }
                 }
             }
         }
+        through
     }
-    (bits, through)
+
+    /// The pixel whose samples begin at `base`, `colours` of them its colour;
+    /// whether the page can be seen in it.
+    #[inline(always)]
+    fn pixel(&self, base: usize, colours: usize, px: &mut [u8]) -> bool {
+        let values = &self.a.values;
+        let own = |k: usize| base + if colours == 1 { 0 } else { k };
+        if self.in_light {
+            // The page added in light before the curve (OpenEXR's premultiplied colour).
+            let al = nan_to_num(as_f32(values, base + colours)).clamp(0.0, 1.0);
+            let rest = 1.0f32 - al; // (page_light is 1.0 for the white page)
+            for (k, o) in px.iter_mut().enumerate() {
+                *o = To8::F32Light.f(nan_to_num(as_f32(values, own(k))) + rest * page_light(k));
+            }
+            return rest > 0.0;
+        }
+        for (k, o) in px.iter_mut().enumerate() {
+            *o = get(values, &self.colour, own(k));
+        }
+        let Some(cover) = &self.cover else { return false };
+        let al = get(values, cover, base + colours);
+        if al < 255 {
+            for (k, o) in px.iter_mut().enumerate() {
+                *o = on_page(*o, al, k, self.premultiplied);
+            }
+        }
+        al < 255
+    }
 }
 
 /// `ink` of opacity `al` on the page, for colour `k`.
@@ -412,6 +466,35 @@ mod tests {
         // colour 0, alpha 0.5: ink = 0 + 0.5 * 1.0 -> 0.5 linear -> 188
         let (rgb, _) = to_rgb8(&arr(1, 2, Values::F32(vec![0.0, 0.5])), Tone { premultiplied: true, ..Tone::default() });
         assert_eq!(rgb, vec![188, 188, 188]);
+    }
+
+    /// (Rows of a part are not all of a picture, nor is a picture whole parts.)
+    #[test]
+    fn several_threads_make_the_same_picture() {
+        let (width, height) = (1001, 1303);
+        let bits = |i: usize| (i as u32).wrapping_mul(0x9E37_79B9) >> 7;
+        let n = |c: usize| 0..width * height * c;
+        let some = [
+            (3, Values::U8(n(3).map(|i| bits(i) as u8).collect())),
+            (4, Values::U16(n(4).map(|i| bits(i) as u16).collect())),
+            (1, Values::U32(n(1).map(bits).collect())),
+            (2, Values::F16(n(2).map(|i| bits(i) as u16).collect())),
+            (4, Values::F32(n(4).map(|i| bits(i) as f32 / (1 << 24) as f32).collect())),
+        ];
+        for (channels, values) in some {
+            let a = Array { width, height, channels, values };
+            for premultiplied in [false, true] {
+                let t = Tone { premultiplied, ..Tone::default() };
+                let (want, _) = to_rgb8(&a, t);
+                for workers in [1, 3, 8] {
+                    let mut out = vec![1; want.len()];
+                    to_rgb8_spread(&a, t, &mut out, workers, &AtomicI32::new(0)).unwrap();
+                    assert!(out == want, "{channels} channels, {workers} workers");
+                    let e = to_rgb8_spread(&a, t, &mut out, workers, &AtomicI32::new(1)).unwrap_err();
+                    assert_eq!(e.kind, crate::ErrorKind::Cancelled);
+                }
+            }
+        }
     }
 
     #[test]

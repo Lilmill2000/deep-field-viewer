@@ -15,7 +15,10 @@ use std::time::Instant;
 use super::folder::READ_EXTS;
 use super::opener::Trigger;
 use super::os::{self, Answer, Ask, Buttons, Cursor, Filter, Key, Mods, Msg, Pointer, Win};
+use super::tools::pages::Turn;
 use super::tools::slot::News;
+use super::ui::access::{self, Asked, Parts};
+use super::ui::style;
 use super::words::{self, APP_NAME};
 use super::{bands, testctl, with_app, App, TOOL_TIMER};
 
@@ -55,11 +58,12 @@ pub(super) fn sized(win: Win) {
     update(
         win,
         with_app(|a| {
+            let styled = a.restyle();
             let new = a.on_size();
-            if !new {
+            if !new && !styled {
                 a.tell(News::Layout);
             }
-            new
+            new || styled
         }),
     );
 }
@@ -97,6 +101,41 @@ pub(super) fn dpi_changed(win: Win, dpi: u32, take_place: impl FnOnce()) {
             true
         }),
     );
+}
+
+/// The user has perhaps set other colours, or another size of the text, for all
+/// programs. True: it is so.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn wants(win: Win) -> bool {
+    let new = style::want(os::wants());
+    let styled = with_app(|a| a.restyle());
+    if new && styled.is_none() {
+        // (The viewer is busy: its next paint looks.)
+        win.invalidate(None);
+    }
+    update(win, styled);
+    new
+}
+
+// ------------------------------------------------------------------ a screen reader
+
+/// What the window shows. None: the viewer is busy.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn parts() -> Option<Parts> {
+    with_app(|a| a.parts())
+}
+
+/// A reader wants `what` done with the part `key`: as if it were clicked, or typed.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn asked(win: Win, key: access::Key, what: Asked) {
+    if held(win) {
+        return;
+    }
+    let Some(Some((x, y))) = with_app(|a| a.asked(key, what)) else { return after(win) };
+    let free = |a: &mut App| !a.tools.holding() && a.drag.is_none();
+    if with_app(|a| free(a) && (a.on_bar_press(x, y) || a.on_button_press(x, y) || a.on_arrow_press(x, y))) == Some(true) {
+        released(win, x, y, true, Mods::default());
+    }
 }
 
 /// The screens have changed (one came or went, a new resolution).
@@ -338,14 +377,17 @@ pub(super) fn cursor() -> Option<Cursor> {
     with_app(|a| a.cursor()).flatten()
 }
 
-/// Files were dropped on the window: the first is opened.
+/// Files were dropped on the window. One is opened whatever its name is; of several,
+/// the first with the name of a picture that opens (folder::READ_EXTS), if any has one.
 pub(super) fn dropped(files: Vec<PathBuf>) {
     #[cfg(any(test, unix))]
     let Some(files) = super::asked::dropped(files) else { return };
     if with_app(|a| a.win).is_some_and(|win| tools(win, &mut |a| a.tools_drop(&files))) {
         return;
     }
-    if let Some(first) = files.into_iter().next() {
+    let picture = |f: &PathBuf| super::folder::READ_EXTS.contains(&dfv_engine::sniff::extension(f).as_str());
+    let first = files.iter().position(picture).unwrap_or(0);
+    if let Some(first) = files.into_iter().nth(first) {
         with_app(|a| a.open_path(first, Trigger::Drop));
     }
 }
@@ -363,10 +405,25 @@ pub(super) fn key(win: Win, key: Key, mods: Mods, repeat: bool) -> bool {
     if held(win) {
         return key == Key::Escape && !repeat && super::asked::give_up(win);
     }
+    let ctrl = mods.ctrl;
+    if ctrl || mods.shift {
+        // Another page of the file: first, as PgUp and PgDn go to other files
+        // wherever the keyboard is. (Home and End are for what is typed in the panel.)
+        let turn = match key {
+            Key::PageUp => Some(Turn::Back),
+            Key::PageDown => Some(Turn::On),
+            Key::Home if ctrl => Some(Turn::First),
+            Key::End if ctrl => Some(Turn::Last),
+            _ => None,
+        };
+        let ends = matches!(key, Key::Home | Key::End);
+        if turn.is_some_and(|t| with_app(|a| !a.tools.popup() && !(ends && a.tools.keys.is_some()) && a.turn_page(t)) == Some(true)) {
+            return true;
+        }
+    }
     if tools(win, &mut |a| a.tools_key(key, mods, repeat)) {
         return true;
     }
-    let ctrl = mods.ctrl;
     match key {
         // PgDn / PgUp, held too: each press asks; only the newest is opened.
         Key::PageDown | Key::PageUp => {
@@ -474,8 +531,7 @@ fn ask(win: Win, question: &Ask) -> Answer {
 
 /// `choose_image` (deep_field_viewer.py:1823-1832): which picture to open,
 /// starting in `folder`: `Images (*.ext ...)` with every extension of
-/// `READ_EXTS` (Python's less the kinds this version drops, PHASE5_DESIGN
-/// 4.10), then `All files (*.*)`.
+/// `READ_EXTS`, then `All files (*.*)`.
 fn which_image(folder: std::path::PathBuf) -> Ask {
     let patterns: Vec<String> = READ_EXTS.iter().map(|e| format!("*{e}")).collect();
     let images = Filter { label: words::open_filter(&patterns.join(" ")), patterns };
@@ -606,6 +662,60 @@ mod tests {
             assert_ne!(v.colour_at(MIDDLE.0, MIDDLE.1), RED, "{name}");
         }
         assert!(v.win.seen(|s| s.asked.is_empty()), "no box");
+        v.end(dir);
+    }
+
+    /// A folder with a picture of each kind that opens is paged through whole (P6-F4),
+    /// and files beside them that don't open are passed over.
+    #[test]
+    fn a_folder_of_every_kind() {
+        use dfv_engine::kinds::KINDS;
+        let dir = pictures("kinds", &[]);
+        let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/fixtures");
+        let made: Vec<String> = ["", "more/"].iter().flat_map(|sub| std::fs::read_dir(from.join(sub)).unwrap().map(move |e| format!("{sub}{}", e.unwrap().file_name().into_string().unwrap()))).collect();
+        let heic = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dfv-bench-data/corpus/open/photo_heic/photo.heic");
+        let mut names = Vec::new();
+        for k in KINDS.iter().filter(|k| k.ready()) {
+            let name = format!("{}{}", k.key, k.exts[0]);
+            let to = dir.join(&name);
+            // The smallest fixture that opens as this kind.
+            let mut all: Vec<_> = made.iter().filter(|n| k.exts.contains(&dfv_engine::sniff::extension(std::path::Path::new(n)).as_str())).map(|n| from.join(n)).collect();
+            all.sort_by_key(|p| std::fs::metadata(p).unwrap().len());
+            all.extend((k.key == "heif").then_some(heic.clone()));
+            let opens = |p: &std::path::PathBuf| {
+                let store = dfv_engine::Store::open(p, dfv_engine::Budget::now()).ok()?;
+                (store.header().kind.as_str() == k.key && store.load(&store.frame().ok()?).is_ok()).then_some(())
+            };
+            match all.iter().find(|p| p.exists() && opens(p).is_some()) {
+                Some(p) => _ = std::fs::copy(p, &to).unwrap(),
+                None if k.key == "raw" => std::fs::write(&to, crate::viewer::raw_tests::raw((600, 400), (600, 400))).unwrap(),
+                None if k.key == "svg" => {
+                    std::fs::write(&to, "<svg xmlns='http://www.w3.org/2000/svg' width='90' height='60'><rect width='50' height='60' fill='#406080'/></svg>").unwrap();
+                }
+                // (No fixture is made of it, and the benchmark's picture isn't on every machine.)
+                None if k.key == "heif" => {
+                    eprintln!("no HEIC here");
+                    continue;
+                }
+                None => panic!("no picture of {}", k.key),
+            }
+            names.push(name);
+        }
+        for name in ["a.txt", "b.zip", "notes", "z.docx"] {
+            std::fs::write(dir.join(name), b"no picture").unwrap();
+        }
+        names.sort_by_key(|n| n.to_lowercase());
+        eprintln!("{} kinds: {}", names.len(), names.join(" "));
+        let v = Viewer::open(Some(dir.join(&names[0])), (900, 641));
+        v.until_shown(&names[0]);
+        for name in names[1..].iter().chain(&names[..1]) {
+            assert!(key(v.win, Key::PageDown, NONE, false));
+            v.until_shown(name);
+        }
+        assert!(v.win.seen(|s| s.asked.is_empty()), "no box");
+        // Of several files dropped, the first that has a picture's name.
+        super::dropped(vec![dir.join("a.txt"), dir.join(&names[3]), dir.join(&names[1])]);
+        v.until_shown(&names[3]);
         v.end(dir);
     }
 
@@ -740,13 +850,10 @@ mod tests {
         assert_eq!(v.win.seen(|s| s.modal), Some(true), "known to the viewer meanwhile");
         assert_eq!((title.as_str(), folder), ("Open image", &dir));
         let [images, all] = &filters[..] else { panic!("{filters:?}") };
-        assert!(images.label.starts_with("Images (*.tif *.tiff *.btf ") && images.label.ends_with(" *.x3f)"), "{images:?}");
-        assert_eq!((images.patterns.len(), READ_EXTS.len()), (80, 80));
+        assert!(images.label.starts_with("Images (*.jpg *.jpeg *.jpe "), "{images:?}");
+        assert_eq!(images.patterns.len(), READ_EXTS.len());
         assert_eq!(images.label, format!("Images ({})", images.patterns.join(" ")));
-        for dropped in ["*.jls"] {
-            assert!(!images.patterns.iter().any(|e| e == dropped), "{dropped}");
-        }
-        assert!(images.patterns.iter().any(|e| e == "*.jp2"), "JPEG 2000 waits on 9.C1, not dropped");
+        assert!(["*.tif", "*.jp2", "*.mpo", "*.wbmp"].iter().all(|ext| images.patterns.iter().any(|e| e == ext)), "{images:?}");
         assert_eq!((all.label.as_str(), &all.patterns[..]), ("All files (*.*)", &["*.*".to_string()][..]));
         // Cancelled: nothing changed. Answered: opened.
         assert!(v.app(|a| a.pending_path.is_none() && !a.modal));
@@ -1021,8 +1128,12 @@ mod tests {
         assert!(v.app(|a| a.pending_path.is_none()), "no click");
         pressed(win, ax, ay, true, NONE);
         released(win, ax, ay, true, NONE);
-        v.until_shown("2.tif");
         assert!(timer_runs(win, REST_TIMER));
+        v.until_shown("2.tif");
+        // (They may be gone by now, on a busy PC: they rest after 1.5 s.)
+        moved(win, x, y, false, NONE);
+        moved(win, ax, ay, false, NONE);
+        assert!(timer_runs(win, REST_TIMER) && v.app(|a| a.arrow_hot.is_some()));
         left();
         assert!(v.app(|a| a.arrow_hot.is_none() && !a.in_canvas_last));
         assert!(!timer_runs(win, REST_TIMER));

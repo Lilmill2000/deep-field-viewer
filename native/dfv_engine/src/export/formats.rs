@@ -11,6 +11,7 @@
 use std::path::Path;
 
 use super::extra;
+use super::rich::Given;
 use crate::error::Error;
 use crate::text::{round_half_even, size_words, thousands};
 use crate::RAM_SHARE;
@@ -66,7 +67,7 @@ impl SaveFormat {
         const MB: f64 = 1e6;
         let n = threads as f64;
         match self.key {
-            "jxl" => jxl_memory(raw, lossless, threads),
+            "jxl" => jxl_memory(raw, false, lossless, threads),
             "webp" => webp_memory(raw, lossless, threads),
             // (Of a square one: `working_memory_of` knows better.)
             "avif" => avif_memory((raw / 3.0).sqrt(), (raw / 3.0).sqrt(), lossless, threads),
@@ -105,6 +106,20 @@ impl SaveFormat {
             _ => self.working_memory(raw, lossless, threads),
         }
     }
+
+    /// The same for the pixels of the rich road (PHASE6_DESIGN 6.3, note of P6-E6).
+    pub fn working_memory_rich(&self, px: Given, lossless: bool, threads: usize) -> f64 {
+        let (as_rgb, wide) = (3.0 * px.pixels(), px.bits > 8);
+        let more = |plain: f64, times: f64| plain * if wide { times } else { 1.0 };
+        match self.key {
+            // (Without loss libwebp has 4 bytes a pixel in any case, and so it packs opacity.)
+            "webp" if lossless || !px.alpha => webp_memory(as_rgb, lossless, threads),
+            "webp" => webp_memory(as_rgb, true, threads).max(webp_memory(as_rgb, false, threads) + px.pixels()),
+            "avif" => more(avif_memory(px.width.into(), px.height.into(), lossless, threads), 1.46) + if px.alpha { px.bytes() / 8.0 } else { 0.0 },
+            "jxl" => jxl_memory(px.bytes(), px.alpha, lossless, threads),
+            _ => self.working_memory(px.bytes(), lossless, threads),
+        }
+    }
 }
 
 /// `working_memory` for OpenEXR, `w` pixels wide: two blocks a thread, each with
@@ -119,16 +134,17 @@ fn exr_memory(w: f64, raw: f64, threads: usize) -> f64 {
 /// 2048 pixels at a time, so that a small picture takes many times its size
 /// and a large one hardly more than a middling one. (The most measured, of a
 /// photo and of noise, to within 2%; long thin pictures take much less.)
-fn jxl_memory(raw: f64, lossless: bool, threads: usize) -> f64 {
+/// (An opacity beside the colours: 1.2 and 1.11 times what grows with them.)
+fn jxl_memory(raw: f64, alpha: bool, lossless: bool, threads: usize) -> f64 {
     const MB: f64 = 1e6;
     let threads = threads as f64;
     // (604 megapixels, measured on 2 threads with P6-E1: 591 and 767 MB. From 100
     // on, what is packed without loss is no longer held: `jxl::HOLD`.)
     let large = 0.18 * (raw - 300.0 * MB).max(0.0);
     if lossless {
-        10.0 * MB + (22.0 * raw).min(260.0 * MB) + 0.6 * raw.min(300.0 * MB) + large + 3.0 * MB * threads
+        10.0 * MB + (22.0 * raw).min(if alpha { 312.0 } else { 260.0 } * MB) + 0.6 * raw.min(300.0 * MB) + large + 3.0 * MB * threads
     } else {
-        15.0 * MB + (40.0 * raw).min(415.0 * MB) + large + 4.0 * MB * threads
+        15.0 * MB + (40.0 * raw).min(if alpha { 460.0 } else { 415.0 } * MB) + large + 4.0 * MB * threads
     }
 }
 
@@ -320,7 +336,7 @@ pub const EXT_TO_KEY: [(&str, &str); 25] = [
 ];
 
 /// More names for what `SAVE` and `extra::MORE` write.
-const MORE_EXTS: [(&str, &str); 4] = [(".heif", "heic"), (".pnm", "ppm"), (".dib", "bmp"), (".apng", "png")];
+pub const MORE_EXTS: [(&str, &str); 4] = [(".heif", "heic"), (".pnm", "ppm"), (".dib", "bmp"), (".apng", "png")];
 
 /// Formats libvips writes a strip at a time, however big (formats.py:2331).
 pub const STREAMED: [&str; 3] = ["tiff", "png", "jpeg"];

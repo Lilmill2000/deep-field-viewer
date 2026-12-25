@@ -39,5 +39,5 @@ pub(crate) fn samples(data: &[u8], out: &mut [u8], channels: usize, raw: Raw, mo
         return Err(no_memory());
     }
     let reader = Reader::open(stream, comps.len(), most, workers, cancel).map_err(trouble)?;
-    super::decode(reader, &said, look, out, cancel, workers, &NoRows).map(|warning| warning.is_none().then_some(()))
+    super::decode(reader, &said, look, super::Target::Frame(out), &crate::store::Opaque::default(), cancel, workers, &NoRows).map(|warning| warning.is_none().then_some(()))
 }

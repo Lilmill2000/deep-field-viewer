@@ -708,6 +708,9 @@ impl VipsTiff {
             spec: self.spec,
             told: Told::default(),
         };
+        if let Colours::Inks(inks) = &self.model.colours {
+            inks.ready(workers, cancel)?;
+        }
         let (w, h) = (self.width as usize, self.height as usize);
         let rows_of = |r: usize| (self.seg_h as usize).min(h - r * self.seg_h as usize);
         let chunks = h.div_ceil(self.seg_h as usize);

@@ -466,3 +466,19 @@ fn measure_the_redraw() {
     }
     v.end(dir);
 }
+
+/// How long until the picture named by DFV_FILE is there and drawn in a 4K
+/// window that is held in memory. One a process: `-- --ignored measure_an_opening
+/// --nocapture`, with DFV_WORKERS as it is to be measured.
+#[test]
+#[ignore = "a measurement: run it in fresh processes"]
+fn measure_an_opening() {
+    let file = std::path::PathBuf::from(std::env::var_os("DFV_FILE").expect("DFV_FILE"));
+    let name = file.file_name().unwrap().to_str().unwrap().to_string();
+    let t = std::time::Instant::now();
+    let v = Viewer::open_at(Some(file), (3840, 2080), 96);
+    v.until("the first of it", |a| a.after_first_done);
+    let first = t.elapsed().as_secs_f64() * 1e3;
+    v.until_shown(&name);
+    println!("first {first:.1} ms, all {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+}

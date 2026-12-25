@@ -1,7 +1,7 @@
-//! The order in which Linux and macOS page through a folder: Explorer's, by
-//! a rule of our own (neither system has one for it, and two PCs would show
-//! one folder in two orders). It is `StrCmpLogicalW`'s on an English Windows,
-//! which the test at the end asks:
+//! The order of a folder's names on every system: Explorer's, by a rule of
+//! our own (`key`; Linux and macOS have none for it, and two PCs would show one
+//! folder in two orders). It is `StrCmpLogicalW`'s on an English Windows,
+//! which the tests at the end ask:
 //!
 //! - signs before digits before letters, Latin before Greek before Cyrillic;
 //!   capitals count like small letters;
@@ -17,7 +17,14 @@
 //! Vietnamese's are in), digits of other scripts by their value. So it is
 //! where Windows is set to a language that has its own order (`ä` after `z`
 //! in Swedish).
+//!
+//! **On Windows** (P6-F22) a folder is therefore ordered by Windows' own keys
+//! (`system`), as Explorer there shows it, unless all its names are plain ASCII and the
+//! language is ordered as English is: then `key` gives the same in a fraction of the
+//! time. One folder is always ordered by one of the two. Where Explorer is told to take
+//! digits one by one (`Digits`), so do we: `IMG_10` before `IMG_9`.
 
+use std::cmp::Ordering;
 use std::sync::OnceLock;
 
 /// The signs, in order.
@@ -166,6 +173,14 @@ fn weights() -> &'static [Weight] {
     })
 }
 
+// The parts of a key. (Every kind is above the end of a part.)
+const END: u8 = 1;
+const SIGN: u8 = 2;
+const OTHER_SIGN: u8 = 3;
+const NUMBER: u8 = 4;
+const LETTER: u8 = 5;
+const OTHER: u8 = 6;
+
 /// The most digits Windows reads as one number, zeros in front among them; the
 /// next are one of their own.
 const DIGITS: usize = 19;
@@ -177,14 +192,12 @@ const DIGITS: usize = 19;
 /// which is above every end of a part, and what tells it from others of its kind.
 /// Then the accents, a byte for each of those, then the light signs with their places.
 pub fn key(name: &str) -> Vec<u8> {
-    const END: u8 = 1;
-    const SIGN: u8 = 2;
-    const OTHER_SIGN: u8 = 3;
-    const NUMBER: u8 = 4;
-    const LETTER: u8 = 5;
-    const OTHER: u8 = 6;
-    let all = weights();
     let mut key = Vec::with_capacity(name.len() * 3 + 8);
+    if plain(name) {
+        plain_key(name, &mut key);
+        return key;
+    }
+    let all = weights();
     let mut accents: Vec<u8> = Vec::with_capacity(name.len());
     let mut light: Vec<u8> = Vec::new();
     let mut rest = name.chars().flat_map(char::to_lowercase).peekable();
@@ -232,8 +245,7 @@ pub fn key(name: &str) -> Vec<u8> {
                     *a = a.saturating_add(more);
                 }
             }
-            // (The one that comes sooner counts more.)
-            Weight::Light(at) => light.extend([u8::MAX - (key.len() / 256) as u8, u8::MAX - (key.len() % 256) as u8, at]),
+            Weight::Light(at) => light.extend(light_at(key.len(), at)),
             Weight::Unknown => {
                 let sign = (c as u32) < 0x3000 && !c.is_alphanumeric();
                 key.push(if sign { OTHER_SIGN } else { OTHER });
@@ -250,6 +262,313 @@ pub fn key(name: &str) -> Vec<u8> {
     key.push(END);
     key.extend(light);
     key
+}
+
+/// The light sign number `at` with its place: the one that comes sooner counts more.
+fn light_at(place: usize, at: u8) -> [u8; 3] {
+    [u8::MAX - (place / 256) as u8, u8::MAX - (place % 256) as u8, at]
+}
+
+/// Nothing but ASCII that can be seen.
+fn plain(name: &str) -> bool {
+    name.bytes().all(|b| (b' '..=b'~').contains(&b))
+}
+
+/// `key` of a `plain` name, as nearly all are, put behind `key`: the same in a
+/// quarter of the time (a folder of 20,000 is waited for).
+fn plain_key(name: &str, key: &mut Vec<u8>) {
+    /// The two bytes of each; a light sign has 0 and its number.
+    static ALL: OnceLock<[[u8; 2]; 128]> = OnceLock::new();
+    let all = ALL.get_or_init(|| {
+        std::array::from_fn(|c| match weights()[(c as u8).to_ascii_lowercase() as usize] {
+            Weight::Sign(at) => [SIGN, at],
+            Weight::Letter(at, _) => [LETTER, at],
+            Weight::Light(at) => [0, at],
+            _ => [0, 0],
+        })
+    });
+    let name = name.as_bytes();
+    let from = key.len();
+    let mut light: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < name.len() {
+        if !name[i].is_ascii_digit() {
+            match all[(name[i] & 127) as usize] {
+                [0, at] => light.extend(light_at(key.len() - from, at)),
+                two => key.extend(two),
+            }
+            i += 1;
+            continue;
+        }
+        let digits = name[i..].iter().take(DIGITS).take_while(|b| b.is_ascii_digit()).count();
+        let zeros = name[i..i + digits].iter().take_while(|b| **b == b'0').count();
+        key.extend([NUMBER, (digits - zeros) as u8]);
+        key.extend(&name[i + zeros..i + digits]);
+        key.push(u8::MAX - zeros as u8);
+        i += digits;
+    }
+    key.extend([END, END]);
+    key.extend(light);
+}
+
+/// How the digits in a name are read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Digits {
+    /// Together, by their value: `9` before `10`.
+    Numbers,
+    /// Like letters: `10` before `9`. So Explorer has them where the policy "Turn
+    /// off numerical sorting in File Explorer" is on.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    OneByOne,
+}
+
+impl Digits {
+    /// As Explorer on this PC reads them, asked once: the first time names are ordered.
+    fn explorers() -> Digits {
+        #[cfg(windows)]
+        return system::explorers_digits();
+        #[cfg(not(windows))]
+        Digits::Numbers
+    }
+}
+
+/// What the names of a folder are sorted by, one behind the other.
+#[derive(Default)]
+struct Keys {
+    all: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl Keys {
+    fn of<'a>(names: impl Iterator<Item = &'a str> + Clone, _digits: Digits) -> Keys {
+        #[cfg(windows)]
+        if _digits == Digits::OneByOne || !(names.clone().all(plain) && system::has_our_order()) {
+            if let Some(keys) = Keys::of_system(&names.clone().collect::<Vec<_>>(), _digits) {
+                return keys;
+            }
+        }
+        let mut keys = Keys::default();
+        for name in names {
+            if plain(name) {
+                plain_key(name, &mut keys.all);
+            } else {
+                keys.all.extend(key(name));
+            }
+            keys.ends.push(keys.all.len());
+        }
+        keys
+    }
+
+    /// By Windows' own order. 20,000 keys take it 5 ms: a big folder's are made by
+    /// up to four threads.
+    #[cfg(windows)]
+    fn of_system(names: &[&str], digits: Digits) -> Option<Keys> {
+        const ALONE: usize = 2048;
+        let some = |names: &[&str]| {
+            let mut keys = Keys::default();
+            for name in names {
+                system::key(name, digits, &mut keys.all)?;
+                keys.ends.push(keys.all.len());
+            }
+            Some(keys)
+        };
+        let threads = dfv_engine::worker_count().min(4).min(names.len() / ALONE);
+        if threads < 2 {
+            return some(names);
+        }
+        let mut parts = names.chunks(names.len().div_ceil(threads));
+        let mine = parts.next()?;
+        std::thread::scope(|s| {
+            // (Where no thread can be made, it is done here.)
+            let others: Vec<_> = parts.map(|part| (part, std::thread::Builder::new().spawn_scoped(s, move || some(part)))).collect();
+            let mut keys = some(mine)?;
+            for (part, other) in others {
+                let more = match other {
+                    Ok(thread) => thread.join().ok()??,
+                    Err(_) => some(part)?,
+                };
+                let from = keys.all.len();
+                keys.all.extend(more.all);
+                keys.ends.extend(more.ends.iter().map(|end| from + end));
+            }
+            Some(keys)
+        })
+    }
+
+    fn get(&self, i: usize) -> &[u8] {
+        &self.all[i.checked_sub(1).map_or(0, |i| self.ends[i])..self.ends[i]]
+    }
+}
+
+/// The numbers of `names`, those of one folder, in their order; `same` decides between two
+/// that differ only in capitals.
+pub fn in_order<'a>(names: impl Iterator<Item = &'a str> + Clone, same: impl Fn(usize, usize) -> Ordering) -> Vec<usize> {
+    in_order_of(names, Digits::explorers(), same)
+}
+
+fn in_order_of<'a>(names: impl Iterator<Item = &'a str> + Clone, digits: Digits, same: impl Fn(usize, usize) -> Ordering) -> Vec<usize> {
+    let keys = Keys::of(names, digits);
+    // Most folders' names begin alike ("Holiday 2026 ("): the 16 bytes after that tell
+    // nearly all of them apart, and stand here side by side.
+    let n = keys.ends.len();
+    let first = if n > 0 { keys.get(0) } else { &[] };
+    let alike = (1..n).fold(first.len(), |l, i| first[..l].iter().zip(keys.get(i)).take_while(|(a, b)| a == b).count());
+    let head = |i: usize| {
+        let after = &keys.get(i)[alike..];
+        let mut head = [0; 16];
+        let l = after.len().min(16);
+        head[..l].copy_from_slice(&after[..l]);
+        u128::from_be_bytes(head)
+    };
+    let mut all: Vec<(u128, usize)> = (0..n).map(|i| (head(i), i)).collect();
+    all.sort_unstable_by(|&(x, a), &(y, b)| x.cmp(&y).then_with(|| keys.get(a).cmp(keys.get(b))).then_with(|| same(a, b)));
+    all.into_iter().map(|(_, i)| i).collect()
+}
+
+/// `a` against `b` as Explorer has them; those that differ only in capitals
+/// by their characters.
+#[cfg(windows)]
+pub fn compare(a: &str, b: &str) -> Ordering {
+    compare_of(a, b, Digits::explorers())
+}
+
+#[cfg(windows)]
+fn compare_of(a: &str, b: &str, digits: Digits) -> Ordering {
+    system::compare(a, b, digits).then_with(|| a.cmp(b))
+}
+
+/// Windows' own order. `StrCmpLogicalW` is `CompareStringEx` with these flags
+/// (the test holds the two together); it would do, but takes three times as long for
+/// a folder as the keys do, and where it goes round in a circle no sort
+/// can use it. (kernel32 is there anyway: nothing more is loaded.)
+#[cfg(windows)]
+mod system {
+    use std::cmp::Ordering;
+    use std::ptr::null;
+    use std::sync::OnceLock;
+
+    use super::Digits;
+    use crate::viewer::lazy::Lib;
+
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    extern "system" {
+        fn CompareStringEx(locale: *const u16, flags: u32, a: *const u16, a_len: i32, b: *const u16, b_len: i32, version: *const u8, reserved: *const u8, param: isize) -> i32;
+        fn LCMapStringEx(locale: *const u16, flags: u32, from: *const u16, len: i32, to: *mut u8, room: i32, version: *const u8, reserved: *const u8, param: isize) -> i32;
+        fn GetNLSVersionEx(function: u32, locale: *const u16, version: *mut NlsVersion) -> i32;
+    }
+
+    const IGNORE_CASE: u32 = 0x1;
+    const DIGITS_AS_NUMBERS: u32 = 0x8;
+    const SORT_KEY: u32 = 0x400;
+    const COMPARE_STRING: u32 = 1;
+
+    fn flags(digits: Digits) -> u32 {
+        match digits {
+            Digits::Numbers => IGNORE_CASE | DIGITS_AS_NUMBERS,
+            Digits::OneByOne => IGNORE_CASE,
+        }
+    }
+
+    /// Explorer's policy `NoStrCmpLogical`. (`StrCmpLogicalW` itself doesn't look at it.)
+    pub fn explorers_digits() -> Digits {
+        static FOUND: OnceLock<Digits> = OnceLock::new();
+        *FOUND.get_or_init(|| by_policy(policy))
+    }
+
+    /// The PC's word goes before the user's, as in Explorer's other policies.
+    pub fn by_policy(policy: impl Fn(isize) -> Option<u32>) -> Digits {
+        const OF_THE_USER: isize = 0x8000_0001u32 as i32 as isize; // HKEY_CURRENT_USER
+        const OF_THE_PC: isize = 0x8000_0002u32 as i32 as isize; // HKEY_LOCAL_MACHINE
+        match policy(OF_THE_PC).or_else(|| policy(OF_THE_USER)) {
+            None | Some(0) => Digits::Numbers,
+            Some(_) => Digits::OneByOne,
+        }
+    }
+
+    fn policy(root: isize) -> Option<u32> {
+        number(root, r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "NoStrCmpLogical")
+    }
+
+    /// A number in the registry. (advapi32 isn't there at start-up: it is loaded here.)
+    pub fn number(root: isize, key: &str, name: &str) -> Option<u32> {
+        static ADVAPI32: Lib = Lib::new("advapi32.dll");
+        type RegGetValueW = unsafe extern "system" fn(isize, *const u16, *const u16, u32, *mut u32, *mut u32, *mut u32) -> i32;
+        const ONLY_A_DWORD: u32 = 0x10;
+        let get = ADVAPI32.proc(b"RegGetValueW\0")?;
+        let [key, name] = [key, name].map(|s| s.encode_utf16().chain([0]).collect::<Vec<u16>>());
+        let (mut value, mut size) = (0u32, 4u32);
+        // SAFETY: the function's documented form; two texts that end in a zero, and a
+        // number with its size.
+        let failed = unsafe {
+            let get: RegGetValueW = std::mem::transmute(get);
+            get(root, key.as_ptr(), name.as_ptr(), ONLY_A_DWORD, std::ptr::null_mut(), &mut value, &mut size)
+        };
+        (failed == 0).then_some(value)
+    }
+
+    /// `NLSVERSIONINFOEX`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct NlsVersion {
+        size: u32,
+        version: u32,
+        defined: u32,
+        locale: u32,
+        /// Which order it is: many languages have the same.
+        order: [u32; 4],
+    }
+
+    fn order_of(locale: *const u16) -> Option<[u32; 4]> {
+        let mut v = NlsVersion { size: size_of::<NlsVersion>() as u32, ..Default::default() };
+        // SAFETY: a name that ends in a zero (none: the user's), and the structure with its size.
+        (unsafe { GetNLSVersionEx(COMPARE_STRING, locale, &mut v) } != 0).then_some(v.order)
+    }
+
+    /// Whether the user's language is ordered as English is (German, Italian and
+    /// some 590 of Windows' 930 are): then `super::key` holds.
+    pub fn has_our_order() -> bool {
+        let english: Vec<u16> = "en-US\0".encode_utf16().collect();
+        order_of(null()).is_some_and(|o| Some(o) == order_of(english.as_ptr()))
+    }
+
+    pub fn compare(a: &str, b: &str, digits: Digits) -> Ordering {
+        let [a, b] = [a, b].map(|s| s.encode_utf16().collect::<Vec<u16>>());
+        // SAFETY: two texts with their lengths; no locale is the user's.
+        let c = unsafe { CompareStringEx(null(), flags(digits), a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, null(), null(), 0) };
+        // (1 less, 2 equal, 3 greater.)
+        c.cmp(&2)
+    }
+
+    /// The key of `name`, put behind `to`. None: Windows has none for it.
+    pub fn key(name: &str, digits: Digits, to: &mut Vec<u8>) -> Option<()> {
+        // (No name on a disk has more than 255; a longer one is asked for all the same.)
+        let mut short = [0u16; 256];
+        let long: Vec<u16>;
+        let mut n = 0;
+        let mut wide = name.encode_utf16();
+        for (to, c) in short.iter_mut().zip(&mut wide) {
+            *to = c;
+            n += 1;
+        }
+        let wide = if wide.next().is_none() { &short[..n] } else {
+            long = name.encode_utf16().collect();
+            &long[..]
+        };
+        let from = to.len();
+        let mut room = 12 * wide.len() + 64;
+        for _ in 0..2 {
+            to.resize(from + room, 0);
+            let key = &mut to[from..];
+            // SAFETY: a text and room for its key, each with its length.
+            let n = unsafe { LCMapStringEx(null(), SORT_KEY | flags(digits), wide.as_ptr(), wide.len() as i32, key.as_mut_ptr(), key.len() as i32, null(), null(), 0) };
+            if n > 0 {
+                to.truncate(from + n as usize);
+                return Some(());
+            }
+            room *= 16;
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -280,6 +599,21 @@ mod tests {
         assert_eq!(key(""), key("\u{ad}"));
     }
 
+    /// A whole folder's order is that of its names' keys, whatever they begin
+    /// with and wherever they end.
+    #[test]
+    fn a_folder_is_sorted_by_its_keys() {
+        assert!(in_order([].into_iter(), |_, _| unreachable!()).is_empty());
+        for begin in ["", "IMG_", "Holiday 2026 (", "a much longer name than sixteen bytes "] {
+            let mut names: Vec<String> = (0..300).map(|i| format!("{begin}{}{}", i * 7919 % 331, ["", ".jpg", ".JPG", "-b.jpg"][i % 4])).collect();
+            names.extend([begin.into(), format!("{begin}{}", "x".repeat(40)), format!("{begin}{}y", "x".repeat(40)), begin.to_uppercase()]);
+            let ours = in_order(names.iter().map(|n| n.as_str()), |a, b| names[a].cmp(&names[b]));
+            let mut want: Vec<usize> = (0..names.len()).collect();
+            want.sort_by_key(|&i| (key(&names[i]), names[i].clone()));
+            assert_eq!(ours.iter().map(|&i| &names[i]).collect::<Vec<_>>(), want.iter().map(|&i| &names[i]).collect::<Vec<_>>());
+        }
+    }
+
     /// Every character of the tables is there once, and below `KNOWN`.
     #[test]
     fn the_tables_hold_together() {
@@ -299,7 +633,22 @@ mod tests {
     #[cfg(windows)]
     mod windows {
         use super::super::*;
-        use std::cmp::Ordering;
+
+        /// A big folder's keys are made in parts, and are the same.
+        #[test]
+        fn a_big_folder_by_windows_own_keys() {
+            for n in [0, 1, 4095, 4096, 4097, 9_001] {
+                let names: Vec<String> = (0..n).map(|i| format!("\u{306d}{}.jpg", i * 7919 % 9973)).collect();
+                let names: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+                let keys = Keys::of(names.iter().copied(), Digits::Numbers);
+                assert_eq!(keys.ends.len(), n);
+                for (i, name) in names.iter().enumerate() {
+                    let mut one = Vec::new();
+                    system::key(name, Digits::Numbers, &mut one).unwrap();
+                    assert_eq!(keys.get(i), one, "{name}");
+                }
+            }
+        }
 
         #[link(name = "shlwapi", kind = "raw-dylib")]
         extern "system" {
@@ -315,6 +664,19 @@ mod tests {
         /// (Another language's Windows has another order, which is right there.)
         fn english() -> bool {
             theirs("ä", "z").is_lt() && theirs("ch", "d").is_lt() && theirs("ñ", "nz").is_lt() && theirs("i", "ı").is_lt()
+        }
+
+        /// Whether the tables have all of `name`, and no `¼½¾¹²³` is in it, for which
+        /// Windows' order goes round in a circle, nor an accent that is a character of its own.
+        fn known(name: &str) -> bool {
+            let all = weights();
+            let circle = |at: u8| at < 6; // the first of `LETTERS`
+            plain(name)
+                || name.chars().flat_map(char::to_lowercase).all(|c| match all.get(c as usize) {
+                    None | Some(Weight::Unknown | Weight::Mark(_)) => c.is_ascii_digit(),
+                    Some(Weight::Letter(at, _)) => !circle(*at),
+                    Some(_) => true,
+                })
         }
 
         struct Random(u64);
@@ -394,9 +756,142 @@ mod tests {
                 let out = differ(&of, pairs, 0x9E37_79B9_7F4A_7C15);
                 assert!(out.is_empty(), "{what}: {} of {pairs}\n{}", out.len(), out[..out.len().min(40)].join("\n"));
             }
-            for (a, b) in [("²", "3"), ("3", "10"), ("10", "²")] {
+            for (a, b) in [("²", "3"), ("3", "10"), ("10", "²"), ("⚃", "5"), ("5", "10"), ("10", "⚃")] {
                 assert_eq!(theirs(a, b), Ordering::Less, "{a} {b}: the circle");
             }
+        }
+
+        /// Pairs as a folder of the two orders them, against `StrCmpLogicalW`,
+        /// whatever the language of this Windows: those that it puts the other way round.
+        fn folders_differ(of: &[char], pairs: usize, seed: u64) -> Vec<String> {
+            let mut r = Random(seed);
+            let ascii: Vec<char> = (' '..='~').collect();
+            let one = |r: &mut Random| {
+                let from = if r.below(2) == 0 { &ascii[..] } else { of };
+                from[r.below(from.len())]
+            };
+            let mut out = Vec::new();
+            for _ in 0..pairs {
+                let longest = [4, 9, 24, 60][r.below(4)];
+                let name = |r: &mut Random| (0..1 + r.below(longest)).map(|_| one(r)).collect::<Vec<char>>();
+                let a = name(&mut r);
+                let mut b = if r.below(2) == 0 { name(&mut r) } else { a.clone() };
+                for _ in 0..r.below(3) {
+                    let at = r.below(b.len());
+                    match r.below(3) {
+                        0 => b.insert(at, one(&mut r)),
+                        1 => b[at] = one(&mut r),
+                        _ if b.len() > 1 => drop(b.remove(at)),
+                        _ => {}
+                    }
+                }
+                let (a, b): (String, String) = (a.into_iter().collect(), b.into_iter().collect());
+                let k = Keys::of([a.as_str(), b.as_str()].into_iter(), Digits::Numbers);
+                let (ours, theirs) = (k.get(0).cmp(k.get(1)), theirs(&a, &b));
+                assert_eq!(system::compare(&a, &b, Digits::Numbers), theirs, "{a:?} {b:?}: Windows itself");
+                if ours != theirs {
+                    out.push(format!("{a:?} {b:?}: {ours:?}, Windows {theirs:?}"));
+                }
+            }
+            out
+        }
+
+        /// F22's mark: 100,000 pairs of each kind of name, in this Windows' own language.
+        /// (Left out: signs with a number's value that no number is made of, `²`, `½` and the
+        /// dice, which Windows has in a circle; what Unicode has no use for; the two kana
+        /// that stand for two; accents by themselves in scripts beyond our tables.)
+        #[test]
+        fn a_folder_is_in_explorers_order() {
+            let range = |of: &[(u32, u32)]| of.iter().flat_map(|&(a, b)| (a..=b).filter_map(char::from_u32)).collect::<Vec<char>>();
+            let known: Vec<char> = range(&[(0x20, 0xffff)]).into_iter().filter(|c| known(c.encode_utf8(&mut [0; 4]))).collect();
+            assert!(known.len() > 600 && known.contains(&'Ệ') && !known.contains(&'²'), "{}", known.len());
+            for (what, of) in [
+                ("digits", "0000001234567899 _-aA".chars().collect()),
+                ("few", "0011299 --''__..aAbBéÉ(".chars().collect()),
+                ("the tables", known),
+                ("Latin, Greek and Cyrillic", range(&[(0xa1, 0xb1), (0xba, 0xbb), (0xbf, 0x1ba), (0x1c4, 0x24f), (0x386, 0x386), (0x388, 0x38a), (0x391, 0x3a1), (0x3a3, 0x3ff), (0x400, 0x481)])),
+                ("Hebrew, Arabic, Hindi, Thai", range(&[(0x5d0, 0x5ea), (0x620, 0x63a), (0x641, 0x64a), (0x660, 0x669), (0x671, 0x6d3), (0x6f0, 0x6f9), (0x905, 0x939), (0x966, 0x96f), (0xe01, 0xe2e), (0xe50, 0xe59)])),
+                ("Chinese, Japanese, Korean", range(&[(0x3041, 0x3094), (0x30a1, 0x30fa), (0x4e00, 0x9fa5), (0xac00, 0xd7a3), (0xff01, 0xff9d)])),
+                ("signs and emoji", range(&[(0x2010, 0x2027), (0x2030, 0x205e), (0x20a0, 0x20bf), (0x2190, 0x22ff), (0x2600, 0x267f), (0x2690, 0x26ff), (0x1f300, 0x1f64f)])),
+            ] {
+                let out = folders_differ(&of, 100_000, 0x9E37_79B9_7F4A_7C15);
+                assert!(out.is_empty(), "{what}: {} of 100,000\n{}", out.len(), out[..out.len().min(40)].join("\n"));
+            }
+        }
+
+        /// Where Explorer's numerical sorting is turned off: Windows' order of plain texts
+        /// (`StrCmpIW`), and the search for a name that isn't there goes by the same.
+        #[test]
+        fn digits_one_by_one() {
+            #[link(name = "shlwapi", kind = "raw-dylib")]
+            extern "system" {
+                fn StrCmpIW(a: *const u16, b: *const u16) -> i32;
+            }
+            let mut names = ["IMG_9.jpg", "IMG_111.jpg", "img_22.jpg", "IMG_3.jpg", "IMG_10.jpg", "IMG_009.jpg", "Éva 2.jpg", "eva 10.jpg"];
+            let by = |names: &[&'static str], digits| {
+                in_order_of(names.iter().copied(), digits, |a, b| names[a].cmp(names[b])).into_iter().map(|i| names[i]).collect::<Vec<_>>()
+            };
+            for _ in 0..2 {
+                let order = by(&names, Digits::OneByOne);
+                assert_eq!(order, ["eva 10.jpg", "Éva 2.jpg", "IMG_009.jpg", "IMG_10.jpg", "IMG_111.jpg", "img_22.jpg", "IMG_3.jpg", "IMG_9.jpg"]);
+                assert!(order.windows(2).all(|two| compare_of(two[0], two[1], Digits::OneByOne).is_lt()));
+                names.reverse();
+            }
+            assert_eq!(by(&["111", "22", "3"], Digits::OneByOne), ["111", "22", "3"]); // the policy's own example
+            assert_eq!(by(&["111", "22", "3"], Digits::Numbers), ["3", "22", "111"]);
+
+            let of: Vec<char> = (' '..='~').chain("0011299--''__éÉöñßжЯねコ日".chars()).collect();
+            let mut r = Random(0x9E37_79B9_7F4A_7C15);
+            for _ in 0..100_000 {
+                let [a, b] = [(); 2].map(|_| (0..1 + r.below(9)).map(|_| of[r.below(of.len())]).collect::<String>());
+                let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+                // SAFETY: two texts that end in a zero.
+                let theirs = unsafe { StrCmpIW(wide(&a).as_ptr(), wide(&b).as_ptr()) }.cmp(&0);
+                let k = Keys::of([a.as_str(), b.as_str()].into_iter(), Digits::OneByOne);
+                assert_eq!((k.get(0).cmp(k.get(1)), system::compare(&a, &b, Digits::OneByOne)), (theirs, theirs), "{a:?} {b:?}");
+            }
+        }
+
+        #[test]
+        fn explorers_policy() {
+            const USER: isize = 0x8000_0001u32 as i32 as isize;
+            for (pc, user, digits) in [
+                (None, None, Digits::Numbers),
+                (None, Some(1), Digits::OneByOne),
+                (Some(1), None, Digits::OneByOne),
+                (Some(0), Some(1), Digits::Numbers),
+                (Some(1), Some(0), Digits::OneByOne),
+            ] {
+                assert_eq!(system::by_policy(|root| if root == USER { user } else { pc }), digits, "{pc:?} {user:?}");
+            }
+            // The registry is read at all: a number every Windows has, and one none has.
+            let pc = 0x8000_0002u32 as i32 as isize;
+            let version = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+            assert!(system::number(pc, version, "CurrentMajorVersionNumber").is_some_and(|v| v >= 10));
+            assert_eq!(system::number(pc, version, "NoSuchNumberDfv"), None);
+            assert_eq!(system::number(pc, version, "CurrentBuild"), None, "a text is no number");
+        }
+
+        /// A folder's names all at once, by our keys and by Windows', which
+        /// has to be asked as soon as one name isn't in the tables.
+        #[test]
+        fn a_name_we_do_not_know_changes_nothing_for_the_others() {
+            if !system::has_our_order() {
+                return eprintln!("this Windows has another language's order: skipped");
+            }
+            let mut names: Vec<&str> = ["IMG_10.jpg", "IMG_9.jpg", "img_009.jpg", "Éva.jpg", "eva 2.jpg", "co-op.jpg", "coop.jpg", "_1.png", "ёж.png", "Ω.png"].into();
+            let sorted = |names: &[&'static str]| {
+                in_order_of(names.iter().copied(), Digits::Numbers, |a, b| names[a].cmp(names[b])).into_iter().map(|i| names[i]).collect::<Vec<_>>()
+            };
+            assert!(names.iter().all(|n| known(n)));
+            let mut ours = names.clone();
+            ours.sort_by_key(|n| (key(n), *n));
+            assert_eq!(ours, ["_1.png", "coop.jpg", "co-op.jpg", "eva 2.jpg", "Éva.jpg", "img_009.jpg", "IMG_9.jpg", "IMG_10.jpg", "Ω.png", "ёж.png"]);
+            names.insert(3, "ねこ.jpg");
+            assert!(!known("ねこ.jpg") && !known("m².jpg") && !known("e\u{301}.jpg"));
+            let theirs = sorted(&names);
+            assert_eq!(theirs.iter().filter(|n| **n != "ねこ.jpg").collect::<Vec<_>>(), ours.iter().collect::<Vec<_>>());
+            assert_eq!(theirs.last(), Some(&"ねこ.jpg"));
         }
     }
 }

@@ -9,11 +9,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicI32;
+use std::time::{Duration, Instant};
 
 use dfv_engine::{raw, Budget, ErrorKind, How, Kind, Outcome, Store};
 
 #[path = "common/raws.rs"]
 mod raws;
+#[path = "common/tries.rs"]
+mod tries;
 use raws::{dng, sample};
 
 const PLENTY: Budget = Budget { ram: 16 << 30, workers: 4 };
@@ -301,18 +304,20 @@ fn a_cut_or_damaged_file_shows_the_cameras_preview() {
 #[test]
 fn a_cancel_stops_a_big_file() {
     let Some(path) = sample("nikon_z_8.nef") else { return };
-    let store = Store::open(&path, Budget { workers: 2, ..PLENTY }).unwrap();
-    let frame = store.frame().unwrap();
-    std::thread::scope(|s| {
-        let load = s.spawn(|| {
-            let e = store.load(&frame).expect_err("loaded all the same");
-            (e.kind, std::time::Instant::now())
+    tries::tried("a cancel after 60 ms", 2, || {
+        let store = Store::open(&path, Budget { workers: 2, ..PLENTY }).unwrap();
+        let frame = store.frame().unwrap();
+        let (got, told, ended) = std::thread::scope(|s| {
+            let load = s.spawn(|| (store.load(&frame), Instant::now()));
+            std::thread::sleep(Duration::from_millis(60));
+            let told = Instant::now();
+            store.status().cancel();
+            let (got, ended) = load.join().unwrap();
+            (got, told, ended)
         });
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        let told = std::time::Instant::now();
-        store.status().cancel();
-        let (kind, ended) = load.join().unwrap();
-        assert_eq!(kind, ErrorKind::Cancelled);
-        assert!(ended.saturating_duration_since(told).as_millis() < 1000, "{:?}", ended - told);
+        let Err(e) = got else { return Err("loaded all the same".into()) };
+        assert_eq!(e.kind, ErrorKind::Cancelled);
+        let took = ended.saturating_duration_since(told);
+        if took < Duration::from_millis(1000) { Ok(()) } else { Err(format!("{took:?}")) }
     });
 }

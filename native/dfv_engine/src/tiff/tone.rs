@@ -442,17 +442,22 @@ fn mtf32(m: f32, x: f32) -> f32 {
 
 /// `sample` on this thread, and nobody stops it.
 fn alone<T>(sample: &[f64], of: impl FnOnce(Passes) -> Result<T, Error>) -> T {
-    Passes::new(&sample, 1, &AtomicI32::new(0)).and_then(of).expect("numbers in memory")
+    by(1, sample, of)
 }
 
-/// `_black_white(sample)`: (black, white) of finite values, at least one.
-pub fn black_white(sample: &[f64]) -> (f64, f64) {
-    alone(sample, |p| p.black_white()).map_or((0.0, 1.0), |(lo, hi, _)| (lo, hi))
+/// `sample` by `workers`, and nobody stops them.
+fn by<T>(workers: usize, sample: &[f64], of: impl FnOnce(Passes) -> Result<T, Error>) -> T {
+    Passes::new(&sample, workers, &AtomicI32::new(0)).and_then(of).expect("numbers in memory")
+}
+
+/// `_black_white(sample)`: (black, white) of the finite values, 0 and 1 of none.
+pub fn black_white(sample: &[f64], workers: usize) -> (f64, f64) {
+    by(workers, sample, |p| p.black_white()).map_or((0.0, 1.0), |(lo, hi, _)| (lo, hi))
 }
 
 /// `_tone(sample, lo, hi)`: (c0, m) of the midtones curve.
-pub fn tone(sample: &[f64], lo: f64, hi: f64) -> (f64, f64) {
-    alone(sample, |p| match p.by_size(|v| v, middle)? {
+pub fn tone(sample: &[f64], lo: f64, hi: f64, workers: usize) -> (f64, f64) {
+    by(workers, sample, |p| match p.by_size(|v| v, middle)? {
         Some((middle, _)) => p.tone(middle, lo, hi),
         None => Ok((0.0, 0.5)),
     })
@@ -636,10 +641,11 @@ mod tests {
                     continue;
                 }
                 let want = by_sorting(&sample, range);
-                let (lo, hi) = black_white(&sample);
-                let (a, b) = range(lo, hi);
-                let (c0, m) = tone(&sample, a, b);
-                assert_eq!([lo, hi, c0, m], want, "kind {k}, {n} numbers");
+                let (a, b) = range(want[0], want[1]);
+                for workers in [1, 5] {
+                    let ((lo, hi), (c0, m)) = (black_white(&sample, workers), tone(&sample, a, b, workers));
+                    assert_eq!([lo, hi, c0, m], want, "kind {k}, {n} numbers on {workers}");
+                }
                 // The same without some to go by, or with some that say wrong.
                 let none = [Vec::new(), vec![0.25; SOME], (0..SOME).map(|i| i as f64).collect()];
                 for some in none {

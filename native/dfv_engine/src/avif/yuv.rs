@@ -157,6 +157,51 @@ impl Look {
         self.plain(x, y, uv, out);
     }
 
+    /// The same row at the depth of the file (0 to `most`), its red, green and
+    /// blue each in a row of its own.
+    pub fn deep_row(&self, y: &[u16], uv: &[i16], most: u16, out: [&mut [u16]; 3]) {
+        #[cfg(target_arch = "x86_64")]
+        if dfv_core::api::cpu_level() >= 3 {
+            #[target_feature(enable = "avx2")]
+            unsafe fn newer(look: &Look, y: &[u16], uv: &[i16], most: u16, out: [&mut [u16]; 3]) {
+                look.deep_any(y, uv, most, out)
+            }
+            // SAFETY: the CPU has AVX2.
+            return unsafe { newer(self, y, uv, most, out) };
+        }
+        self.deep_any(y, uv, most, out)
+    }
+
+    #[inline(always)]
+    fn deep_any(&self, y: &[u16], uv: &[i16], most: u16, mut out: [&mut [u16]; 3]) {
+        const SOME: usize = 128;
+        let m = &self.matrix;
+        for (at, y) in y.chunks(SOME).enumerate().map(|(k, y)| (k * SOME, y)) {
+            // The chroma of every pixel, times 4.
+            let mut c = [[0i32; SOME]; 2];
+            let [cu, cv] = &mut c;
+            if let Some(w) = &self.across {
+                let w = w.map(|w| w.map(i32::from));
+                for ((p, cu), cv) in uv[at..].windows(6).step_by(2).zip(cu.chunks_exact_mut(2)).zip(cv.chunks_exact_mut(2)).take(y.len().div_ceil(2)) {
+                    for k in 0..2 {
+                        cu[k] = i32::from(p[0]) * w[k][0] + i32::from(p[2]) * w[k][1] + i32::from(p[4]) * w[k][2];
+                        cv[k] = i32::from(p[1]) * w[k][0] + i32::from(p[3]) * w[k][1] + i32::from(p[5]) * w[k][2];
+                    }
+                }
+            } else {
+                for ((p, cu), cv) in uv[2 * at..].chunks_exact(2).zip(&mut *cu).zip(&mut *cv).take(y.len()) {
+                    (*cu, *cv) = (4 * i32::from(p[0]), 4 * i32::from(p[1]));
+                }
+            }
+            for (out, w) in out.iter_mut().zip(&m.rgb) {
+                let (luma, wu, wv) = (8 * i32::from(m.luma), i32::from(w[0]), i32::from(w[1]));
+                for (((o, &y), &u), &v) in out[at..].iter_mut().zip(y).zip(&*cu).zip(&*cv) {
+                    *o = ((i32::from(y) * luma + m.off + u * wu + v * wv) >> BITS).clamp(0, i32::from(most)) as u16;
+                }
+            }
+        }
+    }
+
     /// Pixels `x..` (even) of the row.
     fn plain<T: Sample>(&self, x: usize, y: &[T], uv: &[i16], out: &mut [u8]) {
         let m = &self.matrix;
@@ -278,14 +323,26 @@ pub(crate) fn levels(bits: u8, full_range: bool) -> Vec<u8> {
     (0..=max).map(|v| ((v.saturating_sub(black) * max + span / 2) / span).min(max) >> (bits - 8)).map(|v| v as u8).collect()
 }
 
+/// `levels` as whole numbers up to `top`.
+pub(crate) fn deep_levels(bits: u8, full_range: bool, top: u16) -> Vec<u16> {
+    let (max, top) = ((1u32 << bits) - 1, u32::from(top));
+    let (black, span) = if full_range { (0, max) } else { (16 << (bits - 8), 219 << (bits - 8)) };
+    (0..=max).map(|v| ((v.saturating_sub(black) * top + span / 2) / span).min(top) as u16).collect()
+}
+
 /// YCgCo-Re (H.273's matrix 16): red, green and blue stored without loss, in
 /// two bits more than they have.
 pub(crate) fn reversible(y: u16, cg: u16, co: u16, bits: u8) -> [u8; 3] {
+    deep_reversible(y, cg, co, bits).map(|v| (v >> (bits - 10)) as u8)
+}
+
+/// The same with all of their bits.
+pub(crate) fn deep_reversible(y: u16, cg: u16, co: u16, bits: u8) -> [u16; 3] {
     let centred = |c: u16| i32::from(c) - (1 << (bits - 1));
     let (cg, co) = (centred(cg), centred(co));
     let t = i32::from(y) - (cg >> 1);
     let b = t - (co >> 1);
-    [co + b, cg + t, b].map(|v| (v.clamp(0, (1 << (bits - 2)) - 1) >> (bits - 10)) as u8)
+    [co + b, cg + t, b].map(|v| v.clamp(0, (1 << (bits - 2)) - 1) as u16)
 }
 
 /// A colour with transparency `a` laid on the page (`formats.to_rgb8`).

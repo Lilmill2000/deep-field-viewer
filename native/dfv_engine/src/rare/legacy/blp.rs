@@ -11,7 +11,7 @@
 use std::path::Path;
 
 use super::super::dds::{decode_blocks, Bc};
-use super::super::{check_room, Read};
+use super::super::{check_room, Read, Values};
 use super::rows::{cover, indexed, le32, Page};
 use crate::budget::Budget;
 use crate::error::Error;
@@ -76,7 +76,7 @@ pub fn read(_file: &Path, data: &[u8], budget: Budget) -> Read {
             };
             check_room(w, h, 7, budget, NAME)?;
             let page = page(w.div_ceil(4) as u128 * h.div_ceil(4) as u128 * bc.size() as u128)?;
-            let rgba = decode_blocks(bc, pixels, w, h, 4, false)?;
+            let Values::U8(rgba) = decode_blocks(bc, pixels, w, h, false, budget.workers)?.values else { return Err(damaged()) };
             page.rows(budget, &|y, out| plain(&rgba[y * w * 4..], [0, 1, 2], bits > 0, out))
         }
         3 => page(count * 4)?.rows(budget, &|y, out| plain(&pixels[y * w * 4..], [2, 1, 0], bits > 0, out)),

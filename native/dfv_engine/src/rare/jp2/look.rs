@@ -1,7 +1,8 @@
 //! From the rows of a tile's components to the frame's 8-bit RGB: the colour
 //! transform undone (T.800, annex G), then palette, luminance and inks,
 //! transparency, in one go for a row, so that nothing but the frame holds a
-//! whole picture.
+//! whole picture. Or to the rows of a rich picture: with the transparency, and
+//! 16 bits a sample where the file has more than 8.
 //!
 //! The rules are Python's (`_codec_jp2`, formats.py:599-624, and `to_rgb8`)
 //! where imagecodecs reads the file: colour differences are known by their
@@ -18,6 +19,7 @@ use super::wave::zeroes;
 use crate::error::Error;
 use crate::messages;
 use crate::rare::tone::srgb_curve;
+use crate::rich::change::{divided, woven};
 use crate::PAGE;
 
 /// What a channel's numbers become: 8-bit samples, or, before inks or colour
@@ -68,6 +70,10 @@ pub struct Look {
     pub indexed: bool,
     /// Bits a sample, as the status line shows them.
     pub bits: u8,
+    /// Some that are shown have more than 8.
+    deep: bool,
+    /// Of what it is to become a sample has 16 bits, not 8.
+    wide: bool,
     /// No colours are made of the samples.
     pub raw: Option<Raw>,
 }
@@ -83,6 +89,18 @@ fn display(v: u32, bits: u32, signed: bool) -> u16 {
     }
 }
 
+/// The same in 16 bits, 0 to 65,535.
+fn wide(v: u32, bits: u32) -> u16 {
+    let most = (1u32 << bits) - 1;
+    ((v.min(most) as u64 * 65535 + most as u64 / 2) / most as u64) as u16
+}
+
+/// `wide` or `display`.
+#[inline(always)]
+fn made(v: u32, bits: u32, signed: bool, in_16: bool) -> u16 {
+    if in_16 { wide(v, bits) } else { display(v, bits, signed) }
+}
+
 /// Whether three components are luminance and colour differences, by their
 /// grids: nobody halves red or blue, and a bare codestream has no place to say so.
 fn differences([a, b, c]: [&Sampling; 3]) -> bool {
@@ -90,7 +108,8 @@ fn differences([a, b, c]: [&Sampling; 3]) -> bool {
 }
 
 impl Look {
-    pub fn new(said: &Said) -> Look {
+    /// `rich`: for a picture with all it has, not for the frame.
+    pub fn new(said: &Said, rich: bool) -> Look {
         let (size, boxes) = (&said.size, &said.boxes);
         // The channels: the components, or what the palette makes of them.
         let mut sources: Vec<Source> = match &boxes.palette {
@@ -146,13 +165,15 @@ impl Look {
         let plain = matches!(space, Space::Grey | Space::Rgb);
         // Inks and colour differences are worked out in the first channel's depth.
         let bits = depth(sources[picked[0]]).precision.min(16);
+        let deep = picked.iter().chain(&alpha).any(|&i| depth(sources[i]).precision > 8);
+        let in_16 = rich && deep;
         let channel = |i: usize, plain: bool| {
             let source = sources[i];
             let own = depth(source);
             let own_bits = own.precision.min(16);
             let shown = |v: u32| {
                 if plain {
-                    display(v, own_bits, own.signed)
+                    made(v, own_bits, own.signed, in_16)
                 } else if own_bits == bits {
                     v as u16
                 } else {
@@ -165,8 +186,8 @@ impl Look {
                     let entry = |v: &u32| shown((v ^ flip) >> (own.precision - own_bits));
                     Ink::Table(p.columns[c].1.iter().map(entry).collect())
                 }
-                _ if plain && own_bits >= 8 && !own.signed => Ink::Shift(own_bits - 8),
-                _ if !plain && own_bits == bits => Ink::Shift(0),
+                _ if plain && own_bits >= 8 && !own.signed && !in_16 => Ink::Shift(own_bits - 8),
+                _ if if plain { own_bits == 16 && in_16 } else { own_bits == bits } => Ink::Shift(0),
                 _ => Ink::Table((0..1u32 << own_bits).map(shown).collect()),
             };
             Channel { comp: source.0, ink }
@@ -205,8 +226,16 @@ impl Look {
             lab,
             indexed: boxes.palette.is_some(),
             bits: bits as u8,
+            deep,
+            wide: in_16,
             raw: None,
         }
+    }
+
+    /// What a picture of it can have beyond the frame's 8-bit RGB: its
+    /// transparency, and bits a sample.
+    pub fn more(&self) -> Option<(bool, u8)> {
+        (self.alpha() || self.deep).then_some((self.alpha(), if self.deep { 16 } else { 8 }))
     }
 
     /// All the components of a picture as they are.
@@ -228,11 +257,13 @@ impl Look {
             lab: [(0.0, 0.0); 3],
             indexed: true, // (No small look at it first.)
             bits: size.comps[0].precision.min(16) as u8,
+            deep: false,
+            wide: false,
             raw: Some(raw),
         }
     }
 
-    /// Bytes a pixel.
+    /// Bytes a pixel of the frame.
     pub fn pixel(&self) -> usize {
         self.raw.map_or(3, |raw| raw.size * self.comps.len())
     }
@@ -455,21 +486,22 @@ impl<'a> Brush<'a> {
         Ok(Brush { look, hands, mixed: work.is_mixed(), y, width, inks })
     }
 
-    /// The next row, into `out` (`Look::pixel` bytes a pixel).
-    pub fn paint(&mut self, out: &mut [u8]) {
+    /// The next row, into `out` (`Look::pixel` bytes a pixel; `rich`: as many as a
+    /// rich picture of it has). Whether something of it can be seen through.
+    pub fn paint(&mut self, out: &mut [u8], rich: bool) -> bool {
         #[cfg(target_arch = "x86_64")]
         if dfv_core::api::cpu_level() >= 3 {
             // SAFETY: the CPU has AVX2.
-            return unsafe { self.paint_avx2(out) };
+            return unsafe { self.paint_avx2(out, rich) };
         }
-        self.paint_any(out)
+        self.paint_any(out, rich)
     }
 
     /// The same, compiled for AVX2.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn paint_avx2(&mut self, out: &mut [u8]) {
-        self.paint_any(out)
+    unsafe fn paint_avx2(&mut self, out: &mut [u8], rich: bool) -> bool {
+        self.paint_any(out, rich)
     }
 
     /// Every component's row for the next row of the picture.
@@ -534,9 +566,10 @@ impl<'a> Brush<'a> {
     }
 
     #[inline(always)]
-    fn paint_any(&mut self, out: &mut [u8]) {
+    fn paint_any(&mut self, out: &mut [u8], rich: bool) -> bool {
         if let Some(raw) = self.look.raw {
-            return self.samples(raw, out);
+            self.samples(raw, out);
+            return false;
         }
         self.go_on();
         let (look, hands, w) = (self.look, &self.hands, self.width);
@@ -546,13 +579,17 @@ impl<'a> Brush<'a> {
             None => &[],
         };
         // The commonest pictures need no more than their top bits taken.
-        if let (Space::Rgb | Space::Grey, None) = (look.space, &look.alpha) {
+        if let (Space::Rgb | Space::Grey, None, false) = (look.space, &look.alpha, rich) {
             let shift = |c: &Channel| if let Ink::Shift(s) = c.ink { Some(s) } else { None };
             let shifts: Option<Vec<u32>> = look.colours.iter().map(shift).collect();
-            match (shifts.as_deref(), &look.colours[..]) {
-                (Some(&[r, g, b]), [rc, gc, bc]) if r == g && g == b => return pack([row_of(rc), row_of(gc), row_of(bc)], r, out),
-                (Some(&[s]), [c]) => return pack([row_of(c); 3], s, out),
-                _ => {}
+            let rows = match (shifts.as_deref(), &look.colours[..]) {
+                (Some(&[r, g, b]), [rc, gc, bc]) if r == g && g == b => Some(([row_of(rc), row_of(gc), row_of(bc)], r)),
+                (Some(&[s]), [c]) => Some(([row_of(c); 3], s)),
+                _ => None,
+            };
+            if let Some((rows, shift)) = rows {
+                pack(rows, shift, out);
+                return false;
             }
         }
         for (c, ink) in look.colours.iter().chain(&look.alpha).zip(slots(look.colours.len())) {
@@ -565,23 +602,30 @@ impl<'a> Brush<'a> {
         let [a, b, c, k, cover] = &mut self.inks;
         let bits = look.bits as u32;
         match look.space {
-            Space::Ycc => from_ycc([a, b, c], bits),
-            Space::Cmyk => from_inks([a, b, c], k, bits),
-            Space::Lab => from_lab([a, b, c], look.lab),
+            Space::Ycc => from_ycc([a, b, c], bits, look.wide),
+            Space::Cmyk => from_inks([a, b, c], k, bits, look.wide),
+            Space::Lab => from_lab([a, b, c], look.lab, look.wide),
             _ => {}
         }
-        if look.alpha.is_some() {
+        let whole = if look.wide { u16::MAX } else { 255 };
+        let through = cover.iter().fold(false, |any, &a| any | (a < whole));
+        if through && (!rich || look.premultiplied) {
             for (ink, page) in [&mut *a, &mut *b, &mut *c].into_iter().zip(PAGE) {
-                on_page(ink, cover, page, look.premultiplied);
+                if rich {
+                    divided(ink, cover, whole);
+                } else {
+                    on_page(ink, cover, page, look.premultiplied);
+                }
             }
         }
-        if look.colours.len() == 1 {
-            pack([a, a, a], 0, out);
+        let rows = if look.colours.len() == 1 { [&a[..]; 3] } else { [&a[..], &b[..], &c[..]] };
+        if rich {
+            woven(rows, look.alpha.is_some().then_some(&cover[..]), look.wide, out);
         } else {
-            pack([a, b, c], 0, out);
+            pack(rows, 0, out);
         }
+        through
     }
-
 }
 
 /// Whether any sample of a component is not 0, made `1 / 2^reduce` of its
@@ -724,25 +768,25 @@ fn irreversible(y: f32, u: f32, v: f32) -> [f32; 3] {
 /// sYCC to red, green and blue as OpenJPEG's color.c has it (which cuts off
 /// what lies behind the point), then to 8 bits.
 #[inline(always)]
-fn from_ycc(rows: [&mut Vec<u16>; 3], bits: u32) {
+fn from_ycc(rows: [&mut Vec<u16>; 3], bits: u32, in_16: bool) {
     let [a, b, c] = rows;
     let (offset, most) = (1i32 << (bits - 1), (1i32 << bits) - 1);
     for ((y, cb), cr) in a.iter_mut().zip(b).zip(c) {
         let (l, u, v) = (*y as i32, *cb as i32 - offset, *cr as i32 - offset);
         let rgb = [l + (1.402 * v as f64) as i32, l - (0.344 * u as f64 + 0.714 * v as f64) as i32, l + (1.772 * u as f64) as i32];
-        [*y, *cb, *cr] = rgb.map(|v| display(v.clamp(0, most) as u32, bits, false));
+        [*y, *cb, *cr] = rgb.map(|v| made(v.clamp(0, most) as u32, bits, false, in_16));
     }
 }
 
-/// Linear light to a display byte, as the top bits of 16.
-fn light_table() -> &'static [u8] {
-    static T: OnceLock<Vec<u8>> = OnceLock::new();
-    T.get_or_init(|| (0..=u16::MAX).map(|v| ((srgb_curve(v as f64 / 65535.0) * 65535.0).round() as u32 >> 8) as u8).collect())
+/// Linear light to a display value of 16 bits, whose top 8 are the byte.
+fn light_table() -> &'static [u16] {
+    static T: OnceLock<Vec<u16>> = OnceLock::new();
+    T.get_or_init(|| (0..=u16::MAX).map(|v| (srgb_curve(v as f64 / 65535.0) * 65535.0).round() as u16).collect())
 }
 
 /// CIELab to sRGB's red, green and blue in 8 bits, white to white.
 #[inline(always)]
-fn from_lab(rows: [&mut Vec<u16>; 3], ranges: [(f32, f32); 3]) {
+fn from_lab(rows: [&mut Vec<u16>; 3], ranges: [(f32, f32); 3], in_16: bool) {
     // XYZ of white D50, and from there to linear sRGB (IEC 61966-2-1, adapted
     // by Bradford's matrix).
     const WHITE: [f32; 3] = [0.9642, 1.0, 0.8249];
@@ -757,18 +801,18 @@ fn from_lab(rows: [&mut Vec<u16>; 3], ranges: [(f32, f32); 3]) {
         let xyz = [y + of(*a, ranges[1]) / 500.0, y, y - of(*b, ranges[2]) / 200.0];
         let xyz = [0, 1, 2].map(|i| cube(xyz[i]) * WHITE[i]);
         let rgb = TO_RGB.map(|m| m[0] * xyz[0] + m[1] * xyz[1] + m[2] * xyz[2]);
-        [*l, *a, *b] = rgb.map(|v| light[(v.clamp(0.0, 1.0) * 65535.0 + 0.5) as usize & 0xFFFF] as u16);
+        [*l, *a, *b] = rgb.map(|v| light[(v.clamp(0.0, 1.0) * 65535.0 + 0.5) as usize & 0xFFFF] >> if in_16 { 0 } else { 8 });
     }
 }
 
 /// `_inks_to_rgb8`: cyan, magenta, yellow and black, the plain way.
 #[inline(always)]
-fn from_inks(rows: [&mut Vec<u16>; 3], black: &[u16], bits: u32) {
+fn from_inks(rows: [&mut Vec<u16>; 3], black: &[u16], bits: u32, in_16: bool) {
     let most = (1u64 << bits) - 1;
     for row in rows {
         for (ink, k) in row.iter_mut().zip(black) {
             let v = ((most - *ink as u64) * (most - *k as u64) + most / 2) / most;
-            *ink = if bits < 8 { display(v as u32, bits, false) } else { (v >> (bits - 8)) as u16 };
+            *ink = if bits < 8 || in_16 { made(v as u32, bits, false, in_16) } else { (v >> (bits - 8)) as u16 };
         }
     }
 }

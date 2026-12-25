@@ -34,7 +34,9 @@ use super::tiff::Shape;
 use super::{cancelled, loading_share, ms_since, refusal, steps, target, wait_for_load, Job, Loading, Refusal, Request, Road, Saved};
 use crate::budget::ram_for_an_open;
 use crate::error::Error;
+use crate::png::png_decode_work;
 use crate::sink::Frame;
+use crate::sniff::Kind;
 use crate::store::{Status, Store};
 
 /// How long to wait for the load before looking again (§6 step 2).
@@ -258,10 +260,25 @@ pub(super) fn try_follow(
         return None;
     }
     let crop = axis_crop_pixels(s.b, h.width, h.height);
-    if (crop.2, crop.3) != (s.out_w, s.out_h) || s.working > s.room() {
+    // (WebP's encoder has the rows of a picture with loss as they land, so it
+    // holds all it takes while the load holds its own. The others' memory comes
+    // after that, or is small beside it: PHASE6_DESIGN 9.5, note of N4.)
+    let both = if req.fmt.key == "webp" { loading_holds(store) as f64 } else { 0.0 };
+    if (crop.2, crop.3) != (s.out_w, s.out_h) || s.working + both > s.room() {
         return None;
     }
     Some(follow(store, frame, Job::new(store, req, out, &s, cancel), crop))
+}
+
+/// What the load holds besides the frame while it runs, about.
+fn loading_holds(store: &Store) -> u64 {
+    let h = store.header();
+    let raw = h.width as u64 * h.height as u64 * 3;
+    let own = store.scratch().min(raw as u128) as u64 * store.workers().min(store.status().bands()) as u64;
+    match h.kind {
+        Kind::Png | Kind::Apng => own + (png_decode_work(store.workers()) as u64).min(raw * 12 / 5),
+        _ => own + store.holds(),
+    }
 }
 
 /// Encode the crop as its rows land, then put it in place once the load has
@@ -321,7 +338,6 @@ mod tests {
     use crate::budget::Budget;
     use crate::error::ErrorKind;
     use crate::export::{export, formats, Progress, NOT_LOADED};
-    use crate::sniff::Kind;
     use crate::store::{Fill, Header, Plan, Whole};
     use std::path::PathBuf;
     use std::sync::{Arc, Weak};

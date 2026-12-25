@@ -13,7 +13,7 @@ use super::os::{Cursor, Key, Mods, Msg, Pointer};
 use super::render::{BackBuffer, Rect};
 use super::tools::slot::{Desk, News, Open, Outside, Place, Progress, Showing, Shown, StandIn, Told, Took, Tool, Want};
 use super::tools::crop::Crop;
-use super::tools::{pages, player};
+use super::tools::player;
 use super::{arrows, chrome, render, words, App, TOOL_TIMER};
 
 impl App {
@@ -121,11 +121,7 @@ impl App {
     /// Its first frame is up: the tools that come with it.
     pub(super) fn picture_tools(&mut self) {
         let Some(p) = self.showing() else { return };
-        let (keys, film) = (pages::of(&p), player::of(&p));
-        if let Some(tool) = keys {
-            self.add_tool(tool, true);
-        }
-        if let Some(tool) = film {
+        if let Some(tool) = player::of(&p) {
             self.add_tool(tool, true);
         }
     }
@@ -172,7 +168,7 @@ impl App {
     /// Ask tool `id`, then do what it wants. True: it took that. (Never made
     /// anew for each caller: it is large, and with no tool open it isn't run.)
     #[inline(never)]
-    fn call(&mut self, id: u32, f: &mut dyn FnMut(&mut dyn Tool, &mut Desk) -> Took) -> bool {
+    pub(super) fn call(&mut self, id: u32, f: &mut dyn FnMut(&mut dyn Tool, &mut Desk) -> Took) -> bool {
         let Some(i) = self.tools.open.iter().position(|o| o.id == id) else { return false };
         // (Out of the list meanwhile, so that it can be shown the rest.)
         let mut open = self.tools.open.remove(i);
@@ -432,7 +428,7 @@ impl App {
     }
 
     #[inline(never)]
-    fn give_focus(&mut self, in_panel: bool, back: bool) {
+    pub(super) fn give_focus(&mut self, in_panel: bool, back: bool) {
         let to = self.tools.panel().map(|p| p.0).filter(|_| in_panel);
         let was = std::mem::replace(&mut self.tools.keys, to);
         if let (true, Some(id)) = (was != to, to.or(was)) {

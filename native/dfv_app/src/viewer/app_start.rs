@@ -256,7 +256,7 @@ impl Start {
             a.win = win;
             a.dpi()
         });
-        let f = first::start(self.opener, first::Target { w, h, dpi: dpi.unwrap_or(96) }, win, since, self.first_ms);
+        let f = first::start(self.opener, first::Target::new(w, h, dpi.unwrap_or(96)), win, since, self.first_ms);
         with_app(|a| a.first = f);
     }
 
@@ -371,6 +371,7 @@ impl App {
             hit_after: None,
             pending_path: path.clone(),
             paging_from: path,
+            page_asked: 0,
             page_key: None,
             looking: Default::default(),
             request: request.cloned(),
@@ -430,6 +431,7 @@ impl App {
             pan_log: Vec::new(),
             chrome: chrome::Chrome::new(),
             text_ready: false,
+            styled: super::ui::style::wanted().0,
             tracking: false,
             busy_timer: false,
             empty_text: None,
@@ -576,10 +578,18 @@ impl Viewer {
         with_app(f).expect("no handler runs")
     }
 
-    /// The window's messages, until `done`; no longer than 20 s.
+    /// The window's messages, until `done`; no longer than 20 s (`tries::over`: the
+    /// threads that read ahead get the least of a busy PC).
     pub(super) fn until(&self, what: &str, mut done: impl FnMut(&mut App) -> bool) {
-        let limit = Duration::from_secs(20);
-        assert!(self.win.run(limit, || with_app(&mut done) == Some(true)), "never came: {what}");
+        self.until_so(what, || with_app(&mut done) == Some(true));
+    }
+
+    fn until_so(&self, what: &str, mut done: impl FnMut() -> bool) {
+        let began = std::time::Instant::now();
+        while !self.win.run(Duration::from_millis(100), &mut done) {
+            let over = self.win.seen(|s| s.closed) || crate::tries::over(began, Duration::from_secs(20));
+            assert!(!over, "never came: {what}, after {:?}", began.elapsed());
+        }
     }
 
     /// Until the picture `name` is loaded and on screen, and nothing waits.
@@ -589,19 +599,18 @@ impl Viewer {
             here && a.loaded.is_some() && a.complete && a.after_first_done && a.hit_after.is_none()
         });
         let win = self.win;
-        assert!(win.run(Duration::from_secs(20), || win.seen(|s| s.posted.is_empty() && s.invalid.is_empty())));
+        self.until_so("nothing waits", || win.seen(|s| s.posted.is_empty() && s.invalid.is_empty()));
     }
 
     /// The viewer is closed, and `dir` goes (its pictures were in use till now).
     pub(super) fn end(self, dir: PathBuf) {
         drop(self);
-        for _ in 0..200 {
-            if std::fs::remove_dir_all(&dir).is_ok() {
-                return;
-            }
+        // (Within 2 s; the threads that read them come to their end when the PC lets them.)
+        let began = std::time::Instant::now();
+        while std::fs::remove_dir_all(&dir).is_err() {
+            assert!(!crate::tries::over(began, Duration::from_secs(2)), "something still has {} open after {:?}", dir.display(), began.elapsed());
             std::thread::sleep(Duration::from_millis(10));
         }
-        panic!("something still has {} open", dir.display());
     }
 
     /// The colour the window shows at client (x, y): red, green, blue.

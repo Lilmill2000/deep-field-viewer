@@ -9,7 +9,7 @@ mod icns;
 mod im;
 mod msp;
 mod pcd;
-mod rows;
+pub(super) mod rows;
 mod sgi;
 mod sun;
 pub(crate) mod xbm;

@@ -1,5 +1,5 @@
 //! `dfv_app convert` with the switches 1.1.0 didn't have (PHASE6_DESIGN 5.2
-//! and 6), and `formats`, run as the exe: what a save does already, what
+//! and 6), run as the exe: what a save does already, what
 //! answers "not yet", and the program's name in its help.
 
 use std::path::{Path, PathBuf};
@@ -21,7 +21,7 @@ fn scratch(name: &str) -> PathBuf {
 /// (exit code, stdout, stderr) of `app` run in `dir`. Never the viewer: that
 /// takes at most one argument, and not a command or an option.
 fn run(app: &Path, dir: &Path, args: &[&str]) -> (i32, String, String) {
-    assert!(args.len() > 1 || ["--help", "formats"].contains(&args[0]));
+    assert!(args.len() > 1 || args == ["--help"]);
     let mut run = Command::new(app);
     run.args(args).current_dir(dir);
     let mut out = run.output();
@@ -94,13 +94,6 @@ fn what_is_to_be_removed_is_not_in_the_file() {
 #[test]
 fn what_is_not_built_yet_says_so_and_writes_nothing() {
     let dir = scratch("later");
-    for (args, what) in [
-        (&["formats"][..], "list the formats"),
-        (&["formats", "--json"], "list the formats"),
-    ] {
-        let want = (3, String::new(), format!("Not yet: this tool can't {what} yet.\n"));
-        assert_eq!(run(Path::new(APP), &dir, args), want, "{args:?}");
-    }
     let (code, _, err) = run(Path::new(APP), &dir, &["convert", "a.ppm", "b.webp", "--test-webp-refuse"]);
     assert!(code == 3 || code == 1, "{code} {err}"); // (1, the encoder's giving up, from P5-10 on)
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);

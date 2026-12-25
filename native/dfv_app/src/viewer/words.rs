@@ -66,6 +66,9 @@ pub fn converted_note(profile: &str) -> String {
     format!("  \u{b7}  {profile}, shown as sRGB")
 }
 
+/// The note for a file with pages (new).
+pub const PAGE_KEYS: &str = "  \u{b7}  Ctrl+PgUp / PgDn other pages";
+
 /// 2091: the status line after a load that failed part-way.
 pub fn read_failed_line(name: &str) -> String {
     format!("Couldn't read {name}.")
@@ -133,6 +136,8 @@ pub enum Act {
     ZoomIn,
     Crop,
     FullScreen,
+    PageBack,
+    PageOn,
 }
 
 /// One item of the toolbar: a button or a separator.
@@ -168,6 +173,18 @@ pub const TOOLBAR: [Tool; 12] = [
     Tool { text: Some("Crop / export"), tip: "Show or hide the crop tool (C)", keys: &["C"], checkable: true, act: Some(Act::Crop) },
     button("Full screen", "Full screen (F11)", &["F11"], Act::FullScreen),
 ];
+
+/// The arrows beside "Page 2 of 5", in the status bar and in the full-screen bar (new).
+/// Their numbers follow the toolbar's.
+pub const PAGE_TURNS: [Tool; 2] = [
+    button("\u{25c0}", "Previous page of this file (Ctrl+PgUp; the first: Ctrl+Home)", &["Ctrl+PgUp", "Shift+PgUp"], Act::PageBack),
+    button("\u{25b6}", "Next page of this file (Ctrl+PgDn; the last: Ctrl+End)", &["Ctrl+PgDn", "Shift+PgDn"], Act::PageOn),
+];
+
+/// Item `i` of the toolbar, or after its last one those of `PAGE_TURNS`.
+pub fn tool(i: usize) -> Option<&'static Tool> {
+    TOOLBAR.iter().chain(&PAGE_TURNS).nth(i)
+}
 
 /// The text a tool button shows for an action's text: Qt's `iconText()`
 /// (what a text-only `QToolButton` draws) drops a trailing `...` or `…`, so

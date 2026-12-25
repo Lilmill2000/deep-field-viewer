@@ -102,7 +102,7 @@ fn typed(tree: &Tree, i: usize) -> bool {
     matches!(tree.nodes[i].control, Control::Combo { typed: true, .. })
 }
 
-fn choose(tree: &mut Tree, i: usize, k: usize) -> Option<Change> {
+pub(super) fn choose(tree: &mut Tree, i: usize, k: usize) -> Option<Change> {
     let n = &mut tree.nodes[i];
     let Control::Combo { items, chosen, text, typed } = &mut n.control else { return None };
     let item = items.get(k)?;
@@ -150,7 +150,7 @@ fn find(tree: &mut Tree, i: usize, now: Option<usize>, word: (String, Option<Ins
 }
 
 /// Open node `i`'s list, the item that is chosen in it; by a press at `from`.
-fn open(tree: &mut Tree, i: usize, from: Option<(i32, i32)>) -> Option<Change> {
+pub(super) fn open(tree: &mut Tree, i: usize, from: Option<(i32, i32)>) -> Option<Change> {
     if !items(tree, i).is_empty() {
         let pick = chosen(tree, i);
         (tree.active, tree.part) = (Some(tree.nodes[i].id), None);

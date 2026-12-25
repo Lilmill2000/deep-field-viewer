@@ -99,14 +99,15 @@ pub fn png_threads(bytes: u64, cap: usize) -> usize {
     n.clamp(1, cap.max(1))
 }
 /// Frame bytes per worker for a PNG this app wrote in slabs (each worker
-/// inflates a slab of its own, `png::SlabPng`). FIX 2: every load worker
-/// (28 on 32 CPUs) held a slab's file pages and its inflated rows at once.
-/// carina_dfv.png (10800 x 7200, 57 slabs of 128 rows), local console,
-/// maximised, 11 runs each, medians, all / 16 / 8 workers: on screen 144.2 /
-/// 123.0 / 117.8 ms, app CPU 2.219 / 1.266 / 0.953 s, peak working set 397 /
-/// 334 / 298 MB (open_bench, the store's workers capped by DFV_WORKERS).
-/// 32 MiB gives it 8 (57 slabs of 128 rows counted whole).
-pub const SLAB_BYTES: usize = 32 << 20;
+/// inflates a slab of its own, `png::SlabPng`), for the first `SLAB_FEW`
+/// workers; each one after has four times as much. P6-N4: 18 megapixels (14
+/// slabs) load in 107 ms on 2 workers, 62 on 4, about 34 on 7, 31 on 14, and
+/// the first rows are on the screen no later. A big one stops at eight, as
+/// since FIX 2: with 16 and 28 of them carina_dfv.png (10800 x 7200, 57
+/// slabs) was on the screen whole after 204 and 175 ms, not 254, but its
+/// first rows after 132 and 147, not 96, and it took 33 and 81 MB more.
+pub const SLAB_BYTES: usize = 8 << 20;
+pub const SLAB_FEW: usize = 8;
 /// Frame bytes per worker for a picture whose bands are copies of its file
 /// (an uncompressed BMP, PHASE4_DESIGN 6.3). Measured in P4-9 (local
 /// console, engine_bench, photo.bmp, 54 MB, 11 runs): 1 worker 27.5 ms,
@@ -118,6 +119,11 @@ pub const COPY_BYTES: usize = 16 << 20;
 /// `ceil(units / per_worker)` workers, at least 1 and at most `cap` (at least 1).
 pub fn workers_for_in(units: usize, per_worker: usize, cap: usize) -> usize {
     units.div_ceil(per_worker.max(1)).clamp(1, cap.max(1))
+}
+
+/// Workers for a PNG of ours whose slabs unpack to `bytes` (`SLAB_BYTES`).
+pub fn slab_workers(bytes: usize, cap: usize) -> usize {
+    workers_for_in(bytes, SLAB_BYTES, cap.min(SLAB_FEW)).max(workers_for_in(bytes, 4 * SLAB_BYTES, cap))
 }
 
 /// Workers for a step of `units` units of work with at least `per_worker`
@@ -406,8 +412,10 @@ mod tests {
         assert_eq!(png_threads(10800 * 7200 * 3, 16), 14);
         assert_eq!(png_threads(3840 * 2160 * 3, 2), 2);
         assert_eq!(png_threads(0, 0), 1);
-        // carina_dfv.png's 57 slabs of 128 rows (FIX 2): 8 workers.
-        assert_eq!(workers_for_in(10800 * 3 * 128 * 57, SLAB_BYTES, 28), 8);
+        // carina_dfv.png's 57 slabs of 128 rows (FIX 2): 8 workers; 18 megapixels: 7.
+        assert_eq!(slab_workers(10800 * 3 * 128 * 57, 28), 8);
+        assert_eq!([28, 4, 2].map(|cap| slab_workers(5202 * 3 * 256 * 14, cap)), [7, 4, 2]);
+        assert_eq!((slab_workers(1 << 20, 28), slab_workers(1 << 30, 28)), (1, 28));
         assert_eq!(workers_for(1, 1), 1);
         assert_eq!(workers_for(1 << 30, 1), crate::budget::worker_count());
     }

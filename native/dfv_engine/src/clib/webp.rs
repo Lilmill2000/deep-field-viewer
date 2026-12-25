@@ -30,6 +30,7 @@ extern "C" {
     pub fn dfv_webp_free(ptr: *mut c_void);
     pub fn dfv_webp_yuv(
         rgb: *const u8,
+        step: c_int,
         stride: usize,
         w: c_int,
         rows: c_int,
@@ -67,6 +68,7 @@ extern "C" {
         argb: *mut u32,
         w: c_int,
         h: c_int,
+        cover: c_int,
         quality: f32,
         method: c_int,
         write: unsafe extern "C" fn(*const u8, usize, *const Picture) -> c_int,
@@ -74,6 +76,20 @@ extern "C" {
         user: *mut c_void,
         spread: unsafe extern "C" fn(c_int, unsafe extern "C" fn(*mut c_void, c_int), *mut c_void, c_int),
         threads: c_int,
+    ) -> c_int;
+    pub fn dfv_webp_alpha(
+        a: *mut u8,
+        argb: *mut u32,
+        w: c_int,
+        h: c_int,
+        method: c_int,
+        progress: unsafe extern "C" fn(c_int, *const Picture) -> c_int,
+        user: *mut c_void,
+        spread: unsafe extern "C" fn(c_int, unsafe extern "C" fn(*mut c_void, c_int), *mut c_void, c_int),
+        threads: c_int,
+        filter: *mut c_int,
+        out: *mut *mut u8,
+        size: *mut usize,
     ) -> c_int;
     pub fn dfv_webp_reference(
         rgb: *const u8,

@@ -19,7 +19,7 @@ use crate::viewer::os::Win;
 use crate::viewer::render::WINDOW;
 use crate::viewer::ui::boxfont::BoxFont;
 use crate::viewer::ui::paint::SystemFont;
-use crate::viewer::ui::style::Style;
+use crate::viewer::ui::style::{themes, unreadable, Style, Wants};
 use crate::viewer::ui::tests::{check_places, compare_in, random_letter, random_text, write_png, Dice};
 use crate::viewer::ui::{combo, Letters};
 
@@ -65,7 +65,12 @@ fn photo() -> Picture {
 impl Rig {
     /// `text`: the size of the words. The panel is `h` pixels high at 96 dpi.
     fn new(dpi: u32, text: f64, h: f64, font: fn(&Style) -> Box<dyn Letters>) -> Rig {
-        let style = Style { text, ..Style::dark(dpi) };
+        Rig::wanted(dpi, Wants { contrast: None, text }, h, font)
+    }
+
+    /// As the user has set it.
+    fn wanted(dpi: u32, wants: Wants, h: f64, font: fn(&Style) -> Box<dyn Letters>) -> Rig {
+        let style = Style::of(dpi, &wants);
         let mut panel = Panel::new(of_1_1_0(), |tree| Host::with(tree, style.clone(), font));
         // (Whichever way round `KEEP_LOCATION` is.)
         panel.model.no_location = false;
@@ -281,7 +286,7 @@ fn table() -> impl Iterator<Item = Vec<&'static str>> {
 
 /// What 1.1.0's panel hasn't, or has no place in its rows.
 fn is_ours(n: &Node) -> bool {
-    matches!(n.id, id::LOSES | id::NO_LOCATION | id::NO_DETAILS)
+    matches!(n.id, id::MANY..=id::MANY_GO | id::LOSES | id::NO_LOCATION | id::NO_DETAILS)
 }
 
 fn is_room(n: &Node) -> bool {
@@ -333,8 +338,8 @@ fn it_has_what_1_1_0_has() {
     }
     let theirs: Vec<String> = table().take_while(|l| l[0] != "do").map(|l| l.join("\t")).collect();
     assert_eq!(ours, theirs);
-    for n in nodes.iter().filter(|n| is_ours(n)) {
-        assert_eq!(n.shown, n.id != id::LOSES);
+    for (i, n) in nodes.iter().enumerate().filter(|(_, n)| is_ours(n)) {
+        assert_eq!(rig.panel.host.tree.seen(i), n.id > id::MANY_GO && n.id != id::LOSES);
     }
 }
 
@@ -579,6 +584,33 @@ fn it_does_what_1_1_0_does() {
 
 // ------------------------------------------------------------- how it looks
 
+/// The pictures that were dropped, above all else: offered, on the way, and over.
+#[test]
+fn many_were_dropped() {
+    let mut rig = Rig::new(96, 1.0, 860.0, boxes);
+    rig.open(photo());
+    let before = rig.drawn().copy_rect(rig.shown.panel);
+    let to = words::many_go("D:\\Photos\\Converted", "JPEG, quality 90", true);
+    let offer = Many { list: "a.tif\nb.tif\nholiday 2024.png".into(), to, button: words::convert_many(3), percent: None };
+    rig.tell(|n| n.many = Some(offer.clone()));
+    compare_in("tools/panel", &rig.drawn(), rig.shown.panel, "dropped_96");
+    rig.panel.wishes();
+    rig.click(id::MANY_GO);
+    assert_eq!(rig.panel.wishes(), [Wish::Many]);
+    // Another picture on the screen leaves them there.
+    rig.open(Picture { name: "b.png".into(), ..photo() });
+    assert_eq!(rig.panel.now.many.as_ref(), Some(&offer));
+    rig.tell(|n| n.many = Some(Many { list: "2 of 3 pictures".into(), button: words::STOP_MANY.into(), percent: Some(66), ..offer }));
+    compare_in("tools/panel", &rig.drawn(), rig.shown.panel, "converting_96");
+    let over = "Saved 2 pictures in D:\\Photos\\Converted\n\nCan't open b.tif:\nThe file is damaged.";
+    rig.tell(|n| n.many = Some(Many { list: over.into(), button: words::OK.into(), ..Many::default() }));
+    assert!(!rig.node(id::MANY_TO).shown && !rig.node(id::MANY_PROGRESS).shown);
+    rig.open(photo());
+    rig.tell(|n| n.many = None);
+    rig.does(|p, d| p.news(News::Left, d));
+    assert!(rig.drawn().copy_rect(rig.shown.panel) == before);
+}
+
 /// `{mode}_{dpi}.png`. (Beside the same in the system's font it was held against
 /// 1.1.0's: `to_look_at`.)
 #[test]
@@ -600,6 +632,45 @@ fn it_looks_as_it_did() {
     rig.panel.act(Change::Ticked(id::NO_DETAILS, true));
     rig.tell(|n| (n.busy, n.progress, n.loses) = (true, Progress::Percent(40), "JPEG keeps 8 of the 14 bits, and no transparency.".into()));
     compare_in("tools/panel", &rig.drawn(), rig.shown.panel, "saving_96");
+}
+
+/// In a contrast theme, a light and a dark one, and with words half as large again:
+/// `{theme}_{dpi}.png` and `{theme}_large_{dpi}.png`. All of it is to be seen, nothing
+/// is cut off or over another, and every colour can be told from what is behind it.
+#[test]
+fn as_the_user_has_set_it() {
+    for (theme, contrast) in [("light", Some(themes::DESERT)), ("dark", Some(themes::NIGHT)), ("usual", None)] {
+        for (text, large) in [(1.0, ""), (1.5, "_large"), (2.25, "")] {
+            let wants = Wants { contrast, text };
+            for dpi in [96, 192] {
+                let mut rig = Rig::wanted(dpi, wants, if text > 2.0 { 2300.0 } else { 900.0 * text }, boxes);
+                assert_eq!(unreadable(rig.panel.host.style()), [""; 0]);
+                rig.open(photo());
+                rig.click(id::CROP);
+                rig.click(id::PRINT);
+                rig.tell(|n| (n.busy, n.progress, n.loses) = (true, Progress::Percent(40), "JPEG keeps 8 of the 14 bits, and no transparency.".into()));
+                let host = &rig.panel.host;
+                check_places(&host.tree, host.tree.view, host.style(), host.letters().unwrap(), theme);
+                assert!(host.tree.height <= host.tree.view.h, "{} of {}", host.tree.height, host.tree.view.h);
+                if text < 2.0 && (contrast.is_some() || text > 1.0) {
+                    compare_in("tools/panel", &rig.drawn(), rig.shown.panel, &format!("{theme}{large}_{dpi}"));
+                }
+            }
+        }
+    }
+    // The same with the system's font.
+    for text in [1.5, 2.25] {
+        for dpi in [96, 144, 192] {
+            let mut rig = Rig::wanted(dpi, Wants { contrast: None, text }, 900.0 * text, system);
+            rig.open(photo());
+            rig.click(id::CROP);
+            for mode in [id::RESOLUTION, id::PRINT, id::FREEFORM] {
+                rig.click(mode);
+                let host = &rig.panel.host;
+                check_places(&host.tree, host.tree.view, host.style(), &*system(host.style()), &format!("{text} at {dpi} dpi, mode {mode}"));
+            }
+        }
+    }
 }
 
 // --------------------------------------------------------- what it is told, and tells

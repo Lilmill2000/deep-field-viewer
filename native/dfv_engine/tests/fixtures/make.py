@@ -19,7 +19,8 @@ The files go into native/target/fixtures/ (or DIR). For every fixture
                       load ended without an error
 
 plus index.json, which lists them with the budget every store was opened with
-(fax.json is another index: make_fax.py; old/old.json too: make_legacy.py).
+(other indexes: fax.json of make_fax.py, old/old.json of make_legacy.py, more/more.json of
+make_more.py).
 
 Everything is made from fixed seeds and fixed settings, so running the script
 twice gives identical files. It refuses to run while a benchmark is running
@@ -42,7 +43,9 @@ import sys
 import zlib
 
 import make_fax
+import make_jls
 import make_legacy
+import make_more
 import moving
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1010,11 +1013,14 @@ def make_all(out, np, Image, tifffile, imagecodecs, jpeg_parallel, formats, adob
     make_tiff_p57(put, tiff, np, tifffile, imagecodecs)
     make_cmyk_p57(put, tiff, np, imagecodecs, exif, adobe)
     make_jp2_w4(put, np, Image, imagecodecs, adobe)
+    make_jls.make(put, out, np, imagecodecs, grey, pic)
+    make_dds_f13(put, out, np, imagecodecs)
     make_tiff_libtiff_codecs_p57(put, np)
     make_jpeg_damage_p57r(put, np, imagecodecs)
     make_tiff_counts_p57r(put, np, Image)
     make_fax.make(out, np, Image)       # (strips for tests/fax.rs, no files to open)
     make_legacy.make(out, np, Image, formats)      # (files for tests/legacy.rs, in a folder of their own)
+    make_more.make(out, np, Image)                 # (tests/more.rs)
     return made
 
 
@@ -3167,6 +3173,33 @@ def dds_file(width, height, fourcc=None, dxgi=None, data=b"", pf_flags=None, bit
     return out + data
 
 
+def make_dds_f13(put, out, np, imagecodecs):
+    """P6-F13: all modes of BC7 and BC6H, with imagecodecs' samples beside
+    them (dds_all_*.samples), and signed values."""
+    rng = np.random.default_rng(613)
+    w, h = 253, 254                                                   # (4,096 blocks, those at two edges cut)
+    many = rng.integers(0, 256, (4096, 16), dtype=np.uint8)
+    seven = many.copy()                                               # (its mode is the number of zeros a block begins with)
+    mode = np.arange(4096) % 8
+    seven[:, 0] = seven[:, 0] & (0xFE << mode) & 0xFF | 1 << mode
+    for name, dxgi, blocks, code, channels in (("bc7", 98, seven, 7, 4), ("bc7_srgb", 99, seven, 7, 4), ("bc6h", 95, many, 6, 3),
+                                               ("bc6h_signed", 96, many, -6, 3)):
+        put(f"dds_all_{name}.dds", dds_file(w, h, dxgi=dxgi, data=blocks.tobytes()), f"every mode of {name}")
+        samples = imagecodecs.bcn_decode(blocks.tobytes(), code, shape=(256, 256, channels))[:h, :w]
+        with open(os.path.join(out, f"dds_all_{name}.samples"), "wb") as fh:
+            fh.write(np.ascontiguousarray(samples).tobytes())
+    put("dds_bc7_cube.dds", dds_file(64, 64, dxgi=98, misc=4, data=many[:256 * 6].tobytes()), "BC7 cube: its first face")
+    put("dds_bc6h_array.dds", dds_file(64, 48, dxgi=95, array=2, mips=2, data=many[:(192 + 48) * 2].tobytes()),
+        "BC6H array of 2 with mipmaps: the first layer")
+    put("dds_bc7_cut.dds", dds_file(64, 64, dxgi=98, data=many[:255].tobytes()), "BC7 cut short")
+    put("dds_dx10_bc5s.dds", dds_file(64, 64, dxgi=84, data=many[:256].tobytes()), "BC5S by its DXGI number (Pillow)")
+    # Nothing in Python reads BC4S: it is BC4 with both ends of a block moved by 128.
+    half = many[:512, :8].copy()
+    put("dds_bc4s.dds", dds_file(128, 64, dxgi=81, data=half.tobytes()), "BC4S")
+    half[:, :2] ^= 0x80
+    put("dds_bc4s_as_bc4.dds", dds_file(128, 64, dxgi=80, data=half.tobytes()), "BC4 that shows the same")
+
+
 def psd_packbits(row):
     out, i = bytearray(), 0
     while i < len(row):
@@ -3418,8 +3451,8 @@ def make_rare_p58(put, np, Image, imagecodecs):
     put("dds_mips_over.dds", poke(one, (28, 1000), (8, 0x1007 | 0x20000)), "DXT1 DDS claiming 1,000 smaller copies")
     cube = dds_file(W, H, fourcc=b"DXT1", caps2=0xFE00, data=blocks(nb * 6, 8))
     put("dds_cube_mips_over.dds", poke(cube, (28, 7)), "DXT1 cube claiming 7 levels, one more than its size has")
-    put("dds_bc7.dds", dds_file(W, H, dxgi=98, data=blocks(nb, 16)), "BC7 DDS (dropped)")
-    put("dds_bc6h.dds", dds_file(W, H, dxgi=95, data=blocks(nb, 16)), "BC6H DDS (dropped)")
+    put("dds_bc7.dds", dds_file(W, H, dxgi=98, data=blocks(nb, 16)), "BC7 DDS (bcdec)")
+    put("dds_bc6h.dds", dds_file(W, H, dxgi=95, data=blocks(nb, 16)), "BC6H DDS (bcdec)")
     put("dds_rgb24.dds", pillow(pic, "DDS"), "uncompressed RGB DDS (Pillow)")
     put("dds_rgba32.dds", pillow(rgba, "DDS"), "uncompressed RGBA DDS (Pillow)")
     put("dds_l8.dds", pillow(grey, "DDS"), "8-bit luminance DDS (Pillow)")
@@ -3435,7 +3468,7 @@ def make_rare_p58(put, np, Image, imagecodecs):
             put(f"dds_pillow_{fmt.lower()}.dds", pillow(rgba if fmt != "BC5" else pic, "DDS", pixel_format=fmt), f"{fmt} DDS written by Pillow")
         except Exception:                                   # noqa: BLE001  (an older Pillow writes fewer)
             pass
-    put("dds_bc5s.dds", dds_file(W, H, fourcc=b"BC5S", data=blocks(nb, 16)), "BC5S DDS (Pillow only; dropped)")
+    put("dds_bc5s.dds", dds_file(W, H, fourcc=b"BC5S", data=blocks(nb, 16)), "BC5S DDS (Pillow only)")
     put("dds_dxt2.dds", dds_file(W, H, fourcc=b"DXT2", data=blocks(nb, 16)), "DXT2 DDS (read by neither)")
     full = dds_file(W, H, fourcc=b"DXT1", data=blocks(nb, 8))
     put("dds_cut.dds", full[:-11], "DXT1 DDS cut short")
@@ -3677,10 +3710,7 @@ def make_rare_p58(put, np, Image, imagecodecs):
     put("pcx_palette_marker.pcx", whole[:128 + sw * H - 1] + whole[128 + sw * H:],
         "raw 8-bit palette PCX one byte short of its palette (imagecodecs takes the marker for a pixel)")
 
-    # -- The dropped kinds (4.10): identified, and told so --------------------------------------------
     small = pic[:16, :16].copy()
-    put("drop_jls.jls", imagecodecs.jpegls_encode(small), "JPEG-LS")
-    put("drop_jls_named.jpg", imagecodecs.jpegls_encode(small), "JPEG-LS named .jpg")
     # -- One of each of the ten old kinds (P6-F1, F2; all their varieties: make_legacy.py) -------------
     bw = Image.fromarray(grey[:16, :16]).point(lambda v: 255 if v > 127 else 0).convert("1")
     put("old_icns.icns", pil_img(Image.fromarray(np.dstack([small, small[:, :, 0]])).resize((32, 32)), "ICNS"), "ICNS")

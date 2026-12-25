@@ -5,7 +5,8 @@ use std::time::Instant;
 use dfv_engine::{plain_words, Doing};
 
 use super::render::Rect;
-use super::tools::pages::Pages;
+use super::tools::pages::{Pages, Turn};
+use super::ui::style;
 use super::{
     arrows, base_name, chrome, fullscreen, opener, render, text, words, App, BUSY_MS, BUSY_TIMER, FADE_MS,
     FADE_TIMER, REST_TIMER, SLIDE_TIMER, WATCH_TIMER,
@@ -21,16 +22,23 @@ impl App {
             return;
         }
         let c = self.layout.canvas;
-        let dpi = self.dpi();
-        if !self.chrome.ensure_font(dpi) {
+        if !self.strip_font() {
             return;
         }
         let (Some(buf), Some(font)) = (self.buf.as_mut(), self.chrome.font.as_ref()) else { return };
         if let Some(mut p) = text::Painter::new(buf, font) {
-            p.text(c, words::EMPTY_CANVAS, chrome::EMPTY_TEXT, text::Align::Centre);
+            p.text(c, words::EMPTY_CANVAS, style::on_canvas(chrome::EMPTY_TEXT), text::Align::Centre);
         }
         let (w, h) = (font.width(words::EMPTY_CANVAS).min(c.w), font.height().min(c.h));
         self.empty_text = Some(Rect { x: c.x + (c.w - w) / 2, y: c.y + (c.h - h) / 2, w, h });
+    }
+
+    /// The strips' font, as large as the user wants the text. False: there is none.
+    fn strip_font(&mut self) -> bool {
+        // (Not of the client area's width, which is 0 while the window is minimised.)
+        let Some(w) = self.buf.as_ref().map(|b| b.w) else { return false };
+        let dpi = style::strip_dpi(w, self.dpi());
+        self.chrome.ensure_font(dpi)
     }
 
     /// The warning (`show_warning` 1707-1716), the zoom label
@@ -39,6 +47,7 @@ impl App {
     /// that changed and invalidate them. `force`: both strips drawn anew.
     pub(super) fn refresh_chrome(&mut self, force: bool) {
         let tool_bar = self.tool_bar();
+        let turns = [Turn::Back, Turn::On].map(|to| self.pages_here().is_some_and(|p| p.turn(to).is_some()));
         let t = &mut self.chrome.texts;
         match &self.picture {
             Some(p) => {
@@ -55,6 +64,7 @@ impl App {
                 };
                 t.zoom = words::zoom_label(Some(self.view.zoom));
                 t.pages = Pages::in_file(p.store.header(), p.store.pages()).map_or_else(String::new, |p| p.words());
+                t.turns = turns;
                 if t.bar.visible && !t.bar.busy {
                     t.bar.value = (st.progress() * 100.0).clamp(0.0, 100.0) as u32;
                 }
@@ -63,6 +73,7 @@ impl App {
                 t.chip = false;
                 t.warn.clear();
                 t.pages.clear();
+                t.turns = [false; 2];
                 t.zoom.clear();
             }
         }
@@ -77,6 +88,11 @@ impl App {
                 self.redraw_bar();
             }
         }
+        let t = &self.chrome.texts;
+        if self.bar.say_pages(&t.pages, t.turns) && self.full {
+            self.fit_bar();
+            self.invalidate_bar();
+        }
         let t = &mut self.chrome.texts;
         // Under Remote Desktop the busy bar stands still (§12a): no timer.
         t.bar.still = self.remote.on;
@@ -89,11 +105,11 @@ impl App {
                 self.win.stop_timer(BUSY_TIMER);
             }
         }
-        if !self.text_ready || !self.frame_made {
+        // (With a style that is owed, `restyle` draws both.)
+        if !self.text_ready || !self.frame_made || self.styled != style::wanted().0 {
             return;
         }
-        let dpi = self.dpi();
-        if !self.chrome.ensure_font(dpi) {
+        if !self.strip_font() {
             return;
         }
         self.chrome.maximised = self.win.maximised();
@@ -307,7 +323,7 @@ impl App {
             return;
         }
         let Some(buf) = &self.buf else { return };
-        let (w, dpi) = (buf.w, self.dpi());
+        let (w, dpi) = (buf.w, style::strip_dpi(buf.w, self.dpi()));
         if !self.text_ready || !self.chrome.ensure_font(dpi) {
             return;
         }
@@ -340,7 +356,7 @@ impl App {
     }
 
     /// `_slide_top_bar`: under Remote Desktop it jumps (§12a).
-    fn slide_bar(&mut self, down: bool) {
+    pub(super) fn slide_bar(&mut self, down: bool) {
         self.fit_bar();
         if !self.bar.built {
             return;

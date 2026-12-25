@@ -5,8 +5,8 @@
 //! - A file named by the user is taken as it is, whatever its name: opening it
 //!   says what is wrong with it.
 //! - In a folder, and for a pattern, only files whose extension is that of a
-//!   kind that can be opened (`dfv_engine::kinds`) are taken, in natural order
-//!   (`IMG_9` before `IMG_10`); hidden ones aren't, nor what a Mac puts beside
+//!   kind that can be opened (`dfv_engine::kinds`) are taken, in the
+//!   order the viewer and Explorer have (`viewer::folder::order`: `IMG_9` before `IMG_10`); hidden ones aren't, nor what a Mac puts beside
 //!   a file on a foreign disk (`._IMG_9.jpg`).
 //! - A picture that is online only (OneDrive, iCloud) is never
 //!   opened by a folder walk, which would download it: it is told as left out.
@@ -20,18 +20,18 @@
 //!   alike (`A.png` and `a.png` where capitals count, names that aren't text)
 //!   are two.
 
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::Metadata;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{self, AtomicI32};
 
 use dfv_engine::kinds::KINDS;
 use dfv_engine::paths::long_path;
 
-use crate::cmd_decode::cancel_asked;
 use crate::files::{self, FileId};
 use crate::names::fold;
+use crate::viewer::folder::order;
 
 /// A picture to convert.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,9 +78,9 @@ pub struct Found {
 /// Look through `inputs`. `recurse`: the folders inside the folders too.
 /// `out`: the folder that is written to, which isn't walked into (what an
 /// earlier run saved isn't a source), but may itself be given. `so_far` is told
-/// now and then how many pictures were found. After Ctrl+C this ends, with
-/// what it has.
-pub fn find(inputs: &[OsString], recurse: bool, out: &Path, so_far: &mut dyn FnMut(usize)) -> Found {
+/// now and then how many pictures were found. Once `stop` is other than 0 this
+/// ends, with what it has.
+pub fn find(inputs: &[OsString], recurse: bool, out: &Path, stop: &AtomicI32, so_far: &mut dyn FnMut(usize)) -> Found {
     let mut look = Look {
         recurse,
         exts: KINDS.iter().filter(|k| k.ready()).flat_map(|k| k.exts).copied().collect(),
@@ -89,6 +89,7 @@ pub fn find(inputs: &[OsString], recurse: bool, out: &Path, so_far: &mut dyn FnM
         folders: HashMap::new(),
         listings: 0,
         found: Found::default(),
+        stop,
         so_far,
     };
     for input in inputs {
@@ -128,12 +129,17 @@ struct Look<'a> {
     /// Folders read so far. 0 stands for no listing: a file given by name.
     listings: usize,
     found: Found,
+    stop: &'a AtomicI32,
     so_far: &'a mut dyn FnMut(usize),
 }
 
 impl Look<'_> {
+    fn stopped(&self) -> bool {
+        self.stop.load(atomic::Ordering::Acquire) != 0
+    }
+
     fn input(&mut self, input: &OsStr, lists: bool) {
-        if cancel_asked() {
+        if self.stopped() {
             return;
         }
         let path = Path::new(input);
@@ -208,20 +214,21 @@ impl Look<'_> {
         real
     }
 
-    /// What `dir` holds that isn't hidden, in natural order.
+    /// What `dir` holds that isn't hidden, in the order the viewer pages through it.
     fn listing(&mut self, dir: &Path) -> (Vec<Entry>, std::io::Result<()>) {
         self.listings += 1;
         (self.so_far)(self.found.pictures.len());
-        let mut entries: Vec<Entry> = Vec::new();
+        let (stop, mut entries) = (self.stop, Vec::<Entry>::new());
         let read = std::fs::read_dir(long_path(dir)).and_then(|dir| {
-            for e in dir.take_while(|_| !cancel_asked()) {
+            for e in dir.take_while(|_| stop.load(atomic::Ordering::Acquire) == 0) {
                 entries.push(Entry::new(&e?));
             }
             Ok(())
         });
         entries.retain(|e| !e.hidden);
-        entries.sort_by(|a, b| natural(&a.text, &b.text).then_with(|| a.name.cmp(&b.name)));
-        (entries, read)
+        let order = order::in_order(entries.iter().map(|e| e.text.as_str()), |a, b| entries[a].name.cmp(&entries[b].name));
+        let mut entries: Vec<Option<Entry>> = entries.into_iter().map(Some).collect();
+        (order.into_iter().filter_map(|i| entries[i].take()).collect(), read)
     }
 
     /// The pictures in `dir`, then with `recurse` those of its folders.
@@ -245,7 +252,7 @@ impl Look<'_> {
             self.found.failed.push((dir.into(), format!("This folder can't be read: {}", said(&e))));
         }
         for e in entries.iter().filter(|e| e.file || e.link) {
-            if cancel_asked() {
+            if self.stopped() {
                 return inside;
             }
             if !self.exts.contains(e.ext().as_str()) || !(like.is_empty() || matches(like, &e.text)) {
@@ -268,7 +275,7 @@ impl Look<'_> {
             return inside;
         }
         for e in entries.iter().filter(|e| e.folder || e.link) {
-            if cancel_asked() {
+            if self.stopped() {
                 break;
             }
             let path = dir.join(&e.name);
@@ -313,7 +320,7 @@ impl Look<'_> {
             let under = if self.recurse { under } else { PathBuf::new() };
             self.folder(&dir, &under, &folded(&last));
         }
-        if !cancel_asked() && before == (self.found.pictures.len(), self.found.left_out.len(), self.found.failed.len()) {
+        if !self.stopped() && before == (self.found.pictures.len(), self.found.left_out.len(), self.found.failed.len()) {
             self.found.failed.push((path.into(), "No picture has a name like that.".into()));
         }
     }
@@ -478,35 +485,6 @@ fn matches(pattern: &[char], name: &str) -> bool {
     pattern[p..].iter().all(|&c| c == '*')
 }
 
-/// Names in the order a person puts them: numbers by their value, capitals
-/// like small letters. Names that differ only in that are `Equal`.
-pub fn natural(a: &str, b: &str) -> Ordering {
-    let (mut a, mut b) = (a.chars().flat_map(char::to_lowercase).peekable(), b.chars().flat_map(char::to_lowercase).peekable());
-    let number = |s: &mut std::iter::Peekable<_>| -> Vec<char> {
-        let mut digits: Vec<char> = Vec::new();
-        while let Some(d) = std::iter::Peekable::next_if(s, |c: &char| c.is_ascii_digit()) {
-            // (Zeros in front don't count.)
-            if d != '0' || !digits.is_empty() {
-                digits.push(d);
-            }
-        }
-        digits
-    };
-    loop {
-        let order = match (a.peek(), b.peek()) {
-            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
-                let (x, y) = (number(&mut a), number(&mut b));
-                x.len().cmp(&y.len()).then_with(|| x.cmp(&y))
-            }
-            (None, None) => return Ordering::Equal,
-            _ => a.next().cmp(&b.next()),
-        };
-        if order != Ordering::Equal {
-            return order;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,19 +507,19 @@ mod tests {
             Some(list) => format!("@{}", dir.join(list).display()).into(),
             None => dir.join(i).into_os_string(),
         };
-        let found = find(&inputs.iter().map(full).collect::<Vec<_>>(), recurse, &dir.join(out), &mut |_| {});
+        let found = find(&inputs.iter().map(full).collect::<Vec<_>>(), recurse, &dir.join(out), &AtomicI32::new(0), &mut |_| {});
         let text = |p: &Path| p.to_string_lossy().replace('\\', "/");
         let short = |p: &Picture| format!("{} < {}", text(p.path.strip_prefix(dir).unwrap()), text(&p.under));
         (found.pictures.iter().map(|p| short(p).trim_end_matches(" < ").to_string()).collect(), found)
     }
 
+    /// (`IMG_009b` comes before `img_9` since P6-F22, as Explorer has it.)
     #[test]
     fn numbers_go_by_their_value() {
-        let mut names = ["b.jpg", "IMG_10.jpg", "img_9.jpg", "IMG_009b.jpg", "a.jpg", "IMG_1.jpg", "IMG.jpg", "10.jpg", "9.jpg"];
-        names.sort_by(|a, b| natural(a, b));
-        assert_eq!(names, ["9.jpg", "10.jpg", "a.jpg", "b.jpg", "IMG.jpg", "IMG_1.jpg", "img_9.jpg", "IMG_009b.jpg", "IMG_10.jpg"]);
-        assert_eq!(natural("A1.jpg", "a01.JPG"), Ordering::Equal);
-        assert_eq!(natural(&"9".repeat(60), &format!("1{}", "0".repeat(60))), Ordering::Less);
+        let names = ["9.jpg", "10.jpg", "a.jpg", "b.jpg", "IMG.jpg", "IMG_1.jpg", "IMG_009b.jpg", "img_9.jpg", "IMG_10.jpg"];
+        let dir = scratch("order", &names);
+        assert_eq!(look(&dir, &["."], false, "o").0, names);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

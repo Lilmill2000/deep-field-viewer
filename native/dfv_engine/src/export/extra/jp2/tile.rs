@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use super::block::{Cut, Encoder, SIDE};
-use super::wave::{self, Region, Wavelet, BAND_H, BAND_W, MARGIN, REGION_H, REGION_W};
+use super::wave::{self, How, Region, Wavelet, BAND_H, BAND_W, MARGIN, REGION_H, REGION_W};
+use super::Area;
 use crate::error::Error;
-use crate::export::geometry::View;
 use crate::rare::jp2::wave::{zeroes, SPARE};
 use crate::work::{panic_error, spread};
 
@@ -30,7 +30,7 @@ pub enum Stop {
     Words(Error),
 }
 
-/// One of the picture's bands, the same for all three components.
+/// One of the picture's bands, the same for all components.
 #[derive(Clone, Copy, Debug)]
 pub struct Band {
     /// 0 LL, 1 HL, 2 LH, 3 HH.
@@ -68,7 +68,9 @@ pub struct Coded {
 /// What is wanted.
 #[derive(Clone, Copy)]
 pub struct Order<'a> {
-    pub view: View<'a>,
+    pub view: Area<'a>,
+    /// Which components.
+    pub how: How,
     /// How many times it is split.
     pub levels: usize,
     /// Of a component; LL first, then HL, LH and HH from the smallest on.
@@ -150,6 +152,8 @@ struct Queue<T> {
 
 struct Tile<'a, W: Wavelet> {
     order: &'a Order<'a>,
+    /// How many components.
+    parts: usize,
     /// See `encode`.
     enough: f64,
     /// The rows that were told to be done.
@@ -194,11 +198,12 @@ fn band<T: crate::rare::jp2::wave::Plain>() -> Result<Vec<T>, Stop> {
 /// squared) are left out.
 pub fn encode<W: Wavelet, const MEASURE: bool>(order: &Order, enough: f64) -> Result<Coded, Stop> {
     let whole = (order.view.w as usize, order.view.h as usize);
+    let parts = if order.how == How::Cover { 1 } else { 3 };
     let mut levels = Vec::with_capacity(order.levels);
     for level in 0..order.levels {
         let whole = (size(whole.0, level), size(whole.1, level));
         let (across, down) = (whole.0.div_ceil(REGION_W), whole.1.div_ceil(REGION_H));
-        levels.push(Level { whole, across, down, lows: places(3 * across * down)? });
+        levels.push(Level { whole, across, down, lows: places(parts * across * down)? });
     }
     let count = order.bands.last().map_or(0, |b| b.first + b.across * b.down);
     let regions: usize = levels.iter().map(|l| l.across * l.down).sum();
@@ -210,7 +215,7 @@ pub fn encode<W: Wavelet, const MEASURE: bool>(order: &Order, enough: f64) -> Re
         stop: None,
     };
     let spare = Mutex::new(Vec::new());
-    let tile = Tile::<W> { order, enough, told: Mutex::new(0), blocks: places(3 * count)?, levels, count, spare, queue: Mutex::new(queue), news: Condvar::new() };
+    let tile = Tile::<W> { order, parts, enough, told: Mutex::new(0), blocks: places(parts * count)?, levels, count, spare, queue: Mutex::new(queue), news: Condvar::new() };
     let workers = order.threads.clamp(1, 3 * regions);
     spread(workers, workers, |_| tile.work::<MEASURE>());
     let queue = tile.queue.into_inner().unwrap_or_else(|p| p.into_inner());
@@ -313,9 +318,9 @@ impl<W: Wavelet> Tile<'_, W> {
         let l = &self.levels[level];
         let region = l.region(at);
         if level == 0 {
-            fill::<W>(&region, &self.order.view, &mut bench.rows);
+            fill::<W>(&region, &self.order.view, self.order.how, &mut bench.rows);
         }
-        for component in 0..3 {
+        for component in 0..self.parts {
             let place = component * l.across * l.down + at;
             let mut low = self.room()?;
             if level == 0 {
@@ -364,7 +369,7 @@ impl<W: Wavelet> Tile<'_, W> {
         self.news.notify_all();
         for (k, _) in rows.iter().enumerate().filter(|(_, free)| **free) {
             let above = &self.levels[level - 1];
-            for at in (0..3).flat_map(|c| (0..above.across).map(move |x| (c * above.down + 2 * row + k - 1) * above.across + x)) {
+            for at in (0..self.parts).flat_map(|c| (0..above.across).map(move |x| (c * above.down + 2 * row + k - 1) * above.across + x)) {
                 let low = above.low(at).take();
                 low.and_then(Arc::into_inner).into_iter().for_each(|v| self.done_with(v));
             }
@@ -399,7 +404,10 @@ impl<W: Wavelet> Tile<'_, W> {
             let first = component * self.count + band.first + at / l.across * band.across + at % l.across * ACROSS;
             for (k, x) in (0..w).step_by(SIDE).enumerate() {
                 let weight = band.weights[component];
-                let (planes, rest) = code_block::<W, MEASURE>(encoder, &from[x..], (w - x).min(SIDE), h, orient, band.scale, self.enough / weight)?;
+                let (planes, last, rest) = take_block::<W, MEASURE>(encoder, &from[x..], (w - x).min(SIDE), h, band.scale, self.enough / weight);
+                if !code_block::<MEASURE>(encoder, orient, planes, last) {
+                    return Err(Stop::Words(Error::internal("a code block has no room")));
+                }
                 let block = result(encoder, planes, rest * weight, weight)?;
                 let _ = self.blocks[first + k].set(block);
             }
@@ -445,17 +453,19 @@ impl<W: Wavelet> Bench<W> {
 
 // -- The loops, for the CPU at hand ----------------------------------------------------------
 
-newer!(fill, fill_newer, fill_any, <W: Wavelet>, (region: &Region, view: &View, rows: &mut [Vec<W::Value>; 3]));
+newer!(fill, fill_newer, fill_any, <W: Wavelet>, (region: &Region, view: &Area, how: How, rows: &mut [Vec<W::Value>; 3]));
 newer!(gather, gather_newer, gather_any, <W: Wavelet>, (region: &Region, lows: &[Arc<Vec<W::Value>>], first: (usize, usize), rows: &mut [W::Value]));
 newer!(halve, halve_newer, halve_any, <W: Wavelet>, (region: &Region, rows: &mut [W::Value], halves: &mut [W::Value], low: &mut [W::Value], high: &mut [Vec<W::Value>; 3]));
-newer!(code_block, code_block_newer, code_block_any, <W: Wavelet> const MEASURE, (encoder: &mut Encoder, from: &[W::Value], w: usize, h: usize, orient: usize, scale: f32, enough: f64) -> Result<(u32, f64), Stop>);
+newer!(take_block, take_block_newer, take_block_any, <W: Wavelet> const MEASURE, (encoder: &mut Encoder, from: &[W::Value], w: usize, h: usize, scale: f32, enough: f64) -> (u32, u32, f64));
+newer!(code_block, code_block_newer, code_block_any, <> const MEASURE, (encoder: &mut Encoder, orient: usize, planes: u32, last: u32) -> bool);
 
 /// A region of the picture, its colours changed.
 #[inline(always)]
-fn fill_any<W: Wavelet>(region: &Region, view: &View, rows: &mut [Vec<W::Value>; 3]) {
+fn fill_any<W: Wavelet>(region: &Region, view: &Area, how: How, rows: &mut [Vec<W::Value>; 3]) {
+    let size = view.shape.size();
     region.fill(rows.each_mut().map(|r| &mut r[..]), |y, x, out| {
         let n = out[0].len();
-        W::colours(&view.data[y * view.stride + x * 3..][..n * 3], out);
+        W::colours(&view.data[y * view.stride + x * size..][..n * size], view.shape, how, out);
     });
 }
 
@@ -480,13 +490,16 @@ fn halve_any<W: Wavelet>(region: &Region, rows: &mut [W::Value], halves: &mut [W
     region.split::<W>(rows, halves, [low, hl, lh, hh]);
 }
 
+/// The planes of a block, the last that is coded, and what is lost by that.
 #[inline(always)]
-fn code_block_any<W: Wavelet, const MEASURE: bool>(encoder: &mut Encoder, from: &[W::Value], w: usize, h: usize, orient: usize, scale: f32, enough: f64) -> Result<(u32, f64), Stop> {
+fn take_block_any<W: Wavelet, const MEASURE: bool>(encoder: &mut Encoder, from: &[W::Value], w: usize, h: usize, scale: f32, enough: f64) -> (u32, u32, f64) {
     let planes = W::block(encoder, from, w, h, scale);
     let (last, rest) = if MEASURE { encoder.leave_out(planes, enough) } else { (0, 0.0) };
-    if encoder.encode::<MEASURE>(orient, planes, last) {
-        Ok((planes, rest))
-    } else {
-        Err(Stop::Words(Error::internal("a code block has no room")))
-    }
+    (planes, last, rest)
+}
+
+/// (Apart from the wavelets, so that there is one for all of them.)
+#[inline(always)]
+fn code_block_any<const MEASURE: bool>(encoder: &mut Encoder, orient: usize, planes: u32, last: u32) -> bool {
+    encoder.encode::<MEASURE>(orient, planes, last)
 }

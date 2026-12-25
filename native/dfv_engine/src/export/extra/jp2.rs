@@ -1,4 +1,6 @@
-//! JPEG 2000 (PHASE6_DESIGN W4), 8-bit RGB; E6 adds RGBA and 16 bit.
+//! JPEG 2000 (PHASE6_DESIGN W4), 8 or 16 bits, with opacity or without. That
+//! is a fourth component, which the channel definition box says it is, and it
+//! is always coded without loss: a file with loss has two wavelets then.
 //!
 //! The encoder is the engine's own: OpenJPEG's takes two to six times as long,
 //! as it goes through its memory for every step, codes the bit planes that are
@@ -13,6 +15,9 @@
 //!   plain colours and very dark ones are larger so.) Python can't: OpenJPEG
 //!   gives the mixed colours too few bits, and some pictures came back wrong.
 //! - the profile, the resolution, EXIF, XMP and IPTC are written.
+//!
+//! With loss the colours of pixels that can't be seen would show in those beside
+//! them: `rich::change::calm_unseen` has been over the picture before.
 
 /// Makes `$name` run `$any` compiled for the instructions of CPUs since 2013
 /// where there are such.
@@ -45,16 +50,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use super::pnm::start;
-use super::{io_refusal, Out, Page};
+use super::{Out, Page, Pixels, io_refusal};
 use crate::error::Error;
 use crate::export::geometry::View;
+use crate::export::tiff::Shape;
 use crate::export::{jpeg, Refusal};
 use crate::messages;
 use crate::meta::wrap;
 use crate::rare::jp2::wave::SPARE;
 use crate::work::spread;
 use tile::{Band, Coded, Order, Stop};
-use wave::{REGION_H, REGION_W};
+use wave::{Exact, How, Smooth, REGION_H, REGION_W};
 
 pub const READY: bool = true;
 
@@ -84,23 +90,100 @@ fn step(band: (usize, usize)) -> (u32, i32) {
     (bits & 0x7FF, power - 13)
 }
 
-/// How a picture is coded.
+/// The pixels, or a part of them, read in place.
+#[derive(Clone, Copy)]
+pub struct Area<'a> {
+    data: &'a [u8],
+    stride: usize,
+    w: u32,
+    h: u32,
+    shape: Shape,
+}
+
+impl<'a> Area<'a> {
+    fn of(pixels: Pixels<'a>) -> Result<Area<'a>, Refusal> {
+        Ok(match pixels {
+            Pixels::Plain(v) => Area { data: v.data, stride: v.stride, w: v.w, h: v.h, shape: Shape::RGB8 },
+            Pixels::Rich(p) if p.bits() <= 16 => {
+                let shape = Shape { channels: p.channels(), bits: p.bits() as u16 };
+                Area { data: p.samples.bytes(), stride: p.width as usize * shape.size(), w: p.width, h: p.height, shape }
+            }
+            Pixels::Rich(_) => return Err(Refusal::Words(Error::internal("this format takes no floats"))),
+        })
+    }
+
+    fn crop(&self, x: u32, y: u32, w: u32, h: u32) -> Area<'a> {
+        Area { data: &self.data[y as usize * self.stride + x as usize * self.shape.size()..], w, h, ..*self }
+    }
+
+    /// Its colours in 8 bits, made in `room` where they aren't.
+    fn plain<'b>(&self, room: &'b mut Vec<u8>) -> View<'b>
+    where
+        'a: 'b,
+    {
+        let (w, size) = (self.w as usize, self.shape.size());
+        if self.shape == Shape::RGB8 {
+            return View { data: self.data, stride: self.stride, w: self.w, h: self.h };
+        }
+        for row in self.data.chunks(self.stride).take(self.h as usize) {
+            for p in row[..w * size].chunks_exact(size) {
+                room.extend(match self.shape.bits {
+                    8 => [p[0], p[1], p[2]],
+                    _ => [0, 1, 2].map(|c| wave::sample16(p, c) as u32).map(|v| ((v * 255 + 32_768) >> 16) as u8),
+                });
+            }
+        }
+        View { data: room, stride: w * 3, w: self.w, h: self.h }
+    }
+
+    fn deep(&self) -> bool {
+        self.shape.bits > 8
+    }
+}
+
+/// How the colours are coded, or the opacity.
 #[derive(Clone, Copy, PartialEq)]
 enum Way {
     /// The 9/7 wavelet, its colours mixed.
     Smooth,
-    /// The 5/3 wavelet, exact, with the colours mixed or as they are.
-    Exact { mixed: bool },
+    /// The 5/3 wavelet, exact, for so many bits, with the colours mixed or as
+    /// they are.
+    Exact { mixed: bool, bits: u32 },
 }
 
 impl Way {
     /// The exponent of a band (A.6.4): for the 5/3 wavelet its range, where
-    /// mixed colours have a bit more than the picture.
+    /// mixed colours have a bit more than the picture; for the other how many
+    /// steps make the whole range, whatever its bits.
     fn exponent(self, level: usize, orient: usize) -> u32 {
         match self {
-            Way::Exact { mixed } => 8 + mixed as u32 + (orient as u32).count_ones(),
+            Way::Exact { mixed, bits } => bits + mixed as u32 + (orient as u32).count_ones(),
             Way::Smooth => (8 - step((level, orient)).1) as u32,
         }
+    }
+
+    /// The quantiser's marker from its style on (A.6.4).
+    fn quantiser(self, levels: usize) -> Vec<u8> {
+        let lossless = self != Way::Smooth;
+        let mut quantiser = vec![(GUARD << 5) as u8 | if lossless { 0 } else { 2 }];
+        for (level, orient) in [(levels, 0)].into_iter().chain((1..=levels).rev().flat_map(|l| [(l, 1), (l, 2), (l, 3)])) {
+            let exponent = self.exponent(level, orient);
+            if lossless {
+                quantiser.push((exponent << 3) as u8);
+            } else {
+                quantiser.extend(((exponent << 11 | step((level, orient)).0) as u16).to_be_bytes());
+            }
+        }
+        quantiser
+    }
+}
+
+/// The picture coded without loss, in the numbers its depth needs.
+fn exactly(order: &Order) -> Result<Coded, Stop> {
+    if order.view.deep() {
+        tile::encode::<Exact<i32>, false>(order, 0.0)
+    } else {
+        tile::encode::<Exact<i16>, false>(order, 0.0)
     }
 }
 
@@ -111,7 +194,7 @@ pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
 /// `write` for a picture put together of parts of another (`export::piece`): with
 /// the error that a JPEG of that one has, `error`.
 pub fn write_with(page: &Page, error: Option<f64>, out: &mut dyn Out) -> Result<(), Refusal> {
-    let view = page.plain()?;
+    let view = Area::of(page.pixels)?;
     let (w, h) = (view.w as usize, view.h as usize);
     if w == 0 || h == 0 {
         return Err(Refusal::Words(Error::internal("the picture has no pixels")));
@@ -122,13 +205,24 @@ pub fn write_with(page: &Page, error: Option<f64>, out: &mut dyn Out) -> Result<
     let lossless = page.lossless || page.quality >= 100;
     let levels = (w.min(h).ilog2() as usize).clamp(1, LEVELS);
     let bands = tile::bands(w, h, levels, if lossless { &|_, _| (1.0, [1.0; 3]) } else { &quantiser });
-    let order = Order { view, levels, bands: &bands, threads: page.threads, cancel: page.cancel, rows_done: page.rows_done };
-    let (way, coded, steep) = if lossless { exact(&order).map_err(refusal)? } else { lossy(&order, page, error)? };
-    let planes = |b: &Band| way.exponent(b.level, b.orient) + GUARD - 1;
-    let packets = packets::packets(&coded, &bands, w, h, levels, &planes, steep).map_err(refusal)?;
+    let alpha = view.shape.channels == 4;
+    // (The opacity comes last, a fourth of the work.)
+    let colours_done = |rows: u32| (page.rows_done)(if alpha { (rows as u64 * 3 / 4) as u32 } else { rows });
+    let order = Order { view, how: How::Mixed, levels, bands: &bands, threads: page.threads, cancel: page.cancel, rows_done: &colours_done };
+    let (way, mut coded, steep) = if lossless { exact(&order).map_err(refusal)? } else { lossy(&order, page, error)? };
+    if alpha {
+        let rows_done = |rows: u32| (page.rows_done)((h as u64 * 3 / 4) as u32 + rows.div_ceil(4).min(view.h.div_ceil(4)));
+        let order = Order { how: How::Cover, rows_done: &rows_done, ..order };
+        let cover = exactly(&order).map_err(refusal)?.blocks;
+        coded.blocks.try_reserve_exact(cover.len()).map_err(|_| refusal(Stop::Memory))?;
+        coded.blocks.extend(cover);
+    }
+    let ways = [way, Way::Exact { mixed: false, bits: view.shape.bits as u32 }];
+    let planes = |b: &Band, component: usize| ways[component / 3].exponent(b.level, b.orient) + GUARD - 1;
+    let packets = packets::packets(&coded, &bands, (w, h), levels, &planes, steep).map_err(refusal)?;
     let bytes: u64 = packets.iter().map(|p| p.header.len() as u64 + p.blocks.iter().map(|b| b.1 as u64).sum::<u64>()).sum();
-    let head = codestream(view.w, view.h, levels, way, bytes);
-    let [before, after, last] = boxes(page, view.w, view.h, head.len() as u64 + bytes + 2);
+    let head = codestream(&view, levels, ways, bytes);
+    let [before, after, last] = boxes(page, &view, head.len() as u64 + bytes + 2);
     start(out, &before)?;
     start(out, page.icc.unwrap_or_default())?;
     start(out, &after)?;
@@ -168,7 +262,7 @@ fn quantiser(level: usize, orient: usize) -> (f32, [f64; 3]) {
 fn exact(order: &Order) -> Result<(Way, Coded, Option<f64>), Stop> {
     let sizes = [AtomicU64::new(0), AtomicU64::new(0)];
     let coded = |order: &Order, k: usize| -> Result<Coded, Stop> {
-        let coded = if k == 0 { tile::encode::<wave::Exact, false>(order, 0.0)? } else { tile::encode::<wave::Apart, false>(order, 0.0)? };
+        let coded = exactly(&Order { how: [How::Mixed, How::Apart][k], ..*order })?;
         let bytes = coded.blocks.iter().filter_map(OnceLock::get).map(|b| b.bytes.len() as u64).sum();
         sizes[k].fetch_add(bytes, Ordering::Relaxed);
         Ok(coded)
@@ -195,7 +289,7 @@ fn exact(order: &Order) -> Result<(Way, Coded, Option<f64>), Stop> {
         (better(), Some(coded(order, better())?))
     };
     let coded = coded.ok_or_else(|| Stop::Words(Error::internal("nothing was coded")))?;
-    Ok((Way::Exact { mixed: k == 0 }, coded, None))
+    Ok((Way::Exact { mixed: k == 0, bits: order.view.shape.bits as u32 }, coded, None))
 }
 
 /// Coded with the `error` of a JPEG of the page's quality, less 2 dB
@@ -213,18 +307,18 @@ fn lossy(order: &Order, page: &Page, error: Option<f64>) -> Result<(Way, Coded, 
     let tried: Vec<OnceLock<Result<Coded, Stop>>> = parts.iter().map(|_| OnceLock::new()).collect();
     spread(tiles.len() + parts.len(), page.threads, |k| match k.checked_sub(tiles.len()) {
         None => {
-            let _ = errors[k].set(loss::jpeg_error(&tiles[k], page.quality.clamp(1, 100)));
+            let _ = errors[k].set(loss::jpeg_error(&tiles[k].plain(&mut Vec::new()), page.quality.clamp(1, 100)));
         }
         Some(k) => {
             let part = parts[k];
             let bands = tile::bands(part.w as usize, part.h as usize, order.levels, &quantiser);
             let order = Order { view: part, bands: &bands, threads: 1, rows_done: &|_| (), ..*order };
-            let _ = tried[k].set(tile::encode::<wave::Smooth, true>(&order, 0.0));
+            let _ = tried[k].set(tile::encode::<Smooth, true>(&order, 0.0));
         }
     });
     let mse = error.unwrap_or_else(|| errors.iter().filter_map(OnceLock::get).sum::<f64>() / tiles.len() as f64);
     let mse = (mse / 10f64.powf(0.2)).max(255.0 * 255.0 / 1e7);
-    let allowed = |view: &View| mse * 3.0 * view.w as f64 * view.h as f64;
+    let allowed = |view: &Area| mse * 3.0 * view.w as f64 * view.h as f64;
     let mut coded = Vec::with_capacity(parts.len());
     for t in tried {
         coded.extend(t.into_inner().transpose().map_err(refusal)?);
@@ -236,7 +330,7 @@ fn lossy(order: &Order, page: &Page, error: Option<f64>) -> Result<(Way, Coded, 
     let guess = guess.filter(|s| s.is_finite()).map(|s| s / 2.0);
     for (again, enough) in [guess, Some(5.0 * mse), Some(0.0)].into_iter().flatten().enumerate() {
         let order = if again == 0 { *order } else { Order { rows_done: &|_| (), ..*order } };
-        let coded = tile::encode::<wave::Smooth, true>(&order, enough).map_err(refusal)?;
+        let coded = tile::encode::<Smooth, true>(&order, enough).map_err(refusal)?;
         let steep = packets::steepness(&[&coded.blocks], allowed(view)).map_err(refusal)?;
         // (Else some that weren't coded may be needed.)
         if enough == 0.0 || steep.is_some_and(|s| s >= enough) {
@@ -250,7 +344,7 @@ fn lossy(order: &Order, page: &Page, error: Option<f64>) -> Result<(Way, Coded, 
 const PART: (u32, u32) = (REGION_W as u32 / 2, REGION_H as u32);
 
 /// `side` x `side` parts of the picture, evenly spread; none of one too narrow.
-fn parts<'a>(view: &View<'a>, side: u32) -> Vec<View<'a>> {
+fn parts<'a>(view: &Area<'a>, side: u32) -> Vec<Area<'a>> {
     let (w, h) = PART;
     if view.w < w || view.h < h {
         return Vec::new();
@@ -267,35 +361,35 @@ fn refusal(stop: Stop) -> Refusal {
     }
 }
 
-/// The codestream up to the packets (annex A), of which there are `bytes`.
-fn codestream(w: u32, h: u32, levels: usize, way: Way, bytes: u64) -> Vec<u8> {
-    let lossless = way != Way::Smooth;
+/// The codestream up to the packets (annex A), of which there are `bytes`;
+/// `ways`: the colours' and the opacity's.
+fn codestream(view: &Area, levels: usize, ways: [Way; 2], bytes: u64) -> Vec<u8> {
+    let Area { w, h, shape, .. } = *view;
+    let [way, cover] = ways;
     let mut head = vec![0xFF, 0x4F];
     let mut marker = |code: u8, body: &[u8]| {
         head.extend([0xFF, code]);
         head.extend((body.len() as u16 + 2).to_be_bytes());
         head.extend(body);
     };
-    // SIZ: the picture, one tile, three components of 8 bits.
+    // SIZ: the picture, one tile, the components.
     let mut size = vec![0, 0];
     for v in [w, h, 0, 0, w, h, 0, 0] {
         size.extend(v.to_be_bytes());
     }
-    size.extend([0, 3, 7, 1, 1, 7, 1, 1, 7, 1, 1]);
+    size.extend([0, shape.channels as u8]);
+    size.extend([shape.bits as u8 - 1, 1, 1].repeat(shape.channels));
     marker(0x51, &size);
     // COD: resolution by resolution, one layer, the colours mixed or not;
     // blocks of 2^(4 + 2) samples on a side.
-    marker(0x52, &[0, 2, 0, 1, (way != Way::Exact { mixed: false }) as u8, levels as u8, 4, 4, 0, lossless as u8]);
-    let mut quantiser = vec![(GUARD << 5) as u8 | if lossless { 0 } else { 2 }];
-    for (level, orient) in [(levels, 0)].into_iter().chain((1..=levels).rev().flat_map(|l| [(l, 1), (l, 2), (l, 3)])) {
-        let exponent = way.exponent(level, orient);
-        if lossless {
-            quantiser.push((exponent << 3) as u8);
-        } else {
-            quantiser.extend(((exponent << 11 | step((level, orient)).0) as u16).to_be_bytes());
-        }
+    let mixed = !matches!(way, Way::Exact { mixed: false, .. });
+    marker(0x52, &[0, 2, 0, 1, mixed as u8, levels as u8, 4, 4, 0, (way != Way::Smooth) as u8]);
+    marker(0x5C, &way.quantiser(levels));
+    if shape.channels == 4 {
+        // COC and QCC: the same of the opacity alone.
+        marker(0x53, &[3, 0, levels as u8, 4, 4, 0, 1]);
+        marker(0x5D, &[&[3], &cover.quantiser(levels)[..]].concat());
     }
-    marker(0x5C, &quantiser);
     // SOT: the only part of the only tile. (0: up to the end.)
     let len = u32::try_from(bytes + 14).unwrap_or(0).to_be_bytes();
     marker(0x90, &[0, 0, len[0], len[1], len[2], len[3], 0, 1]);
@@ -305,7 +399,8 @@ fn codestream(w: u32, h: u32, levels: usize, way: Way, bytes: u64) -> Vec<u8> {
 
 /// The boxes before the codestream of `bytes` (annex I): up to the profile, if
 /// the page has one, after it, and what begins the codestream's own.
-fn boxes(page: &Page, w: u32, h: u32, bytes: u64) -> [Vec<u8>; 3] {
+fn boxes(page: &Page, view: &Area, bytes: u64) -> [Vec<u8>; 3] {
+    let Area { w, h, shape, .. } = *view;
     /// A box, of which `more` bytes follow elsewhere.
     fn put(name: &[u8; 4], body: &[u8], more: usize) -> Vec<u8> {
         let mut b = ((body.len() + more) as u32 + 8).to_be_bytes().to_vec();
@@ -314,10 +409,14 @@ fn boxes(page: &Page, w: u32, h: u32, bytes: u64) -> [Vec<u8>; 3] {
         b
     }
     let profile = page.icc.map_or(0, <[u8]>::len);
-    let mut head = put(b"ihdr", &[&h.to_be_bytes()[..], &w.to_be_bytes(), &[0, 3, 7, 7, 0, 0]].concat(), 0);
+    let mut head = put(b"ihdr", &[&h.to_be_bytes()[..], &w.to_be_bytes(), &[0, shape.channels as u8, shape.bits as u8 - 1, 7, 0, 0]].concat(), 0);
     // (sRGB, or the profile that follows.)
     head.extend(put(b"colr", if page.icc.is_none() { &[1, 0, 0, 0, 0, 0, 16] } else { &[2, 0, 0] }, profile));
     let mut after = Vec::new();
+    if shape.channels == 4 {
+        // What the four are: red, green, blue, and the opacity of all.
+        after = put(b"cdef", &[0, 4, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 2, 0, 2, 0, 0, 0, 3, 0, 3, 0, 1, 0, 0], 0);
+    }
     if let Some(ppi) = Some(page.ppi).filter(|p| p.is_finite() && (1.0..65535.0).contains(p)) {
         // Pixels a metre as a / b * 10^e: an inch is 254 / 10^4 of it.
         let (mut a, mut e) = (ppi, 4);
@@ -327,7 +426,7 @@ fn boxes(page: &Page, w: u32, h: u32, bytes: u64) -> [Vec<u8>; 3] {
         let (a, b) = ((a.round() as u16).to_be_bytes(), 254u16.to_be_bytes());
         let v = [a[0], a[1], b[0], b[1], a[0], a[1], b[0], b[1], e as u8, e as u8];
         // Of the original, and for a display.
-        after = put(b"res ", &[put(b"resc", &v, 0), put(b"resd", &v, 0)].concat(), 0);
+        after.extend(put(b"res ", &[put(b"resc", &v, 0), put(b"resd", &v, 0)].concat(), 0));
     }
     let mut before = put(b"jP  ", &[0x0D, 0x0A, 0x87, 0x0A], 0);
     before.extend(put(b"ftyp", b"jp2 \0\0\0\0jp2 ", 0));

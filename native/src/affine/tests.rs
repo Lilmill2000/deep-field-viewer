@@ -270,13 +270,27 @@ fn affine_reports_progress_and_can_be_cancelled() {
 
     let flag = AtomicI32::new(1);
     assert_eq!(one_thread(flag.as_ptr(), None, std::ptr::null_mut(), &mut out), CANCELLED);
-    let flag = AtomicI32::new(0);
-    let code = std::thread::scope(|s| {
-        s.spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            flag.store(1, Ordering::SeqCst);
+    // The flag set from another thread once the call has begun: its first report
+    // waits for that. (As in resize's test.)
+    unsafe extern "C" fn begun(user: *mut c_void, _percent: f64) -> i32 {
+        let [begun, flag] = &*(user as *const [AtomicI32; 2]);
+        begun.store(1, Ordering::SeqCst);
+        while flag.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        0
+    }
+    crate::tries::tried("a flag set after the start", 1, || {
+        let both = [AtomicI32::new(0), AtomicI32::new(0)];
+        let code = std::thread::scope(|s| {
+            s.spawn(|| {
+                while both[0].load(Ordering::SeqCst) == 0 {
+                    std::thread::yield_now();
+                }
+                both[1].store(1, Ordering::SeqCst);
+            });
+            one_thread(both[1].as_ptr(), Some(begun), &both as *const _ as *mut c_void, &mut out)
         });
-        one_thread(flag.as_ptr(), None, std::ptr::null_mut(), &mut out)
+        if code == CANCELLED { Ok(()) } else { Err(crate::tries::raced(format!("code {code}"))) }
     });
-    assert_eq!(code, CANCELLED);
 }

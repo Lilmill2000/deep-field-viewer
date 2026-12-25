@@ -9,23 +9,21 @@
 #include "config/aom_config.h"
 #include "config/aom_dsp_rtcd.h"
 
-/* The 64x64 sum of differences the encoder uses: 1 SSE2, 3 AVX2, 4 AVX-512
- * (only with its CONFIG_HIGHWAY; it has no SSE4.1 one), 5 NEON, with the dot
- * product or without; 0 before the first encoder was made. */
+/* The 64x64 variance the encoder uses: 1 SSE2, 3 AVX2 (it has no SSE4.1 or
+ * AVX-512 one), 5 NEON, with the dot product or without; 0 before the first
+ * encoder was made. (Not the sum of differences, which is plain C here:
+ * only films need it, build_deps.py.) */
 int dfv_probe_aom_level(void) {
-    const void *const f = (const void *) aom_sad64x64;
+    const void *const f = (const void *) aom_variance64x64;
     if (!f) return 0;
-#if CONFIG_HIGHWAY && HAVE_AVX512
-    if (f == (const void *) aom_sad64x64_avx512) return 4;
-#endif
 #if HAVE_AVX2
-    if (f == (const void *) aom_sad64x64_avx2) return 3;
+    if (f == (const void *) aom_variance64x64_avx2) return 3;
 #endif
 #if HAVE_NEON
-    if (f == (const void *) aom_sad64x64_neon) return 5;
+    if (f == (const void *) aom_variance64x64_neon) return 5;
 #endif
 #if HAVE_NEON_DOTPROD
-    if (f == (const void *) aom_sad64x64_neon_dotprod) return 5;
+    if (f == (const void *) aom_variance64x64_neon_dotprod) return 5;
 #endif
     return 1;
 }

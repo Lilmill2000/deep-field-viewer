@@ -49,7 +49,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     )]
     #[inline(never)]
     pub(crate) fn decode_mcu_ycbcr_progressive(
-        &mut self, pixels: &mut [u8]
+        &mut self, pixels: &mut [u8], stop: &dyn Fn() -> bool
     ) -> Result<(), DecodeErrors> {
         setup_component_params(self)?;
 
@@ -108,15 +108,15 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         let mut stream = BitStream::new_progressive(self.succ_low, self.spec_start, self.spec_end);
 
         // there are multiple scans in the stream, this should resolve the first scan
-        let result = self.parse_entropy_coded_data(&mut stream, &mut block);
+        let result = self.parse_entropy_coded_data(&mut stream, &mut block, stop);
 
         if result.is_err() {
-            return if self.options.strict_mode() {
+            return if self.options.strict_mode() || stop() { // DFV CHANGE: or stopped
                 Err(result.err().unwrap())
             } else {
                 error!("{}", result.err().unwrap());
                 // Go process it and return as much as we can, exiting here
-                return self.finish_progressive_decoding(&block, pixels);
+                return self.finish_progressive_decoding(&block, pixels, stop);
             };
         }
 
@@ -143,12 +143,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         self.spec_end
                     );
                     // after every SOS, marker, parse data for that scan.
-                    let result = self.parse_entropy_coded_data(&mut stream, &mut block);
+                    let result = self.parse_entropy_coded_data(&mut stream, &mut block, stop);
 
                     // Do not error out too fast, allows the decoder to continue as much as possible
                     // even after errors
                     if result.is_err() {
-                        return if self.options.strict_mode() {
+                        return if self.options.strict_mode() || stop() { // DFV CHANGE: or stopped
                             Err(result.err().unwrap())
                         } else {
                             error!("{}", result.err().unwrap());
@@ -205,7 +205,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             }
         }
 
-        self.finish_progressive_decoding(&block, pixels)
+        self.finish_progressive_decoding(&block, pixels, stop)
     }
 
     /// DFV CHANGE (new method; dfv_engine's whole-file JPEG reader,
@@ -235,7 +235,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     pub fn dfv_progressive_coefficients(
         &mut self
     ) -> Result<Option<(crate::dfv::CoeffLayout, [Vec<i16>; MAX_COMPONENTS])>, DecodeErrors> {
-        self.dfv_progressive_coefficients_looking(&mut |_, _| {})
+        self.dfv_progressive_coefficients_looking(&mut |_, _| {}, &|| false)
     }
 
     /// DFV CHANGE (new method; dfv_engine's progressive coarse look,
@@ -247,11 +247,16 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// zune stores it) and whatever AC coefficients came before. The scans
     /// after it are read as before; nothing else changes.
     ///
+    /// `stop` is asked before each row of blocks of a scan (PHASE6_DESIGN 9,
+    /// N4): once it says yes this ends with [`crate::dfv::STOPPED`], never
+    /// with the coefficients read so far.
+    ///
     /// # Errors
     /// Those `decode_into` gives for the frame.
     #[allow(clippy::too_many_lines, clippy::type_complexity)]
     pub fn dfv_progressive_coefficients_looking(
-        &mut self, dc_in: &mut dyn FnMut(&crate::dfv::CoeffLayout, &[Vec<i16>; MAX_COMPONENTS])
+        &mut self, dc_in: &mut dyn FnMut(&crate::dfv::CoeffLayout, &[Vec<i16>; MAX_COMPONENTS]),
+        stop: &dyn Fn() -> bool
     ) -> Result<Option<(crate::dfv::CoeffLayout, [Vec<i16>; MAX_COMPONENTS])>, DecodeErrors> {
         use crate::dfv::{CoeffComponent, CoeffLayout};
 
@@ -334,9 +339,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         let mut dc_done = [false; MAX_COMPONENTS];
         let mut told = false;
 
-        let result = self.parse_entropy_coded_data(&mut stream, &mut block);
+        let result = self.parse_entropy_coded_data(&mut stream, &mut block, stop);
         if let Err(e) = result {
-            return if self.options.strict_mode() { Err(e) } else { Ok(Some((layout, block))) };
+            return if self.options.strict_mode() || stop() { Err(e) } else { Ok(Some((layout, block))) };
         }
         if self.dfv_dc_read(&mut dc_done) && !told {
             told = true;
@@ -357,9 +362,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         self.spec_start,
                         self.spec_end
                     );
-                    let result = self.parse_entropy_coded_data(&mut stream, &mut block);
+                    let result = self.parse_entropy_coded_data(&mut stream, &mut block, stop);
                     if let Err(e) = result {
-                        if self.options.strict_mode() {
+                        if self.options.strict_mode() || stop() {
                             return Err(e);
                         }
                         break 'eoi;
@@ -438,7 +443,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
     #[allow(clippy::too_many_lines, clippy::cast_sign_loss)]
     fn parse_entropy_coded_data(
-        &mut self, stream: &mut BitStream, buffer: &mut [Vec<i16>; MAX_COMPONENTS]
+        &mut self, stream: &mut BitStream, buffer: &mut [Vec<i16>; MAX_COMPONENTS],
+        stop: &dyn Fn() -> bool
     ) -> Result<(), DecodeErrors> {
         self.reset_prog_params(stream);
 
@@ -472,6 +478,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             let mcu_height = (self.info.height as usize * component.vertical_sample).div_ceil(self.v_max * 8);
 
             for i in 0..mcu_height {
+                if stop() {
+                    return Err(crate::dfv::STOPPED); // DFV CHANGE: `dfv_decode_into_unless`
+                }
                 for j in 0..mcu_width {
                     if self.spec_start != 0 && self.succ_high == 0 && stream.eob_run > 0 {
                         // handle EOB runs here.
@@ -595,6 +604,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             // Components shall not be interleaved in progressive mode, except for
             // the DC coefficients in the first scan for each component of a progressive frame.
             for i in 0..self.mcu_y {
+                if stop() {
+                    return Err(crate::dfv::STOPPED); // DFV CHANGE: `dfv_decode_into_unless`
+                }
                 for j in 0..self.mcu_x {
                     // process scan n elements in order
                     for k in 0..self.num_scans {
@@ -690,7 +702,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     #[allow(clippy::too_many_lines)]
     #[allow(clippy::needless_range_loop, clippy::cast_sign_loss)]
     fn finish_progressive_decoding(
-        &mut self, block: &[Vec<i16>; MAX_COMPONENTS], pixels: &mut [u8]
+        &mut self, block: &[Vec<i16>; MAX_COMPONENTS], pixels: &mut [u8], stop: &dyn Fn() -> bool
     ) -> Result<(), DecodeErrors> {
         // This function is complicated because we need to replicate
         // the function in mcu.rs
@@ -756,6 +768,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
         // dequantize, idct and color convert.
         for i in 0..mcu_height {
+            if stop() {
+                return Err(crate::dfv::STOPPED); // DFV CHANGE: `dfv_decode_into_unless`
+            }
             'component: for (position, component) in &mut self.components.iter_mut().enumerate() {
                 if !component.needed {
                     continue 'component;

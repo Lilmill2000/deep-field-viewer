@@ -31,8 +31,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use dfv_engine::budget::ram_for_an_open;
+use dfv_engine::how::Count;
 use dfv_engine::raw_preview::RawPreview;
-use dfv_engine::{worker_count, Budget, Error, Frame, Look, Store};
+use dfv_engine::{worker_count, Budget, Error, Frame, How, Look, Store};
 
 use super::cache::{self, Stamp};
 use super::colour::Screen;
@@ -160,10 +161,19 @@ struct Stats {
     stores: Vec<Arc<Store>>,
 }
 
+/// Which page of a file, and how many it has if that was counted, with the
+/// `Stamp` the file had then.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Page {
+    /// From 0.
+    pub page: u32,
+    pub known: Option<(Stamp, Count)>,
+}
+
 /// What is wanted of a file.
 enum Want {
     /// The picture; of a RAW with a JPEG in it that (`Raw::Preview`).
-    Picture,
+    Picture(Page),
     /// The RAW's real decode (`want_real`).
     Real,
     /// `Sensor`, for the size of the JPEG shown (`want_look`).
@@ -280,8 +290,13 @@ impl Opener {
     /// replaces any request still waiting; the thread is started if it is
     /// not running. Gives the token.
     pub fn want(&'static self, path: PathBuf) -> u64 {
+        self.want_page(path, Page::default())
+    }
+
+    /// The same for one page of the file.
+    pub fn want_page(&'static self, path: PathBuf, page: Page) -> u64 {
         let token = self.token.fetch_add(1, Ordering::AcqRel) + 1;
-        self.ask(token, path, Want::Picture);
+        self.ask(token, path, Want::Picture(page));
         token
     }
 
@@ -530,6 +545,7 @@ impl Opener {
                 continue;
             }
             let real = matches!(what, Want::Real);
+            let page = if let Want::Picture(page) = what { page } else { Page::default() };
             // The pictures replaced or skipped are read until their loaders
             // notice they have been told to stop; until then their memory isn't free.
             self.settle(Duration::from_secs(30));
@@ -539,11 +555,14 @@ impl Opener {
             let decode_started = trace::now();
             let t0 = Instant::now();
             let stamp = cache::stamp(&path);
-            let result = self.open_one(&path, real);
+            let result = self.open_one(&path, page.page, real);
             let read_ms = t0.elapsed().as_secs_f64() * 1e3;
             let mut raw = if real { Raw::Real } else { Raw::No };
             let result = match result {
                 Ok((store, frame, preview)) => {
+                    if let Some((_, count)) = page.known.filter(|k| stamp == Some(k.0)) {
+                        store.pages_known(count);
+                    }
                     if preview {
                         raw = Raw::Preview;
                     }
@@ -654,7 +673,7 @@ impl Opener {
     /// camera RAW its embedded preview first (§12b; true: it is the
     /// preview). `real`: the RAW's real decode, with the preview on screen
     /// (whose memory is not given back to it: both are held until it is in).
-    fn open_one(&self, path: &std::path::Path, real: bool) -> Result<(Arc<Store>, Arc<Frame>, bool), Error> {
+    fn open_one(&self, path: &std::path::Path, page: u32, real: bool) -> Result<(Arc<Store>, Arc<Frame>, bool), Error> {
         {
             // `hold_open` (test only): wait here until released.
             let mut g = self.lock();
@@ -689,7 +708,7 @@ impl Opener {
             let (store, preview) = match (!real).then(|| raw_preview(path, budget)).flatten() {
                 Some(store) => (store, true),
                 // (A picture too big for memory is held reduced: P4-13.)
-                None => (Store::open_held(path, budget)?, false),
+                None => (Store::open_how(path, budget, How { page, held: true, shown: true, ..How::default() })?, false),
             };
             // Level 0 in memory of its own, or for an uncompressed RGB TIFF
             // the file's mapping (P4-8, PHASE4_DESIGN 6.1).

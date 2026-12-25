@@ -52,7 +52,7 @@ FACTS = ("kind", "width", "height", "bits", "grey", "ppi", "icc_len", "profile",
 OTHERS = re.compile(r"doesn't read .* pictures on (Linux|macOS) yet")
 NOT_YET = {} if sys.platform == "win32" else {
            "heif": OTHERS,
-           BY_WINDOWS: re.compile(r"this system has no codec of its own for camera RAW|this version doesn't use macOS' ImageIO yet")}
+           BY_WINDOWS: re.compile(r"this system has no codec of its own for camera RAW|this version doesn't use macOS' ImageIO")}
 # The formats that may be missing in "Saved and read back", on any system.
 NOT_WRITTEN = set()
 OF_WINDOWS = re.compile(r"\b(windows|microsoft|explorer|drives?|store|pc)\b", re.I)
@@ -61,11 +61,14 @@ OF_WINDOWS = re.compile(r"\b(windows|microsoft|explorer|drives?|store|pc)\b", re
 # whose mean difference from it stays below so many levels (Windows: JPEG 2.6,
 # JPEG XL 3.2, GIF 6.5; PPM and PFM keep 16 bits, which are shown another way than a PNG's, 0.25). The others are only written, and opened again.
 EXACT = {("png", ""), ("tiff", ""), ("bmp", ""), ("tga", ""), ("qoi", ""), ("fits", ""), ("pam", ""),
-         ("webp", "--lossless"), ("jxl", "--lossless"), ("avif", "--lossless"), ("jp2", "--lossless"), ("jxr", "--lossless"),
-         ("pcx", ""), ("psd", ""), ("dds", ""), ("sgi", "")}
-NEAR = {"jpeg": 5, "webp": 5, "jxl": 5, "avif": 5, "jp2": 5, "jxr": 5, "gif": 8, "ppm": 1, "pfm": 1}
+         ("webp", "--lossless"), ("jxl", "--lossless"), ("jp2", "--lossless"), ("jxr", "--lossless"),
+         ("pcx", ""), ("psd", ""), ("dds", ""), ("sgi", ""), ("jls", "")}
+# (An AVIF without loss has 10 of the 16 bits of one of them, 0.06.)
+NEAR = {"jpeg": 5, "webp": 5, "jxl": 5, "avif": 5, "avif --lossless": 0.1, "jp2": 5, "jxr": 5, "gif": 8, "ppm": 1, "pfm": 1}
 # Damaged so that numbers far too large come out: what libjpeg-turbo makes of them differs between SSE2 and NEON.
 BY_THE_CPU = {"jpeg_arith_cut60_eoi.jpg"} if sys.platform != "win32" and platform.machine().lower() in ("arm64", "aarch64") else set()
+# Two odd JPEG XR files that only Windows' own codec reads, which stands behind ours there.
+BY_ITS_CODEC = {} if sys.platform == "win32" else dict.fromkeys(("jxr_junk_pixels.jxr", "jxr_nch9a_uint16.jxr"), re.compile("jxr-native: "))
 SOURCES = ("png_rgb8.png", "png_grey16.png", "jpeg_444.jpg")
 
 
@@ -116,13 +119,13 @@ def dng(w, h, turn, askew):
 RAWS = {"made.dng": (240, 160, 1, False), "made_turned.dng": (160, 120, 6, False), "made_askew.dng": (160, 80, 1, True)}
 
 
-NO_PICTURES = {"index.json", "fax.json", "fax_rows.bin", "fax_strips.bin"}
+NO_PICTURES = {"index.json", "fax.json", "fax_rows.bin", "fax_strips.bin", "jls_own.bin", "jls_many.bin"}
 
 
 def files(folder):
     """{name: path} of all to be opened."""
     out = {f: os.path.join(FIXTURES, f) for f in sorted(os.listdir(FIXTURES)) if os.path.isfile(os.path.join(FIXTURES, f))
-           and not f.endswith((".expect.json", ".rgb")) and f not in NO_PICTURES}
+           and not f.endswith((".expect.json", ".rgb", ".samples")) and f not in NO_PICTURES}
     os.mkdir(os.path.join(folder, "raws"))
     for name, how in RAWS.items():
         out[name] = os.path.join(folder, "raws", name)
@@ -258,7 +261,8 @@ def check_files(found, faults, news):
         row = table[kind]
         if sys.platform != "win32" and OF_WINDOWS.search(one.said):
             faults.append(f"{name}: words of Windows': {one.said}")
-        one.not_yet = bool(one.exit and kind in NOT_YET and NOT_YET[kind].search(one.said))
+        why = BY_ITS_CODEC.get(name) or NOT_YET.get(kind)
+        one.not_yet = bool(one.exit and why and why.search(one.said))
         if facts != "-" != one.facts != facts:
             faults.append(f"{name}: `info` says something else of the picture than on Windows: {one.told}")
         if one.not_yet:
@@ -294,12 +298,14 @@ def check_formats(program, folder, faults):
     """{format: "exact", a mean difference, "written" or "not yet"}"""
     keys = re.findall(r"\w+", re.search(r"KEY is one of:\n(.*?)\n\n", ask(program, "--help")[1].replace("\r", ""), re.S).group(1))
     out = {}
-    raw, made = os.path.join(folder, "back.raw"), os.path.join(folder, "made")
+    raw = os.path.join(folder, "back.raw")
     for key in keys:
         for more in ("", "--lossless"):
             marks, exact = [0.0], (key, more) in EXACT or (key, "") in EXACT
             for source in SOURCES:
                 path = os.path.join(FIXTURES, source)
+                # (A WBMP is known by its name alone; the others by what is in them.)
+                made = os.path.join(folder, "made.wbmp" if key == "wbmp" else "made")
                 code, _, said = ask(program, "convert", path, made, "--format", key, *more.split())
                 if code == 3 and said.startswith("Not yet"):
                     marks = None
@@ -312,7 +318,7 @@ def check_formats(program, folder, faults):
                 if code == 0:
                     code, _, said = ask(program, "info", made)
                 if code or key not in NEAR and not exact:
-                    if code and key not in ("pdf", "wbmp"):  # (Written for others to read; a WBMP till P6-F17.)
+                    if code and key != "pdf":  # (Written for others to read.)
                         faults.append(f"{source} as {key} {more}: {said.strip()}")
                     continue
                 ask(program, "decode", path, "--raw", raw)
@@ -325,7 +331,7 @@ def check_formats(program, folder, faults):
                 break
             if not marks:
                 continue
-            wrong = max(marks) > (0 if exact else NEAR.get(key, 0))
+            wrong = max(marks) > (0 if exact else NEAR.get(f"{key} {more}".strip(), NEAR.get(key, 0)))
             if wrong:
                 faults.append(f"{key} {more}: {max(marks):.2f} levels from the picture that was saved, on average")
             out[f"{key} {more}".strip()] = "exact" if exact and not wrong else round(max(marks), 2) if key in NEAR or exact else "written"

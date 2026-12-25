@@ -647,6 +647,36 @@ fn identify_raw_maybe() {
     assert_eq!(identify_head(&p, &junk, 1 << 30).unwrap(), Some(Kind::RawMaybe));
 }
 
+/// The names since P6-F4, and a camera's file told by its contents.
+#[test]
+fn canon_crw_and_pdf() {
+    let crw = padded(b"II\x1a\0\0\0HEAPCCDR\x02\0\x01\0", 64);
+    assert_eq!((k(&crw, ".crw"), k(&crw, ".jpg")), (Some(Kind::Raw), Some(Kind::Raw)));
+    let mut pdf = padded(b"%PDF-1.7\n", 1100);
+    assert_eq!(k(&pdf, ""), Some(Kind::Pdf));
+    pdf.rotate_right(1000);
+    assert_eq!(k(&pdf, ".pdf"), Some(Kind::Pdf));
+    pdf.rotate_right(30);
+    assert_eq!(k(&pdf, ".pdf"), None);
+    // (A picture that holds the words is the picture.)
+    assert_eq!(k(&padded(b"\x89PNG\r\n\x1a\n%PDF-", 64), ".pdf"), Some(Kind::Png));
+}
+
+/// What is no picture says what it is, once for all; nothing is tried on it.
+#[test]
+fn a_file_of_another_program_is_named() {
+    let s = Scratch::new("foreign");
+    for (name, head, want) in [
+        ("a.jpg", &b"\0\0\0\x18ftypisom\0\0\x02\0isomiso2"[..], "This is a video or a sound, and Deep Field Viewer doesn't open these, only pictures."),
+        ("a.wmf", b"\xd7\xcd\xc6\x9a", "This is a WMF file, a drawing or a page, which Deep Field Viewer doesn't open."),
+        ("a.dat", b"NRRD0004\n", "This is an NRRD volume, a body in many slices, which Deep Field Viewer doesn't open."),
+        ("a.djvu", b"AT&TFORM", "This is a DjVu file, a kind of picture Deep Field Viewer doesn't open."),
+    ] {
+        let e = dfv_engine::Store::open(&s.file(name, &padded(head, 600)), dfv_engine::Budget::now()).err().unwrap();
+        assert!(e.kind == ErrorKind::Unreadable && e.reason.starts_with(want), "{name}: {e:?}");
+    }
+}
+
 #[test]
 fn identify_reads_only_the_head() {
     let s = Scratch::new("bighead");

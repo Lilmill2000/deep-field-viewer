@@ -16,6 +16,8 @@
 //!
 //! The first frame of an animation is shown. libjxl turns the picture upright.
 
+mod rich;
+
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::{c_int, c_void};
@@ -29,8 +31,9 @@ use crate::error::Error;
 use crate::mapped::Mapped;
 use crate::messages;
 use crate::rare::tone::{self, Array, Tone, Values};
+use crate::rich::Got;
 use crate::small::{fits_room, slurp, Refused};
-use crate::store::{Header, Plan, RowsDone, Whole};
+use crate::store::{Header, Opaque, Plan, RowsDone, Whole};
 use crate::{BAND, PAGE};
 
 pub(crate) mod samples;
@@ -59,7 +62,9 @@ pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan),
     header.ppi = None;
     header.band_h = BAND;
     header.how = "JPEG XL via imagecodecs".to_string();
-    Ok((header, Plan::Whole { decode: Box::new(JxlWhole { data, head, ram: budget.ram }), scratch: 0 }))
+    header.more = rich::more(&head);
+    let opaque = header.opaque.clone();
+    Ok((header, Plan::Whole { decode: Box::new(JxlWhole { data, head, ram: budget.ram, opaque }), scratch: 0 }))
 }
 
 /// Whether the file is an animation.
@@ -111,7 +116,8 @@ struct Head {
     sample: Sample,
     /// Bits a whole number uses (1 to 16).
     depth: u32,
-    /// The pixels are to be asked for in sRGB: a lossy picture in other colours.
+    /// The pixels are to be asked for in sRGB: a lossy picture in other colours. (In
+    /// sRGB's light if `linear`.)
     ask_srgb: bool,
     /// The pixels count light.
     linear: bool,
@@ -130,10 +136,14 @@ impl Head {
             c.transfer_function == TRANSFER_SRGB && (grey || (c.primaries == PRIMARIES_SRGB && c.white_point == WHITE_D65))
         });
         let xyb = info.uses_original_profile == 0;
-        let linear = !xyb && color.is_some_and(|c| c.transfer_function == TRANSFER_LINEAR);
+        let light = color.is_some_and(|c| c.transfer_function == TRANSFER_LINEAR);
+        // (Light that was multiplied by the opacity has to be divided by it as light, and
+        // libjxl divides last: so it gives light then, and the curve is put on here.)
+        let linear = light && (!xyb || info.alpha_premultiplied != 0);
         let icc = if xyb || srgb || linear { None } else { dec.icc() };
         let icc = icc.filter(|icc| icc.get(16..20) == Some(if grey { b"GRAY" } else { b"RGB " }));
-        let bits = info.bits_per_sample;
+        // (Light of 8 bits has too few dark levels: a lossy file has more.)
+        let bits = if linear && xyb { info.bits_per_sample.max(16) } else { info.bits_per_sample };
         let sample = match (info.exponent_bits_per_sample, bits) {
             (0, 0..=8) => Sample::U8,
             (0, 9..=16) => Sample::U16,
@@ -624,6 +634,8 @@ struct Canvas<'a> {
     /// Bands done from the top.
     done: Mutex<usize>,
     rows: &'a dyn RowsDone,
+    /// Something can be seen through.
+    through: AtomicBool,
 }
 
 impl<'a> Canvas<'a> {
@@ -640,6 +652,7 @@ impl<'a> Canvas<'a> {
             left: (0..height.div_ceil(band)).map(|b| AtomicUsize::new((height - b * band).min(band) * width)).collect(),
             done: Mutex::new(0),
             rows,
+            through: AtomicBool::new(false),
         }
     }
 
@@ -709,18 +722,23 @@ fn lay<T: Copy>(canvas: &Canvas, v: &[T], out: &mut [u8], index: impl Fn(T) -> u
         Ink::Float(light) => direct(v, *light),
     };
     let colours = canvas.channels - (1 - canvas.channels % 2);
+    let mut least = 255;
     for (p, out) in v.chunks_exact(canvas.channels).zip(out.chunks_exact_mut(3)) {
         for (k, o) in out.iter_mut().enumerate() {
             *o = byte(&canvas.ink, p[if colours == 1 { 0 } else { k }]);
         }
         if colours < canvas.channels {
             let a = byte(&canvas.cover, p[colours]) as u32;
+            least = a.min(least);
             if a < 255 {
                 for (o, page) in out.iter_mut().zip(PAGE) {
                     *o = ((*o as u32 * a + page as u32 * (255 - a) + 127) / 255) as u8;
                 }
             }
         }
+    }
+    if least < 255 {
+        canvas.through.store(true, Ordering::Relaxed);
     }
 }
 
@@ -731,6 +749,16 @@ struct JxlWhole {
     data: Mapped,
     head: Head,
     ram: u64,
+    opaque: Opaque,
+}
+
+/// Who takes the pixels, a run of one row at a time (`OutRun`).
+struct Taker {
+    /// Samples a pixel, and what they are.
+    channels: usize,
+    sample: Sample,
+    run: OutRun,
+    user: *mut c_void,
 }
 
 /// Holds a `RowsDone` that is not told anything (a plain `decode`).
@@ -750,24 +778,55 @@ impl Whole for JxlWhole {
         if out.len() != self.head.width as usize * self.head.height as usize * 3 {
             return Err(Error::internal("the frame and the picture differ in size"));
         }
-        // What is free beside the frame; and in any case what a sound picture
-        // asks for, though it is more. A lossless one takes 12 to 16 bytes a
-        // pixel that it hardly writes to, which Windows then never provides:
-        // held against the free memory, pictures that open well were refused.
-        // (Measured, on 28 threads: up to 5.3 times the frame and 110 MB.)
-        let asks = out.len().saturating_mul(12).saturating_add(256 << 20);
-        let left = (self.ram as usize).saturating_sub(out.len()).max(asks);
-        let got = with_memory(left, |memory| decode(&self.data, &self.head, out, memory, &Workers { most: workers, cancel, done: None }, rows));
-        if cancel.load(Ordering::Acquire) != 0 {
-            return Err(Error::cancelled());
+        let left = self.left(out.len(), out.len());
+        let canvas = Canvas::new(&self.head, out, rows);
+        let taker = Taker { channels: canvas.channels, sample: self.head.sample, run: canvas_run, user: &canvas as *const Canvas as *mut c_void };
+        // SAFETY: the canvas outlives the call, and its callback is safe on any thread.
+        unsafe { self.decode(&taker, left, cancel, workers)? };
+        if !canvas.through.load(Ordering::Relaxed) {
+            self.opaque.tell();
         }
-        got.map(|()| None)
+        Ok(None)
+    }
+
+    fn rich(&self, floats: bool, budget: Budget, cancel: &AtomicI32) -> Option<Result<Got, Error>> {
+        rich::more(&self.head).map(|more| rich::read(self, more, floats, budget, cancel))
     }
 }
 
-/// The file's first frame into `out`.
-fn decode(data: &[u8], head: &Head, out: &mut [u8], memory: &Arc<Memory>, workers: &Workers, rows: &dyn RowsDone) -> Result<(), Failed> {
-    let (runner, canvas) = (workers.runner(), Canvas::new(head, out, rows));
+impl JxlWhole {
+    /// The bytes libjxl may take for a picture that takes `frame` as 8-bit
+    /// RGB, beside the `held` ones it is decoded into: what is free, and in any
+    /// case what a sound one asks for, though it is more. A lossless one takes
+    /// 12 to 16 bytes a pixel that it hardly writes to, which Windows then never
+    /// provides: held against the free memory, pictures that open well were
+    /// refused. (Measured, on 28 threads: up to 5.3 times the frame and 110 MB.)
+    fn left(&self, frame: usize, held: usize) -> usize {
+        let asks = frame.saturating_mul(12).saturating_add(256 << 20);
+        (self.ram as usize).saturating_sub(held).max(asks)
+    }
+
+    /// The file's first frame to `taker`, with `left` bytes for libjxl.
+    ///
+    /// # Safety
+    /// `taker`'s callback may be called on any thread, with its `user`.
+    unsafe fn decode(&self, taker: &Taker, left: usize, cancel: &AtomicI32, workers: usize) -> Result<(), Error> {
+        let workers = Workers { most: workers, cancel, done: None };
+        // SAFETY: the caller's word.
+        let got = with_memory(left, |memory| unsafe { decode(&self.data, &self.head, taker, memory, &workers) });
+        if cancel.load(Ordering::Acquire) != 0 {
+            return Err(Error::cancelled());
+        }
+        got
+    }
+}
+
+/// The file's first frame to `taker`.
+///
+/// # Safety
+/// As `JxlWhole::decode`.
+unsafe fn decode(data: &[u8], head: &Head, taker: &Taker, memory: &Arc<Memory>, workers: &Workers) -> Result<(), Failed> {
+    let runner = workers.runner();
     let dec = Decoder::new(data, DEC_BASIC_INFO | DEC_COLOR_ENCODING | DEC_FULL_IMAGE, memory.clone(), Some(&runner))?;
     dec.expect(DEC_BASIC_INFO)?;
     let info = dec.basic_info()?;
@@ -781,21 +840,25 @@ fn decode(data: &[u8], head: &Head, out: &mut [u8], memory: &Arc<Memory>, worker
         unsafe {
             let mut srgb: ColorEncoding = zeroed();
             JxlColorEncodingSetToSRGB(&mut srgb, head.grey as c_int);
+            if head.linear {
+                srgb.transfer_function = TRANSFER_LINEAR;
+            }
             JxlDecoderSetPreferredColorProfile(dec.dec.dec, &srgb);
         }
     }
     dec.expect(DEC_NEED_IMAGE_OUT_BUFFER)?;
-    let format = lib::PixelFormat { num_channels: canvas.channels as u32, data_type: head.sample.data_type(), endianness: 0, align: 0 };
-    // SAFETY: a live decoder; `canvas` outlives it (declared before it), and
-    // its callbacks are safe on any thread.
+    let format = lib::PixelFormat { num_channels: taker.channels as u32, data_type: taker.sample.data_type(), endianness: 0, align: 0 };
+    // SAFETY: a live decoder; what the taker uses outlives it, and its
+    // callbacks are safe on any thread (the caller's word).
     unsafe {
-        let user = &canvas as *const Canvas as *mut c_void;
-        let status = JxlDecoderSetMultithreadedImageOutCallback(dec.dec.dec, &format, canvas_init, canvas_run, canvas_destroy, user);
+        let status = JxlDecoderSetMultithreadedImageOutCallback(dec.dec.dec, &format, canvas_init, taker.run, canvas_destroy, taker.user);
         if status != DEC_SUCCESS {
             return Err(returned("JxlDecoderSetMultithreadedImageOutCallback", status));
         }
-        if matches!(head.sample, Sample::U8 | Sample::U16) {
-            let depth = lib::BitDepth { kind: BIT_DEPTH_FROM_CODESTREAM, bits_per_sample: 0, exponent_bits_per_sample: 0 };
+        if matches!(taker.sample, Sample::U8 | Sample::U16) {
+            // (`Head::read` asks for more bits than the file says it has of a lossy one's light.)
+            let kind = if head.ask_srgb && head.linear { BIT_DEPTH_FROM_PIXEL_FORMAT } else { BIT_DEPTH_FROM_CODESTREAM };
+            let depth = lib::BitDepth { kind, bits_per_sample: 0, exponent_bits_per_sample: 0 };
             let status = JxlDecoderSetImageOutBitDepth(dec.dec.dec, &depth);
             if status != DEC_SUCCESS {
                 return Err(returned("JxlDecoderSetImageOutBitDepth", status));
@@ -841,6 +904,74 @@ mod tests {
         // SAFETY: the manager's own `Memory`; nothing was given.
         let ask = |memory: &Arc<Memory>| assert!(unsafe { jxl_alloc(memory.manager().user, 1000) }.is_null());
         assert_eq!(says(1000, &ask), ErrorKind::Memory);
+    }
+
+    /// A file with loss of `size` pixels of light, multiplied by their opacity.
+    fn light_on_opacity(size: (u32, u32), px: &[f32], bits: (u32, u32)) -> Vec<u8> {
+        // SAFETY: the calls in the order encode.h gives; the pixels and the room outlive them.
+        unsafe {
+            let enc = JxlEncoderCreate(std::ptr::null());
+            let ok = |status| assert_eq!(status, ENC_SUCCESS, "{}", JxlEncoderGetError(enc));
+            let mut info: BasicInfo = zeroed();
+            JxlEncoderInitBasicInfo(&mut info);
+            (info.xsize, info.ysize, info.bits_per_sample, info.exponent_bits_per_sample) = (size.0, size.1, bits.0, bits.1);
+            (info.num_extra_channels, info.alpha_bits, info.alpha_exponent_bits, info.alpha_premultiplied) = (1, bits.0.min(16), 0, 1);
+            ok(JxlEncoderSetBasicInfo(enc, &info));
+            let mut color: ColorEncoding = zeroed();
+            JxlColorEncodingSetToSRGB(&mut color, 0);
+            color.transfer_function = TRANSFER_LINEAR;
+            ok(JxlEncoderSetColorEncoding(enc, &color));
+            let frame = JxlEncoderFrameSettingsCreate(enc, std::ptr::null());
+            ok(JxlEncoderSetFrameDistance(frame, 0.3));
+            let format = lib::PixelFormat { num_channels: 4, data_type: TYPE_FLOAT, endianness: 0, align: 0 };
+            ok(JxlEncoderAddImageFrame(frame, &format, px.as_ptr().cast(), size_of_val(px)));
+            JxlEncoderCloseInput(enc);
+            let mut file = vec![0u8; 1 << 20];
+            let (mut next, mut left) = (file.as_mut_ptr(), file.len());
+            ok(JxlEncoderProcessOutput(enc, &mut next, &mut left));
+            file.truncate(file.len() - left);
+            JxlEncoderDestroy(enc);
+            file
+        }
+    }
+
+    /// Divided by the opacity as light, and then shown: on both roads.
+    #[test]
+    fn light_multiplied_by_its_opacity_keeps_its_colour() {
+        let (w, h) = (300u32, 200u32);
+        let covers = [1.0f32, 0.7, 0.3];
+        let light = [0.55f32, 0.70, 0.50];
+        let shown = light.map(|v| crate::rare::tone::srgb_curve(v as f64) * 255.0);
+        let px: Vec<f32> = (0..w * h).flat_map(|i| {
+            let a = covers[(i % w / 100) as usize];
+            [light[0] * a, light[1] * a, light[2] * a, a]
+        }).collect();
+        for bits in [(8, 0), (16, 0), (16, 5), (32, 8)] {
+            let path = std::env::temp_dir().join(format!("dfv-jxl-light-{}-{}-{}.jxl", std::process::id(), bits.0, bits.1));
+            std::fs::write(&path, light_on_opacity((w, h), &px, bits)).unwrap();
+            let budget = Budget { ram: 4 << 30, workers: 2 };
+            let store = crate::store::Store::open(&path, budget).unwrap();
+            let never = AtomicI32::new(0);
+            let rich = store.rich(false, budget, &never).unwrap().unwrap().picture;
+            // (That has used the store up.)
+            let store = Arc::new(crate::store::Store::open(&path, budget).unwrap());
+            let frame = Arc::new(crate::sink::Frame::new(w, h).unwrap());
+            Arc::clone(&store).start(Arc::clone(&frame)).join().unwrap();
+            assert!(store.status().error().is_none(), "{:?}", store.status().error());
+            // SAFETY: the load has ended.
+            let plain = unsafe { frame.rows_shared() };
+            let crate::rich::Samples::U16(rich) = &rich.samples else { panic!("not of 16 bits") };
+            for (k, a) in covers.iter().enumerate() {
+                let i = 100 * w as usize + 100 * k + 50;
+                for c in 0..3 {
+                    let page = shown[c] * *a as f64 + 255.0 * (1.0 - *a as f64);
+                    let (got, on_white) = (rich[4 * i + c] as f64 / 257.0, plain[frame.stride() * 100 + (100 * k + 50) * 3 + c] as f64);
+                    assert!((got - shown[c]).abs() < 4.0 && (on_white - page).abs() < 4.0, "{bits:?}, opacity {a}: {got:.1} for {:.1}, on white {on_white} for {page:.1}", shown[c]);
+                }
+            }
+            drop((store, frame));
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 
     #[test]

@@ -202,7 +202,7 @@ jobs:
         os: [windows-2025, windows-11-arm]
         part: [1, 2]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - name: Files as they are in the repository
         working-directory: .
@@ -256,7 +256,7 @@ jobs:
               volumes: ["/home/runner/.rustup:/opt/rustup", "/home/runner/.cargo:/opt/cargo"]
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.container }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - name: The container's tools

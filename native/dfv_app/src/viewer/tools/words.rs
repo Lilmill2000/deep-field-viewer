@@ -228,6 +228,79 @@ pub const NO_BOX: &str = "There is no crop box.";
 
 // --- Saving -------------------------------------------------------------------------
 
+// --- Several pictures dropped on the panel (not 1.1.0's; more of it in `crate::words`) ---
+
+/// The group's title.
+pub const MANY: &str = "Dropped pictures";
+/// The folder they are saved in, beside the first of them.
+pub const CONVERTED: &str = "Converted";
+/// The button's words, by what it does then; the first while they are only offered.
+pub fn convert_many(n: usize) -> String {
+    format!("Convert {} picture{}", thousands(n as i128), if n == 1 { "" } else { "s" })
+}
+pub const STOP_MANY: &str = "Stop";
+pub const OK: &str = "OK";
+
+/// How many names of the pictures are listed.
+const NAMED: usize = 8;
+
+/// The first of the `n` pictures by name.
+pub fn names(n: usize, names: impl Iterator<Item = String>) -> String {
+    if n == 0 {
+        return "No picture was found in it.".into();
+    }
+    // (One more takes the line that would say so.)
+    let few = if n == NAMED + 1 { n } else { NAMED };
+    let mut all: Vec<String> = names.take(few).collect();
+    if n > few {
+        all.push(format!("and {} more", thousands((n - few) as i128)));
+    }
+    all.join("\n")
+}
+
+/// "JPEG, quality 90". `quality`: None if it has none.
+pub fn format_as(format: &SaveFormat, quality: Option<u8>, lossless: bool) -> String {
+    match quality {
+        _ if lossless => format!("{}, lossless", format.name()),
+        Some(quality) => format!("{}, quality {quality}", format.name()),
+        None => format.name().into(),
+    }
+}
+
+/// `cropping`: there may be a crop box, which is not for them.
+pub fn many_go(folder: &str, format: &str, cropping: bool) -> String {
+    let whole = if cropping { " The whole pictures are saved: the crop box isn't used for them." } else { "" };
+    format!("They will be saved as {format} in\n{folder}\nA file that is there already stays: the new one gets a number after its name.{whole}")
+}
+
+/// The status line while the panel is closed.
+pub fn converting(so_far: &str, stops: bool) -> String {
+    if stops { "Stopping\u{2026}".into() } else { format!("Converting: {so_far}  (Esc stops)") }
+}
+
+/// Behind the line that says how many are saved.
+pub fn many_failed(n: usize) -> String {
+    format!("  \u{b7}  {} couldn't be saved", thousands(n as i128))
+}
+
+/// `parts` with a line between them, no more than `most`.
+pub fn first_of(parts: &[String], most: usize) -> String {
+    let mut text = parts.iter().take(most).map(|p| p.trim_end()).collect::<Vec<_>>().join("\n\n");
+    if parts.len() > most {
+        text += &format!("\n\nand {} more", thousands((parts.len() - most) as i128));
+    }
+    text
+}
+
+/// They are being converted, and the window is closed or others are dropped.
+pub const STILL_CONVERTING: &str = "The pictures dropped before are still being converted.";
+pub const STILL_CONVERTING_MORE: &str =
+    "Let them be finished and close then, or stop and close now: those that are saved by then stay.";
+pub const CLOSES_WHEN_CONVERTED: &str = "The window closes when the pictures are converted.";
+/// The panel is closed, and offers them again with another folder.
+pub const ANOTHER_FOLDER: &str = "The panel (C) offers to save them in another folder.";
+pub const MANY_SAVED_MEANWHILE: &str = "The pictures are converted now.";
+
 /// The titles of the two dialogs that ask for a name.
 pub const EXPORT_TITLE: &str = "Export";
 pub const SAVE_AS_TITLE: &str = "Save as";

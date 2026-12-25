@@ -82,6 +82,24 @@ features = [
     "Win32_Security",                   # SECURITY_ATTRIBUTES (in CreateNamedPipeW's signature)
 ]
 
+# (The tests ask as a screen reader does: os/access_win/tests.rs.)
+[target.'cfg(windows)'.dev-dependencies.windows]
+version = "=0.101.0"
+features = ["Win32_UI_Accessibility", "Win32_System_Ole", "Win32_System_Variant"]
+[target.'cfg(windows)'.dev-dependencies.windows-core]
+version = "=0.101.0"
+# (What a reader finds in the tree and under the pointer, by AccessKit's own rules.)
+[target.'cfg(windows)'.dev-dependencies.accesskit_consumer]
+version = "=0.39.3"
+
+# Screen readers on Windows (P6-R7): AccessKit's adapter for UI Automation, made
+# when one asks (viewer/os/access_win.rs; late.rs there keeps the DLLs it calls out
+# of the program's imports). R7b has the same crate's adapters for the other systems.
+[target.'cfg(windows)'.dependencies.accesskit]
+version = "=0.25.2"
+[target.'cfg(windows)'.dependencies.accesskit_windows]
+version = "=0.35.3"
+
 # The questions on Linux and macOS (P6-L4), nothing that winit doesn't bring
 # (each in a table of its own, so that these lines stand apart from winit's).
 # Linux: the window's name for the portal's dialog on Wayland (xdg-foreign), and

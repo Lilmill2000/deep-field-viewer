@@ -825,6 +825,19 @@ where
     ///
     ///
     pub fn decode_into(&mut self, out: &mut [u8]) -> Result<(), DecodeErrors> {
+        self.dfv_decode_into_unless(out, &|| false)
+    }
+
+    /// DFV CHANGE (new method; dfv_engine's cancel, PHASE6_DESIGN 9, N4):
+    /// [`Self::decode_into`], asking `stop` before each row of MCUs or blocks:
+    /// once it says yes the decode ends with [`crate::dfv::STOPPED`], in the
+    /// middle of a scan too. (The rest of the body is `decode_into`'s.)
+    ///
+    /// # Errors
+    /// Those of `decode_into`, and that one.
+    pub fn dfv_decode_into_unless(
+        &mut self, out: &mut [u8], stop: &dyn Fn() -> bool
+    ) -> Result<(), DecodeErrors> {
         self.decode_headers_internal()?;
 
         let expected_size = self.output_buffer_size().unwrap();
@@ -839,9 +852,9 @@ where
         let out = &mut out[0..out_len];
 
         if self.is_progressive {
-            self.decode_mcu_ycbcr_progressive(out)
+            self.decode_mcu_ycbcr_progressive(out, stop)
         } else {
-            self.decode_mcu_ycbcr_baseline(out)
+            self.decode_mcu_ycbcr_baseline(out, stop)
         }
     }
 

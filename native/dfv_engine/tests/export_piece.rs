@@ -276,7 +276,7 @@ fn light_is_previewed_as_it_is_shown() {
     for from in sources(&d).iter().filter(|p| p.file_stem().unwrap().to_string_lossy().contains("floats 32")) {
         let (store, frame) = open(from);
         for (way, req) in ways().into_iter().filter(|w| matches!(w.0, "as it is" | "cut out" | "shrunk")) {
-            for key in ["pfm", "jxr"] {
+            for key in ["pfm", "jxr", "jxl"] {
                 let what = format!("{from:?}, {way}, {key}");
                 let fmt = formats::save(key).unwrap();
                 let req = Request { fmt, lossless: fmt.lossless, threads: 2, ..req.clone() };
@@ -284,6 +284,45 @@ fn light_is_previewed_as_it_is_shown() {
                 let whole = piece::save(&store, &frame, &req, None, false, &out, &NEVER).unwrap_or_else(|e| panic!("{what}: {e:?}"));
                 let far = whole.pixels.iter().zip(&read(&out)).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
                 assert!(far <= 1, "{what}: {far} levels");
+            }
+        }
+    }
+}
+
+/// The formats with a codec of their own (P6-E6): the preview is the export's own file,
+/// says the same of what is lost, and shows what a reader makes of it.
+#[test]
+fn webp_avif_jpeg_xl_jpeg_2000_and_gif_are_previewed_with_all_they_keep() {
+    let d = Folder::new();
+    let some = ["see-through 8", "both 16", "see-through floats 32"];
+    for from in sources(&d).iter().filter(|p| some.contains(&&*p.file_stem().unwrap().to_string_lossy())) {
+        let (store, frame) = open(from);
+        for (way, req) in ways().into_iter().filter(|w| matches!(w.0, "as it is" | "cut out" | "shrunk")) {
+            for (key, lossless) in [("webp", true), ("webp", false), ("avif", false), ("jxl", true), ("jxl", false), ("jp2", true), ("jp2", false), ("gif", false)] {
+                let what = format!("{from:?}, {way}, {key}, lossless: {lossless}");
+                let req = Request { fmt: formats::save(key).unwrap(), lossless, threads: 4, ..req.clone() };
+                let (a, b) = (d.0.join(format!("a.{key}")), d.0.join(format!("b.{key}")));
+                let real = export::export(&store, &frame, &req, &a, &NEVER).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                assert_eq!(real.phases.road, Road::Rich, "{what}");
+                let whole = piece::save(&store, &frame, &req, None, false, &b, &NEVER).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                assert!(fs::read(&a).unwrap() == fs::read(&b).unwrap(), "{what}");
+                assert_eq!((&whole.saved.lost, whole.whole), (&real.lost, real.bytes as f64), "{what}");
+                let shown = read(&a);
+                let (w, h) = (real.width, real.height);
+                let part = (w / 5 + 1, h / 7 + 3, w / 2, h / 2);
+                let made = piece::save(&store, &frame, &req, Some(part), true, &b, &NEVER).unwrap();
+                assert_eq!((made.saved.width, made.saved.height, &made.saved.lost), (part.2, part.3, &real.lost), "{what}");
+                for (given, shown) in [(&whole.pixels, &shown), (&made.pixels, &read(&b))] {
+                    assert_eq!(given.len(), shown.len(), "{what}");
+                    let far = given.iter().zip(shown.iter()).map(|(a, b)| a.abs_diff(*b));
+                    if lossless {
+                        let far = far.max().unwrap();
+                        assert!(far <= 1, "{what}: {far} levels");
+                    } else if key != "gif" {
+                        let mean = far.map(|d| d as f64).sum::<f64>() / given.len() as f64;
+                        assert!(mean < 3.0, "{what}: {mean} levels");
+                    }
+                }
             }
         }
     }
@@ -303,13 +342,14 @@ fn how_long_a_rich_file_gets() {
     png::write_rich(&from, &Picture { width: w, height: h, alpha: true, samples }, [0, 0, w, h], None, 300.0, 4, &NEVER).unwrap();
     let (store, frame) = open(&from);
     let out = d.0.join("out");
-    for (key, eight_bits) in [("png", false), ("png", true), ("tiff", false)] {
-        let req = Request { eight_bits, ..request(key) };
+    let deep = [("png", false), ("tiff", false), ("webp", false), ("webp", true), ("jxl", false), ("jxl", true), ("jp2", false), ("jp2", true), ("avif", false)];
+    for (key, eight_bits, lossless) in deep.map(|(key, lossless)| (key, false, lossless)).into_iter().chain([("png", true, false)]) {
+        let req = Request { eight_bits, lossless, ..request(key) };
         let real = export::export(&store, &frame, &req, &out, &NEVER).unwrap().bytes as f64;
         for part in [(0, 500, 1500, 1200), (1500, 500, 1500, 1200)] {
             let made = piece::save(&store, &frame, &req, Some(part), false, &out, &NEVER).unwrap();
             let off = made.whole / real - 1.0;
-            println!("{key}, 8 bits: {eight_bits}, from {part:?}: {:+.1} %", off * 100.0);
+            println!("{key}, 8 bits: {eight_bits}, lossless: {lossless}, from {part:?}: {:+.1} %", off * 100.0);
             assert!(off.abs() < 0.15, "{key}: {real} bytes, told {}", made.whole);
         }
     }

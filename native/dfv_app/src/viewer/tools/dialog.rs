@@ -19,6 +19,7 @@ use std::time::Instant;
 use super::slot::{Outside, Told};
 use crate::viewer::os::{Cursor, Event, Key, Mods, Msg, Second, Win};
 use crate::viewer::render::{BackBuffer, Rect};
+use crate::viewer::ui::access::Parts;
 use crate::viewer::ui::host::Host;
 use crate::viewer::ui::layout::MARGIN;
 use crate::viewer::ui::{Change, Control, Id, Tree};
@@ -235,6 +236,11 @@ impl Second for Dialog {
             self.changed(changes.unwrap_or_default());
         }
         self.settle();
+    }
+
+    fn parts(&self, parts: &mut Parts) {
+        parts.asks = true;
+        self.host.parts(parts);
     }
 
     fn cursor(&self) -> Cursor {

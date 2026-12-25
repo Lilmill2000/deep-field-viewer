@@ -1,58 +1,39 @@
 //! The next picture in the folder (PHASE3_DESIGN §6.3), and which files
-//! count: `formats.READ_EXTS` (formats.py:78-95) less the kinds this version
-//! drops (PHASE5_DESIGN 4.10).
+//! count: those of a kind that can be opened (`READ_EXTS`).
 //!
-//! **Windows** has an exact port of `neighbour()` (deep_field_viewer.py:169-196),
-//! as 1.1.0 pages. Python works on `str` paths with `ntpath.split` /
-//! `ntpath.join`, sorts the folder's names by `str.lower` (a stable sort: names
-//! whose lower-case forms are equal keep `os.listdir`'s order, which is the
-//! order `FindFirstFileW` gives, as `std::fs::read_dir` does) and steps round at
-//! the ends. Rust's `str::to_lowercase` is the same Unicode default case mapping
-//! as Python's `str.lower` (both with the final-sigma rule), and both compare
-//! strings by code point; `tests_native/test_viewer_paging.py` checks the two
-//! on random names with mixed case and letters outside ASCII. A name that is not
+//! **The order** is Explorer's on every system (`order.rs`): numbers by their
+//! value, so `IMG_9` comes before `IMG_10`. On Windows since P6-F22; until then it
+//! was 1.1.0's there, by `str.lower`, `IMG_10` first.
+//!
+//! **Windows**: the rest is a port of `neighbour()`
+//! (deep_field_viewer.py:169-196). Python works on `str` paths with `ntpath.split` /
+//! `ntpath.join` and steps round at the ends; a path in other capitals than the
+//! folder's is found by `str.lower`, of which Rust's `str::to_lowercase` is the same
+//! Unicode default case mapping (both with the final-sigma rule). A name that is not
 //! valid UTF-16 (a lone surrogate) is taken with U+FFFD in its place, where
 //! Python would keep the surrogate: such names are not made by Windows' own tools.
 //!
-//! **Linux and macOS** (P6-L5) have Explorer's order (`order.rs`: numbers by
-//! their value), names as the bytes they are, and leave out what is hidden and
-//! what is no file. `A.jpg` and `a.jpg` are two files where the disk says so.
+//! **Linux and macOS** (P6-L5) have names as the bytes they are, and leave out
+//! what is hidden and what is no file. `A.jpg` and `a.jpg` are two files where the
+//! disk says so.
 //!
 //! There the window doesn't wait for a folder, either: one on a network drive
 //! that is slow, or gone, is read by a thread of its own, and the window
 //! goes on without it after `PATIENCE` (`Looking`).
 
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
+
+use dfv_engine::kinds::KINDS;
 
 use super::opener::Trigger;
 
-#[cfg(any(test, not(windows)))]
-mod order;
+pub mod order;
 
-/// `formats.READ_EXTS`: TIFF_EXTS + FITS_EXTS + VIPS_EXTS + ARRAY_FIRST, in
-/// order, less the extensions of the kinds this version drops (PHASE5_DESIGN
-/// 4.10, P5-8): JPEG-LS. The viewer pages
-/// onto, and the open dialog offers, only files it can show; such a file
-/// opened by name gets the dropped-kind message.
-/// `.jph` (High-Throughput JPEG 2000) and `.svgz`, which Python does not list, are read too (P6-W4, P6-F7).
-pub const READ_EXTS: [&str; 80] = [
-    // TIFF_EXTS
-    ".tif", ".tiff", ".btf", ".tf8",
-    // FITS_EXTS
-    ".fits", ".fit", ".fts",
-    // VIPS_EXTS
-    ".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".webp", ".gif", ".svg", ".svgz",
-    // ARRAY_FIRST = HEIF_EXTS + JXL_EXTS + JP2_EXTS + CODEC_EXTS + PILLOW_EXTS + RAW_EXTS (less the dropped)
-    ".avif", ".heic", ".heif",
-    ".jxl",
-    ".jp2", ".j2k", ".j2c", ".jpc", ".jpf", ".jpx", ".jph",
-    ".jxr", ".wdp", ".hdp", ".qoi", ".bmp", ".dib", ".tga", ".dds", ".exr", ".hdr", ".pcx", ".apng",
-    ".psd", ".psb", ".ico", ".cur", ".icns", ".ppm", ".pgm", ".pbm", ".pnm", ".pfm", ".pam",
-    ".sgi", ".rgb", ".bw", ".xbm", ".xpm", ".ras", ".im", ".msp", ".dcx", ".blp", ".pcd",
-    ".dng", ".cr2", ".cr3", ".nef", ".nrw", ".arw", ".srf", ".sr2", ".raf", ".orf", ".rw2", ".pef", ".srw", ".erf",
-    ".kdc", ".dcr", ".mrw", ".3fr", ".x3f",
-];
+/// The extensions of every kind that can be opened here, as the kinds' table has
+/// them: those that are paged onto and that the open dialog offers.
+pub static READ_EXTS: LazyLock<Vec<&str>> = LazyLock::new(|| KINDS.iter().filter(|k| k.ready()).flat_map(|k| k.exts).copied().collect());
 
 /// The pictures of a folder, in the order they are paged through.
 pub struct Listing(Vec<sys::Picture>);
@@ -71,6 +52,12 @@ impl Listing {
     pub fn step(&self, path: &Path, step: i64) -> Option<PathBuf> {
         sys::step(&self.0, path, step)
     }
+}
+
+/// Whether a name's ending is one of `READ_EXTS`.
+fn is_picture(name: &[u8]) -> bool {
+    let dot = name.iter().rposition(|&b| b == b'.');
+    dot.is_some_and(|dot| READ_EXTS.iter().any(|e| name[dot..].eq_ignore_ascii_case(e.as_bytes())))
 }
 
 /// Which of `all` is `step` places from the file that is number `here`, or
@@ -96,13 +83,12 @@ pub fn neighbour(path: &Path, step: i64) -> Option<PathBuf> {
 #[cfg(windows)]
 pub use sys::{join, split};
 
-/// Python's `neighbour`, name for name.
+/// Python's `neighbour`, but for the order.
 #[cfg(windows)]
 mod sys {
     use super::*;
 
-    /// `str.lower` of its name, and the name.
-    pub type Picture = (String, String);
+    pub type Picture = String;
 
     fn is_sep(c: char) -> bool {
         c == '\\' || c == '/'
@@ -165,27 +151,57 @@ mod sys {
         if folder.is_empty() {
             return None; // os.listdir('') raises FileNotFoundError
         }
+        if let Some(names) = names(&folder) {
+            return Some(sorted(names.into_iter()));
+        }
         let dir = std::fs::read_dir(folder).ok()?;
         Some(sorted(dir.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned())))
     }
 
-    /// The pictures among `names`, which are in `os.listdir`'s order.
-    pub fn sorted(names: impl Iterator<Item = String>) -> Vec<Picture> {
-        let picture = |n: String| {
-            let k = lower(&n);
-            READ_EXTS.iter().any(|e| k.ends_with(e)).then_some((k, n))
+    /// What is in `folder`, by name alone: without the short names (`DSC_00~1.JPG`) and
+    /// in large pieces, which takes two thirds of the time of `read_dir`. None: it can't
+    /// be read, or not in this way (an old server), and `read_dir` is to try.
+    fn names(folder: &str) -> Option<Vec<String>> {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
         };
-        let mut all: Vec<Picture> = names.filter_map(picture).collect();
-        // sorted(..., key=str.lower): stable, by the lower-case form.
-        all.sort_by(|a, b| a.0.cmp(&b.0));
-        all
+        let all = dfv_engine::paths::long_path(Path::new(&join(folder, "*")));
+        let all: Vec<u16> = all.to_string_lossy().encode_utf16().chain([0]).collect();
+        let mut names = Vec::new();
+        let mut found = WIN32_FIND_DATAW::default();
+        // SAFETY: a path that ends in a zero, and the structure that both calls fill, which
+        // is there as long as they are; the search is closed once.
+        unsafe {
+            let search = FindFirstFileExW(PCWSTR(all.as_ptr()), FindExInfoBasic, (&raw mut found).cast(), FindExSearchNameMatch, None, FIND_FIRST_EX_LARGE_FETCH).ok()?;
+            loop {
+                let name = found.cFileName.split(|c| *c == 0).next().unwrap_or_default();
+                names.push(String::from_utf16_lossy(name));
+                if FindNextFileW(search, &mut found).is_err() {
+                    break;
+                }
+            }
+            let _ = FindClose(search);
+        }
+        Some(names)
+    }
+
+    /// The pictures among `names`.
+    pub fn sorted(names: impl Iterator<Item = String>) -> Vec<Picture> {
+        let mut names: Vec<Picture> = names.filter(|n| is_picture(n.as_bytes())).collect();
+        // (`A.png` and `a.png` can be two files here, too.)
+        let order = order::in_order(names.iter().map(|n| n.as_str()), |a, b| names[a].cmp(&names[b]));
+        order.into_iter().map(|i| std::mem::take(&mut names[i])).collect()
     }
 
     pub fn step(all: &[Picture], path: &Path, step: i64) -> Option<PathBuf> {
         let (folder, name) = split(&path.to_string_lossy());
-        let lname = lower(&name);
-        let here = all.iter().position(|(_, x)| *x == name).or_else(|| all.iter().position(|(k, _)| *k == lname));
-        place(all, here, |(k, _)| *k < lname, step).map(|i| join(&folder, &all[i].1).into())
+        let alike = || {
+            let lname = lower(&name);
+            all.iter().position(|x| x.eq_ignore_ascii_case(&name) || !(x.is_ascii() && name.is_ascii()) && lower(x) == lname)
+        };
+        let here = all.iter().position(|x| *x == name).or_else(alike);
+        place(all, here, |x| order::compare(x, &name).is_lt(), step).map(|i| join(&folder, &all[i]).into())
     }
 }
 
@@ -205,21 +221,17 @@ mod sys {
         (order::key(&name.to_string_lossy()), name)
     }
 
-    fn is_picture(name: &[u8]) -> bool {
-        // (A name that starts with a dot is a hidden one, here as in every
-        // file manager; so are a Mac's `._IMG_1.jpg` on another system's disk.)
-        let dot = name.iter().rposition(|&b| b == b'.').filter(|&dot| dot > 0 && name[0] != b'.');
-        dot.is_some_and(|dot| READ_EXTS.iter().any(|e| name[dot..].eq_ignore_ascii_case(e.as_bytes())))
-    }
-
     /// The pictures beside `path`, sorted; None when they can't be listed.
     pub fn list(path: &Path) -> Option<Vec<Picture>> {
         let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let files = std::fs::read_dir(folder).ok()?.filter_map(|e| e.ok()).filter_map(|e| {
             let name = e.file_name();
+            // (A name that starts with a dot is a hidden one, here as in every
+            // file manager; so are a Mac's `._IMG_1.jpg` on another system's disk.)
+            let shown = !name.as_bytes().starts_with(b".");
             // A folder is none, nor what may never answer: a pipe, a device.
             // (The listing says it; what a link leads to, only opening does.)
-            let file = is_picture(name.as_bytes()) && e.file_type().is_ok_and(|t| t.is_file() || t.is_symlink());
+            let file = shown && is_picture(name.as_bytes()) && e.file_type().is_ok_and(|t| t.is_file() || t.is_symlink());
             (file && !hidden(&e)).then(|| keyed(name))
         });
         let mut all: Vec<Picture> = files.collect();
@@ -583,28 +595,35 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// As many files as a full card has, in 60 ms at the most (Linux; Windows
-    /// as long as it always took).
+    /// As many files as a full card has, in 60 ms at the most. The names are a camera's
+    /// first; then some without zeros in front, which the disk doesn't give in
+    /// order; then those with one that only Windows has the order of; then all with accents.
     #[test]
     #[ignore = "a measurement: run it alone"]
     fn twenty_thousand_files() {
-        let dir = folder("many");
-        for i in 0..20_000u32 {
-            let i = i * 7919 % 20_000;
-            std::fs::write(dir.join(format!("DSC_{:04} {}.JPG", i % 9999, i / 9999)), "").unwrap();
+        for (what, name) in [
+            ("a camera's", (|i| format!("DSC_{:04} {}.JPG", i % 9999, i / 9999)) as fn(u32) -> String),
+            ("without zeros", |i| format!("Holiday 2026 ({i}).jpg")),
+            ("one in Japanese", |i| if i == 0 { "\u{306d}\u{3053}.jpg".into() } else { format!("Holiday 2026 ({i}).jpg") }),
+            ("accented", |i| format!("Été à Paris ({i}).jpg")),
+        ] {
+            let dir = folder("many");
+            for i in 0..20_000u32 {
+                std::fs::write(dir.join(name(i * 7919 % 20_000)), "").unwrap();
+            }
+            let from = dir.join(name(5000));
+            let mut ms: Vec<f64> = (0..41)
+                .map(|_| {
+                    let t = Instant::now();
+                    assert!(neighbour(&from, 1).is_some());
+                    t.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            ms.sort_by(f64::total_cmp);
+            println!("20,000 files, {what}, listed and ordered: {:.1} ms (the fastest {:.1}, the slowest {:.1})", ms[20], ms[0], ms[40]);
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(ms[20] <= 60.0);
         }
-        let from = dir.join("DSC_5000 0.JPG");
-        let mut ms: Vec<f64> = (0..21)
-            .map(|_| {
-                let t = Instant::now();
-                assert!(neighbour(&from, 1).is_some());
-                t.elapsed().as_secs_f64() * 1e3
-            })
-            .collect();
-        ms.sort_by(f64::total_cmp);
-        println!("20,000 files listed and ordered: {:.1} ms (the fastest {:.1}, the slowest {:.1})", ms[10], ms[0], ms[20]);
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert!(cfg!(windows) || ms[10] <= 60.0);
     }
 
     #[test]
@@ -777,36 +796,93 @@ mod tests {
         assert_eq!(neighbour(Path::new("x.png"), 1), None, "os.listdir('') fails");
     }
 
+    /// The folder's order is Explorer's, not that of `str.lower` which 1.1.0 had (`IMG_10`
+    /// before `IMG_9`): decided on 2026-12-22 (P6-F22), as the user sees the folder
+    /// there, and Linux and macOS have paged so since P6-L5.
     #[cfg(windows)]
     #[test]
-    fn stable_by_lower_case_and_by_code_point() {
-        // "K.png" and "\u{212a}.png" (Kelvin) are both "k.png" lowered: listing order kept.
+    fn numbers_by_their_value_and_capitals_apart() {
         let d = r"C:\p";
-        let list = ["\u{212a}.png", "K.png", "\u{e9}.png", "z.png", "Z1.PNG"];
-        let order: Vec<String> = {
-            let mut cur = "\u{212a}.png".to_string();
-            let mut seen = vec![cur.clone()];
-            for _ in 0..4 {
-                let next = neighbour_in(d, &cur, &list, 1).unwrap();
-                cur = split(&next).1;
-                seen.push(cur.clone());
-            }
-            seen
-        };
-        assert_eq!(order, ["\u{212a}.png", "K.png", "z.png", "Z1.PNG", "\u{e9}.png"]);
+        let list = ["IMG_10.jpg", "\u{e9}.png", "img_9.JPG", "z.png", "a.PNG", "IMG_009.jpg", "f1.tif", "A.png", "K.png", "\u{212a}.png"];
+        let mut order = vec!["A.png".to_string()];
+        for _ in 1..list.len() {
+            let next = neighbour_in(d, order.last().unwrap(), &list, 1).unwrap();
+            order.push(split(&next).1);
+        }
+        assert_eq!(order, ["A.png", "a.PNG", "\u{e9}.png", "f1.tif", "IMG_009.jpg", "img_9.JPG", "IMG_10.jpg", "K.png", "\u{212a}.png", "z.png"]);
+        assert_eq!(neighbour_in(d, "z.png", &list, 1), Some(join(d, "A.png")), "round at the end");
+        // One that isn't there, or no longer: from where it would be.
+        for (name, next, previous) in [("IMG_9a.jpg", "IMG_10.jpg", "img_9.JPG"), ("IMG_11.jpg", "K.png", "IMG_10.jpg"), ("\u{306d}.jpg", "A.png", "z.png")] {
+            assert_eq!([1, -1].map(|s| neighbour_in(d, name, &list, s)), [Some(join(d, next)), Some(join(d, previous))], "{name}");
+        }
+        // The same file in other capitals.
+        assert_eq!(neighbour_in(d, "\u{c9}.PNG", &list, 1), Some(join(d, "f1.tif")));
         assert_eq!(sys::lower("\u{3a3}A\u{3a3}"), "\u{3c3}a\u{3c2}", "final sigma, as Python's str.lower");
         assert_eq!(sys::lower("\u{130}"), "i\u{307}");
     }
 
-    /// formats.READ_EXTS less READ_EXTS (PHASE5_DESIGN 4.10).
-    const DROPPED_EXTS: [&str; 1] = [".jls"];
-
+    /// Paging in the window: on, back and round at both ends in Explorer's
+    /// order, with what is in the folder when the key is pressed, whether pictures are
+    /// read ahead or not.
     #[test]
-    fn read_exts_lower_case_with_a_dot() {
-        assert!(READ_EXTS.iter().all(|e| e.starts_with('.') && *e == e.to_lowercase()));
-        let mut seen = std::collections::HashSet::new();
-        assert!(READ_EXTS.iter().chain(&DROPPED_EXTS).all(|e| seen.insert(*e)), "no extension twice");
-        // formats.READ_EXTS has 79: these but `.jph` and `.svgz`, and the dropped ones
-        assert_eq!(READ_EXTS.len() + DROPPED_EXTS.len(), 79 + 2);
+    fn the_window_pages_in_explorers_order() {
+        const NONE: Mods = Mods { shift: false, ctrl: false };
+        // (Not a kind that is shown straight from its file: Windows keeps such a file from being deleted.)
+        let fill = |dir: &Path, names: &[&str]| {
+            for n in names {
+                std::fs::write(dir.join(n), [b"P6 90 60 255\n".to_vec(), vec![200; 90 * 60 * 3]].concat()).unwrap();
+            }
+        };
+        for ahead in [false, true] {
+            let test = if ahead { "order-ahead" } else { "order" };
+            let dir = folder(test);
+            fill(&dir, &["IMG_10.ppm", "IMG_9.ppm", "img_1.ppm", "IMG_100.ppm", "Z.ppm", "a.ppm"]);
+            let from = dir.join("IMG_9.ppm");
+            let v = if ahead { Viewer::open_ahead(from, (300, 241)) } else { Viewer::open(Some(from), (300, 241)) };
+            v.until_shown("IMG_9.ppm");
+            let ready = || {
+                if ahead {
+                    v.until("what is read ahead", |a| a.cache.idle());
+                }
+            };
+            let page = |k: Key, names: &[&str]| {
+                for name in names {
+                    ready();
+                    assert!(key(v.win, k, NONE, false));
+                    v.until_shown(name);
+                }
+                ready();
+            };
+            page(Key::PageDown, &["IMG_10.ppm", "IMG_100.ppm", "Z.ppm", "a.ppm", "img_1.ppm", "IMG_9.ppm", "IMG_10.ppm"]);
+            page(Key::PageUp, &["IMG_9.ppm", "img_1.ppm", "a.ppm", "Z.ppm", "IMG_100.ppm", "IMG_10.ppm"]);
+            // Added between this one and the next, which may be there already; and before it.
+            fill(&dir, &["IMG_11.ppm", "IMG_9b.ppm"]);
+            page(Key::PageDown, &["IMG_11.ppm", "IMG_100.ppm"]);
+            page(Key::PageUp, &["IMG_11.ppm", "IMG_10.ppm", "IMG_9b.ppm", "IMG_9.ppm"]);
+            // The next one deleted, then the one on the screen.
+            std::fs::remove_file(dir.join("IMG_9b.ppm")).unwrap();
+            page(Key::PageDown, &["IMG_10.ppm"]);
+            std::fs::remove_file(dir.join("IMG_10.ppm")).unwrap();
+            page(Key::PageDown, &["IMG_11.ppm"]);
+            // The next one renamed to the first, then the last to the next.
+            std::fs::rename(dir.join("IMG_100.ppm"), dir.join("0.ppm")).unwrap();
+            page(Key::PageDown, &["Z.ppm", "0.ppm", "a.ppm"]);
+            std::fs::rename(dir.join("Z.ppm"), dir.join("a2.ppm")).unwrap();
+            page(Key::PageDown, &["a2.ppm", "img_1.ppm"]);
+            page(Key::PageUp, &["a2.ppm", "a.ppm", "0.ppm", "IMG_11.ppm"]);
+            v.end(dir);
+        }
+    }
+
+    /// Python's `formats.READ_EXTS`, where the kind is read, and some more.
+    #[test]
+    fn read_exts_are_those_of_the_kinds() {
+        const PYTHON: &str = ".tif .tiff .btf .tf8 .fits .fit .fts .jpg .jpeg .jpe .jfif .png .webp .gif .svg .avif .heic .heif .jxl .jp2 .j2k .j2c .jpc .jpf .jpx \
+            .jxr .wdp .hdp .qoi .bmp .dib .tga .dds .exr .hdr .pcx .apng .psd .psb .ico .cur .icns .ppm .pgm .pbm .pnm .pfm .pam .sgi .rgb .bw .xbm .xpm .ras .im \
+            .msp .dcx .blp .pcd .dng .cr2 .cr3 .nef .nrw .arw .srf .sr2 .raf .orf .rw2 .pef .srw .erf .kdc .dcr .mrw .3fr .x3f";
+        for ext in PYTHON.split_whitespace().chain([".jph", ".svgz", ".jls", ".wbmp"]) {
+            let kind = KINDS.iter().find(|k| k.exts.contains(&ext)).unwrap_or_else(|| panic!("{ext}"));
+            assert_eq!(READ_EXTS.contains(&ext), kind.ready(), "{ext}");
+        }
     }
 }

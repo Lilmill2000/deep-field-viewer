@@ -14,12 +14,14 @@
 //! many pictures in `avif_many.rs`.
 
 mod common;
+#[path = "common/tries.rs"]
+mod tries;
 
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::fixture::{self, load, Want, PLENTY};
 use common::sha256;
@@ -123,15 +125,16 @@ fn the_same_on_an_older_cpu() {
     }
 }
 
-/// `work` on a thread of its own, which must end within `seconds`.
+/// `work` on a thread of its own, which must end within `seconds` (`tries::over`).
 fn in_time(seconds: u64, what: &str, work: impl FnOnce() + Send + 'static) {
     let (done, wait) = mpsc::channel();
     let t = std::thread::spawn(move || {
         work();
         let _ = done.send(());
     });
-    if wait.recv_timeout(Duration::from_secs(seconds)) == Err(mpsc::RecvTimeoutError::Timeout) {
-        panic!("{what}: still running after {seconds} s");
+    let began = Instant::now();
+    while wait.recv_timeout(Duration::from_millis(200)) == Err(mpsc::RecvTimeoutError::Timeout) {
+        assert!(!tries::over(began, Duration::from_secs(seconds)), "{what}: still running after {:?}, {seconds} s it has on a quiet PC", began.elapsed());
     }
     t.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
 }

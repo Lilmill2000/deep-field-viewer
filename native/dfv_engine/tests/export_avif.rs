@@ -6,6 +6,8 @@
 //! `export_cancel.rs` cancels it.
 
 mod common;
+#[path = "common/tries.rs"]
+mod tries;
 #[cfg_attr(windows, path = "common/job.rs")]
 #[cfg_attr(not(windows), path = "common/job_linux.rs")]
 mod job;
@@ -15,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use common::fixture::{load, PLENTY};
 use dfv_engine::clib::aom::{self, *};
@@ -268,41 +270,41 @@ fn cancelled_at_any_moment() {
         let run = |cancel: &AtomicI32| {
             avif::write(&to, &view(&px, w), Settings::new(90, lossless), Tags { icc: None, ppi: 96.0, meta: &Meta::NONE }, threads, cancel)
         };
-        let start = Instant::now();
-        run(&AtomicI32::new(0)).unwrap();
-        // (On a machine that was slower just then the moments come after the end:
-        // what an encode takes is the shortest of those that weren't stopped.)
-        let mut whole = start.elapsed();
-        std::fs::remove_file(&to).unwrap();
-        let mut stopped = 0;
-        for i in 0..10 {
-            let cancel = AtomicI32::new(0);
+        // (The moments go by the time a whole one takes, measured in the same try.)
+        tries::tried(&format!("lossless {lossless}, {threads} threads"), threads, || {
             let start = Instant::now();
-            let (r, late, took) = std::thread::scope(|s| {
-                let at = s.spawn(|| {
-                    std::thread::sleep(whole * i / 10);
-                    cancel.store(1, Ordering::Relaxed);
-                    Instant::now()
+            run(&AtomicI32::new(0)).unwrap();
+            let whole = start.elapsed();
+            std::fs::remove_file(&to).unwrap();
+            let (mut stopped, mut longest) = (0, Duration::ZERO);
+            for i in 0..10 {
+                let cancel = AtomicI32::new(0);
+                let (r, late) = std::thread::scope(|s| {
+                    let at = s.spawn(|| {
+                        std::thread::sleep(whole * i / 10);
+                        cancel.store(1, Ordering::Relaxed);
+                        Instant::now()
+                    });
+                    let r = run(&cancel);
+                    (r, Instant::now().saturating_duration_since(at.join().unwrap()))
                 });
-                let r = run(&cancel);
-                let end = Instant::now();
-                let at = at.join().unwrap();
-                (r, end.saturating_duration_since(at), end - start)
-            });
-            match r {
-                Ok(()) => {
-                    whole = whole.min(took);
-                    std::fs::remove_file(&to).unwrap();
+                match r {
+                    Ok(()) => std::fs::remove_file(&to).unwrap(),
+                    Err(Refusal::Cancelled) => {
+                        stopped += 1;
+                        longest = longest.max(late);
+                        assert!(!to.exists());
+                    }
+                    Err(e) => panic!("{e:?}"),
                 }
-                Err(Refusal::Cancelled) => {
-                    stopped += 1;
-                    assert!(late.as_secs_f64() < 3.0, "lossless {lossless}, {threads} threads, {i}: {late:?} late");
-                    assert!(!to.exists());
-                }
-                Err(e) => panic!("{e:?}"),
             }
-        }
-        assert!(stopped >= 5, "lossless {lossless}, {threads} threads: stopped {stopped} times of 10");
+            let said = format!("stopped {stopped} times of 10, {longest:?} late");
+            match longest.as_secs_f64() < 3.0 {
+                true if stopped >= 5 => Ok(()),
+                true => Err(tries::raced(said)),
+                false => Err(said.into()),
+            }
+        });
     }
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -362,7 +364,7 @@ fn refusals_child() {
             }
         }
         REFUSED.store(usize::MAX, Ordering::Relaxed);
-        let left = job::held().saturating_sub(held);
+        let left = tries::settled(held + (20 << 20) - 1, job::held).saturating_sub(held);
         println!("{settings:?}, {threads} threads: {all} requests; {errors} errors, {well} well without; {} KB left behind", left >> 10);
         assert!(left < 20 << 20);
     }
@@ -406,7 +408,7 @@ fn low_memory_child() {
             }
             spare += 4 * MB;
         }
-        let left = job::held().saturating_sub(held);
+        let left = tries::settled(held + 20 * MB - 1, job::held).saturating_sub(held);
         println!("{settings:?}, {threads} threads: {errors} errors, then well with {} MB to spare; {} KB left behind", spare / MB, left >> 10);
         assert!(errors > 5 && left < 20 * MB, "{errors} errors, {} MB left behind", left / MB);
     }

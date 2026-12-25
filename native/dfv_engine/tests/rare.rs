@@ -5,12 +5,10 @@
 //! opened and loaded through `Store`, and given exactly Python's pixels and
 //! facts, or its error text, unless the list below says otherwise:
 //!
-//! - `DROPPED`: a variety 4.10 drops (DDS's BC6H, BC7 and BC5S; OpenEXR's
-//!   HTJ2K, lossless JPEG 2000 and Zstandard compressions; Photoshop's
-//!   indexed and bitmap modes and ZIP-compressed pictures), and every
-//!   `drop_` file (JPEG-LS): the dropped-kind
-//!   message, final, whatever Python did. (bench/drops.py holds the same list
-//!   for the harnesses.)
+//! - `DROPPED`: a variety 4.10 drops (OpenEXR's HTJ2K, lossless JPEG 2000
+//!   and Zstandard compressions; Photoshop's indexed and bitmap modes and
+//!   ZIP-compressed pictures): the dropped-kind message, final, whatever
+//!   Python did. (bench/drops.py holds the same list for the harnesses.)
 //! - `HEADLINE`: Python's error with the readers' words left out, where the
 //!   decoder that said them is another here (the `exr` crate for OpenEXR;
 //!   jxr-native for a JPEG XR cut inside its directory).
@@ -44,10 +42,11 @@
 mod common;
 
 use common::fixture::{self, Want, PLENTY};
+use dfv_engine::rare::{dds, Values};
 use dfv_engine::{messages, ErrorKind, Kind, Store};
 
-const DROPPED: [&str; 9] = [
-    "dds_bc6h.dds", "dds_bc7.dds", "dds_bc5s.dds", "exr_comp_htj2k256.exr", "exr_comp_lj2k.exr", "exr_comp_zstd.exr",
+const DROPPED: [&str; 6] = [
+    "exr_comp_htj2k256.exr", "exr_comp_lj2k.exr", "exr_comp_zstd.exr",
     "psd_indexed.psd", "psd_bitmap.psd", "psd_zip.psd",
 ];
 
@@ -62,7 +61,7 @@ const CUT: [&str; 2] = ["jxr_cut.jxr", "jxr_half_rgba_cut.jxr"];
 const SKEWED: [&str; 3] = ["jxr_wpf_bgr555.jxr", "jxr_wpf_bgr565.jxr", "jxr_wpf_bgr101010.jxr"];
 
 fn want(name: &str) -> Want {
-    if DROPPED.contains(&name) || name.starts_with("drop_") {
+    if DROPPED.contains(&name) {
         Want::Dropped
     } else if HEADLINE.contains(&name) {
         Want::Headline
@@ -202,7 +201,82 @@ fn the_packed_layouts_jxrlib_skews_are_what_was_written() {
 
 #[test]
 fn every_dds_fixture() {
-    every("dds_", Kind::Dds, 42, &[]);
+    every("dds_", Kind::Dds, 51, &["dds_bc4s.dds"]);
+}
+
+/// BC7 and BC6H give the very samples of imagecodecs' decoder, half floats too;
+/// on any number of threads.
+#[test]
+fn every_mode_of_bc6h_and_bc7() {
+    for (name, floats) in [("bc7", false), ("bc7_srgb", false), ("bc6h", true), ("bc6h_signed", true)] {
+        let read = |end: &str| std::fs::read(fixture::dir().join(format!("dds_all_{name}.{end}"))).unwrap();
+        let (file, want) = (read("dds"), read("samples"));
+        for workers in [1, 3, 8] {
+            let budget = dfv_engine::Budget { workers, ..PLENTY };
+            let Ok(got) = dds::read_codec(&file, budget) else { panic!("{name}") };
+            let same = match &got.array.values {
+                Values::U8(v) => !floats && *v == want,
+                Values::F16(v) => floats && v.iter().flat_map(|v| v.to_le_bytes()).eq(want.iter().copied()),
+                _ => false,
+            };
+            assert!(same, "{name} on {workers} threads");
+        }
+    }
+}
+
+/// Every DDS sample with bytes changed, in its header more often than behind, cut
+/// short, or random behind a sound header: a picture or an error each time.
+#[test]
+fn damaged_dds_files_end_in_a_picture_or_an_error() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut below = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        ((seed >> 8) % n as u64) as usize
+    };
+    let files: Vec<Vec<u8>> =
+        fixture::named(&["dds_"]).iter().map(|(name, _)| std::fs::read(fixture::dir().join(name)).unwrap()).collect();
+    let budget = dfv_engine::Budget { ram: 1 << 30, ..PLENTY };
+    let path = std::env::temp_dir().join(format!("dfv-rare-damaged-{}.dds", std::process::id()));
+    let (mut opened, mut refused) = (0, 0);
+    for i in 0..1000 {
+        let mut data = files[i % files.len()].clone();
+        match below(4) {
+            0 => data.truncate(1 + below(data.len())),
+            1 => data[148.min(files[i % files.len()].len())..].fill_with(|| below(256) as u8),
+            _ => (0..1 + below(4)).for_each(|_| {
+                let end = if below(4) > 0 { data.len().min(148) } else { data.len() };
+                data[below(end)] = below(256) as u8;
+            }),
+        }
+        std::fs::write(&path, &data).unwrap();
+        match fixture::load(&path, budget) {
+            Ok(_) => opened += 1,
+            Err(e) => {
+                assert_ne!(e.kind, ErrorKind::Internal, "copy {i}: {e:?}");
+                refused += 1;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    println!("{opened} opened, {refused} refused");
+    assert!(opened > 200 && refused > 100);
+}
+
+/// Python reads no BC4S; it shows what BC4 with its ends moved by 128 does. And
+/// what only Pillow's rules take (no layers at all) shows BC6H as light too.
+#[test]
+fn signed_values_and_light() {
+    let load = |name: &str| fixture::load(&fixture::dir().join(name), PLENTY).unwrap();
+    assert!(load("dds_bc4s.dds").1 == load("dds_bc4s_as_bc4.dds").1);
+    let mut file = std::fs::read(fixture::dir().join("dds_all_bc6h.dds")).unwrap();
+    file[140..144].fill(0);
+    let path = std::env::temp_dir().join(format!("dfv-rare-{}.dds", std::process::id()));
+    std::fs::write(&path, &file).unwrap();
+    let got = fixture::load(&path, PLENTY).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(got.1 == load("dds_all_bc6h.dds").1);
 }
 
 #[test]
@@ -283,30 +357,4 @@ fn a_picture_over_the_memory_is_pythons_too_big() {
     assert!(err.reason.contains(" GB of memory to open, but only 9.6 GB can be spared"), "{err}");
     assert!(err.final_);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn every_dropped_kind_is_identified_and_told_so() {
-    let list = fixture::named(&["drop_"]);
-    assert!(list.len() >= 2, "{}", list.len());
-    for (name, e) in &list {
-        // (One that has its reader by now is that reader's tests' to check.)
-        let kind = dfv_engine::identify(&fixture::dir().join(name)).unwrap();
-        if kind.and_then(dfv_engine::kinds::of).is_some_and(|r| r.ready()) {
-            continue;
-        }
-        let err = Store::open(&fixture::dir().join(name), PLENTY).err().unwrap_or_else(|| panic!("{name} opened"));
-        assert!(err.reason.contains(messages::DROPPED_WORDS) && err.final_, "{name}: {err}");
-        // The engine's kind is Python's, or for Pillow's kinds the one Pillow names.
-        let ours = kind;
-        match e.at("kind").str() {
-            Some("pillow") => assert!(ours.is_some_and(|k| k.dropped()), "{name}: {ours:?}"),
-            Some(k) => assert_eq!(ours.map(|o| o.as_str()), Some(k), "{name}"),
-            None => panic!("{name}: Python did not identify it"),
-        }
-        let how = e.get("how").and_then(|h| h.str()).unwrap_or("-");
-        if let Some(k) = ours.and_then(|k| k.display_name()) {
-            assert_eq!(err.reason, messages::dropped_kind(k, k), "{name} ({how})");
-        }
-    }
 }

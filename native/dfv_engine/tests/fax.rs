@@ -5,6 +5,8 @@
 //! first; the tests fail if the folder is missing.
 
 mod common;
+#[path = "common/tries.rs"]
+mod tries;
 
 use std::fs;
 use std::path::PathBuf;
@@ -120,17 +122,17 @@ fn cut_and_changed_strips() {
         // (More rows than the strip has, so that its end is come to.)
         fax.rows += 300;
         let mut out = vec![0xA5; fax.rows as usize * fax.stride()];
-        let mut time = || {
+        let mark = Duration::from_millis(200);
+        let got = tries::tried(&s.name, 1, || {
             let start = Instant::now();
             let got = decode(&data, fax, &mut out);
-            (start.elapsed(), got)
-        };
-        let (mut took, got) = time();
-        if took > Duration::from_millis(50) {
-            // (Was it the strip, or a busy PC? A slow strip is slow each time.)
-            took = (0..3).map(|_| time().0).min().unwrap().min(took);
-        }
-        slowest = slowest.max(took);
+            let took = start.elapsed();
+            if took >= mark {
+                return Err(format!("{took:?} instead of {mark:?}"));
+            }
+            slowest = slowest.max(took);
+            Ok(got)
+        });
         let Ok(n) = got else {
             refused += 1;
             assert!(fax.uncompressed, "{}", s.name);
@@ -152,7 +154,6 @@ fn cut_and_changed_strips() {
         assert!(rows.damaged() == 0 || matches!(fax.coding, Coding::G3 { .. }));
     }
     println!("slowest {slowest:?}; {whole} gave all their rows, {refused} refused");
-    assert!(slowest < Duration::from_millis(200), "{slowest:?}");
     assert!(whole > 100 && refused > 0);
 }
 

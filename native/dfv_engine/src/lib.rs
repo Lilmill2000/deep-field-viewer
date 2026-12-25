@@ -15,6 +15,7 @@ pub mod export;
 pub mod fax;
 pub mod first_look;
 pub mod fits;
+pub mod foreign;
 pub mod how;
 pub mod isobmff;
 pub mod jls;
@@ -44,6 +45,10 @@ pub mod sys;
 pub mod text;
 pub mod tiff;
 pub mod work;
+
+#[cfg(test)]
+#[path = "../tests/common/tries.rs"]
+mod tries;
 
 pub use budget::{available_ram, worker_count, Budget};
 pub use error::{plain_words, Doing, Error, ErrorKind};

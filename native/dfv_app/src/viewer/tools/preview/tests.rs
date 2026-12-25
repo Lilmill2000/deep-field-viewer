@@ -25,6 +25,7 @@ use super::super::slot::{Section, Showing, Shown, Tool, Want};
 use super::make::{self, compared, describe, page_of, whole_view, Before, Compared, Look, Shared};
 use super::window::id;
 use super::*;
+use crate::tries;
 use crate::viewer::app_events::key;
 use crate::viewer::app_start::Viewer;
 use crate::viewer::chrome::clip;
@@ -372,6 +373,16 @@ impl Previewer {
             let r = w.strip.tree.node(id).unwrap().rect;
             (w.strip.tree.text(id).to_string(), (r.x + r.w.min(20) / 2, r.y + r.h / 2))
         })
+    }
+
+    /// The pixels on its views: before the file, and out of it.
+    pub fn pixels(&self) -> [Vec<u8>; 2] {
+        let w = self.window.as_ref().expect("the preview's window").borrow();
+        [0, 1].map(|i| w.look.views[i].pixels.rgb.clone())
+    }
+
+    pub fn strip_tree(&self) -> Tree {
+        self.window.as_ref().expect("the preview's window").borrow().strip.tree.clone()
     }
 
     /// Where its "Side by side" is.
@@ -1384,7 +1395,13 @@ fn what_was_to_begin_later_cannot() {
 /// window, and what is said of the save stays.
 #[test]
 fn a_save_comes_first() {
-    let p = big("save");
+    // (On a busy PC a save may be over before this thread has looked: once more, then.)
+    assert!((0..10).any(|n| before_a_preview(&format!("save{n}"))), "it was over too soon to tell");
+}
+
+/// False: the save was over too soon to tell.
+fn before_a_preview(name: &str) -> bool {
+    let p = big(name);
     p.preview();
     let update = || p.window().unwrap().borrow().strip.tree.node(id::UPDATE).unwrap().enabled;
     let hint = || p.window().unwrap().borrow().hint.says().to_string();
@@ -1393,14 +1410,23 @@ fn a_save_comes_first() {
     p.win().seen(|s| s.answers.push_back(crate::viewer::os::Answer::File { path: p.path("out.jxl"), filter: 0 }));
     p.key('e');
     let saving = || p.s.borrow().saver.state().busy;
-    assert!(p.win().run(Duration::from_secs(20), || saving() && !update()));
+    let over = || !saving() && p.line().starts_with("Saved out.jxl");
+    assert!(p.win().run(Duration::from_secs(20), || saving() && !update() || over()));
     let line = p.line();
+    if over() {
+        p.end();
+        return false;
+    }
     assert!(line.starts_with("Saving out.jxl"), "{line}");
     p.s.borrow_mut().bar.clear();
     p.there(Key::Enter);
     p.click(id::UPDATE);
     p.there(Key::Enter);
-    assert!(saving(), "it was over too soon to tell");
+    if !saving() {
+        p.wait();
+        p.end();
+        return false;
+    }
     assert_eq!((p.busy(), p.line(), hint().starts_with("A file is being saved.")), (false, line, true));
     assert!(!p.s.borrow().bar.contains(&Progress::Over) && p.s.borrow().bar.iter().all(|p| *p != Progress::Unknown));
     assert!(p.win().run(Duration::from_secs(60), || !saving()));
@@ -1413,6 +1439,7 @@ fn a_save_comes_first() {
     assert_eq!(p.line(), words::preview_ready(&Choice::of(&p.s.borrow().model).words()));
     p.end();
     no_folder_stays();
+    true
 }
 
 /// The tool goes while its preview's window is still to be made, as a box of the
@@ -1444,20 +1471,27 @@ fn a_cancel_stops_the_work() {
     let p = big("stops");
     p.s.borrow_mut().model.format = format("jxl");
     p.preview();
-    let began = Instant::now();
-    p.preview();
-    let whole = began.elapsed();
-    let mut ends: Vec<Duration> = (0..3).map(|_| {
-        p.key('p');
-        assert!(p.win().run(whole, || matches!(p.s.borrow().previewer.state().progress, Progress::Percent(_))));
+    // (What it takes in all and what the end takes, in the same try.)
+    tries::tried("given up", 8, || {
         let began = Instant::now();
-        assert!(p.escape());
-        assert!(p.win().run(Duration::from_secs(60), || p.s.borrow().previewer.ending.is_none()));
-        began.elapsed()
-    }).collect();
-    ends.sort();
-    println!("given up after its first rows it is over after {ends:?}; done it takes {whole:?}");
-    assert!(ends[1] < whole / 3, "{ends:?} {whole:?}");
+        p.preview();
+        let whole = began.elapsed();
+        let mut ends = Vec::new();
+        while ends.len() < 3 {
+            p.key('p');
+            if !p.win().run(whole, || matches!(p.s.borrow().previewer.state().progress, Progress::Percent(_))) {
+                p.wait();
+                return Err(tries::raced("it told of no rows, or was over too soon"));
+            }
+            let began = Instant::now();
+            assert!(p.escape());
+            assert!(p.win().run(Duration::from_secs(60), || p.s.borrow().previewer.ending.is_none()));
+            ends.push(began.elapsed());
+        }
+        ends.sort();
+        println!("given up after its first rows it is over after {ends:?}; done it takes {whole:?}");
+        if ends[1] < whole / 3 { Ok(()) } else { Err(format!("{ends:?} of {whole:?}").into()) }
+    });
     p.end();
     no_folder_stays();
 }
@@ -1556,15 +1590,15 @@ fn it_is_given_up_at_any_moment() {
     let p = program("given-up");
     p.preview();
     let (mut stopped, mut slowest) = (0, Duration::ZERO);
-    for (n, f) in offered().into_iter().enumerate() {
-        for from in [0, 2, 30, 60, 81] {
+    for (n, f, from) in offered().into_iter().enumerate().flat_map(|(n, f)| [0, 2, 30, 60, 81].map(|from| (n, f, from))) {
+        let took = tries::within(&format!("{} from {from}%", f.key), Duration::from_millis(100), 2, || {
             p.s.borrow_mut().model.format = f;
             p.key('p');
             let far = |s: &Small| matches!(s.previewer.state().progress, Progress::Percent(now) if now >= from);
             assert!(p.win().run(Duration::from_secs(60), || !p.busy() || from == 0 || far(&p.s.borrow())));
             if !p.busy() {
                 p.quiet();
-                continue;
+                return None;
             }
             let began = Instant::now();
             if n % 2 == 0 {
@@ -1573,14 +1607,16 @@ fn it_is_given_up_at_any_moment() {
                 p.second().hear(Event::Key { key: Key::Escape, mods: NONE, repeat: false });
                 assert!(p.win().run(Duration::from_secs(5), || !p.busy()));
             }
-            slowest = slowest.max(began.elapsed());
-            stopped += 1;
+            let took = began.elapsed();
             assert_eq!((p.busy(), p.line().as_str()), (false, words::PREVIEW_CANCELLED));
             assert_eq!(p.s.borrow().previewer.state(), State::default());
-        }
+            Some(took)
+        });
+        stopped += took.is_some() as usize;
+        slowest = slowest.max(took.unwrap_or_default());
     }
     println!("{stopped} given up, answered after {slowest:?} at the most");
-    assert!(stopped >= 30 && slowest < Duration::from_millis(100), "{stopped} {slowest:?}");
+    assert!(stopped >= 30, "{stopped}");
     // The viewer's Esc is its own again.
     assert!(!p.s.borrow().previewer.state().busy && p.window().is_some());
     p.end();

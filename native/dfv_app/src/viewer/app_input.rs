@@ -2,6 +2,7 @@
 
 use super::opener::Trigger;
 use super::os::{Cursor, Key};
+use super::tools::pages::Turn;
 use super::view::{Geom, View, ZOOM_STEP};
 use super::{arrows, fullscreen, words, App};
 
@@ -153,7 +154,7 @@ impl App {
         let over = self.chrome.button_at(x, y) == Some(i);
         let mut now = false;
         if over {
-            now = words::TOOLBAR[i].act.is_some_and(|a| self.act(a));
+            now = words::tool(i).and_then(|t| t.act).is_some_and(|a| self.act(a));
         }
         self.refresh_chrome(false);
         Some(now)
@@ -182,6 +183,10 @@ impl App {
             words::Act::FullScreen => {
                 self.want_full = true;
                 false
+            }
+            words::Act::PageBack | words::Act::PageOn => {
+                self.turn_page(if act == words::Act::PageBack { Turn::Back } else { Turn::On });
+                true
             }
             words::Act::SaveAs | words::Act::Crop => self.tools_act(act),
         }

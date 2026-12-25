@@ -47,6 +47,20 @@ file = "mit.txt"
 from = "MIT, the standard text with the authors its Cargo.toml names"
 why = "Its README points to LICENSE.md of the project (github.com/madsmtm/objc2), which the package leaves out."
 
+[[text]]
+crates = ["bcdec_rs"]
+licence = "MIT"
+file = "mit.txt"
+from = "MIT, the standard text with the author its Cargo.toml names"
+why = "The package holds no licence file, its Cargo.toml says MIT. What it is ported from, iOrange's bcdec.h, is printed with its own text (bcdec)."
+
+[[text]]
+crates = ["accesskit", "accesskit_consumer", "accesskit_windows"]
+licence = "MIT"
+file = "accesskit-mit.txt"
+from = "MIT, the standard text with the holder the head of each of its files names"
+why = "The packages hold no licence file; their files point to LICENSE-MIT of the project (github.com/AccessKit/accesskit), which the packages leave out."
+
 # --- What crates and libraries say beside their licence files ------------------------------------------------------------
 # words: what notices.py found, with * for any: another licence's name ("GPL in src/x.c"; GPL, MPL, OFL, commercial, MIT,
 #        Apache-2.0, ...), "C code", "file x.ttf", and "from FILE: what it says", where a comment says that its code is another's.
@@ -57,7 +71,34 @@ why = "Its README points to LICENSE.md of the project (github.com/madsmtm/objc2)
 # 5.1.0, tokio from the crate tracing 0.1.44 of the same project, freetype and harfbuzz from the licence file of the Python
 # package Pillow 13.0.0, ttf-parser, skia (with tiny-skia's own holder) and miniz from the crates ttf-parser 0.25.1,
 # tiny-skia 0.12.0 and miniz_oxide 0.8.9, libavif from Pillow's too. lyon, wide, xorshift, libxcb-cursor and the MinGW-w64
-# runtime (with gdtoa) come from their projects' own pages, fetched on 2026-12-22 with the user's yes.
+# runtime (with gdtoa) come from their projects' own pages, fetched on 2026-12-22 with the user's yes. chromium is from the
+# LICENSES.chromium.html that VS Code brings, with the years of AccessKit's files; kurbo from the crate kurbo 0.13.2.
+
+[[looked_at]]
+crate = "accesskit*"
+words = ["BSD in src/*"]
+part = "Chromium's accessibility abstraction"
+licence = "BSD-3-Clause"
+say = "Its list of roles and what is in a node (src/lib.rs), and how a tree is walked, are derived from it, written in Rust."
+texts = ["chromium.txt"]
+
+[[looked_at]]
+crate = "accesskit"
+words = ["from *kurbo*"]
+part = "kurbo"
+licence = "MIT"
+say = "Its points and rectangles (src/geometry.rs) are derived from it."
+texts = ["kurbo.txt"]
+
+[[looked_at]]
+crate = "accesskit"
+words = ["from *librsvg*"]
+why = "How to keep seldom used properties small, as a page on librsvg explains it; no code of it."
+
+[[looked_at]]
+crate = "hashbrown"
+words = ["from *bithacks*"]
+why = "One line of arithmetic after Sean Eron Anderson's page Bit Twiddling Hacks, whose pieces are in the public domain by its own words."
 
 [[looked_at]]
 crate = "turbojpeg-sys"
@@ -96,6 +137,19 @@ say = "How it turns a block of 8 x 8 numbers with AVX2 was translated, as it say
 crate = "zune-jpeg"
 words = ["from *google/libultrahdr*"]
 why = "The four letters by which a marker is known."
+
+[[looked_at]]
+crate = "bcdec_rs"
+words = ["from *iOrange/bcdec*"]
+part = "bcdec, by Sergii Kudlai"
+licence = "MIT"
+say = "The crate is that C library, written again in Rust."
+texts = ["bcdec.txt"]
+
+[[looked_at]]
+crate = "bcdec_rs"
+words = ["from *half_to_float_fast4*"]
+say = "How it makes a float of a half one is after the published lines of Fabian Giesen (gist.github.com/rygorous/2144712)."
 
 [[looked_at]]
 crate = "zlib-rs"
@@ -826,7 +880,7 @@ why = "It calls libwebp, which is linked, and its text is printed."
 
 [[not_ported]]
 file = "third_party/shim/webp_lossless.c"
-names = ["libwebp"]
+names = ["libwebp", "alpha_enc.c"]
 why = "It is libwebp's code with changes, compiled into libwebp, which is linked, and its text is printed; the file says so at its head."
 
 [[not_ported]]

@@ -10,5 +10,4 @@ pub mod read;
 pub mod resize;
 
 pub use picture::{Picture, Samples};
-pub(crate) use read::Got;
-pub use read::More;
+pub use read::{Got, More};

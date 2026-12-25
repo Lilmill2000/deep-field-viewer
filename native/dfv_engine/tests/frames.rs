@@ -6,6 +6,9 @@
 //!
 //! Run `.venv\Scripts\python.exe native\dfv_engine\tests\fixtures\make.py` first.
 
+#[path = "common/tries.rs"]
+mod tries;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs;
 use std::path::PathBuf;
@@ -356,8 +359,7 @@ fn damaged(kind: Kind, bases: &[&str], count: usize) {
             }
         }
         let path = t.with(&data);
-        let start = Instant::now();
-        let (end, most) = held(|| {
+        let read = || held(|| {
             let mut f = match open(path, kind, budget) {
                 Ok(Some(f)) => f,
                 Ok(None) => return 0,
@@ -391,9 +393,13 @@ fn damaged(kind: Kind, bases: &[&str], count: usize) {
             assert_eq!(seen[0], seen[1], "{name}, change {i}");
             end
         });
+        let (end, most, took) = tries::tried(&format!("{name}, change {i}"), 1, || {
+            let start = Instant::now();
+            let (end, most) = read();
+            let took = start.elapsed().as_secs_f64();
+            if took < 1.0 { Ok((end, most, took)) } else { Err(format!("{took} s")) }
+        });
         ends[end] += 1;
-        let took = start.elapsed().as_secs_f64();
-        assert!(took < 1.0, "{name}, change {i}: {took} s");
         // The canvas and a frame are at most 0.6 of the budget's; a lossless frame's tables are the file's size's.
         assert!(most < 48 << 20, "{name}, change {i}: {most} bytes");
         slowest = slowest.max(took);

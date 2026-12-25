@@ -22,6 +22,7 @@
 //! once those below it, whose chroma its last pixels need, are decoded.
 
 mod decode;
+mod rich;
 mod yuv;
 
 use std::borrow::Cow;
@@ -36,11 +37,12 @@ use crate::error::Error;
 use crate::isobmff::{self, Colour, Heif, Property, ALPHA_URNS};
 use crate::mapped::Mapped;
 use crate::messages;
+use crate::rich::Got;
 use crate::small::nv12::Siting;
 use crate::small::place::{crop_start, Canvas, Place};
 use crate::small::{fits_room, slurp, Refused};
 use crate::sniff::Kind;
-use crate::store::{Header, Plan, RowsDone, Whole};
+use crate::store::{Header, Opaque, Plan, RowsDone, Whole};
 use crate::work::{spread, workers_for_in};
 use crate::BAND;
 use decode::{Decoder, Failed, Format, Frame, Stream};
@@ -71,9 +73,10 @@ struct Layer {
 
 /// How samples become colours.
 enum Colours {
-    Grey(Vec<u8>),
+    /// (Each sample's byte, and whether their range is full.)
+    Grey(Vec<u8>, bool),
     /// Green, blue and red as they are.
-    Plain(Vec<u8>),
+    Plain(Vec<u8>, bool),
     /// YCgCo-Re.
     Reversible,
     Matrix(Look),
@@ -245,8 +248,8 @@ impl Picture {
         let matrix = if matrix == 0 && s.format.halved().0 == 1 { s.matrix } else { matrix };
         let siting = Siting::new([1, 0, 2][s.chroma_position.clamp(0, 2) as usize]).ok_or("")?;
         let colours = match matrix {
-            _ if layout == LAYOUT_I400 => Colours::Grey(levels(bits, full)),
-            0 if layout == LAYOUT_I444 => Colours::Plain(levels(bits, full)),
+            _ if layout == LAYOUT_I400 => Colours::Grey(levels(bits, full), full),
+            0 if layout == LAYOUT_I444 => Colours::Plain(levels(bits, full), full),
             16 if layout == LAYOUT_I444 && full && bits >= 10 => Colours::Reversible,
             _ => {
                 let near = match matrix {
@@ -315,7 +318,7 @@ pub(crate) fn plan(path: &Path, budget: Budget) -> Result<(Header, Plan), Error>
     };
     let data = slurp(&header.file, budget, "AVIF", true).map_err(refused)?;
     let p = Picture::read(&data).map_err(unreadable)?;
-    let grey = matches!(p.colours, Colours::Grey(_));
+    let grey = matches!(p.colours, Colours::Grey(..));
     let channels = if grey { 1 } else { 3 } + usize::from(p.alpha.is_some());
     let (w, h) = p.colour.size;
     fits_room(w, h, channels * if p.colour.stream.format.bits > 8 { 2 } else { 1 }, budget, "AVIF").map_err(refused)?;
@@ -328,13 +331,18 @@ pub(crate) fn plan(path: &Path, budget: Budget) -> Result<(Header, Plan), Error>
     header.how = "AVIF".to_string();
     // (Of a picture in layers another may be kept beside the one shown.)
     let scratch = [Some(&p.colour), p.alpha.as_ref()].into_iter().flatten().map(|l| l.bytes() * if l.shown.is_some() { 2 } else { 1 }).sum();
-    Ok((header, Plan::Whole { decode: Box::new(Avif { data, picture: p }), scratch }))
+    header.more = rich::more(&p);
+    let avif = Avif { data, picture: p, scratch: scratch as u64, opaque: header.opaque.clone() };
+    Ok((header, Plan::Whole { decode: Box::new(avif), scratch }))
 }
 
 /// An AVIF file to be decoded at load.
 struct Avif {
     data: Mapped,
     picture: Picture,
+    /// Bytes that its planes take.
+    scratch: u64,
+    opaque: Opaque,
 }
 
 /// A load nobody follows.
@@ -357,17 +365,16 @@ impl Whole for Avif {
         if out.len() != w * h * 3 {
             return Err(Error::internal("the frame and the AVIF picture differ in size"));
         }
-        let job = Job::new(&self.picture, &self.data, out, cancel, workers, rows);
-        let (decoders, _) = job.decoders;
-        spread(decoders, decoders, |_| job.work());
-        if job.cancelled() {
-            return Err(Error::cancelled());
+        let out = Page { canvas: Canvas::new(out, self.picture.place), opaque: AtomicBool::new(true) };
+        Job::new(&self.picture, &self.data, &out, cancel, workers, rows).run()?;
+        if out.opaque.into_inner() {
+            self.opaque.tell();
         }
-        match job.failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
-            Some(Failed::Memory) => Err(Error::memory(messages::NO_MEMORY_TO_READ)),
-            Some(Failed::Bad(why)) => Err(unreadable(why)),
-            None => Ok(None),
-        }
+        Ok(None)
+    }
+
+    fn rich(&self, _floats: bool, budget: Budget, cancel: &AtomicI32) -> Option<Result<Got, Error>> {
+        rich::more(&self.picture).map(|more| rich::read(self, more, budget, cancel).map(Got::shown))
     }
 }
 
@@ -411,11 +418,25 @@ struct Front {
     later: Vec<Range<usize>>,
 }
 
+/// Turns the decoded pictures into pixels, and puts them where they go.
+trait Out: Sync {
+    /// Columns `x` (from an even one) of rows `y`. (`Job::convert_ready` gives
+    /// out each row once, and its tasks part it.)
+    fn convert(&self, job: &Job, x: Range<usize>, y: Range<usize>);
+}
+
+/// 8-bit RGB, laid on the page.
+struct Page<'a> {
+    canvas: Canvas<'a>,
+    /// Nothing was seen through so far.
+    opaque: AtomicBool,
+}
+
 /// One picture being decoded.
 struct Job<'a> {
     p: &'a Picture,
     file: &'a [u8],
-    out: Canvas<'a>,
+    out: &'a dyn Out,
     cancel: &'a AtomicI32,
     workers: usize,
     decoders: (usize, usize),
@@ -433,7 +454,7 @@ struct Job<'a> {
 }
 
 impl<'a> Job<'a> {
-    fn new(p: &'a Picture, file: &'a [u8], out: &'a mut [u8], cancel: &'a AtomicI32, workers: usize, rows: &'a dyn RowsDone) -> Job<'a> {
+    fn new(p: &'a Picture, file: &'a [u8], out: &'a dyn Out, cancel: &'a AtomicI32, workers: usize, rows: &'a dyn RowsDone) -> Job<'a> {
         let layers = [Some(&p.colour), p.alpha.as_ref()];
         let bytes: usize = layers.iter().flatten().flat_map(|l| &l.data).flatten().map(|(from, to)| to - from).sum();
         let samples: u128 = layers.iter().flatten().map(|l| l.bytes() / if l.stream.format.bits > 8 { 2 } else { 1 }).sum();
@@ -448,7 +469,7 @@ impl<'a> Job<'a> {
         Job {
             p,
             file,
-            out: Canvas::new(out, p.place),
+            out,
             cancel,
             workers,
             decoders: decoders(workers, p.colour.data.len(), samples, bytes as u128),
@@ -459,6 +480,20 @@ impl<'a> Job<'a> {
             front: Mutex::default(),
             stop: AtomicBool::new(false),
             failed: Mutex::new(None),
+        }
+    }
+
+    /// All of it.
+    fn run(self) -> Result<(), Error> {
+        let (decoders, _) = self.decoders;
+        spread(decoders, decoders, |_| self.work());
+        if self.cancelled() {
+            return Err(Error::cancelled());
+        }
+        match self.failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            Some(Failed::Memory) => Err(Error::memory(messages::NO_MEMORY_TO_READ)),
+            Some(Failed::Bad(why)) => Err(unreadable(why)),
+            None => Ok(()),
         }
     }
 
@@ -540,11 +575,7 @@ impl<'a> Job<'a> {
             }
             let part = k * step..along.min((k + 1) * step);
             let (columns, rows) = if rows_stay { (0..w, ready.start + part.start..ready.start + part.end) } else { (part, ready.clone()) };
-            if self.p.colour.stream.format.bits > 8 {
-                self.convert::<u16>(columns, rows.clone());
-            } else {
-                self.convert::<u8>(columns, rows.clone());
-            }
+            self.out.convert(self, columns, rows.clone());
             if rows_stay {
                 self.converted(rows);
             }
@@ -572,22 +603,41 @@ impl<'a> Job<'a> {
         }
     }
 
-    /// Turn columns `x` (from an even one) of rows `y` into RGB.
-    fn convert<T: Sample>(&self, x: Range<usize>, y: Range<usize>) {
-        let p = self.p;
+    /// The tiles of the colours, and of the transparency.
+    fn tiles(&self) -> (Tiles<'_>, Option<Tiles<'_>>) {
+        let tiles = |layer, k: usize| Tiles { layer, frames: &self.frames[k] };
+        (tiles(&self.p.colour, 0), self.p.alpha.as_ref().map(|a| tiles(a, 1)))
+    }
+}
+
+impl Out for Page<'_> {
+    fn convert(&self, job: &Job, x: Range<usize>, y: Range<usize>) {
+        if job.p.colour.stream.format.bits > 8 {
+            self.of::<u16>(job, x, y)
+        } else {
+            self.of::<u8>(job, x, y)
+        }
+    }
+}
+
+impl Page<'_> {
+    fn of<T: Sample>(&self, job: &Job, x: Range<usize>, y: Range<usize>) {
+        let p = job.p;
         let mut uv = Vec::new();
-        let colours = Tiles { layer: &p.colour, frames: &self.frames[0] };
-        let alpha = p.alpha.as_ref().map(|a| (Tiles { layer: a, frames: &self.frames[1] }, levels(a.stream.format.bits, a.stream.full_range)));
+        let (colours, alpha) = job.tiles();
+        let alpha = alpha.map(|a| (levels(a.layer.stream.format.bits, a.layer.stream.full_range), a));
+        let mut opaque = true;
         let line = |y: usize, out: &mut [u8]| {
             colours.line::<T>(p, x.clone(), y, &mut uv, out);
-            match &alpha {
-                Some((a, levels)) if a.layer.stream.format.bits > 8 => a.cover::<u16>(levels, x.clone(), y, p.premultiplied, out),
-                Some((a, levels)) => a.cover::<u8>(levels, x.clone(), y, p.premultiplied, out),
-                None => {}
+            opaque &= match &alpha {
+                Some((levels, a)) if a.layer.stream.format.bits > 8 => a.cover::<u16>(levels, x.clone(), y, p.premultiplied, out),
+                Some((levels, a)) => a.cover::<u8>(levels, x.clone(), y, p.premultiplied, out),
+                None => true,
             }
         };
-        // SAFETY: `convert_ready` gives out each row once, and its tasks part it.
-        unsafe { self.out.put(x.clone(), y, line) }
+        // SAFETY: each row is given out once, and its tasks part it (`Out::convert`).
+        unsafe { self.canvas.put(x.clone(), y, line) }
+        self.opaque.fetch_and(opaque, Ordering::Relaxed);
     }
 }
 
@@ -625,20 +675,20 @@ impl<'a> Tiles<'a> {
     fn line<T: Sample>(&self, p: &Picture, x: Range<usize>, y: usize, uv: &mut Vec<i16>, out: &mut [u8]) {
         let bits = self.layer.stream.format.bits;
         match &p.colours {
-            Colours::Grey(levels) => {
+            Colours::Grey(levels, _) => {
                 for (at, part) in self.parts::<T>(0, x, y) {
                     for (px, &v) in out[3 * at..].chunks_exact_mut(3).zip(part) {
                         px.fill(level(levels, v.number()));
                     }
                 }
             }
-            Colours::Plain(_) | Colours::Reversible => {
+            Colours::Plain(..) | Colours::Reversible => {
                 let [g, b, r] = [0, 1, 2].map(|plane| self.parts::<T>(plane, x.clone(), y));
                 for (((at, g), (_, b)), (_, r)) in g.zip(b).zip(r) {
                     for (((px, &g), &b), &r) in out[3 * at..].chunks_exact_mut(3).zip(g).zip(b).zip(r) {
                         let v = [r, g, b].map(Sample::number);
                         px.copy_from_slice(&match &p.colours {
-                            Colours::Plain(levels) => v.map(|v| level(levels, v)),
+                            Colours::Plain(levels, _) => v.map(|v| level(levels, v)),
                             _ => reversible(v[1], v[2], v[0], bits),
                         });
                     }
@@ -683,12 +733,19 @@ impl<'a> Tiles<'a> {
     }
 
     /// Lay the RGB pixels `x` of row `y` on the page, by this transparency.
-    fn cover<T: Sample>(&self, levels: &[u8], x: Range<usize>, y: usize, premultiplied: bool, out: &mut [u8]) {
+    /// Whether there was nothing to do.
+    fn cover<T: Sample>(&self, levels: &[u8], x: Range<usize>, y: usize, premultiplied: bool, out: &mut [u8]) -> bool {
+        let mut opaque = true;
         for (at, part) in self.parts::<T>(0, x, y) {
+            if part.iter().all(|&a| level(levels, a.number()) == 255) {
+                continue;
+            }
+            opaque = false;
             for (px, &a) in out[3 * at..].chunks_exact_mut(3).zip(part) {
                 on_page(px, level(levels, a.number()), premultiplied);
             }
         }
+        opaque
     }
 }
 
@@ -707,7 +764,8 @@ mod tests {
 
     fn decoded(p: &Picture, file: &[u8], workers: usize, rows: &dyn RowsDone, out: &mut [u8]) {
         let quiet = AtomicI32::new(0);
-        let job = Job::new(p, file, out, &quiet, workers, rows);
+        let out = Page { canvas: Canvas::new(out, p.place), opaque: AtomicBool::new(true) };
+        let job = Job::new(p, file, &out, &quiet, workers, rows);
         let n = job.decoders.0;
         spread(n, n, |_| job.work());
         assert!(lock(&job.failed).is_none());

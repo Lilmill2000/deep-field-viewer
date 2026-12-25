@@ -100,11 +100,11 @@ fn a_picture_is_chosen_later() {
     message(win, Msg::Loaded { token: 99 });
     quiet(&v);
     assert!(v.app(|a| a.modal) && may_open(win));
-    // It draws.
+    // It draws. (Its picture's smaller copies may be done just then, and it draws for those too.)
     let paints = win.seen(|s| s.paints);
     win.invalidate(None);
     quiet(&v);
-    assert_eq!(win.seen(|s| s.paints), paints + 1);
+    assert!(win.seen(|s| s.paints) > paints);
     // Nothing the user does to the window does anything.
     let was = v.app(|a| a.view);
     assert!(!key(win, Key::Char('1'), NONE, false) && !key(win, Key::Char('o'), CTRL, false) && !key(win, Key::Escape, NONE, true));

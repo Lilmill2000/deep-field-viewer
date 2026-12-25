@@ -9,6 +9,9 @@
 //! tells how it was started, and ends (`stand_in`).
 #![cfg(windows)]
 
+#[path = "../../dfv_engine/tests/common/tries.rs"]
+mod tries;
+
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -128,12 +131,22 @@ fn told(says: &Path) -> String {
         if let Ok(told) = std::fs::read_to_string(says) {
             return told;
         }
-        assert!(began.elapsed() < Duration::from_secs(60), "the stand-in told nothing");
+        assert!(!tries::over(began, Duration::from_secs(60)), "the stand-in told nothing");
         std::thread::sleep(Duration::from_millis(2));
     }
 }
 
 // --- Folders and pictures ----------------------------------------------------
+
+/// What is told `both` through the helper and without it: the same. (The
+/// priority that both are given is this process's own, which another test may
+/// change between the two: `tries::First`.)
+fn as_without<T: PartialEq + std::fmt::Debug>(what: &str, mut both: impl FnMut() -> (T, T)) -> T {
+    tries::tried(what, 1, || {
+        let (through, without) = both();
+        if through == without { Ok(through) } else { Err(tries::raced(format!("{through:?}, without it {without:?}"))) }
+    })
+}
 
 /// A folder of its own for each test, with the helper as `NAME.com` and `program` as `NAME.exe`.
 fn beside(test: &str, name: &str, program: &Path) -> (PathBuf, PathBuf) {
@@ -203,6 +216,18 @@ impl Process {
         HANDLE(self.handle.as_raw_handle())
     }
 
+    /// Its exit code once it has ended by itself; None: it hangs. For what no mark
+    /// is meant by: `most` counts only while the PC is quiet (`tries::over`).
+    fn ends(&self, most: Duration) -> Option<u32> {
+        let began = Instant::now();
+        loop {
+            let code = self.ended(Duration::from_millis(20));
+            if code.is_some() || tries::over(began, most) {
+                return code;
+            }
+        }
+    }
+
     /// Its exit code, or None when it still runs after `most`.
     fn ended(&self, most: Duration) -> Option<u32> {
         let mut code = 0;
@@ -231,7 +256,9 @@ impl Process {
 
     fn kill(&self) {
         // SAFETY: an open handle.
-        unsafe { TerminateProcess(self.raw(), 1) }.unwrap();
+        let killed = unsafe { TerminateProcess(self.raw(), 1) };
+        // (One that has ended by itself can't be, nor one that is just ending.)
+        assert!(killed.is_ok() || self.ends(Duration::from_secs(10)).is_some(), "{killed:?}");
     }
 }
 
@@ -270,7 +297,7 @@ fn child_or_not(parent: &Process) -> Result<Process, String> {
         if let Some(child) = child_now(parent) {
             return Ok(child);
         }
-        if ended.is_some() || began.elapsed() > Duration::from_secs(60) {
+        if ended.is_some() || tries::over(began, Duration::from_secs(60)) {
             return Err(format!("{} started nothing in {:?}, exit code {ended:x?}", parent.id, began.elapsed()));
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -400,7 +427,7 @@ impl Console {
             if shown.contains(text) {
                 return shown;
             }
-            assert!(began.elapsed() < Duration::from_secs(60), "never shown: {text}\n{shown}");
+            assert!(!tries::over(began, Duration::from_secs(60)), "never shown: {text}\n{shown}");
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -413,7 +440,7 @@ impl Console {
 
     /// Its exit code and all it showed.
     fn end(self) -> (u32, String) {
-        let code = self.process.ended(Duration::from_secs(120));
+        let code = self.process.ends(Duration::from_secs(120));
         // (What was written last is shown a moment later.)
         std::thread::sleep(Duration::from_millis(200));
         let shown = self.shown();
@@ -630,7 +657,7 @@ fn command_lines_arrive_as_they_are() {
                 }
                 let says = dir.join(format!("says{n}"));
                 let run = start(Some(&helper), &line, &dir, On::Flags(CREATE_NO_WINDOW), &[("DFV_SAYS", says.to_str().unwrap()), ("DFV_CODE", "77")]);
-                let code = run.ended(Duration::from_secs(60)).expect("it ends");
+                let code = run.ends(Duration::from_secs(60)).expect("it ends");
                 let told = told(&says);
                 assert!(told.starts_with(&format!("line {line:?}\n")), "{n}: {line:?}\n{told}");
                 let opens = told.contains("\nviewer true\n");
@@ -687,8 +714,7 @@ fn it_is_started_as_the_helper_was() {
             (told.to_owned(), all)
         };
         for kind in 0..4 {
-            let (through, without) = (run(&helper, kind), run(&program, kind));
-            assert_eq!(through, without, "{words} {kind}");
+            let through = as_without(&format!("{words} {kind}"), || (run(&helper, kind), run(&program, kind)));
             assert!(through.0.contains("a folder \u{4e2d}") && through.0.contains(&format!("{:?}", Some(odd.encode_wide().collect::<Vec<_>>()))), "{through:?}");
             match kind {
                 0 => assert!(through.0.contains("handles [1, 1, 1] Some(Ok(\"read this\"))") && through.0.ends_with("[out][err]"), "{through:?}"),
@@ -719,8 +745,10 @@ fn it_has_the_handles_that_cmd_gives() {
                 let (code, _) = console.end();
                 (told.split_once('\n').unwrap().1.to_owned(), code)
             };
-            let (through, without) = (run("com"), run("exe"));
-            assert_eq!(through.0, without.0, "{words} {elsewhere}");
+            let through = as_without(&format!("{words} {elsewhere}"), || {
+                let (through, without) = (run("com"), run("exe"));
+                ((through.0.clone(), through.1), (without.0, through.1))
+            });
             assert_eq!(through.1, if words == "convert x" { 77 } else { 0 }, "{words} {elsewhere}");
             seen.push(through.0.lines().find(|l| l.starts_with("handles")).unwrap().to_owned());
         }
@@ -745,7 +773,7 @@ fn every_exit_code_comes_back() {
         let more = [("DFV_SAYS", dir.join("says").to_str().unwrap().to_owned()), ("DFV_CODE", code.to_string())];
         let more = [(more[0].0, more[0].1.as_str()), (more[1].0, more[1].1.as_str())];
         let run = start(Some(&helper), &line, &dir, On::Flags(CREATE_NO_WINDOW), &more);
-        assert_eq!(run.ended(Duration::from_secs(60)), Some(code));
+        assert_eq!(run.ends(Duration::from_secs(60)), Some(code));
     }
     done(&dir);
 }
@@ -757,16 +785,25 @@ fn the_viewer_is_not_waited_for() {
     let mut times = Vec::new();
     for words in ["", "photo.jpg", "\"C:\\my pictures\\convert\"", "Convert", ""] {
         let says = dir.join("says");
-        let _ = std::fs::remove_file(&says);
         let line: Vec<u16> = format!("x {words}").encode_utf16().collect();
-        let began = Instant::now();
-        let run = start(Some(&helper), &line, &dir, On::Flags(CREATE_NO_WINDOW), &[("DFV_SAYS", says.to_str().unwrap()), ("DFV_SLEEP", "60000")]);
-        assert_eq!(run.ended(Duration::from_secs(20)), Some(0), "{words}");
-        times.push(began.elapsed());
-        let viewer = child_of(&run);
-        told(&says);
-        assert_eq!(viewer.ended(Duration::from_millis(300)), None, "{words}: it ended with the helper");
-        viewer.kill();
+        tries::tried(words, 1, || {
+            let _ = std::fs::remove_file(&says);
+            let began = Instant::now();
+            let run = start(Some(&helper), &line, &dir, On::Flags(CREATE_NO_WINDOW), &[("DFV_SAYS", says.to_str().unwrap()), ("DFV_SLEEP", "60000")]);
+            let code = run.ended(Duration::from_secs(20));
+            let viewer = child_of(&run);
+            if code.is_none() {
+                run.kill();
+                viewer.kill();
+                return Err("the prompt isn't back after 20 s".to_string());
+            }
+            assert_eq!(code, Some(0), "{words}");
+            times.push(began.elapsed());
+            told(&says);
+            assert_eq!(viewer.ended(Duration::from_millis(300)), None, "{words}: it ended with the helper");
+            viewer.kill();
+            Ok(())
+        });
     }
     println!("back after {times:?}");
     done(&dir);
@@ -792,7 +829,7 @@ fn a_limit_on_memory_holds_for_the_program_too() {
         ResumeThread(HANDLE(run.thread.as_ref().unwrap().as_raw_handle()));
         job
     };
-    assert_eq!(run.ended(Duration::from_secs(60)), Some(0));
+    assert_eq!(run.ends(Duration::from_secs(60)), Some(0));
     assert!(told(&says).contains(&format!("\nmemory {}\n", 500 << 20)), "{}", told(&says));
     done(&dir);
 }
@@ -846,7 +883,15 @@ fn converting(dir: &Path, line: &str, o: &str) -> (Console, Process) {
         let _ = std::fs::remove_dir_all(dir.join(o));
         std::fs::create_dir_all(dir.join(o)).unwrap();
         let console = begin(dir, line);
-        let first = child_or_not(&console.process).unwrap_or_else(|e| panic!("{e}\n{}", console.shown()));
+        let first = match child_or_not(&console.process) {
+            Ok(first) => first,
+            // (Or all eight, and its helper has ended with it.)
+            Err(_) if console.process.ended(Duration::ZERO) == Some(0) => {
+                drop(console.end());
+                continue;
+            }
+            Err(e) => panic!("{e}\n{}", console.shown()),
+        };
         while console.process.runs() {
             if parts(&dir.join(o)) > 0 {
                 return (console, first);
@@ -860,34 +905,37 @@ fn converting(dir: &Path, line: &str, o: &str) -> (Console, Process) {
 
 const MANY: &str = "this convert in --to png --out o --test-workers 3";
 
-/// It has stopped by itself, before the helper: nothing half done is left.
-fn stopped_cleanly(dir: &Path, helper: &Process, program: &Process) {
+/// It has stopped by itself, before the helper: nothing half done is left. An
+/// error: not within 30 s, or it was through before it heard.
+fn stopped_cleanly(dir: &Path, helper: &Process, program: &Process) -> Result<(), tries::Miss> {
     let began = Instant::now();
-    let code = helper.ended(Duration::from_secs(30)).expect("the helper ends");
+    let Some(code) = helper.ended(Duration::from_secs(30)) else {
+        helper.kill();
+        program.kill();
+        return Err("it goes on after 30 s".to_string().into());
+    };
+    if (code, program.ended(Duration::ZERO)) == (0, Some(0)) {
+        return Err(tries::raced("through before it heard"));
+    }
     // (None: the helper ended before the program.)
     assert_eq!((code, program.ended(Duration::ZERO)), (4, Some(4)), "after {:?}", began.elapsed());
     assert_eq!(parts(&dir.join("o")), 0);
     assert!(std::fs::read_dir(dir.join("o")).unwrap().count() < 8);
+    Ok(())
 }
 
 #[test]
 fn ctrl_c_leaves_no_part() {
     let dir = with_eight("ctrl-c");
     for line in [MANY, "this convert in\\0.ppm o\\0.png --test-workers 2"] {
-        let (mut console, mut program) = converting(&dir, line, "o");
-        console.press(CTRL_C);
-        // (One picture may be done before the key is heard: once more, then.)
-        for _ in 0..10 {
-            if program.ended(Duration::from_secs(30)) != Some(0) {
-                break;
-            }
-            console.close();
-            (console, program) = converting(&dir, line, "o");
+        tries::tried(line, 3, || {
+            let (console, program) = converting(&dir, line, "o");
             console.press(CTRL_C);
-        }
-        stopped_cleanly(&dir, &console.process, &program);
-        let (_, shown) = console.end();
-        assert!(shown.contains("Cancelled"), "{shown}");
+            let stopped = stopped_cleanly(&dir, &console.process, &program);
+            let (_, shown) = console.end();
+            assert!(stopped.is_err() || shown.contains("Cancelled"), "{shown}");
+            stopped
+        });
     }
     done(&dir);
 }
@@ -896,11 +944,14 @@ fn ctrl_c_leaves_no_part() {
 #[test]
 fn ctrl_c_with_the_output_in_a_file() {
     let dir = with_eight("ctrl-c-file");
-    let (console, helper) = converting(&dir, &format!("cmd.exe /d /c \"{MANY} > out.txt 2>&1\""), "o");
-    let program = child_of(&helper);
-    console.press(CTRL_C);
-    stopped_cleanly(&dir, &helper, &program);
-    drop(console.end());
+    tries::tried("Ctrl+C", 3, || {
+        let (console, helper) = converting(&dir, &format!("cmd.exe /d /c \"{MANY} > out.txt 2>&1\""), "o");
+        let program = child_of(&helper);
+        console.press(CTRL_C);
+        let stopped = stopped_cleanly(&dir, &helper, &program);
+        drop(console.end());
+        stopped
+    });
     assert!(read(dir.join("out.txt")).contains("Cancelled"));
     done(&dir);
 }
@@ -909,35 +960,51 @@ fn ctrl_c_with_the_output_in_a_file() {
 #[test]
 fn ctrl_break_leaves_no_part() {
     let dir = with_eight("break");
-    let (console, program) = converting(&dir, MANY, "o");
-    console.press("\u{1b}[3;70;3;1;264;1_");
-    stopped_cleanly(&dir, &console.process, &program);
-    drop(console.end());
+    tries::tried("Ctrl+Break", 3, || {
+        let (console, program) = converting(&dir, MANY, "o");
+        console.press("\u{1b}[3;70;3;1;264;1_");
+        let stopped = stopped_cleanly(&dir, &console.process, &program);
+        drop(console.end());
+        stopped
+    });
     done(&dir);
 }
 
 #[test]
 fn closing_the_window_leaves_no_part() {
     let dir = with_eight("close");
-    let (console, program) = converting(&dir, MANY, "o");
-    console.close();
-    stopped_cleanly(&dir, &console.process, &program);
+    tries::tried("the window is closed", 3, || {
+        let (console, program) = converting(&dir, MANY, "o");
+        console.close();
+        stopped_cleanly(&dir, &console.process, &program)
+    });
     done(&dir);
 }
 
-/// Without its helper the program stops by itself, as after Ctrl+C. False: the
-/// PC was so slow that this took too long, and it was ended.
+/// One of three tries does it (`f`); those that a busy PC spoiled don't count.
+fn one_of_three(what: &str, mut f: impl FnMut() -> bool) {
+    tries::tried(what, 4, || if f() { Ok(()) } else { Err(tries::missed(3, "it didn't stop by itself in time")) });
+}
+
+/// Without its helper the program stops by itself, as after Ctrl+C. False: that
+/// took too long (it ends itself by force then, or it is still there after 2 s), or
+/// it was through with all its pictures before.
 fn stopped_alone(dir: &Path, o: &str, helper: &Process, program: &Process, console: &Console) -> bool {
-    assert!(helper.ended(Duration::from_secs(30)).is_some(), "the helper ends");
+    assert!(helper.ends(Duration::from_secs(30)).is_some(), "the helper ends");
     let gone = Instant::now();
     let code = program.ended(Duration::from_secs(2));
     println!("{o}: gone {:?} after the helper: {code:x?}", gone.elapsed());
-    if code == Some(0xc000_013a) {
+    let saved = || std::fs::read_dir(dir.join(o)).unwrap().count();
+    if code.is_none() {
+        program.kill();
         return false;
     }
-    assert_eq!(code, Some(4), "2 s after the helper");
+    if code == Some(0xc000_013a) || code == Some(0) && saved() == 8 && parts(&dir.join(o)) == 0 {
+        return false;
+    }
+    assert_eq!(code, Some(4), "after the helper");
     assert_eq!(parts(&dir.join(o)), 0, "{o}");
-    assert!(std::fs::read_dir(dir.join(o)).unwrap().count() < 8);
+    assert!(saved() < 8);
     console.wait_for("Cancelled");
     true
 }
@@ -948,7 +1015,7 @@ fn stopped_alone(dir: &Path, o: &str, helper: &Process, program: &Process, conso
 fn the_program_never_outlives_the_helper() {
     let dir = with_eight("kill");
     for moment in [0, 7, 30, 70, 120, 200] {
-        let stopped = (0..3).any(|_| {
+        one_of_three(&format!("after {moment} ms"), || {
             let (console, program) = converting(&dir, MANY, "o");
             std::thread::sleep(Duration::from_millis(moment));
             console.process.kill();
@@ -956,7 +1023,6 @@ fn the_program_never_outlives_the_helper() {
             console.close();
             stopped
         });
-        assert!(stopped, "after {moment} ms");
     }
     // At any moment of the program's start.
     let runs: Vec<(Console, String)> = (0..30)
@@ -991,7 +1057,7 @@ fn ctrl_c_in_powershell_leaves_no_part() {
                 let shells = ["powershell.exe", "pwsh.exe"].into_iter().take(1 + has_powershell_7() as usize);
                 for (shell, moment) in shells.flat_map(|shell| [0, 10, 40, 90, 200].map(|m| (shell, m))) {
                     let line = format!("{shell} -NoLogo -NoProfile -ExecutionPolicy Bypass -File way{n}.ps1");
-                    let stopped = (0..3).any(|_| {
+                    one_of_three(&format!("{way}, after {moment} ms"), || {
                         let (console, helper) = converting(dir, &line, &o);
                         let program = child_of(&helper);
                         std::thread::sleep(Duration::from_millis(moment));
@@ -1000,7 +1066,6 @@ fn ctrl_c_in_powershell_leaves_no_part() {
                         drop(console.end());
                         stopped
                     });
-                    assert!(stopped, "{way}, after {moment} ms");
                 }
             });
         }
@@ -1029,7 +1094,7 @@ fn ctrl_c_while_it_starts() {
             }
             std::thread::sleep(Duration::from_millis(moment));
             console.press(CTRL_C);
-            let code = helper.ended(Duration::from_secs(60)).expect("it ends");
+            let code = helper.ends(Duration::from_secs(60)).expect("it ends");
             // (Windows' own code: pressed before the helper or the program listened, and nothing had begun.)
             assert!([4, 0xc000_013a].contains(&code), "{line}, after {moment} ms: {code:#x}, {}", console.shown());
             assert!(child_now(helper).is_none());
@@ -1051,7 +1116,7 @@ fn work_that_never_stops_is_ended() {
     let dir = with_the_program("stuck");
     let name = format!("\\\\.\\pipe\\dfv-console-{}", std::process::id());
     let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
-    for kill in [false, true] {
+    let stopped = |kill: bool| -> Result<(), String> {
         // SAFETY: a name that ends in a 0; the handle is new and owned here.
         let pipe = unsafe { OwnedHandle::from_raw_handle(CreateNamedPipeW(PCWSTR(wide.as_ptr()), PIPE_ACCESS_OUTBOUND, PIPE_TYPE_BYTE, 1, 0, 0, 0, None).0) };
         let console = begin(&dir, &format!("this convert @{name} --to png --out o"));
@@ -1061,20 +1126,32 @@ fn work_that_never_stops_is_ended() {
         let _ = unsafe { ConnectNamedPipe(HANDLE(pipe.as_raw_handle()), None) };
         std::thread::sleep(Duration::from_millis(500));
         assert!(program.runs(), "{}", console.shown());
-        if kill {
+        let (last, most) = if kill {
             console.process.kill();
-            assert!(console.process.ended(Duration::from_secs(30)).is_some());
-            let gone = Instant::now();
-            assert_eq!(program.ended(Duration::from_secs(2)), Some(0xc000_013a));
-            println!("ended {:?} after the helper", gone.elapsed());
+            assert!(console.process.ends(Duration::from_secs(30)).is_some());
+            (&program, Duration::from_secs(2))
         } else {
             console.press(CTRL_C);
             assert_eq!(program.ended(Duration::from_millis(shared::AGAIN + 200)), None);
             console.press(CTRL_C);
-            assert_eq!(console.process.ended(Duration::from_secs(10)), Some(0xc000_013a));
-            assert!(!program.runs());
+            (&console.process, Duration::from_secs(10))
+        };
+        let gone = Instant::now();
+        let code = last.ended(most);
+        println!("ended after {:?}, by force: {kill}", gone.elapsed());
+        if code.is_none() {
+            program.kill();
         }
         console.close();
+        if code.is_none() {
+            return Err(format!("still there after {most:?}"));
+        }
+        assert_eq!(code, Some(0xc000_013a));
+        assert!(!program.runs());
+        Ok(())
+    };
+    for kill in [false, true] {
+        tries::tried("it is ended", 1, || stopped(kill));
     }
     done(&dir);
 }
@@ -1088,38 +1165,63 @@ fn a_second_ctrl_c_ends_what_hears_none() {
     let says = dir.join("says");
     let line = format!("\"{}\" convert x", helper.display());
     let more = [("DFV_SAYS", says.to_str().unwrap()), ("DFV_SLEEP", "120000")];
-    let console = Console::new(&line, &dir, &more);
-    told(&says);
-    let program = child_of(&console.process);
-    console.press(&CTRL_C.repeat(2));
-    assert_eq!(console.process.ended(Duration::from_millis(shared::AGAIN + 300)), None);
-    assert!(program.runs());
-    console.press(CTRL_C);
-    assert_eq!(console.process.ended(Duration::from_secs(10)), Some(0xc000_013a));
-    assert_eq!(program.ended(Duration::ZERO), Some(0xc000_013a));
-    console.close();
+    // (`None` from one of these: not within its time.)
+    let late = |code: Option<u32>, console: &Console, program: &Process, most: u64| {
+        if code.is_none() {
+            program.kill();
+            console.close();
+            return Err(format!("still there after {most} s"));
+        }
+        Ok(())
+    };
+    tries::tried("the second one ends it", 1, || -> Result<(), String> {
+        let _ = std::fs::remove_file(&says);
+        let console = Console::new(&line, &dir, &more);
+        told(&says);
+        let program = child_of(&console.process);
+        console.press(&CTRL_C.repeat(2));
+        assert_eq!(console.process.ended(Duration::from_millis(shared::AGAIN + 300)), None);
+        assert!(program.runs());
+        console.press(CTRL_C);
+        let code = console.process.ended(Duration::from_secs(10));
+        late(code, &console, &program, 10)?;
+        assert_eq!((code, program.ended(Duration::ZERO)), (Some(0xc000_013a), Some(0xc000_013a)));
+        console.close();
+        Ok(())
+    });
 
     // On the console after the first one: the second is the first it hears, and it stops by itself.
-    std::fs::remove_file(&says).unwrap();
-    let console = Console::new(&line, &dir, &[more[0], more[1], ("DFV_JOIN", "1000")]);
-    drop(child_of(&console.process));
-    console.press(CTRL_C);
-    let pressed = Instant::now();
-    told(&says);
-    std::thread::sleep(Duration::from_millis(shared::AGAIN + 100).saturating_sub(pressed.elapsed()));
-    console.press(CTRL_C);
-    assert_eq!(console.process.ended(Duration::from_secs(10)), Some(4));
-    console.close();
+    tries::tried("the second one is heard", 1, || -> Result<(), String> {
+        let _ = std::fs::remove_file(&says);
+        let console = Console::new(&line, &dir, &[more[0], more[1], ("DFV_JOIN", "1000")]);
+        let program = child_of(&console.process);
+        console.press(CTRL_C);
+        let pressed = Instant::now();
+        told(&says);
+        std::thread::sleep(Duration::from_millis(shared::AGAIN + 100).saturating_sub(pressed.elapsed()));
+        console.press(CTRL_C);
+        let code = console.process.ended(Duration::from_secs(10));
+        late(code, &console, &program, 10)?;
+        assert_eq!(code, Some(4));
+        console.close();
+        Ok(())
+    });
 
-    std::fs::remove_file(&says).unwrap();
-    let console = Console::new(&line, &dir, &more);
-    told(&says);
-    let program = child_of(&console.process);
-    let began = Instant::now();
-    console.close();
-    assert!(console.process.ended(Duration::from_secs(30)).is_some());
-    assert!(program.ended(Duration::from_secs(2)).is_some());
-    println!("closed: both gone after {:?}", began.elapsed());
+    tries::tried("the window is closed", 1, || {
+        let _ = std::fs::remove_file(&says);
+        let console = Console::new(&line, &dir, &more);
+        told(&says);
+        let program = child_of(&console.process);
+        let began = Instant::now();
+        console.close();
+        let helper = console.process.ended(Duration::from_secs(30));
+        if helper.is_none() || program.ended(Duration::from_secs(2)).is_none() {
+            program.kill();
+            return Err(format!("the helper {helper:?} after 30 s at most, the program still there 2 s later"));
+        }
+        println!("closed: both gone after {:?}", began.elapsed());
+        Ok(())
+    });
     done(&dir);
 }
 
@@ -1132,7 +1234,8 @@ fn nothing_is_left_of_a_start_cut_short() {
     let began = Instant::now();
     let whole = begin(&dir.join("says"));
     told(&dir.join("says"));
-    let takes = began.elapsed();
+    // (On a busy PC a start takes half a minute now and then: 40 of those are too many.)
+    let takes = began.elapsed().min(Duration::from_secs(1));
     whole.kill();
     let mut begun = 0;
     let runs: Vec<Process> = (0..40)

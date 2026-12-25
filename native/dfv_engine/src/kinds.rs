@@ -1,14 +1,15 @@
 //! Every kind of picture this program knows, in one table (PHASE6_DESIGN
 //! 6.1): its names, extensions and MIME type, whether it can be opened, and
-//! what it is saved as. Item F4 has the open dialog, paging and `dfv_app
-//! formats --json` use it; the packages' file types are made from the latter.
+//! what it is saved as. The open dialog, paging, dropping, `convert` with a
+//! folder and `dfv_app formats --json` take them from here; the packages' file
+//! types are made from the latter.
 //!
 //! A kind appears when the `READY` in its reader's own file is turned on: no
 //! item that adds a reader has to come here. What a system may or may not have
 //! is asked when the list is wanted: [`KindRow::ready`].
 
 use crate::rare::{jxr, legacy, more};
-use crate::sniff::Kind;
+use crate::sniff::{Kind, RAW_EXTS};
 use crate::{avif, jls, pdf, raw, small, svg};
 
 /// One kind.
@@ -48,11 +49,36 @@ impl KindRow {
     pub fn ready(&self) -> bool {
         self.reader && (self.key != Kind::Heif.as_str() || small::heif_ready())
     }
+
+    /// The other MIME types that its files go by: as Linux' shared-mime-info 2.4
+    /// calls them where it has another name than IANA, and those of its varieties.
+    pub fn more_mimes(&self) -> &'static [&'static str] {
+        match self.key {
+            "heif" => &["image/heif", "image/heic-sequence", "image/heif-sequence"],
+            "jpeg2k" => &["image/x-jp2-codestream", "image/j2c", "image/jpx", "image/jph"],
+            "jpegxr" => &["image/vnd.ms-photo"],
+            "raw" => &[
+                "image/x-adobe-dng", "image/x-canon-cr2", "image/x-canon-cr3", "image/x-canon-crw", "image/x-epson-erf", "image/x-fuji-raf",
+                "image/x-kodak-dcr", "image/x-kodak-kdc", "image/x-minolta-mrw", "image/x-nikon-nef", "image/x-nikon-nrw", "image/x-olympus-orf",
+                "image/x-panasonic-rw", "image/x-panasonic-rw2", "image/x-pentax-pef", "image/x-sigma-x3f", "image/x-sony-arw", "image/x-sony-sr2",
+                "image/x-sony-srf",
+            ],
+            "pnm" => &["image/x-portable-pixmap", "image/x-portable-graymap", "image/x-portable-bitmap"],
+            "ico" => &["image/x-icon"],
+            "fits" => &["application/fits"],
+            "svg" => &["image/svg+xml-compressed"],
+            "dds" => &["image/x-dds"],
+            "sgi" => &["image/x-rgb"],
+            "sun" => &["image/x-cmu-raster"],
+            _ => &[],
+        }
+    }
 }
 
-/// Tier 1, then tier 2. The MIME types are those registered or, where none
-/// is, those in use on Linux; F4 checks the rare ones before R1 uses them.
-pub static KINDS: [KindRow; 40] = [
+/// Tier 1, then tier 2. The MIME types are those registered with IANA or, where
+/// none is, those in use on Linux (P6-F4 compared them with shared-mime-info 2.4;
+/// `more_mimes` has the other names).
+pub static KINDS: [KindRow; 47] = [
     row("jpeg", "JPEG", &[".jpg", ".jpeg", ".jpe", ".jfif", ".mpo"], "image/jpeg", 1, true, &["jpeg"]),
     row("png", "PNG", &[".png"], "image/png", 1, true, &["png"]),
     row("apng", "APNG", &[".apng"], "image/apng", 1, true, &["png"]),
@@ -67,10 +93,7 @@ pub static KINDS: [KindRow; 40] = [
     row(
         "raw",
         "camera RAW",
-        &[
-            ".dng", ".cr2", ".cr3", ".nef", ".nrw", ".arw", ".srf", ".sr2", ".raf", ".orf", ".rw2", ".pef", ".srw",
-            ".erf", ".kdc", ".dcr", ".mrw", ".3fr", ".x3f", ".crw", ".rwl", ".iiq", ".mos", ".mef", ".fff", ".gpr", ".raw",
-        ],
+        &RAW_EXTS,
         "image/x-dcraw",
         1,
         raw::READY,
@@ -103,8 +126,15 @@ pub static KINDS: [KindRow; 40] = [
     row("dcx", "DCX", &[".dcx"], "image/x-dcx", 2, legacy::ready(Kind::Dcx), &[]),
     row("blp", "BLP", &[".blp"], "image/x-blp", 2, legacy::ready(Kind::Blp), &[]),
     row("pcd", "Photo CD", &[".pcd"], "image/x-photo-cd", 2, legacy::ready(Kind::Pcd), &[]),
-    // Written by F16. The kinds F17 reads in `rare::more` get their rows from it.
-    row("wbmp", "WBMP", &[".wbmp"], "image/vnd.wap.wbmp", 2, more::WBMP, &["wbmp"]),
+    // Those that `rare::more` reads (F17).
+    row("wbmp", "WBMP", &[".wbmp"], "image/vnd.wap.wbmp", 2, more::ready(Kind::Wbmp), &["wbmp"]),
+    row("dpx", "DPX", &[".dpx"], "image/x-dpx", 2, more::ready(Kind::Dpx), &[]),
+    row("iff", "IFF", &[".iff", ".lbm", ".ilbm"], "image/x-ilbm", 2, more::ready(Kind::Iff), &[]),
+    row("xcf", "XCF", &[".xcf"], "image/x-xcf", 2, more::ready(Kind::Xcf), &[]),
+    row("dicom", "DICOM", &[".dcm", ".dicom"], "application/dicom", 2, more::ready(Kind::Dicom), &[]),
+    row("ani", "ANI", &[".ani"], "application/x-navi-animation", 2, more::ready(Kind::Ani), &[]),
+    row("pict", "PICT", &[".pict", ".pct"], "image/x-pict", 2, more::ready(Kind::Pict), &[]),
+    row("eps", "EPS", &[".eps", ".epsi", ".epsf"], "image/x-eps", 2, more::ready(Kind::Eps), &[]),
 ];
 
 /// The row of what `sniff` or `identify` called a file; None for `raw?` and
@@ -116,7 +146,8 @@ pub fn of(kind: Kind) -> Option<&'static KindRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::export::extra;
+    use crate::export::{extra, formats};
+    use std::path::Path;
 
     #[test]
     fn every_kind_has_its_row_and_name() {
@@ -130,6 +161,40 @@ mod tests {
         }
     }
 
+    /// A kind that its contents don't name yet isn't read either: none now.
+    #[test]
+    fn sniff_names_every_kind() {
+        let unnamed: Vec<&str> = KINDS.iter().map(|r| r.key).filter(|key| Kind::from_name(key).is_none()).collect();
+        assert!(unnamed.is_empty(), "{unnamed:?}");
+        for r in KINDS.iter().filter(|r| r.tier == 1 || r.reader) {
+            assert!(Kind::from_name(r.key).is_some(), "{}", r.key);
+        }
+    }
+
+    /// The names a file is saved by (`formats::format_for_path`) are of kinds that
+    /// are saved so.
+    #[test]
+    fn names_to_save_by_are_the_kinds() {
+        let mut keys = Vec::new();
+        for (ext, r) in KINDS.iter().flat_map(|r| r.exts.iter().map(move |e| (e, r))) {
+            if let Some(f) = formats::format_for_path(Path::new(&format!("a{ext}"))) {
+                assert!(r.saves.contains(&f.key), "{ext}: {}", f.key);
+                keys.push(f.key);
+            }
+        }
+        for r in extra::TABLE.iter().filter(|r| extra::ready(r.key)) {
+            assert!(keys.contains(&r.key), "{}: no name", r.key);
+        }
+        for (ext, _) in formats::EXT_TO_KEY {
+            assert!(KINDS.iter().any(|r| r.exts.contains(&ext)), "{ext}");
+        }
+        // Each is the save key of one kind, but PNG's, which APNG has too.
+        for r in &extra::TABLE {
+            let kinds: Vec<&str> = KINDS.iter().filter(|k| k.saves.contains(&r.key)).map(|k| k.key).collect();
+            assert_eq!(kinds.len(), 1 + usize::from(r.key == "png"), "{}: {kinds:?}", r.key);
+        }
+    }
+
     #[test]
     fn heic_is_listed_where_it_is_read() {
         let heic = of(Kind::Heif).unwrap();
@@ -139,6 +204,11 @@ mod tests {
 
     #[test]
     fn keys_and_extensions_are_unique_and_the_save_keys_exist() {
+        let mut mimes: Vec<&str> = KINDS.iter().flat_map(|r| r.more_mimes().iter().chain([&r.mime])).copied().collect();
+        let n = mimes.len();
+        mimes.sort_unstable();
+        mimes.dedup();
+        assert_eq!(mimes.len(), n, "one kind for each MIME type");
         let mut exts: Vec<&str> = KINDS.iter().flat_map(|r| r.exts).copied().collect();
         assert!(exts.iter().all(|e| e.starts_with('.') && *e == e.to_lowercase()));
         let (mut keys, n): (Vec<&str>, usize) = (KINDS.iter().map(|r| r.key).collect(), exts.len());
@@ -147,9 +217,6 @@ mod tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!((exts.len(), keys.len()), (n, KINDS.len()));
-        for ext in crate::sniff::RAW_EXTS {
-            assert!(of(Kind::Raw).unwrap().exts.contains(&ext), "{ext}");
-        }
         for key in KINDS.iter().flat_map(|r| r.saves) {
             assert!(extra::of(key).is_some(), "{key}");
         }

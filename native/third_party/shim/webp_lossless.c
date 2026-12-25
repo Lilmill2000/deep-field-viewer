@@ -71,6 +71,7 @@ static void combined_entropy(const uint32_t X[], const uint32_t Y[], int length,
 #include "src/enc/histogram_enc.c"
 #undef VP8LGetCombinedEntropyUnrefined
 #include "src/dsp/cpu.h"
+#include "src/utils/filters_utils.h"
 #include "src/utils/huffman_encode_utils.h"
 #include "src/utils/palette.h"
 
@@ -98,6 +99,7 @@ typedef struct {
     const VP8LBackwardRefs *of;
     Piece *pieces;
     int n;
+    int cover; /* the picture has opacity */
 } Team;
 
 static Team *team(const WebPPicture *pic) { return (Team *) pic->user_data; }
@@ -1409,8 +1411,8 @@ static void subtract_green(const WebPPicture *pic, uint32_t *argb, int n);
 #define VP8LGetBackwardReferences find_references
 #define VP8LGetHistoImageSymbols share_histograms
 #define VP8LSubtractGreenFromBlueAndRed(argb, n) subtract_green(enc->pic, argb, n)
-/* (Every picture here is opaque.) */
-#define WebPPictureHasTransparency(pic) 0
+/* (Known, and what is written of it says it in either case.) */
+#define WebPPictureHasTransparency(pic) (team(pic)->cover)
 #define GetColorPalette find_palette
 #define DFV_PALETTE apply_palette
 #define DFV_PALETTE_ROOM make_indexes_room
@@ -1747,39 +1749,87 @@ static int store_image(VP8LBitWriter *bw, int width, int bits, const VP8LBackwar
 
 /* ---- one picture ---- */
 
-/* A whole WebP file without extra chunks, from opaque pixels. (`exact` says
- * that transparent ones keep their colours: there are none, so that the file
- * is the same, and nobody looks for them at every step.)
- *
- * `argb`, `w` pixels a row, is used up. `write` gets the file from its first
- * byte on, `progress` is asked whether to go on, on any thread, and both find
- * `user` by dfv_webp_user. Returns libwebp's error code. */
-int dfv_webp_lossless(uint32_t *argb, int w, int h, float quality, int method, WebPWriterFunction write, WebPProgressHook progress, void *user,
-                      void (*spread)(int threads, Work work, void *arg, int n), int threads) {
+typedef void (*Spread)(int threads, Work work, void *arg, int n);
+
+/* `exact`: transparent pixels keep their colours. (And nobody looks for them
+ * at every step.) 0 or libwebp's error. */
+static int set_up(WebPConfig *const config, WebPPicture *const p, Team *const t, uint32_t *argb, int w, int h, float quality, int method,
+                  WebPProgressHook progress, void *user) {
+    if (!WebPConfigInit(config) || !WebPPictureInit(p)) return VP8_ENC_ERROR_INVALID_CONFIGURATION;
+    config->lossless = 1;
+    config->quality = quality;
+    config->method = method;
+    config->pass = 1;
+    config->exact = 1;
+    if (!WebPValidateConfig(config) || method > 4) return VP8_ENC_ERROR_INVALID_CONFIGURATION;
+    atomic_store_explicit(&has_avx2, VP8GetCPUInfo != NULL && VP8GetCPUInfo(kAVX2), memory_order_relaxed);
+    p->use_argb = 1;
+    p->width = w;
+    p->height = h;
+    p->argb = argb;
+    p->argb_stride = w;
+    p->custom_ptr = user;
+    p->user_data = t;
+    p->progress_hook = progress;
+    return VP8_ENC_OK;
+}
+
+/* A whole WebP file without extra chunks. `argb`, `w` pixels a row, is used up;
+ * `cover`: with its opacity.
+ * `write` gets the file from its first byte on, `progress` is asked whether to
+ * go on, on any thread, and both find `user` by dfv_webp_user. Returns
+ * libwebp's error code. */
+int dfv_webp_lossless(uint32_t *argb, int w, int h, int cover, float quality, int method, WebPWriterFunction write, WebPProgressHook progress, void *user,
+                      Spread spread, int threads) {
     WebPConfig config;
     WebPPicture p;
-    if (!WebPConfigInit(&config) || !WebPPictureInit(&p)) return VP8_ENC_ERROR_INVALID_CONFIGURATION;
-    config.lossless = 1;
-    config.quality = quality;
-    config.method = method;
-    config.pass = 1;
-    config.exact = 1;
-    if (!WebPValidateConfig(&config) || method > 4) return VP8_ENC_ERROR_INVALID_CONFIGURATION;
-    atomic_store_explicit(&has_avx2, VP8GetCPUInfo != NULL && VP8GetCPUInfo(kAVX2), memory_order_relaxed);
-    Team t = { .spread = spread, .threads = threads };
-    p.use_argb = 1;
-    p.width = w;
-    p.height = h;
-    p.argb = argb;
-    p.argb_stride = w;
+    Team t = { .spread = spread, .threads = threads, .cover = cover };
+    const int error = set_up(&config, &p, &t, argb, w, h, quality, method, progress, user);
+    if (error != VP8_ENC_OK) return error;
     p.writer = write;
-    p.custom_ptr = user;
-    p.user_data = &t;
-    p.progress_hook = progress;
     const int ok = dfv_l_EncodeImage(&config, &p);
     forget_pieces(&t);
     if (ok) return VP8_ENC_OK;
     return p.error_code != VP8_ENC_OK ? p.error_code : VP8_ENC_ERROR_BAD_WRITE;
+}
+
+/* The opacity of a picture with loss, itself without: what of an ALPH chunk
+ * comes after its first byte, as EncodeAlphaInternal (alpha_enc.c) makes it;
+ * `*out` is for dfv_webp_free. `a`, `w` x `h`, is left as it was filtered:
+ * `*filter` says how. `argb` is room for as many pixels. */
+int dfv_webp_alpha(uint8_t *a, uint32_t *argb, int w, int h, int method, WebPProgressHook progress, void *user, Spread spread, int threads,
+                   int *filter, uint8_t **out, size_t *size) {
+    const size_t n = (size_t) w * h;
+    uint8_t seen[256] = {0};
+    int levels = 0;
+    for (size_t i = 0; i < n; i++) seen[a[i]] = 1;
+    for (int i = 0; i < 256; i++) levels += seen[i];
+    /* (As GetFilterMap; which, of more than 192, tries it without one too.) */
+    *filter = levels <= 16 ? WEBP_FILTER_NONE : WebPEstimateBestFilter(a, w, h, w);
+    if (*filter != WEBP_FILTER_NONE) {
+        uint8_t *const filtered = (uint8_t *) malloc(n);
+        if (filtered == NULL) return VP8_ENC_ERROR_OUT_OF_MEMORY;
+        VP8FiltersInit();
+        WebPFilters[*filter](a, w, h, w, filtered);
+        memcpy(a, filtered, n);
+        free(filtered);
+    }
+    for (size_t i = 0; i < n; i++) argb[i] = (uint32_t) a[i] << 8;
+    WebPConfig config;
+    WebPPicture p;
+    Team t = { .spread = spread, .threads = threads };
+    int error = set_up(&config, &p, &t, argb, w, h, 8.f * method, method, progress, user);
+    if (error != VP8_ENC_OK) return error;
+    VP8LBitWriter bw;
+    if (!VP8LBitWriterInit(&bw, 1 << 16)) return VP8_ENC_ERROR_OUT_OF_MEMORY;
+    const int ok = dfv_l_EncodeStream(&config, &p, &bw);
+    forget_pieces(&t);
+    *out = VP8LBitWriterFinish(&bw);
+    *size = VP8LBitWriterNumBytes(&bw);
+    if (ok && !bw.error) return VP8_ENC_OK;
+    VP8LBitWriterWipeOut(&bw);
+    *out = NULL;
+    return p.error_code != VP8_ENC_OK ? p.error_code : VP8_ENC_ERROR_BITSTREAM_OUT_OF_MEMORY;
 }
 
 void *dfv_webp_user(const WebPPicture *p) { return p->custom_ptr; }

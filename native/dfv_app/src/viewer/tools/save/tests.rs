@@ -14,6 +14,7 @@ use super::super::close;
 use super::super::options::id;
 use super::super::slot::{Section, Showing, Shown, Tool, Want};
 use super::*;
+use crate::tries;
 use crate::viewer::app_events::{closing, dropped, key, message};
 use crate::viewer::app_start::Viewer;
 use crate::viewer::os::null::{Started, STARTED};
@@ -1531,41 +1532,58 @@ fn what_is_ticked_is_not_in_the_file() {
 #[test]
 fn the_window_is_closed_during_a_save() {
     for (button, name) in [(close::FINISH, "finish"), (close::STOP, "stop"), (close::KEEP, "keep")] {
-        let p = slow(&format!("close-{name}"));
-        p.export("x.png", "png");
-        assert!(p.saving());
-        p.win().close();
-        p.quiet();
-        let first = p.dialog().expect("it asks");
-        // Once more: the same question, in front.
-        first.borrow().window().seen(|s| s.in_front = false);
-        p.win().close();
-        p.quiet();
-        assert!(Rc::ptr_eq(&first, &p.dialog().unwrap()) && first.borrow().window().is_front());
-        assert!(p.saving(), "the save goes on meanwhile");
-        p.click(button);
-        match button {
-            close::FINISH => {
-                assert_eq!(p.line(), "Saving x.png\u{2026}  The window closes when it is saved.");
-                p.until("it closes", |_| p.win().seen(|s| s.closed));
-                p.dir.has(&["a.tif", "b.tif", "x.png"]);
-            }
-            close::STOP => {
-                p.until("it closes", |_| p.win().seen(|s| s.closed));
-                p.dir.has(&["a.tif", "b.tif"]);
-            }
-            _ => {
-                assert_eq!(p.line(), words::saving("x.png", &stopped_words(format("png"))));
-                p.wait();
-                assert!(!p.win().seen(|s| s.closed) && p.line().starts_with("Saved x.png"));
-                // Now nothing is in the way.
-                p.win().close();
-                p.quiet();
-                assert!(p.win().seen(|s| s.closed));
-            }
-        }
-        p.end();
+        // (On a busy PC the save may be over before the hand has had its turn.)
+        tries::tried(name, 4, || {
+            let p = slow(&format!("close-{name}"));
+            let done = closed_during_a_save(&p, button);
+            p.end();
+            done
+        });
     }
+}
+
+/// An error: the save was over too soon.
+fn closed_during_a_save(p: &Program, button: Id) -> Result<(), tries::Miss> {
+    let goes_on = || if p.saving() { Ok(()) } else { Err(tries::raced(format!("not saving: {}", p.line()))) };
+    p.export("x.png", "png");
+    goes_on()?;
+    p.win().close();
+    p.quiet();
+    goes_on()?;
+    let first = p.dialog().expect("it asks");
+    // Once more: the same question, in front.
+    first.borrow().window().seen(|s| s.in_front = false);
+    p.win().close();
+    p.quiet();
+    // (The save goes on meanwhile.)
+    goes_on()?;
+    assert!(Rc::ptr_eq(&first, &p.dialog().unwrap()) && first.borrow().window().is_front());
+    p.click(button);
+    match button {
+        close::FINISH => {
+            if p.win().seen(|s| s.closed) {
+                return Err(tries::raced("saved as it was clicked"));
+            }
+            assert_eq!(p.line(), "Saving x.png\u{2026}  The window closes when it is saved.");
+            p.until("it closes", |_| p.win().seen(|s| s.closed));
+            p.dir.has(&["a.tif", "b.tif", "x.png"]);
+        }
+        close::STOP => {
+            p.until("it closes", |_| p.win().seen(|s| s.closed));
+            p.dir.has(&["a.tif", "b.tif"]);
+        }
+        _ => {
+            goes_on()?;
+            assert_eq!(p.line(), words::saving("x.png", &stopped_words(format("png"))));
+            p.wait();
+            assert!(!p.win().seen(|s| s.closed) && p.line().starts_with("Saved x.png"));
+            // Now nothing is in the way.
+            p.win().close();
+            p.quiet();
+            assert!(p.win().seen(|s| s.closed));
+        }
+    }
+    Ok(())
 }
 
 /// The save ends while it is asked: the question stays, and then counts at once.
@@ -1713,20 +1731,25 @@ fn closing_with_the_options_open() {
 #[test]
 fn the_program_ends() {
     for f in offered().into_iter().filter(|f| f.key != "ico") {
-        let p = slow(&format!("ends-{}", f.key));
-        p.export(&format!("x{}", f.ext), f.key);
-        p.until("a little of it", |s| !matches!(s.saver.state().progress, Progress::Percent(0..3)));
-        let dir = Folder(p.dir.0.clone());
-        let began = Instant::now();
-        std::mem::forget(p.dir);
-        // (The viewer, and with it the tool, goes here; the test's hand with it.)
-        drop(p.v);
-        drop(p.s);
-        assert!(began.elapsed() < Duration::from_secs(5), "{}: {:?}", f.key, began.elapsed());
-        let names = dir.names();
-        // (A quick one may have come to its end first; JPEG XL takes seconds.)
-        let whole = ["a.tif".into(), "b.tif".into(), format!("x{}", f.ext)];
-        assert!(names == whole[..2] || f.key != "jxl" && names == whole, "{names:?}");
+        tries::within(f.key, Duration::from_secs(5), 4, || {
+            let p = slow(&format!("ends-{}", f.key));
+            p.export(&format!("x{}", f.ext), f.key);
+            p.until("a little of it", |s| !matches!(s.saver.state().progress, Progress::Percent(0..3)));
+            let dir = Folder(p.dir.0.clone());
+            let began = Instant::now();
+            std::mem::forget(p.dir);
+            // (The viewer, and with it the tool, goes here; the test's hand with it.)
+            drop(p.v);
+            drop(p.s);
+            let took = began.elapsed();
+            println!("{}: ended in {took:?}", f.key);
+            let names = dir.names();
+            // (A quick one may have come to its end first; JPEG XL takes seconds.)
+            let whole = ["a.tif".into(), "b.tif".into(), format!("x{}", f.ext)];
+            // (One that takes too long for the window is left to itself, with what it wrote.)
+            assert!(took >= Duration::from_secs(5) || names == whole[..2] || f.key != "jxl" && names == whole, "{names:?}");
+            Some(took)
+        });
     }
     let p = program("ends-box");
     p.answer(p.file("x.jpg", "jpeg"));

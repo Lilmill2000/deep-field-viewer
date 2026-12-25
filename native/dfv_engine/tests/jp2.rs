@@ -12,10 +12,13 @@
 mod common;
 #[path = "common/jpeg2000.rs"]
 mod jpeg2000;
+#[path = "common/tries.rs"]
+mod tries;
 
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use common::fixture::{self, load, Want, PLENTY};
 use dfv_engine::export::extra::{self, Page, Pixels};
@@ -443,11 +446,14 @@ fn a_promise_of_a_huge_picture_is_refused() {
         (u32::MAX, u32::MAX, u32::MAX, u32::MAX),
     ] {
         fs::write(&path, with(w, h, tw, th)).unwrap();
-        let started = std::time::Instant::now();
-        let e = Store::open(&path, PLENTY).err().unwrap_or_else(|| panic!("{w} x {h} opened"));
-        assert!(matches!(e.kind, ErrorKind::Damaged | ErrorKind::TooBig | ErrorKind::Unreadable | ErrorKind::Memory), "{e:?}");
-        println!("{w} x {h}, tiles {tw} x {th}: {:?} in {:?}", e.kind, started.elapsed());
-        assert!(started.elapsed().as_millis() < 500);
+        tries::within(&format!("{w} x {h}, tiles {tw} x {th}"), Duration::from_millis(500), 1, || {
+            let started = Instant::now();
+            let e = Store::open(&path, PLENTY).err().unwrap_or_else(|| panic!("{w} x {h} opened"));
+            let took = started.elapsed();
+            assert!(matches!(e.kind, ErrorKind::Damaged | ErrorKind::TooBig | ErrorKind::Unreadable | ErrorKind::Memory), "{e:?}");
+            println!("{w} x {h}, tiles {tw} x {th}: {:?} in {took:?}", e.kind);
+            Some(took)
+        });
     }
     let _ = fs::remove_file(&path);
 }
