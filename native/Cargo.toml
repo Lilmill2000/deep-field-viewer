@@ -65,3 +65,6 @@ sctk-adwaita = { path = "dfv_app/vendor/sctk-adwaita" }
 winit-x11 = { path = "dfv_app/vendor/winit-x11" }
 # AccessKit for Windows, which no caller can end with a panic (P6-R7; its Cargo.toml).
 accesskit_windows = { path = "dfv_app/vendor/accesskit_windows" }
+# The HEVC decoder of the feature `bundled-hevc`, with its dependent slices put
+# right (P6-F11; its Cargo.toml).
+heifer-hevc-dec = { path = "dfv_engine/vendor/heifer-hevc-dec" }

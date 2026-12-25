@@ -161,6 +161,21 @@ pub fn without_text(p: &Pictures) -> Vec<Drawing> {
         <rect x="170" y="120" width="140" height="115" fill="#08f8" clip-path="url(#e)"/>
         <g clip-path="url(#nothing)"><rect x="20" y="150" width="60" height="60" fill="#777"/></g>"##);
 
+    put("clip_rectangles", 320, 240, r##"<defs>
+        <clipPath id="a"><rect x="20.3" y="10.7" width="120.45" height="150.2"/></clipPath>
+        <clipPath id="b" clip-path="url(#a)"><path d="M40 30H130.6V100.4H40z"/></clipPath>
+        <clipPath id="c"><rect x="0" y="0" width=".9" height="190"/></clipPath>
+        <clipPath id="d"><rect x="170" y="120.2" width="100" height=".7"/></clipPath>
+        <clipPath id="e"><path d="M200 140Q300 140 300 220L200 220z"/></clipPath>
+        <clipPath id="f"><rect x="10" y="180" width="100" height="30" rx="9"/></clipPath></defs>
+        <g clip-path="url(#a)"><path d="M0 0L200 200M0 90C90 20 120 180 200 60" stroke="#c20" stroke-width="9" fill="#08f3"/></g>
+        <circle cx="80" cy="70" r="50" fill="#2a4" fill-opacity=".6" clip-path="url(#b)"/>
+        <g transform="translate(300 20) scale(-1 1.13)" clip-path="url(#a)"><path d="M0 0L200 200M0 90C90 20 120 180 200 60" stroke="#24c" stroke-width="7" fill="#fa05"/></g>
+        <g transform="rotate(20 160 120)" clip-path="url(#a)" opacity=".7"><circle cx="100" cy="100" r="60" fill="#808"/></g>
+        <g transform="translate(150 20)" clip-path="url(#c)"><rect width="20" height="200" fill="#000"/></g>
+        <rect x="160" y="100" width="120" height="50" fill="#000" clip-path="url(#d)"/>
+        <rect x="190" y="130" width="120" height="100" fill="#990" clip-path="url(#e)"/><rect y="170" width="120" height="50" fill="#099" clip-path="url(#f)"/>"##);
+
     put("masks", 320, 240, r##"<defs>
         <linearGradient id="g"><stop offset="0" stop-color="white"/><stop offset="1" stop-color="black"/></linearGradient>
         <mask id="a"><rect x="0" y="0" width="160" height="120" fill="url(#g)"/></mask>

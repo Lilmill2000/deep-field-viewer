@@ -233,6 +233,8 @@ pub struct Opener {
     /// Test only: `DFV_TEST_SPREAD=1`, every picture whose plan decodes band
     /// by band loads in the spread order (PHASE4_DESIGN 8.1), whatever its size.
     spread: AtomicBool,
+    /// The room a picture will have (for one without pixels).
+    pub canvas: Arc<super::drawn::Canvas>,
 }
 
 static OPENER: OnceLock<Opener> = OnceLock::new();
@@ -269,6 +271,7 @@ impl Opener {
             open_delay_ms: AtomicU64::new(0),
             band_ms: AtomicU64::new(0),
             spread: AtomicBool::new(false),
+            canvas: Arc::default(),
         }
     }
 
@@ -708,7 +711,11 @@ impl Opener {
             let (store, preview) = match (!real).then(|| raw_preview(path, budget)).flatten() {
                 Some(store) => (store, true),
                 // (A picture too big for memory is held reduced: P4-13.)
-                None => (Store::open_how(path, budget, How { page, held: true, shown: true, ..How::default() })?, false),
+                None => {
+                    let canvas = self.canvas.clone();
+                    let how = How { page, ..How::default() };
+                    (Store::open_shown(path, budget, how, Arc::new(move || canvas.room()))?, false)
+                }
             };
             // Level 0 in memory of its own, or for an uncompressed RGB TIFF
             // the file's mapping (P4-8, PHASE4_DESIGN 6.1).

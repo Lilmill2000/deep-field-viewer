@@ -24,6 +24,7 @@ use dfv_engine::export::{self, Request};
 use dfv_engine::how::How;
 use dfv_engine::rich::{self, Samples};
 use dfv_engine::sink::Frame;
+use dfv_engine::sizeless::{self, size_at};
 use dfv_engine::sniff::Kind;
 use dfv_engine::store::Store;
 use dfv_engine::svg::{self, fonts};
@@ -798,24 +799,49 @@ fn little_memory_child() {
         }
         println!("{}: {drawn} drawn, {refused} refused", file.display());
         assert!(drawn > 0 && refused > 0);
+
+        // A part of one on the screen: it, or words, and the picture stays.
+        let store = shown(file, (1180.0, 760.0), PLENTY).unwrap();
+        let h = store.header();
+        let (scale, by) = h.sizeless.as_ref().map(|s| (s.scale * 5.0, s.by.clone())).unwrap();
+        let (w, h_) = size_at((h.width, h.height), scale);
+        let part = [w / 4, h_ / 4, (w / 4 + 1770).min(w), (h_ / 4 + 1140).min(h_)];
+        let whole = by.draw(scale, part, PLENTY, &AtomicI32::new(0)).unwrap();
+        let (mut drawn, mut refused) = (0, 0);
+        for mb in [1u64, 4, 8, 16, 32, 64, 128, 256, 512, 1024] {
+            // (What it is told is what there is.)
+            job.set(Some(job::committed() + (mb << 20)));
+            let got = by.draw(scale, part, Budget { ram: mb << 20, workers: 2 }, &AtomicI32::new(0));
+            job.set(None);
+            match got {
+                Ok(got) => {
+                    assert!(got == whole, "{} with {mb} MB", file.display());
+                    drawn += 1;
+                }
+                Err(e) => {
+                    assert_eq!(e.kind, ErrorKind::Memory, "{} with {mb} MB: {e:?}", file.display());
+                    refused += 1;
+                }
+            }
+        }
+        println!("{}: a part: {drawn} drawn, {refused} refused", file.display());
+        assert!(drawn > 0 && refused > 0);
     }
     std::fs::remove_dir_all(dir).unwrap();
     println!("child ok");
 }
 
 #[test]
-fn the_size_asked_for_and_the_size_shown() {
+fn the_size_asked_for() {
     let dir = folder("sizes");
     let size = |name: &'static str, text: String, how: How| {
         let file = written(&dir, &(name, text.into_bytes()));
-        let store = if how.shown { Store::open_held(&file, PLENTY) } else { Store::open_how(&file, PLENTY, how) }.unwrap();
+        let store = Store::open_how(&file, PLENTY, how).unwrap();
         (store.header().width, store.header().height)
     };
     let plain = How::default();
-    let shown = How { shown: true, ..plain };
     let icon = || String::from_utf8(drawings::icon()).unwrap();
     assert_eq!(size("icon", icon(), plain), (24, 24));
-    assert_eq!(size("icon", icon(), shown), (2040, 2040));
     assert_eq!(size("icon", icon(), How { size: Some((640, 481)), ..plain }), (640, 481));
     let head = "<svg xmlns=\"http://www.w3.org/2000/svg\"";
     let body = "><rect width=\"30\" height=\"20\"/></svg>";
@@ -827,19 +853,16 @@ fn the_size_asked_for_and_the_size_shown() {
         ("inches", " width=\"2in\" height=\"25.4mm\"", (192, 96)),
         ("part_of_a_pixel", " width=\"20.2\" height=\"10\"", (21, 10)),
         ("far_too_large", " width=\"80000\" height=\"40000\"", (8192, 4096)),
+        ("sign", " width=\"9000\" height=\"4500\"", (9000, 4500)),
     ] {
         assert_eq!(size(name, format!("{head}{attributes}{body}"), plain), wants, "{name}");
     }
     let file = written(&dir, &("icon", drawings::icon()));
     let page = drawings::svg(794, 1123, "<rect width=\"9\" height=\"9\"/>");
-    assert_eq!(size("page", page.clone(), plain), (794, 1123));
-    assert_eq!(size("page", page, shown), (1588, 2246));
+    assert_eq!(size("page", page, plain), (794, 1123));
     let e = Store::open_how(&file, PLENTY, How { size: Some((40_000, 9)), ..plain }).err().unwrap();
     assert_eq!(e.kind, ErrorKind::TooBig);
     assert!(e.reason.contains("32,767"), "{}", e.reason);
-    // Saved again, the picture on the screen is the one on the screen.
-    let store = Store::open_held(&file, PLENTY).unwrap();
-    assert!(store.header().asked.shown);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -857,7 +880,7 @@ fn a_part_at_another_size() {
         // 50 x 40 pixels of it, eight times as big.
         let (left, top) = (w / 4, h / 4);
         let middle = [left as f64 + 25.0, top as f64 + 20.0, 50.0, 40.0];
-        let (how, in_it) = svg::to_save(own.header(), middle, 0.0, (400, 320)).unwrap();
+        let (how, in_it) = sizeless::to_save(own.header(), middle, 0.0, (400, 320)).unwrap();
         assert_eq!(in_it, None);
         let part = load(Store::open_to_save(&file, PLENTY, how).unwrap()).unwrap();
         assert_eq!((part.0, part.1), (400, 320));
@@ -873,15 +896,15 @@ fn a_part_at_another_size() {
         assert!(most <= 2 || count * 50 < there.len(), "{}: {count} of {}, by {most}", drawing.0, there.len());
 
         // Turned, or beyond the edges: the whole at that scale, and the box in it.
-        let (how, in_it) = svg::to_save(own.header(), middle, 30.0, (400, 320)).unwrap();
+        let (how, in_it) = sizeless::to_save(own.header(), middle, 30.0, (400, 320)).unwrap();
         assert_eq!((how.size, how.part), (Some((w * 8, h * 8)), None));
         assert_eq!(in_it, Some(middle.map(|side| side * 8.0)));
-        assert!(svg::to_save(own.header(), [0.0, 0.0, 50.0, 40.0], 0.0, (400, 320)).unwrap().1.is_some());
+        assert!(sizeless::to_save(own.header(), [0.0, 0.0, 50.0, 40.0], 0.0, (400, 320)).unwrap().1.is_some());
         // Not one that would take more memory than any drawing asks for.
-        let (how, _) = svg::to_save(own.header(), [9.0, 9.0, 0.5, 0.5], 9.0, (30_000, 30_000)).unwrap();
+        let (how, _) = sizeless::to_save(own.header(), [9.0, 9.0, 0.5, 0.5], 9.0, (30_000, 30_000)).unwrap();
         let (w, h) = how.size.unwrap();
         assert!(w as u64 * h as u64 <= 100_200_000 && w.max(h) <= 32_767, "{w} x {h}");
-        assert_eq!(svg::to_save(own.header(), middle, 9.0, (20, 16)), None);
+        assert_eq!(sizeless::to_save(own.header(), middle, 9.0, (20, 16)), None);
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -970,5 +993,135 @@ fn a_picture_is_saved_as_it_is_shown() {
     let saved = load(Store::open(&out, PLENTY).unwrap()).unwrap();
     assert_eq!((saved.0, saved.1), (w, h));
     assert_eq!(apart(&saved.2, &shown), (0, 0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `file` opened to fill a room of `w` x `h` pixels.
+fn shown(file: &Path, (w, h): (f64, f64), budget: Budget) -> Result<Arc<Store>, Error> {
+    Store::open_shown(file, budget, How::default(), Arc::new(move || (w, h))).map(Arc::new)
+}
+
+/// resvg's own drawing of columns and rows `x0..x1`, `y0..y1` of a drawing made
+/// `scale` times as big (to whole pixels), on white.
+fn theirs_at(data: &[u8], scale: f64, [x0, y0, x1, y1]: [u32; 4]) -> Vec<u8> {
+    let fonts = fonts::System::default();
+    let resolvers = usvg::Resolvers { font: &fonts, ..usvg::Resolvers::default() };
+    let tree = usvg::Tree::from_data(data, &svg::options(), &resolvers).unwrap();
+    let mut pixmap = tiny_skia::Pixmap::new(x1 - x0, y1 - y0).unwrap();
+    let own = (tree.size().width(), tree.size().height());
+    let (w, h) = size_at((own.0 as u32, own.1 as u32), scale);
+    let ts = tiny_skia::Transform::from_row(w as f32 / own.0, 0.0, 0.0, h as f32 / own.1, -(x0 as f32), -(y0 as f32));
+    resvg::render(&tree, ts, &mut pixmap.as_mut());
+    on_white(pixmap.data())
+}
+
+/// On the screen: as large as its room, its numbers those of its own size; and any
+/// part of it at any scale is resvg's drawing of that (F19).
+#[test]
+fn shown_as_large_as_its_room() {
+    let _text = TEXT.lock().unwrap_or_else(PoisonError::into_inner);
+    let dir = folder("shown");
+    let none = AtomicI32::new(0);
+    let room = (1180.0, 760.0);
+    for (name, data) in [("icon", drawings::icon()), ("chart", drawings::chart()), ("map", drawings::map(0.1)), ("filters", drawings::filters())] {
+        let file = written(&dir, &(name, data.clone()));
+        let own = Store::open_how(&file, PLENTY, How::default()).unwrap();
+        let store = shown(&file, room, PLENTY).unwrap();
+        let h = store.header().clone();
+        let size = (h.width, h.height);
+        assert_eq!(size, (own.header().width, own.header().height), "{name}");
+        assert_eq!((&h.how[..], h.top, h.deepest), ("SVG via resvg", 0, 0));
+        let held = h.sizeless.as_ref().unwrap();
+        assert_eq!(held.scale, (room.0 / size.0 as f64).min(room.1 / size.1 as f64), "{name}");
+        let (fw, fh) = h.held_size();
+        assert!(fw == room.0 as u32 || fh == room.1 as u32, "{name}: {fw} x {fh}");
+        let frame = store.frame().unwrap();
+        store.load(&frame).unwrap();
+        assert_eq!((frame.width(), frame.height()), (fw, fh));
+        let mut frame = frame;
+        assert_eq!(apart(frame.rows(), &theirs_at(&data, held.scale, [0, 0, fw, fh])), (0, 0), "{name}: the frame");
+        // All of it as a part is the same.
+        let all = held.by.draw(held.scale, [0, 0, fw, fh], PLENTY, &none).unwrap();
+        assert!(all == frame.rows(), "{name}");
+        for scale in [1.0, 8.0, 0.4, held.scale * 3.7] {
+            let (w, h_) = size_at(size, scale);
+            let (x0, y0) = (w / 3, h_ / 3);
+            let part = [x0, y0, w.min(x0 + 500), h_.min(y0 + 400)];
+            let here = held.by.draw(scale, part, PLENTY, &none).unwrap();
+            let (count, most) = apart(&here, &theirs_at(&data, scale, part));
+            assert_eq!((count, most), (0, 0), "{name} at {scale}");
+        }
+    }
+    // One that covers its page does so at any size: nothing shows through its edges.
+    let file = written(&dir, &("full", drawings::svg(90, 60, "<rect width=\"90\" height=\"60\" fill=\"#123\"/>").into_bytes()));
+    for room in [(500.0, 500.0), (901.0, 333.0), (77.7, 1000.0)] {
+        let store = shown(&file, room, PLENTY).unwrap();
+        let mut frame = store.frame().unwrap();
+        store.load(&frame).unwrap();
+        assert!(frame.rows().chunks_exact(3).all(|p| p == [0x11, 0x22, 0x33]), "{room:?}");
+    }
+    // No room at all, and no size to speak of.
+    let file = written(&dir, &("icon", drawings::icon()));
+    for room in [(-20.0, 5.0), (0.0, 0.0), (0.4, 700.0)] {
+        let store = shown(&file, room, PLENTY).unwrap();
+        assert_eq!(store.held_size(), (1, 1));
+        store.load(&store.frame().unwrap()).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// What is saved of a drawing on the screen isn't the screen's: it is drawn at the
+/// size asked for, and is resvg's drawing of that size.
+#[test]
+fn a_shown_drawing_is_saved_at_the_size_asked_for() {
+    use dfv_engine::export::{formats, piece};
+    let _text = TEXT.lock().unwrap_or_else(PoisonError::into_inner);
+    let dir = folder("shown-saved");
+    let none = AtomicI32::new(0);
+    let out = dir.join("out.png");
+    let req = |out_size, box_| Request { out_size, box_, ..Request::new(formats::save("png").unwrap()) };
+    // (Its own size has a part of a pixel.)
+    let part_px = drawings::svg(794, 1123, "<circle cx=\"300\" cy=\"400\" r=\"222.2\" fill=\"#c33\"/><path d=\"M9 9L700 1000\" stroke=\"#000\"/>");
+    let part_px = part_px.replacen("width=\"794\"", "width=\"793.7\"", 1).into_bytes();
+    for (name, data) in [("chart", drawings::chart()), ("filters", drawings::filters()), ("page", part_px)] {
+        let file = written(&dir, &(name, data.clone()));
+        let store = shown(&file, (900.0, 600.0), PLENTY).unwrap();
+        let (w, h) = (store.header().width, store.header().height);
+        let frame = Arc::new(store.frame().unwrap());
+        store.load(&*frame).unwrap();
+        let wide = (4000, (h as f64 * 4000.0 / w as f64).round() as u32);
+        let saved = |req: &Request| {
+            let done = export::export(&store, &frame, req, &out, &none).unwrap();
+            let (sw, sh, rgb) = load(Store::open(&out, PLENTY).unwrap()).unwrap();
+            assert_eq!((done.width, done.height), (sw, sh));
+            (sw, sh, rgb)
+        };
+        let all = [w as f64 / 2.0, h as f64 / 2.0, w as f64, h as f64];
+        for (out_size, box_) in [(None, None), (Some((w, h)), Some(all)), (Some(wide), None), (Some(wide), Some(all))] {
+            let there = theirs(&data, out_size.filter(|size| *size != (w, h)));
+            let (sw, sh, rgb) = saved(&req(out_size, box_));
+            assert_eq!((sw, sh), (there.width(), there.height()), "{name}");
+            // (One that keeps what is clear is read back on white, a rounding off.)
+            let (count, most) = apart(&rgb, &on_white(there.data()));
+            assert!(most <= 1, "{name} at {out_size:?}: {count} samples by {most}");
+        }
+        // A crop box of its own pixels, saved eight times as large.
+        let (left, top) = (w / 4, h / 4);
+        let middle = [left as f64 + 25.0, top as f64 + 20.0, 50.0, 40.0];
+        let (sw, sh, rgb) = saved(&req(Some((400, 320)), Some(middle)));
+        assert_eq!((sw, sh), (400, 320));
+        if name != "page" {
+            let there = theirs_at(&data, 8.0, [left * 8, top * 8, left * 8 + 400, top * 8 + 320]);
+            assert!(apart(&rgb, &there).1 <= 1, "{name}: the crop");
+        }
+        // A look at a piece of that export has the same pixels.
+        let looked = piece::save(&store, &frame, &req(Some((400, 320)), Some(middle)), Some((40, 30, 100, 90)), false, &out, &none).unwrap();
+        let before = looked.before(&frame);
+        let same = (0..90).all(|y| before.data[y * before.stride..][..300].iter().zip(&rgb[((y + 30) * 400 + 40) * 3..]).all(|(a, b)| a.abs_diff(*b) <= 1));
+        assert!((before.w, before.h) == (100, 90) && same, "{name}: the look");
+        // And when the file has become another one, it isn't saved for this one.
+        std::fs::write(&file, drawings::svg(9, 9, "")).unwrap();
+        assert!(export::export(&store, &frame, &req(None, None), &out, &none).is_err());
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }

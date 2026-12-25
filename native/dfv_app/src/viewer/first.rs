@@ -39,11 +39,12 @@ use std::time::{Duration, Instant};
 use dfv_engine::{Frame, Store};
 
 use super::colour::Screen;
+use super::drawn::OnFrame;
 use super::opener::Opener;
 use super::os::{Msg, Win};
 use super::render::{self, BackBuffer, Layout, CANVAS, WINDOW};
 use super::ui::style;
-use super::view::{level_for, Geom, View};
+use super::view::{Geom, View};
 
 /// How the window is shown (`DFV_SHOW`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,6 +195,14 @@ impl Target {
     }
 }
 
+impl Target {
+    /// The canvas for the view maths, without a picture.
+    fn geom(&self) -> Geom {
+        let c = Layout::new(self.w, self.h, self.dpi).canvas;
+        super::cache::Canvas { w: c.w, h: c.h, dpi: self.dpi }.geom(0, 0)
+    }
+}
+
 /// A first frame drawn off the window's thread.
 pub struct Drawn {
     pub token: u64,
@@ -260,7 +269,8 @@ impl First {
     /// frame is drawn for that. (Linux and macOS, where a window is made larger
     /// by the desktop, and only after it was made. Windows says it before.)
     #[cfg(any(test, not(windows)))]
-    pub fn aim(&self, target: Target) {
+    pub fn aim(&self, opener: &Opener, target: Target) {
+        opener.canvas.tell(&target.geom());
         *self.target.lock().unwrap_or_else(|p| p.into_inner()) = target;
     }
 
@@ -327,6 +337,7 @@ pub fn start(opener: &'static Opener, target: Target, win: Win, started: Instant
     if target.w <= 0 || target.h <= 0 {
         return None;
     }
+    opener.canvas.tell(&target.geom());
     let first = Arc::new(First {
         state: Mutex::new(State::Waiting),
         target: Mutex::new(target),
@@ -460,8 +471,8 @@ pub struct Painter {
     layout: Layout,
     buf: BackBuffer,
     view: View,
-    /// `App::level`: the level drawn from.
-    k: u32,
+    /// Which of its pixels are drawn from.
+    on: OnFrame,
     done: Vec<AtomicBool>,
     /// Rows drawn from the load's coarse look (not `done`).
     under: Vec<AtomicBool>,
@@ -494,14 +505,13 @@ impl Painter {
         let Blank { layout, buf } = blank;
         let header = store.header();
         let c = layout.canvas;
-        let g = Geom { w: header.width, h: header.height, cw: c.w.max(0) as f64, ch: c.h.max(0) as f64, s: target.dpi as f64 / 96.0 };
+        let g = super::cache::Canvas { w: c.w, h: c.h, dpi: target.dpi }.geom_of(header);
         let view = View::fitted(&g);
-        // (A picture held reduced is drawn from its held level, `top`, or below: P4-13.)
-        let k = level_for(view.zoom, header.deepest as u32).max(header.top as u32);
+        let on = OnFrame::new(header, &view, (g.cw, g.ch));
         let done = (0..c.h.max(0)).map(|_| AtomicBool::new(false)).collect();
         let under = (0..c.h.max(0)).map(|_| AtomicBool::new(false)).collect();
         let filled = vec![render::NOT_FILLED; c.h.max(0) as usize];
-        Painter { layout, buf, view, k, done, under, filled, resets: store.status().resets(), ms: 0.0 }
+        Painter { layout, buf, view, on, done, under, filled, resets: store.status().resets(), ms: 0.0 }
     }
 
     /// Draw the canvas rows not drawn yet whose picture rows are in. A road
@@ -528,10 +538,10 @@ impl Painter {
             // stored level's pixels, with no level built (P4-6).
             // (A picture shown from its file's mapping lets go of the rows
             // drawn: `draw_from_level0`, PHASE4_DESIGN 6.1.)
-            let v = self.view.at_level(self.k);
-            let workers = dfv_engine::work::draw_workers(rows, cols, self.view.zoom);
+            let on = self.on;
+            let workers = dfv_engine::work::draw_workers(rows, cols, on.zoom);
             let stride = self.buf.stride();
-            render::draw_from_level0(frame, status, self.k - store.header().top as u32, &v, self.buf.pixels(), stride, c, (0, cols), &todo, &self.done, workers, colour);
+            render::draw_from_level0(frame, status, on.halved, &on.view, self.buf.pixels(), stride, c, (0, cols), &todo, &self.done, workers, colour);
         }
         // The rows not in yet: the load's coarse look underneath, once each
         // (`App::render` draws it so too).
@@ -599,7 +609,7 @@ mod tests {
         opener.want(dir.join("1.tif"));
         let f = start(opener, Target::new(900, 641, 96), win, Instant::now(), 1e6).unwrap();
         let to = Target::new(700, 500, 144);
-        f.aim(to);
+        f.aim(opener, to);
         opener.set_hold(false);
         let end = Instant::now() + Duration::from_secs(20);
         while !f.ready() {

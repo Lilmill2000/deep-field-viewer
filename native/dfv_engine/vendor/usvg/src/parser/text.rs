@@ -103,7 +103,8 @@ pub(crate) fn convert(
     parent: &mut Group,
 ) {
     // DFV CHANGE: is there memory for the places, the glyphs and the outlines of all its letters?
-    const LETTER: u64 = 1500;
+    // (About 1,700 bytes each, a list that grows and its old self counted.)
+    const LETTER: u64 = 2500;
     let letters: usize = text_node.descendants().filter(|n| n.is_text()).map(|n| n.text().len()).sum();
     if !crate::dfv::takes(letters as u64 * LETTER) {
         return;

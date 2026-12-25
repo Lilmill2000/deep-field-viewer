@@ -31,6 +31,7 @@ import argparse
 import hashlib
 import io
 import os
+import re
 import sys
 import tarfile
 from concurrent.futures import ThreadPoolExecutor
@@ -152,6 +153,13 @@ def check():
             tar.extractall(FIXTURES, filter="data")
             print(f"put in place from kept.tar.xz: {len(tar.getnames())}")
     new = sorted(set(there()) - set(values))
+    if "pages/index.json" not in wrong(values)[1]:
+        # Named by what they hold, and by no line of the recorded index: another processor's
+        # rounding of a picture whose recorded one was just put in place.
+        for name in [n for n in new if re.fullmatch(r"pages/[0-9a-f]{16}\.(rgb|rich)", n)]:
+            os.remove(path(name))
+            new.remove(name)
+            print(f"  not needed: {name}")
     for name in new:
         print(f"  not recorded: {name}")
     if new:

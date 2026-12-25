@@ -292,6 +292,13 @@ pub fn heic_unreadable(have: &[Option<bool>], names: &[&str]) -> String {
     )
 }
 
+/// The same on Linux, where neither the system nor this program decodes HEVC.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub const HEIC_NEEDS_LIBHEIF: &str = "This is a HEIC photo, which opens through the system's own decoder. Install libheif with its HEVC part (on Debian and Ubuntu the packages \"libheif1\" and \"libheif-plugin-libde265\"), then open the file again.";
+
+/// The picture of a HEIC file is whole, but the file isn't as it should be.
+pub const HEIC_ODD_FILE: &str = "This HEIC file is damaged or incomplete behind its picture. The picture itself is all there.";
+
 /// `_unreadable(kind)`'s generic reason, for a kind whose display name is
 /// `name` (None: "This file can't…"). Kind None and `raw?` use `NOT_A_PICTURE`;
 /// HEIF has its own text (`heic_unreadable`), and RAW will (P5-9).

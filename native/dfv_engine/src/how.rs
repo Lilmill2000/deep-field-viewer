@@ -15,6 +15,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::error::Error;
+use crate::sizeless::Room;
 
 /// How to open a file. The default is what `Store::open` does.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -29,13 +30,10 @@ pub struct How {
     pub size: Option<(u32, u32)>,
     /// The part of a drawing (SVG) that `size` is for, and all there is of it
     /// then: left, top, width and height in pixels of its own size
-    /// (`svg::to_save`). Any other reader ignores it.
+    /// (`sizeless::to_save`). Any other reader ignores it.
     pub part: Option<[f64; 4]>,
     /// A picture too big for memory may be held reduced (`Store::open_held`).
     pub held: bool,
-    /// It is for the screen: a picture without pixels of its own and of a size
-    /// too small or too big for one (an icon) is drawn at another (`svg.rs`).
-    pub shown: bool,
     /// Only what the file says of itself is wanted, not its pixels (`Store::facts`).
     pub facts: bool,
     /// The CPUs there are for this picture while others are converted beside it,
@@ -46,7 +44,7 @@ pub struct How {
 
 thread_local! {
     static ASKED: Cell<How> =
-        const { Cell::new(How { page: 0, camera_preview: false, size: None, part: None, held: false, shown: false, facts: false, cpus: 0 }) };
+        const { Cell::new(How { page: 0, camera_preview: false, size: None, part: None, held: false, facts: false, cpus: 0 }) };
 }
 
 /// How the file now being planned on this thread is to be opened.
@@ -66,6 +64,29 @@ pub(crate) fn planning<T>(how: How, plan: impl FnOnce() -> T) -> T {
     let planned = plan();
     ask(was);
     planned
+}
+
+thread_local! {
+    static ROOM: RefCell<Option<Room>> = const { RefCell::new(None) };
+}
+
+/// The room on the screen that the picture now being planned on this thread is
+/// opened for (`Store::open_shown`); None: it isn't.
+pub(crate) fn room() -> Option<Room> {
+    ROOM.with(|r| r.borrow().clone())
+}
+
+/// Run `open` with `room()` answering `room`.
+pub(crate) fn shown_in<T>(room: Room, open: impl FnOnce() -> T) -> T {
+    /// (Taken back though `open` panics.)
+    struct Was(Option<Room>);
+    impl Drop for Was {
+        fn drop(&mut self) {
+            ROOM.with(|r| r.replace(self.0.take()));
+        }
+    }
+    let _was = Was(ROOM.with(|r| r.replace(Some(room))));
+    open()
 }
 
 /// What opening a file takes that has to be decoded for it.

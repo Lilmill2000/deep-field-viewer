@@ -26,6 +26,7 @@ use crate::planner;
 use crate::raw_preview::RawPreview;
 use crate::rich::{self, More};
 use crate::sink::{upright_at, upright_size, Frame, RowSink, Upright};
+use crate::sizeless::{Room, Sizeless};
 use crate::sniff::{identify, Kind};
 use crate::work::{panic_error, run_tasks, run_tasks_in, spread_order, SPREAD};
 use crate::{BAND, RAM_SHARE, WORK_SHARE};
@@ -68,6 +69,10 @@ pub struct Header {
     /// Upright size, unless held as stored (turn forced to 1, §5.3).
     pub width: u32,
     pub height: u32,
+    /// The picture has no pixels of its own, and the frame is a drawing of all of
+    /// it at another size than its own, `width` x `height`; None: the frame's
+    /// pixels are the picture's.
+    pub sizeless: Option<Sizeless>,
     /// EXIF orientation 1..8 after the open() rules.
     pub turn: u8,
     pub icc: Option<Vec<u8>>,
@@ -118,6 +123,7 @@ impl Header {
             kind,
             width: 0,
             height: 0,
+            sizeless: None,
             turn: 1,
             icc: None,
             ppi: None,
@@ -137,6 +143,26 @@ impl Header {
             moves: false,
             note: None,
         }
+    }
+
+    /// The size of the frame the picture is held in: the picture's, or level
+    /// `top`'s for one held reduced, or that at which one without pixels is drawn.
+    pub fn held_size(&self) -> (u32, u32) {
+        let (w, h) = self.drawn_size();
+        (w >> self.top, h >> self.top)
+    }
+
+    /// The size in the pixels that the plan's rows have: the picture's own, unless it
+    /// has none.
+    fn drawn_size(&self) -> (u32, u32) {
+        let own = (self.width, self.height);
+        self.sizeless.as_ref().map_or(own, |s| s.frame(own))
+    }
+
+    /// The same, before the picture is turned upright.
+    fn coded_size(&self) -> (u32, u32) {
+        let (w, h) = self.drawn_size();
+        upright_size(self.turn, w, h)
     }
 
     /// The size of the picture as the file stores it (before it is turned upright).
@@ -917,7 +943,14 @@ impl Store {
     /// (`Header::top`), as Python holds it, and is not refused. Its frame
     /// (`frame`) is level `top`; `region_reader` reads level 0 again.
     pub fn open_held(path: &Path, budget: Budget) -> Result<Store, Error> {
-        Store::open_how(path, budget, How { held: true, shown: true, ..How::default() })
+        Store::open_how(path, budget, How { held: true, ..How::default() })
+    }
+
+    /// `open_how` for a picture that is to fill the `room` it has on the screen: one
+    /// without pixels of its own (a drawing) is drawn as large as that
+    /// (`Header::sizeless`).
+    pub fn open_shown(path: &Path, budget: Budget, how: How, room: Room) -> Result<Store, Error> {
+        how::shown_in(room, || Store::open_how(path, budget, How { held: true, ..how }))
     }
 
     /// `open`, with the choices some kinds leave: a page, the camera's own
@@ -950,17 +983,21 @@ impl Store {
     /// The picture's file opened once more, to be saved as this store holds it:
     /// one held reduced is held as stored.
     pub(crate) fn again_to_save(&self, budget: Budget) -> Result<Store, Error> {
-        let how = How { held: true, ..self.header.asked };
-        let store = Store::open_as(&self.header.path, budget, how, Hold::ToSave { as_stored: true });
-        // (Whatever became of that: another file's pixels aren't this picture's.)
-        if self.changed() {
-            return Err(Error::value(messages::CHANGED));
-        }
-        let store = store?;
+        let store = self.again(budget, self.header.asked)?;
         if (store.header.width, store.header.height) != (self.header.width, self.header.height) {
             return Err(Error::damaged(messages::DAMAGED_PART));
         }
         Ok(store)
+    }
+
+    /// The same, as `how` says.
+    pub(crate) fn again(&self, budget: Budget, how: How) -> Result<Store, Error> {
+        let store = Store::open_as(&self.header.path, budget, How { held: true, ..how }, Hold::ToSave { as_stored: true });
+        // (Whatever became of that: another file's pixels aren't this picture's.)
+        if self.changed() {
+            return Err(Error::value(messages::CHANGED));
+        }
+        store
     }
 
     /// Whether the picture's file is another one by now than was opened. (Ask when
@@ -1148,10 +1185,12 @@ impl Store {
         // (One that is to be saved is taken out of its file if there is room.)
         let over_file = matches!(plan, Plan::View { .. }) && !to_save;
         let plan_levels = |h: &Header| {
-            if over_file {
-                LevelPlan::over_file(h.width, h.height, budget.ram)
-            } else {
-                LevelPlan::new(h.width, h.height, budget.ram, false)
+            let (w, h_) = h.drawn_size();
+            match over_file {
+                true => LevelPlan::over_file(w, h_, budget.ram),
+                // (Nothing is seen of it from further away than its frame is drawn for.)
+                false if h.sizeless.is_some() => LevelPlan { deepest: 0, ..LevelPlan::new(w, h_, budget.ram, true) },
+                false => LevelPlan::new(w, h_, budget.ram, false),
             }
         };
         let mut levels = plan_levels(&header);
@@ -1179,7 +1218,8 @@ impl Store {
         if header.top > 0 {
             return Ok(Store::reduced(header, plan, budget, &levels));
         }
-        let mut frame = header.width as u128 * header.height as u128 * 3;
+        let (width, height) = header.drawn_size();
+        let mut frame = width as u128 * height as u128 * 3;
         if to_save {
             if let Plan::Png { scratch, .. } | Plan::Whole { scratch, .. } = &mut plan {
                 on_disk |= unpacked_whole(&header, frame, *scratch, budget).is_err();
@@ -1193,9 +1233,9 @@ impl Store {
         }
         let workers = match &mut plan {
             Plan::Bands { scratch, .. } | Plan::Parallel { scratch, .. } => {
-                work_fit(budget.ram, frame, header.band_h, header.width, 0, *scratch, budget.workers)
+                work_fit(budget.ram, frame, header.band_h, width, 0, *scratch, budget.workers)
             }
-            Plan::View { .. } => work_fit(budget.ram, frame, header.band_h, header.width, 0, 0, budget.workers),
+            Plan::View { .. } => work_fit(budget.ram, frame, header.band_h, width, 0, 0, budget.workers),
             Plan::Png { png, scratch } => {
                 // dfv_core's decoder holds more the more threads it unpacks
                 // on: as many as there is room for (imaging.py:818-826).
@@ -1212,7 +1252,7 @@ impl Store {
                 budget.workers
             }
         };
-        let bands = header.height.div_ceil(header.band_h) as usize;
+        let bands = height.div_ceil(header.band_h) as usize;
         let scratch = match &plan {
             Plan::Bands { scratch, .. }
             | Plan::Whole { scratch, .. }
@@ -1226,7 +1266,7 @@ impl Store {
         let spread = in_any_order(&plan)
             && !matches!(plan, Plan::View { .. })
             && header.turn == 1
-            && header.width as u64 * header.height as u64 > SPREAD_PX
+            && width as u64 * height as u64 > SPREAD_PX
             && bands >= 2 * SPREAD;
         status.spread.store(spread && !to_save, Ordering::Release);
         let holds = plan.holds();
@@ -1272,11 +1312,9 @@ impl Store {
         Store { header, plan: Mutex::new(Some(plan)), scratch, holds, workers, status, reading: Reading::default(), on_disk: false, scratch_beside: OnceLock::new(), marks, stamp: None, counted: OnceLock::new() }
     }
 
-    /// The size of the frame the picture is held in: the picture's, or
-    /// level `top`'s for a picture held reduced.
+    /// The size of the frame the picture is held in (`Header::held_size`).
     pub fn held_size(&self) -> (u32, u32) {
-        let t = self.header.top as u32;
-        (self.header.width >> t, self.header.height >> t)
+        self.header.held_size()
     }
 
     /// A reader of level 0 for a picture held reduced (P4-13): its file
@@ -1348,7 +1386,7 @@ impl Store {
     pub fn tasks(&self) -> u32 {
         match &*self.plan.lock().unwrap_or_else(|p| p.into_inner()) {
             Some(Plan::Whole { .. } | Plan::Png { .. }) => 1,
-            _ => self.header.stored_size().1.div_ceil(self.header.band_h),
+            _ => self.header.coded_size().1.div_ceil(self.header.band_h),
         }
     }
 
@@ -1419,7 +1457,8 @@ impl Store {
         if let Some(Plan::View { view }) = lock(&self.plan).as_ref() {
             return view.frame();
         }
-        self.whole_buffer(self.header.width, self.header.height)
+        let (w, h) = self.held_size();
+        self.whole_buffer(w, h)
     }
 
     /// The frame `export::save` loads this picture into: `frame`, but one of its
@@ -1486,7 +1525,8 @@ impl Store {
 
     /// Allocate a Frame (upright size) and load into it.
     pub fn load_frame(&self) -> Result<(Frame, Outcome), Error> {
-        let frame = match Frame::new(self.header.width, self.header.height) {
+        let (w, h) = self.header.drawn_size();
+        let frame = match Frame::new(w, h) {
             Ok(f) => f,
             Err(e) => {
                 drop(lock(&self.plan).take());
@@ -1615,7 +1655,7 @@ impl Store {
     /// and its bands are done only when all of it is in (imaging.py:1583-1597).
     fn load_bands(&self, fill: &dyn Fill, sink: &dyn RowSink) -> Result<Outcome, Error> {
         let h = &self.header;
-        let (sw, sh) = h.stored_size();
+        let (sw, sh) = h.coded_size();
         let band_h = h.band_h;
         let tasks = sh.div_ceil(band_h) as usize;
         let cancel = self.status.cancel_flag();
@@ -1684,7 +1724,7 @@ impl Store {
                 self.status.mark_band(b);
             }
         }
-        Ok(Outcome { warning: fill.warning(), how: h.how.clone(), rows: h.height })
+        Ok(Outcome { warning: fill.warning(), how: h.how.clone(), rows: h.drawn_size().1 })
     }
 }
 

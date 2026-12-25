@@ -1,6 +1,6 @@
 //! Windows' HEVC decoder (Media Foundation's, from the Store's HEVC Video
-//! Extensions) driven as plain functions: a coded picture in, NV12 out
-//! (PHASE5_DESIGN 4.2, P5-2b).
+//! Extensions) driven as plain functions: a coded picture in, NV12 out, or P010
+//! where it has 10 bits (PHASE5_DESIGN 4.2, P5-2b; PHASE6_DESIGN 5.1, P6-F11).
 //!
 //! mfplat.dll is loaded the first time a HEIC is loaded, never at start-up,
 //! and every call goes straight through an interface's table (`wic.rs` says
@@ -9,20 +9,22 @@
 //! picture is done, and Media Foundation shut down, so nothing runs while no
 //! HEIC is loading.
 //!
-//! Every failure here is a [`Failed`] whose words nobody sees: the caller
-//! has Windows' HEIF codec read the picture instead.
+//! Every failure here is a [`Failed`] whose words hardly anybody sees: the next
+//! decoder there is reads the picture instead (`hevc_decoder.rs`), or Windows'
+//! HEIF codec.
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::core::{Interface, GUID, HRESULT};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::LibraryLoader::GetProcAddress;
 
-use super::heif::{Failed, Nv12, Take};
-use super::wic::{check, in_apartment, system_dll};
+use super::heif::{Coded, Failed, Nv12, Take};
+use super::wic::{check, system_dll};
 
 type Startup = unsafe extern "system" fn(u32, u32) -> HRESULT;
 type Shutdown = unsafe extern "system" fn() -> HRESULT;
@@ -85,19 +87,8 @@ fn wrong(what: &str) -> Failed {
     Failed::NotPorted(format!("the HEVC decoder {what}"))
 }
 
-/// This system decodes HEVC (`heif::plan` asks it of every decoder).
-pub const READY: bool = true;
-
-/// `work` with a session, on a thread of the multithreaded apartment.
-pub fn with_session(work: impl FnOnce(&Session) + Send) -> Result<(), Failed> {
-    in_apartment(|_| {
-        // SAFETY: this thread is in the multithreaded apartment, and so,
-        // while it is, is every pool thread (none enters another).
-        let session = unsafe { Session::start() }?;
-        work(&session);
-        Ok(())
-    })
-}
+/// As if no decoder were installed (`hevc_decoder::windows_decoder_missing`).
+pub static FAILS: AtomicBool = AtomicBool::new(false);
 
 /// Media Foundation running, and the HEVC decoder found. Used on threads of
 /// one multithreaded apartment, which must outlive it.
@@ -118,6 +109,9 @@ impl Session {
     /// # Safety
     /// The calling thread is in the multithreaded apartment.
     pub unsafe fn start() -> Result<Session, Failed> {
+        if FAILS.load(Ordering::Relaxed) {
+            return Err(wrong("is not installed"));
+        }
         unsafe {
             let mf = platform()?;
             check("MFStartup", (mf.startup)(MF_VERSION, MFSTARTUP_LITE))?;
@@ -148,13 +142,22 @@ impl Session {
         self.maker.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// A new decoder for pictures of `width` x `height`, with `threads`
-    /// threads of its own (0: as many as it likes). It must be dropped
+    /// A new decoder for pictures of `width` x `height` with 8 or 10 `bits`, with
+    /// `threads` threads of its own (0: as many as it likes). It must be dropped
     /// before the session.
     ///
     /// # Safety
     /// The calling thread is in the multithreaded apartment.
-    pub unsafe fn decoder(&self, width: u32, height: u32, threads: u32) -> Result<Decoder<'_>, Failed> {
+    pub unsafe fn decoder(&self, width: u32, height: u32, bits: u8, threads: u32) -> Result<Decoder<'_>, Failed> {
+        // SAFETY: the caller's.
+        unsafe { self.decoder_that((width, height), bits, threads, true) }
+    }
+
+    /// `at_once`: a picture out for every picture in. That takes less memory than
+    /// many at once, and the first rows are there sooner; no picture of several
+    /// slices comes then (`give`).
+    unsafe fn decoder_that(&self, need: (u32, u32), bits: u8, threads: u32, at_once: bool) -> Result<Decoder<'_>, Failed> {
+        let (width, height) = need;
         unsafe {
             let t = {
                 let guard = self.lock();
@@ -170,9 +173,11 @@ impl Session {
             let mut p = null_mut();
             check("GetAttributes", (v.GetAttributes)(t.as_raw(), &mut p))?;
             let settings = IMFAttributes::from_raw(p);
-            // A picture out for every picture in. (Without either setting the
-            // decoder works all the same, so a refusal is not a failure.)
-            let _ = (settings.vtable().SetUINT32)(settings.as_raw(), &MF_LOW_LATENCY, 1);
+            // (Without either setting the decoder works all the same, so a refusal is
+            // not a failure.)
+            if at_once {
+                let _ = (settings.vtable().SetUINT32)(settings.as_raw(), &MF_LOW_LATENCY, 1);
+            }
             if threads > 0 {
                 let _ = (settings.vtable().SetUINT32)(settings.as_raw(), &WORKER_THREADS, threads);
             }
@@ -184,8 +189,8 @@ impl Session {
             check("SetGUID", (tv.SetGUID)(ty.as_raw(), &MF_MT_SUBTYPE, &MFVideoFormat_HEVC))?;
             check("SetUINT64", (tv.SetUINT64)(ty.as_raw(), &MF_MT_FRAME_SIZE, u64::from(width) << 32 | u64::from(height)))?;
             check("SetInputType", (v.SetInputType)(t.as_raw(), 0, ty.as_raw(), 0))?;
-            let mut d = Decoder { t, session: self, out: None, size: (0, 0, 0), need: (width, height), next: 0 };
-            d.nv12()?;
+            let mut d = Decoder { t, session: self, out: None, size: (0, 0, 0), need, bits, threads, at_once, next: 0 };
+            d.layout()?;
             d.message(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING)?;
             d.message(MFT_MESSAGE_NOTIFY_START_OF_STREAM)?;
             Ok(d)
@@ -211,8 +216,13 @@ pub struct Decoder<'a> {
     out: Option<(IMFSample, IMFMediaBuffer)>,
     /// Its pictures' width, height and stride (the output type's).
     size: (u32, u32, usize),
-    /// The size its pictures must at least have.
+    /// The size its pictures must at least have, and their depth: 8 bits come as
+    /// NV12, 10 as P010.
     need: (u32, u32),
+    bits: u8,
+    /// How it was made.
+    threads: u32,
+    at_once: bool,
     /// Pictures given to it so far.
     next: i64,
 }
@@ -222,10 +232,16 @@ impl Decoder<'_> {
         check("ProcessMessage", unsafe { (self.t.vtable().ProcessMessage)(self.t.as_raw(), m, 0) })
     }
 
-    /// Choose NV12 for the output, and learn its size.
-    unsafe fn nv12(&mut self) -> Result<(), Failed> {
+    /// Bytes of a sample.
+    fn wide(&self) -> usize {
+        if self.bits > 8 { 2 } else { 1 }
+    }
+
+    /// Choose NV12 or P010 for the output, and learn its size.
+    unsafe fn layout(&mut self) -> Result<(), Failed> {
         unsafe {
             let v = self.t.vtable();
+            let want = if self.bits > 8 { MFVideoFormat_P010 } else { MFVideoFormat_NV12 };
             for i in 0..32 {
                 let mut p = null_mut();
                 check("GetOutputAvailableType", (v.GetOutputAvailableType)(self.t.as_raw(), 0, i, &mut p))?;
@@ -233,7 +249,7 @@ impl Decoder<'_> {
                 let tv = &ty.vtable().base__;
                 let mut sub = GUID::zeroed();
                 check("GetGUID", (tv.GetGUID)(ty.as_raw(), &MF_MT_SUBTYPE, &mut sub))?;
-                if sub != MFVideoFormat_NV12 {
+                if sub != want {
                     continue;
                 }
                 check("SetOutputType", (v.SetOutputType)(self.t.as_raw(), 0, ty.as_raw(), 0))?;
@@ -242,17 +258,17 @@ impl Decoder<'_> {
                 let (w, h) = ((size >> 32) as u32, size as u32);
                 let mut stride = 0u32;
                 if (tv.GetUINT32)(ty.as_raw(), &MF_MT_DEFAULT_STRIDE, &mut stride).0 < 0 {
-                    stride = w;
+                    stride = w.saturating_mul(self.wide() as u32);
                 }
                 // (A stride is signed: a picture upside down has a negative one.)
-                if w == 0 || h == 0 || h % 2 != 0 || stride > i32::MAX as u32 || stride < w {
+                if w == 0 || h == 0 || h % 2 != 0 || stride > i32::MAX as u32 || (stride as usize) < w as usize * self.wide() || stride as usize % self.wide() != 0 {
                     return Err(wrong("lays its pictures out in a way this reader does not know"));
                 }
                 self.size = (w, h, stride as usize);
                 self.out = None;
                 return Ok(());
             }
-            Err(wrong("does not give NV12"))
+            Err(wrong("does not give the layout this reader knows"))
         }
     }
 
@@ -272,12 +288,33 @@ impl Decoder<'_> {
         }
     }
 
-    /// Give it a coded picture: `parts` joined. Every picture that comes out
-    /// goes to `take`.
+    /// Give it a coded picture: its parameter sets `head`, then the NAL units, each
+    /// after a start code. Every picture that comes out goes to `take`.
     ///
     /// # Safety
     /// As [`Session::decoder`].
-    pub unsafe fn give(&mut self, parts: &[&[u8]], take: &mut Take) -> Result<(), Failed> {
+    pub unsafe fn give(&mut self, head: &[u8], nals: &[&[u8]], take: &mut Take) -> Result<(), Failed> {
+        let mut parts = Vec::with_capacity(1 + 2 * nals.len());
+        parts.push(head);
+        nals.iter().for_each(|n| parts.extend([&[0u8, 0, 0, 1][..], n]));
+        // (Told to give each picture at once, it gives none of several slices: it
+        // refuses the next, or stays silent. Found by F9.)
+        let slices = nals.iter().filter(|n| n.first().is_some_and(|b| b >> 1 & 63 < 32)).count();
+        // SAFETY: the caller's.
+        unsafe {
+            if self.at_once && slices > 1 {
+                if self.next > 0 {
+                    self.finish(take)?;
+                }
+                let next = self.next;
+                *self = self.session.decoder_that(self.need, self.bits, self.threads, false)?;
+                self.next = next;
+            }
+            self.send(&parts, take)
+        }
+    }
+
+    unsafe fn send(&mut self, parts: &[&[u8]], take: &mut Take) -> Result<(), Failed> {
         unsafe {
             let size: usize = parts.iter().map(|p| p.len()).sum();
             let (sample, buffer) = self.sample(size)?;
@@ -355,7 +392,7 @@ impl Decoder<'_> {
                     return Ok(false);
                 }
                 if hr == MF_E_TRANSFORM_STREAM_CHANGE {
-                    self.nv12()?;
+                    self.layout()?;
                     continue;
                 }
                 check("ProcessOutput", hr)?;
@@ -386,7 +423,10 @@ impl Decoder<'_> {
                     Err(wrong("gave a picture cut short"))
                 } else {
                     // SAFETY: the buffer is locked and holds `filled` bytes.
-                    take((time / TICK) as usize, Nv12 { bytes: std::slice::from_raw_parts(at, bytes), stride, uv })
+                    {
+                        let px = Nv12 { bytes: std::slice::from_raw_parts(at, bytes), stride, uv };
+                        take((time / TICK) as usize, if self.bits > 8 { Coded::P010(px) } else { Coded::Nv12(px) })
+                    }
                 };
                 check("Unlock", (bv.Unlock)(buffer.as_raw()))?;
                 taken?;

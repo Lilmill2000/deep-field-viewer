@@ -1,6 +1,6 @@
 //! HEIC pictures leave nothing behind (PHASE5_DESIGN 4.2, P5-2b). A test
 //! binary of its own: it counts the whole process's handles and memory.
-#![cfg(windows)] // (Windows' decoders; F11 brings the other systems')
+#![cfg(windows)] // (The other decoders hold nothing of the system's.)
 
 use std::fs;
 use std::path::PathBuf;
@@ -29,7 +29,7 @@ fn many_heics_leave_nothing_behind() {
     let held = || (job::handles(), job::committed() as i64 >> 20);
     let mut seen = Vec::new();
     for i in 0..24 {
-        heic_own(&data, 8).expect("the engine's own").unwrap();
+        heic_own(&data, 8, false).expect("the engine's own").unwrap();
         if i % 6 == 5 {
             seen.push(held());
         }

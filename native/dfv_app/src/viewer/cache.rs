@@ -63,10 +63,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use dfv_engine::export::target::same_file;
-use dfv_engine::{available_ram, worker_count, Budget, Frame, Kind, Store};
+use dfv_engine::{available_ram, worker_count, Budget, Frame, Header, How, Kind, Store};
 
 use super::bands::Levels;
 use super::colour::Screen;
+use super::drawn::OnFrame;
 use super::folder::{self, Listing};
 use super::opener::{self, Opener, Raw, Sensor, SensorCell};
 use super::render::{self, Rect, CANVAS};
@@ -111,7 +112,12 @@ pub struct Canvas {
 
 impl Canvas {
     pub fn geom(&self, w: u32, h: u32) -> Geom {
-        Geom { w, h, cw: self.w.max(0) as f64, ch: self.h.max(0) as f64, s: self.dpi as f64 / 96.0 }
+        Geom { w, h, cw: self.w.max(0) as f64, ch: self.h.max(0) as f64, s: self.dpi as f64 / 96.0, grows: false }
+    }
+
+    /// `geom` for the picture of `h`.
+    pub fn geom_of(&self, h: &Header) -> Geom {
+        Geom { grows: h.sizeless.is_some(), ..self.geom(h.width, h.height) }
     }
 }
 
@@ -336,6 +342,13 @@ fn ahead(key: Option<i64>) -> i64 {
     }
 }
 
+/// Bytes that the picture of `h` takes with levels 1..=`deepest`: its frame, and what
+/// draws one without pixels.
+pub fn bytes_of(h: &Header, deepest: u32) -> u64 {
+    let (w, h_) = h.held_size();
+    picture_bytes(w, h_, deepest) + h.sizeless.as_ref().map_or(0, |s| s.by.holds())
+}
+
 /// Bytes of a `w` x `h` picture's frame and levels 1..=deepest.
 pub fn picture_bytes(w: u32, h: u32, deepest: u32) -> u64 {
     let mut n = w as u64 * h as u64 * 3;
@@ -361,7 +374,7 @@ pub fn make_view(
     workers: usize,
 ) -> Option<Premade> {
     let h = store.header();
-    let g = canvas.geom(h.width, h.height);
+    let g = canvas.geom_of(h);
     let view = View::fitted(&g);
     let (cw, ch) = (canvas.w.max(0) as usize, canvas.h.max(0) as usize);
     let len = cw.checked_mul(ch)?.checked_mul(4)?;
@@ -393,9 +406,9 @@ pub fn make_view(
         None => {
             // Level k made from level 0 as it is drawn (the stored level's pixels).
             let status = store.status();
-            let v = view.at_level(k);
-            let workers = dfv_engine::work::draw_workers_in(ch, cw, view.zoom, workers);
-            render::draw_from_level0(frame, status, k - top, &v, &mut px, cw * 4, rect, (0, cw), &todo, &drawn, workers, colour);
+            let on = OnFrame::new(h, &view, (g.cw, g.ch));
+            let workers = dfv_engine::work::draw_workers_in(ch, cw, on.zoom, workers);
+            render::draw_from_level0(frame, status, on.halved, &on.view, &mut px, cw * 4, rect, (0, cw), &todo, &drawn, workers, colour);
         }
     }
     drawn.iter().all(|d| d.load(Ordering::Relaxed)).then_some(Premade { canvas, view, px })
@@ -572,7 +585,7 @@ impl Cache {
         if !self.on() {
             return Some(old);
         }
-        let (w, h) = (old.store.header().width, old.store.header().height);
+        let (w, h) = old.store.held_size();
         let weak = weak_pc();
         let mut g = self.lock();
         g.weak = weak;
@@ -928,7 +941,8 @@ impl Cache {
         let opened = std::panic::catch_unwind(|| {
             let budget = Budget { ram: dfv_engine::budget::ram_for_an_open(), workers: quarter };
             if raw == Raw::No {
-                return Store::open_held(path, budget).ok();
+                let room = canvas.geom(0, 0).room();
+                return Store::open_shown(path, budget, How::default(), Arc::new(move || room)).ok();
             }
             let store = opener::raw_preview(path, budget)?;
             let known = opener::sensor(path, (store.header().width, store.header().height));
@@ -958,13 +972,14 @@ impl Cache {
         // P4-11: never above the size cap (a key that may never come is not
         // worth gigabytes and seconds of CPU; such a picture shows a coarse
         // look at once anyway).
-        if too_big(h.width, h.height) || h.top > 0 {
+        let (w, h_) = h.held_size();
+        if too_big(w, h_) || h.top > 0 {
             self.lock().stats.size_skipped += 1;
             return;
         }
         // Its levels count only when they are built with it (above 100 MP, P4-6).
         let held_levels = if super::bands::eager(h.width, h.height) { h.deepest as u32 } else { 0 };
-        let need = picture_bytes(h.width, h.height, held_levels) + view_bytes(canvas);
+        let need = bytes_of(h, held_levels) + view_bytes(canvas);
         {
             let mut g = self.lock();
             if g.gen != gen {
@@ -1384,13 +1399,16 @@ mod tests {
     /// The worker's own pass over a folder of HEIC files, no window: only
     /// the file ahead is opened and kept; on a weak PC's one step too.
     #[test]
-    #[cfg_attr(not(windows), ignore = "HEIC comes there with F11")]
     fn a_pass_takes_the_heic_ahead_and_no_other() {
         let data = std::env::var_os("DFV_BENCH_DATA").map(PathBuf::from);
         let data = data.unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../dfv-bench-data"));
         let photo = data.join("corpus/open/photo_heic/photo.heic");
         if !photo.is_file() {
             eprintln!("photo.heic not in the corpus: skipped");
+            return;
+        }
+        if !dfv_engine::small::heif_ready() {
+            eprintln!("nothing here decodes HEVC: skipped");
             return;
         }
         let dir = std::env::temp_dir().join(format!("dfv-ahead-{}", std::process::id()));

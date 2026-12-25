@@ -466,6 +466,7 @@ impl App {
             }
         }
         self.complete = true;
+        self.regions.stop();
         self.hit_after = Some((old, Some(here), step, token));
         self.win.post(Msg::Hit);
         self.new_picture();
@@ -486,6 +487,8 @@ impl App {
             return;
         }
         self.opener.set_held(self.held_bytes());
+        // (Its frame may have been drawn for a window of another size.)
+        self.want_sharp();
         if let Some(p) = &self.picture {
             let h = p.store.header();
             self.win.title(&title(Some(&h.path)));
@@ -496,7 +499,7 @@ impl App {
         self.refresh_chrome(false);
         let from = self.paging_from.clone();
         if let (Some(o), Some(op), Some(from)) = (old.filter(|o| o.store.header().top == 0), old_path, from) {
-            let bytes = cache::picture_bytes(o.store.header().width, o.store.header().height, o.levels.as_ref().map_or(0, |l| if l.wanted() { l.deepest } else { 0 }));
+            let bytes = cache::bytes_of(o.store.header(), o.levels.as_ref().map_or(0, |l| if l.wanted() { l.deepest } else { 0 }));
             let entry = cache::Entry {
                 path: op,
                 stamp: o.stamp,
@@ -689,8 +692,7 @@ impl App {
     /// Bytes the picture on screen holds: its frame and its levels.
     pub(super) fn held_bytes(&self) -> u64 {
         let Some(p) = &self.picture else { return 0 };
-        let h = p.store.header();
-        let mut n = h.width as u64 * h.height as u64 * 3;
+        let mut n = cache::bytes_of(p.store.header(), 0);
         if let Some(l) = &p.levels {
             // Only what they hold: nothing until wanted (P4-6).
             n += l.bytes();
@@ -704,6 +706,7 @@ impl App {
         if let Some(b) = &old.builder {
             b.stop();
         }
+        self.regions.stop();
         self.opener.retire(&old.store);
     }
 

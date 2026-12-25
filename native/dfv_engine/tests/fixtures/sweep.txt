@@ -304,6 +304,9 @@
 0 0 82c1882d520f3534 = jpeg 581e27ae hdr_icc_out_of_order.jpg
 0 0 82c1882d520f3534 = jpeg 7d46e135 hdr_jfif_unit0_72.jpg
 0 0 82c1882d520f3534 = jpeg d52e177e hdr_jfif_unit2_118.jpg
+0 0 dda76c6ba8b49abf = heif cb2667ad heic_deep.heic
+0 0 78585c5b34bc8a05 = heif 308362c4 heic_plain.heic
+0 0 0e1ce3be08e2c167 = heif 308362c4 heic_tiles.heic
 0 0 540361aa20ad6ff5 = ico af20bf0c ico_1bit.ico
 0 0 0f9d7c16743f1b59 = ico af20bf0c ico_24bit.ico
 0 0 9cfe215867c598e5 = ico af20bf0c ico_4bit.ico

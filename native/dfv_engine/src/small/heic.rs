@@ -1,13 +1,14 @@
 //! HEIC decoded by this engine with an HEVC decoder (PHASE5_DESIGN 4.2,
 //! P5-2b): the coded pictures of the file (the tiles of a `grid`, or one
-//! `hvc1`) go to a few decoders at once (`hevc_decoder`: Windows' own,
-//! `mf.rs`; elsewhere `soft_hevc.rs`), and what comes back is turned into RGB
-//! (`nv12.rs`) straight into the picture's own rows.
+//! `hvc1`) go to a few decoders at once (`hevc_decoder.rs` says whose), and what
+//! comes back is turned into RGB (`nv12.rs`) straight into the picture's own
+//! rows.
 //!
 //! [`plan`] says from the file's boxes whether a picture can be read so; it
 //! is asked only for a file whose picture `heif::heic_facts` foresees. What
-//! it does not take, and any failure of [`Picture::decode`], is the system's
-//! HEIF codec's to read, whole (`heif::HeicWhole`).
+//! it does not take, and any failure of [`Picture::decode`], is another
+//! decoder's or the system's HEIF codec's to read (`heif::HeicWhole`); what no
+//! codec of the system reads is `heic_any.rs`'s.
 //!
 //! **No seams.** A pixel at a tile's edge is made from chroma samples of the
 //! tile beside it, so a tile is turned into RGB when it and every tile
@@ -25,8 +26,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use super::hevc::{self, Sps};
-use super::heif::{Failed, Nv12};
-use super::hevc_decoder::{with_session, Decoder, Session};
+use super::heif::{Coded, Failed, Nv12};
+use super::hevc_decoder::{with_session, Decoder, Format, Road, Session};
 use super::nv12::{blend, Look, Matrix, Rounding, Siting};
 use super::place::{crop_start, Canvas, Place};
 use crate::isobmff::{Heif, Nclx, Property};
@@ -51,7 +52,7 @@ pub(crate) struct Picture {
     data: Vec<Vec<(usize, usize)>>,
 }
 
-const START: [u8; 4] = [0, 0, 0, 1];
+pub(super) const START: [u8; 4] = [0, 0, 0, 1];
 
 /// The picture of `file`'s primary item, when this engine can decode it:
 /// 8-bit 4:2:0 throughout, one set of parameters for all tiles, a matrix
@@ -63,7 +64,8 @@ const START: [u8; 4] = [0, 0, 0, 1];
 /// shifts by half a sample; a mirror before a turn, which it applies after it;
 /// and a grid's tile with a crop, turn or mirror of its own, which it applies
 /// and nothing here does (the primary item's own are done in [`Place`]).
-pub(crate) fn plan(file: &Heif) -> Option<Picture> {
+/// `profile`: something else than its boxes tells of one.
+pub(crate) fn plan(file: &Heif, profile: bool) -> Option<Picture> {
     let item = file.primary_item()?;
     let (tiles, grid, coded) = if item.kind == *b"grid" {
         let g = file.grid(item.id).ok()??;
@@ -137,7 +139,7 @@ pub(crate) fn plan(file: &Heif) -> Option<Picture> {
         tile: (tw, th),
         coded,
         place,
-        look: look(file.nclx(item.id), &sps, file.icc(item.id).is_some(), item.kind == *b"grid")?,
+        look: look(file.nclx(item.id), &sps, profile || file.icc(item.id).is_some(), item.kind == *b"grid")?,
         head,
         length_size: config.length_size as usize,
         data,
@@ -203,22 +205,20 @@ fn look(nclx: Option<Nclx>, sps: &Sps, profile: bool, grid: bool) -> Option<Look
 #[derive(Debug)]
 pub(crate) enum Stopped {
     Cancelled,
-    /// The system's HEIF codec is to read the file instead.
+    /// Somebody else is to read the file instead.
     Failed(Failed),
 }
 
-/// How many decoders a picture of `tiles` tiles gets from `workers` threads,
-/// and the threads of its own each has (0: Windows' choice).
-fn decoders(workers: usize, tiles: usize) -> (usize, u32) {
+/// How many decoders a picture of `tiles` tiles gets from `workers` threads, of
+/// which more than `most` gain nothing (`Road::most_decoders`), and the threads
+/// of its own each has (0: Windows' choice).
+pub(super) fn decoders(workers: usize, tiles: usize, most: usize) -> (usize, u32) {
     if tiles == 1 {
         return (1, 0);
     }
-    let n = workers.clamp(1, MOST_DECODERS);
+    let n = workers.clamp(1, most);
     (n.min(tiles), if workers > n { 2 } else { 1 })
 }
-
-/// More decoders than this gain nothing (measured on photo.heic, 32 CPUs).
-const MOST_DECODERS: usize = 8;
 
 impl Picture {
     /// The upright picture's size.
@@ -226,17 +226,23 @@ impl Picture {
         self.place.size
     }
 
-    /// Decode the picture of the file `data` into `out` (its rows packed),
-    /// on at most `workers` threads, telling `rows` as rows from the top are
-    /// done. On a failure `out` holds anything.
-    pub(crate) fn decode(&self, data: &[u8], out: &mut [u8], cancel: &AtomicI32, workers: usize, rows: &dyn RowsDone) -> Result<(), Stopped> {
+    /// What `road` takes for it with `workers` threads (`Road::holds`).
+    pub(crate) fn holds(&self, road: Road, workers: usize) -> u64 {
+        let shown = self.tile.0 as u64 * self.tile.1 as u64;
+        road.holds(hevc::coded_pixels(&self.head).map_or(shown, |n| n.max(shown)), Format::PLAIN, workers.clamp(1, self.data.len()))
+    }
+
+    /// Decode the picture of the file `data` by `road` into `out` (its rows
+    /// packed), on at most `workers` threads, telling `rows` as rows from the top
+    /// are done. On a failure `out` holds anything.
+    pub(crate) fn decode(&self, road: Road, data: &[u8], out: &mut [u8], cancel: &AtomicI32, workers: usize, rows: &dyn RowsDone) -> Result<(), Stopped> {
         let (w, h) = self.place.size;
         if out.len() != w * h * 3 {
             return Err(Stopped::Failed(Failed::NotPorted("the frame and the picture differ in size".to_string())));
         }
         let job = Job::new(self, data, out, cancel, rows);
-        let (n, threads) = decoders(workers, self.data.len());
-        let ran = with_session(|session| spread(n, n, |_| job.work(session, threads, workers)));
+        let (n, threads) = decoders(workers, self.data.len(), road.most_decoders());
+        let ran = with_session(road, |session| spread(n, n, |_| job.work(session, threads, workers)));
         if job.cancelled() {
             return Err(Stopped::Cancelled);
         }
@@ -394,32 +400,28 @@ impl<'a> Job<'a> {
     fn tiles_through(&self, session: &Session, threads: u32, workers: usize) -> Result<(), Failed> {
         let mut decoder: Option<Decoder> = None;
         let mut mine: Vec<usize> = Vec::new();
+        let taken = |i: usize, px: Coded| match px {
+            Coded::Nv12(px) => self.decoded(i, px, workers),
+            _ => Err(Failed::NotPorted("the HEVC decoder gave a picture of another kind".to_string())),
+        };
         while !self.stop.load(Ordering::Acquire) && !self.cancelled() {
             let Some(&i) = self.order.get(self.next.fetch_add(1, Ordering::Relaxed)) else { break };
             let d = match &mut decoder {
                 Some(d) => d,
                 // SAFETY: a thread of the session (`with_session`).
-                none => none.insert(unsafe { session.decoder(self.p.tile.0 as u32, self.p.tile.1 as u32, threads) }?),
+                none => none.insert(unsafe { session.decoder((self.p.tile.0 as u32, self.p.tile.1 as u32), Format::PLAIN, threads) }?),
             };
             mine.push(i);
-            let coded = self.coded(i);
-            let nals = annex_b(&coded, self.p.length_size, &self.p.head)?;
+            let coded = joined(self.data, &self.p.data[i])?;
+            let nals = nal_units(&coded, self.p.length_size)?;
             // SAFETY: as above.
-            unsafe { d.give(&nals, &mut |k, px| self.decoded(mine[k], px, workers)) }?;
+            unsafe { d.give(&self.p.head, &nals, &mut |k, px| taken(mine[k], px)) }?;
         }
         if let Some(d) = decoder.as_mut().filter(|_| !self.stop.load(Ordering::Acquire) && !self.cancelled()) {
             // SAFETY: as above.
-            unsafe { d.finish(&mut |k, px| self.decoded(mine[k], px, workers)) }?;
+            unsafe { d.finish(&mut |k, px| taken(mine[k], px)) }?;
         }
         Ok(())
-    }
-
-    /// Tile `i`'s data (`item_ranges` checked where it lies).
-    fn coded(&self, i: usize) -> Cow<'a, [u8]> {
-        match &self.p.data[i][..] {
-            &[(from, to)] => Cow::Borrowed(&self.data[from..to]),
-            parts => Cow::Owned(parts.iter().flat_map(|&(from, to)| &self.data[from..to]).copied().collect()),
-        }
     }
 
     /// Tile `i` is decoded: `px` is read before the decoder writes the next.
@@ -566,23 +568,33 @@ fn neighbours((cols, rows): (usize, usize), i: usize) -> impl Iterator<Item = us
     near(r, rows).flat_map(move |r| near(c, cols).map(move |c| r * cols + c))
 }
 
-/// A coded picture as a decoder takes it: the parameter sets `head`, then
-/// each NAL unit of `data` with a start code in place of its length.
-fn annex_b<'d>(data: &'d [u8], length_size: usize, head: &'d [u8]) -> Result<Vec<&'d [u8]>, Failed> {
-    let mut parts = vec![head];
+/// The `pieces` of `file` (`item_ranges` checked where they lie) in one.
+pub(super) fn joined<'d>(file: &'d [u8], pieces: &[(usize, usize)]) -> Result<Cow<'d, [u8]>, Failed> {
+    if let &[(from, to)] = pieces {
+        return Ok(Cow::Borrowed(&file[from..to]));
+    }
+    let mut all = Vec::new();
+    all.try_reserve_exact(pieces.iter().map(|(from, to)| to - from).sum()).map_err(|_| Failed::Memory)?;
+    pieces.iter().for_each(|&(from, to)| all.extend_from_slice(&file[from..to]));
+    Ok(Cow::Owned(all))
+}
+
+/// The NAL units of a coded picture's `data`, each behind its length.
+pub(super) fn nal_units(data: &[u8], length_size: usize) -> Result<Vec<&[u8]>, Failed> {
+    let mut nals = Vec::new();
     let mut rest = data;
     while !rest.is_empty() {
         let cut = || Failed::NotPorted("a tile's data is cut short".to_string());
         let (len, more) = rest.split_at_checked(length_size).ok_or_else(cut)?;
         let len = len.iter().fold(0usize, |n, &b| n << 8 | usize::from(b));
         let (nal, more) = more.split_at_checked(len).filter(|(n, _)| n.len() > 2).ok_or_else(cut)?;
-        parts.extend([&START, nal]);
+        nals.push(nal);
         rest = more;
     }
-    if parts.len() == 1 {
+    if nals.is_empty() {
         return Err(Failed::NotPorted("a tile has no data".to_string()));
     }
-    Ok(parts)
+    Ok(nals)
 }
 
 #[cfg(test)]
@@ -612,14 +624,14 @@ mod tests {
     }
 
     #[test]
-    fn length_prefixes_become_start_codes() {
-        let head = [9u8; 3];
+    fn nal_units_lie_behind_their_lengths() {
         let data = [0, 0, 0, 3, 1, 2, 3, 0, 0, 0, 4, 5, 6, 7, 8];
-        let parts = annex_b(&data, 4, &head).unwrap();
-        assert_eq!(parts.concat(), [9, 9, 9, 0, 0, 0, 1, 1, 2, 3, 0, 0, 0, 1, 5, 6, 7, 8]);
-        assert_eq!(annex_b(&[3, 1, 2, 3], 1, &head).unwrap().len(), 3);
+        assert_eq!(nal_units(&data, 4).unwrap(), [&[1, 2, 3][..], &[5, 6, 7, 8]]);
+        assert_eq!(nal_units(&[3, 1, 2, 3], 1).unwrap(), [[1, 2, 3]]);
+        assert_eq!(joined(&data, &[(4, 7), (11, 13)]).unwrap()[..], [1, 2, 3, 5, 6]);
+        assert!(matches!(joined(&data, &[(4, 7)]).unwrap(), Cow::Borrowed([1, 2, 3])));
         for bad in [&data[..14], &data[..10], &data[..0], &[0, 0, 0, 0], &[0, 0, 0, 1, 7], &[255, 255, 255, 255, 1, 2, 3]] {
-            assert!(annex_b(bad, 4, &head).is_err(), "{bad:?}");
+            assert!(nal_units(bad, 4).is_err(), "{bad:?}");
         }
     }
 
@@ -698,12 +710,13 @@ mod tests {
 
     #[test]
     fn decoders_follow_the_workers() {
-        assert_eq!(decoders(28, 77), (MOST_DECODERS, 2));
-        assert_eq!(decoders(28, 3), (3, 2));
-        assert_eq!(decoders(7, 77), (7, 1), "a prefetch's quarter of the workers");
-        assert_eq!(decoders(2, 77), (2, 1));
-        assert_eq!(decoders(0, 77), (1, 1));
-        assert_eq!(decoders(28, 1), (1, 0));
+        assert_eq!(decoders(28, 77, 8), (8, 2));
+        assert_eq!(decoders(28, 77, usize::MAX), (28, 1));
+        assert_eq!(decoders(28, 3, 8), (3, 2));
+        assert_eq!(decoders(7, 77, 8), (7, 1), "a prefetch's quarter of the workers");
+        assert_eq!(decoders(2, 77, 8), (2, 1));
+        assert_eq!(decoders(0, 77, 8), (1, 1));
+        assert_eq!(decoders(28, 1, 8), (1, 0));
     }
 
     /// The rows told of, checked to be final when they are.

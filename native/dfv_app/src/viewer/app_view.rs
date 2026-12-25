@@ -8,6 +8,7 @@ use std::time::Instant;
 use dfv_engine::Frame;
 
 use super::bands::Levels;
+use super::drawn::OnFrame;
 use super::os::{self, Msg};
 use super::render::{BackBuffer, Layout, Rect, CANVAS, WINDOW};
 use super::tools::slot::News;
@@ -57,6 +58,7 @@ impl App {
     fn new_buffer(&mut self, blank: bool) -> bool {
         let (w, h) = self.win.client();
         self.layout = self.layout_for(w, h);
+        self.tell_canvas();
         // (One that is there is better than a new one, whose memory comes page by page.)
         let kept = [self.tools.over.take(), self.spare.take()].into_iter().flatten().find(|b| (b.w, b.h) == (w, h));
         self.buf = kept.or_else(|| BackBuffer::new(w, h));
@@ -119,7 +121,7 @@ impl App {
     pub(super) fn geom(&self) -> Option<Geom> {
         let h = self.picture.as_ref()?.store.header();
         let c = self.layout.canvas;
-        Some(Geom { w: h.width, h: h.height, cw: c.w.max(0) as f64, ch: c.h.max(0) as f64, s: self.dpi() as f64 / 96.0 })
+        Some(super::cache::Canvas { w: c.w, h: c.h, dpi: self.dpi() }.geom_of(h))
     }
 
     /// The level the view draws from (`level_for`): the stored level where
@@ -177,6 +179,9 @@ impl App {
             return;
         }
         self.want_levels_for(k);
+        if self.render_sharp(todo, cols, drawn, whole) {
+            return;
+        }
         // A picture held reduced (P4-13): levels finer than `top` come from
         // level 0 read again (a region), else the held level stands in.
         let top = self.picture.as_ref().map_or(0, |p| p.store.header().top as u32);
@@ -243,9 +248,9 @@ impl App {
             // A picture shown from its file's mapping lets go of the rows
             // drawn (PHASE4_DESIGN 6.1, `render::draw_from_level0`).
             let frame: &Frame = &p.frame;
-            let v = self.view.at_level(k);
-            let workers = dfv_engine::work::draw_workers(left, cols_c, self.view.zoom);
-            render::draw_from_level0(frame, status, k - top, &v, buf.pixels(), stride, canvas, cols, todo_0, drawn, workers, screen);
+            let on = OnFrame::new(header, &self.view, (canvas.w.max(0) as f64, canvas.h.max(0) as f64));
+            let workers = dfv_engine::work::draw_workers(left, cols_c, on.zoom);
+            render::draw_from_level0(frame, status, on.halved, &on.view, buf.pixels(), stride, canvas, cols, todo_0, drawn, workers, screen);
         }
         // Rows whose picture rows are not in yet: the preview underneath
         // (`_paint_image` 613-616), until the load ends. It holds sRGB
@@ -413,6 +418,9 @@ impl App {
 
     /// A region asked for is in (P4-13): the canvas is drawn again from it.
     pub(super) fn on_region(&mut self) -> bool {
+        if self.picture.as_ref().is_some_and(|p| p.store.header().sizeless.is_some()) {
+            return self.on_sharp();
+        }
         if !self.regions.take_done() || !self.frame_made || self.picture.is_none() {
             return false;
         }
@@ -850,6 +858,7 @@ impl App {
             // The load has ended: whatever could be drawn is drawn.
             self.complete = true;
         }
+        self.want_sharp();
     }
 
     /// Look for new rows until the load ends. (Once it has ended nothing would
@@ -1014,7 +1023,7 @@ impl App {
         if !self.frame_made {
             #[cfg(any(test, not(windows)))]
             if let (Some(f), (w @ 1.., h @ 1..)) = (&self.first, self.win.client()) {
-                f.aim(first::Target::new(w, h, self.dpi()));
+                f.aim(self.opener, first::Target::new(w, h, self.dpi()));
             }
             return false;
         }

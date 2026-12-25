@@ -1,6 +1,7 @@
 //! HEIC (PHASE5_DESIGN 4.1, 4.2, P5-2 and P5-2b): the boxes `isobmff.rs`
-//! reads, the header at open, and the pixels at load: the engine's own from
-//! Windows' HEVC decoder (`small/heic.rs`), or Windows' HEIF codec's.
+//! reads, the header at open, and the pixels at load: the engine's own
+//! (`small/heic.rs`), or Windows' HEIF codec's. Files of every other sort are in
+//! `heic_kinds.rs`.
 //!
 //! - photo.heic from the bench corpus (a grid of 77 tiles of 512 x 512, no
 //!   `colr`) and the same file with libvips' Display P3 profile put in a
@@ -16,8 +17,8 @@
 //!   only what Windows' codec is known to give.
 //! - A picture over the memory: Python's TooBig, at open, before Windows'
 //!   codec is asked.
-//! - Where the system can't read HEIC yet (P6-S4): the header all the same, and
-//!   a refusal in words for the pixels.
+//! - Where nobody on the system decodes HEVC (P6-S4): the header all the same,
+//!   and a refusal in words for the pixels.
 //!
 //! What needs Windows' codec runs on Windows only; the rest runs everywhere.
 //!
@@ -30,11 +31,14 @@ use std::path::PathBuf;
 
 use common::fixture;
 use dfv_engine::isobmff::{Heif, Property};
+#[cfg(windows)]
+use dfv_engine::small::heif::heic_own;
 use dfv_engine::small::heif::{heic_facts, HeicFacts};
+use dfv_engine::small::hevc_decoder::{roads, Format};
 use dfv_engine::small::heif_ready;
 use dfv_engine::{messages, Budget, ErrorKind, Store};
 #[cfg(windows)]
-use dfv_engine::{small::{heif::heic_own, wic}, Look};
+use dfv_engine::{small::wic, Look};
 
 fn corpus_heic() -> Option<PathBuf> {
     let data = std::env::var_os("DFV_BENCH_DATA")
@@ -242,7 +246,8 @@ fn photo_heic_with_a_display_p3_profile() {
         let store = Store::open(path, fixture::PLENTY).unwrap();
         let hd = store.header();
         assert_eq!((hd.width, hd.height, hd.turn, hd.bits, hd.grey), (5202, 3464, 1, 8, false));
-        assert_eq!(hd.how, if cfg!(windows) { "HEIC via Windows codecs" } else { "HEIC, its header only" });
+        let nobody = roads(&[Format::PLAIN]).is_empty();
+        assert_eq!(hd.how, if cfg!(target_os = "macos") { "HEIC via ImageIO" } else if nobody { "HEIC, its header only" } else { "HEIC" });
         assert_eq!(hd.icc.as_ref(), icc);
         assert_eq!(hd.ppi, None);
     }
@@ -383,7 +388,7 @@ fn photo_heic_is_the_engines_own() {
         return;
     };
     let data = fs::read(&path).unwrap();
-    let own = |data: &[u8], workers: usize| heic_own(data, workers).expect("the engine's own").unwrap();
+    let own = |data: &[u8], workers: usize| heic_own(data, workers, false).expect("the engine's own").unwrap();
     let (w, h, px) = own(&data, 8);
     assert_eq!((w, h), (5202, 3464));
     within_the_marks(&px, &windows(&data), "photo.heic");
@@ -409,7 +414,7 @@ fn photo_heic_is_the_engines_own() {
     // turn, a curve that is not sRGB's without a profile, a matrix of none.
     let left = |file: &[u8], what: &str| {
         assert!(heic_facts(&Heif::parse(file).unwrap()).is_some(), "{what}: foreseen all the same");
-        assert!(heic_own(file, 8).is_none(), "{what}");
+        assert!(heic_own(file, 8, false).is_none(), "{what}");
     };
     let nclx = |t: u8, m: u8| bx(b"colr", &[b"nclx".as_slice(), &[0, 1, 0, t, 0, m, 0x80]].concat());
     for props in [vec![clap(5000, 3000)], vec![bx(b"imir", &[0]), bx(b"irot", &[1])], vec![nclx(1, 6)], vec![nclx(13, 0)]] {
@@ -537,17 +542,61 @@ fn the_boxes_foresee_only_what_windows_is_known_to_give() {
     assert_eq!(facts(&[(hvcc(1, 8), true)], false), None);
 }
 
-/// P6-S4: what a system can't decode yet it tells of all the same, as far as
-/// the boxes say it, and refuses in one plain sentence.
+/// The means of red, green and blue, and FNV-1a of the RGB, from Windows' decoder and
+/// this engine (2026-12-24): photo.heic, and the samples of bench/make_heic10_samples.py,
+/// 10 bits in Display P3 and in PQ.
+const KNOWN: [(&str, [f64; 3], u64); 4] = [
+    ("corpus/open/photo_heic/photo", [83.5536, 80.5783, 78.5412], 0x39f8_b800_e97c_c07e),
+    ("heic10/p3_10bit", [80.1655, 77.7236, 78.2137], 0x4970_9bd1_17e4_da2b),
+    ("heic10/p3_10bit_grid", [79.5426, 78.8409, 77.9402], 0xb1b2_3330_2ab0_194e),
+    ("heic10/pq_10bit", [81.4122, 76.6003, 77.3177], 0xd6b6_d842_a447_c31b),
+];
+
+/// Windows' decoder and the bundled one give the same samples, so the pixels are
+/// the same to the bit. Not so the system's libheif: with Ubuntu 24.04's libde265
+/// (1.0.15) 63,013 of photo.heic's 18 million pixels are others (2026-12-24: 99 by more
+/// than 2 levels, at most 7), and the PQ sample's means are 0.06 off; and ImageIO on macOS has ways of its own. There only the
+/// whole is held to it.
 #[test]
-fn where_heic_is_not_read_yet_the_header_is_told_and_the_pixels_refused_in_words() {
+fn the_same_on_every_system() {
+    let data = std::env::var_os("DFV_BENCH_DATA").map(PathBuf::from);
+    let data = data.unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../dfv-bench-data"));
+    for (name, means, hash) in KNOWN {
+        let path = data.join(format!("{name}.heic"));
+        if !path.is_file() || !heif_ready() {
+            eprintln!("{name}: not there, or nobody decodes it: skipped");
+            continue;
+        }
+        let (store, px, _) = fixture::load(&path, fixture::PLENTY).unwrap();
+        let bits = store.header().bits;
+        assert_eq!(bits, if name.contains("10") { 10 } else { 8 }, "{name}");
+        let got = [0, 1, 2].map(|c| px.iter().skip(c).step_by(3).map(|&v| f64::from(v)).sum::<f64>() / (px.len() / 3) as f64);
+        let off = got.iter().zip(means).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        #[cfg(target_os = "linux")]
+        let exact = roads(&[Format::PLAIN])[0] != dfv_engine::small::hevc_decoder::Road::Libheif;
+        #[cfg(not(target_os = "linux"))]
+        let exact = !cfg!(target_os = "macos");
+        eprintln!("{name}: {got:?}, off by {off:.4}");
+        if exact {
+            let is = px.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+            assert_eq!(is, hash, "{name}: {is:016x}");
+        } else {
+            assert!(off < if cfg!(target_os = "macos") { 1.0 } else { 0.1 }, "{name}: {got:?} {means:?}");
+        }
+    }
+}
+
+/// P6-S4: what a system can't decode it tells of all the same, as far as
+/// the boxes say it, and refuses in one plain sentence.
+#[cfg(target_os = "linux")]
+#[test]
+fn where_nobody_decodes_heic_the_header_is_told_and_the_pixels_refused_in_words() {
     if heif_ready() {
         return;
     }
     let refused = |e: dfv_engine::Error| {
         assert!(e.kind == ErrorKind::Unreadable && e.final_, "{e:?}");
-        assert!(e.reason.contains(messages::DROPPED_WORDS) && e.reason.contains("HEIC pictures on"), "{e:?}");
-        assert!(!e.reason.contains('\n'), "{e:?}");
+        assert_eq!(e.reason, messages::HEIC_NEEDS_LIBHEIF);
     };
     let path = temp("told.heic");
     fs::write(&path, small_heif(&[(ispe(64, 48), false), (hvcc(1, 8), true), (bx(b"irot", &[1]), true)], false)).unwrap();

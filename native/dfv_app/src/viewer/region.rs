@@ -3,12 +3,15 @@
 //! from the file on a thread of its own (`dfv-region`), kept (one region at
 //! a time), and drawn from as level 0 is (halved on the fly for a level
 //! between 0 and `top`). Until it is in, the held level stands in, as
-//! Python shows it at every zoom.
+//! Python shows it at every zoom. A picture without pixels goes the same way:
+//! the part of it that is seen is drawn at the very zoom (`drawn.rs`, P6-F19).
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 
-use dfv_engine::{RegionReader, Store};
+use dfv_engine::sizeless::same;
+use dfv_engine::{Budget, RegionReader, Store};
 
 use super::os::{Msg, Win};
 use super::render::Rect;
@@ -21,7 +24,8 @@ pub const REGION_MAX: u64 = 128 << 20;
 /// Regions read so far (the test pipe's `region_reads`).
 pub static READS: AtomicU64 = AtomicU64::new(0);
 
-/// Columns `x0..x1`, rows `y0..y1` of level 0.
+/// Columns `x0..x1`, rows `y0..y1` of level 0, or of a picture without pixels as
+/// large as it is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
     pub x0: u32,
@@ -68,11 +72,15 @@ pub fn wanted(v: &View, canvas: Rect, w: u32, h: u32, top: u32) -> Option<(Span,
 /// A region read.
 pub struct Have {
     pub span: Span,
+    /// How many times its own size the picture is there: 1, or a drawing's.
+    pub scale: f64,
     pub rgb: Arc<Vec<u8>>,
+    /// How long it took to be read or drawn.
+    pub ms: f64,
 }
 
 impl Have {
-    /// The pixel at level-0 (`x`, `y`), when the region holds it.
+    /// The pixel at (`x`, `y`) of level 0 or of the drawing, when the region holds it.
     pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 3]> {
         let s = &self.span;
         if !(s.x0..s.x1).contains(&x) || !(s.y0..s.y1).contains(&y) {
@@ -83,8 +91,11 @@ impl Have {
     }
 }
 
-/// What a `dfv-region` thread hands back: (picture token, span, pixels).
-type Done = (u64, Span, Result<Vec<u8>, String>);
+/// What a `dfv-region` thread hands back: what told it to stop, and the pixels.
+type Done = (Arc<AtomicI32>, Result<Have, String>);
+
+/// What is being read: the scale, the span, and what tells it to stop.
+type Asked = (f64, Span, Arc<AtomicI32>);
 
 /// The regions of the picture on screen.
 #[derive(Default)]
@@ -94,8 +105,17 @@ pub struct Regions {
     /// The picture's reader can't read a region: the held level is shown.
     cant: Arc<AtomicBool>,
     pub have: Option<Have>,
-    asked: Option<(Span, Arc<AtomicI32>)>,
+    asked: Option<Asked>,
+    /// Drawings are drawn one after the other: one told to stop has let go of its
+    /// memory before the next takes its own.
+    turn: Arc<Mutex<()>>,
+    /// What couldn't be drawn, at which scale: the last two, since a view is asked
+    /// for with more around it, and then without.
+    undrawn: Option<(f64, [Option<Span>; 2])>,
     done: Arc<Mutex<Option<Done>>>,
+    /// The memory there is for a drawing, in place of the PC's.
+    #[cfg(test)]
+    pub ram: Option<u64>,
     /// The last region read failed (it is not asked for again until the view moves).
     pub failed: Option<String>,
 }
@@ -104,11 +124,28 @@ impl Regions {
     /// Forget everything of another picture.
     fn picture(&mut self, token: u64) {
         if self.token != token {
-            if let Some((_, c)) = self.asked.take() {
-                c.store(1, Ordering::Release);
-            }
-            *self = Regions { token, ..Regions::default() };
+            self.stop();
+            *self = Regions { token, turn: self.turn.clone(), ..Regions::default() };
         }
+    }
+
+    /// Whatever is being read stops, and what there is goes.
+    pub fn stop(&mut self) {
+        if let Some((.., c)) = self.asked.take() {
+            c.store(1, Ordering::Release);
+        }
+        self.have = None;
+        self.undrawn = None;
+    }
+
+    /// The region there is of picture `token`.
+    pub fn of(&self, token: u64) -> Option<&Have> {
+        self.have.as_ref().filter(|_| self.token == token)
+    }
+
+    /// Whether `span` was asked for at this scale, and couldn't be drawn.
+    pub fn cant_draw(&self, scale: f64, span: Span) -> bool {
+        self.undrawn.is_some_and(|(s, u)| same(s, scale) && u.contains(&Some(span)))
     }
 
     /// The picture (its token) the regions are of.
@@ -128,24 +165,22 @@ impl Regions {
         self.have.as_ref().filter(|h| h.span.covers(need))
     }
 
-    /// Take a finished read in: true when a new region came.
+    /// Take a finished read in: true when a new region came. (One that isn't waited
+    /// for any more is let go.)
     pub fn take_done(&mut self) -> bool {
         let done = self.done.lock().unwrap_or_else(|p| p.into_inner()).take();
-        let Some((token, span, got)) = done else { return false };
-        if token != self.token {
-            return false;
-        }
-        if self.asked.as_ref().is_some_and(|(s, _)| *s == span) {
-            self.asked = None;
-        }
+        let Some((of, got)) = done else { return false };
+        let Some((scale, span, _)) = self.asked.take_if(|(.., c)| Arc::ptr_eq(c, &of)) else { return false };
         match got {
-            Ok(rgb) => {
-                self.have = Some(Have { span, rgb: Arc::new(rgb) });
+            Ok(have) => {
+                self.have = Some(have);
                 self.failed = None;
                 true
             }
             Err(e) => {
                 self.failed = Some(e);
+                let last = self.undrawn.filter(|(s, _)| same(*s, scale)).and_then(|(_, [last, _])| last);
+                self.undrawn = Some((scale, [Some(span), last]));
                 false
             }
         }
@@ -155,43 +190,90 @@ impl Regions {
     /// asked for before is told to stop. `win` is told when it is in (`Msg::Region`).
     pub fn ask(&mut self, token: u64, store: &Arc<Store>, span: Span, win: Win) {
         self.picture(token);
-        if self.cant() || self.asked.as_ref().is_some_and(|(s, _)| s.covers(&span)) {
+        if self.cant() || self.asked.as_ref().is_some_and(|(_, s, _)| s.covers(&span)) {
             return;
         }
-        if let Some((_, c)) = self.asked.take() {
-            c.store(1, Ordering::Release);
-        }
         // The last region goes now: the new one takes its place.
-        self.have = None;
-        let cancel = Arc::new(AtomicI32::new(0));
-        self.asked = Some((span, cancel.clone()));
-        let (reader, cant, done, store) = (self.reader.clone(), self.cant.clone(), self.done.clone(), store.clone());
-        let spawned = std::thread::Builder::new().name("dfv-region".into()).spawn(move || {
-            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let r = {
-                    let mut slot = reader.lock().unwrap_or_else(|p| p.into_inner());
-                    if slot.is_none() {
-                        match store.region_reader() {
-                            Ok(r) => *slot = Some(Arc::new(r)),
-                            Err(e) => {
-                                cant.store(true, Ordering::Release);
-                                return Err(e.reason);
-                            }
+        self.stop();
+        let (reader, cant, store) = (self.reader.clone(), self.cant.clone(), store.clone());
+        self.start(1.0, span, win, move |cancel| {
+            let r = {
+                let mut slot = reader.lock().unwrap_or_else(|p| p.into_inner());
+                if slot.is_none() {
+                    match store.region_reader() {
+                        Ok(r) => *slot = Some(Arc::new(r)),
+                        Err(e) => {
+                            cant.store(true, Ordering::Release);
+                            return Err(e.reason);
                         }
                     }
-                    slot.clone().expect("made just above")
-                };
-                if cancel.load(Ordering::Acquire) != 0 {
-                    return Err("cancelled".into());
                 }
-                READS.fetch_add(1, Ordering::Relaxed);
-                r.read(span.x0, span.y0, span.x1, span.y1, &cancel, dfv_engine::worker_count()).map_err(|e| e.reason)
-            }))
-            .unwrap_or_else(|_| Err("the region's reader failed".into()));
+                slot.clone().expect("made just above")
+            };
+            if cancel.load(Ordering::Acquire) != 0 {
+                return Err("cancelled".into());
+            }
+            READS.fetch_add(1, Ordering::Relaxed);
+            r.read(span.x0, span.y0, span.x1, span.y1, cancel, dfv_engine::worker_count()).map_err(|e| e.reason)
+        });
+    }
+
+    /// What is being drawn at another scale than this stops; what couldn't be there
+    /// may be asked for again.
+    pub fn only_for(&mut self, scale: f64) {
+        self.undrawn = self.undrawn.filter(|(s, _)| same(*s, scale));
+        if let Some((.., c)) = self.asked.take_if(|(of, ..)| !same(*of, scale)) {
+            c.store(1, Ordering::Release);
+        }
+    }
+
+    /// Have `span` of a picture without pixels drawn `scale` times its size, `need`
+    /// being what is seen of it (unless that is being drawn). Till it is there what
+    /// was drawn last stays.
+    pub fn draw(&mut self, token: u64, store: &Arc<Store>, scale: f64, (need, span): (Span, Span), win: Win) {
+        self.picture(token);
+        let coming = |(of, s, _): &Asked| same(*of, scale) && s.covers(&need);
+        if self.asked.as_ref().is_some_and(coming) || self.cant_draw(scale, span) {
+            return;
+        }
+        if let Some((.., c)) = self.asked.take() {
+            c.store(1, Ordering::Release);
+        }
+        let (turn, store) = (self.turn.clone(), store.clone());
+        #[cfg(test)]
+        let told = self.ram;
+        #[cfg(not(test))]
+        let told = None;
+        self.start(scale, span, win, move |cancel| {
+            let _turn = in_turn(&turn, cancel).ok_or("cancelled")?;
+            let sizeless = store.header().sizeless.as_ref().ok_or("it has pixels")?;
+            READS.fetch_add(1, Ordering::Relaxed);
+            // (A quarter of the threads is the window's, for what is drawn meanwhile.)
+            let all = dfv_engine::worker_count();
+            let budget = Budget { ram: told.unwrap_or_else(dfv_engine::budget::ram_for_an_open), workers: (all - all.div_ceil(4)).max(1) };
+            sizeless.by.draw(scale, [span.x0, span.y0, span.x1, span.y1], budget, cancel).map_err(|e| e.reason)
+        });
+    }
+
+    /// `read` on a thread of its own; then the window is told.
+    fn start(&mut self, scale: f64, span: Span, win: Win, read: impl FnOnce(&AtomicI32) -> Result<Vec<u8>, String> + Send + 'static) {
+        let cancel = Arc::new(AtomicI32::new(0));
+        self.asked = Some((scale, span, cancel.clone()));
+        let done = self.done.clone();
+        let spawned = std::thread::Builder::new().name("dfv-region".into()).spawn(move || {
+            let t = Instant::now();
+            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&cancel)))
+                .unwrap_or_else(|_| Err("the region's reader failed".into()));
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            let got = got.map(|rgb| Have { span, scale, rgb: Arc::new(rgb), ms });
+            let mut done = done.lock().unwrap_or_else(|p| p.into_inner());
+            // (Looked at here: whoever was asked after this one was told to stop finds
+            // its own result in the place for it, not this one over it.)
             if cancel.load(Ordering::Acquire) != 0 {
                 return;
             }
-            *done.lock().unwrap_or_else(|p| p.into_inner()) = Some((token, span, got));
+            *done = Some((cancel, got));
+            drop(done);
             win.post(Msg::Region);
         });
         if spawned.is_err() {
@@ -199,10 +281,28 @@ impl Regions {
         }
     }
 
+    /// What stops the one being read.
+    #[cfg(test)]
+    pub fn stops(&self) -> Option<Arc<AtomicI32>> {
+        self.asked.as_ref().map(|(.., c)| c.clone())
+    }
+
     /// The span being read, if one is.
     pub fn asked(&self) -> Option<Span> {
-        self.asked.as_ref().map(|(s, _)| *s)
+        self.asked.as_ref().map(|(_, s, _)| *s)
     }
+}
+
+/// `turn`, once whoever has it is done; None: told to stop before.
+fn in_turn<'a>(turn: &'a Mutex<()>, cancel: &AtomicI32) -> Option<MutexGuard<'a, ()>> {
+    while cancel.load(Ordering::Acquire) == 0 {
+        match turn.try_lock() {
+            Ok(turn) => return Some(turn),
+            Err(TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+    None
 }
 
 #[cfg(test)]

@@ -57,6 +57,19 @@ pub(crate) fn said_in(src: &dyn Source, main: &Ifd) -> Option<bool> {
     }
 }
 
+/// The same of an EXIF block by itself.
+pub(crate) fn said_by(block: Option<&[u8]>) -> Option<bool> {
+    let block = block?;
+    let main = first_ifd(&block, Layout { little: block.starts_with(b"I"), big: false, first: be_or_le(block)? }).ok()?;
+    said_in(&block, &main)
+}
+
+/// Where a block's first directory is.
+fn be_or_le(block: &[u8]) -> Option<u64> {
+    let at: [u8; 4] = block.get(4..8)?.try_into().ok()?;
+    Some(if block.starts_with(b"I") { u32::from_le_bytes(at) } else { u32::from_be_bytes(at) }.into())
+}
+
 /// Whether the picture's profile is [`PROFILE`].
 pub fn is_of(h: &Header) -> bool {
     h.icc.as_deref() == Some(&PROFILE)
@@ -68,6 +81,7 @@ pub fn is_of_file(path: &Path) -> bool {
     let file = crate::paths::long_path(path);
     let icc = match identify(&file) {
         Ok(Some(Kind::Jpeg)) => Mapped::open(&file, ram_for_an_open(), "JPEG").ok().and_then(|data| read_header(&data).ok()?.facts.icc),
+        Ok(Some(Kind::Heif)) => Mapped::open(&file, ram_for_an_open(), "HEIC").ok().and_then(|data| crate::small::heif::profile_of(&data)),
         Ok(Some(Kind::Tiff)) => crate::tiff::profile_of(&file),
         _ => None,
     };

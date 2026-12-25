@@ -42,6 +42,32 @@ pub struct Geom {
     pub cw: f64,
     pub ch: f64,
     pub s: f64,
+    /// The picture has no pixels of its own: it is shown as large as there is room.
+    pub grows: bool,
+}
+
+impl Geom {
+    /// What there is for a fitted picture: the canvas without the pad.
+    pub fn room(&self) -> (f64, f64) {
+        let pad = FIT_PAD * self.s;
+        (self.cw - 2.0 * pad, self.ch - 2.0 * pad)
+    }
+
+    /// The zoom that fits: `fit_zoom`, or without its end at 100%.
+    pub fn fit(&self) -> f64 {
+        if !self.grows || self.w == 0 || self.h == 0 {
+            return fit_zoom(self.w, self.h, self.cw, self.ch, self.s);
+        }
+        let (w, h) = self.room();
+        (w / self.w as f64).min(h / self.h as f64).max(1e-4)
+    }
+
+    /// `MAX_ZOOM`, or for an icon as much nearer as is worth it.
+    fn most(&self) -> f64 {
+        /// Times the fitted size.
+        const NEARER: f64 = 16.0;
+        if self.grows { MAX_ZOOM.max(self.fit() * NEARER) } else { MAX_ZOOM }
+    }
 }
 
 /// `Canvas.fit_zoom` (509-515): the zoom at which a `w` x `h` picture fits a
@@ -59,10 +85,11 @@ pub fn fit_zoom(w: u32, h: u32, cw: f64, ch: f64, s: f64) -> f64 {
 
 /// `zoom` held to `[min(fit * 0.5, 0.05), MAX_ZOOM]`.
 fn zoom_held(zoom: f64, g: &Geom) -> f64 {
-    (fit_zoom(g.w, g.h, g.cw, g.ch, g.s) * 0.5).min(0.05).max(MAX_ZOOM.min(zoom))
+    (g.fit() * 0.5).min(0.05).max(g.most().min(zoom))
 }
 
 impl View {
+    #[cfg(test)]
     /// `Canvas.fit_view` (517-523): fit, centre, `fitted`.
     pub fn fit(w: u32, h: u32, cw: f64, ch: f64, s: f64) -> View {
         View { zoom: fit_zoom(w, h, cw, ch, s), cx: w as f64 / 2.0, cy: h as f64 / 2.0, fitted: true }
@@ -70,7 +97,7 @@ impl View {
 
     /// `fit` for a `Geom`.
     pub fn fitted(g: &Geom) -> View {
-        View::fit(g.w, g.h, g.cw, g.ch, g.s)
+        View { zoom: g.fit(), cx: g.w as f64 / 2.0, cy: g.h as f64 / 2.0, fitted: true }
     }
 
     /// The view of a picture of `to` pixels that shows what this one shows of a
@@ -161,9 +188,9 @@ impl View {
     }
 
     /// `Canvas.double_click` (846-852) without the crop box: below 0.999 to
-    /// 100% at the point, else fit.
+    /// 100% at the point, else fit. (An icon that is fitted is above 100%: to that.)
     pub fn double_click(&mut self, at: (f64, f64), g: &Geom) {
-        if self.zoom < 0.999 {
+        if self.zoom < 0.999 || self.fitted && self.zoom > 1.001 {
             self.set_zoom(1.0, Some(at), g);
         } else {
             *self = View::fitted(g);
@@ -214,7 +241,7 @@ mod tests {
     /// lies at the middle of the other, and as large on the screen, wherever the view is.
     #[test]
     fn carried_to_the_sensors_picture() {
-        let geom = |(w, h): (u32, u32)| Geom { w, h, cw: 1600.0, ch: 900.0, s: 1.0 };
+        let geom = |(w, h): (u32, u32)| Geom { w, h, cw: 1600.0, ch: 900.0, s: 1.0, grows: false };
         let jpeg = (5184, 3456);
         // As large; a few pixels more, for which nothing is scaled; mRAW and sRAW; a JPEG
         // cut to 16:9; and Sony's, which is a small one cut a little.
@@ -279,7 +306,7 @@ mod tests {
 
     /// A 6000 x 4000 picture in a 900 x 640 canvas at 100%.
     fn geom() -> Geom {
-        Geom { w: 6000, h: 4000, cw: 900.0, ch: 640.0, s: 1.0 }
+        Geom { w: 6000, h: 4000, cw: 900.0, ch: 640.0, s: 1.0, grows: false }
     }
 
     /// Python's set_zoom, transcribed with zl = zoom / dpr, for the check below.
@@ -364,7 +391,7 @@ mod tests {
         // 150% and 200%: the same zoom, cx and cy for the same input (positions
         // given to Python in logical px).
         for s in [1.0, 1.25, 1.5, 2.0] {
-            let g = Geom { w: 6000, h: 4000, cw: 900.0 * s, ch: 640.0 * s, s };
+            let g = Geom { w: 6000, h: 4000, cw: 900.0 * s, ch: 640.0 * s, s, grows: false };
             let mut a = View::fitted(&g);
             let mut b = a;
             for (zoom, at) in [(0.4, Some((100.0, 80.0))), (3.3, Some((700.0, 500.0))), (0.01, None), (64.0, Some((1.0, 639.0)))] {

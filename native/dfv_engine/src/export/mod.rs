@@ -55,13 +55,14 @@ use std::time::{Duration, Instant};
 
 use dfv_core::api::CoreError;
 
-use crate::budget::ram_for_an_open;
+use crate::budget::{ram_for_an_open, Budget};
 use crate::error::{Error, ErrorKind};
 use crate::how::Count;
 use crate::mapped::Mapped;
 use crate::meta::Remove;
 use crate::paths::{dirname, long_path};
 use crate::sink::Frame;
+use crate::sizeless;
 use crate::sniff::Kind;
 use crate::store::{Header, Status, Store};
 use crate::text::round_half_even;
@@ -708,6 +709,10 @@ pub fn save(store: &Arc<Store>, req: &Request, out: &Path, cancel: &AtomicI32) -
     written(req.fmt)?;
     let h = store.header();
     keeps_pictures(h, req, out, cancel)?;
+    if h.sizeless.is_some() {
+        let (store, req) = redrawn(store, req)?;
+        return save(&store, &req, out, cancel);
+    }
     if h.top > 0 {
         return reduced::save(store, req, out, cancel);
     }
@@ -736,6 +741,26 @@ fn whole_or_by_parts(store: &Arc<Store>, req: &Request, out: &Path, cancel: &Ato
     let saved = plain(store, &frame, req, out, cancel);
     let _ = loading.join();
     saved
+}
+
+/// What `req` asks for of a picture without pixels that is held as it is shown
+/// (`Header::sizeless`), opened again to be drawn at the size it is saved at; and
+/// `req` of that.
+fn redrawn(store: &Store, req: &Request) -> Result<(Arc<Store>, Request), Refusal> {
+    let h = store.header();
+    let (b, angle, w, h_) = asked_for(h, req)?;
+    let budget = Budget { ram: req.ram.unwrap_or_else(ram_for_an_open), workers: req.threads.max(2) };
+    let mut req = Request { out_size: Some((w, h_)), ..req.clone() };
+    let again = match sizeless::to_save(h, b, angle, (w, h_)) {
+        Some((mut how, box_)) => {
+            // (Its own size is the one its reader opens it at.)
+            how.size = how.size.filter(|size| how.part.is_some() || *size != (h.width, h.height));
+            req.box_ = box_;
+            store.again(budget, how)
+        }
+        None => store.again_to_save(budget),
+    };
+    Ok((Arc::new(again.map_err(Refusal::Load)?), req))
 }
 
 /// Whether this format's writer is built.
@@ -796,6 +821,10 @@ pub fn export(store: &Store, frame: &Frame, req: &Request, out: &Path, cancel: &
     written(req.fmt)?;
     let h = store.header();
     keeps_pictures(h, req, out, cancel)?;
+    if h.sizeless.is_some() {
+        let (store, req) = redrawn(store, req)?;
+        return save(&store, &req, out, cancel);
+    }
     if h.top > 0 {
         return reduced::save(store, req, out, cancel);
     }

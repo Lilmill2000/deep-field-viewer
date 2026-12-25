@@ -37,6 +37,7 @@ pub mod reduced;
 pub mod rich;
 mod room;
 pub mod sink;
+pub mod sizeless;
 pub mod small;
 pub mod sniff;
 pub mod store;

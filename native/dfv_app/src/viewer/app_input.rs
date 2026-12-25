@@ -19,6 +19,8 @@ impl App {
                     let rgb = if let Some(f) = self.tools.frame(h.width, h.height) {
                         let i = (yi as usize * h.width as usize + xi as usize) * 3;
                         Some([f[i], f[i + 1], f[i + 2]])
+                    } else if h.sizeless.is_some() {
+                        self.drawn_colour(x - c.x, y - c.y)
                     } else if h.top > 0 {
                         // Held reduced (P4-13): level 0's pixel where a region
                         // of it is read, else none (as Python, whose `full` is None).

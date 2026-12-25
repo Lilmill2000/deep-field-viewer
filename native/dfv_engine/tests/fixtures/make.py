@@ -2606,6 +2606,9 @@ def make_wic_t17(put, out, np, Image, tifffile, imagecodecs):
     put("wic_rawq_junk.nef", bytes(range(256)) * 8, "junk named .nef (kind raw?)")
     put("wic_heic_junk.heic", b"\0\0\0\x18ftypheic\0\0\0\0mif1heic" + bytes(range(200)) * 4,
         "an ftyp heic box and junk (no picture Windows can read)")
+    for name, what in (("plain", "one picture"), ("deep", "one picture of 10 bits"), ("tiles", "a grid of four tiles")):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "heic_streams", name + ".heic"), "rb") as fh:
+            put(f"heic_{name}.heic", fh.read(), f"HEIC, {what}, lossless (heic_streams/make.py)")
     enc = imagecodecs.jpegxr_encode
     put("wic_jxr_rgb.jxr", enc(pic, level=0.9), "8-bit RGB JPEG XR (Windows' codec in Python)")
     put("wic_jxr_rgb_lossless.jxr", enc(pic, level=1.0), "lossless 8-bit RGB JPEG XR")

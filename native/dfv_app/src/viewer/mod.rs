@@ -105,6 +105,7 @@ mod asked;
 mod bands;
 mod cache;
 mod chrome;
+mod drawn;
 mod first;
 mod colour;
 pub mod folder;

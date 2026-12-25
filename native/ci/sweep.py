@@ -47,12 +47,14 @@ LOSSY = {"avif", "heif", "jpegxl", "raw"}
 BY_WINDOWS = "raw/windows"
 # What `info` says of a picture ("path", "how" and "streamable" may be otherwise elsewhere).
 FACTS = ("kind", "width", "height", "bits", "grey", "ppi", "icc_len", "profile", "turn")
-# What may be missing on Linux and macOS, and in which words. Whoever brings one of them (F11
-# HEIC, F12 JPEG XR, F10 RAW) strikes it out: from then on it is a fault when it isn't read.
-OTHERS = re.compile(r"doesn't read .* pictures on (Linux|macOS) yet")
-NOT_YET = {} if sys.platform == "win32" else {
-           "heif": OTHERS,
-           BY_WINDOWS: re.compile(r"this system has no codec of its own for camera RAW|this version doesn't use macOS' ImageIO")}
+# What may be missing, and in which words. Whoever brings one of them strikes it out: from then on it
+# is a fault when it isn't read. HEIC needs Microsoft's extension on Windows and libheif on Linux, unless
+# the build has `bundled-hevc`; macOS has ImageIO.
+NOT_YET = {} if sys.platform == "win32" else {BY_WINDOWS: re.compile("this system has no codec of its own for camera RAW")}
+if sys.platform == "win32":
+    NOT_YET["heif"] = re.compile("HEVC Video Extensions")
+elif sys.platform.startswith("linux"):
+    NOT_YET["heif"] = re.compile("Install libheif with its HEVC part")
 # The formats that may be missing in "Saved and read back", on any system.
 NOT_WRITTEN = set()
 OF_WINDOWS = re.compile(r"\b(windows|microsoft|explorer|drives?|store|pc)\b", re.I)

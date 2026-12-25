@@ -86,8 +86,8 @@ fn a_file_that_is_only_perhaps_a_raw_is_no_picture() {
 }
 
 /// A HEIC Windows can't read: Python's words, with the Store check, and
-/// Windows' own reason after them; no other reader (PHASE5_DESIGN 4.2 step
-/// 3). Python's text also has libvips' line, which the engine cannot give
+/// Windows' own reason after them, and what this engine's own reader says
+/// (P6-F11); no other (PHASE5_DESIGN 4.2 step 3). Python's text also has libvips' line, which the engine cannot give
 /// (libvips is not shipped, PHASE5_DESIGN 3.2; GATE1 1.4 #26).
 #[test]
 fn a_heic_windows_cannot_read_gets_pythons_words() {
@@ -109,7 +109,7 @@ fn a_heic_windows_cannot_read_gets_pythons_words() {
         return println!("this Windows has no HEIF and HEVC extensions: skipped");
     }
     assert_eq!(err.reason, reason);
-    assert_eq!(err.said.len(), 1, "{err:?}");
+    assert!(err.said.len() == 2 && err.said[1].starts_with("Deep Field Viewer: "), "{err:?}");
     assert!(said.contains(&err.said[0].as_str()), "{:?} is not one of Python's {said:?}", err.said);
     assert!(err.said[0].starts_with("Windows codecs: "), "{err:?}");
     assert!(said.iter().all(|s| s.starts_with("libvips: ") || s.starts_with("Windows codecs: ")), "{said:?}");

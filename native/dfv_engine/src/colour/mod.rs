@@ -39,6 +39,7 @@ pub mod cmyk;
 mod deep;
 mod icc;
 mod lcms;
+pub(crate) mod nclx;
 mod pipe;
 use icc::{Icc, No};
 use lcms::Lcms;

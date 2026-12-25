@@ -90,6 +90,19 @@ impl Bits {
     }
 }
 
+/// The NAL units of `head`, which has a start code of four bytes before each.
+pub(super) fn parameter_sets(head: &[u8]) -> Vec<&[u8]> {
+    let starts: Vec<usize> = head.windows(4).enumerate().filter(|(_, w)| *w == [0, 0, 0, 1]).map(|(i, _)| i).collect();
+    let ends = starts.iter().skip(1).copied().chain([head.len()]);
+    starts.iter().zip(ends).map(|(&from, to)| &head[from + 4..to]).filter(|n| !n.is_empty()).collect()
+}
+
+/// The pixels of a picture as it is coded, by the parameter sets `head`: more than
+/// it shows where a window cuts some off. The most where they are several.
+pub(super) fn coded_pixels(head: &[u8]) -> Option<u64> {
+    parameter_sets(head).into_iter().filter_map(sps).map(|s| u64::from(s.width) * u64::from(s.height)).max()
+}
+
 /// The SPS in `nal` (a whole NAL unit of type 33).
 pub fn sps(nal: &[u8]) -> Option<Sps> {
     if nal.first()? >> 1 & 63 != 33 {

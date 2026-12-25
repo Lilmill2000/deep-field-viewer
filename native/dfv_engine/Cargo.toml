@@ -13,6 +13,13 @@ crate-type = ["rlib"]
 name = "engine_bench"
 path = "src/bin/engine_bench.rs"
 
+[features]
+# An HEVC decoder of the program's own (P6-F11, PHASE6_DESIGN 5.1), for the systems
+# that bring none: HEIC then opens everywhere. Off unless asked for, as HEVC is
+# patented: whether the released program has it is the user's to decide (8.3).
+# Without it nothing of the crate is compiled.
+bundled-hevc = ["dep:heifer-hevc-dec"]
+
 # Exact versions; all already in the local cargo cache (checked 2026-12-12),
 # so `cargo build -p dfv_engine --offline` resolves without the network
 # (zune-jpeg is vendored, below).
@@ -74,6 +81,12 @@ skrifa = { version = "=0.50.0", default-features = false, features = ["std"] }
 jxr-native = "=0.5.3"
 jxr-core = "=0.5.1"
 fearless_simd = "=1.3.0"
+
+# HEVC, the pictures inside a HEIC, for the feature `bundled-hevc` (above) only:
+# pure Rust, no unsafe code. The vendored copy, with one fault put right (the
+# workspace's [patch], see vendor/heifer-hevc-dec/Cargo.toml). Licence: MIT or
+# Apache-2.0.
+heifer-hevc-dec = { version = "=1.3.0", optional = true }
 
 # libjpeg-turbo 3.1.0 (P5-7, PHASE5_DESIGN 4.8 and 3.3): the JPEG kinds
 # zune-jpeg does not take (12- and 16-bit, lossless SOF3, arithmetic coding

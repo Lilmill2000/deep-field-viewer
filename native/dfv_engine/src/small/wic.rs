@@ -404,6 +404,7 @@ unsafe fn friendly_name(factory: &IWICImagingFactory, format: &GUID) -> Result<S
 
 pub use super::heif::Failed;
 use super::heif::{decoder_memory, kind_from_ext, HeicFacts};
+use super::mf::FAILS;
 use super::{decodes, fits_room, said, with_rgb, Decoded, Refused, Samples};
 use crate::budget::Budget;
 use crate::error::Error;
@@ -714,15 +715,30 @@ pub fn store_package(prefix: &str) -> Option<bool> {
 }
 
 /// `_unreadable("heif", said)`: Python's words for a HEIC file Windows'
-/// codec could not read, naming the Store extensions that are missing.
+/// codec could not read, naming the Store extensions that are missing. (Where
+/// they are and this program decodes HEVC itself, they weren't what it needed.)
 pub fn heic_unreadable(said: Vec<String>) -> Error {
-    let have = HEIF_PACKAGES.map(|(package, _)| store_package(package));
+    let missing = FAILS.load(Ordering::Relaxed);
+    let have = HEIF_PACKAGES.map(|(package, _)| if missing { Some(false) } else { store_package(package) });
+    if cfg!(feature = "bundled-hevc") && have.iter().any(|h| *h != Some(true)) {
+        return Error::unreadable(messages::unreadable_kind(Some("HEIC")), said);
+    }
     Error::unreadable(messages::heic_unreadable(&have, &HEIF_PACKAGES.map(|(_, name)| name)), said)
 }
 
 /// `_unreadable("heif")` for a failure of Windows' codec.
 fn heic_failed(f: &Failed) -> Error {
     heic_unreadable(vec![format!("Windows codecs: {}", plain_failed(f))])
+}
+
+/// As if the extensions weren't there (`hevc_decoder::windows_decoder_missing`):
+/// what Windows' imaging component says then.
+fn heic_codec() -> Result<(), Error> {
+    const WINCODEC_ERR_COMPONENTNOTFOUND: i32 = 0x88982F50u32 as i32;
+    if FAILS.load(Ordering::Relaxed) {
+        return Err(heic_failed(&Failed::Hresult("wic_decode", WINCODEC_ERR_COMPONENTNOTFOUND)));
+    }
+    Ok(())
 }
 
 /// A HEIC picture whose boxes foresaw it, decoded at load, straight into the
@@ -737,6 +753,7 @@ fn heic_failed(f: &Failed) -> Error {
 /// (`small/heic.rs`: three to four times as fast) comes to Windows' codec only
 /// when that fails, and then whole, from the top.
 pub(super) fn heic_into(data: &[u8], facts: &HeicFacts, out: &mut [u8], cancel: &AtomicI32, rows: &dyn RowsDone) -> Result<(), Error> {
+    heic_codec()?;
     let mut got = Ok(());
     let ran = in_apartment(|ole| {
         got = unsafe { heic_in_apartment(ole, data, facts, out, cancel, rows) };
@@ -784,6 +801,7 @@ unsafe fn heic_in_apartment(ole: &Ole, data: &[u8], facts: &HeicFacts, out: &mut
 /// failures of Windows' codec give Python's words (`_unreadable("heif")`), its
 /// memory checks TooBig and MemoryError.
 pub(super) fn heic_at_open(data: &[u8], header: &Header, budget: Budget) -> Result<(Decoded, String), Error> {
+    heic_codec()?;
     let ext = crate::sniff::extension(&header.file);
     let kind = kind_from_ext(&ext);
     let own = |w: usize, h: usize| decoder_memory(Heif::parse(data).ok().as_ref(), w, h);

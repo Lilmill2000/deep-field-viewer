@@ -1,40 +1,475 @@
-//! HEIC and, where flashraw doesn't read it, camera RAW by macOS' own ImageIO:
-//! item F11 fills this in (PHASE6_DESIGN 5.1 and 5.2). `heif.rs` says what it
-//! offers.
+//! HEIC and, where flashraw doesn't read it, camera RAW by macOS' own ImageIO
+//! (PHASE6_DESIGN 5.1, rule 8, and 5.2). `heif.rs` says what it offers.
+//!
+//! ImageIO hands out the picture as it is coded and says apart how it is to be
+//! turned, so `place.rs` turns it; that it isn't turned already is seen by its size
+//! where that tells ([`Shown::place`]). Core Graphics draws it, [`ROWS`] rows at a
+//! time, into rows of our own: in the picture's own colour space where the file has
+//! a profile, so that the numbers stay what they are, else in sRGB. HDR (PQ, HLG)
+//! is asked for as HDR and drawn in its own curve at 16 bits, for the tone curve
+//! that every system shares (`colour/nclx.rs`); macOS before 14 can't, and Apple's
+//! curve shows there.
 
-use std::sync::atomic::AtomicI32;
+use std::ffi::{c_char, c_int, c_void};
+use std::ptr::null;
+use std::sync::atomic::{AtomicI32, Ordering};
 
-use super::heif::HeicFacts;
-use super::{said, Decoded, Refused};
+use super::heic_any::Picture;
+use super::heif::{decoder_memory, HeicFacts};
+use super::place::{Canvas, Place};
+use super::{decodes, fits_room, said, Decoded, Refused, Samples};
 use crate::budget::Budget;
+use crate::colour::nclx::Light;
 use crate::error::Error;
+use crate::isobmff::Heif;
 use crate::messages;
 use crate::store::{Header, RowsDone};
 
 /// What `how` calls the reader.
 pub(super) const NAME: &str = "ImageIO";
 
-/// Whether it can be used on this PC: F11 turns it on.
+/// Rows drawn at a time.
+const ROWS: usize = 256;
+
+/// Whether it can be used on this PC: every macOS has it.
 pub(super) fn ready() -> bool {
-    false
+    true
+}
+
+type Ref = *const c_void;
+
+#[repr(C)]
+struct Rect {
+    at: [f64; 2],
+    size: [f64; 2],
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFAllocatorNull: Ref;
+    static kCFBooleanTrue: Ref;
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
+    fn CFRelease(of: Ref);
+    fn CFDataCreateWithBytesNoCopy(allocator: Ref, bytes: *const u8, len: isize, freed_by: Ref) -> Ref;
+    fn CFDictionaryCreate(allocator: Ref, keys: *const Ref, values: *const Ref, n: isize, of_keys: *const c_void, of_values: *const c_void) -> Ref;
+    fn CFDictionaryGetValue(of: Ref, key: Ref) -> Ref;
+    fn CFNumberGetValue(of: Ref, kind: isize, to: *mut c_void) -> u8;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    static kCGColorSpaceSRGB: Ref;
+    fn CGColorSpaceCreateWithName(name: Ref) -> Ref;
+    fn CGColorSpaceGetModel(space: Ref) -> c_int;
+    fn CGImageGetWidth(of: Ref) -> usize;
+    fn CGImageGetHeight(of: Ref) -> usize;
+    fn CGImageGetColorSpace(of: Ref) -> Ref;
+    fn CGBitmapContextCreate(to: *mut c_void, w: usize, h: usize, bits: usize, stride: usize, space: Ref, info: u32) -> Ref;
+    fn CGContextSetInterpolationQuality(context: Ref, quality: c_int);
+    fn CGContextSetRGBFillColor(context: Ref, r: f64, g: f64, b: f64, a: f64);
+    fn CGContextFillRect(context: Ref, rect: Rect);
+    fn CGContextDrawImage(context: Ref, rect: Rect, image: Ref);
+}
+
+#[link(name = "ImageIO", kind = "framework")]
+unsafe extern "C" {
+    static kCGImagePropertyOrientation: Ref;
+    static kCGImagePropertyPixelWidth: Ref;
+    static kCGImagePropertyPixelHeight: Ref;
+    static kCGImageSourceShouldCacheImmediately: Ref;
+    fn CGImageSourceCreateWithData(data: Ref, options: Ref) -> Ref;
+    fn CGImageSourceGetPrimaryImageIndex(of: Ref) -> usize;
+    fn CGImageSourceCopyPropertiesAtIndex(of: Ref, index: usize, options: Ref) -> Ref;
+    fn CGImageSourceCreateImageAtIndex(of: Ref, index: usize, options: Ref) -> Ref;
+}
+
+/// A string constant that a macOS older than it hasn't.
+fn constant(name: &std::ffi::CStr) -> Option<Ref> {
+    // SAFETY: looked up in what the program is linked with; such a symbol is the
+    // address of a pointer.
+    unsafe {
+        let at = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr() as *const c_char).cast::<Ref>();
+        (!at.is_null()).then(|| *at).filter(|s| !s.is_null())
+    }
+}
+
+/// An object of ours, let go at the end.
+struct Held(Ref);
+
+impl Held {
+    fn new(of: Ref, what: &str) -> Result<Held, String> {
+        if of.is_null() { Err(what.to_string()) } else { Ok(Held(of)) }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // SAFETY: made by a function that hands it over, and let go once.
+        unsafe { CFRelease(self.0) }
+    }
+}
+
+/// The colours a picture is drawn in.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Colours {
+    /// Its own: the file's profile is the header's.
+    Own,
+    Srgb,
+    /// HDR in its curve (H.273's 16 or 18) and BT.2020's primaries, 16 bits.
+    Hdr(u16),
+}
+
+/// A file that ImageIO knows, its main picture not decoded yet.
+struct Opened {
+    source: Held,
+    index: usize,
+    /// EXIF's number for the way it is to be turned.
+    orientation: i32,
+    /// The width and height that the file tells of, not turned; 0 where it doesn't.
+    size: (usize, usize),
+    data: Held,
+}
+
+/// A picture that ImageIO has decoded. (`_source` and `_data` lie behind it.)
+struct Shown {
+    image: Held,
+    width: usize,
+    height: usize,
+    /// EXIF's number for the way it is to be turned.
+    orientation: i32,
+    colours: Colours,
+    _source: Held,
+    _data: Held,
+}
+
+impl Opened {
+    /// The file `data`, which outlives it.
+    fn of(data: &[u8]) -> Result<Opened, String> {
+        // SAFETY: Apple's functions as its headers have them; what "Create" and "Copy"
+        // give is held, what "Get" gives only looked at.
+        unsafe {
+            let bytes = Held::new(CFDataCreateWithBytesNoCopy(null(), data.as_ptr(), data.len() as isize, kCFAllocatorNull), "no memory for it")?;
+            let source = Held::new(CGImageSourceCreateWithData(bytes.0, null()), "not a file it knows")?;
+            let index = CGImageSourceGetPrimaryImageIndex(source.0);
+            // (Asked before the picture is, which may be asked for as HDR.)
+            let mut said = [1i32, 0, 0];
+            if let Ok(all) = Held::new(CGImageSourceCopyPropertiesAtIndex(source.0, index, null()), "") {
+                for (key, to) in [kCGImagePropertyOrientation, kCGImagePropertyPixelWidth, kCGImagePropertyPixelHeight].into_iter().zip(&mut said) {
+                    let number = CFDictionaryGetValue(all.0, key);
+                    const INT: isize = 9;
+                    if !number.is_null() {
+                        CFNumberGetValue(number, INT, (&raw mut *to).cast());
+                    }
+                }
+            }
+            let [orientation, w, h] = said;
+            Ok(Opened { source, index, orientation, size: (w.max(0) as usize, h.max(0) as usize), data: bytes })
+        }
+    }
+
+    /// The upright picture's size by what the file tells ImageIO.
+    fn upright(&self) -> (usize, usize) {
+        turned(Place::whole(self.size.0, self.size.1), self.orientation).size
+    }
+
+    /// Its picture, decoded: this is what takes the time and the memory.
+    fn shown(self, colours: Colours) -> Result<Shown, String> {
+        let Opened { source, index, orientation, data, .. } = self;
+        // SAFETY: as in `of`.
+        unsafe {
+            let mut colours = colours;
+            let mut options = vec![(kCGImageSourceShouldCacheImmediately, kCFBooleanTrue)];
+            if let Colours::Hdr(_) = colours {
+                // (macOS 14's.)
+                match (constant(c"kCGImageSourceDecodeRequest"), constant(c"kCGImageSourceDecodeToHDR")) {
+                    (Some(request), Some(hdr)) => options.push((request, hdr)),
+                    _ => colours = Colours::Srgb,
+                }
+            }
+            let (keys, values): (Vec<Ref>, Vec<Ref>) = options.into_iter().unzip();
+            let options = CFDictionaryCreate(
+                null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                keys.len() as isize,
+                &raw const kCFTypeDictionaryKeyCallBacks,
+                &raw const kCFTypeDictionaryValueCallBacks,
+            );
+            let options = Held::new(options, "no memory for it")?;
+            let image = Held::new(CGImageSourceCreateImageAtIndex(source.0, index, options.0), "it can't decode the picture")?;
+            let (width, height) = (CGImageGetWidth(image.0), CGImageGetHeight(image.0));
+            if width == 0 || height == 0 {
+                return Err("the picture has no pixels".to_string());
+            }
+            Ok(Shown { image, width, height, orientation, colours, _source: source, _data: data })
+        }
+    }
+}
+
+impl Shown {
+    /// Where its pixels go, by EXIF's number.
+    fn by_orientation(&self) -> Place {
+        turned(Place::whole(self.width, self.height), self.orientation)
+    }
+
+    /// Where its pixels go in the upright picture that a HEIC's boxes describe, and
+    /// its first pixel's column and row there: as it is coded, or with the crop
+    /// done, or all done. (Where the sizes don't tell, it is as coded: only a
+    /// thumbnail is said to be turned.)
+    fn place(&self, coded: (usize, usize), place: Place) -> Result<(Place, usize, usize), String> {
+        let have = (self.width, self.height);
+        let [left, top, right, bottom] = place.crop;
+        if have == coded {
+            Ok((place, 0, 0))
+        } else if have == (right - left, bottom - top) {
+            Ok((place, left, top))
+        } else if have == place.size {
+            Ok((Place::whole(have.0, have.1), 0, 0))
+        } else {
+            Err(format!("a picture of {} x {} where the file says {} x {}", have.0, have.1, place.size.0, place.size.1))
+        }
+    }
+
+    /// Draw it into `out`, as `place` says of the picture whose column `left` and row
+    /// `top` its first pixel is.
+    fn draw(&self, (place, left, top): (Place, usize, usize), out: &mut [u8], cancel: &AtomicI32, rows: &dyn RowsDone) -> Result<(), Stopped> {
+        let failed = |why: &str| Stopped::Failed(why.to_string());
+        let (w, h) = (self.width, self.height);
+        assert!(out.len() == place.size.0 * place.size.1 * 3);
+        // SAFETY: as in `Opened::of`; the context draws into `part`, which outlives it and
+        // is only read between two drawings.
+        unsafe {
+            let named = |name: Ref| Held::new(CGColorSpaceCreateWithName(name), "a colour space is missing").map_err(Stopped::Failed);
+            let made;
+            let (space, light) = match self.colours {
+                Colours::Own => {
+                    const RGB: c_int = 1;
+                    let own = CGImageGetColorSpace(self.image.0);
+                    if own.is_null() || CGColorSpaceGetModel(own) != RGB {
+                        return Err(failed("its colours aren't red, green and blue"));
+                    }
+                    (own, None)
+                }
+                Colours::Srgb => {
+                    made = named(kCGColorSpaceSRGB)?;
+                    (made.0, None)
+                }
+                Colours::Hdr(curve) => {
+                    let name = if curve == 18 { c"kCGColorSpaceITUR_2100_HLG" } else { c"kCGColorSpaceITUR_2100_PQ" };
+                    made = named(constant(name).ok_or_else(|| failed("a colour space is missing"))?)?;
+                    (made.0, Some(Light::new(9, curve)))
+                }
+            };
+            // Red, green, blue and one unused; words with the low byte first.
+            const NONE_SKIP_LAST: u32 = 5;
+            const LITTLE_16: u32 = 1 << 12;
+            let (deep, info) = if light.is_some() { (true, NONE_SKIP_LAST | LITTLE_16) } else { (false, NONE_SKIP_LAST) };
+            let n = ROWS.min(h);
+            let words = if deep { 4 * w } else { 2 * w };
+            let mut part: Vec<u16> = Vec::new();
+            part.try_reserve_exact(words * n).map_err(|_| Stopped::Memory)?;
+            part.resize(words * n, 0);
+            let bits = if deep { 16 } else { 8 };
+            let context = CGBitmapContextCreate(part.as_mut_ptr().cast(), w, n, bits, words * 2, space, info);
+            let context = Held::new(context, "it can't draw in these colours").map_err(Stopped::Failed)?;
+            CGContextSetInterpolationQuality(context.0, 1); // none
+            let canvas = Canvas::new(out, place);
+            for y0 in (0..h).step_by(n) {
+                if cancel.load(Ordering::Acquire) != 0 {
+                    return Err(Stopped::Cancelled);
+                }
+                // (Transparency is laid on white. A context's rows count from below.)
+                CGContextSetRGBFillColor(context.0, 1.0, 1.0, 1.0, 1.0);
+                CGContextFillRect(context.0, Rect { at: [0.0; 2], size: [w as f64, n as f64] });
+                let below = (n + y0) as f64 - h as f64;
+                CGContextDrawImage(context.0, Rect { at: [0.0, below], size: [w as f64, h as f64] }, self.image.0);
+                let shown = n.min(h - y0);
+                let from = part.as_ptr();
+                let line = |y: usize, to: &mut [u8]| {
+                    // (Read anew each time: the context has written it since.)
+                    let row = std::slice::from_raw_parts(from.add((y - top - y0) * words), words);
+                    match &light {
+                        Some(light) => light.rgb(row, 4, to),
+                        None => {
+                            let row = std::slice::from_raw_parts(row.as_ptr().cast::<u8>(), 4 * w);
+                            to.chunks_exact_mut(3).zip(row.chunks_exact(4)).for_each(|(to, px)| to.copy_from_slice(&px[..3]));
+                        }
+                    }
+                };
+                canvas.put(left..left + w, top + y0..top + y0 + shown, line);
+                if place.row[2] == 1 {
+                    let upto = (place.row[0] + (top + y0 + shown) as isize).clamp(0, place.size.1 as isize);
+                    rows.rows_done(upto as u32);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `p`, turned by EXIF's orientation.
+fn turned(p: Place, orientation: i32) -> Place {
+    const TOP_BOTTOM: u8 = 0;
+    const LEFT_RIGHT: u8 = 1;
+    match orientation {
+        2 => p.mirrored(LEFT_RIGHT),
+        3 => p.quarter().quarter(),
+        4 => p.mirrored(TOP_BOTTOM),
+        5 => p.quarter().mirrored(TOP_BOTTOM),
+        6 => p.quarter().quarter().quarter(),
+        7 => p.quarter().mirrored(LEFT_RIGHT),
+        8 => p.quarter(),
+        _ => p,
+    }
+}
+
+enum Stopped {
+    Cancelled,
+    Memory,
+    Failed(String),
+}
+
+impl Stopped {
+    fn error(self) -> Error {
+        match self {
+            Stopped::Cancelled => Error::cancelled(),
+            Stopped::Memory => Error::memory(messages::NO_MEMORY_TO_READ),
+            Stopped::Failed(why) => failed(why),
+        }
+    }
+}
+
+fn failed(why: String) -> Error {
+    heic_unreadable(vec![format!("{NAME}: {why}")])
+}
+
+/// Nobody could read a HEIC file; `said` has their words.
+pub(super) fn heic_unreadable(said: Vec<String>) -> Error {
+    Error::unreadable(messages::unreadable_kind(Some("HEIC")), said).final_()
+}
+
+/// How the picture of the file `data` is to be drawn: with its own numbers where
+/// the header has its profile.
+fn colours(data: &[u8]) -> Colours {
+    let Ok(file) = Heif::parse(data) else { return Colours::Srgb };
+    let Some(id) = file.primary else { return Colours::Srgb };
+    match file.nclx(id) {
+        _ if file.icc(id).is_some() => Colours::Own,
+        Some(n) if matches!(n.transfer, 16 | 18) => Colours::Hdr(n.transfer),
+        _ => Colours::Srgb,
+    }
+}
+
+/// The file's picture and where its pixels go: by its boxes where this program
+/// understands them (`picture`), else by what ImageIO says.
+fn heic(data: &[u8], opened: Opened, picture: Option<&Picture>) -> Result<(Shown, (Place, usize, usize)), String> {
+    let shown = opened.shown(colours(data))?;
+    let place = match picture {
+        Some(p) => shown.place(p.coded(), p.place())?,
+        None => (shown.by_orientation(), 0, 0),
+    };
+    Ok((shown, place))
 }
 
 /// A picture whose boxes foresaw it, into the frame's rows, telling `rows` as
 /// they are done.
-pub(super) fn heic_into(_data: &[u8], _facts: &HeicFacts, _out: &mut [u8], _cancel: &AtomicI32, _rows: &dyn RowsDone) -> Result<(), Error> {
-    Err(missing())
+pub(super) fn heic_into(data: &[u8], facts: &HeicFacts, out: &mut [u8], cancel: &AtomicI32, rows: &dyn RowsDone) -> Result<(), Error> {
+    let opened = Opened::of(data).map_err(failed)?;
+    let (shown, place) = heic(data, opened, Picture::read(data, None).ok().as_ref()).map_err(failed)?;
+    if place.0.size != (facts.width as usize, facts.height as usize) || out.len() != place.0.size.0 * place.0.size.1 * 3 {
+        return Err(failed("a picture of another size than the file says".to_string()));
+    }
+    shown.draw(place, out, cancel, rows).map_err(Stopped::error)
+}
+
+struct Untold;
+
+impl RowsDone for Untold {
+    fn rows_done(&self, _upto: u32) {}
+    fn again(&self) {}
+}
+
+/// Bytes of a pixel as ImageIO holds it.
+const HELD: usize = 4;
+
+/// Whether there is room for a picture of this size that is decoded at open, asked
+/// before it is: a look ends here. `own`: what the decoder takes besides.
+fn room((width, height): (usize, usize), own: u64, budget: Budget, kind: &str) -> Result<(), Refused> {
+    if width == 0 || height == 0 {
+        return Err(said(format!("{NAME}: the file doesn't say how large its picture is")));
+    }
+    fits(width, height, budget, kind)?;
+    decodes(width, height, width as u128 * height as u128 * (HELD + 3) as u128 + u128::from(own))
+}
+
+/// The refusal is the last word: no other reader takes less.
+fn fits(width: usize, height: usize, budget: Budget, kind: &str) -> Result<(), Refused> {
+    fits_room(width, height, HELD, budget, kind).map_err(|r| match r {
+        Refused::Said(why) => Refused::Error(Error::too_big(why).final_()),
+        r => r,
+    })
+}
+
+/// `shown` upright, for those who decode at open.
+fn whole(shown: &Shown, place: (Place, usize, usize), budget: Budget, kind: &str) -> Result<Decoded, Refused> {
+    let (width, height) = place.0.size;
+    // (It may be larger than the file said.)
+    fits(width, height, budget, kind)?;
+    let mut rgb = Vec::new();
+    rgb.try_reserve_exact(width * height * 3).map_err(|_| Refused::Error(Error::memory(messages::NO_MEMORY_TO_READ)))?;
+    rgb.resize(width * height * 3, 0);
+    shown.draw(place, &mut rgb, &AtomicI32::new(0), &Untold).map_err(|s| match s {
+        Stopped::Failed(why) => said(format!("{NAME}: {why}")),
+        s => Refused::Error(s.error()),
+    })?;
+    Ok(Decoded { width, height, channels: 3, samples: Samples::U8(rgb), warning: None })
 }
 
 /// Any other picture, at open, and its label ("HEIC").
-pub(super) fn heic_at_open(_data: &[u8], _header: &Header, _budget: Budget) -> Result<(Decoded, String), Error> {
-    Err(missing())
-}
-
-fn missing() -> Error {
-    Error::unreadable(messages::not_here_yet("HEIC", "macOS", "it can't use macOS' ImageIO"), Vec::<String>::new()).final_()
+pub(super) fn heic_at_open(data: &[u8], header: &Header, budget: Budget) -> Result<(Decoded, String), Error> {
+    let kind = super::heif::kind_from_ext(&crate::sniff::extension(&header.file)).unwrap_or("HEIC");
+    let refused = |r| match r {
+        Refused::Said(why) => heic_unreadable(vec![why]),
+        Refused::Error(e) => e,
+        Refused::Unidentified => Error::internal("unidentified"),
+    };
+    let opened = Opened::of(data).map_err(failed)?;
+    let picture = Picture::read(data, None).ok();
+    let (w, h) = picture.as_ref().map_or_else(|| opened.upright(), Picture::size);
+    room((w, h), decoder_memory(Heif::parse(data).ok().as_ref(), w, h), budget, kind).map_err(refused)?;
+    let (shown, place) = heic(data, opened, picture.as_ref()).map_err(failed)?;
+    let decoded = whole(&shown, place, budget, kind).map_err(refused)?;
+    Ok((decoded, kind.to_string()))
 }
 
 /// A camera RAW, and its `how`.
-pub(super) fn read_raw(_data: &[u8], _ext: &str, _budget: Budget) -> Result<(Decoded, String), Refused> {
-    Err(said("this version doesn't use macOS' ImageIO"))
+pub(super) fn read_raw(data: &[u8], _ext: &str, budget: Budget) -> Result<(Decoded, String), Refused> {
+    const KIND: &str = "camera RAW";
+    let failed = |why: String| said(format!("{NAME}: {why}"));
+    let opened = Opened::of(data).map_err(failed)?;
+    room(opened.upright(), 0, budget, KIND)?;
+    let shown = opened.shown(Colours::Srgb).map_err(failed)?;
+    let place = (shown.by_orientation(), 0, 0);
+    Ok((whole(&shown, place, budget, KIND)?, format!("{KIND} via {NAME}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// EXIF's eight numbers as the engine's own code for them has it.
+    #[test]
+    fn a_picture_is_turned_as_exif_says() {
+        let (w, h) = (3, 2);
+        for orientation in 1..=8 {
+            let p = turned(Place::whole(w, h), orientation);
+            for y in 0..h {
+                for x in 0..w {
+                    let (uy, ux) = crate::sink::upright_at(orientation as u8, y as u32, x as u32, w as u32, h as u32);
+                    assert_eq!(p.at(x, y), (ux as isize, uy as isize), "{orientation}");
+                }
+            }
+        }
+    }
 }

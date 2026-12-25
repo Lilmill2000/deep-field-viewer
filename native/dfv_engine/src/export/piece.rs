@@ -75,7 +75,9 @@ impl Looked {
 /// has just so (else `Looked::before` reads them there).
 pub fn save(store: &Store, frame: &Frame, req: &Request, piece: Option<Crop>, copy: bool, out: &Path, cancel: &AtomicI32) -> Result<Looked, Refusal> {
     written(req.fmt)?;
-    let h = store.header();
+    let redrawn = store.header().sizeless.as_ref().map(|_| super::redrawn(store, req)).transpose()?;
+    let (redrawn, req) = redrawn.as_ref().map_or((None, req), |(store, req)| (Some(store), req));
+    let h = redrawn.map_or(store, |s| s).header();
     // (Whether the rich road was given up for want of memory.)
     let short = Cell::new(false);
     let go = |store: &Store, whole: &Whole, copy: bool| {
@@ -114,7 +116,7 @@ pub fn save(store: &Store, frame: &Frame, req: &Request, piece: Option<Crop>, co
             Looked { saved, pixels, measured, own: None, converted, whole }
         }))
     };
-    if h.top == 0 {
+    if h.top == 0 && redrawn.is_none() {
         wait_for_load(store, cancel, Stage::NONE)?;
         if !store.flawed() {
             if let Some(looked) = rich(store, Some(frame)) {
@@ -123,9 +125,13 @@ pub fn save(store: &Store, frame: &Frame, req: &Request, piece: Option<Crop>, co
         }
         return go(store, &Whole::Held(held(frame)), copy);
     }
-    // Held reduced: its own pixels are in its file, as for a save (`reduced`).
+    // Held reduced: its own pixels are in its file, as for a save (`reduced`). (Or it is
+    // to be drawn at this size.)
     let budget = Budget { ram: req.ram.unwrap_or_else(ram_for_an_open), workers: req.threads.max(2) };
-    let again = Arc::new(store.again_to_save(budget).map_err(Refusal::Load)?);
+    let again = match redrawn {
+        Some(again) => Arc::clone(again),
+        None => Arc::new(store.again_to_save(budget).map_err(Refusal::Load)?),
+    };
     if let Some(looked) = rich(&again, None) {
         return looked;
     }

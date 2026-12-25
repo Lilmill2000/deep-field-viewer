@@ -430,7 +430,7 @@ impl Window {
         self.hint.place(row(y + high + text, hint), m, dpi);
 
         let (pw, ph) = self.look.size;
-        let geom = Geom { w: pw, h: ph, cw: one as f64, ch: high as f64, s: dpi as f64 / 96.0 };
+        let geom = Geom { w: pw, h: ph, cw: one as f64, ch: high as f64, s: dpi as f64 / 96.0, grows: false };
         match self.geom.replace(geom) {
             Some(old) if old == geom => {}
             Some(_) => self.view.resized(&geom),

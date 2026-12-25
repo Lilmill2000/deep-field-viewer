@@ -18,6 +18,10 @@ name = "dfv_console"
 path = "src/bin/dfv_console.rs"
 test = false
 
+[features]
+# dfv_engine's: `cargo build -p dfv_app --features bundled-hevc`.
+bundled-hevc = ["dfv_engine/bundled-hevc"]
+
 [dependencies]
 dfv_engine = { path = "../dfv_engine" }
 dfv_core = { path = ".." }

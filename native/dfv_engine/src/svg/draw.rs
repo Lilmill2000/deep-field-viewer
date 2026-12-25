@@ -60,13 +60,15 @@ pub(crate) struct Drawing {
     whole: Option<Mutex<Option<Arc<Layer>>>>,
     /// The first filters not made yet (`warm`).
     next: AtomicUsize,
-    /// The canvases of bands that are done, for those to come.
+    /// The canvases and the layers of bands that are done with them, for those to come.
     spare: Mutex<Vec<Vec<u8>>>,
 }
 
 /// What a walk hands on.
 struct Walk<'a> {
     kept: &'a Kept,
+    /// `Drawing::spare`.
+    spare: &'a Mutex<Vec<Vec<u8>>>,
     stop: &'a AtomicI32,
 }
 
@@ -152,6 +154,24 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Walk<'_> {
+    /// An empty layer with some rows of a canvas. (That of a band in memory that another
+    /// one had: Windows takes its time to give new, and longer with many threads.)
+    fn layer(&self, width: u32, height: u32, top: u32, rows: u32, at: Option<i32>) -> Result<Layer, Error> {
+        if at.is_none() {
+            return Layer::new(width, height, top, rows, at);
+        }
+        let mut data = lock(self.spare).pop().unwrap_or_default();
+        cleared(&mut data, width as usize * rows as usize * 4)?;
+        Ok(Layer { data, width, height, top, rows, at })
+    }
+
+    /// The layer isn't needed any more.
+    fn done(&self, layer: Layer) {
+        if layer.at.is_some() {
+            lock(self.spare).push(layer.data);
+        }
+    }
+
     fn going_on(&self) -> Result<(), Error> {
         if self.stop.load(Ordering::Relaxed) != 0 {
             return Err(Error::cancelled());
@@ -205,6 +225,17 @@ impl Drawing {
         self.view
     }
 
+    /// The most groups inside each other: what looks through the tree again needs
+    /// the stack for them (`with_a_stack`).
+    pub fn deep(&self) -> usize {
+        self.needs.deep
+    }
+
+    /// About the bytes that the tree takes, its pictures not counted.
+    pub fn tree_bytes(&self) -> u64 {
+        self.needs.things.saturating_mul(800).saturating_add(self.needs.points.saturating_mul(16))
+    }
+
     /// The most bytes `rows` takes for `rows` rows, what is kept for the other
     /// bands counted in.
     pub fn scratch(&self, rows: u32) -> u128 {
@@ -228,8 +259,6 @@ impl Drawing {
     /// Gives `then` the rows `y0..y1` of the view, RGBA and premultiplied, on
     /// nothing.
     pub fn rows<T: Send>(&self, y0: u32, y1: u32, stop: &AtomicI32, then: impl FnOnce(&[u8]) -> T + Send) -> Result<T, Error> {
-        /// Groups inside groups that any thread has the stack for.
-        const SHALLOW: usize = 64;
         let draw = || match &self.whole {
             None => self.band(y0, y1, stop, then),
             Some(whole) => self.at_once(whole, y0, y1, stop, then),
@@ -248,18 +277,15 @@ impl Drawing {
     }
 
     fn band<T>(&self, y0: u32, y1: u32, stop: &AtomicI32, then: impl FnOnce(&[u8]) -> T) -> Result<T, Error> {
-        let walk = Walk { kept: &self.kept, stop };
+        let walk = Walk { kept: &self.kept, spare: &self.spare, stop };
         self.warm(&walk)?;
         let View { width, height, .. } = self.view;
         // (Outlines, edges and coverage are made without asking.)
         let _told = there_is(SMALL + self.outlines() / height.div_ceil(UNIT).max(1) as u64)?;
-        // (Memory that a band before had: Windows takes its time to give new.)
-        let data = lock(&self.spare).pop().unwrap_or_default();
-        let mut layer = Layer { data, width, height, top: y0, rows: y1 - y0, at: Some(0) };
-        cleared(&mut layer.data, width as usize * (y1 - y0) as usize * 4)?;
+        let mut layer = walk.layer(width, height, y0, y1 - y0, Some(0))?;
         self.draw(&walk, &mut layer)?;
         let done = then(&layer.data);
-        lock(&self.spare).push(layer.data);
+        walk.done(layer);
         if self.kept.filled(y0, y1) {
             *lock(&self.spare) = Vec::new();
         }
@@ -300,7 +326,7 @@ impl Drawing {
                     let View { width, height, .. } = self.view;
                     let _told = there_is(SMALL)?;
                     let mut layer = Layer::new(width, height, 0, height, None)?;
-                    self.draw(&Walk { kept: &self.kept, stop }, &mut layer)?;
+                    self.draw(&Walk { kept: &self.kept, spare: &self.spare, stop }, &mut layer)?;
                     let drawn = Arc::new(layer);
                     *whole = Some(drawn.clone());
                     drawn
@@ -313,6 +339,14 @@ impl Drawing {
         }
         Ok(done)
     }
+}
+
+/// Groups inside groups that any thread has the stack for.
+const SHALLOW: usize = 64;
+
+/// `work`, which goes through a tree with `deep` groups inside groups.
+pub(super) fn with_a_stack<T: Send>(deep: usize, work: impl FnOnce() -> T + Send) -> Result<T, Error> {
+    if deep <= SHALLOW { Ok(work()) } else { on_a_deep_stack(deep, work) }
 }
 
 /// `work` on a thread of its own with room for `deep` groups inside groups.
@@ -408,9 +442,10 @@ impl Walk<'_> {
                 return Ok(());
             }
             let at = canvas.at.map(|at| at.saturating_add(y));
-            let mut layer = Layer::new(place.ibbox.width(), place.ibbox.height(), top as u32, (bottom - top) as u32, at)?;
+            let mut layer = self.layer(place.ibbox.width(), place.ibbox.height(), top as u32, (bottom - top) as u32, at)?;
             self.fill_layer(group, &place, &mut layer)?;
             put(&layer, group, place.ibbox, rest, canvas);
+            self.done(layer);
         } else {
             let (_, y0, _, y1) = on_canvas(place.ibbox.to_rect(), rest);
             if canvas.misses(y0, y1) {
@@ -892,18 +927,47 @@ fn linear_rgb_stops(stops: &[(f32, Color)]) -> Vec<(f32, Color)> {
 impl Walk<'_> {
     fn clip(&self, clip: &usvg::ClipPath, transform: Transform, layer: &mut Layer) -> Result<(), Error> {
         self.going_on()?;
-        let mut hole = layer.alike()?;
-        hole.canvas().fill(Color::BLACK);
-        self.clip_shapes(clip.root(), BlendMode::Clear, transform.pre_concat(clip.transform()), &mut hole)?;
         if let Some(clip) = clip.clip_path() {
             self.clip(clip, transform, layer)?;
         }
+        let ts = transform.pre_concat(clip.transform());
         // What is still black hides the layer.
-        for (pixel, black) in layer.data.chunks_exact_mut(4).zip(hole.data.chunks_exact(4)) {
-            let a = 255 - black[3];
-            for d in pixel {
-                *d = times(*d, a);
-            }
+        let hole = |top: u32, rows: u32| -> Result<Layer, Error> {
+            let mut hole = self.layer(layer.width, layer.height, top, rows, layer.at)?;
+            hole.canvas().fill(Color::BLACK);
+            self.clip_shapes(clip.root(), BlendMode::Clear, ts, &mut hole)?;
+            Ok(hole)
+        };
+        let Some((y0, y1)) = upright(clip.root(), ts) else {
+            let hole = hole(layer.top, layer.rows)?;
+            hide(&mut layer.data, &hole.data);
+            self.done(hole);
+            return Ok(());
+        };
+        // An upright rectangle, as most are, has the same row all the way down, but for
+        // its ends: one is drawn, not all.
+        let part = |y: u32| match y as f32 {
+            y if y + 3.0 < y0 || y - 3.0 > y1 => Some(false),
+            y if y - 3.0 > y0 && y + 3.0 < y1 => Some(true),
+            _ => None,
+        };
+        let mut last: Option<(Option<bool>, Layer)> = None;
+        for (y, drawn) in (layer.top..).zip(layer.data.chunks_exact_mut(layer.width as usize * 4)) {
+            let part = part(y);
+            let black = match last.take() {
+                Some((of, black)) if of.is_some() && of == part => black,
+                old => {
+                    if let Some((_, old)) = old {
+                        self.done(old);
+                    }
+                    hole(y, 1)?
+                }
+            };
+            hide(drawn, &black.data);
+            last = Some((part, black));
+        }
+        if let Some((_, black)) = last {
+            self.done(black);
         }
         Ok(())
     }
@@ -1060,6 +1124,39 @@ fn endless(filter: &usvg::filter::Filter, width: u32, height: u32) -> bool {
         }
         _ => false,
     })
+}
+
+/// Where a rectangle's top and bottom edges lie on the canvas, if there is only that
+/// under `root` and its sides are upright there.
+fn upright(root: &Group, ts: Transform) -> Option<(f32, f32)> {
+    let [Node::Path(path)] = root.children() else { return None };
+    let points = path.data().points();
+    let r = path.data().bounds();
+    let level = ts.kx == 0.0 && ts.ky == 0.0;
+    let corner = |p: &tiny_skia::Point| (p.x == r.left() || p.x == r.right()) && (p.y == r.top() || p.y == r.bottom());
+    // (Four corners, each beside the one before: a path that goes askew has two apart both ways.)
+    let beside = |a: &tiny_skia::Point, b: &tiny_skia::Point| (a.x == b.x) != (a.y == b.y);
+    use usvg::tiny_skia_path::PathVerb::{Line, Move};
+    let lines = path.data().verbs().starts_with(&[Move, Line, Line, Line]) && points.len() == 4;
+    let fine = level && lines && points.iter().all(corner) && (0..4).all(|i| beside(&points[i], &points[(i + 1) % 4]));
+    let (_, y0, _, y1) = on_canvas(r, ts);
+    (fine && y0.is_finite() && y1.is_finite()).then_some((y0, y1))
+}
+
+/// Let `drawn` through where `black` isn't. (A stretch at a time: mostly nothing is
+/// black there, or nothing drawn.)
+fn hide(drawn: &mut [u8], black: &[u8]) {
+    for (drawn, black) in drawn.chunks_mut(64).zip(black.chunks(64)) {
+        if black.iter().fold(0, |any, b| any | b) == 0 || drawn.iter().fold(0, |any, d| any | d) == 0 {
+            continue;
+        }
+        for (pixel, black) in drawn.chunks_exact_mut(4).zip(black.chunks_exact(4)) {
+            let a = 255 - black[3];
+            for d in pixel {
+                *d = times(*d, a);
+            }
+        }
+    }
 }
 
 /// `d * a / 255` as tiny-skia's low-precision pipeline has it.

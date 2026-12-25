@@ -23,7 +23,7 @@
 
 mod decode;
 mod rich;
-mod yuv;
+pub(crate) mod yuv;
 
 use std::borrow::Cow;
 use std::ops::Range;

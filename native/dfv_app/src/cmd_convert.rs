@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use dfv_engine::export::{self, extra, formats, NotYet, Progress, Refusal, Request, Road};
 use dfv_engine::meta::Remove;
-use dfv_engine::{plain_words, svg, Budget, Doing, Error, ErrorKind, How, Store};
+use dfv_engine::{plain_words, sizeless, Budget, Doing, Error, ErrorKind, How, Store};
 
 use crate::args::{Colour, Convert};
 use crate::cmd_decode::{failure, name_of};
@@ -70,7 +70,7 @@ pub fn opening(c: &Convert) -> How {
 /// for at another size to be drawn at that size: `req`'s box is then one in that.
 fn anew(store: Store, input: &Path, budget: Budget, req: &mut Request) -> Result<Store, Error> {
     let (Some(box_), Some(size)) = (req.box_, req.out_size) else { return Ok(store) };
-    let Some((how, box_)) = svg::to_save(store.header(), box_, req.angle, size) else { return Ok(store) };
+    let Some((how, box_)) = sizeless::to_save(store.header(), box_, req.angle, size) else { return Ok(store) };
     drop(store);
     req.box_ = box_;
     Store::open_to_save(input, budget, how)

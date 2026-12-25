@@ -10,7 +10,7 @@
 //! | tga | imagecodecs' `tga_decode` (its tga.c) | `tga.rs` |
 //! | pnm | Pillow's PpmImagePlugin | `pnm.rs` |
 //! | jpegxl | imagecodecs' `jpegxl_decode` (libjxl) | `crate::jxl` (libjxl), at load |
-//! | heif | Windows' codecs (`_read_wic`) | `heif.rs`: most pictures by `heic.rs`, the rest by the system's codec |
+//! | heif | Windows' codecs (`_read_wic`) | `heif.rs`: most pictures by `heic.rs` and `heic_any.rs`, the rest by the system's codec |
 //! | raw, raw? | Windows' codecs (`_read_wic`) | `crate::raw` (P6-F10); the system's codec where that says so |
 //!
 //! Each port follows the first reader exactly, including where it gives up.
@@ -42,8 +42,10 @@
 mod apple;
 pub mod bmp;
 mod heic;
+mod heic_any;
 pub mod heif;
 pub mod hevc;
+pub mod hevc_decoder;
 #[cfg(not(any(windows, target_os = "macos")))]
 mod libheif;
 #[cfg(windows)]
@@ -54,7 +56,7 @@ pub mod pil;
 pub(crate) mod place;
 pub mod pnm;
 pub mod qoi;
-#[cfg(not(windows))]
+#[cfg(feature = "bundled-hevc")]
 mod soft_hevc;
 pub mod tga;
 pub mod vips;
@@ -70,12 +72,6 @@ use self::apple as system;
 use self::libheif as system;
 #[cfg(windows)]
 use self::wic as system;
-
-/// The decoder of the HEVC pictures in a HEIC (likewise).
-#[cfg(windows)]
-use self::mf as hevc_decoder;
-#[cfg(not(windows))]
-use self::soft_hevc as hevc_decoder;
 
 use std::path::Path;
 use std::sync::atomic::AtomicI32;
@@ -227,7 +223,7 @@ fn fits_need(width: usize, height: usize, per_pixel: usize, per_row: usize, budg
 /// HEIC is read on this PC (`kinds::KindRow::ready` asks). A function, as on
 /// Linux the answer comes at run time: libheif is loaded when it is there.
 pub fn heif_ready() -> bool {
-    hevc_decoder::READY || system::ready()
+    hevc_decoder::ready() || system::ready()
 }
 
 /// What messages call the system's own codecs.
