@@ -35,7 +35,20 @@ pub(crate) fn append_text_string<'a>(
     let bytes = text.as_bytes();
 
     let show_glyphs = matches!(font, TextStateFont::Font(_))
-        || (matches!(font, TextStateFont::Fallback(_)) && bytes.is_ascii());
+        || (matches!(font, TextStateFont::Fallback(..)) && bytes.is_ascii());
+    // DFV CHANGE: text whose font can't be had, and that would be seen, isn't left out, or
+    // shown as other letters, in silence. (Who gives fonts is asked once for each, so it
+    // can't tell of this page.)
+    if (!show_glyphs || matches!(font, TextStateFont::Fallback(_, true)))
+        && !bytes.is_empty()
+        && ctx.ocg_state.is_visible()
+        && !matches!(
+            ctx.text_state().render_mode,
+            TextRenderingMode::Invisible | TextRenderingMode::Clip
+        )
+    {
+        (ctx.settings.warning_sink)(InterpreterWarning::MissingLetter);
+    }
 
     let mut cur_idx = 0;
     while cur_idx < bytes.len() {

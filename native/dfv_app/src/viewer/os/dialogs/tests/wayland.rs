@@ -19,11 +19,11 @@ use super::super::foreign::export;
 fn compositor(mut sock: UnixStream, globals: &'static [(&'static str, u32)], tell: Sender<String>) {
     let mut are: HashMap<u32, String> = HashMap::from([(1, "wl_display".into())]);
     let mut say = sock.try_clone().unwrap();
-    let mut event = |object: u32, code: u32, args: &[u32]| {
+    let bytes = |object: u32, code: u32, args: &[u32]| -> Vec<u8> {
         let words = [object, ((8 + args.len() as u32 * 4) << 16) | code];
-        let bytes: Vec<u8> = words.iter().chain(args).flat_map(|w| w.to_ne_bytes()).collect();
-        say.write_all(&bytes)
+        words.iter().chain(args).flat_map(|w| w.to_ne_bytes()).collect()
     };
+    let mut event = |object: u32, code: u32, args: &[u32]| say.write_all(&bytes(object, code, args));
     let text = |s: &str| -> Vec<u32> {
         let mut b = s.as_bytes().to_vec();
         b.push(0);
@@ -41,8 +41,9 @@ fn compositor(mut sock: UnixStream, globals: &'static [(&'static str, u32)], tel
         let of = are.get(&object).cloned().unwrap_or_default();
         match (&*of, what & 0xffff) {
             ("wl_display", 0) => {
-                event(last(1), 0, &[0]).unwrap();
-                event(1, 1, &[last(1)]).unwrap();
+                // (In one piece, as a compositor's buffer goes out: whoever has read the
+                // first may be gone before a second one is written.)
+                sock.write_all(&[bytes(last(1), 0, &[0]), bytes(1, 1, &[last(1)])].concat()).unwrap();
             }
             ("wl_display", 1) => {
                 are.insert(last(1), "wl_registry".into());

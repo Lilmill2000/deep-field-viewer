@@ -6,7 +6,7 @@
 #   on-windows    runs them on x86-64 and on Arm: Windows there gets that program
 #   unix          the same on two Macs, two Linux machines and two containers
 #                 with the oldest C library the program runs on
-#                 (Two machines of a slow kind share the tests: "part". One of them has the program.)
+#                 (Two machines of a slow kind share the tests: "part". The program is the window's job's there.)
 #   report        their numbers side by side
 #   window-on-linux  the program's window under Xvfb and weston (the Macs' is in `unix`)
 # What was kept of an earlier run may take 5 minutes to come: it stood still for 45 once.
@@ -353,12 +353,13 @@ jobs:
         run: python3 dfv_engine/tests/fixtures/fixture_values.py arrived
       - name: Tests
         run: python3 ci/run_tests.py run --part ${{ matrix.part || 0 }} --report report/tests.json
+      # (Where two share the tests the window's job has the program, and sweeps: building it takes the Intel Mac 16 minutes.)
       - name: Build the program
         id: program
-        if: ${{ !cancelled() && matrix.part != 2 }}
+        if: ${{ !cancelled() && !matrix.part }}
         run: time cargo build -p dfv_app --release --locked
       - name: Keep the crates
-        if: ${{ !cancelled() && steps.program.outcome == 'success' && steps.crates.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && (steps.program.outcome == 'success' || matrix.part == 1) && steps.crates.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -390,7 +391,7 @@ jobs:
 
   report:
     name: report
-    needs: [on-windows, unix]
+    needs: [on-windows, unix, window-on-macos]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -530,6 +531,18 @@ jobs:
       - name: Fixtures
         if: ${{ !cancelled() }}
         run: python3 dfv_engine/tests/fixtures/fixture_values.py arrived
+      # (On the other Mac the job with the tests does this.)
+      - name: The program over all fixtures
+        if: ${{ !cancelled() && matrix.os == 'macos-26-intel' }}
+        run: python3 ci/sweep.py check target/release/dfv_app --report report/sweep.json
+      - name: What the program needs of its system
+        if: ${{ !cancelled() && matrix.os == 'macos-26-intel' }}
+        run: python3 ci/needs.py target/release/dfv_app
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && matrix.os == 'macos-26-intel' }}
+        with:
+          name: report-${{ matrix.os }}-3
+          path: native/report
       # The tests of dfv_app; words, the window's layer and the menu bar by themselves (P6-L3a).
       - name: The window's macOS side
         if: ${{ !cancelled() }}

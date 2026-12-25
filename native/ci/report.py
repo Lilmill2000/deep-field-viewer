@@ -4,7 +4,7 @@
 
 FOLDER has a folder report-MACHINE for each, with run_tests.py's tests.json and
 sweep.py's sweep.json; report-MACHINE-1 and -2 where two of a kind shared the
-tests. Ends with 1 when a machine's report is missing.
+tests, and -3 where a third swept. Ends with 1 when a machine's report is missing.
 """
 import collections
 import json
@@ -28,7 +28,7 @@ def main():
     for machine in MACHINES:
         parts = ("-1", "-2") if machine in SHARED else ("",)
         # (Which of the two swept is native.yml's to say.)
-        swept = next((p for p in parts if os.path.exists(os.path.join(sys.argv[1], f"report-{machine}{p}", "sweep.json"))), parts[-1])
+        swept = next((p for p in (*parts, "-3") if os.path.exists(os.path.join(sys.argv[1], f"report-{machine}{p}", "sweep.json"))), parts[-1])
         for name, part, to in (*(("tests.json", part, tests) for part in parts), ("sweep.json", swept, sweeps)):
             path = os.path.join(sys.argv[1], f"report-{machine}{part}", name)
             if os.path.exists(path):

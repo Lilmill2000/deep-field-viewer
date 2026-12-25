@@ -2,7 +2,8 @@
 //! process may use (`RLIMIT_AS`), as the system's own when it promises no more
 //! memory. macOS takes such a limit and holds nobody to it: there the
 //! program's allocator is told (P6-S5). It answers for this program's own big
-//! blocks; what a C library takes for itself passes it by.
+//! blocks (over 1 MB); smaller ones, and what a C library takes for itself, pass
+//! it by.
 #![allow(dead_code)]
 
 use std::alloc::{GlobalAlloc, Layout};
@@ -98,10 +99,24 @@ pub fn committed() -> u64 {
     pages.split(' ').next().unwrap().parse::<u64>().unwrap() * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64
 }
 
-/// (The most it ever had in memory: macOS tells no more without its own calls.)
+/// What macOS counts as this process' own memory: what it has written to and not given
+/// back, whether it lies in memory, is pressed together or swapped out; no files. Now, and
+/// the most it ever was. (`getrusage`, asked here before 2026-12-25, knows only a most, so
+/// all that was ever used was "kept".)
+#[cfg(target_os = "macos")]
+fn footprint() -> [u64; 2] {
+    // SAFETY: the structure this flavour fills in.
+    unsafe {
+        let mut now: libc::rusage_info_v4 = std::mem::zeroed();
+        let at = &mut now as *mut libc::rusage_info_v4 as *mut libc::rusage_info_t;
+        assert_eq!(libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, at), 0);
+        [now.ri_phys_footprint, now.ri_lifetime_max_phys_footprint]
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub fn committed() -> u64 {
-    peak()
+    footprint()[0]
 }
 
 /// What this process has in memory now, files aside. (Addresses alone cost
@@ -120,15 +135,23 @@ pub fn held() -> u64 {
     line.trim().split(' ').next().unwrap().parse::<u64>().unwrap() << 10
 }
 
+/// (Its allocator is asked to give back what it keeps, as glibc's above.)
 #[cfg(target_os = "macos")]
 pub fn held() -> u64 {
-    peak()
+    settle();
+    committed()
 }
 
 /// The most this process ever had in memory; what it asked for and never
 /// wrote to doesn't count here, as it does on Windows.
+#[cfg(target_os = "linux")]
 pub fn peak() -> u64 {
     dfv_engine::sys::peak().unwrap()
+}
+
+#[cfg(target_os = "macos")]
+pub fn peak() -> u64 {
+    footprint()[1]
 }
 
 /// How many files, pipes and the like it has open.

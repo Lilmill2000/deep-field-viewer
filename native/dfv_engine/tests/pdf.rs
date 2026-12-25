@@ -518,7 +518,7 @@ fn letters_that_the_standard_fonts_lack() {
             let (ink, letters, warning) = written(&named(base, names), "ABC");
             println!("{base}, {names}: {ink} dark pixels, {warning:?}");
             assert!(ink > 3000 || !cfg!(windows) && warning.is_some_and(|w| w.contains("font")), "{base}, {names}");
-            assert!(letters != written(&named(base, names), "BAC").1, "{base}, {names}");
+            assert!(ink == 0 || letters != written(&named(base, names), "BAC").1, "{base}, {names}");
         }
     }
     for base in ["Wingdings-Regular", "Webdings"] {
@@ -527,8 +527,8 @@ fn letters_that_the_standard_fonts_lack() {
         let is_there = !cfg!(windows) || Path::new(r"C:\Windows\Fonts\wingding.ttf").exists() && Path::new(r"C:\Windows\Fonts\webdings.ttf").exists();
         assert!(if cfg!(windows) && is_there { ink > 1000 && warning.is_none() } else { ink > 1000 || warning.is_some() }, "{base}");
     }
-    let (_, _, warning) = written(&named("Helvetica", "/uniFDD0"), "A");
-    assert!(warning.as_ref().is_some_and(|w| w.contains("font")), "{warning:?}");
+    let (ink, _, warning) = written(&named("Helvetica", "/uniFDD0"), "A");
+    assert!(warning.as_ref().is_some_and(|w| w.contains("font")), "{warning:?}, {ink} dark pixels");
     let (_, _, warning) = written("/BaseFont /Helvetica", "A usual line");
     assert_eq!(warning, None);
     std::fs::remove_dir_all(dir).unwrap();

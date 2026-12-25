@@ -396,6 +396,12 @@ fn child() {
         let want = run(case, &out);
         let mut plain: Option<Made> = None;
         assert!(want != Err("memory".into()), "{}: no memory from the start", case.name);
+        // (Windows Server has the HEIF extension without HEVC's: with all its memory it doesn't
+        // open one of these either, and has other words for it the first time than later.)
+        if want.as_ref().is_err_and(|e| e.contains("HEVC Video Extensions")) && case.file.extension().is_some_and(|e| e == "heic") {
+            println!("{}: nobody here decodes it: skipped", case.name);
+            continue;
+        }
         for (w, &(way, over, on)) in WAYS.iter().enumerate() {
             if (i, w) < (from[0], from[1]) || (over == 0 && self::folder().is_some()) {
                 continue;
@@ -574,7 +580,7 @@ fn part(part: usize) -> (usize, Vec<String>) {
                     } else if let Some(w) = l.strip_prefix("wrong ") {
                         println!("WRONG {w}");
                         wrong.push(w.to_string());
-                    } else if l.starts_with("done ") {
+                    } else if l.starts_with("done ") || l.ends_with(": skipped") {
                         println!("{l}");
                     }
                     ended |= l == "child ok";

@@ -13,7 +13,8 @@ ships: on 50 test programs that takes half an hour.
 
 A test that finds no corpus, codec, font or service says so in a line of its own
 that ends in "skipped" (or begins with "skipped:"): only so it isn't counted as passed;
-one that is for a person or for another test is `#[ignore = "why"]`.
+one that is for a person or for another test is `#[ignore = "why"]`. A line that begins
+with "told: " is shown whether the test passes or not.
 """
 import argparse
 import collections
@@ -32,8 +33,10 @@ LIST = os.path.join(QUICK, "tests.json")
 CRATES = ("dfv_core", "dfv_engine", "dfv_app")
 LIMIT = 900         # seconds for one program; the longest takes 100 on a slow machine
 
-# Half of the time of all: part 1.
-LONG = {"dfv_engine/export_save", "dfv_engine/jp2_life", "dfv_engine/colour"}
+# Half of the time of all: part 1. (Run 51839090514, minutes on the Intel Mac: 40 of 86, on Windows on Arm 33 of 76;
+# with the first three alone part 2 had 73 there after 21 of building, and was cut off at its 90.)
+LONG = {"dfv_engine/export_save", "dfv_engine/jp2_life", "dfv_engine/colour", "dfv_engine/big", "dfv_engine/export_rich",
+        "dfv_engine/export_piece", "dfv_engine/export_details"}
 
 # Ignored tests that only want to be alone in their process.
 ALONE = [("dfv_engine/unix_memory", "what_is_left_is_not_an_old_answer")]
@@ -136,7 +139,7 @@ def the_rest(test, results):
     for name in re.findall(r"^(\S+): test$", listed, re.M):
         if name in results and results[name][0] != "failed":
             continue
-        alone, _, show = run_one(test, ("--exact", name))
+        alone, _, show, _ = run_one(test, ("--exact", name))
         state, why = alone.get(name, ("failed", ""))
         if "(the program)" in alone:
             state, why = "failed", alone["(the program)"][1]
@@ -148,7 +151,7 @@ def the_rest(test, results):
 
 
 def run_one(test, more=()):
-    """(results {test: (state, why)}, seconds, what to show when it failed)."""
+    """(results {test: (state, why)}, seconds, what to show when it failed, what tests tell in any case)."""
     start, clock = time.monotonic(), time.time()
     quiet = [n for t, n in QUIET if t == test["name"]]
     args = more or [*(["--exact"] if quiet else []), *(a for n in quiet for a in ("--skip", n))]
@@ -178,7 +181,9 @@ def run_one(test, more=()):
         results["(the program)"] = ("failed", f"ended with {code}")
     else:
         show = "\n".join(f"---- {n}\n{said.get(n, '').strip()}" for n in failed)
-    return results, time.monotonic() - start, show
+    # (What a test that passed has measured: the lines of its that begin so.)
+    told = [(n, line[6:]) for n, text in said.items() for line in text.splitlines() if line.startswith("told: ")]
+    return results, time.monotonic() - start, show, told
 
 
 def why_said(why):
@@ -206,7 +211,7 @@ def run(report, part):
     assert LONG <= {t["name"] for t in tests}, "a test program in LONG has another name now"
     jobs = [(t, ()) for t in tests if not part or (t["name"] in LONG) == (part == 1)]
     for test, more in jobs:     # (It grows.)
-        results, seconds, show = run_one(test, more)
+        results, seconds, show, told = run_one(test, more)
         jobs += [(test, ("--ignored", "--exact", name)) for n, name in ALONE if n == test["name"] and not more and name in results]
         jobs += [(test, ("--exact", name)) for n, name in QUIET if n == test["name"] and not more]
         for name, (state, why) in results.items():
@@ -219,6 +224,8 @@ def run(report, part):
         if not results and not more:
             continue        # (Nothing in it is for this system.)
         print(f'{test["name"]}: {", ".join(f"{n} {state}" for state, n in sorted(count.items()))} in {seconds:.1f} s', flush=True)
+        for name, line in told:
+            print(f"  {name}: {line}")
         nothing = more and not count["passed"] + count["skipped"]       # (It has another name now.)
         if count["failed"] or nothing or count["known"]:
             bad += [test["name"]] if count["failed"] or nothing else []

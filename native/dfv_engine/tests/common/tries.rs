@@ -121,6 +121,22 @@ pub fn over(began: Instant, most: Duration) -> bool {
     quiet_since(began) >= most
 }
 
+/// `over`, where the wait is for a thread that gives way to all others (the one that reads
+/// ahead). While every processor has work, this program's other tests among it, such a
+/// thread has no turn for seconds: with 8 busy threads on 4 processors 2.1 to more than 8 s
+/// each time. So only the time counts in which a processor was free; ten times `most` is
+/// the end in any case.
+pub fn over_for_one_that_gives_way(began: Instant, most: Duration) -> bool {
+    watched();
+    let waited = began.elapsed();
+    if waited <= most || waited > 10 * most {
+        return waited > most;
+    }
+    look();
+    let full: Duration = pieces(began, 0).iter().filter(|p| p.1 > cpus() as f64 * 0.9).map(|p| p.0).sum();
+    waited.saturating_sub(full) >= most
+}
+
 // --- Whether the PC is quiet ---------------------------------------------------
 
 /// A moment: what the system and this process had done until then.

@@ -1058,7 +1058,7 @@ fn the_window_and_the_picture_change() {
     rig.v.until("the end of reading ahead", |a| a.cache.report().inflight.is_none());
     let began = std::time::Instant::now();
     while let Err(e) = std::fs::remove_file(rig.dir.join("2.tif")) {
-        assert!(e.raw_os_error() == Some(32) && !crate::tries::over(began, Duration::from_secs(2)), "somebody keeps it: {e}");
+        assert!(e.raw_os_error() == Some(32) && !crate::tries::over_for_one_that_gives_way(began, Duration::from_secs(2)), "somebody keeps it: {e}");
         std::thread::sleep(Duration::from_millis(5));
     }
     rig.v.app(|a| a.open_path(rig.dir.join("2.tif"), crate::viewer::opener::Trigger::Open));

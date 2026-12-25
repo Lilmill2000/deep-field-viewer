@@ -1100,3 +1100,21 @@ fn held_to_a_level_every_library_does_the_same_work() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// (For P6-L8's first upload only.) What `rcpps` answers here, which libjxl uses.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn what_rcpps_answers() {
+    use std::arch::x86_64::*;
+    #[allow(unused_unsafe)]
+    let brand: Vec<u8> = (0x8000_0002u32..=0x8000_0004).flat_map(|n| {
+        let r = unsafe { __cpuid(n) };
+        [r.eax, r.ebx, r.ecx, r.edx].into_iter().flat_map(u32::to_le_bytes)
+    }).collect();
+    let answer = |x: f32| unsafe { _mm_cvtss_f32(_mm_rcp_ss(_mm_set_ss(x))) };
+    let table: String = (0..4096u32).map(|i| {
+        let bits = answer(f32::from_bits(0x3F80_0000 | i << 11 | 1 << 10)).to_bits();
+        format!("{:04x}", bits >> 11 & 0xFFFF)
+    }).collect();
+    println!("told: {} rcpps {table}", String::from_utf8_lossy(&brand).replace('\0', ""));
+}

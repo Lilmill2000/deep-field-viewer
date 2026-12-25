@@ -384,7 +384,7 @@ impl<'a> Context<'a> {
         self.interpreter_cache
             .font_cache
             .standard_font(StandardFont::Helvetica, &self.settings.font_resolver)
-            .map(TextStateFont::Fallback)
+            .map(|font| TextStateFont::Fallback(font, false))
     }
 
     pub(crate) fn resolve_font(&mut self, font_dict: &Dict<'a>) -> Option<TextStateFont<'a>> {
@@ -399,7 +399,14 @@ impl<'a> Context<'a> {
         } else {
             (self.settings.warning_sink)(InterpreterWarning::UnsupportedFont);
 
-            self.fallback_font()
+            // DFV CHANGE: whose bytes may look like letters that aren't meant.
+            let composite = font_dict
+                .get::<Name<'_>>("Subtype")
+                .is_some_and(|name| &*name == b"Type0");
+            self.fallback_font().map(|font| match font {
+                TextStateFont::Fallback(font, _) => TextStateFont::Fallback(font, composite),
+                font => font,
+            })
         }
     }
 }

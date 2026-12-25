@@ -99,7 +99,8 @@ impl<'a> State<'a> {
 #[derive(Clone, Debug)]
 pub(crate) enum TextStateFont<'a> {
     Font(Font<'a>),
-    Fallback(Font<'a>),
+    /// DFV CHANGE: and whether the font it stands for may have several bytes to a letter.
+    Fallback(Font<'a>, bool),
 }
 
 impl<'a> Deref for TextStateFont<'a> {
@@ -108,7 +109,7 @@ impl<'a> Deref for TextStateFont<'a> {
     fn deref(&self) -> &Self::Target {
         match self {
             TextStateFont::Font(f) => f,
-            TextStateFont::Fallback(f) => f,
+            TextStateFont::Fallback(f, _) => f,
         }
     }
 }

@@ -17,7 +17,9 @@ use super::alloc::Alloc;
 use super::spare::LARGEST;
 
 /// A request for this much more is checked: it asks the system how much there
-/// is (15 to 50 us; writing to 64 MB for the first time takes about 12 ms).
+/// is (15 to 50 us; writing to 64 MB for the first time takes about 12 ms). Under a limit
+/// of `allow`'s every counted block is checked: macOS holds nobody to a limit of its own,
+/// and work whose blocks are all smaller than this never met one there.
 const CHECKED: usize = 64 << 20;
 
 /// The system's own allocator can grow a block of this alignment or less in
@@ -49,7 +51,7 @@ static DONE: AtomicUsize = AtomicUsize::new(0);
 /// The most this process may have in all, whatever the system has.
 static ALLOWED: AtomicUsize = AtomicUsize::new(usize::MAX);
 
-/// Judge requests as on a PC that has `bytes` for this process and no more.
+/// Judge requests as on a PC that has `bytes` for this process and no more (for tests).
 pub fn allow(bytes: usize) {
     ALLOWED.store(bytes, Relaxed);
 }
@@ -138,7 +140,7 @@ fn left() -> usize {
 /// `more`. (Other memory of ours, small blocks or a C library's, is only in
 /// what is left.)
 fn take(more: usize) -> bool {
-    if more < CHECKED {
+    if more < CHECKED && ALLOWED.load(Relaxed) == usize::MAX {
         TAKEN.fetch_add(more, Relaxed);
         return true;
     }

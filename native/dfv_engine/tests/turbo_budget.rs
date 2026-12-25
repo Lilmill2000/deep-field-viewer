@@ -231,8 +231,8 @@ fn small_commit_child() {
     let job = job::Job::of_this_process();
     // (Linux counts addresses, not what is used of them: the test program itself, its
     // libraries and the stacks of its threads are there before anything is opened, more
-    // of them on some systems than the 40 MB that tall.tif leaves.)
-    let before = if cfg!(target_os = "linux") { job::committed() } else { 0 };
+    // of them on some systems than the 40 MB that tall.tif leaves. macOS counts the libraries.)
+    let before = if cfg!(windows) { 0 } else { job::committed() };
     println!("{} MB of addresses before", before >> 20);
     job.set(Some(before + (160 << 20)));
     assert!(Vec::<u8>::new().try_reserve_exact(200 << 20).is_err(), "the limit does not hold");

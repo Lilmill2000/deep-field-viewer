@@ -578,8 +578,8 @@ impl Viewer {
         with_app(f).expect("no handler runs")
     }
 
-    /// The window's messages, until `done`; no longer than 20 s (`tries::over`: the
-    /// threads that read ahead get the least of a busy PC).
+    /// The window's messages, until `done`; no longer than 20 s (the threads that
+    /// read ahead get the least of a busy PC: `tries`).
     pub(super) fn until(&self, what: &str, mut done: impl FnMut(&mut App) -> bool) {
         self.until_so(what, || with_app(&mut done) == Some(true));
     }
@@ -587,7 +587,7 @@ impl Viewer {
     fn until_so(&self, what: &str, mut done: impl FnMut() -> bool) {
         let began = std::time::Instant::now();
         while !self.win.run(Duration::from_millis(100), &mut done) {
-            let over = self.win.seen(|s| s.closed) || crate::tries::over(began, Duration::from_secs(20));
+            let over = self.win.seen(|s| s.closed) || crate::tries::over_for_one_that_gives_way(began, Duration::from_secs(20));
             assert!(!over, "never came: {what}, after {:?}", began.elapsed());
         }
     }
@@ -605,10 +605,11 @@ impl Viewer {
     /// The viewer is closed, and `dir` goes (its pictures were in use till now).
     pub(super) fn end(self, dir: PathBuf) {
         drop(self);
-        // (Within 2 s; the threads that read them come to their end when the PC lets them.)
+        // (Within 2 s; the threads that read them come to their end when the PC lets them:
+        // what was being read ahead is let go of when its thread has its next turn.)
         let began = std::time::Instant::now();
         while std::fs::remove_dir_all(&dir).is_err() {
-            assert!(!crate::tries::over(began, Duration::from_secs(2)), "something still has {} open after {:?}", dir.display(), began.elapsed());
+            assert!(!crate::tries::over_for_one_that_gives_way(began, Duration::from_secs(2)), "something still has {} open after {:?}", dir.display(), began.elapsed());
             std::thread::sleep(Duration::from_millis(10));
         }
     }

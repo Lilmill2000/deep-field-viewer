@@ -374,6 +374,11 @@ fn read_list() -> Vec<Named> {
             let path = entry.path();
             if is_font(&path) {
                 let name = plain(&path.file_stem().unwrap_or_default().to_string_lossy());
+                // (macOS' own for what no font has: a frame for every character there is,
+                // none of them a letter. With it nothing would ever be missing.)
+                if name.starts_with("lastresort") {
+                    continue;
+                }
                 let several = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ttc") || e.eq_ignore_ascii_case("otc"));
                 fonts.push(Named { name, file: path, face: (!several).then_some(0) });
             } else if deep < DEEP && entry.file_type().is_ok_and(|t| t.is_dir()) {
