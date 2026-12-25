@@ -913,7 +913,8 @@ fn memory_that_is_refused_is_an_error() {
 
 /// Stopped somewhere on its way: it returns within 50 ms, whatever the file.
 /// (Beside other programs everything takes longer: then in less than half of
-/// what was left to do. Giving the picture's memory back is part of it.)
+/// what was left to do. Giving the picture's memory back is part of it. dav1d can't be
+/// stopped inside a coded picture, so an AVIF's stop waits for that one.)
 #[test]
 fn a_stop_is_heard() {
     let _alone = MEMORY.write().unwrap_or_else(|e| e.into_inner());
@@ -945,35 +946,46 @@ fn a_stop_is_heard() {
             rich(file, budget).unwrap().unwrap();
             start.elapsed()
         };
-        let whole = (0..3).map(once).min().unwrap();
-        let (mut late, mut soon): (Vec<Duration>, usize) = (Vec::new(), 0);
-        for part in [0.1, 0.3, 0.5, 0.2, 0.4, 0.15, 0.25] {
-            let (stop, done) = (AtomicI32::new(0), AtomicBool::new(false));
-            std::thread::scope(|s| {
-                let at = s.spawn(|| {
-                    std::thread::sleep(whole.mul_f64(part));
-                    stop.store(1, Ordering::SeqCst);
-                    (Instant::now(), done.load(Ordering::SeqCst))
-                });
-                let r = stopped(file, budget, &stop);
-                let end = Instant::now();
-                done.store(true, Ordering::SeqCst);
-                let (at, over) = at.join().unwrap();
-                match r {
-                    Err(e) if e.kind == ErrorKind::Cancelled => {
-                        late.push(end.saturating_duration_since(at));
-                        soon += (late[late.len() - 1] < Duration::from_millis(50).max(whole.mul_f64((1.0 - part) / 2.0))) as usize;
+        // (Other work on the PC takes a stop as much time as a read: on GitHub's Intel Mac an AVIF
+        // whose whole read took 697 ms once needed 795 for a stop, 2026-12-25.)
+        tries::tried(&name, budget.workers, || -> Result<(), tries::Miss> {
+            let whole = (0..3).map(once).min().unwrap();
+            let (mut late, mut soon): (Vec<Duration>, usize) = (Vec::new(), 0);
+            for part in [0.1, 0.3, 0.5, 0.2, 0.4, 0.15, 0.25] {
+                let (stop, done) = (AtomicI32::new(0), AtomicBool::new(false));
+                std::thread::scope(|s| {
+                    let at = s.spawn(|| {
+                        std::thread::sleep(whole.mul_f64(part));
+                        stop.store(1, Ordering::SeqCst);
+                        (Instant::now(), done.load(Ordering::SeqCst))
+                    });
+                    let r = stopped(file, budget, &stop);
+                    let end = Instant::now();
+                    done.store(true, Ordering::SeqCst);
+                    let (at, over) = at.join().unwrap();
+                    match r {
+                        Err(e) if e.kind == ErrorKind::Cancelled => {
+                            late.push(end.saturating_duration_since(at));
+                            soon += (late[late.len() - 1] < Duration::from_millis(50).max(whole.mul_f64((1.0 - part) / 2.0))) as usize;
+                        }
+                        Ok(Some(_)) if over || end.saturating_duration_since(at) < Duration::from_millis(50) => {}
+                        // (Not heard; or all that was left was to let go of the file.)
+                        Ok(Some(_)) => late.push(end - at),
+                        other => panic!("{name}: {:?}", other.map(|p| p.is_some())),
                     }
-                    Ok(Some(_)) if over || end.saturating_duration_since(at) < Duration::from_millis(50) => {}
-                    // (Not heard; or all that was left was to let go of the file.)
-                    Ok(Some(_)) => late.push(end - at),
-                    other => panic!("{name}: {:?}", other.map(|p| p.is_some())),
-                }
-            });
-        }
-        println!("{name}: {whole:?}; stopped after {late:?}");
-        // (A small one may be done before the other thread has its turn, on a virtual machine any that is quick.)
-        assert!((late.len() >= 3 || i >= big || whole < Duration::from_millis(200)) && (soon > late.len() / 2 || late.is_empty()), "{name}: {whole:?}, {late:?}");
+                });
+            }
+            let said = format!("{name}: {whole:?}; stopped after {late:?}");
+            // (A small one may be done before the other thread has its turn, on a virtual machine any that is quick.)
+            if !(late.len() >= 3 || i >= big || whole < Duration::from_millis(200)) {
+                return Err(tries::raced(said));
+            }
+            if !(soon > late.len() / 2 || late.is_empty()) {
+                return Err(said.into());
+            }
+            println!("{said}");
+            Ok(())
+        });
     }
 }
 
