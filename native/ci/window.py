@@ -1435,10 +1435,12 @@ def looked_into(place, name, **more):
     out = os.path.join(A.out, f"{name}.strace")
     with Viewer(place, picture("1.jpg"), before=["strace", "-f", "-r", "-s", "80", "-o", out], **more) as v:
         traced = v.p
-        # (Its socket has the program's own number, not strace's.)
-        child = wait("strace's child", lambda: open(f"/proc/{traced.pid}/task/{traced.pid}/children").read().split())
-        runtime = f"{v.runtime}/dfv-test-{child[0]}.sock"
-        wait("its socket", lambda: os.path.exists(runtime), 20)
+        # (Its socket has the program's own number, not strace's. The first child isn't always the program: strace
+        # tries on one of its own first what the kernel can do.)
+        def its_socket():
+            children = open(f"/proc/{traced.pid}/task/{traced.pid}/children").read().split()
+            return next(filter(os.path.exists, (f"{v.runtime}/dfv-test-{child}.sock" for child in children)), None)
+        runtime = wait("its socket", its_socket, 20)
         os.symlink(runtime, f"{v.runtime}/dfv-test-{traced.pid}.sock")
         v.shows("1.jpg", 30)
         v.ask("close")

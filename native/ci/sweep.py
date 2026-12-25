@@ -78,7 +78,7 @@ BY_ITS_CODEC = {} if sys.platform == "win32" else dict.fromkeys(("jxr_junk_pixel
 # between the two (None: it says something else of the picture too, or another picture is right), and why.
 BY_IMAGEIO = {} if sys.platform != "darwin" else {
     **dict.fromkeys(("heic_plain.heic", "heic_tiles.heic"), (3, "ImageIO spreads the colours, stored for two by two pixels, over them otherwise")),
-    # (Until our own reader has them on every system, P6-F10b. Windows' codec shows the three first as black.)
+    # (Until our own reader has them on every system, P6-F10b. Windows' codec shows cmyk and cut as black, and of cmyka another picture.)
     **dict.fromkeys(("wic_raw_cmyk.dng", "wic_raw_cmyka.dng", "wic_raw_cut.dng", "wic_raw_assoc.dng", "wic_raw_palette.dng", "wic_raw_bilevel.dng",
                      "wic_raw_grey.dng", "wic_raw_grey16.dng", "wic_raw_rgb16.dng"),
                     (None, "a DNG that no reader of ours takes; ImageIO makes 8-bit colours of it, rounded otherwise"))}

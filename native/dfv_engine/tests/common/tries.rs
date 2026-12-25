@@ -185,7 +185,8 @@ fn pieces(from: Instant, threads: usize) -> Vec<(Duration, f64)> {
     let begin = seen.partition_point(|m| m.at <= from).saturating_sub(1);
     let mut ends: Vec<Moment> = Vec::new();
     for m in seen.iter().skip(begin) {
-        if ends.last().is_none_or(|last| m.at.saturating_duration_since(last.at) >= SHORTEST) {
+        // (A system that answers with what it said before has told nothing: that piece ends later.)
+        if ends.last().is_none_or(|last| m.at.saturating_duration_since(last.at) >= SHORTEST && m.all != last.all) {
             ends.push(*m);
         }
     }
@@ -197,7 +198,7 @@ fn pieces(from: Instant, threads: usize) -> Vec<(Duration, f64)> {
     let piece = |a: &Moment, b: &Moment| {
         let (all, idle) = (b.all.wrapping_sub(a.all), b.idle.wrapping_sub(a.idle));
         let long = b.at.saturating_duration_since(a.at);
-        let busy = cpus() as f64 * (1.0 - (idle as f64 / all.max(1) as f64).min(1.0));
+        let busy = if all == 0 { 0.0 } else { cpus() as f64 * (1.0 - (idle as f64 / all as f64).min(1.0)) };
         // (Threads for more than half of the processors: what they really had, or they would
         // hide the others. For fewer the others may well be tests of this process.)
         let own = if threads * 2 > cpus() { (b.ours - a.ours) / long.as_secs_f64() } else { threads as f64 };
@@ -210,7 +211,19 @@ fn pieces(from: Instant, threads: usize) -> Vec<(Duration, f64)> {
 fn others_since(from: Instant, threads: usize) -> f64 {
     std::thread::sleep(SHORTEST.saturating_sub(from.elapsed()));
     look();
+    // (Until the system has something new to tell.)
+    while from.elapsed() < Duration::from_secs(2) && !moved_since(from) {
+        std::thread::sleep(EVERY / 5);
+        look();
+    }
     pieces(from, threads).iter().map(|p| p.1).fold(0.0, f64::max)
+}
+
+/// Whether the system's count has gone on since the look at `from`.
+fn moved_since(from: Instant) -> bool {
+    let seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+    let begin = seen.partition_point(|m| m.at <= from).saturating_sub(1);
+    seen.get(begin).zip(seen.back()).is_some_and(|(first, last)| first.all != last.all)
 }
 
 /// Whether a PC is, where others keep so many busy.
@@ -264,17 +277,30 @@ fn processors() -> (u64, u64) {
     (n.iter().sum(), n.iter().skip(3).take(2).sum())
 }
 
+/// (Of each processor by itself: `host_statistics`, which has the sum, answers a program that isn't
+/// Apple's only some times a second, and with its last answer in between. An Intel Mac that nobody
+/// used seemed to have three of its four processors busy so, 2026-12-25.)
 #[cfg(target_os = "macos")]
 fn processors() -> (u64, u64) {
     unsafe extern "C" {
+        static mach_task_self_: u32;
         fn mach_host_self() -> u32;
-        fn host_statistics(host: u32, what: i32, told: *mut u32, numbers: *mut u32) -> i32;
+        fn host_processor_info(host: u32, what: i32, processors: *mut u32, told: *mut *mut u32, numbers: *mut u32) -> i32;
+        fn vm_deallocate(task: u32, at: usize, bytes: usize) -> i32;
     }
     static HOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let (mut n, mut numbers) = ([0u32; 4], 4); // user, system, idle, nice
-    // SAFETY: HOST_CPU_LOAD_INFO (3) writes these four numbers.
-    unsafe { host_statistics(*HOST.get_or_init(|| mach_host_self()), 3, n.as_mut_ptr(), &mut numbers) };
-    (n.iter().map(|&n| u64::from(n)).sum(), u64::from(n[2]))
+    let (mut processors, mut told, mut numbers) = (0, std::ptr::null_mut(), 0);
+    // SAFETY: PROCESSOR_CPU_LOAD_INFO (2) gives four numbers for each processor (user, system, idle,
+    // nice) in memory made for this process, which is given back.
+    unsafe {
+        if host_processor_info(*HOST.get_or_init(|| mach_host_self()), 2, &mut processors, &mut told, &mut numbers) != 0 || told.is_null() {
+            return (0, 0);
+        }
+        let n = std::slice::from_raw_parts(told, numbers as usize);
+        let sums = n.chunks_exact(4).fold((0, 0), |(all, idle), n| (all + n.iter().map(|&n| u64::from(n)).sum::<u64>(), idle + u64::from(n[2])));
+        vm_deallocate(mach_task_self_, told as usize, numbers as usize * 4);
+        sums
+    }
 }
 
 // --- Slower machines -------------------------------------------------------------
