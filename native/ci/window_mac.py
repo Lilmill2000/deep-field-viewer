@@ -930,7 +930,8 @@ def closed_in_a_load(place, name):
             said = tempfile.mktemp(dir=W.TMP)
             with W.Viewer(place, W.picture("big/big.png" if what == "a load" else "1.jpg"), DFV_TEST_CLOSING=said) as v:
                 if what == "a load":
-                    v.until("the load", lambda s: s["window_shown"] and s["loading"], 40)
+                    # (Or its end, when that came before the first look: another try then.)
+                    v.until("the load", lambda s: s["window_shown"] and (s["loading"] or s["complete"]), 40)
                     time.sleep(r.random() * 0.1)
                     loading = v.state()["loading"]
                 else:

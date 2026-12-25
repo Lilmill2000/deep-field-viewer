@@ -1546,11 +1546,13 @@ def upright(name, make):
 
 
 def in_and_out(v, want, name):
-    """F11 twice, the second a moment after the first, before the desktop has said a word
-    or just after it: it ends as the window it was. (Weston doesn't answer some of the
-    second ones, 2026-12-25: `window::full_late` asks again after half a second.)"""
+    """A picture, and F11 twice, the second a moment after the first, before the desktop has
+    said a word or just after it: it ends as the window it was. (After a picture the
+    next one has to wait for the desktop, and so has the answer to its word: weston
+    left the window in full screen once, 2026-12-25. `window::full_late` asks again.)"""
     took = []
     for i in range(40):
+        v.key("1" if i % 2 else "f")
         v.key("F11")
         time.sleep(i * 0.001)
         v.key("F11")

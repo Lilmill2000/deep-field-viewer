@@ -839,7 +839,20 @@ fn guessed<T>(stage: Stage, ns: f64, work: impl FnOnce() -> T) -> T {
         }
     }
     let over = AtomicBool::new(false);
-    let follow = || {
+    // (Windows gives a thread the processor for 30 ms at a time, its Server for up to 180:
+    // where more of them read than there are processors, the bar stood still for most of
+    // the load. Its thread works for some millionths of a second in each thousandth: so
+    // it goes before the others, and is there before they begin.)
+    #[cfg(windows)]
+    let (here, begins) = std::sync::mpsc::sync_channel::<()>(1);
+    let follow = move |over: &AtomicBool| {
+        #[cfg(windows)]
+        {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+            // SAFETY: this thread, which ends with this function.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+            let _ = here.try_send(());
+        }
         let begun = Instant::now();
         while !over.load(Ordering::Acquire) {
             stage.follow(0.8 * (1.0 - (-begun.elapsed().as_secs_f64() / (0.05 + ns / 4e9)).exp()));
@@ -849,7 +862,11 @@ fn guessed<T>(stage: Stage, ns: f64, work: impl FnOnce() -> T) -> T {
     std::thread::scope(|s| {
         let _over = Over(&over);
         // (Without that thread, the bar waits.)
-        let _ = std::thread::Builder::new().spawn_scoped(s, follow);
+        let _follow = std::thread::Builder::new().spawn_scoped(s, || follow(&over));
+        #[cfg(windows)]
+        if _follow.is_ok() {
+            let _ = begins.recv();
+        }
         work()
     })
 }
