@@ -99,7 +99,9 @@ fn it_stays_on_its_jpeg() {
     let dir = raws("raw-page", &names.iter().map(|n| (n.as_str(), size, size)).collect::<Vec<_>>());
     let v = Viewer::open_ahead(dir.join("1.dng"), (700, 500));
     rests(&v, "1.dng");
-    let read_ahead = |name: &str| v.until(name, |a| a.cache.report().entries.iter().any(|(path, _, made)| path.ends_with(name) && made.is_some()));
+    // (A weak PC, as GitHub's Mac with its three CPUs, reads nothing ahead before a page key.)
+    let weak = crate::viewer::cache::weak_pc();
+    let read_ahead = |name: &str| v.until(name, |a| weak || a.cache.report().entries.iter().any(|(path, _, made)| path.ends_with(name) && made.is_some()));
     let says = |v: &Viewer| {
         let (chip, warn, bar) = v.app(|a| (a.chrome.texts.chip, a.chrome.texts.warn.clone(), a.chrome.texts.bar.visible));
         assert_eq!((chip, warn.as_str(), bar), (true, words::RAW_CHIP, false));
@@ -119,7 +121,7 @@ fn it_stays_on_its_jpeg() {
             let name = if press == Key::PageDown { &names[k] } else { &names[4 - k] };
             read_ahead(name);
             assert!(key(v.win, press, NONE, false));
-            assert!(v.app(|a| a.shot.as_ref().unwrap().cache_hit), "{name}");
+            assert!(weak || v.app(|a| a.shot.as_ref().unwrap().cache_hit), "{name}");
             rests(&v, name);
             says(&v);
         }

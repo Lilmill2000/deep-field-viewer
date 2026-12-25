@@ -489,6 +489,14 @@ def bare(place, name):
     except subprocess.TimeoutExpired as e:
         said = (e.stdout or b"").decode() + "\nNOTHING MORE in 240 s"
     W.note(f"{name}: a bare program of AppKit's (ms): {', '.join(said.split(chr(10)))}")
+    # What nobody holds in it.
+    p = subprocess.Popen([W.TMP + "/bare"], stdout=subprocess.DEVNULL)
+    time.sleep(3)
+    known, unknown, _ = leaked(run("leaks", str(p.pid), seconds=300).stdout)
+    W.note(f"{name}: leaks in it: {known} connections to com.apple.linkd, {len(unknown)} others: "
+           + "; ".join(f"{u} {of_what(p.pid, int(re.search(r'0x[0-9a-f]+', u)[0], 16))}" for u in unknown[:3]))
+    p.kill()
+    p.wait()
     FULL, DOCK, ABOUT = (re.search(rf"^{word} ", said, re.M) is not None for word in ("in", "dock", "about"))
 
 
@@ -529,11 +537,13 @@ def gives_panels(place, name):
             look.cancel()
         took = time.time() - since
         time.sleep(2)
-        W.note(f"{name}: {'a file panel' if PANELS else 'NO FILE PANEL: this Mac gives none, and the viewer says so'} after {took:.1f} s")
+        # (It was 49 s once on the Intel runner, and then the next took more than two minutes.)
+        slow, PANELS = PANELS and took > 20, PANELS and took <= 20
+        W.note(f"{name}: {'A FILE PANEL TOO LATE TO TEST WITH' if slow else 'a file panel' if PANELS else 'NO FILE PANEL: this Mac gives none, and the viewer says so'} after {took:.1f} s")
         run("screencapture", "-x", os.path.join(W.A.out, name + ".png"))
-        if PANELS:
+        if PANELS or slow:
             v.mac("refuse")
-            W.wait("it to go", lambda: v.numbers()[2] == 0)
+            W.wait("it to go", lambda: v.numbers()[2] == 0, 60)
             v.close()
 
 
@@ -1072,7 +1082,7 @@ def leaks(place, name):
     times: with where each thing was asked for noted, as it is, and after a start alone. (On the M1 a piece of
     16 bytes was there twice, both times without the noting, which changes the system's malloc.)"""
     wrong = []
-    for how, rounds, logged in (("its places noted", 6, "1"), ("as it is", 3, None), ("a start alone", 0, None)):
+    for how, rounds, logged in (("its places noted", 6, "1"), ("as it is", 3, None), ("a start alone", 0, None), ("a start alone, noted in short", 0, "lite")):
         r = random.Random(W.A.seed)
         held = []
         with W.Viewer(place, *([W.picture("1.jpg")] if rounds else []), MallocStackLogging=logged) as v:
@@ -1103,8 +1113,12 @@ def of_what(pid, address):
     for i, line in enumerate(lines):
         at = re.search(r" ([0-9a-f]+)-([0-9a-f]+) ", line)
         if at and int(at[1], 16) <= address < int(at[2], 16):
-            return " | ".join(" ".join(x.split()) for x in lines[max(0, i - 2):i + 3])
-    return "no region"
+            break
+    else:
+        return "no region"
+    # (What is in it, addresses by their names; and who asked for it, where that was noted.)
+    held = run("sudo", "-n", "lldb", "-p", str(pid), "--batch", "-o", f"memory read -s8 -fA -c4 {address:#x}", "-o", f"memory read -s1 -fY -c32 {address:#x}", seconds=180)
+    return " ".join(line.split()) + "\n" + (held.stdout + held.stderr)[-1500:] + "\n" + run("malloc_history", str(pid), hex(address)).stdout[-3000:]
 
 
 def a_round(v, r):
