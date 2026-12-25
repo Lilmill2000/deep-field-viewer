@@ -218,11 +218,14 @@ def png_rich(path):
     if blob[12:16] != b"IHDR":
         return None, []
     w, h, depth, kind = struct.unpack(">IIBB", blob[16:26])
-    trns, animated, at = None, False, 8
+    trns, animated, data, at = None, False, False, 8
     while at + 12 <= len(blob):
         n, tag = struct.unpack(">I4s", blob[at:at + 8])
         if tag == b"tRNS":
             trns = blob[at + 8:at + 8 + n]
+        if tag == b"fcTL" and data and animated:
+            break                   # (what is wrong with a later frame is not the still picture's)
+        data |= tag == b"IDAT"
         if zlib.crc32(blob[at + 4:at + 8 + n]) != int.from_bytes(blob[at + 8 + n:at + 12 + n], "big") or at + 12 + n > len(blob):
             return None, []     # damaged: the plain road shows it
         animated |= tag == b"acTL"
@@ -285,7 +288,8 @@ def still(blob):
         if tag not in (b"acTL", b"fcTL", b"fdAT"):
             out.append(blob[at:at + 12 + n])
         at += 12 + n
-    return b"".join(out)
+    end = b"\0\0\0\0IEND\xaeB`\x82"
+    return b"".join(out + [end] * (out[-1] != end))          # (a cut file has none)
 
 
 # --------------------------------------------------------------------------------------

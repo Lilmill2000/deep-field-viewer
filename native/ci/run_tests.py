@@ -42,6 +42,7 @@ ALONE = [("dfv_engine/unix_memory", "what_is_left_is_not_an_old_answer")]
 # others of its program. (Beside 25 others, on four slower cores, they took 3 to 10 times what
 # they take on the PC their marks are from.) With a system where only that one has it.
 QUIET = [("dfv_engine/meta", "crafted_files"), ("dfv_engine/meta", "crafted_packets"),
+         ("dfv_engine/export_extra", "cancel_in_a_long_run"),
          ("dfv_engine/jp2_life", "a_look_comes_before_the_picture"),
          ("dfv_engine/jp2_life", "damaged_codestreams_end_in_a_picture_or_an_error"),
          ("dfv_engine/jp2_life", "small_files_that_ask_for_much_are_refused_at_once"),

@@ -30,6 +30,7 @@ folder than native/target/fixtures.
 import argparse
 import hashlib
 import io
+import json
 import os
 import re
 import sys
@@ -109,6 +110,11 @@ def wrong(values):
 
 def record():
     names = there()
+    # (`check` puts the kept index over the one just made: with new pictures it is an old one.)
+    listed = {f["name"] for f in json.loads(read("index.json"))["fixtures"]}
+    left = [n for n in names if "/" not in n and n.endswith(".expect.json") and n.removesuffix(".expect.json") not in listed]
+    if left:
+        raise SystemExit(f"index.json doesn't name {len(left)} of the pictures ({left[0]}): run make.py again, and record before check")
     parts = [own[len(own) // 2:][:200] for own in map(windows_own, (SRGB, SWOP)) if own]   # (nothing else holds these bytes)
     for name in names:
         if name not in WINDOWS and any(p in read(name) for p in parts):

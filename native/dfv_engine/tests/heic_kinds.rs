@@ -59,8 +59,15 @@ const TILES: [Coded; 4] = [
 /// (`hevc_decoder::windows_decoder_missing` is for the whole process).
 static ONE: Mutex<()> = Mutex::new(());
 
+/// (That Windows' decoder is missing, only the first picture finds out, and says so in
+/// other words than those after it; which one of the tests that is, is chance. So one
+/// is asked for here.)
 fn alone() -> MutexGuard<'static, ()> {
-    ONE.lock().unwrap_or_else(|p| p.into_inner())
+    let one = ONE.lock().unwrap_or_else(|p| p.into_inner());
+    if cfg!(windows) {
+        let _ = heic_own(&single(PLAIN, &[]), 1, true);
+    }
+    one
 }
 
 // ---------------------------------------------------------------------------
@@ -303,7 +310,7 @@ fn read_here(coded: &[Coded], file: &[u8]) -> bool {
 /// `file`, whose coded pictures are `coded`, shows `want` within `by` levels.
 fn shows(what: &str, coded: &[Coded], file: &[u8], want: &Image, by: u8) {
     if !read_here(coded, file) {
-        eprintln!("{what}: nobody here decodes it");
+        eprintln!("{what}: nobody here decodes it: skipped");
         return;
     }
     let got = own(file).unwrap_or_else(|why| panic!("{what}: {why}"));
@@ -824,6 +831,12 @@ fn without_microsofts_extension() {
     }
 
     let _one = alone();
+    // (Windows Server 2025 has Microsoft's HEIF extension without the HEVC one: there it
+    // is missing as it is.)
+    let there = !roads(&[Format::PLAIN]).is_empty();
+    if !there {
+        eprintln!("the pictures as Windows' own HEVC decoder has them, which isn't on this machine: skipped");
+    }
     let corpus = std::env::var_os("DFV_BENCH_DATA").map(std::path::PathBuf::from);
     let corpus = corpus.unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../dfv-bench-data"));
     let more = ["corpus/open/photo_heic/photo", "heic10/p3_10bit", "heic10/p3_10bit_grid", "heic10/pq_10bit"];
@@ -831,16 +844,17 @@ fn without_microsofts_extension() {
     let files = files.chain(more.map(|n| std::fs::read(corpus.join(format!("{n}.heic"))).ok()));
     for (i, file) in files.flatten().enumerate() {
         windows_decoder_missing(false);
-        let (_, with) = opened("with", &file);
+        let with = there.then(|| opened("with", &file).1);
         windows_decoder_missing(true);
         let _back = Back;
         if cfg!(feature = "bundled-hevc") {
             for _ in 0..2 {
                 let (_, without) = opened("without", &file);
+                let Some(with) = &with else { continue };
                 // (The grid, whose tiles have parameter sets of their own, Windows' codec
                 // reads as long as it can: beside the quarters' edges it draws them otherwise.)
                 let near = i == 2 && Image { w: 128, h: 96, px: without.clone() }.off(&Image { w: 128, h: 96, px: with.clone() }) <= 1;
-                assert!(without == with || near, "file {i}: the same pixels");
+                assert!(without == *with || near, "file {i}: the same pixels");
             }
             continue;
         }

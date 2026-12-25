@@ -189,6 +189,45 @@ fn a_pdf_without_loss() {
     rig.end();
 }
 
+/// Windows lets a process that has `SeRestorePrivilege` turned on make folders wherever it
+/// likes, whatever the rules there say. An administrator has it, turned off; Git's Bash
+/// turns it on for all it starts, and so for the tests on GitHub's machines, whose user
+/// is an administrator (2026-12-25). For this process it is turned off again.
+#[cfg(windows)]
+fn nobodys_rules_passed_over() {
+    #[repr(C)]
+    struct Rights {
+        count: u32,
+        which: [u32; 2],
+        on: u32,
+    }
+    #[allow(clashing_extern_declarations)]
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
+        fn LookupPrivilegeValueW(system: *const u16, name: *const u16, which: *mut [u32; 2]) -> i32;
+        fn AdjustTokenPrivileges(token: isize, all_off: i32, to: *const Rights, room: u32, was: *mut Rights, len: *mut u32) -> i32;
+    }
+    #[allow(clashing_extern_declarations)]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    let name: Vec<u16> = "SeRestorePrivilege\0".encode_utf16().collect();
+    let (mut token, mut len) = (0, 0);
+    let mut to = Rights { count: 1, which: [0; 2], on: 0 };
+    let mut was = Rights { count: 0, which: [0; 2], on: 0 };
+    // SAFETY: this process's own token, to ask and to adjust (0x28), and live numbers of the sizes the calls want.
+    unsafe {
+        assert_ne!(OpenProcessToken(GetCurrentProcess(), 0x28, &mut token), 0);
+        assert_ne!(LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut to.which), 0);
+        assert_ne!(AdjustTokenPrivileges(token, 0, &to, size_of::<Rights>() as u32, &mut was, &mut len), 0);
+        CloseHandle(token);
+    }
+    println!("SeRestorePrivilege was turned on: {}", was.count == 1 && was.on & 2 != 0);
+}
+
 /// Nothing can be saved beside them: that is said once, and they are offered again with
 /// the user's Pictures folder. If that is no good either both are told.
 #[test]
@@ -239,6 +278,7 @@ fn a_folder_that_takes_nothing() {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        nobodys_rules_passed_over();
         let icacls = |what: &[&str]| {
             let done = std::process::Command::new("icacls").arg(&at).args(what).creation_flags(0x0800_0000).output().unwrap();
             assert!(done.status.success(), "{done:?}");

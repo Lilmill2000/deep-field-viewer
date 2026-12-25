@@ -713,14 +713,28 @@ fn a_camera_named_tiff_is_a_raw_and_a_plain_one_is_read() {
     // NewSubfileType 1 under a .nef name: plain_tiff says no, so identify
     // says raw, which no planner reads (design §4.6). There is no sensor
     // data in it: both of RAW's readers refuse it, for good (P6-F10).
+    // macOS' own codec, asked last there, shows the plain picture it is:
+    // the pixels of plain_tiff_named.nef, which differs by that tag alone.
     let raw = dir.join("raw_like.nef");
     assert!(!plain_tiff(&raw));
     assert_eq!(identify(&raw).unwrap(), Some(Kind::Raw));
-    let e = Store::open(&raw, PLENTY).err().unwrap();
-    assert!(e.final_);
-    assert_eq!((e.kind, e.reason.as_str()), (ErrorKind::Unreadable, messages::unreadable_kind(Some("camera RAW")).as_str()));
-    assert!(e.to_string().contains("\n  flashraw: "), "{e}");
-    assert!(!cfg!(windows) || e.to_string().contains("\n  Windows codecs: "), "{e}");
+    match Store::open(&raw, PLENTY) {
+        Ok(_) if cfg!(target_os = "macos") => {
+            let (store, px, _) = load(&raw, PLENTY).unwrap();
+            assert!(store.header().how.contains("ImageIO"), "{}", store.header().how);
+            let want = rgb("plain_tiff_named.nef");
+            assert_eq!(px.len(), want.len());
+            let worst = px.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(worst <= 2, "{worst} levels from the picture");
+        }
+        Ok(_) => panic!("raw_like.nef was read"),
+        Err(e) => {
+            assert!(e.final_);
+            assert_eq!((e.kind, e.reason.as_str()), (ErrorKind::Unreadable, messages::unreadable_kind(Some("camera RAW")).as_str()));
+            assert!(e.to_string().contains("\n  flashraw: "), "{e}");
+            assert!(!cfg!(windows) || e.to_string().contains("\n  Windows codecs: "), "{e}");
+        }
+    }
     // A file of kind raw runs no planner at all (the planner's own tests
     // show it with a file that is not there).
     assert!(dfv_engine::planner::array_first(Kind::Raw));

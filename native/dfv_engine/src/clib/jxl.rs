@@ -46,6 +46,18 @@ pub struct BasicInfo {
     pub padding: [u8; 100],
 }
 
+/// `JxlFrameHeader`.
+#[repr(C)]
+pub struct FrameHeader {
+    /// In ticks.
+    pub duration: u32,
+    pub timecode: u32,
+    pub name_length: u32,
+    pub is_last: c_int,
+    /// `JxlLayerInfo`: a crop and a blending there never is, frames coming whole.
+    pub layer: [u32; 10],
+}
+
 /// `JxlPixelFormat`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -202,6 +214,8 @@ pub const DEC_NEED_MORE_INPUT: c_int = 2;
 pub const DEC_NEED_IMAGE_OUT_BUFFER: c_int = 5;
 pub const DEC_BASIC_INFO: c_int = 0x40;
 pub const DEC_COLOR_ENCODING: c_int = 0x100;
+/// A frame that is shown begins.
+pub const DEC_FRAME: c_int = 0x400;
 pub const DEC_FULL_IMAGE: c_int = 0x1000;
 /// `JxlEncoderStatus`.
 pub const ENC_SUCCESS: c_int = 0;
@@ -241,6 +255,8 @@ extern "C" {
     pub fn JxlDecoderProcessInput(dec: *mut c_void) -> c_int;
     #[link_name = "dfv_JxlDecoderGetBasicInfo"]
     pub fn JxlDecoderGetBasicInfo(dec: *const c_void, info: *mut BasicInfo) -> c_int;
+    /// At DEC_FRAME. (Cannot throw: it copies numbers.)
+    pub fn JxlDecoderGetFrameHeader(dec: *const c_void, header: *mut FrameHeader) -> c_int;
     #[link_name = "dfv_JxlDecoderSetImageOutBuffer"]
     pub fn JxlDecoderSetImageOutBuffer(dec: *mut c_void, format: *const PixelFormat, buffer: *mut c_void, size: usize) -> c_int;
     /// Instead of a buffer: every pixel comes once, in runs of one row.

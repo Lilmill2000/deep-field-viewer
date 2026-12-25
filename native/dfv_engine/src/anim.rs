@@ -1,6 +1,7 @@
 //! The frames of a moving picture, one after the other: GIF and WebP by item
-//! F8 (`small::nsgif`, `small::webp`), APNG, AVIF and JPEG XL by F8b. The
-//! player (V14) shows them and F15 writes them.
+//! F8 (`small::nsgif`, `small::webp`), APNG, AVIF and JPEG XL by F8b
+//! (`png::frames`, `avif::frames`, `jxl::frames`). The player (V14) shows them
+//! and F15 writes them.
 //!
 //! The reader has the canvas. It draws a frame over the one before, only where
 //! it changes, and says where that is ([`Shown::changed`]): a player turns that
@@ -17,10 +18,13 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::AtomicI32;
 
+use crate::avif::frames::AvifFrames;
 use crate::budget::Budget;
 use crate::error::Error;
+use crate::jxl::frames::JxlFrames;
 use crate::mapped::Mapped;
 use crate::messages;
+use crate::png::frames::ApngFrames;
 use crate::small::nsgif::GifFrames;
 use crate::small::webp::WebpFrames;
 use crate::sniff::Kind;
@@ -36,7 +40,8 @@ pub struct Info {
     /// ones, 640 x 480 and so on, and any with a side of 0 or over 2,048).
     pub width: u32,
     pub height: u32,
-    /// How many whole frames there are, when the file says it without being decoded.
+    /// How many whole frames there are, when the file says it without being
+    /// decoded. (Of a JPEG XL the last one may be cut short.)
     pub frames: Option<u32>,
     /// How often it plays, the first time counted; 0: for ever.
     pub loops: u32,
@@ -108,24 +113,28 @@ pub trait Frames: Send {
 /// kind whose frames aren't read yet). Nothing is drawn yet, and the canvas
 /// not taken; one that wouldn't fit in `budget` is refused.
 pub fn open(path: &Path, kind: Kind, budget: Budget) -> Result<Option<Box<dyn Frames>>, Error> {
-    opened(kind, budget, |name| Mapped::open(path, budget.ram, name))
+    opened(kind, budget, Box::new(|name| Mapped::open(path, budget.ram, name)))
 }
 
 /// The same of a file read into memory (it is not in `budget`). While one is
 /// mapped, Windows lets nobody put it in the recycle bin or write a shorter
 /// one over it, and a drive that goes away ends the program.
 pub fn open_bytes(file: Vec<u8>, kind: Kind, budget: Budget) -> Result<Option<Box<dyn Frames>>, Error> {
-    opened(kind, budget, |_| Ok(Mapped::from_vec(file)))
+    opened(kind, budget, Box::new(|_| Ok(Mapped::from_vec(file))))
 }
 
-fn opened(kind: Kind, budget: Budget, file: impl FnOnce(&str) -> Result<Mapped, Error>) -> Result<Option<Box<dyn Frames>>, Error> {
+// (Boxes: so there is one of it, and of `Reader`, in the program.)
+fn opened(kind: Kind, budget: Budget, file: Box<dyn FnOnce(&str) -> Result<Mapped, Error> + '_>) -> Result<Option<Box<dyn Frames>>, Error> {
     fn boxed<S: Source + 'static>(source: S) -> Box<dyn Frames> {
-        Box::new(Reader { source, failed: None })
+        Box::new(Reader { source: Box::new(source), failed: None })
     }
     // (A panic here would be the player's thread's end.)
     let read = AssertUnwindSafe(|| match kind {
         Kind::Gif => Ok(GifFrames::read(file("GIF")?, budget)?.map(boxed)),
         Kind::Webp => Ok(WebpFrames::read(file("WebP")?, budget)?.map(boxed)),
+        Kind::Png | Kind::Apng => Ok(ApngFrames::read(file("PNG")?, kind, budget)?.map(boxed)),
+        Kind::Avif => Ok(AvifFrames::read(file("AVIF")?, budget)?.map(boxed)),
+        Kind::JpegXl => Ok(JxlFrames::read(file("JPEG XL")?, budget)?.map(boxed)),
         _ => Ok(None),
     });
     catch_unwind(read).unwrap_or_else(|p| Err(panic_error(p)))
@@ -143,12 +152,12 @@ pub(crate) trait Source: Send {
     fn rewind(&mut self);
 }
 
-struct Reader<S> {
-    source: S,
+struct Reader {
+    source: Box<dyn Source>,
     failed: Option<Error>,
 }
 
-impl<S: Source> Frames for Reader<S> {
+impl Frames for Reader {
     fn info(&self) -> &Info {
         self.source.info()
     }
@@ -218,6 +227,26 @@ pub(crate) enum After {
     Clear,
     /// Its part becomes what it was before the frame.
     Back,
+}
+
+/// Times that aren't whole milliseconds, as whole ones: the film lasts as long
+/// as the file says, what one frame has too much the next has less (30 a
+/// second: 33, 34, 33 ms).
+#[derive(Default)]
+pub(crate) struct Times {
+    owed: f64,
+}
+
+impl Times {
+    /// The next frame's time, `exact` ms in the file.
+    pub(crate) fn next(&mut self, exact: f64) -> u32 {
+        let due = exact + self.owed;
+        // (A time that a player keeps to isn't made one that it doesn't.)
+        let least = if exact > TOO_SHORT_MS as f64 { TOO_SHORT_MS as f64 + 1.0 } else { 0.0 };
+        let ms = due.round().max(least);
+        self.owed = (due - ms).clamp(-1.0, 1.0);
+        ms as u32
+    }
 }
 
 /// Whether a see-through pixel can come about, told frame by frame.
@@ -341,6 +370,19 @@ mod tests {
     fn short_times_are_played_as_browsers_do() {
         let ms = |ms| Shown { ms, changed: Rect::default() }.play_ms();
         assert_eq!([0, 10, 11, 20, 70_000].map(ms), [100, 100, 11, 20, 70_000]);
+    }
+
+    #[test]
+    fn times_add_up() {
+        let of = |exact: f64, n: usize| {
+            let mut t = Times::default();
+            (0..n).map(|_| t.next(exact)).collect::<Vec<_>>()
+        };
+        assert_eq!(of(1000.0 / 30.0, 6), [33, 34, 33, 33, 34, 33]);
+        assert_eq!(of(1000.0 / 24.0, 24).iter().sum::<u32>(), 1000);
+        assert_eq!((of(40.0, 3), of(0.0, 3), of(8.0, 2)), (vec![40; 3], vec![0; 3], vec![8; 2]));
+        assert_eq!(of(1000.0 / 96.0, 3), [11; 3], "not 10, which is played as 100");
+        assert_eq!(of(1e30, 2), [u32::MAX; 2]);
     }
 
     #[test]

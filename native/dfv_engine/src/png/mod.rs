@@ -17,6 +17,7 @@
 //!   (`how = "PNG via dfv_core"` either way, design §7, §10.6).
 
 pub(crate) mod apng;
+pub(crate) mod frames;
 pub(crate) mod rich;
 
 pub use apng::crc32;
@@ -296,7 +297,8 @@ pub(crate) fn plan_png_slabs(path: &Path, kind: Kind, budget: Budget) -> Result<
 /// What libvips' pngload reads before the pixels, as far as the header goes:
 /// the first pHYs of length 9 and the first eXIf, both before the first IDAT
 /// (libpng takes the first of each and skips a pHYs of any other length),
-/// and every iCCP chunk before the first IDAT, for [`libpng_icc`]. An eXIf
+/// and every iCCP chunk before the first IDAT, for [`libpng_icc`]; and the first
+/// acTL: the frames it tells (0 without one), and how often they play. An eXIf
 /// may stand behind the picture data too, and some programs write it there:
 /// with none before it, that one is taken ([`exif_behind`]), so that the
 /// picture is the right way up from its first row (P6-N4, GATE1 1.4 number 66).
@@ -305,6 +307,8 @@ pub struct Before {
     pub phys: Option<(u32, u8)>,
     pub exif: Option<Vec<u8>>,
     pub iccp: Vec<Iccp>,
+    pub frames: u32,
+    pub plays: u32,
 }
 
 /// One iCCP chunk before the first IDAT.
@@ -338,6 +342,7 @@ pub fn chunks_before_idat(data: &[u8]) -> Before {
         let payload = data.get(body..body.saturating_add(size));
         match (tag, payload) {
             (b"pHYs", Some(p)) if size == 9 && out.phys.is_none() => out.phys = Some((be32(p), p[8])),
+            (b"acTL", Some(p)) if size >= 8 && out.frames == 0 => (out.frames, out.plays) = (be32(p), be32(&p[4..])),
             (b"eXIf", Some(p)) if out.exif.is_none() => out.exif = Some(p.to_vec()),
             // libvips' libpng (checked 2026-12-12) counts a PLTE of 1-256
             // whole entries, its checksum right or not; one of any other
@@ -539,6 +544,7 @@ pub(crate) fn plan_any_png(path: &Path, kind: Kind, budget: Budget) -> Result<Op
     header.grey = matches!(probe.color_type, 0 | 4);
     header.more = if refuse.is_none() { rich::more(&data) } else { None };
     header.alpha = header.more.is_some_and(|m| m.alpha);
+    header.moves = refuse.is_none() && before.frames > 1 && frames::moves(&data);
     header.band_h = BAND;
     let quiet = kind == Kind::Apng && !matches!(reader, apng::Reader::Libvips { .. });
     match reader {

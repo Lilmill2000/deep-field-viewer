@@ -753,7 +753,7 @@ mod tests {
             words::version(),
             format!("dfv_app {} (dfv_core {}.{})", env!("CARGO_PKG_VERSION"), core >> 16, core & 0xFFFF)
         );
-        assert!(words::version().starts_with("dfv_app 0.1.0 (dfv_core 2."));
+        assert!(words::version().contains(" (dfv_core 2."));
     }
 
     #[test]

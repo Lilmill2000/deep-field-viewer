@@ -384,7 +384,10 @@ fn threads_with_fonts_of_their_own() {
     });
 }
 
-/// 10,000 times the bars with other words, a font made anew now and then.
+/// 10,000 times the bars with other words, a font made anew now and then. What a redraw
+/// keeps is kept by each one; the caches of Core Text and of the allocator fill up once,
+/// on an Intel Mac later than in the first 2,000 (3.9 MB more by the 10,000th, 2026-12-25).
+/// So where 8,000 redraws took more, the next 8,000 are looked at too, up to four times.
 #[test]
 fn ten_thousand_redraws_keep_nothing() {
     // (What is counted is the whole process's.)
@@ -395,10 +398,16 @@ fn ten_thousand_redraws_keep_nothing() {
     let mut b = BackBuffer::new(900, 200).unwrap();
     let mut c = Chrome::new();
     c.ensure_font(96);
-    let mut before = 0;
-    for i in 0..10_000u64 {
-        if i == 2000 {
-            before = footprint();
+    const MOST: u64 = 3 << 20;
+    let (mut before, mut said) = (0, Vec::new());
+    for i in 0..=34_000u64 {
+        if i % 8000 == 2000 {
+            let (now, was) = (footprint(), before);
+            before = now;
+            said.push(format!("{} KB after {i} redraws", now >> 10));
+            if i > 2000 && now.saturating_sub(was) < MOST {
+                return println!("{}\n8,000 redraws later: {} KB more", said.join(", "), now.saturating_sub(was) >> 10);
+            }
         }
         if i % 100 == 0 {
             c.font = Font::new(if i % 200 == 0 { 96 } else { 120 });
@@ -407,9 +416,7 @@ fn ten_thousand_redraws_keep_nothing() {
         c.texts.msg = format!("picture {i} \u{5d0}\u{56fe}.tif  1,920 \u{d7} 1,080 px");
         c.update(&mut b, l.toolbar, l.status, true);
     }
-    let more = footprint().saturating_sub(before);
-    println!("8,000 redraws later: {} KB more", more >> 10);
-    assert!(more < 3 << 20, "{more} bytes more");
+    panic!("8,000 redraws take more than {} KB each time: {}", MOST >> 10, said.join(", "));
 }
 
 /// How long the first words take in a fresh process, and later ones. Run alone.

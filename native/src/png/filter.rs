@@ -3,6 +3,7 @@
 //! absolute differences (the heuristic libpng uses).
 
 use crate::cpu::Level;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const NONE: u8 = 0;
 pub const SUB: u8 = 1;
@@ -232,14 +233,14 @@ fn high_byte_first(from: &[u8], to: &mut [u8]) {
 /// at `ptr`. `WIDE`: they are samples of 16 bits.
 #[inline(always)]
 unsafe fn filter_slab_impl<const BPP: usize, const WIDE: bool>(
-    mode: u8, ptr: *const u8, pitch: isize, stride: usize, rows: usize, out: &mut [u8], sc: &mut Scratch,
+    mode: u8, ptr: *const u8, pitch: isize, stride: usize, rows: usize, out: &mut [u8], sc: &mut Scratch, stop: &AtomicBool,
 ) {
     let line = stride + 1;
     debug_assert!(out.len() == rows * line);
     if WIDE {
         let [above, this] = &mut sc.turned;
         let (mut above, mut this) = (&mut above[..stride], &mut this[..stride]);
-        for (y, dst) in out.chunks_exact_mut(line).enumerate() {
+        for (y, dst) in out.chunks_exact_mut(line).enumerate().take_while(|_| !stop.load(Ordering::Relaxed)) {
             std::mem::swap(&mut above, &mut this);
             high_byte_first(std::slice::from_raw_parts(ptr.offset(y as isize * pitch), stride), this);
             filter_row::<BPP>(mode, this, if y == 0 { None } else { Some(&*above) }, dst, &mut sc.rows);
@@ -247,7 +248,7 @@ unsafe fn filter_slab_impl<const BPP: usize, const WIDE: bool>(
         return;
     }
     let mut prev: Option<&[u8]> = None;
-    for (y, dst) in out.chunks_exact_mut(line).enumerate() {
+    for (y, dst) in out.chunks_exact_mut(line).enumerate().take_while(|_| !stop.load(Ordering::Relaxed)) {
         let cur = std::slice::from_raw_parts(ptr.offset(y as isize * pitch), stride);
         filter_row::<BPP>(mode, cur, prev, dst, &mut sc.rows);
         prev = Some(cur);
@@ -260,48 +261,49 @@ unsafe fn filter_slab_impl<const BPP: usize, const WIDE: bool>(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn filter_slab_avx2<const BPP: usize, const WIDE: bool>(
-    mode: u8, ptr: *const u8, pitch: isize, stride: usize, rows: usize, out: &mut [u8], sc: &mut Scratch,
+    mode: u8, ptr: *const u8, pitch: isize, stride: usize, rows: usize, out: &mut [u8], sc: &mut Scratch, stop: &AtomicBool,
 ) {
-    filter_slab_impl::<BPP, WIDE>(mode, ptr, pitch, stride, rows, out, sc)
+    filter_slab_impl::<BPP, WIDE>(mode, ptr, pitch, stride, rows, out, sc, stop)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.1,ssse3")]
 unsafe fn filter_slab_sse41<const BPP: usize, const WIDE: bool>(
-    mode: u8, ptr: *const u8, pitch: isize, stride: usize, rows: usize, out: &mut [u8], sc: &mut Scratch,
+    mode: u8, ptr: *const u8, pitch: isize, stride: usize, rows: usize, out: &mut [u8], sc: &mut Scratch, stop: &AtomicBool,
 ) {
-    filter_slab_impl::<BPP, WIDE>(mode, ptr, pitch, stride, rows, out, sc)
+    filter_slab_impl::<BPP, WIDE>(mode, ptr, pitch, stride, rows, out, sc, stop)
 }
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn filter_slab_at<const BPP: usize, const WIDE: bool>(
-    level: Level, mode: u8, ptr: *const u8, pitch: isize, stride: usize, rows: usize, out: &mut [u8], sc: &mut Scratch,
+    level: Level, mode: u8, ptr: *const u8, pitch: isize, stride: usize, rows: usize, out: &mut [u8], sc: &mut Scratch, stop: &AtomicBool,
 ) {
     #[cfg(target_arch = "x86_64")]
     match level {
-        Level::Avx2 => return filter_slab_avx2::<BPP, WIDE>(mode, ptr, pitch, stride, rows, out, sc),
-        Level::Sse41 => return filter_slab_sse41::<BPP, WIDE>(mode, ptr, pitch, stride, rows, out, sc),
+        Level::Avx2 => return filter_slab_avx2::<BPP, WIDE>(mode, ptr, pitch, stride, rows, out, sc, stop),
+        Level::Sse41 => return filter_slab_sse41::<BPP, WIDE>(mode, ptr, pitch, stride, rows, out, sc, stop),
         Level::Sse2 => {}
     }
     let _ = level;
-    filter_slab_impl::<BPP, WIDE>(mode, ptr, pitch, stride, rows, out, sc)
+    filter_slab_impl::<BPP, WIDE>(mode, ptr, pitch, stride, rows, out, sc, stop)
 }
 
 /// Filter a slab whose first row does not depend on the row above it, with
 /// the code built for `level`. `sc` was made for the same `px` and `stride`.
+/// Once `stop` is set it ends at the next row: the slab is to be thrown away.
 ///
 /// # Safety
 /// `ptr` must point at `rows` readable rows of `stride` bytes, `pitch` bytes
 /// apart, and the CPU must support `level`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn filter_slab(
-    level: Level, px: Pixels, mode: u8, ptr: *const u8, pitch: isize, stride: usize, rows: usize, out: &mut [u8], sc: &mut Scratch,
+    level: Level, px: Pixels, mode: u8, ptr: *const u8, pitch: isize, stride: usize, rows: usize, out: &mut [u8], sc: &mut Scratch, stop: &AtomicBool,
 ) {
     assert!(stride >= px.size() && stride % px.size() == 0 && out.len() == rows * (stride + 1));
     match px {
-        Pixels::Rgb8 => filter_slab_at::<3, false>(level, mode, ptr, pitch, stride, rows, out, sc),
-        Pixels::Rgba8 => filter_slab_at::<4, false>(level, mode, ptr, pitch, stride, rows, out, sc),
-        Pixels::Rgb16 => filter_slab_at::<6, true>(level, mode, ptr, pitch, stride, rows, out, sc),
-        Pixels::Rgba16 => filter_slab_at::<8, true>(level, mode, ptr, pitch, stride, rows, out, sc),
+        Pixels::Rgb8 => filter_slab_at::<3, false>(level, mode, ptr, pitch, stride, rows, out, sc, stop),
+        Pixels::Rgba8 => filter_slab_at::<4, false>(level, mode, ptr, pitch, stride, rows, out, sc, stop),
+        Pixels::Rgb16 => filter_slab_at::<6, true>(level, mode, ptr, pitch, stride, rows, out, sc, stop),
+        Pixels::Rgba16 => filter_slab_at::<8, true>(level, mode, ptr, pitch, stride, rows, out, sc, stop),
     }
 }

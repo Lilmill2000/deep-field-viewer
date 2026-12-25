@@ -82,6 +82,10 @@ fn scratch(tag: &str) -> PathBuf {
     dir
 }
 
+/// APNGs with transparency, which Python opens with libvips instead of dfv_core.
+const SEEN_THROUGH: [&str; 8] = ["moving_1.png", "moving_200.png", "moving_bad.png", "moving_default.png", "moving_parts.png",
+                                 "moving_passes.png", "moving_table.png", "moving_too_far.png"];
+
 /// The native `how` for Python's (design §7).
 fn native_how(py: &str) -> &str {
     match py {
@@ -123,8 +127,9 @@ fn every_png_fixture_is_exact_and_its_facts_match() {
         assert!(status.error().is_none(), "{name}");
         let want = rgb(&name);
         assert_eq!(px.len(), want.len(), "{name}: frame size");
-        if px != want {
-            let first = px.iter().zip(&want).position(|(a, b)| a != b).unwrap();
+        // (GATE1 1.4, 80: libvips rounds down where it lays a see-through colour on the page.)
+        let near = SEEN_THROUGH.contains(&name.as_str()) as u8;
+        if let Some(first) = px.iter().zip(&want).position(|(a, b)| a.abs_diff(*b) > near) {
             panic!("{name}: differs from Python's pixels, first at byte {first} (row {})", first / (h.width as usize * 3));
         }
         read.push(name);

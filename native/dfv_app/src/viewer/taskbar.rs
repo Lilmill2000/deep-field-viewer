@@ -20,10 +20,11 @@
 //!   kept for other Windows builds.
 //! - `SetCurrentProcessExplicitAppUserModelID` is not used: it has to come
 //!   before any window, which would put shell32 on the start-up path.
-//! - The icon: `icon.ico` from the exe's folder, else the repository root
-//!   (three folders up from `native\target\release`), loaded with
-//!   `LoadImageW(LR_LOADFROMFILE)` at the window's DPI and set with
-//!   `WM_SETICON` (big and small). An icon resource in the exe is Phase 4.
+//! - The icon: `icon.ico` from the exe's folder, else (in a build folder) the
+//!   repository root (three folders up from `native\target\release`), loaded
+//!   with `LoadImageW(LR_LOADFROMFILE)`, else the one in the program itself
+//!   (P6-R2, `resource.rs`: the shipped one has no icon beside it), at the
+//!   window's DPI, and set with `WM_SETICON` (big and small).
 
 use std::path::{Path, PathBuf};
 
@@ -51,7 +52,7 @@ pub struct Outcome {
     pub commit: Option<i32>,
     /// The four values, in order.
     pub values: Vec<String>,
-    /// The icon file used for the window (None: none found).
+    /// The icon file used for the window, or the program that holds it.
     pub icon: Option<PathBuf>,
 }
 
@@ -62,13 +63,17 @@ fn exe() -> PathBuf {
 }
 
 /// `icon.ico` beside the exe, else in the repository root (the exe's folder's
-/// third parent, `native\target\release` -> the root), else None.
+/// third parent, `native\target\release` -> the root) for a program as it was
+/// built, else None.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn icon_file(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
     let here = dir.join("icon.ico");
     if here.is_file() {
         return Some(here);
+    }
+    if exe.file_stem()? != "dfv_app" {
+        return None;
     }
     let root = dir.parent()?.parent()?.parent()?.join("icon.ico");
     root.is_file().then_some(root)
@@ -96,12 +101,16 @@ mod window {
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
     use windows::Win32::UI::WindowsAndMessaging::{
-        DestroyIcon, LoadImageW, SendMessageW, HICON, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_LOADFROMFILE, SM_CXICON,
+        DestroyIcon, LoadImageW, SendMessageW, HICON, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LR_LOADFROMFILE, SM_CXICON,
         SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
     };
 
     use super::{exe, icon_file, values, Outcome};
     use crate::viewer::lazy::{OLE32, SHELL32};
+    use crate::viewer::startup::instance;
+
+    /// The program's icon in its resources (`resource.rs`).
+    const ICON: usize = 1;
 
     const IID_IPROPERTYSTORE: GUID = GUID::from_u128(0x886D8EEB_8CF2_4446_8D02_CDBA1DBDCF99);
     /// `PKEY_AppUserModel_*`'s format id; pids 2 to 5.
@@ -142,7 +151,7 @@ mod window {
         let icon = icon_file(&exe);
         let vals = values(&exe, icon.as_deref());
         out.values = vals.to_vec();
-        out.icon = icon;
+        out.icon = icon.or(Some(exe));
         let Some(get) = SHELL32.proc(b"SHGetPropertyStoreForWindow\0") else { return out };
         // SAFETY: the documented signature.
         let get: GetStore = unsafe { std::mem::transmute(get) };
@@ -183,16 +192,20 @@ mod window {
         out
     }
 
-    /// The window's icons from `icon` at `dpi` (big and small); the ones they
+    /// The window's icons from `icon` (a program: this one) at `dpi` (big and small); the ones they
     /// replace are destroyed. Gives the new handles (0 where loading failed).
     pub fn set_icon(hwnd: HWND, icon: &Path, dpi: u32, old: [isize; 2]) -> [isize; 2] {
         use std::os::windows::ffi::OsStrExt;
         let wide: Vec<u16> = icon.as_os_str().encode_wide().chain(Some(0)).collect();
+        let (module, name, how) = if icon.extension().is_some_and(|e| e.eq_ignore_ascii_case("ico")) {
+            (None, PCWSTR(wide.as_ptr()), LR_LOADFROMFILE)
+        } else {
+            // (Its number stands for a name.)
+            (Some(instance()), PCWSTR(std::ptr::without_provenance(ICON)), LR_DEFAULTCOLOR)
+        };
         let load = |cx, cy| -> isize {
-            // SAFETY: a NUL-terminated file name.
-            unsafe {
-                LoadImageW(None, PCWSTR(wide.as_ptr()), IMAGE_ICON, GetSystemMetricsForDpi(cx, dpi), GetSystemMetricsForDpi(cy, dpi), LR_LOADFROMFILE)
-            }
+            // SAFETY: a NUL-terminated file name, or a resource's number.
+            unsafe { LoadImageW(module, name, IMAGE_ICON, GetSystemMetricsForDpi(cx, dpi), GetSystemMetricsForDpi(cy, dpi), how) }
             .map_or(0, |h| h.0 as isize)
         };
         let new = [load(SM_CXICON, SM_CYICON), load(SM_CXSMICON, SM_CYSMICON)];
@@ -249,6 +262,8 @@ mod tests {
         let exe = release.join("dfv_app.exe");
         let none = icon_file(&exe);
         std::fs::write(scratch.join("icon.ico"), b"x").unwrap();
+        // (What lies three folders above a program that was installed is none of its business.)
+        assert_eq!(icon_file(&exe.with_file_name("Deep Field Viewer.exe")), None);
         let root = icon_file(&exe);
         std::fs::write(release.join("icon.ico"), b"x").unwrap();
         let here = icon_file(&exe);

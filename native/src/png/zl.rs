@@ -119,7 +119,8 @@ impl Deflater {
 
     fn feed<S: Sink + ?Sized>(&mut self, fresh: bool, input: &[u8], last: bool, out: &mut S, stop: Option<&AtomicBool>,
                               told: &dyn Fn(usize)) -> Result<bool, NoMemory> {
-        const PIECE: usize = 256 << 10;
+        // (A few milliseconds of a slow machine's time, for a cancel.)
+        const PIECE: usize = 64 << 10;
         assert!(input.len() < u32::MAX as usize);
         let s = &mut *self.strm;
         unsafe {

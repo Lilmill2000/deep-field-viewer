@@ -106,8 +106,8 @@ pub struct Header {
     /// The count stopped there, not to hold up the open: there may be more of
     /// them (`Store::count_pages`).
     pub more_pages: bool,
-    /// Further pictures follow the first, in time (`anim`): a GIF or a WebP
-    /// that moves. Found by the look at the file that every open takes.
+    /// Further pictures follow the first, in time (`anim`): a GIF, WebP,
+    /// PNG, AVIF or JPEG XL that moves. Found by the look at the file that every open takes.
     pub moves: bool,
     /// What the load is to warn of however it goes: known since the open.
     pub note: Option<String>,
@@ -1643,7 +1643,7 @@ impl Store {
             }
             let y1 = h.min(y0 + step);
             // SAFETY: the decode into `stored` has ended; nothing writes it.
-            upright.put(y0, unsafe { stored.rows_at(y0, y1) }, row)?;
+            upright.put_or_stop(y0, unsafe { stored.rows_at(y0, y1) }, row, self.status.cancel_flag())?;
             stored.release_rows(y0, y1);
         }
         stored.kept()
@@ -1711,7 +1711,7 @@ impl Store {
                     // (A part at a time, for a cancel: the pages stay in memory in between.)
                     for (i, part) in buf.chunks(TURN_ROWS.div_ceil(4) as usize * row).enumerate() {
                         going_on()?;
-                        upright.put(y0 + i as u32 * TURN_ROWS.div_ceil(4), part, row)?;
+                        upright.put_or_stop(y0 + i as u32 * TURN_ROWS.div_ceil(4), part, row, cancel)?;
                     }
                     Ok(())
                 };

@@ -198,7 +198,7 @@ fn a_slow_drawing_holds_nothing_up() {
 #[test]
 fn read_ahead_for_the_window() {
     if super::super::cache::weak_pc() {
-        return eprintln!("this PC is weak now: not looked at");
+        return eprintln!("what is read ahead, which a weak PC doesn't: skipped");
     }
     let dir = folder("ahead-drawings", &[("1.svg", drawings::icon()), ("2.svg", drawings::chart())]);
     let v = Viewer::open_ahead(dir.join("1.svg"), (900, 641));

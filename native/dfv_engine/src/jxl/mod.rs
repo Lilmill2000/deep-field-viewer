@@ -14,8 +14,10 @@
 //! from. A lossless one keeps its numbers: linear light goes through the
 //! display curve, any other colours but sRGB keep their ICC profile.
 //!
-//! The first frame of an animation is shown. libjxl turns the picture upright.
+//! The first frame of an animation is shown; all of them are `frames.rs`'s.
+//! libjxl turns the picture upright.
 
+pub(crate) mod frames;
 mod rich;
 
 use std::cell::Cell;
@@ -49,7 +51,8 @@ pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan),
         Refused::Unidentified => Error::internal("unidentified"),
     };
     let data = slurp(&header.file, budget, NAME, true).map_err(refused)?;
-    let head = with_memory(budget.ram as usize, |memory| Head::read(&data, memory))?;
+    let (head, frames) = frames::counted(&data, budget, 2)?;
+    header.moves = frames > 1;
     // The frame is all that this reader holds itself: libjxl's own memory is
     // counted while it works (`Memory`).
     fits_room(head.width as usize, head.height as usize, 3, budget, NAME).map_err(refused)?;
@@ -122,6 +125,9 @@ struct Head {
     /// The pixels count light.
     linear: bool,
     icc: Option<Vec<u8>>,
+    /// It is an animation, and how that goes (`BasicInfo::animation`).
+    moves: bool,
+    animation: [u32; 4],
 }
 
 impl Head {
@@ -160,6 +166,8 @@ impl Head {
             ask_srgb: xyb && !srgb,
             linear,
             icc,
+            moves: info.have_animation != 0,
+            animation: info.animation,
         })
     }
 
@@ -202,12 +210,16 @@ impl Failed {
 /// `work` with libjxl held to `left` bytes. libjxl calls a file damaged when
 /// it is memory that it lacks; here that is a memory error.
 fn with_memory<T>(left: usize, work: impl FnOnce(&Arc<Memory>) -> Result<T, Failed>) -> Result<T, Error> {
-    let memory = Arc::new(Memory::new(left));
+    judged(&Arc::new(Memory::new(left)), work)
+}
+
+/// `with_memory` with one that stays.
+fn judged<T>(memory: &Arc<Memory>, work: impl FnOnce(&Arc<Memory>) -> Result<T, Failed>) -> Result<T, Error> {
     // SAFETY: reads a counter.
     let thrown = || unsafe { dfv_jxl_caught() };
     let before = thrown();
     // (What libjxl throws is std::bad_alloc.)
-    work(&memory).map_err(|f| if memory.refused() || thrown() != before { Failed::Memory.error() } else { f.error() })
+    work(memory).map_err(|f| if memory.refused() || thrown() != before { Failed::Memory.error() } else { f.error() })
 }
 
 /// imagecodecs' words for a call that did not go well.
@@ -285,11 +297,78 @@ impl<'a> Decoder<'a> {
 
     /// Goes on until `event`: any other answer is an error.
     fn expect(&self, event: c_int) -> Result<(), Failed> {
-        // SAFETY: a live decoder with its input set.
-        match unsafe { JxlDecoderProcessInput(self.dec.dec) } {
+        match self.go_on() {
             got if got == event => Ok(()),
             got => Err(returned("JxlDecoderProcessInput", got)),
         }
+    }
+
+    /// What comes next.
+    fn go_on(&self) -> c_int {
+        // SAFETY: a live decoder with its input set.
+        unsafe { JxlDecoderProcessInput(self.dec.dec) }
+    }
+
+    /// At DEC_FRAME: how long the frame is shown.
+    fn ticks(&self) -> Result<u32, Failed> {
+        // SAFETY: plain numbers, for which zeros will do; a live decoder.
+        unsafe {
+            let mut frame: FrameHeader = zeroed();
+            match JxlDecoderGetFrameHeader(self.dec.dec, &mut frame) {
+                DEC_SUCCESS => Ok(frame.duration),
+                got => Err(returned("JxlDecoderGetFrameHeader", got)),
+            }
+        }
+    }
+
+    /// From the start to the pictures: they are to come as `head` says.
+    fn begin(&self, head: &Head) -> Result<(), Failed> {
+        self.expect(DEC_BASIC_INFO)?;
+        let info = self.basic_info()?;
+        if (info.xsize, info.ysize) != (head.width, head.height) {
+            return Err(Failed::Said("the file has changed since it was opened".to_string()));
+        }
+        self.expect(DEC_COLOR_ENCODING)?;
+        if head.ask_srgb {
+            // SAFETY: plain numbers; a live decoder. A libjxl that won't gives
+            // the colours the file describes, as in Python.
+            unsafe {
+                let mut srgb: ColorEncoding = zeroed();
+                JxlColorEncodingSetToSRGB(&mut srgb, head.grey as c_int);
+                if head.linear {
+                    srgb.transfer_function = TRANSFER_LINEAR;
+                }
+                JxlDecoderSetPreferredColorProfile(self.dec.dec, &srgb);
+            }
+        }
+        Ok(())
+    }
+
+    /// The next picture to `taker`.
+    ///
+    /// # Safety
+    /// As `JxlWhole::decode`.
+    unsafe fn image(&self, head: &Head, taker: &Taker) -> Result<(), Failed> {
+        self.expect(DEC_NEED_IMAGE_OUT_BUFFER)?;
+        let format = lib::PixelFormat { num_channels: taker.channels as u32, data_type: taker.sample.data_type(), endianness: 0, align: 0 };
+        // SAFETY: a live decoder; what the taker uses outlives the call, and its
+        // callbacks are safe on any thread (the caller's word).
+        unsafe {
+            let status = JxlDecoderSetMultithreadedImageOutCallback(self.dec.dec, &format, canvas_init, taker.run, canvas_destroy, taker.user);
+            if status != DEC_SUCCESS {
+                return Err(returned("JxlDecoderSetMultithreadedImageOutCallback", status));
+            }
+            if matches!(taker.sample, Sample::U8 | Sample::U16) {
+                // (`Head::read` asks for more bits than the file says it has of a lossy one's light.)
+                let kind = if head.ask_srgb && head.linear { BIT_DEPTH_FROM_PIXEL_FORMAT } else { BIT_DEPTH_FROM_CODESTREAM };
+                let depth = lib::BitDepth { kind, bits_per_sample: 0, exponent_bits_per_sample: 0 };
+                let status = JxlDecoderSetImageOutBitDepth(self.dec.dec, &depth);
+                if status != DEC_SUCCESS {
+                    return Err(returned("JxlDecoderSetImageOutBitDepth", status));
+                }
+            }
+        }
+        self.expect(DEC_FULL_IMAGE)
     }
 
     fn basic_info(&self) -> Result<BasicInfo, Failed> {
@@ -617,18 +696,23 @@ impl Ink {
         let (rgb, _) = tone::to_rgb8(&Array { width, height: 1, channels: 1, values }, tone);
         Ink::Table(rgb.chunks_exact(3).map(|p| p[0]).collect())
     }
+
+    /// The colours', and the transparency's, which never counts light.
+    fn both(head: &Head) -> [Ink; 2] {
+        let cover = if head.alpha { Ink::of(head, Tone { linear: Some(false), ..head.tone() }) } else { Ink::Same };
+        [Ink::of(head, head.tone()), cover]
+    }
 }
 
-/// Where the runs go: the frame, `width * 3` bytes a row, and its bands.
-struct Canvas<'a> {
+/// Where the runs go: the frame, `width * PX` bytes a row, and its bands. RGB
+/// on the page, or RGBA.
+struct Canvas<'a, const PX: usize> {
     out: *mut u8,
     width: usize,
     height: usize,
     sample: Sample,
     channels: usize,
-    ink: Ink,
-    /// For the transparency, which never counts light.
-    cover: Ink,
+    inks: &'a [Ink; 2],
     /// Pixels still to come in each band.
     left: Vec<AtomicUsize>,
     /// Bands done from the top.
@@ -638,8 +722,8 @@ struct Canvas<'a> {
     through: AtomicBool,
 }
 
-impl<'a> Canvas<'a> {
-    fn new(head: &Head, out: &mut [u8], rows: &'a dyn RowsDone) -> Canvas<'a> {
+impl<'a, const PX: usize> Canvas<'a, PX> {
+    fn new(head: &Head, inks: &'a [Ink; 2], out: &mut [u8], rows: &'a dyn RowsDone) -> Canvas<'a, PX> {
         let (width, height, band) = (head.width as usize, head.height as usize, BAND as usize);
         Canvas {
             out: out.as_mut_ptr(),
@@ -647,8 +731,7 @@ impl<'a> Canvas<'a> {
             height,
             sample: head.sample,
             channels: if head.grey { 1 } else { 3 } + head.alpha as usize,
-            ink: Ink::of(head, head.tone()),
-            cover: if head.alpha { Ink::of(head, Tone { linear: Some(false), ..head.tone() }) } else { Ink::Same },
+            inks,
             left: (0..height.div_ceil(band)).map(|b| AtomicUsize::new((height - b * band).min(band) * width)).collect(),
             done: Mutex::new(0),
             rows,
@@ -679,23 +762,23 @@ unsafe extern "C" fn canvas_init(user: *mut c_void, _threads: usize, _longest: u
 unsafe extern "C" fn canvas_destroy(_run: *mut c_void) {}
 
 /// One run of `count` pixels from (`x`, `y`) on.
-unsafe extern "C" fn canvas_run(run: *mut c_void, _thread: usize, x: usize, y: usize, count: usize, pixels: *const c_void) {
+unsafe extern "C" fn canvas_run<const PX: usize>(run: *mut c_void, _thread: usize, x: usize, y: usize, count: usize, pixels: *const c_void) {
     // SAFETY: `run` is the `Canvas` given with the callback. libjxl gives
     // `count` pixels of the format asked for, each pixel of the picture once:
     // no two runs share bytes of the frame, whose size `decode` has checked,
     // and none lies outside it (looked at here once more).
     unsafe {
-        let canvas = &*(run as *const Canvas);
+        let canvas = &*(run as *const Canvas<PX>);
         if y >= canvas.height || x >= canvas.width || count > canvas.width - x {
             return;
         }
-        let out = std::slice::from_raw_parts_mut(canvas.out.add((y * canvas.width + x) * 3), count * 3);
+        let out = std::slice::from_raw_parts_mut(canvas.out.add((y * canvas.width + x) * PX), count * PX);
         let samples = count * canvas.channels;
         match canvas.sample {
             Sample::U8 => {
                 let v = std::slice::from_raw_parts(pixels as *const u8, samples);
-                match (&canvas.ink, canvas.channels) {
-                    (Ink::Same, 3) => out.copy_from_slice(v),
+                match (&canvas.inks[0], canvas.channels) {
+                    (Ink::Same, 3) if PX == 3 => out.copy_from_slice(v),
                     _ => lay(canvas, v, out, |v| v as usize, |v, _| v),
                 }
             }
@@ -712,10 +795,10 @@ unsafe extern "C" fn canvas_run(run: *mut c_void, _thread: usize, x: usize, y: u
     }
 }
 
-/// The samples `v` as RGB on PAGE: `index` is a sample's place in a table,
+/// The samples `v` as RGB on PAGE, or as RGBA: `index` is a sample's place in a table,
 /// `direct` its byte where there is none (true: it counts light).
 #[inline(always)]
-fn lay<T: Copy>(canvas: &Canvas, v: &[T], out: &mut [u8], index: impl Fn(T) -> usize, direct: impl Fn(T, bool) -> u8) {
+fn lay<T: Copy, const PX: usize>(canvas: &Canvas<PX>, v: &[T], out: &mut [u8], index: impl Fn(T) -> usize, direct: impl Fn(T, bool) -> u8) {
     let byte = |ink: &Ink, v: T| match ink {
         Ink::Same => direct(v, false),
         Ink::Table(t) => t[index(v)],
@@ -723,18 +806,22 @@ fn lay<T: Copy>(canvas: &Canvas, v: &[T], out: &mut [u8], index: impl Fn(T) -> u
     };
     let colours = canvas.channels - (1 - canvas.channels % 2);
     let mut least = 255;
-    for (p, out) in v.chunks_exact(canvas.channels).zip(out.chunks_exact_mut(3)) {
-        for (k, o) in out.iter_mut().enumerate() {
-            *o = byte(&canvas.ink, p[if colours == 1 { 0 } else { k }]);
+    for (p, out) in v.chunks_exact(canvas.channels).zip(out.chunks_exact_mut(PX)) {
+        for (k, o) in out[..3].iter_mut().enumerate() {
+            *o = byte(&canvas.inks[0], p[if colours == 1 { 0 } else { k }]);
         }
+        let mut a = 255;
         if colours < canvas.channels {
-            let a = byte(&canvas.cover, p[colours]) as u32;
+            a = byte(&canvas.inks[1], p[colours]) as u32;
             least = a.min(least);
-            if a < 255 {
+            if a < 255 && PX == 3 {
                 for (o, page) in out.iter_mut().zip(PAGE) {
                     *o = ((*o as u32 * a + page as u32 * (255 - a) + 127) / 255) as u8;
                 }
             }
+        }
+        if PX == 4 {
+            out[3] = a as u8;
         }
     }
     if least < 255 {
@@ -779,8 +866,9 @@ impl Whole for JxlWhole {
             return Err(Error::internal("the frame and the picture differ in size"));
         }
         let left = self.left(out.len(), out.len());
-        let canvas = Canvas::new(&self.head, out, rows);
-        let taker = Taker { channels: canvas.channels, sample: self.head.sample, run: canvas_run, user: &canvas as *const Canvas as *mut c_void };
+        let inks = Ink::both(&self.head);
+        let canvas = Canvas::<3>::new(&self.head, &inks, out, rows);
+        let taker = Taker { channels: canvas.channels, sample: self.head.sample, run: canvas_run::<3>, user: &canvas as *const Canvas<3> as *mut c_void };
         // SAFETY: the canvas outlives the call, and its callback is safe on any thread.
         unsafe { self.decode(&taker, left, cancel, workers)? };
         if !canvas.through.load(Ordering::Relaxed) {
@@ -828,44 +916,9 @@ impl JxlWhole {
 unsafe fn decode(data: &[u8], head: &Head, taker: &Taker, memory: &Arc<Memory>, workers: &Workers) -> Result<(), Failed> {
     let runner = workers.runner();
     let dec = Decoder::new(data, DEC_BASIC_INFO | DEC_COLOR_ENCODING | DEC_FULL_IMAGE, memory.clone(), Some(&runner))?;
-    dec.expect(DEC_BASIC_INFO)?;
-    let info = dec.basic_info()?;
-    if (info.xsize, info.ysize) != (head.width, head.height) {
-        return Err(Failed::Said("the file has changed since it was opened".to_string()));
-    }
-    dec.expect(DEC_COLOR_ENCODING)?;
-    if head.ask_srgb {
-        // SAFETY: plain numbers; a live decoder. A libjxl that won't gives
-        // the colours the file describes, as in Python.
-        unsafe {
-            let mut srgb: ColorEncoding = zeroed();
-            JxlColorEncodingSetToSRGB(&mut srgb, head.grey as c_int);
-            if head.linear {
-                srgb.transfer_function = TRANSFER_LINEAR;
-            }
-            JxlDecoderSetPreferredColorProfile(dec.dec.dec, &srgb);
-        }
-    }
-    dec.expect(DEC_NEED_IMAGE_OUT_BUFFER)?;
-    let format = lib::PixelFormat { num_channels: taker.channels as u32, data_type: taker.sample.data_type(), endianness: 0, align: 0 };
-    // SAFETY: a live decoder; what the taker uses outlives it, and its
-    // callbacks are safe on any thread (the caller's word).
-    unsafe {
-        let status = JxlDecoderSetMultithreadedImageOutCallback(dec.dec.dec, &format, canvas_init, taker.run, canvas_destroy, taker.user);
-        if status != DEC_SUCCESS {
-            return Err(returned("JxlDecoderSetMultithreadedImageOutCallback", status));
-        }
-        if matches!(taker.sample, Sample::U8 | Sample::U16) {
-            // (`Head::read` asks for more bits than the file says it has of a lossy one's light.)
-            let kind = if head.ask_srgb && head.linear { BIT_DEPTH_FROM_PIXEL_FORMAT } else { BIT_DEPTH_FROM_CODESTREAM };
-            let depth = lib::BitDepth { kind, bits_per_sample: 0, exponent_bits_per_sample: 0 };
-            let status = JxlDecoderSetImageOutBitDepth(dec.dec.dec, &depth);
-            if status != DEC_SUCCESS {
-                return Err(returned("JxlDecoderSetImageOutBitDepth", status));
-            }
-        }
-    }
-    dec.expect(DEC_FULL_IMAGE)?;
+    dec.begin(head)?;
+    // SAFETY: the caller's word.
+    unsafe { dec.image(head, taker)? };
     dec.let_go(workers.most);
     Ok(())
 }

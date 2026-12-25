@@ -121,16 +121,37 @@ impl<'d> Decoder<'d> {
 
     /// The first picture shown of the stream `data`, or its layer asked for.
     pub fn decode(&mut self, data: Cow<'d, [u8]>) -> Result<Frame, Failed> {
+        if std::mem::replace(&mut self.used, true) {
+            // What the last one held after its first picture is not this one's.
+            // SAFETY: a live decoder.
+            unsafe { dav1d_flush(self.context) }
+        }
+        self.first(data)
+    }
+
+    /// The same of `data` that goes on where the last did: a sequence's next picture.
+    pub fn go_on(&mut self, data: Cow<'d, [u8]>) -> Result<Frame, Failed> {
+        while std::mem::replace(&mut self.used, true) {
+            // (A second picture in the same data is not shown.)
+            // SAFETY: a live decoder; the picture is let go as it comes.
+            unsafe {
+                let mut p: Picture = zeroed();
+                if dav1d_get_picture(self.context, &mut p) != 0 {
+                    break;
+                }
+                dav1d_picture_unref(&mut p);
+            }
+        }
+        self.first(data)
+    }
+
+    fn first(&mut self, data: Cow<'d, [u8]>) -> Result<Frame, Failed> {
         if data.is_empty() {
             return Err(Failed::Bad("a picture has no data".to_string()));
         }
         // SAFETY: the calls in the order dav1d.h gives. Borrowed data
         // outlives the decoder, so nothing is to be done when it lets go.
         unsafe {
-            if std::mem::replace(&mut self.used, true) {
-                // What the last one held after its first picture is not this one's.
-                dav1d_flush(self.context);
-            }
             let mut input: Data = zeroed();
             match &data {
                 Cow::Borrowed(d) => {

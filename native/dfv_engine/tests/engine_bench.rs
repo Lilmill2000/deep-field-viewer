@@ -161,7 +161,9 @@ fn not_read(dir: &Path) -> PathBuf {
 fn files_that_are_not_read_say_so_without_failing() {
     let dir = std::env::temp_dir().join(format!("dfv-engine-bench-refused-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
-    let out = run(&["--runs", "1", "--warmup", "0"], &[&not_read(&dir), &fixture("raw_like.nef")]);
+    // (macOS shows raw_like.nef by ImageIO: a plain picture under a camera's name.)
+    let raw = fixture(if cfg!(target_os = "macos") { "wic_rawq_junk.nef" } else { "raw_like.nef" });
+    let out = run(&["--runs", "1", "--warmup", "0"], &[&not_read(&dir), &raw]);
     fs::remove_dir_all(&dir).unwrap();
     let l = lines(&out);
     assert_eq!(l.len(), 2, "{l:?}");

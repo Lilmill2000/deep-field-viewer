@@ -7,7 +7,7 @@ use super::scan::Scan;
 use super::*;
 use crate::cpu::{self, Level};
 use std::ffi::CString;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -346,7 +346,7 @@ fn the_filter_loops_agree_at_every_cpu_level() {
             for level in cpu::available() {
                 let mut out = vec![0u8; rows * (stride + 1)];
                 let mut sc = filter::Scratch::new(Pixels::Rgb8, stride);
-                unsafe { filter::filter_slab(level, Pixels::Rgb8, mode, src.as_ptr(), pitch as isize, stride, rows, &mut out, &mut sc) };
+                unsafe { filter::filter_slab(level, Pixels::Rgb8, mode, src.as_ptr(), pitch as isize, stride, rows, &mut out, &mut sc, &AtomicBool::new(false)) };
                 match &want {
                     None => {
                         assert_eq!(level, Level::Sse2);
@@ -460,7 +460,7 @@ fn transparency_and_16_bits_are_one_file_on_every_cpu_and_any_threads() {
                 for level in cpu::available() {
                     let mut out = vec![0u8; rows * (stride + 1)];
                     let mut sc = filter::Scratch::new(kind, stride);
-                    unsafe { filter::filter_slab(level, kind, mode, px.as_ptr(), stride as isize, stride, rows, &mut out, &mut sc) };
+                    unsafe { filter::filter_slab(level, kind, mode, px.as_ptr(), stride as isize, stride, rows, &mut out, &mut sc, &AtomicBool::new(false)) };
                     let want = want.get_or_insert_with(|| out.clone());
                     assert!(*want == out, "{kind:?} {w} filter {mode}: {level:?} differs from the plain loop");
                 }
@@ -717,7 +717,7 @@ fn a_slab_of_the_wrong_size_or_filter_is_an_error() {
     let px = picture(w, rows, 2);
     let mut lines = vec![0u8; rows * line];
     let mut sc = filter::Scratch::new(Pixels::Rgb8, w * 3);
-    unsafe { filter::filter_slab(Level::Sse2, Pixels::Rgb8, filter::ADAPTIVE, px.as_ptr(), (w * 3) as isize, w * 3, rows, &mut lines, &mut sc) };
+    unsafe { filter::filter_slab(Level::Sse2, Pixels::Rgb8, filter::ADAPTIVE, px.as_ptr(), (w * 3) as isize, w * 3, rows, &mut lines, &mut sc, &AtomicBool::new(false)) };
     let deflate = |lines: &[u8], last: bool| {
         let mut out = Vec::new();
         huff::deflate_literals(lines, 4096, last, &mut out).unwrap();

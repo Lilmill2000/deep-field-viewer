@@ -6,7 +6,7 @@
 //! nothing is decoded. What is shown:
 //!
 //! - the primary item, a single `av01` or a `grid` of them; of a sequence
-//!   (`avis`) its first picture;
+//!   (`avis`) its first picture (all of them: `frames.rs`);
 //! - of a picture in layers the one the file names (`lsel`), or else the
 //!   best; a smaller one is made as large as the picture;
 //! - its transparency (`auxl`), of the whole or tile by tile, on the page;
@@ -22,6 +22,7 @@
 //! once those below it, whose chroma its last pixels need, are decoded.
 
 mod decode;
+pub(crate) mod frames;
 mod rich;
 pub(crate) mod yuv;
 
@@ -34,7 +35,7 @@ use std::sync::{Mutex, OnceLock};
 use crate::budget::Budget;
 use crate::clib::dav1d::{LAYOUT_I400, LAYOUT_I444};
 use crate::error::Error;
-use crate::isobmff::{self, Colour, Heif, Property, ALPHA_URNS};
+use crate::isobmff::{self, At, Colour, Heif, Property, Samples, Track, ALPHA_URNS};
 use crate::mapped::Mapped;
 use crate::messages;
 use crate::rich::Got;
@@ -92,6 +93,14 @@ struct Picture {
     premultiplied: bool,
     place: Place,
     icc: Option<Vec<u8>>,
+    /// It is the first of several.
+    moves: bool,
+}
+
+/// The tracks of a sequence: of its colours, and of its transparency.
+struct Tracks {
+    main: Track,
+    alpha: Option<Track>,
 }
 
 impl Layer {
@@ -170,13 +179,51 @@ fn joined<'d>(file: &'d [u8], pieces: &Pieces) -> Cow<'d, [u8]> {
     }
 }
 
+impl Tracks {
+    fn find(data: &[u8]) -> Result<Tracks, String> {
+        let mut tracks = isobmff::tracks(data).map_err(|e| e.to_string())?;
+        let shows = |t: &Track| t.kind == *b"av01" && t.references.iter().all(|(k, _)| k != b"auxl");
+        let main = tracks.iter().position(shows).ok_or("the file has no track of AV1 pictures")?;
+        let main = tracks.remove(main);
+        let alpha = tracks.into_iter().find(|t| t.kind == *b"av01" && t.refers(b"auxl", main.id));
+        Ok(Tracks { main, alpha })
+    }
+
+    /// The first picture.
+    fn picture(&self, data: &[u8]) -> Result<Picture, String> {
+        let layer = |t: &Track| Layer::single(data, vec![vec![t.first]], &t.properties.iter().collect::<Vec<_>>());
+        let Tracks { main, alpha } = self;
+        let premultiplied = alpha.as_ref().is_some_and(|a| main.refers(b"prem", a.id));
+        let (mut nclx, mut icc) = (None, None);
+        for p in &main.properties {
+            match p {
+                Property::Colr(Colour::Nclx { primaries, matrix, full_range, .. }) => nclx = Some((*primaries, *matrix, *full_range)),
+                Property::Colr(Colour::Icc { at, len, .. }) => icc = Some(data[*at..*at + *len].to_vec()),
+                _ => {}
+            }
+        }
+        let alpha = alpha.as_ref().map(layer).transpose()?;
+        let p = Picture::new(layer(main)?, alpha, premultiplied, &main.properties.iter().collect::<Vec<_>>(), nclx, icc)?;
+        let two = |t: &Samples| {
+            let mut at = At::default();
+            (0..2).all(|_| matches!(t.next(data, &mut at), Ok(Some(_))))
+        };
+        let all = self.samples();
+        Ok(Picture { moves: all[0].as_ref().is_some_and(two) && (self.alpha.is_none() || all[1].as_ref().is_some_and(two)), ..p })
+    }
+
+    fn samples(&self) -> [Option<Samples>; 2] {
+        [Some(&self.main), self.alpha.as_ref()].map(|t| t.and_then(|t| t.samples.clone()))
+    }
+}
+
 impl Picture {
     fn read(data: &[u8]) -> Result<Picture, String> {
         // A sequence's own first picture is in its track; some have a still
         // picture beside it, which need not be the same (libavif goes by the
         // brand as well).
         let moving = data.get(8..12) == Some(b"avis");
-        let from_track = || Picture::from_track(data);
+        let from_track = || Tracks::find(data)?.picture(data);
         match moving.then(from_track) {
             Some(Ok(p)) => Ok(p),
             Some(Err(track)) => Picture::from_items(data).map_err(|item| format!("{track}; {item}")),
@@ -206,25 +253,6 @@ impl Picture {
         let properties: Vec<&Property> = file.properties_of(id).into_iter().map(|(p, _)| p).collect();
         let nclx = file.nclx(id).map(|n| (n.primaries, n.matrix, n.full_range));
         Picture::new(colour, alpha, premultiplied, &properties, nclx, file.icc(id).map(<[u8]>::to_vec))
-    }
-
-    fn from_track(data: &[u8]) -> Result<Picture, String> {
-        let tracks = isobmff::tracks(data).map_err(|e| e.to_string())?;
-        let refers = |t: &isobmff::Track, kind: &[u8; 4], to: u32| t.references.iter().any(|(k, ids)| k == kind && ids.contains(&to));
-        let shows = |t: &&isobmff::Track| t.kind == *b"av01" && t.references.iter().all(|(k, _)| k != b"auxl");
-        let main = tracks.iter().find(shows).ok_or("the file has no track of AV1 pictures")?;
-        let layer = |t: &isobmff::Track| Layer::single(data, vec![vec![t.first]], &t.properties.iter().collect::<Vec<_>>());
-        let alpha = tracks.iter().find(|t| t.kind == *b"av01" && refers(t, b"auxl", main.id));
-        let premultiplied = alpha.is_some_and(|a| refers(main, b"prem", a.id));
-        let (mut nclx, mut icc) = (None, None);
-        for p in &main.properties {
-            match p {
-                Property::Colr(Colour::Nclx { primaries, matrix, full_range, .. }) => nclx = Some((*primaries, *matrix, *full_range)),
-                Property::Colr(Colour::Icc { at, len, .. }) => icc = Some(data[*at..*at + *len].to_vec()),
-                _ => {}
-            }
-        }
-        Picture::new(layer(main)?, alpha.map(layer).transpose()?, premultiplied, &main.properties.iter().collect::<Vec<_>>(), nclx, icc)
     }
 
     /// `nclx`: the file's own words on the primaries, the matrix and whether
@@ -268,7 +296,7 @@ impl Picture {
             }
         };
         let place = place(colour.size, properties);
-        Ok(Picture { colour, colours, siting, alpha, premultiplied, place, icc })
+        Ok(Picture { colour, colours, siting, alpha, premultiplied, place, icc, moves: false })
     }
 
     /// Bits of a colour in the file.
@@ -327,6 +355,7 @@ pub(crate) fn plan(path: &Path, budget: Budget) -> Result<(Header, Plan), Error>
     header.grey = grey;
     header.alpha = p.alpha.is_some();
     header.icc = p.icc.clone();
+    header.moves = p.moves;
     header.band_h = BAND;
     header.how = "AVIF".to_string();
     // (Of a picture in layers another may be kept beside the one shown.)
@@ -543,11 +572,17 @@ impl<'a> Job<'a> {
             // picture's own is filled.
             *open = [None, None];
         }
+        self.landed(which, i, frame);
+        Ok(())
+    }
+
+    /// Tile `i` of a layer is there.
+    fn landed(&self, which: usize, i: usize, frame: Frame) {
+        let l = self.layer(which);
         let _ = self.frames[which][i].set(frame);
         if self.left[lane(self.p, l, i)].fetch_sub(1, Ordering::AcqRel) == 1 {
             self.convert_ready();
         }
-        Ok(())
     }
 
     /// Turn the rows into RGB that have all they need since the last tile.
@@ -729,6 +764,13 @@ impl<'a> Tiles<'a> {
         let end = 2 * (before + have.len());
         if end < uv.len() {
             uv.copy_within(end - 2..end, end);
+        }
+    }
+
+    /// The opacity of pixels `x` of row `y`, this being the transparency.
+    fn opacity<T: Sample>(&self, levels: &[u8], x: Range<usize>, y: usize, out: &mut [u8]) {
+        for (at, part) in self.parts::<T>(0, x, y) {
+            out[at..].iter_mut().zip(part).for_each(|(o, &a)| *o = level(levels, a.number()));
         }
     }
 

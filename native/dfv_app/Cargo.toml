@@ -1,6 +1,6 @@
 [package]
 name = "dfv_app"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2021"
 license = "MIT"
 description = "Deep Field Viewer, native: the viewer window (Phase 3) and the command line (Phase 2)"

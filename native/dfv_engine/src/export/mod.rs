@@ -780,7 +780,7 @@ const NOT_THE_REST: &str = "The file holds another picture beside this one (a ma
 /// holds more pictures than the one saved.
 fn loses_pictures(h: &Header, req: &Request, out: &Path) -> bool {
     use crate::small::{nsgif, webp};
-    if !matches!(h.kind, Kind::Tiff | Kind::Png | Kind::Apng | Kind::JpegXl | Kind::Webp | Kind::Gif) || !target::same_file(out, &h.file) {
+    if !matches!(h.kind, Kind::Tiff | Kind::Png | Kind::Apng | Kind::JpegXl | Kind::Avif | Kind::Webp | Kind::Gif) || !target::same_file(out, &h.file) {
         return false;
     }
     let holds = |more: fn(&[u8]) -> bool| {
@@ -789,6 +789,7 @@ fn loses_pictures(h: &Header, req: &Request, out: &Path) -> bool {
     match h.kind {
         Kind::Tiff => crate::tiff::pages::others(&h.file, h.asked.page),
         Kind::JpegXl => holds(crate::jxl::animated),
+        Kind::Avif => h.moves,
         Kind::Webp => holds(|data| webp::demux(data).is_some_and(|d| d.animated)),
         Kind::Gif => holds(|data| nsgif::scan(data).count > 1),
         _ => holds(crate::png::apng::several),

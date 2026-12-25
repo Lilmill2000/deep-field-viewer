@@ -31,7 +31,7 @@
 //! to no item is Bad as well (libheif refuses the file).
 //!
 //! A sequence (`avis`) has its pictures in tracks instead: [`tracks`] gives
-//! each track's first picture (P5-3).
+//! each track's first picture (P5-3), [`Samples`] all of them (P6-F8b).
 //!
 //! And the writer of AVIF export (P5-11): [`still_av1`].
 
@@ -880,6 +880,96 @@ pub struct Track {
     /// Where its first sample lies in the file, from its first byte to the
     /// one after its last.
     pub first: (usize, usize),
+    /// All of them; None: the file says too little.
+    pub samples: Option<Samples>,
+}
+
+impl Track {
+    pub fn refers(&self, kind: &FourCc, to: u32) -> bool {
+        self.references.iter().any(|(k, ids)| k == kind && ids.contains(&to))
+    }
+}
+
+/// Where the tables of a track's samples lie in the file. They are read as the
+/// samples are asked for ([`Samples::next`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Samples {
+    /// What a tick is of a second.
+    pub per_second: u32,
+    /// How often the track is played; 0: for ever, and where the file doesn't say.
+    pub plays: u32,
+    count: u32,
+    /// Bytes of each sample, or 0 and where the list of them starts.
+    each: (u32, usize),
+    /// The entries of a table: where they start and how many there are.
+    chunks: (usize, usize),
+    wide: bool,
+    runs: (usize, usize),
+    times: (usize, usize),
+}
+
+/// How far a track has been read.
+#[derive(Clone, Debug, Default)]
+pub struct At {
+    sample: u32,
+    /// The next chunk and the run it is in; samples still to come of this one,
+    /// and where the next of them lies.
+    chunk: usize,
+    run: usize,
+    left: u32,
+    byte: u64,
+    /// The next entry of the times, and what is left of this one.
+    time: usize,
+    same: u32,
+    ticks: u32,
+}
+
+/// One picture of a track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sample {
+    /// Its first byte in the file, and the one after its last.
+    pub data: (usize, usize),
+    pub ticks: u32,
+}
+
+impl Samples {
+    /// The next sample; None after the last; an error for one that the file
+    /// doesn't hold, and then no more of them can be had.
+    pub fn next(&self, data: &[u8], at: &mut At) -> Result<Option<Sample>, Bad> {
+        let word = |at: usize| u32::from_be_bytes(data[at..at + 4].try_into().unwrap());
+        if at.sample == self.count {
+            return Ok(None);
+        }
+        while at.left == 0 {
+            if at.chunk == self.chunks.1 {
+                return bad("a track has fewer pictures than it says");
+            }
+            // (An entry holds from its first chunk on, counted from 1, up to the next one's.)
+            while at.run + 1 < self.runs.1 && word(self.runs.0 + 12 * (at.run + 1)) as usize <= at.chunk + 1 {
+                at.run += 1;
+            }
+            at.left = word(self.runs.0 + 12 * at.run + 4);
+            at.byte = if self.wide {
+                u64::from_be_bytes(data[self.chunks.0 + 8 * at.chunk..][..8].try_into().unwrap())
+            } else {
+                word(self.chunks.0 + 4 * at.chunk).into()
+            };
+            at.chunk += 1;
+        }
+        while at.same == 0 && at.time < self.times.1 {
+            (at.same, at.ticks) = (word(self.times.0 + 8 * at.time), word(self.times.0 + 8 * at.time + 4));
+            at.time += 1;
+        }
+        let len = if self.each.0 > 0 { self.each.0 } else { word(self.each.1 + 4 * at.sample as usize) };
+        let end = at.byte.saturating_add(len.into());
+        // (No sound file has more samples than bytes, which is why this comes to an end.)
+        if len == 0 || end > data.len() as u64 || at.sample as usize > data.len() {
+            return bad(format!("picture {} of a track is not in the file", at.sample + 1));
+        }
+        let sample = Sample { data: (at.byte as usize, end as usize), ticks: at.ticks };
+        (at.byte, at.sample, at.left, at.same) = (end, at.sample + 1, at.left - 1, at.same.saturating_sub(1));
+        Ok(Some(sample))
+    }
 }
 
 /// The tracks of the file `data` (`moov`) whose first sample can be found;
@@ -912,7 +1002,10 @@ fn track(data: &[u8], trak: Span) -> Result<Track, Bad> {
     let times = if version == 1 { 8 } else { 4 };
     head.take(2 * times)?;
     let id = head.u32()?;
-    head.take(4 + times + 8 + 8 + 36)?; // duration, layer, group, volume, matrix
+    head.take(4)?;
+    let lasts = head.sized(times)?;
+    let lasts = if version == 1 || lasts != u32::MAX.into() { lasts } else { u64::MAX };
+    head.take(8 + 8 + 36)?; // layer, group, volume, matrix
     let size = (head.u32()? >> 16, head.u32()? >> 16);
     let mut references = Vec::new();
     for tref in inside.iter().filter(|s| s.kind == *b"tref") {
@@ -921,6 +1014,20 @@ fn track(data: &[u8], trak: Span) -> Result<Track, Bad> {
             references.push((r.kind, to));
         }
     }
+    // How often it plays (libavif's rule): an edit list that repeats says so.
+    let edit = inside.iter().find(|s| s.kind == *b"edts").and_then(|&s| child(data, s.start, s, b"elst").ok());
+    let plays = edit.and_then(|s| {
+        let mut b = Body::new(data, s);
+        let (version, flags) = b.full().ok()?;
+        b.u32().ok()?;
+        let once = b.sized(if version == 1 { 8 } else { 4 }).ok()?;
+        Some(match flags & 1 {
+            0 => 1,
+            _ if lasts == u64::MAX || once == 0 => 0,
+            _ => u32::try_from(lasts.div_ceil(once)).unwrap_or(0),
+        })
+    });
+    let clock = child(data, trak.start, trak, b"mdia").and_then(|s| child(data, s.start, s, b"mdhd"));
     let mut stbl = trak;
     for kind in [b"mdia", b"minf", b"stbl"] {
         stbl = child(data, stbl.start, stbl, kind)?;
@@ -940,16 +1047,41 @@ fn track(data: &[u8], trak: Span) -> Result<Track, Bad> {
     let properties = boxes(data, e.at, entry.end)?.into_iter().map(|s| property(data, s)).collect::<Result<_, _>>()?;
     let mut stsz = table(b"stsz")?;
     let (each, count) = (stsz.u32()?, stsz.u32()?);
+    let sizes = stsz.rest();
     let len = if each == 0 && count > 0 { stsz.u32()? } else { each } as u64;
     let (mut chunks, wide) = match table(b"stco") {
         Ok(b) => (b, 4),
         Err(_) => (table(b"co64")?, 8),
     };
-    chunks.u32()?; // how many
+    let known = chunks.u32()? as usize; // how many
+    let all_chunks = chunks.rest();
     let from = chunks.sized(wide)?;
+    let samples = || -> Option<Samples> {
+        let mut clock = Body::new(data, clock.ok()?);
+        let (version, _) = clock.full().ok()?;
+        clock.take(if version == 1 { 16 } else { 8 }).ok()?;
+        let per_second = clock.u32().ok().filter(|&n| n > 0)?;
+        // (No more entries than there is room for.)
+        let entries = |kind: &FourCc, size: usize| {
+            let mut b = table(kind).ok()?;
+            let n = b.u32().ok()? as usize;
+            let (at, room) = b.rest();
+            Some((at, n.min(room / size))).filter(|e| e.1 > 0)
+        };
+        Some(Samples {
+            per_second,
+            plays: plays.unwrap_or(0),
+            count: if each == 0 { count.min((sizes.1 / 4) as u32) } else { count },
+            each: (each, sizes.0),
+            chunks: (all_chunks.0, known.min(all_chunks.1 / wide)),
+            wide: wide == 8,
+            runs: entries(b"stsc", 12)?,
+            times: entries(b"stts", 8)?,
+        })
+    };
     match from.checked_add(len) {
         Some(to) if count > 0 && len > 0 && to <= data.len() as u64 => {
-            Ok(Track { id, size, kind: entry.kind, properties, references, first: (from as usize, to as usize) })
+            Ok(Track { id, size, kind: entry.kind, properties, references, first: (from as usize, to as usize), samples: samples() })
         }
         _ => bad(format!("track {id}'s first picture runs past the end of the file")),
     }

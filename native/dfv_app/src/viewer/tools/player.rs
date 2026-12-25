@@ -1,5 +1,5 @@
-//! Moving pictures play (P6-V14): an animated GIF or WebP starts by itself when
-//! it is shown, as fast and as often as browsers play it, and Space stops it and
+//! Moving pictures play (P6-V14): an animated GIF, WebP, PNG, AVIF or JPEG XL
+//! starts by itself when it is shown, as fast and as often as browsers play it, and Space stops it and
 //! has it go on.
 //!
 //! The first picture comes as any still one does. When its load has ended and it
@@ -65,7 +65,15 @@ pub fn of(picture: &Showing) -> Option<Box<dyn Tool>> {
     let h = picture.header();
     let (file, kind, size) = (h.file.clone(), h.kind, (h.width, h.height));
     let open = move |over: &AtomicI32| open(&file, kind, size, READ, Budget::now(), over);
-    Some(Box::new(Player::new(size, Box::new(open))))
+    let mut player = Player::new(size, Box::new(open));
+    player.half = half(kind);
+    Some(Box::new(player))
+}
+
+/// What is added before a see-through pixel on the page is divided by 255, as
+/// the still picture of that kind has it: half of it, or nothing.
+fn half(kind: Kind) -> u32 {
+    if matches!(kind, Kind::Gif | Kind::Webp) { 0 } else { 127 }
 }
 
 type Opened = Result<Option<Box<dyn Frames>>, Error>;
@@ -214,7 +222,7 @@ impl Link {
 }
 
 /// The thread, from the opening to the end.
-fn film(link: &Link, win: Win, (w, h): (u32, u32), open: impl FnOnce(&AtomicI32) -> Opened) {
+fn film(link: &Link, win: Win, (w, h): (u32, u32), half: u32, open: impl FnOnce(&AtomicI32) -> Opened) {
     let why = |e: &Error| no_room(e).then_some(NO_MEMORY);
     let frames = match open(&link.over) {
         Ok(Some(f)) => f,
@@ -222,7 +230,7 @@ fn film(link: &Link, win: Win, (w, h): (u32, u32), open: impl FnOnce(&AtomicI32)
         Err(e) => return link.put(Ready::None(why(&e)), win),
     };
     let info = frames.info();
-    let (loops, way) = (info.loops, Way { turn: info.turn, stored: (info.width, info.height), w, h, alpha: info.alpha });
+    let (loops, way) = (info.loops, Way { turn: info.turn, stored: (info.width, info.height), w, h, alpha: info.alpha, half });
     let up = way.upright(anim::Rect { x: 0, y: 0, w: info.width, h: info.height });
     if (up.w as u32, up.h as u32) != (w, h) {
         // (The canvas is never smaller than the still picture; if it were, that stays.)
@@ -283,6 +291,7 @@ struct Way {
     w: u32,
     h: u32,
     alpha: bool,
+    half: u32,
 }
 
 impl Way {
@@ -335,17 +344,17 @@ impl Way {
                 _ => (y * sw + x, 1),
             };
             for (i, t) in to.iter_mut().enumerate() {
-                *t = over_page(px[first.wrapping_add_signed(i as isize * step)]);
+                *t = over_page(px[first.wrapping_add_signed(i as isize * step)], self.half);
             }
         }
     }
 }
 
-/// A pixel over the page, as the still picture's are (`small::webp`).
+/// A pixel over the page, as the still picture's are (`half`).
 #[inline(always)]
-fn over_page(p: [u8; 4]) -> [u8; 3] {
+fn over_page(p: [u8; 4], half: u32) -> [u8; 3] {
     let a = p[3] as u32;
-    let over = |i: usize| ((p[i] as u32 * a + PAGE[i] as u32 * (255 - a)) / 255) as u8;
+    let over = |i: usize| ((p[i] as u32 * a + PAGE[i] as u32 * (255 - a) + half) / 255) as u8;
     if a == 255 {
         [p[0], p[1], p[2]]
     } else {
@@ -383,6 +392,7 @@ enum Stage {
 
 pub struct Player {
     size: (u32, u32),
+    half: u32,
     open: Option<Open>,
     link: Option<Arc<Link>>,
     /// The pixels of the frame taken last; empty: none was, and the picture's
@@ -409,6 +419,7 @@ impl Player {
     fn new(size: (u32, u32), open: Open) -> Player {
         Player {
             size,
+            half: 0,
             open: Some(open),
             link: None,
             rgb: Vec::new(),
@@ -466,10 +477,10 @@ impl Player {
         let link = Link::default();
         #[cfg(test)]
         let link = Link { quick: tests::QUICK.get(), ..Link::default() };
-        let (link, size) = (Arc::new(link), self.size);
+        let (link, size, half) = (Arc::new(link), self.size, self.half);
         let its = link.clone();
         let thread = std::thread::Builder::new().name("dfv-film".into()).spawn(move || {
-            film(&its, win, size, open);
+            film(&its, win, size, half, open);
             if its.is_over() {
                 // (What lies there is let go here, not on the window's thread.)
                 let left = std::mem::take(&mut *its.post());
@@ -783,7 +794,7 @@ mod tests {
     // ------------------------------------------------- what is to be seen
 
     /// A frame as the still picture is made: over the page, upright.
-    fn plain(f: &dyn Frames, (w, h): (u32, u32)) -> Vec<u8> {
+    fn plain(f: &dyn Frames, (w, h): (u32, u32), half: u32) -> Vec<u8> {
         let info = f.info();
         let mut rgb = vec![0; w as usize * h as usize * 3];
         for sy in 0..info.height {
@@ -793,7 +804,7 @@ mod tests {
                     let p = &f.canvas()[(sy * info.width + sx) as usize * 4..][..4];
                     let a = p[3] as u32;
                     for c in 0..3 {
-                        rgb[(y * w + x) as usize * 3 + c] = ((p[c] as u32 * a + 255 * (255 - a)) / 255) as u8;
+                        rgb[(y * w + x) as usize * 3 + c] = ((p[c] as u32 * a + 255 * (255 - a) + half) / 255) as u8;
                     }
                 }
             }
@@ -803,11 +814,18 @@ mod tests {
 
     /// All frames of the file, and each one's time; none after a break.
     fn frames_of(path: &Path, size: (u32, u32)) -> Vec<(Vec<u8>, u32)> {
-        let kind = if path.extension().unwrap() == "gif" { Kind::Gif } else { Kind::Webp };
+        let kind = match path.extension().unwrap().to_str().unwrap() {
+            "gif" => Kind::Gif,
+            "webp" => Kind::Webp,
+            "png" => Kind::Png,
+            "apng" => Kind::Apng,
+            "avif" => Kind::Avif,
+            _ => Kind::JpegXl,
+        };
         let mut f = anim::open(path, kind, Budget::now()).unwrap().unwrap();
         let mut all = Vec::new();
         while let Ok(Some(s)) = f.next(&AtomicI32::new(0)) {
-            all.push((plain(&*f, size), s.play_ms()));
+            all.push((plain(&*f, size, half(kind)), s.play_ms()));
         }
         all
     }
@@ -823,9 +841,13 @@ mod tests {
 
     /// A window's side without a window: all that comes, `plays` times over.
     fn pulled(size: (u32, u32), open: impl FnOnce(&AtomicI32) -> Opened + Send + 'static, most: usize) -> (Vec<(Vec<u8>, Rect, u32)>, Option<&'static str>) {
+        pulled_as(0, size, open, most)
+    }
+
+    fn pulled_as(half: u32, size: (u32, u32), open: impl FnOnce(&AtomicI32) -> Opened + Send + 'static, most: usize) -> (Vec<(Vec<u8>, Rect, u32)>, Option<&'static str>) {
         let link = Arc::new(Link::default());
         let its = link.clone();
-        let thread = std::thread::spawn(move || film(&its, Win::default(), size, open));
+        let thread = std::thread::spawn(move || film(&its, Win::default(), size, half, open));
         let (mut all, mut end, mut held) = (Vec::new(), None, Vec::new());
         while all.len() < most {
             let mut post = link.post();
@@ -875,7 +897,7 @@ mod tests {
         let mut films = 0;
         for path in dir.map(|e| e.unwrap().path()) {
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if !name.starts_with("moving_") || !(name.ends_with(".gif") || name.ends_with(".webp")) {
+            if !name.starts_with("moving_") {
                 continue;
             }
             let Ok(store) = Store::open(&path, Budget::now()) else { continue };
@@ -886,13 +908,14 @@ mod tests {
             let (size, first) = still(&path);
             let want = frames_of(&path, size);
             let file = h.file.clone();
-            let (got, _) = pulled(size, move |over| open(&file, h.kind, size, READ, Budget::now(), over), want.len().min(60) + 1);
+            let (got, _) = pulled_as(half(h.kind), size, move |over| open(&file, h.kind, size, READ, Budget::now(), over), want.len().min(60) + 1);
             if want.len() < 2 {
                 assert!(got.len() < 2, "{name}: one picture");
                 continue;
             }
             films += 1;
-            assert!(got[0].0 == first, "{name}: the film begins with another picture than the still one");
+            // (An APNG's still picture may be no part of the film.)
+            assert!(got[0].0 == first || name == "moving_default.png", "{name}: the film begins with another picture than the still one");
             for (i, (rgb, changed, ms)) in got.iter().enumerate() {
                 let (w, t) = &want[i % want.len()];
                 assert!(rgb == w && ms == t, "{name}: frame {i} of {}", want.len());
@@ -903,7 +926,7 @@ mod tests {
                 }
             }
         }
-        assert!(films > 20, "{films}");
+        assert!(films > 50, "{films}");
     }
 
     /// Each way up, in parts.
@@ -927,8 +950,9 @@ mod tests {
         for turn in 1..=8u8 {
             let (w, h) = dfv_engine::sink::upright_size(turn, sw, sh);
             let of = One(Info { width: sw, height: sh, frames: None, loops: 0, alpha: true, turn, icc: None }, canvas.clone());
-            let want = plain(&of, (w, h));
-            let way = Way { turn, stored: (sw, sh), w, h, alpha: true };
+            let half = u32::from(turn % 2) * 127;
+            let want = plain(&of, (w, h), half);
+            let way = Way { turn, stored: (sw, sh), w, h, alpha: true, half };
             for (x, y, rw, rh) in [(0, 0, sw, sh), (2, 1, 3, 2), (6, 4, 1, 1), (0, 3, 7, 1), (3, 0, 1, 5)] {
                 let r = way.upright(anim::Rect { x, y, w: rw, h: rh });
                 let mut got = vec![9; want.len()];

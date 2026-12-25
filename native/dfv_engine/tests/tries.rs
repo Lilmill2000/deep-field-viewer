@@ -75,9 +75,11 @@ fn what_is_forgiven() {
     assert!(waited(&said) <= 500, "{said}");
 
     // Most processors have work, and each fault gets another try but the one that is always there.
+    // (Three of four, and more of fewer: of 2 of 3 one counts as the test's own, and the other was
+    // seen for 0.4 of one in the 50 ms looked at, which is quiet. On an M1 Mac, 2026-12-25.)
     let done = AtomicBool::new(false);
     std::thread::scope(|s| {
-        for _ in 0..std::thread::available_parallelism().unwrap().get() * 3 / 4 {
+        for _ in 0..(std::thread::available_parallelism().unwrap().get() * 3).div_ceil(4) {
             s.spawn(|| {
                 while !done.load(Ordering::Relaxed) {
                     std::hint::spin_loop();

@@ -196,7 +196,9 @@ def libraries(path):
                 out = wider(out, depth)
             if out.dtype == np.float16:
                 out = out.astype(np.float32)
-            near = int("lossy" in name)
+            # (libjxl reckons with floats and in vectors as wide as the processor's: of 65,536 levels a lossy
+            # picture's are up to 2 others on ARM and Intel than on the processor these were made on, P6-L7.)
+            near = int("lossy" in name) * (4 if out.dtype == np.uint16 and depth == 16 else 1)
         else:
             out = rgba(imagecodecs.jpeg2k_decode(data))
             near = int("lossy" in name)

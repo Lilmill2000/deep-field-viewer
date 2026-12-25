@@ -1,4 +1,4 @@
-//! The frames of animated GIF and WebP through `anim`'s contract (P6-F8):
+//! The frames of animated GIF, WebP, PNG, AVIF and JPEG XL through `anim`'s contract (P6-F8, F8b):
 //! what `changed` says is true, `rewind` starts again, the memory is the
 //! canvas's and one frame's however many there are, damaged files end in
 //! words, and a canvas that has no room is refused before anything is taken.
@@ -76,10 +76,14 @@ fn read(name: &str) -> Vec<u8> {
 }
 
 fn kind_of(name: &str) -> Kind {
-    if name.ends_with(".gif") {
-        Kind::Gif
-    } else {
-        Kind::Webp
+    match name.rsplit('.').next().unwrap() {
+        "gif" => Kind::Gif,
+        "webp" => Kind::Webp,
+        "png" => Kind::Png,
+        "apng" => Kind::Apng,
+        "avif" => Kind::Avif,
+        "jxl" => Kind::JpegXl,
+        _ => Kind::Jpeg,
     }
 }
 
@@ -127,10 +131,10 @@ fn moving_fixtures() -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(fixtures())
         .expect("run make.py first")
         .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .filter(|n| n.starts_with("moving_") && (n.ends_with(".gif") || n.ends_with(".webp")) && !n.starts_with("moving_1."))
+        .filter(|n| n.starts_with("moving_") && !n.starts_with("moving_1.") && kind_of(n) != Kind::Jpeg)
         .collect();
     names.sort();
-    assert!(names.len() > 25, "{names:?}");
+    assert!(names.len() > 60, "{names:?}");
     names
 }
 
@@ -143,7 +147,9 @@ fn the_contract_holds_for_every_animation() {
         let info = f.info().clone();
         let (w, h) = (info.width as usize, info.height as usize);
         let (shown, canvases, error) = all(&mut *f);
-        assert_eq!(info.frames.is_some_and(|n| n as usize == shown.len()), error.is_none() || name.starts_with("moving_cut"), "{name}");
+        // (A JPEG XL's last frame counts though it is cut short; the others' break off where they are counted.)
+        let counted = error.is_none() || name.starts_with("moving_too_far") || name.starts_with("moving_cut") && !name.ends_with(".jxl");
+        assert_eq!(info.frames.is_some_and(|n| n as usize == shown.len()), counted, "{name}: {:?}, {}, {error:?}", info.frames, shown.len());
         assert_eq!(shown[0].changed, Rect { x: 0, y: 0, w: info.width, h: info.height }, "{name}");
         let mut smaller = 0;
         for (i, s) in shown.iter().enumerate() {
@@ -161,7 +167,7 @@ fn the_contract_holds_for_every_animation() {
                 smaller += usize::from(((r.w * r.h) as usize) < w * h);
             }
         }
-        assert!(smaller > shown.len() / 2 || !["moving_parts.gif", "moving_mixed.webp"].contains(&&name[..]) && !name.contains("_200"), "{name}: {smaller}");
+        assert!(smaller > shown.len() / 2 || !["moving_parts.gif", "moving_mixed.webp", "moving_200.gif", "moving_200.webp", "moving_200.png"].contains(&&name[..]), "{name}: {smaller}");
         // At the end it stays, and the canvas with it; an error stays too.
         for _ in 0..2 {
             let again = f.next(&AtomicI32::new(0));
@@ -187,13 +193,34 @@ fn the_contract_holds_for_every_animation() {
 #[test]
 fn a_cancel_stops_it_until_rewind() {
     let _alone = alone();
-    for name in ["moving_parts.gif", "moving_big.webp"] {
+    for name in ["moving_parts.gif", "moving_big.webp", "moving_big.apng", "moving_big.avif", "moving_big.jxl"] {
         let mut f = moving(name, ROOMY);
         let (stop, go) = (AtomicI32::new(1), AtomicI32::new(0));
         f.next(&go).unwrap().unwrap();
         let first = f.canvas().to_vec();
         assert_eq!(f.next(&stop).unwrap_err().kind, ErrorKind::Cancelled, "{name}");
         assert_eq!(f.next(&go).unwrap_err().kind, ErrorKind::Cancelled, "{name}: goes on over half a frame");
+        f.rewind();
+        f.next(&go).unwrap().unwrap();
+        assert!(f.canvas() == first, "{name}");
+        // Told in the middle of a frame it doesn't finish it.
+        let stop = AtomicI32::new(0);
+        let (took, end) = std::thread::scope(|s| {
+            let ended = s.spawn(|| loop {
+                match f.next(&stop) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => f.rewind(),
+                    Err(e) => return (Instant::now(), e.kind),
+                }
+            });
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let told = Instant::now();
+            stop.store(1, Ordering::Release);
+            let (at, end) = ended.join().unwrap();
+            (at.saturating_duration_since(told), end)
+        });
+        println!("{name}: ended {took:?} after it was told");
+        assert!(end == ErrorKind::Cancelled && took.as_millis() < 500, "{name}: {end:?}, {took:?}");
         f.rewind();
         f.next(&go).unwrap().unwrap();
         assert!(f.canvas() == first, "{name}");
@@ -325,9 +352,12 @@ impl Rng {
 fn damaged(kind: Kind, bases: &[&str], count: usize) {
     // Small, so that a size that was changed is refused, or takes little.
     let budget = Budget { ram: 64 << 20, workers: 4 };
-    let t = Temp::new(if kind == Kind::Gif { "damaged-gif" } else { "damaged-webp" });
+    let t = Temp::new(&format!("damaged-{kind:?}"));
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let (mut slowest, mut largest) = (0.0f64, 0);
+    // (A GIF's or a WebP's frame that is cut short is shown as far as it goes.)
+    let whole = |name: &&str| (!matches!(kind, Kind::Gif | Kind::Webp)).then(|| all(&mut *moving(name, ROOMY)).1);
+    let whole: Vec<_> = bases.iter().map(whole).collect();
     let mut ends = [0usize; 5];
     for i in 0..count {
         let name = bases[i % bases.len()];
@@ -343,7 +373,7 @@ fn damaged(kind: Kind, bases: &[&str], count: usize) {
             3 => {
                 // Where the sizes and flags are: near the start of a block or chunk.
                 let marks: Vec<usize> = (0..data.len() - 24)
-                    .filter(|&k| matches!(&data[k..k + 4], b"ANMF" | b"VP8 " | b"VP8L" | b"ALPH" | b"VP8X" | b"ANIM") || matches!(data[k..k + 3], [0x21, 0xF9, 4] | [0, 0x2C, _]))
+                    .filter(|&k| k < 48 && kind == Kind::JpegXl || matches!(&data[k..k + 4], b"acTL" | b"fcTL" | b"fdAT" | b"IDAT" | b"stsz" | b"stco" | b"stsc" | b"stts" | b"elst" | b"av01" | b"mdhd" | b"tkhd") || matches!(&data[k..k + 4], b"ANMF" | b"VP8 " | b"VP8L" | b"ALPH" | b"VP8X" | b"ANIM") || kind == Kind::Gif && matches!(data[k..k + 3], [0x21, 0xF9, 4] | [0, 0x2C, _]))
                     .collect();
                 let at = marks[rng.below(marks.len())] + rng.below(24);
                 data[at] = [0, 1, 0x7F, 0x80, 0xFF, rng.below(256) as u8][rng.below(6)];
@@ -375,6 +405,9 @@ fn damaged(kind: Kind, bases: &[&str], count: usize) {
                 loop {
                     match f.next(&AtomicI32::new(0)) {
                         Ok(Some(s)) => {
+                            if let (0, Some(sound)) = (i % 5, &whole[i % bases.len()]) {
+                                assert!(f.canvas() == sound[*round], "{name}, cut {i}: frame {round} is another");
+                            }
                             let Info { width, height, .. } = *f.info();
                             assert_eq!(f.canvas().len(), width as usize * height as usize * 4);
                             assert!(s.changed.x + s.changed.w <= width && s.changed.y + s.changed.h <= height);
@@ -409,7 +442,27 @@ fn damaged(kind: Kind, bases: &[&str], count: usize) {
         "{count} damaged {kind:?} files: {} hold one picture or none, {} refused, {} read to the end, {} without a whole frame, {} with some, then an error; the slowest {:.0} ms, the most memory {:.1} MB",
         ends[0], ends[1], ends[2], ends[3], ends[4], slowest * 1000.0, largest as f64 / 1e6
     );
-    assert!(ends[2] > count / 20 && ends[4] > count / 20, "{ends:?}: the changes test little");
+    // (What was changed in a JPEG XL's data nearly always shows: its codes end with a sum.)
+    assert!(ends[2] > count / if kind == Kind::JpegXl { 40 } else { 20 } && ends[4] > count / 20, "{ends:?}: the changes test little");
+}
+
+#[test]
+fn damaged_apngs_end_in_words() {
+    let _alone = alone();
+    damaged(Kind::Apng, &["moving_parts.apng", "moving_opaque.apng", "moving_grey_alpha.apng", "moving_16.apng", "moving_table.apng", "moving_first_back.apng"], 1000);
+    damaged(Kind::Png, &["moving_parts.png", "moving_200.png", "moving_table.png", "moving_passes.png", "moving_default.png", "moving_turned.png"], 1000);
+}
+
+#[test]
+fn damaged_avifs_end_in_words() {
+    let _alone = alone();
+    damaged(Kind::Avif, &["moving_lossy.avif", "moving_alpha.avif", "moving_444.avif", "moving_turned.avif", "moving_thrice.avif"], 2000);
+}
+
+#[test]
+fn damaged_jxls_end_in_words() {
+    let _alone = alone();
+    damaged(Kind::JpegXl, &["moving_parts.jxl", "moving_plain.jxl", "moving_lossy.jxl", "moving_alpha.jxl", "moving_16.jxl", "moving_box.jxl", "moving_rate.jxl"], 2000);
 }
 
 #[test]
@@ -424,14 +477,35 @@ fn damaged_webps_end_in_words() {
     damaged(Kind::Webp, &["moving_mixed.webp", "moving_lossy.webp", "moving_lossless.webp", "moving_200.webp", "moving_turned.webp", "moving_plain_alpha.webp"], 3000);
 }
 
+/// Of the kinds of F8b: one picture, or a film of one.
+const ONE: [&str; 7] = ["moving_1.png", "moving_1.apng", "moving_1.jxl", "png_rgb8.png", "png_rgba8.png", "avif_420.avif", "jxl_lossless_rgb.jxl"];
+
 #[test]
 fn one_picture_does_not_move() {
     let _alone = alone();
-    for name in ["moving_1.gif", "moving_1.webp", "gif_photo.gif", "webp_lossy.webp", "webp_lossless_alpha.webp"] {
+    for name in ["moving_1.gif", "moving_1.webp", "gif_photo.gif", "webp_lossy.webp", "webp_lossless_alpha.webp"].into_iter().chain(ONE) {
         assert!(open(&fixtures().join(name), kind_of(name), ROOMY).unwrap().is_none(), "{name}");
     }
     assert!(open(&fixtures().join("jpeg_420.jpg"), Kind::Jpeg, ROOMY).unwrap().is_none());
     assert!(open(&fixtures().join("no such.gif"), Kind::Gif, ROOMY).is_err());
+}
+
+/// An AVIF one of whose tracks has a time scale of 0: no film, and a still picture yet.
+#[test]
+fn an_avif_without_a_time_scale_does_not_move() {
+    let _alone = alone();
+    let t = Temp::new("no-scale.avif");
+    for (name, which) in [("moving_lossy.avif", 0), ("moving_alpha.avif", 0), ("moving_alpha.avif", 1)] {
+        let mut data = read(name);
+        let at = (0..data.len() - 40).filter(|&k| &data[k..k + 4] == b"mdhd").nth(which).unwrap();
+        // (After the version and the two dates, of 4 bytes each or of 8.)
+        let scale = at + if data[at + 4] == 1 { 24 } else { 16 };
+        assert_ne!(data[scale..scale + 4], [0; 4], "{name}");
+        data[scale..scale + 4].fill(0);
+        let path = t.with(&data);
+        assert!(!Store::open(path, ROOMY).unwrap().header().moves, "{name}, track {which}");
+        assert!(open(path, Kind::Avif, ROOMY).unwrap().is_none(), "{name}, track {which}");
+    }
 }
 
 /// P6-V14: the open of the still picture says whether there is a film to be
@@ -441,7 +515,7 @@ fn one_picture_does_not_move() {
 fn the_open_says_whether_it_moves() {
     let _alone = alone();
     let still = ["moving_1.gif", "moving_1.webp", "gif_photo.gif", "gif_transparent.gif", "webp_lossy.webp", "webp_lossless_alpha.webp", "webp_exif.webp", "jpeg_420.jpg"];
-    for name in still {
+    for name in still.into_iter().chain(ONE) {
         assert!(!Store::open(&fixtures().join(name), ROOMY).unwrap().header().moves, "{name}");
     }
     for name in moving_fixtures() {

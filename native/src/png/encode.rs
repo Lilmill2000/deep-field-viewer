@@ -364,7 +364,7 @@ impl<'a> Worker<'a> {
         }
         unsafe {
             filter::filter_slab(self.level, src.px, self.o.filter, src.ptr.offset(y0 as isize * src.pitch), src.pitch, stride, rows,
-                                &mut self.filtered, self.scratch.as_mut().unwrap());
+                                &mut self.filtered, self.scratch.as_mut().unwrap(), self.stop);
         }
         if let Some(watch) = self.o.watch {
             watch.read(y0, y1);
@@ -396,6 +396,9 @@ impl<'a> Worker<'a> {
                 let run = 4 * self.o.huff_block.max(1024);
                 let parts = self.filtered.len().div_ceil(run);
                 for (j, part) in self.filtered.chunks(run).enumerate() {
+                    if self.stop.load(Ordering::Relaxed) {
+                        break;      // (As for zlib below.)
+                    }
                     chunk.huffman(part, self.o.huff_block, last && j + 1 == parts)?;
                     told(part.len());
                 }

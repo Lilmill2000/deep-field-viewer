@@ -4,7 +4,7 @@
 
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 use crate::error::Error;
 use crate::messages;
@@ -594,10 +594,14 @@ impl<'a> Upright<'a> {
         claimed.resize_with(stored_h as usize, || AtomicBool::new(false));
         Ok(Upright { frame, turn, stored_w, stored_h, claimed })
     }
-}
 
-impl RowSink for Upright<'_> {
-    fn put(&self, y0: u32, rows: &[u8], stride: usize) -> Result<(), Error> {
+    /// `put`; an error soon after `stop` is set, and the frame is worth nothing then.
+    ///
+    /// Of a picture turned a quarter some columns at a time: a stored row goes to as
+    /// many rows of the frame as it has pixels, each in a page of its own (that of a
+    /// scratch file has to be made first: 6,000 of them took 65 ms on a small ARM
+    /// machine, P6-L7), and a cache holds only so many.
+    pub(crate) fn put_or_stop(&self, y0: u32, rows: &[u8], stride: usize, stop: &AtomicI32) -> Result<(), Error> {
         let row = self.stored_w as usize * 3;
         if stride < row {
             return Err(Error::internal(format!("rows {stride} bytes apart are shorter than a row of {row} bytes")));
@@ -613,22 +617,38 @@ impl RowSink for Upright<'_> {
             }
         }
         let base = self.frame.ptr.as_ptr();
-        let fstride = self.frame.stride();
-        for (i, y) in (y0..y1 as u32).enumerate() {
-            let src = &rows[i * stride..i * stride + row];
-            for x in 0..self.stored_w {
-                let (uy, ux) = upright_at(self.turn, y, x, self.stored_w, self.stored_h);
-                let at = uy as usize * fstride + ux as usize * 3;
-                let px = &src[x as usize * 3..x as usize * 3 + 3];
-                // SAFETY: (uy, ux) is inside the frame (upright_at maps the
-                // stored picture onto the frame's size, checked in `new`), the
-                // frame is all ours (claimed in `new`), and each stored pixel
-                // maps to its own upright pixel, written by the one caller
-                // that claimed stored row y.
-                unsafe { std::ptr::copy_nonoverlapping(px.as_ptr(), base.add(at), 3) };
+        // Where a pixel goes, in bytes of the frame: both ways are straight lines.
+        let at = |y: u32, x: u32| {
+            let (uy, ux) = upright_at(self.turn, y, x, self.stored_w, self.stored_h);
+            uy as isize * self.frame.stride() as isize + ux as isize * 3
+        };
+        let on = if self.stored_w > 1 { at(0, 1) - at(0, 0) } else { 0 };
+        let columns = if self.turn > 4 { 64 } else { self.stored_w };
+        for x0 in (0..self.stored_w).step_by(columns as usize) {
+            if stop.load(Ordering::Relaxed) != 0 {
+                return Err(Error::cancelled());
+            }
+            let x1 = self.stored_w.min(x0 + columns);
+            for (i, y) in (y0..y1 as u32).enumerate() {
+                let src = &rows[i * stride + x0 as usize * 3..i * stride + x1 as usize * 3];
+                let first = at(y, x0);
+                for (k, px) in src.chunks_exact(3).enumerate() {
+                    // SAFETY: the place is that of (y, x0 + k), inside the frame
+                    // (upright_at maps the stored picture onto the frame's size,
+                    // checked in `new`), the frame is all ours (claimed in `new`),
+                    // and each stored pixel maps to its own upright pixel, written
+                    // by the one caller that claimed stored row y.
+                    unsafe { std::ptr::copy_nonoverlapping(px.as_ptr(), base.offset(first + k as isize * on), 3) };
+                }
             }
         }
         Ok(())
+    }
+}
+
+impl RowSink for Upright<'_> {
+    fn put(&self, y0: u32, rows: &[u8], stride: usize) -> Result<(), Error> {
+        self.put_or_stop(y0, rows, stride, &AtomicI32::new(0))
     }
 }
 
@@ -742,6 +762,30 @@ mod tests {
         assert!(up.put(1, &stored(), 9).is_err(), "rows past the bottom");
         // The frame is taken: nothing else may write it.
         assert!(frame.direct(0, 1).is_none());
+    }
+
+    /// Some columns at a time, in parts of some rows: every pixel where
+    /// `upright_at` has it. Stopped, it says so.
+    #[test]
+    fn many_columns_are_turned() {
+        let (w, h) = (201u32, 77u32);
+        let stored: Vec<u8> = (0..w * h).flat_map(|i| [i as u8, (i >> 8) as u8, (i % 251) as u8]).collect();
+        let stride = w as usize * 3;
+        for turn in 1..=8 {
+            let (fw, fh) = upright_size(turn, w, h);
+            let mut frame = Frame::new(fw, fh).unwrap();
+            let up = Upright::new(&frame, turn, w, h).unwrap();
+            for (y, rows) in [(50, &stored[50 * stride..]), (0, &stored[..50 * stride])] {
+                up.put(y, rows, stride).unwrap();
+            }
+            for (i, px) in stored.chunks_exact(3).enumerate() {
+                let (uy, ux) = upright_at(turn, i as u32 / w, i as u32 % w, w, h);
+                assert_eq!(&frame.rows()[(uy * fw + ux) as usize * 3..][..3], px, "turn {turn}, pixel {i}");
+            }
+            let frame = Frame::new(fw, fh).unwrap();
+            let stopped = Upright::new(&frame, turn, w, h).unwrap().put_or_stop(0, &stored, stride, &AtomicI32::new(1));
+            assert_eq!(stopped.unwrap_err().kind, crate::ErrorKind::Cancelled);
+        }
     }
 
     #[test]

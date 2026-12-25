@@ -145,8 +145,11 @@ impl<const PX: usize> Rich<'_, PX> {
     }
 }
 
+/// `levels[v]` for each number of `row`; one that is too large (see `Sample`)
+/// as the largest: dav1d's ARM code leaves such in a damaged picture.
 fn looked_up(row: &mut [u16], levels: &[u16]) {
-    row.iter_mut().for_each(|v| *v = levels[usize::from(*v)]);
+    let most = levels.len() - 1;
+    row.iter_mut().for_each(|v| *v = levels[usize::from(*v).min(most)]);
 }
 
 /// Samples `x` of row `y` of a plane.
@@ -160,5 +163,25 @@ fn numbers(tiles: &Tiles, plane: usize, x: Range<usize>, y: usize, to: &mut [u16
         of::<u16>(tiles, plane, x, y, to)
     } else {
         of::<u8>(tiles, plane, x, y, to)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Samples past the file's depth, which dav1d gave of a damaged picture
+    /// on ARM only (2026-12-25), and which ended the program there.
+    #[test]
+    fn a_sample_past_the_depth_is_the_largest() {
+        for bits in [8, 10, 12] {
+            for full in [false, true] {
+                let levels = deep_levels(bits, full, u16::MAX);
+                let mut row: Vec<u16> = (0..=u16::MAX).collect();
+                looked_up(&mut row, &levels);
+                assert_eq!(row[..1 << bits], levels, "{bits} bits");
+                assert!(row[1 << bits..].iter().all(|&v| v == u16::MAX), "{bits} bits");
+            }
+        }
     }
 }

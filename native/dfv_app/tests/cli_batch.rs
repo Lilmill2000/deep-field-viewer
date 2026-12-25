@@ -515,13 +515,15 @@ fn a_file_of_several_pictures_is_not_saved_over() {
     let actl = b"\0\0\0\x08acTL\0\0\0\x02\0\0\0\0\xF3\x8D\x93\x70";
     std::fs::write(dir.join("in/moves.png"), [&png[..33], actl, &png[33..]].concat()).unwrap();
     let jxl = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/fixtures/jxl_lossless_anim.jxl");
-    std::fs::copy(jxl, dir.join("in/moves.jxl")).expect("dfv_engine/tests/fixtures/make.py makes it");
+    std::fs::copy(&jxl, dir.join("in/moves.jxl")).expect("dfv_engine/tests/fixtures/make.py makes it");
+    std::fs::copy(jxl.with_file_name("avif_seq.avif"), dir.join("in/moves.avif")).unwrap();
 
     let all: Vec<(String, Vec<u8>)> = below(&dir.join("in")).into_iter().map(|f| (f.clone(), std::fs::read(dir.join("in").join(f)).unwrap())).collect();
     for (to, kept, saved, why) in [
         ("tiff", vec!["after small.tif", "pages.tif"], 2, "The file has 2 pages, and only one would be kept."),
         ("png", vec!["moves.png"], 0, "The file holds several pictures"),
         ("jxl", vec!["moves.jxl"], 0, "The file holds several pictures"),
+        ("avif", vec!["moves.avif"], 0, "The file holds several pictures"),
     ] {
         let ext = if to == "tiff" { "tif" } else { to };
         let (code, out, err) = run(&dir, &[&format!("in/*.{ext}"), "--to", to, "--out", "in", "--if-exists", "replace"]);

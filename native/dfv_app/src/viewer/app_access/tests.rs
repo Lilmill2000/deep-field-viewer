@@ -56,9 +56,11 @@ fn the_window_and_its_buttons() {
     let p = now(&v);
     println!("{}", lines(&p).join("\n"));
     let buttons: Vec<_> = p.list.iter().filter(|p| p.inside == Some(TOOLBAR)).map(|p| (&p.name[..], &p.keys[..])).collect();
+    // (The key a Mac has for it, by which its screen reader names it.)
+    let [open, save] = if cfg!(target_os = "macos") { ["Command+O", "Command+S"] } else { ["Ctrl+O", "Ctrl+S"] };
     let all = [
-        ("Open", "Ctrl+O"),
-        ("Save as", "Ctrl+S"),
+        ("Open", open),
+        ("Save as", save),
         ("Previous image in the folder", "PgUp"),
         ("Next image in the folder", "PgDown"),
         ("Fit", "F, 0"),

@@ -480,8 +480,16 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-26, macos-26-intel]
+        # (The Intel Mac builds the program for 17 minutes and its tests for 13, runs them for 11 and shows the window
+        # for 23: with what --times builds besides, for another 17 and 9, it was cut off at 90. It times the layer
+        # alone; words and changes are timed on the other one.)
+        include:
+          - os: macos-26
+            times: all
+          - os: macos-26-intel
+            times: window
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     defaults:
       run:
         shell: bash
@@ -525,7 +533,7 @@ jobs:
       # The tests of dfv_app; words, the window's layer and the menu bar by themselves (P6-L3a).
       - name: The window's macOS side
         if: ${{ !cancelled() }}
-        run: python3 ci/mac_window.py --pictures --times
+        run: python3 ci/mac_window.py --pictures --times ${{ matrix.times }}
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:

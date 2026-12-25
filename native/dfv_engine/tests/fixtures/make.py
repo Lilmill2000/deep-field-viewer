@@ -42,6 +42,7 @@ import subprocess
 import sys
 import zlib
 
+import films
 import make_fax
 import make_jls
 import make_legacy
@@ -1005,6 +1006,7 @@ def make_all(out, np, Image, tifffile, imagecodecs, jpeg_parallel, formats, adob
     make_small_p56(put, np, Image, imagecodecs)
     make_webp_p5(put, np, Image)
     moving.make(put, np, Image, adobe)
+    films.make(put, np, Image, adobe, b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0")
     make_avif_p53(put, np, Image, imagecodecs, adobe)
     make_wic_t17(put, out, np, Image, tifffile, imagecodecs)
     make_colour_t17(put, out, np, Image, formats, jpeg_parallel)

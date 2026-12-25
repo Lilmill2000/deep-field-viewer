@@ -11,6 +11,8 @@ mod job;
 #[path = "common/job_linux.rs"]
 #[cfg(not(windows))]
 mod job;
+#[path = "common/tries.rs"]
+mod tries;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -430,6 +432,14 @@ fn timed(file: &Path, workers: usize) -> (Result<(u32, u32, Vec<u8>), Error>, Du
     (ours(file, None, workers), best)
 }
 
+/// Within a second of the PC the mark was made on: 500 groups in one another, each a
+/// layer of its own, take 0.33 s on four of its processors and 1.36 s on GitHub's
+/// Windows on ARM (`tries::allowed` says how much slower that one is).
+fn in_a_second(took: Duration, workers: usize) -> bool {
+    let mark = Duration::from_secs(1);
+    took < mark || took < mark.mul_f64(tries::allowed(workers))
+}
+
 #[test]
 fn files_made_to_do_harm() {
     let _text = TEXT.lock().unwrap_or_else(PoisonError::into_inner);
@@ -466,7 +476,7 @@ fn files_made_to_do_harm() {
         let e = got.expect_err(name);
         println!("{name}: {} ms, {}", took.as_millis(), e.reason);
         assert_eq!(e.kind, kind, "{name}: {e:?}");
-        assert!(took < Duration::from_secs(1), "{name}: {took:?}");
+        assert!(in_a_second(took, 4), "{name}: {took:?}");
     }
 
     // Those that are drawn all the same, or as far as it makes sense.
@@ -493,7 +503,7 @@ fn files_made_to_do_harm() {
         println!("{name}: {} ms, {got:?}", took.as_millis());
         let (w, h) = got.unwrap_or_else(|e| panic!("{name}: {e:?}"));
         assert!(w >= 400 && h >= 300);
-        assert!(took < Duration::from_secs(1), "{name}: {took:?}");
+        assert!(in_a_second(took, 4), "{name}: {took:?}");
     }
 }
 
@@ -531,11 +541,11 @@ fn a_packed_file_can_t_fill_the_memory() {
     let e = got.unwrap_err();
     println!("{} bytes: {} ms, {}", bomb.len(), took.as_millis(), e.reason);
     assert_eq!(e.kind, ErrorKind::TooBig);
-    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert!(in_a_second(took, 4), "{took:?}");
     let inside = drawings::svg(400, 300, &format!("<image width=\"400\" height=\"300\" xlink:href=\"data:image/svg+xml;base64,{}\"/>", base64(&bomb)));
     let (got, took) = tried("bomb_inside", inside.as_bytes(), 4);
     assert_eq!(got.unwrap(), (400, 300));
-    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert!(in_a_second(took, 4), "{took:?}");
 }
 
 /// 2,000 files cut short or with bytes changed: each a picture or words,
@@ -616,7 +626,7 @@ fn damaged_files() {
     std::fs::remove_dir_all(dir).unwrap();
     let slowest = slowest.into_inner().unwrap();
     println!("{} drawn, {} refused, slowest {slowest:?}, peak {} MB", counts[0].load(Ordering::Relaxed), counts[1].load(Ordering::Relaxed), job::peak() >> 20);
-    assert!(slowest.0 < Duration::from_secs(1), "{slowest:?}");
+    assert!(in_a_second(slowest.0, 2), "{slowest:?}");
 }
 
 const CHILD: &str = "DFV_TEST_SVG_CHILD";

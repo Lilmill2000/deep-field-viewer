@@ -1752,6 +1752,10 @@ def main():
             os.chmod(folder, 0o700) if os.path.isdir(folder) else None
         shutil.rmtree(TMP, ignore_errors=True)
     say("\nMEASURED", *notes, sep="\n  ")
+    left = [note for note in notes if re.search("left out", note, re.I)]
+    if left:
+        say("\nNOT SHOWN, as this machine can't:", *left, sep="\n  ")
+        print(f"::notice::the window: {len(left)} parts not shown here, as this machine can't: " + "; ".join(n.split(":")[0].strip() for n in left))
     say(f"\n{len(faults)} FAULTS" if faults else "\nALL WELL", *faults, sep="\n  ")
     return 1 if faults else 0
 

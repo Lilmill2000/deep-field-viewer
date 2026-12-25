@@ -431,7 +431,7 @@ impl Win {
     }
 
     fn show_second(self, win: Win, inside: Rc<RefCell<dyn Second>>, over: Option<Win>) -> Option<Win> {
-        let icon = std::env::current_exe().ok().and_then(|exe| taskbar::icon_file(&exe));
+        let icon = std::env::current_exe().ok().map(|exe| taskbar::icon_file(&exe).unwrap_or(exe));
         let icons = icon.map_or([0; 2], |i| taskbar::set_icon(win.hwnd(), &i, win.dpi(), [0; 2]));
         SECONDS.with_borrow_mut(|all| all.push(Other { win, inside, buf: None, icons, held: false, over }));
         // SAFETY: the window just made.
@@ -1274,12 +1274,14 @@ mod tests {
         // Its icons, its buffer and itself. (Other tests have handles
         // meanwhile, but not a hundred more than before.)
         let icon = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../icon.ico");
+        // (And the one that is in the program itself, as the shipped one has it: `resource.rs`.)
+        let program = std::env::current_exe().unwrap();
         // SAFETY: this process's pseudo-handle; GDI's handles, then USER's.
         let handles = || unsafe { [0, 1].map(|what| GetGuiResources(-1isize as *mut c_void, what)) };
         let before = handles();
-        for _ in 0..100 {
+        for i in 0..100 {
             let win = second_window(HWND::default(), "Preview", (320, 200), WS_OVERLAPPEDWINDOW).expect("a window");
-            let icons = taskbar::set_icon(win.hwnd(), &icon, 96, [0; 2]);
+            let icons = taskbar::set_icon(win.hwnd(), if i % 2 == 0 { &icon } else { &program }, 96, [0; 2]);
             assert!(!icons.contains(&0), "no icon");
             let page = Rc::new(RefCell::new(Page::default()));
             SECONDS.with_borrow_mut(|all| all.push(Other { win, inside: page.clone(), buf: None, icons, held: false, over: None }));

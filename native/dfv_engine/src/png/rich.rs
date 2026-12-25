@@ -84,7 +84,7 @@ pub(crate) fn read(path: &Path, kind: Kind, budget: Budget, cancel: &AtomicI32) 
 }
 
 /// What dfv_core said: the file is damaged, but for its own troubles.
-fn said(e: CoreError) -> Error {
+pub(super) fn said(e: CoreError) -> Error {
     match e.code {
         dfv_core::ERR_MEMORY => Error::memory(messages::NO_MEMORY_TO_READ),
         dfv_core::CANCELLED => Error::cancelled(),

@@ -262,13 +262,19 @@ fn past_a_page_that_will_not_open() {
 }
 
 /// With reading ahead: another page is not what is kept of a file, and the first
-/// one comes from what was kept.
+/// one comes from what was kept. (A weak PC reads ahead after a page key only, and
+/// keeps nothing, `Cache`'s P4-11: there each is opened anew, and shown as well.)
 #[test]
 fn pages_and_the_pictures_read_ahead() {
     let dir = folder("ahead");
     let v = open(&dir, "1.tif");
     v.app(|a| a.cache = Box::leak(Box::new(Cache::new(a.opener, true))));
-    let ready = |v: &Viewer, name: &'static str| v.until(name, move |a| a.cache.report().entries.iter().any(|e| e.0.ends_with(name) && e.2.is_some()));
+    let ready = |v: &Viewer, name: &'static str| {
+        v.until(name, move |a| {
+            let r = a.cache.report();
+            r.weak || r.entries.iter().any(|e| e.0.ends_with(name) && e.2.is_some())
+        })
+    };
     assert!(key(v.win, Key::PageDown, NONE, false));
     v.until_shown("2.tif");
     ready(&v, "3.tif");
@@ -277,7 +283,11 @@ fn pages_and_the_pictures_read_ahead() {
     ready(&v, "3.tif");
     assert!(key(v.win, Key::PageDown, NONE, false));
     v.until_shown("3.tif");
-    assert!(v.app(|a| a.cache.report().stats.hits) >= 1);
+    let r = v.app(|a| a.cache.report());
+    if r.weak {
+        println!("what comes from the cache, on a PC of so few processors or so little free memory: skipped");
+    }
+    assert!(r.weak || r.stats.hits >= 1);
     ready(&v, "2.tif");
     assert!(key(v.win, Key::PageUp, NONE, false));
     v.until_shown("2.tif");

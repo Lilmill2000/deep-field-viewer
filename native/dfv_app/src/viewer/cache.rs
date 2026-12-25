@@ -1097,7 +1097,7 @@ mod tests {
 
     fn reads_ahead() -> bool {
         // (A weak PC reads nothing ahead when a picture is opened.)
-        !weak_pc() || Some(eprintln!("this PC is weak now: not looked at")).is_none()
+        !weak_pc() || Some(eprintln!("what is read ahead, which a weak PC doesn't: skipped")).is_none()
     }
 
     /// The picture `file`, 90 x 60 of one colour. (No TIFF: those stay in use.)

@@ -15,7 +15,7 @@ mod job;
 mod tries;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
@@ -228,10 +228,24 @@ fn a_cancel_stops_it() {
 /// the decode ends.
 #[test]
 fn bands_are_marked_as_they_land() {
-    let path = big();
+    // (Without loss, which decodes slowest: 24 bands. The largest fixture has six, which
+    // are over before anybody looks.)
+    let (w, h) = (3000usize, 3000usize);
+    let px: Vec<u8> = (0..w * h).flat_map(|i| [(i % w / 12) as u8, (i / w / 12) as u8, (i % 251 * (i / w) % 256) as u8]).collect();
+    let made = temp("bands.jxl");
+    let view = dfv_engine::export::geometry::View { data: &px, stride: w * 3, w: w as u32, h: h as u32 };
+    dfv_engine::export::jxl::write(&made, &view, dfv_engine::export::jxl::Settings::new(100, true), 8, 64 << 30, &Default::default()).unwrap();
+    let photo = big();
+    for path in [&made].into_iter().chain((photo.file_name() == Some("photo.jxl".as_ref())).then_some(&photo)) {
+        bands_of(path);
+    }
+    let _ = fs::remove_file(&made);
+}
+
+fn bands_of(path: &Path) {
     // (On a busy PC the one who watches may sleep through them.)
     tries::tried("bands seen before the end", PLENTY.workers, || {
-        let store = Arc::new(Store::open(&path, PLENTY).unwrap());
+        let store = Arc::new(Store::open(path, PLENTY).unwrap());
         let frame = Arc::new(store.frame().unwrap());
         let bands = store.status().bands();
         let loading = store.clone().start(frame.clone());
