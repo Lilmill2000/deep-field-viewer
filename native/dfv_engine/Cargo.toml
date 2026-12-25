@@ -78,9 +78,17 @@ skrifa = { version = "=0.50.0", default-features = false, features = ["std"] }
 # Rust, no unsafe code of its own. fearless_simd is named only to hold it at
 # 1.3.0, the newest that is 14 days old (rule 0.6): jxr-native asks for 1.0 or
 # later. Licence: MIT or Apache-2.0, all of them.
+# jxr-native is vendored (P6-F20b, vendor/jxr-native/Cargo.toml; [patch] in
+# ../Cargo.toml), for the rows of a picture too big for the memory.
 jxr-native = "=0.5.3"
 jxr-core = "=0.5.1"
 fearless_simd = "=1.3.0"
+
+# PDF pages (pdf.rs, P6-F18; PHASE6_DESIGN 5.3): hayro, by the authors of
+# vello_cpu and resvg, with its own fonts for the 14 that a PDF may use without
+# holding them and with Adobe's tables of Asian characters. Vendored with stops
+# and limits (vendor/hayro-syntax/Cargo.toml).
+hayro = { version = "=0.10.0", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
 
 # HEVC, the pictures inside a HEIC, for the feature `bundled-hevc` (above) only:
 # pure Rust, no unsafe code. The vendored copy, with one fault put right (the

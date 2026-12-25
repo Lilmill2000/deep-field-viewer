@@ -158,10 +158,13 @@ pub(super) fn system_dll(name: &str) -> Result<windows::Win32::Foundation::HMODU
 }
 
 /// ole32.dll's three functions, loaded the first time they are wanted (and
-/// kept: COM is not unloaded).
+/// kept: COM is not unloaded; not kept is that there was no memory to load it).
 fn ole() -> Result<&'static Ole, Failed> {
-    static OLE: OnceLock<Result<Ole, String>> = OnceLock::new();
-    OLE.get_or_init(|| unsafe {
+    static OLE: OnceLock<Ole> = OnceLock::new();
+    if let Some(ole) = OLE.get() {
+        return Ok(ole);
+    }
+    let load = || unsafe {
         let lib = system_dll("ole32.dll")?;
         let get = |f: &[u8]| GetProcAddress(lib, windows::core::PCSTR(f.as_ptr()));
         match (get(b"CoInitializeEx\0"), get(b"CoUninitialize\0"), get(b"CoCreateInstance\0")) {
@@ -172,19 +175,20 @@ fn ole() -> Result<&'static Ole, Failed> {
             }),
             _ => Err("ole32.dll lacks CoCreateInstance".to_string()),
         }
-    })
-    .as_ref()
-    .map_err(|e| Failed::NoCom(e.clone()))
+    };
+    let ole = load().map_err(Failed::NoCom)?;
+    Ok(OLE.get_or_init(|| ole))
 }
 
 const COINIT_MULTITHREADED: u32 = 0;
 const CLSCTX_INPROC_SERVER: u32 = 1;
 
 pub(crate) fn check(what: &'static str, hr: HRESULT) -> Result<(), Failed> {
-    if hr.0 < 0 {
-        Err(Failed::Hresult(what, hr.0))
-    } else {
-        Ok(())
+    match hr.0 as u32 {
+        // E_OUTOFMEMORY, and Windows' errors 8, 1450 and 1455 as an HRESULT.
+        0x8007000E | 0x80070008 | 0x800705AA | 0x800705AF => Err(Failed::Memory),
+        _ if hr.0 < 0 => Err(Failed::Hresult(what, hr.0)),
+        _ => Ok(()),
     }
 }
 
@@ -193,15 +197,15 @@ pub(crate) fn in_apartment<T: Send>(work: impl FnOnce(&Ole) -> Result<T, Failed>
     let ole = ole()?;
     let looking = crate::how::looking();
     std::thread::scope(|s| {
-        s.spawn(|| unsafe {
+        let thread = std::thread::Builder::new().spawn_scoped(s, || unsafe {
             let hr = (ole.init)(std::ptr::null(), COINIT_MULTITHREADED);
             check("CoInitializeEx", hr)?;
             let got = crate::how::go_on(looking, || work(ole));
             (ole.uninit)();
             got
-        })
-        .join()
-        .unwrap_or_else(|_| Err(Failed::NoCom("the Windows codec thread panicked".to_string())))
+        });
+        // (No thread to be had: there is no memory for its stack.)
+        thread.map_err(|_| Failed::Memory)?.join().unwrap_or_else(|_| Err(Failed::NoCom("the Windows codec thread panicked".to_string())))
     })
 }
 
@@ -411,6 +415,7 @@ use crate::error::Error;
 use crate::isobmff::Heif;
 use crate::messages;
 use crate::rare::tone::{inks_to_rgb8, Values};
+use crate::room::{for_decoders, Room};
 use crate::store::{Header, RowsDone};
 
 /// What `how` calls the reader.
@@ -421,12 +426,12 @@ pub(super) fn ready() -> bool {
     true
 }
 
-fn samples(frame: Frame) -> Samples {
+fn samples(frame: Frame) -> Result<Samples, Error> {
     if frame.bits == 16 {
-        let v = frame.samples.chunks_exact(2).map(|b| u16::from_ne_bytes([b[0], b[1]])).collect();
-        Samples::U16(v)
+        let v = frame.samples.chunks_exact(2).map(|b| u16::from_ne_bytes([b[0], b[1]]));
+        crate::room::collected(v.len(), v).map(Samples::U16)
     } else {
-        Samples::U8(frame.samples)
+        Ok(Samples::U8(frame.samples))
     }
 }
 
@@ -493,7 +498,7 @@ fn wic_pixels(frame: Frame, kind: Option<&str>) -> Result<(Decoded, String), Ref
         },
     };
     let (width, height, have) = (frame.width, frame.height, frame.channels);
-    let mut s = samples(frame);
+    let mut s = samples(frame)?;
     if inks {
         let deep = matches!(s, Samples::U16(_));
         let v = match s {
@@ -502,13 +507,13 @@ fn wic_pixels(frame: Frame, kind: Option<&str>) -> Result<(Decoded, String), Ref
         };
         let rgb = inks_to_rgb8(width, height, have, &v, if deep { 16 } else { 8 }, false)?;
         // `Decoded(bits=depth)`: 16-bit numbers whose top byte is the picture's.
-        s = if deep { Samples::U16(rgb.iter().map(|&v| (v as u16) << 8).collect()) } else { Samples::U8(rgb) };
+        s = if deep { Samples::U16(crate::room::collected(rgb.len(), rgb.iter().map(|&v| (v as u16) << 8))?) } else { Samples::U8(rgb) };
         channels = 3;
     } else if channels != have {
-        s = match s {
-            Samples::U8(v) => Samples::U8(v.chunks_exact(have).flat_map(|p| p[..channels].to_vec()).collect()),
-            Samples::U16(v) => Samples::U16(v.chunks_exact(have).flat_map(|p| p[..channels].to_vec()).collect()),
-        };
+        match &mut s {
+            Samples::U8(v) => super::keep_channels(v, have, channels),
+            Samples::U16(v) => super::keep_channels(v, have, channels),
+        }
     }
     Ok((Decoded { width, height, channels, samples: s, warning: None }, label))
 }
@@ -777,6 +782,7 @@ unsafe fn heic_in_apartment(ole: &Ole, data: &[u8], facts: &HeicFacts, out: &mut
     if out.len() != stride * h as usize {
         return Err(Error::internal("the frame and the picture differ in size"));
     }
+    let _room = room_for_heic(data, w as usize, h as usize, cancel)?;
     let source = unsafe { o.source(&GUID_WICPixelFormat24bppRGB) }.map_err(|f| heic_failed(&f))?;
     let step = match facts.tile_rows {
         Some(t) if t > 0 => t,
@@ -797,6 +803,13 @@ unsafe fn heic_in_apartment(ole: &Ole, data: &[u8], facts: &HeicFacts, out: &mut
     Ok(())
 }
 
+/// Held while Windows' codec decodes a HEIC picture: what its decoder takes, and
+/// twice the picture at four bytes a pixel (18 megapixels in tiles took 160 MB).
+fn room_for_heic(data: &[u8], w: usize, h: usize, cancel: &AtomicI32) -> Result<Room, Error> {
+    let own = decoder_memory(Heif::parse(data).ok().as_ref(), w, h) as u128;
+    for_decoders(1, own, w as u128 * h as u128 * 8, cancel).map(|(_, room)| room)
+}
+
 /// Any other HEIC picture, at open, as Python decodes it, and its label. The
 /// failures of Windows' codec give Python's words (`_unreadable("heif")`), its
 /// memory checks TooBig and MemoryError.
@@ -805,14 +818,23 @@ pub(super) fn heic_at_open(data: &[u8], header: &Header, budget: Budget) -> Resu
     let ext = crate::sniff::extension(&header.file);
     let kind = kind_from_ext(&ext);
     let own = |w: usize, h: usize| decoder_memory(Heif::parse(data).ok().as_ref(), w, h);
-    let frame = decode(data, room_check(budget, kind.unwrap_or("picture"), own)).map_err(|f| match f {
-        Failed::TooBig(why) => Error::too_big(why).final_(),
-        Failed::Memory => Error::memory(messages::NO_MEMORY_TO_READ),
+    let check = room_check(budget, kind.unwrap_or("picture"), own);
+    let held = std::sync::Mutex::new(None);
+    let room = |w, h, c, bits| {
+        check(w, h, c, bits)?;
+        let room = room_for_heic(data, w, h, &AtomicI32::new(0)).map_err(|e| e.reason)?;
+        *held.lock().unwrap_or_else(|p| p.into_inner()) = Some(room);
+        Ok(())
+    };
+    let frame = decode(data, room).map_err(|f| match f {
+        Failed::TooBig(why) if why != messages::NO_MEMORY_TO_READ => Error::too_big(why).final_(),
+        Failed::TooBig(_) | Failed::Memory => Error::memory(messages::NO_MEMORY_TO_READ),
         Failed::NotPorted(why) => {
             Error::unreadable(messages::unreadable_kind(header.kind.display_name()), [format!("Windows codecs: {why}")]).final_()
         }
         f => heic_failed(&f),
     })?;
+    drop(held);
     let (decoded, label) = wic_pixels(frame, kind).map_err(|r| match r {
         Refused::Said(why) => Error::unreadable(messages::unreadable_kind(header.kind.display_name()), [why]).final_(),
         Refused::Error(e) => e,

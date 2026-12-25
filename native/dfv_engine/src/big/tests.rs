@@ -10,7 +10,7 @@ use crate::store::Plan;
 const MUCH: Budget = Budget { ram: 8 << 30, workers: 2 };
 
 /// Read otherwise than by the ordinary reader.
-const OTHERWISE: [&str; 8] = [
+const OTHERWISE: [&str; 10] = [
     // The first rows are as one reader takes them. The ordinary ones give up over
     // a later one, or over what isn't a row, and another reads the picture.
     "_index_past",
@@ -22,6 +22,9 @@ const OTHERWISE: [&str; 8] = [
     "pcx_cut",
     "pcx_rle_cross",
     "jpeg_cmyk",
+    // Only Windows' codec takes them, and shows noise.
+    "jxr_junk_pixels",
+    "jxr_nch9a_uint16",
 ];
 
 fn fixtures() -> PathBuf {
@@ -102,7 +105,8 @@ fn rows_are_those_of_the_whole_picture() {
         let n = big.bands();
         for b in (0..n).rev().chain(0..n) {
             let (y0, y1) = (b * big.band, (b * big.band + big.band).min(big.height));
-            if let Err(e) = big.fill(&mut got[y0 * row..y1 * row], row, y0 as u32, y1 as u32) {
+            let filled = big.fill(&mut got[y0 * row..y1 * row], row, y0 as u32, y1 as u32);
+            if let Err(e) = filled.or_else(|e| if but { Ok(()) } else { Err(e) }) {
                 wrong.push(format!("{name}: band {b}: {}", e.reason));
                 break;
             }

@@ -17,7 +17,7 @@ use dfv_core::api::half_rgb8;
 use dfv_engine::budget::LevelPlan;
 use dfv_engine::error::{Error, ErrorKind};
 use dfv_engine::export::piece;
-use dfv_engine::export::{self, geometry, Lost, Refusal, Request, Road, Saved};
+use dfv_engine::export::{self, anim, geometry, Lost, Refusal, Request, Road, Saved};
 use dfv_engine::{png, work, Budget, Frame, Header, Store};
 
 use super::super::save::{lock, Ahead};
@@ -99,7 +99,9 @@ impl Making {
         let shared = Arc::new(Shared::default());
         let theirs = shared.clone();
         let thread = std::thread::Builder::new().name("dfv-preview".into()).spawn(move || {
-            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(win, order, &theirs)));
+            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                export::or_no_memory(&theirs.cancel, || make(win, order, &theirs))
+            }));
             *lock(&theirs.end) = Some(made.unwrap_or_else(|panic| Err(Refusal::Words(work::panic_error(panic)))));
             win.post(Msg::Tool);
         });
@@ -149,6 +151,7 @@ const OFTEN: Duration = Duration::from_millis(30);
 
 fn make(win: Win, order: Order, shared: &Arc<Shared>) -> End {
     let Order { store, frame, colour, mut req, size, piece, choice } = order;
+    let film = store.header().moves && anim::takes(req.fmt.key);
     let cancel = &shared.cancel;
     // (Not left to the engine: a cancel there also ends the load, which is the
     // window's.)
@@ -253,6 +256,7 @@ fn make(win: Win, order: Order, shared: &Arc<Shared>) -> End {
         let colour = converted.then_some(&*saved.colour);
         describe(&choice, size, piece.map(|_| (seen, whole)), &saved, &off, colour)
     };
+    let text = if film { words::FIRST_OF_FILM.to_string() + &text } else { text };
     stop(cancel)?;
     Ok(Box::new(Look { choice, text, size: seen, views }))
 }
@@ -379,8 +383,8 @@ pub(super) fn compared(a: &geometry::View, b: &[u8], want: Before, cancel: &Atom
     let [changed, total, most] = [const { AtomicU64::new(0) }; 3];
     let (w, h, row) = (a.w as usize, a.h as usize, a.w as usize * 3);
     let half_row = w / 2 * 3;
-    let first = |wanted| vec![0; if wanted && deepest(a.w, a.h) > 0 { half_row * (h / 2) } else { 0 }];
-    let (mut copy, mut of_a, mut of_b) = (vec![0; if want == Before::Copy { b.len() } else { 0 }], first(want != Before::Nothing), first(true));
+    let first = |wanted| zeros(if wanted && deepest(a.w, a.h) > 0 { half_row * (h / 2) } else { 0 });
+    let (mut copy, mut of_a, mut of_b) = (zeros(if want == Before::Copy { b.len() } else { 0 })?, first(want != Before::Nothing)?, first(true)?);
     let copies = parts(&mut copy, ROWS * 2 * row);
     let [halves_a, halves_b] = [&mut of_a, &mut of_b].map(|half| parts(half, ROWS * half_row));
     tasks(h.div_ceil(ROWS * 2), b.len(), cancel, |i| {
@@ -419,6 +423,10 @@ pub(super) fn compared(a: &geometry::View, b: &[u8], want: Before, cancel: &Atom
     Ok(Compared { off, copy, levels: [halved(of_a, (a.w, a.h), cancel)?, halved(of_b, (a.w, a.h), cancel)?] })
 }
 
+fn zeros(n: usize) -> Result<Vec<u8>, Refusal> {
+    dfv_engine::zeros(n).map_err(Refusal::Words)
+}
+
 /// So many differences are no more than a u32 can add up.
 const AT_ONCE: usize = 1 << 18;
 
@@ -435,7 +443,7 @@ fn halved(first: Vec<u8>, (w, h): (u32, u32), cancel: &AtomicI32) -> Result<Vec<
     for k in 2..=if levels.is_empty() { 0 } else { deepest(w, h) } {
         let (above, wide) = (&levels[k as usize - 2], (w >> (k - 1)) as usize * 3);
         let row = (w >> k) as usize * 3;
-        let mut level = vec![0; row * (h >> k) as usize];
+        let mut level = zeros(row * (h >> k) as usize)?;
         let to = parts(&mut level, ROWS * row);
         tasks(to.len(), above.len(), cancel, |i| half(&above[i * ROWS * 2 * wide..], wide, w >> k, &mut lock(&to[i])))?;
         drop(to);

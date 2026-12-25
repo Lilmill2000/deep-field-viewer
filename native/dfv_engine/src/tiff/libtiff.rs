@@ -122,6 +122,11 @@ impl Counts {
         self.counts.iter().copied().max().unwrap_or(0).min(limit).min(self.file)
     }
 
+    /// Whether piece `i` isn't in the file, and the file says so.
+    pub fn left_out(&self, i: usize) -> bool {
+        (self.counts.get(i), self.offsets.get(i)) == (Some(&0), Some(&0))
+    }
+
     fn what(&self) -> &'static str {
         if self.tiled {
             "tile"

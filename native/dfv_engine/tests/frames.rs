@@ -127,11 +127,12 @@ fn all(f: &mut dyn Frames) -> (Vec<Shown>, Vec<Vec<u8>>, Option<ErrorKind>) {
     }
 }
 
+/// (Not those of one frame, nor the one that opens as its still picture.)
 fn moving_fixtures() -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(fixtures())
         .expect("run make.py first")
         .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .filter(|n| n.starts_with("moving_") && !n.starts_with("moving_1.") && kind_of(n) != Kind::Jpeg)
+        .filter(|n| n.starts_with("moving_") && !n.starts_with("moving_1.") && n != "moving_beside.avif" && kind_of(n) != Kind::Jpeg)
         .collect();
     names.sort();
     assert!(names.len() > 60, "{names:?}");

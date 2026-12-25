@@ -27,8 +27,9 @@ fn samples(data: &[u8], newest: bool) -> (Frame, Vec<u16>) {
         let Frame { width, height, ref names, .. } = *walk.frame.as_ref().unwrap();
         all.resize(width * height * names.len(), 0);
         let runs = if said.restart > 0 { head::runs(data, said.at, 1, height.div_ceil(said.restart)) } else { vec![said.at] };
-        let tables = Tables::new(said.coding);
-        let mut scan = Scan::new(said.coding, said.mixed, said.parts.len(), width, said.at);
+        let tables = Tables::new(said.coding).unwrap();
+        let mut scan = Scan::new(said.coding, said.mixed, said.parts.len(), width, said.at).unwrap();
+        scan.ready().unwrap();
         if !newest {
             scan = scan.for_old_cpus();
         }
@@ -68,6 +69,14 @@ fn every_sample_of_many_files() {
             let differs = got.iter().zip(want.as_chunks::<2>().0).position(|(v, two)| *v != u16::from_le_bytes(*two));
             assert_eq!(differs, None, "{name} (for new CPUs: {newest})");
         }
+        // As a DICOM has them read: all at once, of a byte or two.
+        for bytes in if depth > 8 { 2..=2 } else { 1..=2 } {
+            let mut out = vec![7; w * h * parts * bytes];
+            assert_eq!(crate::jls::samples(file, (w, h), parts, &mut out), Ok(true), "{name}");
+            let read = |i: usize| if bytes == 1 { [out[i], 0] } else { [out[2 * i], out[2 * i + 1]] };
+            assert!(want.as_chunks::<2>().0.iter().enumerate().all(|(i, two)| read(i) == *two), "{name}, {bytes}");
+            assert!(crate::jls::samples(file, (w + 1, h), parts, &mut vec![0; (w + 1) * h * parts * bytes]).is_err());
+        }
         (rest, files) = (more, files + 1);
     }
     println!("{files} files");
@@ -75,20 +84,21 @@ fn every_sample_of_many_files() {
 }
 
 fn there_and_back(most: i32, w: usize, rows: &[Vec<u16>], newest: bool) {
-    let mut writer = Writer::new(most, w);
+    let mut writer = Writer::new(most, w).unwrap();
     if !newest {
         writer = writer.for_old_cpus();
     }
     let mut bytes = Vec::new();
     for row in rows {
-        writer.row(&mut bytes, &|to| to.copy_from_slice(row));
+        writer.row(&mut bytes, &|to| to.copy_from_slice(row)).unwrap();
     }
-    writer.end(&mut bytes);
+    writer.end(&mut bytes).unwrap();
     // (A marker is never part of a scan.)
     assert!(bytes.windows(2).all(|two| two[0] != 0xFF || two[1] < 0x80) && bytes.last() != Some(&0xFF));
     let coding = Coding::new(most, 0);
-    let mut scan = Scan::new(coding, scan::Mixed::ByLine, 1, w, 0);
-    let tables = Tables::new(coding);
+    let mut scan = Scan::new(coding, scan::Mixed::ByLine, 1, w, 0).unwrap();
+    scan.ready().unwrap();
+    let tables = Tables::new(coding).unwrap();
     for (y, row) in rows.iter().enumerate() {
         scan.row(&bytes, &tables).unwrap();
         assert!(scan.part(0).0 == &row[..], "{w} wide, up to {most}: row {y}");

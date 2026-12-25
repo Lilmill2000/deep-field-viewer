@@ -10,6 +10,7 @@
 use std::ops::Range;
 
 use crate::clib::openjpeg::Band;
+pub use crate::room::Plain;
 
 /// The coefficients of a band: its code blocks one after the other, each in
 /// a cell of its own, so that threads can fill them at the same time.
@@ -22,6 +23,8 @@ pub struct Cells {
     pub across: usize,
     pub down: usize,
     pub store: Store,
+    /// Rows of the band above the one that counts as its first (`Work::part`).
+    pub skip: usize,
 }
 
 /// Coefficients of 16 or of 32 bits; for the 9/7 wavelet twice the number of
@@ -52,22 +55,6 @@ pub fn zeroes<T: Plain>(n: usize) -> Option<Vec<T>> {
     }
 }
 
-/// # Safety
-/// All bits 0 must be a value of the type.
-pub unsafe trait Plain: Copy + Default + Send + Sync + 'static {}
-// SAFETY: 0.
-unsafe impl Plain for u8 {}
-// SAFETY: 0.
-unsafe impl Plain for u16 {}
-// SAFETY: 0.
-unsafe impl Plain for i16 {}
-// SAFETY: 0.
-unsafe impl Plain for i32 {}
-// SAFETY: 0.0.
-unsafe impl Plain for f32 {}
-// SAFETY: 0.0.
-unsafe impl Plain for f64 {}
-
 impl Cells {
     /// The cells of `band`, without room for coefficients yet.
     pub fn new(band: Band) -> Cells {
@@ -80,6 +67,7 @@ impl Cells {
             across: count(band.x0, band.x1, band.block_w),
             down: count(band.y0, band.y1, band.block_h),
             store: Store::Small(Vec::new()),
+            skip: 0,
         }
     }
 
@@ -124,7 +112,7 @@ impl Cells {
     /// processor doesn't see by itself what comes next.
     #[inline(always)]
     fn each<T>(&self, v: &[T], row: usize, mut read: impl FnMut(usize, &[T])) {
-        let mut at = 0;
+        let (mut at, row) = (0, row + self.skip);
         let more = (self.band.y0 + (row as i32) < self.band.y1 - 1) as usize;
         for (piece, next) in self.pieces(row).zip(self.pieces(row + more)) {
             #[cfg(target_arch = "x86_64")]

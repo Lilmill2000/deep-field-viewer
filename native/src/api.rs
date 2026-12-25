@@ -131,7 +131,9 @@ pub fn pool_start_all() {
     crate::pool::want_all();
 }
 
-pub use crate::pool::Lease;
+#[cfg(windows)]
+pub use crate::pool::{can_have, LEFT as MEMORY_LEFT};
+pub use crate::pool::{pool_if, refused as no_threads, room_for_a_helper, room_for_a_thread, Lease, NO_THREAD};
 
 /// The shared pool, lent for `tasks` tasks: threads are started for them
 /// beyond those other live leases hold (all of the pool's at most). Call it,

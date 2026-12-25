@@ -45,8 +45,8 @@ use crate::meta::Meta;
 use crate::rich::Picture;
 
 /// Where a writer writes: a file, or memory in a test (`io::Cursor<Vec<u8>>`).
-pub trait Out: Write + Seek {}
-impl<T: Write + Seek> Out for T {}
+pub trait Out: Write + Seek + Send {}
+impl<T: Write + Seek + Send> Out for T {}
 
 /// The pixels to write.
 #[derive(Clone, Copy)]
@@ -297,10 +297,15 @@ fn write_part(part: &Path, write: impl FnOnce(&mut dyn Out) -> Result<(), Refusa
     }
     let mut out = BufWriter::with_capacity(buffer, File::create(part).map_err(io_refusal)?);
     let written = write(&mut out).and_then(|()| out.flush().map_err(io_refusal));
-    // The file is closed before it is removed or replaced.
-    drop(out);
+    // The file is closed before it is removed or replaced. One that is given up is cut to
+    // nothing first, and what is in the buffer isn't written. (Windows drops the pages of a
+    // file that isn't on the disk yet, 50 ms and more for 500 MB, when it is removed: of
+    // several files one after the other, but of files that are cut at the same time.)
     if written.is_err() {
+        let _ = out.into_parts().0.set_len(0);
         target::remove(part);
+    } else {
+        drop(out);
     }
     written
 }

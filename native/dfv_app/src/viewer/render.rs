@@ -176,11 +176,16 @@ impl BackBuffer {
         });
     }
 
-    /// The pixels of `r` (inside the buffer), rows packed (`r.w * 4` bytes each).
+    /// The pixels of `r` (inside the buffer), rows packed (`r.w * 4` bytes each);
+    /// none when there is no memory for them.
     pub fn copy_rect(&self, r: Rect) -> Vec<u8> {
         let (x0, y0) = (r.x.clamp(0, self.w), r.y.clamp(0, self.h));
         let (x1, y1) = ((r.x + r.w).clamp(x0, self.w), (r.y + r.h).clamp(y0, self.h));
-        let mut out = vec![0u8; r.w.max(0) as usize * r.h.max(0) as usize * 4];
+        let (mut out, size) = (Vec::new(), r.w.max(0) as usize * r.h.max(0) as usize * 4);
+        if out.try_reserve_exact(size).is_err() {
+            return out;
+        }
+        out.resize(size, 0);
         let stride = self.stride();
         // SAFETY: the memory holds w * h * 4 bytes; only rows and columns inside it are read.
         let all = unsafe { std::slice::from_raw_parts(self.bits, stride * self.h as usize) };
@@ -659,15 +664,27 @@ fn fetch<'s>(src: &'s Source<'_>, cols: &Columns, below: u32, y0: u32, y1: u32, 
         let base = base.get((cols.from as usize * 3) << k..)?;
         scratch.lo = y0;
         scratch.hi = y0;
-        // Halve k times: from level 0 into buf, then buf into tmp and swap.
-        for j in 1..=k {
-            let (ow, rows) = (n << (k - j), (end - y0) << (k - j));
-            let len = ow as usize * 3 * rows as usize;
-            scratch.tmp.clear();
-            scratch.tmp.resize(len, 0);
-            let (from, stride) = if j == 1 { (base, src.base_stride) } else { (&scratch.buf[..], ow as usize * 6) };
-            dfv_core::api::half_rgb8(from, stride, ow, rows, &mut scratch.tmp, ow as usize * 3).ok()?;
-            std::mem::swap(&mut scratch.buf, &mut scratch.tmp);
+        // Halve k times, from level 0 by way of tmp into buf: a few rows at a
+        // time, so that tmp stays small enough to be had when the memory has
+        // run out (P6-W5; the picture's whole width is 2 MB for 16 rows).
+        let (all, s) = ((end - y0) as usize, n as usize * 3);
+        let each = ((128 << 10) / (s << (2 * (k - 1))).max(1)).clamp(1, all);
+        let between = (1..k).map(|j| (s * each) << (2 * (k - j))).sum();
+        for (v, len) in [(&mut scratch.buf, s * all), (&mut scratch.tmp, between)] {
+            v.try_reserve(len.saturating_sub(v.len())).ok()?;
+            v.resize(len, 0);
+        }
+        for at in (0..all).step_by(each) {
+            let (mut from, mut stride) = (base.get((at << k) * src.base_stride..)?, src.base_stride);
+            let (mut tmp, mut buf) = (&mut scratch.tmp[..], &mut scratch.buf[at * s..]);
+            for j in 1..=k {
+                let (row, rows) = (s << (k - j), each.min(all - at) << (k - j));
+                let left = if j == k { &mut buf } else { &mut tmp };
+                let (to, rest) = std::mem::take(left).split_at_mut(row * rows);
+                *left = rest;
+                dfv_core::api::half_rgb8(from, stride, n << (k - j), rows as u32, to, row).ok()?;
+                (from, stride) = (to, row);
+            }
         }
         scratch.hi = end;
     }

@@ -27,6 +27,7 @@ use super::lcms::{blend, inverse, linear_interp, srgb_colorants};
 use super::{intent, lcms_header, pipe, LCMS_2_20};
 use crate::budget::worker_count;
 use crate::error::Error;
+use crate::room;
 use crate::work::{spread, workers_for_in};
 
 static CMYK_ICC: &[u8] = include_bytes!("cmyk.icc");
@@ -121,11 +122,12 @@ impl Inks {
     /// Have the table made, on `workers` threads of the pool at most, unless
     /// it is there. (Whoever asks for colours before that waits for one.)
     pub fn ready(&self, workers: usize, cancel: &AtomicI32) -> Result<(), Error> {
-        self.way.table(workers, cancel).map(|_| ()).ok_or_else(Error::cancelled)
+        self.way.table(workers, cancel).map(|_| ())
     }
 
-    fn table(&self) -> &Table {
-        self.way.table(1, &AtomicI32::new(0)).expect("nobody stops it")
+    /// (Without room for it no colours come, and what comes of that isn't used.)
+    fn table(&self) -> Option<&Table> {
+        room::or_left_out(self.way.table(1, &AtomicI32::new(0)))
     }
 
     /// Why the picture's own profile isn't used, or not as it is meant to be.
@@ -137,19 +139,24 @@ impl Inks {
     /// how much paper shows, not how much ink there is (every CMYK JPEG).
     pub fn rgb8(&self, px: &[u8], paper: bool, rgb: &mut [u8]) {
         let turn = if paper { 0xFF } else { 0 };
-        self.table().run::<false>(Level::best(), px, turn, rgb);
+        if let Some(table) = self.table() {
+            table.run::<false>(Level::best(), px, turn, rgb);
+        }
     }
 
     /// 16-bit samples (two bytes each, machine order), four a pixel, to
     /// 8-bit RGB.
     pub fn rgb16(&self, px: &[u8], rgb: &mut [u8]) {
-        self.table().run::<true>(Level::best(), px, 0, rgb);
+        if let Some(table) = self.table() {
+            table.run::<true>(Level::best(), px, 0, rgb);
+        }
     }
 
     /// A whole picture of 8-bit samples (`rgb8`) on the engine's pool, on
     /// `cap` threads at most. `cancel` is looked at before every part.
     pub fn frame8(&self, px: &[u8], paper: bool, rgb: &mut [u8], cap: usize, cancel: &AtomicI32) -> Result<(), Error> {
-        self.ready(cap, cancel)?;
+        let table = self.way.table(cap, cancel)?;
+        let turn = if paper { 0xFF } else { 0 };
         let workers = workers_for_in(rgb.len() / 3, PER_WORKER, cap);
         let parts: Vec<_> = px.chunks(PART * 4).zip(rgb.chunks_mut(PART * 3)).map(|p| Mutex::new(Some(p))).collect();
         let stopped = AtomicBool::new(false);
@@ -160,7 +167,7 @@ impl Inks {
             }
             // Each part is handed out once.
             if let Some((px, rgb)) = parts[i].lock().unwrap_or_else(|p| p.into_inner()).take() {
-                self.rgb8(px, paper, rgb);
+                table.run::<false>(Level::best(), px, turn, rgb);
             }
         });
         if stopped.into_inner() {
@@ -186,11 +193,13 @@ fn own(icc: &[u8], sensible: bool) -> Result<(Way, Option<&'static str>), &'stat
     if !matches!(&icc[20..24], b"XYZ " | b"Lab ") {
         return Err(UNREADABLE);
     }
-    let way = Way::of(Cow::Owned(icc.to_vec()), intent).ok_or(UNREADABLE)?;
+    // (Without room for either the general profile would be used: what comes of that isn't.)
+    let kept = room::or_left_out(room::copied(icc)).ok_or(UNREADABLE)?;
+    let way = Way::of(Cow::Owned(kept), intent).ok_or(UNREADABLE)?;
     if sensible {
         // (`How::cpus`: others are converted beside this one.)
         let workers = match crate::how::asked().cpus { 0 => worker_count(), cpus => cpus };
-        let table = way.table(workers, &AtomicI32::new(0)).ok_or(UNREADABLE)?;
+        let table = room::or_left_out(way.table(workers, &AtomicI32::new(0))).ok_or(UNREADABLE)?;
         if !believable(table, &icc[16..20] == b"CMYK") {
             return Err(UNREADABLE);
         }
@@ -255,28 +264,30 @@ impl Way {
         Some(Way { icc, intent, stages, table: OnceLock::new() })
     }
 
-    /// Its table, made if it isn't there; None when `cancel` came first.
-    fn table(&self, workers: usize, cancel: &AtomicI32) -> Option<&Table> {
-        if self.table.get().is_none() {
-            let table = self.make(workers, cancel)?;
-            self.table.get_or_init(|| table);
+    /// Its table, made if it isn't there; an error when `cancel` came first or there
+    /// is no memory for it.
+    fn table(&self, workers: usize, cancel: &AtomicI32) -> Result<&Table, Error> {
+        if let Some(table) = self.table.get() {
+            return Ok(table);
         }
-        self.table.get().map(|table| &**table)
+        let table = self.make(workers, cancel)?;
+        Ok(self.table.get_or_init(|| table))
     }
 
     /// The last one made if that is it, else a new one.
-    fn make(&self, workers: usize, cancel: &AtomicI32) -> Option<Arc<Table>> {
+    fn make(&self, workers: usize, cancel: &AtomicI32) -> Result<Arc<Table>, Error> {
         let last = || LAST.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((of, by, table)) = &*last() {
             if *by == self.intent && *of == *self.icc {
-                return Some(table.clone());
+                return Ok(table.clone());
             }
         }
-        let table = Arc::new(Table::new(&pipe::inks16(&self.stages, workers, cancel)?));
-        if self.icc.len() <= KEPT {
-            *last() = Some((self.icc.to_vec(), self.intent, table.clone()));
+        let table = Arc::new(Table::new(&pipe::inks16(&self.stages, workers, cancel)?)?);
+        // (Without room for the profile it is only not kept.)
+        if let Some(icc) = (self.icc.len() <= KEPT).then(|| room::copied(&self.icc).ok()).flatten() {
+            *last() = Some((icc, self.intent, table.clone()));
         }
-        Some(table)
+        Ok(table)
     }
 }
 
@@ -493,14 +504,14 @@ impl Level {
 
 impl Table {
     /// `nodes`: `pipe::inks16`'s, the last ink moving quickest.
-    fn new(nodes: &[[u16; 4]]) -> Table {
-        let mut xyz: Box<[u16; NUMBERS]> = vec![0u16; NUMBERS].into_boxed_slice().try_into().expect("NUMBERS of them");
+    fn new(nodes: &[[u16; 4]]) -> Result<Table, Error> {
+        let mut xyz: Box<[u16; NUMBERS]> = room::filled::<u16>(NUMBERS)?.into_boxed_slice().try_into().expect("NUMBERS of them");
         let n = NODES as usize;
         for (i, node) in xyz.chunks_exact_mut(4).take(nodes.len()).enumerate() {
             let [c, m, y, k] = STEP.map(|s| i / s as usize % n);
             node.copy_from_slice(&nodes[((c * n + m) * n + y) * n + k]);
         }
-        Table { xyz, linear: to_linear(), curve: curve() }
+        Ok(Table { xyz, linear: to_linear(), curve: curve() })
     }
 
     fn run<const WIDE: bool>(&self, level: Level, px: &[u8], turn: u8, rgb: &mut [u8]) {
@@ -789,9 +800,9 @@ mod tests {
         // (The same nodes, however many threads make them.)
         let [nodes, alone] = [7, 1].map(|workers| pipe::inks16(&stages, workers, &AtomicI32::new(0)).unwrap());
         assert!(nodes == alone);
-        assert!(pipe::inks16(&stages, 7, &AtomicI32::new(1)).is_none());
+        assert!(pipe::inks16(&stages, 7, &AtomicI32::new(1)).is_err_and(|e| e.kind == crate::ErrorKind::Cancelled));
         for nodes in [nodes, wild] {
-            let table = Table::new(&nodes);
+            let table = Table::new(&nodes).unwrap();
             let mut ink: Vec<[u16; 4]> = Vec::new();
             for i in 0..60_000u32 {
                 let v = next();

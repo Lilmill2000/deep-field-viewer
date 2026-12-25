@@ -471,10 +471,13 @@ impl Window {
             // The other's drawing is there: it is put away for this one's.
             let kept = self.kept.take().filter(|k| k.2.len() == c.w as usize * c.h as usize * 4);
             let known = kept.as_ref().is_some_and(|k| (k.0, k.1) == (i, view));
-            let mut pixels = kept.map_or_else(|| vec![0; c.w as usize * c.h as usize * 4], |k| k.2);
-            exchange(buf, c, &mut pixels);
-            self.kept = Some((1 - i, view, pixels));
+            let pixels = kept.map_or_else(|| dfv_engine::zeros(c.w as usize * c.h as usize * 4).ok(), |k| Some(k.2));
             self.there[i] = known.then_some(view);
+            // (Without memory for it the other is drawn anew when it is wanted.)
+            if let Some(mut pixels) = pixels {
+                exchange(buf, c, &mut pixels);
+                self.kept = Some((1 - i, view, pixels));
+            }
             if known {
                 return;
             }

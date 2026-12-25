@@ -11,13 +11,13 @@
 //! takes would still be free with the first one in.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::AtomicI32;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use dfv_engine::{available_ram, RAM_SHARE};
 
-use crate::trace;
+use crate::{console, trace};
 
 /// What a picture takes while it is converted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -52,7 +52,7 @@ pub struct Gate<'a> {
     /// What this process held before, for other things (the viewer's pictures).
     held: u64,
     cores: usize,
-    /// Other than 0: nobody goes in any more.
+    /// 1: nobody goes in any more (`console::asked`).
     stop: &'a AtomicI32,
     state: Mutex<State>,
     changed: Condvar,
@@ -110,7 +110,7 @@ impl<'a> Gate<'a> {
         let mut s = self.lock();
         s.waiting.insert(place, want);
         loop {
-            let cancelled = self.stop.load(Ordering::Acquire) != 0;
+            let cancelled = console::asked(self.stop);
             let passed = if cancelled { None } else { self.may_enter(&mut s, place, want) };
             if cancelled || passed.is_some() {
                 s.waiting.remove(&place);
@@ -191,7 +191,7 @@ impl Drop for Pass<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     const MB: u64 = 1 << 20;
     static GO: AtomicI32 = AtomicI32::new(0);

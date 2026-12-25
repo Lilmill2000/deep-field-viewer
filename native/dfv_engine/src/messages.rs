@@ -71,6 +71,10 @@ pub fn raw_is_preview(cut: bool) -> String {
     format!("{why}. This is the camera's own preview instead. Get a fresh copy of the file if you can.")
 }
 
+/// The camera's own JPEG was asked for (`How::camera_preview`), and the sensor's data is
+/// what was read (P6-F10b).
+pub const RAW_WITHOUT_JPEG: &str = "This camera RAW file holds no JPEG of the camera's that can be read, so this is the picture made from its sensor data.";
+
 /// formats.py:120.
 pub const INCOMPLETE: &str = "This file is incomplete: its end is missing, so part of the picture is blank or wrong. Get a fresh copy of the file if you can.";
 
@@ -158,6 +162,18 @@ pub fn svg_too_large(w: u64, h: u64, most: u64) -> String {
         thousands(most.into())
     )
 }
+
+/// A PDF that opens with a password only (Unreadable; `pdf/doc.rs`).
+pub const PDF_LOCKED: &str = "This PDF can't be opened without its password. Open it in a PDF program that asks for the password, and save or print it from there without one.";
+
+/// A PDF locked in a way that isn't known here (Unreadable; `pdf/doc.rs`).
+pub const PDF_SEALED: &str = "This PDF is protected in a way that this program can't read. Open it in the PDF program it is meant for, and print it from there to a new PDF.";
+
+/// A page that asks for more than any page (TooBig; `pdf/`).
+pub const PDF_TOO_MUCH: &str = "This page is too complicated to show: it asks for more work than any page should. If you can, save the PDF again from the program that made it.";
+
+/// Letters are left out of a page (`pdf/page.rs`).
+pub const PDF_NO_FONT: &str = "Some letters of this page aren't shown: the PDF doesn't hold their font, and this computer has none with such letters.";
 
 /// `said` for `_damaged` when the decoder said nothing.
 pub const NO_REASON_GIVEN: &str = "no reason given";
@@ -345,6 +361,9 @@ pub const NO_MEMORY_OPEN: &str = "There isn't enough free memory to open this pi
 pub const NO_MEMORY_READ: &str = "The computer ran out of free memory while this picture was loading. Close other programs or other pictures and open it again.";
 /// `_NO_MEMORY["save"]`.
 pub const NO_MEMORY_SAVE: &str = "There isn't enough free memory to save this. Close other programs and try again, or save as TIFF or PNG, which need very little.";
+
+/// So little that the program can't begin.
+pub const NO_MEMORY_START: &str = "There isn't enough free memory to start Deep Field Viewer. Close other programs and try again.";
 
 /// A crop so small that no pixel is left.
 pub const NOTHING_TO_SAVE: &str = "There is nothing to save: what is cut out is less than half a pixel wide or high.";

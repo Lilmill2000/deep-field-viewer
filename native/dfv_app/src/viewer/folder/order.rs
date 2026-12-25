@@ -332,6 +332,18 @@ impl Digits {
     }
 }
 
+/// `them` in a list. None: there is no memory for so many (a folder of 100,000 takes
+/// megabytes in one piece).
+pub fn all_of<T>(them: impl Iterator<Item = T>) -> Option<Vec<T>> {
+    let mut all = Vec::new();
+    all.try_reserve(them.size_hint().0).ok()?;
+    for one in them {
+        all.try_reserve(1).ok()?;
+        all.push(one);
+    }
+    Some(all)
+}
+
 /// What the names of a folder are sorted by, one behind the other.
 #[derive(Default)]
 struct Keys {
@@ -340,15 +352,18 @@ struct Keys {
 }
 
 impl Keys {
-    fn of<'a>(names: impl Iterator<Item = &'a str> + Clone, _digits: Digits) -> Keys {
+    /// None: there is no memory for them.
+    fn of<'a>(names: impl Iterator<Item = &'a str> + Clone, _digits: Digits) -> Option<Keys> {
         #[cfg(windows)]
         if _digits == Digits::OneByOne || !(names.clone().all(plain) && system::has_our_order()) {
-            if let Some(keys) = Keys::of_system(&names.clone().collect::<Vec<_>>(), _digits) {
-                return keys;
+            if let Some(keys) = Keys::of_system(&all_of(names.clone())?, _digits) {
+                return Some(keys);
             }
         }
         let mut keys = Keys::default();
         for name in names {
+            // (No key is longer than this.)
+            keys.room(8 * name.len() + 16)?;
             if plain(name) {
                 plain_key(name, &mut keys.all);
             } else {
@@ -356,7 +371,13 @@ impl Keys {
             }
             keys.ends.push(keys.all.len());
         }
-        keys
+        Some(keys)
+    }
+
+    /// Room for one more, of `long` bytes.
+    fn room(&mut self, long: usize) -> Option<()> {
+        self.all.try_reserve(long).ok()?;
+        self.ends.try_reserve(1).ok()
     }
 
     /// By Windows' own order. 20,000 keys take it 5 ms: a big folder's are made by
@@ -367,6 +388,8 @@ impl Keys {
         let some = |names: &[&str]| {
             let mut keys = Keys::default();
             for name in names {
+                // (What `system::key` asks for at first.)
+                keys.room(12 * name.len() + 64)?;
                 system::key(name, digits, &mut keys.all)?;
                 keys.ends.push(keys.all.len());
             }
@@ -388,6 +411,8 @@ impl Keys {
                     Err(_) => some(part)?,
                 };
                 let from = keys.all.len();
+                keys.all.try_reserve(more.all.len()).ok()?;
+                keys.ends.try_reserve(more.ends.len()).ok()?;
                 keys.all.extend(more.all);
                 keys.ends.extend(more.ends.iter().map(|end| from + end));
             }
@@ -401,13 +426,13 @@ impl Keys {
 }
 
 /// The numbers of `names`, those of one folder, in their order; `same` decides between two
-/// that differ only in capitals.
-pub fn in_order<'a>(names: impl Iterator<Item = &'a str> + Clone, same: impl Fn(usize, usize) -> Ordering) -> Vec<usize> {
+/// that differ only in capitals. None: there is no memory for it.
+pub fn in_order<'a>(names: impl Iterator<Item = &'a str> + Clone, same: impl Fn(usize, usize) -> Ordering) -> Option<Vec<usize>> {
     in_order_of(names, Digits::explorers(), same)
 }
 
-fn in_order_of<'a>(names: impl Iterator<Item = &'a str> + Clone, digits: Digits, same: impl Fn(usize, usize) -> Ordering) -> Vec<usize> {
-    let keys = Keys::of(names, digits);
+fn in_order_of<'a>(names: impl Iterator<Item = &'a str> + Clone, digits: Digits, same: impl Fn(usize, usize) -> Ordering) -> Option<Vec<usize>> {
+    let keys = Keys::of(names, digits)?;
     // Most folders' names begin alike ("Holiday 2026 ("): the 16 bytes after that tell
     // nearly all of them apart, and stand here side by side.
     let n = keys.ends.len();
@@ -420,9 +445,9 @@ fn in_order_of<'a>(names: impl Iterator<Item = &'a str> + Clone, digits: Digits,
         head[..l].copy_from_slice(&after[..l]);
         u128::from_be_bytes(head)
     };
-    let mut all: Vec<(u128, usize)> = (0..n).map(|i| (head(i), i)).collect();
+    let mut all: Vec<(u128, usize)> = all_of((0..n).map(|i| (head(i), i)))?;
     all.sort_unstable_by(|&(x, a), &(y, b)| x.cmp(&y).then_with(|| keys.get(a).cmp(keys.get(b))).then_with(|| same(a, b)));
-    all.into_iter().map(|(_, i)| i).collect()
+    all_of(all.iter().map(|(_, i)| *i))
 }
 
 /// `a` against `b` as Explorer has them; those that differ only in capitals
@@ -603,11 +628,11 @@ mod tests {
     /// with and wherever they end.
     #[test]
     fn a_folder_is_sorted_by_its_keys() {
-        assert!(in_order([].into_iter(), |_, _| unreachable!()).is_empty());
+        assert!(in_order([].into_iter(), |_, _| unreachable!()).unwrap().is_empty());
         for begin in ["", "IMG_", "Holiday 2026 (", "a much longer name than sixteen bytes "] {
             let mut names: Vec<String> = (0..300).map(|i| format!("{begin}{}{}", i * 7919 % 331, ["", ".jpg", ".JPG", "-b.jpg"][i % 4])).collect();
             names.extend([begin.into(), format!("{begin}{}", "x".repeat(40)), format!("{begin}{}y", "x".repeat(40)), begin.to_uppercase()]);
-            let ours = in_order(names.iter().map(|n| n.as_str()), |a, b| names[a].cmp(&names[b]));
+            let ours = in_order(names.iter().map(|n| n.as_str()), |a, b| names[a].cmp(&names[b])).unwrap();
             let mut want: Vec<usize> = (0..names.len()).collect();
             want.sort_by_key(|&i| (key(&names[i]), names[i].clone()));
             assert_eq!(ours.iter().map(|&i| &names[i]).collect::<Vec<_>>(), want.iter().map(|&i| &names[i]).collect::<Vec<_>>());
@@ -640,7 +665,7 @@ mod tests {
             for n in [0, 1, 4095, 4096, 4097, 9_001] {
                 let names: Vec<String> = (0..n).map(|i| format!("\u{306d}{}.jpg", i * 7919 % 9973)).collect();
                 let names: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
-                let keys = Keys::of(names.iter().copied(), Digits::Numbers);
+                let keys = Keys::of(names.iter().copied(), Digits::Numbers).unwrap();
                 assert_eq!(keys.ends.len(), n);
                 for (i, name) in names.iter().enumerate() {
                     let mut one = Vec::new();
@@ -786,7 +811,7 @@ mod tests {
                     }
                 }
                 let (a, b): (String, String) = (a.into_iter().collect(), b.into_iter().collect());
-                let k = Keys::of([a.as_str(), b.as_str()].into_iter(), Digits::Numbers);
+                let k = Keys::of([a.as_str(), b.as_str()].into_iter(), Digits::Numbers).unwrap();
                 let (ours, theirs) = (k.get(0).cmp(k.get(1)), theirs(&a, &b));
                 assert_eq!(system::compare(&a, &b, Digits::Numbers), theirs, "{a:?} {b:?}: Windows itself");
                 if ours != theirs {
@@ -829,7 +854,7 @@ mod tests {
             }
             let mut names = ["IMG_9.jpg", "IMG_111.jpg", "img_22.jpg", "IMG_3.jpg", "IMG_10.jpg", "IMG_009.jpg", "Éva 2.jpg", "eva 10.jpg"];
             let by = |names: &[&'static str], digits| {
-                in_order_of(names.iter().copied(), digits, |a, b| names[a].cmp(names[b])).into_iter().map(|i| names[i]).collect::<Vec<_>>()
+                in_order_of(names.iter().copied(), digits, |a, b| names[a].cmp(names[b])).unwrap().into_iter().map(|i| names[i]).collect::<Vec<_>>()
             };
             for _ in 0..2 {
                 let order = by(&names, Digits::OneByOne);
@@ -847,7 +872,7 @@ mod tests {
                 let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
                 // SAFETY: two texts that end in a zero.
                 let theirs = unsafe { StrCmpIW(wide(&a).as_ptr(), wide(&b).as_ptr()) }.cmp(&0);
-                let k = Keys::of([a.as_str(), b.as_str()].into_iter(), Digits::OneByOne);
+                let k = Keys::of([a.as_str(), b.as_str()].into_iter(), Digits::OneByOne).unwrap();
                 assert_eq!((k.get(0).cmp(k.get(1)), system::compare(&a, &b, Digits::OneByOne)), (theirs, theirs), "{a:?} {b:?}");
             }
         }
@@ -881,7 +906,7 @@ mod tests {
             }
             let mut names: Vec<&str> = ["IMG_10.jpg", "IMG_9.jpg", "img_009.jpg", "Éva.jpg", "eva 2.jpg", "co-op.jpg", "coop.jpg", "_1.png", "ёж.png", "Ω.png"].into();
             let sorted = |names: &[&'static str]| {
-                in_order_of(names.iter().copied(), Digits::Numbers, |a, b| names[a].cmp(names[b])).into_iter().map(|i| names[i]).collect::<Vec<_>>()
+                in_order_of(names.iter().copied(), Digits::Numbers, |a, b| names[a].cmp(names[b])).unwrap().into_iter().map(|i| names[i]).collect::<Vec<_>>()
             };
             assert!(names.iter().all(|n| known(n)));
             let mut ours = names.clone();

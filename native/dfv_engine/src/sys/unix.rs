@@ -119,6 +119,28 @@ pub unsafe fn unreserve(ptr: *mut u8, len: usize) {
     unsafe { libc::munmap(ptr.cast(), len) };
 }
 
+/// The addresses a thread takes that a library starts as the system has it.
+#[cfg(not(target_os = "macos"))]
+pub fn thread_takes() -> usize {
+    let mut size = 0;
+    // SAFETY: attributes of our own, asked once they are begun.
+    unsafe {
+        let mut like = zeroed();
+        if libc::pthread_attr_init(&mut like) == 0 {
+            libc::pthread_attr_getstacksize(&like, &mut size);
+            libc::pthread_attr_destroy(&mut like);
+        }
+    }
+    size.max(2 << 20)
+}
+
+/// Whether there are `len` addresses in one piece now.
+#[cfg(not(target_os = "macos"))]
+pub fn has_addresses(len: usize) -> bool {
+    // SAFETY: reserved just now, and used by nobody.
+    reserve(len).map(|at| unsafe { unreserve(at, len) }).is_ok()
+}
+
 /// The size of a page of memory (16 KiB on Apple's processors).
 pub fn page() -> usize {
     // SAFETY: only asks.
@@ -321,8 +343,47 @@ static PAGE: AtomicUsize = AtomicUsize::new(4096);
 
 /// From the first call on, a mapped file that another program cuts short gives
 /// a damaged picture, not the end of this program. `main` calls it first
-/// thing; `map` and `scratch` make sure of it.
-pub fn guard() {
+/// thing; `map` and `scratch` make sure of it. False when there is next to no
+/// memory, so that the program can't begin (P6-W5).
+pub fn guard() -> bool {
+    static ONCE: Once = Once::new();
+    static ROOM: AtomicBool = AtomicBool::new(true);
+    ONCE.call_once(|| {
+        ROOM.store(dfv_core::api::room_for_a_thread().is_ok(), Ordering::Relaxed);
+        #[cfg(target_os = "linux")]
+        if ROOM.load(Ordering::Relaxed) {
+            // glibc sets 64 MB of addresses aside for the small blocks of each thread,
+            // and keeps them: under `ulimit -v` the pictures lack them, also the one that
+            // a batch converts by itself after the others.
+            #[cfg(target_env = "gnu")]
+            if addresses().is_some() {
+                const M_ARENA_MAX: c_int = -8;
+                // SAFETY: only sets a number.
+                unsafe { libc::mallopt(M_ARENA_MAX, 1) };
+            }
+            main_stack();
+        }
+        on_faults();
+    });
+    ROOM.load(Ordering::Relaxed)
+}
+
+/// Before Rust's own start (`dfv_app` has it called then): where it finds a
+/// handler for SIGSEGV and SIGBUS it sets none, and starts every thread without
+/// a signal stack. That one would be asked of the system, and no is the end of the
+/// program (P6-W5). What is given up is a line of words when a stack is full.
+#[cfg(target_os = "linux")]
+pub extern "C" fn before_rust() {
+    extern "C" fn fall(signal: c_int) {
+        // SAFETY: the system's own answer from now on: the fault comes again.
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
+    }
+    on_faults();
+    // SAFETY: a handler of the form this call asks for.
+    unsafe { libc::signal(libc::SIGSEGV, fall as extern "C" fn(c_int) as libc::sighandler_t) };
+}
+
+fn on_faults() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         PAGE.store(page(), Ordering::Relaxed);
@@ -340,6 +401,32 @@ pub fn guard() {
             }
         }
     });
+}
+
+/// On the main thread: a megabyte more of its stack now. Linux gives that one
+/// its addresses only as it grows, and ends the program when there are none left
+/// (`ulimit -v`). One page of it is touched; no memory is behind the others.
+#[cfg(target_os = "linux")]
+fn main_stack() {
+    const MORE: usize = 1 << 20;
+    let mut may = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: plain questions, the last with a live struct to fill.
+    let main = unsafe { libc::syscall(libc::SYS_gettid) == libc::getpid() as libc::c_long && libc::getrlimit(libc::RLIMIT_STACK, &mut may) == 0 };
+    if !main || (may.rlim_cur as usize) < 4 * MORE {
+        return;
+    }
+    // SAFETY: the stack may grow so far (asked just now); its pointer goes there,
+    // as old kernels want it before they let it grow, writes a zero, and comes back.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::asm!("mov {old}, rsp", "sub rsp, {more}", "mov byte ptr [rsp], 0", "mov rsp, {old}", old = out(reg) _, more = const MORE);
+    }
+    // SAFETY: as above.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!("mov {old}, sp", "sub {new}, {old}, {more}", "mov sp, {new}", "strb wzr, [sp]", "mov sp, {old}",
+            old = out(reg) _, new = out(reg) _, more = in(reg) MORE);
+    }
 }
 
 /// SIGBUS: memory that can't be had. In a mapping of ours its file no longer
@@ -414,6 +501,20 @@ pub fn memory() -> Option<u64> {
     let free = field(peek(b"/proc/meminfo\0", &mut buf)?, b"MemAvailable:")?.saturating_mul(1024);
     let groups = peek(b"/proc/self/cgroup\0", &mut buf).and_then(|g| contained(g, b"/sys/fs/cgroup"));
     Some(groups.map_or(free, |g| g.min(free)))
+}
+
+/// The addresses that `ulimit -v` leaves this process; None without that limit.
+/// (`memory` is what the machine has, and doesn't count it.)
+#[cfg(target_os = "linux")]
+pub fn addresses() -> Option<u64> {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: a structure of its own to write to.
+    if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut limit) } != 0 || limit.rlim_cur == libc::RLIM_INFINITY {
+        return None;
+    }
+    let mut buf = [0u8; 256];
+    let pages = number(peek(b"/proc/self/statm\0", &mut buf)?)?;
+    Some((limit.rlim_cur as u64).saturating_sub(pages * page() as u64))
 }
 
 /// Whether this process can have `bytes` more memory and `spare` besides. These

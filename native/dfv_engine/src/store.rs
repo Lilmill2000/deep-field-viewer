@@ -25,10 +25,12 @@ use crate::paths::{long_path, short_path};
 use crate::planner;
 use crate::raw_preview::RawPreview;
 use crate::rich::{self, More};
+use crate::room;
 use crate::sink::{upright_at, upright_size, Frame, RowSink, Upright};
 use crate::sizeless::{Room, Sizeless};
 use crate::sniff::{identify, Kind};
-use crate::work::{panic_error, run_tasks, run_tasks_in, spread_order, SPREAD};
+use crate::sys::spare;
+use crate::work::{or_no_memory, panic_error, run_tasks, run_tasks_in, spread_order, unless_no_memory, SPREAD};
 use crate::{BAND, RAM_SHARE, WORK_SHARE};
 
 /// Found out as a picture is loaded: all of its opacity is whole. (Not the
@@ -58,8 +60,15 @@ fn caught<T>(read: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
     catch_unwind(AssertUnwindSafe(read)).unwrap_or_else(|p| Err(panic_error(p)))
 }
 
+/// Of a still picture and an animation in one file the one that isn't saved (`Header::apart`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Beside {
+    Still,
+    Film,
+}
+
 /// What `open` learnt of the picture (design §3.1).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Header {
     /// `short_path(abspath(path))`: what the user knows (imaging.py:687).
     pub path: PathBuf,
@@ -73,6 +82,12 @@ pub struct Header {
     /// it at another size than its own, `width` x `height`; None: the frame's
     /// pixels are the picture's.
     pub sizeless: Option<Sizeless>,
+    /// It has no pixels of its own, however it was opened: it can be drawn at any
+    /// size (`sizeless::to_save`).
+    pub drawn: bool,
+    /// The page has more than this picture, which a save over the file would lose: words
+    /// that aren't seen, links, notes (`pdf`).
+    pub beside: bool,
     /// EXIF orientation 1..8 after the open() rules.
     pub turn: u8,
     pub icc: Option<Vec<u8>>,
@@ -87,6 +102,9 @@ pub struct Header {
     pub opaque: Opaque,
     /// What `Store::rich` gives of it that 8-bit RGB can't hold; None: nothing.
     pub more: Option<More>,
+    /// What its reader would have given of that, had there been the memory to read the
+    /// picture whole (`big`). `more` is None then.
+    pub(crate) left_out: Option<More>,
     /// Status-line text (design §7).
     pub how: String,
     /// Rows per band (BAND unless a plan changes it).
@@ -109,8 +127,49 @@ pub struct Header {
     /// Further pictures follow the first, in time (`anim`): a GIF, WebP,
     /// PNG, AVIF or JPEG XL that moves. Found by the look at the file that every open takes.
     pub moves: bool,
+    /// The file holds a still picture and an animation that it is none of the frames of
+    /// (a PNG, an AVIF), and this one of the two is what a save leaves out. (Where it
+    /// `moves`: a save of all frames.)
+    pub apart: Option<Beside>,
     /// What the load is to warn of however it goes: known since the open.
     pub note: Option<String>,
+}
+
+impl Clone for Header {
+    fn clone(&self) -> Header {
+        let &Header { ref path, ref file, kind, width, height, turn, ref icc, ppi, bits, grey, alpha, ref opaque, ref more, ref left_out, .. } = self;
+        let &Header { ref how, band_h, streamable, deepest, top, asked, pages, more_pages, moves, apart, drawn, beside, ref note, ref sizeless, .. } = self;
+        Header {
+            path: path.clone(),
+            file: file.clone(),
+            kind,
+            width,
+            height,
+            turn,
+            icc: icc.as_deref().map(room::profile),
+            ppi,
+            bits,
+            grey,
+            alpha,
+            opaque: opaque.clone(),
+            more: *more,
+            left_out: *left_out,
+            how: how.clone(),
+            band_h,
+            streamable,
+            deepest,
+            top,
+            asked,
+            pages,
+            more_pages,
+            moves,
+            apart,
+            drawn,
+            beside,
+            note: note.clone(),
+            sizeless: sizeless.clone(),
+        }
+    }
 }
 
 impl Header {
@@ -124,6 +183,8 @@ impl Header {
             width: 0,
             height: 0,
             sizeless: None,
+            drawn: false,
+            beside: false,
             turn: 1,
             icc: None,
             ppi: None,
@@ -132,6 +193,7 @@ impl Header {
             alpha: false,
             opaque: Opaque::default(),
             more: None,
+            left_out: None,
             how: String::new(),
             band_h: BAND,
             streamable: false,
@@ -141,6 +203,7 @@ impl Header {
             pages: 1,
             more_pages: false,
             moves: false,
+            apart: None,
             note: None,
         }
     }
@@ -217,6 +280,12 @@ pub(crate) trait Fill: Send + Sync {
     /// What is kept for all its rows together (`Whole::holds`).
     fn holds(&self) -> u64 {
         0
+    }
+
+    /// Whether a row takes much longer to decode than to read from a scratch file: what
+    /// has to go over the rows twice then does better with one.
+    fn dear(&self) -> bool {
+        false
     }
 
     /// `fill`, for rows that may take long to come to: `cancel` is looked at on
@@ -345,13 +414,14 @@ impl Coarse {
 
     /// The look of a picture stored with orientation `turn`, turned upright
     /// (as the picture's rows are, `sink::upright_at`).
-    pub fn upright(self, turn: u8) -> Coarse {
+    /// None when there is no memory for it.
+    pub fn upright(self, turn: u8) -> Option<Coarse> {
         if turn <= 1 || turn > 8 {
-            return self;
+            return Some(self);
         }
         let (w, h) = (self.width, self.height);
         let (uw, uh) = upright_size(turn, w, h);
-        let mut rgb = vec![0u8; self.rgb.len()];
+        let mut rgb = room::filled::<u8>(self.rgb.len()).ok()?;
         for y in 0..h {
             for x in 0..w {
                 let (uy, ux) = upright_at(turn, y, x, w, h);
@@ -359,7 +429,7 @@ impl Coarse {
                 rgb[d..d + 3].copy_from_slice(&self.rgb[s..s + 3]);
             }
         }
-        Coarse { width: uw, height: uh, rgb }
+        Some(Coarse { width: uw, height: uh, rgb })
     }
 }
 
@@ -388,8 +458,10 @@ impl RowsDone for LookOnly<'_> {
     fn rows_done(&self, _upto: u32) {}
     fn again(&self) {}
     fn coarse(&self, look: Coarse) {
-        self.status.set_coarse(look.upright(self.turn));
-        self.sink.coarse_shown();
+        if let Some(look) = look.upright(self.turn) {
+            self.status.set_coarse(look);
+            self.sink.coarse_shown();
+        }
     }
 }
 
@@ -787,7 +859,7 @@ impl Status {
 /// The "unpacked whole" refusal (TooBig; imaging.py:841-857): a decoder's
 /// frame of its own (`scratch`) and the frame together get the share of
 /// memory any whole-file decoder gets.
-fn unpacked_whole(header: &Header, frame: u128, scratch: u128, budget: Budget) -> Result<(), Error> {
+pub(crate) fn unpacked_whole(header: &Header, frame: u128, scratch: u128, budget: Budget) -> Result<(), Error> {
     let share = budget.ram as f64 * RAM_SHARE;
     if scratch > 0 && (frame + scratch) as f64 > share {
         return Err(Error::too_big(messages::unpacked_whole(
@@ -897,8 +969,27 @@ pub struct Store {
     marks: Option<Marks>,
     /// The file as it was when it was opened. (Not kept of a part of one.)
     stamp: Option<Stamp>,
+    /// `spare::times` when its open began.
+    refused: usize,
+    /// Opened to be saved: what is read of another file by then is no load.
+    to_save: bool,
     /// `count_pages`, once it has been asked.
     counted: OnceLock<Count>,
+}
+
+/// A load that `Store::start` began.
+pub struct Loading(Option<JoinHandle<()>>);
+
+impl Loading {
+    /// Whether its thread has ended.
+    pub fn is_finished(&self) -> bool {
+        self.0.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Wait for its thread to end.
+    pub fn join(self) -> std::thread::Result<()> {
+        self.0.map_or(Ok(()), JoinHandle::join)
+    }
 }
 
 impl Store {
@@ -1002,9 +1093,19 @@ impl Store {
 
     /// Whether the picture's file is another one by now than was opened. (Ask when
     /// it has been opened again. One that is gone isn't another.)
-    pub(crate) fn changed(&self) -> bool {
+    pub fn changed(&self) -> bool {
         let now = std::fs::metadata(&self.header.file).ok().map(|m| Stamp::of(&m));
         self.stamp.zip(now).is_some_and(|(then, now)| then != now)
+    }
+
+    /// `read`, which came of reading a picture that is to be saved, unless its file is
+    /// another one by now: its pixels may be of both.
+    pub(crate) fn still<T>(&self, read: Result<T, Error>) -> Result<T, Error> {
+        match read {
+            Err(e) if e.kind == ErrorKind::Cancelled => Err(e),
+            _ if self.to_save && self.changed() => Err(Error::value(messages::CHANGED_MEANWHILE)),
+            read => read,
+        }
     }
 
     /// The bytes of the picture's file, if it is still the one that was opened.
@@ -1015,6 +1116,11 @@ impl Store {
         // (Afterwards: it may be written to while it is read.)
         let now = Stamp::of(&file.metadata().ok()?);
         self.stamp.is_none_or(|then| then == now).then_some(data)
+    }
+
+    /// `Fill::dear` of its rows.
+    pub(crate) fn dear(&self) -> bool {
+        matches!(&*lock(&self.plan), Some(Plan::Bands { fill, .. }) if fill.dear())
     }
 
     /// For a picture that is stored upright and can be read a few rows at a
@@ -1054,7 +1160,8 @@ impl Store {
             Ok(None) => {}
             Ok(got) => {
                 self.let_go(); // (That was all there is of it.)
-                return Ok(got);
+                // (Decoded at the opening, maybe. The plain road refuses it then, too: `still`.)
+                return Ok(got.filter(|_| !(self.to_save && self.changed())));
             }
             got => return sound(got),
         }
@@ -1087,20 +1194,26 @@ impl Store {
     }
 
     fn open_as(path: &Path, budget: Budget, how: How, hold: Hold) -> Result<Store, Error> {
+        unless_no_memory(messages::NO_MEMORY_OPEN, || Store::planned(path, budget, how, hold))
+    }
+
+    fn planned(path: &Path, budget: Budget, how: How, hold: Hold) -> Result<Store, Error> {
+        let refused = spare::times();
         let (_, file) = names(path);
-        let stamp = Some(first_look::look(&file)?.1);
+        let (stamp, to_save) = (Some(first_look::look(&file)?.1), matches!(hold, Hold::ToSave { .. }));
         let kind = identify(&file)?;
         if matches!(kind, Some(Kind::Png | Kind::Apng)) {
             refuse_impossible_png(&file)?;
         }
-        if how.camera_preview && how.page == 0 && kind == Some(Kind::Raw) {
+        let raw = |kind| matches!(kind, Kind::Raw | Kind::RawMaybe);
+        if how.camera_preview && how.page == 0 && kind.is_some_and(raw) {
             if let Some(p) = crate::raw_preview::find(&file, budget.ram)? {
                 let reading = Reading::default();
                 let (mut header, plan) = reading.run(|| Store::plan_preview(path, &p, budget))?;
                 header.asked = how;
                 // (Never held reduced: it is a RAW's own JPEG.)
                 let hold = if hold == Hold::Reduced { Hold::Whole } else { hold };
-                return Ok(Store { reading, stamp, ..Store::with_plan_as(header, plan, budget, hold)? });
+                return Ok(Store { reading, stamp, to_save, refused, ..Store::with_plan_as(header, plan, budget, hold)? });
             }
         }
         let reading = Reading::default();
@@ -1109,7 +1222,10 @@ impl Store {
             return Err(how::no_such_page(how.page, header.pages));
         }
         header.asked = how;
-        Ok(Store { reading, stamp, ..Store::with_plan_as(header, plan, budget, hold)? })
+        if how.camera_preview && how.page == 0 && raw(header.kind) && header.note.is_none() {
+            header.note = Some(messages::RAW_WITHOUT_JPEG.into());
+        }
+        Ok(Store { reading, stamp, to_save, refused, ..Store::with_plan_as(header, plan, budget, hold)? })
     }
 
     /// `len` bytes of `path` from `offset`, opened as a JPEG (PHASE3_DESIGN
@@ -1130,10 +1246,10 @@ impl Store {
 
     /// The store of what `plan` plans, with the files it maps.
     fn of_planned(budget: Budget, plan: impl FnOnce() -> Result<(Header, Plan), Error>) -> Result<Store, Error> {
-        let reading = Reading::default();
-        let (header, plan) = reading.run(|| caught(plan))?;
+        let (reading, refused) = (Reading::default(), spare::times());
+        let (header, plan) = unless_no_memory(messages::NO_MEMORY_OPEN, || reading.run(|| caught(plan)))?;
         let mut store = Store::with_plan(header, plan, budget)?;
-        store.reading = reading;
+        (store.reading, store.refused) = (reading, refused);
         Ok(store)
     }
 
@@ -1156,7 +1272,7 @@ impl Store {
                 jpeg.facts.icc = Some(crate::colour::adobe_rgb::PROFILE.to_vec());
             }
         }
-        if let Some(planned) = crate::jpeg::parallel::plan_parallel_from(header.clone(), data.clone(), walk.clone())? {
+        if let Some(planned) = crate::jpeg::parallel::plan_parallel_from(header.clone(), data.clone(), &walk)? {
             return Ok(planned);
         }
         crate::jpeg::whole::plan_whole_from(header, data, walk, None)
@@ -1270,7 +1386,7 @@ impl Store {
             && bands >= 2 * SPREAD;
         status.spread.store(spread && !to_save, Ordering::Release);
         let holds = plan.holds();
-        Ok(Store { header, plan: Mutex::new(Some(plan)), scratch, holds, workers, status, reading: Reading::default(), on_disk, scratch_beside: OnceLock::new(), marks: None, stamp: None, counted: OnceLock::new() })
+        Ok(Store { header, plan: Mutex::new(Some(plan)), scratch, holds, workers, status, reading: Reading::default(), on_disk, scratch_beside: OnceLock::new(), marks: None, stamp: None, to_save: false, counted: OnceLock::new(), refused: spare::times() })
     }
 
     /// A store whose picture is held from level `top` down (P4-13): the
@@ -1309,7 +1425,7 @@ impl Store {
             && bands >= 2 * SPREAD;
         status.spread.store(spread, Ordering::Release);
         let holds = plan.holds();
-        Store { header, plan: Mutex::new(Some(plan)), scratch, holds, workers, status, reading: Reading::default(), on_disk: false, scratch_beside: OnceLock::new(), marks, stamp: None, counted: OnceLock::new() }
+        Store { header, plan: Mutex::new(Some(plan)), scratch, holds, workers, status, reading: Reading::default(), on_disk: false, scratch_beside: OnceLock::new(), marks, stamp: None, to_save: false, counted: OnceLock::new(), refused: spare::times() }
     }
 
     /// The size of the frame the picture is held in (`Header::held_size`).
@@ -1426,19 +1542,32 @@ impl Store {
         }
         let plan = lock(&self.plan).take();
         // (A reader that panics must not leave those who wait on `status` waiting.)
-        let result = self.reading.run(|| {
-            caught(|| match &plan {
-                Some(plan) if self.header.top > 0 => self.run_reduced(plan, sink),
-                Some(plan) => self.run(plan, sink),
-                None => Err(Error::internal("the picture has been loaded already")),
+        let result = or_no_memory(self.status.cancel_flag(), messages::NO_MEMORY_READ, || {
+            self.reading.run(|| {
+                caught(|| match &plan {
+                    Some(plan) if self.header.top > 0 => self.run_reduced(plan, sink),
+                    Some(plan) => self.run(plan, sink),
+                    None => Err(Error::internal("the picture has been loaded already")),
+                })
             })
         });
         drop(plan);
+        let result = self.still(result);
         let result = result.map(|o| match &self.header.note {
+            // (This one is about a sound picture: a flaw goes before it.)
+            Some(note) if note == messages::RAW_WITHOUT_JPEG => Outcome { warning: o.warning.or_else(|| Some(note.clone())), ..o },
             // (The note says more than a flaw found in the preview it is about.)
             Some(note) => Outcome { warning: Some(note.clone()), how: self.header.how.clone(), ..o },
             None => o,
         });
+        // A picture with a flaw is shown with a warning, but not one that may be
+        // whole in the file: its reader was refused memory, and made a flaw of it.
+        let result = match result {
+            Ok(Outcome { warning: Some(_), .. }) if self.header.note.is_none() && spare::times() != self.refused => {
+                Err(Error::memory(messages::NO_MEMORY_READ))
+            }
+            other => other,
+        };
         self.status.finish(&result, started.elapsed().as_secs_f64());
         result
     }
@@ -1539,14 +1668,16 @@ impl Store {
     }
 
     /// Load in the background, as Python does (its daemon thread); `status()`
-    /// follows it.
-    pub fn start(self: Arc<Self>, frame: Arc<Frame>) -> JoinHandle<()> {
-        std::thread::Builder::new()
-            .name("dfv-load".into())
-            .spawn(move || {
-                let _ = self.load(&*frame);
-            })
-            .expect("a thread to load the picture on could not be started")
+    /// follows it. Where no thread can be had it is loaded here and now.
+    pub fn start(self: Arc<Self>, frame: Arc<Frame>) -> Loading {
+        let thread = dfv_core::api::room_for_a_thread().and_then(|()| {
+            let (store, frame) = (Arc::clone(&self), Arc::clone(&frame));
+            std::thread::Builder::new().name("dfv-load".into()).spawn(move || drop(store.load(&*frame)))
+        });
+        if thread.is_err() {
+            let _ = self.load(&*frame);
+        }
+        Loading(thread.ok())
     }
 
     fn run(&self, plan: &Plan, sink: &dyn RowSink) -> Result<Outcome, Error> {
@@ -1582,7 +1713,7 @@ impl Store {
     /// decoder has finished (design §5.1, "Bands").
     pub(crate) fn load_whole(&self, decode: &dyn Whole, sink: &dyn RowSink) -> Result<Outcome, Error> {
         let h = &self.header;
-        let (sw, sh) = h.stored_size();
+        let (sw, sh) = h.coded_size();
         let row = sw as usize * 3;
         let cancel = self.status.cancel_flag();
         if self.status.cancelled() {
@@ -1628,7 +1759,7 @@ impl Store {
         for b in 0..self.status.bands() {
             self.status.mark_band(b);
         }
-        Ok(Outcome { warning, how: decode.how().unwrap_or_else(|| h.how.clone()), rows: h.height })
+        Ok(Outcome { warning, how: decode.how().unwrap_or_else(|| h.how.clone()), rows: h.drawn_size().1 })
     }
 
     /// Put a picture decoded as stored through `upright`: at once, or a stretch
@@ -2083,7 +2214,7 @@ mod tests {
         assert!(status.coarse_at().is_some() && !status.band_done(0), "a look makes no row final");
         // Turned: every pixel where `upright_at` puts the picture's.
         for turn in 1..=8u8 {
-            let u = look.clone().upright(turn);
+            let u = look.clone().upright(turn).unwrap();
             assert_eq!((u.width, u.height), upright_size(turn, 3, 2), "turn {turn}");
             for y in 0..2u32 {
                 for x in 0..3u32 {
@@ -2095,7 +2226,7 @@ mod tests {
         }
         let turned = Status::new(1, 10);
         LookOnly { status: &turned, turn: 6, sink: &sink }.coarse(look.clone());
-        assert_eq!(turned.coarse().as_deref(), Some(&look.clone().upright(6)));
+        assert_eq!(turned.coarse().as_deref(), look.clone().upright(6).as_ref());
         status.finish(&Ok(Outcome { warning: None, how: String::new(), rows: 20 }), 0.1);
         assert!(status.coarse().is_none(), "the look goes with the load");
         marks.coarse(look.clone());

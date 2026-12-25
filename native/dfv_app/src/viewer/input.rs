@@ -22,7 +22,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FileOpenDialog, FileSaveDialog, IFileDialog_Vtbl, IFileOpenDialog, IFileSaveDialog, IShellItem, IShellItem_Vtbl,
-    FILEOPENDIALOGOPTIONS, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH,
+    FILEOPENDIALOGOPTIONS, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 
 use super::lazy::{OLE32, SHELL32};
@@ -109,10 +109,11 @@ impl Drop for Dialog {
 }
 
 impl Dialog {
-    /// The dialog of an `Ask::Open` or `Ask::Save`, not shown yet.
+    /// The dialog of an `Ask::Open`, `Folder` or `Save`, not shown yet.
     fn new(question: &Ask) -> Option<Dialog> {
         let (class, id, title, folder, filters) = match question {
             Ask::Open { title, folder, filters } => (&FileOpenDialog, &IFileOpenDialog::IID, title, folder.as_path(), filters),
+            Ask::Folder { title, folder } => (&FileOpenDialog, &IFileOpenDialog::IID, title, folder.as_path(), &Vec::new()),
             Ask::Save { title, start, filters, .. } => {
                 (&FileSaveDialog, &IFileSaveDialog::IID, title, start.parent().unwrap_or(Path::new("")), filters)
             }
@@ -143,7 +144,8 @@ impl Dialog {
             let _ = (fd.SetTitle)(dlg, PCWSTR(title.as_ptr()));
             let mut opts = FILEOPENDIALOGOPTIONS(0);
             if (fd.GetOptions)(dlg, &mut opts).0 >= 0 {
-                let _ = (fd.SetOptions)(dlg, FILEOPENDIALOGOPTIONS(opts.0 | FOS_FORCEFILESYSTEM.0));
+                let folders = if matches!(question, Ask::Folder { .. }) { FOS_PICKFOLDERS.0 } else { 0 };
+                let _ = (fd.SetOptions)(dlg, FILEOPENDIALOGOPTIONS(opts.0 | FOS_FORCEFILESYSTEM.0 | folders));
             }
             let folder = folder_item(folder);
             if !folder.is_null() {
@@ -229,7 +231,7 @@ unsafe fn take(s: PWSTR) -> Option<OsString> {
     }
 }
 
-/// Ask an `Ask::Open` or `Ask::Save` over `owner`: the file and the filter
+/// Ask an `Ask::Open`, `Folder` or `Save` over `owner`: the file and the filter
 /// picked, or None (cancelled, or the dialog could not be made). Runs a modal
 /// loop: call it with no borrow of the window's state held.
 pub fn choose_file(owner: HWND, question: &Ask) -> Option<(PathBuf, usize)> {
@@ -324,6 +326,15 @@ mod tests {
         let there = Some(dir.canonicalize().unwrap());
         assert_eq!((folder_of(&open), name_of(&open), open.filter()), (there.clone(), None, 0));
         assert_eq!((folder_of(&save), name_of(&save), save.filter()), (there, Some("Straße \u{2033}.webp".into()), 1));
+        let folders = Dialog::new(&Ask::Folder { title: "Folder".into(), folder: dir.clone() }).expect("a dialog for a folder");
+        assert_eq!(folder_of(&folders), Some(dir.canonicalize().unwrap()));
+        let picks = |d: &Dialog| {
+            let mut opts = FILEOPENDIALOGOPTIONS(0);
+            // SAFETY: the live dialog; its options to fill.
+            assert!(unsafe { (d.calls().GetOptions)(d.0, &mut opts) }.0 >= 0);
+            opts.0 & FOS_PICKFOLDERS.0 != 0
+        };
+        assert_eq!([picks(&folders), picks(&open), picks(&save)], [true, false, false]);
         let mut opts = FILEOPENDIALOGOPTIONS(0);
         // SAFETY: the live dialog; its options to fill.
         assert!(unsafe { (save.calls().GetOptions)(save.0, &mut opts) }.0 >= 0);

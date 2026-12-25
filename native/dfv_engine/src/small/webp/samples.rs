@@ -3,8 +3,8 @@
 
 use std::sync::atomic::AtomicI32;
 
-use super::{decode_vp8_into, demux, dfv, undecoded, Demuxed, Laid, Lay};
-use crate::anim::{self, Rect};
+use super::{colours, decode_vp8_into, demux, lossless, Demuxed, Laid, Lay};
+use crate::anim::Rect;
 use crate::error::Error;
 
 /// The picture's width and height; None when there is none, or a moving one.
@@ -18,8 +18,8 @@ fn still(data: &[u8]) -> Option<Demuxed> {
 
 /// The bytes it takes to decode one of `w` x `h` pixels, beside its samples.
 pub(crate) fn memory(w: usize, h: usize) -> u128 {
-    // (The two stages' rows; an opacity is unpacked in RGBA, or a lossless RGB is.)
-    w as u128 * h as u128 * 4 + super::on_the_way(w) as u128
+    // (The two stages' rows; the opacity, and the pixels that a lossless one is made of.)
+    w as u128 * h as u128 + (9 << 20) + super::on_the_way(w) as u128
 }
 
 /// The picture into `out`, `size`'s pixels of 3 or 4 bytes (`channels`).
@@ -32,23 +32,23 @@ pub(crate) fn samples(data: &[u8], out: &mut [u8], channels: usize, cancel: &Ato
     let bits = &data[image.data.clone()];
     if image.lossless {
         let opaque = !image.has_alpha;
-        if channels == 4 {
-            dfv::decode_lossless(bits, image.width, image.height, out).map_err(undecoded)?;
+        return lossless(bits, image.width, image.height, cancel, &mut |y, rgba| {
+            let out = &mut out[y * w * channels..][..rgba.len() / 4 * channels];
+            if channels == 3 {
+                colours(rgba, out);
+                return;
+            }
+            out.copy_from_slice(rgba);
             if opaque {
                 out.chunks_exact_mut(4).for_each(|p| p[3] = 255);
             }
-            return Ok(());
-        }
-        let mut rgba = anim::zeroed(w * h * 4)?;
-        dfv::decode_lossless(bits, image.width, image.height, &mut rgba).map_err(undecoded)?;
-        out.chunks_exact_mut(3).zip(rgba.chunks_exact(4)).for_each(|(o, p)| o.copy_from_slice(&p[..3]));
-        return Ok(());
+        });
     }
     if channels == 3 {
         return decode_vp8_into(bits, out, Lay::Page(None), cancel, workers, &|_| {});
     }
     let alpha = match &image.alpha {
-        Some(r) => Some(super::alpha_plane(&data[r.clone()], w, h)?),
+        Some(r) => Some(super::alpha_plane(&data[r.clone()], w, h, cancel)?),
         None => None,
     };
     let at = Rect { x: 0, y: 0, w: d.width, h: d.height };

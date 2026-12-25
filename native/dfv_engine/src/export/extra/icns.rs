@@ -21,6 +21,7 @@ use super::{io_refusal, Out, Page};
 use crate::colour::plan_saving;
 use crate::export::formats::PNG_EFFORT;
 use crate::export::{png, Refusal};
+use crate::room::more;
 
 /// The names of the icons of each size, the largest first: 16 to 512 pixels,
 /// and 16 to 512 points at twice as many. First the packed ones (all four
@@ -52,14 +53,16 @@ pub fn largest(long: u32) -> u32 {
 }
 
 /// Add an icon, or a part of one, to the file.
-fn add(file: &mut Vec<u8>, name: &[u8; 4], parts: [&[u8]; 2]) {
+fn add(file: &mut Vec<u8>, name: &[u8; 4], parts: [&[u8]; 2]) -> Result<(), Refusal> {
+    more(file, 8 + parts[0].len() + parts[1].len()).map_err(Refusal::Words)?;
     file.extend_from_slice(name);
     file.extend_from_slice(&((parts[0].len() + parts[1].len()) as u32 + 8).to_be_bytes());
     parts.iter().for_each(|p| file.extend_from_slice(p));
+    Ok(())
 }
 
 /// `square`, 4 bytes a pixel, as the packed icons of these names.
-fn packed(square: &[u8], [argb, rgb, mask]: [&[u8; 4]; 3], icc: Option<&[u8]>, file: &mut Vec<u8>) {
+fn packed(square: &[u8], [argb, rgb, mask]: [&[u8; 4]; 3], icc: Option<&[u8]>, file: &mut Vec<u8>) -> Result<(), Refusal> {
     let mut colours = Vec::from_iter(square.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]));
     // (A profile that nothing can be made of is as good as none: the pixels stay.)
     if let Some(to_srgb) = icc.and_then(|icc| plan_saving(Some(icc), false).ok().flatten()) {
@@ -74,11 +77,11 @@ fn packed(square: &[u8], [argb, rgb, mask]: [&[u8; 4]; 3], icc: Option<&[u8]>, f
     RUNS.pack(&opacity, &mut first);
     // (Each channel by itself: Pillow doesn't take a run that goes on into the next.)
     (0..3).for_each(|c| RUNS.pack(&plane(c), &mut rest));
-    add(file, argb, [b"ARGB", &[&first[..], &rest].concat()]);
+    add(file, argb, [b"ARGB", &[&first[..], &rest].concat()])?;
     // (As long as the pixels themselves, it would be taken for them.)
-    let more = &[0][..(rest.len() == colours.len()) as usize];
-    add(file, rgb, [&rest, more]);
-    add(file, mask, [&opacity, &[]]);
+    let zero = &[0][..(rest.len() == colours.len()) as usize];
+    add(file, rgb, [&rest, zero])?;
+    add(file, mask, [&opacity, &[]])
 }
 
 pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
@@ -88,12 +91,14 @@ pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
     squares(page, &Vec::from_iter(sizes.iter().map(|s| s.0)), &mut |i, side, square| {
         let (_, small, names) = sizes[i];
         if let Some(small) = small {
-            packed(square, small, page.icc, &mut file);
+            packed(square, small, page.icc, &mut file)?;
         }
         if names.is_empty() {
             return Ok(());
         }
+        // (Room for one that no packing makes smaller: a `Vec` that is written to can't ask.)
         let mut icon = Vec::new();
+        more(&mut icon, side * side * 4 + side * side / 64 + (64 << 10) + page.icc.map_or(0, <[u8]>::len)).map_err(Refusal::Words)?;
         let n = side as u32;
         // (128 rows are a piece for one thread.)
         api::png_write_rich(
@@ -113,7 +118,7 @@ pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
         )
         .map_err(|e| png::refusal(e, page.cancel))?;
         for name in names {
-            add(&mut file, name, [&icon, &[]]);
+            add(&mut file, name, [&icon, &[]])?;
         }
         Ok(())
     })?;
@@ -270,7 +275,7 @@ mod tests {
             (0..runs).for_each(|k| plane[k * 30 + 1..][..4].fill(200));
             let square = Vec::from_iter(plane.iter().flat_map(|&v| [v, v, v, 255 - v]));
             let mut file = b"icns\0\0\0\0".to_vec();
-            packed(&square, SIZES[6].1.unwrap(), None, &mut file);
+            packed(&square, SIZES[6].1.unwrap(), None, &mut file).unwrap();
             let len = file.len() as u32;
             file[4..8].copy_from_slice(&len.to_be_bytes());
             assert!(read(&file).iter().all(|icon| icon.2 == square), "{runs}");

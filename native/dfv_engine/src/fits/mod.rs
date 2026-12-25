@@ -489,10 +489,10 @@ const SAMPLE_WORKER: usize = 1 << 17;
 /// `formats.fits_stretch(info)`, on `workers` threads at most: the numbers it
 /// looks at are read, and gone through, in parts (P6-N4: on one thread that
 /// was most of the time a FITS takes to open). The scale is the same.
-pub fn fits_stretch(info: &Info, workers: usize) -> Shown {
+pub fn fits_stretch(info: &Info, workers: usize) -> Result<Shown, Error> {
     let (bitpix, blank, invert) = (info.bitpix, info.blank, info.invert);
     if bitpix == 8 {
-        return Shown::Bytes { invert };
+        return Ok(Shown::Bytes { invert });
     }
     let (h, w, planes) = (info.height, info.width, info.planes);
     let step = sample_step(h, w, planes);
@@ -502,7 +502,7 @@ pub fn fits_stretch(info: &Info, workers: usize) -> Shown {
     let each = (SAMPLE_WORKER / 8).div_ceil(across);
     let value = |r: usize, x: usize| info.value_at(r / down, r % down * step, x * step);
     let missing = |v: &[u8]| blank.is_some_and(|b| int_be(v) as i128 == b);
-    let mut sample = vec![0f64; planes * down * across];
+    let mut sample = crate::room::filled::<f64>(planes * down * across)?;
     let mut base = 0;
     if bitpix == 64 {
         // Unsigned 64-bit files sit near -2**63: take the smallest off as
@@ -542,9 +542,9 @@ pub fn fits_stretch(info: &Info, workers: usize) -> Shown {
                 }
             })
             .collect();
-        return Shown::Lut(Arc::new(lut));
+        return Ok(Shown::Lut(Arc::new(lut)));
     }
-    Shown::Curve { s, invert, blank, base }
+    Ok(Shown::Curve { s, invert, blank, base })
 }
 
 impl Shown {
@@ -622,7 +622,7 @@ pub(crate) fn plan_fits(path: &Path, kind: Kind, budget: Budget) -> Result<Optio
     if info.bitpix != 8 && !facts {
         takes(info.width, info.height, info.planes, info.bitpix, false)?;
     }
-    let shown = if facts { Shown::Bytes { invert: info.invert } } else { fits_stretch(&info, budget.workers) };
+    let shown = if facts { Shown::Bytes { invert: info.invert } } else { fits_stretch(&info, budget.workers)? };
     let scratch = scratch(info.width);
     Ok(Some((header, Plan::Bands { fill: Box::new(FitsFill { info, shown }), scratch })))
 }

@@ -19,6 +19,7 @@ use crate::budget::Budget;
 use crate::error::Error;
 use crate::mapped::Mapped;
 use crate::messages;
+use crate::room;
 use crate::sniff::Kind;
 use crate::work::png_threads;
 use crate::{PAGE, RAM_SHARE};
@@ -163,7 +164,7 @@ impl ApngFrames {
             apng::Reader::Libvips { .. } => (None, turn(), libpng_icc(&file, &before.iccp, !matches!(probe.color_type, 0 | 4))),
         };
         let data = match drop {
-            Some(drop) => Mapped::from_vec(apng::without(&file, &drop)),
+            Some(drop) => Mapped::from_vec(apng::without(&file, &drop)?),
             None => file,
         };
         let more = api::png_more(&data).map_err(rich::said)?;
@@ -190,7 +191,10 @@ impl ApngFrames {
         anim::fits("PNG", w, h, beside + png_decode_work(1) as u64, budget)?;
         let room = budget.ram as f64 * RAM_SHARE - w as f64 * h as f64 * 4.0 - beside as f64;
         let mut head = Vec::new();
-        before_data(&data).filter(|(tag, _)| matches!(*tag, b"IHDR" | b"PLTE" | b"tRNS")).for_each(|(_, r)| head.extend_from_slice(&data[r]));
+        for (_, r) in before_data(&data).filter(|(tag, _)| matches!(*tag, b"IHDR" | b"PLTE" | b"tRNS")) {
+            room::more(&mut head, r.len())?;
+            head.extend_from_slice(&data[r]);
+        }
         let info = Info { width: w, height: h, frames: Some(frames), loops: before.plays, alpha: alpha.alpha, turn, icc };
         Ok(Some(ApngFrames {
             told: before.frames,

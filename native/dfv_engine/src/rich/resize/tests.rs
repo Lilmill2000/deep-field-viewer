@@ -507,9 +507,12 @@ fn it_stops_when_told_to() {
     ];
     for (what, run) in runs {
         assert_eq!(run(&set).unwrap_err().kind, ErrorKind::Cancelled);
-        tries::within(what, Duration::from_millis(50), 1, || {
+        // (Where the teller got its turn only when all was done, that says nothing: seen on
+        // GitHub's Windows Server, 2026-12-25, whose threads wait for up to 180 ms.)
+        let mark = Duration::from_millis(50);
+        tries::tried(what, 1, || {
             let stop = AtomicI32::new(0);
-            let (told, back) = std::thread::scope(|s| {
+            let (result, told, back) = std::thread::scope(|s| {
                 let teller = s.spawn(|| {
                     std::thread::sleep(Duration::from_millis(30));
                     stop.store(1, Ordering::Relaxed);
@@ -518,12 +521,18 @@ fn it_stops_when_told_to() {
                 let result = run(&stop);
                 let back = Instant::now();
                 let told = teller.join().unwrap();
-                assert_eq!(result.map(|_| ()).unwrap_err().kind, ErrorKind::Cancelled, "{what} was done in under 30 ms");
-                (told, back)
+                (result.map(|_| ()), told, back)
             });
+            match result {
+                Ok(()) => return Err(tries::raced("done before the stop")),
+                Err(e) => assert_eq!(e.kind, ErrorKind::Cancelled, "{what}"),
+            }
             let late = back.saturating_duration_since(told);
             println!("{what}: back {:.1} ms after the stop", late.as_secs_f64() * 1000.0);
-            Some(late)
+            match late < mark || late < mark.mul_f64(tries::allowed(1)) {
+                true => Ok(()),
+                false => Err(tries::Miss::from(format!("{late:?} instead of {mark:?}"))),
+            }
         });
     }
 }

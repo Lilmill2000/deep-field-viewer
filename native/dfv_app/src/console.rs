@@ -31,6 +31,12 @@ pub fn cancel_flag() -> &'static AtomicI32 {
     &CANCEL
 }
 
+/// Whether whoever has the flag `stop` asked to stop. (Not 0 and not 1: the work that
+/// has this flag stops for want of memory, `dfv_engine::sys::spare`.)
+pub fn asked(stop: &AtomicI32) -> bool {
+    stop.load(Ordering::Acquire) == 1
+}
+
 /// When this process began to listen for Ctrl+C.
 static BEGAN: LazyLock<Instant> = LazyLock::new(Instant::now);
 

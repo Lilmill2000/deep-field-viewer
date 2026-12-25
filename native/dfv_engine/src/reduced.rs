@@ -14,7 +14,7 @@
 //!   for a view at 100 % (or any zoom finer than level `top`): Python's
 //!   `_to_vips` behaviour without libvips (PHASE4_DESIGN 9, "100 % zoom").
 
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::atomic::AtomicI32;
@@ -25,9 +25,10 @@ use crate::budget::{work_fit, Budget, LevelPlan};
 use crate::error::{Error, ErrorKind};
 use crate::mapped::Reading;
 use crate::messages;
+use crate::room;
 use crate::sink::{rows_in, Frame, RowSink};
 use crate::store::{Fill, Header, Plan};
-use crate::work::run_tasks;
+use crate::work::{or_no_memory, run_tasks};
 use crate::RAM_SHARE;
 
 /// Halve `n` rows of `w` pixels (`stride` apart) `times` times: the rows of
@@ -52,7 +53,7 @@ fn halve_down(src: &[u8], stride: usize, w: u32, n: u32, times: u32) -> Result<V
         cur = Some(out);
         (cw, cn) = (ow, on);
     }
-    Ok(cur.unwrap_or_else(|| src.to_vec()))
+    cur.map_or_else(|| room::copied(src), Ok)
 }
 
 /// A group of `2**top` rows of level 0 of which only some have come.
@@ -132,7 +133,10 @@ impl RowSink for LevelSink<'_> {
                 return Ok(());
             }
             let mut parts = self.parts.lock().unwrap_or_else(|p| p.into_inner());
-            let part = parts.entry(q).or_insert_with(|| Part { rows: vec![0; g as usize * row], got: vec![false; g as usize] });
+            let part = match parts.entry(q) {
+                Entry::Occupied(part) => part.into_mut(),
+                Entry::Vacant(none) => none.insert(Part { rows: room::filled(g as usize * row)?, got: vec![false; g as usize] }),
+            };
             for y in (q * g).max(y0)..((q + 1) * g).min(y1) {
                 let i = (y - q * g) as usize;
                 let s = (y - y0) as usize * stride;
@@ -336,7 +340,7 @@ impl RegionReader {
             }
             Ok(())
         };
-        self.reading.run(|| run_tasks(tasks, fill.workers(workers).clamp(1, tasks), cancel, read))?;
+        or_no_memory(cancel, messages::NO_MEMORY_TO_READ, || self.reading.run(|| run_tasks(tasks, fill.workers(workers).clamp(1, tasks), cancel, read)))?;
         Ok(out)
     }
 }

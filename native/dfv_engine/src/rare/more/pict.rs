@@ -10,6 +10,7 @@ use super::iff::ByteRun;
 use crate::budget::Budget;
 use crate::jpeg::turbo::{Layout, Turbo};
 use crate::messages;
+use crate::room::{filled, more};
 use crate::small::{said, Refused};
 
 const NAME: &str = "PICT";
@@ -161,6 +162,7 @@ fn commands(data: &[u8], mut at: usize, long: bool) -> Result<Drawn<'_>, Refused
     loop {
         at += if long { (at - first) % 2 } else { 0 };
         let code = if long { be16(data, at) } else { data.get(at).map(|b| *b as usize) };
+        more(&mut parts, 1)?;
         // One that was cut shows what it has.
         let Some(code) = code else { return if parts.is_empty() { Err(cut()) } else { Ok(Drawn { parts, whole: false, left_out }) } };
         at += 1 + long as usize;
@@ -281,7 +283,7 @@ impl Map {
             return Err(said("a picture in it is smaller than what is shown of it"));
         }
         let mut at = self.at;
-        let (mut row, mut px, mut whole) = (vec![0; self.line], vec![[0; 4]; fw], true);
+        let (mut row, mut px, mut whole) = (vec![0; self.line], filled::<[u8; 4]>(fw)?, true);
         for y in 0..top + fh {
             let packed = if matches!(self.packing, 1 | 2) { Some((self.line, 0)) } else { packed_row(data, at, self.line) };
             let from = packed.and_then(|(len, head)| data.get(at + head..at + head + len));
@@ -397,7 +399,7 @@ fn jpeg(file: &[u8], from: Rect, budget: Budget, put: &mut dyn FnMut(usize, &[[u
     room(w, h, 7, budget, NAME, file.len(), w as u128 * h as u128 / 1024)?;
     let mut px = zeroed::<u8>(w * h * 3)?;
     let warned = turbo.decode8(file, &mut px, w * 3, Layout::Rgb).map_err(said)?;
-    let mut row = vec![[0; 4]; w];
+    let mut row = filled::<[u8; 4]>(w)?;
     for (y, from) in px.chunks_exact(w * 3).enumerate() {
         row.iter_mut().zip(from.as_chunks::<3>().0).for_each(|(o, &[r, g, b])| *o = [r, g, b, 255]);
         put(y, &row);

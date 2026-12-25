@@ -61,8 +61,8 @@ fn file(page: &Page, out: &mut dyn Out, p: &Picture, depth: u8, grey: bool, show
     let together = if held < PIECE || crate::sys::room_for(held, SPARE) { parts } else { 1 };
     let piece = (PIECE / p.w).max(1);
     for first in (0..parts).step_by(together) {
-        let new = |_| Mutex::new(Scan { writer: Writer::new((1 << depth) - 1, p.w), bytes: Vec::new() });
-        let scans: Vec<Mutex<Scan>> = (0..together).map(new).collect();
+        let new = |_| Ok(Mutex::new(Scan { writer: Writer::new((1 << depth) - 1, p.w)?, bytes: Vec::new() }));
+        let scans: Vec<Mutex<Scan>> = (0..together).map(new).collect::<Result<_, Error>>().map_err(refusal)?;
         let lock = |i: usize| scans[i].lock().unwrap_or_else(|p| p.into_inner());
         start(out, &scan_head(first))?;
         for y in (0..p.h).step_by(piece) {
@@ -73,10 +73,10 @@ fn file(page: &Page, out: &mut dyn Out, p: &Picture, depth: u8, grey: bool, show
             let some = |i: usize| {
                 let Scan { writer, bytes } = &mut *lock(i);
                 for y in y..end {
-                    writer.row(bytes, &|to| shown(y, first + i, to));
+                    writer.row(bytes, &|to| shown(y, first + i, to))?;
                 }
                 if end == p.h {
-                    writer.end(bytes);
+                    writer.end(bytes)?;
                 }
                 Ok(())
             };

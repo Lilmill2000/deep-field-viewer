@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use super::cut::{bmp_head, packed, take, Reader, Size};
-use super::{damaged, going_on, lock, said, show, At, Found, Rows, Source};
+use super::{damaged, going_on, left_out, lock, said, show, At, Found, Rows, Source};
 use crate::error::Error;
 use crate::mapped::Mapped;
 use crate::messages::INCOMPLETE;
@@ -38,8 +38,8 @@ pub(super) fn tga(from: &Source) -> Option<Found> {
     };
     let (start, grey, alpha) = (At::Byte(info.pixel_offset, 0, 0), info.samples <= 2, info.samples % 2 == 0 && info.alpha_bits > 0);
     let rows = Tga { data: from.data.clone(), info, clear: Mutex::new(None) };
-    rows.some(&mut start.clone(), 0, 1)?;
-    Some(Found { grey, alpha, ..Found::new((width, height), order, start, bytes, Box::new(rows), "TGA via imagecodecs") })
+    rows.some(&mut start.copied().ok()?, 0, 1)?;
+    Some(Found { grey, alpha, more: left_out(alpha, 8), ..Found::new((width, height), order, start, bytes, Box::new(rows), "TGA via imagecodecs") })
 }
 
 impl Tga {
@@ -174,8 +174,10 @@ pub(super) fn pcx(from: &Source) -> Option<Found> {
         if !whole {
             // (What isn't there is black.)
             cut.store(true, Relaxed);
+            crate::room::more(&mut file, (y1 - y0) * line).ok()?;
             file.resize(file.len() + (y1 - y0) * line, 0);
         }
+        crate::room::more(&mut file, data.len() - tail).ok()?;
         file.extend_from_slice(&data[tail..]);
         *at = to;
         Some((file, 0))
@@ -271,6 +273,7 @@ pub(super) fn bmp(from: &Source, info: bmp::Info, readers: &'static [Reader]) ->
         take(&data, from.min(end), to.min(end).saturating_sub(from), &mut rows)?;
         rows.extend([0, 1]);
         let mut file = bmp_head(&data, &info, y1 - y0, rows.len());
+        crate::room::more(&mut file, rows.len()).ok()?;
         file.append(&mut rows);
         Some((file, 0))
     };
@@ -294,9 +297,9 @@ pub(super) fn rgbe(from: &Source) -> Option<Found> {
     from.holds(width, height, 32)?;
     let start = At::Byte(start, !rgbe::packs(width) as usize, 0);
     let rows = Rgbe { data: from.data.clone(), width, turn };
-    rows.pass(&mut start.clone(), 1, &AtomicI32::new(0)).ok()?;
+    rows.pass(&mut start.copied().ok()?, 1, &AtomicI32::new(0)).ok()?;
     let order = if turn & 2 != 0 { Order::Up } else { Order::Down };
-    Some(Found { bits: 32, ..Found::new((width, height), order, start, 12, Box::new(rows), "Radiance HDR via imagecodecs") })
+    Some(Found { bits: 32, more: left_out(false, 32), ..Found::new((width, height), order, start, 12, Box::new(rows), "Radiance HDR via imagecodecs") })
 }
 
 impl Rows for Rgbe {
@@ -355,7 +358,7 @@ pub(super) fn qoi(from: &Source) -> Option<Found> {
     from.holds(width, height, 124)?;
     let start = At::Qoi(Box::new(qoi::State::new()));
     let rows = Qoi { data: from.data.clone(), width, channels, cut: !qoi::ends(&from.data) };
-    Some(Found { alpha: channels == 4, ..Found::new((width, height), Order::Down, start, 4, Box::new(rows), "QOI via imagecodecs") })
+    Some(Found { alpha: channels == 4, more: left_out(channels == 4, 8), ..Found::new((width, height), Order::Down, start, 4, Box::new(rows), "QOI via imagecodecs") })
 }
 
 impl Rows for Qoi {

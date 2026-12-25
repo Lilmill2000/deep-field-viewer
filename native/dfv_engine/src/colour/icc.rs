@@ -15,6 +15,7 @@
 
 use super::pipe::{Clut, Curve, Kind, Matrix, Seg, Stage, MINUS_INF, PLUS_INF};
 use super::Tag;
+use crate::room;
 
 /// LittleCMS's `cmsMAXCHANNELS`.
 const MAX_CHANNELS: usize = 16;
@@ -79,7 +80,7 @@ impl<'a> Cur<'a> {
     }
     fn u16s(&mut self, n: usize) -> Option<Vec<u16>> {
         let b = self.take(n.checked_mul(2)?)?;
-        Some(b.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect())
+        room::or_left_out(room::collected(n, b.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]]))))
     }
     /// `_cmsReadAlignment`: on to the next multiple of 4 from the profile's
     /// start.
@@ -299,7 +300,7 @@ fn words(c: &mut Cur, n: usize, wide: bool) -> Option<Vec<u16>> {
     if wide {
         c.u16s(n)
     } else {
-        Some(c.take(n)?.iter().map(|&b| super::lcms::to16(b)).collect())
+        room::or_left_out(room::collected(n, c.take(n)?.iter().map(|&b| super::lcms::to16(b))))
     }
 }
 
@@ -381,7 +382,7 @@ fn positions(c: &mut Cur, count: u32, base: u32) -> Option<Vec<u32>> {
     if count == 0 || ((c.d.len() - c.at) / 8) < count as usize {
         return None;
     }
-    let mut at = Vec::with_capacity(count as usize);
+    let mut at = room::or_left_out(room::collected(count as usize, std::iter::empty()))?;
     for _ in 0..count {
         at.push(c.u32()?.wrapping_add(base));
         c.take(4)?;
@@ -479,6 +480,10 @@ fn mpe_clut(c: &mut Cur) -> Option<Stage> {
     if (c.d.len() - c.at) / 4 < n {
         return None;
     }
-    let t = (0..n).map(|_| c.f32()).collect::<Option<Vec<f32>>>()?;
+    let mut t = Vec::new();
+    room::or_left_out(room::more(&mut t, n))?;
+    for _ in 0..n {
+        t.push(c.f32()?);
+    }
     Some(Stage::ClutF(Clut::new(grid, outputs, t)))
 }

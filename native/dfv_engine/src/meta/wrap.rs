@@ -82,7 +82,8 @@ pub fn png(meta: &Meta) -> Vec<u8> {
     out
 }
 
-fn chunk(name: &[u8; 4], parts: &[&[u8]]) -> Option<Vec<u8>> {
+/// A chunk of a PNG. None: there is no memory for it.
+pub(crate) fn chunk(name: &[u8; 4], parts: &[&[u8]]) -> Option<Vec<u8>> {
     let len = parts.iter().map(|p| p.len()).sum::<usize>();
     let mut out = Vec::new();
     out.try_reserve_exact(len + 12).ok()?;

@@ -106,6 +106,11 @@ impl<'a> Stage<'a> {
         }
     }
 
+    /// `share` of the whole bar is.
+    pub(super) fn to(&self, share: f64) {
+        Stage { from: 0.0, ..*self }.at(share);
+    }
+
     /// `share` of this stage is done.
     pub(super) fn at(&self, share: f64) {
         if let Some(p) = self.progress {

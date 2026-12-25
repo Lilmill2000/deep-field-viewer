@@ -120,6 +120,10 @@ fn tiff(data: &[u8], budget: Budget) -> Read {
             let end = counts.get(i).map_or(data.len(), |n| at.saturating_add(*n as usize).min(data.len()));
             let from = &data[at..end];
             rows.clear();
+            // (Without room for them there is no picture at all.)
+            if !crate::room::had(&mut rows, line * strip.min(h - y)) {
+                return false;
+            }
             rows.resize(line * strip.min(h - y), 0u8);
             whole = match packed {
                 1 => {
@@ -131,7 +135,7 @@ fn tiff(data: &[u8], budget: Budget) -> Read {
                 _ => ByteRun { data: from, left: 0, value: None }.fill(&mut rows),
             };
         }
-        let row = &rows[part * line..][..line];
+        let Some(row) = rows.get(part * line..(part + 1) * line) else { return false };
         let number = |x: usize| (row[x * bits / 8] >> (8 - bits - x * bits % 8)) as usize & most;
         match kind {
             2 => out.copy_from_slice(row),

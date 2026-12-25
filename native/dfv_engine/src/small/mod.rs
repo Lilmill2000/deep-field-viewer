@@ -116,18 +116,34 @@ pub enum Refused {
     Error(Error),
 }
 
+/// Python's own answer, or the engine's: no other reader changes it.
+impl From<Error> for Refused {
+    fn from(e: Error) -> Refused {
+        Refused::Error(e)
+    }
+}
+
 pub type Read = Result<Decoded, Refused>;
 
 pub(crate) fn said(why: impl Into<String>) -> Refused {
     Refused::Said(why.into())
 }
 
+/// The first `keep` channels of each pixel of `have`.
+pub(crate) fn keep_channels<T: Copy>(v: &mut Vec<T>, have: usize, keep: usize) {
+    let n = v.len() / have;
+    for i in 1..n {
+        v.copy_within(i * have..i * have + keep, i * keep);
+    }
+    v.truncate(n * keep);
+}
+
 /// `formats.to_rgb8` for what the readers here hand back. Returns the
 /// pixels and the bits per sample of the source.
-pub fn to_rgb8(d: &Decoded) -> (Vec<u8>, u8) {
+pub fn to_rgb8(d: &Decoded) -> Result<(Vec<u8>, u8), Error> {
     let n = d.width * d.height;
     let c = d.channels;
-    let mut out = vec![0u8; n * 3];
+    let mut out = crate::room::filled(n * 3)?;
     let (bits, to8): (u8, Box<dyn Fn(usize) -> u8 + '_>) = match &d.samples {
         Samples::U8(v) => (8, Box::new(move |i| v[i])),
         // _to8 for uint16 using the whole type: a >> 8.
@@ -149,7 +165,7 @@ pub fn to_rgb8(d: &Decoded) -> (Vec<u8>, u8) {
             }
         }
     }
-    (out, bits)
+    Ok((out, bits))
 }
 
 /// The file, mapped: a mapping that fails and a file too big to read
@@ -346,6 +362,7 @@ pub(crate) fn plan_array(path: &Path, kind: Kind, budget: Budget) -> Result<Opti
             if let Some(got) = words("imagecodecs", codec)? {
                 return Ok(got);
             }
+            crate::work::next_reader();
         }
         let pillow = match kind {
             Kind::Pnm => pnm::read(&data, budget).map(|d| Got::Decoded(d, "PPM via Pillow".into())),
@@ -396,25 +413,25 @@ pub(crate) fn plan_array(path: &Path, kind: Kind, budget: Budget) -> Result<Opti
     header.icc = None;
     header.ppi = None;
     header.how = how;
-    Ok(Some(whole_from_decoded(header, decoded)))
+    whole_from_decoded(header, decoded).map(Some)
 }
 
 /// The plan for a picture decoded at open: `to_rgb8`, then handed over at
 /// load (Python's `{"kind": "array"}`). The header's size, bits, grey and
 /// bands come from the pixels; its profile, ppi and `how` stay as given.
-pub(crate) fn whole_from_decoded(mut header: Header, decoded: Decoded) -> (Header, Plan) {
+pub(crate) fn whole_from_decoded(mut header: Header, decoded: Decoded) -> Result<(Header, Plan), Error> {
     let decoded = match crate::rare::with_more(&mut header, decoded) {
-        Ok(plan) => return (header, plan),
+        Ok(plan) => return Ok((header, plan)),
         Err(plain) => plain,
     };
-    let (rgb, bits) = to_rgb8(&decoded);
+    let (rgb, bits) = to_rgb8(&decoded)?;
     header.width = decoded.width as u32;
     header.height = decoded.height as u32;
     header.bits = bits;
     header.grey = decoded.channels <= 2;
     header.band_h = BAND;
     let whole = Pixels { pixels: Mutex::new(Some(rgb)), warning: decoded.warning };
-    (header, Plan::Whole { decode: Box::new(whole), scratch: 0 })
+    Ok((header, Plan::Whole { decode: Box::new(whole), scratch: 0 }))
 }
 
 /// `_unreadable(kind)`'s reason (formats.py:1405-1445). HEIC's is
@@ -488,13 +505,13 @@ mod tests {
             samples: Samples::U8(vec![10, 20, 30, 255, 10, 20, 30, 0, 200, 100, 0, 128]),
             warning: None,
         };
-        let (rgb, bits) = to_rgb8(&d);
+        let (rgb, bits) = to_rgb8(&d).unwrap();
         assert_eq!(bits, 8);
         // (200*128 + 255*127 + 127)//255 = 227, (100*128 + 32385 + 127)//255 = 177, (0 + 32385 + 127)//255 = 127
         assert_eq!(rgb, vec![10, 20, 30, 255, 255, 255, 227, 177, 127]);
         let g = Decoded { width: 2, height: 1, channels: 2, samples: Samples::U8(vec![50, 255, 50, 0]), warning: None };
-        assert_eq!(to_rgb8(&g).0, vec![50, 50, 50, 255, 255, 255]);
+        assert_eq!(to_rgb8(&g).unwrap().0, vec![50, 50, 50, 255, 255, 255]);
         let w = Decoded { width: 1, height: 1, channels: 1, samples: Samples::U16(vec![0x1234]), warning: None };
-        assert_eq!(to_rgb8(&w), (vec![0x12, 0x12, 0x12], 16));
+        assert_eq!(to_rgb8(&w).unwrap(), (vec![0x12, 0x12, 0x12], 16));
     }
 }

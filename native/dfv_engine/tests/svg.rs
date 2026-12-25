@@ -185,7 +185,7 @@ fn every_drawing_is_the_one_resvg_draws() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Each drawing in each format there is, opened again (a PDF and a WBMP aren't yet).
+/// Each drawing in each format there is, opened again.
 #[test]
 fn every_drawing_is_saved_in_every_format() {
     let _text = TEXT.lock().unwrap_or_else(PoisonError::into_inner);
@@ -212,11 +212,9 @@ fn every_drawing_is_saved_in_every_format() {
                     }
                     Err(e) => panic!("{} to {}: {e:?}", file.display(), fmt.key),
                 }
-                if fmt.key != "pdf" {
-                    let saved = Store::open(&out, PLENTY).unwrap_or_else(|e| panic!("{} to {}: {e:?}", file.display(), fmt.key));
-                    let wants = if matches!(fmt.key, "ico" | "cur" | "icns") { (saved.header().width, saved.header().width) } else { (w, h) };
-                    assert_eq!((saved.header().width, saved.header().height), wants, "{} to {}", file.display(), fmt.key);
-                }
+                let saved = Store::open(&out, PLENTY).unwrap_or_else(|e| panic!("{} to {}: {e:?}", file.display(), fmt.key));
+                let wants = if matches!(fmt.key, "ico" | "cur" | "icns") { (saved.header().width, saved.header().width) } else { (w, h) };
+                assert_eq!((saved.header().width, saved.header().height), wants, "{} to {}", file.display(), fmt.key);
                 done.fetch_add(1, Ordering::Relaxed);
                 std::fs::remove_file(out).unwrap();
             });

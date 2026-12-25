@@ -186,6 +186,46 @@ fn the_keys_go_through_the_pages() {
     v.end(dir);
 }
 
+/// The photos beside the file are read ahead once, however many pages are turned.
+#[test]
+fn turning_pages_keeps_what_was_read_ahead() {
+    if super::super::super::cache::weak_pc() {
+        return; // Nothing is read ahead there.
+    }
+    let dir = folder("kept-ahead");
+    let v = Viewer::open_ahead(dir.join("2.tif"), (900, 641));
+    v.until_shown("2.tif");
+    let ahead = |v: &Viewer| {
+        v.until("both read ahead", |a| a.cache.report().entries.len() == 2);
+        v.app(|a| a.cache.report().stats)
+    };
+    let first = ahead(&v);
+    for want in [2, 3, 2, 1, 2] {
+        let turn = if want > page(&v) { Key::PageDown } else { Key::PageUp };
+        assert!(key(v.win, turn, CTRL, false));
+        // (Kept from the key on: not thrown away and read once more.)
+        assert_eq!(v.app(|a| a.cache.report().entries.len()), 2);
+        assert_eq!(page(&v), want);
+    }
+    let now = ahead(&v);
+    assert_eq!((now.made, now.drops, now.cancelled), (first.made, first.drops, first.cancelled));
+    // They are what the keys for another file show, at once, and what was turned
+    // away from is read again from its first page.
+    for (k, file) in [(Key::PageDown, "3.tif"), (Key::PageUp, "2.tif")] {
+        assert!(key(v.win, k, NONE, false));
+        v.until_shown(file);
+    }
+    assert_eq!(v.app(|a| a.cache.report().stats.hits) - first.hits, 1);
+    assert_eq!(page(&v), 1);
+    // Another file opened lets go of them.
+    v.until("read ahead", |a| !a.cache.report().entries.is_empty());
+    let path = dir.join("1.tif");
+    v.app(|a| a.open_path(path, super::super::super::opener::Trigger::Open));
+    assert!(v.app(|a| a.cache.report().entries.is_empty()));
+    v.until_shown("1.tif");
+    v.end(dir);
+}
+
 #[test]
 fn the_mouse_goes_through_the_pages() {
     let dir = folder("mouse");

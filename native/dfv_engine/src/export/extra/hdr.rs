@@ -42,7 +42,8 @@ pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
 
     let in_runs = (8..32768).contains(&w);
     let cut = Cut::new(h, w * 4);
-    write_pieces(page, out, cut.bands(), &|k, buf| {
+    let packed = if in_runs { 4 + 4 * RUNS.at_most(w) } else { 4 * w };
+    write_pieces(page, out, cut.bands(), cut.rows() * packed, &|k, buf| {
         let band = cut.band(k);
         let done = band.end;
         buf.clear();

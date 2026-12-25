@@ -27,8 +27,12 @@ use common::fixture::{self, load, Want, PLENTY};
 use common::sha256;
 use dfv_engine::{Budget, ErrorKind, Kind, Store};
 
-/// Further from Python than 2 levels, or of another size, on purpose.
-const OTHERWISE: [&str; 3] = ["avif_clap.avif", "avif_grain_420.avif", "avif_alpha_prem.avif"];
+/// Further from Python than 2 levels, of another size, or in colours that Python
+/// doesn't know of (P6-F23: those are in named_colours.rs), on purpose.
+const OTHERWISE: [&str; 8] = [
+    "avif_clap.avif", "avif_grain_420.avif", "avif_alpha_prem.avif", "avif_pq.avif", "avif_hlg.avif", "avif_p3.avif",
+    "avif_2020.avif", "avif_derived.avif",
+];
 
 fn pixels(name: &str, budget: Budget) -> Vec<u8> {
     load(&fixture::dir().join(name), budget).unwrap_or_else(|e| panic!("{name}: {e}")).1
@@ -37,7 +41,7 @@ fn pixels(name: &str, budget: Budget) -> Vec<u8> {
 #[test]
 fn every_avif_fixture_is_as_python_shows_it() {
     let list: Vec<_> = fixture::named(&["avif_"]).into_iter().filter(|(n, _)| !OTHERWISE.contains(&n.as_str())).collect();
-    assert!(list.len() >= 51, "only {} fixtures", list.len());
+    assert!(list.len() >= 46, "only {} fixtures", list.len());
     fixture::check_all(&list, Kind::Avif, |name| {
         let exact = ["avif_lossless", "avif_grey", "avif_ycgco"].iter().any(|p| name.starts_with(p));
         Want::Python { tolerance: if exact { 0 } else { 2 } }
@@ -191,6 +195,104 @@ fn damaged_copies_are_opened_or_refused() {
         println!("{opened} opened, {refused} refused");
         assert!(opened >= 40 && refused >= 100, "{opened} opened, {refused} refused");
     });
+}
+
+/// The bytes of the box `kind` whose body is `body`.
+fn boxed(kind: &[u8], body: &[u8]) -> Vec<u8> {
+    [&(8 + body.len() as u32).to_be_bytes(), kind, body].concat()
+}
+
+/// Boxes `b`, each of them but those that hold others with the body that `of` makes of it.
+fn remade(b: &[u8], of: &dyn Fn(&[u8]) -> Option<Vec<u8>>) -> Vec<u8> {
+    let (mut out, mut at) = (Vec::new(), 0);
+    while at < b.len() {
+        let len = u32::from_be_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+        let (kind, body) = (&b[at + 4..at + 8], &b[at + 8..at + len]);
+        let body = match kind {
+            b"trak" | b"mdia" | b"minf" | b"stbl" => remade(body, of),
+            _ => of(kind).unwrap_or_else(|| body.to_vec()),
+        };
+        out.extend(boxed(kind, &body));
+        at += len;
+    }
+    out
+}
+
+/// A track may name the same bytes over and over, and a file may hold many tracks: whether
+/// the still picture is one of the frames is asked with no more work than the file is long.
+#[test]
+fn frames_over_the_same_bytes_do_not_hold_up_the_open() {
+    let words = |n: &[u32]| n.iter().flat_map(|n| n.to_be_bytes()).collect::<Vec<u8>>();
+    let place = |d: &[u8], kind: &[u8]| d.windows(4).position(|w| w == kind).unwrap();
+    // The file with another `moov` behind it, and `tail` behind that; the old one is skipped.
+    let with = |d: &[u8], brand: &[u8], moov: Vec<u8>, tail: &[u8]| {
+        let mut new = [d, &boxed(b"moov", &moov), &boxed(b"mdat", tail)].concat();
+        let old = place(d, b"moov");
+        new[old..old + 4].copy_from_slice(b"free");
+        new[8..12].copy_from_slice(brand);
+        new
+    };
+    let inside = |d: &[u8]| {
+        let at = place(d, b"moov");
+        d[at + 4..at - 4 + u32::from_be_bytes(d[at - 4..at].try_into().unwrap()) as usize].to_vec()
+    };
+    let mut files = Vec::new();
+
+    // A long still picture, and 700,000 frames that are all the same other one: its last byte is another.
+    let mut d = fs::read(fixture::dir().join("moving_beside.avif")).unwrap();
+    let (stsz, stco) = (place(&d, b"stsz") + 16, place(&d, b"stco") + 12);
+    let still = [&d[stco..stco + 4], &d[stsz..stsz + 4]].concat();
+    let [from, len] = [0, 4].map(|k| u32::from_be_bytes(still[k..k + 4].try_into().unwrap()) as usize);
+    let (n, long) = (700_000, 2_000_000);
+    let mut data = d[from..from + len].to_vec();
+    data.resize(long, 0);
+    let mut other = data.clone();
+    other[long - 1] = 1;
+    // (All but the places is as long as it will be.)
+    let tables = |at: u32| {
+        remade(&inside(&fs::read(fixture::dir().join("moving_beside.avif")).unwrap()), &|kind| match kind {
+            b"stsz" => Some(words(&[0, long as u32, n])),
+            b"stsc" => Some(words(&[0, 1, 1, 1, 1])),
+            b"stco" => Some([words(&[0, n]), at.to_be_bytes().repeat(n as usize)].concat()),
+            b"stts" => Some(words(&[0, 1, n, 10])),
+            _ => None,
+        })
+    };
+    let behind = (d.len() + 8 + tables(0).len() + 8) as u32;
+    let meta = place(&d, b"meta");
+    let iloc = meta + d[meta..].windows(8).position(|w| w == still).expect("the still picture is the first frame's data");
+    d[iloc..iloc + 8].copy_from_slice(&words(&[behind, long as u32]));
+    let moov = tables(behind + long as u32);
+    let tail = [data, other].concat();
+    files.extend([b"avif", b"avis"].map(|brand| with(&d, brand, moov.clone(), &tail)));
+
+    // A thousand tracks more, each with a frame for every byte of the file.
+    let d = fs::read(fixture::dir().join("moving_still.avif")).unwrap();
+    let (long, behind) = (3_000_000, d.len() as u32);
+    let moov = inside(&d);
+    let one = remade(&moov, &|kind| match kind {
+        b"stsz" => Some(words(&[0, 1, long])),
+        b"stsc" => Some(words(&[0, 1, 1, long, 1])),
+        b"stco" => Some(words(&[0, 1, behind])),
+        b"stts" => Some(words(&[0, 1, long, 10])),
+        _ => None,
+    });
+    let trak = place(&one, b"trak") - 4;
+    files.push(with(&d, b"avis", [moov, one[trak..].repeat(1000)].concat(), &vec![0; long as usize]));
+
+    for (k, file) in files.into_iter().enumerate() {
+        let path = scratch(&format!("same_bytes_{k}.avif"));
+        fs::write(&path, &file).unwrap();
+        drop(file);
+        in_time(1, &format!("file {k}"), move || {
+            let began = Instant::now();
+            let store = Store::open(&path, PLENTY).unwrap();
+            println!("file {k}: {:?}", began.elapsed());
+            assert!(store.header().apart == Some(dfv_engine::store::Beside::Still) || k == 0, "file {k}");
+            drop(store);
+            fs::remove_file(&path).unwrap();
+        });
+    }
 }
 
 #[test]

@@ -36,6 +36,7 @@ pub mod jpeg;
 pub mod jxl;
 pub mod lzw;
 mod made;
+pub mod pages;
 mod parts;
 pub mod piece;
 pub mod png;
@@ -64,8 +65,10 @@ use crate::paths::{dirname, long_path};
 use crate::sink::Frame;
 use crate::sizeless;
 use crate::sniff::Kind;
-use crate::store::{Header, Status, Store};
+use crate::store::{Beside, Header, Status, Store};
+use crate::sys::spare;
 use crate::text::round_half_even;
+use crate::work::{may_be_memory, with_threads};
 use crate::{messages, sane_ppi, RAM_SHARE};
 
 pub use colour_plan::Colour;
@@ -140,6 +143,8 @@ pub struct Request {
     pub progress: Option<Arc<Progress>>,
     /// Have libwebp refuse the picture (`--test-webp-refuse`).
     pub webp_refuse: bool,
+    /// It becomes a page of this file (`pages` sets it).
+    pub into: Option<pages::Into>,
 }
 
 impl Request {
@@ -169,6 +174,7 @@ impl Request {
             remove: Remove::default(),
             progress: None,
             webp_refuse: false,
+            into: None,
         }
     }
 
@@ -273,6 +279,8 @@ pub struct Saved {
     pub format: &'static str,
     /// What the file doesn't have of the picture, for whoever is to be told.
     pub lost: Vec<Lost>,
+    /// How many pictures are in it: an animation's frames, or pages.
+    pub pictures: u32,
     pub phases: Phases,
 }
 
@@ -296,6 +304,24 @@ pub enum Refusal {
 
 fn cancelled(cancel: &AtomicI32) -> bool {
     cancel.load(Ordering::Acquire) != 0
+}
+
+/// `save`, which stops when `cancel` isn't 0: in words when it was stopped
+/// because the memory ran out (`sys::spare`).
+pub fn or_no_memory<T>(cancel: &AtomicI32, save: impl FnOnce() -> Result<T, Refusal>) -> Result<T, Refusal> {
+    let (work, before) = (spare::Work::on(cancel), spare::times());
+    let no_memory = || Err(Refusal::Words(Error::memory(messages::NO_MEMORY_SAVE)));
+    match with_threads(save).unwrap_or_else(no_memory) {
+        Err(Refusal::Load(e)) if may_be_memory(&e, before) => Err(Refusal::Load(Error::memory(messages::NO_MEMORY_READ))),
+        Err(Refusal::Words(e)) if may_be_memory(&e, before) => no_memory(),
+        Err(Refusal::Cancelled) if work.starved() => no_memory(),
+        saved => saved,
+    }
+}
+
+/// Whether nothing was saved for want of memory.
+fn is_memory(refusal: &Refusal) -> bool {
+    matches!(refusal, Refusal::Load(e) | Refusal::Words(e) if e.kind == ErrorKind::Memory)
 }
 
 fn ms_since(t: Instant) -> f64 {
@@ -425,7 +451,7 @@ fn dump(path: &Path, v: &View) -> Result<(), Refusal> {
 struct Job<'a> {
     req: &'a Request,
     out: &'a Path,
-    part: PathBuf,
+    part: Part,
     out_w: u32,
     out_h: u32,
     ppi: f64,
@@ -445,6 +471,26 @@ struct Job<'a> {
     phases: Phases,
 }
 
+/// The `.part` file of a save, which none of its ends leaves: whoever writes it
+/// takes it away when that fails, and this when it unwinds.
+struct Part(PathBuf);
+
+impl std::ops::Deref for Part {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            target::remove(self);
+        }
+    }
+}
+
 impl<'a> Job<'a> {
     fn new(store: &Store, req: &'a Request, out: &'a Path, s: &Steps<'a>, cancel: &'a AtomicI32) -> Job<'a> {
         let started = Instant::now();
@@ -461,7 +507,7 @@ impl<'a> Job<'a> {
             details,
             req,
             out,
-            part: s.part.clone(),
+            part: Part(s.part.clone()),
             out_w: s.out_w,
             out_h: s.out_h,
             quality: req.quality(),
@@ -502,7 +548,10 @@ impl<'a> Job<'a> {
             cancel: self.cancel,
             rows_done: &|rows| told(rows as f64 / high),
         };
-        let r = extra::save(&self.part, key, &page);
+        let r = match &self.req.into {
+            Some(into) => into.page(&page),
+            None => extra::save(&self.part, key, &page),
+        };
         if key == "jxr" && r.is_ok() && self.embed.is_some() && !extra::jxr::tagged(&self.part) {
             self.note = extra::jxr::words_without_profile(&self.note, false);
         }
@@ -537,6 +586,10 @@ impl<'a> Job<'a> {
                 self.phases.count_start = times.count_start;
                 r.map(drop)
             }
+            "tiff" if self.req.into.is_some() => {
+                let into = self.req.into.as_ref().expect("asked just now");
+                into.tiff(rows, self.embed, self.ppi, &self.details.meta, self.threads, self.cancel, told)
+            }
             "tiff" => {
                 let meta = &self.details.meta;
                 let options = tiff::options(rows.width(), rows.height(), self.req.bigtiff_from, meta, rows.shape());
@@ -570,7 +623,7 @@ impl<'a> Job<'a> {
             target::remove(&self.part);
             return Err(extra::io_refusal(e));
         }
-        let at = if self.req.part.is_some() {
+        let at: &Path = if self.req.part.is_some() {
             &self.part
         } else {
             let t = Instant::now();
@@ -598,6 +651,7 @@ impl<'a> Job<'a> {
             from_ram: matches!(self.phases.road, Road::Memory | Road::Rich),
             format: self.req.fmt.label,
             lost: self.lost,
+            pictures: 1,
             phases: self.phases,
         })
     }
@@ -676,7 +730,7 @@ fn steps<'a>(h: &'a Header, req: &Request, out: &Path, ram: Option<u64>, reading
     let ppi = req.ppi.unwrap_or_else(|| h.ppi.and_then(sane_ppi).unwrap_or(96.0));
 
     // 6. Colour.
-    let plan = colour_plan(icc, req.colour, spec, h.grey, lossless).map_err(Refusal::Words)?;
+    let plan = colour_plan(icc, req.colour, spec, h.grey, lossless).map_err(unsaved)?;
     let embed: Option<&[u8]> = match plan.embed {
         Embed::Nothing => None,
         Embed::Srgb => Some(srgb_profile_bytes()),
@@ -706,6 +760,10 @@ fn steps<'a>(h: &'a Header, req: &Request, out: &Path, ram: Option<u64>, reading
 /// its pixels, whichever is the shortest way there. For one that is too big for
 /// the memory it is opened with `Store::open_to_save`.
 pub fn save(store: &Arc<Store>, req: &Request, out: &Path, cancel: &AtomicI32) -> Result<Saved, Refusal> {
+    or_no_memory(cancel, || save_opened(store, req, out, cancel))
+}
+
+fn save_opened(store: &Arc<Store>, req: &Request, out: &Path, cancel: &AtomicI32) -> Result<Saved, Refusal> {
     written(req.fmt)?;
     let h = store.header();
     keeps_pictures(h, req, out, cancel)?;
@@ -726,17 +784,34 @@ pub fn save(store: &Arc<Store>, req: &Request, out: &Path, cancel: &AtomicI32) -
     whole_or_by_parts(store, req, out, cancel).map(|saved| rich::told_why(saved, h, req, short))
 }
 
+/// Whether the disk has room for the file `out` too, once the scratch file of the
+/// picture is there: a quarter of its pixels, more than JPEGs of photos take.
+fn room_beside(h: &Header, out: &Path) -> bool {
+    let pixels = h.width as u64 * h.height as u64 * 3;
+    // (Windows sets the scratch file's room aside at once, the others as it fills.)
+    let need = pixels / 4 + if cfg!(windows) { 0 } else { pixels };
+    crate::sys::disk_left(&dirname(&long_path(out))).is_none_or(|left| left >= need)
+}
+
 /// `save` on the plain road.
 fn whole_or_by_parts(store: &Arc<Store>, req: &Request, out: &Path, cancel: &AtomicI32) -> Result<Saved, Refusal> {
     let h = store.header();
-    if store.on_disk() || reduced::small_part(h, req) {
+    // (A frame that is the file itself won't do when another takes its place.)
+    let over = store.on_disk() && target::same_file(out, &h.path);
+    // A JPEG's writer goes over the picture twice, first for its tables: from a scratch
+    // file, where that takes less time than its rows do again, and if there is room.
+    let twice = req.fmt.key == "jpeg" && req.out_size.is_none() && is_level(req.angle);
+    let spilled = store.on_disk() && twice && store.dear() && !reduced::small_part(h, req);
+    let frame = if spilled { store.frame_to_save(over).ok().filter(|_| room_beside(h, out)) } else { None };
+    if frame.is_none() && (store.on_disk() || reduced::small_part(h, req)) {
         if let Some(saved) = reduced::by_parts(store, req, out, cancel) {
             return saved;
         }
     }
-    // (A frame that is the file itself won't do when another takes its place.)
-    let over = store.on_disk() && target::same_file(out, &h.path);
-    let frame = Arc::new(store.frame_to_save(over).map_err(Refusal::Load)?);
+    let frame = Arc::new(match frame {
+        Some(frame) => frame,
+        None => store.frame_to_save(over).map_err(Refusal::Load)?,
+    });
     let loading = Arc::clone(store).start(Arc::clone(&frame));
     let saved = plain(store, &frame, req, out, cancel);
     let _ = loading.join();
@@ -775,21 +850,40 @@ const ONLY_THE_FIRST: &str = "The file holds several pictures (pages, or an anim
 /// The same of a TIFF's further directories that are no pages.
 const NOT_THE_REST: &str = "The file holds another picture beside this one (a mask, or a small second picture), and it \
     would be lost. Save under another name, or in another folder.";
+/// The same of a PDF that is no photo, or has more than that.
+const NOT_THE_TEXT: &str = "Only a picture of the page would be saved, and the text, drawings, links and notes in the PDF \
+    would be lost. Save under another name, or in another folder.";
+
+/// The same of an animation beside a picture that is none of its frames.
+const NOT_THE_FILM: &str = "The file holds an animation beside this picture, and it would be lost. Save under another \
+    name, or in another folder.";
+/// And of a still picture that is none of the animation's frames.
+const NOT_THE_STILL: &str = "The file holds a still picture beside its animation, and it would be lost. Save under another \
+    name, or in another folder.";
+/// The same of what may lie behind the page after which a TIFF is damaged.
+const NOT_THE_DAMAGED: &str = "The file is damaged after its last page that can be read. There may be others behind that, and they \
+    would be lost. Save under another name, or in another folder.";
+
+/// Which of the two it is of the TIFF `file`.
+fn not_the_rest(file: &Path) -> &'static str {
+    if pages::places(file).1 { NOT_THE_DAMAGED } else { NOT_THE_REST }
+}
 
 /// Whether saving as `out` would replace the very file that was opened, and that
 /// holds more pictures than the one saved.
 fn loses_pictures(h: &Header, req: &Request, out: &Path) -> bool {
     use crate::small::{nsgif, webp};
-    if !matches!(h.kind, Kind::Tiff | Kind::Png | Kind::Apng | Kind::JpegXl | Kind::Avif | Kind::Webp | Kind::Gif) || !target::same_file(out, &h.file) {
+    if !matches!(h.kind, Kind::Pdf | Kind::Tiff | Kind::Png | Kind::Apng | Kind::JpegXl | Kind::Avif | Kind::Webp | Kind::Gif) || !target::same_file(out, &h.file) {
         return false;
     }
     let holds = |more: fn(&[u8]) -> bool| {
         Mapped::open(&h.file, req.ram.unwrap_or_else(ram_for_an_open), "picture").is_ok_and(|data| more(&data))
     };
     match h.kind {
+        Kind::Pdf => h.drawn || h.beside || h.pages > 1,
         Kind::Tiff => crate::tiff::pages::others(&h.file, h.asked.page),
         Kind::JpegXl => holds(crate::jxl::animated),
-        Kind::Avif => h.moves,
+        Kind::Avif => h.moves || h.apart.is_some(),
         Kind::Webp => holds(|data| webp::demux(data).is_some_and(|d| d.animated)),
         Kind::Gif => holds(|data| nsgif::scan(data).count > 1),
         _ => holds(crate::png::apng::several),
@@ -798,7 +892,8 @@ fn loses_pictures(h: &Header, req: &Request, out: &Path) -> bool {
 
 /// The refusal of that.
 fn keeps_pictures(h: &Header, req: &Request, out: &Path, cancel: &AtomicI32) -> Result<(), Refusal> {
-    if !loses_pictures(h, req, out) {
+    // (Of a page `pages` has asked.)
+    if req.into.is_some() || !loses_pictures(h, req, out) {
         return Ok(());
     }
     let pages = match h.more_pages {
@@ -806,7 +901,10 @@ fn keeps_pictures(h: &Header, req: &Request, out: &Path, cancel: &AtomicI32) -> 
         false => Count { pages: h.pages, more: false },
     };
     let words = match (pages.pages, h.kind) {
-        (1, Kind::Tiff) => NOT_THE_REST.to_string(),
+        (1, Kind::Tiff) => not_the_rest(&h.file).to_string(),
+        (1, _) if !h.moves && h.apart == Some(Beside::Film) => NOT_THE_FILM.to_string(),
+        (1, _) if !h.moves && h.apart == Some(Beside::Still) => NOT_THE_STILL.to_string(),
+        (1, Kind::Pdf) => NOT_THE_TEXT.to_string(),
         (1, _) => ONLY_THE_FIRST.to_string(),
         _ => format!("The file has {pages} pages, and only one would be kept. Save under another name, or in another folder."),
     };
@@ -818,6 +916,10 @@ fn keeps_pictures(h: &Header, req: &Request, out: &Path, cancel: &AtomicI32) -> 
 /// (what `follow` takes, on the shortest road, §6) encodes while it runs.
 /// One that `store` holds reduced is read again from its file.
 pub fn export(store: &Store, frame: &Frame, req: &Request, out: &Path, cancel: &AtomicI32) -> Result<Saved, Refusal> {
+    or_no_memory(cancel, || save_loaded(store, frame, req, out, cancel))
+}
+
+fn save_loaded(store: &Store, frame: &Frame, req: &Request, out: &Path, cancel: &AtomicI32) -> Result<Saved, Refusal> {
     // 1. The format (the parser has checked the key).
     written(req.fmt)?;
     let h = store.header();
@@ -886,10 +988,15 @@ fn plain(store: &Store, frame: &Frame, req: &Request, out: &Path, cancel: &Atomi
     job.finish(resampler)
 }
 
+/// Why a save can't be: a colour profile there was no memory for is said of the save.
+fn unsaved(e: Error) -> Refusal {
+    Refusal::Words(if e.kind == ErrorKind::Memory { Error::memory(messages::NO_MEMORY_SAVE) } else { e })
+}
+
 /// `_converted_to_srgb`'s conversion: the engine's port of LittleCMS.
 /// (`colour_plan` said that there is one.)
 fn conversion(icc: Option<&[u8]>, grey: bool) -> Result<crate::colour::ToSrgb, Refusal> {
-    let to = crate::colour::plan_saving(icc, grey).map_err(Refusal::Words)?;
+    let to = crate::colour::plan_saving(icc, grey).map_err(unsaved)?;
     to.ok_or_else(|| Refusal::Words(Error::internal("the colours need converting, and need none")))
 }
 
@@ -908,9 +1015,18 @@ impl Job<'_> {
             return Ok(false);
         }
         // (Its pixels are here: they are saved when the file is another by now.)
-        let Some(jpeg) = store.file_again() else { return Ok(false) };
+        let refused = spare::times();
+        let Some(jpeg) = store.file_again() else {
+            let no_memory = spare::times() != refused;
+            return if no_memory { Err(Refusal::Words(Error::memory(messages::NO_MEMORY_SAVE))) } else { Ok(false) };
+        };
         let t = Instant::now();
-        match extra::pdf::of_jpeg(&self.part, &jpeg, h.turn, self.ppi, req.colour == Colour::Srgb)? {
+        let srgb = req.colour == Colour::Srgb;
+        let taken = match &req.into {
+            Some(into) => into.jpeg(&jpeg, h.turn, self.ppi, srgb, self.cancel),
+            None => extra::pdf::of_jpeg(&self.part, &jpeg, h.turn, self.ppi, srgb),
+        };
+        match taken? {
             false => Ok(false),
             true => {
                 self.phases.encode_ms = Some(ms_since(t));

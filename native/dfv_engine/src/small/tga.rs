@@ -185,7 +185,7 @@ pub(crate) fn decode(src: &[u8], info: &Info) -> Result<Vec<u8>, Refused> {
             }
         }
     }
-    let mut dst = vec![0u8; npixels * samples];
+    let mut dst = crate::room::filled(npixels * samples)?;
     if !info.rle {
         let s = &src[info.pixel_offset..];
         for n in 0..npixels {
@@ -254,7 +254,7 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
         let clear = pixels.chunks_exact(channels).all(|p| p[channels - 1] == 0);
         if info.alpha_bits == 0 || clear {
             // The header says those bits are unused, or every one is clear: not transparency.
-            pixels = pixels.chunks_exact(channels).flat_map(|p| p[..channels - 1].to_vec()).collect();
+            super::keep_channels(&mut pixels, channels, channels - 1);
             channels -= 1;
         }
     }

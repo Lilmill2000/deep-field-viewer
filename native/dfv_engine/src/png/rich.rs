@@ -46,7 +46,7 @@ pub(crate) fn read(path: &Path, kind: Kind, budget: Budget, cancel: &AtomicI32) 
             apng::Reader::Libvips { .. } => None,
         };
         if let Some(drop) = drop {
-            data = Mapped::from_vec(apng::without(&data, &drop));
+            data = Mapped::from_vec(apng::without(&data, &drop)?);
         }
     }
     let Some(more) = api::png_more(&data).map_err(said)? else { return Ok(None) };

@@ -132,11 +132,19 @@ impl Mapped {
     /// the file changes the pixels shown, and one that puts a new file in its
     /// place doesn't. A file under `SMALL` comes read into memory.
     pub fn open_view(file: &Path) -> Option<Mapped> {
+        Mapped::open_kept(file, false)
+    }
+
+    /// `open_view`; `renamed`: the file may be given another name meanwhile, or none. (By
+    /// that a save over it finds out beforehand whether it may; it lets go of this first.)
+    pub(crate) fn open_kept(file: &Path, #[cfg_attr(not(windows), allow(unused))] renamed: bool) -> Option<Mapped> {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
             const FILE_SHARE_READ: u32 = 0x1;
-            let fh = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(file).ok()?;
+            const FILE_SHARE_DELETE: u32 = 0x4;
+            let share = if renamed { FILE_SHARE_READ | FILE_SHARE_DELETE } else { FILE_SHARE_READ };
+            let fh = std::fs::OpenOptions::new().read(true).share_mode(share).open(file).ok()?;
             let size = fh.metadata().ok()?.len();
             if size == 0 {
                 return None;

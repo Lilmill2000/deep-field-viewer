@@ -39,9 +39,11 @@ use crate::jpeg::segments::JpegPlan;
 use crate::jpeg::whole::{self, WholeJpeg};
 use crate::mapped::Mapped;
 use crate::messages;
+use crate::room;
 use crate::sink::{RowSink, Upright};
 use crate::sniff::Kind;
 use crate::store::{Header, Outcome, Plan, Store};
+use crate::sys::spare;
 use crate::work::{run_tasks, run_tasks_in, spread_order};
 use crate::BAND;
 
@@ -102,7 +104,7 @@ pub(crate) fn plan_parallel(path: &Path, kind: Kind, budget: Budget) -> Result<O
         return Ok(None);
     }
     let (header, data, jpeg) = whole::read(path, budget)?;
-    plan_parallel_from(header, data, jpeg)
+    plan_parallel_from(header, data, &jpeg)
 }
 
 /// `plan_parallel` on a file already mapped and walked (also a JPEG inside
@@ -110,7 +112,7 @@ pub(crate) fn plan_parallel(path: &Path, kind: Kind, budget: Budget) -> Result<O
 pub(crate) fn plan_parallel_from(
     header: Header,
     data: Arc<Mapped>,
-    jpeg: Result<crate::jpeg::segments::JpegHeader, crate::jpeg::segments::WalkError>,
+    jpeg: &Result<crate::jpeg::segments::JpegHeader, crate::jpeg::segments::WalkError>,
 ) -> Result<Option<(Header, Plan)>, Error> {
     let Ok(jpeg) = jpeg else { return Ok(None) };
     let plan = match &jpeg.plan {
@@ -119,7 +121,7 @@ pub(crate) fn plan_parallel_from(
     };
     // libvips still reads the header, as for any JPEG (`_plan_vips`): the
     // size, the turn, the profile and the resolution come from there.
-    let (mut header, whole) = whole::prepare(header, data.clone(), &jpeg)?;
+    let (mut header, whole) = whole::prepare(header, data.clone(), jpeg)?;
     let turn = header.turn;
     if header.stored_size() != (plan.width, plan.height) {
         // The whole-file reader sees another picture in the file: it reads it.
@@ -184,11 +186,11 @@ struct Chunk {
 /// chunk). In scan data `FF` is followed by `00` (a stuffed byte), a
 /// restart marker or more `FF` (fill); anything else ends the scan. At most
 /// `cap` markers are kept.
-fn scan_chunk(buf: &[u8], lo: usize, cap: usize) -> Chunk {
+fn scan_chunk(buf: &[u8], lo: usize, cap: usize) -> Result<Chunk, Error> {
     let hi = buf.len().min(lo.saturating_add(SCAN_CHUNK + 1));
     let mut out = Chunk::default();
     if hi <= lo + 1 {
-        return out;
+        return Ok(out);
     }
     let last = hi - 1; // an FF here has its follower at `last`
     let mut p = lo;
@@ -203,8 +205,9 @@ fn scan_chunk(buf: &[u8], lo: usize, cap: usize) -> Chunk {
                 out.many = true;
                 out.marks.clear();
                 out.numbers.clear();
-                return out;
+                return Ok(out);
             }
+            room::more(&mut out.marks, 1)?;
             out.marks.push(at);
             out.numbers.push(after);
             p = at + 2;
@@ -213,7 +216,7 @@ fn scan_chunk(buf: &[u8], lo: usize, cap: usize) -> Chunk {
             break;
         }
     }
-    out
+    Ok(out)
 }
 
 /// The markers of the scan, in file order (`_find_markers`,
@@ -245,7 +248,7 @@ fn find_markers(plan: &JpegPlan, buf: &[u8], workers: usize, cancel: &AtomicI32)
         if lo > stop.load(Ordering::Acquire) {
             return Ok(()); // past the scan's end: nothing here is image data
         }
-        let chunk = scan_chunk(buf, lo, cap);
+        let chunk = scan_chunk(buf, lo, cap)?;
         if let Some(end) = chunk.end {
             stop.fetch_min(end, Ordering::AcqRel);
         }
@@ -259,6 +262,8 @@ fn find_markers(plan: &JpegPlan, buf: &[u8], workers: usize, cancel: &AtomicI32)
             out.many = true;
             break;
         }
+        room::more(&mut out.marks, chunk.marks.len())?;
+        room::more(&mut out.numbers, chunk.numbers.len())?;
         out.marks.extend_from_slice(&chunk.marks);
         out.numbers.extend_from_slice(&chunk.numbers);
         if out.marks.len() > cap {
@@ -291,10 +296,10 @@ pub fn locate(plan: &JpegPlan, data: &[u8], workers: usize, cancel: &AtomicI32) 
     if m.marks.len() as u64 != plan.intervals - 1 || data.get(end + 1) != Some(&0xD9) || !in_order {
         return Ok(None);
     }
-    let mut starts = Vec::with_capacity(m.marks.len() + 1);
-    starts.push(plan.scan);
-    starts.extend(m.marks.iter().map(|&at| at + 2));
+    let from = std::iter::once(plan.scan).chain(m.marks.iter().map(|&at| at + 2));
+    let starts = room::collected(m.marks.len() + 1, from)?;
     let mut ends = m.marks;
+    room::more(&mut ends, 1)?;
     ends.push(end);
     Ok(Some(Located { height: plan.height, intervals: plan.intervals, mcus: plan.mcus, starts, ends }))
 }
@@ -324,14 +329,15 @@ pub fn locate_part(plan: &JpegPlan, data: &[u8], workers: usize, cancel: &Atomic
     if rows < 1 {
         return Ok(None);
     }
-    let mut ends = m.marks[..count].to_vec();
+    let mut ends = m.marks;
+    ends.truncate(count);
     if whole > count {
+        room::more(&mut ends, 1)?;
         ends.push(m.end.expect("counted"));
     }
     ends.truncate(intervals);
-    let mut starts = Vec::with_capacity(ends.len());
-    starts.push(plan.scan);
-    starts.extend(ends[..ends.len() - 1].iter().map(|&at| at + 2));
+    let from = std::iter::once(plan.scan).chain(ends[..ends.len() - 1].iter().map(|&at| at + 2));
+    let starts = room::collected(ends.len(), from)?;
     let mcus = plan.mcus.min(intervals as u64 * plan.restart as u64);
     Ok(Some(Located { height: rows, intervals: intervals as u64, mcus, starts, ends }))
 }
@@ -526,6 +532,7 @@ fn whole_road(store: &Store, p: &ParallelJpeg, sink: &dyn RowSink) -> Result<Out
     if status.cancelled() {
         return Err(Error::cancelled());
     }
+    let refused = spare::times();
     #[cfg(test)]
     let tried = match &p.whole_fails {
         Some(e) => Err(e.clone()),
@@ -536,7 +543,8 @@ fn whole_road(store: &Store, p: &ParallelJpeg, sink: &dyn RowSink) -> Result<Out
     let why = match tried {
         Ok(outcome) => return Ok(Outcome { how: whole::HOW.to_string(), ..outcome }),
         // zune gave up (its words made `_damaged`'s error): the runs at the top may still be had.
-        Err(e) if matches!(e.kind, ErrorKind::Damaged | ErrorKind::Unreadable) => e,
+        // (Not when it gave up for want of memory.)
+        Err(e) if matches!(e.kind, ErrorKind::Damaged | ErrorKind::Unreadable) && spare::times() == refused => e,
         Err(e) => return Err(e),
     };
     start_again(store, sink);
@@ -651,7 +659,10 @@ fn decode_part(store: &Store, p: &ParallelJpeg, part: &Located, sink: &dyn RowSi
     let tasks = good.div_ceil(step) as usize;
     let run = |target: &dyn RowSink, y0: u32, y1: u32| -> Result<(), Error> {
         into_sink(target, row, y0, y1, |out, stride| {
-            if decode_rows(plan, part, data, y0, y1, out, stride).is_err() {
+            if let Err(e) = decode_rows(plan, part, data, y0, y1, out, stride) {
+                if e.kind == ErrorKind::Memory {
+                    return Err(e);
+                }
                 for i in 0..(y1 - y0) as usize {
                     out[i * stride..i * stride + row].fill(0);
                 }
@@ -667,7 +678,7 @@ fn decode_part(store: &Store, p: &ParallelJpeg, part: &Located, sink: &dyn RowSi
         })?;
         if sink.as_frame().is_none() {
             // A Frame's rows below are black already; any other sink is given them.
-            let zeros = vec![0u8; step as usize * row];
+            let zeros = crate::room::filled(step as usize * row)?;
             let mut y0 = good;
             while y0 < sh {
                 let y1 = sh.min(y0 + step);

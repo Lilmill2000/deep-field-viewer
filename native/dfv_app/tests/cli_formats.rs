@@ -76,8 +76,12 @@ fn the_json_is_the_tables() {
             let there = export::places(key);
             let details = [(there.exif, "exif"), (there.xmp, "xmp"), (there.iptc, "iptc")];
             assert_eq!(words(s.at("details")), details.iter().filter(|d| d.0).map(|d| d.1).collect::<Vec<_>>(), "{key}");
-            // (F15 has the others saved, and the words for them.)
-            assert_eq!((keeps.several, s.at("several").str()), (Several::First, Some("first")), "{key}");
+            let several = match *key {
+                "gif" | "webp" | "png" => (Several::Animation, Some("animation")),
+                "tiff" | "pdf" => (Several::Pages, Some("pages")),
+                _ => (Several::First, Some("first")),
+            };
+            assert_eq!((keeps.several, s.at("several").str()), several, "{key}");
             // Its names are the kind's, and are saved in this format.
             let exts = words(s.at("extensions"));
             assert!(exts[0] == format.ext || k.key == "apng", "{key}");

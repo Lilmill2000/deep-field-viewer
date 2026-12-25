@@ -30,6 +30,7 @@ use super::Pixels;
 use crate::error::{Error, ErrorKind};
 use crate::export::Refusal;
 use crate::rich::Samples;
+use crate::room;
 use crate::work::run_tasks;
 
 /// Different colours that are counted exactly.
@@ -141,10 +142,7 @@ pub fn each(n: usize, threads: usize, cancel: &AtomicI32, task: &(dyn Fn(usize) 
 /// `n` bytes. Asked for first, so that too little memory is a message and not
 /// the end of the program.
 fn room(n: usize) -> Result<Vec<u8>, Refusal> {
-    Vec::<u8>::new()
-        .try_reserve_exact(n)
-        .map_err(|_| Refusal::Words(Error::memory("There is not enough free memory to save this picture.")))?;
-    Ok(vec![0; n])
+    room::filled(n).map_err(Refusal::Words)
 }
 
 pub fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -288,6 +286,7 @@ impl Counted {
                 }
             }
             let mut found = lock(&found);
+            room::more(&mut found, mine.len)?;
             for (c, n) in mine.slots {
                 if c != 0 {
                     found.push((c as u64 - 1) << PIXELS | n as u64);
@@ -298,8 +297,13 @@ impl Counted {
         if many.into_inner() {
             return Ok(false);
         }
+        self.add_up();
+        Ok(self.exact.len() <= MANY)
+    }
+
+    /// Of one colour in `exact`, the pixels are added up.
+    fn add_up(&mut self) {
         self.exact.sort_unstable();
-        // (Of one colour, the pixels are added up.)
         self.exact.dedup_by(|b, a| {
             let same = *a >> PIXELS == *b >> PIXELS;
             if same {
@@ -308,35 +312,35 @@ impl Counted {
             same
         });
         self.clear = self.exact.last().is_some_and(|&e| entry(e).0 == NOTHING);
-        Ok(self.exact.len() <= MANY)
     }
 
     /// Count a sample of the picture into the grid.
     fn sampled(&mut self, image: &Image, threads: usize, cancel: &AtomicI32) -> Result<(), Refusal> {
         let apart = (image.w * image.h / SAMPLES).max(1);
-        let grid = self.grid.get_or_insert_with(|| {
+        if self.grid.is_none() {
             let mut seen = [[0f32; 256]; 3];
             for y in (0..image.h).step_by(4) {
                 for c in image.some(y, 4 * apart) {
                     note(&mut seen, c, 1.0);
                 }
             }
-            let mut grid = Grid { steps: Box::new(steps(&seen)), cells: vec![[0; 4]; STEPS.pow(3)] };
+            let mut grid = Grid { steps: Box::new(steps(&seen)), cells: room::filled(STEPS.pow(3)).map_err(Refusal::Words)? };
             // What was counted exactly, as if it had been sampled too.
             for (c, n) in self.exact.iter().map(|&e| entry(e)).filter(|e| e.0 != NOTHING) {
                 let (c, n) = (colour(c), n.div_ceil(apart as u64));
                 let [r, g, b] = c.map(|v| n * v as u64);
                 add(&mut grid.cells[cell(&grid.steps, c)], [n, r, g, b]);
             }
-            grid
-        });
+            self.grid = Some(grid);
+        }
+        let grid = self.grid.as_mut().expect("made just now");
         self.exact = Vec::new();
         // A table of its own (4 MB) for each of a few threads.
         let parts = (image.w * image.h / apart >> 20).clamp(1, threads.clamp(1, 3));
         let (steps, cells) = (&grid.steps, Mutex::new(&mut grid.cells));
         let clear = AtomicBool::new(self.clear);
         each(parts, parts, cancel, &|i| {
-            let mut mine = vec![[0u32; 4]; STEPS.pow(3)];
+            let mut mine = room::filled::<[u32; 4]>(STEPS.pow(3))?;
             for y in image.h * i / parts..image.h * (i + 1) / parts {
                 if cancel.load(Ordering::Relaxed) != 0 {
                     return Err(Error::cancelled());
@@ -360,6 +364,42 @@ impl Counted {
         Ok(())
     }
 
+    /// How many colours there are, "nothing drawn" included, while they are few
+    /// enough to be counted exactly.
+    pub fn colours(&self) -> Option<usize> {
+        self.grid.is_none().then_some(self.exact.len())
+    }
+
+    /// `other`'s colours too, if there are at most 256 in all then; else nothing changes.
+    pub fn joined(&mut self, other: &Counted) -> bool {
+        if other.colours().is_none_or(|n| n > 256) || self.grid.is_some() {
+            return false;
+        }
+        let before = self.exact.clone();
+        self.exact.extend(&other.exact);
+        self.add_up();
+        let few = self.exact.len() <= 256;
+        if !few {
+            self.exact = before;
+            self.add_up();
+        }
+        few
+    }
+
+    /// Whether `all` has every colour.
+    pub fn within(&self, all: &Counted) -> bool {
+        let has = |&e: &u64| all.exact.binary_search_by_key(&entry(e).0, |&e| entry(e).0).is_ok();
+        self.grid.is_none() && all.grid.is_none() && self.exact.iter().all(has)
+    }
+
+    /// The palette is to have "nothing drawn" also when no pixel is that.
+    pub fn with_nothing(&mut self) {
+        if !self.clear && self.colours() != Some(256) {
+            self.exact.extend(self.grid.is_none().then_some((NOTHING as u64) << PIXELS | 1));
+            self.clear = true;
+        }
+    }
+
     /// The palette: at most `colours` (2 to 256), "nothing drawn" included.
     pub fn choose(&self, colours: usize, threads: usize, cancel: &AtomicI32) -> Result<Palette, Refusal> {
         let colours = colours.clamp(2, 256);
@@ -381,14 +421,17 @@ impl Counted {
             let grid = self.grid.iter().flat_map(|g| &g.cells).filter(|c| c[0] > 0);
             let all: &mut dyn Iterator<Item = (u64, [f32; 3])> =
                 &mut exact.chain(grid.map(|&[n, r, g, b]| (n, [r, g, b].map(|s| s as f32 / n as f32))));
+            // (Up to 10 MB: 20 bytes for each cell that has a colour.)
             let mut points = Vec::new();
+            let cells = self.grid.iter().flat_map(|g| &g.cells).filter(|c| c[0] > 0).count();
+            room::more(&mut points, self.exact.len() + cells).map_err(Refusal::Words)?;
             let mut seen = [[0f32; 256]; 3];
             for (n, c) in all {
                 note(&mut seen, c.map(|v| (v + 0.5) as u8), n as f32);
                 points.push(Point { c, n: n as f32, of: 0 });
             }
             found = pick(points, colours - self.clear as usize, self.grid.is_some(), threads, cancel)?;
-            Near::Grid(Box::new(Nearest::new(steps(&seen), &found)))
+            Near::Grid(Box::new(Nearest::new(steps(&seen), &found).map_err(Refusal::Words)?))
         };
         let clear = self.clear.then_some(found.len() as u8);
         Ok(Palette { colours: found, clear, near })
@@ -554,7 +597,7 @@ fn pick(mut points: Vec<Point>, want: usize, photo: bool, threads: usize, cancel
     for round in 0..ROUNDS {
         let error = settle(&mut points, &centres, &lists, threads, cancel)?;
         if round == 0 && photo {
-            spread(&mut points, SPREAD * (error / all) as f32, all as f32 / 1024.0, roots);
+            spread(&mut points, SPREAD * (error / all) as f32, all as f32 / 1024.0, roots)?;
             continue;
         }
         let mut sums = vec![[0f64; 4]; centres.len()];
@@ -650,7 +693,8 @@ fn settle(points: &mut [Point], centres: &[[f32; 3]], lists: &[u16], threads: us
 /// then not be mixed, and its tint is lost: greens turn grey. Points spread by
 /// about the distance between the palette's colours put some of these on
 /// either side of the sheet.
-fn spread(points: &mut Vec<Point>, by: f32, heavy: f32, roots: [f32; 3]) {
+fn spread(points: &mut Vec<Point>, by: f32, heavy: f32, roots: [f32; 3]) -> Result<(), Refusal> {
+    room::more(points, points.len()).map_err(Refusal::Words)?;
     let mut bits = 0x9E37_79B1u32;
     for i in 0..points.len() {
         let p = points[i];
@@ -670,6 +714,7 @@ fn spread(points: &mut Vec<Point>, by: f32, heavy: f32, roots: [f32; 3]) {
         points[i] = pair[0];
         points.push(pair[1]);
     }
+    Ok(())
 }
 
 // -- Drawing -----------------------------------------------------------------------
@@ -895,14 +940,14 @@ const CROWD: u8 = 8;
 const AFAR: i32 = 1 << 12;
 
 impl Nearest {
-    fn new(steps: Steps, palette: &[[u8; 3]]) -> Nearest {
+    fn new(steps: Steps, palette: &[[u8; 3]]) -> Result<Nearest, Error> {
         let mut near = Nearest {
             steps,
             ends: [[[0; 2]; STEPS]; 3],
             palette: [[0; 4]; 256],
             by: [[0.0; 256]; 4],
             len: palette.len(),
-            cells: (0..STEPS.pow(3)).map(|_| AtomicU64::new(0)).collect(),
+            cells: room::collected(STEPS.pow(3), (0..STEPS.pow(3)).map(|_| AtomicU64::new(0)))?,
         };
         for i in 0..256 {
             for k in 0..3 {
@@ -918,7 +963,7 @@ impl Nearest {
                 ends[steps[255 - v as usize] as usize][0] = 255 - v;
             }
         }
-        near
+        Ok(near)
     }
 
     #[inline]
@@ -1111,7 +1156,7 @@ pub(super) mod tests {
         let roots = WEIGHTS.map(|w| (w as f32).sqrt());
         let before: Vec<Point> = data.chunks_exact(300).map(|p| Point { c: [0, 1, 2].map(|c| p[c] as f32 * roots[c]), n: 1.0, of: 0 }).collect();
         let mut after = before.clone();
-        spread(&mut after, 20.0, 2.0, roots);
+        spread(&mut after, 20.0, 2.0, roots).ok().unwrap();
         let (one, other) = after.split_at(before.len());
         for ((p, a), b) in before.iter().zip(one).zip(other) {
             for c in 0..3 {

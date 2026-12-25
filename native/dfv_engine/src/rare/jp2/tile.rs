@@ -3,18 +3,23 @@
 //! whose rows [`Lines`] gives one by one.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::Mutex;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
 
 use super::block::{self, Block, Decoder};
 use super::codestream::Tile;
 use super::wave::{zeroes, Cells, Exact, Level, Plain, Rows, Smooth, Store, Wavelet};
-use crate::clib::openjpeg::{self as lib, CodeBlock, TileComponent};
+use crate::clib::openjpeg::{self as lib, Band, CodeBlock, TileComponent};
 use crate::error::Error;
 use crate::messages;
 use crate::work::run_tasks;
 
 /// Code blocks a thread takes at once: about half a millisecond's work.
 const BLOCKS: usize = 8;
+/// Rows of a band on either side that the 9/7 wavelet makes a row of, the wider one.
+const REACH_ONE: i64 = 3;
+/// And of the lowest resolution, for all the steps up.
+pub const REACH: i64 = 7;
 /// Rows of a resolution a thread puts together at once.
 const LEVEL_ROWS: usize = 96;
 
@@ -166,7 +171,8 @@ impl Lines<'_> {
 
 /// A tile at work.
 pub struct Work {
-    tile: Tile,
+    tile: Arc<Tile>,
+    blocks: Vec<CodeBlock>,
     pub comps: Vec<Component>,
     /// Which cell of which band each of the tile's blocks fills, and where
     /// its segments and chunks begin.
@@ -227,7 +233,70 @@ impl Work {
             }
         }
         tile.bands = Vec::new();
-        Ok(Work { tile, comps, places, mixed })
+        let blocks = std::mem::take(&mut tile.blocks);
+        Ok(Work { tile: Arc::new(tile), blocks, comps, places, mixed })
+    }
+
+    /// The part of an undecoded tile that rows `y` of the reference grid are made of, to
+    /// be decoded by itself; `steps`: of the components' rows on that grid.
+    ///
+    /// Each component becomes one of fewer rows: those, and above and below them as many
+    /// as its wavelets reach over, down to the lowest resolution. (What is worked out near
+    /// a cut is wrong, as there the rows are mirrored. It is never looked at.)
+    /// `shown`: the components that are wanted.
+    pub fn part(&self, y: &Range<i64>, steps: &[u32], shown: &dyn Fn(usize) -> bool) -> Result<Work, Error> {
+        let (mut comps, mut blocks, mut places) = (Vec::with_capacity(self.comps.len()), Vec::new(), Vec::new());
+        let mut at = 0;
+        for (index, (c, &step)) in self.comps.iter().zip(steps).enumerate() {
+            let idle = !shown(index);
+            let (n, top, end) = (c.resolutions() as u32, c.head.y0 as i64, c.head.y1 as i64);
+            // Its rows that are looked at, one more on both sides.
+            let first = (y.start.div_euclid(step as i64) - 1).min(end - 1).max(top);
+            let last = (y.end.div_euclid(step as i64) + 2).clamp(first, end);
+            let unit = 1i64 << (n - 1).min(32);
+            let y0 = ((first - REACH * unit).div_euclid(unit) * unit).max(top);
+            let y1 = ((last + REACH * unit + unit - 1).div_euclid(unit) * unit).min(end);
+            // Those of each resolution that they are made of.
+            let mut seen = vec![first..last; n as usize];
+            for r in (1..n as usize).rev() {
+                seen[r - 1] = (seen[r].start >> 1) - REACH_ONE..(seen[r].end >> 1) + REACH_ONE + 1;
+            }
+            let head = TileComponent { y0: y0 as i32, y1: y1 as i32, ..c.head };
+            let mut bands = Vec::with_capacity(c.bands.len());
+            for (i, cells) in c.bands.iter().enumerate() {
+                let (from, r) = (at, i.div_ceil(3));
+                at += cells.band.blocks as usize;
+                let (band, down) = (cells.band, n - (r as u32).max(1));
+                let (b0, b1) = (band.y0 as i64, band.y1 as i64);
+                let b_from = if y0 == top { b0 } else { (y0 >> down).clamp(b0, b1) };
+                let b_to = if y1 == end { b1 } else { (y1 >> down).clamp(b_from, b1) };
+                // (Whole rows of code blocks.)
+                let grid = 1i64 << band.block_h;
+                let g0 = (b_from.div_euclid(grid) * grid).max(b0);
+                let g1 = ((b_to + grid - 1).div_euclid(grid) * grid).clamp(g0, b1);
+                let wanted = if r == 0 { g0..g1 } else { seen[r - 1].clone() };
+                let mut part = Cells::new(Band { y0: g0 as i32, y1: g1 as i32, blocks: 0, ..band });
+                part.skip = (b_from - g0) as usize;
+                for k in from..if idle || b_from == b_to { from } else { at } {
+                    let b = self.blocks[k];
+                    let (t, e) = (b.y0 as i64, b.y1 as i64);
+                    if t < g1.min(wanted.end) && e > g0.max(wanted.start) {
+                        let cell = part.cell(b.x0, b.y0, (b.x1 - b.x0).max(0) as usize, (b.y1 - b.y0).max(0) as usize);
+                        blocks.push(b);
+                        places.push(Place { cell: cell.unwrap_or(usize::MAX) as u32, ..self.places[k] });
+                        part.band.blocks += 1;
+                    }
+                }
+                bands.push(part);
+            }
+            comps.push(Component { head, numbers: c.numbers, bands, plane: Plane::Small(Vec::new()), reached: None, idle });
+        }
+        Ok(Work { tile: self.tile.clone(), blocks, comps, places, mixed: self.mixed })
+    }
+
+    #[cfg(test)]
+    pub fn reads_the_file(&self) -> bool {
+        self.tile.lies.is_some()
     }
 
     pub fn is_mixed(&self) -> bool {
@@ -293,8 +362,7 @@ impl Job<'_> {
         let (b, place) = (self.block, self.place);
         let segments = &self.tile.segments[place.segment as usize..(place.segment + b.segments) as usize];
         let chunks = &self.tile.chunks[place.chunk as usize..(place.chunk + b.chunks) as usize];
-        let bytes = self.tile.data();
-        let part = |c: &lib::Chunk| bytes.get(c.at as usize..c.at as usize + c.len as usize);
+        let part = |c: &lib::Chunk| self.tile.bytes(c);
         let Bench { decoder, joined, fast } = bench;
         let high = self.head.block_style & block::HIGH_THROUGHPUT != 0;
         let data = match chunks {
@@ -399,12 +467,12 @@ impl Job<'_> {
 
 /// Decodes the blocks of every component's resolutions in `wanted` (told the
 /// component's own count of them); gives whether one was damaged.
-pub fn decode_blocks(works: &mut [Work], wanted: impl Fn(usize) -> std::ops::Range<usize>, workers: usize, cancel: &AtomicI32) -> Result<bool, Error> {
+pub fn decode_blocks(works: &mut [Work], wanted: &dyn Fn(usize) -> Range<usize>, workers: usize, cancel: &AtomicI32) -> Result<bool, Error> {
     let mut jobs: Vec<Job> = Vec::new();
     let damaged = AtomicBool::new(false);
     for work in works.iter_mut() {
-        let Work { tile, comps, places, .. } = work;
-        let tile = &*tile;
+        let Work { tile, blocks, comps, places, .. } = work;
+        let tile = &**tile;
         let mut at = 0;
         for c in comps.iter_mut() {
             let Component { head, numbers, bands, idle, .. } = c;
@@ -440,7 +508,7 @@ pub fn decode_blocks(works: &mut [Work], wanted: impl Fn(usize) -> std::ops::Ran
                         damaged.store(true, Ordering::Relaxed);
                         continue;
                     };
-                    jobs.push(Job { tile, head, band: cells.band, cell_w: cells.cell_w, block: tile.blocks[k], place, cell });
+                    jobs.push(Job { tile, head, band: cells.band, cell_w: cells.cell_w, block: blocks[k], place, cell });
                 }
             }
         }
@@ -477,7 +545,7 @@ fn lowest<W: Wavelet>(cells: &Cells, w: usize, h: usize) -> Result<Vec<W::Value>
 
 /// Puts every component together up to the resolution `target` gives (told
 /// the component's own count of them; never below the lowest).
-pub fn raise(works: &mut [Work], target: impl Fn(usize) -> usize, workers: usize, cancel: &AtomicI32) -> Result<(), Error> {
+pub fn raise(works: &mut [Work], target: &dyn Fn(usize) -> usize, workers: usize, cancel: &AtomicI32) -> Result<(), Error> {
     for c in works.iter_mut().flat_map(|w| &mut w.comps).filter(|c| !c.idle) {
         if c.reached.is_none() {
             let (w, h) = c.size(0);

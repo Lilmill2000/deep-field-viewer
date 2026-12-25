@@ -300,6 +300,14 @@ impl Ifd {
         self.entry(tag).is_some()
     }
 
+    /// Where a tag's value lies in the file and its length, if that isn't in the
+    /// entry itself. (Whether the file goes so far isn't looked up.)
+    pub(crate) fn place(&self, tag: u16) -> Option<(u64, u64)> {
+        let e = self.entry(tag)?;
+        let len = e.count.checked_mul(type_size(e.typ)?)?;
+        (len > self.layout.offset_size() as u64).then(|| (self.layout.offset(&e.field), len))
+    }
+
     /// The raw bytes of a tag's value (tifffile's `_read_value` bounds).
     pub fn value(&self, src: &dyn Source, tag: u16) -> io::Result<Value> {
         let Some(e) = self.entry(tag) else { return Ok(Value::Absent) };

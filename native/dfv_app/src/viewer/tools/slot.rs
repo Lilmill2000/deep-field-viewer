@@ -105,6 +105,9 @@ pub enum News {
     Left,
     /// The system took the pointer away with the button held: no `Release` comes.
     Lost,
+    /// A list is open in the panel (`Tool::popup`), and a button went down on the
+    /// toolbar, the full-screen bar or an arrow, which is theirs as before.
+    Elsewhere,
     /// The keyboard went to the panel or to the picture (`Desk::in_panel`);
     /// `back`: by Shift+Tab, so the panel's last control is the one to have it.
     Focus { back: bool },

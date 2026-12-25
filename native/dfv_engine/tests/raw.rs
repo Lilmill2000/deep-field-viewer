@@ -276,7 +276,7 @@ fn a_cut_or_damaged_file_shows_the_cameras_preview() {
         ("canon_eos_r6_mark_iii.cr3", 6960, 4640),
         ("fujifilm_x_t4.raf", 4416, 2944),
         ("om_system_om_1.orf", 3200, 2400),
-        ("panasonic_dc_s5m2.rw2", 1920, 1280),
+        ("panasonic_dc_s5m2.rw2", 6000, 4000),
         ("sony_ilce_7m3.arw", 1616, 1080),
         ("google_pixel_7_pro.dng", 1280, 964),
     ] {

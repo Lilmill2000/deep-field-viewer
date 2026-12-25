@@ -53,10 +53,10 @@ jobs:
       - name: Files as they are in the repository
         working-directory: .
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Fixtures, kept
         id: kept
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         timeout-minutes: 5
         continue-on-error: true
         with:
@@ -65,7 +65,7 @@ jobs:
       - if: steps.kept.outputs.cache-hit != 'true'
         uses: ./native/ci/windows-tools
       - if: steps.kept.outputs.cache-hit != 'true'
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14.3"
       - name: Python's libraries
@@ -105,11 +105,11 @@ jobs:
         run: python dfv_engine/tests/fixtures/fixture_values.py send
       - name: Keep the fixtures
         if: steps.recorded.outcome == 'success'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: native/target/fixtures
           key: ${{ steps.kept.outputs.cache-primary-key }}
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fixtures
           path: native/target/fixtures
@@ -128,7 +128,7 @@ jobs:
       - name: Files as they are in the repository
         working-directory: .
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./native/ci/windows-tools
       - name: Versions
         run: rustup show && cargo --version && python --version
@@ -140,7 +140,7 @@ jobs:
           echo "rust=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
       - name: Libraries, kept
         id: kept
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         timeout-minutes: 5
         continue-on-error: true
         with:
@@ -153,14 +153,14 @@ jobs:
         run: time python -I third_party/build_deps.py --perl "${{ steps.libraries.outputs.perl }}" --fetch
       - name: Keep the libraries
         if: steps.built.outcome == 'success'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: native/third_party/out
           key: libraries-windows-${{ steps.libraries.outputs.key }}
       # The crates of others, as cargo built them: only what is ours is built anew.
       - name: Crates, kept
         id: crates
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         timeout-minutes: 5
         continue-on-error: true
         with:
@@ -178,7 +178,7 @@ jobs:
         run: time cargo build -p dfv_app --release --locked && mkdir -p pack/target/release && cp target/release/dfv_app.exe pack/target/release/
       - name: Keep the crates
         if: steps.crates.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             native/target/quick/release/build/*
@@ -186,7 +186,7 @@ jobs:
             !native/target/quick/release/build/dfv_*
             !native/target/release/build/dfv_*
           key: ${{ steps.crates.outputs.cache-primary-key }}
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-${{ matrix.what }}
           path: native/pack
@@ -207,13 +207,13 @@ jobs:
       - name: Files as they are in the repository
         working-directory: .
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: windows-*
           merge-multiple: true
           path: native
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: fixtures
           path: native/target/fixtures
@@ -224,7 +224,7 @@ jobs:
       - name: The program over all fixtures
         if: ${{ !cancelled() && matrix.part == 2 }}
         run: python ci/sweep.py check target/release/dfv_app.exe --report report/sweep.json
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: report-${{ matrix.os }}-${{ matrix.part }}
@@ -258,7 +258,7 @@ jobs:
     container: ${{ matrix.container }}
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: The container's tools
         if: matrix.glibc == '2.28'
         run: |
@@ -280,7 +280,7 @@ jobs:
       - name: NASM, kept
         id: nasm
         if: runner.arch == 'X64'
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         timeout-minutes: 5
         continue-on-error: true
         with:
@@ -311,7 +311,7 @@ jobs:
           echo "rust=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
       - name: Libraries, kept
         id: kept
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         timeout-minutes: 5
         continue-on-error: true
         with:
@@ -325,7 +325,7 @@ jobs:
         run: time python3 -I third_party/build_deps.py --fetch
       - name: Keep the libraries
         if: steps.built.outcome == 'success'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: native/third_party/out
           key: libraries-${{ matrix.os }}-${{ matrix.glibc }}-${{ steps.libraries.outputs.key }}
@@ -333,7 +333,7 @@ jobs:
       # The crates of others, as cargo built them: only what is ours is built anew.
       - name: Crates, kept
         id: crates
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         timeout-minutes: 5
         continue-on-error: true
         with:
@@ -345,7 +345,7 @@ jobs:
           key: crates-${{ matrix.os }}-${{ matrix.glibc }}-${{ steps.libraries.outputs.rust }}-${{ hashFiles('native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}
       - name: Build the tests
         run: python3 ci/run_tests.py build
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: fixtures
           path: native/target/fixtures
@@ -359,7 +359,7 @@ jobs:
         run: time cargo build -p dfv_app --release --locked
       - name: Keep the crates
         if: ${{ !cancelled() && steps.program.outcome == 'success' && steps.crates.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             native/target/quick/release/build/*
@@ -382,7 +382,7 @@ jobs:
         run: |
           command -v pdftoppm || { sudo apt-get update -q && sudo apt-get install -yq poppler-utils; }
           python3 ci/check_pdf_poppler.py
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: report-${{ matrix.os }}${{ matrix.glibc == '2.28' && '-glibc-2.28' || '' }}${{ matrix.part && format('-{0}', matrix.part) }}
@@ -395,8 +395,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: report-*
           path: native/reports
@@ -417,7 +417,7 @@ jobs:
         shell: bash
         working-directory: native
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Screens without a screen, and who works at them
         run: |
           sudo apt-get update -q
@@ -426,7 +426,7 @@ jobs:
           weston --version; dpkg-query -W xvfb openbox libx11-6 libxkbcommon0 libwayland-client0
       - name: NASM, kept
         if: runner.arch == 'X64'
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/nasm
           key: nasm-${{ env.NASM_SHA256 }}-${{ matrix.os }}-own
@@ -437,7 +437,7 @@ jobs:
           echo "key=$(python3 -I third_party/build_deps.py --key)" | tee -a "$GITHUB_OUTPUT"
       - name: Libraries, kept
         id: kept
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: native/third_party/out
           key: libraries-${{ matrix.os }}-own-${{ steps.libraries.outputs.key }}
@@ -464,7 +464,7 @@ jobs:
           sudo sysctl -qw kernel.core_pattern=/tmp/core.%e.%p
           ulimit -c unlimited
           python3 ci/window.py target/release/dfv_app --tests "$(sed -n 's/^dfv_app=//p' tests.txt)" --out window
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: window-${{ matrix.os }}
@@ -495,10 +495,10 @@ jobs:
         shell: bash
         working-directory: native
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: NASM, kept
         if: runner.arch == 'X64'
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/nasm
           key: nasm-${{ env.NASM_SHA256 }}-${{ matrix.os }}-own
@@ -509,7 +509,7 @@ jobs:
           echo "key=$(python3 -I third_party/build_deps.py --key)" | tee -a "$GITHUB_OUTPUT"
       - name: Libraries, kept
         id: kept
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: native/third_party/out
           key: libraries-${{ matrix.os }}-own-${{ steps.libraries.outputs.key }}
@@ -522,7 +522,7 @@ jobs:
       - name: The window
         timeout-minutes: 40
         run: python3 ci/window.py target/release/dfv_app --out window
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ !cancelled() }}
         with:
           name: fixtures
@@ -534,7 +534,7 @@ jobs:
       - name: The window's macOS side
         if: ${{ !cancelled() }}
         run: python3 ci/mac_window.py --pictures --times ${{ matrix.times }}
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: window-${{ matrix.os }}

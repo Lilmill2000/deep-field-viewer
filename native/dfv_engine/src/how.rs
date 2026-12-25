@@ -23,6 +23,9 @@ pub struct How {
     /// The picture in a file that holds several (a page of a TIFF or a PDF),
     /// counted from 0. A page the file doesn't have is refused.
     pub page: u32,
+    /// Where that page lies in a TIFF, for who has looked (`export::pages::places`):
+    /// in a file of a thousand each would be looked for anew. 0: not known.
+    pub at: u64,
     /// A camera RAW's own JPEG, not its sensor data (`--raw preview`).
     pub camera_preview: bool,
     /// The size in pixels to draw at, for a picture without pixels of its own
@@ -44,7 +47,7 @@ pub struct How {
 
 thread_local! {
     static ASKED: Cell<How> =
-        const { Cell::new(How { page: 0, camera_preview: false, size: None, part: None, held: false, facts: false, cpus: 0 }) };
+        const { Cell::new(How { page: 0, at: 0, camera_preview: false, size: None, part: None, held: false, facts: false, cpus: 0 }) };
 }
 
 /// How the file now being planned on this thread is to be opened.

@@ -12,6 +12,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use dfv_engine::export::formats::{save, SaveFormat, SAVE};
+use dfv_engine::export::Lost;
 
 use super::super::close::{self, choice, Choice};
 use super::super::options::{self, chosen, id};
@@ -62,7 +63,7 @@ fn open(dialog: Dialog, dpi: u32) -> Open {
 
 fn options_of(key: &str, offered: (u8, bool)) -> Open {
     let f = format(key);
-    open(options::dialog(f, &words::options("M31.x", (12_345, 678), 8), offered, boxes), 96)
+    open(options::dialog(f, &words::options("M31.x", (12_345, 678), &[]), offered, boxes), 96)
 }
 
 impl Open {
@@ -140,10 +141,10 @@ type Made = fn(fn(Tree) -> Host) -> Dialog;
 
 /// The boxes there are, by name.
 const BOXES: [(&str, Made); 5] = [
-    ("jxl", |h| options::dialog(format("jxl"), &words::options("carina.jxl", (45_680, 28_406), 16), (90, false), h)),
-    ("jxl_lossless", |h| options::dialog(format("jxl"), &words::options("carina.jxl", (6000, 4000), 8), (90, true), h)),
-    ("jpeg", |h| options::dialog(format("jpeg"), &words::options("carina.jpg", (6000, 4000), 8), (95, false), h)),
-    ("long", |h| options::dialog(format("jpeg"), &words::options(LONG, (6000, 4000), 8), (95, false), h)),
+    ("jxl", |h| options::dialog(format("jxl"), &words::options("carina.jxl", (45_680, 28_406), &[Lost::Bits(16)]), (90, false), h)),
+    ("jxl_lossless", |h| options::dialog(format("jxl"), &words::options("carina.jxl", (6000, 4000), &[]), (90, true), h)),
+    ("jpeg", |h| options::dialog(format("jpeg"), &words::options("carina.jpg", (6000, 4000), &[]), (95, false), h)),
+    ("long", |h| options::dialog(format("jpeg"), &words::options(LONG, (6000, 4000), &[]), (95, false), h)),
     ("close", |h| close::dialog("carina.jxl", &SaveFormat { can_cancel: true, ..*format("jxl") }, h)),
 ];
 

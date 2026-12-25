@@ -6,6 +6,7 @@
 use super::*;
 use crate::anim::{self, Info, Rect, Shown, Times};
 use crate::isobmff::{At, Samples};
+use crate::room;
 
 /// The frames of an AVIF sequence.
 pub(crate) struct AvifFrames {
@@ -77,7 +78,7 @@ impl AvifFrames {
             loops: tracks[0].as_ref().map_or(0, |t| t.plays),
             alpha: picture.alpha.is_some(),
             turn: 1,
-            icc: picture.icc.clone(),
+            icc: picture.icc.as_deref().map(crate::room::profile),
         };
         Ok(Some(AvifFrames {
             decoders: [None, None],
@@ -130,8 +131,15 @@ impl AvifFrames {
         // (Rust ends in a panic where the threads that turn it into pixels can't
         // be started: the room for them is seen to be there, and given back.)
         drop(anim::room(4 << 20).map_err(|_| Failed::Memory)?);
-        let sheet = Sheet { canvas: Canvas::of(&mut self.px, self.picture.place) };
-        let job = Job::new(&self.picture, &self.data, &sheet, cancel, self.workers, &Unheard);
+        let (lit, sheet);
+        let out: &dyn Out = if self.picture.light.is_some() {
+            lit = lit::Lit::<4>::new(&self.picture, &mut self.px);
+            lit.as_ref().expect("it has a curve")
+        } else {
+            sheet = Sheet { canvas: Canvas::of(&mut self.px, self.picture.place) };
+            &sheet
+        };
+        let job = Job::new(&self.picture, &self.data, out, cancel, self.workers, &Unheard);
         for (which, frame) in [Some(colours), cover].into_iter().enumerate() {
             if let Some(frame) = frame {
                 job.landed(which, 0, frame);
@@ -152,7 +160,12 @@ impl Out for Sheet<'_> {
         let p = job.p;
         let (colours, alpha) = job.tiles();
         let alpha = alpha.map(|a| (levels(a.layer.stream.format.bits, a.layer.stream.full_range), a));
-        let (mut uv, mut rgb, mut cover) = (Vec::new(), vec![0; 3 * x.len()], vec![255; x.len()]);
+        let (mut uv, mut rgb, mut cover) = (Vec::new(), Vec::new(), Vec::new());
+        if !(room::had(&mut uv, 2 * x.len() + 8) && room::had(&mut rgb, 3 * x.len()) && room::had(&mut cover, x.len())) {
+            return;
+        }
+        rgb.resize(3 * x.len(), 0);
+        cover.resize(x.len(), 255);
         let line = |y: usize, out: &mut [u8]| {
             if deep {
                 colours.line::<u16>(p, x.clone(), y, &mut uv, &mut rgb);

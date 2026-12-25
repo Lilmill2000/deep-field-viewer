@@ -25,6 +25,7 @@
 
 use super::{check_room, fits_room, said, Decoded, Read, Refused, Samples};
 use crate::budget::Budget;
+use crate::room;
 
 const RGB: u32 = 0;
 pub(crate) const RLE8: u32 = 1;
@@ -205,15 +206,15 @@ fn turbo_decode(stream: &[u8], info: &Info) -> Read {
         return Err(said("an embedded JPEG whose header changed"));
     }
     let samples = if f.precision <= 8 {
-        let mut px = vec![0u8; w * h * c];
+        let mut px = room::filled::<u8>(w * h * c)?;
         t.decode8(stream, &mut px, w * c, layout).map_err(bad)?;
         Samples::U8(px)
     } else if f.precision <= 12 {
-        let mut px = vec![0i16; w * h * c];
+        let mut px = room::filled::<i16>(w * h * c)?;
         t.decode12(stream, &mut px, w * c, layout).map_err(bad)?;
         Samples::U16(px.into_iter().map(|v| v.max(0) as u16).collect())
     } else {
-        let mut px = vec![0u16; w * h * c];
+        let mut px = room::filled::<u16>(w * h * c)?;
         t.decode16(stream, &mut px, w * c, layout).map_err(bad)?;
         Samples::U16(px)
     };
@@ -230,7 +231,7 @@ fn embedded_decode(src: &[u8], info: &Info, e: Embedded) -> Read {
         return turbo_decode(stream, info);
     }
     let (w, h) = (info.width, info.height);
-    let mut rgb = vec![0u8; w * h * 3];
+    let mut rgb = room::filled::<u8>(w * h * 3)?;
     if e.png {
         let never = std::sync::atomic::AtomicI32::new(0);
         let done = dfv_core::api::png_decode(stream, &mut rgb, w * 3, w as u32, h as u32, crate::PAGE, 1, 64, &never, &mut |_, _| false);
@@ -247,8 +248,8 @@ fn embedded_decode(src: &[u8], info: &Info, e: Embedded) -> Read {
     }
     // Transparency is laid on the page already: what is left is grey or colour.
     let channels = if info.samples <= 2 { 1 } else { 3 };
-    let pixels: Vec<u8> = if channels == 1 { rgb.chunks_exact(3).map(|p| p[0]).collect() } else { rgb };
-    let samples = if e.wide { Samples::U16(pixels.iter().map(|&v| (v as u16) << 8).collect()) } else { Samples::U8(pixels) };
+    let pixels: Vec<u8> = if channels == 1 { room::collected(w * h, rgb.chunks_exact(3).map(|p| p[0]))? } else { rgb };
+    let samples = if e.wide { Samples::U16(room::collected(pixels.len(), pixels.iter().map(|&v| (v as u16) << 8))?) } else { Samples::U8(pixels) };
     Ok(Decoded { width: w, height: h, channels, samples, warning: None })
 }
 
@@ -497,7 +498,7 @@ fn decode_rle(src: &[u8], info: &Info, dst: &mut [u8]) {
 /// palette: Python's IndexError).
 pub fn decode(src: &[u8], info: &Info) -> Result<Vec<u8>, Refused> {
     let (width, height, samples) = (info.width, info.height, info.samples);
-    let mut dst = crate::rare::zeroed::<u8>(height * width * samples)?;
+    let mut dst = room::filled::<u8>(height * width * samples)?;
     if info.compression == RLE8 || info.compression == RLE4 {
         decode_rle(src, info, &mut dst);
         return Ok(dst);
@@ -721,7 +722,7 @@ mod tests {
             let data = bmp_file(w, h, bits, masks);
             let info = checked(&data, ram).unwrap_or_else(|e| panic!("{what}: {e:?}"));
             assert!(bands_read(&info), "{what}: not read as bands");
-            let (want, bits8) = super::super::to_rgb8(&decoded(&data, &info, ram).unwrap());
+            let (want, bits8) = super::super::to_rgb8(&decoded(&data, &info, ram).unwrap()).unwrap();
             assert_eq!(bits8, 8);
             // In bands of 7 rows, at a stride wider than the row.
             let (wu, hu) = (info.width, info.height);

@@ -27,6 +27,10 @@ use dfv_engine::{worker_count, Budget, Header, Store};
 
 use super::sha1;
 
+/// Not 0: whoever shrinks a picture for its preview stops and lets it go, as its
+/// memory is waited for (`Opener::wait_gone`, P6-W5).
+pub static LET_GO: AtomicI32 = AtomicI32::new(0);
+
 /// `previews.PREVIEW_MAX`: the longer side of a cached preview, px.
 pub const PREVIEW_MAX: u32 = 3000;
 /// `previews.PREVIEW_KIND`: 2, the picture as it is shown, in sRGB.
@@ -162,18 +166,19 @@ pub fn shrunk_size(w: u32, h: u32) -> (u32, u32) {
 }
 
 /// Shrink `w` x `h` RGB (rows `stride` apart) with Lanczos 3 (libvips'
-/// `resize`'s kernel) to `shrunk_size`; a copy when it is small enough.
+/// `resize`'s kernel) to `shrunk_size`; a copy when it is small enough. An error
+/// when `LET_GO` says so.
 pub fn shrink(src: &[u8], stride: usize, w: u32, h: u32) -> Result<(Vec<u8>, u32, u32), String> {
     let (ow, oh) = shrunk_size(w, h);
+    let mut out = Vec::new();
+    out.try_reserve_exact(ow as usize * oh as usize * 3).map_err(|e| e.to_string())?;
     if (ow, oh) == (w, h) {
-        let mut out = Vec::with_capacity(w as usize * h as usize * 3);
         for y in 0..h as usize {
             out.extend_from_slice(&src[y * stride..y * stride + w as usize * 3]);
         }
         return Ok((out, w, h));
     }
-    let mut out = vec![0u8; ow as usize * oh as usize * 3];
-    let cancel = AtomicI32::new(0);
+    out.resize(ow as usize * oh as usize * 3, 0u8);
     dfv_core::api::resize_rgb8(
         src,
         stride,
@@ -187,7 +192,7 @@ pub fn shrink(src: &[u8], stride: usize, w: u32, h: u32) -> Result<(Vec<u8>, u32
         0, // Lanczos 3
         0,
         2,
-        &cancel,
+        &LET_GO,
     )
     .map_err(|e| e.to_string())?;
     Ok((out, ow, oh))

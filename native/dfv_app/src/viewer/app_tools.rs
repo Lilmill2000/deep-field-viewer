@@ -338,6 +338,16 @@ impl App {
         true
     }
 
+    /// A button goes down at client (x, y): where that is nobody's but the viewer's,
+    /// a list that is open in the panel hears of it.
+    pub(super) fn tools_elsewhere(&mut self, x: i32, y: i32) {
+        if self.tools.popup() && !self.tools.holding() && self.place_at(x, y).is_none() {
+            if let Some((id, _)) = self.tools.panel() {
+                self.inform(id, News::Elsewhere);
+            }
+        }
+    }
+
     /// A button went down over what may be a tool's. True: a tool has the
     /// pointer now, and it is to be captured.
     #[inline(never)]

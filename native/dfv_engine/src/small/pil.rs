@@ -1130,14 +1130,13 @@ pub(crate) fn read_gif_opened(data: &[u8], g: &GifOpen, budget: Budget) -> Read 
     let colour = |i: u8| g.palette.get(i as usize).copied().unwrap_or([0; 3]);
     let (samples, channels) = match (g.mode, g.transparency) {
         (Mode::P, Some(t)) => {
-            let mut v = Vec::with_capacity(im.len() * 4);
-            for &i in &im {
+            let v = made_of(im.iter(), |&i| {
                 let [r, gg, b] = colour(i);
-                v.extend_from_slice(&[r, gg, b, if i == t { 0 } else { 255 }]);
-            }
-            (v, 4)
+                [r, gg, b, if i == t { 0 } else { 255 }]
+            });
+            (v.map_err(Refused::Said)?, 4)
         }
-        (Mode::P, None) => (im.iter().flat_map(|&i| colour(i)).collect(), 3),
+        (Mode::P, None) => (made_of(im.iter(), |&i| colour(i)).map_err(Refused::Said)?, 3),
         _ => (im, 1),
     };
     Ok(Decoded { width: g.width as usize, height: g.height as usize, channels, samples: Samples::U8(samples), warning: None })
@@ -1334,7 +1333,9 @@ fn bmp_rle(data: &[u8], img: &Image, offset: u64, rle4: bool, ystep: i32, out: &
         *fd += s.len();
         s
     };
-    let mut buf: Vec<u8> = Vec::with_capacity(dest);
+    let mut buf: Vec<u8> = Vec::new();
+    // (A run may go past the end.)
+    buf.try_reserve_exact(dest + 256).map_err(|_| NO_ROOM.to_string())?;
     let mut x = 0usize;
     while buf.len() < dest {
         let pixels = read(&mut fd, 1).first().copied();
@@ -1635,16 +1636,26 @@ pub(crate) fn ico_dib(data: &[u8], at: usize) -> Result<(Image, u64), (String, b
 pub(crate) fn load_rgba(data: &[u8], img: &Image) -> Result<Vec<u8>, String> {
     let pixels = load(data, img)?;
     let colours = img.palette.as_ref().map(|p| &p.0[..]).unwrap_or(&[]);
-    Ok(match img.mode {
-        Mode::P => pixels.iter().flat_map(|&i| {
+    match img.mode {
+        Mode::P => made_of(pixels.iter(), |&i| {
             let [r, g, b] = colours.get(i as usize).copied().unwrap_or([0; 3]);
             [r, g, b, 255]
-        }).collect(),
-        Mode::One | Mode::L => pixels.iter().flat_map(|&v| [v, v, v, 255]).collect(),
-        Mode::La => pixels.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
-        Mode::Rgb => pixels.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
-        Mode::Rgba => pixels,
-    })
+        }),
+        Mode::One | Mode::L => made_of(pixels.iter(), |&v| [v, v, v, 255]),
+        Mode::La => made_of(pixels.chunks_exact(2), |p| [p[0], p[0], p[0], p[1]]),
+        Mode::Rgb => made_of(pixels.chunks_exact(3), |p| [p[0], p[1], p[2], 255]),
+        Mode::Rgba => Ok(pixels),
+    }
+}
+
+const NO_ROOM: &str = "not enough memory";
+
+/// `N` bytes of each of `of`.
+fn made_of<T, const N: usize>(of: impl ExactSizeIterator<Item = T>, make: impl Fn(T) -> [u8; N]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(of.len() * N).map_err(|_| NO_ROOM.to_string())?;
+    out.extend(of.flat_map(make));
+    Ok(out)
 }
 
 /// `_read_pillow` for a picture `open` gave: its memory check, `load`, and
@@ -1656,10 +1667,10 @@ pub(crate) fn read_image(data: &[u8], img: &Image, budget: Budget) -> Read {
     let (pixels, channels) = match img.mode {
         Mode::P => {
             let colours = img.palette.as_ref().map(|p| &p.0[..]).unwrap_or(&[]);
-            let rgb = pixels.iter().flat_map(|&i| colours.get(i as usize).copied().unwrap_or([0; 3])).collect();
-            (rgb, 3)
+            let rgb = made_of(pixels.iter(), |&i| colours.get(i as usize).copied().unwrap_or([0; 3]));
+            (rgb.map_err(Refused::Said)?, 3)
         }
-        Mode::One => (pixels.iter().flat_map(|&v| [v; 3]).collect(), 3),
+        Mode::One => (made_of(pixels.iter(), |&v| [v; 3]).map_err(Refused::Said)?, 3),
         m => (pixels, m.core()),
     };
     Ok(Decoded { width: img.width as usize, height: img.height as usize, channels, samples: Samples::U8(pixels), warning: None })

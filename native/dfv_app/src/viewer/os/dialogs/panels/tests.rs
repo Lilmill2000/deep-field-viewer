@@ -97,6 +97,8 @@ fn panels() -> bool {
     println!("a panel to open after {:?}", began.elapsed());
     assert_eq!((picks.picked(), types(&panel)), (0, Some(vec!["png".to_string()])));
     assert!(panel.downcast_ref::<NSOpenPanel>().is_some_and(|p| p.canChooseFiles() && !p.canChooseDirectories()));
+    let (folders, _) = super::panel(&Ask::Folder { title: "Folder".into(), folder: tmp.clone() }, main).expect("a panel for a folder");
+    assert!(folders.downcast_ref::<NSOpenPanel>().is_some_and(|p| !p.canChooseFiles() && p.canChooseDirectories()) && types(&folders).is_none());
     // Another kind is picked: the panel follows; every file has no ending.
     let list = picks.ivars().list.clone();
     assert_eq!(list.numberOfItems(), 3);

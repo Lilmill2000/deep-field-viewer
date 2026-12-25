@@ -8,20 +8,26 @@ use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::sync::atomic::AtomicI32;
 
-use super::{Head, Ink, JxlWhole, Sample, Taker};
+use super::{across, Head, Ink, JxlWhole, Sample, Taker};
 use crate::budget::Budget;
+use crate::colour::nclx::Light;
 use crate::error::Error;
 use crate::rare::tone::{srgb_curve, Tone};
 use crate::rich::read::blank;
 use crate::rich::resize::to_srgb16;
 use crate::rich::{Got, More};
+use crate::room;
 use crate::sniff::Kind;
 
 /// What `read` gives of the picture.
 pub(super) fn more(head: &Head) -> Option<More> {
     let bits = match head.sample {
+        // (HDR of 8 bits becomes more, but isn't saved with more for that.)
+        Sample::U16 if head.own.is_some() && head.shown_bits <= 8 && !head.alpha => 8,
         Sample::U8 => 8,
         Sample::U16 => 16,
+        // (Light of other primaries comes in floats, whatever the file has.)
+        Sample::F32 if head.depth <= 16 && head.whole => 16,
         Sample::F16 | Sample::F32 => 32,
     };
     (head.alpha || bits > 8).then_some(More { alpha: head.alpha, bits, brightened: false, measured: Some(false) })
@@ -40,16 +46,22 @@ pub(super) fn read(file: &JxlWhole, more: More, floats: bool, budget: Budget, ca
         channels: if head.grey { 1 } else { 3 } + head.alpha as usize,
         px,
         made: match more.bits {
+            _ if head.own.is_some() => {
+                let (corners, curve) = head.own.expect("just seen");
+                Made::Own(Box::new(Light::between(corners, curve)))
+            }
+            16 if head.across.is_some() => Made::Shown(true),
             8 => Made::Bytes(bytes(Ink::of(head, head.tone())), bytes(Ink::of(head, Tone { linear: Some(false), ..head.tone() }))),
-            16 => Made::Words(words(head.depth, head.linear), words(head.depth, false)),
+            16 => Made::Words(words(head.depth, head.linear)?, words(head.depth, false)?),
             _ if floats => Made::Floats,
             _ => Made::Shown(head.linear),
         },
+        across: head.across,
         size: px * bits as usize / 8,
         out: to.as_mut_ptr(),
         _out: PhantomData,
     };
-    let sample = if more.bits == 32 { Sample::F32 } else { head.sample };
+    let sample = if more.bits == 32 || head.across.is_some() { Sample::F32 } else { head.sample };
     let taker = Taker { channels: sheet.channels, sample, run: sheet_run, user: &sheet as *const Sheet as *mut c_void };
     // SAFETY: the sheet outlives the call; its callback writes to a run's own pixels alone.
     unsafe { file.decode(&taker, left, cancel, budget.workers)? };
@@ -65,10 +77,10 @@ fn bytes(ink: Ink) -> Vec<u8> {
 }
 
 /// What each whole number of `depth` bits becomes in 16; `light`: by sRGB's curve.
-fn words(depth: u32, light: bool) -> Vec<u16> {
+fn words(depth: u32, light: bool) -> Result<Vec<u16>, Error> {
     let most = (1u32 << depth) - 1;
     let shown = |x: f64| if light { srgb_curve(x) } else { x };
-    (0..=65535u32).map(|v| (shown(v.min(most) as f64 / most as f64) * 65535.0 + 0.5) as u16).collect()
+    room::collected(1 << 16, (0..=65535u32).map(|v| (shown(v.min(most) as f64 / most as f64) * 65535.0 + 0.5) as u16))
 }
 
 /// What becomes of the samples: of the colours, and of the opacity.
@@ -79,6 +91,8 @@ enum Made {
     Floats,
     /// Display values; true: they count light.
     Shown(bool),
+    /// `Head::own`'s numbers of 16 bits.
+    Own(Box<Light>),
 }
 
 /// The picture that libjxl's runs go into.
@@ -90,8 +104,22 @@ struct Sheet<'a> {
     px: usize,
     size: usize,
     made: Made,
+    /// Of floats: `Head::across`.
+    across: Option<[[f32; 3]; 3]>,
     out: *mut u8,
     _out: PhantomData<&'a mut [u8]>,
+}
+
+impl Sheet<'_> {
+    /// Pixels of light in the file's primaries, in sRGB's.
+    fn to_srgb(&self, line: &mut [f32]) {
+        if let Some(m) = &self.across {
+            for px in line.chunks_exact_mut(self.px) {
+                let light = across(m, [px[0], px[1], px[2]]);
+                px[..3].copy_from_slice(&light);
+            }
+        }
+    }
 }
 
 /// One run of `count` pixels from (`x`, `y`) on.
@@ -116,9 +144,20 @@ unsafe extern "C" fn sheet_run(run: *mut c_void, _thread: usize, x: usize, y: us
                 let out = std::slice::from_raw_parts_mut(out as *mut u16, count * px);
                 arrange(v, c, out, px, |v| ink[v as usize], |v| cover[v as usize]);
             }
+            Made::Own(light) => {
+                let v = std::slice::from_raw_parts(pixels as *const u16, samples);
+                let out = std::slice::from_raw_parts_mut(out as *mut u16, count * px);
+                arrange(v, c, out, px, |v| v, |v| v);
+                for px in out.chunks_exact_mut(px) {
+                    let shown = light.one_deep([px[0], px[1], px[2]]);
+                    px[..3].copy_from_slice(&shown);
+                }
+            }
             Made::Floats => {
                 let v = std::slice::from_raw_parts(pixels as *const f32, samples);
-                arrange(v, c, std::slice::from_raw_parts_mut(out as *mut f32, count * px), px, |v| v, |v| v);
+                let out = std::slice::from_raw_parts_mut(out as *mut f32, count * px);
+                arrange(v, c, out, px, |v| v, |v| v);
+                sheet.to_srgb(out);
             }
             Made::Shown(light) => {
                 let v = std::slice::from_raw_parts(pixels as *const f32, samples);
@@ -131,6 +170,7 @@ unsafe extern "C" fn sheet_run(run: *mut c_void, _thread: usize, x: usize, y: us
                 for (v, out) in v.chunks(256 * c).zip(out.chunks_mut(256 * px)) {
                     let line = &mut line[..out.len()];
                     arrange(v, c, line, px, |v| v, |v| v);
+                    sheet.to_srgb(line);
                     to_srgb16(line, px == 4, out);
                 }
             }

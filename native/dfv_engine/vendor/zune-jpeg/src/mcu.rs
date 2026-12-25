@@ -161,7 +161,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 let len = comp.width_stride * comp.vertical_sample * 8;
 
                 comp.needed = true;
-                comp.raw_coeff = vec![0; len];
+                comp.raw_coeff = crate::dfv::zeroes(len)?; // DFV CHANGE: asks first
             } else {
                 comp.needed = false;
             }
@@ -180,7 +180,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     * component.horizontal_sample
                     * mcu_height
                     * 64;
-                *mcu = vec![0; len];
+                *mcu = crate::dfv::zeroes(len)?; // DFV CHANGE: asks first
             }
         }
 
@@ -188,7 +188,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
         let is_hv = usize::from(self.is_interleaved);
         let upsampler_scratch_size = is_hv * self.components.iter().map(|x| x.width_stride).max().unwrap_or(0) * 8;
-        let mut upsampler_scratch_space = vec![0; upsampler_scratch_size];
+        let mut upsampler_scratch_space = crate::dfv::zeroes(upsampler_scratch_size)?; // DFV CHANGE: asks first
 
         'sos: loop {
             trace!(
@@ -338,7 +338,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         let width = usize::from(self.info.width);
         let padded_width = calculate_padded_width(width, self.info.sample_ratio);
 
-        let mut upsampler_scratch_space = vec![0; upsampler_scratch_size];
+        let mut upsampler_scratch_space = crate::dfv::zeroes(upsampler_scratch_size)?; // DFV CHANGE: asks first
 
         for (pos, comp) in self.components.iter_mut().enumerate() {
             // Mark only needed components for computing output colors.

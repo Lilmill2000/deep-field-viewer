@@ -15,7 +15,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::io::Cursor;
+use std::io;
 use std::path::Path;
 use std::sync::atomic::AtomicI32;
 use std::sync::Arc;
@@ -30,9 +30,10 @@ use super::made::{Made, Maker, Whole};
 use super::rich::{self, Look};
 use super::parts::{Crop, Rows};
 use super::progress::Stage;
-use super::{cancelled, conversion, dirname, long_path, ms_since, resample_refused, steps, target, wait_for_load, written, Job, Refusal, Request, Road, Saved, Steps};
+use super::{cancelled, conversion, dirname, long_path, ms_since, or_no_memory, resample_refused, steps, target, wait_for_load, written, Job, Part, Refusal, Request, Road, Saved, Steps};
 use crate::budget::{ram_for_an_open, Budget};
 use crate::error::Error;
+use crate::room;
 use crate::sink::Frame;
 use crate::store::Store;
 use crate::text::size_words;
@@ -74,6 +75,10 @@ impl Looked {
 /// export's own pixels; None: all of it. `copy`: also of those that the picture
 /// has just so (else `Looked::before` reads them there).
 pub fn save(store: &Store, frame: &Frame, req: &Request, piece: Option<Crop>, copy: bool, out: &Path, cancel: &AtomicI32) -> Result<Looked, Refusal> {
+    or_no_memory(cancel, || save_piece(store, frame, req, piece, copy, out, cancel))
+}
+
+fn save_piece(store: &Store, frame: &Frame, req: &Request, piece: Option<Crop>, copy: bool, out: &Path, cancel: &AtomicI32) -> Result<Looked, Refusal> {
     written(req.fmt)?;
     let redrawn = store.header().sizeless.as_ref().map(|_| super::redrawn(store, req)).transpose()?;
     let (redrawn, req) = redrawn.as_ref().map_or((None, req), |(store, req)| (Some(store), req));
@@ -294,7 +299,7 @@ impl Job<'_> {
     /// are in a row and in a column.
     fn sheet(mut self, (w, h): (u32, u32), (side, across, down): (u32, u32, u32), tile: Tile) -> Result<f64, Refusal> {
         let row = (across * side) as usize * 3;
-        let mut sheet = vec![0; row * (down * side) as usize];
+        let mut sheet = room::filled::<u8>(row * (down * side) as usize).map_err(Refusal::Words)?;
         for i in 0..across * down {
             let (x, y) = (i % across, i / across);
             // The middle of its field, but for a step to one side: a pattern in
@@ -323,14 +328,45 @@ impl Job<'_> {
                 error += jp2::loss::jpeg_error(&View { data: &from, stride, w: at.2, h: at.3 }, self.quality.max(1));
             }
             let page = Page { quality: self.quality, threads: self.threads, cancel: self.cancel, ..Page::new(Pixels::Plain(view)) };
-            let mut file = Cursor::new(Vec::new());
+            let mut file = Length::default();
             jp2::write_with(&page, Some(error / places.len() as f64), &mut file)?;
-            return Ok(file.get_ref().len() as f64);
+            return Ok(file.all as f64);
         }
         self.save_pixels(&view, Stage::NONE)?;
-        let size = std::fs::metadata(&self.part).map_or(0, |m| m.len());
+        let size = std::fs::metadata(&*self.part).map_or(0, |m| m.len());
         target::remove(&self.part);
         Ok((size as f64 - once(&self)).max(1.0))
+    }
+}
+
+/// A file of which only the length is wanted.
+#[derive(Default)]
+struct Length {
+    at: u64,
+    all: u64,
+}
+
+impl io::Write for Length {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.at += bytes.len() as u64;
+        self.all = self.all.max(self.at);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl io::Seek for Length {
+    fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+        let at = match to {
+            io::SeekFrom::Start(n) => Some(n),
+            io::SeekFrom::End(n) => self.all.checked_add_signed(n),
+            io::SeekFrom::Current(n) => self.at.checked_add_signed(n),
+        };
+        self.at = at.ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(self.at)
     }
 }
 
@@ -353,7 +389,7 @@ impl Sheets<'_, '_> {
         let sheet = |size: (u32, u32), tiles: (u32, u32, u32), tile: Tile| {
             // (Without the picture's details: they are no longer in the one than in the other.)
             let details = Details { ppi, ..Details::default() };
-            let job = Job { part: target::part_path(out), threads, ..Job::with(details, req, out, s, cancel) };
+            let job = Job { part: Part(target::part_path(out)), threads, ..Job::with(details, req, out, s, cancel) };
             job.sheet(size, tiles, tile)
         };
         let (mut takes, (sheets, thin)) = (None, sheets(req.fmt.key));

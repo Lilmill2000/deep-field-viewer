@@ -26,6 +26,32 @@ use zune_core::bytestream::ZByteReaderTrait;
 use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 
+/// What a buffer that the system has no memory for is refused with. (Its own way
+/// was the end of the program.)
+const NO_MEMORY: &str = "There is not enough memory for the picture";
+
+/// `len` zeros, as `vec![0; len]` gives them, but refused with an error.
+pub(crate) fn zeroes(len: usize) -> Result<Vec<i16>, DecodeErrors> {
+    let refused = DecodeErrors::FormatStatic(NO_MEMORY);
+    let Ok(layout) = core::alloc::Layout::array::<i16>(len) else { return Err(refused) };
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    // SAFETY: the size isn't 0; the block is the global allocator's with the
+    // layout of a vector of `len` numbers, all of them 0, and the vector's own.
+    unsafe {
+        let p = alloc::alloc::alloc_zeroed(layout).cast::<i16>();
+        if p.is_null() { Err(refused) } else { Ok(Vec::from_raw_parts(p, len, len)) }
+    }
+}
+
+impl DecodeErrors {
+    /// Whether it is for want of memory, not for what is in the file.
+    pub fn is_no_memory(&self) -> bool {
+        matches!(self, DecodeErrors::FormatStatic(NO_MEMORY))
+    }
+}
+
 use crate::bitstream::BitStream;
 use crate::color_convert::choose_ycbcr_to_rgb_convert_func;
 use crate::decoder::{ColorConvert16Ptr, IDCTPtr, MAX_COMPONENTS};

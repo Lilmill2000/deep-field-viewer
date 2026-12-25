@@ -20,10 +20,11 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use dfv_core::api::CoreError;
 use libz_rs_sys as z;
 
-use super::pnm::{channel, in_order, light, start, too_big, Picture, Values};
+use super::pnm::{channel, in_order, light, room, start, too_big, Picture, Values};
 use super::{io_refusal, quant, Out, Page};
 use crate::export::jpeg::Stop;
 use crate::export::{cancelled, Refusal};
+use crate::room::filled;
 
 /// The rows of a ZIP block.
 const ROWS: usize = 16;
@@ -50,15 +51,18 @@ pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
     let head = header(&p, halves);
     start(out, &head)?;
     // Where each block begins is known once it is written.
-    let mut table = Vec::with_capacity(blocks * 8);
+    let mut table = filled(blocks * 8).map_err(Refusal::Words)?;
     let mut at = (head.len() + blocks * 8) as u64;
-    start(out, &vec![0; blocks * 8])?;
+    start(out, &table)?;
+    table.clear();
 
     let put = samples(&p, halves);
     let make = |k: usize, buf: &mut Vec<u8>| {
         let first = k as u32 * ROWS as u32;
         let end = (first + ROWS as u32).min(p.h);
-        let mut raw = vec![0; (end - first) as usize * row];
+        let mut raw = Vec::new();
+        room(&mut raw, (end - first) as usize * row)?;
+        raw.resize((end - first) as usize * row, 0);
         for (y, raw) in (first..end).zip(raw.chunks_exact_mut(row)) {
             // By the names of the channels: (A,) B, G, R.
             for (i, dst) in raw.chunks_exact_mut(line).enumerate() {
@@ -66,9 +70,10 @@ pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
             }
         }
         buf.clear();
+        room(buf, 8 + raw.len())?;
         buf.extend_from_slice(&(first as i32).to_le_bytes());
         buf.extend_from_slice(&[0; 4]);
-        if !pack(&guessed(&raw), buf, page.cancel)? {
+        if !pack(&guessed(&raw)?, buf, page.cancel)? {
             buf.truncate(8);
             buf.extend_from_slice(&raw);
         }
@@ -206,8 +211,10 @@ fn whole(h: u16) -> f32 {
 
 /// What is packed in place of a block: the first byte of every two, then the
 /// second ones, each as its difference from the byte before (and 128).
-fn guessed(raw: &[u8]) -> Vec<u8> {
-    let mut out = vec![0; raw.len()];
+fn guessed(raw: &[u8]) -> Result<Vec<u8>, CoreError> {
+    let mut out = Vec::new();
+    room(&mut out, raw.len())?;
+    out.resize(raw.len(), 0);
     let (low, high) = out.split_at_mut(raw.len() / 2);
     for ((l, h), v) in low.iter_mut().zip(high.iter_mut()).zip(raw.as_chunks::<2>().0) {
         [*l, *h] = *v;
@@ -219,7 +226,7 @@ fn guessed(raw: &[u8]) -> Vec<u8> {
         *v = this.wrapping_sub(last).wrapping_add(128);
         last = this;
     }
-    out
+    Ok(out)
 }
 
 /// `data` packed by zlib, after what is in `out`: false when it wouldn't

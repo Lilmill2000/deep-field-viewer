@@ -1,7 +1,7 @@
 //! Pictures too big for the memory whose readers fill one whole frame
 //! (PHASE6_DESIGN 6.3, note of P6-F20a): QOI, TGA, the PNM family, PCX, DDS,
-//! Photoshop, OpenEXR, Radiance HDR, GIF, BMP, JPEG-LS and CMYK JPEG, read a few rows at
-//! a time. So they are held reduced, saved and looked into as a big TIFF is
+//! Photoshop, OpenEXR, Radiance HDR, GIF, BMP, JPEG-LS, CMYK JPEG, WebP, JPEG XR and JPEG 2000, read a few
+//! rows at a time. So they are held reduced, saved and looked into as a big TIFF is
 //! (`reduced`, `export::reduced`).
 //!
 //! What a kind gives is `Rows`: these rows of the picture, please. Most of them
@@ -22,7 +22,10 @@ mod exr;
 mod gif;
 mod inks;
 mod jls;
+mod jp2;
+mod jxr;
 mod packed;
+mod webp;
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -35,6 +38,7 @@ use crate::jpeg::two_stage::Between;
 use crate::mapped::Mapped;
 use crate::messages;
 use crate::rare::{self, tone, Got};
+use crate::rich::More;
 use crate::small::{qoi, Refused};
 use crate::sink::upright_size;
 use crate::sniff::Kind;
@@ -43,7 +47,6 @@ use crate::{BAND, RAM_SHARE};
 
 /// Where a file can be gone on with: all that a reader has to know of what lies
 /// before a row.
-#[derive(Clone)]
 enum At {
     /// The place in the file, and what the kind makes of the numbers.
     Byte(usize, usize, usize),
@@ -51,6 +54,21 @@ enum At {
     Gif(Box<gif::Mark>),
     Jls(Box<crate::jls::Place>),
     Inks(Box<Between>),
+    Webp(webp::Mark),
+}
+
+impl At {
+    /// The same once more. (There are as many as bands, and some have rows.)
+    fn copied(&self) -> Result<At, Error> {
+        Ok(match self {
+            &At::Byte(at, a, b) => At::Byte(at, a, b),
+            At::Qoi(at) => At::Qoi(at.clone()),
+            At::Gif(at) => At::Gif(at.clone()),
+            At::Jls(at) => At::Jls(Box::new(at.copied()?)),
+            At::Inks(at) => At::Inks(at.clone()),
+            At::Webp(at) => At::Webp(at.clone()),
+        })
+    }
 }
 
 /// The rows of a picture, a few at a time.
@@ -68,6 +86,28 @@ trait Rows: Send + Sync {
 
     /// Whether `pass` takes about as long as `rows`.
     fn slow(&self) -> bool {
+        false
+    }
+
+    /// Whether rows are best made by one thread at a time, also where the marks are
+    /// known: it goes on from those made last, and not from a mark.
+    fn alone(&self) -> bool {
+        false
+    }
+
+    /// Whether the marks are ways back in: else its rows are only to be had from the
+    /// top down, once.
+    fn marked(&self) -> bool {
+        true
+    }
+
+    /// `Fill::holds`.
+    fn holds(&self) -> u64 {
+        0
+    }
+
+    /// `Fill::dear`.
+    fn dear(&self) -> bool {
         false
     }
 
@@ -141,6 +181,8 @@ struct Found {
     bits: u8,
     grey: bool,
     alpha: bool,
+    /// `Header::left_out`.
+    more: Option<More>,
     icc: Option<Vec<u8>>,
     how: String,
     /// `Header`'s; the size and the rows are as stored.
@@ -152,14 +194,25 @@ impl Found {
     /// A picture that is stored upright, in colours of 8 bits.
     #[inline(never)]
     fn new((width, height): (usize, usize), order: Order, start: At, bytes: usize, rows: Box<dyn Rows>, how: &str) -> Found {
-        Found { width, height, order, start, unit: 1, bytes, rows, bits: 8, grey: false, alpha: false, icc: None, how: how.into(), turn: 1, ppi: None }
+        Found { width, height, order, start, unit: 1, bytes, rows, bits: 8, grey: false, alpha: false, more: None, icc: None, how: how.into(), turn: 1, ppi: None }
     }
 }
 
+/// `Header::left_out` of a picture with these, for a reader that gives them all.
+fn left_out(alpha: bool, bits: u8) -> Option<More> {
+    let bits = match bits {
+        ..=8 => 8,
+        9..=16 => 16,
+        _ => 32,
+    };
+    (alpha || bits > 8).then_some(More { alpha, bits, brightened: false, measured: Some(false) })
+}
+
 /// The kinds read here.
-const KINDS: [Kind; 14] = [
+const KINDS: [Kind; 17] = [
     Kind::Pnm, Kind::Pam, Kind::Pfm, Kind::Bmp, Kind::Dds, Kind::Psd, Kind::Tga, Kind::Pcx, Kind::Rgbe, Kind::Qoi,
-    Kind::Exr, Kind::Gif, Kind::JpegLs, Kind::Jpeg,
+    Kind::Exr, Kind::Gif, Kind::JpegLs, Kind::Jpeg, Kind::Webp, Kind::JpegXr,
+    Kind::Jpeg2k,
 ];
 
 fn find(kind: Kind, from: &Source) -> Option<Found> {
@@ -178,6 +231,9 @@ fn find(kind: Kind, from: &Source) -> Option<Found> {
         Kind::Gif => gif::find(from),
         Kind::JpegLs => jls::find(from),
         Kind::Jpeg => inks::find(from),
+        Kind::Webp => webp::find(from),
+        Kind::JpegXr => jxr::find(from),
+        Kind::Jpeg2k => jp2::find(from),
         _ => None,
     }
 }
@@ -205,11 +261,12 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget, asked: bool) -> Resu
         return Err(Error::damaged(messages::png_size_claim(w as u64, h as u64)));
     }
     let Some(found) = found else { return Ok(None) };
-    let Found { width, height, order, start, unit, bytes, rows, bits, grey, alpha, icc, how, turn, ppi } = found;
+    let Found { width, height, order, start, unit, bytes, rows, bits, grey, alpha, more, icc, how, turn, ppi } = found;
     let Some((band, piece, scratch)) = from.room(width, height, unit, bytes) else { return Ok(None) };
     (header.width, header.height) = upright_size(turn, width as u32, height as u32);
     (header.bits, header.grey, header.icc, header.how) = (bits, grey, icc, how);
     // (Its rows come on white, and a save says so: `Header::more` stays empty.)
+    header.left_out = more;
     (header.turn, header.ppi, header.alpha) = (turn, ppi, alpha);
     header.band_h = band as u32;
     let marks = Marks(len, Arc::new(Mutex::new(vec![start])));
@@ -284,9 +341,9 @@ impl Big {
             let (n, mut at) = {
                 let marks = lock(&self.marks.1);
                 if let Some(at) = marks.get(i) {
-                    return Ok(at.clone());
+                    return at.copied();
                 }
-                (marks.len(), marks[marks.len() - 1].clone())
+                (marks.len(), marks[marks.len() - 1].copied()?)
             };
             let (mut row, to) = (self.starts(n - 1), self.starts(n));
             while row < to {
@@ -309,10 +366,11 @@ impl Big {
 
     /// Rows `y0..y1`, which begin at the `i`-th mark, into `out`, packed.
     fn read(&self, i: usize, y0: usize, y1: usize, out: &mut [u8], cancel: &AtomicI32) -> Result<(), Error> {
-        let known = lock(&self.marks.1).get(i).cloned();
-        let mut _front = None;
+        let mut _front = self.rows.alone().then(|| lock(&self.front));
+        let known = lock(&self.marks.1).get(i).map(At::copied).transpose()?;
         let mut at = match known {
             Some(at) => at,
+            None if _front.is_some() => self.reach(i, cancel)?,
             None => {
                 let front = lock(&self.front);
                 let at = self.reach(i, cancel)?;
@@ -370,6 +428,11 @@ impl Fill for Big {
         self.read(i, y0, y1, &mut rows[..(y1 - y0) * row], cancel)
     }
 
+    fn workers(&self, cap: usize) -> usize {
+        // (Another band first would have the decoder begin again.)
+        if self.rows.alone() && !self.rows.marked() { 1 } else { cap }
+    }
+
     fn unit(&self, band_h: u32) -> u32 {
         // (A power of two, so that they make up a band.)
         if self.order == Order::Any { ((self.piece as u32 + 1).next_power_of_two() / 2).min(band_h) } else { band_h }
@@ -379,12 +442,20 @@ impl Fill for Big {
         self.order
     }
 
+    fn holds(&self) -> u64 {
+        self.rows.holds()
+    }
+
+    fn dear(&self) -> bool {
+        self.rows.dear()
+    }
+
     fn warning(&self) -> Option<String> {
         self.rows.warning()
     }
 
     fn marks(&self) -> Option<Marks> {
-        (self.order != Order::Any).then(|| self.marks.clone())
+        (self.order != Order::Any && self.rows.marked()).then(|| self.marks.clone())
     }
 
     fn go_by(&mut self, marks: &Marks) {

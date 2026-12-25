@@ -141,7 +141,7 @@ impl Tall {
         let mut sample = Vec::new();
         for &i in &take.of {
             let (y, _, height, _) = p.shape(i);
-            take.rows(p, (i, 0), &all[y as usize * row..(y as usize + height) * row], scale, &mut sample);
+            take.rows(p, (i, 0), &all[y as usize * row..(y as usize + height) * row], scale, &mut sample)?;
         }
         let convert = by(scale.stretch(&sample, workers)?);
         drop(sample);
@@ -354,13 +354,15 @@ impl Take {
     }
 
     /// Those of strip `i`'s rows from `first` on, whose samples are in `buf`.
-    fn rows(&self, p: &Pieces, (i, first): (usize, usize), buf: &[u8], scale: &Scale, out: &mut Vec<f64>) {
+    fn rows(&self, p: &Pieces, (i, first): (usize, usize), buf: &[u8], scale: &Scale, out: &mut Vec<f64>) -> Result<(), Error> {
         let Some(step) = self.step else { return p.pick((i, first), self.of.len(), scale, buf, out) };
         let px = p.spec.spp * p.spec.dtype.size;
         let top = p.shape(i).0 as usize + first;
         for (_, row) in buf.chunks_exact(p.width as usize * px).enumerate().filter(|(y, _)| (top + y) % step == 0) {
+            scale.room((p.width as usize).div_ceil(step), out)?;
             row.chunks_exact(px).step_by(step).for_each(|px| scale.take(px, out));
         }
+        Ok(())
     }
 
     /// Those of strip `i`, which is decoded for them a part at a time.
@@ -369,8 +371,13 @@ impl Take {
         if p.left_out(i) {
             return Ok(out);
         }
-        let short = strip(p, i, &AtomicI32::new(0), 1, None, |y, _, samples| self.rows(p, (i, y), samples, scale, &mut out));
-        match short {
+        let mut full = Ok(());
+        let short = strip(p, i, &AtomicI32::new(0), 1, None, |y, _, samples| {
+            if full.is_ok() {
+                full = self.rows(p, (i, y), samples, scale, &mut out);
+            }
+        });
+        match full.and(short) {
             Ok(false) => Ok(out),
             Ok(true) if self.step.is_some() => Ok(out),
             Ok(true) => Err(Sampled::Short(format!("piece {i} decodes to fewer rows than it has"))),

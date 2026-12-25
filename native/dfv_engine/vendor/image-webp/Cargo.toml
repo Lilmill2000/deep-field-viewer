@@ -11,6 +11,13 @@
 #     pub(crate), for src/dfv.rs;
 #   - src/lossless/decoder/mod.rs: the buffers that grow with the picture are
 #     asked for, not taken for granted (P6-F8);
+#   - P6-F20b, 2026-12-24: a lossless picture is decoded a few rows at a time
+#     (src/lossless/decoder/parts.rs, new; the entropy decoder can stop after
+#     any pixel and go on, and keeps no more of what it has written than the
+#     codes reach back; reverse_transform.rs takes some rows), an opacity as
+#     well, and a lossy picture's parser can be put where a row begins.
+#     src/dfv.rs: `Lossless`, `Opacity`, `Parser::place` and `go_to` in place
+#     of the decoders of a whole picture;
 #   - this manifest: the dev-dependencies are dropped (they would add crates
 #     to the workspace lock; the crate's own tests are not run here), and
 #     `homepage` (the same as `repository`: Cargo warns of it for a path

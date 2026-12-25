@@ -12,7 +12,11 @@
 //! Colours: a lossy file is kept in the format's own colour space (XYB), and
 //! libjxl gives it in any other: sRGB is asked for, whatever the file was made
 //! from. A lossless one keeps its numbers: linear light goes through the
-//! display curve, any other colours but sRGB keep their ICC profile.
+//! display curve, any other colours but sRGB keep their ICC profile. HDR (PQ,
+//! HLG) comes in its own numbers either way, 16 bits of them, and goes through
+//! the one tone curve (`colour::nclx::Light`; PHASE6_DESIGN 5.1, F23). So do
+//! the colours of a lossy file that are multiplied by their opacity, unless they
+//! are sRGB's: libjxl divides them last, which is right in their own numbers only.
 //!
 //! The first frame of an animation is shown; all of them are `frames.rs`'s.
 //! libjxl turns the picture upright.
@@ -29,6 +33,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::budget::Budget;
 use crate::clib::jxl::{self as lib, *};
+use crate::colour::nclx::{self, Curve, Light};
 use crate::error::Error;
 use crate::mapped::Mapped;
 use crate::messages;
@@ -58,10 +63,10 @@ pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan),
     fits_room(head.width as usize, head.height as usize, 3, budget, NAME).map_err(refused)?;
     header.width = head.width;
     header.height = head.height;
-    header.bits = head.shown_bits();
+    header.bits = head.shown_bits;
     header.grey = head.grey;
     header.alpha = head.alpha;
-    header.icc = head.icc.clone();
+    header.icc = head.icc.as_deref().map(crate::room::profile);
     header.ppi = None;
     header.band_h = BAND;
     header.how = "JPEG XL via imagecodecs".to_string();
@@ -97,6 +102,15 @@ enum Sample {
 }
 
 impl Sample {
+    fn of(exponent: u32, bits: u32) -> Sample {
+        match (exponent, bits) {
+            (0, 0..=8) => Sample::U8,
+            (0, 9..=16) => Sample::U16,
+            (1.., 16) => Sample::F16,
+            _ => Sample::F32,
+        }
+    }
+
     /// libjxl's number for it.
     fn data_type(self) -> c_int {
         match self {
@@ -119,9 +133,19 @@ struct Head {
     sample: Sample,
     /// Bits a whole number uses (1 to 16).
     depth: u32,
-    /// The pixels are to be asked for in sRGB: a lossy picture in other colours. (In
-    /// sRGB's light if `linear`.)
-    ask_srgb: bool,
+    /// The file's samples are whole numbers.
+    whole: bool,
+    /// The colours to ask for: of a lossy picture, unless it is sRGB's.
+    ask: Option<ColorEncoding>,
+    /// The samples are to fill their type, whatever the file says of their bits.
+    filled: bool,
+    /// HDR, or a lossy file's colours divided by their opacity in their own numbers: 16 bits,
+    /// what red, green, blue and white are, and the curve. They become sRGB's here.
+    own: Option<(nclx::Corners, Curve)>,
+    /// Light of other primaries than sRGB's (F32 samples): what brings it to them.
+    across: Option<[[f32; 3]; 3]>,
+    /// Bits of the file's samples, as the status line shows them.
+    shown_bits: u8,
     /// The pixels count light.
     linear: bool,
     icc: Option<Vec<u8>>,
@@ -145,25 +169,33 @@ impl Head {
         let light = color.is_some_and(|c| c.transfer_function == TRANSFER_LINEAR);
         // (Light that was multiplied by the opacity has to be divided by it as light, and
         // libjxl divides last: so it gives light then, and the curve is put on here.)
-        let linear = light && (!xyb || info.alpha_premultiplied != 0);
-        let icc = if xyb || srgb || linear { None } else { dec.icc() };
+        let multiplied = info.alpha_premultiplied != 0;
+        let linear = light && (!xyb || multiplied);
+        // (And colours of another curve or other primaries in those, not in sRGB's.)
+        let own = color.filter(|c| matches!(c.transfer_function, TRANSFER_PQ | TRANSFER_HLG) || xyb && multiplied && !srgb && !light);
+        let own = own.and_then(|c| Some((corners(&c), curve(&c)?)));
+        let icc = if own.is_some() || xyb || srgb || linear { None } else { dec.icc() };
         let icc = icc.filter(|icc| icc.get(16..20) == Some(if grey { b"GRAY" } else { b"RGB " }));
         // (Light of 8 bits has too few dark levels: a lossy file has more.)
         let bits = if linear && xyb { info.bits_per_sample.max(16) } else { info.bits_per_sample };
-        let sample = match (info.exponent_bits_per_sample, bits) {
-            (0, 0..=8) => Sample::U8,
-            (0, 9..=16) => Sample::U16,
-            (1.., 16) => Sample::F16,
-            _ => Sample::F32,
-        };
+        let sample = Sample::of(info.exponent_bits_per_sample, bits);
+        let shown_bits = shown_bits(sample, bits, linear);
+        let (sample, bits) = if own.is_some() { (Sample::U16, 16) } else { (sample, bits) };
+        // (Of a lossy file libjxl gives light in sRGB's primaries.)
+        let across = color.filter(|_| linear && !xyb && !grey).and_then(|c| nclx::to_srgb(corners(&c)));
         Ok(Head {
             width: info.xsize,
             height: info.ysize,
             grey,
             alpha: info.alpha_bits > 0,
-            sample,
+            sample: if across.is_some() { Sample::F32 } else { sample },
             depth: bits,
-            ask_srgb: xyb && !srgb,
+            whole: info.exponent_bits_per_sample == 0,
+            ask: if !xyb || srgb { None } else if own.is_some() { color } else { Some(srgb_encoding(grey, linear)) },
+            filled: own.is_some() || xyb && linear,
+            own,
+            across,
+            shown_bits,
             linear,
             icc,
             moves: info.have_animation != 0,
@@ -176,16 +208,48 @@ impl Head {
     fn tone(&self) -> Tone {
         Tone { depth: Some(self.depth), linear: Some(self.linear), ..Tone::default() }
     }
+}
 
-    /// Bits a sample, as the status line shows them.
-    fn shown_bits(&self) -> u8 {
-        let values = match self.sample {
-            Sample::U8 => Values::U8(Vec::new()),
-            Sample::U16 => Values::U16(Vec::new()),
-            Sample::F16 => Values::F16(Vec::new()),
-            Sample::F32 => Values::F32(Vec::new()),
-        };
-        tone::bits_of(&Array { width: 0, height: 0, channels: 1, values }, self.tone())
+/// Bits a sample, as the status line shows them.
+fn shown_bits(sample: Sample, depth: u32, linear: bool) -> u8 {
+    let values = match sample {
+        Sample::U8 => Values::U8(Vec::new()),
+        Sample::U16 => Values::U16(Vec::new()),
+        Sample::F16 => Values::F16(Vec::new()),
+        Sample::F32 => Values::F32(Vec::new()),
+    };
+    tone::bits_of(&Array { width: 0, height: 0, channels: 1, values }, Tone { depth: Some(depth), linear: Some(linear), ..Tone::default() })
+}
+
+/// sRGB, or its light.
+fn srgb_encoding(grey: bool, light: bool) -> ColorEncoding {
+    // SAFETY: plain numbers, which the call sets.
+    let mut srgb = unsafe {
+        let mut srgb: ColorEncoding = zeroed();
+        JxlColorEncodingSetToSRGB(&mut srgb, grey as c_int);
+        srgb
+    };
+    if light {
+        srgb.transfer_function = TRANSFER_LINEAR;
+    }
+    srgb
+}
+
+/// Where a file's red, green, blue and white lie. (libjxl fills the numbers in,
+/// also of those that have a name; a grey picture has a white alone.)
+fn corners(c: &ColorEncoding) -> nclx::Corners {
+    let [white, red, green, blue] = [c.white_point_xy, c.primaries_red_xy, c.primaries_green_xy, c.primaries_blue_xy].map(|[x, y]| (x, y));
+    if c.color_space == SPACE_GRAY { nclx::SRGB_CORNERS } else { [red, green, blue, white] }
+}
+
+/// A file's curve; None: libjxl knows none.
+fn curve(c: &ColorEncoding) -> Option<Curve> {
+    match c.transfer_function {
+        TRANSFER_GAMMA if c.gamma > 0.0 => Some(Curve::Power(1.0 / c.gamma)),
+        // (libjxl's white is 1 here, not the cinema's 48 of 52.37 nits.)
+        TRANSFER_DCI => Some(Curve::Power(2.6)),
+        TRANSFER_709 | TRANSFER_LINEAR | TRANSFER_SRGB | TRANSFER_PQ | TRANSFER_HLG => Some(Curve::Named(c.transfer_function as u16)),
+        _ => None,
     }
 }
 
@@ -329,17 +393,10 @@ impl<'a> Decoder<'a> {
             return Err(Failed::Said("the file has changed since it was opened".to_string()));
         }
         self.expect(DEC_COLOR_ENCODING)?;
-        if head.ask_srgb {
-            // SAFETY: plain numbers; a live decoder. A libjxl that won't gives
-            // the colours the file describes, as in Python.
-            unsafe {
-                let mut srgb: ColorEncoding = zeroed();
-                JxlColorEncodingSetToSRGB(&mut srgb, head.grey as c_int);
-                if head.linear {
-                    srgb.transfer_function = TRANSFER_LINEAR;
-                }
-                JxlDecoderSetPreferredColorProfile(self.dec.dec, &srgb);
-            }
+        if let Some(ask) = &head.ask {
+            // SAFETY: a live decoder. A libjxl that won't gives the colours the
+            // file describes, as in Python.
+            unsafe { JxlDecoderSetPreferredColorProfile(self.dec.dec, ask) };
         }
         Ok(())
     }
@@ -359,8 +416,8 @@ impl<'a> Decoder<'a> {
                 return Err(returned("JxlDecoderSetMultithreadedImageOutCallback", status));
             }
             if matches!(taker.sample, Sample::U8 | Sample::U16) {
-                // (`Head::read` asks for more bits than the file says it has of a lossy one's light.)
-                let kind = if head.ask_srgb && head.linear { BIT_DEPTH_FROM_PIXEL_FORMAT } else { BIT_DEPTH_FROM_CODESTREAM };
+                // (`Head::read` asks for more bits than the file says it has of a lossy one's light, and of `Head::own`.)
+                let kind = if head.filled { BIT_DEPTH_FROM_PIXEL_FORMAT } else { BIT_DEPTH_FROM_CODESTREAM };
                 let depth = lib::BitDepth { kind, bits_per_sample: 0, exponent_bits_per_sample: 0 };
                 let status = JxlDecoderSetImageOutBitDepth(self.dec.dec, &depth);
                 if status != DEC_SUCCESS {
@@ -399,9 +456,7 @@ impl<'a> Decoder<'a> {
             if JxlDecoderGetICCProfileSize(self.dec.dec, PROFILE_ORIGINAL, &mut size) != DEC_SUCCESS {
                 return None;
             }
-            let mut icc = Vec::new();
-            icc.try_reserve_exact(size).ok()?;
-            icc.resize(size, 0u8);
+            let mut icc = crate::room::or_left_out(crate::room::filled::<u8>(size))?;
             (JxlDecoderGetColorAsICCProfile(self.dec.dec, PROFILE_ORIGINAL, icc.as_mut_ptr(), size) == DEC_SUCCESS).then_some(icc)
         }
     }
@@ -636,7 +691,7 @@ unsafe extern "C" fn on_the_pool(user: *mut c_void, opaque: *mut c_void, init: R
     unsafe {
         let workers = &*(user as *const Workers);
         let count = (end.saturating_sub(start)) as usize;
-        let lease = (workers.most.min(count) > 1).then(|| dfv_core::api::pool_for(workers.most.min(count) - 1));
+        let lease = (workers.most.min(count) > 1).then(|| dfv_core::api::pool_if(workers.most.min(count) - 1)).flatten();
         let helpers = lease.as_ref().map_or(0, |l| l.free().min(workers.most.min(count) - 1));
         let status = init(opaque, helpers + 1);
         if status != 0 {
@@ -680,6 +735,16 @@ enum Ink {
     Table(Vec<u8>),
     /// A float; true: it counts light.
     Float(bool),
+    /// `Head::own`, three colours of 16 bits together.
+    Own(Box<Light>),
+    /// Light of other primaries, three floats together.
+    Across([[f32; 3]; 3]),
+}
+
+/// Light by the matrix `m`.
+#[inline(always)]
+fn across(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    m.map(|m| m[0] * v[0] + m[1] * v[1] + m[2] * v[2])
 }
 
 impl Ink {
@@ -700,7 +765,12 @@ impl Ink {
     /// The colours', and the transparency's, which never counts light.
     fn both(head: &Head) -> [Ink; 2] {
         let cover = if head.alpha { Ink::of(head, Tone { linear: Some(false), ..head.tone() }) } else { Ink::Same };
-        [Ink::of(head, head.tone()), cover]
+        let colours = match (&head.own, head.across) {
+            (Some((corners, curve)), _) => Ink::Own(Box::new(Light::between(*corners, *curve))),
+            (_, Some(m)) => Ink::Across(m),
+            _ => Ink::of(head, head.tone()),
+        };
+        [colours, cover]
     }
 }
 
@@ -784,11 +854,17 @@ unsafe extern "C" fn canvas_run<const PX: usize>(run: *mut c_void, _thread: usiz
             }
             Sample::U16 | Sample::F16 => {
                 let v = std::slice::from_raw_parts(pixels as *const u16, samples);
-                lay(canvas, v, out, |v| v as usize, |_, _| 0);
+                match &canvas.inks[0] {
+                    Ink::Own(light) => lay_whole(canvas, v, out, |v| light.one(v), |v| v as usize, |_, _| 0),
+                    _ => lay(canvas, v, out, |v| v as usize, |_, _| 0),
+                }
             }
             Sample::F32 => {
                 let v = std::slice::from_raw_parts(pixels as *const f32, samples);
-                lay(canvas, v, out, |_| 0, tone::float_byte);
+                match &canvas.inks[0] {
+                    Ink::Across(m) => lay_whole(canvas, v, out, |v| across(m, v).map(|v| tone::float_byte(v, true)), |_| 0, tone::float_byte),
+                    _ => lay(canvas, v, out, |_| 0, tone::float_byte),
+                }
             }
         }
         canvas.landed(y, count);
@@ -799,20 +875,30 @@ unsafe extern "C" fn canvas_run<const PX: usize>(run: *mut c_void, _thread: usiz
 /// `direct` its byte where there is none (true: it counts light).
 #[inline(always)]
 fn lay<T: Copy, const PX: usize>(canvas: &Canvas<PX>, v: &[T], out: &mut [u8], index: impl Fn(T) -> usize, direct: impl Fn(T, bool) -> u8) {
-    let byte = |ink: &Ink, v: T| match ink {
-        Ink::Same => direct(v, false),
+    let ink = &canvas.inks[0];
+    lay_whole(canvas, v, out, |v| v.map(|v| byte(ink, v, &index, &direct)), &index, &direct);
+}
+
+/// A sample's byte, as `lay` has it.
+#[inline(always)]
+fn byte<T: Copy>(ink: &Ink, v: T, index: impl Fn(T) -> usize, direct: impl Fn(T, bool) -> u8) -> u8 {
+    match ink {
         Ink::Table(t) => t[index(v)],
         Ink::Float(light) => direct(v, *light),
-    };
+        _ => direct(v, false),
+    }
+}
+
+/// `lay` with `colour` for the three colours together.
+#[inline(always)]
+fn lay_whole<T: Copy, const PX: usize>(canvas: &Canvas<PX>, v: &[T], out: &mut [u8], colour: impl Fn([T; 3]) -> [u8; 3], index: impl Fn(T) -> usize, direct: impl Fn(T, bool) -> u8) {
     let colours = canvas.channels - (1 - canvas.channels % 2);
     let mut least = 255;
     for (p, out) in v.chunks_exact(canvas.channels).zip(out.chunks_exact_mut(PX)) {
-        for (k, o) in out[..3].iter_mut().enumerate() {
-            *o = byte(&canvas.inks[0], p[if colours == 1 { 0 } else { k }]);
-        }
+        out[..3].copy_from_slice(&colour(if colours == 1 { [p[0]; 3] } else { [p[0], p[1], p[2]] }));
         let mut a = 255;
         if colours < canvas.channels {
-            a = byte(&canvas.inks[1], p[colours]) as u32;
+            a = byte(&canvas.inks[1], p[colours], &index, &direct) as u32;
             least = a.min(least);
             if a < 255 && PX == 3 {
                 for (o, page) in out.iter_mut().zip(PAGE) {

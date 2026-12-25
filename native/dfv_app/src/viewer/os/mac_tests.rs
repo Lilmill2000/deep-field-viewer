@@ -254,7 +254,7 @@ fn boxes() -> Vec<(String, Dialog)> {
     let mut all = Vec::new();
     for f in &SAVE {
         for lossless in [false, true].into_iter().filter(|l| f.quality > 0 && (!l || f.lossless)) {
-            let summary = crate::viewer::tools::words::options(name, (12_345, 6_789), 16);
+            let summary = crate::viewer::tools::words::options(name, (12_345, 6_789), &[dfv_engine::export::Lost::Bits(16)]);
             all.push((format!("options of {}, lossless {lossless}", f.key), options::dialog(f, &summary, (100, lossless), Host::new)));
         }
         all.push((format!("question of {}", f.key), close::dialog(name, f, Host::new)));

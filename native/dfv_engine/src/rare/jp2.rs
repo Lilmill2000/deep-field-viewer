@@ -21,16 +21,19 @@ pub(crate) mod boxes;
 mod codestream;
 mod look;
 mod needs;
+mod rows;
 pub(crate) mod samples;
 mod tile;
 pub(crate) mod wave;
+
+pub(crate) use rows::ByRows;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use self::boxes::{Said, Size};
-use self::codestream::{Reader, Trouble};
+use self::codestream::{Reader, Tile, Trouble};
 use self::look::{Brush, Far, Look};
 use self::tile::{decode_blocks, raise, Work};
 use self::wave::zeroes;
@@ -49,6 +52,7 @@ use crate::{BAND, PAGE, RAM_SHARE};
 
 /// How messages name the file.
 const NAME: &str = "JPEG 2000";
+const HOW: &str = "JPEG 2000 via imagecodecs";
 /// Samples of the tiles that are decoded at the same time.
 const BATCH: usize = 48 << 20;
 /// Rows of a tile a thread paints at once.
@@ -118,14 +122,19 @@ fn planned(mut header: Header, data: Mapped, budget: Budget) -> Result<(Header, 
     header.bits = look.bits;
     header.grey = look.grey();
     header.alpha = look.alpha();
-    let wanted: &[u8; 4] = if look.grey() { b"GRAY" } else { b"RGB " };
-    header.icc = said.boxes.icc.clone().filter(|_| look.profiled()).map(|r| data[r].to_vec()).filter(|icc| icc.get(16..20) == Some(wanted));
+    header.icc = profile(&said, &look, &data);
     header.ppi = said.boxes.ppi;
     header.band_h = BAND;
-    header.how = "JPEG 2000 via imagecodecs".to_string();
+    header.how = HOW.to_string();
     header.more = look.more().map(|(alpha, bits)| More { alpha, bits, brightened: false, measured: Some(false) });
     let work = Jp2Whole { data, said, share, scratch, more: header.more.is_some(), opaque: header.opaque.clone() };
     Ok((header, Plan::Whole { decode: Box::new(work), scratch }))
+}
+
+/// The file's profile, if it is for its colours.
+fn profile(said: &Said, look: &Look, data: &[u8]) -> Option<Vec<u8>> {
+    let wanted: &[u8; 4] = if look.grey() { b"GRAY" } else { b"RGB " };
+    said.boxes.icc.clone().filter(|_| look.profiled()).map(|r| crate::room::profile(&data[r])).filter(|icc| icc.get(16..20) == Some(wanted))
 }
 
 /// Python's answer for a file its decoder does not read (`_unreadable`).
@@ -250,6 +259,8 @@ impl Jp2Whole {
 /// The frame, painted by many threads, and the bands of it that are done.
 struct Canvas<'a> {
     out: *mut u8,
+    /// The picture's row that is its first.
+    top: usize,
     width: usize,
     height: usize,
     /// Bytes a pixel, and whether they are a rich picture's.
@@ -274,6 +285,7 @@ impl<'a> Canvas<'a> {
         assert_eq!(out.len(), width * height * size);
         Canvas {
             out: out.as_mut_ptr(),
+            top: 0,
             width,
             height,
             size,
@@ -291,6 +303,7 @@ impl<'a> Canvas<'a> {
     /// Nobody else may have any of these pixels.
     #[allow(clippy::mut_from_ref)]
     unsafe fn row(&self, y: usize, x0: usize, x1: usize) -> &mut [u8] {
+        let y = y.wrapping_sub(self.top);
         assert!(x0 <= x1 && x1 <= self.width && y < self.height);
         // SAFETY: inside the frame, as just checked; the rest is the caller's.
         unsafe { std::slice::from_raw_parts_mut(self.out.add((y * self.width + x0) * self.size), (x1 - x0) * self.size) }
@@ -298,6 +311,9 @@ impl<'a> Canvas<'a> {
 
     /// `width` pixels of each of the rows `y0..y1` have landed.
     fn landed(&self, y0: usize, y1: usize, width: usize) {
+        if self.left.is_empty() {
+            return;
+        }
         let band = BAND as usize;
         let mut full = false;
         for b in y0 / band..y1.div_ceil(band) {
@@ -318,20 +334,17 @@ impl<'a> Canvas<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn decode(
-    mut reader: Reader,
-    said: &Said,
-    mut look: Look,
-    to: Target,
-    opaque: &Opaque,
-    cancel: &AtomicI32,
-    workers: usize,
-    rows: &dyn RowsDone,
-) -> Result<Option<String>, Error> {
-    let from = (said.size.x0, said.size.y0);
-    let (width, height) = (look.width as usize, look.height as usize);
-    // Every tile's lists: what is coded where.
+/// Every tile, undecoded.
+struct Lists {
+    works: Vec<Work>,
+    /// Of each of the picture's tiles, whether it is there.
+    seen: Vec<u8>,
+    short: bool,
+    damaged: bool,
+}
+
+/// Every tile's lists: what is coded where. `each` is given a tile first.
+fn lists(mut reader: Reader, said: &Said, look: &Look, cancel: &AtomicI32, each: &dyn Fn(&mut Tile)) -> Result<Lists, Error> {
     let (across, down) = said.size.tiles();
     let count = (across * down) as usize;
     let mut seen = zeroes::<u8>(count).ok_or_else(no_memory)?;
@@ -339,11 +352,12 @@ fn decode(
     let (mut works, mut damaged) = (Vec::new(), false);
     while cancel.load(Ordering::Relaxed) == 0 {
         match reader.next_tile() {
-            Ok(Some(tile)) => {
+            Ok(Some(mut tile)) => {
                 let last = tile.last;
                 // (One without data has no components.)
                 let index = tile.counts.index as usize;
                 if tile.counts.comps as usize == precisions.len() && seen.get(index) == Some(&0) {
+                    each(&mut tile);
                     works.push(Work::new(tile, &precisions, &look.needed)?);
                     seen[index] = 1;
                 }
@@ -367,6 +381,23 @@ fn decode(
     if works.is_empty() {
         return Err(Error::damaged(messages::INCOMPLETE));
     }
+    Ok(Lists { works, seen, short, damaged })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode(
+    reader: Reader,
+    said: &Said,
+    mut look: Look,
+    to: Target,
+    opaque: &Opaque,
+    cancel: &AtomicI32,
+    workers: usize,
+    rows: &dyn RowsDone,
+) -> Result<Option<String>, Error> {
+    let from = (said.size.x0, said.size.y0);
+    let (width, height) = (look.width as usize, look.height as usize);
+    let Lists { mut works, seen, short, mut damaged } = lists(reader, said, &look, cancel, &|_| {})?;
 
     // First the lowest resolutions of all of them, for a look.
     let least = works.iter().map(Work::resolutions).min().unwrap_or(1);
@@ -376,8 +407,8 @@ fn decode(
     let shown = less == LOOK_LESS && matches!(to, Target::Frame(_));
     let first = shown || look.maybe_alpha.is_some();
     if first {
-        damaged |= decode_blocks(&mut works, |n| 0..n - less, workers, cancel)?;
-        raise(&mut works, |n| n - 1 - less, workers, cancel)?;
+        damaged |= decode_blocks(&mut works, &|n| 0..n - less, workers, cancel)?;
+        raise(&mut works, &|n| n - 1 - less, workers, cancel)?;
         if let Some(a) = look.maybe_alpha {
             // A plane of zeros: nothing is coded for it above, and all is 0 here.
             let mut any = false;
@@ -425,8 +456,8 @@ fn decode(
     while !works.is_empty() {
         let rest = works.split_off(batch(&works));
         let mut batch = std::mem::replace(&mut works, rest);
-        damaged |= decode_blocks(&mut batch, detail, workers, cancel)?;
-        raise(&mut batch, |n| n.saturating_sub(2), workers, cancel)?;
+        damaged |= decode_blocks(&mut batch, &detail, workers, cancel)?;
+        raise(&mut batch, &|n| n.saturating_sub(2), workers, cancel)?;
         paint(&batch, &look, &far, from, 0, &canvas, workers, cancel)?;
         let_go(batch, workers);
     }
@@ -476,7 +507,7 @@ fn gather(
             work.comps.iter_mut().enumerate().for_each(|(i, own)| own.idle |= i != c);
         }
         damaged |= decode_blocks(now, &detail, workers, cancel)?;
-        raise(now, |n| n - 1, workers, cancel)?;
+        raise(now, &|n| n - 1, workers, cancel)?;
         for (work, idle) in now.iter_mut().zip(idle) {
             far.take(&work.comps[c])?;
             work.comps[c].let_go();
@@ -503,7 +534,7 @@ fn let_go(works: Vec<Work>, workers: usize) {
 /// The page's colour where a tile is missing.
 fn blank(canvas: &Canvas, look: &Look, from: (u32, u32), tile: [i32; 4]) {
     let [x0, y0, x1, y1] = look.place(tile, from, 0);
-    let (x1, y1) = (x1.min(canvas.width), y1.min(canvas.height));
+    let (x1, y0, y1) = (x1.min(canvas.width), y0.max(canvas.top), y1.min(canvas.top + canvas.height));
     if x0 >= x1 || y0 >= y1 {
         return;
     }
@@ -534,13 +565,13 @@ fn paint(
     let mut parts: Vec<(usize, usize, usize)> = Vec::new();
     for (i, work) in works.iter().enumerate() {
         let [_, y0, _, y1] = look.place(work.corners(), from, reduce);
-        parts.extend((y0..y1).step_by(PAINT_ROWS).map(|y| (y, y0, i)));
+        parts.extend((y0.max(canvas.top)..y1.min(canvas.top + canvas.height)).step_by(PAINT_ROWS).map(|y| (y, y0, i)));
     }
     parts.sort_unstable();
     run_tasks(parts.len(), workers, cancel, |n| {
         let (first, top, i) = parts[n];
         let [x0, _, x1, y1] = look.place(works[i].corners(), from, reduce);
-        let (x1, end) = (x1.min(canvas.width), y1.min(canvas.height).min(first + PAINT_ROWS));
+        let (x1, end) = (x1.min(canvas.width), y1.min(canvas.top + canvas.height).min(first + PAINT_ROWS));
         if x0 >= x1 || first >= end {
             return Ok(());
         }

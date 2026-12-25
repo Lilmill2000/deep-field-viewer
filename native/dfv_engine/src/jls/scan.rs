@@ -10,6 +10,8 @@
 //! out when the context learns.
 
 use super::coding::{new_cpu, Coding, Context, CONTEXTS, JUMP, LONG, RUNS};
+use crate::error::Error;
+use crate::room;
 use std::hint::select_unpredictable as unforeseen;
 use std::sync::OnceLock;
 
@@ -293,10 +295,10 @@ fn error(code: u32, less: u32) -> (i32, u32) {
 }
 
 impl Tables {
-    pub fn new(coding: Coding) -> Tables {
+    pub fn new(coding: Coding) -> Result<Tables, Error> {
         let (most, near, [t1, t2, t3]) = (coding.most, coding.near, coding.steps);
         let len = 2 * most as usize + 2;
-        let mut grades = vec![0; 2 * len];
+        let mut grades = room::filled(2 * len)?;
         let (row, opposite) = grades.split_at_mut(len);
         let mut from = 0;
         // (The first difference of the next grade, from -4 on.)
@@ -306,7 +308,7 @@ impl Tables {
             opposite[from..to].fill(16 * grade);
             from = to;
         }
-        Tables { coding, grades, shares: coding.shares(), shorts: short_codes() }
+        Ok(Tables { coding, grades, shares: coding.shares(), shorts: short_codes() })
     }
 }
 
@@ -334,8 +336,8 @@ fn grade_row(coding: &Coding, above: &[u16], n: usize, marks: &mut [i16], steps:
 
 impl Scan {
     /// The scan whose data begins at `at`.
-    pub fn new(coding: Coding, mixed: Mixed, parts: usize, width: usize, at: usize) -> Scan {
-        Scan {
+    pub fn new(coding: Coding, mixed: Mixed, parts: usize, width: usize, at: usize) -> Result<Scan, Error> {
+        Ok(Scan {
             coding,
             newest: new_cpu(),
             mixed,
@@ -345,10 +347,31 @@ impl Scan {
             contexts: Box::new(coding.fresh()),
             runs: [0; 4],
             above: Vec::new(),
-            here: vec![0; parts * (width + 2)],
+            here: room::filled(parts * (width + 2))?,
             marks: Vec::new(),
             steps: Vec::new(),
+        })
+    }
+
+    /// Once more.
+    pub fn copied(&self) -> Result<Scan, Error> {
+        let Scan { coding, newest, mixed, parts, width, ref far, ref contexts, runs, ref above, ref here, ref marks, ref steps } = *self;
+        let [above, here] = [room::copied(above)?, room::copied(here)?];
+        let [marks, steps] = [room::copied(marks)?, room::copied(steps)?];
+        Ok(Scan { coding, newest, mixed, parts, width, far: far.clone(), contexts: contexts.clone(), runs, above, here, marks, steps })
+    }
+
+    /// Room for what a row is worked out in, before the first and after `rest`.
+    pub fn ready(&mut self) -> Result<(), Error> {
+        let apart = if self.mixed == Mixed::BySample { self.parts } else { 1 };
+        fn room<T: Copy + Default>(v: &mut Vec<T>, len: usize) -> Result<(), Error> {
+            room::more(v, len.saturating_sub(v.len()))?;
+            v.resize(len, T::default());
+            Ok(())
         }
+        room(&mut self.above, self.here.len())?;
+        room(&mut self.marks, self.width * apart)?;
+        room(&mut self.steps, (self.width + 1) * apart)
     }
 
     /// Begin anew at `at`, as after a restart marker.
@@ -392,11 +415,8 @@ impl Scan {
 
     fn read_row(&mut self, data: &[u8], tables: &Tables) -> Result<(), Broken> {
         assert!(tables.coding == self.coding);
-        // (Only after `rest` it is of another length.)
-        let apart = if self.mixed == Mixed::BySample { self.parts } else { 1 };
-        self.above.resize(self.here.len(), 0);
-        self.marks.resize(self.width * apart, 0);
-        self.steps.resize((self.width + 1) * apart, 0);
+        // (`ready` made them.)
+        assert!(self.above.len() == self.here.len());
         std::mem::swap(&mut self.above, &mut self.here);
         let kind = self.coding.kind();
         if self.mixed == Mixed::BySample {

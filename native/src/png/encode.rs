@@ -557,8 +557,11 @@ pub fn encode(
     let level = cpu::level();
     let mut adler = 1u32;
 
-    if pool::in_callback() {
-        // Called from inside a callback of another call into this library,
+    if pool::in_callback() || pool::pool().current_thread_index().is_some() {
+        // On a thread of the pool (a frame of an animation, made beside others): the
+        // workers would need another one, and there is none on a PC with one CPU, when
+        // no more could be started, or when all are here (P6-W5b's review: it hung).
+        // Or called from inside a callback of another call into this library,
         // which may hold pool threads that wait for that callback to return:
         // nothing here may wait for the pool. Slab by slab on this thread.
         let never = AtomicBool::new(false);

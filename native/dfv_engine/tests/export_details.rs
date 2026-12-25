@@ -539,9 +539,9 @@ fn another_picture_in_the_file_by_then() {
             assert_eq!(saved.lost.contains(&Lost::Source), lost, "{key}, {what}: {:?}", saved.lost);
             assert!(!found_in(&file, b"Brought by another"), "{key}, {what}");
             assert_eq!((store.header().ppi, saved.ppi), (Some(72.0), 72.0), "{key}, {what}");
-            // (EXIF turns it a quarter. A PDF isn't read here.)
+            // (EXIF turns it a quarter.)
             assert!(saved.width == 200 || *key == "ico", "{key}, {what}: {} wide", saved.width);
-            assert!(*key == "pdf" || pixels(&to).0 == saved.width, "{key}, {what}");
+            assert_eq!(pixels(&to).0, saved.width, "{key}, {what}");
             if lost {
                 assert_eq!(saved.lost.len(), 1, "{key}, {what}: {:?}", saved.lost);
                 // (With all of them removed nothing is missing. A PDF takes the file's JPEG then.)

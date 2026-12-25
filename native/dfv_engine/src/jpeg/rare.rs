@@ -77,7 +77,7 @@ use crate::colour::cmyk::{self, Inks};
 use crate::error::Error;
 use crate::jpeg::segments::{read_header_loose, FrameInfo, JpegHeader};
 use crate::jpeg::tail::{finishes, one_scan, tail, Tail};
-use crate::jpeg::turbo::{Facts, Layout, Turbo, Warned};
+use crate::jpeg::turbo::{self, Facts, Layout, Turbo, Warned};
 use crate::mapped::Mapped;
 use crate::messages;
 use crate::sink::{upright_at, upright_size};
@@ -85,6 +85,7 @@ use crate::small::{self, pil, Refused};
 use crate::sniff::Kind;
 use crate::store::{holding, Header, Plan, Whole};
 use crate::text::py_strip;
+use crate::work::next_reader;
 use crate::{BAND, RAM_SHARE};
 
 /// Python's names for the readers.
@@ -153,7 +154,7 @@ fn arithmetic(sof: u8) -> bool {
 /// APPn one, where libjpeg-turbo here reads it ("Bogus DAC index"; probed
 /// with pyvips on arithmetic-coded files cut in that segment). Each DAC
 /// marker before the first scan becomes APP15's, which libvips skips too.
-fn vips_view(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+fn vips_view(data: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, String> {
     let mut dac = Vec::new();
     let mut at = 2;
     while data.get(at) == Some(&0xFF) {
@@ -174,19 +175,19 @@ fn vips_view(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
         at += 2 + len.max(2);
     }
     if dac.is_empty() {
-        return std::borrow::Cow::Borrowed(data);
+        return Ok(std::borrow::Cow::Borrowed(data));
     }
-    let mut copy = data.to_vec();
+    let mut copy = crate::room::copied(data).map_err(|_| "not enough memory".to_string())?;
     for i in dac {
         copy[i] = 0xEF;
     }
-    std::borrow::Cow::Owned(copy)
+    Ok(std::borrow::Cow::Owned(copy))
 }
 
 /// libvips' header read: libjpeg's facts, or its words.
 fn vips_header(data: &[u8]) -> Result<Facts, String> {
     let mut t = Turbo::new()?;
-    let f = match t.header(&vips_view(data)) {
+    let f = match t.header(&vips_view(data)?) {
         Ok(f) => f,
         Err(words) if words.ends_with(NO_COLOUR_SPACE) => t.facts(),
         Err(words) => return Err(words),
@@ -283,15 +284,16 @@ fn layout_of(colorspace: i32, bands: u8) -> Option<Layout> {
 /// `jpeg`: the header walk, when it got through; if not, libjpeg's own way
 /// through the header is taken (`segments_loose`).
 pub(crate) fn plan(mut header: Header, data: Arc<Mapped>, jpeg: Option<&JpegHeader>, budget: Budget) -> Result<(Header, Plan), Error> {
-    let facts = match vips_header(&data) {
+    let facts = match no_memory(vips_header(&data))? {
         Ok(f) => f,
         Err(words) => {
+            next_reader();
             // `_plan_vips` failed: `_plan_array`, at open. libvips' words
             // come from its strict open and from the lax one Python tries
             // last (imaging.py:770-797): when the source ran out in the
             // headers, the strict one stops there, with words of its own.
             let mut said = Vec::new();
-            let words = if crate::jpeg::turbo::header_ran_out(&vips_view(&data)) {
+            let words = if vips_view(&data).is_ok_and(|data| crate::jpeg::turbo::header_ran_out(&data)) {
                 said.push(format!("libvips: {VIPS_RAN_OUT}"));
                 vips_lax_words(&data, words)
             } else {
@@ -369,7 +371,7 @@ pub(crate) fn plan(mut header: Header, data: Arc<Mapped>, jpeg: Option<&JpegHead
     header.width = uw;
     header.height = uh;
     header.turn = facts_walk.turn;
-    header.icc = facts_walk.icc.clone();
+    header.icc = facts_walk.icc.as_deref().map(crate::room::profile);
     header.ppi = facts_walk.ppi;
     // The bits the reader that gets the picture says: libvips' 8, else the
     // array reader's (Pillow 8, imagecodecs the frame's depth).
@@ -532,6 +534,9 @@ impl Whole for RareJpeg {
         if cancel.load(Ordering::Relaxed) != 0 {
             return Err(Error::cancelled());
         }
+        if self.road == Road::Vips {
+            next_reader();
+        }
         let done = self.again(out, &why, run);
         if cancel.load(Ordering::Relaxed) != 0 {
             return Err(Error::cancelled());
@@ -672,13 +677,10 @@ impl RareJpeg {
 /// libjpeg's first warning, or the words it stopped with.
 type Heard = Result<Warned, String>;
 
-/// libjpeg's own refusal for want of memory (JERR_OUT_OF_MEMORY and
-/// TurboJPEG's), told as the engine tells it.
-fn no_memory(done: Heard) -> Result<Heard, Error> {
+/// libjpeg's own refusal for want of memory, told as the engine tells it.
+fn no_memory<T>(done: Result<T, String>) -> Result<Result<T, String>, Error> {
     match done {
-        Err(words) if words.starts_with("Insufficient memory") || words.contains("Memory allocation failure") => {
-            Err(Error::memory(messages::NO_MEMORY_TO_READ))
-        }
+        Err(words) if turbo::no_memory(&words) => Err(Error::memory(messages::NO_MEMORY_TO_READ)),
         done => Ok(done),
     }
 }
@@ -1569,6 +1571,6 @@ mod tests {
         assert_eq!(vips_lax_words(&seg(0xE0, 60000, b"JFIF"), no_image()), NO_IMAGE);
         // libvips' libjpeg skips DAC segments.
         let dac = seg(0xCC, 4, &[0x00, 0x10]);
-        assert_eq!(vips_view(&dac)[3], 0xEF);
+        assert_eq!(vips_view(&dac).unwrap()[3], 0xEF);
     }
 }

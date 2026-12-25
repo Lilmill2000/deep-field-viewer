@@ -528,7 +528,7 @@ pub fn read_pillow(_file: &Path, data: &[u8], budget: Budget) -> Read {
                 }
                 (3, out)
             } else {
-                (bytes, raw.to_vec())
+                (bytes, crate::room::copied(raw)?)
             }
         }
         Tile::Bcn(bc) => {

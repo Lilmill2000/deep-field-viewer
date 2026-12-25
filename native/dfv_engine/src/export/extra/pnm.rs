@@ -18,6 +18,7 @@ use super::{io_refusal, Out, Page, Pixels};
 use crate::error::Error;
 use crate::export::jpeg::{in_order_when, Stop};
 use crate::export::{cancelled, tiff, Refusal};
+use crate::messages::NO_MEMORY_SAVE;
 use crate::rich::Samples;
 use crate::text::thousands;
 
@@ -240,6 +241,11 @@ impl Cut {
         self.h.div_ceil(self.rows) as usize
     }
 
+    /// The rows of a band, at most.
+    pub fn rows(self) -> usize {
+        self.rows as usize
+    }
+
     pub fn band(self, k: usize) -> Range<u32> {
         let start = k as u32 * self.rows;
         start..start.saturating_add(self.rows).min(self.h)
@@ -281,15 +287,28 @@ pub(super) fn in_order(
     .map_err(|stop| tiff::refusal(stop, page.cancel))
 }
 
-/// Write `n` pieces in order, made on the pool. `make` fills its buffer with
-/// piece `k`, and says how many of the picture's rows are done with it.
+/// Room for `n` bytes in `buf` all told, asked for: a band is too large for what is
+/// held back (P6-W5).
+pub(super) fn room(buf: &mut Vec<u8>, n: usize) -> Result<(), CoreError> {
+    let no_memory = |_| CoreError { code: dfv_core::ERR_MEMORY, message: NO_MEMORY_SAVE.into() };
+    buf.try_reserve(n.saturating_sub(buf.len())).map_err(no_memory)
+}
+
+/// Write `n` pieces of at most `most` bytes in order, made on the pool. `make`
+/// fills its buffer with piece `k`, and says how many of the picture's rows are
+/// done with it.
 pub(super) fn write_pieces(
     page: &Page,
     out: &mut dyn Out,
     n: usize,
+    most: usize,
     make: &(dyn Fn(usize, &mut Vec<u8>) -> u32 + Sync),
 ) -> Result<(), Refusal> {
-    in_order(page, n, 2 * page.threads.max(1), &|k, buf| Ok(make(k, buf)), &mut |buf, rows| {
+    let made = |k: usize, buf: &mut Vec<u8>| {
+        room(buf, most)?;
+        Ok(make(k, buf))
+    };
+    in_order(page, n, 2 * page.threads.max(1), &made, &mut |buf, rows| {
         out.write_all(buf).map_err(Stop::Io)?;
         (page.rows_done)(rows);
         Ok(())
@@ -307,7 +326,7 @@ pub(super) fn write_rows(
     make: &(dyn Fn(u32, &mut [u8]) + Sync),
 ) -> Result<(), Refusal> {
     let cut = Cut::new(h, row);
-    write_pieces(page, out, cut.bands(), &|k, buf| {
+    write_pieces(page, out, cut.bands(), cut.rows() * row, &|k, buf| {
         let band = cut.band(k);
         let done = band.end;
         buf.resize(band.len() * row, 0);

@@ -286,7 +286,7 @@ impl App {
         }
         // The full-screen bar, over everything (§6.8).
         if let Some((r, px)) = self.bar.overlay() {
-            if r.x >= 0 && r.y >= 0 && r.x + r.w <= buf.w && r.y + r.h <= buf.h && r.w > 0 && r.h > 0 {
+            if r.x >= 0 && r.y >= 0 && r.x + r.w <= buf.w && r.y + r.h <= buf.h && r.w > 0 && r.h > 0 && !px.is_empty() {
                 out.push((r, px));
             }
         }

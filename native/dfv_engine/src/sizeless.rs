@@ -11,7 +11,8 @@
 //!
 //! A kind gives (its planner, when `asked` is `Some`): the header with the
 //! picture's own size and `Header::sizeless`, a plan whose rows are the frame's
-//! (`Sizeless::frame`), and `Draws`. And it draws at `How::size`, a part of it
+//! (`Sizeless::frame`), and `Draws`. And, however it is opened, it says so
+//! (`Header::drawn`) and it draws at `How::size`, a part of it
 //! when `How::part` names one, for what is saved.
 
 use std::sync::atomic::AtomicI32;
@@ -21,7 +22,6 @@ use crate::budget::Budget;
 use crate::error::Error;
 use crate::export::geometry::is_level;
 use crate::how::{self, How};
-use crate::sniff::Kind;
 use crate::store::Header;
 
 /// The room a picture has on the screen, in pixels: across and down. Asked once
@@ -120,7 +120,7 @@ pub fn to_save(h: &Header, box_: [f64; 4], angle: f64, size: (u32, u32)) -> Opti
     let [cx, cy, w, h_] = box_;
     let (all_w, all_h) = (h.width as f64, h.height as f64);
     let fine = w > 0.0 && h_ > 0.0 && size.0 > 0 && size.1 > 0;
-    if h.kind != Kind::Svg || !fine {
+    if !h.drawn || !fine {
         return None;
     }
     let (left, top) = (cx - w / 2.0, cy - h_ / 2.0);

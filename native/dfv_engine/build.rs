@@ -126,6 +126,13 @@ fn main() {
             println!("cargo:rustc-link-lib=static:-bundle={lib}");
         }
     }
+    if target == WINDOWS {
+        // (As dfv_app/build.rs, for the tests and tools that run out of memory.)
+        println!("cargo:rustc-link-arg-tests=-Xlinker");
+        println!("cargo:rustc-link-arg-tests=--stack=0x200000,0x20000");
+        println!("cargo:rustc-link-arg-bins=-Xlinker");
+        println!("cargo:rustc-link-arg-bins=--stack=0x200000,0x20000");
+    }
     // For the tests alone (tests/cxx_probe.rs); nothing is linked from it here.
     check(&out.join("probe"), &["dfv_probe_cxx"], &sources);
     println!("cargo:rustc-link-search=native={}", out.join("probe").join("lib").display());

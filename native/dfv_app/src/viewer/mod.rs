@@ -113,6 +113,8 @@ mod fullscreen;
 #[cfg(windows)]
 mod input;
 mod lazy;
+#[cfg(test)]
+mod memory_tests;
 mod opener;
 mod os;
 mod placement;

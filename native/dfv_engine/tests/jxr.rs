@@ -15,10 +15,12 @@
 //! Python writes.
 
 mod common;
+#[path = "common/tries.rs"]
+mod tries;
 
 use std::io::{self, Cursor, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use common::fixture::{self, load, PLENTY};
@@ -293,6 +295,46 @@ fn what_can_t_be_done_is_said_in_words() {
         let part = folder().join("stopped.part");
         let page = Page { cancel: &AtomicI32::new(1), ..page };
         assert!(matches!(extra::save(&part, "jxr", &page), Err(Refusal::Cancelled)) && !part.exists());
+    }
+}
+
+/// A cancel is heard while the picture is coded, which takes one thread a second and more
+/// here: soon after it, wherever that is, and no file stays.
+#[test]
+fn a_cancel_stops_the_coding() {
+    let (w, h) = (6000u32, 4000u32);
+    let pixels = picture(Look::Noise, w, h);
+    let part = folder().join("cancelled.part");
+    for threads in [1, 2, 8] {
+        let page = Page { threads, lossless: true, ..Page::new(Pixels::Plain(view(&pixels, w, h))) };
+        let began = Instant::now();
+        extra::save(&part, "jxr", &page).unwrap();
+        let whole = began.elapsed();
+        std::fs::remove_file(&part).unwrap();
+        for share in [0.1, 0.4, 0.7] {
+            let what = format!("JPEG XR on {threads} threads, cancelled at {share} of {whole:?}");
+            tries::within(&what, Duration::from_millis(100), threads, || {
+                let cancel = AtomicI32::new(0);
+                std::thread::scope(|s| {
+                    let asked = s.spawn(|| {
+                        std::thread::sleep(whole.mul_f64(share));
+                        let now = Instant::now();
+                        cancel.store(1, Ordering::Release);
+                        now
+                    });
+                    let ended = extra::save(&part, "jxr", &Page { cancel: &cancel, ..page });
+                    let asked = asked.join().unwrap();
+                    if ended.is_ok() {
+                        // (It was faster this time.)
+                        std::fs::remove_file(&part).unwrap();
+                        return None;
+                    }
+                    assert!(matches!(ended, Err(Refusal::Cancelled)) && !part.exists(), "{ended:?}");
+                    println!("{what}: stopped after {:?}", asked.elapsed());
+                    Some(asked.elapsed())
+                })
+            });
+        }
     }
 }
 

@@ -17,6 +17,8 @@ use std::ops::Range;
 
 use libz_rs_sys as z;
 
+use crate::error::Error;
+use crate::room;
 use crate::tiff::strips::Inflater;
 
 /// What Python makes of the file.
@@ -39,17 +41,41 @@ pub(crate) enum Reader {
 /// is read: `acTL` tells the frames, and that one is the first of them only
 /// where an `fcTL` comes before it.
 pub(crate) fn several(data: &[u8]) -> bool {
-    let (mut at, mut frames) = (8usize, 0);
-    while let Some(head) = data.get(at..).filter(|rest| rest.len() >= 12) {
-        match &head[4..8] {
-            b"acTL" => frames = be32(&head[8..]),
-            b"fcTL" => return frames > 1,
+    let (frames, first) = told(data);
+    frames > u32::from(first)
+}
+
+/// Whether the picture that is read is no part of the film that comes behind it.
+pub(crate) fn still_apart(data: &[u8]) -> bool {
+    let mut chunks = tags(data);
+    // (`acTL` alone makes no film: some file has it and no frame.)
+    let film = chunks.by_ref().take_while(|(tag, _)| tag != b"IDAT").any(|(tag, _)| tag == *b"fcTL");
+    !film && chunks.any(|(tag, _)| tag == *b"fcTL")
+}
+
+/// How many frames `acTL` tells, and whether the picture that is read is the first.
+fn told(data: &[u8]) -> (u32, bool) {
+    let mut frames = 0;
+    for (tag, at) in tags(data) {
+        match &tag {
+            b"acTL" => frames = be32(&data[at + 8..]),
+            b"fcTL" => return (frames, true),
             b"IDAT" => break,
             _ => {}
         }
-        at += 12 + be32(head) as usize;
     }
-    frames > 0
+    (frames, false)
+}
+
+/// What the chunks are called, and where each begins.
+fn tags(data: &[u8]) -> impl Iterator<Item = ([u8; 4], usize)> + '_ {
+    let mut next = 8usize;
+    std::iter::from_fn(move || {
+        let at = next;
+        let head = data.get(at..).filter(|rest| rest.len() >= 12)?;
+        next = at + 12 + be32(head) as usize;
+        Some((head[4..8].try_into().unwrap(), at))
+    })
 }
 
 struct Chunk {
@@ -452,7 +478,7 @@ enum Inflated {
 /// out (more is a ValueError); a damaged one is `zlib.error` (no profile).
 fn inflate_capped(data: &[u8], cap: usize) -> Inflated {
     let Ok(mut inf) = Inflater::with_bits(15) else { return Inflated::Broken };
-    let mut out = vec![0u8; cap + 1];
+    let Some(mut out) = room::or_left_out(room::filled::<u8>(cap + 1)) else { return Inflated::Broken };
     let (mut used, mut made) = (0usize, 0usize);
     loop {
         let before = (used, made);
@@ -496,11 +522,12 @@ pub(crate) fn reader(data: &[u8]) -> Reader {
 }
 
 /// `data` without `drop`.
-pub(crate) fn without(data: &[u8], drop: &Range<usize>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() - drop.len());
+pub(crate) fn without(data: &[u8], drop: &Range<usize>) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    room::more(&mut out, data.len() - drop.len())?;
     out.extend_from_slice(&data[..drop.start]);
     out.extend_from_slice(&data[drop.end..]);
-    out
+    Ok(out)
 }
 
 #[cfg(test)]

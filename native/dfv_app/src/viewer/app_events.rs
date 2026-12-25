@@ -286,6 +286,7 @@ pub(super) fn pressed(win: Win, x: i32, y: i32, left: bool, mods: Mods) {
         return;
     }
     if with_app(|a| {
+        a.tools_elsewhere(x, y);
         !a.tools.holding()
             && (left && (a.on_bar_press(x, y) || a.on_button_press(x, y) || a.on_arrow_press(x, y))
                 || a.tools_press(Pointer::Press, x, y, left, mods)
@@ -330,6 +331,7 @@ pub(super) fn double_clicked(win: Win, x: i32, y: i32, mods: Mods) {
     // mouseDoubleClickEvent), and the full-screen bar is not the
     // canvas: only a double-click on the canvas itself zooms.
     if with_app(|a| {
+        a.tools_elsewhere(x, y);
         a.on_bar_press(x, y) || a.on_button_press(x, y) || a.on_arrow_press(x, y) || a.tools_press(Pointer::DoubleClick, x, y, true, mods)
     }) == Some(true)
     {
@@ -672,7 +674,7 @@ mod tests {
         use dfv_engine::kinds::KINDS;
         let dir = pictures("kinds", &[]);
         let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/fixtures");
-        let made: Vec<String> = ["", "more/"].iter().flat_map(|sub| std::fs::read_dir(from.join(sub)).unwrap().map(move |e| format!("{sub}{}", e.unwrap().file_name().into_string().unwrap()))).collect();
+        let made: Vec<String> = ["", "more/", "pdf/"].iter().flat_map(|sub| std::fs::read_dir(from.join(sub)).unwrap().map(move |e| format!("{sub}{}", e.unwrap().file_name().into_string().unwrap()))).collect();
         let heic = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dfv-bench-data/corpus/open/photo_heic/photo.heic");
         let mut names = Vec::new();
         for k in KINDS.iter().filter(|k| k.ready()) {

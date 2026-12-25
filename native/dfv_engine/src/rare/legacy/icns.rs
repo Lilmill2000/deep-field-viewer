@@ -15,6 +15,7 @@ use crate::budget::{png_size_impossible_head, Budget};
 use crate::error::Error;
 use crate::messages;
 use crate::png::{chunks_before_idat, libpng_icc};
+use crate::room;
 use crate::small::{said, Refused};
 
 pub const READY: bool = true;
@@ -122,7 +123,8 @@ fn page(planes: &[&[u8]], side: usize, budget: Budget) -> Read {
 /// `n` numbers: below 80 so many and one more as they are, from 80 on the next
 /// one 3 to 130 times.
 fn unpack(mut from: &[u8], n: usize) -> Result<Vec<u8>, Refused> {
-    let mut out = Vec::with_capacity(n + 130);
+    let mut out = Vec::new();
+    room::more(&mut out, n + 130)?;
     while out.len() < n {
         from = match *from {
             [count, value, ref after @ ..] if count >= 0x80 => {

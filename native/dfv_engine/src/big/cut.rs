@@ -9,6 +9,7 @@ use super::{damaged, said, show, At, Found, Rows, Source};
 use crate::budget::Budget;
 use crate::error::Error;
 use crate::mapped::Mapped;
+use crate::room;
 use crate::rare::{dds, pam, pfm, psd, tone_of_pnm, Got, Read};
 use crate::small::{bmp, pil, pnm, Refused};
 use crate::store::Order;
@@ -81,7 +82,7 @@ pub(super) fn packed(from: &Source, size: Size, order: Order, start: At, readers
     // (What the reader makes of the first rows of the file goes for all of them.)
     let n = unit.min(height);
     let y = if order == Order::Up { height - n } else { 0 };
-    let (got, _, name) = cut.read(&mut start.clone(), y, y + n).ok()?;
+    let (got, _, name) = cut.read(&mut start.copied().ok()?, y, y + n).ok()?;
     (got.array.width == width).then_some(())?;
     Some(Found {
         width,
@@ -94,6 +95,7 @@ pub(super) fn packed(from: &Source, size: Size, order: Order, start: At, readers
         bits: got.bits.unwrap_or_else(|| crate::rare::tone::bits_of(&got.array, got.tone)),
         grey: got.array.channels <= 2,
         alpha: matches!(got.array.channels, 2 | 4),
+        more: crate::rich::rare::more(&got.array),
         icc: got.icc,
         how: format!("{} via {}", got.kind.as_deref().unwrap_or_default(), got.via.unwrap_or(name)),
         turn: 1,
@@ -103,7 +105,9 @@ pub(super) fn packed(from: &Source, size: Size, order: Order, start: At, readers
 
 /// `len` bytes of `data` from `at` on, after what is in `out`.
 pub(super) fn take(data: &Mapped, at: usize, len: usize, out: &mut Vec<u8>) -> Option<()> {
-    out.extend_from_slice(data.get(at..at.checked_add(len)?)?);
+    let part = data.get(at..at.checked_add(len)?)?;
+    room::more(out, len).ok()?;
+    out.extend_from_slice(part);
     data.release(at, len);
     Some(())
 }
@@ -279,6 +283,7 @@ pub(super) fn psd(from: &Source) -> Option<Found> {
     let mut begins = Vec::new();
     if head.compression == 1 {
         let mut at = list;
+        room::more(&mut begins, keep * height + 1).ok()?;
         for count in data.get(start..start + keep * height * item)?.chunks_exact(item) {
             begins.push(at);
             at = at.checked_add(count.iter().fold(0, |v, &b| v << 8 | b as usize))?;
@@ -298,6 +303,7 @@ pub(super) fn psd(from: &Source) -> Option<Found> {
             }
             return Some((file, 0));
         }
+        room::more(&mut file, keep * (y1 - y0) * item).ok()?;
         for (a, b) in (0..keep).map(of) {
             file.extend_from_slice(&data[start + a * item..start + b * item]);
         }

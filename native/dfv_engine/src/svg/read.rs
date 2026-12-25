@@ -19,7 +19,7 @@ use crate::budget::Budget;
 use crate::error::Error;
 use crate::first_look::{open_failed, read_failed};
 use crate::messages;
-use crate::room::Room;
+use crate::room::{self, Room};
 use crate::tiff::strips::Inflater;
 
 /// The most text a drawing has.
@@ -129,7 +129,7 @@ fn resolvers(level: u32, fonts: &fonts::System) -> Resolvers<'_> {
             [b'G', b'I', b'F', b'8', ..] => ImageKind::GIF(data),
             [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => ImageKind::WEBP(data),
             _ if level < DEEPEST => {
-                let text = in_utf8(unpacked(data.to_vec()).ok()?);
+                let text = in_utf8(unpacked(room::copied(&data).ok()?).ok()?).ok()?;
                 let sizes = Sizes::of(&text)?;
                 if !usvg::dfv::spend(text.len() as u64 / 50) {
                     return None;
@@ -192,7 +192,7 @@ fn text(path: &Path) -> Result<String, Error> {
             None => return Err(Error::damaged(messages::INCOMPLETE)),
         },
     }
-    Ok(in_utf8(unpacked(data)?))
+    in_utf8(unpacked(data)?)
 }
 
 /// An .svgz unpacked; other data as it is.
@@ -232,20 +232,33 @@ fn unpacked(data: Vec<u8>) -> Result<Vec<u8>, Error> {
 /// The text in UTF-8, without what may come before the XML. Text that is
 /// neither UTF-8 nor UTF-16 is taken for Windows' Western letters: the drawing
 /// itself is in ASCII in all the others.
-fn in_utf8(data: Vec<u8>) -> String {
+fn in_utf8(data: Vec<u8>) -> Result<String, Error> {
     let units = |of: fn([u8; 2]) -> u16| {
         let units = data[2..].chunks_exact(2).map(|b| of([b[0], b[1]]));
-        char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect::<String>()
+        // (No two bytes give more than three.)
+        letters(data.len() / 2 * 3, char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)))
     };
-    let text = if data.starts_with(b"\xff\xfe") {
-        units(u16::from_le_bytes)
+    let mut text = if data.starts_with(b"\xff\xfe") {
+        units(u16::from_le_bytes)?
     } else if data.starts_with(b"\xfe\xff") {
-        units(u16::from_be_bytes)
+        units(u16::from_be_bytes)?
     } else {
-        String::from_utf8(data).unwrap_or_else(|e| e.as_bytes().iter().map(|&b| western(b)).collect())
+        match String::from_utf8(data) {
+            Ok(text) => text,
+            Err(e) => letters(e.as_bytes().iter().map(|&b| western(b).len_utf8()).sum(), e.as_bytes().iter().map(|&b| western(b)))?,
+        }
     };
-    let start = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}' || c == '\0');
-    if start.len() == text.len() { text } else { start.to_string() }
+    let start = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}' || c == '\0').len();
+    text.drain(..text.len() - start);
+    Ok(text)
+}
+
+/// A text of `all`, no more than `most` bytes.
+fn letters(most: usize, all: impl Iterator<Item = char>) -> Result<String, Error> {
+    let mut text = String::new();
+    text.try_reserve_exact(most).map_err(|_| Error::memory(messages::NO_MEMORY_TO_READ))?;
+    text.extend(all);
+    Ok(text)
 }
 
 /// A letter of Windows-1252, which has those of ISO 8859-1.
@@ -419,11 +432,11 @@ mod tests {
     #[test]
     fn text_of_every_encoding() {
         let text = "<svg>é €</svg>";
-        assert_eq!(in_utf8(format!("\u{feff}\n{text}").into_bytes()), text);
+        assert_eq!(in_utf8(format!("\u{feff}\n{text}").into_bytes()).unwrap(), text);
         let wide = |f: fn(u16) -> [u8; 2]| "\u{feff}".encode_utf16().chain(text.encode_utf16()).flat_map(f).collect::<Vec<u8>>();
-        assert_eq!(in_utf8(wide(u16::to_le_bytes)), text);
-        assert_eq!(in_utf8(wide(u16::to_be_bytes)), text);
-        assert_eq!(in_utf8(b"<svg>\xe9 \x80</svg>".to_vec()), text);
+        assert_eq!(in_utf8(wide(u16::to_le_bytes)).unwrap(), text);
+        assert_eq!(in_utf8(wide(u16::to_be_bytes)).unwrap(), text);
+        assert_eq!(in_utf8(b"<svg>\xe9 \x80</svg>".to_vec()).unwrap(), text);
     }
 
     #[test]

@@ -61,7 +61,9 @@ impl Deferred {
     }
 
     /// A pool of `size` threads (at least 1) of which `start` (at least 1)
-    /// start now and the rest are kept here for `want`.
+    /// start now and the rest are kept here for `want`. One has to start, or
+    /// the pool's tasks would never run; the others are kept too when they
+    /// can't be had (P6-W5).
     pub fn build(
         &'static self,
         size: usize,
@@ -76,13 +78,18 @@ impl Deferred {
             .thread_name(name)
             .start_handler(started)
             .spawn_handler(move |thread| {
+                let mut waiting = lock(&self.waiting);
                 if thread.index() < start {
-                    self.spawned.fetch_add(1, Ordering::AcqRel);
-                    spawn(thread)
+                    let room = if self.spawned() == 0 { room_for_a_thread } else { room_for_a_helper };
+                    match spawn_kept(thread, &mut waiting, room) {
+                        Ok(()) => self.spawned.fetch_add(1, Ordering::AcqRel),
+                        Err(e) if self.spawned() == 0 && waiting.pop().is_some() => return Err(e),
+                        Err(_) => 0,
+                    };
                 } else {
-                    lock(&self.waiting).insert(0, thread);
-                    Ok(())
+                    waiting.insert(0, thread);
                 }
+                Ok(())
             })
             .build()?;
         Ok(pool)
@@ -104,7 +111,7 @@ impl Deferred {
         while self.spawned() < n {
             let Some(thread) = waiting.pop() else { break };
             self.spawned.fetch_add(1, Ordering::AcqRel);
-            if let Err(_e) = spawn_kept(thread, &mut waiting) {
+            if let Err(_e) = spawn_kept(thread, &mut waiting, room_for_a_helper) {
                 self.spawned.fetch_sub(1, Ordering::AcqRel);
                 break;
             }
@@ -129,25 +136,95 @@ fn builder_for(thread: &rayon_core::ThreadBuilder) -> std::thread::Builder {
     b
 }
 
-fn spawn(thread: rayon_core::ThreadBuilder) -> std::io::Result<()> {
-    builder_for(&thread).spawn(move || thread.run())?;
+/// Whether there is room for one more thread: asked before one is started. On
+/// Linux it can have its stack (2 MB) and then find none for what else it begins
+/// with, and that ends the program: so 4 MB must be there. On Windows it takes
+/// little, but where 2 MB can't be had it only gets in the way of the others.
+pub fn room_for_a_thread() -> std::io::Result<()> {
+    room_with(4 << 20)
+}
+
+/// The same for a thread that only makes work faster. Under `ulimit -v` it is to
+/// leave more to that work: started as long as they could be, such threads left 2
+/// to 4 MB, and a picture that needs little more failed at some limits and not at
+/// those between them (P6-W5b).
+pub fn room_for_a_helper() -> std::io::Result<()> {
+    room_with(12 << 20)
+}
+
+/// `needs`: on Linux; elsewhere they are all the same.
+fn room_with(needs: usize) -> std::io::Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = needs;
+    #[cfg(windows)]
+    if !can_have(2 << 20) {
+        return Err(std::io::ErrorKind::OutOfMemory.into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::{c_int, c_void};
+        extern "C" {
+            fn mmap(at: *mut c_void, len: usize, prot: c_int, flags: c_int, file: c_int, offset: i64) -> *mut c_void;
+            fn munmap(at: *mut c_void, len: usize) -> c_int;
+        }
+        // SAFETY: new pages of our own (read and write; private, no file), given back untouched.
+        unsafe {
+            let at = mmap(std::ptr::null_mut(), needs, 3, 0x22, -1, 0);
+            if at as isize == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            munmap(at, needs);
+        }
+    }
     Ok(())
 }
 
-/// `spawn`, keeping the builder in `waiting` when the thread could not start.
-fn spawn_kept(thread: rayon_core::ThreadBuilder, waiting: &mut Vec<rayon_core::ThreadBuilder>) -> std::io::Result<()> {
+/// What this program can still have, in bytes, told without taking any (the
+/// engine's `sys::memory`, set as the program starts; the DLL has none).
+#[cfg(windows)]
+pub static LEFT: std::sync::OnceLock<fn() -> Option<u64>> = std::sync::OnceLock::new();
+
+/// Whether Windows would give this program `size` bytes more now. With 64 MB
+/// beside them left it is a "yes"; else it is found by taking them, for a moment
+/// and untouched (always so, they would show in the most the program had).
+#[cfg(windows)]
+pub fn can_have(size: usize) -> bool {
+    use std::ffi::c_void;
+    if LEFT.get().and_then(|left| left()).is_some_and(|left| left >= (64 << 20) + size as u64) {
+        return true;
+    }
+    extern "system" {
+        fn VirtualAlloc(at: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
+        fn VirtualFree(at: *mut c_void, size: usize, kind: u32) -> i32;
+    }
+    // SAFETY: new pages of our own (reserved and committed; read and write), given back as a whole.
+    unsafe {
+        let at = VirtualAlloc(std::ptr::null_mut(), size, 0x3000, 4);
+        !at.is_null() && VirtualFree(at, 0, 0x8000) != 0
+    }
+}
+
+/// Start `thread` if there is `room`, or keep its builder in `waiting` when that can't be done.
+fn spawn_kept(
+    thread: rayon_core::ThreadBuilder,
+    waiting: &mut Vec<rayon_core::ThreadBuilder>,
+    room: fn() -> std::io::Result<()>,
+) -> std::io::Result<()> {
     // std::thread::Builder::spawn takes the closure (and with it the
     // builder) even when it fails, so the builder rides in a slot it can be
     // taken back from.
     let slot = std::sync::Arc::new(Mutex::new(Some(thread)));
     let theirs = slot.clone();
     let b = builder_for(lock(&slot).as_ref().expect("just put there"));
-    match b.spawn(move || {
-        let thread = lock(&theirs).take();
-        if let Some(thread) = thread {
-            thread.run();
-        }
-    }) {
+    let start = || {
+        b.spawn(move || {
+            let thread = lock(&theirs).take();
+            if let Some(thread) = thread {
+                thread.run();
+            }
+        })
+    };
+    match room().and_then(|()| start()) {
         Ok(_) => Ok(()),
         Err(e) => {
             if let Some(thread) = lock(&slot).take() {
@@ -229,6 +306,9 @@ pub fn pool_size(asked: Option<&str>) -> usize {
 /// in the environment sets another size (read once, when the pool is made):
 /// for tests that stand in for a smaller PC, and for holding the library
 /// back on a shared machine.
+///
+/// Not one thread to be had: it unwinds with `NO_THREAD`, which the engine turns
+/// into its words for want of memory (`refused`); the next call tries again.
 pub fn pool() -> &'static rayon_core::ThreadPool {
     POOL.get_or_init(|| {
         let n = pool_size(std::env::var("DFV_POOL_THREADS").ok().as_deref());
@@ -236,8 +316,22 @@ pub fn pool() -> &'static rayon_core::ThreadPool {
             .build(n, START_THREADS, |i| format!("dfv-core-{i}"), |_| {
                 STARTED.fetch_add(1, Ordering::Relaxed);
             })
-            .expect("the thread pool could not be started")
+            .unwrap_or_else(|_| {
+                REFUSED.fetch_add(1, Ordering::AcqRel);
+                // (A panic without its report: nothing is wrong with the program.)
+                std::panic::resume_unwind(Box::new(NO_THREAD))
+            })
     })
+}
+
+/// What `pool` says when the system gives it no thread at all.
+pub const NO_THREAD: &str = "the thread pool could not be started";
+
+static REFUSED: AtomicUsize = AtomicUsize::new(0);
+
+/// How many times it said so.
+pub fn refused() -> usize {
+    REFUSED.load(Ordering::Acquire)
 }
 
 /// The threads the shared pool has, or will have once a call needs it: no
@@ -336,6 +430,15 @@ pub fn pool_for(tasks: usize) -> Lease {
     let held = before + tasks;
     want(held);
     Lease { pool: p, tasks: AtomicUsize::new(tasks), free: free_for(p.current_num_threads(), before, tasks) }
+}
+
+/// `pool_for`; None when the pool can't have a single thread, for callers that
+/// then do all the work themselves.
+pub fn pool_if(tasks: usize) -> Option<Lease> {
+    if POOL.get().is_none() {
+        std::panic::catch_unwind(pool).ok()?;
+    }
+    Some(pool_for(tasks))
 }
 
 /// Start the shared pool's threads until at least `n` have (at most its size).

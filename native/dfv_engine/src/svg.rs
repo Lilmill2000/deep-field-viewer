@@ -61,6 +61,7 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<Pla
         Drawing::new(Arc::new(tree), view, memory)
     })?;
     header.how = "SVG via resvg".to_string();
+    header.drawn = true;
     let scratch = drawing.scratch(header.band_h);
     // (What a drawing leaves clear can be seen through, and nearly all do. One that
     // doesn't says so once it is drawn: `Bands::opaque`.)
@@ -104,7 +105,7 @@ pub fn picture(path: &Path, how: How, budget: Budget, stop: &AtomicI32) -> Resul
 }
 
 /// A size asked for, if it is one that is drawn.
-fn sized(w: u32, h: u32) -> Result<(u32, u32), Error> {
+pub(crate) fn sized(w: u32, h: u32) -> Result<(u32, u32), Error> {
     if w == 0 || h == 0 {
         return Err(Error::value(messages::NOTHING_TO_SAVE));
     }
@@ -299,7 +300,7 @@ impl Drawing {
 
 /// Premultiplied pixels laid on PAGE, which is white: what isn't covered lets
 /// `255 - a` of it through.
-fn on_page(rgba: &[u8], rgb: &mut [u8]) {
+pub(crate) fn on_page(rgba: &[u8], rgb: &mut [u8]) {
     const { assert!(PAGE[0] == 255 && PAGE[1] == 255 && PAGE[2] == 255) };
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("ssse3") {

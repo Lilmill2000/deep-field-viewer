@@ -47,9 +47,22 @@ pub fn open_in_viewer(path: &Path) -> Result<(), String> {
 
 fn viewer(path: &Path) -> Result<Command, String> {
     std::fs::metadata(path).map_err(|e| words(&e))?;
-    let mut start = Command::new(std::env::current_exe().map_err(|e| words(&e))?);
+    let me = std::env::current_exe().map_err(|e| words(&e))?;
+    let from = |name| std::env::var_os(name).map(PathBuf::from);
+    let mut start = Command::new(to_start(me, from("APPDIR"), from("APPIMAGE")));
     start.arg(whole(path));
     Ok(start)
+}
+
+/// The program to start for one more window: this one, or the AppImage it came out
+/// of (P6-R3). That one's files are there only as long as the process it began with,
+/// and a window started from them would fall when the first is closed.
+fn to_start(me: PathBuf, dir: Option<PathBuf>, image: Option<PathBuf>) -> PathBuf {
+    match (dir, image) {
+        // (Another program's AppImage may have started us: then we don't lie in it.)
+        (Some(dir), Some(image)) if !dir.as_os_str().is_empty() && me.starts_with(&dir) => image,
+        _ => me,
+    }
 }
 
 /// From the root on: no name is taken for a switch then.

@@ -187,13 +187,18 @@ impl Components {
     ///
     /// # Requirements
     ///  - width stride of this element is set for the component.
-    pub fn setup_upsample_scanline(&mut self) {
-        self.row = vec![0; self.width_stride * self.vertical_sample];
-        self.row_up = vec![0; self.width_stride * self.vertical_sample];
+    ///
+    /// DFV CHANGE: each asks first.
+    pub fn setup_upsample_scanline(&mut self) -> Result<(), crate::errors::DecodeErrors> {
+        use crate::dfv::zeroes;
+        self.row = zeroes(self.width_stride * self.vertical_sample)?;
+        self.row_up = zeroes(self.width_stride * self.vertical_sample)?;
         self.first_row_upsample_dest =
-            vec![128; self.vertical_sample * self.width_stride * self.sample_ratio.sample()];
+            zeroes(self.vertical_sample * self.width_stride * self.sample_ratio.sample())?;
+        self.first_row_upsample_dest.fill(128);
         self.upsample_dest =
-            vec![0; self.width_stride * self.sample_ratio.sample() * self.fix_an_annoying_bug * 8];
+            zeroes(self.width_stride * self.sample_ratio.sample() * self.fix_an_annoying_bug * 8)?;
+        Ok(())
     }
 }
 

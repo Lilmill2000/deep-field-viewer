@@ -14,6 +14,7 @@
 //! | pfm, pam | this viewer's readers (PFM: then Pillow) | `pfm.rs`, `pam.rs` |
 //! | ico, cur | this viewer's icon reader, Pillow, WIC | `icon.rs` |
 //! | pcx | Pillow, then imagecodecs | `pcx.rs` |
+//! | pdf | | `crate::pdf`: a plan of its own, drawn at load |
 //! | jpeg2k | imagecodecs (OpenJPEG), Pillow | `jp2.rs`: a plan of its own, decoded at load |
 //! | apng | imagecodecs (frame 0), Pillow | the PNG module's decoder (`apng`) |
 //! | the ten old kinds, and new ones | Pillow | `legacy/`, `more.rs`: each once its reader is built |
@@ -50,11 +51,12 @@ use crate::error::Error;
 use crate::jls;
 use crate::mapped::Mapped;
 use crate::messages;
+use crate::pdf;
 use crate::rich;
 use crate::small::{self, Refused};
 use crate::sniff::Kind;
 use crate::store::{Header, Opaque, Plan, Whole};
-use crate::work::{spread, workers_for_in, COPY_BYTES};
+use crate::work::{next_reader, spread, workers_for_in, COPY_BYTES};
 use crate::BAND;
 
 pub use tone::{to_rgb8, Array, Tone, Values};
@@ -108,6 +110,7 @@ pub fn reads(kind: Kind) -> bool {
         kind,
         Kind::Dds | Kind::Exr | Kind::Rgbe | Kind::Psd | Kind::Pfm | Kind::Pam | Kind::Ico | Kind::Cur | Kind::Pcx
     ) || (kind == Kind::JpegXr && jxr::READY)
+        || (kind == Kind::Pdf && pdf::READY)
         || matches!(kind, Kind::JpegLs | Kind::Jpeg2k)
         || legacy::ready(kind)
         || more::ready(kind)
@@ -135,6 +138,9 @@ type Reader<'a> = (&'static str, Box<dyn FnOnce() -> Read + 'a>);
 pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<(Header, Plan)>, Error> {
     if !reads(kind) {
         return Ok(None);
+    }
+    if kind == Kind::Pdf {
+        return pdf::plan(path, kind, budget);
     }
     let mut header = Header::new(path, kind);
     if kind == Kind::Jpeg2k {
@@ -188,7 +194,10 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<(He
         _ => unreachable!("reads() lists the kinds"),
     };
     let mut said: Vec<String> = Vec::new();
-    for (label, read) in readers {
+    for (i, (label, read)) in readers.into_iter().enumerate() {
+        if i > 0 {
+            next_reader();
+        }
         match read() {
             Ok(got) => {
                 let a = &got.array;

@@ -5,6 +5,7 @@ use dfv_engine::{Budget, How, Store};
 
 use super::super::pages::tests::{tiff, CTRL};
 use super::super::panel::id;
+use super::super::player::tests::{gif, part};
 use super::super::save::tests::{converted, photo};
 use super::super::words;
 use super::saves::options;
@@ -114,6 +115,63 @@ fn the_page_shown_is_previewed() {
         assert!(shown == [page, file], "{key}");
     }
     rig.end();
+}
+
+/// Whether one picture is saved or all is said before, in the panel, and after; an
+/// animation is saved whole where the format has one, as `convert` does it.
+#[test]
+fn it_says_how_many_are_saved() {
+    let rig = rig("said");
+    std::fs::write(rig.dir.join("film.gif"), film()).unwrap();
+    rig.c();
+    turn(&rig, Key::PageDown, 2);
+    let save = |name: &str, want: &str| {
+        let before = rig.panel(|p| p.now.loses.clone());
+        assert!(before.starts_with(want), "{before}");
+        let as_convert = options(&rig).0;
+        let file = if name.starts_with("page") { "scan.tif" } else { "film.gif" };
+        let page = if file == "scan.tif" { " --page 2" } else { "" };
+        // The button, and "Save as" with the format's own settings.
+        for save_as in [false, true] {
+            let kind = offered().iter().position(|f| f.key == rig.panel(|p| p.model.format.key)).unwrap();
+            rig.answer(Answer::File { path: rig.dir.join(name), filter: if save_as { kind } else { 0 } });
+            if save_as { assert!(rig.key(Key::Char('s'), CTRL)) } else { rig.click(id::EXPORT_NOW) }
+            rig.wait();
+            let made = std::fs::read(rig.dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}, {}", rig.line()));
+            assert!(save_as || made == converted(&rig.dir.join(file), name, &format!("{as_convert}{page}")), "{name}: other bytes");
+            std::fs::remove_file(rig.dir.join(name)).unwrap();
+        }
+        rig.line()
+    };
+    rig.format("png");
+    assert!(save("page.png", "Only this page (2 of 3) is saved.").ends_with("  \u{b7}  page 2 of 3"), "{}", rig.line());
+    rig.v.app(|a| a.open_path(rig.dir.join("film.gif"), crate::viewer::opener::Trigger::Open));
+    rig.until_there();
+    for (key, name, before, after) in [
+        ("gif", "f.gif", "All frames of the animation are saved.", "3 frames"),
+        ("png", "f.png", "All frames of the animation are saved.", "3 frames"),
+        ("bmp", "f.bmp", "Only the animation's first frame is saved.", "only the first frame"),
+        ("tiff", "f.tif", "Only the animation's first frame is saved.", "only the first frame"),
+    ] {
+        rig.format(key);
+        assert!(save(name, before).ends_with(&format!("  \u{b7}  {after}")), "{name}: {}", rig.line());
+    }
+    // What the preview says is the first frame's.
+    for (key, all) in [("gif", true), ("bmp", false)] {
+        rig.format(key);
+        rig.click(id::PREVIEW);
+        rig.until("the preview", |t| t.previewer.second().is_some() && !t.previewer.state().busy);
+        let says = rig.tool(|t| t.previewer.text());
+        assert_eq!(says.starts_with(words::FIRST_OF_FILM), all, "{key}: {says}");
+    }
+    rig.has(&["film.gif", "scan.tif"]);
+    rig.end();
+}
+
+/// Three frames of 40 x 30.
+fn film() -> Vec<u8> {
+    let frame = |n: u32| part((0, 0, 40, 30), 5, move |x, y| (x + y * n) as u8);
+    gif(40, 30, Some(2), &[frame(1), frame(3), frame(5)])
 }
 
 fn from(rig: &Rig) -> std::path::PathBuf {

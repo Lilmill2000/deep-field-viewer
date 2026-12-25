@@ -33,6 +33,8 @@
 //!   reader's header (`png/mod.rs`).
 
 use crate::error::Error;
+use crate::messages;
+use crate::work::unless_no_memory;
 
 pub mod adobe_rgb;
 pub mod cmyk;
@@ -392,6 +394,10 @@ pub fn plan(icc: Option<&[u8]>, grey: bool) -> Result<Option<ToSrgb>, Error> {
 /// `plan`, whatever comes of the greys: what LittleCMS makes of the profile.
 /// (The tests compare it with LittleCMS itself.)
 pub fn way(icc: Option<&[u8]>, grey: bool) -> Result<Option<ToSrgb>, Error> {
+    unless_no_memory(messages::NO_MEMORY_TO_READ, || planned(icc, grey))
+}
+
+fn planned(icc: Option<&[u8]>, grey: bool) -> Result<Option<ToSrgb>, Error> {
     let Some(icc) = icc.filter(|i| !i.is_empty()) else {
         return Ok(None);
     };

@@ -39,7 +39,7 @@ pub fn decode(bytes: &[u8]) -> Option<(u32, u32, u8, Vec<u8>)> {
         return None;
     }
     let c = channels as usize;
-    let mut pixels = vec![0u8; w as usize * h as usize * c];
+    let mut pixels = crate::room::filled(w as usize * h as usize * c).ok()?;
     go_on(bytes, &mut State::new(), c, &mut pixels);
     Some((w, h, channels, pixels))
 }

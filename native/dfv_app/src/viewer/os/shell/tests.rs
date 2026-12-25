@@ -26,6 +26,17 @@ fn what_is_not_there() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// One more window comes from the AppImage's file, not from what is unpacked for this one.
+#[test]
+fn another_window_from_an_appimage() {
+    let start = |me: &str, dir: Option<&str>, image: Option<&str>| to_start(me.into(), dir.map(Into::into), image.map(Into::into));
+    let (me, dir, image) = ("/tmp/.mount_DeepFiAb12/usr/bin/dfv", Some("/tmp/.mount_DeepFiAb12"), Some("/home/x/Deep Field.AppImage"));
+    assert_eq!(start(me, dir, image), Path::new("/home/x/Deep Field.AppImage"));
+    for (dir, image) in [(None, None), (dir, None), (None, image), (Some(""), image), (Some("/tmp/.mount_Other"), image)] {
+        assert_eq!(start(me, dir, image), Path::new(me));
+    }
+}
+
 /// What comes of a program: it ends well, badly, not soon, or isn't there. (In a
 /// process of its own: another test's program would take this one's off the list.)
 #[test]

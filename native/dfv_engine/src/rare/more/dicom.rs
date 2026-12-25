@@ -1,6 +1,6 @@
 //! DICOM, the pictures of hospitals (NEMA PS3.3 C.7.6.3, C.11.2 and PS3.5): grey,
 //! colours by a table, RGB and YBR, of up to 16 bits, plain or packed by RLE,
-//! JPEG (lossless too) or JPEG 2000. A grey one is shown through the window that
+//! JPEG (lossless too), JPEG-LS or JPEG 2000. A grey one is shown through the window that
 //! the file names, the first if there are several, by its function (LINEAR,
 //! LINEAR_EXACT or SIGMOID); without one, 8 bits as they are and more of them from the darkest to
 //! the brightest there is. Of several frames any is a page.
@@ -15,8 +15,10 @@ use super::super::{check_room, incomplete, zeroed, Array, Got, Read, Values};
 use super::iff::ByteRun;
 use crate::budget::Budget;
 use crate::how;
+use crate::jls;
 use crate::jpeg::turbo::{Layout, Turbo};
 use crate::messages;
+use crate::room;
 use crate::small::{said, Refused};
 use crate::tiff::strips::Inflater;
 
@@ -99,6 +101,7 @@ enum Packed {
     No,
     Rle,
     Jpeg,
+    JpegLs,
     Jpeg2000,
 }
 
@@ -163,6 +166,7 @@ pub fn read(data: &[u8], mut budget: Budget) -> Read {
         Some(b".2") => (Syntax { big: true, ..kinds }, Packed::No),
         Some(b".5") => (kinds, Packed::Rle),
         Some(b".4.50" | b".4.51" | b".4.57" | b".4.70") => (kinds, Packed::Jpeg),
+        Some(b".4.80" | b".4.81") => (kinds, Packed::JpegLs),
         Some(b".4.90" | b".4.91") => (kinds, Packed::Jpeg2000),
         _ => return Err(said(format!("its pixels are packed in a way that isn't read ({})", String::from_utf8_lossy(name)))),
     };
@@ -235,7 +239,7 @@ fn inflated(from: &[u8], budget: Budget) -> Result<Vec<u8>, Refused> {
 fn show(data: &[u8], syntax: Syntax, packed: Packed, pixels: &Element, s: &Said, budget: Budget) -> Read {
     let (w, h, samples) = (s.columns, s.rows, s.samples);
     let high = s.high.unwrap_or(s.stored.max(1) - 1);
-    if !matches!((samples, s.allocated), (1, 8 | 16) | (3, 8)) || s.stored == 0 || high >= s.allocated || s.stored > high + 1 {
+    if !matches!((samples, s.allocated), (1 | 3, 8 | 16)) || s.stored == 0 || high >= s.allocated || s.stored > high + 1 {
         return Err(said(format!("{samples} samples a pixel, {} bits of {}", s.stored, s.allocated)));
     }
     if w == 0 || h == 0 {
@@ -276,14 +280,21 @@ fn show(data: &[u8], syntax: Syntax, packed: Packed, pixels: &Element, s: &Said,
         (own, s.planar && samples == 3 && !half)
     } else {
         let file = fragments(data, syntax, pixels, asked, s.frames)?;
-        // (RLE makes 64 bytes of one at the most, a JPEG no more than 256.)
-        if packed != Packed::Jpeg2000 && frame / 512 > file.len() {
-            return Err(incomplete(NAME, file.len() as u64, frame as u128 / 512));
+        // (RLE makes 64 bytes of one at the most, a JPEG no more than 256; in a JPEG-LS a row
+        // takes a bit at least.)
+        let least = match packed {
+            Packed::Jpeg2000 => 0,
+            Packed::JpegLs => h / 8,
+            _ => frame / 512,
+        };
+        if least > file.len() {
+            return Err(incomplete(NAME, file.len() as u64, least as u128));
         }
         let mut out = zeroed::<u8>(frame)?;
         match packed {
-            Packed::Rle => warned = !rle(&file, samples * size, size, w * h, &mut out),
+            Packed::Rle => warned = !rle(&file, samples * size, size, w * h, &mut out)?,
             Packed::Jpeg => jpeg(&file, s, &mut out, &mut warned)?,
+            Packed::JpegLs => warned = !jls::samples(&file, (w, h), samples, &mut out).map_err(said)?,
             _ => {
                 let raw = jp2::Raw { size, signed: s.signed, ycc: false };
                 if jp2::size(&file) != Some((w as u32, h as u32)) {
@@ -303,6 +314,21 @@ fn show(data: &[u8], syntax: Syntax, packed: Packed, pixels: &Element, s: &Said,
         let differences = matches!(s.colours, b"YBR_FULL" | b"YBR_FULL_422") && packed != Packed::Jpeg;
         if !(differences || packed != Packed::No && s.colours.starts_with(b"YBR") || s.colours == b"RGB") {
             return Err(said(format!("colours of the kind {}", String::from_utf8_lossy(s.colours))));
+        }
+        if size == 2 {
+            if differences || high + 1 != s.stored {
+                return Err(said("colour differences of 16 bits, or colours in the upper ones"));
+            }
+            let most = (1usize << s.stored) - 1;
+            let mut px = zeroed::<u16>(w * h * 3)?;
+            px.iter_mut().enumerate().for_each(|(i, v)| {
+                let n = number(if planar { i % 3 * (w * h) + i / 3 } else { i });
+                *v = (((n & most) * 65535 + most / 2) / most) as u16;
+            });
+            let mut got = Got::new(Array { width: w, height: h, channels: 3, values: Values::U16(px) });
+            (got.bits, got.tone.rounded) = (Some(s.stored as u8), true);
+            (got.pages, got.warning) = (s.frames as u32, warned.then(|| messages::DAMAGED_PART.to_string()));
+            return Ok(got);
         }
         Page::new(w, h, 3, budget, NAME, 0, 0)?.rows(budget, &|y, out| {
             for (x, px) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
@@ -375,7 +401,7 @@ fn grey(s: &Said, high: usize, number: &(dyn Fn(usize) -> usize + Sync), budget:
     };
     let steps = 1usize << s.allocated;
     let values = if deep {
-        let table: Vec<u16> = (0..steps).map(|n| (shown(n) * 65535.0 + 0.5) as u16).collect();
+        let table: Vec<u16> = room::collected(steps, (0..steps).map(|n| (shown(n) * 65535.0 + 0.5) as u16))?;
         let mut px = zeroed::<u16>(w * h)?;
         px.iter_mut().enumerate().for_each(|(i, v)| *v = table[number(i)]);
         Values::U16(px)
@@ -417,6 +443,7 @@ fn fragments(data: &[u8], syntax: Syntax, pixels: &Element, frame: usize, frames
             break at;
         }
         let part = data.get(e.at..data.len().min(e.at.saturating_add(e.len))).ok_or_else(bad)?;
+        room::more(&mut parts, 1)?;
         match list {
             None => list = Some((part, e.at + part.len())),
             Some(_) => parts.push((at, part)),
@@ -425,30 +452,34 @@ fn fragments(data: &[u8], syntax: Syntax, pixels: &Element, frame: usize, frames
     };
     let (list, first) = list.ok_or_else(bad)?;
     let _ = begin;
-    let own: Vec<&[u8]> = if frames == 1 {
-        parts.iter().map(|p| p.1).collect()
+    // The frame's own of them.
+    if frames == 1 {
     } else if list.len() >= frames * 4 {
         let place = |i: usize| syntax.u32(list, 4 * i).map_or(usize::MAX, |v| first + v);
-        parts.iter().filter(|p| (place(frame)..if frame + 1 < frames { place(frame + 1) } else { usize::MAX }).contains(&p.0)).map(|p| p.1).collect()
+        let own = place(frame)..if frame + 1 < frames { place(frame + 1) } else { usize::MAX };
+        parts.retain(|p| own.contains(&p.0));
     } else if parts.len() == frames {
-        vec![parts[frame].1]
+        parts = vec![parts[frame]];
     } else {
         return Err(said("nothing says where its frames begin"));
-    };
-    if own.is_empty() {
+    }
+    if parts.is_empty() {
         return Err(bad());
     }
-    Ok(own.concat())
+    let mut file = Vec::new();
+    room::more(&mut file, parts.iter().map(|p| p.1.len()).sum())?;
+    parts.iter().for_each(|p| file.extend_from_slice(p.1));
+    Ok(file)
 }
 
 /// PS3.5 annex G: up to 15 streams, each of the first bytes of all samples, then
 /// the second ones and so on, the highest first.
-fn rle(file: &[u8], streams: usize, size: usize, n: usize, out: &mut [u8]) -> bool {
+fn rle(file: &[u8], streams: usize, size: usize, n: usize, out: &mut [u8]) -> Result<bool, Refused> {
     let places: Vec<usize> = (0..streams + 1).filter_map(|i| le32(file, 4 * i)).collect();
     if places.len() <= streams || places[0] != streams {
-        return false;
+        return Ok(false);
     }
-    let mut plane = vec![0; n];
+    let mut plane = zeroed::<u8>(n)?;
     let mut whole = true;
     for (i, at) in places[1..].iter().enumerate() {
         whole &= ByteRun { data: file.get(*at..).unwrap_or(&[]), left: 0, value: None }.fill(&mut plane);
@@ -456,7 +487,7 @@ fn rle(file: &[u8], streams: usize, size: usize, n: usize, out: &mut [u8]) -> bo
         let to = i / size * size + size - 1 - i % size;
         out[to..].iter_mut().step_by(streams).zip(&plane).for_each(|(o, v)| *o = *v);
     }
-    whole
+    Ok(whole)
 }
 
 /// A JPEG of 8 to 16 bits.
@@ -467,7 +498,11 @@ fn jpeg(file: &[u8], s: &Said, out: &mut [u8], warned: &mut bool) -> Result<(), 
     let transformed = !s.colours.starts_with(b"RGB");
     let marked;
     let file = if s.samples == 3 && file.starts_with(&[0xFF, 0xD8]) && !file[..file.len().min(4096)].windows(5).any(|w| w == b"Adobe" || w == b"JFIF\0") {
-        marked = [&[0xFF, 0xD8, 0xFF, 0xEE, 0, 14], &b"Adobe\0\x64\0\0\0\0"[..], &[transformed as u8], &file[2..]].concat();
+        let mark = [&[0xFF, 0xD8, 0xFF, 0xEE, 0, 14], &b"Adobe\0\x64\0\0\0\0"[..], &[transformed as u8]];
+        let mut all = Vec::new();
+        room::more(&mut all, 32 + file.len())?;
+        mark.into_iter().chain([&file[2..]]).for_each(|part| all.extend_from_slice(part));
+        marked = all;
         &marked[..]
     } else {
         file

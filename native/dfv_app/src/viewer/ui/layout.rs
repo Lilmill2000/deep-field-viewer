@@ -153,9 +153,16 @@ impl Placer<'_> {
                 used += more;
                 to += 1;
             }
-            // Words go below with the control they stand before.
-            if to < nodes.len() && to - first > 1 && label(self, to - 1) && !label(self, to) {
-                to -= 1;
+            // What pushes goes below with what it pushes, and words with the control
+            // they stand before.
+            if to < nodes.len() {
+                let end = to;
+                while to - first > 1 && self.pushes(nodes[to - 1]) {
+                    to -= 1;
+                }
+                if to == end && to - first > 1 && label(self, to - 1) && !label(self, to) {
+                    to -= 1;
+                }
             }
             y += if from > 0 { self.px(LINE_GAP) } else { 0 };
             y = self.line(&nodes[from..to], &widths[from..to], x, y, w);

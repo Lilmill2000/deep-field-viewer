@@ -242,6 +242,7 @@ impl Picture {
         }
         let job = Job::new(self, data, out, cancel, rows);
         let (n, threads) = decoders(workers, self.data.len(), road.most_decoders());
+        let (n, _room) = road.room(n, [(self.tile.0 as u64 * self.tile.1 as u64, Format::PLAIN)], cancel)?;
         let ran = with_session(road, |session| spread(n, n, |_| job.work(session, threads, workers)));
         if job.cancelled() {
             return Err(Stopped::Cancelled);
@@ -443,6 +444,7 @@ impl<'a> Job<'a> {
         }
         let mut own = lock(&self.spare).pop().unwrap_or_default();
         own.clear();
+        own.try_reserve_exact(tw * (th + th / 2)).map_err(|_| Failed::Memory)?;
         for y in 0..th {
             own.extend_from_slice(&from.y[y * px.stride..][..tw]);
         }
@@ -588,6 +590,7 @@ pub(super) fn nal_units(data: &[u8], length_size: usize) -> Result<Vec<&[u8]>, F
         let (len, more) = rest.split_at_checked(length_size).ok_or_else(cut)?;
         let len = len.iter().fold(0usize, |n, &b| n << 8 | usize::from(b));
         let (nal, more) = more.split_at_checked(len).filter(|(n, _)| n.len() > 2).ok_or_else(cut)?;
+        nals.try_reserve(1).map_err(|_| Failed::Memory)?;
         nals.push(nal);
         rest = more;
     }

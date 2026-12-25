@@ -41,6 +41,10 @@ use crate::{jxl, messages, work};
 
 
 
+/// VP8X's flags: some pixels are see-through; an animation.
+pub(super) const ALPHA: u8 = 0x10;
+pub(super) const MOVES: u8 = 0x02;
+
 /// Python's words for a picture libwebp gives up on (formats.py:2562).
 pub const GAVE_UP: &str = "The WebP encoder gave up on this picture: it is too big or too detailed for lossy WebP. \
                            Tick Lossless, or use JPEG or AVIF, or save a smaller size.";
@@ -190,12 +194,7 @@ pub(super) fn encode(
     cancel: &AtomicI32,
     told: Told,
 ) -> Result<(), Stop> {
-    static ROOM: Once = Once::new();
-    // SAFETY: only sets whom to ask.
-    ROOM.call_once(|| unsafe { dfv_webp_set_room(Some(jxl::has_room)) });
-    if !jxl::leaves_room(0) {
-        return Err(no_memory());
-    }
+    ready()?;
     if settings.refuse {
         return Err(gave_up(settings.lossless, 0));
     }
@@ -204,18 +203,7 @@ pub(super) fn encode(
     if !(1..=16383).contains(&w) || !(1..=16383).contains(&h) {
         return Err(gave_up(settings.lossless, 0));
     }
-    let mut head = Vec::new();
-    head.extend_from_slice(b"RIFF\0\0\0\0WEBPVP8X\x0A\0\0\0");
-    let has = |it: bool, flag: u8| if it { flag } else { 0 };
-    head.extend_from_slice(&[0x08 | has(tags.icc.is_some(), 0x20) | has(alpha, 0x10) | has(tags.meta.xmp.is_some(), 0x04), 0, 0, 0]);
-    head.extend_from_slice(&(w - 1).to_le_bytes()[..3]);
-    head.extend_from_slice(&(h - 1).to_le_bytes()[..3]);
-    if let Some(icc) = tags.icc {
-        head.extend_from_slice(b"ICCP");
-        head.extend_from_slice(&(icc.len() as u32).to_le_bytes());
-        head.extend_from_slice(icc);
-        head.resize(head.len().next_multiple_of(2), 0);
-    }
+    let head = head(w, h, if alpha { ALPHA } else { 0 }, &tags)?;
     let mut chunk = head.len() as u64;
     out.write_all(&head).map_err(Stop::Io)?;
     let size = if settings.lossless {
@@ -226,9 +214,7 @@ pub(super) fn encode(
     } else {
         lossy(out, pixels, settings, threads, cancel, told)?
     };
-    let own = [&b"Exif\0\0"[..], &exif(w, h, tags.ppi)].concat();
-    let end = || wrap::webp(tags.meta.exif.as_deref().unwrap_or(&own), tags.meta.xmp.as_deref());
-    let after = end().map(|(head, block, fill)| (head.len() + block.len() + fill.len()) as u64).sum::<u64>();
+    let after = tail(w, h, &tags, &mut |_| Ok(())).map_err(Stop::Io)?;
     let all = chunk + 8 + size + size % 2 + after;
     // (Neither can happen under WebP's 16,383 px a side.)
     let (Ok(size), Ok(all)) = (u32::try_from(size), u32::try_from(all - 8)) else {
@@ -237,9 +223,7 @@ pub(super) fn encode(
     let mut finish = || {
         out.seek(SeekFrom::Start(chunk + 8 + size as u64))?;
         out.write_all(&[0][..size as usize % 2])?;
-        for (head, block, fill) in end() {
-            [&head, block, fill].into_iter().try_for_each(|part| out.write_all(part))?;
-        }
+        tail(w, h, &tags, &mut |part| out.write_all(part))?;
         for (at, n) in [(4, all), (chunk + 4, size)] {
             out.seek(SeekFrom::Start(at))?;
             out.write_all(&n.to_le_bytes())?;
@@ -251,6 +235,64 @@ pub(super) fn encode(
         return Err(Stop::Cancelled);
     }
     Ok(())
+}
+
+/// The chunks of one frame of an animation (`anim`), on this thread: `pixels` in
+/// colours alone, or with the opacity too.
+pub(super) fn frame(pixels: &dyn Source, settings: Settings, cancel: &AtomicI32) -> Result<Vec<u8>, Stop> {
+    ready()?;
+    let mut out = crate::room::Written::default();
+    let mut chunk = 0;
+    let size = if settings.lossless {
+        lossless(&mut out, pixels, settings, 1, cancel, &|_| ())?
+    } else {
+        if pixels.shape().channels == 4 {
+            chunk = opacity(&mut out, pixels, settings, 1, cancel, &|_| ())? as usize;
+        }
+        lossy(&mut out, pixels, settings, 1, cancel, &|_| ())?
+    };
+    let (mut made, end) = (out.bytes, chunk + 8 + (size as usize).next_multiple_of(2));
+    made.try_reserve(end.saturating_sub(made.len())).map_err(|_| no_memory())?;
+    made.resize(end, 0);
+    made[chunk + 4..chunk + 8].copy_from_slice(&(size as u32).to_le_bytes());
+    Ok(made)
+}
+
+/// The file's start, up to the profile; `more`: other flags than these tell.
+pub(super) fn head(w: u32, h: u32, more: u8, tags: &Tags) -> Result<Vec<u8>, Stop> {
+    let mut head = Vec::new();
+    head.try_reserve_exact(64 + tags.icc.map_or(0, <[u8]>::len)).map_err(|_| no_memory())?;
+    head.extend_from_slice(b"RIFF\0\0\0\0WEBPVP8X\x0A\0\0\0");
+    let has = |it: bool, flag: u8| if it { flag } else { 0 };
+    head.extend_from_slice(&[0x08 | more | has(tags.icc.is_some(), 0x20) | has(tags.meta.xmp.is_some(), 0x04), 0, 0, 0]);
+    head.extend_from_slice(&(w - 1).to_le_bytes()[..3]);
+    head.extend_from_slice(&(h - 1).to_le_bytes()[..3]);
+    if let Some(icc) = tags.icc {
+        head.extend_from_slice(b"ICCP");
+        head.extend_from_slice(&(icc.len() as u32).to_le_bytes());
+        head.extend_from_slice(icc);
+        head.resize(head.len().next_multiple_of(2), 0);
+    }
+    Ok(head)
+}
+
+/// `put` gets the chunks that stand last in the file, in pieces: how long they are.
+pub(super) fn tail(w: u32, h: u32, tags: &Tags, put: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> std::io::Result<u64> {
+    let own = [&b"Exif\0\0"[..], &exif(w, h, tags.ppi)].concat();
+    let mut long = 0;
+    for (head, block, fill) in wrap::webp(tags.meta.exif.as_deref().unwrap_or(&own), tags.meta.xmp.as_deref()) {
+        long += (head.len() + block.len() + fill.len()) as u64;
+        [&head, block, fill].into_iter().try_for_each(&mut *put)?;
+    }
+    Ok(long)
+}
+
+/// libwebp knows whom to ask for memory, and there is some.
+fn ready() -> Result<(), Stop> {
+    static ROOM: Once = Once::new();
+    // SAFETY: only sets whom to ask.
+    ROOM.call_once(|| unsafe { dfv_webp_set_room(Some(jxl::has_room)) });
+    if jxl::leaves_room(0) { Ok(()) } else { Err(no_memory()) }
 }
 
 /// A piece of memory that several threads write to, each its own part.

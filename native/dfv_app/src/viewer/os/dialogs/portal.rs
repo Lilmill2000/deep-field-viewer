@@ -43,6 +43,7 @@ pub fn choose(at: &Addresses, question: &Ask, parent: &str, stop: UnixStream, li
     static ASKED: AtomicU32 = AtomicU32::new(0);
     let (member, title, filters, picked) = match question {
         Ask::Open { title, filters, .. } => ("OpenFile", title, filters, 0),
+        Ask::Folder { title, .. } => ("OpenFile", title, &Vec::new(), 0),
         Ask::Save { title, filters, chosen, .. } => ("SaveFile", title, filters, *chosen),
         Ask::Message { .. } => return Ok(Answer::Cancelled),
     };
@@ -60,6 +61,10 @@ pub fn choose(at: &Addresses, question: &Ask, parent: &str, stop: UnixStream, li
         o.entry("modal", "b", |o| o.u32(1));
         match question {
             Ask::Open { folder, .. } => in_folder(o, folder),
+            Ask::Folder { folder, .. } => {
+                in_folder(o, folder);
+                o.entry("directory", "b", |o| o.u32(1));
+            }
             Ask::Save { start, .. } => {
                 start.parent().iter().for_each(|f| in_folder(o, f));
                 if let Some(name) = start.file_name() {

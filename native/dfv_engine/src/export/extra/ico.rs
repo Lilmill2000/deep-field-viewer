@@ -99,7 +99,7 @@ pub(super) fn squares(
         }
         let done = |sizes_done: f64| first + (1.0 - first) * sizes_done / (sizes.len() + 1) as f64;
         let fitted = fitted(from, side, done(i as f64), done(i as f64 + 0.5))?;
-        take(i, side, &squared(&Image::of(fitted.as_ref().map_or(from, Pixels::Rich))?, side))?;
+        take(i, side, &squared(&Image::of(fitted.as_ref().map_or(from, Pixels::Rich))?, side)?)?;
         told(done(i as f64 + 1.0));
     }
     Ok(())
@@ -174,8 +174,9 @@ fn resized(from: Pixels, w: u32, h: u32, page: &Page, told: Told) -> Result<Opti
 }
 
 /// The picture in the middle of a see-through square, 4 bytes a pixel.
-fn squared(image: &Image, side: usize) -> Vec<u8> {
-    let mut out = vec![0; side * side * 4];
+fn squared(image: &Image, side: usize) -> Result<Vec<u8>, Refusal> {
+    // (An ICNS' largest takes 4 MB.)
+    let mut out = crate::room::filled(side * side * 4).map_err(Refusal::Words)?;
     let first = (side - image.h) / 2 * side + (side - image.w) / 2;
     for y in 0..image.h {
         let row = image.row(y);
@@ -184,7 +185,7 @@ fn squared(image: &Image, side: usize) -> Vec<u8> {
             out[(first + y * side + x) * 4..][..4].copy_from_slice(&[p[0], p[1], p[2], image.opacity(p)]);
         }
     }
-    out
+    Ok(out)
 }
 
 /// A bitmap as icons have it: no file header, the height doubled for the mask,
@@ -354,7 +355,7 @@ mod tests {
             for (i, p) in samples.chunks_exact_mut(4).enumerate() {
                 p[3] = (i * 7) as u8 | 1;
             }
-            let square = squared(&Image::of(Pixels::Rich(&p)).unwrap(), side as usize);
+            let square = squared(&Image::of(Pixels::Rich(&p)).unwrap(), side as usize).unwrap();
             let Samples::U8(samples) = &p.samples else { unreachable!() };
             assert!(square == *samples);
             let mut icon = Vec::new();

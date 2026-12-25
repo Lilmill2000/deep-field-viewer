@@ -18,6 +18,7 @@ use super::super::tone::srgb_curve;
 use super::super::{incomplete, zeroed, Array, Got, Read, Values};
 use crate::budget::Budget;
 use crate::messages;
+use crate::room::or_left_out;
 use crate::small::{said, Refused};
 use crate::tiff::strips::Inflater;
 use crate::work::{spread, workers_for_in, COPY_BYTES};
@@ -305,7 +306,7 @@ fn profile(says: &[u8]) -> Option<Vec<u8>> {
         let (_, len) = (walk.number().ok()?, walk.number().ok()?);
         let body = walk.bytes(len).ok()?;
         if name == b"icc-profile\0" {
-            return Some(body.to_vec());
+            return Some(crate::room::profile(body));
         }
     }
 }
@@ -416,7 +417,12 @@ impl File<'_> {
         if n * 4 > (self.data.len() - walk.at) as u128 {
             return Err(cut());
         }
-        (0..n).map(|_| walk.place()).collect()
+        let mut tiles = Vec::new();
+        crate::room::more(&mut tiles, n as usize)?;
+        for _ in 0..n {
+            tiles.push(walk.place()?);
+        }
+        Ok(tiles)
     }
 
     /// The `n` rows of the picture from `first` on, given to `out` with their
@@ -426,7 +432,9 @@ impl File<'_> {
         if !layers.iter().any(|l| l.x < width as isize && l.x + l.width as isize > 0 && l.y < (first + n) as isize && l.y + l.height as isize > first as isize) {
             return true;
         }
-        let (mut page, mut whole) = (vec![[0f32; 4]; width * n], true);
+        // (Without room for it there is no picture at all.)
+        let Some(mut page) = or_left_out(crate::room::filled::<[f32; 4]>(width * n)) else { return false };
+        let mut whole = true;
         let mut raw = vec![0; SIDE * SIDE * 4 * self.sample.size()];
         let mut cover = raw.clone();
         for layer in layers.iter().rev() {

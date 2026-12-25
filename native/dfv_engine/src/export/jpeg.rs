@@ -391,6 +391,11 @@ where
     };
     let (runner, queue) = (&runner, &queue);
     let lease = api::pool_for(threads);
+    // On a thread of the pool (a frame of an animation) there may be no other one that
+    // could run them: this one does then, instead of waiting for ever (P6-W5b's review).
+    // (It is one of the `threads`: no more tasks than that run at once.)
+    let on_the_pool = lease.current_thread_index().is_some();
+    let threads = threads - on_the_pool as usize;
     lease.in_place_scope(|s| {
         let mut next = 0usize;
         let mut result = Ok(());
@@ -419,6 +424,12 @@ where
                 let mut g = slots.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(r) = g[i].take() {
                     break r;
+                }
+                let own = if on_the_pool { queue.lock().unwrap_or_else(|p| p.into_inner()).0.pop_front() } else { None };
+                if let Some(k) = own {
+                    drop(g);
+                    job(k);
+                    continue;
                 }
                 if next > i {
                     // Task i is under way. Look again soon if tasks of the
@@ -690,6 +701,7 @@ pub(super) fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     /// A disk that fills up, in the words of the PC it is on (Windows' own
     /// number for it is another).
@@ -697,6 +709,29 @@ mod tests {
     fn a_full_disk_is_told_of() {
         let full = std::io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 });
         assert_eq!(crate::plain_words(&io_error(&full), crate::Doing::Save), crate::messages::DISK_FULL);
+    }
+
+    /// Called on every thread of the pool at once, none is left to help and none is waited for.
+    #[test]
+    fn in_order_on_the_pools_own_threads() {
+        let go = AtomicI32::new(0);
+        dfv_core::api::pool_start_all();
+        let made = dfv_core::api::pool().broadcast(|n| {
+            let (mut made, threads, busy) = (Vec::new(), 1 + n.index() % 3, AtomicUsize::new(0));
+            let work = |k| {
+                assert!(busy.fetch_add(1, Ordering::SeqCst) < threads, "more at once than were asked for");
+                std::thread::yield_now();
+                busy.fetch_sub(1, Ordering::SeqCst);
+                Ok(k * k)
+            };
+            in_order_when(40, 6, threads, &go, &|_| true, &|| Ok(()), work, |i, square| {
+                made.push((i, square));
+                Ok(())
+            })
+            .ok().unwrap();
+            made
+        });
+        assert!(made.iter().all(|made| made.iter().copied().eq((0..40).map(|i| (i, i * i)))));
     }
 
     #[test]

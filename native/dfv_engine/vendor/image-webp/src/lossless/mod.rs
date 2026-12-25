@@ -4,6 +4,7 @@ mod encoder;
 pub use encoder::EncoderParams;
 
 pub(crate) use decoder::LosslessDecoder;
+pub use decoder::parts::{Parts, Spot}; // DFV CHANGE
 pub(crate) use encoder::encode_frame_lossless;
 
 const CODE_LENGTH_CODES: usize = 19;

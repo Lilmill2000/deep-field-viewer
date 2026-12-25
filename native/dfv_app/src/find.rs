@@ -20,18 +20,19 @@
 //!   alike (`A.png` and `a.png` where capitals count, names that aren't text)
 //!   are two.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::Metadata;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{self, AtomicI32};
 
-use dfv_engine::kinds::KINDS;
+use dfv_engine::kinds::{KindRow, KINDS};
 use dfv_engine::paths::long_path;
 
 use crate::files::{self, FileId};
 use crate::names::fold;
 use crate::viewer::folder::order;
+use crate::words;
 
 /// A picture to convert.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,11 +84,12 @@ pub struct Found {
 pub fn find(inputs: &[OsString], recurse: bool, out: &Path, stop: &AtomicI32, so_far: &mut dyn FnMut(usize)) -> Found {
     let mut look = Look {
         recurse,
-        exts: KINDS.iter().filter(|k| k.ready()).flat_map(|k| k.exts).copied().collect(),
+        exts: KINDS.iter().flat_map(|k| k.exts.iter().map(move |&e| (e, k))).collect(),
         out: Folder::of(out),
         seen: HashMap::new(),
         folders: HashMap::new(),
         listings: 0,
+        full: false,
         found: Found::default(),
         stop,
         so_far,
@@ -120,7 +122,9 @@ type Seen = (OsString, usize, usize);
 
 struct Look<'a> {
     recurse: bool,
-    exts: HashSet<&'static str>,
+    /// Whose they are. (Whether that opens is asked for a file that has it: for HEIC, Linux
+    /// loads a library then, which takes 9 MB of addresses and some milliseconds.)
+    exts: HashMap<&'static str, &'static KindRow>,
     out: Option<Folder>,
     /// The pictures taken, by their folder and a name they may share.
     seen: HashMap<(Folder, String), Vec<Seen>>,
@@ -128,6 +132,8 @@ struct Look<'a> {
     folders: HashMap<PathBuf, Folder>,
     /// Folders read so far. 0 stands for no listing: a file given by name.
     listings: usize,
+    /// There is no memory for more pictures: megabytes in one piece for 100,000.
+    full: bool,
     found: Found,
     stop: &'a AtomicI32,
     so_far: &'a mut dyn FnMut(usize),
@@ -135,7 +141,7 @@ struct Look<'a> {
 
 impl Look<'_> {
     fn stopped(&self) -> bool {
-        self.stop.load(atomic::Ordering::Acquire) != 0
+        self.full || self.stop.load(atomic::Ordering::Acquire) != 0
     }
 
     fn input(&mut self, input: &OsStr, lists: bool) {
@@ -187,6 +193,10 @@ impl Look<'_> {
 
     /// Take a picture, unless it was taken before. `listing`: where it was.
     fn take(&mut self, picture: Picture, listing: usize) {
+        if self.found.pictures.try_reserve(1).is_err() || self.seen.try_reserve(1).is_err() {
+            self.full = true;
+            return self.found.failed.push((picture.path, words::NO_ROOM_FOR_MORE.into()));
+        }
         if let Some(name) = picture.path.file_name().map(OsStr::to_os_string) {
             let folder = self.real(picture.path.parent().unwrap_or(Path::new("")));
             let seen = self.seen.entry((folder, fold(&name))).or_default();
@@ -221,14 +231,26 @@ impl Look<'_> {
         let (stop, mut entries) = (self.stop, Vec::<Entry>::new());
         let read = std::fs::read_dir(long_path(dir)).and_then(|dir| {
             for e in dir.take_while(|_| stop.load(atomic::Ordering::Acquire) == 0) {
+                entries.try_reserve(1)?;
                 entries.push(Entry::new(&e?));
             }
             Ok(())
         });
         entries.retain(|e| !e.hidden);
+        // (Each goes to its place in the list it lies in.)
         let order = order::in_order(entries.iter().map(|e| e.text.as_str()), |a, b| entries[a].name.cmp(&entries[b].name));
-        let mut entries: Vec<Option<Entry>> = entries.into_iter().map(Some).collect();
-        (order.into_iter().filter_map(|i| entries[i].take()).collect(), read)
+        let Some(mut place) = order else { return (Vec::new(), Err(std::io::ErrorKind::OutOfMemory.into())) };
+        for i in 0..place.len() {
+            // `place[i]`: where the one that belongs at `i` was at first. Those before `i` have
+            // been swapped with theirs since: follow where it went.
+            let mut from = place[i];
+            while from < i {
+                from = place[from];
+            }
+            place[i] = from;
+            entries.swap(i, from);
+        }
+        (entries, read)
     }
 
     /// The pictures in `dir`, then with `recurse` those of its folders.
@@ -255,7 +277,7 @@ impl Look<'_> {
             if self.stopped() {
                 return inside;
             }
-            if !self.exts.contains(e.ext().as_str()) || !(like.is_empty() || matches(like, &e.text)) {
+            if !self.exts.get(e.ext().as_str()).is_some_and(|k| k.ready()) || !(like.is_empty() || matches(like, &e.text)) {
                 continue;
             }
             let path = dir.join(&e.name);

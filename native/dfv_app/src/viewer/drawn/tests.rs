@@ -17,6 +17,7 @@ use super::*;
 mod drawings;
 
 mod measure;
+mod pdf;
 
 const NONE: Mods = Mods { shift: false, ctrl: false };
 const PLENTY: Budget = Budget { ram: 8 << 30, workers: 4 };
@@ -72,8 +73,9 @@ fn is_the_drawing(v: &Viewer, file: &Path, moved: bool) {
         }
     }
     // (Moved about, a larger part is there, and a line cut off elsewhere may fall a
-    // little otherwise on the pixels of its edge: of 681,000 pixels at most 100, by 17.)
-    assert!(wrong == 0 || moved && wrong <= 200 && most <= 32, "{}: {wrong} pixels by {most} at {}", file.display(), view.zoom);
+    // little otherwise on the pixels of its edge: of 681,000 pixels at most 100, by 17.
+    // Of a PDF the colours of a gradient are rounded otherwise, by 1.)
+    assert!(wrong == 0 || moved && (most <= 1 || wrong <= 200 && most <= 32), "{}: {wrong} pixels by {most} at {}", file.display(), view.zoom);
     for (x, y) in [(c.w / 2, c.h / 2), (c.w / 2 + 91, c.h / 2 - 57), (c.w / 3, c.h / 4 * 3)] {
         let (ix, iy) = view.to_image(x as f64, y as f64, size.0, size.1);
         let inside = ix >= 0.0 && iy >= 0.0 && ix < h.width as f64 && iy < h.height as f64;

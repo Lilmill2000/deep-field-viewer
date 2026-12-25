@@ -13,6 +13,7 @@ use std::sync::atomic::AtomicI32;
 use super::{check_room, slurp_room, Array, Got, Read, Values};
 use crate::budget::Budget;
 use crate::error::Error;
+use crate::room;
 use crate::small::{check_need, pil, said, Refused, Samples};
 use crate::{BAND, PAGE};
 use dfv_core::api::{self, PngDone};
@@ -180,12 +181,9 @@ fn frame(data: &[u8], e: &Entry, pillow: bool) -> Result<Array, Refused> {
     let rest = |from: u64| data.get(from.min(data.len() as u64) as usize..).unwrap_or(&[]);
     let mask: Vec<u8> = if e.bpp == 32 {
         // the fourth byte of each pixel, rows bottom first ("L", 0, -1)
-        let bytes = &rest(o)[..rest(o).len().min(w * h * 4)];
-        let alpha: Vec<u8> = bytes.iter().skip(3).step_by(4).copied().collect();
-        if alpha.len() < w * h {
-            return Err(said("buffer is not large enough"));
-        }
-        (0..h).flat_map(|y| alpha[(h - 1 - y) * w..(h - y) * w].to_vec()).collect()
+        let Some(bytes) = rest(o).get(..w * h * 4) else { return Err(said("buffer is not large enough")) };
+        let rows = (0..h).rev().flat_map(|y| &bytes[y * w * 4..(y + 1) * w * 4]);
+        room::collected(w * h, rows.skip(3).step_by(4).copied())?
     } else {
         // the AND mask: 1-bit rows padded to 32 bits, inverted, bottom first
         let padded = w.div_ceil(32) * 32;
@@ -199,7 +197,7 @@ fn frame(data: &[u8], e: &Entry, pillow: bool) -> Result<Array, Refused> {
         if w > 0 && h > 0 && bits.len() < stride * (h - 1) + w.div_ceil(8) {
             return Err(said("not enough image data"));
         }
-        let mut m = vec![0u8; w * h];
+        let mut m = room::filled::<u8>(w * h)?;
         for y in 0..h {
             let row = &bits[(h - 1 - y) * stride..];
             for x in 0..w {
@@ -223,7 +221,7 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
     check_icon(data, kind, budget)?;
     // Each entry's planes and bits per pixel as its picture says (a cursor
     // keeps its hotspot there, many icons leave them zero).
-    let mut fixed = data.to_vec();
+    let mut fixed = room::copied(data)?;
     fixed[2] = 1;
     let count = le16(data, 4) as usize;
     for i in 0..count.min((data.len() - 6) / 16) {
@@ -280,7 +278,7 @@ pub fn read_pillow(file: &Path, data: &[u8], budget: Budget) -> Read {
     check_need(array.width, array.height, if grey { 5 } else { 11 }, 16, budget, "ICO")?;
     let array = if grey {
         let Values::U8(rgb) = &array.values else { unreachable!() };
-        Array { channels: 1, values: Values::U8(rgb.iter().step_by(3).copied().collect()), ..array }
+        Array { channels: 1, values: Values::U8(room::collected(rgb.len() / 3, rgb.iter().step_by(3).copied())?), ..array }
     } else {
         array
     };

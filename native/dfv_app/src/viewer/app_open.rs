@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dfv_engine::{plain_words, Doing, Error};
+use dfv_engine::{plain_words, Doing, Error, ErrorKind};
 
 use super::opener::{Sensor, Trigger};
 use super::os::{self, Msg};
@@ -69,11 +69,18 @@ impl App {
         }
         let at = trace::now();
         let path = std::path::absolute(&path).unwrap_or(path);
-        // Anything opened that is not a cache entry drops the cache (§9),
-        // before the opener budgets the picture with the memory there is.
-        self.cache.drop_all();
-        // Not a page key (`open_neighbour` sets it again after this).
-        self.page_key = None;
+        let another = self.picture.as_ref().is_none_or(|p| p.store.header().path != path);
+        if another || self.pending_path.as_ref().is_some_and(|p| *p != path) {
+            // Anything opened that is not a cache entry drops the cache (§9),
+            // before the opener budgets the picture with the memory there is.
+            // (Another page of the same file has the same files beside it.)
+            self.cache.drop_all();
+            // Not a page key (`open_neighbour` sets it again after this).
+            self.page_key = None;
+        }
+        if self.picture.as_ref().is_some_and(|p| p.levels.as_ref().is_some_and(|l| l.bytes() > 0)) && opener::short_for(self.held_bytes()) {
+            self.give_levels_back();
+        }
         let same = self.picture.as_ref().filter(|p| p.store.header().path == path);
         let known = same.and_then(|p| p.stamp.zip(Some(p.store.pages()).filter(|of| !of.more)));
         let token = self.opener.want_page(path.clone(), opener::Page { page, known });
@@ -223,6 +230,8 @@ impl App {
             };
             let Some(rows) = rows else { return };
             let Ok((mut rgb, ow, oh)) = previews::shrink(rows, w as usize * 3, w, hh) else { return };
+            // (The picture may be waited for.)
+            drop((frame, levels));
             PREVIEW_MEM_NOW.store(rgb.len() as u64, Ordering::Relaxed);
             PREVIEW_MEM_PEAK.fetch_max(rgb.len() as u64, Ordering::Relaxed);
             if let Some(c) = &colour {
@@ -294,9 +303,9 @@ impl App {
         self.open_lost();
     }
 
-    /// After a drawing: a picture shown straight from its file is black where
-    /// another program has cut the file short since. (On Windows none can, while
-    /// it is shown.)
+    /// After a drawing, and after a pixel is read for the pointer: a picture shown
+    /// straight from its file is black where another program has cut the file short
+    /// since. (On Windows none can, while it is shown.)
     #[cfg(unix)]
     pub(super) fn look_for_loss(&mut self) {
         let Some(p) = self.picture.as_mut().filter(|p| p.lost != Some(true)) else { return };
@@ -584,6 +593,12 @@ impl App {
             }
             return false;
         }
+        if o.raw != opener::Raw::Real && matches!(&o.result, Err(e) if e.kind == ErrorKind::Memory) && self.give_levels_back() {
+            // What the picture on screen can do without goes, and then once more.
+            self.opener.again(o.token, o.path, self.page_asked);
+
+            return false;
+        }
         let awaited = self.pending_path.take().is_some();
         self.opened = Some((o.decode_started, o.read_ms));
         let req = self.request.clone().filter(|r| r.token == o.token);
@@ -707,6 +722,10 @@ impl App {
             b.stop();
         }
         self.regions.stop();
+        self.opener.leaves(&old.frame, old.frame.stride() as u64 * old.frame.height() as u64);
+        if let Some(l) = &old.levels {
+            self.opener.leaves(l, l.bytes());
+        }
         self.opener.retire(&old.store);
     }
 
@@ -886,6 +905,10 @@ impl App {
             };
             match error {
                 Some(e) => {
+                    if e.kind == ErrorKind::Memory {
+                        // (For the next one to open.)
+                        self.give_levels_back();
+                    }
                     self.loaded_note = words::read_failed_line(&name);
                     self.say(self.loaded_note.clone());
                     let text = words::read_failed_box(&name, &plain_words(&e, Doing::Read));
@@ -1165,6 +1188,31 @@ mod tests {
         v.app(|a| a.redraw());
         v.win.run(Duration::from_millis(200), || false);
         assert_eq!(v.app(|a| (a.opener.token(), a.chrome.texts.msg.clone())), (second + 1, words::cut_short("1.tif")));
+        v.end(dir);
+    }
+
+    /// The pointer finds it before any drawing does: no value is said that isn't the
+    /// picture's, and the file is opened anew.
+    #[test]
+    fn the_pointer_over_a_file_cut_short() {
+        let dir = pictures("cut-pointer", &[("1.tif", 900, 600, [200, 0, 0])]);
+        let file = dir.join("1.tif");
+        let v = Viewer::open(Some(file.clone()), (300, 241));
+        v.until_shown("1.tif");
+        let first = v.app(|a| a.picture.as_ref().unwrap().token);
+        let hover = || {
+            v.app(|a| {
+                let c = a.layout.canvas;
+                a.hover(c.x + c.w / 2, c.y + c.h / 2);
+                a.chrome.texts.pixel.clone()
+            })
+        };
+        assert!(hover().contains("200"), "{}", hover());
+        std::fs::File::options().write(true).open(&file).unwrap().set_len(5000).unwrap();
+        let said = hover();
+        assert!(!said.is_empty() && !said.contains("RGB"), "{said}");
+        std::fs::write(&file, tiff(900, 600, |_, _| [0, 0, 200])).unwrap();
+        v.until("the file opened anew", |a| a.picture.as_ref().is_some_and(|p| p.token > first));
         v.end(dir);
     }
 }

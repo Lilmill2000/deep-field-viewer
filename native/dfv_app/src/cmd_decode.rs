@@ -59,7 +59,7 @@ pub fn put_error(o: &mut json::Obj, e: &Error, doing: Doing, f: &Failure) {
 
 /// Whether Ctrl+C has been pressed.
 pub fn cancel_asked() -> bool {
-    console::cancel_flag().load(Ordering::Acquire) != 0
+    console::asked(console::cancel_flag())
 }
 
 /// `store.load_frame()`, with Ctrl+C passed on to the load as a cancel.
@@ -74,7 +74,8 @@ fn load_cancellable(store: &Store) -> Result<(Frame, Outcome), Error> {
     let done = AtomicBool::new(false);
     std::thread::scope(|s| {
         let _ended = Ended(&done);
-        s.spawn(|| {
+        // (No thread to be had, for want of memory: Ctrl+C then waits for the save.)
+        let _ = std::thread::Builder::new().spawn_scoped(s, || {
             while !done.load(Ordering::Acquire) {
                 if cancel_asked() {
                     store.status().cancel();

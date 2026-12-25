@@ -167,6 +167,22 @@ impl App {
         true
     }
 
+    /// The memory of the levels given back, where a picture finds none: the same is
+    /// drawn without them, only slower. False when they held nothing. (P6-W5.)
+    pub(super) fn give_levels_back(&mut self) -> bool {
+        let Some(p) = self.picture.as_mut() else { return false };
+        if let Some(b) = p.builder.take() {
+            b.stop();
+        }
+        p.levels_tried = true;
+        let held = p.levels.take().is_some_and(|l| {
+            self.opener.leaves(&l, l.bytes());
+            l.bytes() > 0
+        });
+        self.opener.set_held(self.held_bytes());
+        held
+    }
+
     /// Resample canvas rows `y` with `todo[y]`, columns `cols`, into the back
     /// buffer: from the level `level_for` gives, and (with `fallback_ok`) from
     /// level 0 where that level's rows are not built yet (§5.2); `drawn[y]`
@@ -705,7 +721,10 @@ impl App {
         if let Some(l) = &p.levels {
             self.levels_cleared = l.cleared.load(Ordering::Acquire);
         }
-        if bands::eager(h.width, h.height) {
+        // (They take a third of what the picture does. Its load comes first, and needs
+        // some beside it: where that would be missing, they wait to be wanted. P6-W5.)
+        let rows = p.frame.stride() as u64 * p.frame.height() as u64;
+        if bands::eager(h.width, h.height) && dfv_engine::sys::memory().is_none_or(|left| left >= rows / 2) {
             self.want_levels();
         }
         self.opener.set_held(self.held_bytes());

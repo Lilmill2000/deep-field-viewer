@@ -363,7 +363,7 @@ impl Picture {
                 }
             }
         };
-        Ok(Picture { colour, colours, siting, alpha, premultiplied, place, icc: icc.map(<[u8]>::to_vec), warning: None })
+        Ok(Picture { colour, colours, siting, alpha, premultiplied, place, icc: icc.map(crate::room::profile), warning: None })
     }
 
     /// The upright picture's size.
@@ -426,6 +426,7 @@ impl Picture {
         }
         let job = Job::new(self, data, out, cancel, workers, rows);
         let (n, threads) = decoders(workers, self.layers().map(|l| l.tiles.len()).sum(), road.most_decoders());
+        let (n, _room) = road.room(n, self.layers().map(|l| (l.coded_pixels(), l.format)), cancel)?;
         let ran = with_session(road, |session| spread(n, n, |_| job.work(session, threads)));
         if job.cancelled() {
             return Err(Stopped::Cancelled);
@@ -767,6 +768,11 @@ impl<'a> Job<'a> {
     fn convert<T: Kept>(&self, x: Range<usize>, y: Range<usize>) {
         let p = self.p;
         let (mut uv, mut wide) = (Vec::new(), Vec::new());
+        // (As much as `Tiles::line` puts there. Without room the picture isn't used.)
+        let plain = matches!(p.colours, Colours::Plain(_) | Colours::Reversible | Colours::NamedPlain(..));
+        if !crate::room::had(&mut uv, 2 * (x.len() + 4)) || !crate::room::had(&mut wide, if plain { 3 * x.len() } else { 0 }) {
+            return;
+        }
         let colours = Tiles { layer: &p.colour, frames: &self.frames[0] };
         let alpha = p.alpha.as_ref().map(|a| {
             // (0 is clear and the largest number opaque whatever the stream says of its

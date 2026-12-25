@@ -553,7 +553,7 @@ pub(crate) fn plan_tiff(path: &Path, kind: Kind, budget: Budget) -> Result<Optio
     header.height = clamp(p.height);
     header.width = clamp(p.width);
     header.bits = bits.min(u8::MAX as u64) as u8;
-    header.icc = p.icc.clone();
+    header.icc = p.icc.as_deref().map(crate::room::profile);
     header.ppi = p.ppi;
     // ... then the incomplete check, before anything decides that the file is not for this reader.
     let end = data_end(&p);
@@ -602,7 +602,10 @@ pub(crate) fn plan_tiff(path: &Path, kind: Kind, budget: Budget) -> Result<Optio
                 match vips::plan(&src, &ifd, &p, &whole_header, budget) {
                     Ok(planned) => return Ok(Some(planned)),
                     Err(vips::Refused::Error(e)) => return Err(e),
-                    Err(vips::Refused::Later(w) | vips::Refused::Header(w)) => refused = Some(w),
+                    Err(vips::Refused::Later(w) | vips::Refused::Header(w)) => {
+                        crate::work::next_reader();
+                        refused = Some(w);
+                    }
                 }
             }
             match whole::plan_whole(&src, &ifd, &p, &whole_header, budget) {
@@ -623,10 +626,10 @@ pub(crate) fn plan_tiff(path: &Path, kind: Kind, budget: Budget) -> Result<Optio
 /// the others do its part, at the last this one.
 fn on_threads(n: usize, work: impl Fn() + Sync) {
     std::thread::scope(|scope| {
-        let start = |_: &usize| std::thread::Builder::new().spawn_scoped(scope, &work).is_ok();
-        if (0..n).take_while(start).count() == 0 {
-            work();
+        for _ in 1..n {
+            let _ = dfv_core::api::room_for_a_helper().and_then(|()| std::thread::Builder::new().spawn_scoped(scope, &work));
         }
+        work();
     })
 }
 
@@ -877,8 +880,10 @@ fn tiff_plan(src: &FileSource, ifd: &Ifd, p: &Page, f: &Facts, header: &mut Head
         let stretch = if wide {
             let step = sample_step(h, w, f.colours) as u64;
             look_at(h.div_ceil(step) as u128 * w.div_ceil(step) as u128 * f.colours as u128 * STRETCHED, scratch, BAND)?;
-            let sample = raw_sample(src, offset, w, h, spp, &scale, p.little, budget.workers)
-                .map_err(|e| NoPlan::Later(format!("its pixels can't be sampled ({})", e.reason)))?;
+            let sample = raw_sample(src, offset, w, h, spp, &scale, p.little, budget.workers).map_err(|e| match e.kind {
+                crate::ErrorKind::Memory => NoPlan::Error(e),
+                _ => NoPlan::Later(format!("its pixels can't be sampled ({})", e.reason)),
+            })?;
             Some(rich::known(header, scale.stretch(&sample, budget.workers).map_err(NoPlan::Error)?, dt))
         } else {
             None
@@ -1131,6 +1136,7 @@ fn raw_sample(src: &FileSource, offset: u64, w: u64, h: u64, spp: usize, scale: 
     run_tasks(parts, workers.clamp(1, parts), &AtomicI32::new(0), |part| {
         let (mut row, mut out) = (Vec::new(), Vec::new());
         tall::grow(&mut row, row_bytes)?;
+        scale.room(PART * (w as usize).div_ceil(step), &mut out)?;
         for y in (part * PART..rows.min((part + 1) * PART)).map(|k| (k * step) as u64) {
             let at = offset + y * row_bytes as u64;
             let mut got = 0;
@@ -1152,6 +1158,8 @@ fn raw_sample(src: &FileSource, offset: u64, w: u64, h: u64, spp: usize, scale: 
         if all.is_empty() {
             all.try_reserve_exact(out.len() * parts).map_err(|_| Error::memory(messages::NO_MEMORY_TO_READ))?;
         }
+        // (The first to come may be the last part, which is shorter.)
+        all.try_reserve(out.len()).map_err(|_| Error::memory(messages::NO_MEMORY_TO_READ))?;
         all.append(&mut out);
         Ok(())
     })?;
@@ -1697,13 +1705,15 @@ impl Pieces {
             if got < want {
                 return Err(Sampled::Short(format!("piece {i} decodes to {got} of its {want} bytes")));
             }
-            self.pick((i, 0), few.len(), scale, &buf, &mut taken);
+            self.pick((i, 0), few.len(), scale, &buf, &mut taken).map_err(|_| Sampled::Memory)?;
             Ok(taken)
         };
         let lock = |e: std::sync::PoisonError<_>| e.into_inner();
         let done = run_tasks(few.len(), workers, &AtomicI32::new(0), |k| match take.map_or_else(|| one(few[k]), |t| t.strip(self, few[k], scale)) {
             Ok(mut taken) => {
-                out.lock().unwrap_or_else(|p| p.into_inner()).append(&mut taken);
+                let mut out = out.lock().unwrap_or_else(|p| p.into_inner());
+                crate::room::more(&mut out, taken.len())?;
+                out.append(&mut taken);
                 Ok(())
             }
             Err(e) => {
@@ -1716,6 +1726,7 @@ impl Pieces {
         });
         match (failed.into_inner().unwrap_or_else(|p| p.into_inner()), done) {
             (Some((_, e)), _) => Err(e),
+            (None, Err(e)) if e.kind == crate::ErrorKind::Memory => Err(Sampled::Memory),
             (None, Err(e)) => Err(Sampled::Failed(e.reason)),
             (None, Ok(())) => Ok(out.into_inner().unwrap_or_else(|p| p.into_inner())),
         }
@@ -1739,7 +1750,7 @@ impl Pieces {
 
     /// The values taken from piece `i`, one of `few`, decoded to `buf`.
     /// `first`: `buf` has its rows from that one on, all of them or some.
-    fn pick(&self, (i, first): (usize, usize), few: usize, scale: &Scale, buf: &[u8], out: &mut Vec<f64>) {
+    fn pick(&self, (i, first): (usize, usize), few: usize, scale: &Scale, buf: &[u8], out: &mut Vec<f64>) -> Result<(), Error> {
         let px = self.spec.spp * self.spec.dtype.size;
         let (y, x, rows, cols) = self.shape(i);
         let crow = rows.min(self.height.saturating_sub(y) as usize);
@@ -1747,10 +1758,12 @@ impl Pieces {
         let pixels = crow * ccol;
         let step = (few * pixels * scale.colours / 2_000_000).max(1);
         let upto = pixels.min((first + buf.len() / (cols * px).max(1)) * ccol);
+        scale.room(upto.saturating_sub(first * ccol).div_ceil(step), out)?;
         for k in ((first * ccol).next_multiple_of(step)..upto).step_by(step) {
             let (r, c) = (k / ccol.max(1) - first, k % ccol.max(1));
             scale.take(&buf[(r * cols + c) * px..][..px], out);
         }
+        Ok(())
     }
 }
 
@@ -2031,6 +2044,49 @@ pub fn plain_tiff_in(src: &dyn Source) -> bool {
         Some(!matches!(photometric, 32803 | 34892))
     })()
     .unwrap_or(false)
+}
+
+/// The pixels of a TIFF's first page when its data takes less than half of the file:
+/// the rest may be a camera's sensor data that no directory names. None: it is most
+/// of the file, or no page can be read, or it is a DNG, whose directories name all.
+pub(crate) fn small_first_page(src: &dyn Source) -> Option<u64> {
+    let first = ifd::first_ifd(src, ifd::layout(src).ok()?).ok()?;
+    let numbers = |tag| match first.numbers(src, tag) {
+        Ok(Numbers::Whole(v)) => v,
+        _ => Vec::new(),
+    };
+    let held = [279, 325].into_iter().flat_map(numbers).fold(0u64, u64::saturating_add);
+    let side = |tag| numbers(tag).first().copied().unwrap_or(0);
+    (held < src.size() / 2 && !first.has(50706)).then(|| side(256).saturating_mul(side(257)))
+}
+
+/// Whether a TIFF under a camera RAW's name holds a finished picture, and no camera's
+/// data: its first page is a picture of its own (not a reduced one, no colour filter,
+/// no LinearRaw), nor is there sensor data in a SubIFD, and no camera is named; or
+/// what a camera's or its maker's program saved: one page of finished RGB, no JPEG,
+/// that is most of the file.
+/// (`plain_tiff` takes none with a DNG's version or a SubIFD.)
+pub(crate) fn finished(src: &dyn Source) -> bool {
+    const MAKE: u16 = 271;
+    const MODEL: u16 = 272;
+    const JPEGS: [u64; 3] = [6, 7, 34892];
+    let Some(first) = ifd::layout(src).ok().and_then(|lay| ifd::first_ifd(src, lay).ok()) else { return false };
+    let numbers = |ifd: &ifd::Ifd, tag| match ifd.numbers(src, tag) {
+        Ok(Numbers::Whole(v)) => v,
+        _ => Vec::new(),
+    };
+    let sensors = |ifd: &ifd::Ifd| matches!(numbers(ifd, 262)[..], [32803 | 34892]);
+    let subs = numbers(&first, 330);
+    let sub = |&at: &u64| ifd::first_ifd(src, ifd::Layout { first: at, ..first.layout }).ok();
+    let whole = [256, 257, 262].iter().all(|&tag| first.has(tag)) && (first.has(273) || first.has(324));
+    if !whole || reduced(&first, src) || sensors(&first) || subs.iter().take(16).filter_map(sub).any(|i| sensors(&i)) {
+        return false;
+    }
+    if !first.has(MAKE) && !first.has(MODEL) {
+        return true;
+    }
+    let jpeg = numbers(&first, 259).first().is_some_and(|c| JPEGS.contains(c));
+    subs.is_empty() && !jpeg && small_first_page(src).is_none() && numbers(&first, 262) == [2] && numbers(&first, 277) == [3] && ifd::pages(src, &first).ok() == Some(1)
 }
 
 #[cfg(test)]

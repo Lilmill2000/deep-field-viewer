@@ -16,10 +16,21 @@
 //! The compressions the crate does not decode (HTJ2K, 10 and 11; and 12
 //! and 13, which OpenEXR 3.4 added) are dropped (PHASE5_DESIGN 4.10).
 
+use std::cell::Cell;
+
+use exr::block::chunk::TileCoordinates;
+use exr::block::lines::LineRef;
+use exr::image::read::any_channels::{ReadAnyChannels, ReadSamples, SamplesReader};
+use exr::math::Vec2;
+use exr::meta::attribute::{ChannelDescription, SampleType};
+use exr::meta::header::Header;
+use exr::prelude::{FlatSamples, ReadChannels};
+
 use super::{dropped, slurp_room, Array, Got, Read, Tone, Values};
 use crate::budget::Budget;
 use crate::small::{decodes, fits_room, said};
 use crate::sniff::Kind;
+use crate::sys::spare;
 
 /// The first header's attribute `want`: its value's bytes (None: not
 /// found before the header ends, or the header is cut).
@@ -168,10 +179,21 @@ struct Patched<'a> {
     head: Vec<u8>,
     data: &'a [u8],
     pos: u64,
+    /// What the crate asks for at once to read a block, when that can be refused:
+    /// it doesn't ask first (P6-W5), so that is done here. 0: it can't.
+    block: &'a Cell<usize>,
+}
+
+fn no_room<E>(_: E) -> std::io::Error {
+    std::io::ErrorKind::OutOfMemory.into()
 }
 
 impl std::io::Read for Patched<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // (A block begins with a few numbers.)
+        if self.block.get() > 0 && buf.len() <= 8 {
+            Vec::<u8>::new().try_reserve_exact(self.block.get()).map_err(no_room)?;
+        }
         let p = self.pos.min(self.data.len() as u64) as usize;
         let from: &[u8] = if p < self.head.len() { &self.head[p..] } else { &self.data[p..] };
         let n = from.len().min(buf.len());
@@ -193,6 +215,52 @@ impl std::io::Seek for Patched<'_> {
         }
         self.pos = at as u64;
         Ok(self.pos)
+    }
+}
+
+/// The crate's own reader of a channel (`ReadFlatSamples`), but one that is
+/// refused its memory with an error, not with the end of the program.
+#[derive(Clone)]
+struct Channels;
+
+struct Channel {
+    width: usize,
+    samples: FlatSamples,
+}
+
+impl ReadSamples for Channels {
+    type Reader = Channel;
+
+    fn create_sample_reader(&self, header: &Header, channel: &ChannelDescription) -> exr::error::Result<Channel> {
+        let (width, n) = (header.layer_size.0, header.layer_size.area());
+        let samples = match channel.sample_type {
+            SampleType::F16 => FlatSamples::F16(super::zeroed(n).map_err(no_room)?),
+            SampleType::F32 => FlatSamples::F32(super::zeroed(n).map_err(no_room)?),
+            SampleType::U32 => FlatSamples::U32(super::zeroed(n).map_err(no_room)?),
+        };
+        Ok(Channel { width, samples })
+    }
+}
+
+impl SamplesReader for Channel {
+    type Samples = FlatSamples;
+
+    fn filter_block(&self, tile: TileCoordinates) -> bool {
+        tile.level_index == Vec2(0, 0)
+    }
+
+    fn read_line(&mut self, line: LineRef<'_>) -> exr::error::UnitResult {
+        let at = line.location.position.1 * self.width + line.location.position.0;
+        let row = at..at + line.location.sample_count;
+        match &mut self.samples {
+            FlatSamples::F16(v) => line.read_samples_into_slice(&mut v[row]),
+            FlatSamples::F32(v) => line.read_samples_into_slice(&mut v[row]),
+            FlatSamples::U32(v) => line.read_samples_into_slice(&mut v[row]),
+        }
+    }
+
+    fn into_samples(self) -> FlatSamples {
+        self.samples
     }
 }
 
@@ -310,7 +378,7 @@ pub(crate) fn lies(data: &[u8]) -> Option<Lies> {
 /// `exr_decode` and `_codec_exr`. `release`: lets the file's pages go
 /// once the crate has read them (the mapping is let go at the plan's end).
 pub fn read(data: &[u8], budget: Budget, release: &dyn Fn()) -> Read {
-    use exr::prelude::{f16, FlatSamples, ReadChannels, ReadLayers, SampleType};
+    use exr::prelude::{f16, ReadLayers};
     slurp_room(data, budget, "OpenEXR")?;
     if let Some(c @ 10..=13) = compression(data) {
         let name = match c {
@@ -337,7 +405,8 @@ pub fn read(data: &[u8], budget: Budget, release: &dyn Fn()) -> Read {
         }
     }
     let head = parsed.as_ref().and_then(|(attrs, end)| crate_header(attrs, data, *end)).unwrap_or_default();
-    let file = exr::block::read(Patched { head, data, pos: 0 }, false).map_err(|e| said(words(&e)))?;
+    let at_once = Cell::new(0);
+    let file = exr::block::read(Patched { head, data, pos: 0, block: &at_once }, false).map_err(|e| said(words(&e)))?;
     let header = file.headers().first().ok_or_else(|| said("the file holds no picture"))?;
     let size = header.layer_size;
     let kinds: Vec<SampleType> = header.channels.list.iter().map(|c| c.sample_type).collect();
@@ -349,10 +418,13 @@ pub fn read(data: &[u8], budget: Budget, release: &dyn Fn()) -> Read {
     // (The crate's channels, each of its own type, and the array made of them.)
     let channels: usize = kinds.iter().map(|k| if *k == SampleType::F16 { 2 } else { 4 }).sum();
     decodes(size.0, size.1, size.0 as u128 * size.1 as u128 * (channels + native.max(3)) as u128)?;
-    let image = exr::prelude::read()
-        .no_deep_data()
-        .largest_resolution_level()
-        .all_channels()
+    // (As it is stored, as it was before, and the steps between.)
+    let block = header.max_block_byte_size().saturating_mul(4);
+    let _unasked = (block > spare::LARGEST).then(|| {
+        at_once.set(block);
+        spare::Unasked::begin()
+    });
+    let image = ReadAnyChannels { read_samples: Channels }
         .first_valid_layer()
         .all_attributes()
         .non_parallel()

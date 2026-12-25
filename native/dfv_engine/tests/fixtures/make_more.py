@@ -524,6 +524,38 @@ def dicom(np, Image, add, pic, alpha, deep):
     j2k = imagecodecs.jpeg2k_encode(pic, level=0, codecformat="j2k", reversible=True, mct=True)
     add("dicom_j2k_rgb.dcm", "dicom", one(None, W, H, UID + ".4.90", planar=0, parts=[b"", j2k], **dict(rgb, colours="YBR_RCT")), pic, "JPEG 2000, RGB")
 
+    # JPEG-LS (CharLS); a near one is held against the numbers CharLS reads of it, and those are near enough.
+    def ls(px, bits=8, near=0):
+        blob = imagecodecs.jpegls_encode(px, level=near, bitspersample=bits)
+        there = imagecodecs.jpegls_decode(blob)
+        assert abs(there.astype(np.int64) - px).max() == near
+        return blob, there
+    exact, close = UID + ".4.80", UID + ".4.81"
+    blob = ls(u12, 12)[0]
+    cut = len(blob) // 6 * 2
+    shown("dicom_jls.dcm", one(None, W, H, exact, stored=12, more=lut, parts=[b"", blob[:cut], blob[cut:2 * cut], blob[2 * cut:]]), window(grey, 1000, 600), "JPEG-LS, 12 bits, in three parts", bits=12)
+    signed = (grey - 1500).astype("<i2").view("<u2")
+    shown("dicom_jls_signed.dcm", one(None, W, H, exact, signed=1, more=windowed("40", "400"), parts=[b"", ls(signed, 16)[0]]), window(ct, 40, 400), "JPEG-LS with a sign")
+    signed = ((grey - 1500) & 4095).astype(np.uint16)
+    shown("dicom_jls_signed12.dcm", one(None, W, H, exact, stored=12, signed=1, more=windowed("40", "400"), parts=[b"", ls(signed, 12)[0]]), window(ct, 40, 400), "JPEG-LS of 12 bits with a sign", bits=12)
+    shown("dicom_jls_16.dcm", one(None, W, H, exact, parts=[b"", ls((grey * 25).astype(np.uint16), 16)[0]]), stretch(grey), "JPEG-LS of 16 bits, no window")
+    blob, there = ls(u12, 12, 5)
+    shown("dicom_jls_near.dcm", one(None, W, H, close, stored=12, more=lut, parts=[b"", blob]), window(there.astype(np.int64), 1000, 600), "JPEG-LS, 12 bits, up to 5 off", bits=12)
+    plain8 = np.ascontiguousarray(eight)
+    add("dicom_jls_8.dcm", "dicom", one(None, W, H, exact, bits=8, stored=8, parts=[b"", ls(plain8)[0]]), eight, "JPEG-LS, 8 bits", grey=True)
+    blob, there = ls(plain8, near=3)
+    add("dicom_jls_near8.dcm", "dicom", one(None, W, H, close, bits=8, stored=8, parts=[b"", blob]), there, "JPEG-LS, 8 bits, up to 3 off", grey=True)
+    add("dicom_jls_rgb.dcm", "dicom", one(None, W, H, exact, planar=0, parts=[b"", ls(pic)[0]], **rgb), pic, "JPEG-LS, RGB")
+    blob, there = ls(pic, near=2)
+    add("dicom_jls_near_rgb.dcm", "dicom", one(None, W, H, close, planar=0, parts=[b"", blob], **rgb), there, "JPEG-LS, RGB, up to 2 off")
+    add("dicom_jls_ybr.dcm", "dicom", one(None, W, H, exact, planar=0, parts=[b"", ls(ycc)[0]], **dict(rgb, colours="YBR_FULL")), back(ycc), "JPEG-LS, YBR_FULL", exact=1)
+    # Three samples of 16 bits, plain and in a JPEG-LS.
+    wide = pic.astype(np.uint16) * 257 ^ np.uint16(0x5A)
+    deep16 = dict(samples=3, colours="RGB", planar=0)
+    for name, how, note in (("dicom_rgb16.dcm", dict(pixels=wide.tobytes()), "RGB of 16 bits"), ("dicom_rgb16_planes.dcm", dict(pixels=wide.transpose(2, 0, 1).tobytes(), planar=1), "RGB of 16 bits in planes"),
+                            ("dicom_jls_rgb16.dcm", dict(pixels=None, syntax=exact, parts=[b"", ls(wide, 16)[0]]), "JPEG-LS, RGB of 16 bits")):
+        add(name, "dicom", one(**dict(dict(w=W, h=H, **deep16), **how)), ((wide.astype(np.int64) * 255 + 32767) // 65535).astype(np.uint8), note, bits=16, full=wide)
+
     def jpeg(px):
         out = io.BytesIO()
         Image.fromarray(px).save(out, "JPEG", quality=95)
@@ -544,6 +576,12 @@ def dicom(np, Image, add, pic, alpha, deep):
     half = len(packed[0]) // 4 * 2
     parts = [where, packed[0][:half], packed[0][half:], packed[1], packed[2]]
     shown("dicom_frames_jpeg.dcm", one(None, W, H, UID + ".4.70", stored=12, frames=3, more=lut, parts=parts), window(grey, 1000, 600), "three packed frames", bits=12, pages=3)
+    packed = [ls(g.astype(np.uint16), 12)[0] for g in others]
+    packed = [p + b"\0" * (len(p) % 2) for p in packed]
+    half = len(packed[0]) // 4 * 2
+    where = struct.pack("<3I", 0, len(packed[0]) + 16, len(packed[0]) + len(packed[1]) + 24)
+    parts = [where, packed[0][:half], packed[0][half:], packed[1], packed[2]]
+    shown("dicom_jls_frames.dcm", one(None, W, H, exact, stored=12, frames=3, more=lut, parts=parts), window(grey, 1000, 600), "three frames of JPEG-LS", bits=12, pages=3)
 
 
 def ani(np, Image, add, pic, alpha, deep):

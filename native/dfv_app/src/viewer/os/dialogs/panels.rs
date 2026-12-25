@@ -82,16 +82,19 @@ pub fn file(owner: Owner, question: &Ask, to: Tell) -> Result<End, Tell> {
 /// the system gives no panel. (It is a program of the system's own: where that doesn't
 /// answer, AppKit waits for a minute and then has none, which its Rust names don't know.)
 pub fn panel(question: &Ask, main: MainThreadMarker) -> Option<(Retained<NSSavePanel>, Retained<Picks>)> {
+    let of_folder = matches!(question, Ask::Folder { .. });
     let (panel, title, folder, filters, chosen) = match question {
-        Ask::Open { title, folder, filters } => {
+        Ask::Open { title, folder, .. } | Ask::Folder { title, folder } => {
             // SAFETY: a class method without arguments, on the main thread; it gives a panel or none.
             let open: Option<Retained<NSOpenPanel>> = unsafe { msg_send![NSOpenPanel::class(), openPanel] };
             let open = open?;
-            open.setCanChooseFiles(true);
-            open.setCanChooseDirectories(false);
+            open.setCanChooseFiles(!of_folder);
+            open.setCanChooseDirectories(of_folder);
+            open.setCanCreateDirectories(of_folder);
             open.setAllowsMultipleSelection(false);
             // (The list of kinds is under "Show Options" else.)
-            open.setAccessoryViewDisclosed(true);
+            open.setAccessoryViewDisclosed(!of_folder);
+            let filters: &[Filter] = if let Ask::Open { filters, .. } = question { filters } else { &[] };
             (open.into_super(), title, Some(&**folder), filters, 0)
         }
         Ask::Save { title, start, filters, chosen } => {
@@ -105,7 +108,7 @@ pub fn panel(question: &Ask, main: MainThreadMarker) -> Option<(Retained<NSSaveP
             // An ending of another kind may be typed; whoever asked goes by that.
             save.setAllowsOtherFileTypes(true);
             save.setExtensionHidden(false);
-            (save, title, start.parent(), filters, *chosen)
+            (save, title, start.parent(), &filters[..], *chosen)
         }
         Ask::Message { .. } => return None,
     };

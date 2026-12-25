@@ -192,12 +192,13 @@ fn short_of_memory_the_files_are_the_same() {
         }
     }
     // A kind that is decoded to be opened needs the memory for that.
-    let webp = d.0.join("whole.webp");
-    let mut file = Vec::new();
-    image_webp::WebPEncoder::new(&mut file).encode(&picture(w, h), w, h, image_webp::ColorType::Rgb8).unwrap();
-    fs::write(&webp, file).unwrap();
-    let e = Store::open_to_save(&webp, Budget { ram: 20 << 20, workers: 4 }, How::default()).err().unwrap();
-    fs::remove_file(&webp).unwrap();
+    // (Radiance, stored column by column.)
+    let hdr = d.0.join("whole.hdr");
+    let mut file = format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n+X {w} -Y {h}\n").into_bytes();
+    file.extend(picture(w, h).chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 128]));
+    fs::write(&hdr, file).unwrap();
+    let e = Store::open_to_save(&hdr, Budget { ram: 20 << 20, workers: 4 }, How::default()).err().unwrap();
+    fs::remove_file(&hdr).unwrap();
     assert!(e.kind == dfv_engine::ErrorKind::TooBig && e.reason.contains("can't be read piece by piece"), "{e:?}");
     println!("{files} files the same; by road: {roads:?}");
     assert!(roads["Parts"] > 40 && roads["Scratch"] > 40 && roads["AsItIs"] == 1);
@@ -377,6 +378,67 @@ fn a_file_that_changed_since_it_was_opened() {
     }
 }
 
+/// The same of one that was only opened to be saved, whichever way it is read then: 8-bit
+/// RGB, so that nothing but the plain road looks. (Windows lets nobody write to a file
+/// that is mapped, as some of them are.)
+#[test]
+fn a_file_that_changes_before_it_is_read_to_be_saved() {
+    let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
+    let (d, others) = (Folder::new("before"), Folder::new("before-others"));
+    let (all, others) = (sources(&d.0, 1700, 1900), sources(&others.0, 1710, 1890));
+    let (there, out) = (all.len(), d.0.join("x"));
+    let (mut refused, mut held) = (Vec::new(), Vec::new());
+    for ((name, own), (_, other)) in all.iter().zip(&others) {
+        let (first, second) = (fs::read(own).unwrap(), fs::read(other).unwrap());
+        for ram in [PLENTY, 3 << 20] {
+            for (key, box_) in [("png", None), ("jpeg", None), ("bmp", Some([850.0, 950.0, 200.0, 100.0]))] {
+                let what = format!("{name} as {key} with {ram}");
+                fs::write(own, &first).unwrap();
+                let store = Store::open_to_save(own, Budget { ram, workers: 4 }, How::default()).unwrap();
+                assert!(!store.changed(), "{what}");
+                if fs::write(own, &second).is_err() {
+                    assert!(cfg!(windows), "{what}");
+                    held.push(what);
+                    continue;
+                }
+                assert!(store.changed(), "{what}");
+                let saved = export::save(&Arc::new(store), &Request { box_, ram: Some(ram), ..request(key) }, &out, &NEVER);
+                assert!(matches!(&saved, Err(Refusal::Load(e)) if e.reason == messages::CHANGED_MEANWHILE), "{what}: {saved:?}");
+                assert_eq!(d.names().len(), there, "{what}");
+                refused.push(what);
+            }
+        }
+    }
+    println!("refused: {refused:?}; held by their mapping: {}", held.len());
+    assert!(refused.len() >= 6, "{refused:?}");
+}
+
+/// The same of what is decoded as it is opened and held with all its bits (16 bits, floats):
+/// refused for every format, not saved as it was for some and as it is now for others.
+#[test]
+fn one_held_as_decoded_that_changes_before_it_is_saved() {
+    let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
+    let d = Folder::new("held");
+    let (own, out) = (d.0.join("a"), d.0.join("x"));
+    let deep = |v: u8| [b"P6\n30 20\n65535\n".as_slice(), &vec![v; 30 * 20 * 6]].concat();
+    let float = |v: f32| [b"PF\n30 20\n-1.0\n".as_slice(), &v.to_le_bytes().repeat(30 * 20 * 3)].concat();
+    for (what, first, second) in [("16 bits", deep(9), deep(200)), ("floats", float(0.25), float(0.5))] {
+        for key in ["tiff", "png", "jpeg"] {
+            fs::write(&own, &first).unwrap();
+            let open = || Arc::new(Store::open_to_save(&own, Budget { ram: PLENTY, workers: 4 }, How::default()).unwrap());
+            export::save(&open(), &request(key), &out, &NEVER).unwrap();
+            fs::remove_file(&out).unwrap();
+            let store = open();
+            // (So that what is written now is written at another time.)
+            std::thread::sleep(Duration::from_millis(40));
+            fs::write(&own, &second).unwrap();
+            let saved = export::save(&store, &request(key), &out, &NEVER);
+            assert!(matches!(&saved, Err(Refusal::Load(e)) if e.reason == messages::CHANGED_MEANWHILE), "{what} as {key}: {saved:?}");
+            assert_eq!(d.names().len(), 1, "{what} as {key}");
+        }
+    }
+}
+
 /// A picture that is shown straight from its file, which is cut short meanwhile (Windows
 /// lets nobody do that): what is missing reads as zeros, and that isn't saved.
 #[cfg(unix)]
@@ -451,7 +513,7 @@ fn every_kind_is_saved_over_itself() {
         let f = formats::save(key).unwrap();
         let (from, beside) = (d.0.join(format!("from{}", f.ext)), d.0.join(format!("beside{}", f.ext)));
         save(&photo, PLENTY, &request(key), &from, &NEVER).unwrap();
-        // (Not each has a reader yet; a PDF never will.)
+        // (Not each has a reader yet.)
         let Err(e) = Store::open_to_save(&from, Budget { ram: PLENTY, workers: 4 }, How::default()) else {
             for how in [request(key), Request { box_: Some([90.0, 80.0, 61.0, 47.0]), ..request(key) }] {
                 save(&from, PLENTY, &how, &beside, &NEVER).unwrap_or_else(|e| panic!("{key}: {e:?}"));

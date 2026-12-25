@@ -221,7 +221,7 @@ impl Hand {
         let (saving, open) = (rig.tool(|t| t.saver.state().busy), rig.is_open());
         let words = |v: &[f64]| v.iter().map(|v| format!("{v}")).collect::<Vec<_>>().join(" ");
         let asked = rig.asked().into_iter().map(|a| match a {
-            Ask::Open { title, .. } | Ask::Save { title, .. } => title,
+            Ask::Open { title, .. } | Ask::Folder { title, .. } | Ask::Save { title, .. } => title,
             Ask::Message { text, .. } => text,
         });
         let asked: Vec<String> = asked.chain(std::mem::take(&mut self.closed).then(|| "close".into())).collect();

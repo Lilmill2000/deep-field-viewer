@@ -157,7 +157,7 @@ pub fn read_pillow(file: &Path, data: &[u8], budget: Budget) -> Read {
     let k = (65535.0 / (hi - lo).max(1e-12)) as f32;
     let lo32 = lo as f32;
     // ((arr - lo) * k).astype(np.uint16) in float32; numpy's cast of what is out of range wraps
-    let out = values.iter().map(|&v| cast_u16((v - lo32) * k)).collect();
+    let out = crate::room::collected(values.len(), values.iter().map(|&v| cast_u16((v - lo32) * k)))?;
     let mut got = Got::new(Array { width, height, channels: 1, values: Values::U16(out) });
     got.kind = Some("PPM".into());
     Ok(got)

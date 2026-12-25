@@ -25,27 +25,32 @@ use std::sync::OnceLock;
 
 use jxr_core::{
     AnnexABitDepth, AnnexAChannelOrder, AnnexAPixelFamily, AnnexAPixelFormat, AnnexAPixelFormatDescriptor, ChannelLayout, DecodeLimits,
-    DecodeRequest, DecodedSamples, DecodedSamplesMut, JxrError, JxrErrorKind, PixelFormat, PreparedPlan, StorageKind,
+    DecodeRequest, DecodedSamplesMut, JxrError, JxrErrorKind, PixelFormat, PreparedPlan, Rect, StorageKind,
 };
 use jxr_native::{
     classify_annex_a_pixel_format, decode_cpu_into_with_workspace, native_pixel_format, parse_annex_a, parse_codestream,
-    parse_codestream_headers, prepare_plan, CodestreamDirectory, CpuCapabilities, CpuDecodeWorkspace, NativeError, ParsedCodestream,
+    parse_codestream_headers, prepare_plan, CodestreamDirectory, CpuCapabilities, CpuDecodeWorkspace, NativeError, NoMemory, ParsedCodestream,
 };
 
-use super::jp2::wave::{zeroes, Plain};
 use super::{incomplete, le32, rgbe, slurp_room, tone, zeroed, Array, Got, Read, Reader, Tone, Values};
 use crate::budget::Budget;
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
+use crate::work::next_reader;
 use crate::how::{self, asked};
 use crate::mapped::Mapped;
 use crate::messages;
+use crate::room::{filled, Plain, Room};
 use crate::sink::{upright_at, upright_size};
 use crate::small::{fits_room, said, slurp, Refused};
 use crate::store::{Header, Plan, Whole};
 use crate::BAND;
 
+mod down;
 #[cfg(windows)]
 pub(crate) mod wic;
+
+pub(crate) use down::Down;
+pub(crate) use jxr_core::DecodedSamples;
 
 /// JPEG XR is read on this system (`kinds` asks, on every one).
 pub const READY: bool = true;
@@ -321,30 +326,14 @@ pub(super) fn readers<'a>(data: &'a [u8], budget: Budget) -> Vec<Reader<'a>> {
 /// The picture in `data`, a whole file, by jxr-native, on `several` threads or
 /// on this one.
 fn read(data: &[u8], budget: Budget, several: bool) -> Read {
-    /// (Zeroes that take no time: pages the system hands out as they are written.)
-    fn room<T: Plain>(n: usize) -> Result<Vec<T>, Refused> {
-        zeroes(n).ok_or_else(|| Refused::Error(Error::memory(messages::NO_MEMORY_TO_READ)))
-    }
     let t = told(data, budget)?;
     let Some(l) = t.layout else { return Err(said("a layout of pixels it doesn't read")) };
-    let p = planned(data, &t, &l, l.format)?;
+    let p = planned(data, &t, &l, l.format, 0)?;
     let threads = threads(&t, several);
-    let bytes = t.width as u128 * t.height as u128 * l.peak(t.turn != 1) as u128 + p.works_in(&t, threads) as u128;
+    let bytes = t.width as u128 * t.height as u128 * l.peak(t.turn != 1) as u128 + p.works(&t, threads) as u128;
     how::decodes(t.width, t.height, bytes, 0, threads > 1).map_err(Refused::Error)?;
     let n = t.height * l.format.row_elements(t.width as u32).unwrap_or(usize::MAX / t.height.max(1));
-    let mut samples = match l.format {
-        PixelFormat::BitPacked(_) => DecodedSamples::BitPacked(room(n)?),
-        PixelFormat::U8(_) => DecodedSamples::U8(room(n)?),
-        PixelFormat::U16(_) => DecodedSamples::U16(room(n)?),
-        PixelFormat::I16(_) => DecodedSamples::I16(room(n)?),
-        PixelFormat::I32(_) => DecodedSamples::I32(room(n)?),
-        PixelFormat::F16(_) => DecodedSamples::F16(room(n)?),
-        PixelFormat::F32(_) => DecodedSamples::F32(room(n)?),
-        PixelFormat::Rgb555 => DecodedSamples::Rgb555(room(n)?),
-        PixelFormat::Rgb565 => DecodedSamples::Rgb565(room(n)?),
-        PixelFormat::Rgb101010 => DecodedSamples::Rgb101010(zeroed(n)?),
-        PixelFormat::Rgbe => DecodedSamples::Rgbe(zeroed(n)?),
-    };
+    let mut samples = black(l.format, n)?;
     let to = match &mut samples {
         DecodedSamples::BitPacked(v) => DecodedSamplesMut::BitPacked(v),
         DecodedSamples::U8(v) => DecodedSamplesMut::U8(v),
@@ -364,6 +353,27 @@ fn read(data: &[u8], budget: Budget, several: bool) -> Read {
         got.array = upright(got.array, t.turn)?;
     }
     Ok(got)
+}
+
+/// `n` samples of `format`, or groups of them that make a pixel, all 0.
+fn black(format: PixelFormat, n: usize) -> Result<DecodedSamples, Refused> {
+    /// (Zeroes that take no time: pages the system hands out as they are written.)
+    fn room<T: Plain>(n: usize) -> Result<Vec<T>, Refused> {
+        filled(n).map_err(Refused::Error)
+    }
+    Ok(match format {
+        PixelFormat::BitPacked(_) => DecodedSamples::BitPacked(room(n)?),
+        PixelFormat::U8(_) => DecodedSamples::U8(room(n)?),
+        PixelFormat::U16(_) => DecodedSamples::U16(room(n)?),
+        PixelFormat::I16(_) => DecodedSamples::I16(room(n)?),
+        PixelFormat::I32(_) => DecodedSamples::I32(room(n)?),
+        PixelFormat::F16(_) => DecodedSamples::F16(room(n)?),
+        PixelFormat::F32(_) => DecodedSamples::F32(room(n)?),
+        PixelFormat::Rgb555 => DecodedSamples::Rgb555(room(n)?),
+        PixelFormat::Rgb565 => DecodedSamples::Rgb565(room(n)?),
+        PixelFormat::Rgb101010 => DecodedSamples::Rgb101010(zeroed(n)?),
+        PixelFormat::Rgbe => DecodedSamples::Rgbe(zeroed(n)?),
+    })
 }
 
 /// The picture turned as `turn`, EXIF's orientation, says.
@@ -439,6 +449,23 @@ struct Planned {
     plan: PreparedPlan,
 }
 
+/// `to` for another call.
+fn once_more<'a>(to: &'a mut DecodedSamplesMut) -> DecodedSamplesMut<'a> {
+    match to {
+        DecodedSamplesMut::BitPacked(v) => DecodedSamplesMut::BitPacked(v),
+        DecodedSamplesMut::U8(v) => DecodedSamplesMut::U8(v),
+        DecodedSamplesMut::U16(v) => DecodedSamplesMut::U16(v),
+        DecodedSamplesMut::I16(v) => DecodedSamplesMut::I16(v),
+        DecodedSamplesMut::I32(v) => DecodedSamplesMut::I32(v),
+        DecodedSamplesMut::F16(v) => DecodedSamplesMut::F16(v),
+        DecodedSamplesMut::F32(v) => DecodedSamplesMut::F32(v),
+        DecodedSamplesMut::Rgb555(v) => DecodedSamplesMut::Rgb555(v),
+        DecodedSamplesMut::Rgb565(v) => DecodedSamplesMut::Rgb565(v),
+        DecodedSamplesMut::Rgb101010(v) => DecodedSamplesMut::Rgb101010(v),
+        DecodedSamplesMut::Rgbe(v) => DecodedSamplesMut::Rgbe(v),
+    }
+}
+
 fn failed(e: JxrError) -> Refused {
     match e.kind {
         JxrErrorKind::Truncated => said("the picture's data ends early"),
@@ -447,8 +474,8 @@ fn failed(e: JxrError) -> Refused {
 }
 
 /// The picture of the layout `l` as `format`, which is the file's or one that
-/// the library makes of it.
-fn planned(data: &[u8], t: &Told, l: &Layout, format: PixelFormat) -> Result<Planned, Refused> {
+/// the library makes of it, its rows from `top` on.
+fn planned(data: &[u8], t: &Told, l: &Layout, format: PixelFormat, top: usize) -> Result<Planned, Refused> {
     let parsed = parsed(data).map_err(|e| said(e.to_string()))?;
     // (What fits was asked before; the default limits would refuse large pictures.)
     let limits = DecodeLimits {
@@ -458,9 +485,13 @@ fn planned(data: &[u8], t: &Told, l: &Layout, format: PixelFormat) -> Result<Pla
         max_compressed_bytes: u64::MAX,
         ..DecodeLimits::default()
     };
-    let request = DecodeRequest::new(format).with_limits(limits);
+    let (w, h) = (t.width as u32, t.height.saturating_sub(top) as u32);
+    let mut request = DecodeRequest::new(format).with_limits(limits);
+    if top > 0 {
+        request = request.with_region(Rect { x: 0, y: top as u32, w, h });
+    }
     let plan = prepare_plan(data.len(), &parsed, &request).map_err(failed)?;
-    if (plan.output_region.w as usize, plan.output_region.h as usize) != (t.width, t.height) {
+    if (plan.output_region.w, plan.output_region.h) != (w, h) {
         return Err(said("the picture has another size than its file says"));
     }
     debug_assert!(l.format == format || l.straight());
@@ -474,6 +505,16 @@ impl Planned {
     /// or some times that and keeps what is coded of three: on several threads at
     /// as many places as there are rows of tiles for and 256 MB hold.
     fn works_in(&self, t: &Told, threads: usize) -> usize {
+        let place = self.works_alone_in(t, threads);
+        match threads.min((256 << 20) / place).min(self.parsed.headers.image.tile_heights_mb.len() + 1) {
+            0 | 1 => place,
+            // (And the stacks of the threads that start for it.)
+            places => place * places / 20 * 21 + threads * (128 << 10),
+        }
+    }
+
+    /// The same when it goes down the picture at one place.
+    fn works_alone_in(&self, t: &Told, threads: usize) -> usize {
         let h = &self.parsed.headers;
         let alpha = self.parsed.separate_alpha_headers.is_some() || h.alpha.is_some();
         let (across, rows) = (t.width.div_ceil(16).max(1), t.height.div_ceil(16).max(1));
@@ -482,11 +523,13 @@ impl Planned {
         if threads == 1 {
             return row * (bands(128, 16) + 4);
         }
-        let place = row * (bands(2048, 8) + 7);
-        match threads.min((256 << 20) / place).min(h.image.tile_heights_mb.len() + 1) {
-            0 | 1 => place,
-            places => place * places / 20 * 17,
-        }
+        row * (bands(2048, 8) + 7)
+    }
+
+    /// `works_in` as `decode` runs it: on several threads the library counts all that the
+    /// pool may have, however many of them were asked for.
+    fn works(&self, t: &Told, threads: usize) -> usize {
+        self.works_in(t, if threads > 1 { dfv_core::api::pool_threads() } else { 1 })
     }
 
     /// Decode the picture into `to`, in rows without a gap.
@@ -495,20 +538,37 @@ impl Planned {
     /// a second on 16 CPUs and up to half of one on two. (In strips it could, but
     /// reads the tiles above each again: PHASE6_DESIGN 5.3.)
     fn decode(&self, data: &[u8], t: &Told, to: DecodedSamplesMut, threads: usize) -> Result<(), Refused> {
-        let room = |threads| crate::sys::room_for(0, (6 << 20) + self.works_in(t, threads));
-        let threads = if room(threads) { threads } else { 1 };
-        if threads == 1 && !room(1) {
-            return Err(Refused::Error(Error::memory(messages::NO_MEMORY_TO_READ)));
-        }
+        // (What several threads take isn't known to the byte. A large block that is refused
+        // ends the decode, not the program: `memory.rs` in the vendored library.)
+        let room = |threads| Some((threads, Room::asking((6 << 20) + self.works(t, threads) as u64)?));
+        let no_memory = || Refused::Error(Error::memory(messages::NO_MEMORY_TO_READ));
+        let (threads, mut promised) = room(threads).or_else(|| room(1)).ok_or_else(no_memory)?;
         let run =
-            |cpu| decode_cpu_into_with_workspace(data, &self.parsed, &self.plan, &self.request, cpu, &mut CpuDecodeWorkspace::default(), to);
+            |cpu, to: DecodedSamplesMut| decode_cpu_into_with_workspace(data, &self.parsed, &self.plan, &self.request, cpu, &mut CpuDecodeWorkspace::default(), to);
         let cpu = CpuCapabilities::detect();
-        let done = catch_unwind(AssertUnwindSafe(|| match threads {
-            1 => run(cpu.on_calling_thread()),
-            _ => dfv_core::api::pool_for(threads).install(|| run(cpu)),
-        }));
-        done.map_err(|p| said(crate::work::panic_error(p).reason))?.map_err(failed)?;
-        Ok(())
+        let mut to = to;
+        for threads in [threads, 1] {
+            let to = once_more(&mut to);
+            let done = catch_unwind(AssertUnwindSafe(|| match threads {
+                1 => run(cpu.on_calling_thread(), to),
+                _ => dfv_core::api::pool_for(threads).install(|| run(cpu, to)),
+            }));
+            match done {
+                Ok(done) => return done.map(|_| ()).map_err(failed),
+                Err(p) if !p.is::<NoMemory>() => {
+                    let e = crate::work::panic_error(p);
+                    return Err(if e.kind == ErrorKind::Memory { Refused::Error(e) } else { said(e.reason) });
+                }
+                Err(_) if threads == 1 => break,
+                Err(_) => {
+                    // (One thread takes a tenth of it.)
+                    drop(promised);
+                    promised = room(1).ok_or_else(no_memory)?.1;
+                }
+            }
+        }
+        drop(promised);
+        Err(no_memory())
     }
 }
 
@@ -616,7 +676,7 @@ pub(super) fn straight(mut header: Header, budget: Budget) -> Result<Result<(Hea
     if t.width == 0 || t.height == 0 {
         return Ok(Err(header));
     }
-    let Ok(planned) = planned(&data, &t, &l, PixelFormat::U8(ChannelLayout::Rgb)) else { return Ok(Err(header)) };
+    let Ok(planned) = planned(&data, &t, &l, PixelFormat::U8(ChannelLayout::Rgb), 0) else { return Ok(Err(header)) };
     header.width = t.width as u32;
     header.height = t.height as u32;
     header.icc = profile(&data, &l);
@@ -650,7 +710,7 @@ impl Whole for Straight {
         let holds = match self.order[0] {
             #[cfg(windows)]
             wic::NAME => wic::holds(t.width, t.height) + t.layout.filter(|l| l.stored() > 3).map_or(0, |l| t.width * t.height * l.stored()),
-            _ => self.planned.works_in(t, threads(t, self.several)),
+            _ => self.planned.works(t, threads(t, self.several)),
         };
         holds as u64
     }
@@ -661,7 +721,10 @@ impl Whole for Straight {
             return Err(Error::internal("the frame and the picture differ in size"));
         }
         let mut words = Vec::new();
-        for &name in self.order {
+        for (i, &name) in self.order.iter().enumerate() {
+            if i > 0 {
+                next_reader();
+            }
             let read = match name {
                 #[cfg(windows)]
                 wic::NAME => wic::straight(&self.data, out),

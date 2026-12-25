@@ -229,7 +229,8 @@ fn nobodys_rules_passed_over() {
 }
 
 /// Nothing can be saved beside them: that is said once, and they are offered again with
-/// the user's Pictures folder. If that is no good either both are told.
+/// the user's Pictures folder. If that is no good either both are told, and the button
+/// asks for a folder.
 #[test]
 fn a_folder_that_takes_nothing() {
     let (rig, given) = five("denied");
@@ -267,8 +268,36 @@ fn a_folder_that_takes_nothing() {
     std::fs::write(&second, b"mine too").unwrap();
     rig.go();
     rig.converted();
-    let [list, to, button] = rig.many().unwrap();
-    assert_eq!((list.matches("Can't save").count(), to.as_str(), button.as_str()), (2, "", "OK"), "{list}");
+    let choose = |rig: &Rig, told: usize| {
+        let [list, to, button] = rig.many().unwrap();
+        assert_eq!((list.matches("Can't save").count(), to.as_str(), button.as_str()), (told, "", words::CHOOSE_FOLDER), "{list}");
+        assert!(list.ends_with("a.ppm\nd.svg"), "{list}");
+        rig.agrees();
+    };
+    choose(&rig, 2);
+    // None is chosen; one that is no good; one that is, and only then something is written.
+    let (bad, good) = (rig.dir.join("bad"), rig.dir.join("good"));
+    std::fs::write(&bad, b"mine").unwrap();
+    std::fs::create_dir_all(&good).unwrap();
+    rig.asked();
+    rig.go();
+    let asked = rig.asked();
+    assert!(matches!(&asked[..], [Ask::Folder { folder, .. }] if *folder == at), "{asked:?}");
+    choose(&rig, 2);
+    for (folder, told) in [(&bad, 2), (&good, 1)] {
+        rig.answer(crate::viewer::os::Answer::File { path: folder.clone(), filter: 0 });
+        rig.go();
+        let [list, to, button] = rig.many().unwrap();
+        assert_eq!((list.matches("Can't save").count(), button.as_str()), (told, "Convert 5 pictures"), "{list}");
+        assert!(to.contains(&*folder.to_string_lossy()) && files(&good).is_empty(), "{to}");
+        rig.agrees();
+        rig.go();
+        rig.converted();
+        if folder == &bad {
+            choose(&rig, 1);
+        }
+    }
+    assert_eq!((files(&good).len(), std::fs::read(&bad).unwrap().as_slice()), (4, &b"mine"[..]));
     rig.go();
     assert_eq!(rig.many(), None);
     std::fs::remove_file(&second).unwrap();
@@ -284,6 +313,7 @@ fn a_folder_that_takes_nothing() {
             assert!(done.status.success(), "{done:?}");
         };
         icacls(&["/deny", "*S-1-1-0:(WD,AD)"]);
+        rig.asked();
         refused(&rig, "Permission denied");
         rig.key(Key::Escape, NONE);
         rig.offered(&given);
@@ -505,4 +535,94 @@ fn as_before() {
     }
     assert!(!rig.dir.join("in").join(words::CONVERTED).exists());
     rig.end();
+}
+
+// -- With too little memory (P6-W5b) --------------------------------------------------
+
+/// "folder MB": what the child has beside what the viewer holds with the panel open.
+const CHILD: &str = "DFV_TEST_DROPS_MEMORY";
+
+/// Many are converted by the window under a limit: each is right or named with the words
+/// for it, those that fit by themselves are saved, and the window goes on. Runs only when
+/// the test below asks for it.
+#[test]
+fn child() {
+    use crate::viewer::memory_tests::job;
+    let Ok(told) = std::env::var(CHILD) else { return };
+    let (mb, dir) = told.split_once(' ').unwrap();
+    let (mb, dir) = (mb.parse::<u64>().unwrap(), PathBuf::from(dir));
+    let job = job::Job::of_this_process();
+    assert!(dfv_engine::sys::guard());
+    let rig = Rig::of(dir.clone(), "1.tif", (1257, 1000), 96);
+    rig.c();
+    rig.format("png");
+    let given: Vec<PathBuf> = files(&dir.join("in")).keys().map(|n| dir.join("in").join(n)).collect();
+    if mb > 0 {
+        job.set(Some(job::committed() + (mb << 20)));
+    }
+    rig.offered(&given);
+    rig.go();
+    rig.converted();
+    job.set(None);
+    let list = rig.many().unwrap()[0].clone();
+    let (out, wants) = (dir.join("in").join(words::CONVERTED), dir.join("wants"));
+    let made = files(&out);
+    let mut eights = 0;
+    if mb == 0 {
+        assert_eq!(made.len(), given.len(), "{list}");
+        std::fs::rename(&out, &wants).unwrap();
+    } else {
+        let wants = files(&wants);
+        // (Where only the picture with 8 bits fits, that is saved, and the list says of how
+        // many. Such a file has 8 bits, and there are no more of them than it says.)
+        let others: Vec<_> = made.iter().filter(|(name, file)| wants.get(*name) != Some(*file)).collect();
+        let told = list.lines().find(|l| l.contains("to keep more bits per channel"));
+        let told = told.map_or(0, |l| l.split(' ').find_map(|w| w.parse().ok()).unwrap_or(1));
+        let eight = |file: &[u8]| file.starts_with(b"\x89PNG") && file[24] == 8;
+        let sound = others.iter().all(|(name, file)| wants.contains_key(*name) && eight(file));
+        assert!(sound && others.len() <= told, "{:?} aren't what they should be: {list}", others.iter().map(|o| o.0).collect::<Vec<_>>());
+        eights = others.len();
+        // (Each that wasn't saved is named, and why.)
+        let named = list.lines().filter(|l| !l.starts_with("Note")).map(|l| l.matches("memory").count()).sum::<usize>();
+        assert!(made.len() == given.len() || named >= given.len() - made.len(), "{} of {} saved: {list}", made.len(), given.len());
+        assert!(list.contains(&format!("Saved {} picture", made.len())), "{list}");
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+    // The window goes on.
+    rig.c();
+    rig.drops(&[dir.join("2.tif")]);
+    rig.until_there();
+    assert_eq!(rig.name(), "2.tif");
+    println!();
+    println!("window: {} of {} with {mb} MB, {eights} of them in 8 bits; {} KB of what is held back used", made.len(), given.len(), dfv_engine::sys::spare::used().1 >> 10);
+}
+
+#[test]
+fn many_dropped_outlive_too_little_memory() {
+    use crate::viewer::memory_tests::job;
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/fixtures");
+    let dir = pictures("drops-memory", &[("1.tif", 300, 200, [9, 90, 200]), ("2.tif", 300, 200, [90, 9, 200])]);
+    let to = dir.join("in");
+    std::fs::create_dir_all(&to).unwrap();
+    for i in 0..6 {
+        for name in ["jpeg_cmyk_press.jpg", "exr_half_rgb.exr", "jls_rgb16.jls", "gif_photo.gif", "jxl_lossy.jxl", "png_rgb16.png"] {
+            std::fs::copy(fixtures.join(name), to.join(format!("{i}_{name}"))).unwrap();
+        }
+    }
+    std::fs::write(to.join("large0.tif"), tiff(3000, 2000, 8, None, photo)).unwrap();
+    std::fs::write(to.join("large1.tif"), tiff(7000, 5000, 8, None, photo)).unwrap();
+    let mut saved = Vec::new();
+    for mb in [0, 2, 5, 8, 12, 16, 24, 32, 48, 64, 100, 150, 250, 400, 700, 1500] {
+        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        run.args(["--exact", "viewer::tools::crop::drops::child", "--nocapture", "--test-threads=1"]).env(CHILD, format!("{mb} {}", dir.display()));
+        let out = job::felt(&mut run).output().unwrap();
+        let (said, errors) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let line = said.lines().find(|l| l.starts_with("window: ")).filter(|_| out.status.success());
+        let Some(line) = line else { panic!("with {mb} MB: {}: {said}\n{errors}", out.status) };
+        println!("{line}");
+        saved.push(line.split(' ').nth(1).unwrap().parse::<usize>().unwrap());
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    // The least is enough for some, or they are told of one by one; the most for all.
+    assert!(saved[1] < 38 && saved.last() == Some(&38), "{saved:?}");
 }

@@ -1,0 +1,628 @@
+//! P6-W5: running out of memory never ends the program. One request for memory
+//! after the other is refused inside the opening, the loading and the saving of a
+//! picture of every kind, as a system refuses it that has no more; and from one of
+//! them on every request. Each time the picture or the file is right, or there are
+//! words for it and no `.part`, and never the end of the program.
+//!
+//! What ends the program would end the test, so all of it runs in child processes;
+//! the next one goes on after the request that ended one.
+//! (`tests_native/test_low_memory_all.py` has the program itself under real limits.)
+//!
+//! For more than a test needs:
+//! - `DFV_NO_MEMORY_RUNS=300`: so many refusals for each case and way of refusing;
+//! - `DFV_NO_MEMORY_ONLY=png`: only the cases with that in their name;
+//! - `DFV_NO_MEMORY_FOLDER=X:\\big`: the pictures of a folder, and what is saved from
+//!   some of them, instead of the fixtures; the large requests only;
+//! - `DFV_NO_MEMORY_TRACE=1`: who made the request that ended a child (built with
+//!   `CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`).
+
+use std::alloc::{GlobalAlloc, Layout};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering::Relaxed};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dfv_engine::export::{self, extra, formats, Lost, Refusal, Request};
+use dfv_engine::sys::{alloc::Alloc, spare};
+use dfv_engine::{anim, identify, plain_words, Budget, Doing, Error, ErrorKind, Store};
+
+#[allow(dead_code)]
+#[path = "common/drawings.rs"]
+mod drawings;
+
+/// The program's allocator, on a system that says no when it is told to.
+struct Refusing;
+
+#[global_allocator]
+static ALLOC: Refusing = Refusing;
+
+const NONE: usize = usize::MAX;
+/// The request that is refused, by its number among those of `OVER` bytes and more.
+static AT: AtomicUsize = AtomicUsize::new(NONE);
+/// And all that come after it.
+static ON: AtomicBool = AtomicBool::new(false);
+static OVER: AtomicUsize = AtomicUsize::new(0);
+static SEEN: AtomicUsize = AtomicUsize::new(0);
+static TRACE: AtomicBool = AtomicBool::new(false);
+
+fn refused(size: usize) -> bool {
+    let at = AT.load(Relaxed);
+    if at == NONE || size < OVER.load(Relaxed) {
+        return false;
+    }
+    let n = SEEN.fetch_add(1, Relaxed);
+    if n == at && TRACE.load(Relaxed) {
+        AT.store(NONE, Relaxed);
+        eprintln!("request {n}, {size} bytes, is refused:\n{}", std::backtrace::Backtrace::force_capture());
+        AT.store(at, Relaxed);
+    }
+    n == at || (n > at && ON.load(Relaxed))
+}
+
+// SAFETY: `Alloc`'s and `spare`'s own answers, each given back to `Alloc`, which
+// knows the blocks of both.
+unsafe impl GlobalAlloc for Refusing {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        if refused(l.size()) { spare::instead(l) } else { Alloc.alloc(l) }
+    }
+
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        if !refused(l.size()) {
+            return Alloc.alloc_zeroed(l);
+        }
+        let p = spare::instead(l);
+        if !p.is_null() {
+            p.write_bytes(0, l.size());
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        Alloc.dealloc(p, l)
+    }
+
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
+        if size <= l.size() || !refused(size) {
+            return Alloc.realloc(p, l, size);
+        }
+        let to = spare::instead(Layout::from_size_align_unchecked(size, l.align()));
+        if !to.is_null() {
+            to.copy_from_nonoverlapping(p, l.size());
+            Alloc.dealloc(p, l);
+        }
+        to
+    }
+}
+
+// -- What is tried ------------------------------------------------------------------
+
+struct Case {
+    name: String,
+    file: PathBuf,
+    /// None: it is opened and loaded only.
+    save: Option<Request>,
+    /// Loaded, and a piece of it saved and kept as the preview of an export does.
+    piece: bool,
+    /// Its frames are played; or with `save`, all of its frames or pages are saved.
+    film: bool,
+}
+
+impl Case {
+    fn new(name: String, file: PathBuf, save: Option<Request>) -> Case {
+        Case { name, file, save, piece: false, film: false }
+    }
+}
+
+/// Pictures of every kind and for every reader.
+const KINDS: &[&str] = &[
+    "dfv_big.jpg", "dfv_420.jpg", "dri_turn6.jpg", "jpeg_progressive.jpg", "jpeg_scans_420.jpg", "jpeg_12bit.jpg", "jpeg_arith.jpg",
+    "jpeg_cmyk_press.jpg", "jpeg_lossless.jpg", "jpeg_adobe_icc.jpg", "jpeg_turn8.jpg", "png_rgb8.png", "png_rgb16.png", "png_palette4.png",
+    "png_adam7.png", "png_dfv_slabs.png", "colour_p3.png", "apng_rgb.apng", "webp_lossy.webp", "webp_lossless.webp",
+    "webp_lossy_alpha.webp", "moving_lossy.webp", "avif_420.avif", "avif_grid.avif", "avif_alpha.avif", "avif_turn6.avif", "jxl_lossy.jxl",
+    "jxl_lossless_groups.jxl", "jxl_lossless_la16.jxl", "jxl_from_jpeg.jxl", "jp2_rgb.jp2", "jp2_tiles.jp2", "jp2_ht_rgb.j2c",
+    "jp2_lossy_rgb.jp2", "jp2_palette.jp2", "jp2_own_lab16.jp2", "jxr_uint8_rgb.jxr", "jxr_float16_rgba.jxr", "jxr_cmyk8.jxr",
+    "jxr_uint16_rgba.jxr", "jxr_float32_rgb.jxr", "jxr_uint8_rgb_lossy.jxr", "jxr_nch6_uint16.jxr", "bmp_rgb24.bmp", "bmp_rle8.bmp",
+    "bmp_embedded_png.bmp", "bmp_embedded_jpeg.bmp", "gif_photo.gif", "gif_animated.gif", "dds_bc7.dds", "dds_dxt5.dds", "dds_rgb24.dds",
+    "exr_comp_piz.exr", "exr_comp_zip.exr", "exr_comp_dwaa.exr", "exr_comp_b44.exr", "exr_half_rgb.exr", "exr_tiled.exr",
+    "fits_f32_nan.fits", "fits_rice_i16.fits", "fits_gzip2_quant.fits", "fits_u8_cube.fits", "ico_png.ico", "ico_sizes.ico",
+    "cur_24bit.cur", "pam_rgba.pam", "pcx_palette.pcx", "pfm_rgb_le.pfm", "pnm_p3_big.ppm", "pnm_p6.ppm", "psd_rgb8_rle.psd",
+    "psd_cmyk8.psd", "psd_lab8.psd", "psd_zip.psd", "psd_psb.psb", "qoi_rgba.qoi", "rgbe_rle.hdr", "tga_rgb_rle.tga",
+    "tif_strip_none_p1.tif", "tif_strip_lzw_p2.tif", "tif_strip_deflate_p2.tif", "tif_strip_packbits_p1.tif", "tif_tile_lzw_p2.tif",
+    "tif_zstd_strips.tif", "tif_lzma_strips.tif", "tif_jpeg_ycbcr.tif", "tif_jpeg_rgb_plain_tile.tif", "tif_cmyk_press_lzw.tif",
+    "tif_planar16_tile_zlib.tif", "tif_palette_lzw.tif", "tif_linear_f32_counts_lzwtile.tif", "tif_bits12_raw.tif", "tif_turn6.tif",
+    "tif_ojpeg_rgb.tif", "tif_old_lzw.tif", "tif_bilevel_packbits.tif", "colour_lab.tif", "colour_prophoto.tif", "wic_raw_rgb.dng",
+    "wic_raw_rgb16.dng", "old_blp.blp", "old_dcx.dcx", "old_icns.icns", "old_im.im", "jls_rgb.jls", "old_msp.msp", "jls_named.jpg",
+    "old_pcd.pcd", "old_ras.ras", "old_sgi.sgi", "old_xbm.xbm", "old_xpm.xpm", "old_sgi.bw", "pages/lab8_16_tiles.tif",
+    "pages/lab8_8_alpha.tif", "pages/jp2_rgba16_tiles.tif", "pages/jp2_lossy_one.tif", "pages/jxl_floata_tiles.tif",
+    "pages/jxl_lossy_strips.tif", "pages/webp_rgba_tiles.tif", "pages/webp_lossy_rgb_one.tif", "pages/fax4_scan.tif",
+    "pages/fax4_tiles.tif", "pages/held_lzma_strips.tif", "pages/held_zstd_float.tif", "pages/full_last_zlib_rgb16.tif",
+    "pages/pyramid_subifds.tif", "pages/aperio_ycc.tif", "tif_f64_tile_zlib.tif", "dib_hs124.dib",
+    // (Since P6-W5: JPEG-LS of our own, the blocks of DDS, the rarer kinds, HEIC by other roads than Windows' HEVC.)
+    "jls_rgb16.jls", "jls_planes.jls", "jls_five.jls", "jls_near3.jls", "jls_dri.jls", "jls_hp3.jls", "jls_grey12.jls", "jls_table.jls",
+    "jls_spiff_named.jpg", "dds_all_bc7.dds", "dds_all_bc6h.dds", "dds_all_bc6h_signed.dds", "more/wbmp_wide.wbmp", "more/dpx_10.dpx",
+    "more/dpx_log.dpx", "more/dpx_16_rgba.dpx", "more/dpx_12_dense.dpx", "more/iff_24.iff", "more/iff_ham8.iff", "more/iff_mask.iff",
+    "more/iff_pbm.lbm", "more/xcf_tiles.xcf", "more/xcf_float.xcf", "more/xcf_u16.xcf", "more/xcf_zlib.xcf", "more/xcf_group.xcf",
+    "more/xcf_mask.xcf", "more/dicom_ct.dcm", "more/dicom_deflated.dcm", "more/dicom_rle.dcm", "more/dicom_frames_jpeg.dcm",
+    "more/dicom_jpeg.dcm", "more/dicom_j2k.dcm", "more/dicom_lossless.dcm", "more/dicom_palette.dcm", "more/ani.ani", "more/ani_icons.ani",
+    "more/pict_32_wide.pict", "more/pict_jpeg.pict", "more/pict_strips.pict", "more/pict_8.pict", "more/eps_i8.eps", "more/eps_lzw.eps",
+    "more/eps_table.eps", "heic_plain.heic", "heic_deep.heic", "heic_tiles.heic", "avif_alpha_10.avif", "avif_12_422.avif",
+    "avif_grid_alpha.avif", "avif_pq.avif", "jxl_lossless_16.jxl", "jxl_lossless_float_rgba.jxl", "jxl_lossy_float.jxl", "webp_icc.webp",
+    "moving_16.png", "moving_alpha.avif", "moving_alpha.jxl",
+];
+
+/// Pictures with more than 8 bits or with opacity, saved in formats that keep that:
+/// the other road through their readers (P6-E5, P6-E6).
+const RICH: &[[&str; 2]] = &[
+    ["avif_alpha_10.avif", "png"], ["avif_12_420.avif", "tiff"], ["avif_grid_alpha.avif", "webp"], ["avif_pq.avif", "jxl"],
+    ["jxl_lossless_16.jxl", "avif"], ["jxl_lossless_float_rgba.jxl", "exr"], ["jxl_lossless_la16.jxl", "tiff"], ["jxl_lossy_alpha.jxl", "png"],
+    ["webp_lossless_alpha.webp", "avif"], ["webp_lossy_alpha.webp", "jxl"], ["heic_deep.heic", "png"], ["more/xcf_u16.xcf", "png"],
+    ["more/xcf_float.xcf", "exr"], ["more/dpx_12.dpx", "tiff"], ["more/dpx_16_rgba.dpx", "webp"], ["more/dicom_ct.dcm", "jls"],
+    ["more/dicom_j2k_signed.dcm", "png"], ["more/pict_32_alpha.pict", "png"], ["more/ani.ani", "png"], ["jls_rgb16.jls", "jp2"],
+    ["jls_rgba.jls", "png"], ["dds_all_bc6h.dds", "exr"], ["dds_all_bc7.dds", "webp"],
+];
+
+/// Moving pictures, frame by frame (P6-F8, P6-F8b).
+const FILMS: &[&str] = &[
+    "moving_parts.gif", "moving_mixed.webp", "moving_plain_alpha.webp", "moving_big.apng", "moving_16.apng", "moving_table.apng",
+    "moving_first_back.apng", "moving_big.avif", "moving_alpha.avif", "moving_turned.avif", "moving_big.jxl", "moving_alpha.jxl", "moving_parts.jxl",
+];
+
+/// Animations and files of pages, saved with all they have (P6-F15).
+const SEVERAL: &[[&str; 2]] = &[
+    ["moving_parts.gif", "png"], ["moving_parts.gif", "webp"], ["moving_16.apng", "webp"], ["moving_alpha.avif", "gif"], ["moving_mixed.webp", "gif"],
+    ["moving_plain_alpha.webp", "png"], ["tif_two_pages.tif", "tiff"], ["tif_two_pages.tif", "pdf"], ["more/dicom_frames_jpeg.dcm", "pdf"],
+];
+
+/// What is saved in every format: 8 bits, and 16 with alpha.
+const SOURCES: [&str; 2] = ["jpeg_420.jpg", "png_rgba16.png"];
+
+fn folder() -> Option<PathBuf> {
+    std::env::var_os("DFV_NO_MEMORY_FOLDER").map(PathBuf::from)
+}
+
+/// `cases` for the pictures in `folder`.
+fn cases_of(folder: &Path) -> Vec<Case> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()).collect();
+    files.sort();
+    let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+    let mut all: Vec<Case> = files.iter().map(|p| Case::new(format!("open {}", name(p)), p.clone(), None)).collect();
+    for from in ["photo.jpg", "rgb16.png", "rgba.png", "wide.jpg", "xwide.png", "xtall.png"] {
+        all.extend(saves(&folder.join(from), from));
+    }
+    all
+}
+
+/// `file` saved in every format.
+fn saves(file: &Path, from: &str) -> Vec<Case> {
+    let mut all = Vec::new();
+    for f in extra::TABLE.iter().filter(|f| extra::ready(f.key)).map(|f| formats::save(f.key).unwrap()) {
+        for lossless in [false, true] {
+            if lossless && !f.lossless {
+                continue;
+            }
+            let how = if lossless { " lossless" } else { "" };
+            let req = Request { threads: 8, ram: Some(RAM), lossless, ..Request::new(f) };
+            // (An icon has no preview of a piece.)
+            if !matches!(f.key, "ico" | "cur" | "icns") {
+                let look = Case::new(format!("look at {from} as {}{how}", f.key), file.to_path_buf(), Some(req.clone()));
+                all.push(Case { piece: true, ..look });
+            }
+            all.push(Case::new(format!("save {from} as {}{how}", f.key), file.to_path_buf(), Some(req)));
+        }
+    }
+    all
+}
+
+fn cases() -> Vec<Case> {
+    let mut all = folder().map_or_else(cases_here, |f| cases_of(&f));
+    for c in &all {
+        assert!(c.file.exists(), "{} is missing: make the fixtures", c.file.display());
+    }
+    let only = std::env::var("DFV_NO_MEMORY_ONLY").unwrap_or_default();
+    all.retain(|c| c.name.contains(&only));
+    all
+}
+
+fn cases_here() -> Vec<Case> {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/fixtures");
+    let mut all: Vec<Case> = KINDS.iter().map(|k| Case::new(format!("open {k}"), fixtures.join(k), None)).collect();
+    let heic = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dfv-bench-data/heic10/p3_10bit_grid.heic");
+    if heic.exists() {
+        all.push(Case::new("open heic10.heic".into(), heic, None));
+    }
+    for (name, svg) in [("icon", drawings::icon()), ("chart", drawings::chart()), ("map", drawings::map(0.2)), ("filters", drawings::filters())] {
+        // (Each child writes them, under a name of its own first.)
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let (file, new) = (folder.join(format!("no_memory_{name}.svg")), folder.join(format!("no_memory_{name}{}", std::process::id())));
+        std::fs::create_dir_all(folder).and_then(|_| std::fs::write(&new, svg)).and_then(|_| std::fs::rename(&new, &file)).unwrap();
+        all.push(Case::new(format!("open {name}.svg"), file, None));
+    }
+    all.extend(FILMS.iter().map(|k| Case { film: true, ..Case::new(format!("play {k}"), fixtures.join(k), None) }));
+    for from in SOURCES {
+        all.extend(saves(&fixtures.join(from), from));
+    }
+    for [from, key] in RICH {
+        let req = Request { threads: 8, ram: Some(RAM), ..Request::new(formats::save(key).unwrap()) };
+        all.push(Case::new(format!("save {from} as {key}"), fixtures.join(from), Some(req)));
+    }
+    for [from, key] in SEVERAL {
+        let req = Request { threads: 4, ram: Some(RAM), ..Request::new(formats::save(key).unwrap()) };
+        all.push(Case { film: true, ..Case::new(format!("save all of {from} as {key}"), fixtures.join(from), Some(req)) });
+    }
+    all
+}
+
+const RAM: u64 = 6 << 30;
+
+/// The pixels, or the file saved and what it says it doesn't have of the picture.
+type Made = (Vec<u8>, Vec<Lost>);
+
+/// What was made, or the kind of the error and its words.
+fn run(case: &Case, out: &Path) -> Result<Made, String> {
+    let budget = Budget { ram: RAM, workers: 8 };
+    let words = |e: &Error, doing| match e.kind {
+        ErrorKind::Memory => String::from("memory"),
+        kind => format!("{kind:?}: {}", plain_words(e, doing)),
+    };
+    if case.film && case.save.is_none() {
+        // (The still picture's header has told the kind.)
+        let at = AT.swap(NONE, Relaxed);
+        let kind = identify(&case.file).unwrap().unwrap();
+        AT.store(at, Relaxed);
+        let mut film = anim::open(&case.file, kind, budget).map_err(|e| words(&e, Doing::Open))?.ok_or("no film")?;
+        let (mut all, never) = (Vec::new(), AtomicI32::new(0));
+        while all.len() < 32 << 20 {
+            let Some(shown) = film.next(&never).map_err(|e| words(&e, Doing::Read))? else { break };
+            // (What is kept is the test's own.)
+            let at = AT.swap(NONE, Relaxed);
+            all.extend_from_slice(film.canvas());
+            all.extend_from_slice(&shown.ms.to_le_bytes());
+            AT.store(at, Relaxed);
+        }
+        AT.store(NONE, Relaxed);
+        return Ok((all, Vec::new()));
+    }
+    let Some(req) = &case.save else {
+        let store = Store::open(&case.file, budget).map_err(|e| words(&e, Doing::Open))?;
+        let (mut frame, _) = store.load_frame().map_err(|e| words(&e, Doing::Read))?;
+        AT.store(NONE, Relaxed);
+        return Ok((frame.rows().to_vec(), Vec::new()));
+    };
+    let refused = |r| match r {
+        Refusal::Load(e) => words(&e, Doing::Read),
+        Refusal::Words(e) => words(&e, Doing::Save),
+        other => format!("{other:?}"),
+    };
+    if case.piece {
+        let store = Store::open(&case.file, budget).map_err(|e| words(&e, Doing::Open))?;
+        let (frame, _) = store.load_frame().map_err(|e| words(&e, Doing::Read))?;
+        let piece = (store.header().width / 4, store.header().height / 4, store.header().width / 2, store.header().height / 2);
+        let looked = export::piece::save(&store, &frame, req, Some(piece), true, out, &AtomicI32::new(0)).map_err(refused)?;
+        AT.store(NONE, Relaxed);
+        return std::fs::read(out).map(|file| ([&looked.pixels[..], &file].concat(), looked.saved.lost)).map_err(|e| e.to_string());
+    }
+    let go = AtomicI32::new(0);
+    let store = Store::open_to_save(&case.file, budget, Default::default()).map_err(|e| words(&e, Doing::Open))?;
+    let saved = if !case.film {
+        export::save(&Arc::new(store), req, out, &go)
+    } else if let Some(mut frames) = export::anim::moving(&store, req.fmt.key, out, budget).map_err(|e| words(&e, Doing::Open))? {
+        export::anim::export_many(export::anim::Source::Frames(&store, &mut *frames), &|_| Ok(req.clone()), out, &go)
+    } else {
+        let files = [export::pages::Pages { path: case.file.clone(), how: Default::default(), one: false }];
+        let list = export::pages::List { files: &files, budget, written: &|_, _, _| (), refused: &|_, _| () };
+        export::anim::export_many(export::anim::Source::Pages(list), &|_| Ok(req.clone()), out, &go)
+    };
+    let saved = saved.map_err(refused)?;
+    // (What follows is the test's own.)
+    AT.store(NONE, Relaxed);
+    std::fs::read(out).map(|file| (file, saved.lost)).map_err(|e| e.to_string())
+}
+
+/// What is wrong with a file that was saved without the bits or the opacity of the
+/// picture since there was no room for them (`Request::all_or_none`), and says so: it
+/// has to be what is saved of the picture as it is shown.
+fn wrong_plain(case: &Case, out: &Path, folder: &Path) -> Option<String> {
+    let (budget, bmp, plain) = (Budget { ram: RAM, workers: 8 }, folder.with_extension("bmp"), folder.with_extension("plain"));
+    let shown = |file: &Path| Store::open(file, budget).and_then(|s| s.load_frame()).map(|mut f| f.0.rows().to_vec());
+    let to_bmp = Request { threads: 8, ram: Some(RAM), ..Request::new(formats::save("bmp").unwrap()) };
+    let whole = Case { save: Some(to_bmp), ..Case::new(String::new(), case.file.clone(), None) };
+    let of_it = Case { file: bmp.clone(), save: case.save.clone(), ..Case::new(String::new(), PathBuf::new(), None) };
+    let made = run(&whole, &bmp).and_then(|_| run(&Case { piece: case.piece, ..of_it }, &plain));
+    let both = made.and_then(|_| shown(out).and_then(|a| Ok((a, shown(&plain)?))).map_err(|e| format!("{e:?}")));
+    let _ = (std::fs::remove_file(&bmp), std::fs::remove_file(&plain));
+    match both {
+        Ok((a, b)) if a == b => None,
+        Ok((a, b)) => Some(another(&a, &b)),
+        Err(e) => Some(e),
+    }
+}
+
+// -- A child: one refusal after the other -------------------------------------------
+
+/// The ways of refusing: one request of any size; that and all after it; one of
+/// those too large for what is held back.
+const WAYS: [(&str, usize, bool); 3] = [("one", 0, false), ("on", 0, true), ("large", spare::LARGEST + 1, false)];
+
+/// "case way request": where the child begins.
+const CHILD: &str = "DFV_TEST_NO_MEMORY";
+
+/// The numbers that are tried of `all`: the first, the last, and some between.
+fn numbers(all: usize, runs: usize) -> impl Iterator<Item = usize> {
+    let step = (all / runs.max(1)).max(1);
+    (0..all).filter(move |n| *n < runs / 4 || n + 4 >= all || n % step == 0)
+}
+
+/// How two pictures differ.
+fn another(px: &[u8], want: &[u8]) -> String {
+    let apart = || px.iter().zip(want).map(|(a, b)| a.abs_diff(*b));
+    let (n, most) = (apart().filter(|&d| d > 0).count(), apart().max().unwrap_or(0));
+    format!("another picture: {} bytes for {}, {n} not the same, by {most} at most, from {:?}", px.len(), want.len(), apart().position(|d| d > 0))
+}
+
+/// Whether it says that it has less of the picture than what was `wanted`.
+fn less(made: &Made, wanted: &Result<Made, String>) -> bool {
+    let told = |m: &Made| m.1.iter().filter(|l| matches!(l, Lost::Bits(_) | Lost::Depth(..) | Lost::Floats(_) | Lost::Transparency)).count();
+    wanted.as_ref().is_ok_and(|w| told(made) > told(w) || made.1.contains(&Lost::Bits(16)) && !w.1.contains(&Lost::Bits(16)))
+}
+
+fn setting(name: &str, otherwise: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(otherwise)
+}
+
+#[test]
+fn child() {
+    let Ok(from) = std::env::var(CHILD) else { return };
+    let from: Vec<usize> = from.split(' ').map(|n| n.parse().unwrap()).collect();
+    let (cases, part) = (cases(), from[3]);
+    // (What the test harness has begun is no line.)
+    println!();
+    let traced = std::env::var_os("DFV_NO_MEMORY_TRACE").is_some();
+    TRACE.store(traced, Relaxed);
+    let runs = setting("DFV_NO_MEMORY_RUNS", 12);
+    let folder = std::env::temp_dir().join(format!("dfv-no-memory-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    for (i, case) in cases.iter().enumerate().skip(from[0]) {
+        if i % PARTS != part {
+            continue;
+        }
+        let ext = case.save.as_ref().map_or("", |r| r.fmt.ext);
+        let out = folder.join(format!("a{ext}"));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        // (The first time some tables are made that stay.)
+        let want = run(case, &out);
+        let mut plain: Option<Made> = None;
+        assert!(want != Err("memory".into()), "{}: no memory from the start", case.name);
+        for (w, &(way, over, on)) in WAYS.iter().enumerate() {
+            if (i, w) < (from[0], from[1]) || (over == 0 && self::folder().is_some()) {
+                continue;
+            }
+            OVER.store(over, Relaxed);
+            ON.store(on, Relaxed);
+            let refuse = |n: usize| {
+                let _ = std::fs::remove_file(&out);
+                SEEN.store(0, Relaxed);
+                AT.store(n, Relaxed);
+                let start = Instant::now();
+                let done = run(case, &out);
+                AT.store(NONE, Relaxed);
+                (done, SEEN.load(Relaxed), start.elapsed())
+            };
+            let (_, all, undisturbed) = refuse(NONE - 1);
+            let (mut well, mut words) = (0, 0);
+            for n in numbers(all, runs) {
+                if (i, w, n) < (from[0], from[1], from[2]) {
+                    continue;
+                }
+                println!("at {i} {w} {n}");
+                let (done, _, took) = refuse(n);
+                let left: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name()).collect();
+                let wrong = match &done {
+                    Err(e) if e == "memory" || done == want => None,
+                    Err(e) => Some(e.clone()),
+                    Ok(px) if plain.as_ref() == Some(px) => None,
+                    Ok(px) if less(px, &want) && plain.is_none() => {
+                        plain = Some(px.clone());
+                        wrong_plain(case, &out, &folder)
+                    }
+                    Ok(px) if done != want => Some(another(&px.0, want.as_ref().map_or(&[], |w| &w.0))),
+                    Ok(_) => None,
+                }
+                .or((left.len() > done.is_ok() as usize * case.save.is_some() as usize).then(|| format!("{left:?} was left")))
+                // (A large picture's JPEG XL takes that long by itself on a busy PC.)
+                .or((took > Duration::from_secs(10).max(undisturbed * 2)).then(|| format!("took {took:?}, else {undisturbed:?}")));
+                if let Some(wrong) = wrong {
+                    println!("wrong {}, {way} {n} of {all}: {}", case.name, wrong.replace('\n', " / "));
+                }
+                if done.is_ok() { well += 1 } else { words += 1 }
+                if traced && from[4] != 0 {
+                    std::process::exit(0);
+                }
+            }
+            let most = spare::used().1;
+            println!("done {}, {way}: {all} requests; {well} well and {words} in words; at most {} KB of what is held back", case.name, most >> 10);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+    println!("child ok");
+}
+
+// -- Stacks (Windows) ----------------------------------------------------------------
+
+#[cfg(windows)]
+#[path = "common/job.rs"]
+mod job;
+
+/// Uses `n` pages of the stack.
+#[cfg(windows)]
+#[inline(never)]
+fn deep(n: usize) -> usize {
+    let page = std::hint::black_box([n as u8; 4000]);
+    if n == 0 { 0 } else { 1 + deep(n - 1) + std::hint::black_box(page[n % 4000]) as usize / 256 }
+}
+
+/// "grow": a stack of 1 MB grows by 600 KB while the process may have no more
+/// memory, twice, and all work is told. "full": one that is really used up.
+#[cfg(windows)]
+#[test]
+fn stack_child() {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    let Ok(what) = std::env::var("DFV_TEST_NO_STACK") else { return };
+    dfv_engine::sys::guard();
+    if what == "full" {
+        let end = std::thread::Builder::new().stack_size(256 << 10).spawn(|| deep(1000)).unwrap().join();
+        println!("it went on: {end:?}");
+        return;
+    }
+    let job = job::Job::of_this_process();
+    for turn in 0..2 {
+        let flag = AtomicI32::new(0);
+        // 1: the thread runs; 2: it may go on. (A channel asks for memory when it first waits.)
+        let at = std::sync::Arc::new(AtomicI32::new(0));
+        let its = at.clone();
+        let thread = std::thread::Builder::new().stack_size(1 << 20).spawn(move || {
+            its.store(1, Release);
+            while its.load(Acquire) != 2 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            deep(150)
+        });
+        while thread.is_ok() && at.load(Acquire) != 1 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let work = spare::Work::on(&flag);
+        let mut rest = Vec::with_capacity(100_000);
+        job.set(Some(job::committed()));
+        // What the heap still has.
+        let page = Layout::from_size_align(4096, 16).unwrap();
+        loop {
+            // SAFETY: a plain request; given back below.
+            let p = unsafe { std::alloc::System.alloc(page) };
+            if p.is_null() || rest.len() == rest.capacity() {
+                break;
+            }
+            rest.push(p);
+        }
+        assert!(!work.starved());
+        at.store(2, Release);
+        assert_eq!(thread.unwrap().join().unwrap(), 150);
+        assert!(work.starved(), "turn {turn}: the work wasn't told");
+        job.set(None);
+        // SAFETY: `System`'s, of this size.
+        rest.into_iter().for_each(|p| unsafe { std::alloc::System.dealloc(p, page) });
+    }
+    println!("\nstack ok");
+}
+
+/// A stack whose next pages can't be had is no end of the program (it was
+/// "stack overflow" for want of memory); one that is used up still is.
+#[cfg(windows)]
+#[test]
+fn a_stack_grows_when_there_is_no_memory_left() {
+    let run = |what: &str| {
+        let mut run = Command::new(std::env::current_exe().unwrap());
+        run.args(["--exact", "stack_child", "--nocapture", "--test-threads=1"]).env("DFV_TEST_NO_STACK", what).output().unwrap()
+    };
+    let out = run("grow");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("stack ok"), "{}: {said}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    let out = run("full");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.code() == Some(0xC000_00FDu32 as i32) && said.contains("overflowed its stack"), "{}: {said}", out.status);
+}
+
+// -- The test: children, side by side ------------------------------------------------
+
+const PARTS: usize = 4;
+
+/// What children said that did a part of the cases: how many refusals, and all
+/// that was wrong.
+fn part(part: usize) -> (usize, Vec<String>) {
+    let start = |from: [usize; 3], once: bool| {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "child", "--nocapture", "--test-threads=1"])
+            .env(CHILD, format!("{} {} {} {part} {}", from[0], from[1], from[2], once as usize))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let (mut runs, mut wrong, mut from) = (0, Vec::new(), [0; 3]);
+    let traced = std::env::var_os("DFV_NO_MEMORY_TRACE").is_some();
+    let mut once = false;
+    loop {
+        let mut child = start(from, once);
+        let (told, lines) = std::sync::mpsc::channel();
+        let (out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        let reader = std::thread::spawn(move || BufReader::new(out).lines().map_while(Result::ok).for_each(|l| drop(told.send(l))));
+        let errors = std::thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = err.read_to_end(&mut text);
+            String::from_utf8_lossy(&text).into_owned()
+        });
+        let (mut at, mut ended, mut hung) = (None, false, false);
+        loop {
+            match lines.recv_timeout(Duration::from_secs(60)) {
+                Ok(l) => {
+                    if let Some(n) = l.strip_prefix("at ") {
+                        let n: Vec<usize> = n.split(' ').map(|n| n.parse().unwrap()).collect();
+                        at = Some([n[0], n[1], n[2]]);
+                        runs += 1;
+                    } else if let Some(w) = l.strip_prefix("wrong ") {
+                        println!("WRONG {w}");
+                        wrong.push(w.to_string());
+                    } else if l.starts_with("done ") {
+                        println!("{l}");
+                    }
+                    ended |= l == "child ok";
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    hung = true;
+                    let _ = child.kill();
+                    break;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let status = child.wait().unwrap();
+        reader.join().unwrap();
+        let said = errors.join().unwrap();
+        if once && at.is_some() {
+            println!("{said}");
+            once = false;
+            from = at.map(|[c, w, n]| [c, w, n + 1]).unwrap();
+            continue;
+        }
+        if ended && status.success() {
+            return (runs, wrong);
+        }
+        let Some([c, w, n]) = at else {
+            wrong.push(format!("part {part} from {from:?} ended ({status}) before a refusal: {said}"));
+            return (runs, wrong);
+        };
+        let why = if hung { "HANGS" } else { "ENDS THE PROGRAM" };
+        let last: Vec<&str> = said.lines().rev().take(3).collect();
+        let line = format!("{}, {} {n}: {why} ({status}): {}", cases()[c].name, WAYS[w].0, last.join(" / "));
+        println!("{line}");
+        wrong.push(line);
+        once = traced;
+        from = [c, w, n + !traced as usize];
+    }
+}
+
+#[test]
+fn any_request_for_memory_may_be_refused() {
+    let parts: Vec<_> = (0..PARTS).map(|p| std::thread::spawn(move || part(p))).collect();
+    let (mut runs, mut wrong) = (0, Vec::new());
+    for p in parts {
+        let (r, w) = p.join().unwrap();
+        runs += r;
+        wrong.extend(w);
+    }
+    let _ = std::io::stdout().flush();
+    println!("{runs} refusals, {} wrong", wrong.len());
+    assert!(wrong.is_empty(), "{} of {runs} refusals:\n{}", wrong.len(), wrong.join("\n"));
+}

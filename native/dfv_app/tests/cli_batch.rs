@@ -219,9 +219,6 @@ fn what_cant_be_begun() {
         assert_eq!(out, "", "{args:?}");
         (code, err)
     };
-    let later = "Not yet: this tool can't save several pictures as the pages of one file yet.\n";
-    assert_eq!(refused(&["--to", "pdf", "--out", "album.pdf"]), (3, later.into()));
-    assert_eq!(refused(&["--to", "tiff", "--out", "album.tif"]), (3, later.into()));
     let (code, err) = refused(&["--to", "png", "--out", "b.png"]);
     assert_eq!((code, err.contains("--out must be a folder to save the pictures in, and 'b.png' is a file's name")), (2, true), "{err}");
     assert_eq!(refused(&["--to", "png", "--out", "a.ppm"]).0, 2, "a file that is there");
@@ -497,7 +494,60 @@ fn tiff(pages: &[(u32, usize, usize, bool, u16, &[u8])]) -> Vec<u8> {
     file
 }
 
-/// A file of pages, or an animation, is never replaced by its first picture.
+/// Many pictures into one file, all of its pages into files, and back.
+#[test]
+fn pages_of_one_file_and_files_of_one_page() {
+    let dir = scratch("book");
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    let grey = |level: u8, w: usize, h: usize| vec![level; w * h * 3];
+    let (a, b, c) = (grey(10, 5, 4), grey(90, 6, 3), grey(200, 7, 2));
+    std::fs::write(dir.join("in/a.tif"), tiff(&[(0, 5, 4, false, 1, &a), (0, 6, 3, false, 1, &b)])).unwrap();
+    std::fs::write(dir.join("in/b.ppm"), [&b"P6\n7 2\n255\n"[..], &c].concat()).unwrap();
+    let pages = |name: &str| said(Command::new(APP).args(["info", name, "--json"]).current_dir(&dir).stdin(Stdio::null()).output().unwrap()).1;
+
+    // All pages of all files, in their order; `--to` is what the name says.
+    let (code, out, err) = run(&dir, &["in", "--out", "all.tif"]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    assert!(out.starts_with("Saved 2 pictures in all.tif  \u{b7}  3 pages  \u{b7}  "), "{out}");
+    let sizes = r#""page_sizes":[{"from":1,"to":1,"width":5,"height":4},{"from":2,"to":2,"width":6,"height":3},{"from":3,"to":3,"width":7,"height":2}]"#;
+    assert!(pages("all.tif").contains(sizes), "{}", pages("all.tif"));
+    // The name is taken: another, none, or in its place.
+    assert!(run(&dir, &["in", "--out", "all.tif"]).1.contains("all-2.tif"));
+    let was = std::fs::read(dir.join("all.tif")).unwrap();
+    let (code, out, _) = run(&dir, &["in/b.ppm", "--out", "all.tif", "--if-exists", "skip"]);
+    assert!(code == 0 && std::fs::read(dir.join("all.tif")).unwrap() == was, "{out}");
+    assert_eq!(run(&dir, &["in", "--out", "all-2.tif", "--if-exists", "replace"]).0, 0);
+    assert!(std::fs::read(dir.join("all-2.tif")).unwrap() == was);
+    let (code, out, _) = run(&dir, &["in", "--to", "pdf", "--out", "all.pdf", "--json"]);
+    let line = out.lines().last().unwrap();
+    assert!(code == 0 && line.starts_with(r#"{"result":"saved""#) && line.contains(r#""files":2,"pictures":3,"#), "{out}");
+
+    // Whole or not at all.
+    std::fs::write(dir.join("in/c.png"), "no picture").unwrap();
+    let (code, out, err) = run(&dir, &["in", "--out", "bad.pdf"]);
+    assert!(code == 1 && out.is_empty() && err.contains("c.png"), "{out}{err}");
+    std::fs::remove_file(dir.join("in/c.png")).unwrap();
+    std::fs::remove_file(dir.join("all.pdf")).unwrap();
+    std::fs::remove_file(dir.join("all-2.tif")).unwrap();
+    assert_eq!(below(&dir), ["all.tif", "in/a.tif", "in/b.ppm"]);
+
+    // A file for each page, and all back into one.
+    let (code, out, err) = run(&dir, &["all.tif", "in/b.ppm", "--to", "png", "--out", "o"]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    assert!(out.starts_with("Saved 2 pictures (4 files, one for each page) in o"), "{out}");
+    assert_eq!(below(&dir.join("o")), ["all-001.png", "all-002.png", "all-003.png", "b.png"]);
+    std::fs::remove_file(dir.join("o/b.png")).unwrap();
+    assert_eq!(run(&dir, &["o", "--out", "back.tif"]).0, 0);
+    assert!(pages("back.tif").contains(sizes), "{}", pages("back.tif"));
+    // With `--page` one page, and its name is the file's.
+    assert_eq!(run(&dir, &["all.tif", "--to", "ppm", "--out", "p", "--page", "2"]).0, 0);
+    assert_eq!(below(&dir.join("p")), ["all.ppm"]);
+    assert!(std::fs::read(dir.join("p/all.ppm")).unwrap() == [&b"P6\n6 3\n255\n"[..], &b].concat());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A file of pages, or an animation, is never replaced by its first picture: a TIFF
+/// keeps its pages, and of what keeps only one the file stays as it is.
 #[test]
 fn a_file_of_several_pictures_is_not_saved_over() {
     let dir = scratch("several");
@@ -519,13 +569,33 @@ fn a_file_of_several_pictures_is_not_saved_over() {
     std::fs::copy(jxl.with_file_name("avif_seq.avif"), dir.join("in/moves.avif")).unwrap();
 
     let all: Vec<(String, Vec<u8>)> = below(&dir.join("in")).into_iter().map(|f| (f.clone(), std::fs::read(dir.join("in").join(f)).unwrap())).collect();
+    let pages = |name: &str| said(Command::new(APP).args(["info", name, "--json"]).current_dir(&dir).stdin(Stdio::null()).output().unwrap()).1;
+    let (code, out, err) = run(&dir, &["in/*.tif", "--to", "tiff", "--out", "in", "--if-exists", "replace"]);
+    assert!(code == 0 && err.is_empty() && out.starts_with("Saved 4 pictures"), "{out}{err}");
+    for (name, was) in &all {
+        let several = match name.as_str() {
+            "pages.tif" | "after small.tif" => true,
+            _ if name.ends_with(".tif") => false,
+            _ => continue,
+        };
+        let path = format!("in/{name}");
+        assert_eq!(pages(&path).contains("\"pages\":2"), several, "{name}");
+        // One alone, over itself.
+        std::fs::write(dir.join(&path), was).unwrap();
+        let (code, _, err) = run(&dir, &[&path, &path]);
+        assert_eq!((code, err.as_str(), pages(&path).contains("\"pages\":2")), (0, "", several), "{name}");
+        // One of two pages may not stay alone.
+        std::fs::write(dir.join(&path), was).unwrap();
+        let (code, _, err) = run(&dir, &[&path, &path, "--page", "1"]);
+        assert_eq!((code == 1, err.contains("The file has 2 pages, and only one would be kept.")), (several, several), "{name}: {err}");
+        assert!(!several || std::fs::read(dir.join(&path)).unwrap() == *was, "{name}");
+    }
     for (to, kept, saved, why) in [
-        ("tiff", vec!["after small.tif", "pages.tif"], 2, "The file has 2 pages, and only one would be kept."),
         ("png", vec!["moves.png"], 0, "The file holds several pictures"),
         ("jxl", vec!["moves.jxl"], 0, "The file holds several pictures"),
         ("avif", vec!["moves.avif"], 0, "The file holds several pictures"),
     ] {
-        let ext = if to == "tiff" { "tif" } else { to };
+        let ext = to;
         let (code, out, err) = run(&dir, &[&format!("in/*.{ext}"), "--to", to, "--out", "in", "--if-exists", "replace"]);
         assert_eq!(code, 1, "{out}{err}");
         assert!(saved == 0 || out.starts_with(&format!("Saved {saved} pictures")), "{out}");
@@ -543,6 +613,211 @@ fn a_file_of_several_pictures_is_not_saved_over() {
         }
     }
     assert_eq!(below(&dir.join("in")).len(), all.len());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A still picture and an animation in one file, of which one is left out: one line says
+/// so, of one picture and of many; and the animation is never lost for good.
+#[test]
+fn what_is_beside_an_animation_is_told() {
+    let dir = scratch("beside");
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/fixtures");
+    for name in ["moving_default.png", "moving_still.avif", "moving_beside.avif", "moving_parts.png", "moving_lossy.avif", "avif_420.avif"] {
+        std::fs::copy(fixtures.join(name), dir.join("in").join(name)).expect("dfv_engine/tests/fixtures/make.py makes it");
+    }
+    let (still, film) = ("The still picture that the file holds beside the animation is left out.", "The animation that the file holds beside the picture is left out.");
+    for (name, to, told) in [
+        ("moving_default.png", "gif", Some(still)),
+        ("moving_default.png", "webp", Some(still)),
+        ("moving_default.png", "png", Some(still)),
+        ("moving_still.avif", "webp", Some(still)),
+        ("moving_beside.avif", "jpg", Some(film)),
+        ("moving_beside.avif", "webp", Some(film)),
+        ("moving_beside.avif", "avif", Some(film)),
+        ("moving_parts.png", "png", None),
+        ("moving_lossy.avif", "webp", None),
+        ("avif_420.avif", "png", None),
+    ] {
+        let (code, _, err) = run(&dir, &[&format!("in/{name}"), &format!("one.{to}")]);
+        assert_eq!(code, 0, "{name} to {to}: {err}");
+        assert_eq!(err.matches("left out").count(), told.map_or(0, |_| 1), "{name} to {to}: {err}");
+        assert!(told.is_none_or(|told| err.contains(&format!("Note: {told}\n"))), "{name} to {to}: {err}");
+    }
+    let (code, _, err) = run(&dir, &["in/*", "--to", "webp", "--out", "out"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("Note: 2 pictures with a still picture beside the animation: that picture is left out."), "{err}");
+    assert!(err.contains("Note: 1 picture with an animation beside the picture: that animation is left out."), "{err}");
+    let (_, out, _) = run(&dir, &["in/moving_default.png", "--to", "webp", "--out", "json", "--json"]);
+    assert!(out.contains(still), "{out}");
+    // Over itself.
+    let film = "The file holds an animation beside this picture, and it would be lost.";
+    let still = "The file holds a still picture beside its animation, and it would be lost.";
+    for (path, why, args) in [
+        ("in/moving_beside.avif", film, &[][..]),
+        ("in/moving_beside.avif", film, &["--to", "avif", "--out", "in", "--if-exists", "replace"]),
+        ("in/moving_still.avif", still, &["--format", "webp"]),
+        ("in/moving_still.avif", still, &["--format", "png"]),
+        ("in/moving_still.avif", still, &["--format", "gif"]),
+        ("in/moving_default.png", still, &["--format", "gif"]),
+        ("in/moving_default.png", still, &["--to", "png", "--out", "in", "--if-exists", "replace"]),
+    ] {
+        let was = std::fs::read(dir.join(path)).unwrap();
+        let itself = if args.contains(&"--to") { &[path][..] } else { &[path, path] };
+        let (code, _, err) = run(&dir, &[itself, args].concat());
+        assert!(code == 1 && err.contains(why), "{path} {args:?}: {err}");
+        assert!(std::fs::read(dir.join(path)).unwrap() == was, "{path} {args:?}");
+    }
+    assert_eq!(run(&dir, &["in/avif_420.avif", "in/avif_420.avif"]).0, 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A TIFF whose chain of pages is damaged: what is behind that is never thrown away,
+/// and every save says that it lacks it.
+#[test]
+fn a_tiff_that_is_damaged_in_the_middle() {
+    let dir = scratch("damaged");
+    let strip = vec![90u8; 30 * 20 * 3];
+    let sound = tiff(&[(0, 30, 20, false, 1, &strip[..]); 4]);
+    // Where each directory lies, and the pointer that leads there.
+    let (mut links, mut link) = (Vec::new(), 4);
+    for _ in 0..4 {
+        let at = u32::from_le_bytes(sound[link..link + 4].try_into().unwrap()) as usize;
+        links.push((link, at));
+        link = at + 2 + 11 * 12;
+    }
+    let with = |at: usize, bytes: &[u8]| [&sound[..at], bytes, &sound[at + bytes.len()..]].concat();
+    for (name, file, pages) in [
+        ("count.tif", with(links[2].1, &[0xFF, 0xFF]), 2),
+        ("pointer.tif", with(links[2].0, &[0xFF, 0xFF, 0xFF, 0]), 2),
+        ("cut.tif", sound[..links[2].1 + 50].to_vec(), 2),
+        ("first.tif", with(links[1].1, &[0xFF, 0xFF]), 1),
+    ] {
+        std::fs::write(dir.join(name), &file).unwrap();
+        for args in [&[name, name][..], &[name, name, "--page", "1"], &[name, "--to", "tiff", "--out", ".", "--if-exists", "replace"]] {
+            let (code, out, err) = run(&dir, args);
+            assert_eq!(code, 1, "{args:?}: {out}{err}");
+            assert!(err.contains("would be lost") || err.contains("only one would be kept"), "{args:?}: {err}");
+            assert!(std::fs::read(dir.join(name)).unwrap() == file, "{args:?}");
+        }
+        let says = if pages == 1 { "The file is damaged after its first page: only that is saved." } else { "The file is damaged after page 2: the pages up to there are saved." };
+        for args in [&[name, "x.pdf"][..], &[name, "x.tif"], &[name, "--to", "png", "--out", "o"], &[name, "--to", "tiff", "--out", "o"], &[name, name, "--out", "all.pdf"]] {
+            let (code, out, err) = run(&dir, args);
+            assert!(code == 0 && err.contains(says), "{args:?}: {code} {out}{err}");
+            let named = args.contains(&"--out");
+            assert!(!named || err.contains(name), "{args:?}: {err}");
+            let (_, out, _) = run(&dir, &[args, &["--json", "--if-exists", "replace"][..]].concat());
+            assert!(!named || out.contains(says), "{args:?}: {out}");
+        }
+        let stem = name.strip_suffix(".tif").unwrap();
+        let files = if pages == 1 { vec![format!("{stem}.png"), format!("{stem}.tif")] } else { vec![format!("{stem}-001.png"), format!("{stem}-002.png"), format!("{stem}.tif")] };
+        assert_eq!(below(&dir.join("o")), files);
+        std::fs::remove_dir_all(dir.join("o")).unwrap();
+        // A page alone lacks nothing that was asked for.
+        let (code, _, err) = run(&dir, &[name, "one.png", "--page", "1"]);
+        assert_eq!((code, err.as_str()), (0, ""));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Page files are named after their file, whatever else has its plain name.
+#[test]
+fn names_of_page_files() {
+    let dir = scratch("page names");
+    let strip = vec![90u8; 5 * 4 * 3];
+    let two = tiff(&[(0, 5, 4, false, 1, &strip[..]); 2]);
+    std::fs::write(dir.join("a.tif"), &two).unwrap();
+    let all = |more: &[&str]| run(&dir, &[more, &["--to", "png", "--out", "o"]].concat());
+    // What an earlier version saved: the first page alone.
+    for how in ["skip", "rename", "replace"] {
+        let _ = std::fs::remove_dir_all(dir.join("o"));
+        std::fs::create_dir_all(dir.join("o")).unwrap();
+        std::fs::write(dir.join("o/a.png"), "old").unwrap();
+        let (code, out, err) = all(&["a.tif", "--if-exists", how]);
+        assert!(code == 0 && out.starts_with("Saved 1 picture (2 files, one for each page)"), "{how}: {out}{err}");
+        assert_eq!(below(&dir.join("o")), ["a-001.png", "a-002.png", "a.png"], "{how}");
+        assert_eq!(std::fs::read(dir.join("o/a.png")).unwrap(), b"old", "{how}");
+    }
+    // One of them gone: only that is made. And all there: nothing.
+    std::fs::remove_file(dir.join("o/a-002.png")).unwrap();
+    std::fs::write(dir.join("o/a-001.png"), "old").unwrap();
+    assert_eq!(all(&["a.tif", "--if-exists", "skip"]).0, 0);
+    assert_eq!((below(&dir.join("o")).len(), std::fs::read(dir.join("o/a-001.png")).unwrap()), (3, b"old".to_vec()));
+    let (code, out, _) = all(&["a.tif", "--if-exists", "skip"]);
+    assert!(code == 0 && out.contains("1 picture skipped"), "{out}");
+    // A file of one page is skipped as ever.
+    std::fs::write(dir.join("one.tif"), tiff(&[(0, 5, 4, false, 1, &strip)])).unwrap();
+    std::fs::write(dir.join("o/one.png"), "old").unwrap();
+    assert!(all(&["one.tif", "--if-exists", "skip"]).1.contains("1 picture skipped"));
+    // Another picture of that name in the same run, and one of a page's name.
+    std::fs::remove_dir_all(dir.join("o")).unwrap();
+    std::fs::create_dir_all(dir.join("b")).unwrap();
+    std::fs::write(dir.join("b/a.tif"), &two).unwrap();
+    picture(&dir.join("a-001.ppm"), 9, 7, 1);
+    for _ in 0..5 {
+        let (code, out, err) = all(&["a.tif", "b/a.tif", "a-001.ppm", "--if-exists", "replace"]);
+        assert_eq!(code, 0, "{out}{err}");
+        assert_eq!(below(&dir.join("o")), ["a-001-2.png", "a-001.png", "a-002.png", "a-2-001.png", "a-2-002.png"]);
+        let wide = std::fs::read(dir.join("o/a-001.png")).unwrap()[19];
+        assert_eq!(wide, 9, "the picture that is alone has its name");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Of a file of which not all pages are saved it is told how many are.
+#[test]
+fn some_pages_are_told() {
+    if elsewhere("some_pages_are_told") {
+        return;
+    }
+    let dir = scratch("some pages");
+    // One can't be read.
+    let strip = vec![90u8; 5 * 4 * 3];
+    let page = |compression| (0, 5, 4, false, compression, &strip[..]);
+    std::fs::write(dir.join("a.tif"), tiff(&[page(1), page(9999), page(1)])).unwrap();
+    let (code, out, err) = run(&dir, &["a.tif", "--to", "png", "--out", "o"]);
+    assert!(code == 1 && out.starts_with("Saved 2 pages in o") && err.contains("Page 2 of 3: ") && err.contains("2 of 3 pages are saved."), "{out}{err}");
+    let (_, out, _) = run(&dir, &["a.tif", "--to", "png", "--out", "o", "--if-exists", "replace", "--json"]);
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(lines[0].contains(r#""result":"failed""#) && lines[0].contains(r#""files":2"#), "{out}");
+    assert!(lines[1].contains(r#""saved":0,"failed":1,"#) && lines[1].contains(r#""files":2"#) && !lines[1].contains(r#""bytes":0"#), "{out}");
+    // Stopped in the middle.
+    let strip: Vec<u8> = (0..300 * 200 * 3u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+    std::fs::write(dir.join("k.tif"), tiff(&vec![(0, 300, 200, false, 1, &strip[..]); 1500])).unwrap();
+    for json in [false, true] {
+        tries::tried("a stop among pages", 3, || {
+            let _ = std::fs::remove_dir_all(dir.join("o"));
+            let args = ["k.tif", "--to", "png", "--out", "o", "--test-workers", "2", "--json"];
+            let mut child = one_to_stop(&dir, &args[..if json { 8 } else { 7 }]);
+            let began = Instant::now();
+            while below(&dir.join("o")).iter().filter(|f| f.ends_with(".png")).count() < 5 {
+                assert!(began.elapsed() < Duration::from_secs(60), "no page seen");
+                if child.try_wait().unwrap().is_some() {
+                    return Err(tries::raced("over before a page was seen"));
+                }
+            }
+            assert!(stop(child.id()));
+            let (code, out, err) = ended(child);
+            if code == 0 {
+                return Err(tries::raced(format!("over before it heard: {out}{err}")));
+            }
+            let made = below(&dir.join("o"));
+            assert!(code == 4 && made.iter().all(|f| f.ends_with(".png")), "{code} {made:?}");
+            let n = made.len();
+            if json {
+                assert!(out.lines().next().unwrap().contains(r#""result":"cancelled""#), "{out}");
+                let last = out.lines().last().unwrap();
+                let bytes: u64 = made.iter().map(|f| std::fs::metadata(dir.join("o").join(f)).unwrap().len()).sum();
+                assert!(last.contains(r#""saved":0,"#) && last.contains(r#""not_begun":1,"#), "{out}");
+                assert!(last.contains(&format!(r#""bytes":{bytes},"files":{n},"#)), "{n}, {bytes}: {out}");
+            } else {
+                let of = |n: usize| if n < 1000 { n.to_string() } else { format!("{},{:03}", n / 1000, n % 1000) };
+                assert!(out.starts_with(&format!("Saved {} pages in o", of(n))), "{n}: {out}");
+                assert!(err.contains(&format!("{} of 1,500 pages are saved.", of(n))) && err.contains("Cancelled: 1 picture not saved."), "{n}: {err}");
+            }
+            Ok(())
+        });
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -889,4 +1164,28 @@ fn stop(process: u32) -> bool {
     }
     // SAFETY: the C library's own call: SIGINT for the child.
     unsafe { kill(process as i32, 2) == 0 }
+}
+
+/// Several pictures in one file with a pool of one thread, as on a PC with one CPU: what a
+/// frame needs is made on that very thread. (As PNG it waited for ever: P6-W5b's review.)
+#[test]
+fn several_pictures_on_one_thread() {
+    let dir = scratch("one-thread");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/fixtures");
+    for (from, to) in [("moving_parts.gif", "a.png"), ("moving_parts.gif", "a.webp"), ("moving_big.apng", "a.gif"), ("tif_two_pages.tif", "a.pdf"), ("tif_two_pages.tif", "a.tif")] {
+        std::fs::copy(fixtures.join(from), dir.join(from)).unwrap();
+        let mut child = convert(&dir, &[from, to]).env("DFV_POOL_THREADS", "1").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let began = Instant::now();
+        let ended = loop {
+            match child.try_wait().unwrap() {
+                None if began.elapsed() < Duration::from_secs(60) => std::thread::sleep(Duration::from_millis(5)),
+                ended => break ended,
+            }
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(ended.and_then(|e| e.code()), Some(0), "{from:?} to {to}");
+        std::fs::remove_file(dir.join(to)).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

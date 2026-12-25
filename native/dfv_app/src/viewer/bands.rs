@@ -138,19 +138,23 @@ impl Levels {
         Levels::new(frame.width(), frame.height(), deepest, band_h, bands)
     }
 
-    /// Want the levels: their memory is had (once). False when it can't be
-    /// (level 0 is then drawn from, halved on the fly, at every zoom).
+    /// Want the levels: their memory is had (once), all of it or none. False when
+    /// it can't be (level 0 is then drawn from, halved on the fly, at every zoom).
     pub fn want(&self) -> bool {
         if self.on.load(Ordering::Acquire) {
             return true;
         }
+        let mut new = Vec::new();
         for k in 1..=self.deepest {
             let slot = &self.bufs[k as usize - 1];
             if slot.get().is_none() {
                 let Some(b) = LevelBuf::new(self.width >> k, self.height >> k) else { return false };
-                // (Another caller's buffer, if it was first, is kept; this one goes.)
-                let _ = slot.set(b);
+                new.push((slot, b));
             }
+        }
+        for (slot, b) in new {
+            // (Another caller's buffer, if it was first, is kept; this one goes.)
+            let _ = slot.set(b);
         }
         self.on.store(true, Ordering::Release);
         true

@@ -97,7 +97,7 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
         })?)
     } else {
         // (Its opacity is a plain number all the same.)
-        let light = matches!(transfer, 1 | 3).then(|| from_densities(depth));
+        let light = matches!(transfer, 1 | 3).then(|| from_densities(depth)).transpose()?;
         let whole = (1u32 << depth) - 1;
         Values::U16(rows(shape, budget, &|y, out: &mut [u16]| {
             samples(from(y), lay, depth, big, out);
@@ -159,12 +159,12 @@ fn samples(from: &[u8], lay: Lay, depth: usize, big: bool, out: &mut [u16]) {
 
 /// What a number of `depth` bits that stands for a density of film is on the
 /// screen, in 16 bits.
-fn from_densities(depth: usize) -> Vec<u16> {
+fn from_densities(depth: usize) -> Result<Vec<u16>, crate::error::Error> {
     let light = |v: f64| 10f64.powf((v - 685.0) * 0.002 / 0.6);
     let black = light(95.0);
     let steps = 1usize << depth;
     let shown = |v: usize| srgb_curve(((light(v as f64 * 1023.0 / (steps - 1) as f64) - black) / (1.0 - black)).clamp(0.0, 1.0));
-    (0..steps).map(|v| (shown(v) * 65535.0 + 0.5) as u16).collect()
+    crate::room::collected(steps, (0..steps).map(|v| (shown(v) * 65535.0 + 0.5) as u16))
 }
 
 /// The rows that `row` makes of a picture of so many pixels, rows and samples a

@@ -133,7 +133,8 @@ impl<'a, const PX: usize> Canvas<'a, PX> {
         let step_x = along([place.col[1], place.row[1]]);
         let step_y = along([place.col[2], place.row[2]]);
         let rows_stay = step_x.unsigned_abs() == PX;
-        let rows = if rows_stay { 1 } else { BLOCK };
+        // (Fewer of very long ones: a block that small is always to be had.)
+        let rows = if rows_stay { 1 } else { BLOCK.min(crate::sys::spare::LARGEST / width).max(1) };
         let mut block = vec![0u8; rows * width];
         for y0 in shown.clone().step_by(rows) {
             let n = rows.min(shown.end - y0);

@@ -42,7 +42,7 @@ pub enum Kind {
     Cur,
     Pcx,
     Svg,
-    /// A document (`%PDF-` near its start), read once `pdf::READY` is on.
+    /// A document (`%PDF-` near its start): pdf.rs.
     Pdf,
     Tga,
     /// Something only Pillow recognised, with a reader ported here (a
@@ -537,7 +537,7 @@ pub fn plain_tiff(file: &Path) -> bool {
 pub fn identify_head(file: &Path, head: &[u8], size: u64) -> Result<Option<Kind>, Error> {
     let ext = extension(file);
     let kind = sniff(head, &ext);
-    if kind == Some(Kind::Raw) && is_tiff_magic(head) && plain_tiff(file) {
+    if kind == Some(Kind::Raw) && is_tiff_magic(head) && plain_tiff(file) && !crate::raw::behind_a_small_page(file) {
         return Ok(Some(Kind::Tiff)); // an ordinary TIFF under a camera's extension
     }
     if kind.is_none() {

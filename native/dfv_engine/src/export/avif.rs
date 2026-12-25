@@ -163,7 +163,8 @@ fn framed(
         dfv_aom_set_room(Some(may_take));
         dfv_aom_set_keeper(Some(keep));
     });
-    if !jxl::leaves_room(0) {
+    // (Without a pool `take` would end in a panic, which can't pass libaom.)
+    if !jxl::leaves_room(0) || dfv_core::api::pool_if(0).is_none() {
         return Err(no_memory());
     }
     let (w, h) = (pixels.width(), pixels.height());

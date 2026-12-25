@@ -31,6 +31,7 @@ use crate::mapped::Mapped;
 use crate::messages;
 use crate::paths::long_path;
 use crate::rich::{More, Picture, Samples};
+use crate::room;
 use crate::sniff::Kind;
 use crate::store::{Header, Plan, RowsDone, Whole};
 use crate::work::run_tasks;
@@ -71,6 +72,79 @@ pub(crate) fn rich(path: &Path, budget: Budget, cancel: &AtomicI32) -> Result<Op
     // SAFETY: room for three 16-bit samples a pixel.
     let lost = unsafe { whole.decode_to(samples.as_mut_ptr().cast(), cancel, budget.workers, &NoRows) }?;
     Ok(lost.why.is_none().then_some(picture))
+}
+
+/// The samples of a JPEG-LS that lies in a file of another kind (DICOM), as they are
+/// stored: a pixel's `parts` together in `out`, each in as many bytes as there is room
+/// for, one or two, the lower first. Whether all of them are there; an error where none is.
+pub(crate) fn samples(data: &[u8], (width, height): (usize, usize), parts: usize, out: &mut [u8]) -> Result<bool, &'static str> {
+    const NONE: &str = "the JPEG-LS in it is damaged";
+    let stopped = |stop| match stop {
+        Stop::Broken(why) => why,
+        Stop::Unread(_) => "a JPEG-LS of a kind that isn't read",
+        Stop::NoMemory => NONE,
+    };
+    let mut walk = Walk::new();
+    let mut next = walk.next_scan(data).map_err(stopped)?;
+    let (Some(_), Some(frame)) = (&next, &walk.frame) else { return Err(NONE) };
+    let (depth, bytes) = (frame.depth, out.len() / (width * height * parts));
+    if (frame.width, frame.height, frame.names.len()) != (width, height, parts) || depth as usize > 8 * bytes {
+        return Err("the JPEG-LS in it is of another size than it says");
+    }
+    let (mut whole, mut any, mut missing) = (true, false, Vec::from_iter(0..parts));
+    while let Some(said) = next {
+        // (One that comes twice is not read twice.)
+        if said.parts.iter().any(|p| missing.contains(&p.0)) {
+            missing.retain(|part| said.parts.iter().all(|p| p.0 != *part));
+            // (What a refusal is called here is no matter: `work::unless_no_memory` knows of it.)
+            let tables = Tables::new(said.coding).map_err(|_| NONE)?;
+            let mut scan = Scan::new(said.coding, said.mixed, said.parts.len(), width, said.at).map_err(|_| NONE)?;
+            scan.ready().map_err(|_| NONE)?;
+            let mut run = said.at;
+            for (y, row) in out.chunks_exact_mut(width * parts * bytes).enumerate() {
+                if said.restart > 0 && y > 0 && y % said.restart == 0 {
+                    whole &= !scan.more_behind(data);
+                    let Some(at) = head::next_run(data, run) else {
+                        whole = false;
+                        break;
+                    };
+                    run = at;
+                    scan.restart(at);
+                }
+                if scan.row(data, &tables).is_err() {
+                    whole = false;
+                    break;
+                }
+                any = true;
+                for (i, &(part, _)) in said.parts.iter().enumerate() {
+                    let (from, step) = scan.part(i);
+                    let from = from.iter().step_by(step);
+                    if bytes == 1 {
+                        row[part..].iter_mut().step_by(parts).zip(from).for_each(|(to, v)| *to = *v as u8);
+                    } else {
+                        row.as_chunks_mut::<2>().0[part..].iter_mut().step_by(parts).zip(from).for_each(|(to, v)| *to = v.to_le_bytes());
+                    }
+                }
+            }
+            whole = whole && !scan.more_behind(data);
+        }
+        next = if missing.is_empty() { None } else { walk.next_scan(data).unwrap_or(None) };
+    }
+    if !any {
+        return Err(NONE);
+    }
+    // (HP's changes of the colours.)
+    if walk.transform > 0 && parts == 3 {
+        if walk.transform > 3 {
+            return Err("a JPEG-LS of a kind that isn't read");
+        }
+        for px in out.chunks_exact_mut(3 * bytes) {
+            let was = [0, 1, 2].map(|i| if bytes == 1 { px[i] as u16 } else { u16::from_le_bytes([px[2 * i], px[2 * i + 1]]) });
+            let back = undo(walk.transform, depth, was);
+            px.chunks_exact_mut(bytes).zip(back).for_each(|(to, v)| to.copy_from_slice(&v.to_le_bytes()[..bytes]));
+        }
+    }
+    Ok(whole && missing.is_empty())
 }
 
 fn unreadable(why: &str) -> Error {
@@ -129,13 +203,13 @@ impl Look {
                     let all = if deep { 65535 } else { 255 };
                     let round = if deep { most / 2 } else { 0 };
                     if deep || depth < 8 {
-                        *values = Some((0..=most).map(|v| ((v * all + round) / most) as u16).collect());
+                        *values = Some(room::collected(most as usize + 1, (0..=most).map(|v| ((v * all + round) / most) as u16))?);
                     }
                     continue;
                 }
             };
             look.bits = if wide == 2 { 16 } else { 8 };
-            let mut bytes: Vec<u16> = entries.iter().step_by(wide).map(|&b| b as u16).collect();
+            let mut bytes: Vec<u16> = room::collected(most as usize + 1, entries.iter().step_by(wide).map(|&b| b as u16))?;
             bytes.resize(most as usize + 1, 0);
             *values = Some(bytes);
         }
@@ -181,12 +255,27 @@ struct Canvas {
 unsafe impl Sync for Canvas {}
 
 /// A scan on its way, and room for a row's colours.
-#[derive(Clone)]
 struct Live {
     scan: Scan,
     /// Where the run of rows begins that is being read; None: the scan has ended.
     run: Option<usize>,
     colours: [Vec<u16>; 3],
+}
+
+impl Live {
+    /// Room for what rows take, before the first and after `rest`.
+    fn ready(&mut self, look: &Look, width: usize) -> Result<(), Error> {
+        for c in self.colours.iter_mut().filter(|_| look.transform > 0) {
+            room::more(c, width.saturating_sub(c.len()))?;
+        }
+        self.scan.ready()
+    }
+
+    /// Give that back, a quarter of it is left (`big` holds many).
+    fn rest(&mut self) {
+        self.scan.rest();
+        self.colours = Default::default();
+    }
 }
 
 /// A grey row as red, green and blue, 16 pixels at once: with new CPUs' ways to
@@ -298,7 +387,7 @@ struct Lost {
 impl Lost {
     /// The components `parts` lack these rows (none where it is not known which are
     /// wrong), of a picture of `height`.
-    fn add(&mut self, parts: impl Iterator<Item = usize>, rows: Range<usize>, height: usize, why: Broken) {
+    fn add(&mut self, parts: impl Iterator<Item = usize>, rows: Range<usize>, height: usize, why: Broken) -> Result<(), Error> {
         if self.why != Some(Broken::Wrong) {
             self.why = Some(why);
         }
@@ -306,10 +395,13 @@ impl Lost {
             if part == 0 {
                 self.first += rows.len();
             } else if part < 3 && !rows.is_empty() {
-                self.grey.resize(height.div_ceil(8), 0);
+                if self.grey.is_empty() {
+                    self.grey = room::filled(height.div_ceil(8))?;
+                }
                 rows.clone().for_each(|y| self.grey[y / 8] |= 1 << (y % 8));
             }
         }
+        Ok(())
     }
 }
 
@@ -340,6 +432,7 @@ impl JlsWhole {
             Ok(None) => return Err(Error::damaged(messages::INCOMPLETE)),
             Err(Stop::Broken(why)) => return Err(unreadable(why)),
             Err(Stop::Unread(variety)) => return Err(unread(variety)),
+            Err(Stop::NoMemory) => return Err(Error::memory(messages::NO_MEMORY_TO_READ)),
         };
         let frame = walk.frame.clone().ok_or_else(|| Error::internal("a scan without a frame"))?;
         let look = Look::new(&frame, &walk, &first, deep)?;
@@ -366,8 +459,8 @@ impl JlsWhole {
     }
 
     /// The scans that have something to show.
-    fn scans(&self) -> Vec<Shown> {
-        let mut walk = self.walk.clone();
+    fn scans(&self) -> Result<Vec<Shown>, Error> {
+        let mut walk = self.walk.again();
         let mut missing: Vec<usize> = (0..self.look.parts).collect();
         let mut scans = Vec::new();
         let mut next = Some(self.first.clone());
@@ -380,17 +473,23 @@ impl JlsWhole {
                 let (height, each) = (self.frame.height, (BAND as usize).div_ceil(said.restart.max(1)));
                 let step = if said.restart > 0 { each * said.restart } else { height };
                 let runs = if said.restart > 0 { head::runs(&self.data, said.at, each, height.div_ceil(step)) } else { vec![said.at] };
-                scans.push(Shown { step, runs, tables: Tables::new(said.coding), said });
+                scans.push(Shown { step, runs, tables: Tables::new(said.coding)?, said });
             }
-            next = if missing.is_empty() { None } else { walk.next_scan(&self.data).unwrap_or(None) };
+            if missing.is_empty() {
+                break;
+            }
+            next = match walk.next_scan(&self.data) {
+                Err(Stop::NoMemory) => return Err(Error::memory(messages::NO_MEMORY_TO_READ)),
+                next => next.unwrap_or(None),
+            };
         }
-        scans
+        Ok(scans)
     }
 
     /// The start of a scan.
-    fn live(&self, Shown { said, runs, .. }: &Shown) -> Live {
-        let scan = Scan::new(said.coding, said.mixed, said.parts.len(), self.frame.width, runs[0]);
-        Live { scan, run: None, colours: Default::default() }
+    fn live(&self, Shown { said, runs, .. }: &Shown) -> Result<Live, Error> {
+        let scan = Scan::new(said.coding, said.mixed, said.parts.len(), self.frame.width, runs[0])?;
+        Ok(Live { scan, run: None, colours: Default::default() })
     }
 
     /// Read row `y` of `scan`, the next of `live` (or the first of a piece), and put it into that row of `to`,
@@ -420,7 +519,7 @@ impl JlsWhole {
     /// `out` has room for all of it, as `Canvas` has it.
     unsafe fn decode_to(&self, out: *mut u8, cancel: &AtomicI32, workers: usize, rows: &dyn RowsDone) -> Result<Lost, Error> {
         let (width, height) = (self.frame.width, self.frame.height);
-        let scans = self.scans();
+        let scans = self.scans()?;
         let canvas = Canvas { out, width, height };
         let band = BAND as usize;
         let mut pieces = Vec::with_capacity(scans.iter().map(|scan| height.div_ceil(scan.step)).sum());
@@ -437,7 +536,14 @@ impl JlsWhole {
         let read = |_| {
             while let Some((i, scan, mut y, end, live)) = pieces.take() {
                 let (scan, said) = (&scans[scan], &scans[scan].said);
-                let mut live = live.unwrap_or_else(|| Box::new(self.live(scan)));
+                let mut live = match live {
+                    Some(live) => live,
+                    None => {
+                        let mut live = Box::new(self.live(scan)?);
+                        live.ready(&self.look, width)?;
+                        live
+                    }
+                };
                 let shown = said.parts.iter().filter(|p| p.0 < self.look.parts).count();
                 // A band at a time, or less of a wide picture: a cancel is seen soon.
                 let end = end.min(y + band);
@@ -452,14 +558,14 @@ impl JlsWhole {
                         Ok(more) => {
                             y += 1;
                             if more {
-                                lose(y..y, Broken::Wrong);
+                                lose(y..y, Broken::Wrong)?;
                             }
                         }
                         Err(why) => {
                             // The rows up to the next restart marker are lost.
                             let next = if said.restart > 0 { (y / said.restart + 1) * said.restart } else { height };
                             marks.landed(good..y, shown);
-                            lose(y..next.min(height), why);
+                            lose(y..next.min(height), why)?;
                             (y, good) = (next.min(height), next.min(height));
                         }
                     }
@@ -476,7 +582,7 @@ impl JlsWhole {
         let mut lost = lost.into_inner().unwrap_or_else(|p| p.into_inner());
         for part in 0..self.look.parts {
             if scans.iter().all(|scan| scan.said.parts.iter().all(|p| p.0 != part)) {
-                lost.add([part].into_iter(), 0..height, height, Broken::Short);
+                lost.add([part].into_iter(), 0..height, height, Broken::Short)?;
             }
         }
         if lost.first >= height {
@@ -535,10 +641,18 @@ pub(crate) struct Few {
 
 /// Where its next row is. For each scan the state, and whether that is lost up to the
 /// next restart marker.
-#[derive(Clone)]
 pub(crate) struct Place {
     y: usize,
     scans: Vec<(Live, bool)>,
+}
+
+impl Place {
+    /// The same once more. (Between two calls of `Few::rows`, after `Live::rest`.)
+    pub fn copied(&self) -> Result<Place, Error> {
+        let live = |live: &Live| Ok(Live { scan: live.scan.copied()?, run: live.run, colours: Default::default() });
+        let scans = self.scans.iter().map(|(of, lost)| live(of).map(|live| (live, *lost)));
+        Ok(Place { y: self.y, scans: scans.collect::<Result<_, Error>>()? })
+    }
 }
 
 impl Few {
@@ -546,7 +660,7 @@ impl Few {
     pub fn open(data: Arc<Mapped>, workers: usize, wanted: impl Fn(usize, usize) -> bool) -> Option<Few> {
         let whole = JlsWhole::of(data, false).ok()?;
         wanted(whole.frame.width, whole.frame.height).then_some(())?;
-        let scans = whole.scans();
+        let scans = whole.scans().ok()?;
         let all = (0..whole.look.parts).all(|part| scans.iter().any(|scan| scan.said.parts.iter().any(|p| p.0 == part)));
         all.then_some(Few { whole, scans, workers, lost: AtomicU8::new(0) })
     }
@@ -571,8 +685,9 @@ impl Few {
         (n * self.whole.each(), n * Scan::holds(0, 0) + 2 * parts * w)
     }
 
-    pub fn start(&self) -> Place {
-        Place { y: 0, scans: self.scans.iter().map(|scan| (self.whole.live(scan), false)).collect() }
+    pub fn start(&self) -> Result<Place, Error> {
+        let scans = self.scans.iter().map(|scan| self.whole.live(scan).map(|live| (live, false)));
+        Ok(Place { y: 0, scans: scans.collect::<Result<_, Error>>()? })
     }
 
     /// The next `rows` rows, into `out` if they are wanted.
@@ -588,6 +703,7 @@ impl Few {
         let scans: Vec<_> = self.scans.iter().zip(at.scans.iter_mut().map(Mutex::new)).collect();
         let read = |i: usize| {
             let (scan, (live, lost)) = (scans[i].0, &mut **lock(&scans[i].1));
+            live.ready(&self.whole.look, self.whole.frame.width)?;
             let from = live.scan.at();
             for y in first..first + rows {
                 if cancel.load(Ordering::Relaxed) != 0 {
@@ -608,8 +724,7 @@ impl Few {
                     lock(&grey).push(y - first);
                 }
             }
-            live.scan.rest();
-            live.colours = Default::default();
+            live.rest();
             self.whole.data.release(from, live.scan.at().saturating_sub(from));
             Ok(())
         };

@@ -57,6 +57,7 @@ pub use how::{Decodes, How};
 pub use sink::{Frame, RowSink, RowsMut};
 pub use sniff::{identify, sniff, Kind};
 pub use reduced::RegionReader;
+pub use room::filled as zeros;
 pub use store::{Coarse, Header, Look, Opaque, Outcome, Status, Store};
 
 /// Rows per band; also 2**MAX_LEVELS (imaging.py:159).

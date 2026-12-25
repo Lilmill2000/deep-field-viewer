@@ -18,7 +18,7 @@ use std::path::Path;
 
 use crate::avif;
 use crate::big;
-use crate::budget::Budget;
+use crate::budget::{Budget, LevelPlan};
 use crate::error::{Error, ErrorKind};
 use crate::fits;
 use crate::foreign;
@@ -28,7 +28,7 @@ use crate::png;
 use crate::rare;
 use crate::small;
 use crate::sniff::Kind;
-use crate::store::{holding, Header, Plan};
+use crate::store::{holding, unpacked_whole, Header, Plan};
 use crate::svg;
 use crate::tiff;
 
@@ -71,8 +71,20 @@ pub(crate) fn plan(path: &Path, kind: Option<Kind>, budget: Budget) -> Result<Pl
         // (Its reader needs more than the picture itself: what it reads isn't
         // RGB of 8 bits.)
         Err(e) if e.kind == ErrorKind::TooBig => big::plan(path, kind, budget, true)?.ok_or(e),
+        // (The picture would fit, but not with what its reader holds: the store would
+        // refuse it.)
+        Ok((header, plan)) if short_of_room(&header, &plan, budget) => {
+            Ok(big::plan(path, kind, budget, true)?.unwrap_or((header, plan)))
+        }
         planned => planned,
     }
+}
+
+/// Whether the picture of `plan` can be held, but its reader not beside it.
+fn short_of_room(header: &Header, plan: &Plan, budget: Budget) -> bool {
+    let Plan::Whole { scratch, .. } = plan else { return false };
+    let (w, h) = (header.width, header.height);
+    LevelPlan::new(w, h, budget.ram, false).top == 0 && unpacked_whole(header, w as u128 * h as u128 * 3, *scratch, budget).is_err()
 }
 
 /// The planners, for a file of `kind`.
@@ -115,6 +127,12 @@ fn plan_whole(path: &Path, kind: Kind, budget: Budget) -> Result<Planned, Error>
         Box::new(move || svg::plan(path, kind, budget)),
     ];
     run(kind, planners)
+}
+
+/// The planners for a TIFF under a camera RAW's name (`tiff::finished`): from here on
+/// it is what it is, a TIFF.
+pub(crate) fn plan_as_tiff(path: &Path, budget: Budget) -> Result<Planned, Error> {
+    plan(path, Some(Kind::Tiff), budget)
 }
 
 /// The planners' loop (imaging.py:776-787): the first plan wins; Memory and

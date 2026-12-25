@@ -75,6 +75,7 @@ pub(super) fn find(from: &Source) -> Option<Found> {
         bits: 8,
         grey: false,
         alpha: false,
+        more: None,
         icc: jpeg.facts.icc.clone(),
         how: rare::VIPS.into(),
         turn: jpeg.facts.turn,

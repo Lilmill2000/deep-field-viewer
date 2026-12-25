@@ -664,6 +664,23 @@ fn api_jpeg_errors_and_cancel() {
     assert!(out.is_empty());
 }
 
+/// A PNG on every thread of the pool at once: none is left to help them, and none is waited
+/// for. (An animation's frames are made so; with one CPU a single one hung: P6-W5b's review.)
+#[test]
+fn a_png_on_every_thread_of_the_pool() {
+    let (w, h) = (300usize, 700usize);
+    let px: Vec<u8> = (0..w * h * 3).map(|i| (i * 13 ^ i >> 7) as u8).collect();
+    let made = || {
+        let mut file = Vec::new();
+        png_write(&mut file, &px, w * 3, w as u32, h as u32, None, 96.0, 5, 0, 5, 0, 2, &AtomicI32::new(0)).unwrap();
+        file
+    };
+    pool_start_all();
+    let want = made();
+    let all = pool().broadcast(|_| made());
+    assert!(all.len() == pool().current_num_threads() && all.iter().all(|file| *file == want));
+}
+
 /// dfv_png_write's file for these pixels and options.
 #[allow(clippy::too_many_arguments)]
 fn png_by_export(px: &[u8], pitch: usize, w: u32, h: u32, icc: Option<&[u8]>, ppi: f64, filter: i32, codec: i32, level: i32, rows_per: u32, threads: i32, tag: &str) -> Vec<u8> {

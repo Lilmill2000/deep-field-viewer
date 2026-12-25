@@ -978,12 +978,12 @@ impl<'a> Cells<'a> {
 
 /// `OptimizeByComputingLinearization` for 8-bit RGB: the pipeline sampled
 /// after curves that undo what it does to the grey ramp. None where
-/// LittleCMS leaves it to resampling. (It also leaves a pipeline whose last
+/// LittleCMS leaves it to resampling: the pipeline as it was. (It also leaves a pipeline whose last
 /// curves are "degenerated"; sRGB's are not.)
-fn linearized(stages: &[Stage]) -> Option<([Vec<u16>; 3], Grid)> {
+fn linearized(stages: Vec<Stage>) -> Result<([Vec<u16>; 3], Grid), Vec<Stage>> {
     let mut trans = [0, 1, 2].map(|_| Vec::with_capacity(RAMP));
     for i in 0..RAMP {
-        let out = eval(stages, &[(i as f64 / (RAMP - 1) as f64) as f32; 3]);
+        let out = eval(&stages, &[(i as f64 / (RAMP - 1) as f64) as f32; 3]);
         for (c, t) in trans.iter_mut().enumerate() {
             t.push(sat_word(out[c] as f64 * 65535.0));
         }
@@ -992,13 +992,13 @@ fn linearized(stages: &[Stage]) -> Option<([Vec<u16>; 3], Grid)> {
         slope_limit(t);
     }
     if !trans.iter().all(|t| is_monotonic(t) && !is_degenerated(t)) {
-        return None;
+        return Err(stages);
     }
     let mut whole = vec![Stage::Curves(trans.iter().map(|t| Curve::Table(reverse(t))).collect())];
-    whole.extend_from_slice(stages);
+    whole.extend(stages);
     let mut grid = Grid::new(GRID_RGB, |c, v| lerp16(&trans[c], to16(v)), |rgb| sample(&whole, &rgb), quantize);
     fix_white(&mut grid);
-    Some((trans, grid))
+    Ok((trans, grid))
 }
 
 /// `OptimizeByResampling` for 8-bit RGB.
@@ -1041,15 +1041,15 @@ pub(super) fn rgb8(mut stages: Vec<Stage>) -> Lcms {
     if let Some(m) = matrix_shaper(&stages) {
         return m;
     }
-    Lcms::Grid(Box::new(grid(&stages).1))
+    Lcms::Grid(Box::new(grid(stages).1))
 }
 
 /// The grid for a pipeline of any other kind, and the curves (`RAMP` points)
 /// that a value goes through on its way in, if it has them.
-fn grid(stages: &[Stage]) -> (Option<[Vec<u16>; 3]>, Grid) {
+fn grid(stages: Vec<Stage>) -> (Option<[Vec<u16>; 3]>, Grid) {
     match linearized(stages) {
-        Some((curves, grid)) => (Some(curves), grid),
-        None => (None, resampled(stages)),
+        Ok((curves, grid)) => (Some(curves), grid),
+        Err(stages) => (None, resampled(&stages)),
     }
 }
 
@@ -1070,7 +1070,7 @@ pub(super) fn parts(mut stages: Vec<Stage>) -> Parts {
     if let Some((first, m, _)) = shaper(&stages) {
         return Parts::Shaper(first.to_vec(), m);
     }
-    let (curves, grid) = grid(&stages);
+    let (curves, grid) = grid(stages);
     Parts::Grid(curves, Box::new(grid))
 }
 
@@ -1120,15 +1120,16 @@ fn greys(mut stages: Vec<Stage>) -> Clut<u16> {
 /// and an unused 0. There is no white to fix: LittleCMS knows none for XYZ.
 /// (`stages`: after `pre_optimize`.)
 /// Each is worked out by itself, so `workers` threads share them (P6-N4: 15 ms
-/// on one, which a small picture waited for); None: `cancel` came first.
-pub(super) fn inks16(stages: &[Stage], workers: usize, cancel: &AtomicI32) -> Option<Vec<[u16; 4]>> {
+/// on one, which a small picture waited for). An error: `cancel` came first, or
+/// there is no memory for them.
+pub(super) fn inks16(stages: &[Stage], workers: usize, cancel: &AtomicI32) -> Result<Vec<[u16; 4]>, crate::Error> {
     /// Nodes of a part: 0.05 ms.
     const PART: usize = GRID_CMYK * GRID_CMYK;
     /// Nodes that are worth one more thread: 1 ms.
     const PER_WORKER: usize = 1 << 12;
     let n = GRID_CMYK;
     let node: [u16; GRID_CMYK] = std::array::from_fn(|i| quantize(i, n));
-    let mut nodes = vec![[0u16; 4]; n * n * n * n];
+    let mut nodes = crate::room::filled::<[u16; 4]>(n * n * n * n)?;
     let workers = workers_for_in(nodes.len(), PER_WORKER, workers);
     let parts: Vec<_> = nodes.chunks_mut(PART).map(Mutex::new).collect();
     let stopped = AtomicBool::new(false);
@@ -1142,7 +1143,7 @@ pub(super) fn inks16(stages: &[Stage], workers: usize, cancel: &AtomicI32) -> Op
         }
     });
     drop(parts);
-    (!stopped.into_inner()).then_some(nodes)
+    if stopped.into_inner() { Err(crate::Error::cancelled()) } else { Ok(nodes) }
 }
 
 #[cfg(test)]

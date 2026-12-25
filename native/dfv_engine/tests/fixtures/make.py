@@ -47,6 +47,7 @@ import make_fax
 import make_jls
 import make_legacy
 import make_more
+import make_pdf
 import moving
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1023,6 +1024,7 @@ def make_all(out, np, Image, tifffile, imagecodecs, jpeg_parallel, formats, adob
     make_fax.make(out, np, Image)       # (strips for tests/fax.rs, no files to open)
     make_legacy.make(out, np, Image, formats)      # (files for tests/legacy.rs, in a folder of their own)
     make_more.make(out, np, Image)                 # (tests/more.rs)
+    make_pdf.make(out, np, Image)                  # (tests/pdf.rs)
     return made
 
 

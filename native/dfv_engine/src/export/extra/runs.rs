@@ -2,7 +2,7 @@
 //! says how many there are of the one that follows it, or how many different
 //! ones follow.
 
-use super::pnm::{in_order, Cut};
+use super::pnm::{in_order, room, Cut};
 use super::{Out, Page};
 use crate::export::jpeg::Stop;
 use crate::export::Refusal;
@@ -20,10 +20,15 @@ pub struct Runs {
 }
 
 impl Runs {
+    /// The most that `n` bytes are packed: one more for each `most_other`.
+    pub fn at_most(&self, n: usize) -> usize {
+        n + n / self.most_other + 2
+    }
+
     /// Append `src` to `out`.
     pub fn pack(&self, src: &[u8], out: &mut Vec<u8>) {
-        // (At worst one byte more for each `most_other`: the room is there at once.)
-        out.reserve(src.len() + src.len() / self.most_other + 2);
+        // (The room is there at once.)
+        out.reserve(self.at_most(src.len()));
         let mut others = 0;
         let mut at = 0;
         // (Two alike are never a run, in no format: in a photo they are everywhere.)
@@ -57,12 +62,14 @@ impl Runs {
         told: &dyn Fn(u32),
     ) -> Result<Vec<u32>, Refusal> {
         let cut = Cut::new(n, line);
-        let mut lengths = Vec::with_capacity(n as usize);
+        let mut lengths = Vec::new();
+        crate::room::more(&mut lengths, n as usize).map_err(Refusal::Words)?;
         let pack = |k: usize, buf: &mut Vec<u8>| {
             let band = cut.band(k);
             let done = band.end;
             // In front of the packed lines how long each is.
             buf.clear();
+            room(buf, band.len() * (4 + self.at_most(line) + end.len()))?;
             buf.resize(band.len() * 4, 0);
             let mut raw = vec![0; line];
             for (i, y) in band.enumerate() {

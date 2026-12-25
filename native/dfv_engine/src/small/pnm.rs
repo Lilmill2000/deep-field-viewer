@@ -19,6 +19,7 @@
 
 use super::{decodes, fits_need, said, Decoded, Read, Refused, Samples};
 use crate::budget::Budget;
+use crate::room;
 
 const SAFEBLOCK: usize = 1024 * 1024;
 
@@ -178,6 +179,11 @@ impl Plain<'_> {
         self.fp.read(SAFEBLOCK).to_vec()
     }
 
+    /// How many values there are at most: a character each, and one between them.
+    fn left(&self) -> usize {
+        self.fp.data.len().saturating_sub(self.fp.pos) / 2 + 2
+    }
+
     fn ignore_comments(&mut self, mut block: Vec<u8>) -> Vec<u8> {
         if self.spans {
             while !block.is_empty() {
@@ -208,26 +214,28 @@ impl Plain<'_> {
     /// `_decode_bitonal`: bytes 255 (a 0) and 0 (a 1).
     fn bitonal(&mut self, total: usize) -> Result<Vec<u8>, Refused> {
         let mut data: Vec<u8> = Vec::new();
+        room::more(&mut data, total.min(2 * self.left()))?;
         while data.len() != total {
             let block = self.block();
             if block.is_empty() {
                 break;
             }
             let block = self.ignore_comments(block);
-            let tokens: Vec<u8> = block.into_iter().filter(|&c| !ws(c)).collect();
-            if let Some(&t) = tokens.iter().find(|&&t| t != b'0' && t != b'1') {
+            let tokens = || block.iter().copied().filter(|&c| !ws(c));
+            if let Some(t) = tokens().find(|&t| t != b'0' && t != b'1') {
                 return Err(bytes_said(&[&b"Invalid token for this mode: "[..], &[t]].concat()));
             }
-            data.extend_from_slice(&tokens);
-            data.truncate(total);
+            data.extend(tokens().take(total - data.len()));
         }
-        Ok(data.into_iter().map(|c| if c == b'0' { 0xff } else { 0x00 }).collect())
+        data.iter_mut().for_each(|c| *c = if *c == b'0' { 0xff } else { 0x00 });
+        Ok(data)
     }
 
     /// `_decode_blocks`: values brought to 0..out_max.
     fn values(&mut self, total: usize, maxval: i64, out_max: f64) -> Result<Vec<u32>, Refused> {
         let mut data: Vec<u32> = Vec::new();
         let mut half: Vec<u8> = Vec::new();
+        room::more(&mut data, total.min(self.left()))?;
         while data.len() != total {
             let mut block = self.block();
             if block.is_empty() {
@@ -239,17 +247,17 @@ impl Plain<'_> {
             let mut block = self.ignore_comments(block);
             if !half.is_empty() {
                 let mut b = std::mem::take(&mut half);
+                room::more(&mut b, block.len())?;
                 b.extend_from_slice(&block);
                 block = b;
             }
-            let mut tokens: Vec<&[u8]> = block.split(|&c| ws(c)).filter(|t| !t.is_empty()).collect();
-            if block.last().is_some_and(|&c| !ws(c)) {
-                half = tokens.pop().unwrap_or_default().to_vec();
-                if half.len() > 10 {
-                    return Err(bytes_said(&[&b"Token too long found in data: "[..], &half[..11]].concat()));
-                }
+            // (What follows the last space may go on in the next block.)
+            let (whole, rest) = block.split_at(block.iter().rposition(|&c| ws(c)).map_or(0, |at| at + 1));
+            if rest.len() > 10 {
+                return Err(bytes_said(&[&b"Token too long found in data: "[..], &rest[..11]].concat()));
             }
-            for token in tokens {
+            half = rest.to_vec();
+            for token in whole.split(|&c| ws(c)).filter(|t| !t.is_empty()) {
                 if token.len() > 10 {
                     return Err(bytes_said(&[&b"Token too long found in data: "[..], &token[..11]].concat()));
                 }
@@ -392,7 +400,7 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
             if bytes.len() < n {
                 return Err(cut());
             }
-            Samples::U8(bytes.iter().flat_map(|&b| { let v = if b != 0 { 255 } else { 0 }; [v, v, v] }).collect())
+            Samples::U8(room::collected(3 * n, bytes.iter().flat_map(|&b| [if b != 0 { 255 } else { 0 }; 3]))?)
         } else {
             let out_max = if deep { 65535.0 } else { 255.0 };
             let values = dec.values(n * bands, maxval, out_max)?;
@@ -400,16 +408,17 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
                 return Err(cut());
             }
             if deep {
-                Samples::U16(values.iter().map(|&v| v as u16).collect())
+                Samples::U16(room::collected(n * bands, values.iter().map(|&v| v as u16))?)
             } else {
-                Samples::U8(values.iter().map(|&v| v as u8).collect())
+                Samples::U8(room::collected(n * bands, values.iter().map(|&v| v as u8))?)
             }
         }
     } else if mode == '1' {
         // raw "1;I": rows of bits padded to a byte, a set bit black
         let row = w.div_ceil(8);
         let raster = data.get(start..start + row * h).ok_or_else(|| truncated(row))?;
-        let mut out = Vec::with_capacity(n * 3);
+        let mut out = Vec::new();
+        room::more(&mut out, n * 3)?;
         for y in 0..h {
             for x in 0..w {
                 let bit = (raster[y * row + x / 8] >> (7 - x % 8)) & 1;
@@ -422,9 +431,12 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
         let size = if deep { 2 } else { 1 };
         let raster = data.get(start..start + n * bands * size).ok_or_else(|| truncated(w * bands * size))?;
         if deep {
-            Samples::U16(raster.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect())
+            Samples::U16(room::collected(n * bands, raster.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])))?)
         } else {
-            Samples::U8(raster.to_vec())
+            let mut all = Vec::new();
+            room::more(&mut all, raster.len())?;
+            all.extend_from_slice(raster);
+            Samples::U8(all)
         }
     } else {
         // PpmDecoder: 1 or 2 bytes a value, min(out_max, round(v / maxval * out_max))
@@ -436,9 +448,9 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
             (v / maxval as f64 * out_max).round_ties_even().min(out_max) as u32
         });
         if deep {
-            Samples::U16(scaled.map(|v| v as u16).collect())
+            Samples::U16(room::collected(n * bands, scaled.map(|v| v as u16))?)
         } else {
-            Samples::U8(scaled.map(|v| v as u8).collect())
+            Samples::U8(room::collected(n * bands, scaled.map(|v| v as u8))?)
         }
     };
     Ok(Decoded { width: w, height: h, channels, samples, warning: None })
@@ -474,7 +486,8 @@ pub(crate) fn read_pf(data: &[u8], budget: Budget) -> Result<(usize, usize, Vec<
     let raster = data
         .get(start..start + line * h)
         .ok_or_else(|| said(format!("image file is truncated ({} bytes not processed)", avail % line.max(1))))?;
-    let mut out = Vec::with_capacity(w * h);
+    let mut out = Vec::new();
+    room::more(&mut out, w * h)?;
     for y in (0..h).rev() {
         for b in raster[y * line..(y + 1) * line].chunks_exact(4) {
             let b = [b[0], b[1], b[2], b[3]];

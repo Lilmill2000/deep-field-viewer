@@ -2,7 +2,7 @@
 
 use std::sync::atomic::AtomicI32;
 
-use super::{damaged, At, Found, Rows, Source};
+use super::{damaged, left_out, At, Found, Rows, Source};
 use crate::budget::worker_count;
 use crate::error::Error;
 use crate::jls::{Few, HOW};
@@ -18,8 +18,8 @@ pub(super) fn find(from: &Source) -> Option<Found> {
     let (work, mark) = few.holds();
     let bytes = (work + mark * height.div_ceil(BAND as usize)).div_ceil((1 << 18).max(width));
     let ((bits, grey), (icc, ppi)) = (few.look(), few.said_besides());
-    let start = At::Jls(Box::new(few.start()));
-    Some(Found { bits, grey, icc, ppi, ..Found::new((width, height), Order::Down, start, bytes, Box::new(few), HOW) })
+    let start = At::Jls(Box::new(few.start().ok()?));
+    Some(Found { bits, grey, more: left_out(false, bits), icc, ppi, ..Found::new((width, height), Order::Down, start, bytes, Box::new(few), HOW) })
 }
 
 impl Rows for Few {

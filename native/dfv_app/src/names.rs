@@ -15,6 +15,9 @@
 //! puts it over a file that is nobody's. No picture is ever saved over another
 //! one of this run, nor over one of the pictures to read but itself, and that
 //! with `replace` alone.
+//!
+//! A picture whose pages become files has a name for each of them (`page`), and
+//! its own is nobody's then: whether a file of that is there says nothing.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -55,8 +58,23 @@ pub fn fold(name: &OsStr) -> String {
 /// The `n`th name of `path`'s picture: `stem.png`, `stem-2.png`... A stem that is
 /// too long for that is cut.
 pub fn numbered(path: &Path, n: u32, ext: &str) -> OsString {
+    ending(path, None, n, ext)
+}
+
+/// A page of a file of many, that becomes a file of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Page {
+    /// Its number, from 0.
+    pub n: u32,
+    pub of: u32,
+}
+
+/// `numbered`, of page `page`: `stem-001.png`, `stem-001-2.png`... The numbers of
+/// all pages are of one length, so that they stand in order in any list.
+pub fn ending(path: &Path, page: Option<Page>, n: u32, ext: &str) -> OsString {
     let stem = path.file_stem().unwrap_or_default();
-    let end = if n > 1 { format!("-{n}{ext}") } else { ext.into() };
+    let mut end = page.map_or(String::new(), |p| format!("-{:01$}", p.n + 1, p.of.to_string().len().max(3)));
+    end += &if n > 1 { format!("-{n}{ext}") } else { ext.into() };
     let mut name = match stem.to_str() {
         Some(text) => fitting(text, LONGEST.saturating_sub(end.len())).into(),
         None => stem.to_os_string(),
@@ -111,9 +129,11 @@ struct Plan {
 pub struct Names<'a> {
     pictures: &'a [Picture],
     out: &'a Path,
-    ext: &'static str,
+    ext: &'a str,
     if_exists: IfExists,
     plan: Mutex<Plan>,
+    /// The number behind each picture's name when its pages become files, once anyone asks.
+    stems: OnceLock<Vec<u32>>,
     /// The files that `pictures` are, once anyone asks.
     sources: OnceLock<HashSet<FileId>>,
     /// The files that were saved, and where each is. (Once a file is gone, some
@@ -142,7 +162,7 @@ fn is_there(path: &Path) -> bool {
 
 impl<'a> Names<'a> {
     /// Give each picture a name, in their order. `ext`: the format's, with its dot.
-    pub fn new(pictures: &'a [Picture], out: &'a Path, ext: &'static str, if_exists: IfExists) -> Names<'a> {
+    pub fn new(pictures: &'a [Picture], out: &'a Path, ext: &'a str, if_exists: IfExists) -> Names<'a> {
         // The real folders: where each picture is, and where it goes. (One that isn't
         // there yet: as names are compared, `New` and `new` may become one.)
         let mut known: HashMap<PathBuf, Folder> = HashMap::new();
@@ -169,8 +189,8 @@ impl<'a> Names<'a> {
                 goal.sources.insert(name.own.clone());
             }
         }
-        let (plan, sources, results) = (Mutex::new(plan), OnceLock::new(), Mutex::default());
-        let names = Names { pictures, out, ext, if_exists, plan, sources, results, unfinished };
+        let (plan, stems, sources, results) = (Mutex::new(plan), OnceLock::new(), OnceLock::new(), Mutex::default());
+        let names = Names { pictures, out, ext, if_exists, plan, stems, sources, results, unfinished };
         names.give_out();
         names
     }
@@ -252,8 +272,48 @@ impl<'a> Names<'a> {
         plan.places[i] = Place::Save(self.next_free(i, name, goal));
     }
 
-    /// What to do about the file that is at `to`, where picture `i` should go.
-    fn taken(&self, i: usize, to: &Path) -> Taken {
+    /// The number behind picture `i`'s name in those of its pages: 1, but where another
+    /// one of this run has that name. What is in the folder doesn't count.
+    fn stem(&self, i: usize) -> u32 {
+        let stems = self.stems.get_or_init(|| {
+            let plan = lock(&self.plan);
+            let mut given = HashSet::new();
+            let mut stems: Vec<u32> = plan.names.iter().map(|name| given.insert((&name.goal, name.plain.clone())) as u32).collect();
+            let mut last = HashMap::new();
+            for (i, name) in plan.names.iter().enumerate().filter(|(i, _)| stems[*i] == 0).collect::<Vec<_>>() {
+                let n = last.entry((&name.goal, &name.plain)).or_insert(1);
+                while stems[i] == 0 {
+                    *n += 1;
+                    if given.insert((&name.goal, fold(&numbered(&self.pictures[i].path, *n, self.ext)))) {
+                        stems[i] = *n;
+                    }
+                }
+            }
+            stems
+        });
+        stems[i]
+    }
+
+    /// Where page `page` of picture `i` goes, its `n`th name. One that is another
+    /// picture's by the plan is left to that; two pages may still want the same
+    /// (`a.tif`'s first, `a-001.tif` having a second...), and `put` sees to it.
+    pub fn page(&self, i: usize, page: Page, n: u32) -> PathBuf {
+        let of = self.path(i, self.stem(i));
+        let plan = lock(&self.plan);
+        let given = &plan.goals[&plan.names[i].goal].given;
+        let names = (1..).map(|n| ending(&of, Some(page), n, self.ext));
+        let name = names.filter(|name| !given.contains(&fold(name))).nth(n as usize - 1);
+        of.with_file_name(name.expect("there is always another"))
+    }
+
+    /// Whether page `page` of picture `i` needn't be converted: a file is there, and stays.
+    pub fn page_is_there(&self, i: usize, page: Page) -> bool {
+        let to = self.page(i, page, 1);
+        self.if_exists == IfExists::Skip && is_there(&to) && self.taken(i, &to, true) == Taken::Leave
+    }
+
+    /// What to do about the file that is at `to`, where picture `i` should go, or a page of it.
+    fn taken(&self, i: usize, to: &Path, page: bool) -> Taken {
         let at = files::file_id(to);
         let ours = || {
             let saved = at.and_then(|at| lock(&self.results).get(&at).cloned());
@@ -265,7 +325,7 @@ impl<'a> Names<'a> {
             IfExists::Skip => Taken::Leave,
             IfExists::Replace => {
                 let sources = self.sources.get_or_init(|| self.pictures.iter().filter_map(|p| files::file_id(&p.path)).collect());
-                let others = at.is_some_and(|at| sources.contains(&at) && files::file_id(&self.pictures[i].path) != Some(at));
+                let others = at.is_some_and(|at| sources.contains(&at) && (page || files::file_id(&self.pictures[i].path) != Some(at)));
                 if others { Taken::Next } else { Taken::Replace }
             }
         }
@@ -281,7 +341,7 @@ impl<'a> Names<'a> {
             if self.if_exists == IfExists::Rename || !is_there(to) {
                 return Ok(place);
             }
-            match self.taken(i, to) {
+            match self.taken(i, to, false) {
                 Taken::Next => self.renumber(i),
                 Taken::Leave => return Ok(Place::Taken(to.into())),
                 Taken::Replace => return target::check_there(to, None).map(|()| place),
@@ -289,15 +349,16 @@ impl<'a> Names<'a> {
         }
     }
 
-    /// Put the finished file `part` of picture `i` in its place, and say which it
-    /// was: `Taken` if a file is there that stays. (The part is gone then, as
-    /// after an error.)
-    pub fn put(&self, i: usize, part: &Path) -> Result<Place, Error> {
+    /// Put the finished file `part` of picture `i`, or of its page `page`, in its
+    /// place, and say which it was: `Taken` if a file is there that stays. (The part
+    /// is gone then, as after an error.)
+    pub fn put(&self, i: usize, page: Option<Page>, part: &Path) -> Result<Place, Error> {
         // (Known before it is in place, so that no other picture takes it for a
         // stranger's file.)
         let id = if self.if_exists == IfExists::Rename { None } else { files::file_id(part) };
+        let mut n = 1;
         loop {
-            let place = self.place(i);
+            let place = page.map_or_else(|| self.place(i), |page| Place::Save(self.page(i, page, n)));
             let to = place.path();
             self.saved(id, to);
             if target::put_new(part, to)? {
@@ -307,7 +368,8 @@ impl<'a> Names<'a> {
             // (One at a time: the file looked at must still be that when it is replaced.)
             static ONE: Mutex<()> = Mutex::new(());
             let _one = lock(&ONE);
-            match self.taken(i, to) {
+            match self.taken(i, to, page.is_some()) {
+                Taken::Next if page.is_some() => n += 1,
                 Taken::Next => self.renumber(i),
                 Taken::Leave => {
                     let _ = files::remove(part);
@@ -409,7 +471,7 @@ mod tests {
             let put = |i: usize, names: &Names| {
                 let part = target::part_path(&out.join("x"));
                 std::fs::write(&part, format!("new {i}")).unwrap();
-                let place = names.put(i, &part).unwrap();
+                let place = names.put(i, None, &part).unwrap();
                 assert!(!part.exists());
                 told(&place, &out)
             };

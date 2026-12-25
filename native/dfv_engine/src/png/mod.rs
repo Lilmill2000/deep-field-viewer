@@ -32,9 +32,10 @@ use crate::budget::Budget;
 use crate::error::Error;
 use crate::mapped::Mapped;
 use crate::messages;
+use crate::room;
 use crate::sink::{RowSink, Upright};
 use crate::sniff::Kind;
-use crate::store::{Fill, Header, Outcome, Plan, Store};
+use crate::store::{Beside, Fill, Header, Outcome, Plan, Store};
 use crate::text::round4;
 use crate::work::panic_error;
 use crate::{sane_ppi, BAND, PAGE};
@@ -136,7 +137,15 @@ fn unpack_error(n: usize) -> Error {
 pub fn inflate_iccp(payload: &[u8]) -> Option<Vec<u8>> {
     let nul = payload.iter().position(|&b| b == 0)?;
     let stream = payload.get(nul + 2..).unwrap_or(&[]);
-    api::inflate_zlib(stream, PNG_ICC_MAX).ok()
+    inflated(stream)
+}
+
+/// A profile's zlib stream to bytes; None when it is damaged or unpacks to too much.
+fn inflated(stream: &[u8]) -> Option<Vec<u8>> {
+    match api::inflate_zlib(stream, PNG_ICC_MAX) {
+        Err(e) if e.code == dfv_core::ERR_MEMORY => room::or_left_out(Err(Error::memory(messages::NO_MEMORY_TO_READ))),
+        icc => icc.ok(),
+    }
 }
 
 /// `formats.read_png_slabs` on the file's bytes: Ok(None) where Python
@@ -417,8 +426,8 @@ pub fn libpng_icc(data: &[u8], iccp: &[Iccp], colour: bool) -> Option<Vec<u8>> {
         if keyword == 0 || payload.get(keyword + 1) != Some(&0) {
             return None;
         }
-        let icc = api::inflate_zlib(payload.get(keyword + 2..)?, PNG_ICC_MAX).ok()?;
-        crate::colour::libpng_iccp(&icc, colour).map(<[u8]>::to_vec)
+        let icc = inflated(payload.get(keyword + 2..)?)?;
+        crate::colour::libpng_iccp(&icc, colour).map(room::profile)
     })
 }
 
@@ -514,7 +523,7 @@ pub(crate) fn plan_any_png(path: &Path, kind: Kind, budget: Budget) -> Result<Op
         apng::Reader::Libvips { .. } => None,
     };
     if let Some(drop) = drop {
-        data = Arc::new(Mapped::from_vec(apng::without(&data, &drop)));
+        data = Arc::new(Mapped::from_vec(apng::without(&data, &drop)?));
     }
     let refuse = matches!(reader, apng::Reader::Libvips { cut: true })
         .then(|| messages::damaged_said("vipspng: libpng read error"));
@@ -545,6 +554,7 @@ pub(crate) fn plan_any_png(path: &Path, kind: Kind, budget: Budget) -> Result<Op
     header.more = if refuse.is_none() { rich::more(&data) } else { None };
     header.alpha = header.more.is_some_and(|m| m.alpha);
     header.moves = refuse.is_none() && before.frames > 1 && frames::moves(&data);
+    header.apart = (before.frames > 0 && apng::still_apart(&data)).then_some(if header.moves { Beside::Still } else { Beside::Film });
     header.band_h = BAND;
     let quiet = kind == Kind::Apng && !matches!(reader, apng::Reader::Libvips { .. });
     match reader {

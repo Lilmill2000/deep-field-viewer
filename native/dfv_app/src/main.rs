@@ -15,6 +15,7 @@
 
 mod args;
 mod batch;
+mod book;
 mod cmd_convert;
 mod cmd_decode;
 mod cmd_formats;
@@ -40,10 +41,16 @@ use std::io::Write;
 use args::Command;
 use dfv_engine::Budget;
 
-/// Linux and macOS never refuse memory by themselves (PHASE6_DESIGN 3).
-#[cfg(unix)]
+/// Memory that isn't there: large requests are refused, small ones never (PHASE6_DESIGN 3).
+/// (The unit tests on Linux and macOS have the one of dfv_engine/tests/common/job_linux.rs, which asks this one.)
+#[cfg(any(windows, not(test)))]
 #[global_allocator]
 static ALLOC: dfv_engine::sys::alloc::Alloc = dfv_engine::sys::alloc::Alloc;
+
+#[cfg(target_os = "linux")]
+#[used]
+#[link_section = ".init_array"]
+static BEFORE_RUST: extern "C" fn() = dfv_engine::sys::before_rust;
 
 pub const EXIT_DONE: i32 = 0;
 pub const EXIT_FAILED: i32 = 1;
@@ -107,8 +114,10 @@ fn view(path: Option<std::ffi::OsString>) -> i32 {
 }
 
 fn main() {
-    #[cfg(unix)]
-    dfv_engine::sys::guard();
+    if !dfv_engine::sys::guard() {
+        tell(dfv_engine::messages::NO_MEMORY_START);
+        std::process::exit(EXIT_FAILED);
+    }
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if let Some(Command::View(path)) = args::viewer(&args) {
         std::process::exit(view(path));

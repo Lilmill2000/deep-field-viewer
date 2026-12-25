@@ -2,9 +2,9 @@
 //! engine.
 //!
 //! - Every `wic_` fixture `tests/fixtures/make.py` writes (`make_wic_t17`),
-//!   opened and loaded through `Store`: camera RAW (TIFFs a camera's name or
-//!   tags keep from being plain TIFFs, which Windows' TIFF codec reads) and
-//!   JPEG XR (P5-8: every layout, `rare/jxr.rs`) must give exactly Python's
+//!   opened and loaded through `Store`: JPEG XR (P5-8: every layout, `rare/jxr.rs`)
+//!   and, in `raw_by_windows.rs` and `raw_makers.rs`, the TIFFs a camera's name or
+//!   tags keep from being plain TIFFs (P6-F10b) must give exactly Python's
 //!   pixels and facts; what Windows can't read gets Python's words
 //!   (`_unreadable("heif")`, PHASE5_DESIGN 4.2 and 6.1 row 12), and a picture
 //!   over the memory, Python's TooBig (6.1 row 6).
@@ -28,32 +28,6 @@ use common::fixture::{self, Want};
 use common::{sha256, Json, Parser};
 use dfv_engine::small::wic;
 use dfv_engine::{messages, Budget, ErrorKind, Kind, Store};
-
-fn every(prefix: &str, kind: Kind, must: &[&str]) {
-    let list = fixture::named(&[prefix]);
-    assert_eq!(list.len(), must.len(), "{prefix}: {:?}", list.iter().map(|l| &l.0).collect::<Vec<_>>());
-    for (name, e) in &list {
-        assert!(must.contains(&name.as_str()), "{name} is not in the list");
-        assert!(e.at("how").str().is_some_and(|h| h.ends_with("via Windows codecs")), "{name}: {:?}", e.at("how"));
-    }
-    let read = fixture::check_all(&list, kind, |_| Want::Python { tolerance: 0 });
-    assert_eq!(read.len(), list.len());
-}
-
-#[test]
-fn every_camera_raw_fixture() {
-    every(
-        "wic_raw_",
-        Kind::Raw,
-        &[
-            "wic_raw_rgb.dng", "wic_raw_rgb.cr2", "wic_raw_grey.dng", "wic_raw_rgba.dng", "wic_raw_assoc.dng",
-            "wic_raw_rgb16.dng", "wic_raw_grey16.dng", "wic_raw_bilevel.dng", "wic_raw_palette.dng",
-            "wic_raw_subifd.nef", "wic_raw_odd.arw", "wic_raw_cut.dng",
-            // All black, or nearly: Python takes the RGBA Windows makes of the inks for inks (`wic_pixels`).
-            "wic_raw_cmyk.dng", "wic_raw_cmyka.dng",
-        ],
-    );
-}
 
 #[test]
 fn every_jpeg_xr_fixture() {
@@ -135,13 +109,12 @@ fn heic_words_name_the_missing_extensions() {
 fn too_big_for_the_memory_is_pythons_too_big() {
     // 53 x 37 pixels at 3 bytes are 5,883 bytes; 60% of 5,000 is 3,000.
     let tight = Budget { ram: 5_000, workers: 2 };
-    for (name, kind) in [("wic_raw_rgb.dng", "camera RAW"), ("wic_jxr_rgb.jxr", "JPEG XR")] {
-        let e = Store::open(&fixture::dir().join(name), tight).err().unwrap_or_else(|| panic!("{name} opened"));
-        assert_eq!(e.kind, ErrorKind::TooBig, "{name}: {e:?}");
-        assert!(e.final_, "{name}: {e:?}");
-        assert_eq!(e.reason, messages::check_need(kind, 53, 37, 5883.0, 3000.0), "{name}");
-        assert!(Store::open(&fixture::dir().join(name), fixture::PLENTY).is_ok(), "{name}");
-    }
+    let path = fixture::dir().join("wic_jxr_rgb.jxr");
+    let e = Store::open(&path, tight).err().expect("refused");
+    assert_eq!(e.kind, ErrorKind::TooBig, "{e:?}");
+    assert!(e.final_, "{e:?}");
+    assert_eq!(e.reason, messages::check_need("JPEG XR", 53, 37, 5883.0, 3000.0));
+    assert!(Store::open(&path, fixture::PLENTY).is_ok());
 }
 
 /// The layouts `wic::target` must follow: one file of each.

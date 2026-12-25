@@ -34,6 +34,7 @@
 
 use std::io::Cursor;
 
+pub use crate::lossless::{Parts, Spot};
 use crate::decoder::DecodingError;
 use crate::extended::FilteringMethod;
 use crate::lossless::LosslessDecoder;
@@ -246,6 +247,16 @@ pub struct Parser<'a> {
     /// The row's segments and skip flags, from the first pass over it.
     row_seg: Vec<u8>,
     row_skip: Vec<bool>,
+    mb_y: usize,
+}
+
+/// How far a `Parser` has come.
+#[derive(Clone)]
+pub struct Place {
+    /// Of the first partition's reader, then the others'.
+    readers: Vec<(u64, u32, i32, usize, bool)>,
+    intra_t: Vec<u8>,
+    nz_top: Vec<(u8, u8)>,
     mb_y: usize,
 }
 
@@ -488,6 +499,22 @@ impl<'a> Parser<'a> {
             row_skip: vec![false; mb_w],
             mb_y: 0,
         })
+    }
+
+    /// How far it has come: all that its next rows need of those before.
+    pub fn place(&self) -> Place {
+        let at = |r: &BoolReader| (r.value, r.range, r.bits, r.pos, r.eof);
+        let readers = std::iter::once(&self.br).chain(&self.parts).map(at).collect();
+        Place { readers, intra_t: self.intra_t.clone(), nz_top: self.nz_top.clone(), mb_y: self.mb_y }
+    }
+
+    /// Go on from a place that another parser of the same data stood at.
+    pub fn go_to(&mut self, to: &Place) {
+        for (r, &at) in std::iter::once(&mut self.br).chain(&mut self.parts).zip(&to.readers) {
+            (r.value, r.range, r.bits, r.pos, r.eof) = at;
+        }
+        (self.intra_t, self.nz_top) = (to.intra_t.clone(), to.nz_top.clone());
+        self.mb_y = to.mb_y;
     }
 
     /// The next macroblock row (libwebp's `ParseFrame` for one row): its
@@ -1882,71 +1909,98 @@ pub fn chroma_rows(y: usize, height: usize) -> (usize, Option<usize>) {
 // The other bitstreams, whole, for the engine's still pictures and first
 // frames (this crate's own decoders).
 
-/// A `VP8L` payload decoded to RGBA (`4 * width * height` bytes).
+/// A `VP8L` payload decoded to RGBA (`4 * width * height` bytes), all of it at once:
+/// quicker than by `Parts` into memory that is there already.
 pub fn decode_lossless(data: &[u8], width: u32, height: u32, rgba: &mut [u8]) -> Result<(), DecodingError> {
-    let mut d = LosslessDecoder::new(Cursor::new(data));
-    d.decode_frame(width, height, false, rgba)
+    LosslessDecoder::new(Cursor::new(data)).decode_frame(width, height, false, rgba)
 }
 
-/// Whether an `ALPH` payload holds the plane as it is. If not, it is a lossless
-/// picture, which needs 4 bytes a pixel to be decoded in.
-pub fn alpha_is_plain(data: &[u8]) -> bool {
-    data.first().is_some_and(|head| head & 3 == 0)
+/// An `ALPH` payload: one alpha byte a pixel, a few rows at a time.
+pub struct Opacity {
+    /// None: the plane as it is.
+    packed: Option<Parts>,
+    method: FilteringMethod,
+    width: usize,
 }
 
-/// `a` made to hold at least `n` bytes, whatever they are.
-fn at_least(a: &mut Vec<u8>, n: usize) -> Result<(), DecodingError> {
-    if a.len() < n {
-        *a = Vec::new();
-        a.try_reserve_exact(n).map_err(|_| DecodingError::MemoryLimitExceeded)?;
-        a.resize(n, 0);
+/// How far an `Opacity` is read.
+pub struct OpacitySpot {
+    packed: Option<Spot>,
+    pub row: usize,
+}
+
+impl OpacitySpot {
+    pub fn copy(&self) -> Result<OpacitySpot, DecodingError> {
+        Ok(OpacitySpot { packed: self.packed.as_ref().map(Spot::copy).transpose()?, row: self.row })
     }
-    Ok(())
 }
 
-/// An `ALPH` payload decoded to one alpha byte a pixel, its filtering undone,
-/// into the first `width * height` bytes of `a`, which grows to what the decoding
-/// takes (`alpha_is_plain`). As libwebp's `ALPHInit`, the reserved bits must be 0.
-pub fn decode_alpha(data: &[u8], width: u32, height: u32, a: &mut Vec<u8>) -> Result<(), DecodingError> {
-    let (&head, rest) = data.split_first().ok_or(DecodingError::InvalidChunkSize)?;
-    if head >> 5 != 0 {
-        return Err(DecodingError::InvalidAlphaPreprocessing);
+impl Opacity {
+    /// As libwebp's `ALPHInit`, the reserved bits must be 0.
+    pub fn new(data: &[u8], width: u32, height: u32) -> Result<Opacity, DecodingError> {
+        let (&head, rest) = data.split_first().ok_or(DecodingError::InvalidChunkSize)?;
+        if head >> 5 != 0 {
+            return Err(DecodingError::InvalidAlphaPreprocessing);
+        }
+        let packed = match head & 3 {
+            0 if rest.len() < width as usize * height as usize => return Err(DecodingError::InvalidChunkSize),
+            0 => None,
+            1 => Some(Parts::new(rest, width, height, true)?),
+            _ => return Err(DecodingError::InvalidCompressionMethod),
+        };
+        let method = match (head >> 2) & 3 {
+            0 => FilteringMethod::None,
+            1 => FilteringMethod::Horizontal,
+            2 => FilteringMethod::Vertical,
+            _ => FilteringMethod::Gradient,
+        };
+        Ok(Opacity { packed, method, width: width as usize })
     }
-    let n = width as usize * height as usize;
-    match head & 3 {
-        0 => {
-            let plane = rest.get(..n).ok_or(DecodingError::InvalidChunkSize)?;
-            if a.len() < n {
-                // (Not zeroed first: a still picture's plane is new.)
-                *a = Vec::new();
-                a.try_reserve_exact(n).map_err(|_| DecodingError::MemoryLimitExceeded)?;
-                a.extend_from_slice(plane);
-            } else {
-                a[..n].copy_from_slice(plane);
+
+    /// Before the first row.
+    pub fn start(&self) -> OpacitySpot {
+        OpacitySpot { packed: self.packed.as_ref().map(Parts::start), row: 0 }
+    }
+
+    /// The rows from where `at` stands up to `to` into `out`, their filtering undone.
+    /// Unless they are the first, `out` begins with the row before them. False if
+    /// `going_on` said so. `data` is `new`'s.
+    pub fn rows(
+        &self,
+        data: &[u8],
+        at: &mut OpacitySpot,
+        to: usize,
+        out: &mut [u8],
+        going_on: &dyn Fn() -> bool,
+    ) -> Result<bool, DecodingError> {
+        let (w, first) = (self.width, at.row);
+        let above = usize::from(first > 0);
+        let mut done = |y: usize, n: usize, put: &dyn Fn(&mut [u8])| {
+            let from = (y - first + above) * w;
+            put(&mut out[from..from + n * w]);
+            unfilter(&mut out[from - if y > 0 { w } else { 0 }..from + n * w], w, self.method, y == 0);
+            going_on()
+        };
+        at.row = to;
+        match (&self.packed, &mut at.packed) {
+            (Some(parts), Some(spot)) => parts.rows(&data[1..], spot, to, &mut |y, rows| {
+                done(y, rows.len() / 4 / w, &|to| to.iter_mut().zip(rows.chunks_exact(4)).for_each(|(a, p)| *a = p[1]))
+            }),
+            _ => {
+                let plane = &data[1..];
+                Ok((first..to).step_by(64).all(|y| {
+                    let n = (to - y).min(64);
+                    done(y, n, &|to| to.copy_from_slice(&plane[y * w..(y + n) * w]))
+                }))
             }
         }
-        1 => {
-            at_least(a, 4 * n)?;
-            LosslessDecoder::new(Cursor::new(rest)).decode_frame(width, height, true, &mut a[..4 * n])?;
-            for i in 0..n {
-                a[i] = a[4 * i + 1];
-            }
-        }
-        _ => return Err(DecodingError::InvalidCompressionMethod),
     }
-    let method = match (head >> 2) & 3 {
-        0 => FilteringMethod::None,
-        1 => FilteringMethod::Horizontal,
-        2 => FilteringMethod::Vertical,
-        _ => FilteringMethod::Gradient,
-    };
-    unfilter(&mut a[..n], width as usize, method);
-    Ok(())
 }
 
 /// Undo an alpha plane's filtering (rows of `w`): the first row counts from
-/// the left, the first column from above.
-fn unfilter(a: &mut [u8], w: usize, method: FilteringMethod) {
+/// the left, the first column from above. Unless it `begins` here, the first
+/// row is one that is done.
+fn unfilter(a: &mut [u8], w: usize, method: FilteringMethod, begins: bool) {
     fn from_left(row: &mut [u8]) {
         let mut left = 0u8;
         for v in row {
@@ -1957,7 +2011,9 @@ fn unfilter(a: &mut [u8], w: usize, method: FilteringMethod) {
     if matches!(method, FilteringMethod::None) || w == 0 {
         return;
     }
-    from_left(&mut a[..w]);
+    if begins {
+        from_left(&mut a[..w]);
+    }
     for at in (w..a.len()).step_by(w) {
         let (above, row) = a.split_at_mut(at);
         let (above, row) = (&above[at - w..], &mut row[..w]);

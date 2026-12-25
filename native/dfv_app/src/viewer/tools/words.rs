@@ -3,7 +3,7 @@
 //! `tables/make.py` takes from the Python program itself.
 
 use dfv_engine::export::formats::SaveFormat;
-use dfv_engine::export::Saved;
+use dfv_engine::export::{Lost, Saved};
 use dfv_engine::text::thousands;
 
 use crate::cmd_info::py_g;
@@ -239,6 +239,10 @@ pub fn convert_many(n: usize) -> String {
     format!("Convert {} picture{}", thousands(n as i128), if n == 1 { "" } else { "s" })
 }
 pub const STOP_MANY: &str = "Stop";
+/// Neither in their folder nor in Pictures can anything be saved; and the title of the
+/// dialog it opens.
+pub const CHOOSE_FOLDER: &str = "Choose a folder\u{2026}";
+pub const FOLDER_TITLE: &str = "Folder for the converted pictures";
 pub const OK: &str = "OK";
 
 /// How many names of the pictures are listed.
@@ -316,12 +320,25 @@ pub fn options_title(format: &SaveFormat) -> String {
     format!("Save as {}", format.name())
 }
 
-pub fn options(name: &str, (w, h): (u32, u32), bits: u8) -> String {
-    let depth = match bits {
-        0..=8 => String::new(),
-        _ => format!("\nThe {bits}-bit original is saved with 8 bits per channel."),
+/// `lost`: what the format doesn't keep (`export::loses`), of which the bits are told, and
+/// that one of two pictures is left out.
+pub fn options(name: &str, (w, h): (u32, u32), lost: &[Lost]) -> String {
+    let bits = |l: &&Lost| matches!(l, Lost::Bits(_) | Lost::Depth(..) | Lost::Floats(_) | Lost::Scaled(_) | Lost::Shared(_));
+    let other = |l: &&Lost| matches!(l, Lost::Still | Lost::Film);
+    let told = lost.iter().find(bits).into_iter().chain(lost.iter().find(other));
+    let told = told.map(|l| format!("\n{}", l.words())).collect::<String>();
+    format!("{name}\n{}{told}", pixels(w, h))
+}
+
+/// Behind the words for a file that is saved: which of two pictures it lacks. (What
+/// else is lost was told before; not every way to save tells it.)
+pub fn left_out(lost: &[Lost]) -> String {
+    let of = |l: &Lost| match l {
+        Lost::Still => Some("  \u{b7}  without the still picture beside the animation"),
+        Lost::Film => Some("  \u{b7}  without the animation beside the picture"),
+        _ => None,
     };
-    format!("{name}\n{}{depth}", pixels(w, h))
+    lost.iter().filter_map(of).collect()
 }
 
 pub const LOSSLESS_EXACT: &str = "Lossless (every pixel exact, bigger file)";
@@ -420,6 +437,9 @@ pub fn previewing(format: &SaveFormat) -> String {
 pub fn preview_ready(what: &str) -> String {
     format!("Preview ready: {what}.")
 }
+
+/// In front of what is said of an animation's preview.
+pub const FIRST_OF_FILM: &str = "This is the first frame, by itself; the saved file has all of them.  ";
 
 pub const PREVIEW_CANCELLED: &str = "Preview cancelled.";
 /// It failed; a box says why (`preview_failed`).
@@ -545,6 +565,7 @@ mod tests {
             from_ram: true,
             format: tiff.label,
             lost: Vec::new(),
+            pictures: 1,
             phases: Phases::default(),
         };
         let big = 2u64 << 30;
@@ -557,8 +578,8 @@ mod tests {
             ("export title", EXPORT_TITLE.into()),
             ("export filter", filter(tiff)),
             ("save as title", SAVE_AS_TITLE.into()),
-            ("options", options("new.webp", size, 8)),
-            ("options", options("new.webp", size, 16)),
+            ("options", options("new.webp", size, &[])),
+            ("options", options("new.webp", size, &[Lost::Transparency, Lost::Bits(16)])),
             ("options title", options_title(webp)),
             ("options lossless", LOSSLESS_EXACT.into()),
             ("options button", SAVE.into()),
@@ -605,6 +626,15 @@ mod tests {
         // (1.1.0 was for Windows only, and says so.)
         let theirs: Vec<_> = theirs.map(|(what, text)| (what, text.replace("Windows couldn't", &format!("{SYSTEM} couldn't")))).collect();
         assert_eq!(ours, theirs);
+    }
+
+    /// Which of two pictures is left out is told in the box that asks, and once it is saved.
+    #[test]
+    fn what_is_beside_is_told() {
+        let of = |lost: &[Lost]| (options("a.webp", (5, 4), lost).lines().count(), left_out(lost));
+        assert_eq!(of(&[Lost::Transparency]), (2, String::new()));
+        assert_eq!(of(&[Lost::Bits(16), Lost::Still]), (4, "  \u{b7}  without the still picture beside the animation".into()));
+        assert_eq!(of(&[Lost::Film]), (3, "  \u{b7}  without the animation beside the picture".into()));
     }
 
     #[test]

@@ -15,6 +15,7 @@ use super::quant::{each, lock, Ended, Progress, STRENGTH};
 use super::{io_refusal, Out, Page};
 use crate::error::Error;
 use crate::export::{cancelled, Refusal};
+use crate::room::{collected, filled};
 
 /// Rows that one task draws, and columns it draws of them at a time.
 const ROWS: usize = 16;
@@ -94,7 +95,7 @@ fn draw(page: &Page, p: &Picture, take: &mut dyn FnMut(&mut [u8]) -> Result<(), 
         // (As words, so that a tile's bits are put in at once. Every tile of a
         // row begins where the one before it ended.)
         let words = w.div_ceil(64) + 1;
-        let bits: Vec<AtomicU64> = (0..rows * words).map(|_| AtomicU64::new(0)).collect();
+        let bits = collected(rows * words, (0..rows * words).map(|_| AtomicU64::new(0))).map_err(Refusal::Words)?;
         let far: Vec<Progress> = (0..rows.div_ceil(ROWS)).map(|_| Progress::default()).collect();
         each(far.len(), page.threads, page.cancel, &|t| {
             let ended = Ended(&far[t]);
@@ -130,7 +131,7 @@ fn draw(page: &Page, p: &Picture, take: &mut dyn FnMut(&mut [u8]) -> Result<(), 
             (page.rows_done)(*drawn);
             Ok(())
         })?;
-        let mut packed = vec![0; rows * row];
+        let mut packed = filled(rows * row).map_err(Refusal::Words)?;
         for (row, bits) in packed.chunks_exact_mut(row).zip(bits.chunks_exact(words)) {
             for (to, from) in row.chunks_mut(8).zip(bits) {
                 to.copy_from_slice(&from.load(Relaxed).to_le_bytes()[..to.len()]);

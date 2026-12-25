@@ -40,10 +40,10 @@ use dfv_engine::budget::usable_cpus;
 use dfv_engine::error::{plain_words, Doing, Error};
 use dfv_engine::export::formats::{check_size, format_for_path, SaveFormat};
 use dfv_engine::export::target::same_file;
-use dfv_engine::export::{self, Colour, NotYet, Refusal, Request, Saved};
+use dfv_engine::export::{self, anim, loses, Colour, NotYet, Refusal, Request, Saved};
 use dfv_engine::meta::Remove;
 use dfv_engine::paths::{dirname, short_path};
-use dfv_engine::{sys, work, Frame, Store};
+use dfv_engine::{sys, work, Budget, Frame, Store};
 
 use super::close::{self, Choice};
 use super::cropbox::CropBox;
@@ -247,7 +247,13 @@ fn make(win: Win, job: Job, room: Option<Room>, shared: &Arc<Shared>) -> End {
     })));
     // (Till the new file is in its place.)
     let _off = ahead.and_then(|a| a.let_go(&out, &|| shared.cancel.load(Ordering::Acquire) != 0));
-    match export::export(&store, &frame, &req, &out, &shared.cancel) {
+    // (One that moves is saved whole, where the format has animation.)
+    let saved = match anim::moving(&store, req.fmt.key, &out, Budget::now()) {
+        Ok(Some(mut frames)) => anim::export_many(anim::Source::Frames(&store, &mut *frames), &|_| Ok(req.clone()), &out, &shared.cancel),
+        Ok(None) => export::export(&store, &frame, &req, &out, &shared.cancel),
+        Err(e) => Err(Refusal::Load(e)),
+    };
+    match saved {
         Ok(saved) => End::Saved(saved),
         Err(refusal) => End::Refused(refusal),
     }
@@ -584,7 +590,7 @@ impl Saver {
             model.save_as = format;
             return self.start(plan, Some(self.room), desk);
         }
-        let summary = words::options(&plan.name(), plan.size, plan.job.store.header().bits);
+        let summary = words::options(&plan.name(), plan.size, &loses(plan.job.store.header(), format, plan.job.req.eight_bits));
         let dialog = options::dialog(format, &summary, model.quality(format), self.host);
         let dialog = Rc::new(RefCell::new(dialog));
         self.outside(Dialog::open(&dialog), Asked::Step, desk);
@@ -665,7 +671,11 @@ impl Saver {
         }
         match end {
             End::Saved(saved) => {
-                desk.say(Some(words::saved(&name, &saved, plan.print)));
+                let several = match saved.pictures {
+                    1 => super::pages::one_saved(&plan.job.store),
+                    n => crate::words::with_several(n, true),
+                };
+                desk.say(Some(words::saved(&name, &saved, plan.print) + &several + &words::left_out(&saved.lost)));
                 self.result = Some(whole(&plan.job.out));
                 self.shown = Progress::Percent(100);
                 self.question.iter().for_each(|q| close::saved(&mut q.borrow_mut(), &name));

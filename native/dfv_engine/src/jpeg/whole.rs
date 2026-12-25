@@ -188,7 +188,7 @@ pub(crate) fn prepare(mut header: Header, data: Arc<Mapped>, jpeg: &JpegHeader) 
     header.width = w;
     header.height = h;
     header.turn = facts.turn;
-    header.icc = facts.icc.clone();
+    header.icc = facts.icc.as_deref().map(crate::room::profile);
     header.ppi = facts.ppi;
     header.bits = 8;
     header.grey = frame.bands == 1;

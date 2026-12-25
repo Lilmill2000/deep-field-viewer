@@ -52,10 +52,14 @@ struct Platform {
 
 /// mfplat.dll's functions (and ole32.dll's `CoTaskMemFree`), loaded the
 /// first time they are wanted. A PC without Media Foundation (an "N"
-/// edition of Windows) has no mfplat.dll.
+/// edition of Windows) has no mfplat.dll. (That it couldn't be loaded isn't kept:
+/// it may have been for want of memory.)
 fn platform() -> Result<&'static Platform, Failed> {
-    static MF: OnceLock<Result<Platform, String>> = OnceLock::new();
-    MF.get_or_init(|| unsafe {
+    static MF: OnceLock<Platform> = OnceLock::new();
+    if let Some(mf) = MF.get() {
+        return Ok(mf);
+    }
+    let load = || unsafe {
         type Any = unsafe extern "system" fn() -> isize;
         let (mf, ole) = (system_dll("mfplat.dll")?, system_dll("ole32.dll")?);
         let get = |lib, f: &[u8]| {
@@ -70,9 +74,9 @@ fn platform() -> Result<&'static Platform, Failed> {
             enumerate: std::mem::transmute::<Any, EnumEx>(get(mf, b"MFTEnumEx\0")?),
             free: std::mem::transmute::<Any, TaskMemFree>(get(ole, b"CoTaskMemFree\0")?),
         })
-    })
-    .as_ref()
-    .map_err(|e| Failed::NoCom(e.clone()))
+    };
+    let mf = load().map_err(Failed::NoCom)?;
+    Ok(MF.get_or_init(|| mf))
 }
 
 /// `CODECAPI_AVDecNumWorkerThreads`: a decoder's threads of its own.
@@ -294,7 +298,8 @@ impl Decoder<'_> {
     /// # Safety
     /// As [`Session::decoder`].
     pub unsafe fn give(&mut self, head: &[u8], nals: &[&[u8]], take: &mut Take) -> Result<(), Failed> {
-        let mut parts = Vec::with_capacity(1 + 2 * nals.len());
+        let mut parts = Vec::new();
+        parts.try_reserve_exact(1 + 2 * nals.len()).map_err(|_| Failed::Memory)?;
         parts.push(head);
         nals.iter().for_each(|n| parts.extend([&[0u8, 0, 0, 1][..], n]));
         // (Told to give each picture at once, it gives none of several slices: it

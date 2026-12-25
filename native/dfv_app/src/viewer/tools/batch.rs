@@ -13,7 +13,8 @@
 //! - They are saved in the folder "Converted" beside what was dropped first. A file that
 //!   is there already stays (`--if-exists rename`), so no source is ever written over.
 //! - If nothing can be saved there (a write-protected card), the pictures are offered
-//!   again with why, to be saved in "Converted" in the user's own Pictures folder.
+//!   again with why, to be saved in "Converted" in the user's own Pictures folder. If
+//!   that is no good either, the button lets the user choose a folder.
 //! - The whole pictures are converted: a crop box is that of one picture, and stays its.
 //! - The viewer goes on meanwhile: nothing here is `busy`. The panel may be closed.
 //! - Nothing of this is there, no thread and no timer, before files are dropped.
@@ -40,10 +41,11 @@ use super::slot::{Desk, Progress, Told};
 use super::words;
 use crate::args::{Colour, Convert, Subsampling};
 use crate::batch::{work, IfExists, Sum};
+use crate::console;
 use crate::find::{find, Folder, Found, Left};
 use crate::names::Names;
 use crate::trace::memory_now;
-use crate::viewer::os::{self, Ask, Buttons, Msg, Win};
+use crate::viewer::os::{self, Answer, Ask, Buttons, Msg, Win};
 use crate::viewer::ui::host::Host;
 use crate::viewer::ui::Tree;
 use crate::viewer::words::APP_NAME;
@@ -134,6 +136,10 @@ struct Offer {
     out: PathBuf,
     /// The folder that was tried before, and why nothing can be saved there.
     refused: Option<String>,
+    /// None is left to offer: the user is to choose one. True: the dialog is open.
+    choose: Option<bool>,
+    /// `out` is the user's choice.
+    chosen: bool,
 }
 
 /// They are being converted. Dropped before the end it is given up: what is saved by
@@ -196,7 +202,7 @@ impl Converting {
     }
 
     fn stopped(&self) -> bool {
-        self.shared.stop.load(Ordering::Acquire) != 0
+        console::asked(&self.shared.stop)
     }
 
     fn all(&self) -> usize {
@@ -289,7 +295,13 @@ impl Converter {
             Step::Looks(l) => Many { list: crate::words::looking(l.shared.so_far.load(Ordering::Acquire)), ..Many::default() },
             Step::Offers(o) => {
                 let n = o.found.pictures.len();
-                let (to, button) = if n > 0 { (goes(&o.out, model), words::convert_many(n)) } else { (String::new(), words::OK.into()) };
+                let (to, button) = if o.choose.is_some() {
+                    (String::new(), words::CHOOSE_FOLDER.into())
+                } else if n > 0 {
+                    (goes(&o.out, model), words::convert_many(n))
+                } else {
+                    (String::new(), words::OK.into())
+                };
                 let list = o.refused.iter().chain([&o.list]).map(|s| &**s).collect::<Vec<_>>().join("\n\n");
                 Many { list, to, button, percent: None }
             }
@@ -319,6 +331,11 @@ impl Converter {
             return;
         }
         match std::mem::take(&mut self.step) {
+            Step::Offers(offer) if offer.choose.is_some() => {
+                let folder = offer.found.pictures.first().and_then(|p| p.path.parent()).unwrap_or(&offer.out).to_path_buf();
+                desk.ask(Ask::Folder { title: words::FOLDER_TITLE.into(), folder });
+                self.step = Step::Offers(Offer { choose: Some(true), ..offer });
+            }
             Step::Offers(offer) if !offer.found.pictures.is_empty() => {
                 let to = goes(&offer.out, model);
                 self.step = match Converting::start(desk.win, offer, settings(model), model.format.ext, to) {
@@ -334,6 +351,19 @@ impl Converter {
             Step::Looks(l) => self.step = Step::Looks(l),
             Step::Offers(_) | Step::Over(_) | Step::None => {}
         }
+    }
+
+    /// What came of something outside. True: it was this one's, the folder chosen (or none).
+    pub fn told(&mut self, told: &Told) -> bool {
+        let (Step::Offers(o), Told::Answer(answer)) = (&mut self.step, told) else { return false };
+        if o.choose != Some(true) {
+            return false;
+        }
+        o.choose = Some(false);
+        if let Answer::File { path, .. } = answer {
+            (o.out, o.choose, o.chosen, self.pressed) = (path.clone(), None, true, None);
+        }
+        true
     }
 
     /// Esc, with the panel `open` or not. False: there is nothing to give up or put away.
@@ -366,7 +396,7 @@ impl Converter {
             _ => None,
         };
         if let (Some(found), Step::Looks(l)) = (found, &self.step) {
-            self.step = Step::Offers(Offer { list: listed(&found), found: Arc::new(found), out: l.out.clone(), refused: None });
+            self.step = Step::Offers(Offer { list: listed(&found), found: Arc::new(found), out: l.out.clone(), refused: None, choose: None, chosen: false });
         }
         let ended = match &self.step {
             Step::Converts(c) => lock(&c.shared.end).take(),
@@ -387,7 +417,7 @@ impl Converter {
         let mut sum = std::mem::take(&mut *lock(&c.shared.sum));
         sum.sort();
         let out = c.offer.out.to_string_lossy();
-        let mut line = crate::words::saved_many(sum.saved, &out, sum.bytes, c.began.elapsed().as_secs_f64());
+        let mut line = crate::words::saved_many(sum.saved, sum.files, sum.single, &out, sum.bytes, c.began.elapsed().as_secs_f64());
         let failed = sum.failed.len() + c.offer.found.failed.len();
         if failed > 0 {
             line += &words::many_failed(failed);
@@ -398,7 +428,7 @@ impl Converter {
         let mut list = vec![line.clone()];
         list.extend(sum.failed.iter().map(|(_, said)| said.clone()));
         list.extend(c.offer.found.failed.iter().map(|(path, why)| format!("{}:\n{why}", path.to_string_lossy())));
-        list.extend(sum.warned.iter().map(|(i, said)| {
+        list.extend(sum.stopped.iter().chain(&sum.warned).map(|(i, said)| {
             let name = c.offer.found.pictures[*i].path.file_name().unwrap_or_default().to_string_lossy();
             // (How the command line would do it.)
             let said = said.strip_suffix(crate::words::ANOTHER_PAGE).unwrap_or(said);
@@ -434,16 +464,13 @@ impl Converter {
         drop(c);
         let line = crate::words::no_folder(&short_path(&offer.out).to_string_lossy(), why);
         let second = (self.pictures)().map(|p| p.join(words::CONVERTED)).filter(|p| offer.refused.is_none() && *p != offer.out);
-        let mut text = offer.refused.iter().chain([&line]).cloned().collect::<Vec<_>>().join("\n\n");
-        self.step = match second {
-            Some(out) => {
-                text = format!("{text}\n\n{}", words::ANOTHER_FOLDER);
-                (offer.out, offer.refused) = (out, Some(line.clone()));
-                Step::Offers(offer)
-            }
-            None if open => Step::Over(text.clone()),
-            None => Step::None,
-        };
+        let refused = offer.refused.iter().chain([&line]).cloned().collect::<Vec<_>>().join("\n\n");
+        let text = format!("{refused}\n\n{}", words::ANOTHER_FOLDER);
+        offer.choose = second.is_none().then_some(false);
+        offer.out = second.unwrap_or(offer.out);
+        // (Of folders that were chosen the last one is told of, not all.)
+        offer.refused = Some(if offer.chosen { line.clone() } else { refused });
+        self.step = Step::Offers(offer);
         if self.then != Some(Choice::Stop) {
             self.unask();
         }

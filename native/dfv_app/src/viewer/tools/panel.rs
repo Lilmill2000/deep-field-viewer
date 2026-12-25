@@ -873,6 +873,10 @@ impl Tool for Panel {
                 }
                 self.tell(desk, |_| ());
             }
+            News::Elsewhere => {
+                self.host.close_list();
+                self.redraw(desk);
+            }
             News::Layout | News::Dpi => self.redraw(desk),
             News::Left | News::Lost => {
                 self.pressed = false;

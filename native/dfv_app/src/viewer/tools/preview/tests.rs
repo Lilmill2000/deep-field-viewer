@@ -375,6 +375,11 @@ impl Previewer {
         })
     }
 
+    /// The words below its views.
+    pub fn text(&self) -> String {
+        self.window.as_ref().expect("the preview's window").borrow().look.text.clone()
+    }
+
     /// The pixels on its views: before the file, and out of it.
     pub fn pixels(&self) -> [Vec<u8>; 2] {
         let w = self.window.as_ref().expect("the preview's window").borrow();
@@ -485,6 +490,7 @@ fn saved(bytes: u64, seconds: f64) -> Saved {
         from_ram: true,
         format: "",
         lost: Vec::new(),
+        pictures: 1,
         phases: Phases::default(),
     }
 }
@@ -792,7 +798,7 @@ impl Case {
 /// of the rarer formats are still to come: P6-F1.)
 fn can(case: &Case) -> bool {
     let read = |f: &str| dfv_engine::kinds::KINDS.iter().any(|k| k.ready() && k.saves.contains(&f));
-    offered().iter().any(|f| f.key == case.key) && (read(case.key) || case.key == "pdf")
+    offered().iter().any(|f| f.key == case.key) && read(case.key)
 }
 
 fn icon(case: &Case) -> bool {

@@ -26,10 +26,14 @@ impl App {
                         // of it is read, else none (as Python, whose `full` is None).
                         self.regions.have.as_ref().filter(|_| self.regions.token() == p.token).and_then(|r| r.pixel(xi, yi))
                     } else {
-                        p.frame.ready_rows(p.store.status(), yi, yi + 1).map(|row| {
+                        let of_row = p.frame.ready_rows(p.store.status(), yi, yi + 1).map(|row| {
                             let i = xi as usize * 3;
                             [row[i], row[i + 1], row[i + 2]]
-                        })
+                        });
+                        // (Zeros, where its file has been cut short.)
+                        #[cfg(unix)]
+                        let of_row = of_row.filter(|_| !dfv_engine::sys::broken(p.frame.as_ptr()));
+                        of_row
                     };
                     // With screen conversion: the colour as it is on the
                     // screen (and in a save to sRGB), then the file's own.
@@ -46,6 +50,8 @@ impl App {
         };
         self.hovers += 1;
         self.chrome.texts.pixel = text;
+        #[cfg(unix)]
+        self.look_for_loss();
     }
 
     /// The pointer moved to client (x, y) with no drag: the toolbar's hover,

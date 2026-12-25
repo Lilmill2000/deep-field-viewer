@@ -935,7 +935,7 @@ fn what_is_lost_is_said_for_every_kind_and_format() {
             turned_out.fetch_add(before.len() - lost.len(), Ordering::Relaxed);
             assert_eq!(colours.is_empty(), row.keeps.colours == extra::Colours::All || row.key == "pgm" && h.grey, "{what}");
             // And it is so: what the file has, read again.
-            if !matches!(row.key, "pdf" | "heic" | "pfm") {
+            if !matches!(row.key, "heic" | "pfm") {
                 let new = open(&out).header().clone();
                 let none = |kind: fn(&Lost) -> bool| !saved.lost.iter().any(kind);
                 let deep = none(|l| matches!(l, Lost::Bits(_)));
@@ -1252,6 +1252,51 @@ fn what_does_not_fit_the_memory_is_saved_without_and_said() {
     assert!(matches!(&refused, Err(Refusal::Words(e)) if e.kind == ErrorKind::Memory), "{refused:?}");
     assert!(!out.exists());
     assert_eq!(save(&from, &little(80 << 20, true), &out).lost, []);
+}
+
+/// However much too little it is, and whoever finds it: floats of a kind that is held as
+/// it was decoded, from its file and from the window.
+#[test]
+fn floats_that_become_8_bits_for_want_of_memory_say_so() {
+    let d = Folder::new("floats");
+    let (from, out) = (d.file("a.pfm"), d.file("out.tif"));
+    let size = (1500u32, 1000u32);
+    let mut file = b"PF\n1500 1000\n-1.0\n".to_vec();
+    file.extend((0..size.0 * size.1 * 3).flat_map(|i| ((i % 4096) as f32 / 4096.0).to_le_bytes()));
+    fs::write(&from, file).unwrap();
+    let (mut kept, mut short) = ([0; 2], [0; 2]);
+    let mut check = |saved: Saved, window: usize, ram: u64| {
+        match saved.phases.road {
+            Road::Rich => assert_eq!(saved.lost, [], "{ram}"),
+            road => assert_eq!(saved.lost, [Lost::Bits(32), Lost::Memory(false)], "{ram}, {road:?}, from the window: {window}"),
+        }
+        [&mut kept, &mut short][(saved.phases.road != Road::Rich) as usize][window] += 1;
+        fs::remove_file(&out).unwrap();
+    };
+    // (The picture is 18 MB, 4.5 as 8-bit RGB.)
+    for ram in (10..100).step_by(3).map(|mb| mb << 20) {
+        let (budget, req) = (Budget { ram, workers: 4 }, Request { ram: Some(ram), ..request("tiff") });
+        if let Ok(store) = Store::open_to_save(&from, budget, How::default()) {
+            if let Ok(saved) = export::save(&Arc::new(store), &req, &out, &NEVER) {
+                check(saved, 0, ram);
+            }
+        }
+        // Loaded when there was enough.
+        let store = open(&from);
+        let (frame, _) = store.load_frame().unwrap();
+        if let Ok(saved) = export::export(&store, &frame, &req, &out, &NEVER) {
+            check(saved, 1, ram);
+        }
+    }
+    assert!(kept.iter().chain(&short).all(|n| *n > 0), "{kept:?} {short:?}");
+    // One of many is tried again with more first, also when it was read by rows.
+    let tried = |ram| {
+        let store = Store::open_to_save(&from, Budget { ram, workers: 4 }, How::default())?;
+        let refused = export::save(&Arc::new(store), &Request { ram: Some(ram), all_or_none: true, ..request("tiff") }, &out, &NEVER);
+        assert!(matches!(&refused, Err(Refusal::Words(e)) if e.kind == ErrorKind::Memory), "{ram}: {refused:?}");
+        Ok::<_, dfv_engine::Error>(())
+    };
+    assert!((10..30).step_by(5).filter(|mb| tried(mb << 20).is_ok()).count() > 0);
 }
 
 /// Where there is room for the transparency with 8 bits, that is kept.

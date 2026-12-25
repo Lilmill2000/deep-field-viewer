@@ -7,7 +7,7 @@
 //! four bits are all 0, which the first Amigas couldn't show: 15 of 15 is white.
 
 use super::super::legacy::rows::{be16, be32, Page};
-use super::super::Read;
+use super::super::{zeroed, Read};
 use crate::budget::Budget;
 use crate::small::said;
 
@@ -50,7 +50,7 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
     let see_through = masked || planes == 32;
     // (Of a packed one, what is there is shown.)
     let page = Page::new(w, h, 3 + see_through as usize, budget, NAME, body.len(), need)?;
-    let (mut from, mut row, mut numbers) = (ByteRun { data: body, left: 0, value: None }, vec![0; line], vec![0u32; w]);
+    let (mut from, mut row, mut numbers) = (ByteRun { data: body, left: 0, value: None }, zeroed::<u8>(line)?, zeroed::<u32>(w)?);
     page.rows_in_order(&mut |y, out| {
         let whole = if packed == 1 {
             from.fill(&mut row)

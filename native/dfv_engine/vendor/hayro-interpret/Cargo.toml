@@ -1,0 +1,123 @@
+# Vendored by Deep Field Viewer (dfv_engine) from crates.io hayro-interpret 0.10.0
+# (https://github.com/LaurenzV/hayro, Apache-2.0 or MIT), the normalised manifest
+# as published, without its examples and tests' crates and without moxcms' `unsafe`
+# for sets of instructions, which that crate then forbids (12 megapixels through a
+# profile of RGB: 44 ms instead of 16; of CMYK: 360 instead of 120). The workspace's
+# [patch.crates-io] puts it in the place of the published one. Changes, each
+# marked "DFV CHANGE" in the source: the loops (operators, letters, rows of
+# pictures and of shadings, corners of meshes) ask hayro_syntax::dfv whether to
+# stop, and the large allocations whether there is memory; a function has only so
+# many parts; a picture says whether a transfer function changes it, and gives its
+# samples as they are; a letter that no font has is told of. (Not marked: a device is
+# `&mut dyn Device`, not `&mut impl Device`, so the interpreter is in the program
+# once and not once for each of five devices: 0.3 MB.) Why: see
+# ../hayro-syntax/Cargo.toml.
+
+[package]
+edition = "2024"
+rust-version = "1.92"
+name = "hayro-interpret"
+version = "0.10.0"
+authors = ["Laurenz Stampfl <laurenz.stampfl@gmail.com>"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "A crate for interpreting PDF files."
+readme = "README.md"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/LaurenzV/hayro"
+resolver = "2"
+
+[features]
+default = [
+    "embed-fonts",
+    "embed-cmaps",
+]
+embed-cmaps = ["hayro-cmap/embed-cmaps"]
+embed-fonts = ["hayro-font/embed-fonts"]
+
+[lib]
+name = "hayro_interpret"
+path = "src/lib.rs"
+
+[dependencies.bitflags]
+version = "2.10"
+
+[dependencies.hayro-cmap]
+version = "0.1.2"
+default-features = false
+
+[dependencies.hayro-font]
+version = "0.6.0"
+default-features = false
+
+[dependencies.hayro-postscript]
+version = "0.2.0"
+default-features = false
+
+[dependencies.hayro-syntax]
+version = "0.10.0"
+features = [
+    "std",
+    "images",
+    "unsafe",
+]
+default-features = false
+
+[dependencies.kurbo]
+version = "0.13.0"
+
+[dependencies.moxcms]
+version = "0.8.1"
+features = [
+    "in_place",
+    "lut",
+]
+default-features = false
+
+[dependencies.rustc-hash]
+version = "2"
+
+[dependencies.siphasher]
+version = "1"
+
+[dependencies.smallvec]
+version = "1"
+
+[lints.clippy]
+collection_is_never_read = "warn"
+dbg_macro = "warn"
+debug_assert_with_mut_call = "warn"
+default_trait_access = "warn"
+doc_markdown = "warn"
+fn_to_numeric_cast_any = "warn"
+infinite_loop = "warn"
+large_stack_arrays = "warn"
+mismatching_type_param_order = "warn"
+negative_feature_names = "warn"
+redundant_feature_names = "warn"
+same_functions_in_if_condition = "warn"
+semicolon_if_nothing_returned = "warn"
+todo = "warn"
+too_many_arguments = "allow"
+unseparated_literal_suffix = "warn"
+use_self = "warn"
+wildcard_dependencies = "warn"
+
+[lints.rust]
+elided_lifetimes_in_paths = "warn"
+keyword_idents_2024 = "forbid"
+missing_docs = "warn"
+non_ascii_idents = "forbid"
+non_local_definitions = "forbid"
+trivial_numeric_casts = "warn"
+unnameable_types = "warn"
+unreachable_pub = "warn"
+unsafe_op_in_unsafe_fn = "forbid"
+unused_import_braces = "warn"
+unused_lifetimes = "warn"
+unused_macro_rules = "warn"
+unused_qualifications = "warn"

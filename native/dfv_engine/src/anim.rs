@@ -28,7 +28,7 @@ use crate::png::frames::ApngFrames;
 use crate::small::nsgif::GifFrames;
 use crate::small::webp::WebpFrames;
 use crate::sniff::Kind;
-use crate::work::panic_error;
+use crate::work::{or_no_memory, panic_error, unless_no_memory};
 use crate::RAM_SHARE;
 
 /// What is known of a moving picture before its first frame is drawn.
@@ -137,7 +137,7 @@ fn opened(kind: Kind, budget: Budget, file: Box<dyn FnOnce(&str) -> Result<Mappe
         Kind::JpegXl => Ok(JxlFrames::read(file("JPEG XL")?, budget)?.map(boxed)),
         _ => Ok(None),
     });
-    catch_unwind(read).unwrap_or_else(|p| Err(panic_error(p)))
+    unless_no_memory(messages::NO_MEMORY_OPEN, || catch_unwind(read).unwrap_or_else(|p| Err(panic_error(p))))
 }
 
 // -----------------------------------------------------------------------------
@@ -167,7 +167,10 @@ impl Frames for Reader {
             return Err(e.clone());
         }
         let source = &mut self.source;
-        let r = catch_unwind(AssertUnwindSafe(|| source.step(cancel))).unwrap_or_else(|p| Err(panic_error(p)));
+        // (A film that lacks memory is no film that breaks off: P6-W5b.)
+        let r = or_no_memory(cancel, messages::NO_MEMORY_TO_READ, || {
+            catch_unwind(AssertUnwindSafe(|| source.step(cancel))).unwrap_or_else(|p| Err(panic_error(p)))
+        });
         self.failed = r.as_ref().err().cloned();
         r
     }

@@ -624,23 +624,22 @@ impl Paint {
             return;
         }
         let began = Instant::now();
-        let mut all = buf.copy_rect(Rect { x: 0, y: 0, w: buf.w, h: buf.h });
-        for (r, px) in over {
-            for y in 0..r.h as usize {
-                let to = ((r.y as usize + y) * buf.w as usize + r.x as usize) * 4;
-                let n = r.w as usize * 4;
-                all[to..to + n].copy_from_slice(&px[y * n..(y + 1) * n]);
-            }
-        }
         let whole = [Rect { x: 0, y: 0, w: buf.w, h: buf.h }];
+        let size = buf.w as usize * buf.h as usize * 4;
         self.win.note(|s| {
-            let mut now = s.shown.take().filter(|p| p.len() == all.len()).unwrap_or_else(|| vec![0; all.len()]);
+            let mut now = s.shown.take().filter(|p| p.len() == size).unwrap_or_else(|| vec![0; size]);
             let parts = self.parts.as_deref().unwrap_or(&whole).iter();
             for r in parts.map(|r| chrome::clip(*r, whole[0])).filter(|r| r.w > 0) {
+                // (Row by row: a system needs no copy of it all, which may be
+                // refused when the memory runs out.)
                 for y in r.y..r.y + r.h {
-                    let at = (y as usize * buf.w as usize + r.x as usize) * 4;
-                    let n = r.w as usize * 4;
-                    now[at..at + n].copy_from_slice(&all[at..at + n]);
+                    let mut line = buf.copy_rect(Rect { x: 0, y, w: buf.w, h: 1 });
+                    for (o, px) in over.iter().filter(|(o, _)| (o.y..o.y + o.h).contains(&y)) {
+                        let (to, n) = (o.x as usize * 4, o.w as usize * 4);
+                        line[to..to + n].copy_from_slice(&px[(y - o.y) as usize * n..][..n]);
+                    }
+                    let (from, n) = (r.x as usize * 4, r.w as usize * 4);
+                    now[y as usize * buf.w as usize * 4 + from..][..n].copy_from_slice(&line[from..from + n]);
                 }
             }
             s.shown = Some(now);
@@ -760,7 +759,7 @@ pub fn file_dialog(win: Win) -> bool {
     if win.seen(|s| s.real) {
         return super::dialogs::file_dialog(win);
     }
-    win.seen(|s| matches!(s.asked.last(), Some(Ask::Open { .. } | Ask::Save { .. })))
+    win.seen(|s| matches!(s.asked.last(), Some(Ask::Open { .. } | Ask::Folder { .. } | Ask::Save { .. })))
 }
 
 #[cfg(test)]

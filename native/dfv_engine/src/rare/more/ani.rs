@@ -44,7 +44,10 @@ pub fn read(file: &Path, data: &[u8], budget: Budget) -> Read {
     }
     // As `rare::plan` has the readers of an icon.
     let read = match icon::read(icon, budget) {
-        Err(Refused::Said(_) | Refused::Unidentified) => icon::read_pillow(file, icon, budget),
+        Err(Refused::Said(_) | Refused::Unidentified) => {
+            crate::work::next_reader();
+            icon::read_pillow(file, icon, budget)
+        }
         read => read,
     };
     read.map(|got| Got { kind: None, ..got })

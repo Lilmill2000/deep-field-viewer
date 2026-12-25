@@ -2,8 +2,8 @@
 //! (`raw_preview::find`) and `Store::open_range`.
 //!
 //! CR2-, NEF- and DNG-like files are built here from the JPEG fixtures of
-//! `tests/fixtures/make.py`: the largest JPEG of IFD0, its SubIFDs and IFD1
-//! must be found (never one past IFD1, never a lossless or 12-bit one), with
+//! `tests/fixtures/make.py`: the largest JPEG of IFD0, its SubIFDs and the IFDs
+//! after it must be found (never a lossless or 12-bit one), with
 //! IFD0's orientation; and `open_range` on it must give exactly the pixels
 //! and facts of the same bytes opened as a file. The corpus photo.CR2, when
 //! present, must give its 5184 x 3456 JPEG of IFD0, loaded with no COM DLL.
@@ -144,10 +144,10 @@ struct Built {
 }
 
 /// Canon CR2: IFD0 a JPEG strip (compression 6) with the orientation, IFD1
-/// a small JPEG (0x201), IFD2 a bigger baseline JPEG and IFD3 the lossless
-/// sensor data, both past IFD1 and so never taken.
+/// a small JPEG (0x201), IFD2 a small picture without compression (whatever its
+/// tag says) and IFD3 the lossless sensor data.
 fn cr2_like(orientation: u16) -> Built {
-    let blobs = vec![jpeg("dri_420_r5.jpg"), jpeg("jpeg_420.jpg"), jpeg("dfv_big.jpg"), lossless(2_000_000, 5202, 3464)];
+    let blobs = vec![jpeg("dri_420_r5.jpg"), jpeg("jpeg_420.jpg"), vec![7; 80_000], lossless(2_000_000, 5202, 3464)];
     let mut ifd0 = strip(0, 6);
     ifd0.extend([(0x100, V::Short(1450)), (0x101, V::Short(550)), (0x112, V::Short(orientation))]);
     let ifds = [
@@ -213,15 +213,26 @@ fn cr2_like_gives_ifd0s_jpeg_and_the_orientation() {
         let o = if (1..=8).contains(&orientation) { orientation as u8 } else { 1 };
         want(find_in(&b.data), b.at[0], b.blobs[0].len(), (1450, 550), o, 0);
     }
-    // IFD2's JPEG (1500 x 1200) is bigger than IFD0's (1450 x 550): it is
-    // passed over because it is past IFD1, not for its size. Chained after
-    // IFD0 in its place, it wins.
-    let b = cr2_like(1);
-    let mut ifd0 = strip(0, 6);
-    ifd0.push((0x112, V::Short(3)));
-    let ifds = [Ifd { entries: ifd0, next: Some(1) }, Ifd { entries: strip(2, 6), next: None }];
-    let (data, at) = tiff(true, &b.blobs, &ifds);
-    want(find_in(&data), at[2], b.blobs[2].len(), (1500, 1200), 3, 1);
+}
+
+/// Pentax' PEF and Sony's newer ARW: the JPEG of full size in the third directory. Up
+/// to the fifth is looked at, and a circle ends.
+#[test]
+fn the_large_one_after_the_small_one() {
+    let blobs = vec![lossless(2_000_000, 6000, 4000), jpeg("jpeg_420.jpg"), jpeg("dfv_big.jpg")];
+    for at_ifd in 1..=5 {
+        for circle in [None, Some(0), Some(at_ifd)] {
+            let mut ifds = vec![Ifd { entries: [strip(0, 7), vec![(0x112, V::Short(3))]].concat(), next: Some(1) }];
+            ifds.extend((1..at_ifd).map(|k| Ifd { entries: interchange(1), next: Some(k + 1) }));
+            ifds.push(Ifd { entries: interchange(2), next: circle });
+            let (data, at) = tiff(true, &blobs, &ifds);
+            if at_ifd < 5 {
+                want(find_in(&data), at[2], blobs[2].len(), (1500, 1200), 3, at_ifd as u8);
+            } else {
+                assert_eq!(find_in(&data).unwrap().offset, at[1], "the sixth");
+            }
+        }
+    }
 }
 
 #[test]
@@ -302,7 +313,9 @@ fn open_range_pixels_equal_the_jpeg_opened_as_a_file() {
     // Restart markers (the parallel path) and none (the whole-file reader).
     same_as_file(&raw, b.at[0], &b.blobs[0], "dri_420_r5.jpg");
     same_as_file(&raw, b.at[1], &b.blobs[1], "jpeg_420.jpg");
-    same_as_file(&raw, b.at[2], &b.blobs[2], "dfv_big.jpg");
+    let n = nef_like();
+    fs::write(scratch("photo2.nef"), &n.data).unwrap();
+    same_as_file(&scratch("photo2.nef"), n.at[1], &n.blobs[1], "dfv_big.jpg");
     // A JPEG with its own EXIF turn keeps it.
     let turned = jpeg("dri_turn6.jpg");
     let blobs = vec![turned.clone()];

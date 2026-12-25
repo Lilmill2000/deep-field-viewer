@@ -20,6 +20,9 @@
 //! `jpeg_decode_colorspace`, by libjpeg-turbo itself
 //! (`tiff::jpeg::turbo_piece`; P5-7). The precisions and colour conversions
 //! tifffile then hands to `ljpeg_decode` are not followed.
+//!
+//! A page too big for the memory is read by rows instead, with the same pixels, unless
+//! it takes a look at all its samples to show one (`Lines`; P6-F20b's review).
 
 use std::sync::atomic::AtomicI32;
 use std::sync::Mutex;
@@ -30,13 +33,13 @@ use super::samples::{self, Convert, Dtype, Num};
 use super::scale::Scale;
 use super::strips::Codec;
 use super::jpeg::{self as tiff_jpeg, Colour, Fit};
-use super::{compression_name, contiguous, depth_words, facts, rich, sample_step, spec_for, Page, Pieces, Spec, Told};
-use crate::budget::Budget;
+use super::{compression_name, contiguous, depth_words, facts, rich, sample_step, spec_for, vips, Page, Pieces, Spec, Told};
+use crate::budget::{Budget, LevelPlan};
 use crate::error::Error;
 use crate::mapped::Mapped;
 use crate::messages;
 use crate::sink::{upright_at, upright_size};
-use crate::store::{Header, Plan, Whole};
+use crate::store::{holding, Header, Plan, Whole};
 use crate::work::run_tasks;
 use crate::{BAND, RAM_SHARE};
 
@@ -54,6 +57,23 @@ impl From<Error> for Refused {
     fn from(e: Error) -> Refused {
         Refused::Error(e)
     }
+}
+
+/// How the pieces are decoded.
+pub(super) fn spec_of(p: &Page, dt: Dtype, bits: u64, planes: u64, jpeg: Option<&JpegPieces>) -> Result<Spec, Refused> {
+    let Some(j) = jpeg else { return spec_for(p, dt, bits, (p.spp / planes) as usize).map_err(Refused::Later) };
+    Ok(Spec {
+        codec: Codec::Jpeg,
+        dtype: Dtype::U8,
+        bits: 8,
+        spp: j.bands as usize,
+        little: p.little,
+        predictor: 1,
+        reverse: false,
+        jpeg: None,
+        libtiff: false,
+        lzma: super::strips::Dictionaries::ANY,
+    })
 }
 
 /// The plan: the finished pixels, upright, as Python's `{"kind": "array"}`.
@@ -89,6 +109,13 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
     let native = spp as u128 * dt.size as u128;
     let need = w as u128 * h as u128 * if native == 3 { 3 } else { native + 3 };
     let share = budget.ram as f64 * RAM_SHARE;
+    // (Its pixels are copied to the picture's frame at the load.)
+    let much = holding() && need.max(w as u128 * h as u128 * 6) as f64 > share;
+    if much || LevelPlan::new(header.width, header.height, budget.ram, false).top > 0 {
+        if let Some(planned) = vips::rows_of_whole(src, ifd, p, &header, budget)? {
+            return Ok(planned);
+        }
+    }
     if need as f64 > share {
         return Err(Refused::Error(Error::too_big(messages::check_need("TIFF", w, h, need as f64, share))));
     }
@@ -106,46 +133,15 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
     let bytes = picture + piece.saturating_mul(workers).max(looked_at);
     crate::how::decodes(w as usize, h as usize, bytes, 0, true).map_err(Refused::Error)?;
     let jpeg = if matches!(p.compression, 6 | 7) { Some(jpeg_pieces(src, ifd, p, planes, bits, dt)?) } else { None };
-    let spec = match &jpeg {
-        Some(j) => Spec {
-            codec: Codec::Jpeg,
-            dtype: Dtype::U8,
-            bits: 8,
-            spp: j.bands as usize,
-            little: p.little,
-            predictor: 1,
-            reverse: false,
-            jpeg: None,
-            libtiff: false,
-            lzma: super::strips::Dictionaries::ANY,
-        },
-        None => spec_for(p, dt, bits, (spp / planes) as usize).map_err(Refused::Later)?,
-    };
+    let spec = spec_of(p, dt, bits, planes, jpeg.as_ref())?;
     super::piece_fits(p, src.size, &spec, budget)?;
     // (A no-data value, GDAL_NODATA, is what tifffile fills pieces with that the
     // file leaves out: they are black here.)
     if p.tiled() && (p.tilewidth > u32::MAX as u64 || p.tilelength > u32::MAX as u64) {
         return Err(Refused::Later("its tiles are too big".into()));
     }
-    let palette = if p.photometric == 3 {
-        if dt.num != Num::U {
-            return Err(Refused::Later(format!("a palette indexed by {bits}-bit samples of this type")));
-        }
-        match ifd.numbers(src, 320) {
-            Ok(Numbers::Whole(v)) if !v.is_empty() && v.len() % 3 == 0 => {
-                // table >> 8 if table.max() > 255 else table, as bytes
-                let shift = if v.iter().any(|&x| x > 255) { 8 } else { 0 };
-                Some(v.iter().map(|&x| (x >> shift) as u8).collect::<Vec<u8>>())
-            }
-            _ => return Err(Refused::Later("its colour map can't be used".into())),
-        }
-    } else {
-        None
-    };
-    let wide_after = if dt.num == Num::Bool { false } else { !dt.narrow() };
-    if p.photometric == 5 && (wide_after || bits != dt.size as u64 * 8) {
-        return Err(Refused::Fails("CMYK is read at 8 or 16 bits only".into()));
-    }
+    let palette = colour_map(src, ifd, p, dt, bits)?;
+    inks_fit(p, dt, bits)?;
 
     let data = Mapped::open(&header.file, budget.ram, "TIFF")?;
     let (mut offsets, mut counts) = (p.offsets.clone(), p.counts.clone());
@@ -214,35 +210,16 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
     let mut stored = if in_place { Vec::new() } else { alloc(w * h * 3)? };
     let row_in = w * spp * dt.size;
     if let Some(table) = palette {
-        let n = table.len() / 3;
         for (src, dst) in raw.chunks_exact(row_in).zip(stored.chunks_exact_mut(w * 3)) {
-            for (s, d) in src.chunks_exact(spp * dt.size).zip(dst.chunks_exact_mut(3)) {
-                let at = samples::value(dt, &s[..dt.size]) as usize;
-                if at >= n {
-                    // numpy's IndexError
-                    return Err(Refused::Fails(format!("a pixel's colour {at} is past the end of its colour map")));
-                }
-                d.copy_from_slice(&[table[at], table[n + at], table[2 * n + at]]);
-            }
+            // (numpy's IndexError)
+            mapped(&table, src, dst, spp, dt).map_err(|at| Refused::Fails(format!("a pixel's colour {at} is past the end of its colour map")))?;
         }
         bits = 8;
         dt = Dtype::U8;
     } else if p.photometric == 5 {
         // Inks to light, the plain way: no profile is applied.
         for (src, dst) in raw.chunks_exact(row_in).zip(stored.chunks_exact_mut(w * 3)) {
-            for (s, d) in src.chunks_exact(spp * dt.size).zip(dst.chunks_exact_mut(3)) {
-                let ink = |k: usize| -> u32 {
-                    if dt.size == 1 {
-                        s[k] as u32
-                    } else {
-                        s[k * 2 + 1] as u32 // the top byte (machine order)
-                    }
-                };
-                let k = 255 - ink(3);
-                for c in 0..3 {
-                    d[c] = (((255 - ink(c)) * k + 127) / 255) as u8;
-                }
-            }
+            inked(src, dst, spp, dt);
         }
         header.icc = None; // a CMYK profile no longer describes these pixels
     } else if let Some(lab) = lab {
@@ -262,6 +239,7 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
             let step = sample_step(h as u64, w as u64, colours as u64);
             let mut sample = Vec::new();
             for y in (0..h).step_by(step) {
+                scale.room(w.div_ceil(step), &mut sample)?;
                 for px in raw[y * row_in..][..row_in].chunks_exact(spp * dt.size).step_by(step) {
                     scale.take(px, &mut sample);
                 }
@@ -317,6 +295,122 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
     Ok((header, Plan::Whole { decode: Box::new(WholeTiff { pixels: Mutex::new(Some(pixels)), warning }), scratch: 0 }))
 }
 
+/// The colour map of a page that has one, as bytes: all reds, all greens, all blues.
+fn colour_map(src: &FileSource, ifd: &Ifd, p: &Page, dt: Dtype, bits: u64) -> Result<Option<Vec<u8>>, Refused> {
+    if p.photometric != 3 {
+        return Ok(None);
+    }
+    if dt.num != Num::U {
+        return Err(Refused::Later(format!("a palette indexed by {bits}-bit samples of this type")));
+    }
+    match ifd.numbers(src, 320) {
+        Ok(Numbers::Whole(v)) if !v.is_empty() && v.len() % 3 == 0 => {
+            // table >> 8 if table.max() > 255 else table, as bytes
+            let shift = if v.iter().any(|&x| x > 255) { 8 } else { 0 };
+            Ok(Some(v.iter().map(|&x| (x >> shift) as u8).collect()))
+        }
+        _ => Err(Refused::Later("its colour map can't be used".into())),
+    }
+}
+
+/// Whether inks have samples that are read.
+fn inks_fit(p: &Page, dt: Dtype, bits: u64) -> Result<(), Refused> {
+    if p.photometric == 5 && !(dt.narrow() && bits == dt.size as u64 * 8) {
+        return Err(Refused::Fails("CMYK is read at 8 or 16 bits only".into()));
+    }
+    Ok(())
+}
+
+/// Indices to the colours of `table`. Err: one is past its end.
+fn mapped(table: &[u8], src: &[u8], dst: &mut [u8], spp: usize, dt: Dtype) -> Result<(), usize> {
+    let n = table.len() / 3;
+    for (s, d) in src.chunks_exact(spp * dt.size).zip(dst.chunks_exact_mut(3)) {
+        let at = samples::value(dt, &s[..dt.size]) as usize;
+        if at >= n {
+            return Err(at);
+        }
+        d.copy_from_slice(&[table[at], table[n + at], table[2 * n + at]]);
+    }
+    Ok(())
+}
+
+/// Inks to light, the plain way.
+fn inked(src: &[u8], dst: &mut [u8], spp: usize, dt: Dtype) {
+    for (s, d) in src.chunks_exact(spp * dt.size).zip(dst.chunks_exact_mut(3)) {
+        // (Of 16 bits the top byte, in machine order.)
+        let ink = |k: usize| s[(k + 1) * dt.size - 1] as u32;
+        let k = 255 - ink(3);
+        for c in 0..3 {
+            d[c] = (((255 - ink(c)) * k + 127) / 255) as u8;
+        }
+    }
+}
+
+/// What `plan_whole` makes of a page's samples, for a page that is read by rows
+/// (`vips::rows_of_whole`).
+#[derive(Clone, Debug)]
+pub(super) struct Lines {
+    dt: Dtype,
+    bits: u64,
+    spp: usize,
+    /// The samples are turned over first, but for the opacity.
+    over: Option<Option<usize>>,
+    to: To,
+}
+
+#[derive(Clone, Debug)]
+enum To {
+    Map(Vec<u8>),
+    Inks,
+    Lab(Lab),
+    Samples(Convert),
+}
+
+impl Lines {
+    /// None: what a sample is shown as takes a look at all of them (floats, 32 bits).
+    pub(super) fn of(src: &FileSource, ifd: &Ifd, p: &Page, dt: Dtype, bits: u64) -> Result<Option<Lines>, Refused> {
+        let (f, spp) = (facts(p), p.spp as usize);
+        let flat = if dt.num == Num::Bool { Dtype::U8 } else { dt };
+        let to = if let Some(lab) = Lab::of(src, ifd, p, dt).map_err(|e| Refused::Error(Error::value(e.to_string())))? {
+            To::Lab(lab)
+        } else if !flat.narrow() {
+            return Ok(None);
+        } else if let Some(table) = colour_map(src, ifd, p, dt, bits)? {
+            if table.len() / 3 < 1 << bits {
+                return Ok(None); // (A pixel may be past its end.)
+            }
+            To::Map(table)
+        } else if p.photometric == 5 {
+            inks_fit(p, dt, bits)?;
+            To::Inks
+        } else {
+            let (colours, alpha) = if p.photometric == 6 { (spp.min(3), None) } else { (f.colours as usize, f.alpha.map(|a| a as usize)) };
+            To::Samples(Convert::new(flat, bits, spp, colours, alpha, f.premultiplied, None))
+        };
+        let over = (p.photometric == 0).then_some(f.alpha.map(|a| a as usize));
+        Ok(Some(Lines { dt, bits, spp, over, to }))
+    }
+
+    /// Whether the page's profile is of the colours that are made.
+    pub(super) fn keep_profile(&self) -> bool {
+        !matches!(self.to, To::Inks | To::Lab(_))
+    }
+
+    /// A row of samples, which are changed on the way, to RGB.
+    pub(super) fn row(&self, src: &mut [u8], dst: &mut [u8]) {
+        if let Some(alpha) = self.over {
+            white_is_zero(src, self.dt, self.bits, self.spp, alpha);
+        }
+        match &self.to {
+            // (No index is past its end: `of`.)
+            To::Map(table) => _ = mapped(table, src, dst, self.spp, self.dt),
+            To::Inks => inked(src, dst, self.spp, self.dt),
+            To::Lab(lab) => lab.flat(src, dst),
+            To::Samples(convert) => convert.row(src, dst, dst.len() / 3),
+        }
+    }
+}
+
 fn alloc(n: usize) -> Result<Vec<u8>, Refused> {
     let mut v = Vec::new();
     if v.try_reserve_exact(n).is_err() {
@@ -359,16 +453,16 @@ fn white_is_zero(raw: &mut [u8], dt: Dtype, bits: u64, spp: usize, alpha: Option
 
 /// How tifffile's `decode_jpeg` has the page's JPEG pieces decoded.
 pub(super) struct JpegPieces {
-    tables: Option<Vec<u8>>,
-    colour: Colour,
-    bands: u8,
+    pub(super) tables: Option<Vec<u8>>,
+    pub(super) colour: Colour,
+    pub(super) bands: u8,
 }
 
 /// tifffile's JPEG decoding for this page: JPEGTables, and the colour
 /// spaces of `jpeg_decode_colorspace` (an RGB page whose first piece is not
 /// JFIF: RGB components; planes apart: grey; CMYK: to CMYK, which libjpeg
 /// brings four components to by its own guess; otherwise that guess).
-fn jpeg_pieces(src: &FileSource, ifd: &Ifd, p: &Page, planes: u64, bits: u64, dt: Dtype) -> Result<JpegPieces, Refused> {
+pub(super) fn jpeg_pieces(src: &FileSource, ifd: &Ifd, p: &Page, planes: u64, bits: u64, dt: Dtype) -> Result<JpegPieces, Refused> {
     let bands = p.spp / planes;
     if bits != 8 || dt != Dtype::U8 || !(matches!(bands, 1 | 3) || (bands == 4 && p.photometric == 5)) {
         return Err(Refused::Later(format!("JPEG pieces of {bands} {bits}-bit samples (photometric {})", p.photometric)));

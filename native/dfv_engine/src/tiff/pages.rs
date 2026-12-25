@@ -6,13 +6,14 @@
 //! - one that says it is a smaller copy (NewSubfileType's bit 0, or the old
 //!   SubfileType 2: a pyramid, a GeoTIFF's overviews, a thumbnail) or a mask
 //!   (its bit 2). Where all of them say so the first is the file's one page;
-//! - the second of two when it doesn't say so, but is the first one's shape at
+//! - the second of two when it says neither that nor that it is a page, but is the first one's shape at
 //!   a quarter of its size or less, and no more than 256 pixels (`thumbnail`);
 //! - one without a width or a height. (SubIFDs aren't in the chain at all.)
 //!
 //! The chain ends where it says so, at a directory that can't be one (as in
 //! `ifd.rs`: tifffile's rules), past the end of the file, and where it comes
-//! back to a directory it had already.
+//! back to a directory it had already. But for the first of these the file is
+//! damaged (`Chain::broken`): there may be pages behind that nobody finds.
 //!
 //! Of a directory its count, five tags and the next one's place are read, and
 //! nothing else: some microseconds, but a tenth of a millisecond when that part
@@ -28,7 +29,7 @@ use std::sync::atomic::AtomicI32;
 use std::time::{Duration, Instant};
 
 use super::ifd::{self, FileSource, Layout, Source};
-use crate::how::Count;
+use crate::how::{self, Count};
 use crate::work;
 
 /// The directories that are followed; no program writes so many.
@@ -57,6 +58,8 @@ struct Directory {
     page: bool,
     /// Says that it is a smaller copy of another.
     copy: bool,
+    /// Says that it is one page of several.
+    one_of: bool,
 }
 
 /// The chain, a directory after the other.
@@ -70,11 +73,13 @@ struct Chain<'a> {
     /// What was read of the file last, and from where.
     held: Vec<u8>,
     from: u64,
+    /// It ended where it names another directory, which can't be read.
+    broken: bool,
 }
 
 impl<'a> Chain<'a> {
     fn new(src: &'a dyn Source, lay: Layout) -> Chain<'a> {
-        Chain { src, lay, next: lay.first, last: 0, seen: HashSet::new(), held: Vec::new(), from: 0 }
+        Chain { src, lay, next: lay.first, last: 0, seen: HashSet::new(), held: Vec::new(), from: 0, broken: false }
     }
 
     /// `n` bytes of the file from `at` on; None when it ends before that.
@@ -97,8 +102,18 @@ impl<'a> Chain<'a> {
     }
 
     fn step(&mut self) -> io::Result<Option<Directory>> {
+        if self.next == 0 {
+            return Ok(None);
+        }
+        let directory = self.directory()?;
+        self.broken = directory.is_none();
+        Ok(directory)
+    }
+
+    /// The next directory; None: it can't be one.
+    fn directory(&mut self) -> io::Result<Option<Directory>> {
         let (at, lay) = (self.next, self.lay);
-        if at == 0 || self.seen.len() >= MOST {
+        if self.seen.len() >= MOST {
             return Ok(None);
         }
         if work::stopped() {
@@ -140,7 +155,7 @@ impl<'a> Chain<'a> {
         let [new, old, width, height, turn] = tags.map(|tag| tag.unwrap_or(0));
         let copy = if new != 0 { new & 1 != 0 } else { old == 2 };
         let page = !copy && new & 0b100 == 0 && width > 0 && height > 0;
-        Ok(Some(Directory { at, width, height, sideways: (5..=8).contains(&turn), page, copy }))
+        Ok(Some(Directory { at, width, height, sideways: (5..=8).contains(&turn), page, copy, one_of: new & 0b10 != 0 }))
     }
 }
 
@@ -162,13 +177,13 @@ fn one(lay: Layout, entry: &[u8]) -> Option<u64> {
 fn thumbnail(large: &Directory, small: &Directory) -> bool {
     let (w, h) = (small.width as u128, small.height as u128);
     let most = large.width.max(large.height) as u128;
-    w.max(h) <= 256 && w * 4 <= large.width as u128 && h * 4 <= large.height as u128 && (large.width as u128 * h).abs_diff(large.height as u128 * w) <= most
+    !small.one_of && w.max(h) <= 256 && w * 4 <= large.width as u128 && h * 4 <= large.height as u128 && (large.width as u128 * h).abs_diff(large.height as u128 * w) <= most
 }
 
 /// The file's pages in turn, `page` with its place among them: how many.
 /// Before a directory is read `on` is asked whether to go on; if not, there
-/// may be more pages.
-fn each(src: &dyn Source, lay: Layout, mut on: impl FnMut() -> bool, mut page: impl FnMut(u32, &Directory) -> io::Result<()>) -> io::Result<Count> {
+/// may be more pages. And whether the chain is broken behind them.
+fn each(src: &dyn Source, lay: Layout, mut on: impl FnMut() -> bool, mut page: impl FnMut(u32, &Directory) -> io::Result<()>) -> io::Result<(Count, bool)> {
     let (mut pages, mut length, mut first, mut more) = (0, 0, None, false);
     // (The second is a page or not by whether there is a third.)
     let mut second: Option<Directory> = None;
@@ -198,7 +213,7 @@ fn each(src: &dyn Source, lay: Layout, mut on: impl FnMut() -> bool, mut page: i
         // None of them is a picture of its own: the first is what there is.
         page(0, &first)?;
     }
-    Ok(Count { pages: pages.max(1), more })
+    Ok((Count { pages: pages.max(1), more }, chain.broken))
 }
 
 /// Where the directory of page `page` (from 0) lies, None when there is no
@@ -206,13 +221,17 @@ fn each(src: &dyn Source, lay: Layout, mut on: impl FnMut() -> bool, mut page: i
 /// The file's first, whatever it is, when it has no page at all: its reader
 /// says what is wrong with it.
 pub(super) fn find(src: &dyn Source, lay: Layout, page: u32, within: Duration) -> io::Result<(Option<u64>, Count)> {
+    let asked = how::asked();
+    if asked.at != 0 && asked.page == page {
+        return Ok((Some(asked.at), Count { pages: page + 1, more: true }));
+    }
     let (began, found) = (Instant::now(), Cell::new(None));
     let on = || match found.get() {
         Some((_, at)) => Instant::elapsed(&at) < within,
         // (Who asks for a page far down waits for it, and may stop it.)
         None => page > 0 || began.elapsed() < LOOK,
     };
-    let count = each(src, lay, on, |n, directory| {
+    let (count, _) = each(src, lay, on, |n, directory| {
         if n == page {
             found.set(Some((directory.at, Instant::now())));
         }
@@ -230,13 +249,24 @@ pub(crate) fn place(src: &dyn Source, page: u32) -> Option<u64> {
 /// How many pages the file has, counted for `within` at most, or until `stop`.
 pub(crate) fn count(file: &Path, within: Duration, stop: &AtomicI32) -> io::Result<Count> {
     let ((src, lay), began) = (open(file)?, Instant::now());
-    work::stopping(stop, || each(&src, lay, || began.elapsed() < within, |_, _| Ok(())))
+    work::stopping(stop, || each(&src, lay, || began.elapsed() < within, |_, _| Ok(()))).map(|(count, _)| count)
+}
+
+/// Where each of the file's pages lies, and whether it is damaged behind them.
+pub(crate) fn places(file: &Path) -> io::Result<(Vec<u64>, bool)> {
+    let (src, lay) = open(file)?;
+    let mut places = Vec::new();
+    let (_, broken) = each(&src, lay, || true, |_, directory| {
+        places.push(directory.at);
+        Ok(())
+    })?;
+    Ok((places, broken))
 }
 
 /// Whether the file holds more than page `page` and smaller copies: another
 /// page, but also a mask, or a second picture that is no page for its size
-/// (`thumbnail`). A save over the file would throw them away. True as well when
-/// that can't be told soon.
+/// (`thumbnail`), or what lies behind a damaged directory. A save over the file would
+/// throw them away. True as well when that can't be told soon.
 pub(crate) fn others(file: &Path, page: u32) -> bool {
     let look = || -> io::Result<bool> {
         let (src, lay) = open(file)?;
@@ -247,7 +277,25 @@ pub(crate) fn others(file: &Path, page: u32) -> bool {
                 return Ok(true);
             }
         }
-        Ok(false)
+        Ok(chain.broken)
+    };
+    look().unwrap_or(true)
+}
+
+/// Whether the file holds more than its pages and smaller copies: what a save of all
+/// its pages over it would throw away, pages behind a damaged directory among that.
+/// True as well when that can't be told soon.
+pub(crate) fn no_pages(file: &Path) -> bool {
+    let look = || -> io::Result<bool> {
+        let (src, lay) = open(file)?;
+        let began = Instant::now();
+        let on = || began.elapsed() < LOOK;
+        let (pages, broken) = each(&src, lay, on, |_, _| Ok(()))?;
+        let (mut chain, mut all) = (Chain::new(&src, lay), 0);
+        while let Some(directory) = chain.step()? {
+            all += !directory.copy as u32;
+        }
+        Ok(pages.more || broken || all > pages.pages)
     };
     look().unwrap_or(true)
 }
@@ -266,7 +314,7 @@ pub struct Alike {
 pub fn sizes(file: &Path, within: Duration) -> io::Result<(Vec<Alike>, Count)> {
     let ((src, lay), began) = (open(file)?, Instant::now());
     let mut sizes: Vec<Alike> = Vec::new();
-    let count = each(&src, lay, || began.elapsed() < within, |_, d| {
+    let (count, _) = each(&src, lay, || began.elapsed() < within, |_, d| {
         let (width, height) = if d.sideways { (d.height, d.width) } else { (d.width, d.height) };
         match sizes.last_mut() {
             Some(last) if (last.width, last.height) == (width, height) => last.pages += 1,
@@ -350,6 +398,37 @@ mod tests {
             // Nothing but copies: the first is the one page.
             let file = chain(little, big, &[(LESS, 1), (LESS, 0)]);
             assert_eq!((found(&file, 0), found(&file, 1)), ((Some(first), 1), (None, 1)));
+        }
+    }
+
+    #[test]
+    fn a_chain_that_breaks_isnt_one_that_ends() {
+        for (little, big) in [(true, false), (false, true)] {
+            let sound = chain(little, big, &[(PAGE, 1), (PAGE, 2), (PAGE, 0)]);
+            let looped = sound.clone();
+            let ends = |file: &[u8]| {
+                let src: &dyn Source = &file;
+                let (count, broken) = each(src, ifd::layout(src).unwrap(), || true, |_, _| Ok(())).unwrap();
+                (count.pages, broken)
+            };
+            // (Which goes back to the first: 0 is the first directory here.)
+            assert_eq!(ends(&looped), (3, true));
+            let (head, each_tag, word) = if big { (8, 20, 8) } else { (2, 12, 4) };
+            let directory = head + 3 * each_tag + word;
+            let first = if big { 16 } else { 8 };
+            let next = |n: usize| first + n * directory + head + 3 * each_tag;
+            let with = |at: usize, bytes: &[u8]| {
+                let mut file = sound.clone();
+                file[at..][..bytes.len()].copy_from_slice(bytes);
+                file
+            };
+            assert_eq!(ends(&with(next(2), &vec![0; word])), (3, false));
+            // Past the end, and a directory of too many entries.
+            assert_eq!(ends(&with(next(1), &vec![0x7F; word])), (2, true));
+            assert_eq!(ends(&with(first + directory, &vec![0xFF; head])), (1, true));
+            // Cut off among the last one's entries; behind them nothing is lacking.
+            assert_eq!(ends(&sound[..next(2) - 5]), (2, true));
+            assert_eq!(ends(&sound[..next(2) + 1]), (3, false));
         }
     }
 

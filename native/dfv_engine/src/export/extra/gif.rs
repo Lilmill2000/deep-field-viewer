@@ -1,5 +1,5 @@
-//! GIF89a, one frame, with the colours of `quant`. F15 adds the frames of an
-//! animation: `head` once, `frame` for each, the trailer.
+//! GIF89a with the colours of `quant`: one frame, or an animation's
+//! (`export::anim`), which are `head` once, `frame` for each, and `END`.
 //!
 //! The LZW is made in pieces on all cores. A piece ends with the code that
 //! empties the table, which a full table needs every few thousand pixels
@@ -8,10 +8,12 @@
 //! threads.
 
 use std::io;
+use std::sync::atomic::AtomicI32;
 use std::sync::Mutex;
 
 use super::quant::{each, lock, Counted, Image, Palette};
 use super::{io_refusal, Out, Page};
+use crate::error::Error;
 use crate::export::formats::{check_size, save};
 use crate::export::Refusal;
 use crate::meta::wrap;
@@ -37,14 +39,15 @@ pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
     first(0.16);
     let pixels = palette.draw(&image, page.threads, page.cancel, &|rows| first(0.16 + 0.84 * rows as f64 / image.h as f64))?;
     let palette = palette.drawn(); // (and those 2 MB the LZW)
-    head(&palette, image.w, image.h, out).map_err(io_refusal)?;
-    if let Some(xmp) = &page.meta.xmp {
-        let (before, behind) = &wrap::GIF_XMP;
-        [&before[..], xmp, behind].iter().try_for_each(|part| out.write_all(part)).map_err(io_refusal)?;
-    }
-    frame(page, &palette, &pixels, image.w, image.h, out)?;
-    out.write_all(&[0x3B]).map_err(io_refusal)
+    head(Some(&palette), image.w, image.h, out).map_err(io_refusal)?;
+    xmp(page.meta.xmp.as_deref(), out).map_err(io_refusal)?;
+    let place = Place { at: [0; 2], see: palette.clear.is_some().then_some([0; 3]), own: false, whole: false };
+    frame(&place, &palette, &pixels, image.w, page.threads, page.cancel, page.rows_done, out)?;
+    out.write_all(END).map_err(io_refusal)
 }
+
+/// What stands behind the last frame.
+pub(in crate::export) const END: &[u8] = &[0x3B];
 
 /// The bits a colour's number takes: the palette is filled up to 2, 4 .. 256.
 fn depth(palette: &Palette) -> u32 {
@@ -52,45 +55,92 @@ fn depth(palette: &Palette) -> u32 {
     numbers.next_power_of_two().trailing_zeros().max(1)
 }
 
-/// The file's start: the size and the palette for every frame.
-fn head(palette: &Palette, w: usize, h: usize, out: &mut dyn Out) -> io::Result<()> {
-    let bits = depth(palette);
+/// The file's start: the size, and the palette for every frame that has none of
+/// its own.
+pub(in crate::export) fn head(palette: Option<&Palette>, w: usize, h: usize, out: &mut dyn Out) -> io::Result<()> {
     let [w, h] = [w, h].map(|n| (n as u16).to_le_bytes());
-    let mut b = vec![0; 13 + (3 << bits)];
     // A palette, 8 bits a colour, its size; no background colour, square pixels.
-    b[..6].copy_from_slice(b"GIF89a");
-    b[6..12].copy_from_slice(&[w[0], w[1], h[0], h[1], 0xF0 | (bits - 1) as u8, palette.clear.unwrap_or(0)]);
-    for (to, c) in b[13..].chunks_exact_mut(3).zip(&palette.colours) {
-        to.copy_from_slice(c);
+    let (what, clear) = palette.map_or((0x70, 0), |p| (0xF0 | (depth(p) - 1) as u8, p.clear.unwrap_or(0)));
+    let mut b = b"GIF89a".to_vec();
+    b.extend([w[0], w[1], h[0], h[1], what, clear, 0]);
+    if let Some(p) = palette {
+        table(p, &mut b);
     }
     out.write_all(&b)
 }
 
-/// One picture, on the whole page.
-fn frame(page: &Page, palette: &Palette, pixels: &[u8], w: usize, h: usize, out: &mut dyn Out) -> Result<(), Refusal> {
+/// Put the colours behind `b`, as many as the bits of their numbers tell.
+fn table(palette: &Palette, b: &mut Vec<u8>) {
+    let end = b.len() + (3 << depth(palette));
+    b.extend(palette.colours.iter().flatten());
+    b.resize(end, 0);
+}
+
+pub(in crate::export) fn xmp(xmp: Option<&[u8]>, out: &mut dyn Out) -> io::Result<()> {
+    let (before, behind) = &wrap::GIF_XMP;
+    xmp.map_or(Ok(()), |xmp| [&before[..], xmp, behind].iter().try_for_each(|part| out.write_all(part)))
+}
+
+/// Where a frame goes, and how.
+pub(in crate::export) struct Place {
+    /// Its first pixel on the page.
+    pub at: [u16; 2],
+    /// Its graphic control extension: what becomes of it afterwards (4: it stays, 8:
+    /// its place is emptied), and how long it is shown, in 1/100 s, the lower byte
+    /// first. None: it has none.
+    pub see: Option<[u8; 3]>,
+    /// The palette is this frame's own.
+    pub own: bool,
+    /// The LZW is made in one piece.
+    pub whole: bool,
+}
+
+/// One picture, `w` pixels wide.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::export) fn frame(
+    place: &Place,
+    palette: &Palette,
+    pixels: &[u8],
+    w: usize,
+    threads: usize,
+    cancel: &AtomicI32,
+    rows_done: &(dyn Fn(u32) + Sync),
+    out: &mut dyn Out,
+) -> Result<(), Refusal> {
     let bits = depth(palette).max(2);
-    let [x, y] = [w, h].map(|n| (n as u16).to_le_bytes());
-    // The graphic control extension: this number is see-through.
-    let see = [0x21, 0xF9, 4, 1, 0, 0, palette.clear.unwrap_or(0), 0];
-    out.write_all(&see[..if palette.clear.is_some() { 8 } else { 0 }]).map_err(io_refusal)?;
-    out.write_all(&[0x2C, 0, 0, 0, 0, x[0], x[1], y[0], y[1], 0, bits as u8]).map_err(io_refusal)?;
+    let h = pixels.len() / w;
+    let mut b = Vec::new();
+    if let Some([after, low, high]) = place.see {
+        // (The lowest bit: this number is see-through.)
+        b.extend([0x21, 0xF9, 4, after | palette.clear.is_some() as u8, low, high, palette.clear.unwrap_or(0), 0]);
+    }
+    b.push(0x2C);
+    b.extend([place.at[0], place.at[1], w as u16, h as u16].iter().flat_map(|n| n.to_le_bytes()));
+    if place.own {
+        b.push(0x80 | (depth(palette) - 1) as u8);
+        table(palette, &mut b);
+    } else {
+        b.push(0);
+    }
+    b.push(bits as u8);
+    out.write_all(&b).map_err(io_refusal)?;
 
     // The bytes of a piece: whole rows.
-    let piece = (pixels.len() / 128).clamp(PIECE.0, PIECE.1).div_ceil(w) * w;
+    let piece = if place.whole { pixels.len() } else { (pixels.len() / 128).clamp(PIECE.0, PIECE.1).div_ceil(w) * w };
     let n = pixels.len().div_ceil(piece);
     let mut blocks = Blocks { out, bytes: Vec::new(), held: 0, bits: 0 };
     let made: Vec<Mutex<Codes>> = (0..HELD.min(n)).map(|_| Mutex::default()).collect();
     let ready = Mutex::new(0);
     for from in (0..n).step_by(HELD) {
         let some = HELD.min(n - from);
-        each(some, page.threads, page.cancel, &|i| {
+        each(some, threads, cancel, &|i| {
             let k = from + i;
             let part = &pixels[k * piece..pixels.len().min((k + 1) * piece)];
-            *lock(&made[i]) = codes(part, bits, k == 0, k + 1 == n);
+            *lock(&made[i]) = codes(part, bits, k == 0, k + 1 == n)?;
             // (One at a time, so that the rows done only rise.)
             let mut ready = lock(&ready);
             *ready += 1;
-            (page.rows_done)(((h + h * *ready / n) / 2) as u32);
+            rows_done(((h + h * *ready / n) / 2) as u32);
             Ok(())
         })?;
         for codes in &made[..some] {
@@ -124,13 +174,16 @@ impl Codes {
 
 /// The LZW codes of one piece. `bits` a pixel; `first` in the picture: begin
 /// with an empty table; `last`: end the picture, not only the table.
-fn codes(pixels: &[u8], bits: u32, first: bool, last: bool) -> Codes {
+fn codes(pixels: &[u8], bits: u32, first: bool, last: bool) -> Result<Codes, Error> {
     /// The numbers of the table's entries have at most 12 bits.
     const FULL: u32 = 1 << 12;
     const SLOTS: usize = 1 << 13;
     const FREE: u32 = u32::MAX;
     let (empty, end) = (1 << bits, (1 << bits) + 1);
-    let mut out = Codes { words: Vec::with_capacity(pixels.len() / 10), held: 0, bits: 0 };
+    // (Room for the most there can be, 12 bits a pixel: it then never grows.)
+    let mut words = Vec::new();
+    crate::room::more(&mut words, pixels.len() * 12 / 64 + 4)?;
+    let mut out = Codes { words, held: 0, bits: 0 };
     if first {
         out.put(empty, bits + 1);
     }
@@ -173,7 +226,7 @@ fn codes(pixels: &[u8], bits: u32, first: bool, last: bool) -> Codes {
     }
     out.put(if last { end } else { empty }, width);
     out.words.shrink_to_fit();
-    out
+    Ok(out)
 }
 
 /// The codes in the blocks of up to 255 bytes that GIF keeps them in.
@@ -189,7 +242,7 @@ struct Blocks<'a> {
 impl Blocks<'_> {
     fn put(&mut self, codes: &Codes) -> io::Result<()> {
         let shift = self.bits;
-        self.bytes.reserve(codes.words.len() * 8 + 16);
+        self.bytes.try_reserve(codes.words.len() * 8 + 16)?;
         let mut held = self.held;
         for &word in &codes.words {
             self.bytes.extend((held | word << shift).to_le_bytes());
@@ -205,7 +258,8 @@ impl Blocks<'_> {
 
     /// Write the first `n` bytes.
     fn write(&mut self, n: usize) -> io::Result<()> {
-        let mut blocks = Vec::with_capacity(n + n / 255 + 1);
+        let mut blocks = Vec::new();
+        blocks.try_reserve_exact(n + n / 255 + 1)?;
         for block in self.bytes[..n].chunks(255) {
             blocks.push(block.len() as u8);
             blocks.extend(block);

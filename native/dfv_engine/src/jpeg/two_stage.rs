@@ -44,6 +44,7 @@ use zune_jpeg::JpegDecoder;
 
 use crate::error::Error;
 use crate::jpeg::huffman::{self, parse_scan};
+use crate::room::filled;
 use crate::work::panic_error;
 
 /// Rows in a band of the two stages (a slot of the ring, a task of stage
@@ -375,7 +376,23 @@ pub fn decode_into_ended(
         return Err(Error::internal("the two-stage JPEG decoder needs 3 slots or more"));
     }
     let nslots = slots.min(g.bands);
-    let ring: Vec<RwLock<Slot>> = (0..nslots).map(|_| RwLock::new(Slot::default())).collect();
+    let slot_len = g.mpb * g.mcu_len;
+    // (Asked for here, where a refusal can be told; no page of them is touched yet.)
+    // (With few of them it only waits more. They are no more than some MB, so nothing has
+    // to stay free beside them but for what is asked for next: with 64 MB it was, a camera's
+    // photo was refused that fits: P6-W5b's review.)
+    let mut ring = Vec::with_capacity(nslots);
+    while ring.len() < nslots {
+        match filled(slot_len) {
+            Ok(data) => ring.push(RwLock::new(Slot { band: None, data })),
+            Err(_) if ring.len() > 3 => {
+                ring.pop();
+                break;
+            }
+            Err(_) if ring.len() == 3 => break,
+            Err(e) => return Err(e),
+        }
+    }
     let units = g.units();
     let mut left = vec![0; g.bands];
     let mut first_unit = vec![usize::MAX; g.bands];
@@ -393,7 +410,6 @@ pub fn decode_into_ended(
         chunks.push(Mutex::new(Some(this)));
         rest = after;
     }
-    let slot_len = g.mpb * g.mcu_len;
     // The tasks' buffers: one per task running at once, freed with the decode.
     let scratches: Mutex<Vec<Scratch>> = Mutex::new(Vec::new());
     let task = |i: usize| {
@@ -459,8 +475,7 @@ pub fn decode_into_ended(
         for slot in ring.iter().skip(1) {
             s.spawn(move |_| {
                 if let Ok(mut slot) = slot.try_write() {
-                    if slot.band.is_none() && slot.data.is_empty() {
-                        slot.data = vec![0; slot_len];
+                    if slot.band.is_none() {
                         fault_in(&mut slot.data);
                     }
                 }
@@ -474,7 +489,6 @@ pub fn decode_into_ended(
             progress: &progress,
             changed: &changed,
             cancel,
-            slot_len,
             guard: None,
             spawn: &|b| {
                 let more = {
@@ -644,8 +658,10 @@ pub fn decode_progressive_looking(
     if stop() {
         return Err(Error::cancelled());
     }
-    let Ok(Some((layout, planes))) = read else {
-        return Ok(false);
+    let (layout, planes) = match read {
+        Ok(Some(found)) => found,
+        Err(e) if e.is_no_memory() => return Err(Error::memory(crate::messages::NO_MEMORY_TO_READ)),
+        _ => return Ok(false),
     };
     drop(dec);
     let (w, h) = (width as usize, height as usize);
@@ -674,8 +690,9 @@ pub fn decode_progressive_looking(
         }
         let y0 = k * step;
         let y1 = y0 + rows.len() / row;
-        if let Err(p) = catch_unwind(AssertUnwindSafe(|| stage_two(g, y0, y1, rows, s, &block_row))) {
-            failed.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(panic_error(p));
+        let done = catch_unwind(AssertUnwindSafe(|| stage_two(g, y0, y1, rows, s, &block_row))).unwrap_or_else(|p| Err(panic_error(p)));
+        if let Err(e) = done {
+            failed.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(e);
         }
     };
     if workers <= 1 {
@@ -746,7 +763,7 @@ pub fn dc_look(layout: &CoeffLayout, planes: &[Vec<i16>; 4]) -> Option<crate::st
         ((d.wrapping_add(4).wrapping_add(1024)) >> 3).clamp(0, 255) as i16
     };
     let convert = ycbcr_to_rgb16();
-    let mut rgb = vec![0u8; ew * eh * 3];
+    let mut rgb = filled(ew * eh * 3).ok()?;
     let (mut yy, mut cb, mut cr) = (vec![0i16; ew], vec![0i16; ew], vec![0i16; ew]);
     for (y, line) in rgb.chunks_exact_mut(ew * 3).enumerate() {
         for x in 0..ew {
@@ -773,7 +790,6 @@ struct Feed<'a> {
     progress: &'a Mutex<Progress>,
     changed: &'a Condvar,
     cancel: &'a AtomicI32,
-    slot_len: usize,
     /// The slot being filled.
     guard: Option<RwLockWriteGuard<'a, Slot>>,
     /// Start band `b`'s task.
@@ -808,9 +824,6 @@ impl CoeffRows for Feed<'_> {
             }
             drop(p);
             let mut slot = self.ring[k % self.ring.len()].write().unwrap_or_else(|p| p.into_inner());
-            if slot.data.len() != self.slot_len {
-                slot.data = vec![0; self.slot_len];
-            }
             slot.band = Some(k);
             self.guard = Some(slot);
         }
@@ -892,8 +905,7 @@ fn band(g: &Geometry, ring: &[RwLock<Slot>], u: Unit, out: &mut [u8], s: &mut Sc
         let base = c.off + (br % c.v) * c.blocks * 64;
         &coeffs(br / c.v)[base..base + c.blocks * 64]
     };
-    stage_two(g, y0, y1, out, s, &block_row);
-    Ok(())
+    stage_two(g, y0, y1, out, s, &block_row)
 }
 
 /// Stage two proper for picture rows `y0..y1` into `out`: dequantise, IDCT,
@@ -907,7 +919,7 @@ fn stage_two<'a>(
     out: &mut [u8],
     s: &mut Scratch,
     block_row: &dyn Fn(usize, usize) -> &'a [i16],
-) {
+) -> Result<(), Error> {
     let idct = idct();
     let convert = ycbcr_to_rgb16();
     {
@@ -918,7 +930,9 @@ fn stage_two<'a>(
             let (br0, br1) = (r0 / 8, r1.div_ceil(8));
             first[ci] = br0 * 8;
             let plane = &mut s.planes[ci];
-            plane.resize((br1 - br0) * 8 * c.plane_w, 0);
+            let len = (br1 - br0) * 8 * c.plane_w;
+            crate::room::more(plane, len.saturating_sub(plane.len()))?;
+            plane.resize(len, 0);
             let mut tmp = [0i32; 64];
             for br in br0..br1 {
                 let row = block_row(ci, br);
@@ -1016,6 +1030,7 @@ fn stage_two<'a>(
                 to_rgb(convert, full[0], full[1], full[2], w, line);
             }
         }
+        Ok(())
     }
 }
 
@@ -1157,7 +1172,7 @@ impl Inked {
                 return Err(Error::cancelled());
             }
             let y = y0 + k * 64;
-            stage_two(g, y, y1.min(y + 64), out, &mut s, &block_row);
+            stage_two(g, y, y1.min(y + 64), out, &mut s, &block_row)?;
         }
         Ok(())
     }

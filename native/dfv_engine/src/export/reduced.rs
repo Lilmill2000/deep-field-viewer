@@ -68,7 +68,7 @@ fn from_parts<'a>(store: &'a Store, fill: &dyn Fill, req: &'a Request, out: &'a 
     let mut refused = None;
     let read = store.reading(|| {
         refused = job.make_and_write(&s, &whole, h.grey, Stage::all(req.progress.as_deref())).err();
-        Ok::<(), Error>(())
+        store.still(Ok::<(), Error>(()))
     });
     match (refused, read) {
         (Some(Refusal::Cancelled), _) => Err(Refusal::Cancelled),

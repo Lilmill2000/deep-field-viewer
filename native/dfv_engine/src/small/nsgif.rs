@@ -609,7 +609,7 @@ pub(crate) fn decode_rgba(data: &[u8], scan: &Scan, budget: Budget, cancel: &Ato
         return Ok(picture);
     }
     // (Where in the file each row is.)
-    let mut place = vec![0u32; fh];
+    let mut place = crate::room::filled::<u32>(fh)?;
     (0..fh).for_each(|k| place[row_at(k, fh, f.interlaced)] = k as u32);
     let (lut, clear) = (palette(data, f.lct.or(scan.gct), f.skipped()), f.skipped());
     by_rows(&mut picture.samples, f.y..f.y + f.h, cw * 4, budget.workers, cancel, &|y, line| {

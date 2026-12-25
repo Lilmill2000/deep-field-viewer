@@ -18,8 +18,7 @@ use dfv_engine::mapped::Mapped;
 use dfv_engine::paths::long_path;
 use dfv_engine::{identify, Budget, Error, Frame, Kind, Store};
 
-/// As `dfv_app` has it: Linux and macOS never refuse memory by themselves.
-#[cfg(unix)]
+/// As `dfv_app` has it.
 #[global_allocator]
 static ALLOC: dfv_engine::sys::alloc::Alloc = dfv_engine::sys::alloc::Alloc;
 
@@ -682,8 +681,7 @@ fn frames(path: &Path, args: &Args) -> bool {
 
 fn main() -> ExitCode {
     // Before the first thread (a file that shrinks while it is read).
-    #[cfg(unix)]
-    dfv_engine::sys::guard();
+    let _ = dfv_engine::sys::guard();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() || argv.iter().any(|a| a == "-h" || a == "--help") {
         print!("{USAGE}");

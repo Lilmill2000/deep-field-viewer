@@ -121,7 +121,7 @@ pub struct MemoryManager {
 
 /// `JxlColorEncoding`.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct ColorEncoding {
     pub color_space: c_int,
     pub white_point: c_int,
@@ -140,10 +140,14 @@ pub const SPACE_RGB: c_int = 0;
 pub const SPACE_GRAY: c_int = 1;
 pub const WHITE_D65: c_int = 1;
 pub const PRIMARIES_SRGB: c_int = 1;
+pub const TRANSFER_709: c_int = 1;
 pub const TRANSFER_LINEAR: c_int = 8;
 pub const TRANSFER_SRGB: c_int = 13;
 pub const TRANSFER_PQ: c_int = 16;
+pub const TRANSFER_DCI: c_int = 17;
 pub const TRANSFER_HLG: c_int = 18;
+/// By `ColorEncoding::gamma`, a power that light is brought to.
+pub const TRANSFER_GAMMA: c_int = 65535;
 /// `JxlColorProfileTarget`: the colours of the file, and those of the pixels
 /// the decoder gives.
 pub const PROFILE_ORIGINAL: c_int = 0;

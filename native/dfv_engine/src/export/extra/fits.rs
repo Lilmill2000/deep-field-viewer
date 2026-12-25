@@ -31,7 +31,7 @@ pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
     // Plane by plane, each in the same bands.
     let cut = Cut::new(h, w);
     let bands = cut.bands();
-    write_pieces(page, out, 3 * bands, &|k, buf| {
+    write_pieces(page, out, 3 * bands, cut.rows() * w, &|k, buf| {
         let (plane, band) = (k / bands, cut.band(k % bands));
         let done = (plane as u64 * h as u64 + band.end as u64) / 3;
         buf.resize(band.len() * w, 0);

@@ -43,17 +43,12 @@ VALUES, APART = os.path.join(SCRIPTS, "sweep.txt"), os.path.join(SCRIPTS, "sweep
 WITHIN = 2
 # The kinds whose decoders may round otherwise on another processor or system.
 LOSSY = {"avif", "heif", "jpegxl", "raw"}
-# How far the PNG of one may be from what is shown, where its pixels aren't those of Windows' PNG. (jxl_lossy_float.jxl:
-# 1 on Windows too, the picture's floats made 16 bits there and 8 here.)
-SAVED = 1
-# (RAW files, or so named, that only Windows' own codec takes are a kind of their own here.)
-BY_WINDOWS = "raw/windows"
 # What `info` says of a picture ("path", "how" and "streamable" may be otherwise elsewhere).
 FACTS = ("kind", "width", "height", "bits", "grey", "ppi", "icc_len", "profile", "turn")
 # What may be missing, and in which words. Whoever brings one of them strikes it out: from then on it
 # is a fault when it isn't read. HEIC needs Microsoft's extension on Windows and libheif on Linux, unless
 # the build has `bundled-hevc`; macOS has ImageIO.
-NOT_YET = {} if sys.platform == "win32" else {BY_WINDOWS: re.compile("this system has no codec of its own for camera RAW")}
+NOT_YET = {}
 if sys.platform == "win32":
     NOT_YET["heif"] = re.compile("HEVC Video Extensions")
 elif sys.platform.startswith("linux"):
@@ -71,17 +66,17 @@ EXACT = {("png", ""), ("tiff", ""), ("bmp", ""), ("tga", ""), ("qoi", ""), ("fit
 # (An AVIF without loss has 10 of the 16 bits of one of them, 0.06.)
 NEAR = {"jpeg": 5, "webp": 5, "jxl": 5, "avif": 5, "avif --lossless": 0.1, "jp2": 5, "jxr": 5, "gif": 8, "ppm": 1, "pfm": 1}
 # Damaged so that numbers far too large come out: what libjpeg-turbo makes of them differs between SSE2 and NEON.
-BY_THE_CPU = {"jpeg_arith_cut60_eoi.jpg"} if sys.platform != "win32" and platform.machine().lower() in ("arm64", "aarch64") else set()
+ON_ARM = sys.platform != "win32" and platform.machine().lower() in ("arm64", "aarch64")
+BY_THE_CPU = {"jpeg_arith_cut60_eoi.jpg"} if ON_ARM else set()
+# Shown as on Windows, but saved as PNG with other pixels: the most levels between that PNG and what is shown, and why. Seen in
+# run 51746878826 on Linux and macOS on ARM (the same pixels on both) and on the Intel Mac (others again), never on Linux x64.
+SAVED_BY_THE_CPU = {"jxl_lossy_float.jxl": (1, "its 16 bits come from libjxl's floats, whose last bits are others on this processor")} \
+    if ON_ARM or sys.platform == "darwin" else {}
 # Two odd JPEG XR files that only Windows' own codec reads, which stands behind ours there.
 BY_ITS_CODEC = {} if sys.platform == "win32" else dict.fromkeys(("jxr_junk_pixels.jxr", "jxr_nch9a_uint16.jxr"), re.compile("jxr-native: "))
-# What macOS shows with a codec of its own, ImageIO, and other pixels than Windows' codecs have: the most levels
-# between the two (None: it says something else of the picture too, or another picture is right), and why.
-BY_IMAGEIO = {} if sys.platform != "darwin" else {
-    **dict.fromkeys(("heic_plain.heic", "heic_tiles.heic"), (3, "ImageIO spreads the colours, stored for two by two pixels, over them otherwise")),
-    # (Until our own reader has them on every system, P6-F10b. Windows' codec shows cmyk and cut as black, and of cmyka another picture.)
-    **dict.fromkeys(("wic_raw_cmyk.dng", "wic_raw_cmyka.dng", "wic_raw_cut.dng", "wic_raw_assoc.dng", "wic_raw_palette.dng", "wic_raw_bilevel.dng",
-                     "wic_raw_grey.dng", "wic_raw_grey16.dng", "wic_raw_rgb16.dng"),
-                    (None, "a DNG that no reader of ours takes; ImageIO makes 8-bit colours of it, rounded otherwise"))}
+# What macOS shows with a codec of its own, ImageIO, and other pixels than Windows' codecs have: the most levels between the two, and why.
+BY_IMAGEIO = {} if sys.platform != "darwin" else dict.fromkeys(
+    ("heic_plain.heic", "heic_tiles.heic"), (3, "ImageIO spreads the colours, stored for two by two pixels, over them otherwise"))
 SOURCES = ("png_rgb8.png", "png_grey16.png", "jpeg_444.jpg")
 
 
@@ -191,7 +186,7 @@ class One:
             self.pixels = read(raw)
             self.said += json.loads(read(raw[:-4] + ".json"))["warning"] or ""
         kind = facts.get("kind") or (json.loads(read(path + ".expect.json"))["kind"] if name not in RAWS else "raw")
-        self.kind = BY_WINDOWS if "Windows codec" in (facts.get("how") or "") and kind == "raw" else kind or "none"
+        self.kind = kind or "none"
         self.hash = short(self.pixels) if self.exit == 0 else "-"
         self.png = "-"      # the pixels of the PNG saved from it: "=" the same
         self.off = 0        # how many levels these are from its own at the most
@@ -280,7 +275,7 @@ def check_files(found, faults, news):
         why = BY_ITS_CODEC.get(name) or NOT_YET.get(kind)
         one.not_yet = bool(one.exit and why and why.search(one.said))
         within, codec = BY_IMAGEIO.get(name, (0, None))
-        if facts != "-" != one.facts != facts and within is not None:
+        if facts != "-" != one.facts != facts:
             faults.append(f"{name}: `info` says something else of the picture than on Windows: {one.told}")
         if one.not_yet:
             row["not_yet"] += 1
@@ -302,16 +297,19 @@ def check_files(found, faults, news):
                 if name in BY_THE_CPU and most < 999:
                     print(f"{name}: damaged, and up to {most} levels from Windows' pixels, as this processor makes other ones of it")
                     continue
-                if codec and most < 999 and (within is None or most <= within):
+                if codec and most <= within:
                     print(f"{name}: up to {most} levels from Windows' pixels: {codec}")
                     continue
                 row["largest"] = max(row["largest"], most)
                 if most > (WITHIN if kind in LOSSY else 0):
                     faults.append(f"{name} ({kind}): " + (f"{most} levels from Windows' pixels" if want is not None else
                                                           "other pixels than on Windows (whose aren't kept: how far apart isn't known)"))
-            # (What is saved comes from the finer numbers before they are rounded to 8 bits: another processor
-            # may have others of a lossy file there, though the same are shown.)
-            if one.png != png and not (kind in LOSSY and png != "=" and one.off <= SAVED):
+            # (Where a lossy kind is shown a little otherwise, its PNG is another one too.)
+            if one.png != png and not (kind in LOSSY and most and png != "="):
+                may, cause = SAVED_BY_THE_CPU.get(name, (0, None))
+                if cause and png != "=" and one.off <= may:
+                    print(f"{name}: saved as PNG {one.off} levels from what is shown, with other pixels than Windows' PNG: {cause}")
+                    continue
                 faults.append(f"{name}: saved as PNG it has pixels of its own ({one.png}, on Windows {png}; {one.off} levels from those shown)")
     return table
 

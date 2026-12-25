@@ -10,6 +10,7 @@ use super::runs::Runs;
 use super::{io_refusal, Out, Page};
 use crate::export::formats::{check_size, save};
 use crate::export::Refusal;
+use crate::room::more;
 
 const RUNS: Runs = Runs { least: 3, most: 127, most_other: 127, run: |n| n as u8, other: |n| 128 | n as u8 };
 const HEADER: usize = 512;
@@ -36,7 +37,7 @@ pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
     };
     // (More than 4 GB can only go in packed.)
     let whole = p.w as u64 * lines as u64;
-    if whole + (HEADER as u64) < 1 << 32 && !pays(p.w, lines, &make) {
+    if whole + (HEADER as u64) < 1 << 32 && !pays(p.w, lines, &make)? {
         head[2] = 0;
         start(out, &head)?;
         let told = |done| (page.rows_done)(done / channels as u32);
@@ -47,6 +48,7 @@ pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
     }
     // Then where each row of each channel begins, and how long each is.
     let tables = lines as usize * 8;
+    more(&mut head, tables).map_err(Refusal::Words)?;
     head.resize(HEADER + tables, 0);
     start(out, &head)?;
     let told = |done| (page.rows_done)(done / channels as u32);
@@ -68,18 +70,20 @@ pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
 
 /// Whether packing takes an eighth off, by some rows from all over the picture.
 /// (Not on how many threads there are: the file is the same for any number.)
-fn pays(w: usize, lines: u32, make: &dyn Fn(u32, &mut [u8])) -> bool {
+fn pays(w: usize, lines: u32, make: &dyn Fn(u32, &mut [u8])) -> Result<bool, Refusal> {
     let (mut line, mut packed, mut raw) = (vec![0; w], Vec::new(), 0);
     // (An odd step goes through all channels, of three and of four.)
     let step = (lines as usize / LOOKED_AT).max(1) | 1;
-    for i in (0..lines).step_by(if step % 3 == 0 { step + 2 } else { step }) {
+    let step = if step % 3 == 0 { step + 2 } else { step };
+    more(&mut packed, lines.div_ceil(step as u32) as usize * (RUNS.at_most(w) + 9)).map_err(Refusal::Words)?;
+    for i in (0..lines).step_by(step) {
         make(i, &mut line);
         RUNS.pack(&line, &mut packed);
         // (Its end, and its place in both tables.)
         packed.extend_from_slice(&[0; 9]);
         raw += w;
     }
-    packed.len() * 8 <= raw * 7
+    Ok(packed.len() * 8 <= raw * 7)
 }
 
 #[cfg(test)]

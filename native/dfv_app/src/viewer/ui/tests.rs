@@ -770,6 +770,17 @@ fn no_line_is_empty() {
     // A control that goes below leaves what pushed it with the word, not alone.
     let field = Control::Slider { value: 0, min: 0, max: 9 };
     assert_eq!(at(&[push.clone(), label, (field, "Zoom")], 70), (vec![(0, 0, 46), (46, 0, 24), (0, 21, 70)], 15 + 6 + 23));
+    // Words that go below stay at the right as a control does, and what is left above
+    // has all of its line, to the edge.
+    let grows = |t: &[(Control, &'static str)], w: i32| {
+        let nodes = t.iter().enumerate().map(|(k, (c, words))| Node { beside: k > 0, grow: k < 2, ..Node::new(k as Id, c.clone(), words) });
+        let mut t = Tree { nodes: nodes.collect(), ..Tree::default() };
+        layout::place(&mut t, Rect { x: 0, y: 0, w: w + 20, h: 100 }, &style, &letters);
+        t.nodes.iter().map(|n| (n.rect.x - 10, n.rect.y - 10, n.rect.w)).collect::<Vec<_>>()
+    };
+    let list = combo(&["A drop-down's long words"], 0);
+    assert_eq!(grows(&[(list.clone(), ""), push.clone(), (Control::Label, "Inches")], 100), [(0, 0, 100), (0, 29, 64), (64, 29, 36)]);
+    assert_eq!(at(&[button("Swap W/H"), push.clone(), push.clone(), button("Level")], 100).0, [(0, 0, 68), (0, 33, 25), (25, 33, 25), (50, 29, 50)]);
     // By itself it is a line of words with none in it, as an empty label is.
     assert_eq!(at(&[push], 100), (vec![(0, 0, 100)], 15));
 }

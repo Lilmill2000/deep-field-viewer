@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io;
 use std::os::windows::fs::FileExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The size of a page of memory.
 pub fn page() -> usize {
@@ -145,4 +146,120 @@ pub fn read_at(file: &File, buf: &mut [u8], at: u64) -> io::Result<usize> {
         Err(e) if e.raw_os_error() == Some(38) => Ok(0),
         read => read,
     }
+}
+
+// -- Stacks that can't grow (P6-W5) ------------------------------------------------
+//
+// A thread's stack has its addresses from the start, but its memory page by
+// page: the page below what is in use is marked, and when it is touched Windows
+// takes the next ones. When there is none to be had the program ends with "stack
+// overflow", though the stack is nowhere near its end. So some memory is held back
+// for them too: apart from `spare`'s, as only the system can put it there.
+
+/// What is held back for them: 42 pieces. (Most of what a thread ever needs it
+/// takes at its first work, before anything is short.)
+const FOR_STACKS: usize = 1 << 20;
+
+/// What a stack grows by: the pages Windows marks below one of Rust's threads
+/// (std has it leave 5 for the report of a stack that is really full, and one).
+const PIECE: usize = 6 << 12;
+
+/// Where it is (0: there is none), and how much of it is left, from its beginning on.
+static STACKS: AtomicUsize = AtomicUsize::new(0);
+static LEFT: AtomicUsize = AtomicUsize::new(0);
+
+#[repr(C)]
+struct Raised {
+    record: *const Record,
+    context: *const u8,
+}
+
+/// The beginning of an EXCEPTION_RECORD.
+#[repr(C)]
+struct Record {
+    code: u32,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn AddVectoredExceptionHandler(first: u32, handler: unsafe extern "system" fn(*const Raised) -> i32) -> *mut u8;
+}
+
+/// From the first call on a stack grows also when there is no memory left. `main`
+/// calls it first thing; about 10 us. False when there isn't enough memory for
+/// that: enough to say so, and no more.
+pub fn guard() -> bool {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = dfv_core::api::MEMORY_LEFT.set(memory);
+        if let Ok(at) = reserve(FOR_STACKS) {
+            STACKS.store(at as usize, Ordering::Release);
+            refill();
+            // SAFETY: our own addresses; `on_raised` has the form asked for and stays for good.
+            unsafe {
+                if LEFT.load(Ordering::Acquire) == 0 && commit(at, 2 * PIECE) {
+                    LEFT.store(2 * PIECE, Ordering::Release);
+                }
+                AddVectoredExceptionHandler(1, on_raised);
+            }
+            crate::jpeg::turbo::ready();
+        }
+    });
+    LEFT.load(Ordering::Acquire) > 2 * PIECE
+}
+
+/// Hold back again what the stacks have taken, if there is memory again.
+pub(super) fn refill() {
+    let (at, left) = (STACKS.load(Ordering::Acquire), LEFT.load(Ordering::Acquire));
+    // SAFETY: our own addresses; memory that is there already stays as it is.
+    if at != 0 && left < FOR_STACKS && unsafe { commit((at + left) as *mut u8, FOR_STACKS - left) } {
+        // (Some was taken meanwhile: next time.)
+        let _ = LEFT.compare_exchange(left, FOR_STACKS, Ordering::AcqRel, Ordering::Relaxed);
+    }
+}
+
+/// Windows found no memory for the pages below a stack: it gets a piece of ours,
+/// marked as Windows marks it, and goes on; all work is told to stop. Any other
+/// exception is passed on, and so is a stack that is really full. (It runs on that
+/// very stack, in the middle of anything: plain system calls and atomics only.)
+unsafe extern "system" fn on_raised(raised: *const Raised) -> i32 {
+    use windows::Win32::System::Memory::*;
+    const STACK_OVERFLOW: u32 = 0xC000_00FD;
+    const PASS_ON: i32 = 0;
+    const GO_ON: i32 = -1;
+    // SAFETY: Windows' own description of it; this thread's stack, whose pages
+    // below those in use are nobody's; a piece that no other thread got.
+    unsafe {
+        if (*(*raised).record).code != STACK_OVERFLOW {
+            return PASS_ON;
+        }
+        // Its addresses from the lowest on: those without memory yet, then those in use.
+        let look = |at: *const _| {
+            let mut found = MEMORY_BASIC_INFORMATION::default();
+            VirtualQuery(Some(at), &mut found, size_of::<MEMORY_BASIC_INFORMATION>());
+            found
+        };
+        let end = look((&raw const raised).cast()).AllocationBase;
+        let free = look(end);
+        if free.State != MEM_RESERVE || free.RegionSize < 2 * PIECE {
+            return PASS_ON;
+        }
+        super::spare::stop_all(1000);
+        let below = (end as usize + free.RegionSize - PIECE) as *const _;
+        while let Ok(left) = LEFT.try_update(Ordering::AcqRel, Ordering::Acquire, |left| left.checked_sub(PIECE)) {
+            decommit((STACKS.load(Ordering::Acquire) + left - PIECE) as *mut u8, PIECE);
+            // (Another may have been quicker: then the next piece.)
+            if !VirtualAlloc(Some(below), PIECE, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD).is_null() {
+                return GO_ON;
+            }
+        }
+        // The work that was stopped gives its memory back.
+        for _ in 0..2000 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            if !VirtualAlloc(Some(below), PIECE, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD).is_null() {
+                return GO_ON;
+            }
+        }
+    }
+    PASS_ON
 }

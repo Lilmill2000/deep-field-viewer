@@ -4,6 +4,7 @@
 
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::marker::PhantomData;
+use std::ops::Range;
 use std::ptr::{null_mut, NonNull};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
@@ -11,6 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use super::needs::{Asked, HEAVY, SEGMENT};
 use crate::clib::openjpeg::*;
+use crate::mapped::Mapped;
 use crate::work::spread;
 
 /// Why OpenJPEG stopped.
@@ -214,6 +216,7 @@ impl Drop for Reader<'_> {
 }
 
 fn thread(f: impl FnOnce() + Send + 'static) -> std::io::Result<std::thread::JoinHandle<()>> {
+    dfv_core::api::room_for_a_thread()?;
     std::thread::Builder::new().name("dfv jp2 lists".into()).spawn(f)
 }
 
@@ -378,6 +381,7 @@ impl<'a> Reader<'a> {
             segments: list(counts.segments)?,
             chunks: list(counts.chunks)?,
             data: Data { at: null_mut(), len: 0 },
+            lies: None,
             last: false,
         };
         // SAFETY: each list has the room the counts ask for, and the shim
@@ -436,16 +440,58 @@ pub struct Tile {
     pub segments: Vec<Segment>,
     pub chunks: Vec<Chunk>,
     data: Data,
+    /// Where its bytes lie in the file, when it doesn't have them itself.
+    pub lies: Option<Lies>,
     /// The codestream ends here, though more tiles were promised.
     pub last: bool,
 }
 
+/// A file, and of the runs of a tile's bytes in it where each begins among those
+/// bytes and in the file.
+pub struct Lies {
+    pub file: Arc<Mapped>,
+    pub runs: Vec<Range<usize>>,
+}
+
 impl Tile {
-    pub fn data(&self) -> &[u8] {
+    fn data(&self) -> &[u8] {
         if self.data.at.is_null() {
             return &[];
         }
         // SAFETY: the shim gave the pointer with its length.
         unsafe { std::slice::from_raw_parts(self.data.at, self.data.len) }
+    }
+
+    /// The bytes of a chunk; None: they aren't there.
+    pub fn bytes(&self, c: &Chunk) -> Option<&[u8]> {
+        let (mut at, len) = (c.at as usize, c.len as usize);
+        let Some(lies) = &self.lies else { return self.data().get(at..at + len) };
+        for run in &lies.runs {
+            if at < run.len() {
+                // (No packet lies in two of them.)
+                return lies.file.get(run.clone())?.get(at..at + len);
+            }
+            at -= run.len();
+        }
+        None
+    }
+
+    /// Have its bytes read from the file, if these `runs` of it are they.
+    pub fn leave(&mut self, file: &Arc<Mapped>, runs: Vec<Range<usize>>) {
+        let mut data = self.data();
+        for run in &runs {
+            let Some((own, rest)) = data.split_at_checked(run.len()) else { return };
+            // (Their ends, and one in 64 KB.)
+            let there = file.get(run.clone()).unwrap_or_default();
+            let same = |i: usize| there.get(i) == own.get(i);
+            if there.len() != own.len() || !(0..own.len()).step_by(1 << 16).chain(own.len().saturating_sub(32)..own.len()).all(same) {
+                return;
+            }
+            data = rest;
+        }
+        if data.is_empty() {
+            self.lies = Some(Lies { file: file.clone(), runs });
+            self.data = Data { at: null_mut(), len: 0 };
+        }
     }
 }

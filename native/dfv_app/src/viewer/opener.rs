@@ -24,10 +24,11 @@
 //! checks (opens, most at once, a store opened while one told to stop was
 //! still loading).
 
+use std::any::Any;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use dfv_engine::budget::ram_for_an_open;
@@ -38,7 +39,7 @@ use dfv_engine::{worker_count, Budget, Error, Frame, How, Look, Store};
 use super::cache::{self, Stamp};
 use super::colour::Screen;
 use super::os::{Msg, Win};
-use super::trace;
+use super::{previews, trace};
 
 /// What asked for a picture (the trace's `trigger`, §3.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,6 +189,8 @@ struct Inner {
     real: Option<Arc<Store>>,
     running: bool,
     retiring: Vec<Arc<Store>>,
+    /// Large things let go, with their bytes (`leaves`).
+    leaving: Vec<(Weak<dyn Any + Send + Sync>, u64)>,
     /// The window has taken the last result handed over (`_taken`).
     taken: bool,
     inbox: VecDeque<Opened>,
@@ -324,6 +327,13 @@ impl Opener {
         }
     }
 
+    /// The picture `token` once more, that there was no memory for (P6-W5).
+    pub fn again(&'static self, token: u64, path: PathBuf, page: u32) {
+        if token == self.token() {
+            self.ask(token, path, Want::Picture(Page { page, known: None }));
+        }
+    }
+
     /// `Sensor` of the RAW whose preview of `shown` pixels is on screen, into
     /// `told`; then `Msg::Opened`. A real decode wanted meanwhile comes instead.
     pub fn want_look(&'static self, token: u64, path: PathBuf, shown: (u32, u32), told: SensorCell) {
@@ -358,7 +368,8 @@ impl Opener {
                     g.inbox.push_back(Opened {
                         token: t,
                         path: p,
-                        result: Err(Error::internal("a thread to open the picture on could not be started")),
+                        // (No thread to be had: there is no memory for its stack.)
+                        result: Err(Error::memory(dfv_engine::messages::NO_MEMORY_OPEN)),
                         decode_started: trace::now(),
                         read_ms: 0.0,
                         raw: if matches!(what, Want::Real) { Raw::Real } else { Raw::No },
@@ -471,6 +482,15 @@ impl Opener {
         }
     }
 
+    /// Something large that is let go, but may be in use for a moment yet (a
+    /// preview written from it, its levels' builder): `wait_gone` waits for it.
+    pub fn leaves<T: Send + Sync + 'static>(&self, what: &Arc<T>, bytes: u64) {
+        let weak: Weak<dyn Any + Send + Sync> = Arc::downgrade(&(what.clone() as Arc<dyn Any + Send + Sync>));
+        let mut g = self.lock();
+        g.leaving.retain(|l| l.0.strong_count() > 0);
+        g.leaving.push((weak, bytes));
+    }
+
     /// The memory the picture on screen holds (given back when it is replaced).
     pub fn set_held(&self, bytes: u64) {
         self.held.store(bytes, Ordering::Release);
@@ -535,7 +555,10 @@ impl Opener {
             let (token, path, what) = {
                 let mut g = self.lock();
                 match g.wanted.take() {
-                    Some(w) => w,
+                    Some(w) => {
+                        g.taken = false;
+                        w
+                    }
                     None => {
                         g.running = false;
                         return;
@@ -552,6 +575,7 @@ impl Opener {
             // The pictures replaced or skipped are read until their loaders
             // notice they have been told to stop; until then their memory isn't free.
             self.settle(Duration::from_secs(30));
+            self.wait_gone(Duration::from_secs(3));
             if token != self.token() {
                 continue; // a newer picture has been asked for since: that one, then
             }
@@ -605,7 +629,6 @@ impl Opener {
             let ok = result.is_ok();
             {
                 let mut g = self.lock();
-                g.taken = false;
                 if g.first_armed && !g.first_handed {
                     if let Ok(l) = &result {
                         if raw == Raw::No || raw == Raw::Preview {
@@ -622,15 +645,7 @@ impl Opener {
             if ok {
                 // Until the window has put it on screen (and told the one it
                 // replaces to stop), or let it go, the next can't be budgeted.
-                let end = Instant::now() + Duration::from_secs(10);
-                let mut g = self.lock();
-                while !g.taken {
-                    let now = Instant::now();
-                    if now >= end {
-                        break;
-                    }
-                    g = self.changed.wait_timeout(g, end - now).unwrap_or_else(|p| p.into_inner()).0;
-                }
+                self.wait_taken(Duration::from_secs(10));
             }
         }
     }
@@ -652,6 +667,39 @@ impl Opener {
                 }
             }
         }
+    }
+
+    /// Wait until the window has put the last picture handed over on screen, or let
+    /// it go; `limit` at most.
+    fn wait_taken(&self, limit: Duration) {
+        let end = Instant::now() + limit;
+        let mut g = self.lock();
+        while !g.taken {
+            let now = Instant::now();
+            if now >= end {
+                return;
+            }
+            g = self.changed.wait_timeout(g, end - now).unwrap_or_else(|p| p.into_inner()).0;
+        }
+    }
+
+    /// Wait until the pictures before have left the memory, where it is short for
+    /// another like them; `limit` at most. (P6-W5. With enough of it: no wait.)
+    fn wait_gone(&self, limit: Duration) {
+        let end = Instant::now() + limit;
+        loop {
+            let bytes: u64 = {
+                let mut g = self.lock();
+                g.leaving.retain(|l| l.0.strong_count() > 0);
+                g.leaving.iter().map(|l| l.1).sum()
+            };
+            if bytes == 0 || !short_for(bytes) || Instant::now() >= end {
+                break;
+            }
+            previews::LET_GO.store(1, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        previews::LET_GO.store(0, Ordering::Release);
     }
 
     /// Wait until every store told to stop has stopped, `limit` at most.
@@ -759,6 +807,11 @@ impl Opener {
             if self.spread.load(Ordering::Acquire) {
                 store.set_spread(true);
             }
+            if token != 0 && self.held.load(Ordering::Acquire) > 0 && short_for(frame.stride() as u64 * frame.height() as u64) {
+                // The picture it replaces is to be gone before this one's reader takes its share.
+                self.wait_taken(Duration::from_secs(1));
+                self.wait_gone(Duration::from_secs(3));
+            }
             let t1 = Instant::now();
             // The outcome is in `store.status()` (error, warning, bands).
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -778,6 +831,16 @@ impl Opener {
             }
         }
     }
+}
+
+/// Whether memory is short for one more picture like one that holds `bytes`: it
+/// takes as much, and its reader at times twice that beside.
+pub fn short_for(bytes: u64) -> bool {
+    let left = dfv_engine::sys::memory();
+    // (Windows and macOS have no such limit; a job's is in `memory`.)
+    #[cfg(target_os = "linux")]
+    let left = left.into_iter().chain(dfv_engine::sys::addresses()).min();
+    left.is_some_and(|left| left / 4 < bytes)
 }
 
 /// A camera RAW's embedded JPEG opened as the picture (§12b), or None: not

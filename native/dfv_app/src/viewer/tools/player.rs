@@ -646,7 +646,7 @@ impl Drop for Player {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::cell::Cell;
     use std::path::{Path, PathBuf};
 
@@ -676,19 +676,19 @@ mod tests {
 
     /// A frame of a test's GIF: where, how long (1/100 s), what becomes of it
     /// after, and its colours by their numbers; 0 is see-through.
-    struct Part {
+    pub struct Part {
         at: (u16, u16, u16, u16),
         time: u16,
         after: u8,
         px: Box<dyn Fn(u32, u32) -> u8>,
     }
 
-    fn part(at: (u16, u16, u16, u16), time: u16, px: impl Fn(u32, u32) -> u8 + 'static) -> Part {
+    pub fn part(at: (u16, u16, u16, u16), time: u16, px: impl Fn(u32, u32) -> u8 + 'static) -> Part {
         Part { at, time, after: 1, px: Box::new(px) }
     }
 
     /// `plays`: how often; None: the file doesn't say (once).
-    fn gif(w: u16, h: u16, plays: Option<u16>, parts: &[Part]) -> Vec<u8> {
+    pub fn gif(w: u16, h: u16, plays: Option<u16>, parts: &[Part]) -> Vec<u8> {
         let mut g = b"GIF89a".to_vec();
         g.extend([w.to_le_bytes(), h.to_le_bytes()].concat());
         g.extend([0xF7, 0, 0]);

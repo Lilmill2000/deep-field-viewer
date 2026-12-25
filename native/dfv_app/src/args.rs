@@ -13,7 +13,7 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use dfv_engine::export::formats;
+use dfv_engine::export::{formats, pages};
 use dfv_engine::meta::Remove;
 
 use crate::batch::{Batch, IfExists};
@@ -553,7 +553,10 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Usage
     }
 
     // Many files into a folder (PHASE6_DESIGN 6.5).
-    match (given.to, given.out.take()) {
+    let out = given.out.take();
+    // (`--out album.pdf` says the format, too.)
+    let book = out.as_ref().and_then(|out| formats::format_for_path(Path::new(out))).filter(|f| pages::takes(f.key));
+    match (given.to.or(book.map(|f| f.key)), out) {
         (Some(format), Some(out)) => {
             if given.format.is_some() {
                 return Err(Usage(words::format_and_to()));

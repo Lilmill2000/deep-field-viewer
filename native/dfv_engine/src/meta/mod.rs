@@ -18,6 +18,7 @@ pub mod xmp;
 
 use std::path::Path;
 
+pub(crate) use self::holders::{boxes, UUID_CANON};
 use self::holders::{Source, What};
 use crate::mapped::Mapped;
 use crate::sniff::Kind;

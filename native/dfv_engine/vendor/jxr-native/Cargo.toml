@@ -1,0 +1,53 @@
+# Vendored by Deep Field Viewer (dfv_engine) from crates.io jxr-native 0.5.3
+# (https://github.com/frames-sg/jxr, MIT or Apache-2.0), the normalised manifest
+# as published, without its tests and lints. The workspace's [patch.crates-io]
+# puts it in the place of the published one. Two changes, marked "DFV CHANGE" in
+# the source:
+#   - src/lib.rs, src/encode.rs, src/encode/bands.rs: `encode_codestreams_while`,
+#     which asks at each band of rows, and before each tile and each component of
+#     one, whether to go on (P6-N5).
+#   - src/lib.rs, src/decode.rs, src/decode/{output,stream,strips}.rs:
+#     `decode_cpu_rows`: the rows of a picture are handed on as they are finished,
+#     and who takes them can stop it (P6-F20b, 2026-12-24).
+# Why: a save that was cancelled was coded to its end first (PHASE6_DESIGN 6.3,
+# "As built (P6-N5)"); what is written is the same, byte for byte. And a picture
+# bigger than the memory: the library itself holds a few rows of one, but had to
+# have a place for all of it, or was asked for a part at a time and then read each
+# tile again from its top (PHASE6_DESIGN 5.3 rule 7).
+#   - src/memory.rs, and where it is used: what grows with the picture is asked for
+#     with `try_reserve`, and a refusal unwinds with `NoMemory`.
+# Why: a refused `vec![0; n]` ended the program with some 15 MB too little for a
+# JPEG XR of 6 megapixels (P6-W5b's review).
+[package]
+edition = "2024"
+rust-version = "1.99.0"
+name = "jxr-native"
+version = "0.5.3"
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Safe Rust JPEG XR parser, CPU decoder, CPU encoder, and Annex-A writer"
+homepage = "https://frames-sg.com/rust-jpeg-xr-codec/"
+readme = false
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/frames-sg/jxr"
+resolver = "2"
+
+[lib]
+name = "jxr_native"
+path = "src/lib.rs"
+
+[dependencies.fearless_simd]
+version = "1.0.0"
+
+[dependencies.jxr-core]
+version = "=0.5.1"
+
+[dependencies.jxr-math]
+version = "=0.2.1"
+
+[dependencies.rayon]
+version = "1"

@@ -17,7 +17,7 @@
 
 use crate::colour::adobe_rgb;
 use crate::text::round4;
-use crate::sane_ppi;
+use crate::{room, sane_ppi};
 
 /// How far into the file the header may reach (jpeg_parallel.py:517).
 pub const HEAD_MAX: usize = 64 << 20;
@@ -582,7 +582,11 @@ fn facts(head: &[u8], segs: &[Segment], bands: u8) -> Facts {
             _ => {}
         }
     }
-    let icc: Vec<u8> = chunks.iter().map_while(|c| *c).flatten().copied().collect();
+    let parts = chunks.iter().map_while(|c| *c);
+    let mut icc: Vec<u8> = Vec::new();
+    if room::or_left_out(room::more(&mut icc, parts.clone().map(<[u8]>::len).sum())).is_some() {
+        parts.for_each(|p| icc.extend_from_slice(p));
+    }
     let tags = exif.and_then(|e| e.strip_prefix(b"Exif\0\0")).map(exif_tags).unwrap_or_default();
     let turn = match tags.orientation {
         Some(t @ 2..=8) => t as u8,

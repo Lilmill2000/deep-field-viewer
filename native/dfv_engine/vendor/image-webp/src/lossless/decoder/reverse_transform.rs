@@ -21,21 +21,26 @@ pub(crate) enum TransformType {
     },
 }
 
+/// DFV CHANGE: `image_data` begins with row `first` of the image, which is done
+/// already unless `begins`.
 pub(crate) fn apply_predictor_transform(
     image_data: &mut [u8],
     width: u16,
-    height: u16,
+    first: usize,
     size_bits: u8,
     predictor_data: &[u8],
+    begins: bool,
 ) -> Result<(), DecodingError> {
     let block_xsize = usize::from(subsample_size(width, size_bits));
     let width = usize::from(width);
-    let height = usize::from(height);
+    let height = image_data.len() / (4 * width);
 
     // Handle top and left borders specially. This involves ignoring mode and using specific
     // predictors for each.
-    image_data[3] = image_data[3].wrapping_add(255);
-    apply_predictor_transform_1(image_data, 4..width * 4, width);
+    if begins {
+        image_data[3] = image_data[3].wrapping_add(255);
+        apply_predictor_transform_1(image_data, 4..width * 4, width);
+    }
     for y in 1..height {
         for i in 0..4 {
             image_data[y * width * 4 + i] =
@@ -45,7 +50,7 @@ pub(crate) fn apply_predictor_transform(
 
     for y in 1..height {
         for block_x in 0..block_xsize {
-            let block_index = (y >> size_bits) * block_xsize + block_x;
+            let block_index = ((first + y) >> size_bits) * block_xsize + block_x;
             let predictor = predictor_data[block_index * 4 + 1];
             let start_index = (y * width + (block_x << size_bits).max(1)) * 4;
             let end_index = (y * width + ((block_x + 1) << size_bits).min(width)) * 4;
@@ -350,9 +355,11 @@ pub fn apply_predictor_transform_13(image_data: &mut [u8], range: Range<usize>, 
     }
 }
 
+/// DFV CHANGE: `image_data` begins with row `first` of the image.
 pub(crate) fn apply_color_transform(
     image_data: &mut [u8],
     width: u16,
+    first: usize,
     size_bits: u8,
     transform_data: &[u8],
 ) {
@@ -360,7 +367,7 @@ pub(crate) fn apply_color_transform(
     let width = usize::from(width);
 
     for (y, row) in image_data.chunks_exact_mut(width * 4).enumerate() {
-        let row_transform_data_start = (y >> size_bits) * block_xsize * 4;
+        let row_transform_data_start = ((first + y) >> size_bits) * block_xsize * 4;
         // the length of block_tf_data should be `block_xsize * 4`, so we could slice it with [..block_xsize * 4]
         // but there is no point - `.zip()` runs until either of the iterators is consumed,
         // so the extra slicing operation would be doing more work for no reason

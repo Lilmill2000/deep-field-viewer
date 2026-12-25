@@ -37,6 +37,11 @@ impl Scale {
         self.colours + self.alpha.is_some() as usize
     }
 
+    /// Room for those of `n` pixels more.
+    pub fn room(&self, n: usize, out: &mut Vec<f64>) -> Result<(), Error> {
+        crate::room::more(out, n * self.kept())
+    }
+
     /// Those of the pixel `px`.
     #[inline]
     pub fn take(&self, px: &[u8], out: &mut Vec<f64>) {

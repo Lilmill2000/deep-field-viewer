@@ -4,13 +4,15 @@
 //! the work then takes it bit by bit, it stays promised until the work ends:
 //! a second development, or a frame, that wouldn't fit beside it waits.
 
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::io::{self, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::budget::available_ram;
 use crate::error::Error;
 use crate::messages;
+use crate::sys::spare::Unasked;
 
 /// Bytes promised to the work running now.
 static PROMISED: Mutex<u128> = Mutex::new(0);
@@ -34,7 +36,8 @@ fn to_be_had(bytes: u128) -> bool {
 /// The same while other work runs. Only asked: what a try gets is missing for
 /// a moment, and the work may want it in that moment.
 fn said_to_be_had(bytes: u128) -> bool {
-    crate::sys::memory().is_none_or(|left| bytes <= left as u128)
+    // (Under `ulimit -v` the addresses run out before the memory.)
+    crate::sys::left().is_none_or(|left| bytes <= left as u128)
 }
 
 /// A task of the pool doesn't wait for other work: that may need its thread.
@@ -44,7 +47,7 @@ fn may_wait() -> bool {
 
 /// Memory promised, until this is dropped. Whoever holds one takes no second
 /// and no `Frame`: either may wait for the first to end.
-pub(crate) struct Room(u128);
+pub(crate) struct Room(u128, #[allow(dead_code)] Option<Unasked>);
 
 impl Room {
     /// `need` bytes: free, to be had, and not promised to others. While they
@@ -52,13 +55,18 @@ impl Room {
     /// counted twice: seldom a longer wait, never a promise too many). A
     /// Memory error when there is no room though nothing else runs.
     pub(crate) fn take(need: u128, cancel: &AtomicI32) -> Result<Room, Error> {
+        Room::when(to_be_had, need, cancel)
+    }
+
+    /// `alone`: how to find out while nothing else is promised.
+    fn when(alone: fn(u128) -> bool, need: u128, cancel: &AtomicI32) -> Result<Room, Error> {
         let mut held = promised();
         loop {
             let all = need + *held;
-            let had = if *held == 0 { to_be_had } else { said_to_be_had };
+            let had = if *held == 0 { alone } else { said_to_be_had };
             if all as f64 <= available_ram() as f64 * 0.95 && had(all) {
                 *held = all;
-                return Ok(Room(need));
+                return Ok(Room(need, Some(Unasked::begin())));
             }
             if *held == 0 || !may_wait() {
                 return Err(Error::memory(messages::NO_MEMORY_TO_READ));
@@ -71,17 +79,41 @@ impl Room {
     }
 }
 
+/// Room for some of the system's decoders of `each` bytes, for `beside` and
+/// 16 MB: how many there is room for now, one to `most`. (Windows' HEVC decoder
+/// waits for ever for a thread of its own that was refused memory: P6-W5.)
+pub(crate) fn for_decoders(most: usize, each: u128, beside: u128, cancel: &AtomicI32) -> Result<(usize, Room), Error> {
+    let beside = beside + (16 << 20);
+    let left = crate::sys::left().map_or(u64::MAX, |left| left.min(available_ram())) as u128;
+    let n = (left * 9 / 10).saturating_sub(beside) / each.max(1);
+    let n = n.clamp(1, most.max(1) as u128) as usize;
+    // (Not by getting it: that is 100 MB which the program never has at once.)
+    Ok((n, Room::when(said_to_be_had, beside + n as u128 * each, cancel)?))
+}
+
 impl Room {
     /// `need` bytes at once or not at all: for work whose threads hold several
     /// (they can't wait for each other), and take what they were promised
     /// while others ask. So it is only asked for.
     pub(crate) fn now(need: u64) -> Option<Room> {
+        Some(Room(Room::asking(need)?.keep(), Some(Unasked::begin())))
+    }
+
+    /// The same for work that asks for its large blocks and can be refused one.
+    pub(crate) fn asking(need: u64) -> Option<Room> {
         let mut held = promised();
         let all = need as u128 + *held;
         said_to_be_had(all).then(|| {
             *held = all;
-            Room(need as u128)
+            Room(need as u128, None)
         })
+    }
+
+    /// What was promised, which stays so.
+    fn keep(self) -> u128 {
+        let need = self.0;
+        std::mem::forget(self);
+        need
     }
 }
 
@@ -103,6 +135,163 @@ pub(crate) fn beside(len: usize) -> MutexGuard<'static, u128> {
     held
 }
 
+// -- Large blocks ask first (P6-W5) --------------------------------------------------
+//
+// A refused `vec![0; n]` or `collect` ends the program, unless it is small enough
+// for what is held back (`sys::spare::LARGEST`). Whatever grows with the picture
+// or its file is asked for with one of these.
+
+fn no_room<E>(_: E) -> Error {
+    Error::memory(messages::NO_MEMORY_TO_READ)
+}
+
+/// Room for `n` more, as `Vec::reserve` makes it.
+pub(crate) fn more<T>(v: &mut Vec<T>, n: usize) -> Result<(), Error> {
+    v.try_reserve(n).map_err(no_room)
+}
+
+/// `n` zeros. The system's own, as `vec![0; n]` has them: written one by one they
+/// would take a GIF's palette half its time.
+pub fn filled<T: Plain>(n: usize) -> Result<Vec<T>, Error> {
+    let layout = std::alloc::Layout::array::<T>(n).map_err(no_room)?;
+    if layout.size() == 0 {
+        return Ok(Vec::new());
+    }
+    // SAFETY: the size is not 0; the memory is the global allocator's, `n` values
+    // whose bits may all be 0 (`Plain`), and the vector's own.
+    unsafe {
+        let p = std::alloc::alloc_zeroed(layout) as *mut T;
+        if p.is_null() { Err(no_room(())) } else { Ok(Vec::from_raw_parts(p, n, n)) }
+    }
+}
+
+/// # Safety
+/// All bits 0 must be a value of the type.
+pub unsafe trait Plain: Copy + Default + Send + Sync + 'static {}
+// SAFETY: 0.
+unsafe impl Plain for u8 {}
+// SAFETY: 0.
+unsafe impl Plain for i8 {}
+// SAFETY: 0.
+unsafe impl Plain for u16 {}
+// SAFETY: 0.
+unsafe impl Plain for i16 {}
+// SAFETY: 0.
+unsafe impl Plain for i32 {}
+// SAFETY: 0.
+unsafe impl Plain for u32 {}
+// SAFETY: 0.0.
+unsafe impl Plain for f32 {}
+// SAFETY: 0.0.
+unsafe impl Plain for f64 {}
+// SAFETY: 0, four times (the nodes of a CMYK profile's table).
+unsafe impl Plain for [u16; 4] {}
+// SAFETY: 0, four times (the cells of a GIF's palette).
+unsafe impl Plain for [u32; 4] {}
+// SAFETY: 0, four times.
+unsafe impl Plain for [u64; 4] {}
+// SAFETY: 0, four times.
+unsafe impl Plain for [u8; 4] {}
+// SAFETY: 0.0, four times.
+unsafe impl Plain for [f32; 4] {}
+
+/// `from` once more.
+pub(crate) fn copied<T: Clone>(from: &[T]) -> Result<Vec<T>, Error> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(from.len()).map_err(no_room)?;
+    v.extend_from_slice(from);
+    Ok(v)
+}
+
+/// The `parts` of `file` (from, to), one after the other.
+pub(crate) fn joined(file: &[u8], parts: &[(usize, usize)]) -> Result<Vec<u8>, Error> {
+    let mut v = Vec::new();
+    more(&mut v, parts.iter().map(|p| p.1 - p.0).sum())?;
+    parts.iter().for_each(|p| v.extend_from_slice(&file[p.0..p.1]));
+    Ok(v)
+}
+
+/// How many pieces were left out that there was no room for (`or_left_out`).
+static LEFT_OUT: AtomicUsize = AtomicUsize::new(0);
+
+/// `piece`, for a reader that can only go on without one it had no room for: what
+/// comes of it isn't used (`work::unless_no_memory` around it says why).
+pub(crate) fn or_left_out<T>(piece: Result<T, Error>) -> Option<T> {
+    if piece.is_err() {
+        leave_out();
+    }
+    piece.ok()
+}
+
+/// Whether there is room for `n` more, for work that can't give an error back; where
+/// there is none it leaves its part out, as with `or_left_out`.
+pub(crate) fn had<T>(v: &mut Vec<T>, n: usize) -> bool {
+    or_left_out(more(v, n)).is_some()
+}
+
+/// Something was not done for want of memory, whatever is made of that: a C
+/// library's refused request, which `sys::spare` doesn't hear of, comes here.
+pub(crate) fn leave_out() {
+    LEFT_OUT.fetch_add(1, Ordering::AcqRel);
+}
+
+pub(crate) fn left_out() -> usize {
+    LEFT_OUT.load(Ordering::Acquire)
+}
+
+/// A colour profile once more: some have megabytes.
+pub(crate) fn profile(icc: &[u8]) -> Vec<u8> {
+    or_left_out(copied(icc)).unwrap_or_default()
+}
+
+/// What `items` gives, at most `n` of them.
+pub(crate) fn collected<T>(n: usize, items: impl Iterator<Item = T>) -> Result<Vec<T>, Error> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(no_room)?;
+    v.extend(items.take(n));
+    Ok(v)
+}
+
+/// A file in memory: what is written asks first for its room, as `more` does (a
+/// `Vec` or a `Cursor` that is written to doesn't).
+#[derive(Default)]
+pub(crate) struct Written {
+    pub bytes: Vec<u8>,
+    at: usize,
+}
+
+impl Write for Written {
+    fn write(&mut self, from: &[u8]) -> io::Result<usize> {
+        let end = self.at + from.len();
+        let no_room = |_| io::Error::from(io::ErrorKind::OutOfMemory);
+        self.bytes.try_reserve(end.saturating_sub(self.bytes.len())).map_err(no_room)?;
+        if self.at > self.bytes.len() {
+            self.bytes.resize(self.at, 0);
+        }
+        let over = from.len().min(self.bytes.len() - self.at);
+        self.bytes[self.at..self.at + over].copy_from_slice(&from[..over]);
+        self.bytes.extend_from_slice(&from[over..]);
+        self.at = end;
+        Ok(from.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for Written {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let at = match to {
+            SeekFrom::Start(at) => Some(at),
+            SeekFrom::Current(by) => (self.at as u64).checked_add_signed(by),
+            SeekFrom::End(by) => (self.bytes.len() as u64).checked_add_signed(by),
+        };
+        self.at = at.and_then(|at| usize::try_from(at).ok()).ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(self.at as u64)
+    }
+}
+
 /// Held by the tests that promise most of the memory, and by those that a
 /// frame waiting for it would fail: the promises are the whole process's.
 #[cfg(test)]
@@ -112,6 +301,24 @@ pub(crate) static ALONE: Mutex<()> = Mutex::new(());
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn written_in_memory_as_in_a_file() {
+        let (mut own, mut std) = (Written::default(), io::Cursor::new(Vec::new()));
+        for out in [&mut own as &mut dyn Each, &mut std] {
+            out.write_all(b"0123456789").unwrap();
+            assert_eq!(out.seek(SeekFrom::Start(4)).unwrap(), 4);
+            out.write_all(b"abcdefgh").unwrap();
+            assert_eq!(out.seek(SeekFrom::End(3)).unwrap(), 15);
+            out.write_all(b"x").unwrap();
+            assert_eq!(out.seek(SeekFrom::Current(-15)).unwrap(), 1);
+            out.write_all(b"yz").unwrap();
+            assert!(out.seek(SeekFrom::Current(-9)).is_err());
+        }
+        trait Each: Write + Seek {}
+        impl<T: Write + Seek> Each for T {}
+        assert_eq!(own.bytes, std.into_inner());
+    }
 
     #[test]
     fn what_is_promised_is_not_promised_twice() {
@@ -136,7 +343,8 @@ mod tests {
             second.join().unwrap().unwrap() - ends
         });
         assert!(ended < Duration::from_secs(2), "{ended:?}");
-        assert_eq!(*promised(), 0);
+        // (Other tests' decoders may hold theirs.)
+        assert!(*promised() < most / 2);
         // Never more than there is, whoever asks.
         assert_eq!(Room::take(1 << 60, &go).err().map(|e| e.kind), Some(crate::ErrorKind::Memory));
     }

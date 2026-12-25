@@ -31,6 +31,7 @@ use std::sync::Mutex;
 use super::{nsgif, pil, Refused};
 use crate::budget::{Budget, LevelPlan};
 use crate::error::{Error, ErrorKind};
+use crate::work::next_reader;
 use crate::mapped::Mapped;
 use crate::messages;
 use crate::rich::{Got, More};
@@ -315,9 +316,10 @@ impl GifStream {
                 // has black past the table). Else libvips again without
                 // `fail_on`, whose decode fails the same way.
                 marks.again();
+                next_reader();
                 if let Ok(d) = pil::read_gif(&self.path, &self.data, self.budget) {
                     if (d.width, d.height) == (w, h) {
-                        let (rgb, _) = super::to_rgb8(&d);
+                        let (rgb, _) = super::to_rgb8(&d)?;
                         out.copy_from_slice(&rgb);
                         *self.how.lock().unwrap_or_else(|p| p.into_inner()) = Some("GIF via Pillow".into());
                         marks.rows_done(h as u32);
@@ -427,13 +429,14 @@ fn plan_gif(path: &Path, budget: Budget) -> Result<(Header, Plan), Error> {
     };
     // Pillow (`_plan_array`): its TooBig is kept for the end, as Python
     // tries libvips again first.
+    next_reader();
     let mut too_big = None;
     let pillow = match pil::read_gif(path, &data, budget) {
         Ok(d) => {
             let mut header = Header::new(path, Kind::Gif);
             header.how = "GIF via Pillow".into();
             header.moves = scanned.count > 1;
-            return Ok(super::whole_from_decoded(header, d));
+            return super::whole_from_decoded(header, d);
         }
         Err(Refused::Said(words)) => words,
         Err(Refused::Unidentified) => pil::cannot_identify(path),
@@ -815,7 +818,7 @@ mod tests {
             assert!(data.len() > 65536 + 64, "{} bytes: Pillow reads it all in one go", data.len());
             let budget = Budget { ram: 1 << 30, workers: 4 };
             let pillow = super::pil::read_gif(std::path::Path::new("t.gif"), &data, budget).expect("Pillow reads it");
-            let (want, _) = super::super::to_rgb8(&pillow);
+            let (want, _) = super::super::to_rgb8(&pillow).unwrap();
             assert_eq!((&want[..3], &want[3..6]), (&[0, 200, 0][..], &[0, 0, 0][..]), "Pillow's colours");
             for workers in [1, 4] {
                 let what = format!("interlaced {interlaced}, {workers} workers");

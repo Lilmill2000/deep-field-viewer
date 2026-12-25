@@ -20,8 +20,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
+use super::anim::takes;
 use super::colour_plan::Colour;
-use super::extra::{self, Alpha, Colours, Keeps, Page, Pixels, Several};
+use super::extra::{self, Alpha, Colours, Keeps, Page, Pixels};
 use super::follow::Source;
 use super::formats::{self, SaveFormat};
 use super::geometry::{axis_crop_pixels, is_level};
@@ -31,15 +32,16 @@ use super::progress::{Stage, Told};
 use super::tiff::Shape;
 use super::{cancelled, conversion, loading_work, ms_since, png, refusal, steps, writing_work, Job, Refusal, Request, Road, Saved, Steps};
 use crate::budget::Budget;
-use crate::colour::{plan_deep, profile_is_srgb, profile_name, shown};
+use crate::colour::{plan_deep, profile_is_srgb, profile_name, shown, ToSrgb};
 use crate::error::{Error, ErrorKind};
 use crate::messages;
 use crate::meta::Blocks;
 use crate::rich::change::{brought, by_rows, calm_unseen, crop, cut_corners, reaches_out, seen_through, tame, Mix, Row};
+use crate::rich::read::upright;
 use crate::rich::resize::{called, resized, turned};
 use crate::rich::{Got, More, Picture, Samples};
 use crate::sniff::Kind;
-use crate::store::{Header, Store};
+use crate::store::{Beside, Header, Store};
 use crate::tiff::rich::measured;
 use crate::tiff::tone::Stretch;
 
@@ -55,11 +57,10 @@ const TAKES: [&str; 24] = [
 const NUMBERS: [&str; 5] = ["tiff", "jxr", "pfm", "exr", "hdr"];
 
 /// What a file of format `key` has of a picture today (`dfv_app formats`): its row of
-/// the table, less what no writer is given yet. (Several pictures: the first, until F15
-/// has them saved.)
+/// the table, less what no writer is given yet.
 pub fn keeps(key: &str) -> Option<Keeps> {
     let row = extra::of(key)?.keeps;
-    Some(Keeps { several: Several::First, ..formats::save(key).and_then(given).unwrap_or(row) })
+    Some(Keeps { several: row.several, ..formats::save(key).and_then(given).unwrap_or(row) })
 }
 
 /// What a file of `fmt` is given: what the format keeps, or a plain picture.
@@ -131,7 +132,18 @@ pub enum Lost {
     /// These of its EXIF, XMP and IPTC, or a part of them; and the format's name.
     /// (Said after a save only, as `Source` is: nothing looks for them before.)
     Details(Blocks, Why, &'static str),
-    /// All of them: its file isn't the one any more that was opened, or isn't there.
+    /// An animation's frames after so many: its file is damaged there. (Said after a
+    /// save only.)
+    Frames(u32),
+    /// The pages of a TIFF behind so many, if there are any: it is damaged there. (Said
+    /// after a save only.)
+    Pages(u32),
+    /// The still picture of a file that is none of its animation's frames, all of which
+    /// are saved (`Header::apart`).
+    Still,
+    /// The animation of a file of which such a picture is saved.
+    Film,
+    /// All of its details: its file isn't the one any more that was opened, or isn't there.
     Source,
 }
 
@@ -171,6 +183,11 @@ impl Lost {
                     Why::NoRoom => format!("{format} has no room for all of the picture's {what} details: some were left out."),
                 }
             }
+            Lost::Frames(n) => format!("The animation's file is damaged after frame {n}: the frames up to there are saved."),
+            Lost::Pages(1) => "The file is damaged after its first page: only that is saved.".into(),
+            Lost::Pages(n) => format!("The file is damaged after page {n}: the pages up to there are saved."),
+            Lost::Still => "The still picture that the file holds beside the animation is left out.".into(),
+            Lost::Film => "The animation that the file holds beside the picture is left out.".into(),
             Lost::Source => "The picture's file was changed or removed after it was opened: the details in it (EXIF, XMP, IPTC) were left out.".into(),
         }
     }
@@ -200,6 +217,10 @@ impl Lost {
             Lost::Colours(_) => "only black and white".into(),
             Lost::Memory(_) => "what there is memory for".into(),
             Lost::Details(blocks, ..) => format!("no {} details", blocks.words()),
+            Lost::Frames(n) => format!("only {n} frames"),
+            Lost::Pages(n) => format!("only {n} pages"),
+            Lost::Still => "no still picture beside the animation".into(),
+            Lost::Film => "no animation beside the picture".into(),
             Lost::Source => "no details".into(),
         }
     }
@@ -209,6 +230,7 @@ impl Lost {
 /// as its header can say. `eight_bits`: asked for (`Request`), so no loss.
 pub fn loses(h: &Header, fmt: &SaveFormat, eight_bits: bool) -> Vec<Lost> {
     let mut lost = lost(h, fmt, eight_bits, want(h.more, fmt, eight_bits).map(|w| (w.alpha, w.bits)));
+    lost.extend((h.apart.is_some() && h.moves && takes(fmt.key)).then_some(Lost::Still));
     match given(fmt).map(|k| k.colours) {
         None | Some(Colours::All) => {}
         Some(Colours::Grey) if h.grey => {}
@@ -229,6 +251,7 @@ pub fn keeps_line(h: &Header, fmt: &SaveFormat, eight_bits: bool) -> Option<Stri
         lost.iter().any(|l| match l {
             Lost::Bits(_) => keeps.bits > 8,
             Lost::Transparency => keeps.alpha != Alpha::No,
+            Lost::Still | Lost::Film => takes(fmt.key),
             _ => false,
         })
     };
@@ -257,7 +280,12 @@ pub(super) fn lost(h: &Header, fmt: &SaveFormat, eight_bits: bool, written: Opti
         Some(Alpha::OnOff) if alpha => Some(Lost::Half),
         _ => (!alpha).then_some(Lost::Transparency),
     };
-    depth.into_iter().chain(cover).collect()
+    // (Of one that moves whoever saves it knows whether a frame is saved, or all.)
+    let beside = h.apart.filter(|_| !h.moves).map(|b| match b {
+        Beside::Still => Lost::Still,
+        Beside::Film => Lost::Film,
+    });
+    depth.into_iter().chain(cover).chain(beside).collect()
 }
 
 // -- What it takes --------------------------------------------------------------------
@@ -353,7 +381,8 @@ pub(super) struct Look {
 /// `saved` by any road, with a word about it where what was lost was lost for want of
 /// memory: `short`.
 pub(super) fn told_why(mut saved: Saved, h: &Header, req: &Request, short: bool) -> Saved {
-    let Some(want) = want(h.more, req.fmt, req.eight_bits).filter(|_| short) else { return saved };
+    // (What was read a few rows at a time came as 8-bit RGB for the same reason.)
+    let Some(want) = want(h.more.or(h.left_out), req.fmt, req.eight_bits).filter(|_| short || h.left_out.is_some()) else { return saved };
     let of = |l: &Lost| match l {
         Lost::Transparency => want.alpha.then_some(true),
         Lost::Bits(_) => (want.bits > 8).then_some(false),
@@ -381,6 +410,10 @@ pub(super) fn save(
 ) -> Option<Result<Saved, Refusal>> {
     let h = store.header();
     let mut eight_bits = req.eight_bits;
+    // (With all the memory there is it may not have to be read a few rows at a time.)
+    if req.all_or_none && self::want(h.left_out, req.fmt, eight_bits).is_some() {
+        return Some(Err(Refusal::Words(Error::memory(""))));
+    }
     let mut want = want(h.more, req.fmt, eight_bits).filter(|_| wanted(h, req))?;
     // (What is refused here is refused there, in its turn.)
     let mut s = steps(h, req, out, req.ram, None).ok()?;
@@ -442,7 +475,13 @@ pub(super) fn save(
     if cancelled(cancel) {
         return Some(Err(Refusal::Cancelled));
     }
-    *short |= matches!(&got, Err(e) if e.kind == ErrorKind::Memory);
+    // (A reader says TooBig where it sees that before.)
+    if matches!(&got, Err(e) if matches!(e.kind, ErrorKind::Memory | ErrorKind::TooBig)) {
+        if req.all_or_none {
+            return Some(Err(Refusal::Words(Error::memory(""))));
+        }
+        *short = true;
+    }
     let got = got.ok().flatten();
     if got.is_none() && !loaded && store.changed() {
         // (The plain road would read what is there now, too.)
@@ -459,7 +498,7 @@ pub(super) fn save(
         known => (known.flatten() == Some(true), None),
     };
     // (Before the job reads the details, which are to say of the colours what the file does.)
-    let as_they_are = got.picture.bits().min(want.bits) == 32 && !got.light && stay(&mut s, req, measured);
+    let as_they_are = got.picture.bits().min(want.bits) == 32 && !got.light && stay(&mut s, req, measured, known == Some(Some(false)) && h.kind != Kind::Tiff);
     let floats = Floats { measured: measured || scaled, scale, as_they_are };
     let mut job = Job::new(store, req, out, &s, cancel);
     (job.out_w, job.out_h) = (out_w, out_h);
@@ -507,6 +546,70 @@ impl How {
     }
 }
 
+/// The frames of a moving picture on their way into another (`anim`): what
+/// `Job::from_rich` does to a picture is done to each, which is 8-bit RGBA.
+pub(super) struct Cut<'a> {
+    how: How,
+    s: &'a Steps<'a>,
+    turn: u8,
+    linear: bool,
+    to_srgb: Option<ToSrgb>,
+}
+
+impl<'a> Cut<'a> {
+    pub(super) fn new(req: &Request, s: &'a Steps<'a>) -> Result<Cut<'a>, Refusal> {
+        let how = How::new(s.header, s, Want { alpha: true, bits: 8, holds_alpha: true });
+        let to_srgb = if s.convert { Some(conversion(s.icc, s.header.grey)?) } else { None };
+        Ok(Cut { how, s, turn: s.header.turn, linear: req.linear, to_srgb })
+    }
+
+    /// Whether some pixels may be see-through that weren't in the picture.
+    pub(super) fn corners(&self) -> bool {
+        self.how.corners
+    }
+
+    /// Whether the frames stay as they are.
+    pub(super) fn nothing(&self) -> bool {
+        self.turn <= 1 && self.how.own && self.to_srgb.is_none() && self.s.whole(self.s.header)
+    }
+
+    /// `canvas`, as its file stores it, as it is to be: RGBA of the new size.
+    pub(super) fn of(&self, canvas: Vec<u8>, cancel: &AtomicI32) -> Result<Vec<u8>, Error> {
+        let (h, s) = (self.s.header, self.s);
+        let (width, height) = h.stored_size();
+        let mut picture = Picture { width, height, alpha: true, samples: Samples::U8(canvas) };
+        picture = upright(picture, self.turn, 1, cancel)?;
+        if self.how.own {
+            crop(&mut picture, self.how.crop)?;
+        } else if self.how.level {
+            picture = resized(&picture, self.how.crop, s.out_w, s.out_h, self.linear, 1, cancel)?;
+        } else {
+            picture = turned(&picture, s.b, s.angle, s.out_w, s.out_h, self.linear, 1, cancel)?;
+            if self.how.corners {
+                cut_corners(&mut picture, (0, 0), (s.out_w, s.out_h), s.b, s.angle, (h.width, h.height), 1, cancel)?;
+            }
+        }
+        let Samples::U8(mut px) = picture.samples else { return Err(Error::internal("8 bits went in")) };
+        if let Some(to_srgb) = &self.to_srgb {
+            to_screen(to_srgb, &mut px, 4);
+        }
+        Ok(px)
+    }
+}
+
+/// Pixels of `c` samples brought to sRGB.
+fn to_screen(to_srgb: &ToSrgb, px: &mut [u8], c: usize) {
+    // (Neither can refuse whole pixels.)
+    let _ = if c == 3 {
+        to_srgb.convert(px)
+    } else {
+        px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+        let done = to_srgb.convert_bgrx(px);
+        px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+        done
+    };
+}
+
 /// What is known of a TIFF's floats before anything is done with them.
 struct Floats {
     /// They are no display values (`More::measured`).
@@ -532,11 +635,16 @@ fn light(fmt: &SaveFormat, lossless: bool) -> bool {
 /// Whether a TIFF's floats stay the numbers they are in the new file; what that
 /// says of their colours is in `s` then. So it is with those that are scaled to
 /// be shown (`measured`) also when they were to be made sRGB: with its profile
-/// they would be taken for what they aren't.
-fn stay(s: &mut Steps, req: &Request, measured: bool) -> bool {
+/// they would be taken for what they aren't. Without a profile the values of a
+/// screen (`shown`: the source is known to have those) are sRGB's, and tagged so:
+/// a reader would scale them if any is below 0 or above 1.
+fn stay(s: &mut Steps, req: &Request, measured: bool, shown: bool) -> bool {
     let auto = req.colour == Colour::Auto;
     if light(req.fmt, req.lossless()) || !(auto || measured) {
         return false;
+    }
+    if shown && s.icc.is_none() {
+        return true;
     }
     s.embed = profile_of_floats(s);
     s.untold = s.embed.is_none();
@@ -550,7 +658,7 @@ fn stay(s: &mut Steps, req: &Request, measured: bool) -> bool {
     true
 }
 
-fn failed(e: Error) -> Refusal {
+pub(super) fn failed(e: Error) -> Refusal {
     match e.kind {
         ErrorKind::Cancelled => Refusal::Cancelled,
         _ => Refusal::Words(e),
@@ -691,18 +799,7 @@ impl<'a> Job<'a> {
         by_rows(&mut picture.samples, area[1]..area[1] + area[3], row, req.threads.max(1), self.cancel, &|_, row| {
             let within = within.clone();
             match (row, &plain, &deep) {
-                (Row::U8(v), Some(to_srgb), _) => {
-                    let px = &mut v[within];
-                    // (Neither can refuse whole pixels.)
-                    let _ = if c == 3 {
-                        to_srgb.convert(px)
-                    } else {
-                        px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
-                        let done = to_srgb.convert_bgrx(px);
-                        px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
-                        done
-                    };
-                }
+                (Row::U8(v), Some(to_srgb), _) => to_screen(to_srgb, &mut v[within], c),
                 (Row::U16(v), _, Some(to_srgb)) => to_srgb.convert(&mut v[within], c),
                 (Row::F32(v), _, Some(to_srgb)) => to_srgb.convert_floats(&mut v[within], c, !carries),
                 _ => {}
@@ -795,9 +892,9 @@ fn as_shown(picture: &mut Picture, area: [u32; 4], light: bool, scale: Option<St
 }
 
 /// A part of a picture, for a writer that takes rows as their bytes.
-struct Rows<'a> {
-    picture: &'a Picture,
-    area: [u32; 4],
+pub(super) struct Rows<'a> {
+    pub picture: &'a Picture,
+    pub area: [u32; 4],
 }
 
 impl Source for Rows<'_> {

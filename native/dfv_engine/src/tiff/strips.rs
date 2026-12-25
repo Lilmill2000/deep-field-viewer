@@ -509,6 +509,8 @@ impl Inflater {
             z::inflateInit2_(strm.as_mut_ptr(), bits, z::zlibVersion(), std::mem::size_of::<z::z_stream>() as i32)
         };
         if r == z::Z_MEM_ERROR {
+            // (Not every reader looks why.)
+            crate::room::leave_out();
             return Err(super::jpeg::NO_ROOM.into());
         }
         if r != z::Z_OK {
@@ -541,6 +543,9 @@ impl Inflater {
         let r = unsafe { z::inflate(s, z::Z_NO_FLUSH) };
         *used += ins - s.avail_in as usize;
         *made += outs - s.avail_out as usize;
+        if r == z::Z_MEM_ERROR {
+            crate::room::leave_out();
+        }
         r
     }
 }

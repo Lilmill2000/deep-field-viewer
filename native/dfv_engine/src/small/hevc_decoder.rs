@@ -11,6 +11,7 @@
 //! Windows' decoder is missing, the first picture finds out, and from then on it
 //! isn't asked again.
 
+use super::heic::Stopped;
 use super::heif::{Failed, Take};
 #[cfg(all(unix, not(target_os = "macos")))]
 use super::libheif;
@@ -18,6 +19,11 @@ use super::libheif;
 use super::mf;
 #[cfg(feature = "bundled-hevc")]
 use super::soft_hevc;
+use crate::error::ErrorKind;
+use crate::room::{for_decoders, Room};
+#[cfg(windows)]
+use crate::sys::spare;
+use std::sync::atomic::AtomicI32;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -107,6 +113,24 @@ impl Road {
         }
     }
 
+    /// Room for decoders that each have pictures of `layers` (pixels, format) in
+    /// work: how many there is room for now, one to `most` (P6-W5). Windows' and
+    /// libheif's wait for ever for a thread that was refused, and ours can't be refused any.
+    /// So whoever starts one holds this until it is done.
+    pub(super) fn room(self, most: usize, layers: impl IntoIterator<Item = (u64, Format)>, cancel: &AtomicI32) -> Result<(usize, Room), Stopped> {
+        let each = |(pixels, format): (u64, Format)| match self {
+            // (`holds`, for one decoder.)
+            #[cfg(windows)]
+            Road::Windows => pixels as u128 * if format.bits > 8 { 76 } else { 42 },
+            #[cfg(all(unix, not(target_os = "macos")))]
+            Road::Libheif => (self.holds(pixels, format, 1) + libheif::beside()) as u128,
+            #[allow(unreachable_patterns)]
+            _ => self.holds(pixels, format, 1) as u128,
+        };
+        for_decoders(most, layers.into_iter().map(each).sum(), 0, cancel)
+            .map_err(|e| if e.kind == ErrorKind::Cancelled { Stopped::Cancelled } else { Stopped::Failed(Failed::Memory) })
+    }
+
     /// It gives the part of a picture that its stream shows, wherever that starts.
     pub fn shows_windows(self) -> bool {
         match self {
@@ -144,7 +168,7 @@ pub fn with_session(road: Road, work: impl FnOnce(&Session) + Send) -> Result<()
     match road {
         #[cfg(windows)]
         Road::Windows => {
-            let mut started = false;
+            let (mut started, before) = (false, spare::times());
             let ran = super::wic::in_apartment(|_| {
                 // SAFETY: this thread is in the multithreaded apartment, and so,
                 // while it is, is every pool thread (none enters another).
@@ -153,7 +177,8 @@ pub fn with_session(road: Road, work: impl FnOnce(&Session) + Send) -> Result<()
                 work(&session);
                 Ok(())
             });
-            if !started {
+            // (Not when it may have been for want of memory: another time there is some.)
+            if !started && spare::times() == before && !spare::short() {
                 NO_WINDOWS.store(true, Ordering::Relaxed);
             }
             ran

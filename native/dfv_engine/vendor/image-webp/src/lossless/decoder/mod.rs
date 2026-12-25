@@ -3,6 +3,7 @@
 //! [Lossless spec](https://developers.google.com/speed/webp/docs/webp_lossless_bitstream_specification)
 
 mod huffman;
+pub(crate) mod parts; // DFV CHANGE
 mod reverse_transform;
 
 use std::io::BufRead;
@@ -91,22 +92,7 @@ impl<R: BufRead> LosslessDecoder<R> {
             self.width = width as u16;
             self.height = height as u16;
         } else {
-            let signature = self.bit_reader.read_bits::<u8>(8)?;
-            if signature != 0x2f {
-                return Err(DecodingError::LosslessSignatureInvalid(signature));
-            }
-
-            self.width = self.bit_reader.read_bits::<u16>(14)? + 1;
-            self.height = self.bit_reader.read_bits::<u16>(14)? + 1;
-            if u32::from(self.width) != width || u32::from(self.height) != height {
-                return Err(DecodingError::InconsistentImageSizes);
-            }
-
-            let _alpha_used = self.bit_reader.read_bits::<u8>(1)?;
-            let version_num = self.bit_reader.read_bits::<u8>(3)?;
-            if version_num != 0 {
-                return Err(DecodingError::VersionNumberInvalid(version_num));
-            }
+            self.read_head(width, height)?;
         }
 
         let transformed_width = self.read_transforms()?;
@@ -129,9 +115,10 @@ impl<R: BufRead> LosslessDecoder<R> {
                 } => apply_predictor_transform(
                     &mut buf[..image_size],
                     width,
-                    self.height,
+                    0, // DFV CHANGE
                     *size_bits,
                     predictor_data,
+                    true, // DFV CHANGE
                 )?,
                 TransformType::ColorTransform {
                     size_bits,
@@ -140,6 +127,7 @@ impl<R: BufRead> LosslessDecoder<R> {
                     apply_color_transform(
                         &mut buf[..image_size],
                         width,
+                        0, // DFV CHANGE
                         *size_bits,
                         transform_data,
                     );
@@ -167,6 +155,27 @@ impl<R: BufRead> LosslessDecoder<R> {
         Ok(())
     }
 
+    /// The VP8L header (DFV CHANGE: a function of its own).
+    fn read_head(&mut self, width: u32, height: u32) -> Result<(), DecodingError> {
+        let signature = self.bit_reader.read_bits::<u8>(8)?;
+        if signature != 0x2f {
+            return Err(DecodingError::LosslessSignatureInvalid(signature));
+        }
+
+        self.width = self.bit_reader.read_bits::<u16>(14)? + 1;
+        self.height = self.bit_reader.read_bits::<u16>(14)? + 1;
+        if u32::from(self.width) != width || u32::from(self.height) != height {
+            return Err(DecodingError::InconsistentImageSizes);
+        }
+
+        let _alpha_used = self.bit_reader.read_bits::<u8>(1)?;
+        let version_num = self.bit_reader.read_bits::<u8>(3)?;
+        if version_num != 0 {
+            return Err(DecodingError::VersionNumberInvalid(version_num));
+        }
+        Ok(())
+    }
+
     /// Reads Image data from the bitstream
     ///
     /// Can be in any of the 5 roles described in the Specification. ARGB Image role has different
@@ -186,7 +195,9 @@ impl<R: BufRead> LosslessDecoder<R> {
         });
 
         let huffman_info = self.read_huffman_codes(is_argb_img, xsize, ysize, color_cache)?;
-        self.decode_image_data(xsize, ysize, huffman_info, data)
+        let num_values = usize::from(xsize) * usize::from(ysize);
+        let mut place = Place::first(&huffman_info);
+        self.decode_image_data(xsize, num_values, &huffman_info, &mut place, 0, num_values, data)
     }
 
     /// Reads transforms and their data from the bitstream
@@ -466,32 +477,42 @@ impl<R: BufRead> LosslessDecoder<R> {
     }
 
     /// Decodes the image data using the huffman trees and either of the 3 methods of decoding
+    ///
+    /// DFV CHANGE: it goes on from `place` until pixel `until` is reached (or a few
+    /// more: the last copy may go past it), and `data` begins with pixel `base`: what a
+    /// copy may reach back to has to be in it, and room for 4,096 + 3 pixels past
+    /// `until`, unless that is the last one.
+    #[allow(clippy::too_many_arguments)]
     fn decode_image_data(
         &mut self,
         width: u16,
-        height: u16,
-        mut huffman_info: HuffmanInfo,
+        num_values: usize,
+        huffman_info: &HuffmanInfo,
+        place: &mut Place,
+        base: usize,
+        until: usize,
         data: &mut [u8],
     ) -> Result<(), DecodingError> {
-        let num_values = usize::from(width) * usize::from(height);
-
-        let huff_index = huffman_info.get_huff_index(0, 0);
-        let mut tree = &huffman_info.huffman_code_groups[huff_index];
-        let mut index = 0;
-
-        let mut next_block_start = 0;
-        while index < num_values {
+        // (Numbers of pixels in `data` from here on.)
+        let left = num_values - base;
+        let until = until - base;
+        let room = data.len() / 4;
+        let mut index = place.index - base;
+        let mut next_block_start = place.next_block_start.saturating_sub(base);
+        let mut group = place.group;
+        let mut tree = &huffman_info.huffman_code_groups[group];
+        while index < until {
             self.bit_reader.fill()?;
 
             if index >= next_block_start {
-                let x = index % usize::from(width);
-                let y = index / usize::from(width);
-                next_block_start = (x | usize::from(huffman_info.mask)).min(usize::from(width - 1))
-                    + y * usize::from(width)
+                let x = (base + index) % usize::from(width);
+                let y = (base + index) / usize::from(width);
+                next_block_start = index - x
+                    + (x | usize::from(huffman_info.mask)).min(usize::from(width - 1))
                     + 1;
 
-                let huff_index = huffman_info.get_huff_index(x as u16, y as u16);
-                tree = &huffman_info.huffman_code_groups[huff_index];
+                group = huffman_info.get_huff_index(x as u16, y as u16);
+                tree = &huffman_info.huffman_code_groups[group];
 
                 // Fast path: If all the codes each contain only a single
                 // symbol, then the pixel data isn't written to the bitstream
@@ -500,11 +521,13 @@ impl<R: BufRead> LosslessDecoder<R> {
                 if tree[..4].iter().all(|t| t.is_single_node()) {
                     let code = tree[GREEN].read_symbol(&mut self.bit_reader)?;
                     if code < 256 {
+                        // (The next block's turn is after that, if it is not all of it.)
                         let n = if huffman_info.bits == 0 {
-                            num_values
+                            until - index
                         } else {
-                            next_block_start - index
+                            next_block_start.min(until) - index
                         };
+                        next_block_start = index + n;
 
                         let red = tree[RED].read_symbol(&mut self.bit_reader)?;
                         let blue = tree[BLUE].read_symbol(&mut self.bit_reader)?;
@@ -515,7 +538,7 @@ impl<R: BufRead> LosslessDecoder<R> {
                             data[index * 4 + i * 4..][..4].copy_from_slice(&value);
                         }
 
-                        if let Some(color_cache) = huffman_info.color_cache.as_mut() {
+                        if let Some(color_cache) = place.color_cache.as_mut() {
                             color_cache.insert(value);
                         }
 
@@ -543,7 +566,7 @@ impl<R: BufRead> LosslessDecoder<R> {
                 data[index * 4 + 2] = blue;
                 data[index * 4 + 3] = alpha;
 
-                if let Some(color_cache) = huffman_info.color_cache.as_mut() {
+                if let Some(color_cache) = place.color_cache.as_mut() {
                     color_cache.insert([red, green, blue, alpha]);
                 }
                 index += 1;
@@ -556,7 +579,7 @@ impl<R: BufRead> LosslessDecoder<R> {
                 let dist_code = Self::get_copy_distance(&mut self.bit_reader, dist_symbol)?;
                 let dist = Self::plane_code_to_distance(width, dist_code);
 
-                if index < dist || num_values - index < length {
+                if index < dist || left - index < length {
                     return Err(DecodingError::BitStreamError);
                 }
 
@@ -566,7 +589,7 @@ impl<R: BufRead> LosslessDecoder<R> {
                         data[index * 4 + i * 4..][..4].copy_from_slice(&value);
                     }
                 } else {
-                    if index + length + 3 <= num_values {
+                    if index + length + 3 <= room {
                         let start = (index - dist) * 4;
                         data.copy_within(start..start + 16, index * 4);
 
@@ -581,7 +604,7 @@ impl<R: BufRead> LosslessDecoder<R> {
                         }
                     }
 
-                    if let Some(color_cache) = huffman_info.color_cache.as_mut() {
+                    if let Some(color_cache) = place.color_cache.as_mut() {
                         for pixel in data[index * 4..][..length * 4].chunks_exact(4) {
                             color_cache.insert(pixel.try_into().unwrap());
                         }
@@ -590,7 +613,7 @@ impl<R: BufRead> LosslessDecoder<R> {
                 index += length;
             } else {
                 //color cache, so use previously stored pixels to get this pixel
-                let color_cache = huffman_info
+                let color_cache = place
                     .color_cache
                     .as_mut()
                     .ok_or(DecodingError::BitStreamError)?;
@@ -611,6 +634,9 @@ impl<R: BufRead> LosslessDecoder<R> {
             }
         }
 
+        place.index = base + index;
+        place.next_block_start = base + next_block_start;
+        place.group = group;
         Ok(())
     }
 
@@ -658,6 +684,27 @@ impl<R: BufRead> LosslessDecoder<R> {
                 return 1;
             }
             dist.try_into().unwrap()
+        }
+    }
+}
+
+/// DFV CHANGE: how far the pixels of an image are decoded.
+#[derive(Debug, Clone)]
+struct Place {
+    index: usize,
+    next_block_start: usize,
+    /// The group of codes in use.
+    group: usize,
+    color_cache: Option<ColorCache>,
+}
+
+impl Place {
+    fn first(info: &HuffmanInfo) -> Place {
+        Place {
+            index: 0,
+            next_block_start: 0,
+            group: info.get_huff_index(0, 0),
+            color_cache: info.color_cache.clone(),
         }
     }
 }

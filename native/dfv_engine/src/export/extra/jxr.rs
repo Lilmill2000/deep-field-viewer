@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use jxr_core::{ChannelLayout, EncodeRequest, EncodedCodestreams, PixelFormat, SourceImage, SourceSamples};
-use jxr_native::{encode_codestreams, CpuCapabilities};
+use jxr_native::{encode_codestreams_while, CpuCapabilities, NoMemory};
 
 use super::pnm::{start, Picture, Values};
 use super::{Out, Page};
@@ -35,6 +35,7 @@ use crate::messages;
 use crate::meta::wrap;
 use crate::rare::jp2::wave::{zeroes, Plain, SPARE};
 use crate::rare::jxr as reader;
+use crate::room::Room;
 use crate::work::{panic_error, run_tasks};
 
 /// JPEG XR is written on this system.
@@ -225,8 +226,8 @@ fn grey(page: &Page, p: &Picture, v: &[u8]) -> Result<bool, Refusal> {
     Ok(!other.into_inner())
 }
 
-/// The picture coded by jxr-native. (It can't be stopped, nor say how far it
-/// is: PHASE6_DESIGN 5.3.)
+/// The picture coded by jxr-native. (It can't say how far it is: PHASE6_DESIGN
+/// 5.3.)
 fn encoded(
     page: &Page,
     p: &Picture,
@@ -238,23 +239,25 @@ fn encoded(
     let threads = page.threads.clamp(1, dfv_core::api::pool_threads());
     let deep = if matches!(samples, SourceSamples::U8(_)) { 1 } else { 2 };
     let raw = stride.min(p.w * 4) * p.h as usize * deep;
-    let need = |threads| jxr_memory(p.w as f64, raw as f64, lossless, threads) as usize;
-    let threads = if crate::sys::room_for(need(threads), SPARE) { threads } else { 1 };
-    if threads == 1 && !crate::sys::room_for(need(1), SPARE) {
-        return Err(no_memory());
-    }
+    // (The library takes large blocks without asking: a refused one would end the program.)
+    let room = |threads| Some((threads, Room::now(jxr_memory(p.w as f64, raw as f64, lossless, threads) as u64 + SPARE as u64)?));
+    let Some((threads, _promised)) = room(threads).or_else(|| room(1)) else { return Err(no_memory()) };
     let quality = interp(page.quality as f64, &Q_KNOTS, &QUALITY).round() as u8;
     let request = if lossless { EncodeRequest::lossless() } else { EncodeRequest::quality(quality) };
     let run = |cpu| {
         let image = SourceImage::new(p.w as u32, p.h, format, samples)?.with_row_stride(stride)?;
-        encode_codestreams(&image, &request, cpu)
+        encode_codestreams_while(&image, &request, cpu, &|| !cancelled(page.cancel))
     };
     let cpu = CpuCapabilities::detect();
     let done = catch_unwind(AssertUnwindSafe(|| match threads {
         1 => run(cpu.on_calling_thread()),
         _ => dfv_core::api::pool_for(threads).install(|| run(cpu)),
     }));
-    done.map_err(|p| Refusal::Words(panic_error(p)))?.map_err(|e| Refusal::Words(Error::internal(format!("{}: {e}", reader::LIBRARY))))
+    // (Its large blocks it asks for: `memory.rs` in the vendored library.)
+    match done.map_err(|p| if p.is::<NoMemory>() { no_memory() } else { Refusal::Words(panic_error(p)) })? {
+        Err(_) if cancelled(page.cancel) => Err(Refusal::Cancelled),
+        done => done.map_err(|e| Refusal::Words(Error::internal(format!("{}: {e}", reader::LIBRARY)))),
+    }
 }
 
 /// The file: what the picture's EXIF leads to, its directory, what that points at,

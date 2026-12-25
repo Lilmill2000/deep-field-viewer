@@ -17,6 +17,7 @@ use crate::budget::Budget;
 use crate::error::Error;
 use crate::jpeg::turbo::{Layout, Turbo};
 use crate::messages;
+use crate::room;
 use crate::small::{bmp::turbo_layout, said, Refused};
 
 pub const READY: bool = true;
@@ -36,7 +37,12 @@ pub fn read(_file: &Path, data: &[u8], budget: Budget) -> Read {
     let pixels = data.get(at.max(table)..).unwrap_or(&[]);
     if field(4) == 0 {
         let shared = data.get(head + 4..head + 4 + field(head)).ok_or_else(damaged)?;
-        return from_jpeg(&[shared, &pixels[..len.min(pixels.len())]].concat(), (w, h), bits > 0, budget);
+        let pixels = &pixels[..len.min(pixels.len())];
+        let mut jpeg = Vec::new();
+        room::more(&mut jpeg, shared.len() + pixels.len())?;
+        jpeg.extend_from_slice(shared);
+        jpeg.extend_from_slice(pixels);
+        return from_jpeg(&jpeg, (w, h), bits > 0, budget);
     }
     if field(4) != 1 {
         return Err(said(format!("compression {}", field(4))));

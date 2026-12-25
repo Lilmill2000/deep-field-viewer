@@ -330,6 +330,7 @@ impl Own {
                 Err(heic::Stopped::Failed(f)) => said.push(format!("{OWN}: {f}")),
             }
             // The next draws all of it again, or says what is wrong.
+            crate::work::next_reader();
             rows.again();
         }
         Ok(Tried::Failed)
@@ -413,6 +414,7 @@ impl Whole for HeicWhole {
                 Ok(()) => return Ok(None),
                 Err(e) if !matches!(e.kind, ErrorKind::Unreadable | ErrorKind::Internal) => return Err(e),
                 Err(e) => {
+                    crate::work::next_reader();
                     rows.again();
                     last = Some(e);
                 }
@@ -507,7 +509,7 @@ pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan),
     own = own.filter(|p| Some(p.size()) == size);
     let mut own = own.map(Own::Tiles);
     header.alpha = boxes.as_ref().is_some_and(|b| b.primary.is_some_and(|p| b.has_alpha(p)));
-    header.icc = boxes.as_ref().and_then(|b| b.primary.and_then(|p| b.icc(p))).map(<[u8]>::to_vec);
+    header.icc = boxes.as_ref().and_then(|b| b.primary.and_then(|p| b.icc(p))).map(crate::room::profile);
     header.ppi = None;
     header.band_h = BAND;
     let label = kind.unwrap_or("HEIC");
@@ -527,7 +529,7 @@ pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan),
         match system::heic_at_open(&data, &header, budget) {
             Ok((decoded, label)) => {
                 header.how = how(&label);
-                let (mut header, plan) = super::whole_from_decoded(header, decoded);
+                let (mut header, plan) = super::whole_from_decoded(header, decoded)?;
                 if let Ok(p) = read(false) {
                     // (The codec gives 8 bits of however many there are.)
                     (header.bits, header.grey) = (p.bits(), p.grey());
@@ -536,7 +538,10 @@ pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan),
             }
             Err(e) if e.kind != ErrorKind::Unreadable => return Err(e),
             Err(mut e) => match read(false) {
-                Ok(p) if !p.roads().is_empty() => own = Some(Own::Any(Box::new(p))),
+                Ok(p) if !p.roads().is_empty() => {
+                    crate::work::next_reader();
+                    own = Some(Own::Any(Box::new(p)))
+                }
                 Ok(_) => {
                     e.said.push(format!("{OWN}: {NOBODY}"));
                     return Err(e);
@@ -574,7 +579,7 @@ pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan),
         Some(Own::Tiles(_)) if !SYSTEM_FIRST => label.to_string(),
         Some(Own::Any(p)) => {
             (header.bits, header.grey, header.alpha) = (p.bits(), p.grey(), p.alpha());
-            header.icc = p.icc.clone();
+            header.icc = p.icc.as_deref().map(crate::room::profile);
             label.to_string()
         }
         _ if nobody => format!("{label}, its header only"),

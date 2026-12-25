@@ -1,10 +1,11 @@
 //! Colours that a file names by number (H.273's code points, `nclx` in a HEIF
 //! file and the VUI in its stream) and no profile explains, made sRGB's; and the
 //! one tone curve that brings HDR to a plain screen (PHASE6_DESIGN 5.1, rule 13).
-//! Used for HEIC by all its decoders; AVIF and JPEG XL are F23's.
+//! HEIC (all its decoders), AVIF ([`of_avif`]) and JPEG XL go by it.
 //!
 //! A row comes in as `avif::yuv::Look::row` takes it ([`Look::row`]), as red,
-//! green and blue ([`Light::rgb`]), or as grey by a table ([`Light::greys`]).
+//! green and blue ([`Light::rgb`]; [`Light::shown`] and [`Light::deep`] from a row
+//! of each, in 8 and 16 bits), or as grey by a table ([`Light::greys`]).
 //! In between: the matrix, the named curve undone, for PQ and HLG the tone curve,
 //! the primaries brought to sRGB's in light, sRGB's curve.
 //!
@@ -12,6 +13,8 @@
 //! white; what is darker than a knee stays as it is, and what is brighter, up to
 //! 4,000 nits for PQ and to HLG's own 1,000, is rolled off below white. The
 //! brightest of the three colours decides for all, so a hue stays what it is.
+
+use std::sync::LazyLock;
 
 use crate::avif::yuv::Sample;
 use crate::small::nv12::{kr_kb, Siting};
@@ -28,8 +31,8 @@ const HLG_PEAK: f64 = 1000.0;
 pub(crate) const UNSPECIFIED: u16 = 2;
 pub(crate) const BT709: u16 = 1;
 pub(crate) const SRGB_CURVE: u16 = 13;
-const PQ: u16 = 16;
-const HLG: u16 = 18;
+pub(crate) const PQ: u16 = 16;
+pub(crate) const HLG: u16 = 18;
 
 /// Whether a picture of `bits` bits in the named curve and primaries is taken for
 /// sRGB as it stands. With 8 bits so is one that names television's curve and
@@ -42,6 +45,23 @@ pub(crate) fn is_srgb(primaries: u16, transfer: u16, bits: u8) -> bool {
         1 | UNSPECIFIED | 6 | 14 | 15 if bits == 8 => matches!(primaries, BT709 | UNSPECIFIED | 5 | 6),
         UNSPECIFIED => primaries == UNSPECIFIED,
         _ => false,
+    }
+}
+
+/// What an AVIF without a profile that names these is brought to sRGB by: a profile
+/// made here, or [`Light`]; neither: it is sRGB's.
+///
+/// Television's curves, or none, are taken for sRGB's, whatever the primaries and
+/// the depth, and that curve in other primaries is a picture with a profile: so
+/// Chrome and Firefox show them both (measured 2026-12-25), libavif leaves the
+/// numbers alone, and what encoders write for ordinary pictures and video looks as
+/// it was meant to. Every other curve goes by `Light`, whose 8 bits come after it:
+/// light, PQ and HLG have too few dark levels in 8 bits for a profile to come later.
+pub(crate) fn of_avif(primaries: u16, transfer: u16, grey: bool) -> (Option<Vec<u8>>, Option<Light>) {
+    match transfer {
+        4 | 5 | 7..=10 | PQ..=HLG => (None, Some(Light::new(primaries, transfer))),
+        _ if grey => (None, None),
+        _ => (profile(primaries), None),
     }
 }
 
@@ -112,7 +132,7 @@ fn inverse(m: Rows) -> Rows {
 
 /// The chromaticities of H.273's colour primaries: red, green, blue, white.
 /// Not said, or none there is: BT.709's.
-fn chromaticities(primaries: u16) -> [(f64, f64); 4] {
+fn chromaticities(primaries: u16) -> Corners {
     const D65: (f64, f64) = (0.3127, 0.3290);
     const C: (f64, f64) = (0.310, 0.316);
     match primaries {
@@ -125,23 +145,138 @@ fn chromaticities(primaries: u16) -> [(f64, f64); 4] {
         11 => [(0.680, 0.320), (0.265, 0.690), (0.150, 0.060), (0.314, 0.351)],
         12 => [(0.680, 0.320), (0.265, 0.690), (0.150, 0.060), D65],
         22 => [(0.630, 0.340), (0.295, 0.605), (0.155, 0.077), D65],
-        _ => [(0.640, 0.330), (0.300, 0.600), (0.150, 0.060), D65],
+        _ => SRGB_CORNERS,
     }
 }
 
-/// Light in the primaries as XYZ, its white brought to D65 (Bradford's way).
+/// Where red, green, blue and white lie.
+pub(crate) type Corners = [(f64, f64); 4];
+
+/// sRGB's.
+pub(crate) const SRGB_CORNERS: Corners = [(0.640, 0.330), (0.300, 0.600), (0.150, 0.060), (0.3127, 0.3290)];
+
+/// D50 as ICC profiles have it, in XYZ.
+const D50: [f64; 3] = [0.9642, 1.0, 0.8249];
+
+fn xyz((x, y): (f64, f64)) -> [f64; 3] {
+    if y == 0.0 { [x, y, 1.0 - x - y] } else { [x / y, 1.0, (1.0 - x - y) / y] }
+}
+
+/// Light in the primaries as XYZ, its white brought to D65.
 fn to_xyz(primaries: u16) -> Rows {
+    adapted(chromaticities(primaries), xyz((0.3127, 0.3290)))
+}
+
+/// Light between these corners as XYZ, its white brought to `to` (Bradford's way).
+fn adapted(corners: Corners, to: [f64; 3]) -> Rows {
     const BRADFORD: Rows = [[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]];
-    let [r, g, b, white] = chromaticities(primaries);
-    let xyz = |(x, y): (f64, f64)| if y == 0.0 { [x, y, 1.0 - x - y] } else { [x / y, 1.0, (1.0 - x - y) / y] };
-    let [r, g, b, w] = [r, g, b, white].map(xyz);
+    let [r, g, b, w] = corners.map(xyz);
     let own: Rows = std::array::from_fn(|k| [r[k], g[k], b[k]]);
     let across = |m: Rows, v: [f64; 3]| -> [f64; 3] { std::array::from_fn(|r| (0..3).map(|c| m[r][c] * v[c]).sum()) };
     let much = across(inverse(own), w);
     let own: Rows = std::array::from_fn(|r| std::array::from_fn(|c| own[r][c] * much[c]));
-    let (from, to) = (across(BRADFORD, w), across(BRADFORD, xyz((0.3127, 0.3290))));
+    let (from, to) = (across(BRADFORD, w), across(BRADFORD, to));
     let scale: Rows = std::array::from_fn(|r| std::array::from_fn(|c| if r == c { to[r] / from[r] } else { 0.0 }));
     times(times(inverse(BRADFORD), times(scale, BRADFORD)), own)
+}
+
+/// What brings light between these corners to light in sRGB's primaries; None: it is.
+pub(crate) fn to_srgb(corners: Corners) -> Option<[[f32; 3]; 3]> {
+    let near = |(a, b): (&(f64, f64), &(f64, f64))| (a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4;
+    let same = corners.iter().zip(&SRGB_CORNERS).all(near);
+    (!same).then(|| times(inverse(to_xyz(BT709)), adapted(corners, xyz((0.3127, 0.3290)))).map(|r| r.map(|v| v as f32)))
+}
+
+/// A profile for sRGB's curve in other primaries than sRGB's: version 2, with the
+/// curve as a table. None for sRGB's own, or a number that names none.
+fn profile(primaries: u16) -> Option<Vec<u8>> {
+    // (No name with "sRGB" in it: `export::colour_plan` would keep the profile.)
+    let name = match primaries {
+        4 => "BT.470 M",
+        5 => "BT.601 (625 lines)",
+        6 | 7 => "BT.601 (525 lines)",
+        8 => "Generic film",
+        9 => "BT.2020",
+        10 => "CIE XYZ",
+        11 => "DCI-P3",
+        12 => "Display P3",
+        22 => "EBU Tech. 3213-E",
+        _ => return None,
+    };
+    let corners = adapted(chromaticities(primaries), D50);
+    let fixed = |v: [f64; 3]| v.map(|v| ((v * 65536.0).round() as i32).to_be_bytes()).concat();
+    let point = |v: [f64; 3]| [b"XYZ \0\0\0\0".to_vec(), fixed(v)].concat();
+    let text = [name.as_bytes(), b"\0"].concat();
+    let desc = [b"desc\0\0\0\0", &(text.len() as u32).to_be_bytes()[..], &text, &[0; 78]].concat();
+    const STEPS: u32 = 1024;
+    let level = |i: u32| ((light(SRGB_CURVE, f64::from(i) / f64::from(STEPS - 1)) * 65535.0).round() as u16).to_be_bytes();
+    let curve = [b"curv\0\0\0\0", &STEPS.to_be_bytes()[..], &(0..STEPS).flat_map(level).collect::<Vec<u8>>()].concat();
+    let tags: [(&[&[u8; 4]], Vec<u8>); 7] = [
+        (&[b"desc"], desc),
+        (&[b"cprt"], b"text\0\0\0\0No copyright, use freely\0".to_vec()),
+        (&[b"wtpt"], point(D50)),
+        (&[b"rXYZ"], point(corners.map(|r| r[0]))),
+        (&[b"gXYZ"], point(corners.map(|r| r[1]))),
+        (&[b"bXYZ"], point(corners.map(|r| r[2]))),
+        (&[b"rTRC", b"gTRC", b"bTRC"], curve),
+    ];
+    let count: usize = tags.iter().map(|t| t.0.len()).sum();
+    let (mut list, mut data) = ((count as u32).to_be_bytes().to_vec(), Vec::new());
+    for (names, tag) in &tags {
+        let at = (132 + 12 * count + data.len()) as u32;
+        for name in *names {
+            [**name, at.to_be_bytes(), (tag.len() as u32).to_be_bytes()].iter().for_each(|v| list.extend(v));
+        }
+        data.extend(tag);
+        data.resize(data.len().next_multiple_of(4), 0);
+    }
+    let mut head = vec![0; 128];
+    head[..4].copy_from_slice(&((128 + list.len() + data.len()) as u32).to_be_bytes());
+    head[8..10].copy_from_slice(&[2, 0x10]);
+    head[12..24].copy_from_slice(b"mntrRGB XYZ ");
+    head[24..36].copy_from_slice(&[7, 0xEA, 0, 12, 0, 25, 0, 0, 0, 0, 0, 0]);
+    head[36..40].copy_from_slice(b"acsp");
+    head[68..80].copy_from_slice(&fixed(D50));
+    Some([head, list, data].concat())
+}
+
+/// sRGB's number (0 to 1) for light.
+fn coded(l: f64) -> f64 {
+    if l <= 0.003_130_8 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// sRGB's numbers for light from 0 to 1: in 8 bits, and up to 65,535.
+static SHOWN: LazyLock<Vec<u8>> = LazyLock::new(|| (0..=SRGB).map(|i| (coded(i as f64 / SRGB as f64) * 255.0).round() as u8).collect());
+static DEEP: LazyLock<Vec<f32>> = LazyLock::new(|| (0..=SRGB).map(|i| (coded(i as f64 / SRGB as f64) * 65535.0) as f32).collect());
+
+/// Light as sRGB's number of 16 bits.
+#[inline(always)]
+fn deep_level(table: &[f32], l: f32) -> u16 {
+    let at = l.clamp(0.0, 1.0) * SRGB as f32;
+    let i = (at as usize).min(SRGB - 1);
+    (table[i] + (table[i + 1] - table[i]) * (at - i as f32) + 0.5) as u16
+}
+
+/// `x` to the power of 0.2, for what isn't below 0, to an f32's last bits: a guess by the
+/// exponent and three of Newton's steps, in a tenth of `powf`'s time. (Of 0 it gives a
+/// little more than 0.)
+#[inline(always)]
+fn fifth_root(x: f32) -> f32 {
+    let mut y = f32::from_bits(x.to_bits() / 5 + 0x32CC_CCCD);
+    for _ in 0..3 {
+        let square = y * y;
+        y = 0.8 * y + 0.2 * x / (square * square);
+    }
+    y
+}
+
+/// How a value becomes light.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Curve {
+    /// One of H.273's transfer characteristics.
+    Named(u16),
+    /// The value to this power.
+    Power(f64),
 }
 
 /// What HDR's light is multiplied by, for the brightest of a pixel's three colours.
@@ -162,35 +297,48 @@ pub(crate) struct Light {
     tone: Tone,
     /// To light in sRGB's primaries; None: they are.
     primaries: Option<[[f32; 3]; 3]>,
-    /// sRGB's numbers for light from 0 to 1.
-    srgb: Vec<u8>,
+    /// [`SHOWN`].
+    srgb: &'static [u8],
 }
 
 impl Light {
     pub fn new(primaries: u16, transfer: u16) -> Light {
+        Light::between(chromaticities(primaries), Curve::Named(transfer))
+    }
+
+    pub fn between(corners: Corners, by: Curve) -> Light {
         let steps = |n: usize| (0..=n).map(move |i| i as f64 / n as f64);
-        let scale = if transfer == PQ { 10_000.0 / PAPER } else { 1.0 };
-        let curve = steps(CURVE).map(|v| (light(transfer, v) * scale) as f32).collect();
-        let tone = match transfer {
-            PQ => Tone::Pq(steps(CURVE).map(pq_light).map(|n| if n > 0.0 { (rolled(n, PQ_PEAK) / n) as f32 } else { 1.0 }).collect()),
-            HLG => {
+        let curve = steps(CURVE).map(|v| match by {
+            Curve::Named(PQ) => light(PQ, v) * 10_000.0 / PAPER,
+            Curve::Named(transfer) => light(transfer, v),
+            Curve::Power(p) => v.powf(p),
+        } as f32).collect();
+        let tone = match by {
+            Curve::Named(PQ) => Tone::Pq(steps(CURVE).map(pq_light).map(|n| if n > 0.0 { (rolled(n, PQ_PEAK) / n) as f32 } else { 1.0 }).collect()),
+            Curve::Named(HLG) => {
                 let nits = steps(CURVE).map(|v| v * v * HLG_PEAK);
                 Tone::Hlg(nits.map(|n| (if n > 0.0 { rolled(n, HLG_PEAK) / n } else { 1.0 } * HLG_PEAK / PAPER) as f32).collect())
             }
             _ => Tone::None,
         };
-        let same = chromaticities(primaries) == chromaticities(BT709);
-        let rows = (!same).then(|| times(inverse(to_xyz(BT709)), to_xyz(primaries)).map(|r| r.map(|v| v as f32)));
-        let coded = |l: f64| if l <= 0.003_130_8 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
-        let srgb = steps(SRGB).map(|l| (coded(l) * 255.0).round() as u8).collect();
-        Light { curve, tone, primaries: rows, srgb }
+        Light { curve, tone, primaries: to_srgb(corners), srgb: &SHOWN }
     }
 
     /// A pixel's red, green and blue (0 to 1, held to it) as sRGB.
     #[inline(always)]
     fn pixel(&self, rgb: [f32; 3]) -> [u8; 3] {
         // (`as` gives 0 for what is no number.)
-        let at = rgb.map(|v| ((v * CURVE as f32 + 0.5) as usize).min(CURVE));
+        self.light(rgb.map(|v| ((v * CURVE as f32 + 0.5) as usize).min(CURVE))).map(|v| self.byte(v))
+    }
+
+    #[inline(always)]
+    fn byte(&self, light: f32) -> u8 {
+        self.srgb[((light * SRGB as f32 + 0.5) as usize).min(SRGB)]
+    }
+
+    /// A pixel as light in sRGB's primaries, 1 being white; `at`: its entries of the curve.
+    #[inline(always)]
+    fn light(&self, at: [usize; 3]) -> [f32; 3] {
         let mut l = at.map(|i| self.curve[i]);
         match &self.tone {
             Tone::None => {}
@@ -200,7 +348,7 @@ impl Light {
             }
             Tone::Hlg(gain) => {
                 // The screen's light: the scene's by the system's gamma, 1.2 at 1,000 nits.
-                let scene = (0.2627 * l[0] + 0.6780 * l[1] + 0.0593 * l[2]).powf(0.2);
+                let scene = fifth_root(0.2627 * l[0] + 0.6780 * l[1] + 0.0593 * l[2]);
                 let most = l[0].max(l[1]).max(l[2]) * scene;
                 let g = scene * gain[((most.sqrt() * CURVE as f32 + 0.5) as usize).min(CURVE)];
                 l = l.map(|v| v * g);
@@ -209,7 +357,40 @@ impl Light {
         if let Some(m) = &self.primaries {
             l = std::array::from_fn(|r| m[r][0] * l[0] + m[r][1] * l[1] + m[r][2] * l[2]);
         }
-        l.map(|v| self.srgb[((v * SRGB as f32 + 0.5) as usize).min(SRGB)])
+        l
+    }
+
+    /// The same of numbers of 16 bits.
+    #[inline(always)]
+    fn light_of(&self, rgb: [u16; 3]) -> [f32; 3] {
+        self.light(rgb.map(|v| (usize::from(v) + 2) >> 2))
+    }
+
+    /// A pixel's red, green and blue of 16 bits as sRGB.
+    #[inline(always)]
+    pub fn one(&self, rgb: [u16; 3]) -> [u8; 3] {
+        self.light_of(rgb).map(|v| self.byte(v))
+    }
+
+    /// Rows of red, green and blue of 16 bits as packed sRGB.
+    pub fn shown(&self, [r, g, b]: [&[u16]; 3], out: &mut [u8]) {
+        for (((px, &r), &g), &b) in out.chunks_exact_mut(3).zip(r).zip(g).zip(b) {
+            px.copy_from_slice(&self.one([r, g, b]));
+        }
+    }
+
+    /// The same in 16 bits.
+    #[inline(always)]
+    pub fn one_deep(&self, rgb: [u16; 3]) -> [u16; 3] {
+        self.light_of(rgb).map(|v| deep_level(&DEEP, v))
+    }
+
+    /// And made sRGB's where they are, with all of their bits.
+    pub fn deep(&self, [r, g, b]: [&mut [u16]; 3]) {
+        let table = &DEEP[..];
+        for ((r, g), b) in r.iter_mut().zip(g).zip(b) {
+            [*r, *g, *b] = self.light_of([*r, *g, *b]).map(|v| deep_level(table, v));
+        }
     }
 
     /// A row of 16-bit red, green and blue (65,535 is 1), `each` samples to a pixel,
@@ -314,6 +495,69 @@ mod tests {
         }
         for (p, t) in [(12, 13), (12, 1), (9, 1), (9, 14), (1, 8), (1, 16), (1, 18), (6, 13)] {
             assert!(!is_srgb(p, t, 8) && !is_srgb(p, t, 10), "{p} {t}");
+        }
+    }
+
+    #[test]
+    fn an_avif_is_srgb_s_as_browsers_have_it() {
+        for t in [0, 1, 2, 3, 6, 11, 12, 13, 14, 15, 200] {
+            for p in [0, 1, 2, 3, 250] {
+                assert_eq!(of_avif(p, t, false), (None, None), "{p} {t}");
+            }
+            for p in [4, 5, 6, 7, 8, 9, 10, 11, 12, 22] {
+                assert_eq!(of_avif(p, t, true), (None, None), "grey, {p} {t}");
+                let (Some(icc), None) = of_avif(p, t, false) else { panic!("{p} {t}") };
+                // The profile's road and this module's are one.
+                let name = crate::colour::profile_name(Some(&icc)).unwrap().unwrap();
+                assert!(!crate::export::colour_plan::profile_is_print_ready(Some(&name)), "{name}");
+                let to = crate::colour::plan(Some(&icc), false).unwrap().unwrap_or_else(|| panic!("{name} is no sRGB"));
+                let light = Light::new(p, SRGB_CURVE);
+                for px in [[0u8, 0, 0], [255, 255, 255], [200, 100, 50], [20, 200, 90], [90, 80, 85], [255, 0, 0], [3, 5, 4], [128, 128, 128]] {
+                    let (mut a, mut b) = (px, [0; 3]);
+                    to.convert(&mut a).unwrap();
+                    light.rgb(&px.map(|v| u16::from(v) * 257), 3, &mut b);
+                    assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1), "{name}, {px:?}: {a:?} {b:?}");
+                }
+            }
+        }
+        for t in [4, 5, 7, 8, 9, 10, 16, 17, 18] {
+            assert!(matches!(of_avif(1, t, true), (None, Some(_))), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_fifth_root_is_the_power() {
+        let (mut x, mut worst) = (1e-9f32, 0f64);
+        while x < 1.1 {
+            let want = f64::from(x).powf(0.2);
+            worst = worst.max((f64::from(fifth_root(x)) / want - 1.0).abs());
+            x *= 1.000_01;
+        }
+        assert!(worst < 3e-7, "{worst}");
+        assert!((0.0..1e-6).contains(&(0.0 * fifth_root(0.0))) && fifth_root(0.0) < 0.01);
+    }
+
+    #[test]
+    fn sixteen_bits_are_the_eight_with_more() {
+        for (p, t) in [(9, PQ), (9, HLG), (12, 8), (1, 4)] {
+            let light = Light::new(p, t);
+            let (mut seed, n) = (3u32, 4000);
+            let rows: [Vec<u16>; 3] = std::array::from_fn(|_| {
+                (0..n).map(|i| if i < 40 { i * 1680 } else { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (seed >> 14) as u16 }).collect()
+            });
+            let mut out = vec![0; 3 * n as usize];
+            light.shown([&rows[0], &rows[1], &rows[2]], &mut out);
+            let mut deep = rows.clone();
+            let [r, g, b] = &mut deep;
+            light.deep([r, g, b]);
+            for (i, px) in out.chunks_exact(3).enumerate() {
+                let was = [rows[0][i], rows[1][i], rows[2][i]];
+                let plain = light.pixel(was.map(|v| f32::from(v) / 65535.0));
+                for c in 0..3 {
+                    assert!((f32::from(deep[c][i]) / 257.0 - f32::from(px[c])).abs() < 0.7, "{p} {t} {was:?}: {px:?}");
+                    assert!(plain[c].abs_diff(px[c]) <= 1, "{p} {t} {was:?}: {plain:?} {px:?}");
+                }
+            }
         }
     }
 

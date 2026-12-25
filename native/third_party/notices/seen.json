@@ -1,4 +1,14 @@
 {
+ "ab_glyph_rasterizer 0.1.10": {
+  "from": [
+   "README.md: Inspired by [font-rs](https://github.com/raphlinus/font-rs) & [stb_truetype](https://github.com/nothings/stb/blob/master/stb_truetyp",
+   "src/raster.rs: Cubic bezier drawing adapted from stb_truetype: https://github.com/nothings/stb [cfg(all(feature = \"libm\", not(feature = \"std\")))]"
+  ],
+  "holders": [
+   "Copyright 2015 Google Inc. All rights reserved",
+   "Modifications copyright (C) 2020 Alex Butler"
+  ]
+ },
  "accesskit 0.25.2": {
   "from": [
    "src/geometry.rs: A 2D affine transform. Derived from [kurbo](https://github.com/linebender/kurbo). [derive(Clone, Copy, Debug, PartialEq)] [cfg_attr(feature = \"schemars\", de",
@@ -40,6 +50,8 @@
    "README.md: This is a fork of the adler crate as the [original](https://github.com/jonas-schievink/adler) has been archived and is no longer updated b"
   ]
  },
+ "alloc-no-stdlib 2.0.4": {},
+ "alloc-stdlib 0.2.4": {},
  "arrayref 0.3.9": {},
  "arrayvec 0.7.9": {
   "holders": [
@@ -67,6 +79,16 @@
    "src/lib.rs: [A fork](https://github.com/microsoft/libobjc2) based on GNUStep's `libobjc2` version 1.8."
   ]
  },
+ "brotli 8.0.4": {
+  "holders": [
+   "Copyright 2010 Google Inc. All Rights Reserved"
+  ]
+ },
+ "brotli-decompressor 5.0.3": {
+  "holders": [
+   "Copyright 2013 Google Inc. All Rights Reserved"
+  ]
+ },
  "bytemuck 1.25.2": {},
  "byteorder-lite 0.1.0": {
   "from": [
@@ -80,6 +102,11 @@
  },
  "calloop-wayland-source 0.4.2": {},
  "cfg-if 1.0.5": {},
+ "color 0.3.3": {
+  "holders": [
+   "Copyright 2024 the Color Authors"
+  ]
+ },
  "crc32fast 1.5.6": {},
  "crossbeam-deque 0.8.8": {},
  "crossbeam-epoch 0.9.21": {},
@@ -122,6 +149,13 @@
   ]
  },
  "either 1.19.0": {},
+ "euclid 0.22.14": {
+  "holders": [
+   "Copyright 2013 The Servo Project Developers",
+   "Copyright 2014 The Servo Project Developers",
+   "Copyright 2018 The Servo Project Developers"
+  ]
+ },
  "exr 1.74.3": {
   "from": [
    "src/math.rs: taken from https://github.com/openexr/openexr/blob/master/OpenEXR/IlmImf/ImfTiledMisc.cpp TODO does rust std not provide this?",
@@ -164,12 +198,6 @@
  "filtra_core 0.1.1": {},
  "filtra_kernels 0.1.1": {},
  "filtra_types 0.1.1": {},
- "flashraw 0.7.0": {
-  "carried": [
-   "src/edgeaware/bayer.bin",
-   "src/edgeaware/xtrans.bin"
-  ]
- },
  "flashraw-camera-db 0.7.0": {},
  "flashraw-codecs 0.7.0": {
   "from": [
@@ -186,6 +214,7 @@
  "font-types 0.12.7": {},
  "gethostname 1.1.0": {},
  "gif 0.14.2": {},
+ "guillotiere 0.7.0": {},
  "half 2.7.1": {},
  "harfrust 0.16.2": {
   "from": [
@@ -202,6 +231,17 @@
    "src/control/group/generic.rs: This algorithm is derived from https://graphics.stanford.edu/~seander/bithacks.html##ValueInWord"
   ]
  },
+ "hayro-ccitt 0.6.0": {},
+ "hayro-cmap 0.1.2": {},
+ "hayro-jbig2 0.5.0": {},
+ "hayro-jpeg2000 0.6.0": {
+  "carried": [
+   "assets/CGATS001Compat-v2-micro.icc",
+   "assets/LAB.icc",
+   "assets/ProPhoto-v2-micro.icc"
+  ]
+ },
+ "hayro-postscript 0.2.0": {},
  "imagesize 0.15.0": {
   "from": [
    "src/formats/hdr.rs:  image dimensions can be stored in 8 different ways based on orientation Using EXIF orientation as a reference: https://web.archive.org/web/20220924095433/https://sirv.sirv.com/webs"
@@ -210,7 +250,6 @@
  "j2k-core 0.14.0": {},
  "jxr-core 0.5.1": {},
  "jxr-math 0.2.1": {},
- "jxr-native 0.5.3": {},
  "keyboard-types 0.8.3": {},
  "kurbo 0.13.2": {
   "from": [
@@ -251,6 +290,12 @@
    "Copyright (C) 1995-2024 Jean-loup Gailly, Mark Adler"
   ]
  },
+ "linebender_resource_handle 0.1.1": {
+  "holders": [
+   "Copyright 2022 the Raw Resource Handle Authors",
+   "Copyright 2024 the Raw Resource Handle Authors"
+  ]
+ },
  "linux-raw-sys 0.12.1": {},
  "log 0.4.35": {
   "holders": [
@@ -265,6 +310,19 @@
    "Readme.md: ates/adler2) crate which features no unsafe code. (a fork of the [adler](https://github.com/jonas-schievink/adler) crate as that crate is archived and no longer maintained.)",
    "src/inflate/core.rs: Port of inflate coverage tests from zlib-ng https://github.com/Dead2/zlib-ng/blob/develop/test/infcover.c",
    "src/inflate/core.rs: This was inspired by a similar optimization in zlib, which uses this info to do faster unchecked copies of multiple bytes at a time"
+  ]
+ },
+ "moxcms 0.8.2": {
+  "holders": [
+   "Copyright (c) Radzivon Bartoshyk 12/2025. All rights reserved",
+   "Copyright (c) Radzivon Bartoshyk 2/2025. All rights reserved",
+   "Copyright (c) Radzivon Bartoshyk 3/2025. All rights reserved",
+   "Copyright (c) Radzivon Bartoshyk 4/2025. All rights reserved",
+   "Copyright (c) Radzivon Bartoshyk 5/2025. All rights reserved",
+   "Copyright (c) Radzivon Bartoshyk 6/2025. All rights reserved",
+   "Copyright (c) Radzivon Bartoshyk 7/2025. All rights reserved",
+   "Copyright (c) Radzivon Bartoshyk 8/2025. All rights reserved",
+   "Copyright 2024 (c) the Radzivon Bartoshyk. All rights reserved"
   ]
  },
  "multiversion 0.8.1": {},
@@ -284,10 +342,15 @@
  "objc2-core-video 0.3.2": {},
  "objc2-encode 4.1.0": {},
  "objc2-foundation 0.3.2": {},
- "objc2-quartz-core 0.3.2": {},
  "once_cell 1.21.4": {
   "from": [
    "src/lib.rs: The implementation is based on the [`lazy_static`](https://github.com/rust-lang-nursery/lazy-static.rs/) and [`lazy_cell`](https://github.com/indiv0/la"
+  ]
+ },
+ "peniko 0.6.1": {
+  "holders": [
+   "Copyright 2022 the Peniko Authors",
+   "Copyright 2024 the Peniko Authors"
   ]
  },
  "percent-encoding 2.3.2": {
@@ -295,11 +358,39 @@
    "Copyright 2013-2016 The rust-url developers"
   ]
  },
+ "phf 0.13.1": {},
+ "phf_shared 0.13.1": {},
+ "pic-scale 0.7.17": {
+  "holders": [
+   "Copyright (c) Radzivon Bartoshyk 01/2025. All rights reserved",
+   "Copyright (c) Radzivon Bartoshyk 03/2026. All rights reserved",
+   "Copyright (c) Radzivon Bartoshyk 04/2025. All rights reserved",
+   "Copyright (c) Radzivon Bartoshyk 05/2024. All rights reserved",
+   "Copyright (c) Radzivon Bartoshyk 11/2025. All rights reserved",
+   "Copyright (c) Radzivon Bartoshyk 11/2026. All rights reserved",
+   "Copyright (c) Radzivon Bartoshyk 12/2024. All rights reserved",
+   "Copyright (c) Radzivon Bartoshyk 12/2026. All rights reserved",
+   "Copyright (c) Radzivon Bartoshyk 3/2026. All rights reserved",
+   "Copyright (c) Radzivon Bartoshyk 4/2026. All rights reserved",
+   "Copyright (c) Radzivon Bartoshyk, 10/2024. All rights reserved",
+   "Copyright (c) Radzivon Bartoshyk. All rights reserved"
+  ]
+ },
  "pin-project-lite 0.2.19": {},
  "polling 3.12.0": {},
  "polycool 0.4.0": {
   "holders": [
    "Copyright 2025 the Kurbo Authors"
+  ]
+ },
+ "pxfm 0.2.1": {
+  "holders": [
+   "Copyright (c) Radzivon Bartoshyk 12/2026. All rights reserved",
+   "Copyright (c) Radzivon Bartoshyk 4/2025. All rights reserved",
+   "Copyright (c) Radzivon Bartoshyk 6/2025. All rights reserved",
+   "Copyright (c) Radzivon Bartoshyk 7/2025. All rights reserved",
+   "Copyright (c) Radzivon Bartoshyk 8/2025. All rights reserved",
+   "Copyright (c) Radzivon Bartoshyk 9/2025. All rights reserved"
   ]
  },
  "quick-error 2.0.1": {},
@@ -328,6 +419,7 @@
  },
  "roxmltree 0.21.3": {},
  "rules": 2,
+ "rustc-hash 2.1.5": {},
  "rustix 1.1.6": {
   "from": [
    "src/types.rs: Copied from https://github.com/rust-lang/libc/blob/008f905256d27eb5dd416d0976678ee6c2855554/src/types.rs",
@@ -435,6 +527,26 @@
   "holders": [
    "Copyright 2013-2014 The Rust Project Developers",
    "Copyright 2018 The Uuid Project Developers"
+  ]
+ },
+ "vello_common 0.4.0": {
+  "from": [
+   "src/encode.rs: Copied from <https://github.com/linebender/tiny-skia/blob/68b198a7210a6bbf752b43d6bc4db62445730313/src/shaders/radial_gradient.rs#L1"
+  ],
+  "holders": [
+   "Copyright 2024 the Vello Authors",
+   "Copyright 2025 the Vello Authors",
+   "Copyright 2026 the Vello Authors"
+  ]
+ },
+ "vello_cpu 0.4.0": {
+  "from": [
+   "src/fine/common/rounded_blurred_rect.rs: Implementation is adapted from : <https://git.sr.ht/~raph/blurrr/tree/master/src/distfield.rs>."
+  ],
+  "holders": [
+   "Copyright 2025 the Vello Authors",
+   "Copyright 2025 the Vello Authors and the Parley Authors",
+   "Copyright 2026 the Vello Authors"
   ]
  },
  "wayland-backend 0.3.17": {

@@ -152,10 +152,10 @@ mod sys {
             return None; // os.listdir('') raises FileNotFoundError
         }
         if let Some(names) = names(&folder) {
-            return Some(sorted(names.into_iter()));
+            return sorted(names.into_iter());
         }
         let dir = std::fs::read_dir(folder).ok()?;
-        Some(sorted(dir.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned())))
+        sorted(dir.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()))
     }
 
     /// What is in `folder`, by name alone: without the short names (`DSC_00~1.JPG`) and
@@ -169,6 +169,7 @@ mod sys {
         let all = dfv_engine::paths::long_path(Path::new(&join(folder, "*")));
         let all: Vec<u16> = all.to_string_lossy().encode_utf16().chain([0]).collect();
         let mut names = Vec::new();
+        let mut room;
         let mut found = WIN32_FIND_DATAW::default();
         // SAFETY: a path that ends in a zero, and the structure that both calls fill, which
         // is there as long as they are; the search is closed once.
@@ -176,6 +177,11 @@ mod sys {
             let search = FindFirstFileExW(PCWSTR(all.as_ptr()), FindExInfoBasic, (&raw mut found).cast(), FindExSearchNameMatch, None, FIND_FIRST_EX_LARGE_FETCH).ok()?;
             loop {
                 let name = found.cFileName.split(|c| *c == 0).next().unwrap_or_default();
+                // (A folder of 100,000 takes megabytes in one piece: it is asked for.)
+                room = names.try_reserve(1).is_ok();
+                if !room {
+                    break;
+                }
                 names.push(String::from_utf16_lossy(name));
                 if FindNextFileW(search, &mut found).is_err() {
                     break;
@@ -183,15 +189,15 @@ mod sys {
             }
             let _ = FindClose(search);
         }
-        Some(names)
+        room.then_some(names)
     }
 
-    /// The pictures among `names`.
-    pub fn sorted(names: impl Iterator<Item = String>) -> Vec<Picture> {
-        let mut names: Vec<Picture> = names.filter(|n| is_picture(n.as_bytes())).collect();
+    /// The pictures among `names`; None: no room for so many.
+    pub fn sorted(names: impl Iterator<Item = String>) -> Option<Vec<Picture>> {
+        let mut names: Vec<Picture> = order::all_of(names.filter(|n| is_picture(n.as_bytes())))?;
         // (`A.png` and `a.png` can be two files here, too.)
-        let order = order::in_order(names.iter().map(|n| n.as_str()), |a, b| names[a].cmp(&names[b]));
-        order.into_iter().map(|i| std::mem::take(&mut names[i])).collect()
+        let order = order::in_order(names.iter().map(|n| n.as_str()), |a, b| names[a].cmp(&names[b]))?;
+        order::all_of(order.into_iter().map(|i| std::mem::take(&mut names[i])))
     }
 
     pub fn step(all: &[Picture], path: &Path, step: i64) -> Option<PathBuf> {
@@ -234,7 +240,7 @@ mod sys {
             let file = shown && is_picture(name.as_bytes()) && e.file_type().is_ok_and(|t| t.is_file() || t.is_symlink());
             (file && !hidden(&e)).then(|| keyed(name))
         });
-        let mut all: Vec<Picture> = files.collect();
+        let mut all: Vec<Picture> = order::all_of(files)?;
         all.sort_unstable();
         Some(all)
     }
@@ -765,7 +771,7 @@ mod tests {
     #[cfg(windows)]
     fn neighbour_in(folder: &str, name: &str, names: &[&str], step: i64) -> Option<String> {
         let path = join(folder, name);
-        let found = Listing(sys::sorted(names.iter().map(|s| s.to_string()))).step(Path::new(&path), step)?;
+        let found = Listing(sys::sorted(names.iter().map(|s| s.to_string()))?).step(Path::new(&path), step)?;
         Some(found.to_str().unwrap().into())
     }
 

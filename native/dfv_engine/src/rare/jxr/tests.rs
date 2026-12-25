@@ -25,30 +25,103 @@ fn samples_are_picked_in_place() {
 fn the_library_s_memory_is_told() {
     let l = Layout::of(&[0x24, 0xC3, 0xDD, 0x6F, 0x03, 0x4E, 0xFE, 0x4B, 0xB1, 0x85, 0x3D, 0x77, 0x76, 0x8D, 0xC9, 0x0C]).unwrap();
     assert_eq!((l.stored(), l.peak(false), l.peak(true)), (3, 6, 6));
-    for (w, h, tiled, one, four, most) in [
-        (5202, 3464, true, 6.5, 73.4, 174.0),
-        (5202, 3464, false, 6.5, 23.0, 23.0),
-        (20808, 1200, true, 26.0, 106.0, 119.0),
-        (1300, 13856, true, 1.7, 23.0, 162.0),
-        (2600, 1700, true, 3.3, 45.0, 62.0),
-        (1000, 700, true, 1.8, 11.7, 12.0),
+    // (MB that `measure_what_it_takes` found, the more of lossy and lossless: on this thread, and with a pool of 4 and
+    // of 32 threads. P6-W5b's review: that of 16 bits with opacity wasn't measured, and was ended by a limit.)
+    let (rgb, rgba16) = (PixelFormat::U8(ChannelLayout::Rgb), PixelFormat::U16(ChannelLayout::Rgba));
+    // (The files were of tiles 256 or 512 pixels tall, or of none.)
+    for (w, h, format, tall, one, four, most) in [
+        (5202, 3464, rgb, 256, 7.7, 73.4, 174.0),
+        (5202, 3464, rgb, 0, 6.5, 23.0, 23.0),
+        (20808, 1200, rgb, 256, 26.0, 106.0, 119.0),
+        (1300, 13856, rgb, 256, 1.7, 23.0, 162.0),
+        (2600, 1700, rgb, 256, 3.3, 45.0, 62.0),
+        (1000, 700, rgb, 256, 1.8, 11.7, 12.0),
+        (5202, 3464, rgb, 512, 7.7, 73.2, 178.0),
+        (20000, 1200, rgb, 512, 26.2, 104.0, 122.1),
+        (1300, 13856, rgb, 512, 1.0, 22.9, 167.9),
+        (3000, 2200, rgb, 512, 4.3, 38.7, 92.5),
+        (1000, 700, rgb, 512, 1.8, 10.6, 14.5),
+        (5202, 3464, rgba16, 512, 9.9, 98.6, 135.0),
+        (20000, 1200, rgba16, 512, 33.6, 134.2, 156.1),
+        (9000, 2400, rgba16, 512, 15.8, 83.9, 181.9),
+        (1300, 13856, rgba16, 512, 2.7, 30.2, 150.5),
+        (3000, 2200, rgba16, 512, 6.1, 52.6, 122.7),
+        (1000, 700, rgba16, 512, 2.5, 15.3, 18.2),
     ] {
-        let small = tiny(PixelFormat::U8(ChannelLayout::Rgb));
+        let small = tiny(format);
         let small_told = told(&small, Budget { ram: 1 << 30, workers: 1 }).unwrap();
-        let mut p = planned(&small, &small_told, &small_told.layout.unwrap(), PixelFormat::U8(ChannelLayout::Rgb)).unwrap();
-        p.parsed.headers.image.tile_heights_mb = if tiled { vec![16; (h as usize).div_ceil(256) - 1] } else { vec![] };
+        let mut p = planned(&small, &small_told, &small_told.layout.unwrap(), format, 0).unwrap();
+        p.parsed.headers.image.tile_heights_mb = if tall > 0 { vec![(tall / 16) as _; (h as usize).div_ceil(tall) - 1] } else { vec![] };
         let t = Told { width: w, height: h, ..small_told };
         for (threads, took) in [(1, one), (4, four), (32, most)] {
             let says = p.works_in(&t, threads) as f64 / 1e6;
-            assert!(says >= took && says <= 1.9 * took + 1.0, "{w} x {h}, {threads} threads: {says} for {took}");
+            // (On one thread it is up to 0.8 MB more in one run than in another; `decode` asks for 6 MB besides.)
+            let besides = if threads == 1 { 0.8 } else { 0.0 };
+            assert!(says + besides >= took && says <= 2.0 * took + 1.0, "{w} x {h}, {format:?}, {threads} threads: {says} for {took}");
         }
     }
+}
+
+/// What a decode commits beside its picture, and what `works_in` says of it. One of the
+/// kinds (8 bits, 16 bits with opacity; lossy or not) for each process:
+/// `JXR=5202x3464,rgba16,lossless,32 cargo test ... measure_what_it_takes -- --ignored --nocapture`
+#[cfg(windows)]
+#[test]
+#[ignore = "measures"]
+fn measure_what_it_takes() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn K32GetProcessMemoryInfo(process: isize, to: *mut [usize; 9], size: u32) -> i32;
+    }
+    // (PagefileUsage and its peak: PROCESS_MEMORY_COUNTERS.)
+    let commit = || {
+        let mut c = [0usize; 9];
+        assert!(unsafe { K32GetProcessMemoryInfo(-1, &mut c, 72) } != 0);
+        (c[7] as f64 / 1e6, c[8] as f64 / 1e6)
+    };
+    let asked = std::env::var("JXR").unwrap();
+    let asked: Vec<&str> = asked.split(',').collect();
+    let (w, h) = asked[0].split_once('x').unwrap();
+    let (w, h, threads): (usize, usize, usize) = (w.parse().unwrap(), h.parse().unwrap(), asked[3].parse().unwrap());
+    let (n, deep) = if asked[1] == "rgba16" { (4, true) } else { (3, false) };
+    let value = |i: usize| {
+        let (x, y) = (i / n % w, i / n / w);
+        let wave = ((x as f32 / 90.0).sin() * (y as f32 / 70.0).cos() + 1.0) * 28_000.0;
+        (wave as u32 + (i as u32).wrapping_mul(2_654_435_761) % 4096).min(65_535) as u16
+    };
+    let request = if asked[2] == "lossless" { jxr_core::EncodeRequest::lossless() } else { jxr_core::EncodeRequest::quality(90) };
+    let data = {
+        let (deep_px, px): (Vec<u16>, Vec<u8>) =
+            if deep { ((0..w * h * n).map(value).collect(), vec![]) } else { (vec![], (0..w * h * n).map(|i| (value(i) >> 8) as u8).collect()) };
+        let (format, samples) = if deep {
+            (PixelFormat::U16(ChannelLayout::Rgba), jxr_core::SourceSamples::U16(&deep_px))
+        } else {
+            (PixelFormat::U8(ChannelLayout::Rgb), jxr_core::SourceSamples::U8(&px))
+        };
+        let image = jxr_core::SourceImage::new(w as u32, h as u32, format, samples).unwrap();
+        // (On this thread: what it takes is to be the decode's alone.)
+        jxr_native::encode_annex_a(&image, &request, CpuCapabilities::detect().on_calling_thread()).unwrap()
+    };
+    let t = told(&data, Budget { ram: 1 << 40, workers: 1 }).unwrap();
+    let l = t.layout.unwrap();
+    let p = planned(&data, &t, &l, l.format, 0).unwrap();
+    let mut out8 = vec![0u8; if deep { 0 } else { w * h * n }];
+    let mut out16 = vec![0u16; if deep { w * h * n } else { 0 }];
+    // (The encoder's peak is passed first: the decode's is above it by so much.)
+    let before = commit();
+    let held: Vec<u8> = Vec::with_capacity(((before.1 - before.0) * 1e6) as usize);
+    let before = commit();
+    p.decode(&data, &t, if deep { DecodedSamplesMut::U16(&mut out16) } else { DecodedSamplesMut::U8(&mut out8) }, threads).unwrap();
+    println!("{asked:?}: took {:.1} says {:.1}", commit().1 - before.0, p.works(&t, threads) as f64 / 1e6);
+    drop(held);
 }
 
 /// A picture of 40 x 33 pixels.
 fn tiny(format: PixelFormat) -> Vec<u8> {
     let v: Vec<u8> = (0..40 * 33 * 3u32).map(|i| (i * 7 % 251) as u8).collect();
-    let image = jxr_core::SourceImage::new(40, 33, format, jxr_core::SourceSamples::U8(&v)).unwrap();
+    let deep: Vec<u16> = (0..40 * 33 * 4u32).map(|i| (i * 7 % 65_521) as u16).collect();
+    let samples = if matches!(format, PixelFormat::U16(_)) { jxr_core::SourceSamples::U16(&deep) } else { jxr_core::SourceSamples::U8(&v) };
+    let image = jxr_core::SourceImage::new(40, 33, format, samples).unwrap();
     jxr_native::encode_annex_a(&image, &jxr_core::EncodeRequest::lossless(), CpuCapabilities::detect().on_calling_thread()).unwrap()
 }
 

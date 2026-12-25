@@ -246,6 +246,8 @@ Usage:
       [--trace]
   {p} convert <files or folders>... --to KEY --out FOLDER [--recurse]
       [--if-exists skip|rename|replace] [any option above but --format]
+  {p} convert <files or folders>... --out NAME.pdf|NAME.tif [--recurse]
+      [--if-exists skip|rename|replace] [any option above but --format]
   {p} decode <in> --raw <out.raw> [--trace]
   {p} info <in> [--json] [--trace]
   {p} formats [--json]
@@ -253,7 +255,10 @@ Usage:
   {p} --version
 
 convert   saves the picture <in> as <out>, as Deep Field Viewer's Save does;
-          with --to and --out, many pictures into one folder.
+          with --to and --out, many pictures into one folder; with --out
+          NAME.pdf or NAME.tif, all as the pages of that one file. An
+          animation stays one in GIF, WebP and PNG, and all pages of a file
+          are saved in PDF and TIFF.
 decode    writes the decoded pixels of <in> to <out.raw> (8-bit RGB), with
           a .json beside it (and a .icc when the picture has a profile).
 info      tells what <in> is, from its header, without decoding it.
@@ -277,9 +282,12 @@ Options of convert:
   --depth 8            save 8 bits a channel, also where the picture and the
                        format have more (transparency is kept)
   --page N             the page to save, of a file with several (the first
-                       is 1)
+                       is 1), or the first frame alone of an animation (1).
+                       Without it all are saved, where the format has pages;
+                       else the first, but with --to each as a file of its
+                       own, NAME-001.jpg and so on
   --raw preview        save the camera's own JPEG inside a RAW file, not the
-                       sensor's data
+                       sensor's data (with a note if it holds none)
 {about_location}. Titles, captions and keywords aren't
                        searched: one that names the place stays
   --remove-details     leave out all EXIF, XMP and IPTC data, the location
@@ -287,7 +295,8 @@ Options of convert:
 
 Many pictures at once:
   --to KEY             the format to save them in
-  --out FOLDER         the folder to save them in
+  --out FOLDER         the folder to save them in; NAME.pdf or NAME.tif: the
+                       file that they become the pages of, in the order given
   --recurse            go into the folders inside the folders given, too
   --if-exists WHAT     when a file of the new name is there: skip the picture,
                        rename (save it beside that file; the default) or
@@ -323,11 +332,6 @@ pub fn version() -> String {
 }
 
 // --- Not yet (Appendix A.3, exit 3) ----------------------------------------
-
-/// A switch, or a command, whose work isn't built.
-pub fn not_yet(what: &str) -> String {
-    format!("Not yet: this tool can't {what} yet.")
-}
 
 /// A.3 row 1: a format the native code does not write.
 pub fn not_yet_format(fmt_name: &str) -> String {
@@ -381,6 +385,9 @@ pub fn note(text: &str) -> String {
 pub fn one_page_of(pages: dfv_engine::how::Count) -> String {
     format!("The file has {pages} pages, and the first is saved.{ANOTHER_PAGE}")
 }
+
+/// `convert` of one that moves, into a format that has no animation.
+pub const ONE_FRAME: &str = "This picture moves, and only its first frame is saved.";
 
 /// (Left out in the window.)
 pub const ANOTHER_PAGE: &str = " --page saves another.";
@@ -439,6 +446,11 @@ pub fn saved(name: &str, w: u32, h: u32, bytes: u64, seconds: f64, colour: &str)
     )
 }
 
+/// After `saved`: how many `pictures` are in the file.
+pub fn with_several(pictures: u32, moves: bool) -> String {
+    format!("  \u{b7}  {} {}", grouped(pictures as f64, 0), if moves { "frames" } else { "pages" })
+}
+
 // --- Many pictures (PHASE6_DESIGN 6.5) ---------------------------------------------
 
 /// `n` in groups of three, and "picture" or "pictures".
@@ -472,11 +484,48 @@ pub fn of_picture(path: &str, text: &str) -> String {
     format!("{path}\n{}\n", lines.join("\n"))
 }
 
-pub fn saved_many(n: usize, out: &str, bytes: u64, seconds: f64) -> String {
-    if n == 0 {
-        return "No picture was saved.".into();
-    }
-    format!("Saved {} in {out}  \u{b7}  {}  \u{b7}  {seconds:.1} s", pictures(n), fmt_bytes(bytes))
+/// `files`: how many they are saved as, more where some have pages. `single`: the pages
+/// saved of others, of which not all are.
+pub fn saved_many(n: usize, files: usize, single: usize, out: &str, bytes: u64, seconds: f64) -> String {
+    let many = |n: usize| grouped(n as f64, 0);
+    let single = match (n, single) {
+        (0, 0) => return "No picture was saved.".into(),
+        (_, 0) => String::new(),
+        (0, 1) => "1 page".into(),
+        (0, single) => format!("{} pages", many(single)),
+        (_, 1) => " and 1 page of another".into(),
+        (_, single) => format!(" and {} pages of others", many(single)),
+    };
+    let files = if files > n { format!(" ({} files, one for each page)", many(files)) } else { String::new() };
+    let whole = if n > 0 { pictures(n) } else { String::new() };
+    format!("Saved {whole}{files}{single} in {out}  \u{b7}  {}  \u{b7}  {seconds:.1} s", fmt_bytes(bytes))
+}
+
+/// Why page `n` (from 1) of `of` couldn't be saved. `saved`: how many are.
+pub fn of_page(n: u32, of: u32, said: &str, saved: usize) -> String {
+    let saved = if saved > 0 { format!("\n{}", some_pages(saved, of)) } else { String::new() };
+    format!("Page {n} of {of}: {said}{saved}")
+}
+
+/// Of a file whose pages become files, when it was stopped or one failed.
+pub fn some_pages(saved: usize, of: u32) -> String {
+    format!("{} of {} pages {} saved.", grouped(saved as f64, 0), grouped(of as f64, 0), if saved == 1 { "is" } else { "are" })
+}
+
+/// `files` pictures were saved as the pages of the file `at`.
+pub fn saved_book(at: &str, pages: u32, files: usize, bytes: u64, seconds: f64) -> String {
+    let count = with_several(pages, false).replace(" 1 pages", " 1 page");
+    format!("Saved {} in {at}{count}  \u{b7}  {}  \u{b7}  {seconds:.1} s", pictures(files), fmt_bytes(bytes))
+}
+
+/// `--if-exists skip`.
+pub fn skipped_book(at: &str) -> String {
+    format!("Skipped: {at} is there already.")
+}
+
+/// All pictures given go into one file, and one of them can't.
+pub fn no_book(out: &str) -> String {
+    format!("{out} isn't saved: it would lack this picture.")
 }
 
 pub fn skipped(n: usize) -> String {
@@ -545,9 +594,14 @@ pub fn note_lost_of_many(lost: Lost, n: usize) -> String {
         Lost::Transparency => format!("{n} with transparency: what can be seen through becomes white."),
         Lost::Half => format!("{n} with transparency {are} saved with each pixel either seen through or not."),
         Lost::Details(..) => format!("{} ({n})", lost.words()),
+        Lost::Still => format!("{n} with a still picture beside the animation: that picture is left out."),
+        Lost::Film => format!("{n} with an animation beside the picture: that animation is left out."),
         _ => format!("{n}: {}", lost.words()),
     })
 }
+
+/// Where there are more pictures than there is memory for their names.
+pub const NO_ROOM_FOR_MORE: &str = "There isn't enough free memory for so many pictures. Convert fewer in one go.";
 
 /// A file of that name wasn't there when the names were given out.
 pub const BROKE: &str = "This picture can't be converted: the program made a mistake.";

@@ -21,6 +21,7 @@ use crate::budget::Budget;
 use crate::error::Error;
 use crate::messages;
 use crate::store::{Header, RowsDone};
+use crate::sys::spare;
 
 /// What `how` calls the reader of whole pictures: there is none.
 pub(super) const NAME: &str = "libheif";
@@ -116,27 +117,32 @@ library! {
 const HEVC: c_int = 1;
 
 /// The library, if the system has it and it decodes HEVC: many a distribution
-/// has libheif without that part. Looked for once.
+/// has libheif without that part. Looked for once (and again when it may only not
+/// have come for want of memory).
 fn library() -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
-    LIBRARY
-        .get_or_init(|| {
-            // SAFETY: a library of the system, by its name; `heif_init` takes no
-            // parameters where it is null.
-            unsafe {
-                let lib = libc::dlopen(c"libheif.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
-                if lib.is_null() {
-                    return None;
-                }
-                // (Since 1.13: it looks for its decoders then.)
-                let init = libc::dlsym(lib, c"heif_init".as_ptr());
-                if !init.is_null() {
-                    std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const c_void) -> HeifError>(init)(null());
-                }
-                Library::of(lib).filter(|l| (l.have_decoder)(HEVC) != 0)
-            }
-        })
-        .as_ref()
+    if let Some(known) = LIBRARY.get() {
+        return known.as_ref();
+    }
+    // SAFETY: a library of the system, by its name; `heif_init` takes no
+    // parameters where it is null.
+    let load = || unsafe {
+        let lib = libc::dlopen(c"libheif.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        if lib.is_null() {
+            return None;
+        }
+        // (Since 1.13: it looks for its decoders then.)
+        let init = libc::dlsym(lib, c"heif_init".as_ptr());
+        if !init.is_null() {
+            std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const c_void) -> HeifError>(init)(null());
+        }
+        Library::of(lib).filter(|l| (l.have_decoder)(HEVC) != 0)
+    };
+    let found = load();
+    if found.is_none() && (spare::short() || !crate::sys::has_addresses(32 << 20)) {
+        return None;
+    }
+    LIBRARY.get_or_init(|| found).as_ref()
 }
 
 /// Whether this PC's libheif decodes HEVC.
@@ -204,6 +210,13 @@ unsafe fn check(e: HeifError) -> Result<(), Failed> {
     }
 }
 
+/// What decoding takes beside the pictures: libde265 has a thread of its own, and one
+/// that can't be started for want of addresses (`ulimit -v`) it waits for, for ever
+/// (1.0.15). They are its stack's, 8 MB mostly, of which it uses little.
+pub(super) fn beside() -> u64 {
+    crate::sys::thread_takes() as u64 + (1 << 20)
+}
+
 impl Decoder {
     pub fn new(size: (u32, u32), format: Format) -> Result<Decoder, Failed> {
         let lib = library().ok_or_else(|| wrong("is not there"))?;
@@ -238,6 +251,9 @@ impl Decoder {
                     // covers only decoding it tells, so nothing here can look before.)
                     o.strict_decoding = 1;
                 }
+            }
+            if !crate::sys::has_addresses(beside() as usize) {
+                return Err(Failed::Memory);
             }
             let (space, chroma) = if f.chroma == 0 { (2, 0) } else { (0, c_int::from(f.chroma)) };
             let mut image = null_mut();

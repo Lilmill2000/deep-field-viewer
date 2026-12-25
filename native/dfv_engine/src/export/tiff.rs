@@ -212,9 +212,19 @@ struct Plan {
     details: Vec<Vec<u8>>,
 }
 
+/// A page of a file of many (`pages`).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Follows {
+    /// Its number, from 0.
+    pub number: u32,
+    /// Where the page before it ends, and where that one says where this one is.
+    pub at: u64,
+    pub chain: u64,
+}
+
 impl Plan {
     #[allow(clippy::too_many_arguments)]
-    fn new(width: u32, height: u32, rows_per_strip: u32, icc: Option<&[u8]>, ppi: f64, meta: &Meta, bigtiff: bool, shape: Shape) -> Result<Plan, Error> {
+    fn new(width: u32, height: u32, rows_per_strip: u32, icc: Option<&[u8]>, ppi: f64, meta: &Meta, bigtiff: bool, shape: Shape, page: Option<Follows>) -> Result<Plan, Error> {
         let rows = rows_per_strip.clamp(1, height.max(1));
         let strips = height.div_ceil(rows) as usize;
         let offset_type = if bigtiff { LONG8 } else { LONG };
@@ -259,9 +269,17 @@ impl Plan {
             entries.push(Entry { tag: 339, kind: SHORT, count: n, value: pack(SHORT, &[3; 4][..shape.channels]) });
         }
         if let Some(icc) = icc.filter(|i| !i.is_empty()) {
-            entries.push(Entry { tag: 34675, kind: UNDEFINED, count: icc.len() as u64, value: icc.to_vec() });
+            entries.push(Entry { tag: 34675, kind: UNDEFINED, count: icc.len() as u64, value: crate::room::copied(icc).map_err(|_| Error::memory(crate::messages::NO_MEMORY_SAVE))? });
         }
-        let start: u64 = if bigtiff { 16 } else { 8 };
+        if let Some(page) = page {
+            // (That it is a page, which not every reader would take a small second one for; and its
+            // number, of 0: how many there are isn't known.)
+            entries.insert(0, Entry { tag: 254, kind: LONG, count: 1, value: pack(LONG, &[2]) });
+            let place = entries.partition_point(|e| e.tag < 297);
+            entries.insert(place, Entry { tag: 297, kind: SHORT, count: 2, value: pack(SHORT, &[page.number.min(0xFFFF) as u64, 0]) });
+        }
+        let first: u64 = if bigtiff { 16 } else { 8 };
+        let start = page.map_or(first, |p| p.at.max(first).next_multiple_of(2));
         let (details, ifd_at) = add_details(&mut entries, meta, start, bigtiff);
         let mut plan = Plan {
             layout: Layout { bigtiff, rows_per_strip: rows, strips, count_type, ifd_at, ifd_len: 0, data_at: 0 },
@@ -272,6 +290,12 @@ impl Plan {
         plan.layout.ifd_len = ifd_len;
         plan.layout.data_at = (ifd_at + ifd_len).div_ceil(ALIGN) * ALIGN;
         Ok(plan)
+    }
+
+    /// Where the next page's IFD is told in the file.
+    fn chain(&self) -> u64 {
+        let (count, each) = if self.layout.bigtiff { (8, 20) } else { (2, 12) };
+        self.layout.ifd_at + count + each * self.entries.len() as u64
     }
 
     /// The file's first bytes, up to the IFD.
@@ -371,7 +395,7 @@ fn add_details(entries: &mut Vec<Entry>, meta: &Meta, at: u64, bigtiff: bool) ->
 
 /// The layout `write` would give a picture of this size (for tests).
 pub fn layout(width: u32, height: u32, rows_per_strip: u32, icc: Option<&[u8]>, ppi: f64, bigtiff: bool) -> Result<Layout, Error> {
-    Plan::new(width, height, rows_per_strip, icc, ppi, &Meta::NONE, bigtiff, Shape::RGB8).map(|p| p.layout)
+    Plan::new(width, height, rows_per_strip, icc, ppi, &Meta::NONE, bigtiff, Shape::RGB8, None).map(|p| p.layout)
 }
 
 /// How to write: everything `formats.save_array` decides, plus the test-only
@@ -461,10 +485,10 @@ pub(super) fn write_from(
     if is_cancelled(cancel) {
         return Err(Stop::Cancelled);
     }
-    let plan = Plan::new(w, h, options.rows_per_strip, icc, ppi, meta, options.bigtiff, pixels.shape()).map_err(Stop::Words)?;
+    let plan = Plan::new(w, h, options.rows_per_strip, icc, ppi, meta, options.bigtiff, pixels.shape(), None).map_err(Stop::Words)?;
     let file = File::create(part).map_err(Stop::Io)?;
     let mut sink = BufWriter::with_capacity(1 << 20, file);
-    let result = encode(&mut sink, pixels, &plan, threads.max(1), options, cancel, told);
+    let result = encode(&mut sink, pixels, &plan, true, threads.max(1), options, cancel, told);
     let finished = match result {
         Ok((offsets, counts, end)) => match sink.into_inner() {
             Ok(mut file) => patch(&mut file, &plan, &offsets, &counts).map(|()| end),
@@ -479,6 +503,56 @@ pub(super) fn write_from(
     finished.inspect_err(|_| target::remove(part))
 }
 
+/// Write `pixels` behind the pages that `file` has, as the page `page`: what the next
+/// one follows. After a stop the pages before it are as they were. `packed`: its strips,
+/// where they are made.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_page(
+    file: &mut File,
+    pixels: &dyn Source,
+    icc: Option<&[u8]>,
+    ppi: f64,
+    meta: &Meta,
+    threads: usize,
+    options: &Options,
+    page: Follows,
+    packed: Option<&Packed>,
+    cancel: &AtomicI32,
+    told: Told,
+) -> Result<Follows, Stop> {
+    let plan = Plan::new(pixels.width(), pixels.height(), options.rows_per_strip, icc, ppi, meta, options.bigtiff, pixels.shape(), Some(page));
+    let plan = plan.map_err(Stop::Words)?;
+    let Layout { bigtiff, ifd_at, data_at, .. } = plan.layout;
+    if !bigtiff && data_at > options.classic_limit {
+        return Err(Stop::Words(Error::value(PASSED_4GB)));
+    }
+    file.seek(SeekFrom::Start(page.at)).map_err(Stop::Io)?;
+    let mut sink = BufWriter::with_capacity(1 << 20, &mut *file);
+    if page.number > 0 {
+        sink.write_all(&[0][..(page.at % 2) as usize]).map_err(Stop::Io)?;
+    }
+    let first = page.number == 0;
+    let (offsets, counts, end) = match packed {
+        None => encode(&mut sink, pixels, &plan, first, threads.max(1), options, cancel, told)?,
+        Some(p) => {
+            let end = data_at + p.bytes.len() as u64;
+            if !bigtiff && end > options.classic_limit + 1 {
+                return Err(Stop::Words(Error::value(PASSED_4GB)));
+            }
+            front(&mut sink, &plan, first)?;
+            sink.write_all(&p.bytes).map_err(Stop::Io)?;
+            (p.offsets.iter().map(|at| data_at + at).collect(), p.counts.clone(), end)
+        }
+    };
+    sink.into_inner().map_err(|e| Stop::Io(e.into_error()))?;
+    patch(file, &plan, &offsets, &counts)?;
+    if page.number > 0 {
+        let next = ifd_at.to_le_bytes();
+        file.seek(SeekFrom::Start(page.chain)).and_then(|_| file.write_all(&next[..if bigtiff { 8 } else { 4 }])).map_err(Stop::Io)?;
+    }
+    Ok(Follows { number: page.number + 1, at: end, chain: plan.chain() })
+}
+
 /// The IFD with the real offsets and counts, over the zeros.
 fn patch(file: &mut File, plan: &Plan, offsets: &[u64], counts: &[u64]) -> Result<(), Stop> {
     let ifd = plan.ifd(offsets, counts).map_err(Stop::Words)?;
@@ -488,30 +562,69 @@ fn patch(file: &mut File, plan: &Plan, offsets: &[u64], counts: &[u64]) -> Resul
     file.flush().map_err(Stop::Io)
 }
 
-/// Header, the details, a blank IFD, the padding, then the strips in order. Returns the
-/// strips' offsets and counts, and the file's size.
-#[allow(clippy::type_complexity)]
-fn encode(
-    out: &mut impl Write,
-    pixels: &dyn Source,
-    plan: &Plan,
-    threads: usize,
-    options: &Options,
-    cancel: &AtomicI32,
-    told: Told,
-) -> Result<(Vec<u64>, Vec<u64>, u64), Stop> {
-    let layout = &plan.layout;
-    out.write_all(&plan.header()).map_err(Stop::Io)?;
+/// A page's strips, made before it is known where they go: the offsets are those in
+/// `bytes`.
+pub(super) struct Packed {
+    offsets: Vec<u64>,
+    counts: Vec<u64>,
+    bytes: Vec<u8>,
+}
+
+/// The strips of `pixels` for `write_page`.
+pub(super) fn packed(pixels: &dyn Source, threads: usize, options: &Options, cancel: &AtomicI32, told: Told) -> Result<Packed, Stop> {
+    let rows = options.rows_per_strip.clamp(1, pixels.height().max(1));
+    let mut out = crate::room::Written::default();
+    let (offsets, counts, _) = strips(&mut out, pixels, rows, 0, u64::MAX, threads, cancel, told)?;
+    Ok(Packed { offsets, counts, bytes: out.bytes })
+}
+
+/// The header (of the file's `first` page), the details, a blank IFD and the padding.
+fn front(out: &mut dyn Write, plan: &Plan, first: bool) -> Result<(), Stop> {
+    if first {
+        out.write_all(&plan.header()).map_err(Stop::Io)?;
+    }
     for piece in &plan.details {
         out.write_all(piece).map_err(Stop::Io)?;
         out.write_all(&[0][..piece.len() % 2]).map_err(Stop::Io)?;
     }
     let mut ifd = plan.ifd(&[], &[]).map_err(Stop::Words)?;
-    ifd.resize((layout.data_at - layout.ifd_at) as usize, 0);
-    out.write_all(&ifd).map_err(Stop::Io)?;
+    ifd.resize((plan.layout.data_at - plan.layout.ifd_at) as usize, 0);
+    out.write_all(&ifd).map_err(Stop::Io)
+}
 
+/// `front`, then the strips in order. Returns their offsets and counts, and the file's
+/// size.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn encode(
+    out: &mut dyn Write,
+    pixels: &dyn Source,
+    plan: &Plan,
+    first: bool,
+    threads: usize,
+    options: &Options,
+    cancel: &AtomicI32,
+    told: Told,
+) -> Result<(Vec<u64>, Vec<u64>, u64), Stop> {
+    front(out, plan, first)?;
+    let limit = if plan.layout.bigtiff { u64::MAX } else { options.classic_limit };
+    strips(out, pixels, plan.layout.rows_per_strip, plan.layout.data_at, limit, threads, cancel, told)
+}
+
+/// The strips of `rows` rows, for byte `at` of a file whose last byte is `limit` at most.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn strips(
+    out: &mut dyn Write,
+    pixels: &dyn Source,
+    rows: u32,
+    mut at: u64,
+    limit: u64,
+    threads: usize,
+    cancel: &AtomicI32,
+    told: Told,
+) -> Result<(Vec<u64>, Vec<u64>, u64), Stop> {
     let (width, height) = (pixels.width() as usize, pixels.height() as usize);
-    let rows = layout.rows_per_strip as usize;
+    let count = pixels.height().div_ceil(rows) as usize;
+    let rows = rows as usize;
     let span = |n: usize| -> (u32, u32) {
         let y0 = (n * rows).min(height);
         (y0 as u32, (y0 + rows).min(height) as u32)
@@ -524,13 +637,12 @@ fn encode(
     // come back once written.
     let tools: Mutex<Vec<(lzw::Encoder, Vec<u8>)>> = Mutex::new(Vec::new());
     let spare: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-    let mut offsets = Vec::with_capacity(layout.strips);
-    let mut counts = Vec::with_capacity(layout.strips);
-    let mut at = layout.data_at;
+    let mut offsets = Vec::with_capacity(count);
+    let mut counts = Vec::with_capacity(count);
     let done = Meter::new(told, height as u64);
-    pixels.pass(&mut (0..layout.strips).map(span));
+    pixels.pass(&mut (0..count).map(span));
     in_order_when(
-        layout.strips,
+        count,
         2 * threads,
         threads,
         cancel,
@@ -545,6 +657,8 @@ fn encode(
                 .unwrap_or_else(|p| p.into_inner())
                 .pop()
                 .unwrap_or_else(|| (lzw::Encoder::new(), Vec::new()));
+            let no_memory = |_| CoreError { code: dfv_core::ERR_MEMORY, message: crate::messages::NO_MEMORY_SAVE.into() };
+            scratch.try_reserve_exact(row_len - scratch.len()).map_err(no_memory)?;
             scratch.resize(row_len, 0);
             let mut buf = spare.lock().unwrap_or_else(|p| p.into_inner()).pop().unwrap_or_default();
             buf.clear();
@@ -561,6 +675,8 @@ fn encode(
                     }
                     done.add(look.min(n - y) as u64);
                 }
+                // (LZW makes at most 12 bits of a byte, and some at its start and end.)
+                buf.try_reserve(row_len / 2 * 3 + 64).map_err(no_memory)?;
                 let start = y * stride;
                 shape.predict(&strip[start..start + row_len], &mut scratch);
                 enc.push(&scratch, &mut buf);
@@ -572,7 +688,7 @@ fn encode(
         },
         |_, buf| {
             let len = buf.len() as u64;
-            if !layout.bigtiff && (at > options.classic_limit || at + len > options.classic_limit + 1) {
+            if at > limit || at + len > limit.saturating_add(1) {
                 return Err(Stop::Words(Error::value(PASSED_4GB)));
             }
             out.write_all(&buf).map_err(Stop::Io)?;

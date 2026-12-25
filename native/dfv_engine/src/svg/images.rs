@@ -2,7 +2,6 @@
 //! own decoders. One that can't be read is left out; one named by a file or a
 //! web address never gets here (`read.rs`).
 
-use std::io::Cursor;
 use std::sync::atomic::AtomicI32;
 
 use dfv_core::api;
@@ -14,6 +13,7 @@ use crate::jpeg::turbo::{Layout, Turbo};
 use crate::jpeg::whole::decode_stored;
 use crate::messages;
 use crate::room::Room;
+use crate::small::webp;
 
 /// A picture, RGBA and premultiplied.
 pub(super) struct Raster {
@@ -38,7 +38,7 @@ pub(super) fn decode(kind: &ImageKind, stop: &AtomicI32) -> Result<Option<Raster
         ImageKind::PNG(_) => png(data, stop),
         ImageKind::JPEG(_) => jpeg(data),
         ImageKind::GIF(_) => gif(data),
-        ImageKind::WEBP(_) => webp(data),
+        ImageKind::WEBP(_) => webp(data, stop),
         ImageKind::SVG(_) => Ok(None),
     };
     match read {
@@ -55,7 +55,7 @@ pub(super) fn takes(kind: &ImageKind) -> (u64, u64) {
         ImageKind::PNG(_) => api::png_probe(data).ok().map(|head| (head.width, head.height, PNG)),
         ImageKind::JPEG(_) => Turbo::new().ok().and_then(|mut turbo| turbo.header(data).ok()).map(|head| (head.width, head.height, JPEG)),
         ImageKind::GIF(_) => gif_of(data).map(|(_, width, height)| (width, height, GIF)),
-        ImageKind::WEBP(_) => image_webp::WebPDecoder::new(Cursor::new(data)).ok().map(|d| (d.dimensions().0, d.dimensions().1, WEBP)),
+        ImageKind::WEBP(_) => webp::demux(data).map(|d| (d.width, d.height, WEBP)),
         ImageKind::SVG(_) => None,
     };
     let Some((width, height, per)) = size else { return (0, 0) };
@@ -176,19 +176,12 @@ fn gif_of(data: &[u8]) -> Option<(gif::Decoder<&[u8]>, u32, u32)> {
 }
 
 /// A WebP's (first) picture.
-fn webp(data: &[u8]) -> Result<Option<Raster>, Error> {
-    let Ok(mut decoder) = image_webp::WebPDecoder::new(Cursor::new(data)) else { return Ok(None) };
-    let (width, height) = decoder.dimensions();
-    let clear = decoder.has_alpha();
-    let (_room, mut pixels) = room(width, height, WEBP, if clear { 4 } else { 3 })?;
-    if decoder.read_image(&mut pixels).is_err() {
-        return Ok(None);
-    }
-    if clear {
-        premultiply(&mut pixels);
-    } else {
-        pixels = opaque(pixels);
-    }
+fn webp(data: &[u8], stop: &AtomicI32) -> Result<Option<Raster>, Error> {
+    let Some(demuxed) = webp::demux(data) else { return Ok(None) };
+    let (width, height) = (demuxed.width, demuxed.height);
+    let (_room, mut pixels) = room(width, height, WEBP, 4)?;
+    webp::first_frame(data, &demuxed, &mut pixels, stop)?;
+    premultiply(&mut pixels);
     Ok(Some(Raster { data: pixels, width, height }))
 }
 

@@ -17,6 +17,7 @@ pub(crate) struct Stream {
     pub format: Format,
     /// H.273's codes, 2 for what is not said.
     pub primaries: u16,
+    pub transfer: u16,
     pub matrix: u16,
     pub full_range: bool,
     /// `SequenceHeader::chroma_position`.
@@ -66,6 +67,7 @@ pub(crate) fn stream(data: &[u8]) -> Option<Stream> {
         size: (usize::try_from(h.max_width).ok()?, usize::try_from(h.max_height).ok()?),
         format: Format { layout: h.layout, bits: 8 + 2 * h.high_depth },
         primaries: code(h.primaries),
+        transfer: code(h.transfer),
         matrix: code(h.matrix),
         full_range: h.full_range != 0,
         chroma_position: h.chroma_position,
@@ -308,7 +310,7 @@ mod tests {
     fn coded(name: &str) -> (Vec<u8>, Stream) {
         let file = fixture(name);
         let p = super::super::Picture::read(&file).unwrap();
-        (super::super::joined(&file, &p.colour.data[0]).into_owned(), p.colour.stream)
+        (super::super::joined(&file, &p.colour.data[0]).unwrap().into_owned(), p.colour.stream)
     }
 
     fn samples(f: &Frame) -> Vec<Vec<u16>> {

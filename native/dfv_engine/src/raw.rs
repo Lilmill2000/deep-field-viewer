@@ -13,6 +13,8 @@
 //!   whole, then what could be developed. The system's codec comes last:
 //!   Windows' shows such a file with the bad part made up or in noise, without
 //!   a word (10 of 29 cut samples and a CR2 damaged half-way, 2026-12-21).
+//! - for a file that holds a finished picture and no sensor data (a TIFF with a
+//!   DNG's version in it) the TIFF reader, on every system.
 //! - for a variety flashraw doesn't read the system's codec (Linux has none:
 //!   `small::raw_by_system`), then the preview.
 //! - too little memory refuses, with the words of the other whole-file
@@ -45,7 +47,7 @@ use crate::room::Room;
 use crate::small::{self, Decoded, Refused, Samples, SYSTEM};
 use crate::sniff::{is_raw_ext, Kind};
 use crate::store::{Header, Plan, Store, Whole};
-use crate::work::{panic_error, run_tasks};
+use crate::work::{next_reader, panic_error, run_tasks};
 use crate::{BAND, RAM_SHARE};
 
 /// The kind can be opened: on every system (P6-S4), as nothing here is any one's own.
@@ -121,9 +123,13 @@ enum Failed {
     },
     /// The file as a whole is one flashraw doesn't read: its words.
     Unread(String),
+    /// It holds a finished picture, not a camera's sensor data.
+    Finished,
     /// An answer no other reader changes (too little memory, cancelled).
     Final(Error),
 }
+
+const FINISHED: &str = "the file holds a finished picture, not a camera's sensor data";
 
 /// flashraw's error from reading the header (`data` false) or the data.
 fn failed(e: RawError, data: bool) -> Failed {
@@ -175,7 +181,8 @@ fn options(raw: &FlashRaw, output: OutputFormat) -> DecodeOptions {
 }
 
 /// The largest JPEG among the previews flashraw lists, inside the `len`
-/// bytes there are.
+/// bytes there are. (Its colours: as the RAW's EXIF has it, which not every maker
+/// says all in; `find_in` knows more of the common ones.)
 fn preview_in(raw: &FlashRaw, len: usize) -> Option<RawPreview> {
     raw.previews()
         .iter()
@@ -189,8 +196,32 @@ fn preview_in(raw: &FlashRaw, len: usize) -> Option<RawPreview> {
             height: p.height,
             orientation: p.orientation.exif() as u8,
             ifd: u8::MAX,
-            adobe_rgb: None,
+            adobe_rgb: crate::colour::adobe_rgb::said_by(raw.exif_bytes()),
         })
+}
+
+/// The preview of a file of `data` in which `find_in` finds none, or a thumbnail. The
+/// header is read for it, nothing decoded.
+pub(crate) fn preview_listed(data: &[u8]) -> Option<RawPreview> {
+    catch_unwind(AssertUnwindSafe(|| preview_in(&FlashRaw::open(data).ok()?, data.len()))).ok()?
+}
+
+/// Whether a TIFF of one page is a camera RAW all the same: that page is only a small
+/// part of the file and not marked as a thumbnail, and sensor data that no directory
+/// names lies beside it (as in Phase One's IIQ). flashraw reads the header for it, and
+/// has to find a larger picture than the page; Phase One's own mark is enough by itself,
+/// so that a damaged one is not shown as its thumbnail.
+pub(crate) fn behind_a_small_page(file: &Path) -> bool {
+    let Some(data) = Mapped::open_view(file) else { return false };
+    let data = &data[..];
+    let Some(page) = crate::tiff::small_first_page(&data) else { return false };
+    let mark = data.get(8..16).is_some_and(|m| (&m[..4] == b"IIII" && &m[5..] == b"waR") || (&m[..4] == b"MMMM" && &m[4..7] == b"Raw"));
+    let larger = || {
+        let raw = FlashRaw::open(data).ok()?;
+        let crop = raw.frame_info().crop;
+        Some(crop.width as u64 * crop.height as u64 > page)
+    };
+    mark || catch_unwind(AssertUnwindSafe(larger)).ok().flatten().unwrap_or(false)
 }
 
 /// Long side over short side.
@@ -298,8 +329,8 @@ fn look(data: &[u8], workers: usize) -> Result<Look, Failed> {
         if f.cfa.is_none() && m.make.is_empty() && m.model.is_empty() {
             // An ordinary picture with a DNG's version in it (one grey or RGB
             // value per pixel, no camera named): developed, it would come out
-            // far too bright. Windows' codec shows it as it is.
-            return Err(Failed::Unread("the file holds a finished picture, not a camera's sensor data".into()));
+            // far too bright.
+            return Err(Failed::Finished);
         }
         if width == 0 || height == 0 {
             return Err(Failed::Unread("the picture has no pixels".into()));
@@ -316,7 +347,7 @@ fn look(data: &[u8], workers: usize) -> Result<Look, Failed> {
     catch_unwind(AssertUnwindSafe(read)).unwrap_or_else(|p| Err(Failed::Unread(panic_error(p).reason)))
 }
 
-fn worth_showing(p: &RawPreview) -> bool {
+pub(crate) fn worth_showing(p: &RawPreview) -> bool {
     p.width.max(p.height) >= PREVIEW_MIN
 }
 
@@ -483,7 +514,9 @@ impl Sensor {
             Failed::Final(e) => return Err(e),
             Failed::Damaged { said, cut, part } => (said, cut.is_some(), part.and_then(|f| self.right_size(*f).ok()), true),
             Failed::Unread(said) => (said, false, None, false),
+            Failed::Finished => (FINISHED.into(), false, None, false),
         };
+        next_reader();
         let mut said = vec![format!("flashraw: {said}")];
         let budget = Budget { ram: available_ram(), workers };
         let flawed = if cut { messages::INCOMPLETE } else { messages::DAMAGED_PART };
@@ -529,7 +562,7 @@ impl Sensor {
         let (Some(dx), Some(dy)) = (over(d.width, w), over(d.height, h)) else {
             return Err(format!("{SYSTEM}: a picture of {} x {} where the header says {w} x {h}", d.width, d.height));
         };
-        let (rgb, _) = small::to_rgb8(&d);
+        let (rgb, _) = small::to_rgb8(&d).map_err(|e| e.reason)?;
         for (row, have) in out.chunks_exact_mut(w * 3).zip(rgb.chunks_exact(d.width * 3).skip(dy / 2)) {
             row.copy_from_slice(&have[dx / 2 * 3..][..w * 3]);
         }
@@ -655,10 +688,17 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<Pla
     let (said, cut, mut part, damaged) = match failed {
         Failed::Final(e) => return Err(e),
         // Not known for a RAW by its content either: as before.
-        _ if kind != Kind::Raw => return Ok(None),
+        _ if kind != Kind::Raw => {
+            next_reader();
+            return Ok(None);
+        }
         Failed::Damaged { said, cut, part } => (said, cut, part, true),
+        // (Asked of any other, too: flashraw takes no palette and no inks.)
+        Failed::Unread(_) | Failed::Finished if crate::tiff::finished(&&data[..]) => return crate::planner::plan_as_tiff(path, budget).map(Some),
         Failed::Unread(said) => (said, None, None, false),
+        Failed::Finished => (FINISHED.into(), None, None, false),
     };
+    next_reader();
     let mut said = vec![format!("flashraw: {said}")];
     let flawed = if cut.is_some() { messages::INCOMPLETE } else { messages::DAMAGED_PART };
     for preview in [damaged, !damaged] {
@@ -682,11 +722,14 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<Pla
                 return as_developed(header, *f, Some(flawed.to_string())).map(Some);
             }
         } else {
+            // (Windows' codec may give a TIFF's thumbnail for the picture.)
+            let page = crate::tiff::small_first_page(&&data[..]);
             match small::raw_by_system(&data, &ext, budget) {
+                Ok((d, _)) if page.is_some_and(|page| d.width as u64 * d.height as u64 <= page) => said.push(format!("{SYSTEM}: a thumbnail only")),
                 Ok((mut d, how)) if d.width > 0 && d.height > 0 => {
                     header.how = how;
                     d.warning = damaged.then(|| flawed.to_string());
-                    return Ok(Some(small::whole_from_decoded(header, d)));
+                    return small::whole_from_decoded(header, d).map(Some);
                 }
                 Ok(_) => said.push(format!("{SYSTEM}: the picture has no pixels")),
                 Err(Refused::Error(e)) => return Err(e),
@@ -703,7 +746,7 @@ fn as_developed(header: Header, f: RawFrame, warning: Option<String>) -> Result<
     let samples = Samples::U8(samples);
     // (`to_rgb8` makes the rows of it.)
     let _room = Room::take(f.width as u128 * f.height as u128 * 3, &AtomicI32::new(0))?;
-    Ok(small::whole_from_decoded(header, Decoded { width: f.width as usize, height: f.height as usize, channels: 4, samples, warning }))
+    small::whole_from_decoded(header, Decoded { width: f.width as usize, height: f.height as usize, channels: 4, samples, warning })
 }
 
 /// Refuses a picture whose development needs more than the share of memory
@@ -734,6 +777,7 @@ pub fn develop16(path: &Path, budget: Budget, cancel: &AtomicI32) -> Result<Deep
     let refused = |f: Failed| match f {
         Failed::Final(e) => e,
         Failed::Damaged { said, .. } | Failed::Unread(said) => unreadable(vec![format!("flashraw: {said}")]),
+        Failed::Finished => unreadable(vec![format!("flashraw: {FINISHED}")]),
     };
     let data = Mapped::open(&header.file, budget.ram, "camera RAW")?;
     let look = look(&data, budget.workers).map_err(refused)?;

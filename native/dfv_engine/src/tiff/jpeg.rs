@@ -475,9 +475,10 @@ fn zune_decode(page: JpegPage, data: &[u8], rows: usize, cols: usize, scratch: &
             Err(e) => return Err(unsure(&format!("its data can't be checked ({e})"))),
         }
     }
-    let spliced: Vec<u8>;
+    let mut spliced = Vec::new();
     let stream = if h.standard_tables {
-        spliced = [&data[..2], &AVI1[..], &data[2..]].concat();
+        spliced.try_reserve_exact(data.len() + AVI1.len()).map_err(|_| NO_ROOM.to_string())?;
+        [&data[..2], &AVI1[..], &data[2..]].iter().for_each(|part| spliced.extend_from_slice(part));
         &spliced[..]
     } else {
         data

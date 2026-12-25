@@ -69,7 +69,9 @@ pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
             Ok(())
         },
     )?;
-    write_pieces(page, out, cut.bands(), &|k, buf| {
+    // (As `encode` wants it.)
+    let most = cut.rows() * p.w * (p.channels + 1) + 8;
+    write_pieces(page, out, cut.bands(), most, &|k, buf| {
         let (band, table) = (cut.band(k), tables[k]);
         let done = band.end;
         if p.channels == 4 {

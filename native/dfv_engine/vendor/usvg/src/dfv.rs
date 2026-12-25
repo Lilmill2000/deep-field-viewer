@@ -71,8 +71,9 @@ pub fn spend(units: u64) -> bool {
         work.done = work.done.saturating_add(units);
         if work.left != 0 && work.done - work.asked >= OFTEN {
             work.asked = work.done;
-            // (For what is made until then, and for the lists of all there is to grow.)
-            work.ask((4 << 20) + work.done * 32);
+            // (For what is made until then, and for the lists of all there is to grow: 120 bytes for
+            // each node, and twice as many places as there are nodes.)
+            work.ask((4 << 20) + work.done * 256);
             if work.end.is_some_and(|end| Instant::now() > end) {
                 work.left = 0;
             }

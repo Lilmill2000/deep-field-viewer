@@ -40,7 +40,7 @@ const XMP_RESOURCE: usize = 1060;
 /// The `uuid` boxes of XMP (JPEG 2000 and CR3), Canon's metadata (CR3), and
 /// JPEG 2000's EXIF and IPTC: the one exiftool makes, then Photoshop's.
 pub(super) const UUID_XMP: &[u8] = b"\xBE\x7A\xCF\xCB\x97\xA9\x42\xE8\x9C\x71\x99\x94\x91\xE3\xAF\xAC";
-const UUID_CANON: &[u8] = b"\x85\xC0\xB6\x87\x82\x0F\x11\xE0\x81\x11\xF4\xCE\x46\x2B\x6A\x48";
+pub(crate) const UUID_CANON: &[u8] = b"\x85\xC0\xB6\x87\x82\x0F\x11\xE0\x81\x11\xF4\xCE\x46\x2B\x6A\x48";
 pub(super) const UUID_EXIF: [&[u8]; 2] = [b"JpgTiffExif->JP2", b"\x05\x37\xCD\xAB\x9D\x0C\x44\x31\xA7\x2A\xFA\x56\x1F\x2A\x11\x3E"];
 pub(super) const UUID_IPTC: [&[u8]; 2] = [
     b"\x33\xC7\xA4\xD2\xB8\x1D\x47\x23\xA0\xBA\xF1\xA3\xE0\x97\xAD\x38",
@@ -460,7 +460,7 @@ fn cr3<'d>(source: &Source, data: &'d [u8], what: What) -> Found<'d> {
 
 /// The boxes of `data`, each with its type; the last may run to the end. One
 /// that says more than there is ends them.
-fn boxes(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
+pub(crate) fn boxes(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     let mut at = 0;
     std::iter::from_fn(move || {
         let rest = data.get(at..).filter(|r| r.len() >= 8)?;

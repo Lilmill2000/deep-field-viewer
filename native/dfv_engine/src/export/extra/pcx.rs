@@ -32,7 +32,8 @@ pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
     start(out, &head)?;
 
     let cut = Cut::new(p.h, line * planes);
-    write_pieces(page, out, cut.bands(), &|k, buf| {
+    // (At worst every byte is one of those that need another before them.)
+    write_pieces(page, out, cut.bands(), cut.rows() * line * planes * 2, &|k, buf| {
         let band = cut.band(k);
         let done = band.end;
         buf.clear();

@@ -51,7 +51,6 @@ harfrust = "=0.16.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 winit = { version = "=0.31.0-beta.5", default-features = false }
-softbuffer = { version = "=0.4.8", default-features = false }
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "=0.101.0"            # the version already in the lock (dfv_engine's)

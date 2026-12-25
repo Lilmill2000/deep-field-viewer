@@ -317,6 +317,7 @@ def make(put, np, Image, icc, exif):
     """The files `moving_*` of these kinds; `put(name, blob, note)` writes one."""
     from functools import partial
 
+    import heif_edit as he
     import imagecodecs
     W, H = 61, 45
     P = partial(apng, np)
@@ -399,6 +400,10 @@ def make(put, np, Image, icc, exif):
     for at, n in ((head + 8 + 4 + (24 if long else 16), 8 if long else 4), (edit + 16, 8 if timed[edit + 8] else 4)):
         thrice[at:at + n] = (430 * 3 if at < edit else 430).to_bytes(n, "big")
     put("moving_thrice.avif", bytes(thrice), "AVIF sequence that plays three times")
+    # One that says it is a still picture, with the film beside it; and a film beside a still picture of its own.
+    put("moving_beside.avif", timed[:8] + b"avif" + timed[12:], "AVIF of a still picture with a track beside it: the still one")
+    still = A([C(w, h, 40)], quality=80)
+    put("moving_still.avif", he.with_data(timed, he.item_data(still, he.primary(still))), "AVIF sequence whose still picture is none of its frames")
     data = box_at(timed, b"mdat")
     put("moving_cut.avif", timed[:data + (len(timed) - data) * 2 // 3] if data > box_at(timed, b"moov") else timed, "AVIF sequence cut in its data")
     sizes = box_at(timed, b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsz")

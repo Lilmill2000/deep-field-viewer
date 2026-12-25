@@ -22,6 +22,8 @@ pub enum Buttons {
 pub enum Ask {
     /// Which file to open, starting in `folder`.
     Open { title: String, folder: PathBuf, filters: Vec<Filter> },
+    /// Which folder, starting in `folder`. (`Answer::File`, with 0 as its filter.)
+    Folder { title: String, folder: PathBuf },
     /// Where to save: `start` is the folder and the name offered, `chosen` the
     /// filter picked at first. A name typed without an extension gets the
     /// picked filter's first one ("*.png": .png), and before a file is replaced
@@ -64,7 +66,7 @@ pub fn ask(win: super::Win, question: &Ask) -> Answer {
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDNO, IDYES, MB_ICONERROR, MB_OK, MB_YESNO};
     let owner = HWND(win.0 as *mut _);
     match question {
-        Ask::Open { .. } | Ask::Save { .. } => match crate::viewer::input::choose_file(owner, question) {
+        Ask::Open { .. } | Ask::Folder { .. } | Ask::Save { .. } => match crate::viewer::input::choose_file(owner, question) {
             Some((path, filter)) => Answer::File { path, filter },
             None => Answer::Cancelled,
         },

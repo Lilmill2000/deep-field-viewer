@@ -238,7 +238,10 @@ impl Crop {
         let (busy, bar, held) = (save.busy || preview.busy, self.bar, self.over.held());
         // (Another once the picture is loaded: only then it is known of some whether
         // anything of them can be seen through.)
-        let loses = desk.picture.filter(|_| self.open).and_then(|p| keeps_line(p.header(), model.format, false)).unwrap_or_default();
+        let loses = desk.picture.filter(|_| self.open).map_or_else(String::new, |p| {
+            let lines = [super::pages::saved(p.store, model.format.key), keeps_line(p.header(), model.format, false)];
+            lines.into_iter().flatten().collect::<Vec<_>>().join(" ")
+        });
         let many = if self.open { self.many.look(model) } else { None };
         let now = &self.panel.now;
         let same = (now.busy, now.progress, now.result, now.held) == (busy, bar, save.result, held) && now.crop == self.over.crop && now.loses == loses && now.many == many;
@@ -415,7 +418,9 @@ impl Tool for Crop {
 
     fn told(&mut self, told: Told, desk: &mut Desk) {
         // (That is what comes of the preview's own.)
-        if !matches!(told, Told::Done(false)) {
+        if self.many.told(&told) {
+            self.agree(desk);
+        } else if !matches!(told, Told::Done(false)) {
             self.saver.told(told, &mut self.panel.model, desk);
             self.agree(desk);
         }

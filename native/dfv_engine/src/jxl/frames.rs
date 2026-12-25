@@ -81,7 +81,7 @@ impl JxlFrames {
             loops,
             alpha: head.alpha,
             turn: 1,
-            icc: head.icc.clone(),
+            icc: head.icc.as_deref().map(crate::room::profile),
         };
         Ok(Some(JxlFrames {
             dec: None,

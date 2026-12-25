@@ -775,12 +775,12 @@ class Notices:
 
         # The C and C++ compiler's.
         for x in self.table["runtime"]:
-            part = Part("runtime", x["name"], x["version"], x["licence"], page=x["page"], notes=[x["use"]])
+            part = Part("runtime", x["name"], x["version"], x["licence"], page=x["page"], notes=[x["use"], *([x["met"]] if "met" in x else [])])
             for t in x["texts"]:
                 part.texts.append((Path(t).stem, self.kept_text(t)))
             self.texts_fit(part.name, part)
             for l in (l for a in alternatives(part.licence) for l in a):
-                self.allowed(part.name, part.name, l)
+                self.allowed(part.name, part.name, l, explained="met" in x)
             for t in x["targets"]:
                 self.runtime_parts[t].append(part)
         self.tools(self.table.get("windows_tools", {}))

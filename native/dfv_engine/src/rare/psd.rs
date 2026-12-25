@@ -72,7 +72,7 @@ fn profile(resources: &[u8]) -> Option<Vec<u8>> {
         at += 4;
         if number == 1039 {
             let p = &resources[at.min(resources.len())..at.saturating_add(size).min(resources.len())];
-            return (!p.is_empty()).then(|| p.to_vec());
+            return (!p.is_empty()).then(|| crate::room::profile(p));
         }
         at += size + (size & 1);
     }
@@ -481,7 +481,7 @@ pub fn read_pillow(_file: &Path, data: &[u8], budget: Budget) -> Read {
                 f.read(1);
             }
             if id == 1039 {
-                icc = Some(d.to_vec());
+                icc = Some(crate::room::profile(d));
             }
         }
     }

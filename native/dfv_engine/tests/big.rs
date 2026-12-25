@@ -27,6 +27,18 @@ const PLENTY: Budget = Budget { ram: 8 << 30, workers: 4 };
 /// 18.5 MB of pixels don't fit in 60% of this.
 const SHORT: Budget = Budget { ram: 20 << 20, workers: 3 };
 
+/// `SHORT`, or just less than the pixels need: a few rows of a JPEG 2000 of a single
+/// tile are made of the 500 around them, and a JPEG XR comes by 256.
+fn short(name: &str) -> Budget {
+    let ram = match name {
+        // (Rows of four components.)
+        "see_through.jp2" => 40 << 20,
+        _ if name.ends_with(".jp2") || name.ends_with(".jxr") => 32 << 20,
+        _ => SHORT.ram,
+    };
+    Budget { ram, ..SHORT }
+}
+
 static NEVER: AtomicI32 = AtomicI32::new(0);
 /// (Scratch files are counted, and cancels timed.)
 static ONE: Mutex<()> = Mutex::new(());
@@ -267,6 +279,105 @@ fn turned(file: &[u8], turn: u8) -> Vec<u8> {
     f
 }
 
+/// How a TIFF of ours is laid out.
+#[derive(Clone, Copy)]
+struct Tiff {
+    /// Four inks, or red, green and blue.
+    inks: bool,
+    /// Another channel, whose meaning isn't told.
+    more: bool,
+    /// Every channel by itself.
+    planes: bool,
+    /// 1 none, 8 deflate (not packed any smaller), 32773 PackBits.
+    packing: u32,
+    /// The size of a strip or, less wide than the picture, of a tile.
+    piece: (usize, usize),
+    turn: u32,
+}
+
+/// `bytes` as a zlib stream that packs nothing.
+fn zlib(bytes: &[u8]) -> Vec<u8> {
+    let mut f = vec![0x78, 1];
+    let n = bytes.chunks(65535).len();
+    for (i, part) in bytes.chunks(65535).enumerate() {
+        f.push((i + 1 == n) as u8);
+        f.extend(le(&[part.len() as u32, !(part.len() as u32) & 0xFFFF], 2));
+        f.extend(part);
+    }
+    let (a, b) = bytes.iter().fold((1u32, 0u32), |(a, b), &v| ((a + v as u32) % 65521, (b + a + v as u32) % 65521));
+    f.extend((b << 16 | a).to_be_bytes());
+    f
+}
+
+fn tiff(px: &[u8], t: Tiff) -> Vec<u8> {
+    let n = 3 + t.inks as usize + t.more as usize;
+    let samples: Vec<[u8; 5]> = px.chunks_exact(3).map(|p| [p[0], p[1], p[2], p[2] / 2, p[0] ^ p[1]]).collect();
+    let tiled = t.piece.0 < W;
+    let mut f = b"II*\0\0\0\0\0".to_vec();
+    let (mut at, mut len) = (Vec::new(), Vec::new());
+    let of = |c: usize| if t.planes { c..c + 1 } else { 0..n };
+    for c in 0..if t.planes { n } else { 1 } {
+        for y in (0..H).step_by(t.piece.1) {
+            for x in (0..W).step_by(t.piece.0) {
+                let rows = if tiled { t.piece.1 } else { t.piece.1.min(H - y) };
+                let row = |r: usize| {
+                    let pixel = |i: usize| if i < W && r < H { &samples[r * W + i][of(c)] } else { &[0; 5][of(c)] };
+                    (x..x + t.piece.0).flat_map(pixel).copied().collect::<Vec<u8>>()
+                };
+                let lines = (y..y + rows).map(row);
+                let packed = match t.packing {
+                    1 => lines.flatten().collect(),
+                    8 => zlib(&lines.flatten().collect::<Vec<u8>>()),
+                    _ => lines.flat_map(|row| packbits(&row)).collect::<Vec<u8>>(),
+                };
+                at.push(f.len() as u32);
+                len.push(packed.len() as u32);
+                f.extend(packed);
+            }
+        }
+    }
+    f.resize(f.len().next_multiple_of(4), 0);
+    let mut tags: Vec<(u32, u32, Vec<u32>)> = vec![
+        (256, 4, vec![W as u32]),
+        (257, 4, vec![H as u32]),
+        (258, 3, vec![8; n]),
+        (259, 3, vec![t.packing]),
+        (262, 3, vec![if t.inks { 5 } else { 2 }]),
+        (274, 3, vec![t.turn]),
+        (277, 3, vec![n as u32]),
+        (284, 3, vec![1 + t.planes as u32]),
+    ];
+    if t.more {
+        tags.push((338, 3, vec![0]));
+    }
+    if tiled {
+        tags.extend([(322, 4, vec![t.piece.0 as u32]), (323, 4, vec![t.piece.1 as u32]), (324, 4, at), (325, 4, len)]);
+    } else {
+        tags.extend([(273, 4, at), (278, 4, vec![t.piece.1 as u32]), (279, 4, len)]);
+    }
+    tags.sort();
+    let mut list = le(&[tags.len() as u32], 2);
+    for (tag, kind, values) in &tags {
+        let size = if *kind == 3 { 2 } else { 4 };
+        let mut bytes = le(values, size);
+        if bytes.len() > 4 {
+            let far = f.len() as u32;
+            bytes.resize(bytes.len().next_multiple_of(4), 0);
+            f.extend(&bytes);
+            bytes = far.to_le_bytes().to_vec();
+        }
+        bytes.resize(4, 0);
+        list.extend(le(&[*tag, *kind], 2));
+        list.extend(le(&[values.len() as u32], 4));
+        list.extend(bytes);
+    }
+    let first = f.len() as u32;
+    f[4..8].copy_from_slice(&first.to_le_bytes());
+    f.extend(list);
+    f.extend([0; 4]);
+    f
+}
+
 /// One file of every kind, and of every way its rows are found.
 fn sources(d: &Path) -> Vec<(String, PathBuf)> {
     let px = picture();
@@ -308,6 +419,26 @@ fn sources(d: &Path) -> Vec<(String, PathBuf)> {
     put("inks.jpg", &inks(&px, W, false, true));
     put("inks_halved.jpg", &inks(&px, W, true, false));
     put("inks_turned.jpg", &turned(&inks(&px, W, true, true), 6));
+    let strips = Tiff { inks: true, more: false, planes: false, packing: 1, piece: (W, 16), turn: 1 };
+    let all_in_one = Tiff { piece: (W, H), ..strips };
+    put("inks.tif", &tiff(&px, strips));
+    put("inks_turned.tif", &tiff(&px, Tiff { turn: 6, ..strips }));
+    put("inks_one_strip.tif", &tiff(&px, all_in_one));
+    put("inks_tall.tif", &tiff(&px, Tiff { packing: 8, ..all_in_one }));
+    put("inks_tiles.tif", &tiff(&px, Tiff { packing: 8, piece: (256, 64), ..strips }));
+    put("inks_planes.tif", &tiff(&px, Tiff { planes: true, packing: 32773, piece: (W, 24), ..strips }));
+    put("planes_one_strip.tif", &tiff(&px, Tiff { inks: false, planes: true, ..all_in_one }));
+    put("planes_tall.tif", &tiff(&px, Tiff { inks: false, planes: true, packing: 32773, ..all_in_one }));
+    // (Those that only `whole.rs` reads when they fit.)
+    let tiles = Tiff { planes: true, packing: 8, piece: (256, 64), ..strips };
+    put("rest_tiles.tif", &tiff(&px, Tiff { inks: false, ..tiles }));
+    put("rest_tiles_inks.tif", &tiff(&px, tiles));
+    put("rest_tiles_plain.tif", &tiff(&px, Tiff { inks: false, more: true, packing: 1, ..tiles }));
+    put("rest_five.tif", &tiff(&px, Tiff { more: true, ..strips }));
+    put("rest_five_tall.tif", &tiff(&px, Tiff { more: true, packing: 8, ..all_in_one }));
+    put("rest_five_planes.tif", &tiff(&px, Tiff { more: true, planes: true, packing: 32773, piece: (W, 24), ..strips }));
+    put("rest_four.tif", &tiff(&px, Tiff { inks: false, more: true, planes: true, ..strips }));
+    put("rest_four_tall.tif", &tiff(&px, Tiff { inks: false, more: true, planes: true, packing: 8, ..all_in_one }));
     let page = extra::Page { threads: 4, ..extra::Page::new(extra::Pixels::Plain(View { data: &px, stride: W * 3, w: W as u32, h: H as u32 })) };
     for key in ["qoi", "tga", "pam", "pfm", "jls"] {
         let path = d.join(format!("own.{key}"));
@@ -342,6 +473,13 @@ fn sources(d: &Path) -> Vec<(String, PathBuf)> {
             i += n;
         }
     }
+    for (from, name, lossless) in [("rgb.ppm", "lossy", false), ("rgb.ppm", "lossless", true), ("see_through.tga", "see_through", false)] {
+        for key in &["webp", "jxr", "jp2"] {
+            let path = d.join(format!("{name}.{key}"));
+            save(&d.join(from), PLENTY, &Request { lossless, quality: Some(80), ..request(key) }, &path, &NEVER).unwrap();
+            all.push((format!("{name}.{key}"), path));
+        }
+    }
     fs::write(d.join("runs.tga"), tga).unwrap();
     all.push(("runs.tga".into(), d.join("runs.tga")));
     for (name, compression, tiles) in [("zip.exr", exr::prelude::Compression::ZIP16, false), ("rle_tiles.exr", exr::prelude::Compression::RLE, true)] {
@@ -354,7 +492,9 @@ fn sources(d: &Path) -> Vec<(String, PathBuf)> {
 fn whole(path: &Path) -> (Store, Frame) {
     let store = Store::open(path, PLENTY).unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
     let (frame, outcome) = store.load_frame().unwrap();
-    assert_eq!(outcome.warning, None, "{}", path.display());
+    // (Of inks with a channel more it says what libvips says.)
+    let libvips = outcome.warning.as_ref().is_some_and(|w| w.contains("linear: vector"));
+    assert!(outcome.warning.is_none() || libvips && path.to_string_lossy().contains("rest_five"), "{}: {:?}", path.display(), outcome.warning);
     (store, frame)
 }
 
@@ -380,11 +520,15 @@ fn held_reduced_they_are_the_same_pictures() {
     let d = Folder::new("held");
     for (name, path) in sources(&d.0) {
         let (plain, mut frame) = whole(&path);
-        let (w, h, px) = stored(&mut frame, name.contains("turned.jpg"));
+        let (w, h, px) = stored(&mut frame, name.starts_with("inks_turned"));
         assert_eq!((w, h), (W, H), "{name}");
-        let store = Store::open_held(&path, SHORT).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        // (In 40 MB all of it fits, with its levels.)
+        let budget = Budget { ram: short(&name).ram.min(38 << 20), ..SHORT };
+        let store = Store::open_held(&path, budget).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let (now, was) = (store.header(), plain.header());
-        assert_eq!((now.how.as_str(), now.bits, now.grey, &now.icc, now.ppi), (was.how.as_str(), was.bits, was.grey, &was.icc, was.ppi), "{name}");
+        assert_eq!((now.bits, now.grey, &now.icc, now.ppi), (was.bits, was.grey, &was.icc, was.ppi), "{name}");
+        // (Another reader's word, or that it is read whole.)
+        assert!(now.how == was.how || name.starts_with("rest_"), "{name}: {} and {}", now.how, was.how);
         assert_eq!(now.alpha, was.alpha, "{name}");
         assert!(now.alpha || !name.starts_with("see_through"), "{name}");
         let top = now.top as u32;
@@ -406,6 +550,34 @@ fn held_reduced_they_are_the_same_pictures() {
         // Cancelled before it starts.
         assert!(reader.read(0, 0, 99, 99, &AtomicI32::new(1), 3).is_err(), "{name}");
     }
+}
+
+/// Between too little memory for the picture and enough for the picture and all that its
+/// ordinary reader holds there was a gap, where a JPEG 2000 of 130 to 290 megapixels was
+/// refused on a PC of 2 GB, and larger ones weren't.
+#[test]
+fn no_size_is_left_out_between_whole_and_by_rows() {
+    let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
+    let d = Folder::new("between");
+    for (name, path) in sources(&d.0) {
+        let (_, mut frame) = whole(&path);
+        // (The picture with its levels fits from 41 MB on.)
+        for mb in [32, 36, 42, 46, 54, 66, 90, 130].into_iter().filter(|mb| mb << 20 >= short(&name).ram) {
+            let budget = Budget { ram: mb << 20, workers: 3 };
+            let store = Store::open_held(&path, budget).unwrap_or_else(|e| panic!("{name} in {mb} MB: {e:?}"));
+            assert_eq!(store.header().top == 0, mb > 40, "{name} in {mb} MB");
+            if let Err(e) = Store::open_to_save(&path, budget, How::default()) {
+                panic!("{name} in {mb} MB, to save: {e:?}");
+            }
+            if mb < 40 || mb > 66 {
+                continue;
+            }
+            let mut held = store.frame().unwrap();
+            store.load(&held).unwrap_or_else(|e| panic!("{name} in {mb} MB: {e:?}"));
+            assert!(held.rows() == frame.rows(), "{name} in {mb} MB: other pixels");
+        }
+    }
+    assert_eq!(scratch_files(), 0);
 }
 
 fn request(key: &str) -> Request {
@@ -433,27 +605,33 @@ fn saved_they_are_the_same_files() {
         ("a quarter turn", Request { box_: Some([750.0, 2050.0, 1401.0, 1303.0]), angle: 90.0, ..request("png") }),
         ("smaller", Request { out_size: Some((300, 820)), ..request("png") }),
     ];
-    let mut roads = std::collections::BTreeMap::new();
+    let (mut roads, mut richer) = (std::collections::BTreeMap::new(), Vec::new());
     for (i, (name, from)) in sources.iter().enumerate() {
         for (j, (shape, how)) in shapes.iter().enumerate() {
             // (Every writer has its turn; what comes before it is the same for all.)
             let more = ["jpeg", "tiff", "bmp", "ppm", "tga", "qoi"][(i + j) % 6];
-            for key in ["png", more] {
+            for key in &["png", more][(j > 0) as usize..] {
                 let what = format!("{name}, {shape}, {key}");
                 let (a, b) = (d.0.join("a.out"), d.0.join("b.out"));
                 let req = Request { fmt: formats::save(key).unwrap(), ..how.clone() };
                 // (The pixels wanted as well, as 8-bit RGB: so it goes the plain road.)
                 let plain = Request { dump_pixels: Some(d.0.join("a.rgb")), ..req.clone() };
                 let whole = save(from, PLENTY, &plain, &a, &NEVER).unwrap_or_else(|e| panic!("{what}: {e:?}"));
-                let saved = save(from, SHORT, &req, &b, &NEVER).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                let saved = save(from, short(name), &req, &b, &NEVER).unwrap_or_else(|e| panic!("{what}: {e:?}"));
                 assert!(whole.lost.iter().all(|l| saved.lost.contains(l)), "{what}: {:?} {:?}", whole.lost, saved.lost);
                 assert!(saved.lost.contains(&Lost::Transparency) || !name.starts_with("see_through"), "{what}: {:?}", saved.lost);
+                // What a PNG would have had of it in more memory is lost for want of that, and it says so.
+                if j == 0 && *key == "png" && Store::open_to_save(from, PLENTY, How::default()).unwrap().header().more.is_some() {
+                    assert!(saved.lost.iter().any(|l| matches!(l, Lost::Memory(_))), "{what}: {:?}", saved.lost);
+                    richer.push(name.rsplit('.').next().unwrap().to_owned());
+                }
                 assert!(fs::read(&a).unwrap() == fs::read(&b).unwrap(), "{what}: another file");
                 *roads.entry(format!("{:?}", saved.phases.road)).or_insert(0) += 1;
             }
         }
     }
-    println!("by road: {roads:?}");
+    println!("by road: {roads:?}; richer: {richer:?}");
+    assert!(["jp2", "jxr"].iter().all(|kind| richer.iter().any(|r| r == kind)), "{richer:?}");
     assert!(roads["Parts"] > 40 && roads["Scratch"] > 5, "{roads:?}");
     assert_eq!(scratch_files(), 0);
 }
@@ -478,7 +656,7 @@ fn a_cancel_is_quick() {
                     }
                 });
                 let req = Request { progress: Some(Arc::new(progress)), ..request("bmp") };
-                match save(&from, SHORT, &req, &out, &cancel) {
+                match save(&from, short(&name), &req, &out, &cancel) {
                     Err(Refusal::Cancelled) => Some(when.lock().unwrap().unwrap().elapsed()),
                     Ok(_) => None,
                     Err(e) => panic!("{name} at {share}: {e:?}"),
@@ -530,7 +708,7 @@ fn damaged_files_end() {
             let mut end = 0;
             let took = tries::within(&format!("{name} {i}"), Duration::from_secs(20), 3, || {
                 let started = Instant::now();
-                let opened = Store::open_held(&path, SHORT);
+                let opened = Store::open_held(&path, short(&name));
                 let loaded = opened.as_ref().map(|store| store.load(&store.frame().unwrap()));
                 let took = started.elapsed();
                 let why = match &loaded {
@@ -812,9 +990,11 @@ fn a_sample_opens() {
     load.join().unwrap();
     assert!(store.status().error().is_none(), "{:?}", store.status().error());
     let all = ms(started);
-    let reader = store.region_reader().unwrap();
+    // (One that is held whole is not looked into.)
+    let reader = (top > 0).then(|| store.region_reader().unwrap());
     let (w, h) = store.header().stored_size();
     let part = |y: u32| {
+        let Some(reader) = &reader else { return 0 };
         let since = Instant::now();
         reader.read(w / 2, y, w / 2 + 1366, y + 768, &NEVER, budget.workers).unwrap();
         ms(since)
@@ -833,6 +1013,9 @@ fn a_sample_opens() {
             store.status().cancel();
             load.join().unwrap();
             let loads = ms(since);
+            if top == 0 {
+                return (loads, 0);
+            }
             let (cancel, reader) = (AtomicI32::new(0), store.region_reader().unwrap());
             let reads = std::thread::scope(|s| {
                 let read = s.spawn(|| reader.read(0, h - 800, 1366, h - 32, &cancel, budget.workers).map(|_| ()));

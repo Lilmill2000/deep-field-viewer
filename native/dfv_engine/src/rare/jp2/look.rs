@@ -263,6 +263,11 @@ impl Look {
         }
     }
 
+    /// Where row `y` of a picture that begins at `from` lies on the reference grid.
+    pub fn on_grid(&self, from: u32, y: usize) -> i64 {
+        (from.div_ceil(self.step.1) as i64 + y as i64) * self.step.1 as i64
+    }
+
     /// Bytes a pixel of the frame.
     pub fn pixel(&self) -> usize {
         self.raw.map_or(3, |raw| raw.size * self.comps.len())

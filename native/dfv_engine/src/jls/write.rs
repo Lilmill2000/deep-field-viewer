@@ -6,6 +6,8 @@
 //! learns from it.
 
 use super::coding::{new_cpu, Coding, Context, CONTEXTS, JUMP, RUNS};
+use crate::error::Error;
+use crate::room;
 use std::hint::select_unpredictable as unforeseen;
 
 /// The bits that make no 32 yet, in the lowest of `held`.
@@ -105,21 +107,21 @@ pub struct Writer {
 
 impl Writer {
     /// For rows of `width` samples up to `most`, which is a power of two less one.
-    pub fn new(most: i32, width: usize) -> Writer {
+    pub fn new(most: i32, width: usize) -> Result<Writer, Error> {
         let coding = Coding::new(most, 0);
         debug_assert!(coding.wraps());
-        Writer {
+        Ok(Writer {
             coding,
             newest: new_cpu(),
             contexts: Box::new(coding.fresh()),
             shares: coding.shares(),
             run: 0,
             bits: Bits { held: 0, n: 0, full: false },
-            above: vec![0; width + 2],
-            here: vec![0; width + 2],
-            places: vec![0; width],
-            guesses: vec![0; width],
-        }
+            above: room::filled(width + 2)?,
+            here: room::filled(width + 2)?,
+            places: room::filled(width)?,
+            guesses: room::filled(width)?,
+        })
     }
 
     #[cfg(test)]
@@ -128,7 +130,7 @@ impl Writer {
     }
 
     /// Write the next row, which `fill` puts down, to the end of `out`.
-    pub fn row(&mut self, out: &mut Vec<u8>, fill: &dyn Fn(&mut [u16])) {
+    pub fn row(&mut self, out: &mut Vec<u8>, fill: &dyn Fn(&mut [u16])) -> Result<(), Error> {
         let w = self.places.len();
         std::mem::swap(&mut self.above, &mut self.here);
         fill(&mut self.here[1..=w]);
@@ -136,7 +138,7 @@ impl Writer {
         self.here[0] = self.above[1];
         // (A sample takes 64 bits at most, with a run's end before it 80, and
         // each byte may bring one of the bits a byte more.)
-        out.reserve(w * 12 + 64);
+        room::more(out, w * 12 + 64)?;
         #[cfg(target_arch = "x86_64")]
         if self.newest {
             #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
@@ -144,9 +146,11 @@ impl Writer {
                 writer.codes(out)
             }
             // SAFETY: the CPU has all that (`new_cpu`).
-            return unsafe { new(self, out) };
+            unsafe { new(self, out) };
+            return Ok(());
         }
         self.codes(out);
+        Ok(())
     }
 
     /// The contexts of a row's samples and their guesses.
@@ -206,8 +210,8 @@ impl Writer {
     }
 
     /// The last bits.
-    pub fn end(&mut self, out: &mut Vec<u8>) {
-        out.reserve(16);
+    pub fn end(&mut self, out: &mut Vec<u8>) -> Result<(), Error> {
+        room::more(out, 16)?;
         let mut end = Out(out.spare_capacity_mut().as_mut_ptr().cast());
         let begin = end.0;
         // SAFETY: there is room for 16 bytes, and 6 are written at most.
@@ -229,6 +233,7 @@ impl Writer {
             }
             out.set_len(out.len() + end.0.offset_from(begin) as usize);
         }
+        Ok(())
     }
 }
 

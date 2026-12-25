@@ -545,7 +545,7 @@ fn it_asks_and_saves_as_python_does() {
     let dir = Folder::new("table");
     let mut b = Bench::new();
     b.saver.formats = as_there;
-    let (mut lines, mut saves, mut endings, mut cases) = (0, 0, 0, 0);
+    let (mut lines, mut saves, mut endings, mut cases, mut deeper) = (0, 0, 0, 0, 0);
     for (n, line) in include_str!("../tables/save.txt").lines().enumerate() {
         let mut parts = line.split('\t');
         let done = parts.next().unwrap();
@@ -714,7 +714,19 @@ fn it_asks_and_saves_as_python_does() {
                 b.call(|s, m, _, d| s.tick(m, d));
                 assert!(!b.saver.busy(), "line {}: {done}", n + 1);
 
-                // Not 1.1.0's, on purpose. A PDF can be without loss, which has no limit: that is known
+                // Not 1.1.0's, on purpose. It wrote 8 bits whatever the format holds: now it is said
+                // what is lost, if anything is.
+                const EIGHT: &str = "\\nThe 16-bit original is saved with 8 bits per channel.";
+                if let Some(options) = want.iter_mut().find(|w| w.starts_with("options ") && w.contains(EIGHT)) {
+                    let keeps = got.iter().find_map(|g| g.strip_prefix("options Save as ")).and_then(|g| g.split('|').next());
+                    match keeps {
+                        Some("JPEG XL" | "JPEG 2000" | "JPEG XR") => *options = options.replace(EIGHT, ""),
+                        Some("AVIF") => *options = options.replace("8 bits", "10 bits"),
+                        _ => {}
+                    }
+                    deeper += (!options.contains("8 bits")) as u32;
+                }
+                // A PDF can be without loss, which has no limit: that is known
                 // only after the options.
                 if want.last().is_some_and(|w| w.starts_with("box PDF can't hold")) {
                     got.retain(|g| !g.starts_with("options "));
@@ -744,8 +756,8 @@ fn it_asks_and_saves_as_python_does() {
         }
         lines += 1;
     }
-    println!("{lines} lines, {cases} saves asked for, {saves} begun, {endings} with another ending");
-    assert!(lines == 900 && cases >= 500 && saves >= 300 && (1..40).contains(&endings));
+    println!("{lines} lines, {cases} saves asked for, {saves} begun, {endings} with another ending, {deeper} keep more than 8 bits");
+    assert!(lines == 900 && cases >= 500 && saves >= 300 && (1..40).contains(&endings) && deeper > 0);
 }
 
 // ---------------------------------------------------------- the same as `convert`
@@ -1882,11 +1894,11 @@ fn open_result_and_show_in_folder() {
     p.key('f');
     std::thread::sleep(Duration::from_millis(30));
     assert!(started().is_empty());
-    for (name, key, viewer) in [("x.png", "png", true), ("x.PDF", "pdf", false), ("x.jpg", "jpeg", true)] {
+    for (name, key) in [("x.png", "png"), ("x.PDF", "pdf"), ("x.jpg", "jpeg")] {
         p.export(name, key);
         p.wait();
         let file = p.path(name);
-        assert_eq!(press('r'), [if viewer { Started::Viewer(file.clone()) } else { Started::Program(file.clone()) }]);
+        assert_eq!(press('r'), [Started::Viewer(file.clone())]);
         assert_eq!(press('f'), [Started::Folder(file)]);
     }
     // A kind the viewer can't read goes to the program for it.

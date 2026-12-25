@@ -9,6 +9,7 @@
 
 use super::{extra, Lost, Request, Steps, Why};
 use crate::colour::profile_is_srgb;
+use crate::how;
 use crate::meta::{exif, iptc, wrap, xmp, Blocks, Meta, MAX_BLOCK};
 use crate::sane_ppi;
 use crate::store::Store;
@@ -48,7 +49,7 @@ impl Details {
         if req.remove.all {
             return none;
         }
-        let (source, long) = Meta::of_file_told(h.kind, &h.file, h.asked.page);
+        let (source, long) = how::planning(h.asked, || Meta::of_file_told(h.kind, &h.file, h.asked.page));
         let found = source.blocks();
         let any = found.any() || long.any();
         // (Asked once they are read: it may have been written to meanwhile.)

@@ -7,12 +7,15 @@
 
 use std::any::Any;
 use std::cell::Cell;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
+use crate::messages;
+use crate::room;
+use crate::sys::spare;
 
 // -- Workers by work (PHASE4_DESIGN 3.6, P4-4) -------------------------------------
 //
@@ -171,7 +174,7 @@ where
     if workers == 1 {
         return work();
     }
-    let lease = dfv_core::api::pool_for(0);
+    let Some(lease) = dfv_core::api::pool_if(0) else { return work() };
     lease.in_place_scope(|s| {
         let mut helpers = 0;
         while let Some(i) = one() {
@@ -187,14 +190,80 @@ where
     });
 }
 
+// -- When the memory runs out (P6-W5) -----------------------------------------------
+//
+// A small request that the system refuses is answered from what is held back
+// (`sys::spare`), and the work going on is told to stop by the flag a cancel sets.
+// Whoever gives such a flag to the steps of some work runs it in one of these.
+
+/// `f`, which stops when `flag` isn't 0; `says` when it was stopped because the
+/// memory ran out, or may have been: what it made then isn't used either.
+pub fn or_no_memory<T>(flag: &AtomicI32, says: &str, f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+    let work = spare::Work::on(flag);
+    let done = unless_no_memory(says, f);
+    if work.starved() { Err(Error::memory(says)) } else { done }
+}
+
+/// `f`, which nothing stops: what went wrong while memory was refused went wrong
+/// for that, whatever a reader that didn't get its buffer made of it. (Nor is what it
+/// made right when a piece had to be left out of it.)
+pub fn unless_no_memory<T>(says: &str, f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+    let before = (spare::times(), room::left_out());
+    let outer = BEGAN.replace(Some(before.0));
+    let done = with_threads(f);
+    BEGAN.set(outer);
+    match done.unwrap_or_else(|| Err(Error::memory(says))) {
+        Err(e) if may_be_memory(&e, before.0) => Err(Error::memory(says)),
+        Ok(_) if room::left_out() != before.1 => Err(Error::memory(says)),
+        done => done,
+    }
+}
+
+thread_local! {
+    /// `spare::times` as the `unless_no_memory` began that this thread is in.
+    static BEGAN: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// A reader has failed, and another is asked for the picture: it may show it
+/// otherwise, and so has no say when the first may have failed for want of memory.
+/// (A C library that is refused some doesn't always say so.) What comes of it isn't
+/// used then: `unless_no_memory` says why.
+pub fn next_reader() {
+    if BEGAN.get().is_some_and(|before| spare::times() != before) || spare::short() {
+        room::leave_out();
+    }
+}
+
+/// Whether `e` may have come of memory that was refused: since `before`
+/// (`spare::times`), or to a library, as there is next to none now.
+pub fn may_be_memory(e: &Error, before: usize) -> bool {
+    match e.kind {
+        ErrorKind::TooBig | ErrorKind::Memory | ErrorKind::Cancelled => false,
+        ErrorKind::FileNotFound | ErrorKind::Permission | ErrorKind::Os => spare::times() != before,
+        _ => spare::times() != before || spare::short(),
+    }
+}
+
+/// What `f` gives; None when the pool had not one thread for it (`NO_THREAD`).
+pub fn with_threads<T>(f: impl FnOnce() -> T) -> Option<T> {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(done) => Some(done),
+        Err(panic) if panic.downcast_ref::<&str>() == Some(&dfv_core::api::NO_THREAD) => None,
+        Err(panic) => resume_unwind(panic),
+    }
+}
+
 /// The words of a panic, as an `Internal` error: a hostile file must not
-/// take the program down.
+/// take the program down. (That of a pool without a thread: no memory.)
 pub fn panic_error(panic: Box<dyn Any + Send>) -> Error {
     let what = panic
         .downcast_ref::<&str>()
         .map(|s| s.to_string())
         .or_else(|| panic.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "a task stopped for a reason of its own".to_string());
+    if what == dfv_core::api::NO_THREAD {
+        return Error::memory(messages::NO_MEMORY_TO_READ);
+    }
     Error::internal(format!("internal error in dfv_engine: {what}"))
 }
 
@@ -340,15 +409,15 @@ fn run_ordered(
         }
     };
     let workers = workers.clamp(1, n);
-    if workers == 1 {
-        // No need to wake a pool thread for work done one task at a time.
-        task();
-    } else {
-        dfv_core::api::pool_for(workers).in_place_scope(|s| {
+    // No need to wake a pool thread for work done one task at a time. (And
+    // without one the caller does it all.)
+    match (workers > 1).then(|| dfv_core::api::pool_if(workers)).flatten() {
+        None => task(),
+        Some(lease) => lease.in_place_scope(|s| {
             for _ in 0..workers {
                 s.spawn(|_| task());
             }
-        });
+        }),
     }
     if let Some((_, e)) = failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
         return Err(e);

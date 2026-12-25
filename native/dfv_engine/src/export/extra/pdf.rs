@@ -23,8 +23,7 @@ use super::{io_refusal, write_part, Out, Page};
 use crate::error::{Error, ErrorKind};
 use crate::export::formats::{check_size, save, PNG_EFFORT};
 use crate::export::geometry::View;
-use crate::export::jpeg;
-use crate::export::Refusal;
+use crate::export::{jpeg, target, Refusal};
 use crate::jpeg::segments::{read_header, segments};
 
 pub const READY: bool = true;
@@ -50,22 +49,21 @@ pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
 /// (`Document::jpeg`), as those of one in ink do that is wanted in sRGB.
 /// `turn`: what the picture is taken to be stored as, whatever its EXIF says.
 pub(in crate::export) fn of_jpeg(part: &Path, jpeg: &[u8], turn: u8, ppi: f64, srgb: bool) -> Result<bool, Refusal> {
-    let ink = || read_header(jpeg).is_ok_and(|head| head.frame.is_none_or(|f| f.bands == 4));
-    if srgb && ink() {
-        return Ok(false);
-    }
-    let mut taken = true;
+    let mut taken = false;
     let written = write_part(part, |out| {
         let mut document = Document::begin(out)?;
-        document.jpeg_stored_as(jpeg, Some(turn), ppi).inspect_err(|e| taken = !matches!(e, Refusal::Words(e) if e.kind == ErrorKind::Value))?;
+        taken = document.jpeg_if_it_can(jpeg, turn, ppi, srgb)?;
         document.finish()
     });
-    if taken { written.map(|()| true) } else { Ok(false) }
+    if written.is_ok() && !taken {
+        target::remove(part);
+    }
+    written.map(|()| taken)
 }
 
 /// A document written page by page, so that only one picture is held at a time.
 pub struct Document<'a> {
-    out: &'a mut dyn Out,
+    out: Box<dyn Out + 'a>,
     /// Bytes written, and the text that comes after them.
     at: u64,
     text: String,
@@ -78,9 +76,13 @@ pub struct Document<'a> {
 }
 
 impl<'a> Document<'a> {
-    pub fn begin(out: &'a mut dyn Out) -> Result<Document<'a>, Refusal> {
+    pub fn begin(out: impl Out + 'a) -> Result<Document<'a>, Refusal> {
+        Document::begin_in(Box::new(out))
+    }
+
+    fn begin_in(mut out: Box<dyn Out + 'a>) -> Result<Document<'a>, Refusal> {
         // (Four bytes over 127 tell those who look that this is no text.)
-        start(out, b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n")?;
+        start(&mut *out, b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n")?;
         let mut document =
             Document { out, at: 0, text: String::new(), objects: vec![0; 2], pages: Vec::new(), profile: None };
         document.flush()?;
@@ -89,6 +91,11 @@ impl<'a> Document<'a> {
 
     /// Add a page: as a JPEG of `page.quality`, or exact with `page.lossless`.
     pub fn page(&mut self, page: &Page) -> Result<(), Refusal> {
+        self.page_of(page, &mut |out| data(page, out))
+    }
+
+    /// `page`, with what its picture is when it is made (`data`).
+    pub(in crate::export) fn page_of(&mut self, page: &Page, data: &mut dyn FnMut(&mut dyn Out) -> Result<(), Refusal>) -> Result<(), Refusal> {
         // (Which refuses a picture without pixels.)
         Picture::of(page, false)?;
         let v = page.plain()?;
@@ -102,13 +109,7 @@ impl<'a> Document<'a> {
             "/DCTDecode".into()
         };
         let colour = self.colour(page.icc, 3)?;
-        self.picture((width, height), 1, page.ppi, &colour, &filter, &mut |out| {
-            if page.lossless {
-                exact(page, &v, out)
-            } else {
-                encode(page, &v, out)
-            }
-        })
+        self.picture((width, height), 1, page.ppi, &colour, &filter, data)
     }
 
     /// Add a page that is a JPEG file already, its picture as it is
@@ -117,6 +118,19 @@ impl<'a> Document<'a> {
     /// page all the same).
     pub fn jpeg(&mut self, jpeg: &[u8], ppi: f64) -> Result<(), Refusal> {
         self.jpeg_stored_as(jpeg, None, ppi)
+    }
+
+    /// `jpeg` for a file whose picture is stored as `turn` says, whatever its EXIF does.
+    /// False: its pixels have to be a page, and nothing is changed.
+    pub(in crate::export) fn jpeg_if_it_can(&mut self, jpeg: &[u8], turn: u8, ppi: f64, srgb: bool) -> Result<bool, Refusal> {
+        let ink = || read_header(jpeg).is_ok_and(|head| head.frame.is_none_or(|f| f.bands == 4));
+        if srgb && ink() {
+            return Ok(false);
+        }
+        match self.jpeg_stored_as(jpeg, Some(turn), ppi) {
+            Err(Refusal::Words(e)) if e.kind == ErrorKind::Value => Ok(false),
+            r => r.map(|()| true),
+        }
     }
 
     fn jpeg_stored_as(&mut self, jpeg: &[u8], turn: Option<u8>, ppi: f64) -> Result<(), Refusal> {
@@ -153,7 +167,8 @@ impl<'a> Document<'a> {
             self.put(format_args!("{at:010} 00000 n \n"));
         }
         self.put(format_args!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{table}\n%%EOF\n"));
-        self.flush()
+        self.flush()?;
+        self.out.flush().map_err(io_refusal)
     }
 
     #[inline(never)]
@@ -168,7 +183,7 @@ impl<'a> Document<'a> {
 
     /// Write the text, and see how long the file is.
     fn flush(&mut self) -> Result<(), Refusal> {
-        start(self.out, self.text.as_bytes())?;
+        start(&mut *self.out, self.text.as_bytes())?;
         self.text.clear();
         self.at = self.out.stream_position().map_err(io_refusal)?;
         if self.at >= SIZE_MAX {
@@ -201,10 +216,10 @@ impl<'a> Document<'a> {
                 let number = self.object();
                 self.put(format_args!("<< /N {bands} /Alternate {plain} /Length {} >>\nstream\n", icc.len()));
                 self.flush()?;
-                start(self.out, icc)?;
+                start(&mut *self.out, icc)?;
                 self.flush()?;
                 self.put(format_args!("\nendstream\nendobj\n"));
-                self.profile = Some((icc.to_vec(), number));
+                self.profile = Some((crate::room::copied(icc).map_err(|_| Refusal::Words(Error::memory(crate::messages::NO_MEMORY_SAVE)))?, number));
                 number
             }
         };
@@ -231,7 +246,7 @@ impl<'a> Document<'a> {
         ));
         self.flush()?;
         let from = self.at;
-        data(self.out)?;
+        data(&mut *self.out)?;
         self.flush()?;
         let length = self.at - from;
         self.put(format_args!("\nendstream\nendobj\n"));
@@ -348,6 +363,12 @@ fn next_marker(jpeg: &[u8], mut at: usize) -> Option<usize> {
             _ => return Some(p),
         };
     }
+}
+
+/// The picture of a page, as it is in the document.
+pub(in crate::export) fn data(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
+    let v = page.plain()?;
+    if page.lossless { exact(page, &v, out) } else { encode(page, &v, out) }
 }
 
 /// The pixels as a JPEG, the file that `jpeg::write` makes (at 4:4:4, without

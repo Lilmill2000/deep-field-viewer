@@ -102,7 +102,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             let comp = &self.components[i];
             let len = mcu_width * comp.vertical_sample * comp.horizontal_sample * mcu_height;
 
-            block[i] = vec![0; len];
+            block[i] = crate::dfv::zeroes(len)?; // DFV CHANGE: asks first
         }
 
         let mut stream = BitStream::new_progressive(self.succ_low, self.spec_start, self.spec_end);
@@ -328,7 +328,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             if len != layout.row_len(i) * mcu_y {
                 return Ok(None);
             }
-            block[i] = vec![0; len];
+            block[i] = crate::dfv::zeroes(len)?; // DFV CHANGE: asks first
         }
 
         let mut seen_scans = 1;
@@ -737,7 +737,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         let width = usize::from(self.info.width);
         let padded_width = calculate_padded_width(width, self.info.sample_ratio);
 
-        let mut upsampler_scratch_space = vec![0; upsampler_scratch_size];
+        let mut upsampler_scratch_space = crate::dfv::zeroes(upsampler_scratch_size)?; // DFV CHANGE: asks first
         let mut tmp = [0_i32; DCT_BLOCK];
 
         for (pos, comp) in self.components.iter_mut().enumerate() {
@@ -758,7 +758,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 let len = comp.width_stride * comp.vertical_sample * 8;
 
                 comp.needed = true;
-                comp.raw_coeff = vec![0; len];
+                comp.raw_coeff = crate::dfv::zeroes(len)?; // DFV CHANGE: asks first
             } else {
                 comp.needed = false;
             }

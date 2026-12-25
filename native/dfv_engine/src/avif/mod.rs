@@ -15,14 +15,15 @@
 //!   on whole pixels is left out, as browsers do;
 //! - in the colours the file's `nclx` names, or else the stream: any matrix
 //!   but SMPTE 2085's, ICtCp's and YCgCo-Ro's, which are refused. Primaries
-//!   other than sRGB's, and PQ or HLG, are shown as if they were sRGB's, as
-//!   Python shows them (PHASE6_DESIGN 5.1, F11, gives them their colours).
+//!   other than sRGB's get a profile, and PQ, HLG and other curves are brought
+//!   to sRGB by `lit.rs` (`colour::nclx::of_avif`; PHASE6_DESIGN 5.1, F23).
 //!
 //! **No seams.** A row of a grid is turned into RGB across all its tiles,
 //! once those below it, whose chroma its last pixels need, are decoded.
 
 mod decode;
 pub(crate) mod frames;
+mod lit;
 mod rich;
 pub(crate) mod yuv;
 
@@ -34,8 +35,9 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::budget::Budget;
 use crate::clib::dav1d::{LAYOUT_I400, LAYOUT_I444};
+use crate::colour::nclx::{of_avif, Light};
 use crate::error::Error;
-use crate::isobmff::{self, At, Colour, Heif, Property, Samples, Track, ALPHA_URNS};
+use crate::isobmff::{self, At, Colour, Heif, Nclx, Property, Samples, Track, ALPHA_URNS};
 use crate::mapped::Mapped;
 use crate::messages;
 use crate::rich::Got;
@@ -43,7 +45,7 @@ use crate::small::nv12::Siting;
 use crate::small::place::{crop_start, Canvas, Place};
 use crate::small::{fits_room, slurp, Refused};
 use crate::sniff::Kind;
-use crate::store::{Header, Opaque, Plan, RowsDone, Whole};
+use crate::store::{Beside, Header, Opaque, Plan, RowsDone, Whole};
 use crate::work::{spread, workers_for_in};
 use crate::BAND;
 use decode::{Decoder, Failed, Format, Frame, Stream};
@@ -92,10 +94,18 @@ struct Picture {
     /// The colours are multiplied by the transparency already (`prem`).
     premultiplied: bool,
     place: Place,
+    /// The file's profile, or one for the primaries it names.
     icc: Option<Vec<u8>>,
+    /// What its curve makes of the colours, where that isn't sRGB's (`lit.rs`).
+    light: Option<Light>,
     /// It is the first of several.
     moves: bool,
+    /// `Header::apart`.
+    apart: Option<Beside>,
 }
+
+/// The kinds of a track's pictures: those a camera films in are among them.
+const FILMS: [&isobmff::FourCc; 7] = [b"av01", b"hvc1", b"hev1", b"avc1", b"avc3", b"vp08", b"vp09"];
 
 /// The tracks of a sequence: of its colours, and of its transparency.
 struct Tracks {
@@ -129,7 +139,7 @@ impl Layer {
 
     /// The first of the coded pictures `pieces`, as if it were alone.
     fn single(file: &[u8], pieces: Vec<Pieces>, properties: &[&Property]) -> Result<Layer, String> {
-        let stream = decode::stream(&joined(file, &pieces[0])).ok_or("the picture's AV1 data does not start as it should")?;
+        let stream = joined(file, &pieces[0]).and_then(|d| decode::stream(&d)).ok_or("the picture's AV1 data does not start as it should")?;
         if stream.size.0 == 0 || stream.size.1 == 0 {
             return Err("the picture has no pixels".to_string());
         }
@@ -148,14 +158,14 @@ impl Layer {
             Some(d) => d,
             none => none.insert(Decoder::open(threads, self.tile, self.point, self.shown)?),
         };
-        let frame = d.decode(joined(file, &self.data[i]))?;
+        let frame = d.decode(joined(file, &self.data[i]).ok_or(Failed::Memory)?)?;
         let ((w, h), (tw, th)) = (frame.size(), self.tile);
         if frame.format() == self.stream.format {
             if (w, h) == (tw, th) {
                 return Ok(frame);
             }
             // A layer may be smaller than the picture its stream announces.
-            if w <= tw && h <= th && decode::stream(&joined(file, &self.data[i])).is_some_and(|s| s.size == self.tile) {
+            if w <= tw && h <= th && joined(file, &self.data[i]).and_then(|d| decode::stream(&d)).is_some_and(|s| s.size == self.tile) {
                 return frame.scaled(self.tile);
             }
         }
@@ -171,11 +181,11 @@ impl Layer {
     }
 }
 
-/// The data `pieces` of a coded picture.
-fn joined<'d>(file: &'d [u8], pieces: &Pieces) -> Cow<'d, [u8]> {
+/// The data `pieces` of a coded picture; None when there is no memory to join them.
+fn joined<'d>(file: &'d [u8], pieces: &Pieces) -> Option<Cow<'d, [u8]>> {
     match pieces[..] {
-        [(from, to)] => Cow::Borrowed(&file[from..to]),
-        _ => Cow::Owned(pieces.iter().flat_map(|&(from, to)| &file[from..to]).copied().collect()),
+        [(from, to)] => Some(Cow::Borrowed(&file[from..to])),
+        _ => crate::room::or_left_out(crate::room::joined(file, pieces)).map(Cow::Owned),
     }
 }
 
@@ -197,8 +207,10 @@ impl Tracks {
         let (mut nclx, mut icc) = (None, None);
         for p in &main.properties {
             match p {
-                Property::Colr(Colour::Nclx { primaries, matrix, full_range, .. }) => nclx = Some((*primaries, *matrix, *full_range)),
-                Property::Colr(Colour::Icc { at, len, .. }) => icc = Some(data[*at..*at + *len].to_vec()),
+                Property::Colr(Colour::Nclx { primaries, transfer, matrix, full_range }) => {
+                    nclx = Some(Nclx { primaries: *primaries, transfer: *transfer, matrix: *matrix, full_range: *full_range });
+                }
+                Property::Colr(Colour::Icc { at, len, .. }) => icc = Some(crate::room::profile(&data[*at..*at + *len])),
                 _ => {}
             }
         }
@@ -217,6 +229,58 @@ impl Tracks {
     }
 }
 
+/// Whether the file holds a still picture and a film beside each other: where the
+/// `film` is shown, that no frame of it is the still one, else that it has another
+/// picture than that. (By their data: most sequences name their first frame as the
+/// still picture, too. One that is coded anew, if only better, is another.)
+fn apart(data: &[u8], film: bool) -> bool {
+    // (Most files have no tracks: the boxes are all that is looked at.)
+    let Ok(tracks) = isobmff::tracks(data) else { return false };
+    let shows = |t: &&Track| FILMS.contains(&&t.kind) && t.references.iter().all(|(k, _)| k != b"auxl");
+    let Ok(file) = Heif::parse_avif(data) else { return false };
+    let Some(Ok(still)) = file.primary_item().map(|item| file.item_ranges(item.id)) else { return false };
+    // What is left to be looked at, in bytes: the frames of a sound file lie one behind
+    // another, and all of them together are no longer than it. (A damaged one can name
+    // the same bytes a million times.)
+    let mut left = data.len();
+    let mut same = |(from, to): (usize, usize)| match still[..] {
+        [(a, b)] if (a, b) == (from, to) => true,
+        [(a, b)] if b - a == to - from && b - a <= left => {
+            left -= b - a;
+            data[a..b] == data[from..to]
+        }
+        _ => false,
+    };
+    // (So are their numbers: none has less than 4 bytes.)
+    let mut frames = data.len() / 4;
+    for track in tracks.iter().filter(shows) {
+        let mut at = At::default();
+        let mut only = Some(track.first);
+        loop {
+            let frame = match &track.samples {
+                Some(samples) => samples.next(data, &mut at).map(|s| s.map(|s| s.data)),
+                None => Ok(only.take()),
+            };
+            // (Of one that is damaged, and maybe more behind it, no other can be asked for.)
+            let is_still = match frame {
+                Ok(Some(frame)) => same(frame),
+                Ok(None) => break,
+                Err(_) if film => break,
+                Err(_) => false,
+            };
+            if is_still == film {
+                return !film;
+            }
+            frames = frames.saturating_sub(1);
+            if frames == 0 {
+                return !film || Picture::from_items(data).is_ok();
+            }
+        }
+    }
+    // (A still picture that can't be opened is none.)
+    film && Picture::from_items(data).is_ok()
+}
+
 impl Picture {
     fn read(data: &[u8]) -> Result<Picture, String> {
         // A sequence's own first picture is in its track; some have a still
@@ -224,11 +288,13 @@ impl Picture {
         // brand as well).
         let moving = data.get(8..12) == Some(b"avis");
         let from_track = || Tracks::find(data)?.picture(data);
-        match moving.then(from_track) {
-            Some(Ok(p)) => Ok(p),
-            Some(Err(track)) => Picture::from_items(data).map_err(|item| format!("{track}; {item}")),
-            None => Picture::from_items(data),
-        }
+        let (p, film) = match moving.then(from_track) {
+            Some(Ok(p)) => (p, true),
+            Some(Err(track)) => (Picture::from_items(data).map_err(|item| format!("{track}; {item}"))?, false),
+            None => (Picture::from_items(data)?, false),
+        };
+        let beside = if film { Beside::Still } else { Beside::Film };
+        Ok(Picture { apart: apart(data, film).then_some(beside), ..p })
     }
 
     fn from_items(data: &[u8]) -> Result<Picture, String> {
@@ -251,18 +317,17 @@ impl Picture {
             },
         };
         let properties: Vec<&Property> = file.properties_of(id).into_iter().map(|(p, _)| p).collect();
-        let nclx = file.nclx(id).map(|n| (n.primaries, n.matrix, n.full_range));
-        Picture::new(colour, alpha, premultiplied, &properties, nclx, file.icc(id).map(<[u8]>::to_vec))
+        Picture::new(colour, alpha, premultiplied, &properties, file.nclx(id), file.icc(id).map(crate::room::profile))
     }
 
-    /// `nclx`: the file's own words on the primaries, the matrix and whether
-    /// the range is full, which come before the stream's.
+    /// `nclx`: the file's own words on its colours, which come before the
+    /// stream's.
     fn new(
         colour: Layer,
         alpha: Option<Layer>,
         premultiplied: bool,
         properties: &[&Property],
-        nclx: Option<(u16, u16, bool)>,
+        nclx: Option<Nclx>,
         icc: Option<Vec<u8>>,
     ) -> Result<Picture, String> {
         if let Some(a) = alpha.as_ref().filter(|a| a.size != colour.size) {
@@ -270,7 +335,8 @@ impl Picture {
         }
         let s = colour.stream;
         let Format { layout, bits } = s.format;
-        let (primaries, matrix, full) = nclx.unwrap_or((s.primaries, s.matrix, s.full_range));
+        let own = Nclx { primaries: s.primaries, transfer: s.transfer, matrix: s.matrix, full_range: s.full_range };
+        let Nclx { primaries, transfer, matrix, full_range: full } = nclx.unwrap_or(own);
         // Green, blue and red have no halved planes: where the file says so
         // of one that has, the stream's own word counts.
         let matrix = if matrix == 0 && s.format.halved().0 == 1 { s.matrix } else { matrix };
@@ -295,8 +361,9 @@ impl Picture {
                 Colours::Matrix(Look::new(m, s.format.halved().0 == 1, &siting))
             }
         };
+        let (icc, light) = if icc.is_some() { (icc, None) } else { of_avif(primaries, transfer, layout == LAYOUT_I400) };
         let place = place(colour.size, properties);
-        Ok(Picture { colour, colours, siting, alpha, premultiplied, place, icc, moves: false })
+        Ok(Picture { colour, colours, siting, alpha, premultiplied, place, icc, light, moves: false, apart: None })
     }
 
     /// Bits of a colour in the file.
@@ -354,8 +421,9 @@ pub(crate) fn plan(path: &Path, budget: Budget) -> Result<(Header, Plan), Error>
     header.bits = p.bits();
     header.grey = grey;
     header.alpha = p.alpha.is_some();
-    header.icc = p.icc.clone();
+    header.icc = p.icc.as_deref().map(crate::room::profile);
     header.moves = p.moves;
+    header.apart = p.apart;
     header.band_h = BAND;
     header.how = "AVIF".to_string();
     // (Of a picture in layers another may be kept beside the one shown.)
@@ -394,9 +462,16 @@ impl Whole for Avif {
         if out.len() != w * h * 3 {
             return Err(Error::internal("the frame and the AVIF picture differ in size"));
         }
-        let out = Page { canvas: Canvas::new(out, self.picture.place), opaque: AtomicBool::new(true) };
-        Job::new(&self.picture, &self.data, &out, cancel, workers, rows).run()?;
-        if out.opaque.into_inner() {
+        let (p, data) = (&self.picture, &self.data);
+        let opaque = if let Some(out) = lit::Lit::<3>::new(p, out) {
+            Job::new(p, data, &out, cancel, workers, rows).run()?;
+            out.opaque
+        } else {
+            let out = Page { canvas: Canvas::new(out, p.place), opaque: AtomicBool::new(true) };
+            Job::new(p, data, &out, cancel, workers, rows).run()?;
+            out.opaque
+        };
+        if opaque.into_inner() {
             self.opaque.tell();
         }
         Ok(None)
@@ -659,6 +734,10 @@ impl Page<'_> {
     fn of<T: Sample>(&self, job: &Job, x: Range<usize>, y: Range<usize>) {
         let p = job.p;
         let mut uv = Vec::new();
+        // (As much as `Tiles::chroma` puts there. Without room the picture isn't used.)
+        if !crate::room::had(&mut uv, 2 * (x.len() + 4)) {
+            return;
+        }
         let (colours, alpha) = job.tiles();
         let alpha = alpha.map(|a| (levels(a.layer.stream.format.bits, a.layer.stream.full_range), a));
         let mut opaque = true;
@@ -684,6 +763,16 @@ fn lane(p: &Picture, l: &Layer, i: usize) -> usize {
 /// A sample by its table; one that is too large (see [`Sample`]) as the largest.
 fn level(levels: &[u8], number: u16) -> u8 {
     levels[usize::from(number).min(levels.len() - 1)]
+}
+
+/// The chroma of the last pixel of a row of odd width, for a row of that pixel; `uv`
+/// is the row's. Its sample was made of this column alone, there being no other: so
+/// it isn't blended with the one before, wherever samples lie. (As libyuv has it, by
+/// which libavif goes for 8 bits. The last row of an odd height libyuv does blend,
+/// and libavif the last column of more bits; so does this.)
+fn alone(uv: &[i16]) -> [i16; 6] {
+    let [.., u, v, _, _] = *uv else { return [0; 6] };
+    [u, v, u, v, u, v]
 }
 
 /// A layer's decoded tiles as one picture.
@@ -732,11 +821,24 @@ impl<'a> Tiles<'a> {
             Colours::Matrix(look) => {
                 let (halved, _) = self.layer.stream.format.halved();
                 self.chroma::<T>(&p.siting, x.clone(), y, uv);
-                for (at, part) in self.parts::<T>(0, x, y) {
+                for (at, part) in self.parts::<T>(0, x.clone(), y) {
                     look.row(part, &uv[2 * (at >> halved)..], &mut out[3 * at..]);
+                }
+                if self.ends_alone(&x) {
+                    let (at, last) = (x.len() - 1, x.end - 1);
+                    if let Some((_, part)) = self.parts::<T>(0, last..x.end, y).next() {
+                        look.row(part, &alone(uv), &mut out[3 * at..]);
+                    }
                 }
             }
         }
+    }
+
+    /// Whether the last of the pixels `x` is the picture's last column, with halved
+    /// chroma a sample of its own ([`alone`]).
+    fn ends_alone(&self, x: &Range<usize>) -> bool {
+        let format = self.layer.stream.format;
+        format.halved().0 == 1 && format.bits == 8 && x.end == self.layer.size.0 && x.end % 2 == 1 && !x.is_empty()
     }
 
     /// The chroma of pixels `x` of row `y`, as `Look::row` takes it: blended
@@ -919,7 +1021,7 @@ mod tests {
                 f[at + 5] = matrix;
                 let Picture { mut colour, .. } = Picture::read(&f).unwrap();
                 colour.stream.matrix = stream;
-                let nclx = Some((1, u16::from(matrix), true));
+                let nclx = Some(Nclx { primaries: 1, transfer: 13, matrix: u16::from(matrix), full_range: true });
                 match Picture::new(colour, None, false, &[], nclx, None).unwrap().colours {
                     Colours::Matrix(look) => look,
                     _ => panic!("{name}: no matrix"),

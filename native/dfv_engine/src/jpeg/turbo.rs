@@ -151,12 +151,39 @@ impl Drop for Turbo {
     }
 }
 
+/// The library's variables that each thread has of its own (its last error, the
+/// CPU's kind) are made when a thread first uses one, and GCC's runtime on Windows
+/// ends the program when there is no memory for them (P6-W5): so they are made here,
+/// with memory that was there a moment ago. False if there wasn't. (`sys::guard`
+/// has it do its first time in the process at the start.)
+pub(crate) fn ready() -> bool {
+    use std::cell::Cell;
+    thread_local!(static READY: Cell<bool> = const { Cell::new(false) });
+    if !READY.get() {
+        let room = [(); 4].map(|()| crate::room::filled::<u8>(16 << 10));
+        if room.iter().any(|r| r.is_err()) {
+            return false;
+        }
+        drop(room);
+        // SAFETY: with no handle it is the thread's own text that is asked for.
+        unsafe { ffi::tj3GetErrorStr(std::ptr::null_mut()) };
+        READY.set(true);
+    }
+    true
+}
+
 impl Turbo {
     /// A decompressor with libjpeg's default settings.
     pub fn new() -> Result<Turbo, String> {
+        if !ready() {
+            crate::room::leave_out();
+            return Err("Memory allocation failure".into());
+        }
         // SAFETY: plain FFI call; a null handle is an error.
         let handle = unsafe { ffi::tj3Init(tj::TJINIT_TJINIT_DECOMPRESS as CInt) };
         if handle.is_null() {
+            // (Nothing else keeps it from one.)
+            crate::room::leave_out();
             return Err(last_words(std::ptr::null_mut()));
         }
         Ok(Turbo { handle })
@@ -453,7 +480,14 @@ pub(crate) fn warning_words(words: &str) -> bool {
     .any(|w| words.starts_with(w))
 }
 
-/// The text of the last error or warning (`tj3GetErrorStr`).
+/// Whether `words` say that libjpeg (JERR_OUT_OF_MEMORY) or TurboJPEG was refused
+/// memory.
+pub(crate) fn no_memory(words: &str) -> bool {
+    words.starts_with("Insufficient memory") || words.contains("Memory allocation failure")
+}
+
+/// The text of the last error or warning (`tj3GetErrorStr`). One for want of memory
+/// is no fault of the file, whatever the caller takes it for (P6-W5).
 fn last_words(handle: ffi::Handle) -> String {
     // SAFETY: TurboJPEG returns a NUL-terminated string it owns (per thread,
     // or per instance), valid until the next call on this thread.
@@ -462,7 +496,11 @@ fn last_words(handle: ffi::Handle) -> String {
         if p.is_null() {
             return String::new();
         }
-        CStr::from_ptr(p).to_string_lossy().into_owned()
+        let words = CStr::from_ptr(p).to_string_lossy().into_owned();
+        if no_memory(&words) {
+            crate::room::leave_out();
+        }
+        words
     }
 }
 

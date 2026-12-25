@@ -170,6 +170,34 @@ impl Opened {
     }
 }
 
+/// A font of this system for a PDF that names it and doesn't hold it (`pdf/`):
+/// `Calibri-BoldItalic`, `Arial,Bold`, `TimesNewRomanPSMT`; `bold` or `italic` if the PDF
+/// says so elsewhere.
+pub(crate) fn by_name(name: &str, bold: bool, italic: bool) -> Option<ForPdf> {
+    let name = plain(name);
+    let ends = name.char_indices().map(|(i, _)| i).skip(1).chain([name.len()]);
+    let styled = |s: Style| Style { weight: if bold { s.weight.max(700) } else { s.weight }, italic: s.italic || italic, ..s };
+    ends.filter_map(|end| Some((&name[..end], styled(words(&name[end..])?)))).find_map(|(family, style)| best(family, style)).and_then(for_pdf)
+}
+
+/// A font of this system with `letter` in it: of one of the `families`, or of what stands
+/// in for them, or any.
+pub(crate) fn with_letter(families: &[&str], letter: char, bold: bool, italic: bool) -> Option<ForPdf> {
+    let style = Style { weight: if bold { 700 } else { 400 }, italic, narrow: false };
+    let mut known = Known::default();
+    let named = families.iter().filter_map(|family| found(family, style)).find(|key| known.has(*key, letter));
+    named.or_else(|| known.fallback(letter, style, &[])).and_then(for_pdf)
+}
+
+/// A font file and the place of the font in it, as hayro takes them.
+pub(crate) type ForPdf = (Arc<dyn AsRef<[u8]> + Send + Sync>, u32);
+
+fn for_pdf(key: FontKey) -> Option<ForPdf> {
+    let opened = Arc::new(Opened::new(key)?);
+    let face = opened.face;
+    Some((Arc::new(Bytes(opened)), face))
+}
+
 /// What is shown as a picture in colours, not as a letter (Unicode's
 /// Emoji_Presentation, and all that lies where most of them do).
 #[rustfmt::skip]

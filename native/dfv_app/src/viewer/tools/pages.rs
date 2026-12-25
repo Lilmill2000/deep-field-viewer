@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 
+use dfv_engine::export::anim;
 use dfv_engine::how::Count;
 use dfv_engine::{Header, Store};
 
@@ -48,6 +49,25 @@ impl Pages {
             Turn::Last => (self.page < last && !self.of.more).then_some(last),
         }
     }
+}
+
+/// Whether all pictures of a file that has several are saved in the format `key`, or
+/// one. None: it has one.
+pub fn saved(store: &Store, key: &str) -> Option<String> {
+    let h = store.header();
+    if h.moves {
+        let all = anim::takes(key);
+        return Some(if all { "All frames of the animation are saved." } else { "Only the animation's first frame is saved." }.into());
+    }
+    let p = Pages::in_file(h, store.pages())?;
+    Some(format!("Only this page ({} of {}) is saved.", p.page + 1, p.of))
+}
+
+/// Behind the words for a file that is saved: that it holds one picture of several.
+pub fn one_saved(store: &Store) -> String {
+    let h = store.header();
+    let page = |p: Pages| format!("  \u{b7}  page {} of {}", p.page + 1, p.of);
+    if h.moves { "  \u{b7}  only the first frame".into() } else { Pages::in_file(h, store.pages()).map_or_else(String::new, page) }
 }
 
 /// The picture's file, as a save of the page shown is named after it: "scan_page2.tif",

@@ -571,6 +571,23 @@ fn a_list_closes_when_the_toolbar_goes_on() {
     rig.end();
 }
 
+/// So does one when a button there only zooms, or does nothing at all; and the panel
+/// keeps the keyboard, the button what it does.
+#[test]
+fn a_list_closes_when_the_toolbar_is_clicked() {
+    let rig = Rig::new("elsewhere", (1200, 1000), 96);
+    let zoom = |rig: &Rig| rig.v.app(|a| a.view.zoom);
+    for (act, zooms) in [(Act::ZoomIn, true), (Act::Fit, true), (Act::Fit, false)] {
+        rig.click(id::FORMAT);
+        assert!(rig.panel(|p| p.popup()), "{act:?}");
+        let (keys, was) = (rig.keys(), zoom(&rig));
+        rig.click_at(rig.button(act).unwrap());
+        assert_eq!((rig.panel(|p| p.popup()), rig.keys(), zoom(&rig) != was), (false, keys, zooms), "{act:?}");
+        rig.agrees();
+    }
+    rig.end();
+}
+
 /// The box is dragged: the panel follows, no arrow comes over the picture, and the
 /// tool closed in the middle of it ends it.
 #[test]

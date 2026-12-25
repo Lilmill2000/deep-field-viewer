@@ -3,6 +3,7 @@
 
 use super::coding::Coding;
 use super::scan::Mixed;
+use crate::room;
 
 /// Why there is nothing (more) to read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +12,12 @@ pub enum Stop {
     Broken(&'static str),
     /// It is sound, but nothing here reads such pictures.
     Unread(&'static str),
+    /// There is no memory for its tables.
+    NoMemory,
+}
+
+fn no_memory<E>(_: E) -> Stop {
+    Stop::NoMemory
 }
 
 /// The picture, from SOF55 (and LSE type 4, where a side is over 65,535).
@@ -39,7 +46,7 @@ pub struct Said {
 }
 
 /// Goes through a file's markers, from scan to scan.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Walk {
     at: usize,
     pub frame: Option<Frame>,
@@ -99,6 +106,12 @@ impl Walk {
         Walk { at: 2, frame: None, own: [0; 5], restart: 0, transform: 0, tables: Vec::new(), large: None }
     }
 
+    /// The same once more, to go on from there: without what the tables hold.
+    pub fn again(&self) -> Walk {
+        let tables = self.tables.iter().map(|t| (t.0, t.1, Vec::new())).collect();
+        Walk { frame: self.frame.clone(), tables, ..*self }
+    }
+
     /// The next scan; None: the file has no more.
     pub fn next_scan(&mut self, data: &[u8]) -> Result<Option<Said>, Stop> {
         const SHORT: Stop = Stop::Broken("a marker is cut short");
@@ -138,11 +151,14 @@ impl Walk {
             }
             [2, number, wide, entries @ ..] => {
                 self.tables.retain(|t| t.0 != *number);
-                self.tables.push((*number, *wide as usize, entries.to_vec()));
+                self.tables.push((*number, *wide as usize, room::copied(entries).map_err(no_memory)?));
             }
             // (More of a table that is too long for one marker.)
             [3, number, _, entries @ ..] => match self.tables.iter_mut().find(|t| t.0 == *number) {
-                Some(t) => t.2.extend(entries),
+                Some(t) => {
+                    room::more(&mut t.2, entries.len()).map_err(no_memory)?;
+                    t.2.extend(entries)
+                }
                 None => return Err(SHORT),
             },
             [4, wide, sides @ ..] if (1..=4).contains(wide) && sides.len() >= 2 * *wide as usize => {

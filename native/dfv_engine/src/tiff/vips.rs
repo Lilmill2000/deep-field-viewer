@@ -81,6 +81,8 @@
 //! keep every row that can be read: libtiff's would end at the first that
 //! can't, or leave it to a warning. CIELab is `lab.rs`'.
 //!
+//! A page that doesn't fit into the memory is read band by band (`vips/rows.rs`).
+//!
 //! Not followed here (the whole-TIFF read is asked, `whole.rs`): the other
 //! colour models, JPEG pieces on an RGB page
 //! or with alpha, or of YCbCr planes apart, grey below 8 bits with alpha,
@@ -88,6 +90,8 @@
 //! separated pages: associated alpha (libvips divides the inks by it), an
 //! InkSet tag libtiff passes over, JPEG pieces of 2 or more than 4 inks
 //! together, or of samples that are not 8-bit unsigned.
+
+mod rows;
 
 use std::fs::File;
 use std::path::PathBuf;
@@ -103,7 +107,7 @@ use super::stream::Stream;
 use super::strips::Codec;
 use super::tall::{Done, Nobody};
 use super::{facts, on_threads, spec_for, whole, Page, PieceData, Pieces, Spec, Told};
-use crate::budget::{available_ram, Budget};
+use crate::budget::{available_ram, Budget, LevelPlan};
 use crate::colour::cmyk::Inks;
 use crate::error::{Error, ErrorKind};
 use crate::first_look::open_failed;
@@ -111,7 +115,7 @@ use crate::jpeg::rare;
 use crate::mapped::Mapped;
 use crate::messages;
 use crate::sink::{upright_at, upright_size};
-use crate::store::{Header, Plan, RowsDone, Whole};
+use crate::store::{holding, unpacked_whole, Header, Plan, RowsDone, Whole};
 use crate::text::round4;
 use crate::{sane_ppi, BAND, RAM_SHARE};
 
@@ -150,6 +154,8 @@ enum Colours {
     /// page, and the load fails with these words (`_load_again` reads the
     /// file whole, the plain way).
     NoPage(String),
+    /// What libvips doesn't read, by rows (`rows_of_whole`).
+    Whole(Arc<whole::Lines>),
 }
 
 #[derive(Clone, Debug)]
@@ -398,7 +404,7 @@ pub(super) fn plan(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header, budge
     };
     header.grey = model.bands() == 1;
     // (A profile of Lab numbers no longer describes what is made of them.)
-    header.icc = if lab::is_lab(p.photometric) { None } else { p.icc.clone() };
+    header.icc = if lab::is_lab(p.photometric) { None } else { p.icc.as_deref().map(crate::room::profile) };
     header.ppi = libvips_ppi(src, ifd);
     header.band_h = BAND;
     header.streamable = true;
@@ -437,7 +443,74 @@ pub(super) fn plan(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header, budge
         again: Again { ifd: ifd.clone(), page: p.clone(), header: whole_header, budget },
         how: Mutex::new(None),
     };
-    Ok((header, Plan::Whole { decode: Box::new(decode), scratch: turned + task * tasks as u128 }))
+    let scratch = turned + task * tasks as u128;
+    // (`load_again` has them with all of their samples in memory.)
+    let again = if matches!(decode.model.colours, Colours::NoPage(_)) { w as u128 * h as u128 * (spp * dt.size + 3) as u128 } else { 0 };
+    let small = LevelPlan::new(uw, uh, budget.ram, false).top > 0 || holding() && unpacked_whole(&header, frame, scratch + again, budget).is_err();
+    if small && again > 0 {
+        return Err(Refused::Later("inks with a channel more, of which little fits into the memory".into()));
+    }
+    if let Some((way, band_h, scratch)) = small.then(|| rows::Way::of(&decode, task, budget)).flatten() {
+        header.band_h = band_h;
+        let fill = rows::ByRows::new(decode, way).map_err(Refused::Error)?;
+        return Ok((header, Plan::Bands { fill: Box::new(fill), scratch }));
+    }
+    Ok((header, Plan::Whole { decode: Box::new(decode), scratch }))
+}
+
+/// A page that only the whole-TIFF read has (`whole.rs`: planes in tiles, inks or colours
+/// with a channel more) and that is too big for the memory: its rows, the same pixels.
+/// None: they can't be had so.
+pub(super) fn rows_of_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header, budget: Budget) -> Result<Option<(Header, Plan)>, whole::Refused> {
+    let (f, bits) = (facts(p), p.bits.unwrap_or(0));
+    let Some(dt) = f.dtype else { return Ok(None) };
+    let Some(lines) = whole::Lines::of(src, ifd, p, dt, bits)? else { return Ok(None) };
+    let planes = if p.planar == 2 && p.spp > 1 { p.spp } else { 1 };
+    let jpeg = if matches!(p.compression, 6 | 7) { Some(whole::jpeg_pieces(src, ifd, p, planes, bits, dt)?) } else { None };
+    let spec = whole::spec_of(p, dt, bits, planes, jpeg.as_ref())?;
+    let (seg_h, piece_w) = if p.tiled() { (p.tilelength, p.tilewidth) } else { (p.rowsperstrip.min(p.height), p.width) };
+    let sides = [p.width, p.height, seg_h, piece_w].map(u32::try_from);
+    let [Ok(width), Ok(height), Ok(rows), Ok(cols)] = sides else { return Ok(None) };
+    let across = width.div_ceil(cols);
+    let pieces = height.div_ceil(rows) as u64 * across as u64 * planes;
+    let (row, piece) = (spec.coded_len(1, cols as usize) as u64, spec.coded_len(rows as usize, cols as usize) as u64);
+    let Ok(stored) = libtiff::counts(ifd, p, pieces, row, piece, src.size) else { return Ok(None) };
+    let (spp, turn, planes) = (p.spp as usize, f.turn as u8, planes as usize);
+    let mut to = header.clone();
+    if !lines.keep_profile() {
+        to.icc = None;
+    }
+    let model = Model { colours: Colours::Whole(Arc::new(lines)), wide: false, spp, alpha: None };
+    let straight = Straight::of(&model, &spec, p.tiled(), planes);
+    let task = task_memory(&stored, &spec, straight, jpeg.is_some(), (seg_h, p.width, piece_w), spp);
+    (to.width, to.height) = upright_size(turn, width, height);
+    (to.turn, to.bits, to.streamable) = (turn, if p.photometric == 3 { 8 } else { bits.min(u8::MAX as u64) as u8 }, true);
+    to.how = format!("{}{} TIFF", super::depth_words(bits, dt), super::compression_name(p.compression));
+    let decode = VipsTiff {
+        file: header.file.clone(),
+        ram: budget.ram,
+        stored,
+        straight,
+        tasks: 1,
+        width,
+        height,
+        seg_h: rows,
+        piece_w: cols,
+        across,
+        tiled: p.tiled(),
+        planes,
+        spec,
+        model,
+        jpeg: jpeg.map(|j| JpegRoad { tables: j.tables, colour: j.colour, bands: j.bands, sampling: None, said: None }),
+        unsorted: false,
+        palette_said: None,
+        turn,
+        again: Again { ifd: ifd.clone(), page: p.clone(), header: header.clone(), budget },
+        how: Mutex::new(None),
+    };
+    let Some((way, band_h, scratch)) = rows::Way::of(&decode, task, budget) else { return Ok(None) };
+    to.band_h = band_h;
+    Ok(Some((to, Plan::Bands { fill: Box::new(rows::ByRows::new(decode, way)?), scratch })))
 }
 
 /// InkSet (tag 332) as libtiff has it: 1 (CMYK) when the file says nothing, or
@@ -695,19 +768,7 @@ impl VipsTiff {
     /// and, as bringing inks to RGB takes its time, before every row.
     fn read(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize, rows: &dyn RowsDone) -> Result<Result<Heard, String>, Error> {
         let data = Arc::new(Mapped::open(&self.file, self.ram, "TIFF")?);
-        let pieces = Pieces {
-            data: PieceData::Mapped(data),
-            offsets: Vec::new(), // (`self.stored` says where they are)
-            counts: Vec::new(),
-            width: self.width,
-            height: self.height,
-            seg_h: self.seg_h,
-            piece_w: self.piece_w,
-            across: self.across,
-            tiled: self.tiled,
-            spec: self.spec,
-            told: Told::default(),
-        };
+        let pieces = self.pieces(PieceData::Mapped(data));
         if let Colours::Inks(inks) = &self.model.colours {
             inks.ready(workers, cancel)?;
         }
@@ -798,22 +859,10 @@ impl VipsTiff {
     /// in RGB; `rows` hears how many more there are. What `piece` says of a
     /// strip is said of this one.
     fn strip(&self, pieces: &Pieces, r: usize, dst: &mut [u8], (raw, scratch): (&mut Vec<u8>, &mut Vec<u8>), said: &mut Said, rows: impl Fn(usize)) -> Result<(), Failed> {
-        let words = |words: String| if words == tiff_jpeg::NO_ROOM { Failed::Memory } else { Failed::Said(words) };
-        let (y, _, height, cols) = pieces.shape(r);
-        let (spec, codec, top) = (&self.spec, self.spec.codec, y as usize);
-        let before = (y > 0).then(|| y.saturating_sub(self.seg_h));
-        let (at, count) = self.stored.piece(r, before, &mut said.lines).map_err(words)?;
-        let file = match &pieces.data {
-            PieceData::Mapped(m) | PieceData::Released(m) => &m[..],
-            PieceData::Reads(_) => return Err(words("the file is not mapped".into())),
-        };
-        let Some(mut data) = file.get(at as usize..(at + count) as usize) else { return Err(words("the file has changed".into())) };
+        let (data, (y, _, height, cols)) = self.strip_data(pieces, r, 0, said)?;
+        let (spec, top) = (&self.spec, y as usize);
         let want = spec.coded_len(height, cols);
-        if codec == Codec::None {
-            libtiff::dump_mode(top, data.len() as u64, want as u64).map_err(words)?;
-            data = &data[..want];
-        }
-        let libtiff = |e: String| if e == tiff_jpeg::NO_ROOM { Failed::Memory } else { Failed::Said(libtiff_words(codec, &e, top)) };
+        let libtiff = |e: String| self.failed(&e, r);
         let mut stream = Stream::new(spec, data, height, cols).map_err(libtiff)?;
         let (most, row, row_out) = (rows_of(spec, cols), spec.samples_len(1, cols), cols * 3);
         let bits = self.straight == Straight::Bits;
@@ -839,18 +888,7 @@ impl VipsTiff {
                     return Err(Failed::Memory);
                 }
                 let into = if picture { &mut *out } else { &mut raw[..samples] };
-                let made = if spec.in_two_steps() {
-                    let made = stream.read(&mut scratch[..coded]).map_err(libtiff)?;
-                    scratch[made..samples].fill(0);
-                    spec.finish(made, n, cols, scratch, into);
-                    made
-                } else {
-                    let made = stream.read(into).map_err(libtiff)?;
-                    into[made..].fill(0);
-                    spec.finish(made, n, cols, &mut [], into);
-                    made
-                };
-                got += made;
+                got += self.part(&mut stream, n, cols, into, scratch).map_err(libtiff)?;
                 if !picture {
                     raw[..samples].chunks_exact(row).zip(out.chunks_exact_mut(row_out)).for_each(|(s, d)| self.row(s, d));
                 }
@@ -858,7 +896,85 @@ impl VipsTiff {
             rows(n);
         }
         let warned = stream.end().map_err(libtiff)?;
-        self.heard(warned, got, want, top, said).map_err(words)
+        self.heard(warned, got, want, top, said).map_err(Failed::Said)
+    }
+
+    /// The strip `r` of a plane in the file, and its `Pieces::shape`.
+    fn strip_data<'a>(&self, pieces: &'a Pieces, r: usize, plane: usize, said: &mut Said) -> Result<(&'a [u8], (u32, u32, usize, usize)), Failed> {
+        let words = |words: String| self.failed(&words, r);
+        let shape @ (y, _, height, cols) = pieces.shape(r);
+        let before = if plane > 0 { Some(y) } else { (y > 0).then(|| y.saturating_sub(self.seg_h)) };
+        let i = plane * self.height.div_ceil(self.seg_h) as usize + r;
+        let (at, count) = self.stored.piece(i, before, &mut said.lines).map_err(Failed::Said)?;
+        let file = match &pieces.data {
+            PieceData::Mapped(m) | PieceData::Released(m) => &m[..],
+            PieceData::Reads(_) => return Err(words("the file is not mapped".into())),
+        };
+        let Some(mut data) = file.get(at as usize..(at + count) as usize) else { return Err(words("the file has changed".into())) };
+        if self.spec.codec == Codec::None {
+            let want = self.spec.coded_len(height, cols);
+            libtiff::dump_mode(y as usize, data.len() as u64, want as u64).map_err(Failed::Said)?;
+            data = &data[..want];
+        }
+        Ok((data, shape))
+    }
+
+    /// The next `n` rows of a strip into `into`, zeros where there are none left: how
+    /// many bytes there were.
+    fn part(&self, stream: &mut Stream, n: usize, cols: usize, into: &mut [u8], scratch: &mut [u8]) -> Result<usize, String> {
+        let spec = &self.spec;
+        let two = spec.in_two_steps();
+        let (coded, len) = (spec.coded_len(n, cols), into.len());
+        let to = if two { &mut scratch[..] } else { &mut *into };
+        let made = stream.read(&mut to[..coded])?;
+        to[made..len].fill(0);
+        spec.finish(made, n, cols, scratch, into);
+        Ok(made)
+    }
+
+    /// Why the strips `r` can't be read, by the codec's word for it.
+    fn failed(&self, said: &str, r: usize) -> Failed {
+        match said {
+            tiff_jpeg::NO_ROOM => Failed::Memory,
+            _ => Failed::Said(libtiff_words(self.spec.codec, said, r * self.seg_h as usize)),
+        }
+    }
+
+    /// The pieces, in `data`. (`self.stored` says where they are.)
+    fn pieces(&self, data: PieceData) -> Pieces {
+        Pieces {
+            data,
+            offsets: Vec::new(),
+            counts: Vec::new(),
+            width: self.width,
+            height: self.height,
+            seg_h: self.seg_h,
+            piece_w: self.piece_w,
+            across: self.across,
+            tiled: self.tiled,
+            spec: self.spec,
+            told: Told::default(),
+        }
+    }
+
+    /// `rows` rows of a piece `cols` wide, in `buf`, to where they belong among the
+    /// samples of the picture's rows, `raw`: from column `x` on.
+    fn put(&self, plane: usize, x: usize, (rows, cols): (usize, usize), buf: &[u8], raw: &mut [u8]) {
+        let (w, spp, pspp, size) = (self.width as usize, self.model.spp, self.spec.spp, self.spec.dtype.size);
+        let cc = cols.min(w.saturating_sub(x));
+        for row in 0..rows {
+            let src = &buf[row * cols * pspp * size..];
+            let dst = &mut raw[row * w * spp * size..(row + 1) * w * spp * size];
+            if pspp == spp {
+                let at = x * spp * size;
+                dst[at..at + cc * spp * size].copy_from_slice(&src[..cc * spp * size]);
+            } else {
+                for c in 0..cc {
+                    let at = ((x + c) * spp + plane) * size;
+                    dst[at..at + size].copy_from_slice(&src[c * size..(c + 1) * size]);
+                }
+            }
+        }
     }
 
     /// What a decoded piece from row `row` on comes to: its warning, and
@@ -902,9 +1018,8 @@ impl VipsTiff {
         scratch: &mut Vec<u8>,
         said: &mut Said,
     ) -> Result<(), Failed> {
-        let (w, h) = (self.width as usize, self.height as usize);
+        let h = self.height as usize;
         let size = self.spec.dtype.size;
-        let spp = self.model.spp;
         let pspp = self.spec.spp;
         for plane in 0..self.planes {
             for tx in 0..self.across as usize {
@@ -918,27 +1033,16 @@ impl VipsTiff {
                     self.piece(pieces, i, shape, plane, &mut raw[..n], scratch, said)?;
                     continue;
                 }
+                if said.cancel.is_some_and(|c| c.load(Ordering::Relaxed) != 0) {
+                    return Ok(()); // (Who asked for the rows sees it too.)
+                }
                 if !room(buf, n) {
                     return Err(Failed::Memory);
                 }
                 let buf = &mut buf[..n];
                 self.piece(pieces, i, shape, plane, buf, scratch, said)?;
                 // Into the chunk's rows (as `whole::piece_into`).
-                let clip_rows = rows.min(h - y as usize);
-                let cc = cols.min(w.saturating_sub(x as usize));
-                for row in 0..clip_rows {
-                    let src = &buf[row * cols * pspp * size..];
-                    let dst = &mut raw[row * w * spp * size..(row + 1) * w * spp * size];
-                    if pspp == spp {
-                        let at = x as usize * spp * size;
-                        dst[at..at + cc * spp * size].copy_from_slice(&src[..cc * spp * size]);
-                    } else {
-                        for c in 0..cc {
-                            let at = ((x as usize + c) * spp + plane) * size;
-                            dst[at..at + size].copy_from_slice(&src[c * size..(c + 1) * size]);
-                        }
-                    }
-                }
+                self.put(plane, x as usize, (rows.min(h - y as usize), cols), buf, raw);
             }
         }
         Ok(())
@@ -963,6 +1067,11 @@ impl VipsTiff {
         let before = if plane > 0 { Some(y) } else { (y > 0).then(|| y.saturating_sub(self.seg_h)) };
         let (at, count) = match self.stored.piece(i, before, &mut said.lines) {
             Ok(place) => place,
+            // (Left out, as GDAL does it: black.)
+            Err(_) if matches!(self.model.colours, Colours::Whole(_)) && self.stored.left_out(i) => {
+                buf.fill(0);
+                return Ok(());
+            }
             Err(_) if self.tiled && self.jpeg.is_some() => return Err(words("unable to fetch from region".into())),
             Err(_) if self.tiled => {
                 // `TIFFReadTile` clears the buffer.
@@ -1018,6 +1127,14 @@ impl VipsTiff {
         let decoded = spec.decode_by(data, rows, cols, scratch, buf, |data, out| spec.codec_decode(data, (rows, cols), out, &mut warn, cancel, workers));
         let (got, want) = decoded.map_err(|e| if e == tiff_jpeg::NO_ROOM { e } else { libtiff_words(codec, &e, row) })?;
         self.heard(warn, got, want, row, said)
+    }
+
+    /// `row`, of samples that nobody needs afterwards.
+    fn line(&self, src: &mut [u8], dst: &mut [u8]) {
+        match &self.model.colours {
+            Colours::Whole(lines) => lines.row(src, dst),
+            _ => self.row(src, dst),
+        }
     }
 
     /// One row of decoded samples to 8-bit RGB.
@@ -1103,8 +1220,8 @@ fn to_rgb(m: &Model, size: usize, src: &[u8], dst: &mut [u8]) {
                     *ck = sample(px, k);
                 }
             }
-            // (`row` and `decode` have these.)
-            Colours::Inks(_) | Colours::Multiband | Colours::NoPage(_) | Colours::Lab(_) => {}
+            // (`line`, `row` and `decode` have these.)
+            Colours::Inks(_) | Colours::Multiband | Colours::NoPage(_) | Colours::Lab(_) | Colours::Whole(_) => {}
             Colours::Palette { table, n, .. } => {
                 let at = (sample(px, 0) as usize).min(n - 1);
                 for (k, ck) in c.iter_mut().enumerate() {

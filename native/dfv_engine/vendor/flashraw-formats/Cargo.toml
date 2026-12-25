@@ -1,8 +1,8 @@
 # Vendored by Deep Field Viewer (dfv_engine) from crates.io flashraw-formats 0.7.0
 # (git b589404090c992b051dc314d5cbe638a2c177187, crates/flashraw-formats), the
 # normalised manifest as published. The workspace's [patch.crates-io] puts it in
-# the place of the published one; the other flashraw crates are the published
-# ones. Changes, each marked "DFV CHANGE" in the source:
+# the place of the published one; of the other flashraw crates only flashraw
+# itself is vendored too. Changes, each marked "DFV CHANGE" in the source:
 #   - src/canon/levels.rs (new), src/canon/mod.rs, src/canon/cr2.rs and
 #     src/canon/cr3/mod.rs: Canon's white level is the one the samples of the
 #     file saturate at (`levels::measured`), with the file's own values and the

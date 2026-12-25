@@ -19,10 +19,6 @@ mod job;
 /// 128)).save(f, 'WEBP', lossless=True, method=0)`.
 const BIG_WEBP: &str = "524946461e000000574542505650384c110000002ffebfff1f07508a2ad4a3808188e87f0000";
 
-/// imaging.ImageStore.open(big.webp, ram=...) raises TooBig with this text
-/// (ram 500e6 and 1.5e9; libvips 8.18), before any pixel is decoded.
-const PYTHON_UNPACKED: &str = "This picture is 16,383 x 16,383 px, and its kind of file has to be unpacked whole to be read, which takes about 2.0 GB of memory";
-
 fn unhex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
 }
@@ -53,16 +49,18 @@ fn a_tiny_file_asking_for_a_huge_picture_is_refused_before_its_decode() {
     let gif = file("big.gif", &big_gif());
     assert_eq!(fs::metadata(&webp).unwrap().len(), 38);
 
-    // Python: TooBig. The engine: TooBig too, in words that are the last.
+    // Python: TooBig, up to 4 GB and more: it unpacks 8 bytes a pixel. The engine holds
+    // the picture itself, 3 (P6-F20b, 2026-12-25), and refuses in words that are the last
+    // where that doesn't fit.
     for ram in [500_000_000, 1_500_000_000] {
         let e = Store::open(&webp, Budget { ram, workers: 4 }).err().expect("opened");
         assert_eq!(e.kind, ErrorKind::TooBig, "ram {ram}: {e:?}");
         assert!(e.final_, "ram {ram}: {e:?}");
     }
-    // Room for the levels but not for libvips' unpacked copy beside them.
-    let e = Store::open(&webp, Budget { ram: 4_000_000_000, workers: 4 }).err().expect("opened");
-    assert_eq!(e.kind, ErrorKind::TooBig, "{e:?}");
-    assert!(e.reason.starts_with(PYTHON_UNPACKED), "{e:?}");
+    for ram in [2_000_000_000, 4_000_000_000] {
+        let store = Store::open(&webp, Budget { ram, workers: 4 }).unwrap();
+        assert_eq!((store.header().width, store.header().height), (16383, 16383));
+    }
 
     // A GIF of the same kind: an error of some kind, never a panic or abort.
     for ram in [500_000_000, 4_000_000_000, 64 << 30] {

@@ -6,11 +6,18 @@
 #   [[library]]     how each linked C or C++ library is listed, and which of its files are printed
 #   [[ported]]      code or data taken over into our own files
 #   [[not_ported]]  our files whose comments only sound like it (names), or that do what another program is seen to do (seen)
-#   [[runtime]]     what the C and C++ compilers add
+#   [[runtime]]     what the C and C++ compilers add, and the packages themselves (met: how a copyleft licence's demands are met)
 #   [[kind]]        what each less usual licence asks, and how that is met
 #   [[open]]        what must be settled before a release: printed by every run, an error with --release
 
 # --- Crates without a text ---------------------------------------------------------------------------------------------
+
+[[text]]
+crates = ["alloc-stdlib"]
+licence = "BSD-3-Clause"
+file = "brotli.txt"
+from = "BSD-3-Clause, from LICENSE of alloc-no-stdlib 2.0.4"
+why = "The text is that of the other package of the same project (github.com/dropbox/rust-alloc-no-stdlib), whose licence is the same."
 
 [[text]]
 crates = ["zune-core", "zune-inflate", "zune-jpeg"]
@@ -73,6 +80,56 @@ why = "The packages hold no licence file; their files point to LICENSE-MIT of th
 # tiny-skia 0.12.0 and miniz_oxide 0.8.9, libavif from Pillow's too. lyon, wide, xorshift, libxcb-cursor and the MinGW-w64
 # runtime (with gdtoa) come from their projects' own pages, fetched on 2026-12-22 with the user's yes. chromium is from the
 # LICENSES.chromium.html that VS Code brings, with the years of AccessKit's files; kurbo from the crate kurbo 0.13.2.
+
+[[looked_at]]
+crate = "ab_glyph_rasterizer"
+words = ["from *font-rs*", "from *stb_truetype*"]
+part = "font-rs, by Google"
+licence = "Apache-2.0"
+say = "Changed: how it fills the outline of a letter is from it. Copyright 2015 Google Inc. Its cubic curves are after stb_truetype, by Sean Barrett, which is in the public domain."
+texts = ["apache-2.0.txt"]
+
+[[looked_at]]
+crate = "hayro-interpret"
+words = ["from *pdf.js*"]
+part = "pdf.js, by the Mozilla Foundation"
+licence = "Apache-2.0"
+say = "Changed: how the colour space CalRGB is read (src/color/cal_rgb.rs) was ported to Rust from it."
+texts = ["apache-2.0.txt"]
+
+[[looked_at]]
+crate = "hayro-syntax"
+words = ["from *pdf.js*"]
+part = "pdf.js, by the Mozilla Foundation"
+licence = "Apache-2.0"
+say = "Changed: how files with a password are read (src/crypto) was ported to Rust from it."
+texts = ["apache-2.0.txt"]
+
+[[looked_at]]
+crate = "hayro-syntax"
+words = ["from *image-png*", "from *stb*"]
+part = "png, by the developers of image-rs"
+licence = "Apache-2.0"
+say = "The filters of PNG (src/filter/png) are from it. Its licence is MIT or Apache-2.0; the Paeth filter in it is after stb_image, by Sean Barrett, which is in the public domain."
+texts = ["apache-2.0.txt"]
+
+[[looked_at]]
+crate = "hayro-*"
+words = ["file assets/*.icc"]
+say = "The colour profiles CGATS001Compat-v2-micro and ProPhoto-v2-micro are from Compact ICC Profiles by Clinton Ingram (github.com/saucecontrol/Compact-ICC-Profiles), LAB was made for it with Little CMS: all in the public domain (CC0-1.0), as its assets/README.md says."
+
+[[looked_at]]
+crate = "vello_common"
+words = ["from *tiny-skia*"]
+part = "tiny-skia, and Skia, by Google"
+licence = "BSD-3-Clause"
+say = "How a gradient between two circles is computed is from it."
+texts = ["skia.txt"]
+
+[[looked_at]]
+crate = "vello_cpu"
+words = ["from *raph/blurrr*"]
+why = "By Raph Levien, of Vello's own authors, given with it under its licence."
 
 [[looked_at]]
 crate = "accesskit*"
@@ -1088,6 +1145,16 @@ page = "https://libcxx.llvm.org"
 use = "What libjxl and Highway take from the headers of the C++ library. The library itself is the system's and not in the package."
 texts = ["apache-2.0.txt", "llvm-exception.txt"]
 
+[[runtime]]
+name = "AppImage runtime"
+version = "20251108"
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+licence = "MIT AND LGPL-2.1-only AND BSD-2-Clause AND BSD-3-Clause AND Zlib"
+page = "https://github.com/AppImage/type2-runtime"
+use = "Only in the AppImage, not in the .tar.gz: the small program at its start that makes the rest of the file readable and starts Deep Field Viewer. It is the AppImage project's own, unchanged, and holds libfuse 3.15.0 with one change by that project (LGPL 2.1, by Miklos Szeredi, Nikolaus Rath and others), squashfuse 0.5.2 (BSD, two clauses), Zstandard (BSD, three clauses), zlib, mimalloc and musl (MIT, with parts by others under like terms, as its file COPYRIGHT lists them)."
+met = "Deep Field Viewer is a program of its own in the file system behind it and shares no code with it. The source of all of it, the change to libfuse and the scripts that build it are at the page above under the tag 20251108; whoever builds it with another libfuse puts it before the file system that --appimage-offset points to."
+texts = ["appimage-runtime.txt", "lgpl-2.1.txt", "squashfuse.txt", "zstd.txt", "zlib.txt"]
+
 # --- The less usual licences ------------------------------------------------------------------------------------------------
 
 [[kind]]
@@ -1171,6 +1238,11 @@ asks = "that the part under it stays under it, that its text and holders are nam
 met = "the text is here; how the rest is met stands in the entry of each part."
 
 [[kind]]
+licence = "LGPL-2.1-only"
+asks = "what LGPL-2.1-or-later asks."
+met = "the text is here; how the rest is met stands in the entry of each part."
+
+[[kind]]
 licence = "MPL-2.0"
 asks = "that whoever has the program is told where the source of the files under it is, and that those files stay under it."
 met = "how stands in the entry of each part."
@@ -1179,6 +1251,9 @@ met = "how stands in the entry of each part."
 
 [[open]]
 what = "flashraw's source is compared once more with LibRaw's and RawSpeed's before the release, as its versions before 0.3.0 followed LGPL code closely (section 5.2, rule 9), and the outcome is written down beside these texts. Neither source is on this PC. Its camera table (flashraw-camera-db, data/cameras.json) belongs to that: its README says that values no picture file could confirm \"are kept as stored\", and not where they come from."
+
+[[open]]
+what = "appimage-runtime.txt, squashfuse.txt and zstd.txt in notices/texts hold the holders and licences that the projects' own pages named on 2026-12-25, with the standard wordings: their files were read, not fetched. Compare them with LICENSE of AppImage/type2-runtime (20251108), squashfuse 0.5.2, zstd and mimalloc, and musl's COPYRIGHT, once they may be downloaded."
 
 [[open]]
 file = "dfv_engine/src/rare/legacy/xpm.rs"

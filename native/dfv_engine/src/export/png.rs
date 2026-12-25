@@ -196,6 +196,21 @@ pub(super) fn write_rich_told(
     .map_err(|stop| refused(stop, cancel))
 }
 
+/// A frame of an animation (`anim`) as a PNG file in memory, made on this thread:
+/// `picture` has 8 bits.
+pub(super) fn in_memory(picture: &Picture, icc: Option<&[u8]>, ppi: f64, cancel: &AtomicI32) -> Result<Vec<u8>, Refusal> {
+    let mut out = crate::room::Written::default();
+    let Samples::U8(px) = &picture.samples else { return Err(Refusal::Words(Error::internal("PNG: a frame of 8 bits"))) };
+    let (w, h, icc, effort) = (picture.width, picture.height, icc.filter(|p| !p.is_empty()), PNG_EFFORT as i32);
+    if picture.alpha {
+        api::png_write_rich(&mut out, PngPixels::Rgba8(px), w as usize * 4, w, h, icc, ppi, FILTER, CODEC, effort, 0, 1, cancel)
+    } else {
+        api::png_write(&mut out, px, w as usize * 3, w, h, icc, ppi, FILTER, CODEC, effort, 0, 1, cancel)
+    }
+    .map_err(|e| refusal(e, cancel))?;
+    Ok(out.bytes)
+}
+
 fn pool_threads(threads: usize) -> i32 {
     threads.clamp(1, i32::MAX as usize) as i32
 }

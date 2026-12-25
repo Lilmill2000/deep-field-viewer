@@ -85,6 +85,36 @@ fn a_frame_may_begin_within_a_word() {
     assert!(frame.rows() == &whole[61 * 3..]);
 }
 
+/// A JPEG-LS in a DICOM gives the numbers of the plain one, a near one those within
+/// its NEAR, and of several frames each its own.
+#[test]
+fn a_dicom_with_jpeg_ls_is_the_plain_one() {
+    let open = |name: &str, page| {
+        let store = Store::open_how(&folder().join(name), PLENTY, How { page, ..How::default() }).unwrap_or_else(|e| panic!("{name}: {e}"));
+        store.load_frame().unwrap_or_else(|e| panic!("{name}: {e}")).0.rows().to_vec()
+    };
+    for (packed, plain, near) in [
+        ("dicom_jls.dcm", "dicom_window.dcm", 0),
+        ("dicom_jls_signed.dcm", "dicom_signed.dcm", 0),
+        ("dicom_jls_signed12.dcm", "dicom_signed.dcm", 0),
+        ("dicom_jls_16.dcm", "dicom_none.dcm", 0),
+        ("dicom_jls_8.dcm", "dicom_8.dcm", 0),
+        ("dicom_jls_rgb.dcm", "dicom_rgb.dcm", 0),
+        ("dicom_jls_rgb16.dcm", "dicom_rgb16.dcm", 0),
+        ("dicom_jls_ybr.dcm", "dicom_ybr.dcm", 0),
+        ("dicom_jls_near8.dcm", "dicom_8.dcm", 3),
+        ("dicom_jls_near_rgb.dcm", "dicom_rgb.dcm", 2),
+        // (Its 12 bits go through a window 600 wide: 5 of them are 2.1 of 255.)
+        ("dicom_jls_near.dcm", "dicom_window.dcm", 3),
+    ] {
+        let worst = open(packed, 0).iter().zip(&open(plain, 0)).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(worst <= Some(near) && (near == 0 || worst > Some(0)), "{packed}: {worst:?} off");
+    }
+    for page in 0..3 {
+        assert!(open("dicom_jls_frames.dcm", page) == open("dicom_frames.dcm", page), "frame {page}");
+    }
+}
+
 /// Every other file of the fixture folder and the folders in it, by its own name.
 #[test]
 fn no_other_file_is_taken_for_one_of_these() {
@@ -169,9 +199,10 @@ fn damaged_child() {
     job.set(Some(LIMIT));
     let path = std::env::temp_dir().join(format!("dfv-more-{}", std::process::id()));
     let files = files();
-    for kind in kinds() {
-        let sound: Vec<(&str, Vec<u8>)> = files.iter().filter(|(_, f)| self::kind(f) == kind).map(|(n, _)| (ending(n), fs::read(folder().join(n)).unwrap())).collect();
-        let (mut dice, mut worst, mut counts) = (Dice(0x9E37_79B9 + kind as u64), Duration::ZERO, BTreeMap::new());
+    // (Those with a JPEG-LS once more by themselves: it is read here alone.)
+    for (kind, named) in kinds().map(|k| (k, "")).chain([(Kind::Dicom, "_jls")]) {
+        let sound: Vec<(&str, Vec<u8>)> = files.iter().filter(|(n, f)| self::kind(f) == kind && n.contains(named)).map(|(n, _)| (ending(n), fs::read(folder().join(n)).unwrap())).collect();
+        let (mut dice, mut worst, mut counts) = (Dice(0x9E37_79B9 + (kind as u64 | (named.len() as u64) << 8)), Duration::ZERO, BTreeMap::new());
         for i in 0..2000 {
             let (ending, sound) = &sound[i % sound.len()];
             let mut data = sound.clone();
@@ -201,7 +232,7 @@ fn damaged_child() {
             }
             *counts.entry(tried(&data, &path.with_extension(ending), i % 10 == 0, &mut worst)).or_insert(0) += 1;
         }
-        println!("{kind:?}: {counts:?}, the slowest {worst:?}, {} MB at the most so far", job::peak() >> 20);
+        println!("{kind:?}{named}: {counts:?}, the slowest {worst:?}, {} MB at the most so far", job::peak() >> 20);
         assert!(worst < Duration::from_secs(1), "{kind:?}: {worst:?}");
         assert!(counts.len() > 1, "{kind:?}: {counts:?}");
     }
@@ -266,7 +297,8 @@ fn hostile() -> Vec<(&'static str, &'static str, Vec<u8>, &'static str)> {
         ("IFF: a size without rows", "iff", with("iff_8.iff", 20, &[0xFF; 4]), "words"),
         ("XCF: a size without layers", "xcf", with("xcf_rle.xcf", 14, &[0, 0, 200, 0, 0, 0, 200, 0]), "words"),
         ("XCF: one tile everywhere", "xcf", one_tile_everywhere(), "words"),
-        ("DICOM: a size without a picture", "dcm", dicom_of_nothing(), "words"),
+        ("DICOM: a size without a picture", "dcm", dicom_of_nothing(b"70", b"\xFF\xD8"), "words"),
+        ("DICOM: a size without a JPEG-LS", "dcm", dicom_of_nothing(b"80", b"\xFF\xD8\xFF\xF7\0\x0B\x10\xEA\x60\xEA\x60\x01\x01\x11\0\xFF\xDA\0\x08\x01\x01\0\0\0\0\0"), "words"),
         ("PICT: a size without pictures", "pict", with("pict_32.pict", 518, &[0x7F, 0xFF, 0x7F, 0xFF]), "words"),
     ]
 }
@@ -294,14 +326,15 @@ fn one_tile_everywhere() -> Vec<u8> {
     xcf
 }
 
-/// 60,000 x 60,000 pixels in a JPEG of two bytes.
-fn dicom_of_nothing() -> Vec<u8> {
-    let mut data = [&[0; 128][..], b"DICM\x02\0\x10\0UI\x16\x001.2.840.10008.1.2.4.70"].concat();
+/// 60,000 x 60,000 pixels in a `file` of a few bytes, packed in the way 1.2.840.10008.1.2.4.`way`.
+fn dicom_of_nothing(way: &[u8], file: &[u8]) -> Vec<u8> {
+    let mut data = [&[0; 128][..], b"DICM\x02\0\x10\0UI\x16\x001.2.840.10008.1.2.4.", way].concat();
     for (tag, value) in [(0x02u8, 1u16), (0x10, 60000), (0x11, 60000)] {
         data.extend([&[0x28, 0, tag, 0], &b"US\x02\0"[..], &value.to_le_bytes()].concat());
     }
     data.extend(b"\x28\0\x04\0CS\x0C\0MONOCHROME2 \x28\0\0\x01US\x02\0\x10\0\x28\0\x01\x01US\x02\0\x10\0");
-    data.extend(b"\xE0\x7F\x10\0OB\0\0\xFF\xFF\xFF\xFF\xFE\xFF\0\xE0\0\0\0\0\xFE\xFF\0\xE0\x02\0\0\0\xFF\xD8");
+    data.extend(b"\xE0\x7F\x10\0OB\0\0\xFF\xFF\xFF\xFF\xFE\xFF\0\xE0\0\0\0\0\xFE\xFF\0\xE0");
+    data.extend([&(file.len() as u32).to_le_bytes(), file].concat());
     data
 }
 
