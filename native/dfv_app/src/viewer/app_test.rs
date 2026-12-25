@@ -92,11 +92,8 @@ impl App {
                     .put("open_error", opt_str(self.open_error.as_deref()))
                     .put(
                         "loading",
-                        // A RAW preview's picture is still coming (its real decode, §12b).
-                        self.picture
-                            .as_ref()
-                            .is_some_and(|p| self.loaded.is_none() || (p.raw == opener::Raw::Preview && !p.real_failed))
-                            .to_string(),
+                        // (Or a RAW's real decode is still to come, §12b.)
+                        self.picture.as_ref().is_some_and(|p| self.loaded.is_none() || p.real_comes()).to_string(),
                     )
                     .put("zoom", num(self.view.zoom))
                     .put("cx", num(self.view.cx))
@@ -202,6 +199,7 @@ impl App {
                 let n = self.opener.counts();
                 let mut op = Obj::new();
                 op.put("opens", n.opens.to_string())
+                    .put("reals", n.reals.to_string())
                     .put("made", n.made.to_string())
                     .put("most_at_once", n.most.to_string())
                     .put("problems", str_list(n.problems.iter().map(|s| s.as_str())))
@@ -274,9 +272,7 @@ impl App {
                 };
                 o.put("preview_tag", self.chrome.texts.chip.to_string())
                     .put("raw", js(raw))
-                    .put("real_asked", self.picture.as_ref().is_some_and(|p| p.real_asked).to_string())
-
-                    .put("handoff", self.handoff_json());
+                    .put("real_asked", self.picture.as_ref().is_some_and(|p| p.real_asked).to_string());
                 // Full screen, Remote Desktop, DPI changes (P3-7).
                 let b = &self.bar;
                 let items: Vec<String> = b
@@ -434,7 +430,6 @@ impl App {
                 self.open_path(PathBuf::from(path), t);
                 "{\"ok\":true}".into()
             }
-            Op::Section { make } => self.section_json(*make),
             Op::Memory => self.memory_json(),
             Op::Modifiers { ctrl } => {
                 self.ctrl_override = *ctrl;
@@ -537,10 +532,6 @@ impl App {
                 let all: Vec<String> = self.tools.open.iter().filter_map(|o| o.tool.stands()).collect();
                 format!("{{\"tools\":[{}]}}", all.join(","))
             }
-            Op::Attach { crop } => {
-                let act = if *crop { words::Act::Crop } else { words::Act::SaveAs };
-                format!("{{\"ok\":{}}}", self.request_tool(act))
-            }
             Op::Dump { overlay } => {
                 self.compose();
                 let overlays = if *overlay { self.overlays() } else { Vec::new() };
@@ -572,7 +563,7 @@ impl App {
 
     /// What each owner holds now, bytes (P4-1, PHASE4_DESIGN 3.1). `private`:
     /// whether its bytes are the process's own (counted in private bytes):
-    /// the section's pages, and the back buffers (GDI DIB sections), are not.
+    /// the back buffers (GDI DIB sections) are not.
     fn owners(&self) -> Vec<(String, u64, bool)> {
         let mut v: Vec<(String, u64, bool)> = Vec::new();
         if let Some(p) = &self.picture {
@@ -586,10 +577,6 @@ impl App {
                     v.push((format!("level{}", k + top), l.level_bytes(k), true));
                 }
             }
-            // The hand-off's section (a copy of the frame and levels; P4-6:
-            // made only when a hand-off is asked for), or the one the tools have.
-            let sec = p.section.as_ref().or(self.handoff.as_ref().and_then(|c| c.section.as_ref()));
-            v.push(("section".into(), sec.map_or(0, |s| s.size()), false));
             // The engine plan's figure for its working memory (not measured).
             v.push(("decoder_scratch_planned".into(), u64::try_from(p.store.scratch()).unwrap_or(u64::MAX), true));
         }
@@ -633,7 +620,7 @@ impl App {
             }
             owners.push(format!("{}:{}", crate::json::str(&name), item(now, peak, private)));
         }
-        // The cache's pictures: memory of their own (P4-6: never in sections).
+        // The cache's pictures: memory of their own.
         let r = self.cache.report();
         own_private += r.bytes;
         own_all += r.bytes;
@@ -645,8 +632,6 @@ impl App {
         let (faults, private, ws, peak_ws, peak_private) = steps::memory();
         let mut o = Obj::new();
         o.put("owners", format!("{{{}}}", owners.join(",")))
-            // (P4-6: never; the section is a copy made at a hand-off.)
-            .put("frame_in_section", "false".to_string())
             // (P4-8: level 0 is the file's mapping, PHASE4_DESIGN 6.1.)
             .put("frame_view", self.picture.as_ref().is_some_and(|p| p.frame.is_view()).to_string())
             .put("private", private.to_string())

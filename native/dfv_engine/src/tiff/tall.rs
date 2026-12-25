@@ -151,8 +151,9 @@ impl Tall {
         run_tasks(bands.len(), workers, cancel, |b| {
             let mut out = bands[b].lock().unwrap_or_else(|p| p.into_inner());
             for (y, (from, to)) in all[b * band * row..].chunks_exact(row).zip(out.chunks_exact_mut(w * 3)).enumerate() {
-                if p.counts[(b * band + y) / p.seg_h as usize] == 0 {
-                    to.fill(0); // (A hole: black, whatever a sample of 0 is.)
+                let i = (b * band + y) / p.seg_h as usize;
+                if p.counts[i] == 0 {
+                    to.fill(p.blank(i, &convert));
                 } else {
                     convert.row(from, to, w);
                 }
@@ -414,7 +415,7 @@ impl Whole for Tall {
         run_tasks(parts.len(), strips, cancel, |i| {
             let mut out = parts[i].lock().unwrap_or_else(|p| p.into_inner());
             if p.left_out(i) {
-                out.fill(0);
+                out.fill(p.blank(i, convert));
                 done.add(i, out.len() / (w * 3));
                 return Ok(());
             }
@@ -498,7 +499,7 @@ impl Fill for InTurn {
             let until = y1.min(top + height as u32);
             if p.left_out(i) {
                 for y in y..until {
-                    rows[(y - y0) as usize * stride..][..w * 3].fill(self.convert.nothing());
+                    rows[(y - y0) as usize * stride..][..w * 3].fill(p.blank(i, &self.convert));
                 }
                 y = until;
                 continue;

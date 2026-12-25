@@ -182,7 +182,7 @@ fn every_drawing_is_the_one_resvg_draws() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Each drawing in each format there is, opened again (a PDF isn't yet).
+/// Each drawing in each format there is, opened again (a PDF and a WBMP aren't yet).
 #[test]
 fn every_drawing_is_saved_in_every_format() {
     let _text = TEXT.lock().unwrap_or_else(PoisonError::into_inner);
@@ -209,9 +209,9 @@ fn every_drawing_is_saved_in_every_format() {
                     }
                     Err(e) => panic!("{} to {}: {e:?}", file.display(), fmt.key),
                 }
-                if fmt.key != "pdf" {
+                if !matches!(fmt.key, "pdf" | "wbmp") {
                     let saved = Store::open(&out, PLENTY).unwrap_or_else(|e| panic!("{} to {}: {e:?}", file.display(), fmt.key));
-                    let wants = if fmt.key == "ico" { (saved.header().width, saved.header().width) } else { (w, h) };
+                    let wants = if matches!(fmt.key, "ico" | "cur" | "icns") { (saved.header().width, saved.header().width) } else { (w, h) };
                     assert_eq!((saved.header().width, saved.header().height), wants, "{} to {}", file.display(), fmt.key);
                 }
                 done.fetch_add(1, Ordering::Relaxed);
@@ -234,7 +234,8 @@ fn a_picture_keeps_what_is_clear() {
         let how = How { size: Some((400, 300)), ..How::default() };
         let here = svg::picture(&file, how, PLENTY, &AtomicI32::new(0)).unwrap();
         let read = |file: &Path| rich::read::read(file, Kind::Svg, how, false, PLENTY, &AtomicI32::new(0)).unwrap();
-        assert!(read(&file).is_none_or(|read| read == here));
+        let same = read(&file).unwrap();
+        assert!(!same.alpha || same == here);
         assert_eq!((here.width, here.height, here.alpha), (400, 300, true));
         let Samples::U8(here) = &here.samples else { panic!() };
         for (p, q) in here.chunks_exact(4).zip(there.pixels()) {
@@ -242,9 +243,55 @@ fn a_picture_keeps_what_is_clear() {
             let q = [q.red(), q.green(), q.blue(), q.alpha()];
             assert!(p[3] == q[3] && (0..3).all(|i| p[i].abs_diff(q[i]) <= 1), "{}: {p:?} {q:?}", drawing.0);
         }
-        // The plain road does for what covers the page.
+        // What covers the page has no opacity.
         let rect = |width| drawings::svg(40, 30, &format!("<rect width=\"{width}\" height=\"30\"/>")).into_bytes();
-        assert!(read(&written(&dir, &("some", rect(20)))).is_some() && read(&written(&dir, &("all", rect(40)))).is_none());
+        let [some, all] = [("some", 20), ("all", 40)].map(|(name, wide)| read(&written(&dir, &(name, rect(wide)))).unwrap());
+        assert!(some.alpha && !all.alpha && all.samples.len() == 400 * 300 * 3);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A drawing is saved with what can be seen through where the format can, and
+/// where it can't that is said, but not of one that covers all of it.
+#[test]
+fn a_saved_drawing_keeps_what_is_clear() {
+    use dfv_engine::export::{formats, keeps_line, Lost, Road};
+    let dir = folder("saved-clear");
+    let body = |wide| format!("<rect width=\"{wide}\" height=\"30\" fill=\"#c03020\"/><circle cx=\"30\" cy=\"15\" r=\"9\" fill=\"#2040a0\" opacity=\".5\"/>");
+    let none = AtomicI32::new(0);
+    for (name, wide, clear) in [("some", 20, true), ("all", 40, false)] {
+        let file = written(&dir, &(name, drawings::svg(40, 30, &body(wide)).into_bytes()));
+        let how = How { size: Some((400, 300)), ..How::default() };
+        let picture = svg::picture(&file, how, PLENTY, &none).unwrap();
+        let Samples::U8(want) = &picture.samples else { panic!() };
+        for key in ["png", "tiff", "tga", "jpeg"] {
+            let fmt = formats::save(key).unwrap();
+            let out = dir.join(format!("{name}.{key}"));
+            let store = Arc::new(Store::open_to_save(&file, PLENTY, how).unwrap());
+            // (Before it is drawn nobody knows.)
+            assert_eq!(keeps_line(store.header(), fmt, false).is_some(), key == "jpeg");
+            let saved = export::save(&store, &Request::new(fmt), &out, &none).unwrap();
+            assert_eq!(saved.phases.road == Road::Rich, key != "jpeg", "{name} {key}");
+            assert_eq!(saved.lost.contains(&Lost::Transparency), key == "jpeg" && clear, "{name} {key}");
+            assert_eq!(keeps_line(store.header(), fmt, false).is_some(), key == "jpeg" && clear);
+            if key == "jpeg" {
+                continue;
+            }
+            let back = Store::open_to_save(&out, PLENTY, How::default()).unwrap();
+            assert_eq!(back.header().alpha, clear, "{name} {key}");
+            if clear && key != "tga" {
+                let kind = back.header().kind;
+                let back = rich::read::read(&out, kind, How::default(), false, PLENTY, &none).unwrap().unwrap();
+                assert!(back == picture, "{name} {key}");
+            } else {
+                let on_white = Store::open(&out, PLENTY).unwrap().load_frame().unwrap().0.into_vec();
+                let off = on_white.chunks_exact(3).zip(want.chunks_exact(4)).map(|(p, q)| {
+                    let on = |c: u8| (c as f64 * q[3] as f64 + 255.0 * (255 - q[3]) as f64) / 255.0;
+                    (0..3).map(|i| (p[i] as f64 - on(q[i])).abs()).fold(0.0, f64::max)
+                });
+                assert!(off.fold(0.0, f64::max) <= 1.0, "{name} {key}");
+            }
+        }
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -697,8 +744,10 @@ fn many_tiles_and_pictures_child() {
 }
 
 /// With less and less memory in the PC a drawing is whole or refused in words;
-/// the program goes on.
+/// the program goes on. (Its steps take what `Room::now` promised, by what the
+/// system says is free: on Linux that knows nothing of a limit on addresses.)
 #[test]
+#[cfg_attr(not(windows), ignore = "no limit there is like a full PC")]
 fn little_memory_ends_in_words() {
     child("little_memory_child");
 }

@@ -16,14 +16,14 @@
 //!   which `to_rgb8` then takes as 16-bit: `>> 8`), four channels for CMYK
 //!   (taken as RGBA by `to_rgb8`, the P5-6 review notes), and libjpeg's
 //!   warnings unsaid. One libjpeg refuses (hierarchical, two components) or
-//!   can't decode is left for later, as is one whose stream they can't
+//!   can't decode is Pillow's to try, as is one whose stream they can't
 //!   read (imagecodecs' words for those are its libraries' own).
 //! - Everything bmp.c refuses gets its words, as Python's `plain` gives
 //!   them: "bmp_info returned BMP_INVALID_HEADER (bitcount=8,
 //!   compression=0)", the two fields 0 when the refusal comes before the
 //!   header is read; then Pillow tries (`pil.rs`).
 
-use super::{check_room, fits_room, later, said, Decoded, Read, Refused, Samples};
+use super::{check_room, fits_room, said, Decoded, Read, Refused, Samples};
 use crate::budget::Budget;
 
 const RGB: u32 = 0;
@@ -78,9 +78,9 @@ pub(crate) struct Embedded {
 /// components. libjpeg-turbo itself (`jpeg/turbo.rs`, P5-7), as imagecodecs'
 /// does, reads the 12-bit, lossless and CMYK ones (the P5-6 review's
 /// fixtures), and has no hierarchical mode.
-/// None when the header walk fails or finds no frame
+/// None: baseline or progressive; or the header walk fails, or finds no frame
 /// (zune-jpeg's own check follows).
-fn jpeg_kind_for_later(stream: &[u8]) -> Option<String> {
+fn jpeg_kind_for_turbo(stream: &[u8]) -> Option<String> {
     let f = crate::jpeg::segments::read_header(stream).ok()?.frame?;
     let process = match f.sof {
         0xC0..=0xC2 => None,
@@ -108,7 +108,7 @@ fn jpeg_kind_for_later(stream: &[u8]) -> Option<String> {
 fn embedded_info(src: &[u8], offbits: u32, compression: u32, bitcount: u16) -> Result<Info, Refused> {
     let stream = &src[offbits as usize..];
     let (width, height, samples, wide) = if compression == PNG {
-        let p = dfv_core::api::png_probe(stream).map_err(|_| later("an embedded PNG whose header can't be read"))?;
+        let p = dfv_core::api::png_probe(stream).map_err(|_| said("an embedded PNG whose header can't be read"))?;
         let trns = p.has_trns != 0;
         let samples = match p.color_type {
             0 => 1 + trns as usize,
@@ -122,20 +122,20 @@ fn embedded_info(src: &[u8], offbits: u32, compression: u32, bitcount: u16) -> R
             // libjpeg's JERR_NO_SOI, as imagecodecs' JpegError gives it
             return Err(said(format!("Not a JPEG file: starts with 0x{:02x} 0x{:02x}", stream[0], stream[1])));
         }
-        if let Some(what) = jpeg_kind_for_later(stream) {
-            let (width, height, samples, wide) = turbo_info(stream).ok_or_else(|| later(format!("{what}, which libjpeg-turbo refuses")))?;
+        if let Some(what) = jpeg_kind_for_turbo(stream) {
+            let (width, height, samples, wide) = turbo_info(stream).ok_or_else(|| said(format!("{what}, which libjpeg-turbo refuses")))?;
             let mut info = embedded_info_of(width, height, samples, offbits, compression, bitcount)?;
             info.embedded = Some(Embedded { png: false, wide, turbo: true });
             return Ok(info);
         }
         let mut dec = zune_jpeg::JpegDecoder::new_with_options(zune_core::bytestream::ZCursor::new(stream), crate::jpeg::whole::options());
         dec.decode_headers()
-            .map_err(|e| later(format!("an embedded JPEG whose header zune-jpeg refuses ({})", crate::jpeg::whole::zune_words(&e))))?;
-        let (w, h) = dec.dimensions().ok_or_else(|| later("an embedded JPEG whose size zune-jpeg does not give"))?;
+            .map_err(|e| said(format!("an embedded JPEG whose header zune-jpeg refuses ({})", crate::jpeg::whole::zune_words(&e))))?;
+        let (w, h) = dec.dimensions().ok_or_else(|| said("an embedded JPEG whose size zune-jpeg does not give"))?;
         let samples = match dec.input_colorspace().map(|c| c.num_components()) {
             Some(1) => 1,
             Some(3) => 3,
-            _ => return Err(later("an embedded JPEG of other than 1 or 3 components")),
+            _ => return Err(said("an embedded JPEG of other than 1 or 3 components")),
         };
         (w, h, samples, false)
     };
@@ -147,7 +147,7 @@ fn embedded_info(src: &[u8], offbits: u32, compression: u32, bitcount: u16) -> R
 /// The `Info` of an embedded stream of this size and channels.
 fn embedded_info_of(width: usize, height: usize, samples: usize, offbits: u32, compression: u32, bitcount: u16) -> Result<Info, Refused> {
     if width == 0 || height == 0 {
-        return Err(later("an embedded stream of no pixels"));
+        return Err(said("an embedded stream of no pixels"));
     }
     Ok(Info {
         width,
@@ -196,13 +196,13 @@ pub(crate) fn turbo_layout(colorspace: i32) -> Option<crate::jpeg::turbo::Layout
 /// header said; libjpeg's warnings unsaid.
 fn turbo_decode(stream: &[u8], info: &Info) -> Read {
     use crate::jpeg::turbo::Turbo;
-    let bad = |_| later("an embedded JPEG that libjpeg-turbo does not decode");
+    let bad = |_| said("an embedded JPEG that libjpeg-turbo does not decode");
     let mut t = Turbo::new().map_err(bad)?;
     let f = t.header(stream).map_err(bad)?;
-    let layout = turbo_layout(f.colorspace).ok_or_else(|| later("an embedded JPEG of a colour space libjpeg has no name for"))?;
+    let layout = turbo_layout(f.colorspace).ok_or_else(|| said("an embedded JPEG of a colour space libjpeg has no name for"))?;
     let (w, h, c) = (info.width, info.height, layout.channels());
     if (f.width as usize, f.height as usize, c) != (w, h, info.samples) {
-        return Err(later("an embedded JPEG whose header changed"));
+        return Err(said("an embedded JPEG whose header changed"));
     }
     let samples = if f.precision <= 8 {
         let mut px = vec![0u8; w * h * c];
@@ -235,13 +235,13 @@ fn embedded_decode(src: &[u8], info: &Info, e: Embedded) -> Read {
         let never = std::sync::atomic::AtomicI32::new(0);
         let done = dfv_core::api::png_decode(stream, &mut rgb, w * 3, w as u32, h as u32, crate::PAGE, 1, 64, &never, &mut |_, _| false);
         if !matches!(done, Ok(dfv_core::api::PngDone::Clean)) {
-            return Err(later("an embedded PNG that does not decode cleanly"));
+            return Err(said("an embedded PNG that does not decode cleanly"));
         }
     } else {
         let mut dec = zune_jpeg::JpegDecoder::new_with_options(zune_core::bytestream::ZCursor::new(stream), crate::jpeg::whole::options());
-        let px = dec.decode().map_err(|_| later("an embedded JPEG that does not decode"))?;
+        let px = dec.decode().map_err(|_| said("an embedded JPEG that does not decode"))?;
         if px.len() != rgb.len() {
-            return Err(later("an embedded JPEG that does not decode"));
+            return Err(said("an embedded JPEG that does not decode"));
         }
         rgb = px;
     }
@@ -782,11 +782,11 @@ mod tests {
             (0xCF, 8, 3, Some("an embedded hierarchical JPEG (SOF15)")),
         ] {
             let jpeg = jpeg_head(sof, precision, components);
-            assert_eq!(jpeg_kind_for_later(&jpeg).as_deref(), want, "SOF {sof:02X}, {precision}-bit, {components} components");
+            assert_eq!(jpeg_kind_for_turbo(&jpeg).as_deref(), want, "SOF {sof:02X}, {precision}-bit, {components} components");
         }
         // Through bmp_info, in a BMP (BI_JPEG): libjpeg-turbo reads the
-        // header of the kinds it decodes (P5-7); one it refuses is left for
-        // later with its name.
+        // header of the kinds it decodes (P5-7); one it refuses is refused
+        // with its name.
         let jpeg = jpeg_head(0xC5, 8, 3);
         let mut f = b"BM".to_vec();
         f.extend((54 + jpeg.len() as u32).to_le_bytes());
@@ -802,7 +802,7 @@ mod tests {
         f.extend([0; 16]);
         f.extend(&jpeg);
         match info(&f) {
-            Err(Refused::Later(why)) => assert_eq!(why, "an embedded hierarchical JPEG (SOF5), which libjpeg-turbo refuses"),
+            Err(Refused::Said(why)) => assert_eq!(why, "an embedded hierarchical JPEG (SOF5), which libjpeg-turbo refuses"),
             other => panic!("{other:?}"),
         }
         let at = f.len() - jpeg.len();

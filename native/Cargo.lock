@@ -319,11 +319,14 @@ version = "0.1.0"
 dependencies = [
  "dfv_core",
  "exr",
+ "fearless_simd",
  "filtra",
  "filtra_types",
  "flashraw",
  "gif",
  "image-webp 0.2.5",
+ "jxr-core",
+ "jxr-native",
  "libc",
  "libz-rs-sys",
  "moxcms",
@@ -726,6 +729,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "j2k-core"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc87cbba1b8db392e32554cf48ca9bdb24f6d4eca6a4ee7c96515b1b022adb08"
+dependencies = [
+ "libc",
+ "thiserror 2.0.21",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "jni"
 version = "0.22.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -801,6 +815,33 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "jxr-core"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ebbbaa060c5cc23ae03b32d24aeeaf9fe2ed96da319c6f74f8454f249c29845"
+dependencies = [
+ "j2k-core",
+]
+
+[[package]]
+name = "jxr-math"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b24234c8ebcf37523036973859f2cf7cbb931a654ff1d24fcb72e30e1ff0591a"
+
+[[package]]
+name = "jxr-native"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ccef39b5547cc60b84be2082d88747f23b44b4cfeb3ebb2ad16a46ba28a0170"
+dependencies = [
+ "fearless_simd",
+ "jxr-core",
+ "jxr-math",
+ "rayon",
 ]
 
 [[package]]

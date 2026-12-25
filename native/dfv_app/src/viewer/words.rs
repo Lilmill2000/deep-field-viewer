@@ -5,8 +5,6 @@
 //! where the Python module defines it, with the Python constant itself.
 //! (The command line's strings are `crate::words`.)
 
-#![allow(dead_code)] // the hand-off, RAW and dialog strings have their callers in P3-5 to P3-11
-
 /// `APP_NAME` (28): the window title without a picture, every message box's title.
 pub const APP_NAME: &str = "Deep Field Viewer";
 
@@ -85,6 +83,7 @@ pub fn open_failed_box(name: &str, words: &str) -> String {
 
 /// A picture shown straight from its file, which another program has cut short
 /// since (Linux, macOS; new).
+#[cfg(unix)]
 pub fn cut_short(name: &str) -> String {
     format!("Another program changed {name} while it was shown: part of the picture is gone.")
 }
@@ -189,26 +188,29 @@ pub fn open_filter(patterns: &str) -> String {
 }
 pub const ALL_FILES: &str = "All files (*.*)";
 
-/// The hand-off to the Python tools (SPEED_PLAN 3.5; new).
-pub const CROP_HANDOFF: &str = "Opening the crop tool\u{2026}";
-pub const SAVE_AS_HANDOFF: &str = "Opening Save as\u{2026}";
+/// What C and Ctrl+S say over a RAW's preview (new).
 pub const CROP_WAITS_FOR_RAW: &str = "Opening the crop tool once the RAW data is in\u{2026}";
 pub const SAVE_AS_WAITS_FOR_RAW: &str = "Opening Save as once the RAW data is in\u{2026}";
-pub const TOOLS_FAILED: &str = "The crop and export tools couldn't be started.";
-pub const TOOLS_MISSING: &str = "The crop and export tools aren't installed with this copy of Deep Field Viewer.";
 
-/// A file the engine cannot read goes to the Python app (§14; new).
-pub fn fallback(name: &str) -> String {
-    format!("Opening {name} in the full viewer\u{2026}")
-}
-
-/// The RAW preview's chip, its tooltip and the status line (§12b; new).
+/// The RAW preview's chip, its tooltip and the status line while the RAW data is
+/// read (§12b; new).
 pub const RAW_CHIP: &str = "preview";
-pub const RAW_CHIP_TIP: &str =
-    "The camera's own small JPEG, shown until the RAW data is decoded. Crop and export always use the RAW data.";
+pub const RAW_CHIP_TIP: &str = "The JPEG the camera put into this RAW file. The RAW data is read when you zoom in past 100%, crop, save or export. Its colours and brightness can differ a little.";
 pub fn raw_preview_message(name: &str) -> String {
     format!("Loading {name}\u{2026}  \u{b7}  showing the camera's preview")
 }
+
+/// The Loaded line of a RAW shown by its preview (P6-V13): `how`, and the note.
+pub fn raw_preview_how(how: &str) -> String {
+    format!("the camera's preview, {how}")
+}
+pub const RAW_RESTS: &str = "  \u{b7}  zoom in past 100% for the RAW data";
+/// The same where the RAW picture is a smaller one than the preview.
+pub fn raw_is_smaller(w: u64, h: u64) -> String {
+    format!("  \u{b7}  the RAW picture has {} \u{d7} {} px", thousands(w), thousands(h))
+}
+/// The note of the RAW picture itself, once it has taken the preview's place.
+pub const RAW_DEVELOPED: &str = "  \u{b7}  RAW data: colours can differ from the camera's preview";
 
 /// Python's `{:,}`: thousands separated by commas.
 pub fn thousands(n: u64) -> String {
@@ -249,16 +251,14 @@ pub fn samples() -> Vec<(&'static str, String)> {
         ("open_title", OPEN_TITLE.into()),
         ("open_filter", open_filter("{patterns}")),
         ("all_files", ALL_FILES.into()),
-        ("crop_handoff", CROP_HANDOFF.into()),
-        ("save_as_handoff", SAVE_AS_HANDOFF.into()),
         ("crop_waits_for_raw", CROP_WAITS_FOR_RAW.into()),
         ("save_as_waits_for_raw", SAVE_AS_WAITS_FOR_RAW.into()),
-        ("tools_failed", TOOLS_FAILED.into()),
-        ("tools_missing", TOOLS_MISSING.into()),
-        ("fallback", fallback(n)),
         ("raw_chip", RAW_CHIP.into()),
         ("raw_chip_tip", RAW_CHIP_TIP.into()),
         ("raw_preview_message", raw_preview_message(n)),
+        ("raw_preview_loaded", loaded(5_184, 3_456, 0.05, &raw_preview_how("libjpeg-turbo"), RAW_RESTS)),
+        ("raw_is_smaller", raw_is_smaller(2_880, 1_920)),
+        ("raw_developed", RAW_DEVELOPED.into()),
         ("pixel_none", pixel_label(None, None, None)),
         ("pixel_at", pixel_label(Some((1234, 56)), None, None)),
         ("pixel_rgb", pixel_label(Some((1234, 56)), Some([1, 22, 255]), None)),

@@ -153,6 +153,16 @@ pub(super) fn dropped(files: Vec<PathBuf>) -> Option<Vec<PathBuf>> {
     None
 }
 
+/// Whether a picture given to the program can be opened now, which is so again after a
+/// message of `win`'s: no file is being saved, and no tool waits for an answer. (One given
+/// all the same is dropped, as in 1.1.0. On a Mac Finder gives every file to the program
+/// that runs, and it has to wait: `os/winit/system.rs`.)
+#[cfg(any(test, target_os = "macos"))]
+pub(super) fn may_open(win: Win) -> bool {
+    let tool = OPEN.with_borrow(|o| o.as_ref().is_some_and(|o| o.win == win && matches!(o.who, For::Tool(_))));
+    !tool && with_app(|a| !a.tools.busy()) == Some(true)
+}
+
 /// The window is asked to close: first the question goes, then the window is
 /// asked again, for a tool may have something to say to that.
 pub(super) fn closing() -> bool {

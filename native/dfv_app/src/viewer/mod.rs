@@ -82,8 +82,7 @@
 //! asked in between. No Windows call or type in the `app_*.rs` files and here
 //! (the test below looks).
 //!
-//! P6-V2: `handoff`, `input`, `section`, `startup` and `win32` are Windows'
-//! whole. Every other file has what it needs of Windows in blocks marked
+//! P6-V2: `input`, `startup` and `win32` are Windows' whole. Every other file has what it needs of Windows in blocks marked
 //! `cfg(windows)`, with its counterpart beside them (the test looks for that
 //! too).
 //!
@@ -111,22 +110,18 @@ mod colour;
 mod folder;
 mod fullscreen;
 #[cfg(windows)]
-mod handoff;
-#[cfg(windows)]
 mod input;
 mod lazy;
-#[cfg(not(windows))]
-mod no_handoff;
 mod opener;
 mod os;
 mod placement;
 mod taskbar;
 mod previews;
+#[cfg(test)]
+mod raw_tests;
 mod remote;
 mod region;
 mod render;
-#[cfg(windows)]
-mod section;
 mod sha1;
 #[cfg(windows)]
 mod startup;
@@ -155,9 +150,6 @@ use os::Win;
 use render::{BackBuffer, Layout, Rect};
 use trace::{Clock, Tracer};
 use view::View;
-// Python's program and the memory shared with it are Windows' only (until V13).
-#[cfg(not(windows))]
-use no_handoff::{self as handoff, self as section};
 
 #[cfg(unix)]
 pub use os::run;
@@ -276,9 +268,6 @@ struct Picture {
     /// The view and canvas of the picture's first drawing: a drawing of
     /// another that needs a level wants the levels (P4-6).
     first_look: Option<(View, Rect)>,
-    /// The named section handed to the Python tools (P4-6: made at a
-    /// hand-off, `handoff_section`; let go when the tools are done).
-    section: Option<Arc<section::Section>>,
     /// How its colours get to the screen (§11); None: as they are.
     colour: Option<Arc<colour::Screen>>,
     /// The cached preview shown under rows not loaded yet (§4.2, §6.9).
@@ -287,7 +276,15 @@ struct Picture {
     preview_asked: bool,
     /// A camera RAW's embedded preview, or its real decode (§12b).
     raw: opener::Raw,
-    /// A preview's real decode has been asked for.
+    /// Of a preview: what the file has besides. (The real decode has its preview's.)
+    sensor: opener::SensorCell,
+    /// That has been asked for.
+    look_asked: bool,
+    /// The preview stays until something needs the real decode: all is said and
+    /// done as for any picture whose load has ended.
+    at_rest: bool,
+    /// A preview's real decode is needed; and has been asked for.
+    real_wanted: bool,
     real_asked: bool,
     /// Its real decode failed: the preview stays, nothing more is coming.
     real_failed: bool,
@@ -295,6 +292,19 @@ struct Picture {
     /// been opened anew for it.
     #[cfg(unix)]
     lost: Option<bool>,
+}
+
+impl Picture {
+    /// Its load ended with rows missing or wrong.
+    fn damaged(&self) -> bool {
+        let st = self.store.status();
+        st.warning().is_some() || st.error().is_some()
+    }
+
+    /// A RAW's preview, and the real decode is to take its place as far as is known.
+    fn real_comes(&self) -> bool {
+        self.raw == opener::Raw::Preview && !self.real_failed && (self.real_wanted || !self.at_rest)
+    }
 }
 
 /// Start-up times, the same on every trace line.
@@ -500,17 +510,6 @@ struct App {
     /// (kept as the entry the other way if it may be), the path paged from,
     /// the step, and the hit's token.
     hit_after: Option<(Option<Picture>, Option<PathBuf>, i64, u64)>,
-    /// The hand-off to the Python tools or the fallback (§13, §14): the
-    /// child running, the last one's number, a tool waiting for the
-    /// picture's load (and levels), the window's move asked for (done by
-    /// `after`), and counts for the test pipe.
-    handoff: Option<handoff::Child>,
-    handoff_seq: u64,
-    tool_wait: Option<words::Act>,
-    want_move: Option<handoff::Move>,
-    handoffs_started: u32,
-    handoffs_returned: u32,
-    last_child_exit: Option<u32>,
     /// Test only (`modifiers`): Ctrl is said to be down.
     ctrl_override: bool,
 }
@@ -721,7 +720,7 @@ mod tests {
             }
         }
         whole.sort();
-        assert_eq!(whole, ["handoff.rs", "input.rs", "os/reveal.rs", "os/win.rs", "section.rs", "startup.rs", "win32.rs"]);
+        assert_eq!(whole, ["input.rs", "os/reveal.rs", "os/win.rs", "startup.rs", "win32.rs"]);
         let mut out = Vec::new();
         for (name, lines) in all.iter().filter(|(n, _)| !whole.contains(n)) {
             let only_windows = marked(lines);

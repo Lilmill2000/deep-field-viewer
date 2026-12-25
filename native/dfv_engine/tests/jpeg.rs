@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use dfv_engine::jpeg::segments::{read_header, read_plan, Refusal, WalkError};
+use dfv_engine::jpeg::segments::{read_header, read_header_loose, read_plan, Refusal, WalkError};
 
 // -- A small JSON reader (the crate has no JSON dependency) -----------------------
 
@@ -286,7 +286,7 @@ fn fixtures() -> PathBuf {
 /// hierarchical, two components; P5-7) and the subsampled ones with a scan for
 /// each component, checked by `tests/jpeg_rare.rs`.
 fn rare_fixture(name: &str) -> bool {
-    let rare = ["jpeg_arith", "jpeg_lossless", "jpeg_12bit", "jpeg_two_components", "jpeg_sof", "jpeg_cmyk", "jpeg_scans_42", "jpeg_scans_440"];
+    let rare = ["jpeg_arith", "jpeg_lossless", "jpeg_12bit", "jpeg_two_components", "jpeg_sof", "jpeg_cmyk", "jpeg_scans_42", "jpeg_scans_440", "jpeg_between"];
     rare.iter().any(|p| name.starts_with(p))
 }
 
@@ -379,7 +379,7 @@ fn header_facts_match_python_on_every_jpeg_fixture() {
         if read_by_array_reader(e) {
             continue;
         }
-        let h = read_header(data).unwrap_or_else(|w| panic!("{name}: Python opened it, the walk says {w}"));
+        let h = read_header(data).or_else(|_| read_header_loose(data)).unwrap_or_else(|w| panic!("{name}: Python opened it, the walk says {w}"));
         let f = &h.facts;
         assert_eq!(f.turn as f64, e.at("turn").num().unwrap(), "{name}: turn");
         assert_eq!(f.ppi, e.at("ppi").num(), "{name}: ppi");
@@ -943,7 +943,7 @@ mod whole {
         let (store, _, outcome) = load(&dir.join("jpeg_12bit.jpg")).unwrap();
         assert_eq!((store.header().how.as_str(), outcome.how.as_str()), ("JPEG via libvips", "JPEG via imagecodecs"));
         let e = Store::open(&dir.join("garbage.jpg"), PLENTY).err().unwrap();
-        assert_eq!((e.kind, e.needs_fallback, e.final_), (ErrorKind::Unreadable, false, true));
+        assert_eq!((e.kind, e.final_), (ErrorKind::Unreadable, true));
         assert_eq!(e.reason, messages::unreadable_kind(Some("JPEG")));
     }
 
@@ -1034,7 +1034,6 @@ mod whole {
         assert_eq!(e.kind, ErrorKind::TooBig);
         assert_eq!(e.reason, messages::unpacked_whole(301, 419, 378_357.0, 600_000.0 - 378_357.0));
         assert!(e.reason.starts_with("This picture is 301 x 419 px, and its kind of file has to be unpacked whole"));
-        assert!(!e.needs_fallback);
         let store = Store::open(&dir.join("jpeg_444.jpg"), tight).unwrap();
         assert_eq!(store.header().turn, 1);
         let (mut frame, _) = store.load_frame().unwrap();

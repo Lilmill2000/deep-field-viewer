@@ -54,6 +54,8 @@ impl Codec {
 
 /// Decode a piece's bytes into `out` (room for the piece's samples, which
 /// is imagecodecs' `out=` size); the answer is how many bytes were written.
+/// What the data holds past that (rows below the picture in a last strip that
+/// is written whole, padding) is not looked at, as in libtiff.
 /// What is short of `out.len()` the caller fills with zeros, as tifffile pads
 /// a strip that decodes short.
 pub fn decode(codec: Codec, data: &[u8], out: &mut [u8]) -> Result<usize, String> {
@@ -66,7 +68,7 @@ pub fn decode(codec: Codec, data: &[u8], out: &mut [u8]) -> Result<usize, String
         }
         Codec::Lzw => lzw::decode(data, out).map_err(|e| e.to_string()),
         Codec::Deflate => inflate_zlib_into(data, out),
-        Codec::PackBits => packbits(data, out),
+        Codec::PackBits => packbits_until(data, out, || false),
         Codec::Zstd => zstd(data, out),
         Codec::Lzma => lzma(data, out, Dictionaries::ANY),
         Codec::Jpeg => Err("JPEG pieces are decoded by tiff::jpeg".into()),
@@ -75,7 +77,7 @@ pub fn decode(codec: Codec, data: &[u8], out: &mut [u8]) -> Result<usize, String
 }
 
 /// How [`zstd`]'s error begins when libzstd might decode the data after
-/// all (the TIFF reader then leaves the file to Python, `needs_fallback`).
+/// all.
 pub const ZSTD_UNSURE: &str = "the ZSTD data's literals don't add up";
 
 /// ZSTD frames into `out`, as imagecodecs' `zstd_decode(data, out=n)`
@@ -98,6 +100,9 @@ pub(super) fn zstd_until(mut data: &[u8], out: &mut [u8], stop: impl Fn() -> boo
     let mut all = || {
         let mut n = 0;
         while !data.is_empty() && !stop() {
+            if n > 0 && n == out.len() {
+                break; // (padding, or another frame)
+            }
             match dec.init(&mut data) {
                 Err(FrameDecoderError::ReadFrameHeaderError(SkipFrame { length, .. })) => {
                     data = data.get(length as usize..).ok_or(FrameDecoderError::FailedToSkipFrame)?;
@@ -421,16 +426,25 @@ pub(super) const PACKBITS_CUT: &str = "the PackBits data is cut short inside a r
 
 /// PackBits as imagecodecs' `packbits_decode(data, out=n)`: a run that needs
 /// bytes the data does not have is an error; output shorter than `out` is not.
-/// Nor (2026-12-22, P6-F6) is more of it: see `zstd`.
+/// More of it is an error too (a TIFF's pieces go by `packbits_until`).
 pub fn packbits(data: &[u8], out: &mut [u8]) -> Result<usize, String> {
-    packbits_until(data, out, || false)
+    packbits_runs(data, out, || false, false)
 }
 
-/// The same, asking `stop` every 256 KiB of `data`.
+/// The same for a TIFF's piece, asking `stop` every 256 KiB of `data`: once
+/// `out` is full, the rest is not looked at.
 #[inline]
 pub(super) fn packbits_until(data: &[u8], out: &mut [u8], stop: impl Fn() -> bool) -> Result<usize, String> {
+    packbits_runs(data, out, stop, true)
+}
+
+#[inline]
+fn packbits_runs(data: &[u8], out: &mut [u8], stop: impl Fn() -> bool, more: bool) -> Result<usize, String> {
     let (mut i, mut pos, mut ask) = (0usize, 0usize, 0usize);
     while i < data.len() {
+        if more && pos == out.len() {
+            break;
+        }
         if i >= ask {
             if stop() {
                 return Err("stopped".into());
@@ -439,28 +453,34 @@ pub(super) fn packbits_until(data: &[u8], out: &mut [u8], stop: impl Fn() -> boo
         }
         let n = data[i] as i8;
         i += 1;
-        if pos == out.len() {
-            break;
-        }
         if n >= 0 {
-            let run = n as usize + 1;
+            let mut run = n as usize + 1;
             if i + run > data.len() {
                 if n == 0 && i == data.len() {
                     break; // imagecodecs: a last byte of 0 ends the data quietly
                 }
                 return Err(PACKBITS_CUT.into());
             }
-            let run = run.min(out.len() - pos);
+            if pos + run > out.len() {
+                if !more {
+                    return Err("the PackBits data holds more than the piece".into());
+                }
+                run = out.len() - pos;
+            }
             out[pos..pos + run].copy_from_slice(&data[i..i + run]);
             i += run;
             pos += run;
         } else if n != -128 {
-            let run = 1 - n as isize;
-            let run = run as usize;
+            let mut run = (1 - n as isize) as usize;
             if i >= data.len() {
                 return Err(PACKBITS_CUT.into());
             }
-            let run = run.min(out.len() - pos);
+            if pos + run > out.len() {
+                if !more {
+                    return Err("the PackBits data holds more than the piece".into());
+                }
+                run = out.len() - pos;
+            }
             out[pos..pos + run].fill(data[i]);
             i += 1;
             pos += run;
@@ -755,8 +775,14 @@ mod tests {
         assert!(packbits(b"\x05", &mut out).is_err());
         let mut two = [0u8; 2];
         assert_eq!(packbits(b"\x01ab\x80", &mut two), Ok(2)); // a no-op after the end is fine
-        assert_eq!((packbits(b"\x01ab\x00c", &mut two), two), (Ok(2), *b"ab")); // more than the piece
-        assert_eq!((packbits(b"\xfdc", &mut two), two), (Ok(2), *b"cc"));
+        assert!(packbits(b"\x01ab\x00c", &mut two).is_err()); // more than the piece
+        assert!(packbits(b"\xfda", &mut two).is_err());
+        // A TIFF's piece: what is past it is not looked at.
+        for more in [&b"\x01ab\x00c"[..], b"\x01ab\0\0\0", b"\x01ab\x05", b"\x02abc", b"\x00a\xfdb"] {
+            assert_eq!(decode(Codec::PackBits, more, &mut two), Ok(2), "{more:x?}");
+            assert_eq!(two, *b"ab");
+        }
+        assert!(decode(Codec::PackBits, b"\x01a", &mut two).is_err());
     }
 
     #[test]

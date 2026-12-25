@@ -138,7 +138,7 @@ fn too_big_for_the_memory_is_final() {
     let tight = Budget { ram: 10_000, workers: 2 };
     for name in ["qoi_rgb.qoi", "bmp_rgb24.bmp", "tga_rgb.tga", "pnm_p6.ppm", "gif_photo.gif", "dib_hs40.dib"] {
         let e = Store::open(&fixture::dir().join(name), tight).err().unwrap_or_else(|| panic!("{name} opened"));
-        assert!(e.kind == ErrorKind::TooBig && e.final_ && !e.needs_fallback, "{name}: {e:?}");
+        assert!(e.kind == ErrorKind::TooBig && e.final_, "{name}: {e:?}");
     }
     assert!(Store::open(&fixture::dir().join("qoi_rgb.qoi"), PLENTY).is_ok());
 }
@@ -170,7 +170,7 @@ fn every_jpeg_xl_fixture() {
     let (name, e) = &cut[0];
     let store = Store::open(&fixture::dir().join(name), PLENTY).unwrap();
     let err = store.load_frame().err().expect("the cut file loaded");
-    assert!(err.final_ && !err.needs_fallback, "{err:?}");
+    assert!(err.final_, "{err:?}");
     assert_eq!(Some(err.to_string().as_str()), e.at("error").str());
     assert_eq!(Some(err.kind.python_name()), e.at("error_type").str());
 }

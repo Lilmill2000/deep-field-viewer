@@ -66,7 +66,7 @@
 //! or its own (`colour::cmyk::Inks`), Pillow by its plain rule.
 //!
 //! What is not read here: two-component files whose first component is
-//! subsampled: left for later.
+//! subsampled. (No program writes them.)
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -75,7 +75,7 @@ use std::sync::{Arc, Mutex};
 use crate::budget::{available_ram, Budget};
 use crate::colour::cmyk::{self, Inks};
 use crate::error::Error;
-use crate::jpeg::segments::{FrameInfo, JpegHeader};
+use crate::jpeg::segments::{read_header_loose, FrameInfo, JpegHeader};
 use crate::jpeg::tail::{finishes, one_scan, tail, Tail};
 use crate::jpeg::turbo::{Facts, Layout, Turbo, Warned};
 use crate::mapped::Mapped;
@@ -87,7 +87,7 @@ use crate::store::{holding, Header, Plan, Whole};
 use crate::text::py_strip;
 use crate::{BAND, RAM_SHARE};
 
-/// Python's names for the readers (the native `how` keeps them until P5-9).
+/// Python's names for the readers.
 pub const VIPS: &str = "JPEG via libvips";
 pub const PILLOW: &str = "JPEG via Pillow";
 pub const CODECS: &str = "JPEG via imagecodecs";
@@ -132,8 +132,8 @@ const NO_COLOUR_SPACE: &str = "Could not determine colorspace of JPEG image";
 /// `_slurp`'s floor (formats.py:476-485).
 const SLURP_FLOOR: f64 = (1u64 << 28) as f64;
 
-fn later(why: impl Into<String>) -> Error {
-    Error::unreadable(messages::unreadable_kind(Kind::Jpeg.display_name()), [format!("dfv_engine: {}", why.into())]).fallback()
+fn not_read(why: impl Into<String>) -> Error {
+    Error::unreadable(messages::unreadable_kind(Kind::Jpeg.display_name()), [format!("dfv_engine: {}", why.into())]).final_()
 }
 
 /// Whether a frame is one the main path leaves to this reader: not
@@ -280,7 +280,8 @@ fn layout_of(colorspace: i32, bands: u8) -> Option<Layout> {
 }
 
 /// The plan for a JPEG the main path leaves here (`whole::plan_whole_from`).
-/// `jpeg`: the header walk, when it got through.
+/// `jpeg`: the header walk, when it got through; if not, libjpeg's own way
+/// through the header is taken (`segments_loose`).
 pub(crate) fn plan(mut header: Header, data: Arc<Mapped>, jpeg: Option<&JpegHeader>, budget: Budget) -> Result<(Header, Plan), Error> {
     let facts = match vips_header(&data) {
         Ok(f) => f,
@@ -322,14 +323,15 @@ pub(crate) fn plan(mut header: Header, data: Arc<Mapped>, jpeg: Option<&JpegHead
         }
     };
     // libvips opened it. The facts it gives beyond libjpeg's are the walk's.
-    let Some(jpeg) = jpeg else {
-        return Err(later("a JPEG whose header libjpeg reads and the engine's walk does not"));
+    let loose = if jpeg.is_none() { read_header_loose(&data).ok() } else { None };
+    let Some(jpeg) = jpeg.or(loose.as_ref()) else {
+        return Err(not_read("a JPEG whose header libjpeg reads and the engine's walk does not"));
     };
     let Some(frame) = jpeg.frame.as_ref() else {
-        return Err(later("a JPEG with no frame header before its scan"));
+        return Err(not_read("a JPEG with no frame header before its scan"));
     };
     if (frame.width, frame.height) != (facts.width, facts.height) {
-        return Err(later("a JPEG whose frame header libjpeg and the engine's walk read differently"));
+        return Err(not_read("a JPEG whose frame header libjpeg and the engine's walk read differently"));
     }
     let layout = layout_of(facts.colorspace, frame.bands);
     let road = if arithmetic(frame.sof) {
@@ -350,11 +352,11 @@ pub(crate) fn plan(mut header: Header, data: Arc<Mapped>, jpeg: Option<&JpegHead
             let most = frame.sampling.iter().fold((1, 1), |m, s| (m.0.max(s.0), m.1.max(s.1)));
             match (full, quant(&data, 0)) {
                 (Some(s), Some(q)) if s == most => Some(q),
-                _ => return Err(later("a JPEG of two components whose first is subsampled, or without its quantisation table")),
+                _ => return Err(not_read("a JPEG of two components whose first is subsampled, or without its quantisation table")),
             }
         }
         None if road != Road::Vips && frame.bands == 2 => None,
-        None => return Err(later(format!("a JPEG of {} components in a colour space libjpeg has no name for", frame.bands))),
+        None => return Err(not_read(format!("a JPEG of {} components in a colour space libjpeg has no name for", frame.bands))),
     };
     let facts_walk = &jpeg.facts;
     // CMYK and YCCK as libvips reads them: by the file's own profile, or
@@ -913,9 +915,9 @@ fn pillow_read(data: &[u8], file: &Path, budget: Budget, to: Option<&mut Stored<
     }
     // libjpeg decodes the frame it reads (the first; Pillow's size is that
     // of the last frame header it passed, the same in any file libjpeg reads).
-    let frame = crate::jpeg::segments::read_header(data).ok().and_then(|j| j.frame);
+    let frame = read_header_loose(data).ok().and_then(|j| j.frame);
     let Some(frame) = frame.filter(|f| f.precision == 8 && matches!(f.bands, 1 | 3 | 4)) else {
-        return Err(later("a JPEG Pillow opens whose frame the engine's header walk reads otherwise"));
+        return Err(not_read("a JPEG Pillow opens whose frame the engine's header walk reads otherwise"));
     };
     if arithmetic(frame.sof) && pillow_starves(data) {
         return Ok(Err(PILLOW_BROKEN.into()));

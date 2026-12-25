@@ -12,7 +12,8 @@
 //!   size) declines and the next is tried, any other error is Pillow's word
 //!   for the file. BMP, DIB, TGA and QOI are ported; CUR, ICO, PCX and IM
 //!   as far as they decline or raise on such files; any other reader that
-//!   would take the file is `Opened::Unported` (needs_fallback).
+//!   would take the file is `Opened::Other`: its kind has a reader of its own
+//!   here, or none.
 //! - [`read`] is `_read_pillow`: its memory check for the mode, then
 //!   `ImageFile.load` with the tile the reader set: the raw decoder (its
 //!   line and padding bookkeeping, so that a cut file gives Pillow's
@@ -255,8 +256,8 @@ pub(crate) enum Opened {
     Raised(String),
     /// No reader took it ("cannot identify image file").
     Declined,
-    /// A reader not ported here would take it.
-    Unported(&'static str),
+    /// A reader that isn't among these would take it.
+    Other(&'static str),
 }
 
 /// One reader's answer.
@@ -264,7 +265,7 @@ enum Step {
     Decline,
     Open(Image),
     Raise(String),
-    Unported(&'static str),
+    Other(&'static str),
 }
 
 /// A palette from `bytes` in raw mode `bits` bits an entry (`ImagePalette.raw`
@@ -461,7 +462,7 @@ fn ico(data: &[u8]) -> Step {
     if count == 0 || data.len() < 6 + 16 * count {
         return Step::Decline;
     }
-    Step::Unported("ICO")
+    Step::Other("ICO")
 }
 
 /// `PcxImageFile._open`.
@@ -652,7 +653,7 @@ fn tga(data: &[u8]) -> Step {
         // mode L with raw mode P: no such unpacker
         Some(Raw::P8) if mode == Mode::L => Tile::BadRaw,
         // tga_rle's depth / 8 is 0 for 1-bit pixels: its packets would not move on.
-        Some(_) if imagetype & 8 != 0 && depth < 8 => return Step::Unported("TGA"),
+        Some(_) if imagetype & 8 != 0 && depth < 8 => return Step::Other("TGA"),
         Some(raw) if imagetype & 8 != 0 => Tile::TgaRle { offset, raw, ystep, depth: depth as usize / 8 },
         Some(raw) => Tile::Raw { offset, raw, stride: 0, ystep },
     };
@@ -1163,7 +1164,7 @@ const READERS: [&str; 27] = [
 fn try_reader(name: &'static str, data: &[u8]) -> Step {
     let p = &data[..data.len().min(16)];
     let starts = |m: &[u8]| p.starts_with(m);
-    let unported = |yes: bool| if yes { Step::Unported(name) } else { Step::Decline };
+    let unported = |yes: bool| if yes { Step::Other(name) } else { Step::Decline };
     match name {
         "BMP" if starts(b"BM") => bmp(data),
         "DIB" if p.len() >= 4 && matches!(u32le(p, 0), 12 | 40 | 52 | 56 | 64 | 108 | 124) => bitmap(data, "DIB", 0, 0, 0),
@@ -1244,13 +1245,13 @@ pub(crate) fn open(data: &[u8], ext: &str) -> Opened {
         // first check is a line feed in the first 100 bytes. A `.im` file
         // that passes it is IM, a kind dropped here (PHASE5_DESIGN 4.10).
         if name == "IM" && ext == "im" && data[..data.len().min(100)].contains(&b'\n') {
-            return Opened::Unported("IM");
+            return Opened::Other("IM");
         }
         match try_reader(name, data) {
             Step::Decline => {}
             Step::Open(img) => return Opened::Image(img),
             Step::Raise(why) => return Opened::Raised(why),
-            Step::Unported(what) => return Opened::Unported(what),
+            Step::Other(what) => return Opened::Other(what),
         }
     }
     Opened::Declined
@@ -1612,7 +1613,7 @@ pub(crate) fn ico_dib(data: &[u8], at: usize) -> Result<(Image, u64), (String, b
             Ok((img, offset))
         }
         Step::Raise(why) => Err((why, false)),
-        Step::Unported(what) => Err((format!("{what} is not ported"), false)),
+        Step::Other(what) => Err((format!("{what} inside an icon"), false)),
         Step::Decline => {
             // bitmap() declines on struct.error (the header's size, or the
             // bit-field masks) and on a size of nothing.
@@ -1670,7 +1671,7 @@ pub(crate) fn read(path: &Path, data: &[u8], budget: Budget) -> Result<(Decoded,
         Opened::Image(img) => Ok((read_image(data, &img, budget)?, img.format)),
         Opened::Raised(why) => Err(Refused::Said(why)),
         Opened::Declined => Err(Refused::Said(cannot_identify(path))),
-        Opened::Unported(what) => Err(super::later(format!("Pillow's {what} reader would read it (not ported)"))),
+        Opened::Other(what) => Err(Refused::Said(format!("it begins like a {what} file, and isn't one that can be read"))),
     }
 }
 
@@ -1681,7 +1682,7 @@ pub(crate) fn read(path: &Path, data: &[u8], budget: Budget) -> Result<(Decoded,
 pub(crate) fn identify(path: &Path, data: &[u8]) -> Option<Kind> {
     match open(data, &extension(path)) {
         Opened::Image(_) => Some(Kind::Pillow),
-        Opened::Unported(name) => dropped_kind(name),
+        Opened::Other(name) => dropped_kind(name),
         Opened::Raised(_) | Opened::Declined => None,
     }
 }

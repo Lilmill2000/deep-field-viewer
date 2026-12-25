@@ -30,16 +30,16 @@ use crate::rich::{Picture, Samples};
 
 /// `dfv_png_write`'s filter argument for the app's files (5: the best of
 /// each row's filters).
-const FILTER: i32 = 5;
+pub(super) const FILTER: i32 = 5;
 /// Codec 0: zlib where it pays, Huffman alone where it doesn't.
-const CODEC: i32 = 0;
+pub(super) const CODEC: i32 = 0;
 
 /// What Python makes of a writer's refusal. `ERR_IO` is native.py's
 /// `OSError("The PNG file could not be written: ...")`; `ERR_MEMORY` is the
 /// MemoryError after which `write_png` falls back to its own Python writer,
 /// which native doesn't have; any other code is native.py's ValueError with
 /// dfv_core's words.
-fn refusal(e: CoreError, cancel: &AtomicI32) -> Refusal {
+pub(super) fn refusal(e: CoreError, cancel: &AtomicI32) -> Refusal {
     if e.code == dfv_core::CANCELLED || cancel.load(std::sync::atomic::Ordering::Acquire) != 0 {
         return Refusal::Cancelled;
     }
@@ -77,6 +77,15 @@ impl PngWatch for Rows<'_> {
     }
     fn done(&self, bytes: usize) {
         self.done.add(bytes as u64);
+    }
+}
+
+/// The same where every row is there, and stays.
+struct Done<'a>(Meter<'a>);
+
+impl PngWatch for Done<'_> {
+    fn done(&self, bytes: usize) {
+        self.0.add(bytes as u64);
     }
 }
 
@@ -147,13 +156,30 @@ pub fn write_rich(
     threads: usize,
     cancel: &AtomicI32,
 ) -> Result<u64, Refusal> {
+    write_rich_told(part, picture, area, icc, ppi, &[], threads, cancel, &|_| ())
+}
+
+/// `write_rich` with the chunks `details` (`meta::wrap::png`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_rich_told(
+    part: &Path,
+    picture: &Picture,
+    area: [u32; 4],
+    icc: Option<&[u8]>,
+    ppi: f64,
+    details: &[u8],
+    threads: usize,
+    cancel: &AtomicI32,
+    told: Told,
+) -> Result<u64, Refusal> {
     picture.check("PNG", area).map_err(Refusal::Words)?;
     let [x, y, w, h] = area;
     let row = picture.width as usize * picture.channels();
     let start = y as usize * row + x as usize * picture.channels();
     let pixels = match (&picture.samples, picture.alpha) {
         (Samples::U8(s), false) => {
-            return write(part, &View { data: &s[start..], stride: row, w, h }, icc, ppi, threads, cancel);
+            let view = View { data: &s[start..], stride: row, w, h };
+            return write_from(part, &view, icc, ppi, details, threads, cancel, told).map_err(|stop| refused(stop, cancel));
         }
         (Samples::U8(s), true) => PngPixels::Rgba8(&s[start..]),
         (Samples::U16(s), false) => PngPixels::Rgb16(&s[start..]),
@@ -161,8 +187,11 @@ pub fn write_rich(
         (Samples::F32(_), _) => return Err(Refusal::Words(Error::internal("PNG: a float picture"))),
     };
     let icc = icc.filter(|p| !p.is_empty());
-    finished(part, &[], cancel, |sink| {
-        api::png_write_rich(sink, pixels, row, w, h, icc, ppi, FILTER, CODEC, PNG_EFFORT as i32, 0, pool_threads(threads), cancel)
+    let raw = h as u64 * (w as u64 * picture.channels() as u64 * picture.bits() as u64 / 8 + 1);
+    let done = Done(Meter::new(told, raw));
+    finished(part, details, cancel, |sink| {
+        let (effort, threads) = (PNG_EFFORT as i32, pool_threads(threads));
+        api::png_write_rich_watched(sink, pixels, row, w, h, icc, ppi, FILTER, CODEC, effort, 0, threads, Some(&done), cancel)
     })
     .map_err(|stop| refused(stop, cancel))
 }

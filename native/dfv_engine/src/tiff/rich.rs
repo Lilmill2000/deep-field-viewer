@@ -15,7 +15,8 @@
 //!   is opacity it is asked of the pixels that can be seen, unless all of them
 //!   say that the floats are shown as they are (`scale::as_is`);
 //! - a palette whose colours have more than 8 bits: 16;
-//! - opacity that the colours were multiplied by (ExtraSamples 1) is undone;
+//! - opacity that the colours were multiplied by (ExtraSamples 1) is undone,
+//!   before the scale where black isn't 0, as on the plain road;
 //!   extra samples nobody explains (0) are left out, as on the plain road;
 //! - MinIsWhite turns the colours over, not the opacity;
 //! - CIELab as the plain road has it (`lab.rs`): as many bits as its samples;
@@ -33,7 +34,7 @@ use std::time::Duration;
 use super::ifd::{list, FileSource, Ifd, Numbers};
 use super::lab::Lab;
 use super::samples::{self, Dtype, Num};
-use super::scale::as_is;
+use super::scale::{as_is, Scale};
 use super::strips::{self, Codec};
 use super::tone::{self, Measured, Stretch};
 use super::{cannot_hold, contiguous, data_end, facts, jpeg, lzw, piece_road, read_page, sample_step, spec_for, Page, PageError, PieceData, PieceRoad, Pieces, Reads, Told};
@@ -43,7 +44,7 @@ use crate::first_look::{open_failed, read_failed};
 use crate::mapped::Mapped;
 use crate::messages;
 use crate::rich::read::{blank, places};
-use crate::rich::{Picture, Samples};
+use crate::rich::{More, Picture, Samples};
 use crate::sniff::Kind;
 use crate::store::Header;
 use crate::work::{run_tasks, stopping, workers_for_in};
@@ -60,6 +61,51 @@ const WORK_BYTES: u64 = 12 << 20;
 const TAKEN: usize = 64 << 10;
 /// Rows put in a turned picture at a time.
 const TURNED: usize = 16;
+
+/// What `read` gives of the page, as its tags say.
+pub(super) fn more(src: &FileSource, ifd: &Ifd, p: &Page) -> Option<More> {
+    let conv = Conv::of(src, ifd, p, true)?.ok()?;
+    let spp = if p.planar == 2 { 1 } else { conv.spp };
+    let read = p.odd.is_none() && p.imagedepth == 1 && spec_for(p, conv.dt, p.bits?, spp).is_ok();
+    // (Whole numbers that say nothing of their white: `known`.)
+    let bits = if conv.ink.is_none() { 16 } else { conv.bits() };
+    read.then_some(More { alpha: conv.alpha.is_some(), bits, brightened: false, measured: None })
+}
+
+/// The same once the plain road knows how it shows the page's numbers (`s`,
+/// handed back, or how its profile says).
+pub(super) fn known(header: &mut Header, s: Stretch, dt: Dtype) -> Stretch {
+    let s = tone::as_told(s, dt, header.alpha, header.icc.as_deref());
+    if let Some(m) = &mut header.more {
+        m.measured = Some(dt.num == Num::F && scaled(s));
+        match Ink::wide(s, dt, m.alpha) {
+            Some(Ink::Whole { eight, .. }) => m.bits = if eight { 8 } else { 16 },
+            Some(_) => {}
+            None if m.alpha || dt.num == Num::F => m.brightened = true,
+            None => header.more = None,
+        }
+    }
+    s
+}
+
+/// Whether the plain road shows floats not as they are.
+fn scaled(s: Stretch) -> bool {
+    (s.lo, s.hi, s.c0, s.m) != (0.0, 1.0, 0.0, 0.5)
+}
+
+/// The scale that the plain road shows a picture's floats on, if they aren't
+/// shown as they are: its question, to the numbers as they were read (its colours
+/// aren't multiplied by its opacity any more). `icc`: its profile. (So a header
+/// that can't say `More::measured` is answered.)
+pub(crate) fn measured(picture: &Picture, icc: Option<&[u8]>, workers: usize) -> Result<Option<Stretch>, Error> {
+    let Samples::F32(v) = &picture.samples else { return Ok(None) };
+    let (w, c, step) = (picture.width as usize, picture.channels(), sample_step(picture.height.into(), picture.width.into(), 3));
+    let pixels = v.chunks_exact(w * c).step_by(step).flat_map(|row| row.chunks_exact(c).step_by(step));
+    let sample = Vec::from_iter(pixels.flatten().map(|&v| v as f64));
+    let dt = Dtype { num: Num::F, size: 4 };
+    let scale = Scale { dt, colours: 3, alpha: picture.alpha.then_some(3), premultiplied: false };
+    Ok(Some(tone::as_told(scale.stretch(&sample, workers)?, dt, picture.alpha, icc)).filter(|&s| scaled(s)))
+}
 
 /// As `rich::read`, of page `page` (from 0). A damaged file is the Damaged
 /// error, or None.
@@ -155,7 +201,7 @@ pub(crate) fn read(path: &Path, page: u32, floats: bool, budget: Budget, cancel:
                 shown = ask(&sample)?;
             }
         }
-        conv.ink = Ink::wide(shown, dt, alpha);
+        conv.ink = Ink::wide(tone::as_told(shown, dt, alpha, p.icc.as_deref()), dt, alpha);
         if conv.ink.is_none() {
             return Ok(None);
         }
@@ -306,6 +352,7 @@ impl Conv {
             (Some(&Ink::Whole { lo, hi, eight }), _) => self.whole::<8>(src, dst, lo, hi, eight),
             (Some(&Ink::Float { lo, hi }), 2) => self.floats(src, dst, lo, hi, |v| half(u16::from_le_bytes(v))),
             (Some(&Ink::Float { lo, hi }), 4) => self.floats(src, dst, lo, hi, f32::from_le_bytes),
+            (Some(&Ink::Float { lo, hi }), _) if self.apart(lo) => self.divided::<8, f32>(src, dst, |v| ((v - lo) / (hi - lo)) as f32, |v| v as f32),
             (Some(&Ink::Float { lo, hi }), _) => {
                 self.pixels(src, dst, |v| ((f64::from_le_bytes(v) - lo) / (hi - lo)) as f32, |v| f64::from_le_bytes(v) as f32)
             }
@@ -318,6 +365,9 @@ impl Conv {
         if (lo, hi) == (0.0, 1.0) {
             return self.pixels(src, dst, &value, &value);
         }
+        if self.apart(lo) {
+            return self.divided::<S, f32>(src, dst, |v| ((v - lo) / (hi - lo)) as f32, |v| v as f32);
+        }
         let (lo, span) = (lo as f32, (hi - lo) as f32);
         self.pixels(src, dst, |v| (value(v) - lo) / span, &value);
     }
@@ -325,11 +375,42 @@ impl Conv {
     fn whole<const S: usize>(&self, src: &[u8], dst: &mut [u8], lo: f64, hi: f64, eight: bool) {
         // An opacity's white is the type's (`samples::General::cover`).
         let (dt, top) = (self.dt, self.dt.int_range().1);
+        if self.apart(lo) {
+            return if eight {
+                self.divided::<S, u8>(src, dst, |v| ((v - lo) / (hi - lo) * 255.0 + 0.5) as u8, |v| (v * 255.0 + 0.5) as u8)
+            } else {
+                self.divided::<S, u16>(src, dst, |v| ((v - lo) / (hi - lo) * 65535.0 + 0.5) as u16, |v| (v * 65535.0 + 0.5) as u16)
+            };
+        }
         let (ink, cover) = (move |v: [u8; S]| (samples::value(dt, &v) - lo) / (hi - lo), move |v: [u8; S]| samples::value(dt, &v) / top);
         if eight {
             self.pixels(src, dst, |v| (ink(v) * 255.0 + 0.5) as u8, |v| (cover(v) * 255.0 + 0.5) as u8);
         } else {
             self.pixels(src, dst, |v| (ink(v) * 65535.0 + 0.5) as u16, |v| (cover(v) * 65535.0 + 0.5) as u16);
+        }
+    }
+
+    /// Whether the opacity has to be undone before the scale: it was multiplied into
+    /// the numbers as they are, and their black, `lo`, isn't 0 (`samples::General::row`).
+    fn apart(&self, lo: f64) -> bool {
+        self.premultiplied && self.alpha.is_some() && lo != 0.0
+    }
+
+    /// `pixels` for those (`apart`): `ink` gets a colour as it was before the opacity
+    /// was multiplied in, `cover` the opacity, 1 for all of it. Nothing where that is 0.
+    fn divided<const S: usize, T: Sample>(&self, src: &[u8], dst: &mut [u8], ink: impl Fn(f64) -> T, cover: impl Fn(f64) -> T) {
+        let (dt, alpha) = (self.dt, self.alpha.unwrap_or(0));
+        let top = if dt.num == Num::F { 1.0 } else { dt.int_range().1 };
+        for (s, d) in src.chunks_exact(self.spp * S).zip(dst.chunks_exact_mut(self.channels() * T::SIZE)) {
+            let value = |k: usize| samples::value(dt, &s[k * S..][..S]);
+            let a = value(alpha) / top;
+            for (k, d) in d.chunks_exact_mut(T::SIZE).enumerate() {
+                match k {
+                    3 => cover(a).put(d),
+                    _ if a > 0.0 => ink(value(if self.grey { 0 } else { k }) / a).put(d),
+                    _ => T::ZERO.put(d),
+                }
+            }
         }
     }
 
@@ -374,6 +455,7 @@ fn map_row(src: &[u8], dst: &mut [u8], colour: impl Fn(&[u8]) -> [u16; 3], size:
 /// A sample of the picture.
 trait Sample: Copy {
     const SIZE: usize;
+    const ZERO: Self;
     fn put(&self, to: &mut [u8]);
     /// A colour that was multiplied by the opacity `a`, before that.
     fn undo(self, a: Self) -> Self;
@@ -381,6 +463,7 @@ trait Sample: Copy {
 
 impl Sample for u8 {
     const SIZE: usize = 1;
+    const ZERO: u8 = 0;
     fn put(&self, to: &mut [u8]) {
         to[0] = *self;
     }
@@ -391,6 +474,7 @@ impl Sample for u8 {
 
 impl Sample for u16 {
     const SIZE: usize = 2;
+    const ZERO: u16 = 0;
     fn put(&self, to: &mut [u8]) {
         to.copy_from_slice(&self.to_le_bytes());
     }
@@ -401,6 +485,7 @@ impl Sample for u16 {
 
 impl Sample for f32 {
     const SIZE: usize = 4;
+    const ZERO: f32 = 0.0;
     fn put(&self, to: &mut [u8]) {
         to.copy_from_slice(&self.to_le_bytes());
     }

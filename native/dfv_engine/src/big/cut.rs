@@ -9,7 +9,7 @@ use super::{damaged, said, show, At, Found, Rows, Source};
 use crate::budget::Budget;
 use crate::error::Error;
 use crate::mapped::Mapped;
-use crate::rare::{dds, pam, pfm, psd, Got, Read};
+use crate::rare::{dds, pam, pfm, psd, tone_of_pnm, Got, Read};
 use crate::small::{bmp, pil, pnm, Refused};
 use crate::store::Order;
 
@@ -93,6 +93,7 @@ pub(super) fn packed(from: &Source, size: Size, order: Order, start: At, readers
         rows: Box::new(cut),
         bits: got.bits.unwrap_or_else(|| crate::rare::tone::bits_of(&got.array, got.tone)),
         grey: got.array.channels <= 2,
+        alpha: matches!(got.array.channels, 2 | 4),
         icc: got.icc,
         how: format!("{} via {}", got.kind.as_deref().unwrap_or_default(), got.via.unwrap_or(name)),
         turn: 1,
@@ -113,7 +114,7 @@ fn holds(data: &[u8], start: usize, row: usize, rows: usize) -> Option<()> {
 }
 
 pub(super) fn pnm(from: &Source) -> Option<Found> {
-    const READERS: &[Reader] = &[("Pillow", "PPM", |_, d, b| pnm::read(d, b).map(Got::from))];
+    const READERS: &[Reader] = &[("Pillow", "PPM", |_, d, b| pnm::read(d, b).map(|d| Got { tone: tone_of_pnm(d.channels), ..Got::from(d) }))];
     let head = pnm::head(&from.data).ok()?;
     from.wants(head.w, head.h).then_some(())?;
     let (data, start) = (from.data.clone(), head.start);

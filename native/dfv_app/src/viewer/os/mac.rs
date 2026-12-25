@@ -12,7 +12,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use super::mac_sys::{bytes, class, dictionary, selector, send, string, Id, Owned, Pool};
+use super::mac_sys::{bytes, class, dictionary, is, selector, send, string, Id, Owned, Pool};
 use super::Dirs;
 
 /// The program's name, as macOS writes it in its menus and folders.
@@ -76,7 +76,7 @@ fn full_names() -> [(Id, bool, bool); 4] {
 extern "C" {
     fn objc_allocateClassPair(parent: Id, name: *const c_char, extra: usize) -> Id;
     fn objc_registerClassPair(class: Id);
-    fn class_addMethod(class: Id, selector: Id, code: *const (), types: *const c_char) -> bool;
+    fn class_addMethod(class: Id, selector: Id, code: *const (), types: *const c_char) -> i8;
 }
 
 extern "C" fn open_urls(_: Id, _: Id, _app: Id, urls: Id) {
@@ -85,13 +85,13 @@ extern "C" fn open_urls(_: Id, _: Id, _app: Id, urls: Id) {
     unsafe {
         for i in 0..send!(urls, c"count"; usize) {
             let url = send!(urls, c"objectAtIndex:", i => usize; Id);
-            if send!(url, c"isFileURL"; bool) {
+            if is!(url, c"isFileURL") {
                 // (Not its `fileSystemRepresentation`: that writes "é" as "e" and an accent, and
                 // the folder's list has the name as it is on the disk.)
                 let mut path = bytes(send!(send!(url, c"path"; Id), c"UTF8String"; *const c_char));
                 // (It has no path when the name isn't UTF-8, as on a disk of another system's.)
                 let mut raw = [0u8; libc::PATH_MAX as usize];
-                if path.is_empty() && send!(url, c"getFileSystemRepresentation:maxLength:", raw.as_mut_ptr() => *mut u8, raw.len() => usize; bool) {
+                if path.is_empty() && is!(url, c"getFileSystemRepresentation:maxLength:", raw.as_mut_ptr() => *mut u8, raw.len() => usize) {
                     path = bytes(raw.as_ptr().cast());
                 }
                 if !path.is_empty() {
@@ -122,7 +122,7 @@ extern "C" fn full(_: Id, _: Id, told: Id) {
     // SAFETY: AppKit's notification, for the length of this call, and its names.
     unsafe {
         let (name, window) = (send!(told, c"name"; Id), send!(told, c"object"; Id) as usize);
-        let is = full_names().into_iter().find(|f| send!(name, c"isEqualToString:", f.0 => Id; bool));
+        let is = full_names().into_iter().find(|f| is!(name, c"isEqualToString:", f.0 => Id));
         if let Some((_, on, there)) = is {
             hear(Heard::Full { window, on, there });
         }
@@ -131,7 +131,7 @@ extern "C" fn full(_: Id, _: Id, told: Id) {
 
 extern "C" fn away(_: Id, _: Id, told: Id) {
     // SAFETY: AppKit's notification, for the length of this call, and its name.
-    let there = unsafe { !send!(send!(told, c"name"; Id), c"isEqualToString:", NSWindowWillMiniaturizeNotification => Id; bool) };
+    let there = unsafe { !is!(send!(told, c"name"; Id), c"isEqualToString:", NSWindowWillMiniaturizeNotification => Id) };
     hear(Heard::Away { there });
 }
 
@@ -301,7 +301,7 @@ pub fn is_full(window: usize) -> bool {
 pub fn is_away(window: usize) -> bool {
     // SAFETY: a window that is there, and AppKit's application.
     unsafe {
-        send!(window as Id, c"isMiniaturized"; bool) || send!(send!(class(c"NSApplication"), c"sharedApplication"; Id), c"isHidden"; bool)
+        is!(window as Id, c"isMiniaturized") || is!(send!(class(c"NSApplication"), c"sharedApplication"; Id), c"isHidden")
     }
 }
 

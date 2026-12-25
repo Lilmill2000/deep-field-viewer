@@ -27,7 +27,7 @@
 //! `WM_DPICHANGED` sent from this thread, so its RECT is this process's,
 //! through the real window procedure). P3-9 adds `hold_raw` (a camera RAW's
 //! real decode waits while on; `DFV_TEST_HOLD_RAW=1` turns it on at start).
-//! P6-V12 adds `tools` and `attach`.
+//! P6-V12 adds `tools`.
 //! P6-L1 has `key`, `resize` and `second` where the window is winit's.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -126,10 +126,6 @@ pub enum Op {
     Foreground { on: bool },
     /// P3-10: the next-picture cache's state (§9).
     Cache,
-    /// P3-11: the picture's section (§13.2) and the SHA-1 of its level 0.
-    /// P4-6: asked for as a hand-off would ask (made then); `make: false`
-    /// only says whether one exists.
-    Section { make: bool },
     /// P3-11: Ctrl is said to be down for the keys the test posts (Ctrl+S).
     Modifiers { ctrl: bool },
     /// P3-10: the cache's test switches: a prefetch running when the cache is
@@ -140,9 +136,6 @@ pub enum Op {
     Memory,
     /// P6-V12: how the open tools stand, and where the panel's controls are (`Tool::stands`).
     Tools,
-    /// P6-V12: the hand-off to the Python tools (until V13), which nothing else
-    /// starts any more: "crop" or "save_as".
-    Attach { crop: bool },
 }
 
 /// One request for the window's thread, and its reply.
@@ -455,13 +448,8 @@ fn answer(win: Win, line: &str) -> String {
         "cpu" => return super::steps::cpu_json(),
         "memory" => Op::Memory,
         "tools" => Op::Tools,
-        "attach" => match text("tool").as_deref() {
-            Ok(tool @ ("crop" | "save_as")) => Op::Attach { crop: tool == "crop" },
-            _ => return error("\"tool\" must be crop or save_as"),
-        },
         "foreground" => Op::Foreground { on: flag("on", true) },
         "cache" => Op::Cache,
-        "section" => Op::Section { make: flag("make", true) },
         "modifiers" => Op::Modifiers { ctrl: flag("ctrl", false) },
         "prefetch" => {
             let keep_running = match get("keep_running") {

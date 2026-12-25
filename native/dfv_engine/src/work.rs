@@ -207,7 +207,7 @@ pub fn run_tasks<F>(n: usize, workers: usize, cancel: &AtomicI32, f: F) -> Resul
 where
     F: Fn(usize) -> Result<(), Error> + Sync,
 {
-    run_ordered(n, None, workers, cancel, f)
+    run_ordered(n, None, workers, cancel, &f)
 }
 
 /// Bands at most this far apart in the first pass of a spread order
@@ -244,7 +244,7 @@ pub fn run_tasks_in<F>(order: &[usize], workers: usize, cancel: &AtomicI32, f: F
 where
     F: Fn(usize) -> Result<(), Error> + Sync,
 {
-    run_ordered(order.len(), Some(order), workers, cancel, f)
+    run_ordered(order.len(), Some(order), workers, cancel, &f)
 }
 
 thread_local! {
@@ -281,10 +281,15 @@ pub(crate) fn stopped() -> bool {
     with_stop(|stop| stop.load(Ordering::Relaxed) != 0)
 }
 
-fn run_ordered<F>(n: usize, order: Option<&[usize]>, workers: usize, cancel: &AtomicI32, f: F) -> Result<(), Error>
-where
-    F: Fn(usize) -> Result<(), Error> + Sync,
-{
+/// (One for all tasks: built for each kind, every task's code would be in the
+/// program twice.)
+fn run_ordered(
+    n: usize,
+    order: Option<&[usize]>,
+    workers: usize,
+    cancel: &AtomicI32,
+    f: &(dyn Fn(usize) -> Result<(), Error> + Sync),
+) -> Result<(), Error> {
     if n == 0 {
         return Ok(());
     }

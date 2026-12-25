@@ -607,9 +607,9 @@ pub(crate) fn plan_webp(path: &Path, budget: Budget) -> Result<Option<(Header, P
     let d = demux(&data).ok_or_else(|| cant_open(path, &data))?;
     let turn = d.exif.clone().map_or(1, |r| exif_turn(&data[r]));
     let icc = d.icc.clone().map(|r| data[r].to_vec());
-    let header = Header { moves: d.animated && d.frames > 1, ..header_for(path, d.width, d.height, turn, icc) };
+    let header = Header { alpha: d.alpha_flag, moves: d.animated && d.frames > 1, ..header_for(path, d.width, d.height, turn, icc) };
     let scratch = scratch(d.width as usize, d.height as usize);
-    whole_fits(&header, scratch, budget).map_err(|e| if e.needs_fallback { e } else { e.final_() })?;
+    whole_fits(&header, scratch, budget)?;
     Ok(Some((header, Plan::Whole { decode: Box::new(WholeWebp { data, d }), scratch })))
 }
 
@@ -1997,7 +1997,7 @@ mod tests {
             let p = dir.join(name);
             std::fs::write(&p, bytes).unwrap();
             let e = plan_webp(&p, Budget { ram: 1 << 30, workers: 2 }).err().expect("refused");
-            assert!(e.final_ && !e.needs_fallback && e.kind == ErrorKind::Unreadable, "{name}: {e:?}");
+            assert!(e.final_ && e.kind == ErrorKind::Unreadable, "{name}: {e:?}");
             assert_eq!(e.reason, messages::unreadable_kind(Some("WebP")));
             assert_eq!(e.said[0], "libvips: unable to parse image");
             (p, e.said[1].clone())

@@ -362,14 +362,14 @@ fn api_inflate_zlib_caps_output() {
     assert_eq!(inflate_zlib(&z, plain.len()).as_deref(), Ok(&plain[..]));
     assert_eq!(inflate_zlib(&z, 16 << 20).as_deref(), Ok(&plain[..]));
     let over = inflate_zlib(&z, plain.len() - 1).unwrap_err();
-    assert_eq!(over.code, ERR_DATA);
+    assert_eq!(over.code, NO_ROOM);
     assert!(over.message.contains("299,999") || over.message.contains("299999"), "{}", over.message);
 
     // A stream that unpacks to a gigabyte is stopped at the cap, cheaply.
     let zeros = vec![0u8; 64 << 20];
     let bomb = zl::zlib_compress(&zeros);
     assert!(bomb.len() < 200_000);
-    assert_eq!(inflate_zlib(&bomb, 1 << 20).unwrap_err().code, ERR_DATA);
+    assert_eq!(inflate_zlib(&bomb, 1 << 20).unwrap_err().code, NO_ROOM);
 
     // Bytes after the stream are ignored; a cut stream, a bad header and a
     // stream whose checksum is wrong are damaged.

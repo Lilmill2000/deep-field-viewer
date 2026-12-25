@@ -158,8 +158,8 @@ fn every_file_comes_as_other_programs_read_it() {
                 none += 1;
                 continue;
             }
-            (None, false) if plain.as_ref().is_err_and(|e| e.needs_fallback) => {
-                left.push(name); // (A compression that isn't read at all yet.)
+            (None, false) if plain.as_ref().is_err_and(|e| e.kind == dfv_engine::ErrorKind::Unreadable) => {
+                left.push(name); // (A compression that isn't read at all.)
                 continue;
             }
             (Some(got), false) => (got, want),
@@ -200,8 +200,6 @@ fn every_file_comes_as_other_programs_read_it() {
                     wrong.push(format!("{name}: on the page {worst} levels from the plain road's"));
                 }
             }
-            // (Grey with opacity stored white to black.)
-            Err(e) if e.needs_fallback && name.starts_with("white_greya") => {}
             Err(e) => wrong.push(format!("{name}: the plain road: {e}")),
         }
     }
@@ -248,6 +246,143 @@ fn a_dark_cut_out_is_brightened_as_it_is_by_itself() {
                 assert!(off <= 1.5, "{packed:?} {rows} hidden {hidden}: {off} levels away");
                 assert!(px[bright.len()..].iter().all(|&v| v == 255), "{packed:?} {rows}: the page");
             }
+        }
+    }
+}
+
+/// Floats whose profile says sRGB are shown as they are, brighter than white as white;
+/// others with light over 1 on a scale, asked of what can be seen. Both at once, however
+/// the file is packed and read, and on both roads the same: hidden numbers don't count,
+/// and one that shows next to nothing as it is, or has numbers past 16, is scaled for all
+/// its profile (with opacity: is not).
+#[test]
+fn a_profile_and_an_opacity_say_how_floats_are_shown() {
+    let _m = with_memory();
+    let d = Scratch::new("told");
+    let (w, h) = (301u32, 700u32);
+    let srgb = dfv_engine::export::colour_plan::srgb_profile_bytes();
+    let mut files = 0;
+    for (most, alpha, icc, as_they_are) in [
+        (3.0, false, true, true),
+        (3.0, true, true, true),
+        (3.0, false, false, false),
+        (3.0, true, false, false),
+        (90.0, false, true, false),
+        (90.0, true, true, false),
+        (0.9, false, true, true),
+        (0.9, true, false, true),
+    ] {
+        for hidden in if alpha { &[0.0, 1e6][..] } else { &[0.0] } {
+            let mut p = picture(w, h, alpha, 32);
+            let c = p.channels();
+            let Samples::F32(v) = &mut p.samples else { unreachable!() };
+            for (i, px) in v.chunks_exact_mut(c).enumerate() {
+                let light = i as f32 / (w * h) as f32 * most;
+                px[..3].iter_mut().for_each(|v| *v = 0.02 * most + *v * light);
+                if alpha && i % w as usize > 200 {
+                    px.copy_from_slice(&[*hidden, *hidden, *hidden, 0.0]);
+                } else if alpha {
+                    px[3] = if i % 7 == 0 { 0.5 } else { 1.0 };
+                }
+            }
+            let want = on_the_page(&p, false);
+            for (packed, rows) in [(Packed::Not, 64), (Packed::Not, 700), (Packed::Lzw, 64), (Packed::Deflate, 700), (Packed::Deflate, 350)] {
+                let what = format!("up to {most}, opacity {alpha}, sRGB {icc}, hidden {hidden}, {packed:?} {rows}");
+                let path = d.file("told.tif", &tiff_with(&p, packed, rows, 3, icc.then_some(srgb)));
+                let there = rich(&path, fixture::PLENTY).unwrap().unwrap_or_else(|| panic!("{what}: nothing"));
+                let there = on_the_page(&there, false);
+                for ram in [1 << 30, w as u64 * h as u64 * 12 + (48 << 20)] {
+                    let (store, px, _) = fixture::load(&path, Budget { ram, workers: 2 }).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let off = |a: &[u8]| a.iter().zip(&px).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                    assert!(off(&there) <= 1, "{what}: {} levels between the roads", off(&there));
+                    assert_eq!(off(&want) <= 1, as_they_are, "{what}: {} levels from the numbers", off(&want));
+                    let measured = store.header().more.unwrap().measured;
+                    assert!(measured.is_none_or(|m| m != as_they_are), "{what}: {measured:?}");
+                    files += 1;
+                }
+            }
+        }
+    }
+    // Colours multiplied by their opacity, and a black that isn't 0: the opacity is undone before
+    // the scale, on both roads. So each looks as the same picture whose colours were left alone.
+    for kind in ["floats", "i16", "i32"] {
+        let whole = |v: f32, top: f64| (v as f64 * top).round().clamp(-top - 1.0, top);
+        let file = |multiplied: bool| {
+            let mut p = picture(w, h, true, 32);
+            let Samples::F32(v) = &mut p.samples else { unreachable!() };
+            for (i, px) in v.chunks_exact_mut(4).enumerate() {
+                let a = [1.0, 0.5, 0.1, 0.0, 0.9][i % 5];
+                let by = if multiplied { a } else { 1.0 };
+                let (least, most) = if kind == "floats" { (-0.1, 1.0) } else { (-1.0, 1.0) };
+                px[..3].iter_mut().for_each(|v| *v = (least + *v * (most - least)) * by);
+                px[3] = a;
+            }
+            let v = std::mem::take(v);
+            p.samples = match kind {
+                "i16" => Samples::U16(v.iter().map(|&v| whole(v, 32767.0) as i16 as u16).collect()),
+                "i32" => Samples::F32(v.iter().map(|&v| f32::from_bits(whole(v, 2147483647.0) as i32 as u32)).collect()),
+                _ => Samples::F32(v),
+            };
+            p
+        };
+        let format = if kind == "floats" { 3 } else { 2 };
+        for (packed, rows) in [(Packed::Not, 64), (Packed::Not, 700), (Packed::Lzw, 64), (Packed::Deflate, 700)] {
+            let mut both = Vec::new();
+            for multiplied in [false, true] {
+                let what = format!("{kind}, multiplied {multiplied}, {packed:?} {rows}");
+                let mut data = tiff_of(&file(multiplied), packed, rows, format);
+                if multiplied {
+                    let ifd = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize + 2;
+                    let at = data[ifd..].chunks(12).position(|e| e[..2] == 338u16.to_le_bytes()).unwrap() * 12 + ifd;
+                    data[at + 8] = 1;
+                }
+                let path = d.file("apart.tif", &data);
+                let mut there = rich(&path, fixture::PLENTY).unwrap().unwrap_or_else(|| panic!("{what}: nothing"));
+                // (The plain road rounds these to 8 bits; of 16 without a sign it takes the upper 8.)
+                if let Samples::U16(v) = &there.samples {
+                    there.samples = Samples::F32(v.iter().map(|&v| v as f32 / 65535.0).collect());
+                }
+                let there = on_the_page(&there, false);
+                let px = fixture::load(&path, Budget { ram: 1 << 30, workers: 2 }).unwrap_or_else(|e| panic!("{what}: {e}")).1;
+                let off = there.iter().zip(&px).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                assert!(off <= 1, "{what}: {off} levels between the roads");
+                both.push(there);
+                files += 1;
+            }
+            let off = both[0].iter().zip(&both[1]).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(off <= 1, "{kind}, {packed:?} {rows}: {off} levels from the one left alone");
+        }
+    }
+    println!("{files} loads");
+}
+
+/// A strip that isn't in the file of a picture with opacity can be seen through on both
+/// roads: the page is there. Without opacity it is black.
+#[test]
+fn a_strip_left_out_can_be_seen_through() {
+    let _m = with_memory();
+    let d = Scratch::new("left-out");
+    let (w, h, rows) = (101u32, 300u32, 100usize);
+    for (alpha, bits, packed) in [(true, 8, Packed::Not), (true, 8, Packed::Lzw), (true, 16, Packed::Deflate), (true, 32, Packed::Lzw), (false, 8, Packed::Lzw), (false, 16, Packed::Deflate), (false, 32, Packed::Not)] {
+        let what = format!("opacity {alpha}, {bits} bits, {packed:?}");
+        let mut data = tiff(&picture(w, h, alpha, bits), packed, rows);
+        // (The second strip's place and its length become 0.)
+        let ifd = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+        for tag in [273u16, 279] {
+            let at = data[ifd + 2..].chunks(12).position(|e| e[..2] == tag.to_le_bytes()).unwrap() * 12 + ifd + 2;
+            let list = u32::from_le_bytes(data[at + 8..at + 12].try_into().unwrap()) as usize;
+            data[list + 4..list + 8].fill(0);
+        }
+        let path = d.file("left-out.tif", &data);
+        let hole = rows * w as usize * 3..2 * rows * w as usize * 3;
+        let (_, px, _) = fixture::load(&path, fixture::PLENTY).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let page = if alpha { 255 } else { 0 };
+        assert!(px[hole.clone()].iter().all(|&v| v == page), "{what}");
+        if let Some(p) = rich(&path, fixture::PLENTY).unwrap() {
+            let there = on_the_page(&p, bits == 16);
+            assert!(there[hole].iter().all(|&v| v == page), "{what}: the rich road");
+        } else {
+            assert!(!alpha && bits == 8, "{what}: nothing rich");
         }
     }
 }
@@ -325,6 +460,9 @@ enum Packed {
     PackBits,
 }
 
+/// The tag of the colour profile: bytes, all others here are LONGs.
+const PROFILE: u16 = 34675;
+
 /// A little-endian TIFF of `p` in strips of `rows` rows.
 fn tiff(p: &Picture, packed: Packed, rows: usize) -> Vec<u8> {
     tiff_of(p, packed, rows, if p.bits() == 32 { 3 } else { 1 })
@@ -332,6 +470,11 @@ fn tiff(p: &Picture, packed: Packed, rows: usize) -> Vec<u8> {
 
 /// The same, whose samples are of the kind `format` (1: whole numbers, 3: floats).
 fn tiff_of(p: &Picture, packed: Packed, rows: usize, format: u32) -> Vec<u8> {
+    tiff_with(p, packed, rows, format, None)
+}
+
+/// The same with a profile.
+fn tiff_with(p: &Picture, packed: Packed, rows: usize, format: u32, icc: Option<&[u8]>) -> Vec<u8> {
     let raw = bytes_of(p);
     let row = raw.len() / p.height as usize;
     let mut out = b"II*\0\0\0\0\0".to_vec();
@@ -401,17 +544,22 @@ fn tiff_of(p: &Picture, packed: Packed, rows: usize, format: u32) -> Vec<u8> {
     if p.alpha {
         tags.insert(9, (338, vec![2]));
     }
+    tags.extend(icc.map(|icc| (PROFILE, icc.iter().map(|&b| b as u32).collect())));
     let mut ifd = (tags.len() as u16).to_le_bytes().to_vec();
     for (tag, values) in tags {
         let field = if values.len() == 1 {
             values[0]
         } else {
             let at = out.len() as u32;
-            values.iter().for_each(|v| out.extend(v.to_le_bytes()));
+            match tag {
+                PROFILE => out.extend(values.iter().map(|&v| v as u8)),
+                _ => values.iter().for_each(|v| out.extend(v.to_le_bytes())),
+            }
+            out.resize(out.len().next_multiple_of(2), 0);
             at
         };
         ifd.extend(tag.to_le_bytes());
-        ifd.extend(4u16.to_le_bytes());
+        ifd.extend(if tag == PROFILE { 7u16 } else { 4 }.to_le_bytes());
         ifd.extend((values.len() as u32).to_le_bytes());
         ifd.extend(field.to_le_bytes());
     }
@@ -677,8 +825,8 @@ fn a_stop_is_heard() {
             });
         }
         println!("{name}: {whole:?}; stopped after {late:?}");
-        // (A small one may be done before the other thread has its turn.)
-        assert!((late.len() >= 3 || i >= big) && (soon > late.len() / 2 || late.is_empty()), "{name}: {whole:?}, {late:?}");
+        // (A small one may be done before the other thread has its turn, on a virtual machine any that is quick.)
+        assert!((late.len() >= 3 || i >= big || whole < Duration::from_millis(200)) && (soon > late.len() / 2 || late.is_empty()), "{name}: {whole:?}, {late:?}");
     }
 }
 

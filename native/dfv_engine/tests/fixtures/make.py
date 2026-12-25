@@ -580,8 +580,10 @@ def webp_file(chunks):
     return b"RIFF" + struct.pack("<I", 4 + len(body)) + b"WEBP" + body
 
 
-# Windows' own JPEG XR encoder (WIC, through WPF's WmpBitmapEncoder), lossless:
-# one file per (name, WPF PixelFormats name, width, height, stride, bytes).
+# Windows' own JPEG XR encoder (WIC, through WPF's WmpBitmapEncoder), lossless, or
+# where the name says "_brightness_" lossy and without the colour, which the file's
+# directory doesn't say: one file per (name, WPF PixelFormats name, width, height,
+# stride, bytes).
 WPF_JXR = r"""
 param([string]$Dir)
 Add-Type -AssemblyName PresentationCore
@@ -592,7 +594,13 @@ foreach ($line in Get-Content (Join-Path $Dir 'list.txt')) {
   $pf = [System.Windows.Media.PixelFormats]::$fmt
   $bmp = [System.Windows.Media.Imaging.BitmapSource]::Create([int]$w, [int]$h, 96, 96, $pf, $null, $bytes, [int]$stride)
   $enc = New-Object System.Windows.Media.Imaging.WmpBitmapEncoder
-  $enc.Lossless = $true
+  if ($name -like '*_brightness_*') {
+    $enc.UseCodecOptions = $true
+    $enc.QualityLevel = 40
+    $enc.SubsamplingLevel = 0
+  } else {
+    $enc.Lossless = $true
+  }
   $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($bmp))
   $fs = [System.IO.File]::Create((Join-Path $Dir ($name + '.jxr')))
   $enc.Save($fs)
@@ -721,6 +729,18 @@ def make_all(out, np, Image, tifffile, imagecodecs, jpeg_parallel, formats, adob
     for turn in (2, 3, 4, 5, 6, 7, 8):
         put(f"jpeg_turn{turn}.jpg", pillow(pic, quality=92, exif=exif(x0112=turn)),
             f"EXIF orientation {turn}, no DRI")
+    # Headers with something between their segments, which libjpeg steps over (P5-9).
+    for src in ("turn8", "dpi240"):
+        with open(os.path.join(out, f"jpeg_{src}.jpg"), "rb") as fh:
+            blob = fh.read()
+        first = 4 + struct.unpack(">H", blob[4:6])[0]
+        for key, at, more, what in (
+                ("zero", first, b"\0", "one 0 after the first segment"),
+                ("junk", first, bytes(range(1, 25)), "24 bytes of junk after the first segment"),
+                ("dht", blob.rindex(b"\xff\xc4", 0, blob.index(b"\xff\xda")), b"\0\0", "two 0 before the last DHT"),
+                ("sos", blob.index(b"\xff\xda"), b"\0\0", "two 0 before the scan's header"),
+                ("empty", first, b"\xff\xe5\0\0", "an APP5 segment of length 0")):
+            put(f"jpeg_between_{key}_{src}.jpg", blob[:at] + more + blob[at:], f"jpeg_{src} with {what}")
     for turn in (1, 3, 6, 8):
         blob = pillow(pic, quality=92, exif=exif(x0112=turn)) if turn != 1 else pillow(pic, quality=92)
         put(f"jpeg_turn{turn}_cut60.jpg", blob[:int(len(blob) * 0.6)],
@@ -1282,8 +1302,7 @@ def make_tiff_t15(put, tiff, np, tifffile, imagecodecs):
     put("tif_zstd_bad_strip.tif", blob, "zstd, strip 4 zeroed from its middle on")
 
     # JPEG inside: grey (MinIsBlack) goes through Python's own strip plan
-    # ("jpeg TIFF", imagecodecs), YCbCr to libvips. Not ported to the engine
-    # yet: these pin down that it says needs_fallback, never a picture.
+    # ("jpeg TIFF", imagecodecs), YCbCr to libvips.
     t("tif_jpeg_grey.tif", lgrey, "grey JPEG strips (MinIsBlack), tifffile", compression="jpeg",
       rowsperstrip=16)
     t("tif_jpeg_ycbcr.tif", lrgb, "YCbCr JPEG strips, tifffile (libvips reads it in Python)", compression="jpeg",
@@ -1633,17 +1652,16 @@ def usual_warning(im, path, scrub, first):
     keeps one list of errors for the whole process, and its colour conversion on
     the pool now and then empties it, or adds to it, before libjpeg's words are
     taken from it: 1 to 8 opens in a hundred warn in other words (the pixels are
-    always the same). One open would record one of those now and then."""
+    always the same), on a full PC up to 40. One open would record one of those
+    now and then: 15 of them, or as many as it takes until one leads by 5."""
     said = [first]
-    # (On a full PC the other words come more often: then it is asked longer.)
-    while len(said) < 15 or (said.count(usual) * 3 < len(said) * 2 and len(said) < 90):
+    while len(said) < 15 or 2 * said.count(max(set(said), key=said.count)) < len(said) + 5:
+        if len(said) == 200:
+            raise SystemExit(f"make.py: {os.path.basename(path)}: no usual warning among {said}")
         store = im.ImageStore.open(path, workers=WORKERS, ram=RAM)
         store.done.wait(LOAD_TIMEOUT)
         said.append(scrub(store.warning) if store.warning else store.warning)
-        usual = max(set(said), key=said.count)
-    if said.count(usual) * 3 < len(said) * 2:
-        raise SystemExit(f"make.py: {os.path.basename(path)}: no usual warning among {said}")
-    return usual
+    return max(set(said), key=said.count)
 
 
 def bmp_by_hand(w, h, bits, rows, palette=None, compression=0, header=40, masks=None, size_image=None,
@@ -2255,10 +2273,9 @@ def make_avif_p53(put, np, Image, imagecodecs, adobe):
     transparency, turns, crops, grids, sequences, profiles and film grain,
     each against what Python (libavif, dav1d) makes of it. imagecodecs and
     Pillow write the pictures; the boxes neither writes are added after
-    (bench/heif_edit.py). dfv_engine's tests/avif.rs has the marks: within 2
+    (heif_edit.py). dfv_engine's tests/avif.rs has the marks: within 2
     levels, exact where no matrix is needed (`avif_lossless*`, `avif_grey*`),
     and three files Python itself is further off (GATE1 1.4 item 33)."""
-    sys.path.insert(1, os.path.join(REPO, "bench"))
     import heif_edit as he
 
     H, W = 149, 203                             # halved chroma ends inside a pair both ways
@@ -3360,8 +3377,16 @@ def make_rare_p58(put, np, Image, imagecodecs):
     for fmt in ("Bgr555", "Bgr565", "Bgr101010"):
         stride, data = wpf_pattern(np, fmt, W, H)
         wpf.append((f"jxr_wpf_{fmt.lower()}", fmt, W, H, stride, data))
+    for fmt, channels, dt in (("Bgr24", 3, "<u1"), ("Bgr32", 4, "<u1"), ("Bgra32", 4, "<u1"), ("Rgb48", 3, "<u2")):
+        a = np.dstack([pic, ramp])[:, :, :channels].astype(dt) * (257 if dt == "<u2" else 1)
+        row = W * channels * np.dtype(dt).itemsize
+        stride = row + (-row) % 4
+        rows = np.zeros((H, stride), np.uint8)
+        rows[:, :row] = np.ascontiguousarray(a).view(np.uint8).reshape(H, row)
+        wpf.append((f"jxr_wpf_brightness_{fmt.lower()}", fmt, W, H, stride, rows.tobytes()))
     for name, blob in wpf_jpeg_xr(wpf).items():
-        put(name + ".jxr", blob, f"{name[8:]} JPEG XR by Windows' own encoder (WPF), lossless")
+        put(name + ".jxr", blob, f"{name[8:]} JPEG XR by Windows' own encoder (WPF), " +
+            ("lossy, brightness alone" if "_brightness_" in name else "lossless"))
 
     # -- DDS (bcdec's BC1-BC5, then Pillow's readers) -------------------------------------------
     def blocks(n, size):

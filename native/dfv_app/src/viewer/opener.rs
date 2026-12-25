@@ -31,7 +31,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use dfv_engine::budget::ram_for_an_open;
-use dfv_engine::{worker_count, Budget, Error, Frame, Store};
+use dfv_engine::raw_preview::RawPreview;
+use dfv_engine::{worker_count, Budget, Error, Frame, Look, Store};
 
 use super::cache::{self, Stamp};
 use super::colour::Screen;
@@ -46,8 +47,21 @@ pub enum Trigger {
     Arrow,
     Open,
     Drop,
-    /// A camera RAW's real decode, after its embedded preview (§12b).
+    /// A camera RAW's real decode, needed while its embedded preview is shown (§12b).
     Raw,
+}
+
+impl Sensor {
+    /// Of a sensor's picture of `size` beside a JPEG of `shown` pixels.
+    pub fn beside(size: (u32, u32), shown: (u32, u32)) -> Sensor {
+        let as_good = shown.0.max(shown.1) as u64 * 100 >= size.0.max(size.1) as u64 * AS_GOOD;
+        if as_good { Sensor::Rests(size.0, size.1) } else { Sensor::AtOnce }
+    }
+
+    /// The picture is much smaller than the JPEG (Canon's sRAW and mRAW).
+    pub fn smaller(self, shown: (u32, u32)) -> bool {
+        matches!(self, Sensor::Rests(w, h) if (w.max(h) as u64) * 100 < shown.0.max(shown.1) as u64 * AS_GOOD)
+    }
 }
 
 impl Trigger {
@@ -68,11 +82,44 @@ impl Trigger {
 pub enum Raw {
     /// Not a RAW's preview or its real decode: any picture.
     No,
-    /// The RAW's embedded JPEG; the real decode follows when asked for.
+    /// The RAW's embedded JPEG; `Sensor` says whether it stays.
     Preview,
-    /// The RAW's real decode (Windows' codecs), loaded to the end before it
-    /// is handed over, to replace the preview.
+    /// The RAW's real decode, loaded to the end before it is handed over, to
+    /// replace the preview.
     Real,
+}
+
+/// What a RAW file has besides the JPEG it is shown by (PHASE6_DESIGN 5.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sensor {
+    /// A picture of this size, and the JPEG is as good to look at: it stays
+    /// until the picture itself is needed.
+    Rests(u32, u32),
+    /// A picture much larger than the JPEG, or something is wrong with the file,
+    /// which only reading it tells: it is read at once.
+    AtOnce,
+}
+
+/// Once it is known.
+pub type SensorCell = Arc<OnceLock<Sensor>>;
+
+/// A JPEG of at least this many hundredths of the sensor picture's length is as good to look at.
+const AS_GOOD: u64 = 90;
+
+/// `Sensor` for the RAW file `path`, shown by a JPEG of `shown` pixels, by the
+/// file's header: nothing is developed.
+pub fn sensor(path: &std::path::Path, shown: (u32, u32)) -> Sensor {
+    // (This takes no memory: where there is too little to develop the picture, the
+    // JPEG is what is wanted.)
+    let budget = Budget { ram: 1 << 50, workers: 1 };
+    let looked = std::panic::catch_unwind(|| match Store::look(path, budget) {
+        Ok(Look::Opened(store)) if store.header().note.is_none() => Some((store.header().width, store.header().height)),
+        _ => None,
+    });
+    match looked {
+        Ok(Some(size)) => Sensor::beside(size, shown),
+        _ => Sensor::AtOnce,
+    }
 }
 
 /// A store being loaded, and when its load ended.
@@ -86,6 +133,8 @@ pub struct Loading {
     /// The file as it was just before it was opened: what the next-picture
     /// cache knows the picture by when it is kept.
     pub stamp: Option<Stamp>,
+    /// Of a RAW's preview: empty yet (`Opener::want_look`).
+    pub sensor: SensorCell,
 }
 
 /// What the opener hands the window.
@@ -101,6 +150,8 @@ pub struct Opened {
 #[derive(Default)]
 struct Stats {
     opens: u64,
+    /// How many of these were a RAW's real decode.
+    reals: u64,
     made: u64,
     at_once: u32,
     most: u32,
@@ -109,11 +160,22 @@ struct Stats {
     stores: Vec<Arc<Store>>,
 }
 
+/// What is wanted of a file.
+enum Want {
+    /// The picture; of a RAW with a JPEG in it that (`Raw::Preview`).
+    Picture,
+    /// The RAW's real decode (`want_real`).
+    Real,
+    /// `Sensor`, for the size of the JPEG shown (`want_look`).
+    Look((u32, u32), SensorCell),
+}
+
 #[derive(Default)]
 struct Inner {
-    /// The newest picture asked for: its token, its path, and whether it is
-    /// a RAW's real decode (`want_real`).
-    wanted: Option<(u64, PathBuf, bool)>,
+    /// The newest asked for: its token, its path, and what of it.
+    wanted: Option<(u64, PathBuf, Want)>,
+    /// The real decode under way: told to stop as soon as anything else is asked for.
+    real: Option<Arc<Store>>,
     running: bool,
     retiring: Vec<Arc<Store>>,
     /// The window has taken the last result handed over (`_taken`).
@@ -131,6 +193,14 @@ struct Inner {
     first_armed: bool,
     first_handed: bool,
     first_slot: Option<Handed>,
+}
+
+impl Inner {
+    fn stop_real(&mut self) {
+        if let Some(store) = self.real.take() {
+            store.status().cancel();
+        }
+    }
 }
 
 /// What the first frame's thread gets: token, store, frame, colour.
@@ -165,6 +235,7 @@ pub fn get() -> &'static Opener {
 /// The opener's counts, for the test pipe.
 pub struct Counts {
     pub opens: u64,
+    pub reals: u64,
     pub made: u64,
     pub most: u32,
     pub problems: Vec<String>,
@@ -210,7 +281,7 @@ impl Opener {
     /// not running. Gives the token.
     pub fn want(&'static self, path: PathBuf) -> u64 {
         let token = self.token.fetch_add(1, Ordering::AcqRel) + 1;
-        self.ask(token, path, false);
+        self.ask(token, path, Want::Picture);
         token
     }
 
@@ -220,7 +291,9 @@ impl Opener {
     /// still waiting is forgotten. Gives the token.
     pub fn bump(&self) -> u64 {
         let token = self.token.fetch_add(1, Ordering::AcqRel) + 1;
-        self.lock().wanted = None;
+        let mut g = self.lock();
+        g.wanted = None;
+        g.stop_real();
         token
     }
 
@@ -229,14 +302,23 @@ impl Opener {
     /// asked for meanwhile.
     pub fn want_real(&'static self, token: u64, path: PathBuf) {
         if token == self.token() {
-            self.ask(token, path, true);
+            self.ask(token, path, Want::Real);
         }
     }
 
-    fn ask(&'static self, token: u64, path: PathBuf, real: bool) {
+    /// `Sensor` of the RAW whose preview of `shown` pixels is on screen, into
+    /// `told`; then `Msg::Opened`. A real decode wanted meanwhile comes instead.
+    pub fn want_look(&'static self, token: u64, path: PathBuf, shown: (u32, u32), told: SensorCell) {
+        if token == self.token() {
+            self.ask(token, path, Want::Look(shown, told));
+        }
+    }
+
+    fn ask(&'static self, token: u64, path: PathBuf, what: Want) {
         let start = {
             let mut g = self.lock();
-            g.wanted = Some((token, path, real));
+            g.stop_real();
+            g.wanted = Some((token, path, what));
             let start = !g.running;
             g.running = true;
             start
@@ -250,14 +332,18 @@ impl Opener {
             if spawned.is_err() {
                 let mut g = self.lock();
                 g.running = false;
-                if let Some((t, p, real)) = g.wanted.take() {
+                if let Some((t, p, what)) = g.wanted.take() {
+                    if let Want::Look(_, told) = what {
+                        let _ = told.set(Sensor::AtOnce);
+                        return self.post(Msg::Opened);
+                    }
                     g.inbox.push_back(Opened {
                         token: t,
                         path: p,
                         result: Err(Error::internal("a thread to open the picture on could not be started")),
                         decode_started: trace::now(),
                         read_ms: 0.0,
-                        raw: if real { Raw::Real } else { Raw::No },
+                        raw: if matches!(what, Want::Real) { Raw::Real } else { Raw::No },
                     });
                     self.post(Msg::Opened);
                 }
@@ -412,6 +498,7 @@ impl Opener {
         let g = self.lock();
         Counts {
             opens: g.stats.opens,
+            reals: g.stats.reals,
             made: g.stats.made,
             most: g.stats.most,
             problems: g.stats.problems.clone(),
@@ -427,7 +514,7 @@ impl Opener {
 
     fn run(&'static self) {
         loop {
-            let (token, path, real) = {
+            let (token, path, what) = {
                 let mut g = self.lock();
                 match g.wanted.take() {
                     Some(w) => w,
@@ -437,6 +524,12 @@ impl Opener {
                     }
                 }
             };
+            if let Want::Look(shown, told) = &what {
+                let _ = told.set(sensor(&path, *shown));
+                self.post(Msg::Opened);
+                continue;
+            }
+            let real = matches!(what, Want::Real);
             // The pictures replaced or skipped are read until their loaders
             // notice they have been told to stop; until then their memory isn't free.
             self.settle(Duration::from_secs(30));
@@ -459,6 +552,9 @@ impl Opener {
                     // replaces a preview that is whole): the window is not
                     // told of its load's end, it is given it ended.
                     let token_told = if real { 0 } else { token };
+                    if real {
+                        self.lock().real = Some(store.clone());
+                    }
                     self.start_load(token_told, store.clone(), frame.clone(), times.clone());
                     if real && !self.wait_loaded(token, &store, &times) {
                         self.retire(&store);
@@ -469,16 +565,13 @@ impl Opener {
                     let went_wrong = if real { store.status().error() } else { None };
                     // Still off the window's thread, while the load runs: how
                     // its colours get to the screen (`_open_one` 1927-1934).
-                    // A profile the engine can't be sure to convert as Python
-                    // does is not shown unconverted: the picture is refused
-                    // with that (needs_fallback) error.
                     let colour = went_wrong.map_or_else(|| Screen::for_header(store.header()), Err);
                     if token != self.token() {
                         self.retire(&store);
                         continue;
                     }
                     match colour {
-                        Ok(colour) => Ok(Loading { store, frame, colour, times, stamp }),
+                        Ok(colour) => Ok(Loading { store, frame, colour, times, stamp, sensor: SensorCell::default() }),
                         Err(e) => {
                             self.retire(&store);
                             Err(e)
@@ -524,11 +617,9 @@ impl Opener {
     /// picture has been asked for (false).
     fn wait_loaded(&self, token: u64, store: &Store, times: &OnceLock<(f64, f64)>) -> bool {
         loop {
-            if token != self.token() {
-                return false;
-            }
-            if times.get().is_some() {
-                return true;
+            if token != self.token() || times.get().is_some() {
+                self.lock().real = None;
+                return token == self.token();
             }
             store.status().wait_timeout(Duration::from_millis(50));
             if store.status().done() {
@@ -571,6 +662,7 @@ impl Opener {
                 g = self.changed.wait(g).unwrap_or_else(|p| p.into_inner());
             }
             g.stats.opens += 1;
+            g.stats.reals += u64::from(real);
             g.stats.at_once += 1;
             g.stats.most = g.stats.most.max(g.stats.at_once);
             // Nothing told to stop may still be loading when the next picture is budgeted.
@@ -600,8 +692,7 @@ impl Opener {
                 None => (Store::open_held(path, budget)?, false),
             };
             // Level 0 in memory of its own, or for an uncompressed RGB TIFF
-            // the file's mapping (P4-8, PHASE4_DESIGN 6.1): the named section
-            // for the Python tools is made only at a hand-off (P4-6, 4.2).
+            // the file's mapping (P4-8, PHASE4_DESIGN 6.1).
             let frame = store.frame()?;
             Ok((Arc::new(store), Arc::new(frame), preview))
         })
@@ -667,7 +758,12 @@ impl Opener {
 /// a RAW, no JPEG the engine takes in it, or `DFV_RAW_PREVIEW=0` (decision
 /// 3 is pending: the switch turns the preview off). No COM here: the
 /// preview is read by the engine's JPEG readers.
-fn raw_preview(path: &std::path::Path, budget: Budget) -> Option<Store> {
+pub fn raw_preview(path: &std::path::Path, budget: Budget) -> Option<Store> {
+    Store::open_preview(path, &preview_in(path, budget.ram)?, budget).ok()
+}
+
+/// Where that JPEG is.
+pub fn preview_in(path: &std::path::Path, ram: u64) -> Option<RawPreview> {
     if std::env::var("DFV_RAW_PREVIEW").is_ok_and(|v| v == "0") {
         return None;
     }
@@ -675,8 +771,7 @@ fn raw_preview(path: &std::path::Path, budget: Budget) -> Option<Store> {
     if dfv_engine::identify(&file).ok()? != Some(dfv_engine::Kind::Raw) {
         return None;
     }
-    let p = dfv_engine::raw_preview::find(&file, budget.ram).ok()??;
-    Store::open_preview(path, &p, budget).ok()
+    dfv_engine::raw_preview::find(&file, ram).ok()?
 }
 
 /// The store's decode workers for a picture opened in the window:

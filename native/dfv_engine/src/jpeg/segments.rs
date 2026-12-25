@@ -15,6 +15,7 @@
 //! if the walk fails there, the first 64 MiB (jpeg_parallel.py:513-525); one
 //! walk over at most the first 64 MiB gives the same answer (design §5.1).
 
+use crate::colour::adobe_rgb;
 use crate::text::round4;
 use crate::sane_ppi;
 
@@ -65,6 +66,19 @@ pub struct Segment {
 /// `_segments`: each length-bearing segment up to and including the first
 /// SOS. The scan's data starts at the last segment's `end`.
 pub fn segments(data: &[u8]) -> Result<Vec<Segment>, WalkError> {
+    walk(data, false)
+}
+
+/// `segments` as libjpeg finds them (jdmarker.c's `next_marker` and
+/// `skip_variable`): bytes between two segments are passed over, and an APPn,
+/// COM or DNL segment that says it is shorter than its own length is an empty one.
+/// Every fast way of reading a JPEG goes by `segments`; a file that only this
+/// one gets through is libjpeg-turbo's (`rare.rs`).
+pub fn segments_loose(data: &[u8]) -> Result<Vec<Segment>, WalkError> {
+    walk(data, true)
+}
+
+fn walk(data: &[u8], loose: bool) -> Result<Vec<Segment>, WalkError> {
     if data.len() < 2 || data[0] != 0xFF || data[1] != 0xD8 {
         return Err(WalkError::NotJpeg);
     }
@@ -75,10 +89,14 @@ pub fn segments(data: &[u8]) -> Result<Vec<Segment>, WalkError> {
         if i + 4 > size {
             return Err(WalkError::CutShort);
         }
-        if data[i] != 0xFF {
-            return Err(WalkError::Damaged);
-        }
         let marker = data[i + 1];
+        if data[i] != 0xFF || marker == 0 {
+            if !loose {
+                return Err(WalkError::Damaged);
+            }
+            i += 1;
+            continue;
+        }
         if marker == 0xFF {
             i += 1; // fill byte before a marker
             continue;
@@ -91,6 +109,7 @@ pub fn segments(data: &[u8]) -> Result<Vec<Segment>, WalkError> {
             return Err(WalkError::NoImageData);
         }
         let length = ((data[i + 2] as usize) << 8) | data[i + 3] as usize;
+        let length = if loose && matches!(marker, 0xDC | 0xE0..=0xEF | 0xFE) { length.max(2) } else { length };
         if length < 2 || i + 2 + length > size {
             return Err(WalkError::CutShort);
         }
@@ -245,6 +264,9 @@ pub struct FrameInfo {
 ///   1..=100 goes in slot `n`, a later one replacing an earlier; the chunks are
 ///   joined from 1 up to the first empty slot. The count byte is ignored.
 ///   (`read_plan` instead gives None unless the numbers are exactly `1..k`.)
+///   A picture in three colours without such a segment, not even a damaged
+///   one, that EXIF says is in Adobe RGB gets the profile of
+///   `colour::adobe_rgb` (P6-C1; not from libvips).
 /// - **ppi** (`xres` in pixels per mm, then `round(xres*25.4, 4)`, kept when
 ///   over 26, then `sane_ppi`):
 ///   - Exif XResolution and YResolution (RATIONAL; a zero denominator reads
@@ -264,6 +286,8 @@ pub struct Facts {
     /// what the file says, not a default.
     pub turn_given: bool,
     pub icc: Option<Vec<u8>>,
+    /// A profile or EXIF says what the colours are.
+    pub colours_given: bool,
     pub ppi: Option<f64>,
     pub adobe_transform: Option<u8>,
 }
@@ -309,8 +333,17 @@ fn is_sof(marker: u8) -> bool {
 /// say everything about it. Err when the walk itself fails (the file is not a
 /// JPEG, or its header is damaged or cut short).
 pub fn read_header(data: &[u8]) -> Result<JpegHeader, WalkError> {
+    header_by(data, segments)
+}
+
+/// `read_header` by libjpeg's own walk (`segments_loose`).
+pub fn read_header_loose(data: &[u8]) -> Result<JpegHeader, WalkError> {
+    header_by(data, segments_loose)
+}
+
+fn header_by(data: &[u8], walk: fn(&[u8]) -> Result<Vec<Segment>, WalkError>) -> Result<JpegHeader, WalkError> {
     let head = &data[..data.len().min(HEAD_MAX)];
-    let segs = segments(head)?;
+    let segs = walk(head)?;
     let plan = if head.len() >= 3 && head[2] == 0xFF {
         plan_from(head, &segs)
     } else {
@@ -342,7 +375,8 @@ pub fn read_header(data: &[u8]) -> Result<JpegHeader, WalkError> {
         }
     }
     let scan = segs.last().map(|s| s.end).unwrap_or(0);
-    Ok(JpegHeader { frame, restart, scan, facts: facts(head, &segs), plan })
+    let facts = facts(head, &segs, frame.as_ref().map_or(0, |f| f.bands));
+    Ok(JpegHeader { frame, restart, scan, facts, plan })
 }
 
 /// `read_plan` (jpeg_parallel.py:480-533): the parallel plan, or why not.
@@ -515,11 +549,12 @@ const DEFAULT_XRES: f64 = 72.0 / 25.4;
 const ICC_CHUNKS: usize = 100;
 
 /// The header facts, by libvips' rules (see [`Facts`]).
-fn facts(head: &[u8], segs: &[Segment]) -> Facts {
+fn facts(head: &[u8], segs: &[Segment], bands: u8) -> Facts {
     let mut exif: Option<&[u8]> = None;
     let mut jfif_xres: Option<f64> = None;
     let mut adobe_transform = None;
     let mut chunks: Vec<Option<&[u8]>> = vec![None; ICC_CHUNKS];
+    let mut a_profile = false;
     for s in segs {
         let p = &head[s.start..s.end];
         match s.marker {
@@ -536,9 +571,10 @@ fn facts(head: &[u8], segs: &[Segment]) -> Facts {
                 }
             }
             0xE1 if exif.is_none() && p.len() > 4 && p.starts_with(b"Exif") => exif = Some(p),
-            0xE2 if p.len() > 14 && p.starts_with(b"ICC_PROFILE") => {
-                let n = p[12] as usize;
-                if (1..=ICC_CHUNKS).contains(&n) {
+            0xE2 if p.starts_with(b"ICC_PROFILE") => {
+                a_profile = true;
+                let n = p.get(12).map_or(0, |&n| n as usize);
+                if p.len() > 14 && (1..=ICC_CHUNKS).contains(&n) {
                     chunks[n - 1] = Some(&p[14..]);
                 }
             }
@@ -552,12 +588,16 @@ fn facts(head: &[u8], segs: &[Segment]) -> Facts {
         Some(t @ 2..=8) => t as u8,
         _ => 1,
     };
+    // (A profile, a damaged one too, goes before what EXIF says, which then isn't
+    // looked for; and neither greys nor inks are RGB.)
+    let said = exif.filter(|_| !a_profile && bands == 3).and_then(|e| adobe_rgb::said(e.get(6..)?, tags.exif?));
     let xres = tags.xres_mm().or(jfif_xres).unwrap_or(DEFAULT_XRES);
     let ppi = round4(xres * 25.4);
     Facts {
         turn,
         turn_given: matches!(tags.orientation, Some(1..=8)),
-        icc: if icc.is_empty() { None } else { Some(icc) },
+        colours_given: a_profile || said.is_some(),
+        icc: if said == Some(true) { Some(adobe_rgb::PROFILE.to_vec()) } else { Some(icc).filter(|icc| !icc.is_empty()) },
         ppi: if ppi > 26.0 { sane_ppi(ppi) } else { None },
         adobe_transform,
     }
@@ -570,6 +610,8 @@ pub(crate) struct ExifTags {
     xres: Option<f64>,
     yres: Option<f64>,
     unit: Option<u32>,
+    /// Where the EXIF directory is.
+    exif: Option<u32>,
 }
 
 impl ExifTags {
@@ -627,6 +669,7 @@ pub(crate) fn exif_tags(tiff: &[u8]) -> ExifTags {
             0x011A => out.xres = rational().or(out.xres),
             0x011B => out.yres = rational().or(out.yres),
             0x0128 => out.unit = short_or_long().or(out.unit),
+            0x8769 => out.exif = short_or_long().or(out.exif),
             _ => {}
         }
     }
@@ -739,6 +782,32 @@ mod tests {
         assert_eq!(segments(f).unwrap(), vec![Segment { marker: 0xDA, start: 12, end: 12 }]);
         assert_eq!(WalkError::CutShort.to_string(), "JPEG header is cut short");
         assert_eq!(read_plan(b"\xff\xd8\x00\x00").unwrap_err(), Refusal::NotJpeg);
+    }
+
+    #[test]
+    fn what_libjpeg_steps_over() {
+        let whole = file(&[exif(&[(TURN, 3, (6, 0))]), sof_grey(40, 30), sos1()]);
+        let good = read_header(&whole).unwrap();
+        assert_eq!(read_header_loose(&whole).unwrap(), good);
+        let second = segments(&whole).unwrap()[0].end;
+        // (What is put before the second segment, and what the strict walk says.)
+        let odd: [(&[u8], WalkError); 6] = [
+            (b"\0", WalkError::Damaged),
+            (b"\x12\x34\xff\0\x56", WalkError::Damaged),
+            (b"\xff\0", WalkError::Damaged),
+            (b"\xff\xe5\0\0", WalkError::CutShort),
+            (b"\xff\xfe\0\x01", WalkError::CutShort),
+            (b"\xff\xe5\0\0\0", WalkError::CutShort),
+        ];
+        for (between, strict) in odd {
+            let f = [&whole[..second], between, &whole[second..]].concat();
+            assert_eq!(read_header(&f).unwrap_err(), strict, "{between:x?}");
+            let h = read_header_loose(&f).unwrap();
+            assert_eq!((&h.frame, &h.facts, h.scan), (&good.frame, &good.facts, good.scan + between.len()), "{between:x?}");
+        }
+        // A table without a length is no table, and a file has to go on.
+        assert_eq!(segments_loose(b"\xff\xd8\xff\xdb\0\0\0\0").unwrap_err(), WalkError::CutShort);
+        assert_eq!(segments_loose(b"\xff\xd8\0\0\0\0\0\0").unwrap_err(), WalkError::CutShort);
     }
 
     #[test]

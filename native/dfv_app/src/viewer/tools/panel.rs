@@ -77,7 +77,8 @@ pub enum Wish {
     Crop,
     /// Other lines on the box: `model.thirds`, `model.trim_line()`.
     Lines,
-    /// Another format is chosen: `now.loses` is about the one before.
+    /// Another format is chosen: `now.loses` is about the one before, until its
+    /// caller tells it.
     Format,
     Preview,
     Export,

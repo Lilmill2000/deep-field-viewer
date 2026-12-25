@@ -9,8 +9,8 @@
 //! `size_to_show`.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::budget::Budget;
 use crate::error::Error;
@@ -18,9 +18,9 @@ use crate::export::geometry::is_level;
 use crate::how::{self, How};
 use crate::messages;
 use crate::planner::Planned;
-use crate::rich::{Picture, Samples};
+use crate::rich::{More, Picture, Samples};
 use crate::sniff::Kind;
-use crate::store::{Fill, Header, Plan};
+use crate::store::{Fill, Header, Opaque, Plan};
 use crate::PAGE;
 
 mod draw;
@@ -63,7 +63,12 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<Pla
         _ => format!("SVG via resvg, drawn {times} times its size"),
     };
     let scratch = drawing.scratch(header.band_h);
-    Ok(Some((header, Plan::Bands { fill: Box::new(Bands(drawing)), scratch })))
+    // (What a drawing leaves clear can be seen through, and nearly all do. One that
+    // doesn't says so once it is drawn: `Bands::opaque`.)
+    header.alpha = true;
+    header.more = Some(More { alpha: true, bits: 8, brightened: false, measured: None });
+    let bands = Bands { drawing, seen_through: AtomicBool::new(false), left: Mutex::new(vec![true; view.height as usize]), opaque: header.opaque.clone() };
+    Ok(Some((header, Plan::Bands { fill: Box::new(bands), scratch })))
 }
 
 /// The drawing in the file at `path`, opened as `how` says, with what is clear
@@ -83,7 +88,7 @@ pub fn picture(path: &Path, how: How, budget: Budget, stop: &AtomicI32) -> Resul
     let band = crate::BAND as usize * row;
     let bands = samples.len().div_ceil(band);
     // (Every band's rows go to its own part.)
-    let parts: Vec<_> = samples.chunks_mut(band).map(|part| std::sync::Mutex::new(Some(part))).collect();
+    let parts: Vec<_> = samples.chunks_mut(band).map(|part| Mutex::new(Some(part))).collect();
     crate::work::run_tasks(bands, drawing.workers(budget.workers), stop, |b| {
         let part = parts[b].lock().unwrap_or_else(|p| p.into_inner()).take();
         let part = part.ok_or_else(|| Error::internal("a band was drawn twice"))?;
@@ -209,7 +214,26 @@ fn divided([r, g, b, a]: [u8; 4]) -> [u8; 4] {
     [up(r), up(g), up(b), a]
 }
 
-struct Bands(Drawing);
+struct Bands {
+    drawing: Drawing,
+    /// Some of it can be.
+    seen_through: AtomicBool,
+    /// The rows that haven't been drawn yet; and what hears when all have, and
+    /// nothing can be seen through in any.
+    left: Mutex<Vec<bool>>,
+    opaque: Opaque,
+}
+
+impl Bands {
+    /// Rows `y0..y1` were drawn, and nothing shows through them.
+    fn covered(&self, y0: u32, y1: u32) {
+        let mut left = self.left.lock().unwrap_or_else(|p| p.into_inner());
+        left[y0 as usize..y1 as usize].fill(false);
+        if !left.contains(&true) {
+            self.opaque.tell();
+        }
+    }
+}
 
 impl Fill for Bands {
     fn fill(&self, rows: &mut [u8], stride: usize, y0: u32, y1: u32) -> Result<(), Error> {
@@ -217,24 +241,30 @@ impl Fill for Bands {
     }
 
     fn fill_or_stop(&self, rows: &mut [u8], stride: usize, y0: u32, y1: u32, stop: &AtomicI32) -> Result<(), Error> {
-        let row = self.0.view().width as usize;
-        self.0.rows(y0, y1, stop, |drawn| {
+        let row = self.drawing.view().width as usize;
+        let mut covered = !self.seen_through.load(Ordering::Relaxed);
+        self.drawing.rows(y0, y1, stop, |drawn| {
             for (to, from) in rows.chunks_mut(stride).zip(drawn.chunks_exact(row * 4)) {
                 on_page(from, &mut to[..row * 3]);
+                covered = covered && from.chunks_exact(4).fold(255, |all, p| all & p[3]) == 255;
             }
         })?;
         if stop.load(Ordering::Relaxed) != 0 {
             return Err(Error::cancelled());
         }
+        match covered {
+            true => self.covered(y0, y1),
+            false => self.seen_through.store(true, Ordering::Relaxed),
+        }
         Ok(())
     }
 
     fn workers(&self, cap: usize) -> usize {
-        self.0.workers(cap)
+        self.drawing.workers(cap)
     }
 
     fn holds(&self) -> u64 {
-        self.0.holds()
+        self.drawing.holds()
     }
 }
 

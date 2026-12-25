@@ -516,6 +516,7 @@ impl App {
         self.last_render_ms = 0.0;
         if (new.zoom, new.cx, new.cy) != (old.zoom, old.cx, old.cy) {
             self.refresh_chrome(false);
+            self.zoomed_in();
         }
         if !self.frame_made || self.buf.is_none() || self.picture.is_none() || self.waiting.is_some() {
             // (While the waiting preview is shown the view changes unseen, as Python's.)
@@ -628,10 +629,6 @@ impl App {
             (a, b) => a.or(b),
         };
         self.present_rows(changed);
-        if self.tool_wait.is_some() {
-            // The levels the tools get may be all in now (§13.1 step 2).
-            self.tool_wait_check();
-        }
         changed.is_some()
     }
 

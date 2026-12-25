@@ -60,7 +60,7 @@ fn assert_sentence(e: &Error, kind: ErrorKind, text: &str) {
     assert_eq!(e.kind, kind, "{e}");
     assert_eq!(e.to_string(), text);
     assert_eq!(e.errno, None);
-    assert!(!e.final_ && !e.needs_fallback);
+    assert!(!e.final_);
     assert_eq!(plain_words(e, Doing::Open), text);
 }
 

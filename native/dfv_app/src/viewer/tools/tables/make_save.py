@@ -134,7 +134,7 @@ class Program:
         self.win.new_box()
 
 
-# (Not the one of 1.1.0's that this version can't write yet.)
+# (Not the one that couldn't be written yet when the table was made, and that can be without loss now, which 1.1.0's can't.)
 KEYS = [k for k in im.formats.SAVE if k != "jxr"]
 LOSSY = [k for k in KEYS if im.formats.SAVE[k].quality]
 NAMES = ["=", "=", "=", "new", "a new one", "v1.2", "new.JPG", "new.jpeg", "x.tif", "x.TIFF", "y.png", "z.webp", "q.jxl",

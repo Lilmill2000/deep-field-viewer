@@ -17,7 +17,7 @@
 
 use crate::error::Error;
 use crate::jpeg::rare::VIPS_RAN_OUT;
-use crate::jpeg::segments::segments;
+use crate::jpeg::segments::segments_loose;
 use crate::messages;
 
 /// How many of libjpeg's warnings libvips takes before it calls the file an
@@ -65,7 +65,7 @@ fn progressive(sof: u8) -> bool {
 /// The first scan's facts: whether it holds the whole picture, where its
 /// data starts, and how many restart markers belong in it.
 fn first_scan(data: &[u8]) -> Option<(bool, usize, u64)> {
-    let segs = segments(data).ok()?;
+    let segs = segments_loose(data).ok()?;
     let sof = segs.iter().find(|s| matches!(s.marker, 0xC0..=0xCF) && !matches!(s.marker, 0xC4 | 0xC8 | 0xCC))?;
     let sos = segs.last().filter(|s| s.marker == 0xDA)?;
     let f = &data[sof.start..sof.end];

@@ -21,9 +21,9 @@
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::icc::{Icc, No};
+use super::icc::Icc;
 use super::lcms::{blend, inverse, linear_interp, srgb_colorants};
-use super::{intent, lcms_header, pipe, unsure, LCMS_2_20};
+use super::{intent, lcms_header, pipe, LCMS_2_20};
 use crate::error::Error;
 use crate::work::{spread, workers_for_in};
 
@@ -59,16 +59,19 @@ pub const SAID: [&str; 5] = [UNREADABLE, TOO_NEW, NO_TABLE, NOT_INKS, OTHER_TABL
 /// is found as Little CMS finds it, to the last of its 16 bits. From there it
 /// is one matrix (`to_linear`) and sRGB's curve (`curve`), both worked out
 /// here from the published standards.
+///
+/// Where no way leads from the profile (it is damaged, for other inks, a
+/// device link) the general one is used and that is said. libvips shows the
+/// first three inks as red, green and blue then, a picture in wild colours
+/// (P5-9).
 pub struct Inks {
-    /// None: no way leads from the profile, and the first three samples are
-    /// shown as they are.
-    table: Option<Arc<Table>>,
+    table: Arc<Table>,
     said: Option<&'static str>,
 }
 
 impl std::fmt::Debug for Inks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Inks").field("table", &self.table.is_some()).field("said", &self.said).finish()
+        f.debug_struct("Inks").field("said", &self.said).finish()
     }
 }
 
@@ -81,16 +84,24 @@ const PER_WORKER: usize = 1 << 19;
 impl Inks {
     /// For a CMYK picture that carries `icc`.
     pub fn new(icc: Option<&[u8]>) -> Result<Inks, Error> {
-        let own = match icc.filter(|icc| !icc.is_empty()) {
-            Some(icc) => own(icc)?,
-            None => Own::Not(None),
+        Inks::of(icc, true)
+    }
+
+    /// `new`, whatever the inks come out as: what LittleCMS makes of the
+    /// profile. (The tests compare it with LittleCMS itself.)
+    pub fn way(icc: Option<&[u8]>) -> Result<Inks, Error> {
+        Inks::of(icc, false)
+    }
+
+    fn of(icc: Option<&[u8]>, sensible: bool) -> Result<Inks, Error> {
+        let own = icc.filter(|icc| !icc.is_empty()).map(|icc| own(icc, sensible));
+        let said = match own {
+            Some(Ok((table, said))) => return Ok(Inks { table, said }),
+            Some(Err(why)) => Some(why),
+            None => None,
         };
-        let (table, said) = match own {
-            Own::Table(icc, intent, said) => (table_of(icc, intent)?, said),
-            Own::NoWay(said) => (None, said),
-            Own::Not(said) => (table_of(CMYK_ICC, pipe::RELATIVE)?, said),
-        };
-        Ok(Inks { table, said })
+        let general = table_of(CMYK_ICC, pipe::RELATIVE).ok_or_else(|| Error::internal("the general profile for inks can't be read"))?;
+        Ok(Inks { table: general, said })
     }
 
     /// Why the picture's own profile isn't used, or not as it is meant to be.
@@ -102,30 +113,13 @@ impl Inks {
     /// how much paper shows, not how much ink there is (every CMYK JPEG).
     pub fn rgb8(&self, px: &[u8], paper: bool, rgb: &mut [u8]) {
         let turn = if paper { 0xFF } else { 0 };
-        match &self.table {
-            Some(t) => t.run::<false>(Level::best(), px, turn, rgb),
-            None => {
-                for (p, out) in px.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
-                    out.copy_from_slice(&[p[0] ^ turn, p[1] ^ turn, p[2] ^ turn]);
-                }
-            }
-        }
+        self.table.run::<false>(Level::best(), px, turn, rgb);
     }
 
     /// 16-bit samples (two bytes each, machine order), four a pixel, to
     /// 8-bit RGB.
     pub fn rgb16(&self, px: &[u8], rgb: &mut [u8]) {
-        match &self.table {
-            Some(t) => t.run::<true>(Level::best(), px, 0, rgb),
-            None => {
-                for (p, out) in px.chunks_exact(8).zip(rgb.chunks_exact_mut(3)) {
-                    for (s, out) in p.chunks_exact(2).zip(out) {
-                        // (As they are: what is over 255 is cut.)
-                        *out = u16::from_ne_bytes([s[0], s[1]]).min(255) as u8;
-                    }
-                }
-            }
-        }
+        self.table.run::<true>(Level::best(), px, 0, rgb);
     }
 
     /// A whole picture of 8-bit samples (`rgb8`) on the engine's pool, on
@@ -151,34 +145,67 @@ impl Inks {
     }
 }
 
-/// What a picture's own profile is good for.
-enum Own<'a> {
-    /// Its table by this rendering intent.
-    Table(&'a [u8], usize, Option<&'static str>),
-    /// Nothing: the general profile is used.
-    Not(Option<&'static str>),
-    /// It is for inks, but no way leads from it.
-    NoWay(Option<&'static str>),
+/// The table of a picture's own profile, and what is said of it; or why it has
+/// none that can be used. `sensible`: nor one that is not `believable`.
+fn own(icc: &[u8], sensible: bool) -> Result<(Arc<Table>, Option<&'static str>), &'static str> {
+    let head = lcms_header(icc).ok_or(UNREADABLE)?;
+    if head.version > LCMS_2_20 {
+        return Err(TOO_NEW);
+    }
+    // ("4CLR": four inks that it doesn't name; its table knows them.)
+    let linked = [b"link", b"abst", b"nmcl"].iter().any(|c| &icc[12..16] == *c);
+    if linked || !matches!(&icc[16..20], b"CMYK" | b"4CLR") {
+        return Err(NOT_INKS);
+    }
+    let intent = intent(icc, &head).ok_or(NO_TABLE)?;
+    if !matches!(&icc[20..24], b"XYZ " | b"Lab ") {
+        return Err(UNREADABLE);
+    }
+    let table = table_of(icc, intent).ok_or(UNREADABLE)?;
+    if sensible && !believable(&table, &icc[16..20] == b"CMYK") {
+        return Err(UNREADABLE);
+    }
+    Ok((table, (intent != pipe::RELATIVE).then_some(OTHER_TABLE)))
 }
 
-fn own(icc: &[u8]) -> Result<Own<'_>, Error> {
-    let Some(head) = lcms_header(icc) else { return Ok(Own::Not(Some(UNREADABLE))) };
-    if head.version > LCMS_2_20 {
-        return Ok(Own::Not(Some(TOO_NEW)));
+/// Whether a picture may go by `table`: no ink has to be light and nearly
+/// neutral, all of it dark, and the way from paper to black has to go down
+/// without a jump back and stay near grey. Of the coloured inks (`named`: they
+/// are cyan, magenta and yellow, in that order) each has to darken the paper,
+/// without getting dark itself, and hold back its own light the most. A damaged
+/// table is read as well as it goes, and paints wild colours (as
+/// `super::believable` has it for RGB).
+fn believable(table: &Table, named: bool) -> bool {
+    const STEPS: usize = 17;
+    let shown = |ink: &dyn Fn(u8) -> [u8; 4]| {
+        let px: Vec<u8> = (0..STEPS).flat_map(|i| ink((i * 255 / (STEPS - 1)) as u8)).collect();
+        let mut rgb = vec![0u8; STEPS * 3];
+        table.run::<false>(Level::Plain, &px, 0, &mut rgb);
+        rgb.chunks_exact(3).map(|c| [c[0] as i32, c[1] as i32, c[2] as i32]).collect::<Vec<_>>()
+    };
+    let light = |c: &[i32; 3]| c.iter().sum::<i32>() / 3;
+    let spread = |c: &[i32; 3]| c.iter().max().unwrap() - c.iter().min().unwrap();
+    // (How far it climbs back anywhere on the way.)
+    let climbs = |way: &[[i32; 3]]| {
+        let mut least = i32::MAX;
+        way.iter().map(|c| { least = least.min(light(c)); light(c) - least }).max().unwrap()
+    };
+    let all = shown(&|v| [v; 4]);
+    if light(&all[0]) < 150 || spread(&all[0]) > 80 || light(&all[STEPS - 1]) > 110 || climbs(&all) > 32 {
+        return false;
     }
-    if [b"link", b"abst", b"nmcl"].iter().any(|c| &icc[12..16] == *c) {
-        return Err(unsure("a device link, an abstract profile or named colours"));
+    if !named {
+        return true;
     }
-    let Some(intent) = intent(icc, &head) else { return Ok(Own::Not(Some(NO_TABLE))) };
-    let said = (intent != pipe::RELATIVE).then_some(OTHER_TABLE);
-    let pcs = &icc[20..24];
-    match &icc[16..20] {
-        b"CMYK" if pcs == b"XYZ " || pcs == b"Lab " => Ok(Own::Table(icc, intent, said)),
-        b"CMYK" => Ok(Own::NoWay(said)),
-        // "4CLR" to "FCLR": four inks nobody names, or more.
-        [b'4'..=b'9' | b'A'..=b'F', b'C', b'L', b'R'] => Ok(Own::NoWay(said)),
-        _ => Ok(Own::Not(Some(NOT_INKS))),
+    let black = shown(&|v| [0, 0, 0, v]);
+    if light(&black[STEPS - 1]) > 135 || climbs(&black) > 32 || black.iter().any(|c| spread(c) > 100) {
+        return false;
     }
+    (0..3).all(|own| {
+        let way = shown(&|v| std::array::from_fn(|i| if i == own { v } else { 0 }));
+        let full = &way[STEPS - 1];
+        light(full) >= 70 && climbs(&way) <= 32 && full[own] < 200 && full.iter().all(|&v| v >= full[own])
+    })
 }
 
 /// The table made last, and the profile and intent it is of: making one takes
@@ -189,25 +216,21 @@ static LAST: Mutex<Option<(Vec<u8>, usize, Arc<Table>)>> = Mutex::new(None);
 
 const KEPT: usize = 4 << 20;
 
-/// The table for `icc` by `intent`; None when Little CMS builds no way from it.
-fn table_of(icc: &[u8], intent: usize) -> Result<Option<Arc<Table>>, Error> {
+/// The table for `icc` by `intent`; None when no way leads from it.
+fn table_of(icc: &[u8], intent: usize) -> Option<Arc<Table>> {
     let last = || LAST.lock().unwrap_or_else(|p| p.into_inner());
     if let Some((of, by, table)) = &*last() {
         if *by == intent && of == icc {
-            return Ok(Some(table.clone()));
+            return Some(table.clone());
         }
     }
-    let Some(head) = lcms_header(icc) else { return Ok(None) };
-    let stages = match pipe::link_inks(&Icc { data: icc, tags: &head.tags }, head.version, intent) {
-        Ok(stages) => stages,
-        Err(No::Refused(_)) => return Ok(None),
-        Err(No::NotPorted(why)) => return Err(unsure(why)),
-    };
+    let head = lcms_header(icc)?;
+    let stages = pipe::link_inks(&Icc { data: icc, tags: &head.tags }, head.version, intent).ok()?;
     let table = Arc::new(Table::new(&pipe::inks16(stages)));
     if icc.len() <= KEPT {
         *last() = Some((icc.to_vec(), intent, table.clone()));
     }
-    Ok(Some(table))
+    Some(table)
 }
 
 // -- From XYZ to sRGB -----------------------------------------------------------------
@@ -596,6 +619,7 @@ mod tests {
     }
 
     fn levels() -> Vec<Level> {
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut all = vec![Level::Plain];
         #[cfg(target_arch = "x86_64")]
         {
@@ -801,17 +825,44 @@ mod tests {
             (b"no profile".to_vec(), Some(UNREADABLE), general),
             (changed(8, &[4, 0x50]), Some(TOO_NEW), general),
             (changed(16, b"RGB "), Some(NOT_INKS), general),
-            (changed(16, b"6CLR"), None, [10, 200, 30]),
-            (changed(20, b"Luv "), None, [10, 200, 30]),
+            (changed(16, b"6CLR"), Some(NOT_INKS), general),
+            (changed(16, b"4CLR"), None, general),
+            (changed(20, b"Luv "), Some(UNREADABLE), general),
+            (changed(12, b"link"), Some(NOT_INKS), general),
         ] {
             let inks = Inks::new(Some(&icc)).unwrap();
             assert_eq!((inks.said(), colour(&inks)), (said, want));
         }
-        assert!(Inks::new(Some(&changed(12, b"link"))).unwrap_err().needs_fallback);
-        // As they are, at 16 bits too.
-        let inks = Inks::new(Some(&changed(16, b"6CLR"))).unwrap();
-        let mut rgb = [0u8; 3];
-        inks.rgb16(&bytes16(&[[9, 255, 40_000, 3]]), &mut rgb);
-        assert_eq!(rgb, [9, 255, 255]);
+    }
+
+    /// A profile whose tables are damaged paints no picture in wild colours.
+    #[test]
+    fn a_damaged_table_is_not_followed() {
+        let of = |tag: &[u8]| {
+            let n = u32::from_be_bytes(CMYK_ICC[128..132].try_into().unwrap()) as usize;
+            let entry = (0..n).map(|i| &CMYK_ICC[132 + 12 * i..144 + 12 * i]).find(|e| &e[..4] == tag).unwrap();
+            let number = |at: usize| u32::from_be_bytes(entry[at..at + 4].try_into().unwrap()) as usize;
+            number(4)..number(4) + number(8)
+        };
+        let table = of(b"A2B1");
+        let size = table.len();
+        assert!(size > 20_000, "{size}");
+        let mut next = noise(5);
+        let mut damaged = |part: std::ops::Range<usize>, fill: Option<u8>| {
+            let mut icc = CMYK_ICC.to_vec();
+            for b in &mut icc[table.start + part.start..table.start + part.end] {
+                *b = fill.unwrap_or_else(|| next() as u8);
+            }
+            Inks::new(Some(&icc)).unwrap().said
+        };
+        for (what, part, fill) in [
+            ("second half zero", size / 2..size, Some(0)),
+            ("the colours zero", size / 10..size - size / 10, Some(0)),
+            ("the colours ff", size / 10..size - size / 10, Some(0xFF)),
+            ("the colours noise", size / 10..size - size / 10, None),
+            ("the end zero", size - 256..size, Some(0)),
+        ] {
+            assert_eq!(damaged(part, fill), Some(UNREADABLE), "{what}");
+        }
     }
 }

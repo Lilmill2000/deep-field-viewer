@@ -363,6 +363,9 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
     let Head { plain, mode, w, h, maxval, start } = head;
     // Pillow's mode "I": grey with more than 8 bits.
     let wide = mode == 'L' && maxval > 255;
+    // Pillow brings a colour picture with more than 8 bits to 8. Here a save can
+    // have them all (`rare::with_more`), and the frame has Pillow's numbers.
+    let deep = maxval > 255;
     // _check_need(w, h, per_pixel, budget, kind, per_row=16), as _read_pillow works it out.
     let per_pixel = match (mode, wide) {
         ('1', _) => 1 + 3,
@@ -375,7 +378,7 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
     let channels = if mode == 'L' { 1 } else { 3 };
     // What this reader takes: the samples and the frame, or the numbers read,
     // four bytes each, in a list that doubles as it grows.
-    let each = if plain && mode != '1' { bands * 13 } else { channels * if wide { 2 } else { 1 } };
+    let each = if plain && mode != '1' { bands * 13 } else { channels * if deep { 2 } else { 1 } };
     decodes(w, h, n as u128 * (each + 3) as u128)?;
     // set_as_raw of too little; the raw decoder's words for a file that
     // ends part-way (what it had not taken: the start of a line).
@@ -391,12 +394,12 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
             }
             Samples::U8(bytes.iter().flat_map(|&b| { let v = if b != 0 { 255 } else { 0 }; [v, v, v] }).collect())
         } else {
-            let out_max = if wide { 65535.0 } else { 255.0 };
+            let out_max = if deep { 65535.0 } else { 255.0 };
             let values = dec.values(n * bands, maxval, out_max)?;
             if values.len() < n * bands {
                 return Err(cut());
             }
-            if wide {
+            if deep {
                 Samples::U16(values.iter().map(|&v| v as u16).collect())
             } else {
                 Samples::U8(values.iter().map(|&v| v as u8).collect())
@@ -415,10 +418,10 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
             }
         }
         Samples::U8(out)
-    } else if maxval == 255 || (wide && maxval == 65535) {
-        let size = if wide { 2 } else { 1 };
+    } else if maxval == 255 || maxval == 65535 {
+        let size = if deep { 2 } else { 1 };
         let raster = data.get(start..start + n * bands * size).ok_or_else(|| truncated(w * bands * size))?;
-        if wide {
+        if deep {
             Samples::U16(raster.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect())
         } else {
             Samples::U8(raster.to_vec())
@@ -426,13 +429,13 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
     } else {
         // PpmDecoder: 1 or 2 bytes a value, min(out_max, round(v / maxval * out_max))
         let size = if maxval < 256 { 1 } else { 2 };
-        let out_max = if wide { 65535.0 } else { 255.0 };
+        let out_max = if deep { 65535.0 } else { 255.0 };
         let raster = data.get(start..start + n * bands * size).ok_or_else(cut)?;
         let scaled = raster.chunks_exact(size).map(|b| {
             let v = if size == 1 { b[0] as f64 } else { u16::from_be_bytes([b[0], b[1]]) as f64 };
             (v / maxval as f64 * out_max).round_ties_even().min(out_max) as u32
         });
-        if wide {
+        if deep {
             Samples::U16(scaled.map(|v| v as u16).collect())
         } else {
             Samples::U8(scaled.map(|v| v as u8).collect())

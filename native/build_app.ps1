@@ -23,7 +23,7 @@ still built by build.ps1, which this does not touch.
   -Env        only print the build environment below (as PowerShell and as
               Git Bash lines), so that a direct `cargo` call can set the same
               variables; nothing is built
-  -Check      only look whether the engine and the program, with their tests,
+  -Check      only look whether the core, the engine and the program, with their tests,
               compile for Linux and macOS (`cargo check` with
               DFV_CHECK_ONLY=1: no C library is needed or linked; about half a
               minute each), and say what is left. Needs the targets of
@@ -134,7 +134,7 @@ try {
         $passed = @()
         foreach ($target in 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'x86_64-apple-darwin', 'aarch64-apple-darwin') {
             if ($there -notcontains $target) { Write-Host "${target}: skipped, Rust's part for it is not installed"; continue }
-            foreach ($package in 'dfv_engine', 'dfv_app') {
+            foreach ($package in 'dfv_core', 'dfv_engine', 'dfv_app') {
                 & cargo @toolchain check -p $package --all-targets --release --locked --keep-going --message-format short --target $target
                 if ($LASTEXITCODE -eq 0) { $passed += "$package for $target" } else { $failed += "$package for $target" }
             }

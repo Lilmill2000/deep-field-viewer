@@ -5,8 +5,8 @@
 //!   exactly Python's `.rgb` (within 2 levels for JPEG pieces) and the facts
 //!   and warning as `imaging.ImageStore` had them, or Python's own error
 //!   text, whichever of Python's readers took it (its own strips, libvips,
-//!   tifffile whole; P5-7); or, for what waits (WebP inside),
-//!   `needs_fallback` rather than the "can't be opened" text.
+//!   tifffile whole; P5-7); or, for what isn't read (WebP inside), words
+//!   that say so rather than the "can't be opened" text.
 //! - The cut TIFF's `incomplete` text; the planner's TIFF replacement rule;
 //!   a damaged strip; a camera-named TIFF; `plain_tiff`.
 //! - The LZW decoder against Python's pixels on every strip of the LZW
@@ -342,10 +342,100 @@ fn strips_that_share_no_handy_multiple_with_the_bands_go_by_rows() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// Separated pages whose colours libvips makes in a way not followed (named
-/// in the P5-7 colour notes): left for later, never shown another way.
+/// A strip whose data goes on past its rows (a last one written at the full
+/// RowsPerStrip, bytes of padding) shows its rows: libtiff doesn't look further.
+/// Python refuses the 8-bit ones of these, and shows the others (P5-9).
 #[test]
-fn separated_pages_not_followed_are_left_for_later() {
+fn what_a_strip_holds_past_its_rows_is_not_looked_at() {
+    let tmp = scratch("past_rows");
+    let (w, h, rps) = (90u32, 70u32, 32u32);
+    let zlib = |data: &[u8]| {
+        // (Stored blocks.)
+        let mut out = vec![0x78, 0x01];
+        let mut left = data.chunks(60_000).peekable();
+        while let Some(part) = left.next() {
+            out.push(left.peek().is_none() as u8);
+            out.extend_from_slice(&(part.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(!(part.len() as u16)).to_le_bytes());
+            out.extend_from_slice(part);
+        }
+        let (a, b) = data.iter().fold((1u32, 0u32), |(a, b), &v| {
+            let a = (a + v as u32) % 65521;
+            (a, (b + a) % 65521)
+        });
+        out.extend_from_slice(&(b << 16 | a).to_be_bytes());
+        out
+    };
+    // (Bytes a sample, samples, SampleFormat.)
+    for (size, spp, format) in [(4usize, 1usize, 3u32), (2, 1, 2), (1, 3, 1), (1, 1, 1), (2, 3, 1)] {
+        let px: Vec<u8> = (0..(w * h) as usize * spp)
+            .flat_map(|i| {
+                let v = (i * 13 % 251) as f32;
+                match (size, format) {
+                    (4, _) => (v / 251.0).to_le_bytes().to_vec(),
+                    (2, _) => ((v * 100.0) as u16).to_le_bytes().to_vec(),
+                    _ => vec![v as u8],
+                }
+            })
+            .collect();
+        let row = w as usize * spp * size;
+        let file = |codec: u32, past: usize, turn: u32| {
+            let pieces: Vec<Vec<u8>> = px
+                .chunks(row * rps as usize)
+                .map(|strip| {
+                    let mut strip = strip.to_vec();
+                    strip.resize(if past == 0 { row * rps as usize } else { strip.len() + past }, 7);
+                    if codec == 1 { strip } else if codec == 8 { zlib(&strip) } else { packbits(&strip) }
+                })
+                .collect();
+            let mut tags = rgb_tags(w, h, rps, codec);
+            tags.retain(|t| !matches!(t.0, 258 | 262 | 277));
+            tags.extend([(258, 3, vec![size as u32 * 8; spp]), (262, 3, vec![if spp == 3 { 2 } else { 1 }]), (277, 3, vec![spp as u32])]);
+            tags.extend([(274, 3, vec![turn]), (339, 3, vec![format; spp])]);
+            tiff_le(&pieces, 273, &tags)
+        };
+        let shown = |codec: u32, past: usize, turn: u32| {
+            let path = tmp.join("past.tif");
+            fs::write(&path, file(codec, past, turn)).unwrap();
+            let what = format!("{size} bytes, {spp} samples, codec {codec}, {past} past, turn {turn}");
+            let (_, got, outcome) = load(&path, PLENTY).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            // (libtiff has a word on such PackBits, where it reads the file for libvips.)
+            assert!(outcome.warning.as_ref().is_none_or(|w| codec == 32773 && turn == 6 && w.contains("Discarding")), "{what}: {:?}", outcome.warning);
+            got
+        };
+        for turn in [1, 6] {
+            let want = shown(1, 0, turn);
+            assert!(want.iter().max().unwrap() - want.iter().min().unwrap() > 60);
+            for codec in [8, 32773] {
+                for past in [0, 3] {
+                    assert!(shown(codec, past, turn) == want, "{size} bytes, {spp} samples, codec {codec}, {past} past, turn {turn}");
+                }
+            }
+        }
+        // One strip and no StripByteCounts: up to the file's end.
+        for codec in [8, 32773] {
+            let mut tags = rgb_tags(w, h, h, codec);
+            tags.retain(|t| !matches!(t.0, 258 | 262 | 277));
+            tags.extend([(258, 3, vec![size as u32 * 8; spp]), (262, 3, vec![if spp == 3 { 2 } else { 1 }]), (277, 3, vec![spp as u32])]);
+            tags.push((339, 3, vec![format; spp]));
+            let mut file = tiff_le(&[if codec == 8 { zlib(&px) } else { packbits(&px) }], 273, &tags);
+            // (Tag 279 becomes one that nobody knows, which stays in its place.)
+            let ifd = u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize;
+            let at = (ifd + 2..file.len()).step_by(12).find(|&at| file[at..at + 2] == 279u16.to_le_bytes()).unwrap();
+            file[at..at + 2].copy_from_slice(&281u16.to_le_bytes());
+            fs::write(tmp.join("none.tif"), file).unwrap();
+            let (_, got, _) = load(&tmp.join("none.tif"), PLENTY).unwrap_or_else(|e| panic!("{size} bytes, {spp} samples, codec {codec}: {e:?}"));
+            assert!(got == shown(1, 0, 1), "{size} bytes, {spp} samples, codec {codec}, no counts");
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Separated pages (named in the P5-7 colour notes): an InkSet that is none
+/// counts as none; what libvips makes in a way not followed the whole-TIFF read
+/// shows, and what it doesn't take is refused for good (P5-9).
+#[test]
+fn separated_pages_that_libvips_reads_its_own_way() {
     let tmp = scratch("separated");
     let page = |bits: u32, samples: u32, more: &[(u16, u16, Vec<u32>)]| {
         let strip = vec![7u8; (4 * 4 * samples * bits / 8) as usize];
@@ -371,20 +461,25 @@ fn separated_pages_not_followed_are_left_for_later() {
         ("inkset1.tif", page(8, 4, &[(332, 3, vec![1])])),
         ("inkset2_long.tif", page(8, 4, &[(332, 4, vec![2])])),
         ("half.tif", page(16, 4, &[(339, 3, vec![3; 4])])),
+        ("inkset_past_16_bits.tif", page(8, 4, &[(332, 4, vec![65538])])),
+        ("inkset_of_two.tif", page(8, 4, &[(332, 3, vec![1, 1])])),
+        ("four_inks_and_associated_alpha.tif", page(8, 5, &[(338, 3, vec![1])])),
     ];
     for (name, data) in &read {
         assert_eq!(open(name, data).unwrap_or_else(|e| panic!("{name}: {e}")).header().how, dfv_engine::tiff::VIPS_HOW, "{name}");
     }
     for (name, data) in [
-        ("inkset_past_16_bits.tif", page(8, 4, &[(332, 4, vec![65538])])),
-        ("inkset_of_two.tif", page(8, 4, &[(332, 3, vec![1, 1])])),
         ("associated_alpha.tif", page(8, 4, &[(338, 3, vec![1])])),
         ("associated_alpha_inkset2.tif", page(8, 5, &[(332, 3, vec![2]), (338, 3, vec![1])])),
+    ] {
+        assert_eq!(open(name, &data).unwrap_or_else(|e| panic!("{name}: {e}")).header().how, "uncompressed TIFF read whole", "{name}");
+    }
+    for (name, data) in [
         ("half_planes_apart.tif", page(16, 4, &[(284, 3, vec![2]), (339, 3, vec![3; 4])])),
         ("64_bits.tif", page(64, 4, &[(339, 3, vec![3; 4])])),
     ] {
         let e = open(name, &data).err().unwrap_or_else(|| panic!("{name} was read"));
-        assert!(e.needs_fallback, "{name}: {e}");
+        assert!(e.final_, "{name}: {e}");
     }
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -486,7 +581,6 @@ fn the_tiff_rule_names_what_the_reader_said() {
         assert_eq!(identify(&path).unwrap(), Some(Kind::Tiff), "{name}");
         let e = Store::open(&path, PLENTY).err().unwrap();
         assert_eq!(e.kind, ErrorKind::Damaged, "{name}");
-        assert!(!e.needs_fallback, "{name}");
         assert_eq!(e.reason, messages::tiff_cant_open(said), "{name}");
         assert!(e.reason.starts_with("This TIFF file can't be opened: it is damaged, or it has not been completely saved or copied yet."));
         assert!(e.reason.ends_with(&format!("\n(What the reader said: {said})")), "{name}: {}", e.reason);
@@ -528,20 +622,19 @@ fn a_damaged_strip_names_its_rows_and_a_damaged_first_strip_goes_to_libvips() {
     assert_eq!(store.header().how, dfv_engine::tiff::VIPS_HOW);
     let e = store.load_frame().err().unwrap();
     assert_eq!((e.kind, e.reason.as_str()), (ErrorKind::Damaged, messages::damaged_said("Using code not yet in table").as_str()));
-    assert!(!e.needs_fallback, "{e}");
     let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
-fn what_is_not_read_yet_is_not_yet_not_damaged() {
-    // LERC inside (Python: imagecodecs): needs_fallback, with the reason,
-    // never the TIFF rule's "can't be opened".
-    let tmp = scratch("later");
+fn what_is_not_read_is_not_called_damaged() {
+    // LERC inside (Python: imagecodecs): final, with the reason, never the
+    // TIFF rule's "can't be opened".
+    let tmp = scratch("not_read");
     for name in ["tif_zstd_strips.tif", "tif_zstd_tall_strip.tif"] {
         let path = tmp.join(name);
         fs::write(&path, fixture::said_to_be_lerc(&fs::read(fixtures().join(name)).unwrap())).unwrap();
         let e = Store::open(&path, PLENTY).err().unwrap();
-        assert!(e.needs_fallback, "{name}");
+        assert!(e.final_, "{name}");
         assert_eq!(e.kind, ErrorKind::Unreadable, "{name}");
         assert_eq!(e.reason, messages::unreadable_kind(Some("TIFF")), "{name}");
         assert!(e.to_string().contains("compression 34887 (lerc)"), "{name}: {e}");
@@ -592,7 +685,6 @@ fn jpeg_pieces_are_read_as_python_reads_them() {
         let err = store.load_frame().err().unwrap_or_else(|| panic!("{name} loaded"));
         assert_eq!(err.reason, messages::tiff_piece_damaged(48, 16, 120), "{name}");
         assert_eq!(Some(err.reason.as_str()), expect(name).at("error").str(), "{name}");
-        assert!(!err.needs_fallback, "{name}");
     }
     // The first piece can't be decoded: Python goes on to libvips (libtiff's
     // JPEG codec), and so does the engine (P5-7); abbreviated pieces (tables
@@ -613,7 +705,6 @@ fn jpeg_pieces_are_read_as_python_reads_them() {
     assert_eq!(store.header().how, dfv_engine::tiff::VIPS_HOW);
     let err = store.load_frame().err().unwrap_or_else(|| panic!("{name} loaded"));
     assert_eq!((err.kind, Some(err.reason.as_str())), (ErrorKind::Damaged, expect(name).at("error").str()), "{name}");
-    assert!(!err.needs_fallback, "{name}");
 }
 
 #[test]
@@ -626,7 +717,7 @@ fn a_camera_named_tiff_is_a_raw_and_a_plain_one_is_read() {
     assert!(!plain_tiff(&raw));
     assert_eq!(identify(&raw).unwrap(), Some(Kind::Raw));
     let e = Store::open(&raw, PLENTY).err().unwrap();
-    assert!(!e.needs_fallback && e.final_);
+    assert!(e.final_);
     assert_eq!((e.kind, e.reason.as_str()), (ErrorKind::Unreadable, messages::unreadable_kind(Some("camera RAW")).as_str()));
     assert!(e.to_string().contains("\n  flashraw: "), "{e}");
     assert!(!cfg!(windows) || e.to_string().contains("\n  Windows codecs: "), "{e}");
@@ -844,8 +935,7 @@ fn every_codec_matches_tifffile_piece_by_piece() {
 fn zstd_damage_libzstd_may_read_is_damaged_without_the_flag() {
     // Flip bits in a strip of tif_zstd_strips.tif until ruzstd says the
     // literals don't add up (libzstd decodes some such strips to other
-    // bytes, without an error): the load gives the damage text, no longer
-    // marked needs_fallback (PHASE5_DESIGN 4.8, row 23 of 6.1; P5-7).
+    // bytes, without an error): the load gives the damage text (PHASE5_DESIGN 4.8, row 23 of 6.1; P5-7).
     let path = fixtures().join("tif_zstd_strips.tif");
     let blob = fs::read(&path).unwrap();
     let store = Store::open(&path, PLENTY).unwrap();
@@ -870,7 +960,6 @@ fn zstd_damage_libzstd_may_read_is_damaged_without_the_flag() {
             let _ = fs::remove_file(&file);
             assert_eq!(err.kind, ErrorKind::Damaged);
             assert_eq!(err.reason, messages::tiff_piece_damaged(48, 16, 120));
-            assert!(!err.needs_fallback, "{err}");
             return;
         }
     }

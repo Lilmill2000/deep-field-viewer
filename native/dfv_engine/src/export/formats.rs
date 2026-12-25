@@ -70,6 +70,7 @@ impl SaveFormat {
             "webp" => webp_memory(raw, lossless, threads),
             // (Of a square one: `working_memory_of` knows better.)
             "avif" => avif_memory((raw / 3.0).sqrt(), (raw / 3.0).sqrt(), lossless, threads),
+            "jxr" => jxr_memory((raw / 3.0).sqrt(), raw, lossless, threads),
             // As measured (PHASE6_DESIGN 6.1, note of P6-E1), on 1 to 32
             // threads, of a photo and of noise, the most of the two.
             "pdf" | "jpeg" if !lossless => 3.0 * MB + (4.7 * MB * n).min(1.2 * raw),
@@ -79,20 +80,38 @@ impl SaveFormat {
             "jp2" => 12.0 * MB + 1.4 * raw + 1.7 * MB * n,
             "gif" => 24.0 * MB + raw / 3.0 + 0.6 * MB * n,
             "ico" => 5.0 * MB + 1.5 * MB * n,
-            "bmp" | "tga" | "qoi" | "ppm" | "pgm" | "pam" | "pfm" | "fits" => 2.0 * MB + (3.0 * MB * n).min(1.5 * raw),
+            "bmp" | "tga" | "qoi" | "ppm" | "pgm" | "pam" | "pfm" | "fits" | "dds" => 2.0 * MB + (3.0 * MB * n).min(1.5 * raw),
+            // The rarer ones, as measured (6.2, note of P6-F16). An OpenEXR's
+            // blocks are 16 rows, however long they are.
+            "exr" => exr_memory((raw / 3.0).sqrt(), raw, threads),
+            "hdr" | "pcx" | "psd" | "sgi" => 4.0 * MB + (4.5 * MB * n).min(1.5 * raw),
+            "icns" => 14.0 * MB + 1.0 * MB * n,
+            "cur" => 5.0 * MB + 1.5 * MB * n,
+            "wbmp" | "xbm" => 4.5 * MB + 0.1 * MB * n,
+            "xpm" => 24.0 * MB + raw / 3.0 + 0.6 * MB * n + (2.2 * MB * n.min(8.0)).min(0.7 * raw),
             // Not built yet: Python's numbers.
             _ => raw * if lossless && self.memory_lossless != 0.0 { self.memory_lossless } else { self.memory },
         }
     }
 
     /// The same for a picture whose sides are known: libaom takes more for a
-    /// narrow one.
+    /// narrow one, jxr-native for a wide one.
     pub fn working_memory_of(&self, width: u64, height: u64, lossless: bool, threads: usize) -> f64 {
-        if self.key == "avif" {
-            return avif_memory(width as f64, height as f64, lossless, threads);
+        let raw = (width * height * 3) as f64;
+        match self.key {
+            "avif" => avif_memory(width as f64, height as f64, lossless, threads),
+            "jxr" => jxr_memory(width as f64, raw, lossless, threads),
+            "exr" => exr_memory(width as f64, raw, threads),
+            _ => self.working_memory(raw, lossless, threads),
         }
-        self.working_memory((width * height * 3) as f64, lossless, threads)
     }
+}
+
+/// `working_memory` for OpenEXR, `w` pixels wide: two blocks a thread, each with
+/// its bytes in the order that packs well, and packed. (Of half floats.)
+fn exr_memory(w: f64, raw: f64, threads: usize) -> f64 {
+    const MB: f64 = 1e6;
+    2.5 * MB + ((0.6 * MB + 440.0 * w) * threads as f64).min(5.0 * raw)
 }
 
 /// `working_memory` for JPEG XL, as measured (PHASE5_DESIGN 5.4), where
@@ -146,6 +165,17 @@ fn avif_memory(w: f64, h: f64, lossless: bool, threads: usize) -> f64 {
     // each 64 rows with room for 64 x 64 tiles.
     let palettes = (2.0 * (w + 64.0) + 1024.0) * (h + 64.0) / MB;
     MB * (10.0 + a_pixel * raw + 4.0 * border + palettes + workers)
+}
+
+/// The same for JPEG XR (PHASE6_DESIGN 5.3), of a picture `w` pixels wide: on
+/// one thread jxr-native keeps some rows, and what is coded, of which noise makes
+/// the most; on more it works on up to 256 MB of samples and coefficients at
+/// once, however many there are.
+pub(super) fn jxr_memory(w: f64, raw: f64, lossless: bool, threads: usize) -> f64 {
+    const MB: f64 = 1e6;
+    let coded = raw * if lossless { 1.55 } else { 1.3 };
+    let bands = if threads > 1 { (9.5 * raw).min(235.0 * MB) } else { 0.0 };
+    MB + 2300.0 * w + coded + bands
 }
 
 pub(super) const fn row(key: &'static str, label: &'static str, ext: &'static str, saver: &'static str) -> SaveFormat {
@@ -225,7 +255,9 @@ pub static SAVE: [SaveFormat; 16] = [
         note: "Used in archives, cinema and medical imaging.",
         ..row("jp2", "JPEG 2000", ".jp2", "array")
     },
-    SaveFormat { quality: 90, max_side: 65535, memory: 0.7, can_cancel: false, ..row("jxr", "JPEG XR", ".jxr", "array") },
+    // (Not in Python: lossless and icc. Its files had no profile, and were
+    // without loss at quality 100 alone.)
+    SaveFormat { quality: 90, lossless: true, icc: true, max_side: 65535, memory: 0.7, can_cancel: false, ..row("jxr", "JPEG XR", ".jxr", "array") },
     SaveFormat {
         max_side: 65535,
         memory: 4.0,
@@ -464,7 +496,7 @@ pub const NATIVE_QUALITY: [(&str, [f64; 9]); 4] = [
 /// `np.interp(x, xp, fp)` as numpy computes it (compiled_base.c,
 /// `arr_interp`): the end values outside, `fp[j]` on a knot, else
 /// `slope * (x - xp[j]) + fp[j]`.
-fn interp(x: f64, xp: &[f64], fp: &[f64]) -> f64 {
+pub(super) fn interp(x: f64, xp: &[f64], fp: &[f64]) -> f64 {
     let n = xp.len();
     if x < xp[0] {
         return fp[0];

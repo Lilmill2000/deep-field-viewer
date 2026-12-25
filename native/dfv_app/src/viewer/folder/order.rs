@@ -378,7 +378,7 @@ mod tests {
         #[test]
         fn the_order_is_explorers() {
             if !english() {
-                return eprintln!("this Windows has another language's order: not compared");
+                return eprintln!("this Windows has another language's order: skipped");
             }
             let latin: String = ('\u{a0}'..='\u{ff}').chain('\u{100}'..='\u{17f}').collect();
             let all: String = [SIGNS, LIGHT, LETTERS].concat() + &ACCENTED.map(|(_, w)| w.replace('.', "")).concat();

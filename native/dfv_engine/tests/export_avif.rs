@@ -270,22 +270,30 @@ fn cancelled_at_any_moment() {
         };
         let start = Instant::now();
         run(&AtomicI32::new(0)).unwrap();
-        let whole = start.elapsed();
+        // (On a machine that was slower just then the moments come after the end:
+        // what an encode takes is the shortest of those that weren't stopped.)
+        let mut whole = start.elapsed();
         std::fs::remove_file(&to).unwrap();
         let mut stopped = 0;
         for i in 0..10 {
             let cancel = AtomicI32::new(0);
-            let (r, late) = std::thread::scope(|s| {
+            let start = Instant::now();
+            let (r, late, took) = std::thread::scope(|s| {
                 let at = s.spawn(|| {
                     std::thread::sleep(whole * i / 10);
                     cancel.store(1, Ordering::Relaxed);
                     Instant::now()
                 });
                 let r = run(&cancel);
-                (r, Instant::now().saturating_duration_since(at.join().unwrap()))
+                let end = Instant::now();
+                let at = at.join().unwrap();
+                (r, end.saturating_duration_since(at), end - start)
             });
             match r {
-                Ok(()) => std::fs::remove_file(&to).unwrap(),
+                Ok(()) => {
+                    whole = whole.min(took);
+                    std::fs::remove_file(&to).unwrap();
+                }
                 Err(Refusal::Cancelled) => {
                     stopped += 1;
                     assert!(late.as_secs_f64() < 3.0, "lossless {lossless}, {threads} threads, {i}: {late:?} late");
@@ -333,7 +341,7 @@ fn refusals_child() {
         ASKED.store(0, Ordering::Relaxed);
         write(&part, &px, w, settings, threads).unwrap();
         let all = ASKED.load(Ordering::Relaxed);
-        let start = job::committed();
+        let held = job::held();
         let (mut errors, mut well) = (0, 0);
         // All of the first, which are the big ones, then some, and the last: of
         // those libaom says only that something went wrong.
@@ -354,7 +362,7 @@ fn refusals_child() {
             }
         }
         REFUSED.store(usize::MAX, Ordering::Relaxed);
-        let left = job::committed().saturating_sub(start);
+        let left = job::held().saturating_sub(held);
         println!("{settings:?}, {threads} threads: {all} requests; {errors} errors, {well} well without; {} KB left behind", left >> 10);
         assert!(left < 20 << 20);
     }
@@ -377,7 +385,7 @@ fn low_memory_child() {
     for (lossless, threads, (w, h)) in [(false, 1, (1100, 900)), (false, 8, (2000, 1500)), (true, 8, (1100, 900))] {
         let (settings, px) = (Settings::new(90, lossless), picture(w, h, 9));
         let want = write(&part, &px, w, settings, threads).unwrap();
-        let start = job::committed();
+        let (start, held) = (job::committed(), job::held());
         let (mut spare, mut errors, mut good) = (0, 0, 0);
         while good < 3 {
             assert!(spare < 1500 * MB, "{settings:?}: still an error with {} MB to spare", spare / MB);
@@ -398,7 +406,7 @@ fn low_memory_child() {
             }
             spare += 4 * MB;
         }
-        let left = job::committed().saturating_sub(start);
+        let left = job::held().saturating_sub(held);
         println!("{settings:?}, {threads} threads: {errors} errors, then well with {} MB to spare; {} KB left behind", spare / MB, left >> 10);
         assert!(errors > 5 && left < 20 * MB, "{errors} errors, {} MB left behind", left / MB);
     }

@@ -325,7 +325,7 @@ fn open_range_outside_the_file_or_not_a_jpeg() {
     }
     // The lossless sensor data is not a picture the JPEG readers take.
     let e = Store::open_range(&raw, b.at[3], b.blobs[3].len() as u64, fixture::PLENTY).err().expect("SOF3 opened");
-    assert!(e.needs_fallback, "{e:?}");
+    assert_eq!(e.kind, dfv_engine::ErrorKind::Unreadable, "{e:?}");
     assert!(Store::open_range(&scratch("never_there.cr2"), 8, 100, fixture::PLENTY).is_err());
 }
 

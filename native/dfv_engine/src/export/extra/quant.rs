@@ -47,7 +47,7 @@ const SPREAD: f32 = 4.8;
 /// colour the palette can't mix piles up error until a far colour is drawn:
 /// bright specks in dark places. This much lowers the plain error by 3 to 25
 /// percent, and the error seen from afar grows by less than 0.05 steps.
-const STRENGTH: i32 = 230;
+pub(super) const STRENGTH: i32 = 230;
 /// A pixel less opaque than this is not drawn.
 const OPAQUE: u8 = 128;
 
@@ -77,7 +77,7 @@ impl<'a> Image<'a> {
             }
         };
         if image.w == 0 || image.h == 0 {
-            return Err(Refusal::Words(Error::internal("a picture without pixels")));
+            return Err(Refusal::Words(Error::internal("the picture has no pixels")));
         }
         Ok(image)
     }
@@ -752,13 +752,6 @@ impl Palette {
         own: &Progress,
         cancel: &AtomicI32,
     ) -> Result<(), Error> {
-        /// Whatever ends this task, the one below doesn't wait for it.
-        struct Ended<'a>(&'a Progress);
-        impl Drop for Ended<'_> {
-            fn drop(&mut self) {
-                self.0.set(usize::MAX);
-            }
-        }
         let ended = Ended(own);
         let (step, clear) = (image.step, self.clear.unwrap_or(0));
         // For each row the errors to the left and above to the left of its next pixel.
@@ -807,9 +800,18 @@ impl Palette {
     }
 }
 
+/// Whatever ends a task, the one below doesn't wait for it.
+pub(super) struct Ended<'a>(pub &'a Progress);
+
+impl Drop for Ended<'_> {
+    fn drop(&mut self) {
+        self.0.set(usize::MAX);
+    }
+}
+
 /// How far a task is, for the one below it.
 #[derive(Default)]
-struct Progress {
+pub(super) struct Progress {
     /// The tiles it has drawn; the highest number once it ended, however it did.
     drawn: AtomicUsize,
     /// The tiles that the one below sleeps for; 0: it doesn't.
@@ -819,7 +821,7 @@ struct Progress {
 }
 
 impl Progress {
-    fn set(&self, drawn: usize) {
+    pub(super) fn set(&self, drawn: usize) {
         self.drawn.store(drawn, Ordering::SeqCst);
         let wanted = self.wanted.load(Ordering::SeqCst);
         if wanted != 0 && drawn >= wanted {
@@ -831,7 +833,7 @@ impl Progress {
     /// Wait until `tiles` are drawn. Mostly this is a few millionths of a
     /// second. When the task above has lost its core to another program it is
     /// much longer: this thread then gives up its own.
-    fn wait(&self, tiles: usize, cancel: &AtomicI32) -> Result<(), Error> {
+    pub(super) fn wait(&self, tiles: usize, cancel: &AtomicI32) -> Result<(), Error> {
         let there = || self.drawn.load(Ordering::SeqCst) >= tiles;
         for _ in 0..200 {
             if there() {

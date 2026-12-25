@@ -24,10 +24,33 @@ use crate::messages;
 use crate::paths::{long_path, short_path};
 use crate::planner;
 use crate::raw_preview::RawPreview;
+use crate::rich::{self, More};
 use crate::sink::{upright_at, upright_size, Frame, RowSink, Upright};
 use crate::sniff::{identify, Kind};
 use crate::work::{panic_error, run_tasks, run_tasks_in, spread_order, SPREAD};
 use crate::{BAND, RAM_SHARE, WORK_SHARE};
+
+/// Found out as a picture is loaded: all of its opacity is whole. (Not the
+/// header's own, so two are never different.)
+#[derive(Clone, Debug, Default)]
+pub struct Opaque(Arc<AtomicBool>);
+
+impl Opaque {
+    /// False too where it isn't known, or not yet.
+    pub fn is(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn tell(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl PartialEq for Opaque {
+    fn eq(&self, _other: &Opaque) -> bool {
+        true
+    }
+}
 
 /// What `read` gives; its panic as an error.
 fn caught<T>(read: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
@@ -52,6 +75,13 @@ pub struct Header {
     /// Bits per sample in the file; the pixels are 8-bit RGB.
     pub bits: u8,
     pub grey: bool,
+    /// The picture has opacity: it may be seen through.
+    pub alpha: bool,
+    /// It has, and yet nothing of it can be seen through: as many pictures of a
+    /// screen. Told by its load, where the reader looks.
+    pub opaque: Opaque,
+    /// What `Store::rich` gives of it that 8-bit RGB can't hold; None: nothing.
+    pub more: Option<More>,
     /// Status-line text (design §7).
     pub how: String,
     /// Rows per band (BAND unless a plan changes it).
@@ -93,6 +123,9 @@ impl Header {
             ppi: None,
             bits: 8,
             grey: false,
+            alpha: false,
+            opaque: Opaque::default(),
+            more: None,
             how: String::new(),
             band_h: BAND,
             streamable: false,
@@ -241,6 +274,14 @@ pub(crate) trait Whole: Send + Sync {
     /// names: a GIF libvips opened and could not decode, read by Pillow
     /// instead (`_load_again` sets `how` from the other reader, P5-6).
     fn how(&self) -> Option<String> {
+        None
+    }
+
+    /// For a reader that has decoded the picture already: what `rich::read`
+    /// gives of a file (`Store::rich`), in place of `decode`'s pixels. None: it
+    /// is still to be decoded, or is no longer here.
+    fn rich(&self, floats: bool, budget: Budget, cancel: &AtomicI32) -> Option<Result<rich::Got, Error>> {
+        let _ = (floats, budget, cancel);
         None
     }
 }
@@ -748,24 +789,20 @@ fn as_stored(header: &mut Header, plan: &mut Plan) {
 /// The budget rules `with_plan` puts a `Plan::Whole` through (the level
 /// plan, then the "unpacked whole" check), for a planner that has to decode
 /// at open: run before the decode, so that a picture with no room is
-/// refused before its pixels are unpacked, with the answer `with_plan`
-/// would give (`_plan_vips` reads only the header; ImageStore.open raises
-/// TooBig before any pixel is decoded).
+/// refused before its pixels are unpacked (`_plan_vips` reads only the
+/// header; ImageStore.open raises TooBig before any pixel is decoded). The
+/// refusal is final: no other reader takes less.
 pub(crate) fn whole_fits(header: &Header, scratch: u128, budget: Budget) -> Result<(), Error> {
     let levels = LevelPlan::new(header.width, header.height, budget.ram, false);
     if levels.top > 0 {
         // A decoder that unpacks the whole picture at open can't hold it
-        // reduced. The viewer (`open_held`) refuses it itself (P4-13: nothing
-        // is handed to Python for this reason), and says what it would take.
-        if !holding() {
-            return Err(Error::too_big(messages::TOO_BIG_FOR_ROWS).fallback());
-        }
+        // reduced.
         let (w, h) = (header.width as u64, header.height as u64);
         let kind = header.kind.display_name().unwrap_or("big");
         let need = (w as u128 * h as u128 * 4 + scratch) as f64; // (with its smaller levels)
-        return Err(Error::too_big(messages::check_need(kind, w, h, need, budget.ram as f64 * RAM_SHARE)));
+        return Err(Error::too_big(messages::check_need(kind, w, h, need, budget.ram as f64 * RAM_SHARE)).final_());
     }
-    unpacked_whole(header, header.width as u128 * header.height as u128 * 3, scratch, budget)
+    unpacked_whole(header, header.width as u128 * header.height as u128 * 3, scratch, budget).map_err(Error::final_)
 }
 
 /// Whether the open now planning on this thread may hold the picture
@@ -778,7 +815,7 @@ pub(crate) fn holding() -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Hold {
     /// Level 0 whole, or not at all: a picture too big for that is refused
-    /// with `needs_fallback` (`open`: `convert`, `decode`, the bench).
+    /// (`open`: `decode`, the bench).
     Whole,
     /// Level `top` and down when level 0 does not fit (`open_held`: the viewer).
     Reduced,
@@ -829,10 +866,20 @@ impl Store {
     /// First look, identify, png_size_impossible, planners, budget
     /// (ImageStore.open, imaging.py:740-870). Reads headers only.
     ///
-    /// The planners are in `planner.rs` (design §4.6); a kind none of them
-    /// reads yet gets the "nothing applied" error with `needs_fallback`.
+    /// The planners are in `planner.rs` (design §4.6).
     pub fn open(path: &Path, budget: Budget) -> Result<Store, Error> {
         Store::open_how(path, budget, How::default())
+    }
+
+    /// What the picture's file says of it, however big the picture is: `open`'s
+    /// header, with no memory for the pixels asked for or taken. Only a kind that
+    /// has to be decoded for its header is read as the viewer reads it.
+    pub fn facts(path: &Path) -> Result<Header, Error> {
+        let how = How { held: true, facts: true, ..How::default() };
+        match how::look(|| Store::open_as(path, crate::big::ROOM, how, Hold::Whole)) {
+            (opened, None) => opened.map(|store| store.header),
+            (_, Some(_)) => Store::open_how(path, Budget::now(), how).map(|store| store.header),
+        }
     }
 
     /// `open_to_save`, but a file that has to be decoded for that isn't: what
@@ -871,8 +918,8 @@ impl Store {
     /// is neither refused nor held reduced. It is read a few rows at a time as
     /// it is saved, or loaded into a scratch file (`on_disk`).
     pub fn open_to_save(path: &Path, budget: Budget, how: How) -> Result<Store, Error> {
-        // (`held`: a kind that can only be read whole is refused in words that
-        // say so, not left to another reader.)
+        // (`held`: what is too big to be read whole is read a few rows at a
+        // time, `planner::plan`.)
         Store::open_as(path, budget, How { held: true, ..how }, Hold::ToSave { as_stored: false })
     }
 
@@ -936,6 +983,43 @@ impl Store {
             *lock(&self.status.warning) = Some(warning);
         }
         Some(done)
+    }
+
+    /// The picture with its transparency and all its bits (`rich::read::read`),
+    /// in place of a load. None: what a load gives is all that can be had, and
+    /// nothing is changed. So it is, too, when the file, which is opened again by
+    /// its name, is another one by then.
+    pub(crate) fn rich(&self, floats: bool, budget: Budget, cancel: &AtomicI32) -> Result<Option<rich::Got>, Error> {
+        let h = &self.header;
+        let ready = |store: &Store| match &*lock(&store.plan) {
+            Some(Plan::Whole { decode, .. }) => decode.rich(floats, budget, cancel).transpose(),
+            _ => Ok(None),
+        };
+        if let Some(got) = ready(self)? {
+            self.let_go(); // (That was all there is of it.)
+            return Ok(Some(got));
+        }
+        if h.more.is_some() && !rich::read::reads(h.kind) {
+            let got = ready(&Store::open_how(&h.path, budget, h.asked)?)?;
+            return Ok(got.filter(|_| !self.changed()));
+        }
+        let read = rich::read::read(&h.path, h.kind, h.asked, floats, budget, cancel)?;
+        // (Asked afterwards: it may be written to while it is read.)
+        let read = read.filter(|_| !self.changed());
+        if h.alpha && read.as_ref().is_some_and(|p| !p.alpha) {
+            h.opaque.tell(); // (The reader has looked.)
+        }
+        Ok(read.map(|picture| rich::Got { picture, light: false, mixes_light: false }))
+    }
+
+    /// Whether a load can still be started.
+    pub(crate) fn unread(&self) -> bool {
+        lock(&self.plan).is_some()
+    }
+
+    /// Let go of the file of a picture that is not to be loaded.
+    pub(crate) fn let_go(&self) {
+        drop(lock(&self.plan).take());
     }
 
     /// `read` as part of this picture's reading (`Reading::run`).
@@ -1008,6 +1092,10 @@ impl Store {
         if let (Ok(jpeg), Some(raw)) = (&mut walk, raw) {
             let own = jpeg.facts.turn_given.then_some(jpeg.facts.turn);
             jpeg.facts.turn = raw.turn(own);
+            let in_colour = jpeg.frame.as_ref().is_some_and(|f| f.bands == 3);
+            if raw.adobe_rgb == Some(true) && in_colour && !jpeg.facts.colours_given {
+                jpeg.facts.icc = Some(crate::colour::adobe_rgb::PROFILE.to_vec());
+            }
         }
         if let Some(planned) = crate::jpeg::parallel::plan_parallel_from(header.clone(), data.clone(), walk.clone())? {
             return Ok(planned);
@@ -1017,8 +1105,7 @@ impl Store {
 
     /// The store for a plan a planner chose, after the rules every plan
     /// goes through (imaging.py:813-840; design §4.6 "After a plan is
-    /// chosen"): no pixels, the level plan (a picture too big to hold whole
-    /// waits for libvips, 1.7), and the workers there is room for.
+    /// chosen"): no pixels, the level plan, and the workers there is room for.
     pub(crate) fn with_plan(header: Header, plan: Plan, budget: Budget) -> Result<Store, Error> {
         Store::with_plan_as(header, plan, budget, Hold::Whole)
     }
@@ -1051,7 +1138,9 @@ impl Store {
             levels.top = 0;
         }
         if levels.top > 0 && hold == Hold::Whole {
-            return Err(Error::too_big(messages::TOO_BIG_FOR_ROWS).fallback());
+            let need = LevelPlan::new(header.width, header.height, u64::MAX, false).held_bytes();
+            let words = messages::too_big_to_hold(header.width.into(), header.height.into(), need as f64, budget.ram as f64 * RAM_SHARE);
+            return Err(Error::too_big(words).final_());
         }
         if levels.top > 0 && header.turn != 1 {
             // Turning it upright needs the whole picture in memory: shown as
@@ -1061,7 +1150,7 @@ impl Store {
         }
         if levels.top > 0 && header.band_h % (1 << levels.top) != 0 {
             // Every plan's bands are a multiple of BAND (2**MAX_LEVELS) rows.
-            return Err(Error::too_big(messages::TOO_BIG_FOR_ROWS));
+            return Err(Error::too_big(messages::TOO_BIG_FOR_ROWS).final_());
         }
         header.deepest = levels.deepest as u8;
         header.top = levels.top as u8;
@@ -1987,8 +2076,19 @@ mod tests {
 
     #[test]
     fn lowest_failing_task_is_the_error() {
-        // Band 3 fails late, band 7 at once; both are under way together.
-        let s = Arc::new(Stripes { fail: [3, 7].into(), slow: [3].into(), ..Stripes::new(10, 4) });
+        // Band 3 fails late, band 7 at once; both are under way together: 3 waits until 7
+        // has begun. (Beside other tests the shared threads may come after seconds.)
+        let begun = Arc::new((Mutex::new(false), Condvar::new()));
+        let told = begun.clone();
+        let hook: Hook = Box::new(move |b| match b {
+            3 => drop(told.1.wait_timeout_while(lock(&told.0), Duration::from_secs(60), |begun| !*begun)),
+            7 => {
+                *lock(&told.0) = true;
+                told.1.notify_all();
+            }
+            _ => {}
+        });
+        let s = Arc::new(Stripes { fail: [3, 7].into(), slow: [3].into(), hook: Some(hook), ..Stripes::new(10, 4) });
         let st = store(&s, header(10, 80, 4, 1), 8);
         let e = st.load_frame().err().unwrap();
         assert_eq!(e.kind, ErrorKind::Damaged);
@@ -2143,9 +2243,10 @@ mod tests {
         let budget = Budget { ram: PLENTY, workers: 8 };
         let e = Store::with_plan(header(0, 8, 8, 1), plan(), budget).err().unwrap();
         assert_eq!((e.kind, e.reason.as_str()), (ErrorKind::Value, messages::NO_PIXELS));
-        // Too big to hold whole: left for libvips (1.7).
+        // Too big to hold whole.
         let e = Store::with_plan(header(5184, 3456, 128, 1), plan(), Budget { ram: 50_000_000, workers: 8 }).err().unwrap();
-        assert_eq!((e.kind, e.reason.as_str(), e.needs_fallback), (ErrorKind::TooBig, messages::TOO_BIG_FOR_ROWS, true));
+        assert_eq!((e.kind, e.final_), (ErrorKind::TooBig, true));
+        assert_eq!(e.reason, messages::too_big_to_hold(5184, 3456, 71_593_632.0, 30_000_000.0));
         let st = Store::with_plan(header(5184, 3456, 128, 1), plan(), budget).unwrap();
         assert_eq!((st.header().deepest, st.header().top, st.workers()), (4, 0, 8));
         // Workers are cut to the room each one's scratch leaves (work_fit):
@@ -2172,14 +2273,13 @@ mod tests {
         let p = dir.join("notes.jpg");
         std::fs::write(&p, b"just some words, not a picture at all").unwrap();
         let e = Store::open(&p, budget).err().unwrap();
-        assert_eq!((e.kind, e.reason.as_str(), e.needs_fallback), (ErrorKind::Unreadable, messages::NOT_A_PICTURE, true));
+        assert_eq!((e.kind, e.reason.as_str(), e.final_), (ErrorKind::Unreadable, messages::NOT_A_PICTURE, true));
         let p = dir.join("a.jpg");
         std::fs::write(&p, b"\xff\xd8\xff\xe0\0\x10JFIF\0").unwrap();
         let e = Store::open(&p, budget).err().unwrap();
         assert_eq!(e.kind, ErrorKind::Unreadable);
         // libjpeg reads no picture in it, nor do Python's other readers (P5-7):
         // their words, as Python gives them (checked 2026-12-21).
-        assert!(!e.needs_fallback);
         assert_eq!(e.reason, messages::unreadable_kind(Kind::Jpeg.display_name()));
         assert_eq!(
             e.said,
@@ -2290,10 +2390,10 @@ mod tests {
     }
 
     /// P4-13 (PHASE4_DESIGN 9): a picture whose levels don't fit is refused
-    /// with needs_fallback only where level 0 is wanted whole (`open`);
+    /// only where level 0 is wanted whole (`open`);
     /// a store that may hold it reduced (`open_held`) holds level `top` and
     /// down, for every plan that hands rows over (bands, a view of the
-    /// file, a whole-file decoder through a scratch file): no TOO_BIG_FOR_ROWS.
+    /// file, a whole-file decoder through a scratch file).
     #[test]
     fn too_big_for_memory_is_held_reduced_not_handed_on() {
         let (w, h) = (1500u32, 1000u32);
@@ -2304,7 +2404,7 @@ mod tests {
         let s = Arc::new(Stripes::new(w, 128));
         let bands = || Plan::Bands { fill: Box::new(s.clone()), scratch: 0 };
         let e = Store::with_plan(header(w, h, 128, 1), bands(), budget).err().unwrap();
-        assert_eq!((e.kind, e.reason.as_str(), e.needs_fallback), (ErrorKind::TooBig, messages::TOO_BIG_FOR_ROWS, true));
+        assert!(e.kind == ErrorKind::TooBig && e.final_ && e.reason.contains("needs about"), "{e:?}");
         for turn in [1u8, 6] {
             let plans: Vec<(&str, Plan)> = vec![
                 ("bands", bands()),

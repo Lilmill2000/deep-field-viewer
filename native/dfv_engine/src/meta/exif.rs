@@ -45,6 +45,7 @@ const EXIF: usize = 1;
 const GPS: usize = 2;
 const INTEROP: usize = 3;
 
+const DESCRIPTION: u16 = 0x010E;
 const ORIENTATION: u16 = 0x0112;
 const X_RESOLUTION: u16 = 0x011A;
 const RESOLUTION_UNIT: u16 = 0x0128;
@@ -66,7 +67,7 @@ const SLONG: u16 = 9;
 /// is put together from its directories: of IFD0 what describes the picture
 /// ([`known`]) and the ground it shows, not what describes the file.
 pub fn find(kind: Kind, data: &[u8]) -> Option<Vec<u8>> {
-    Source::new(kind, data).find(What::Exif)
+    Source::new(kind, data, None).find(What::Exif)
 }
 
 /// The block for a saved picture: Orientation 1, the sizes corrected, the
@@ -310,25 +311,54 @@ pub(super) fn tiff_in(data: &[u8]) -> Option<&[u8]> {
     (tiff.starts_with(b"II*\0") || tiff.starts_with(b"MM\0*")).then_some(tiff)
 }
 
-/// The block made of a TIFF's, or a TIFF-shaped camera RAW's, directories.
-/// None when they only say what every TIFF says: size, resolution, turn.
-pub(super) fn of_tiff(data: &[u8]) -> Option<Vec<u8>> {
-    let mut tree = Tree::of(data, |t| (known(t) || on_the_ground(t)) && !of_the_file(t))?;
-    // (These programs keep there how the file's pages make up an array.)
-    let array = |b: &[u8]| b.starts_with(b"{\"shape\"") || b.starts_with(b"ImageJ=") || b[..b.len().min(512)].windows(5).any(|w| w == b"<OME ");
-    tree.dirs[MAIN].retain(|t| t.tag != 0x010E || !array(t.value.bytes()));
+/// The block made of a TIFF's, or a TIFF-shaped camera RAW's, directories, and
+/// whether all is in it that there is to be taken along. None when they only say
+/// what every TIFF says: size, resolution, turn.
+///
+/// `page`: where the directory of the picture lies, if it isn't IFD0.
+/// `photoshops`: the TIFF structure that Photoshop's resources hold. Where the file has no
+/// directory of its own for EXIF or GPS, that is it, with what the file's IFD0
+/// says besides: of a tag that both have the file's own counts.
+pub(super) fn of_tiff<'a>(data: &'a [u8], page: Option<u64>, photoshops: impl FnOnce() -> Option<&'a [u8]>) -> (Option<Vec<u8>>, bool) {
+    let Some(mut tree) = Tree::of_page(data, page, |t| (known(t) || on_the_ground(t)) && !of_the_file(t)) else { return (None, true) };
+    tree.dirs[MAIN].retain(|t| t.tag != DESCRIPTION || !is_an_arrays(t.value.bytes()));
+    if tree.dirs[EXIF].is_empty() && tree.dirs[GPS].is_empty() {
+        if let Some(mut whole) = photoshops().and_then(|b| Tree::of(b, |t| !of_the_file(t))) {
+            let mut own = std::mem::take(&mut tree.dirs[MAIN]);
+            if whole.little != tree.little {
+                own.retain_mut(|t| t.turn().is_some());
+            }
+            whole.over |= tree.over;
+            whole.dirs[MAIN].retain(|t| own.iter().all(|o| o.tag != t.tag));
+            match whole.dirs[MAIN].try_reserve(own.len()) {
+                Ok(()) => whole.dirs[MAIN].extend(own),
+                Err(_) => whole.over = true,
+            }
+            tree = whole;
+        }
+    }
     tree.of_a_file()
+}
+
+/// Whether ImageDescription says how the file's pages make up an array, as some
+/// programs have it there: that is of the file.
+fn is_an_arrays(text: &[u8]) -> bool {
+    text.starts_with(b"{\"shape\"") || text.starts_with(b"ImageJ=") || text[..text.len().min(512)].windows(5).any(|w| w == b"<OME ")
 }
 
 /// The block made of the four a Canon CR3 has: IFD0, the EXIF directory, the
 /// maker's note and the GPS one, each a TIFF structure by itself. The note's
 /// offsets count from its own structure's start, so it comes to where it lay in
-/// that, before everything else.
-pub(super) fn of_cr3(parts: [Option<&[u8]>; 4]) -> Option<Vec<u8>> {
+/// that, before everything else. With it, whether all is in it, as `of_tiff` says it.
+pub(super) fn of_cr3(parts: [Option<&[u8]>; 4]) -> (Option<Vec<u8>>, bool) {
+    of_parts(parts).map_or((None, true), Tree::of_a_file)
+}
+
+fn of_parts(parts: [Option<&[u8]>; 4]) -> Option<Tree<'_>> {
     let [main, exif, note, gps] = parts.map(|p| File::open(p?));
     let main = main?;
     let mut tree = Tree::new(main.little);
-    let mut room = MAX_BLOCK;
+    let mut room = Allowed { left: MAX_BLOCK, over: false };
     tree.dirs[MAIN] = main.dir(main.first, &mut room, &|t| known(t) && !of_the_file(t))?;
     let same = |f: &File| f.little == main.little;
     if let Some(f) = exif.filter(same) {
@@ -345,13 +375,14 @@ pub(super) fn of_cr3(parts: [Option<&[u8]>; 4]) -> Option<Vec<u8>> {
             tree.note = Some(at);
         }
     }
-    tree.of_a_file()
+    tree.over = room.over;
+    Some(tree)
 }
 
-/// The value of `tag` in IFD0 of a TIFF, and its type.
-pub(super) fn value_of(data: &[u8], tag: u16) -> Option<(u16, &[u8])> {
+/// The value of `tag` in IFD0 of a TIFF, or in the directory at `page`, and its type.
+pub(super) fn value_of(data: &[u8], page: Option<u64>, tag: u16) -> Option<(u16, &[u8])> {
     let file = File::open(data)?;
-    let entry = file.entries(file.first)?.find(|e| e.tag == tag)?;
+    let entry = file.entries(page.unwrap_or(file.first))?.find(|e| e.tag == tag)?;
     Some((entry.typ, file.value(&entry)?))
 }
 
@@ -380,6 +411,27 @@ struct Tag<'a> {
     count: u32,
     nth: u16,
     value: Value<'a>,
+}
+
+impl Tag<'_> {
+    /// Its value turned into the other byte order. None for numbers of more than 8 bytes
+    /// in all: IFD0 has some of a map's ground alone.
+    fn turn(&mut self) -> Option<()> {
+        if width(self.typ)? > 1 {
+            let (mut own, n) = ([0; 8], self.value.bytes().len());
+            own.get_mut(..n)?.copy_from_slice(self.value.bytes());
+            turn_round(&mut own[..n], self.tag, self.typ);
+            self.value = Value::Own(own, n as u8);
+        }
+        Some(())
+    }
+}
+
+/// How many bytes the values may still take, so that a thousand entries can't
+/// each name the same megabytes, and whether one was longer than that.
+struct Allowed {
+    left: usize,
+    over: bool,
 }
 
 /// An entry as it stands in a file: its value, or where that is, in `field`.
@@ -511,18 +563,17 @@ impl<'a> File<'a> {
         self.number(if e.typ < 16 { e.field.get(..4)? } else { e.field })
     }
 
-    /// The tags at `at` that `keep` names. `room`: how many bytes the values
-    /// may still take, so that a thousand entries can't each name the same
-    /// megabytes. One that is too large for it is left out.
-    fn dir(&self, at: u64, room: &mut usize, keep: &dyn Fn(u16) -> bool) -> Option<Vec<Tag<'a>>> {
+    /// The tags at `at` that `keep` names, but for one that is too large for `room`.
+    fn dir(&self, at: u64, room: &mut Allowed, keep: &dyn Fn(u16) -> bool) -> Option<Vec<Tag<'a>>> {
         let mut tags = Vec::new();
         tags.try_reserve_exact(self.entries(at)?.count()).ok()?;
         for (nth, e) in self.entries(at)?.enumerate().filter(|(_, e)| keep(e.tag)) {
             let (Some(value), Ok(count)) = (self.value(&e), u32::try_from(e.count)) else { continue };
-            if value.len() > *room {
+            if value.len() > room.left {
+                room.over |= e.tag != DESCRIPTION || !is_an_arrays(value);
                 continue;
             }
-            *room -= value.len();
+            room.left -= value.len();
             tags.push(Tag { tag: e.tag, typ: e.typ, count, nth: nth as u16, value: Value::At(value) });
         }
         Some(tags)
@@ -584,21 +635,28 @@ struct Tree<'a> {
     moved: u32,
     /// The GPS directory's own bytes in the source.
     gps: &'a [u8],
+    /// A value isn't among them because it was too long.
+    over: bool,
 }
 
 impl<'a> Tree<'a> {
     fn new(little: bool) -> Tree<'a> {
-        Tree { little, dirs: Default::default(), note: None, moved: 0, gps: &[] }
+        Tree { little, dirs: Default::default(), note: None, moved: 0, gps: &[], over: false }
     }
 
     /// The directories of a TIFF structure, of IFD0 the tags `keep` names. IFD0
     /// must be readable. No directory leads back to one read before, so no
     /// chain of them has an end to look for.
     fn of(data: &'a [u8], keep: fn(u16) -> bool) -> Option<Tree<'a>> {
+        Tree::of_page(data, None, keep)
+    }
+
+    /// `of`, with the directory at `page` in place of IFD0.
+    fn of_page(data: &'a [u8], page: Option<u64>, keep: fn(u16) -> bool) -> Option<Tree<'a>> {
         let file = File::open(data)?;
         let mut tree = Tree::new(file.little);
-        let mut room = data.len().min(MAX_BLOCK);
-        let main = file.first;
+        let mut room = Allowed { left: data.len().min(MAX_BLOCK), over: false };
+        let main = page.unwrap_or(file.first);
         tree.dirs[MAIN] = file.dir(main, &mut room, &|t| keep(t) && !SUB_IFD.contains(&t) && t != NOTE)?;
         let exif = file.leads(main, SUB_IFD[EXIF]).filter(|&at| at != main);
         // (Some programs put the GPS directory's pointer in the EXIF one.)
@@ -620,6 +678,7 @@ impl<'a> Tree<'a> {
             tree.dirs[INTEROP] = file.dir(at, &mut room, &|t| matches!(t, 1 | 2 | 0x1000..=0x1FFF)).unwrap_or_default();
             tree.dirs[INTEROP].retain(|t| t.tag > 2 || t.value.bytes().len() <= 4);
         }
+        tree.over = room.over;
         Some(tree)
     }
 
@@ -675,15 +734,18 @@ impl<'a> Tree<'a> {
         Some(v as u32)
     }
 
-    /// The block of a whole file's directories.
-    fn of_a_file(mut self) -> Option<Vec<u8>> {
+    /// The block of a whole file's directories, and whether all of them is in it. (A note
+    /// that holds a preview isn't missed.)
+    fn of_a_file(mut self) -> (Option<Vec<u8>>, bool) {
         if self.the_note().is_some_and(|b| b.len() > MAX_NOTE) {
             self.leave_the_note();
         }
         if self.is_plain() {
-            return None;
+            return (None, !self.over);
         }
-        self.block(Form::block(self.little))
+        let block = self.block(Form::block(self.little));
+        let all = !self.over && block.is_some();
+        (block, all)
     }
 
     /// (See the function of this name.)

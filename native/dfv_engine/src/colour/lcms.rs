@@ -250,7 +250,22 @@ impl Grid {
     /// One colour as 16 bits, before `FROM_16_TO_8` (the fourth is unused).
     #[inline(always)]
     fn words(&self, r: u8, g: u8, b: u8) -> [u32; 4] {
-        let (x, y, z) = (self.x[0][r as usize], self.x[1][g as usize], self.x[2][b as usize]);
+        self.between(self.x[0][r as usize], self.x[1][g as usize], self.x[2][b as usize])
+    }
+
+    /// `eval` for 16 bits a channel, each through its curve already, of a grid
+    /// of `n` nodes along each.
+    pub(super) fn eval16(&self, rgb: [u16; 3], n: usize) -> [u16; 3] {
+        let cell = |v: u16, step: usize| {
+            let f = to_fixed_domain(v as i32 * (n as i32 - 1));
+            Cell { node: ((f >> 16) as usize * step) as u16, rest: (f & 0xFFFF) as u16 }
+        };
+        let [r, g, b, _] = self.between(cell(rgb[0], n * n), cell(rgb[1], n), cell(rgb[2], 1));
+        [r as u16, g as u16, b as u16]
+    }
+
+    #[inline(always)]
+    fn between(&self, x: Cell, y: Cell, z: Cell) -> [u32; 4] {
         let (rx, ry, rz) = (x.rest as u32, y.rest as u32, z.rest as u32);
         let way = self.way[Grid::order(rx, ry, rz)];
         let at = x.node.wrapping_add(y.node).wrapping_add(z.node);

@@ -130,6 +130,12 @@ impl Scan {
         }
         Ok(s)
     }
+
+    /// Whether the page can be seen through the first frame, or around it.
+    pub(crate) fn see_through(&self) -> bool {
+        let f = &self.frames[0];
+        f.transparency || f.x > 0 || f.y > 0 || f.w < self.width || f.h < self.height
+    }
 }
 
 /// Before a walk from sub-block to sub-block, 256 bytes at a time. On a

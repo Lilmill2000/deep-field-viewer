@@ -17,7 +17,7 @@ use super::opener::Trigger;
 use super::os::{self, Answer, Ask, Buttons, Cursor, Filter, Key, Mods, Msg, Pointer, Win};
 use super::tools::slot::News;
 use super::words::{self, APP_NAME};
-use super::{bands, handoff, testctl, with_app, App, TOOL_TIMER};
+use super::{bands, testctl, with_app, App, TOOL_TIMER};
 
 /// A handler's answer: Some(true), paint what it changed before going on.
 pub(super) fn update(win: Win, now: Option<bool>) {
@@ -182,10 +182,6 @@ pub(super) fn message(win: Win, msg: Msg) {
         Msg::Region => update(win, with_app(|a| a.on_region())),
         Msg::Hit => {
             with_app(|a| a.after_hit());
-        }
-        Msg::Handoff { what, code } => {
-            update(win, with_app(|a| a.on_handoff(what, code)));
-            after(win);
         }
         Msg::Tool => {
             tick(win, false);
@@ -425,10 +421,6 @@ fn handled(win: Win, got: Option<Option<bool>>) -> bool {
 pub(super) fn after(win: Win) {
     if with_app(|a| std::mem::take(&mut a.want_full)) == Some(true) {
         toggle_full_screen(win);
-    }
-    if let Some(Some(m)) = with_app(|a| a.want_move.take()) {
-        // Hidden for the tools, or back from them (§13.1 steps 6-7).
-        handoff::apply(win, m);
     }
     #[cfg(any(test, unix))]
     if !super::asked::over(win) {

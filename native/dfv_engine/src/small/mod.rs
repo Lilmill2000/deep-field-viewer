@@ -109,11 +109,8 @@ pub struct Decoded {
 /// Why a reader gave no picture.
 #[derive(Debug)]
 pub enum Refused {
-    /// Not ported: Python's next step decides, which this port does not
-    /// follow (needs_fallback).
-    Later(String),
-    /// The reader's words for the file (`plain(exc)`): Python goes on to
-    /// its next reader, and puts these in `_unreadable`'s list.
+    /// The reader's words for the file (`plain(exc)`): the next reader has its
+    /// go, and these are put in `_unreadable`'s list.
     Said(String),
     /// Pillow's reader for the kind did not recognise the file: its words
     /// are "cannot identify image file" and the path (`pil::cannot_identify`).
@@ -124,10 +121,6 @@ pub enum Refused {
 }
 
 pub type Read = Result<Decoded, Refused>;
-
-pub(crate) fn later(why: impl Into<String>) -> Refused {
-    Refused::Later(why.into())
-}
 
 pub(crate) fn said(why: impl Into<String>) -> Refused {
     Refused::Said(why.into())
@@ -250,7 +243,7 @@ pub(crate) fn raw_by_system(data: &[u8], ext: &str, budget: Budget) -> Result<(D
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (data, ext, budget);
-        Err(later("this system has no codec of its own for camera RAW"))
+        Err(said("this system has no codec of its own for camera RAW"))
     }
 }
 
@@ -346,8 +339,8 @@ pub(crate) fn plan_array(path: &Path, kind: Kind, budget: Budget) -> Result<Opti
             })(),
             Kind::Raw | Kind::RawMaybe => {
                 slurp_room(&data, budget, name)?;
-                let (d, how) = raw_by_system(&data, &ext, budget)?;
-                return Ok(Got::Decoded(d, how));
+                // (The one reader for it.)
+                return raw_by_system(&data, &ext, budget).map(|(d, how)| Got::Decoded(d, how));
             }
             Kind::Pnm => Err(Refused::Said(String::new())), // Pillow only
             Kind::Pillow => Err(Refused::Said(String::new())),
@@ -388,13 +381,13 @@ pub(crate) fn plan_array(path: &Path, kind: Kind, budget: Budget) -> Result<Opti
             }
             return Ok(Some((header, Plan::Bands { fill: Box::new(bands), scratch: 0 })));
         }
-        Err(Refused::Said(_)) | Err(Refused::Unidentified) => {
+        Err(Refused::Said(why)) => {
             // Every reader gave up: Python's `_unreadable(kind, said)`.
+            // (Nothing is said of a file that may not be a picture at all.)
+            said.extend((kind == Kind::Raw).then_some(why));
             return Err(Error::unreadable(unreadable(kind, name), said).final_());
         }
-        Err(Refused::Later(why)) => {
-            return Err(Error::unreadable(unreadable(kind, name), [why]).fallback());
-        }
+        Err(Refused::Unidentified) => return Err(Error::unreadable(unreadable(kind, name), said).final_()),
         Err(Refused::Error(e)) => return Err(e),
     };
     if decoded.width == 0 || decoded.height == 0 {
@@ -414,6 +407,10 @@ pub(crate) fn plan_array(path: &Path, kind: Kind, budget: Budget) -> Result<Opti
 /// load (Python's `{"kind": "array"}`). The header's size, bits, grey and
 /// bands come from the pixels; its profile, ppi and `how` stay as given.
 pub(crate) fn whole_from_decoded(mut header: Header, decoded: Decoded) -> (Header, Plan) {
+    let decoded = match crate::rare::with_more(&mut header, decoded) {
+        Ok(plan) => return (header, plan),
+        Err(plain) => plain,
+    };
     let (rgb, bits) = to_rgb8(&decoded);
     header.width = decoded.width as u32;
     header.height = decoded.height as u32;
@@ -424,10 +421,8 @@ pub(crate) fn whole_from_decoded(mut header: Header, decoded: Decoded) -> (Heade
     (header, Plan::Whole { decode: Box::new(whole), scratch: 0 })
 }
 
-/// `_unreadable(kind)`'s reason (formats.py:1405-1445) as far as it is
-/// ported: the camera-RAW text needs its Store package check (P5-9), so
-/// RAW keeps the plain text (it is needs_fallback anyway). HEIC's is
-/// `wic::heic_unreadable`.
+/// `_unreadable(kind)`'s reason (formats.py:1405-1445). HEIC's is
+/// `wic::heic_unreadable`, a camera RAW's `raw::unreadable`.
 fn unreadable(kind: Kind, name: &str) -> String {
     match kind {
         Kind::RawMaybe => messages::NOT_A_PICTURE.to_string(),

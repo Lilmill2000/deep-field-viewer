@@ -120,7 +120,7 @@ pub fn screen((pixels, name): (&str, &str)) -> String {
 
 /// What is said of the picture. `profile`: its colour profile's name.
 pub fn picture(name: &str, (w, h): (u32, u32), bits: u8, profile: Option<&str>, shown_as_srgb: bool) -> String {
-    let depth = if bits <= 8 { String::new() } else { format!(", {bits}-bit (shown and saved as 8-bit)") };
+    let depth = if bits <= 8 { String::new() } else { format!(", {bits}-bit (shown as 8-bit)") };
     let srgb = if shown_as_srgb { " (shown as sRGB)" } else { "" };
     format!("{name}\n{}{depth}\n{}{srgb}", pixels(w, h), profile.unwrap_or("no colour profile"))
 }
@@ -431,7 +431,9 @@ mod tests {
 
     fn table() -> Vec<(&'static str, String)> {
         let lines = include_str!("tables/words.txt").lines();
-        lines.map(|l| l.split_once('\t').unwrap()).map(|(what, text)| (what, text.replace("\\n", "\n"))).collect()
+        // (1.1.0 saved every picture as 8-bit.)
+        let now = |text: &str| text.replace("\\n", "\n").replace("(shown and saved as 8-bit)", "(shown as 8-bit)");
+        lines.map(|l| l.split_once('\t').unwrap()).map(|(what, text)| (what, now(text))).collect()
     }
 
     /// Every text that stands on 1.1.0's panel is here, and no other.

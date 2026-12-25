@@ -11,8 +11,8 @@
 //!   is libjpeg's "Quantization table 0x.. was not defined" error, a piece
 //!   without Huffman tables gets libjpeg-turbo's standard ones (tables 0
 //!   and 1, as for Motion JPEG). Python's next readers (libvips, or the
-//!   whole-TIFF read, which do use the tag) are not ported for JPEG: when
-//!   the first piece fails, the planner leaves the file for later.
+//!   whole-TIFF read, which do use the tag) read the file when
+//!   the first piece fails.
 //! - **Colour** (tifffile's `jpeg_decode_colorspace`): an RGB page with no
 //!   ExtraSamples whose first piece has no JFIF marker at byte 6 is decoded
 //!   as RGB components, whatever its markers say; otherwise libjpeg-turbo's
@@ -20,7 +20,7 @@
 //!   component ids). zune is told the answer (`dfv_set_input_colorspace`).
 //! - **Shape** (tifffile's `reshape`): a strip may decode taller than its
 //!   rows (the rows past them are dropped); anything else that is not
-//!   exactly the piece's size is left for later here.
+//!   exactly the piece's size is refused here.
 //! - **Damage**: libjpeg-turbo draws over most damage without an error
 //!   (imagecodecs passes its warnings by), and the Python engine shows that
 //!   picture with no warning. zune-jpeg can't promise to draw it the same

@@ -139,6 +139,9 @@ impl Drop for Making {
     }
 }
 
+/// Formats without a quality that still can't hold every pixel as it was: few
+/// colours, no colours, black and white, or 8 bits for the brightest of the three.
+pub(super) const LESS: [&str; 6] = ["gif", "pgm", "hdr", "wbmp", "xbm", "xpm"];
 /// Of the way to the end, when the file is written; the rest is reading it.
 const WRITTEN: f64 = 80.0;
 /// The bar moves no more often than that: each time is a message for the window.
@@ -172,7 +175,7 @@ fn make(win: Win, order: Order, shared: &Arc<Shared>) -> End {
     (req.part, req.folder_tried) = (Some(out.clone()), true);
     let icon = matches!(req.fmt.key, "ico" | "cur" | "icns");
     // (Then the picture's own pixels do for both views.)
-    let exact = (choice.format.quality == 0 || choice.lossless && choice.format.lossless) && !matches!(req.fmt.key, "gif" | "pgm");
+    let exact = (choice.format.quality == 0 || choice.lossless && choice.format.lossless) && !LESS.contains(&req.fmt.key);
     let mut looked = if icon { None } else { Some(piece::save(&store, &frame, &req, piece, !exact, &out, cancel)?) };
     let (saved, converted, whole) = match &looked {
         Some(l) => (l.saved.clone(), l.converted, l.whole),
@@ -181,8 +184,15 @@ fn make(win: Win, order: Order, shared: &Arc<Shared>) -> End {
     // (What is in sRGB now is shown as it is.)
     let before = colour.filter(|_| !converted);
     // (A JPEG that a PDF takes as it is has these very pixels there. Read back it would
-    // be all of it, for a piece.)
-    let itself = looked.take_if(|l| piece.is_some() && l.saved.phases.road == Road::AsItIs);
+    // be all of it, for a piece.
+    // Measured numbers are the same in the file too, but alone they would be shown on
+    // a scale of their own.)
+    let itself = looked.take_if(|l| piece.is_some() && l.saved.phases.road == Road::AsItIs || l.measured);
+    // (With all its bits and its transparency: what is compared of that is how it is
+    // shown, and either way of making 8 bits of more may be the next one's.)
+    let rich = saved.phases.road == Road::Rich;
+    let exact = exact || rich && req.fmt.key == "pgm" && store.header().grey;
+    let rounded = if rich { 1 } else { 0 };
     let (seen, rgb, after) = match itself {
         Some(l) => ((saved.width, saved.height), l.pixels, before.clone()),
         None => {
@@ -199,7 +209,7 @@ fn make(win: Win, order: Order, shared: &Arc<Shared>) -> End {
             ((header.width, header.height), rgb, after)
         }
     };
-    let before = if icon { after.clone() } else { before };
+    let before = if icon || rich { after.clone() } else { before };
     // (Of an icon there is nothing before it, and of a JPEG as it is nothing else.)
     let pixels = looked.as_ref().map_or(whole_view(&rgb, seen), |l| l.before(&frame));
     if (pixels.w, pixels.h) != seen {
@@ -211,7 +221,9 @@ fn make(win: Win, order: Order, shared: &Arc<Shared>) -> End {
         in_thread(threads, || drop(folder))?;
         compared(&pixels, &rgb, if exact || looked.is_none() { Before::Nothing } else { own }, cancel)
     })?;
-    if exact && of.off.most > 0 {
+    if exact && of.off.most <= rounded {
+        of.off = Off { values: of.off.values, ..Off::default() };
+    } else if exact {
         // (Not as exact as was thought.)
         of = compared(&pixels, &rgb, own, cancel)?;
     }
@@ -232,9 +244,10 @@ fn make(win: Win, order: Order, shared: &Arc<Shared>) -> End {
     let views = [View { pixels: original, colour: before }, View { pixels: in_file, colour: after }];
     let text = if icon {
         format!(
-            "Saved file: {}. An icon is a square of at most 256 \u{d7} 256 px with the picture in it, and smaller ones \
+            "Saved file: {}. An icon is a square of at most {} px with the picture in it, and smaller ones \
              for small places: this is the largest in the file, and nothing of it is lost.",
-            words::bytes(saved.bytes as f64)
+            words::bytes(saved.bytes as f64),
+            if req.fmt.key == "icns" { words::pixels(1024, 1024) } else { words::pixels(256, 256) }
         )
     } else {
         let colour = converted.then_some(&*saved.colour);

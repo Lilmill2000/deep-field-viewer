@@ -130,12 +130,12 @@ fn decode_errors_have_the_apps_words() {
     let dir = scratch("errors");
     let missing = dir.join("missing.jpg");
     let (code, line, err) = decode_error(&dir, &missing);
-    let text = "Can't open missing.jpg:\nThis file is no longer there. It may have been moved, renamed or deleted, or its drive unplugged.";
+    let disk = if cfg!(windows) { "drive" } else { "disk" };
+    let text = format!("Can't open missing.jpg:\nThis file is no longer there. It may have been moved, renamed or deleted, or its {disk} unplugged.");
     assert_eq!(code, 1);
     assert_eq!(err, format!("{text}\n"));
     assert_eq!(field(&line, "text"), format!("\"{}\"", text.replace('\n', "\\n")));
     assert_eq!(field(&line, "doing"), "\"open\"");
-    assert_eq!(field(&line, "needs_fallback"), "false");
     assert_eq!(field(&line, "error_kind"), "\"FileNotFoundError\"");
 
     let empty = dir.join("empty.png");
@@ -153,18 +153,16 @@ fn decode_errors_have_the_apps_words() {
     assert_eq!(code, 1);
     assert_eq!(field(&line, "text"), "\"Can't open folder.jpg:\\nThis is a folder, not a picture.\"");
 
-    // Junk: no reader here knows it, so the window's fallback is left to
-    // try (exit 3), and the words are still the app's.
+    // Junk: no reader here knows it, and there is no other (P5-9).
     let junk = dir.join("junk.jpg");
     std::fs::write(&junk, (0..5000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect::<Vec<u8>>()).unwrap();
     let (code, line, err) = decode_error(&dir, &junk);
-    assert_eq!(code, 3);
-    assert_eq!(field(&line, "needs_fallback"), "true");
+    assert_eq!(code, 1);
     assert_eq!(
         field(&line, "text"),
         "\"Can't open junk.jpg:\\nThis file isn't a picture this viewer can read: its contents don't match any picture format it knows, whatever the file's name says.\""
     );
-    assert!(err.starts_with("Not yet: this tool can't read junk.jpg yet.\n("), "{err}");
+    assert!(err.starts_with("Can't open junk.jpg:\nThis file isn't a picture"), "{err}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -6,7 +6,7 @@
 //! - The header: `II`, `EP` (little-endian) or `MM`; version 42 (classic),
 //!   43 (BigTIFF, offset size 8) or 0x4352 (DNG DCP, read as classic).
 //!   tifffile reads the camera variants 0x55, 0x4F52, 0x5352 and 0x4E31 too;
-//!   here they are left for a later reader (`Variety`).
+//!   here they are refused (`Variety`).
 //! - The IFD: a tag count over 4096, or entries cut off by the end of the
 //!   file, make the IFD unreadable, as in tifffile. An entry of a type
 //!   tifffile does not know is skipped, as tifffile skips it. When a tag is
@@ -69,7 +69,7 @@ impl Source for FileSource {
 pub enum IfdError {
     /// The file is not a TIFF tifffile could read (its words, roughly).
     Structure(String),
-    /// A TIFF variant tifffile reads and this reader leaves for later.
+    /// A TIFF variant tifffile reads and this reader doesn't.
     Variety(String),
     /// Reading the file failed.
     Io(io::Error),

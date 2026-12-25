@@ -270,10 +270,12 @@ fn most(req: &Request, picture: (u32, u32)) -> u64 {
     let pixels = w as u64 * h as u64;
     let quality = req.quality.unwrap_or(req.fmt.quality);
     match req.fmt.key {
-        // (No more than 256 pixels a side.)
-        "ico" | "cur" | "icns" => 0,
+        // (Squares of no more than 256 pixels a side, and of 1,024, all their sizes.)
+        "ico" | "cur" => 400_000,
+        "icns" => 5_500_000,
         "gif" | "pgm" => pixels,
         "pfm" => pixels * 12,
+        "exr" => pixels * 6,
         "pam" | "dds" | "hdr" => pixels * 4,
         _ if req.fmt.quality == 0 || req.lossless && req.fmt.lossless => pixels * 3,
         _ if quality > 90 => pixels * 3 / 2,
@@ -864,7 +866,6 @@ pub(super) fn reason(refusal: &Refusal) -> String {
         Refusal::Load(e) => plain_words(e, Doing::Read),
         Refusal::Words(e) => plain_words(e, Doing::Save),
         Refusal::NotYet(NotYet::Format(name)) => crate::words::not_yet_format(name),
-        Refusal::NotYet(NotYet::Colour { profile }) => crate::words::not_yet_colour(profile.as_deref()),
         Refusal::Cancelled => words::CANCELLED.into(),
     }
 }

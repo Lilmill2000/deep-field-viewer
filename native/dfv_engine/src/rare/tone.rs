@@ -35,6 +35,8 @@ pub struct Tone {
     pub premultiplied: bool,
     /// None: floats count light, whole numbers don't.
     pub linear: Option<bool>,
+    /// 16 bits are rounded to 8, not cut.
+    pub rounded: bool,
 }
 
 /// `srgb_curve` for one value (float64, numpy's `**`).
@@ -121,6 +123,7 @@ enum To8 {
     F32Light,
     /// A whole type's range, black to white (uint32 using all 32 bits).
     Range32,
+    Rounded16,
 }
 
 impl To8 {
@@ -132,6 +135,7 @@ impl To8 {
             To8::Shift(s) => (v >> s) as u8,
             To8::ShiftClip(s) => (v >> s).min(255) as u8,
             To8::Spread(most) => ((v as u64).min(*most) * 255 / most) as u8,
+            To8::Rounded16 => ((v * 255 + 32767) / 65535) as u8,
             To8::Range32 => (v as f64 * (255.0 / 4294967295.0)) as u8,
             To8::F32Plain | To8::F32Light => unreachable!("whole numbers"),
         }
@@ -221,7 +225,7 @@ fn nan_to_num(x: f32) -> f32 {
 /// sample of the source. `a.channels` is 1 to 4.
 pub fn to_rgb8(a: &Array, t: Tone) -> (Vec<u8>, u8) {
     let mut out = vec![0u8; a.width * a.height * 3];
-    let bits = to_rgb8_into(a, t, &mut out, a.width * 3);
+    let (bits, _) = to_rgb8_into(a, t, &mut out, a.width * 3);
     (out, bits)
 }
 
@@ -232,38 +236,44 @@ pub fn bits_of(a: &Array, t: Tone) -> u8 {
 }
 
 /// `to_rgb8` into `out`: row `y` at `out[y * stride..]`, `width * 3` bytes
-/// of it (the frame's own rows); the bits per sample.
-pub fn to_rgb8_into(a: &Array, t: Tone, out: &mut [u8], stride: usize) -> u8 {
+/// of it (the frame's own rows); the bits per sample, and whether the page can be
+/// seen anywhere.
+pub fn to_rgb8_into(a: &Array, t: Tone, out: &mut [u8], stride: usize) -> (u8, bool) {
     rows_to_rgb8(a, t, 0, out, stride)
 }
 
 /// `to_rgb8_into` for the rows from `y0` on that `out` has room for.
-pub(crate) fn rows_to_rgb8(a: &Array, t: Tone, y0: usize, out: &mut [u8], stride: usize) -> u8 {
+pub(crate) fn rows_to_rgb8(a: &Array, t: Tone, y0: usize, out: &mut [u8], stride: usize) -> (u8, bool) {
     let w = a.width;
     let c = a.channels;
     let is_float = matches!(a.values, Values::F16(_) | Values::F32(_));
     let linear = t.linear.unwrap_or(is_float);
-    let (colour, bits) = to8(&a.values, t.depth, linear);
+    let (mut colour, bits) = to8(&a.values, t.depth, linear);
+    if t.rounded && bits == 16 {
+        colour = To8::Rounded16;
+    }
     let alpha = c == 2 || c == 4;
     let colours = if alpha { c - 1 } else { c };
     if let (Values::U8(v), To8::Same, 3) = (&a.values, &colour, c) {
         for (row, from) in out.chunks_mut(stride).zip(v[y0 * w * 3..].chunks_exact(w * 3)) {
             row[..w * 3].copy_from_slice(from);
         }
-        return bits;
+        return (bits, false);
     }
     let cover = if alpha { Some(to8(&a.values, t.depth, false).0) } else { None };
     let in_light = alpha && t.premultiplied && linear && is_float;
+    let mut through = false;
     if let (Values::U8(v), To8::Same, Some(To8::Same)) = (&a.values, &colour, &cover) {
         // Bytes with an alpha: the same as below, without asking what each one is.
         for (row, from) in out.chunks_mut(stride).zip(v[y0 * w * c..].chunks_exact(w * c)) {
             for (px, from) in row.chunks_exact_mut(3).zip(from.chunks_exact(c)) {
                 let al = from[c - 1];
                 let ink = if c == 4 { [from[0], from[1], from[2]] } else { [from[0]; 3] };
+                through |= al < 255;
                 px.copy_from_slice(&if al == 255 { ink } else { [0, 1, 2].map(|k| on_page(ink[k], al, k, t.premultiplied)) });
             }
         }
-        return bits;
+        return (bits, through);
     }
     for p in 0..w * (a.height - y0).min(out.len().div_ceil(stride)) {
         let base = (y0 * w + p) * c;
@@ -273,6 +283,7 @@ pub(crate) fn rows_to_rgb8(a: &Array, t: Tone, y0: usize, out: &mut [u8], stride
             // The page added in light before the curve (OpenEXR's premultiplied colour).
             let al = nan_to_num(as_f32(&a.values, base + c - 1)).clamp(0.0, 1.0);
             let rest = 1.0f32 - al; // (page_light is 1.0 for the white page)
+            through |= rest > 0.0;
             for (k, o) in px.iter_mut().enumerate() {
                 let ink = nan_to_num(as_f32(&a.values, base + if colours == 1 { 0 } else { k })) + rest * page_light(k);
                 *o = To8::F32Light.f(ink);
@@ -285,13 +296,14 @@ pub(crate) fn rows_to_rgb8(a: &Array, t: Tone, y0: usize, out: &mut [u8], stride
         if let Some(cover) = &cover {
             let al = get(&a.values, cover, base + c - 1);
             if al < 255 {
+                through = true;
                 for (k, o) in px.iter_mut().enumerate() {
                     *o = on_page(*o, al, k, t.premultiplied);
                 }
             }
         }
     }
-    bits
+    (bits, through)
 }
 
 /// `ink` of opacity `al` on the page, for colour `k`.

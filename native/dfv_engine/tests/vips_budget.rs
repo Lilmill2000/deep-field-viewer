@@ -53,12 +53,11 @@ fn a_tiny_file_asking_for_a_huge_picture_is_refused_before_its_decode() {
     let gif = file("big.gif", &big_gif());
     assert_eq!(fs::metadata(&webp).unwrap().len(), 38);
 
-    // Python: TooBig. The engine: TooBig too, left for libvips' smaller
-    // levels (needs_fallback), as Store::with_plan answers for this size.
+    // Python: TooBig. The engine: TooBig too, in words that are the last.
     for ram in [500_000_000, 1_500_000_000] {
         let e = Store::open(&webp, Budget { ram, workers: 4 }).err().expect("opened");
         assert_eq!(e.kind, ErrorKind::TooBig, "ram {ram}: {e:?}");
-        assert!(e.needs_fallback, "ram {ram}: {e:?}");
+        assert!(e.final_, "ram {ram}: {e:?}");
     }
     // Room for the levels but not for libvips' unpacked copy beside them.
     let e = Store::open(&webp, Budget { ram: 4_000_000_000, workers: 4 }).err().expect("opened");
@@ -68,7 +67,7 @@ fn a_tiny_file_asking_for_a_huge_picture_is_refused_before_its_decode() {
     // A GIF of the same kind: an error of some kind, never a panic or abort.
     for ram in [500_000_000, 4_000_000_000, 64 << 30] {
         let e = Store::open(&gif, Budget { ram, workers: 4 }).err().expect("opened");
-        assert!(e.kind == ErrorKind::TooBig || e.needs_fallback, "ram {ram}: {e:?}");
+        assert!(matches!(e.kind, ErrorKind::TooBig | ErrorKind::Unreadable | ErrorKind::Damaged), "ram {ram}: {e:?}");
     }
 
     // None of it was unpacked: the decode alone would take over 1 GB.

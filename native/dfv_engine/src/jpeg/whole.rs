@@ -69,10 +69,10 @@ pub const HOW: &str = "JPEG via zune-jpeg";
 /// The largest side a JPEG can have: zune's limits never bite.
 const MAX_SIDE: usize = 65535;
 
-/// `_unreadable("jpeg")`, left for the fallback readers of 1.7 (design §5.1),
-/// with a line saying why when there is one.
-fn left_for_later(why: Option<String>) -> Error {
-    Error::unreadable(messages::unreadable_kind(Kind::Jpeg.display_name()), why).fallback()
+/// `_unreadable("jpeg")`, for a file that zune-jpeg isn't given or doesn't
+/// take. (Not final: `rare::plan` reads it, where it is a file of its own.)
+fn not_read(why: impl Into<String>) -> Error {
+    Error::unreadable(messages::unreadable_kind(Kind::Jpeg.display_name()), [why.into()])
 }
 
 /// zune-jpeg's options for the whole file (design §5.1).
@@ -123,7 +123,7 @@ pub(crate) fn plan_whole(path: &Path, kind: Kind, budget: Budget) -> Result<Opti
 /// kinds the main path leaves to libjpeg-turbo as Python's readers read a
 /// JPEG file (`rare.rs`); None for a JPEG inside a camera RAW, which Python
 /// never reads (it reads the RAW with Windows' codecs): those kinds are
-/// then left for later, as before P5-7.
+/// refused there, and the RAW's sensor data is read.
 pub(crate) fn plan_whole_from(
     header: Header,
     data: Arc<Mapped>,
@@ -134,7 +134,7 @@ pub(crate) fn plan_whole_from(
         (Ok(jpeg), _) => jpeg,
         // libjpeg reads what the walk can't, or says why not (`rare.rs`).
         (Err(_), Some(budget)) => return rare::plan(header, data, None, budget),
-        (Err(e), None) => return Err(left_for_later(Some(format!("dfv_engine: {e}")))),
+        (Err(e), None) => return Err(not_read(format!("dfv_engine: {e}"))),
     };
     let apart = scans_apart(&data, &jpeg);
     if let Some(budget) = rare_road {
@@ -142,9 +142,16 @@ pub(crate) fn plan_whole_from(
             return rare::plan(header, data, Some(&jpeg), budget);
         }
     } else if apart {
-        return Err(left_for_later(Some("dfv_engine: a JPEG whose components have scans of their own".into())));
+        return Err(not_read("dfv_engine: a JPEG whose components have scans of their own"));
     }
-    let (header, whole) = prepare(header, data, &jpeg)?;
+    let (header, whole) = match prepare(header.clone(), data.clone(), &jpeg) {
+        Ok(prepared) => prepared,
+        // (Of a kind that zune-jpeg refuses: an Adobe marker it doesn't know, say.)
+        Err(e) => match rare_road {
+            Some(budget) => return rare::plan(header, data, Some(&jpeg), budget),
+            None => return Err(e),
+        },
+    };
     // A picture stored turned is decoded into a frame of its own first.
     let scratch = if header.turn != 1 { whole.width as u128 * whole.height as u128 * 3 } else { 0 };
     Ok((header, Plan::Whole { decode: Box::new(whole), scratch }))
@@ -159,20 +166,20 @@ pub(crate) fn read(path: &Path, budget: Budget) -> Result<(Header, Arc<Mapped>, 
 }
 
 /// What `_plan_vips` gives for a JPEG: the header filled in from the facts,
-/// and the whole-file decoder, after the checks that leave a frame for later
-/// (design §5.1). The parallel path keeps it as its fallback.
+/// and the whole-file decoder, after the checks that leave a frame to
+/// `rare::plan` (design §5.1). The parallel path keeps it as its fallback.
 pub(crate) fn prepare(mut header: Header, data: Arc<Mapped>, jpeg: &JpegHeader) -> Result<(Header, WholeJpeg), Error> {
     let (sw, sh) = check_frame(jpeg)?;
     // What zune makes of the header must agree (an Adobe transform it does
     // not know, say, is refused here rather than half-way through a load).
     let mut dec = JpegDecoder::new_with_options(ZCursor::new(&data[..]), options());
-    dec.decode_headers().map_err(|e| left_for_later(Some(format!("zune-jpeg: {}", zune_words(&e)))))?;
+    dec.decode_headers().map_err(|e| not_read(format!("zune-jpeg: {}", zune_words(&e))))?;
     if dec.dimensions() != Some((sw as usize, sh as usize)) {
-        return Err(left_for_later(Some(format!(
+        return Err(not_read(format!(
             "zune-jpeg: a {} x {} picture where the frame header says {sw} x {sh}",
             dec.dimensions().map_or(0, |d| d.0),
             dec.dimensions().map_or(0, |d| d.1)
-        ))));
+        )));
     }
     drop(dec);
     let frame = jpeg.frame.as_ref().expect("checked");
@@ -207,23 +214,23 @@ pub fn decode_stored(data: &[u8]) -> Result<(u32, u32, Vec<u8>), Error> {
     Ok((w as u32, h as u32, out))
 }
 
-/// The frame's stored size, or the error for a frame this path leaves for
-/// later (design §5.1).
+/// The frame's stored size, or the error for a frame this path doesn't read
+/// (design §5.1).
 fn check_frame(jpeg: &JpegHeader) -> Result<(u32, u32), Error> {
     let Some(f) = jpeg.frame.as_ref() else {
-        return Err(left_for_later(Some("dfv_engine: no frame header before the scan".into())));
+        return Err(not_read("dfv_engine: no frame header before the scan"));
     };
     if !matches!(f.sof, 0xC0..=0xC2) {
-        return Err(left_for_later(Some(format!("dfv_engine: SOF{} frame", f.sof - 0xC0))));
+        return Err(not_read(format!("dfv_engine: SOF{} frame", f.sof - 0xC0)));
     }
     if f.precision != 8 {
-        return Err(left_for_later(Some(format!("dfv_engine: {}-bit samples", f.precision))));
+        return Err(not_read(format!("dfv_engine: {}-bit samples", f.precision)));
     }
     if f.bands != 1 && f.bands != 3 {
-        return Err(left_for_later(Some(format!("dfv_engine: {} components", f.bands))));
+        return Err(not_read(format!("dfv_engine: {} components", f.bands)));
     }
     if f.width == 0 || f.height == 0 {
-        return Err(left_for_later(Some("dfv_engine: no width or height in the frame header".into())));
+        return Err(not_read("dfv_engine: no width or height in the frame header"));
     }
     Ok((f.width, f.height))
 }
@@ -501,7 +508,7 @@ pub fn verdict_from_stage_one(data: &[u8]) -> Option<(bool, bool)> {
 /// The damage check of this path alone, on the calling thread, without a
 /// decode: true when rules 1 and 2 find the file damaged. None when the
 /// file is not one this path reads (its header walk fails, or the frame is
-/// left for later). For `engine_bench`, which times it (design §8, T12).
+/// of another kind). For `engine_bench`, which times it (design §8, T12).
 pub fn damage_check_only(data: &[u8]) -> Option<bool> {
     let jpeg = read_header(data).ok()?;
     check_frame(&jpeg).ok()?;
@@ -687,7 +694,6 @@ mod tests {
             assert_eq!(e.kind, ErrorKind::Unreadable, "{words}");
             assert_eq!(e.reason, messages::VARIETY_CANT_DECODE);
             assert_eq!(e.said, vec![format!("zune-jpeg: {words}")]);
-            assert!(!e.needs_fallback);
         }
     }
 

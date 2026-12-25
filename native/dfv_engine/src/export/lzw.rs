@@ -248,6 +248,41 @@ pub fn predict_row(row: &[u8], out: &mut [u8]) {
     }
 }
 
+/// `predict_row` for pixels of `n` samples.
+pub fn predict_bytes(row: &[u8], n: usize, out: &mut [u8]) {
+    let first = row.len().min(n);
+    out[..first].copy_from_slice(&row[..first]);
+    for ((o, v), left) in out[first..].iter_mut().zip(&row[first..]).zip(row) {
+        *o = v.wrapping_sub(*left);
+    }
+}
+
+/// The same for samples of 16 bits, little-endian: the differences are those
+/// of the numbers.
+pub fn predict_row16(row: &[u8], n: usize, out: &mut [u8]) {
+    let first = row.len().min(n * 2);
+    out[..first].copy_from_slice(&row[..first]);
+    let of = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]);
+    for ((o, v), left) in out[first..].chunks_exact_mut(2).zip(row[first..].chunks_exact(2)).zip(row.chunks_exact(2)) {
+        o.copy_from_slice(&of(v).wrapping_sub(of(left)).to_le_bytes());
+    }
+}
+
+/// A row of 32-bit floats for predictor 3 (Adobe's TIFF note 3): every
+/// sample's highest byte, then every second one, and so on; and each of those
+/// bytes minus the one `n` before it.
+pub fn predict_floats(row: &[u8], n: usize, out: &mut [u8]) {
+    let samples = row.len() / 4;
+    for (byte, plane) in out.chunks_exact_mut(samples.max(1)).enumerate() {
+        for (o, v) in plane.iter_mut().zip(row.chunks_exact(4)) {
+            *o = v[3 - byte];
+        }
+    }
+    for i in (n..out.len()).rev() {
+        out[i] = out[i].wrapping_sub(out[i - n]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,5 +328,11 @@ mod tests {
         let mut out = [0u8; 9];
         predict_row(&row, &mut out);
         assert_eq!(out, [10, 20, 30, 251, 5, 10, 250, 231, 1]);
+        predict_bytes(&row[..8], 4, &mut out[..8]);
+        assert_eq!(out[..8], [10, 20, 30, 5, 15, 20, 225, 251]);
+        predict_row16(&[0, 1, 5, 0, 255, 0, 4, 1], 2, &mut out[..8]);
+        assert_eq!(out[..8], [0, 1, 5, 0, 255, 255, 255, 0]);
+        predict_floats(&[1, 2, 3, 4, 5, 6, 7, 8], 1, &mut out[..8]);
+        assert_eq!(out[..8], [4, 4, 251, 4, 251, 4, 251, 4]);
     }
 }

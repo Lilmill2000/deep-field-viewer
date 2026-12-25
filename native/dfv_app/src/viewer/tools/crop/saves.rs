@@ -31,8 +31,13 @@ fn a_turned_tiff_has_pythons_pixels() {
     rig.format("tiff");
     let out = rig.dir.join("turned.tif");
     rig.answer(Answer::File { path: out.clone(), filter: 0 });
+    let finder = || crate::viewer::asked::may_open(rig.win());
+    assert!(finder());
     rig.click(id::EXPORT_NOW);
+    // (A picture from Finder waits for its end.)
+    assert!(finder() != rig.tool(|t| t.saver.busy()));
     rig.wait();
+    assert!(finder());
     assert!((rig.crop().unwrap()[4] - 3.4).abs() < 1e-9);
     let store = std::sync::Arc::new(Store::open(&out, Budget::now()).unwrap());
     let h = store.header().clone();
@@ -41,6 +46,10 @@ fn a_turned_tiff_has_pythons_pixels() {
     let rgb = std::sync::Arc::into_inner(frame).unwrap().into_vec();
     let bytes = std::fs::read(&out).unwrap();
     let across = tiff_ppi(&bytes);
+    // Without AVX2, so also on Arm, the picture is made smaller in single-precision numbers and
+    // not in whole ones (`resize/int8.rs`): of the 6,220,800 values 21,498 are another, by 1, 2
+    // of them by 2, for the turn comes after it.
+    let crc = if dfv_core::api::cpu_level() >= 3 { crc } else { "507547030" };
     assert_eq!((h.width.to_string(), h.height.to_string(), across.to_string(), crc32(&rgb).to_string()), (width.into(), height.into(), ppi.into(), crc.into()));
     drop(store);
     rig.has(&["turned.tif"]);

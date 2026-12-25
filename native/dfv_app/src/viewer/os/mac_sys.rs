@@ -127,6 +127,15 @@ macro_rules! send {
 }
 pub(crate) use send;
 
+/// `send!` for what comes back as a BOOL, whether it is YES. (On an Intel Mac a BOOL is a
+/// `signed char`, which may hold more than 0 and 1; a `bool` of Rust's may not.)
+macro_rules! is {
+    ($to:expr, $selector:literal $(, $argument:expr => $kind:ty)*) => {
+        $crate::viewer::os::mac_sys::send!($to, $selector $(, $argument => $kind)*; i8) != 0
+    };
+}
+pub(crate) use is;
+
 /// The rectangle a method without arguments gives; one of zeros for none.
 ///
 /// # Safety

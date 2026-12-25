@@ -89,13 +89,13 @@ pub fn pfm(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
 }
 
 /// Light, 0 to 1, for a display value, 0 to 1: sRGB's curve undone.
-fn light(v: f64) -> f32 {
+pub(super) fn light(v: f64) -> f32 {
     (if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }) as f32
 }
 
 /// Rec. 601's brightness of red, green and blue, as Pillow's "L" has it: a
 /// grey pixel keeps its value. (At 16 bits the sum just fits.)
-fn luma([r, g, b]: [u32; 3]) -> u32 {
+pub(super) fn luma([r, g, b]: [u32; 3]) -> u32 {
     (r * 19595 + g * 38470 + b * 7471 + 0x8000) >> 16
 }
 
@@ -104,6 +104,13 @@ fn luma([r, g, b]: [u32; 3]) -> u32 {
 #[inline(never)]
 pub(super) fn each<T: Copy, const N: usize>(src: &[T], dst: &mut [u8], f: impl Fn(T) -> [u8; N]) {
     for (d, &s) in dst.as_chunks_mut::<N>().0.iter_mut().zip(src) {
+        *d = f(s);
+    }
+}
+
+/// Every pixel of `step` samples through `f` into its `N` bytes: one channel of a row.
+pub(super) fn channel<T, const N: usize>(src: &[T], step: usize, dst: &mut [u8], f: impl Fn(&[T]) -> [u8; N]) {
+    for (d, s) in dst.as_chunks_mut::<N>().0.iter_mut().zip(src.chunks_exact(step)) {
         *d = f(s);
     }
 }
@@ -145,7 +152,7 @@ pub(super) enum Values<'a> {
 pub(super) struct Picture<'a> {
     pub samples: Values<'a>,
     /// Samples from one row to the next.
-    stride: usize,
+    pub stride: usize,
     pub w: usize,
     pub h: u32,
     /// Samples a pixel: 3, or 4 with opacity.

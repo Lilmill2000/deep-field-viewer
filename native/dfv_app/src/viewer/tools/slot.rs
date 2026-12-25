@@ -322,7 +322,7 @@ pub struct Desk<'a> {
     /// a save or a preview of this one (1.1.0's `can_save_now`).
     pub opening: bool,
     /// Another tool is open beside this one, not counting those that came with
-    /// the picture: a crop, an export, a preview, or Python's.
+    /// the picture: a crop, an export or a preview.
     pub tool_open: bool,
     /// What is drawn goes over the network (`remote`).
     pub remote: bool,
@@ -404,8 +404,8 @@ impl Desk<'_> {
         self.outside(Box::new(move |win| Told::Window(win.second(&title, client, inside))));
     }
 
-    /// Have the picture itself read, where the JPEG in a RAW file stands for it.
-    /// (Until V13 the viewer does so by itself, and this changes nothing.)
+    /// Have the picture itself read, where the JPEG in a RAW file stands for it: the
+    /// viewer stays on that until somebody needs more. Asked twice is asked once.
     pub fn real_picture(&mut self) {
         self.wants.push(Want::RealPicture);
     }

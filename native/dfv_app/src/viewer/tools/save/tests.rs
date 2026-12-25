@@ -532,9 +532,9 @@ fn number(v: f64) -> String {
     v.to_string()
 }
 
-/// What 1.1.0 offers, but for what this engine can't write yet.
+/// What 1.1.0 offers.
 fn as_there() -> Vec<&'static SaveFormat> {
-    SAVE.iter().filter(|f| f.key != "jxr").collect()
+    SAVE.iter().collect()
 }
 
 /// Every line of the table: what is asked, with which words, names, folder and
@@ -713,11 +713,7 @@ fn it_asks_and_saves_as_python_does() {
                 b.call(|s, m, _, d| s.tick(m, d));
                 assert!(!b.saver.busy(), "line {}: {done}", n + 1);
 
-                // Not 1.1.0's, on purpose. What this engine can't write yet isn't offered.
-                for w in want.iter_mut().filter(|w| w.starts_with("ask ")) {
-                    *w = w.replace("|JPEG XR (*.jxr)", "");
-                }
-                // And a PDF can be without loss, which has no limit: that is known
+                // Not 1.1.0's, on purpose. A PDF can be without loss, which has no limit: that is known
                 // only after the options.
                 if want.last().is_some_and(|w| w.starts_with("box PDF can't hold")) {
                     got.retain(|g| !g.starts_with("options "));
@@ -1238,10 +1234,15 @@ fn a_target_that_cannot_be_written() {
         std::fs::set_permissions(p.path("only.png"), to).unwrap();
     };
     read_only(true);
-    p.export("only.png", "png");
-    p.wait();
-    failed("only.png");
-    assert_eq!(std::fs::read(p.path("only.png")).unwrap(), b"before");
+    if cfg!(windows) || std::fs::OpenOptions::new().write(true).open(p.path("only.png")).is_err() {
+        // (root writes it all the same)
+        p.export("only.png", "png");
+        p.wait();
+        failed("only.png");
+        assert_eq!(std::fs::read(p.path("only.png")).unwrap(), b"before");
+    } else {
+        println!("a read-only file, as this user is root: skipped");
+    }
     read_only(false);
     std::fs::remove_file(p.path("only.png")).unwrap();
     // In use by another program that shares nothing of it.
@@ -1372,7 +1373,7 @@ fn the_room_a_file_needs() {
                 let took = std::fs::metadata(p.path(&format!("x{}", f.ext))).unwrap().len();
                 let most = most(&req, (1200, 800));
                 println!("{} {quality} {lossless}: {took} of {most}", f.key);
-                assert!(took <= most + 8192 || matches!(f.key, "ico"), "{}: {took} of {most}", f.key);
+                assert!(took <= most + 8192, "{}: {took} of {most}", f.key);
                 std::fs::remove_file(p.path(&format!("x{}", f.ext))).unwrap();
             }
         }

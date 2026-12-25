@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use dfv_engine::export::extra::TABLE;
-use dfv_engine::export::formats;
+use dfv_engine::export::{formats, Lost};
 use dfv_engine::meta::KEEP_LOCATION;
 
 use crate::find::Left;
@@ -275,7 +275,7 @@ Options of convert:
   --colour auto|srgb   auto keeps the picture's colour profile (default);
                        srgb converts to sRGB (--color works too)
   --depth 8            save 8 bits a channel, also where the picture and the
-                       format have more
+                       format have more (transparency is kept)
   --page N             the page to save, of a file with several (the first
                        is 1)
   --raw preview        save the camera's own JPEG inside a RAW file, not the
@@ -332,12 +332,6 @@ pub fn not_yet(what: &str) -> String {
 /// A.3 row 1: a format the native code does not write.
 pub fn not_yet_format(fmt_name: &str) -> String {
     format!("Not yet: this tool can't save {fmt_name} yet.")
-}
-
-/// A.3 row 2: the engine can't read this picture yet (`needs_fallback`).
-pub fn not_yet_read(name: &str, reason: &str) -> String {
-    format!("Not yet: this tool can't read {name} yet.
-({reason})")
 }
 
 // --- Failures (Appendix A.2, exit 1) -----------------------------------------
@@ -496,9 +490,9 @@ pub fn left_out(why: Left, paths: &[&PathBuf]) -> String {
         Left::OnlineOnly => format!("{} left out: online only, and opening one downloads it.", pictures(n)),
         Left::LinkToFolder if n == 1 => "1 link to a folder not followed.".into(),
         Left::LinkToFolder => format!("{} links to folders not followed.", grouped(n as f64, 0)),
-        Left::OddName if n == 1 => "1 folder left out: its name ends in a dot or a space, and Windows can't find it so.".into(),
+        Left::OddName if n == 1 => "1 folder left out: its name ends in a dot or a space, and this system can't find it so.".into(),
         Left::OddName => {
-            format!("{} folders left out: their names end in a dot or a space, and Windows can't find them so.", grouped(n as f64, 0))
+            format!("{} folders left out: their names end in a dot or a space, and this system can't find them so.", grouped(n as f64, 0))
         }
     };
     text += &first_few(paths);
@@ -531,27 +525,23 @@ pub fn numbered(n: usize) -> String {
     format!("{} saved with a number after the name: another one given has that name, and is never written over.", pictures(n))
 }
 
-/// `lost.words()`, of `n` pictures.
-pub fn note_of_many(n: usize, words: &str) -> String {
-    note(&format!("{words} ({})", pictures(n)))
-}
-
-pub fn note_bits_of_many(n: usize, bits: u8) -> String {
+/// What `n` pictures of many lost.
+pub fn note_lost_of_many(lost: Lost, n: usize) -> String {
     let (n, are) = (pictures(n), if n == 1 { "is" } else { "are" });
-    note(&format!("{n} with more bits per channel (up to {bits}) {are} saved with 8."))
+    note(&match lost {
+        Lost::Bits(bits) => format!("{n} with more bits per channel (up to {bits}) {are} saved with 8."),
+        Lost::Depth(bits, to) => format!("{n} with more bits per channel (up to {bits}) {are} saved with {to}."),
+        Lost::Floats(_) => format!("{n} of floats {are} saved with 16 bits per channel; what is brighter than white becomes white."),
+        Lost::Scaled(_) => format!("{n} of floats {are} saved with 16 bits per channel, on the scale that shows them."),
+        Lost::Transparency => format!("{n} with transparency: what can be seen through becomes white."),
+        Lost::Half => format!("{n} with transparency {are} saved with each pixel either seen through or not."),
+        Lost::Details(..) => format!("{} ({n})", lost.words()),
+        _ => format!("{n}: {}", lost.words()),
+    })
 }
 
 /// A file of that name wasn't there when the names were given out.
 pub const BROKE: &str = "This picture can't be converted: the program made a mistake.";
-
-/// A.3 row 5: a colour conversion the engine can't match.
-pub fn not_yet_colour(profile: Option<&str>) -> String {
-    let which = match profile {
-        Some(name) => format!("the colour profile {name}"),
-        None => "this picture's colour profile".to_string(),
-    };
-    format!("Not yet: this tool can't yet convert {which} to sRGB.")
-}
 
 #[cfg(test)]
 mod tests {
@@ -583,14 +573,6 @@ mod tests {
         assert_eq!(
             saved("a.png", 5202, 300, 2 << 20, 0.25, "kept sRGB IEC61966-2.1"),
             "Saved a.png  \u{b7}  5,202 \u{d7} 300 px  \u{b7}  2.0 MB  \u{b7}  0.2 s  \u{b7}  colour: kept sRGB IEC61966-2.1"
-        );
-    }
-
-    #[test]
-    fn not_yet_rows() {
-        assert_eq!(
-            not_yet_colour(Some("Table RGB")),
-            "Not yet: this tool can't yet convert the colour profile Table RGB to sRGB."
         );
     }
 }

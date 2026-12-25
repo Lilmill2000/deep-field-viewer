@@ -8,8 +8,14 @@ use std::sync::Arc;
 
 use dfv_engine::export::extra::{self, TABLE};
 use dfv_engine::export::geometry::View;
-use dfv_engine::export::{self, formats, jpeg, piece, png, tiff, Colour, Refusal, Request};
+use dfv_engine::export::{self, formats, jpeg, piece, png, tiff, Colour, Refusal, Request, Road};
+use dfv_engine::how::How;
+use dfv_engine::meta::Meta;
+use dfv_engine::rich::{self, Picture, Samples};
 use dfv_engine::{Budget, Frame, Store};
+
+#[path = "common/pictures.rs"]
+mod pictures;
 
 static NEVER: AtomicI32 = AtomicI32::new(0);
 const PLENTY: Budget = Budget { ram: 8 << 30, workers: 4 };
@@ -152,6 +158,200 @@ fn a_piece_is_cut_out_of_the_whole() {
     assert!(other.is_empty() && uncopied > 0);
     fs::remove_file(dump).unwrap();
     assert_eq!(d.files(), 2);
+}
+
+/// The samples of the picture in `file`, all that are there.
+fn all_of(file: &Path) -> Picture {
+    let kind = Store::open(file, PLENTY).unwrap().header().kind;
+    rich::read::read(file, kind, How::default(), true, PLENTY, &NEVER).unwrap().unwrap_or_else(|| panic!("{}: nothing rich", file.display()))
+}
+
+/// The part x, y, w, h of `p` as numbers, and how far a step of its samples is.
+fn numbers(p: &Picture, (x, y, w, h): (u32, u32, u32, u32)) -> Vec<f64> {
+    let c = p.channels();
+    let at = (y..y + h).flat_map(|y| {
+        let from = (y as usize * p.width as usize + x as usize) * c;
+        from..from + w as usize * c
+    });
+    match &p.samples {
+        Samples::U8(v) => at.map(|i| v[i] as f64).collect(),
+        Samples::U16(v) => at.map(|i| v[i] as f64).collect(),
+        Samples::F32(v) => at.map(|i| v[i] as f64).collect(),
+    }
+}
+
+/// Pictures with more than 8-bit RGB can hold, of `SIZE`.
+fn sources(d: &Folder) -> Vec<PathBuf> {
+    let (w, h) = SIZE;
+    let mut all = Vec::new();
+    for (name, alpha, bits) in [("see-through 8", true, 8), ("deep 16", false, 16), ("both 16", true, 16), ("floats 32", false, 32), ("see-through floats 32", true, 32)] {
+        let file = d.0.join(format!("{name}.tif"));
+        fs::write(&file, pictures::tiff(&pictures::soft(w, h, alpha, bits), Some(&profile()), &Meta::default())).unwrap();
+        all.push(file);
+    }
+    // Heights in metres: no values of a screen.
+    let mut heights = pictures::soft(w, h, false, 32);
+    if let Samples::F32(v) = &mut heights.samples {
+        v.iter_mut().for_each(|v| *v = *v * 1800.0 - 100.0);
+    }
+    let file = d.0.join("measured 32.tif");
+    fs::write(&file, pictures::tiff(&heights, None, &Meta::default())).unwrap();
+    all.push(file);
+    let file = d.0.join("drawing 8.svg");
+    fs::write(&file, format!("<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}'><circle cx='800' cy='600' r='500' fill='#c04030' opacity='.6'/><rect x='300' y='500' width='1200' height='90' fill='#2050a0'/></svg>")).unwrap();
+    all.push(file);
+    all
+}
+
+/// What the export keeps beyond 8-bit RGB its preview has too: all of it is the
+/// export's own file, cropped, turned, smaller or larger; a piece has the samples that
+/// the whole has there; and what is looked at is that as the viewer shows it.
+#[test]
+fn a_rich_picture_is_previewed_with_all_it_has() {
+    let d = Folder::new();
+    let from = sources(&d);
+    let files = AtomicUsize::new(0);
+    let furthest = std::sync::Mutex::new(std::collections::BTreeMap::<String, (f64, u8)>::new());
+    std::thread::scope(|threads| {
+        for from in &from {
+            let (d, files, furthest) = (&d, &files, &furthest);
+            threads.spawn(move || {
+                let name = from.file_stem().unwrap().to_string_lossy().into_owned();
+                let (store, frame) = open(from);
+                let measured = name.starts_with("measured");
+                for (way, req) in ways() {
+                    if matches!(way, "half as large" | "turned the other way" | "upside down" | "wider and lower") {
+                        continue;
+                    }
+                    for key in ["png", "tiff"] {
+                        let what = format!("{name}, {way}, {key}");
+                        let req = Request { fmt: formats::save(key).unwrap(), threads: 2, ..req.clone() };
+                        let (a, b) = (d.0.join(format!("a {what}")), d.0.join(format!("b {what}")));
+                        let real = export::export(&store, &frame, &req, &a, &NEVER).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                        assert_eq!(real.phases.road, Road::Rich, "{what}");
+                        let whole = piece::save(&store, &frame, &req, None, false, &b, &NEVER).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                        assert!(fs::read(&a).unwrap() == fs::read(&b).unwrap(), "{what}");
+                        assert_eq!((&whole.saved.lost, whole.whole), (&real.lost, real.bytes as f64), "{what}");
+                        assert_eq!(whole.measured, measured && key == "tiff", "{what}");
+                        let shown = read(&a);
+                        let off = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                        assert_eq!(whole.pixels.len(), shown.len());
+                        let mut seen = if whole.measured { 0 } else { off(&whole.pixels, &shown) };
+                        // Pieces.
+                        let all = all_of(&a);
+                        let (w, h) = (real.width, real.height);
+                        let step = if all.bits() == 32 { 1.0 / if measured { 1.0 } else { 65535.0 } } else { 1.0 };
+                        let mut far = 0f64;
+                        for part in [(0, 0, w / 3, h / 4), (w - w / 3, h - h / 4, w / 3, h / 4), (w / 5 + 1, h / 7 + 3, w / 2, h / 2)] {
+                            let made = piece::save(&store, &frame, &req, Some(part), true, &b, &NEVER).unwrap();
+                            assert_eq!((made.saved.width, made.saved.height, &made.saved.lost), (part.2, part.3, &real.lost), "{what}");
+                            let (got, want) = (numbers(&all_of(&b), (0, 0, part.2, part.3)), numbers(&all, part));
+                            assert_eq!(got.len(), want.len(), "{what}");
+                            far = got.iter().zip(&want).fold(far, |far, (a, b)| far.max((a - b).abs() / step));
+                            seen = seen.max(off(&made.pixels, &cut(&whole.pixels, w, part)));
+                            assert_eq!(made.before(&frame).data.len(), made.pixels.len());
+                        }
+                        let own = matches!(way, "as it is" | "cut out");
+                        assert!(far <= if own { 0.0 } else { 1.0 } && seen <= 1, "{what}: {far} steps, {seen} levels");
+                        let mut furthest = furthest.lock().unwrap();
+                        let most = furthest.entry(format!("{name}, {key}")).or_default();
+                        *most = (most.0.max(far), most.1.max(seen));
+                        files.fetch_add(1, Ordering::Relaxed);
+                        fs::remove_file(a).unwrap();
+                        fs::remove_file(b).unwrap();
+                    }
+                }
+            });
+        }
+    });
+    furthest.into_inner().unwrap().iter().for_each(|(what, (far, seen))| println!("{what}: a piece's samples at most {far:.3} steps off, what is seen {seen} levels"));
+    println!("{} exports, each whole and in three pieces", files.load(Ordering::Relaxed));
+    assert_eq!(files.into_inner(), from.len() * 10 * 2);
+}
+
+/// A PFM's floats and a JPEG XR's are light: the preview shows them as a reader does.
+#[test]
+fn light_is_previewed_as_it_is_shown() {
+    let d = Folder::new();
+    for from in sources(&d).iter().filter(|p| p.file_stem().unwrap().to_string_lossy().contains("floats 32")) {
+        let (store, frame) = open(from);
+        for (way, req) in ways().into_iter().filter(|w| matches!(w.0, "as it is" | "cut out" | "shrunk")) {
+            for key in ["pfm", "jxr"] {
+                let what = format!("{from:?}, {way}, {key}");
+                let fmt = formats::save(key).unwrap();
+                let req = Request { fmt, lossless: fmt.lossless, threads: 2, ..req.clone() };
+                let out = d.0.join(format!("light.{key}"));
+                let whole = piece::save(&store, &frame, &req, None, false, &out, &NEVER).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                let far = whole.pixels.iter().zip(&read(&out)).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                assert!(far <= 1, "{what}: {far} levels");
+            }
+        }
+    }
+}
+
+/// How long the whole file gets is told from a piece of it, of 16 bits and with
+/// transparency too.
+#[test]
+fn how_long_a_rich_file_gets() {
+    let d = Folder::new();
+    let (w, h) = (3000u32, 2200u32);
+    let px = picture(w, h);
+    // (Its low bits are noise, as a camera's.)
+    let deep = |i: usize, v: u8| v as u16 * 257 ^ (i as u32).wrapping_mul(2_654_435_761).to_le_bytes()[3] as u16 & 63;
+    let samples = Samples::U16(px.chunks(3).enumerate().flat_map(|(i, p)| [deep(i * 3, p[0]), deep(i * 3 + 1, p[1]), deep(i * 3 + 2, p[2]), if i % 3000 < 700 { 30_000 } else { 65_535 }]).collect());
+    let from = d.0.join("from.png");
+    png::write_rich(&from, &Picture { width: w, height: h, alpha: true, samples }, [0, 0, w, h], None, 300.0, 4, &NEVER).unwrap();
+    let (store, frame) = open(&from);
+    let out = d.0.join("out");
+    for (key, eight_bits) in [("png", false), ("png", true), ("tiff", false)] {
+        let req = Request { eight_bits, ..request(key) };
+        let real = export::export(&store, &frame, &req, &out, &NEVER).unwrap().bytes as f64;
+        for part in [(0, 500, 1500, 1200), (1500, 500, 1500, 1200)] {
+            let made = piece::save(&store, &frame, &req, Some(part), false, &out, &NEVER).unwrap();
+            let off = made.whole / real - 1.0;
+            println!("{key}, 8 bits: {eight_bits}, from {part:?}: {:+.1} %", off * 100.0);
+            assert!(off.abs() < 0.15, "{key}: {real} bytes, told {}", made.whole);
+        }
+    }
+}
+
+/// One that is held reduced is previewed from its file with all it has.
+#[test]
+fn a_rich_picture_held_reduced() {
+    let d = Folder::new();
+    let from = d.0.join("from.png");
+    png::write_rich(&from, &pictures::soft(1200, 900, true, 16), [0, 0, 1200, 900], None, 300.0, 4, &NEVER).unwrap();
+    let reduced = Store::open_held(&from, Budget { ram: 4 << 20, workers: 4 }).unwrap();
+    assert!(reduced.header().top > 0);
+    let none = Frame::new(1, 1).unwrap();
+    let req = Request { box_: Some([600.0, 450.0, 800.0, 600.0]), angle: 9.0, ram: Some(4 << 30), ..request("png") };
+    let (a, b) = (d.0.join("a.png"), d.0.join("b.png"));
+    export::save(&Arc::new(Store::open_to_save(&from, PLENTY, How::default()).unwrap()), &req, &a, &NEVER).unwrap();
+    let made = piece::save(&reduced, &none, &req, None, true, &b, &NEVER).unwrap();
+    assert_eq!(made.saved.phases.road, Road::Rich);
+    assert!(fs::read(&a).unwrap() == fs::read(&b).unwrap());
+}
+
+/// What is said to be lost is what the export loses, and it goes the same road.
+#[test]
+fn what_is_lost_is_the_exports() {
+    let d = Folder::new();
+    let samples = Samples::U16((0..300 * 200 * 4u32).map(|i| (i * 40503 % 65536) as u16).collect());
+    let from = d.0.join("from.png");
+    png::write_rich(&from, &Picture { width: 300, height: 200, alpha: true, samples }, [0, 0, 300, 200], None, 300.0, 4, &NEVER).unwrap();
+    let (store, frame) = open(&from);
+    let mut rich = Vec::new();
+    for row in TABLE.iter().filter(|row| extra::ready(row.key)) {
+        for eight_bits in [false, true] {
+            let req = Request { eight_bits, ..request(row.key) };
+            let made = piece::save(&store, &frame, &req, None, false, &d.0.join("made"), &NEVER).unwrap().saved;
+            let real = export::export(&store, &frame, &req, &d.0.join("real"), &NEVER).unwrap();
+            assert_eq!((&made.lost, made.phases.road == Road::Rich), (&real.lost, real.phases.road == Road::Rich), "{}", row.key);
+            assert!(fs::read(d.0.join("made")).unwrap() == fs::read(d.0.join("real")).unwrap(), "{}", row.key);
+            rich.extend((real.phases.road == Road::Rich).then_some((row.key, eight_bits, real.lost.len())));
+        }
+    }
+    assert!(rich.contains(&("png", false, 0)) && rich.contains(&("png", true, 0)) && rich.contains(&("ppm", false, 1)), "{rich:?}");
 }
 
 fn read(path: &Path) -> Vec<u8> {

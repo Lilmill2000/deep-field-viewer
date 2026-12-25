@@ -2053,7 +2053,7 @@ mod tests {
     /// carina.png fitted into a 1920 x 1018 canvas. Needs the corpus:
     ///     cargo test -p dfv_app --release -- --ignored --nocapture measure_resamplers
     #[test]
-    #[ignore]
+    #[ignore = "a measurement"]
     fn measure_resamplers() {
         use std::time::Instant;
         let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dfv-bench-data/corpus");

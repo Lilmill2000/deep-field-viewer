@@ -130,6 +130,8 @@ impl Knobs {
 thread_local! {
     /// Pieces the pool's workers contributed to this thread's last decode.
     static LAST_UNITS: Cell<u64> = const { Cell::new(0) };
+    /// What `api::png_was_opaque` says.
+    pub(crate) static LAST_OPAQUE: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(crate) enum Source {
@@ -296,6 +298,7 @@ unsafe fn decode(src: &Source, job: &Job, done: &mut u32) -> Result<bool, Fail> 
     let check = !knobs.no_crc;
     let idat = IdatReader::new(r, h.first_idat_len, check);
     LAST_UNITS.with(|u| u.set(0));
+    LAST_OPAQUE.with(|o| o.set(false));
     // (before any task is started on the pool: see rows::Scratch)
     let scratch = rows::Scratch::new(&h, &conv, &target).map_err(fail)?;
     if threads < 2 || total < par_min || crate::pool::in_callback() {
@@ -303,6 +306,7 @@ unsafe fn decode(src: &Source, job: &Job, done: &mut u32) -> Result<bool, Fail> 
         let store = Arc::new(Store::new(s, 0, Feeder::new(idat, s), true));
         let mut source = SerialSource::new(store.clone(), knob(knobs.chunk, 128 << 10), check).map_err(fail)?;
         rows::decode_rows(&h, &conv, unf, &mut source, &target, scratch, done).map_err(fail)?;
+        LAST_OPAQUE.with(|o| o.set(conv.opaque()));
         let ended = finish(&mut source);
         return Ok(ended && !(h.crc_bad || store.crc_bad() || source.sum_bad()));
     }
@@ -330,6 +334,7 @@ unsafe fn decode(src: &Source, job: &Job, done: &mut u32) -> Result<bool, Fail> 
     });
     LAST_UNITS.with(|u| u.set(units as u64));
     let ended = result.map_err(fail)?;
+    LAST_OPAQUE.with(|o| o.set(conv.opaque()));
     Ok(ended && !(h.crc_bad || store.crc_bad()))
 }
 

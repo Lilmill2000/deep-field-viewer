@@ -138,6 +138,7 @@ struct Found {
     rows: Box<dyn Rows>,
     bits: u8,
     grey: bool,
+    alpha: bool,
     icc: Option<Vec<u8>>,
     how: String,
     /// `Header`'s; the size and the rows are as stored.
@@ -149,7 +150,7 @@ impl Found {
     /// A picture that is stored upright, in colours of 8 bits.
     #[inline(never)]
     fn new((width, height): (usize, usize), order: Order, start: At, bytes: usize, rows: Box<dyn Rows>, how: &str) -> Found {
-        Found { width, height, order, start, unit: 1, bytes, rows, bits: 8, grey: false, icc: None, how: how.into(), turn: 1, ppi: None }
+        Found { width, height, order, start, unit: 1, bytes, rows, bits: 8, grey: false, alpha: false, icc: None, how: how.into(), turn: 1, ppi: None }
     }
 }
 
@@ -201,11 +202,12 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget, asked: bool) -> Resu
         return Err(Error::damaged(messages::png_size_claim(w as u64, h as u64)));
     }
     let Some(found) = found else { return Ok(None) };
-    let Found { width, height, order, start, unit, bytes, rows, bits, grey, icc, how, turn, ppi } = found;
+    let Found { width, height, order, start, unit, bytes, rows, bits, grey, alpha, icc, how, turn, ppi } = found;
     let Some((band, piece, scratch)) = from.room(width, height, unit, bytes) else { return Ok(None) };
     (header.width, header.height) = upright_size(turn, width as u32, height as u32);
     (header.bits, header.grey, header.icc, header.how) = (bits, grey, icc, how);
-    (header.turn, header.ppi) = (turn, ppi);
+    // (Its rows come on white, and a save says so: `Header::more` stays empty.)
+    (header.turn, header.ppi, header.alpha) = (turn, ppi, alpha);
     header.band_h = band as u32;
     let marks = Marks(len, Arc::new(Mutex::new(vec![start])));
     let fill = Big { rows, order, width, height, band, piece, marks, front: Mutex::new(()) };
@@ -394,7 +396,7 @@ impl Fill for Big {
 fn said(why: Refused) -> Error {
     match why {
         Refused::Error(e) => e,
-        Refused::Said(_) | Refused::Later(_) | Refused::Unidentified => damaged(),
+        Refused::Said(_) | Refused::Unidentified => damaged(),
     }
 }
 

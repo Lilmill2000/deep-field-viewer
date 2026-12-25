@@ -38,6 +38,7 @@
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Mutex;
 
+use super::change::by_rows;
 use super::picture::{no_memory, Zero};
 use super::{Picture, Samples};
 use crate::error::Error;
@@ -47,9 +48,7 @@ use crate::work;
 // -- Samples ---------------------------------------------------------------------
 
 /// A sample as light from 0.0 (black) to 1.0 (white), and back.
-trait Sample: Zero + Send + Sync {
-    /// Whole numbers can't say more than white or less than black.
-    const CLIPS: bool = true;
+pub(super) trait Sample: Zero + Send + Sync {
     fn light(self) -> f32;
     fn of(light: f32) -> Self;
 }
@@ -98,7 +97,6 @@ const MOST_LIGHT: f32 = 1e15;
 const OVERFLOWED: f32 = 65504.0;
 
 impl Sample for f32 {
-    const CLIPS: bool = false;
     /// NaN and minus infinity count as black, plus infinity as very bright.
     #[inline(always)]
     fn light(self) -> f32 {
@@ -142,7 +140,7 @@ fn power(x: f32, y: f32) -> f32 {
 /// An sRGB level as linear light; past white the curve goes on, below black it
 /// is mirrored.
 #[inline(always)]
-fn to_linear(v: f32) -> f32 {
+pub(crate) fn to_linear(v: f32) -> f32 {
     let a = v.abs();
     let curve = power((a + 0.055) * (1.0 / 1.055), 2.4);
     (if a <= 0.04045 { a * (1.0 / 12.92) } else { curve }).copysign(v)
@@ -150,10 +148,23 @@ fn to_linear(v: f32) -> f32 {
 
 /// The way back.
 #[inline(always)]
-fn to_srgb(v: f32) -> f32 {
+pub(crate) fn to_srgb(v: f32) -> f32 {
     let a = v.abs();
     let curve = 1.055 * power(a, 1.0 / 2.4) - 0.055;
     (if a <= 0.0031308 { a * 12.92 } else { curve }).copysign(v)
+}
+
+/// Light as sRGB's levels in 16 bits: of RGB, or of RGBA (`alpha`), whose
+/// opacity is no light.
+pub(crate) fn to_srgb16(light: &[f32], alpha: bool, to: &mut [u16]) {
+    for (o, v) in to.iter_mut().zip(light) {
+        *o = u16::of(to_srgb(v.light()));
+    }
+    if alpha {
+        for (o, v) in to.chunks_exact_mut(4).zip(light.chunks_exact(4)) {
+            o[3] = u16::of(v[3].light());
+        }
+    }
 }
 
 /// Opacity under half a step of 16 bits: nothing is there, and its colour
@@ -166,23 +177,38 @@ const WHOLE: f32 = 1.0 - 1.0 / (1 << 20) as f32;
 
 // -- The inner loops ---------------------------------------------------------------
 
-/// `C` numbers a pixel: 3, or 4 with the opacity last. Samples to the numbers
-/// the sums are made of.
+// Of the kinds of samples, only `light` and `level` know: all the rest is of
+// f32, and `C` numbers a pixel: 3, or 4 with the opacity last.
+
+/// Samples as light.
 #[inline(always)]
-fn unpack<T: Sample, const C: usize>(from: &[T], linear: bool, to: &mut [f32]) {
+fn light<T: Sample>(from: &[T], to: &mut [f32]) {
     for (o, s) in to.iter_mut().zip(from) {
         *o = s.light();
     }
+}
+
+/// Light as samples.
+#[inline(always)]
+fn sample<T: Sample>(line: &[f32], to: &mut [T]) {
+    for (o, v) in to.iter_mut().zip(line) {
+        *o = T::of(*v);
+    }
+}
+
+/// A row's light becomes the numbers the sums are made of.
+#[inline(always)]
+fn begin<const C: usize>(row: &mut [f32], linear: bool) {
     if C == 3 {
         if linear {
-            for o in to.iter_mut() {
-                *o = to_linear(*o);
+            for v in row.iter_mut() {
+                *v = to_linear(*v);
             }
         }
         return;
     }
     if linear {
-        for p in to.chunks_exact_mut(4) {
+        for p in row.chunks_exact_mut(4) {
             let a = p[3];
             for v in p.iter_mut() {
                 *v = to_linear(*v);
@@ -190,7 +216,7 @@ fn unpack<T: Sample, const C: usize>(from: &[T], linear: bool, to: &mut [f32]) {
             p[3] = a;
         }
     }
-    by_opacity(to);
+    by_opacity(row);
 }
 
 /// The colours times the opacity.
@@ -206,9 +232,9 @@ fn by_opacity(line: &mut [f32]) {
     }
 }
 
-/// The way back, `line` (used up on the way) to samples.
+/// The way back, to light that samples are made of.
 #[inline(always)]
-fn pack<T: Sample, const C: usize>(line: &mut [f32], linear: bool, to: &mut [T]) {
+fn end<const C: usize>(line: &mut [f32], linear: bool) {
     if C == 4 {
         for p in line.chunks_exact_mut(4) {
             // By the opacity as it came out, which may be over 1 beside an
@@ -237,23 +263,20 @@ fn pack<T: Sample, const C: usize>(line: &mut [f32], linear: bool, to: &mut [T])
             }
         }
     }
-    for (o, v) in to.iter_mut().zip(line) {
-        *o = T::of(*v);
-    }
 }
 
-/// `pack` and `unpack` in one, without rounding: a row of numbers from one step
+/// `end` and `begin` in one, without rounding: a row of numbers from one step
 /// to the next, in the light the samples are in, clipped if samples would be.
 #[inline(always)]
-fn between<const C: usize>(line: &mut [f32], linear: bool, clips: bool, to: &mut [f32]) {
-    pack::<f32, C>(line, linear, to);
+fn between<const C: usize>(line: &mut [f32], linear: bool, clips: bool) {
+    end::<C>(line, linear);
     if clips {
-        for v in to.iter_mut() {
+        for v in line.iter_mut() {
             *v = clipped(*v);
         }
     }
     if C == 4 {
-        by_opacity(to);
+        by_opacity(line);
     }
 }
 
@@ -362,12 +385,21 @@ macro_rules! loops {
 }
 
 loops! {
-    unpack [T: Sample, const C: usize] [T, C] (from: &[T], linear: bool, to: &mut [f32]);
-    pack [T: Sample, const C: usize] [T, C] (line: &mut [f32], linear: bool, to: &mut [T]);
-    between [const C: usize] [C] (line: &mut [f32], linear: bool, clips: bool, to: &mut [f32]);
+    light [T: Sample] [T] (from: &[T], to: &mut [f32]);
+    sample [T: Sample] [T] (line: &[f32], to: &mut [T]);
+    begin [const C: usize] [C] (row: &mut [f32], linear: bool);
+    end [const C: usize] [C] (line: &mut [f32], linear: bool);
+    between [const C: usize] [C] (line: &mut [f32], linear: bool, clips: bool);
     add [] [] (sums: &mut [f32], row: &[f32], weight: f32);
     along [const C: usize] [C] (sums: &[f32], c0: u32, windows: &Windows, x0: u32, out: &mut [f32]);
     across [const C: usize] [C] (patch: &[f32], pw: usize, at: (f64, f64), step: (f64, f64), out: &mut [f32]);
+}
+
+/// `$f` for pixels of `$c` numbers.
+macro_rules! of {
+    ($c:expr, $s:expr, $f:ident ($($a:expr),*)) => {
+        if $c == 4 { $s.$f::<4>($($a),*) } else { $s.$f::<3>($($a),*) }
+    };
 }
 
 impl Simd {
@@ -384,49 +416,84 @@ impl Simd {
 
 /// The part of a picture that is read; its edge is the picture's edge.
 #[derive(Clone, Copy)]
-struct From<'a, T> {
-    samples: &'a [T],
-    /// Samples from one row to the next.
+struct From<'a> {
+    simd: Simd,
+    samples: &'a Samples,
+    /// Samples a pixel, before the part's first, and from one row to the next.
+    c: usize,
+    first: usize,
     stride: usize,
     w: u32,
     h: u32,
 }
 
-impl<'a, T> From<'a, T> {
+impl<'a> From<'a> {
     /// (`Picture::check` has passed.)
-    fn new<const C: usize>(samples: &'a [T], width: u32, [x, y, w, h]: [u32; 4]) -> From<'a, T> {
-        let stride = width as usize * C;
-        From { samples: &samples[y as usize * stride + x as usize * C..], stride, w, h }
+    fn new(simd: Simd, from: &'a Picture, [x, y, w, h]: [u32; 4]) -> From<'a> {
+        let (c, stride) = (from.channels(), from.width as usize * from.channels());
+        From { simd, samples: &from.samples, c, first: y as usize * stride + x as usize * c, stride, w, h }
     }
 
-    fn row<const C: usize>(&self, y: u32, x0: u32, x1: u32) -> &'a [T] {
-        &self.samples[y as usize * self.stride..][x0 as usize * C..x1 as usize * C]
+    /// Pixels `x0..` of row `y`, as the numbers the sums are made of.
+    fn row(&self, y: u32, x0: u32, linear: bool, to: &mut [f32]) {
+        let at = self.first + y as usize * self.stride + x0 as usize * self.c;
+        let part = at..at + to.len();
+        match self.samples {
+            Samples::U8(v) => self.simd.light(&v[part], to),
+            Samples::U16(v) => self.simd.light(&v[part], to),
+            Samples::F32(v) => self.simd.light(&v[part], to),
+        }
+        of!(self.c, self.simd, begin(to, linear));
+    }
+
+    /// Whole numbers can't say more than white or less than black.
+    fn clips(&self) -> bool {
+        !matches!(self.samples, Samples::F32(_))
     }
 }
 
 /// The result, written tile by tile from many threads.
-struct To<T> {
-    at: *mut T,
+struct To {
+    at: At,
     len: usize,
-    /// Samples a row.
+    /// Samples a pixel and a row.
+    c: usize,
     row: usize,
 }
-unsafe impl<T: Send> Sync for To<T> {}
 
-impl<T> To<T> {
-    fn new(samples: &mut [T], row: usize) -> To<T> {
-        To { at: samples.as_mut_ptr(), len: samples.len(), row }
+#[derive(Clone, Copy)]
+enum At {
+    U8(*mut u8),
+    U16(*mut u16),
+    F32(*mut f32),
+}
+unsafe impl Sync for To {}
+
+impl To {
+    fn new(p: &mut Picture) -> To {
+        let (len, c) = (p.samples.len(), p.channels());
+        let at = match &mut p.samples {
+            Samples::U8(v) => At::U8(v.as_mut_ptr()),
+            Samples::U16(v) => At::U16(v.as_mut_ptr()),
+            Samples::F32(v) => At::F32(v.as_mut_ptr()),
+        };
+        To { at, len, c, row: p.width as usize * c }
     }
 
-    /// Samples `a..b` of row `y`.
+    /// `line`, the numbers of pixels `x..` of row `y` (used up), as samples.
     ///
     /// # Safety
-    /// The result is alive and no other thread has these samples.
-    #[allow(clippy::mut_from_ref)]
-    unsafe fn part(&self, y: u32, a: usize, b: usize) -> &mut [T] {
-        let start = y as usize * self.row;
-        assert!(a <= b && b <= self.row && start + self.row <= self.len);
-        std::slice::from_raw_parts_mut(self.at.add(start + a), b - a)
+    /// The result is alive and no other thread has these pixels.
+    unsafe fn put(&self, simd: Simd, y: u32, x: u32, line: &mut [f32], linear: bool) {
+        of!(self.c, simd, end(line, linear));
+        let (start, x, n) = (y as usize * self.row, x as usize * self.c, line.len());
+        assert!(x + n <= self.row && start + self.row <= self.len);
+        let at = start + x;
+        match self.at {
+            At::U8(p) => simd.sample(line, std::slice::from_raw_parts_mut(p.add(at), n)),
+            At::U16(p) => simd.sample(line, std::slice::from_raw_parts_mut(p.add(at), n)),
+            At::F32(p) => simd.sample(line, std::slice::from_raw_parts_mut(p.add(at), n)),
+        }
     }
 }
 
@@ -458,7 +525,7 @@ fn tiles(
     (tile_w, tile_h): (u32, u32),
     workers: usize,
     cancel: &AtomicI32,
-    work: impl Fn(Tile, &mut Held) -> Result<(), Error> + Sync,
+    work: &(dyn Fn(Tile, &mut Held) -> Result<(), Error> + Sync),
 ) -> Result<(), Error> {
     let across = w.div_ceil(tile_w) as usize;
     let n = across.checked_mul(h.div_ceil(tile_h) as usize).ok_or_else(no_memory)?;
@@ -617,12 +684,7 @@ fn resize_on(
     // (Before the weights: asked for a size there is no memory for, it says so at once.)
     let mut out = Picture::blank(out_w, out_h, from.alpha, from.bits())?;
     let how = Smaller::new(simd, area, part, out_w, out_h, linear, cancel)?;
-    match (&from.samples, &mut out.samples) {
-        (Samples::U8(a), Samples::U8(b)) => how.run(a, from, area, threads, b)?,
-        (Samples::U16(a), Samples::U16(b)) => how.run(a, from, area, threads, b)?,
-        (Samples::F32(a), Samples::F32(b)) => how.run(a, from, area, threads, b)?,
-        _ => unreachable!("made of the same kind"),
-    }
+    how.run(&From::new(simd, from, area), threads, &mut out)?;
     Ok(out)
 }
 
@@ -665,62 +727,53 @@ impl<'a> Smaller<'a> {
         (self.along.spans.len() as u32, self.down.spans.len() as u32)
     }
 
-    fn run<T: Sample>(&self, samples: &[T], from: &Picture, area: [u32; 4], threads: usize, out: &mut [T]) -> Result<(), Error> {
-        if from.alpha {
-            self.tiles::<T, 4>(From::new::<4>(samples, from.width, area), threads, out)
-        } else {
-            self.tiles::<T, 3>(From::new::<3>(samples, from.width, area), threads, out)
-        }
-    }
-
-    fn tiles<T: Sample, const C: usize>(&self, from: From<T>, threads: usize, out: &mut [T]) -> Result<(), Error> {
+    fn run(&self, from: &From, threads: usize, out: &mut Picture) -> Result<(), Error> {
         let size = self.size();
         // Tiles by the source they read: about 1024 x 256 pixels, so that a
         // row stays in the first cache and the open sums in the second.
         let tile = (((1024.0 / self.sx) as u32).clamp(16, 1024), ((256.0 / self.sy) as u32).clamp(8, 256));
         let ((c0, c1), (r0, r1)) = (self.along.reach(0, size.0), self.down.reach(0, size.1));
         let read = (c1 - c0) as usize * (r1 - r0) as usize;
-        let workers = work::workers_for_in(read.max(out.len() / C), 128 << 10, threads);
-        let to = To::new(out, size.0 as usize * C);
-        tiles(size, tile, workers, self.cancel, |t, held| {
+        let workers = work::workers_for_in(read.max(size.0 as usize * size.1 as usize), 128 << 10, threads);
+        let to = To::new(out);
+        tiles(size, tile, workers, self.cancel, &|t, held| {
             let Held { row, sums, line, .. } = held;
-            self.tile::<T, C>(&from, t, row, sums, line, |y, line| {
+            self.tile(from, t, row, sums, line, &mut |y, line| {
                 // SAFETY: the result outlives the call, and only this task has this tile.
-                let d = unsafe { to.part(y, t.x0 as usize * C, t.x1 as usize * C) };
-                self.simd.pack::<T, C>(line, self.linear, d);
+                unsafe { to.put(self.simd, y, t.x0, line, self.linear) }
             })
         })
     }
 
-    /// Hands every row of a tile to `done`, in order, as the numbers that `pack`
-    /// makes samples of. Down the columns first, source row by source row: each
+    /// Hands every row of a tile to `done`, in order, as the numbers that `end`
+    /// makes light of. Down the columns first, source row by source row: each
     /// is added, times its weight, to the sums of every result row it lies in
     /// the window of. A row of sums is open from the first of its window to the
     /// last; then the result is made along it, and the next takes its place.
-    fn tile<T: Sample, const C: usize>(
+    fn tile(
         &self,
-        from: &From<T>,
+        from: &From,
         t: Tile,
         row: &mut Vec<f32>,
         sums: &mut Vec<f32>,
         line: &mut Vec<f32>,
-        mut done: impl FnMut(u32, &mut [f32]),
+        done: &mut dyn FnMut(u32, &mut [f32]),
     ) -> Result<(), Error> {
         let (c0, c1) = self.along.reach(t.x0, t.x1);
         let (r0, r1) = self.down.reach(t.y0, t.y1);
-        let wide = (c1 - c0) as usize * C;
+        let wide = (c1 - c0) as usize * from.c;
         let places = self.down.most_open(t.y0, t.y1);
         let row = grow(row, wide)?;
         let all = wide.checked_mul(places).ok_or_else(no_memory)?;
         let many = self.sy > MANY;
         let (sums, some) = grow(sums, if many { all.checked_mul(2).ok_or_else(no_memory)? } else { all })?.split_at_mut(all);
         some.fill(0.0);
-        let line = grow(line, (t.x1 - t.x0) as usize * C)?;
+        let line = grow(line, (t.x1 - t.x0) as usize * from.c)?;
         let place = |y: u32| (y - t.y0) as usize % places * wide;
         let (mut open, mut next) = (t.y0, t.y0);
         for r in r0..r1 {
             stopped(self.cancel)?;
-            self.simd.unpack::<T, C>(from.row::<C>(r, c0, c1), self.linear, row);
+            from.row(r, c0, self.linear, row);
             while next < t.y1 && self.down.of(next).0 <= r {
                 sums[place(next)..][..wide].fill(0.0);
                 next += 1;
@@ -740,7 +793,7 @@ impl<'a> Smaller<'a> {
                 }
             }
             while open < next && self.down.reach(open, open + 1).1 == r + 1 {
-                self.simd.along::<C>(&sums[place(open)..][..wide], c0, &self.along, t.x0, line);
+                of!(from.c, self.simd, along(&sums[place(open)..][..wide], c0, &self.along, t.x0, line));
                 done(open, line);
                 open += 1;
             }
@@ -778,12 +831,7 @@ fn turn_on(
     stopped(cancel)?;
     let how = Turn { simd, small, call, cancel };
     let mut out = Picture::blank(call.w, call.h, from.alpha, from.bits())?;
-    match (&from.samples, &mut out.samples) {
-        (Samples::U8(a), Samples::U8(b)) => how.run(a, from, area, threads, b)?,
-        (Samples::U16(a), Samples::U16(b)) => how.run(a, from, area, threads, b)?,
-        (Samples::F32(a), Samples::F32(b)) => how.run(a, from, area, threads, b)?,
-        _ => unreachable!("made of the same kind"),
-    }
+    how.run(&From::new(simd, from, area), threads, &mut out)?;
     Ok(out)
 }
 
@@ -806,28 +854,20 @@ fn inside(at: i64, n: usize, size: u32) -> (usize, usize, u32) {
 }
 
 impl Turn<'_> {
-    fn run<T: Sample>(&self, samples: &[T], from: &Picture, area: [u32; 4], threads: usize, out: &mut [T]) -> Result<(), Error> {
-        if from.alpha {
-            self.tiles::<T, 4>(From::new::<4>(samples, from.width, area), threads, out)
-        } else {
-            self.tiles::<T, 3>(From::new::<3>(samples, from.width, area), threads, out)
-        }
-    }
-
-    fn tiles<T: Sample, const C: usize>(&self, from: From<T>, threads: usize, out: &mut [T]) -> Result<(), Error> {
+    fn run(&self, from: &From, threads: usize, out: &mut Picture) -> Result<(), Error> {
         let (w, h, m) = (self.call.w, self.call.h, self.call.matrix);
         // 128 x 128, or less for a matrix that shrinks: a tile's patch is
         // never over 256 x 256 pixels.
         let reach = (m[0].abs() + m[1].abs()).max(m[3].abs() + m[4].abs());
         let side = (248.0 / reach).clamp(1.0, 128.0) as u32;
         let workers = work::workers_for_in(w as usize * h as usize, 64 << 10, threads);
-        let to = To::new(out, w as usize * C);
-        tiles((w, h), (side, side), workers, self.cancel, |t, held| self.tile::<T, C>(&from, &to, t, held))
+        let to = To::new(out);
+        tiles((w, h), (side, side), workers, self.cancel, &|t, held| self.tile(from, &to, t, held))
     }
 
-    fn tile<T: Sample, const C: usize>(&self, from: &From<T>, to: &To<T>, t: Tile, held: &mut Held) -> Result<(), Error> {
+    fn tile(&self, from: &From, to: &To, t: Tile, held: &mut Held) -> Result<(), Error> {
         stopped(self.cancel)?;
-        let m = self.call.matrix;
+        let (m, c) = (self.call.matrix, from.c);
         // The places of one axis: (at the tile's first pixel, the least, the most).
         let places = |a: f64, b: f64, c: f64| {
             let start = a * t.x0 as f64 + b * t.y0 as f64 + c;
@@ -840,43 +880,41 @@ impl Turn<'_> {
         let (ox, oy) = (xs.1.floor() as i64 - 2, ys.1.floor() as i64 - 2);
         let (pw, ph) = ((xs.2.floor() as i64 + 4 - ox) as usize, (ys.2.floor() as i64 + 4 - oy) as usize);
         let Held { row, sums, line, patch } = held;
-        let (patch, wide) = (grow(patch, pw * ph * C)?, pw * C);
+        let (patch, wide) = (grow(patch, pw * ph * c)?, pw * c);
         let (w, h) = self.small.as_ref().map_or((from.w, from.h), |s| s.size());
         let ((i0, i1, x0), (j0, j1, y0)) = (inside(ox, pw, w), inside(oy, ph, h));
         let (x1, y1) = (x0 + (i1 - i0) as u32, y0 + (j1 - j0) as u32);
         match &self.small {
-            Some(small) => small.tile::<T, C>(from, Tile { x0, x1, y0, y1 }, row, sums, line, |y, line| {
-                let to = &mut patch[(j0 + (y - y0) as usize) * wide..][i0 * C..i1 * C];
-                self.simd.between::<C>(line, small.linear, T::CLIPS, to);
+            Some(small) => small.tile(from, Tile { x0, x1, y0, y1 }, row, sums, line, &mut |y, line| {
+                of!(c, self.simd, between(line, small.linear, from.clips()));
+                patch[(j0 + (y - y0) as usize) * wide..][i0 * c..i1 * c].copy_from_slice(line);
             })?,
             None => {
                 for y in y0..y1 {
-                    let to = &mut patch[(j0 + (y - y0) as usize) * wide..][i0 * C..i1 * C];
-                    self.simd.unpack::<T, C>(from.row::<C>(y, x0, x1), false, to);
+                    from.row(y, x0, false, &mut patch[(j0 + (y - y0) as usize) * wide..][i0 * c..i1 * c]);
                 }
             }
         }
         // The edge's pixels go on outside.
         for row in patch[j0 * wide..j1 * wide].chunks_exact_mut(wide) {
             for i in 0..i0 {
-                row.copy_within(i0 * C..(i0 + 1) * C, i * C);
+                row.copy_within(i0 * c..(i0 + 1) * c, i * c);
             }
             for i in i1..pw {
-                row.copy_within((i1 - 1) * C..i1 * C, i * C);
+                row.copy_within((i1 - 1) * c..i1 * c, i * c);
             }
         }
         for j in (0..j0).chain(j1..ph) {
             let edge = if j < j0 { j0 } else { j1 - 1 };
             patch.copy_within(edge * wide..(edge + 1) * wide, j * wide);
         }
-        let line = grow(line, (t.x1 - t.x0) as usize * C)?;
+        let line = grow(line, (t.x1 - t.x0) as usize * c)?;
         for y in t.y0..t.y1 {
             let down = (y - t.y0) as f64;
             let at = (xs.0 + m[1] * down - ox as f64, ys.0 + m[4] * down - oy as f64);
-            self.simd.across::<C>(patch, pw, at, (m[0], m[3]), line);
+            of!(c, self.simd, across(patch, pw, at, (m[0], m[3]), line));
             // SAFETY: the result outlives the call, and only this task has this tile.
-            let d = unsafe { to.part(y, t.x0 as usize * C, t.x1 as usize * C) };
-            self.simd.pack::<T, C>(line, false, d);
+            unsafe { to.put(self.simd, y, t.x0, line, false) };
         }
         Ok(())
     }
@@ -891,28 +929,24 @@ impl Turn<'_> {
 pub fn resized(from: &Picture, area: [u32; 4], out_w: u32, out_h: u32, linear: bool, threads: usize, cancel: &AtomicI32) -> Result<Picture, Error> {
     from.check("resize", area)?;
     let plan = geometry::resized_plan(area[2], area[3], out_w, out_h, linear);
-    let whole = [0.0, 0.0, area[2] as f64, area[3] as f64];
-    match (&plan.resize, &plan.affine) {
-        (Some(c), None) => resize(from, area, whole, c.w, c.h, c.linear, threads, cancel),
-        (None, Some(c)) => turn(from, area, c, threads, cancel),
-        (Some(small), Some(c)) => both(from, area, small, c, threads, cancel),
-        (None, None) => copied(from, area, threads, cancel),
-    }
+    called(from, area, plan.resize.as_ref(), plan.affine.as_ref(), threads, cancel)
 }
 
-/// Made smaller, then the bicubic.
-fn both(
-    from: &Picture,
-    area: [u32; 4],
-    small: &ResizeCall,
-    call: &AffineCall,
-    threads: usize,
-    cancel: &AtomicI32,
-) -> Result<Picture, Error> {
+/// `area` of `from` as the plain road's calls make it: smaller, then turned or
+/// bigger, each if there is a call for it. (What a call says of the place of
+/// its area isn't looked at.)
+pub(crate) fn called(from: &Picture, area: [u32; 4], small: Option<&ResizeCall>, affine: Option<&AffineCall>, threads: usize, cancel: &AtomicI32) -> Result<Picture, Error> {
     from.check("resize", area)?;
-    let (simd, part) = (Simd::best(), small.crop.unwrap_or([0.0, 0.0, area[2] as f64, area[3] as f64]));
-    let small = Smaller::new(simd, area, part, small.w, small.h, small.linear, cancel)?;
-    turn_on(simd, from, area, Some(small), call, threads, cancel)
+    let part = |c: &ResizeCall| c.crop.unwrap_or([0.0, 0.0, area[2] as f64, area[3] as f64]);
+    match (small, affine) {
+        (Some(c), None) => resize(from, area, part(c), c.w, c.h, c.linear, threads, cancel),
+        (None, Some(c)) => turn(from, area, c, threads, cancel),
+        (Some(c), Some(affine)) => {
+            let small = Smaller::new(Simd::best(), area, part(c), c.w, c.h, c.linear, cancel)?;
+            turn_on(Simd::best(), from, area, Some(small), affine, threads, cancel)
+        }
+        (None, None) => copied(from, area, threads, cancel),
+    }
 }
 
 /// The box `b` of `from`, turned by `angle` degrees about its centre, as
@@ -929,34 +963,19 @@ pub fn turned(
     cancel: &AtomicI32,
 ) -> Result<Picture, Error> {
     let plan = geometry::turned_plan(from.width, from.height, b, angle, out_w, out_h, linear)?;
-    match &plan.resize {
-        Some(small) => both(from, small.region, small, &plan.affine, threads, cancel),
-        None => turn(from, from.whole(), &plan.affine, threads, cancel),
-    }
+    let area = plan.resize.map_or(from.whole(), |small| small.region);
+    called(from, area, plan.resize.as_ref(), Some(&plan.affine), threads, cancel)
 }
 
 /// `area` of `from`, sample for sample.
 fn copied(from: &Picture, area: [u32; 4], threads: usize, cancel: &AtomicI32) -> Result<Picture, Error> {
-    fn rows<T: Sample>(s: &[T], from: &Picture, [x, y, w, h]: [u32; 4], out: &mut [T], threads: usize, cancel: &AtomicI32) -> Result<(), Error> {
-        let (c, wide) = (from.channels(), w as usize * from.channels());
-        let to = To::new(out, wide);
-        let workers = work::workers_for_in(wide * h as usize, 4 << 20, threads);
-        tiles((w, h), (w, 64), workers, cancel, |t, _| {
-            for i in t.y0..t.y1 {
-                let at = (y + i) as usize * from.width as usize * c + x as usize * c;
-                // SAFETY: the result outlives the call, and only this task has these rows.
-                unsafe { to.part(i, 0, wide) }.copy_from_slice(&s[at..at + wide]);
-            }
-            Ok(())
-        })
-    }
     let mut out = Picture::blank(area[2], area[3], from.alpha, from.bits())?;
-    match (&from.samples, &mut out.samples) {
-        (Samples::U8(a), Samples::U8(b)) => rows(a, from, area, b, threads, cancel)?,
-        (Samples::U16(a), Samples::U16(b)) => rows(a, from, area, b, threads, cancel)?,
-        (Samples::F32(a), Samples::F32(b)) => rows(a, from, area, b, threads, cancel)?,
-        _ => unreachable!("made of the same kind"),
-    }
+    let ([x, y, w, _], px) = (area.map(|v| v as usize), from.channels() * from.bits() as usize / 8);
+    let (all, wide) = (from.samples.bytes(), from.width as usize * px);
+    by_rows(&mut out.samples, 0..area[3], w * from.channels(), threads, cancel, &|i, row| {
+        let at = (y + i) * wide + x * px;
+        row.bytes().copy_from_slice(&all[at..at + w * px]);
+    })?;
     Ok(out)
 }
 

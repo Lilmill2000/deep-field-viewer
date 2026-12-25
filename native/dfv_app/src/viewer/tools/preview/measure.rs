@@ -144,7 +144,7 @@ fn window_times() {
 fn by_themselves(p: &Program, piece: &Path, f: &'static SaveFormat) -> (f64, f64) {
     let (mut store, mut frame) = p.v().app(|a| a.picture.as_ref().map(|p| (p.store.clone(), p.frame.clone()))).unwrap();
     // (An icon is made of all of the picture.)
-    if f.key != "ico" {
+    if !matches!(f.key, "ico" | "cur" | "icns") {
         store = Arc::new(Store::open(piece, Budget::now()).unwrap());
         frame = Arc::new(Frame::new(store.header().width, store.header().height).unwrap());
         store.clone().start(frame.clone()).join().unwrap();

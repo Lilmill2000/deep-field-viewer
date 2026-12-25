@@ -2,6 +2,8 @@
 
 use std::time::Instant;
 
+use dfv_engine::{plain_words, Doing};
+
 use super::render::Rect;
 use super::tools::pages::Pages;
 use super::{
@@ -41,12 +43,15 @@ impl App {
         match &self.picture {
             Some(p) => {
                 let st = p.store.status();
-                // A RAW preview's chip takes the warning's slot (§12b).
-                t.chip = p.raw == opener::Raw::Preview;
+                // A RAW preview's chip takes the warning's slot (§12b), unless that
+                // preview is damaged and all there will be.
+                t.chip = p.raw == opener::Raw::Preview && !(p.real_failed && p.damaged());
                 t.warn = if t.chip {
                     words::RAW_CHIP.to_string()
                 } else {
-                    st.warning().map_or_else(String::new, |w| words::warning(&base_name(&p.store.header().path), &w))
+                    let read = || st.error().filter(|_| p.real_failed).map(|e| plain_words(&e, Doing::Read));
+                    let wrong = st.warning().or_else(read);
+                    wrong.map_or_else(String::new, |w| words::warning(&base_name(&p.store.header().path), &w))
                 };
                 t.zoom = words::zoom_label(Some(self.view.zoom));
                 t.pages = Pages::in_file(p.store.header(), p.store.pages()).map_or_else(String::new, |p| p.words());

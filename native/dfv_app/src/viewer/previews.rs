@@ -5,6 +5,9 @@
 //! - Name: `sha1("{abspath}|{st_size}|{st_mtime_ns}|3000|2").jpg` in
 //!   `%LOCALAPPDATA%\DeepFieldViewer\previews`, the stat taken of the
 //!   `\\?\`-prefixed name from 200 code points on (`preview_cache_path`).
+//!   But for a picture of which only EXIF says that it is in Adobe RGB
+//!   (`colour::adobe_rgb`): 1.1.0 keeps that one as if it were sRGB, so ours has
+//!   a name of its own (`path_for`), and 1.1.0's isn't shown (`kept`).
 //! - Read: decoded with the engine's JPEG decoder (`read`).
 //! - Write: the picture as it is shown (in sRGB), at most 3000 px on its
 //!   longer side, JPEG quality 90 (4:4:4, as libvips' `jpegsave Q=90` with
@@ -19,7 +22,8 @@ use std::sync::atomic::AtomicI32;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dfv_engine::budget::ram_for_an_open;
-use dfv_engine::{worker_count, Budget, Store};
+use dfv_engine::colour::adobe_rgb;
+use dfv_engine::{worker_count, Budget, Header, Store};
 
 use super::sha1;
 
@@ -90,6 +94,22 @@ pub fn cache_path(path: &Path) -> io::Result<PathBuf> {
         return Err(io::ErrorKind::NotFound.into());
     }
     Ok(cache_dir().join(format!("{}.jpg", sha1::hex(key.as_bytes()))))
+}
+
+/// Where the preview of the picture `h` is written.
+pub fn path_for(h: &Header) -> io::Result<PathBuf> {
+    if adobe_rgb::is_of(h) { path_in_adobe_rgb(&h.path) } else { cache_path(&h.path) }
+}
+
+fn path_in_adobe_rgb(path: &Path) -> io::Result<PathBuf> {
+    Ok(cache_dir().join(format!("{}.jpg", sha1::hex(format!("{}|Adobe RGB", cache_key(path)?).as_bytes()))))
+}
+
+/// The preview kept of `path`, if its colours are right.
+pub fn kept(path: &Path) -> Option<PathBuf> {
+    let there = |p: io::Result<PathBuf>| p.ok().filter(|p| dfv_engine::paths::long_path(p).exists());
+    // (The file is looked into only if there is one of 1.1.0's name.)
+    there(path_in_adobe_rgb(path)).or_else(|| there(cache_path(path)).filter(|_| !adobe_rgb::is_of_file(path)))
 }
 
 /// A decoded preview: `w` x `h` packed RGB.

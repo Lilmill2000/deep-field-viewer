@@ -51,7 +51,7 @@ type Channels = [f32; MAX_CHANNELS];
 
 /// One piece of a segmented curve (`cmsCurveSegment`): `ty` 0 is a sampled
 /// one, 6 to 8 are the formulas an `mpet` may hold.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Seg {
     pub(super) x0: f32,
     pub(super) x1: f32,
@@ -61,7 +61,7 @@ pub(super) struct Seg {
 }
 
 /// A tone curve as LittleCMS holds it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum Curve {
     /// `cmsBuildParametricToneCurve(type, params)`; type < 0 is the inverse.
     Para(i32, [f64; 7]),
@@ -797,23 +797,29 @@ fn is_linear(t: &[u16]) -> bool {
     t.iter().enumerate().all(|(i, &v)| (v as i32 - quantize(i, t.len()) as i32).abs() <= 0x0F)
 }
 
-/// `OptimizeMatrixShaper`: curves, one or two 3 x 3 matrices, curves.
-/// (Three stages: the matrix takes 3 channels, as the curves before it give.)
-fn matrix_shaper(stages: &[Stage]) -> Option<Lcms> {
+/// Curves, one or two 3 x 3 matrices, curves, as what `OptimizeMatrixShaper`
+/// takes. (Three stages: the matrix takes 3 channels, as the curves before it
+/// give. The last curves are sRGB's, three times the same.)
+pub(super) fn shaper(stages: &[Stage]) -> Option<(&[Curve], [[f64; 3]; 3], &[Curve])> {
     // The last matrix is sRGB's, alone or multiplied by the one before it:
     // it has no offset (LittleCMS keeps one here).
-    let (first, res, last) = match stages {
+    match stages {
         [Stage::Curves(a), Stage::Matrix(m1), Stage::Matrix(m2), Stage::Curves(b)]
             if [m1.inputs, m1.outputs] == [3; 2] && m1.off.is_none() =>
         {
-            (a, mul(&square(m2), &square(m1)), b)
+            Some((a, mul(&square(m2), &square(m1)), b))
         }
-        [Stage::Curves(a), Stage::Matrix(m), Stage::Curves(b)] => (a, square(m), b),
-        _ => return None,
-    };
+        [Stage::Curves(a), Stage::Matrix(m), Stage::Curves(b)] => Some((a, square(m), b)),
+        _ => None,
+    }
+}
+
+/// `OptimizeMatrixShaper`.
+fn matrix_shaper(stages: &[Stage]) -> Option<Lcms> {
+    let (first, res, last) = shaper(stages)?;
     // _cmsMAT3isIdentity: "We can get rid of full matrix".
     if is_identity(res.as_flattened(), IDENTITY) {
-        return Some(join_curves(&[Stage::Curves(first.clone()), Stage::Curves(last.clone())]));
+        return Some(join_curves(&[Stage::Curves(first.to_vec()), Stage::Curves(last.to_vec())]));
     }
     let mut shaper1 = [[0i32; 256]; 3];
     for (table, curve) in shaper1.iter_mut().zip(first) {
@@ -970,7 +976,7 @@ impl<'a> Cells<'a> {
 /// after curves that undo what it does to the grey ramp. None where
 /// LittleCMS leaves it to resampling. (It also leaves a pipeline whose last
 /// curves are "degenerated"; sRGB's are not.)
-fn linearized(stages: &[Stage]) -> Option<Grid> {
+fn linearized(stages: &[Stage]) -> Option<([Vec<u16>; 3], Grid)> {
     let mut trans = [0, 1, 2].map(|_| Vec::with_capacity(RAMP));
     for i in 0..RAMP {
         let out = eval(stages, &[(i as f64 / (RAMP - 1) as f64) as f32; 3]);
@@ -988,7 +994,7 @@ fn linearized(stages: &[Stage]) -> Option<Grid> {
     whole.extend_from_slice(stages);
     let mut grid = Grid::new(GRID_RGB, |c, v| lerp16(&trans[c], to16(v)), |rgb| sample(&whole, &rgb), quantize);
     fix_white(&mut grid);
-    Some(grid)
+    Some((trans, grid))
 }
 
 /// `OptimizeByResampling` for 8-bit RGB.
@@ -1031,19 +1037,49 @@ pub(super) fn rgb8(mut stages: Vec<Stage>) -> Lcms {
     if let Some(m) = matrix_shaper(&stages) {
         return m;
     }
-    Lcms::Grid(Box::new(linearized(&stages).unwrap_or_else(|| resampled(&stages))))
+    Lcms::Grid(Box::new(grid(&stages).1))
+}
+
+/// The grid for a pipeline of any other kind, and the curves (`RAMP` points)
+/// that a value goes through on its way in, if it has them.
+fn grid(stages: &[Stage]) -> (Option<[Vec<u16>; 3]>, Grid) {
+    match linearized(stages) {
+        Some((curves, grid)) => (Some(curves), grid),
+        None => (None, resampled(stages)),
+    }
+}
+
+/// What `deep` makes its transform of: the same numbers as `rgb8`'s.
+pub(super) enum Parts {
+    /// Curves to light, and a matrix to sRGB's light.
+    Shaper(Vec<Curve>, [[f64; 3]; 3]),
+    /// As `grid`.
+    Grid(Option<[Vec<u16>; 3]>, Box<Grid>),
+}
+
+pub(super) fn parts(mut stages: Vec<Stage>) -> Parts {
+    pre_optimize(&mut stages);
+    // (With sRGB's own colorants the matrices are gone.)
+    if let [Stage::Curves(first), Stage::Curves(_)] = &stages[..] {
+        return Parts::Shaper(first.clone(), [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    }
+    if let Some((first, m, _)) = shaper(&stages) {
+        return Parts::Shaper(first.to_vec(), m);
+    }
+    let (curves, grid) = grid(&stages);
+    Parts::Grid(curves, Box::new(grid))
+}
+
+/// `parts`' grid at one colour of 16 bits a channel.
+pub(super) fn through(curves: &Option<[Vec<u16>; 3]>, grid: &Grid, rgb: [u16; 3]) -> [u16; 3] {
+    let on = |c: usize| curves.as_ref().map_or(rgb[c], |t| lerp16(&t[c], rgb[c]));
+    grid.eval16([on(0), on(1), on(2)], GRID_RGB)
 }
 
 /// The finished transform for one 8-bit grey channel to 8-bit RGB: 33 nodes
 /// (`OptimizeByResampling`), read by `Eval1Input`, as a table of every grey.
-pub(super) fn grey8(mut stages: Vec<Stage>) -> [[u8; 3]; 256] {
-    pre_optimize(&mut stages);
-    let mut nodes: Vec<u16> = (0..GRID_RGB).flat_map(|k| sample(&stages, &[quantize(k, GRID_RGB)])).collect();
-    let white: [u16; 3] = nodes[nodes.len() - 3..].try_into().unwrap();
-    if !white_is_right(white) {
-        nodes[3 * (GRID_RGB - 1)..].fill(0xFFFF);
-    }
-    let clut = Clut::new(vec![GRID_RGB], 3, nodes);
+pub(super) fn grey8(stages: Vec<Stage>) -> [[u8; 3]; 256] {
+    let clut = greys(stages);
     let mut table = [[0u8; 3]; 256];
     for (g, entry) in table.iter_mut().enumerate() {
         let mut out = [0u16; 3];
@@ -1051,6 +1087,28 @@ pub(super) fn grey8(mut stages: Vec<Stage>) -> [[u8; 3]; 256] {
         *entry = out.map(to8);
     }
     table
+}
+
+/// The same for every grey of 16 bits.
+pub(super) fn grey16(stages: Vec<Stage>) -> Vec<[u16; 3]> {
+    let clut = greys(stages);
+    (0..=u16::MAX)
+        .map(|g| {
+            let mut out = [0u16; 3];
+            clut.eval(&[g], &mut out);
+            out
+        })
+        .collect()
+}
+
+fn greys(mut stages: Vec<Stage>) -> Clut<u16> {
+    pre_optimize(&mut stages);
+    let mut nodes: Vec<u16> = (0..GRID_RGB).flat_map(|k| sample(&stages, &[quantize(k, GRID_RGB)])).collect();
+    let white: [u16; 3] = nodes[nodes.len() - 3..].try_into().unwrap();
+    if !white_is_right(white) {
+        nodes[3 * (GRID_RGB - 1)..].fill(0xFFFF);
+    }
+    Clut::new(vec![GRID_RGB], 3, nodes)
 }
 
 /// Four inks to XYZ as 16 bits (`OptimizeByResampling`, 17 nodes an ink,

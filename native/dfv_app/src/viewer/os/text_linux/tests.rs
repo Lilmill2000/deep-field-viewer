@@ -330,7 +330,7 @@ fn every_letter_is_seen() {
     }
 }
 
-/// The font with all these letters that is asked first, or None (then there is nothing to test).
+/// The font with all these letters that is asked first, or None (then there is nothing to test, and it says so).
 fn font_with(letters: &str) -> Option<Font> {
     let has = |f: &PathBuf| {
         let found = only(&[f]);
@@ -340,7 +340,10 @@ fn font_with(letters: &str) -> Option<Font> {
     let mut fonts = at_hand();
     fonts.sort_by_key(|f| !file_name(f).starts_with("DejaVuSans"));
     let file = fonts.into_iter().find(has);
-    println!("{letters:?}: {file:?}");
+    match &file {
+        Some(f) => println!("{letters:?}: {f:?}"),
+        None => println!("no font has {letters:?}: skipped"),
+    }
     file.map(|f| Font::with(only(&[&f]), 192))
 }
 
@@ -579,7 +582,7 @@ impl HarfBuzz {
 /// what is printed before you look at the code.)
 #[test]
 fn names_in_many_scripts() {
-    let Some(harfbuzz) = HarfBuzz::load() else { return println!("no HarfBuzz here") };
+    let Some(harfbuzz) = HarfBuzz::load() else { return println!("no HarfBuzz here: skipped") };
     let (mut same, mut seen, mut other) = (0, std::collections::BTreeSet::new(), Vec::new());
     for file in all_files() {
         let font = Font::with(only(&[&file]), 192);
@@ -810,7 +813,7 @@ fn damaged_fonts() {
     let walked = by_walking(&std::env::var("DFV_FONTS").unwrap_or_default().split(':').map(PathBuf::from).chain(folders_now()).collect::<Vec<_>>());
     let sources: Vec<PathBuf> = walked.slots.iter().map(|s| s.file().to_path_buf()).filter(|f| f.metadata().is_ok_and(|m| m.len() < 12 << 20)).collect();
     if sources.is_empty() {
-        return println!("no font to damage");
+        return println!("no font to damage: skipped");
     }
     let dir = std::env::temp_dir().join(format!("dfv_damaged_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -874,7 +877,7 @@ fn damaged_fonts() {
 #[test]
 fn a_font_cut_short_while_in_use() {
     let fonts = at_hand();
-    let Some(font) = fonts.iter().find(|f| file_name(f).starts_with("DejaVuSans.")).or(fonts.first()) else { return println!("no font to cut") };
+    let Some(font) = fonts.iter().find(|f| file_name(f).starts_with("DejaVuSans.")).or(fonts.first()) else { return println!("no font to cut: skipped") };
     let next = fonts.iter().find(|f| *f != font);
     let file = std::env::temp_dir().join(format!("dfv_cut_{}.ttf", std::process::id()));
     let long = std::fs::read(font).unwrap().len() as u64;

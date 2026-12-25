@@ -10,14 +10,16 @@
 
 #[path = "common/blocks.rs"]
 mod blocks;
+#[path = "common/tries.rs"]
+mod tries;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use blocks::{cameras, files, follow, found_in, note_at, packet, places_in, read, records, Camera, Order, Read};
-use dfv_engine::meta::{exif, iptc, wrap, xmp, Meta, Remove, MAX_BLOCK};
+use dfv_engine::meta::{exif, iptc, wrap, xmp, Blocks, Meta, Remove, MAX_BLOCK};
 use dfv_engine::sniff::{sniff, Kind};
 
 /// Counts what this thread asks for: the largest request, what it holds, and
@@ -442,12 +444,12 @@ fn a_jpegs_parts_put_together() {
     let main = packet();
     let long = "a long value, ".repeat(600);
     let rest = format!(
-        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/" xmlns:more="http://example.com/more/"><R:RDF xmlns:R="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><R:Description R:about="" more:Story="{long}" xmlns:e="http://ns.adobe.com/exif/1.0/"><e:GPSLatitude>35,8.968N</e:GPSLatitude><more:Kept>yes</more:Kept></R:Description></R:RDF></x:xmpmeta>"#
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/" xmlns:more="http://example.com/more/"><R:RDF xmlns:R="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><R:Description R:about="" more:Story="{long}" xmlns:e="http://ns.adobe.com/exif/1.0/"><e:GPSLatitude>51,8.968N</e:GPSLatitude><more:Kept>yes</more:Kept></R:Description></R:RDF></x:xmpmeta>"#
     );
     let parts = blocks::extended(&main, &rest);
     let file = [&b"\xFF\xD8"[..], &parts, b"\xFF\xDA\0\x02"].concat();
     let found = Meta::read(Kind::Jpeg, &file).xmp.unwrap();
-    assert!(found_in(&found, long.as_bytes()) && found_in(&found, b"35,8.968N</e:GPSLatitude>"));
+    assert!(found_in(&found, long.as_bytes()) && found_in(&found, b"51,8.968N</e:GPSLatitude>"));
     let saved = String::from_utf8(xmp::for_saving(&found, 3000, 2000, false).unwrap()).unwrap();
     assert!(saved.contains(&long) && saved.contains("<more:Kept>yes</more:Kept>") && !saved.contains("HasExtendedXMP"));
     let nowhere = xmp::for_saving(&found, 3000, 2000, true).unwrap();
@@ -561,10 +563,10 @@ fn xmp_corrected() {
     }
     for s in [
         "tiff:Orientation=\"1\"", "tiff:ImageWidth='3000'", "exif:PixelXDimension=\"3000\"", "<tiff:ImageLength>2000</tiff:ImageLength>",
-        "<q:PixelYDimension>2000</q:PixelYDimension>", "exif:GPSLatitude=\"35,8.968N\"", "q:GPSLongitude = \"90,2.939W\"",
+        "<q:PixelYDimension>2000</q:PixelYDimension>", "exif:GPSLatitude=\"51,8.968N\"", "q:GPSLongitude = \"10,2.939W\"",
         "photoshop:Headline=\"A &quot;bridge&quot; &gt; a road\"", "Br&#xFC;cke &amp; <![CDATA[<River>]]>", "xmp:Rating=\"5\"",
-        "<ext:LocationShown><rdf:Bag><rdf:li rdf:parseType=\"Resource\"><ext:City>Memphis</ext:City></rdf:li></rdf:Bag></ext:LocationShown>",
-        "<!-- taken in Memphis -->", "\u{feff}",
+        "<ext:LocationShown><rdf:Bag><rdf:li rdf:parseType=\"Resource\"><ext:City>Newtown</ext:City></rdf:li></rdf:Bag></ext:LocationShown>",
+        "<!-- taken in Newtown -->", "\u{feff}",
     ] {
         assert!(saved.contains(s), "{s}\n{saved}");
     }
@@ -645,11 +647,11 @@ fn xmp_written_otherwise() {
     let names: String = (0..300).map(|i| format!("xmlns:n{i}='http://example.com/{i}' ")).collect();
     assert_eq!(run(&one("", &format!("{names} n1:a='1'>")), false), None);
     // Drones', phones' and films' names for the place.
-    let e = one("", "xmlns:g='http://ns.google.com/photos/1.0/camera/' xmlns:w='http://www.w3.org/2003/01/geo/wgs84_pos#' xmlns:z='http://example.com/' w:lat='35.1494' g:hdrp_makernote='SERSUA' z:GpsLongitude='-90.0489' z:Longitude='-90.0489' z:shotLocation='Memphis' g:MotionPhoto='1' z:Kept='1'>");
+    let e = one("", "xmlns:g='http://ns.google.com/photos/1.0/camera/' xmlns:w='http://www.w3.org/2003/01/geo/wgs84_pos#' xmlns:z='http://example.com/' w:lat='51.1494' g:hdrp_makernote='SERSUA' z:GpsLongitude='-10.0489' z:Longitude='-10.0489' z:shotLocation='Newtown' g:MotionPhoto='1' z:Kept='1'>");
     let kept = run(&e, true).unwrap();
     assert!(kept.ends_with("w3.org/2003/01/geo/wgs84_pos#' xmlns:z='http://example.com/' z:Kept='1'></r:Description></r:RDF>"), "{kept}");
     let all = run(&e, false).unwrap();
-    assert!(all.contains("35.1494") && all.contains("SERSUA") && !all.contains("MotionPhoto"));
+    assert!(all.contains("51.1494") && all.contains("SERSUA") && !all.contains("MotionPhoto"));
     // Each by itself, as an attribute, as an element and inside another: only
     // what says something else is left.
     for (space, name, stays) in [
@@ -674,21 +676,21 @@ fn xmp_written_otherwise() {
         ("http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/", "CiAdrCity", true),
     ] {
         for node in [
-            format!("xmlns:z='{space}' xmlns:k='http://example.com/kept/' k:a='1' z:{name}='35.1494'>"),
-            format!("xmlns:z='{space}' xmlns:k='http://example.com/kept/' k:a='1'><z:{name}>35.1494</z:{name}>"),
-            format!("xmlns:z='{space}' xmlns:k='http://example.com/kept/' k:a='1'><z:{name} r:parseType='Resource'><k:b>35.1494</k:b></z:{name}>"),
-            format!("xmlns:z='{space}' xmlns:k='http://example.com/kept/' k:a='1'><k:b><r:Bag><r:li z:{name}='35.1494'/></r:Bag></k:b>"),
-            format!("xmlns:z='{space}' xmlns:k='http://example.com/kept/' k:a='1'><k:b><r:Alt><r:li><z:{name}>35.1494</z:{name}></r:li></r:Alt></k:b>"),
+            format!("xmlns:z='{space}' xmlns:k='http://example.com/kept/' k:a='1' z:{name}='51.1494'>"),
+            format!("xmlns:z='{space}' xmlns:k='http://example.com/kept/' k:a='1'><z:{name}>51.1494</z:{name}>"),
+            format!("xmlns:z='{space}' xmlns:k='http://example.com/kept/' k:a='1'><z:{name} r:parseType='Resource'><k:b>51.1494</k:b></z:{name}>"),
+            format!("xmlns:z='{space}' xmlns:k='http://example.com/kept/' k:a='1'><k:b><r:Bag><r:li z:{name}='51.1494'/></r:Bag></k:b>"),
+            format!("xmlns:z='{space}' xmlns:k='http://example.com/kept/' k:a='1'><k:b><r:Alt><r:li><z:{name}>51.1494</z:{name}></r:li></r:Alt></k:b>"),
         ] {
             let text = one("", &node);
             assert_eq!(run(&text, false).unwrap(), text, "{name}");
             let nowhere = run(&text, true).unwrap();
             assert!(nowhere.contains("k:a='1'"), "{name}: {nowhere}");
-            assert_eq!(nowhere.contains("35.1494"), stays, "{name}: {nowhere}");
+            assert_eq!(nowhere.contains("51.1494"), stays, "{name}: {nowhere}");
         }
     }
     // A node that is a place, beside the picture's.
-    let f = format!("<r:RDF xmlns:r='{rdf}'><r:Description r:about='' xmlns:k='http://example.com/' k:a='1'/><s:Place xmlns:s='https://schema.org/'><s:name>35.1494</s:name></s:Place></r:RDF>");
+    let f = format!("<r:RDF xmlns:r='{rdf}'><r:Description r:about='' xmlns:k='http://example.com/' k:a='1'/><s:Place xmlns:s='https://schema.org/'><s:name>51.1494</s:name></s:Place></r:RDF>");
     assert_eq!(run(&f, true).unwrap(), format!("<r:RDF xmlns:r='{rdf}'><r:Description r:about='' xmlns:k='http://example.com/' k:a='1'/></r:RDF>"));
 }
 
@@ -699,7 +701,7 @@ fn xmp_outside_the_rdf() {
     let head = "<?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?>";
     let end = "\n<?xpacket end=\"w\"?>";
     let e = "xmlns:e='http://ns.adobe.com/exif/1.0/'";
-    let place = "<e:GPSLatitude>35.1494</e:GPSLatitude>";
+    let place = "<e:GPSLatitude>51.1494</e:GPSLatitude>";
     let run = |text: &str, gone| String::from_utf8(xmp::for_saving(text.as_bytes(), 30, 20, gone).unwrap()).unwrap();
     let plain = format!("{head}\n<x:xmpmeta xmlns:x='adobe:ns:meta/' x:xmptk='Core'>\n {rdf}\n</x:xmpmeta>{end}");
     for gone in [false, true] {
@@ -707,12 +709,12 @@ fn xmp_outside_the_rdf() {
     }
     for (text, left) in [
         (format!("{head}<x {e}>{place}{rdf}{place}</x>{end}"), format!("{head}<x {e}>{rdf}</x>{end}")),
-        (format!("{head}<x {e} e:GPSLatitude='35.1494'>{rdf}</x>{end}"), format!("{head}<x {e}>{rdf}</x>{end}")),
-        (format!("{head}<x><y><z>35.1494</z></y><y>{rdf}<z>35.1494</z> 35.1494 </y></x>{end}"), format!("{head}<x><y>{rdf}</y></x>{end}")),
-        (format!("{head}35.1494<x>35.1494{rdf}<![CDATA[35.1494]]></x>{end}"), format!("{head}<x>{rdf}</x>{end}")),
-        (format!("{head}<x><?xpacket 35.1494?>{rdf}<!--35.1494--></x>{end}"), format!("{head}<x>{rdf}</x>{end}")),
-        (format!("{head}<x>{}</x>{end}", rdf.replace("<r:Desc", "35.1494<r:Desc")), format!("{head}<x>{rdf}</x>{end}")),
-        (format!("{head}<x>{rdf}<y>{}</y></x>{end}", rdf.replace("'1'", "'35.1494'")), format!("{head}<x>{rdf}</x>{end}")),
+        (format!("{head}<x {e} e:GPSLatitude='51.1494'>{rdf}</x>{end}"), format!("{head}<x {e}>{rdf}</x>{end}")),
+        (format!("{head}<x><y><z>51.1494</z></y><y>{rdf}<z>51.1494</z> 51.1494 </y></x>{end}"), format!("{head}<x><y>{rdf}</y></x>{end}")),
+        (format!("{head}51.1494<x>51.1494{rdf}<![CDATA[51.1494]]></x>{end}"), format!("{head}<x>{rdf}</x>{end}")),
+        (format!("{head}<x><?xpacket 51.1494?>{rdf}<!--51.1494--></x>{end}"), format!("{head}<x>{rdf}</x>{end}")),
+        (format!("{head}<x>{}</x>{end}", rdf.replace("<r:Desc", "51.1494<r:Desc")), format!("{head}<x>{rdf}</x>{end}")),
+        (format!("{head}<x>{rdf}<y>{}</y></x>{end}", rdf.replace("'1'", "'51.1494'")), format!("{head}<x>{rdf}</x>{end}")),
     ] {
         assert_eq!(run(&text, false), text);
         assert_eq!(run(&text, true), left);
@@ -967,29 +969,28 @@ fn damaged_files() {
 /// (Tried again while it takes longer: other programs may have the processor.)
 #[test]
 fn crafted_files() {
-    let least = |limit: f64, f: &mut dyn FnMut()| {
-        let mut time = f64::MAX;
-        for _ in 0..20 {
-            let start = Instant::now();
-            f();
-            time = time.min(start.elapsed().as_secs_f64() * 1e3);
-            if time < limit {
-                break;
-            }
-        }
-        time
-    };
+    fn timed(f: impl FnOnce()) -> Duration {
+        let start = Instant::now();
+        f();
+        start.elapsed()
+    }
     for (name, kind, file) in blocks::crafted() {
-        // (Reading the boxes is isobmff's, and a file that is shown pays for it anyway.)
-        let boxes = if kind == Kind::Heif { least(0.0, &mut || assert!(dfv_engine::isobmff::Heif::parse(&file).is_ok())) } else { 0.0 };
+        // (Reading the boxes is isobmff's, and a file that is shown pays for it
+        // anyway: measured before and after, as busy as the machine is then.)
+        let boxes = || if kind == Kind::Heif { timed(|| assert!(dfv_engine::isobmff::Heif::parse(&file).is_ok())) } else { Duration::ZERO };
         let (mut held, mut found) = (0, Meta::NONE);
-        let time = least(boxes + 50.0, &mut || {
-            let (meta, largest, most) = counted(|| Meta::read(kind, &file));
-            assert!(largest <= MAX_BLOCK, "{name}: a request for {largest} bytes");
-            (held, found) = (most, meta);
+        tries::within(name, Duration::from_millis(50), 1, || {
+            let before = boxes();
+            let time = timed(|| {
+                let (meta, largest, most) = counted(|| Meta::read(kind, &file));
+                assert!(largest <= MAX_BLOCK, "{name}: a request for {largest} bytes");
+                (held, found) = (most, meta);
+            });
+            let boxes = before.min(boxes());
+            let own = time.saturating_sub(boxes);
+            println!("{name:44} {:>9} bytes in {own:.1?} and its boxes in {boxes:.1?}, {:>5} KB held", file.len(), held >> 10);
+            Some(own)
         });
-        println!("{name:44} {:>9} bytes {time:>6.1} ms, its boxes {boxes:>5.1}, {:>5} KB held", file.len(), held >> 10);
-        assert!(time < boxes + 50.0, "{name}: {time:.0} ms");
         // What is sound in it is there: EXIF before the bombs, the main packet.
         assert_eq!((found.exif.is_some(), found.xmp.is_some()), (name.ends_with("behind EXIF"), kind == Kind::Jpeg), "{name}");
     }
@@ -1009,18 +1010,14 @@ fn crafted_packets() {
     let around = format!("<x>{}{}</x>", "<y/>".repeat(250_000), packet(250, "<r:D n000:a='1'/>"));
     for (name, text) in [("nodes", nodes), ("properties", flat), ("elements outside", around)] {
         for gone in [false, true] {
-            let mut time = f64::MAX;
-            for _ in 0..20 {
+            tries::within(name, Duration::from_millis(50), 1, || {
                 let start = Instant::now();
                 let saved = xmp::for_saving(text.as_bytes(), 30, 20, gone).unwrap();
                 wrap::jpeg(&Meta { xmp: Some(saved), ..Meta::NONE });
-                time = time.min(start.elapsed().as_secs_f64() * 1e3);
-                if time < 50.0 {
-                    break;
-                }
-            }
-            println!("{name:18} {:>8} bytes, location {}: {time:.1} ms", text.len(), !gone);
-            assert!(time < 50.0, "{name}: {time:.0} ms");
+                let time = start.elapsed();
+                println!("{name:18} {:>8} bytes, location {}: {time:.1?}", text.len(), !gone);
+                Some(time)
+            });
         }
     }
 }
@@ -1037,6 +1034,107 @@ fn packed_blocks_that_are_sound() {
         let png = [&b"\x89PNG\r\n\x1A\n"[..], &blocks::chunk(b"iTXt", &text), &blocks::chunk(b"IEND", b"")].concat();
         assert!(png.len() < packet.len() * 2 / 3);
         assert!(Meta::read(Kind::Png, &png).xmp.unwrap() == packet.as_bytes(), "{size}");
+    }
+}
+
+/// A block longer than what is taken along is left out, or what of it is too long, and
+/// that is told, however the file holds it. Of what is damaged, or of the file alone, it isn't.
+#[test]
+fn what_is_too_long_is_told() {
+    const LONG: usize = 34 << 20;
+    let (exif, xmp, iptc) = (
+        Blocks { exif: true, ..Blocks::default() },
+        Blocks { xmp: true, ..Blocks::default() },
+        Blocks { iptc: true, ..Blocks::default() },
+    );
+    let with = |more: &str| packet().replacen("<dc:title>", &format!("<dc:long>{more}</dc:long><dc:title>"), 1);
+    let long = with(&"0123456789abcdef".repeat(LONG / 16)).into_bytes();
+    let camera = cameras().remove(1);
+    let o = Order { little: true };
+    let tiff = |tags: &[blocks::Tag]| {
+        let mut out = b"II*\0\x08\0\0\0".to_vec();
+        o.dir(&mut out, tags, 0);
+        out
+    };
+    let png = |name: &[u8; 4], head: &[u8], body: &[u8]| {
+        [&b"\x89PNG\r\n\x1A\n"[..], &blocks::chunk(b"eXIf", &camera.block()), &blocks::chunk(name, &[head, body].concat()), &blocks::chunk(b"IEND", b"")].concat()
+    };
+    let packed = b"XML:com.adobe.xmp\0\x01\0\0\0";
+    let digits = |name: &str| [format!("\n{name}\n{LONG}\n").as_bytes(), &vec![b'0'; 2 * LONG]].concat();
+    let jpeg = |segments: Vec<u8>| [&b"\xFF\xD8"[..], &segments, b"\xFF\xDA\0\x02"].concat();
+    let records = [&[0x1C, 2, 5, 0x80, 4][..], &(LONG as u32).to_be_bytes(), &vec![b'T'; LONG], &records()].concat();
+    let in_parts = |marker, head: &'static [u8], all: &[u8]| jpeg(all.chunks(65_000).flat_map(|p| blocks::segment(marker, &[head, p])).collect());
+    let artist = || o.text(0x013B, "An Artist");
+    // (UTF-16 is shorter than UTF-8 where a letter has three bytes.)
+    let wide: Vec<u8> = with(&"\u{4E00}".repeat(12 << 20)).encode_utf16().flat_map(u16::to_be_bytes).collect();
+    let array = format!("<?xml version=\"1.0\"?><OME {}", "x".repeat(LONG));
+    let jxl = |body: Vec<u8>| [blocks::bmff(b"JXL ", b"\r\n\x87\n"), body].concat();
+    // What it is, its file, what is told, and what there is all the same.
+    type Make<'a> = &'a dyn Fn() -> Vec<u8>;
+    let all: [(&str, Kind, Make, Blocks, Blocks); 18] = [
+        ("a PNG's iTXt", Kind::Png, &|| png(b"iTXt", b"XML:com.adobe.xmp\0\0\0\0\0", &long), xmp, exif),
+        ("a PNG's iTXt, packed", Kind::Png, &|| png(b"iTXt", packed, &blocks::stored(&long)), xmp, exif),
+        ("a PNG's iTXt, packed well", Kind::Png, &|| png(b"iTXt", packed, &blocks::deflated(&vec![b' '; LONG])), xmp, exif),
+        ("a PNG's iTXt, damaged", Kind::Png, &|| png(b"iTXt", packed, &blocks::stored(&long)[..1 << 20]), Blocks::default(), exif),
+        ("a PNG's profile", Kind::Png, &|| png(b"tEXt", b"Raw profile type xmp\0", &digits("xmp")), xmp, exif),
+        ("a PNG's profile, packed", Kind::Png, &|| png(b"zTXt", b"Raw profile type iptc\0\0", &blocks::deflated(&digits("iptc"))), iptc, exif),
+        ("a PNG's profile of what is there too", Kind::Png, &|| png(b"tEXt", b"Raw profile type exif\0", &digits("exif")), Blocks::default(), exif),
+        ("a JPEG's extension", Kind::Jpeg, &|| jpeg(blocks::extended(&packet(), std::str::from_utf8(&long).unwrap())), xmp, xmp),
+        ("a JPEG's parts of EXIF", Kind::Jpeg, &|| in_parts(0xE1, b"Exif\0\0", &tiff(&[artist(), o.raw(0x9C9C, &long)])), exif, Blocks::default()),
+        ("a JPEG's parts of IPTC", Kind::Jpeg, &|| in_parts(0xED, b"Photoshop 3.0\0", &blocks::resource(1028, &records)), iptc, Blocks::default()),
+        ("a TIFF's XMP", Kind::Tiff, &|| tiff(&[artist(), o.raw(0x02BC, &long)]), xmp, exif),
+        ("a TIFF's XMP in UTF-16", Kind::Tiff, &|| tiff(&[artist(), o.raw(0x02BC, &wide)]), xmp, exif),
+        ("a TIFF's IPTC", Kind::Tiff, &|| tiff(&[artist(), o.raw(0x83BB, &records)]), iptc, exif),
+        ("a TIFF's text", Kind::Tiff, &|| tiff(&[(0x010E, 2, LONG as u32, vec![b'd'; LONG]), artist()]), exif, exif),
+        ("a TIFF's text alone", Kind::Tiff, &|| tiff(&[(0x010E, 2, LONG as u32, vec![b'd'; LONG])]), exif, Blocks::default()),
+        ("a TIFF's text about its pages", Kind::Tiff, &|| tiff(&[o.text(0x010E, &array), artist()]), Blocks::default(), exif),
+        ("a JPEG XL's box", Kind::JpegXl, &|| jxl(blocks::bmff(b"xml ", &long)), xmp, Blocks::default()),
+        ("a JPEG XL's box, packed", Kind::JpegXl, &|| jxl(blocks::bmff(b"brob", &[b"xml ", blocks::BROTLI_BOMB].concat())), xmp, Blocks::default()),
+    ];
+    for (name, kind, make, want, there) in all {
+        let file = make();
+        let ((meta, told), largest, _) = counted(|| Meta::read_told(kind, &file));
+        assert_eq!((told, meta.blocks()), (want, there), "{name}");
+        assert!(largest <= MAX_BLOCK, "{name}: {largest}");
+        assert_eq!(meta, Meta::read(kind, &file), "{name}");
+    }
+}
+
+/// EXIF that a TIFF has in Photoshop's resources alone, in either byte order, with what
+/// the file says itself: that counts.
+#[test]
+fn a_tiffs_exif_in_photoshops_block() {
+    for camera in cameras() {
+        for little in [true, false] {
+            let o = Order { little };
+            let block = camera.block();
+            let tiff = |id, more: &[blocks::Tag]| {
+                let mut out = if little { b"II*\0\x08\0\0\0".to_vec() } else { b"MM\0*\0\0\0\x08".to_vec() };
+                let all = [blocks::resource(1005, &[0; 16]), blocks::resource(id, &block)].concat();
+                o.dir(&mut out, &[&[o.short(0x0100, &[3000]), o.short(0x0101, &[2000])][..], more, &[o.raw(0x8649, &all)]].concat(), 0);
+                out
+            };
+            let name = format!("{} in a TIFF, little {little}", camera.name);
+            for id in [1058, 1059] {
+                let file = tiff(id, &[o.text(0x013B, "The file's own"), o.short(0x4746, &[3])]);
+                let (found, told) = Meta::read_told(Kind::Tiff, &file);
+                assert_eq!((found.blocks(), told), (Blocks { exif: true, ..Blocks::default() }, Blocks::default()), "{name}");
+                let saved = found.for_saving(3000, 2000, NOTHING).exif.unwrap();
+                let mut want = wanted(&camera, false);
+                for t in [camera.order.text(0x013B, "The file's own"), camera.order.short(0x4746, &[3]), camera.order.short(0x0101, &[2000])] {
+                    want.insert(("main", t.0), (t.1, t.2, t.3));
+                }
+                assert_eq!(read(&saved), want, "{name}");
+                assert_eq!(note_at(&saved), Some(camera.note_at), "{name}");
+                assert_eq!(places_in(&found.for_saving(3000, 2000, LOCATION).exif.unwrap()), [""; 0], "{name}");
+            }
+            // (Its own directory counts, where it has one.)
+            let mut file = tiff(1058, &[o.long(0x8769, &[0])]);
+            let at = o.dir(&mut file, &[o.text(0x9003, "2026:06:01 20:15:30")], 0);
+            o.patch(&mut file, 8, 0x8769, at);
+            let own = read(&exif::for_saving(&Meta::read(Kind::Tiff, &file).exif.unwrap(), 3000, 2000, false).unwrap());
+            assert!(own.contains_key(&("exif", 0x9003)) && own.keys().all(|k| matches!(k, ("main", 0x0100 | 0x0101) | ("exif", 0x9003))), "{name}: {:?}", own.keys());
+        }
     }
 }
 
@@ -1094,8 +1192,8 @@ fn opaque_tags_go_with_the_place() {
     for little in [true, false] {
         let o = Order { little };
         let mut camera = cameras().remove(if little { 0 } else { 3 });
-        camera.main.push(o.raw(0xC4A5, b"PrintIM\x000300\0\0 35.1494"));
-        camera.exif.push(o.raw(0xA40B, b"\0\x01\0\x01 35.1494"));
+        camera.main.push(o.raw(0xC4A5, b"PrintIM\x000300\0\0 51.1494"));
+        camera.exif.push(o.raw(0xA40B, b"\0\x01\0\x01 51.1494"));
         camera.exif.sort_by_key(|t| t.0);
         let block = camera.block();
         let kept = read(&exif::for_saving(&block, 1, 1, false).unwrap());
@@ -1219,7 +1317,7 @@ fn real_files() {
 /// How long the blocks take, from opening the file to what a JPEG is given:
 /// for a quiet PC and a plain release build (`-- --ignored --nocapture how_long`).
 #[test]
-#[ignore]
+#[ignore = "a measurement"]
 fn how_long() {
     let data = bench_data();
     let at = |name: &str| data.join(name);

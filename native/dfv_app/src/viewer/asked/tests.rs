@@ -11,7 +11,7 @@ use super::super::app_start::{pictures, Viewer};
 use super::super::os::{Answer, Ask, Buttons, Key, Mods, Msg};
 use super::super::render::{BackBuffer, Rect};
 use super::super::tools::slot::{Desk, Shown, Told, Tool};
-use super::{ENDED, LINE};
+use super::{may_open, ENDED, LINE};
 
 const NONE: Mods = Mods { shift: false, ctrl: false };
 const CTRL: Mods = Mods { shift: false, ctrl: true };
@@ -99,7 +99,7 @@ fn a_picture_is_chosen_later() {
     message(win, Msg::Tool);
     message(win, Msg::Loaded { token: 99 });
     quiet(&v);
-    assert!(v.app(|a| a.modal));
+    assert!(v.app(|a| a.modal) && may_open(win));
     // It draws.
     let paints = win.seen(|s| s.paints);
     win.invalidate(None);
@@ -224,7 +224,9 @@ fn a_tool_asks() {
     assert_eq!((win.seen(|s| s.asked.len()), told().len(), v.app(|a| (a.modal, a.tools.working))), (1, 0, (true, true)));
     // (Of a box the line says nothing: it is no dialog of the system's.)
     assert_eq!(line(&v), before);
-    // A box of the viewer's waits, and the picture dropped is nothing.
+    // A box of the viewer's waits, and the picture dropped is nothing. (So one from Finder,
+    // which mustn't be lost, isn't given to the window before the tool has its answer.)
+    assert!(!may_open(win));
     v.app(|a| a.late_boxes.push("Something is wrong.".into()));
     dropped(vec![dir.join("2.tif")]);
     message(win, Msg::AfterFirst);
@@ -235,6 +237,8 @@ fn a_tool_asks() {
     // (The viewer's box comes first; it takes the second answer: `Later`.)
     assert!(win.seen(|s| matches!(&s.asked[1], Ask::Message { text, .. } if text == "Something is wrong.")));
     assert!(!v.app(|a| a.tools.working));
+    // (That is no tool's question: a picture is the answer to it.)
+    assert!(may_open(win));
     comes(&v, Answer::Cancelled);
     v.until("the second question", |_| win.seen(|s| s.asked.len()) == 4);
     // One answered at once, one with nothing prepared.

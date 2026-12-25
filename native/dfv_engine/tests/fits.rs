@@ -36,7 +36,34 @@ fn every_fits_fixture_is_exact() {
 fn fits_errors_are_final() {
     // A FITS file's reader has the last word: a damaged header is not handed on.
     let e = Store::open(&fixture::dir().join("fits_bad_naxis.fits"), PLENTY).err().unwrap();
-    assert!(e.final_ && e.kind == ErrorKind::Damaged && !e.needs_fallback, "{e:?}");
+    assert!(e.final_ && e.kind == ErrorKind::Damaged, "{e:?}");
+}
+
+#[test]
+fn the_facts_come_from_the_header() {
+    let mut seen = [0; 2];
+    for (name, _) in fixture::named(&["fits_"]) {
+        let path = fixture::dir().join(&name);
+        let Ok(store) = Store::open(&path, PLENTY) else { continue };
+        let (h, f) = (store.header(), Store::facts(&path).unwrap_or_else(|e| panic!("{name}: {e}")));
+        assert_eq!((f.width, f.height, f.bits, f.grey, &f.how), (h.width, h.height, h.bits, h.grey, &h.how), "{name}");
+        seen[h.how.ends_with("unpacked") as usize] += 1;
+    }
+    assert!(seen[0] > 20 && seen[1] > 8, "{seen:?}");
+    // Nothing is unpacked for them: there is no room for this picture anywhere.
+    let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("facts_big.fits");
+    let mut file = rice_big();
+    for (key, was, is) in [("ZNAXIS1", 16000, 3_000_000), ("ZNAXIS2", 16000, 2_000_000), ("ZTILE1", 16000, 3_000_000), ("ZTILE2", 16000, 2_000_000)] {
+        let (was, is) = (format!("{key:<8}= {was:>20}"), format!("{key:<8}= {is:>20}"));
+        let at = file.windows(was.len()).position(|w| w == was.as_bytes()).unwrap();
+        file[at..at + is.len()].copy_from_slice(is.as_bytes());
+    }
+    std::fs::write(&path, file).unwrap();
+    let f = Store::facts(&path);
+    assert_eq!(Store::open(&path, PLENTY).err().map(|e| e.kind), Some(ErrorKind::TooBig));
+    let _ = std::fs::remove_file(&path);
+    let f = f.unwrap();
+    assert_eq!((f.width, f.height, f.bits), (3_000_000, 2_000_000, 8));
 }
 
 #[test]
@@ -117,7 +144,7 @@ fn rice_big_child() {
                 h.width, h.height, outcome.how, px.len(), outcome.warning, job::peak()
             );
         }
-        Err(e) => println!("RESULT err {:?} fallback={} {}", e.kind, e.needs_fallback, e.reason),
+        Err(e) => println!("RESULT err {:?} {}", e.kind, e.reason),
     }
 }
 
@@ -145,7 +172,6 @@ fn rice_big_under(limit: usize, tag: &str) -> String {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "macOS holds no process to a limit")]
 fn a_huge_rice_tile_opens_as_python_within_the_room_its_check_approved() {
     // With the 2 GB budget all the memory there is: Python's picture, and
     // no more memory than the 0.6 * 2e9 the check approved (the tile was
@@ -160,13 +186,12 @@ fn a_huge_rice_tile_opens_as_python_within_the_room_its_check_approved() {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "macOS holds no process to a limit")]
 fn a_huge_rice_tile_short_of_memory_is_a_memory_error() {
     // 400 MB: room for the 256 MB picture, not for the tile's own 256 MB
     // as well. Python's MemoryError, never an abort of the process.
     let line = rice_big_under(400_000_000, "short");
     assert_eq!(
         line,
-        "RESULT err Memory fallback=false There wasn't enough free memory to read this picture. Close other programs to free memory and open it again."
+        "RESULT err Memory There wasn't enough free memory to read this picture. Close other programs to free memory and open it again."
     );
 }

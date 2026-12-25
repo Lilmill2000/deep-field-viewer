@@ -73,7 +73,7 @@ fn assert_shape(line: &str) {
     let mut at = 0;
     for key in [
         "label", "path", "kind", "how", "width", "height", "turn", "restart", "warning", "error",
-        "needs_fallback", "total_ms", "median_total_ms", "min_total_ms", "median_open_ms",
+        "total_ms", "median_total_ms", "min_total_ms", "median_open_ms",
         "median_decode_ms", "median_first_band_ms", "median_cpu_s", "peak_ws_mb", "peak_private_mb",
         "threads", "ram",
     ] {
@@ -96,7 +96,6 @@ fn a_jpeg_without_restart_markers_is_timed_on_the_whole_file_path() {
     assert_eq!(field(line, "restart"), "false");
     assert_eq!(field(line, "error"), "null");
     assert_eq!(field(line, "warning"), "null");
-    assert_eq!(field(line, "needs_fallback"), "false");
     assert_eq!(field(line, "runs"), "3");
     assert_eq!(field(line, "threads"), "4");
     let total = list(line, "total_ms");
@@ -151,26 +150,23 @@ fn no_check_turns_the_damage_check_off() {
     assert_eq!(field(line, "median_check_ms"), "null");
 }
 
-/// A TIFF with LERC inside, which the engine doesn't read yet.
-fn left_for_later(dir: &Path) -> PathBuf {
+/// A TIFF with LERC inside, which the engine doesn't read.
+fn not_read(dir: &Path) -> PathBuf {
     let path = dir.join("tif_lerc.tif");
     fs::write(&path, common::fixture::said_to_be_lerc(&fs::read(fixture("tif_zstd_strips.tif")).unwrap())).unwrap();
     path
 }
 
 #[test]
-fn files_left_for_later_say_so_without_failing() {
-    let dir = std::env::temp_dir().join(format!("dfv-engine-bench-later-{}", std::process::id()));
+fn files_that_are_not_read_say_so_without_failing() {
+    let dir = std::env::temp_dir().join(format!("dfv-engine-bench-refused-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
-    let out = run(&["--runs", "1", "--warmup", "0"], &[&left_for_later(&dir), &fixture("raw_like.nef")]);
+    let out = run(&["--runs", "1", "--warmup", "0"], &[&not_read(&dir), &fixture("raw_like.nef")]);
     fs::remove_dir_all(&dir).unwrap();
     let l = lines(&out);
     assert_eq!(l.len(), 2, "{l:?}");
-    // (A camera RAW neither flashraw nor Windows' codec reads is refused for
-    // good since P6-F10: Python has only the second.)
-    for (line, later) in l.iter().zip(["true", "false"]) {
+    for line in &l {
         assert_shape(line);
-        assert_eq!(field(line, "needs_fallback"), later, "{line}");
         assert_ne!(field(line, "error"), "null");
         assert_eq!(field(line, "how"), "null");
         assert_eq!(field(line, "runs"), "0");
@@ -203,10 +199,10 @@ fn dump_writes_the_frame_and_its_facts() {
     let icc = fs::read(dir.join("out.icc")).unwrap();
     assert_eq!(num(&side, "icc") as usize, icc.len());
 
-    // A file left for later: the sidecar says why, and no frame is left behind.
-    run(&["--runs", "1", "--warmup", "0", "--dump", raw.to_str().unwrap()], &[&left_for_later(&dir)]);
+    // A file that isn't read: the sidecar says why, and no frame is left behind.
+    run(&["--runs", "1", "--warmup", "0", "--dump", raw.to_str().unwrap()], &[&not_read(&dir)]);
     let side = fs::read_to_string(dir.join("out.json")).unwrap();
-    assert_eq!(field(&side, "needs_fallback"), "true");
+    assert!(field(&side, "error").contains("(lerc)"), "{side}");
     assert!(!raw.exists() && !dir.join("out.icc").exists());
     fs::remove_dir_all(&dir).unwrap();
 }

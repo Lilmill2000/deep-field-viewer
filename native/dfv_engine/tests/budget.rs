@@ -120,7 +120,7 @@ fn claim_of_20000_square_in_1_kb_is_impossible() {
     assert_eq!(e.reason, CLAIM_20000);
     assert_eq!(e.to_string(), CLAIM_20000);
     assert!(e.to_string().contains("20,000 x 20,000 px"));
-    assert!(e.said.is_empty() && !e.final_ && !e.needs_fallback && e.errno.is_none());
+    assert!(e.said.is_empty() && !e.final_ && e.errno.is_none());
 }
 
 #[test]

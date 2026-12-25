@@ -14,6 +14,8 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use dfv_engine::export::keeps_line;
+
 use super::model::offered;
 use super::overlay::{Overlay, Place};
 use super::panel::{Panel, Wish};
@@ -178,8 +180,7 @@ impl Crop {
                     });
                     parts.into_iter().for_each(|p| desk.redraw(p));
                 }
-                // P6-E5: `panel.now.loses` is what this format can't keep of the
-                // picture; to be asked here and at `News::Picture`.
+                // (What it can't keep of the picture `agree` finds out.)
                 Wish::Format => {}
                 Wish::Preview => self.previewer.start(model, crop, desk),
                 Wish::Export => {
@@ -228,13 +229,16 @@ impl Crop {
             self.previewer.chosen(model);
         }
         let (busy, bar, held) = (save.busy || preview.busy, self.bar, self.over.held());
+        // (Another once the picture is loaded: only then it is known of some whether
+        // anything of them can be seen through.)
+        let loses = desk.picture.filter(|_| self.open).and_then(|p| keeps_line(p.header(), model.format, false)).unwrap_or_default();
         let now = &self.panel.now;
-        let same = (now.busy, now.progress, now.result, now.held) == (busy, bar, save.result, held) && now.crop == self.over.crop;
+        let same = (now.busy, now.progress, now.result, now.held) == (busy, bar, save.result, held) && now.crop == self.over.crop && now.loses == loses;
         if self.open && (other || !same) {
             let crop = self.over.crop.clone();
             self.panel.tell(desk, |now| {
                 (now.busy, now.progress, now.result) = (busy, bar, save.result);
-                (now.crop, now.held) = (crop, held);
+                (now.crop, now.held, now.loses) = (crop, held, loses);
             });
         }
         let hint = self.own_hint();
@@ -356,6 +360,10 @@ impl Tool for Crop {
             // (A new picture's box is there before a save of it begins.)
             self.obey(desk);
             self.over.news(news, desk);
+            // (There is no box on a RAW file's JPEG.)
+            if !desk.opening && desk.picture.is_some_and(|p| p.stand_in == StandIn::ForNow) {
+                desk.real_picture();
+            }
         }
         if let Some(path) = self.waits.as_ref().filter(|_| matches!(news, News::Picture | News::StandIn)) {
             match desk.picture.filter(|p| p.header().path == *path) {

@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use super::samples::{Dtype, Num};
+use crate::colour::profile_is_srgb;
 use crate::error::Error;
 use crate::work::run_tasks;
 
@@ -509,6 +510,17 @@ pub fn tiff_stretch(sample: Vec<f64>, dt: Dtype) -> Stretch {
 /// The same of numbers that lie elsewhere, by `workers`; or the error that it was stopped.
 pub(super) fn stretch_of(numbers: &dyn Measured, dt: Dtype, workers: usize, cancel: &AtomicI32) -> Result<Stretch, Error> {
     stretch(Passes::new(numbers, workers, cancel)?, dt)
+}
+
+/// Floats whose profile is sRGB's say themselves what they are: 0 is black and
+/// 1.0 white, so they are shown as that and not scaled to the brightest of them
+/// (P6-E5: a picture of light that was saved as a TIFF looks as before). Not
+/// where that can't be so: next to nothing of it seen, or white 16 times over.
+/// With opacity (`alpha`) the first says nothing: what is cut out is black there.
+pub(super) fn as_told(s: Stretch, dt: Dtype, alpha: bool, icc: Option<&[u8]>) -> Stretch {
+    let plain = Stretch { lo: 0.0, hi: 1.0, c0: 0.0, m: 0.5, ..s };
+    let may = dt.num == Num::F && s != plain && s.hi <= 16.0 && (alpha || s.m >= 0.006);
+    if may && icc.is_some_and(|icc| profile_is_srgb(icc).unwrap_or(false)) { plain } else { s }
 }
 
 fn stretch(passes: Passes, dt: Dtype) -> Result<Stretch, Error> {

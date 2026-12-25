@@ -7,6 +7,8 @@
 //! - What is to be removed is nowhere in the file.
 //! - Damaged ones never stop a save, and what is left out is said.
 //! - Blocks as large as they may be cost no more memory and time than `meta` allows.
+//! - All of it holds for pictures of more than 8-bit RGB too, which go the rich road
+//!   (6.3), and what those lose besides is said as well.
 //!
 //! The kinds of sources, the cameras' RAW files among them, and what other
 //! programs read of the saved files: tests_native/test_details.py.
@@ -14,6 +16,8 @@
 #[allow(dead_code)]
 #[path = "common/blocks.rs"]
 mod blocks;
+#[path = "common/pictures.rs"]
+mod pictures;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeMap;
@@ -25,10 +29,13 @@ use std::time::Instant;
 
 use blocks::{cameras, found_in, packet, places_in, read, records, Camera};
 use dfv_engine::export::geometry::View;
-use dfv_engine::export::{self, formats, jpeg, png, Colour, Lost, Refusal, Request, Road, Saved, Why};
+use dfv_engine::export::{self, extra, formats, jpeg, png, Colour, Lost, Refusal, Request, Road, Saved, Why};
+use dfv_engine::messages;
 use dfv_engine::meta::{exif, wrap, Blocks, Meta, Remove, MAX_BLOCK};
+use dfv_engine::rich::{read::read as read_rich, Picture, Samples};
 use dfv_engine::sniff::{sniff, Kind};
-use dfv_engine::{Budget, How, Store};
+use dfv_engine::{Budget, ErrorKind, How, Store};
+use pictures::{one_more, soft, tiff};
 
 /// Counts what the process asks for: the largest request, what it holds, the most it held.
 struct Counting;
@@ -66,7 +73,7 @@ const LOCATION: Remove = Remove { location: true, all: false };
 const NOTHING: Remove = Remove { location: false, all: false };
 const ALL: Remove = Remove { location: false, all: true };
 /// The formats with a place for some of them, and those without.
-const KEEPERS: [&str; 8] = ["jpeg", "png", "tiff", "jxl", "jp2", "gif", "webp", "avif"];
+const KEEPERS: [&str; 9] = ["jpeg", "png", "tiff", "jxl", "jp2", "jxr", "gif", "webp", "avif"];
 const OTHERS: [&str; 4] = ["bmp", "pdf", "ico", "qoi"];
 
 /// One at a time: two of them count memory or time.
@@ -126,7 +133,8 @@ fn save(from: &Path, ram: u64, req: &Request, out: &Path) -> Result<Saved, Refus
 
 fn of_file(path: &Path) -> Meta {
     let start = fs::read(path).unwrap();
-    Meta::of_file(sniff(&start, "").unwrap(), path)
+    // (A TGA can't be told by its bytes, and has none.)
+    sniff(&start, "").map_or(Meta::NONE, |kind| Meta::of_file(kind, path))
 }
 
 fn pixels(path: &Path) -> (u32, u32, Vec<u8>) {
@@ -137,6 +145,16 @@ fn pixels(path: &Path) -> (u32, u32, Vec<u8>) {
     // SAFETY: the load has ended.
     let rows = unsafe { frame.rows_shared() };
     (w, h, rows.chunks(stride).take(h as usize).flat_map(|r| &r[..w as usize * 3]).copied().collect())
+}
+
+/// The camera's block of an upright picture with 300 pixels an inch.
+fn upright(mut camera: Camera) -> Camera {
+    let o = camera.order;
+    for t in [o.short(0x0112, &[1]), o.ratio(0x011A, &[(300, 1)]), o.ratio(0x011B, &[(300, 1)])] {
+        let at = camera.main.iter().position(|m| m.0 == t.0).unwrap();
+        camera.main[at] = t;
+    }
+    camera
 }
 
 /// What a file of `key` is to say, where the source says `from`.
@@ -151,11 +169,11 @@ fn wanted(key: &str, from: &Meta, w: u32, h: u32, remove: Remove, ppi: f64) -> M
     want
 }
 
-/// `got` says what `want` does: the same bytes, but for a TIFF's EXIF, which is
-/// in the file's own directories.
+/// `got` says what `want` does: the same bytes, but for the EXIF of a TIFF and
+/// a JPEG XR, which is in the file's own directories.
 fn same(key: &str, got: &Meta, want: &Meta, what: &str) {
     assert_eq!((&got.xmp, &got.iptc), (&want.xmp, &want.iptc), "{what}");
-    if key != "tiff" {
+    if !matches!(key, "tiff" | "jxr") {
         assert_eq!(got.exif, want.exif, "{what}");
         return;
     }
@@ -184,12 +202,7 @@ fn they_are_kept_on_every_road() {
     let d = Folder::new("roads");
     let (w, h) = (2600, 1900);
     // (Upright and of the resolution that the one without details has.)
-    let mut camera = cameras().remove(1);
-    let o = camera.order;
-    for t in [o.short(0x0112, &[1]), o.ratio(0x011A, &[(300, 1)]), o.ratio(0x011B, &[(300, 1)])] {
-        let at = camera.main.iter().position(|m| m.0 == t.0).unwrap();
-        camera.main[at] = t;
-    }
+    let camera = upright(cameras().remove(1));
     let bare = d.0.join("bare.jpg");
     fs::write(&bare, photo(w, h, &Meta::NONE)).unwrap();
     let first = d.0.join("source.jpg");
@@ -292,6 +305,46 @@ fn over_the_source_and_once_more() {
     }
 }
 
+/// Each page of a TIFF has its own, and is saved with those, as if it were a file by
+/// itself; one without any has none of the others'.
+#[test]
+fn every_page_has_its_own() {
+    let _one = alone();
+    let d = Folder::new("pages");
+    let (all, one, a, b) = (d.0.join("all.tif"), d.0.join("one.tif"), d.0.join("a"), d.0.join("b"));
+    let cameras = cameras();
+    let pages = [details(&cameras[0]), Meta::NONE, details(&cameras[1]), Meta { exif: None, ..details(&cameras[0]) }];
+    for (alpha, bits) in [(false, 8), (true, 16)] {
+        let picture = |i: usize| soft(60 + i as u32, 40, alpha, bits);
+        let file = pages.iter().enumerate().fold(Vec::new(), |file, (i, details)| one_more(file, &picture(i), None, details));
+        fs::write(&all, file).unwrap();
+        for (i, details) in pages.iter().enumerate() {
+            fs::write(&one, tiff(&picture(i), None, details)).unwrap();
+            for key in ["jpeg", "png", "tiff"] {
+                for remove in [NOTHING, LOCATION, ALL] {
+                    let save = |from: &Path, page: u32, to: &Path| {
+                        let store = Arc::new(Store::open_to_save(from, Budget { ram: PLENTY, workers: 4 }, How { page, ..How::default() }).unwrap());
+                        export::save(&store, &request(key, remove), to, &NEVER).unwrap().lost
+                    };
+                    assert_eq!(save(&all, i as u32, &a), save(&one, 0, &b), "page {i} to {key}");
+                    let what = format!("page {i} to {key}, {remove:?}");
+                    // (Not byte for byte: a camera's note keeps the place it had in its file, or it
+                    // is said how far it was moved, 59933.)
+                    let ((a, b), looks) = ((of_file(&a), of_file(&b)), (pixels(&a), pixels(&b)));
+                    let fields = |m: &Meta| {
+                        let mut all = m.exif.as_deref().map(read);
+                        all.iter_mut().for_each(|all| drop(all.remove(&("exif", 59933))));
+                        all
+                    };
+                    assert_eq!((fields(&a), &a.xmp, &a.iptc), (fields(&b), &b.xmp, &b.iptc), "{what}");
+                    assert!(looks.0 == looks.1, "{what}");
+                    assert!(a.blocks().xmp == (i != 1 && remove != ALL), "{what}");
+                }
+            }
+        }
+    }
+}
+
 /// The notes' own offsets, a note too long for a JPEG, BigTIFF, the place where the page is cut.
 #[test]
 fn a_note_keeps_its_place_or_it_is_said() {
@@ -315,6 +368,13 @@ fn a_note_keeps_its_place_or_it_is_said() {
                 assert_eq!(file.windows(note.len()).position(|w| w == note), Some(camera.note_at), "{}", camera.name);
             }
             assert!(pixels(&to) == pixels(&from));
+        }
+        // And in a JPEG XR.
+        save(&from, PLENTY, &request("jxr", NOTHING), &to).unwrap();
+        let (file, note) = (fs::read(&to).unwrap(), camera.note());
+        assert!(found_in(&file, &note));
+        if camera.note_at >= 16 {
+            assert_eq!(file.windows(note.len()).position(|w| w == note), Some(camera.note_at), "{}, jxr", camera.name);
         }
     }
     // Longer than a JPEG's segment, as in many a RAW.
@@ -376,7 +436,8 @@ fn what_says_nothing_and_what_the_colours_are() {
         save(&bare, PLENTY, &request(key, NOTHING), &other).unwrap();
         assert!(fs::read(&to).unwrap() == fs::read(&other).unwrap(), "{key}");
     }
-    // Without a profile the colours are taken for sRGB and said to be, whatever EXIF says.
+    // Without a profile the colours are taken for sRGB and said to be, though EXIF says "uncalibrated"
+    // (what makes them Adobe RGB is in tests/adobe_by_exif.rs).
     let mut adobe = versions();
     adobe[3] = o.short(0xA001, &[0xFFFF]);
     // (With something else in it: what is plain is no block of a TIFF's.)
@@ -386,9 +447,9 @@ fn what_says_nothing_and_what_the_colours_are() {
         save(&from, PLENTY, req, &to).unwrap();
         read(&of_file(&to).exif.unwrap()).get(&("exif", 0xA001)).map(|v| v.2.clone())
     };
-    for key in ["png", "jpeg", "tiff", "jxl", "jp2", "webp", "avif"] {
+    for key in ["png", "jpeg", "tiff", "jxl", "jp2", "jxr", "webp", "avif"] {
         for colour in [Colour::Auto, Colour::Srgb] {
-            let want = if key == "tiff" { [1, 0] } else { [0, 1] };
+            let want = if matches!(key, "tiff" | "jxr") { [1, 0] } else { [0, 1] };
             assert_eq!(space(&Request { colour, ..request(key, NOTHING) }), Some(want.to_vec()), "{key}");
         }
     }
@@ -427,7 +488,7 @@ fn a_resolution_that_only_exif_says() {
         let from = Store::open(&jxl, Budget { ram: PLENTY, workers: 4 }).unwrap();
         assert_eq!(from.header().ppi, None);
         let known = want > 0.0;
-        for key in ["jpeg", "png", "tiff", "bmp", "jxl", "webp", "avif"] {
+        for key in ["jpeg", "png", "tiff", "jxr", "bmp", "jxl", "webp", "avif"] {
             for (given, remove, all) in [(None, NOTHING, if known { want } else { 96.0 }), (None, LOCATION, if known { want } else { 96.0 }), (Some(240.0), NOTHING, 240.0), (None, ALL, 96.0)] {
                 let what = format!("{unit}, {x:?} into {key}, {given:?}, {remove:?}");
                 let saved = save(&jxl, PLENTY, &Request { ppi: given, ..request(key, remove) }, &to).unwrap();
@@ -438,7 +499,8 @@ fn a_resolution_that_only_exif_says() {
                     continue;
                 }
                 let says = exif::resolution(&of_file(&to).exif.unwrap());
-                let none = key == "jxl" && !known && given.is_none();
+                // (A JPEG XR has a place of its own for it, in the same directory.)
+                let none = key == "jxr" || key == "jxl" && !known && given.is_none();
                 assert!(if none { says.is_none() } else { (says.unwrap() - all).abs() < 0.001 }, "{what}: {says:?}");
             }
         }
@@ -543,11 +605,315 @@ fn a_jpeg_xl_past_level_5() {
     }
 }
 
+// -- Pictures with more than 8-bit RGB (6.3) ------------------------------------------
+
+/// Whether they have opacity, their bits, and the kind of their file.
+type Deep = (bool, u8, &'static str);
+const DEEP: [Deep; 8] =
+    [(true, 8, "png"), (false, 16, "png"), (true, 16, "png"), (true, 8, "tif"), (false, 16, "tif"), (true, 16, "tif"), (false, 32, "tif"), (true, 32, "tif")];
+
+/// Such a file of `w` x `h` with `details`.
+fn deep(w: u32, h: u32, (alpha, bits, kind): Deep, details: &Meta) -> Vec<u8> {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let p = soft(w, h, alpha, bits);
+    if kind == "tif" {
+        return tiff(&p, None, details);
+    }
+    let at = std::env::temp_dir().join(format!("dfv-details-{}-{}.png", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    png::write_rich(&at, &p, p.whole(), None, 300.0, 4, &NEVER).unwrap();
+    let mut file = fs::read(&at).unwrap();
+    fs::remove_file(&at).unwrap();
+    file.splice(33..33, wrap::png(details));
+    file
+}
+
+/// All there is of the picture in a PNG or TIFF; None: no more than 8-bit RGB.
+fn all_of(path: &Path) -> Option<Picture> {
+    let kind = sniff(&fs::read(path).unwrap(), "").unwrap();
+    read_rich(path, kind, How::default(), true, Budget { ram: PLENTY, workers: 4 }, &NEVER).unwrap()
+}
+
+#[test]
+fn more_than_8_bit_rgb_keeps_them_too() {
+    let _one = alone();
+    let d = Folder::new("deep");
+    let every = details(&upright(cameras().remove(1)));
+    // (With all removed the file's own resolution is the PNG's, in whole pixels a metre.)
+    let whole = Request { ppi: Some(300.0), ..request("png", NOTHING) };
+    let shapes: [(&str, Request); 5] = [
+        ("whole", whole.clone()),
+        ("cut out", Request { box_: Some([150.0, 100.0, 120.0, 90.0]), ..whole.clone() }),
+        ("shrunk", Request { out_size: Some((131, 97)), linear: true, ..whole.clone() }),
+        ("bigger", Request { box_: Some([150.0, 100.0, 80.0, 60.0]), out_size: Some((320, 240)), ..whole.clone() }),
+        ("turned", Request { box_: Some([150.0, 110.0, 200.0, 150.0]), angle: 17.0, ..whole.clone() }),
+    ];
+    let (to, other, mut saves) = (d.0.join("to"), d.0.join("other"), 0);
+    for (n, of) in DEEP.into_iter().enumerate() {
+        let (from, bare) = (d.0.join(format!("{n}.{}", of.2)), d.0.join(format!("bare{n}.{}", of.2)));
+        fs::write(&from, deep(300, 220, of, &every)).unwrap();
+        fs::write(&bare, deep(300, 220, of, &Meta::NONE)).unwrap();
+        let says = of_file(&from);
+        assert_eq!(says.blocks(), Blocks { exif: true, xmp: true, iptc: true }, "{of:?}");
+        for (shape, how) in &shapes {
+            for (key, eight_bits, bigtiff_from) in
+                [("png", false, u64::MAX), ("tiff", false, u64::MAX), ("tiff", false, 0), ("gif", false, u64::MAX), ("png", true, u64::MAX), ("tiff", true, u64::MAX)]
+            {
+                if !of.0 && (eight_bits || key == "gif") {
+                    continue; // (No more than 8-bit RGB is left.)
+                }
+                let mut files: Vec<(Vec<u8>, Option<Picture>)> = Vec::new();
+                for remove in [NOTHING, LOCATION, ALL] {
+                    let what = format!("{of:?}, {shape}, {key}, 8 bits {eight_bits}, {remove:?}");
+                    let req = Request { fmt: formats::save(key).unwrap(), remove, eight_bits, bigtiff_from, ..how.clone() };
+                    let saved = save(&from, PLENTY, &req, &to).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                    assert_eq!(saved.phases.road, Road::Rich, "{what}");
+                    let file = fs::read(&to).unwrap();
+                    assert!(key != "tiff" || file[2] == if bigtiff_from == 0 { 43 } else { 42 }, "{what}");
+                    let lost = saved.lost.iter().copied().filter(|l| matches!(l, Lost::Details(..) | Lost::Source)).collect::<Vec<_>>();
+                    if remove == ALL {
+                        assert_eq!(lost, [], "{what}");
+                        save(&bare, PLENTY, &req, &other).unwrap();
+                        assert!(fs::read(&other).unwrap() == file, "{what}: something of them is left");
+                    } else {
+                        same(key, &of_file(&to), &wanted(key, &says, saved.width, saved.height, remove, saved.ppi), &what);
+                        let gone = Blocks { exif: key == "gif", ..Blocks::default() };
+                        assert_eq!(lost, Vec::from_iter(gone.any().then_some(Lost::Details(gone, Why::NoPlace, "GIF"))), "{what}");
+                    }
+                    if remove == LOCATION {
+                        // As the window has it.
+                        let store = Arc::new(Store::open(&from, Budget { ram: PLENTY, workers: 4 }).unwrap());
+                        let frame = store.frame().unwrap();
+                        store.load(&frame).unwrap();
+                        let shown = export::export(&store, &frame, &req, &other, &NEVER).unwrap();
+                        assert_eq!((shown.phases.road, &shown.lost), (Road::Rich, &saved.lost), "{what}");
+                        assert!(fs::read(&other).unwrap() == file, "{what}: another file from the window");
+                    }
+                    files.push((file, if key == "gif" { None } else { Some(all_of(&to).unwrap()) }));
+                    saves += 1;
+                }
+                assert!(files.iter().all(|f| f.1 == files[0].1), "{of:?}, {shape}, {key}: other pixels");
+                assert_eq!(places_in(&files[1].0), places_in(&files[2].0), "{of:?}, {shape}, {key}");
+                assert!(places_in(&files[2].0).iter().all(|p| p.len() < 5), "{of:?}, {shape}, {key}");
+            }
+        }
+    }
+    println!("{saves} saves");
+    assert!(saves > 300);
+}
+
+/// EXIF says what the numbers in the new file are, as its profile does: also of floats
+/// that stay as they are where others would be made sRGB.
+#[test]
+fn what_more_than_8_bits_says_of_its_colours() {
+    let _one = alone();
+    let d = Folder::new("space");
+    let adobe = fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/fixtures/colour/adobe.icc")).unwrap();
+    let mut camera = cameras().into_iter().find(|c| c.order.little).unwrap();
+    let o = camera.order;
+    let at = camera.exif.iter().position(|t| t.0 == 0xA001).unwrap();
+    camera.exif[at] = o.short(0xA001, &[0xFFFF]);
+    let at = camera.interop.iter().position(|t| t.0 == 1).unwrap();
+    camera.interop[at] = o.text(1, "R98");
+    let unknown = details(&camera);
+    camera.interop[at] = o.text(1, "R03");
+    let every = details(&camera);
+    let (from, to) = (d.0.join("a.tif"), d.0.join("to"));
+    let mut seen = [0, 0];
+    for values in ["whole numbers", "a screen's", "scaled"] {
+        let mut p = soft(60, 40, true, if values == "whole numbers" { 16 } else { 32 });
+        if let (Samples::F32(v), "scaled") = (&mut p.samples, values) {
+            v.iter_mut().enumerate().filter(|(i, _)| i % 4 != 3).for_each(|(_, v)| *v *= 5.0);
+        }
+        // (With `R03` and no profile it is Adobe RGB all the same: P6-C1.)
+        let ours = &dfv_engine::colour::adobe_rgb::PROFILE[..];
+        for (icc, every, known, index) in [(None, &unknown, None, b"R98\0"), (None, &every, Some(ours), b"R03\0"), (Some(&adobe[..]), &every, Some(&adobe[..]), b"R03\0")] {
+            fs::write(&from, tiff(&p, icc, every)).unwrap();
+            for (key, colour) in [("tiff", Colour::Auto), ("tiff", Colour::Srgb), ("png", Colour::Auto), ("png", Colour::Srgb)] {
+                let what = format!("{values}, profile {}, known {}, {key}, {colour:?}", icc.is_some(), known.is_some());
+                let saved = save(&from, PLENTY, &Request { colour, ..request(key, NOTHING) }, &to).unwrap();
+                assert_eq!(saved.phases.road, Road::Rich, "{what}");
+                let has = Store::open(&to, Budget { ram: PLENTY, workers: 4 }).unwrap().header().icc.clone();
+                let stay = key == "tiff" && values != "whole numbers" && (colour == Colour::Auto || values == "scaled");
+                let kept = colour == Colour::Auto || stay;
+                // (Nothing is said of numbers that stay and of which nothing is known.)
+                assert_eq!(known.is_some() && has.as_deref() == known, known.is_some() && kept, "{what}: {}", saved.colour);
+                assert_eq!(has.is_some(), known.is_some() || !stay, "{what}: {}", saved.colour);
+                let all = read(&of_file(&to).exif.unwrap());
+                let says = (all[&("exif", 0xA001)].2.clone(), all[&("interop", 1)].2.clone());
+                let own = known.is_some() && kept || stay;
+                let want: (&[u8], &[u8]) = if own { (&[0xFF, 0xFF], index) } else { (&[1, 0], b"R98\0") };
+                assert_eq!((&says.0[..], &says.1[..]), want, "{what}: {}", saved.colour);
+                seen[usize::from(own)] += 1;
+            }
+        }
+    }
+    println!("{} files of sRGB, {} of another space or an unknown one", seen[0], seen[1]);
+    assert_eq!(seen, [19, 17]);
+}
+
+/// What the format doesn't keep of the picture is said, and then what it doesn't keep of the
+/// details: each once, in every format.
+#[test]
+fn both_kinds_of_losses_are_said() {
+    let _one = alone();
+    let d = Folder::new("both");
+    let every = details(&upright(cameras().remove(1)));
+    let to = d.0.join("to");
+    let mut both = 0;
+    for of in [(true, 16, "png"), (true, 32, "tif"), (true, 8, "png")] {
+        let (from, bare) = (d.0.join("a"), d.0.join("bare"));
+        fs::write(&from, deep(60, 40, of, &every)).unwrap();
+        fs::write(&bare, deep(60, 40, of, &Meta::NONE)).unwrap();
+        for row in extra::TABLE.iter().filter(|r| extra::ready(r.key)) {
+            let what = format!("{of:?} as {}", row.key);
+            let lost = |from: &Path, remove| save(from, PLENTY, &request(row.key, remove), &to).unwrap_or_else(|e| panic!("{what}: {e:?}")).lost;
+            let picture = lost(&bare, NOTHING);
+            assert_eq!(lost(&from, ALL), picture, "{what}");
+            let (exif, xmp, iptc) = match row.key {
+                "jpeg" | "png" | "tiff" | "jp2" | "jxr" | "webp" | "avif" | "heic" | "jxl" | "psd" => (false, false, false),
+                "gif" => (true, false, false),
+                _ => (true, true, true),
+            };
+            let gone = Blocks { exif, xmp, iptc };
+            let name = formats::save(row.key).unwrap().name();
+            let want: Vec<Lost> = picture.iter().copied().chain(gone.any().then_some(Lost::Details(gone, Why::NoPlace, name))).collect();
+            for remove in [NOTHING, LOCATION] {
+                assert_eq!(lost(&from, remove), want, "{what}");
+            }
+            let mut words: Vec<String> = want.iter().map(Lost::words).collect();
+            words.dedup();
+            assert_eq!(words.len(), want.len(), "{what}");
+            both += usize::from(gone.any() && !picture.is_empty());
+        }
+    }
+    println!("{both} pairs lose something of both");
+    assert!(both > 20);
+}
+
+/// Over the source, turned upright on the way; with a cancel; and with too little memory for
+/// more than 8-bit RGB: then that is lost, and nothing of the details.
+#[test]
+fn over_itself_cancelled_and_without_the_memory() {
+    let _one = alone();
+    let d = Folder::new("itself");
+    for of in [(true, 8, "png"), (true, 16, "png"), (true, 16, "tif"), (true, 32, "tif")] {
+        let from = d.0.join(format!("a.{}", of.2));
+        let key = if of.2 == "png" { "png" } else { "tiff" };
+        let every = details(&cameras()[0]);
+        fs::write(&from, deep(300, 220, of, &every)).unwrap();
+        let (says, was) = (of_file(&from), all_of(&from).unwrap());
+        assert_eq!((was.width, was.height), (220, 300), "{of:?}");
+        for time in 0..3 {
+            let before = fs::read(&from).unwrap();
+            let saved = save(&from, PLENTY, &request(key, NOTHING), &from).unwrap();
+            assert_eq!((saved.phases.road, saved.lost), (Road::Rich, vec![]), "{of:?}");
+            same(key, &of_file(&from), &wanted(key, &says, 220, 300, NOTHING, saved.ppi), &format!("{of:?}"));
+            assert!(all_of(&from).unwrap() == was, "{of:?}: other pixels");
+            // (A PNG has pixels a metre, whole ones: the same from the second time on.)
+            assert!(time < 2 || fs::read(&from).unwrap() == before, "{of:?}: another file the third time");
+        }
+        let before = fs::read(&from).unwrap();
+        let stopped = export::save(&Arc::new(Store::open(&from, Budget { ram: PLENTY, workers: 4 }).unwrap()), &request(key, NOTHING), &from, &AtomicI32::new(1));
+        assert!(matches!(stopped, Err(Refusal::Cancelled)), "{of:?}: {stopped:?}");
+        assert!(fs::read(&from).unwrap() == before, "{of:?}");
+
+        // A frame of the plain road takes 4.5 MB, this one's reader 12 besides the picture.
+        fs::write(&from, deep(1500, 1000, of, &every)).unwrap();
+        let before = fs::read(&from).unwrap();
+        let little = Request { ram: Some(18 << 20), all_or_none: true, ..request(key, NOTHING) };
+        let refused = save(&from, PLENTY, &little, &from);
+        assert!(matches!(&refused, Err(Refusal::Words(e)) if e.kind == ErrorKind::Memory), "{of:?}: {refused:?}");
+        assert!(fs::read(&from).unwrap() == before, "{of:?}");
+        let saved = save(&from, PLENTY, &Request { all_or_none: false, ..little }, &from).unwrap();
+        let bits = (of.1 > 8).then_some(Lost::Bits(of.1));
+        assert_eq!((saved.phases.road == Road::Rich, saved.lost), (false, Vec::from_iter(bits.into_iter().chain([Lost::Transparency]))), "{of:?}");
+        same(key, &of_file(&from), &wanted(key, &says, 1000, 1500, NOTHING, saved.ppi), &format!("{of:?}, little memory"));
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1, "{of:?}: something is left beside it");
+        fs::remove_file(&from).unwrap();
+    }
+}
+
+/// `another_picture_in_the_file_by_then` for these: the picture that is saved is the one that is
+/// shown, with 8 bits, and it is said that the other's details aren't in it. One that isn't loaded
+/// yet is refused, in words.
+#[test]
+fn another_deep_picture_in_the_file_by_then() {
+    let _one = alone();
+    let d = Folder::new("another-deep");
+    let (to, mut refused) = (d.0.join("to"), 0);
+    let mut other = details(&upright(cameras().remove(0)));
+    let named = |b: Vec<u8>| Some(String::from_utf8(b).unwrap().replace("Br&#xFC;cke", "Brought by another").into_bytes());
+    other.xmp = other.xmp.and_then(named);
+    for of in DEEP {
+        let from = d.0.join(format!("a.{}", of.2));
+        let (first, other) = (deep(300, 220, of, &details(&upright(cameras().remove(1)))), deep(310, 190, of, &other));
+        assert!(found_in(&other, b"Brought by another") || of.2 == "png");
+        for (what, loaded) in [("the same", true), ("another", true), ("gone", true), ("another", false)] {
+            fs::write(&from, &first).unwrap();
+            let shown = pixels(&from);
+            for key in ["png", "tiff", "gif", "tga", "ico"] {
+                let what = format!("{of:?}, {what}, loaded {loaded}, as {key}");
+                fs::write(&from, &first).unwrap();
+                let store = Arc::new(Store::open(&from, Budget { ram: PLENTY, workers: 4 }).unwrap());
+                let frame = store.frame().unwrap();
+                if loaded {
+                    store.load(&frame).unwrap();
+                }
+                let done = match what.contains("another") {
+                    true => fs::write(&from, &other),
+                    false if what.contains("gone") => fs::remove_file(&from),
+                    false => Ok(()),
+                };
+                let _ = fs::remove_file(&to);
+                if done.is_err() {
+                    // (Windows lets nobody write to a file that is mapped.)
+                    assert!(cfg!(windows) && !loaded, "{what}: {done:?}");
+                    continue;
+                }
+                let saved = if loaded { export::export(&store, &frame, &request(key, NOTHING), &to, &NEVER) } else { export::save(&store, &request(key, NOTHING), &to, &NEVER) };
+                if !loaded {
+                    // (What has no more than 8-bit RGB for this format is read once: the plain road.)
+                    if of.0 || matches!(key, "png" | "tiff") {
+                        assert!(matches!(&saved, Err(Refusal::Load(e)) if e.reason == messages::CHANGED_MEANWHILE), "{what}: {saved:?}");
+                        assert!(!to.exists(), "{what}");
+                        refused += 1;
+                    }
+                    let _ = fs::remove_file(&to);
+                    continue;
+                }
+                let saved = saved.unwrap();
+                let there = what.contains("the same");
+                assert_eq!(saved.lost.contains(&Lost::Source), !there, "{what}: {:?}", saved.lost);
+                assert_eq!(saved.lost.iter().any(|l| matches!(l, Lost::Details(..))), there && !matches!(key, "png" | "tiff"), "{what}: {:?}", saved.lost);
+                assert!(!found_in(&fs::read(&to).unwrap(), b"Brought by another"), "{what}");
+                assert!(there || of_file(&to).xmp.is_none(), "{what}");
+                // (With all its bits it is rounded to 8 in another way, or has a mask.)
+                assert!(there || matches!(key, "ico" | "gif") || pixels(&to) == shown, "{what}: other pixels");
+                assert!(there || saved.phases.road != Road::Rich, "{what}");
+            }
+        }
+        let _ = fs::remove_file(&from);
+    }
+    println!("{refused} refused");
+    assert!(refused > 10);
+}
+
 /// Changed at random: every save succeeds, the file opens and has the picture.
 #[test]
 fn damaged_details_never_stop_a_save() {
+    damaged("damaged", &KEEPERS, |_, meta| photo(60, 40, meta), false);
+}
+
+/// The same for pictures with more than 8-bit RGB, in every format that takes it.
+#[test]
+fn damaged_details_never_stop_a_deep_save() {
+    let keys = ["png", "tiff", "png", "tiff", "gif", "tga", "qoi", "pam", "ico"];
+    damaged("damaged-deep", &keys, |i, meta| deep(60, 40, [DEEP[0], DEEP[2], DEEP[3], DEEP[5], DEEP[7]][i / 7 % 5], meta), true);
+}
+
+fn damaged(tag: &str, keys: &[&str], make: fn(usize, &Meta) -> Vec<u8>, rich: bool) {
     let _one = alone();
-    let d = Folder::new("damaged");
+    let d = Folder::new(tag);
     let cameras = cameras();
     let next = AtomicUsize::new(0);
     let counts = Mutex::new(BTreeMap::<String, usize>::new());
@@ -578,12 +944,13 @@ fn damaged_details_never_stop_a_save() {
                             block.resize(8, 0);
                         }
                     }
-                    fs::write(&from, photo(60, 40, &meta)).unwrap();
-                    let key = KEEPERS[(i / 6) % KEEPERS.len()];
+                    fs::write(&from, make(i, &meta)).unwrap();
+                    let key = keys[(i / 6) % keys.len()];
                     let remove = [NOTHING, NOTHING, LOCATION][(i / 48) % 3];
                     let saved = save(&from, PLENTY, &request(key, remove), &to).unwrap_or_else(|e| panic!("{i}, {key}: {e:?}"));
+                    assert_eq!(saved.phases.road == Road::Rich, rich, "{i}, {key}");
                     let (w, h, _) = pixels(&to);
-                    assert!((w, h) == (60, 40) || (w, h) == (40, 60), "{i}, {key}");
+                    assert!((w, h) == (60, 40) || (w, h) == (40, 60) || key == "ico", "{i}, {key}: {w} x {h}");
                     let mut counts = counts.lock().unwrap();
                     for lost in &saved.lost {
                         *counts.entry(format!("{lost:?}")).or_insert(0) += 1;
@@ -599,21 +966,23 @@ fn damaged_details_never_stop_a_save() {
     assert!(counts.iter().filter(|c| c.0.contains("Damaged")).map(|c| c.1).sum::<usize>() > 100);
 }
 
-/// Blocks near the most that is taken along: the time and memory of a save.
+/// Blocks near the most that is taken along: the time and memory of a save. What is
+/// longer than that is left out, on either road, and that is said.
 #[test]
 fn the_largest_blocks() {
     let _one = alone();
     let d = Folder::new("largest");
-    let (from, to, bare) = (d.0.join("from.tif"), d.0.join("to"), d.0.join("bare.tif"));
+    let (from, to, bare, rich) = (d.0.join("from.tif"), d.0.join("to"), d.0.join("bare.tif"), d.0.join("rich.tif"));
     fs::write(d.0.join("a.jpg"), photo(60, 40, &Meta::NONE)).unwrap();
     save(&d.0.join("a.jpg"), PLENTY, &request("tiff", NOTHING), &bare).unwrap();
+    fs::write(&rich, deep(60, 40, (true, 16, "tif"), &Meta::NONE)).unwrap();
     let long = |n: usize| {
         let more: String = (0..n / 1_000_000).map(|i| format!("<m:p{i}>{}</m:p{i}>\n   ", "x".repeat(1_000_000))).collect();
         packet().replacen("<tiff:ImageLength>", &format!("{more}<tiff:ImageLength>"), 1).replacen("xmlns:q=", "xmlns:m=\"http://example.com/m/\" xmlns:q=", 1)
     };
     // As a TIFF of its own holds them: entries behind the picture.
-    let with = |xmp: Vec<u8>, more: usize| {
-        let mut file = fs::read(&bare).unwrap();
+    let with = |bare: &Path, xmp: Vec<u8>, more: usize| {
+        let mut file = fs::read(bare).unwrap();
         let at = u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize;
         let n = u16::from_le_bytes(file[at..at + 2].try_into().unwrap()) as usize;
         let mut entries: Vec<[u8; 12]> = file[at + 2..at + 2 + 12 * n].chunks(12).map(|c| c.try_into().unwrap()).collect();
@@ -636,8 +1005,18 @@ fn the_largest_blocks() {
         file[4..8].copy_from_slice(&ifd.to_le_bytes());
         file
     };
-    for (what, xmp, text) in [("30 MB of XMP", 30, 0), ("20 MB of each", 20, 20 << 20), ("30 MB of each", 30, 30 << 20)] {
-        fs::write(&from, with(long(xmp * 1_000_000).into_bytes(), text)).unwrap();
+    let all = [
+        ("30 MB of XMP", 30, 0, &bare),
+        ("20 MB of each", 20, 20 << 20, &bare),
+        ("30 MB of each", 30, 30 << 20, &bare),
+        ("34 MB of XMP", 34, 0, &bare),
+        ("34 MB of text", 0, 34 << 20, &bare),
+        ("34 MB of XMP, 16 bits", 34, 0, &rich),
+        ("34 MB of text, 16 bits", 0, 34 << 20, &rich),
+    ];
+    for (what, xmp, text, bare) in all {
+        fs::write(&from, with(bare, long(xmp * 1_000_000).into_bytes(), text)).unwrap();
+        let over = Blocks { exif: text > MAX_BLOCK, xmp: xmp > 33, iptc: false };
         for key in KEEPERS.iter().chain(&["bmp"]) {
             let store = Arc::new(Store::open_to_save(&from, Budget { ram: PLENTY, workers: 4 }, How::default()).unwrap());
             LARGEST.store(0, Ordering::Relaxed);
@@ -652,6 +1031,17 @@ fn the_largest_blocks() {
             assert!(most <= 4 * (MAX_BLOCK >> 20) + 40, "{what}, {key}: {most} MB");
             assert!(ms < 3000.0, "{what}, {key}: {ms} ms");
             assert_eq!(pixels(&to).0, if *key == "ico" { 256 } else { 60 });
+            if over.any() {
+                let said = |why| {
+                    let of = |l: &Lost| if let Lost::Details(blocks, w, _) = l { (*w == why).then_some(*blocks) } else { None };
+                    saved.lost.iter().find_map(of).unwrap_or_default()
+                };
+                let homeless = Blocks { exif: matches!(*key, "gif" | "bmp"), xmp: *key == "bmp", iptc: false };
+                assert_eq!(said(Why::NoRoom), over.without(homeless), "{what}, {key}: {:?}", saved.lost);
+                assert!(!over.without(said(Why::NoRoom)).without(said(Why::NoPlace)).any(), "{what}, {key}: {:?}", saved.lost);
+                assert_eq!(saved.lost.iter().filter(|l| matches!(l, Lost::Details(..))).count(), usize::from(said(Why::NoRoom).any()) + usize::from(said(Why::NoPlace).any()));
+                assert!(of_file(&to).xmp.is_none_or(|x| !over.xmp && x.len() < 10_000), "{what}, {key}");
+            }
         }
     }
 }
@@ -663,7 +1053,7 @@ fn a_saved_picture_opens_as_its_kind() {
     let d = Folder::new("kinds");
     let (from, to) = (d.0.join("from.jpg"), d.0.join("to"));
     fs::write(&from, photo(300, 200, &details(&cameras()[2]))).unwrap();
-    for (key, kind) in [("jpeg", Kind::Jpeg), ("png", Kind::Png), ("tiff", Kind::Tiff), ("jxl", Kind::JpegXl), ("jp2", Kind::Jpeg2k), ("gif", Kind::Gif), ("webp", Kind::Webp), ("avif", Kind::Avif)] {
+    for (key, kind) in [("jpeg", Kind::Jpeg), ("png", Kind::Png), ("tiff", Kind::Tiff), ("jxl", Kind::JpegXl), ("jp2", Kind::Jpeg2k), ("jxr", Kind::JpegXr), ("gif", Kind::Gif), ("webp", Kind::Webp), ("avif", Kind::Avif)] {
         for lossless in [false, true].into_iter().filter(|l| !l || formats::save(key).unwrap().lossless) {
             let saved = save(&from, PLENTY, &Request { lossless, ..request(key, NOTHING) }, &to).unwrap();
             assert_eq!(saved.phases.road, Road::Memory);

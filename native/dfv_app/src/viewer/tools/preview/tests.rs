@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use dfv_engine::export::colour_plan::{srgb_profile_bytes, Colour};
 use dfv_engine::export::formats::save;
-use dfv_engine::export::{Lost, Phases, Saved};
+use dfv_engine::export::{Lost, Phases, Road, Saved};
 use dfv_engine::{Budget, Frame, Store};
 
 use super::super::cropbox::CropBox;
@@ -777,9 +777,15 @@ impl Case {
     }
 }
 
-/// The panel offers it. (WebP's writer is still to come: P5-10.)
+/// The panel offers it, and what was written can be read back. (The readers of some
+/// of the rarer formats are still to come: P6-F1.)
 fn can(case: &Case) -> bool {
-    offered().iter().any(|f| f.key == case.key)
+    let read = |f: &str| dfv_engine::kinds::KINDS.iter().any(|k| k.ready() && k.saves.contains(&f));
+    offered().iter().any(|f| f.key == case.key) && (read(case.key) || case.key == "pdf")
+}
+
+fn icon(case: &Case) -> bool {
+    matches!(case.key, "ico" | "cur" | "icns")
 }
 
 /// What `convert` is told for the export that the panel stands for, and its size.
@@ -846,14 +852,15 @@ fn it_shows_what_convert_writes() {
         assert!(after == rgb, "{options}: other pixels, {:.3} apart", apart(&after, &rgb));
         let text = p.window().unwrap().borrow().look.text.clone();
         let exact = format(case.key).quality == 0 || case.lossless;
-        // (A GIF has 256 colours, a PGM none.)
-        if exact && !matches!(case.key, "gif" | "pgm") {
+        // (A GIF has 256 colours, a PGM none, ...)
+        if exact && !make::LESS.contains(&case.key) {
             assert!(before == after, "{options}");
             assert!(text.contains("nothing") && text.contains("is lost"), "{text}");
         }
-        assert!(case.key == "ico" || w * h == out.0 * out.1 && text.contains(&format!(" for {} (encoded in ", words::pixels(w, h))), "{text}");
+        assert!(icon(case) || w * h == out.0 * out.1 && text.contains(&format!(" for {} (encoded in ", words::pixels(w, h))), "{text}");
         // (One without a place for a profile has all in sRGB.)
-        assert!(text.contains("Colour: ") || !case.srgb || case.key == "ico", "{text}");
+        assert!(text.contains("Colour: ") || !case.srgb || icon(case), "{text}");
+        assert!(!icon(case) || text.contains(&words::pixels(w, h)), "{text}");
         let bytes = std::fs::metadata(&file).unwrap().len() as f64;
         assert!(text.starts_with(&format!("Saved file: {}", words::bytes(bytes))), "{options}: {bytes}, {text}");
         std::fs::remove_file(&file).unwrap();
@@ -1107,12 +1114,65 @@ fn the_file_is_cut_short_meanwhile() {
 #[test]
 fn it_says_what_is_lost() {
     let choice = Choice { format: format("png"), quality: 90, lossless: false };
-    let told = |most: u8| {
+    let of = |most: u8, saved: &Saved| {
         let off = compared(&whole_view(&[0; 30], (10, 1)), &[most; 30], Before::Nothing, &AtomicI32::new(0)).unwrap().off;
-        describe(&choice, (9, 9), None, &Saved { lost: vec![Lost::Bits(16)], ..saved(9, 0.1) }, &off, None)
+        describe(&choice, (9, 9), None, saved, &off, None)
     };
+    let told = |most: u8| of(most, &Saved { lost: vec![Lost::Bits(16)], ..saved(9, 0.1) });
     assert!(told(0).ends_with("Every pixel is exactly as it was before encoding.  The 16-bit original is saved with 8 bits per channel."), "{}", told(0));
     assert!(told(3).ends_with("changed.  The 16-bit original is saved with 8 bits per channel."), "{}", told(3));
+    // One that the export has all of.
+    let mut whole = saved(9, 0.1);
+    whole.phases.road = Road::Rich;
+    let text = of(0, &whole);
+    assert!(text.ends_with("nothing is lost."), "{text}");
+}
+
+/// A picture of 16 bits that can be seen through: the preview is `convert`'s file with
+/// all of that, whole, cropped and turned.
+#[test]
+fn it_shows_what_convert_writes_of_a_rich_picture() {
+    use dfv_engine::rich::{Picture, Samples};
+    let (w, h) = (1200u32, 800u32);
+    let values = (0..w as usize * h as usize).flat_map(|i| {
+        let (x, y) = (i as u32 % w, i as u32 / w);
+        [x * 50, y * 80, (x + y) * 31, if (x / 90 + y / 70) % 3 == 0 { x * 54 } else { 65_535 }].map(|v| v as u16)
+    });
+    let dir = Folder::new("rich-source");
+    let file = dir.0.join("deep.png");
+    let picture = Picture { width: w, height: h, alpha: true, samples: Samples::U16(values.collect()) };
+    dfv_engine::export::png::write_rich(&file, &picture, [0, 0, w, h], Some(&adobe_rgb()), 300.0, 4, &AtomicI32::new(0)).unwrap();
+    let p = program_with("rich", std::fs::read(&file).unwrap(), boxes);
+    let (some, turned) = (Some(([610.5, 390.25, 501.0, 333.0], 0.0, 100.0)), Some(([600.0, 400.0, 420.0, 310.0], 12.5, 100.0)));
+    let mut cases = Vec::new();
+    for (key, quality) in [("png", 0), ("tiff", 0), ("tga", 0), ("gif", 0), ("jpeg", 90)] {
+        cases.extend([None, some, turned].map(|crop| Case { key, quality, crop, ..WHOLE }));
+    }
+    cases.retain(can);
+    for case in &cases {
+        case.set(&mut p.s.borrow_mut(), (w, h));
+        let (options, out) = options(&p.s.borrow(), (w, h));
+        p.preview();
+        assert_eq!(p.boxes(), [""; 0], "{options}");
+        let to = p.path(&format!("x{}", format(case.key).ext));
+        convert(&p.path("a.png"), &to, &options);
+        let ((w, h), rgb) = picture_of(&p.dir, &to, out);
+        let [before, after] = p.seen();
+        assert_eq!(p.size(), (w, h), "{options}");
+        assert!(after == rgb, "{options}: other pixels, {:.3} apart", apart(&after, &rgb));
+        let text = p.window().unwrap().borrow().look.text.clone();
+        println!("{options}: {text}");
+        let bytes = std::fs::metadata(&to).unwrap().len() as f64;
+        assert!(text.starts_with(&format!("Saved file: {}", words::bytes(bytes))), "{options}: {bytes}, {text}");
+        if matches!(case.key, "png" | "tiff" | "tga") {
+            assert!(before == after && text.contains("very pixel is exactly as"), "{options}: {text}");
+        }
+        assert_eq!(text.contains("The 16-bit original is saved with 8 bits per channel."), matches!(case.key, "tga" | "gif" | "jpeg"), "{text}");
+        assert_eq!(text.contains("Transparency is not kept"), case.key == "jpeg", "{text}");
+        std::fs::remove_file(&to).unwrap();
+    }
+    assert!(cases.len() >= 12);
+    p.end();
 }
 
 // -------------------------------------------------------------- as a user goes on

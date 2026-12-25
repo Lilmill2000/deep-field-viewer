@@ -274,7 +274,6 @@ fn the_huge_claim_is_damaged_before_any_allocation() {
     for budget in [PLENTY, Budget { ram: 1, workers: 1 }] {
         let err = Store::open(&path, budget).err().unwrap();
         assert_eq!(err.kind, ErrorKind::Damaged);
-        assert!(!err.needs_fallback);
         assert_eq!(err.reason, messages::png_size_claim(20_000, 20_000));
         assert!(err.reason.contains("20,000 x 20,000 px"));
         assert_eq!(Some(err.reason.as_str()), e.at("error").str());
@@ -395,7 +394,7 @@ fn chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
 }
 
 #[test]
-fn a_png_dfv_core_cant_start_on_is_left_for_later() {
+fn a_png_dfv_core_cant_start_on_is_damaged() {
     let tmp = scratch("start");
     // Pixel data that is not a zlib stream: no row can be read.
     let mut f = b"\x89PNG\r\n\x1a\n".to_vec();
@@ -407,7 +406,7 @@ fn a_png_dfv_core_cant_start_on_is_left_for_later() {
     let store = Store::open(&path, PLENTY).unwrap();
     let e = store.load_frame().err().unwrap();
     assert_eq!(e.kind, ErrorKind::Damaged);
-    assert!(e.needs_fallback);
+    assert!(e.final_);
     assert!(e.reason.starts_with("This PNG file"), "{}", e.reason);
     // A header dfv_core makes no sense of (colour type 5): at open.
     let mut f = b"\x89PNG\r\n\x1a\n".to_vec();
@@ -417,7 +416,7 @@ fn a_png_dfv_core_cant_start_on_is_left_for_later() {
     let path = tmp.join("bad_header.png");
     fs::write(&path, &f).unwrap();
     let e = Store::open(&path, PLENTY).err().unwrap();
-    assert_eq!((e.kind, e.needs_fallback), (ErrorKind::Damaged, true));
+    assert_eq!((e.kind, e.final_), (ErrorKind::Damaged, true));
     assert_eq!(e.reason, messages::PNG_BAD_HEADER);
     let _ = fs::remove_dir_all(&tmp);
 }

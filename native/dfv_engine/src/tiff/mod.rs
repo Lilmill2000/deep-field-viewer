@@ -16,9 +16,9 @@
 //!   (`whole.rs`) when libvips can't take it (`_vips_ok` false), as Python's
 //!   planner order has it (`_plan_vips` comes first).
 //!
-//! Anything else (what libvips reads in Python, ...)
-//! gives an error with `needs_fallback`, after the facts and the incomplete
-//! check have been read as Python reads them (design §5.3, "Order matters").
+//! Anything else is refused in words that are final, after the facts and the
+//! incomplete check have been read as Python reads them (design §5.3, "Order
+//! matters").
 
 pub mod ifd;
 pub mod inside;
@@ -47,6 +47,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::budget::{Budget, LevelPlan};
+use crate::colour::adobe_rgb;
 use crate::error::Error;
 use crate::first_look::{open_failed, read_failed};
 use crate::how;
@@ -136,7 +137,7 @@ enum PageError {
     NoPage(u32),
     /// The file can't be read as a TIFF at all: no reader would do better.
     Structure(String),
-    /// A variant left for a later reader.
+    /// A variant that isn't read here.
     Later(String),
     /// A tag's data lies past the end of the file (design §5.3).
     Past(u128),
@@ -282,12 +283,17 @@ fn read_page(src: &dyn Source, page: u32, within: Duration) -> Result<(Ifd, Page
     let mut counts = pick([325, 279, 514], "data byte counts")?;
     if let (true, Some(bits)) = (counts.is_empty(), bits) {
         // tifffile puts the whole picture's size there: one piece. (Its rows end at whole
-        // bytes; tifffile has nothing at all for fewer than 8 bits. And what is compressed
-        // goes on to the end of the file at most.)
+        // bytes; tifffile has nothing at all for fewer than 8 bits.)
         let row = (width as u128).saturating_mul(spp as u128).saturating_mul(bits as u128).div_ceil(8);
         let size = [height, imagedepth].iter().fold(row, |a, &b| a.saturating_mul(b as u128)).min(u64::MAX as u128) as u64;
         let rest = src.size().saturating_sub(offsets.first().copied().unwrap_or(0));
-        counts = vec![if compression == 1 { size } else { size.min(rest) }];
+        counts = vec![match offsets[..] {
+            // How much a packed one takes nobody knows: up to the file's end, as
+            // libtiff has it (what is past the picture's rows isn't looked at).
+            [_] if compression != 1 && rest > 0 => rest,
+            _ if compression != 1 => size.min(rest),
+            _ => size,
+        }];
     }
     let extrasamples = match list(&ifd, src, 338)? {
         None => Vec::new(),
@@ -382,6 +388,9 @@ fn read_page(src: &dyn Source, page: u32, within: Duration) -> Result<(Ifd, Page
         differences = inside::jpeg_2000(compression) && (photometric == 6 || compression == 33003);
         photometric = 2;
     }
+    // (Cameras write no profile when they are set to Adobe RGB: P6-C1.)
+    let by_exif = matches!(photometric, 2 | 6) && !ifd.has(34675) && adobe_rgb::said_in(src, &ifd) == Some(true);
+    let icc = if by_exif { Some(adobe_rgb::PROFILE.to_vec()) } else { icc };
     let page = Page {
         width,
         height,
@@ -487,10 +496,9 @@ fn facts(p: &Page) -> Facts {
 
 // -- Plans --------------------------------------------------------------------------------
 
-/// A TIFF left for a later reader (1.7's libvips, or what is not ported):
-/// `_unreadable(kind)` with the reason, marked `needs_fallback`.
+/// A TIFF that no reader here takes: `_unreadable(kind)` with the reason, final.
 fn later(kind: Kind, why: &str) -> Error {
-    Error::unreadable(messages::unreadable_kind(kind.display_name()), [format!("dfv_engine: {why}")]).fallback()
+    Error::unreadable(messages::unreadable_kind(kind.display_name()), [format!("dfv_engine: {why}")]).final_()
 }
 
 /// Why `_tiff_plan` gave no plan.
@@ -498,10 +506,18 @@ enum NoPlan {
     /// Python's `_tiff_plan` returns None (or raises, not Damaged): libvips
     /// comes next, or the whole-TIFF reader when libvips can't take it.
     Python(String),
-    /// A layout or type the engine does not read yet.
+    /// A layout or type that `_tiff_plan`'s reader here doesn't follow: as
+    /// `Python` (P5-9).
     Later(String),
     /// An error no reader would do better on (Damaged, memory).
     Error(Error),
+}
+
+/// The profile that the header of the TIFF `file` gives for its first page (`Header::icc`).
+pub(crate) fn profile_of(file: &Path) -> Option<Vec<u8>> {
+    let fh = File::open(file).ok()?;
+    let size = fh.metadata().ok()?.len();
+    read_page(&FileSource { file: fh, size }, 0, Duration::ZERO).ok()?.1.icc
 }
 
 /// `_plan_tiff` (imaging.py:927-947), `_tiff_plan` (:949-1039) and, for
@@ -539,13 +555,15 @@ pub(crate) fn plan_tiff(path: &Path, kind: Kind, budget: Budget) -> Result<Optio
     header.bits = bits.min(u8::MAX as u64) as u8;
     header.icc = p.icc.clone();
     header.ppi = p.ppi;
-    // ... then the incomplete check, before anything decides the file is for a later reader.
+    // ... then the incomplete check, before anything decides that the file is not for this reader.
     let end = data_end(&p);
     if end > size as u128 {
         return Err(Error::damaged(messages::incomplete("TIFF", size, end)));
     }
     let f = facts(&p);
     header.grey = f.colours == 1 && p.photometric != 3;
+    header.alpha = f.alpha.is_some();
+    header.more = rich::more(&src, &ifd, &p);
     let (w, h) = (p.width, p.height);
     if w == 0 && h == 0 && first_is_jpeg(&src, &p) {
         // tifffile takes the size from the JPEG data then (camera RAWs).
@@ -575,29 +593,41 @@ pub(crate) fn plan_tiff(path: &Path, kind: Kind, budget: Budget) -> Result<Optio
     match tiff_plan(&src, &ifd, &p, &f, &mut header, budget, Roads::default()) {
         Ok(plan) => Ok(Some((header, plan))),
         Err(NoPlan::Error(e)) => Err(e),
-        Err(NoPlan::Later(why)) => Err(later(kind, &why)),
-        Err(NoPlan::Python(why)) => {
+        Err(NoPlan::Python(why) | NoPlan::Later(why)) => {
             let mut refused = None;
             if f.vips_ok {
                 // Python's next reader is libvips (`_plan_vips`); when it
-                // refuses the header, the whole-TIFF read.
+                // refuses the header, or a page isn't followed there, the
+                // whole-TIFF read.
                 match vips::plan(&src, &ifd, &p, &whole_header, budget) {
                     Ok(planned) => return Ok(Some(planned)),
                     Err(vips::Refused::Error(e)) => return Err(e),
-                    Err(vips::Refused::Later(w)) => return Err(later(kind, &format!("{why}, and libvips reads it ({w})"))),
-                    Err(vips::Refused::Header(w)) => refused = Some(w),
+                    Err(vips::Refused::Later(w) | vips::Refused::Header(w)) => refused = Some(w),
                 }
             }
             match whole::plan_whole(&src, &ifd, &p, &whole_header, budget) {
                 Ok(planned) => Ok(Some(planned)),
                 Err(whole::Refused::Error(e)) => Err(e),
-                Err(whole::Refused::Later(why) | whole::Refused::Fails(why)) => match refused {
-                    Some(w) => Err(later(kind, &format!("libvips refuses it ({w}), and {why}"))),
-                    None => Err(later(kind, &why)),
+                Err(whole::Refused::Later(other) | whole::Refused::Fails(other)) => match refused {
+                    Some(w) => Err(later(kind, &format!("{w}, and {other}"))),
+                    None if other == why => Err(later(kind, &why)),
+                    None => Err(later(kind, &format!("{why}, and {other}"))),
                 },
             }
         }
     }
+}
+
+/// `work` on `n` threads of its own that share what there is to do, or on as many
+/// as the system gives: one that is out of memory may refuse a thread, and then
+/// the others do its part, at the last this one.
+fn on_threads(n: usize, work: impl Fn() + Sync) {
+    std::thread::scope(|scope| {
+        let start = |_: &usize| std::thread::Builder::new().spawn_scoped(scope, &work).is_ok();
+        if (0..n).take_while(start).count() == 0 {
+            work();
+        }
+    })
 }
 
 /// What a strip or a tile unpacks to, in bytes: as the file has it, and its
@@ -691,7 +721,7 @@ fn depth_words(bits: u64, dt: Dtype) -> String {
     }
 }
 
-/// How the pieces of a page are decoded, or why they can't be here yet.
+/// How the pieces of a page are decoded, or why they can't be here.
 fn spec_for(p: &Page, dt: Dtype, bits: u64, spp: usize) -> Result<Spec, String> {
     if dt.num == Num::Other {
         return Err("its samples are complex numbers".into());
@@ -716,7 +746,7 @@ fn spec_for(p: &Page, dt: Dtype, bits: u64, spp: usize) -> Result<Spec, String> 
         });
     }
     let Some(codec) = Codec::from_tiff(p.compression) else {
-        return Err(format!("compression {} ({}) is not read yet", p.compression, compression_name(p.compression)));
+        return Err(format!("compression {} ({}) is not read here", p.compression, compression_name(p.compression)));
     };
     if p.subsampled() {
         // tifffile: "chroma subsampling not supported without JPEG compression"
@@ -728,7 +758,7 @@ fn spec_for(p: &Page, dt: Dtype, bits: u64, spp: usize) -> Result<Spec, String> 
         // libvips writes them.)
         1 | 2 => {}
         3 if dt.num == Num::F => {}
-        n => return Err(format!("predictor {n} on {bits}-bit samples is not read yet")),
+        n => return Err(format!("predictor {n} on {bits}-bit samples is not read here")),
     }
     Ok(Spec {
         codec,
@@ -849,7 +879,7 @@ fn tiff_plan(src: &FileSource, ifd: &Ifd, p: &Page, f: &Facts, header: &mut Head
             look_at(h.div_ceil(step) as u128 * w.div_ceil(step) as u128 * f.colours as u128 * STRETCHED, scratch, BAND)?;
             let sample = raw_sample(src, offset, w, h, spp, &scale, p.little, budget.workers)
                 .map_err(|e| NoPlan::Later(format!("its pixels can't be sampled ({})", e.reason)))?;
-            Some(scale.stretch(&sample, budget.workers).map_err(NoPlan::Error)?)
+            Some(rich::known(header, scale.stretch(&sample, budget.workers).map_err(NoPlan::Error)?, dt))
         } else {
             None
         };
@@ -968,7 +998,9 @@ fn tiff_plan(src: &FileSource, ifd: &Ifd, p: &Page, f: &Facts, header: &mut Head
     pieces.dictionaries(budget, 3).map_err(NoPlan::Error)?;
     header.band_h = band_h as u32;
     header.how = format!("{depth}{} TIFF", compression_name(p.compression));
-    let colour = if wide { tall::Colour::Stretched(scale, Box::new(move |s| converts(Some(s)))) } else { tall::Colour::Known(converts(None)) };
+    let icc = p.icc.clone();
+    let told = move |s| converts(Some(tone::as_told(s, dt, alpha.is_some(), icc.as_deref())));
+    let colour = if wide { tall::Colour::Stretched(scale, Box::new(told)) } else { tall::Colour::Known(converts(None)) };
     let first_fails = |words: String| match &words[..] {
         jpeg::NO_ROOM => NoPlan::Error(Error::memory(messages::NO_MEMORY_TO_READ)),
         _ => NoPlan::Python(format!("its first piece can't be decoded ({words})")),
@@ -1003,7 +1035,7 @@ fn tiff_plan(src: &FileSource, ifd: &Ifd, p: &Page, f: &Facts, header: &mut Head
                 let workers = sampling(scratch).min(take.of.len().max(1) as u128);
                 look_at(scratch * workers + 2_000_000 * STRETCHED, scratch, BAND)?;
                 let sample = pieces.sample(&scale, Some(&take), workers as usize).map_err(not_sampled)?;
-                by(scale.stretch(&sample, budget.workers).map_err(NoPlan::Error)?)
+                by(rich::known(header, scale.stretch(&sample, budget.workers).map_err(NoPlan::Error)?, dt))
             }
         };
         let fill = tall::InTurn::new(pieces, convert);
@@ -1051,7 +1083,7 @@ fn tiff_plan(src: &FileSource, ifd: &Ifd, p: &Page, f: &Facts, header: &mut Head
     look_at(if wide { own * workers } else { own } + samples, scratch, band_h as u32)?;
     let stretch = if wide {
         let sample = pieces.sample(&scale, None, workers as usize).map_err(not_sampled)?;
-        Some(scale.stretch(&sample, budget.workers).map_err(NoPlan::Error)?)
+        Some(rich::known(header, scale.stretch(&sample, budget.workers).map_err(NoPlan::Error)?, dt))
     } else {
         None
     };
@@ -1562,7 +1594,7 @@ impl Told {
 }
 
 impl Pieces {
-    /// Whether the file has nothing for piece `i` (`Convert::nothing`). A sparse file
+    /// Whether the file has nothing for piece `i` (`blank`). A sparse file
     /// has no place for it either; a strip with a place and no length is lost.
     fn left_out(&self, i: usize) -> bool {
         let none = self.counts[i] == 0;
@@ -1570,6 +1602,11 @@ impl Pieces {
             self.told.short();
         }
         none
+    }
+
+    /// What the piece `i` that isn't there shows.
+    fn blank(&self, i: usize, convert: &Convert) -> u8 {
+        convert.nothing(self.offsets[i] != 0)
     }
 
     /// What the LZMA decoders may take: what the first piece asks for on each
@@ -1890,7 +1927,7 @@ impl Fill for Strips {
             if p.left_out(i) {
                 for r in top..bottom.max(top) {
                     let at = (r - y0) as usize * stride + x as usize * 3;
-                    rows[at..at + cols * 3].fill(self.convert.nothing());
+                    rows[at..at + cols * 3].fill(p.blank(i, &self.convert));
                 }
                 continue;
             }

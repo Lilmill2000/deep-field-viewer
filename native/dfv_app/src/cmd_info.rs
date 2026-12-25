@@ -1,5 +1,5 @@
 //! `dfv_app info <in> [--json]` (PHASE2_DESIGN §7.2): what the picture is,
-//! from `Store::open` alone (headers; nothing is decoded).
+//! from `Store::facts` (headers; nothing is decoded), whatever its size.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use dfv_engine::colour::profile_name;
 use dfv_engine::how::Count;
 use dfv_engine::tiff::pages::{sizes, Alike};
-use dfv_engine::{Budget, Doing, Header, Kind, Store};
+use dfv_engine::{Doing, Header, Kind, Store};
 
 use crate::args::Info;
 use crate::cmd_decode::{cancel_asked, failure, name_of, put_error};
@@ -61,10 +61,10 @@ fn kind_name(h: &Header) -> &'static str {
 }
 
 /// How many pages a file has, and the sizes of them where there are several.
-fn pages(store: &Store) -> (Count, Vec<Alike>) {
+fn pages(h: &Header) -> (Count, Vec<Alike>) {
     /// (100,000 pages that the PC has not read lately take ten times as long.)
     const LOOK: Duration = Duration::from_secs(2);
-    let (h, open) = (store.header(), store.pages());
+    let open = Count { pages: h.pages, more: h.more_pages };
     if h.kind != Kind::Tiff || !(open.more || open.pages > 1) {
         return (open, Vec::new());
     }
@@ -114,7 +114,7 @@ fn plain(h: &Header, (count, pages): (Count, &[Alike]), profile: &Result<Option<
         Ok(Some(n)) => format!("colour profile: {n}"),
         Ok(None) => "colour profile: none".into(),
         Err(_) => format!(
-            "colour profile: {} bytes (this tool can't name it yet)",
+            "colour profile: {} bytes (its name can't be read)",
             grouped(h.icc.as_ref().map_or(0, |i| i.len() as u64))
         ),
     };
@@ -176,10 +176,10 @@ pub fn run(i: &Info, trace: &mut Trace) -> i32 {
         return EXIT_CANCELLED;
     }
     let t0 = Instant::now();
-    let opened = Store::open(&input, Budget::now());
+    let opened = Store::facts(&input);
     trace.set_ms("open_ms", ms(t0, Instant::now()));
-    let store = match opened {
-        Ok(s) => s,
+    let h = &match opened {
+        Ok(h) => h,
         Err(e) => {
             let f = failure(&e, Doing::Open, &name_of(&input));
             if i.json {
@@ -196,10 +196,9 @@ pub fn run(i: &Info, trace: &mut Trace) -> i32 {
         crate::tell(words::CANCELLED);
         return EXIT_CANCELLED;
     }
-    let h = store.header();
     trace.set("how", json::str(&h.how));
     let profile = profile_name(h.icc.as_deref());
-    let (count, sizes) = pages(&store);
+    let (count, sizes) = pages(h);
     let pages = (count, &sizes[..]);
     crate::say(&if i.json { json_line(h, pages, &profile) } else { plain(h, pages, &profile) });
     EXIT_DONE

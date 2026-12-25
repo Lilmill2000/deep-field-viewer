@@ -57,9 +57,11 @@ pub(super) fn find(from: &Source) -> Option<Found> {
         Err(Stop::End) => None,
         Err(Stop::Bad) => return None,
     };
+    let alpha = scan.see_through();
     let rows = Gif { width, x, y, w, h, lut: nsgif::lut(data, &scan), data: data.clone(), cut: AtomicBool::new(cut), note: scan.warning.map(damaged_read) };
     let order = if f.interlaced { Order::Laced } else { Order::Down };
-    Some(Found::new((width, height), order, At::Gif(Box::new(Mark { row: 0, lzw })), 1, Box::new(rows), "GIF via libvips"))
+    let start = At::Gif(Box::new(Mark { row: 0, lzw }));
+    Some(Found { alpha, ..Found::new((width, height), order, start, 1, Box::new(rows), "GIF via libvips") })
 }
 
 impl Gif {

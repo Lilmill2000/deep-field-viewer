@@ -1,0 +1,738 @@
+//! The rich road of a save (PHASE6_DESIGN 6.3, P6-E5): a picture that can be
+//! seen through or has more than 8 bits is saved with what it has, as far as
+//! the format keeps it. Every other goes the plain road, 8-bit RGB, which
+//! `save` and `export` are; so does one that turns out to be damaged, has to be
+//! brightened to be seen, or is too big for the memory.
+//!
+//! - `want` chooses, by the header alone (`Header::more`) and the format's row
+//!   of `extra::TABLE`, but only for the formats of `TAKES`, whose writers are
+//!   given more here. **To add one** (E6's four): its key there, its writer in
+//!   `Job::write_rich` if it isn't one of `extra`'s, and, if it reads as rich,
+//!   its kind in `rich::read` and `Header::more`.
+//! - `save` is that road: `Store::rich` reads the picture, `Job::from_rich`
+//!   makes the pixels the file is to have in the order of the plain road (on
+//!   white, crop or turn, colours) and has them written.
+//! - `loses` is what the file won't have, said before; `Saved::lost` says it
+//!   after. `keeps_line` puts it in a line.
+//! - `memory` is what it takes.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::time::{Duration, Instant};
+
+use super::colour_plan::Colour;
+use super::extra::{self, Alpha, Colours, Keeps, Page, Pixels};
+use super::follow::Source;
+use super::formats::SaveFormat;
+use super::geometry::{axis_crop_pixels, is_level};
+use super::parts::Crop;
+use super::piece::{no_room, Calls};
+use super::progress::{Stage, Told};
+use super::tiff::Shape;
+use super::{cancelled, conversion, loading_work, ms_since, png, steps, tiff, writing_work, Job, Refusal, Request, Road, Saved, Steps};
+use crate::budget::Budget;
+use crate::colour::{plan_deep, profile_is_srgb, profile_name, shown};
+use crate::error::{Error, ErrorKind};
+use crate::messages;
+use crate::meta::Blocks;
+use crate::rich::change::{brought, by_rows, crop, cut_corners, reaches_out, seen_through, Mix, Row};
+use crate::rich::resize::{called, resized, turned};
+use crate::rich::{Got, More, Picture, Samples};
+use crate::sniff::Kind;
+use crate::store::{Header, Store};
+use crate::tiff::rich::measured;
+use crate::tiff::tone::Stretch;
+
+/// The formats whose writers are given transparency and more than 8 bits here,
+/// as far as their rows in `extra::TABLE` say.
+const TAKES: [&str; 19] = [
+    "png", "tiff", "jxr", "tga", "qoi", "pam", "ppm", "pgm", "pfm", "gif", "ico", "exr", "hdr", "psd", "dds", "sgi", "icns", "cur", "xpm",
+];
+
+/// What a file of `fmt` is given: what the format keeps, or a plain picture.
+fn given(fmt: &SaveFormat) -> Option<Keeps> {
+    let keeps = extra::of(fmt.key)?.keeps;
+    Some(if TAKES.contains(&fmt.key) { keeps } else { Keeps { alpha: Alpha::No, bits: 8, ..keeps } })
+}
+
+/// The picture that a file is to be written of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Want {
+    /// With the picture's opacity.
+    alpha: bool,
+    /// Of each sample, at most: 8, 16 or 32 (float).
+    bits: u8,
+    /// The format has a place for opacity, whether the picture has any or not.
+    holds_alpha: bool,
+}
+
+/// What a file of `fmt` can have of a picture beyond 8-bit RGB; None: nothing,
+/// or there is nothing: the plain road. `eight_bits`: no more than that, but
+/// its transparency.
+fn want(more: Option<More>, fmt: &SaveFormat, eight_bits: bool) -> Option<Want> {
+    let (more, keeps) = (more?, given(fmt)?);
+    let bits = more.bits.min(if eight_bits { 8 } else { keeps.bits });
+    // (A brightened one is saved as it is shown, but where the numbers are floats as before.)
+    if more.brightened && bits != 32 {
+        return None;
+    }
+    let holds_alpha = keeps.alpha != Alpha::No;
+    let alpha = more.alpha && holds_alpha;
+    (alpha || bits > 8).then_some(Want { alpha, bits, holds_alpha })
+}
+
+/// Something of the picture that the file saved from it doesn't have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum Lost {
+    /// It has so many bits a channel, and 8 were written.
+    Bits(u8),
+    /// It has so many bits a channel, and so many were written.
+    Depth(u8, u8),
+    /// It has floats of so many bits, and whole numbers of 16 were written.
+    Floats(u8),
+    /// The same, of numbers that are scaled to be shown (`More::measured`).
+    Scaled(u8),
+    /// It has opacity, and what can be seen through was saved on white. (After a
+    /// save not said of a picture where that is nothing, if it is known.)
+    Transparency,
+    /// Each of its pixels is either seen through or not. (After a save not said of a
+    /// picture that had no others.)
+    Half,
+    /// The format has only these colours. (Said before saving only: whether the
+    /// picture has more isn't known, and the format's name says it too.)
+    Colours(Colours),
+    /// These of its EXIF, XMP and IPTC, or a part of them; and the format's name.
+    /// (Said after a save only, as `Source` is: nothing looks for them before.)
+    Details(Blocks, Why, &'static str),
+    /// All of them: its file isn't the one any more that was opened, or isn't there.
+    Source,
+}
+
+/// Why details are left out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Why {
+    /// They can't be read.
+    Damaged,
+    /// The format has no place for them.
+    NoPlace,
+    /// The format has a place, and they are too long for it, or longer than what is
+    /// taken along into any (`meta::MAX_BLOCK`).
+    NoRoom,
+}
+
+impl Lost {
+    /// The line about it.
+    pub fn words(&self) -> String {
+        match self {
+            Lost::Bits(bits) => format!("The {bits}-bit original is saved with 8 bits per channel."),
+            Lost::Depth(of, to) => format!("The {of}-bit original is saved with {to} bits per channel."),
+            Lost::Floats(bits) => {
+                format!("The {bits}-bit float original is saved with 16 bits per channel; what is brighter than white becomes white.")
+            }
+            Lost::Scaled(bits) => format!("The {bits}-bit float original is saved with 16 bits per channel, on the scale it is shown on."),
+            Lost::Transparency => "Transparency is not kept: what can be seen through becomes white.".into(),
+            Lost::Half => "Transparency is kept as on or off for each pixel, with nothing in between.".into(),
+            Lost::Colours(_) => format!("The picture is saved with {}.", self.kept()),
+            Lost::Details(blocks, why, format) => {
+                let what = blocks.words();
+                match why {
+                    Why::Damaged => format!("The picture's {what} details are damaged and were left out."),
+                    Why::NoPlace => format!("{format} has no place for the picture's {what} details: they were left out."),
+                    Why::NoRoom => format!("{format} has no room for all of the picture's {what} details: some were left out."),
+                }
+            }
+            Lost::Source => "The picture's file was changed or removed after it was opened: the details in it (EXIF, XMP, IPTC) were left out.".into(),
+        }
+    }
+
+    /// This and `other`, of another picture, in one: with the most bits. None:
+    /// they are not the same kind of loss. (Of details: not the same words.)
+    pub fn with(self, other: Lost) -> Option<Lost> {
+        let same = match (self, other) {
+            (Lost::Depth(_, a), Lost::Depth(_, b)) => a == b,
+            (Lost::Details(..), Lost::Details(..)) => self == other,
+            _ => std::mem::discriminant(&self) == std::mem::discriminant(&other),
+        };
+        same.then(|| self.max(other))
+    }
+
+    /// What the format keeps of it, for `keeps_line`.
+    fn kept(&self) -> String {
+        match self {
+            Lost::Bits(bits) => format!("8 of the {bits} bits"),
+            Lost::Depth(of, to) => format!("{to} of the {of} bits"),
+            Lost::Floats(bits) | Lost::Scaled(bits) => format!("16-bit whole numbers, not the {bits}-bit floats"),
+            Lost::Transparency => "no transparency".into(),
+            Lost::Half => "transparency only as on or off".into(),
+            Lost::Colours(Colours::Palette) => "256 colours".into(),
+            Lost::Colours(Colours::Grey) => "only shades of grey".into(),
+            Lost::Colours(_) => "only black and white".into(),
+            Lost::Details(blocks, ..) => format!("no {} details", blocks.words()),
+            Lost::Source => "no details".into(),
+        }
+    }
+}
+
+/// What a file of `fmt` won't have of the picture that `h` was opened as, as far
+/// as its header can say. `eight_bits`: asked for (`Request`), so no loss.
+pub fn loses(h: &Header, fmt: &SaveFormat, eight_bits: bool) -> Vec<Lost> {
+    let mut lost = lost(h, fmt, eight_bits, want(h.more, fmt, eight_bits).map(|w| (w.alpha, w.bits)));
+    match given(fmt).map(|k| k.colours) {
+        None | Some(Colours::All) => {}
+        Some(Colours::Grey) if h.grey => {}
+        Some(few) => lost.push(Lost::Colours(few)),
+    }
+    lost
+}
+
+/// `loses` in one line: "JPEG keeps 8 of the 14 bits, and no transparency."
+/// None when nothing is lost. Where the format could have it, and it is lost on
+/// the way there: "PNG is saved with 8 of the 16 bits."
+pub fn keeps_line(h: &Header, fmt: &SaveFormat, eight_bits: bool) -> Option<String> {
+    let lost = loses(h, fmt, eight_bits);
+    let kept = Vec::from_iter(lost.iter().map(Lost::kept));
+    let (last, others) = kept.split_last()?;
+    let and = if others.is_empty() { "" } else { ", and " };
+    let could = |keeps: Keeps| {
+        lost.iter().any(|l| match l {
+            Lost::Bits(_) => keeps.bits > 8,
+            Lost::Transparency => keeps.alpha != Alpha::No,
+            _ => false,
+        })
+    };
+    let keeps = if extra::of(fmt.key).is_some_and(|r| could(r.keeps)) { "is saved with" } else { "keeps" };
+    Some(format!("{} {keeps} {}{and}{last}.", fmt.name(), others.join(", ")))
+}
+
+/// What of the picture isn't in a file whose pixels have opacity and so many
+/// bits (None: 8-bit RGB).
+pub(super) fn lost(h: &Header, fmt: &SaveFormat, eight_bits: bool, written: Option<(bool, u8)>) -> Vec<Lost> {
+    let (alpha, bits) = written.unwrap_or((false, 8));
+    let floats = h.more.filter(|m| m.bits == 32);
+    let depth = match bits {
+        _ if h.bits <= 8 || eight_bits => None,
+        8 => Some(Lost::Bits(h.bits)),
+        16 if floats.is_some_and(|m| m.measured == Some(true)) => Some(Lost::Scaled(h.bits)),
+        16 if floats.is_some() => Some(Lost::Floats(h.bits)),
+        _ => (h.bits > bits).then_some(Lost::Depth(h.bits, bits)),
+    };
+    let cover = match given(fmt).map(|k| k.alpha) {
+        _ if !h.alpha || h.opaque.is() => None,
+        Some(Alpha::OnOff) if alpha => Some(Lost::Half),
+        _ => (!alpha).then_some(Lost::Transparency),
+    };
+    depth.into_iter().chain(cover).collect()
+}
+
+// -- What it takes --------------------------------------------------------------------
+
+/// The bytes of pixels a save on the rich road holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Memory {
+    /// The picture as it is read.
+    pub read: u64,
+    /// The most at once before the writer begins, with what its reader takes.
+    pub making: u64,
+    /// Those the writer is given, and what of the picture is still held then.
+    pub written: u64,
+    pub held: u64,
+}
+
+impl Memory {
+    /// With `writer(bytes written)`, for the writer.
+    pub fn peak(&self, writer: impl Fn(u64) -> u64) -> u64 {
+        self.making.max(self.held + writer(self.written))
+    }
+}
+
+/// What saving a picture of `size` as `fmt` holds on the rich road; None: it
+/// goes the plain one. `made`: the size of the one it is made into, if it is
+/// resized or turned; `cropped`: that of the part that is saved.
+pub fn memory(more: Option<More>, size: (u32, u32), cropped: (u32, u32), made: Option<(u32, u32)>, fmt: &SaveFormat, eight_bits: bool) -> Option<Memory> {
+    let (has, want) = (more?, want(more, fmt, eight_bits)?);
+    let of = |(w, h): (u32, u32), alpha: bool, bits: u8| w as u64 * h as u64 * (3 + alpha as u64) * bits as u64 / 8;
+    let read = of(size, has.alpha, has.bits);
+    // (The readers' own: a tenth of the picture, or 12 MB.)
+    let mut making = read + (read / 10).max(12_000_000);
+    // As it is to be written, in a place of its own; a crop is made in place.
+    let last = |size| of(size, want.alpha, want.bits);
+    let mut held = read;
+    if (has.alpha, has.bits) != (want.alpha, want.bits) {
+        let part = if made.is_some() { size } else { cropped };
+        making = making.max(read + last(part));
+        held = last(part);
+    }
+    let mut written = last(cropped);
+    if let Some(made) = made {
+        written = last(made);
+        making = making.max(held + written);
+        held = written;
+    }
+    Some(Memory { read, making, written, held })
+}
+
+// -- The road -------------------------------------------------------------------------
+
+/// Whether this save goes the rich road, if there is room.
+pub(super) fn wanted(h: &Header, req: &Request) -> bool {
+    // (`--test-dump-pixels` is of 8-bit RGB.)
+    req.dump_pixels.is_none() && want(h.more, req.fmt, req.eight_bits).is_some()
+}
+
+/// For a save that is only looked at (`piece`).
+pub(super) struct Look {
+    /// This much of it is written: x, y, width and height in the export's own
+    /// pixels. None: all.
+    pub piece: Option<Crop>,
+    /// What the writer was given, as the viewer shows it: on white, 8-bit RGB.
+    pub pixels: Vec<u8>,
+    /// They are numbers that aren't display values, drawn on the scale the picture
+    /// is shown on. The file has only a part of them, or others made of them, and
+    /// may be shown on another.
+    pub measured: bool,
+}
+
+/// `save` on the rich road; None: the plain one is to go on, and nothing was
+/// done. `loaded`: it has the picture already. `look`: as `piece::save` has it.
+pub(super) fn save(store: &Store, loaded: bool, req: &Request, out: &Path, cancel: &AtomicI32, mut look: Option<&mut Look>) -> Option<Result<Saved, Refusal>> {
+    let h = store.header();
+    let want = want(h.more, req.fmt, req.eight_bits).filter(|_| wanted(h, req))?;
+    // (What is refused here is refused there, in its turn.)
+    let mut s = steps(h, req, out, req.ram, None).ok()?;
+    let how = How::new(h, &s, want);
+    let room = s.room();
+    let made = (!how.own).then_some((s.out_w, s.out_h));
+    let takes = |cropped: (u32, u32), made: Option<(u32, u32)>, threads: usize| {
+        let writer = |raw| req.fmt.working_memory(raw as f64, req.lossless(), threads) as u64;
+        memory(h.more, (h.width, h.height), cropped, made, req.fmt, req.eight_bits).map(|m| m.peak(writer) as f64)
+    };
+    let cropped = (how.crop[2], how.crop[3]);
+    let Some(threads) = (1..=req.threads.max(1)).rev().find(|&t| takes(cropped, made, t).is_some_and(|m| m <= room)) else {
+        return req.all_or_none.then(|| Err(Refusal::Words(Error::memory(""))));
+    };
+    // What is written: of one that is looked at maybe a part, which beside the rest
+    // takes its own 8-bit pixels and those read back from the file, with their halves.
+    let (_, _, out_w, out_h) = look.as_ref().and_then(|l| l.piece).unwrap_or((0, 0, s.out_w, s.out_h));
+    if look.is_some() {
+        let (cropped, made) = if how.own { ((out_w, out_h), None) } else { (cropped, Some((out_w, out_h))) };
+        let need = takes(cropped, made, threads)? + 2.0 * (out_w as f64 * out_h as f64 * 3.0) * 4.0 / 3.0;
+        if need > room {
+            return Some(Err(Refusal::Words(no_room(need, s.free))));
+        }
+    }
+    let memory = memory(h.more, (h.width, h.height), cropped, made, req.fmt, req.eight_bits)?;
+
+    let all = Stage::all(req.progress.as_deref());
+    // (By the bytes, as if they were those of 8-bit RGB. A TIFF of these is
+    // hardly ever one that lies there as it is.)
+    let each = if h.kind == Kind::Tiff { 8.0 } else { 1.0 };
+    let reading = each * loading_work(h) * memory.read as f64 / (3.0 * h.width as f64 * h.height as f64);
+    let writing = writing_work(req.fmt.key, req.lossless(), memory.written as f64 / 3.0);
+    let share = reading / (reading + writing + if how.own { 0.0 } else { 10.0 * (s.out_w as f64 * s.out_h as f64) });
+    let t = Instant::now();
+    let budget = Budget { ram: s.free, workers: req.threads.max(1) };
+    let got = guessed(all.upto(share), reading, || store.rich(want.bits == 32, budget, cancel));
+    if cancelled(cancel) {
+        return Some(Err(Refusal::Cancelled));
+    }
+    let got = got.ok().flatten();
+    if got.is_none() && !loaded && store.changed() {
+        // (The plain road would read what is there now, too.)
+        return Some(Err(Refusal::Load(Error::value(messages::CHANGED_MEANWHILE))));
+    }
+    let got = got.filter(|got| (got.picture.width, got.picture.height) == (h.width, h.height))?;
+    // Floats of a TIFF that aren't the values of a screen.
+    let known = h.more.filter(|_| !got.light).map(|m| m.measured);
+    let (measured, scale) = match known {
+        Some(None | Some(true)) if known == Some(None) || look.is_some() => match measured(&got.picture, h.icc.as_deref(), budget.workers) {
+            Ok(scale) => (scale.is_some(), scale),
+            Err(e) => return Some(Err(failed(e))),
+        },
+        known => (known.flatten() == Some(true), None),
+    };
+    // (Before the job reads the details, which are to say of the colours what the file does.)
+    let as_they_are = got.picture.bits().min(want.bits) == 32 && !got.light && stay(&mut s, req, measured);
+    let floats = Floats { measured, scale, as_they_are };
+    let mut job = Job::new(store, req, out, &s, cancel);
+    (job.out_w, job.out_h) = (out_w, out_h);
+    job.phases.road = Road::Rich;
+    job.phases.wait_ms = Some(ms_since(t));
+    job.threads = threads;
+    match job.from_rich(got, &how, &floats, &s, all, look.as_deref_mut()) {
+        // (There was less memory than it had seemed. With fewer bits, there may
+        // be enough; but not of a picture that is used up.)
+        Err(Refusal::Words(e)) if e.kind == ErrorKind::Memory && (loaded || store.unread()) => None,
+        Err(e) => Some(Err(e)),
+        Ok(()) => {
+            // (Its file may be the one that is replaced.)
+            store.let_go();
+            let resampler = job.phases.resample_ms.map(|_| "dfv_engine");
+            Some(job.finish(resampler))
+        }
+    }
+}
+
+/// Which pixels are written.
+struct How {
+    want: Want,
+    /// Of a level box, the pixels in it; else all.
+    crop: [u32; 4],
+    level: bool,
+    /// They are the picture's own.
+    own: bool,
+    /// The box is turned and reaches outside the picture: its corners there are
+    /// see-through.
+    corners: bool,
+}
+
+impl How {
+    fn new(h: &Header, s: &Steps, want: Want) -> How {
+        let level = is_level(s.angle);
+        let (x, y, w, high) = axis_crop_pixels(s.b, h.width, h.height);
+        let crop = if level { [x, y, w, high] } else { [0, 0, h.width, h.height] };
+        let own = level && (w, high) == (s.out_w, s.out_h);
+        let corners = !level && want.holds_alpha && reaches_out(s.b, s.angle, (h.width, h.height));
+        How { want, crop, level, own, corners }
+    }
+}
+
+/// What is known of a TIFF's floats before anything is done with them.
+struct Floats {
+    /// They are no display values (`More::measured`).
+    measured: bool,
+    /// The scale they are shown on then, where the file is looked at.
+    scale: Option<Stretch>,
+    /// The file has the very numbers, and says of their colours what the source does.
+    as_they_are: bool,
+}
+
+/// The profile that is true of a TIFF's floats, if there is one. (It may say
+/// nothing of them, or nothing that is true.)
+fn profile_of_floats<'a>(s: &Steps<'a>) -> Option<&'a [u8]> {
+    s.icc.filter(|icc| s.convert || s.embed == Some(icc) || profile_is_srgb(icc).unwrap_or(false))
+}
+
+/// Whether the floats in a file of `fmt` are light, as a PFM's, an OpenEXR's and an HDR's:
+/// every reader takes a JPEG XR's so, too, and it has no profile then. A TIFF's are the values of a screen.
+fn light(fmt: &SaveFormat, lossless: bool) -> bool {
+    fmt.key == "jxr" || !fmt.carries_profile(lossless)
+}
+
+/// Whether a TIFF's floats stay the numbers they are in the new file; what that
+/// says of their colours is in `s` then. So it is with those that are scaled to
+/// be shown (`measured`) also when they were to be made sRGB: with its profile
+/// they would be taken for what they aren't.
+fn stay(s: &mut Steps, req: &Request, measured: bool) -> bool {
+    let auto = req.colour == Colour::Auto;
+    if light(req.fmt, req.lossless()) || !(auto || measured) {
+        return false;
+    }
+    s.embed = profile_of_floats(s);
+    s.untold = s.embed.is_none();
+    let name = s.embed.map(|icc| profile_name(Some(icc)).ok().flatten().unwrap_or_default());
+    s.note = match name {
+        Some(name) if auto => format!("kept {name}"),
+        None if auto => "no profile in source".into(),
+        Some(name) => format!("kept {name}: these numbers are scaled to be shown"),
+        None => "no profile: these numbers are scaled to be shown, and stay as they are".into(),
+    };
+    true
+}
+
+fn failed(e: Error) -> Refusal {
+    match e.kind {
+        ErrorKind::Cancelled => Refusal::Cancelled,
+        _ => Refusal::Words(e),
+    }
+}
+
+impl<'a> Job<'a> {
+    /// The pixels made of the picture `got`, and written.
+    fn from_rich(&mut self, got: Got, how: &How, floats: &Floats, s: &Steps<'a>, all: Stage, look: Option<&mut Look>) -> Result<(), Refusal> {
+        let (req, cancel, workers) = (self.req, self.cancel, self.req.threads.max(1));
+        let Got { mut picture, light: got_light, mixes_light } = got;
+        let (size, full) = ((picture.width, picture.height), (s.out_w, s.out_h));
+        // (Nothing but the pixels that are looked at is made; what is lost is the whole
+        // export's all the same.)
+        let piece = look.as_ref().and_then(|l| l.piece);
+        let mut area = match (how.crop, piece) {
+            ([x0, y0, ..], Some((x, y, w, h))) if how.own => [x0 + x, y0 + y, w, h],
+            (crop, _) => crop,
+        };
+        let mut in_all = None;
+        if piece.is_some() && picture.alpha {
+            let (some, between) = seen_through(&mut picture, how.crop, workers, cancel).map_err(failed)?;
+            in_all = Some(if how.own { between } else { some || how.corners });
+        }
+
+        // 1. The samples that the format takes; on white where it has no
+        // transparency (as on the plain road, before anything else). A TIFF's
+        // floats are the values that are shown, a PFM's are light.
+        let light = got_light && light(req.fmt, self.lossless) && (picture.bits() == 32 || !req.fmt.carries_profile(self.lossless));
+        if got_light && !light {
+            let (c, row) = (picture.channels(), picture.width as usize * picture.channels());
+            let made = |_, row: Row| {
+                if let Row::F32(row) = row {
+                    shown(row, c);
+                }
+            };
+            by_rows(&mut picture.samples, 0..size.1, row, workers, cancel, &made).map_err(failed)?;
+        }
+        let (alpha, bits) = ((picture.alpha && how.want.alpha) || how.corners, picture.bits().min(how.want.bits));
+        let (mut through, mut half) = (true, true);
+        if (alpha, bits) != (picture.alpha, picture.bits()) {
+            if picture.alpha && !alpha {
+                (through, _) = seen_through(&mut picture, how.crop, workers, cancel).map_err(failed)?;
+            }
+            let mix = match (light, mixes_light) {
+                (false, true) => Mix::AsLight,
+                (true, false) => Mix::AsShown,
+                _ => Mix::AsItIs,
+            };
+            picture = brought(&picture, area, alpha, bits, mix, workers, cancel).map_err(failed)?;
+            area = picture.whole();
+        }
+
+        // 2. Its size and its angle. (Light is resized as it is.)
+        let writing = writing_work(req.fmt.key, self.lossless, picture.channels() as f64 * bits as f64 / 24.0 * self.out_w as f64 * self.out_h as f64);
+        if !how.own {
+            let t = Instant::now();
+            let work = 2.0 * area[2] as f64 * area[3] as f64 + 10.0 * self.out_w as f64 * self.out_h as f64;
+            let (w, h, linear) = (self.out_w, self.out_h, req.linear && !light);
+            let mut made = guessed(all.upto(work / (work + writing)), work, || match (piece, how.level) {
+                (None, true) => resized(&picture, area, w, h, linear, workers, cancel),
+                (None, false) => turned(&picture, s.b, s.angle, w, h, linear, workers, cancel),
+                (Some(piece), level) => {
+                    let [x, y, wide, high] = area;
+                    let calls = match level {
+                        true => Calls::level((x, y, wide, high), full, linear),
+                        false => Calls::turned(size, s.b, s.angle, full, linear)?,
+                    };
+                    let Calls { area: (x, y, w, h), resize, affine } = calls.cut(piece);
+                    let area = resize.map_or([x, y, w, h], |call| call.region);
+                    called(&picture, area, resize.as_ref(), affine.as_ref(), workers, cancel)
+                }
+            })
+            .map_err(failed)?;
+            if how.corners {
+                let at = piece.map_or((0, 0), |(x, y, ..)| (x, y));
+                cut_corners(&mut made, at, full, s.b, s.angle, size, workers, cancel).map_err(failed)?;
+            }
+            (picture, area) = (made, [0, 0, w, h]);
+            self.phases.resample_ms = Some(ms_since(t));
+        }
+
+        // 3. Its colours.
+        let t = Instant::now();
+        let made = self.colours(&mut picture, area, s, light, floats)?;
+        if made {
+            self.phases.colour_ms = Some(ms_since(t));
+        }
+        // (Values of a screen were made light for such a file.)
+        let light = light || (made && picture.bits() == 32 && self::light(req.fmt, self.lossless));
+        let mut lost = lost(s.header, req.fmt, req.eight_bits, Some((picture.alpha, picture.bits())));
+        if lost.contains(&Lost::Half) {
+            half = match in_all {
+                Some(half) => half,
+                None => seen_through(&mut picture, area, workers, cancel).map_err(failed)?.1,
+            };
+        }
+        lost.retain(|l| (through || *l != Lost::Transparency) && (half || *l != Lost::Half));
+        for l in &mut lost {
+            // (Of some only known since they were read.)
+            if let (true, Lost::Floats(bits)) = (floats.measured, *l) {
+                *l = Lost::Scaled(bits);
+            }
+        }
+        // (In place of the plain road's. What else is lost stays: details.)
+        self.lost.retain(|l| !s.lost.contains(l));
+        self.lost.splice(0..0, lost);
+        if let Some(look) = look {
+            look.measured = floats.measured && picture.bits() == 32;
+            let scale = floats.scale.filter(|_| look.measured);
+            look.pixels = as_shown(&mut picture, area, light, scale, workers, cancel).map_err(failed)?;
+        }
+        self.write_rich(&mut picture, area, all.upto(1.0))
+    }
+
+    /// The part `area` of `picture` brought to sRGB where the plain road would
+    /// do that. Whether there was anything to do.
+    fn colours(&self, picture: &mut Picture, area: [u32; 4], s: &Steps, light: bool, floats: &Floats) -> Result<bool, Refusal> {
+        let (req, grey) = (self.req, s.header.grey);
+        let carries = !self::light(req.fmt, self.lossless);
+        let (mut plain, mut deep) = (None, None);
+        match &picture.samples {
+            Samples::U8(_) if s.convert => plain = Some(conversion(s.icc, grey)?),
+            Samples::U16(_) if s.convert => deep = Some(plan_deep(s.icc, grey).map_err(Refusal::Words)?),
+            Samples::F32(_) => {
+                let known = profile_of_floats(s);
+                let nothing = if carries { known.is_none() || !s.convert } else { known.is_none() && floats.measured };
+                if floats.as_they_are || light || nothing {
+                    return Ok(false);
+                }
+                deep = Some(plan_deep(known, grey).map_err(Refusal::Words)?);
+            }
+            _ => return Ok(false),
+        }
+        let c = picture.channels();
+        let (row, first) = (picture.width as usize * c, area[0] as usize * c);
+        let within = first..first + area[2] as usize * c;
+        by_rows(&mut picture.samples, area[1]..area[1] + area[3], row, req.threads.max(1), self.cancel, &|_, row| {
+            let within = within.clone();
+            match (row, &plain, &deep) {
+                (Row::U8(v), Some(to_srgb), _) => {
+                    let px = &mut v[within];
+                    // (Neither can refuse whole pixels.)
+                    let _ = if c == 3 {
+                        to_srgb.convert(px)
+                    } else {
+                        px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+                        let done = to_srgb.convert_bgrx(px);
+                        px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+                        done
+                    };
+                }
+                (Row::U16(v), _, Some(to_srgb)) => to_srgb.convert(&mut v[within], c),
+                (Row::F32(v), _, Some(to_srgb)) => to_srgb.convert_floats(&mut v[within], c, !carries),
+                _ => {}
+            }
+        })
+        .map_err(failed)?;
+        Ok(true)
+    }
+
+    /// The part `area` of `picture` into the `.part` file, which is gone again
+    /// after any failure.
+    fn write_rich(&mut self, picture: &mut Picture, area: [u32; 4], stage: Stage) -> Result<(), Refusal> {
+        let t = Instant::now();
+        let told: Told = &|x| stage.at(x);
+        let (key, embed, ppi, threads, cancel) = (self.req.fmt.key, self.embed, self.ppi, self.threads, self.cancel);
+        let written = match key {
+            "png" => png::write_rich_told(&self.part, picture, area, embed, ppi, &self.details.bytes, threads, cancel, told).map(drop),
+            "tiff" => {
+                let (rows, meta) = (Rows { picture, area }, &self.details.meta);
+                let options = tiff::options(area[2], area[3], self.req.bigtiff_from, meta, rows.shape());
+                tiff::write_from(&self.part, &rows, embed, ppi, meta, threads, &options, cancel, told)
+                    .map(drop)
+                    .map_err(|stop| tiff::refusal(stop, cancel))
+            }
+            _ => {
+                // (These take a picture whole.)
+                crop(picture, area).map_err(failed)?;
+                let page = Page {
+                    pixels: Pixels::Rich(picture),
+                    icc: embed,
+                    ppi,
+                    quality: self.quality,
+                    lossless: self.lossless,
+                    meta: &self.details.meta,
+                    threads,
+                    cancel,
+                    rows_done: &|rows| told(rows as f64 / area[3] as f64),
+                };
+                let done = extra::save(&self.part, key, &page);
+                if key == "jxr" && done.is_ok() && embed.is_some() && !extra::jxr::tagged(&self.part) {
+                    self.note = extra::jxr::words_without_profile(&self.note, picture.bits() == 32);
+                }
+                done
+            }
+        };
+        self.phases.encode_ms = Some(ms_since(t));
+        written
+    }
+}
+
+/// The part `area` of `picture` as the viewer shows it, to a level: 8-bit RGB on white.
+/// `light`: its floats are light; `scale`: they are shown on this one.
+fn as_shown(picture: &mut Picture, area: [u32; 4], light: bool, scale: Option<Stretch>, threads: usize, cancel: &AtomicI32) -> Result<Vec<u8>, Error> {
+    let made;
+    let mut from = (&*picture, area);
+    if let Samples::U16(v) = &picture.samples {
+        // (The readers take the upper byte of each, of the opacity too.)
+        let mut short = Picture::blank(area[2], area[3], picture.alpha, 8)?;
+        let (c, [x, y, w, _]) = (picture.channels(), area.map(|v| v as usize));
+        by_rows(&mut short.samples, 0..area[3], w * c, threads, cancel, &|k, row| {
+            let at = ((y + k) * picture.width as usize + x) * c;
+            row.bytes().iter_mut().zip(&v[at..]).for_each(|(to, v)| *to = (v >> 8) as u8);
+        })?;
+        made = short;
+        from = (&made, made.whole());
+    } else if light || scale.is_some() {
+        let mut floats = brought(picture, area, picture.alpha, 32, Mix::AsItIs, threads, cancel)?;
+        let (c, row) = (floats.channels(), floats.width as usize * floats.channels());
+        by_rows(&mut floats.samples, 0..area[3], row, threads, cancel, &|_, row| {
+            let Row::F32(row) = row else { return };
+            match scale {
+                Some(scale) => row.chunks_exact_mut(c).for_each(|p| p[..3].iter_mut().for_each(|v| *v = scale.byte(*v as f64) as f32 / 255.0)),
+                None => shown(row, c),
+            }
+        })?;
+        made = floats;
+        from = (&made, made.whole());
+    }
+    match brought(from.0, from.1, false, 8, Mix::AsItIs, threads, cancel)?.samples {
+        Samples::U8(rgb) => Ok(rgb),
+        _ => Err(Error::internal("8 bits were asked for")),
+    }
+}
+
+/// A part of a picture, for a writer that takes rows as their bytes.
+struct Rows<'a> {
+    picture: &'a Picture,
+    area: [u32; 4],
+}
+
+impl Source for Rows<'_> {
+    fn width(&self) -> u32 {
+        self.area[2]
+    }
+    fn height(&self) -> u32 {
+        self.area[3]
+    }
+    fn shape(&self) -> Shape {
+        Shape { channels: self.picture.channels(), bits: self.picture.bits() as u16 }
+    }
+    fn stride(&self) -> usize {
+        self.picture.width as usize * self.shape().size()
+    }
+    fn rows(&self, y0: u32, y1: u32) -> &[u8] {
+        let [x, y, w, _] = self.area.map(|v| v as usize);
+        let (stride, px) = (self.stride(), self.shape().size());
+        let start = (y + y0 as usize) * stride + x * px;
+        &self.picture.samples.bytes()[start..start + (y1 - y0 - 1) as usize * stride + w * px]
+    }
+    fn first_row(&self) -> *const u8 {
+        self.rows(0, 1).as_ptr()
+    }
+}
+
+/// `work`, which can't say how far it is, and takes about `ns` for one thread:
+/// where somebody looks on, the bar goes on by the time that has gone by, ever
+/// more slowly.
+fn guessed<T>(stage: Stage, ns: f64, work: impl FnOnce() -> T) -> T {
+    if !stage.watched() {
+        return work();
+    }
+    /// (Said though `work` panics.)
+    struct Over<'a>(&'a AtomicBool);
+    impl Drop for Over<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let over = AtomicBool::new(false);
+    let follow = || {
+        let begun = Instant::now();
+        while !over.load(Ordering::Acquire) {
+            stage.follow(0.8 * (1.0 - (-begun.elapsed().as_secs_f64() / (0.05 + ns / 4e9)).exp()));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    std::thread::scope(|s| {
+        let _over = Over(&over);
+        // (Without that thread, the bar waits.)
+        let _ = std::thread::Builder::new().spawn_scoped(s, follow);
+        work()
+    })
+}

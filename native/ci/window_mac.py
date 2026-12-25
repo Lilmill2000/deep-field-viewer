@@ -899,10 +899,48 @@ def seconds(place, name):
     W.note(f"{name}: a second window and a dialog show their colours, hear their keys and go")
 
 
+CLOSING = ["chosen", "asked to close", "closed", "the loop is over", "put away"]
+
+
 def closed_in_a_load(place, name):
-    place.by_menu = 0
-    W.closed_in_a_load(place, name, 1000)
-    W.note(f"{name}: {place.by_menu} of them by the menu's Close")
+    """Closed while a picture loads, each time, and with one that is there; and what a close
+    waits for: the menu's entry chosen, the window asked, gone, the loop left, all put away
+    (`probe_mac::last_words`), the process gone."""
+    r, slow = random.Random(W.A.seed), []
+    for what in ("a load", "nothing"):
+        took, steps, tries = [], [], 0
+        place.by_menu = 0
+        while len(took) < 24:
+            tries += 1
+            W.must(tries <= 60, f"only {len(took)} of {tries - 1} were loading")
+            said = tempfile.mktemp(dir=W.TMP)
+            with W.Viewer(place, W.picture("big/big.png" if what == "a load" else "1.jpg"), DFV_TEST_CLOSING=said) as v:
+                if what == "a load":
+                    v.until("the load", lambda s: s["window_shown"] and s["loading"], 40)
+                    time.sleep(r.random() * 0.1)
+                    loading = v.state()["loading"]
+                else:
+                    v.shows("1.jpg", 40)
+                    loading = True
+                since = time.time()
+                place.press_close(v)
+                took_ = v.ended(5, since)
+            if not loading:                                         # (it was quicker than this script)
+                continue
+            took.append(took_)
+            with open(said) as f:
+                last = {k: t for k, t in json.load(f)}              # (the last of each)
+            at = [since] + [last.get(k) for k in CLOSING] + [since + took_ / 1e3]
+            steps.append([(b - a) * 1e3 if a and b else None for a, b in zip(at, at[1:])])
+        names = [*CLOSING, "the process gone"]
+
+        def told(row):
+            return ", ".join(f"{k} {t:.0f}" for k, t in zip(names, row) if t is not None)
+        middle = [statistics.median(c) if (c := [row[i] for row in steps if row[i] is not None]) else None for i in range(len(names))]
+        W.note(f"{name}: closed during {what} (24 of 24, {place.by_menu} of {tries} by the menu's Close): gone in {W.ms(took)}; step by step, medians: {told(middle)}")
+        W.note(f"{name}: the longest during {what}: " + "; ".join(f"{t:.0f} ms ({told(row)})" for t, row in sorted(zip(took, steps), key=lambda x: -x[0])[:4]))
+        slow += [f"{t:.0f} ms during {what}" for t in took if t >= 1000]
+    W.must(not slow, f"closing took {', '.join(slow)}")
 
 
 def closed_in_a_save(place, name):
@@ -947,6 +985,43 @@ def closed_in_a_save(place, name):
             W.must((len(files) == 2) == (answer != "stop"), f"{answer}: the folder has {files}")
             did.append(f"{'Quit' if quit_ else 'Close'}, {answer}" + (f": gone in {took:.0f} ms" if answer != "keep" else ""))
     W.note(f"{name}: during a save: {'; '.join(did)}")
+    # A file from Finder with the save panel up, and one while the save runs: neither is lost.
+    for when in ("the panel is up", "the save runs", "both"):
+        shutil.rmtree(folder)
+        os.makedirs(folder)
+        os.link(W.TMP + "/big.tif", folder + "/big.tif")
+        with opened(place, folder + "/big.tif", size=W.SIZE) as v:
+            v.shows("big.tif", 60)
+            W.wait("it to be in front", lambda: v.numbers()[3])
+            v.choose("Save as\u2026")
+            v.panel()
+            time.sleep(1)
+
+            def waits(file):
+                give(W.picture(file))
+                time.sleep(0.3)
+                s = v.state()
+                W.must(s["store"]["path"].endswith("/big.tif") and s["pending_path"] is None, f"{when}: it was opened at once: {s['store']}")
+            if when != "the save runs":
+                waits("1.jpg")
+                W.must(v.numbers()[2] > 0, "the save panel has gone")
+                W.wait("it to be in front", lambda: v.numbers()[3])
+            if when == "the panel is up":
+                # (Cancelled: then the picture comes, too.)
+                v.mac("refuse")
+            else:
+                place.hand.key("Return")
+                W.wait("it to go", lambda: v.numbers()[2] == 0)
+                v.until("the save", lambda s: "Saving" in s["msg"])
+                waits("2.jpg")
+                W.must("Saving" in v.state()["msg"], "the save was over before the file was given")
+            last = "1.jpg" if when == "the panel is up" else "2.jpg"
+            v.shows(last, 60)
+            files = sorted(os.listdir(folder))
+            W.must(len(files) == (1 if when == "the panel is up" else 2), f"{when}: the folder has {files}")
+            v.choose("Close")
+            v.ended()
+    W.note(f"{name}: a file from Finder with the save panel up, one during a save, and one of each were shown when that was over")
 
 
 def first_words(place, name, times=12):
@@ -971,49 +1046,89 @@ def first_words(place, name, times=12):
         W.note(f"{name}: {file or 'no picture'}, {'warm()' if warm else 'without it'}: {line} ms ({len(all_)} times)")
 
 
+def leaked(out):
+    """What `leaks` lists: how many of AppKit's own connections to com.apple.linkd (AppIntents
+    makes and forgets them: each program with a window has them), every other thing that
+    nobody holds, with where it was asked for, and how many leaks that is together."""
+    known, unknown, all_ = 0, [], 0
+    # (By the place each was asked for, if that was noted: "STACK OF 2 INSTANCES OF ...", the
+    # calls, "====", then the things, each with all it holds, indented further.)
+    for part in re.split(r"\n(?=STACK OF )", out[out.find("total leaked bytes"):].split("\nBinary Images:")[0]):
+        stack = part.split("\n====")[0] if part.startswith("STACK OF ") else "(no stack)"
+        for root in re.split(r"\n(?= {4,6}\d+ \()", part)[1:]:
+            head = root.split("\n")[0]
+            if "<< TOTAL >>" in head:
+                continue
+            all_ += int(head.split()[0])
+            if re.match(r" *\d+ \([^)]*\) ROOT CYCLE: <NSXPCConnection 0x[0-9a-f]+> .*Connection: \"com\.apple\.linkd\.", head):
+                known += 1
+            else:
+                unknown.append(root[:1500] + "\n" + stack[:4000])
+    return known, unknown, all_
+
+
 def leaks(place, name):
-    """After a long life, of everything: what `leaks` finds, and whether each round holds more."""
-    r = random.Random(W.A.seed)
-    held = []
-    # (With where each thing was asked for: for one that nobody holds.)
-    with W.Viewer(place, W.picture("1.jpg"), MallocStackLogging="1") as v:
-        v.shows("1.jpg", 40)
-        for n in range(6):
-            for _ in range(5):
-                v.key("PageDown")
-                v.ask("resize", w=r.randrange(300, 1500), h=r.randrange(200, 900))
-                time.sleep(0.1)
-                v.ask("second", do="open", w=500, h=320)
-                v.key("1")
-                time.sleep(0.1)
-                v.ask("second", do="close")
-                v.key("f")
-            if PANELS:
-                v.choose("Open\u2026")
-                v.panel()
-                v.mac("refuse")
-                W.wait("it to go", lambda: v.numbers()[2] == 0)
-            v.key("F11")
-            time.sleep(1.5)
-            v.key("F11")
-            time.sleep(1.5)
-            v.ask("resize", w=W.SIZE[0], h=W.SIZE[1])
-            v.until("it to be idle", lambda s: not s["loading"], 30)
-            time.sleep(2)
-            held.append((v.ask("memory")["private"] / 1e6, v.threads()))
-        out = run("leaks", str(v.pid), seconds=300).stdout
-        with open(os.path.join(W.A.out, name + ".txt"), "w") as f:
-            f.write(out)
-        found = [line for line in out.split("\n") if "total leaked bytes" in line]
-        # Each thing that nobody holds, with all it holds: the system's own say what they are.
-        roots = re.split(r"\n(?= {4,6}\d+ \([\d.]+K? *(?:bytes)?\) )", out[out.find("<< TOTAL >>"):])[1:]
-        ours = [root for root in roots if "com.apple." not in root]
-        W.note(f"{name}: after each of 6 rounds: " + ", ".join(f"{m:.0f} MB in {t} threads" for m, t in held) + "; " + "; ".join(found)
-               + f"; {len(roots) - len(ours)} of {len(roots)} are connections of the system's own")
-        v.close()
-    W.must(found, f"leaks says nothing: {out[-500:]}")
-    # (Six rounds with 30 second windows, six file panels and full screens: a leak of ours comes more than once.)
-    W.must(len(ours) < 3, "leaked by us: " + "\n        ".join(ours[:20]))
+    """What `leaks` finds after a long life, of everything, and whether each round holds more. Three
+    times: with where each thing was asked for noted, as it is, and after a start alone. (On the M1 a piece of
+    16 bytes was there twice, both times without the noting, which changes the system's malloc.)"""
+    wrong = []
+    for how, rounds, logged in (("its places noted", 6, "1"), ("as it is", 3, None), ("a start alone", 0, None)):
+        r = random.Random(W.A.seed)
+        held = []
+        with W.Viewer(place, *([W.picture("1.jpg")] if rounds else []), MallocStackLogging=logged) as v:
+            v.shows("1.jpg", 40) if rounds else v.until("its words", lambda s: s["text_ready"], 40)
+            for _ in range(rounds):
+                a_round(v, r)
+                held.append((v.ask("memory")["private"] / 1e6, v.threads()))
+            time.sleep(1)
+            out = run("leaks", str(v.pid), seconds=300).stdout
+            with open(os.path.join(W.A.out, f"{name}-{rounds}.txt"), "w") as f:
+                f.write(out)
+            found = [line for line in out.split("\n") if "total leaked bytes" in line]
+            known, unknown, all_ = leaked(out)
+            W.note(f"{name}: {how}: after each of {rounds} rounds: " + ", ".join(f"{m:.0f} MB in {t} threads" for m, t in held) + "; " + "; ".join(found)
+                   + f"; {known} connections of the system's own to com.apple.linkd, {len(unknown)} others")
+            for root in unknown[:4]:
+                at = re.search(r"0x[0-9a-f]+", root)
+                wrong.append(f"{how}: {root}; in: {of_what(v.pid, int(at[0], 16)) if at else '?'}")
+            v.close()
+        W.must(found, f"leaks says nothing: {out[-500:]}")
+        W.must(all_ == int(re.search(r": (\d+) leaks? for", found[0])[1]), f"{found}, but only {all_} are in the lists read here")
+    W.must(not wrong, "leaked, and not known by name: " + "\n        ".join(wrong))
+
+
+def of_what(pid, address):
+    """The piece of memory an address lies in, as the system names it, and those beside it."""
+    lines = run("vmmap", "-interleaved", str(pid), seconds=120).stdout.split("\n")
+    for i, line in enumerate(lines):
+        at = re.search(r" ([0-9a-f]+)-([0-9a-f]+) ", line)
+        if at and int(at[1], 16) <= address < int(at[2], 16):
+            return " | ".join(" ".join(x.split()) for x in lines[max(0, i - 2):i + 3])
+    return "no region"
+
+
+def a_round(v, r):
+    for _ in range(5):
+        v.key("PageDown")
+        v.ask("resize", w=r.randrange(300, 1500), h=r.randrange(200, 900))
+        time.sleep(0.1)
+        v.ask("second", do="open", w=500, h=320)
+        v.key("1")
+        time.sleep(0.1)
+        v.ask("second", do="close")
+        v.key("f")
+    if PANELS:
+        v.choose("Open\u2026")
+        v.panel()
+        v.mac("refuse")
+        W.wait("it to go", lambda: v.numbers()[2] == 0)
+    v.key("F11")
+    time.sleep(1.5)
+    v.key("F11")
+    time.sleep(1.5)
+    v.ask("resize", w=W.SIZE[0], h=W.SIZE[1])
+    v.until("it to be idle", lambda s: not s["loading"], 30)
+    time.sleep(2)
 
 
 def at_rest(place, name):

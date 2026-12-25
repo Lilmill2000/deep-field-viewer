@@ -48,11 +48,14 @@ fn system(style: &Style) -> Box<dyn Letters> {
     Box::new(SystemFont::new(style).unwrap())
 }
 
-/// The formats 1.1.0 has, as it has them. (Its PDF is a JPEG page and no other; that
-/// ours can be without loss came with P6-E1.)
+/// The formats 1.1.0 has, as it has them. (Its PDF is a JPEG page and no other, and its
+/// JPEG XR has no tick for no loss; ours came with P6-E1 and P6-F12.)
 fn of_1_1_0() -> Vec<&'static SaveFormat> {
-    static PDF: LazyLock<SaveFormat> = LazyLock::new(|| SaveFormat { lossless: false, ..*formats::SAVE.iter().find(|f| f.key == "pdf").unwrap() });
-    formats::SAVE[..16].iter().map(|f| if f.key == "pdf" { &*PDF } else { f }).collect()
+    static THERE: LazyLock<Vec<SaveFormat>> = LazyLock::new(|| {
+        let with_loss = |f: &SaveFormat| matches!(f.key, "pdf" | "jxr");
+        formats::SAVE[..16].iter().map(|f| SaveFormat { lossless: f.lossless && !with_loss(f), ..*f }).collect()
+    });
+    THERE.iter().collect()
 }
 
 fn photo() -> Picture {
@@ -268,9 +271,11 @@ fn to_look_at() {
 /// stands where); or another one, `DFV_STEPS=file`.
 fn table() -> impl Iterator<Item = Vec<&'static str>> {
     let text = match std::env::var_os("DFV_STEPS") {
-        Some(file) => String::leak(std::fs::read_to_string(file).unwrap()),
-        None => include_str!("../tables/panel_steps.txt"),
+        Some(file) => std::fs::read_to_string(file).unwrap(),
+        None => include_str!("../tables/panel_steps.txt").into(),
     };
+    // (1.1.0 saved every picture as 8-bit.)
+    let text: &str = String::leak(text.replace("(shown and saved as 8-bit)", "(shown as 8-bit)"));
     text.lines().map(|l| l.split('\t').collect())
 }
 
@@ -605,7 +610,7 @@ fn what_goes_on_outside_decides_what_can_be_done() {
     let buttons = |rig: &Rig| [id::PREVIEW, id::EXPORT_NOW, id::CANCEL, id::OPEN_RESULT, id::SHOW_IN_FOLDER].map(|id| rig.on(id));
     assert_eq!((rig.says(id::PICTURE), buttons(&rig)), (words::NO_IMAGE, [false; 5]));
     rig.open(photo());
-    assert_eq!(rig.says(id::PICTURE), "DSC_0001.NEF\n6,000 \u{d7} 4,000 px, 14-bit (shown and saved as 8-bit)\nAdobe RGB (1998) (shown as sRGB)");
+    assert_eq!(rig.says(id::PICTURE), "DSC_0001.NEF\n6,000 \u{d7} 4,000 px, 14-bit (shown as 8-bit)\nAdobe RGB (1998) (shown as sRGB)");
     assert_eq!(buttons(&rig), [true, true, false, false, false]);
     assert_eq!(rig.panel.wishes(), [Wish::Crop]);
 

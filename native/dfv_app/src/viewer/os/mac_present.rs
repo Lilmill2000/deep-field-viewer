@@ -14,7 +14,7 @@
 
 use std::ptr::{null_mut, NonNull};
 
-use super::mac_sys::{class, dictionary, number, rect_of, send, string, CgRect, Id, Owned, Pool};
+use super::mac_sys::{class, dictionary, is, number, rect_of, send, string, CgRect, Id, Owned, Pool};
 use super::mac_text::srgb;
 use crate::viewer::chrome::clip;
 use crate::viewer::render::{in_rows, BackBuffer, Rect, CANVAS};
@@ -312,7 +312,7 @@ impl Layer {
         send!(l, c"setFrame:", rect_of(send!(l, c"superlayer"; Id), c"bounds") => CgRect; ());
         send!(l, c"setContentsScale:", self.dpi.max(1) as f64 / 96.0 => f64; ());
         // ("Top" is where y is largest: in a layer that is turned over, below.)
-        let over: bool = send!(l, c"contentsAreFlipped"; bool);
+        let over: bool = is!(l, c"contentsAreFlipped");
         send!(l, c"setContentsGravity:", if over { kCAGravityBottomLeft } else { kCAGravityTopLeft } => Id; ());
     }
 }

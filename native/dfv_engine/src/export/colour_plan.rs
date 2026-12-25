@@ -2,7 +2,7 @@
 //! `imaging.colour_plan` (imaging.py:2270-2297), line for line, and the sRGB
 //! profile the app embeds (`imaging.srgb_profile_bytes`, 274-281).
 
-use crate::colour::{profile_is_srgb, profile_name};
+use crate::colour::{profile_name, srgb_already};
 use crate::error::Error;
 use crate::export::formats::SaveFormat;
 
@@ -62,9 +62,9 @@ fn plan(convert: bool, embed: Embed, note: String) -> Result<ColourPlan, Error> 
 /// `imaging.colour_plan(icc, colour, fmt, grey, lossless)`.
 ///
 /// grey: the source has one colour channel (held as R = G = B). lossless:
-/// the file is saved without loss (in a format that offers both). An Err
-/// comes from the engine's colour module when it cannot be sure of
-/// Python's answer (`needs_fallback`).
+/// the file is saved without loss (in a format that offers both). A profile
+/// that no way leads from is treated as one that can't be read is: the
+/// picture is saved with its numbers as they are shown (P5-9).
 pub fn colour_plan(
     icc: Option<&[u8]>,
     colour: Colour,
@@ -82,11 +82,13 @@ pub fn colour_plan(
     let name = name.unwrap_or_default();
     // What kind of numbers the profile describes (bytes(icc[16:20])).
     let space = &icc[16.min(icc.len())..20.min(icc.len())];
-    if name == "unreadable profile" || (space == b"GRAY" && !grey) {
-        // Damaged, or a one-channel profile on a colour picture.
+    let already = if space == b"RGB " || space == b"GRAY" { srgb_already(icc) } else { Some(true) };
+    let Some(already) = already.filter(|_| name != "unreadable profile" && (space != b"GRAY" || grey)) else {
+        // Damaged, of a kind not followed, or a one-channel profile on a
+        // colour picture.
         let tagged = if carries { ", tagged as sRGB" } else { "" };
         return plan(false, srgb, format!("{name} can't be used; pixels unchanged{tagged}"));
-    }
+    };
     if space == b"GRAY" {
         return plan(true, srgb, format!("converted {name} to sRGB"));
     }
@@ -94,7 +96,7 @@ pub fn colour_plan(
         // CMYK, Lab ...: the pixels were brought to sRGB when the file was read.
         return plan(false, srgb, format!("converted {name} to sRGB"));
     }
-    if profile_is_srgb(icc)? {
+    if already {
         return plan(false, if carries { Embed::Source } else { Embed::Nothing }, format!("kept {name}"));
     }
     if colour == Colour::Srgb || !fmt.icc || !profile_is_print_ready(Some(&name)) {

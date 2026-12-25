@@ -14,6 +14,8 @@
 //! - `extra`: the table of all save kinds, and the writers of the others;
 //! - `details`: the EXIF, XMP and IPTC that each of them takes along;
 //! - `made`: the pixels a writer is given when they aren't the picture's own;
+//! - `rich`: a picture with transparency or more than 8 bits, and what of it a
+//!   format doesn't keep;
 //! - `parts` and `reduced`: a picture that is too big for the memory;
 //! - `progress`: how far a save is; `anim`: several pictures in one file.
 //!
@@ -39,6 +41,7 @@ pub mod piece;
 pub mod png;
 pub(crate) mod progress;
 mod reduced;
+mod rich;
 pub mod target;
 pub mod tiff;
 pub mod webp;
@@ -56,7 +59,7 @@ use crate::budget::ram_for_an_open;
 use crate::error::{Error, ErrorKind};
 use crate::how::Count;
 use crate::mapped::Mapped;
-use crate::meta::{Blocks, Remove};
+use crate::meta::Remove;
 use crate::paths::{dirname, long_path};
 use crate::sink::Frame;
 use crate::sniff::Kind;
@@ -75,6 +78,7 @@ use jpeg::Stop;
 use made::{Made, Maker, Whole};
 use progress::{Stage, Told};
 pub use progress::Progress;
+pub use rich::{keeps_line, loses, memory, Lost, Memory, Why};
 use webp::Tags;
 
 /// The formats written by a file of their own here, from rows as they come
@@ -121,8 +125,12 @@ pub struct Request {
     pub part: Option<PathBuf>,
     /// The folder has just taken another file, so it isn't tried first.
     pub folder_tried: bool,
+    /// One of many at the same time: when what the picture has beyond 8-bit RGB
+    /// doesn't fit the memory it was given, it is refused (`ErrorKind::Memory`),
+    /// for the caller to try again with more. Else it is saved without that.
+    pub all_or_none: bool,
     /// 8 bits a channel, whatever more the picture has and the format keeps.
-    /// (No format is given more yet: E5.)
+    /// (Its transparency is kept all the same.)
     pub eight_bits: bool,
     /// What not to keep of the picture's EXIF, XMP and IPTC (`details`).
     pub remove: Remove,
@@ -154,6 +162,7 @@ impl Request {
             dump_pixels: None,
             part: None,
             folder_tried: false,
+            all_or_none: false,
             eight_bits: false,
             remove: Remove::default(),
             progress: None,
@@ -210,6 +219,9 @@ pub enum Road {
     Parts,
     /// None were needed: the file's own data was put in the new one.
     AsItIs,
+    /// The whole picture with its transparency and all its bits, in memory
+    /// (`rich`).
+    Rich,
 }
 
 /// How long each part of the export took, in ms (for `--trace`).
@@ -235,47 +247,6 @@ pub struct Phases {
     pub replace_ms: Option<f64>,
 }
 
-/// Something of the picture that the file saved from it doesn't have.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Lost {
-    /// It has so many bits a channel, and 8 were written.
-    Bits(u8),
-    /// These of its EXIF, XMP and IPTC, or a part of them; and the format's name.
-    Details(Blocks, Why, &'static str),
-    /// All of them: its file isn't the one any more that was opened, or isn't there.
-    Source,
-}
-
-/// Why details are left out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Why {
-    /// They can't be read.
-    Damaged,
-    /// The format has no place for them.
-    NoPlace,
-    /// The format has a place, and they are too long for it.
-    NoRoom,
-}
-
-impl Lost {
-    /// The line about it.
-    pub fn words(&self) -> String {
-        match self {
-            Lost::Bits(bits) => format!("The {bits}-bit original is saved with 8 bits per channel."),
-            Lost::Source => "The picture's file was changed or removed after it was opened: the details in it (EXIF, XMP, IPTC) were left out.".into(),
-            Lost::Details(blocks, why, format) => {
-                let what = blocks.words();
-                match why {
-                    Why::Damaged => format!("The picture's {what} details are damaged and were left out."),
-                    Why::NoPlace => format!("{format} has no place for the picture's {what} details: they were left out."),
-                    Why::NoRoom => format!("{format} has no room for all of the picture's {what} details: some were left out."),
-                }
-            }
-        }
-    }
-}
-
 /// What was written: `export_image`'s dict (imaging.py:2562-2571).
 #[derive(Clone, Debug)]
 pub struct Saved {
@@ -294,7 +265,7 @@ pub struct Saved {
     pub resampler: Option<&'static str>,
     /// colour_plan's note.
     pub colour: String,
-    /// The picture was held in memory (`Road::Memory`).
+    /// The picture was held in memory (`Road::Memory`, `Rich`).
     pub from_ram: bool,
     /// The format's label.
     pub format: &'static str,
@@ -308,16 +279,12 @@ pub struct Saved {
 pub enum NotYet {
     /// No writer for this format.
     Format(&'static str),
-    /// A colour conversion the engine can't match. The profile's name,
-    /// when it has one that can be read.
-    Colour { profile: Option<String> },
 }
 
 /// Why nothing was saved.
 #[derive(Debug)]
 pub enum Refusal {
-    /// The load's error (`store.error`): "Couldn't read" (or "not yet" when
-    /// the engine leaves the picture to a fallback).
+    /// The load's error (`store.error`): "Couldn't read".
     Load(Error),
     /// Python's own refusal: `plain_words(e, Save)` tells it.
     Words(Error),
@@ -421,9 +388,10 @@ fn loading_work(h: &Header) -> f64 {
 
 fn writing_work(key: &str, lossless: bool, pixels: f64) -> f64 {
     let each = match (key, lossless) {
-        ("jpeg", _) | ("pdf", false) => 12.0,
-        ("png", _) | ("pdf", true) => 60.0,
+        ("jpeg" | "hdr" | "psd" | "pcx" | "sgi" | "wbmp" | "xbm", _) | ("pdf", false) => 12.0,
+        ("png" | "exr" | "xpm", _) | ("pdf", true) => 60.0,
         ("tiff", _) => 25.0,
+        ("jxr", _) => 45.0,
         ("jxl" | "webp" | "avif" | "gif" | "jp2" | "heic", _) => 150.0,
         _ => 3.0,
     };
@@ -470,6 +438,8 @@ struct Job<'a> {
     started: Instant,
     lost: Vec<Lost>,
     details: Details,
+    /// Where a pointer made of a pointer points (`ico::point`).
+    hot_spot: Option<[f64; 2]>,
     phases: Phases,
 }
 
@@ -478,7 +448,8 @@ impl<'a> Job<'a> {
         let started = Instant::now();
         let mut lost = s.lost.clone();
         let details = Details::of(store, req, s, &mut lost);
-        Job { started, lost, ..Job::with(details, req, out, s, cancel) }
+        let hot_spot = if req.fmt.key == "cur" { extra::ico::hot_spot(store.header(), s.b, s.angle) } else { None };
+        Job { started, lost, hot_spot, ..Job::with(details, req, out, s, cancel) }
     }
 
     /// `new` with these details, and nothing told of any.
@@ -500,6 +471,7 @@ impl<'a> Job<'a> {
             cancel,
             started: Instant::now(),
             lost: Vec::new(),
+            hot_spot: None,
             phases: Phases::default(),
         }
     }
@@ -529,6 +501,9 @@ impl<'a> Job<'a> {
             rows_done: &|rows| told(rows as f64 / high),
         };
         let r = extra::save(&self.part, key, &page);
+        if key == "jxr" && r.is_ok() && self.embed.is_some() && !extra::jxr::tagged(&self.part) {
+            self.note = extra::jxr::words_without_profile(&self.note, false);
+        }
         self.phases.encode_ms = Some(ms_since(t));
         r
     }
@@ -562,7 +537,7 @@ impl<'a> Job<'a> {
             }
             "tiff" => {
                 let meta = &self.details.meta;
-                let options = tiff::options(rows.width(), rows.height(), self.req.bigtiff_from.saturating_sub(meta.len()));
+                let options = tiff::options(rows.width(), rows.height(), self.req.bigtiff_from, meta, rows.shape());
                 tiff::write_from(&self.part, rows, self.embed, self.ppi, meta, self.threads, &options, self.cancel, told).map(drop)
             }
             "jxl" => {
@@ -589,6 +564,10 @@ impl<'a> Job<'a> {
             target::remove(&self.part);
             return Err(Refusal::Cancelled);
         }
+        if let Some(e) = self.hot_spot.and_then(|at| extra::ico::point(&self.part, at, [self.out_w, self.out_h]).err()) {
+            target::remove(&self.part);
+            return Err(extra::io_refusal(e));
+        }
         let at = if self.req.part.is_some() {
             &self.part
         } else {
@@ -601,8 +580,8 @@ impl<'a> Job<'a> {
             progress.finish();
         }
         let bytes = std::fs::metadata(long_path(at)).map(|m| m.len()).unwrap_or(0);
-        let (width, height) = match extra::of(self.req.fmt.key).and_then(|row| row.keeps.square) {
-            Some(most) => [self.out_w.max(self.out_h).min(most); 2].into(),
+        let (width, height) = match extra::icon_side(self.req.fmt.key, self.out_w, self.out_h) {
+            Some(side) => (side, side),
             None => (self.out_w, self.out_h),
         };
         Ok(Saved {
@@ -614,7 +593,7 @@ impl<'a> Job<'a> {
             seconds: self.started.elapsed().as_secs_f64(),
             resampler,
             colour: self.note,
-            from_ram: self.phases.road == Road::Memory,
+            from_ram: matches!(self.phases.road, Road::Memory | Road::Rich),
             format: self.req.fmt.label,
             lost: self.lost,
             phases: self.phases,
@@ -626,6 +605,7 @@ impl<'a> Job<'a> {
 /// decide, before any pixel is read. `ram`: the free memory the decisions see
 /// (None: what is free now).
 struct Steps<'a> {
+    header: &'a Header,
     icc: Option<&'a [u8]>,
     /// (cx, cy, w, h) and the angle.
     b: [f64; 4],
@@ -634,6 +614,9 @@ struct Steps<'a> {
     out_h: u32,
     ppi: f64,
     embed: Option<&'a [u8]>,
+    /// No profile says what the numbers in the new file are, and nothing else
+    /// does: a TIFF's floats that stay as they are.
+    untold: bool,
     convert: bool,
     note: String,
     part: PathBuf,
@@ -691,13 +674,7 @@ fn steps<'a>(h: &'a Header, req: &Request, out: &Path, ram: Option<u64>, reading
     let ppi = req.ppi.unwrap_or_else(|| h.ppi.and_then(sane_ppi).unwrap_or(96.0));
 
     // 6. Colour.
-    let plan = match colour_plan(icc, req.colour, spec, h.grey, lossless) {
-        Ok(p) => p,
-        Err(_) => {
-            let profile = crate::colour::profile_name(icc).ok().flatten();
-            return Err(Refusal::NotYet(NotYet::Colour { profile }));
-        }
-    };
+    let plan = colour_plan(icc, req.colour, spec, h.grey, lossless).map_err(Refusal::Words)?;
     let embed: Option<&[u8]> = match plan.embed {
         Embed::Nothing => None,
         Embed::Srgb => Some(srgb_profile_bytes()),
@@ -718,9 +695,9 @@ fn steps<'a>(h: &'a Header, req: &Request, out: &Path, ram: Option<u64>, reading
     target::check_folder(out, req.folder_tried).map_err(Refusal::Words)?;
 
     let free = ram.unwrap_or_else(ram_for_an_open);
-    // (More than 8 bits aren't written yet: E5.)
-    let lost = Vec::from_iter((h.bits > 8).then_some(Lost::Bits(h.bits)));
-    Ok(Steps { lost, icc, b, angle, out_w, out_h, ppi, embed, convert: plan.convert, note: plan.note, part, raw, working, free })
+    // (On the plain road.)
+    let lost = rich::lost(h, spec, req.eight_bits, None);
+    Ok(Steps { header: h, lost, icc, b, angle, out_w, out_h, ppi, embed, untold: false, convert: plan.convert, note: plan.note, part, raw, working, free })
 }
 
 /// Save the picture that `store` opened as `req` says: from its file, or with
@@ -736,6 +713,9 @@ pub fn save(store: &Arc<Store>, req: &Request, out: &Path, cancel: &AtomicI32) -
     // (Before a long load.)
     asked_for(h, req)?;
     store.scratch_beside(dirname(&long_path(out)));
+    if let Some(saved) = rich::save(store, false, req, out, cancel, None) {
+        return saved;
+    }
     if store.on_disk() || reduced::small_part(h, req) {
         if let Some(saved) = reduced::by_parts(store, req, out, cancel) {
             return saved;
@@ -745,7 +725,7 @@ pub fn save(store: &Arc<Store>, req: &Request, out: &Path, cancel: &AtomicI32) -
     let over = store.on_disk() && target::same_file(out, &h.path);
     let frame = Arc::new(store.frame_to_save(over).map_err(Refusal::Load)?);
     let loading = Arc::clone(store).start(Arc::clone(&frame));
-    let saved = export(store, &frame, req, out, cancel);
+    let saved = plain(store, &frame, req, out, cancel);
     let _ = loading.join();
     saved
 }
@@ -811,13 +791,30 @@ pub fn export(store: &Store, frame: &Frame, req: &Request, out: &Path, cancel: &
     if h.top > 0 {
         return reduced::save(store, req, out, cancel);
     }
+    // (A picture that its load warned of is saved as it is shown.)
+    let loading = Stage::all(req.progress.as_deref()).upto(0.2);
+    if rich::wanted(h, req) && wait_for_load(store, cancel, loading).is_ok() && store.status().warning().is_none() {
+        if let Some(saved) = rich::save(store, true, req, out, cancel, None) {
+            return saved;
+        }
+    }
+    plain(store, frame, req, out, cancel)
+}
+
+/// `export` on the plain road: 8-bit RGB.
+fn plain(store: &Store, frame: &Frame, req: &Request, out: &Path, cancel: &AtomicI32) -> Result<Saved, Refusal> {
+    let h = store.header();
 
     // §6: steps 3-8 worked out while the load runs. When they lead to the
     // shortest road with room, the encode follows the load; any other
     // answer (a refusal included) is worked out again once the load has
     // ended, so that the load's error comes first, as in Python.
     if let Some(saved) = follow::try_follow(store, frame, req, out, cancel) {
-        return saved;
+        // (Only now the load has said whether anything can be seen through.)
+        return saved.map(|mut saved| {
+            saved.lost.retain(|l| *l != Lost::Transparency || !h.opaque.is());
+            saved
+        });
     }
 
     // 2. The store: wait, raise its error, refuse a partial load.
@@ -850,17 +847,11 @@ pub fn export(store: &Store, frame: &Frame, req: &Request, out: &Path, cancel: &
     job.finish(resampler)
 }
 
-/// `_converted_to_srgb`'s conversion: the engine's port of LittleCMS, or
-/// "not yet" where it can't match libvips.
+/// `_converted_to_srgb`'s conversion: the engine's port of LittleCMS.
+/// (`colour_plan` said that there is one.)
 fn conversion(icc: Option<&[u8]>, grey: bool) -> Result<crate::colour::ToSrgb, Refusal> {
-    match crate::colour::plan_saving(icc, grey) {
-        Ok(Some(t)) => Ok(t),
-        // (colour_plan said convert: the engine's own test disagrees.)
-        Ok(None) | Err(_) => {
-            let profile = crate::colour::profile_name(icc).ok().flatten();
-            Err(Refusal::NotYet(NotYet::Colour { profile }))
-        }
-    }
+    let to = crate::colour::plan_saving(icc, grey).map_err(Refusal::Words)?;
+    to.ok_or_else(|| Refusal::Words(Error::internal("the colours need converting, and need none")))
 }
 
 impl Job<'_> {

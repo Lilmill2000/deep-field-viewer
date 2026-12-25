@@ -1,5 +1,6 @@
-//! P6-W1: the uncompressed writers (BMP, TGA, QOI, the PPM family, FITS), and
-//! what holds for every writer, PDF (export_pdf.rs) too.
+//! P6-W1 and F16: the uncompressed writers (BMP, TGA, QOI, the PPM family,
+//! FITS) and the rarer formats, and what holds for every writer, PDF
+//! (export_pdf.rs) too.
 //!
 //! - Every picture read back by the engine's own readers, exactly: from 1 x 1
 //!   up, odd sizes, one row, one column, 65,535 and 65,536 wide, and a crop
@@ -14,6 +15,11 @@
 //! compares them with the files Python writes.
 
 mod common;
+#[cfg_attr(windows, path = "common/job.rs")]
+#[cfg_attr(not(windows), path = "common/job_linux.rs")]
+mod job;
+#[path = "common/tries.rs"]
+mod tries;
 
 use std::io::{self, Cursor, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -25,13 +31,19 @@ use common::fixture::{load, PLENTY};
 use dfv_engine::export::extra::{self, Out, Page, Pixels};
 use dfv_engine::export::geometry::View;
 use dfv_engine::export::{formats, Refusal};
-use dfv_engine::rare::{pam, pfm, Values};
+use dfv_engine::rare::{self, pam, pfm, Values};
 use dfv_engine::rich::{Picture, Samples};
 use dfv_engine::{plain_words, small, Doing};
 
 /// The formats that keep every pixel of an 8-bit picture.
-const EXACT: [&str; 7] = ["bmp", "tga", "qoi", "ppm", "pam", "pfm", "fits"];
-const ALL: [&str; 8] = ["bmp", "tga", "qoi", "ppm", "pgm", "pam", "pfm", "fits"];
+const EXACT: [&str; 11] = ["bmp", "tga", "qoi", "ppm", "pam", "pfm", "fits", "exr", "pcx", "psd", "dds"];
+/// Those that have no reader here (yet), or don't keep every colour: Python's
+/// readers look at them (`check_extra.py`), and the writers' own tests.
+const OTHERS: [&str; 5] = ["hdr", "sgi", "wbmp", "xbm", "xpm"];
+const ALL: [&str; 19] = [
+    "bmp", "tga", "qoi", "ppm", "pgm", "pam", "pfm", "fits", "exr", "pcx", "psd", "dds", "hdr", "sgi", "wbmp", "xbm", "xpm",
+    "icns", "cur",
+];
 
 /// All of them, and a PDF's two kinds of pages (`Page::lossless`).
 fn all() -> impl Iterator<Item = (&'static str, bool)> {
@@ -129,7 +141,14 @@ fn there_and_back(key: &'static str, name: &str, page: &Page) -> (u32, u32, Vec<
 
 #[test]
 fn every_format_reads_back() {
-    let sizes = [(1, 1), (2, 3), (3, 2), (5, 7), (333, 211), (1, 999), (999, 1), (4099, 601), (65_535, 3), (65_536, 2)];
+    // (What an older version of this test left there, Python would read again.)
+    for old in std::fs::read_dir(folder()).unwrap().flatten() {
+        if old.file_name().as_encoded_bytes()[0].is_ascii_digit() {
+            std::fs::remove_file(old.path()).unwrap();
+        }
+    }
+    let sizes =
+        [(1, 1), (2, 3), (3, 2), (5, 7), (333, 211), (1, 999), (999, 1), (4099, 601), (30_000, 5), (65_535, 3), (65_536, 2)];
     for (n, (w, h)) in sizes.into_iter().enumerate() {
         for look in LOOKS {
             // (Each look at every size, but the big ones once.)
@@ -140,12 +159,20 @@ fn every_format_reads_back() {
             let name = format!("{w}x{h}-{look:?}").to_lowercase();
             std::fs::write(folder().join(format!("{name}.rgb")), &pixels).unwrap();
             let page = Page { threads: 1 + n % 4, ppi: 300.0, ..Page::new(Pixels::Plain(view(&pixels, w, h))) };
-            for key in EXACT {
-                if key == "tga" && w > 65_535 {
-                    let path = folder().join(format!("{name}.tga"));
+            for key in EXACT.into_iter().chain(OTHERS) {
+                // What is over a format's own limit, which the words name. (That of BMP
+                // is 1.1.0's, for old programs: the writer itself knows none.)
+                let most = formats::save(key).unwrap().max_side as u32;
+                if most > 0 && w > most && key != "bmp" {
+                    let path = folder().join(format!("{name}.{key}"));
                     let said = words(extra::save(&path, key, &page));
-                    assert!(said.contains("65,535 px on a side"), "{said}");
+                    assert!(said.contains(&format!("{},{:03} px on a side", most / 1000, most % 1000)), "{said}");
                     assert!(!path.exists());
+                    continue;
+                }
+                if OTHERS.contains(&key) {
+                    let path = folder().join(format!("{name}.{key}"));
+                    extra::save(&path, key, &page).unwrap_or_else(|e| panic!("{key} {name}: {e:?}"));
                     continue;
                 }
                 let (rw, rh, read) = there_and_back(key, &name, &page);
@@ -323,6 +350,123 @@ fn rich_pictures_keep_what_the_format_can() {
     }
 }
 
+/// The same for the rarer formats: opacity in OpenEXR, Photoshop, DDS and SGI,
+/// 16 bits in Photoshop and (as light) OpenEXR and HDR, float in the last two.
+/// (Python's readers look at the files too.)
+#[test]
+fn rarer_formats_keep_what_they_can() {
+    let (w, h) = (301u32, 703u32);
+    let rgba = picture(Look::Noise, w, h, 4);
+    let mut dice = Dice(5);
+    let wide: Vec<u16> = (0..w as usize * h as usize * 4).map(|_| dice.roll() as u16).collect();
+    let rgb16 = wide[..w as usize * h as usize * 3].to_vec();
+    let float: Vec<f32> = rgb16.iter().map(|&v| v as f32 / 9000.0 - 0.5).collect();
+    // (Numbers that half floats hold: up to 11 bits, times a power of two.)
+    let halves: Vec<f32> = rgb16.iter().map(|&v| (v % 2048) as f32 * 2f32.powi((v / 2048) as i32 % 20 - 14)).collect();
+    let rich = |alpha, samples| Picture { width: w, height: h, alpha, samples };
+    let save = |key: &'static str, name: &str, p: &Picture| {
+        let path = folder().join(format!("{name}{}", formats::save(key).unwrap().ext));
+        extra::save(&path, key, &Page { threads: 4, ..Page::new(Pixels::Rich(p)) }).unwrap();
+        std::fs::read(path).unwrap()
+    };
+    let light = |v: f64| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    let floats = |values: Values| -> Vec<f32> {
+        match values {
+            Values::F32(v) => v,
+            // (A sign, 5 bits of exponent, 10 of the number.)
+            Values::F16(v) => v
+                .into_iter()
+                .map(|h| {
+                    let (e, m) = ((h >> 10 & 31) as i32, (h & 1023) as f32);
+                    let size = if e == 0 { m * 2f32.powi(-24) } else { (1024.0 + m) * 2f32.powi(e - 25) };
+                    if h >> 15 == 1 { -size } else { size }
+                })
+                .collect(),
+            _ => panic!("no floats"),
+        }
+    };
+
+    // OpenEXR: light, times the opacity; whole numbers of 16 bits and floats to the bit.
+    let exr = |file: &[u8]| rare::exr::read(file, PLENTY, &|| ()).ok().unwrap().array;
+    let (deep, shown) = (rich(false, Samples::U16(rgb16.clone())), rich(false, Samples::F32(float.clone())));
+    let (thin8, thin16) = (rich(true, Samples::U8(rgba.clone())), rich(true, Samples::U16(wide.clone())));
+    let file = save("exr", "exr-alpha8", &thin8);
+    let array = exr(&file);
+    assert_eq!(array.channels, 4);
+    let read = floats(array.values);
+    for (got, s) in read.chunks_exact(4).zip(rgba.chunks_exact(4)) {
+        let a = s[3] as f64 / 255.0;
+        for (g, want) in got.iter().zip([light(s[0] as f64 / 255.0) * a, light(s[1] as f64 / 255.0) * a, light(s[2] as f64 / 255.0) * a, a]) {
+            // (To half a step of a half float: 11 bits.)
+            assert!((*g as f64 - want).abs() <= want / 2047.0 + 3e-8, "{g}, not {want}");
+        }
+    }
+    let read = floats(exr(&save("exr", "exr-alpha16", &thin16)).values);
+    for (got, s) in read.chunks_exact(4).zip(wide.chunks_exact(4)) {
+        let a = s[3] as f64 / 65535.0;
+        let want = light(s[1] as f64 / 65535.0) * a;
+        assert!((got[1] as f64 - want).abs() <= want * 2e-7 && (got[3] as f64 - a).abs() < 1e-7, "{got:?}, not {want}");
+    }
+    let read = floats(exr(&save("exr", "exr-16", &deep)).values);
+    for (&v, &l) in rgb16.iter().zip(&read) {
+        let shown = dfv_engine::rare::tone::srgb_curve(l as f64) * 65535.0;
+        assert!((shown - v as f64).abs() < 0.01, "{v}: {shown}");
+    }
+    assert!(floats(exr(&save("exr", "exr-float", &shown)).values) == float);
+    let small = save("exr", "exr-half", &rich(false, Samples::F32(halves.clone())));
+    assert!(small.windows(6).any(|b| b == b"B\0\x01\0\0\0"), "not in half floats");
+    assert!(floats(exr(&small).values) == halves);
+
+    // HDR: each pixel to half a step of its brightest.
+    for (name, p, want) in [
+        ("hdr-16", &deep, rgb16.iter().map(|&v| light(v as f64 / 65535.0)).collect::<Vec<f64>>()),
+        ("hdr-float", &shown, float.iter().map(|&v| v.max(0.0) as f64).collect()),
+    ] {
+        let read = floats(rare::rgbe::read(&save("hdr", name, p), PLENTY).ok().unwrap().array.values);
+        for (got, want) in read.chunks_exact(3).zip(want.chunks_exact(3)) {
+            let step = want.iter().fold(0f64, |a, b| a.max(*b)) / 128.0;
+            assert!(got.iter().zip(want).all(|(g, w)| (*g as f64 - w).abs() <= step * 0.501), "{got:?}, not {want:?}");
+        }
+    }
+
+    // Photoshop: on white, as the finished picture is; the layer has the colours as they are.
+    let white = |v: u32, a: u32, most: u32| (v * a + most * (most - a) + most / 2) / most;
+    let file = save("psd", "psd-alpha8", &thin8);
+    let Values::U8(read) = rare::psd::read(&file, PLENTY).ok().unwrap().array.values else { panic!() };
+    let want: Vec<u8> = rgba.chunks_exact(4).flat_map(|s| [0, 1, 2].map(|c| white(s[c] as u32, s[3] as u32, 255) as u8)).collect();
+    assert!(read == want);
+    let file = save("psd", "psd-alpha16", &thin16);
+    let Values::U16(read) = rare::psd::read(&file, PLENTY).ok().unwrap().array.values else { panic!() };
+    let want: Vec<u16> = wide.chunks_exact(4).flat_map(|s| [0, 1, 2].map(|c| white(s[c] as u32, s[3] as u32, 65535) as u16)).collect();
+    assert!(read == want);
+    let file = save("psd", "psd-16", &deep);
+    let Values::U16(read) = rare::psd::read(&file, PLENTY).ok().unwrap().array.values else { panic!() };
+    assert!(read == rgb16);
+
+    for key in ["dds", "sgi", "cur", "icns"] {
+        save(key, "rich", &thin8);
+    }
+    // What `Row::keeps` rules out is refused, not written wrongly.
+    for (key, p) in [("dds", &deep), ("sgi", &deep), ("pcx", &deep), ("cur", &deep), ("hdr", &thin8), ("xbm", &thin8), ("psd", &shown)] {
+        let path = folder().join("refused-too.part");
+        assert!(!words(extra::save(&path, key, &Page::new(Pixels::Rich(p)))).is_empty());
+        assert!(!path.exists());
+    }
+}
+
+/// The icons of pictures of every shape, for Python's readers.
+#[test]
+fn icons_to_be_read_elsewhere() {
+    for (w, h) in [(1, 1), (9, 15), (16, 16), (32, 32), (100, 40), (256, 256), (128, 128), (300, 200), (1024, 1024), (2000, 1500), (40_000, 3)] {
+        let pixels = picture(Look::Photo, w, h, 3);
+        std::fs::write(folder().join(format!("icon-{w}x{h}.rgb")), &pixels).unwrap();
+        for key in ["cur", "icns"] {
+            let path = folder().join(format!("icon-{w}x{h}.{key}"));
+            extra::save(&path, key, &Page { threads: 4, ..Page::new(Pixels::Plain(view(&pixels, w, h))) }).unwrap();
+        }
+    }
+}
+
 /// Swallows what is written, and fails once it is full as a disk does.
 struct Disk {
     room: u64,
@@ -356,7 +500,9 @@ fn a_full_disk_is_said_in_words() {
     for (key, lossless) in all() {
         let page = Page { threads: 4, lossless, ..Page::new(Pixels::Plain(view(&pixels, w, h))) };
         let write = extra::of(key).unwrap().write.unwrap();
-        for room in [0, 2_000_000] {
+        // (When there is no room at all, and when it ends in the middle.)
+        let half = to_memory(key, &page).len() as u64 / 2;
+        for room in [0, half] {
             let said = words(write(&page, &mut Disk { room, held: 0 } as &mut dyn Out));
             assert!(said.contains("The disk is full"), "{key}: {said}");
         }
@@ -379,6 +525,18 @@ fn pictures_over_4_gb() {
     assert_eq!(disk.held, 0);
     write("fits", &mut disk).unwrap();
     assert_eq!(disk.held, 2880 + 4_800_000_000u64.next_multiple_of(2880));
+
+    // What is packed: only what comes out too large is refused.
+    let mut disk = Disk { room: u64::MAX, held: 0 };
+    write("sgi", &mut disk).unwrap();
+    assert!(disk.held < 100_000_000);
+    let noise = picture(Look::Noise, w, 1, 3);
+    let page = |w, h| Page { threads: 8, ..Page::new(Pixels::Plain(View { data: &noise, stride: 0, w, h })) };
+    let write = |key: &str, page| words((extra::of(key).unwrap().write.unwrap())(&page, &mut Disk { room: u64::MAX, held: 0 }));
+    let said = write("sgi", page(w, h));
+    assert!(said.starts_with("SGI can't hold more than 4 GB (this is 40,000 x 40,000)"), "{said}");
+    let said = write("psd", page(30_000, 30_000));
+    assert!(said.starts_with("Photoshop can't hold more than 2 GB (this is 30,000 x 30,000)"), "{said}");
 }
 
 /// Cancelled when a third of the rows are done: no file, and an answer at once.
@@ -390,25 +548,28 @@ fn cancel_and_progress() {
     for (key, lossless) in all() {
         for threads in [1, 8] {
             let part = folder().join(format!("cancel-{key}-{threads}.part"));
-            let cancel = AtomicI32::new(0);
-            let asked: Mutex<Option<Instant>> = Mutex::new(None);
-            let page = Page {
-                threads,
-                lossless,
-                cancel: &cancel,
-                rows_done: &|rows| {
-                    if rows >= h / 3 && cancel.swap(1, Ordering::AcqRel) == 0 {
-                        *asked.lock().unwrap() = Some(Instant::now());
-                    }
-                },
-                ..Page::new(Pixels::Plain(view(&pixels, w, h)))
-            };
-            let r = extra::save(&part, key, &page);
-            let took = asked.lock().unwrap().unwrap().elapsed();
-            assert!(matches!(r, Err(Refusal::Cancelled)), "{key}: {r:?}");
-            assert!(!part.exists(), "{key}");
-            println!("{key} (lossless: {lossless}) on {threads} threads stopped after {took:?}");
-            assert!(took < Duration::from_millis(50), "{key} on {threads} threads: {took:?}");
+            let what = format!("{key} (lossless: {lossless}) on {threads} threads");
+            tries::within(&what, Duration::from_millis(50), threads, || {
+                let cancel = AtomicI32::new(0);
+                let asked: Mutex<Option<Instant>> = Mutex::new(None);
+                let page = Page {
+                    threads,
+                    lossless,
+                    cancel: &cancel,
+                    rows_done: &|rows| {
+                        if rows >= h / 3 && cancel.swap(1, Ordering::AcqRel) == 0 {
+                            *asked.lock().unwrap() = Some(Instant::now());
+                        }
+                    },
+                    ..Page::new(Pixels::Plain(view(&pixels, w, h)))
+                };
+                let r = extra::save(&part, key, &page);
+                let took = asked.lock().unwrap().unwrap().elapsed();
+                assert!(matches!(r, Err(Refusal::Cancelled)), "{key}: {r:?}");
+                assert!(!part.exists(), "{key}");
+                println!("{what} stopped after {took:?}");
+                Some(took)
+            });
 
             let told = Mutex::new(vec![0]);
             let page = Page {
@@ -466,16 +627,13 @@ fn cancel_in_a_long_run() {
                 }
             })
         };
-        // (Twice for one that was slow: other programs may have had the cores.
+        // (Again for one that was slow: other programs may have had the cores.
         // A loop that doesn't look is slow each time.)
-        let limit = Duration::from_millis(50);
         let stopped: Vec<Duration> = (1..8)
-            .map(|part| whole * part / 8)
-            .filter_map(|when| stop(when).and_then(|t| if t < limit { Some(t) } else { stop(when) }))
+            .filter_map(|part| tries::within(&format!("{threads} threads, cancelled at {part}/8"), Duration::from_millis(50), threads, || stop(whole * part / 8)))
             .collect();
         println!("one colour on {threads} threads: {whole:?}, stopped after {stopped:?}");
         assert!(stopped.len() > 2, "{stopped:?}");
-        assert!(stopped.iter().all(|t| *t < limit), "{threads} threads: {stopped:?}");
     }
 }
 
@@ -492,11 +650,35 @@ fn a_picture_without_pixels_is_refused() {
     }
 }
 
+/// `DFV_WRITER="key;width;height;threads;photo" cargo test --release -p dfv_engine
+/// --test export_extra -- --ignored --nocapture takes`, a process for each:
+/// what a writer takes beside the picture's own pixels, in MB, for the table of
+/// export_formats.rs. ("noise" in place of "photo" is what nothing can pack.)
+#[test]
+#[ignore]
+fn takes() {
+    let Ok(v) = std::env::var("DFV_WRITER") else { return };
+    let v: Vec<&str> = v.split(';').collect();
+    let [w, h, threads] = [v[1], v[2], v[3]].map(|n| n.parse::<u32>().unwrap());
+    let look = if v[4] == "noise" { Look::Noise } else { Look::Photo };
+    let pixels = picture(look, w, h, 3);
+    let page = Page { threads: threads as usize, ..Page::new(Pixels::Plain(view(&pixels, w, h))) };
+    let part = folder().join(format!("takes-{}-{}.part", v[0], std::process::id()));
+    let key = extra::TABLE.iter().find(|r| r.key == v[0]).unwrap().key;
+    let before = job::committed();
+    let started = Instant::now();
+    extra::save(&part, key, &page).unwrap();
+    let took = started.elapsed();
+    let bytes = std::fs::metadata(&part).unwrap().len();
+    let _ = std::fs::remove_file(&part);
+    println!("{key} {w} x {h} on {threads}, {look:?}: {:.1} MB, {took:.1?}, {bytes} bytes", (job::peak() - before) as f64 / 1e6);
+}
+
 /// `cargo test --release -p dfv_engine --test export_extra -- --ignored --nocapture speed`
 /// How long each writer takes, to memory and to a file, on the raw RGB pixels
 /// named by DFV_RAW ("path;width;height"), else a made picture of 18 megapixels.
 #[test]
-#[ignore]
+#[ignore = "a measurement"]
 fn speed() {
     let (pixels, w, h) = match std::env::var("DFV_RAW") {
         Ok(v) => {
@@ -519,7 +701,9 @@ fn speed() {
     };
     println!("{w} x {h}; medians of 11, ms");
     println!("{:<5} {:>8} {:>10} {:>10} {:>10} {:>10}", "", "threads", "memory", "new memory", "file", "MB");
-    for key in ALL {
+    // (DFV_KEYS: only these.)
+    let only = std::env::var("DFV_KEYS").unwrap_or_default();
+    for key in ALL.into_iter().filter(|k| only.is_empty() || only.split(',').any(|o| o == *k)) {
         let write = extra::of(key).unwrap().write.unwrap();
         for threads in [1, 2, 16] {
             let page = Page { threads, ..Page::new(Pixels::Plain(view(&pixels, w, h))) };

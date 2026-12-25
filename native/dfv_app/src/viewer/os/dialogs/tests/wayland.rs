@@ -91,7 +91,7 @@ fn with_window(globals: &'static [(&'static str, u32)], f: impl FnOnce(*mut std:
     let (tell, told) = channel();
     let serves = std::thread::spawn(move || compositor(theirs, globals, tell));
     let Ok(wayland) = Connection::from_socket(ours) else {
-        eprintln!("skipped: no libwayland-client here");
+        eprintln!("no libwayland-client here: skipped");
         return;
     };
     let (all, mut queue) = registry_queue_init::<Client>(&wayland).unwrap();

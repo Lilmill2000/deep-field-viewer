@@ -25,14 +25,18 @@
 //!   grey (LittleCMS's 33-point grey table) and 12 on table profiles.
 //! - Where LittleCMS opens a profile but builds no transform from it (tags
 //!   missing or damaged; on every fixture Python's conversion fails there),
-//!   and on the few kinds not followed (device links), the answer is a
-//!   `needs_fallback` error, never a guess.
+//!   and on the few kinds not followed (device links, abstract profiles,
+//!   named colours), there is no conversion: the numbers are shown and saved
+//!   as they are. No profile keeps a picture from opening or being saved
+//!   (P5-9).
 //! - `libpng_iccp`: what libvips keeps of a PNG's profile, for the PNG
 //!   reader's header (`png/mod.rs`).
 
 use crate::error::Error;
 
+pub mod adobe_rgb;
 pub mod cmyk;
+mod deep;
 mod icc;
 mod lcms;
 mod pipe;
@@ -141,8 +145,10 @@ pub fn lcms_opens(icc: &[u8]) -> bool {
     lcms_header(icc).is_some()
 }
 
-fn unsure(what: &str) -> Error {
-    Error::internal(format!("colour profile: {what}")).fallback()
+/// Why there is no way from a profile to sRGB. (Inside this module: `plan`
+/// makes "as it is" of it.)
+fn no_way(what: &str) -> Error {
+    Error::internal(format!("colour profile: {what}"))
 }
 
 /// The `str.strip()` Python applies to the name: Unicode white space, and
@@ -152,63 +158,50 @@ fn py_strip(s: &str) -> &str {
 }
 
 /// UTF-16 units to a String up to the first NUL (`wcslen`); a lone surrogate
-/// (which Python keeps and Rust cannot) is left to the fallback.
-fn wide(units: &[u16]) -> Result<String, Error> {
+/// (which Python keeps and Rust cannot) becomes U+FFFD.
+fn wide(units: &[u16]) -> String {
     let n = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-    String::from_utf16(&units[..n]).map_err(|_| unsure("a name with a lone surrogate"))
+    String::from_utf16_lossy(&units[..n])
 }
 
 /// `cmsMLUsetASCII` then `wcslen`: bytes up to the first NUL, each widened
 /// as a signed char is (a byte from 0x80 up becomes U+FF80..U+FFFF).
-fn ascii_wide(bytes: &[u8]) -> Result<String, Error> {
+fn ascii_wide(bytes: &[u8]) -> String {
     let units: Vec<u16> =
         bytes.iter().take_while(|&&b| b != 0).map(|&b| if b < 0x80 { b as u16 } else { 0xFF00 | b as u16 }).collect();
     wide(&units)
 }
 
 /// The description tag as `cmsReadTag` and Pillow's `_profile_read_mlu`
-/// give it: Ok(None) where Pillow gets None (missing, a type a description
-/// can't have, or a tag LittleCMS fails to read).
-fn description(icc: &[u8], head: &Header) -> Result<Option<String>, Error> {
-    let Some(pos) = head.tags.iter().position(|t| &t.sig == b"desc") else {
-        return Ok(None);
-    };
-    let tag = head.tags[pos];
-    if head.tags[..pos].iter().any(|t| t.offset == tag.offset && t.size == tag.size) {
-        // A linked tag: LittleCMS reads the other tag's data under rules
-        // this port does not follow.
-        return Err(unsure("a linked description tag"));
-    }
+/// give it: None where Pillow gets None (missing, a type a description
+/// can't have, or a tag LittleCMS fails to read). One that is linked (its
+/// data is another tag's too) is read where it lies, like any other.
+fn description(icc: &[u8], head: &Header) -> Option<String> {
+    let tag = head.tags.iter().find(|t| &t.sig == b"desc")?;
     if tag.size < 8 {
-        return Ok(None);
+        return None;
     }
     let data = &icc[tag.offset as usize..(tag.offset as usize + tag.size as usize)];
     let body = &data[8..];
     match &data[0..4] {
         b"desc" => {
             // Type_Text_Description_Read: the ASCII part; the rest is skipped.
-            let Some(count) = be32(body, 0) else { return Ok(None) };
-            let rest = &body[4..];
-            if (rest.len() as u64) < count as u64 {
-                return Ok(None);
-            }
-            Ok(Some(ascii_wide(&rest[..count as usize])?))
+            let count = be32(body, 0)?;
+            body[4..].get(..count as usize).map(ascii_wide)
         }
-        b"text" => Ok(Some(ascii_wide(body)?)),
+        b"text" => Some(ascii_wide(body)),
         b"mluc" => mluc(body),
-        _ => Ok(None),
+        _ => None,
     }
 }
 
 /// Type_MLU_Read, then `cmsMLUgetWide(mlu, "en", <no country>)` as Pillow
 /// calls it: an entry in English with no country, else the first in
 /// English, else the first.
-fn mluc(body: &[u8]) -> Result<Option<String>, Error> {
-    let (Some(count), Some(rec_len)) = (be32(body, 0), be32(body, 4)) else {
-        return Ok(None);
-    };
+fn mluc(body: &[u8]) -> Option<String> {
+    let (count, rec_len) = (be32(body, 0)?, be32(body, 4)?);
     if rec_len != 12 {
-        return Ok(None);
+        return None;
     }
     let size_of_tag = body.len() as u64;
     let size_of_header = 12 * count as u64 + 8;
@@ -216,28 +209,23 @@ fn mluc(body: &[u8]) -> Result<Option<String>, Error> {
     let mut largest = 0u64;
     for i in 0..count as usize {
         let at = 8 + 12 * i;
-        let Some(rec) = body.get(at..at + 12) else { return Ok(None) };
+        let rec = body.get(at..at + 12)?;
         let lang = [rec[0], rec[1]];
         let country = [rec[2], rec[3]];
         let len = be32(rec, 4).unwrap() as u64;
         let offset = be32(rec, 8).unwrap() as u64;
         if offset & 1 == 1 || offset < size_of_header + 8 || offset + len > size_of_tag + 8 {
-            return Ok(None);
+            return None;
         }
         let begin = offset - size_of_header - 8;
         entries.push((lang, country, begin, len));
         largest = largest.max(begin + len);
     }
-    if largest & 1 == 1 {
-        return Ok(None);
+    if largest & 1 == 1 || entries.is_empty() {
+        return None;
     }
     let block_at = 8 + 12 * count as u64;
-    let Some(block) = body.get(block_at as usize..(block_at + largest) as usize) else {
-        return Ok(None);
-    };
-    if entries.is_empty() {
-        return Ok(None);
-    }
+    let block = body.get(block_at as usize..(block_at + largest) as usize)?;
     let pick = entries
         .iter()
         .position(|e| &e.0 == b"en" && e.1 == [0, 0])
@@ -248,7 +236,7 @@ fn mluc(body: &[u8]) -> Result<Option<String>, Error> {
         .chunks_exact(2)
         .map(|c| u16::from_be_bytes([c[0], c[1]]))
         .collect();
-    Ok(Some(wide(&units)?))
+    Some(wide(&units))
 }
 
 /// `imaging.profile_name`: None without a profile, "unreadable profile"
@@ -260,7 +248,7 @@ pub fn profile_name(icc: Option<&[u8]>) -> Result<Option<String>, Error> {
     let Some(head) = lcms_header(icc) else {
         return Ok(Some("unreadable profile".into()));
     };
-    let name = description(icc, &head)?.unwrap_or_default();
+    let name = description(icc, &head).unwrap_or_default();
     let name = py_strip(&name);
     Ok(Some(if name.is_empty() { "unnamed profile".into() } else { name.into() }))
 }
@@ -268,18 +256,23 @@ pub fn profile_name(icc: Option<&[u8]>) -> Result<Option<String>, Error> {
 /// The road LittleCMS takes to sRGB from an RGB profile, or from a grey one
 /// for a grey picture.
 fn road(icc: &[u8], head: &Header) -> Result<How, Error> {
+    let stages = stages(icc, head)?;
+    Ok(if &icc[16..20] == b"GRAY" { How::Grey(Box::new(pipe::grey8(stages))) } else { How::Lcms(pipe::rgb8(stages)) })
+}
+
+/// The stages of that road.
+fn stages(icc: &[u8], head: &Header) -> Result<Vec<pipe::Stage>, Error> {
     if &icc[20..24] != b"XYZ " && &icc[20..24] != b"Lab " {
-        return Err(unsure("a connection space that is neither XYZ nor Lab"));
+        return Err(no_way("a connection space that is neither XYZ nor Lab"));
     }
     if [b"link", b"abst", b"nmcl"].iter().any(|c| &icc[12..16] == *c) {
-        return Err(unsure("a device link, an abstract profile or named colours"));
+        return Err(no_way("a device link, an abstract profile or named colours"));
     }
     let icc = Icc { data: icc, tags: &head.tags };
     let grey = &icc.data[16..20] == b"GRAY";
-    let stages = pipe::link(&icc, if grey { 1 } else { 3 }).map_err(|no| match no {
-        No::Refused(why) | No::NotPorted(why) => unsure(why),
-    })?;
-    Ok(if grey { How::Grey(Box::new(pipe::grey8(stages))) } else { How::Lcms(pipe::rgb8(stages)) })
+    pipe::link(&icc, if grey { 1 } else { 3 }).map_err(|no| match no {
+        No::Refused(why) | No::NotPorted(why) => no_way(why),
+    })
 }
 
 /// `imaging.profile_is_srgb` on the way an RGB profile's numbers go to
@@ -288,6 +281,20 @@ fn is_srgb(how: &How) -> bool {
     let mut out = SRGB_PROBE;
     how.run(&mut out);
     SRGB_PROBE.iter().zip(&out).all(|(&a, &b)| (a as i32 - b as i32).abs() <= SRGB_LIMIT)
+}
+
+/// Whether a picture may go by `how`: its greys, from black to white, have to
+/// come out in order (or in the reverse one: a negative), as greys and not in
+/// one brightness. A damaged table or curve is read as well as it goes, and
+/// paints wild colours; the picture is shown as it is then (P5-9).
+fn believable(how: &How) -> bool {
+    let mut greys: Vec<u8> = (0..=8u32).flat_map(|i| [(i * 255 / 8) as u8; 3]).collect();
+    how.run(&mut greys);
+    let coloured = greys.chunks_exact(3).any(|c| c.iter().max().unwrap() - c.iter().min().unwrap() > 160);
+    let light: Vec<i32> = greys.chunks_exact(3).map(|c| c.iter().map(|&v| v as i32).sum::<i32>() / 3).collect();
+    // (How far it climbs anywhere on the way, and how far it falls.)
+    let most = |up: i32| (0..9).flat_map(|i| (i..9).map(move |j| (i, j))).map(|(i, j)| (light[j] - light[i]) * up).max().unwrap();
+    !coloured && (light[8] - light[0]).abs() >= 64 && most(1).min(most(-1)) <= 64
 }
 
 /// LittleCMS's `cmsIsMatrixShaper`.
@@ -321,15 +328,19 @@ fn libvips_takes(icc: &[u8], head: &Header) -> bool {
     head.version <= LCMS_2_20 && intent(icc, head).is_some()
 }
 
-/// `imaging.profile_is_srgb`: false for no profile or one LittleCMS
-/// refuses.
+/// `imaging.profile_is_srgb`: false for no profile, one LittleCMS refuses and
+/// one that can't be followed.
 pub fn profile_is_srgb(icc: &[u8]) -> Result<bool, Error> {
-    match lcms_header(icc) {
-        None => Ok(false),
-        // LittleCMS can't build an RGB to RGB transform from another space.
-        Some(_) if &icc[16..20] != b"RGB " => Ok(false),
-        Some(head) => Ok(is_srgb(&road(icc, &head)?)),
-    }
+    // (LittleCMS can't build an RGB to RGB transform from another space.)
+    Ok(icc.get(16..20) == Some(b"RGB ") && srgb_already(icc) == Some(true))
+}
+
+/// Whether the numbers of a picture with this RGB or grey profile are sRGB's
+/// already; None when no way leads from it (it is damaged, or of a kind not
+/// followed), and they are taken as they are.
+pub fn srgb_already(icc: &[u8]) -> Option<bool> {
+    let how = road(icc, &lcms_header(icc)?).ok().filter(believable)?;
+    Some(matches!(how, How::Lcms(_)) && is_srgb(&how))
 }
 
 /// A conversion of a picture's numbers to sRGB, made once per picture.
@@ -369,12 +380,17 @@ impl std::fmt::Debug for ToSrgb {
 /// `imaging.needs_srgb(icc, grey)` and, when it is true, the conversion
 /// `_converted_to_srgb` makes: Ok(None) when the numbers are shown as they
 /// are (no profile, sRGB already, or a profile that can't be used), Ok(Some)
-/// when they must be converted, Err with `needs_fallback` when the engine
-/// cannot be sure of Python's answer or cannot match its conversion.
+/// when they must be converted.
 ///
 /// `grey`: the picture has one colour channel, held as R = G = B
 /// (`Header::grey`).
 pub fn plan(icc: Option<&[u8]>, grey: bool) -> Result<Option<ToSrgb>, Error> {
+    Ok(way(icc, grey)?.filter(|t| believable(&t.how)))
+}
+
+/// `plan`, whatever comes of the greys: what LittleCMS makes of the profile.
+/// (The tests compare it with LittleCMS itself.)
+pub fn way(icc: Option<&[u8]>, grey: bool) -> Result<Option<ToSrgb>, Error> {
     let Some(icc) = icc.filter(|i| !i.is_empty()) else {
         return Ok(None);
     };
@@ -386,12 +402,12 @@ pub fn plan(icc: Option<&[u8]>, grey: bool) -> Result<Option<ToSrgb>, Error> {
         if !grey {
             return Ok(None); // a one-channel profile on a colour picture
         }
-        return Ok(Some(ToSrgb { how: road(icc, &head)? }));
+        return Ok(road(icc, &head).ok().map(|how| ToSrgb { how }));
     }
     if space != b"RGB " {
         return Ok(None); // CMYK, Lab ...: brought to sRGB when read, or not at all
     }
-    let how = road(icc, &head)?;
+    let Ok(how) = road(icc, &head) else { return Ok(None) };
     Ok((!is_srgb(&how)).then_some(ToSrgb { how }))
 }
 
@@ -408,6 +424,9 @@ pub fn plan_saving(icc: Option<&[u8]>, grey: bool) -> Result<Option<ToSrgb>, Err
     }
     Ok(plan)
 }
+
+pub(crate) use deep::shown;
+pub use deep::{plan_deep, Deep};
 
 /// What libvips keeps of a PNG's iCCP profile as the picture's profile
 /// (`imaging._plan_any_png` takes the profile from libvips' header). libvips
@@ -652,6 +671,6 @@ mod tests {
 
     #[test]
     fn signed_char_widening() {
-        assert_eq!(ascii_wide(b"Caf\xe9\0junk").unwrap(), "Caf\u{ffe9}");
+        assert_eq!(ascii_wide(b"Caf\xe9\0junk"), "Caf\u{ffe9}");
     }
 }

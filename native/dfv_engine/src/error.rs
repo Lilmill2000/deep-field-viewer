@@ -74,8 +74,6 @@ pub struct Error {
     pub said: Vec<String>,
     /// `.final`: no other planner tries (imaging.py:783).
     pub final_: bool,
-    /// Phase 1 only: a kind or layout left for 1.7 (WIC/libvips).
-    pub needs_fallback: bool,
     /// Some only for errors carrying Windows' words (none of the engine's own).
     pub errno: Option<i32>,
 }
@@ -95,7 +93,6 @@ impl Error {
             reason,
             said: Vec::new(),
             final_: false,
-            needs_fallback: false,
             errno: None,
         }
     }
@@ -141,12 +138,14 @@ impl Error {
     }
 
     /// An OS error in Windows' words: `errno` set, the kind from the errno
-    /// (ENOENT FileNotFound, EACCES/EPERM Permission, else Os), and the text
-    /// the CRT's `strerror`.
+    /// (ENOENT FileNotFound, EACCES/EPERM Permission, ENOMEM Memory, else Os), and
+    /// the text the CRT's `strerror`. (For ENOMEM that is "Not enough space": Python's
+    /// `imaging` said the disk was full when a file couldn't be made for want of memory.)
     pub fn from_errno(errno: i32) -> Error {
         let kind = match errno {
             2 => ErrorKind::FileNotFound,
             1 | 13 => ErrorKind::Permission,
+            12 => ErrorKind::Memory,
             _ => ErrorKind::Os,
         };
         Error {
@@ -161,11 +160,6 @@ impl Error {
         self
     }
 
-    /// The same error, marked as left for a later fallback reader (1.7).
-    pub fn fallback(mut self) -> Error {
-        self.needs_fallback = true;
-        self
-    }
 
     /// The OS's `strerror` for this error's `errno`, as Python's `exc.strerror`.
     pub fn strerror(&self) -> Option<&'static str> {
@@ -318,6 +312,7 @@ mod tests {
 
     #[test]
     fn memory_and_disk_full() {
+        assert_eq!(plain_words(&Error::from_errno(12), Doing::Save), messages::NO_MEMORY_SAVE);
         let e = Error::memory(messages::NO_MEMORY_TO_READ);
         assert_eq!(plain_words(&e, Doing::Open), messages::NO_MEMORY_OPEN);
         assert_eq!(plain_words(&e, Doing::Read), messages::NO_MEMORY_READ);

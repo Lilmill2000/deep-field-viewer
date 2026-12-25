@@ -406,12 +406,12 @@ pub fn exif_facts(exif: Option<&[u8]>) -> (u8, Option<f64>) {
 }
 
 /// `str(PngError)` of a probe or decode that could not start: Damaged with
-/// dfv_core's words, left for the fallback readers (Python's libvips road).
+/// dfv_core's words.
 fn cant_start(e: &api::CoreError) -> Error {
     match e.code {
-        dfv_core::ERR_MEMORY => Error::memory(e.message.clone()).fallback(),
-        dfv_core::ERR_DATA | dfv_core::ERR_IO => Error::damaged(e.message.clone()).fallback(),
-        _ => Error::internal(e.message.clone()).fallback(),
+        dfv_core::ERR_MEMORY => Error::memory(e.message.clone()),
+        dfv_core::ERR_DATA | dfv_core::ERR_IO => Error::damaged(e.message.clone()).final_(),
+        _ => Error::internal(e.message.clone()).final_(),
     }
 }
 
@@ -483,6 +483,8 @@ pub(crate) fn plan_any_png(path: &Path, kind: Kind, budget: Budget) -> Result<Op
     header.turn = turn;
     header.bits = if probe.bit_depth == 16 { 16 } else { 8 };
     header.grey = matches!(probe.color_type, 0 | 4);
+    header.more = if refuse.is_none() { rich::more(&data) } else { None };
+    header.alpha = header.more.is_some_and(|m| m.alpha);
     header.band_h = BAND;
     let quiet = kind == Kind::Apng && !matches!(reader, apng::Reader::Libvips { .. });
     match reader {
@@ -555,6 +557,9 @@ fn decode_into(store: &Store, png: &AnyPng, out: &mut [u8], row: usize, sw: u32,
         None => api::png_decode(png.data.bytes(), out, row, sw, sh, PAGE, threads as i32, band_h as i32, status.cancel_flag(), &mut on_band),
     }))
     .map_err(panic_error)?;
+    if done.is_ok() && api::png_was_opaque() {
+        store.header().opaque.tell();
+    }
     match done {
         Ok(PngDone::Clean) => Ok(None),
         Ok(PngDone::Warned(_)) if png.quiet => Ok(None),

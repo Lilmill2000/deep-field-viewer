@@ -430,9 +430,15 @@ impl Convert {
     }
 
     /// What a strip that isn't in the file shows: samples of 0 on a page of ink
-    /// (white by most of them), else black, whatever a sample of 0 is.
-    pub fn nothing(&self) -> u8 {
-        if self.of_ink() == Some(true) { 255 } else { 0 }
+    /// (white by most of them); the page (`PAGE`) where there is an opacity, which is 0
+    /// there; else black, whatever a sample of 0 is. So is one with an opacity that is
+    /// `lost`: what was there isn't known.
+    pub fn nothing(&self, lost: bool) -> u8 {
+        let clear = match self {
+            Convert::Bytes(p) => p.alpha.is_some(),
+            Convert::General(g) => g.alpha.is_some(),
+        };
+        if clear && !lost || self.of_ink() == Some(true) { 255 } else { 0 }
     }
 
     /// Whether the decoded samples are the picture already (no conversion).

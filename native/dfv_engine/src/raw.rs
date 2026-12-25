@@ -189,6 +189,7 @@ fn preview_in(raw: &FlashRaw, len: usize) -> Option<RawPreview> {
             height: p.height,
             orientation: p.orientation.exif() as u8,
             ifd: u8::MAX,
+            adobe_rgb: None,
         })
 }
 
@@ -290,7 +291,9 @@ fn look(data: &[u8], workers: usize) -> Result<Look, Failed> {
         let turned = raw.metadata().orientation.exif() >= 5;
         let (width, height) = if turned { (h, w) } else { (w, h) };
         let size = |p: &RawPreview| p.width as u64 * p.height as u64;
-        let preview = find_in(data).into_iter().chain(preview_in(&raw, data.len())).max_by_key(size);
+        // (Of two alike the last: `find_in`'s, the one that is drawn first and that
+        // knows what the file says of its colours.)
+        let preview = preview_in(&raw, data.len()).into_iter().chain(find_in(data)).max_by_key(size);
         let m = raw.metadata();
         if f.cfa.is_none() && m.make.is_empty() && m.model.is_empty() {
             // An ordinary picture with a DNG's version in it (one grey or RGB
@@ -533,8 +536,9 @@ impl Sensor {
         Ok(how)
     }
 
-    /// The camera's preview, brought to the picture's size; the error is
-    /// what its reader said, if there is a preview at all.
+    /// The camera's preview, brought to the picture's size and, as the
+    /// picture has no profile, to sRGB; the error is what its reader said, if
+    /// there is a preview at all.
     fn by_preview(&self, out: &mut [u8], budget: Budget, cancel: &AtomicI32) -> Result<String, Option<String>> {
         let p = self.look.preview.filter(worth_showing).ok_or(None)?;
         let said = |e: Error| Some(format!("the camera's preview: {}", e.reason));
@@ -555,6 +559,11 @@ impl Sensor {
             let whole = [0.0, 0.0, pw as f64, ph as f64];
             dfv_core::api::resize_rgb8(rows, from, pw, ph, whole, out, to, w, h, 0, 0, budget.workers as i32, cancel)
                 .map_err(|e| Some(format!("the camera's preview: {}", e.message)))?;
+        }
+        // (After the scaling, as the window does with the preview it draws first. With
+        // a profile that can't be used the numbers stay as they are.)
+        if let Ok(Some(to)) = crate::colour::plan(store.header().icc.as_deref(), store.header().grey) {
+            to.convert_frame(out, w as usize).map_err(said)?;
         }
         Ok(preview_how(store.header()))
     }
@@ -586,7 +595,7 @@ fn without_alpha(px: &[u8], out: &mut [u8], w: usize, cancel: &AtomicI32, worker
 /// A refusal of the system's codec in words.
 fn words(r: Refused) -> String {
     match r {
-        Refused::Later(why) | Refused::Said(why) => why,
+        Refused::Said(why) => why,
         Refused::Unidentified => format!("{SYSTEM}: not known"),
         Refused::Error(e) => format!("{SYSTEM}: {}", e.reason),
     }

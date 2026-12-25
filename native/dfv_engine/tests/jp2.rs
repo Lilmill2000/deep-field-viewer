@@ -445,7 +445,6 @@ fn a_promise_of_a_huge_picture_is_refused() {
         fs::write(&path, with(w, h, tw, th)).unwrap();
         let started = std::time::Instant::now();
         let e = Store::open(&path, PLENTY).err().unwrap_or_else(|| panic!("{w} x {h} opened"));
-        assert!(!e.needs_fallback, "{w} x {h}: {e:?}");
         assert!(matches!(e.kind, ErrorKind::Damaged | ErrorKind::TooBig | ErrorKind::Unreadable | ErrorKind::Memory), "{e:?}");
         println!("{w} x {h}, tiles {tw} x {th}: {:?} in {:?}", e.kind, started.elapsed());
         assert!(started.elapsed().as_millis() < 500);

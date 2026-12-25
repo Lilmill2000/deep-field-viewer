@@ -20,6 +20,12 @@
 //!   times the raw strip size (tifffile's `_bytecount_format`);
 //! - the offsets and counts are filled in once every strip is written.
 //!
+//! A picture of the rich road (PHASE6_DESIGN 6.3) differs in what a pixel is
+//! (`Shape`): with a fourth sample, whose ExtraSamples (338) says that the
+//! colours are not multiplied by it; of 16 bits, differenced as such; or of
+//! 32-bit floats (SampleFormat 339 is 3) with the floating-point predictor (3).
+//! As above in all else, a strip having about as many bytes.
+//!
 //! With EXIF, XMP or IPTC (`meta::wrap::tiff`), whose entries join the IFD's, the
 //! directories and values these lead to stand right behind the header, where a
 //! maker's note keeps the place it had, and the IFD behind them.
@@ -172,6 +178,32 @@ fn pack(kind: u16, values: &[u64]) -> Vec<u8> {
     v
 }
 
+/// What a pixel is: so many samples, of 8 or 16 bits or 32-bit floats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub channels: usize,
+    pub bits: u16,
+}
+
+impl Shape {
+    pub const RGB8: Shape = Shape { channels: 3, bits: 8 };
+
+    /// Bytes a pixel.
+    pub(super) fn size(self) -> usize {
+        self.channels * self.bits as usize / 8
+    }
+
+    /// A row as the predictor makes it.
+    fn predict(self, row: &[u8], out: &mut [u8]) {
+        match (self.bits, self.channels) {
+            (8, 3) => lzw::predict_row(row, out),
+            (8, n) => lzw::predict_bytes(row, n, out),
+            (16, n) => lzw::predict_row16(row, n, out),
+            (_, n) => lzw::predict_floats(row, n, out),
+        }
+    }
+}
+
 /// The file's header and IFD, with these strip offsets and counts.
 struct Plan {
     layout: Layout,
@@ -181,7 +213,8 @@ struct Plan {
 }
 
 impl Plan {
-    fn new(width: u32, height: u32, rows_per_strip: u32, icc: Option<&[u8]>, ppi: f64, meta: &Meta, bigtiff: bool) -> Result<Plan, Error> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(width: u32, height: u32, rows_per_strip: u32, icc: Option<&[u8]>, ppi: f64, meta: &Meta, bigtiff: bool, shape: Shape) -> Result<Plan, Error> {
         let rows = rows_per_strip.clamp(1, height.max(1));
         let strips = height.div_ceil(rows) as usize;
         let offset_type = if bigtiff { LONG8 } else { LONG };
@@ -189,7 +222,7 @@ impl Plan {
             offset_type
         } else {
             // (tifffile: the raw size of the first strip, times 10 when compressed.)
-            let raw = rows as u64 * width as u64 * 3 * 10;
+            let raw = rows as u64 * width as u64 * shape.size() as u64 * 10;
             if raw < 1 << 16 {
                 SHORT
             } else if raw < 1 << 32 {
@@ -202,22 +235,29 @@ impl Plan {
             rational(ppi).ok_or_else(|| Error::value(format!("TIFF: can't write a resolution of {ppi} ppi")))?;
         let res = (num as u64) | (den as u64) << 32;
         let zeros = vec![0u64; strips];
+        let (n, float) = (shape.channels as u64, shape.bits == 32);
         let mut entries = vec![
             Entry { tag: 256, kind: LONG, count: 1, value: pack(LONG, &[width as u64]) },
             Entry { tag: 257, kind: LONG, count: 1, value: pack(LONG, &[height as u64]) },
-            Entry { tag: 258, kind: SHORT, count: 3, value: pack(SHORT, &[8, 8, 8]) },
+            Entry { tag: 258, kind: SHORT, count: n, value: pack(SHORT, &[shape.bits as u64; 4][..shape.channels]) },
             Entry { tag: 259, kind: SHORT, count: 1, value: pack(SHORT, &[5]) },
             Entry { tag: 262, kind: SHORT, count: 1, value: pack(SHORT, &[2]) },
             Entry { tag: 273, kind: offset_type, count: strips as u64, value: pack(offset_type, &zeros) },
-            Entry { tag: 277, kind: SHORT, count: 1, value: pack(SHORT, &[3]) },
+            Entry { tag: 277, kind: SHORT, count: 1, value: pack(SHORT, &[n]) },
             Entry { tag: 278, kind: LONG, count: 1, value: pack(LONG, &[rows as u64]) },
             Entry { tag: 279, kind: count_type, count: strips as u64, value: pack(count_type, &zeros) },
             Entry { tag: 282, kind: RATIONAL, count: 1, value: pack(RATIONAL, &[res]) },
             Entry { tag: 283, kind: RATIONAL, count: 1, value: pack(RATIONAL, &[res]) },
             Entry { tag: 284, kind: SHORT, count: 1, value: pack(SHORT, &[1]) },
             Entry { tag: 296, kind: SHORT, count: 1, value: pack(SHORT, &[2]) },
-            Entry { tag: 317, kind: SHORT, count: 1, value: pack(SHORT, &[2]) },
+            Entry { tag: 317, kind: SHORT, count: 1, value: pack(SHORT, &[if float { 3 } else { 2 }]) },
         ];
+        if n > 3 {
+            entries.push(Entry { tag: 338, kind: SHORT, count: 1, value: pack(SHORT, &[2]) });
+        }
+        if float {
+            entries.push(Entry { tag: 339, kind: SHORT, count: n, value: pack(SHORT, &[3; 4][..shape.channels]) });
+        }
         if let Some(icc) = icc.filter(|i| !i.is_empty()) {
             entries.push(Entry { tag: 34675, kind: UNDEFINED, count: icc.len() as u64, value: icc.to_vec() });
         }
@@ -331,7 +371,7 @@ fn add_details(entries: &mut Vec<Entry>, meta: &Meta, at: u64, bigtiff: bool) ->
 
 /// The layout `write` would give a picture of this size (for tests).
 pub fn layout(width: u32, height: u32, rows_per_strip: u32, icc: Option<&[u8]>, ppi: f64, bigtiff: bool) -> Result<Layout, Error> {
-    Plan::new(width, height, rows_per_strip, icc, ppi, &Meta::NONE, bigtiff).map(|p| p.layout)
+    Plan::new(width, height, rows_per_strip, icc, ppi, &Meta::NONE, bigtiff, Shape::RGB8).map(|p| p.layout)
 }
 
 /// How to write: everything `formats.save_array` decides, plus the test-only
@@ -356,16 +396,17 @@ pub fn write(
     bigtiff_from: u64,
     cancel: &AtomicI32,
 ) -> Result<u64, Refusal> {
-    write_with(part, pixels, icc, ppi, threads, &options(pixels.w, pixels.h, bigtiff_from), cancel)
+    write_with(part, pixels, icc, ppi, threads, &options(pixels.w, pixels.h, bigtiff_from, &Meta::NONE, Shape::RGB8), cancel)
 }
 
-/// What `formats.save_array` decides for a `w` x `h` picture: BigTIFF past
-/// `bigtiff_from` raw bytes, `tiff_strip_rows(w)` rows a strip.
-pub(super) fn options(w: u32, h: u32, bigtiff_from: u64) -> Options {
-    let raw = w as u64 * h as u64 * 3;
+/// What `formats.save_array` decides for a `w` x `h` picture whose pixels are
+/// `shape`: BigTIFF past `bigtiff_from` raw bytes, those of its details `meta`
+/// counted, and rows a strip as `tiff_strip_rows` has them for RGB.
+pub(super) fn options(w: u32, h: u32, bigtiff_from: u64, meta: &Meta, shape: Shape) -> Options {
+    let row = w as u64 * shape.size() as u64;
     Options {
-        bigtiff: raw > bigtiff_from,
-        rows_per_strip: tiff_strip_rows(w.max(1) as u64).min(u32::MAX as u64) as u32,
+        bigtiff: row * h as u64 > bigtiff_from.saturating_sub(meta.len()),
+        rows_per_strip: tiff_strip_rows((row / 3).max(1)).min(u32::MAX as u64) as u32,
         classic_limit: u32::MAX as u64,
     }
 }
@@ -420,7 +461,7 @@ pub(super) fn write_from(
     if is_cancelled(cancel) {
         return Err(Stop::Cancelled);
     }
-    let plan = Plan::new(w, h, options.rows_per_strip, icc, ppi, meta, options.bigtiff).map_err(Stop::Words)?;
+    let plan = Plan::new(w, h, options.rows_per_strip, icc, ppi, meta, options.bigtiff, pixels.shape()).map_err(Stop::Words)?;
     let file = File::create(part).map_err(Stop::Io)?;
     let mut sink = BufWriter::with_capacity(1 << 20, file);
     let result = encode(&mut sink, pixels, &plan, threads.max(1), options, cancel, told);
@@ -475,7 +516,10 @@ fn encode(
         let y0 = (n * rows).min(height);
         (y0 as u32, (y0 + rows).min(height) as u32)
     };
-    let row_len = width * 3;
+    let shape = pixels.shape();
+    let row_len = width * shape.size();
+    // (Rows between two looks at `cancel`: about 2 ms of work.)
+    let look = ((256 << 10) / row_len).clamp(1, 64);
     // Per thread: an encoder and a row of predicted bytes. Output buffers
     // come back once written.
     let tools: Mutex<Vec<(lzw::Encoder, Vec<u8>)>> = Mutex::new(Vec::new());
@@ -509,15 +553,16 @@ fn encode(
             let stride = pixels.stride();
             let strip = pixels.rows(y0, y1);
             enc.begin(&mut buf);
-            for y in 0..(y1 - y0) as usize {
-                if (y0 as usize + y) % 64 == 0 {
+            let n = (y1 - y0) as usize;
+            for y in 0..n {
+                if y % look == 0 {
                     if is_cancelled(cancel) {
                         return Err(CoreError { code: dfv_core::CANCELLED, message: "cancelled".into() });
                     }
-                    done.add(64.min(height - y0 as usize - y) as u64);
+                    done.add(look.min(n - y) as u64);
                 }
                 let start = y * stride;
-                lzw::predict_row(&strip[start..start + row_len], &mut scratch);
+                shape.predict(&strip[start..start + row_len], &mut scratch);
                 enc.push(&scratch, &mut buf);
             }
             enc.finish(&mut buf);

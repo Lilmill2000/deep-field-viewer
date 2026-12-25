@@ -299,17 +299,19 @@ pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan),
     let kind = kind_from_ext(&ext);
     let name = kind.unwrap_or("picture");
     let data = super::slurp(&header.file, budget, name, true).map_err(|r| match r {
-        Refused::Later(why) | Refused::Said(why) => Error::unreadable(messages::unreadable_kind(header.kind.display_name()), [why]).fallback(),
+        Refused::Said(why) => Error::unreadable(messages::unreadable_kind(header.kind.display_name()), [why]).final_(),
         Refused::Error(e) => e,
         Refused::Unidentified => Error::internal("unidentified"),
     })?;
     let boxes = Heif::parse(&data).ok();
     let icc = boxes.as_ref().and_then(|b| b.primary.and_then(|p| b.icc(p))).map(<[u8]>::to_vec);
+    let alpha = boxes.as_ref().is_some_and(|b| b.primary.is_some_and(|p| b.has_alpha(p)));
     let facts = boxes.as_ref().and_then(heic_facts);
     let size = facts.as_ref().map(|f| (f.width as usize, f.height as usize));
     let tiles = boxes.as_ref().filter(|_| hevc_decoder::READY && facts.is_some()).and_then(heic::plan).filter(|p| Some(p.size()) == size);
     let holds = size.map_or(0, |(w, h)| decoder_memory(boxes.as_ref(), w, h));
     drop(boxes);
+    header.alpha = alpha;
     header.icc = icc;
     header.ppi = None;
     header.band_h = BAND;
@@ -317,7 +319,7 @@ pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan),
     if let Some(facts) = facts {
         // `_codec_header`'s check, on the size Windows' codec will give (its "32bpp BGR" is 3 channels).
         fits_room(facts.width as usize, facts.height as usize, 3, budget, name).map_err(|r| match r {
-            Refused::Later(why) | Refused::Said(why) => Error::too_big(why).final_(),
+            Refused::Said(why) => Error::too_big(why).final_(),
             Refused::Error(e) => e,
             Refused::Unidentified => Error::internal("unidentified"),
         })?;
@@ -425,8 +427,10 @@ mod tests {
         let size = whole.facts.width as usize * whole.facts.height as usize * 3;
         let mut out = vec![0u8; size];
         // On a busy PC the first rows can be the last done (the decoder that has
-        // them starts late), and the word to stop comes too late: once more then.
-        for _ in 0..5 {
+        // them starts late), and the word to stop comes too late: once more
+        // then. (Five times weren't enough on a full one; one that never
+        // stops comes to the end every time, in 6 s here.)
+        for _ in 0..40 {
             let cancel = AtomicI32::new(0);
             let told = Told { upto: Default::default(), cancel: Some(&cancel) };
             let e = whole.decode_marking(&mut out, &cancel, 4, &told).unwrap_err();

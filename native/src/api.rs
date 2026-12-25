@@ -302,6 +302,13 @@ fn png_decode_with(
     }
 }
 
+/// Whether the PNG that this thread has decoded last (`png_decode`,
+/// `png_decode_file`) had an opacity for each pixel, all of them whole: nothing of
+/// it shows the page. A picture that failed, or whose transparency is a colour's, isn't.
+pub fn png_was_opaque() -> bool {
+    read::LAST_OPAQUE.with(|o| o.get())
+}
+
 /// What a PNG holds that 8-bit RGB does not; None: nothing. Rust only, as
 /// everything of the rich road.
 pub fn png_more(data: &[u8]) -> Result<Option<PngMore>, CoreError> {
@@ -771,6 +778,27 @@ pub fn png_write_rich(
     threads: i32,
     cancel: &AtomicI32,
 ) -> Result<PngWritten, CoreError> {
+    png_write_rich_watched(sink, src, pitch, width, height, icc, ppi, filter, codec, level, rows_per, threads, None, cancel)
+}
+
+/// `png_write_rich`, telling `watch` how far it is. (Its rows are all there.)
+#[allow(clippy::too_many_arguments)]
+pub fn png_write_rich_watched(
+    sink: &mut dyn Write,
+    src: PngPixels,
+    pitch: usize,
+    width: u32,
+    height: u32,
+    icc: Option<&[u8]>,
+    ppi: f64,
+    filter: i32,
+    codec: i32,
+    level: i32,
+    rows_per: u32,
+    threads: i32,
+    watch: Option<&dyn PngWatch>,
+    cancel: &AtomicI32,
+) -> Result<PngWritten, CoreError> {
     let (px, bytes, sample) = match src {
         PngPixels::Rgba8(s) => (Pixels::Rgba8, s, 1),
         PngPixels::Rgb16(s) => (Pixels::Rgb16, bytes_of(s), 2),
@@ -779,7 +807,7 @@ pub fn png_write_rich(
     let pitch = pitch.checked_mul(sample).ok_or_else(|| CoreError::args(format!("PNG: rows {pitch} samples apart")))?;
     fits("PNG", bytes.len(), pitch, width as usize * px.size(), height as usize)?;
     // SAFETY: `bytes` holds every row.
-    unsafe { write_png(sink, px, bytes.as_ptr(), pitch, width, height, icc, ppi, filter, codec, level, rows_per, threads, None, cancel) }
+    unsafe { write_png(sink, px, bytes.as_ptr(), pitch, width, height, icc, ppi, filter, codec, level, rows_per, threads, watch, cancel) }
 }
 
 fn bytes_of(samples: &[u16]) -> &[u8] {
@@ -1089,7 +1117,7 @@ fn damaged(why: &str) -> CoreError {
 
 /// A zlib stream (2-byte header, Adler-32 at the end) to bytes. The stream
 /// must be whole; bytes after its end are ignored. Output past `cap` bytes
-/// is refused (`ERR_DATA`) without being held, so a stream made to inflate to
+/// is refused (`NO_ROOM`) without being held, so a stream made to inflate to
 /// gigabytes costs at most `cap`.
 pub fn inflate_zlib(data: &[u8], cap: usize) -> Result<Vec<u8>, CoreError> {
     let mut inf = Inflate::new(15)?;
@@ -1100,7 +1128,7 @@ pub fn inflate_zlib(data: &[u8], cap: usize) -> Result<Vec<u8>, CoreError> {
             // Room for one byte past `cap`, to tell "exactly cap" from "more".
             let limit = cap.saturating_add(1);
             if made >= limit {
-                return Err(CoreError::new(ERR_DATA, format!("The compressed data holds more than {cap} bytes.")));
+                return Err(CoreError::new(NO_ROOM, format!("The compressed data holds more than {cap} bytes.")));
             }
             let grow = (out.len().max(1 << 16)).min(limit - made);
             out.try_reserve_exact(grow).map_err(|_| no_memory())?;
@@ -1121,7 +1149,7 @@ pub fn inflate_zlib(data: &[u8], cap: usize) -> Result<Vec<u8>, CoreError> {
         }
     }
     if made > cap {
-        return Err(CoreError::new(ERR_DATA, format!("The compressed data holds more than {cap} bytes.")));
+        return Err(CoreError::new(NO_ROOM, format!("The compressed data holds more than {cap} bytes.")));
     }
     out.truncate(made);
     Ok(out)

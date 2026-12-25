@@ -57,6 +57,11 @@ pub fn fit_zoom(w: u32, h: u32, cw: f64, ch: f64, s: f64) -> f64 {
     z.min(1.0).max(1e-4)
 }
 
+/// `zoom` held to `[min(fit * 0.5, 0.05), MAX_ZOOM]`.
+fn zoom_held(zoom: f64, g: &Geom) -> f64 {
+    (fit_zoom(g.w, g.h, g.cw, g.ch, g.s) * 0.5).min(0.05).max(MAX_ZOOM.min(zoom))
+}
+
 impl View {
     /// `Canvas.fit_view` (517-523): fit, centre, `fitted`.
     pub fn fit(w: u32, h: u32, cw: f64, ch: f64, s: f64) -> View {
@@ -66,6 +71,27 @@ impl View {
     /// `fit` for a `Geom`.
     pub fn fitted(g: &Geom) -> View {
         View::fit(g.w, g.h, g.cw, g.ch, g.s)
+    }
+
+    /// The view of a picture of `to` pixels that shows what this one shows of a
+    /// picture of `from`: a RAW file's JPEG, and the sensor's picture in its place
+    /// (P6-V13). A camera that is set to another shape cuts the JPEG alone, on two
+    /// sides; and a few pixels more or less are an edge cut, not another scale.
+    pub fn carried(&self, from: (u32, u32), to: (u32, u32), g: &Geom) -> View {
+        if self.fitted {
+            return View::fitted(g);
+        }
+        let near = |a: f64, b: f64, by: f64| (a / b - 1.0).abs() <= by;
+        let ((fw, fh), (tw, th)) = ((from.0.max(1) as f64, from.1.max(1) as f64), (to.0.max(1) as f64, to.1.max(1) as f64));
+        let (x, y) = (tw / fw, th / fh);
+        let scale = match (near(x, 1.0, 0.01) && near(y, 1.0, 0.01), near(x, y, 0.025)) {
+            (true, _) => 1.0,
+            (_, true) => x,
+            _ => x.min(y),
+        };
+        let mut v = View { zoom: zoom_held(self.zoom / scale, g), cx: (self.cx - fw / 2.0) * scale + tw / 2.0, cy: (self.cy - fh / 2.0) * scale + th / 2.0, fitted: false };
+        v.clamp(g);
+        v
     }
 
     /// `Canvas.to_widget` (501-503), device px relative to the canvas.
@@ -83,7 +109,7 @@ impl View {
     /// (device px from the canvas's top-left; None = the centre) where it is,
     /// no longer fitted, then `_clamp`.
     pub fn set_zoom(&mut self, zoom: f64, at: Option<(f64, f64)>, g: &Geom) {
-        let zoom = (fit_zoom(g.w, g.h, g.cw, g.ch, g.s) * 0.5).min(0.05).max(MAX_ZOOM.min(zoom));
+        let zoom = zoom_held(zoom, g);
         let (ax, ay) = at.unwrap_or((g.cw / 2.0, g.ch / 2.0));
         let (ix, iy) = self.to_image(ax, ay, g.cw, g.ch);
         self.zoom = zoom;
@@ -182,6 +208,40 @@ mod tests {
         // Never below 1e-4, also for a canvas smaller than the pad.
         assert_eq!(fit_zoom(100_000, 100_000, 5.0, 5.0, 1.0), 1e-4);
         assert_eq!(fit_zoom(0, 10, 100.0, 100.0, 1.0), 1.0);
+    }
+
+    /// A RAW file's JPEG and the sensor's picture: what lies at the middle of the one
+    /// lies at the middle of the other, and as large on the screen, wherever the view is.
+    #[test]
+    fn carried_to_the_sensors_picture() {
+        let geom = |(w, h): (u32, u32)| Geom { w, h, cw: 1600.0, ch: 900.0, s: 1.0 };
+        let jpeg = (5184, 3456);
+        // As large; a few pixels more, for which nothing is scaled; mRAW and sRAW; a JPEG
+        // cut to 16:9; and Sony's, which is a small one cut a little.
+        for (to, from, scale) in [
+            (jpeg, jpeg, 1.0),
+            ((5202, 3464), jpeg, 1.0),
+            ((3888, 2592), jpeg, 0.75),
+            ((2592, 1728), jpeg, 0.5),
+            (jpeg, (5184, 2920), 1.0),
+            ((6000, 4000), (1616, 1080), 6000.0 / 1616.0),
+        ] {
+            let mut v = View::fitted(&geom(from));
+            assert_eq!(v.carried(from, to, &geom(to)), View::fitted(&geom(to)));
+            v.set_zoom(1.25, Some((700.0, 500.0)), &geom(from));
+            let new = v.carried(from, to, &geom(to));
+            for at in [(0.0, 0.0), (700.0, 500.0), (1600.0, 900.0)] {
+                let (x, y) = v.to_image(at.0, at.1, 1600.0, 900.0);
+                let (x, y) = ((x - from.0 as f64 / 2.0) * scale + to.0 as f64 / 2.0, (y - from.1 as f64 / 2.0) * scale + to.1 as f64 / 2.0);
+                let on = new.to_widget(x, y, 1600.0, 900.0);
+                assert!((on.0 - at.0).abs() < 1e-6 && (on.1 - at.1).abs() < 1e-6, "{to:?}: {at:?} is at {on:?}");
+            }
+            assert!((new.zoom - 1.25 / scale).abs() < 1e-12 && !new.fitted);
+        }
+        // Never closer than any other view may be.
+        let mut v = View::fitted(&geom(jpeg));
+        v.set_zoom(MAX_ZOOM, None, &geom(jpeg));
+        assert_eq!(v.carried(jpeg, (2592, 1728), &geom((2592, 1728))).zoom, MAX_ZOOM);
     }
 
     #[test]

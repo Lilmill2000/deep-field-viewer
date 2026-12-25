@@ -5,10 +5,9 @@
 //!   opened and loaded through `Store`: camera RAW (TIFFs a camera's name or
 //!   tags keep from being plain TIFFs, which Windows' TIFF codec reads) and
 //!   JPEG XR (P5-8: every layout, `rare/jxr.rs`) must give exactly Python's
-//!   pixels and facts; what Python does not read
-//!   must be needs_fallback, except a HEIC Windows can't read, which gets Python's
-//!   words (`_unreadable("heif")`, PHASE5_DESIGN 4.2 and 6.1 row 12), and a
-//!   picture over the memory, Python's TooBig (6.1 row 6).
+//!   pixels and facts; what Windows can't read gets Python's words
+//!   (`_unreadable("heif")`, PHASE5_DESIGN 4.2 and 6.1 row 12), and a picture
+//!   over the memory, Python's TooBig (6.1 row 6).
 //! - `wicraw/`: the step under `_read_wic` alone. For every file Windows
 //!   reads, `wic::decode` must hand back exactly what `imagecodecs.wic_decode`
 //!   does (shape, type, samples, container and layout names), or refuse a
@@ -30,17 +29,14 @@ use common::{sha256, Json, Parser};
 use dfv_engine::small::wic;
 use dfv_engine::{messages, Budget, ErrorKind, Kind, Store};
 
-fn every(prefix: &str, kind: Kind, must: &[&str], later: &[&str]) {
+fn every(prefix: &str, kind: Kind, must: &[&str]) {
     let list = fixture::named(&[prefix]);
-    assert_eq!(list.len(), must.len() + later.len(), "{prefix}: {:?}", list.iter().map(|l| &l.0).collect::<Vec<_>>());
+    assert_eq!(list.len(), must.len(), "{prefix}: {:?}", list.iter().map(|l| &l.0).collect::<Vec<_>>());
     for (name, e) in &list {
-        if must.contains(&name.as_str()) {
-            assert!(e.at("how").str().is_some_and(|h| h.ends_with("via Windows codecs")), "{name}: {:?}", e.at("how"));
-        } else {
-            assert!(later.contains(&name.as_str()), "{name} is in neither list");
-        }
+        assert!(must.contains(&name.as_str()), "{name} is not in the list");
+        assert!(e.at("how").str().is_some_and(|h| h.ends_with("via Windows codecs")), "{name}: {:?}", e.at("how"));
     }
-    let read = fixture::check_all(&list, kind, |name| if must.contains(&name) { Want::Python { tolerance: 0 } } else { Want::Later });
+    let read = fixture::check_all(&list, kind, |_| Want::Python { tolerance: 0 });
     assert_eq!(read.len(), list.len());
 }
 
@@ -56,7 +52,6 @@ fn every_camera_raw_fixture() {
             // All black, or nearly: Python takes the RGBA Windows makes of the inks for inks (`wic_pixels`).
             "wic_raw_cmyk.dng", "wic_raw_cmyka.dng",
         ],
-        &[],
     );
 }
 
@@ -76,17 +71,18 @@ fn every_jpeg_xr_fixture() {
     assert_eq!(cut.len(), 1);
     let err = Store::open(&fixture::dir().join(&cut[0].0), fixture::PLENTY).err().unwrap();
     assert_eq!(err.kind, ErrorKind::Damaged, "{err:?}");
-    assert!(!err.needs_fallback && err.final_, "{err:?}");
+    assert!(err.final_, "{err:?}");
 }
 
 #[test]
-fn files_windows_cannot_read_are_left_for_later() {
+fn a_file_that_is_only_perhaps_a_raw_is_no_picture() {
     let list = fixture::named(&["wic_rawq_"]);
     assert_eq!(list.len(), 1);
     let (name, e) = &list[0];
     assert_eq!(e.at("kind").str(), Some(Kind::RawMaybe.as_str()), "{name}");
     assert!(e.at("error").str().is_some(), "{name}: Python read it");
-    fixture::check_all(&list, Kind::RawMaybe, |_| Want::Later);
+    let err = Store::open(&fixture::dir().join(name), fixture::PLENTY).err().expect("refused");
+    assert_eq!((err.kind, err.reason.as_str()), (ErrorKind::Unreadable, messages::NOT_A_PICTURE), "{err:?}");
 }
 
 /// A HEIC Windows can't read: Python's words, with the Store check, and
@@ -106,7 +102,12 @@ fn a_heic_windows_cannot_read_gets_pythons_words() {
     let said: Vec<&str> = said.lines().map(str::trim).collect();
     let err = Store::open(&fixture::dir().join(name), fixture::PLENTY).err().expect("refused");
     assert_eq!(err.kind, ErrorKind::Unreadable, "{err:?}");
-    assert!(!err.needs_fallback && !err.final_, "{err:?}");
+    assert!(!err.final_, "{err:?}");
+    let have = wic::HEIF_PACKAGES.map(|(package, _)| wic::store_package(package));
+    if have != [Some(true); 2] {
+        assert_eq!(err.reason, messages::heic_unreadable(&have, &wic::HEIF_PACKAGES.map(|(_, name)| name)));
+        return println!("this Windows has no HEIF and HEVC extensions: skipped");
+    }
     assert_eq!(err.reason, reason);
     assert_eq!(err.said.len(), 1, "{err:?}");
     assert!(said.contains(&err.said[0].as_str()), "{:?} is not one of Python's {said:?}", err.said);
@@ -137,7 +138,7 @@ fn too_big_for_the_memory_is_pythons_too_big() {
     for (name, kind) in [("wic_raw_rgb.dng", "camera RAW"), ("wic_jxr_rgb.jxr", "JPEG XR")] {
         let e = Store::open(&fixture::dir().join(name), tight).err().unwrap_or_else(|| panic!("{name} opened"));
         assert_eq!(e.kind, ErrorKind::TooBig, "{name}: {e:?}");
-        assert!(!e.needs_fallback && e.final_, "{name}: {e:?}");
+        assert!(e.final_, "{name}: {e:?}");
         assert_eq!(e.reason, messages::check_need(kind, 53, 37, 5883.0, 3000.0), "{name}");
         assert!(Store::open(&fixture::dir().join(name), fixture::PLENTY).is_ok(), "{name}");
     }
@@ -160,7 +161,13 @@ fn wic_decode_as_imagecodecs() {
     let Json::Map(expect) = Parser::parse(&text) else { panic!("expect.json") };
     let mut read = Vec::new();
     let mut refused = Vec::new();
+    // (Windows Server comes without it.)
+    let webp = wic::store_package("Microsoft.WebpImageExtension") == Some(true);
     for (name, e) in &expect {
+        if name == "webp.webp" && !webp {
+            println!("this Windows has no WebP extension: {name} skipped");
+            continue;
+        }
         let data = fs::read(dir.join(name)).unwrap();
         assert_eq!(e.at("file_sha256").str(), Some(sha256(&data).as_str()), "{name}: changed since make.py");
         let got = wic::decode(&data, |_, _, _, _| Ok(()));
@@ -197,7 +204,7 @@ fn wic_decode_as_imagecodecs() {
         }
     }
     for m in MUST_READ {
-        assert!(read.iter().any(|r| r == m), "{m} was not read; refused: {refused:?}");
+        assert!(m == "webp.webp" && !webp || read.iter().any(|r| r == m), "{m} was not read; refused: {refused:?}");
     }
     // Every layout refused is one this port leaves out on purpose.
     for r in &refused {

@@ -27,6 +27,20 @@ impl Samples {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// As they lie in memory (the lowest byte first, on every system this runs
+    /// on).
+    pub(crate) fn bytes(&self) -> &[u8] {
+        fn of<T>(v: &[T]) -> &[u8] {
+            // SAFETY: the bytes of numbers that have no padding.
+            unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
+        }
+        match self {
+            Samples::U8(v) => v,
+            Samples::U16(v) => of(v),
+            Samples::F32(v) => of(v),
+        }
+    }
 }
 
 /// RGB or RGBA, upright. The colours are not multiplied by the transparency.
@@ -100,7 +114,7 @@ pub(super) fn no_memory() -> Error {
 ///
 /// # Safety
 /// That has to be true of the type.
-pub(super) unsafe trait Zero: Copy {}
+pub(crate) unsafe trait Zero: Copy {}
 unsafe impl Zero for u8 {}
 unsafe impl Zero for u16 {}
 unsafe impl Zero for f32 {}

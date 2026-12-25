@@ -8,13 +8,18 @@
 //! one, and a reader older than opacity uses the mask. (1.1.0 put a smaller
 //! picture in the middle of an empty 256 px icon, and shrank that.)
 
+use std::io;
+use std::path::Path;
+
 use super::quant::Image;
 use super::{io_refusal, Out, Page, Pixels};
 use crate::error::Error;
-use crate::export::geometry::{native_resized_told, View};
+use crate::export::geometry::{cos_sin, native_resized_told, CropBox, View};
 use crate::export::progress::Told;
 use crate::export::{cancelled, resample_refused, Refusal};
 use crate::rich::{resize, Picture, Samples};
+use crate::sniff::Kind;
+use crate::store::Header;
 
 pub const READY: bool = true;
 
@@ -23,50 +28,122 @@ pub const SIZES: [usize; 7] = [256, 128, 64, 48, 32, 24, 16];
 const ONCE: usize = 1024;
 
 pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
+    file(page, out, 1)
+}
+
+/// CUR: the same sizes with the hot spot in the top left corner (`point` moves
+/// it), and all of them bitmaps: Pillow, and who else reads pointers in the old
+/// way, know nothing of a PNG in one.
+pub fn pointer(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
+    file(page, out, 2)
+}
+
+/// `kind`: 1 for an icon, 2 for a pointer.
+fn file(page: &Page, out: &mut dyn Out, kind: u8) -> Result<(), Refusal> {
     let Image { w, h, .. } = Image::of(page.pixels)?;
-    let long = w.max(h);
     // (A picture smaller than the largest icon is kept at its own size too.)
-    let mut sizes = vec![long.min(SIZES[0])];
+    let mut sizes = vec![w.max(h).min(SIZES[0])];
     for side in SIZES {
         if side < sizes[0] {
             sizes.push(side);
         }
     }
 
+    // The directory, then the icons.
+    let mut file = vec![0u8; 6 + 16 * sizes.len()];
+    file[2] = kind;
+    file[4] = sizes.len() as u8;
+    squares(page, &sizes, &mut |i, side, square| {
+        let at = file.len();
+        if side == 256 && kind == 1 { png(square, &mut file)? } else { bitmap(square, side, &mut file) };
+        let len = (file.len() - at) as u32;
+        let entry = &mut file[6 + 16 * i..][..16];
+        // (256 is written as 0.) No palette; one plane and 32 bits a pixel, or
+        // where the pointer points.
+        entry[..2].fill(side as u8);
+        if kind == 1 {
+            (entry[4], entry[6]) = (1, 32);
+        }
+        entry[8..12].copy_from_slice(&len.to_le_bytes());
+        entry[12..].copy_from_slice(&(at as u32).to_le_bytes());
+        Ok(())
+    })?;
+    out.write_all(&file).map_err(io_refusal)?;
+    (page.rows_done)(h as u32);
+    Ok(())
+}
+
+/// `take` the picture in the middle of a see-through square, 4 bytes a pixel,
+/// for each of the `sizes`: with the size's place in the list and its side.
+pub(super) fn squares(
+    page: &Page,
+    sizes: &[usize],
+    take: &mut dyn FnMut(usize, usize, &[u8]) -> Result<(), Refusal>,
+) -> Result<(), Refusal> {
+    let Image { w, h, .. } = Image::of(page.pixels)?;
+    let long = w.max(h);
     // To bring a picture down to `ONCE` is most of the work of a large one.
     let first = if long > ONCE { 0.75 } else { 0.0 };
     let told = |share: f64| (page.rows_done)((h as f64 * share) as u32);
-    let fitted = |from: Pixels, side: usize, share: f64| {
-        let part = |n: usize| ((n * side + long / 2) / long).max(1) as u32;
-        resized(from, part(w), part(h), page, &|x| told(share * x))
+    // (Of the work, `before` is done, and this is up to `then` of it.)
+    let fitted = |from: Pixels, side: usize, before: f64, then: f64| {
+        let part = |n: usize| shrunk(n, side, long) as u32;
+        resized(from, part(w), part(h), page, &|x| told(before + (then - before) * x))
     };
     let from = simplest(page.pixels);
-    let once = if long > ONCE { fitted(from, ONCE, first)? } else { None };
+    let once = if long > ONCE { fitted(from, ONCE, 0.0, first)? } else { None };
     let from = once.as_ref().map_or(from, |p| simplest(Pixels::Rich(p)));
-
-    // The directory, then the icons.
-    let mut file = vec![0u8; 6 + 16 * sizes.len()];
-    file[2] = 1;
-    file[4] = sizes.len() as u8;
     for (i, &side) in sizes.iter().enumerate() {
         if cancelled(page.cancel) {
             return Err(Refusal::Cancelled);
         }
-        let fitted = fitted(from, side, 0.0)?;
-        let square = squared(&Image::of(fitted.as_ref().map_or(from, Pixels::Rich))?, side);
-        let at = file.len();
-        if side == 256 { png(&square, &mut file)? } else { bitmap(&square, side, &mut file) };
-        let len = (file.len() - at) as u32;
-        let entry = &mut file[6 + 16 * i..][..16];
-        // (256 is written as 0.) No palette, one plane, 32 bits a pixel.
-        entry[..8].copy_from_slice(&[side as u8, side as u8, 0, 0, 1, 0, 32, 0]);
-        entry[8..12].copy_from_slice(&len.to_le_bytes());
-        entry[12..].copy_from_slice(&(at as u32).to_le_bytes());
-        told(first + (1.0 - first) * (i + 1) as f64 / (sizes.len() + 1) as f64);
+        let done = |sizes_done: f64| first + (1.0 - first) * sizes_done / (sizes.len() + 1) as f64;
+        let fitted = fitted(from, side, done(i as f64), done(i as f64 + 0.5))?;
+        take(i, side, &squared(&Image::of(fitted.as_ref().map_or(from, Pixels::Rich))?, side))?;
+        told(done(i as f64 + 1.0));
     }
-    out.write_all(&file).map_err(io_refusal)?;
-    (page.rows_done)(h as u32);
     Ok(())
+}
+
+/// Where the pointer that `opened` was made from points, in the picture made of
+/// the box `b` (its middle and its sides) turned by `angle`: as parts of that
+/// picture's sides. None: it isn't a pointer.
+pub(in crate::export) fn hot_spot(opened: &Header, b: CropBox, angle: f64) -> Option<[f64; 2]> {
+    if opened.kind != Kind::Cur {
+        return None;
+    }
+    let data = std::fs::read(&opened.file).ok()?;
+    let le = |at: usize| Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?) as f64);
+    let side = |at: usize| Some(if *data.get(at)? == 0 { 256 } else { data[at] as u32 });
+    // (That of the picture that was opened: the largest.)
+    let entries = (0..le(4)? as usize).map(|i| 6 + 16 * i).map_while(|at| Some(([side(at)?, side(at + 1)?], [le(at + 4)?, le(at + 6)?])));
+    let [x, y] = entries.filter(|e| e.0 == [opened.width, opened.height]).map(|e| e.1).next()?;
+    // The middle of the pixel it points with, from the middle of the box, turned back.
+    let (dx, dy, (c, s)) = (x + 0.5 - b[0], y + 0.5 - b[1], cos_sin(angle));
+    Some([(c * dx + s * dy) / b[2] + 0.5, (c * dy - s * dx) / b[3] + 0.5])
+}
+
+/// Have the pointer in the file `part`, made of a picture of these sides, point
+/// there (`hot_spot`); where that was cut away, to the edge it was behind.
+pub(in crate::export) fn point(part: &Path, at: [f64; 2], sides: [u32; 2]) -> io::Result<()> {
+    let mut file = std::fs::read(part)?;
+    let long = sides[0].max(sides[1]) as usize;
+    for i in 0..file[4] as usize {
+        let entry = &mut file[6 + 16 * i..][..16];
+        let side = if entry[0] == 0 { 256 } else { entry[0] as usize };
+        for (k, (at, n)) in at.into_iter().zip(sides).enumerate() {
+            // (As `squares` puts the picture on its square.)
+            let part = shrunk(n as usize, side, long);
+            let place = (side - part) / 2 + ((at * part as f64).max(0.0) as usize).min(part - 1);
+            entry[4 + 2 * k..][..2].copy_from_slice(&(place as u16).to_le_bytes());
+        }
+    }
+    std::fs::write(part, file)
+}
+
+/// `n` pixels of a picture whose longer side, `long`, is brought to `side`.
+fn shrunk(n: usize, side: usize, long: usize) -> usize {
+    ((n * side + long / 2) / long).max(1)
 }
 
 /// 8-bit RGB as the plain road's view, whichever way it is held.
@@ -323,6 +400,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A pointer has the same sizes, all bitmaps, and its hot spot in the corner.
+    #[test]
+    fn a_pointer() {
+        for (w, h, count) in [(1, 1, 1), (48, 48, 4), (300, 200, 7)] {
+            let data = photo(w, h);
+            let mut out = Cursor::new(Vec::new());
+            pointer(&Page { threads: 2, ..Page::new(plain(&data, w)) }, &mut out).unwrap();
+            let mut file = out.into_inner();
+            assert_eq!(file[..6], [0, 0, 2, 0, count, 0]);
+            for i in 0..count as usize {
+                assert_eq!(file[6 + 16 * i + 2..][..6], [0; 6]);
+            }
+            let got = icon::read(&file, Budget::now()).ok().unwrap();
+            assert_eq!((got.array.width, got.kind.as_deref()), (w.max(h).min(256), Some("CUR")));
+            // As an icon it is the same picture.
+            file[2] = 1;
+            let icons = icons(&file);
+            assert!(icons.iter().all(|i| i.1.starts_with(&[40, 0, 0, 0])));
+            for (_, v) in read(icons[0].0, icons[0].1) {
+                assert!(w != h || v.chunks_exact(4).flat_map(|p| &p[..3]).eq(&data));
+            }
+        }
+    }
+
+    /// It points where the pointer did that it was made from.
+    #[test]
+    fn a_pointer_keeps_its_hot_spot() {
+        let place = std::env::temp_dir().join(format!("dfv-f16-{}-spot.cur", std::process::id()));
+        let made = |w: usize, h: usize| {
+            let data = photo(w, h);
+            save(&place, "cur", &Page::new(plain(&data, w))).unwrap();
+        };
+        let spots = || {
+            let file = std::fs::read(&place).unwrap();
+            Vec::from_iter((0..file[4] as usize).map(|i| [file[10 + 16 * i], file[12 + 16 * i]]))
+        };
+        made(64, 64);
+        point(&place, [5.5 / 64.0, 33.5 / 64.0], [64, 64]).unwrap();
+        assert_eq!(spots(), [[5, 33], [4, 25], [2, 16], [2, 12], [1, 8]]);
+        let mut opened = Header::new(&place, Kind::Cur);
+        (opened.width, opened.height) = (64, 64);
+        let near = |got: Option<[f64; 2]>, want: [f64; 2]| {
+            let got = got.unwrap();
+            assert!((got[0] - want[0]).abs() < 1e-9 && (got[1] - want[1]).abs() < 1e-9, "{got:?}, not {want:?}");
+        };
+        // All of it, a part of it, and turned: by a quarter what was to the left is at the bottom.
+        near(hot_spot(&opened, [32.0, 32.0, 64.0, 64.0], 0.0), [5.5 / 64.0, 33.5 / 64.0]);
+        near(hot_spot(&opened, [8.0, 32.0, 16.0, 32.0], 0.0), [5.5 / 16.0, 17.5 / 32.0]);
+        near(hot_spot(&opened, [32.0, 32.0, 64.0, 64.0], 90.0), [33.5 / 64.0, 58.5 / 64.0]);
+        opened.kind = Kind::Ico;
+        assert_eq!(hot_spot(&opened, [32.0, 32.0, 64.0, 64.0], 0.0), None);
+        // On the square of a picture that isn't one; and cut away.
+        made(64, 32);
+        point(&place, [0.5, 0.5], [64, 32]).unwrap();
+        assert_eq!(spots()[0], [32, 32]);
+        point(&place, [-0.5, 1.5], [64, 32]).unwrap();
+        assert_eq!(spots()[0], [0, 47]);
+        std::fs::remove_file(&place).unwrap();
     }
 
     #[test]

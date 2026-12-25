@@ -42,7 +42,7 @@ const NAME: &str = "JPEG XL";
 pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan), Error> {
     let refused = |r: Refused| match r {
         Refused::Error(e) => e,
-        Refused::Later(why) | Refused::Said(why) => unreadable(&why),
+        Refused::Said(why) => unreadable(&why),
         Refused::Unidentified => Error::internal("unidentified"),
     };
     let data = slurp(&header.file, budget, NAME, true).map_err(refused)?;
@@ -54,6 +54,7 @@ pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan),
     header.height = head.height;
     header.bits = head.shown_bits();
     header.grey = head.grey;
+    header.alpha = head.alpha;
     header.icc = head.icc.clone();
     header.ppi = None;
     header.band_h = BAND;
@@ -155,7 +156,7 @@ impl Head {
     /// `to_rgb8`'s settings. The alpha is divided out by libjxl where the
     /// colours come multiplied by it.
     fn tone(&self) -> Tone {
-        Tone { depth: Some(self.depth), premultiplied: false, linear: Some(self.linear) }
+        Tone { depth: Some(self.depth), linear: Some(self.linear), ..Tone::default() }
     }
 
     /// Bits a sample, as the status line shows them.

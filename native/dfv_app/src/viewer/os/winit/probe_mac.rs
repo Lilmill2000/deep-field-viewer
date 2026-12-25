@@ -6,7 +6,7 @@ use std::ffi::c_char;
 use std::cell::RefCell;
 use std::ptr::null_mut;
 
-use super::super::mac_sys::{bytes, class, send, string, Id, Pool};
+use super::super::mac_sys::{bytes, class, is, send, string, Id, Pool};
 use super::super::super::env_is;
 use super::super::mac_text;
 use super::window::{ns_window, wins, Win};
@@ -32,6 +32,19 @@ pub(super) fn told(what: String) {
             t.push((what, now.map_or(0.0, |t| t.as_secs_f64())));
         }
     });
+}
+
+/// The end, all put away: `TOLD` goes where the test wants it (what a slow close waits for).
+pub(super) fn last_words() {
+    if let Some(to) = std::env::var_os("DFV_TEST_CLOSING").filter(|_| env_is("DFV_TEST", "1")) {
+        told("put away".into());
+        let _ = std::fs::write(to, all_told());
+    }
+}
+
+fn all_told() -> String {
+    let all: Vec<String> = TOLD.with_borrow(|t| t.iter().map(|(what, at)| format!("[{},{at:.4}]", crate::json::str(what))).collect());
+    format!("[{}]", all.join(","))
 }
 
 /// Have the main thread do `f` when its loop goes on.
@@ -66,17 +79,16 @@ pub(super) fn ask(win: Win, what: &str, text: &str, (a, b): (i32, i32)) -> Optio
             let window = ns_window(win)? as Id;
             // SAFETY: a window that is there.
             let (small, seen, key) = unsafe {
-                let small = send!(window, c"isMiniaturized"; bool);
-                (small, send!(window, c"occlusionState"; usize) & 2 != 0, send!(window, c"isKeyWindow"; bool))
+                let small = is!(window, c"isMiniaturized");
+                (small, send!(window, c"occlusionState"; usize) & 2 != 0, is!(window, c"isKeyWindow"))
             };
-            let told: Vec<String> = TOLD.with_borrow(|t| t.iter().map(|(what, at)| format!("[{},{at:.3}]", crate::json::str(what))).collect());
-            Some(format!("{{\"minimised\":{small},\"seen\":{seen},\"key\":{key},\"full\":{},\"told\":[{}]}}", super::super::mac::is_full(window as usize), told.join(",")))
+            Some(format!("{{\"minimised\":{small},\"seen\":{seen},\"key\":{key},\"full\":{},\"told\":{}}}", super::super::mac::is_full(window as usize), all_told()))
         }
         // Whether the sheet over the window is the system's file panel.
         "panel" => {
             let window = ns_window(win)?;
             // SAFETY: as below.
-            Some(unsafe { send!(send!(window as Id, c"attachedSheet"; Id), c"isKindOfClass:", class(c"NSSavePanel") => Id; bool) }.to_string())
+            Some(unsafe { is!(send!(window as Id, c"attachedSheet"; Id), c"isKindOfClass:", class(c"NSSavePanel") => Id) }.to_string())
         }
         // Where it is on the screen, from the top left, with its title bar; and the bar's height.
         "place" | "second's place" => {
@@ -91,7 +103,7 @@ pub(super) fn ask(win: Win, what: &str, text: &str, (a, b): (i32, i32)) -> Optio
                 // SAFETY: the window is there as long as its panel; an NSSavePanel has `cancel:`. (Not `ok:`, since macOS 26.)
                 unsafe {
                     let sheet = send!(window as Id, c"attachedSheet"; Id);
-                    if send!(sheet, c"isKindOfClass:", class(c"NSSavePanel") => Id; bool) {
+                    if is!(sheet, c"isKindOfClass:", class(c"NSSavePanel") => Id) {
                         send!(sheet, c"cancel:", null_mut() => Id; ());
                     }
                 }
@@ -107,7 +119,7 @@ pub(super) fn ask(win: Win, what: &str, text: &str, (a, b): (i32, i32)) -> Optio
             // SAFETY: windows that are there, and AppKit's application.
             let (sheet, front) = unsafe {
                 let sheet = first.map(|w| send!(w as Id, c"attachedSheet"; Id) as usize).filter(|s| *s != 0);
-                (sheet, send!(send!(class(c"NSApplication"), c"sharedApplication"; Id), c"isActive"; bool))
+                (sheet, is!(send!(class(c"NSApplication"), c"sharedApplication"; Id), c"isActive"))
             };
             let [asked, had, drawn, shown] = mac_text::firsts();
             Some(format!("[{},{},{},{front},{asked:.6},{had:.6},{drawn:.6},{shown:.6}]", number(first), number(second), number(sheet)))
@@ -127,10 +139,10 @@ fn find<T>(mut f: impl FnMut(&str, &str, bool, Id) -> Option<T>) -> Option<T> {
             send!(menu, c"update"; ());
             for k in 0..send!(menu, c"numberOfItems"; isize) {
                 let entry = send!(menu, c"itemAtIndex:", k => isize; Id);
-                if send!(entry, c"isSeparatorItem"; bool) || send!(entry, c"isHidden"; bool) {
+                if is!(entry, c"isSeparatorItem") || is!(entry, c"isHidden") {
                     continue;
                 }
-                if let Some(t) = f(&words(menu), &words(entry), send!(entry, c"isEnabled"; bool), entry) {
+                if let Some(t) = f(&words(menu), &words(entry), is!(entry, c"isEnabled"), entry) {
                     return Some(t);
                 }
             }
@@ -150,6 +162,7 @@ fn choose(words: &str) -> bool {
     let entry = find(|_, entry, on, id| (on && entry == words).then_some(id as usize));
     if let Some(entry) = entry {
         soon(move || {
+            told("chosen".into());
             // SAFETY: an entry of the menu bar, which never goes.
             unsafe {
                 let menu = send!(entry as Id, c"menu"; Id);

@@ -251,6 +251,11 @@ impl Look {
         self.comps.iter().map(|c| c.precision).collect()
     }
 
+    /// Whether it says that it can be seen through.
+    pub fn alpha(&self) -> bool {
+        self.alpha.is_some()
+    }
+
     /// The components with a sample for several pixels where those pixels are
     /// not all in the sample's tile: the tiles don't begin at a sample, or the
     /// picture begins after its tile's last one.

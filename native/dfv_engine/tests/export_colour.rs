@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use common::{sha256, Json, Parser};
-use dfv_engine::colour::profile_is_srgb;
+use common::{fixture, sha256, Json, Parser};
+use dfv_engine::colour::srgb_already;
 use dfv_engine::export::colour_plan::{colour_plan, srgb_profile_bytes, Colour, Embed};
 use dfv_engine::export::formats;
 
@@ -59,12 +59,17 @@ fn colour_plan_like_python() {
     let mut profiles: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for name in list(j.at("profiles")) {
         let name = name.str().unwrap();
-        profiles.insert(name.into(), read(&format!("profiles/{name}.icc")));
+        if !fixture::windows_own(&dir().join(format!("profiles/{name}.icc"))) {
+            profiles.insert(name.into(), read(&format!("profiles/{name}.icc")));
+        }
     }
     profiles.insert(String::new(), Vec::new());
-    let (mut equal, mut unsure) = (0, BTreeMap::<String, usize>::new());
+    let (mut equal, mut no_way) = (0, BTreeMap::<String, usize>::new());
     for case in list(j.at("cases")) {
         let key = case.at("profile").str().map(str::to_string);
+        if key.as_ref().is_some_and(|k| !profiles.contains_key(k)) {
+            continue;
+        }
         let icc = key.as_ref().map(|k| profiles[k].as_slice());
         let colour = match case.at("colour").str().unwrap() {
             "srgb" => Colour::Srgb,
@@ -73,8 +78,8 @@ fn colour_plan_like_python() {
         let fkey = case.at("key").str().unwrap();
         let fmt = formats::save(fkey).unwrap();
         // (Python's PDF had no profile and only a JPEG's colours, and its JPEG 2000
-        // no profile: here they are as TIFF is.)
-        if matches!(fkey, "pdf" | "jp2") {
+        // and JPEG XR no profile: here they are as TIFF is.)
+        if matches!(fkey, "pdf" | "jp2" | "jxr") {
             let (grey, tiff) = (boolean(case.at("grey")), formats::save("tiff").unwrap());
             for lossless in [false, true] {
                 let plans = [fmt, tiff].map(|f| colour_plan(icc, colour, f, grey, lossless).map(|p| (p.convert, format!("{:?}", p.embed), p.note)));
@@ -88,6 +93,13 @@ fn colour_plan_like_python() {
         let (grey, lossless) = (boolean(case.at("grey")), boolean(case.at("lossless")));
         let what = format!("colour_plan({key:?}, {colour:?}, {fkey}, grey {grey}, lossless {lossless})");
         match colour_plan(icc, colour, fmt, grey, lossless) {
+            // No way leads from the profile: Python's conversion would fail in
+            // the save, and here the numbers are saved as they are, and it is
+            // said (P5-9).
+            Ok(plan) if boolean(case.at("convert")) && icc.is_some_and(|icc| srgb_already(icc).is_none()) => {
+                assert!(!plan.convert && plan.embed != Embed::Source && plan.note.contains("can't be used"), "{what}: {}", plan.note);
+                *no_way.entry(key.unwrap()).or_default() += 1;
+            }
             Ok(plan) => {
                 let embed = match plan.embed {
                     Embed::Nothing => None,
@@ -99,17 +111,9 @@ fn colour_plan_like_python() {
                 assert_eq!(plan.note, case.at("note").str().unwrap(), "{what}");
                 equal += 1;
             }
-            Err(e) => {
-                // The engine's colour module could not be sure of Python's
-                // answer: only ever for a profile it is unsure of itself,
-                // which the export reports as "not yet" (row 5).
-                assert!(e.needs_fallback, "{what}: {e}");
-                let icc = icc.unwrap();
-                assert!(profile_is_srgb(icc).is_err(), "{what}: unsure only where profile_is_srgb is: {e}");
-                *unsure.entry(key.unwrap()).or_default() += 1;
-            }
+            Err(e) => panic!("{what}: {e}"),
         }
     }
-    println!("colour_plan: {equal} answers equal; left to the fallback: {unsure:?}");
+    println!("colour_plan: {equal} answers equal; saved as they are: {no_way:?}");
     assert!(equal > 2000, "{equal}");
 }

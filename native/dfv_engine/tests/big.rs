@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dfv_engine::export::geometry::View;
-use dfv_engine::export::{self, extra, formats, Progress, Refusal, Request};
+use dfv_engine::export::{self, extra, formats, Lost, Progress, Refusal, Request};
+use dfv_engine::rich::{Picture, Samples};
 use dfv_engine::{Budget, ErrorKind, Frame, How, RowSink, Store};
 
 #[cfg_attr(windows, path = "common/job.rs")]
@@ -311,6 +312,15 @@ fn sources(d: &Path) -> Vec<(String, PathBuf)> {
         extra::save(&path, key, &page).unwrap();
         all.push((format!("own.{key}"), path));
     }
+    // The same with an opacity of its own for every pixel.
+    let samples = Samples::U8(px.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255 - p[0] / 2]).collect());
+    let seen_through = Picture { width: W as u32, height: H as u32, alpha: true, samples };
+    let page = extra::Page { threads: 4, ..extra::Page::new(extra::Pixels::Rich(&seen_through)) };
+    for key in ["qoi", "tga", "pam"] {
+        let path = d.join(format!("see_through.{key}"));
+        extra::save(&path, key, &page).unwrap();
+        all.push((format!("see_through.{key}"), path));
+    }
     // A TGA packed from its foot up, its runs going on in the next row.
     let mut tga = vec![0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     tga.extend(le(&[W as u32, H as u32], 2));
@@ -373,6 +383,8 @@ fn held_reduced_they_are_the_same_pictures() {
         let store = Store::open_held(&path, SHORT).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let (now, was) = (store.header(), plain.header());
         assert_eq!((now.how.as_str(), now.bits, now.grey, &now.icc, now.ppi), (was.how.as_str(), was.bits, was.grey, &was.icc, was.ppi), "{name}");
+        assert_eq!(now.alpha, was.alpha, "{name}");
+        assert!(now.alpha || !name.starts_with("see_through"), "{name}");
         let top = now.top as u32;
         assert!(top > 0, "{name}");
         let mut held = store.frame().unwrap();
@@ -428,8 +440,12 @@ fn saved_they_are_the_same_files() {
                 let what = format!("{name}, {shape}, {key}");
                 let (a, b) = (d.0.join("a.out"), d.0.join("b.out"));
                 let req = Request { fmt: formats::save(key).unwrap(), ..how.clone() };
-                save(from, PLENTY, &req, &a, &NEVER).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                // (The pixels wanted as well, as 8-bit RGB: so it goes the plain road.)
+                let plain = Request { dump_pixels: Some(d.0.join("a.rgb")), ..req.clone() };
+                let whole = save(from, PLENTY, &plain, &a, &NEVER).unwrap_or_else(|e| panic!("{what}: {e:?}"));
                 let saved = save(from, SHORT, &req, &b, &NEVER).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                assert!(whole.lost.iter().all(|l| saved.lost.contains(l)), "{what}: {:?} {:?}", whole.lost, saved.lost);
+                assert!(saved.lost.contains(&Lost::Transparency) || !name.starts_with("see_through"), "{what}: {:?}", saved.lost);
                 assert!(fs::read(&a).unwrap() == fs::read(&b).unwrap(), "{what}: another file");
                 *roads.entry(format!("{:?}", saved.phases.road)).or_insert(0) += 1;
             }
@@ -763,7 +779,7 @@ fn rows_too_many_to_be_read_at_once_are_refused() {
 /// something to see, all of it, and a part at full size, and how soon a cancel is
 /// through. `DFV_BIG_SAMPLE` names it; to be run in `bench/smallpc.py small2`.
 #[test]
-#[ignore]
+#[ignore = "a measurement: DFV_BIG_SAMPLE names its file"]
 fn a_sample_opens() {
     let Some(path) = std::env::var_os("DFV_BIG_SAMPLE").map(PathBuf::from) else { return };
     let budget = Budget::now();

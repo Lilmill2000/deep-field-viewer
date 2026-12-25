@@ -36,10 +36,10 @@ pub(super) fn tga(from: &Source) -> Option<Found> {
         (_, true) => Order::Down,
         _ => Order::Up,
     };
-    let (start, grey) = (At::Byte(info.pixel_offset, 0, 0), info.samples <= 2);
+    let (start, grey, alpha) = (At::Byte(info.pixel_offset, 0, 0), info.samples <= 2, info.samples % 2 == 0 && info.alpha_bits > 0);
     let rows = Tga { data: from.data.clone(), info, clear: Mutex::new(None) };
     rows.some(&mut start.clone(), 0, 1)?;
-    Some(Found { grey, ..Found::new((width, height), order, start, bytes, Box::new(rows), "TGA via imagecodecs") })
+    Some(Found { grey, alpha, ..Found::new((width, height), order, start, bytes, Box::new(rows), "TGA via imagecodecs") })
 }
 
 impl Tga {
@@ -355,7 +355,7 @@ pub(super) fn qoi(from: &Source) -> Option<Found> {
     from.holds(width, height, 124)?;
     let start = At::Qoi(Box::new(qoi::State::new()));
     let rows = Qoi { data: from.data.clone(), width, channels, cut: !qoi::ends(&from.data) };
-    Some(Found::new((width, height), Order::Down, start, 4, Box::new(rows), "QOI via imagecodecs"))
+    Some(Found { alpha: channels == 4, ..Found::new((width, height), Order::Down, start, 4, Box::new(rows), "QOI via imagecodecs") })
 }
 
 impl Rows for Qoi {

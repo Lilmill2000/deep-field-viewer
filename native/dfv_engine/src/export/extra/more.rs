@@ -1,10 +1,21 @@
-//! The rarer formats (PHASE6_DESIGN 6.1, tier 2): item F16 fills these in, one
-//! at a time, OpenEXR, HDR, ICNS, CUR and PCX first.
+//! The rarer formats (PHASE6_DESIGN 6.1, tier 2; P6-F16): which of them are
+//! written, and by whom.
 
 use super::{not_yet, Out, Page};
 use crate::export::Refusal;
 
-/// Which of them are built. F16 turns them on one by one.
+pub use super::bits::{wbmp, xbm};
+pub use super::dds::write as dds;
+pub use super::exr::write as exr;
+pub use super::hdr::write as hdr;
+pub use super::icns::write as icns;
+pub use super::ico::pointer as cur;
+pub use super::pcx::write as pcx;
+pub use super::psd::write as psd;
+pub use super::sgi::write as sgi;
+pub use super::xpm::write as xpm;
+
+/// Which of them are built.
 pub struct Ready {
     pub exr: bool,
     pub hdr: bool,
@@ -21,77 +32,21 @@ pub struct Ready {
 }
 
 pub const READY: Ready = Ready {
-    exr: false,
-    hdr: false,
-    icns: false,
-    cur: false,
-    pcx: false,
-    psd: false,
-    dds: false,
-    sgi: false,
-    wbmp: false,
-    xbm: false,
-    xpm: false,
+    exr: true,
+    hdr: true,
+    icns: true,
+    cur: true,
+    pcx: true,
+    psd: true,
+    dds: true,
+    sgi: true,
+    wbmp: true,
+    xbm: true,
+    xpm: true,
     jls: false,
 };
 
-pub fn exr(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
-    let _ = (page, out);
-    Err(not_yet("exr"))
-}
-
-pub fn hdr(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
-    let _ = (page, out);
-    Err(not_yet("hdr"))
-}
-
-pub fn icns(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
-    let _ = (page, out);
-    Err(not_yet("icns"))
-}
-
-pub fn cur(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
-    let _ = (page, out);
-    Err(not_yet("cur"))
-}
-
-pub fn pcx(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
-    let _ = (page, out);
-    Err(not_yet("pcx"))
-}
-
-/// One flat layer.
-pub fn psd(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
-    let _ = (page, out);
-    Err(not_yet("psd"))
-}
-
-/// Uncompressed.
-pub fn dds(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
-    let _ = (page, out);
-    Err(not_yet("dds"))
-}
-
-pub fn sgi(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
-    let _ = (page, out);
-    Err(not_yet("sgi"))
-}
-
-pub fn wbmp(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
-    let _ = (page, out);
-    Err(not_yet("wbmp"))
-}
-
-pub fn xbm(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
-    let _ = (page, out);
-    Err(not_yet("xbm"))
-}
-
-pub fn xpm(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
-    let _ = (page, out);
-    Err(not_yet("xpm"))
-}
-
+/// JPEG-LS waits for a library (row F13).
 pub fn jls(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
     let _ = (page, out);
     Err(not_yet("jls"))

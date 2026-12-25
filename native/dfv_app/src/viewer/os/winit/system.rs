@@ -14,7 +14,7 @@ use super::super::mac::{self, Heard};
 use super::super::{Key, Mods};
 use super::events::{self, FIRST};
 use super::window::{self, state, wins, with_loop};
-use crate::viewer::{app_events, with_app};
+use crate::viewer::{app_events, asked, with_app};
 
 thread_local! {
     static ASKED: RefCell<VecDeque<Heard>> = const { RefCell::new(VecDeque::new()) };
@@ -49,13 +49,21 @@ pub(super) fn first_file() -> Option<PathBuf> {
 
 /// Do what was asked. False: nothing was, or it has to wait.
 pub(super) fn turn() -> bool {
-    // (With a dialog of ours over the window nothing is opened: a file waits until it has gone.)
+    // Under a dialog of ours nothing is opened, nor while a file is saved or the save panel is
+    // up: a file waits until that is over. (Each ends with a message, and the loop asks here
+    // again after it.)
     let Some(disabled) = state(FIRST, |s| s.disabled) else { return false };
+    let given = ASKED.with_borrow(|a| a.iter().any(|h| matches!(h, Heard::Files(_))));
+    let opens = given && !disabled && asked::may_open(FIRST);
     let next = ASKED.with_borrow_mut(|a| {
         if disabled {
             a.retain(|h| !matches!(h, Heard::Open | Heard::SaveAs));
         }
-        let at = a.iter().position(|h| !disabled || matches!(h, Heard::Full { .. } | Heard::Away { .. }))?;
+        let at = a.iter().position(|h| match h {
+            Heard::Files(_) => opens,
+            Heard::Full { .. } | Heard::Away { .. } => true,
+            _ => !disabled,
+        })?;
         a.remove(at)
     });
     match next {

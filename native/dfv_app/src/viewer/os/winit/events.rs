@@ -71,6 +71,8 @@ pub fn run(path: Option<PathBuf>) -> i32 {
     let failed = Rc::new(RefCell::new(None));
     let ran = event_loop.run_app(Box::new(Handler::new(start.clone(), failed.clone())));
     window::all_gone();
+    #[cfg(all(target_os = "macos", not(test)))]
+    super::probe_mac::told("the loop is over".into());
     end();
     let said = match (failed.take(), ran) {
         (Some(why), _) => crate::words::no_window(&why),
@@ -90,12 +92,17 @@ pub(super) fn end() {
     if let Some(start) = STARTED.take() {
         start.end();
     }
+    #[cfg(all(target_os = "macos", not(test)))]
+    super::probe_mac::last_words();
 }
 
 /// The X server has gone, and the process ends after this (`linux::when_lost`): what
 /// `run` does after the loop, so that a save under way is told to stop.
 #[cfg(target_os = "linux")]
 fn x11_lost() {
+    if STARTED.with_borrow(|s| s.is_none()) {
+        return;
+    }
     // (It was a call of the viewer's own: that can't be broken off for this.)
     if with_app(|_| ()).is_some() {
         end();
@@ -743,6 +750,8 @@ pub(super) fn scaled(win: Win, dpi: u32, size: Option<(i32, i32)>) {
 /// Asked to close: a second window goes, the viewer's when it lets it, and the
 /// others with it.
 pub(super) fn close(win: Win) {
+    #[cfg(all(target_os = "macos", not(test)))]
+    super::probe_mac::told("asked to close".into());
     if !second(win) {
         if !app_events::closing() {
             return;
@@ -753,6 +762,8 @@ pub(super) fn close(win: Win) {
         tell(win, Event::Closed);
     }
     window::gone(win);
+    #[cfg(all(target_os = "macos", not(test)))]
+    super::probe_mac::told("closed".into());
 }
 
 /// macOS puts a window's new size and the picture of that size on the screen together when

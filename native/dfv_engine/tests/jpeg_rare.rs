@@ -23,16 +23,25 @@ use dfv_engine::{Kind, Store};
 
 #[test]
 fn every_rare_jpeg_fixture_as_python() {
-    let list = fixture::named(&[
+    let mut list = fixture::named(&[
         "jpeg_arith", "jpeg_lossless", "jpeg_12bit", "jpeg_two_components", "jpeg_sof", "jpeg_cmyk", "jpeg_scans_42", "jpeg_scans_440",
-        "garbage.jpg",
+        "jpeg_between", "garbage.jpg",
     ]);
+    // Profiles that no way leads from: libvips shows the inks as red, green and
+    // blue. Here they go by the general profile, and it is said (P5-9). So do
+    // those of a table that is no press's: paper black, and all inks white.
+    let (_, general, _) = fixture::load(&fixture::dir().join("jpeg_cmyk_junk_icc.jpg"), fixture::PLENTY).unwrap();
+    for name in ["jpeg_cmyk_empty_mab_lab.jpg", "jpeg_cmyk_empty_mft2_xyz.jpg", "jpeg_cmyk_gives_1_lab.jpg", "jpeg_cmyk_full_l100_v2_intent0.jpg"] {
+        let (_, px, outcome) = fixture::load(&fixture::dir().join(name), fixture::PLENTY).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(px == general && outcome.warning.is_some_and(|w| w.contains("a general one is used")), "{name}");
+        list.retain(|(n, _)| n != name);
+    }
     let read = fixture::check_all(&list, Kind::Jpeg, |name| {
         // libvips brings the inks to RGB by a profile, Pillow by its own rule.
         let how = list.iter().find(|(n, _)| n == name).and_then(|(_, e)| e.get("how").and_then(|h| h.str()));
         if name.starts_with("jpeg_cmyk") && how == Some("JPEG via libvips") { Want::Inks } else { Want::Python { tolerance: 0 } }
     });
-    assert!(read.len() >= 111, "only {} rare JPEG fixtures", read.len());
+    assert!(read.len() >= 120, "only {} rare JPEG fixtures", read.len());
     let how = |name: &str| list.iter().find(|(n, _)| n == name).and_then(|(_, e)| e.get("how").and_then(|h| h.str()).map(str::to_string));
     // Each of Python's roads is taken by some of them.
     for (name, road) in [
@@ -59,6 +68,18 @@ fn every_rare_jpeg_fixture_as_python() {
         ("jpeg_lossless_restart_101_bad.jpg", Some("JPEG via Pillow")),
     ] {
         assert_eq!(how(name).as_deref(), road, "{name}: Python's reader");
+    }
+    // Bytes between two segments of the header lose nothing of the picture, and
+    // are said; a segment that says it has no length is no damage (P5-9).
+    for from in ["turn8", "dpi240"] {
+        let load = |name: String| fixture::load(&fixture::dir().join(name), fixture::PLENTY).unwrap();
+        let (_, whole, _) = load(format!("jpeg_{from}.jpg"));
+        for key in ["zero", "junk", "dht", "sos", "empty"] {
+            let (store, px, outcome) = load(format!("jpeg_between_{key}_{from}.jpg"));
+            assert!(px == whole, "{key} {from}");
+            assert_eq!(outcome.warning.is_some(), key != "empty", "{key} {from}: {:?}", outcome.warning);
+            assert_eq!(store.header().ppi, Some(if from == "dpi240" { 240.0 } else { 72.0 }), "{key} {from}");
+        }
     }
     // P5-7 review: what lies past the only scan is not read, and so is no
     // damage; a file that ends inside the scan is.
@@ -162,7 +183,7 @@ fn pillow_starves_on_arithmetic_scans_past_its_first_64_kib() {
 /// time and hides the effect (P5-7 notes, 2026-12-21), so the bench corpus's
 /// photo.jpg (Huffman-coded, same IDCT and colour code) shows it best.
 #[test]
-#[ignore]
+#[ignore = "a measurement"]
 fn measure_the_sse2_hold() {
     use dfv_engine::jpeg::turbo::{hold_simd_to_sse2, simd_held_to_sse2, Layout, Turbo};
     use std::time::Instant;

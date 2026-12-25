@@ -4,9 +4,9 @@
 //! `rcomp_decode` runs it) and gzip tiles, unpacked on the pool at open into
 //! big-endian pixels; quantised floats scaled back as Python does.
 //!
-//! What Python would do with layouts this port does not follow (a data column
-//! that is not a pointer, an UNCOMPRESSED_DATA column of another type than the
-//! picture's, ZSCALE and friends of odd types) gives `needs_fallback`.
+//! Layouts that no program writes (a data column that is not a pointer, an
+//! UNCOMPRESSED_DATA column of another type than the picture's, ZSCALE and
+//! friends of odd types) are refused like a method that isn't known here.
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicI32;
@@ -29,17 +29,8 @@ pub fn unknown_method(method: &str) -> String {
     )
 }
 
-fn later(why: &str) -> Error {
-    Error::unreadable(format!("a packed FITS file this reader leaves for later: {why}"), Vec::<String>::new())
-        .fallback()
-        .final_()
-}
-
 fn bad(b: Bad) -> Error {
-    match b {
-        Bad::Header => Error::damaged(BAD_HEADER),
-        Bad::Later(why) => later(why),
-    }
+    super::bad_to_error(b)
 }
 
 /// A table column's element type (`_FITS_COLUMN`).
@@ -198,7 +189,7 @@ impl Job<'_> {
                 Col::I8 => Num::Int(i64::from_be_bytes(s.try_into().unwrap()) as i128),
                 Col::F4 => Num::Float(f32::from_be_bytes(s.try_into().unwrap()) as f64),
                 Col::F8 => Num::Float(f64::from_be_bytes(s.try_into().unwrap())),
-                // (checked before the tiles are unpacked: left for later)
+                // (checked before the tiles are unpacked)
                 Col::S1 | Col::C8 | Col::C16 => return Err(TileError::Damaged),
             };
             return Ok(Some(Cell::Num(n)));
@@ -530,6 +521,7 @@ pub fn rice(c: &[u8], nx: usize, bytepix: usize, nblock: i64, mut put: impl FnMu
 
 /// `_fits_tiles(fh, cards, start, size, budget, threads)`: (ZBITPIX, the
 /// axis lengths, the pixels as big-endian samples, last axis slowest).
+/// No pixels when only the file's facts are wanted.
 pub(super) fn unpack(
     bytes: &[u8],
     cards: &Cards,
@@ -544,7 +536,7 @@ pub(super) fn unpack(
         Some(Value::Str(s)) => py_strip(s).to_uppercase(),
         Some(Value::Bool(b)) => (if *b { "TRUE" } else { "FALSE" }).to_string(),
         Some(Value::Int(i)) => i.to_string(),
-        Some(_) => return Err(later("a ZCMPTYPE that is not a word")),
+        Some(_) => return Err(bad(Bad::Header)),
     };
     let bitpix = int_of(cards, "ZBITPIX", 0).map_err(bad)?;
     let naxis = int_of(cards, "ZNAXIS", 0).map_err(bad)?;
@@ -559,7 +551,7 @@ pub(super) fn unpack(
     }
     let row_bytes = int_of(cards, "NAXIS1", 0).map_err(bad)?;
     let rows = int_of(cards, "NAXIS2", 0).map_err(bad)?;
-    let table_size = row_bytes.checked_mul(rows).ok_or_else(|| later("sizes too big to follow"))?;
+    let table_size = row_bytes.checked_mul(rows).ok_or_else(|| bad(Bad::Header))?;
     let heap_at = int_of(cards, "THEAP", table_size).map_err(bad)?;
     let heap_size = int_of(cards, "PCOUNT", 0).map_err(bad)?;
     let bad_header = || Error::damaged(BAD_HEADER);
@@ -570,30 +562,33 @@ pub(super) fn unpack(
         .iter()
         .zip(&tile)
         .try_fold(1i128, |a, (&d, &t)| a.checked_mul((d + t - 1) / t))
-        .ok_or_else(|| later("sizes too big to follow"))?;
+        .ok_or_else(|| bad(Bad::Header))?;
     if rows != grid || heap_at < table_size || heap_size < 0 {
         return Err(bad_header());
     }
     if !matches!(method.as_str(), "RICE_1" | "RICE_ONE" | "GZIP_1" | "GZIP_2") {
         return Err(Error::damaged(unknown_method(&method)));
     }
-    let pixels = dims.iter().try_fold(1i128, |a, &d| a.checked_mul(d)).ok_or_else(|| later("sizes too big to follow"))?;
+    let pixels = dims.iter().try_fold(1i128, |a, &d| a.checked_mul(d)).ok_or_else(|| bad(Bad::Header))?;
     if rows > 65536 && pixels < 16 * rows && tile[0] < dims[0] {
         // Tiles of a pixel or two: no real file is cut up so finely.
         return Err(bad_header());
     }
-    let need = (start as i128).checked_add(heap_at).and_then(|v| v.checked_add(heap_size)).ok_or_else(|| later("sizes too big to follow"))?;
+    let need = (start as i128).checked_add(heap_at).and_then(|v| v.checked_add(heap_size)).ok_or_else(|| bad(Bad::Header))?;
     if need > size as i128 {
         return Err(Error::damaged(messages::incomplete("FITS", size as u64, need as u128)));
     }
     // The table and the packed tiles are held whole while the picture is unpacked.
     let held = table_size + heap_size;
     let bpp = dtype_size(bitpix).unwrap() as i128;
-    let native = dims[2..].iter().try_fold(1i128, |a, &d| a.checked_mul(d)).ok_or_else(|| later("sizes too big to follow"))? * bpp;
+    if crate::how::asked().facts {
+        return Ok((bitpix, dims, Vec::new()));
+    }
+    let native = dims[2..].iter().try_fold(1i128, |a, &d| a.checked_mul(d)).ok_or_else(|| bad(Bad::Header))? * bpp;
     if let Some(budget) = budget {
         // _check_room(dims[0], dims[1], native, budget - held, "packed FITS")
         let per_pixel = if native == 3 { native } else { native + 3 };
-        let need = dims[0].checked_mul(dims[1]).and_then(|v| v.checked_mul(per_pixel)).ok_or_else(|| later("sizes too big to follow"))?;
+        let need = dims[0].checked_mul(dims[1]).and_then(|v| v.checked_mul(per_pixel)).ok_or_else(|| bad(Bad::Header))?;
         let room = budget - held as f64;
         if need as f64 > room {
             return Err(Error::too_big(messages::check_need("packed FITS", dims[0] as u64, dims[1] as u64, need as f64, room)));
@@ -619,15 +614,15 @@ pub(super) fn unpack(
             // str() of a number or a truth value: never a name looked up below.
             Some(_) => format!("\u{0}{i}"),
         };
-        let col_at = usize::try_from(at).map_err(|_| later("columns too wide to follow"))?;
+        let col_at = usize::try_from(at).map_err(|_| bad(Bad::Header))?;
         columns.insert(name, Column { at: col_at, pointer, kind });
-        let repeat: i128 = if repeat.is_empty() { 1 } else { repeat.parse().map_err(|_| later("columns too wide to follow"))? };
+        let repeat: i128 = if repeat.is_empty() { 1 } else { repeat.parse().map_err(|_| bad(Bad::Header))? };
         let width = match pointer {
             b'P' => 8,
             b'Q' => 16,
             _ => kind.size() as i128,
         };
-        at = repeat.checked_mul(width).and_then(|v| v.checked_add(at)).ok_or_else(|| later("columns too wide to follow"))?;
+        at = repeat.checked_mul(width).and_then(|v| v.checked_add(at)).ok_or_else(|| bad(Bad::Header))?;
         i += 1;
     }
     let table = &bytes[start..start + table_size as usize];
@@ -655,31 +650,32 @@ pub(super) fn unpack(
     let quantiser = str_of(cards, "ZQUANTIZ").map(|s| s.to_uppercase()).unwrap_or_default();
     let quantised = bitpix < 0 && quantiser != "NONE" && (columns.contains_key("ZSCALE") || cards.contains_key("ZSCALE"));
     let stored = if quantised { Col::I4 } else { Col::of_bitpix(bitpix) };
-    // Layouts not followed here: left for later, never guessed at.
+    // Layouts not followed here: refused, never guessed at.
+    let odd = |what: &str| Error::damaged(unknown_method(what));
     for name in ["COMPRESSED_DATA", "GZIP_COMPRESSED_DATA", "UNCOMPRESSED_DATA"] {
         if columns.get(name).is_some_and(|c| c.pointer == 0) {
-            return Err(later("a tile column that is not a pointer"));
+            return Err(odd("its pieces lie in the table itself"));
         }
     }
     if columns.get("UNCOMPRESSED_DATA").is_some_and(|c| c.kind != Col::of_bitpix(bitpix)) {
-        return Err(later("plain tiles of another type than the picture's"));
+        return Err(odd("its plain pieces are of another type than the picture"));
     }
     let mut card_scale = [None; 3];
     if quantised {
         for (k, name) in ["ZSCALE", "ZZERO", "ZBLANK"].iter().enumerate() {
             if columns.get(*name).is_some_and(|c| c.pointer != 0 || matches!(c.kind, Col::S1 | Col::C8 | Col::C16)) {
-                return Err(later("a tile scaling column of an odd type"));
+                return Err(odd("the scale of its pieces is of an odd type"));
             }
             card_scale[k] = match cards.get(*name) {
                 None => None,
                 Some(Value::Int(i)) => Some(Num::Int(*i)),
                 Some(Value::Bool(b)) => Some(Num::Int(*b as i128)),
                 Some(Value::Float(f)) => Some(Num::Float(*f)),
-                Some(_) => return Err(later("a tile scaling card that is not a number")),
+                Some(_) => return Err(bad(Bad::Header)),
             };
         }
     }
-    let to_usize = |v: i128| usize::try_from(v).map_err(|_| later("sizes too big to follow"));
+    let to_usize = |v: i128| usize::try_from(v).map_err(|_| bad(Bad::Header));
     let dims_u: Vec<usize> = dims.iter().map(|&d| to_usize(d)).collect::<Result<_, _>>()?;
     let tile_u: Vec<usize> = tile.iter().map(|&t| to_usize(t).map(|t| t.min(usize::MAX / 2))).collect::<Result<_, _>>()?;
     let total = to_usize(pixels * bpp)?;

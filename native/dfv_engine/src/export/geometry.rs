@@ -465,8 +465,10 @@ mod tests {
     #[test]
     fn cos_and_sin_are_the_crts() {
         // math.cos(math.radians(90)), math.sin(math.radians(180)) in Python.
-        assert_eq!(crt::cos(radians(90.0)), 6.123233995736766e-17);
-        assert_eq!(crt::sin(radians(180.0)), 1.2246467991473532e-16);
+        // (While it runs: rustc on Windows works constants out with mingw's, for Linux too.)
+        let given = std::hint::black_box::<f64>;
+        assert_eq!(crt::cos(radians(given(90.0))), 6.123233995736766e-17);
+        assert_eq!(crt::sin(radians(given(180.0))), 1.2246467991473532e-16);
     }
 
     #[test]

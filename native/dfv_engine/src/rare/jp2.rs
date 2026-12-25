@@ -86,7 +86,7 @@ pub(super) fn whole(blob: &[u8], budget: Budget, check: &dyn Fn(u32, u32) -> Res
 fn refused(r: Refused) -> Error {
     match r {
         Refused::Error(e) => e,
-        Refused::Later(why) | Refused::Said(why) => unreadable(&why),
+        Refused::Said(why) => unreadable(&why),
         Refused::Unidentified => Error::internal("unidentified"),
     }
 }
@@ -115,6 +115,7 @@ fn planned(mut header: Header, data: Mapped, budget: Budget) -> Result<(Header, 
     header.height = look.height;
     header.bits = look.bits;
     header.grey = look.grey();
+    header.alpha = look.alpha();
     let wanted: &[u8; 4] = if look.grey() { b"GRAY" } else { b"RGB " };
     header.icc = said.boxes.icc.clone().filter(|_| look.profiled()).map(|r| data[r].to_vec()).filter(|icc| icc.get(16..20) == Some(wanted));
     header.ppi = said.boxes.ppi;

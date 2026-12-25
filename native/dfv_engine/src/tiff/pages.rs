@@ -221,6 +221,12 @@ pub(super) fn find(src: &dyn Source, lay: Layout, page: u32, within: Duration) -
     Ok((found.get().map(|(at, _)| at).or((page == 0).then_some(lay.first)), count))
 }
 
+/// Where the directory of page `page` (from 0) lies in the file `src`, for who
+/// has opened it before; None when it isn't found.
+pub(crate) fn place(src: &dyn Source, page: u32) -> Option<u64> {
+    find(src, ifd::layout(src).ok()?, page, Duration::ZERO).ok()?.0
+}
+
 /// How many pages the file has, counted for `within` at most, or until `stop`.
 pub(crate) fn count(file: &Path, within: Duration, stop: &AtomicI32) -> io::Result<Count> {
     let ((src, lay), began) = (open(file)?, Instant::now());

@@ -30,7 +30,7 @@ mod shared;
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("This helper is for Windows only: start Deep Field Viewer itself.");
+    eprintln!("This helper does nothing on this system: start Deep Field Viewer itself.");
     std::process::exit(127);
 }
 

@@ -5,7 +5,7 @@
 use std::sync::atomic::AtomicI32;
 
 use super::heif::HeicFacts;
-use super::{later, Decoded, Refused};
+use super::{said, Decoded, Refused};
 use crate::budget::Budget;
 use crate::error::Error;
 use crate::messages;
@@ -36,5 +36,5 @@ fn missing() -> Error {
 
 /// A camera RAW, and its `how`.
 pub(super) fn read_raw(_data: &[u8], _ext: &str, _budget: Budget) -> Result<(Decoded, String), Refused> {
-    Err(later("this version doesn't use macOS' ImageIO yet"))
+    Err(said("this version doesn't use macOS' ImageIO"))
 }

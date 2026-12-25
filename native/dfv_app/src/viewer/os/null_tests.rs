@@ -61,7 +61,7 @@ fn words_at(a: &App) -> (Vec<Rect>, Vec<[u8; 3]>) {
     let mut add = |r: Rect, s: &str, centred: bool, colour: [u8; 3]| {
         let (w, h) = (font.width(s), font.height());
         let x = if centred { r.x + (r.w - w) / 2 } else { r.x };
-        let r = chrome::clip(Rect { x: x - 2, y: r.y + (r.h - h) / 2 - 1, w: w + 4, h: h + 2 }, r);
+        let r = chrome::clip(Rect { x: x - 3, y: r.y + (r.h - h) / 2 - 1, w: w + 6, h: h + 2 }, r);
         if !s.trim().is_empty() && r.w > 0 {
             out.push((r, colour));
         }

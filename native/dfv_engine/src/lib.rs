@@ -51,7 +51,7 @@ pub use how::{Decodes, How};
 pub use sink::{Frame, RowSink, RowsMut};
 pub use sniff::{identify, sniff, Kind};
 pub use reduced::RegionReader;
-pub use store::{Coarse, Header, Look, Outcome, Status, Store};
+pub use store::{Coarse, Header, Look, Opaque, Outcome, Status, Store};
 
 /// Rows per band; also 2**MAX_LEVELS (imaging.py:159).
 pub const BAND: u32 = 128;
@@ -76,6 +76,11 @@ pub fn sane_ppi(ppi: f64) -> Option<f64> {
         None
     }
 }
+
+/// As `dfv_app` has it: Linux and macOS never refuse memory by themselves.
+#[cfg(all(test, unix))]
+#[global_allocator]
+static ALLOC: sys::alloc::Alloc = sys::alloc::Alloc;
 
 #[cfg(test)]
 mod tests {

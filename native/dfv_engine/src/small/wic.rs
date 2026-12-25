@@ -11,8 +11,7 @@
 //!
 //! imagecodecs picks the format wanted from the frame's channel count and
 //! masks. Here only the frame formats listed in [`target`] are read, each
-//! checked against imagecodecs (tests/wic.rs); any other is refused, and
-//! the engine says needs_fallback.
+//! checked against imagecodecs (tests/wic.rs); any other is refused.
 //!
 //! **HEIC** (PHASE5_DESIGN 4.2, P5-2). `heif.rs` plans it on every system; here
 //! is what it asks Windows' HEIF codec for: a picture whose size the boxes
@@ -130,10 +129,24 @@ type CoInitializeEx = unsafe extern "system" fn(*const c_void, u32) -> HRESULT;
 type CoUninitialize = unsafe extern "system" fn();
 type CoCreateInstance = unsafe extern "system" fn(*const GUID, *mut c_void, u32, *const GUID, *mut *mut c_void) -> HRESULT;
 
-pub(super) struct Ole {
+pub(crate) struct Ole {
     init: CoInitializeEx,
     uninit: CoUninitialize,
     create: CoCreateInstance,
+}
+
+impl Ole {
+    /// WIC's factory. (Within `in_apartment`.)
+    pub(crate) unsafe fn factory(&self) -> Result<IWICImagingFactory, Failed> {
+        unsafe {
+            let mut p = null_mut();
+            check(
+                "CoCreateInstance",
+                (self.create)(&CLSID_WICImagingFactory, null_mut(), CLSCTX_INPROC_SERVER, &IWICImagingFactory::IID, &mut p),
+            )?;
+            Ok(IWICImagingFactory::from_raw(p))
+        }
+    }
 }
 
 /// A system DLL, loaded the first time it is wanted.
@@ -167,7 +180,7 @@ fn ole() -> Result<&'static Ole, Failed> {
 const COINIT_MULTITHREADED: u32 = 0;
 const CLSCTX_INPROC_SERVER: u32 = 1;
 
-pub(super) fn check(what: &'static str, hr: HRESULT) -> Result<(), Failed> {
+pub(crate) fn check(what: &'static str, hr: HRESULT) -> Result<(), Failed> {
     if hr.0 < 0 {
         Err(Failed::Hresult(what, hr.0))
     } else {
@@ -176,7 +189,7 @@ pub(super) fn check(what: &'static str, hr: HRESULT) -> Result<(), Failed> {
 }
 
 /// `work` on a thread of its own in the multithreaded apartment.
-pub(super) fn in_apartment<T: Send>(work: impl FnOnce(&Ole) -> Result<T, Failed> + Send) -> Result<T, Failed> {
+pub(crate) fn in_apartment<T: Send>(work: impl FnOnce(&Ole) -> Result<T, Failed> + Send) -> Result<T, Failed> {
     let ole = ole()?;
     let looking = crate::how::looking();
     std::thread::scope(|s| {
@@ -217,12 +230,7 @@ impl Opened {
     /// Open frame 0 of `data` (imagecodecs' steps up to its `wic_info`).
     unsafe fn new(ole: &Ole, data: &[u8]) -> Result<Opened, Failed> {
         unsafe {
-            let mut p = null_mut();
-            check(
-                "CoCreateInstance",
-                (ole.create)(&CLSID_WICImagingFactory, null_mut(), CLSCTX_INPROC_SERVER, &IWICImagingFactory::IID, &mut p),
-            )?;
-            let factory = IWICImagingFactory::from_raw(p);
+            let factory = ole.factory()?;
             let fv = factory.vtable();
 
             let mut p = null_mut();
@@ -337,15 +345,15 @@ pub struct Native {
     pub native: GUID,
     pub width: usize,
     pub height: usize,
-    /// Rows of `width * bits / 8` bytes, as the codec stores the format.
+    /// Rows of `width * bits / 8` bytes, as the codec stores the format; none when they are in `into`.
     pub bytes: Vec<u8>,
 }
 
 /// Decode frame 0 of `data` in its own format. `bits(format)` says how many
 /// bits a pixel the formats the caller reads take (None: not read, refused
 /// before any pixel is decoded); `room(format, width, height)` is asked
-/// before the pixels are given memory.
-pub fn decode_native<B, F>(data: &[u8], bits: B, room: F) -> Result<Native, Failed>
+/// before the pixels are given memory. They go to `into` if they fill it.
+pub fn decode_native<B, F>(data: &[u8], bits: B, room: F, into: Option<&mut [u8]>) -> Result<Native, Failed>
 where
     B: Fn(&GUID) -> Option<usize> + Sync,
     F: Fn(&GUID, usize, usize) -> Result<(), Failed> + Sync,
@@ -358,10 +366,15 @@ where
         let stride = (width * per).div_ceil(8);
         let size = stride.checked_mul(height).ok_or_else(|| Failed::NotPorted("too many pixels".to_string()))?;
         let mut bytes = Vec::new();
-        bytes.try_reserve_exact(size).map_err(|_| Failed::Memory)?;
-        bytes.resize(size, 0);
-        let source = o.source(&o.native)?;
-        source.copy(None, stride, &mut bytes)?;
+        let to = match into {
+            Some(to) if to.len() == size => to,
+            _ => {
+                bytes.try_reserve_exact(size).map_err(|_| Failed::Memory)?;
+                bytes.resize(size, 0);
+                &mut bytes[..]
+            }
+        };
+        o.source(&o.native)?.copy(None, stride, to)?;
         Ok(Native { native: o.native, width, height, bytes })
     })
 }
@@ -391,7 +404,7 @@ unsafe fn friendly_name(factory: &IWICImagingFactory, format: &GUID) -> Result<S
 
 pub use super::heif::Failed;
 use super::heif::{decoder_memory, kind_from_ext, HeicFacts};
-use super::{decodes, fits_room, later, with_rgb, Decoded, Refused, Samples};
+use super::{decodes, fits_room, said, with_rgb, Decoded, Refused, Samples};
 use crate::budget::Budget;
 use crate::error::Error;
 use crate::isobmff::Heif;
@@ -429,7 +442,7 @@ fn room_check<'a>(
         // (The least that `how::decodes` counts for the pixels is six bytes each.)
         let bytes = || w as u128 * h as u128 * with_rgb(native).max(6) as u128 + own(w, h) as u128;
         fits_room(w, h, native, budget, kind).and_then(|()| decodes(w, h, bytes())).map_err(|r| match r {
-            Refused::Later(why) | Refused::Said(why) => why,
+            Refused::Said(why) => why,
             Refused::Error(e) => e.reason,
             Refused::Unidentified => "unidentified".into(),
         })
@@ -439,12 +452,12 @@ fn room_check<'a>(
 /// A failure of Windows' codec as formats.py's readers end: the memory
 /// checks are Python's TooBig and MemoryError (no other reader is tried,
 /// PHASE5_DESIGN 6.1 row 6); anything else is the next reader's (or the
-/// error's) to decide, which this port leaves for later.
+/// error's) to decide.
 pub(crate) fn refused(f: Failed) -> Refused {
     match f {
         Failed::TooBig(why) => Refused::Error(Error::too_big(why).final_()),
         Failed::Memory => Refused::Error(Error::memory(messages::NO_MEMORY_TO_READ)),
-        f => later(format!("Windows codecs: {f}")),
+        f => said(format!("Windows codecs: {f}")),
     }
 }
 
@@ -468,12 +481,8 @@ fn wic_pixels(frame: Frame, kind: Option<&str>) -> Result<(Decoded, String), Ref
             channels = 3; // "a fourth channel Windows doesn't call alpha is padding"
         }
     }
-    // Python's premultiplied test, case and all. Windows names these layouts
-    // "32bpp pBGRA" / "64bpp pRGBA" (small p), so it does not match them, in
-    // Python or here: the converter hands back straight RGBA and both read it.
-    if channels == 4 && (layout.ends_with("PBGRA") || layout.ends_with("PRGBA")) {
-        return Err(later("Windows codecs: premultiplied alpha is not ported"));
-    }
+    // (Premultiplied alpha, "32bpp pBGRA" and "64bpp pRGBA": the converter
+    // hands back straight RGBA.)
     let label = match kind {
         Some(k) => k.to_string(),
         None => match frame.family {
@@ -782,12 +791,12 @@ pub(super) fn heic_at_open(data: &[u8], header: &Header, budget: Budget) -> Resu
         Failed::TooBig(why) => Error::too_big(why).final_(),
         Failed::Memory => Error::memory(messages::NO_MEMORY_TO_READ),
         Failed::NotPorted(why) => {
-            Error::unreadable(messages::unreadable_kind(header.kind.display_name()), [format!("Windows codecs: {why}")]).fallback()
+            Error::unreadable(messages::unreadable_kind(header.kind.display_name()), [format!("Windows codecs: {why}")]).final_()
         }
         f => heic_failed(&f),
     })?;
     let (decoded, label) = wic_pixels(frame, kind).map_err(|r| match r {
-        Refused::Later(why) | Refused::Said(why) => Error::unreadable(messages::unreadable_kind(header.kind.display_name()), [why]).fallback(),
+        Refused::Said(why) => Error::unreadable(messages::unreadable_kind(header.kind.display_name()), [why]).final_(),
         Refused::Error(e) => e,
         Refused::Unidentified => Error::internal("unidentified"),
     })?;

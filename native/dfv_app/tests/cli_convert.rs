@@ -22,7 +22,19 @@ fn scratch(name: &str) -> PathBuf {
 /// takes at most one argument, and not a command or an option.
 fn run(app: &Path, dir: &Path, args: &[&str]) -> (i32, String, String) {
     assert!(args.len() > 1 || ["--help", "formats"].contains(&args[0]));
-    let out = Command::new(app).args(args).current_dir(dir).output().expect("dfv_app runs");
+    let mut run = Command::new(app);
+    run.args(args).current_dir(dir);
+    let mut out = run.output();
+    // Linux runs no program that is open for writing: a copy just made still
+    // is in what another test starts at that moment, until its own program runs.
+    for _ in 0..100 {
+        if !matches!(&out, Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        out = run.output();
+    }
+    let out = out.expect("dfv_app runs");
     (out.status.code().unwrap_or(-1), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
 }
 
@@ -83,8 +95,7 @@ fn what_is_to_be_removed_is_not_in_the_file() {
 fn what_is_not_built_yet_says_so_and_writes_nothing() {
     let dir = scratch("later");
     for (args, what) in [
-        (&["convert", "a.ppm", "b.jxr"][..], "save JPEG XR"),
-        (&["formats"], "list the formats"),
+        (&["formats"][..], "list the formats"),
         (&["formats", "--json"], "list the formats"),
     ] {
         let want = (3, String::new(), format!("Not yet: this tool can't {what} yet.\n"));
@@ -115,7 +126,8 @@ fn an_icon_has_the_size_that_is_told() {
 #[test]
 fn a_crop_of_a_drawing_is_drawn_at_the_size_asked_for() {
     let dir = scratch("drawing");
-    let shapes = "<circle cx=\"20\" cy=\"15\" r=\"9.5\" fill=\"#b30\"/><path d=\"M3 4l31 22\" stroke=\"#123\" stroke-width=\"1.5\"/>";
+    // (On a ground: of what can be seen through a PPM would say that it is lost.)
+    let shapes = "<path d=\"M0 0h40v30h-40z\" fill=\"#fff\"/><circle cx=\"20\" cy=\"15\" r=\"9.5\" fill=\"#b30\"/><path d=\"M3 4l31 22\" stroke=\"#123\" stroke-width=\"1.5\"/>";
     std::fs::write(dir.join("d.svg"), format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"30\">{shapes}</svg>")).unwrap();
     let part = converted(&dir, "d.svg", "part.ppm", &["--crop", "10,5,20,16", "--size", "320x256"]);
     converted(&dir, "d.svg", "whole.png", &["--size", "640x480"]);
@@ -125,8 +137,8 @@ fn a_crop_of_a_drawing_is_drawn_at_the_size_asked_for() {
     let apart = part.iter().zip(&there).filter(|(a, b)| a.abs_diff(**b) > 8).count();
     assert!(part.len() == there.len() && apart < 300, "{apart} of {}", part.len());
     // Turned and beyond the edges: as sharp, by way of the whole.
-    let turned = converted(&dir, "d.svg", "turned.png", &["--crop", "-5,5,20,16", "--angle", "20", "--size", "320x256"]);
-    assert!(turned == converted(&dir, "whole.png", "cut.png", &["--crop", "-80,80,320,256", "--angle", "20"]));
+    let turned = converted(&dir, "d.svg", "turned.ppm", &["--crop", "-5,5,20,16", "--angle", "20", "--size", "320x256"]);
+    assert!(turned == converted(&dir, "whole.png", "there.ppm", &["--crop", "-80,80,320,256", "--angle", "20"]));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -168,5 +180,8 @@ fn the_program_calls_itself_by_its_files_name() {
     let (code, _, err) = run(&renamed, &dir, &["info", "--bogus"]);
     let want = "\"Deep Field Viewer\": unknown option '--bogus'. See \"Deep Field Viewer\" --help.\n";
     assert_eq!((code, err.as_str()), (2, want));
-    std::fs::remove_dir_all(&dir).unwrap();
+    // (Windows on Arm translates a program, and keeps it open for a while after
+    // it has ended.)
+    let gone = |_| std::fs::remove_dir_all(&dir).map_err(|_| std::thread::sleep(std::time::Duration::from_millis(100))).is_ok();
+    let _ = (0..50).any(gone);
 }

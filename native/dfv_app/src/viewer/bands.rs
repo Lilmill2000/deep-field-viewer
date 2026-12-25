@@ -6,7 +6,7 @@
 //! (`Levels::want`): the view draws level `level_for` gives from level 0 on
 //! the fly until then (`render::Source::halved`, the same pixels). The
 //! window wants them when a view other than the picture's first look needs a
-//! level (a zoom, a pan, a resize), for a hand-off, and from the first frame
+//! level (a zoom, a pan, a resize), and from the first frame
 //! for a picture above 100 MP (`EAGER_PX`), whose every move needs one. All
 //! levels are built together once wanted: levels 2 and down are a third of
 //! level 1's bytes, and one pass keeps one flag per unit.
@@ -95,7 +95,7 @@ pub struct Levels {
     on: AtomicBool,
     built: Vec<AtomicBool>,
     /// A task is building the unit (`build` claims it: the builder thread
-    /// and a hand-off's `build_all` may both reach it).
+    /// and the cache's `build_all` may both reach it).
     busy: Vec<AtomicBool>,
     built_count: AtomicUsize,
     /// +1 each time every unit is thrown away (the load started again).

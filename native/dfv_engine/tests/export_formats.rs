@@ -100,9 +100,10 @@ fn table_and_names() {
         assert_eq!(f.ext, s(r.at("ext")), "{what}");
         assert_eq!(f.saver, s(r.at("saver")), "{what}");
         assert_eq!(f.quality as i64, int(r.at("quality")), "{what}");
-        // (Python made a JPEG page in no particular colours, and a JPEG 2000 too.)
-        let (pdf, profile) = (what == "pdf", matches!(what, "pdf" | "jp2"));
-        assert_eq!(f.lossless, boolean(r.at("lossless")) || pdf, "{what}");
+        // (Python made a JPEG page in no particular colours, and a JPEG 2000 and a JPEG XR
+        // too, which had no loss only at quality 100.)
+        let (exact, profile) = (matches!(what, "pdf" | "jxr"), matches!(what, "pdf" | "jp2" | "jxr"));
+        assert_eq!(f.lossless, boolean(r.at("lossless")) || exact, "{what}");
         assert_eq!(f.icc, boolean(r.at("icc")) || profile, "{what}");
         assert_eq!(f.lossless_icc, boolean(r.at("lossless_icc")), "{what}");
         assert_eq!(f.max_side as i64, int(r.at("max_side")), "{what}");
@@ -262,8 +263,11 @@ fn memory_error_like_python() {
         let (key, lossless) = (s(case.at("key")), boolean(case.at("lossless")));
         let need = num(case.at("need"));
         let got = formats::memory_error(fmt(key), w, h, lossless, need, ram);
-        // (Python's PDF is never lossless.)
-        let want = s(case.at("text")).replace("this as PDF", if lossless { "this as lossless PDF" } else { "this as PDF" });
+        // (Python never says so of its PDF and JPEG XR.)
+        let mut want = s(case.at("text")).to_string();
+        if lossless {
+            want = want.replace("this as PDF", "this as lossless PDF").replace("this as JPEG XR", "this as lossless JPEG XR");
+        }
         assert_eq!((got.kind, got.reason), (ErrorKind::TooBig, want), "memory_error({key}, {w}, {h}, need {need}) ram {ram}");
     }
     println!("memory_error: {} texts equal", errors.len());
@@ -292,8 +296,22 @@ fn a_writer_needs_what_it_was_measured_to_take() {
         // (With loss at quality 99.)
         ("jp2", false, [7, 11, 28], [88, 95, 115], [432, 441, 468]),
         ("jp2", true, [7, 9, 20], [75, 79, 97], [408, 415, 433]),
+        // (P6-F12: the encoder's own heap. With loss at quality 98.)
+        ("jxr", false, [5, 21, 21], [73, 207, 207], [364, 503, 503]),
+        ("jxr", true, [6, 23, 23], [84, 217, 218], [433, 572, 572]),
         ("gif", false, [24, 24, 24], [25, 25, 25], [133, 133, 142]),
         ("ico", false, [1, 1, 1], [4, 5, 5], [5, 11, 29]),
+        ("exr", false, [3, 5, 13], [4, 12, 42], [7, 22, 83]),
+        ("hdr", false, [2, 4, 7], [6, 15, 49], [7, 18, 57]),
+        ("icns", false, [15, 19, 22], [14, 16, 22], [15, 18, 28]),
+        ("cur", false, [3, 3, 4], [6, 7, 7], [7, 11, 29]),
+        ("pcx", false, [3, 5, 9], [7, 15, 43], [8, 23, 73]),
+        ("psd", false, [3, 4, 7], [7, 16, 53], [7, 17, 58]),
+        ("dds", false, [3, 3, 5], [4, 9, 30], [4, 11, 37]),
+        ("sgi", false, [3, 4, 7], [7, 17, 54], [7, 17, 58]),
+        ("wbmp", false, [3, 3, 3], [3, 3, 4], [5, 5, 6]),
+        ("xbm", false, [3, 3, 3], [3, 3, 4], [5, 5, 6]),
+        ("xpm", false, [26, 26, 27], [26, 26, 31], [113, 119, 128]),
         ("pdf", false, [2, 2, 2], [5, 18, 59], [6, 17, 74]),
         ("pdf", true, [6, 6, 6], [13, 48, 123], [17, 75, 290]),
     ] {
@@ -310,7 +328,7 @@ fn a_writer_needs_what_it_was_measured_to_take() {
         // refused where there is too little for one, unless it streams.
         let camera = |ram| formats::check_memory(fmt(key), 5184, 3456, lossless, 16, ram);
         assert_eq!(camera(1 << 30).unwrap(), 16, "{key}");
-        let one = fmt(key).working_memory(5184.0 * 3456.0 * 3.0, lossless, 1) / 0.6;
+        let one = fmt(key).working_memory_of(5184, 3456, lossless, 1) / 0.6;
         assert_eq!(camera(one as u64 + 1).unwrap(), 1, "{key}");
         let refused = camera(1 << 20);
         match formats::STREAMED.contains(&key) {
@@ -358,6 +376,35 @@ fn jpeg_xl_needs_what_it_was_measured_to_take() {
     assert_eq!(formats::check_memory(jxl, 5184, 3456, true, 4, 700_000_000).unwrap(), 4);
     // A large picture is no longer refused for 2.3 times its size.
     assert_eq!(formats::check_memory(jxl, 12000, 9000, false, 4, 1 << 30).unwrap(), 4);
+}
+
+/// And as JPEG XR, whose sides count: on 1 and 4 threads, of a photo or of
+/// noise (15,000 and 2,600 pixels wide), without loss and at quality 94. (32
+/// threads take no more than 2.)
+#[test]
+fn jpeg_xr_needs_what_it_was_measured_to_take() {
+    for (w, h, lossless, one, four) in [
+        (2600u64, 1700u64, true, 27.0, 151.0),
+        (2600, 1700, false, 18.0, 134.0),
+        (15000, 600, true, 73.0, 290.0),
+        (15000, 600, false, 64.0, 282.0),
+        (700, 20000, false, 3.0, 20.0),
+        (1500, 15000, false, 5.0, 42.0),
+        (4096, 2048, false, 9.0, 212.0),
+        (8000, 6000, false, 18.0, 215.0),
+        (10000, 3000, false, 21.0, 266.0),
+        (20000, 2000, false, 40.0, 272.0),
+        (40000, 2000, false, 79.0, 291.0),
+        (65000, 1200, false, 124.0, 312.0),
+    ] {
+        for (n, took) in [(1, one), (4, four)] {
+            let says = fmt("jxr").working_memory_of(w, h, lossless, n) / 1e6;
+            assert!(says >= took, "{w}x{h}, {n} threads, lossless {lossless}: {says} for {took}");
+            // (A photo's file is small, and no one knows before how small.)
+            let raw = (w * h * 3) as f64 / 1e6;
+            assert!(says < 1.1 * took + 1.55 * raw + 235.0, "{w}x{h}, {n} threads, lossless {lossless}: {says} for {took}");
+        }
+    }
 }
 
 /// The same for AVIF and WebP, on 1 or 2, 8 and 32 threads: never less than

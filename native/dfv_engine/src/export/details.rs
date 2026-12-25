@@ -31,7 +31,7 @@ pub(super) struct Details {
 /// The blocks that a file of format `key` has a place for.
 fn places(key: &str) -> Blocks {
     let (exif, xmp, iptc) = match key {
-        "jpeg" | "png" | "tiff" | "jp2" => (true, true, true),
+        "jpeg" | "png" | "tiff" | "jp2" | "jxr" | "psd" => (true, true, true),
         "webp" | "avif" | "heic" | "jxl" => (true, true, false),
         "gif" => (false, true, false),
         _ => (false, false, false),
@@ -45,18 +45,18 @@ impl Details {
     pub fn of(store: &Store, req: &Request, s: &Steps, lost: &mut Vec<Lost>) -> Details {
         let h = store.header();
         let none = Details { ppi: s.ppi, ..Details::default() };
-        // (What a file says is of its first page. That of the others is F7's to read.)
-        if req.remove.all || h.asked.page > 0 {
+        if req.remove.all {
             return none;
         }
-        let source = Meta::of_file(h.kind, &h.file);
+        let (source, long) = Meta::of_file_told(h.kind, &h.file, h.asked.page);
         let found = source.blocks();
+        let any = found.any() || long.any();
         // (Asked once they are read: it may have been written to meanwhile.)
-        if store.changed() || !found.any() && !h.file.exists() {
+        if store.changed() || !any && !h.file.exists() {
             lost.push(Lost::Source);
             return none;
         }
-        if !found.any() {
+        if !any {
             return none;
         }
         // (The readers of WebP, AVIF, JPEG XL, HEIC and RAW give none, and showing a picture needs none.)
@@ -85,7 +85,8 @@ impl Details {
         }
 
         let places = places(req.fmt.key);
-        let mut homeless = meta.blocks().without(places);
+        let mut homeless = meta.blocks().with(long).without(places);
+        let long = long.without(homeless);
         // (A program that writes IPTC today writes the same into XMP.)
         homeless.iptc &= !(places.xmp && meta.xmp.is_some());
         tell(homeless, Why::NoPlace);
@@ -94,23 +95,23 @@ impl Details {
         meta.iptc = meta.iptc.filter(|_| places.iptc);
 
         // What only this save knows. The samples are sRGB, or taken and said to be it,
-        // unless the file has another profile: then that says what they are. A format without
+        // unless the file has another profile: then that says what they are. (Of a source's
+        // own floats without a profile nothing is known but what EXIF says.) A format without
         // a resolution of its own says in EXIF the one that is known.
-        let srgb = s.embed.is_none_or(|icc| profile_is_srgb(icc).unwrap_or(false));
+        let srgb = s.embed.map_or(!s.untold, |icc| profile_is_srgb(icc).unwrap_or(false));
         let own = extra::of(req.fmt.key).is_some_and(|row| row.keeps.ppi);
         let says = if own || req.ppi.is_some() || known.is_some() { ppi } else { 0.0 };
-        let (bytes, crowded) = if req.fmt.key == "jpeg" {
-            jpeg(meta, says, srgb)
-        } else {
+        if req.fmt.key != "jpeg" {
             meta.exif = meta.exif.and_then(|b| exif::for_writer(Some(&b), says, srgb));
-            match req.fmt.key {
-                "png" => gathered(meta, wrap::png),
-                "jxl" => gathered(meta, wrap::jxl),
-                _ => return Details { meta, ppi, ..none },
-            }
+        }
+        let (meta, (bytes, crowded)) = match req.fmt.key {
+            "jpeg" => (Meta::NONE, jpeg(meta, says, srgb)),
+            "png" => (Meta::NONE, gathered(meta, wrap::png)),
+            "jxl" => (Meta::NONE, gathered(meta, wrap::jxl)),
+            _ => (meta, Default::default()),
         };
-        tell(crowded, Why::NoRoom);
-        Details { bytes, ppi, ..none }
+        tell(crowded.with(long), Why::NoRoom);
+        Details { meta, bytes, ppi }
     }
 }
 

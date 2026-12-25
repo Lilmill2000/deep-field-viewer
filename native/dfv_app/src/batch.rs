@@ -28,11 +28,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use dfv_engine::export::{formats, target, Lost, Why};
+use dfv_engine::export::extra::jxr;
+use dfv_engine::export::geometry::is_level;
+use dfv_engine::export::{self, formats, target, Lost, Why};
 use dfv_engine::kinds::KINDS;
 use dfv_engine::paths::long_path;
 use dfv_engine::png::png_decode_work;
-use dfv_engine::{plain_words, worker_count, Budget, Decodes, Doing, Kind, Look, Store};
+use dfv_engine::rich::More;
+use dfv_engine::{plain_words, worker_count, Budget, Decodes, Doing, How, Kind, Look, Store};
 
 use crate::args::{Colour, Convert};
 use crate::cmd_convert::{self, convert, Done, OneOfMany};
@@ -89,8 +92,9 @@ const TELL_EVERY: Duration = Duration::from_millis(100);
 #[derive(Clone, Copy)]
 struct Needs {
     share: Share,
-    /// The threads it is converted on.
+    /// The threads it is converted on, and saved.
     threads: usize,
+    saved_on: usize,
 }
 
 /// The threads that a picture of `px` pixels is worth, and those it counts for.
@@ -114,6 +118,8 @@ struct Facts {
     colours: bool,
     /// Whether decoding it keeps several threads busy.
     spreads: bool,
+    /// What there is of it beyond 8-bit RGB.
+    more: Option<More>,
 }
 
 impl Facts {
@@ -132,23 +138,41 @@ impl Facts {
         let scratch = store.scratch().min(1 << 40) as u64;
         let decoder = if h.turn > 1 && scratch < raw { decoder + raw } else { decoder };
         let (png, colours) = (matches!(h.kind, Kind::Png | Kind::Apng), h.icc.is_some());
-        Facts { width: h.width, height: h.height, decoder, scratch, tasks: store.tasks(), png, colours, spreads: store.spreads() }
+        let (tasks, spreads) = (store.tasks(), store.spreads());
+        Facts { width: h.width, height: h.height, decoder, scratch, tasks, png, colours, spreads, more: h.more }
     }
 
-    /// Of one that has to be decoded to be opened. (Its colours aren't told.)
+    /// Of one that has to be decoded to be opened. (Its colours aren't told, and
+    /// what a pixel is only by the bytes that one takes besides its RGB.)
     fn before(d: &Decodes) -> Facts {
-        let raw = d.width as u64 * d.height as u64 * 3;
+        let px = d.width as u64 * d.height as u64;
+        let raw = px * 3;
+        let more = |alpha, bits| Some(More { alpha, bits, brightened: false, measured: Some(false) });
+        let more = match d.bytes.saturating_sub(raw) / px.max(1) {
+            0..=3 => None,
+            4 => more(true, 8),
+            5..=6 => more(false, 16),
+            7..=8 => more(true, 16),
+            9..=12 => more(false, 32),
+            _ => more(true, 32),
+        };
         let decoder = d.bytes.saturating_sub(raw);
         let (scratch, tasks) = (d.scratch.min(1 << 40), d.tasks);
-        Facts { width: d.width, height: d.height, decoder, scratch, tasks, png: false, colours: true, spreads: d.spreads }
+        Facts { width: d.width, height: d.height, decoder, scratch, tasks, png: false, colours: true, spreads: d.spreads, more }
     }
+}
+
+/// The cores there are for each of the `left` pictures that are still to be
+/// converted, or begun: `How::cpus`. 0: this is the last, and has them all.
+fn cpus(cores: usize, left: usize) -> usize {
+    if left > 1 { (cores / left).max(1) } else { 0 }
 }
 
 /// What converting the picture of `f` as `c` says takes, on `cores` cores
 /// or, when only `left` pictures are left, more of them than it is worth.
-/// Measured from 1 to 45 megapixels on 1 to 28 threads (2026-12-21); rather more
-/// than less.
-fn needs(c: &Convert, f: &Facts, cores: usize, left: usize) -> Needs {
+/// `many`: it is one of several. Measured from 1 to 45 megapixels on 1 to 28
+/// threads (2026-12-21); rather more than less.
+fn needs(c: &Convert, f: &Facts, cores: usize, left: usize, many: bool) -> Needs {
     let raw = f.width as u64 * f.height as u64 * 3;
     let (w, high) = c.size.unwrap_or(match c.box_ {
         Some([_, _, w, h]) => (w as u32, h as u32),
@@ -167,7 +191,11 @@ fn needs(c: &Convert, f: &Facts, cores: usize, left: usize) -> Needs {
     let made = if c.size.is_some() || c.box_.is_some() { out } else { 0 }
         + if f.colours && c.colour == Colour::Srgb { out } else { 0 };
     let fmt = formats::save(c.format).expect("looked up before any is opened");
-    let working = fmt.working_memory_of(w.into(), high.into(), c.lossless, threads) as u64;
+    // (JPEG XR goes faster one picture to a thread, 16 of 18 megapixels in less than
+    // half the time: PHASE6_DESIGN 5.3, note of the review of P6-F12.)
+    let alone = if many && fmt.key == "jxr" { jxr::one_of_many(w.into(), high.into(), c.lossless, cpus(cores, left)) } else { None };
+    let (saved_on, count) = if alone.is_some() { (1, 1) } else { (threads, count) };
+    let working = alone.unwrap_or_else(|| fmt.working_memory_of(w.into(), high.into(), c.lossless, threads)) as u64;
     let encoder = match fmt.key {
         "jpeg" | "png" | "tiff" => (4 * MB + out / 8).min(24 * MB) + threads as u64 * (out / 4).min(6 * MB),
         _ => working,
@@ -175,7 +203,15 @@ fn needs(c: &Convert, f: &Facts, cores: usize, left: usize) -> Needs {
     let memory = raw + decoder.max(made + encoder) + 2 * MB;
     // The engine's own reckoning is higher; it wants to see that much and 10/6 of it.
     let sees = (raw * 4 / 3).max(raw + f.decoder + f.scratch).max(made + working);
-    Needs { share: Share { memory, sees: sees / 6 * 10 + MB, cores: count }, threads }
+    // With what the format keeps of it beyond 8-bit RGB. (If that can't be had
+    // after all, it is saved without: there must be room for either.)
+    let level = c.box_.is_none() || is_level(c.angle);
+    let cropped = c.box_.map_or((f.width, f.height), |[_, _, w, h]| (w.ceil() as u32, h.ceil() as u32));
+    let made = (c.size.is_some_and(|size| size != cropped) || !level).then_some((w, high));
+    let rich = export::memory(f.more, (f.width, f.height), cropped, made, fmt, c.eight_bits);
+    let rich = rich.map_or(0, |m| m.peak(|raw| fmt.working_memory(raw as f64, c.lossless, threads) as u64));
+    let (memory, sees) = (memory.max(rich + 2 * MB), sees.max(rich));
+    Needs { share: Share { memory, sees: sees / 6 * 10 + MB, cores: count }, threads, saved_on }
 }
 
 /// A guess at the pixels in a file of `bytes` bytes, by its extension: what
@@ -273,8 +309,10 @@ impl Job<'_> {
         (c.input, c.output) = (p.path.clone().into(), to.clone().into());
 
         let ram = self.gate.memory();
-        let takes = |f: &Facts| needs(&self.batch.each, f, self.cores, self.order.len() - self.ended.load(Ordering::Relaxed));
-        let (mut opened, wants) = match Store::look_how(&p.path, Budget { ram, workers: 2 }, cmd_convert::opening(&c)) {
+        let left = self.order.len() - self.ended.load(Ordering::Relaxed);
+        let takes = |f: &Facts| needs(&self.batch.each, f, self.cores, left, self.order.len() > 1);
+        let cpus = cpus(self.cores, left);
+        let (mut opened, wants) = match Store::look_how(&p.path, Budget { ram, workers: 2 }, How { cpus, ..cmd_convert::opening(&c) }) {
             Ok(Look::Opened(store)) => {
                 let wants = takes(&Facts::of(&store));
                 (Some(*store).filter(|_| wants.threads <= 2), wants)
@@ -286,11 +324,11 @@ impl Job<'_> {
         loop {
             let Some(pass) = self.gate.enter(turn, share) else { return End::NotBegun };
             c.testing.ram = Some(pass.memory);
-            c.testing.workers = Some(wants.threads);
+            c.testing.workers = Some(wants.saved_on);
             // (One worker alone decodes some JPEGs a little differently, and no
             // single `convert` has fewer than two.)
             let budget = Budget { ram: pass.memory, workers: wants.threads.max(2) };
-            let many = OneOfMany { part: part.into(), folder_tried: tried, beside: pass.beside };
+            let many = OneOfMany { part: part.into(), folder_tried: tried, beside: pass.beside, cpus };
             let done = convert(&c, budget, opened.take(), Some(many), None, &mut Trace::unread());
             if done.memory && share != Share::ALL {
                 // It had less memory than there is: now by itself. (Of one that
@@ -350,10 +388,8 @@ struct Told<'a> {
     ext: &'static str,
     skipped: usize,
     bytes: u64,
-    /// Those with more bits a channel than are saved, and the most of them.
-    deep: (usize, u8),
-    /// What the format can't hold of their details, and of how many.
-    fewer: Vec<(Lost, usize)>,
+    /// What was lost of them, and of how many.
+    lost: Vec<(Lost, usize)>,
     failed: Vec<(usize, String)>,
     warned: Vec<(usize, String)>,
     line: Line,
@@ -392,14 +428,15 @@ impl Told<'_> {
                 self.numbered += usize::from(at.file_name() != Some(&numbered(&self.pictures[i].path, 1, self.ext)));
                 self.bytes += saved.bytes;
                 self.warned.extend(warning.map(|w| (i, w)));
-                for lost in &saved.lost {
-                    match lost {
-                        Lost::Bits(bits) => self.deep = (self.deep.0 + 1, self.deep.1.max(*bits)),
-                        Lost::Details(_, Why::NoPlace | Why::NoRoom, _) => match self.fewer.iter_mut().find(|f| f.0 == *lost) {
-                            Some(f) => f.1 += 1,
-                            None => self.fewer.push((*lost, 1)),
-                        },
-                        other => self.warned.push((i, other.words())),
+                for lost in saved.lost {
+                    // (What isn't right with one file is told with its name.)
+                    if matches!(lost, Lost::Details(_, Why::Damaged, _) | Lost::Source) {
+                        self.warned.push((i, lost.words()));
+                        continue;
+                    }
+                    match self.lost.iter_mut().find_map(|(l, n)| l.with(lost).map(|both| (l, n, both))) {
+                        Some((l, n, both)) => (*l, *n) = (both, *n + 1),
+                        None => self.lost.push((lost, 1)),
                     }
                 }
             }
@@ -441,9 +478,8 @@ pub fn run(batch: &Batch, trace: &mut Trace) -> i32 {
         ext,
         skipped: 0,
         bytes: 0,
-        deep: (0, 8),
+        lost: Vec::new(),
         failed: Vec::new(),
-        fewer: Vec::new(),
         warned: Vec::new(),
         line,
     };
@@ -525,11 +561,10 @@ pub fn run(batch: &Batch, trace: &mut Trace) -> i32 {
     for (i, warning) in &told.warned {
         crate::tell(&line(*i, &words::note(warning)));
     }
-    if told.deep.0 > 0 {
-        crate::tell(&words::note_bits_of_many(told.deep.0, told.deep.1));
-    }
-    for (lost, n) in &told.fewer {
-        crate::tell(&words::note_of_many(*n, &lost.words()));
+    // (Not in the order the pictures were done in.)
+    while let Some(first) = (0..told.lost.len()).min_by_key(|&i| told.lost[i].0) {
+        let (lost, n) = told.lost.swap_remove(first);
+        crate::tell(&words::note_lost_of_many(lost, n));
     }
     for (left, paths) in Left::ALL.map(|l| (l, found.left_out.iter().filter(|(_, was)| *was == l).map(|(p, _)| p).collect::<Vec<_>>())) {
         if !paths.is_empty() {
@@ -582,4 +617,34 @@ fn told_apart(path: &Path, how: &str, why: Option<&str>) {
     let mut o = json::Obj::new();
     o.put("in", json::path(path)).put("result", json::str(how)).put("error", json::opt_str(why));
     crate::say(&o.line());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::args::{parse, Command};
+
+    /// The cores that a JPEG XR counts for, and the threads it is saved on.
+    #[test]
+    fn a_jpeg_xr_among_others_is_saved_on_one_thread() {
+        let of = |to: &str, more: &[&str], left, many| {
+            let args = [&["convert", "a", "--to", to, "--out", "o"], more].concat();
+            let Command::Batch(b) = parse(args.iter().map(OsString::from)).unwrap() else { panic!("{args:?}") };
+            let f = Facts { width: 5202, height: 3464, decoder: 0, scratch: 0, tasks: 1, png: false, colours: false, spreads: true, more: None };
+            let n = needs(&b.each, &f, 28, left, many);
+            (n.share.cores, n.threads, n.saved_on)
+        };
+        let one = (1, 5, 1);
+        for left in [16, 9, 2] {
+            // (28 cores are fewer than two for each only of 15 pictures and more.)
+            assert_eq!(of("jxr", &["--lossless"], left, true).2 == 1, left == 16 && worker_count() >= 12, "{left}");
+            if cfg!(windows) {
+                assert_eq!((of("jxr", &[], left, true).0, of("jxr", &[], left, true).2), (1, 1), "{left}");
+            }
+        }
+        assert_eq!(of("jxr", &["--lossless"], 16, true), if worker_count() >= 12 { one } else { (5, 5, 5) });
+        assert_eq!(of("jxr", &[], 1, false), (5, 28, 28), "alone");
+        assert_eq!(of("png", &[], 16, true), (5, 5, 5));
+        assert_eq!([cpus(28, 1), cpus(28, 2), cpus(28, 40), cpus(1, 2)], [0, 14, 1, 1]);
+    }
 }

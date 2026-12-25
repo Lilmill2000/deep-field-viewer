@@ -278,7 +278,7 @@ fn refusals_child() {
             ASKED.store(0, Ordering::Relaxed);
             write(&part, &px, w, settings, threads).unwrap();
             let all = ASKED.load(Ordering::Relaxed);
-            let start = job::committed();
+            let held = job::held();
             let (mut errors, mut well) = (0, 0);
             for n in (0..all).filter(|&n| n < 60 || n + 10 >= all || n % (all / 40).max(1) == 0) {
                 REFUSED.store(n, Ordering::Relaxed);
@@ -296,7 +296,7 @@ fn refusals_child() {
                     Err(e) => panic!("{kind}, {settings:?}, without request {n}: {e:?}"),
                 }
             }
-            let left = job::committed().saturating_sub(start);
+            let left = job::held().saturating_sub(held);
             println!("{kind}, {settings:?}, {threads} threads: {all} requests; {errors} errors, {well} well without; {} KB left behind", left >> 10);
             assert!(left < 20 << 20);
         }
@@ -321,8 +321,10 @@ fn low_memory_child() {
     for (lossless, threads, (w, h)) in [(false, 1, (3000, 2100)), (false, 8, (3000, 2100)), (true, 8, (1300, 1000))] {
         let (settings, px) = (Settings::new(90, lossless), picture(w, h, 30));
         let want = write(&part, &px, w, settings, threads).unwrap();
-        let start = job::committed();
-        let (mut spare, mut errors, mut good) = (0, 0, 0);
+        let (start, held) = (job::committed(), job::held());
+        // (With none at all there isn't enough to take the half-written file away, on four
+        // processors: the program keeps some back for what is small, this one doesn't.)
+        let (mut spare, mut errors, mut good) = (MB, 0, 0);
         while good < 3 {
             assert!(spare < 1500 * MB, "{settings:?}: still an error with {} MB to spare", spare / MB);
             job.set(Some(start + spare));
@@ -342,7 +344,7 @@ fn low_memory_child() {
             }
             spare += 3 * MB;
         }
-        let left = job::committed().saturating_sub(start);
+        let left = job::held().saturating_sub(held);
         println!("{settings:?}, {threads} threads: {errors} errors, then well with {} MB to spare; {} KB left behind", spare / MB, left >> 10);
         assert!(left < 20 * MB, "{} MB left behind", left / MB);
         memory += errors;

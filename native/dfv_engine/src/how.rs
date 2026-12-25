@@ -36,10 +36,17 @@ pub struct How {
     /// It is for the screen: a picture without pixels of its own and of a size
     /// too small or too big for one (an icon) is drawn at another (`svg.rs`).
     pub shown: bool,
+    /// Only what the file says of itself is wanted, not its pixels (`Store::facts`).
+    pub facts: bool,
+    /// The CPUs there are for this picture while others are converted beside it,
+    /// 1 or more; 0: it has them all. For a reader that has another way to read a
+    /// file with few of them (JPEG XR).
+    pub cpus: usize,
 }
 
 thread_local! {
-    static ASKED: Cell<How> = const { Cell::new(How { page: 0, camera_preview: false, size: None, part: None, held: false, shown: false }) };
+    static ASKED: Cell<How> =
+        const { Cell::new(How { page: 0, camera_preview: false, size: None, part: None, held: false, shown: false, facts: false, cpus: 0 }) };
 }
 
 /// How the file now being planned on this thread is to be opened.

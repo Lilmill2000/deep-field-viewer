@@ -388,6 +388,51 @@ fn without_a_picture() {
     rig.end();
 }
 
+/// The line of what the format can't keep of the picture: of the one that is there and
+/// the format that is chosen; of a drawing once it is known whether anything in it is
+/// clear.
+#[test]
+fn what_the_format_loses() {
+    use dfv_engine::rich::{Picture, Samples};
+    let dir = pictures("crop-loses", &[("1.tif", 200, 100, RED)]);
+    let svg = |wide| format!("<svg xmlns='http://www.w3.org/2000/svg' width='90' height='60'><rect width='{wide}' height='60' fill='#406080'/></svg>");
+    std::fs::write(dir.join("2.svg"), svg(50)).unwrap();
+    std::fs::write(dir.join("3.svg"), svg(90)).unwrap();
+    let deep = Picture { width: 90, height: 60, alpha: true, samples: Samples::U16((0..90 * 60 * 4).map(|i| (i * 11) as u16).collect()) };
+    let none = std::sync::atomic::AtomicI32::new(0);
+    dfv_engine::export::png::write_rich(&dir.join("4.png"), &deep, [0, 0, 90, 60], None, 96.0, 1, &none).unwrap();
+    let rig = Rig::of(dir, "1.tif", (1200, 1000), 96);
+    rig.c();
+    let line = || rig.panel(|p| (p.now.loses.clone(), p.host.tree.node(id::LOSES).unwrap().words.clone()));
+    let is = |want: &str| assert_eq!(line(), (want.to_string(), want.to_string()), "{}", rig.name());
+    let to = |name: &str| {
+        rig.v.app(|a| a.open_path(rig.dir.join(name), crate::viewer::opener::Trigger::Open));
+        rig.until_there();
+        rig.until("its load", |_| true);
+        assert_eq!(rig.name(), name);
+    };
+    rig.format("jpeg");
+    is("");
+    to("2.svg");
+    is("JPEG keeps no transparency.");
+    rig.format("png");
+    is("");
+    rig.format("jpeg");
+    is("JPEG keeps no transparency.");
+    to("3.svg");
+    is("");
+    to("4.png");
+    is("JPEG keeps 8 of the 16 bits, and no transparency.");
+    rig.format("tga");
+    is("TGA keeps 8 of the 16 bits.");
+    rig.format("tiff");
+    is("");
+    rig.format("jpeg");
+    to("1.tif");
+    is("");
+    rig.end();
+}
+
 /// It opens again as it was, but with the keyboard on the picture and a new box, and
 /// has nothing to say of the result once another picture is there.
 #[test]
@@ -728,6 +773,65 @@ fn the_preview() {
     rig.end();
 }
 
+// ------------------------------------------------------------- a refused picture
+
+/// What can't be read is said in a box, in the reader's words, and that is all: the
+/// picture on the screen stays, and every tool works on it as before.
+#[test]
+fn after_a_refused_picture() {
+    let rig = Rig::closed("refused", (1200, 900), 96);
+    // (LERC in a TIFF, which is not read; and no picture at all.)
+    let mut lerc = crate::viewer::app_start::tiff(300, 200, |_, _| RED);
+    let method = lerc.windows(4).position(|tag| tag == [3, 1, 3, 0]).unwrap() + 8;
+    lerc[method..method + 2].copy_from_slice(&34887u16.to_le_bytes());
+    let line = rig.line();
+    for (name, bytes) in [("lerc.tif", &lerc[..]), ("text.png", b"no picture at all"), ("1.tif", b"")] {
+        if bytes.is_empty() {
+            // One that goes wrong as it is read.
+            rig.v.app(|a| a.fail_load("Error -3".into()));
+            rig.win().post(Msg::Tool);
+        } else {
+            std::fs::write(rig.dir.join(name), bytes).unwrap();
+            rig.v.app(|a| a.open_path(rig.dir.join(name), crate::viewer::opener::Trigger::Open));
+            rig.v.until("the refusal", |a| a.pending_path.is_none());
+        }
+        rig.quiet();
+        let (asked, says) = (rig.asked(), if bytes.is_empty() { "Couldn't read" } else { "Can't open" });
+        assert!(matches!(&asked[..], [Ask::Message { text, .. }] if text.starts_with(&format!("{says} {name}:\n"))), "{asked:?}");
+        assert_eq!((rig.name(), rig.line() == line), ("1.tif".into(), !bytes.is_empty()), "{}", rig.line());
+        assert!(rig.v.app(|a| !a.chrome.texts.bar.visible && a.paging_from.is_some()));
+
+        rig.c();
+        if rig.crop().is_none() {
+            rig.click(id::CROP);
+        }
+        assert!(rig.in_the_middle(1000.0, 500.0), "{:?}", rig.crop());
+        rig.answer(Answer::File { path: rig.dir.join("x.jpg"), filter: 0 });
+        rig.click(id::EXPORT_NOW);
+        rig.wait();
+        assert!(rig.line().starts_with("Saved x.jpg"), "{}", rig.line());
+        rig.click(id::PREVIEW);
+        rig.until("the preview", |t| !t.previewer.state().busy);
+        assert_eq!(rig.others().len(), 1, "{}", rig.line());
+        rig.others()[0].close();
+        rig.quiet();
+        rig.c();
+        rig.asked();
+        rig.answer(Answer::File { path: rig.dir.join("y.jpg"), filter: 0 });
+        assert!(rig.key(Key::Char('s'), CTRL));
+        rig.press(super::super::options::id::SAVE);
+        rig.wait();
+        let store = dfv_engine::Store::open(&rig.dir.join("y.jpg"), dfv_engine::Budget::now()).unwrap();
+        assert_eq!((store.header().width, store.header().height), (2000, 1000));
+        drop(store);
+        rig.asked();
+        for made in ["x.jpg", "y.jpg"] {
+            std::fs::remove_file(rig.dir.join(made)).unwrap();
+        }
+    }
+    rig.end();
+}
+
 // ------------------------------------------------------------------- RAW files
 
 /// A CR2 as it begins, and its first directory: where the JPEG in it is.
@@ -1019,51 +1123,95 @@ fn to_look_at() {
     }
 }
 
-/// A camera's own RAW file, `DFV_RAW=file`: each of the four asked for while the JPEG
-/// in it is on the screen waits for the sensor's picture, and speaks of its size.
+/// A RAW file that is looked at by the JPEG in it, which stays (P6-V13; `DFV_RAW=file`:
+/// that one): each of the four has the sensor's picture developed, once, says so,
+/// speaks of its size, and what is saved is `convert`'s, byte for byte.
 #[test]
-#[ignore = "DFV_RAW=file"]
-fn a_cameras_raw_file() {
-    let Some(raw) = std::env::var_os("DFV_RAW").map(PathBuf::from) else { return };
+fn a_raw_file_at_rest() {
+    use super::super::save::tests::converted;
+    let given = std::env::var_os("DFV_RAW").map(PathBuf::from);
+    let name = given.as_ref().map_or("1.dng".into(), |f| format!("1.{}", f.extension().unwrap().to_string_lossy()));
     for what in ["Crop", "Save as", "Export", "Preview"] {
-        let dir = pictures("crop-camera", &[("0.tif", 300, 200, RED)]);
-        let name = format!("1.{}", raw.extension().unwrap().to_string_lossy());
-        std::fs::copy(&raw, dir.join(&name)).unwrap();
+        let dir = pictures("crop-rest", &[("0.tif", 300, 200, RED)]);
+        let file = dir.join(&name);
+        match &given {
+            Some(from) => drop(std::fs::copy(from, &file).unwrap()),
+            None => std::fs::write(&file, crate::viewer::raw_tests::raw((960, 640), (900, 600))).unwrap(),
+        }
         let rig = Rig::of(dir, "0.tif", (1500, 960), 96);
+        let size = |rig: &Rig| rig.v.app(|a| a.picture.as_ref().map(|p| (p.store.header().width, p.store.header().height))).unwrap();
+        let reals = |rig: &Rig| rig.v.app(|a| a.opener.counts().reals);
         rig.v.app(|a| a.opener.set_hold_raw(true));
-        if matches!(what, "Export" | "Preview") {
+        // (These two are in the panel. If that is open as the file comes, it has the
+        // sensor's picture developed at once: there is no box on the JPEG.)
+        let panel = matches!(what, "Export" | "Preview");
+        if panel {
             rig.c();
         }
-        rig.v.app(|a| a.open_path(rig.dir.join(&name), crate::viewer::opener::Trigger::Open));
-        rig.v.until("the JPEG in it", |a| a.pending_path.is_none() && a.loaded.is_some());
+        rig.v.app(|a| a.open_path(file.clone(), crate::viewer::opener::Trigger::Open));
+        rig.v.until("the JPEG", |a| a.pending_path.is_none() && a.loaded.is_some() && a.picture.as_ref().is_some_and(|p| if panel { p.real_asked } else { p.at_rest }));
         rig.quiet();
-        let size = |rig: &Rig| rig.v.app(|a| a.picture.as_ref().map(|p| (p.store.header().width, p.store.header().height))).unwrap();
+        rig.v.win.run(Duration::from_millis(50), || false);
         let (jpeg, began) = (size(&rig), std::time::Instant::now());
-        rig.answer(Answer::File { path: rig.dir.join("x.jpg"), filter: 0 });
-        match what {
-            "Crop" => rig.c(),
-            "Save as" => drop(rig.key(Key::Char('s'), CTRL)),
-            "Export" => rig.click(id::EXPORT_NOW),
-            _ => rig.click(id::PREVIEW),
-        }
-        let (line, asked) = (rig.line(), rig.asked().len());
+        assert_eq!((reals(&rig), rig.v.app(|a| a.picture.as_ref().unwrap().real_asked)), (0, panel), "{what}");
+        let says = match what {
+            "Save as" => {
+                rig.answer(Answer::File { path: rig.dir.join("x.png"), filter: 0 });
+                assert!(rig.key(Key::Char('s'), CTRL));
+                SAVE_AS_WAITS_FOR_RAW
+            }
+            "Export" => {
+                rig.answer(Answer::File { path: rig.dir.join("x.jpg"), filter: 0 });
+                rig.click(id::EXPORT_NOW);
+                words::EXPORT_WAITS_FOR_RAW
+            }
+            "Preview" => {
+                rig.click(id::PREVIEW);
+                "Making the preview once the RAW data is in\u{2026}"
+            }
+            _ => {
+                rig.c();
+                CROP_WAITS_FOR_RAW
+            }
+        };
+        assert_eq!(rig.line(), says);
+        assert!(rig.asked().is_empty() && rig.v.app(|a| a.picture.as_ref().unwrap().real_asked));
         rig.v.app(|a| a.opener.set_hold_raw(false));
         rig.v.until("the sensor's picture", |a| a.picture.as_ref().unwrap().raw == crate::viewer::opener::Raw::Real);
-        let there = began.elapsed().as_millis();
         rig.quiet();
-        if let Some(options) = rig.tool(|t| t.saver.window()).filter(|_| what == "Save as") {
-            assert!(options.seen(|s| !s.closed));
-            rig.press(super::super::options::id::SAVE);
+        let (there, real) = (began.elapsed().as_millis(), size(&rig));
+        assert!(real != jpeg || given.is_some(), "{real:?}");
+        let mut saved = None;
+        match what {
+            "Crop" => {
+                let words = rig.panel(|p| p.host.tree.node(id::PICTURE).unwrap().words.clone());
+                let px = format!("{} \u{d7} {} px", crate::viewer::words::thousands(real.0 as u64), crate::viewer::words::thousands(real.1 as u64));
+                assert!(words.contains(&px), "{words:?}, not {px:?}");
+                rig.click(id::CROP);
+                assert!(rig.in_the_middle(real.0 as f64 / 2.0, real.1 as f64 / 2.0), "{:?}", rig.crop());
+                rig.answer(Answer::File { path: rig.dir.join("x.jpg"), filter: 0 });
+                let (options, _) = super::saves::options(&rig);
+                rig.click(id::EXPORT_NOW);
+                saved = Some(("x.jpg", options));
+            }
+            "Save as" => {
+                // (A PNG is saved without a question.)
+                saved = Some(("x.png", "--format png".into()));
+            }
+            "Export" => saved = Some(("x.jpg", super::saves::options(&rig).0)),
+            _ => {}
         }
         rig.until("the end", |t| !t.saver.busy() && !t.previewer.state().busy);
-        let real = size(&rig);
-        let (shown, title) = (rig.panel(|p| p.host.tree.node(id::PICTURE).unwrap().words.replace('\n', " / ")), rig.others().first().map(|w| w.title_now()));
-        println!("{what}: JPEG {jpeg:?}; said {line:?}, asked {asked}; the sensor's {real:?} after {there} ms; panel {shown:?}; then {:?}; {title:?}", rig.line());
-        assert!(asked == 0 && jpeg != real || jpeg == real, "{what}");
-        if what == "Save as" {
-            let store = dfv_engine::Store::open(&rig.dir.join("x.jpg"), dfv_engine::Budget::now()).unwrap();
-            assert_eq!((store.header().width, store.header().height), real);
+        if let Some((name, options)) = saved {
+            assert!(rig.line().starts_with(&format!("Saved {name}")), "{}", rig.line());
+            let made = std::fs::read(rig.dir.join(name)).unwrap();
+            assert!(made == converted(&file, name, &options), "{what}, {options}: other bytes");
+            println!("{what}: {} bytes as convert's, {options}", made.len());
+        } else {
+            assert_eq!(rig.others().len(), 1, "{}", rig.line());
         }
+        println!("{what}: JPEG {jpeg:?}, the sensor's {real:?} after {there} ms");
+        assert_eq!((reals(&rig), size(&rig)), (1, real), "{what}");
         rig.end();
     }
 }

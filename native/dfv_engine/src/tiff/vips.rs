@@ -81,7 +81,7 @@
 //! keep every row that can be read: libtiff's would end at the first that
 //! can't, or leave it to a warning. CIELab is `lab.rs`'.
 //!
-//! Not followed here (left for later, `needs_fallback`): the other
+//! Not followed here (the whole-TIFF read is asked, `whole.rs`): the other
 //! colour models, JPEG pieces on an RGB page
 //! or with alpha, or of YCbCr planes apart, grey below 8 bits with alpha,
 //! MinIsWhite with alpha, 16-bit YCbCr, palettes with extra samples; and of
@@ -102,7 +102,7 @@ use super::samples::{self, Dtype, Num};
 use super::stream::Stream;
 use super::strips::Codec;
 use super::tall::{Done, Nobody};
-use super::{facts, later, spec_for, whole, Page, PieceData, Pieces, Spec, Told};
+use super::{facts, on_threads, spec_for, whole, Page, PieceData, Pieces, Spec, Told};
 use crate::budget::{available_ram, Budget};
 use crate::colour::cmyk::Inks;
 use crate::error::{Error, ErrorKind};
@@ -123,7 +123,8 @@ pub(super) enum Refused {
     /// libvips refuses it at the header: Python's next reader (the
     /// whole-TIFF read) is asked.
     Header(String),
-    /// A page libvips reads that is not followed here.
+    /// A page libvips reads that is not followed here: the whole-TIFF read is
+    /// asked, as for `Header`.
     Later(String),
     /// No reader would do better.
     Error(Error),
@@ -439,12 +440,12 @@ pub(super) fn plan(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header, budge
     Ok((header, Plan::Whole { decode: Box::new(decode), scratch: turned + task * tasks as u128 }))
 }
 
-/// InkSet (tag 332) as libtiff has it: 1 (CMYK) when the file says nothing.
+/// InkSet (tag 332) as libtiff has it: 1 (CMYK) when the file says nothing, or
+/// something no InkSet is (two values, one past 16 bits).
 fn inkset(src: &FileSource, ifd: &Ifd) -> Result<u64, Refused> {
     match ifd.numbers(src, 332) {
-        Ok(Numbers::Absent) => Ok(1),
         Ok(Numbers::Whole(v)) if v.len() == 1 && v[0] <= u16::MAX as u64 => Ok(v[0]),
-        Ok(_) => Err(Refused::Later("its InkSet tag (332) holds a value libtiff passes over".into())),
+        Ok(_) => Ok(1),
         Err(e) => Err(Refused::Error(Error::value(e.to_string()))),
     }
 }
@@ -723,63 +724,59 @@ impl VipsTiff {
         // (One picture in one strip is decoded on all of them.)
         let each = if threads == 1 { workers.max(1) } else { 1 };
         let in_parts = in_parts(&self.spec, self.straight, self.jpeg.is_some(), self.seg_h as u64);
-        std::thread::scope(|scope| {
-            for _ in 0..threads {
-                scope.spawn(|| {
-                    let (mut raw, mut buf, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
-                    loop {
-                        let next = work.lock().unwrap_or_else(|p| p.into_inner()).next();
-                        let Some((r, dst)) = next else { return };
-                        if no_memory.load(Ordering::Relaxed) || cancelled() {
-                            return;
+        on_threads(threads, || {
+            let (mut raw, mut buf, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
+            loop {
+                let next = work.lock().unwrap_or_else(|p| p.into_inner()).next();
+                let Some((r, dst)) = next else { return };
+                if no_memory.load(Ordering::Relaxed) || cancelled() {
+                    return;
+                }
+                // Rows past a failure are not needed (libvips stops there).
+                if failed.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|f| f.0 < r) {
+                    continue;
+                }
+                let rows = rows_of(r);
+                let px = self.model.spp * self.spec.dtype.size;
+                let need = rows * w * px;
+                let mut said = Said { cancel: Some(cancel), workers: each, ..Said::default() };
+                let mut finished = false;
+                let done = if in_parts {
+                    finished = true;
+                    self.strip(&pieces, r, dst, (&mut raw, &mut scratch), &mut said, |n| marks.add(r, n))
+                } else if self.straight == Straight::Picture {
+                    self.chunk(&pieces, r, per_plane, &mut dst[..need], &mut buf, &mut scratch, &mut said)
+                } else if !room(&mut raw, need) {
+                    Err(Failed::Memory)
+                } else {
+                    self.chunk(&pieces, r, per_plane, &mut raw[..need], &mut buf, &mut scratch, &mut said)
+                };
+                match done {
+                    Ok(()) => {
+                        if said.tile_lost || !said.lines.is_empty() {
+                            heard.lock().unwrap_or_else(|p| p.into_inner()).add(r, said);
                         }
-                        // Rows past a failure are not needed (libvips stops there).
-                        if failed.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|f| f.0 < r) {
+                        if finished {
                             continue;
                         }
-                        let rows = rows_of(r);
-                        let px = self.model.spp * self.spec.dtype.size;
-                        let need = rows * w * px;
-                        let mut said = Said { cancel: Some(cancel), workers: each, ..Said::default() };
-                        let mut finished = false;
-                        let done = if in_parts {
-                            finished = true;
-                            self.strip(&pieces, r, dst, (&mut raw, &mut scratch), &mut said, |n| marks.add(r, n))
-                        } else if self.straight == Straight::Picture {
-                            self.chunk(&pieces, r, per_plane, &mut dst[..need], &mut buf, &mut scratch, &mut said)
-                        } else if !room(&mut raw, need) {
-                            Err(Failed::Memory)
-                        } else {
-                            self.chunk(&pieces, r, per_plane, &mut raw[..need], &mut buf, &mut scratch, &mut said)
-                        };
-                        match done {
-                            Ok(()) => {
-                                if said.tile_lost || !said.lines.is_empty() {
-                                    heard.lock().unwrap_or_else(|p| p.into_inner()).add(r, said);
+                        if self.straight != Straight::Picture {
+                            for (y, d) in dst.chunks_exact_mut(row_out).enumerate().take(rows) {
+                                if cancelled() {
+                                    return;
                                 }
-                                if finished {
-                                    continue;
-                                }
-                                if self.straight != Straight::Picture {
-                                    for (y, d) in dst.chunks_exact_mut(row_out).enumerate().take(rows) {
-                                        if cancelled() {
-                                            return;
-                                        }
-                                        self.row(&raw[y * w * px..(y + 1) * w * px], d);
-                                    }
-                                }
-                                marks.add(r, rows);
-                            }
-                            Err(Failed::Memory) => no_memory.store(true, Ordering::Relaxed),
-                            Err(Failed::Said(words)) => {
-                                let mut slot = failed.lock().unwrap_or_else(|p| p.into_inner());
-                                if slot.as_ref().is_none_or(|g| r < g.0) {
-                                    *slot = Some((r, words));
-                                }
+                                self.row(&raw[y * w * px..(y + 1) * w * px], d);
                             }
                         }
+                        marks.add(r, rows);
                     }
-                });
+                    Err(Failed::Memory) => no_memory.store(true, Ordering::Relaxed),
+                    Err(Failed::Said(words)) => {
+                        let mut slot = failed.lock().unwrap_or_else(|p| p.into_inner());
+                        if slot.as_ref().is_none_or(|g| r < g.0) {
+                            *slot = Some((r, words));
+                        }
+                    }
+                }
             }
         });
         if cancelled() {
@@ -1172,14 +1169,10 @@ impl VipsTiff {
         let src = FileSource { file, size };
         let (other, plan) = match whole::plan_whole(&src, &a.ifd, &a.page, &a.header, budget) {
             Ok(planned) => planned,
-            Err(whole::Refused::Later(w)) => {
-                // tifffile might read it: not followed here.
-                return Err(later(a.header.kind, &format!("libvips fails on it ({why}), and {w}")));
-            }
             // (Not the file's fault.)
             Err(whole::Refused::Error(e)) if matches!(e.kind, ErrorKind::Memory | ErrorKind::TooBig) => return Err(e),
             // `_plan_whole_tiff` raises: libvips' words.
-            Err(whole::Refused::Error(_) | whole::Refused::Fails(_)) => return Err(rare::vips_damaged(why)),
+            Err(_) => return Err(rare::vips_damaged(why)),
         };
         let (sw, sh) = (self.width, self.height);
         let (uw, uh) = upright_size(self.turn, sw, sh);

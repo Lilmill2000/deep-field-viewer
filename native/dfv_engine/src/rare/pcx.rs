@@ -93,7 +93,7 @@ pub fn read(file: &Path, data: &[u8], budget: Budget) -> Read {
             return Ok(got);
         }
         Err(Refused::Error(e)) if matches!(e.kind, crate::ErrorKind::TooBig | crate::ErrorKind::Memory) => return Err(Refused::Error(e)),
-        Err(Refused::Said(w)) | Err(Refused::Later(w)) => w,
+        Err(Refused::Said(w)) => w,
         Err(Refused::Unidentified) => pil::cannot_identify(file),
         Err(Refused::Error(e)) => e.reason,
     };

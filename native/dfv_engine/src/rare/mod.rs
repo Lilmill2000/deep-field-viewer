@@ -5,7 +5,7 @@
 //!
 //! | kind | Python's readers | here |
 //! |---|---|---|
-//! | jpegxr | imagecodecs (WIC for 8-bit RGB, else jxrlib), WIC | `jxr/wic.rs`: Windows' own codec for every layout, Python's channel rules; elsewhere to come (F12) |
+//! | jpegxr | imagecodecs (WIC for 8-bit RGB, else jxrlib), WIC | `jxr.rs`: jxr-native, on Windows its own codec too; Python's channel rules |
 //! | jpegls | imagecodecs | `crate::jls`, once it is built (F13) |
 //! | dds | imagecodecs (bcdec), Pillow | `dds.rs`: bcdec's BC1-BC5 and Pillow's uncompressed layouts, ported |
 //! | exr | imagecodecs (OpenEXR) | `exr.rs`: the `exr` crate, Python's channel choice |
@@ -23,9 +23,9 @@
 //! The varieties of these kinds this version does not read (4.10's partial
 //! drops: DDS compressions other than BC1-BC5, Photoshop's indexed, bitmap
 //! and multichannel modes and ZIP-compressed pictures, OpenEXR compressions
-//! the crate lacks, the JPEG XR layouts Windows' codec finds no frame in)
-//! get the dropped-kind message ([`dropped`]), final. A JPEG XR file cut short is Damaged (4.9's listed
-//! deviation: Python shows what jxrlib decodes of it).
+//! the crate lacks) get the dropped-kind message ([`dropped`]), final. A
+//! JPEG XR file cut short is Damaged (4.9's listed deviation: Python shows
+//! what jxrlib decodes of it).
 
 pub mod dds;
 pub mod exr;
@@ -50,9 +50,10 @@ use crate::error::Error;
 use crate::jls;
 use crate::mapped::Mapped;
 use crate::messages;
+use crate::rich;
 use crate::small::{self, Refused};
 use crate::sniff::Kind;
-use crate::store::{Header, Plan, Whole};
+use crate::store::{Header, Opaque, Plan, Whole};
 use crate::work::{spread, workers_for_in, COPY_BYTES};
 use crate::BAND;
 
@@ -118,16 +119,10 @@ pub fn dropped(kind: Kind, variety: &str) -> Refused {
     Refused::Error(Error::unreadable(messages::dropped_kind(name, variety), Vec::<String>::new()).final_())
 }
 
-/// The error for a whole kind this version does not read, or not on this system.
+/// The error for a whole kind this version does not read.
 pub fn dropped_kind(kind: Kind) -> Error {
     let name = kind.display_name().unwrap_or("picture");
-    let why = if kind == Kind::JpegXr {
-        let system = if cfg!(target_os = "macos") { "macOS" } else { "Linux" };
-        messages::not_here_yet(name, system, "only Windows brings a codec for them")
-    } else {
-        messages::dropped_kind(name, name)
-    };
-    Error::unreadable(why, Vec::<String>::new()).final_()
+    Error::unreadable(messages::dropped_kind(name, name), Vec::<String>::new()).final_()
 }
 
 /// One reader: its label in `_unreadable`'s list (`formats._READ`) and the read.
@@ -144,6 +139,13 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<(He
     if kind == Kind::Jpeg2k {
         return jp2::plan(header, budget).map(Some);
     }
+    if kind == Kind::JpegXr {
+        // (8-bit colour at the load; the rest is an array, as below.)
+        header = match jxr::straight(header, budget)? {
+            Ok(plan) => return Ok(Some(plan)),
+            Err(header) => header,
+        };
+    }
     let file = header.file.clone();
     let name = kind.display_name().unwrap_or("picture");
     // Every reader here reads the file whole: mapped once. A mapping that
@@ -154,11 +156,7 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<(He
     })?);
     let d: &[u8] = &data;
     let readers: Vec<Reader<'_>> = match kind {
-        Kind::JpegXr => vec![
-            ("imagecodecs", Box::new(|| jxr::read(d, budget))),
-            #[cfg(windows)]
-            ("Windows codecs", Box::new(|| jxr::read_wic(d, budget))),
-        ],
+        Kind::JpegXr => jxr::readers(d, budget),
         Kind::JpegLs => vec![("this viewer's JPEG-LS reader", Box::new(|| jls::read(d, budget)))],
         Kind::Dds => vec![
             ("imagecodecs", Box::new(|| dds::read_codec(d, budget))),
@@ -200,25 +198,22 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<(He
                 header.height = a.height as u32;
                 header.bits = got.bits.unwrap_or_else(|| tone::bits_of(a, got.tone));
                 header.grey = a.channels <= 2;
+                header.alpha = matches!(a.channels, 2 | 4);
+                header.more = rich::rare::more(a);
                 header.icc = got.icc;
-                header.ppi = None;
                 header.pages = got.pages;
                 header.band_h = BAND;
                 header.how = format!("{} via {}", got.kind.as_deref().unwrap_or(name), got.via.unwrap_or(label));
                 // The mapping is let go here, but for rows made at the load; an
                 // array waits for that, which brings it to 8-bit RGB in the
                 // frame's own rows.
-                let whole = ArrayPixels { array: Mutex::new(Some(got.array)), later: got.later, tone: got.tone, warning: got.warning };
+                let whole = ArrayPixels { array: Mutex::new(Some(got.array)), later: got.later, tone: got.tone, warning: got.warning, opaque: header.opaque.clone() };
                 return Ok(Some((header, Plan::Whole { decode: Box::new(whole), scratch: 0 })));
             }
             Err(Refused::Said(why)) => said.push(format!("{label}: {why}")),
             Err(Refused::Unidentified) => said.push(format!("{label}: {}", small::pil::cannot_identify(&file))),
             // TooBig, MemoryError, Damaged and the dropped-kind message: the answer
             Err(Refused::Error(e)) => return Err(e.final_()),
-            Err(Refused::Later(why)) => {
-                said.push(why);
-                return Err(Error::unreadable(messages::unreadable_kind(Some(name)), said).fallback());
-            }
         }
     }
     // Every reader gave up: Python's `_unreadable(kind, said)`.
@@ -233,6 +228,7 @@ struct ArrayPixels {
     later: Option<Rows>,
     tone: Tone,
     warning: Option<String>,
+    opaque: Opaque,
 }
 
 impl Whole for ArrayPixels {
@@ -263,10 +259,50 @@ impl Whole for ArrayPixels {
                     }
                 });
             }
-            _ => _ = tone::to_rgb8_into(&a, self.tone, out, a.width * 3),
+            _ => {
+                let (_, through) = tone::to_rgb8_into(&a, self.tone, out, a.width * 3);
+                if matches!(a.channels, 2 | 4) && !through {
+                    self.opaque.tell();
+                }
+            }
         }
         Ok(self.warning.clone())
     }
+
+    fn rich(&self, floats: bool, budget: Budget, cancel: &AtomicI32) -> Option<Result<rich::Got, Error>> {
+        let mut array = self.array.lock().unwrap_or_else(|p| p.into_inner());
+        array.as_ref().and_then(rich::rare::more).filter(|_| self.warning.is_none())?;
+        rich::rare::picture(&mut array, self.tone, floats, budget, cancel).transpose()
+    }
+}
+
+/// How a PNM of so many channels is shown: a colour one in Pillow's way.
+pub(crate) fn tone_of_pnm(channels: usize) -> Tone {
+    Tone { rounded: channels == 3, ..Tone::default() }
+}
+
+/// The plan for a picture of `small`'s readers that has transparency or more
+/// than 8 bits: held as it is until the load, as the rare kinds are, so that a
+/// save can have them (`Whole::rich`). Any other is handed back.
+pub(crate) fn with_more(header: &mut Header, d: small::Decoded) -> Result<Plan, small::Decoded> {
+    if matches!((&d.samples, d.channels), (small::Samples::U8(_), 1 | 3)) {
+        return Err(d);
+    }
+    let values = match d.samples {
+        small::Samples::U8(v) => Values::U8(v),
+        small::Samples::U16(v) => Values::U16(v),
+    };
+    let tone = if header.kind == Kind::Pnm { tone_of_pnm(d.channels) } else { Tone::default() };
+    let array = Array { width: d.width, height: d.height, channels: d.channels, values };
+    header.width = d.width as u32;
+    header.height = d.height as u32;
+    header.bits = tone::bits_of(&array, tone);
+    header.grey = d.channels <= 2;
+    header.alpha = matches!(d.channels, 2 | 4);
+    header.more = rich::rare::more(&array);
+    header.band_h = BAND;
+    let whole = ArrayPixels { array: Mutex::new(Some(array)), later: None, tone, warning: d.warning, opaque: header.opaque.clone() };
+    Ok(Plan::Whole { decode: Box::new(whole), scratch: 0 })
 }
 
 /// `_check_room(width, height, native, budget, kind)` (formats.py:233-238).
@@ -314,6 +350,7 @@ mod tests {
             })),
             tone: Tone::default(),
             warning: None,
+            opaque: Opaque::default(),
         };
         let mut out = [0; 12];
         assert_eq!(pixels().decode(&mut out, &AtomicI32::new(0), 1).unwrap(), None);

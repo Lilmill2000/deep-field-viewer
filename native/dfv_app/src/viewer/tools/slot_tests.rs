@@ -1441,25 +1441,26 @@ fn a_raw_file_and_the_jpeg_in_it() {
     v.until_shown("4.cr2");
     v.until("the picture itself", |a| a.picture.as_ref().unwrap().raw == crate::viewer::opener::Raw::Real);
     quiet(&v);
-    assert_eq!(heard(&s)[..2], ["Opening: false", "Picture 4.cr2 page 0 of 1, loaded: false"]);
+    // (It comes whole.)
+    assert_eq!(heard(&s), ["Opening: false", "Picture 4.cr2 page 0 of 1, loaded: true"]);
     let (x, y) = middle(layout(&v).canvas);
     assert_eq!(v.colour_at(x, y), half(BLUE));
-    // V13 will not ask by itself: then a tool does.
-    v.app(|a| a.opener.set_hold_raw(true));
+    // Where the JPEG stays, a tool has it read.
     dropped(vec![dir.join("1.tif")]);
     v.until_shown("1.tif");
-    std::fs::write(&file, &raw).unwrap();
+    std::fs::write(&file, crate::viewer::raw_tests::raw((900, 600), (900, 600))).unwrap();
+    heard(&s);
     dropped(vec![file.clone()]);
-    v.until("the JPEG in it", |a| a.pending_path.is_none() && a.loaded.is_some() && a.picture.as_ref().unwrap().real_asked);
-    // (Today each paint asks: so none may be due.)
+    v.until("the JPEG in it", |a| a.pending_path.is_none() && a.picture.as_ref().unwrap().at_rest);
     quiet(&v);
-    v.app(|a| a.picture.as_mut().unwrap().real_asked = false);
-    message(win, Msg::Tool);
+    assert_eq!(heard(&s)[3..], ["Loaded 4.cr2 page 0 of 1, loaded: true, ForNow"]);
     assert!(!asked());
     next(&s, |d| d.real_picture());
     message(win, Msg::Tool);
     assert!(asked());
-    v.app(|a| a.opener.set_hold_raw(false));
+    heard(&s);
+    v.until("the picture itself", |a| a.picture.as_ref().unwrap().raw == crate::viewer::opener::Raw::Real);
+    assert_eq!(heard(&s), ["Picture 4.cr2 page 0 of 1, loaded: true"]);
     v.end(dir);
 }
 

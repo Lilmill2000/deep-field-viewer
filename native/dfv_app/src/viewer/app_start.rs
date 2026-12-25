@@ -464,13 +464,6 @@ impl App {
             dpi_changes: 0,
             taskbar: None,
             icons: [0, 0],
-            handoff: None,
-            handoff_seq: 0,
-            tool_wait: None,
-            want_move: None,
-            handoffs_started: 0,
-            handoffs_returned: 0,
-            last_child_exit: None,
             ctrl_override: false,
         }
     }

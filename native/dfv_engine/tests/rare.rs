@@ -9,18 +9,19 @@
 //!   HTJ2K, lossless JPEG 2000 and Zstandard compressions; Photoshop's
 //!   indexed and bitmap modes and ZIP-compressed pictures), and every
 //!   `drop_` file (JPEG-LS): the dropped-kind
-//!   message, final, whatever Python did. Two JPEG XR layouts jxrlib
-//!   writes, 8-bit RGBA and 32-bit float RGB, are among them: Windows' codec
-//!   finds no frame in them. (bench/drops.py holds the same list for the
-//!   harnesses.)
+//!   message, final, whatever Python did. (bench/drops.py holds the same list
+//!   for the harnesses.)
 //! - `HEADLINE`: Python's error with the readers' words left out, where the
 //!   decoder that said them is another here (the `exr` crate for OpenEXR;
-//!   jxrlib's WMP_errFail for a JPEG XR cut inside its directory's later
-//!   entries, GATE1 1.4 item 27).
+//!   jxr-native for a JPEG XR cut inside its directory).
 //! - `jxr_cut.jxr` and `jxr_half_rgba_cut.jxr`: Damaged here ("incomplete",
 //!   with what the directory says it needs), where Python shows what jxrlib
 //!   decodes of the first with a warning and refuses the second (4.9's
-//!   listed deviation: Windows' codec gives nothing for a file cut short).
+//!   listed deviation).
+//! - `REFUSED`: JPEG XRs whose data is not what it says, which jxrlib shows
+//!   as noise without a word (PHASE6_DESIGN 5.3).
+//! - `jxr_wpf_pbgra32.jxr`: its colour is multiplied by its transparency,
+//!   which jxrlib's names don't tell, so Python shows it darker than it is.
 //! - `SKEWED`: the 16- and 32-bit packed layouts Windows' own encoder writes
 //!   (BGR555, BGR565, BGR101010), which jxrlib reads skewed from the second
 //!   row on: checked against the pattern make.py wrote, which Windows' codec
@@ -32,10 +33,10 @@
 //!   order, which OpenEXR reads (GATE1 1.4 item 31).
 //!
 //! Everything else is exact: every pixel, including the JPEG XR layouts
-//! Windows' codec decodes in jxrlib's place (grey, RGB and RGBA at 8 and 16
+//! that another than jxrlib decodes (grey, RGB and RGBA at 8 and 16
 //! bits and in half and full floats, CMYK, BGR and premultiplied layouts
 //! Windows' encoder writes, N-channel ones, lossy pictures) and OpenEXR's
-//! compressions through the `exr` crate.
+//! compressions through the `exr` crate. (tests/jxr.rs has more of JPEG XR.)
 //!
 //! Run `.venv\Scripts\python.exe native\dfv_engine\tests\fixtures\make.py`
 //! first; the tests fail if the folder is missing.
@@ -43,24 +44,25 @@
 mod common;
 
 use common::fixture::{self, Want, PLENTY};
-use dfv_engine::rare::jxr;
 use dfv_engine::{messages, ErrorKind, Kind, Store};
 
-const DROPPED: [&str; 11] = [
+const DROPPED: [&str; 9] = [
     "dds_bc6h.dds", "dds_bc7.dds", "dds_bc5s.dds", "exr_comp_htj2k256.exr", "exr_comp_lj2k.exr", "exr_comp_zstd.exr",
     "psd_indexed.psd", "psd_bitmap.psd", "psd_zip.psd",
-    // Windows' codec finds no frame in these two layouts jxrlib writes
-    "jxr_uint8_rgba.jxr", "jxr_float32_rgb.jxr",
 ];
 
-const HEADLINE: [&str; 3] = ["exr_cut.exr", "exr_header_cut.exr", "jxr_dir_cut100.jxr"];
+const HEADLINE: [&str; 4] = ["exr_cut.exr", "exr_header_cut.exr", "jxr_dir_cut60.jxr", "jxr_dir_cut100.jxr"];
+
+const REFUSED: [&str; 2] = ["jxr_junk_pixels.jxr", "jxr_nch9a_uint16.jxr"];
+
+const DARKER: &str = "jxr_wpf_pbgra32.jxr";
 
 const CUT: [&str; 2] = ["jxr_cut.jxr", "jxr_half_rgba_cut.jxr"];
 
 const SKEWED: [&str; 3] = ["jxr_wpf_bgr555.jxr", "jxr_wpf_bgr565.jxr", "jxr_wpf_bgr101010.jxr"];
 
 fn want(name: &str) -> Want {
-    if DROPPED.contains(&name) || name.starts_with("drop_") || !jxr::READY && name.starts_with("jxr_") {
+    if DROPPED.contains(&name) || name.starts_with("drop_") {
         Want::Dropped
     } else if HEADLINE.contains(&name) {
         Want::Headline
@@ -92,16 +94,43 @@ fn an_apng_cut_inside_its_picture_is_libvips_refusal() {
     let err = store.load_frame().err().unwrap();
     assert_eq!(err.to_string(), e.at("error").str().unwrap());
     assert_eq!(Some(err.kind.python_name()), e.at("error_type").str());
-    assert!(!err.needs_fallback, "{err:?}");
 }
 
 #[test]
 fn every_jpeg_xr_fixture() {
-    let skip: Vec<&str> = CUT.iter().chain(&SKEWED).copied().collect();
-    every("jxr_", Kind::JpegXr, 34, &skip);
+    let skip: Vec<&str> = CUT.iter().chain(&SKEWED).chain(&REFUSED).chain([&DARKER]).copied().collect();
+    every("jxr_", Kind::JpegXr, 35, &skip);
 }
 
-#[cfg(windows)]
+/// Python (jxrlib) shows what comes out; Windows' codec, which is asked next
+/// on Windows, shows some of it too.
+#[test]
+fn a_jpeg_xr_of_noise_ends_in_words_or_as_windows_shows_it() {
+    for name in REFUSED {
+        assert!(fixture::expect(name).at("how").str().is_some(), "{name}: Python shows it");
+        match fixture::load(&fixture::dir().join(name), PLENTY) {
+            Ok((_, _, outcome)) => assert!(cfg!(windows) && outcome.how == "JPEG XR via Windows codecs", "{name}: {}", outcome.how),
+            Err(e) => {
+                assert_eq!(e.kind, ErrorKind::Unreadable, "{name}: {e:?}");
+                assert!(e.final_, "{name}: {e:?}");
+                assert!(e.to_string().contains("jxr-native: "), "{name}: {e}");
+            }
+        }
+    }
+}
+
+/// On white a pixel is its colour and what the transparency leaves of the white:
+/// with the colour multiplied once more, as Python has it, it is darker.
+#[test]
+fn a_colour_multiplied_by_its_transparency_is_shown_as_it_was_meant() {
+    let e = fixture::expect(DARKER);
+    let (store, px, _) = fixture::load(&fixture::dir().join(DARKER), PLENTY).unwrap();
+    let python = std::fs::read(fixture::dir().join(format!("{DARKER}.rgb"))).unwrap();
+    assert_eq!((px.len(), Some(store.header().width as f64)), (python.len(), e.at("width").num()));
+    assert!(px.iter().zip(&python).all(|(a, b)| a >= b), "Python multiplies the colour twice");
+    assert_ne!(px, python);
+}
+
 #[test]
 fn a_jpeg_xr_cut_short_is_damaged() {
     // jxr_half_rgba_cut: its alpha plane starts at 12,184 and holds 12,609 bytes
@@ -117,7 +146,7 @@ fn a_jpeg_xr_cut_short_is_damaged() {
         let len = std::fs::metadata(&path).unwrap().len();
         let err = Store::open(&path, PLENTY).err().unwrap();
         assert_eq!(err.kind, ErrorKind::Damaged, "{err}");
-        assert!(!err.needs_fallback && err.final_, "{err:?}");
+        assert!(err.final_, "{err:?}");
         let holds = messages::incomplete("JPEG XR", len, 0);
         let holds = &holds[..holds.find(" of the ").unwrap() + 8];
         assert!(err.reason.starts_with(holds), "{name}: {err}");
@@ -128,30 +157,27 @@ fn a_jpeg_xr_cut_short_is_damaged() {
     }
 }
 
-#[cfg(windows)]
 #[test]
 fn a_jpeg_xr_cut_inside_its_directory_is_pythons_unreadable() {
-    // jxrlib refuses it, and so does Windows' codec (with E_INVALIDARG, as imagecodecs asks for frame 0)
     for name in ["jxr_dir_cut60.jxr", "jxr_dir_cut100.jxr"] {
         let e = fixture::expect(name);
         let err = Store::open(&fixture::dir().join(name), PLENTY).err().unwrap();
         assert_eq!(Some(err.kind.python_name()), e.at("error_type").str(), "{name}");
         assert!(!err.reason.contains("incomplete"), "{name}: {err}");
         let said = err.to_string();
-        assert!(said.ends_with("\n  Windows codecs: Windows' codec rejected the file as not valid"), "{name}: {said}");
+        assert!(said.contains("\n  jxr-native: PKCodecFactory_CreateDecoderFromBytes returned WMP_errUnsupportedFormat"), "{name}: {said}");
     }
 }
 
-#[cfg(windows)]
 #[test]
-fn the_packed_layouts_jxrlib_skews_are_windows_codecs_pixels() {
+fn the_packed_layouts_jxrlib_skews_are_what_was_written() {
     for name in SKEWED {
         let e = fixture::expect(name);
         let (store, px, outcome) = fixture::load(&fixture::dir().join(name), PLENTY).unwrap_or_else(|err| panic!("{name}: {err}"));
         let h = store.header();
         let (w, ht) = (h.width as usize, h.height as usize);
         assert_eq!((w as f64, ht as f64), (e.at("width").num().unwrap(), e.at("height").num().unwrap()), "{name}");
-        assert_eq!(outcome.how, e.at("how").str().unwrap(), "{name}");
+        assert!(outcome.how.starts_with("JPEG XR via "), "{name}: {}", outcome.how);
         assert_eq!(outcome.warning.as_deref(), e.at("warning").str(), "{name}");
         // make.py's wpf_pattern: every sample says where it is
         let at = |x: usize, y: usize| -> [u8; 3] {
@@ -193,7 +219,7 @@ fn the_exr_crate_refuses_what_openexr_reads_past() {
     assert_eq!(e.at("how").str(), Some("OpenEXR via imagecodecs"), "Python reads it");
     let err = Store::open(&fixture::dir().join(name), PLENTY).err().unwrap();
     assert_eq!(err.kind, ErrorKind::Unreadable, "{err}");
-    assert!(!err.needs_fallback && err.final_, "{err:?}");
+    assert!(err.final_, "{err:?}");
     assert_eq!(
         err.to_string(),
         format!(
@@ -255,27 +281,8 @@ fn a_picture_over_the_memory_is_pythons_too_big() {
     assert_eq!(err.kind, ErrorKind::TooBig, "{err:?}");
     assert!(err.reason.starts_with("This DDS picture is 60,000 x 60,000 px and needs about "), "{err}");
     assert!(err.reason.contains(" GB of memory to open, but only 9.6 GB can be spared"), "{err}");
-    assert!(!err.needs_fallback && err.final_);
+    assert!(err.final_);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[cfg(windows)]
-#[test]
-fn the_jpeg_xr_layouts_windows_does_not_decode_are_named() {
-    for (name, layout) in [("jxr_uint8_rgba.jxr", "8-bit RGBA"), ("jxr_float32_rgb.jxr", "32-bit float RGB")] {
-        let err = Store::open(&fixture::dir().join(name), PLENTY).err().unwrap();
-        assert_eq!(err.reason, messages::dropped_kind("JPEG XR", &format!("{layout} JPEG XR")), "{name}");
-    }
-}
-
-/// Off Windows: the words say that it is this system that lacks the reader.
-#[cfg(not(windows))]
-#[test]
-fn jpeg_xr_is_refused_by_the_systems_name() {
-    let err = Store::open(&fixture::dir().join("jxr_uint8_rgb.jxr"), PLENTY).err().unwrap();
-    let system = if cfg!(target_os = "macos") { "macOS" } else { "Linux" };
-    assert_eq!(err.reason, messages::not_here_yet("JPEG XR", system, "only Windows brings a codec for them"));
-    assert!(err.final_ && !err.needs_fallback, "{err:?}");
 }
 
 #[test]
@@ -289,7 +296,7 @@ fn every_dropped_kind_is_identified_and_told_so() {
             continue;
         }
         let err = Store::open(&fixture::dir().join(name), PLENTY).err().unwrap_or_else(|| panic!("{name} opened"));
-        assert!(err.reason.contains(messages::DROPPED_WORDS) && err.final_ && !err.needs_fallback, "{name}: {err}");
+        assert!(err.reason.contains(messages::DROPPED_WORDS) && err.final_, "{name}: {err}");
         // The engine's kind is Python's, or for Pillow's kinds the one Pillow names.
         let ours = kind;
         match e.at("kind").str() {

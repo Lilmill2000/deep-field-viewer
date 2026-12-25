@@ -16,7 +16,7 @@ use crate::error::{Error, ErrorKind};
 use crate::mapped::Mapped;
 use crate::messages;
 use crate::rich::read::{blank, places};
-use crate::rich::{Picture, Samples};
+use crate::rich::{More, Picture, Samples};
 use crate::sniff::Kind;
 use crate::store::Header;
 use crate::work::{png_threads, run_tasks, workers_for_in};
@@ -24,6 +24,12 @@ use crate::WORK_SHARE;
 
 /// Bytes of the picture a worker reads at least, of a file in slabs.
 const WORKER_BYTES: usize = 4 << 20;
+
+/// What `read` gives of a file, as its header says.
+pub(super) fn more(data: &[u8]) -> Option<More> {
+    let more = api::png_more(data).ok()??;
+    Some(More { alpha: more.alpha, bits: if more.sixteen { 16 } else { 8 }, brightened: false, measured: Some(false) })
+}
 
 /// As `rich::read`. A damaged file is the Damaged error.
 pub(crate) fn read(path: &Path, kind: Kind, budget: Budget, cancel: &AtomicI32) -> Result<Option<Picture>, Error> {

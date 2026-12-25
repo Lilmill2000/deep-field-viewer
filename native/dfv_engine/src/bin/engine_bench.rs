@@ -417,7 +417,6 @@ fn bench_file(path: &Path, label: &str, args: &Args) -> Summary {
         .put("warning", json_opt_str(facts.as_ref().and_then(|f| f.warning.as_deref())))
         .put("error", json_opt_str(error.as_ref().map(|e| e.to_string()).as_deref()))
         .put("error_kind", json_opt_str(error.as_ref().map(|e| e.kind.python_name())))
-        .put("needs_fallback", error.as_ref().is_some_and(|e| e.needs_fallback).to_string())
         .put("check", args.check.to_string())
         .put("runs", timed.len().to_string())
         .put("warmup", args.warmup.to_string())
@@ -469,8 +468,7 @@ fn dump(out: &Path, frame: Option<Frame>, facts: Option<&Facts>, error: Option<&
             .put("error", "null".into());
     } else {
         o.put("error", json_opt_str(error.map(|e| e.to_string()).as_deref()))
-            .put("error_kind", json_opt_str(error.map(|e| e.kind.python_name())))
-            .put("needs_fallback", error.is_some_and(|e| e.needs_fallback).to_string());
+            .put("error_kind", json_opt_str(error.map(|e| e.kind.python_name())));
     }
     std::fs::write(side, o.line() + "\n")
 }

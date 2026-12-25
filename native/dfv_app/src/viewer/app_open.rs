@@ -8,13 +8,13 @@ use std::time::{Duration, Instant};
 
 use dfv_engine::{plain_words, Doing, Error};
 
-use super::opener::Trigger;
+use super::opener::{Sensor, Trigger};
 use super::os::{self, Msg};
 use super::tools::pages;
 use super::tools::slot::News;
 use super::view::View;
 use super::{
-    base_name, cache, chrome, folder, handoff, opener, preview_min_ms, previews, steps, title, trace, words, App,
+    base_name, cache, chrome, folder, opener, preview_min_ms, previews, steps, title, trace, words, App,
     Loaded, Picture, Request, Shot, PREVIEWS_IN, PREVIEW_MEM_NOW, PREVIEW_MEM_PEAK, PREVIEW_READS, PREVIEW_SKIPS,
     PREVIEW_TOUCHES, PREVIEW_WRITES,
 };
@@ -76,9 +76,12 @@ impl App {
         let win = self.win;
         let opener = self.opener;
         let spawned = std::thread::Builder::new().name("dfv-preview-read".into()).spawn(move || {
-            let Ok(cache) = previews::cache_path(&path) else { return };
-            if token != opener.token() || !dfv_engine::paths::long_path(&cache).exists() {
+            let Some(cache) = previews::kept(&path) else { return };
+            if token != opener.token() {
                 return; // (another picture has been asked for since)
+            }
+            if opener::preview_in(&path, dfv_engine::available_ram()).is_some_and(|p| p.width.max(p.height) >= previews::PREVIEW_MAX) {
+                return; // (a RAW file's own is there as soon, in the camera's colours)
             }
             let Some(p) = previews::read(&dfv_engine::paths::long_path(&cache)) else { return };
             if token != opener.token() {
@@ -131,9 +134,10 @@ impl App {
     /// built), shrunk to it, in sRGB, written; then the cache pruned.
     pub(super) fn write_preview(&mut self) {
         let Some(p) = self.picture.as_mut() else { return };
-        if p.preview_asked || self.fail_text.is_some() || p.raw == opener::Raw::Preview || p.store.header().asked.page > 0 {
-            // (A RAW's embedded preview is not the picture: the real one's is
-            // written. Of a file with pages it is the first.)
+        let own = p.raw == opener::Raw::Preview || matches!(p.sensor.get(), Some(Sensor::Rests(..)));
+        if p.preview_asked || self.fail_text.is_some() || own || p.store.header().asked.page > 0 {
+            // (A RAW shown by the JPEG in it needs none; one whose JPEG is a small
+            // one gets the real picture's. Of a file with pages it is the first.)
             return;
         }
         let st = p.store.status();
@@ -153,7 +157,7 @@ impl App {
         let spawned = std::thread::Builder::new().name("dfv-preview-write".into()).spawn(move || {
             os::give_way();
             let h = store.header();
-            let Ok(cache) = previews::cache_path(&h.path) else { return };
+            let Ok(cache) = previews::path_for(h) else { return };
             if !previews::touch_or_needed(&cache) {
                 PREVIEW_TOUCHES.fetch_add(1, Ordering::Relaxed);
                 steps::stamp(steps::Step::PreviewWritten);
@@ -297,15 +301,15 @@ impl App {
     }
 
     /// A picture the cache holds may be kept there (the one replaced by a
-    /// hit): its load ended whole, its levels are built, it is no RAW
-    /// preview, nothing was made to fail it.
+    /// hit): its load ended whole, its levels are built, nothing was made to
+    /// fail it. A RAW's real decode is not kept: coming back, its preview is shown.
     fn cacheable(&self, p: &Picture) -> bool {
         let st = p.store.status();
         st.done()
             && !st.cancelled()
             && st.error().is_none()
             && st.warning().is_none()
-            && p.raw == opener::Raw::No
+            && (p.raw == opener::Raw::No || p.raw == opener::Raw::Preview && p.at_rest && !p.real_failed)
             && self.fail_text.is_none()
             && p.times.get().is_some()
             && match &p.levels {
@@ -372,7 +376,6 @@ impl App {
         self.fail_text = None;
         self.scale_ms = 0.0;
         self.empty_text = None;
-        self.tool_wait = None;
         self.picture = Some(Picture {
             store: e.store,
             frame: e.frame,
@@ -384,11 +387,14 @@ impl App {
             builder: None,
             levels_tried: true,
             first_look: None,
-            section: None,
             colour: e.colour,
             preview: None,
             preview_asked: false,
-            raw: opener::Raw::No,
+            raw: e.raw,
+            sensor: e.sensor,
+            look_asked: true,
+            at_rest: e.raw == opener::Raw::Preview,
+            real_wanted: false,
             real_asked: false,
             real_failed: false,
             #[cfg(unix)]
@@ -456,8 +462,7 @@ impl App {
         if let Some(p) = &self.picture {
             let h = p.store.header();
             self.win.title(&title(Some(&h.path)));
-            let note = words::reduced_note(h.top) + &p.colour.as_ref().map_or_else(String::new, |c| words::converted_note(&c.name));
-            self.loaded_note = words::loaded(h.width as u64, h.height as u64, 0.0, &h.how, &note);
+            self.loaded_note = self.loaded_line(0.0);
             self.settle(self.loaded_note.clone());
         }
         self.chrome.texts.bar = chrome::LoadBar::default();
@@ -473,6 +478,8 @@ impl App {
                 levels: o.levels.clone(),
                 colour: o.colour.clone(),
                 times: o.times.clone(),
+                raw: o.raw,
+                sensor: o.sensor.clone(),
                 // Its view is made by the worker (below normal priority).
                 premade: None,
                 bytes,
@@ -494,7 +501,7 @@ impl App {
         }
         let Some(p) = &self.picture else { return };
         let st = p.store.status();
-        if p.raw == opener::Raw::Preview || st.error().is_some() || st.cancelled() || self.fail_text.is_some() {
+        if p.real_comes() || st.error().is_some() || st.cancelled() || self.fail_text.is_some() {
             return;
         }
         let Some(from) = self.paging_from.clone() else { return };
@@ -534,6 +541,7 @@ impl App {
                 self.opener.taken();
             }
         }
+        self.sensor_known();
         now
     }
 
@@ -554,14 +562,15 @@ impl App {
             Err(e) => {
                 let mut req = req;
                 if o.raw == opener::Raw::Real {
-                    // The preview stays (with its chip).
+                    // The preview stays (with its chip), and the line speaks of it.
                     if let Some(p) = self.picture.as_mut() {
                         p.real_failed = true;
+                        self.loaded_note = self.loaded_line(self.took());
                     }
                     // The real decode's line: trigger `raw`, as when it succeeds.
                     req = req.map(|r| Request { trigger: Trigger::Raw, ..r });
                 }
-                let now = self.open_failed(&name, &e, req, o.decode_started, o.read_ms, Some(&o.path));
+                let now = self.open_failed(&name, &e, req, o.decode_started, o.read_ms);
                 if awaited {
                     self.real_again();
                 }
@@ -575,10 +584,7 @@ impl App {
     /// A picture that could not be opened: the one on screen stays (or the
     /// "can't open" state when there is none), the line goes back, and the
     /// box `Can't open {name}:` (2033-2047).
-    fn open_failed(&mut self, name: &str, e: &Error, req: Option<Request>, decode_started: f64, read_ms: f64, path: Option<&std::path::Path>) -> bool {
-        // A file the engine leaves to the Python app (§14): it opens there,
-        // and this window closes once that is up; no box (unless it fails).
-        let fell = handoff::goes_to_python(e) && path.is_some_and(|p| self.start_fallback(p, name, e));
+    fn open_failed(&mut self, name: &str, e: &Error, req: Option<Request>, decode_started: f64, read_ms: f64) -> bool {
         let said = plain_words(e, Doing::Open);
         // `show_waiting(None)`: the picture on screen (or the empty canvas) again.
         self.pending_preview = None;
@@ -614,14 +620,8 @@ impl App {
             } else {
                 self.chrome.texts.bar.busy = false;
             }
-            if fell {
-                self.say(words::fallback(name));
-            } else {
-                self.settle(self.loaded_note.clone());
-            }
-            if !fell {
-                self.queue_box(text);
-            }
+            self.settle(self.loaded_note.clone());
+            self.queue_box(text);
             self.refresh_chrome(false);
             let t = trace::now();
             if let Some(s) = self.shot.as_mut() {
@@ -635,13 +635,11 @@ impl App {
         // back, and before the first frame that state is the first frame.
         self.open_error = Some(said);
         self.chrome.texts.bar = chrome::LoadBar::default();
-        self.say(if fell { words::fallback(name) } else { words::VIEW_HINT.into() });
+        self.say(words::VIEW_HINT.into());
         self.win.title(&title(None));
         self.loaded = Some(Loaded { decode_done: trace::now(), decode_ms: 0.0 });
         if self.frame_made {
-            if !fell {
-                self.queue_box(text);
-            }
+            self.queue_box(text);
             self.refresh_chrome(false);
             let t = trace::now();
             if let Some(s) = self.shot.as_mut() {
@@ -652,9 +650,7 @@ impl App {
             return false;
         }
         // `Can't open {name}:\n` + plain_words, shown once the first frame is up.
-        if !fell {
-            self.pending_boxes.push(text);
-        }
+        self.pending_boxes.push(text);
         self.first_frame()
     }
 
@@ -695,22 +691,18 @@ impl App {
         read_ms: f64,
         raw: opener::Raw,
     ) -> bool {
-        // A RAW's real decode replaces its preview (§12b): fitted if the view
-        // was, else the same centre and zoom scaled by the ratio of the widths.
-        let mut keep_view = None;
-        if raw != opener::Raw::Real {
-            // A tool waiting for the picture replaced is not wanted any more.
-            self.tool_wait = None;
-        }
-        if raw == opener::Raw::Real {
-            if let Some(old) = self.picture.as_ref().filter(|p| p.raw == opener::Raw::Preview) {
-                if !self.view.fitted {
-                    let r = l.store.header().width as f64 / old.store.header().width.max(1) as f64;
-                    keep_view = Some(View { zoom: self.view.zoom / r, cx: self.view.cx * r, cy: self.view.cy * r, fitted: false });
-                }
-            }
-        }
+        // A RAW's real decode replaces its preview (§12b): what is seen stays
+        // where it is (`View::carried`).
+        let mut instead = None;
         if let Some(old) = self.picture.take() {
+            if raw == opener::Raw::Real && old.raw == opener::Raw::Preview {
+                let (h, new) = (old.store.header(), l.store.header());
+                if new.note.is_none() {
+                    // (Unless it was looked up before: a tool was quicker, or the JPEG is damaged.)
+                    let _ = old.sensor.set(opener::Sensor::beside((new.width, new.height), (h.width, h.height)));
+                }
+                instead = Some(((h.width, h.height), old.sensor.clone()));
+            }
             self.retire_picture(old);
         }
         let store = l.store;
@@ -762,11 +754,14 @@ impl App {
             builder: None,
             levels_tried: false,
             first_look: None,
-            section: None,
             colour: l.colour,
             preview,
             preview_asked: false,
             raw,
+            sensor: instead.as_ref().map_or(l.sensor, |(_, s)| s.clone()),
+            look_asked: false,
+            at_rest: false,
+            real_wanted: false,
             real_asked: false,
             real_failed: false,
             #[cfg(unix)]
@@ -786,11 +781,8 @@ impl App {
             // The title (set at creation for the picture named at start).
             self.win.title(&title(Some(&self.picture.as_ref().unwrap().store.header().path)));
             if let Some(g) = self.geom() {
-                self.view = match keep_view {
-                    Some(mut v) => {
-                        v.clamp(&g);
-                        v
-                    }
+                self.view = match instead {
+                    Some((from, _)) => self.view.carried(from, (g.w, g.h), &g),
                     None => View::fitted(&g),
                 };
             }
@@ -805,10 +797,17 @@ impl App {
             // Opened after the 30 ms: the first band makes the first frame.
             self.start_bands_timer();
         }
-        self.refresh_chrome(false);
-        if self.picture.as_ref().is_some_and(|p| p.times.get().is_some()) {
+        match self.picture.as_ref().and_then(|p| p.times.get()) {
+            // It came whole, for a whole one: nothing in between is to be seen.
+            Some(&(decode_done, decode_ms)) if raw == opener::Raw::Real => {
+                self.load_ended(Loaded { decode_done, decode_ms });
+            }
             // Its load ended before it was shown: its end now.
-            self.win.post(Msg::Loaded { token });
+            Some(_) => {
+                self.refresh_chrome(false);
+                self.win.post(Msg::Loaded { token });
+            }
+            None => self.refresh_chrome(false),
         }
         self.new_picture();
         if self.after_first_done {
@@ -849,31 +848,19 @@ impl App {
             };
             match error {
                 Some(e) => {
-                    let path = h.path.clone();
-                    // A refusal only the load can find (a GIF's LZW is read
-                    // at load, P4-9) goes to the Python app, as the same
-                    // refusal at open does (§14); its box only if that fails.
-                    let fell =
-                        self.fail_text.is_none() && handoff::goes_to_python(&e) && self.start_fallback(&path, &name, &e);
                     self.loaded_note = words::read_failed_line(&name);
-                    if fell {
-                        self.say(words::fallback(&name));
+                    self.say(self.loaded_note.clone());
+                    let text = words::read_failed_box(&name, &plain_words(&e, Doing::Read));
+                    if self.after_first_done {
+                        self.queue_box(text);
                     } else {
-                        self.say(self.loaded_note.clone());
-                        let text = words::read_failed_box(&name, &plain_words(&e, Doing::Read));
-                        if self.after_first_done {
-                            self.queue_box(text);
-                        } else {
-                            self.pending_boxes.push(text);
-                        }
+                        self.pending_boxes.push(text);
                     }
                 }
                 None if !st.cancelled() => {
                     // From the open request (for the picture named at start,
                     // main_entered) to the load's end.
-                    let took = (l.decode_done - p.asked_at).max(0.0);
-                    let note = words::reduced_note(h.top) + &p.colour.as_ref().map_or_else(String::new, |c| words::converted_note(&c.name));
-                    self.loaded_note = words::loaded(h.width as u64, h.height as u64, took, &h.how, &note);
+                    self.loaded_note = self.loaded_line((l.decode_done - p.asked_at).max(0.0));
                     self.settle(self.loaded_note.clone());
                 }
                 None => {}
@@ -893,8 +880,6 @@ impl App {
             self.write_preview();
             self.start_prefetch();
         }
-        // A hand-off asked for while the picture was still coming (§13.1 step 2).
-        self.tool_wait_check();
         if !self.frame_made {
             return self.first_frame();
         }
@@ -916,12 +901,39 @@ impl App {
         changed.is_some()
     }
 
-    /// A RAW preview's load has ended (§12b): the line still says the
-    /// camera's preview is shown (or what C or Ctrl+S waits for) and the bar
-    /// stays busy until the real decode is in; no Loaded line, no cache write.
+    /// Seconds from the request for the picture shown to the end of its load.
+    fn took(&self) -> f64 {
+        self.picture.as_ref().zip(self.loaded).map_or(0.0, |(p, l)| (l.decode_done - p.asked_at).max(0.0))
+    }
+
+    /// The line for the picture shown, whose load has ended in `took` seconds. Of a
+    /// RAW it says which of its two pictures it is.
+    fn loaded_line(&self, took: f64) -> String {
+        let Some(p) = &self.picture else { return String::new() };
+        let h = p.store.header();
+        let mut note = words::reduced_note(h.top) + &p.colour.as_ref().map_or_else(String::new, |c| words::converted_note(&c.name));
+        let mut how = h.how.clone();
+        match (p.raw, p.sensor.get()) {
+            (opener::Raw::Preview, sensor) => {
+                how = words::raw_preview_how(&how);
+                match sensor {
+                    _ if p.real_failed => {}
+                    Some(s @ &Sensor::Rests(w, hh)) if s.smaller((h.width, h.height)) => note += &words::raw_is_smaller(w as u64, hh as u64),
+                    _ => note += words::RAW_RESTS,
+                }
+            }
+            // (With a warning it may be the JPEG again.)
+            (opener::Raw::Real, Some(Sensor::Rests(..))) if p.store.status().warning().is_none() => note += words::RAW_DEVELOPED,
+            _ => {}
+        }
+        words::loaded(h.width as u64, h.height as u64, took, &how, &note)
+    }
+
+    /// A RAW preview's load has ended (§12b): whether it stays is known a moment
+    /// later (`sensor_known`), and until then line and bar are as they were.
     fn preview_ended(&mut self, l: Loaded) -> bool {
         self.loaded = Some(l);
-        self.chrome.texts.bar = chrome::LoadBar { visible: true, busy: true, value: 0, phase: 0, still: false };
+        self.load_bar();
         self.stop_bands_timer();
         self.refresh_chrome(false);
         let first = !self.frame_made && self.first_frame();
@@ -942,42 +954,110 @@ impl App {
             self.present_rows(changed);
             self.maybe_send_trace();
         }
+        self.sensor_known();
         self.maybe_ask_real();
         first || changed.is_some()
     }
 
-    /// The real decode of the RAW whose preview is on screen starts only
-    /// after the preview's first frame (and its load's end): so a CR2's
-    /// first frame is made with no COM DLL loaded (§3.2, §12b). Not while
+    /// The RAW's preview is in, and what else its file has is known (PHASE6_DESIGN
+    /// 5.2): the preview stays, a picture whose load has ended like any other; or the
+    /// real decode follows at once. So it does for a damaged preview, whatever else is
+    /// known: the sensor data may be sound.
+    fn sensor_known(&mut self) {
+        let Some(p) = self.picture.as_mut().filter(|p| p.raw == opener::Raw::Preview && !p.at_rest && !p.real_wanted) else { return };
+        if self.loaded.is_none() || self.pending_path.is_some() {
+            return;
+        }
+        let sensor = if p.damaged() { Some(&Sensor::AtOnce) } else { p.sensor.get() };
+        match sensor {
+            None => {}
+            Some(Sensor::AtOnce) => {
+                p.real_wanted = true;
+                self.maybe_ask_real();
+            }
+            Some(Sensor::Rests(..)) => {
+                p.at_rest = true;
+                self.loaded_note = self.loaded_line(self.took());
+                self.settle(self.loaded_note.clone());
+                self.load_bar();
+                steps::stamp(steps::Step::Loaded);
+                self.note_memory();
+                self.refresh_chrome(false);
+                if self.after_first_done {
+                    self.start_prefetch();
+                }
+                self.zoomed_in();
+            }
+        }
+    }
+
+    /// The view is another. Past 100% there is more to see than a RAW's preview has,
+    /// but in the real decode, unless that is the smaller of the two.
+    pub(super) fn zoomed_in(&mut self) {
+        let Some(p) = self.picture.as_ref().filter(|p| p.raw == opener::Raw::Preview && p.at_rest && self.view.zoom > 1.0 + 1e-9) else { return };
+        let h = p.store.header();
+        if self.pending_path.is_none() && p.sensor.get().is_some_and(|s| !s.smaller((h.width, h.height))) {
+            self.want_real();
+        }
+    }
+
+    /// Something needs the real decode of the RAW whose preview is on screen: line
+    /// and bar say that it is read, and it takes the preview's place.
+    pub(super) fn want_real(&mut self) {
+        let Some(p) = self.picture.as_mut().filter(|p| p.raw == opener::Raw::Preview && !p.real_wanted && !p.real_failed) else { return };
+        p.real_wanted = true;
+        let name = base_name(&p.store.header().path);
+        if self.loaded.is_some() && self.pending_path.is_none() {
+            self.settle(words::raw_preview_message(&name));
+            self.load_bar();
+            self.refresh_chrome(false);
+            self.maybe_ask_real();
+        }
+    }
+
+    /// What the RAW whose preview is on screen has besides is looked up, and its real
+    /// decode starts, only after the preview's first frame (and its load's end): so a
+    /// CR2's first frame is made with no COM DLL loaded (§3.2, §12b). Not while
     /// another picture is being opened: `real_again`, if that fails.
     pub(super) fn maybe_ask_real(&mut self) {
         let Some(p) = self.picture.as_mut() else { return };
-        if p.raw != opener::Raw::Preview || p.real_asked || self.loaded.is_none() || self.pending_path.is_some() {
+        let due = if p.real_wanted { !p.real_asked } else { !p.look_asked };
+        if p.raw != opener::Raw::Preview || !due || self.loaded.is_none() || self.pending_path.is_some() {
             return;
         }
         if self.shot.as_ref().is_none_or(|s| s.first_paint.is_none()) {
             return;
         }
+        let h = p.store.header();
+        let (token, path) = (self.opener.token(), h.path.clone());
+        if !p.real_wanted {
+            p.look_asked = true;
+            self.opener.want_look(token, path, (h.width, h.height), p.sensor.clone());
+            return;
+        }
         p.real_asked = true;
-        let (token, path) = (self.opener.token(), p.store.header().path.clone());
-        if p.token != token {
-            // (That one's request is over; this is timed from its own.)
-            self.request = Some(Request { token, trigger: Trigger::Raw, file: path.to_string_lossy().into_owned(), at: p.asked_at });
+        if p.at_rest || p.token != token {
+            // (Timed from now; or, where it follows at once, from the file's own request.)
+            let at = if p.at_rest { trace::now() } else { p.asked_at };
+            self.request = Some(Request { token, trigger: Trigger::Raw, file: path.to_string_lossy().into_owned(), at });
         }
         self.opener.want_real(token, path);
     }
 
     /// A picture asked for can't be had, so the one on the screen stays. If that
-    /// is a RAW's preview, its real decode was given up for the other one: again.
+    /// is a RAW's preview, its real decode, or the look at its file, was given up for
+    /// the other one: again.
     fn real_again(&mut self) {
         let Some(p) = self.picture.as_mut().filter(|p| p.raw == opener::Raw::Preview && !p.real_failed) else { return };
-        p.real_asked = false;
-        let name = base_name(&p.store.header().path);
-        if self.handoff.is_none() {
-            self.say(words::raw_preview_message(&name));
+        (p.real_asked, p.look_asked) = (false, p.sensor.get().is_some());
+        if !p.real_comes() {
+            return self.zoomed_in();
         }
+        let name = base_name(&p.store.header().path);
+        self.say(words::raw_preview_message(&name));
         self.load_bar();
         self.refresh_chrome(false);
+        self.sensor_known();
         self.maybe_ask_real();
     }
 

@@ -84,14 +84,12 @@ impl Kind {
 
     /// The kinds this version does not read at all (PHASE5_DESIGN 4.10):
     /// JPEG-LS, SVG and the twelve extensions only Pillow read, each until its
-    /// reader is `READY`; and JPEG XR where the system brings no codec for it
-    /// (P6-S4). Each gives the dropped-kind message (`messages::dropped_kind`).
+    /// reader is `READY`. Each gives the dropped-kind message (`messages::dropped_kind`).
     pub fn dropped(self) -> bool {
-        use crate::rare::{jxr, legacy};
+        use crate::rare::legacy;
         match self {
             Kind::JpegLs => !crate::jls::READY,
             Kind::Svg => !crate::svg::READY,
-            Kind::JpegXr => !jxr::READY,
             Kind::Icns
             | Kind::Sgi
             | Kind::Xbm
@@ -526,9 +524,9 @@ mod tests {
 
     #[test]
     fn a_kind_is_dropped_until_its_reader_is_ready() {
-        // JPEG-LS and ten Pillow kinds (twelve extensions); JPEG XR where the system has no codec.
+        // JPEG-LS and ten Pillow kinds (twelve extensions).
         let later = [
-            Kind::JpegLs, Kind::JpegXr, Kind::Icns, Kind::Sgi, Kind::Xbm, Kind::Xpm, Kind::Sun, Kind::Msp,
+            Kind::JpegLs, Kind::Icns, Kind::Sgi, Kind::Xbm, Kind::Xpm, Kind::Sun, Kind::Msp,
             Kind::Dcx, Kind::Blp, Kind::Im, Kind::Pcd,
         ];
         for k in Kind::ALL {

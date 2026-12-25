@@ -13,9 +13,8 @@
 //!   with BLANK pixels black; 16-bit files through a lookup table.
 //!
 //! Every error is final (`_plan_fits` marks it so: a FITS file is not handed
-//! to another reader). What this port does not model the way Python would
-//! (numbers too big for 128 bits, a file position past 2**63) gives
-//! `needs_fallback`, never a picture.
+//! to another reader). Numbers too big for 128 bits and file positions past
+//! 2**63 are a damaged header's.
 
 mod tiles;
 
@@ -55,10 +54,9 @@ pub enum Value {
 /// Why a header number could not be had.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Bad {
-    /// Python's ValueError, TypeError or OverflowError: the header is damaged.
+    /// Python's ValueError, TypeError or OverflowError, or a number no file can
+    /// have: the header is damaged.
     Header,
-    /// Something this port does not follow Python into: left for later.
-    Later(&'static str),
 }
 
 pub(crate) type Cards = HashMap<String, Value>;
@@ -214,21 +212,19 @@ pub(crate) fn int_value(v: &Value) -> Result<i128, Bad> {
     match v {
         Value::Bool(b) => Ok(*b as i128),
         Value::Int(i) => Ok(*i),
-        Value::Big(_) => Err(Bad::Later("a header number too big to follow")),
+        Value::Big(_) => Err(Bad::Header),
         Value::Float(f) => {
             if f.is_nan() {
                 Err(Bad::Header)
-            } else if f.is_infinite() {
-                Err(Bad::Header)
             } else if f.abs() >= 1.7e38 {
-                Err(Bad::Later("a header number too big to follow"))
+                Err(Bad::Header)
             } else {
                 Ok(f.trunc() as i128)
             }
         }
         Value::Str(s) => match py_int_text(s) {
             Some(Value::Int(i)) => Ok(i),
-            Some(_) => Err(Bad::Later("a header number too big to follow")),
+            Some(_) => Err(Bad::Header),
             None => Err(Bad::Header),
         },
     }
@@ -261,6 +257,7 @@ pub(crate) enum Pixels {
     /// The file, mapped; the image starts at this offset.
     Mapped(Arc<Mapped>, usize),
     /// Unpacked from tiles (stored big-endian too, so one reader serves both).
+    /// (Empty where only the header is wanted: `How::facts`.)
     Packed(Vec<u8>),
 }
 
@@ -289,16 +286,9 @@ pub struct Info {
     pixels: Pixels,
 }
 
-fn later(why: &str) -> Error {
-    Error::unreadable(format!("a FITS file this reader leaves for later: {why}"), Vec::<String>::new())
-        .fallback()
-        .final_()
-}
-
 fn bad_to_error(b: Bad) -> Error {
     match b {
         Bad::Header => Error::damaged(BAD_HEADER),
-        Bad::Later(why) => later(why),
     }
 }
 
@@ -314,7 +304,7 @@ enum Step {
 
 /// The body of `fits_open`'s `try` for one HDU (formats.py:1569-1587).
 fn hdu_step(cards: &Cards, offset: usize) -> Result<Step, Bad> {
-    let too_big = Bad::Later("header sizes too big to follow");
+    let too_big = Bad::Header;
     let bitpix = int_of(cards, "BITPIX", 0)?;
     let naxis = int_of(cards, "NAXIS", 0)?;
     if !(0..=999).contains(&naxis) {
@@ -336,14 +326,14 @@ fn hdu_step(cards: &Cards, offset: usize) -> Result<Step, Bad> {
     if kind == Some("IMAGE") && dims.len() >= 2 && dims.iter().all(|&d| d > 0) && dtype_size(bitpix).is_some() {
         return Ok(Step::Image(bitpix, dims));
     }
-    let count: i128 = if dims.is_empty() { 0 } else { dims.iter().try_fold(1i128, |a, &d| a.checked_mul(d)).ok_or(Bad::Later("header sizes too big to follow"))? };
+    let count: i128 = if dims.is_empty() { 0 } else { dims.iter().try_fold(1i128, |a, &d| a.checked_mul(d)).ok_or(Bad::Header)? };
     let gcount = int_of(cards, "GCOUNT", 1)?;
     let pcount = int_of(cards, "PCOUNT", 0)?;
     // abs(bitpix) // 8 * GCOUNT * (PCOUNT + count)
-    let skip = (bitpix.checked_abs().ok_or(Bad::Later("header sizes too big to follow"))? / 8)
+    let skip = (bitpix.checked_abs().ok_or(Bad::Header)? / 8)
         .checked_mul(gcount)
         .and_then(|v| pcount.checked_add(count).and_then(|p| v.checked_mul(p)))
-        .ok_or(Bad::Later("header sizes too big to follow"))?;
+        .ok_or(Bad::Header)?;
     if skip < 0 {
         // would step backwards and read this header again, for ever
         return Err(Bad::Header);
@@ -354,7 +344,7 @@ fn hdu_step(cards: &Cards, offset: usize) -> Result<Step, Bad> {
         .ok_or(too_big)?;
     if next > i64::MAX as i128 {
         // Python's seek fails there (OverflowError), outside its try.
-        return Err(Bad::Later("a file position past 2**63"));
+        return Err(Bad::Header);
     }
     Ok(Step::Next(next))
 }
@@ -400,7 +390,7 @@ pub fn fits_open(data: Arc<Mapped>, budget: Option<f64>, threads: usize) -> Resu
     };
     let (width, height) = (dims[0], dims[1]);
     let planes: i128 = if dims.len() > 2 {
-        dims[2..].iter().try_fold(1i128, |a, &d| a.checked_mul(d)).ok_or_else(|| later("header sizes too big to follow"))?
+        dims[2..].iter().try_fold(1i128, |a, &d| a.checked_mul(d)).ok_or_else(|| bad_to_error(Bad::Header))?
     } else {
         1
     };
@@ -412,7 +402,7 @@ pub fn fits_open(data: Arc<Mapped>, budget: Option<f64>, threads: usize) -> Resu
                 .and_then(|v| v.checked_mul(width))
                 .and_then(|v| v.checked_mul(bpp))
                 .and_then(|v| v.checked_add(offset as i128))
-                .ok_or_else(|| later("header sizes too big to follow"))?;
+                .ok_or_else(|| bad_to_error(Bad::Header))?;
             if need > size as i128 {
                 return Err(Error::damaged(messages::incomplete("FITS", size as u64, need as u128)));
             }
@@ -434,7 +424,8 @@ pub fn fits_open(data: Arc<Mapped>, budget: Option<f64>, threads: usize) -> Resu
     };
     let top_down = matches!(cards.get("ROWORDER"), Some(Value::Str(s)) if py_strip(s).to_uppercase() == "TOP-DOWN");
     if width > u32::MAX as i128 || height > u32::MAX as i128 {
-        return Err(later("a picture wider or taller than 2**32 px"));
+        let need = width as f64 * height as f64 * 3.0;
+        return Err(Error::too_big(messages::check_need("FITS", width as u64, height as u64, need, budget.unwrap_or(0.0))));
     }
     Ok(Info {
         width: width as usize,
@@ -624,10 +615,12 @@ pub(crate) fn plan_fits(path: &Path, kind: Kind, budget: Budget) -> Result<Optio
     header.grey = false;
     header.band_h = BAND;
     header.how = format!("{}-bit FITS{}", header.bits, if info.packed { ", unpacked" } else { "" });
-    if info.bitpix != 8 {
+    // (The header has every fact; how bright the pixels are shown isn't one.)
+    let facts = crate::how::asked().facts;
+    if info.bitpix != 8 && !facts {
         takes(info.width, info.height, info.planes, info.bitpix, false)?;
     }
-    let shown = fits_stretch(&info);
+    let shown = if facts { Shown::Bytes { invert: info.invert } } else { fits_stretch(&info) };
     let scratch = scratch(info.width);
     Ok(Some((header, Plan::Bands { fill: Box::new(FitsFill { info, shown }), scratch })))
 }

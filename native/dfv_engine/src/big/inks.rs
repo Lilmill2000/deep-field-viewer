@@ -74,6 +74,7 @@ pub(super) fn find(from: &Source) -> Option<Found> {
         rows: Box::new(Cmyk { data: data.clone(), width, jpeg: jpeg_rows, inks }),
         bits: 8,
         grey: false,
+        alpha: false,
         icc: jpeg.facts.icc.clone(),
         how: rare::VIPS.into(),
         turn: jpeg.facts.turn,

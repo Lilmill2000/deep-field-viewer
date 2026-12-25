@@ -12,9 +12,9 @@
 //! screen colour conversion, §11) into a BGRX buffer of the canvas's size, so
 //! that showing it is a copy into the back buffer and one `SetDIBitsToDevice`.
 //!
-//! Kinds that need Windows' codecs (AVIF, camera RAW, JPEG XR) and files the
-//! engine refuses (`needs_fallback` among them) are never prefetched; neither
-//! is a picture whose profile the screen conversion refuses. HEIC is, one
+//! A camera RAW's sensor picture (of one only the JPEG
+//! in it is held, see P6-V13 below) and files the
+//! engine refuses are never prefetched. HEIC and JPEG XR are, one
 //! picture ahead (PHASE5_DESIGN 4.2 step 4, P5-2b): the next picture in the
 //! paging direction (the last page key's; before one, the folder's next),
 //! never the one behind. A decode of one costs about what a large JPEG's does.
@@ -24,8 +24,9 @@
 //! its next and which its previous, so a hit costs no folder listing in the
 //! key's handler. Everything is dropped at once (`drop_all`) when anything
 //! else is opened; a prefetch still running then is told to stop
-//! (`Status::cancel`) and handed to the opener, whose next open waits for it
-//! as for any store told to stop. An entry whose file has changed on disk
+//! (`Status::cancel`), and the next open doesn't wait for it (P5-9): not every
+//! reader can (dav1d inside a picture, Windows' codecs), and it holds a tenth
+//! of the free memory at most. An entry whose file has changed on disk
 //! (size or last write time) or is gone since it was read is no hit (P3-10
 //! fix: never a stale picture). A change of the canvas's size keeps the
 //! pixels and has the worker make the views again. A memory-allocation
@@ -51,6 +52,9 @@
 //!
 //! P6-V9: a picture held here may be shown straight from its file, which then
 //! can't be replaced: a save over one has the cache let go of it first (`let_go`).
+//!
+//! P6-V13: a camera RAW is held by the JPEG in it, where that is what is looked at
+//! (`opener::sensor`); its sensor data is never read ahead, nor kept.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -63,7 +67,7 @@ use dfv_engine::{available_ram, worker_count, Budget, Frame, Kind, Store};
 use super::bands::Levels;
 use super::colour::Screen;
 use super::folder::{self, Listing};
-use super::opener::Opener;
+use super::opener::{self, Opener, Raw, Sensor, SensorCell};
 use super::render::{self, Rect, CANVAS};
 use super::trace;
 use super::view::{level_for, Geom, View};
@@ -128,6 +132,9 @@ pub struct Entry {
     pub colour: Option<Arc<Screen>>,
     /// (decode_done, decode_ms) of its load.
     pub times: Arc<OnceLock<(f64, f64)>>,
+    /// A RAW's preview, and what else its file has; or any other picture.
+    pub raw: Raw,
+    pub sensor: SensorCell,
     pub premade: Option<Premade>,
     /// Frame, levels and pre-made view.
     pub bytes: u64,
@@ -257,6 +264,9 @@ pub struct Cache {
     on: AtomicBool,
     /// Test only: ms the worker waits before each prefetch's load.
     delay_ms: AtomicU64,
+    /// While set, a prefetch's load runs on, whatever it is told.
+    #[cfg(test)]
+    deaf: AtomicBool,
 }
 
 /// While one lives the cache reads nothing ahead (`Cache::let_go`); then it goes on
@@ -297,13 +307,13 @@ pub fn workers() -> usize {
 }
 
 /// Whether a file of `kind` is prefetched, `ahead` saying that it is the
-/// next picture in the paging direction. Never: the kinds read through
-/// Windows' codecs (COM, long decodes in the background; §9), and anything
-/// not a picture. HEIC: only ahead (PHASE5_DESIGN 4.2 step 4).
+/// next picture in the paging direction. Never: camera RAW (a long
+/// decode in the background; §9), and anything not a picture. HEIC, and JPEG XR, whose
+/// decode can't be stopped: only ahead (PHASE5_DESIGN 4.2 step 4).
 fn kind_prefetched(kind: Option<Kind>, ahead: bool) -> bool {
     match kind {
-        None | Some(Kind::Avif | Kind::Raw | Kind::RawMaybe | Kind::JpegXr) => false,
-        Some(Kind::Heif) => ahead,
+        None | Some(Kind::Raw | Kind::RawMaybe) => false,
+        Some(Kind::Heif | Kind::JpegXr) => ahead,
         Some(_) => true,
     }
 }
@@ -410,6 +420,8 @@ impl Cache {
             opener,
             on: AtomicBool::new(on),
             delay_ms: AtomicU64::new(0),
+            #[cfg(test)]
+            deaf: AtomicBool::new(false),
         }
     }
 
@@ -514,8 +526,7 @@ impl Cache {
         // prefetched for the old one any more (the window says when to start).
         g.current = None;
         g.gen += 1;
-        // A prefetch still running was for the old picture's neighbours:
-        // told to stop (the opener's next open waits for it).
+        // A prefetch still running was for the old picture's neighbours.
         self.stop_inflight(&mut g);
         Some(Hit { entry })
     }
@@ -590,7 +601,7 @@ impl Cache {
 
     /// Anything else is being opened (Ctrl+O, a drop, a page that is not a
     /// hit), or memory ran out: everything goes, and a prefetch running is
-    /// told to stop (the opener waits for it before its next open).
+    /// told to stop.
     pub fn drop_all(&self) {
         if !self.on() {
             return;
@@ -675,9 +686,10 @@ impl Cache {
     }
 
     /// Tell a prefetch running to stop (unless the test keeps it running).
-    /// One whose load has started is handed to the opener, whose next open
-    /// waits for it; one not started yet never loads (its worker sees the
-    /// flag before it would start, under the same lock).
+    /// One not started yet never loads (its worker sees the flag before it
+    /// would start, under the same lock). One whose load has started is not
+    /// waited for: it may be deaf to it for half a second (dav1d). Only where
+    /// memory has got short is it handed to the opener, whose next open waits.
     fn stop_inflight(&self, g: &mut Shared) {
         let Some(f) = &g.inflight else { return };
         if g.keep_running && f.decoding {
@@ -687,7 +699,7 @@ impl Cache {
             return;
         }
         f.store.status().cancel();
-        if f.decoding {
+        if f.decoding && available_ram() / 4 < f.bytes {
             self.opener.retire(&f.store);
         }
         g.stats.cancelled += 1;
@@ -888,16 +900,32 @@ impl Cache {
             self.lock().stats.refused += 1;
             return;
         };
-        if !kind_prefetched(dfv_engine::identify(&file).ok().flatten(), ahead) {
+        let kind = dfv_engine::identify(&file).ok().flatten();
+        let raw = if kind == Some(Kind::Raw) { Raw::Preview } else { Raw::No };
+        if raw == Raw::No && !kind_prefetched(kind, ahead) {
             self.lock().stats.kinds_skipped += 1;
             return;
         }
         let quarter = workers();
-        let opened = std::panic::catch_unwind(|| Store::open_held(path, Budget { ram: dfv_engine::budget::ram_for_an_open(), workers: quarter }));
+        let sensor = SensorCell::default();
+        let opened = std::panic::catch_unwind(|| {
+            let budget = Budget { ram: dfv_engine::budget::ram_for_an_open(), workers: quarter };
+            if raw == Raw::No {
+                return Store::open_held(path, budget).ok();
+            }
+            let store = opener::raw_preview(path, budget)?;
+            let known = opener::sensor(path, (store.header().width, store.header().height));
+            let _ = sensor.set(known);
+            matches!(known, Sensor::Rests(..)).then_some(store)
+        });
         let store = match opened {
-            Ok(Ok(s)) => Arc::new(s),
+            Ok(Some(s)) => Arc::new(s),
+            _ if raw == Raw::Preview => {
+                self.lock().stats.kinds_skipped += 1;
+                return;
+            }
             _ => {
-                // needs_fallback, damaged, not a picture: never prefetched.
+                // Refused, damaged, not a picture: never prefetched.
                 self.lock().stats.refused += 1;
                 return;
             }
@@ -941,6 +969,7 @@ impl Cache {
             std::thread::sleep(Duration::from_millis(delay));
         }
         let made = self.load(gen, path, store.clone(), colour, canvas, quarter, need, stamped);
+        let made = made.map(|e| e.map(|e| Entry { raw, sensor, ..e }));
         let mut g = self.lock();
         g.inflight = None;
         match made {
@@ -991,6 +1020,10 @@ impl Cache {
             }
         }
         let t1 = Instant::now();
+        #[cfg(test)]
+        while self.deaf.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.load(&*frame)));
         let times = Arc::new(OnceLock::new());
         let _ = times.set((trace::now(), t1.elapsed().as_secs_f64() * 1e3));
@@ -1015,7 +1048,8 @@ impl Cache {
             return Ok(None);
         }
         let Some(premade) = make_view(&store, &frame, levels.as_deref(), colour.as_deref(), canvas, workers) else { return Err(()) };
-        Ok(Some(Entry { path: path.into(), store, frame, levels, colour, times, premade: Some(premade), bytes, stamp: Some(stamp) }))
+        let (raw, sensor) = (Raw::No, SensorCell::default());
+        Ok(Some(Entry { path: path.into(), store, frame, levels, colour, times, raw, sensor, premade: Some(premade), bytes, stamp: Some(stamp) }))
     }
 }
 
@@ -1179,6 +1213,82 @@ mod tests {
         v.end(dir);
     }
 
+    /// A picture read ahead by a reader that can't be stopped holds up nothing:
+    /// neither another picture asked for, nor itself, nor what is read ahead next.
+    #[test]
+    fn a_deaf_reader_holds_nobody_up() {
+        if !reads_ahead() {
+            return;
+        }
+        for to in ["3.tif", "2.tif"] {
+            let dir = pictures("deaf", &[("1.tif", 90, 60, [200, 0, 0]), ("2.tif", 90, 60, [0, 200, 0]), ("3.tif", 90, 60, [0, 0, 200]), ("4.tif", 90, 60, [9, 9, 9])]);
+            let v = Viewer::open_ahead(dir.join("1.tif"), (300, 241));
+            v.app(|a| a.cache.deaf.store(true, Ordering::Release));
+            v.until("reading ahead", |a| a.cache.report().inflight.is_some_and(|f| f.1));
+            let reader = v.app(|a| a.cache.lock().inflight.as_ref().map(|f| f.store.clone())).unwrap();
+            if to == "2.tif" {
+                assert!(key(v.win, Key::PageDown, NONE, false));
+            } else {
+                v.app(|a| a.open_path(dir.join(to), Trigger::Open));
+            }
+            v.until_shown(to);
+            let r = v.app(|a| a.cache.report());
+            assert!(reader.status().cancelled() && !reader.status().done(), "{to}: it runs on");
+            assert_eq!((r.stats.cancelled, r.stats.made, r.stats.hits), (1, 0, 0), "{to}");
+            v.app(|a| a.cache.deaf.store(false, Ordering::Release));
+            drop(reader);
+            until_held(&v, 2);
+            v.end(dir);
+        }
+    }
+
+    /// For the record (P5-9): from the key to the picture on screen, in the folder
+    /// `DFV_PAGED`: its first two pictures with nothing read ahead, with the second
+    /// there, and pressed in the middle of its fetch; and that last as it was while
+    /// an open waited for the fetch's end. Alone, plain `--release`:
+    /// `cargo test --release -p dfv_app measure_paging -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn measure_paging() {
+        let Some(dir) = std::env::var_os("DFV_PAGED").map(PathBuf::from) else { return };
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        files.sort();
+        let name = files[1].file_name().unwrap().to_string_lossy().into_owned();
+        let once = |how: &str| {
+            let client = (1900, 1000);
+            let v = if how == "nothing read ahead" { Viewer::open(Some(files[0].clone()), client) } else { Viewer::open_ahead(files[0].clone(), client) };
+            v.until_shown(&files[0].file_name().unwrap().to_string_lossy());
+            match how {
+                "nothing read ahead" => {}
+                "read ahead" => v.until("the next", |a| a.cache.lock().entries.iter().any(|e| e.path.ends_with(&name) && e.premade.is_some())),
+                _ => {
+                    // (Or it is there already: a small one.)
+                    v.until("its fetch", |a| a.cache.report().inflight.is_some_and(|f| f.1) || a.cache.report().stats.made > 0);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            if how == "in its fetch, waited for" {
+                v.app(|a| {
+                    let store = a.cache.lock().inflight.as_ref().map(|f| f.store.clone());
+                    store.inspect(|s| a.opener.retire(s));
+                });
+            }
+            let t = Instant::now();
+            assert!(key(v.win, Key::PageDown, NONE, false));
+            v.until_shown(&name);
+            t.elapsed().as_secs_f64() * 1e3
+        };
+        let ways = ["nothing read ahead", "read ahead", "in its fetch, waited for", "in its fetch"];
+        let mut ms = [const { Vec::new() }; 4];
+        for _ in 0..9 {
+            ways.iter().zip(&mut ms).for_each(|(how, ms)| ms.push(once(how)));
+        }
+        for (how, ms) in ways.iter().zip(&mut ms) {
+            ms.sort_by(f64::total_cmp);
+            println!("{how:26} {:7.1} ms (median of 9), {:7.1} to {:7.1}", ms[4], ms[0], ms[8]);
+        }
+    }
+
     /// The `nice` values of the threads whose names start so.
     #[cfg(target_os = "linux")]
     fn nice(name: &str) -> Vec<i32> {
@@ -1224,22 +1334,24 @@ mod tests {
     }
 
     #[test]
-    fn kinds_read_through_windows_codecs_are_not_prefetched() {
+    fn kinds_that_take_long_are_not_prefetched() {
         for ahead in [true, false] {
-            for k in [Kind::Avif, Kind::Raw, Kind::RawMaybe, Kind::JpegXr] {
+            for k in [Kind::Raw, Kind::RawMaybe] {
                 assert!(!kind_prefetched(Some(k), ahead), "{k:?}");
             }
             assert!(!kind_prefetched(None, ahead));
-            for k in [Kind::Jpeg, Kind::Png, Kind::Tiff, Kind::Webp, Kind::Gif, Kind::Fits, Kind::Bmp] {
+            for k in [Kind::Jpeg, Kind::Png, Kind::Tiff, Kind::Webp, Kind::Gif, Kind::Fits, Kind::Bmp, Kind::Avif, Kind::JpegXl] {
                 assert!(kind_prefetched(Some(k), ahead), "{k:?}");
             }
         }
     }
 
     #[test]
-    fn heic_is_prefetched_only_ahead() {
-        assert!(kind_prefetched(Some(Kind::Heif), true));
-        assert!(!kind_prefetched(Some(Kind::Heif), false));
+    fn heic_and_jpeg_xr_are_prefetched_only_ahead() {
+        for k in [Kind::Heif, Kind::JpegXr] {
+            assert!(kind_prefetched(Some(k), true));
+            assert!(!kind_prefetched(Some(k), false));
+        }
         // Ahead: the last page key's direction; the folder's next before one.
         assert_eq!([None, Some(1), Some(3), Some(0), Some(-1), Some(-2)].map(ahead), [1, 1, 1, 1, -1, -1]);
     }

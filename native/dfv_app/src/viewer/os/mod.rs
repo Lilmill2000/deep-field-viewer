@@ -120,9 +120,6 @@ pub enum Msg {
     Preview,
     /// The next picture was shown from the cache: its words, and the cache's next steps.
     Hit,
-    /// Python's program is ready or has ended (`seq << 2 | kind`, its exit
-    /// code). It goes with V13.
-    Handoff { what: usize, code: u32 },
     /// The first frame, drawn by its own thread, is ready.
     First,
     /// Activate the window now.

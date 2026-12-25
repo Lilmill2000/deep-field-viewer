@@ -1,6 +1,6 @@
 //! P4-13 (PHASE4_DESIGN 9, decision 27): a picture too big for memory,
 //! opened by the viewer (`Store::open_held`), is held from level `top` down
-//! and is not refused (no TOO_BIG_FOR_ROWS, no needs_fallback); the held
+//! and is not refused (no TOO_BIG_FOR_ROWS); the held
 //! frame equals level `top` built from the whole picture; a region of level
 //! 0 read again from the file (`region_reader`) equals the file's pixels.
 //! `Store::open` (convert, decode: they need level 0) still refuses it.
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicI32;
 
 use dfv_engine::budget::LevelPlan;
-use dfv_engine::{messages, Budget, ErrorKind, Frame, RowSink, Store};
+use dfv_engine::{Budget, ErrorKind, Frame, RowSink, Store};
 
 struct Scratch(PathBuf);
 
@@ -144,7 +144,8 @@ fn a_picture_too_big_for_memory_is_held_reduced_and_read_again_by_region() {
         let ram = (LevelPlan::new(w, h, u64::MAX, false).held_bytes() / 6) as u64;
         let budget = Budget { ram, workers: 3 };
         let e = Store::open(&path, budget).err().expect("open refuses it");
-        assert_eq!((e.kind, e.reason.as_str(), e.needs_fallback), (ErrorKind::TooBig, messages::TOO_BIG_FOR_ROWS, true));
+        assert_eq!((e.kind, e.final_), (ErrorKind::TooBig, true));
+        assert!(e.reason.starts_with(&format!("This picture is {w} \u{d7} {h} px")) || e.reason.contains("1,203"), "{e}");
         let store = Store::open_held(&path, budget).unwrap_or_else(|e| panic!("strips of {rows}: {e:?}"));
         let top = store.header().top as u32;
         assert!(top >= 1, "strips of {rows}: top {top}");

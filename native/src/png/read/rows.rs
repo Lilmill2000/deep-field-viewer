@@ -10,6 +10,7 @@ use super::rich::{PngMore, Rich};
 use super::unfilter::Unfilter;
 use crate::cpu::Level;
 use crate::zeroed;
+use std::cell::Cell;
 
 pub struct Target<'a> {
     pub dst: *mut u8,
@@ -54,6 +55,8 @@ pub struct Conv {
     /// The vector routines may be used (the CPU level allows SSSE3).
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     fast: bool,
+    /// So far all opacity was whole.
+    whole: Cell<bool>,
 }
 
 impl Conv {
@@ -119,12 +122,18 @@ impl Conv {
             }
             _ => return Err(Error::BadHeader),
         };
-        Ok(Conv { kind, px: 3, page, fast: level >= Level::Sse41 })
+        Ok(Conv { kind, px: 3, page, fast: level >= Level::Sse41, whole: Cell::new(true) })
     }
 
     /// Everything the file holds, as `more` says.
     pub fn rich(h: &Header, more: PngMore) -> Result<Conv, Error> {
-        Ok(Conv { kind: Kind::Rich(Rich::new(h, more)?), px: more.size(), page: [0; 3], fast: false })
+        Ok(Conv { kind: Kind::Rich(Rich::new(h, more)?), px: more.size(), page: [0; 3], fast: false, whole: Cell::new(true) })
+    }
+
+    /// Whether each pixel has an opacity of its own, and that of all that were
+    /// converted was whole (in 8 bits). A single see-through colour isn't looked for.
+    pub fn opaque(&self) -> bool {
+        matches!(self.kind, Kind::Rgba8 | Kind::Rgba16 | Kind::Ga8 | Kind::Ga16) && self.whole.get()
     }
 
     /// Are the unfiltered samples the target's bytes already, and in its order?
@@ -142,18 +151,22 @@ impl Conv {
         let page = self.page;
         // Grey with alpha stays grey only over a grey page.
         let grey_page = page[0] == page[1] && page[1] == page[2];
+        let look = |(done, whole): (usize, bool)| {
+            self.whole.set(self.whole.get() && whole);
+            done
+        };
         // SAFETY: `fast` is only set at a CPU level that has SSSE3; each arm
         // checks that `src` holds the bytes its routine reads for `w` pixels,
         // and `dst` holds `w * 3` (cut to that by the caller).
         unsafe {
             match &self.kind {
-                Kind::Rgba8 if src.len() >= w * 4 => convert::rgba8(s, w, d, page),
-                Kind::Rgba16 if src.len() >= w * 8 => convert::rgba16(s, w, d, page),
+                Kind::Rgba8 if src.len() >= w * 4 => look(convert::rgba8(s, w, d, page)),
+                Kind::Rgba16 if src.len() >= w * 8 => look(convert::rgba16(s, w, d, page)),
                 Kind::Rgb16(None) if src.len() >= w * 6 => convert::rgb16(s, w, d),
                 Kind::Gray8 if src.len() >= w => convert::gray8(s, w, d),
                 Kind::Gray16(None) if src.len() >= w * 2 => convert::gray16(s, w, d),
-                Kind::Ga8 if grey_page && src.len() >= w * 2 => convert::ga8(s, w, d, page[0]),
-                Kind::Ga16 if grey_page && src.len() >= w * 4 => convert::ga16(s, w, d, page[0]),
+                Kind::Ga8 if grey_page && src.len() >= w * 2 => look(convert::ga8(s, w, d, page[0])),
+                Kind::Ga16 if grey_page && src.len() >= w * 4 => look(convert::ga16(s, w, d, page[0])),
                 _ => 0,
             }
         }
@@ -183,6 +196,7 @@ impl Conv {
         };
         let w = w - x;
         let page = self.page;
+        let mut all = 255u8;
         match &self.kind {
             Kind::Rgb8 => dst.copy_from_slice(&src[..w * 3]),
             Kind::Rgb8Key(k) => {
@@ -215,6 +229,7 @@ impl Conv {
             Kind::Rgba8 => {
                 for (d, s) in dst.chunks_exact_mut(3).zip(src.chunks_exact(4)) {
                     let a = s[3];
+                    all &= a;
                     d[0] = over(s[0], a, page[0]);
                     d[1] = over(s[1], a, page[1]);
                     d[2] = over(s[2], a, page[2]);
@@ -223,6 +238,7 @@ impl Conv {
             Kind::Rgba16 => {
                 for (d, s) in dst.chunks_exact_mut(3).zip(src.chunks_exact(8)) {
                     let a = s[6];
+                    all &= a;
                     d[0] = over(s[0], a, page[0]);
                     d[1] = over(s[2], a, page[1]);
                     d[2] = over(s[4], a, page[2]);
@@ -263,6 +279,7 @@ impl Conv {
             }
             Kind::Ga8 => {
                 for (d, s) in dst.chunks_exact_mut(3).zip(src.chunks_exact(2)) {
+                    all &= s[1];
                     d[0] = over(s[0], s[1], page[0]);
                     d[1] = over(s[0], s[1], page[1]);
                     d[2] = over(s[0], s[1], page[2]);
@@ -270,12 +287,16 @@ impl Conv {
             }
             Kind::Ga16 => {
                 for (d, s) in dst.chunks_exact_mut(3).zip(src.chunks_exact(4)) {
+                    all &= s[2];
                     d[0] = over(s[0], s[2], page[0]);
                     d[1] = over(s[0], s[2], page[1]);
                     d[2] = over(s[0], s[2], page[2]);
                 }
             }
             Kind::Rich(_) => {}
+        }
+        if all != 255 {
+            self.whole.set(false);
         }
     }
 }

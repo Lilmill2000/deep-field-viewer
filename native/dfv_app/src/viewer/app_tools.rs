@@ -182,7 +182,7 @@ impl App {
             shown: self.shown(),
             picture: self.showing(),
             opening: self.pending_path.is_some(),
-            tool_open: self.tool_open(),
+            tool_open: self.tools.others(),
             remote: self.remote.on,
             in_panel: self.tools.keys.is_some(),
             given: &self.tools.given,
@@ -205,6 +205,10 @@ impl App {
     }
 
     fn grant(&mut self, id: u32, wants: Vec<Want>) {
+        if wants.iter().any(|w| matches!(w, Want::RealPicture)) {
+            // (First: what the tool says of its waiting is the line then.)
+            self.want_real();
+        }
         for want in wants {
             match want {
                 Want::Redraw(part) => self.invalidate(Some(part)),
@@ -245,21 +249,16 @@ impl App {
                     self.tools.jobs.push_back((id, job));
                     self.win.post(Msg::Tool);
                 }
-                Want::RealPicture => self.maybe_ask_real(),
+                Want::RealPicture => {}
                 Want::Close => self.close_tool(id),
                 Want::CloseWindow => self.win.close(),
             }
         }
-        if self.tools.beside != self.tool_open() {
+        if self.tools.beside != self.tools.others() {
             // (One that stays in the window has come out, or rests again.)
             self.tell_beside();
         }
         self.arm_tools();
-    }
-
-    /// `Desk::tool_open`, for those that came with the picture.
-    fn tool_open(&self) -> bool {
-        self.handoff.is_some() || self.tools.others()
     }
 
     /// Every tool hears it.
@@ -272,7 +271,7 @@ impl App {
 
     /// Another tool has come or gone: those of the picture hear of it.
     pub(super) fn tell_beside(&mut self) {
-        self.tools.beside = self.tool_open();
+        self.tools.beside = self.tools.others();
         let ids: Vec<u32> = self.tools.open.iter().filter(|o| o.with_picture).map(|o| o.id).collect();
         for id in ids {
             self.inform(id, News::Tools);
@@ -540,7 +539,7 @@ impl App {
     #[inline(never)]
     pub(super) fn settle(&mut self, note: String) {
         let hint = self.tools.hint().map(String::from);
-        let plays = self.showing().is_some_and(|p| player::plays(&p)) && !self.tools.still() && !self.tool_open();
+        let plays = self.showing().is_some_and(|p| player::plays(&p)) && !self.tools.still() && !self.tools.others();
         self.say(hint.unwrap_or_else(|| match (note.is_empty(), plays) {
             (true, false) => words::VIEW_HINT.into(),
             (true, true) => format!("{}  \u{b7}  {}", player::HINT, words::VIEW_HINT),
@@ -563,11 +562,11 @@ impl App {
         }
     }
 
-    /// The loading bar as the picture has it: its load, or a RAW's real decode.
+    /// The loading bar as the picture has it: its load, or a RAW's real decode that is awaited.
     #[inline(never)]
     pub(super) fn load_bar(&mut self) {
         let loading = self.picture.is_some() && self.loaded.is_none();
-        let raw = self.picture.as_ref().is_some_and(|p| p.raw == opener::Raw::Preview && !p.real_failed);
+        let raw = self.picture.as_ref().is_some_and(super::Picture::real_comes);
         let busy = self.pending_path.is_some() || raw && !loading;
         self.chrome.texts.bar = chrome::LoadBar { visible: loading || busy, busy, ..Default::default() };
     }

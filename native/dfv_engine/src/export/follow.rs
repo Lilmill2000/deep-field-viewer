@@ -30,6 +30,7 @@ use dfv_core::api::CoreError;
 use super::geometry::{axis_crop_pixels, is_level, View};
 use super::jpeg::Stop;
 use super::progress::Stage;
+use super::tiff::Shape;
 use super::{cancelled, loading_share, ms_since, refusal, steps, target, wait_for_load, Job, Loading, Refusal, Request, Road, Saved};
 use crate::budget::ram_for_an_open;
 use crate::error::Error;
@@ -43,6 +44,10 @@ pub(super) const LOOK_AGAIN: Duration = Duration::from_millis(10);
 pub(super) trait Source: Sync {
     fn width(&self) -> u32;
     fn height(&self) -> u32;
+    /// What a pixel is. (Only TIFF's writer takes any other.)
+    fn shape(&self) -> Shape {
+        Shape::RGB8
+    }
     /// Bytes from one row to the next.
     fn stride(&self) -> usize;
     /// Rows `y0..y1` (`y0 < y1 <= height`): from the first pixel of row

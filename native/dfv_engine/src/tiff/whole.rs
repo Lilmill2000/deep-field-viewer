@@ -11,8 +11,8 @@
 //! decodes short with black and only says so in its log; Python hears it
 //! and warns `DAMAGED_PART`, as here. A piece its codec refuses makes
 //! tifffile raise (`Refused::Fails`), as do the colour models it can't
-//! show; every layout not ported gives `needs_fallback`, never a picture
-//! Python would not show.
+//! show; every layout not ported is refused too, never a picture Python
+//! would not show.
 //!
 //! JPEG pieces (compression 7, and old-style 6 whose pieces are whole JPEG
 //! streams) are decoded as tifffile's `decode_jpeg` has imagecodecs decode
@@ -30,7 +30,7 @@ use super::samples::{self, Convert, Dtype, Num};
 use super::scale::Scale;
 use super::strips::Codec;
 use super::jpeg::{self as tiff_jpeg, Colour, Fit};
-use super::{compression_name, contiguous, depth_words, facts, sample_step, spec_for, Page, Pieces, Spec, Told};
+use super::{compression_name, contiguous, depth_words, facts, rich, sample_step, spec_for, Page, Pieces, Spec, Told};
 use crate::budget::Budget;
 use crate::error::Error;
 use crate::mapped::Mapped;
@@ -44,12 +44,9 @@ use crate::{BAND, RAM_SHARE};
 pub(super) enum Refused {
     /// No reader would do better (Damaged, TooBig, memory).
     Error(Error),
-    /// This reader doesn't follow it: the next reader (Pillow, in Python)
-    /// is left to say.
+    /// This reader doesn't follow it. (It is the last one: the file is refused.)
     Later(String),
-    /// Python's whole-TIFF reader raises here (not Damaged): at the open the
-    /// next reader is left to say, as for `Later`; in `_load_again` the
-    /// picture is the damaged-file error.
+    /// Python's whole-TIFF reader raises here (not Damaged): as `Later`.
     Fails(String),
 }
 
@@ -108,7 +105,6 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
     let looked_at = if dt.narrow() { 0 } else { h.div_ceil(step) as u128 * w.div_ceil(step) as u128 * f.colours as u128 * 24 };
     let bytes = picture + piece.saturating_mul(workers).max(looked_at);
     crate::how::decodes(w as usize, h as usize, bytes, 0, true).map_err(Refused::Error)?;
-    // What is not ported: the next reader decides.
     let jpeg = if matches!(p.compression, 6 | 7) { Some(jpeg_pieces(src, ifd, p, planes, bits, dt)?) } else { None };
     let spec = match &jpeg {
         Some(j) => Spec {
@@ -126,9 +122,8 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
         None => spec_for(p, dt, bits, (spp / planes) as usize).map_err(Refused::Later)?,
     };
     super::piece_fits(p, src.size, &spec, budget)?;
-    if ifd.has(42113) {
-        return Err(Refused::Later("it names a no-data value (GDAL_NODATA)".into()));
-    }
+    // (A no-data value, GDAL_NODATA, is what tifffile fills pieces with that the
+    // file leaves out: they are black here.)
     if p.tiled() && (p.tilewidth > u32::MAX as u64 || p.tilelength > u32::MAX as u64) {
         return Err(Refused::Later("its tiles are too big".into()));
     }
@@ -271,7 +266,7 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
                     scale.take(px, &mut sample);
                 }
             }
-            Some(scale.stretch(&sample, budget.workers)?)
+            Some(rich::known(&mut header, scale.stretch(&sample, budget.workers)?, dt))
         } else {
             None
         };

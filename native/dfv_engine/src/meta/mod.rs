@@ -60,7 +60,7 @@ impl Default for Remove {
 }
 
 /// Some of the three blocks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Blocks {
     pub exif: bool,
     pub xmp: bool,
@@ -70,6 +70,11 @@ pub struct Blocks {
 impl Blocks {
     pub fn any(self) -> bool {
         self != Blocks::default()
+    }
+
+    /// These and those of `other`.
+    pub fn with(self, other: Blocks) -> Blocks {
+        Blocks { exif: self.exif || other.exif, xmp: self.xmp || other.xmp, iptc: self.iptc || other.iptc }
     }
 
     /// Those of these that `other` hasn't.
@@ -96,8 +101,20 @@ impl Meta {
 
     /// The blocks in `data`, a whole file of `kind`.
     pub fn read(kind: Kind, data: &[u8]) -> Meta {
-        let source = Source::new(kind, data);
-        Meta { exif: source.find(What::Exif), xmp: xmp::found(&source), iptc: iptc::found(&source) }
+        Meta::read_told(kind, data).0
+    }
+
+    /// `read`, and the blocks that aren't in it, or not whole, though they are
+    /// there: they are longer than [`MAX_BLOCK`], or than the memory to be had.
+    pub fn read_told(kind: Kind, data: &[u8]) -> (Meta, Blocks) {
+        Meta::of_page(kind, data, None)
+    }
+
+    /// `read_told` of the picture whose directory lies at `page` in a TIFF.
+    fn of_page(kind: Kind, data: &[u8], page: Option<u64>) -> (Meta, Blocks) {
+        let source = Source::new(kind, data, page);
+        let meta = Meta { exif: source.find(What::Exif), xmp: xmp::found(&source), iptc: iptc::found(&source) };
+        (meta, source.long())
     }
 
     /// The blocks of the file `file` of `kind`. It is mapped, as the engine
@@ -108,9 +125,19 @@ impl Meta {
     /// (A RAW that is shown by its camera's JPEG counts as a JPEG, but its file
     /// isn't one: that JPEG often says less than the RAW does.)
     pub fn of_file(kind: Kind, file: &Path) -> Meta {
-        let Ok(data) = Mapped::open(file, 0, "") else { return Meta::NONE };
+        Meta::of_file_told(kind, file, 0).0
+    }
+
+    /// `of_file`, with what `read_told` says besides. `page` (from 0): a TIFF's
+    /// says itself what is of it alone; of other kinds only the first has any.
+    pub fn of_file_told(kind: Kind, file: &Path, page: u32) -> (Meta, Blocks) {
+        let Ok(data) = Mapped::open(file, 0, "") else { return Default::default() };
         let kind = if kind == Kind::Jpeg && !data.starts_with(b"\xFF\xD8") { Kind::Raw } else { kind };
-        Meta::read(kind, &data)
+        if page == 0 {
+            return Meta::read_told(kind, &data);
+        }
+        let at = if kind == Kind::Tiff { crate::tiff::pages::place(&&data[..], page) } else { None };
+        at.map(|at| Meta::of_page(kind, &data, Some(at))).unwrap_or_default()
     }
 
     /// Their bytes in all.

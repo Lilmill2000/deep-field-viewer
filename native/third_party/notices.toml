@@ -20,6 +20,20 @@ from = "MIT, from LICENSE-MIT of zune-core 0.5.4"
 why = "The text is that of another package of the same project (github.com/etemesi254/zune-image), whose licence is the same."
 
 [[text]]
+crates = ["jxr-native", "jxr-core", "jxr-math"]
+licence = "MIT"
+file = "jxr-mit.txt"
+from = "MIT, from LICENSE-MIT of its project (github.com/frames-sg/jxr, at the commits the packages name)"
+why = "The packages hold no licence file. Fetched on 2026-12-22 with the user's yes. The project's own notices say that its tables are those of the standard (ITU-T T.832) and that nothing of the reference software (T.835, jxrlib) is in it; the sources, looked through for this, name none that is."
+
+[[text]]
+crates = ["j2k-core"]
+licence = "MIT"
+file = "j2k-mit.txt"
+from = "MIT, from LICENSE-MIT of its project (github.com/frames-sg/j2k, at the commit the package names)"
+why = "The package holds no licence file. Fetched on 2026-12-22 with the user's yes. What the project's own notices name as others' is in packages that aren't used here (j2k-native and test files)."
+
+[[text]]
 crates = ["turbojpeg-sys"]
 licence = "Unlicense"
 file = "unlicense.txt"

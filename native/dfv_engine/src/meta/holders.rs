@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::ffi::{c_int, c_void};
 
 use super::exif::{of_cr3, of_tiff, tiff_in, value_of};
-use super::{be16, be32, copy, put, xmp, MAX_BLOCK};
+use super::{be16, be32, copy, put, xmp, Blocks, MAX_BLOCK};
 use crate::isobmff::{Heif, Item};
 use crate::sniff::Kind;
 
@@ -32,7 +32,7 @@ pub(super) const PHOTOSHOP: &[u8] = b"Photoshop 3.0\0";
 /// The iTXt keyword of XMP in a PNG.
 pub(super) const PNG_XMP: &[u8] = b"XML:com.adobe.xmp";
 
-/// The resources of a PSD, and what they hold.
+/// Photoshop's resources, and what they hold.
 const IPTC_RESOURCE: usize = 1028;
 const EXIF_RESOURCES: [usize; 2] = [1058, 1059];
 const XMP_RESOURCE: usize = 1060;
@@ -52,28 +52,72 @@ pub(super) const UUID_IPTC: [&[u8]; 2] = [
 pub(super) struct Source<'a> {
     kind: Kind,
     data: &'a [u8],
+    /// Where the directory of a TIFF's page lies, but for the first.
+    page: Option<u64>,
     chunks: OnceCell<Vec<Chunk<'a>>>,
-    /// What a PNG's texts named "Raw profile type ..." hold.
-    profiles: OnceCell<Vec<Vec<u8>>>,
+    /// What a PNG's texts named "Raw profile type ..." hold, each with the rest of its name.
+    profiles: OnceCell<Vec<(&'a [u8], Unpacked)>>,
     heif: OnceCell<Option<Heif<'a>>>,
     /// How many bytes may still be unpacked.
     left: Cell<usize>,
+    /// (See `Meta::read_told`.)
+    long: Cell<Blocks>,
+}
+
+/// What a packed piece holds, or why it isn't known.
+type Unpacked = Result<Vec<u8>, Not>;
+
+enum Not {
+    /// It is damaged.
+    Sound,
+    /// It is longer than it may be, or than the memory there is.
+    Short,
 }
 
 /// A PNG chunk's name and data.
 type Chunk<'a> = (&'a [u8], &'a [u8]);
 
 impl<'a> Source<'a> {
-    pub(super) fn new(kind: Kind, data: &'a [u8]) -> Source<'a> {
-        Source { kind, data, chunks: OnceCell::new(), profiles: OnceCell::new(), heif: OnceCell::new(), left: Cell::new(MAX_BLOCK) }
+    pub(super) fn new(kind: Kind, data: &'a [u8], page: Option<u64>) -> Source<'a> {
+        Source {
+            kind,
+            data,
+            page,
+            chunks: OnceCell::new(),
+            profiles: OnceCell::new(),
+            heif: OnceCell::new(),
+            left: Cell::new(MAX_BLOCK),
+            long: Cell::default(),
+        }
     }
 
     /// The block `what`, in memory of its own: EXIF from its TIFF header on, XMP
     /// and IPTC as they were found.
     pub(super) fn find(&self, what: What) -> Option<Vec<u8>> {
-        match find(self, what)? {
+        let block = match find(self, what)? {
             Cow::Borrowed(b) => copy(b),
             Cow::Owned(v) => Some(v).filter(|v| v.len() <= MAX_BLOCK),
+        };
+        block.or_else(|| self.too_long(what))
+    }
+
+    /// The blocks of which some was found that is too long.
+    pub(super) fn long(&self) -> Blocks {
+        self.long.get()
+    }
+
+    /// None, and that some of the block `what` is there and too long to be had.
+    pub(super) fn too_long<T>(&self, what: What) -> Option<T> {
+        let this = Blocks { exif: what == Exif, xmp: what == Xmp, iptc: what == Iptc };
+        self.long.set(self.long.get().with(this));
+        None
+    }
+
+    fn unless_long<T>(&self, what: What, got: Result<T, Not>) -> Option<T> {
+        match got {
+            Ok(got) => Some(got),
+            Err(Not::Sound) => None,
+            Err(Not::Short) => self.too_long(what),
         }
     }
 
@@ -83,12 +127,12 @@ impl<'a> Source<'a> {
     /// fails counts with what it was allowed, and none for less than `TRY`. One
     /// piece may become `SURE` and twenty times its size: text packs up to about
     /// ten to one, and what packs better is made of nothing.
-    fn unpack(&self, packed: &[u8], how: impl FnOnce(&[u8], usize) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    fn unpack(&self, packed: &[u8], how: impl FnOnce(&[u8], usize) -> Unpacked) -> Unpacked {
         const TRY: usize = 1 << 20;
         const SURE: usize = 1 << 18;
         let left = self.left.get();
         if left == 0 {
-            return None;
+            return Err(Not::Short);
         }
         let most = packed.len().saturating_mul(20).saturating_add(SURE).min(left);
         let out = how(packed, most);
@@ -100,13 +144,13 @@ impl<'a> Source<'a> {
 fn find<'s>(source: &'s Source<'_>, what: What) -> Found<'s> {
     let data = source.data;
     match source.kind {
-        Kind::Jpeg | Kind::JpegLs => jpeg(data, what),
+        Kind::Jpeg | Kind::JpegLs => jpeg(source, data, what),
         Kind::Png | Kind::Apng => png(source, what),
-        Kind::Tiff | Kind::JpegXr => tiff(data, what),
-        Kind::Raw | Kind::RawMaybe => raw(data, what),
+        Kind::Tiff | Kind::JpegXr => tiff(source, data, what),
+        Kind::Raw | Kind::RawMaybe => raw(source, data, what),
         Kind::Webp => webp(data, what),
-        Kind::Avif if what != Iptc => heif(source.heif.get_or_init(|| Heif::parse_avif(data).ok()).as_ref()?, what),
-        Kind::Heif if what != Iptc => heif(source.heif.get_or_init(|| Heif::parse(data).ok()).as_ref()?, what),
+        Kind::Avif if what != Iptc => heif(source, source.heif.get_or_init(|| Heif::parse_avif(data).ok()).as_ref()?, what),
+        Kind::Heif if what != Iptc => heif(source, source.heif.get_or_init(|| Heif::parse(data).ok()).as_ref()?, what),
         Kind::JpegXl => jpeg_xl(source, what),
         Kind::Psd => psd(data, what),
         Kind::Jpeg2k => jpeg_2000(data, what),
@@ -138,7 +182,7 @@ fn segments(data: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
     })
 }
 
-fn jpeg(data: &[u8], what: What) -> Found<'_> {
+fn jpeg<'d>(source: &Source, data: &'d [u8], what: What) -> Found<'d> {
     if !data.starts_with(b"\xFF\xD8") {
         return None;
     }
@@ -148,36 +192,41 @@ fn jpeg(data: &[u8], what: What) -> Found<'_> {
             // One that doesn't begin a block goes on with the one before: so
             // exiftool writes more than 64 KB.
             let mut parts = all(0xE1, b"Exif\0").filter_map(|p| p.get(1..)).skip_while(|p| tiff_in(p).is_none());
-            joined(parts.next()?, parts.take_while(|p| tiff_in(p).is_none()))
+            joined(source, what, parts.next()?, parts.take_while(|p| tiff_in(p).is_none()))
         }
         Xmp => {
             // (OpenCV puts it there bare.)
             let bare = || segments(data).find(|s| s.0 == 0xE1 && s.1.starts_with(b"<?xpacket")).map(|s| s.1);
             let main = all(0xE1, XMP_SEGMENT).next().or_else(bare)?;
-            let more = extension(main, || all(0xE1, XMP_EXTENSION)).and_then(|more| xmp::joined(main, &more));
-            Some(more.map_or(Cow::Borrowed(main), Cow::Owned))
+            let whole = extension(source, main, || all(0xE1, XMP_EXTENSION)).and_then(|more| {
+                let whole = xmp::joined(main, &more);
+                whole.or_else(|| if main.len() + more.len() > MAX_BLOCK { source.too_long(what) } else { None })
+            });
+            Some(whole.map_or(Cow::Borrowed(main), Cow::Owned))
         }
         Iptc => {
             let mut parts = all(0xED, PHOTOSHOP);
-            resource(joined(parts.next()?, parts)?, IPTC_RESOURCE)
+            resource(joined(source, what, parts.next()?, parts)?, IPTC_RESOURCE)
         }
     }
 }
 
-fn joined<'a>(first: &'a [u8], more: impl Iterator<Item = &'a [u8]>) -> Found<'a> {
-    let mut all = Cow::Borrowed(first);
-    for part in more {
-        if let Cow::Borrowed(b) = all {
-            all = Cow::Owned(copy(b)?);
-        }
-        put(all.to_mut(), part)?;
-    }
-    Some(all)
+/// The parts of the block `what`, or of what holds it, one after the other.
+fn joined<'a>(source: &Source, what: What, first: &'a [u8], mut more: impl Iterator<Item = &'a [u8]>) -> Found<'a> {
+    let all = more.try_fold(Cow::Borrowed(first), |all, part| {
+        let mut all = match all {
+            Cow::Borrowed(b) => copy(b)?,
+            Cow::Owned(v) => v,
+        };
+        put(&mut all, part)?;
+        Some(Cow::Owned(all))
+    });
+    all.or_else(|| source.too_long(what))
 }
 
 /// The rest of the packet `main`, put together: each part holds the 32 digits
 /// `main` names it by, the length of the whole, and where in it the part goes.
-fn extension<'a, I: Iterator<Item = &'a [u8]>>(main: &[u8], parts: impl Fn() -> I) -> Option<Vec<u8>> {
+fn extension<'a, I: Iterator<Item = &'a [u8]>>(source: &Source, main: &[u8], parts: impl Fn() -> I) -> Option<Vec<u8>> {
     const HEAD: usize = 32 + 4 + 4;
     const NAME: &[u8] = b"HasExtendedXMP";
     let name = &main[main.windows(NAME.len()).position(|w| w == NAME)?..];
@@ -187,11 +236,13 @@ fn extension<'a, I: Iterator<Item = &'a [u8]>>(main: &[u8], parts: impl Fn() -> 
     let ours = || parts().filter(|p| p.len() > HEAD && p[..36] == first[..36]);
     // (What it says of its length is believed when the parts are that long.)
     let len = be32(first, 32)?;
-    if len > MAX_BLOCK || ours().map(|p| p.len() - HEAD).sum::<usize>() != len {
+    if ours().map(|p| p.len() - HEAD).sum::<usize>() != len {
         return None;
     }
     let mut out = Vec::new();
-    out.try_reserve_exact(len).ok()?;
+    if len > MAX_BLOCK || out.try_reserve_exact(len).is_err() {
+        return source.too_long(Xmp);
+    }
     out.resize(len, 0);
     for p in ours() {
         let at = be32(p, 36)?;
@@ -247,19 +298,29 @@ fn png<'s>(source: &'s Source<'_>, what: What) -> Found<'s> {
     let own = source.chunks.get_or_init(|| chunks(source.data)).iter().find_map(|&(name, body)| match name {
         b"eXIf" if what == Exif => exif_in(body),
         b"eXIf" => None,
-        _ if what == Xmp => text_of(source, name, keyword(body).filter(|t| t.0 == PNG_XMP)?.1),
+        _ if what == Xmp => source.unless_long(what, text_of(source, name, keyword(body).filter(|t| t.0 == PNG_XMP)?.1)),
         _ => None,
     });
-    own.or_else(|| source.profiles.get_or_init(|| profiles(source)).iter().find_map(|p| in_profile(p, what)))
+    own.or_else(|| {
+        let all = source.profiles.get_or_init(|| profiles(source));
+        let found = all.iter().find_map(|p| in_profile(p.1.as_ref().ok()?, what));
+        let named = |name: &[u8]| match what {
+            Exif => matches!(name, b"exif" | b"APP1"),
+            Xmp => matches!(name, b"xmp" | b"APP1"),
+            Iptc => matches!(name, b"iptc" | b"8bim"),
+        };
+        let long = || all.iter().any(|p| named(p.0) && matches!(p.1, Err(Not::Short)));
+        found.or_else(|| if long() { source.too_long(what) } else { None })
+    })
 }
 
 /// The first eight of the profiles in a PNG's texts, colour profiles aside.
-fn profiles(source: &Source) -> Vec<Vec<u8>> {
+fn profiles<'a>(source: &Source<'a>) -> Vec<(&'a [u8], Unpacked)> {
     let texts = source.chunks.get().into_iter().flatten().filter_map(|&(name, body)| {
         let (key, text) = keyword(body).filter(|_| name != b"eXIf")?;
-        key.strip_prefix(b"Raw profile type ").filter(|k| !k.starts_with(b"ic")).map(|_| (name, text))
+        Some((key.strip_prefix(b"Raw profile type ").filter(|k| !k.starts_with(b"ic"))?, name, text))
     });
-    texts.take(8).filter_map(|(name, text)| source.unpack(&text_of(source, name, text)?, in_hex)).collect()
+    texts.take(8).map(|(kind, name, text)| (kind, text_of(source, name, text).and_then(|t| source.unpack(&t, in_hex)))).collect()
 }
 
 /// A PNG text chunk's keyword, and what comes after it.
@@ -269,37 +330,44 @@ fn keyword(body: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 /// A PNG text chunk's text, after its keyword.
-fn text_of<'a>(source: &Source, chunk: &[u8], rest: &'a [u8]) -> Found<'a> {
-    let inflated = |z| source.unpack(z, |z, most| dfv_core::api::inflate_zlib(z, most - 1).ok()).map(Cow::Owned);
+fn text_of<'a>(source: &Source, chunk: &[u8], rest: &'a [u8]) -> Result<Cow<'a, [u8]>, Not> {
+    let inflate = |z: &[u8], most| {
+        dfv_core::api::inflate_zlib(z, most - 1).map_err(|e| if matches!(e.code, dfv_core::NO_ROOM | dfv_core::ERR_MEMORY) { Not::Short } else { Not::Sound })
+    };
+    let inflated = |z| source.unpack(z, inflate).map(Cow::Owned);
     match (chunk, rest) {
-        (b"tEXt", _) => Some(Cow::Borrowed(rest)),
+        (b"tEXt", _) => Ok(Cow::Borrowed(rest)),
         (b"zTXt", [0, z @ ..]) => inflated(z),
         // iTXt: compressed or not, how, the language, the keyword in it.
         (b"iTXt", [packed, _, more @ ..]) => {
-            let text = more.splitn(3, |&b| b == 0).nth(2)?;
-            if *packed == 0 { Some(Cow::Borrowed(text)) } else { inflated(text) }
+            let text = more.splitn(3, |&b| b == 0).nth(2).ok_or(Not::Sound)?;
+            if *packed == 0 { Ok(Cow::Borrowed(text)) } else { inflated(text) }
         }
-        _ => None,
+        _ => Err(Not::Sound),
     }
 }
 
 /// ImageMagick's way to put bytes into text: a line with the profile's name, one
-/// with its length, then two digits a byte. None for more than `most` bytes.
-fn in_hex(text: &[u8], most: usize) -> Option<Vec<u8>> {
-    let text = text.trim_ascii_start();
-    let text = text[text.iter().position(|&b| b == b'\n')?..].trim_ascii_start();
-    let digits = text.iter().take_while(|b| b.is_ascii_digit()).count();
-    let len: usize = std::str::from_utf8(&text[..digits]).ok()?.parse().ok()?;
-    let mut hex = text[digits..].iter().filter(|b| !b.is_ascii_whitespace()).map(|&b| (b as char).to_digit(16));
-    if len > most.min(text.len() / 2) {
-        return None;
-    }
+/// with its length, then two digits a byte; `most` bytes at most.
+fn in_hex(text: &[u8], most: usize) -> Unpacked {
+    let head = |text: &[u8]| -> Option<(usize, usize)> {
+        let start = text.len() - text.trim_ascii_start().len();
+        let line = start + text[start..].iter().position(|&b| b == b'\n')?;
+        let at = text.len() - text[line..].trim_ascii_start().len();
+        let digits = text[at..].iter().take_while(|b| b.is_ascii_digit()).count();
+        Some((at + digits, std::str::from_utf8(&text[at..at + digits]).ok()?.parse().ok()?))
+    };
+    let (at, len) = head(text).filter(|&(at, len)| len <= (text.len() - at) / 2).ok_or(Not::Sound)?;
     let mut out = Vec::new();
-    out.try_reserve_exact(len).ok()?;
-    for _ in 0..len {
-        out.push((hex.next()?? << 4 | hex.next()??) as u8);
+    if len > most || out.try_reserve_exact(len).is_err() {
+        return Err(Not::Short);
     }
-    Some(out)
+    let mut hex = text[at..].iter().filter(|b| !b.is_ascii_whitespace()).map(|&b| (b as char).to_digit(16));
+    for _ in 0..len {
+        let (Some(Some(high)), Some(Some(low))) = (hex.next(), hex.next()) else { return Err(Not::Sound) };
+        out.push((high << 4 | low) as u8);
+    }
+    Ok(out)
 }
 
 /// The block `what` when that is what the profile holds: its name is no guide
@@ -314,16 +382,17 @@ fn in_profile(profile: &[u8], what: What) -> Found<'_> {
     }
 }
 
-fn tiff(data: &[u8], what: What) -> Found<'_> {
-    let photoshop = |id| resource(Cow::Borrowed(value_of(data, 0x8649)?.1), id);
+fn tiff<'d>(source: &Source, data: &'d [u8], what: What) -> Found<'d> {
+    let value_of = |tag| value_of(data, source.page, tag);
+    let photoshop = |id| resource(Cow::Borrowed(value_of(0x8649)?.1), id);
     match what {
-        Exif => of_tiff(data).map(Cow::Owned),
-        Xmp => value_of(data, 0x02BC).map(|v| Cow::Borrowed(v.1)).or_else(|| photoshop(XMP_RESOURCE)),
-        Iptc => match value_of(data, 0x83BB) {
+        Exif => made(source, of_tiff(data, source.page, || EXIF_RESOURCES.into_iter().find_map(|id| tiff_in(lent(photoshop(id)?)?)))),
+        Xmp => value_of(0x02BC).map(|v| Cow::Borrowed(v.1)).or_else(|| photoshop(XMP_RESOURCE)),
+        Iptc => match value_of(0x83BB) {
             Some((_, v)) if v.first() == Some(&0x1C) => Some(Cow::Borrowed(v)),
             // As 32-bit numbers, turned round by a program that took them for numbers.
             Some((4, v)) if v.get(3) == Some(&0x1C) => {
-                let mut v = copy(v)?;
+                let mut v = copy(v).or_else(|| source.too_long(what))?;
                 v.chunks_exact_mut(4).for_each(|n| n.reverse());
                 Some(Cow::Owned(v))
             }
@@ -334,39 +403,55 @@ fn tiff(data: &[u8], what: What) -> Found<'_> {
     }
 }
 
+/// EXIF as it was put together, and whether all is in it.
+fn made<'d>(source: &Source, (block, all): (Option<Vec<u8>>, bool)) -> Found<'d> {
+    if !all {
+        source.too_long::<()>(Exif);
+    }
+    block.map(Cow::Owned)
+}
+
+/// The bytes as they lie in the file, if they do.
+fn lent(found: Cow<'_, [u8]>) -> Option<&[u8]> {
+    match found {
+        Cow::Borrowed(b) => Some(b),
+        Cow::Owned(_) => None,
+    }
+}
+
 /// Camera RAW: most are TIFFs underneath. Fujifilm's, and Panasonic's, hold the
 /// camera's JPEG, with all that the camera says; Minolta's a TIFF without a
 /// picture; Canon's CR3 is made of boxes.
-fn raw(data: &[u8], what: What) -> Found<'_> {
+fn raw<'d>(source: &Source, data: &'d [u8], what: What) -> Found<'d> {
     let part = |at: usize, len: usize| data.get(at..at.checked_add(len)?);
     match data.get(..4)? {
-        b"FUJI" => jpeg(part(be32(data, 84)?, be32(data, 88)?)?, what),
+        b"FUJI" => jpeg(source, part(be32(data, 84)?, be32(data, 88)?)?, what),
         b"IIU\0" => {
-            let inside = value_of(data, 0x2E).and_then(|v| jpeg(v.1, what));
+            let inside = value_of(data, None, 0x2E).and_then(|v| jpeg(source, v.1, what));
             // (XMP may have been added to the file itself.)
-            if what == Exif { inside.or_else(|| tiff(data, what)) } else { tiff(data, what).or(inside) }
+            if what == Exif { inside.or_else(|| tiff(source, data, what)) } else { tiff(source, data, what).or(inside) }
         }
         b"\0MRM" => {
             let mut at = 8;
             while data.get(at..at + 4)? != b"\0TTW" {
                 at = at.checked_add(8)?.checked_add(be32(data, at + 4)?)?;
             }
-            tiff(part(at + 8, be32(data, at + 4)?)?, what)
+            tiff(source, part(at + 8, be32(data, at + 4)?)?, what)
         }
-        [b'I', b'I', ..] | [b'M', b'M', ..] => tiff(data, what),
-        _ if data.get(4..8)? == b"ftyp" => cr3(data, what),
+        [b'I', b'I', ..] | [b'M', b'M', ..] => tiff(source, data, what),
+        _ if data.get(4..8)? == b"ftyp" => cr3(source, data, what),
         _ => None,
     }
 }
 
-fn cr3(data: &[u8], what: What) -> Found<'_> {
+fn cr3<'d>(source: &Source, data: &'d [u8], what: What) -> Found<'d> {
     let uuid = |(kind, body): ([u8; 4], &'_ [u8]), id: &[u8]| -> bool { kind == *b"uuid" && body.starts_with(id) };
     match what {
         Exif => {
             let moov = boxes(data).find(|b| b.0 == *b"moov")?.1;
             let canon = boxes(moov).find(|b| uuid(*b, UUID_CANON))?.1;
             let part = |name: &[u8; 4]| boxes(&canon[16..]).find(|b| b.0 == *name).map(|b| b.1);
-            of_cr3([part(b"CMT1"), part(b"CMT2"), part(b"CMT3"), part(b"CMT4")]).map(Cow::Owned)
+            made(source, of_cr3([part(b"CMT1"), part(b"CMT2"), part(b"CMT3"), part(b"CMT4")]))
         }
         Xmp => boxes(data).find(|b| uuid(*b, UUID_XMP)).map(|b| Cow::Borrowed(&b.1[16..])),
         Iptc => None,
@@ -415,7 +500,7 @@ fn jpeg_xl<'s>(source: &'s Source<'_>, what: What) -> Found<'s> {
         b"brob" => Some((true, body.strip_prefix(name)?)),
         _ => None,
     })?;
-    let found = if packed { Cow::Owned(source.unpack(body, unpacked)?) } else { Cow::Borrowed(body) };
+    let found = if packed { Cow::Owned(source.unless_long(what, source.unpack(body, unpacked))?) } else { Cow::Borrowed(body) };
     if what == Exif { behind_offset(found) } else { Some(found) }
 }
 
@@ -433,7 +518,7 @@ fn behind_offset(data: Cow<'_, [u8]>) -> Found<'_> {
 
 /// The item of type `Exif`, and that of type `mime` that holds XMP; the one that
 /// describes the picture shown, if there are more.
-fn heif<'a>(file: &Heif<'a>, what: What) -> Found<'a> {
+fn heif<'a>(source: &Source, file: &Heif<'a>, what: What) -> Found<'a> {
     let ours = |item: &&Item| match what {
         Exif => item.kind == *b"Exif",
         _ => item.kind == *b"mime" && {
@@ -453,7 +538,7 @@ fn heif<'a>(file: &Heif<'a>, what: What) -> Found<'a> {
         }
     };
     let mut parts = file.item_ranges(id).ok()?.into_iter().map(|(from, to)| &file.data()[from..to]);
-    let all = joined(parts.next()?, parts)?;
+    let all = joined(source, what, parts.next()?, parts)?;
     if what == Exif { behind_offset(all) } else { Some(all) }
 }
 
@@ -480,10 +565,7 @@ fn psd(data: &[u8], what: What) -> Found<'_> {
     let all = data.get(at.checked_add(4)?..at.checked_add(4)?.checked_add(be32(data, at)?)?)?;
     let one = |id| resource(Cow::Borrowed(all), id);
     match what {
-        Exif => EXIF_RESOURCES.into_iter().find_map(|id| match one(id)? {
-            Cow::Borrowed(b) => exif_in(b),
-            Cow::Owned(_) => None,
-        }),
+        Exif => EXIF_RESOURCES.into_iter().find_map(|id| exif_in(lent(one(id)?)?)),
         Xmp => one(XMP_RESOURCE),
         Iptc => one(IPTC_RESOURCE),
     }
@@ -521,7 +603,7 @@ fn gif(data: &[u8], what: What) -> Found<'_> {
 
 /// `packed` as brotli (RFC 7932) unpacks it, up to `most` bytes. The decoder is the
 /// one libjxl brings; beside the answer it takes its window, 16 MB at most.
-fn unpacked(packed: &[u8], most: usize) -> Option<Vec<u8>> {
+fn unpacked(packed: &[u8], most: usize) -> Unpacked {
     // (c/include/brotli/decode.h of the version in third_party/sources.toml.)
     extern "C" {
         fn BrotliDecoderCreateInstance(alloc: *const c_void, free: *const c_void, user: *mut c_void) -> *mut c_void;
@@ -547,14 +629,14 @@ fn unpacked(packed: &[u8], most: usize) -> Option<Vec<u8>> {
     // SAFETY: nulls ask for the library's own malloc and free.
     let decoder = Decoder(unsafe { BrotliDecoderCreateInstance(std::ptr::null(), std::ptr::null(), std::ptr::null_mut()) });
     if decoder.0.is_null() {
-        return None;
+        return Err(Not::Short);
     }
     let (mut left_in, mut next_in) = (packed.len(), packed.as_ptr());
     let mut out: Vec<u8> = Vec::new();
     loop {
         let done = out.len();
         let more = done.max(1 << 16).min(most - done);
-        out.try_reserve_exact(more).ok()?;
+        out.try_reserve_exact(more).map_err(|_| Not::Short)?;
         out.resize(done + more, 0);
         let (mut left_out, mut next_out) = (more, out[done..].as_mut_ptr());
         // SAFETY: both pointers have as many bytes behind them as is said, and
@@ -562,9 +644,10 @@ fn unpacked(packed: &[u8], most: usize) -> Option<Vec<u8>> {
         let answer = unsafe { BrotliDecoderDecompressStream(decoder.0, &mut left_in, &mut next_in, &mut left_out, &mut next_out, std::ptr::null_mut()) };
         out.truncate(done + more - left_out);
         match answer {
-            SUCCESS => return Some(out),
+            SUCCESS => return Ok(out),
             NEEDS_MORE_OUTPUT if out.len() < most => {}
-            _ => return None, // (damaged, cut short, or too large)
+            NEEDS_MORE_OUTPUT => return Err(Not::Short),
+            _ => return Err(Not::Sound), // (or cut short)
         }
     }
 }

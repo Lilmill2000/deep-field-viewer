@@ -541,7 +541,7 @@ mod tests {
         if names.iter().any(|n| std::fs::write(at(n), n).is_err()) {
             // (A Mac's disk takes text only.)
             std::fs::remove_dir_all(&dir).unwrap();
-            return eprintln!("this disk has no such names");
+            return eprintln!("this disk has no such names: skipped");
         }
         // Where two of them are one file, it is there once.
         let there: Vec<PathBuf> = names.iter().map(|n| at(n)).filter(|p| std::fs::read_dir(&dir).unwrap().any(|e| e.unwrap().path() == *p)).collect();

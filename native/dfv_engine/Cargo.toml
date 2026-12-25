@@ -63,6 +63,14 @@ filtra = "=0.1.1"
 filtra_types = "=0.1.1"
 skrifa = { version = "=0.50.0", default-features = false, features = ["std"] }
 
+# JPEG XR (P6-F12, PHASE6_DESIGN 5.3): read and written on every system, pure
+# Rust, no unsafe code of its own. fearless_simd is named only to hold it at
+# 1.3.0, the newest that is 14 days old (rule 0.6): jxr-native asks for 1.0 or
+# later. Licence: MIT or Apache-2.0, all of them.
+jxr-native = "=0.5.3"
+jxr-core = "=0.5.1"
+fearless_simd = "=1.3.0"
+
 # libjpeg-turbo 3.1.0 (P5-7, PHASE5_DESIGN 4.8 and 3.3): the JPEG kinds
 # zune-jpeg does not take (12- and 16-bit, lossless SOF3, arithmetic coding
 # SOF9 and SOF10), and JPEG pieces in a TIFF that libjpeg-turbo draws in its
@@ -101,6 +109,9 @@ features = [
     # is loaded on first use (LoadLibraryExW), never linked at start-up.
     "Win32_Graphics_Imaging",
     "Win32_System_Com",               # IStream, IWICStream's base
+    "Win32_System_Com_StructuredStorage", # what WIC's encoders are set up with (rare/jxr/wic.rs)
+    "Win32_System_Ole",               # the same
+    "Win32_System_Variant",           # the same
     "Win32_System_LibraryLoader",     # LoadLibraryExW, GetProcAddress
     # Windows' HEVC decoder (small/mf.rs, P5-2b): the interfaces only, and
     # mfplat.dll likewise loaded on first use.

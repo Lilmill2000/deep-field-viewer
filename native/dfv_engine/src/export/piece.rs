@@ -7,7 +7,11 @@
 //! plans) are asked for these rows and columns alone (`Calls::cut`). Only the
 //! writer sees another picture than it will: a lossy file of the piece is not
 //! the whole one's to the bit, and how long the whole one gets is a guess
-//! (`Job::sheet`).
+//! (`Sheets`).
+//!
+//! What the export saves on the rich road (`rich`: transparency, more than 8 bits)
+//! is saved so here too, by the same steps; the pixels that are looked at are what
+//! its writer was given as the viewer shows it, on white with 8 bits.
 
 use std::borrow::Cow;
 use std::io::Cursor;
@@ -20,8 +24,9 @@ use std::time::Instant;
 use super::details::Details;
 use super::extra::{jp2, Page, Pixels};
 use super::formats::check_memory;
-use super::geometry::{affine_into, axis_crop_pixels, is_level, pixels, resized_plan, turned_plan, AffineCall, ResizeCall, View};
+use super::geometry::{affine_into, axis_crop_pixels, is_level, pixels, resized_plan, turned_plan, AffineCall, CropBox, ResizeCall, View};
 use super::made::{Made, Maker, Whole};
+use super::rich::{self, Look};
 use super::parts::{Crop, Rows};
 use super::progress::Stage;
 use super::{cancelled, conversion, dirname, long_path, ms_since, resample_refused, steps, target, wait_for_load, written, Job, Refusal, Request, Road, Saved, Steps};
@@ -35,10 +40,15 @@ use crate::{messages, RAM_SHARE};
 /// What was written, and what of.
 #[derive(Debug)]
 pub struct Looked {
+    /// (`lost` and `phases.road` are the export's.)
     pub saved: Saved,
     /// The writer's pixels: `saved.width` x `saved.height`, packed RGB; none when
-    /// they are the picture's `own`, and no copy was wanted.
+    /// they are the picture's `own`, and no copy was wanted. (On the road `Rich` as
+    /// they are shown: up to a level from what a reader makes of the file.)
     pub pixels: Vec<u8>,
+    /// These are measured numbers, not the values of a screen, and what is read back
+    /// from the file is shown on a scale of its own (`rich::Look::measured`).
+    pub measured: bool,
     own: Option<Crop>,
     /// They are in sRGB now, and the picture's profile is not theirs.
     pub converted: bool,
@@ -83,15 +93,36 @@ pub fn save(store: &Store, frame: &Frame, req: &Request, piece: Option<Crop>, co
         let once = once(&job);
         let saved = job.finish(resampler)?;
         let whole = once + (saved.bytes as f64 - once).max(0.0) * times;
-        Ok(Looked { saved, pixels, own, converted: s.convert, whole })
+        Ok(Looked { saved, pixels, measured: false, own, converted: s.convert, whole })
+    };
+    // (As `export` and `save` go.)
+    let rich = |store: &Store, loaded: Option<&Frame>| {
+        let mut look = Look { piece, pixels: Vec::new(), measured: false };
+        let saved = rich::save(store, loaded.is_some(), req, out, cancel, Some(&mut look))?;
+        Some(saved.map(|saved| {
+            let (Look { pixels, measured, .. }, converted) = (look, saved.phases.colour_ms.is_some());
+            let whole = match piece {
+                Some(piece) => whole_rich(store, loaded, req, piece, &saved, out, cancel),
+                None => saved.bytes as f64,
+            };
+            Looked { saved, pixels, measured, own: None, converted, whole }
+        }))
     };
     if h.top == 0 {
         wait_for_load(store, cancel, Stage::NONE)?;
+        if store.status().warning().is_none() {
+            if let Some(looked) = rich(store, Some(frame)) {
+                return looked;
+            }
+        }
         return go(store, &Whole::Held(held(frame)), copy);
     }
     // Held reduced: its own pixels are in its file, as for a save (`reduced`).
     let budget = Budget { ram: req.ram.unwrap_or_else(ram_for_an_open), workers: req.threads.max(2) };
     let again = Arc::new(store.again_to_save(budget).map_err(Refusal::Load)?);
+    if let Some(looked) = rich(&again, None) {
+        return looked;
+    }
     let mut made = None;
     let read = again.by_parts(|fill| {
         let size = (h.width, h.height);
@@ -119,6 +150,33 @@ pub fn save(store: &Store, frame: &Frame, req: &Request, piece: Option<Crop>, co
             made
         }
     }
+}
+
+/// The bytes that the whole export's file will have, of which `saved` is a `piece`,
+/// about, on the rich road. How much more or less a pixel takes elsewhere is asked of
+/// the 8-bit picture on the screen (`frame`): what the other bits and the opacity
+/// take is much the same all over. Without that, or when it can't be told: by the
+/// area alone.
+fn whole_rich(store: &Store, frame: Option<&Frame>, req: &Request, piece: Crop, saved: &Saved, out: &Path, cancel: &AtomicI32) -> f64 {
+    let Ok(s) = steps(store.header(), req, out, req.ram, None) else { return saved.bytes as f64 };
+    // (With the details, as they are in this file.)
+    let once = once(&Job::new(store, req, out, &s, cancel));
+    let (all, some) = (s.out_w as f64 * s.out_h as f64, piece.2 as f64 * piece.3 as f64);
+    let each = (saved.bytes as f64 - once).max(1.0) / some;
+    let more = || {
+        let frame = frame.filter(|_| all > some && !is_plain(req.fmt.key))?;
+        let from = Whole::Held(held(frame));
+        let beside = dirname(&s.part);
+        let maker = Maker { threads: req.threads.max(1), linear: req.linear, cancel, room: f64::INFINITY, working: 0.0, beside: &beside };
+        let to_srgb = if s.convert { Some(conversion(s.icc, store.header().grey).ok()?) } else { None };
+        let pixels = MadeOf { maker, from: &from, to_srgb: to_srgb.as_ref() };
+        let calls = Calls::new(from.size(), &s, req.linear).ok()?;
+        let tile = |(x, y): (u32, u32), (dx, dy, w, h): Crop| Ok((Cow::from(pixels.made(&calls.cut((x + dx, y + dy, w, h)), (w, h), Stage::NONE)?), w as usize * 3));
+        let sheets = Sheets { s: &s, req, out, cancel, threads: req.threads.max(1), ppi: saved.ppi };
+        let (there, piece) = sheets.a_pixel((piece.2, piece.3), &|at| tile((0, 0), at), &|at| tile((piece.0, piece.1), at)).ok()??;
+        Some(there - piece)
+    };
+    once + (each + more().unwrap_or(0.0)).max(each / 20.0) * all
 }
 
 /// The bytes of the profile and the details in the file: those a longer file
@@ -180,16 +238,8 @@ impl Job<'_> {
         let beside = dirname(&s.part);
         // (The room has been asked for: nothing goes to a scratch file.)
         let maker = Maker { threads: req.threads.max(1), linear: req.linear, cancel, room: f64::INFINITY, working: 0.0, beside: &beside };
-        let made = |calls: &Calls, (w, h): (u32, u32), stage: Stage| -> Result<Vec<u8>, Refusal> {
-            let converts = to_srgb.as_ref().filter(|_| calls.makes_nothing());
-            let mut made = maker.called(from, calls, (w, h), converts, stage)?;
-            match to_srgb.as_ref().filter(|_| !calls.makes_nothing()) {
-                Some(to_srgb) => maker.convert(&mut made, w, to_srgb, stage)?,
-                None if cancelled(cancel) => return Err(Refusal::Cancelled),
-                None => {}
-            }
-            Ok(made)
-        };
+        let of = MadeOf { maker, from, to_srgb: to_srgb.as_ref() };
+        let made = |calls: &Calls, size: (u32, u32), stage: Stage| of.made(calls, size, stage);
         let all = Stage::all(req.progress.as_deref());
         let t = Instant::now();
         if !write {
@@ -202,44 +252,14 @@ impl Job<'_> {
         let view = own.unwrap_or(View { data: &pixels, stride: w as usize * 3, w, h });
         let whole = (s.out_w as f64 * s.out_h as f64) / (w as f64 * h as f64);
         // How much more, or less, a pixel of the whole export takes in the file than
-        // one of this piece: small tiles from all over the one, put together to a
-        // picture and written, against as many of the other. Beside the piece's own
-        // file, which takes longer.
+        // one of this piece. Beside the piece's own file, which takes longer.
         let there = |(x, y, ..): Crop| Ok((Cow::from(&view.data[y as usize * view.stride + x as usize * 3..]), view.stride));
         let anywhere = |tile: Crop| Ok((Cow::from(made(&calls.cut(tile), (tile.2, tile.3), Stage::NONE)?), tile.2 as usize * 3));
-        let (key, threads, ppi) = (req.fmt.key, self.threads, self.ppi);
-        let sheet = |size: (u32, u32), tiles: (u32, u32, u32), tile: Tile| {
-            // (Without the picture's details: they are no longer in the one than in the other.)
-            let details = Details { ppi, ..Details::default() };
-            let job = Job { part: target::part_path(out), threads, ..Job::with(details, req, out, s, cancel) };
-            job.sheet(size, tiles, tile)
-        };
-        let times = || {
-            let (mut times, (sheets, thin)) = (1.0, sheets(key));
-            for &(side, n) in sheets {
-                // (A picture too low for a square has it lower and longer.)
-                let down = n.min(h / side);
-                let across = (n * n).checked_div(down).map_or(0, |across| across.min(w / side));
-                if across == 0 {
-                    break;
-                }
-                let tiles = (side, across, down);
-                let (all, piece) = std::thread::scope(|threads| {
-                    let all = in_thread(threads, || sheet((s.out_w, s.out_h), tiles, &anywhere));
-                    let piece = sheet((w, h), tiles, &there)?;
-                    let all = all.and_then(|t| t.join().ok()).unwrap_or(Err(Refusal::Cancelled))?;
-                    Ok::<_, Refusal>((all, piece))
-                })?;
-                times = all / piece;
-                if all.min(piece) > thin * (across * down * side * side) as f64 {
-                    break;
-                }
-            }
-            Ok(times)
-        };
+        let sheets = Sheets { s, req, out, cancel, threads: self.threads, ppi: self.ppi };
+        let times = || Ok(sheets.a_pixel((w, h), &anywhere, &there)?.map_or(1.0, |(all, piece)| all / piece));
         // (Not where a file is as long as its pixels are many. And a picture that is
         // read from its file would be read all through for it.)
-        let guess = whole > 1.0 && matches!(from, Whole::Held(_)) && !is_plain(key);
+        let guess = whole > 1.0 && matches!(from, Whole::Held(_)) && !is_plain(req.fmt.key);
         let (made_beside, times) = std::thread::scope(|threads| {
             let times = guess.then(|| in_thread(threads, times)).flatten();
             let copy = own.filter(|_| copy).and_then(|_| in_thread(threads, || made(&cut, (w, h), Stage::NONE)));
@@ -302,8 +322,77 @@ impl Job<'_> {
     }
 }
 
+/// How long files of an export and of a piece of it get, told from small tiles from
+/// all over the one, put together to a picture and written, and as many of the other.
+struct Sheets<'a, 's> {
+    s: &'a Steps<'s>,
+    req: &'a Request,
+    out: &'a Path,
+    cancel: &'a AtomicI32,
+    threads: usize,
+    ppi: f64,
+}
+
+impl Sheets<'_, '_> {
+    /// The bytes that a pixel of all of it and one of a piece of `w` x `h` take; None:
+    /// that is too small to tell.
+    fn a_pixel(&self, (w, h): (u32, u32), anywhere: &(dyn Fn(Crop) -> Rgb<'static> + Sync), there: Tile) -> Result<Option<(f64, f64)>, Refusal> {
+        let &Sheets { s, req, out, cancel, threads, ppi } = self;
+        let sheet = |size: (u32, u32), tiles: (u32, u32, u32), tile: Tile| {
+            // (Without the picture's details: they are no longer in the one than in the other.)
+            let details = Details { ppi, ..Details::default() };
+            let job = Job { part: target::part_path(out), threads, ..Job::with(details, req, out, s, cancel) };
+            job.sheet(size, tiles, tile)
+        };
+        let (mut takes, (sheets, thin)) = (None, sheets(req.fmt.key));
+        for &(side, n) in sheets {
+            // (A picture too low for a square has it lower and longer.)
+            let down = n.min(h / side);
+            let across = (n * n).checked_div(down).map_or(0, |across| across.min(w / side));
+            if across == 0 {
+                break;
+            }
+            let tiles = (side, across, down);
+            let (all, piece) = std::thread::scope(|threads| {
+                let all = in_thread(threads, || sheet((s.out_w, s.out_h), tiles, anywhere));
+                let piece = sheet((w, h), tiles, there)?;
+                let all = all.and_then(|t| t.join().ok()).unwrap_or(Err(Refusal::Cancelled))?;
+                Ok::<_, Refusal>((all, piece))
+            })?;
+            let pixels = (across * down * side * side) as f64;
+            takes = Some((all / pixels, piece / pixels));
+            if all.min(piece) > thin * pixels {
+                break;
+            }
+        }
+        Ok(takes)
+    }
+}
+
+/// Where an export's 8-bit pixels come from.
+struct MadeOf<'a> {
+    maker: Maker<'a>,
+    from: &'a Whole<'a>,
+    to_srgb: Option<&'a crate::colour::ToSrgb>,
+}
+
+impl MadeOf<'_> {
+    /// `calls`' pixels, `w` x `h`, in the colours they are written in.
+    fn made(&self, calls: &Calls, (w, h): (u32, u32), stage: Stage) -> Result<Vec<u8>, Refusal> {
+        let converts = self.to_srgb.filter(|_| calls.makes_nothing());
+        let mut made = self.maker.called(self.from, calls, (w, h), converts, stage)?;
+        match self.to_srgb.filter(|_| !calls.makes_nothing()) {
+            Some(to_srgb) => self.maker.convert(&mut made, w, to_srgb, stage)?,
+            None if cancelled(self.maker.cancel) => return Err(Refusal::Cancelled),
+            None => {}
+        }
+        Ok(made)
+    }
+}
+
 /// The pixels of a tile of a picture, and how far a row is from the next.
-type Tile<'a, 't> = &'a dyn Fn(Crop) -> Result<(Cow<'t, [u8]>, usize), Refusal>;
+type Rgb<'t> = Result<(Cow<'t, [u8]>, usize), Refusal>;
+type Tile<'a, 't> = &'a dyn Fn(Crop) -> Rgb<'t>;
 
 type Beside<'s, T> = ScopedJoinHandle<'s, Result<T, Refusal>>;
 
@@ -317,7 +406,7 @@ fn is_plain(format: &str) -> bool {
     matches!(format, "bmp" | "ppm" | "pgm" | "pam" | "pfm" | "fits")
 }
 
-fn no_room(need: f64, free: u64) -> Error {
+pub(super) fn no_room(need: f64, free: u64) -> Error {
     let spare = free as f64 * RAM_SHARE;
     let [need, spare] = [need, spare].map(size_words);
     Error::too_big(format!("It takes about {need} of memory, but only {spare} can be spared right now."))
@@ -327,26 +416,35 @@ fn no_room(need: f64, free: u64) -> Error {
 /// smaller, that or `area` of the picture then turned or made bigger, or neither.
 /// (`Maker::resampled` makes all of them so.)
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Calls {
-    area: Crop,
-    resize: Option<ResizeCall>,
-    affine: Option<AffineCall>,
+pub(super) struct Calls {
+    pub area: Crop,
+    pub resize: Option<ResizeCall>,
+    pub affine: Option<AffineCall>,
 }
 
 impl Calls {
     fn new((sw, sh): (u32, u32), s: &Steps, linear: bool) -> Result<Calls, Refusal> {
-        let (out_w, out_h) = (s.out_w, s.out_h);
-        if !is_level(s.angle) {
-            let plan = turned_plan(sw, sh, s.b, s.angle, out_w, out_h, linear).map_err(Refusal::Words)?;
-            return Ok(Calls { area: (0, 0, sw, sh), resize: plan.resize, affine: Some(plan.affine) });
+        let out = (s.out_w, s.out_h);
+        match is_level(s.angle) {
+            true => Ok(Calls::level(axis_crop_pixels(s.b, sw, sh), out, linear)),
+            false => Calls::turned((sw, sh), s.b, s.angle, out, linear).map_err(Refusal::Words),
         }
-        let (x, y, w, h) = axis_crop_pixels(s.b, sw, sh);
+    }
+
+    /// The box `b`, turned by `angle`, of a picture `sw` x `sh`.
+    pub fn turned((sw, sh): (u32, u32), b: CropBox, angle: f64, (out_w, out_h): (u32, u32), linear: bool) -> Result<Calls, Error> {
+        let plan = turned_plan(sw, sh, b, angle, out_w, out_h, linear)?;
+        Ok(Calls { area: (0, 0, sw, sh), resize: plan.resize, affine: Some(plan.affine) })
+    }
+
+    /// This part of a picture.
+    pub fn level((x, y, w, h): Crop, (out_w, out_h): (u32, u32), linear: bool) -> Calls {
         let plan = resized_plan(w, h, out_w, out_h, linear);
         let resize = plan.resize.map(|call| {
             let [rx, ry, rw, rh] = call.region;
             ResizeCall { region: [x + rx, y + ry, rw, rh], ..call }
         });
-        Ok(Calls { area: (x, y, w, h), resize, affine: plan.affine })
+        Calls { area: (x, y, w, h), resize, affine: plan.affine }
     }
 
     /// The picture's own pixels.
@@ -363,7 +461,7 @@ impl Calls {
     }
 
     /// The same for the pixels of `piece` alone.
-    fn cut(&self, piece: Crop) -> Calls {
+    pub fn cut(&self, piece: Crop) -> Calls {
         let mut cut = *self;
         let mut wanted = piece;
         if let Some(call) = &mut cut.affine {

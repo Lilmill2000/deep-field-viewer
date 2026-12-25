@@ -78,7 +78,7 @@ mod window {
 
     use crate::mac::{self, Heard};
     use crate::mac_present::Layer;
-    use crate::mac_sys::{bytes, class, rect_of, send, string, CgRect, Id, Owned, Pool};
+    use crate::mac_sys::{bytes, class, is, rect_of, send, string, CgRect, Id, Owned, Pool};
     use crate::mac_text::{srgb, BGRX};
     use crate::render::{BackBuffer, Rect};
 
@@ -620,8 +620,8 @@ mod window {
                 let held = send!(e, c"keyEquivalentModifierMask"; usize) >> 16;
                 let how = [(c"isHidden", "hidden"), (c"isAlternate", "alternate")];
                 let how: Vec<&str> = how.iter().filter(|(s, _)| {
-                    let f: unsafe extern "C" fn(Id, Id) -> bool = std::mem::transmute(crate::mac_sys::objc_msgSend as unsafe extern "C" fn());
-                    f(e, crate::mac_sys::selector(s))
+                    let f: unsafe extern "C" fn(Id, Id) -> i8 = std::mem::transmute(crate::mac_sys::objc_msgSend as unsafe extern "C" fn());
+                    f(e, crate::mac_sys::selector(s)) != 0
                 }).map(|(_, n)| *n).collect();
                 all.push(format!("{} [{} {held:x} {how:?}]", words(send!(e, c"title"; Id)), words(send!(e, c"keyEquivalent"; Id))));
             }
@@ -640,7 +640,7 @@ mod window {
             struct Point(f64, f64);
             let e = send!(class(c"NSEvent"), c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:",
                 KEY_DOWN => usize, Point(zero[0], zero[1]) => Point, COMMAND => usize, 0.0 => f64, 0 => isize, null_mut() => Id, s.id() => Id, s.id() => Id, false => bool, 0 => u16; Id);
-            send!(bar, c"performKeyEquivalent:", e => Id; bool)
+            is!(bar, c"performKeyEquivalent:", e => Id)
         };
         assert!(press("o") && press("s"));
         assert_eq!(heard(), [Heard::Open, Heard::SaveAs]);
@@ -666,7 +666,7 @@ mod window {
         println!("FINDER {odd:?} has a path as text: {}", !send!(url.id(), c"path"; Id).is_null());
         send!(urls, c"addObject:", url.id() => Id; ());
         let nothing = send!(class(c"NSURL"), c"URLWithString:", string("file:").unwrap().id() => Id; Id);
-        println!("FINDER an address that names nothing: there is one {}, of a file {}", !nothing.is_null(), send!(nothing, c"isFileURL"; bool));
+        println!("FINDER an address that names nothing: there is one {}, of a file {}", !nothing.is_null(), is!(nothing, c"isFileURL"));
         if !nothing.is_null() {
             send!(urls, c"addObject:", nothing => Id; ());
         }
@@ -687,7 +687,7 @@ mod window {
         // SAFETY: AppKit on the main thread, with its own classes.
         unsafe {
             let app = send!(class(c"NSApplication"), c"sharedApplication"; Id);
-            send!(app, c"setActivationPolicy:", 0 => isize; bool);
+            send!(app, c"setActivationPolicy:", 0 => isize; i8);
             // (Each for itself: what one finds wrong mustn't hide what the next measures.)
             let parts: [&dyn Fn(); 3] = [&|| menus(app), &|| how_long(), &|| on_the_screen(&folder)];
             let well = parts.map(|part| std::panic::catch_unwind(std::panic::AssertUnwindSafe(part)).is_ok());

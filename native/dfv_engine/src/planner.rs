@@ -1,7 +1,6 @@
 //! The planners, in Python's order, and the choice of the error when every
-//! one fails (design §4.6; imaging.py:760-812).
-//!
-//! Phase 1's order, with the slots still to come marked:
+//! one fails (design §4.6; imaging.py:760-812). A file is opened by one of
+//! them, or refused in words that are final (P5-9):
 //! 1. `plan_tiff`: `tiff::plan_tiff`
 //! 2. `plan_png_slabs`: `png::plan_png_slabs`
 //! 3. `plan_fits`: `fits::plan_fits`
@@ -11,9 +10,9 @@
 //!    without restart markers): `jpeg::whole::plan_whole`
 //! 7. GIF and WebP as libvips reads them: `small::vips::plan_vips`; SVG: `svg::plan`
 //! 8. the array readers: `small::plan_array`, `avif::plan`, the PNG module for APNG and
-//!    `rare::plan` (run first for their kinds, as in Python; the kinds not
-//!    ported yet give needs_fallback). The kinds this version drops
-//!    (PHASE5_DESIGN 4.10) get the dropped-kind message before any of these.
+//!    `rare::plan` (run first for their kinds, as in Python). The kinds this
+//!    version drops (PHASE5_DESIGN 4.10) get the dropped-kind message before
+//!    any of these.
 
 use std::path::Path;
 
@@ -40,21 +39,19 @@ pub(crate) type Planner<'a> = Box<dyn FnOnce() -> Result<Option<Planned>, Error>
 
 /// Kinds Python reads with its array readers before any planner: those in
 /// `formats.READERS` that are not in `_VIPS_KINDS` and not `tiff`
-/// (imaging.py:766-769; formats.py:1258-1268). Those readers come in
-/// 1.6/1.7; until then these kinds get `needs_fallback` without a planner
-/// run (so `plan_tiff` never shows a camera RAW's small preview as the photo).
+/// (imaging.py:766-769; formats.py:1258-1268). No other planner sees them
+/// (so `plan_tiff` never shows a camera RAW's small preview as the photo).
 pub fn array_first(kind: Kind) -> bool {
     !matches!(kind, Kind::Png | Kind::Jpeg | Kind::Gif | Kind::Webp | Kind::Tiff | Kind::Fits | Kind::Svg)
 }
 
-/// The error when no planner applied and none failed: `_unreadable(kind)`,
-/// left for the fallback readers of 1.7 (design §4.3, §4.6, Appendix B.4).
+/// The error when no planner applied and none failed: `_unreadable(kind)`.
 pub(crate) fn nothing_applied(kind: Option<Kind>) -> Error {
     let reason = match kind {
         None | Some(Kind::RawMaybe) => messages::NOT_A_PICTURE.to_string(),
         Some(k) => messages::unreadable_kind(k.display_name()),
     };
-    Error::unreadable(reason, Vec::<String>::new()).fallback()
+    Error::unreadable(reason, Vec::<String>::new()).final_()
 }
 
 /// Run the planners for a file of `kind` (what `identify` said).
@@ -86,9 +83,7 @@ fn plan_whole(path: &Path, kind: Kind, budget: Budget) -> Result<Planned, Error>
     }
     if array_first(kind) {
         // Python's array readers come first for these (imaging.py:766-769).
-        // Where the port reads the kind, its picture or its refusal stands:
-        // a refusal is needs_fallback, as Python would go on to Pillow and
-        // libvips.
+        // The picture or the refusal of the kind's own readers stands.
         if small::reads(kind) {
             if let Some(planned) = small::plan_array(path, kind, budget)? {
                 return Ok(planned);
@@ -142,13 +137,7 @@ pub(crate) fn choose(kind: Kind, problems: Vec<Error>) -> Error {
     if problems.is_empty() {
         return nothing_applied(Some(kind));
     }
-    // Phase 1: a problem left for a later reader is reported as such, before
-    // either rule below (a 16-bit TIFF is "not yet", not "damaged").
-    if let Some(e) = problems.iter().find(|p| p.needs_fallback) {
-        return e.clone();
-    }
     let first = |k: ErrorKind| problems.iter().find(|p| p.kind == k);
-    // No libvips lines to put in front in Phase 1 (1.7 adds them here).
     let error = first(ErrorKind::TooBig)
         .or_else(|| first(ErrorKind::Unreadable))
         .or_else(|| {
@@ -243,14 +232,10 @@ mod tests {
         assert_eq!(pick(vec![os.clone(), i.clone(), v.clone(), d.clone()]).reason, "value");
         assert_eq!(pick(vec![os.clone(), d.clone()]).reason, "damaged");
         assert_eq!(pick(vec![i.clone(), os.clone()]).reason, "internal");
-        // Phase 1: needs_fallback first, whatever else there is.
-        let later = err(ErrorKind::Os, "later").fallback();
-        let e = pick(vec![t.clone(), later.clone(), u.clone()]);
-        assert_eq!((e.reason.as_str(), e.needs_fallback), ("later", true));
         // Nothing applied, nothing failed.
         let e = pick(vec![]);
         assert_eq!(e.reason, messages::unreadable_kind(Some("JPEG")));
-        assert!(e.needs_fallback);
+        assert!(e.final_);
     }
 
     #[test]
@@ -264,9 +249,8 @@ mod tests {
         assert!(!e.reason.contains("What the reader said"));
         let long = "x".repeat(200);
         assert_eq!(choose(Kind::Tiff, vec![err(ErrorKind::Value, &long)]).reason, messages::tiff_cant_open(&"x".repeat(160)));
-        // TooBig is kept, and so is a problem left for later.
+        // TooBig is kept.
         assert_eq!(choose(Kind::Tiff, vec![err(ErrorKind::TooBig, "big")]).reason, "big");
-        assert_eq!(choose(Kind::Tiff, vec![err(ErrorKind::Value, "16-bit").fallback()]).reason, "16-bit");
     }
 
     #[test]
@@ -278,36 +262,21 @@ mod tests {
         ];
         for k in first {
             assert!(array_first(k), "{k:?}");
-            // The file does not exist: no planner reads it. The array readers
-            // ported (`small::reads`) give the mapping's own error, final
-            // (PHASE5_DESIGN 6.1 row 5, P5-6); the rest leave it for later.
+            // The file does not exist: no planner reads it, and the array
+            // readers give the mapping's own error, final (PHASE5_DESIGN 6.1
+            // row 5, P5-6).
             let e = plan(Path::new("no such file at all.xyz"), Some(k), Budget { ram: 1 << 30, workers: 2 }).err().unwrap();
             if k.dropped() {
                 // PHASE5_DESIGN 4.10 (P5-8): said before any reader is tried
                 let name = k.display_name().unwrap();
-                if k == Kind::JpegXr {
-                    // (Windows reads it: the words name the system that doesn't.)
-                    assert!(e.reason.contains(messages::DROPPED_WORDS) && e.reason.contains("JPEG XR pictures on "), "{e:?}");
-                } else {
-                    assert_eq!(e.reason, messages::dropped_kind(name, name), "{k:?}");
-                }
-                assert!(!e.needs_fallback && e.final_, "{k:?}: {e:?}");
+                assert_eq!(e.reason, messages::dropped_kind(name, name), "{k:?}");
+                assert!(e.final_, "{k:?}: {e:?}");
                 continue;
             }
-            if small::reads(k) || rare::reads(k) || k == Kind::Avif {
-                assert!(!e.needs_fallback && e.final_, "{k:?}: {e:?}");
-                assert_eq!(e.kind, ErrorKind::FileNotFound, "{k:?}");
-                continue;
-            }
-            if k == Kind::Apng {
-                // the PNG module's (P5-8)
-                assert_eq!(e.kind, ErrorKind::FileNotFound, "{k:?}");
-                continue;
-            }
-            assert!(e.needs_fallback, "{k:?}");
-            assert_eq!(e.kind, ErrorKind::Unreadable);
-            let want = if k == Kind::RawMaybe { messages::NOT_A_PICTURE.to_string() } else { messages::unreadable_kind(k.display_name()) };
-            assert_eq!(e.reason, want, "{k:?}");
+            // (APNG: the PNG module's, P5-8.)
+            assert!(small::reads(k) || rare::reads(k) || k == Kind::Avif || k == Kind::Apng, "{k:?} has a reader");
+            assert_eq!(e.kind, ErrorKind::FileNotFound, "{k:?}");
+            assert!(e.final_ || k == Kind::Apng, "{k:?}: {e:?}");
         }
         for k in [Kind::Png, Kind::Jpeg, Kind::Gif, Kind::Webp, Kind::Tiff, Kind::Fits, Kind::Svg] {
             assert!(!array_first(k), "{k:?}");
@@ -316,7 +285,7 @@ mod tests {
         for k in Kind::ALL.into_iter().filter(|k| k.dropped()) {
             let e = plan(Path::new("no such file at all.xyz"), Some(k), Budget { ram: 1 << 30, workers: 2 }).err().unwrap();
             assert!(e.reason.contains(messages::DROPPED_WORDS), "{k:?}: {e:?}");
-            assert!(e.final_ && !e.needs_fallback, "{k:?}");
+            assert!(e.final_, "{k:?}");
         }
     }
 }

@@ -3,11 +3,10 @@
 //!
 //! 1. A format whose writer isn't built gives exit 3 before anything is opened
 //!    (A.3 row 1); a switch that the format has no use for, exit 2.
-//! 2. `Store::open_to_save`: an error is `Can't open {name}:` (exit 1), or "not
-//!    yet" when the engine leaves the picture to a fallback (exit 3).
+//! 2. `Store::open_to_save`: an error is `Can't open {name}:` (exit 1).
 //! 3. `dfv_engine::export::save` does the rest: which writers there are, which
 //!    way the pixels take to them and what a format can't hold are its business.
-//! 4. A load error is `Couldn't read {name}:` (exit 1, or 3 likewise).
+//! 4. A load error is `Couldn't read {name}:` (exit 1).
 //! 5. Saved: the success line on stdout, the notes on stderr. A refusal is
 //!    `Couldn't save {name}:` + `plain_words(e, Save)` (exit 1), "not yet"
 //!    (exit 3), or cancelled (exit 4).
@@ -51,6 +50,7 @@ fn request(c: &Convert, fmt: &'static formats::SaveFormat, threads: usize, many:
         overlap: !c.testing.no_overlap,
         dump_pixels: c.testing.dump_pixels.as_ref().map(PathBuf::from),
         folder_tried: many.as_ref().is_some_and(|m| m.folder_tried),
+        all_or_none: many.as_ref().is_some_and(|m| m.beside),
         part: many.map(|m| m.part),
         eight_bits: c.eight_bits,
         remove: Remove { location: c.remove.location, all: c.remove.all },
@@ -80,7 +80,6 @@ fn anew(store: Store, input: &Path, budget: Budget, req: &mut Request) -> Result
 fn not_yet_words(n: &NotYet) -> String {
     match n {
         NotYet::Format(name) => words::not_yet_format(name),
-        NotYet::Colour { profile } => words::not_yet_colour(profile.as_deref()),
     }
 }
 
@@ -93,6 +92,8 @@ pub struct OneOfMany {
     /// Others are converted beside it: if it is too big for the memory it was
     /// given, it is to be tried again with all there is.
     pub beside: bool,
+    /// `How::cpus`.
+    pub cpus: usize,
 }
 
 /// How the conversion of one picture went.
@@ -216,7 +217,7 @@ pub fn convert(
     }
     let fmt = formats::save(c.format).expect("`refused` looked it up");
     let alone = many.is_none();
-    let beside = many.as_ref().is_some_and(|m| m.beside);
+    let (beside, cpus) = many.as_ref().map_or((false, 0), |m| (m.beside, m.cpus));
     let mut req = Request { progress, ..request(c, fmt, budget.workers, many) };
     trace.set("threads", req.threads.to_string());
     if cancel_asked() {
@@ -225,7 +226,7 @@ pub fn convert(
 
     // 2. Open.
     let t0 = Instant::now();
-    let opened = opened.map_or_else(|| Store::open_to_save(&input, budget, opening(c)), Ok);
+    let opened = opened.map_or_else(|| Store::open_to_save(&input, budget, How { cpus, ..opening(c) }), Ok);
     let store = match opened.and_then(|store| anew(store, &input, budget, &mut req)) {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -297,6 +298,7 @@ pub fn convert(
                 Road::Scratch => "scratch",
                 Road::Parts => "parts",
                 Road::AsItIs => "as it is",
+                Road::Rich => "rich",
             };
             trace.set("road", json::str(road));
             trace.set("resampler", json::opt_str(saved.resampler));

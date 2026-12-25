@@ -127,7 +127,7 @@ fn two_to(e: u8) -> f32 {
 }
 
 /// rgbe2float, in float32.
-fn to_float(p: [u8; 4], out: &mut [f32]) {
+pub(super) fn to_float(p: [u8; 4], out: &mut [f32]) {
     if p[3] == 0 {
         out[..3].fill(0.0);
         return;

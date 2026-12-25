@@ -6,19 +6,29 @@
 //! its `.part` name and its removal after a failure are `save`'s business, so
 //! a test can write to memory.
 
+mod bits;
 pub mod bmp;
+mod dds;
+mod exr;
 pub mod fits;
 pub mod gif;
+mod hdr;
 pub mod heic;
+mod icns;
 pub mod ico;
 pub mod jp2;
 pub mod jxr;
 pub mod more;
+mod pcx;
 pub mod pdf;
 pub mod pnm;
+mod psd;
 pub mod qoi;
 pub mod quant;
+mod runs;
+mod sgi;
 pub mod tga;
+mod xpm;
 
 use std::fs::File;
 use std::io::{self, BufWriter, Seek, Write};
@@ -106,7 +116,7 @@ pub enum Alpha {
     Yes,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Colours {
     All,
     /// 256 of them, chosen for the picture.
@@ -174,7 +184,7 @@ pub static TABLE: [Row; 32] = [
     own("jxl", Keeps { bits: 16, meta: true, ..RGBA }),
     own("avif", Keeps { bits: 10, meta: true, ppi: true, ..RGBA }),
     row("jp2", jp2::READY, jp2::write, Keeps { bits: 16, meta: true, ppi: true, ..RGBA }),
-    row("jxr", jxr::READY, jxr::write, PLAIN),
+    row("jxr", jxr::READY, jxr::write, Keeps { bits: 32, meta: true, ppi: true, ..RGBA }),
     row(
         "gif",
         gif::READY,
@@ -194,11 +204,11 @@ pub static TABLE: [Row; 32] = [
     row("pfm", pnm::READY, pnm::pfm, Keeps { bits: 32, ..PLAIN }),
     row("exr", more::READY.exr, more::exr, Keeps { bits: 32, ..RGBA }),
     row("hdr", more::READY.hdr, more::hdr, Keeps { bits: 32, ..PLAIN }),
-    row("psd", more::READY.psd, more::psd, Keeps { bits: 16, ..RGBA }),
+    row("psd", more::READY.psd, more::psd, Keeps { bits: 16, meta: true, ppi: true, ..RGBA }),
     row("dds", more::READY.dds, more::dds, RGBA),
-    row("icns", more::READY.icns, more::icns, RGBA),
-    row("cur", more::READY.cur, more::cur, RGBA),
-    row("pcx", more::READY.pcx, more::pcx, PLAIN),
+    row("icns", more::READY.icns, more::icns, Keeps { square: Some(1024), ..RGBA }),
+    row("cur", more::READY.cur, more::cur, Keeps { square: Some(ico::SIZES[0] as u32), ..RGBA }),
+    row("pcx", more::READY.pcx, more::pcx, Keeps { ppi: true, ..PLAIN }),
     row("sgi", more::READY.sgi, more::sgi, RGBA),
     row("wbmp", more::READY.wbmp, more::wbmp, Keeps { colours: Colours::BlackAndWhite, ..PLAIN }),
     row("xbm", more::READY.xbm, more::xbm, Keeps { colours: Colours::BlackAndWhite, ..PLAIN }),
@@ -213,18 +223,23 @@ pub static MORE: [SaveFormat; 16] = [
     formats::row("pgm", "PGM (grey, uncompressed)", ".pgm", "array"),
     formats::row("pam", "PAM (uncompressed)", ".pam", "array"),
     formats::row("pfm", "PFM (float)", ".pfm", "array"),
-    formats::row("exr", "OpenEXR (float)", ".exr", "array"),
-    formats::row("hdr", "Radiance HDR", ".hdr", "array"),
-    SaveFormat { max_side: 30_000, ..formats::row("psd", "Photoshop (one layer)", ".psd", "array") },
-    formats::row("dds", "DDS (uncompressed)", ".dds", "array"),
-    formats::row("icns", "ICNS (Apple icon)", ".icns", "array"),
-    formats::row("cur", "CUR (Windows pointer)", ".cur", "array"),
+    SaveFormat { note: "Linear light, for compositing and 3D software.", ..formats::row("exr", "OpenEXR (float)", ".exr", "array") },
+    SaveFormat { note: "Linear light, for lighting 3D scenes.", ..formats::row("hdr", "Radiance HDR", ".hdr", "array") },
+    SaveFormat {
+        max_side: 30_000,
+        icc: true,
+        note: "Opens in Photoshop. At most 30,000 px a side.",
+        ..formats::row("psd", "Photoshop (one layer)", ".psd", "array")
+    },
+    SaveFormat { note: "Textures for games and 3D software.", ..formats::row("dds", "DDS (uncompressed)", ".dds", "array") },
+    SaveFormat { icc: true, note: "Fitted onto square icons of 16 to 1,024 px.", ..formats::row("icns", "ICNS (Apple icon)", ".icns", "array") },
+    SaveFormat { note: "Shrunk onto a square 256 px pointer.", ..formats::row("cur", "CUR (Windows pointer)", ".cur", "array") },
     // (The bytes of a row, an even number, are held in 16 bits.)
-    SaveFormat { max_side: 65_534, ..formats::row("pcx", "PCX", ".pcx", "array") },
-    SaveFormat { max_side: 65_535, ..formats::row("sgi", "SGI", ".sgi", "array") },
-    formats::row("wbmp", "WBMP (black and white)", ".wbmp", "array"),
-    formats::row("xbm", "XBM (black and white)", ".xbm", "array"),
-    formats::row("xpm", "XPM (256 colours)", ".xpm", "array"),
+    SaveFormat { max_side: 65_534, note: "For very old software.", ..formats::row("pcx", "PCX", ".pcx", "array") },
+    SaveFormat { max_side: 65_535, note: "For old graphics workstations.", ..formats::row("sgi", "SGI", ".sgi", "array") },
+    SaveFormat { note: "Black and white dots only.", ..formats::row("wbmp", "WBMP (black and white)", ".wbmp", "array") },
+    SaveFormat { note: "Black and white dots only.", ..formats::row("xbm", "XBM (black and white)", ".xbm", "array") },
+    SaveFormat { note: "Only 256 colours: photos will show banding.", ..formats::row("xpm", "XPM (256 colours)", ".xpm", "array") },
     SaveFormat { max_side: 65_535, ..formats::row("jls", "JPEG-LS (lossless)", ".jls", "array") },
 ];
 
@@ -251,6 +266,13 @@ pub(super) fn more(wanted: impl Fn(&SaveFormat) -> bool) -> Option<&'static Save
 /// The table's row for a save key.
 pub fn of(key: &str) -> Option<&'static Row> {
     TABLE.iter().find(|r| r.key == key)
+}
+
+/// The side of the largest icon in a file made of a picture of `w` x `h`
+/// pixels; None: the format has no icons.
+pub fn icon_side(key: &str, w: u32, h: u32) -> Option<u32> {
+    let side = w.max(h).min(of(key)?.keeps.square?);
+    Some(if key == "icns" { icns::largest(side) } else { side })
 }
 
 /// Whether pictures can be saved in this format now.

@@ -115,7 +115,7 @@ impl Desktop {
         let mut daemon = match start.spawn() {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("skipped: no dbus-daemon here ({e})");
+                eprintln!("no dbus-daemon here ({e}): skipped");
                 return None;
             }
         };

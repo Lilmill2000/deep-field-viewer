@@ -71,8 +71,6 @@ const AFTER_FIRST: u32 = WM_APP + 4;
 const BANDS: u32 = WM_APP + 5;
 const PREVIEW: u32 = WM_APP + 6;
 const HIT: u32 = WM_APP + 7;
-/// wParam: `what`, lParam: the exit code.
-const HANDOFF: u32 = WM_APP + 8;
 const FIRST: u32 = WM_APP + 9;
 const ACTIVATE: u32 = WM_APP + 10;
 const REGION: u32 = WM_APP + 11;
@@ -91,7 +89,6 @@ fn raw(msg: Msg) -> (u32, WPARAM, LPARAM) {
         Msg::Bands => (BANDS, 0, 0),
         Msg::Preview => (PREVIEW, 0, 0),
         Msg::Hit => (HIT, 0, 0),
-        Msg::Handoff { what, code } => (HANDOFF, what, code as isize),
         Msg::First => (FIRST, 0, 0),
         Msg::Activate => (ACTIVATE, 0, 0),
         Msg::Region => (REGION, 0, 0),
@@ -112,7 +109,6 @@ pub fn msg_of(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<Msg> {
         BANDS => Msg::Bands,
         PREVIEW => Msg::Preview,
         HIT => Msg::Hit,
-        HANDOFF => Msg::Handoff { what: wp.0, code: lp.0 as u32 },
         FIRST => Msg::First,
         ACTIVATE => Msg::Activate,
         REGION => Msg::Region,
@@ -963,8 +959,6 @@ mod tests {
             (Msg::Bands, 5, 0, 0),
             (Msg::Preview, 6, 0, 0),
             (Msg::Hit, 7, 0, 0),
-            // (An exit code with its top bit set, as a crashed child's.)
-            (Msg::Handoff { what: 7 << 2 | 2, code: 0xC000_0005 }, 8, 30, 0xC000_0005),
             (Msg::First, 9, 0, 0),
             (Msg::Activate, 10, 0, 0),
             (Msg::Region, 11, 0, 0),

@@ -19,10 +19,13 @@
 //!
 //! Orientation is IFD0's tag 0x112 (values outside 1..8 count as 1). The
 //! JPEG's own EXIF turn, if it names one, goes before it (`RawPreview::turn`,
-//! `Store::open_preview`).
+//! `Store::open_preview`). So with its colours: a camera set to Adobe RGB makes
+//! the preview in it, and says so in the RAW's EXIF (`colour::adobe_rgb`); a
+//! DNG's preview has a tag of its own for that, and is in sRGB without it.
 
 use std::path::Path;
 
+use crate::colour::adobe_rgb;
 use crate::error::Error;
 use crate::jpeg::segments::read_header;
 use crate::mapped::Mapped;
@@ -41,6 +44,8 @@ pub struct RawPreview {
     pub orientation: u8,
     /// Where it was found: 0 IFD0, 1 IFD1, 10 + k SubIFD k.
     pub ifd: u8,
+    /// Whether the RAW says that it is in Adobe RGB. None: it doesn't say.
+    pub adobe_rgb: Option<bool>,
 }
 
 impl RawPreview {
@@ -59,6 +64,10 @@ impl RawPreview {
 
 /// At most this many SubIFDs are looked at.
 const MAX_SUBIFDS: usize = 16;
+/// DNG's PreviewColorSpace: 1 grey, 2 sRGB, 3 Adobe RGB, 4 ProPhoto RGB; 0 unknown.
+/// None is as good as sRGB: a converter's preview beside the camera's EXIF.
+const PREVIEW_COLOR_SPACE: u16 = 0xC71A;
+const DNG_VERSION: u16 = 0xC612;
 
 /// The largest embedded JPEG of `path`, or None when it is not a TIFF-based
 /// RAW with one. Errors only when the file can't be opened or read.
@@ -76,11 +85,13 @@ pub fn find_in(data: &[u8]) -> Option<RawPreview> {
         Ok(Numbers::Whole(v)) => v.first().copied().filter(|o| (1..=8).contains(o)).unwrap_or(1) as u8,
         _ => 1,
     };
+    let unsaid = ifd0.has(DNG_VERSION).then_some(false);
     let mut best: Option<RawPreview> = None;
     let mut consider = |ifd: &Ifd, at: u8| {
         for (offset, len) in candidates(src, ifd) {
             if let Some((width, height)) = jpeg_size(data, offset, len) {
-                let c = RawPreview { offset, len, width, height, orientation, ifd: at };
+                let adobe_rgb = first_number(src, ifd, PREVIEW_COLOR_SPACE).map_or(unsaid, |v| (v[0] != 0).then_some(v[0] == 3));
+                let c = RawPreview { offset, len, width, height, orientation, ifd: at, adobe_rgb };
                 let key = |p: &RawPreview| (p.width as u64 * p.height as u64, p.len);
                 if best.as_ref().is_none_or(|b| key(&c) > key(b)) {
                     best = Some(c);
@@ -101,7 +112,7 @@ pub fn find_in(data: &[u8]) -> Option<RawPreview> {
             consider(&ifd1, 1);
         }
     }
-    best
+    best.map(|p| RawPreview { adobe_rgb: p.adobe_rgb.or_else(|| adobe_rgb::said_in(src, &ifd0)), ..p })
 }
 
 fn ifd_at(src: &dyn Source, lay: Layout, offset: u64) -> Option<Ifd> {

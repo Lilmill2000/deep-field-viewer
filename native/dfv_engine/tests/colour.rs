@@ -8,9 +8,9 @@
 //!   `profile_is_srgb` and `needs_srgb` for a colour and a grey picture
 //!   exactly as Python, and the conversion within 2 levels of LittleCMS (the
 //!   window) and of libvips (export and the preview) on 44,000 probe colours.
-//! - About 3,600 broken and odd variants: where the engine answers, the
-//!   answer is Python's (name, `needs_srgb`, and the conversion within 2 of
-//!   LittleCMS); where it cannot be sure, it says needs_fallback.
+//! - About 3,600 broken and odd variants: each has an answer, and what is
+//!   converted is within 2 levels of LittleCMS; one there is no way from is
+//!   left alone, and so is its picture (P5-9).
 //! - CMYK numbers with every kind of profile a CMYK picture may carry, as
 //!   libvips brings them to sRGB (within 1 level: `fixture::INKS`), and
 //!   whether it logs a line of the profile.
@@ -22,7 +22,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicI32;
@@ -31,6 +31,7 @@ use common::fixture::{self, INKS};
 use common::{sha256, Json, Parser};
 use dfv_engine::colour::cmyk::Inks;
 use dfv_engine::colour::{self, ToSrgb};
+use dfv_engine::{How, Store};
 
 /// SPEED_PLAN 1.8: within 2 levels of today's output.
 const TOLERANCE: u8 = 2;
@@ -38,6 +39,9 @@ const TOLERANCE: u8 = 2;
 /// The fixture profiles LittleCMS opens but can't convert from: a table it
 /// can't read, and none that a relative colorimetric transform can use.
 const UNREADABLE: [&str; 2] = ["tab_unreadable", "tab_a2b2_only"];
+
+/// Profiles whose tables are noise, or no colours: the picture is shown as it is.
+const WILD: [&str; 4] = ["tab_mab_b_only", "tab_noise8", "tab_noise16", "tab_noise_float"];
 
 fn dir() -> PathBuf {
     fixture::dir().join("colour")
@@ -94,6 +98,9 @@ fn every_profile_as_python() {
     let mut off: Vec<String> = Vec::new();
     println!("{:18} {:>10} {:>10} {:>10} {:>10}", "profile", "vs lcms", "vs vips", "grey lcms", "grey vips");
     for (key, p) in profiles {
+        if fixture::windows_own(&dir().join(p.at("file").str().unwrap())) {
+            continue;
+        }
         let icc = read(p.at("file").str().unwrap());
         assert_eq!(p.at("file_sha256").str(), Some(sha256(&icc).as_str()), "{key}: changed since make.py");
         assert_eq!(colour::profile_name(Some(&icc)).unwrap().as_deref(), p.at("name").str(), "{key}: name");
@@ -102,15 +109,18 @@ fn every_profile_as_python() {
             // Python fails on these (`imaging.needs_srgb` says yes, then both
             // LittleCMS and libvips refuse): never converted here either.
             assert!(p.get("lcms").is_none(), "{key}: Python converts it");
-            assert!(colour::plan(Some(&icc), false).unwrap_err().needs_fallback, "{key}");
-            println!("{key:18} {:>10}", "refused");
+            assert!(colour::plan(Some(&icc), false).unwrap().is_none(), "{key}");
+            println!("{key:18} {:>10}", "left alone");
             continue;
         }
         assert_eq!(colour::profile_is_srgb(&icc).unwrap(), flag(p, "is_srgb"), "{key}: profile_is_srgb");
         let mut cells = [String::from("-"), "-".into(), "-".into(), "-".into()];
         for (grey, want) in [(false, flag(p, "needs_colour")), (true, flag(p, "needs_grey"))] {
-            let plan = colour::plan(Some(&icc), grey).unwrap_or_else(|err| panic!("{key} grey={grey}: {err}"));
+            // (As LittleCMS has it, whatever it is.)
+            let plan = colour::way(Some(&icc), grey).unwrap_or_else(|err| panic!("{key} grey={grey}: {err}"));
             assert_eq!(plan.is_some(), want, "{key} grey={grey}: needs_srgb");
+            let shown = colour::plan(Some(&icc), grey).unwrap();
+            assert_eq!(shown.is_some(), want && !WILD.contains(&key.as_str()), "{key} grey={grey}: shown by it");
             let Some(t) = plan else { continue };
             assert_eq!(t.grey(), grey && p.at("space").str() == Some("GRAY"), "{key}");
             let (input, files, at) = if t.grey() {
@@ -119,12 +129,15 @@ fn every_profile_as_python() {
                 (&probe, ["lcms", "vips"], 0)
             } else {
                 // An RGB profile on a grey picture converts as on a colour one.
-                assert_eq!(converted(&t, &probe), converted(&colour::plan(Some(&icc), false).unwrap().unwrap(), &probe));
+                assert_eq!(converted(&t, &probe), converted(&colour::way(Some(&icc), false).unwrap().unwrap(), &probe));
                 continue;
             };
-            let saved = colour::plan_saving(Some(&icc), grey).unwrap().unwrap();
+            let saved = colour::plan_saving(Some(&icc), grey).unwrap();
+            assert_eq!(saved.is_some(), shown.is_some(), "{key} grey={grey}: saved by it");
             for (k, file) in files.iter().enumerate() {
-                let got = converted(if k == 0 { &t } else { &saved }, input);
+                // (A wild one is saved as it is: nothing to hold against libvips.)
+                let Some(way) = (if k == 0 { Some(&t) } else { saved.as_ref() }) else { continue };
+                let got = converted(way, input);
                 let want = read(p.at(file).str().unwrap_or_else(|| panic!("{key}: no {file}")));
                 let d = most(&got, &want);
                 cells[at + k] = d.to_string();
@@ -141,20 +154,22 @@ fn every_profile_as_python() {
 /// What `check_variants` counted.
 #[derive(Default)]
 struct Tally {
-    answered: usize,
-    later: usize,
     names: usize,
-    names_later: usize,
+    /// Profiles named another way than Python has it.
+    named: BTreeSet<String>,
     converts: usize,
     /// The most levels from LittleCMS.
     worst: u8,
-    /// Per Python answer: [answered, left for later].
+    /// Per Python answer: how many the engine converts, and leaves alone.
     by_python: BTreeMap<&'static str, [usize; 2]>,
-    later_why: BTreeMap<String, usize>,
+    /// Profiles Python converts from and the engine doesn't.
+    unconverted: BTreeSet<String>,
+    /// Those that would paint wild colours, here as in Python: not used.
+    wild: BTreeSet<String>,
     wrong: Vec<String>,
 }
 
-/// Every answer the engine gives on `list`, against Python's.
+/// What the engine makes of `list`, against Python.
 fn check_variants(list: &[Json], blob: &[u8], short: &[u8], greys: &[u8]) -> Tally {
     let mut n = Tally::default();
     macro_rules! check {
@@ -176,76 +191,61 @@ fn check_variants(list: &[Json], blob: &[u8], short: &[u8], greys: &[u8]) -> Tal
         if !icc.is_empty() {
             check!(colour::lcms_opens(icc) == (py_name != Some("unreadable profile")), "{label}: opens");
         }
-        match colour::profile_name(Some(icc)) {
-            Ok(name) => {
-                check!(name.as_deref() == py_name, "{label}: name {name:?}, Python {py_name:?}");
-                n.names += 1;
-            }
-            Err(err) => {
-                assert!(err.needs_fallback, "{label}: {err}");
-                n.names_later += 1;
-            }
+        let name = colour::profile_name(Some(icc)).unwrap_or_else(|e| panic!("{label}: {e}"));
+        n.names += 1;
+        if name.as_deref() != py_name {
+            n.named.insert(format!("{label}: {name:?}, Python {py_name:?}"));
         }
         for (grey, key) in [(false, "needs_colour"), (true, "needs_grey")] {
+            let gray = grey && v.at("space").str() == Some("GRAY");
+            let (l, vv) = if gray { ("grey_lcms", "grey_vips") } else { ("short_lcms", "short_vips") };
             let python = if py_name == Some("unreadable profile") {
                 "unreadable: left alone"
             } else if !flag(v, key) {
                 "readable: left alone"
+            } else if v.get(l).is_none() || v.get(vv).is_none() {
+                "converted, but Python fails"
+            } else if gray {
+                "converted (grey profile)"
             } else {
-                let gray = grey && v.at("space").str() == Some("GRAY");
-                let (l, vv) = if gray { ("grey_lcms", "grey_vips") } else { ("short_lcms", "short_vips") };
-                if v.get(l).is_some() && v.get(vv).is_some() {
-                    if gray {
-                        "converted (grey profile)"
-                    } else {
-                        "converted"
-                    }
-                } else {
-                    "converted, but Python fails"
-                }
+                "converted"
             };
-            let answer = colour::plan(Some(icc), grey);
-            n.by_python.entry(python).or_default()[answer.is_err() as usize] += 1;
-            match answer {
-                Ok(plan) => {
-                    n.answered += 1;
-                    check!(plan.is_some() == flag(v, key), "{label} grey={grey}: needs_srgb {}", plan.is_some());
-                    if let Some(t) = plan {
-                        // Python converts this one: both its ways must work,
-                        // and the engine must agree with LittleCMS.
-                        let (input, l, vv) = if t.grey() {
-                            (greys, "grey_lcms", "grey_vips")
-                        } else {
-                            (short, "short_lcms", "short_vips")
-                        };
-                        let lcms = v.get(l).and_then(Json::str);
-                        let vips = v.get(vv).and_then(Json::str);
-                        if lcms.is_none() || vips.is_none() {
-                            n.wrong.push(format!("{label}: converted where Python fails"));
-                            continue;
-                        }
-                        let d = most(&converted(&t, input), &hex(lcms.unwrap()));
-                        check!(d <= TOLERANCE, "{label}: {d} levels from LittleCMS");
-                        let saved = colour::plan_saving(Some(icc), grey).unwrap().unwrap();
-                        let dv = most(&converted(&saved, input), &hex(vips.unwrap()));
-                        check!(dv <= TOLERANCE, "{label}: {dv} levels from libvips");
-                        n.worst = n.worst.max(d);
-                        n.converts += 1;
-                    }
-                }
-                Err(err) => {
-                    assert!(err.needs_fallback, "{label}: {err}");
-                    n.later += 1;
-                    *n.later_why.entry(err.reason.clone()).or_default() += 1;
-                }
+            // (Whatever is wrong with a profile, its picture is shown.)
+            let plan = colour::way(Some(icc), grey).unwrap_or_else(|e| panic!("{label} grey={grey}: {e}"));
+            if plan.is_some() && colour::plan(Some(icc), grey).unwrap().is_none() {
+                n.wild.insert(label.to_string());
             }
+            n.by_python.entry(python).or_default()[plan.is_none() as usize] += 1;
+            let Some(t) = plan else {
+                if python.starts_with("converted") && python != "converted, but Python fails" {
+                    n.unconverted.insert(label.to_string());
+                }
+                continue;
+            };
+            if !python.starts_with("converted") || python == "converted, but Python fails" {
+                n.wrong.push(format!("{label} grey={grey}: converted, and Python: {python}"));
+                continue;
+            }
+            assert_eq!(t.grey(), gray, "{label}");
+            let input = if gray { greys } else { short };
+            let d = most(&converted(&t, input), &hex(v.at(l).str().unwrap()));
+            check!(d <= TOLERANCE, "{label}: {d} levels from LittleCMS");
+            if let Some(saved) = colour::plan_saving(Some(icc), grey).unwrap() {
+                let dv = most(&converted(&saved, input), &hex(v.at(vv).str().unwrap()));
+                check!(dv <= TOLERANCE, "{label}: {dv} levels from libvips");
+            }
+            n.worst = n.worst.max(d);
+            n.converts += 1;
         }
     }
     n
 }
 
+/// No broken or odd profile keeps a picture from being shown, and none gives
+/// it other colours than LittleCMS: what the engine converts is as LittleCMS
+/// has it, and the rest is shown as it is (P5-9).
 #[test]
-fn broken_and_odd_profiles_as_python_or_left_for_later() {
+fn broken_and_odd_profiles() {
     let e = expect();
     let blob = read("variants.bin");
     assert_eq!(e.at("variants_sha256").str(), Some(sha256(&blob).as_str()), "variants.bin changed since make.py");
@@ -262,54 +262,138 @@ fn broken_and_odd_profiles_as_python_or_left_for_later() {
             .collect();
         for part in parts {
             let t = part.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
-            n.answered += t.answered;
-            n.later += t.later;
             n.names += t.names;
-            n.names_later += t.names_later;
+            n.named.extend(t.named);
             n.converts += t.converts;
             n.worst = n.worst.max(t.worst);
             for (python, [yes, no]) in t.by_python {
                 let sum = n.by_python.entry(python).or_default();
                 *sum = [sum[0] + yes, sum[1] + no];
             }
-            for (why, k) in t.later_why {
-                *n.later_why.entry(why).or_default() += k;
-            }
+            n.unconverted.extend(t.unconverted);
+            n.wild.extend(t.wild);
             n.wrong.extend(t.wrong);
         }
     });
     println!(
-        "{} variants: needs_srgb answered {}, left for later {}; names answered {}, left {}; {} conversions \
-         checked, worst {} levels from LittleCMS",
+        "{} variants: {} names, {} other than Python's; {} conversions checked, worst {} levels from LittleCMS; \
+         {} that Python converts are shown as they are, and {} whose colours would be wild",
         list.len(),
-        n.answered,
-        n.later,
         n.names,
-        n.names_later,
+        n.named.len(),
         n.converts,
-        n.worst
+        n.worst,
+        n.unconverted.len(),
+        n.wild.len()
     );
-    for (why, k) in &n.later_why {
-        println!("  later {k:5}  {why}");
+    for name in &n.named {
+        println!("  named {name}");
+    }
+    for label in &n.unconverted {
+        println!("  unconverted {label}");
+    }
+    for (python, [yes, no]) in &n.by_python {
+        println!("  Python {python:30} engine converts {yes:5}, leaves {no:5}");
     }
     for w in n.wrong.iter().take(80) {
         println!("WRONG {w}");
     }
     assert!(n.wrong.is_empty(), "{} answers differ from Python", n.wrong.len());
-    for (python, [yes, no]) in &n.by_python {
-        println!("  Python {python:30} engine answers {yes:5}, later {no:5}");
-    }
-    // A fallback for everything would pass the checks above and port
-    // nothing: every profile LittleCMS refuses must be answered, and so
-    // must most of those Python converts or leaves alone.
-    assert_eq!(n.by_python["unreadable: left alone"][1], 0);
-    for python in ["converted", "converted (grey profile)", "readable: left alone"] {
+    // (Nothing converted would pass the checks above.)
+    for python in ["converted", "converted (grey profile)"] {
         let [yes, no] = n.by_python[python];
-        assert!(yes > no * 5, "{python}: answered {yes}, later {no}");
+        assert!(yes > no * 20, "{python}: {yes} converted, {no} not");
     }
-    // Where Python's own conversion fails, the engine never converts.
-    assert_eq!(n.by_python.get("converted, but Python fails").map_or(0, |c| c[0]), 0);
-    assert!(n.converts > 2000, "{}", n.converts);
+    assert!(n.converts > 2000 && n.named.len() < 40, "{}, {}", n.converts, n.named.len());
+    // (Tables with a byte changed, nearly all.)
+    assert!((150..300).contains(&n.wild.len()), "{:?}", n.wild);
+}
+
+/// Every broken and odd profile in a JPEG, a PNG and a TIFF: the picture opens
+/// with its own pixels, and is saved both ways of the colours (P5-9). Run once:
+/// `cargo test --release --test colour in_a_jpeg -- --ignored --nocapture`.
+#[test]
+#[ignore = "takes minutes"]
+fn every_profile_in_a_jpeg_a_png_and_a_tiff() {
+    use dfv_engine::export::{self, formats, geometry::View, jpeg, png, tiff, Colour, Request};
+    static NEVER: AtomicI32 = AtomicI32::new(0);
+    let (e, blob, probe) = (expect(), read("variants.bin"), read("probe.rgb"));
+    let Json::List(list) = e.at("variants") else { panic!() };
+    let (w, h) = (24u32, 16u32);
+    let px = &probe[..(w * h * 3) as usize];
+    let write = |to: &std::path::Path, icc: Option<&[u8]>| {
+        let v = View { data: px, stride: w as usize * 3, w, h };
+        match to.extension().unwrap().to_str().unwrap() {
+            "jpg" => jpeg::write(to, &v, 95, (1, 1), icc, 300.0, 1, &NEVER),
+            "png" => png::write(to, &v, icc, 300.0, 1, &NEVER),
+            _ => tiff::write(to, &v, icc, 300.0, 1, formats::TIFF_CLASSIC_MAX, &NEVER),
+        }
+        .unwrap_or_else(|e| panic!("{}: {e:?}", to.display()))
+    };
+    let dir = std::env::temp_dir().join(format!("dfv-profiles-{}", std::process::id()));
+    // [files, with a profile, converted, saved, converted by more than 64 levels on average]
+    let count = |part: &[Json], dir: PathBuf| {
+        fs::create_dir_all(&dir).unwrap();
+        let (mut n, mut wrong) = ([0usize; 5], Vec::new());
+        for ext in ["jpg", "png", "tif"] {
+            let file = dir.join(format!("a.{ext}"));
+            write(&file, None);
+            let (_, plain, _) = fixture::load(&file, fixture::PLENTY).unwrap();
+            for v in part {
+                let label = v.at("label").str().unwrap();
+                let at = v.at("at").num().unwrap() as usize;
+                let icc = &blob[at..at + v.at("len").num().unwrap() as usize];
+                write(&file, Some(icc));
+                n[0] += 1;
+                let (store, mut shown, outcome) = match fixture::load(&file, fixture::PLENTY) {
+                    Ok(all) => all,
+                    Err(e) => {
+                        wrong.push(format!("{ext} {label}: refused: {e}"));
+                        continue;
+                    }
+                };
+                if shown != plain || outcome.warning.is_some() {
+                    wrong.push(format!("{ext} {label}: another picture, {:?}", outcome.warning));
+                }
+                let head = store.header();
+                n[1] += usize::from(head.icc.is_some());
+                match colour::plan(head.icc.as_deref(), head.grey) {
+                    Ok(Some(t)) => {
+                        t.convert(&mut shown).unwrap();
+                        n[2] += 1;
+                        let off: u64 = shown.iter().zip(&plain).map(|(a, b)| a.abs_diff(*b) as u64).sum();
+                        n[4] += usize::from(off > 64 * plain.len() as u64);
+                    }
+                    Ok(None) => {}
+                    Err(e) => wrong.push(format!("{ext} {label}: {e}")),
+                }
+                for colour in [Colour::Srgb, Colour::Auto] {
+                    let store = std::sync::Arc::new(Store::open_to_save(&file, fixture::PLENTY, How::default()).unwrap());
+                    let req = Request { threads: 1, colour, ..Request::new(formats::save("png").unwrap()) };
+                    match export::save(&store, &req, &dir.join("out.png"), &NEVER) {
+                        Ok(_) => n[3] += 1,
+                        Err(e) => wrong.push(format!("{ext} {label}: not saved ({colour:?}): {e:?}")),
+                    }
+                }
+            }
+        }
+        (n, wrong)
+    };
+    let (mut n, mut wrong) = ([0; 5], Vec::new());
+    std::thread::scope(|s| {
+        let parts: Vec<_> = list.chunks(list.len().div_ceil(4)).enumerate().map(|(i, part)| s.spawn({ let (count, dir) = (&count, dir.join(i.to_string())); move || count(part, dir) })).collect();
+        for part in parts {
+            let (m, w) = part.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+            n.iter_mut().zip(m).for_each(|(n, m)| *n += m);
+            wrong.extend(w);
+        }
+    });
+    fs::remove_dir_all(&dir).unwrap();
+    println!("{} files, {} read with a profile, {} converted ({} of them far), {} saves", n[0], n[1], n[2], n[4], n[3]);
+    for w in wrong.iter().take(60) {
+        println!("WRONG {w}");
+    }
+    assert!(wrong.is_empty() && n[0] == 3 * list.len() && n[3] == 2 * n[0] && n[4] == 0, "{} wrong", wrong.len());
 }
 
 #[test]
@@ -318,6 +402,9 @@ fn pictures_with_profiles_as_python() {
     let pictures = map(e.at("pictures"));
     assert!(pictures.len() >= 10, "{}", pictures.len());
     for (name, p) in pictures {
+        if fixture::windows_own(&fixture::dir().join(name)) {
+            continue;
+        }
         let facts = fixture::expect(name);
         let width = facts.at("width").num().unwrap() as usize;
         let python = fs::read(fixture::dir().join(format!("{name}.rgb"))).unwrap();
@@ -377,9 +464,35 @@ fn inks_as_libvips() {
     let (ink8, ink16) = (read("ink8.raw"), read("ink16.raw"));
     let mut off = Vec::new();
     println!("{:24} {:>6} {:>6}  {:>8}  said", "profile", "8 bit", "16 bit", "moxcms");
+    let general = {
+        let mut rgb = vec![0u8; ink8.len() / 4 * 3];
+        Inks::new(None).unwrap().rgb8(&ink8, false, &mut rgb);
+        rgb
+    };
+    let as_they_are: Vec<u8> = ink8.chunks_exact(4).flat_map(|p| p[..3].to_vec()).collect();
+    let mut no_way = 0;
     for (key, p) in map(e.at("cmyk")) {
+        if p.at("file").str().is_some_and(|f| fixture::windows_own(&dir().join(f))) {
+            continue;
+        }
         let icc = p.at("file").str().map(read);
-        let inks = Inks::new(icc.as_deref()).unwrap_or_else(|err| panic!("{key}: {err}"));
+        let inks = Inks::way(icc.as_deref()).unwrap_or_else(|err| panic!("{key}: {err}"));
+        // (A press's profile is one to go by.)
+        if ["none", "press", "windows_swop"].iter().any(|real| key.starts_with(real)) {
+            assert_eq!(Inks::new(icc.as_deref()).unwrap().said(), inks.said(), "{key}");
+        }
+        if read(p.at("rgb8").str().unwrap()) == as_they_are {
+            // libvips finds no way from the profile, and takes the inks for red,
+            // green and blue: wild colours. Here the general profile is used, and
+            // it is said (P5-9); four inks that aren't named go by their own table.
+            let mut rgb = vec![0u8; general.len()];
+            inks.rgb8(&ink8, false, &mut rgb);
+            let own = key == "four_colours";
+            assert!(rgb != as_they_are && (rgb == general) != own && inks.said().is_none() == own, "{key}: {:?}", inks.said());
+            println!("{key:24} {:>6} {:>6}  {:>8}  {}", "-", "-", "-", inks.said().unwrap_or(""));
+            no_way += 1;
+            continue;
+        }
         // (The words are each program's own.)
         assert_eq!(inks.said().is_some(), p.at("said").str().is_some(), "{key}: what libvips logs: {:?}", p.at("said").str());
         let mut rgb8 = vec![0u8; ink8.len() / 4 * 3];
@@ -405,7 +518,7 @@ fn inks_as_libvips() {
             off.push(format!("{key}: {d:?} levels from libvips"));
         }
     }
-    assert!(off.is_empty(), "{off:#?}");
+    assert!(off.is_empty() && no_way >= 15, "{no_way}: {off:#?}");
 }
 
 /// A cancelled load does not bring its inks to RGB.

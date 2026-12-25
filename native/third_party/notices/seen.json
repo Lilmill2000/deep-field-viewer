@@ -158,6 +158,10 @@
    "src/formats/hdr.rs:  image dimensions can be stored in 8 different ways based on orientation Using EXIF orientation as a reference: https://web.archive.org/web/20220924095433/https://sirv.sirv.com/webs"
   ]
  },
+ "j2k-core 0.14.0": {},
+ "jxr-core 0.5.1": {},
+ "jxr-math 0.2.1": {},
+ "jxr-native 0.5.3": {},
  "keyboard-types 0.8.3": {},
  "kurbo 0.13.2": {
   "from": [
@@ -585,10 +589,12 @@
  "windows-core 0.101.0": {},
  "windows-future 0.101.0": {},
  "windows-link 0.101.0": {},
+ "windows-link 0.2.1": {},
  "windows-numerics 0.101.0": {},
  "windows-reference 0.101.0": {},
  "windows-result 0.101.0": {},
  "windows-strings 0.101.0": {},
+ "windows-sys 0.61.2": {},
  "windows-time 0.101.0": {},
  "winit 0.31.0-beta.5": {},
  "winit-appkit 0.31.0-beta.5": {},

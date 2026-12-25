@@ -263,7 +263,7 @@ pub fn read_pillow(file: &Path, data: &[u8], budget: Budget) -> Read {
             }
             pil::Opened::Raised(why) => Err(said(why)),
             pil::Opened::Declined => Err(Refused::Unidentified),
-            pil::Opened::Unported(what) => Err(said(format!("Pillow's {what} reader is not ported"))),
+            pil::Opened::Other(what) => Err(said(format!("it begins like a {what} file"))),
         };
     }
     // IcoFile's IndexError and struct.error: Image.open tries the others

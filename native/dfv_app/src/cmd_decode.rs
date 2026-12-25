@@ -22,7 +22,7 @@ use dfv_engine::{plain_words, Budget, Doing, Error, Frame, Header, Outcome, Stor
 
 use crate::args::{base_name, Decode};
 use crate::trace::{ms, Trace};
-use crate::{console, files, json, words, EXIT_CANCELLED, EXIT_DONE, EXIT_FAILED, EXIT_NOT_YET, EXIT_USAGE};
+use crate::{console, files, json, words, EXIT_CANCELLED, EXIT_DONE, EXIT_FAILED, EXIT_USAGE};
 
 /// The base name of a path as given (`os.path.basename`).
 pub fn name_of(path: &Path) -> String {
@@ -31,16 +31,14 @@ pub fn name_of(path: &Path) -> String {
 
 /// What the app tells the user about an engine error, and the exit code.
 pub struct Failure {
-    /// The window's words (A.2): the frame and `plain_words`. Also for
-    /// `needs_fallback`, so the tests can compare it with Python's.
+    /// The window's words (A.2): the frame and `plain_words`.
     pub text: String,
-    /// What goes to stderr: `text`, or A.3 row 2 when `needs_fallback`.
+    /// What goes to stderr: `text`.
     pub said: String,
     pub exit: i32,
 }
 
-/// `Can't open {name}:` / `Couldn't read {name}:` + `plain_words`; exit 1,
-/// or 3 ("not yet") when the engine leaves the picture to the fallback.
+/// `Can't open {name}:` / `Couldn't read {name}:` + `plain_words`; exit 1.
 pub fn failure(e: &Error, doing: Doing, name: &str) -> Failure {
     let words = plain_words(e, doing);
     let text = match doing {
@@ -48,18 +46,13 @@ pub fn failure(e: &Error, doing: Doing, name: &str) -> Failure {
         Doing::Save => words::couldnt_save(name, &words),
         Doing::Open | Doing::Start => words::cant_open(name, &words),
     };
-    if e.needs_fallback {
-        Failure { said: words::not_yet_read(name, &e.to_string()), text, exit: EXIT_NOT_YET }
-    } else {
-        Failure { said: text.clone(), text, exit: EXIT_FAILED }
-    }
+    Failure { said: text.clone(), text, exit: EXIT_FAILED }
 }
 
 /// The error's fields of the JSON (§7.1), for `decode` and `info --json`.
 pub fn put_error(o: &mut json::Obj, e: &Error, doing: Doing, f: &Failure) {
     o.put("error", json::str(&e.to_string()))
         .put("error_kind", json::str(e.kind.python_name()))
-        .put("needs_fallback", e.needs_fallback.to_string())
         .put("doing", json::str(if doing == Doing::Read { "read" } else { "open" }))
         .put("text", json::str(&f.text));
 }
@@ -279,10 +272,10 @@ mod tests {
         assert_eq!((f.said.as_str(), f.exit), (f.text.as_str(), EXIT_FAILED));
         let f = failure(&e, Doing::Read, "a.jpg");
         assert!(f.text.starts_with("Couldn't read a.jpg:\n"));
-        let e = Error::new(ErrorKind::Unreadable, "nothing applied").fallback();
+        // One that no reader takes is no "not yet" (P5-9).
+        let e = Error::new(ErrorKind::Unreadable, "nothing applied");
         let f = failure(&e, Doing::Open, "b.webp");
-        assert_eq!(f.exit, EXIT_NOT_YET);
-        assert_eq!(f.said, "Not yet: this tool can't read b.webp yet.\n(nothing applied)");
+        assert_eq!((f.said.as_str(), f.exit), (f.text.as_str(), EXIT_FAILED));
         assert!(f.text.starts_with("Can't open b.webp:\n"));
     }
 }
