@@ -72,6 +72,10 @@ BY_THE_CPU = {"jpeg_arith_cut60_eoi.jpg"} if ON_ARM else set()
 # run 51746878826 on Linux and macOS on ARM (the same pixels on both) and on the Intel Mac (others again), never on Linux x64.
 SAVED_BY_THE_CPU = {"jxl_lossy_float.jxl": (1, "its 16 bits come from libjxl's floats, whose last bits are others on this processor")} \
     if ON_ARM or sys.platform == "darwin" else {}
+# libjxl reckons with `rcpps`, a guess at 1/x whose last bits are the processor's maker's own. With an Intel's table of it (all
+# 4,096 answers, from the runner with an i7-8700B) in place of an AMD's, the program on Windows makes the very same PNG as that Mac
+# and the Linux machines with an Intel; all AMDs that were asked have one table. So a PNG may have these pixels too, on any system.
+BY_INTELS_RCPPS = {"jxl_lossy_pq.jxl": "9f97d1a415cca362"}
 # Two odd JPEG XR files that only Windows' own codec reads, which stands behind ours there.
 BY_ITS_CODEC = {} if sys.platform == "win32" else dict.fromkeys(("jxr_junk_pixels.jxr", "jxr_nch9a_uint16.jxr"), re.compile("jxr-native: "))
 # What macOS shows with a codec of its own, ImageIO, and other pixels than Windows' codecs have: the most levels between the two, and why.
@@ -306,6 +310,9 @@ def check_files(found, faults, news):
                                                           "other pixels than on Windows (whose aren't kept: how far apart isn't known)"))
             # (Where a lossy kind is shown a little otherwise, its PNG is another one too.)
             if one.png != png and not (kind in LOSSY and most and png != "="):
+                if png != "=" and one.png == BY_INTELS_RCPPS.get(name):
+                    print(f"{name}: saved as PNG {one.off} levels from what is shown, with the pixels that an Intel's rcpps makes")
+                    continue
                 may, cause = SAVED_BY_THE_CPU.get(name, (0, None))
                 if cause and png != "=" and one.off <= may:
                     print(f"{name}: saved as PNG {one.off} levels from what is shown, with other pixels than Windows' PNG: {cause}")

@@ -793,7 +793,9 @@ pub fn memory() -> Option<u64> {
         let _ = SEEN.compare_exchange(seen, left << 32 | own, Ordering::Relaxed, Ordering::Relaxed);
         own
     };
-    Some((left + then).saturating_sub(own) * page)
+    let left = (left + then).saturating_sub(own) * page;
+    // (Under a test's limit, which this system wouldn't hold us to, no more than that leaves.)
+    Some(left.min(super::counted::allowed(own * page)))
 }
 
 /// The memory this process holds itself, in bytes, without files' pages.

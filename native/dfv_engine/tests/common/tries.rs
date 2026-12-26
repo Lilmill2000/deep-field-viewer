@@ -153,6 +153,8 @@ struct Moment {
 /// The last quarter of an hour, a moment every 50 ms.
 static SEEN: Mutex<VecDeque<Moment>> = Mutex::new(VecDeque::new());
 const EVERY: Duration = Duration::from_millis(50);
+/// So many moments.
+const MOMENTS: usize = 18_000;
 
 /// (The system counts in steps of 10 to 16 ms.)
 const SHORTEST: Duration = Duration::from_millis(40);
@@ -175,7 +177,12 @@ fn now_seen() -> Instant {
     let (all, idle, ours) = system();
     let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
     let at = Instant::now();
-    if seen.len() == 18_000 {
+    // (All of its room at once: it grew on whatever test was going on, and ended the one that has
+    // every request for memory refused. Windows on Arm, 2026-12-25: 32,768 moments, 1,310,720 bytes.)
+    if seen.capacity() < MOMENTS {
+        let _ = seen.try_reserve_exact(MOMENTS);
+    }
+    if seen.len() == MOMENTS.min(seen.capacity()) {
         seen.pop_front();
     }
     seen.push_back(Moment { at, all, idle, ours });

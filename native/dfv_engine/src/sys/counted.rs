@@ -56,6 +56,15 @@ pub fn allow(bytes: usize) {
     ALLOWED.store(bytes, Relaxed);
 }
 
+/// What `allow` leaves a process that has `own` bytes.
+#[cfg(target_os = "macos")]
+pub(super) fn allowed(own: u64) -> u64 {
+    match ALLOWED.load(Relaxed) {
+        usize::MAX => u64::MAX,
+        all => (all as u64).saturating_sub(own),
+    }
+}
+
 /// Bytes handed out in blocks of more than 1 MB.
 pub fn held() -> usize {
     let given = GIVEN.load(Acquire);

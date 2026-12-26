@@ -81,11 +81,16 @@ fn child() {
     let Ok(what) = std::env::var(CHILD) else { return };
     println!();
     dfv_engine::sys::guard();
+    #[cfg(windows)]
+    if is_emulated() {
+        emulated::listen();
+        if let Ok(mb) = std::env::var("DFV_LEAVES") {
+            dfv_engine::sys::alloc::leave(mb.parse::<usize>().unwrap() << 20);
+        }
+    }
     let what: Vec<&str> = what.split(' ').collect();
     match what[0] {
         "many" => many(what[1].parse().unwrap(), what[2].parse().unwrap()),
-        #[cfg(windows)]
-        "code" => emulated::code(what[1] == "known"),
         _ => library(what[1]),
     }
 }
@@ -184,8 +189,6 @@ use emulated::is_emulated;
 /// Windows on Arm runs this program, made for x86-64, by translating it as it goes.
 #[cfg(windows)]
 mod emulated {
-    use std::hint::black_box;
-
     pub fn is_emulated() -> bool {
         #[link(name = "kernel32")]
         unsafe extern "system" {
@@ -198,42 +201,69 @@ mod emulated {
         machine == 0xAA64 // IMAGE_FILE_MACHINE_ARM64
     }
 
-    /// Code that is another for each `A` and `B`.
-    #[inline(never)]
-    fn piece<const A: u64, const B: u64>(mut x: u64) -> u64 {
-        for i in 0..black_box(3) {
-            x = (x ^ (A * 977 + B)).rotate_left((A + B) as u32 % 63 + 1).wrapping_mul(A * 128 + B * 2 + 1);
-            x = black_box(x).wrapping_add(A << 32 | B << 7 | i) ^ x >> (B % 31 + 1);
-            x = if x & (1 << (B % 60)) == 0 { x.wrapping_sub(B * 31 + A) } else { x.rotate_right(A as u32 % 60 + 2) };
-        }
-        x
+    #[repr(C)]
+    struct Raised {
+        record: *const Record,
+        rest: *const u8,
     }
 
-    fn row<const A: u64>() -> Vec<fn(u64) -> u64> {
-        macro_rules! pieces { ($($b:literal)*) => { vec![$(piece::<A, $b> as fn(u64) -> u64),*] } }
-        pieces!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63)
+    #[repr(C)]
+    struct Record {
+        code: u32,
+        flags: u32,
+        inner: *const Record,
+        at: *const u8,
     }
 
-    /// 1,024 pieces of code run while the process gets no more memory. They ask for none.
-    /// `known`: they have run before.
-    pub fn code(known: bool) {
-        let pieces = [row::<0>(), row::<1>(), row::<2>(), row::<3>(), row::<4>(), row::<5>(), row::<6>(), row::<7>()];
-        let more = [row::<8>(), row::<9>(), row::<10>(), row::<11>(), row::<12>(), row::<13>(), row::<14>(), row::<15>()];
-        let all = |x: u64| pieces.iter().chain(&more).flatten().fold(x, |x, piece| piece(x));
-        // (The loop itself has run in any case.)
-        let first = |x: u64| [&[piece::<16, 0> as fn(u64) -> u64][..]].iter().copied().flatten().fold(x, |x, piece| piece(x));
-        black_box(first(1));
-        if known {
-            black_box(all(1));
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AddVectoredExceptionHandler(first: u32, handler: unsafe extern "system" fn(*const Raised) -> i32) -> *mut u8;
+        fn RtlCaptureStackBackTrace(skip: u32, most: u32, found: *mut *const u8, hash: *mut u32) -> u16;
+        fn GetModuleHandleExA(flags: u32, name: *const u8, module: *mut *const u8) -> i32;
+        fn GetModuleFileNameA(module: *const u8, name: *mut u8, size: u32) -> u32;
+        fn GetStdHandle(which: u32) -> *mut u8;
+        fn WriteFile(file: *mut u8, bytes: *const u8, len: u32, written: *mut u32, over: *mut u8) -> i32;
+    }
+
+    /// Tells who raises "not enough resources", without asking for memory.
+    pub fn listen() {
+        unsafe extern "system" fn heard(raised: *const Raised) -> i32 {
+            unsafe {
+                let record = &*(*raised).record;
+                if record.code & 0xF000_0000 != 0xC000_0000 || record.code == 0xC000_00FD {
+                    return 0;
+                }
+                let mut line = [0u8; 2048];
+                let mut n = 0;
+                let mut put = |bytes: &[u8]| {
+                    let k = bytes.len().min(2048 - n);
+                    line[n..n + k].copy_from_slice(&bytes[..k]);
+                    n += k;
+                };
+                let hex = |v: u64| -> [u8; 16] { std::array::from_fn(|i| b"0123456789abcdef"[(v >> (60 - 4 * i) & 15) as usize]) };
+                put(b"raised: ");
+                put(&hex(record.code as u64)[8..]);
+                let mut frames = [std::ptr::null(); 24];
+                let count = RtlCaptureStackBackTrace(0, 23, frames[1..].as_mut_ptr(), std::ptr::null_mut()) as usize;
+                frames[0] = record.at;
+                for &at in &frames[..=count] {
+                    let mut module = std::ptr::null();
+                    let mut name = [0u8; 260];
+                    let len = if GetModuleHandleExA(6, at, &mut module) != 0 { GetModuleFileNameA(module, name.as_mut_ptr(), 260) as usize } else { 0 };
+                    let from = name[..len].iter().rposition(|&c| c == b'\\').map_or(0, |i| i + 1);
+                    put(b" ");
+                    put(&name[from..len]);
+                    put(b"+");
+                    put(&hex(at as u64 - module as u64)[8..]);
+                }
+                put(b"\n");
+                let mut written = 0;
+                WriteFile(GetStdHandle(-12i32 as u32), line.as_ptr(), n as u32, &mut written, std::ptr::null_mut());
+            }
+            0
         }
-        let job = super::job::Job::of_this_process();
-        drop(super::fill(&job));
-        job.set(None);
-        let blocks = super::fill(&job);
-        let got = black_box(all(1));
-        job.set(None);
-        drop(blocks);
-        println!("child ok: {got}");
+        // SAFETY: it stays for good, and has the form asked for.
+        unsafe { AddVectoredExceptionHandler(1, heard) };
     }
 }
 
@@ -287,18 +317,20 @@ fn what_the_emulator_of_windows_on_arm_takes() {
         println!("this program isn't emulated here: skipped");
         return;
     }
-    let told = |out: std::process::Output| {
-        let said = String::from_utf8_lossy(&out.stdout).lines().find(|l| l.contains("child ok")).map(str::to_string);
-        format!("{}, {said:?} {}", out.status, String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or_default())
-    };
-    for what in ["code known", "code new", "code known", "code new"] {
-        println!("told: {what}: {}", told(ended(what)));
-    }
-    for floor in ["0", "1", "2", "4", "8", "16", "32", "64"] {
-        for what in ["many 2 0", "many 2 0", "many 6 24", "library tif_jpeg_ycbcr.tif", "library webp_lossy_alpha.webp"] {
-            let mut run = Command::new(std::env::current_exe().unwrap());
-            run.args(["--exact", "child", "--nocapture", "--test-threads=1"]).env(CHILD, what).env("DFV_NO_MEMORY_FLOOR", floor);
-            println!("told: {what}, {floor} MB more: {}", told(run.output().unwrap()));
+    for leaves in ["2", "8", "24", "64"] {
+        for what in ["many 2 0", "many 6 24", "many 16 60", "library tif_jpeg_ycbcr.tif"] {
+            let mut ends = std::collections::BTreeMap::new();
+            for _ in 0..4 {
+                let mut run = Command::new(std::env::current_exe().unwrap());
+                run.args(["--exact", "child", "--nocapture", "--test-threads=1"]).env(CHILD, what).env("DFV_NO_MEMORY_FLOOR", "0").env("DFV_LEAVES", leaves);
+                let out = job::felt(&mut run).output().unwrap();
+                let errors = String::from_utf8_lossy(&out.stderr);
+                *ends.entry(format!("{}", out.status)).or_insert(0) += 1;
+                for line in errors.lines().filter(|l| l.contains("raised: ") || l.contains("panicked")).take(3) {
+                    println!("told: {line}");
+                }
+            }
+            println!("told: {what}, {leaves} MB left by large ones: {ends:?}");
         }
     }
 }
