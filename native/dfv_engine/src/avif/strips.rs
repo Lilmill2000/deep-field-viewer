@@ -29,7 +29,8 @@ impl Strips {
     /// read it, or to say why not.
     pub fn open(data: &Arc<Mapped>, workers: usize, wanted: &dyn Fn(usize, usize) -> bool) -> Option<Strips> {
         let p = Picture::read_if(data, wanted).ok()?;
-        let kept = [Some(&p.colour), p.alpha.as_ref()].map(|l| l.map_or(Kept::new((0, 0), (1, 1)), |l| Kept::new(l.grid, l.tile)));
+        let kept = |l: Option<&Layer>| l.map_or(Kept::new((0, 0), (1, 1)), |l| Kept::new(l.grid, l.tile)).ok();
+        let kept = [kept(Some(&p.colour))?, kept(p.alpha.as_ref())?];
         Some(Strips { data: Arc::clone(data), p, kept: Mutex::new(kept), slack: 0, workers, clear: AtomicBool::new(false) })
     }
 
@@ -100,7 +101,7 @@ impl Strips {
             kept.turn_over(place.from_even(), l.stream.format.halved(), self.slack, |i| todo.push((which, i)));
         }
         let mut make = |to: &dyn Out| {
-            let mut job = Job::new(p, &self.data, to, cancel, self.workers, &Unheard);
+            let mut job = Job::new(p, &self.data, to, cancel, self.workers, &Unheard)?;
             let mut swap = |job: &mut Job| job.frames.iter_mut().zip(kept.iter_mut()).for_each(|(own, kept)| std::mem::swap(own, &mut kept.tiles));
             swap(&mut job);
             let done = job.strip(&todo, &place);

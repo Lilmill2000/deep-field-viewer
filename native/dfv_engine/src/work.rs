@@ -284,7 +284,7 @@ pub fn with_threads<T>(f: impl FnOnce() -> T) -> Option<T> {
 /// take the program down. (That of a pool without a thread: no memory; and of
 /// jxr-native, which has no other word for it.)
 pub fn panic_error(panic: Box<dyn Any + Send>) -> Error {
-    if panic.is::<jxr_native::NoMemory>() {
+    if panic.is::<jxr_native::NoMemory>() || panic.is::<flashraw::NoRoom>() {
         return Error::memory(messages::NO_MEMORY_TO_READ);
     }
     let what = panic

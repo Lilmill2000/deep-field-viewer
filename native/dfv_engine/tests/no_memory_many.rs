@@ -266,6 +266,10 @@ fn refused_before() {
     for (name, data) in [("text", a_page(24_000, false)), ("curves", a_page(6_000, true))] {
         let page = made(&format!("{name}.pdf"), &data);
         let load = || Store::open(&page, BUDGET).and_then(|s| s.load_frame()).map(drop);
+        // (A document is kept open for its next page only when its file is over two seconds old,
+        // `Stamp::settled`: so it has its thread, whose stack is 32 MB, in every round's `base`,
+        // or in none. In between that was "32 MB not given back": run 51901126476, on ARM.)
+        std::thread::sleep(Duration::from_millis(2100));
         load().unwrap();
         let (mut well, mut words, mut longest) = (0, 0, Duration::ZERO);
         // (From nothing but what a page has to have, until some are right.)

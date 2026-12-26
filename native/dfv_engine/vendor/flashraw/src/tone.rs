@@ -340,6 +340,7 @@ impl<T: Copy, const N: usize, E: Encode<T, N>> Encode<T, N> for Toned<'_, E> {
 
     #[inline(always)]
     fn prepare<'s>(&self, src: &'s [[f32; 3]], buf: &'s mut Vec<[f32; 3]>) -> &'s [[f32; 3]] {
+        crate::room::reserve(buf, src.len());
         buf.resize(src.len(), [0.0; 3]);
         self.tone.run(src, buf);
         buf

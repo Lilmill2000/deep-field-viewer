@@ -23,9 +23,18 @@ pub(super) fn find(from: &Source) -> Option<Found> {
     // sensor fits where it doesn't with many.)
     let threads = std::iter::successors(Some(from.threads), |n| (*n > 1).then_some(n / 2));
     let ways = threads.flat_map(|n| [false, true].into_iter().flat_map(move |sparing| [512, 256, 128, 64].map(|unit| (n, sparing, unit))));
-    let mut ways = ways.filter(|&(_, _, unit)| unit <= most);
-    let (threads, sparing, unit, bytes) =
-        ways.find_map(|(n, sparing, unit)| Some((n, sparing, unit, from.each((w, h), unit, shape.takes(unit, n, sparing))?)))?;
+    let ways = ways.filter(|&(_, _, unit)| unit <= most);
+    // (`rows` is given its room at once or not at all: so first what this process can still
+    // have, which may be far less than the PC has free. The rows of a view, planned for all
+    // processors, were refused with 140 MB to be had: P6-W5d.)
+    let left = crate::sys::left().map_or(u128::MAX, |left| left as u128 * 8 / 10);
+    let fits = |most: u128| {
+        ways.clone().find_map(|(n, sparing, unit)| {
+            let takes = shape.takes(unit, n, sparing);
+            Some((n, sparing, unit, from.each((w, h), unit, takes).filter(|_| takes <= most)?))
+        })
+    };
+    let (threads, sparing, unit, bytes) = fits(left).or_else(|| fits(u128::MAX))?;
     let turn = shape.turn;
     let rows = ByRows::new(from.data.clone(), shape, threads, sparing);
     let found = Found::new((w, h), Order::Down, At::Byte(0, 0, 0), bytes, Box::new(rows), raw::HOW);

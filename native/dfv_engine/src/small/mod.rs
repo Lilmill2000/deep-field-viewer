@@ -41,6 +41,8 @@
 #[cfg(target_os = "macos")]
 mod apple;
 pub mod bmp;
+#[cfg(windows)]
+mod crew;
 mod heic;
 mod heic_any;
 pub mod heic_strips;

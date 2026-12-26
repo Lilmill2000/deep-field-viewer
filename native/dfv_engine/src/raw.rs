@@ -147,6 +147,14 @@ fn failed(e: RawError, data: bool) -> Failed {
     }
 }
 
+/// What it unwound with: it had no memory for a buffer, or has a fault.
+#[cold]
+#[inline(never)]
+fn panicked(panic: Box<dyn std::any::Any + Send>) -> Failed {
+    let e = panic_error(panic);
+    if e.kind == ErrorKind::Memory { Failed::Final(e) } else { Failed::Unread(e.reason) }
+}
+
 /// What the header says.
 struct Look {
     width: u32,
@@ -368,7 +376,7 @@ fn look(data: &[u8], workers: usize) -> Result<Look, Failed> {
         let need = held(f, square, lens, threads(workers));
         Ok(Look { width, height, foreseen: square && !ends_early(data), need, preview })
     };
-    catch_unwind(AssertUnwindSafe(read)).unwrap_or_else(|p| Err(Failed::Unread(panic_error(p).reason)))
+    catch_unwind(AssertUnwindSafe(read)).unwrap_or_else(|p| Err(panicked(p)))
 }
 
 pub(crate) fn worth_showing(p: &RawPreview) -> bool {
@@ -444,7 +452,7 @@ fn on_pool<T: Send>(cancel: &AtomicI32, workers: usize, f: impl FnOnce(&CancelTo
         });
     }));
     match (ran, out) {
-        (Err(panic), _) => Err(Failed::Unread(panic_error(panic).reason)),
+        (Err(panic), _) => Err(panicked(panic)),
         (Ok(()), Some(r)) => r,
         (Ok(()), None) => Err(Failed::Unread("the reader stopped".into())),
     }
@@ -760,7 +768,7 @@ impl ByRows {
                     token.cancel();
                 }
             }
-            work.join().and_then(|got| got).unwrap_or_else(|p| Err(Failed::Unread(panic_error(p).reason)))
+            work.join().and_then(|got| got).unwrap_or_else(|p| Err(panicked(p)))
         });
         let (f, bands) = got.map_err(|e| match e {
             Failed::Final(e) => e,

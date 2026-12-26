@@ -97,6 +97,24 @@ impl Mapped {
         Mapped::opened(file, ram, kind, 0)
     }
 
+    /// A font of the system's, mapped on Linux and macOS too if it is under `SMALL`: a PDF's
+    /// stay open for the next one, and are told to hold nothing (P6-L8: 5 MB of Arial, Times,
+    /// Verdana and others were in memory, on a Mac).
+    pub(crate) fn open_font(file: &Path, ram: u64) -> Result<Mapped, Error> {
+        #[cfg(not(windows))]
+        {
+            let view = |fh: File| {
+                let len = fh.metadata().ok()?.len();
+                let len = usize::try_from(len).ok().filter(|_| (1..=ram).contains(&len))?;
+                Some(Inner::View { ptr: sys::map(&fh, len)?, len })
+            };
+            if let Some(view) = File::open(file).ok().and_then(view) {
+                return Ok(Mapped::whole(view));
+            }
+        }
+        Mapped::open(file, ram, "font")
+    }
+
     /// `open` for a reader that needs every byte of the file (one that needs a few would
     /// have the rest read for nothing): from a drive that can go away it is read into
     /// memory if it is no larger than `KEEP`.

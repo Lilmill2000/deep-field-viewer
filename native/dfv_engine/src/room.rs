@@ -6,7 +6,7 @@
 
 use std::io::{self, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use crate::budget::available_ram;
@@ -95,9 +95,18 @@ impl Room {
 /// waits for ever for a thread of its own that was refused memory: P6-W5.)
 pub(crate) fn for_decoders(most: usize, each: u128, beside: u128, cancel: &AtomicI32) -> Result<(usize, Room), Error> {
     let beside = beside + (16 << 20);
-    let left = crate::sys::left().map_or(u64::MAX, |left| left.min(available_ram())) as u128;
-    let n = (left * 9 / 10).saturating_sub(beside) / each.max(1);
-    let n = n.clamp(1, most.max(1) as u128) as usize;
+    let fit = |left: Option<u64>| {
+        let left = left.map_or(u64::MAX, |left| left.min(available_ram())) as u128;
+        let n = (left * 9 / 10).saturating_sub(beside + gaps()) / each.max(1);
+        n.clamp(1, most.max(1) as u128) as usize
+    };
+    let mut n = fit(crate::sys::left());
+    // (The picture's own frame is there by now and not written to yet, which Linux doesn't
+    // count: with 200 MB left and one of 60, four decoders of 40 MB were refused where two
+    // fit. Looked at only then: it means a look at every large block's pages. P6-L8.)
+    if n > 1 && !said_to_be_had(beside + n as u128 * each + gaps()) {
+        n = fit(crate::sys::could_fill()).min(n);
+    }
     // (Not by getting it: that is 100 MB which the program never has at once.)
     Ok((n, Room::when(said_to_be_had, beside + n as u128 * each, cancel)?))
 }
@@ -263,6 +272,12 @@ pub(crate) fn collected<T>(n: usize, items: impl Iterator<Item = T>) -> Result<V
     Ok(v)
 }
 
+/// Places for `n` tiles that come later. (Each is up to 400 bytes, and there may be
+/// 65,536: more than what is held back answers.)
+pub(crate) fn places<T>(n: usize) -> Result<Vec<OnceLock<T>>, Error> {
+    collected(n, std::iter::repeat_with(OnceLock::new))
+}
+
 /// A file in memory: what is written asks first for its room, as `more` does (a
 /// `Vec` or a `Cursor` that is written to doesn't).
 #[derive(Default)]
@@ -329,6 +344,51 @@ mod tests {
         trait Each: Write + Seek {}
         impl<T: Write + Seek> Each for T {}
         assert_eq!(own.bytes, std.into_inner());
+    }
+
+    /// Beside a frame that is promised and not written to yet, fewer decoders are begun
+    /// and none refused, as long as one fits.
+    #[cfg(unix)]
+    #[test]
+    fn decoders_beside_a_frame_not_written_to() {
+        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        let out = run.args(["--exact", "--ignored", "--nocapture", "room::tests::beside_a_fresh_frame"]).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains(" 1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+        print!("{said}");
+    }
+
+    /// (In a control group of `DFV_GROUP_MB`, or told so.)
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "holds the whole process to a limit: decoders_beside_a_frame_not_written_to runs it"]
+    fn beside_a_fresh_frame() {
+        let group = std::env::var("DFV_GROUP_MB").ok().map(|mb| mb.parse::<usize>().unwrap());
+        for all in group.map_or(vec![200usize, 300, 400, 600], |mb| vec![mb]) {
+            if group.is_none() {
+                crate::sys::alloc::allow(all << 20);
+            }
+            let mut frame = std::hint::black_box(filled::<u8>(60 << 20).unwrap_or_else(|e| panic!("{all} MB: {e:?}")));
+            let mut got = Vec::new();
+            for each in [4u128, 8, 16, 40] {
+                let (n, room) = for_decoders(32, each << 20, 0, &AtomicI32::new(0)).unwrap_or_else(|e| panic!("{all} MB, decoders of {each}: {e:?}"));
+                // What it said can be had beside the frame, and most of it is used.
+                assert!((n as u128 * each) as usize + 76 <= all, "{all} MB: {n} decoders of {each}");
+                assert!(n == 32 || (n as u128 + 1) * each * 2 > all as u128 - 76, "{all} MB: only {n} decoders of {each}");
+                drop(room);
+                got.push((each, n));
+            }
+            println!("{all} MB, a frame of 60: (MB each, decoders) {got:?}");
+            // One that has no room is refused still.
+            let e = for_decoders(32, (all as u128 - 60) << 20, 0, &AtomicI32::new(0)).err().expect("promised past the end");
+            assert_eq!(e.kind, crate::ErrorKind::Memory);
+            // Written to, the frame isn't counted twice.
+            frame.fill(1);
+            std::hint::black_box(&frame);
+            let (n, _room) = for_decoders(32, 16 << 20, 0, &AtomicI32::new(0)).unwrap_or_else(|e| panic!("{all} MB, written: {e:?}"));
+            // (A tenth is left to others where the first look tells of too little.)
+            assert!(n <= got[2].1 + 1 && n * 4 >= got[2].1 * 3, "{all} MB: {n} decoders, {} before", got[2].1);
+        }
     }
 
     #[test]

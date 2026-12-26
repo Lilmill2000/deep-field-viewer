@@ -164,7 +164,7 @@ impl Known {
 impl Opened {
     fn new(key: FontKey) -> Option<Opened> {
         let named = list().get(key.0 as u32 as usize)?;
-        let file = Mapped::open(&named.file, MOST, "font").ok()?;
+        let file = Mapped::open_font(&named.file, MOST).ok()?;
         OPENED.fetch_add(1, Ordering::Relaxed);
         let face = named.face.unwrap_or_else(|| face_in(file.bytes(), key.0 & BOLD != 0, key.0 & ITALIC != 0));
         Some(Opened { file, face })

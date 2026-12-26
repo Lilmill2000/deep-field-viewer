@@ -13,6 +13,7 @@
 use crate::Renderer;
 use crate::glyph_cache::{Cover, STEP};
 use crate::path::single_segment_outline;
+use hayro_interpret::hayro_syntax::dfv;
 use hayro_interpret::{BlendMode, ClipPath, DrawProps, FillRule, Paint, StrokeProps};
 use kurbo::{Affine, BezPath, Join, PathEl, Rect, Shape};
 use std::ops::Range;
@@ -261,11 +262,12 @@ impl Plain {
             let at = self.within(r, cell);
             let last = &mut self.cells[cell].1;
             self.full += usize::from(*last == 0);
-            self.near.push(Near { thing, before: *last, at });
+            dfv::put(&mut self.near, Near { thing, before: *last, at });
             *last = self.near.len() as u32;
         }
-        hayro_interpret::hayro_syntax::dfv::keep(size_of_val(&self.near[had..]) as u64);
-        self.things.push(Thing { at: [r.x0, r.y0, r.x1, r.y1].map(|v| v as f32), soft: soft.map(Box::new), what });
+        dfv::keep(size_of_val(&self.near[had..]) as u64);
+        let at = [r.x0, r.y0, r.x1, r.y1].map(|v| v as f32);
+        dfv::put(&mut self.things, Thing { at, soft: soft.map(Box::new), what });
     }
 
     /// Gives vello all of it that lies in the squares of `r`, in the order it came.
@@ -274,6 +276,7 @@ impl Plain {
         // Those in its squares, each once: a square is only gone through once with what is in it.
         let mut which = Vec::new();
         if r == ALL {
+            dfv::all(&mut which, self.things.len());
             which.extend(0..self.things.len() as u32);
             self.full = 0;
         } else {
@@ -283,7 +286,7 @@ impl Plain {
                 let mut next = std::mem::take(last);
                 while next != 0 {
                     let near = &self.near[next as usize - 1];
-                    which.push(near.thing);
+                    dfv::put(&mut which, near.thing);
                     next = near.before;
                 }
             }
@@ -306,7 +309,7 @@ impl Plain {
             }
             self.parts(i, at, &mut |at| {
                 let at = rect(at);
-                places.push(at);
+                dfv::put(&mut places, at);
                 if let Some(soft) = soft {
                     ctx.set_transform(Affine::IDENTITY);
                     ctx.push_clip_path(&rect(**soft).to_path(0.1));

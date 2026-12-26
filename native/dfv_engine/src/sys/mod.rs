@@ -41,3 +41,12 @@ pub fn could_have(bytes: u64) -> bool {
         fits
     })
 }
+
+/// The most that `could_have` says yes to now; None when the system doesn't say.
+pub fn could_fill() -> Option<u64> {
+    left().map(|left| {
+        #[cfg(unix)]
+        let left = left.min(counted::unpromised() as u64);
+        left
+    })
+}

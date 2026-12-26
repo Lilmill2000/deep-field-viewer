@@ -78,17 +78,30 @@ fn child() {
     let mb_of = |i: usize| PICTURES[i].1 as u64 * PICTURES[i].2 as u64 * 3 >> 20;
     let mut on_screen = 0;
     // (The first again at the end: it fits.)
-    for i in (1..PICTURES.len()).chain([0]) {
+    let open = |i: usize| {
         v.app(|a| a.open_path(dir.join(name(i)), Trigger::Open));
         v.until("the answer", |a| a.pending_path.is_none() && a.loaded.is_some() && a.pending_boxes.is_empty() && a.late_boxes.is_empty());
         let win = v.win;
         assert!(win.run(Duration::from_secs(20), || win.seen(|s| s.posted.is_empty() && s.invalid.is_empty())), "{}: never quiet", name(i));
         let asked = v.win.seen(|s| std::mem::take(&mut s.asked));
         let here = v.app(|a| super::base_name(&a.picture.as_ref().expect("a picture stays").store.header().path));
-        let sees = v.colour_at(middle.0, middle.1);
+        (asked, here, v.colour_at(middle.0, middle.1))
+    };
+    for i in (1..PICTURES.len()).chain([0]) {
+        let (mut asked, mut here, mut sees) = open(i);
         // Where there is room for the picture before and for all a reader needs (JPEG
         // XL's some 20 bytes a pixel, others' far less), there is no excuse.
         let fits = mb_of(on_screen) + 8 * mb_of(i) + 60 <= mb.parse::<u64>().unwrap();
+        // (But that macOS has what a C library gave back up to two seconds later on an Apple chip,
+        // four on an Intel one, and counts it as ours until then: 46 MB of libjxl's, and OpenJPEG's
+        // reader, which leaves 64 MB to others, refused a small picture with 71 left (run
+        // 51901126476). Then it opens a little later, or it is a fault.)
+        if cfg!(target_os = "macos") && fits && !asked.is_empty() {
+            line += &format!(" (no {})", job::committed() >> 20);
+            std::thread::sleep(Duration::from_secs(4));
+            job::settle();
+            (asked, here, sees) = open(i);
+        }
         assert!(!fits || asked.is_empty(), "{} with {} MB:{line}; {asked:?}", name(i), job::committed() >> 20);
         if here == name(i) {
             on_screen = i;

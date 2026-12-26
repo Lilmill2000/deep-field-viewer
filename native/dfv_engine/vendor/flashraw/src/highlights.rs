@@ -23,6 +23,7 @@
 //! coloured speckles. Where no channel of the pixel is left, or the frame offers no ratio at
 //! all, there is no colour to rebuild and the pixel turns neutral.
 
+use crate::room::zeros;
 use crate::process::{Kernel, normalizer};
 use flashraw_core::{FrameInfo, PixelData, RawImage, SensorLayout, par};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,7 +68,7 @@ struct Grid {
 
 impl Grid {
     fn empty(width: usize, height: usize) -> Self {
-        Grid { width, height, values: vec![0.0; width * height], weights: vec![0.0; width * height] }
+        Grid { width, height, values: zeros::<f32>(width * height), weights: zeros::<f32>(width * height) }
     }
 
     /// The bilinear value at continuous grid position `(x, y)`.
@@ -184,7 +185,7 @@ const FIRST_CLIPPABLE: f32 = PILE_FROM - BIN;
 fn reaches(normalize: &Kernel<'_>, width: usize, height: usize, threshold: f32) -> bool {
     let found = AtomicBool::new(false);
     par::for_each_index(height.div_ceil(16), true, |chunk| {
-        let mut row = vec![0f32; width];
+        let mut row = zeros::<f32>(width);
         for y in chunk * 16..(chunk * 16 + 16).min(height) {
             if found.load(Ordering::Relaxed) {
                 return;
@@ -241,7 +242,7 @@ impl ClipField {
         let (ox, oy) = (origin.0 as usize, origin.1 as usize);
         let mut cells = vec![Cell::default(); cw * ch];
         par::for_each_row_chunk(&mut cells, cw, 8, true, |first, chunk| {
-            let mut row = vec![0f32; w * cpp];
+            let mut row = zeros::<f32>(w * cpp);
             for (j, out) in chunk.chunks_exact_mut(cw).enumerate() {
                 let mut sums = vec![([0f32; 3], [0u32; 3], [0f32; 3]); cw];
                 for dy in 0..cell {

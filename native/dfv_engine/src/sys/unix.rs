@@ -519,9 +519,14 @@ pub fn addresses() -> Option<u64> {
 
 /// Whether this process can have `bytes` more memory and `spare` besides. These
 /// systems give any block, and its pages as they are written to: only what is
-/// left now counts, against `spare`.
+/// left now counts, against `spare`; with too little, what the allocator keeps of
+/// the last picture is given back first.
 pub fn room_for(_bytes: usize, spare: usize) -> bool {
-    memory().is_none_or(|left| left >= spare as u64)
+    let has = || memory().is_none_or(|left| left >= spare as u64);
+    has() || {
+        trim();
+        has()
+    }
 }
 
 /// How much of `len` bytes from `at`, memory of our own, takes memory now:

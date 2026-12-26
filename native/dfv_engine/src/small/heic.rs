@@ -28,10 +28,12 @@ use std::sync::{Mutex, OnceLock};
 use super::hevc::{self, Sps};
 use super::heic_strips::Shape;
 use super::heif::{Coded, Failed, Nv12};
-use super::hevc_decoder::{with_session, Decoder, Format, Road, Session};
+use super::hevc_decoder::{with_session, Crew, Decoder, Format, Road, Session};
 use super::nv12::{blend, Look, Matrix, Rounding, Siting};
 use super::place::{crop_start, tiles_under, Canvas, Kept, Place};
+use crate::error::Error;
 use crate::isobmff::{Heif, Nclx, Property};
+use crate::room::{collected, more};
 use crate::store::RowsDone;
 use crate::work::{spread, spread_apart};
 
@@ -134,7 +136,11 @@ pub(crate) fn plan(file: &Heif, profile: bool) -> Option<Picture> {
             _ => {}
         }
     }
-    let data = tiles.iter().map(|&t| file.item_ranges(t).ok()).collect::<Option<Vec<_>>>()?;
+    let mut data = Vec::new();
+    more(&mut data, tiles.len()).ok()?;
+    for &t in &tiles {
+        data.push(file.item_ranges(t).ok()?);
+    }
     Some(Picture {
         grid,
         tile: (tw, th),
@@ -210,6 +216,11 @@ pub(crate) enum Stopped {
     Failed(Failed),
 }
 
+/// Not every tile came out of the decoder; `short`: of memory, meanwhile.
+pub(super) fn left_out(short: bool) -> Failed {
+    if short { Failed::Memory } else { Failed::NotPorted("the HEVC decoder left tiles out".to_string()) }
+}
+
 /// How many decoders a picture of `tiles` tiles gets from `workers` threads, of
 /// which more than `most` gain nothing (`Road::most_decoders`), and the threads
 /// of its own each has (0: Windows' choice).
@@ -241,20 +252,19 @@ impl Picture {
         if out.len() != w * h * 3 {
             return Err(Stopped::Failed(Failed::NotPorted("the frame and the picture differ in size".to_string())));
         }
-        let job = Job::new(self, data, out, cancel, rows);
+        let job = Job::new(self, data, out, cancel, rows).map_err(|_| Stopped::Failed(Failed::Memory))?;
         let (n, threads) = decoders(workers, self.data.len(), road.most_decoders());
-        let (n, _room) = road.room(n, [(self.tile.0 as u64 * self.tile.1 as u64, Format::PLAIN)], cancel)?;
-        let ran = with_session(road, |session| spread(n, n, |_| job.work(session, threads, workers)));
+        let pixels = self.tile.0 as u64 * self.tile.1 as u64;
+        let (n, each, _room) = road.room(n, [(pixels, Format::PLAIN)], cancel)?;
+        let crew = Crew { n, apart: false, each, pixels, stop: &|| job.stop.store(true, Ordering::Release) };
+        let ran = with_session(road, &crew, &|session| job.tiles_through(session, threads, workers));
         if job.cancelled() {
             return Err(Stopped::Cancelled);
         }
-        let failed = job.failed.into_inner().unwrap_or_else(|p| p.into_inner());
-        match (ran, failed) {
-            (Err(f), _) | (_, Some(f)) => Err(Stopped::Failed(f)),
-            _ if job.done.load(Ordering::Acquire) != self.data.len() => {
-                Err(Stopped::Failed(Failed::NotPorted("the HEVC decoder left tiles out".to_string())))
-            }
-            _ => Ok(()),
+        match ran {
+            Err(f) => Err(Stopped::Failed(f)),
+            Ok(short) if job.done.load(Ordering::Acquire) != self.data.len() => Err(Stopped::Failed(left_out(short))),
+            Ok(_) => Ok(()),
         }
     }
 
@@ -343,7 +353,6 @@ struct Job<'a> {
     /// Tiles converted.
     done: AtomicUsize,
     stop: AtomicBool,
-    failed: Mutex<Option<Failed>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -351,7 +360,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl<'a> Job<'a> {
-    fn new(p: &'a Picture, data: &'a [u8], out: &'a mut [u8], cancel: &'a AtomicI32, rows: &'a dyn RowsDone) -> Job<'a> {
+    fn new(p: &'a Picture, data: &'a [u8], out: &'a mut [u8], cancel: &'a AtomicI32, rows: &'a dyn RowsDone) -> Result<Job<'a>, Error> {
         let (cols, down) = p.grid;
         // A lane is a row of tiles, or a column when the picture lies on its side.
         let side = p.place.row[1] != 0;
@@ -366,10 +375,9 @@ impl<'a> Job<'a> {
         }
         let mut order: Vec<usize> = (0..cols * down).collect();
         order.sort_by_key(|&i| lane_of(if side { i % cols } else { i / cols }));
-        let tiles = (0..cols * down)
-            .map(|i| Tile { waiting: AtomicUsize::new(neighbours(p.grid, i).count()), nv12: Mutex::new(None), edges: OnceLock::new() })
-            .collect();
-        Job {
+        let tile = |i| Tile { waiting: AtomicUsize::new(neighbours(p.grid, i).count()), nv12: Mutex::new(None), edges: OnceLock::new() };
+        let tiles = collected(cols * down, (0..cols * down).map(tile))?;
+        Ok(Job {
             p,
             data,
             out: Canvas::new(out, p.place),
@@ -383,22 +391,15 @@ impl<'a> Job<'a> {
             spare: Mutex::new(Vec::new()),
             done: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
-            failed: Mutex::new(None),
-        }
+        })
     }
 
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Acquire) != 0
     }
 
-    /// One decoder's work: tiles, until there are none.
-    fn work(&self, session: &Session, threads: u32, workers: usize) {
-        if let Err(f) = self.tiles_through(session, threads, workers) {
-            self.stop.store(true, Ordering::Release);
-            lock(&self.failed).get_or_insert(f);
-        }
-    }
-
+    /// One decoder's work: tiles, until there are none. (An error of the session's is
+    /// handed on at once: the thread may have been left, and the job be gone.)
     fn tiles_through(&self, session: &Session, threads: u32, workers: usize) -> Result<(), Failed> {
         let mut decoder: Option<Decoder> = None;
         let mut mine: Vec<usize> = Vec::new();
@@ -583,7 +584,7 @@ pub(super) type Cells = Kept<Cell>;
 
 impl Picture {
     /// Nothing decoded yet.
-    pub(super) fn cells(&self) -> Cells {
+    pub(super) fn cells(&self) -> Result<Cells, Error> {
         Kept::new(self.grid, self.tile)
     }
 
@@ -650,11 +651,11 @@ pub(super) fn decode_apart(road: Road, data: &[u8], todo: &[One], cancel: &Atomi
     if todo.is_empty() {
         return Ok(());
     }
-    let (n, threads) = decoders(workers, todo.len(), road.most_decoders());
-    let sorts = (0..2).filter_map(|layer| todo.iter().find(|o| o.layer == layer)).map(|o| (o.size.0 as u64 * o.size.1 as u64, o.format));
-    let (n, _room) = road.room(n, sorts, cancel)?;
-    let (next, done, failed) = (AtomicUsize::new(0), AtomicUsize::new(0), Mutex::new(None));
-    let stopped = || cancel.load(Ordering::Acquire) != 0 || lock(&failed).is_some();
+    let (most, threads) = decoders(workers, todo.len(), road.most_decoders());
+    let sorts = || (0..2).filter_map(|layer| todo.iter().find(|o| o.layer == layer)).map(|o| (o.size.0 as u64 * o.size.1 as u64, o.format));
+    let (n, each, _room) = road.room(most, sorts(), cancel)?;
+    let (next, done, stop) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
+    let stopped = || cancel.load(Ordering::Acquire) != 0 || stop.load(Ordering::Acquire);
     let through = |session: &Session| -> Result<(), Failed> {
         let mut open: [Option<Decoder>; 2] = [None, None];
         let mut mine: [Vec<&One>; 2] = Default::default();
@@ -679,21 +680,26 @@ pub(super) fn decode_apart(road: Road, data: &[u8], todo: &[One], cancel: &Atomi
         }
         Ok(())
     };
-    let ran = with_session(road, |session| {
-        spread_apart(n, n, &|_| {
-            if let Err(f) = through(session) {
-                lock(&failed).get_or_insert(f);
-            }
-        })
-    });
-    if cancel.load(Ordering::Acquire) != 0 {
-        return Err(Stopped::Cancelled);
-    }
-    let failed = lock(&failed).take();
-    match ran.err().or(failed) {
-        Some(f) => Err(Stopped::Failed(f)),
-        None if done.load(Ordering::Acquire) != todo.len() => Err(Stopped::Failed(Failed::NotPorted("the HEVC decoder left tiles out".to_string()))),
-        None => Ok(()),
+    let pixels = sorts().map(|s| s.0).sum();
+    let mut again = false;
+    loop {
+        let n = if again { 1 } else { n };
+        let ran = with_session(road, &Crew { n, apart: true, each, pixels, stop: &|| stop.store(true, Ordering::Release) }, &through);
+        if cancel.load(Ordering::Acquire) != 0 {
+            return Err(Stopped::Cancelled);
+        }
+        let failed = match ran {
+            Err(f) => f,
+            Ok(short) if done.load(Ordering::Acquire) != todo.len() => left_out(short),
+            Ok(_) => return Ok(()),
+        };
+        // (Memory may have been short for a moment that nobody saw: before the picture is
+        // called damaged, one decoder tries once more.)
+        if again || road.always_says_why() || matches!(failed, Failed::Memory) {
+            return Err(Stopped::Failed(failed));
+        }
+        again = true;
+        (next.store(0, Ordering::Release), done.store(0, Ordering::Release), stop.store(false, Ordering::Release));
     }
 }
 
@@ -963,7 +969,7 @@ mod tests {
                 let want = plainly(&p, &y, &uv, stride);
                 let mut out = vec![0u8; want.len()];
                 let watch = Watch { out: out.as_ptr(), want: &want, row: p.place.size.0 * 3, told: Mutex::new(vec![]) };
-                let job = Job::new(&p, &[], &mut out, &quiet, &watch);
+                let job = Job::new(&p, &[], &mut out, &quiet, &watch).unwrap();
                 let mut order: Vec<usize> = (0..p.data.len()).collect();
                 for i in (1..order.len()).rev() {
                     order.swap(i, random.next(i + 1));

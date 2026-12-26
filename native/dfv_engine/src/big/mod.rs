@@ -47,6 +47,7 @@ use crate::small::{qoi, Refused};
 use crate::sink::upright_size;
 use crate::sniff::Kind;
 use crate::store::{Beside, Fill, Header, Order, Plan};
+use crate::sys::spare;
 use crate::{BAND, RAM_SHARE};
 
 /// Where a file can be gone on with: all that a reader has to know of what lies
@@ -311,11 +312,24 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget, asked: bool) -> Resu
     if !asked && std::fs::metadata(&header.file).map_or(0, |m| m.len()).saturating_mul(most) < budget.ram / 4 {
         return Ok(None);
     }
-    let Ok(data) = Mapped::open(&header.file, budget.ram, "picture") else { return Ok(None) };
+    let data = match Mapped::open(&header.file, budget.ram, "picture") {
+        Ok(data) => data,
+        // (The ordinary reader may find room again, and has no rows to give then: P6-L8.)
+        Err(e) if asked && e.kind == crate::error::ErrorKind::Memory => return Err(e),
+        Err(_) => return Ok(None),
+    };
     let len = data.len();
     let from = Source { file: header.file.clone(), data: Arc::new(data), ram: budget.ram, asked, threads: usable_cpus().unwrap_or(1), no: Cell::new(None), refused: Cell::new(None) };
+    // (What a kind was refused while it looked is no word about the picture: the ordinary
+    // reader would call it too big, or a camera's preview come of it.)
+    let before = (spare::times(), crate::room::left_out());
     // (Its look at a few rows is no look at what the whole picture takes.)
     let found = crate::how::go_on(None, || find(kind, &from));
+    if found.is_none() && before != (spare::times(), crate::room::left_out()) {
+        // (Unless its reader has reckoned that it needs more than there is: that says how much.)
+        let too_big = from.refused.take().filter(|_| asked).map(|why| Error::too_big(why).final_());
+        return Err(too_big.unwrap_or_else(|| Error::memory(messages::NO_MEMORY_OPEN)));
+    }
     if let Some(why) = from.no.take() {
         return Err(why);
     }

@@ -12,6 +12,9 @@
 #     frames too big for the memory; the lines it needs in src/lib.rs (`decode_inner`),
 #     options.rs, process.rs and edgeaware/mod.rs (the noise estimate in parts). Everything
 #     else is developed as before;
+#   - src/room.rs (new, 25 Dec 2026, P6-W5d): the buffers of process.rs, ahd.rs, bayer_alt.rs,
+#     edgeaware/mod.rs, highlights.rs and opcodes.rs that were `vec![0.0; n]` are its `zeros(n)`:
+#     refused memory they end the develop by unwinding with `NoRoom`, not the program;
 #   - this manifest: these lines, and no benchmark (its files, and criterion and
 #     proptest, which only that needs). The crate's own tests are kept:
 #     `cargo test -p flashraw`.

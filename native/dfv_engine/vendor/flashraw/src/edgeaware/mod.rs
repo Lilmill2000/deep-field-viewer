@@ -45,6 +45,7 @@
 //! results are bit-identical for any strip height, thread count or crop. On aarch64 the filter
 //! taps use fused multiply-adds, so results there differ from x86-64 by rounding.
 
+use crate::room::{reserve, zeros};
 use flashraw_core::CfaPattern;
 use std::f32::consts::FRAC_1_SQRT_2;
 use std::sync::OnceLock;
@@ -333,7 +334,7 @@ impl Plan {
         let p = self.t.period;
         let side = 2 + usize::from(self.beta > 0.0) + CORE_HALO;
         let (ry0, ry1) = (y0 - side, y1 + side);
-        let mut band = vec![0f32; (ry1 - ry0) * w];
+        let mut band = zeros::<f32>((ry1 - ry0) * w);
         for (i, row) in band.chunks_exact_mut(w).enumerate() {
             fetch(ry0 + i, row);
         }
@@ -345,6 +346,7 @@ impl Plan {
             let x0 = (ca - side) / p * p;
             let wl = (cb + side).min(w) - x0;
             tmp.clear();
+            reserve(&mut tmp, nr * (cb - ca));
             tmp.resize(nr * (cb - ca), [0f32; 3]);
             let mut local = |y: usize, row: &mut [f32]| {
                 let o = (y - ry0) * w + x0;
@@ -392,7 +394,7 @@ impl Plan {
     /// crop: 48 rows spread over the whole frame, so call it with the full frame's `fetch`.
     pub(crate) fn set_noise_from(&mut self, w: usize, h: usize, g_gain: f32, fetch: &mut dyn FnMut(usize, &mut [f32])) {
         // DFV CHANGE: in three parts, for `crate::bands`, which reads the rows apart.
-        let mut row = vec![0f32; w];
+        let mut row = zeros::<f32>(w);
         let mut v: Vec<f32> = Vec::with_capacity(NOISE_ROWS * w / 2);
         for y in noise_rows(h) {
             self.noise_of(y, &mut row, g_gain, fetch, &mut v);
@@ -464,7 +466,7 @@ impl Plan {
         let h = usize::from(self.beta > 0.0);
         let m = 2 + h;
         let (er, ec) = (nr + 2 * m, nc + 2 * m);
-        let mut rgb: [Vec<f32>; 3] = std::array::from_fn(|_| vec![0f32; er * ec]);
+        let mut rgb: [Vec<f32>; 3] = std::array::from_fn(|_| zeros::<f32>(er * ec));
         self.demosaic(w, (y0 - m, y1 + m), (xa - m, xb + m), wb, fetch, &mut rgb);
         let [r, g, bl] = &rgb;
         // Channel at plane position (iy, ix): the plane starts `m` pixels before (y0, xa).
@@ -483,10 +485,10 @@ impl Plan {
         // differences of the 3x3 window (Bayer) or the median of the filtered differences
         // (X-Trans). `d1[ch / 2]` holds the colour difference (R-G, B-G).
         let (e1r, e1c) = (nr + 2 + 2 * h, nc + 2 + 2 * h);
-        let mut d1 = [vec![0f32; e1r * e1c], vec![0f32; e1r * e1c]];
+        let mut d1 = [zeros::<f32>(e1r * e1c), zeros::<f32>(e1r * e1c)];
         let planes = [r, bl];
         if p != 2 {
-            let mut med = vec![0f32; e1c];
+            let mut med = zeros::<f32>(e1c);
             for (cc, pl) in planes.iter().enumerate() {
                 let df: Vec<f32> = pl.iter().zip(g).map(|(a, b)| a - b).collect();
                 for i in 0..e1r {
@@ -518,7 +520,7 @@ impl Plan {
                 }
             }};
         }
-        let mut inv = vec![0f32; e1c];
+        let mut inv = zeros::<f32>(e1c);
         for i in (0..e1r).filter(|_| p == 2) {
             let gc = &g[(i + 1) * ec + 1..(i + 1) * ec + 1 + e1c];
             for (v, &x) in inv.iter_mut().zip(gc) {
@@ -571,11 +573,11 @@ impl Plan {
         // Pass 2, over the core plus `h` pixels: the same gate over the differences of every
         // pixel (measured and pass-1 values), for the two colours the pixel does not measure.
         let (e2r, e2c) = (nr + 2 * h, nc + 2 * h);
-        let mut v2 = vec![[0f32; 3]; e2r * e2c];
+        let mut v2 = zeros::<[f32; 3]>(e2r * e2c);
         // Weight of the green re-estimate at red and blue sites (X-Trans only): full on clean
         // frames, none on the noisiest (the measured red and blue samples carry more noise).
         let xg = if p == 6 { (1.0 - 2.0 * self.beta).clamp(0.0, 1.0) } else { 0.0 };
-        let mut inv = vec![0f32; e2c];
+        let mut inv = zeros::<f32>(e2c);
         for i in 0..e2r {
             let c0 = (i + 2) * ec + 2;
             let gc = &g[c0..c0 + e2c];
@@ -655,8 +657,8 @@ impl Plan {
 
         // 1. White balanced mosaic, split by column phase so every filter tap is a
         //    contiguous run.
-        let mut planes = vec![0f32; p * nrb * pw + LANES];
-        let mut row = vec![0f32; w];
+        let mut planes = zeros::<f32>(p * nrb * pw + LANES);
+        let mut row = zeros::<f32>(w);
         for lr in 0..nrb {
             fetch(by0 + lr, &mut row);
             let cr = (by0 + lr + self.cy) % p;
@@ -686,7 +688,7 @@ impl Plan {
 
         // 2. sqrt(G0) on rows y0-2..y1+2, columns xa-2..xb+2.
         let (gr, gc) = (nr + 4, nc + 4);
-        let mut g = vec![0f32; gr * gc];
+        let mut g = zeros::<f32>(gr * gc);
         for i in 0..gr {
             let y = y0 + i - 2;
             let cr = (y + self.cy) % p;
@@ -715,7 +717,7 @@ impl Plan {
         // 3. Direction weights from the squared gradients of sqrt(G0): per direction the
         //    sum over 3x3 of the squared derivative, then w = 1/(E+eps)^2 normalised.
         let (dr, dc) = (nr + 2, nc + 2);
-        let mut dsq: [Vec<f32>; NDIR] = std::array::from_fn(|_| vec![0f32; dr * dc]);
+        let mut dsq: [Vec<f32>; NDIR] = std::array::from_fn(|_| zeros::<f32>(dr * dc));
         for a in 0..dr {
             let rm = &g[a * gc..a * gc + gc];
             let r0 = &g[(a + 1) * gc..(a + 2) * gc];
@@ -738,7 +740,7 @@ impl Plan {
                 q3[b] = d2 * d2;
             }
         }
-        let mut hsum: [Vec<f32>; NDIR] = std::array::from_fn(|_| vec![0f32; dr * nc]);
+        let mut hsum: [Vec<f32>; NDIR] = std::array::from_fn(|_| zeros::<f32>(dr * nc));
         for d in 0..NDIR {
             for a in 0..dr {
                 let s = &dsq[d][a * dc..(a + 1) * dc];
@@ -749,8 +751,8 @@ impl Plan {
                 }
             }
         }
-        let mut wts: [Vec<f32>; NDIR] = std::array::from_fn(|_| vec![0f32; nr * nc]);
-        let mut inv = vec![0f32; nc];
+        let mut wts: [Vec<f32>; NDIR] = std::array::from_fn(|_| zeros::<f32>(nr * nc));
+        let mut inv = zeros::<f32>(nc);
         for i in 0..nr {
             for d in 0..NDIR {
                 let h = &hsum[d];
@@ -860,7 +862,7 @@ fn median_row(a: &[f32], ec: usize, i: usize, out: &mut [f32]) {
     let (r0, r1, r2) =
         (&a[i * ec..i * ec + n + 2], &a[(i + 1) * ec..(i + 1) * ec + n + 2], &a[(i + 2) * ec..(i + 2) * ec + n + 2]);
     let m = n + 2;
-    let (mut lo, mut mi, mut hi) = (vec![0f32; m], vec![0f32; m], vec![0f32; m]);
+    let (mut lo, mut mi, mut hi) = (zeros::<f32>(m), zeros::<f32>(m), zeros::<f32>(m));
     for j in 0..m {
         let (a, b, c) = (r0[j], r1[j], r2[j]);
         let (x, y) = (a.min(b), a.max(b));

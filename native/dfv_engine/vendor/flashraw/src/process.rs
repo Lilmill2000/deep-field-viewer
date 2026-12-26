@@ -7,6 +7,7 @@
 //! The same operations exist as WGSL compute shaders in `flashraw-gpu`; tests check
 //! both paths agree.
 
+use crate::room::{Zero, reserve, zeros};
 use crate::RawPixelData;
 use crate::ahd;
 use crate::bayer_alt;
@@ -305,7 +306,7 @@ pub fn normalize(img: &RawImage, info: &FrameInfo, origin: (u32, u32), parallel:
     let cpp = img.cpp as usize;
     let calibs: Vec<Calib> = (0..cpp).map(|c| Calib::new(info, c)).collect();
     let w = img.width as usize;
-    let mut out = vec![0f32; img.data.len()];
+    let mut out = zeros::<f32>(img.data.len());
     let rl = w * cpp;
     par::for_each_row_chunk(&mut out, rl, 32, parallel, |first, chunk| {
         for (i, row) in chunk.chunks_mut(rl).enumerate() {
@@ -520,7 +521,7 @@ fn block_means(img: &RawImage, info: &FrameInfo, origin: (u32, u32), clip: f32) 
     let k = normalizer(img, info, origin);
     let (w, h) = (img.width as usize, img.height as usize);
     let (ox, oy) = k.origin;
-    let mut rows = vec![vec![0f32; w]; 6];
+    let mut rows = vec![zeros::<f32>(w); 6];
     let mut blocks: Vec<[f32; 3]> = Vec::new();
     for by in 0..h / 6 {
         for (i, r) in rows.iter_mut().enumerate() {
@@ -896,7 +897,7 @@ struct RowCache {
 
 impl RowCache {
     fn new(len: usize) -> Self {
-        RowCache { rows: std::array::from_fn(|_| (usize::MAX, vec![0f32; len])), tick: [0; 4], clock: 0 }
+        RowCache { rows: std::array::from_fn(|_| (usize::MAX, zeros::<f32>(len))), tick: [0; 4], clock: 0 }
     }
     fn get(&mut self, k: &Kernel, y: usize) -> usize {
         self.clock += 1;
@@ -1216,7 +1217,7 @@ impl Kernel<'_> {
             (None, None, Some(_)) => bayer_alt::HALO,
             (None, None, None) => 0,
         };
-        let mut row = vec![[0f32; 3]; ow];
+        let mut row = zeros::<[f32; 3]>(ow);
         if halo == 0 {
             for i in 0..count {
                 self.row(cache, first + i, &mut row);
@@ -1255,6 +1256,7 @@ impl Kernel<'_> {
             let measured = [0, 1, 2].map(|c| 1.0 / self.dm_wb[c]);
             let mut fin: Vec<[f32; 3]> = Vec::new();
             let mut emit = |c0: usize, cw: usize, px: &[[f32; 3]]| {
+                reserve(&mut fin, px.len());
                 fin.resize(px.len(), [0.0; 3]);
                 finish_run(px, &mut fin, (k, measured), &self.m, self.levels, self.highlights, &self.recon);
                 for (n, r) in fin.chunks_exact(cw).enumerate() {
@@ -1546,7 +1548,7 @@ pub fn develop(
         return Ok(Developed { width, height, rgb });
     }
     let k = kernel(img, info, origin, params, crop);
-    let mut out = vec![0f32; ow as usize * oh as usize * 3];
+    let mut out = zeros::<f32>(ow as usize * oh as usize * 3);
     let rl = ow as usize * 3;
     par::for_each_row_chunk(&mut out, rl, k.strip_rows(), parallel, |first, chunk| {
         let mut cache = RowCache::new(img.width as usize * img.cpp as usize);
@@ -1919,11 +1921,11 @@ fn run_oriented<T, const N: usize>(
     enc: impl Encode<T, N>,
 ) -> Result<(u32, u32, Vec<T>)>
 where
-    T: Copy + Default + Send + Sync,
+    T: Zero + Send + Sync,
 {
     let swap = o.swaps_dimensions();
     let (dw, dh) = if swap { (h, w) } else { (w, h) };
-    let mut out = vec![T::default(); dw * dh * N];
+    let mut out = zeros::<T>(dw * dh * N);
     // Destination strips: horizontal (rows) normally, vertical (columns) when transposing,
     // so each strip corresponds to a contiguous range of developed rows.
     let strip = k.strip_rows();
@@ -1974,7 +1976,7 @@ where
         };
         match band {
             None if k.strip_rows() == STRIP as usize => {
-                let mut rgb = vec![[0f32; 3]; w];
+                let mut rgb = zeros::<[f32; 3]>(w);
                 for i in 0..count {
                     let y = src_row(i);
                     k.row(&mut cache, y, &mut rgb);
@@ -1993,6 +1995,7 @@ where
                     let px = match gain {
                         Some(g) => {
                             gained.clear();
+                            reserve(&mut gained, px.len());
                             gained.extend_from_slice(px);
                             g.apply(first + n, x0, gained.as_flattened_mut());
                             &gained[..]
@@ -2023,7 +2026,7 @@ where
             }
             _ => {
                 let first = if rev_y { src_row(count - 1) } else { src_row(0) };
-                let mut buf = vec![[0f32; 3]; w * count];
+                let mut buf = zeros::<[f32; 3]>(w * count);
                 k.strip(&mut cache, first, count, &mut buf);
                 if let Some(hook) = band {
                     hook(first, &mut buf);
@@ -2167,11 +2170,11 @@ fn encode_developed<T, const N: usize>(
     parallel: bool,
 ) -> (u32, u32, Vec<T>)
 where
-    T: Copy + Default + Send,
+    T: Zero + Send,
 {
     let (w, h) = (d.width as usize, d.height as usize);
     let (ow, oh) = if orientation.swaps_dimensions() { (h, w) } else { (w, h) };
-    let mut out = vec![T::default(); ow * oh * N];
+    let mut out = zeros::<T>(ow * oh * N);
     par::for_each_row_chunk(&mut out, ow * N, 16, parallel, |first, chunk| {
         for (i, row) in chunk.chunks_mut(ow * N).enumerate() {
             let oy = first + i;
@@ -2252,10 +2255,10 @@ impl Banded {
             .and_then(|n| n.checked_mul(enc.channels() as usize))
             .ok_or_else(|| Error::LimitExceeded(format!("{width}x{height} output")))?;
         let data = match enc {
-            RgbEncoding::Rgba8 => RawPixelData::U8(vec![0; n]),
-            RgbEncoding::Srgb16 | RgbEncoding::Linear16 => RawPixelData::U16(vec![0; n]),
-            RgbEncoding::LinearF16 => RawPixelData::F16(vec![0; n]),
-            RgbEncoding::LinearF32 => RawPixelData::F32(vec![0.0; n]),
+            RgbEncoding::Rgba8 => RawPixelData::U8(zeros(n)),
+            RgbEncoding::Srgb16 | RgbEncoding::Linear16 => RawPixelData::U16(zeros(n)),
+            RgbEncoding::LinearF16 => RawPixelData::F16(zeros(n)),
+            RgbEncoding::LinearF32 => RawPixelData::F32(zeros::<f32>(n)),
         };
         Ok(Banded { enc, orientation, width, height, data })
     }
@@ -2341,7 +2344,7 @@ impl Place {
                 self.parallel,
                 |top, chunk| {
                     // The encoders take whole pixels.
-                    let mut row = vec![[0f32; 3]; w];
+                    let mut row = zeros::<[f32; 3]>(w);
                     for (i, line) in chunk.chunks_exact_mut(w * N).enumerate() {
                         let sy = if reversed { rows - 1 - (top + i) } else { top + i };
                         for (d, p) in row.iter_mut().zip(src[sy * w * 3..(sy + 1) * w * 3].chunks_exact(3)) {

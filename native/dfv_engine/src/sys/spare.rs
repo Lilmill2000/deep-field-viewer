@@ -256,7 +256,7 @@ pub(super) fn at_once(layout: Layout) -> *mut u8 {
 /// it is asked for until it is there.
 #[cold]
 #[inline(never)]
-pub(super) fn refused(again: impl Fn() -> *mut u8) -> *mut u8 {
+pub fn refused(again: impl Fn() -> *mut u8) -> *mut u8 {
     TIMES.fetch_add(1, AcqRel);
     let own = own();
     if own.is_some_and(|i| MAY_BE_REFUSED[i].load(Relaxed)) {

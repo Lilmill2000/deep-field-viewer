@@ -1474,7 +1474,8 @@ impl Store {
         // (Planned as `open` plans: what is read here is never held reduced.
         // A kind of `big` is asked for its rows in any case.)
         let how = How { held: false, ..self.header.asked };
-        how::planning(how, || crate::reduced::RegionReader::new(&self.header, Budget::now(), self.marks.as_ref()))
+        // (Refused memory while it is planned, it isn't one that "can't read a region".)
+        how::planning(how, || unless_no_memory(messages::NO_MEMORY_TO_READ, || crate::reduced::RegionReader::new(&self.header, Budget::now(), self.marks.as_ref())))
     }
 
     pub fn header(&self) -> &Header {

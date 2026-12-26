@@ -122,6 +122,18 @@ pub fn more<T>(list: &mut Vec<T>, n: usize) {
     }
 }
 
+/// `value` put into `list`, with `more` before it. (One look at its length: for lists into
+/// which millions go.)
+#[inline]
+pub fn put<T>(list: &mut Vec<T>, value: T) {
+    if list.len() == list.capacity() {
+        grown(list, 1, false);
+        list.push(value);
+    } else {
+        list.push(value);
+    }
+}
+
 /// The same for all that will ever be put into it.
 #[inline]
 pub fn all<T>(list: &mut Vec<T>, n: usize) {

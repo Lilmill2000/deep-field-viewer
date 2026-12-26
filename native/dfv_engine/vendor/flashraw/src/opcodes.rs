@@ -14,6 +14,7 @@
 //! reported ([`OpcodeStatus`]). Warps are run by [`crate::lens`]: required ones always,
 //! optional ones when lens correction asks for them.
 
+use crate::room::zeros;
 use crate::process::{self, DevelopParams, Developed, RgbEncoding};
 use crate::{CorruptionPolicy, Demosaic, OpcodeState, OpcodeStatus, OutputFormat, RawPixelData};
 use flashraw_codecs::dng_opcodes::{self, Opcode, OpcodeEntry, PlaneImage};
@@ -312,7 +313,7 @@ impl Lists {
                 dng_opcodes::apply_u16(ops, &mut pi, period, parallel);
             }
             PixelData::U16(v) => {
-                let mut f = vec![0f32; v.len()];
+                let mut f = zeros::<f32>(v.len());
                 par::for_each_row_chunk(&mut f, w * cpp, 64, parallel, |y0, rows| {
                     let src = &v[y0 * w * cpp..y0 * w * cpp + rows.len()];
                     for (d, &s) in rows.iter_mut().zip(src) {
@@ -536,7 +537,7 @@ impl Lists {
         self.apply_list3(&mut dev, dw, dh, info, x0, y0, parallel);
         let (cx, cy) = ((c.x - win.x) as usize, (c.y - win.y) as usize);
         let (cw, ch) = (c.width as usize, c.height as usize);
-        let mut rgb = vec![0f32; cw * ch * 3];
+        let mut rgb = zeros::<f32>(cw * ch * 3);
         par::for_each_row_chunk(&mut rgb, cw * 3, 16, parallel, |first, out| {
             for (i, row) in out.chunks_exact_mut(cw * 3).enumerate() {
                 let src = &dev[((cy + first + i) * dw as usize + cx) * 3..][..cw * 3];

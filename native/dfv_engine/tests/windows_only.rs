@@ -201,7 +201,7 @@ fn what_is_windows_is_marked() {
     let mut all = sources("src");
     assert!(all.len() > 100, "{} files", all.len());
     let whole = whole_files(&all);
-    assert_eq!(whole, ["src/rare/jxr/wic.rs", "src/small/mf.rs", "src/small/wic.rs", "src/sys/views.rs", "src/sys/windows.rs"]);
+    assert_eq!(whole, ["src/rare/jxr/wic.rs", "src/small/crew.rs", "src/small/mf.rs", "src/small/wic.rs", "src/sys/views.rs", "src/sys/windows.rs"]);
     all.extend(sources("tests"));
     let out = faults(&all, &whole);
     assert!(out.is_empty(), "outside cfg(windows):\n{}", out.join("\n"));

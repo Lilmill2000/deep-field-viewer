@@ -122,6 +122,8 @@ pub mod lens;
 pub mod gpu;
 mod opcodes;
 mod options;
+mod room;
+pub use room::NoRoom;
 // Host-side develop kernels, shared with the GPU crate's equivalence tests. Not part
 // of the stable API.
 mod fallback;

@@ -43,6 +43,7 @@ use crate::isobmff::{self, At, Colour, Heif, Nclx, Property, Samples, Track, ALP
 use crate::mapped::Mapped;
 use crate::messages;
 use crate::rich::Got;
+use crate::room::{more, places};
 use crate::small::nv12::Siting;
 use crate::small::place::{crop_start, Canvas, Place};
 use crate::small::{fits_room, slurp, Refused};
@@ -128,7 +129,11 @@ impl Layer {
         if let Some(&t) = tiles.iter().find(|&&t| file.item(t).is_none_or(|i| i.kind != *b"av01")) {
             return Err(format!("item {t} is no AV1 picture"));
         }
-        let data = tiles.iter().map(|&t| file.item_ranges(t)).collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        let mut data = Vec::new();
+        more(&mut data, tiles.len()).map_err(|e| e.reason)?;
+        for &t in tiles {
+            data.push(file.item_ranges(t).map_err(|e| e.to_string())?);
+        }
         let properties: Vec<&Property> = file.properties_of(first).into_iter().map(|(p, _)| p).collect();
         let mut layer = Layer::single(file.data(), data, &properties)?;
         if let Some(g) = grid {
@@ -488,11 +493,11 @@ impl Whole for Avif {
         }
         let (p, data) = (&self.picture, &self.data);
         let opaque = if let Some(out) = lit::Lit::<3>::new(p, p.place, out) {
-            Job::new(p, data, &out, cancel, workers, rows).run()?;
+            Job::new(p, data, &out, cancel, workers, rows)?.run()?;
             out.opaque
         } else {
             let out = Page::new(out, p.place);
-            Job::new(p, data, &out, cancel, workers, rows).run()?;
+            Job::new(p, data, &out, cancel, workers, rows)?.run()?;
             out.opaque
         };
         if opaque.into_inner() {
@@ -582,19 +587,20 @@ struct Job<'a> {
 }
 
 impl<'a> Job<'a> {
-    fn new(p: &'a Picture, file: &'a [u8], out: &'a dyn Out, cancel: &'a AtomicI32, workers: usize, rows: &'a dyn RowsDone) -> Job<'a> {
+    fn new(p: &'a Picture, file: &'a [u8], out: &'a dyn Out, cancel: &'a AtomicI32, workers: usize, rows: &'a dyn RowsDone) -> Result<Job<'a>, Error> {
         let layers = [Some(&p.colour), p.alpha.as_ref()];
         let bytes: usize = layers.iter().flatten().flat_map(|l| &l.data).flatten().map(|(from, to)| to - from).sum();
         let samples: u128 = layers.iter().flatten().map(|l| l.bytes() / if l.stream.format.bits > 8 { 2 } else { 1 }).sum();
         let lanes = p.colour.grid.1;
         // (The transparency need not be cut into the same tiles.)
         let mut left: Vec<AtomicUsize> = (0..lanes).map(|_| AtomicUsize::new(0)).collect();
+        let frames = |l: Option<&Layer>| places(l.map_or(0, |l| l.data.len()));
         for l in layers.into_iter().flatten() {
             for i in 0..l.data.len() {
                 *left[lane(p, l, i)].get_mut() += 1;
             }
         }
-        Job {
+        Ok(Job {
             p,
             file,
             out,
@@ -603,12 +609,12 @@ impl<'a> Job<'a> {
             decoders: decoders(workers, p.colour.data.len(), samples, bytes as u128),
             rows,
             next: AtomicUsize::new(0),
-            frames: layers.map(|l| l.map_or(Vec::new(), |l| l.data.iter().map(|_| OnceLock::new()).collect())),
+            frames: [frames(layers[0])?, frames(layers[1])?],
             left,
             front: Mutex::default(),
             stop: AtomicBool::new(false),
             failed: Mutex::new(None),
-        }
+        })
     }
 
     /// All of it.
@@ -946,7 +952,7 @@ mod tests {
     fn decoded(p: &Picture, file: &[u8], workers: usize, rows: &dyn RowsDone, out: &mut [u8]) {
         let quiet = AtomicI32::new(0);
         let out = Page { canvas: Canvas::new(out, p.place), opaque: AtomicBool::new(true) };
-        let job = Job::new(p, file, &out, &quiet, workers, rows);
+        let job = Job::new(p, file, &out, &quiet, workers, rows).unwrap();
         let n = job.decoders.0;
         spread(n, n, |_| job.work());
         assert!(lock(&job.failed).is_none());

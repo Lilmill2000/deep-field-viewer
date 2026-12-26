@@ -282,7 +282,7 @@ impl Frame {
         for plane in 0..if format.layout == LAYOUT_I400 { 1 } else { 3 } {
             let (x, y) = if plane > 0 { format.halved() } else { (0, 0) };
             let (w, h) = (size.0.div_ceil(1 << x), size.1.div_ceil(1 << y));
-            let (columns, rows) = (between(self.size().0, size.0, x), between(self.size().1, size.1, y));
+            let (columns, rows) = (between(self.size().0, size.0, x)?, between(self.size().1, size.1, y)?);
             // In words, of two samples each where they are bytes.
             let stride = if format.bits > 8 { w } else { w.div_ceil(2) };
             let own = &mut to.1[plane];
@@ -320,10 +320,12 @@ type Between = ([usize; 2], u32);
 /// Where the samples of `to` pixels lie among those of `from`, which show the
 /// same; `halved`: a sample for two pixels (1), midway between them, or for
 /// each (0).
-fn between(from: usize, to: usize, halved: usize) -> Vec<Between> {
+fn between(from: usize, to: usize, halved: usize) -> Result<Vec<Between>, Failed> {
     let last = from.div_ceil(1 << halved) - 1;
     let place = |i: usize| ((2 * i + 1) * from * 128 / to).saturating_sub(128).min(last * 256);
-    (0..to.div_ceil(1 << halved)).map(place).map(|at| ([at / 256, (at / 256 + 1).min(last)], (at % 256) as u32)).collect()
+    let n = to.div_ceil(1 << halved);
+    let all = (0..n).map(place).map(|at| ([at / 256, (at / 256 + 1).min(last)], (at % 256) as u32));
+    crate::room::collected(n, all).map_err(|_| Failed::Memory)
 }
 
 impl Drop for Frame {

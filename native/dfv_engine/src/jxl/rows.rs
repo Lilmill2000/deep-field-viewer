@@ -75,7 +75,7 @@ struct Code {
 }
 
 impl Code {
-    /// None: it isn't one for `ByRows`. The error is the disk's, which didn't take the scratch file.
+    /// None: it isn't one for `ByRows`. The error is the disk's, which didn't take the scratch file, or lack of memory.
     fn of(file: &Arc<Mapped>) -> Result<Option<Code>, Error> {
         let parts = || boxes(file).take_while(|(kind, _)| kind != b"jxlc").filter(|(kind, _)| kind == b"jxlp").map(|(_, part)| part);
         if !file.starts_with(b"\0\0\0\x0cJXL ") || parts().nth(1).is_none() {
@@ -84,7 +84,7 @@ impl Code {
         let len = parts().map(|part| part.len().saturating_sub(4)).sum::<usize>();
         let Ok(rows) = u32::try_from(len.div_ceil(3 << 20)) else { return Ok(None) };
         let out = match crate::reduced::spill_frame(1 << 20, rows, None) {
-            Err(e) if e.kind == ErrorKind::Os => return Err(e),
+            Err(e) if matches!(e.kind, ErrorKind::Os | ErrorKind::Memory) => return Err(e),
             made => made.ok(),
         };
         let Some(out) = out else { return Ok(None) };
@@ -133,7 +133,11 @@ impl ByRows {
         data: &Arc<Mapped>, ram: u64, threads: usize, wants: impl FnOnce(usize, usize) -> bool, room: impl Fn((usize, usize), usize, u128) -> Option<usize>,
     ) -> Result<Option<(ByRows, usize)>, Error> {
         let budget = Budget { ram, workers: 1 };
-        let Ok((mut head, _)) = frames::counted(data, budget, 0) else { return Ok(None) };
+        let mut head = match frames::counted(data, budget, 0) {
+            Ok((head, _)) => head,
+            Err(e) if e.kind == ErrorKind::Memory => return Err(e),
+            Err(_) => return Ok(None),
+        };
         let (w, px) = (head.width as usize, head.width as u128 * head.height as u128);
         // (Groups are 128 rows high at the least. This is before the scratch file is made.)
         if !wants(w, head.height as usize) || room((w, head.height as usize), 128, takes(px, w, 128, 2, 1)).is_none() {
@@ -165,7 +169,9 @@ impl ByRows {
     /// byte a pixel by then.)
     pub(super) fn never(data: &Arc<Mapped>, head: &Head, ram: u64) -> bool {
         let ram = ram.max(u64::from(head.width) * u64::from(head.height) + (64 << 20));
-        ByRows::of(data, head, ram, 1).is_ok_and(|this| this.is_some_and(|this| this.begin(&mut head.clone(), &NEVER).is_err()))
+        let before = crate::room::left_out();
+        let not = ByRows::of(data, head, ram, 1).is_ok_and(|this| this.is_some_and(|this| this.begin(&mut head.clone(), &NEVER).is_err()));
+        not && crate::room::left_out() == before
     }
 
     pub(crate) fn size(&self) -> (usize, usize) {
@@ -226,7 +232,12 @@ impl ByRows {
                 }
             }
         });
-        let (dec, canvas) = got?;
+        // (`big::plan` and `never` ask whether it was that, or can't be done.)
+        let (dec, canvas) = got.inspect_err(|e| {
+            if e.kind == ErrorKind::Memory && !memory.capped() {
+                crate::room::leave_out();
+            }
+        })?;
         workers.cancel = &NEVER;
         Ok((Open { dec, canvas, _inks: inks, _runner: runner, workers, memory, _data: self.data.clone() }, turn, unit))
     }

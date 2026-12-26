@@ -12,7 +12,7 @@ use crate::span::{Span, TileAlignedSpan};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use hayro_syntax::dfv::more; // DFV CHANGE
+use hayro_syntax::dfv::{more, put}; // DFV CHANGE
 use vello_common::encode::{EncodedImage, EncodedPaint};
 use vello_common::filter::FilterLayerPlacement;
 use vello_common::geometry::RectU16;
@@ -79,15 +79,13 @@ impl RowState {
             RenderCmd::PushBuf(_) | RenderCmd::PopBuf => {}
         }
 
-        more(&mut self.render_cmds, 1); // DFV CHANGE
-        self.render_cmds.push(cmd);
+        put(&mut self.render_cmds, cmd); // DFV CHANGE
     }
 
     #[inline]
     pub(super) fn push_buf(&mut self) {
         let push_cmd_idx = self.render_cmds.len();
-        more(&mut self.render_cmds, 1); // DFV CHANGE
-        self.render_cmds.push(RenderCmd::PushBuf(None));
+        put(&mut self.render_cmds, RenderCmd::PushBuf(None)); // DFV CHANGE
         self.layer_stack.push(RowLayerState {
             push_cmd_idx,
             span: None,
@@ -103,8 +101,7 @@ impl RowState {
             _ => unreachable!("layer stack must point to a PushBuf command"),
         }
 
-        more(&mut self.render_cmds, 1); // DFV CHANGE
-        self.render_cmds.push(RenderCmd::PopBuf);
+        put(&mut self.render_cmds, RenderCmd::PopBuf); // DFV CHANGE
 
         self.layer_depth -= 1;
     }
@@ -113,8 +110,7 @@ impl RowState {
     pub(super) fn push_depth_fill(&mut self, cmd: DepthFill, draw_id: u32) {
         let span = cmd.span();
         self.depth.include_span(span, draw_id);
-        more(&mut self.depth_cmds, 1); // DFV CHANGE
-        self.depth_cmds.push(cmd);
+        put(&mut self.depth_cmds, cmd); // DFV CHANGE
     }
 
     #[inline]

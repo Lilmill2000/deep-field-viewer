@@ -812,7 +812,7 @@ fn sha256(data: &[u8]) -> String {
 #[test]
 fn a_dependent_slice_segment_is_no_slice_of_its_own() {
     use dfv_engine::small::heif::{Coded as Px, Nv12};
-    use dfv_engine::small::hevc_decoder::with_session;
+    use dfv_engine::small::hevc_decoder::{with_session, Crew};
 
     assert_eq!(sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     let _one = alone();
@@ -825,15 +825,15 @@ fn a_dependent_slice_segment_is_no_slice_of_its_own() {
         if by_libheif(road) {
             continue;
         }
-        let mut hash = String::new();
-        with_session(road, |session| {
+        let hash = std::sync::Mutex::new(String::new());
+        with_session(road, &Crew { n: 1, apart: true, each: 0, pixels: 0, stop: &|| () }, &|session| {
             let mut take = |_: usize, px: Px| {
                 let Px::Nv12(Nv12 { bytes, stride, uv }) = px else { panic!("not NV12") };
                 // (Windows gives the four rows above the stream's window, too.)
                 let up = if road.shows_windows() { 0 } else { 4 };
                 let luma = (up..up + 48).flat_map(|y| y * stride..y * stride + 28);
                 let chroma = (0..2).flat_map(|k| (up / 2..up / 2 + 24).flat_map(move |y| (0..14).map(move |x| uv + y * stride + 2 * x + k)));
-                hash = sha256(&luma.chain(chroma).map(|at| bytes[at]).collect::<Vec<u8>>());
+                *hash.lock().unwrap() = sha256(&luma.chain(chroma).map(|at| bytes[at]).collect::<Vec<u8>>());
                 Ok(())
             };
             // SAFETY: this is the thread of the session.
@@ -842,9 +842,10 @@ fn a_dependent_slice_segment_is_no_slice_of_its_own() {
                 d.give(&head, &coded, &mut take).unwrap();
                 d.finish(&mut take).unwrap();
             }
+            Ok(())
         })
         .unwrap();
-        assert_eq!(hash, "0e0b7da7a9b8c3e82416f25c9fcefad3613f146a97d4c070832a4995f7a9e3d2", "{road:?}");
+        assert_eq!(hash.into_inner().unwrap(), "0e0b7da7a9b8c3e82416f25c9fcefad3613f146a97d4c070832a4995f7a9e3d2", "{road:?}");
     }
 }
 

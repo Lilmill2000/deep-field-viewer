@@ -139,7 +139,7 @@ impl AvifFrames {
             sheet = Sheet { canvas: Canvas::of(&mut self.px, self.picture.place) };
             &sheet
         };
-        let job = Job::new(&self.picture, &self.data, out, cancel, self.workers, &Unheard);
+        let job = Job::new(&self.picture, &self.data, out, cancel, self.workers, &Unheard).map_err(|_| Failed::Memory)?;
         for (which, frame) in [Some(colours), cover].into_iter().enumerate() {
             if let Some(frame) = frame {
                 job.landed(which, 0, frame);

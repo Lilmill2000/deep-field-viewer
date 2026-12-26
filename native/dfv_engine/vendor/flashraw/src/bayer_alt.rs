@@ -22,6 +22,7 @@
 //! scored below the colour-difference method of [`Method::Rcd`] on every measure at every noise
 //! level, so it was not kept.
 
+use crate::room::zeros;
 use flashraw_core::CfaPattern;
 
 /// Mosaic samples needed around a pixel (even, so the colour of a pixel follows from the parity of
@@ -71,7 +72,7 @@ impl Plan {
         fetch: &mut dyn FnMut(usize, &mut [f32]),
         out: &mut crate::process::PixelSink<'_>,
     ) {
-        let mut buf = vec![[0f32; 3]; (rows.1 - rows.0) * (cols.1 - cols.0)];
+        let mut buf = zeros::<[f32; 3]>((rows.1 - rows.0) * (cols.1 - cols.0));
         self.develop(w, rows, cols, wb, fetch, &mut buf);
         out(0, cols.1 - cols.0, &buf);
     }
@@ -121,8 +122,8 @@ impl Plan {
         let (nr, nc) = (y1 - y0, xb - xa);
         debug_assert!(y0 >= HALO && xa >= HALO && xb + HALO <= w && out.len() == nr * nc);
         let (er, bw) = (nr + 2 * HALO, nc + 2 * HALO);
-        let mut m = vec![0f32; er * bw];
-        let mut row = vec![0f32; w];
+        let mut m = zeros::<f32>(er * bw);
+        let mut row = zeros::<f32>(w);
         for i in 0..er {
             let y = y0 + i - HALO;
             fetch(y, &mut row);
@@ -133,7 +134,7 @@ impl Plan {
         }
         // Column chunks keep the working planes in cache (a full-width band of several planes is
         // megabytes per thread). Results do not depend on the chunking: each pixel reads only its halo.
-        let mut mc = vec![0f32; er * (CHUNK + 2 * HALO)];
+        let mut mc = zeros::<f32>(er * (CHUNK + 2 * HALO));
         let mut c0 = 0;
         while c0 < nc {
             let cw = CHUNK.min(nc - c0);
@@ -235,7 +236,7 @@ impl Band<'_> {
         const EPS: f32 = 1e-4;
         let (er, bw, m) = (self.er, self.bw, self.m);
         // Low pass of the mosaic, `[1 2 1; 2 4 2; 1 2 1] / 16`, for rows and columns 1.. from the edges.
-        let mut l = vec![0f32; er * bw];
+        let mut l = zeros::<f32>(er * bw);
         let n = bw - 2;
         for i in 1..er - 1 {
             let (a, b, c) = (row(m, bw, i - 1), row(m, bw, i), row(m, bw, i + 1));
@@ -302,7 +303,7 @@ impl Band<'_> {
         const EPS: f32 = 1e-4;
         let (bw, m) = (self.bw, self.m);
         let e: Vec<f32> = m.iter().zip(g).map(|(a, b)| a - b).collect();
-        let (mut hm, mut vm, mut dg) = (vec![0f32; nc], vec![0f32; nc], vec![0f32; nc]);
+        let (mut hm, mut vm, mut dg) = (zeros::<f32>(nc), zeros::<f32>(nc), zeros::<f32>(nc));
         let j0 = HALO;
         for oi in 0..nr {
             let i = oi + HALO;

@@ -39,6 +39,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 
+use crate::messages;
+use crate::room::had;
+
 /// The most items `iinf` may list. libheif's limit is 1000 ("iinf box contains
 /// 1001 items, which exceeds the security limit of 1000 items", measured
 /// 2026-12-20), and Python shows a file with more with no profile. That is a
@@ -486,6 +489,10 @@ impl<'a> Heif<'a> {
         if infes.len() != count {
             return bad(format!("'iinf' says {count} items but holds {}", infes.len()));
         }
+        // (Said as a refusal, not as damage: `work::may_be_memory`.)
+        if !had(&mut self.items, count) {
+            return bad(messages::NO_MEMORY_TO_READ);
+        }
         for infe in infes {
             let mut e = Body::new(data, *infe);
             let (v, flags) = e.full()?;
@@ -587,6 +594,9 @@ impl<'a> Heif<'a> {
             let mut b = Body::new(data, *ipma);
             let (version, flags) = b.full()?;
             let count = b.u32()? as usize;
+            if self.associations.try_reserve(count.min(self.items.len())).is_err() {
+                return bad(messages::NO_MEMORY_TO_READ);
+            }
             for _ in 0..count {
                 let id = if version < 1 { b.u16()? as u32 } else { b.u32()? };
                 let n = b.u8()? as usize;

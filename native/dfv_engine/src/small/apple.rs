@@ -3,12 +3,12 @@
 //!
 //! ImageIO hands out the picture as it is coded and says apart how it is to be
 //! turned, so `place.rs` turns it; that it isn't turned already is seen by its size
-//! where that tells ([`Shown::place`]). Core Graphics draws it, [`ROWS`] rows at a
-//! time, into rows of our own: in the picture's own colour space where the file has
-//! a profile, so that the numbers stay what they are, else in sRGB. HDR (PQ, HLG)
-//! is asked for as HDR and drawn in its own curve at 16 bits, for the tone curve
-//! that every system shares (`colour/nclx.rs`); macOS before 14 can't, and Apple's
-//! curve shows there.
+//! where that tells ([`Shown::place`]). Core Graphics draws it, all at once or, with
+//! little memory, [`ROWS`] rows at a time, into rows of our own: in the picture's
+//! own colour space where the file has a profile, so that the numbers stay what they
+//! are, else in sRGB. HDR (PQ, HLG) is asked for as HDR and drawn in its own curve at
+//! 16 bits, for the tone curve that every system shares (`colour/nclx.rs`); macOS
+//! before 14 can't, and Apple's curve shows there.
 
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr::null;
@@ -28,7 +28,10 @@ use crate::store::{Header, RowsDone};
 /// What `how` calls the reader.
 pub(super) const NAME: &str = "ImageIO";
 
-/// Rows drawn at a time.
+/// Rows drawn at a time, where there is no room for all: each time the whole picture may be
+/// decoded once more, as ImageIO doesn't always keep what it was told to (P6-L8: 22 megapixels
+/// in tiles took 88 s in 23 pieces, and 5 s as 23 files of two rows of tiles each. That this is
+/// why isn't proven: one of 10 bits, turned, took 9 to 11 s on an M1 where that took 191.)
 const ROWS: usize = 256;
 
 /// Whether it can be used on this PC: every macOS has it.
@@ -265,10 +268,16 @@ impl Shown {
             const NONE_SKIP_LAST: u32 = 5;
             const LITTLE_16: u32 = 1 << 12;
             let (deep, info) = if light.is_some() { (true, NONE_SKIP_LAST | LITTLE_16) } else { (false, NONE_SKIP_LAST) };
-            let n = ROWS.min(h);
             let words = if deep { 4 * w } else { 2 * w };
             let mut part: Vec<u16> = Vec::new();
-            part.try_reserve_exact(words * n).map_err(|_| Stopped::Memory)?;
+            let mut n = h;
+            // (No plan counts these 4 bytes a pixel, 8 with HDR: so they are taken only where
+            // twice as much is left beside all that is promised, and else by parts, as planned.
+            // One drawing can't be stopped: a cancel waits for its end then.)
+            if !crate::sys::could_have(4 * (words * h) as u64) || part.try_reserve_exact(words * h).is_err() {
+                n = ROWS.min(h);
+                part.try_reserve_exact(words * n).map_err(|_| Stopped::Memory)?;
+            }
             part.resize(words * n, 0);
             let bits = if deep { 16 } else { 8 };
             let context = CGBitmapContextCreate(part.as_mut_ptr().cast(), w, n, bits, words * 2, space, info);

@@ -211,12 +211,26 @@ pub(crate) fn spill_frame(w: u32, h: u32, beside: Option<&Path>) -> Result<Frame
 /// `beside`. The error is that of the first folder which was full, else the last.
 #[cfg(windows)]
 fn scratch(len: u64, beside: Option<&Path>) -> std::io::Result<(NonNull<u8>, Spilled)> {
-    let first = match scratch_in(&std::env::temp_dir(), len) {
+    let first = match temp_folder().and_then(|folder| scratch_in(&folder, len)) {
         Err(e) => e,
         made => return made,
     };
     let Some(beside) = beside else { return Err(first) };
     scratch_in(beside, len).map_err(|e| if first.kind() == std::io::ErrorKind::StorageFull { first } else { e })
+}
+
+/// `std::env::temp_dir`, which ends the program when Windows has no memory to say it
+/// (error 8, at 1 of 2,284 limits of tests_native/test_low_memory_all.py: P6-L8).
+#[cfg(windows)]
+fn temp_folder() -> std::io::Result<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut name = [0u16; 262];
+    // SAFETY: a buffer that is told with its length.
+    match unsafe { windows::Win32::Storage::FileSystem::GetTempPathW(Some(&mut name)) } as usize {
+        0 => Err(std::io::Error::last_os_error()),
+        n if n < name.len() => Ok(std::ffi::OsString::from_wide(&name[..n]).into()),
+        _ => Ok(std::env::temp_dir()),
+    }
 }
 
 #[cfg(windows)]

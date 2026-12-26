@@ -27,6 +27,7 @@
 //! window 1), so results do not depend on the band, the column chunk, the thread count or the
 //! crop. Pixels closer than 6 samples to the frame border use bilinear.
 
+use crate::room::zeros;
 use flashraw_core::CfaPattern;
 
 /// Mosaic samples needed around a pixel.
@@ -140,8 +141,8 @@ impl Plan {
         let er = nr + 2 * HALO;
         let bw = nc + 2 * HALO;
         // The balanced mosaic of the band, clipped at the white level like the output.
-        let mut m = vec![0f32; er * bw];
-        let mut row = vec![0f32; w];
+        let mut m = zeros::<f32>(er * bw);
+        let mut row = zeros::<f32>(w);
         for i in 0..er {
             let y = y0 + i - HALO;
             fetch(y, &mut row);
@@ -152,7 +153,7 @@ impl Plan {
             }
         }
         let mut work = Work::new(er, CHUNK + 2 * HALO);
-        let mut buf = vec![[0f32; 3]; nr * CHUNK.min(nc)];
+        let mut buf = zeros::<[f32; 3]>(nr * CHUNK.min(nc));
         let mut c0 = 0;
         while c0 < nc {
             let c1 = (c0 + CHUNK).min(nc);
@@ -412,7 +413,7 @@ struct PairSteps {
 
 impl PairSteps {
     fn new(ec: usize) -> PairSteps {
-        let v = || vec![0f32; ec];
+        let v = || zeros::<f32>(ec);
         PairSteps { l: v(), c: v(), dl: v(), dc: v(), xl: v(), xc: v(), yl: v(), yc: v() }
     }
 }
@@ -437,16 +438,16 @@ impl Work {
     fn new(er: usize, ec: usize) -> Work {
         let n = er * ec;
         Work {
-            m: vec![0.0; n],
-            g: [vec![0.0; n], vec![0.0; n]],
-            rgb: std::array::from_fn(|_| std::array::from_fn(|_| vec![0.0; n])),
-            diff: vec![0.0; n],
-            vsum: [vec![0.0; ec], vec![0.0; ec]],
-            hsum: [vec![0.0; n], vec![0.0; n]],
-            mask: std::array::from_fn(|_| std::array::from_fn(|_| vec![0.0; ec])),
-            lab: std::array::from_fn(|_| std::array::from_fn(|_| vec![0.0; n])),
-            eps: [vec![0.0; ec], vec![0.0; ec]],
-            hom: [vec![0.0; n], vec![0.0; n]],
+            m: zeros::<f32>(n),
+            g: [zeros::<f32>(n), zeros::<f32>(n)],
+            rgb: std::array::from_fn(|_| std::array::from_fn(|_| zeros::<f32>(n))),
+            diff: zeros::<f32>(n),
+            vsum: [zeros::<f32>(ec), zeros::<f32>(ec)],
+            hsum: [zeros::<f32>(n), zeros::<f32>(n)],
+            mask: std::array::from_fn(|_| std::array::from_fn(|_| zeros::<f32>(ec))),
+            lab: std::array::from_fn(|_| std::array::from_fn(|_| zeros::<f32>(n))),
+            eps: [zeros::<f32>(ec), zeros::<f32>(ec)],
+            hom: [zeros::<f32>(n), zeros::<f32>(n)],
             rd: std::array::from_fn(|_| std::array::from_fn(|_| PairSteps::new(ec))),
         }
     }

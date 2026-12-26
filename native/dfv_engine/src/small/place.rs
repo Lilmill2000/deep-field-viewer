@@ -8,6 +8,8 @@ use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::OnceLock;
 
+use crate::error::Error;
+use crate::room::places;
 use crate::work::{spread_apart, workers_for_in};
 
 /// Where the coded picture's pixels go in the upright one.
@@ -125,8 +127,8 @@ pub(crate) struct Kept<F> {
 }
 
 impl<F> Kept<F> {
-    pub fn new(grid: (usize, usize), tile: (usize, usize)) -> Kept<F> {
-        Kept { grid, tile, tiles: (0..grid.0 * grid.1).map(|_| OnceLock::new()).collect() }
+    pub fn new(grid: (usize, usize), tile: (usize, usize)) -> Result<Kept<F>, Error> {
+        Ok(Kept { grid, tile, tiles: places(grid.0 * grid.1)? })
     }
 
     /// Get ready for the pixels `crop`: the tiles `missing` for them, and of the
@@ -315,7 +317,7 @@ pub(crate) mod tests {
 
     #[test]
     fn tiles_are_kept_while_they_are_near() {
-        let mut kept = Kept::<usize>::new((2, 4), (64, 64));
+        let mut kept = Kept::<usize>::new((2, 4), (64, 64)).unwrap();
         let mut ask = |y0: usize, y1: usize, slack: usize| {
             let mut missing = Vec::new();
             kept.turn_over([0, y0, 100, y1], (1, 1), slack, |i| missing.push(i));

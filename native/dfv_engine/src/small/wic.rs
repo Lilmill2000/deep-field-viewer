@@ -35,7 +35,7 @@
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::{Interface, GUID, HRESULT};
 use windows::Win32::Graphics::Imaging::*;
@@ -147,6 +147,20 @@ impl Ole {
             Ok(IWICImagingFactory::from_raw(p))
         }
     }
+
+    /// From now on the multithreaded apartment stays, and with it the DLLs loaded there,
+    /// for a thread that is left in one of them (`crew.rs`).
+    pub(super) fn pin(&self) {
+        type Increment = unsafe extern "system" fn(*mut isize) -> HRESULT;
+        let Ok(lib) = system_dll("ole32.dll") else { return };
+        // SAFETY: ole32.dll's function of this name; what it gives is never given back.
+        unsafe {
+            if let Some(f) = GetProcAddress(lib, windows::core::PCSTR(c"CoIncrementMTAUsage".as_ptr().cast())) {
+                let mut cookie = 0;
+                let _ = std::mem::transmute::<unsafe extern "system" fn() -> isize, Increment>(f)(&mut cookie);
+            }
+        }
+    }
 }
 
 /// A system DLL, loaded the first time it is wanted.
@@ -193,7 +207,7 @@ pub(crate) fn check(what: &'static str, hr: HRESULT) -> Result<(), Failed> {
 }
 
 /// `work` on a thread of its own in the multithreaded apartment.
-pub(crate) fn in_apartment<T: Send>(work: impl FnOnce(&Ole) -> Result<T, Failed> + Send) -> Result<T, Failed> {
+pub(crate) fn in_apartment<T: Send>(work: impl FnOnce(&'static Ole) -> Result<T, Failed> + Send) -> Result<T, Failed> {
     let ole = ole()?;
     let looking = crate::how::looking();
     std::thread::scope(|s| {
@@ -324,12 +338,13 @@ pub fn decode<F>(data: &[u8], room: F) -> Result<Frame, Failed>
 where
     F: Fn(usize, usize, usize, usize) -> Result<(), String> + Sync,
 {
-    in_apartment(|ole| unsafe { decode_in_apartment(ole, data, &room) })
+    in_apartment(|ole| unsafe { decode_in_apartment(ole, data, &room, &Arc::default()) })
 }
 
-unsafe fn decode_in_apartment(ole: &Ole, data: &[u8], room: &(dyn Fn(usize, usize, usize, usize) -> Result<(), String> + Sync)) -> Result<Frame, Failed> {
+/// `seat`: this thread's, which may be left in one of its calls if `data` stays then, too.
+unsafe fn decode_in_apartment(ole: &Ole, data: &[u8], room: &(dyn Fn(usize, usize, usize, usize) -> Result<(), String> + Sync), seat: &Arc<Seat>) -> Result<Frame, Failed> {
     unsafe {
-        let o = Opened::new(ole, data)?;
+        let o = Held::new(seat.call(|| Opened::new(ole, data))??, seat);
         let (want, channels, bits) =
             target(&o.native).ok_or_else(|| Failed::NotPorted(format!("a frame format this port does not read ({})", o.layout)))?;
         let (width, height) = (o.width, o.height);
@@ -339,7 +354,8 @@ unsafe fn decode_in_apartment(ole: &Ole, data: &[u8], room: &(dyn Fn(usize, usiz
         let mut samples = Vec::new();
         samples.try_reserve_exact(size).map_err(|_| Failed::Memory)?;
         samples.resize(size, 0);
-        o.source(&want)?.copy(None, stride, &mut samples)?;
+        let source = Held::new(seat.call(|| o.source(&want))??, seat);
+        seat.call(|| source.copy(None, stride, &mut samples))??;
         Ok(Frame { width, height, channels, bits, family: o.family, layout: o.layout.clone(), native: o.native, samples })
     }
 }
@@ -407,15 +423,18 @@ unsafe fn friendly_name(factory: &IWICImagingFactory, format: &GUID) -> Result<S
 // ---------------------------------------------------------------------------
 
 pub use super::heif::Failed;
+use super::crew::{self, Held, Seat};
 use super::heif::{codec_copies, decoder_memory, kind_from_ext, HeicFacts};
+use super::hevc_decoder::Crew;
 use super::mf::FAILS;
 use super::{decodes, fits_room, said, with_rgb, Decoded, Refused, Samples};
 use crate::budget::Budget;
 use crate::error::Error;
 use crate::isobmff::Heif;
+use crate::mapped::Mapped;
 use crate::messages;
 use crate::rare::tone::{inks_to_rgb8, Values};
-use crate::room::{for_decoders, Room};
+use crate::room::{filled, for_decoders, Room};
 use crate::store::{Header, RowsDone};
 
 /// What `how` calls the reader.
@@ -733,6 +752,9 @@ pub fn heic_unreadable(said: Vec<String>) -> Error {
 
 /// `_unreadable("heif")` for a failure of Windows' codec.
 fn heic_failed(f: &Failed) -> Error {
+    if matches!(f, Failed::Memory) {
+        return Error::memory(messages::NO_MEMORY_TO_READ);
+    }
     heic_unreadable(vec![format!("Windows codecs: {}", plain_failed(f))])
 }
 
@@ -756,51 +778,76 @@ fn heic_codec() -> Result<(), Error> {
 ///
 /// Since P5-2b this is the second way: a picture the engine can decode itself
 /// (`small/heic.rs`: three to four times as fast) comes to Windows' codec only
-/// when that fails, and then whole, from the top.
-pub(super) fn heic_into(data: &[u8], facts: &HeicFacts, out: &mut [u8], cancel: &AtomicI32, rows: &dyn RowsDone) -> Result<(), Error> {
+/// when that fails, and then whole, from the top. It copies into a buffer of its own
+/// thread's, as that may be left (`crew.rs`).
+pub(super) fn heic_into(data: &Arc<Mapped>, facts: &HeicFacts, out: &mut [u8], cancel: &AtomicI32, rows: &dyn RowsDone) -> Result<(), Error> {
     heic_codec()?;
-    let mut got = Ok(());
-    let ran = in_apartment(|ole| {
-        got = unsafe { heic_in_apartment(ole, data, facts, out, cancel, rows) };
+    let _room = room_for_heic(data, facts.width as usize, facts.height as usize, cancel)?;
+    let (out, got) = (Mutex::new(out), Mutex::new(Ok(())));
+    watched(data, &|ole, data, seat| {
+        // (No lock of these is held in a call: a thread that was left mustn't let go of it.)
+        let done = unsafe { heic_in_apartment(ole, data, facts, &out, cancel, rows, seat) }?;
+        *got.lock().unwrap_or_else(|p| p.into_inner()) = done;
         Ok(())
-    });
-    ran.map_err(|f| heic_failed(&f))?;
-    got
+    })
+    .map_err(|f| heic_failed(&f))?;
+    got.into_inner().unwrap_or_else(|p| p.into_inner())
 }
 
-unsafe fn heic_in_apartment(ole: &Ole, data: &[u8], facts: &HeicFacts, out: &mut [u8], cancel: &AtomicI32, rows: &dyn RowsDone) -> Result<(), Error> {
-    let o = unsafe { Opened::new(ole, data) }.map_err(|f| heic_failed(&f))?;
+/// `work` with Windows' codec for the HEIC file `data`, whose HEVC decoder may never come
+/// back: with a seat, and the file as its own.
+#[inline(never)]
+fn watched(data: &Arc<Mapped>, work: &(dyn Fn(&'static Ole, &[u8], &Arc<Seat>) -> Result<(), Failed> + Sync)) -> Result<(), Failed> {
+    let boxes = Heif::parse(data).ok();
+    let size = boxes.as_ref().and_then(|b| b.ispe(b.primary?)).unwrap_or((8192, 8192));
+    crew::DECODERS.fetch_add(1, Ordering::Relaxed);
+    let each = decoder_memory(boxes.as_ref(), size.0 as usize, size.1 as usize);
+    drop(boxes);
+    in_apartment(|ole| {
+        let crew = Crew { n: 1, apart: true, each, pixels: u64::from(size.0) * u64::from(size.1), stop: &|| () };
+        crew::run(&crew, &|| ole.pin(), &|seat| {
+            let own = Arc::clone(data);
+            work(ole, &own, seat)
+        })
+        .map(drop)
+    })
+}
+
+/// An error of the codec's is the outer one.
+unsafe fn heic_in_apartment(ole: &Ole, data: &[u8], facts: &HeicFacts, out: &Mutex<&mut [u8]>, cancel: &AtomicI32, rows: &dyn RowsDone, seat: &Arc<Seat>) -> Result<Result<(), Error>, Failed> {
     let (w, h) = (facts.width, facts.height);
+    let o = Held::new(seat.call(|| unsafe { Opened::new(ole, data) })??, seat);
     let rgb = target(&o.native).filter(|t| t.0 == GUID_WICPixelFormat24bppRGB);
     if o.family != "heif" || (o.width, o.height) != (w as usize, h as usize) || rgb.is_none() {
-        return Err(Error::internal(format!(
+        return Ok(Err(Error::internal(format!(
             "Windows' codec gives this HEIC file as a {} picture of {} x {} px ({}), not the {w} x {h} px 8-bit colour its boxes describe",
             o.layout, o.width, o.height, o.family
-        )));
+        ))));
     }
     let stride = w as usize * 3;
-    if out.len() != stride * h as usize {
-        return Err(Error::internal("the frame and the picture differ in size"));
+    if out.lock().unwrap_or_else(|p| p.into_inner()).len() != stride * h as usize {
+        return Ok(Err(Error::internal("the frame and the picture differ in size")));
     }
-    let _room = room_for_heic(data, w as usize, h as usize, cancel)?;
-    let source = unsafe { o.source(&GUID_WICPixelFormat24bppRGB) }.map_err(|f| heic_failed(&f))?;
+    let source = Held::new(seat.call(|| unsafe { o.source(&GUID_WICPixelFormat24bppRGB) })??, seat);
     let step = match facts.tile_rows {
         Some(t) if t > 0 => t,
         _ => h,
     };
+    let mut own = filled(stride * step.min(h) as usize).map_err(|_| Failed::Memory)?;
     let mut y0 = 0u32;
     while y0 < h {
         if cancel.load(Ordering::Acquire) != 0 {
-            return Err(Error::cancelled());
+            return Ok(Err(Error::cancelled()));
         }
         let y1 = h.min(y0.saturating_add(step));
-        let part = &mut out[y0 as usize * stride..y1 as usize * stride];
+        let own = &mut own[..(y1 - y0) as usize * stride];
         let rect = (step < h).then_some((y0, y1, w));
-        unsafe { source.copy(rect, stride, part) }.map_err(|f| heic_failed(&f))?;
+        seat.call(|| unsafe { source.copy(rect, stride, own) })??;
+        out.lock().unwrap_or_else(|p| p.into_inner())[y0 as usize * stride..y1 as usize * stride].copy_from_slice(own);
         rows.rows_done(y1);
         y0 = y1;
     }
-    Ok(())
+    Ok(Ok(()))
 }
 
 /// Held while Windows' codec decodes a HEIC picture: what its decoder takes, and
@@ -813,20 +860,26 @@ fn room_for_heic(data: &[u8], w: usize, h: usize, cancel: &AtomicI32) -> Result<
 /// Any other HEIC picture, at open, as Python decodes it, and its label. The
 /// failures of Windows' codec give Python's words (`_unreadable("heif")`), its
 /// memory checks TooBig and MemoryError.
-pub(super) fn heic_at_open(data: &[u8], header: &Header, budget: Budget) -> Result<(Decoded, String), Error> {
+pub(super) fn heic_at_open(data: &Arc<Mapped>, header: &Header, budget: Budget) -> Result<(Decoded, String), Error> {
     heic_codec()?;
     let ext = crate::sniff::extension(&header.file);
     let kind = kind_from_ext(&ext);
     let own = |w: usize, h: usize| decoder_memory(Heif::parse(data).ok().as_ref(), w, h);
     let check = room_check(budget, kind.unwrap_or("picture"), own);
-    let held = std::sync::Mutex::new(None);
+    let held = Mutex::new(None);
     let room = |w, h, c, bits| {
         check(w, h, c, bits)?;
         let room = room_for_heic(data, w, h, &AtomicI32::new(0)).map_err(|e| e.reason)?;
         *held.lock().unwrap_or_else(|p| p.into_inner()) = Some(room);
         Ok(())
     };
-    let frame = decode(data, room).map_err(|f| match f {
+    let got = Mutex::new(None);
+    let ran = watched(data, &|ole, data, seat| {
+        let frame = unsafe { decode_in_apartment(ole, data, &room, seat) }?;
+        *got.lock().unwrap_or_else(|p| p.into_inner()) = Some(frame);
+        Ok(())
+    });
+    let frame = ran.and_then(|()| got.into_inner().unwrap_or_else(|p| p.into_inner()).ok_or(Failed::Memory)).map_err(|f| match f {
         Failed::TooBig(why) if why != messages::NO_MEMORY_TO_READ => Error::too_big(why).final_(),
         Failed::TooBig(_) | Failed::Memory => Error::memory(messages::NO_MEMORY_TO_READ),
         Failed::NotPorted(why) => {

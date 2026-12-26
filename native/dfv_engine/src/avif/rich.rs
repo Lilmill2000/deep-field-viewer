@@ -40,7 +40,7 @@ pub(super) fn read(file: &Avif, more: More, budget: Budget, cancel: &AtomicI32) 
 fn made<const PX: usize>(file: &Avif, to: &mut [u8], wide: bool, workers: usize, cancel: &AtomicI32) -> Result<(), Error> {
     let p = &file.picture;
     let out = Rich::<PX> { canvas: Canvas::of(to, p.place), wide, numbers: Numbers::new(p, if wide { u16::MAX } else { 255 }) };
-    Job::new(p, &file.data, &out, cancel, workers, &Unheard).run()
+    Job::new(p, &file.data, &out, cancel, workers, &Unheard)?.run()
 }
 
 /// The pixels of a rich picture, of `PX` bytes.

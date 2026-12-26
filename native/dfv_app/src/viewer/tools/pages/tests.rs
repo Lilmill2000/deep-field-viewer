@@ -211,11 +211,13 @@ fn turning_pages_keeps_what_was_read_ahead() {
     assert_eq!((now.made, now.drops, now.cancelled), (first.made, first.drops, first.cancelled));
     // They are what the keys for another file show, at once, and what was turned
     // away from is read again from its first page.
-    for (k, file) in [(Key::PageDown, "3.tif"), (Key::PageUp, "2.tif")] {
-        assert!(key(v.win, k, NONE, false));
-        v.until_shown(file);
-    }
+    // (Whether that was read ahead again by the time it is asked for is the machine's affair:
+    // it was, on GitHub's, and this counted both.)
+    assert!(key(v.win, Key::PageDown, NONE, false));
+    v.until_shown("3.tif");
     assert_eq!(v.app(|a| a.cache.report().stats.hits) - first.hits, 1);
+    assert!(key(v.win, Key::PageUp, NONE, false));
+    v.until_shown("2.tif");
     assert_eq!(page(&v), 1);
     // Another file opened lets go of them.
     v.until("read ahead", |a| !a.cache.report().entries.is_empty());

@@ -34,6 +34,7 @@
 //! and `heic_unreadable`, the words where nobody could.
 
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
 
 use super::hevc_decoder::{roads, Format};
 use super::{fits_room, heic, heic_any, hevc, system, Refused};
@@ -350,7 +351,7 @@ pub(super) const NOBODY: &str = "nothing on this system decodes a picture coded 
 /// A HEIC picture decoded at load, straight into the frame (PHASE5_DESIGN
 /// 4.1, 4.2): the module's notes say by whom.
 pub(crate) struct HeicWhole {
-    data: Mapped,
+    data: Arc<Mapped>,
     own: Option<Own>,
     /// The system's codec foresees it.
     facts: Option<HeicFacts>,
@@ -527,6 +528,7 @@ pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan),
         Refused::Said(why) => Error::unreadable(messages::unreadable_kind(header.kind.display_name()), [why]).final_(),
         r => of_room(r),
     })?;
+    let data = Arc::new(data);
     let boxes = Heif::parse(&data).ok();
     let facts = boxes.as_ref().and_then(heic_facts);
     let size = facts.as_ref().map(|f| (f.width as usize, f.height as usize));
@@ -663,7 +665,7 @@ mod tests {
         let boxes = Heif::parse(&data).unwrap();
         let facts = heic_facts(&boxes).unwrap();
         let tiles = heic::plan(&boxes, false).expect("photo.heic is the engine's own to decode");
-        Some(HeicWhole { data, own: Some(Own::Tiles(tiles)), facts: Some(facts), holds: 0, needs: 0 })
+        Some(HeicWhole { data: Arc::new(data), own: Some(Own::Tiles(tiles)), facts: Some(facts), holds: 0, needs: 0 })
     }
 
     #[test]

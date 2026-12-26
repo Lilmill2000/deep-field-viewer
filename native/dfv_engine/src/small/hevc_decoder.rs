@@ -67,6 +67,14 @@ pub fn windows_decoder_missing(missing: bool) {
     NO_WINDOWS.store(false, Ordering::Relaxed);
 }
 
+/// For tests: how many of Windows' decoders were made so far, a picture that its codec
+/// read counted as one, and how many threads were left in them (`crew.rs`).
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn windows_decoders() -> (usize, usize) {
+    (super::crew::DECODERS.load(Ordering::Relaxed), super::crew::THREADS_LEFT.load(Ordering::Relaxed))
+}
+
 /// Who can decode pictures of all of `formats`.
 pub fn roads(formats: &[Format]) -> Vec<Road> {
     #[allow(unused_mut)]
@@ -116,23 +124,36 @@ impl Road {
     /// Room for decoders that each have pictures of `layers` (pixels, format) in
     /// work: how many there is room for now, one to `most` (P6-W5). Windows' and
     /// libheif's wait for ever for a thread that was refused, and ours can't be refused any.
-    /// So whoever starts one holds this until it is done.
-    pub(super) fn room(self, most: usize, layers: impl IntoIterator<Item = (u64, Format)>, cancel: &AtomicI32) -> Result<(usize, Room), Stopped> {
+    /// So whoever starts one holds this until it is done. And what each takes, in bytes.
+    pub(super) fn room(self, most: usize, layers: impl IntoIterator<Item = (u64, Format)>, cancel: &AtomicI32) -> Result<(usize, u64, Room), Stopped> {
         let each = |(pixels, format): (u64, Format)| match self {
-            // (`holds`, for one decoder.)
+            // (`holds`, for one decoder; and what it takes for a picture of any size, 3.6 to 4 MB
+            // of 128 x 96 pixels: without that, one of eight waited for ever, P6-W5d.)
             #[cfg(windows)]
-            Road::Windows => pixels as u128 * if format.bits > 8 { 76 } else { 42 },
+            Road::Windows => pixels as u128 * if format.bits > 8 { 76 } else { 42 } + (4 << 20),
             #[cfg(all(unix, not(target_os = "macos")))]
             Road::Libheif => (self.holds(pixels, format, 1) + libheif::beside()) as u128,
             #[allow(unreachable_patterns)]
             _ => self.holds(pixels, format, 1) as u128,
         };
-        for_decoders(most, layers.into_iter().map(each).sum(), 0, cancel)
+        let each = layers.into_iter().map(each).sum();
+        for_decoders(most, each, 0, cancel)
+            .map(|(n, room)| (n, each as u64, room))
             .map_err(|e| if e.kind == ErrorKind::Cancelled { Stopped::Cancelled } else { Stopped::Failed(Failed::Memory) })
     }
 
     /// It gives the part of a picture that its stream shows, wherever that starts.
     pub fn shows_windows(self) -> bool {
+        match self {
+            #[cfg(windows)]
+            Road::Windows => false,
+            #[allow(unreachable_patterns)]
+            _ => true,
+        }
+    }
+
+    /// Whether it says so when it was refused memory.
+    pub(super) fn always_says_why(self) -> bool {
         match self {
             #[cfg(windows)]
             Road::Windows => false,
@@ -162,20 +183,34 @@ pub enum Session {
     Libheif,
 }
 
-/// `work` with a session of `road`'s: it may be used from the threads of the pool.
-pub fn with_session(road: Road, work: impl FnOnce(&Session) + Send) -> Result<(), Failed> {
-    let _ = &work;
+/// Whom `with_session` sets to work.
+pub struct Crew<'a> {
+    /// At most so many.
+    pub n: usize,
+    /// If not, each beyond the first takes the place of a thread of the pool that is free.
+    /// (Else they wait for one another: `work::spread_apart`.)
+    pub apart: bool,
+    /// Bytes that each takes, and the pixels of a coded picture.
+    pub each: u64,
+    pub pixels: u64,
+    /// One has failed: the others are to stop.
+    pub stop: &'a (dyn Fn() + Sync),
+}
+
+/// `work` on the threads of `crew`, each with a session of `road`'s, and whether memory
+/// was short meanwhile (Windows' decoder doesn't always say so).
+pub fn with_session(road: Road, crew: &Crew, work: &(dyn Fn(&Session) -> Result<(), Failed> + Sync)) -> Result<bool, Failed> {
+    let _ = (crew, work);
     match road {
         #[cfg(windows)]
         Road::Windows => {
             let (mut started, before) = (false, spare::times());
-            let ran = super::wic::in_apartment(|_| {
+            let ran = super::wic::in_apartment(|ole| {
                 // SAFETY: this thread is in the multithreaded apartment, and so,
-                // while it is, is every pool thread (none enters another).
-                let session = Session::Windows(unsafe { mf::Session::start() }?);
+                // while it is, is every thread of the crew (none enters another).
+                let running = unsafe { mf::Running::start() }?;
                 started = true;
-                work(&session);
-                Ok(())
+                super::crew::run(crew, &|| ole.pin(), &|seat| work(&Session::Windows(mf::Session { running: running.clone(), seat: seat.clone() })))
             });
             // (Not when it may have been for want of memory: another time there is some.)
             if !started && spare::times() == before && !spare::short() {
@@ -184,16 +219,28 @@ pub fn with_session(road: Road, work: impl FnOnce(&Session) + Send) -> Result<()
             ran
         }
         #[cfg(feature = "bundled-hevc")]
-        Road::Own => {
-            work(&Session::Own);
-            Ok(())
-        }
+        Road::Own => here(&Session::Own, crew, work),
         #[cfg(all(unix, not(target_os = "macos")))]
-        Road::Libheif => {
-            work(&Session::Libheif);
-            Ok(())
-        }
+        Road::Libheif => here(&Session::Libheif, crew, work),
     }
+}
+
+/// `with_session` for a decoder that always comes back.
+#[cfg(any(feature = "bundled-hevc", all(unix, not(target_os = "macos"))))]
+fn here(session: &Session, crew: &Crew, work: &(dyn Fn(&Session) -> Result<(), Failed> + Sync)) -> Result<bool, Failed> {
+    let failed = std::sync::Mutex::new(None);
+    let one = |_| {
+        if let Err(f) = work(session) {
+            (crew.stop)();
+            failed.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(f);
+        }
+    };
+    if crew.apart {
+        crate::work::spread_apart(crew.n, crew.n, &one);
+    } else {
+        crate::work::spread(crew.n, crew.n, one);
+    }
+    failed.into_inner().unwrap_or_else(|p| p.into_inner()).map_or(Ok(false), Err)
 }
 
 pub enum Decoder<'a> {

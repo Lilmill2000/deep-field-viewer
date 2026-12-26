@@ -21,7 +21,7 @@ use crate::error::{Error, ErrorKind};
 use crate::isobmff::{Heif, Property};
 use crate::mapped::Mapped;
 use crate::messages;
-use crate::room::{filled, profile};
+use crate::room::{filled, leave_out, profile};
 use crate::sniff::Kind;
 use crate::store::{Header, Opaque, Plan};
 
@@ -91,14 +91,18 @@ impl Strips {
             let clap = |b: &Heif| b.primary.is_some_and(|p| b.properties_of(p).iter().any(|(p, _)| matches!(p, Property::Clap { .. })));
             own.is_none() && s.place.crop == [0, 0, s.coded.0, s.coded.1] && boxes.as_ref().is_some_and(clap)
         });
-        let mut by_system = by_system.map(|s| Way::System(s, Kept::new(s.grid, s.tile)));
+        let mut by_system = match by_system {
+            Some(s) => Some(Way::System(s, Kept::new(s.grid, s.tile).ok()?)),
+            None => None,
+        };
         let mut ways = Vec::new();
         if let (Some(Way::System(shape, _)), true) = (&by_system, SYSTEM_FIRST || own.is_none()) {
             // (Whether it can: else the picture is another's, and called so.)
             let [l, t, r, b] = shape.place.crop;
             let corner = [l, t, r.min((l / shape.tile.0 + 1) * shape.tile.0), b.min((t / shape.tile.1 + 1) * shape.tile.1)];
             let tile = cut(data, shape, corner).and_then(|file| {
-                let read = system::heic_at_open(&file, &header, Budget { ram: u64::MAX, workers }).ok()?;
+                // (Refused memory, it is no codec that can't.)
+                let read = system::heic_at_open(&Arc::new(Mapped::from_vec(file)), &header, Budget { ram: u64::MAX, workers }).map_err(|e| (e.kind == ErrorKind::Memory).then(leave_out)).ok()?;
                 header.how = super::heif::how(&read.1);
                 Some(whole_from_decoded(header.clone(), read.0).ok()?.0)
             });
@@ -128,11 +132,11 @@ impl Strips {
             size = Some(own.size());
             ways.push(match own {
                 Own::Tiles(p) => {
-                    let cells = p.cells();
+                    let cells = p.cells().ok()?;
                     Way::Tiles(p, cells)
                 }
                 Own::Any(p) => {
-                    let cells = p.cells();
+                    let cells = p.cells().ok()?;
                     Way::Any(p, cells)
                 }
             });
@@ -302,8 +306,7 @@ impl Strips {
         (few.col[0], few.row[0]) = (0, 0);
         let (a, b) = (few.at(crop[0], crop[1]), few.at(crop[2] - 1, crop[3] - 1));
         (few.col[0], few.row[0]) = (-a.0.min(b.0), -a.1.min(b.1));
-        let (decoded, _) = system::heic_at_open(&file, &self.header, Budget { ram: u64::MAX, workers: self.workers })?;
-        drop(file);
+        let (decoded, _) = system::heic_at_open(&Arc::new(Mapped::from_vec(file)), &self.header, Budget { ram: u64::MAX, workers: self.workers })?;
         if (decoded.width, decoded.height) != few.size {
             return Err(Error::internal("the system gives a HEIC picture's tiles in another size"));
         }
@@ -339,7 +342,7 @@ pub fn heic_rows(data: &[u8], workers: usize, who: u8, step: usize) -> Option<Re
     match who {
         1 => {
             let p = Box::new(heic_any::Picture::read(&data, None).ok()?);
-            (strips.size, *ways) = (p.size(), vec![Way::Any(p.clone(), p.cells())]);
+            (strips.size, *ways) = (p.size(), vec![Way::Any(p.clone(), p.cells().ok()?)]);
         }
         2 => ways.retain(|w| matches!(w, Way::System(..))),
         _ => {}

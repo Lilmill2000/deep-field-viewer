@@ -253,11 +253,35 @@ unsafe extern "system" fn on_raised(raised: *const Raised) -> i32 {
     match record.code {
         // (What was to be done there: 0 is a read, 1 a write; and where.)
         ACCESS_VIOLATION | IN_PAGE_ERROR if record.count >= 2 && record.more[0] < 2 => {
-            if super::views::on_lost(record.more[1], record.more[0] == 1) { GO_ON } else { PASS_ON }
+            if super::views::on_lost(record.more[1], record.more[0] == 1) {
+                return GO_ON;
+            }
+            // SAFETY: plain calls.
+            while record.more[1] < 1 << 16 && unsafe { in_the_heif_codec(record.from) } {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
+            PASS_ON
         }
         // SAFETY: on the stack it is about.
         STACK_OVERFLOW => unsafe { grow(raised) },
         _ => PASS_ON,
+    }
+}
+
+/// Whether `code` is of Windows' HEIF codec or HEVC decoder. Refused memory, their own
+/// threads write to address 0, and the program ended (P6-W5d's review: 18 of 520 loads in a
+/// job whose limit fell). A thread of theirs stops there for good instead; whoever waits
+/// for it is told that there is no memory, as with those that wait for ever
+/// (`small::crew`: every call into them is one that can be left).
+unsafe fn in_the_heif_codec(code: *const u8) -> bool {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::System::LibraryLoader::*;
+    let mut of = HMODULE::default();
+    // SAFETY: an address, no name; and names.
+    unsafe {
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, PCWSTR(code.cast()), &mut of).is_ok()
+            && [w!("HEVCDECODER_STORE.dll"), w!("msheif_store.dll")].into_iter().any(|name| GetModuleHandleW(name).is_ok_and(|m| m == of))
     }
 }
 

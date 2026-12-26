@@ -16,18 +16,20 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use super::heic::{decode_apart, decoders, joined, nal_units, One, Stopped, START};
+use super::heic::{decode_apart, decoders, joined, left_out, nal_units, One, Stopped, START};
 use super::heif::{Coded, Failed, Nv12, Samples};
 use super::hevc::{self, Sps};
-use super::hevc_decoder::{roads, with_session, Decoder, Format, Road, Session};
+use super::hevc_decoder::{roads, with_session, Crew, Decoder, Format, Road, Session};
 use super::nv12::Siting;
 use super::place::{crop_start, parted, Canvas, Kept, Place};
 use crate::avif::yuv::{self, blend, levels, on_page, reversible, Sample};
 use crate::colour::nclx::{self, is_srgb, Light, UNSPECIFIED};
+use crate::error::Error;
 use crate::isobmff::{self, Colour, Grid, Heif, HvcC, Nclx, Property, ALPHA_URNS};
 use crate::messages;
 use super::heic_strips::Shape;
 use super::heif::NoRows;
+use crate::room::{more, places};
 use crate::store::RowsDone;
 use crate::work::{spread, workers_for_in};
 
@@ -106,6 +108,8 @@ impl Layer {
     /// says of it: its record and its size.
     fn alike(file: &[u8], all: Vec<(Pieces, &HvcC, Option<(u32, u32)>)>) -> Result<Layer, String> {
         let mut layer: Option<Layer> = None;
+        let mut tiles = Vec::new();
+        more(&mut tiles, all.len()).map_err(|e| e.reason)?;
         for (data, record, size) in all {
             let sets: Vec<&[u8]> = record.nal_units.iter().map(|&(at, len)| &file[at..at + len]).collect();
             let mut head = Vec::new();
@@ -153,7 +157,8 @@ impl Layer {
             let size = (w as usize, h as usize);
             match layer.as_mut() {
                 None => {
-                    layer = Some(Layer { grid: (1, 1), tile: size, size, format, sps, from_corner, heads: vec![head], tiles: vec![tile] });
+                    layer = Some(Layer { grid: (1, 1), tile: size, size, format, sps, from_corner, heads: vec![head], tiles: std::mem::take(&mut tiles) });
+                    layer.as_mut().expect("just made").tiles.push(tile);
                 }
                 Some(l) if (l.tile, l.format) == (size, format) => {
                     tile.head = l.heads.len();
@@ -169,7 +174,8 @@ impl Layer {
 
     /// Items `tiles` in a grid, or one alone.
     fn of(file: &Heif, tiles: &[u32], grid: Option<Grid>) -> Result<Layer, String> {
-        let mut all = Vec::with_capacity(tiles.len());
+        let mut all = Vec::new();
+        more(&mut all, tiles.len()).map_err(|e| e.reason)?;
         for &t in tiles {
             let kind = file.item(t).ok_or_else(|| format!("a picture of its grid is missing (item {t})"))?.kind;
             if !matches!(&kind, b"hvc1" | b"hev1") {
@@ -436,19 +442,20 @@ impl Picture {
         if out.len() != w * h * 3 {
             return Err(Stopped::Failed(Failed::NotPorted("the frame and the picture differ in size".to_string())));
         }
-        let job = Job::new(self, self.place, data, out, cancel, workers, rows);
+        let job = Job::new(self, self.place, data, out, cancel, workers, rows).map_err(|_| Stopped::Failed(Failed::Memory))?;
         let (n, threads) = decoders(workers, self.layers().map(|l| l.tiles.len()).sum(), road.most_decoders());
-        let (n, _room) = road.room(n, self.layers().map(|l| (l.coded_pixels(), l.format)), cancel)?;
-        let ran = with_session(road, |session| spread(n, n, |_| job.work(session, threads)));
+        let (n, each, _room) = road.room(n, self.layers().map(|l| (l.coded_pixels(), l.format)), cancel)?;
+        let pixels = self.layers().map(Layer::coded_pixels).sum();
+        let crew = Crew { n, apart: false, each, pixels, stop: &|| job.stop.store(true, Ordering::Release) };
+        let ran = with_session(road, &crew, &|session| job.tiles_through(session, threads));
         if job.cancelled() {
             return Err(Stopped::Cancelled);
         }
         let done = lock(&job.front).done;
-        let failed = job.failed.into_inner().unwrap_or_else(|p| p.into_inner());
-        match (ran, failed) {
-            (Err(f), _) | (_, Some(f)) => Err(Stopped::Failed(f)),
-            _ if done != self.colour.size.1 => Err(Stopped::Failed(Failed::NotPorted("the HEVC decoder left tiles out".to_string()))),
-            _ => Ok(()),
+        match ran {
+            Err(f) => Err(Stopped::Failed(f)),
+            Ok(short) if done != self.colour.size.1 => Err(Stopped::Failed(left_out(short))),
+            Ok(_) => Ok(()),
         }
     }
 }
@@ -459,8 +466,9 @@ pub(super) type Cells = [Kept<Frame>; 2];
 
 impl Picture {
     /// Nothing decoded yet.
-    pub fn cells(&self) -> Cells {
-        [Some(&self.colour), self.alpha.as_ref()].map(|l| l.map_or(Kept::new((0, 0), (1, 1)), |l| Kept::new(l.grid, l.tile)))
+    pub fn cells(&self) -> Result<Cells, Error> {
+        let kept = |l: Option<&Layer>| l.map_or(Kept::new((0, 0), (1, 1)), |l| Kept::new(l.grid, l.tile));
+        Ok([kept(Some(&self.colour))?, kept(self.alpha.as_ref())?])
     }
 
     pub fn shape(&self) -> Shape {
@@ -488,7 +496,7 @@ impl Picture {
             let _ = cells[one.layer].tiles[one.number].set(frame);
             Ok(())
         })?;
-        let mut job = Job::new(self, place, data, out, cancel, workers, &NoRows);
+        let mut job = Job::new(self, place, data, out, cancel, workers, &NoRows).map_err(|_| Stopped::Failed(Failed::Memory))?;
         let swap = |job: &mut Job, cells: &mut Cells| job.frames.iter_mut().zip(cells).for_each(|(own, cells)| std::mem::swap(own, &mut cells.tiles));
         swap(&mut job, cells);
         parted(&place, 16, workers, &|x, y| job.convert(x, y));
@@ -670,15 +678,16 @@ struct Job<'a> {
     left: Vec<AtomicUsize>,
     front: Mutex<Front>,
     stop: AtomicBool,
-    failed: Mutex<Option<Failed>>,
 }
 
 impl<'a> Job<'a> {
-    fn new(p: &'a Picture, place: Place, file: &'a [u8], out: &'a mut [u8], cancel: &'a AtomicI32, workers: usize, rows: &'a dyn RowsDone) -> Job<'a> {
+    fn new(p: &'a Picture, place: Place, file: &'a [u8], out: &'a mut [u8], cancel: &'a AtomicI32, workers: usize, rows: &'a dyn RowsDone) -> Result<Job<'a>, Error> {
         let layers = [Some(&p.colour), p.alpha.as_ref()];
         // (The transparency need not be cut into the same tiles.)
         let mut left: Vec<AtomicUsize> = (0..p.colour.grid.1).map(|_| AtomicUsize::new(0)).collect();
         let mut order = Vec::new();
+        more(&mut order, layers.iter().flatten().map(|l| l.tiles.len()).sum())?;
+        let frames = |l: Option<&Layer>| places(l.map_or(0, |l| l.tiles.len()));
         for (which, l) in layers.into_iter().enumerate().filter_map(|(k, l)| Some((k, l?))) {
             for i in 0..l.tiles.len() {
                 let lane = lane(p, l, i);
@@ -687,7 +696,7 @@ impl<'a> Job<'a> {
             }
         }
         order.sort_unstable();
-        Job {
+        Ok(Job {
             p,
             file,
             out: Canvas::new(out, place),
@@ -696,12 +705,11 @@ impl<'a> Job<'a> {
             rows,
             next: AtomicUsize::new(0),
             order: order.into_iter().map(|(_, i, which)| (which, i)).collect(),
-            frames: layers.map(|l| l.map_or(Vec::new(), |l| l.tiles.iter().map(|_| OnceLock::new()).collect())),
+            frames: [frames(layers[0])?, frames(layers[1])?],
             left,
             front: Mutex::default(),
             stop: AtomicBool::new(false),
-            failed: Mutex::new(None),
-        }
+        })
     }
 
     fn cancelled(&self) -> bool {
@@ -719,14 +727,7 @@ impl<'a> Job<'a> {
         }
     }
 
-    /// One worker's: coded pictures, until there are none.
-    fn work(&self, session: &Session, threads: u32) {
-        if let Err(f) = self.tiles_through(session, threads) {
-            self.stop.store(true, Ordering::Release);
-            lock(&self.failed).get_or_insert(f);
-        }
-    }
-
+    /// One worker's: coded pictures, until there are none. (`heic::Job::tiles_through`.)
     fn tiles_through(&self, session: &Session, threads: u32) -> Result<(), Failed> {
         let mut open: [Option<Decoder>; 2] = [None, None];
         let mut mine: [Vec<usize>; 2] = Default::default();

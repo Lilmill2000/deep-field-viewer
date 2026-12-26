@@ -33,12 +33,17 @@ use dfv_engine::sys::{alloc::Alloc, spare};
 use dfv_engine::{anim, identify, plain_words, Budget, Doing, Error, ErrorKind, Frame, Store};
 
 #[allow(dead_code)]
+#[path = "common/by_rows.rs"]
+mod by_rows;
+#[allow(dead_code)]
 #[path = "common/drawings.rs"]
 mod drawings;
 #[path = "common/pictures.rs"]
 mod pictures;
 #[path = "common/raws.rs"]
 mod raws;
+#[path = "common/tiles.rs"]
+mod tiles;
 
 /// The program's allocator, on a system that says no when it is told to.
 struct Refusing;
@@ -69,18 +74,27 @@ fn refused(size: usize) -> bool {
     n == at || (n > at && ON.load(Relaxed))
 }
 
+/// What a request gets that was refused. With `ON` a large one stays refused, however often it is
+/// asked for: the system would say yes the second time.
+fn answer(l: Layout) -> *mut u8 {
+    if l.size() > spare::LARGEST && ON.load(Relaxed) {
+        return spare::refused(std::ptr::null_mut);
+    }
+    spare::instead(l)
+}
+
 // SAFETY: `Alloc`'s and `spare`'s own answers, each given back to `Alloc`, which
 // knows the blocks of both.
 unsafe impl GlobalAlloc for Refusing {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        if refused(l.size()) { spare::instead(l) } else { Alloc.alloc(l) }
+        if refused(l.size()) { answer(l) } else { Alloc.alloc(l) }
     }
 
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         if !refused(l.size()) {
             return Alloc.alloc_zeroed(l);
         }
-        let p = spare::instead(l);
+        let p = answer(l);
         if !p.is_null() {
             p.write_bytes(0, l.size());
         }
@@ -95,7 +109,7 @@ unsafe impl GlobalAlloc for Refusing {
         if size <= l.size() || !refused(size) {
             return Alloc.realloc(p, l, size);
         }
-        let to = spare::instead(Layout::from_size_align_unchecked(size, l.align()));
+        let to = answer(Layout::from_size_align_unchecked(size, l.align()));
         if !to.is_null() {
             to.copy_from_nonoverlapping(p, l.size());
             Alloc.dealloc(p, l);
@@ -118,11 +132,17 @@ struct Case {
     /// What the readers are told that there is: with little, a picture is held smaller and
     /// read by rows (`big`).
     ram: u64,
+    /// It is to be held smaller, as `ram` is too little for it.
+    reduced: bool,
+    /// Of the refusals one in so many: it is loaded in seconds, not in a tenth of one.
+    fewer: usize,
+    /// Which of `WAYS`: all but the last, unless said.
+    ways: std::ops::Range<usize>,
 }
 
 impl Case {
     fn new(name: String, file: PathBuf, save: Option<Request>) -> Case {
-        Case { name, file, save, piece: false, film: false, ram: RAM }
+        Case { name, file, save, piece: false, film: false, ram: RAM, reduced: false, fewer: 1, ways: 0..3 }
     }
 }
 
@@ -267,8 +287,33 @@ fn cases_here() -> Vec<Case> {
     }
     all.extend(LARGE.iter().map(|&(name, ram)| {
         let how = if ram < RAM { " by rows" } else { "" };
-        Case { ram, ..Case::new(format!("open large {name}{how}"), large(name), None) }
+        // (A RAW develops in a crate that can't always hand a refusal back.)
+        let ways = 0..if name.ends_with(".dng") { 4 } else { 3 };
+        Case { ram, ways, ..Case::new(format!("open large {name}{how}"), large(name), None) }
     }));
+    all.extend(by_rows::MANY.iter().map(|&(name, ram)| {
+        Case { ram, reduced: true, fewer: 2, ways: 2..3, ..Case::new(format!("open large {name} by rows"), by_rows::file(name), None) }
+    }));
+    // (RAWs that are developed whole and in large parts, with large buffers.)
+    let ram = 170 << 20;
+    for name in ["photo.dng", "packed.dng"] {
+        let req = Request { threads: 8, ram: Some(ram), ..Request::new(formats::save("jpeg").unwrap()) };
+        all.push(Case { ram, ways: 3..4, ..Case::new(format!("open large {name}"), by_rows::file(name), None) });
+        all.push(Case { ram, ways: 3..4, ..Case::new(format!("save large {name} as jpeg"), by_rows::file(name), Some(req)) });
+    }
+    all.extend(by_rows::ALL.iter().map(|&(name, ram)| {
+        let fewer = if name == "tiles_odd.heic" { 6 } else { 3 };
+        Case { ram, reduced: true, fewer, ways: 0..4, ..Case::new(format!("open large {name} by rows"), by_rows::file(name), None) }
+    }));
+    for (name, ram) in by_rows::ALL {
+        let key = match *name {
+            "tiles_clear.avif" | "one_clear.avif" | "lossless_deep.jxl" => "png",
+            "tiles_deep.heic" | "one.avif" | "lossy.jxl" | "packed.dng" => "jpeg",
+            _ => continue,
+        };
+        let req = Request { threads: 8, ram: Some(*ram), ..Request::new(formats::save(key).unwrap()) };
+        all.push(Case { ram: *ram, fewer: 3, ways: 0..4, ..Case::new(format!("save large {name} as {key} by rows"), by_rows::file(name), Some(req)) });
+    }
     for (from, ram, key) in [("lossy.webp", FEW, "png"), ("alpha.jp2", SOME, "jpeg"), ("lossy.jxr", FEW, "tiff"), ("bare.dng", RAM, "jpeg"), ("packed.pdf", RAM, "jpeg")] {
         let req = Request { threads: 8, ram: Some(ram), ..Request::new(formats::save(key).unwrap()) };
         all.push(Case { ram, ..Case::new(format!("save large {from} as {key}"), large(from), Some(req)) });
@@ -440,7 +485,7 @@ fn run(case: &Case, out: &Path) -> Result<Made, String> {
         let mut frame = Frame::new(w, h).map_err(|e| words(&e, Doing::Read))?;
         store.load(&frame).map_err(|e| words(&e, Doing::Read))?;
         AT.store(NONE, Relaxed);
-        assert!(case.ram != FEW || store.header().top > 0, "{} isn't read by rows", case.name);
+        assert!(case.ram != FEW && !case.reduced || store.header().top > 0, "{} isn't read by rows", case.name);
         return Ok((frame.rows().to_vec(), Vec::new()));
     };
     let refused = |r| match r {
@@ -495,8 +540,9 @@ fn wrong_plain(case: &Case, out: &Path, folder: &Path) -> Option<String> {
 // -- A child: one refusal after the other -------------------------------------------
 
 /// The ways of refusing: one request of any size; that and all after it; one of
-/// those too large for what is held back.
-const WAYS: [(&str, usize, bool); 3] = [("one", 0, false), ("on", 0, true), ("large", spare::LARGEST + 1, false)];
+/// those too large for what is held back; that and all of those after it, as where the
+/// memory stays short (else they are asked for again and had, `spare::refused`).
+const WAYS: [(&str, usize, bool); 4] = [("one", 0, false), ("on", 0, true), ("large", spare::LARGEST + 1, false), ("large on", spare::LARGEST + 1, true)];
 
 /// "case way request": where the child begins.
 const CHILD: &str = "DFV_TEST_NO_MEMORY";
@@ -504,7 +550,7 @@ const CHILD: &str = "DFV_TEST_NO_MEMORY";
 /// The numbers that are tried of `all`: the first, the last, and some between.
 fn numbers(all: usize, runs: usize) -> impl Iterator<Item = usize> {
     let step = (all / runs.max(1)).max(1);
-    (0..all).filter(move |n| *n < runs / 4 || n + 4 >= all || n % step == 0)
+    (0..all).filter(move |n| *n < runs / 4 || n + (runs / 3).clamp(1, 4) >= all || n % step == 0)
 }
 
 /// How two pictures differ.
@@ -547,6 +593,10 @@ fn child() {
         // (The first time some tables are made that stay.)
         let want = run(case, &out);
         let mut plain: Option<Made> = None;
+        if case.file.extension().is_some_and(|e| e == "heic") && want.is_err() && case.name.contains(" large ") && !dfv_engine::small::hevc_decoder::ready() {
+            println!("done {}: skipped, nobody here decodes it", case.name);
+            continue;
+        }
         if let (true, Err(e)) = (case.name.contains(" large "), &want) {
             panic!("{}: {e}", case.name);
         }
@@ -558,7 +608,7 @@ fn child() {
             continue;
         }
         for (w, &(way, over, on)) in WAYS.iter().enumerate() {
-            if (i, w) < (from[0], from[1]) || (over == 0 && self::folder().is_some()) {
+            if (i, w) < (from[0], from[1]) || (over == 0 && self::folder().is_some()) || !case.ways.contains(&w) {
                 continue;
             }
             OVER.store(over, Relaxed);
@@ -574,7 +624,7 @@ fn child() {
             };
             let (_, all, undisturbed) = refuse(NONE - 1);
             let (mut well, mut words) = (0, 0);
-            for n in numbers(all, runs) {
+            for n in numbers(all, runs / case.fewer) {
                 if (i, w, n) < (from[0], from[1], from[2]) {
                     continue;
                 }
@@ -604,7 +654,7 @@ fn child() {
                 }
             }
             let most = spare::used().1;
-            println!("done {}, {way}: {all} requests; {well} well and {words} in words; at most {} KB of what is held back", case.name, most >> 10);
+            println!("done {}, {way}: {all} requests in {} ms; {well} well and {words} in words; at most {} KB of what is held back", case.name, undisturbed.as_millis(), most >> 10);
         }
     }
     let _ = std::fs::remove_dir_all(&folder);
@@ -780,6 +830,7 @@ fn any_request_for_memory_may_be_refused() {
         // (As this version writes them.)
         let _ = std::fs::remove_file(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("no_memory_large_{name}")));
     }
+    by_rows::make();
     let _ = cases();
     let parts: Vec<_> = (0..PARTS).map(|p| std::thread::spawn(move || part(p))).collect();
     let (mut runs, mut wrong) = (0, Vec::new());

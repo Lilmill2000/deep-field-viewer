@@ -4,10 +4,13 @@
 //!
 //! mfplat.dll is loaded the first time a HEIC is loaded, never at start-up,
 //! and every call goes straight through an interface's table (`wic.rs` says
-//! why). [`Session`] is Media Foundation running: it finds the decoder once
+//! why). [`Running`] is Media Foundation running: it finds the decoder once
 //! and makes as many instances as asked. All of it is let go when the
 //! picture is done, and Media Foundation shut down, so nothing runs while no
 //! HEIC is loading.
+//!
+//! Refused memory the decoder may wait for ever, so each call into it is a call of the
+//! thread's `Seat` (`crew.rs`), and uses nothing but what is that thread's own.
 //!
 //! Every failure here is a [`Failed`] whose words hardly anybody sees: the next
 //! decoder there is reads the picture instead (`hevc_decoder.rs`), or Windows'
@@ -17,12 +20,13 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::{Interface, GUID, HRESULT};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::LibraryLoader::GetProcAddress;
 
+use super::crew::{Held, Seat, DECODERS};
 use super::heif::{Coded, Failed, Nv12, Take};
 use super::wic::{check, system_dll};
 
@@ -96,7 +100,7 @@ pub static FAILS: AtomicBool = AtomicBool::new(false);
 
 /// Media Foundation running, and the HEVC decoder found. Used on threads of
 /// one multithreaded apartment, which must outlive it.
-pub struct Session {
+pub struct Running {
     mf: &'static Platform,
     /// Makes the decoders; one thread at a time.
     maker: Mutex<Option<IMFActivate>>,
@@ -104,15 +108,16 @@ pub struct Session {
 
 // SAFETY: the activation object is used by one thread at a time (the lock),
 // all in the multithreaded apartment, where COM objects may change threads.
-unsafe impl Send for Session {}
-unsafe impl Sync for Session {}
+unsafe impl Send for Running {}
+// SAFETY: as above.
+unsafe impl Sync for Running {}
 
-impl Session {
+impl Running {
     /// Start Media Foundation and find the HEVC decoder.
     ///
     /// # Safety
     /// The calling thread is in the multithreaded apartment.
-    pub unsafe fn start() -> Result<Session, Failed> {
+    pub unsafe fn start() -> Result<Arc<Running>, Failed> {
         if FAILS.load(Ordering::Relaxed) {
             return Err(wrong("is not installed"));
         }
@@ -120,7 +125,7 @@ impl Session {
             let mf = platform()?;
             check("MFStartup", (mf.startup)(MF_VERSION, MFSTARTUP_LITE))?;
             // (From here on, dropping it shuts Media Foundation down.)
-            let session = Session { mf, maker: Mutex::new(None) };
+            let running = Running { mf, maker: Mutex::new(None) };
             let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_HEVC };
             let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
             let (mut list, mut n) = (null_mut(), 0u32);
@@ -137,15 +142,23 @@ impl Session {
                 }
                 (mf.free)(list as *mut c_void);
             }
-            *session.lock() = Some(first.ok_or_else(|| wrong("is not installed"))?);
-            Ok(session)
+            *running.lock() = Some(first.ok_or_else(|| wrong("is not installed"))?);
+            Ok(Arc::new(running))
         }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<IMFActivate>> {
         self.maker.lock().unwrap_or_else(|p| p.into_inner())
     }
+}
 
+/// The same for one thread. (One that was left in a call keeps it running.)
+pub struct Session {
+    pub running: Arc<Running>,
+    pub(super) seat: Arc<Seat>,
+}
+
+impl Session {
     /// A new decoder for pictures of `width` x `height` with 8 or 10 `bits`, with
     /// `threads` threads of its own (0: as many as it likes). It must be dropped
     /// before the session.
@@ -154,21 +167,22 @@ impl Session {
     /// The calling thread is in the multithreaded apartment.
     pub unsafe fn decoder(&self, width: u32, height: u32, bits: u8, threads: u32) -> Result<Decoder<'_>, Failed> {
         // SAFETY: the caller's.
-        unsafe { self.decoder_that((width, height), bits, threads, true) }
+        self.seat.call(|| unsafe { self.decoder_that((width, height), bits, threads, true) })?
     }
 
     /// `at_once`: a picture out for every picture in. That takes less memory than
     /// many at once, and the first rows are there sooner; no picture of several
-    /// slices comes then (`give`).
+    /// slices comes then (`give`). To be called in a call of the seat's.
     unsafe fn decoder_that(&self, need: (u32, u32), bits: u8, threads: u32, at_once: bool) -> Result<Decoder<'_>, Failed> {
         let (width, height) = need;
         unsafe {
             let t = {
-                let guard = self.lock();
+                let guard = self.running.lock();
                 let maker = guard.as_ref().ok_or_else(|| wrong("is not installed"))?;
                 let mut p = null_mut();
                 check("ActivateObject", (maker.vtable().ActivateObject)(maker.as_raw(), &IMFTransform::IID, &mut p))?;
-                let t = IMFTransform::from_raw(p);
+                let t = Held::new(IMFTransform::from_raw(p), &self.seat);
+                DECODERS.fetch_add(1, Ordering::Relaxed);
                 // Else the next call would give this very decoder again.
                 check("DetachObject", (maker.vtable().DetachObject)(maker.as_raw()))?;
                 t
@@ -186,7 +200,7 @@ impl Session {
                 let _ = (settings.vtable().SetUINT32)(settings.as_raw(), &WORKER_THREADS, threads);
             }
             let mut p = null_mut();
-            check("MFCreateMediaType", (self.mf.media_type)(&mut p))?;
+            check("MFCreateMediaType", (self.running.mf.media_type)(&mut p))?;
             let ty = IMFMediaType::from_raw(p);
             let tv = &ty.vtable().base__;
             check("SetGUID", (tv.SetGUID)(ty.as_raw(), &MF_MT_MAJOR_TYPE, &MFMediaType_Video))?;
@@ -202,10 +216,10 @@ impl Session {
     }
 }
 
-impl Drop for Session {
+impl Drop for Running {
     fn drop(&mut self) {
         *self.lock() = None;
-        // SAFETY: started in `start`; the decoders are gone (they borrow it).
+        // SAFETY: started in `start`; the decoders are gone (they borrow their session).
         unsafe {
             let _ = (self.mf.shutdown)();
         }
@@ -214,7 +228,7 @@ impl Drop for Session {
 
 /// One HEVC decoder, with a buffer for one picture out.
 pub struct Decoder<'a> {
-    t: IMFTransform,
+    t: Held<IMFTransform>,
     session: &'a Session,
     /// The sample its pictures are written into, with its one buffer.
     out: Option<(IMFSample, IMFMediaBuffer)>,
@@ -233,7 +247,7 @@ pub struct Decoder<'a> {
 
 impl Decoder<'_> {
     unsafe fn message(&self, m: MFT_MESSAGE_TYPE) -> Result<(), Failed> {
-        check("ProcessMessage", unsafe { (self.t.vtable().ProcessMessage)(self.t.as_raw(), m, 0) })
+        check("ProcessMessage", self.session.seat.call(|| unsafe { (self.t.vtable().ProcessMessage)(self.t.as_raw(), m, 0) })?)
     }
 
     /// Bytes of a sample.
@@ -279,7 +293,7 @@ impl Decoder<'_> {
     /// A sample with one buffer of `bytes` bytes.
     unsafe fn sample(&self, bytes: usize) -> Result<(IMFSample, IMFMediaBuffer), Failed> {
         unsafe {
-            let mf = self.session.mf;
+            let mf = self.session.running.mf;
             let bytes = u32::try_from(bytes).map_err(|_| wrong("cannot take a picture of 4 GB"))?;
             let mut p = null_mut();
             check("MFCreateMemoryBuffer", (mf.buffer)(bytes, &mut p))?;
@@ -312,7 +326,10 @@ impl Decoder<'_> {
                     self.finish(take)?;
                 }
                 let next = self.next;
-                *self = self.session.decoder_that(self.need, self.bits, self.threads, false)?;
+                let session = self.session;
+                *self = session.seat.call(|| session.decoder_that(self.need, self.bits, self.threads, false))??;
+                // (Not left while the old one went.)
+                session.seat.call(|| ())?;
                 self.next = next;
             }
             self.send(&parts, take)
@@ -344,11 +361,12 @@ impl Decoder<'_> {
             check("SetSampleTime", (sv.SetSampleTime)(sample.as_raw(), self.next * TICK))?;
             check("SetSampleDuration", (sv.SetSampleDuration)(sample.as_raw(), TICK))?;
             self.next += 1;
-            let input = (self.t.vtable().ProcessInput, self.t.as_raw());
-            let mut hr = (input.0)(input.1, 0, sample.as_raw(), 0);
+            let seat = &self.session.seat;
+            let input = |t: &IMFTransform| seat.call(|| (t.vtable().ProcessInput)(t.as_raw(), 0, sample.as_raw(), 0));
+            let mut hr = input(&self.t)?;
             if hr == MF_E_NOTACCEPTING {
                 while self.picture(take)? {}
-                hr = (input.0)(input.1, 0, sample.as_raw(), 0);
+                hr = input(&self.t)?;
             }
             check("ProcessInput", hr)?;
             while self.picture(take)? {}
@@ -390,9 +408,10 @@ impl Decoder<'_> {
                     pEvents: ManuallyDrop::new(None),
                 };
                 let mut status = 0u32;
-                let hr = (self.t.vtable().ProcessOutput)(self.t.as_raw(), 0, 1, &mut data, &mut status);
+                let hr = self.session.seat.call(|| (self.t.vtable().ProcessOutput)(self.t.as_raw(), 0, 1, &mut data, &mut status));
                 ManuallyDrop::drop(&mut data.pSample);
                 ManuallyDrop::drop(&mut data.pEvents);
+                let hr = hr?;
                 if hr == MF_E_TRANSFORM_NEED_MORE_INPUT {
                     return Ok(false);
                 }

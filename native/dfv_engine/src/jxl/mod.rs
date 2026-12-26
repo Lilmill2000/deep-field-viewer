@@ -520,6 +520,10 @@ impl<'a> Decoder<'a> {
 pub(crate) struct Memory {
     left: AtomicUsize,
     refused: AtomicBool,
+    /// It was refused for what it was to have at the most, not for what there is.
+    capped: AtomicBool,
+    /// There was no room when it was made.
+    none: bool,
     kept: Mutex<Kept>,
 }
 
@@ -592,14 +596,20 @@ impl Memory {
     pub(crate) fn new(left: usize) -> Memory {
         // SAFETY: only sets whom to ask.
         unsafe { dfv_jxl_set_room(has_room) };
-        let left = if crate::sys::room_for(0, SPARE) { left } else { 0 };
+        let none = !crate::sys::room_for(0, SPARE);
+        let left = if none { 0 } else { left };
         ready();
-        Memory { left: AtomicUsize::new(left), refused: AtomicBool::new(false), kept: Mutex::default() }
+        Memory { left: AtomicUsize::new(left), refused: AtomicBool::new(false), capped: AtomicBool::new(false), none, kept: Mutex::default() }
     }
 
     /// Whether an allocation failed.
     pub(crate) fn refused(&self) -> bool {
         self.refused.load(Ordering::Relaxed)
+    }
+
+    /// Whether it is this one's cap that work ended at, and more memory would be no help.
+    fn capped(&self) -> bool {
+        !self.none && self.capped.load(Ordering::Relaxed)
     }
 
     /// It must outlive what it is handed to.
@@ -687,6 +697,9 @@ unsafe extern "C" fn jxl_alloc(user: *mut c_void, size: usize) -> *mut c_void {
             p.add(SIZE_ROOM) as *mut c_void
         },
         None => {
+            if memory.left.load(Ordering::Relaxed) < size.saturating_add(SIZE_ROOM) {
+                memory.capped.store(true, Ordering::Relaxed);
+            }
             memory.refused.store(true, Ordering::Relaxed);
             std::ptr::null_mut()
         }
