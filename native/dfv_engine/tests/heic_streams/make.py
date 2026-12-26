@@ -144,6 +144,11 @@ tiles = []
 for i in range(4):
     encode("smooth.hevc", smooth[64 * (i // 2):64 * (i // 2) + 64, 64 * (i % 2):64 * (i % 2) + 64], silent=True)
     tiles.append(picture_of("smooth"))
+# (For tests/big_tiles.rs on macOS, whose ImageIO is slow by the tile: larger ones.)
+for name, bits in (("wide", 8), ("wide_deep", 10)):
+    encode("smooth.hevc", slopes(256, 256), bits=bits, silent=True)
+    config, data = picture_of("smooth", bits)
+    whole(name + ".heic", samples.heif([(b"hvc1", data, False, [-1, 2, 3])], [config, samples.ispe(256, 256), nclx]))
 os.remove(os.path.join(HERE, "smooth.hevc"))
 # (Each tile with parameter sets by itself, all the same.)
 whole("tiles.heic", samples.heif(

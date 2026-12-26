@@ -318,7 +318,9 @@ pub struct Waits(usize);
 impl Waits {
     /// To be called near the top of a stack of `WAITS_STACK`. (Of the 33rd at once it isn't known.)
     pub fn begin() -> Waits {
-        let here = here();
+        // (From a little above: a call right beside this one may be less deep than `here` was
+        // from here, and on ARM is. It was then told "no" as any other thread.)
+        let here = here() + 4096;
         let free = |of: &AtomicUsize| of.compare_exchange(0, here, AcqRel, Relaxed).is_ok();
         WAITING.iter().any(free);
         Waits(here)
@@ -510,7 +512,7 @@ mod tests {
         std::os::windows::process::CommandExt::creation_flags(&mut run, 0x0800_0000); // CREATE_NO_WINDOW
         let out = run.args(["--ignored", "sys::spare::tests::"]).output().unwrap();
         let said = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success() && said.contains(" 4 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && said.contains(" 5 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
     }
 
     #[test]
@@ -569,6 +571,24 @@ mod tests {
         assert!(!super::refused(again).is_null() && tries.get() == 3 && times() > before);
         drop(unasked);
         assert!(!holds(&raw const refused as *const u8));
+    }
+
+    /// A library was refused memory and said so, and its reader called the file damaged.
+    #[test]
+    #[ignore = "stops all work: in_a_process_of_their_own runs it"]
+    fn no_damaged_file_where_a_library_lacked_memory() {
+        use crate::{Error, ErrorKind};
+        let _alone = ALONE.lock().unwrap_or_else(|p| p.into_inner());
+        let ends = |e: fn() -> Error| {
+            let work = || {
+                crate::room::leave_out();
+                Err::<(), _>(e())
+            };
+            crate::work::unless_no_memory("no memory", work).unwrap_err().kind
+        };
+        assert_eq!(ends(|| Error::unreadable("damaged", Vec::<String>::new())), ErrorKind::Memory);
+        assert_eq!(ends(|| Error::new(ErrorKind::FileNotFound, "gone")), ErrorKind::FileNotFound);
+        assert_eq!(ends(Error::cancelled), ErrorKind::Cancelled);
     }
 
     #[test]

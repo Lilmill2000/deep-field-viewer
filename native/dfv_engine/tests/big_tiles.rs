@@ -166,6 +166,12 @@ struct Sample {
     whole: Frame,
 }
 
+/// Whether the HEICs are of larger tiles, and two of four: macOS' ImageIO, which reads them
+/// there, is slow by the tile where a Mac has no decoder of its own, as GitHub's have none
+/// (run 51885391400: these tests took over 55 minutes there with the 1,890 tiles of 128 x 96
+/// that each has elsewhere; now it is 368 of 256 x 256, and all else as before).
+const WIDE: bool = cfg!(target_os = "macos");
+
 /// (Windows' HEVC decoder takes 60 MB at least, so a HEIC is larger.)
 fn samples(d: &Path) -> Vec<Sample> {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/fixtures");
@@ -188,6 +194,9 @@ fn samples(d: &Path) -> Vec<Sample> {
     ];
     let mut samples = Vec::new();
     for (name, from, size, props) in all {
+        if WIDE && ["tiles_turned.heic", "tiles_deep.heic"].contains(&name) {
+            continue;
+        }
         let path = d.join(name);
         if from.is_empty() {
             // What this program writes: in one piece, 4:4:4.
@@ -198,11 +207,20 @@ fn samples(d: &Path) -> Vec<Sample> {
             fs::write(d.join("one.ppm"), [format!("P6\n{} {}\n255\n", size.0, size.1).into_bytes(), px].concat()).unwrap();
             save(&d.join("one.ppm"), PLENTY, &request("avif"), &path, &NEVER).unwrap();
         } else {
-            fs::write(&path, repeated(&fs::read(fixtures.join(from)).unwrap(), size, props)).unwrap();
+            let from = match from {
+                "heic_plain.heic" if WIDE => include_bytes!("heic_streams/wide.heic").to_vec(),
+                "heic_deep.heic" if WIDE => include_bytes!("heic_streams/wide_deep.heic").to_vec(),
+                _ => fs::read(fixtures.join(from)).unwrap(),
+            };
+            fs::write(&path, repeated(&from, size, props)).unwrap();
         }
         // (One in one piece keeps all its planes, here as large as the picture.)
         let ram = if size == large { 108 << 20 } else if from.is_empty() { 30 << 20 } else { 24 << 20 };
+        let start = Instant::now();
         let whole = Store::open(&path, PLENTY).and_then(|s| s.load_frame().map(|(f, o)| (f, o.warning)));
+        if WIDE && size == large {
+            println!("told: {name}: whole in {} ms", start.elapsed().as_millis());
+        }
         match whole {
             Ok((whole, warning)) => {
                 assert!(warning.is_none(), "{name}: {warning:?}");
@@ -243,7 +261,11 @@ fn held_reduced_they_are_the_same_pictures() {
         let top = now.top as u32;
         assert!(top > 0, "{name}");
         let mut held = store.frame().unwrap();
+        let start = Instant::now();
         store.load(&held).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        if WIDE {
+            println!("told: {name}: by rows in {} ms", start.elapsed().as_millis());
+        }
         assert!(store.status().error().is_none() && store.status().bands_left() == 0, "{name}");
         let (w, h) = (s.whole.width() as usize, s.whole.height() as usize);
         let levels = s.whole.build_levels(top).unwrap();
@@ -359,7 +381,8 @@ fn damaged_files_end() {
         x ^= x << 5;
         x as usize % n
     };
-    for s in samples(&d.0) {
+    let samples = samples(&d.0);
+    for s in &samples {
         let (file, name) = (fs::read(&s.path).unwrap(), &s.name);
         let coded = file.windows(4).position(|w| w == b"mdat").unwrap() + 20;
         for i in 0..12 {
@@ -383,7 +406,8 @@ fn damaged_files_end() {
         }
     }
     println!("{shown} shown, {said} damaged, {refused} refused");
-    assert!(shown > 20 && said > 10);
+    // (Of each some; where nobody decodes a HEIC there are fewer of them.)
+    assert!(shown > 2 * samples.len() && said > samples.len(), "of {}", samples.len());
     assert_eq!(scratch_files(), 0);
 }
 

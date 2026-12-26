@@ -988,6 +988,11 @@ fn image_io_shows_the_same() {
 #[test]
 fn windows_codec_by_rows_gives_the_pixels_of_the_whole() {
     let _one = alone();
+    if roads(&[Format::PLAIN]).is_empty() {
+        // (Windows Server 2025 has no HEVC decoder.)
+        eprintln!("Windows' own HEVC decoder isn't on this machine: skipped");
+        return;
+    }
     let small = |id: u8, alpha: bool| if alpha { SMALL_ALPHA.item(id, &[is_alpha()]) } else { TILES[(id % 4) as usize].item(id, &[]) };
     let (w, h) = (120u16, 122u16);
     let layout = [&[0, 0, 1, 1][..], &w.to_be_bytes(), &h.to_be_bytes()].concat();

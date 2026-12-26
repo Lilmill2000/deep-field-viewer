@@ -920,8 +920,8 @@ def closed_in_a_load(place, name):
     """Closed while a picture loads, each time, and with one that is there; and what a close
     waits for: the menu's entry chosen, the window asked, gone, the loop left, all put away
     (`probe_mac::last_words`), the process gone."""
-    r, slow = random.Random(W.A.seed), []
-    for what in ("a load", "nothing"):
+    r, slow, rounds = random.Random(W.A.seed), [], ["a load", "nothing"]
+    for what in rounds:
         took, steps, tries = [], [], 0
         place.by_menu = 0
         while len(took) < 24:
@@ -954,7 +954,15 @@ def closed_in_a_load(place, name):
         middle = [statistics.median(c) if (c := [row[i] for row in steps if row[i] is not None]) else None for i in range(len(names))]
         W.note(f"{name}: closed during {what} (24 of 24, {place.by_menu} of {tries} by the menu's Close): gone in {W.ms(took)}; step by step, medians: {told(middle)}")
         W.note(f"{name}: the longest during {what}: " + "; ".join(f"{t:.0f} ms ({told(row)})" for t, row in sorted(zip(took, steps), key=lambda x: -x[0])[:4]))
-        slow += [f"{t:.0f} ms during {what}" for t in took if t >= 1000]
+        late = [f"{t:.0f} ms during {what}" for t in took if t >= 1000]
+        # A machine that stands still for a second (the Intel one of run 51885391400: 1 of 24 took
+        # 2448 ms, in which even the menu took 972 to say what was chosen, and the ended process
+        # 396 to go): one such is no fault if none of 24 more is.
+        if len(late) == 1 and rounds.count(what) == 1:
+            rounds.append(what)
+            W.note(f"{name}: {late[0]}: 24 times more")
+        else:
+            slow += late
     W.must(not slow, f"closing took {', '.join(slow)}")
 
 

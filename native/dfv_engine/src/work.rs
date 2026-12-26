@@ -233,6 +233,7 @@ pub fn unless_no_memory<T>(says: &str, f: impl FnOnce() -> Result<T, Error>) -> 
     BEGAN.set(outer);
     match done.unwrap_or_else(|| Err(Error::memory(says))) {
         Err(e) if may_be_memory(&e, before.0) => Err(Error::memory(says)),
+        Err(e) if room::left_out() != before.1 && called_damaged(&e) => Err(Error::memory(says)),
         Ok(_) if room::left_out() != before.1 => Err(Error::memory(says)),
         done => done,
     }
@@ -251,6 +252,13 @@ pub fn next_reader() {
     if BEGAN.get().is_some_and(|before| spare::times() != before) || spare::short() {
         room::leave_out();
     }
+}
+
+/// Whether `e` is what a reader makes of a library's "no memory", which nobody counts
+/// (`room::leave_out` heard it), though there may be enough again by now. (P6-L8: a sound
+/// DICOM file was called damaged, once, on Linux on Arm.)
+fn called_damaged(e: &Error) -> bool {
+    matches!(e.kind, ErrorKind::Unreadable | ErrorKind::Damaged)
 }
 
 /// Whether `e` may have come of memory that was refused: since `before`

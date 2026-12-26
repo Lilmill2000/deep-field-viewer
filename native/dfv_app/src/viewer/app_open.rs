@@ -968,8 +968,10 @@ impl App {
     /// A picture shown straight from its file (`Plan::View`) was sound when its load
     /// ended, as nothing had been read of it. When a part turns out to be gone, by then
     /// or once it is looked at, that is told as of a load that failed, once: then this gives true.
+    /// (Not on Linux and macOS: there the file is opened anew, and only if that fails is there a
+    /// word of it: `look_for_loss`. Told here as well, a file written anew had a box beside it.)
     pub(super) fn tell_lost(&mut self) -> bool {
-        let Some(p) = self.picture.as_ref().filter(|p| p.frame.is_view()) else { return false };
+        let Some(p) = self.picture.as_ref().filter(|p| cfg!(windows) && p.frame.is_view()) else { return false };
         if self.loaded.is_none() || self.fail_text.is_some() {
             return false;
         }
@@ -1198,7 +1200,7 @@ mod tests {
         v.until("the file opened anew", |a| a.picture.as_ref().is_some_and(|p| p.token > first));
         v.until_shown("1.tif");
         assert_eq!((v.colour_at(150, 120), v.app(|a| a.chrome.texts.msg.starts_with("Loaded 900"))), (blue, true));
-        assert!(v.win.seen(|s| s.asked.is_empty()));
+        assert!(v.win.seen(|s| s.asked.is_empty()), "{:?}", v.win.seen(|s| std::mem::take(&mut s.asked)));
         // It stays as it is, cut.
         let second = v.app(|a| a.picture.as_ref().unwrap().token);
         cut();

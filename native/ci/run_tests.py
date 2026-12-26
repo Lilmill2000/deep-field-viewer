@@ -31,7 +31,7 @@ NATIVE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QUICK = os.path.join(NATIVE, "target", "quick")
 LIST = os.path.join(QUICK, "tests.json")
 CRATES = ("dfv_core", "dfv_engine", "dfv_app")
-LIMIT = 900         # seconds for one program; the longest takes 100 on a slow machine
+LIMIT = 900         # seconds for one program; one of LONG and big_tiles have twice that (`big` on Windows on Arm: 760, and once more than 900)
 
 # Half of the time of all: part 1. (Run 51839090514, minutes on the Intel Mac: 40 of 86, on Windows on Arm 33 of 76;
 # with the first three alone part 2 had 73 there after 21 of building, and was cut off at its 90.)
@@ -154,13 +154,14 @@ def run_one(test, more=()):
     """(results {test: (state, why)}, seconds, what to show when it failed, what tests tell in any case)."""
     start, clock = time.monotonic(), time.time()
     quiet = [n for t, n in QUIET if t == test["name"]]
+    limit = LIMIT * (2 if test["name"] in {*LONG, "dfv_engine/big_tiles"} else 1)
     args = more or [*(["--exact"] if quiet else []), *(a for n in quiet for a in ("--skip", n))]
     with tempfile.TemporaryFile() as out:
         try:
             code = subprocess.run([os.path.join(NATIVE, test["program"]), "--show-output", *args], cwd=os.path.join(NATIVE, test["folder"]),
-                                  stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, timeout=LIMIT).returncode
+                                  stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, timeout=limit).returncode
         except subprocess.TimeoutExpired:
-            code = f"nothing after {LIMIT} s"
+            code = f"nothing after {limit} s"
         out.seek(0)
         text = out.read().decode("utf-8", "replace").replace("\r\n", "\n")
     results, said = {}, sections(text)
