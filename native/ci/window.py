@@ -217,8 +217,10 @@ class Viewer:
         return Image.frombytes("RGB", (d["width"], d["height"]), pixels, "raw", "BGRX")
 
     def words(self):
-        self.said.seek(0)
-        return self.said.read().decode(errors="replace").strip()
+        if not self.said.closed:                                    # (else what it said last)
+            self.said.seek(0)
+            self.last = self.said.read().decode(errors="replace").strip()
+        return self.last
 
     def fell(self):
         """A signal ended it: where, by the core it left (native.yml has the system keep one)."""

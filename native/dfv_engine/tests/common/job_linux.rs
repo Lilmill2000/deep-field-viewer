@@ -157,6 +157,30 @@ pub fn free_in_heaps() -> u64 {
     0
 }
 
+/// What is in use of the blocks this process has from macOS' allocator, and in large ones
+/// past it (those of 1 to 8 MB count twice, which only makes it more): not what the allocator keeps of freed ones, which `committed`
+/// has too. None where the allocator doesn't count right: it is tried with 64 MB first.
+#[cfg(target_os = "macos")]
+pub fn in_use() -> Option<u64> {
+    fn from_allocator() -> u64 {
+        // SAFETY: fills in the struct; no zone: all of them.
+        unsafe {
+            let mut all: libc::malloc_statistics_t = std::mem::zeroed();
+            libc::malloc_zone_statistics(std::ptr::null_mut(), &mut all);
+            all.size_in_use as u64
+        }
+    }
+    let before = from_allocator();
+    let blocks: Vec<Vec<u8>> = (0..256).map(|_| vec![1; 256 << 10]).collect();
+    let with = from_allocator();
+    drop(std::hint::black_box(blocks));
+    let after = from_allocator();
+    let held = dfv_engine::sys::alloc::held() as u64;
+    let right = with >= before + (60 << 20) && after + (60 << 20) <= with;
+    println!("told: in use: {} MB, {} with 64 more, {} without; in large blocks {}", before >> 20, with >> 20, after >> 20, held >> 20);
+    right.then_some(after + held)
+}
+
 /// The most this process ever had in memory; what it asked for and never
 /// wrote to doesn't count here, as it does on Windows.
 #[cfg(target_os = "linux")]

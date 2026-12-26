@@ -972,16 +972,24 @@ fn files_made_to_do_harm_child() {
     let given_back = |name: &str, most: Option<u64>| {
         open(&made("one_grey.pdf"));
         let begun = Instant::now();
-        let mut asked = false;
         while most.is_some_and(|most| job::committed() > most) {
-            // (macOS' allocator may keep what was freed until it is asked, as the program does
-            // where memory is short: `sys::room_for`. Only what is in use stays then. Run 51937717433:
-            // 498 MB on an M1 after `large_shapes`.)
-            if begun.elapsed() > Duration::from_secs(5) && !asked {
+            // (macOS counts as this program's what its allocator keeps of freed blocks, and
+            // that gives nothing back when asked: 482 MB on an M1 after `large_shapes`, before
+            // and after, run 51958491430. So there what is in use is held to the limit; and
+            // the same page once more may not leave another such heap.)
+            #[cfg(target_os = "macos")]
+            if begun.elapsed() > Duration::from_secs(5) {
                 let kept = job::committed();
                 job::settle();
-                asked = true;
-                println!("told: after {name}: {} MB kept after 5 s, {} once the allocator was asked", kept >> 20, job::committed() >> 20);
+                let asked = job::committed();
+                let used = job::in_use();
+                let _ = tried(&file);
+                open(&made("one_grey.pdf"));
+                std::thread::sleep(Duration::from_secs(5));
+                let again = job::committed();
+                println!("told: after {name}: {} MB kept after 5 s, {} once the allocator was asked, {:?} in use, {} after the same again", kept >> 20, asked >> 20, used.map(|n| n >> 20), again >> 20);
+                assert!(used.is_some_and(|used| most.is_some_and(|most| used < most)) && again < kept + (100 << 20), "after {name}");
+                break;
             }
             assert!(begun.elapsed() < Duration::from_secs(10), "after {name}: {} MB kept", job::committed() >> 20);
             std::thread::sleep(Duration::from_millis(5));

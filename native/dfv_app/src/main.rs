@@ -120,14 +120,29 @@ fn main() {
     }
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if let Some(Command::View(path)) = args::viewer(&args) {
-        std::process::exit(view(path));
+        leave(view(path));
     }
     let mut trace = trace::Trace::begin();
     console::attach();
     console::catch_ctrl_c();
     console::follow_helper();
-    let code = run(&mut trace, args);
+    leave(run(&mut trace, args))
+}
+
+/// The program ends with `code`. Where a thread is still at work it stops where it is: on Linux
+/// and macOS `exit` first takes down what the C++ libraries have set up, also under a thread
+/// that is just loading one, and that ends in a crash (libheif, asked for by the thread that
+/// reads ahead: one of 200 random lives of the window in run 51958491430). Everything
+/// that is to be kept has been written by now.
+fn leave(code: i32) -> ! {
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
-    std::process::exit(code);
+    #[cfg(unix)]
+    {
+        viewer::test_socket_gone();
+        // SAFETY: ends the process, and does nothing else.
+        unsafe { libc::_exit(code) }
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code)
 }

@@ -2301,7 +2301,12 @@ mod tests {
                     whole = whole.min(t.elapsed());
                 }
                 let mut stopped = 0;
-                for i in 0..3000u32 {
+                // (3,000 times, and on until 300 were stopped: with fewer processors than threads here
+                // the word may come when all is done. 268 of 3,000 on GitHub's Intel Mac.)
+                for i in 0..30_000u32 {
+                    if i >= 3000 && stopped > 300 {
+                        break;
+                    }
                     let (cancel, go, ready) = (AtomicI32::new(0), AtomicBool::new(false), AtomicBool::new(false));
                     std::thread::scope(|s| {
                         s.spawn(|| {

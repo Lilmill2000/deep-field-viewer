@@ -361,7 +361,9 @@ mod shown {
             if let Some(f) = LOST.get() {
                 f();
             }
-            std::process::exit(1)
+            // (Not `exit`: main.rs, `leave`.)
+            // SAFETY: ends the process, and does nothing else.
+            unsafe { libc::_exit(1) }
         }
         if !matches!(display.display_handle().map(|h| h.as_raw()), Ok(RawDisplayHandle::Xlib(_))) {
             return;

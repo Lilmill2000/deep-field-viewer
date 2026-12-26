@@ -248,6 +248,9 @@ mod sys {
 }
 
 #[cfg(unix)]
+pub use sys::gone;
+
+#[cfg(unix)]
 mod sys {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -308,8 +311,8 @@ mod sys {
     /// The socket's name, for `gone`.
     static AT: OnceLock<CString> = OnceLock::new();
 
-    /// The process ends: a socket's file stays otherwise.
-    extern "C" fn gone() {
+    /// The process ends (by `leave`, which asks nobody else, or by `exit`): a socket's file stays otherwise.
+    pub extern "C" fn gone() {
         if let Some(at) = AT.get() {
             // SAFETY: a name that ends in a zero.
             unsafe {

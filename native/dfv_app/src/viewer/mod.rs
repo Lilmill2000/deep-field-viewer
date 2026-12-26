@@ -132,6 +132,8 @@ mod sha1;
 mod startup;
 mod steps;
 mod testctl;
+#[cfg(unix)]
+pub use testctl::gone as test_socket_gone;
 mod text;
 mod tools;
 mod trace;
