@@ -37,7 +37,18 @@ fn to_be_had(bytes: u128) -> bool {
 /// a moment, and the work may want it in that moment.
 fn said_to_be_had(bytes: u128) -> bool {
     // (Under `ulimit -v` the addresses run out before the memory.)
-    crate::sys::left().is_none_or(|left| bytes <= left as u128)
+    u64::try_from(bytes).is_ok_and(crate::sys::could_have)
+}
+
+/// What the work's many small blocks take beside what they hold, where addresses are
+/// counted (`ulimit -v`): Linux' heap grows by pieces and leaves gaps. (A RAW whose need
+/// just fitted ended the program at some limits: P6-W5c.)
+fn gaps() -> u128 {
+    #[cfg(target_os = "linux")]
+    if crate::sys::addresses().is_some() {
+        return 8 << 20;
+    }
+    0
 }
 
 /// A task of the pool doesn't wait for other work: that may need its thread.
@@ -64,7 +75,7 @@ impl Room {
         loop {
             let all = need + *held;
             let had = if *held == 0 { alone } else { said_to_be_had };
-            if all as f64 <= available_ram() as f64 * 0.95 && had(all) {
+            if all as f64 <= available_ram() as f64 * 0.95 && had(all + gaps()) {
                 *held = all;
                 return Ok(Room(need, Some(Unasked::begin())));
             }

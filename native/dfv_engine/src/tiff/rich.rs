@@ -37,7 +37,7 @@ use super::samples::{self, Dtype, Num};
 use super::scale::{as_is, Scale};
 use super::strips::{self, Codec};
 use super::tone::{self, Measured, Stretch};
-use super::{cannot_hold, contiguous, data_end, facts, jpeg, lzw, piece_road, read_page, sample_step, spec_for, Page, PageError, PieceData, PieceRoad, Pieces, Reads, Told};
+use super::{cannot_hold, contiguous, data_end, facts, jpeg, lzw, piece_road_of, read_page, sample_step, spec_for, Page, PageError, PieceData, PieceRoad, Pieces, Reads, Told};
 use crate::budget::Budget;
 use crate::error::Error;
 use crate::first_look::{open_failed, read_failed};
@@ -148,10 +148,10 @@ pub(crate) fn read(path: &Path, page: u32, floats: bool, budget: Budget, cancel:
     }
     let run = spec.codec == Codec::None && !p.tiled() && !spec.reverse && contiguous(&p);
     let mean = p.counts[..listed].iter().sum::<u64>() / listed as u64;
-    let data = match piece_road(size, budget.ram, mean) {
+    let data = match piece_road_of(&file, size, budget.ram, mean, listed) {
         road if run || road == PieceRoad::Read => PieceData::Reads(Reads::new(&file, size)?),
         road => {
-            let m = std::sync::Arc::new(Mapped::open(&file, budget.ram, "TIFF")?);
+            let m = std::sync::Arc::new(Mapped::open_all(&file, budget.ram, "TIFF")?);
             if road == PieceRoad::Release { PieceData::Released(m) } else { PieceData::Mapped(m) }
         }
     };

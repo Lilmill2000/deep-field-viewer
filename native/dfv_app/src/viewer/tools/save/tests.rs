@@ -404,6 +404,13 @@ impl Saver {
         self.dialog().map(|d| d.borrow().window()).filter(|w| *w != Win::default())
     }
 
+    /// What it says.
+    pub fn box_words(&self) -> Vec<String> {
+        let d = self.dialog().expect("a box is open");
+        let d = d.borrow();
+        d.tree().nodes.iter().filter(|n| n.shown).map(|n| n.words.to_string()).collect()
+    }
+
     /// That box is the question whether to close the window.
     pub fn asks_to_close(&self) -> bool {
         self.question.is_some()
@@ -546,7 +553,10 @@ fn it_asks_and_saves_as_python_does() {
     let mut b = Bench::new();
     b.saver.formats = as_there;
     let (mut lines, mut saves, mut endings, mut cases, mut deeper) = (0, 0, 0, 0, 0);
-    for (n, line) in include_str!("../tables/save.txt").lines().enumerate() {
+    // (1.1.0's PDFs had one page.)
+    let table = include_str!("../tables/save.txt").replace("PDF (one page)", "PDF");
+    let table = table.replace("A single page at the size and PPI chosen.", "At the size and PPI chosen.");
+    for (n, line) in table.lines().enumerate() {
         let mut parts = line.split('\t');
         let done = parts.next().unwrap();
         let mut want: Vec<String> = parts.map(String::from).collect();

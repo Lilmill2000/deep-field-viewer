@@ -6,6 +6,7 @@
 
 use std::any::Any;
 use std::boxed::Box;
+use std::vec::Vec;
 use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
@@ -15,6 +16,8 @@ pub struct Limits {
     pub stop: Box<dyn Fn() -> bool>,
     /// Whether so many bytes more are to be had now.
     pub room: fn(u64) -> bool,
+    /// Told true before a list asks for memory in a way that can be refused, and false after it.
+    pub asks: fn(bool),
     /// The most bytes that may be kept until the work ends (`keep`).
     pub kept: u64,
 }
@@ -106,6 +109,39 @@ pub fn keep(bytes: u64) {
         Some((_, None, _)) => end(Ended::TooMuch),
         Some((had, Some(left), all)) if had / STEP != left / STEP => room(bytes.max(all - left)),
         Some(_) => {}
+    }
+}
+
+/// Before `n` more are put into `list`: room for them, for twice as many as there are if that
+/// is to be had, else for an eighth more; or the end of the work, which gives back all it holds.
+/// (A list that asks for itself ends the program when it is refused.)
+#[inline]
+pub fn more<T>(list: &mut Vec<T>, n: usize) {
+    if list.capacity() - list.len() < n {
+        grown(list, n, false);
+    }
+}
+
+/// The same for all that will ever be put into it.
+#[inline]
+pub fn all<T>(list: &mut Vec<T>, n: usize) {
+    if list.capacity() - list.len() < n {
+        grown(list, n, true);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn grown<T>(list: &mut Vec<T>, n: usize, exact: bool) {
+    check();
+    let asks = held(|h| h.limits.asks).unwrap_or(|_| {});
+    asks(true);
+    let had = exact.then(|| list.try_reserve_exact(n)).unwrap_or_else(|| {
+        list.try_reserve(n).or_else(|_| list.try_reserve_exact(n.max(list.len() / 8)))
+    });
+    asks(false);
+    if had.is_err() {
+        end(Ended::NoRoom);
     }
 }
 

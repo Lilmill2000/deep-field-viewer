@@ -17,6 +17,7 @@ mod common;
 use std::sync::{Mutex, MutexGuard};
 
 use common::fixture;
+use dfv_engine::small::heic_strips::heic_rows;
 use dfv_engine::small::heif::heic_own;
 use dfv_engine::small::hevc_decoder::{roads, Format, Road};
 use dfv_engine::{messages, Store};
@@ -37,6 +38,8 @@ const GREY: Coded = Coded(stream!("grey.hevc"), 0, 8, (128, 96));
 const HALF: Coded = Coded(stream!("half.hevc"), 2, 8, (128, 96));
 const FULL: Coded = Coded(stream!("full.hevc"), 3, 8, (128, 96));
 const DEEP_FULL: Coded = Coded(stream!("deep444.hevc"), 3, 10, (128, 96));
+/// (Only the bundled decoder and some libheif take it.)
+const ODD_FULL: Coded = Coded(stream!("odd444.hevc"), 3, 8, (63, 61));
 const GBR: Coded = Coded(stream!("gbr.hevc"), 3, 8, (128, 96));
 const ALPHA: Coded = Coded(stream!("alpha.hevc"), 0, 8, (128, 96));
 const SMALL_ALPHA: Coded = Coded(stream!("alpha_small.hevc"), 0, 8, (64, 64));
@@ -285,6 +288,13 @@ fn own(file: &[u8]) -> Result<Image, String> {
     let one = heic_own(file, 1, true).unwrap().map(|(w, h, px)| Image { w, h, px });
     let many = heic_own(file, 7, true).unwrap().map(|(w, h, px)| Image { w, h, px });
     assert!(one == many, "on any number of threads the same");
+    // And so are they a few rows at a time.
+    if let Ok(whole) = &one {
+        for (workers, step) in [(1, 64), (3, 7)] {
+            let rows = heic_rows(file, workers, 1, step.max(whole.h / 40)).unwrap().map(|(w, h, px)| Image { w, h, px });
+            assert!(rows.as_ref() == Ok(whole), "{step} rows at a time: {:?}", rows.err());
+        }
+    }
     one
 }
 
@@ -503,6 +513,29 @@ fn crops_and_turns_as_they_can_be() {
     part(&[irot(1), irot(1)], q.quarter(), "two turns");
     part(&[imir(0), imir(1)], q.top_down(), "two mirrors");
     part(&[imir(0), irot(1), clap(2 * 100, 2 * 80, 0, 0)], q.crop(14, 8, 100, 80).quarter().top_down(), "in another order");
+}
+
+/// Tiles of odd size, which only chroma that isn't halved can have, turned and cropped so
+/// that some rows (`own` asks for 7) begin exactly at a tile's edge.
+#[test]
+fn rows_that_begin_at_the_edge_of_an_odd_tile() {
+    let _one = alone();
+    let layout = [0, 0, 1, 1, 0, 126, 0, 122];
+    let file = |props: &[Vec<u8>]| {
+        let mut items = vec![Item { id: 1, kind: *b"grid", props: [&[ispe(126, 122)], props].concat(), data: layout.to_vec() }];
+        items.extend((2..6).map(|id| ODD_FULL.item(id, &[])));
+        heif(&items, &[(b"dimg", 1, &[2, 3, 4, 5])])
+    };
+    if !read_here(&[ODD_FULL], &file(&[])) {
+        eprintln!("nobody here decodes it: skipped");
+        return;
+    }
+    let whole = own(&file(&[])).unwrap();
+    let cropped = whole.crop(7, 11, 112, 100);
+    for turns in 0..4 {
+        let want = (0..turns).fold(cropped.clone(), |q, _| q.quarter());
+        assert!(own(&file(&[clap(224, 200, 0, 0), irot(turns)])).as_ref() == Ok(&want), "{turns} quarters");
+    }
 }
 
 #[test]
@@ -947,4 +980,34 @@ fn image_io_shows_the_same() {
     let hdr = |curve: u8| opened("image-io", &single(DEEP, &[nclx(9, curve, 6, true)])).1;
     eprintln!("ImageIO's PQ and HLG: {:?} {:?}", &hdr(16)[..3], &hdr(18)[..3]);
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// By rows a grid that Windows' codec reads is given to it a row of tiles at a time, as
+/// files of their own (`Heif::cut`): with its transparency, turned, and cropped.
+#[cfg(windows)]
+#[test]
+fn windows_codec_by_rows_gives_the_pixels_of_the_whole() {
+    let _one = alone();
+    let small = |id: u8, alpha: bool| if alpha { SMALL_ALPHA.item(id, &[is_alpha()]) } else { TILES[(id % 4) as usize].item(id, &[]) };
+    let (w, h) = (120u16, 122u16);
+    let layout = [&[0, 0, 1, 1][..], &w.to_be_bytes(), &h.to_be_bytes()].concat();
+    let top = |id: u8, props: &[Vec<u8>]| Item { id, kind: *b"grid", props: [&[ispe(w.into(), h.into())], props].concat(), data: layout.clone() };
+    for (what, props) in [("upright", vec![]), ("turned", vec![irot(1)]), ("cropped", vec![clap(220, 202, 0, 1)]), ("both", vec![clap(234, 180, 1, 0), irot(3), imir(1)])] {
+        let mut items = vec![top(1, &props)];
+        items.extend((2..6).map(|id| small(id, false)));
+        items.push(top(6, &[&[is_alpha()], &props[..]].concat()));
+        items.extend((7..11).map(|id| small(id, true)));
+        let file = heif(&items, &[(b"dimg", 1, &[2, 3, 4, 5]), (b"dimg", 6, &[7, 8, 9, 10]), (b"auxl", 6, &[1])]);
+        let path = std::env::temp_dir().join(format!("dfv-heic-alpha-{}.heic", std::process::id()));
+        std::fs::write(&path, &file).unwrap();
+        let store = Store::open(&path, common::fixture::PLENTY).unwrap();
+        let how = store.header().how.clone();
+        let (mut whole, _) = store.load_frame().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(how.contains("Windows"), "{what}: {how}");
+        let (rw, rh, px) = heic_rows(&file, 2, 2, 48).expect("read by rows").unwrap();
+        assert_eq!((rw, rh), (whole.width() as usize, whole.height() as usize), "{what}");
+        let off = px.iter().zip(whole.rows()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(off == 0, "{what}: {off} levels off");
+    }
 }

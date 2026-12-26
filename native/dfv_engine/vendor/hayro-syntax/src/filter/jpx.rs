@@ -36,8 +36,9 @@ pub(crate) fn decode(data: &[u8], params: &ImageDecodeParams) -> Option<FilterRe
 
     let width = image.width();
     let height = image.height();
-    // DFV CHANGE: it works in 32-bit numbers.
-    crate::dfv::room(crate::dfv::bytes(width, height, 5 * u64::from(image.color_space().num_channels())));
+    // DFV CHANGE: it works in 32-bit numbers: one for each sample, and two more for each
+    // pixel; then the samples are bytes.
+    crate::dfv::room(crate::dfv::bytes(width, height, 5 * u64::from(image.color_space().num_channels()) + 8));
     let bpc = if params.is_indexed {
         image.original_bit_depth()
     } else {

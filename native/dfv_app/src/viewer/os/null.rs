@@ -690,11 +690,6 @@ pub fn give_way() {
     super::linux::give_way();
 }
 
-/// Folders of this name are the tests' memory sticks.
-pub fn may_go_away(path: &Path) -> bool {
-    path.components().any(|c| c.as_os_str() == "stick")
-}
-
 /// This thread goes before the others from now on, or no longer. (Off Windows
 /// only an administrator may ask for that; their schedulers let a thread that
 /// has slept go first.)

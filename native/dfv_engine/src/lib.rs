@@ -10,6 +10,7 @@ pub(crate) mod big;
 pub mod budget;
 pub mod clib;
 pub mod colour;
+pub mod drives;
 pub mod error;
 pub mod export;
 pub mod fax;

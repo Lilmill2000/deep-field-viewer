@@ -5,7 +5,10 @@
 # file names and doesn't hold is asked for by its name (`FontQuery::Named`), also a
 # simple one, and one with the letters that a stand-in lacks; before, simple fonts
 # were always one of the 14 standard ones, and other letters vanished without a
-# word. `Font::lacks` says which still do. (Not marked: FIXED_PITCH is read.)
+# word. `Font::lacks` says which still do. (Not marked: FIXED_PITCH is read.) The
+# fonts that no file holds are kept for the next document (`KEPT` in src/lib.rs), a
+# font is ready for its sizes with itself (was `HintingCache`), and it is known by
+# what asked for it, not by a hash of its data.
 
 [package]
 edition = "2024"

@@ -234,13 +234,13 @@ pub static MORE: [SaveFormat; 16] = [
     },
     SaveFormat { note: "Textures for games and 3D software.", ..formats::row("dds", "DDS (uncompressed)", ".dds", "array") },
     SaveFormat { icc: true, note: "Fitted onto square icons of 16 to 1,024 px.", ..formats::row("icns", "ICNS (Apple icon)", ".icns", "array") },
-    SaveFormat { note: "Shrunk onto a square 256 px pointer.", ..formats::row("cur", "CUR (Windows pointer)", ".cur", "array") },
+    SaveFormat { note: "Fitted onto square pointers of up to 256 px.", ..formats::row("cur", "CUR (Windows pointer)", ".cur", "array") },
     // (The bytes of a row, an even number, are held in 16 bits.)
     SaveFormat { max_side: 65_534, note: "For very old software.", ..formats::row("pcx", "PCX", ".pcx", "array") },
     SaveFormat { max_side: 65_535, note: "For old graphics workstations.", ..formats::row("sgi", "SGI", ".sgi", "array") },
     SaveFormat { note: "Black and white dots only.", ..formats::row("wbmp", "WBMP (black and white)", ".wbmp", "array") },
     SaveFormat { note: "Black and white dots only.", ..formats::row("xbm", "XBM (black and white)", ".xbm", "array") },
-    SaveFormat { note: "Only 256 colours: photos will show banding.", ..formats::row("xpm", "XPM (256 colours)", ".xpm", "array") },
+    SaveFormat { note: "Only 256 colours: photos may look grainy.", ..formats::row("xpm", "XPM (256 colours)", ".xpm", "array") },
     SaveFormat { max_side: 65_535, ..formats::row("jls", "JPEG-LS (lossless)", ".jls", "array") },
 ];
 

@@ -101,12 +101,21 @@ impl Renderer<'_> {
         /// As few as this are never too many.
         const FEW: usize = 2000;
 
-        let transform = *self.ctx.transform();
-        let period: f64 = self.ctx.stroke().dash_pattern.iter().sum();
-        let dashed = stroked && period > 0.0;
+        let dashed = stroked && self.ctx.stroke().dash_pattern.iter().sum::<f64>() > 0.0;
         if path.elements().len() < FEW && !dashed {
             return;
         }
+        let tiles = self.tiles(path, *self.ctx.transform(), stroked);
+        if tiles > MOST {
+            dfv::too_much();
+        }
+        dfv::room((tiles * EACH) as u64);
+    }
+
+    /// DFV CHANGE: the tiles that the edges of a path go through, guessed (`path_in_bounds`).
+    pub(super) fn tiles(&self, path: &BezPath, transform: Affine, stroked: bool) -> f64 {
+        let period: f64 = self.ctx.stroke().dash_pattern.iter().sum();
+        let dashed = stroked && period > 0.0;
         let (width, height) = (self.ctx.width() as f64, self.ctx.height() as f64);
         let wide = if stroked { (self.ctx.stroke().width * max_factor(&transform) as f64).min(width + height) } else { 0.0 };
         let (mut start, mut last) = (Point::ZERO, Point::ZERO);
@@ -138,10 +147,7 @@ impl Renderer<'_> {
                 kurbo::PathEl::ClosePath => line(start, &mut last),
             }
         }
-        if tiles > MOST {
-            dfv::too_much();
-        }
-        dfv::room((tiles * EACH) as u64);
+        tiles
     }
 
     pub(super) fn stroke_path(
@@ -161,7 +167,7 @@ impl Renderer<'_> {
             return;
         }
 
-        let clip_path = self.set_paint(&props.paint, || path.bounding_box(), true);
+        let clip_path = self.set_paint(&props.paint, &|| path.bounding_box(), true);
         if let Some(clip_path) = clip_path.as_ref() {
             self.push_clip_path_inner(clip_path, FillRule::NonZero);
         }
@@ -182,7 +188,7 @@ impl Renderer<'_> {
         self.ctx.set_fill_rule(convert_fill_rule(fill_rule));
         self.apply_draw_props(&props);
 
-        let clip_path = self.set_paint(&props.paint, || path.bounding_box(), false);
+        let clip_path = self.set_paint(&props.paint, &|| path.bounding_box(), false);
         if let Some(clip_path) = clip_path.as_ref() {
             self.push_clip_path_inner(clip_path, fill_rule);
         }
@@ -227,7 +233,7 @@ impl Renderer<'_> {
                 self.ctx.set_fill_rule(convert_fill_rule(*fill_rule));
                 self.apply_draw_props(&props);
 
-                let clip_path = self.set_paint(&props.paint, || *rect, false);
+                let clip_path = self.set_paint(&props.paint, &|| *rect, false);
                 if let Some(clip_path) = clip_path.as_ref() {
                     self.push_clip_path_inner(clip_path, *fill_rule);
                 }
@@ -267,7 +273,7 @@ pub(crate) fn max_factor(transform: &Affine) -> f32 {
         .max(y_advance.to_vec2().length()) as f32
 }
 
-fn single_segment_outline(path: &BezPath, stroke: &kurbo::Stroke) -> Option<BezPath> {
+pub(crate) fn single_segment_outline(path: &BezPath, stroke: &kurbo::Stroke) -> Option<BezPath> {
     use kurbo::{Cap, PathEl};
 
     if !stroke.dash_pattern.is_empty() || stroke.start_cap != stroke.end_cap {

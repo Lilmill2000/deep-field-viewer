@@ -34,7 +34,7 @@ pub(super) fn more(data: &[u8]) -> Option<More> {
 /// As `rich::read`. A damaged file is the Damaged error.
 pub(crate) fn read(path: &Path, kind: Kind, budget: Budget, cancel: &AtomicI32) -> Result<Option<Picture>, Error> {
     let file = Header::new(path, kind).file;
-    let mut data = Mapped::open(&file, budget.ram, "PNG")?;
+    let mut data = Mapped::open_all(&file, budget.ram, "PNG")?;
     let mut turns = true;
     if kind == Kind::Apng {
         let drop = match apng::reader(&data) {

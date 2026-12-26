@@ -91,18 +91,19 @@ fn output_extent(request: OutputFormatRequest) -> Result<(usize, usize, usize), 
 
 /// Zeroed storage of `length` elements of the type `format` stores.
 pub(crate) fn zeroed_samples(format: PixelFormat, length: usize) -> DecodedSamples {
+    use crate::memory::filled; // DFV CHANGE: it was `vec![0; length]`.
     match format {
-        PixelFormat::BitPacked(_) => DecodedSamples::BitPacked(vec![0; length]),
-        PixelFormat::U8(_) => DecodedSamples::U8(vec![0; length]),
-        PixelFormat::U16(_) => DecodedSamples::U16(vec![0; length]),
-        PixelFormat::I16(_) => DecodedSamples::I16(vec![0; length]),
-        PixelFormat::I32(_) => DecodedSamples::I32(vec![0; length]),
-        PixelFormat::F16(_) => DecodedSamples::F16(vec![0; length]),
-        PixelFormat::F32(_) => DecodedSamples::F32(vec![0.0; length]),
-        PixelFormat::Rgb555 => DecodedSamples::Rgb555(vec![0; length]),
-        PixelFormat::Rgb565 => DecodedSamples::Rgb565(vec![0; length]),
-        PixelFormat::Rgb101010 => DecodedSamples::Rgb101010(vec![0; length]),
-        PixelFormat::Rgbe => DecodedSamples::Rgbe(vec![0; length]),
+        PixelFormat::BitPacked(_) => DecodedSamples::BitPacked(filled(0, length)),
+        PixelFormat::U8(_) => DecodedSamples::U8(filled(0, length)),
+        PixelFormat::U16(_) => DecodedSamples::U16(filled(0, length)),
+        PixelFormat::I16(_) => DecodedSamples::I16(filled(0, length)),
+        PixelFormat::I32(_) => DecodedSamples::I32(filled(0, length)),
+        PixelFormat::F16(_) => DecodedSamples::F16(filled(0, length)),
+        PixelFormat::F32(_) => DecodedSamples::F32(filled(0.0, length)),
+        PixelFormat::Rgb555 => DecodedSamples::Rgb555(filled(0, length)),
+        PixelFormat::Rgb565 => DecodedSamples::Rgb565(filled(0, length)),
+        PixelFormat::Rgb101010 => DecodedSamples::Rgb101010(filled(0, length)),
+        PixelFormat::Rgbe => DecodedSamples::Rgbe(filled(0, length)),
     }
 }
 

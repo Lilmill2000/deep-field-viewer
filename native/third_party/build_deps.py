@@ -172,7 +172,11 @@ RECIPES = [
         tools=("meson",),
         shims=(Shim("dfv_probe_dav1d", "probe_dav1d.c",
                     include=("b", "s", "s/include/dav1d", "s/include", "b/include/dav1d", "b/include"),
-                    flags=("-std=c99",)),),
+                    flags=("-std=c99",)),
+               # A picture can be given up inside.
+               Shim("dfv_dav1d_shim", "dav1d_shim.c",
+                    include=("b", "s", "s/include/dav1d", "s/include", "b/include/dav1d", "b/include"),
+                    flags=("-std=c99",))),
     ),
     # JPEG XL decoder and encoder (4.4, 5.3) with highway, brotli and skcms
     # in the places of its submodules. The options are section 9's, checked
@@ -182,10 +186,13 @@ RECIPES = [
     # copy that it picks by a cpuid of its own, not through highway, so the
     # hold of 3.4 would not reach it (and the copy is 0.2 MB of the exe).
     # Upstream leaves out the AVX-512 copy in the same way.
+    # JPEGXL_ENABLE_TRANSCODE_JPEG=OFF, and the first edits (25 Dec 2026): a
+    # JPEG packed again without loss is never asked for, neither made nor given
+    # back as a JPEG. (Such a JPEG XL is decoded to pixels as ever.)
     Recipe(
         "libjxl", "cmake",
         options=("-DCMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG -DFJXL_ENABLE_AVX2=0",
-                 "-DBUILD_TESTING=OFF", "-DBUILD_SHARED_LIBS=OFF", "-DJPEGXL_ENABLE_TOOLS=OFF",
+                 "-DJPEGXL_ENABLE_TRANSCODE_JPEG=OFF", "-DBUILD_TESTING=OFF", "-DBUILD_SHARED_LIBS=OFF", "-DJPEGXL_ENABLE_TOOLS=OFF",
                  "-DJPEGXL_ENABLE_SJPEG=OFF", "-DJPEGXL_ENABLE_BENCHMARK=OFF", "-DJPEGXL_ENABLE_EXAMPLES=OFF",
                  "-DJPEGXL_ENABLE_MANPAGES=OFF", "-DJPEGXL_ENABLE_DOXYGEN=OFF", "-DJPEGXL_ENABLE_OPENEXR=OFF",
                  "-DJPEGXL_ENABLE_PLUGINS=OFF", "-DJPEGXL_ENABLE_JNI=OFF", "-DJPEGXL_ENABLE_DEVTOOLS=OFF",
@@ -206,6 +213,392 @@ RECIPES = [
                     flags=("-std=c++17", "-DJXL_STATIC_DEFINE",
                            # as libjxl's own CMakeLists sets it for its files
                            "-DHWY_DISABLED_TARGETS=(HWY_AVX3|HWY_AVX3_SPR|HWY_AVX3_ZEN4|HWY_SSSE3)"))),
+        # P6-F20b, 25 Dec 2026: very large pictures, in the memory there is. The
+        # pixels are the same. (a) The planes of the whole picture are taken only
+        # when it will be decoded whole: they were, 4 bytes for every sample, and
+        # given back unused. (b) A palette without differences, over the whole
+        # picture, is undone group by group, as a colour transform alone was.
+        # (c) With every pass at hand the coefficients of a picture in passes are
+        # not kept. (d) A frame's groups can be decoded a row of them at a time, in
+        # any order, again and again (`JxlDecoderDfv...`, for `jxl/rows.rs`).
+        edits=(
+            ("lib/jxl/encode.cc", """                         "Frame input is already closed");
+  }
+
+  std::unique_ptr<jxl::jpeg::JPEGData> jpeg_data;
+""", """                         "Frame input is already closed");
+  }
+#if 1
+  return JXL_API_ERROR(frame_settings->enc, JXL_ENC_ERR_NOT_SUPPORTED, "Left out");
+}
+#else
+
+  std::unique_ptr<jxl::jpeg::JPEGData> jpeg_data;
+"""),
+            ("lib/jxl/encode.cc", """  return JxlErrorOrStatus::Success();
+}
+
+static bool CanDoFastLossless(""", """  return JxlErrorOrStatus::Success();
+}
+#endif
+
+static bool CanDoFastLossless("""),
+            ("lib/jxl/enc_frame.cc", "    if (jpeg_data) {\n      JXL_RETURN_IF_ERROR(ComputeJPEGTranscodingData(",
+             "    if (false) {\n      JXL_RETURN_IF_ERROR(ComputeJPEGTranscodingData("),
+            ("lib/jxl/modular/encoding/encoding.cc", """      continue;  // skip empty channels
+    }
+    JXL_RETURN_IF_ERROR(DecodeModularChannelMAANS(
+""", """      continue;  // skip empty channels
+    }
+    JXL_RETURN_IF_ERROR(channel.shrink());
+    JXL_RETURN_IF_ERROR(DecodeModularChannelMAANS(
+"""),
+            # (A plane without rows knows whose memory it will take.)
+            ("lib/jxl/image.cc", """  if (xsize_ == 0 || ysize_ == 0) {
+    return true;
+""", """  if (xsize_ == 0 || ysize_ == 0) {
+    bytes_ = AlignedMemory(memory_manager);
+    return true;
+"""),
+            ("lib/jxl/memory_manager_internal.h", """  // Copy disallowed.
+  AlignedMemory(const AlignedMemory& other) = delete;
+""", """  // None yet.
+  explicit AlignedMemory(JxlMemoryManager* memory_manager)
+      : allocation_(nullptr),
+        memory_manager_(memory_manager),
+        address_(nullptr) {}
+
+  // Copy disallowed.
+  AlignedMemory(const AlignedMemory& other) = delete;
+"""),
+            ("lib/jxl/memory_manager_internal.cc", "  if (memory_manager_ == nullptr) return;\n",
+             "  if (memory_manager_ == nullptr || allocation_ == nullptr) return;\n"),
+            ("lib/jxl/dec_modular.h", "  bool use_full_image = true;\n", """  bool use_full_image = true;
+
+ public:
+  // Whether the groups give the picture's pixels, each its own.
+  bool dfv_by_groups = false;
+  // It is refused unless they do.
+  bool dfv_rows = false;
+
+ private:
+"""),
+            ("lib/jxl/dec_modular.cc", """                    metadata.bit_depth.bits_per_sample, nb_chans + nb_extra));
+
+""", """                    metadata.bit_depth.bits_per_sample, 0));
+  // (The planes are taken below, or as the channel is decoded.)
+  for (size_t c = 0; c < nb_chans + nb_extra; c++) {
+    JXL_ASSIGN_OR_RETURN(Channel channel, Channel::Create(memory_manager, 0, 0));
+    channel.w = frame_dim.xsize;
+    channel.h = frame_dim.ysize;
+    channel.component = c;
+    gi.channel.emplace_back(std::move(channel));
+  }
+
+"""),
+            ("lib/jxl/dec_modular.cc", "      JXL_RETURN_IF_ERROR(gi.channel[c].shrink(xsize_shifted, ysize_shifted));\n",
+             "      gi.channel[c].w = xsize_shifted;\n      gi.channel[c].h = ysize_shifted;\n"),
+            ("lib/jxl/dec_modular.cc", """    JXL_RETURN_IF_ERROR(
+        gi.channel[c].shrink(DivCeil(frame_dim.xsize_upsampled, ecups),
+                             DivCeil(frame_dim.ysize_upsampled, ecups)));
+""", """    gi.channel[c].w = DivCeil(frame_dim.xsize_upsampled, ecups);
+    gi.channel[c].h = DivCeil(frame_dim.ysize_upsampled, ecups);
+"""),
+            ("lib/jxl/dec_modular.cc", """    if (gi.transform.size() == 1 && gi.transform[0].id == TransformId::kRCT) {
+      global_transform = gi.transform;
+      gi.transform.clear();
+      // TODO(jon): also move no-delta-palette out (trickier though)
+    }
+  }
+""", """    bool local = true;
+    for (const Transform& t : gi.transform) {
+      local &= t.id == TransformId::kRCT ||
+               (t.id == TransformId::kPalette && t.nb_deltas == 0 &&
+                t.predictor == Predictor::Zero);
+    }
+    if (local) {
+      global_transform = gi.transform;
+      gi.transform.clear();
+    }
+  }
+  dfv_by_groups = gi.transform.empty() && !have_something && all_same_shift;
+  for (size_t c = gi.nb_meta_channels; c < gi.channel.size(); c++) {
+    // (An eighth of the size and less comes with the groups of the DC.)
+    if (std::min(gi.channel[c].hshift, gi.channel[c].vshift) >= 3) {
+      dfv_by_groups = false;
+    }
+  }
+  if (!dfv_by_groups) {
+    if (dfv_rows) return JXL_FAILURE("The picture has to be decoded whole");
+    for (Channel& channel : gi.channel) JXL_RETURN_IF_ERROR(channel.shrink());
+  }
+"""),
+            ("lib/jxl/dec_modular.cc", """    for (auto& ch : full_image.channel) {
+      // keep metadata on channels around, but dealloc their planes
+      ch.plane = Plane<pixel_type>();
+    }
+""", """    for (size_t c = full_image.nb_meta_channels; c < full_image.channel.size();
+         c++) {
+      // keep metadata on channels around, but dealloc their planes
+      full_image.channel[c].plane = Plane<pixel_type>();
+    }
+"""),
+            ("lib/jxl/dec_modular.cc", """    for (const auto& t : global_transform) {
+      JXL_RETURN_IF_ERROR(t.Inverse(gi, global_header.wp_header));
+    }
+""", """    for (size_t i = 0; i < full_image.nb_meta_channels; i++) {
+      const Channel& meta = full_image.channel[i];
+      JXL_ASSIGN_OR_RETURN(Channel copy,
+                           Channel::Create(memory_manager_, meta.w, meta.h,
+                                           meta.hshift, meta.vshift));
+      JXL_RETURN_IF_ERROR(CopyImageTo(meta.plane, &copy.plane));
+      gi.channel.insert(gi.channel.begin() + i, std::move(copy));
+    }
+    gi.nb_meta_channels = full_image.nb_meta_channels;
+    for (size_t i = global_transform.size(); i-- > 0;) {
+      JXL_RETURN_IF_ERROR(
+          global_transform[i].Inverse(gi, global_header.wp_header));
+    }
+"""),
+            ("lib/jxl/dec_frame.cc", "    bool store = frame_header_.passes.num_passes > 1;\n",
+             "    bool store = frame_header_.passes.num_passes > 1 && !dfv_all_passes_;\n"),
+            ("lib/jxl/dec_frame.cc", """  if (dc_global_sec != num) {
+    Status dc_global_status""", """  if (ac_global_sec != num) {
+    // Whether every group will be decoded at one go.
+    dfv_all_passes_ =
+        progressive_detail_ < JxlProgressiveDetail::kLastPasses &&
+        std::all_of(desired_num_ac_passes.begin(), desired_num_ac_passes.end(),
+                    [this](size_t n) {
+                      return n == frame_header_.passes.num_passes;
+                    });
+    dfv_all_passes_ |= modular_frame_decoder_.dfv_rows;
+  }
+  if (dc_global_sec != num) {
+    Status dc_global_status"""),
+            ("lib/jxl/dec_frame.cc", "Status FrameDecoder::Flush() {\n", """bool FrameDecoder::DfvRowsBegin() {
+  const FrameHeader& h = frame_header_;
+  bool alone = h.blending_info.mode == BlendMode::kReplace &&
+               !h.custom_size_or_origin && !h.CanBeReferenced() &&
+               h.frame_type != FrameType::kDCFrame && !decoded_->IsJPEG();
+  for (const auto& info : h.extra_channel_blending_info) {
+    alone &= info.mode == BlendMode::kReplace;
+  }
+  if (!alone || frame_dim_.num_groups == 1 || decoded_dc_global_) return false;
+  modular_frame_decoder_.dfv_rows = true;
+  dec_state_->shared_storage.frame_dim.dfv_rows = true;
+  return true;
+}
+
+Status FrameDecoder::DfvRow(size_t row,
+                            const std::vector<Span<const uint8_t>>& parts) {
+  const size_t across = frame_dim_.xsize_groups;
+  const size_t passes = frame_header_.passes.num_passes;
+  JXL_ENSURE(row < frame_dim_.ysize_groups && decoded_ac_global_);
+  JXL_ENSURE(parts.size() == frame_dim_.num_groups * passes);
+  if (row != dfv_next_) {
+    // From here on anew.
+    for (size_t g = 0; g < frame_dim_.num_groups; g++) {
+      dec_state_->render_pipeline->ClearDone(g);
+    }
+  }
+  dfv_next_ = static_cast<size_t>(-1);
+  const auto prepare_storage = [&](size_t num_threads) -> Status {
+    return PrepareStorage(num_threads, frame_dim_.num_groups);
+  };
+  const auto process_group = [&](size_t x, size_t thread) -> Status {
+    const size_t g = row * across + x;
+    decoded_passes_per_ac_group_[g] = 0;
+    PassesReaders readers = {};
+    std::vector<std::unique_ptr<BitReader>> own;
+    for (size_t i = 0; i < passes; i++) {
+      own.push_back(
+          jxl::make_unique<BitReader>(parts[i * frame_dim_.num_groups + g]));
+      readers[i] = own.back().get();
+    }
+    Status status =
+        ProcessACGroup(g, readers, passes, GetStorageLocation(thread, g),
+                       /*force_draw=*/false, /*dc_only=*/false);
+    for (auto& reader : own) {
+      bool within = reader->AllReadsWithinBounds();
+      if (!reader->Close() || !within) status = JXL_FAILURE("out of bounds");
+    }
+    return status;
+  };
+  JXL_RETURN_IF_ERROR(RunOnPool(pool_, 0, across, prepare_storage,
+                                process_group, "DfvRow"));
+  dfv_next_ = row + 1;
+  return true;
+}
+
+Status FrameDecoder::Flush() {
+"""),
+            ("lib/jxl/dec_frame.h", "  // Number of completed passes where section decoding should pause.\n", """  // All passes of all groups are decoded at one go.
+  bool dfv_all_passes_ = false;
+  // The row of groups that goes on where the last one ended.
+  size_t dfv_next_ = 0;
+
+ public:
+  // DFV: the frame's groups a row of them at a time. Called before the first
+  // section is processed; false: this frame can't be decoded so. The sections
+  // up to the AC's global one follow through ProcessSections, then the rows of
+  // groups, whose sections are `parts`, pass by pass. In turn, each row of
+  // groups gives the rows of pixels from DfvBorder above it to DfvBorder above
+  // its end; any other row begins anew, without what lies above that.
+  bool DfvRowsBegin();
+  bool DfvRowsReady(int rows) const {
+    return rows == 1 ? decoded_dc_global_ : decoded_ac_global_ && finalized_dc_;
+  }
+  Status DfvRow(size_t row, const std::vector<Span<const uint8_t>>& parts);
+  size_t DfvBorder() const { return dec_state_->render_pipeline->DfvBorder(); }
+
+ private:
+  // Number of completed passes where section decoding should pause.
+"""),
+            ("lib/jxl/render_pipeline/render_pipeline.h", "  virtual void ClearDone(size_t i) {}\n",
+             "  virtual void ClearDone(size_t i) {}\n  // Rows of the picture that wait for the groups below.\n"
+             "  virtual size_t DfvBorder() const { return 0; }\n"),
+            ("lib/jxl/render_pipeline/low_memory_render_pipeline.h", "  Status Init() override;\n",
+             "  size_t DfvBorder() const override {\n    return group_border_.second << base_color_shift_;\n  }\n\n"
+             "  // How many rows of groups have their borders held: the last few, in turn,\n"
+             "  // when the rows of groups are decoded one by one.\n"
+             "  size_t DfvRing() const {\n    return frame_dimensions_.dfv_rows ? 2 : static_cast<size_t>(-1) / 4;\n  }\n\n"
+             "  Status Init() override;\n"),
+            ("lib/jxl/frame_dimensions.h", "  size_t dc_group_dim;\n};\n",
+             "  size_t dc_group_dim;\n  // The groups are decoded a row of them at a time.\n  bool dfv_rows = false;\n};\n"),
+            *(("lib/jxl/render_pipeline/low_memory_render_pipeline.cc", old, new) for old, new in (
+                ("    Rect to(x0, (gy * 2 - 1) * bordery_write, x1 - x0, bordery_write);\n",
+                 "    Rect to(x0, (gy * 2 - 1) % (DfvRing() * 2) * bordery_write, x1 - x0,\n            bordery_write);\n"),
+                ("    Rect to(x0, (gy * 2) * bordery_write, x1 - x0, bordery_write);\n",
+                 "    Rect to(x0, (gy * 2) % (DfvRing() * 2) * bordery_write, x1 - x0,\n            bordery_write);\n"),
+                ("    Rect to((gx * 2 - 1) * borderx_write, y0, borderx_write, y1 - y0);\n",
+                 "    Rect to((gx * 2 - 1) * borderx_write, gy % DfvRing() * GroupInputYSize(c),\n            borderx_write, y1 - y0);\n"),
+                ("    Rect to((gx * 2) * borderx_write, y0, borderx_write, y1 - y0);\n",
+                 "    Rect to((gx * 2) * borderx_write, gy % DfvRing() * GroupInputYSize(c),\n            borderx_write, y1 - y0);\n"),
+                ("        Rect(x0src, (gy * 2 - 2) * bordery_write, x1src - x0src, bordery_write),\n",
+                 "        Rect(x0src, (gy * 2 - 2) % (DfvRing() * 2) * bordery_write,\n             x1src - x0src, bordery_write),\n"),
+                ("        Rect(x0src, (gy * 2 + 1) * bordery_write, x1src - x0src, bordery_write),\n",
+                 "        Rect(x0src, (gy * 2 + 1) % (DfvRing() * 2) * bordery_write,\n             x1src - x0src, bordery_write),\n"),
+                ("""  if (x0src < x0) {
+    JXL_ENSURE(gx > 0);
+    JXL_RETURN_IF_ERROR(CopyImageTo(
+        Rect((gx * 2 - 2) * borderx_write, y0src, borderx_write, y1src - y0src),
+        borders_vertical_[c],
+        Rect(group_data_x_border_ - borderx_write,
+             group_data_y_border_ + y0src - y0, borderx_write, y1src - y0src),
+        out));
+  }
+  if (x1src > x1) {
+    // When copying the right border we must not be on the rightmost groups.
+    JXL_ENSURE(gx + 1 < frame_dimensions_.xsize_groups);
+    JXL_RETURN_IF_ERROR(CopyImageTo(
+        Rect((gx * 2 + 1) * borderx_write, y0src, borderx_write, y1src - y0src),
+        borders_vertical_[c],
+        Rect(group_data_x_border_ + x1 - x0, group_data_y_border_ + y0src - y0,
+             borderx_write, y1src - y0src),
+        out));
+  }
+""", """  // One row of groups after the other: that is how they are held.
+  const auto beside = [&](size_t x, size_t to) -> Status {
+    const size_t ysize = GroupInputYSize(c);
+    for (size_t y = y0src; y < y1src;) {
+      const size_t row = y / ysize;
+      const size_t rows = std::min(y1src, (row + 1) * ysize) - y;
+      JXL_RETURN_IF_ERROR(CopyImageTo(
+          Rect(x, row % DfvRing() * ysize + y - row * ysize, borderx_write,
+               rows),
+          borders_vertical_[c],
+          Rect(to, group_data_y_border_ + y - y0, borderx_write, rows), out));
+      y += rows;
+    }
+    return true;
+  };
+  if (x0src < x0) {
+    JXL_ENSURE(gx > 0);
+    JXL_RETURN_IF_ERROR(beside((gx * 2 - 2) * borderx_write,
+                               group_data_x_border_ - borderx_write));
+  }
+  if (x1src > x1) {
+    // When copying the right border we must not be on the rightmost groups.
+    JXL_ENSURE(gx + 1 < frame_dimensions_.xsize_groups);
+    JXL_RETURN_IF_ERROR(beside((gx * 2 + 1) * borderx_write,
+                               group_data_x_border_ + x1 - x0));
+  }
+"""),
+                ("    size_t num_yborders = (frame_dimensions_.ysize_groups - 1) * 2;\n",
+                 "    size_t num_yborders =\n        std::min(frame_dimensions_.ysize_groups - 1, DfvRing()) * 2;\n"),
+                ("""                                       1 << shifts[c].second);
+    Rect horizontal =""", """                                       1 << shifts[c].second);
+    if (frame_dimensions_.dfv_rows) {
+      downsampled_ysize =
+          std::min(downsampled_ysize, DfvRing() * GroupInputYSize(c));
+    }
+    Rect horizontal ="""))),
+            ("lib/jxl/decode.cc", "  std::vector<char> section_processed;\n", """  std::vector<char> section_processed;
+  // The displayed frame's groups are asked for row by row: their sections.
+  // 1: no more than what is global has been, 2: all but the groups.
+  int dfv_rows = 0;
+  std::vector<jxl::Span<const uint8_t>> dfv_parts;
+"""),
+            ("lib/jxl/decode.cc", """    if (OutOfBounds(pos, size, span.size())) {
+      break;
+    }
+    auto* br = new""", """    if (OutOfBounds(pos, size, span.size())) {
+      break;
+    }
+    if (dec->dfv_rows && id >= toc.size() - dec->dfv_parts.size()) {
+      dec->dfv_parts[id - (toc.size() - dec->dfv_parts.size())] =
+          jxl::Bytes(span.data() + pos, size);
+      pos += size;
+      continue;
+    }
+    if (dec->dfv_rows == 1 && id != 0) {
+      pos += size;
+      continue;
+    }
+    auto* br = new"""),
+            ("lib/jxl/decode.cc", "      bool all_sections_done = dec->frame_dec->HasDecodedAll();\n", """      if (dec->dfv_rows && dec->frame_dec->DfvRowsReady(dec->dfv_rows)) {
+        for (const auto& part : dec->dfv_parts) {
+          if (part.data() == nullptr) return dec->RequestMoreInput();
+        }
+        return JXL_DEC_FRAME_PROGRESSION;
+      }
+
+      bool all_sections_done = dec->frame_dec->HasDecodedAll();
+"""),
+            ("lib/jxl/decode.cc", "JxlDecoderStatus JxlDecoderProcessInput(JxlDecoder* dec) {\n", """// DFV: the displayed frame a row of groups at a time (FrameDecoder::DfvRow), any
+// one of them any number of times. At JXL_DEC_NEED_IMAGE_OUT_BUFFER, with the
+// callback set: JXL_DEC_SUCCESS if it can be had so, `unit` rows of pixels each.
+extern "C" JxlDecoderStatus JxlDecoderDfvBegin(JxlDecoder* dec, size_t* unit) {
+  if (dec->frame_stage != FrameStage::kFull || !dec->is_last_of_still ||
+      dec->preview_frame || dec->skipping_frame || !dec->image_out_buffer_set ||
+      !dec->frame_dec->DfvRowsBegin()) {
+    return JXL_DEC_ERROR;
+  }
+  const jxl::FrameDimensions dim = dec->frame_header->ToFrameDimensions();
+  dec->dfv_rows = 1;
+  dec->dfv_parts.assign(dim.num_groups * dec->frame_header->passes.num_passes,
+                        jxl::Span<const uint8_t>());
+  *unit = dim.group_dim * dec->frame_header->upsampling;
+  JxlDecoderStatus status = JxlDecoderProcessInput(dec);
+  return status == JXL_DEC_FRAME_PROGRESSION ? JXL_DEC_SUCCESS : JXL_DEC_ERROR;
+}
+
+// `border`: so many rows of pixels at its end wait for the next one.
+extern "C" JxlDecoderStatus JxlDecoderDfvRow(JxlDecoder* dec, size_t row,
+                                             size_t* border) {
+  if (dec->dfv_rows == 1) {
+    dec->dfv_rows = 2;
+    JxlDecoderStatus status = JxlDecoderProcessInput(dec);
+    if (status != JXL_DEC_FRAME_PROGRESSION) return JXL_DEC_ERROR;
+  }
+  *border = dec->frame_dec->DfvBorder();
+  return dec->frame_dec->DfvRow(row, dec->dfv_parts) ? JXL_DEC_SUCCESS
+                                                     : JXL_DEC_ERROR;
+}
+
+JxlDecoderStatus JxlDecoderProcessInput(JxlDecoder* dec) {
+"""),
+        ),
     ),
     # WebP encoder (5.1). The archive's one library holds the decoder too;
     # the linker takes only the objects that are used. The container's extra

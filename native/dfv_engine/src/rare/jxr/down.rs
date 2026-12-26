@@ -104,9 +104,13 @@ impl Down {
         if !crate::sys::room_for(0, (6 << 20) + self.planned.works_alone_in(&self.told, threads)) {
             return Err(memory());
         }
+        let refused = |r| match r {
+            Refused::Error(e) => e,
+            _ => Error::damaged(DAMAGED_PART),
+        };
         let apart = match top {
             0 => None,
-            _ => Some(planned(&self.data, &self.told, &self.layout, self.format, top).map_err(|_| Error::damaged(DAMAGED_PART))?),
+            _ => Some(planned(&self.data, &self.told, &self.layout, self.format, top).map_err(refused)?),
         };
         let p = apart.as_ref().unwrap_or(&self.planned);
         let mut run = |cpu| decode_cpu_rows(&self.data, &p.parsed, &p.plan, &p.request, cpu, take);
@@ -118,10 +122,6 @@ impl Down {
             Some(Ok(pool)) => pool.install(|| run(cpu)),
             Some(Err(_)) | None => run(cpu.on_calling_thread()),
         }));
-        match done.map_err(panic_error)?.map_err(failed) {
-            Ok(()) => Ok(()),
-            Err(Refused::Error(e)) => Err(e),
-            Err(_) => Err(Error::damaged(DAMAGED_PART)),
-        }
+        done.map_err(panic_error)?.map_err(|e| refused(failed(e)))
     }
 }

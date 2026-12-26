@@ -411,7 +411,8 @@ impl<'a> Context<'a> {
     }
 }
 
-pub(crate) fn path_as_rect(path: &BezPath) -> Option<Rect> {
+/// The rectangle that a path is, if it is one along the sides of the page. (DFV CHANGE: `pub`.)
+pub fn path_as_rect(path: &BezPath) -> Option<Rect> {
     let points = match path.elements() {
         [
             PathEl::MoveTo(first),

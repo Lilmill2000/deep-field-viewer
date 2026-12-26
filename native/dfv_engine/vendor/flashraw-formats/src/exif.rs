@@ -33,6 +33,17 @@ const XMP_UUID: [u8; 16] =
 /// of being kept at its offset (which would mean that many zero bytes in front of it).
 const MAX_MAKER_NOTE_OFFSET: usize = 4 << 20;
 
+thread_local! {
+    /// DFV CHANGE: there was no memory for an EXIF block since this was last asked.
+    static NO_ROOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// DFV CHANGE: whether [`exif`] gave `None` on this thread because it was refused the memory
+/// for the block, not because the file has none (since this was last asked).
+pub fn no_room() -> bool {
+    NO_ROOM.take()
+}
+
 /// The file's EXIF as a standalone TIFF stream, or `None` when the file has none.
 pub fn exif(data: &[u8], format: RawFormat, previews: &[PreviewInfo]) -> Option<Vec<u8>> {
     let built = match format {
@@ -140,7 +151,7 @@ fn tiff_exif(data: &[u8]) -> Option<Vec<u8>> {
         len: mn.bytes().len(),
     });
     let interop = exif.and_then(|e| interop(data, e));
-    Some(write(t.order, ifd0, exif, ifd0.gps.as_deref(), interop.as_ref(), maker_note))
+    write(t.order, ifd0, exif, ifd0.gps.as_deref(), interop.as_ref(), maker_note) // DFV CHANGE
 }
 
 fn interop<'a>(data: &'a [u8], exif: &Ifd<'a>) -> Option<Ifd<'a>> {
@@ -165,7 +176,7 @@ fn cr3_exif(data: &[u8]) -> Option<Vec<u8>> {
         let at = d.u32_at(order, 4).ok()? as usize;
         (at >= 8 && at < d.len()).then_some(MakerNote { space: d, at, len: d.len() - at })
     });
-    Some(write(ifd0.order, &ifd0, exif.as_ref(), gps.as_ref(), interop.as_ref(), maker_note))
+    write(ifd0.order, &ifd0, exif.as_ref(), gps.as_ref(), interop.as_ref(), maker_note) // DFV CHANGE
 }
 
 /// A maker note: `len` bytes at `at` of `space`, the bytes its internal offsets count from.
@@ -265,7 +276,7 @@ fn write(
     gps: Option<&Ifd>,
     interop: Option<&Ifd>,
     maker_note: Option<MakerNote>,
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
     let maker_note = maker_note.filter(|m| m.len > 0 && m.at.checked_add(m.len).is_some_and(|e| e <= m.space.len()));
     let mut d0 = fields(ifd0, order, |e| !dropped_from_ifd0(e) && !is_embedded_jpeg(e));
     let mut dx =
@@ -314,7 +325,14 @@ fn write(
     };
     let (o0, ox, og, oi) = (at(&d0), at(&dx), at(&dg), at(&di));
     let end = pos.max(mn_at.zip(maker_note.as_ref()).map_or(0, |(a, m)| a + m.len));
-    let mut out = vec![0u8; end];
+    // DFV CHANGE: asked for. The maker note lies as far in as in the file (up to 4 MB), and
+    // has megabytes in some cameras.
+    let mut out = Vec::new();
+    if out.try_reserve_exact(end).is_err() {
+        NO_ROOM.set(true);
+        return None;
+    }
+    out.resize(end, 0u8);
     out[..2].copy_from_slice(if order == ByteOrder::Little { b"II" } else { b"MM" });
     put16(&mut out, 2, order, 42);
     put32(&mut out, 4, order, o0 as u32);
@@ -332,7 +350,7 @@ fn write(
     if let (Some(m), Some(a)) = (&maker_note, mn_at) {
         out[a..a + m.len].copy_from_slice(&m.space[m.at..m.at + m.len]);
     }
-    out
+    Some(out)
 }
 
 fn sorted(mut d: Vec<Field>) -> Vec<Field> {

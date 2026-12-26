@@ -40,7 +40,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{access_win, Cursor, Dirs, Event, Msg, Pointer, Second};
-use crate::viewer::lazy::Lib;
 use crate::viewer::render::{self, colorref, BackBuffer, Layout, Rect, CANVAS, WINDOW};
 use crate::viewer::ui::access::{self, Parts};
 use crate::viewer::ui::style::strips;
@@ -897,25 +896,6 @@ pub fn dirs() -> Option<Dirs> {
     Some(Dirs { cache: settings.join("previews"), settings, temp: std::env::temp_dir() })
 }
 
-/// Whether the file's drive can go away while it is in use: anything but a
-/// drive built in (or taken for one, as most USB disks are). Reading a mapped
-/// file then ends the program.
-#[cfg_attr(test, allow(dead_code))]
-pub fn may_go_away(path: &Path) -> bool {
-    use std::path::{Component, Prefix};
-    static KERNEL32: Lib = Lib::new("kernel32.dll");
-    const FIXED: u32 = 3;
-    const RAM_DISK: u32 = 6;
-    let Some(Component::Prefix(p)) = path.components().next() else { return true };
-    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = p.kind() else { return true };
-    // (No import for this one question: `lazy`.)
-    let Some(f) = KERNEL32.proc(b"GetDriveTypeW\0") else { return true };
-    let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
-    // SAFETY: the function's own type; a text that ends with 0.
-    let kind = unsafe { std::mem::transmute::<*const c_void, unsafe extern "system" fn(*const u16) -> u32>(f)(root.as_ptr()) };
-    !matches!(kind, FIXED | RAM_DISK)
-}
-
 /// This thread gives way to every other from now on.
 pub fn give_way() {
     // SAFETY: this thread's own pseudo-handle.
@@ -1030,16 +1010,6 @@ mod tests {
         let ours: Vec<u32> = all.iter().map(|a| WM_APP + a.1).collect();
         for m in (0..0x10000).filter(|m| !ours.contains(m)) {
             assert_eq!(msg_of(m, WPARAM(1), LPARAM(1)), None, "{m:#x}");
-        }
-    }
-
-    /// (The drive these tests are built on is one built in.)
-    #[test]
-    fn which_drives_may_go_away() {
-        let here = std::env::current_exe().unwrap();
-        assert!(!may_go_away(&here) && !may_go_away(Path::new(r"\\?\C:\a.gif")));
-        for far in [r"\\server\share\a.gif", r"\\?\UNC\server\share\a.gif", r"\\.\COM1", "a.gif"] {
-            assert!(may_go_away(Path::new(far)), "{far}");
         }
     }
 

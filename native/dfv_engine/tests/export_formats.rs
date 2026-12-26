@@ -96,7 +96,16 @@ fn table_and_names() {
     for (f, r) in SAVE.iter().zip(rows) {
         let what = f.key;
         assert_eq!(f.key, s(r.at("key")));
-        assert_eq!(f.label, s(r.at("label")), "{what}");
+        // (Python's PDFs had one page: here a file of several, or several files, become its pages.)
+        let now = |was: &str| match was {
+            "PDF (one page)" => "PDF".into(),
+            "A single page at the size and PPI chosen." => "At the size and PPI chosen.".into(),
+            // (Its GIFs had bands, and its icons one size.)
+            "Only 256 colours: photos will show banding." => "Only 256 colours: photos may look grainy.".into(),
+            "Shrunk onto a square 256 px icon." => "Fitted onto square icons of up to 256 px.".into(),
+            was => was.to_string(),
+        };
+        assert_eq!(f.label, now(s(r.at("label"))), "{what}");
         assert_eq!(f.ext, s(r.at("ext")), "{what}");
         assert_eq!(f.saver, s(r.at("saver")), "{what}");
         assert_eq!(f.quality as i64, int(r.at("quality")), "{what}");
@@ -112,7 +121,7 @@ fn table_and_names() {
         assert_eq!(f.memory, num(r.at("memory")), "{what}");
         assert_eq!(f.memory_lossless, num(r.at("memory_lossless")), "{what}");
         assert_eq!(f.can_cancel, boolean(r.at("can_cancel")), "{what}");
-        assert_eq!(f.note, s(r.at("note")), "{what}");
+        assert_eq!(f.note, now(s(r.at("note"))), "{what}");
         assert_eq!(f.name(), s(r.at("name")), "{what}");
         assert_eq!(formats::saver(f), s(r.at("saver_now")), "{what}");
         let carries = list(r.at("carries"));

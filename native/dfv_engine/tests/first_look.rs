@@ -154,12 +154,18 @@ fn other_windows_errors() {
     let e = open_failed(&std::io::Error::from_raw_os_error(112), f);
     assert_sentence(&e, ErrorKind::Os,
         "Windows couldn't read this file (No space left on device). Check that its drive is connected and try again.");
-    // Reading: access denied is EBADF in _read; 23 (CRC error) is EACCES.
+    // Reading: access denied is EBADF in _read; 33 (a part that is locked) is EACCES.
     let e = read_failed(&std::io::Error::from_raw_os_error(5), f).unwrap();
     assert_sentence(&e, ErrorKind::Os,
         "Windows couldn't read this file (Bad file descriptor). Check that its drive is connected and try again.");
-    let e = read_failed(&std::io::Error::from_raw_os_error(23), f).unwrap();
+    let e = read_failed(&std::io::Error::from_raw_os_error(33), f).unwrap();
     assert_sentence(&e, ErrorKind::Permission, LOCKED);
+    // A disk that can't be read there (23: Python says another program has it open), a
+    // stick pulled out, a server that is gone (2026-12-25, P6-S6).
+    for code in [23, 64, 1117, 1167] {
+        let e = read_failed(&std::io::Error::from_raw_os_error(code), f).unwrap();
+        assert_sentence(&e, ErrorKind::Os, dfv_engine::messages::DRIVE_WENT);
+    }
     assert!(read_failed(&std::io::Error::from_raw_os_error(109), f).is_none());
     assert!(read_failed(&std::io::Error::from_raw_os_error(232), f).is_none());
 }

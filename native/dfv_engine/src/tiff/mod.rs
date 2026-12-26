@@ -891,9 +891,11 @@ fn tiff_plan(src: &FileSource, ifd: &Ifd, p: &Page, f: &Facts, header: &mut Head
         let convert = converts(stretch);
         header.band_h = BAND;
         header.how = format!("{depth}{HOW_RAW}");
-        if roads.view && plain && dt.size == 1 && spp == 3 {
+        if roads.view && plain && dt.size == 1 && spp == 3 && !crate::drives::may_go_away(&header.file) {
             // The samples are the frame's already: shown from the mapping
-            // (PHASE4_DESIGN 6.1). A file that can't be mapped so is read.
+            // (PHASE4_DESIGN 6.1). A file that can't be mapped so is read, and so is one on
+            // a drive that can go away: it would leave a hole in the picture on screen, and
+            // the window would wait for a share that no longer answers (P6-S6).
             if let Some(view) = Mapped::open_view(&header.file).and_then(|m| view::View::new(m, offset, w as u32, h as u32)) {
                 return Ok(Plan::View { view: Box::new(view) });
             }
@@ -961,13 +963,13 @@ fn tiff_plan(src: &FileSource, ifd: &Ifd, p: &Page, f: &Facts, header: &mut Head
     let listed = p.offsets.len().min(p.counts.len()).max(1);
     let mean_piece = p.counts.iter().take(listed).sum::<u64>() / listed as u64;
     let road = match roads.pieces {
-        PieceRoad::Rule => piece_road(size, budget.ram, mean_piece),
+        PieceRoad::Rule => piece_road_of(&header.file, size, budget.ram, mean_piece, listed),
         road => road,
     };
     let data = match road {
         PieceRoad::Read => PieceData::Reads(Reads::new(&header.file, size).map_err(NoPlan::Error)?),
         road => {
-            let m = Arc::new(Mapped::open(&header.file, budget.ram, "TIFF").map_err(NoPlan::Error)?);
+            let m = Arc::new(Mapped::open_later(&header.file, budget.ram, "TIFF").map_err(NoPlan::Error)?);
             if road == PieceRoad::Release {
                 PieceData::Released(m)
             } else {
@@ -1483,6 +1485,19 @@ fn piece_road(size: u64, ram: u64, mean_piece: u64) -> PieceRoad {
         PieceRoad::Map
     } else if mean_piece >= RELEASE_PIECES_FROM {
         PieceRoad::Release
+    } else {
+        PieceRoad::Read
+    }
+}
+
+/// `piece_road` for `listed` pieces of `file`. On a drive that can go away nothing is
+/// mapped (P6-S6): a file that is mostly these pieces and small enough is read into
+/// memory (`Mapped::open_later`), and from any other each piece is.
+fn piece_road_of(file: &Path, size: u64, ram: u64, mean_piece: u64, listed: usize) -> PieceRoad {
+    if !crate::drives::may_go_away(file) {
+        piece_road(size, ram, mean_piece)
+    } else if size <= Mapped::keeps(ram) && mean_piece.saturating_mul(listed as u64) >= size / 2 {
+        PieceRoad::Map
     } else {
         PieceRoad::Read
     }

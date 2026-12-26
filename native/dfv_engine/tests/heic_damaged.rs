@@ -14,6 +14,7 @@ mod job;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use dfv_engine::small::heic_strips::heic_rows;
 use dfv_engine::small::heif::heic_own;
 use dfv_engine::small::hevc_decoder::{roads, Format};
 
@@ -63,7 +64,12 @@ fn damaged_files_end_in_words() {
             }
         }
         let one = Instant::now();
-        read += usize::from(heic_own(&file, 1 + i % 3, true).unwrap().is_ok());
+        let whole = heic_own(&file, 1 + i % 3, true).unwrap();
+        read += usize::from(whole.is_ok());
+        // (By rows too it ends, and what is read is the same.)
+        if let (Ok(whole), Some(Ok(rows))) = (&whole, heic_rows(&file, 1 + i % 3, 1, 32)) {
+            assert!(*whole == rows, "{i}");
+        }
         slowest = slowest.max(one.elapsed());
     }
     let more = job::peak().saturating_sub(sound) >> 20;

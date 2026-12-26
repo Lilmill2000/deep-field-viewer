@@ -59,7 +59,7 @@ use dfv_core::api::CoreError;
 use crate::budget::{ram_for_an_open, Budget};
 use crate::error::{Error, ErrorKind};
 use crate::how::Count;
-use crate::mapped::Mapped;
+use crate::mapped::{is_lost, Mapped, Reading};
 use crate::meta::Remove;
 use crate::paths::{dirname, long_path};
 use crate::sink::Frame;
@@ -492,12 +492,12 @@ impl Drop for Part {
 }
 
 impl<'a> Job<'a> {
-    fn new(store: &Store, req: &'a Request, out: &'a Path, s: &Steps<'a>, cancel: &'a AtomicI32) -> Job<'a> {
+    fn new(store: &Store, req: &'a Request, out: &'a Path, s: &Steps<'a>, cancel: &'a AtomicI32) -> Result<Job<'a>, Refusal> {
         let started = Instant::now();
         let mut lost = s.lost.clone();
-        let details = Details::of(store, req, s, &mut lost);
+        let details = Details::of(store, req, s, &mut lost)?;
         let hot_spot = if req.fmt.key == "cur" { extra::ico::hot_spot(store.header(), s.b, s.angle) } else { None };
-        Job { started, lost, hot_spot, ..Job::with(details, req, out, s, cancel) }
+        Ok(Job { started, lost, hot_spot, ..Job::with(details, req, out, s, cancel) })
     }
 
     /// `new` with these details, and nothing told of any.
@@ -808,6 +808,12 @@ fn whole_or_by_parts(store: &Arc<Store>, req: &Request, out: &Path, cancel: &Ato
             return saved;
         }
     }
+    // (A store is loaded once. Its state says "loaded" for good, so a second save would
+    // take the new, black frame for the picture.)
+    if store.was_loaded() {
+        let again = store.again_to_save(Budget { ram: req.ram.unwrap_or_else(ram_for_an_open), workers: req.threads.max(2) });
+        return whole_or_by_parts(&Arc::new(again.map_err(Refusal::Load)?), req, out, cancel);
+    }
     let frame = Arc::new(match frame {
         Some(frame) => frame,
         None => store.frame_to_save(over).map_err(Refusal::Load)?,
@@ -870,30 +876,35 @@ fn not_the_rest(file: &Path) -> &'static str {
 }
 
 /// Whether saving as `out` would replace the very file that was opened, and that
-/// holds more pictures than the one saved.
-fn loses_pictures(h: &Header, req: &Request, out: &Path) -> bool {
+/// holds more pictures than the one saved. Not to be known when its drive goes away
+/// meanwhile: refused.
+fn loses_pictures(h: &Header, req: &Request, out: &Path) -> Result<bool, Refusal> {
     use crate::small::{nsgif, webp};
     if !matches!(h.kind, Kind::Pdf | Kind::Tiff | Kind::Png | Kind::Apng | Kind::JpegXl | Kind::Avif | Kind::Webp | Kind::Gif) || !target::same_file(out, &h.file) {
-        return false;
+        return Ok(false);
     }
     let holds = |more: fn(&[u8]) -> bool| {
-        Mapped::open(&h.file, req.ram.unwrap_or_else(ram_for_an_open), "picture").is_ok_and(|data| more(&data))
+        let read = Reading::default().run(|| Mapped::open(&h.file, req.ram.unwrap_or_else(ram_for_an_open), "picture").map(|data| more(&data)));
+        match read {
+            Err(e) if is_lost(&e) => Err(Refusal::Load(e)),
+            read => Ok(read.unwrap_or(false)),
+        }
     };
-    match h.kind {
+    Ok(match h.kind {
         Kind::Pdf => h.drawn || h.beside || h.pages > 1,
         Kind::Tiff => crate::tiff::pages::others(&h.file, h.asked.page),
-        Kind::JpegXl => holds(crate::jxl::animated),
+        Kind::JpegXl => holds(crate::jxl::animated)?,
         Kind::Avif => h.moves || h.apart.is_some(),
-        Kind::Webp => holds(|data| webp::demux(data).is_some_and(|d| d.animated)),
-        Kind::Gif => holds(|data| nsgif::scan(data).count > 1),
-        _ => holds(crate::png::apng::several),
-    }
+        Kind::Webp => holds(|data| webp::demux(data).is_some_and(|d| d.animated))?,
+        Kind::Gif => holds(|data| nsgif::scan(data).count > 1)?,
+        _ => holds(crate::png::apng::several)?,
+    })
 }
 
 /// The refusal of that.
 fn keeps_pictures(h: &Header, req: &Request, out: &Path, cancel: &AtomicI32) -> Result<(), Refusal> {
     // (Of a page `pages` has asked.)
-    if req.into.is_some() || !loses_pictures(h, req, out) {
+    if req.into.is_some() || !loses_pictures(h, req, out)? {
         return Ok(());
     }
     let pages = match h.more_pages {
@@ -902,7 +913,7 @@ fn keeps_pictures(h: &Header, req: &Request, out: &Path, cancel: &AtomicI32) -> 
     };
     let words = match (pages.pages, h.kind) {
         (1, Kind::Tiff) => not_the_rest(&h.file).to_string(),
-        (1, _) if !h.moves && h.apart == Some(Beside::Film) => NOT_THE_FILM.to_string(),
+        (1, _) if !h.moves && h.apart == Some(Beside::Film) || h.still_shown() => NOT_THE_FILM.to_string(),
         (1, _) if !h.moves && h.apart == Some(Beside::Still) => NOT_THE_STILL.to_string(),
         (1, Kind::Pdf) => NOT_THE_TEXT.to_string(),
         (1, _) => ONLY_THE_FIRST.to_string(),
@@ -971,7 +982,7 @@ fn plain(store: &Store, frame: &Frame, req: &Request, out: &Path, cancel: &Atomi
 
     // 3-8. (A frame that is the file itself can't have the file written over.)
     let s = steps(h, req, out, req.ram, frame.is_view().then_some(&*h.path))?;
-    let mut job = Job::new(store, req, out, &s, cancel);
+    let mut job = Job::new(store, req, out, &s, cancel)?;
     job.phases.wait_ms = Some(wait_ms);
     job.phases.road = if store.on_disk() { Road::Scratch } else { Road::Memory };
     if job.jpeg_as_it_is(store, &s)? {

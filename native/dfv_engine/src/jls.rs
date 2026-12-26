@@ -418,7 +418,9 @@ struct Shown {
 impl JlsWhole {
     /// The file, up to its first scan. `deep`: see `Look::new`.
     fn open(file: &Path, budget: Budget, deep: bool) -> Result<JlsWhole, Error> {
-        let data = Mapped::open(file, budget.ram, NAME).map_err(|e| match e.kind {
+        // (`deep`: to be read now.)
+        let open = if deep { Mapped::open_all } else { Mapped::open_later };
+        let data = open(file, budget.ram, NAME).map_err(|e| match e.kind {
             ErrorKind::Memory => e,
             _ => e.final_(),
         })?;

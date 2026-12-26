@@ -105,6 +105,24 @@ pub fn path_for(h: &Header) -> io::Result<PathBuf> {
     if adobe_rgb::is_of(h) { path_in_adobe_rgb(&h.path) } else { cache_path(&h.path) }
 }
 
+/// The same for a preview to be kept of what was read: None when the file is another one
+/// by now, or could become one without its size and time showing it. The preview would be
+/// that one's, for ever.
+pub fn path_to_keep(store: &Store) -> Option<PathBuf> {
+    let h = store.header();
+    let at = path_for(h).ok()?;
+    let written = std::fs::metadata(dfv_engine::paths::long_path(&h.path)).ok()?.modified().ok()?;
+    (!store.changed() && settled(written)).then_some(at)
+}
+
+/// Whether a file written at `at` gets another time when it is written again: FAT, on
+/// sticks and cards, counts in steps of two seconds, some others in whole ones.
+pub fn settled(at: SystemTime) -> bool {
+    let whole = at.duration_since(UNIX_EPOCH).is_ok_and(|d| d.subsec_nanos() == 0);
+    // (One from days to come is another time too.)
+    !whole || SystemTime::now().duration_since(at).unwrap_or_else(|e| e.duration()).as_secs() >= 2
+}
+
 fn path_in_adobe_rgb(path: &Path) -> io::Result<PathBuf> {
     Ok(cache_dir().join(format!("{}.jpg", sha1::hex(format!("{}|Adobe RGB", cache_key(path)?).as_bytes()))))
 }
@@ -303,6 +321,31 @@ mod tests {
         let (out, ow, oh) = shrink(&big, 6000 * 3, 6000, 10).unwrap();
         assert_eq!((ow, oh), (3000, 5));
         assert!(out.iter().all(|&v| v == 77));
+    }
+
+    #[test]
+    fn no_preview_of_a_file_that_was_replaced() {
+        let dir = std::env::temp_dir().join(format!("dfv-previews-replaced-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.ppm");
+        let picture = |grey: u8| [&b"P6 2 2 255\n"[..], &[grey; 12]].concat();
+        let at = |then: SystemTime| std::fs::File::options().write(true).open(&f).unwrap().set_modified(then).unwrap();
+        let open = || Store::open(&f, Budget { ram: ram_for_an_open(), workers: 1 }).unwrap();
+        let hour_ago = SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::write(&f, picture(1)).unwrap();
+        at(hour_ago);
+        let store = open();
+        let kept = path_to_keep(&store).unwrap();
+        assert_eq!(kept, cache_path(&f).unwrap());
+        std::fs::write(&f, picture(2)).unwrap();
+        assert!(cache_path(&f).unwrap() != kept && path_to_keep(&store).is_none());
+        // On a stick: written just now, and maybe once more in the same two seconds.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        at(UNIX_EPOCH + std::time::Duration::from_secs(now));
+        assert!(path_to_keep(&open()).is_none());
+        at(UNIX_EPOCH + std::time::Duration::from_secs(now - 60));
+        assert!(path_to_keep(&open()).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

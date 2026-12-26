@@ -6,6 +6,7 @@ use std::ffi::{c_int, c_void};
 use std::marker::PhantomData;
 use std::mem::{size_of, zeroed};
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use super::yuv::Sample;
 use crate::clib::dav1d::*;
@@ -20,6 +21,8 @@ pub(crate) struct Stream {
     pub transfer: u16,
     pub matrix: u16,
     pub full_range: bool,
+    /// Grain may have to be laid on it.
+    pub grain: bool,
     /// `SequenceHeader::chroma_position`.
     pub chroma_position: c_int,
 }
@@ -70,6 +73,7 @@ pub(crate) fn stream(data: &[u8]) -> Option<Stream> {
         transfer: code(h.transfer),
         matrix: code(h.matrix),
         full_range: h.full_range != 0,
+        grain: h.grain(),
         chroma_position: h.chroma_position,
     })
 }
@@ -129,6 +133,34 @@ impl<'d> Decoder<'d> {
             unsafe { dav1d_flush(self.context) }
         }
         self.first(data)
+    }
+
+    /// `decode`, given up if `cancel` says so meanwhile: what it returns then is worth
+    /// nothing, and the decoder is to be dropped.
+    pub fn decode_unless(&mut self, data: Cow<'d, [u8]>, cancel: &AtomicI32) -> Result<Frame, Failed> {
+        struct There(*mut Context);
+        // SAFETY: only for `dfv_dav1d_stop`, which is made for another thread.
+        unsafe impl Send for There {}
+        let (there, done) = (There(self.context), AtomicBool::new(false));
+        std::thread::scope(|s| {
+            let done = &done;
+            let watch = move || {
+                let there = there;
+                while !done.load(Ordering::Acquire) {
+                    if cancel.load(Ordering::Acquire) != 0 {
+                        // SAFETY: the decoder is dropped after this thread has ended.
+                        unsafe { dfv_dav1d_stop(there.0) }
+                    }
+                    std::thread::park_timeout(std::time::Duration::from_millis(20));
+                }
+            };
+            // (Without another thread it can't be given up.)
+            let watch = dfv_core::api::room_for_a_helper().and_then(|()| std::thread::Builder::new().spawn_scoped(s, watch)).ok();
+            let got = self.decode(data);
+            done.store(true, Ordering::Release);
+            watch.inspect(|w| w.thread().unpark());
+            got
+        })
     }
 
     /// The same of `data` that goes on where the last did: a sequence's next picture.
@@ -353,6 +385,41 @@ mod tests {
         for layer in [3, 256, 0xFFFE] {
             let e = Decoder::open(1, stream.size, 0, Some(layer)).unwrap().decode(Cow::Borrowed(&data)).err().unwrap();
             assert!(matches!(&e, Failed::Bad(why) if why.contains(&format!("layer {layer}"))), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn a_stream_says_whether_it_has_grain() {
+        // (`SequenceHeader::grain`: the field lies where dav1d has it.)
+        let grain = |name| coded(name).1.grain;
+        assert!(grain("avif_grain.avif") && grain("avif_grain_420.avif"));
+        assert!(!["avif_420.avif", "avif_422.avif", "avif_grey.avif", "avif_10_444.avif", "avif_12_420.avif", "avif_pq.avif"].map(grain).contains(&true));
+    }
+
+    #[test]
+    fn a_picture_can_be_given_up_inside() {
+        for name in ["avif_420.avif", "avif_grid_10.avif", "avif_grain.avif"] {
+            let (data, stream) = coded(name);
+            for threads in [1, 2, 4] {
+                for i in 0..20 {
+                    let cancel = AtomicI32::new(i % 2);
+                    let mut d = Decoder::open(threads, stream.size, 0, None).unwrap();
+                    let got = std::thread::scope(|s| {
+                        s.spawn(|| {
+                            std::thread::sleep(std::time::Duration::from_micros(i as u64 * 50));
+                            cancel.store(1, Ordering::Release);
+                        });
+                        d.decode_unless(Cow::Borrowed(&data), &cancel)
+                    });
+                    // All of it, or none; and it comes to an end.
+                    if let Ok(f) = got {
+                        assert_eq!(f.size(), stream.size);
+                    }
+                }
+                let whole = Decoder::open(threads, stream.size, 0, None).unwrap().decode_unless(Cow::Borrowed(&data), &AtomicI32::new(0)).unwrap();
+                let plain = Decoder::open(1, stream.size, 0, None).unwrap().decode(Cow::Borrowed(&data)).unwrap();
+                assert!(samples(&whole) == samples(&plain), "{name}");
+            }
         }
     }
 

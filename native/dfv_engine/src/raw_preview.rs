@@ -34,7 +34,7 @@ use std::path::Path;
 use crate::colour::adobe_rgb;
 use crate::error::Error;
 use crate::jpeg::segments::read_header;
-use crate::mapped::Mapped;
+use crate::mapped::{Mapped, Reading};
 use crate::meta::{boxes, UUID_CANON};
 use crate::tiff::ifd::{first_ifd, layout, Ifd, Layout, Numbers, Source};
 
@@ -80,14 +80,20 @@ const DNG_VERSION: u16 = 0xC612;
 
 /// The largest embedded JPEG of `path`, or None when it has none.
 /// Errors only when the file can't be opened or read.
+/// (One found in a file whose drive went away meanwhile may not be the largest: an
+/// error too.)
 pub fn find(path: &Path, ram: u64) -> Result<Option<RawPreview>, Error> {
+    Reading::default().run(|| largest(path, ram))
+}
+
+fn largest(path: &Path, ram: u64) -> Result<Option<RawPreview>, Error> {
     let data = Mapped::open(path, ram, "camera RAW")?;
     let found = find_in(&data);
     if found.as_ref().is_some_and(crate::raw::worth_showing) {
         return Ok(found);
     }
     // (None, or a thumbnail: the large one may be where only flashraw looks.)
-    let listed = crate::raw::preview_listed(&data).filter(|p| jpeg_size(&data, p.offset, p.len).is_some());
+    let listed = crate::raw::preview_listed(&data)?.filter(|p| jpeg_size(&data, p.offset, p.len).is_some());
     // (Of two alike the last, which knows more of its colours.)
     Ok(listed.into_iter().chain(found).max_by_key(|p| p.width as u64 * p.height as u64))
 }

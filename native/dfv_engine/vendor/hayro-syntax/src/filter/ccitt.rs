@@ -95,6 +95,7 @@ pub(crate) fn decode(
         }
 
         let stride = (columns as usize).div_ceil(8);
+        crate::dfv::room(crate::dfv::bytes(stride as u32, rows, 1)); // DFV CHANGE
         let mut decoder = BitPackDecoder {
             output: vec![white; stride.checked_mul(rows as usize)?],
             columns,

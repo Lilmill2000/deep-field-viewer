@@ -171,10 +171,9 @@ struct Spilled {
 impl Drop for Spilled {
     fn drop(&mut self) {
         #[cfg(windows)]
-        {
-            use windows::Win32::System::Memory::{UnmapViewOfFile, MEMORY_MAPPED_VIEW_ADDRESS};
-            // SAFETY: the base of the view mapped in `spill_frame`, unmapped once, here.
-            let _ = unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.view as *mut _ }) };
+        // SAFETY: the view mapped in `spill_frame`, unmapped once, here.
+        unsafe {
+            crate::sys::unmap(self.view as *const u8);
         }
         #[cfg(not(windows))]
         // SAFETY: the mapping `sys::scratch` made in `spill_frame`, given back once, here.
@@ -188,7 +187,7 @@ impl Drop for Spilled {
 /// deleted when the frame goes): the whole picture a decoder has to unpack
 /// before it hands over a row, without taking that much of the process's
 /// commit. A Memory error when the system gives no such file or mapping; a
-/// disk without room for it is told as that.
+/// disk without room for it, or a folder that isn't there, is told as that.
 ///
 /// `beside`: a folder to try when the temp folder won't do.
 pub(crate) fn spill_frame(w: u32, h: u32, beside: Option<&Path>) -> Result<Frame, Error> {
@@ -198,7 +197,11 @@ pub(crate) fn spill_frame(w: u32, h: u32, beside: Option<&Path>) -> Result<Frame
         return Err(Error::value(messages::NO_PIXELS));
     }
     let full = |e: &std::io::Error| matches!(e.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded);
-    let (ptr, keep) = scratch(len, beside).map_err(|e| if full(&e) { Error::new(ErrorKind::Os, messages::no_room_to_unpack(len)) } else { no() })?;
+    let (ptr, keep) = scratch(len, beside).map_err(|e| match e.kind() {
+        _ if full(&e) => Error::new(ErrorKind::Os, messages::no_room_to_unpack(len)),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => Error::new(ErrorKind::Os, messages::NO_PLACE_TO_UNPACK),
+        _ => no(),
+    })?;
     // SAFETY: `len` writable bytes, zero (a new file's), alive while `keep`
     // is, and only the frame writes them.
     unsafe { Frame::spill(ptr, w, h, Box::new(keep)) }
@@ -219,11 +222,7 @@ fn scratch(len: u64, beside: Option<&Path>) -> std::io::Result<(NonNull<u8>, Spi
 #[cfg(windows)]
 fn scratch_in(folder: &Path, len: u64) -> std::io::Result<(NonNull<u8>, Spilled)> {
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::System::Memory::{CreateFileMappingW, MapViewOfFile, FILE_MAP_WRITE, PAGE_READWRITE};
     static N: AtomicU64 = AtomicU64::new(0);
     const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
     const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
@@ -239,16 +238,8 @@ fn scratch_in(folder: &Path, len: u64) -> std::io::Result<(NonNull<u8>, Spilled)
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
         .open(crate::paths::long_path(&name))?;
     file.set_len(len)?;
-    // SAFETY: an open handle with read and write access; no name, no attributes.
-    let mapping = unsafe {
-        CreateFileMappingW(HANDLE(file.as_raw_handle()), None, PAGE_READWRITE, (len >> 32) as u32, len as u32, PCWSTR::null())
-    }
-    .map_err(|_| std::io::Error::last_os_error())?;
-    // SAFETY: the mapping just made; the view is the whole of it.
-    let view = unsafe { MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, size) };
-    // SAFETY: ours, closed once; the view keeps the mapping by itself.
-    let _ = unsafe { CloseHandle(mapping) };
-    let ptr = NonNull::new(view.Value as *mut u8).ok_or_else(no_place)?;
+    // (A disk that fails under it is told by `Frame::kept`.)
+    let ptr = crate::sys::map(&file, size, true).and_then(NonNull::new).ok_or_else(no_place)?;
     Ok((ptr, Spilled { view: ptr.as_ptr() as usize, _file: file }))
 }
 

@@ -539,16 +539,6 @@
    "Copyright 2026 the Vello Authors"
   ]
  },
- "vello_cpu 0.4.0": {
-  "from": [
-   "src/fine/common/rounded_blurred_rect.rs: Implementation is adapted from : <https://git.sr.ht/~raph/blurrr/tree/master/src/distfield.rs>."
-  ],
-  "holders": [
-   "Copyright 2025 the Vello Authors",
-   "Copyright 2025 the Vello Authors and the Parley Authors",
-   "Copyright 2026 the Vello Authors"
-  ]
- },
  "wayland-backend 0.3.17": {
   "c": "src/sys/client_impl/log_shim.c"
  },

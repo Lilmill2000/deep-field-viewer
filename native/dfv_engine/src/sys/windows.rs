@@ -7,6 +7,8 @@ use std::os::windows::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+pub use super::views::{broken, map, unmap};
+
 /// The size of a page of memory.
 pub fn page() -> usize {
     4096
@@ -141,9 +143,15 @@ pub fn disk_left(folder: &Path) -> Option<u64> {
 
 /// Read into `buf` from byte `at` of `file`: how many bytes came (0 at its end).
 pub fn read_at(file: &File, buf: &mut [u8], at: u64) -> io::Result<usize> {
-    match file.seek_read(buf, at) {
+    match crate::drives::lost_read(file, at, buf.len()).and_then(|()| file.seek_read(buf, at)) {
         // Reading at or past the end of a file is an error on Windows (38).
         Err(e) if e.raw_os_error() == Some(38) => Ok(0),
+        Err(e) => {
+            if e.raw_os_error().is_some_and(crate::first_look::drive_went) {
+                crate::mapped::note_lost();
+            }
+            Err(e)
+        }
         read => read,
     }
 }
@@ -174,10 +182,15 @@ struct Raised {
     context: *const u8,
 }
 
-/// The beginning of an EXCEPTION_RECORD.
+/// The beginning of an EXCEPTION_RECORD. (`more` is there only as far as `count` says.)
 #[repr(C)]
 struct Record {
     code: u32,
+    flags: u32,
+    next: *const Record,
+    from: *const u8,
+    count: u32,
+    more: [usize; 2],
 }
 
 #[link(name = "kernel32")]
@@ -195,17 +208,24 @@ pub fn guard() -> bool {
         if let Ok(at) = reserve(FOR_STACKS) {
             STACKS.store(at as usize, Ordering::Release);
             refill();
-            // SAFETY: our own addresses; `on_raised` has the form asked for and stays for good.
-            unsafe {
-                if LEFT.load(Ordering::Acquire) == 0 && commit(at, 2 * PIECE) {
-                    LEFT.store(2 * PIECE, Ordering::Release);
-                }
-                AddVectoredExceptionHandler(1, on_raised);
+            // SAFETY: our own addresses.
+            if LEFT.load(Ordering::Acquire) == 0 && unsafe { commit(at, 2 * PIECE) } {
+                LEFT.store(2 * PIECE, Ordering::Release);
             }
+            on_exceptions();
             crate::jpeg::turbo::ready();
         }
     });
     LEFT.load(Ordering::Acquire) > 2 * PIECE
+}
+
+/// From the first call on `on_raised` hears of every exception. (`views::map` calls it too.)
+pub(super) fn on_exceptions() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: `on_raised` has the form asked for and stays for good.
+        unsafe { AddVectoredExceptionHandler(1, on_raised) };
+    });
 }
 
 /// Hold back again what the stacks have taken, if there is memory again.
@@ -218,20 +238,39 @@ pub(super) fn refill() {
     }
 }
 
-/// Windows found no memory for the pages below a stack: it gets a piece of ours,
-/// marked as Windows marks it, and goes on; all work is told to stop. Any other
-/// exception is passed on, and so is a stack that is really full. (It runs on that
-/// very stack, in the middle of anything: plain system calls and atomics only.)
+const PASS_ON: i32 = 0;
+const GO_ON: i32 = -1;
+
+/// A page of a mapped file that can't be read is `views`' to mend, a stack that found no
+/// memory `grow`'s. Any other exception is passed on. (It runs in the middle of anything:
+/// plain system calls and atomics only.)
 unsafe extern "system" fn on_raised(raised: *const Raised) -> i32 {
-    use windows::Win32::System::Memory::*;
+    const ACCESS_VIOLATION: u32 = 0xC000_0005;
+    const IN_PAGE_ERROR: u32 = 0xC000_0006;
     const STACK_OVERFLOW: u32 = 0xC000_00FD;
-    const PASS_ON: i32 = 0;
-    const GO_ON: i32 = -1;
-    // SAFETY: Windows' own description of it; this thread's stack, whose pages
+    // SAFETY: Windows' own description of it.
+    let record = unsafe { &*(*raised).record };
+    match record.code {
+        // (What was to be done there: 0 is a read, 1 a write; and where.)
+        ACCESS_VIOLATION | IN_PAGE_ERROR if record.count >= 2 && record.more[0] < 2 => {
+            if super::views::on_lost(record.more[1], record.more[0] == 1) { GO_ON } else { PASS_ON }
+        }
+        // SAFETY: on the stack it is about.
+        STACK_OVERFLOW => unsafe { grow(raised) },
+        _ => PASS_ON,
+    }
+}
+
+/// Windows found no memory for the pages below a stack: it gets a piece of ours,
+/// marked as Windows marks it, and goes on; all work is told to stop. A stack that is
+/// really full is passed on. (It runs on that very stack.)
+unsafe fn grow(raised: *const Raised) -> i32 {
+    use windows::Win32::System::Memory::*;
+    // SAFETY: this thread's stack, whose pages
     // below those in use are nobody's; a piece that no other thread got.
     unsafe {
-        if (*(*raised).record).code != STACK_OVERFLOW {
-            return PASS_ON;
+        if STACKS.load(Ordering::Acquire) == 0 {
+            return PASS_ON; // (`guard` was never called.)
         }
         // Its addresses from the lowest on: those without memory yet, then those in use.
         let look = |at: *const _| {

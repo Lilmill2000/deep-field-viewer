@@ -154,6 +154,9 @@ pub struct Entry {
 /// A file's size and last write time (FILETIME ticks; elsewhere ns).
 pub type Stamp = (u64, u64);
 
+/// A second in it.
+const TICKS: u64 = if cfg!(windows) { 10_000_000 } else { 1_000_000_000 };
+
 /// The `Stamp` of `path` now; None: it cannot be read (gone).
 pub fn stamp(path: &Path) -> Option<Stamp> {
     #[cfg(test)]
@@ -925,8 +928,10 @@ impl Cache {
 
     fn prefetch(&self, gen: u64, path: &Path, canvas: Canvas, ahead: bool) {
         let file = dfv_engine::paths::long_path(path);
-        // Taken before anything is read: a change while it is read makes it stale.
-        let Some(stamped) = stamp(path) else {
+        // Taken before anything is read: a change while it is read makes it stale. (One that
+        // wouldn't show in it, on a stick in the same two seconds, can't: not read ahead.)
+        let shows = |s: &Stamp| s.1 % TICKS != 0 || std::fs::metadata(&file).and_then(|m| m.modified()).is_ok_and(super::previews::settled);
+        let Some(stamped) = stamp(path).filter(shows) else {
             self.lock().stats.refused += 1;
             return;
         };

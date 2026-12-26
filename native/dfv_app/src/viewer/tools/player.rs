@@ -24,10 +24,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use dfv_engine::anim::{self, Frames};
-use dfv_engine::{Budget, Error, ErrorKind, Kind, PAGE, RAM_SHARE};
+use dfv_engine::{drives, Budget, Error, ErrorKind, Kind, PAGE, RAM_SHARE};
 
 use super::slot::{Desk, News, Showing, Shown, Took, Tool};
-use crate::viewer::os::{self, Key, Mods, Msg, Win};
+use crate::viewer::os::{Key, Mods, Msg, Win};
 use crate::viewer::render::{self, BackBuffer, Rect};
 use crate::viewer::ui::access::{self, Asked, Parts};
 use crate::viewer::ui::Id;
@@ -35,14 +35,17 @@ use crate::viewer::{remote, steps};
 
 /// Beside the line about the picture, or the viewer's hint.
 pub const HINT: &str = "Space pauses and plays";
-const NO_MEMORY: &str = "Not enough free memory to play this animation: its first picture is shown.";
+const NO_MEMORY: &str = "Not enough free memory to play this animation: a still picture is shown.";
+
+const WENT: &str = "This animation's drive or network folder went away, so it can't play on.";
 
 /// A picture has to stay so long before its film is begun: with an arrow key
 /// held the next one comes sooner.
 const STAYS: Duration = Duration::from_millis(50);
 /// Up to this size a file is read into memory and closed. While it is mapped,
 /// Windows refuses to put it in the recycle bin or to save over it. (One there
-/// is no room for is mapped all the same, if its drive stays.)
+/// is no room for is mapped all the same.) From a drive that can go away a larger one
+/// is read too, if there is room: then it plays on without the drive.
 const READ: u64 = 64 << 20;
 /// Being late is made up for by leaving frames out only when that takes no
 /// longer than this: until then the picture stands still.
@@ -83,7 +86,7 @@ fn open(file: &Path, kind: Kind, (w, h): (u32, u32), most: u64, mut budget: Budg
     // What is held beside the reader: the frame that is shown.
     budget.ram = budget.ram.saturating_sub(w as u64 * h as u64 * 3);
     let size = std::fs::metadata(file).map_or(0, |m| m.len());
-    if size > most && !os::may_go_away(file) {
+    if size > most && !drives::may_go_away(file) {
         return anim::open(file, kind, budget);
     }
     let read = read(file, size, (budget.ram as f64 * RAM_SHARE) as u64, over).and_then(|bytes| {
@@ -92,8 +95,7 @@ fn open(file: &Path, kind: Kind, (w, h): (u32, u32), most: u64, mut budget: Budg
     });
     match read {
         // No room for the file and the canvas: the canvas alone may have it.
-        // (A drive that goes away under a mapped file ends the program.)
-        Err(e) if no_room(&e) && !os::may_go_away(file) => anim::open(file, kind, budget),
+        Err(e) if no_room(&e) => anim::open(file, kind, budget),
         opened => opened,
     }
 }
@@ -223,7 +225,11 @@ impl Link {
 
 /// The thread, from the opening to the end.
 fn film(link: &Link, win: Win, (w, h): (u32, u32), half: u32, open: impl FnOnce(&AtomicI32) -> Opened) {
-    let why = |e: &Error| no_room(e).then_some(NO_MEMORY);
+    // (Of a film that is damaged the still picture has said so.)
+    let why = |e: &Error| match e.kind {
+        ErrorKind::Os => Some(WENT),
+        _ => no_room(e).then_some(NO_MEMORY),
+    };
     let frames = match open(&link.over) {
         Ok(Some(f)) => f,
         Ok(None) => return link.put(Ready::None(None), win),
@@ -987,6 +993,8 @@ pub(super) mod tests {
         assert_eq!((none.0.len(), none.1), (0, Some("none")));
         let none = film(|f| f.breaks = Some((0, ErrorKind::Memory)));
         assert_eq!((none.0.len(), none.1), (0, Some(NO_MEMORY)));
+        // (What is shown then may be a still picture that is none of the frames.)
+        assert!(!NO_MEMORY.contains("first"));
         for (e, says) in [(Error::too_big("no"), NO_MEMORY), (Error::damaged("no"), "none")] {
             assert_eq!(pulled((4, 3), move |_| Err(e), 1).1, Some(says));
         }
@@ -1562,9 +1570,10 @@ pub(super) mod tests {
 
     /// A film of up to `READ` is read into memory and its file is free. One that
     /// is larger, or that finds no room there, is mapped, and Windows keeps the
-    /// file; on a drive that can go away it isn't, and the first picture stays.
+    /// file; on a drive that can go away it is only when there is no room.
     #[test]
     fn where_the_file_is_kept() {
+        drives::pretend();
         let (w, h) = (100, 80);
         let film = gif(w, h, Some(0), &(0..7u8).map(|c| part((0, 0, w, h), 4, move |x, y| 1 + (x * y) as u8 % 200 + c)).collect::<Vec<_>>());
         // Free for the file, but with that in it not for the canvas; for the canvas (and a frame's numbers) alone.
@@ -1585,8 +1594,9 @@ pub(super) mod tests {
             (true, &disk, 6_000, "none"),
             (false, &stick, plenty, "read"),
             (true, &stick, plenty, "read"),
-            (false, &stick, tight, "none"),
-            (true, &stick, little, "none"),
+            (false, &stick, tight, "mapped"),
+            (true, &stick, little, "mapped"),
+            (true, &stick, 6_000, "none"),
         ] {
             let what = format!("large {large}, {}, {ram} bytes free", path.display());
             std::fs::write(path, &film).unwrap();
@@ -1607,6 +1617,55 @@ pub(super) mod tests {
                 a.redraw();
             });
             s.v.until("the file let go", |_| std::fs::write(path, b"short").is_ok());
+        }
+        s.end();
+    }
+
+    /// The drive goes under a film that is mapped: it stands still on a frame it had, the
+    /// line says why, and the viewer goes on.
+    #[cfg(windows)]
+    #[test]
+    fn a_film_whose_drive_goes() {
+        drives::pretend();
+        let (w, h) = (200, 160);
+        let film = gif(w, h, Some(0), &(0..8u8).map(|c| part((0, 0, w, h), 4, move |x, y| (x * 7 ^ y * (c as u32 + 3)) as u8 % 200 + c)).collect::<Vec<_>>());
+        let half = film.len() as u64 / 8192 * 4096;
+        /// A film that gives two frames, and from then on none.
+        struct Goes(Box<dyn Frames>, usize);
+        impl Frames for Goes {
+            fn info(&self) -> &anim::Info {
+                self.0.info()
+            }
+            fn next(&mut self, cancel: &AtomicI32) -> Result<Option<anim::Shown>, Error> {
+                self.1 += 1;
+                if self.1 > 2 { Err(Error::new(ErrorKind::Os, "its drive")) } else { self.0.next(cancel) }
+            }
+            fn canvas(&self) -> &[u8] {
+                self.0.canvas()
+            }
+            fn rewind(&mut self) {
+                self.0.rewind();
+            }
+        }
+        let mut s = Show::of("film_lost", (300, 260), &film);
+        let lost = s.dir.join(format!("lost{half}")).join("1.gif");
+        std::fs::create_dir(lost.parent().unwrap()).unwrap();
+        std::fs::write(&lost, &film).unwrap();
+        let budget = Budget { ram: 1 << 30, workers: 1 };
+        let bytes = film.clone();
+        // (A GIF is looked through at its opening: there it is found at once.)
+        for shows in [false, true] {
+            let (lost, bytes) = (lost.clone(), bytes.clone());
+            s.opens(move |over| match shows {
+                false => open(&lost, Kind::Gif, (200, 160), 1, budget, over),
+                true => Ok(anim::open_bytes(bytes, Kind::Gif, budget)?.map(|f| Box::new(Goes(f, 0)) as Box<dyn Frames>)),
+            });
+            for n in 0..12 {
+                s.at(s.ms + if n == 0 { 50 } else { 40 });
+            }
+            assert_eq!((s.player(|p| p.stage), s.timer()), (Stage::Still, false));
+            assert_eq!(s.player(|p| !p.rgb.is_empty()), shows, "the frames it had stay");
+            assert_eq!(s.v.app(|a| a.chrome.texts.msg.clone()), WENT);
         }
         s.end();
     }

@@ -18,7 +18,7 @@ use super::geometry::{is_level, radians};
 use super::made::Whole;
 use super::parts::Rows;
 use super::progress::Stage;
-use super::{steps, target, Job, Refusal, Request, Road, Saved};
+use super::{steps, target, Job, Lost, Refusal, Request, Road, Saved};
 use crate::budget::{ram_for_an_open, Budget};
 use crate::error::Error;
 use crate::store::{Fill, Header, Store};
@@ -62,7 +62,7 @@ pub(super) fn by_parts(store: &Store, req: &Request, out: &Path, cancel: &Atomic
 fn from_parts<'a>(store: &'a Store, fill: &dyn Fill, req: &'a Request, out: &'a Path, cancel: &'a AtomicI32) -> Result<Job<'a>, Refusal> {
     let h = store.header();
     let s = steps(h, req, out, req.ram, None)?;
-    let mut job = Job::new(store, req, out, &s, cancel);
+    let mut job = Job::new(store, req, out, &s, cancel)?;
     job.phases.road = Road::Parts;
     let whole = Whole::Rows(Rows { fill, size: (h.width, h.height), unit: fill.unit(h.band_h).max(1) });
     let mut refused = None;
@@ -79,6 +79,12 @@ fn from_parts<'a>(store: &'a Store, fill: &dyn Fill, req: &'a Request, out: &'a 
         }
         (_, Err(e)) => Err(Refusal::Load(e)),
         (Some(refusal), _) => Err(refusal),
-        (None, Ok(())) => Ok(job),
+        (None, Ok(())) => {
+            // (Of the rows that this save needed. What isn't there isn't lost.)
+            if fill.opaque() {
+                job.lost.retain(|l| *l != Lost::Transparency);
+            }
+            Ok(job)
+        }
     }
 }

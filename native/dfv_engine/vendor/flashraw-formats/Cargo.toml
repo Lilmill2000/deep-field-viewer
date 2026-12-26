@@ -11,6 +11,8 @@
 #     sold under several names, and the stop of Highlight Tone Priority;
 #   - src/canon/makernote.rs (`tone_priority`): that setting read from the
 #     maker note;
+#   - src/exif.rs (`write`, `no_room`): the block that EXIF is copied to, megabytes
+#     in some cameras, is asked for, and a refusal can be told from no EXIF;
 #   - src/misc/naked.rs: a test list missing in the published package, without
 #     which its tests don't compile;
 #   - this manifest: nothing but these lines. The crate's own tests are kept,

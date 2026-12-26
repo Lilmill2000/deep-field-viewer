@@ -85,6 +85,16 @@ pub fn felt(run: &mut std::process::Command) -> &mut std::process::Command {
     run.env("GLIBC_TUNABLES", "glibc.malloc.arena_max=1:glibc.malloc.mmap_threshold=131072")
 }
 
+/// The output of `run`, which sets itself a limit. (Never None here: `job.rs`.)
+pub fn limited(run: &mut std::process::Command, _what: &str) -> Option<std::process::Output> {
+    Some(felt(run).output().unwrap())
+}
+
+/// Not here (`job.rs`).
+pub fn is_translated() -> bool {
+    false
+}
+
 /// What was freed goes back to the system, whose allocator may keep it for the
 /// next time: before a test measures what the next step holds.
 pub fn settle() {

@@ -500,7 +500,10 @@ pub(super) fn save(
     // (Before the job reads the details, which are to say of the colours what the file does.)
     let as_they_are = got.picture.bits().min(want.bits) == 32 && !got.light && stay(&mut s, req, measured, known == Some(Some(false)) && h.kind != Kind::Tiff);
     let floats = Floats { measured: measured || scaled, scale, as_they_are };
-    let mut job = Job::new(store, req, out, &s, cancel);
+    let mut job = match Job::new(store, req, out, &s, cancel) {
+        Ok(job) => job,
+        Err(e) => return Some(Err(e)),
+    };
     (job.out_w, job.out_h) = (out_w, out_h);
     job.phases.road = Road::Rich;
     job.phases.wait_ms = Some(ms_since(t));

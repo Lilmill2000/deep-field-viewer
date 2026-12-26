@@ -164,7 +164,7 @@ fn picture(data: &[u8]) -> Option<std::ops::Range<usize>> {
 fn profile(data: &[u8], l: &Layout) -> Option<Vec<u8>> {
     let wanted: &[u8; 4] = if l.colours() == 1 { b"GRAY" } else { b"RGB " };
     let icc = blob(data, 0x8773, &[1, 7]).filter(|icc| icc.get(16..20) == Some(wanted));
-    icc.filter(|_| !l.ink() && matches!(l.format.storage_kind(), StorageKind::U8 | StorageKind::U16)).map(<[u8]>::to_vec)
+    icc.filter(|_| !l.ink() && matches!(l.format.storage_kind(), StorageKind::U8 | StorageKind::U16)).map(crate::room::profile)
 }
 
 /// Pixels per inch across, when the file says so.

@@ -84,6 +84,34 @@ fn ask(len: usize) -> Option<Vec<u8>> {
     v.try_reserve_exact(len).ok().map(|_| v)
 }
 
+/// A block that is promised and not written to yet takes no memory: whoever asks first
+/// whether there is room hears of it all the same, or a library's plain request ends the
+/// program after a "yes".
+#[test]
+fn what_is_promised_is_missing_in_the_answer() {
+    passes("promised_and_asked");
+}
+
+#[test]
+#[ignore = "run by what_is_promised_is_missing_in_the_answer"]
+fn promised_and_asked() {
+    sys::alloc::allow(1 << 30);
+    assert!(sys::could_have(700 << 20));
+    let zeroed = Layout::from_size_align(700 * MB, 16).unwrap();
+    // SAFETY: a plain request, given back below as it was asked for.
+    // (A block that nobody looks at isn't asked for at all: `black_box`.)
+    let p = std::hint::black_box(unsafe { alloc_zeroed(zeroed) });
+    assert!(!p.is_null());
+    assert!(!sys::could_have(700 << 20) && std::hint::black_box(ask(700 * MB)).is_none() && sys::could_have(200 << 20));
+    // SAFETY: the block's own bytes. Written to, it isn't counted twice.
+    unsafe { p.write_bytes(1, 600 * MB) };
+    std::hint::black_box(p);
+    assert!(sys::could_have(200 << 20) && !sys::could_have(700 << 20));
+    // SAFETY: as it was asked for.
+    unsafe { dealloc(p, zeroed) };
+    assert!(sys::could_have(700 << 20));
+}
+
 #[test]
 fn a_program_told_it_may_have_1_gb() {
     passes("told_1_gb");

@@ -10,6 +10,7 @@ use super::yuv::on_page;
 use super::{Canvas, Job, Out, Picture};
 use crate::room::{filled, or_left_out};
 use crate::colour::nclx::Light;
+use crate::small::place::Place;
 
 /// The picture's pixels: RGB on the page (`PX` 3), or RGBA (4).
 pub(super) struct Lit<'a, const PX: usize> {
@@ -21,10 +22,11 @@ pub(super) struct Lit<'a, const PX: usize> {
 }
 
 impl<'a, const PX: usize> Lit<'a, PX> {
-    /// None for a picture whose curve is sRGB's, or that has a profile.
-    pub(super) fn new(p: &'a Picture, out: &'a mut [u8]) -> Option<Lit<'a, PX>> {
+    /// None for a picture whose curve is sRGB's, or that has a profile. `place`: the
+    /// picture's, or that of some rows.
+    pub(super) fn new(p: &'a Picture, place: Place, out: &'a mut [u8]) -> Option<Lit<'a, PX>> {
         let light = p.light.as_ref()?;
-        Some(Lit { canvas: Canvas::of(out, p.place), light, numbers: Numbers::new(p, u16::MAX), opaque: AtomicBool::new(true) })
+        Some(Lit { canvas: Canvas::of(out, place), light, numbers: Numbers::new(p, u16::MAX), opaque: AtomicBool::new(true) })
     }
 }
 

@@ -67,7 +67,7 @@ impl OutlineFont {
     }
 
     pub(crate) fn font_data(&self) -> Option<OutlineFontData> {
-        let cache_key = self.program().content_hash();
+        let cache_key = self.program().key();
 
         match self {
             Self::Type1(_) => None,

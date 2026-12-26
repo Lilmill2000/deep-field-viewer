@@ -407,7 +407,7 @@ unsafe fn friendly_name(factory: &IWICImagingFactory, format: &GUID) -> Result<S
 // ---------------------------------------------------------------------------
 
 pub use super::heif::Failed;
-use super::heif::{decoder_memory, kind_from_ext, HeicFacts};
+use super::heif::{codec_copies, decoder_memory, kind_from_ext, HeicFacts};
 use super::mf::FAILS;
 use super::{decodes, fits_room, said, with_rgb, Decoded, Refused, Samples};
 use crate::budget::Budget;
@@ -804,10 +804,10 @@ unsafe fn heic_in_apartment(ole: &Ole, data: &[u8], facts: &HeicFacts, out: &mut
 }
 
 /// Held while Windows' codec decodes a HEIC picture: what its decoder takes, and
-/// twice the picture at four bytes a pixel (18 megapixels in tiles took 160 MB).
+/// `codec_copies`. (`Whole::needs` says so beforehand.)
 fn room_for_heic(data: &[u8], w: usize, h: usize, cancel: &AtomicI32) -> Result<Room, Error> {
     let own = decoder_memory(Heif::parse(data).ok().as_ref(), w, h) as u128;
-    for_decoders(1, own, w as u128 * h as u128 * 8, cancel).map(|(_, room)| room)
+    for_decoders(1, own, codec_copies(w, h), cancel).map(|(_, room)| room)
 }
 
 /// Any other HEIC picture, at open, as Python decodes it, and its label. The

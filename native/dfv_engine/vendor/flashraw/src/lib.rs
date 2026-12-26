@@ -103,6 +103,7 @@
 #![warn(missing_docs)]
 
 mod ahd;
+mod bands;
 mod bayer_alt;
 mod ca;
 mod camera_profile;
@@ -131,6 +132,7 @@ mod source;
 mod stagger;
 mod tone;
 
+pub use bands::Bands;
 pub use color::ColorSpace;
 #[doc(hidden)]
 pub use color::{CurveTables, OutputCurve};
@@ -770,10 +772,18 @@ impl<'a> FlashRaw<'a> {
             }
         }
         let read = region.filter(|_| corrected.is_none());
-        let (mut img, measured) = self.decode_window(&ctx, read.unwrap_or(full), &profiler)?;
-        let origin = read.map(|r| (r.x, r.y)).unwrap_or((0, 0));
-        if let Some(l) = &mut lists {
-            profiler.time(Stage::Calibration, || l.apply_list1(&mut img, info, origin, ctx.parallel));
+        // DFV CHANGE: the samples may be there already (`bands`), list 1 applied.
+        let held = opts.held.as_deref().and_then(|h| Some((h.image.as_ref()?, h)));
+        let (mut img, measured, origin) = match held {
+            Some((image, h)) => (std::borrow::Cow::Borrowed(image), h.black.clone(), (0, h.y)),
+            None => {
+                let (img, measured) = self.decode_window(&ctx, read.unwrap_or(full), &profiler)?;
+                (std::borrow::Cow::Owned(img), measured, read.map(|r| (r.x, r.y)).unwrap_or((0, 0)))
+            }
+        };
+        if let Some(l) = lists.as_mut().filter(|l| held.is_none() && l.has_pixel_ops(0)) {
+            let img = img.to_mut();
+            profiler.time(Stage::Calibration, || l.apply_list1(img, info, origin, ctx.parallel));
         }
         let frame_rect = Rect::new(origin.0, origin.1, img.width, img.height);
         let translate = |r: Rect| -> Rect {
@@ -793,22 +803,23 @@ impl<'a> FlashRaw<'a> {
         frame_info_for_post.black_level = black.clone();
         let mut float_scaled: Option<f32> = None;
         let (width, height, cpp, data) = match opts.output {
-            OutputFormat::RawU16 => match img.data {
-                PixelData::U16(v) => (img.width, img.height, img.cpp, RawPixelData::U16(v)),
-                PixelData::F32(v) => {
-                    let (v, scale) = float_to_u16(&v, info.white_level.max(), img.float_max);
+            OutputFormat::RawU16 => match img.into_owned() {
+                RawImage { width, height, cpp, data: PixelData::U16(v), .. } => (width, height, cpp, RawPixelData::U16(v)),
+                RawImage { width, height, cpp, data: PixelData::F32(v), float_max } => {
+                    let (v, scale) = float_to_u16(&v, info.white_level.max(), float_max);
                     if scale != 1.0 {
                         float_scaled = Some(scale);
                     }
-                    (img.width, img.height, img.cpp, RawPixelData::U16(v))
+                    (width, height, cpp, RawPixelData::U16(v))
                 }
             },
             OutputFormat::RawF32 => {
-                let v = match img.data {
+                let (width, height, cpp) = (img.width, img.height, img.cpp);
+                let v = match img.into_owned().data {
                     PixelData::U16(v) => v.into_iter().map(|x| x as f32).collect(),
                     PixelData::F32(v) => v,
                 };
-                (img.width, img.height, img.cpp, RawPixelData::F32(v))
+                (width, height, cpp, RawPixelData::F32(v))
             }
             OutputFormat::NormalizedF32 => {
                 postprocess = Some(format!("CPU x{threads}"));
@@ -838,8 +849,8 @@ impl<'a> FlashRaw<'a> {
                 let crop = if opts.crop { translate(info.crop) } else { Rect::full(img.width, img.height) };
                 let crop = if crop.is_empty() { Rect::full(img.width, img.height) } else { crop };
                 // A corrected region is cut from the corrected whole.
-                let crop = match region.filter(|_| corrected.is_some()) {
-                    Some(r) => crop.intersect(&r).ok_or_else(|| {
+                let crop = match region.filter(|_| corrected.is_some() || held.is_some()) {
+                    Some(r) => crop.intersect(&translate(r)).ok_or_else(|| {
                         Error::InvalidArgument(format!("region {r} lies outside the image area {crop}"))
                     })?,
                     None => crop,
@@ -868,8 +879,12 @@ impl<'a> FlashRaw<'a> {
                 params.levels = levels;
                 params.highlights = opts.highlights;
                 params.noise = opts.noise_reduction;
+                if held.is_some() {
+                    params.orientation = Orientation::Normal;
+                    params.held = opts.held.clone();
+                }
                 if opts.chromatic_aberration {
-                    ca::correct_image(&mut img, &frame_info_for_post, origin);
+                    ca::correct_image(img.to_mut(), &frame_info_for_post, origin);
                 }
                 if let Some(m) = opts.white_balance_multipliers {
                     if !m.iter().all(|v| v.is_finite() && *v > 0.0) {

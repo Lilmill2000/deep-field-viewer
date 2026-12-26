@@ -78,8 +78,8 @@ pub fn takes(key: &str) -> bool {
 
 /// The frames of the file that `store` has open, to be saved as `out` in the format
 /// `key`; None when one picture is saved, for it doesn't move, or the format has
-/// no animation.
-pub fn moving(store: &Store, key: &str, out: &Path, budget: Budget) -> Result<Option<Box<dyn Frames>>, Error> {
+/// no animation. (Not to be saved is one thing, not to be read another.)
+pub fn moving(store: &Store, key: &str, out: &Path, budget: Budget) -> Result<Option<Box<dyn Frames>>, Refusal> {
     let h = store.header();
     if !h.moves || !takes(key) {
         return Ok(None);
@@ -87,12 +87,12 @@ pub fn moving(store: &Store, key: &str, out: &Path, budget: Budget) -> Result<Op
     // (Windows lets nobody write over a file that is mapped.)
     if target::same_file(out, &h.file) {
         if h.apart.is_some() {
-            return Err(Error::value(super::NOT_THE_STILL));
+            return Err(Refusal::Words(Error::value(super::NOT_THE_STILL)));
         }
-        let data = std::fs::read(&h.file).map_err(|e| jpeg::io_error(&e))?;
-        return crate::anim::open_bytes(data, h.kind, budget);
+        let data = std::fs::read(&h.file).map_err(|e| Refusal::Load(jpeg::io_error(&e)))?;
+        return crate::anim::open_bytes(data, h.kind, budget).map_err(Refusal::Load);
     }
-    crate::anim::open(&h.file, h.kind, budget)
+    crate::anim::open(&h.file, h.kind, budget).map_err(Refusal::Load)
 }
 
 fn frames(store: &Store, frames: &mut dyn Frames, ask: pages::Ask, out: &Path, cancel: &AtomicI32) -> Result<Saved, Refusal> {
@@ -102,7 +102,7 @@ fn frames(store: &Store, frames: &mut dyn Frames, ask: pages::Ask, out: &Path, c
     let req = &ask(&h)?;
     let s = steps(&h, req, out, req.ram, None)?;
     let cut = Cut::new(req, &s)?;
-    let mut job = Job::new(store, req, out, &s, cancel);
+    let mut job = Job::new(store, req, out, &s, cancel)?;
     job.phases.road = Road::Rich;
     let kind = match req.fmt.key {
         "gif" => Kind::Gif,

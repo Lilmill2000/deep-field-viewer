@@ -279,6 +279,9 @@ extern "C" {
     /// Before the first event: colours multiplied by their alpha are divided by it.
     #[link_name = "dfv_JxlDecoderSetUnpremultiplyAlpha"]
     pub fn JxlDecoderSetUnpremultiplyAlpha(dec: *mut c_void, unpremultiply: c_int) -> c_int;
+    /// As well: the picture comes as it is stored, not upright.
+    #[link_name = "dfv_JxlDecoderSetKeepOrientation"]
+    pub fn JxlDecoderSetKeepOrientation(dec: *mut c_void, keep: c_int) -> c_int;
     #[link_name = "dfv_JxlDecoderGetExtraChannelInfo"]
     pub fn JxlDecoderGetExtraChannelInfo(dec: *const c_void, index: usize, info: *mut ExtraChannelInfo) -> c_int;
     /// An error when the file has a raw ICC profile instead.
@@ -291,6 +294,15 @@ extern "C" {
     /// At DEC_COLOR_ENCODING: the colours a picture stored as XYB is given in.
     #[link_name = "dfv_JxlDecoderSetPreferredColorProfile"]
     pub fn JxlDecoderSetPreferredColorProfile(dec: *mut c_void, color: *const ColorEncoding) -> c_int;
+    /// DFV's own (build_deps.py): the picture a row of its groups at a time. At
+    /// DEC_NEED_IMAGE_OUT_BUFFER, with the callback set. DEC_SUCCESS: every row of groups
+    /// can be had now, `unit` rows of pixels each, by
+    #[link_name = "dfv_JxlDecoderDfvBegin"]
+    pub fn JxlDecoderDfvBegin(dec: *mut c_void, unit: *mut usize) -> c_int;
+    /// this, in any order, again and again. The callback gets the rows from `border` above
+    /// its first to `border` above its end; those above, only right after the row before.
+    #[link_name = "dfv_JxlDecoderDfvRow"]
+    pub fn JxlDecoderDfvRow(dec: *mut c_void, row: usize, border: *mut usize) -> c_int;
 
     pub fn JxlEncoderVersion() -> u32;
     /// As the decoder's.

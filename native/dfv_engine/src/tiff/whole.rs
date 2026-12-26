@@ -143,7 +143,7 @@ pub(super) fn plan_whole(src: &FileSource, ifd: &Ifd, p: &Page, header: &Header,
     let palette = colour_map(src, ifd, p, dt, bits)?;
     inks_fit(p, dt, bits)?;
 
-    let data = Mapped::open(&header.file, budget.ram, "TIFF")?;
+    let data = Mapped::open_all(&header.file, budget.ram, "TIFF")?;
     let (mut offsets, mut counts) = (p.offsets.clone(), p.counts.clone());
     if p.compression == 1 && contiguous(p) {
         // tifffile reads the whole page from its first offset in one go,

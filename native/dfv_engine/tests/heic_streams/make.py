@@ -74,6 +74,9 @@ encode("grey.hevc", one, chroma="400")
 encode("half.hevc", one, chroma="422")
 encode("full.hevc", one, chroma="444")
 encode("deep444.hevc", one, chroma="444", bits=10)
+# A tile of odd size (its window cuts a column and three rows off).
+y, x = np.mgrid[0:61, 0:63]
+encode("odd444.hevc", np.stack([40 + 3.0 * x, 220 - 3.0 * y, 60 + x + y], axis=2), chroma="444")
 # Green, blue and red as they are.
 encode("gbr.hevc", one, chroma="444", planes=[one[..., 1], one[..., 2], one[..., 0]])
 # Transparency: nothing in the left half, all in the right, 128 of 255 in the lower right quarter.

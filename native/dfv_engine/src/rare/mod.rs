@@ -160,7 +160,7 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<(He
     let name = kind.display_name().unwrap_or("picture");
     // Every reader here reads the file whole: mapped once. A mapping that
     // fails is the OS error's own kind, final (PHASE5_DESIGN 6.1 row 5).
-    let data = Arc::new(Mapped::open(&file, budget.ram, name).map_err(|e| match e.kind {
+    let data = Arc::new(Mapped::open_all(&file, budget.ram, name).map_err(|e| match e.kind {
         crate::ErrorKind::Memory => e,
         _ => e.final_(),
     })?);

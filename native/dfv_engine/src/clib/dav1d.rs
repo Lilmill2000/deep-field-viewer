@@ -147,6 +147,14 @@ pub struct SequenceHeader {
     rest: [u8; 774],
 }
 
+impl SequenceHeader {
+    /// `film_grain_present` (421 bytes in; checked on a picture that has it:
+    /// `avif/decode.rs`).
+    pub fn grain(&self) -> bool {
+        self.rest[387] != 0
+    }
+}
+
 /// `DAV1D_ERR(EAGAIN)`: more input is wanted (or, from `dav1d_send_data`, a
 /// picture has to be taken first).
 pub const EAGAIN: c_int = if cfg!(target_vendor = "apple") { -35 } else { -11 };
@@ -180,6 +188,8 @@ extern "C" {
     /// The sequence header among the first `sz` bytes of a stream.
     pub fn dav1d_parse_sequence_header(out: *mut SequenceHeader, buf: *const u8, sz: usize) -> c_int;
     fn dav1d_set_cpu_flags_mask(mask: c_uint);
+    /// `third_party/shim/dav1d_shim.c`: the picture that is being decoded is given up.
+    pub fn dfv_dav1d_stop(c: *mut Context);
 }
 
 /// As `clib::hold_simd`: for decoders opened afterwards. Its flags are SSE2 1,

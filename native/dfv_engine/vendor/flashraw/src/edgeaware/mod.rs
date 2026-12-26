@@ -199,6 +199,27 @@ pub(crate) struct Plan {
     pub(crate) clip: f32,
 }
 
+const NOISE_ROWS: usize = 48;
+
+/// DFV CHANGE: the rows of a frame of `h` that the noise is estimated from.
+pub(crate) fn noise_rows(h: usize) -> impl Iterator<Item = usize> {
+    (0..if h < 16 { 0 } else { NOISE_ROWS }).map(move |n| 4 + n * (h - 9) / (NOISE_ROWS - 1))
+}
+
+/// DFV CHANGE: the smoothing weight for what `Plan::noise_of` saw in them.
+pub(crate) fn noise_weight(mut v: Vec<f32>) -> f32 {
+    if v.len() < 1000 {
+        return 0.0;
+    }
+    // The lower quintile of |a - b| / sqrt(mean) comes from the flattest areas, where the
+    // difference of two samples of variance nu * mean has a half-normal distribution.
+    let k = v.len() / 5;
+    let q = *v.select_nth_unstable_by(k, |a, b| a.total_cmp(b)).1;
+    let sigma = q / (std::f32::consts::SQRT_2 * 0.2533);
+    let nu = sigma * sigma;
+    0.5 * ((nu - 2e-4) / 6e-4).clamp(0.0, 1.0)
+}
+
 impl Plan {
     /// The plan for a frame whose sample `(0, 0)` is at sensor position `origin`, or `None`
     /// when the pattern is neither a Bayer nor an X-Trans arrangement (a shifted copy of the
@@ -370,45 +391,48 @@ impl Plan {
     /// smoothing pass (module docs, step 5) from it. Deterministic and independent of any
     /// crop: 48 rows spread over the whole frame, so call it with the full frame's `fetch`.
     pub(crate) fn set_noise_from(&mut self, w: usize, h: usize, g_gain: f32, fetch: &mut dyn FnMut(usize, &mut [f32])) {
-        self.beta = 0.0;
-        if h < 16 || w < 16 {
+        // DFV CHANGE: in three parts, for `crate::bands`, which reads the rows apart.
+        let mut row = vec![0f32; w];
+        let mut v: Vec<f32> = Vec::with_capacity(NOISE_ROWS * w / 2);
+        for y in noise_rows(h) {
+            self.noise_of(y, &mut row, g_gain, fetch, &mut v);
+        }
+        self.beta = noise_weight(v);
+    }
+
+    /// What row `y` (`row`: room for it) adds to the noise estimate.
+    pub(crate) fn noise_of(&self, y: usize, row: &mut [f32], g_gain: f32, fetch: &mut dyn FnMut(usize, &mut [f32]), v: &mut Vec<f32>) {
+        let w = row.len();
+        if w < 16 {
             return;
         }
-        const ROWS: usize = 48;
-        let mut row = vec![0f32; w];
-        let mut v: Vec<f32> = Vec::with_capacity(ROWS * w / 2);
-        for n in 0..ROWS {
-            let y = 4 + n * (h - 9) / (ROWS - 1);
-            fetch(y, &mut row);
-            let p = self.t.period;
-            let green = |x: usize| self.t.canon[((y + self.cy) % p) * p + (x + self.cx) % p] == 1;
-            for x in 0..w - 2 {
-                if !green(x) {
+        fetch(y, row);
+        let p = self.t.period;
+        let green = |x: usize| self.t.canon[((y + self.cy) % p) * p + (x + self.cx) % p] == 1;
+        for x in 0..w - 2 {
+            if !green(x) {
+                continue;
+            }
+            // Same-colour green pairs one or two samples apart (two apart on Bayer).
+            for d in 1..=2 {
+                if !green(x + d) {
                     continue;
                 }
-                // Same-colour green pairs one or two samples apart (two apart on Bayer).
-                for d in 1..=2 {
-                    if !green(x + d) {
-                        continue;
-                    }
-                    let (a, b) = (row[x] * g_gain, row[x + d] * g_gain);
-                    let mid = 0.5 * (a + b);
-                    if mid > 0.03 && mid < 0.6 {
-                        v.push((a - b).abs() / mid.sqrt());
-                    }
+                let (a, b) = (row[x] * g_gain, row[x + d] * g_gain);
+                let mid = 0.5 * (a + b);
+                if mid > 0.03 && mid < 0.6 {
+                    v.push((a - b).abs() / mid.sqrt());
                 }
             }
         }
-        if v.len() < 1000 {
-            return;
-        }
-        // The lower quintile of |a - b| / sqrt(mean) comes from the flattest areas, where the
-        // difference of two samples of variance nu * mean has a half-normal distribution.
-        let k = v.len() / 5;
-        let q = *v.select_nth_unstable_by(k, |a, b| a.total_cmp(b)).1;
-        let sigma = q / (std::f32::consts::SQRT_2 * 0.2533);
-        let nu = sigma * sigma;
-        self.beta = 0.5 * ((nu - 2e-4) / 6e-4).clamp(0.0, 1.0);
+    }
+
+    pub(crate) fn weight(&self) -> f32 {
+        self.beta
+    }
+
+    pub(crate) fn set_weight(&mut self, weight: f32) {
+        self.beta = weight;
     }
 
     /// Apply a user level to the estimated smoothing weight: `Off` clears it, the other levels

@@ -716,13 +716,21 @@ fn a_cancel_on_every_road_is_quick_and_leaves_nothing() {
     let mut count = 0;
     // (Eight threads on fewer processors would make a machine look slower than it is.)
     let threads = dfv_engine::budget::usable_cpus().unwrap_or(8).min(8);
+    // (On Linux the .part file's unlink waits while the kernel writes that file's last pages
+    // to the disk, 60 to 300 ms now and then: with a4f666f, before P6-W5b, as well as after.
+    // No processor has work then, so the PC looks quiet. A cancel of ours that is slow is so each time.)
+    let may = if cfg!(target_os = "linux") { 5 } else { 1 };
     let mut stop = |key, how: &Request, from: &Path, ram, share, what: &str| {
-        tries::within(what, SOON, threads, || {
+        let mut one = || {
             let after = cancelled_at(share, from, ram, key, how, &d.0);
             assert_eq!(d.names().len(), sources.len(), "{what}: {:?}", d.names());
             assert_eq!(scratch_files(), 0, "{what}");
             count += 1;
             after
+        };
+        tries::tried(what, threads, || match one() {
+            Some(took) if took >= SOON && took >= SOON.mul_f64(tries::allowed(threads)) => Err(tries::missed(may, format!("{took:?} instead of {SOON:?}"))),
+            took => Ok(took),
         })
     };
     let mut took = Vec::new();

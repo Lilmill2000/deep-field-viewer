@@ -1,7 +1,7 @@
 //! What a page of a PDF is, one photo or a drawing, and the pixels of either.
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -12,20 +12,21 @@ use hayro::hayro_interpret::font::{FontQuery, GlyphRun};
 use hayro::hayro_interpret::hayro_cmap::CidFamily;
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::{interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageData, ImageDrawProps, InterpreterSettings, InterpreterWarning, Paint, SoftMask};
+use hayro::hayro_syntax::dfv;
 use hayro::hayro_syntax::object::{dict::keys, Array, Dict, Name, Object, Stream};
 use hayro::hayro_syntax::page::Page;
 use hayro::hayro_syntax::Filter;
 use hayro::kurbo::{Affine, BezPath, PathEl, Rect, Shape};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::{PixmapMut, RasterizerSettings, RenderContext, RenderMode, Resources, TargetInit};
-use hayro::{render_into, RenderCache, RenderSettings};
+use hayro::{render_into, Plain, RenderCache, RenderSettings};
 
-use super::doc::{Doc, Held, Out};
+use super::doc::{Doc, Held, Out, Part, Work};
 use super::no_memory;
 use crate::budget::Budget;
 use crate::error::{Error, ErrorKind};
 use crate::messages;
-use crate::svg::fonts;
+use crate::svg::{fonts, on_page};
 
 /// A page at its own size has so many pixels an inch: its small print can be read.
 const PPI: f64 = 150.0;
@@ -102,7 +103,11 @@ pub(super) fn look(doc: &Arc<Doc>, number: u32, budget: Budget) -> Result<Found,
     let mut found = None;
     crate::work::with_stop(|stop| {
         let limits = (LONGEST, budget.ram);
-        doc.work(number, limits, stop, |page, cache, held, out| out.give(look_at(page, cache, held, file)?), |f| found = Some(f))
+        let look: Work = Box::new(|page, cache, held, out| out.give(Part::Found(look_at(page, cache, held, file)?)));
+        doc.work(number, limits, stop, look, &|| (), &mut |part| match part {
+            Part::Found(f) => found = Some(f),
+            _ => {}
+        })
     })?;
     found.ok_or_else(|| Error::internal("the page wasn't looked at"))
 }
@@ -261,7 +266,7 @@ impl Look {
                     let start = data.as_ptr() as usize - self.file.start;
                     Jpeg::In(start..start + data.len())
                 }
-                data => Jpeg::Own(data.into_owned()),
+                data => Jpeg::Own(owned(data)),
             }),
         })
     }
@@ -350,11 +355,19 @@ fn colours(dict: &Dict<'_>) -> Option<(u8, Option<Vec<u8>>)> {
                 4 => b"CMYK",
                 _ => return None,
             };
-            let icc = profile.decoded().ok().filter(|icc| icc.get(16..20) == Some(of)).map(Cow::into_owned);
+            let icc = profile.decoded().ok().filter(|icc| icc.get(16..20) == Some(of)).map(owned);
             Some((bands, icc))
         }
         _ => None,
     }
+}
+
+/// `data` for whoever keeps it. (Only while hayro is at work: without the room for it that ends.)
+fn owned(data: Cow<'_, [u8]>) -> Vec<u8> {
+    if let Cow::Borrowed(data) = data {
+        dfv::room(data.len() as u64);
+    }
+    data.into_owned()
 }
 
 /// Whether the PDF says how the colours of a JPEG are to be turned into RGB.
@@ -394,7 +407,14 @@ fn columns_of_fax(dict: &Dict<'_>) -> u32 {
 pub(super) fn pixels(doc: &Arc<Doc>, number: u32, size: (u32, u32), plain: bool, ram: u64, stop: &AtomicI32) -> Result<(Vec<u8>, usize), Error> {
     let mut found = None;
     let limits = (LONGEST, ram);
-    doc.work(number, limits, stop, move |page, cache, held, out| out.give(pixels_of(page, cache, held, size.0, plain)?), |f| found = Some(f))?;
+    let read: Work = Box::new(move |page, cache, held, out| {
+        let (samples, bands) = pixels_of(page, cache, held, size.0, plain)?;
+        out.give(Part::Samples(samples, bands))
+    });
+    doc.work(number, limits, stop, read, &|| (), &mut |part| match part {
+        Part::Samples(samples, bands) => found = Some((samples, bands)),
+        _ => {}
+    })?;
     let (mut samples, bands): (Vec<u8>, usize) = found.ok_or_else(|| Error::internal("no pixels were given"))?;
     let row = size.0 as usize * bands;
     samples.truncate((samples.len() / row).min(size.1 as usize) * row);
@@ -433,7 +453,7 @@ impl<'a> Device<'a> for Take {
         match image {
             Image::Raster(r) if self.plain => {
                 let bands = colours(r.stream().dict()).map_or(3, |(bands, _)| bands as usize);
-                self.found = r.stream().decoded().ok().map(|data| (width, data.into_owned(), bands));
+                self.found = r.stream().decoded().ok().map(|data| (width, owned(data), bands));
             }
             Image::Raster(r) => {
                 let found = |data: ImageData, _: Option<_>| {
@@ -459,7 +479,9 @@ impl<'a> Device<'a> for Take {
                         there.data.iter_mut().for_each(|v| *v = on(r, *v));
                         self.found = Some((there.width, there.data, 1));
                     } else {
-                        let rgb = there.data.iter().flat_map(|v| [on(r, *v), on(g, *v), on(b, *v)]).collect();
+                        dfv::room(there.data.len() as u64 * 3);
+                        let mut rgb = Vec::with_capacity(there.data.len() * 3);
+                        rgb.extend(there.data.iter().flat_map(|v| [on(r, *v), on(g, *v), on(b, *v)]));
                         self.found = Some((there.width, rgb, 3));
                     }
                 },
@@ -532,21 +554,56 @@ fn settings(missing: &Arc<Missing>) -> InterpreterSettings {
     }
 }
 
-/// Draws `view` of page `number`: `take` is given its rows from the top on, the first
-/// one's number and RGBA on white. Gives the warning to show, if any.
-pub(super) fn draw(doc: &Arc<Doc>, number: u32, view: View, ram: u64, stop: &AtomicI32, mut take: impl FnMut(u32, &[u8])) -> Result<Option<String>, Error> {
+/// Draws `view` of page `number` into `rgb`, telling `done` how many rows are. Gives the
+/// warning to show, if any.
+pub(super) fn draw(doc: &Arc<Doc>, number: u32, view: View, ram: u64, rgb: &mut [u8], stop: &AtomicI32, done: &dyn Fn(u32)) -> Result<Option<String>, Error> {
+    /// Rows, and pixels, between two looks whether to stop.
+    const ROWS: usize = 64;
     let missing = Arc::new(Missing::default());
     // (Room for a part, used again for the next.)
     let spare = Arc::new(Mutex::new(Vec::new()));
     let (by, back) = (missing.clone(), spare.clone());
-    let drawn = |(y0, rgba): (u32, Vec<u8>)| {
-        take(y0, &rgba);
-        back.lock().unwrap_or_else(PoisonError::into_inner).push(rgba);
+    let row = view.width as usize * 3;
+    let stopped = || stop.load(Ordering::Relaxed) != 0;
+    let page = RefCell::new(rgb);
+    // The paper, while the page is read: most has nothing on it.
+    let paper = || {
+        let rgb = &mut *page.borrow_mut();
+        rgb.chunks_mut(ROWS * row).take_while(|_| !stopped()).for_each(|rows| rows.fill(255));
     };
-    doc.work(number, (LONGEST, ram), stop, move |page, cache, held, out| {
+    let mut on_it = None;
+    // (Rows until this one are done.)
+    let mut y = 0;
+    let mut take = |part| {
+        let rgb = &mut *page.borrow_mut();
+        let to = match part {
+            Part::Plain(y0, to, plain) => {
+                on_it = Some((y0, plain));
+                to
+            }
+            Part::Rows([left, top, wide], rgba, to) => {
+                let rows = rgb[top as usize * row..].chunks_exact_mut(row);
+                for (rgba, rgb) in rgba.chunks_exact(wide as usize * 4).zip(rows) {
+                    on_page(rgba, &mut rgb[left as usize * 3..][..wide as usize * 3]);
+                }
+                back.lock().unwrap_or_else(PoisonError::into_inner).push(rgba);
+                to
+            }
+            _ => return,
+        };
+        let Some((y0, plain)) = &on_it else { return };
+        let rows = &mut rgb[y as usize * row..to as usize * row];
+        for (i, rows) in rows.chunks_mut(ROWS * row).enumerate().take_while(|_| !stopped()) {
+            plain.draw((y - y0) as usize + i * ROWS, rows);
+        }
+        y = to;
+        done(to);
+    };
+    let draw: Work = Box::new(move |page, cache, held, out| {
         let strips = Strips { page, cache, held, view, settings: settings(&by), spare: &spare, out };
         strips.draw(0, view.height)
-    }, drawn)?;
+    });
+    doc.work(number, (LONGEST, ram), stop, draw, &paper, &mut take)?;
     if missing.picture.load(Ordering::Relaxed) {
         return Ok(Some(messages::DAMAGED_PART.to_string()));
     }
@@ -560,7 +617,7 @@ struct Strips<'p, 'a> {
     view: View,
     settings: InterpreterSettings,
     spare: &'p Mutex<Vec<Vec<u8>>>,
-    out: &'p Out<(u32, Vec<u8>)>,
+    out: &'p Out,
 }
 
 impl Strips<'_, '_> {
@@ -575,24 +632,32 @@ impl Strips<'_, '_> {
                 self.draw(y0, middle)?;
                 self.draw(middle, y1)
             }
-            scene => self.rows(&scene?, y0, y1),
+            scene => {
+                let (scene, plain) = scene?;
+                let plain = Arc::new(plain);
+                self.out.give(Part::Plain(y0, plain.below(0, 1).map_or(y1, |[_, top, ..]| y0 + top), plain.clone()))?;
+                self.rows(&scene, &plain, y0, y1)
+            }
         }
     }
 
     /// All that is drawn into these rows, put down.
-    fn scene(&self, y0: u32, y1: u32) -> Result<RenderContext, Error> {
+    fn scene(&self, y0: u32, y1: u32) -> Result<(RenderContext, Plain), Error> {
         let View { sx, sy, x, y, width, .. } = self.view;
         let side = |n: u32| u16::try_from(n).map_err(|_| Error::internal("a page of more pixels than are drawn"));
         let mut scene = RenderContext::new(side(width)?, side(y1 - y0)?);
         let to_view = Affine::translate((-x, -y - y0 as f64)) * Affine::scale_non_uniform(sx, sy) * self.page.initial_transform(true).to_kurbo();
-        self.held.run(|| false, || {
-            render_into(self.page, self.cache, &self.settings, &RenderSettings::default(), &mut scene, to_view);
+        let plain = Plain::new(scene.width(), scene.height());
+        let plain = self.held.run(|| false, || {
+            let plain = render_into(self.page, self.cache, &self.settings, &RenderSettings::default(), &mut scene, to_view, Some(plain));
             scene.flush();
+            plain
         })?;
-        Ok(scene)
+        Ok((scene, plain.flatten().ok_or_else(|| Error::internal("nothing was given back"))?))
     }
 
-    fn rows(&self, scene: &RenderContext, y0: u32, y1: u32) -> Result<(), Error> {
+    /// What vello has to draw of them.
+    fn rows(&self, scene: &RenderContext, plain: &Plain, y0: u32, y1: u32) -> Result<(), Error> {
         /// The pixels drawn at once at first: they stay in the processor's cache.
         const FEW: u32 = 1 << 18;
         /// Rows that take longer than from here on aren't all pixels: each time all shapes
@@ -601,39 +666,39 @@ impl Strips<'_, '_> {
         const SOON: Duration = Duration::from_millis(8);
         /// But nothing stops them half-way: no more than take this long.
         const LATE: Duration = Duration::from_millis(24);
-        const LEAST: u32 = 16;
+        const LEAST: u32 = 32;
         let mut each = f64::MAX;
         let width = self.view.width;
         let most = (PART as u32 / width).next_multiple_of(LEAST);
         let mut rows = (FEW / width).next_multiple_of(LEAST);
         let mut resources = Resources::default();
-        let mut y = y0;
-        while y < y1 {
-            self.held.check()?;
-            let high = rows.min(y1 - y);
+        let mut next = plain.below(0, rows);
+        while let Some([left, top, right, bottom]) = next {
+            let (wide, high) = (right - left, bottom - top);
             let mut rgba = self.spare.lock().unwrap_or_else(PoisonError::into_inner).pop().unwrap_or_default();
-            let bytes = width as usize * high as usize * 4;
+            let bytes = wide as usize * high as usize * 4;
             rgba.truncate(bytes);
             rgba.try_reserve_exact(bytes - rgba.len()).map_err(|_| no_memory())?;
             rgba.resize(bytes, 0);
             let from = Instant::now();
-            let part = PixmapMut::new(width as u16, high as u16, &mut rgba).ok_or_else(|| Error::internal("a part of another size"))?;
+            let part = PixmapMut::new(wide as u16, high as u16, &mut rgba).ok_or_else(|| Error::internal("a part of another size"))?;
             let how = RasterizerSettings {
                 render_mode: RenderMode::OptimizeSpeed,
                 target_init: TargetInit::Clear(WHITE),
-                offset: (0, -((y - y0) as i32)),
+                offset: (-(left as i32), -(top as i32)),
                 ..RasterizerSettings::default()
             };
-            scene.render_with(part, &mut resources, how);
+            self.held.run(|| false, || scene.render_with(part, &mut resources, how))?;
             let took = from.elapsed();
-            self.out.give((y, rgba))?;
-            y += high;
             let before = std::mem::replace(&mut each, took.as_secs_f64() / high as f64);
             if (SLOW..SOON).contains(&took) || each > before * 1.4 {
                 rows = (rows * 2).min(most);
             } else if took > LATE {
                 rows = (rows / 2).next_multiple_of(LEAST).max(LEAST);
             }
+            next = plain.below(bottom, rows);
+            let to = next.map_or(y1, |[_, top, ..]| y0 + top);
+            self.out.give(Part::Rows([left, y0 + top, wide], rgba, to))?;
         }
         Ok(())
     }

@@ -17,6 +17,11 @@ pub const GONE: &str = "This file is no longer there. It may have been moved, re
 #[cfg(not(windows))]
 pub const GONE: &str = "This file is no longer there. It may have been moved, renamed or deleted, or its disk unplugged.";
 
+/// A drive that went away while a file was read from it, or that can't read a part of it
+/// (Os; new, P6-S6).
+#[cfg(windows)]
+pub const DRIVE_WENT: &str = "This file could only be read in part: its drive or network folder went away meanwhile, or can't read the rest of it. Check that it is connected and try again.";
+
 /// A folder (Value).
 pub const FOLDER: &str = "This is a folder, not a picture.";
 
@@ -70,6 +75,10 @@ pub fn raw_is_preview(cut: bool) -> String {
     };
     format!("{why}. This is the camera's own preview instead. Get a fresh copy of the file if you can.")
 }
+
+/// A camera RAW shown by the camera's own preview, as it is too big for the memory
+/// (P6-F20b).
+pub const RAW_TOO_BIG: &str = "This camera RAW file needs more memory to be developed than is free now, so this is the camera's own preview instead. Close other programs or other pictures and open it again to see the picture made from its sensor data.";
 
 /// The camera's own JPEG was asked for (`How::camera_preview`), and the sensor's data is
 /// what was read (P6-F10b).
@@ -133,6 +142,9 @@ pub fn no_room_to_unpack(bytes: u64) -> String {
         size_words(bytes as f64)
     )
 }
+
+/// The scratch file of such a picture can't be made, though there may be room.
+pub const NO_PLACE_TO_UNPACK: &str = "This picture is too big for the free memory, so it is unpacked to the disk first, and that failed: the folder for temporary files is missing or can't be written to. Mend that, or close other programs to free memory, and try again.";
 
 /// `_to_vips` (TooBig).
 pub const TOO_BIG_FOR_ROWS: &str = "This picture is too big for the free memory, and this kind of file can't be read a few rows at a time. Close other programs to free memory and try again.";
@@ -246,11 +258,27 @@ pub fn tiff_too_few_pieces(w: u64, h: u64, listed: u64, needed: u64) -> String {
     )
 }
 
+/// The same of a kind that is read by its tiles, where the memory doesn't do for that
+/// either: those of a row of them, or `one` that is all of the picture (TooBig; `big`).
+pub fn pieces_too_big(kind: &str, w: u64, h: u64, one: bool, need: f64, budget: f64) -> String {
+    format!(
+        "This {kind} picture is {} x {} px and {}. That needs about {} of memory, but only {} can be spared. Close other programs to free memory, or convert the picture to TIFF and open that.",
+        thousands(w.into()),
+        thousands(h.into()),
+        if one { "stored in one piece, so it has to be decoded whole" } else { "made of large tiles, and those that lie side by side have to be decoded together" },
+        size_words(need),
+        size_words(budget.max(0.0))
+    )
+}
+
 /// `formats._check_need` (TooBig; formats.py:243-254): `need` bytes asked,
 /// `budget` bytes allowed. The whole-TIFF room text is this with kind "TIFF".
+///
+/// (Most HEIC and AVIF files can be, by their tiles: with them it is the picture that can't.)
 pub fn check_need(kind: &str, w: u64, h: u64, need: f64, budget: f64) -> String {
+    let what = if matches!(kind, "HEIC" | "HEIF" | "AVIF") { "picture" } else { "format" };
     format!(
-        "This {kind} picture is {} x {} px and needs about {} of memory to open, but only {} can be spared, and this format can't be read piece by piece. Close other programs to free memory, or convert the picture to TIFF and open that.",
+        "This {kind} picture is {} x {} px and needs about {} of memory to open, but only {} can be spared, and this {what} can't be read piece by piece. Close other programs to free memory, or convert the picture to TIFF and open that.",
         thousands(w.into()),
         thousands(h.into()),
         size_words(need),

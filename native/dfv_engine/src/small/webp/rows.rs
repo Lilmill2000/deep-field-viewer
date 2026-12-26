@@ -76,6 +76,10 @@ impl Still {
         (self.d.width as usize, self.d.height as usize)
     }
 
+    pub(crate) fn moves(&self) -> bool {
+        self.d.animated && self.d.frames > 1
+    }
+
     /// The way up, the profile, and whether some of it may be seen through.
     pub(crate) fn look(&self, data: &[u8]) -> (u8, Option<Vec<u8>>, bool) {
         first_look(data, &self.d)

@@ -6,9 +6,10 @@
 # [patch.crates-io] puts it in the place of the published one. Changes, each
 # marked "DFV CHANGE" in the source: the loops (operators, letters, rows of
 # pictures and of shadings, corners of meshes) ask hayro_syntax::dfv whether to
-# stop, and the large allocations whether there is memory; a function has only so
+# stop, and the large allocations whether there is memory (a picture at each
+# step for what that takes, and a colour key without a wide copy: P6-W5c); a function has only so
 # many parts; a picture says whether a transfer function changes it, and gives its
-# samples as they are; a letter that no font has is told of. (Not marked: a device is
+# samples as they are; a letter that no font has is told of; `path_as_rect` is public. (Not marked: a device is
 # `&mut dyn Device`, not `&mut impl Device`, so the interpreter is in the program
 # once and not once for each of five devices: 0.3 MB.) Why: see
 # ../hayro-syntax/Cargo.toml.

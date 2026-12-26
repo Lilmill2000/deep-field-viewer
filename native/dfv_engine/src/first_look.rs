@@ -15,7 +15,7 @@
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::error::{Error, ErrorKind};
 use crate::messages;
@@ -147,10 +147,25 @@ pub fn open_failed(err: &io::Error, file: &Path) -> Error {
     }
 }
 
+/// Whether a file that was open can't be read on because its drive or its server went
+/// away, or because the disk is bad there: Windows' errors of a device, a medium or a
+/// network that is no longer there, of a wait that was in vain, and of data that don't come.
+#[cfg(windows)]
+pub(crate) fn drive_went(e: i32) -> bool {
+    matches!(e, 21 | 23 | 34 | 51 | 53 | 54 | 55 | 59 | 64 | 67 | 121 | 433 | 483 | 1006 | 1110 | 1112 | 1117 | 1167 | 1231 | 1232 | 1236)
+}
+
 /// What the first look makes of an error from reading `file`: None when
 /// Python's read would have stopped quietly (see `crt_read_errno`).
 pub fn read_failed(err: &io::Error, file: &Path) -> Option<Error> {
     match err.raw_os_error() {
+        // (Python has "Invalid argument" for most of these, and "another program has it
+        // open" for a card that was taken out: P6-S6.)
+        #[cfg(windows)]
+        Some(e) if drive_went(e) => {
+            crate::mapped::note_lost();
+            Some(Error::new(ErrorKind::Os, messages::DRIVE_WENT))
+        }
         Some(e) => read_errno(e).map(|e| from_errno(e, file)),
         None => Some(not_windows(err)),
     }
@@ -167,6 +182,15 @@ pub(crate) struct Stamp {
 impl Stamp {
     pub fn of(meta: &Metadata) -> Stamp {
         Stamp { len: meta.len(), written: meta.modified().ok() }
+    }
+
+    /// Whether whoever writes the file from now on gives it another time: the clocks of file
+    /// systems go in steps, FAT's of two seconds. To be asked before the file is read.
+    pub fn settled(&self) -> bool {
+        const STEP: Duration = Duration::from_secs(2);
+        let now = SystemTime::now();
+        // (One from days to come is another time too.)
+        self.written.is_some_and(|then| now.duration_since(then).unwrap_or_else(|e| e.duration()) > STEP)
     }
 }
 

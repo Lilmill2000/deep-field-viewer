@@ -278,7 +278,7 @@ pub static SAVE: [SaveFormat; 16] = [
         max_side: 65535,
         memory: 4.0,
         can_cancel: false,
-        note: "Only 256 colours: photos will show banding.",
+        note: "Only 256 colours: photos may look grainy.",
         ..row("gif", "GIF (256 colours)", ".gif", "array")
     },
     SaveFormat { max_side: 32767, ..row("bmp", "BMP (uncompressed)", ".bmp", "array") },
@@ -294,10 +294,10 @@ pub static SAVE: [SaveFormat; 16] = [
         max_side: 65500,
         memory: 1.5,
         can_cancel: false,
-        note: "A single page at the size and PPI chosen.",
-        ..row("pdf", "PDF (one page)", ".pdf", "array")
+        note: "At the size and PPI chosen.",
+        ..row("pdf", "PDF", ".pdf", "array")
     },
-    SaveFormat { note: "Shrunk onto a square 256 px icon.", ..row("ico", "ICO (Windows icon)", ".ico", "array") },
+    SaveFormat { note: "Fitted onto square icons of up to 256 px.", ..row("ico", "ICO (Windows icon)", ".ico", "array") },
 ];
 
 /// `formats.SAVE[key]`, or the row of a format that 1.1.0 didn't have, once

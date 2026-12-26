@@ -26,13 +26,14 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use super::hevc::{self, Sps};
+use super::heic_strips::Shape;
 use super::heif::{Coded, Failed, Nv12};
 use super::hevc_decoder::{with_session, Decoder, Format, Road, Session};
 use super::nv12::{blend, Look, Matrix, Rounding, Siting};
-use super::place::{crop_start, Canvas, Place};
+use super::place::{crop_start, tiles_under, Canvas, Kept, Place};
 use crate::isobmff::{Heif, Nclx, Property};
 use crate::store::RowsDone;
-use crate::work::spread;
+use crate::work::{spread, spread_apart};
 
 /// A HEIC picture this engine decodes, as its boxes describe it.
 #[derive(Clone, Debug)]
@@ -437,7 +438,7 @@ impl<'a> Job<'a> {
             let around = self.around(i, from);
             let step = ROWS_A_TASK;
             spread(part.h.div_ceil(step), workers.min(part.h.div_ceil(4 * step)), |k| {
-                self.convert(part, from, &around, k * step..part.h.min((k + 1) * step));
+                self.p.convert(&self.out, part, from, &around, k * step..part.h.min((k + 1) * step));
             });
             self.converted(i);
             return Ok(());
@@ -445,19 +446,7 @@ impl<'a> Job<'a> {
         let mut own = lock(&self.spare).pop().unwrap_or_default();
         own.clear();
         own.try_reserve_exact(tw * (th + th / 2)).map_err(|_| Failed::Memory)?;
-        for y in 0..th {
-            own.extend_from_slice(&from.y[y * px.stride..][..tw]);
-        }
-        for y in 0..th / 2 {
-            own.extend_from_slice(&from.uv[y * px.stride..][..tw]);
-        }
-        let uv = |x: usize, y: usize| uv_at(&own[tw * th + y * tw..], x);
-        let edges = Edges {
-            top: own[tw * th..][..tw].to_vec(),
-            bottom: own[tw * (th + th / 2 - 1)..][..tw].to_vec(),
-            left: (0..th / 2).map(|y| uv(0, y)).collect(),
-            right: (0..th / 2).map(|y| uv(tw / 2 - 1, y)).collect(),
-        };
+        let edges = kept((tw, th), from, &mut own);
         self.tiles[i].edges.set(edges).map_err(|_| bad())?;
         *lock(&self.tiles[i].nv12) = Some(own);
         for j in neighbours(self.p.grid, i) {
@@ -468,21 +457,66 @@ impl<'a> Job<'a> {
             let (y, uv) = own.split_at(tw * th);
             let px = Pixels { y, uv, stride: tw };
             let part = self.p.part(j);
-            self.convert(part, px, &self.around(j, px), 0..part.h);
+            self.p.convert(&self.out, part, px, &self.around(j, px), 0..part.h);
             lock(&self.spare).push(own);
             self.converted(j);
         }
         Ok(())
     }
 
-    /// The chroma around tile `i`, whose own pixels are `px`: its
-    /// neighbours', and at the picture's edge the picture's last again
-    /// (never what a tile holds beyond it).
+    /// `Picture::around` a whole tile.
     fn around(&self, i: usize, px: Pixels) -> Around {
+        self.p.around(i, self.p.part(i), px, &|tile| self.tiles[tile].edges.get())
+    }
+
+    /// Tile `i` is in the picture: tell of the rows now done from the top.
+    fn converted(&self, i: usize) {
+        self.done.fetch_add(1, Ordering::AcqRel);
         let (cols, _) = self.p.grid;
-        let (cw, ch) = (self.p.tile.0 / 2, self.p.tile.1 / 2);
-        let (all_w, all_h) = (self.p.coded.0.div_ceil(2) as isize, self.p.coded.1.div_ceil(2) as isize);
-        let part = self.p.part(i);
+        let step = if self.p.place.row[1] != 0 { self.p.place.row[1] } else { self.p.place.row[2] };
+        let k = if self.p.place.row[1] != 0 { i % cols } else { i / cols };
+        let lane = if step < 0 { self.lanes.len() - 1 - k } else { k };
+        if self.lanes[lane].left.fetch_sub(1, Ordering::AcqRel) > 1 {
+            return;
+        }
+        let mut front = lock(&self.front);
+        let before = *front;
+        while self.lanes.get(*front).is_some_and(|l| l.left.load(Ordering::Acquire) == 0) {
+            *front += 1;
+        }
+        if *front > before {
+            self.rows.rows_done(self.lanes[*front - 1].upto);
+        }
+    }
+}
+
+/// The decoded tile `from` into `own`, packed, and its outermost chroma.
+fn kept((tw, th): (usize, usize), from: Pixels, own: &mut Vec<u8>) -> Edges {
+    own.clear();
+    for y in 0..th {
+        own.extend_from_slice(&from.y[y * from.stride..][..tw]);
+    }
+    for y in 0..th / 2 {
+        own.extend_from_slice(&from.uv[y * from.stride..][..tw]);
+    }
+    let uv = |x: usize, y: usize| uv_at(&own[tw * th + y * tw..], x);
+    Edges {
+        top: own[tw * th..][..tw].to_vec(),
+        bottom: own[tw * (th + th / 2 - 1)..][..tw].to_vec(),
+        left: (0..th / 2).map(|y| uv(0, y)).collect(),
+        right: (0..th / 2).map(|y| uv(tw / 2 - 1, y)).collect(),
+    }
+}
+
+impl Picture {
+    /// The chroma around `part`, all of tile `i` or some of it from an even column and
+    /// row on: the tile's own, whose pixels are `px`, its neighbours' (`edges`), and
+    /// at the picture's edge the picture's last again (never what a tile holds beyond
+    /// it).
+    fn around<'e>(&self, i: usize, part: Part, px: Pixels, edges: &dyn Fn(usize) -> Option<&'e Edges>) -> Around {
+        let (cols, _) = self.grid;
+        let (cw, ch) = (self.tile.0 / 2, self.tile.1 / 2);
+        let (all_w, all_h) = (self.coded.0.div_ceil(2) as isize, self.coded.1.div_ceil(2) as isize);
         let (x0, y0) = ((part.x / 2) as isize, (part.y / 2) as isize);
         let (w, h) = (part.w.div_ceil(2) as isize, part.h.div_ceil(2) as isize);
         // The sample at (x, y) from the tile's first.
@@ -493,7 +527,7 @@ impl<'a> Job<'a> {
                 return uv_at(&px.uv[y * px.stride..], x);
             }
             // (Around a tile lie only its neighbours' outermost samples.)
-            match self.tiles[tile].edges.get() {
+            match edges(tile) {
                 Some(e) if y == 0 => uv_at(&e.top, x),
                 Some(e) if y == ch - 1 => uv_at(&e.bottom, x),
                 Some(e) if x == 0 => e.left[y],
@@ -509,9 +543,10 @@ impl<'a> Job<'a> {
         }
     }
 
-    /// Turn rows `rows` of a tile's visible part into RGB in the picture.
-    fn convert(&self, part: Part, px: Pixels, around: &Around, rows: std::ops::Range<usize>) {
-        let look = &self.p.look;
+    /// Turn rows `rows` of a tile's `part`, whose first pixels are `px`'s, into RGB in
+    /// the picture.
+    fn convert(&self, out: &Canvas, part: Part, px: Pixels, around: &Around, rows: std::ops::Range<usize>) {
+        let look = &self.look;
         let cw = part.w.div_ceil(2);
         let ch = (part.h.div_ceil(2)) as isize;
         // A chroma row's own samples, and those before and after it.
@@ -536,27 +571,129 @@ impl<'a> Job<'a> {
         };
         // SAFETY: every pixel belongs to one tile, and each tile's rows are
         // converted by one thread.
-        unsafe { self.out.put(part.x..part.x + part.w, part.y + rows.start..part.y + rows.end, line) }
+        unsafe { out.put(part.x..part.x + part.w, part.y + rows.start..part.y + rows.end, line) }
+    }
+}
+
+/// A tile as [`Picture::strip`] keeps it: its NV12, packed, and its outermost chroma.
+pub(super) struct Cell(Vec<u8>, Edges);
+
+/// What [`Picture::strip`] keeps from one call to the next.
+pub(super) type Cells = Kept<Cell>;
+
+impl Picture {
+    /// Nothing decoded yet.
+    pub(super) fn cells(&self) -> Cells {
+        Kept::new(self.grid, self.tile)
     }
 
-    /// Tile `i` is in the picture: tell of the rows now done from the top.
-    fn converted(&self, i: usize) {
-        self.done.fetch_add(1, Ordering::AcqRel);
-        let (cols, _) = self.p.grid;
-        let step = if self.p.place.row[1] != 0 { self.p.place.row[1] } else { self.p.place.row[2] };
-        let k = if self.p.place.row[1] != 0 { i % cols } else { i / cols };
-        let lane = if step < 0 { self.lanes.len() - 1 - k } else { k };
-        if self.lanes[lane].left.fetch_sub(1, Ordering::AcqRel) > 1 {
-            return;
+    pub(super) fn shape(&self) -> Shape {
+        Shape { grid: self.grid, tile: self.tile, coded: self.coded, place: self.place }
+    }
+
+    /// Rows `y` of the upright picture into `out`, packed, a few of all (`big`), by
+    /// the tiles they lie in and the chroma around those: the pixels are `decode`'s.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn strip(&self, cells: &mut Cells, slack: usize, road: Road, data: &[u8], y: std::ops::Range<usize>, out: &mut [u8], cancel: &AtomicI32, workers: usize) -> Result<(), Stopped> {
+        let place = self.place.rows(y);
+        let mut todo = Vec::new();
+        let coded = |i: usize| One { size: self.tile, format: Format::PLAIN, head: &self.head, pieces: &self.data[i], length_size: self.length_size, layer: 0, number: i };
+        cells.turn_over(place.crop, (1, 1), slack, |i| todo.push(coded(i)));
+        decode_apart(road, data, &todo, cancel, workers, &|one, px| {
+            let Coded::Nv12(px) = px else {
+                return Err(Failed::NotPorted("the HEVC decoder gave a picture of another kind".to_string()));
+            };
+            let from = Pixels { y: &px.bytes[..px.uv], uv: &px.bytes[px.uv..], stride: px.stride };
+            let mut own = Vec::new();
+            own.try_reserve_exact(self.tile.0 * self.tile.1 * 3 / 2).map_err(|_| Failed::Memory)?;
+            let edges = kept(self.tile, from, &mut own);
+            let _ = cells.tiles[one.number].set(Cell(own, edges));
+            Ok(())
+        })?;
+        let [left, top, right, bottom] = place.crop;
+        let (left, top) = (left & !1, top & !1);
+        let [across, down] = tiles_under(self.grid, self.tile, [left, top, right, bottom], (0, 0));
+        let out = Canvas::new(out, place);
+        let cell = |i: usize| cells.tiles[i].get();
+        let n = across.len();
+        spread_apart(n * down.len(), workers, &|k| {
+            let i = (down.start + k / n) * self.grid.0 + across.start + k % n;
+            let (all, Some(Cell(own, _))) = (self.part(i), cell(i)) else { return };
+            let (x, y) = (all.x.max(left), all.y.max(top));
+            let part = Part { x, y, w: right.min(all.x + all.w) - x, h: bottom.min(all.y + all.h) - y };
+            let stride = self.tile.0;
+            let (luma, uv) = own.split_at(stride * self.tile.1);
+            let around = self.around(i, part, Pixels { y: luma, uv, stride }, &|tile| cell(tile).map(|c| &c.1));
+            let (dx, dy) = (x - all.x, y - all.y);
+            let px = Pixels { y: &luma[dy * stride + dx..], uv: &uv[dy / 2 * stride + dx..], stride };
+            self.convert(&out, part, px, &around, 0..part.h);
+        });
+        Ok(())
+    }
+}
+
+/// A coded picture for [`decode_apart`].
+pub(super) struct One<'a> {
+    pub size: (usize, usize),
+    pub format: Format,
+    pub head: &'a [u8],
+    pub pieces: &'a [(usize, usize)],
+    pub length_size: usize,
+    /// Of the colours or the transparency, and its number there.
+    pub layer: usize,
+    pub number: usize,
+}
+
+/// Decode `todo`, of at most two sorts, by `road` on threads that are not the pool's:
+/// `taken` gets each.
+pub(super) fn decode_apart(road: Road, data: &[u8], todo: &[One], cancel: &AtomicI32, workers: usize, taken: &(dyn Fn(&One, Coded) -> Result<(), Failed> + Sync)) -> Result<(), Stopped> {
+    if todo.is_empty() {
+        return Ok(());
+    }
+    let (n, threads) = decoders(workers, todo.len(), road.most_decoders());
+    let sorts = (0..2).filter_map(|layer| todo.iter().find(|o| o.layer == layer)).map(|o| (o.size.0 as u64 * o.size.1 as u64, o.format));
+    let (n, _room) = road.room(n, sorts, cancel)?;
+    let (next, done, failed) = (AtomicUsize::new(0), AtomicUsize::new(0), Mutex::new(None));
+    let stopped = || cancel.load(Ordering::Acquire) != 0 || lock(&failed).is_some();
+    let through = |session: &Session| -> Result<(), Failed> {
+        let mut open: [Option<Decoder>; 2] = [None, None];
+        let mut mine: [Vec<&One>; 2] = Default::default();
+        let taken = |one: &One, px: Coded| taken(one, px).inspect(|()| _ = done.fetch_add(1, Ordering::AcqRel));
+        while let Some(one) = todo.get(next.fetch_add(1, Ordering::Relaxed)).filter(|_| !stopped()) {
+            let d = match &mut open[one.layer] {
+                Some(d) => d,
+                // SAFETY: a thread of the session (`with_session`).
+                none => none.insert(unsafe { session.decoder((one.size.0 as u32, one.size.1 as u32), one.format, threads) }?),
+            };
+            let mine = &mut mine[one.layer];
+            mine.push(one);
+            let coded = joined(data, one.pieces)?;
+            // SAFETY: as above.
+            unsafe { d.give(one.head, &nal_units(&coded, one.length_size)?, &mut |k, px| taken(mine[k], px)) }?;
         }
-        let mut front = lock(&self.front);
-        let before = *front;
-        while self.lanes.get(*front).is_some_and(|l| l.left.load(Ordering::Acquire) == 0) {
-            *front += 1;
+        for (d, mine) in open.iter_mut().zip(&mine) {
+            if let Some(d) = d.as_mut().filter(|_| !stopped()) {
+                // SAFETY: as above.
+                unsafe { d.finish(&mut |k, px| taken(mine[k], px)) }?;
+            }
         }
-        if *front > before {
-            self.rows.rows_done(self.lanes[*front - 1].upto);
-        }
+        Ok(())
+    };
+    let ran = with_session(road, |session| {
+        spread_apart(n, n, &|_| {
+            if let Err(f) = through(session) {
+                lock(&failed).get_or_insert(f);
+            }
+        })
+    });
+    if cancel.load(Ordering::Acquire) != 0 {
+        return Err(Stopped::Cancelled);
+    }
+    let failed = lock(&failed).take();
+    match ran.err().or(failed) {
+        Some(f) => Err(Stopped::Failed(f)),
+        None if done.load(Ordering::Acquire) != todo.len() => Err(Stopped::Failed(Failed::NotPorted("the HEVC decoder left tiles out".to_string()))),
+        None => Ok(()),
     }
 }
 

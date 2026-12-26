@@ -25,6 +25,8 @@ mod decode;
 pub(crate) mod frames;
 mod lit;
 mod rich;
+#[doc(hidden)]
+pub mod strips;
 pub(crate) mod yuv;
 
 use std::borrow::Cow;
@@ -104,6 +106,12 @@ struct Picture {
     apart: Option<Beside>,
 }
 
+/// Whether a picture of this size is to be read.
+type Wanted<'a> = &'a dyn Fn(usize, usize) -> bool;
+
+/// It isn't. (Nobody is told.)
+const NOT_WANTED: &str = "not wanted";
+
 /// The kinds of a track's pictures: those a camera films in are among them.
 const FILMS: [&isobmff::FourCc; 7] = [b"av01", b"hvc1", b"hev1", b"avc1", b"avc3", b"vp08", b"vp09"];
 
@@ -152,13 +160,16 @@ impl Layer {
         self.stream.format.bytes(self.tile.0, self.tile.1) * self.data.len() as u128
     }
 
-    /// Coded picture `i`, decoded: `threads` as [`Decoder::open`] has it.
-    fn decode<'a>(&self, file: &'a [u8], i: usize, open: &mut Option<Decoder<'a>>, threads: usize) -> Result<Frame, Failed> {
+    /// Coded picture `i`, decoded: `threads` as [`Decoder::open`] has it. (Stopped by
+    /// `cancel` it fails.)
+    fn decode<'a>(&self, file: &'a [u8], i: usize, open: &mut Option<Decoder<'a>>, threads: usize, cancel: &AtomicI32) -> Result<Frame, Failed> {
         let d = match open {
             Some(d) => d,
             none => none.insert(Decoder::open(threads, self.tile, self.point, self.shown)?),
         };
-        let frame = d.decode(joined(file, &self.data[i]).ok_or(Failed::Memory)?)?;
+        // One that takes long enough to be given up inside.
+        let data = joined(file, &self.data[i]).ok_or(Failed::Memory)?;
+        let frame = if self.tile.0 * self.tile.1 < 4_000_000 { d.decode(data) } else { d.decode_unless(data, cancel) }?;
         let ((w, h), (tw, th)) = (frame.size(), self.tile);
         if frame.format() == self.stream.format {
             if (w, h) == (tw, th) {
@@ -200,7 +211,7 @@ impl Tracks {
     }
 
     /// The first picture.
-    fn picture(&self, data: &[u8]) -> Result<Picture, String> {
+    fn picture(&self, data: &[u8], wanted: Wanted) -> Result<Picture, String> {
         let layer = |t: &Track| Layer::single(data, vec![vec![t.first]], &t.properties.iter().collect::<Vec<_>>());
         let Tracks { main, alpha } = self;
         let premultiplied = alpha.as_ref().is_some_and(|a| main.refers(b"prem", a.id));
@@ -215,7 +226,7 @@ impl Tracks {
             }
         }
         let alpha = alpha.as_ref().map(layer).transpose()?;
-        let p = Picture::new(layer(main)?, alpha, premultiplied, &main.properties.iter().collect::<Vec<_>>(), nclx, icc)?;
+        let p = Picture::new(layer(main)?, alpha, premultiplied, &main.properties.iter().collect::<Vec<_>>(), nclx, icc, wanted)?;
         let two = |t: &Samples| {
             let mut at = At::default();
             (0..2).all(|_| matches!(t.next(data, &mut at), Ok(Some(_))))
@@ -273,31 +284,39 @@ fn apart(data: &[u8], film: bool) -> bool {
             }
             frames = frames.saturating_sub(1);
             if frames == 0 {
-                return !film || Picture::from_items(data).is_ok();
+                return !film || Picture::from_items(data, &|_, _| true).is_ok();
             }
         }
     }
     // (A still picture that can't be opened is none.)
-    film && Picture::from_items(data).is_ok()
+    film && Picture::from_items(data, &|_, _| true).is_ok()
 }
 
 impl Picture {
     fn read(data: &[u8]) -> Result<Picture, String> {
+        Picture::read_if(data, &|_, _| true)
+    }
+
+    /// `read`, if one of its upright size is `wanted`: asked before its colours' tables
+    /// are made, which take longer than all else here (HDR: 12 ms).
+    fn read_if(data: &[u8], wanted: Wanted) -> Result<Picture, String> {
         // A sequence's own first picture is in its track; some have a still
         // picture beside it, which need not be the same (libavif goes by the
         // brand as well).
         let moving = data.get(8..12) == Some(b"avis");
-        let from_track = || Tracks::find(data)?.picture(data);
+        let from_track = || Tracks::find(data)?.picture(data, wanted);
         let (p, film) = match moving.then(from_track) {
             Some(Ok(p)) => (p, true),
-            Some(Err(track)) => (Picture::from_items(data).map_err(|item| format!("{track}; {item}"))?, false),
-            None => (Picture::from_items(data)?, false),
+            // (Not the still picture beside a film that isn't.)
+            Some(Err(track)) if track == NOT_WANTED => return Err(track),
+            Some(Err(track)) => (Picture::from_items(data, wanted).map_err(|item| format!("{track}; {item}"))?, false),
+            None => (Picture::from_items(data, wanted)?, false),
         };
         let beside = if film { Beside::Still } else { Beside::Film };
         Ok(Picture { apart: apart(data, film).then_some(beside), ..p })
     }
 
-    fn from_items(data: &[u8]) -> Result<Picture, String> {
+    fn from_items(data: &[u8], wanted: Wanted) -> Result<Picture, String> {
         let file = Heif::parse_avif(data).map_err(|e| e.to_string())?;
         let id = file.primary_item().ok_or("the file does not say which picture is the main one")?.id;
         let colour = Layer::item(&file, id)?;
@@ -317,11 +336,12 @@ impl Picture {
             },
         };
         let properties: Vec<&Property> = file.properties_of(id).into_iter().map(|(p, _)| p).collect();
-        Picture::new(colour, alpha, premultiplied, &properties, file.nclx(id), file.icc(id).map(crate::room::profile))
+        Picture::new(colour, alpha, premultiplied, &properties, file.nclx(id), file.icc(id).map(crate::room::profile), wanted)
     }
 
     /// `nclx`: the file's own words on its colours, which come before the
     /// stream's.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         colour: Layer,
         alpha: Option<Layer>,
@@ -329,7 +349,12 @@ impl Picture {
         properties: &[&Property],
         nclx: Option<Nclx>,
         icc: Option<Vec<u8>>,
+        wanted: Wanted,
     ) -> Result<Picture, String> {
+        let place = place(colour.size, properties);
+        if !wanted(place.size.0, place.size.1) {
+            return Err(NOT_WANTED.to_string());
+        }
         if let Some(a) = alpha.as_ref().filter(|a| a.size != colour.size) {
             return Err(format!("its transparency is {} x {} pixels, the picture {} x {}", a.size.0, a.size.1, colour.size.0, colour.size.1));
         }
@@ -362,7 +387,6 @@ impl Picture {
             }
         };
         let (icc, light) = if icc.is_some() { (icc, None) } else { of_avif(primaries, transfer, layout == LAYOUT_I400) };
-        let place = place(colour.size, properties);
         Ok(Picture { colour, colours, siting, alpha, premultiplied, place, icc, light, moves: false, apart: None })
     }
 
@@ -455,19 +479,19 @@ impl Whole for Avif {
         self.decode_marking(out, cancel, workers, &Unheard)
     }
 
-    /// `cancel` is asked before each coded picture and between the rows
-    /// turned into RGB: dav1d itself can't be stopped inside a picture.
+    /// `cancel` is asked before each coded picture, inside a large one, and between
+    /// the rows turned into RGB.
     fn decode_marking(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize, rows: &dyn RowsDone) -> Result<Option<String>, Error> {
         let (w, h) = self.picture.place.size;
         if out.len() != w * h * 3 {
             return Err(Error::internal("the frame and the AVIF picture differ in size"));
         }
         let (p, data) = (&self.picture, &self.data);
-        let opaque = if let Some(out) = lit::Lit::<3>::new(p, out) {
+        let opaque = if let Some(out) = lit::Lit::<3>::new(p, p.place, out) {
             Job::new(p, data, &out, cancel, workers, rows).run()?;
             out.opaque
         } else {
-            let out = Page { canvas: Canvas::new(out, p.place), opaque: AtomicBool::new(true) };
+            let out = Page::new(out, p.place);
             Job::new(p, data, &out, cancel, workers, rows).run()?;
             out.opaque
         };
@@ -591,10 +615,15 @@ impl<'a> Job<'a> {
     fn run(self) -> Result<(), Error> {
         let (decoders, _) = self.decoders;
         spread(decoders, decoders, |_| self.work());
+        self.ended()
+    }
+
+    /// Whether it went well so far, as an answer.
+    fn ended(&self) -> Result<(), Error> {
         if self.cancelled() {
             return Err(Error::cancelled());
         }
-        match self.failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        match lock(&self.failed).take() {
             Some(Failed::Memory) => Err(Error::memory(messages::NO_MEMORY_TO_READ)),
             Some(Failed::Bad(why)) => Err(unreadable(why)),
             None => Ok(()),
@@ -633,15 +662,19 @@ impl<'a> Job<'a> {
         let mut open: [Option<Decoder>; 2] = [None, None];
         while let Some((which, i)) = Some(self.next.fetch_add(1, Ordering::Relaxed)).filter(|_| !self.stopped()).and_then(|n| self.tile(n)) {
             if let Err(f) = self.decode(&mut open, which, i) {
-                self.stop.store(true, Ordering::Release);
-                lock(&self.failed).get_or_insert(f);
+                self.fail(f);
             }
         }
     }
 
+    fn fail(&self, why: Failed) {
+        self.stop.store(true, Ordering::Release);
+        lock(&self.failed).get_or_insert(why);
+    }
+
     fn decode(&self, open: &mut [Option<Decoder<'a>>; 2], which: usize, i: usize) -> Result<(), Failed> {
         let l = self.layer(which);
-        let frame = l.decode(self.file, i, &mut open[which], self.decoders.1)?;
+        let frame = l.decode(self.file, i, &mut open[which], self.decoders.1, self.cancel)?;
         if self.tile(self.next.load(Ordering::Relaxed)).is_none() {
             // The last ones: their decoders' memory is let go before the
             // picture's own is filled.
@@ -730,7 +763,11 @@ impl Out for Page<'_> {
     }
 }
 
-impl Page<'_> {
+impl<'a> Page<'a> {
+    fn new(out: &'a mut [u8], place: Place) -> Page<'a> {
+        Page { canvas: Canvas::new(out, place), opaque: AtomicBool::new(true) }
+    }
+
     fn of<T: Sample>(&self, job: &Job, x: Range<usize>, y: Range<usize>) {
         let p = job.p;
         let mut uv = Vec::new();
@@ -1022,7 +1059,7 @@ mod tests {
                 let Picture { mut colour, .. } = Picture::read(&f).unwrap();
                 colour.stream.matrix = stream;
                 let nclx = Some(Nclx { primaries: 1, transfer: 13, matrix: u16::from(matrix), full_range: true });
-                match Picture::new(colour, None, false, &[], nclx, None).unwrap().colours {
+                match Picture::new(colour, None, false, &[], nclx, None, &|_, _| true).unwrap().colours {
                     Colours::Matrix(look) => look,
                     _ => panic!("{name}: no matrix"),
                 }

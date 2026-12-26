@@ -17,7 +17,8 @@
 #   - src/memory.rs, and where it is used: what grows with the picture is asked for
 #     with `try_reserve`, and a refusal unwinds with `NoMemory`.
 # Why: a refused `vec![0; n]` ended the program with some 15 MB too little for a
-# JPEG XR of 6 megapixels (P6-W5b's review).
+# JPEG XR of 6 megapixels (P6-W5b's review). (Also src/output_format/packing.rs: a
+# picture made whole of its samples, P6-W5c.)
 [package]
 edition = "2024"
 rust-version = "1.99.0"

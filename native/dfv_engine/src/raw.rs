@@ -17,8 +17,9 @@
 //!   DNG's version in it) the TIFF reader, on every system.
 //! - for a variety flashraw doesn't read the system's codec (Linux has none:
 //!   `small::raw_by_system`), then the preview.
-//! - too little memory refuses, with the words of the other whole-file
-//!   readers. An allocation that fails would end the program, so the need is
+//! - for too little memory (P6-F20b) the development some rows at a time (`ByRows`,
+//!   `big::plan`), then on one thread, then the camera's preview, with a note; then it is refused with the
+//!   words of the other whole-file readers. An allocation that fails would end the program, so the need is
 //!   checked against free memory first, at open and again at load, where it
 //!   stays promised until the development ends (`room`).
 //!
@@ -27,13 +28,14 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use flashraw::low_level::formats::canon::levels;
+use flashraw::low_level::formats::exif;
 use flashraw::{
-    lens, CancelToken, Compression, CorruptReason, DecodeOptions, Error as RawError, FlashRaw, FrameInfo, Highlights, OutputFormat,
+    lens, Bands, CancelToken, Compression, CorruptReason, DecodeOptions, Error as RawError, FlashRaw, FrameInfo, Highlights, Limits, OutputFormat,
     PreviewEncoding, RawFrame, RawPixelData, SampleFormat, SensorLayout,
 };
 
@@ -160,9 +162,24 @@ struct Look {
     preview: Option<RawPreview>,
 }
 
+/// flashraw's limits, which end at 320 million samples (a picture of three a pixel at 107
+/// megapixels), as wide as a file of `len` bytes can fill. What the memory holds is
+/// looked at before anything is decoded.
+fn limits(len: usize) -> Limits {
+    let usual = Limits::default();
+    usual.with_max_samples(usual.max_samples.max(len as u64 * 16))
+}
+
+#[inline(never)]
+fn open(data: &[u8]) -> Result<FlashRaw<'_>, RawError> {
+    FlashRaw::open_with(data, limits(data.len()))
+}
+
 /// The options every development starts from.
+#[inline(never)]
 fn options(raw: &FlashRaw, output: OutputFormat) -> DecodeOptions {
     let mut o = DecodeOptions::new(output);
+    o.limits = limits(raw.bytes().len());
     // The new white levels keep the brightness they had, but a lower one is
     // not made up for so far that blown parts end as grey (EOS M and M3:
     // the camera's JPEG is the brighter one, too).
@@ -183,8 +200,13 @@ fn options(raw: &FlashRaw, output: OutputFormat) -> DecodeOptions {
 /// The largest JPEG among the previews flashraw lists, inside the `len`
 /// bytes there are. (Its colours: as the RAW's EXIF has it, which not every maker
 /// says all in; `find_in` knows more of the common ones.)
-fn preview_in(raw: &FlashRaw, len: usize) -> Option<RawPreview> {
-    raw.previews()
+///
+/// An error when there was no memory for the EXIF, in which some cameras have a maker's note
+/// of megabytes. (What this small, short need takes is asked for where it is taken, never by
+/// a `Room`: beside a development that would count what that has taken by now twice.)
+fn preview_in(raw: &FlashRaw, len: usize) -> Result<Option<RawPreview>, Error> {
+    let found = raw
+        .previews()
         .iter()
         .filter(|p| p.encoding == PreviewEncoding::Jpeg && p.width > 0 && p.height > 0)
         .filter(|p| p.offset.checked_add(p.length).is_some_and(|end| end <= len as u64))
@@ -197,13 +219,15 @@ fn preview_in(raw: &FlashRaw, len: usize) -> Option<RawPreview> {
             orientation: p.orientation.exif() as u8,
             ifd: u8::MAX,
             adobe_rgb: crate::colour::adobe_rgb::said_by(raw.exif_bytes()),
-        })
+        });
+    if exif::no_room() { Err(Error::memory(messages::NO_MEMORY_TO_READ)) } else { Ok(found) }
 }
 
 /// The preview of a file of `data` in which `find_in` finds none, or a thumbnail. The
 /// header is read for it, nothing decoded.
-pub(crate) fn preview_listed(data: &[u8]) -> Option<RawPreview> {
-    catch_unwind(AssertUnwindSafe(|| preview_in(&FlashRaw::open(data).ok()?, data.len()))).ok()?
+pub(crate) fn preview_listed(data: &[u8]) -> Result<Option<RawPreview>, Error> {
+    let listed = || open(data).map_or(Ok(None), |raw| preview_in(&raw, data.len()));
+    catch_unwind(AssertUnwindSafe(listed)).unwrap_or(Ok(None))
 }
 
 /// Whether a TIFF of one page is a camera RAW all the same: that page is only a small
@@ -217,7 +241,7 @@ pub(crate) fn behind_a_small_page(file: &Path) -> bool {
     let Some(page) = crate::tiff::small_first_page(&data) else { return false };
     let mark = data.get(8..16).is_some_and(|m| (&m[..4] == b"IIII" && &m[5..] == b"waR") || (&m[..4] == b"MMMM" && &m[4..7] == b"Raw"));
     let larger = || {
-        let raw = FlashRaw::open(data).ok()?;
+        let raw = open(data).ok()?;
         let crop = raw.frame_info().crop;
         Some(crop.width as u64 * crop.height as u64 > page)
     };
@@ -315,7 +339,7 @@ fn ends_early(data: &[u8]) -> bool {
 /// The header, read: nothing is decoded. `workers`: for the development.
 fn look(data: &[u8], workers: usize) -> Result<Look, Failed> {
     let read = || -> Result<Look, Failed> {
-        let raw = FlashRaw::open(data).map_err(|e| failed(e, false))?;
+        let raw = open(data).map_err(|e| failed(e, false))?;
         let f = raw.frame_info();
         let (w, h) = (f.crop.width, f.crop.height);
         let o = options(&raw, OutputFormat::Rgba8);
@@ -324,7 +348,7 @@ fn look(data: &[u8], workers: usize) -> Result<Look, Failed> {
         let size = |p: &RawPreview| p.width as u64 * p.height as u64;
         // (Of two alike the last: `find_in`'s, the one that is drawn first and that
         // knows what the file says of its colours.)
-        let preview = preview_in(&raw, data.len()).into_iter().chain(find_in(data)).max_by_key(size);
+        let preview = preview_in(&raw, data.len()).map_err(Failed::Final)?.into_iter().chain(find_in(data)).max_by_key(size);
         let m = raw.metadata();
         if f.cfa.is_none() && m.make.is_empty() && m.model.is_empty() {
             // An ordinary picture with a DNG's version in it (one grey or RGB
@@ -354,29 +378,30 @@ pub(crate) fn worth_showing(p: &RawPreview) -> bool {
 /// The preview of a file whose sensor data flashraw finds cut short. What
 /// is missing is made up with zeros, so that the header can be read: only
 /// the directory is asked for.
-fn preview_of_cut(data: &[u8], mut whole: u64, budget: Budget) -> Option<RawPreview> {
+fn preview_of_cut(data: &[u8], mut whole: u64, budget: Budget) -> Result<Option<RawPreview>, Error> {
     if let Some(p) = find_in(data).filter(worth_showing) {
-        return Some(p);
+        return Ok(Some(p));
     }
     // (A second strip may lie further on: three goes.)
     for _ in 0..3 {
         if whole <= data.len() as u64 || whole as f64 > budget.ram as f64 * RAM_SHARE || whole > crate::sniff::RAW_MAX {
-            return None;
+            return Ok(None);
         }
         let mut long = Vec::new();
-        long.try_reserve_exact(whole as usize).ok()?;
+        long.try_reserve_exact(whole as usize).map_err(|_| Error::memory(messages::NO_MEMORY_TO_READ))?;
         long.extend_from_slice(data);
         long.resize(whole as usize, 0);
-        let found = catch_unwind(AssertUnwindSafe(|| match FlashRaw::open(&long[..]) {
+        let found = catch_unwind(AssertUnwindSafe(|| match open(&long[..]) {
             Ok(raw) => Ok(preview_in(&raw, data.len())),
             Err(e) => Err(e.truncation().map(|t| t.offset.saturating_add(t.expected))),
         }));
-        match found.ok()? {
-            Ok(p) => return p.filter(worth_showing),
-            Err(next) => whole = next?,
+        match found {
+            Ok(Ok(p)) => return Ok(p?.filter(worth_showing)),
+            Ok(Err(Some(next))) => whole = next,
+            _ => break,
         }
     }
-    None
+    Ok(None)
 }
 
 /// Run `f` on dfv_core's pool with a token that follows `cancel`. flashraw
@@ -430,7 +455,7 @@ fn on_pool<T: Send>(cancel: &AtomicI32, workers: usize, f: impl FnOnce(&CancelTo
 fn develop(data: &[u8], output: OutputFormat, cancel: &AtomicI32, workers: usize) -> Result<RawFrame, Failed> {
     on_pool(cancel, workers, |token, workers| {
         let run = || {
-            let raw = levels::measured(token, || FlashRaw::open(data)).map_err(|e| failed(e, true))?;
+            let raw = levels::measured(token, || open(data)).map_err(|e| failed(e, true))?;
             let mut o = options(&raw, output).with_cancel(token.clone());
             o.threads = (workers <= 1).then_some(1);
             raw.decode(o).map_err(|e| failed(e, true))
@@ -462,6 +487,8 @@ struct Sensor {
     path: PathBuf,
     ext: String,
     look: Look,
+    /// `look.need` is that of one thread.
+    alone: bool,
     /// The reader that gave the picture, when it was not flashraw.
     how: Mutex<Option<String>>,
 }
@@ -472,6 +499,7 @@ impl Whole for Sensor {
     }
 
     fn decode(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize) -> Result<Option<String>, Error> {
+        let workers = if self.alone { 1 } else { workers };
         let w = self.look.width as usize;
         if out.len() != w * self.look.height as usize * 3 {
             return Err(Error::internal("the picture and the frame differ in size"));
@@ -602,6 +630,190 @@ impl Sensor {
     }
 }
 
+/// A RAW as `ByRows` takes it: its size as stored, and what its rows take.
+pub(crate) struct Shape {
+    pub width: usize,
+    pub height: usize,
+    /// EXIF's.
+    pub turn: u8,
+    frame: FrameInfo,
+    lens: bool,
+    /// `Bands`': the rows decoded together, 0 for all.
+    unit: usize,
+    margin: usize,
+    /// The file's length.
+    len: usize,
+}
+
+/// `data` for a development of some rows at a time.
+#[inline(never)]
+fn open_bands(data: &[u8]) -> Result<Bands<'_>, Failed> {
+    let raw = open(data).map_err(|e| failed(e, true))?;
+    let o = options(&raw, OutputFormat::Rgba8);
+    Bands::new(raw, o).map_err(|e| failed(e, true))?.ok_or_else(|| Failed::Unread("not by rows".into()))
+}
+
+/// None: it isn't one, or can only be developed whole.
+pub(crate) fn shape_of(data: &[u8], ext: &str) -> Option<Shape> {
+    if !wanted() || !is_raw_ext(ext) {
+        return None;
+    }
+    look(data, 1).ok()?;
+    let read = || {
+        let bands = open_bands(data).ok()?;
+        let f = bands.raw().frame_info().clone();
+        let turn = bands.raw().metadata().orientation.exif() as u8;
+        let (unit, margin, lens) = (bands.unit() as usize, bands.margin() as usize, bands.corrected());
+        (f.pixel_aspect == 1.0).then(|| Shape { width: f.crop.width as usize, height: f.crop.height as usize, turn, frame: f, lens, unit, margin, len: data.len() })
+    };
+    catch_unwind(AssertUnwindSafe(read)).ok()?
+}
+
+impl Shape {
+    /// What is held to develop `rows` rows at a time, the RGB made of them not counted.
+    /// `sparing`: as `ByRows` has it. (Measured on the 22 files of the tests below, one of
+    /// 150 megapixels in one strip, and pieces of it: 2 to 60% less than this.)
+    pub fn takes(&self, rows: usize, threads: usize, sparing: bool) -> u128 {
+        self.samples(rows, sparing) + self.work(rows, threads)
+    }
+
+    /// Of that the sensor's samples, as they are unpacked.
+    fn samples(&self, rows: usize, sparing: bool) -> u128 {
+        let (width, height) = (self.frame.width as u128, self.frame.height as usize);
+        let line = width * self.frame.cpp.max(1) as u128 * if self.frame.sample_format == SampleFormat::F32 { 4 } else { 2 };
+        match self.unit {
+            // (While it unpacks: as `held` counts it; or the samples, and as much for the
+            // decoder: its own copy of the file's stream, or of the samples.)
+            0 if sparing => line * height as u128 + (line * height as u128).max(self.len as u128),
+            0 => line * height as u128 * 4,
+            // (Those there already, those to come, and both together.)
+            unit => line * (((rows + 2 * self.margin).div_ceil(unit) + 1) * unit).min(height) as u128 * 2,
+        }
+    }
+
+    /// And what they are developed with.
+    fn work(&self, rows: usize, threads: usize) -> u128 {
+        let width = self.frame.width as u128;
+        let strips = threads as u128 * (80 * 4 * width + (2 << 20));
+        let lens = if self.lens { (64 * threads as u128).clamp(256, 1024) * 36 * width } else { 0 };
+        rows as u128 * width * 4 + strips + lens + 256 * width + (16 << 20)
+    }
+}
+
+/// The development of a RAW too big for the memory, for some rows at a time.
+pub(crate) struct ByRows {
+    /// (Before the file it reads.)
+    bands: Mutex<Option<Bands<'static>>>,
+    data: Arc<Mapped>,
+    shape: Shape,
+    threads: usize,
+    /// `Bands`': the samples unpacked in the least memory.
+    sparing: bool,
+    /// Samples lost to damage, and whether the file ends too early.
+    lost: Mutex<(u64, bool)>,
+}
+
+impl ByRows {
+    pub(crate) fn new(data: Arc<Mapped>, shape: Shape, threads: usize, sparing: bool) -> ByRows {
+        ByRows { bands: Mutex::new(None), data, shape, threads, sparing, lost: Mutex::default() }
+    }
+
+    /// RGB of rows `y0..y1` of the picture as stored into `out`, packed.
+    pub(crate) fn rows(&self, y0: usize, y1: usize, out: &mut [u8], cancel: &AtomicI32) -> Result<(), Error> {
+        let token = CancelToken::new();
+        let mut held = self.bands.lock().unwrap_or_else(|p| p.into_inner());
+        // (One that failed or was stopped begins anew.)
+        let bands = held.take();
+        // (Not waited for: whoever has it may wait for these rows.)
+        let samples = if self.shape.unit == 0 && bands.is_some() { 0 } else { self.shape.samples(y1 - y0, self.sparing) };
+        let need = (samples + self.shape.work(y1 - y0, self.threads)).saturating_sub(bands.as_ref().map_or(0, |b| b.held_bytes()) as u128);
+        let _room = Room::now(need as u64).ok_or_else(|| Error::memory(messages::NO_MEMORY_TO_READ))?;
+        let work = || -> Result<(RawFrame, Bands<'static>), Failed> {
+            let mut bands = match bands {
+                Some(bands) => bands,
+                None => {
+                    // SAFETY: `self` holds the file for as long as the reader.
+                    let data = unsafe { &*(&self.data[..] as *const [u8]) };
+                    let read = || levels::measured(&token, || open_bands(data));
+                    let bands = if self.sparing { flashraw::low_level::core::par::sequential(read) } else { read() }?;
+                    bands.sparing(self.sparing)
+                }
+            };
+            let f = bands.rows(y0 as u32, y1 as u32, &token, self.threads).map_err(|e| failed(e, true))?;
+            Ok((f, bands))
+        };
+        // On a thread of its own, and flashraw's own pool: the rows are held here while the
+        // threads of the engine's pool may wait for them.
+        let ended = AtomicBool::new(false);
+        let got = std::thread::scope(|s| {
+            let (done, waits) = (&ended, std::thread::current());
+            let work = std::thread::Builder::new().spawn_scoped(s, move || {
+                let got = catch_unwind(AssertUnwindSafe(work));
+                done.store(true, Ordering::Release);
+                waits.unpark();
+                got
+            });
+            let Ok(work) = work else { return Err(Failed::Final(Error::memory(messages::NO_MEMORY_TO_READ))) };
+            while !done.load(Ordering::Acquire) {
+                std::thread::park_timeout(LOOK);
+                if cancel.load(Ordering::Relaxed) != 0 {
+                    token.cancel();
+                }
+            }
+            work.join().and_then(|got| got).unwrap_or_else(|p| Err(Failed::Unread(panic_error(p).reason)))
+        });
+        let (f, bands) = got.map_err(|e| match e {
+            Failed::Final(e) => e,
+            Failed::Damaged { .. } => Error::damaged(messages::DAMAGED_PART),
+            Failed::Unread(said) => unreadable(vec![format!("flashraw: {said}")]),
+            Failed::Finished => unreadable(vec![format!("flashraw: {FINISHED}")]),
+        })?;
+        let px = pixels(&f)?;
+        if out.len() / 3 != px.len() / 4 {
+            return Err(Error::internal("the rows and the band differ in size"));
+        }
+        for (d, s) in out.chunks_exact_mut(3).zip(px.chunks_exact(4)) {
+            d.copy_from_slice(&s[..3]);
+        }
+        *self.lost.lock().unwrap_or_else(|p| p.into_inner()) = bands.damage();
+        *held = Some(bands);
+        Ok(())
+    }
+
+    pub(crate) fn warning(&self) -> Option<String> {
+        match *self.lost.lock().unwrap_or_else(|p| p.into_inner()) {
+            (_, true) => Some(messages::INCOMPLETE.to_string()),
+            (0, _) => None,
+            _ => Some(messages::DAMAGED_PART.to_string()),
+        }
+    }
+}
+
+/// What a RAW that needs too much memory (`why`) is shown by: its own rows, some at a
+/// time; else the development on one thread, which needs less; else the camera's preview.
+fn smaller(path: &Path, kind: Kind, file: &Path, budget: Budget, why: Error) -> Result<Planned, Error> {
+    if let Some(planned) = crate::big::plan(path, kind, budget, true)? {
+        return Ok(planned);
+    }
+    if budget.workers > 1 {
+        return plan(path, kind, Budget { workers: 1, ..budget })?.ok_or(why);
+    }
+    next_reader();
+    let Ok(data) = Mapped::open(file, budget.ram, "camera RAW") else { return Err(why) };
+    let size = |p: &RawPreview| p.width as u64 * p.height as u64;
+    let preview = preview_listed(&data)?.into_iter().chain(find_in(&data)).max_by_key(size).filter(worth_showing);
+    drop(data);
+    match preview.map(|p| Store::plan_preview(path, &p, budget)) {
+        Some(Ok((mut h, plan))) => {
+            h.kind = kind;
+            h.how = preview_how(&h);
+            h.note = Some(messages::RAW_TOO_BIG.to_string());
+            Ok((h, plan))
+        }
+        _ => Err(why),
+    }
+}
+
 /// The samples of a frame developed as RGBA8.
 fn pixels(f: &RawFrame) -> Result<&[u8], Error> {
     f.as_u8().ok_or_else(other_form)
@@ -652,21 +864,31 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<Pla
     if !wanted() || !is_raw_ext(&ext) {
         return Ok(None);
     }
-    let data = small::slurp(&header.file, budget, "camera RAW", false).map_err(|r| match r {
-        Refused::Error(e) => e,
-        other => unreadable(vec![words(other)]),
-    })?;
+    let data = match small::slurp(&header.file, budget, "camera RAW", false) {
+        Ok(data) => data,
+        Err(Refused::Error(e)) if e.kind == ErrorKind::TooBig && kind == Kind::Raw => {
+            return smaller(path, kind, &header.file, budget, e).map(Some);
+        }
+        Err(Refused::Error(e)) => return Err(e),
+        Err(other) => return Err(unreadable(vec![words(other)])),
+    };
     header.how = HOW.to_string();
     let never = AtomicI32::new(0);
     let failed = match look(&data, budget.workers) {
         Ok(look) => {
-            enough(&look, look.need, budget)?;
+            if let Err(e) = enough(&look, look.need, budget) {
+                if kind != Kind::Raw {
+                    return Err(e);
+                }
+                drop(data);
+                return smaller(path, kind, &header.file, budget, e).map(Some);
+            }
             if look.foreseen {
                 header.width = look.width;
                 header.height = look.height;
                 header.band_h = BAND;
                 let scratch = look.need;
-                let sensor = Sensor { data, path: header.path.clone(), ext, look, how: Mutex::new(None) };
+                let sensor = Sensor { data, path: header.path.clone(), ext, look, alone: budget.workers <= 1, how: Mutex::new(None) };
                 return Ok(Some((header, Plan::Whole { decode: Box::new(sensor), scratch })));
             }
             // (The finished rows are RGBA.)
@@ -704,7 +926,7 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<Pla
     for preview in [damaged, !damaged] {
         if preview {
             let found = match cut {
-                Some(whole) => preview_of_cut(&data, whole, budget),
+                Some(whole) => preview_of_cut(&data, whole, budget)?,
                 None => find_in(&data).filter(worth_showing),
             };
             match found.map(|p| Store::plan_preview(path, &p, budget)) {
@@ -794,6 +1016,13 @@ pub fn develop16(path: &Path, budget: Budget, cancel: &AtomicI32) -> Result<Deep
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Three samples a pixel, at 400 megapixels: only in a file that can hold them.
+    #[test]
+    fn a_large_file_may_hold_a_large_picture() {
+        assert_eq!(limits(4096).max_samples, Limits::default().max_samples);
+        assert!(limits(800 << 20).max_samples > 1_200_000_000);
+    }
 
     /// The plan covers what each file was seen to take: `decode`'s peak of
     /// committed memory without the frame, on 32 CPUs (2026-12-21).

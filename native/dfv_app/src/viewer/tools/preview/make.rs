@@ -152,6 +152,7 @@ const OFTEN: Duration = Duration::from_millis(30);
 fn make(win: Win, order: Order, shared: &Arc<Shared>) -> End {
     let Order { store, frame, colour, mut req, size, piece, choice } = order;
     let film = store.header().moves && anim::takes(req.fmt.key);
+    let of_film = if store.header().still_shown() { words::STILL_OF_FILM } else { words::FIRST_OF_FILM };
     let cancel = &shared.cancel;
     // (Not left to the engine: a cancel there also ends the load, which is the
     // window's.)
@@ -256,7 +257,7 @@ fn make(win: Win, order: Order, shared: &Arc<Shared>) -> End {
         let colour = converted.then_some(&*saved.colour);
         describe(&choice, size, piece.map(|_| (seen, whole)), &saved, &off, colour)
     };
-    let text = if film { words::FIRST_OF_FILM.to_string() + &text } else { text };
+    let text = if film { of_film.to_string() + &text } else { text };
     stop(cancel)?;
     Ok(Box::new(Look { choice, text, size: seen, views }))
 }

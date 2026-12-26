@@ -190,6 +190,25 @@ where
     });
 }
 
+/// `spread` on threads of its own instead of the pool's: for one who holds what a
+/// task of the pool may be waiting for (a thread that waits in `spread` takes on
+/// other tasks meanwhile, and would wait for itself).
+pub(crate) fn spread_apart(n: usize, workers: usize, f: &(dyn Fn(usize) + Sync)) {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        while let Some(i) = Some(next.fetch_add(1, Ordering::Relaxed)).filter(|&i| i < n) {
+            f(i);
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..workers.min(n) {
+            // (Without another thread this one does it all.)
+            let _ = dfv_core::api::room_for_a_helper().and_then(|()| std::thread::Builder::new().spawn_scoped(s, work));
+        }
+        work();
+    });
+}
+
 // -- When the memory runs out (P6-W5) -----------------------------------------------
 //
 // A small request that the system refuses is answered from what is held back
@@ -254,8 +273,12 @@ pub fn with_threads<T>(f: impl FnOnce() -> T) -> Option<T> {
 }
 
 /// The words of a panic, as an `Internal` error: a hostile file must not
-/// take the program down. (That of a pool without a thread: no memory.)
+/// take the program down. (That of a pool without a thread: no memory; and of
+/// jxr-native, which has no other word for it.)
 pub fn panic_error(panic: Box<dyn Any + Send>) -> Error {
+    if panic.is::<jxr_native::NoMemory>() {
+        return Error::memory(messages::NO_MEMORY_TO_READ);
+    }
     let what = panic
         .downcast_ref::<&str>()
         .map(|s| s.to_string())

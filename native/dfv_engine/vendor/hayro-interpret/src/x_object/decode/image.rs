@@ -161,6 +161,8 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
             .convert_in_place(&mut decoded)
             .is_none()
         {
+            // DFV CHANGE: whether there is memory.
+            hayro_syntax::dfv::room(hayro_syntax::dfv::bytes(self.ctx.width, self.ctx.height, 3));
             let mut output = vec![0; self.ctx.width as usize * self.ctx.height as usize * 3];
             self.ctx.color_space.convert(&decoded, &mut output)?;
             decoded = output;
@@ -248,25 +250,32 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
     fn decode_color_key_mask(&self) -> Option<LumaData> {
         let color_key_mask = self.color_key_mask.as_deref()?;
         let num_components = self.ctx.color_space.num_components() as usize;
-        let components = unpack_samples(
-            &self.ctx.decoded.data,
-            self.ctx.width,
-            self.ctx.height,
-            num_components,
-            self.ctx.bits_per_component,
-        )?;
-        let mut data = Vec::with_capacity(self.ctx.width as usize * self.ctx.height as usize);
+        // DFV CHANGE: samples of 8 bits are looked at as they are, not copied to 16-bit
+        // numbers first (twice the picture); and the memory is asked for.
+        let mut data = super::with_room(self.ctx.width as usize * self.ctx.height as usize);
+        let limits = color_key_mask.as_chunks::<2>().0;
+        let seen = |outside: bool| if outside { 255 } else { 0 };
+        let within = |component: u16, min_max: &[u16; 2]| component <= min_max[1] && component >= min_max[0];
 
-        for pixel in components.chunks_exact(num_components) {
-            let mut value = 0;
-
-            for (component, min_max) in pixel.iter().zip(color_key_mask.as_chunks::<2>().0) {
-                if *component > min_max[1] || *component < min_max[0] {
-                    value = 255;
-                }
+        if self.ctx.bits_per_component == 8 {
+            for pixel in self.ctx.decoded.data.chunks_exact(num_components) {
+                let mut both = pixel.iter().zip(limits);
+                hayro_syntax::dfv::more(&mut data, 1);
+                data.push(seen(both.any(|(c, m)| !within(u16::from(*c), m))));
             }
-
-            data.push(value);
+        } else {
+            let components = unpack_samples(
+                &self.ctx.decoded.data,
+                self.ctx.width,
+                self.ctx.height,
+                num_components,
+                self.ctx.bits_per_component,
+            )?;
+            for pixel in components.chunks_exact(num_components) {
+                let mut both = pixel.iter().zip(limits);
+                hayro_syntax::dfv::more(&mut data, 1);
+                data.push(seen(both.any(|(c, m)| !within(*c, m))));
+            }
         }
 
         let mut height = self.ctx.height;

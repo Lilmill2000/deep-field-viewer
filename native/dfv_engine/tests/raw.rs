@@ -268,6 +268,38 @@ fn blown_highlights_have_no_tint() {
     }
 }
 
+/// With less and less memory: the whole development, the same some rows at a time, and then
+/// the camera's preview, which says why it is one (P6-F20b).
+#[test]
+fn a_file_too_big_for_the_memory_comes_by_rows_or_as_its_preview() {
+    for name in ["photo.CR2", "google_pixel_7_pro.dng"] {
+        let Some(path) = sample(name) else { continue };
+        let whole = show(&path);
+        let (mut same, mut reduced, mut previews) = (0, 0, 0);
+        for mb in [30, 60, 90, 130, 180, 250, 350, 500, 700, 1000] {
+            let budget = Budget { ram: mb << 20, workers: 2 };
+            let store = Store::open_held(&path, budget).unwrap_or_else(|e| panic!("{name} in {mb} MB: {e:?}"));
+            if store.header().how != raw::HOW {
+                assert_eq!(store.header().note.as_deref(), Some(dfv_engine::messages::RAW_TOO_BIG), "{name} in {mb} MB");
+                assert!(store.header().how.starts_with("the camera's preview, "), "{name}: {}", store.header().how);
+                previews += 1;
+                continue;
+            }
+            let mut frame = store.frame().unwrap();
+            let outcome = store.load(&frame).unwrap_or_else(|e| panic!("{name} in {mb} MB: {e:?}"));
+            assert_eq!(outcome.warning, None, "{name} in {mb} MB");
+            if store.header().top == 0 {
+                assert!(frame.rows() == whole.rgb, "{name} in {mb} MB: other pixels");
+                same += 1;
+            } else {
+                reduced += 1;
+            }
+        }
+        println!("{name}: whole {same}, reduced {reduced}, previews {previews}");
+        assert!(same > 1 && previews > 1, "{name}: {same} {reduced} {previews}");
+    }
+}
+
 /// Cut short, and damaged half-way: the camera's own preview, marked.
 #[test]
 fn a_cut_or_damaged_file_shows_the_cameras_preview() {

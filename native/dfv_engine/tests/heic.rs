@@ -32,6 +32,8 @@ use std::path::PathBuf;
 use common::fixture;
 use dfv_engine::isobmff::{Heif, Property};
 #[cfg(windows)]
+use dfv_engine::small::heic_strips::heic_rows;
+#[cfg(windows)]
 use dfv_engine::small::heif::heic_own;
 use dfv_engine::small::heif::{heic_facts, HeicFacts};
 use dfv_engine::small::hevc_decoder::{roads, Format};
@@ -389,7 +391,21 @@ fn photo_heic_is_the_engines_own() {
     };
     let data = fs::read(&path).unwrap();
     let own = |data: &[u8], workers: usize| heic_own(data, workers, false).expect("the engine's own").unwrap();
+    // A few rows at a time (`big`): the same pixels, by both.
+    let by_rows = |data: &[u8], whole: &(usize, usize, Vec<u8>)| {
+        let rows = heic_rows(data, 3, 0, 200).expect("read by rows").unwrap();
+        assert!((rows.0, rows.1) == (whole.0, whole.1) && rows.2 == whole.2);
+    };
+    let by_windows = |data: &[u8], what: &str| {
+        let (w, h, rows) = heic_rows(data, 3, 2, 200).expect("read by rows").unwrap();
+        let whole = windows(data);
+        assert_eq!(w * h * 3, whole.len(), "{what}");
+        let off = rows.iter().zip(&whole).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(off == 0, "{what}: {off} levels off by Windows");
+    };
+    by_windows(&data, "photo.heic");
     let (w, h, px) = own(&data, 8);
+    by_rows(&data, &(w, h, px.clone()));
     assert_eq!((w, h), (5202, 3464));
     within_the_marks(&px, &windows(&data), "photo.heic");
     // The same pixels on any number of threads, and in a store's frame.
@@ -402,13 +418,30 @@ fn photo_heic_is_the_engines_own() {
     let grid = Heif::parse(&data).unwrap().primary.unwrap();
     let with = |props: &[Vec<u8>]| props.iter().fold(data.clone(), |d, p| add_property(&d, p, grid, true));
     let turned = own(&with(&[bx(b"irot", &[1])]), 8);
+    by_rows(&with(&[bx(b"irot", &[1])]), &turned);
+    let (turn, mirror) = (|n| bx(b"irot", &[n]), |axis| bx(b"imir", &[axis]));
+    for (k, props) in [
+        vec![turn(1)],
+        vec![turn(2)],
+        vec![turn(3), mirror(1)],
+        vec![mirror(0)],
+        vec![mirror(0), turn(1)],
+        vec![clap(5000, 2998)],
+        vec![clap(5002, 3000), turn(1)],
+        vec![clap(5000, 2998), turn(3), mirror(0)],
+    ].iter().enumerate() {
+        by_windows(&with(props), &format!("turned or cropped, {k}"));
+    }
     let quarter_px = quarter(&px, w);
     assert!((turned.0, turned.1) == (h, w) && turned.2 == quarter_px);
     let mirrored = own(&with(&[bx(b"irot", &[1]), bx(b"imir", &[0])]), 8);
     let flipped: Vec<u8> = quarter_px.chunks_exact(3 * h).rev().flatten().copied().collect();
     assert!((mirrored.0, mirrored.1) == (h, w) && mirrored.2 == flipped);
     let cropped = own(&with(&[clap(5002, 3000)]), 8);
-    let part: Vec<u8> = (232..3232).flat_map(|y| &px[(y * w + 100) * 3..(y * w + 5102) * 3]).copied().collect();
+    by_rows(&with(&[clap(5002, 3000)]), &cropped);
+    let part = |px: &[u8]| -> Vec<u8> { (232..3232).flat_map(|y| &px[(y * w + 100) * 3..(y * w + 5102) * 3]).copied().collect() };
+
+    let part = part(&px);
     assert!((cropped.0, cropped.1) == (5002, 3000) && cropped.2 == part);
     // Left to Windows' codec: a crop from an odd column, a mirror before a
     // turn, a curve that is not sRGB's without a profile, a matrix of none.

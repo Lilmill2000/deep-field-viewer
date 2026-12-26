@@ -1,7 +1,7 @@
 //! Pictures too big for the memory whose readers fill one whole frame
 //! (PHASE6_DESIGN 6.3, note of P6-F20a): QOI, TGA, the PNM family, PCX, DDS,
-//! Photoshop, OpenEXR, Radiance HDR, GIF, BMP, JPEG-LS, CMYK JPEG, WebP, JPEG XR and JPEG 2000, read a few
-//! rows at a time. So they are held reduced, saved and looked into as a big TIFF is
+//! Photoshop, OpenEXR, Radiance HDR, GIF, BMP, JPEG-LS, CMYK JPEG, WebP, JPEG XR, JPEG 2000, AVIF, HEIC,
+//! JPEG XL and camera RAW, read a few rows at a time. So they are held reduced, saved and looked into as a big TIFF is
 //! (`reduced`, `export::reduced`).
 //!
 //! What a kind gives is `Rows`: these rows of the picture, please. Most of them
@@ -17,14 +17,18 @@
 //!
 //! For another kind (F20b): a `Rows` of its own and a line in `find`.
 
+mod avif;
 mod cut;
 mod exr;
 mod gif;
+mod heif;
 mod inks;
 mod jls;
 mod jp2;
+mod jxl;
 mod jxr;
 mod packed;
+mod raw;
 mod webp;
 
 use std::cell::Cell;
@@ -32,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::budget::{Budget, LevelPlan};
+use crate::budget::{usable_cpus, Budget, LevelPlan};
 use crate::error::Error;
 use crate::jpeg::two_stage::Between;
 use crate::mapped::Mapped;
@@ -42,7 +46,7 @@ use crate::rich::More;
 use crate::small::{qoi, Refused};
 use crate::sink::upright_size;
 use crate::sniff::Kind;
-use crate::store::{Fill, Header, Order, Plan};
+use crate::store::{Beside, Fill, Header, Order, Plan};
 use crate::{BAND, RAM_SHARE};
 
 /// Where a file can be gone on with: all that a reader has to know of what lies
@@ -115,6 +119,11 @@ trait Rows: Send + Sync {
     fn warning(&self) -> Option<String> {
         None
     }
+
+    /// `Fill::opaque`.
+    fn opaque(&self) -> bool {
+        false
+    }
 }
 
 /// A file, to be looked at by the kind's `find`.
@@ -125,8 +134,12 @@ struct Source {
     ram: u64,
     /// The rows are wanted though the picture may fit.
     asked: bool,
-    /// The size that `holds` has said no to.
-    short: Cell<Option<(usize, usize)>>,
+    /// For who chooses by them what he takes.
+    threads: usize,
+    /// Why there is no picture, where the user is to be told that and nothing else.
+    no: Cell<Option<Error>>,
+    /// What `tiled` has said no to, in words.
+    refused: Cell<Option<String>>,
 }
 
 impl Source {
@@ -144,7 +157,7 @@ impl Source {
     #[inline(never)]
     fn holds(&self, width: usize, height: usize, most: usize) -> Option<()> {
         let holds = width as u128 * height as u128 * 2 <= self.data.len() as u128 * most as u128;
-        self.short.set((!holds).then_some((width, height)));
+        self.no.set((!holds).then(|| Error::damaged(messages::png_size_claim(width as u64, height as u64))));
         holds.then_some(())
     }
 
@@ -166,6 +179,44 @@ impl Source {
     }
 }
 
+impl Source {
+    /// `Found::bytes` for who takes `takes` in all for rows of which `unit` are decoded
+    /// together. None: more than `room` will find that can be spared, which goes by whole
+    /// bytes a pixel, and so must who chooses among several ways.
+    fn each(&self, (width, height): (usize, usize), unit: usize, takes: u128) -> Option<usize> {
+        let bytes = takes.div_ceil((unit.min(height) * width) as u128).max(1) as usize;
+        self.room(width, height, unit, bytes).map(|_| bytes)
+    }
+}
+
+/// The rows that a picture made of tiles is asked for at a time.
+const UNIT: usize = 64;
+
+/// What a picture made of tiles is to hold, of `holds(slack)`: with as many rows of
+/// tiles more (`Kept::turn_over`) as the threads are apart, if that takes little,
+/// or none. None: it is more than there is room for beside the picture held.
+/// `kind` and whether it is in one piece: for the words of that.
+#[inline(never)]
+fn tiled(from: &Source, size: (usize, usize), (kind, one): (&str, bool), holds: &mut dyn FnMut(usize) -> u128) -> Option<u64> {
+    // A tile may be named again and again, and a file of 160 KB claim 17 gigapixels, which
+    // would take minutes. (16,384 pixels a byte are more than any sound file of ours has.)
+    if size.0 as u128 * size.1 as u128 > 1 << 30 {
+        from.holds(size.0, size.1, 1 << 15)?;
+    }
+    let mut levels = LevelPlan::new(size.0 as u32, size.1 as u32, from.ram, false);
+    // (Asked for though it may fit: it isn't held then, or was before.)
+    levels.top = levels.top.max(1).min(levels.deepest);
+    let room = from.ram as u128 / 8;
+    let slack = [4, 1].into_iter().find(|&slack| holds(slack) <= room).unwrap_or(0);
+    let holds = holds(slack);
+    if levels.beside(from.ram, holds) {
+        return Some(holds as u64);
+    }
+    let need = levels.held_bytes() + holds + levels.width as u128 * BAND as u128 * 6;
+    from.refused.set(Some(messages::pieces_too_big(kind, size.0 as u64, size.1 as u64, one, need as f64, from.ram as f64 * 0.9)));
+    None
+}
+
 /// What a kind's `find` found.
 struct Found {
     width: usize,
@@ -181,6 +232,8 @@ struct Found {
     bits: u8,
     grey: bool,
     alpha: bool,
+    /// `Header`'s: these are the rows of its first frame.
+    moves: bool,
     /// `Header::left_out`.
     more: Option<More>,
     icc: Option<Vec<u8>>,
@@ -188,13 +241,14 @@ struct Found {
     /// `Header`'s; the size and the rows are as stored.
     turn: u8,
     ppi: Option<f64>,
+    apart: Option<Beside>,
 }
 
 impl Found {
     /// A picture that is stored upright, in colours of 8 bits.
     #[inline(never)]
     fn new((width, height): (usize, usize), order: Order, start: At, bytes: usize, rows: Box<dyn Rows>, how: &str) -> Found {
-        Found { width, height, order, start, unit: 1, bytes, rows, bits: 8, grey: false, alpha: false, more: None, icc: None, how: how.into(), turn: 1, ppi: None }
+        Found { width, height, order, start, unit: 1, bytes, rows, bits: 8, grey: false, alpha: false, more: None, icc: None, how: how.into(), turn: 1, ppi: None, moves: false, apart: None }
     }
 }
 
@@ -209,10 +263,10 @@ fn left_out(alpha: bool, bits: u8) -> Option<More> {
 }
 
 /// The kinds read here.
-const KINDS: [Kind; 17] = [
+const KINDS: [Kind; 21] = [
     Kind::Pnm, Kind::Pam, Kind::Pfm, Kind::Bmp, Kind::Dds, Kind::Psd, Kind::Tga, Kind::Pcx, Kind::Rgbe, Kind::Qoi,
     Kind::Exr, Kind::Gif, Kind::JpegLs, Kind::Jpeg, Kind::Webp, Kind::JpegXr,
-    Kind::Jpeg2k,
+    Kind::Jpeg2k, Kind::Avif, Kind::Heif, Kind::JpegXl, Kind::Raw,
 ];
 
 fn find(kind: Kind, from: &Source) -> Option<Found> {
@@ -234,6 +288,10 @@ fn find(kind: Kind, from: &Source) -> Option<Found> {
         Kind::Webp => webp::find(from),
         Kind::JpegXr => jxr::find(from),
         Kind::Jpeg2k => jp2::find(from),
+        Kind::Avif => avif::find(from),
+        Kind::Heif => heif::find(from),
+        Kind::JpegXl => jxl::find(from),
+        Kind::Raw => raw::find(from),
         _ => None,
     }
 }
@@ -248,26 +306,31 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget, asked: bool) -> Resu
     let mut header = Header::new(path, kind);
     // A file too short for a picture that doesn't fit isn't opened twice to see that.
     // (One that packs better than 512 to 1 comes here when its own reader has said
-    // TooBig.)
-    if !asked && std::fs::metadata(&header.file).map_or(0, |m| m.len()).saturating_mul(512) < budget.ram / 4 {
+    // TooBig. AVIF and HEIC make even areas smaller than that.)
+    let most = if matches!(kind, Kind::Avif | Kind::Heif) { 1 << 13 } else { 512 };
+    if !asked && std::fs::metadata(&header.file).map_or(0, |m| m.len()).saturating_mul(most) < budget.ram / 4 {
         return Ok(None);
     }
     let Ok(data) = Mapped::open(&header.file, budget.ram, "picture") else { return Ok(None) };
     let len = data.len();
-    let from = Source { file: header.file.clone(), data: Arc::new(data), ram: budget.ram, asked, short: Cell::new(None) };
+    let from = Source { file: header.file.clone(), data: Arc::new(data), ram: budget.ram, asked, threads: usable_cpus().unwrap_or(1), no: Cell::new(None), refused: Cell::new(None) };
     // (Its look at a few rows is no look at what the whole picture takes.)
     let found = crate::how::go_on(None, || find(kind, &from));
-    if let Some((w, h)) = from.short.get() {
-        return Err(Error::damaged(messages::png_size_claim(w as u64, h as u64)));
+    if let Some(why) = from.no.take() {
+        return Err(why);
     }
-    let Some(found) = found else { return Ok(None) };
-    let Found { width, height, order, start, unit, bytes, rows, bits, grey, alpha, more, icc, how, turn, ppi } = found;
+    let Some(found) = found else {
+        // (Not asked for its rows, its ordinary reader is tried first.)
+        return from.refused.take().filter(|_| asked).map_or(Ok(None), |why| Err(Error::too_big(why).final_()));
+    };
+    let Found { width, height, order, start, unit, bytes, rows, bits, grey, alpha, more, icc, how, turn, ppi, moves, apart } = found;
     let Some((band, piece, scratch)) = from.room(width, height, unit, bytes) else { return Ok(None) };
     (header.width, header.height) = upright_size(turn, width as u32, height as u32);
     (header.bits, header.grey, header.icc, header.how) = (bits, grey, icc, how);
     // (Its rows come on white, and a save says so: `Header::more` stays empty.)
     header.left_out = more;
     (header.turn, header.ppi, header.alpha) = (turn, ppi, alpha);
+    (header.moves, header.apart) = (moves, apart);
     header.band_h = band as u32;
     let marks = Marks(len, Arc::new(Mutex::new(vec![start])));
     let fill = Big { rows, order, width, height, band, piece, marks, front: Mutex::new(()) };
@@ -430,7 +493,7 @@ impl Fill for Big {
 
     fn workers(&self, cap: usize) -> usize {
         // (Another band first would have the decoder begin again.)
-        if self.rows.alone() && !self.rows.marked() { 1 } else { cap }
+        if self.rows.alone() && (!self.rows.marked() || self.rows.dear()) { 1 } else { cap }
     }
 
     fn unit(&self, band_h: u32) -> u32 {
@@ -452,6 +515,10 @@ impl Fill for Big {
 
     fn warning(&self) -> Option<String> {
         self.rows.warning()
+    }
+
+    fn opaque(&self) -> bool {
+        self.rows.opaque()
     }
 
     fn marks(&self) -> Option<Marks> {

@@ -14,6 +14,9 @@ use vello_cpu::{Image, ImageSource, Mask, PixelMetadata, Pixmap, peniko};
 // Hermite has no negative weights, so resampled premultiplied color never exceeds alpha.
 pub(super) const RESAMPLING_FUNCTION: ResamplingFunction = ResamplingFunction::Hermite;
 
+/// DFV CHANGE: the clear pixels at each side of an image in a Type 3 letter (`draw_image`).
+const PADDING: f64 = 2.0;
+
 #[derive(Clone, Copy)]
 enum ImagePixelFormat {
     Luma,
@@ -111,8 +114,8 @@ impl Renderer<'_> {
         self.ctx.set_transform(image_transform);
     }
 
-    fn draw_image(&mut self, image_data: impl Into<RenderImageData>, alpha_data: Option<LumaData>) {
-        let image_data = image_data.into();
+    // DFV CHANGE: not `impl Into<RenderImageData>`: one of it in the program, not two.
+    fn draw_image(&mut self, image_data: RenderImageData, alpha_data: Option<LumaData>) {
         let cur_transform = *self.ctx.transform();
         let mut additional_transform = Affine::IDENTITY;
 
@@ -416,6 +419,18 @@ impl Renderer<'_> {
             .fill_rect(&Rect::new(0.0, 0.0, width as f64, height as f64));
     }
 
+    /// DFV CHANGE: before an image of that many pixels is drawn: what lies under it is told of, and
+    /// the context made ready. In a letter it has clear pixels around it (`PADDING`), and its
+    /// edge runs out into them: enlarged, that is many pixels of the page.
+    fn begin_image(&mut self, props: &ImageDrawProps<'_>, transform: Affine, (width, height): (u32, u32)) {
+        let around = if self.in_type3_glyph { PADDING } else { 0.0 };
+        let drawn = Rect::new(0.0, 0.0, f64::from(width), f64::from(height)).inflate(around, around);
+        self.before_vello(Some(transform.transform_rect_bbox(drawn).inflate(4.0, 4.0)));
+        self.apply_image_props(props);
+        self.ctx.set_paint_transform(Affine::IDENTITY);
+        self.ctx.set_aliasing_threshold(Some(1));
+    }
+
     pub(super) fn draw_pdf_image<'a>(
         &mut self,
         image: hayro_interpret::Image<'a, '_>,
@@ -426,11 +441,8 @@ impl Renderer<'_> {
             return;
         }
 
-        self.apply_image_props(&props);
+        // DFV CHANGE: its size is only known once it is decoded (`begin_image`).
         let mut transform = props.transform;
-        self.ctx.set_paint_transform(Affine::IDENTITY);
-        self.ctx.set_aliasing_threshold(Some(1));
-
         let (x, y) = x_y_advances(&transform);
         let target_width = (x.length() * image.width() as f64).ceil() as u32;
         let target_height = (y.length() * image.height() as f64).ceil() as u32;
@@ -443,6 +455,7 @@ impl Renderer<'_> {
                             stencil.scale_factors.0 as f64,
                             stencil.scale_factors.1 as f64,
                         );
+                        self.begin_image(&props, transform, (stencil.width, stencil.height));
 
                         match paint {
                             Paint::Color(c) => {
@@ -506,7 +519,7 @@ impl Renderer<'_> {
                                     let mut sub_renderer = Renderer::new(&mut ctx, self.global);
                                     let mut sub_pix = Pixmap::new(width, height);
                                     sub_renderer.ctx.set_transform(transform);
-                                    sub_renderer.draw_image(rgb_bytes, Some(stencil));
+                                    sub_renderer.draw_image(rgb_bytes.into(), Some(stencil));
                                     sub_renderer.ctx.flush();
                                     let mut resources = vello_cpu::Resources::default();
                                     sub_renderer.ctx.render(&mut sub_pix, &mut resources);
@@ -522,7 +535,7 @@ impl Renderer<'_> {
                                 );
                                 self.ctx.set_transform(transform);
 
-                                let clip_path = self.set_paint(paint, || stencil_rect, false);
+                                let clip_path = self.set_paint(paint, &|| stencil_rect, false);
                                 if let Some(clip_path) = clip_path.as_ref() {
                                     self.push_clip_path_inner(clip_path, FillRule::NonZero);
                                 }
@@ -543,8 +556,9 @@ impl Renderer<'_> {
                     |image, alpha| {
                         let (sx, sy) = image.scale_factors();
                         transform *= Affine::scale_non_uniform(sx as f64, sy as f64);
+                        self.begin_image(&props, transform, (image.width(), image.height()));
                         self.ctx.set_transform(transform);
-                        self.draw_image(image, alpha);
+                        self.draw_image(image.into(), alpha);
                     },
                     Some((target_width, target_height)),
                 );

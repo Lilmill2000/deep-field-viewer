@@ -23,6 +23,7 @@
 
 pub(crate) mod frames;
 mod rich;
+pub(crate) mod rows;
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -34,14 +35,14 @@ use std::sync::{Arc, Mutex};
 use crate::budget::Budget;
 use crate::clib::jxl::{self as lib, *};
 use crate::colour::nclx::{self, Curve, Light};
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
 use crate::mapped::Mapped;
 use crate::messages;
 use crate::rare::tone::{self, Array, Tone, Values};
 use crate::rich::Got;
 use crate::small::{fits_room, slurp, Refused};
-use crate::store::{Header, Opaque, Plan, RowsDone, Whole};
-use crate::{BAND, PAGE};
+use crate::store::{holding, Header, Opaque, Plan, RowsDone, Whole};
+use crate::{BAND, PAGE, RAM_SHARE};
 
 pub(crate) mod samples;
 
@@ -60,7 +61,20 @@ pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan),
     header.moves = frames > 1;
     // The frame is all that this reader holds itself: libjxl's own memory is
     // counted while it works (`Memory`).
-    fits_room(head.width as usize, head.height as usize, 3, budget, NAME).map_err(refused)?;
+    if let Err(r) = fits_room(head.width as usize, head.height as usize, 3, budget, NAME) {
+        // (One that can't come by its rows takes far more than the frame.)
+        return Err(if rows::ByRows::never(&Arc::new(data), &head, budget.ram) { head.unpacked(budget.ram).final_() } else { refused(r) });
+    }
+    // (It may, for one with loss: 4 bytes a pixel, most of them for what lies along the
+    // edges of its groups. Where they don't fit beside the picture it comes by its rows,
+    // whose groups hold those of two rows of them alone.)
+    let whole = head.width as u64 * head.height as u64 * 7;
+    if holding() && whole as f64 > budget.ram as f64 * RAM_SHARE {
+        // (No room on the disk for that: whole it may do.)
+        if let Ok(Some(planned)) = crate::big::plan(&header.path, header.kind, budget, true) {
+            return Ok(planned);
+        }
+    }
     header.width = head.width;
     header.height = head.height;
     header.bits = head.shown_bits;
@@ -201,6 +215,19 @@ impl Head {
             moves: info.have_animation != 0,
             animation: info.animation,
         })
+    }
+
+    /// What a very large picture that can't come by its rows (`rows.rs`) takes, the frame too:
+    /// libjxl holds each of its samples as 4 bytes, and once more as it puts them together.
+    /// (Measured at 80 megapixels: 19 bytes a pixel in three channels, 33 in four.)
+    fn unpacked_takes(&self) -> u64 {
+        let channels = if self.grey { 1 } else { 3 } + self.alpha as u64;
+        (u64::from(self.width) * u64::from(self.height)).saturating_mul(channels * 7 + 3)
+    }
+
+    /// The refusal that says so.
+    fn unpacked(&self, spare: u64) -> Error {
+        Error::too_big(messages::unpacked_whole(self.width.into(), self.height.into(), self.unpacked_takes() as f64, spare as f64))
     }
 
     /// `to_rgb8`'s settings. The alpha is divided out by libjxl where the
@@ -392,6 +419,11 @@ impl<'a> Decoder<'a> {
         if (info.xsize, info.ysize) != (head.width, head.height) {
             return Err(Failed::Said("the file has changed since it was opened".to_string()));
         }
+        self.colours(head)
+    }
+
+    /// `begin` from the size on.
+    fn colours(&self, head: &Head) -> Result<(), Failed> {
         self.expect(DEC_COLOR_ENCODING)?;
         if let Some(ask) = &head.ask {
             // SAFETY: a live decoder. A libjxl that won't gives the colours the
@@ -406,6 +438,16 @@ impl<'a> Decoder<'a> {
     /// # Safety
     /// As `JxlWhole::decode`.
     unsafe fn image(&self, head: &Head, taker: &Taker) -> Result<(), Failed> {
+        // SAFETY: the caller's word.
+        unsafe { self.to(head, taker)? };
+        self.expect(DEC_FULL_IMAGE)
+    }
+
+    /// Up to the next picture, which is to go to `taker`.
+    ///
+    /// # Safety
+    /// As `JxlWhole::decode`.
+    unsafe fn to(&self, head: &Head, taker: &Taker) -> Result<(), Failed> {
         self.expect(DEC_NEED_IMAGE_OUT_BUFFER)?;
         let format = lib::PixelFormat { num_channels: taker.channels as u32, data_type: taker.sample.data_type(), endianness: 0, align: 0 };
         // SAFETY: a live decoder; what the taker uses outlives the call, and its
@@ -425,7 +467,7 @@ impl<'a> Decoder<'a> {
                 }
             }
         }
-        self.expect(DEC_FULL_IMAGE)
+        Ok(())
     }
 
     fn basic_info(&self) -> Result<BasicInfo, Failed> {
@@ -674,6 +716,9 @@ pub(crate) struct Workers<'a> {
     pub(crate) cancel: &'a AtomicI32,
     /// Told of every value done, on whichever thread it was.
     pub(crate) done: Option<&'a (dyn Fn() + Sync)>,
+    /// On threads of its own, not the pool's: whoever holds something that the pool's
+    /// threads may be waiting for can't wait for them.
+    pub(crate) own: bool,
 }
 
 impl Workers<'_> {
@@ -691,8 +736,9 @@ unsafe extern "C" fn on_the_pool(user: *mut c_void, opaque: *mut c_void, init: R
     unsafe {
         let workers = &*(user as *const Workers);
         let count = (end.saturating_sub(start)) as usize;
-        let lease = (workers.most.min(count) > 1).then(|| dfv_core::api::pool_if(workers.most.min(count) - 1)).flatten();
+        let lease = (workers.most.min(count) > 1 && !workers.own).then(|| dfv_core::api::pool_if(workers.most.min(count) - 1)).flatten();
         let helpers = lease.as_ref().map_or(0, |l| l.free().min(workers.most.min(count) - 1));
+        let helpers = if workers.own { workers.most.min(count).saturating_sub(1) } else { helpers };
         let status = init(opaque, helpers + 1);
         if status != 0 {
             return status;
@@ -717,6 +763,14 @@ unsafe extern "C" fn on_the_pool(user: *mut c_void, opaque: *mut c_void, init: R
                 for thread in 1..=helpers {
                     let work = &work;
                     s.spawn(move |_| work(thread));
+                }
+                work(0);
+            }),
+            None if helpers > 0 => std::thread::scope(|s| {
+                for thread in 1..=helpers {
+                    let work = &work;
+                    // (One that can't be had is done without.)
+                    let _ = std::thread::Builder::new().spawn_scoped(s, move || work(thread));
                 }
                 work(0);
             }),
@@ -780,6 +834,8 @@ struct Canvas<'a, const PX: usize> {
     out: *mut u8,
     width: usize,
     height: usize,
+    /// The row of the picture that is its first.
+    top: usize,
     sample: Sample,
     channels: usize,
     inks: &'a [Ink; 2],
@@ -799,6 +855,7 @@ impl<'a, const PX: usize> Canvas<'a, PX> {
             out: out.as_mut_ptr(),
             width,
             height,
+            top: 0,
             sample: head.sample,
             channels: if head.grey { 1 } else { 3 } + head.alpha as usize,
             inks,
@@ -809,9 +866,15 @@ impl<'a, const PX: usize> Canvas<'a, PX> {
         }
     }
 
+    /// One for some rows at a time (`rows.rs`), which are given to it later. It says
+    /// nothing of its bands.
+    fn strip(head: &Head, inks: &'a [Ink; 2]) -> Canvas<'a, PX> {
+        Canvas { left: Vec::new(), height: 0, ..Canvas::new(head, inks, &mut [], &NoRows) }
+    }
+
     /// `count` pixels of row `y` have landed.
     fn landed(&self, y: usize, count: usize) {
-        if self.left[y / BAND as usize].fetch_sub(count, Ordering::AcqRel) != count {
+        if self.left.get(y / BAND as usize).is_none_or(|left| left.fetch_sub(count, Ordering::AcqRel) != count) {
             return;
         }
         let mut done = self.done.lock().unwrap_or_else(|p| p.into_inner());
@@ -839,6 +902,7 @@ unsafe extern "C" fn canvas_run<const PX: usize>(run: *mut c_void, _thread: usiz
     // and none lies outside it (looked at here once more).
     unsafe {
         let canvas = &*(run as *const Canvas<PX>);
+        let y = y.wrapping_sub(canvas.top);
         if y >= canvas.height || x >= canvas.width || count > canvas.width - x {
             return;
         }
@@ -956,7 +1020,7 @@ impl Whole for JxlWhole {
         let canvas = Canvas::<3>::new(&self.head, &inks, out, rows);
         let taker = Taker { channels: canvas.channels, sample: self.head.sample, run: canvas_run::<3>, user: &canvas as *const Canvas<3> as *mut c_void };
         // SAFETY: the canvas outlives the call, and its callback is safe on any thread.
-        unsafe { self.decode(&taker, left, cancel, workers)? };
+        unsafe { self.decode(&taker, left, cancel, workers) }.map_err(|e| self.named(e))?;
         if !canvas.through.load(Ordering::Relaxed) {
             self.opaque.tell();
         }
@@ -971,13 +1035,22 @@ impl Whole for JxlWhole {
 impl JxlWhole {
     /// The bytes libjxl may take for a picture that takes `frame` as 8-bit
     /// RGB, beside the `held` ones it is decoded into: what is free, and in any
-    /// case what a sound one asks for, though it is more. A lossless one takes
-    /// 12 to 16 bytes a pixel that it hardly writes to, which Windows then never
-    /// provides: held against the free memory, pictures that open well were
-    /// refused. (Measured, on 28 threads: up to 5.3 times the frame and 110 MB.)
+    /// case what a sound one asks for, though it is more: what is free may be much
+    /// less than what there can be, and pictures that open well were refused.
+    /// (Measured, on 28 threads: up to 5.3 times the frame and 110 MB, before
+    /// libjxl stopped taking the planes of a picture whose groups stand alone;
+    /// 11 times for one laid over others, with an opacity.)
     fn left(&self, frame: usize, held: usize) -> usize {
         let asks = frame.saturating_mul(12).saturating_add(256 << 20);
         (self.ram as usize).saturating_sub(held).max(asks)
+    }
+
+    /// No memory, with how much it takes where that is more than there is.
+    fn named(&self, e: Error) -> Error {
+        if e.kind != ErrorKind::Memory || self.head.unpacked_takes() <= self.ram {
+            return e;
+        }
+        self.head.unpacked(self.ram)
     }
 
     /// The file's first frame to `taker`, with `left` bytes for libjxl.
@@ -985,7 +1058,7 @@ impl JxlWhole {
     /// # Safety
     /// `taker`'s callback may be called on any thread, with its `user`.
     unsafe fn decode(&self, taker: &Taker, left: usize, cancel: &AtomicI32, workers: usize) -> Result<(), Error> {
-        let workers = Workers { most: workers, cancel, done: None };
+        let workers = Workers { most: workers, cancel, done: None, own: false };
         // SAFETY: the caller's word.
         let got = with_memory(left, |memory| unsafe { decode(&self.data, &self.head, taker, memory, &workers) });
         if cancel.load(Ordering::Acquire) != 0 {
@@ -1014,7 +1087,6 @@ const _: () = assert!(SIZE_ROOM >= size_of::<usize>());
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::ErrorKind;
 
     #[link(name = "dfv_probe_jxl", kind = "static")]
     unsafe extern "C" {
@@ -1035,7 +1107,7 @@ mod tests {
         assert_eq!(says(1000, &|_| ()), ErrorKind::Unreadable);
         // Its own `new` threw std::bad_alloc.
         let never = AtomicI32::new(0);
-        let runner = Workers { most: 2, cancel: &never, done: None };
+        let runner = Workers { most: 2, cancel: &never, done: None, own: false };
         // SAFETY: the runner and the number outlive the call.
         let throw = |_: &Arc<Memory>| assert_eq!(unsafe { dfv_probe_jxl_throws(&runner.runner(), 0, &mut 0) }, -1);
         assert_eq!(says(1000, &throw), ErrorKind::Memory);

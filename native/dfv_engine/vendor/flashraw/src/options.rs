@@ -570,6 +570,8 @@ pub struct DecodeOptions {
     /// return at once. Each decode needs its own token, or several decodes can share one to
     /// stop together. Default: none, which costs nothing.
     pub cancel: Option<CancelToken>,
+    /// DFV CHANGE: the samples to develop `region` from (`crate::bands`), in its sensor's orientation.
+    pub(crate) held: Option<std::sync::Arc<crate::bands::Held>>,
 }
 
 impl DecodeOptions {
@@ -634,6 +636,7 @@ impl DecodeOptions {
             output_profile: None,
             camera_profile: None,
             cancel: None,
+            held: None,
         }
     }
 

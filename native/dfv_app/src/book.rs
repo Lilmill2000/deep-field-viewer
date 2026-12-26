@@ -157,7 +157,7 @@ fn save(
     let (at, warnings) = (Mutex::new((0, false)), Mutex::new(Vec::new()));
     let refused = |i, opened| *lock(&at) = (i, opened);
     let written = |i: usize, store: &dfv_engine::Store, broken: Option<Lost>| {
-        let said = store.status().warning().or_else(|| store.header().moves.then(|| words::ONE_FRAME.into()));
+        let said = store.status().warning().or_else(|| store.header().moves.then(|| words::one_of_film(store.header()).into()));
         let said = said.map(|w| (w, false)).into_iter().chain(broken.map(|lost| (lost.words(), true)));
         lock(&warnings).extend(said.map(|(w, broken)| (pictures[i].path.clone(), w, broken)));
         let mut line = lock(line);

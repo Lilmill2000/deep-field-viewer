@@ -88,7 +88,7 @@ fn save_piece(store: &Store, frame: &Frame, req: &Request, piece: Option<Crop>, 
     let go = |store: &Store, whole: &Whole, copy: bool| {
         let h = store.header();
         let s = steps(h, req, out, req.ram, None)?;
-        let mut job = Job::new(store, req, out, &s, cancel);
+        let mut job = Job::new(store, req, out, &s, cancel)?;
         job.phases.road = match whole {
             Whole::Held(_) => Road::Memory,
             Whole::Rows(_) => Road::Parts,
@@ -177,7 +177,8 @@ fn save_piece(store: &Store, frame: &Frame, req: &Request, piece: Option<Crop>, 
 fn whole_rich(store: &Store, frame: Option<&Frame>, req: &Request, piece: Crop, saved: &Saved, out: &Path, cancel: &AtomicI32) -> f64 {
     let Ok(s) = steps(store.header(), req, out, req.ram, None) else { return saved.bytes as f64 };
     // (With the details, as they are in this file.)
-    let once = once(&Job::new(store, req, out, &s, cancel));
+    let Ok(job) = Job::new(store, req, out, &s, cancel) else { return saved.bytes as f64 };
+    let once = once(&job);
     let (all, some) = (s.out_w as f64 * s.out_h as f64, piece.2 as f64 * piece.3 as f64);
     let each = (saved.bytes as f64 - once).max(1.0) / some;
     let more = || {

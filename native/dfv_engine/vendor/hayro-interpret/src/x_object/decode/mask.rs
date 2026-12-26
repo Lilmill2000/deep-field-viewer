@@ -85,7 +85,7 @@ fn decode_mask_data(mut ctx: DecodeContext<'_>, invert: bool) -> Option<(Vec<u8>
         )?;
 
         let source_max = 2.0_f32.powi(ctx.bits_per_component as i32) - 1.0;
-        let mut decoded = Vec::with_capacity(components.len());
+        let mut decoded = super::with_room(components.len()); // DFV CHANGE
 
         for pixel in components.chunks(num_components) {
             for (component, (decode_min, decode_max)) in pixel.iter().zip(&ctx.decode_arr) {

@@ -1337,7 +1337,8 @@ vello_cpu 0.4.0
   https://github.com/linebender/vello
   Licence: MIT, chosen from: Apache-2.0 OR MIT
   Texts: [122] LICENSE-MIT
-  Its source files also name: 2025 the Vello Authors and the Parley Authors.
+  Changed for this program: the changes are listed in
+    native/dfv_engine/vendor/vello_cpu/Cargo.toml.
 
 weezl 0.1.12
   https://github.com/image-rs/weezl

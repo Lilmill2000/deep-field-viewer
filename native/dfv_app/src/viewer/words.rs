@@ -67,7 +67,7 @@ pub fn converted_note(profile: &str) -> String {
 }
 
 /// The note for a file with pages (new).
-pub const PAGE_KEYS: &str = "  \u{b7}  Ctrl+PgUp / PgDn other pages";
+pub const PAGE_KEYS: &str = concat!("  \u{b7}  ", ctrl!(), "+PgUp / PgDn other pages");
 
 /// 2091: the status line after a load that failed part-way.
 pub fn read_failed_line(name: &str) -> String {
@@ -177,8 +177,8 @@ pub const TOOLBAR: [Tool; 12] = [
 /// The arrows beside "Page 2 of 5", in the status bar and in the full-screen bar (new).
 /// Their numbers follow the toolbar's.
 pub const PAGE_TURNS: [Tool; 2] = [
-    button("\u{25c0}", "Previous page of this file (Ctrl+PgUp; the first: Ctrl+Home)", &["Ctrl+PgUp", "Shift+PgUp"], Act::PageBack),
-    button("\u{25b6}", "Next page of this file (Ctrl+PgDn; the last: Ctrl+End)", &["Ctrl+PgDn", "Shift+PgDn"], Act::PageOn),
+    button("\u{25c0}", concat!("Previous page of this file (", ctrl!(), "+PgUp; the first: ", ctrl!(), "+Home)"), &[concat!(ctrl!(), "+PgUp"), "Shift+PgUp"], Act::PageBack),
+    button("\u{25b6}", concat!("Next page of this file (", ctrl!(), "+PgDn; the last: ", ctrl!(), "+End)"), &[concat!(ctrl!(), "+PgDn"), "Shift+PgDn"], Act::PageOn),
 ];
 
 /// Item `i` of the toolbar, or after its last one those of `PAGE_TURNS`.
@@ -321,6 +321,33 @@ mod tests {
         for (z, py) in [(0.125, "12"), (0.135, "14"), (0.005, "0"), (0.015, "2"), (1.0 / 3.0, "33"), (0.025, "2"), (0.0001, "0")] {
             assert_eq!(zoom_label(Some(z)), format!("  {py}%  "), "{z}");
         }
+    }
+
+    /// Ctrl is Command on a Mac: what names the key does so by `ctrl!()`, in every
+    /// text of the viewer.
+    #[test]
+    fn no_text_says_ctrl_on_a_mac() {
+        fn look(dir: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if path.is_dir() && name != "tests" {
+                    look(&path, found);
+                } else if name.ends_with(".rs") && !name.ends_with("tests.rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let shipped = text.split("#[cfg(test)]\nmod tests {").next().unwrap();
+                    let lines = shipped.lines().filter(|l| !l.trim_start().starts_with("//"));
+                    let code = lines.map(|l| l.split(" // ").next().unwrap());
+                    found.extend(code.filter(|l| l.contains("Ctrl+") && !l.contains("assert")).map(|l| format!("{name}: {}", l.trim())));
+                }
+            }
+        }
+        let mut found = Vec::new();
+        look(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/viewer"), &mut found);
+        assert!(found.is_empty(), "{found:#?}");
+        let key = if cfg!(target_os = "macos") { "Command" } else { "Ctrl" };
+        assert_eq!(PAGE_KEYS, format!("  \u{b7}  {key}+PgUp / PgDn other pages"));
+        assert_eq!(PAGE_TURNS.map(|t| t.keys[0].split('+').next().unwrap()), [key; 2]);
     }
 
     #[test]

@@ -260,12 +260,10 @@ impl Frame {
     /// Whether a frame in a file still holds what it did; if not, the picture
     /// made of it is to be thrown away. In a scratch file (`spill`) a page may
     /// not reach the disk (it filled up after all, or is failing): a Memory
-    /// error. (Windows ends the program there.) The picture's own file (a view)
-    /// may be cut short. (Windows lets nobody do that.)
-    pub(crate) fn kept(&self) -> Result<(), Error> {
-        #[cfg(not(windows))]
+    /// error. The picture's own file (a view) may be cut short, or its drive go.
+    pub fn kept(&self) -> Result<(), Error> {
         if crate::sys::broken(self.as_ptr()) {
-            return Err(if self.spill { Error::memory(messages::NO_MEMORY_TO_READ) } else { Error::damaged(messages::DAMAGED_PART) });
+            return Err(if self.spill { Error::memory(messages::NO_MEMORY_TO_READ) } else { crate::mapped::lost_error() });
         }
         Ok(())
     }

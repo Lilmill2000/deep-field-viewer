@@ -37,18 +37,20 @@ use hayro_interpret::Device;
 use hayro_interpret::FillRule;
 use hayro_interpret::InterpreterCache;
 use hayro_interpret::InterpreterSettings;
-use hayro_interpret::font::{GlyphRun, HintingCache};
+use hayro_interpret::font::GlyphRun;
 use hayro_interpret::hayro_syntax::Pdf;
 use hayro_interpret::hayro_syntax::page::Page;
 use hayro_interpret::util::{RectExt, TransformExt};
 use hayro_interpret::{BlendMode, Context, DrawMode, DrawProps, ImageDrawProps, SoftMask};
 use hayro_interpret::{ClipPath, interpret_page};
-use kurbo::{Affine, BezPath, Rect};
+use kurbo::{Affine, BezPath, Rect, Shape};
 use pic_scale::Scaler;
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::ops::RangeInclusive;
 use std::rc::Rc;
+
+pub use plain::Plain;
 
 pub use hayro_interpret;
 pub use hayro_interpret::hayro_syntax;
@@ -67,6 +69,7 @@ mod image;
 mod mask;
 mod paint;
 mod path;
+mod plain;
 mod tiling;
 
 type OutlineCache = FxHashMap<(u128, u32), Option<Rc<BezPath>>>;
@@ -75,7 +78,6 @@ pub(crate) struct GlobalState {
     level: Level,
     outline_cache: Rc<RefCell<OutlineCache>>,
     glyph_cache: Rc<RefCell<GlyphCache>>,
-    hinting_cache: HintingCache,
     scaler: Scaler,
     force_image_interpolation: bool,
     aliasing_threshold: Option<u8>,
@@ -89,7 +91,6 @@ impl GlobalState {
             level: Level::new(),
             outline_cache: cache.outline_cache.clone(),
             glyph_cache: cache.glyph_cache.clone(),
-            hinting_cache: cache.hinting_cache.clone(),
             scaler: Scaler::new(image::RESAMPLING_FUNCTION),
             force_image_interpolation: settings.force_image_interpolation,
             aliasing_threshold: settings.aliasing_threshold,
@@ -105,6 +106,11 @@ pub(crate) struct Renderer<'a> {
     pub(crate) inside_pattern: bool,
     pub(crate) soft_mask_cache: FxHashMap<u128, Mask>,
     pub(crate) in_type3_glyph: bool,
+    // DFV CHANGE, for `plain.rs`: what is written down, if this is the page itself; the clips
+    // there are, and in how many groups what is drawn now is.
+    pub(crate) plain: Option<Plain>,
+    pub(crate) clips: Vec<plain::Clip>,
+    pub(crate) groups: u32,
 }
 
 impl<'r> Renderer<'r> {
@@ -115,6 +121,9 @@ impl<'r> Renderer<'r> {
             inside_pattern: false,
             soft_mask_cache: FxHashMap::default(),
             in_type3_glyph: false,
+            plain: None,
+            clips: Vec::new(),
+            groups: 0,
         }
     }
 
@@ -143,6 +152,20 @@ impl<'r> Renderer<'r> {
         self.ctx
             .set_blend_mode(convert_blend_mode(props.blend_mode));
     }
+}
+
+/// DFV CHANGE: what a shape within `bbox` may colour, with a line's corners. A line thinner than
+/// a pixel is drawn as wide as one (`set_stroke_properties`), and its corners are as long.
+fn drawn_box(bbox: Rect, transform: Affine, draw_mode: &DrawMode) -> Rect {
+    let wide = match draw_mode {
+        DrawMode::Stroke(stroke) | DrawMode::FillAndStroke(_, stroke) => {
+            let pixel = f64::from(path::max_factor(&transform)).recip();
+            let width = f64::from(stroke.line_width.abs()).max(if pixel.is_finite() { pixel } else { 0.0 });
+            width / 2.0 * f64::from(stroke.miter_limit).max(std::f64::consts::SQRT_2)
+        }
+        _ => 0.0,
+    };
+    transform.transform_rect_bbox(bbox.abs().inflate(wide, wide)).inflate(8.0, 8.0)
 }
 
 /// DFV CHANGE: before one more shape is put into the scene, which keeps it until the page
@@ -186,6 +209,8 @@ impl<'a, 'r> Device<'a> for Renderer<'r> {
         _: bool,
     ) {
         one_more(0); // DFV CHANGE
+        self.before_group(None); // DFV CHANGE
+        self.groups += 1; // DFV CHANGE
         Self::push_transparency_group(self, opacity, mask, blend_mode);
     }
 
@@ -194,17 +219,33 @@ impl<'a, 'r> Device<'a> for Renderer<'r> {
     }
 
     fn pop_transparency_group(&mut self) {
+        self.groups = self.groups.saturating_sub(1); // DFV CHANGE
         Self::pop_transparency_group(self);
     }
 
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, draw_mode: &DrawMode) {
         // DFV CHANGE
-        self.one_more_in(path.elements().len(), props.transform.transform_rect_bbox(path.control_box()));
+        let bbox = path.control_box();
+        self.one_more_in(path.elements().len(), props.transform.transform_rect_bbox(bbox));
+        if matches!(draw_mode, DrawMode::Stroke(stroke) if self.plain_line(path, false, &props, stroke)) {
+            return;
+        }
+        self.before_vello(Some(drawn_box(bbox, props.transform, draw_mode)));
         Self::draw_path(self, path, props, draw_mode);
     }
 
     fn draw_rect(&mut self, rect: &Rect, props: DrawProps<'a>, draw_mode: &DrawMode) {
-        self.one_more_in(0, props.transform.transform_rect_bbox(*rect)); // DFV CHANGE
+        // DFV CHANGE
+        self.one_more_in(0, props.transform.transform_rect_bbox(*rect));
+        let plain = match draw_mode {
+            DrawMode::Fill(_) => self.plain_rect(rect, &props),
+            DrawMode::Stroke(stroke) => self.plain_line(&rect.to_path(0.1), true, &props, stroke),
+            _ => false,
+        };
+        if plain {
+            return;
+        }
+        self.before_vello(Some(drawn_box(*rect, props.transform, draw_mode)));
         Self::draw_rect(self, rect, props, draw_mode);
     }
 
@@ -225,7 +266,6 @@ pub struct RenderCache<'a> {
     pub(crate) interpreter_cache: InterpreterCache<'a>,
     pub(crate) outline_cache: Rc<RefCell<OutlineCache>>,
     pub(crate) glyph_cache: Rc<RefCell<GlyphCache>>,
-    pub(crate) hinting_cache: HintingCache,
 }
 
 impl<'a> RenderCache<'a> {
@@ -240,7 +280,6 @@ impl<'a> RenderCache<'a> {
             interpreter_cache: InterpreterCache::new(),
             outline_cache: Rc::new(RefCell::new(FxHashMap::default())),
             glyph_cache: Rc::new(RefCell::new(GlyphCache::default())),
-            hinting_cache: HintingCache::new(),
         }
     }
 }
@@ -314,6 +353,7 @@ pub fn render<'a>(
         render_settings,
         &mut ctx,
         transform,
+        None,
     );
     ctx.flush();
 
@@ -330,7 +370,8 @@ pub fn render<'a>(
 }
 
 /// Render a page into the given [`RenderContext`] with the given transform.
-// DFV CHANGE: the page needn't live as long as the cache does.
+// DFV CHANGE: the page needn't live as long as the cache does; and what is plain on it isn't
+// put into the context but given back, to be drawn on top of that (`Plain::draw`).
 pub fn render_into<'a>(
     page: &Page<'a>,
     cache: &RenderCache<'a>,
@@ -338,7 +379,8 @@ pub fn render_into<'a>(
     render_settings: &RenderSettings,
     ctx: &mut RenderContext,
     transform: Affine,
-) {
+    plain: Option<Plain>,
+) -> Option<Plain> {
     let target = Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64);
     let mut state = Context::new(
         transform,
@@ -354,6 +396,7 @@ pub fn render_into<'a>(
 
     let global = GlobalState::new(cache, render_settings);
     let mut device = Renderer::new(ctx, &global);
+    device.plain = plain;
     let crop_box = page.intersected_crop_box().to_kurbo();
     let [a, b, c, d, _, _] = transform.as_coeffs();
     let axis_aligned = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
@@ -363,15 +406,23 @@ pub fn render_into<'a>(
     let clip_crop_box = !axis_aligned || !mapped_crop_box.contains_rect(target);
 
     if clip_crop_box {
-        device.ctx.set_transform(transform);
-        device.ctx.push_clip_rect(&crop_box);
+        // DFV CHANGE: a clip as any other.
+        if axis_aligned {
+            Renderer::push_clip_rect(&mut device, &transform.transform_rect_bbox(crop_box));
+        } else {
+            let path = transform * crop_box.to_path(0.1);
+            Renderer::push_clip_path(&mut device, &ClipPath { path, fill: FillRule::NonZero });
+        }
     }
 
     interpret_page(page, &mut state, &mut device);
 
     if clip_crop_box {
-        device.pop_clip();
+        Renderer::pop_clip(&mut device);
     }
+    let mut plain = device.plain;
+    plain.iter_mut().for_each(Plain::made);
+    plain
 }
 
 #[doc(hidden)]

@@ -63,6 +63,7 @@ use crate::error::{Error, ErrorKind};
 use crate::mapped::Mapped;
 use crate::messages;
 use crate::paths;
+use crate::room;
 use crate::rich::read::{blank, upright};
 use crate::rich::{Got, More, Picture, Samples};
 use crate::sniff::Kind;
@@ -623,7 +624,7 @@ fn first_look(data: &[u8], d: &Demuxed) -> (u8, Option<Vec<u8>>, bool) {
 
 /// `_plan_vips` for a WebP: the header from the demuxer, the pixels at load.
 pub(crate) fn plan_webp(path: &Path, budget: Budget) -> Result<Option<(Header, Plan)>, Error> {
-    let data = Mapped::open(path, budget.ram, "WebP").map_err(|e| match e.kind {
+    let data = Mapped::open_later(path, budget.ram, "WebP").map_err(|e| match e.kind {
         ErrorKind::TooBig | ErrorKind::Memory => e.final_(),
         _ => e,
     })?;
@@ -915,8 +916,8 @@ struct Slot {
     tv: *mut u8,
     /// 0: not touched yet; 1: being faulted in; 2: ready.
     state: AtomicU8,
-    /// What the pointers point into (dropped with the slot).
-    _own: (Vec<MbInfo>, Vec<i16>, Vec<u8>),
+    /// What the planes' pointers point into (dropped with the slot); in a `Ring` nothing.
+    _own: Vec<u8>,
 }
 
 // SAFETY: the buffers are only reached through the pointers, under the rules
@@ -925,10 +926,6 @@ unsafe impl Send for Slot {}
 unsafe impl Sync for Slot {}
 
 impl Slot {
-    fn new(g: &Geo) -> Slot {
-        Slot::of(g, vec![MbInfo::default(); g.mb_w], vec![0i16; g.mb_w * MB_COEFFS], vec![0u8; Slot::bytes(g)])
-    }
-
     /// The planes and the unfiltered bottom samples.
     fn bytes(g: &Geo) -> usize {
         16 * g.yw + 2 * 8 * g.cw + g.yw + 4 + 2 * g.cw
@@ -936,26 +933,33 @@ impl Slot {
 
     /// One of planes only: nothing may be parsed into it.
     fn planes(g: &Geo) -> Result<Slot, Error> {
-        Ok(Slot::of(g, Vec::new(), Vec::new(), anim::zeroed(Slot::bytes(g))?))
+        Ok(Slot::own(g, anim::zeroed(Slot::bytes(g))?))
     }
 
     /// Another one of the same planes.
     fn copy(&self, g: &Geo) -> Result<Slot, Error> {
         let mut bytes = anim::room(Slot::bytes(g))?;
-        bytes.extend_from_slice(&self._own.2);
-        Ok(Slot::of(g, Vec::new(), Vec::new(), bytes))
+        bytes.extend_from_slice(&self._own);
+        Ok(Slot::own(g, bytes))
     }
 
-    fn of(g: &Geo, mut mbs: Vec<MbInfo>, mut coeffs: Vec<i16>, mut bytes: Vec<u8>) -> Slot {
+    fn own(g: &Geo, mut bytes: Vec<u8>) -> Slot {
+        // SAFETY: `bytes` long, and the slot's own.
+        let slot = unsafe { Slot::at(g, std::ptr::dangling_mut(), std::ptr::dangling_mut(), bytes.as_mut_ptr()) };
+        Slot { _own: bytes, ..slot }
+    }
+
+    /// # Safety
+    /// At `b` are `Slot::bytes`, for as long as the slot is used.
+    unsafe fn at(g: &Geo, mbs: *mut MbInfo, coeffs: *mut i16, b: *mut u8) -> Slot {
         let (ny, nc, nty) = (16 * g.yw, 8 * g.cw, g.yw + 4);
-        let b = bytes.as_mut_ptr();
-        // SAFETY: offsets inside `bytes`.
+        // SAFETY: offsets inside of those.
         let (y, u, v, ty, tu, tv) = unsafe {
             (b, b.add(ny), b.add(ny + nc), b.add(ny + 2 * nc), b.add(ny + 2 * nc + nty), b.add(ny + 2 * nc + nty + g.cw))
         };
         Slot {
-            mbs: mbs.as_mut_ptr(),
-            coeffs: coeffs.as_mut_ptr(),
+            mbs,
+            coeffs,
             y,
             u,
             v,
@@ -963,7 +967,7 @@ impl Slot {
             tu,
             tv,
             state: AtomicU8::new(0),
-            _own: (mbs, coeffs, bytes),
+            _own: Vec::new(),
         }
     }
 
@@ -1062,6 +1066,28 @@ impl Slot {
             _ => self.tv,
         };
         std::slice::from_raw_parts(base.add(c), n)
+    }
+}
+
+/// Slots of rows that are parsed. What they point into is asked for in one piece each, not
+/// slot by slot: of a wide picture a slot has 400 KB of coefficients and 200 of planes, too
+/// little to be told "no" and, sixteen times, more than is held back (P6-W5c).
+struct Ring {
+    slots: Vec<Slot>,
+    /// What the slots point into.
+    _own: (Vec<MbInfo>, Vec<i16>, Vec<u8>),
+}
+
+impl Ring {
+    fn new(g: &Geo, n: usize) -> Result<Ring, Error> {
+        let (coeffs, planes) = (g.mb_w * MB_COEFFS, Slot::bytes(g));
+        let mut own = (Vec::new(), room::filled::<i16>(n * coeffs)?, room::filled::<u8>(n * planes)?);
+        room::more(&mut own.0, n * g.mb_w)?;
+        own.0.resize(n * g.mb_w, MbInfo::default());
+        let (m, c, p) = (own.0.as_mut_ptr(), own.1.as_mut_ptr(), own.2.as_mut_ptr());
+        // SAFETY: slot k's part of each; the ring keeps them.
+        let slot = |k| unsafe { Slot::at(g, m.add(k * g.mb_w), c.add(k * coeffs), p.add(k * planes)) };
+        Ok(Ring { slots: (0..n).map(slot).collect(), _own: own })
     }
 }
 
@@ -1264,7 +1290,7 @@ struct State {
 struct Shared<'a> {
     g: Geo,
     filter: Filter,
-    ring: Vec<Slot>,
+    ring: Ring,
     m: Mutex<State>,
     cv: Condvar,
     /// Per row, its macroblocks through stage two.
@@ -1282,7 +1308,7 @@ struct Shared<'a> {
 
 impl Shared<'_> {
     fn slot(&self, row: usize) -> &Slot {
-        &self.ring[row % self.ring.len()]
+        &self.ring.slots[row % self.ring.slots.len()]
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -1397,7 +1423,7 @@ impl Shared<'_> {
 
     /// Whether slot of row `r` is free for stage one.
     fn free_for(&self, s: &State, r: usize) -> bool {
-        let n = self.ring.len();
+        let n = self.ring.slots.len();
         r < n || s.rgb_upto >= r + 2 - n
     }
 
@@ -1420,8 +1446,21 @@ impl Shared<'_> {
         }
     }
 
-    /// A pool helper: rows until none is left.
+    /// Wakes whoever waits, to look at the stop flag: that is set from elsewhere, without
+    /// a word here. (Behind the lock: one that has just looked waits by now.)
+    fn wake(&self) {
+        drop(self.lock());
+        self.cv.notify_all();
+    }
+
+    /// A pool helper: rows until none is left, or the decode stops. (Then the row that the
+    /// loading thread waits for may never come: it waited for ever, P6-W5c.)
     fn helper(&self) {
+        self.rows();
+        self.wake();
+    }
+
+    fn rows(&self) {
         let mut w = None;
         while let Some(y) = self.claim(false) {
             let w = w.get_or_insert_with(|| Work::new(&self.g));
@@ -1466,7 +1505,7 @@ impl Shared<'_> {
                 return Ok(());
             }
             // Nothing to do here until a row's colour frees a slot.
-            if next < g.mb_h && !self.free_for(&s, next) && s.claimed == s.parsed {
+            if next < g.mb_h && !self.free_for(&s, next) && s.claimed == s.parsed && !self.stopping() {
                 s = self.cv.wait(s).unwrap_or_else(|p| p.into_inner());
             }
             drop(s);
@@ -1508,12 +1547,20 @@ fn decode_vp8_into(
     if g.w == 0 || g.h == 0 || out.len() != g.h * stride || alpha.is_some_and(|a| a.len() < g.w * g.h) {
         return Err(cant_read());
     }
-    let helpers = workers.saturating_sub(1).min(HELPERS).min(g.mb_h.saturating_sub(1));
-    let nslots = if helpers == 0 { SLOTS_ALONE } else { SLOTS }.min(g.mb_h);
+    let mut helpers = workers.saturating_sub(1).min(HELPERS).min(g.mb_h.saturating_sub(1));
+    let slots = |helpers: usize| Ring::new(&g, if helpers == 0 { SLOTS_ALONE } else { SLOTS }.min(g.mb_h));
+    let ring = match slots(helpers) {
+        Err(_) if helpers > 0 => {
+            // (This thread alone does with a fifth of it.)
+            helpers = 0;
+            slots(0)?
+        }
+        ring => ring?,
+    };
     let shared = Shared {
         g,
         filter: parser.filter,
-        ring: (0..nslots).map(|_| Slot::new(&g)).collect(),
+        ring,
         m: Mutex::new(State { parsed: 0, claimed: 0, rgb: vec![false; g.mb_h], rgb_upto: 0, failed: None }),
         cv: Condvar::new(),
         progress: (0..g.mb_h).map(|_| AtomicUsize::new(0)).collect(),
@@ -1548,7 +1595,7 @@ fn decode_vp8_into(
                 std::hint::black_box(sum);
             });
             // The slots stage one has not reached yet, faulted in.
-            for slot in sh.ring.iter().skip(1) {
+            for slot in sh.ring.slots.iter().skip(1) {
                 s.spawn(move |_| {
                     if slot.state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Acquire).is_ok() {
                         // SAFETY: state 1 is ours.
@@ -1562,7 +1609,7 @@ fn decode_vp8_into(
             }
             lead(&mut Work::new(&g));
             // Stage one is done (or stopped): wake the helpers waiting on it.
-            sh.cv.notify_all();
+            sh.wake();
         });
     }
     let s = shared.m.into_inner().unwrap_or_else(|p| p.into_inner());
@@ -1621,7 +1668,8 @@ impl Parsed {
 /// before (`parse_all`; its coefficients are used up), into `out` (RGB).
 pub fn stage_two_alone(p: &mut Parsed, out: &mut [u8]) {
     let g = p.g;
-    let ring: Vec<Slot> = (0..3).map(|_| Slot::new(&g)).collect();
+    let Ok(own) = Ring::new(&g, 3) else { return };
+    let ring = &own.slots;
     let mut w = Work::new(&g);
     let mut chunks: Vec<Option<&mut [u8]>> = out.chunks_mut(16 * g.w * 3).map(Some).collect();
     for y in 0..g.mb_h {
@@ -2233,6 +2281,54 @@ mod tests {
         let mut out = vec![0u8; usize::from(p.width) * usize::from(p.height) * 3];
         let e = decode_vp8(&data, &mut out, None, &AtomicI32::new(1), 4, &|_| {}).unwrap_err();
         assert_eq!(e.kind, ErrorKind::Cancelled);
+    }
+
+    /// Stopped at any moment (by a cancel, or as memory ran out), a decode ends: with more
+    /// rows than there are slots, and with fewer.
+    #[test]
+    fn a_decode_stopped_at_any_moment_ends() {
+        let (tell, told) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        let runs = std::thread::spawn(move || {
+            for name in ["webp_lossy.webp", "webp_vp8_level0.webp"] {
+                let data = vp8_payload(&fixture(name));
+                let p = Parser::new(&data).unwrap();
+                let mut out = vec![0u8; usize::from(p.width) * usize::from(p.height) * 3];
+                let mut whole = Duration::MAX;
+                for _ in 0..20 {
+                    let t = std::time::Instant::now();
+                    decode_vp8(&data, &mut out, None, &AtomicI32::new(0), 5, &|_| {}).unwrap();
+                    whole = whole.min(t.elapsed());
+                }
+                let mut stopped = 0;
+                for i in 0..3000u32 {
+                    let (cancel, go, ready) = (AtomicI32::new(0), AtomicBool::new(false), AtomicBool::new(false));
+                    std::thread::scope(|s| {
+                        s.spawn(|| {
+                            ready.store(true, Ordering::Release);
+                            while !go.load(Ordering::Acquire) {}
+                            let t = std::time::Instant::now();
+                            while t.elapsed() < whole * (i % 100) / 80 {}
+                            cancel.store(2, Ordering::Relaxed);
+                        });
+                        while !ready.load(Ordering::Acquire) {}
+                        go.store(true, Ordering::Release);
+                        stopped += decode_vp8(&data, &mut out, None, &cancel, 5, &|_| {}).is_err() as usize;
+                    });
+                    tell.send((name, i)).unwrap();
+                }
+                assert!(stopped > 300, "{name}: only {stopped} were stopped");
+            }
+        });
+        let mut last = None;
+        loop {
+            match told.recv_timeout(Duration::from_secs(30)) {
+                Ok(at) => last = Some(at),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("it waits for ever after {last:?}, {:?}", started.elapsed()),
+                Err(_) => break,
+            }
+        }
+        runs.join().unwrap();
     }
 
     /// Lossless frames decoded in one go and row by row are the same.

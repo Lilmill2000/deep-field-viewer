@@ -69,7 +69,7 @@ use super::ui::access::{Asked, Parts};
 
 // The tests have a window that only writes down what it is asked.
 #[cfg(test)]
-pub use null::{ask, come_first, give_way, loaded_modules, may_go_away, preload, wants, Paint, Win};
+pub use null::{ask, come_first, give_way, loaded_modules, preload, wants, Paint, Win};
 #[cfg(test)]
 #[allow(unused_imports)] // (until V10)
 pub use null::{dirs, open_in_viewer, open_with_default, reveal};
@@ -84,13 +84,7 @@ pub use win::dirs;
 #[cfg(all(windows, not(test)))]
 pub use wants::wants;
 #[cfg(all(windows, not(test)))]
-pub use win::{come_first, give_way, loaded_modules, may_go_away, preload, Paint, Win};
-
-/// (What is lost of a mapped file reads as zeros there: `dfv_engine::mapped`.)
-#[cfg(all(unix, not(test)))]
-pub fn may_go_away(_: &std::path::Path) -> bool {
-    false
-}
+pub use win::{come_first, give_way, loaded_modules, preload, Paint, Win};
 
 /// The colours and the size of the text that the user has set for all programs. (On
 /// Linux and macOS R7b asks for them.)

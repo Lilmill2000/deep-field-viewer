@@ -123,13 +123,20 @@ fn the_page_shown_is_previewed() {
 fn it_says_how_many_are_saved() {
     let rig = rig("said");
     std::fs::write(rig.dir.join("film.gif"), film()).unwrap();
+    // (A PNG whose still picture is none of its frames.)
+    let apart = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/fixtures/moving_default.png");
+    std::fs::copy(apart, rig.dir.join("apart.png")).expect("dfv_engine/tests/fixtures/make.py makes it");
     rig.c();
     turn(&rig, Key::PageDown, 2);
     let save = |name: &str, want: &str| {
         let before = rig.panel(|p| p.now.loses.clone());
         assert!(before.starts_with(want), "{before}");
         let as_convert = options(&rig).0;
-        let file = if name.starts_with("page") { "scan.tif" } else { "film.gif" };
+        let file = match &name[..1] {
+            "p" => "scan.tif",
+            "f" => "film.gif",
+            _ => "apart.png",
+        };
         let page = if file == "scan.tif" { " --page 2" } else { "" };
         // The button, and "Save as" with the format's own settings.
         for save_as in [false, true] {
@@ -163,6 +170,53 @@ fn it_says_how_many_are_saved() {
         rig.until("the preview", |t| t.previewer.second().is_some() && !t.previewer.state().busy);
         let says = rig.tool(|t| t.previewer.text());
         assert_eq!(says.starts_with(words::FIRST_OF_FILM), all, "{key}: {says}");
+    }
+    rig.v.app(|a| a.open_path(rig.dir.join("apart.png"), crate::viewer::opener::Trigger::Open));
+    rig.until_there();
+    rig.format("bmp");
+    let line = save("a.bmp", "Only the still picture beside the animation is saved.");
+    assert!(line.ends_with("  \u{b7}  only the still picture"), "{line}");
+    rig.format("gif");
+    rig.click(id::PREVIEW);
+    rig.until("the preview", |t| t.previewer.second().is_some() && !t.previewer.state().busy);
+    let says = rig.tool(|t| t.previewer.text());
+    assert!(says.starts_with("This is the still picture beside the animation; the saved file has the animation's frames instead.  "), "{says}");
+    rig.has(&["apart.png", "film.gif", "scan.tif"]);
+    rig.end();
+}
+
+/// "Save as" asks about the quality first: its box says so too, and nothing that the file
+/// then belies.
+#[test]
+fn the_box_says_how_many_are_saved() {
+    let rig = rig("box");
+    std::fs::write(rig.dir.join("film.gif"), film()).unwrap();
+    turn(&rig, Key::PageDown, 2);
+    let save = |name: &str, key: &str| {
+        let filter = offered().iter().position(|f| f.key == key).unwrap();
+        rig.answer(Answer::File { path: rig.dir.join(name), filter });
+        assert!(rig.key(Key::Char('s'), CTRL));
+        let says = rig.tool(|t| t.saver.box_words());
+        rig.press(super::super::options::id::SAVE);
+        rig.wait();
+        let made = std::fs::read(rig.dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}, {}", rig.line()));
+        std::fs::remove_file(rig.dir.join(name)).unwrap();
+        (says, made)
+    };
+    let (says, made) = save("out.pdf", "pdf");
+    let pages = made.windows(12).filter(|w| w == b"/Type /Page ").count();
+    assert_eq!(pages, 1);
+    assert!(says[0].ends_with("\nOnly this page (2 of 3) is saved."), "{says:?}");
+    assert!(says.iter().any(|w| w == "At the size and PPI chosen."), "{says:?}");
+    rig.v.app(|a| a.open_path(rig.dir.join("film.gif"), crate::viewer::opener::Trigger::Open));
+    rig.until_there();
+    for (name, key, want) in [
+        ("f.webp", "webp", "\nAll frames of the animation are saved."),
+        ("f.jpg", "jpeg", "\nOnly the animation's first frame is saved."),
+    ] {
+        let (says, made) = save(name, key);
+        assert!(says[0].ends_with(want), "{says:?}");
+        assert_eq!(made.windows(4).filter(|w| w == b"ANMF").count(), if key == "webp" { 3 } else { 0 }, "{name}");
     }
     rig.has(&["film.gif", "scan.tif"]);
     rig.end();

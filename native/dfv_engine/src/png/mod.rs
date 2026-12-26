@@ -281,7 +281,7 @@ pub(crate) fn plan_png_slabs(path: &Path, kind: Kind, budget: Budget) -> Result<
         return Ok(None);
     }
     let mut header = Header::new(path, Kind::Png);
-    let data = Arc::new(Mapped::open(&header.file, budget.ram, "PNG")?);
+    let data = Arc::new(Mapped::open_later(&header.file, budget.ram, "PNG")?);
     let Some(info) = read_png_slabs(&data)? else { return Ok(None) };
     if info.rows_per % BAND != 0 || info.rows_per > 4096 {
         return Ok(None);
@@ -516,7 +516,7 @@ pub(crate) fn plan_any_png(path: &Path, kind: Kind, budget: Budget) -> Result<Op
         return Ok(None);
     }
     let mut header = Header::new(path, kind);
-    let mut data = Arc::new(Mapped::open(&header.file, budget.ram, if kind == Kind::Apng { "APNG" } else { "PNG" })?);
+    let mut data = Arc::new(Mapped::open_later(&header.file, budget.ram, if kind == Kind::Apng { "APNG" } else { "PNG" })?);
     let reader = if kind == Kind::Apng { apng::reader(&data) } else { apng::Reader::Libvips { cut: false } };
     let drop = match &reader {
         apng::Reader::Imagecodecs { drop } | apng::Reader::Pillow { drop, .. } => drop.clone(),

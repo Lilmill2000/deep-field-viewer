@@ -211,6 +211,9 @@ pub fn instead(layout: Layout) -> *mut u8 {
             return ptr;
         }
         let waited = from.elapsed().as_secs();
+        if waits() {
+            continue;
+        }
         if waited >= 8 || waited >= 2 && stopping() < 2 {
             return null_mut();
         }
@@ -249,13 +252,19 @@ pub(super) fn at_once(layout: Layout) -> *mut u8 {
 
 /// The answer to a large request that was refused: that it is, while nobody asks
 /// `Unasked`. Else it may be of theirs: all work is stopped and `again` asked for
-/// half a second, as what the others give back comes soon.
+/// half a second, as what the others give back comes soon. On a thread that `Waits`
+/// it is asked for until it is there.
 #[cold]
 #[inline(never)]
 pub(super) fn refused(again: impl Fn() -> *mut u8) -> *mut u8 {
     TIMES.fetch_add(1, AcqRel);
-    for i in 0..500 {
-        if UNASKED.load(Acquire) == 0 {
+    let own = own();
+    if own.is_some_and(|i| MAY_BE_REFUSED[i].load(Relaxed)) {
+        return null_mut();
+    }
+    let waits = own.is_some();
+    for i in 0usize.. {
+        if !waits && (i == 500 || UNASKED.load(Acquire) == 0) {
             break;
         }
         let ptr = again();
@@ -265,7 +274,7 @@ pub(super) fn refused(again: impl Fn() -> *mut u8) -> *mut u8 {
         if i == 0 {
             stop_all(usize::MAX);
         }
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        std::thread::sleep(std::time::Duration::from_millis(if i < 500 { 1 } else { 10 }));
     }
     null_mut()
 }
@@ -287,6 +296,66 @@ impl Unasked {
 impl Drop for Unasked {
     fn drop(&mut self) {
         UNASKED.fetch_sub(1, AcqRel);
+    }
+}
+
+/// The stack that a thread which `Waits` has to have.
+pub const WAITS_STACK: usize = 32 << 20;
+
+/// Where on the stacks of the threads that `Waits` that is; 0: of none.
+static WAITING: [AtomicUsize; 32] = [const { AtomicUsize::new(0) }; 32];
+/// Whether the thread at that place asks in a way that can be told "no" now.
+static MAY_BE_REFUSED: [AtomicBool; 32] = [const { AtomicBool::new(false) }; 32];
+
+/// A thread, for as long as it has this, that nobody ever waits for without looking
+/// whether to stop, and that holds no lock which others want: when it is refused memory it
+/// stops all work, as `instead`, and then waits for as long as it takes. It is never what
+/// ends the program (P6-W5c: hayro's, whose requests can't all be asked for beforehand).
+/// The last net only: what fills the memory may be its own, and then it waits for ever and
+/// keeps that. So its lists that grow ask in a way that can be refused (`may_be_refused`).
+pub struct Waits(usize);
+
+impl Waits {
+    /// To be called near the top of a stack of `WAITS_STACK`. (Of the 33rd at once it isn't known.)
+    pub fn begin() -> Waits {
+        let here = here();
+        let free = |of: &AtomicUsize| of.compare_exchange(0, here, AcqRel, Relaxed).is_ok();
+        WAITING.iter().any(free);
+        Waits(here)
+    }
+}
+
+impl Drop for Waits {
+    fn drop(&mut self) {
+        WAITING.iter().any(|of| of.compare_exchange(self.0, 0, AcqRel, Relaxed).is_ok());
+    }
+}
+
+/// Where the stack is now.
+#[inline(never)]
+fn here() -> usize {
+    let at = 0u8;
+    std::hint::black_box(&raw const at) as usize
+}
+
+/// Whether this thread `Waits`: no thread's own memory is asked, as that may be made by this
+/// very request.
+fn waits() -> bool {
+    own().is_some()
+}
+
+/// Its place in `WAITING`.
+fn own() -> Option<usize> {
+    let here = here();
+    // (Not down to its last bytes: `begin` was called some way from the top.)
+    WAITING.iter().position(|of| of.load(Acquire).checked_sub(here).is_some_and(|below| below < WAITS_STACK - (64 << 10)))
+}
+
+/// Told true by a thread that `Waits` before a large request that can be refused
+/// (`try_reserve`), false after it: that one is answered at once, and stops nobody.
+pub fn may_be_refused(yes: bool) {
+    if let Some(own) = own() {
+        MAY_BE_REFUSED[own].store(yes, Relaxed);
     }
 }
 
@@ -441,7 +510,7 @@ mod tests {
         std::os::windows::process::CommandExt::creation_flags(&mut run, 0x0800_0000); // CREATE_NO_WINDOW
         let out = run.args(["--ignored", "sys::spare::tests::"]).output().unwrap();
         let said = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success() && said.contains(" 3 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && said.contains(" 4 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
     }
 
     #[test]
@@ -500,6 +569,37 @@ mod tests {
         assert!(!super::refused(again).is_null() && tries.get() == 3 && times() > before);
         drop(unasked);
         assert!(!holds(&raw const refused as *const u8));
+    }
+
+    #[test]
+    #[ignore = "stops all work: in_a_process_of_their_own runs it"]
+    fn a_thread_that_waits_is_never_told_no() {
+        let _alone = ALONE.lock().unwrap_or_else(|p| p.into_inner());
+        let asked = |waits: bool| {
+            let tries = std::cell::Cell::new(0);
+            let again = || {
+                tries.set(tries.get() + 1);
+                if tries.get() == 520 { std::ptr::dangling_mut() } else { null_mut() }
+            };
+            let _waits = waits.then(Waits::begin);
+            // (Deep down its stack too.)
+            let deep = std::hint::black_box([0u8; 1 << 20]);
+            (!super::refused(again).is_null(), tries.get(), deep[7]).0
+        };
+        std::thread::Builder::new().stack_size(WAITS_STACK).spawn(move || assert!(!asked(false) && asked(true) && !asked(false))).unwrap().join().unwrap();
+        // The others beside it are told as before.
+        let (tell, told) = std::sync::mpsc::channel();
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let one = std::thread::Builder::new().stack_size(WAITS_STACK).spawn(move || {
+            let _waits = Waits::begin();
+            tell.send(waits()).unwrap();
+            let _ = ended.recv();
+        });
+        assert!(told.recv().unwrap() && !waits());
+        assert!(!std::thread::spawn(waits).join().unwrap());
+        drop(end);
+        one.unwrap().join().unwrap();
+        assert!(WAITING.iter().all(|of| of.load(Acquire) == 0));
     }
 
     #[test]

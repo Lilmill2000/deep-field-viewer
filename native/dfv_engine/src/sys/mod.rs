@@ -9,6 +9,8 @@ pub mod spare;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
+pub mod views;
+#[cfg(windows)]
 mod windows;
 
 #[cfg(unix)]
@@ -24,4 +26,18 @@ pub fn left() -> Option<u64> {
         return Some(memory().map_or(addresses, |left| left.min(addresses)));
     }
     memory()
+}
+
+/// Whether this process can have `bytes` more, as the allocator would say. (Linux and
+/// macOS take a block's memory only as it is written to: what is promised already, and
+/// not written to yet, isn't missing in `left`. A PDF's page of 3.6 GB was promised beside
+/// another such, and ended the program: P6-L8.)
+pub fn could_have(bytes: u64) -> bool {
+    left().is_none_or(|left| bytes <= left && {
+        #[cfg(unix)]
+        let fits = counted::could_have(bytes as usize);
+        #[cfg(windows)]
+        let fits = true;
+        fits
+    })
 }

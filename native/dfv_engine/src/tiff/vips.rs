@@ -744,7 +744,10 @@ impl Whole for VipsTiff {
 
     fn decode_marking(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize, rows: &dyn RowsDone) -> Result<Option<String>, Error> {
         if let Colours::NoPage(why) = &self.model.colours {
-            return self.load_again(out, why);
+            // (25 Dec 2026: Python tells `why` as damage, which it isn't; what is found
+            // wrong with the file still is told: GATE1 1.4, 86.)
+            let said = self.load_again(out, why)?;
+            return Ok(said.or_else(|| self.warning(Heard::default())));
         }
         match self.read(out, cancel, workers, rows)? {
             Ok(heard) => Ok(self.warning(heard)),
@@ -767,7 +770,7 @@ impl VipsTiff {
     /// what was warned of. `cancel` is looked at before every row of pieces
     /// and, as bringing inks to RGB takes its time, before every row.
     fn read(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize, rows: &dyn RowsDone) -> Result<Result<Heard, String>, Error> {
-        let data = Arc::new(Mapped::open(&self.file, self.ram, "TIFF")?);
+        let data = Arc::new(Mapped::open_all(&self.file, self.ram, "TIFF")?);
         let pieces = self.pieces(PieceData::Mapped(data));
         if let Colours::Inks(inks) = &self.model.colours {
             inks.ready(workers, cancel)?;
@@ -1326,7 +1329,7 @@ impl VipsTiff {
         if warning.is_some() {
             return Ok(warning);
         }
-        if rare::not_damage(&said) {
+        if rare::not_damage(&said) || matches!(self.model.colours, Colours::NoPage(_)) {
             return Ok(None);
         }
         Ok(Some(if !said.is_empty() && !rare::lost(&said) { messages::damaged_read(&said) } else { messages::DAMAGED_PART.to_string() }))

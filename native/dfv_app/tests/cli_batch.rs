@@ -650,6 +650,17 @@ fn what_is_beside_an_animation_is_told() {
     assert!(err.contains("Note: 1 picture with an animation beside the picture: that animation is left out."), "{err}");
     let (_, out, _) = run(&dir, &["in/moving_default.png", "--to", "webp", "--out", "json", "--json"]);
     assert!(out.contains(still), "{out}");
+    // Of a PNG the still picture is what is opened, of an AVIF the first frame.
+    let told = |args: &[&str], want: &str| {
+        let (code, _, err) = run(&dir, args);
+        assert!(code == 0 && err.contains(want) && err.matches("This picture moves").count() == 1, "{args:?}: {err}");
+    };
+    let (still_is, frame_is) = ("This picture moves, and only the still picture beside its animation is saved.", "This picture moves, and only its first frame is saved.");
+    told(&["in/moving_default.png", "one.jpg"], still_is);
+    told(&["in/moving_default.png", "--to", "jpeg", "--out", "out"], still_is);
+    told(&["in/moving_default.png", "in/avif_420.avif", "--out", "book.pdf"], still_is);
+    told(&["in/moving_still.avif", "one.jpg"], frame_is);
+    told(&["in/moving_parts.png", "one.jpg"], frame_is);
     // Over itself.
     let film = "The file holds an animation beside this picture, and it would be lost.";
     let still = "The file holds a still picture beside its animation, and it would be lost.";
@@ -660,12 +671,14 @@ fn what_is_beside_an_animation_is_told() {
         ("in/moving_still.avif", still, &["--format", "png"]),
         ("in/moving_still.avif", still, &["--format", "gif"]),
         ("in/moving_default.png", still, &["--format", "gif"]),
+        ("in/moving_default.png", film, &["--page", "1"]),
         ("in/moving_default.png", still, &["--to", "png", "--out", "in", "--if-exists", "replace"]),
     ] {
         let was = std::fs::read(dir.join(path)).unwrap();
         let itself = if args.contains(&"--to") { &[path][..] } else { &[path, path] };
         let (code, _, err) = run(&dir, &[itself, args].concat());
         assert!(code == 1 && err.contains(why), "{path} {args:?}: {err}");
+        assert!(err.contains("Couldn't save moving_") && !err.contains("Couldn't read"), "{path} {args:?}: {err}");
         assert!(std::fs::read(dir.join(path)).unwrap() == was, "{path} {args:?}");
     }
     assert_eq!(run(&dir, &["in/avif_420.avif", "in/avif_420.avif"]).0, 0);

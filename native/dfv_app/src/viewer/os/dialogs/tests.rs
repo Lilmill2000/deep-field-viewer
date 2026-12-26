@@ -174,8 +174,8 @@ fn there_is_no_dialog() {
     let says = |question: &Ask, what: &str| {
         assert_eq!(ask(win, question), Answer::Later);
         let words = told(win);
-        let way = if matches!(question, Ask::Save { .. }) { "dfv_app convert picture.jpg picture.png" } else { "Drop a picture on this window" };
-        assert!(words.contains(what) && words.contains(way), "{words}");
+        let way = if matches!(question, Ask::Save { .. }) { format!("{} convert picture.jpg picture.png", crate::words::program()) } else { "Drop a picture on this window".into() };
+        assert!(words.contains(what) && words.contains(&way), "{words}");
     };
     // No bus: nothing is named, nothing is there, or no bus is.
     let dir = std::env::temp_dir().join(format!("dfv-nobus-{}", std::process::id()));

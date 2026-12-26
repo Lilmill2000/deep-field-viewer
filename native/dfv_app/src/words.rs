@@ -282,7 +282,7 @@ Options of convert:
   --depth 8            save 8 bits a channel, also where the picture and the
                        format have more (transparency is kept)
   --page N             the page to save, of a file with several (the first
-                       is 1), or the first frame alone of an animation (1).
+                       is 1), or a single picture of an animation (1).
                        Without it all are saved, where the format has pages;
                        else the first, but with --to each as a file of its
                        own, NAME-001.jpg and so on
@@ -387,7 +387,13 @@ pub fn one_page_of(pages: dfv_engine::how::Count) -> String {
 }
 
 /// `convert` of one that moves, into a format that has no animation.
-pub const ONE_FRAME: &str = "This picture moves, and only its first frame is saved.";
+pub fn one_of_film(h: &dfv_engine::Header) -> &'static str {
+    if h.still_shown() {
+        "This picture moves, and only the still picture beside its animation is saved."
+    } else {
+        "This picture moves, and only its first frame is saved."
+    }
+}
 
 /// (Left out in the window.)
 pub const ANOTHER_PAGE: &str = " --page saves another.";

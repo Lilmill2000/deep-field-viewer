@@ -96,6 +96,46 @@ fn scratch(tag: &str) -> PathBuf {
     dir
 }
 
+/// Four inks and a fifth channel, alpha or a spot colour.
+const FIVE: [&str; 2] = ["tif_cmyk_alpha.tif", "tif_cmyk_spot.tif"];
+
+/// They have no note, turned or not; damaged, they have.
+#[test]
+fn a_fifth_channel_beside_the_inks_is_no_damage() {
+    let dir = scratch("five");
+    let path = dir.join("five.tif");
+    for name in FIVE {
+        let sound = fs::read(fixture::dir().join(name)).unwrap();
+        let word = |at: usize| u16::from_le_bytes(sound[at..at + 2].try_into().unwrap()) as usize;
+        let long = |at: usize| u32::from_le_bytes(sound[at..at + 4].try_into().unwrap()) as usize;
+        let first = long(4);
+        let entry = |tag: usize| (0..word(first)).map(|i| first + 2 + i * 12).find(|&at| word(at) == tag).unwrap();
+        // (A strip's place and length lie in the entry itself where there is only one.)
+        let value = |tag: usize| { let at = entry(tag); if long(at + 4) == 1 { long(at + 8) } else { long(long(at + 8)) } };
+        let (strip, len) = (value(273), value(279));
+        let (_, whole, outcome) = load(&fixture::dir().join(name), PLENTY).unwrap();
+        assert_eq!(outcome.warning, None, "{name}");
+        // Codes that can't be; a strip that ends too early; one that isn't there.
+        let count = entry(279);
+        let count = if long(count + 4) == 1 { count + 8 } else { long(count + 8) };
+        let hurt = |at: usize, bytes: &[u8]| {
+            let mut file = sound.clone();
+            file[at..at + bytes.len()].copy_from_slice(bytes);
+            fs::write(&path, file).unwrap();
+            let got = load(&path, PLENTY);
+            println!("{name}: {:?}", got.as_ref().map(|(_, px, outcome)| (px == &whole, outcome.warning.clone())));
+            match got {
+                Ok((_, px, outcome)) => assert!(outcome.warning.is_some() && px != whole, "{name}: {:?}", outcome.warning),
+                Err(e) => assert!(e.reason.contains("damaged"), "{name}: {e}"),
+            }
+        };
+        hurt(strip + len / 2, &vec![0xFF; len / 2]);
+        hurt(count, &(len as u32 / 2).to_le_bytes());
+        hurt(count, &0u32.to_le_bytes());
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn every_tiff_fixture_is_pythons() {
     // raw_like.nef is a camera RAW to both, refused in other words here
@@ -110,6 +150,12 @@ fn every_tiff_fixture_is_pythons() {
     for name in lost {
         let Some((_, Json::Map(e))) = list.iter_mut().find(|(n, _)| n == name) else { panic!("{name}") };
         e.insert("warning".into(), Json::Str(messages::DAMAGED_PART.into()));
+    }
+    // Sound: Python's note is why libvips doesn't read them (P6-F20b, 25 Dec 2026; GATE1 1.4, 86).
+    for name in FIVE {
+        let Some((_, Json::Map(e))) = list.iter_mut().find(|(n, _)| n == name) else { panic!("{name}") };
+        let why = "linear: vector must have 1 or 4 elements";
+        assert!(matches!(e.insert("warning".into(), Json::Null), Some(Json::Str(w)) if w.contains(why)), "{name}");
     }
     let read = fixture::check_all(&list, Kind::Tiff, |name| {
         // Four inks libvips brings to RGB by a profile (InkSet 2 says the inks are others, shown as they are).

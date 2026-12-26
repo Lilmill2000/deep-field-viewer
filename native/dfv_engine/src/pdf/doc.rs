@@ -10,18 +10,21 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender,
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use hayro::hayro_interpret::font;
 use hayro::hayro_syntax::dfv::{limited, Ended, Limits};
 use hayro::hayro_syntax::page::Page;
 use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
-use hayro::RenderCache;
+use hayro::{Plain, RenderCache};
 
 use super::no_memory;
+use super::page::Found;
 use crate::budget::Budget;
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
 use crate::first_look::{open_failed, read_failed, Stamp};
-use crate::mapped::Mapped;
+use crate::mapped::{lost_error, Mapped};
 use crate::messages;
 use crate::room::Room;
+use crate::sys::spare::{Unasked, Waits as WaitsForMemory, WAITS_STACK};
 use crate::work::{panic_error, stopped};
 
 /// A file up to this big is read, not mapped: it can be written and deleted while
@@ -37,7 +40,7 @@ const MOST: usize = 4;
 const PAGES: usize = 64;
 /// Forms in forms and arrays in arrays, as deep as hayro goes. (Only what is used of
 /// it is taken.)
-const STACK: usize = 32 << 20;
+const STACK: usize = WAITS_STACK;
 const NAME: &str = "pdf";
 
 /// An open document.
@@ -46,8 +49,8 @@ pub(super) struct Doc {
     /// The file is mapped, not read.
     pub mapped: bool,
     pub pages: u32,
-    /// The bytes it holds while it is open.
-    pub holds: u64,
+    /// The bytes of the file it holds while it is open.
+    holds: u64,
     opened: Opened,
     /// The threads that wait for work, by the way to each.
     idle: Mutex<Vec<Sender<Job>>>,
@@ -80,7 +83,7 @@ impl Drop for Doc {
 }
 
 #[derive(Clone)]
-struct Opened {
+pub(super) struct Opened {
     pdf: Arc<Pdf>,
     pages: u32,
     /// The pages can be found by the counts in the page tree.
@@ -127,7 +130,7 @@ impl Held {
         const KEPT: u64 = 4 << 30;
         /// What a page of text and fonts takes, in many pieces that nobody asks for.
         const LEAST: u64 = 64 << 20;
-        if Room::now(LEAST).is_none() {
+        if !has_room(LEAST) {
             return Err(no_memory());
         }
         let enough = std::rc::Rc::new(enough);
@@ -138,8 +141,8 @@ impl Held {
             // (A look at the clock costs more than one at a flag.)
             held.stop.load(Ordering::Relaxed) != 0 || too() || asked.get() % 32 == 0 && Instant::now() > held.end
         };
-        let room = |bytes| Room::now(bytes).is_some();
-        match limited(Limits { stop: Box::new(stop), room, kept: KEPT.min(self.ram / 4) }, work) {
+        let asks = crate::sys::spare::may_be_refused;
+        match limited(Limits { stop: Box::new(stop), room: has_room, asks, kept: KEPT.min(self.ram / 4) }, work) {
             Ok(done) => Ok(Some(done)),
             Err(Ended::NoRoom) => Err(no_memory()),
             Err(Ended::TooMuch) => Err(too_much()),
@@ -147,11 +150,6 @@ impl Held {
             Err(Ended::Stopped) if enough() => Ok(None),
             Err(Ended::Stopped) => Err(too_much()),
         }
-    }
-
-    /// Between two steps of the work.
-    pub fn check(&self) -> Result<(), Error> {
-        self.run(|| false, hayro::hayro_syntax::dfv::check).map(|_| ())
     }
 }
 
@@ -168,23 +166,42 @@ fn too_much() -> Error {
     Error::too_big(messages::PDF_TOO_MUCH).final_()
 }
 
+/// What the work makes. (One kind for all of it: 10 KB of program for each other one.)
+pub(super) enum Part {
+    Opened(Opened),
+    /// What a page is.
+    Found(Found),
+    /// The pixels of a photo, and the numbers of each.
+    Samples(Vec<u8>, usize),
+    /// The rows of a page from the first on have these letters and rectangles on what else
+    /// there is; that is nothing until the second.
+    Plain(u32, u32, Arc<Plain>),
+    /// What else there is from a column and a row on, so many pixels wide, RGBA on white;
+    /// and nothing more after that until this row.
+    Rows([u32; 3], Vec<u8>, u32),
+}
+
 /// A step of the work, or its end.
-enum Said<T> {
-    Part(T),
+enum Said {
+    Part(Part),
     End(Result<(), Error>),
 }
 
 /// Where the work puts what it has made.
-pub(super) struct Out<T>(SyncSender<Said<T>>);
+pub(super) struct Out(SyncSender<Said>);
 
-impl<T> Out<T> {
-    pub fn give(&self, part: T) -> Result<(), Error> {
+/// Work on a page.
+pub(super) type Work = Box<dyn for<'a> FnOnce(&Page<'a>, &RenderCache<'a>, &Held, &Out) -> Result<(), Error> + Send>;
+
+impl Out {
+    pub fn give(&self, part: Part) -> Result<(), Error> {
         self.0.send(Said::Part(part)).map_err(|_| Error::cancelled())
     }
 }
 
 /// Takes what the work gives until it ends, or `stop` says so.
-fn wait<T>(parts: &Receiver<Said<T>>, held: Held, stop: impl Fn() -> bool, mut take: impl FnMut(T)) -> Result<(), Error> {
+#[inline(never)]
+fn wait(parts: &Receiver<Said>, held: Held, stop: &dyn Fn() -> bool, take: &mut dyn FnMut(Part)) -> Result<(), Error> {
     /// It was told to stop, and hayro is in the middle of something.
     const GRACE: Duration = Duration::from_secs(2);
     let _waits = Waits(held.stop.clone());
@@ -211,6 +228,8 @@ fn caught<T>(work: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
 struct Last {
     file: PathBuf,
     stamp: Stamp,
+    /// `Stamp::settled` when it was opened: else another file may have the same.
+    settled: bool,
     doc: Weak<Doc>,
     /// Kept for its next page, if it isn't in anybody's way.
     _kept: Option<Arc<Doc>>,
@@ -222,13 +241,15 @@ static LAST: Mutex<Option<Last>> = Mutex::new(None);
 pub(super) fn of(file: &Path, budget: Budget) -> Result<Arc<Doc>, Error> {
     let meta = std::fs::metadata(file).map_err(|e| open_failed(&e, file))?;
     let stamp = Stamp::of(&meta);
-    if let Some(last) = &*lock(&LAST) {
-        if let Some(doc) = last.doc.upgrade().filter(|_| last.file == file && last.stamp == stamp) {
+    let settled = stamp.settled();
+    if let Some(last) = lock(&LAST).as_ref().filter(|last| last.settled) {
+        // (One whose drive went away is opened anew: it may be back.)
+        if let Some(doc) = last.doc.upgrade().filter(|doc| last.file == file && last.stamp == stamp && !doc.lost()) {
             return Ok(doc);
         }
     }
     let doc = Doc::open(file, meta.len(), budget)?;
-    let last = Last { file: file.to_path_buf(), stamp, doc: Arc::downgrade(&doc), _kept: (!doc.mapped).then(|| doc.clone()) };
+    let last = Last { file: file.to_path_buf(), stamp, settled, doc: Arc::downgrade(&doc), _kept: (settled && !doc.mapped).then(|| doc.clone()) };
     // (The one before is let go when the lock is.)
     let _before = lock(&LAST).replace(last);
     Ok(doc)
@@ -257,7 +278,20 @@ fn read(file: &Path, size: u64, ram: u64) -> Result<Mapped, Error> {
     Ok(Mapped::from_vec(data))
 }
 
+/// Whether so much memory is to be had now; else the fonts kept for the next document go.
+fn has_room(bytes: u64) -> bool {
+    Room::now(bytes).is_some() || {
+        font::let_go();
+        Room::now(bytes).is_some()
+    }
+}
+
 impl Doc {
+    /// The bytes it holds while it is open, with the fonts that are kept for the next one.
+    pub fn holds(&self) -> u64 {
+        self.holds + font::kept()
+    }
+
     fn open(file: &Path, size: u64, budget: Budget) -> Result<Arc<Doc>, Error> {
         let data = Arc::new(read(file, size, budget.ram)?);
         let held = Held::new(OPENS_IN, budget.ram);
@@ -272,7 +306,7 @@ impl Doc {
                 Ok(())
             });
             if let Some(opened) = &opened {
-                let _ = out.send(Said::Part(opened.clone()));
+                let _ = out.send(Said::Part(Part::Opened(opened.clone())));
             }
             let _ = out.send(Said::End(how));
             drop(out);
@@ -281,7 +315,11 @@ impl Doc {
             }
         })?;
         let mut opened: Option<Opened> = None;
-        wait(&said, held, stopped, |o| opened = Some(o))?;
+        let _unasked = Unasked::begin();
+        wait(&said, held, &stopped, &mut |part| match part {
+            Part::Opened(o) => opened = Some(o),
+            _ => {}
+        })?;
         let opened = opened.ok_or_else(|| Error::internal("not opened"))?;
         // (What is read of it is let go with the file; its tables and fonts are small.)
         let holds = if data.is_mapped() { 0 } else { data.len() as u64 };
@@ -294,18 +332,24 @@ impl Doc {
         self.data.bytes()
     }
 
-    /// Runs `work` on a page (counted from 0) on one of the document's threads, and
-    /// `take` on this one with what it gives; `Cancelled` as soon as `stop` is set.
-    pub fn work<T: Send + 'static>(
+    /// Whether pages of the file could not be read (`sys::broken`).
+    fn lost(&self) -> bool {
+        self.mapped && crate::sys::broken(self.bytes().as_ptr())
+    }
+
+    /// Runs `work` on a page (counted from 0) on one of the document's threads, and on this
+    /// one `meanwhile` and then `take` with what it gives; `Cancelled` as soon as `stop` is set.
+    pub fn work(
         self: &Arc<Doc>,
         page: u32,
         (longest, ram): (Duration, u64),
         stop: &AtomicI32,
-        work: impl for<'a> FnOnce(&Page<'a>, &RenderCache<'a>, &Held, &Out<T>) -> Result<(), Error> + Send + 'static,
-        take: impl FnMut(T),
+        work: Work,
+        meanwhile: &dyn Fn(),
+        take: &mut dyn FnMut(Part),
     ) -> Result<(), Error> {
         let is_stopped = || stop.load(Ordering::Relaxed) != 0;
-        let thread = self.thread(&is_stopped)?;
+        let thread = self.thread(longest, &is_stopped)?;
         let held = Held::new(longest, ram);
         // (Two parts under way: one is drawn while the other is taken.)
         let (out, said) = sync_channel(1);
@@ -322,12 +366,23 @@ impl Doc {
             drop(back);
             let _ = out.0.send(Said::End(how));
         });
+        // (Whoever waits has it, not the thread: one that never comes back holds nobody up.)
+        let _unasked = Unasked::begin();
         thread.send(job).map_err(|_| Error::internal("the thread that draws the page ended"))?;
-        wait(&said, held, is_stopped, take)
+        meanwhile();
+        // (The document outlives the open that mapped it, whose `Reading` alone knows of the
+        // view: whoever draws a page of it, a save or a zoom, is told here.)
+        match wait(&said, held, &is_stopped, take) {
+            Err(e) if e.kind == ErrorKind::Cancelled => Err(e),
+            _ if self.lost() => Err(lost_error()),
+            done => done,
+        }
     }
 
-    /// A thread that has nothing to do: a new one if there may be one more.
-    fn thread(&self, is_stopped: &dyn Fn() -> bool) -> Result<Sender<Job>, Error> {
+    /// A thread that has nothing to do: a new one if there may be one more. Each comes back
+    /// from a page within `longest`, or waits for memory that never comes.
+    fn thread(&self, longest: Duration, is_stopped: &dyn Fn() -> bool) -> Result<Sender<Job>, Error> {
+        let end = Instant::now() + longest;
         loop {
             if let Some(thread) = lock(&self.idle).pop() {
                 return Ok(thread);
@@ -345,6 +400,9 @@ impl Doc {
             if is_stopped() {
                 return Err(Error::cancelled());
             }
+            if Instant::now() > end {
+                return Err(no_memory());
+            }
             std::thread::sleep(LOOK);
         }
     }
@@ -359,6 +417,7 @@ fn start(alive: &Arc<Alive>, work: impl FnOnce() + Send + 'static) -> Result<(),
     };
     let own = alive.clone();
     let started = thread.spawn(move || {
+        let _waits = WaitsForMemory::begin();
         work(); // (With it goes what it holds of the file.)
         ended(&own);
     });
@@ -396,4 +455,149 @@ fn opened_in(data: Arc<Bytes>) -> Result<Opened, Error> {
 /// Nothing in the file looks like a page.
 fn nothing_in_it() -> Error {
     Error::unreadable(messages::unreadable_kind(Some("PDF")), ["hayro: there is no page in it"]).final_()
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::export::{self, formats, Refusal, Request};
+    use crate::how::How;
+    use crate::store::Store;
+
+    const BUDGET: Budget = Budget { ram: 8 << 30, workers: 2 };
+
+    /// Only one document is known as the last.
+    static ONE: Mutex<()> = Mutex::new(());
+
+    /// Two pages: a red corner, and a green picture whose bytes are the file's last, behind
+    /// more of nothing than is read into memory.
+    fn long_pdf() -> Vec<u8> {
+        const MEDIA: &str = "/Type /Page /Parent 2 0 R /MediaBox [0 0 200 200]";
+        let (side, nothing) = (200usize, READ as usize + (2 << 20));
+        let stream = |head: &str, data: &[u8]| [format!("<< {head} /Length {} >>\nstream\n", data.len()).as_bytes(), data, b"\nendstream"].concat();
+        let picture = format!("/Type /XObject /Subtype /Image /Width {side} /Height {side} /BitsPerComponent 8 /ColorSpace /DeviceRGB");
+        let objects = [
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>".to_vec(),
+            format!("<< {MEDIA} /Contents 4 0 R >>").into_bytes(),
+            stream("", b"1 0 0 rg 0 0 50 50 re f"),
+            format!("<< {MEDIA} /Contents 6 0 R /Resources << /XObject << /I 8 0 R >> >> >>").into_bytes(),
+            stream("", b"1 0 0 rg 0 0 50 50 re f q 100 0 0 100 80 80 cm /I Do Q"),
+            stream("", &vec![b' '; nothing]),
+            stream(&picture, &[0, 200, 0].repeat(side * side)),
+        ];
+        let mut file = b"%PDF-1.4\n".to_vec();
+        let mut places = Vec::new();
+        for (i, object) in objects.iter().enumerate() {
+            places.push(file.len());
+            file.extend([format!("{} 0 obj\n", i + 1).as_bytes(), object, b"\nendobj\n"].concat());
+        }
+        let table = file.len();
+        file.extend(format!("xref\n0 {}\n0000000000 65535 f \n", places.len() + 1).bytes());
+        file.extend(places.iter().flat_map(|at| format!("{at:010} 00000 n \n").into_bytes()));
+        file.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{table}\n%%EOF\n", places.len() + 1).bytes());
+        file
+    }
+
+    /// The file was written to so many seconds ago.
+    fn written(file: &Path, ago: u64) {
+        let then = std::time::SystemTime::now() - Duration::from_secs(ago);
+        std::fs::File::options().write(true).open(file).unwrap().set_modified(then).unwrap();
+    }
+
+    /// The next page is of the document that is open. But a file that has only just been
+    /// written may be written again and have the same length and time: it is opened anew.
+    #[test]
+    fn a_file_written_again_at_once() {
+        let _one = lock(&ONE);
+        let file = std::env::temp_dir().join(format!("dfv_pdf_again_{}.pdf", std::process::id()));
+        let pdf = |colour: &str| {
+            let page = format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 20] /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length 25 >>\nstream\n{colour} rg 0 0 20 20 re f \nendstream");
+            format!("%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n{page}\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n")
+        };
+        let has = |doc: &Doc, colour: &str| doc.bytes().windows(colour.len()).any(|w| w == colour.as_bytes());
+        std::fs::write(&file, pdf("1 0 0")).unwrap();
+        let time = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let first = of(&file, BUDGET).unwrap();
+        std::fs::write(&file, pdf("0 1 0")).unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
+        let second = of(&file, BUDGET).unwrap();
+        assert!(has(&first, "1 0 0 rg") && has(&second, "0 1 0 rg"));
+        written(&file, 60);
+        let third = of(&file, BUDGET).unwrap();
+        assert!(!Arc::ptr_eq(&second, &third));
+        assert!(Arc::ptr_eq(&third, &of(&file, BUDGET).unwrap()));
+        drop((first, second, third));
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// A PDF that is mapped goes away while its first page is held: whoever draws of it
+    /// after that hears so, though another open mapped it (a page shown, saved, or zoomed into).
+    #[test]
+    fn a_page_of_a_document_that_went_away() {
+        let _one = lock(&ONE);
+        let dir = std::env::temp_dir().join(format!("dfv_pdf_lost_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, out) = (dir.join("a.pdf"), dir.join("a.png"));
+        std::fs::write(&file, long_pdf()).unwrap();
+        written(&file, 3600);
+        let page = |page| How { page, ..How::default() };
+        let never = AtomicI32::new(0);
+        let went = |e: &Error| e.kind == ErrorKind::Os && e.reason == messages::DRIVE_WENT;
+        let shown = |store: &Store| -> Result<Vec<u8>, Error> {
+            let frame = store.frame()?;
+            store.load(&frame)?;
+            // SAFETY: the load has ended; nothing writes it any more.
+            Ok(unsafe { frame.rows_at(0, frame.height()) }.to_vec())
+        };
+        let green = |rgb: &[u8]| rgb.chunks_exact(3).filter(|p| p[1] > 150 && p[0] < 50).count();
+        // The end of what the document is mapped from can't be read any more.
+        let lose = || {
+            let doc = of(&file, BUDGET).unwrap();
+            assert!(doc.mapped && !doc.lost());
+            let from = (doc.bytes().len() - 140_000).next_multiple_of(crate::sys::page());
+            crate::sys::views::lose(doc.bytes()[from..].as_ptr(), doc.bytes().len() - from);
+            doc
+        };
+        for held in [true, false] {
+            let first = held.then(|| Store::open_how(&file, BUDGET, page(0)).unwrap());
+            let sound = shown(&Store::open_how(&file, BUDGET, page(1)).unwrap()).unwrap();
+            assert!(green(&sound) > 1000);
+
+            let second = Store::open_how(&file, BUDGET, page(1)).unwrap();
+            let doc = lose();
+            assert!(shown(&second).is_err_and(|e| went(&e)), "shown, held: {held}");
+            assert!(doc.lost());
+            drop((second, doc));
+            // Opened anew the file is there again.
+            assert!(shown(&Store::open_how(&file, BUDGET, page(1)).unwrap()).unwrap() == sound);
+
+            let saved = Arc::new(Store::open_to_save(&file, BUDGET, page(1)).unwrap());
+            let doc = lose();
+            let req = Request { threads: 2, ..Request::new(formats::save("png").unwrap()) };
+            match export::save(&saved, &req, &out, &never) {
+                Err(Refusal::Load(e)) => assert!(went(&e), "{e:?}"),
+                other => panic!("held: {held}: {:?}", other.map(|s| s.bytes)),
+            }
+            assert!(!out.exists());
+            drop((saved, doc));
+
+            // Zoomed into.
+            let store = Store::open_shown(&file, BUDGET, page(1), Arc::new(|| (200.0, 200.0))).unwrap();
+            let by = store.header().sizeless.as_ref().unwrap().by.clone();
+            let part = |scale: f64| {
+                let [x, y] = [store.header().width, store.header().height].map(|side| (side as f64 * scale) as u32 / 2);
+                by.draw(scale, [x - 50, y - 50, x + 50, y + 50], BUDGET, &never)
+            };
+            assert!(green(&part(2.0).unwrap()) > 1000);
+            let doc = lose();
+            // (A picture that hayro has unpacked already may be sound still.)
+            match part(3.0) {
+                Err(e) => assert!(went(&e), "{e:?}"),
+                Ok(rgb) => assert!(green(&rgb) > 1000 && !doc.lost()),
+            }
+            drop((by, store, doc, first));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

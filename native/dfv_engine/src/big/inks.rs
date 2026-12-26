@@ -80,6 +80,8 @@ pub(super) fn find(from: &Source) -> Option<Found> {
         how: rare::VIPS.into(),
         turn: jpeg.facts.turn,
         ppi: jpeg.facts.ppi,
+        moves: false,
+        apart: None,
     })
 }
 

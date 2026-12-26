@@ -52,7 +52,7 @@ fn request(key: &str) -> Request {
 
 fn film(from: &Path, out: &Path, req: &Request, stop: &AtomicI32) -> Result<Saved, Refusal> {
     let store = Store::open_to_save(from, ROOMY, How::default()).map_err(Refusal::Load)?;
-    let mut frames = moving(&store, req.fmt.key, out, ROOMY).map_err(Refusal::Load)?.expect("it moves");
+    let mut frames = moving(&store, req.fmt.key, out, ROOMY)?.expect("it moves");
     export_many(Source::Frames(&store, &mut *frames), &|_| Ok(req.clone()), out, stop)
 }
 
@@ -190,7 +190,7 @@ fn threads_and_memory_make_no_other_file() {
         fs::copy(fixtures().join(name), &still).unwrap();
         let store = Store::open_to_save(&still, ROOMY, How::default()).unwrap();
         for key in ["gif", "webp", "png"] {
-            assert!(store.header().moves && moving(&store, key, &still, ROOMY).is_err(), "{name} to {key}");
+            assert!(store.header().moves && matches!(moving(&store, key, &still, ROOMY), Err(Refusal::Words(_))), "{name} to {key}");
             assert!(moving(&store, key, &dir.0.join("other"), ROOMY).unwrap().is_some(), "{name} to {key}");
         }
     }

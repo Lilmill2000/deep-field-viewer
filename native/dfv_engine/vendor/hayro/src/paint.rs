@@ -16,7 +16,7 @@ impl Renderer<'_> {
     pub(super) fn set_paint(
         &mut self,
         paint: &Paint<'_>,
-        path_bbox: impl Fn() -> Rect,
+        path_bbox: &dyn Fn() -> Rect, // DFV CHANGE: not `impl`, one of it in the program, not six.
         is_stroke: bool,
     ) -> Option<BezPath> {
         let mut paint_transform = Affine::IDENTITY;

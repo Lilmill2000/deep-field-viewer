@@ -288,6 +288,9 @@ pub(super) fn is_cancelled(cancel: &AtomicI32) -> bool {
 /// Python's `OSError` from writing the file, in Windows' words (elsewhere the
 /// system's own, whose error is the errno already).
 pub(super) fn io_error(e: &std::io::Error) -> Error {
+    if e.kind() == std::io::ErrorKind::OutOfMemory {
+        return Error::memory(crate::messages::NO_MEMORY_SAVE);
+    }
     match e.raw_os_error() {
         #[cfg(windows)]
         Some(win) => Error::from_errno(crate::first_look::crt_errno(win as u32)),

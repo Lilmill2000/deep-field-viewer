@@ -43,6 +43,7 @@ mod apple;
 pub mod bmp;
 mod heic;
 mod heic_any;
+pub mod heic_strips;
 pub mod heif;
 pub mod hevc;
 pub mod hevc_decoder;
@@ -173,15 +174,17 @@ pub fn to_rgb8(d: &Decoded) -> Result<(Vec<u8>, u8), Error> {
 /// file that can't be opened or read the OS error's own kind: Python's
 /// answer (PHASE5_DESIGN 6.1 row 5).
 fn map_file(file: &Path, budget: Budget, kind: &str) -> Result<Mapped, Refused> {
-    Mapped::open(file, budget.ram, kind).map_err(|e| match e.kind {
-        ErrorKind::Memory => Refused::Error(e),
-        _ => Refused::Error(e.final_()),
-    })
+    Mapped::open_all(file, budget.ram, kind).map_err(unmapped)
+}
+
+fn unmapped(e: Error) -> Refused {
+    Refused::Error(if e.kind == ErrorKind::Memory { e } else { e.final_() })
 }
 
 /// `_slurp`: the file mapped, and its size checked (`slurp_room`).
 pub(crate) fn slurp(file: &Path, budget: Budget, kind: &str, _final_room: bool) -> Result<Mapped, Refused> {
-    let data = map_file(file, budget, kind)?;
+    // (Read at the load, by those that leave the pixels to it.)
+    let data = Mapped::open_later(file, budget.ram, kind).map_err(unmapped)?;
     slurp_room(&data, budget, kind)?;
     Ok(data)
 }

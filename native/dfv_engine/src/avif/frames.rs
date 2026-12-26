@@ -48,7 +48,7 @@ impl AvifFrames {
             return Ok(None);
         }
         let Ok(found) = Tracks::find(&data) else { return Ok(None) };
-        let Ok(picture) = found.picture(&data) else { return Ok(None) };
+        let Ok(picture) = found.picture(&data, &|_, _| true) else { return Ok(None) };
         let tracks = found.samples();
         // (As for `Picture::moves`: a track whose tables can't be used plays nothing.)
         if tracks[0].is_none() || picture.alpha.is_some() && tracks[1].is_none() {
@@ -133,7 +133,7 @@ impl AvifFrames {
         drop(anim::room(4 << 20).map_err(|_| Failed::Memory)?);
         let (lit, sheet);
         let out: &dyn Out = if self.picture.light.is_some() {
-            lit = lit::Lit::<4>::new(&self.picture, &mut self.px);
+            lit = lit::Lit::<4>::new(&self.picture, self.picture.place, &mut self.px);
             lit.as_ref().expect("it has a curve")
         } else {
             sheet = Sheet { canvas: Canvas::of(&mut self.px, self.picture.place) };

@@ -22,7 +22,7 @@ use std::{env, fs};
 /// names start with dfv_ so that WinLibs' own libwebp, liblzma and brotli
 /// can never be taken by mistake.
 const LIBRARIES: &[(&str, &[&str])] = &[
-    ("dav1d", &["dfv_dav1d"]),
+    ("dav1d", &["dfv_dav1d_shim", "dfv_dav1d"]),
     (
         "libjxl",
         &["dfv_jxl_shim", "dfv_jxl", "dfv_jxl_cms", "dfv_hwy_shim", "dfv_hwy", "dfv_brotlienc", "dfv_brotlidec", "dfv_brotlicommon"],

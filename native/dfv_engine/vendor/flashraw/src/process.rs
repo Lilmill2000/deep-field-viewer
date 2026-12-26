@@ -386,6 +386,8 @@ pub struct DevelopParams {
     /// A gain table map (with the exposure and black / white points, which then are not in
     /// `levels`), applied to the linear output values before `tone`.
     pub gain: Option<std::sync::Arc<GainRows>>,
+    /// DFV CHANGE: rows of a frame that is held in parts (`crate::bands`).
+    pub(crate) held: Option<std::sync::Arc<crate::bands::Held>>,
 }
 
 impl DevelopParams {
@@ -419,6 +421,7 @@ impl DevelopParams {
             curve: OutputCurve::Srgb,
             tone: None,
             gain: None,
+            held: None,
         }
     }
 
@@ -1388,7 +1391,10 @@ fn kernel_with<'a>(
             Some(f) => f(y, row),
             None => kr.normalize_row(y, row),
         };
-        plan.set_noise_from(w, h, g, &mut fetch);
+        match &params.held {
+            Some(held) => crate::bands::weigh(&mut plan, held, h, g, &mut fetch, w),
+            None => plan.set_noise_from(w, h, g, &mut fetch),
+        }
         plan.apply_level(params.noise);
         k.edge = Some(plan);
     }
@@ -1674,6 +1680,10 @@ pub(crate) fn develop_staged(
     };
     let ch = enc.channels();
     let gain = params.gain.as_deref();
+    // DFV CHANGE: this was for the noise estimate only.
+    if params.held.as_ref().is_some_and(|h| h.look.is_some()) {
+        return Ok((0, 0, ch, RawPixelData::U8(Vec::new())));
+    }
     Ok(match enc {
         RgbEncoding::Rgba8 => {
             let (dw, dh, px) = with_encoder8!(&params.curve, |enc| match params.tone.as_deref() {

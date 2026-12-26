@@ -12,6 +12,7 @@ use super::wave::{zeroes, Cells, Exact, Level, Plain, Rows, Smooth, Store, Wavel
 use crate::clib::openjpeg::{self as lib, Band, CodeBlock, TileComponent};
 use crate::error::Error;
 use crate::messages;
+use crate::room;
 use crate::work::run_tasks;
 
 /// Code blocks a thread takes at once: about half a millisecond's work.
@@ -282,6 +283,8 @@ impl Work {
                     let (t, e) = (b.y0 as i64, b.y1 as i64);
                     if t < g1.min(wanted.end) && e > g0.max(wanted.start) {
                         let cell = part.cell(b.x0, b.y0, (b.x1 - b.x0).max(0) as usize, (b.y1 - b.y0).max(0) as usize);
+                        room::more(&mut blocks, 1)?;
+                        room::more(&mut places, 1)?;
                         blocks.push(b);
                         places.push(Place { cell: cell.unwrap_or(usize::MAX) as u32, ..self.places[k] });
                         part.band.blocks += 1;
@@ -498,8 +501,8 @@ pub fn decode_blocks(works: &mut [Work], wanted: &dyn Fn(usize) -> Range<usize>,
                     Store::Large(zeroes(n).ok_or_else(no_memory)?)
                 };
                 let mut room: Vec<Option<Cell>> = match &mut cells.store {
-                    Store::Small(v) => v.chunks_mut(area).map(|c| Some(Cell::Small(c))).collect(),
-                    Store::Large(v) => v.chunks_mut(area).map(|c| Some(Cell::Large(c))).collect(),
+                    Store::Small(v) => room::collected(n.div_ceil(area), v.chunks_mut(area).map(|c| Some(Cell::Small(c))))?,
+                    Store::Large(v) => room::collected(n.div_ceil(area), v.chunks_mut(area).map(|c| Some(Cell::Large(c))))?,
                 };
                 jobs.try_reserve(at - first).map_err(|_| no_memory())?;
                 for k in first..at {

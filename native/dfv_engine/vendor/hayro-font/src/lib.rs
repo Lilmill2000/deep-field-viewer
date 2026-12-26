@@ -34,13 +34,12 @@ use kurbo::{BezPath, Vec2};
 use outline::OutlineFont;
 use program::FontProgram;
 use rustc_hash::FxHashMap;
-use skrifa::ScalerFont;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fmt::Debug;
 use std::ops::Deref;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 mod cid;
 mod generated;
@@ -281,35 +280,6 @@ impl<'a> FontCache<'a> {
     }
 }
 
-/// A cache for hinting font programs.
-#[derive(Clone, Default)]
-pub struct HintingCache(Rc<RefCell<HintedScalers>>);
-
-impl HintingCache {
-    /// Create a new, empty cache.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn get_or_insert_with(
-        &self,
-        program: u128,
-        ppem: f32,
-        f: impl FnOnce() -> Option<ScalerFont>,
-    ) -> Option<Rc<ScalerFont>> {
-        let key = (program, ppem.to_bits());
-
-        if let Some(scaler) = self.0.borrow().get(&key) {
-            return scaler.clone();
-        }
-
-        let scaler = f().map(Rc::new);
-        self.0.borrow_mut().insert(key, scaler.clone());
-
-        scaler
-    }
-}
-
 /// A glyph of a [`Font`].
 #[derive(Clone, Debug)]
 pub enum FontGlyph<'a> {
@@ -340,12 +310,12 @@ impl OutlineGlyph {
     }
 
     /// Return the outline of the glyph hinted at `ppem`, or `None` if its font can't be hinted.
-    pub fn hinted_outline(&self, ppem: f32, cache: &HintingCache) -> Option<BezPath> {
+    pub fn hinted_outline(&self, ppem: f32) -> Option<BezPath> {
         if self.hidden {
             return Some(BezPath::new());
         }
 
-        self.program.hinted_outline(self.id, ppem, cache)
+        self.program.hinted_outline(self.id, ppem)
     }
 
     /// Return the identifier of the glyph.
@@ -407,7 +377,7 @@ impl GlyphIdentifier {
 
     /// Return a key that identifies the font program of the glyph.
     pub fn font_key(&self) -> u128 {
-        self.program.content_hash()
+        self.program.key()
     }
 }
 
@@ -575,7 +545,20 @@ struct FontCacheInner<'a> {
 }
 
 type ProgramMap = RefCell<FxHashMap<u128, Option<FontProgram>>>;
-type HintedScalers = FxHashMap<(u128, u32), Option<Rc<ScalerFont>>>;
+
+/// DFV CHANGE: the fonts read last that no file holds, ours and the system's, by what was asked
+/// for: the next document mostly wants the same. Nothing in them comes from a document.
+static KEPT: Mutex<Vec<(u128, FontProgram)>> = Mutex::new(Vec::new());
+
+/// DFV CHANGE: how many bytes that takes, at the most.
+pub fn kept() -> u64 {
+    KEPT.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|(_, font)| font.holds()).sum()
+}
+
+/// DFV CHANGE: keeps none any more.
+pub fn let_go() {
+    KEPT.lock().unwrap_or_else(PoisonError::into_inner).clear();
+}
 
 pub(crate) struct FontLoader<'l> {
     pub(crate) programs: ProgramLoader<'l>,
@@ -592,7 +575,7 @@ impl ProgramLoader<'_> {
         let key = hash128(&("font program", stream.cache_key()));
 
         self.get_or_insert_with(key, || {
-            FontProgram::new(Arc::new(stream.decoded_data().ok()?.into_owned()), 0)
+            FontProgram::new(Arc::new(stream.decoded_data().ok()?.into_owned()), 0, key)
         })
     }
 
@@ -600,8 +583,23 @@ impl ProgramLoader<'_> {
         let key = hash128(&("resolved font program", query));
 
         self.get_or_insert_with(key, || {
-            let (data, index) = (self.font_resolver)(query)?;
-            FontProgram::new(data, index)
+            // DFV CHANGE
+            const MOST: usize = 14;
+            const BYTES: u64 = 4 << 20;
+            let kept = || KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+            let last = kept().iter().find(|(of, _)| *of == key).map(|(_, font)| font.clone());
+            let font = last.or_else(|| {
+                let (data, index) = (self.font_resolver)(query)?;
+                FontProgram::new(data, index, key)
+            })?;
+            let mut kept = kept();
+            kept.retain(|(of, _)| *of != key);
+            kept.push((key, font.clone()));
+            let bytes = |kept: &[(u128, FontProgram)]| kept.iter().map(|(_, font)| font.holds()).sum::<u64>();
+            while kept.len() > MOST || bytes(&kept) > BYTES {
+                kept.remove(0);
+            }
+            Some(font)
         })
     }
 

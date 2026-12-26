@@ -61,6 +61,40 @@ pub fn felt(run: &mut std::process::Command) -> &mut std::process::Command {
     run
 }
 
+/// Windows on Arm, which runs this program, made for x86-64, by translating it as it goes.
+pub fn is_translated() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn IsWow64Process2(process: isize, its: *mut u16, machine: *mut u16) -> i32;
+    }
+    let (mut its, mut machine) = (0, 0);
+    // SAFETY: this process's pseudo handle and two live numbers.
+    assert_ne!(unsafe { IsWow64Process2(GetCurrentProcess(), &mut its, &mut machine) }, 0);
+    machine == 0xAA64 // IMAGE_FILE_MACHINE_ARM64
+}
+
+/// The output of `run`, which sets itself a limit. None, and said, when Windows on Arm
+/// ended it, five times one after the other.
+///
+/// There a process whose memory is used up can be ended on the spot, with
+/// STATUS_INSUFFICIENT_RESOURCES; most likely it is the translator, which takes memory of
+/// its own from the same limit. The program can't help it (windows-11-arm runner,
+/// 2026-12-25): no exception comes (a handler put before all others heard none in 56 such
+/// ends), it is so with 64 MB kept from large requests as with 2, the same program on x64
+/// never ends so, and no code of ours ends with that number. Any other end counts as ever.
+pub fn limited(run: &mut std::process::Command, what: &str) -> Option<std::process::Output> {
+    const NO_RESOURCES: i32 = 0xC000_009A_u32 as i32;
+    for _ in 0..5 {
+        let out = run.output().unwrap();
+        if out.status.code() != Some(NO_RESOURCES) || !is_translated() {
+            return Some(out);
+        }
+        println!("told: {what}: Windows on Arm ended the program, 0xC000009A");
+    }
+    println!("{what}: ended by Windows on Arm each time, with 0xC000009A: skipped");
+    None
+}
+
 /// What was freed goes back to the system: Windows keeps none of it.
 pub fn settle() {}
 

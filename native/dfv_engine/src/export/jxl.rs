@@ -348,7 +348,7 @@ fn encode(
     // (Whether there is room was asked before: `export`, steps 9 to 12.)
     let memory = Memory::new(most as usize);
     let task = || done.task();
-    let encoded = run(&mut fetch, &mut sink, settings, &memory, &Workers { most: threads.max(1), cancel, done: Some(&task) });
+    let encoded = run(&mut fetch, &mut sink, settings, &memory, &Workers { most: threads.max(1), cancel, done: Some(&task), own: false });
     if let Some(stop) = fetch.stop {
         return Err(stop);
     }

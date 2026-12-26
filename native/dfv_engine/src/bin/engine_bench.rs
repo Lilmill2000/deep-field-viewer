@@ -16,7 +16,7 @@ use std::time::Instant;
 use dfv_engine::jpeg::{segments, set_damage_check, whole};
 use dfv_engine::mapped::Mapped;
 use dfv_engine::paths::long_path;
-use dfv_engine::{identify, Budget, Error, Frame, Kind, Store};
+use dfv_engine::{identify, Budget, Error, Frame, How, Kind, Store};
 
 /// As `dfv_app` has it.
 #[global_allocator]
@@ -27,7 +27,8 @@ engine_bench: time dfv_engine's open and decode, in-process (Gate 1)
 
 Usage:
   engine_bench [--runs N] [--warmup N] [--threads N] [--ram BYTES]
-               [--dump OUT.raw] [--no-check] [--label NAME] [--folder DIR] <file>...
+               [--dump OUT.raw] [--no-check] [--label NAME] [--folder DIR]
+               [--shown WxH] [--page N] <file>...
   engine_bench --webp-stages [--runs N] [--warmup N] [--threads N] <file.webp>...
   engine_bench --rich [--runs N] [--warmup N] [--threads N] [--ram BYTES] <file>...
   engine_bench --frames [--runs N] [--warmup N] [--threads N] [--ram BYTES]
@@ -42,6 +43,9 @@ Options:
   --no-check     skip the check of damaged data
   --label NAME   label for the JSON line (default: the file name)
   --folder DIR   every .jpg in DIR, one after another in one process
+  --shown WxH    as the viewer opens a picture for a room of that size: a drawing
+                 (SVG, a page of a PDF) is drawn as large as that
+  --page N       that page of a file of several, counted from 1
   --webp-stages  a lossy WebP's two stages timed apart (P5-5 step 1,
                  PHASE5_DESIGN 4.5): stage one alone, stage two alone on
                  one thread (from rows parsed before, into a frame already
@@ -73,6 +77,8 @@ struct Args {
     webp_stages: bool,
     rich: bool,
     frames: bool,
+    shown: Option<(f64, f64)>,
+    page: u32,
     files: Vec<PathBuf>,
 }
 
@@ -104,6 +110,11 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--webp-stages" => a.webp_stages = true,
             "--rich" => a.rich = true,
             "--frames" => a.frames = true,
+            "--shown" => {
+                let (w, h) = value(&mut it, arg)?.split_once('x').ok_or("--shown needs a size: 1600x900")?;
+                a.shown = Some((number(w, arg)?, number(h, arg)?));
+            }
+            "--page" => a.page = number::<u32>(value(&mut it, arg)?, arg)?.saturating_sub(1),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             s => a.files.push(PathBuf::from(s)),
         }
@@ -288,7 +299,11 @@ fn run_once(path: &Path, args: &Args) -> Result<(Run, Facts, Frame), Error> {
     }
     let cpu0 = cpu_seconds();
     let t0 = Instant::now();
-    let store = Store::open(path, budget)?;
+    let how = How { page: args.page, ..How::default() };
+    let store = match args.shown {
+        Some(room) => Store::open_shown(path, budget, how, std::sync::Arc::new(move || room))?,
+        None => Store::open_how(path, budget, how)?,
+    };
     let t_open = Instant::now();
     let h = store.header();
     let frame = store.frame()?;

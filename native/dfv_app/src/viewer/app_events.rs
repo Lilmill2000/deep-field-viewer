@@ -216,6 +216,9 @@ pub(super) fn message(win: Win, msg: Msg) {
         Msg::Bands => {
             bands::POSTED.store(false, Ordering::Release);
             update(win, with_app(|a| a.on_bands()));
+            if with_app(|a| a.tell_lost()) == Some(true) {
+                after(win);
+            }
         }
         Msg::Preview => update(win, with_app(|a| a.on_preview())),
         Msg::Region => update(win, with_app(|a| a.on_region())),
@@ -478,6 +481,7 @@ fn handled(win: Win, got: Option<Option<bool>>) -> bool {
 /// the open dialog (all but the windows run modal loops that paint this one);
 /// the dialog's choice is opened.
 pub(super) fn after(win: Win) {
+    with_app(|a| a.tell_lost());
     if with_app(|a| std::mem::take(&mut a.want_full)) == Some(true) {
         toggle_full_screen(win);
     }

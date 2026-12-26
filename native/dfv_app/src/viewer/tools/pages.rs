@@ -57,7 +57,8 @@ pub fn saved(store: &Store, key: &str) -> Option<String> {
     let h = store.header();
     if h.moves {
         let all = anim::takes(key);
-        return Some(if all { "All frames of the animation are saved." } else { "Only the animation's first frame is saved." }.into());
+        let one = if h.still_shown() { "Only the still picture beside the animation is saved." } else { "Only the animation's first frame is saved." };
+        return Some(if all { "All frames of the animation are saved." } else { one }.into());
     }
     let p = Pages::in_file(h, store.pages())?;
     Some(format!("Only this page ({} of {}) is saved.", p.page + 1, p.of))
@@ -67,7 +68,11 @@ pub fn saved(store: &Store, key: &str) -> Option<String> {
 pub fn one_saved(store: &Store) -> String {
     let h = store.header();
     let page = |p: Pages| format!("  \u{b7}  page {} of {}", p.page + 1, p.of);
-    if h.moves { "  \u{b7}  only the first frame".into() } else { Pages::in_file(h, store.pages()).map_or_else(String::new, page) }
+    match h.moves {
+        true if h.still_shown() => "  \u{b7}  only the still picture".into(),
+        true => "  \u{b7}  only the first frame".into(),
+        false => Pages::in_file(h, store.pages()).map_or_else(String::new, page),
+    }
 }
 
 /// The picture's file, as a save of the page shown is named after it: "scan_page2.tif",

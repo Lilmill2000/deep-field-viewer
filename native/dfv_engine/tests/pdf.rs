@@ -372,7 +372,7 @@ fn a_scan_with_words_is_not_written_over() {
         export::save(&store, &req, &dir.join("b.pdf"), &NONE).unwrap();
         assert!(open(&dir.join("b.pdf")).1 == picture(300, 400), "{name}");
         match export::save(&store, &req, &file, &NONE) {
-            Ok(_) => assert!(whole, "{name}"),
+            Ok(_) => assert!(whole && open(&file).1 == picture(300, 400), "{name}"),
             Err(Refusal::Words(e)) => assert!(!whole && e.reason.contains("another name") && std::fs::read(&file).unwrap() == data, "{name}: {e:?}"),
             other => panic!("{name}: {other:?}"),
         }
@@ -531,6 +531,177 @@ fn letters_that_the_standard_fonts_lack() {
     assert!(warning.as_ref().is_some_and(|w| w.contains("font")), "{warning:?}, {ink} dark pixels");
     let (_, _, warning) = written("/BaseFont /Helvetica", "A usual line");
     assert_eq!(warning, None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Letters, rectangles and straight lines are put on the page by themselves (P6-F18b,
+/// `vendor/hayro/src/plain.rs`): the same picture as when vello draws them, which it does
+/// with all that is there when a group begins, whatever else is over or under them.
+#[test]
+fn what_is_plain_is_drawn_as_the_rest() {
+    let _others = ALONE.read().unwrap_or_else(PoisonError::into_inner);
+    let dir = folder("plain");
+    let steps = [
+        "0.9 0.95 1 rg 20.3 20.7 500.4 700.1 re f",
+        "0 g BT /F 11 Tf 13 TL 40 700 Td (Letters on a colour, black) Tj T* 0.8 0.1 0.3 rg (and red) Tj ET",
+        "1 g BT /F 40 Tf 40.6 600.3 Td (White AWgy) Tj ET",
+        "0.2 0.5 0.3 rg 100 500 200.5 0.4 re f 100 490.2 0.3 60 re f",
+        "0 0 1 RG 2.3 w 60.2 400.4 120.7 80.1 re S 0 w 60 380 100.5 9.2 re S",
+        "0.3 G 0.7 w 50 370.3 m 480 370.3 l S 1 J 5 w 470.2 100 m 470.2 360 l S",
+        "/T gs 1 0 0 rg 90.5 420.5 200 90 re f 0 0.6 0 rg BT /F 30 Tf 100 430 Td (Half seen) Tj ET /S gs",
+        "0.5 g 60 60 m 400 340 l 200 500 l f",
+        "0 g BT /F 14 Tf 100 300 Td (Over a shape and under one, and once more) Tj ET",
+        "0.9 0.7 0 rg 300 280 m 350 330 l 330 250 l f",
+        "q 150.4 200.6 100.3 60.7 re W n 0.7 g 0 0 600 800 re f 0 g BT /F 25 Tf 140 215 Td (Cut by a clip) Tj ET Q",
+        "/B Do",
+        "BT /F 200 Tf 250 520 Td (Big) Tj ET 1 1 0 rg BT /F 12 Tf 280 560 Td (on the big ones, small) Tj ET",
+        "0.4 g -50 780.5 900 90 re f BT /F 18 Tf -9 772 Td (Over the edge) Tj ET",
+    ];
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    let resources = format!("/Font << /F {font} >> /XObject << /B 5 0 R /E 6 0 R >> /ExtGState << /T << /ca 0.5 >> /S << /ca 1 >> >>");
+    let more = [
+        // (A form, whose box goes through pixels and cuts what is in it.)
+        stream(
+            &format!("/Type /XObject /Subtype /Form /BBox [300.3 60.4 420.6 140.7] /Resources << /Font << /F {font} >> >>"),
+            b"0 1 1 rg 200 0 400 100.3 re f 3 w 300.3 60.4 120.3 80.3 re S 0 g BT /F 30 Tf 280 95 Td (In a box) Tj ET 330.2 20 9.7 200 re f",
+        ),
+        stream("/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Group << /S /Transparency >>", b""),
+    ];
+    let mut far = 0;
+    for from in 0..steps.len() {
+        let drawn = |between: &str| opened(&dir, &page_with(steps[from..].join(between).as_bytes(), &resources, &more)).1;
+        let (plain, rest) = (drawn("\n"), drawn("\n/E Do\n"));
+        let (n, most) = apart(&plain, &rest);
+        println!("from step {from}: {n} of {} bytes differ, by {most} at the most", plain.len());
+        assert!(most <= 1, "from step {from}: {most}");
+        far = far.max(n);
+    }
+    assert!(far < 3000, "{far} bytes");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The tip of a sharp corner reaches far past the line, and a line thinner than a pixel is
+/// drawn as wide as one: all of it is drawn, and lies over the letters that came before it.
+#[test]
+fn a_corner_is_drawn_to_its_tip() {
+    let _others = ALONE.read().unwrap_or_else(PoisonError::into_inner);
+    let dir = folder("corner");
+    let resources = "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    // (White that isn't plain: with it the whole page is vello's.)
+    let paper = "1 g 0 0 m 600 0 l 600 800 l 0 800 l 1 700 l f\n";
+    for wide in ["0", "0.05", "0.4"] {
+        for letters in ["", "1 0 0 rg BT /F 12 Tf 296 396 Td (illl) Tj ET\n"] {
+            let line = format!("{letters}0 G 100 M {wide} w 100 400 m 300 400 l 100 405 l S 300 300 m 304 100 l 308 300 l S");
+            let [one, all] = ["", paper].map(|paper| opened(&dir, &page_with(format!("{paper}{line}").as_bytes(), resources, &[])).1);
+            let (n, most) = apart(&one, &all);
+            assert!(most <= 1, "{wide} wide after {letters:?}: {n} bytes differ, by {most}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A letter that is a small picture, enlarged: its edge runs out into the clear pixels put around
+/// it, many pixels of the page past its own, wherever that ends beside the squares of 32. Also
+/// when the picture has fewer pixels than the page says.
+#[test]
+fn a_letter_that_is_a_picture_is_drawn_to_its_edge() {
+    let _others = ALONE.read().unwrap_or_else(PoisonError::into_inner);
+    let dir = folder("picture_letter");
+    // (White that isn't plain: with it the whole page is vello's.)
+    let paper = "1 g 0 0 m 600 0 l 600 800 l 0 800 l 1 700 l f\n";
+    let font = "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [.001 0 0 .001 0 0] \
+        /Encoding << /Differences [97 /a /b /c] >> /FirstChar 97 /LastChar 99 /Widths [1000 1000 1000] \
+        /CharProcs << /a 6 0 R /b 7 0 R /c 8 0 R >> /Resources << /XObject << /M 9 0 R /G 10 0 R /J 11 0 R >> >> >>";
+    let small = std::fs::read(common::fixture::dir().join("jpeg_grey.jpg")).unwrap();
+    let more = [
+        font.into(),
+        stream("", b"1000 0 0 0 1000 1000 d1 1000 0 0 1000 0 0 cm /M Do"),
+        stream("", b"1000 0 d0 1000 0 0 1000 0 0 cm /G Do"),
+        stream("", b"1000 0 d0 1000 0 0 1000 0 0 cm /J Do"),
+        image("/Width 8 /Height 8 /ImageMask true /BitsPerComponent 1 /Decode [1 0] /Interpolate true", &[0xFF, 0x81, 0x81, 0xBD, 0xBD, 0x81, 0x81, 0xFF]),
+        image("/Width 4 /Height 4 /ColorSpace /DeviceGray /BitsPerComponent 8 /Interpolate true", &[0, 90, 40, 9, 80, 200, 99, 0, 7, 120, 60, 30, 0, 50, 90, 0]),
+        image("/Width 4000 /Height 4000 /ColorSpace /DeviceGray /BitsPerComponent 8 /Interpolate true /Filter /DCTDecode", &small),
+    ];
+    // (76.8 are 160 pixels: 20 for each of the first picture's, 40 for the second's.)
+    for (letter, size) in [("a", 76.8), ("b", 76.8), ("c", 590.0)] {
+        for i in 0..8 {
+            let text = format!("0 g BT /F {size} Tf {0} {0} Td ({letter}) Tj ET", 3.0 + (600.0 - size) / 3.0 + f64::from(i) * 2.0);
+            let [one, all] = ["", paper].map(|paper| opened(&dir, &page_with(format!("{paper}{text}").as_bytes(), "/Font << /F 5 0 R >>", &more)).1);
+            let (n, most) = apart(&one, &all);
+            assert!(one.iter().any(|v| *v < 200), "{letter} isn't there");
+            assert!(most <= 1, "{letter} at {i}: {n} bytes differ, by {most}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Plain things and shapes beside each other and one over the other, by the thousand: no page
+/// takes much longer than with all of it given to vello, as what is in a group is.
+#[test]
+fn plain_things_among_shapes_take_no_longer() {
+    let _alone = ALONE.write().unwrap_or_else(PoisonError::into_inner);
+    let dir = folder("among");
+    let font = "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    let many = |n: usize, one: &dyn Fn(usize) -> String| (0..n).map(one).collect::<String>();
+    let clips = |n: usize, inner: String| {
+        let around = many(n, &|i| format!("q {0} {0} {1} {1} re W n\n", 1.0 + i as f64 * 0.02, 598.0 - i as f64 * 0.04));
+        around + &inner + &"Q\n".repeat(n)
+    };
+    // A box, a round shape on it, a letter on that.
+    let icon = |i: usize| {
+        let (x, y) = (30 + i % 50 * 11, 30 + i / 50 % 50 * 11);
+        let round = format!("{0} {1} m {0} {2} {3} {2} {3} {1} c f", x + 1, y + 4, y + 8, x + 8);
+        format!("0.8 0.9 1 rg {x} {y} 9 9 re f 0.2 0.3 0.8 rg {round} 1 g BT /F 5 Tf {} {y} Td (A) Tj ET\n", x + 3)
+    };
+    // Lines, and shapes that touch none of them.
+    let beside = |n: usize| {
+        let at = |i: usize| (i % 39 * 15, i / 39 % 50 * 15);
+        let line = |i| format!("{}.5 {}.1 .7 .3 re f\n", at(i).0, at(i).1 + i / 1950 % 14);
+        let shape = |i| format!("{0}.5 {1} m {2}.4 {1} l {2} {1}.9 l f\n", at(i).0 + 9, at(i).1 + 5, at(i).0 + 10);
+        many(n, &line) + &many(n, &shape)
+    };
+    let table = many(2700, &|i| format!("{} {} 20 .5 re f\n", 20 + i % 28 * 20, 20 + i / 28 * 8))
+        + &many(4000, &|i| format!("{0} {1} m {2} {1} l {2} {3} {0} {3} {0} {1} c f\n", 25 + i % 140 * 4, 23 + i / 140 * 16, 27 + i % 140 * 4, 26 + i / 140 * 16));
+    // Shapes whose boxes are the page, with nothing plain in them.
+    let specks = |i: usize| {
+        let (x, y) = (5.0 + i as f64 % 9.7, 5.0 + i as f64 % 8.9);
+        format!("{x} {y} m {0} {y} l {x} {1} l h {2} {3} m {4} {3} l {2} {5} l f\n", x + 0.2, y + 0.2, x + 560.0, y + 780.0, x + 560.2, y + 780.2)
+    };
+    // Shapes on plain things in a clip of long curves.
+    let small = |i: usize| (20 + i % 20 * 28, 20 + i / 20 * 40);
+    let curls = many(200, &|i| format!("{} {} 3 3 re f\n", small(i).0, small(i).1))
+        + "q 0 0 m "
+        + &many(40, &|i| format!("{} {} {} {} {} {} c\n", i * 997 % 4200, i * 1409 % 5600, 600 - i as i64 * 1201 % 2400, 800 - i as i64 * 1709 % 3200, i * 331 % 600, i % 2 * 800))
+        + "h W n\n"
+        + &many(200, &|i| format!("{0} {1} m {2} {1} l {0} {3} l f\n", small(i).0, small(i).1, small(i).0 + 3, small(i).1 + 2))
+        + "Q\n";
+    for (name, large, content) in [
+        ("a table", false, table),
+        ("20,000 lines and shapes apart", false, beside(20_000)),
+        ("icons", false, many(1500, &icon)),
+        ("icons in 5 clips", false, clips(5, many(1500, &icon))),
+        ("icons in 3,000 clips", false, clips(3000, many(1500, &icon))),
+        ("specks at opposite corners", true, "594 2 1 1 re f\n".to_string() + &many(20_000, &specks)),
+        ("shapes in a clip of long curves", false, curls),
+    ] {
+        let form = stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 600 800] /Group << /S /Transparency >> /Resources << {font} >>"), content.as_bytes());
+        let pages = [page_with(content.as_bytes(), font, &[]), page_with(b"/G Do", "/XObject << /G 5 0 R >>", &[form])];
+        // (Four times as wide and high: 33 megapixels.)
+        let [one, all] = pages.map(|page| if large { with(page, "/Contents", "/UserUnit 4 /Contents") } else { page });
+        let shown = |page: &[u8]| {
+            let begun = Instant::now();
+            let rgb = opened(&dir, page).1;
+            (begun.elapsed(), rgb)
+        };
+        tries::tried(name, 2, || {
+            let [(took, rgb), (whole, want)] = [&one, &all].map(|page| shown(page));
+            let (n, most) = apart(&rgb, &want);
+            println!("{name}: {took:?}, all vello's {whole:?}; {n} bytes differ, by {most}");
+            // (In a group vello rounds once more: two levels by itself.)
+            assert!(most <= 3, "{name}: {n} bytes differ, by {most}");
+            if took < whole * 3 / 2 + Duration::from_millis(15) { Ok(()) } else { Err(format!("{took:?}, all vello's {whole:?}")) }
+        });
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

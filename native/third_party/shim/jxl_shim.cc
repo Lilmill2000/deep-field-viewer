@@ -188,6 +188,7 @@ DFV_GUARD(JxlDecoderStatus, JxlDecoderSetImageOutBitDepth, JXL_DEC_ERROR, (JxlDe
           (dec, depth))
 DFV_GUARD(JxlDecoderStatus, JxlDecoderSetUnpremultiplyAlpha, JXL_DEC_ERROR, (JxlDecoder* dec, JXL_BOOL unpremultiply),
           (dec, unpremultiply))
+DFV_GUARD(JxlDecoderStatus, JxlDecoderSetKeepOrientation, JXL_DEC_ERROR, (JxlDecoder* dec, JXL_BOOL keep), (dec, keep))
 DFV_GUARD(JxlDecoderStatus, JxlDecoderGetExtraChannelInfo, JXL_DEC_ERROR,
           (const JxlDecoder* dec, size_t index, JxlExtraChannelInfo* info), (dec, index, info))
 DFV_GUARD(JxlDecoderStatus, JxlDecoderGetColorAsEncodedProfile, JXL_DEC_ERROR,
@@ -198,6 +199,11 @@ DFV_GUARD(JxlDecoderStatus, JxlDecoderGetColorAsICCProfile, JXL_DEC_ERROR,
           (const JxlDecoder* dec, JxlColorProfileTarget target, uint8_t* icc, size_t size), (dec, target, icc, size))
 DFV_GUARD(JxlDecoderStatus, JxlDecoderSetPreferredColorProfile, JXL_DEC_ERROR, (JxlDecoder* dec, const JxlColorEncoding* color),
           (dec, color))
+// DFV's own, which build_deps.py puts into libjxl.
+extern "C" JxlDecoderStatus JxlDecoderDfvBegin(JxlDecoder* dec, size_t* unit);
+extern "C" JxlDecoderStatus JxlDecoderDfvRow(JxlDecoder* dec, size_t row, size_t* border);
+DFV_GUARD(JxlDecoderStatus, JxlDecoderDfvBegin, JXL_DEC_ERROR, (JxlDecoder* dec, size_t* unit), (dec, unit))
+DFV_GUARD(JxlDecoderStatus, JxlDecoderDfvRow, JXL_DEC_ERROR, (JxlDecoder* dec, size_t row, size_t* border), (dec, row, border))
 
 // ---- the encoder ----------------------------------------------------------
 

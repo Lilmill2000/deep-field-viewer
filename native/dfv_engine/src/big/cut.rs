@@ -100,6 +100,8 @@ pub(super) fn packed(from: &Source, size: Size, order: Order, start: At, readers
         how: format!("{} via {}", got.kind.as_deref().unwrap_or_default(), got.via.unwrap_or(name)),
         turn: 1,
         ppi: None,
+        moves: false,
+        apart: None,
     })
 }
 

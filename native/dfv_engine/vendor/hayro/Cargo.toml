@@ -7,7 +7,11 @@
 # scene asks hayro_syntax::dfv whether to stop and counts what it keeps, pictures,
 # masks and tiles ask for their memory, a line of more than 200,000 dashes is drawn
 # whole, and a path that vello would draw for more than some seconds in one go
-# ends the work (src/path.rs). Why: see ../hayro-syntax/Cargo.toml.
+# ends the work (src/path.rs). Why: see ../hayro-syntax/Cargo.toml. Letters, rectangles
+# and straight lines on the page itself aren't put into the scene but written down
+# (src/plain.rs, a file of ours; `render_into` gives them back), and a letter's picture is
+# one number for each pixel (src/glyph_cache.rs): a page of text in a third of the time.
+# Two functions take `&dyn Fn` and a value, not `impl`: 25 KB less program.
 
 [package]
 edition = "2024"

@@ -65,8 +65,10 @@ fn decode_context<'a>(
         .unwrap_or((obj.width(), obj.height()));
 
     // DFV CHANGE: whether there is memory for its samples, before and after they are RGB.
-    let channels = color_space.as_ref().map_or(4, |c| c.num_components().max(3));
-    hayro_syntax::dfv::room(hayro_syntax::dfv::bytes(width, height, 2 * u64::from(channels)));
+    // (What else it takes for a while is asked for where it is taken.)
+    let channels = color_space.as_ref().map_or(4, |c| c.num_components());
+    let each = u64::from(channels) + u64::from(channels.max(3));
+    hayro_syntax::dfv::room(hayro_syntax::dfv::bytes(width, height, each));
 
     let color_space = color_space
         .or_else(|| {
@@ -131,7 +133,9 @@ fn fix_image_length<T: Copy>(
         *height = image.len().div_ceil(row_len) as u32;
 
         if !image.len().is_multiple_of(row_len) {
-            image.extend(iter::repeat_n(filler, row_len - (image.len() % row_len)));
+            let more = row_len - (image.len() % row_len);
+            hayro_syntax::dfv::all(image, more); // DFV CHANGE: this alone, and asked for.
+            image.extend(iter::repeat_n(filler, more));
         }
     }
 
@@ -200,7 +204,7 @@ fn decode_u8_samples(
             })
         }
         1..16 => {
-            let mut buf = Vec::with_capacity(capacity);
+            let mut buf = with_room(capacity);
             for_each_sample(
                 data,
                 width,
@@ -215,29 +219,35 @@ fn decode_u8_samples(
 
             Some(buf)
         }
-        16 => Some(
-            data.as_chunks::<2>()
-                .0
-                .iter()
-                .enumerate()
-                .map(|(index, value)| {
-                    decode_component(
-                        u16::from_be_bytes([value[0], value[1]]) as u32,
-                        index % num_components,
-                    )
-                })
-                .collect::<Option<Vec<_>>>()?,
-        ),
+        // DFV CHANGE: into a list of the right length. (One made from an iterator of
+        // options grows as it is filled.)
+        16 => {
+            let values = data.as_chunks::<2>().0;
+            let mut buf = with_room(values.len());
+            for (index, value) in values.iter().enumerate() {
+                let value = u16::from_be_bytes(*value) as u32;
+                buf.push(decode_component(value, index % num_components)?);
+            }
+            Some(buf)
+        }
         _ => None,
     }
 }
 
+/// DFV CHANGE: `Vec::with_capacity`, which ends the work on the page when there isn't the memory.
+fn with_room<T>(capacity: usize) -> Vec<T> {
+    let mut buf = Vec::new();
+    hayro_syntax::dfv::all(&mut buf, capacity);
+    buf
+}
+
 fn decode_8bit_samples(data: &[u8], num_components: usize, lut: &[u8]) -> Vec<u8> {
+    let mut buf = with_room(data.len()); // DFV CHANGE
     if num_components == 1 {
-        return data.iter().map(|value| lut[*value as usize]).collect();
+        buf.extend(data.iter().map(|value| lut[*value as usize]));
+        return buf;
     }
 
-    let mut buf = Vec::with_capacity(data.len());
     for pixel in data.chunks(num_components) {
         for (component, value) in pixel.iter().enumerate() {
             buf.push(lut[component * 256 + *value as usize]);
@@ -276,6 +286,7 @@ fn decode_packed_samples(
             }
         }
 
+        hayro_syntax::dfv::room((row_samples * height as usize) as u64); // DFV CHANGE
         let mut buf = vec![0; row_samples * height as usize];
         for (index, out) in buf.chunks_exact_mut(row_samples).enumerate() {
             let row = row_data(index);
@@ -289,7 +300,7 @@ fn decode_packed_samples(
         return buf;
     }
 
-    let mut buf = Vec::with_capacity(row_samples * height as usize);
+    let mut buf = with_room(row_samples * height as usize); // DFV CHANGE
     for row in 0..height as usize {
         hayro_syntax::dfv::check(); // DFV CHANGE
         let row = row_data(row);
@@ -337,7 +348,7 @@ fn unpack_samples(
 
     match bits_per_component {
         1..8 | 9..16 => {
-            let mut buf = Vec::with_capacity(capacity);
+            let mut buf = with_room(capacity); // DFV CHANGE
             for_each_sample(
                 data,
                 width,
@@ -352,14 +363,18 @@ fn unpack_samples(
 
             Some(buf)
         }
-        8 => Some(data.iter().map(|value| *value as u16).collect()),
-        16 => Some(
-            data.as_chunks::<2>()
-                .0
-                .iter()
-                .map(|value| u16::from_be_bytes([value[0], value[1]]))
-                .collect(),
-        ),
+        // DFV CHANGE (both)
+        8 => {
+            let mut buf = with_room(data.len());
+            buf.extend(data.iter().map(|value| *value as u16));
+            Some(buf)
+        }
+        16 => {
+            let values = data.as_chunks::<2>().0;
+            let mut buf = with_room(values.len());
+            buf.extend(values.iter().map(|value| u16::from_be_bytes(*value)));
+            Some(buf)
+        }
         _ => None,
     }
 }

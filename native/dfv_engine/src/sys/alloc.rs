@@ -51,16 +51,7 @@ pub(super) unsafe fn plain(layout: Layout, zeroed: bool) -> *mut u8 {
 /// not to take from them: Windows' own heap can't bear it (`spare::keeps_away`).
 #[cfg(windows)]
 fn leaves_some() -> bool {
-    dfv_core::api::can_have(LEAVES.load(std::sync::atomic::Ordering::Relaxed))
-}
-
-/// How much that is.
-#[cfg(windows)]
-static LEAVES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2 << 20);
-
-#[cfg(windows)]
-pub fn leave(bytes: usize) {
-    LEAVES.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    dfv_core::api::can_have(2 << 20)
 }
 
 // SAFETY: every block is `System`'s, `counted`'s or `spare`'s, asked for and

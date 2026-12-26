@@ -21,11 +21,12 @@ use crate::jpeg;
 use crate::mapped::Mapped;
 use crate::messages;
 use crate::planner::Planned;
+use crate::room;
 use crate::sink::upright_size;
 use crate::sizeless::{self, size_at, Draws, Sizeless, MAX_SIDE};
 use crate::sniff::Kind;
 use crate::store::{Header, Plan, RowsDone, Whole};
-use crate::svg::{on_page, sized};
+use crate::svg::sized;
 use crate::work::{spread, workers_for_in, COPY_BYTES};
 
 mod doc;
@@ -126,11 +127,7 @@ impl Page {
         if rgb.len() != row * view.height as usize {
             return Err(Error::internal("the page and the frame differ in size"));
         }
-        page::draw(&self.doc, self.number, view, ram, stop, |y0, rgba| {
-            let from = y0 as usize * row;
-            on_page(rgba, &mut rgb[from..from + rgba.len() / 4 * 3]);
-            done(y0 + (rgba.len() / 4 / view.width as usize) as u32);
-        })
+        page::draw(&self.doc, self.number, view, ram, rgb, stop, done)
     }
 }
 
@@ -148,7 +145,7 @@ impl Draws for Page {
     }
 
     fn holds(&self) -> u64 {
-        self.doc.holds
+        self.doc.holds()
     }
 }
 
@@ -168,7 +165,7 @@ impl Whole for DrawnPage {
     }
 
     fn holds(&self) -> u64 {
-        self.page.doc.holds + page::STRIPS
+        self.page.doc.holds() + page::STRIPS
     }
 }
 
@@ -208,7 +205,7 @@ fn as_jpeg(header: Header, doc: &Doc, jpeg: Jpeg, photo: &Photo, budget: Budget)
     let data = match jpeg {
         // (Mapped again: this one then goes when the picture does.)
         Jpeg::In(place) if doc.mapped => Mapped::open_range(&header.file, place.start as u64, place.len() as u64, budget.ram, "PDF")?,
-        Jpeg::In(place) => Mapped::from_vec(copied(&doc.bytes()[place])?),
+        Jpeg::In(place) => Mapped::from_vec(room::copied(&doc.bytes()[place])?),
         Jpeg::Own(data) => Mapped::from_vec(data),
     };
     let data = Arc::new(data);
@@ -220,18 +217,11 @@ fn as_jpeg(header: Header, doc: &Doc, jpeg: Jpeg, photo: &Photo, budget: Budget)
         return Ok(None);
     }
     said.facts.turn = photo.turn;
-    said.facts.icc = photo.icc.clone();
+    said.facts.icc = photo.icc.as_deref().map(room::profile);
     if let Some(planned) = jpeg::parallel::plan_parallel_from(header.clone(), data.clone(), &walk)? {
         return Ok(Some(planned));
     }
     jpeg::whole::plan_whole_from(header, data, walk, None).map(Some)
-}
-
-fn copied(data: &[u8]) -> Result<Vec<u8>, Error> {
-    let mut copy = Vec::new();
-    copy.try_reserve_exact(data.len()).map_err(|_| no_memory())?;
-    copy.extend_from_slice(data);
-    Ok(copy)
 }
 
 fn no_memory() -> Error {
@@ -271,6 +261,6 @@ impl Whole for PhotoPage {
     }
 
     fn holds(&self) -> u64 {
-        self.doc.holds
+        self.doc.holds()
     }
 }

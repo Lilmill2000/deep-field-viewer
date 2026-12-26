@@ -5,8 +5,6 @@
 
 use super::*;
 use crate::anim::{self, Info, Rect, Shown, Times};
-use crate::error::ErrorKind;
-use crate::RAM_SHARE;
 
 /// So many frames are counted when it is opened; a film of more plays as well.
 const COUNTED: u32 = 10_000;
@@ -72,7 +70,7 @@ impl JxlFrames {
         let px = u64::from(w) * u64::from(h);
         anim::fits(NAME, w, h, beside(px, channels), budget)?;
         let left = (budget.ram as f64 * RAM_SHARE) as u64 - px * 4;
-        let workers = Box::new(Workers { most: budget.workers, cancel: &NEVER, done: None });
+        let workers = Box::new(Workers { most: budget.workers, cancel: &NEVER, done: None, own: false });
         let [ticks, per, loops, _] = head.animation;
         let info = Info {
             width: w,

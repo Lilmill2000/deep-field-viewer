@@ -6,6 +6,9 @@
 
 use std::marker::PhantomData;
 use std::ops::Range;
+use std::sync::OnceLock;
+
+use crate::work::{spread_apart, workers_for_in};
 
 /// Where the coded picture's pixels go in the upright one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +53,26 @@ impl Place {
         (of(&self.col), of(&self.row))
     }
 
+    /// The rows `y` of the upright picture, as if they were all of it.
+    pub fn rows(mut self, y: Range<usize>) -> Place {
+        let by = self.row[1] + self.row[2];
+        // The coded rows (or columns) that the first and the last of them are.
+        let from = |y: usize| ((y as isize - self.row[0]) * by) as usize;
+        let (a, b) = (from(y.start), from(y.end - 1));
+        let k = usize::from(self.row[1] == 0);
+        (self.crop[k], self.crop[k + 2]) = (a.min(b), a.max(b) + 1);
+        self.row[0] -= y.start as isize;
+        self.size.1 = y.len();
+        self
+    }
+
+    /// What is turned into RGB for the pixels shown ([`parted`]): from an even column on,
+    /// where halved chroma has a sample. The tiles of every layer must reach that far.
+    pub fn from_even(&self) -> [usize; 4] {
+        let [left, top, right, bottom] = self.crop;
+        [left & !1, top, right, bottom]
+    }
+
     /// Neither turned nor mirrored.
     pub fn upright(&self) -> bool {
         self.col[1] == 1 && self.row[2] == 1
@@ -66,6 +89,68 @@ pub(crate) fn crop_start(whole: usize, part: usize, off: (i32, u32)) -> Option<u
     }
     let start = (twice / (2 * d)) as usize;
     (start + part <= whole).then_some(start)
+}
+
+/// The columns and the rows of tiles, `grid` of them of the size `tile`, that the
+/// pixels `[left, top, right, bottom]` of the picture need, with a sample of chroma
+/// more on every side (`halved`: as shifts, across and down).
+pub(crate) fn tiles_under(grid: (usize, usize), tile: (usize, usize), crop: [usize; 4], halved: (usize, usize)) -> [Range<usize>; 2] {
+    let along = |n: usize, tile: usize, from: usize, to: usize, more: usize| (from.saturating_sub(more) / tile).min(n - 1)..(to + more).div_ceil(tile).min(n);
+    let [l, t, r, b] = crop;
+    [along(grid.0, tile.0, l, r, 2 * halved.0), along(grid.1, tile.1, t, b, 2 * halved.1)]
+}
+
+/// `f` for the coded pixels of `place` in parts, by at most `workers` threads that are
+/// not the pool's: `rows` rows at a time of whole ones, or 128 columns where they
+/// become rows. (All of [`Place::from_even`].)
+pub(crate) fn parted(place: &Place, rows: usize, workers: usize, f: &(dyn Fn(Range<usize>, Range<usize>) + Sync)) {
+    /// Pixels that are worth another thread to turn into RGB.
+    const PIXELS_A_WORKER: usize = 1 << 17;
+    let [left, top, right, bottom] = place.from_even();
+    let (x, y, rows_stay) = (left..right, top..bottom, place.col[1] != 0);
+    let (along, step) = if rows_stay { (&y, rows) } else { (&x, 128) };
+    let workers = workers_for_in(x.len() * y.len(), PIXELS_A_WORKER, workers);
+    spread_apart(along.len().div_ceil(step), workers, &|k| {
+        let part = along.start + k * step..along.end.min(along.start + (k + 1) * step);
+        if rows_stay { f(x.clone(), part) } else { f(part, y.clone()) }
+    });
+}
+
+/// The decoded tiles of a picture that is made a few rows at a time (`big`).
+pub(crate) struct Kept<F> {
+    grid: (usize, usize),
+    tile: (usize, usize),
+    /// Row by row; those not needed yet, or not any more, are empty.
+    pub tiles: Vec<OnceLock<F>>,
+}
+
+impl<F> Kept<F> {
+    pub fn new(grid: (usize, usize), tile: (usize, usize)) -> Kept<F> {
+        Kept { grid, tile, tiles: (0..grid.0 * grid.1).map(|_| OnceLock::new()).collect() }
+    }
+
+    /// Get ready for the pixels `crop`: the tiles `missing` for them, and of the
+    /// others those let go that lie more than `slack` rows or columns of tiles away.
+    /// (Rows are asked for in about their order: a thread may be a little ahead.)
+    pub fn turn_over(&mut self, crop: [usize; 4], halved: (usize, usize), slack: usize, mut missing: impl FnMut(usize)) {
+        let [across, down] = tiles_under(self.grid, self.tile, crop, halved);
+        let near = |r: &Range<usize>, k: usize| k + slack >= r.start && k < r.end + slack;
+        for (i, tile) in self.tiles.iter_mut().enumerate() {
+            let (x, y) = (i % self.grid.0, i / self.grid.0);
+            if !near(&across, x) || !near(&down, y) {
+                tile.take();
+            } else if across.contains(&x) && down.contains(&y) && tile.get().is_none() {
+                missing(i);
+            }
+        }
+    }
+
+    /// The most tiles there are at once, if `rows` rows of the picture are asked for
+    /// at a time, or columns where it lies on its `side`.
+    pub fn most(&self, side: bool, rows: usize, slack: usize) -> usize {
+        let ((n, tile), other) = if side { ((self.grid.0, self.tile.0), self.grid.1) } else { ((self.grid.1, self.tile.1), self.grid.0) };
+        ((rows + 2).div_ceil(tile) + 1 + 2 * slack).min(n) * other
+    }
 }
 
 /// Rows that are turned a quarter at a time: 16 rows of 512 pixels stay in
@@ -198,6 +283,53 @@ pub(crate) mod tests {
             p = p.quarter();
         }
         turn.1.map_or(p, |axis| p.mirrored(axis))
+    }
+
+    #[test]
+    fn some_rows_come_from_their_part_of_it() {
+        for crop in [None, Some((2, 1, 5, 4))] {
+            for turn in TURNS {
+                let mut whole = Place::whole(8, 6);
+                if let Some((l, t, w, h)) = crop {
+                    whole = whole.cropped(l, t, w, h);
+                }
+                let whole = placed(whole, turn);
+                for y0 in 0..whole.size.1 {
+                    for y1 in y0 + 1..=whole.size.1 {
+                        let part = whole.rows(y0..y1);
+                        assert_eq!(part.size, (whole.size.0, y1 - y0));
+                        let [l, t, r, b] = part.crop;
+                        assert_eq!((r - l) * (b - t), part.size.0 * part.size.1, "{crop:?} {turn:?} {y0}..{y1}");
+                        for (x, y) in (t..b).flat_map(|y| (l..r).map(move |x| (x, y))) {
+                            let ((c, row), all) = (part.at(x, y), whole.at(x, y));
+                            assert!((0..(y1 - y0) as isize).contains(&row) && (c, row + y0 as isize) == all, "{crop:?} {turn:?} {y0}..{y1}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(tiles_under((4, 3), (64, 64), [64, 0, 128, 64], (1, 1)), [0..3, 0..2]);
+        assert_eq!(tiles_under((4, 3), (64, 64), [64, 0, 128, 64], (0, 0)), [1..2, 0..1]);
+        assert_eq!(tiles_under((4, 3), (64, 64), [200, 130, 251, 190], (1, 0)), [3..4, 2..3]);
+    }
+
+    #[test]
+    fn tiles_are_kept_while_they_are_near() {
+        let mut kept = Kept::<usize>::new((2, 4), (64, 64));
+        let mut ask = |y0: usize, y1: usize, slack: usize| {
+            let mut missing = Vec::new();
+            kept.turn_over([0, y0, 100, y1], (1, 1), slack, |i| missing.push(i));
+            missing.iter().for_each(|&i| kept.tiles[i].set(i).unwrap());
+            (missing, kept.tiles.iter().filter(|t| t.get().is_some()).count())
+        };
+        assert_eq!(ask(0, 32, 0), (vec![0, 1], 2));
+        assert_eq!(ask(32, 64, 0), (vec![2, 3], 4));
+        assert_eq!(ask(64, 96, 0), (vec![], 4), "the chroma above them");
+        assert_eq!(ask(96, 120, 0), (vec![], 2));
+        assert_eq!(ask(192, 256, 1), (vec![4, 5, 6, 7], 6));
+        assert_eq!(ask(66, 100, 1), (vec![], 4), "a thread that was behind");
+        let most = |side, rows, slack| kept.most(side, rows, slack);
+        assert_eq!([most(false, 64, 0), most(false, 60, 0), most(false, 64, 1), most(true, 1, 0)], [6, 4, 8, 8]);
     }
 
     #[test]

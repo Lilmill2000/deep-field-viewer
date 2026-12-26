@@ -65,6 +65,9 @@ moxcms.opt-level = "s"
 pic-scale.opt-level = "s"
 read-fonts.opt-level = "s"
 skrifa.opt-level = "s"
+# What a screen reader is told of the window (P6-F20b): asked for only while one runs.
+accesskit_consumer.opt-level = "s"
+accesskit_windows.opt-level = "s"
 
 # Changed by us, what and why in their Cargo.toml: of the flashraw crates the one
 # with Canon's white level (the others are the published ones), and the title bar
@@ -83,6 +86,8 @@ hayro-font = { path = "dfv_engine/vendor/hayro-font" }
 hayro = { path = "dfv_engine/vendor/hayro" }
 hayro-interpret = { path = "dfv_engine/vendor/hayro-interpret" }
 hayro-syntax = { path = "dfv_engine/vendor/hayro-syntax" }
+# What hayro draws with: its lists ask for their memory (P6-W5c; its Cargo.toml).
+vello_cpu = { path = "dfv_engine/vendor/vello_cpu" }
 # The JPEG XR codec, which hands on the rows of a picture and whose writer can be stopped
 # (P6-F20b, P6-N5; its Cargo.toml).
 jxr-native = { path = "dfv_engine/vendor/jxr-native" }

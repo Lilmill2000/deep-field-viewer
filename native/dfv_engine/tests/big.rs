@@ -33,6 +33,8 @@ fn short(name: &str) -> Budget {
     let ram = match name {
         // (Rows of four components.)
         "see_through.jp2" => 40 << 20,
+        // (It keeps 1.4 bytes a pixel, and some rows of groups.)
+        _ if name.ends_with(".jxl") => 38 << 20,
         _ if name.ends_with(".jp2") || name.ends_with(".jxr") => 32 << 20,
         _ => SHORT.ram,
     };
@@ -474,7 +476,7 @@ fn sources(d: &Path) -> Vec<(String, PathBuf)> {
         }
     }
     for (from, name, lossless) in [("rgb.ppm", "lossy", false), ("rgb.ppm", "lossless", true), ("see_through.tga", "see_through", false)] {
-        for key in &["webp", "jxr", "jp2"] {
+        for key in &["webp", "jxr", "jp2", "jxl"] {
             let path = d.join(format!("{name}.{key}"));
             save(&d.join(from), PLENTY, &Request { lossless, quality: Some(80), ..request(key) }, &path, &NEVER).unwrap();
             all.push((format!("{name}.{key}"), path));
@@ -492,9 +494,7 @@ fn sources(d: &Path) -> Vec<(String, PathBuf)> {
 fn whole(path: &Path) -> (Store, Frame) {
     let store = Store::open(path, PLENTY).unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
     let (frame, outcome) = store.load_frame().unwrap();
-    // (Of inks with a channel more it says what libvips says.)
-    let libvips = outcome.warning.as_ref().is_some_and(|w| w.contains("linear: vector"));
-    assert!(outcome.warning.is_none() || libvips && path.to_string_lossy().contains("rest_five"), "{}: {:?}", path.display(), outcome.warning);
+    assert!(outcome.warning.is_none(), "{}: {:?}", path.display(), outcome.warning);
     (store, frame)
 }
 
@@ -1000,6 +1000,9 @@ fn a_sample_opens() {
         ms(since)
     };
     let (far, again, near) = (part(h - 800), part(h - 900), part(h / 3));
+    // (An AVIF in one piece keeps its planes for as long as it is looked into; and the
+    // next one is told of all the memory again.)
+    drop((reader, frame));
     // Cancelled while it loads, and while a far part is looked for before the load
     // has come there. (On a busy PC any thread may wait for its turn: the best of
     // a few tries.)

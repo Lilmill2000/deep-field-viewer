@@ -298,7 +298,7 @@ class Notices:
         except FileNotFoundError:
             raise Stop(f"{program} is not on this PC's PATH: the crates can't be listed without it") from None
         if r.returncode:
-            raise Stop(f"`{' '.join(line)}` failed:\n{r.stderr.decode('utf-8', 'replace').strip()}")
+            raise Stop(f"`{' '.join(line)}` failed (exit code {r.returncode}):\n{r.stderr.decode('utf-8', 'replace').strip()}")
         return r.stdout.decode("utf-8")
 
     def read_crates(self):

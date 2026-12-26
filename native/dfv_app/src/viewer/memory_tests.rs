@@ -126,7 +126,7 @@ fn the_window_outlives_pictures_that_do_not_fit() {
         let me = std::env::current_exe().unwrap();
         let mut run = Command::new(me);
         run.args(["--exact", "viewer::memory_tests::child", "--nocapture", "--test-threads=1"]).env(CHILD, format!("{mb} {}", dir.display()));
-        let out = job::felt(&mut run).output().unwrap();
+        let Some(out) = job::limited(&mut run, &format!("with {mb} MB")) else { continue };
         let (said, errors) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         let line = said.lines().find(|l| l.starts_with("viewer: "));
         let Some(line) = line.filter(|_| out.status.success()) else { panic!("with {mb} MB: {}: {said}\n{errors}", out.status) };

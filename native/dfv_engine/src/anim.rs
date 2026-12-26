@@ -22,7 +22,7 @@ use crate::avif::frames::AvifFrames;
 use crate::budget::Budget;
 use crate::error::Error;
 use crate::jxl::frames::JxlFrames;
-use crate::mapped::Mapped;
+use crate::mapped::{Mapped, Reading};
 use crate::messages;
 use crate::png::frames::ApngFrames;
 use crate::small::nsgif::GifFrames;
@@ -118,16 +118,17 @@ pub fn open(path: &Path, kind: Kind, budget: Budget) -> Result<Option<Box<dyn Fr
 
 /// The same of a file read into memory (it is not in `budget`). While one is
 /// mapped, Windows lets nobody put it in the recycle bin or write a shorter
-/// one over it, and a drive that goes away ends the program.
+/// one over it, and a drive that goes away ends the film.
 pub fn open_bytes(file: Vec<u8>, kind: Kind, budget: Budget) -> Result<Option<Box<dyn Frames>>, Error> {
     opened(kind, budget, Box::new(|_| Ok(Mapped::from_vec(file))))
 }
 
 // (Boxes: so there is one of it, and of `Reader`, in the program.)
 fn opened(kind: Kind, budget: Budget, file: Box<dyn FnOnce(&str) -> Result<Mapped, Error> + '_>) -> Result<Option<Box<dyn Frames>>, Error> {
-    fn boxed<S: Source + 'static>(source: S) -> Box<dyn Frames> {
-        Box::new(Reader { source: Box::new(source), failed: None })
+    fn boxed<S: Source + 'static>(source: S) -> Box<dyn Source> {
+        Box::new(source)
     }
+    let reading = Reading::default();
     // (A panic here would be the player's thread's end.)
     let read = AssertUnwindSafe(|| match kind {
         Kind::Gif => Ok(GifFrames::read(file("GIF")?, budget)?.map(boxed)),
@@ -137,7 +138,8 @@ fn opened(kind: Kind, budget: Budget, file: Box<dyn FnOnce(&str) -> Result<Mappe
         Kind::JpegXl => Ok(JxlFrames::read(file("JPEG XL")?, budget)?.map(boxed)),
         _ => Ok(None),
     });
-    unless_no_memory(messages::NO_MEMORY_OPEN, || catch_unwind(read).unwrap_or_else(|p| Err(panic_error(p))))
+    let source = unless_no_memory(messages::NO_MEMORY_OPEN, || reading.run(|| catch_unwind(read).unwrap_or_else(|p| Err(panic_error(p)))))?;
+    Ok(source.map(|source| Box::new(Reader { source, reading, failed: None }) as Box<dyn Frames>))
 }
 
 // -----------------------------------------------------------------------------
@@ -154,6 +156,8 @@ pub(crate) trait Source: Send {
 
 struct Reader {
     source: Box<dyn Source>,
+    /// The film's file, if it is mapped.
+    reading: Reading,
     failed: Option<Error>,
 }
 
@@ -169,7 +173,7 @@ impl Frames for Reader {
         let source = &mut self.source;
         // (A film that lacks memory is no film that breaks off: P6-W5b.)
         let r = or_no_memory(cancel, messages::NO_MEMORY_TO_READ, || {
-            catch_unwind(AssertUnwindSafe(|| source.step(cancel))).unwrap_or_else(|p| Err(panic_error(p)))
+            self.reading.run(|| catch_unwind(AssertUnwindSafe(|| source.step(cancel))).unwrap_or_else(|p| Err(panic_error(p))))
         });
         self.failed = r.as_ref().err().cloned();
         r

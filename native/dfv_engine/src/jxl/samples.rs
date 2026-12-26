@@ -46,7 +46,7 @@ pub(crate) fn memory(samples: u128) -> u128 {
 /// The picture into `out`: `size`'s pixels, `channels` samples of `of` each.
 /// libjxl may take `most` bytes.
 pub(crate) fn samples(data: &[u8], out: &mut [u8], channels: usize, of: Type, most: usize, cancel: &AtomicI32, workers: usize) -> Result<(), Error> {
-    let workers = Workers { most: workers, cancel, done: None };
+    let workers = Workers { most: workers, cancel, done: None, own: false };
     let got = with_memory(most, |memory| decode(data, out, channels, of, memory, &workers));
     if cancel.load(Ordering::Acquire) != 0 {
         return Err(Error::cancelled());

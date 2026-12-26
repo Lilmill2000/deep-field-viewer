@@ -24,8 +24,8 @@
 //! outside `meta` is kept in [`Heif::outside_meta`].
 //!
 //! libheif's security limits are kept too, so that a small file cannot make
-//! the parser allocate much more than its own size: at most
-//! [`MAX_ITEMS`] items, [`MAX_EXTENTS`] extents per item, [`MAX_CHILDREN`]
+//! the parser allocate much more than its own size (but more items than
+//! libheif takes): at most [`MAX_ITEMS`] items, [`MAX_EXTENTS`] extents per item, [`MAX_CHILDREN`]
 //! boxes in `meta`, `iprp` and `ipco`; and an item's joined data is never
 //! longer than what it lies in ([`Heif::item_data`]). An `iref` reference
 //! to no item is Bad as well (libheif refuses the file).
@@ -37,11 +37,14 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::ops::Range;
 
-/// libheif's limit on the items of `iinf`: a file with more is refused
-/// ("iinf box contains 1001 items, which exceeds the security limit of 1000
-/// items", measured 2026-12-20), and Python shows it with no profile.
-pub const MAX_ITEMS: usize = 1000;
+/// The most items `iinf` may list. libheif's limit is 1000 ("iinf box contains
+/// 1001 items, which exceeds the security limit of 1000 items", measured
+/// 2026-12-20), and Python shows a file with more with no profile. That is a
+/// picture of 262 megapixels in an iPhone's tiles of 512 x 512, so since
+/// 2026-12-25 (P6-F20b) it is what 600 of them need in tiles of 256 x 256, twice.
+pub const MAX_ITEMS: usize = 20_000;
 
 /// libheif's limit on one item's extents in `iloc` ("Number of extents in
 /// iloc box (33) exceeds security limit (32)", measured 2026-12-20). Here it
@@ -325,6 +328,8 @@ pub struct Heif<'a> {
     pub references: Vec<Reference>,
     /// `idat`'s body, when there is one.
     idat: Option<(usize, usize)>,
+    /// `ipco`'s.
+    ipco: (usize, usize),
     /// What is wrong or unusual among the top-level boxes, outside the
     /// `meta` read: a box after it cut short or running past the end of the
     /// file, bytes too few for a box, or more than one `meta`. libheif reads
@@ -420,6 +425,7 @@ impl<'a> Heif<'a> {
             associations: HashMap::new(),
             references: Vec::new(),
             idat: None,
+            ipco: (0, 0),
             outside_meta: outside,
         };
         file.read_meta(meta)?;
@@ -473,7 +479,7 @@ impl<'a> Heif<'a> {
         let (version, _) = b.full()?;
         let count = if version == 0 { b.u16()? as usize } else { b.u32()? as usize };
         if count > MAX_ITEMS {
-            return bad(format!("'iinf' lists {count} items, over libheif's limit of {MAX_ITEMS}"));
+            return bad(format!("'iinf' lists {count} items, over the limit of {MAX_ITEMS}"));
         }
         let entries = boxes(data, b.at, iinf.end)?;
         let infes: Vec<&Span> = entries.iter().filter(|s| s.kind == *b"infe").collect();
@@ -573,6 +579,7 @@ impl<'a> Heif<'a> {
         let inside = children(data, iprp.start, iprp)?;
         let ipcos: Vec<&Span> = inside.iter().filter(|s| s.kind == *b"ipco").collect();
         let [ipco] = ipcos.as_slice() else { return bad("'iprp' does not hold exactly one 'ipco' box") };
+        self.ipco = (ipco.start, ipco.end);
         for p in children(data, ipco.start, **ipco)? {
             self.properties.push(property(data, p)?);
         }
@@ -1232,6 +1239,199 @@ pub fn still_av1(p: &StillAv1) -> Option<Vec<u8>> {
     Some([start, meta(at as u32), data.to_vec(), b"mdat".to_vec()].concat())
 }
 
+impl Heif<'_> {
+    /// The picture of item `id` that is its transparency.
+    fn alpha_of(&self, id: u32) -> Option<u32> {
+        let is_alpha = |p: &Property| matches!(p, Property::AuxC { urn } if ALPHA_URNS.contains(&urn.as_str()));
+        self.references_to(b"auxl", id).into_iter().find(|&a| self.properties_of(a).iter().any(|(p, _)| is_alpha(p)))
+    }
+
+    /// Some tiles of the picture `id`, which is a grid, as a file of their own: the
+    /// columns `across` and the rows `down` of them, a picture of `size`, turned as
+    /// this one, and cropped to `[left, top, right, bottom]` if this one is cropped,
+    /// with their transparency. For a reader that takes files
+    /// only (`big`). None: that can't be cut the same way, or the file names what it
+    /// hasn't got.
+    #[inline(never)]
+    pub(crate) fn cut(&self, id: u32, across: Range<usize>, down: Range<usize>, size: (u32, u32), crop: [usize; 4]) -> Option<Vec<u8>> {
+        let grid = self.grid(id).ok()??;
+        // What is in it, by its numbers in this file; and what refers to what, by the new.
+        let mut items: Vec<u32> = Vec::new();
+        let mut refs: Vec<(&FourCc, usize, Range<usize>)> = Vec::new();
+        let alpha = self.alpha_of(id);
+        for of in [Some(id), alpha].into_iter().flatten() {
+            let all = self.references_from(b"dimg", of);
+            if of != id && (self.grid(of).ok()? != Some(grid) || self.ispe(*all.first()?) != self.ispe(*self.references_from(b"dimg", id).first()?)) {
+                return None;
+            }
+            items.push(of);
+            let top = items.len();
+            for y in down.clone() {
+                for x in across.clone() {
+                    items.push(*all.get(y * grid.columns as usize + x)?);
+                }
+            }
+            refs.push((b"dimg", top, top + 1..items.len() + 1));
+            if of != id {
+                refs.push((b"auxl", top, 1..2));
+                if self.references_from(b"prem", id).contains(&of) {
+                    refs.push((b"prem", 1, top..top + 1));
+                }
+            }
+        }
+        if alpha.is_none() {
+            for tile in 2..items.len() + 1 {
+                if let Some(alpha) = self.alpha_of(items[tile - 1]) {
+                    items.push(alpha);
+                    refs.push((b"auxl", items.len(), tile..tile + 1));
+                }
+            }
+        }
+        let whole = |of: u32| self.item(of).is_some_and(|i| i.kind == *b"grid");
+        let last = self.properties.len() as u32;
+        let count = items.len() as u32;
+        let ftyp = &self.data[..one_box(self.data, 0, self.data.len()).ok()?.end];
+        // (Its large parts ask for their room; what is said of each item is a few bytes.)
+        let room = |to: &mut Boxes, n: usize| crate::room::had(&mut to.0, n).then_some(());
+        let mut to = Boxes(Vec::new());
+        room(&mut to, ftyp.len() + (self.ipco.1 - self.ipco.0) + 256 * (items.len() + 4))?;
+        to.bytes(ftyp);
+        let meta = to.start(b"meta", Some([0; 4]));
+        let hdlr = to.start(b"hdlr", Some([0; 4]));
+        to.bytes(&[0, 0, 0, 0, b'p', b'i', b'c', b't', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        to.end(hdlr);
+        let pitm = to.start(b"pitm", Some([0; 4]));
+        to.number(1, 2);
+        to.end(pitm);
+        let iloc = to.start(b"iloc", Some([0; 4]));
+        to.number(0x4400, 2);
+        to.number(count, 2);
+        // (Where each begins and how long it is: filled in when that is known.)
+        let mut places = to.0.len() + 6;
+        for k in 1..=count {
+            to.number(k, 2);
+            to.numbers(&[1, 0, 0]);
+        }
+        to.end(iloc);
+        let iinf = to.start(b"iinf", Some([0; 4]));
+        to.number(count, 2);
+        for (k, &of) in (1..).zip(&items) {
+            let infe = to.start(b"infe", Some([2, 0, 0, u8::from(k > 1)]));
+            to.number(k << 16, 4);
+            to.bytes(&self.item(of)?.kind);
+            to.number(0, 1);
+            to.end(infe);
+        }
+        to.end(iinf);
+        let iref = to.start(b"iref", Some([0; 4]));
+        for (kind, from, numbers) in refs {
+            let one = to.start(kind, None);
+            to.number(from as u32, 2);
+            to.number(numbers.len() as u32, 2);
+            numbers.for_each(|n| to.number(n as u32, 2));
+            to.end(one);
+        }
+        to.end(iref);
+        let iprp = to.start(b"iprp", None);
+        let ipco = to.start(b"ipco", None);
+        to.bytes(&self.data[self.ipco.0..self.ipco.1]);
+        let ispe = to.start(b"ispe", Some([0; 4]));
+        to.numbers(&[size.0, size.1]);
+        to.end(ispe);
+        // (The crop's middle from the picture's, in halves.)
+        let clap = to.start(b"clap", None);
+        let [l, t, r, b] = crop.map(|v| v as u32);
+        to.numbers(&[r - l, 1, b - t, 1, (l + r).wrapping_sub(size.0), 2, (t + b).wrapping_sub(size.1), 2]);
+        to.end(clap);
+        to.end(ipco);
+        let ipma = to.start(b"ipma", Some([0, 0, 0, 1]));
+        to.number(count, 4);
+        for (k, &of) in (1..).zip(&items) {
+            to.number(k, 2);
+            let (n, whole) = (to.0.len(), whole(of));
+            to.number(0, 1);
+            let mut own = |needed: bool, index: u32| {
+                to.number(u32::from(needed) << 15 | index, 2);
+                to.0[n] += 1;
+            };
+            for &(needed, index) in self.associations.get(&of)? {
+                match index.checked_sub(1).and_then(|i| self.properties.get(i as usize)) {
+                    None | Some(Property::Ispe { .. }) if whole => {}
+                    Some(Property::Clap { .. }) if whole => own(needed, last + 2),
+                    _ => own(needed, index.into()),
+                }
+            }
+            if whole {
+                own(false, last + 1);
+            }
+        }
+        to.end(ipma);
+        to.end(iprp);
+        to.end(meta);
+        let mdat = to.start(b"mdat", None);
+        for &of in &items {
+            let from = to.0.len();
+            if whole(of) {
+                to.bytes(&[0, 1, down.len() as u8 - 1, across.len() as u8 - 1]);
+                to.numbers(&[size.0, size.1]);
+            } else {
+                for (a, b) in self.item_ranges(of).ok()? {
+                    room(&mut to, b - a)?;
+                    to.bytes(&self.data[a..b]);
+                }
+            }
+            to.0[places..places + 4].copy_from_slice(&(from as u32).to_be_bytes());
+            let len = (to.0.len() - from) as u32;
+            to.0[places + 4..places + 8].copy_from_slice(&len.to_be_bytes());
+            places += 14;
+        }
+        to.end(mdat);
+        Some(to.0)
+    }
+}
+
+/// A file as it is written, box by box.
+struct Boxes(Vec<u8>);
+
+impl Boxes {
+    #[inline(never)]
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.0.extend_from_slice(bytes);
+    }
+
+    /// The last `bytes` bytes of `v`.
+    #[inline(never)]
+    fn number(&mut self, v: u32, bytes: usize) {
+        self.bytes(&v.to_be_bytes()[4 - bytes..]);
+    }
+
+    /// Each in four bytes.
+    #[inline(never)]
+    fn numbers(&mut self, all: &[u32]) {
+        for &v in all {
+            self.number(v, 4);
+        }
+    }
+
+    /// A box begins (`full`: with its version and flags), to be ended by what this gives.
+    #[inline(never)]
+    fn start(&mut self, kind: &FourCc, full: Option<[u8; 4]>) -> usize {
+        let at = self.0.len();
+        self.number(0, 4);
+        self.bytes(kind);
+        if let Some(full) = full {
+            self.bytes(&full);
+        }
+        at
+    }
+
+    #[inline(never)]
+    fn end(&mut self, at: usize) {
+        let size = (self.0.len() - at) as u32;
+        self.0[at..at + 4].copy_from_slice(&size.to_be_bytes());
+    }
+}
+
 /// `av1C` for a still picture of 8 or 10 bits, 4:4:4 or without colours, whose
 /// level stands in the first bytes of its sequence header.
 fn av1c(frame: &[u8], bits: u8, grey: bool) -> [u8; 4] {
@@ -1573,7 +1773,7 @@ mod tests {
     fn libheifs_limits() {
         let ok = |more: More| Heif::parse(&sample_with(2, more)).map(|h| h.icc(2).is_some());
         assert_eq!(ok(More { items: MAX_ITEMS - 3, ..More::default() }), Ok(true));
-        assert!(ok(More { items: MAX_ITEMS - 2, ..More::default() }).unwrap_err().0.contains("1001 items"));
+        assert!(ok(More { items: MAX_ITEMS - 2, ..More::default() }).unwrap_err().0.contains("20001 items"));
         assert_eq!(ok(More { props: MAX_CHILDREN - 7, ..More::default() }), Ok(true));
         assert!(ok(More { props: MAX_CHILDREN - 6, ..More::default() }).unwrap_err().0.contains("'ipco' holds more than 101"));
         assert_eq!(ok(More { in_meta: MAX_CHILDREN - 7, ..More::default() }), Ok(true));

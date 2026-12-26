@@ -4,12 +4,14 @@
 //! source's file, has `meta` correct them for the new picture, and makes of them
 //! what the format's file has. The writers put that in its place.
 //!
-//! None of it can make a save fail: a block that can't be read, or doesn't fit
-//! the format, is left out, and `Saved::lost` says so.
+//! A block that can't be read, or doesn't fit the format, is left out, and
+//! `Saved::lost` says so. One thing makes a save fail: the drive that goes away while
+//! they are read (P6-S6). The picture's own file may be the one that is written over.
 
-use super::{extra, Lost, Request, Steps, Why};
+use super::{extra, Lost, Refusal, Request, Steps, Why};
 use crate::colour::profile_is_srgb;
 use crate::how;
+use crate::mapped::is_lost;
 use crate::meta::{exif, iptc, wrap, xmp, Blocks, Meta, MAX_BLOCK};
 use crate::sane_ppi;
 use crate::store::Store;
@@ -43,22 +45,27 @@ pub fn places(key: &str) -> Blocks {
 impl Details {
     /// Those of `store`'s picture for the save that `s` describes. What of them the
     /// new file won't have is added to `lost`, unless it was to be removed.
-    pub fn of(store: &Store, req: &Request, s: &Steps, lost: &mut Vec<Lost>) -> Details {
+    pub fn of(store: &Store, req: &Request, s: &Steps, lost: &mut Vec<Lost>) -> Result<Details, Refusal> {
         let h = store.header();
         let none = Details { ppi: s.ppi, ..Details::default() };
         if req.remove.all {
-            return none;
+            return Ok(none);
         }
-        let (source, long) = how::planning(h.asked, || Meta::of_file_told(h.kind, &h.file, h.asked.page));
+        let read = how::planning(h.asked, || Meta::of_file_told(h.kind, &h.file, h.asked.page));
+        let unread = read.is_err();
+        let (source, long) = match read {
+            Err(e) if is_lost(&e) && !store.changed() => return Err(Refusal::Load(e)),
+            read => read.unwrap_or_default(),
+        };
         let found = source.blocks();
         let any = found.any() || long.any();
         // (Asked once they are read: it may have been written to meanwhile.)
-        if store.changed() || !any && !h.file.exists() {
+        if store.changed() || unread || !any && !h.file.exists() {
             lost.push(Lost::Source);
-            return none;
+            return Ok(none);
         }
         if !any {
-            return none;
+            return Ok(none);
         }
         // (The readers of WebP, AVIF, JPEG XL, HEIC and RAW give none, and showing a picture needs none.)
         let known = h.ppi.and_then(sane_ppi).or_else(|| exif::resolution(source.exif.as_deref()?));
@@ -112,7 +119,7 @@ impl Details {
             _ => (meta, Default::default()),
         };
         tell(crowded.with(long), Why::NoRoom);
-        Details { meta, bytes, ppi }
+        Ok(Details { meta, bytes, ppi })
     }
 }
 

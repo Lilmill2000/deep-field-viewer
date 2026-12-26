@@ -9,7 +9,7 @@ use crate::error::Error;
 use crate::first_look::open_failed;
 use crate::messages;
 use crate::sniff::read_up_to;
-use crate::{MAX_LEVELS, RAM_SHARE, WORK_SHARE};
+use crate::{BAND, MAX_LEVELS, RAM_SHARE, WORK_SHARE};
 
 /// What an open may use: free memory in bytes and decode workers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,6 +244,18 @@ impl LevelPlan {
         plan
     }
 
+    /// Beside a reader that keeps `holds` bytes while the picture loads (`Fill::holds`):
+    /// a picture that is held reduced starts at a smaller level then, but not at one
+    /// with less than 1000 pixels on its long side. Whether there is room for both and
+    /// for a band.
+    pub fn beside(&mut self, ram: u64, holds: u128) -> bool {
+        let room = (ram as u128 * 9 / 10).saturating_sub(holds + self.width as u128 * BAND as u128 * 6);
+        while self.top > 0 && self.top < self.deepest && self.held_bytes() > room && self.width.max(self.height) >> (self.top + 1) >= 1000 {
+            self.top += 1;
+        }
+        self.held_bytes() <= room
+    }
+
     /// The levels of a picture whose level 0 is its file's mapping (an
     /// uncompressed TIFF shown from it, `Plan::View`, PHASE4_DESIGN 6.1):
     /// level 0 takes no memory of the process's own, so only levels 1 to
@@ -410,6 +422,17 @@ mod tests {
         assert_eq!((p.deepest, p.top), (4, 2));
         assert_eq!(p.held_bytes(), from2);
         assert_eq!(LevelPlan::new(5184, 3456, 0, false).top, 4);
+        // Beside a reader that keeps much: a level lower, and no more than that needs.
+        let two_gb = 1843 << 20;
+        let held = |holds: u128| {
+            let mut p = LevelPlan::new(24_000, 25_000, two_gb, false);
+            let fits = p.beside(two_gb, holds);
+            (p.top, fits)
+        };
+        assert_eq!([0, 900 << 20, 1300 << 20, 1600 << 20, 1700 << 20].map(held), [(1, true), (1, true), (2, true), (3, true), (4, false)]);
+        // (One that is held whole stays so, whether there is room or not.)
+        let mut p = LevelPlan::new(1000, 1000, 8 << 20, false);
+        assert_eq!((p.top, p.beside(8 << 20, 7 << 20), p.top), (0, false, 0));
         // A decoded picture is held whole, whatever the memory.
         let p = LevelPlan::new(5184, 3456, 10_000_000, true);
         assert_eq!((p.deepest, p.top), (4, 0));

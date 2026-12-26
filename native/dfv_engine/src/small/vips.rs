@@ -409,7 +409,7 @@ pub(crate) fn plan_vips(path: &Path, kind: Kind, budget: Budget) -> Result<Optio
 /// applies (`store::whole_fits`, Python's `_allocate`): a picture there is
 /// no room for gets that answer before anything is unpacked.
 fn plan_gif(path: &Path, budget: Budget) -> Result<(Header, Plan), Error> {
-    let data = Mapped::open(path, budget.ram, "GIF").map_err(|e| match e.kind {
+    let data = Mapped::open_later(path, budget.ram, "GIF").map_err(|e| match e.kind {
         ErrorKind::Memory => e,
         _ => e.final_(),
     })?;

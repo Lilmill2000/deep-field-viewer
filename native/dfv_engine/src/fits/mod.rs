@@ -604,7 +604,7 @@ fn scratch(width: usize) -> u128 {
 /// `SIMPLE`; then every error is final.
 pub(crate) fn plan_fits(path: &Path, kind: Kind, budget: Budget) -> Result<Option<(Header, Plan)>, Error> {
     let mut header = Header::new(path, kind);
-    let data = Arc::new(Mapped::open(&header.file, budget.ram, "FITS")?);
+    let data = Arc::new(Mapped::open_later(&header.file, budget.ram, "FITS")?);
     if data.len() < 6 || &data[..6] != b"SIMPLE" {
         return Ok(None);
     }

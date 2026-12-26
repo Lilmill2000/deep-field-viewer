@@ -69,12 +69,16 @@ pub(crate) fn plan(path: &Path, kind: Option<Kind>, budget: Budget) -> Result<Pl
     }
     match plan_whole(path, kind, budget) {
         // (Its reader needs more than the picture itself: what it reads isn't
-        // RGB of 8 bits.)
-        Err(e) if e.kind == ErrorKind::TooBig => big::plan(path, kind, budget, true)?.ok_or(e),
+        // RGB of 8 bits. Or that isn't to be had: a system's codec that decodes at open.)
+        Err(e) if matches!(e.kind, ErrorKind::TooBig | ErrorKind::Memory) => big::plan(path, kind, budget, true)?.ok_or(e),
         // (The picture would fit, but not with what its reader holds: the store would
         // refuse it.)
         Ok((header, plan)) if short_of_room(&header, &plan, budget) => {
-            Ok(big::plan(path, kind, budget, true)?.unwrap_or((header, plan)))
+            match big::plan(path, kind, budget, true) {
+                // (Nor by rows: the store has the words, or it is tried all the same.)
+                Err(e) if e.kind != ErrorKind::TooBig => Err(e),
+                rows => Ok(rows.ok().flatten().unwrap_or((header, plan))),
+            }
         }
         planned => planned,
     }
@@ -82,9 +86,11 @@ pub(crate) fn plan(path: &Path, kind: Option<Kind>, budget: Budget) -> Result<Pl
 
 /// Whether the picture of `plan` can be held, but its reader not beside it.
 fn short_of_room(header: &Header, plan: &Plan, budget: Budget) -> bool {
-    let Plan::Whole { scratch, .. } = plan else { return false };
+    let Plan::Whole { decode, scratch } = plan else { return false };
     let (w, h) = (header.width, header.height);
-    LevelPlan::new(w, h, budget.ram, false).top == 0 && unpacked_whole(header, w as u128 * h as u128 * 3, *scratch, budget).is_err()
+    let frame = w as u128 * h as u128 * 3;
+    LevelPlan::new(w, h, budget.ram, false).top == 0
+        && (unpacked_whole(header, frame, *scratch, budget).is_err() || decode.needs() > 0 && frame + u128::from(decode.needs()) > budget.ram.into())
 }
 
 /// The planners, for a file of `kind`.

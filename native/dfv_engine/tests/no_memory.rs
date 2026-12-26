@@ -13,6 +13,8 @@
 //! - `DFV_NO_MEMORY_ONLY=png`: only the cases with that in their name;
 //! - `DFV_NO_MEMORY_FOLDER=X:\\big`: the pictures of a folder, and what is saved from
 //!   some of them, instead of the fixtures; the large requests only;
+//! - `DFV_NO_MEMORY_RAM=200`: so many MB are told to be free, and what doesn't fit is
+//!   made a few rows at a time (`big`);
 //! - `DFV_NO_MEMORY_TRACE=1`: who made the request that ended a child (built with
 //!   `CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`).
 
@@ -26,12 +28,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dfv_engine::export::{self, extra, formats, Lost, Refusal, Request};
+use dfv_engine::rich::Samples;
 use dfv_engine::sys::{alloc::Alloc, spare};
-use dfv_engine::{anim, identify, plain_words, Budget, Doing, Error, ErrorKind, Store};
+use dfv_engine::{anim, identify, plain_words, Budget, Doing, Error, ErrorKind, Frame, Store};
 
 #[allow(dead_code)]
 #[path = "common/drawings.rs"]
 mod drawings;
+#[path = "common/pictures.rs"]
+mod pictures;
+#[path = "common/raws.rs"]
+mod raws;
 
 /// The program's allocator, on a system that says no when it is told to.
 struct Refusing;
@@ -108,11 +115,14 @@ struct Case {
     piece: bool,
     /// Its frames are played; or with `save`, all of its frames or pages are saved.
     film: bool,
+    /// What the readers are told that there is: with little, a picture is held smaller and
+    /// read by rows (`big`).
+    ram: u64,
 }
 
 impl Case {
     fn new(name: String, file: PathBuf, save: Option<Request>) -> Case {
-        Case { name, file, save, piece: false, film: false }
+        Case { name, file, save, piece: false, film: false, ram: RAM }
     }
 }
 
@@ -151,6 +161,12 @@ const KINDS: &[&str] = &[
     "more/eps_table.eps", "heic_plain.heic", "heic_deep.heic", "heic_tiles.heic", "avif_alpha_10.avif", "avif_12_422.avif",
     "avif_grid_alpha.avif", "avif_pq.avif", "jxl_lossless_16.jxl", "jxl_lossless_float_rgba.jxl", "jxl_lossy_float.jxl", "webp_icc.webp",
     "moving_16.png", "moving_alpha.avif", "moving_alpha.jxl",
+    // (Since P6-W5c: PDF, HDR, JPEG-LS in DICOM.)
+    "pdf/drawing.pdf", "pdf/text_embedded.pdf", "pdf/text_standard.pdf", "pdf/asian.pdf", "pdf/cropped.pdf", "pdf/not_one_border.pdf",
+    "pdf/scan_jpeg.pdf", "pdf/scan_ccitt.pdf", "pdf/scan_jbig2.pdf", "pdf/one_flate.pdf", "pdf/one_grey.pdf", "pdf/one_table.pdf",
+    "pdf/broken_table.pdf", "../../dfv_engine/tests/named_colours/pq_lossy.jxl", "../../dfv_engine/tests/named_colours/pq_multiplied.jxl",
+    "../../dfv_engine/tests/named_colours/p3_multiplied.jxl", "more/dicom_jls.dcm", "more/dicom_jls_rgb16.dcm", "more/dicom_jls_frames.dcm",
+    "more/dicom_jls_near_rgb.dcm",
 ];
 
 /// Pictures with more than 8 bits or with opacity, saved in formats that keep that:
@@ -176,6 +192,13 @@ const SEVERAL: &[[&str; 2]] = &[
     ["moving_plain_alpha.webp", "png"], ["tif_two_pages.tif", "tiff"], ["tif_two_pages.tif", "pdf"], ["more/dicom_frames_jpeg.dcm", "pdf"],
 ];
 
+/// Pictures of 4 megapixels, made here, with the memory their readers are told of: what is
+/// held back hides in small ones what a reader doesn't ask for (P6-W5c).
+const LARGE: &[(&str, u64)] = &[
+    ("wide.webp", RAM), ("lossy.webp", RAM), ("lossy.webp", FEW), ("lossless.webp", RAM), ("lossless.webp", FEW), ("alpha.jp2", RAM), ("alpha.jp2", FEW),
+    ("lossy.jxr", RAM), ("lossy.jxr", FEW), ("deep.jxr", SOME), ("bare.dng", RAM), ("packed.pdf", RAM), ("photo.pdf", RAM), ("jls.dcm", RAM),
+];
+
 /// What is saved in every format: 8 bits, and 16 with alpha.
 const SOURCES: [&str; 2] = ["jpeg_420.jpg", "png_rgba16.png"];
 
@@ -190,7 +213,9 @@ fn cases_of(folder: &Path) -> Vec<Case> {
     let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
     let mut all: Vec<Case> = files.iter().map(|p| Case::new(format!("open {}", name(p)), p.clone(), None)).collect();
     for from in ["photo.jpg", "rgb16.png", "rgba.png", "wide.jpg", "xwide.png", "xtall.png"] {
-        all.extend(saves(&folder.join(from), from));
+        if folder.join(from).exists() {
+            all.extend(saves(&folder.join(from), from));
+        }
     }
     all
 }
@@ -240,6 +265,14 @@ fn cases_here() -> Vec<Case> {
         std::fs::create_dir_all(folder).and_then(|_| std::fs::write(&new, svg)).and_then(|_| std::fs::rename(&new, &file)).unwrap();
         all.push(Case::new(format!("open {name}.svg"), file, None));
     }
+    all.extend(LARGE.iter().map(|&(name, ram)| {
+        let how = if ram < RAM { " by rows" } else { "" };
+        Case { ram, ..Case::new(format!("open large {name}{how}"), large(name), None) }
+    }));
+    for (from, ram, key) in [("lossy.webp", FEW, "png"), ("alpha.jp2", SOME, "jpeg"), ("lossy.jxr", FEW, "tiff"), ("bare.dng", RAM, "jpeg"), ("packed.pdf", RAM, "jpeg")] {
+        let req = Request { threads: 8, ram: Some(ram), ..Request::new(formats::save(key).unwrap()) };
+        all.push(Case { ram, ..Case::new(format!("save large {from} as {key}"), large(from), Some(req)) });
+    }
     all.extend(FILMS.iter().map(|k| Case { film: true, ..Case::new(format!("play {k}"), fixtures.join(k), None) }));
     for from in SOURCES {
         all.extend(saves(&fixtures.join(from), from));
@@ -256,13 +289,121 @@ fn cases_here() -> Vec<Case> {
 }
 
 const RAM: u64 = 6 << 30;
+/// Too little for 4 megapixels, and just enough for the rows that a JPEG 2000 makes at once.
+const FEW: u64 = 24 << 20;
+/// Enough for the picture, and not for what reads it whole.
+const SOME: u64 = 60 << 20;
+
+/// The picture `name` of `LARGE`, made once for all children.
+fn large(name: &str) -> PathBuf {
+    const SIDES: (u32, u32) = (2400, 1600);
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(folder).unwrap();
+    let at = |name: &str| folder.join(format!("no_memory_large_{name}"));
+    let file = at(name);
+    if file.exists() {
+        return file;
+    }
+    let new = at(&format!("{}{name}", std::process::id()));
+    // (As wide as a camera's photo of 45 megapixels.)
+    let (w, h) = if name == "wide.webp" { (8256, 480) } else { SIDES };
+    let picture = |alpha, bits| pictures::tiff(&pictures::soft(w, h, alpha, bits), None, &Default::default());
+    let saved = |key: &str, lossless, alpha, bits| {
+        let from = new.with_extension("tif");
+        std::fs::write(&from, picture(alpha, bits)).unwrap();
+        let store = Store::open_to_save(&from, Budget { ram: RAM, workers: 8 }, Default::default()).unwrap();
+        let req = Request { threads: 8, ram: Some(RAM), lossless, ..Request::new(formats::save(key).unwrap()) };
+        export::save(&Arc::new(store), &req, &new, &AtomicI32::new(0)).unwrap();
+        std::fs::remove_file(&from).unwrap();
+    };
+    match name {
+        "lossy.webp" => saved("webp", false, true, 8),
+        "wide.webp" => saved("webp", false, false, 8),
+        "lossless.webp" => saved("webp", true, true, 8),
+        "alpha.jp2" => saved("jp2", false, true, 8),
+        "lossy.jxr" => saved("jxr", false, false, 8),
+        "deep.jxr" => saved("jxr", true, true, 16),
+        "photo.pdf" => saved("pdf", false, false, 8),
+        "bare.dng" => std::fs::write(&new, raws::dng(w, h, 1, false)).unwrap(),
+        "packed.pdf" => {
+            // (With a line beside it: a page that is drawn.)
+            let page = format!("q 500 0 0 333 50 300 cm /P Do Q 0 0 1 rg 50 100 500 9 re f");
+            let picture = pictures::soft(w, h, false, 8);
+            let Samples::U8(px) = &picture.samples else { unreachable!() };
+            std::fs::write(&new, a_page(&page, &format!("/Width {w}/Height {h}/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/RunLengthDecode"), &as_runs(px))).unwrap();
+        }
+        "jls.dcm" => {
+            saved("jls", true, false, 8);
+            let jls = std::fs::read(&new).unwrap();
+            std::fs::write(&new, dicom(w, h, &jls)).unwrap();
+        }
+        _ => unreachable!(),
+    }
+    std::fs::rename(&new, &file).unwrap();
+    file
+}
+
+/// `data` packed as runs, none of which is one.
+fn as_runs(data: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = data.chunks(128).flat_map(|c| [&[c.len() as u8 - 1], c].concat()).collect();
+    out.push(128);
+    out
+}
+
+/// A PDF of one page that says `page` and has the picture `P`.
+fn a_page(page: &str, said: &str, picture: &[u8]) -> Vec<u8> {
+    let objects = [
+        ("<</Type/Catalog/Pages 2 0 R>>".into(), None),
+        ("<</Type/Pages/Kids[3 0 R]/Count 1>>".into(), None),
+        ("<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R/Resources<</XObject<</P 5 0 R>>>>>>".into(), None),
+        (format!("<</Length {}>>", page.len()), Some(page.as_bytes())),
+        (format!("<</Type/XObject/Subtype/Image{said}/Length {}>>", picture.len()), Some(picture)),
+    ];
+    let (mut out, mut places) = (b"%PDF-1.4\n".to_vec(), String::new());
+    for (i, (said, stream)) in objects.iter().enumerate() {
+        places += &format!("{:010} 00000 n \n", out.len());
+        out.extend(format!("{} 0 obj\n{said}\n", i + 1).bytes());
+        if let Some(stream) = stream {
+            out.extend([b"stream\n", *stream, b"\nendstream\n"].concat());
+        }
+        out.extend(b"endobj\n");
+    }
+    let table = out.len();
+    out.extend(format!("xref\n0 6\n0000000000 65535 f \n{places}trailer\n<</Size 6/Root 1 0 R>>\nstartxref\n{table}\n%%EOF\n").bytes());
+    out
+}
+
+/// A DICOM of the JPEG-LS `jls`, 8-bit RGB.
+fn dicom(w: u32, h: u32, jls: &[u8]) -> Vec<u8> {
+    let element = |group: u16, number: u16, kind: &[u8; 2], data: &[u8]| {
+        let len = (data.len() as u16).next_multiple_of(2);
+        let mut e = [&group.to_le_bytes()[..], &number.to_le_bytes(), kind, &len.to_le_bytes(), data].concat();
+        e.resize(8 + len as usize, 0);
+        e
+    };
+    let head = element(2, 0x10, b"UI", b"1.2.840.10008.1.2.4.80");
+    let mut out = [&[0; 128][..], b"DICM", &element(2, 0, b"UL", &(head.len() as u32).to_le_bytes()), &head].concat();
+    for (number, v) in [(2, 3), (6, 0), (0x10, h), (0x11, w), (0x100, 8), (0x101, 8), (0x102, 7), (0x103, 0)] {
+        if number == 6 {
+            out.extend(element(0x28, 4, b"CS", b"RGB "));
+        }
+        out.extend(element(0x28, number, b"US", &(v as u16).to_le_bytes()));
+    }
+    out.extend([0xE0, 0x7F, 0x10, 0, b'O', b'B', 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]);
+    let mut jls = jls.to_vec();
+    jls.resize(jls.len().next_multiple_of(2), 0);
+    let item = |number: u16, len: usize| [&0xFFFEu16.to_le_bytes()[..], &number.to_le_bytes(), &(len as u32).to_le_bytes()].concat();
+    out.extend([item(0xE000, 0), item(0xE000, jls.len()), jls, item(0xE0DD, 0)].concat());
+    out
+}
 
 /// The pixels, or the file saved and what it says it doesn't have of the picture.
 type Made = (Vec<u8>, Vec<Lost>);
 
 /// What was made, or the kind of the error and its words.
 fn run(case: &Case, out: &Path) -> Result<Made, String> {
-    let budget = Budget { ram: RAM, workers: 8 };
+    // (DFV_NO_MEMORY_RAM: so many MB told for all of them, that large ones go by rows.)
+    let budget = Budget { ram: (setting("DFV_NO_MEMORY_RAM", (case.ram >> 20) as usize) as u64) << 20, workers: 8 };
     let words = |e: &Error, doing| match e.kind {
         ErrorKind::Memory => String::from("memory"),
         kind => format!("{kind:?}: {}", plain_words(e, doing)),
@@ -285,10 +426,21 @@ fn run(case: &Case, out: &Path) -> Result<Made, String> {
         AT.store(NONE, Relaxed);
         return Ok((all, Vec::new()));
     }
+    if case.file.extension().is_some_and(|e| e == "pdf") {
+        // (The document opened last is kept: with another one there, this one is opened anew.)
+        let at = AT.swap(NONE, Relaxed);
+        let other = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/fixtures/pdf/rotated.pdf");
+        Store::open(&other, budget).unwrap();
+        AT.store(at, Relaxed);
+    }
     let Some(req) = &case.save else {
-        let store = Store::open(&case.file, budget).map_err(|e| words(&e, Doing::Open))?;
-        let (mut frame, _) = store.load_frame().map_err(|e| words(&e, Doing::Read))?;
+        // (As the viewer opens it: held smaller, where there is too little for all of it.)
+        let store = Store::open_held(&case.file, budget).map_err(|e| words(&e, Doing::Open))?;
+        let (w, h) = store.held_size();
+        let mut frame = Frame::new(w, h).map_err(|e| words(&e, Doing::Read))?;
+        store.load(&frame).map_err(|e| words(&e, Doing::Read))?;
         AT.store(NONE, Relaxed);
+        assert!(case.ram != FEW || store.header().top > 0, "{} isn't read by rows", case.name);
         return Ok((frame.rows().to_vec(), Vec::new()));
     };
     let refused = |r| match r {
@@ -308,7 +460,7 @@ fn run(case: &Case, out: &Path) -> Result<Made, String> {
     let store = Store::open_to_save(&case.file, budget, Default::default()).map_err(|e| words(&e, Doing::Open))?;
     let saved = if !case.film {
         export::save(&Arc::new(store), req, out, &go)
-    } else if let Some(mut frames) = export::anim::moving(&store, req.fmt.key, out, budget).map_err(|e| words(&e, Doing::Open))? {
+    } else if let Some(mut frames) = export::anim::moving(&store, req.fmt.key, out, budget).map_err(refused)? {
         export::anim::export_many(export::anim::Source::Frames(&store, &mut *frames), &|_| Ok(req.clone()), out, &go)
     } else {
         let files = [export::pages::Pages { path: case.file.clone(), how: Default::default(), one: false }];
@@ -395,6 +547,9 @@ fn child() {
         // (The first time some tables are made that stay.)
         let want = run(case, &out);
         let mut plain: Option<Made> = None;
+        if let (true, Err(e)) = (case.name.contains(" large "), &want) {
+            panic!("{}: {e}", case.name);
+        }
         assert!(want != Err("memory".into()), "{}: no memory from the start", case.name);
         // (Windows Server has the HEIF extension without HEVC's: with all its memory it doesn't
         // open one of these either, and has other words for it the first time than later.)
@@ -621,6 +776,11 @@ fn part(part: usize) -> (usize, Vec<String>) {
 
 #[test]
 fn any_request_for_memory_may_be_refused() {
+    for (name, _) in LARGE {
+        // (As this version writes them.)
+        let _ = std::fs::remove_file(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("no_memory_large_{name}")));
+    }
+    let _ = cases();
     let parts: Vec<_> = (0..PARTS).map(|p| std::thread::spawn(move || part(p))).collect();
     let (mut runs, mut wrong) = (0, Vec::new());
     for p in parts {

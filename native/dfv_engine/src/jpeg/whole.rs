@@ -160,6 +160,8 @@ pub(crate) fn plan_whole_from(
 /// The file mapped, and its header walked (the walk's error when it fails).
 pub(crate) fn read(path: &Path, budget: Budget) -> Result<(Header, Arc<Mapped>, Result<JpegHeader, WalkError>), Error> {
     let header = Header::new(path, Kind::Jpeg);
+    // (Mapped from a drive that can go away too: many threads decode while the others' parts
+    // come in, and reading it first took a third longer over a share, P6-S6.)
     let data = Arc::new(Mapped::open(&header.file, budget.ram, "JPEG")?);
     let jpeg = read_header(&data);
     Ok((header, data, jpeg))

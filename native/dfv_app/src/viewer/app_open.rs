@@ -187,8 +187,7 @@ impl App {
         let (store, frame, levels, colour) = (p.store.clone(), p.frame.clone(), p.levels.clone(), p.colour.clone());
         let spawned = std::thread::Builder::new().name("dfv-preview-write".into()).spawn(move || {
             os::give_way();
-            let h = store.header();
-            let Ok(cache) = previews::path_for(h) else { return };
+            let Some(cache) = previews::path_to_keep(&store) else { return };
             if !previews::touch_or_needed(&cache) {
                 PREVIEW_TOUCHES.fetch_add(1, Ordering::Relaxed);
                 steps::stamp(steps::Step::PreviewWritten);
@@ -230,6 +229,10 @@ impl App {
             };
             let Some(rows) = rows else { return };
             let Ok((mut rgb, ow, oh)) = previews::shrink(rows, w as usize * 3, w, hh) else { return };
+            // (Of a file whose drive went away meanwhile it would be black, for ever.)
+            if frame.kept().is_err() {
+                return;
+            }
             // (The picture may be waited for.)
             drop((frame, levels));
             PREVIEW_MEM_NOW.store(rgb.len() as u64, Ordering::Relaxed);
@@ -960,6 +963,28 @@ impl App {
         self.present_rows(changed);
         self.maybe_send_trace();
         changed.is_some()
+    }
+
+    /// A picture shown straight from its file (`Plan::View`) was sound when its load
+    /// ended, as nothing had been read of it. When a part turns out to be gone, by then
+    /// or once it is looked at, that is told as of a load that failed, once: then this gives true.
+    pub(super) fn tell_lost(&mut self) -> bool {
+        let Some(p) = self.picture.as_ref().filter(|p| p.frame.is_view()) else { return false };
+        if self.loaded.is_none() || self.fail_text.is_some() {
+            return false;
+        }
+        let Err(e) = p.frame.kept() else { return false };
+        let name = base_name(&p.store.header().path);
+        self.loaded_note = words::read_failed_line(&name);
+        self.say(self.loaded_note.clone());
+        let text = words::read_failed_box(&name, &plain_words(&e, Doing::Read));
+        if self.after_first_done {
+            self.queue_box(text);
+        } else {
+            self.pending_boxes.push(text);
+        }
+        self.fail_text = Some(e.reason);
+        true
     }
 
     /// Seconds from the request for the picture shown to the end of its load.

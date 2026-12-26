@@ -2,7 +2,7 @@
 //!
 //! The walk over usvg's tree is resvg 0.51.0's (its render.rs, path.rs,
 //! clip.rs, mask.rs, image.rs and filter.rs; Copyright the Resvg Authors,
-//! Apache-2.0 or MIT, THIRD_PARTY_NOTICES.txt), changed in one thing: a canvas
+//! Apache-2.0 or MIT, native/third_party/notices), changed in one thing: a canvas
 //! and every layer over it may hold only some of their rows (`Rows` below, the
 //! vendored tiny-skia's `from_rows`), so that bands are drawn side by side and
 //! are still the whole drawing's to the last bit. What a band can't be drawn

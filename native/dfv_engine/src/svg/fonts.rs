@@ -42,6 +42,9 @@ struct Opened {
     face: u32,
 }
 
+/// No font is this big.
+const MOST: u64 = 1 << 28;
+
 /// A font by its name: `segoeuibold`.
 struct Named {
     name: String,
@@ -160,8 +163,6 @@ impl Known {
 
 impl Opened {
     fn new(key: FontKey) -> Option<Opened> {
-        /// No font is this big.
-        const MOST: u64 = 1 << 28;
         let named = list().get(key.0 as u32 as usize)?;
         let file = Mapped::open(&named.file, MOST, "font").ok()?;
         OPENED.fetch_add(1, Ordering::Relaxed);
@@ -177,7 +178,29 @@ pub(crate) fn by_name(name: &str, bold: bool, italic: bool) -> Option<ForPdf> {
     let name = plain(name);
     let ends = name.char_indices().map(|(i, _)| i).skip(1).chain([name.len()]);
     let styled = |s: Style| Style { weight: if bold { s.weight.max(700) } else { s.weight }, italic: s.italic || italic, ..s };
+    #[cfg(windows)]
+    if let Some(font) = usual(&name, styled) {
+        return Some(font);
+    }
     ends.filter_map(|end| Some((&name[..end], styled(words(&name[end..])?)))).find_map(|(family, style)| best(family, style)).and_then(for_pdf)
+}
+
+/// The fonts that PDFs name most and every Windows has, by the files they are in: the names
+/// of all fonts aren't read for them (3 ms, once).
+#[cfg(windows)]
+fn usual(name: &str, styled: impl Fn(Style) -> Style) -> Option<ForPdf> {
+    const USUAL: [(&str, &str); 3] = [("arial", "arial"), ("timesnewroman", "times"), ("couriernew", "cour")];
+    let (rest, file) = USUAL.iter().find_map(|(family, file)| Some((name.strip_prefix(family)?, file)))?;
+    let end = match styled(words(rest)?) {
+        Style { weight: 400, italic: false, narrow: false } => "",
+        Style { weight: 700, italic: false, narrow: false } => "bd",
+        Style { weight: 400, italic: true, narrow: false } => "i",
+        Style { weight: 700, italic: true, narrow: false } => "bi",
+        _ => return None,
+    };
+    let file = Mapped::open(&fonts_folder().join(format!("{file}{end}.ttf")), MOST, "font").ok()?;
+    OPENED.fetch_add(1, Ordering::Relaxed);
+    Some((Arc::new(Bytes(Arc::new(Opened { file, face: 0 }))), 0))
 }
 
 /// A font of this system with `letter` in it: of one of the `families`, or of what stands
@@ -336,11 +359,16 @@ fn is_font(file: &std::path::Path) -> bool {
     ["ttf", "ttc", "otf", "otc"].iter().any(|e| ext.eq_ignore_ascii_case(e))
 }
 
+#[cfg(windows)]
+fn fonts_folder() -> PathBuf {
+    std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from).join("Fonts")
+}
+
 /// `Cambria & Cambria Math (TrueType)` = `cambria.ttc`, of this PC and of
 /// this user.
 #[cfg(windows)]
 fn read_list() -> Vec<Named> {
-    let folder = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from).join("Fonts");
+    let folder = fonts_folder();
     let mut fonts = Vec::new();
     for (name, file) in crate::small::wic::registry_values(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts") {
         let file = folder.join(file); // (An absolute path stays itself.)
@@ -438,6 +466,14 @@ mod tests {
         assert_eq!(file("cambriamath", normal), ("cambria.ttc".into(), 1));
         assert_eq!(file("segoeui", Style { weight: 600, italic: true, ..normal }), ("seguisbi.ttf".into(), 0));
         assert!(found("nosuchfamily", normal).is_none());
+        // Those opened without the list are the list's.
+        for name in ["arial", "arialmt", "arialboldmt", "timesnewromanpsitalicmt", "couriernewpsbolditalicmt"] {
+            let Some((font, 0)) = usual(name, |s| s) else { panic!("no {name}") };
+            let end = (1..=name.len()).find(|end| words(&name[*end..]).is_some()).unwrap();
+            let (same, 0) = for_pdf(best(&name[..end], words(&name[end..]).unwrap()).unwrap()).unwrap() else { panic!("{name}") };
+            assert!(font.as_ref().as_ref() == same.as_ref().as_ref(), "{name}");
+        }
+        assert!(usual("arialblack", |s| s).is_none() && usual("arialnarrow", |s| s).is_none());
         // A letter Arial hasn't.
         let arial = found("arial", normal).unwrap();
         let mut known = Known::default();

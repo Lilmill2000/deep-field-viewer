@@ -251,7 +251,7 @@ fn make(win: Win, job: Job, room: Option<Room>, shared: &Arc<Shared>) -> End {
     let saved = match anim::moving(&store, req.fmt.key, &out, Budget::now()) {
         Ok(Some(mut frames)) => anim::export_many(anim::Source::Frames(&store, &mut *frames), &|_| Ok(req.clone()), &out, &shared.cancel),
         Ok(None) => export::export(&store, &frame, &req, &out, &shared.cancel),
-        Err(e) => Err(Refusal::Load(e)),
+        Err(refusal) => Err(refusal),
     };
     match saved {
         Ok(saved) => End::Saved(saved),
@@ -590,7 +590,11 @@ impl Saver {
             model.save_as = format;
             return self.start(plan, Some(self.room), desk);
         }
-        let summary = words::options(&plan.name(), plan.size, &loses(plan.job.store.header(), format, plan.job.req.eight_bits));
+        let mut summary = words::options(&plan.name(), plan.size, &loses(plan.job.store.header(), format, plan.job.req.eight_bits));
+        if let Some(which) = super::pages::saved(&plan.job.store, format.key) {
+            summary.push('\n');
+            summary.push_str(&which);
+        }
         let dialog = options::dialog(format, &summary, model.quality(format), self.host);
         let dialog = Rc::new(RefCell::new(dialog));
         self.outside(Dialog::open(&dialog), Asked::Step, desk);

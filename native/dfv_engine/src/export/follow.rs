@@ -267,7 +267,7 @@ pub(super) fn try_follow(
     if (crop.2, crop.3) != (s.out_w, s.out_h) || s.working + both > s.room() {
         return None;
     }
-    Some(follow(store, frame, Job::new(store, req, out, &s, cancel), crop))
+    Some(Job::new(store, req, out, &s, cancel).and_then(|job| follow(store, frame, job, crop)))
 }
 
 /// What the load holds besides the frame while it runs, about.

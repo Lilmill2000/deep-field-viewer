@@ -155,7 +155,11 @@ pub(crate) fn decodes(width: usize, height: usize, bytes: u128, scratch: u128, s
 /// `decodes` by a reader that goes through some of the pixels to open a file,
 /// and reads the picture at the load.
 pub(crate) fn takes(d: Decodes) -> Result<(), Error> {
-    let Some(found) = looking() else { return Ok(()) };
+    let Some(found) = looking() else {
+        // (It goes through the file now.)
+        crate::mapped::Reading::take_in(&std::sync::atomic::AtomicI32::new(0));
+        return Ok(());
+    };
     let mut found = found.lock().unwrap_or_else(PoisonError::into_inner);
     // (Another reader's turn, when the first one's refusal wasn't the last word.)
     if found.is_none_or(|was: Decodes| was.bytes < d.bytes) {

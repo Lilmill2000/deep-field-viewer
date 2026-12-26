@@ -16,16 +16,18 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use super::heic::{decoders, joined, nal_units, Stopped, START};
+use super::heic::{decode_apart, decoders, joined, nal_units, One, Stopped, START};
 use super::heif::{Coded, Failed, Nv12, Samples};
 use super::hevc::{self, Sps};
 use super::hevc_decoder::{roads, with_session, Decoder, Format, Road, Session};
 use super::nv12::Siting;
-use super::place::{crop_start, Canvas, Place};
+use super::place::{crop_start, parted, Canvas, Kept, Place};
 use crate::avif::yuv::{self, blend, levels, on_page, reversible, Sample};
 use crate::colour::nclx::{self, is_srgb, Light, UNSPECIFIED};
 use crate::isobmff::{self, Colour, Grid, Heif, HvcC, Nclx, Property, ALPHA_URNS};
 use crate::messages;
+use super::heic_strips::Shape;
+use super::heif::NoRows;
 use crate::store::RowsDone;
 use crate::work::{spread, workers_for_in};
 
@@ -239,11 +241,17 @@ impl Picture {
     /// The picture of the file `data`. `profile`: the one that something else than
     /// its boxes tells of (EXIF).
     pub fn read(data: &[u8], profile: Option<&[u8]>) -> Result<Picture, String> {
+        Picture::read_if(data, profile, &|_, _| true)
+    }
+
+    /// `read`, if one of its upright size is `wanted`: asked before its colours' tables
+    /// are made, which take longer than all else here.
+    pub fn read_if(data: &[u8], profile: Option<&[u8]>, wanted: &dyn Fn(usize, usize) -> bool) -> Result<Picture, String> {
         let file = Heif::parse(data).map_err(|e| e.to_string());
         let mut p = match &file {
-            Ok(f) if f.primary_item().is_some() => Picture::from_items(f, profile)?,
+            Ok(f) if f.primary_item().is_some() => Picture::from_items(f, profile, wanted)?,
             // A sequence: no picture stands still.
-            _ => Picture::from_track(data).map_err(|track| match &file {
+            _ => Picture::from_track(data, wanted).map_err(|track| match &file {
                 Err(e) => format!("{e}; {track}"),
                 Ok(_) => track,
             })?,
@@ -252,7 +260,7 @@ impl Picture {
         Ok(p)
     }
 
-    fn from_items(file: &Heif, profile: Option<&[u8]>) -> Result<Picture, String> {
+    fn from_items(file: &Heif, profile: Option<&[u8]>, wanted: &dyn Fn(usize, usize) -> bool) -> Result<Picture, String> {
         let mut id = file.primary_item().ok_or("the file does not say which picture is the main one")?.id;
         // `iden`: another item's picture, with crops and turns of its own after that one's.
         let mut after: Vec<Vec<&Property>> = Vec::new();
@@ -291,10 +299,10 @@ impl Picture {
         for properties in after.iter().rev() {
             place = then(place, properties);
         }
-        Picture::new(colour, alpha, premultiplied, place, nclx, icc.or(profile))
+        Picture::new(colour, alpha, premultiplied, place, nclx, icc.or(profile), wanted)
     }
 
-    fn from_track(data: &[u8]) -> Result<Picture, String> {
+    fn from_track(data: &[u8], wanted: &dyn Fn(usize, usize) -> bool) -> Result<Picture, String> {
         let tracks = isobmff::tracks(data).map_err(|e| e.to_string())?;
         let refers = |t: &isobmff::Track, kind: &[u8; 4], to: u32| t.references.iter().any(|(k, ids)| k == kind && ids.contains(&to));
         let hevc = |t: &isobmff::Track| matches!(&t.kind, b"hvc1" | b"hev1");
@@ -320,12 +328,16 @@ impl Picture {
         let colour = layer(main)?;
         let properties: Vec<&Property> = main.properties.iter().collect();
         let place = then(Place::whole(colour.size.0, colour.size.1), &properties);
-        Picture::new(colour, alpha.map(layer).transpose()?, premultiplied, place, nclx, icc)
+        Picture::new(colour, alpha.map(layer).transpose()?, premultiplied, place, nclx, icc, wanted)
     }
 
     /// The colours: by the file's `nclx`, for what that doesn't say by the stream's
     /// own words, and for what neither says as Windows' codec takes it (`heic::look`).
-    fn new(colour: Layer, alpha: Option<Layer>, premultiplied: bool, place: Place, nclx: Option<Nclx>, icc: Option<&[u8]>) -> Result<Picture, String> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(colour: Layer, alpha: Option<Layer>, premultiplied: bool, place: Place, nclx: Option<Nclx>, icc: Option<&[u8]>, wanted: &dyn Fn(usize, usize) -> bool) -> Result<Picture, String> {
+        if !wanted(place.size.0, place.size.1) {
+            return Err(String::new());
+        }
         if let Some(a) = alpha.as_ref().filter(|a| a.size != colour.size) {
             return Err(format!("its transparency is {} x {} pixels, the picture {} x {}", a.size.0, a.size.1, colour.size.0, colour.size.1));
         }
@@ -424,7 +436,7 @@ impl Picture {
         if out.len() != w * h * 3 {
             return Err(Stopped::Failed(Failed::NotPorted("the frame and the picture differ in size".to_string())));
         }
-        let job = Job::new(self, data, out, cancel, workers, rows);
+        let job = Job::new(self, self.place, data, out, cancel, workers, rows);
         let (n, threads) = decoders(workers, self.layers().map(|l| l.tiles.len()).sum(), road.most_decoders());
         let (n, _room) = road.room(n, self.layers().map(|l| (l.coded_pixels(), l.format)), cancel)?;
         let ran = with_session(road, |session| spread(n, n, |_| job.work(session, threads)));
@@ -438,6 +450,50 @@ impl Picture {
             _ if done != self.colour.size.1 => Err(Stopped::Failed(Failed::NotPorted("the HEVC decoder left tiles out".to_string()))),
             _ => Ok(()),
         }
+    }
+}
+
+/// What [`Picture::strip`] keeps from one call to the next: the tiles of the colours,
+/// and of the transparency.
+pub(super) type Cells = [Kept<Frame>; 2];
+
+impl Picture {
+    /// Nothing decoded yet.
+    pub fn cells(&self) -> Cells {
+        [Some(&self.colour), self.alpha.as_ref()].map(|l| l.map_or(Kept::new((0, 0), (1, 1)), |l| Kept::new(l.grid, l.tile)))
+    }
+
+    pub fn shape(&self) -> Shape {
+        Shape { grid: self.colour.grid, tile: self.colour.tile, coded: self.colour.size, place: self.place }
+    }
+
+    /// The bytes of a decoded tile, by layers.
+    pub fn each(&self) -> [u128; 2] {
+        [Some(&self.colour), self.alpha.as_ref()].map(|l| l.map_or(0, |l| l.bytes() / l.tiles.len() as u128))
+    }
+
+    /// `heic::Picture::strip`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn strip(&self, cells: &mut Cells, slack: usize, road: Road, data: &[u8], y: Range<usize>, out: &mut [u8], cancel: &AtomicI32, workers: usize) -> Result<(), Stopped> {
+        let place = self.place.rows(y);
+        let mut todo = Vec::new();
+        for (layer, (l, cells)) in self.layers().zip(cells.iter_mut()).enumerate() {
+            cells.turn_over(place.from_even(), halved(self.colour.format), slack, |i| {
+                let t = &l.tiles[i];
+                todo.push(One { size: l.tile, format: l.format, head: &l.heads[t.head], pieces: &t.data, length_size: t.length_size, layer, number: i });
+            });
+        }
+        decode_apart(road, data, &todo, cancel, workers, &|one, px| {
+            let frame = Frame::of(px, self.layers().nth(one.layer).expect("one of its layers"))?;
+            let _ = cells[one.layer].tiles[one.number].set(frame);
+            Ok(())
+        })?;
+        let mut job = Job::new(self, place, data, out, cancel, workers, &NoRows);
+        let swap = |job: &mut Job, cells: &mut Cells| job.frames.iter_mut().zip(cells).for_each(|(own, cells)| std::mem::swap(own, &mut cells.tiles));
+        swap(&mut job, cells);
+        parted(&place, 16, workers, &|x, y| job.convert(x, y));
+        swap(&mut job, cells);
+        Ok(())
     }
 }
 
@@ -485,23 +541,23 @@ fn cropped(p: Place, left: usize, top: usize, w: usize, h: usize) -> Place {
 }
 
 /// A decoded tile: its planes, packed.
-enum Frame {
+pub(super) enum Frame {
     U8([Vec<u8>; 3]),
     U16([Vec<u16>; 3]),
 }
 
 /// A sample whose planes a [`Frame`] can hold.
-trait Kept: Sample {
+trait Planar: Sample {
     fn planes(frame: &Frame) -> Option<&[Vec<Self>; 3]>;
 }
 
-impl Kept for u8 {
+impl Planar for u8 {
     fn planes(frame: &Frame) -> Option<&[Vec<u8>; 3]> {
         if let Frame::U8(p) = frame { Some(p) } else { None }
     }
 }
 
-impl Kept for u16 {
+impl Planar for u16 {
     fn planes(frame: &Frame) -> Option<&[Vec<u16>; 3]> {
         if let Frame::U16(p) = frame { Some(p) } else { None }
     }
@@ -618,7 +674,7 @@ struct Job<'a> {
 }
 
 impl<'a> Job<'a> {
-    fn new(p: &'a Picture, file: &'a [u8], out: &'a mut [u8], cancel: &'a AtomicI32, workers: usize, rows: &'a dyn RowsDone) -> Job<'a> {
+    fn new(p: &'a Picture, place: Place, file: &'a [u8], out: &'a mut [u8], cancel: &'a AtomicI32, workers: usize, rows: &'a dyn RowsDone) -> Job<'a> {
         let layers = [Some(&p.colour), p.alpha.as_ref()];
         // (The transparency need not be cut into the same tiles.)
         let mut left: Vec<AtomicUsize> = (0..p.colour.grid.1).map(|_| AtomicUsize::new(0)).collect();
@@ -634,7 +690,7 @@ impl<'a> Job<'a> {
         Job {
             p,
             file,
-            out: Canvas::new(out, p.place),
+            out: Canvas::new(out, place),
             cancel,
             workers,
             rows,
@@ -732,11 +788,7 @@ impl<'a> Job<'a> {
             }
             let part = k * step..along.min((k + 1) * step);
             let (columns, rows) = if rows_stay { (0..w, ready.start + part.start..ready.start + part.end) } else { (part, ready.clone()) };
-            if self.p.colour.format.bits > 8 {
-                self.convert::<u16>(columns, rows.clone());
-            } else {
-                self.convert::<u8>(columns, rows.clone());
-            }
+            self.convert(columns, rows.clone());
             if rows_stay {
                 self.converted(rows);
             }
@@ -765,7 +817,15 @@ impl<'a> Job<'a> {
     }
 
     /// Turn columns `x` (from an even one) of rows `y` into RGB.
-    fn convert<T: Kept>(&self, x: Range<usize>, y: Range<usize>) {
+    fn convert(&self, x: Range<usize>, y: Range<usize>) {
+        if self.p.colour.format.bits > 8 {
+            self.convert_of::<u16>(x, y);
+        } else {
+            self.convert_of::<u8>(x, y);
+        }
+    }
+
+    fn convert_of<T: Planar>(&self, x: Range<usize>, y: Range<usize>) {
         let p = self.p;
         let (mut uv, mut wide) = (Vec::new(), Vec::new());
         // (As much as `Tiles::line` puts there. Without room the picture isn't used.)
@@ -812,7 +872,7 @@ struct Tiles<'a> {
 impl<'a> Tiles<'a> {
     /// The samples `x` of row `y` of a plane, tile by tile: where each part
     /// starts, from `x`'s first, and its samples.
-    fn parts<T: Kept>(&self, plane: usize, x: Range<usize>, y: usize) -> impl Iterator<Item = (usize, &'a [T])> {
+    fn parts<T: Planar>(&self, plane: usize, x: Range<usize>, y: usize) -> impl Iterator<Item = (usize, &'a [T])> {
         let (across, down) = if plane > 0 { halved(self.layer.format) } else { (0, 0) };
         let (w, h) = (self.layer.tile.0.div_ceil(1 << across), self.layer.tile.1.div_ceil(1 << down));
         let (cols, frames) = (self.layer.grid.0, self.frames);
@@ -825,7 +885,7 @@ impl<'a> Tiles<'a> {
     }
 
     /// The colours of pixels `x` of row `y`, as RGB.
-    fn line<T: Kept>(&self, p: &Picture, x: Range<usize>, y: usize, uv: &mut Vec<i16>, wide: &mut Vec<u16>, out: &mut [u8]) {
+    fn line<T: Planar>(&self, p: &Picture, x: Range<usize>, y: usize, uv: &mut Vec<i16>, wide: &mut Vec<u16>, out: &mut [u8]) {
         let bits = self.layer.format.bits;
         match &p.colours {
             Colours::Grey(levels) => {
@@ -870,7 +930,7 @@ impl<'a> Tiles<'a> {
     /// The chroma of pixels `x` of row `y`, as `yuv::Look::row` takes it: blended
     /// from the two rows of samples about it, and where it is halved with a
     /// sample more at either end, the picture's last ones doubled.
-    fn chroma<T: Kept>(&self, siting: &Siting, x: Range<usize>, y: usize, uv: &mut Vec<i16>) {
+    fn chroma<T: Planar>(&self, siting: &Siting, x: Range<usize>, y: usize, uv: &mut Vec<i16>) {
         let (halved_x, halved_y) = halved(self.layer.format);
         let (w, h) = (self.layer.size.0.div_ceil(1 << halved_x), self.layer.size.1.div_ceil(1 << halved_y));
         let ((a, wa), (b, wb)) = if halved_y == 1 { siting.rows(y) } else { ((y as isize, 4), (y as isize, 0)) };
@@ -896,7 +956,7 @@ impl<'a> Tiles<'a> {
     }
 
     /// Lay the RGB pixels `x` of row `y` on the page, by this transparency.
-    fn cover<T: Kept>(&self, levels: &[u8], x: Range<usize>, y: usize, premultiplied: bool, out: &mut [u8]) {
+    fn cover<T: Planar>(&self, levels: &[u8], x: Range<usize>, y: usize, premultiplied: bool, out: &mut [u8]) {
         for (at, part) in self.parts::<T>(0, x, y) {
             for (px, &a) in out[3 * at..].chunks_exact_mut(3).zip(part) {
                 on_page(px, level(levels, a.number()), premultiplied);

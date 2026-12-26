@@ -11,7 +11,7 @@
 //! few hundred KB; memory that can't be had leaves the block out too.
 
 pub mod exif;
-mod holders;
+pub(crate) mod holders;
 pub mod iptc;
 pub mod wrap;
 pub mod xmp;
@@ -20,7 +20,8 @@ use std::path::Path;
 
 pub(crate) use self::holders::{boxes, UUID_CANON};
 use self::holders::{Source, What};
-use crate::mapped::Mapped;
+use crate::error::Error;
+use crate::mapped::{Mapped, Reading};
 use crate::sniff::Kind;
 
 /// The largest block taken along. (EXIF is a few KB to 200 KB in cameras'
@@ -126,19 +127,24 @@ impl Meta {
     /// (A RAW that is shown by its camera's JPEG counts as a JPEG, but its file
     /// isn't one: that JPEG often says less than the RAW does.)
     pub fn of_file(kind: Kind, file: &Path) -> Meta {
-        Meta::of_file_told(kind, file, 0).0
+        Meta::of_file_told(kind, file, 0).map_or(Meta::NONE, |(meta, _)| meta)
     }
 
     /// `of_file`, with what `read_told` says besides. `page` (from 0): a TIFF's
-    /// says itself what is of it alone; of other kinds only the first has any.
-    pub fn of_file_told(kind: Kind, file: &Path, page: u32) -> (Meta, Blocks) {
-        let Ok(data) = Mapped::open(file, 0, "") else { return Default::default() };
+    /// says itself what is of it alone; of other kinds only the first has any. An error
+    /// when the file can't be opened, or its drive went away meanwhile (`mapped::lost_error`):
+    /// then nothing of what was read is worth anything.
+    pub fn of_file_told(kind: Kind, file: &Path, page: u32) -> Result<(Meta, Blocks), Error> {
+        Reading::default().run(|| Ok(Meta::in_file(kind, &Mapped::open(file, 0, "")?, page)))
+    }
+
+    fn in_file(kind: Kind, data: &[u8], page: u32) -> (Meta, Blocks) {
         let kind = if kind == Kind::Jpeg && !data.starts_with(b"\xFF\xD8") { Kind::Raw } else { kind };
         if page == 0 {
-            return Meta::read_told(kind, &data);
+            return Meta::read_told(kind, data);
         }
-        let at = if kind == Kind::Tiff { crate::tiff::pages::place(&&data[..], page) } else { None };
-        at.map(|at| Meta::of_page(kind, &data, Some(at))).unwrap_or_default()
+        let at = if kind == Kind::Tiff { crate::tiff::pages::place(&data, page) } else { None };
+        at.map(|at| Meta::of_page(kind, data, Some(at))).unwrap_or_default()
     }
 
     /// Their bytes in all.

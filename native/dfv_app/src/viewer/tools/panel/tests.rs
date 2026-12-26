@@ -280,7 +280,12 @@ fn table() -> impl Iterator<Item = Vec<&'static str>> {
         None => include_str!("../tables/panel_steps.txt").into(),
     };
     // (1.1.0 saved every picture as 8-bit.)
-    let text: &str = String::leak(text.replace("(shown and saved as 8-bit)", "(shown as 8-bit)"));
+    let text = text.replace("(shown and saved as 8-bit)", "(shown as 8-bit)");
+    // (And a PDF of one page.)
+    let text = text.replace("PDF (one page)", "PDF").replace("A single page at the size and PPI chosen.", "At the size and PPI chosen.");
+    // (Its GIFs had bands, and its icons one size.)
+    let text = text.replace("photos will show banding.", "photos may look grainy.").replace("Shrunk onto a square 256 px icon.", "Fitted onto square icons of up to 256 px.");
+    let text: &str = String::leak(text);
     text.lines().map(|l| l.split('\t').collect())
 }
 

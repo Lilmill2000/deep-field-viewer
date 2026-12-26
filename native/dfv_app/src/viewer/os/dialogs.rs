@@ -212,6 +212,8 @@ fn next(win: Win, question: Ask, stage: Stage) -> Option<Answer> {
 /// There was no file dialog: say why and what else can be done.
 fn tell(win: Win, question: Ask, why: String) -> Option<Answer> {
     let way = if matches!(question, Ask::Folder { .. } | Ask::Save { .. }) { SAVE_WITHOUT } else { OPEN_WITHOUT };
+    // (The program's file has another name in the packages.)
+    let way = way.replace("dfv_app", &crate::words::program());
     let (to, slot) = Tell::new(win);
     match message(win, APP_NAME, &format!("{why}\n\n{way}"), Buttons::Ok, to) {
         Ok(end) => opened(Open { win, question, stage: Stage::Told, slot, end: Some(end) }),

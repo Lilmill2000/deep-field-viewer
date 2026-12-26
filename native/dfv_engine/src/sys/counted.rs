@@ -144,6 +144,13 @@ fn left() -> usize {
     }
 }
 
+/// What `take` would say to `more` now, but for what is on its way back.
+pub(super) fn could_have(more: usize) -> bool {
+    let all = held().saturating_add(more);
+    let left = left();
+    all <= left || all <= left.saturating_add(written())
+}
+
 /// Count `more` bytes; false, and nothing counted, when there is no room:
 /// what is left must hold all that was promised and not yet written to, and
 /// `more`. (Other memory of ours, small blocks or a C library's, is only in

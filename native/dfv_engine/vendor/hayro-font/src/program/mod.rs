@@ -1,8 +1,7 @@
 use crate::FontData;
 use crate::GlyphId;
-use crate::{HintingCache, UNITS_PER_EM};
+use crate::UNITS_PER_EM;
 use kurbo::{Affine, BezPath};
-use siphasher::sip128::{Hasher128, SipHasher13};
 use skrifa::font::Kind;
 use skrifa::raw::model::attribute::Style;
 use skrifa::raw::model::charmap::Encoding;
@@ -15,7 +14,7 @@ use skrifa::{
 use std::fmt::{Debug, Formatter};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 mod pen;
 
@@ -25,7 +24,9 @@ use pen::OutlinePath;
 pub(crate) struct FontProgram(Arc<Inner>);
 
 impl FontProgram {
-    pub(crate) fn new(data: FontData, index: u32) -> Option<Self> {
+    /// DFV CHANGE: `key` is no other font's, that of what asked for it. (Was a hash of the
+    /// data: 0.4 ms for Arial.)
+    pub(crate) fn new(data: FontData, index: u32, key: u128) -> Option<Self> {
         let mut font = Font::new(data.clone(), index)?;
 
         // Some embedded OpenType fonts lack `maxp`, so skrifa finds no glyphs.
@@ -51,10 +52,11 @@ impl FontProgram {
         let scaler = ScalerFont::unhinted(font.clone(), Some(UNITS_PER_EM));
 
         Some(Self(Arc::new(Inner {
-            hash: content_hash(data.as_ref().as_ref(), index),
+            key,
             data,
             font,
             scaler,
+            hinted: Mutex::default(),
         })))
     }
 
@@ -66,8 +68,16 @@ impl FontProgram {
         }
     }
 
-    pub(crate) fn content_hash(&self) -> u128 {
-        self.0.hash
+    pub(crate) fn key(&self) -> u128 {
+        self.0.key
+    }
+
+    /// The bytes it takes at the most, without the data, which are the program's own or mapped.
+    pub(crate) fn holds(&self) -> u64 {
+        /// Its tables, each size, and each glyph in the list of their names.
+        const EACH: [u64; 3] = [16 << 10, 4 << 10, 16];
+        let sizes = self.0.hinted.lock().unwrap_or_else(PoisonError::into_inner).len();
+        EACH[0] + EACH[1] * sizes as u64 + EACH[2] * u64::from(self.font().num_glyphs())
     }
 
     pub(crate) fn data(&self) -> &FontData {
@@ -184,14 +194,13 @@ impl FontProgram {
         &self,
         glyph: GlyphId,
         ppem: f32,
-        cache: &HintingCache,
     ) -> Option<BezPath> {
         // Fonts that need their instructions are drawn by `outline`, which runs them.
         if self.font().is_hint_reliant() {
             return None;
         }
 
-        let scaler = cache.get_or_insert_with(self.content_hash(), ppem, || {
+        let scaler = self.hinted_at(ppem, || {
             // Like FreeType's light hinting, TrueType outlines use the auto-hinter.
             let options = match self.font().outline_glyphs().source() {
                 Some(OutlineSource::Glyf) => HintOptions::auto(),
@@ -213,6 +222,21 @@ impl FontProgram {
             .ok()?;
 
         Some(Affine::scale(f64::from(UNITS_PER_EM / ppem)) * path.take())
+    }
+
+    /// DFV CHANGE: the font made ready for a size, kept with it and not for each document;
+    /// the last sizes only.
+    fn hinted_at(&self, ppem: f32, make: impl FnOnce() -> Option<ScalerFont>) -> Option<Arc<ScalerFont>> {
+        let mut hinted = self.0.hinted.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, scaler)) = hinted.iter().find(|(size, _)| *size == ppem) {
+            return scaler.clone();
+        }
+        let scaler = make().map(Arc::new);
+        if hinted.len() == SIZES {
+            hinted.remove(0);
+        }
+        hinted.push((ppem, scaler.clone()));
+        scaler
     }
 
     pub(crate) fn outline(&self, glyph: GlyphId) -> BezPath {
@@ -247,7 +271,7 @@ impl Debug for FontProgram {
 
 impl PartialEq for FontProgram {
     fn eq(&self, other: &Self) -> bool {
-        self.content_hash() == other.content_hash()
+        self.key() == other.key()
     }
 }
 
@@ -255,7 +279,7 @@ impl Eq for FontProgram {}
 
 impl Hash for FontProgram {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u128(self.content_hash());
+        state.write_u128(self.key());
     }
 }
 
@@ -299,11 +323,15 @@ impl CmapSubtable<'_> {
 }
 
 struct Inner {
-    hash: u128,
+    key: u128,
     data: FontData,
     font: Font,
     scaler: ScalerFont,
+    hinted: Mutex<Vec<(f32, Option<Arc<ScalerFont>>)>>,
 }
+
+/// The sizes a font is kept ready for.
+const SIZES: usize = 16;
 
 fn cff_table_font(data: &FontData, index: u32) -> Option<Font> {
     let bytes = data.as_ref().as_ref();
@@ -342,10 +370,4 @@ fn cff_glyph_name<'a>(cff: &CffFontRef<'a>, glyph: skrifa::GlyphId) -> Option<&'
 
     let sid = cff.charset()?.string_id(glyph)?;
     std::str::from_utf8(cff.string(sid)?).ok()
-}
-
-pub(crate) fn content_hash(data: &[u8], index: u32) -> u128 {
-    let mut state = SipHasher13::new();
-    (data, index).hash(&mut state);
-    state.finish128().as_u128()
 }

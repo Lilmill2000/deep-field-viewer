@@ -173,6 +173,13 @@ impl Clone for Header {
 }
 
 impl Header {
+    /// Whether what is opened of a file that `moves` is a still picture beside the
+    /// animation, and none of its frames: so it is in a PNG. (Of an AVIF with both
+    /// the first frame is opened.)
+    pub fn still_shown(&self) -> bool {
+        self.moves && self.apart == Some(Beside::Still) && matches!(self.kind, Kind::Png | Kind::Apng)
+    }
+
     /// A header for `path` with nothing known yet (ImageStore.__init__).
     pub fn new(path: &Path, kind: Kind) -> Header {
         let (path, file) = names(path);
@@ -305,6 +312,12 @@ pub(crate) trait Fill: Send + Sync {
         None
     }
 
+    /// Whether nothing of the rows read so far can be seen through, though the picture has
+    /// opacity. False where it isn't known.
+    fn opaque(&self) -> bool {
+        false
+    }
+
     /// The places in the file that were found while rows were read, for a second
     /// reader of it (`Store::region_reader`), and
     fn marks(&self) -> Option<Marks> {
@@ -362,6 +375,12 @@ pub(crate) trait Whole: Send + Sync {
     /// What `decode` holds besides, however many threads it has and beyond
     /// what the plan counts (which decides what is refused).
     fn holds(&self) -> u64 {
+        0
+    }
+
+    /// Of that what it can't do without: a load ends for want of memory if this isn't to
+    /// be had beside the frame, so a kind of `big` is read by rows then.
+    fn needs(&self) -> u64 {
         0
     }
 
@@ -958,6 +977,8 @@ pub struct Store {
     /// What its decode holds besides (`Whole::holds`), kept likewise.
     holds: u64,
     workers: usize,
+    /// How many of them there is room for as the load begins (`room_now`).
+    fits: AtomicUsize,
     status: Status,
     /// The files its plan and its load map.
     reading: Reading,
@@ -1148,7 +1169,10 @@ impl Store {
     pub fn rich(&self, floats: bool, budget: Budget, cancel: &AtomicI32) -> Result<Option<rich::Got>, Error> {
         let h = &self.header;
         let ready = |store: &Store| match &*lock(&store.plan) {
-            Some(Plan::Whole { decode, .. }) => store.reading.run(|| caught(|| decode.rich(floats, budget, cancel).transpose())),
+            Some(Plan::Whole { decode, .. }) => store.reading.run(|| {
+                Reading::take_in(cancel);
+                caught(|| decode.rich(floats, budget, cancel).transpose())
+            }),
             _ => Ok(None),
         };
         // (As `rich::read`: the plain road shows what there is of it, and has the words.)
@@ -1190,7 +1214,10 @@ impl Store {
 
     /// `read` as part of this picture's reading (`Reading::run`).
     pub(crate) fn reading<T>(&self, read: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
-        self.reading.run(read)
+        self.reading.run(|| {
+            Reading::take_in(self.status.cancel_flag());
+            read()
+        })
     }
 
     fn open_as(path: &Path, budget: Budget, how: How, hold: Hold) -> Result<Store, Error> {
@@ -1201,14 +1228,15 @@ impl Store {
         let refused = spare::times();
         let (_, file) = names(path);
         let (stamp, to_save) = (Some(first_look::look(&file)?.1), matches!(hold, Hold::ToSave { .. }));
-        let kind = identify(&file)?;
+        // (What finds out what it is may map it, too.)
+        let reading = Reading::default();
+        let kind = reading.run(|| identify(&file))?;
         if matches!(kind, Some(Kind::Png | Kind::Apng)) {
             refuse_impossible_png(&file)?;
         }
         let raw = |kind| matches!(kind, Kind::Raw | Kind::RawMaybe);
         if how.camera_preview && how.page == 0 && kind.is_some_and(raw) {
-            if let Some(p) = crate::raw_preview::find(&file, budget.ram)? {
-                let reading = Reading::default();
+            if let Some(p) = reading.run(|| crate::raw_preview::find(&file, budget.ram))? {
                 let (mut header, plan) = reading.run(|| Store::plan_preview(path, &p, budget))?;
                 header.asked = how;
                 // (Never held reduced: it is a RAW's own JPEG.)
@@ -1216,7 +1244,6 @@ impl Store {
                 return Ok(Store { reading, stamp, to_save, refused, ..Store::with_plan_as(header, plan, budget, hold)? });
             }
         }
-        let reading = Reading::default();
         let (mut header, plan) = reading.run(|| caught(|| how::planning(how, || planner::plan(path, kind, budget))))?;
         if how.page >= header.pages {
             return Err(how::no_such_page(how.page, header.pages));
@@ -1325,6 +1352,10 @@ impl Store {
             as_stored(&mut header, &mut plan);
             levels = plan_levels(&header);
         }
+        if let (true, Plan::Bands { .. }, holds @ 1..) = (levels.top > 0, &plan, plan.holds()) {
+            // (Whether that is enough its planner has asked.)
+            levels.beside(budget.ram, holds.into());
+        }
         if levels.top > 0 && header.band_h % (1 << levels.top) != 0 {
             // Every plan's bands are a multiple of BAND (2**MAX_LEVELS) rows.
             return Err(Error::too_big(messages::TOO_BIG_FOR_ROWS).final_());
@@ -1386,7 +1417,7 @@ impl Store {
             && bands >= 2 * SPREAD;
         status.spread.store(spread && !to_save, Ordering::Release);
         let holds = plan.holds();
-        Ok(Store { header, plan: Mutex::new(Some(plan)), scratch, holds, workers, status, reading: Reading::default(), on_disk, scratch_beside: OnceLock::new(), marks: None, stamp: None, to_save: false, counted: OnceLock::new(), refused: spare::times() })
+        Ok(Store { header, plan: Mutex::new(Some(plan)), scratch, holds, workers, fits: AtomicUsize::new(usize::MAX), status, reading: Reading::default(), on_disk, scratch_beside: OnceLock::new(), marks: None, stamp: None, to_save: false, counted: OnceLock::new(), refused: spare::times() })
     }
 
     /// A store whose picture is held from level `top` down (P4-13): the
@@ -1425,7 +1456,7 @@ impl Store {
             && bands >= 2 * SPREAD;
         status.spread.store(spread, Ordering::Release);
         let holds = plan.holds();
-        Store { header, plan: Mutex::new(Some(plan)), scratch, holds, workers, status, reading: Reading::default(), on_disk: false, scratch_beside: OnceLock::new(), marks, stamp: None, to_save: false, counted: OnceLock::new(), refused: spare::times() }
+        Store { header, plan: Mutex::new(Some(plan)), scratch, holds, workers, fits: AtomicUsize::new(usize::MAX), status, reading: Reading::default(), on_disk: false, scratch_beside: OnceLock::new(), marks, stamp: None, to_save: false, counted: OnceLock::new(), refused: spare::times() }
     }
 
     /// The size of the frame the picture is held in (`Header::held_size`).
@@ -1480,7 +1511,18 @@ impl Store {
 
     /// Workers the load runs on at most.
     pub fn workers(&self) -> usize {
-        self.workers
+        self.workers.min(self.fits.load(Ordering::Relaxed))
+    }
+
+    /// The workers of a load by bands, by what is left when it begins: `budget.ram` is
+    /// the PC's free memory, not what this process may still have, and the frame is
+    /// there by now. (P6-W5c: 28 runs of a wide JPEG took 70 MB beside the picture, or were
+    /// refused, where two do with 5.)
+    fn room_now(&self, plan: &Plan) {
+        if let (Plan::Bands { scratch, .. } | Plan::Parallel { scratch, .. }, Some(left)) = (plan, crate::sys::left()) {
+            let h = &self.header;
+            self.fits.store(work_fit(left, 0, h.band_h, h.width, h.top as u32, *scratch, self.workers), Ordering::Relaxed);
+        }
     }
 
     /// Whether the load keeps several threads busy. (Of the decoders that read
@@ -1541,9 +1583,11 @@ impl Store {
             self.status.spread.store(false, Ordering::Release);
         }
         let plan = lock(&self.plan).take();
+        plan.iter().for_each(|plan| self.room_now(plan));
         // (A reader that panics must not leave those who wait on `status` waiting.)
         let result = or_no_memory(self.status.cancel_flag(), messages::NO_MEMORY_READ, || {
             self.reading.run(|| {
+                Reading::take_in(self.status.cancel_flag());
                 caught(|| match &plan {
                     Some(plan) if self.header.top > 0 => self.run_reduced(plan, sink),
                     Some(plan) => self.run(plan, sink),
@@ -1570,6 +1614,11 @@ impl Store {
         };
         self.status.finish(&result, started.elapsed().as_secs_f64());
         result
+    }
+
+    /// Whether `load` has been called.
+    pub(crate) fn was_loaded(&self) -> bool {
+        lock(&self.plan).is_none()
     }
 
     /// The frame to load this picture into, as the viewer holds it: a new
@@ -1791,7 +1840,7 @@ impl Store {
         let tasks = sh.div_ceil(band_h) as usize;
         let cancel = self.status.cancel_flag();
         let row = sw as usize * 3;
-        let workers = fill.workers(self.workers).clamp(1, self.workers.max(1));
+        let workers = fill.workers(self.workers()).clamp(1, self.workers().max(1));
         let into_buffer = |target: &dyn RowSink, b: usize| -> Result<(), Error> {
             let y0 = b as u32 * band_h;
             let y1 = sh.min(y0 + band_h);
@@ -1854,6 +1903,9 @@ impl Store {
             for b in 0..self.status.bands() {
                 self.status.mark_band(b);
             }
+        }
+        if fill.opaque() {
+            h.opaque.tell();
         }
         Ok(Outcome { warning: fill.warning(), how: h.how.clone(), rows: h.drawn_size().1 })
     }

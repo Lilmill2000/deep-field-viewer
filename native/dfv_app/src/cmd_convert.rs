@@ -265,7 +265,7 @@ pub fn convert(
     let frames = if c.page.is_none() { anim::moving(&store, fmt.key, &output, budget) } else { Ok(None) };
     let (mut store, warned) = (Some(store), Mutex::new(None));
     let mut result = match (frames, store.as_ref().expect("put there just now")) {
-        (Err(e), _) => Err(Refusal::Load(e)),
+        (Err(refusal), _) => Err(refusal),
         (Ok(Some(mut frames)), store) => anim::export_many(anim::Source::Frames(store, &mut *frames), &|_| Ok(req.clone()), &output, stop),
         // (`anew` is for one picture that is drawn.)
         (Ok(None), one) if c.page.is_none() && pages::takes(fmt.key) && one.count_pages(Duration::MAX).pages > 1 => {
@@ -365,7 +365,8 @@ pub fn convert(
             if first && h.kind == Kind::Tiff && count.is_none() && pages::places(&input).1 {
                 saved.lost.push(Lost::Pages(1));
             }
-            let one_of = || if first && h.moves { Some(words::ONE_FRAME.into()) } else { count.map(words::one_page_of) };
+            let of_film = words::one_of_film(&h);
+            let one_of = || if first && h.moves { Some(of_film.into()) } else { count.map(words::one_page_of) };
             let warned = warned.into_inner().unwrap_or_else(|p| p.into_inner());
             let warning = warned.or_else(|| status.and_then(|s| s.warning())).or(h.note).or_else(one_of);
             Done { saved: Some(saved), warning, pages: count.map_or(1, |count| count.pages), ..Done::failed(EXIT_DONE, said) }

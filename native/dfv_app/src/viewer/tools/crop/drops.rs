@@ -615,7 +615,7 @@ fn many_dropped_outlive_too_little_memory() {
     for mb in [0, 2, 5, 8, 12, 16, 24, 32, 48, 64, 100, 150, 250, 400, 700, 1500] {
         let mut run = std::process::Command::new(std::env::current_exe().unwrap());
         run.args(["--exact", "viewer::tools::crop::drops::child", "--nocapture", "--test-threads=1"]).env(CHILD, format!("{mb} {}", dir.display()));
-        let out = job::felt(&mut run).output().unwrap();
+        let Some(out) = job::limited(&mut run, &format!("with {mb} MB")) else { continue };
         let (said, errors) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         let line = said.lines().find(|l| l.starts_with("window: ")).filter(|_| out.status.success());
         let Some(line) = line else { panic!("with {mb} MB: {}: {said}\n{errors}", out.status) };

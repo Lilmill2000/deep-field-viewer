@@ -114,6 +114,8 @@ mod fullscreen;
 mod input;
 mod lazy;
 #[cfg(test)]
+mod lost_tests;
+#[cfg(test)]
 mod memory_tests;
 mod opener;
 mod os;

@@ -68,6 +68,8 @@ struct Save {
     profile: bool,
     details: Vec<&'static str>,
     several: &'static str,
+    /// `keeps.bits`, as the table has it.
+    bits: String,
     keeps: Keeps,
 }
 
@@ -120,6 +122,7 @@ fn saves(kind: &KindRow) -> Vec<Save> {
                 Several::Animation => "animation",
                 Several::Pages => "pages",
             },
+            bits: keeps.bits.to_string(),
             keeps,
         });
     }
@@ -237,13 +240,8 @@ fn as_table() -> String {
             if formats.iter().any(|f| f[0] == s.key) {
                 continue;
             }
-            let bits = match s.keeps.bits {
-                8 => "8",
-                16 => "16",
-                _ => "32",
-            };
             let has = |what| yes(s.details.contains(&what));
-            formats.push(vec![s.key, s.lossless, s.transparency, bits, s.colours, yes(s.profile), has("exif"), has("xmp"), has("iptc")]);
+            formats.push(vec![s.key, s.lossless, s.transparency, &s.bits, s.colours, yes(s.profile), has("exif"), has("xmp"), has("iptc")]);
         }
     }
     format!("{}\nWhat a saved file keeps, by its KEY (32 bits: floats):\n\n{}", columns(&kinds), columns(&formats).trim_end())
@@ -264,7 +262,11 @@ mod tests {
         }
         for f in extra::TABLE.iter() {
             assert!(json.contains(&format!("{{\"format\":\"{}\",", f.key)), "{}", f.key);
-            assert_eq!(table.lines().any(|l| l.starts_with(&format!("{} ", f.key))), extra::ready(f.key), "{}", f.key);
+            let line = table.lines().find(|l| l.starts_with(&format!("{} ", f.key)));
+            assert_eq!(line.is_some(), extra::ready(f.key), "{}", f.key);
+            // (Behind KEY, how it is without loss, and transparency, which is of up to three words.)
+            let bits = line.map(|l| l.split_whitespace().skip(2).find_map(|w| w.parse().ok()));
+            assert!(bits.is_none_or(|bits| bits == Some(f.keeps.bits)), "{}: {line:?}", f.key);
         }
     }
 }

@@ -38,9 +38,10 @@ pub(super) fn find(from: &Source) -> Option<Found> {
     let every = height.div_ceil(copies).next_multiple_of(BAND as usize);
     let bytes = (work + copies * copy).div_ceil((1 << 18).max(width));
     let start = At::Webp(Mark { row: 0, copy: Arc::new(still.start()) });
+    let moves = still.moves();
     let rows = Webp { data: from.data.clone(), still, every, last: Mutex::new(None) };
     let found = Found::new((width, height), Order::Down, start, bytes, Box::new(rows), HOW);
-    Some(Found { unit: 16, alpha, more: left_out(alpha, 8), icc, turn, ..found })
+    Some(Found { unit: 16, alpha, moves, more: left_out(alpha, 8), icc, turn, ..found })
 }
 
 impl Webp {
