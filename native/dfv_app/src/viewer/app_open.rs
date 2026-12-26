@@ -186,7 +186,16 @@ impl App {
         let pays = p.raw == opener::Raw::Real || took_ms >= preview_min_ms();
         let (store, frame, levels, colour) = (p.store.clone(), p.frame.clone(), p.levels.clone(), p.colour.clone());
         let spawned = std::thread::Builder::new().name("dfv-preview-write".into()).spawn(move || {
+            /// The picture may be waited for: it goes at the speed of any other work.
+            struct Goes;
+            impl Drop for Goes {
+                fn drop(&mut self) {
+                    os::come_first(false);
+                }
+            }
             os::give_way();
+            // (What a thread was given goes after its own.)
+            let goes = Goes;
             let Some(cache) = previews::path_to_keep(&store) else { return };
             if !previews::touch_or_needed(&cache) {
                 PREVIEW_TOUCHES.fetch_add(1, Ordering::Relaxed);
@@ -233,8 +242,9 @@ impl App {
             if frame.kept().is_err() {
                 return;
             }
-            // (The picture may be waited for.)
+            drop(goes);
             drop((frame, levels));
+            os::give_way();
             PREVIEW_MEM_NOW.store(rgb.len() as u64, Ordering::Relaxed);
             PREVIEW_MEM_PEAK.fetch_max(rgb.len() as u64, Ordering::Relaxed);
             if let Some(c) = &colour {
@@ -428,6 +438,7 @@ impl App {
             first_look: None,
             colour: e.colour,
             preview: None,
+            again: false,
             preview_asked: false,
             raw: e.raw,
             sensor: e.sensor,
@@ -603,6 +614,10 @@ impl App {
             return false;
         }
         let awaited = self.pending_path.take().is_some();
+        if o.result.is_err() && self.picture.as_ref().is_some_and(|p| p.again && p.token == o.token) {
+            // (What came of it the first time stays, with the word of that.)
+            return self.refused_again();
+        }
         self.opened = Some((o.decode_started, o.read_ms));
         let req = self.request.clone().filter(|r| r.token == o.token);
         let name = base_name(&o.path);
@@ -622,11 +637,23 @@ impl App {
                 if awaited {
                     self.real_again();
                 }
+                let now = now | self.refused_again();
                 self.tell(if awaited { News::Opening } else { News::StandIn });
                 now
             }
             Ok(l) => self.show_store(l, o.token, req, o.decode_started, o.read_ms, o.raw),
         }
+    }
+
+    /// The picture on screen was to be opened once more and can't be, or another was
+    /// asked for meanwhile that can't: its load ends now as it did.
+    fn refused_again(&mut self) -> bool {
+        let Some(p) = self.picture.as_mut().filter(|p| p.again) else { return false };
+        p.again = false;
+        let Some(&(decode_done, decode_ms)) = p.times.get() else { return false };
+        let now = self.load_ended(Loaded { decode_done, decode_ms });
+        self.tell(News::Loaded);
+        now
     }
 
     /// A picture that could not be opened: the one on screen stays (or the
@@ -725,9 +752,9 @@ impl App {
             b.stop();
         }
         self.regions.stop();
-        self.opener.leaves(&old.frame, old.frame.stride() as u64 * old.frame.height() as u64);
+        self.opener.leaves(old.frame.gone(), old.frame.stride() as u64 * old.frame.height() as u64);
         if let Some(l) = &old.levels {
-            self.opener.leaves(l, l.bytes());
+            self.opener.leaves(l.gone(), l.bytes());
         }
         self.opener.retire(&old.store);
     }
@@ -808,6 +835,7 @@ impl App {
             first_look: None,
             colour: l.colour,
             preview,
+            again: false,
             preview_asked: false,
             raw,
             sensor: instead.as_ref().map_or(l.sensor, |(_, s)| s.clone()),
@@ -872,7 +900,7 @@ impl App {
     /// `tick`'s end of a load (2081-2104).
     pub(super) fn on_loaded(&mut self, token: u64) -> bool {
         let Some(p) = &self.picture else { return false };
-        if p.token != token {
+        if p.token != token || p.again {
             return false;
         }
         if self.loaded.is_some() {
@@ -889,13 +917,38 @@ impl App {
         }
         let Some(&(decode_done, decode_ms)) = p.times.get() else { return false };
         let now = self.load_ended(Loaded { decode_done, decode_ms });
-        self.tell(News::Loaded);
+        if self.picture.as_ref().is_none_or(|p| !p.again) {
+            self.tell(News::Loaded);
+        }
         now
+    }
+
+    /// The picture on screen, whose load was refused memory, is opened once more where
+    /// that may have come free. (Not before the first frame, which waits for nothing.)
+    fn load_again(&mut self) -> bool {
+        let given = self.give_levels_back();
+        let Some(p) = self.picture.as_mut().filter(|_| self.frame_made && self.pending_path.is_none()) else { return false };
+        if !self.opener.load_again(p.token, given) {
+            return false;
+        }
+        p.again = true;
+        let h = p.store.header();
+        let (token, path, page) = (p.token, h.path.clone(), h.asked.page);
+        self.pending_path = Some(path.clone());
+        self.stop_bands_timer();
+        self.chrome.texts.bar = chrome::LoadBar { visible: true, busy: true, value: 0, phase: 0, still: false };
+        self.refresh_chrome(false);
+        self.opener.again(token, path, page);
+        true
     }
 
     fn load_ended(&mut self, l: Loaded) -> bool {
         if self.picture.as_ref().is_some_and(|p| p.raw == opener::Raw::Preview) {
             return self.preview_ended(l);
+        }
+        let refused = |p: &Picture| p.store.status().error().is_some_and(|e| e.kind == ErrorKind::Memory);
+        if self.fail_text.is_none() && self.picture.as_ref().is_some_and(refused) && self.load_again() {
+            return false;
         }
         // The bar goes; the line says how it went; a failed read also gets a box.
         if let Some(p) = &self.picture {
@@ -908,10 +961,6 @@ impl App {
             };
             match error {
                 Some(e) => {
-                    if e.kind == ErrorKind::Memory {
-                        // (For the next one to open.)
-                        self.give_levels_back();
-                    }
                     self.loaded_note = words::read_failed_line(&name);
                     self.say(self.loaded_note.clone());
                     let text = words::read_failed_box(&name, &plain_words(&e, Doing::Read));

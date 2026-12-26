@@ -30,7 +30,7 @@
 
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use dfv_engine::{Error, Frame, RowSink, RowsMut, Status, Store};
@@ -100,6 +100,8 @@ pub struct Levels {
     built_count: AtomicUsize,
     /// +1 each time every unit is thrown away (the load started again).
     pub cleared: AtomicU64,
+    /// Dropped after the buffers, as it is the last field (as `Frame::gone`).
+    gone: Arc<()>,
 }
 
 // SAFETY: the buffers are written only by the builder, one task per unit
@@ -130,7 +132,13 @@ impl Levels {
             busy: (0..units).map(|_| AtomicBool::new(false)).collect(),
             built_count: AtomicUsize::new(0),
             cleared: AtomicU64::new(0),
+            gone: Arc::default(),
         })
+    }
+
+    /// Alive for as long as the levels' memory is.
+    pub fn gone(&self) -> Weak<()> {
+        Arc::downgrade(&self.gone)
     }
 
     /// The levels of a picture whose level 0 is `frame` (not wanted yet).

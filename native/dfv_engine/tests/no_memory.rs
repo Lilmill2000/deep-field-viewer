@@ -594,7 +594,7 @@ fn child() {
         let want = run(case, &out);
         let mut plain: Option<Made> = None;
         if case.file.extension().is_some_and(|e| e == "heic") && want.is_err() && case.name.contains(" large ") && !dfv_engine::small::hevc_decoder::ready() {
-            println!("done {}: skipped, nobody here decodes it", case.name);
+            println!("{}: nobody here decodes it: skipped", case.name);
             continue;
         }
         if let (true, Err(e)) = (case.name.contains(" large "), &want) {

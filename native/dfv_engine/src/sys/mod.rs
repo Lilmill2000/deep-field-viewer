@@ -3,6 +3,8 @@
 //! calls stay in the files that need them.
 
 pub mod alloc;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod at_end;
 #[cfg(unix)]
 mod counted;
 pub mod spare;

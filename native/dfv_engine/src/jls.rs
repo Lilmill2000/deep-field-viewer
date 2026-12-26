@@ -744,7 +744,7 @@ impl Few {
         std::thread::scope(|threads| {
             for _ in 1..scans.len().min(self.workers) {
                 // (Without the thread its scan is read by the others.)
-                let _ = std::thread::Builder::new().name("dfv-scan".into()).spawn_scoped(threads, work);
+                let _ = dfv_core::api::room_for_a_helper().and_then(|()| std::thread::Builder::new().name("dfv-scan".into()).spawn_scoped(threads, work));
             }
             work();
         });

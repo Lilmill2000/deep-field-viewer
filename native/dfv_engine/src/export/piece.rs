@@ -447,7 +447,7 @@ type Beside<'s, T> = ScopedJoinHandle<'s, Result<T, Refusal>>;
 
 /// None: there is no thread for it.
 fn in_thread<'s, T: Send + 's>(threads: &'s Scope<'s, '_>, work: impl FnOnce() -> Result<T, Refusal> + Send + 's) -> Option<Beside<'s, T>> {
-    std::thread::Builder::new().name("dfv-beside".into()).spawn_scoped(threads, work).ok()
+    dfv_core::api::room_for_a_helper().and_then(|()| std::thread::Builder::new().name("dfv-beside".into()).spawn_scoped(threads, work)).ok()
 }
 
 /// Nothing in a file of this format is packed.

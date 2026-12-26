@@ -112,6 +112,50 @@ pub fn held() -> u64 {
     committed()
 }
 
+/// Of that, what no part of the program has: free pieces that the C library's and Windows'
+/// heaps keep for the next request. libaom asks for thousands of blocks under 1 MB, and on
+/// eight threads up to 25 MB stay so; no more after 36 rounds than after twelve (P6-L9).
+pub fn free_in_heaps() -> u64 {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Entry {
+        data: usize,
+        bytes: u32,
+        overhead: u8,
+        region: u8,
+        flags: u16,
+        more: [usize; 3],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetProcessHeaps(most: u32, heaps: *mut isize) -> u32;
+        fn HeapLock(heap: isize) -> i32;
+        fn HeapUnlock(heap: isize) -> i32;
+        fn HeapWalk(heap: isize, entry: *mut Entry) -> i32;
+    }
+    /// A block in use, a stretch without memory; a region's head is neither.
+    const NOT_FREE: u16 = 1 | 2 | 4;
+    let mut heaps = [0; 64];
+    let mut free = 0;
+    // SAFETY: room for 64; each heap is locked while it is walked, and nothing is asked for then.
+    unsafe {
+        let n = GetProcessHeaps(64, heaps.as_mut_ptr()) as usize;
+        for &heap in &heaps[..n.min(64)] {
+            if HeapLock(heap) == 0 {
+                continue;
+            }
+            let mut entry = Entry::default();
+            while HeapWalk(heap, &mut entry) != 0 {
+                if entry.flags & NOT_FREE == 0 {
+                    free += u64::from(entry.bytes);
+                }
+            }
+            HeapUnlock(heap);
+        }
+    }
+    free
+}
+
 /// What this process has committed now.
 pub fn committed() -> u64 {
     counters().PagefileUsage as u64

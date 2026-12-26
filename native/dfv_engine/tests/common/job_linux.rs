@@ -152,6 +152,11 @@ pub fn held() -> u64 {
     committed()
 }
 
+/// Nothing: `held` has them given back first (`job.rs`).
+pub fn free_in_heaps() -> u64 {
+    0
+}
+
 /// The most this process ever had in memory; what it asked for and never
 /// wrote to doesn't count here, as it does on Windows.
 #[cfg(target_os = "linux")]

@@ -354,7 +354,7 @@ pub(super) fn on_a_deep_stack<T: Send>(deep: usize, work: impl FnOnce() -> T + S
     let stack = (deep + 32) * EACH;
     let _told = there_is(stack as u64)?;
     std::thread::scope(|s| {
-        let thread = std::thread::Builder::new().stack_size(stack).spawn_scoped(s, work);
+        let thread = dfv_core::api::room_for_a_thread().and_then(|()| std::thread::Builder::new().stack_size(stack).spawn_scoped(s, work));
         let thread = thread.map_err(|_| Error::memory(messages::NO_MEMORY_TO_READ))?;
         thread.join().map_err(|panic| std::panic::resume_unwind(panic))
     })

@@ -372,12 +372,15 @@ pub fn guard() -> bool {
 /// handler for SIGSEGV and SIGBUS it sets none, and starts every thread without
 /// a signal stack. That one would be asked of the system, and no is the end of the
 /// program (P6-W5). What is given up is a line of words when a stack is full.
+/// And what threads do at their end is written down where memory is held back (`at_end`).
 #[cfg(target_os = "linux")]
 pub extern "C" fn before_rust() {
     extern "C" fn fall(signal: c_int) {
         // SAFETY: the system's own answer from now on: the fault comes again.
         unsafe { libc::signal(signal, libc::SIG_DFL) };
     }
+    #[cfg(target_env = "gnu")]
+    super::at_end::begin();
     on_faults();
     // SAFETY: a handler of the form this call asks for.
     unsafe { libc::signal(libc::SIGSEGV, fall as extern "C" fn(c_int) as libc::sighandler_t) };

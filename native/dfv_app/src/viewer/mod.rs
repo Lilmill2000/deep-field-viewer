@@ -277,6 +277,9 @@ struct Picture {
     colour: Option<Arc<colour::Screen>>,
     /// The cached preview shown under rows not loaded yet (§4.2, §6.9).
     preview: Option<Arc<previews::Preview>>,
+    /// Its load was refused memory that has come free since: it is opened once more, and
+    /// until then nothing is said of it.
+    again: bool,
     /// Its preview has been asked to be written (once per picture).
     preview_asked: bool,
     /// A camera RAW's embedded preview, or its real decode (§12b).

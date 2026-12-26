@@ -327,6 +327,13 @@ extern "C" fn all_but_one(_size: usize) -> bool {
 
 /// Run only as a child of the test below: one request for memory after the
 /// other is refused, each in an encode of its own.
+/// What the process has, without the free pieces in its heaps: 16 to 25 MB of the C library's
+/// stayed there after a few of the refusals on a busy PC, in one of ten runs, while 0.1 MB in
+/// 29 blocks was in use. That is nothing left behind, and never went away by waiting (P6-L9).
+fn in_use() -> u64 {
+    job::held().saturating_sub(job::free_in_heaps())
+}
+
 #[test]
 fn refusals_child() {
     if std::env::var_os(CHILD).is_none_or(|v| v != "refusals") {
@@ -343,7 +350,7 @@ fn refusals_child() {
         ASKED.store(0, Ordering::Relaxed);
         write(&part, &px, w, settings, threads).unwrap();
         let all = ASKED.load(Ordering::Relaxed);
-        let held = job::held();
+        let held = in_use();
         let (mut errors, mut well) = (0, 0);
         // All of the first, which are the big ones, then some, and the last: of
         // those libaom says only that something went wrong.
@@ -364,7 +371,7 @@ fn refusals_child() {
             }
         }
         REFUSED.store(usize::MAX, Ordering::Relaxed);
-        let left = tries::settled(held + (20 << 20) - 1, job::held).saturating_sub(held);
+        let left = tries::settled(held + (20 << 20) - 1, in_use).saturating_sub(held);
         println!("{settings:?}, {threads} threads: {all} requests; {errors} errors, {well} well without; {} KB left behind", left >> 10);
         assert!(left < 20 << 20);
     }
@@ -387,7 +394,7 @@ fn low_memory_child() {
     for (lossless, threads, (w, h)) in [(false, 1, (1100, 900)), (false, 8, (2000, 1500)), (true, 8, (1100, 900))] {
         let (settings, px) = (Settings::new(90, lossless), picture(w, h, 9));
         let want = write(&part, &px, w, settings, threads).unwrap();
-        let (start, held) = (job::committed(), job::held());
+        let (start, held) = (job::committed(), in_use());
         let (mut spare, mut errors, mut good) = (0, 0, 0);
         while good < 3 {
             assert!(spare < 1500 * MB, "{settings:?}: still an error with {} MB to spare", spare / MB);
@@ -408,7 +415,7 @@ fn low_memory_child() {
             }
             spare += 4 * MB;
         }
-        let left = tries::settled(held + 20 * MB - 1, job::held).saturating_sub(held);
+        let left = tries::settled(held + 20 * MB - 1, in_use).saturating_sub(held);
         println!("{settings:?}, {threads} threads: {errors} errors, then well with {} MB to spare; {} KB left behind", spare / MB, left >> 10);
         assert!(errors > 5 && left < 20 * MB, "{errors} errors, {} MB left behind", left / MB);
     }

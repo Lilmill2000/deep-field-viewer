@@ -755,12 +755,12 @@ impl ByRows {
         let ended = AtomicBool::new(false);
         let got = std::thread::scope(|s| {
             let (done, waits) = (&ended, std::thread::current());
-            let work = std::thread::Builder::new().spawn_scoped(s, move || {
+            let work = dfv_core::api::room_for_a_thread().and_then(|()| std::thread::Builder::new().spawn_scoped(s, move || {
                 let got = catch_unwind(AssertUnwindSafe(work));
                 done.store(true, Ordering::Release);
                 waits.unpark();
                 got
-            });
+            }));
             let Ok(work) = work else { return Err(Failed::Final(Error::memory(messages::NO_MEMORY_TO_READ))) };
             while !done.load(Ordering::Acquire) {
                 std::thread::park_timeout(LOOK);

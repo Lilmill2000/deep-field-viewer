@@ -24,7 +24,6 @@
 //! checks (opens, most at once, a store opened while one told to stop was
 //! still loading).
 
-use std::any::Any;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
@@ -34,7 +33,7 @@ use std::time::{Duration, Instant};
 use dfv_engine::budget::ram_for_an_open;
 use dfv_engine::how::Count;
 use dfv_engine::raw_preview::RawPreview;
-use dfv_engine::{worker_count, Budget, Error, Frame, How, Look, Store};
+use dfv_engine::{worker_count, Budget, Error, ErrorKind, Frame, How, Look, Store};
 
 use super::cache::{self, Stamp};
 use super::colour::Screen;
@@ -158,8 +157,8 @@ struct Stats {
     at_once: u32,
     most: u32,
     problems: Vec<String>,
-    /// Stores opened since the counts were reset (the test's `made`).
-    stores: Vec<Arc<Store>>,
+    /// The stores opened since the counts were reset that are in use still.
+    stores: Vec<Weak<Store>>,
 }
 
 /// Which page of a file, and how many it has if that was counted, with the
@@ -189,8 +188,14 @@ struct Inner {
     real: Option<Arc<Store>>,
     running: bool,
     retiring: Vec<Arc<Store>>,
-    /// Large things let go, with their bytes (`leaves`).
-    leaving: Vec<(Weak<dyn Any + Send + Sync>, u64)>,
+    /// Large things let go, with their bytes (`leaves`); how many there ever were.
+    leaving: Vec<(Weak<()>, u64)>,
+    left: u64,
+    /// The picture whose load was refused memory while some was about to come free.
+    refused: u64,
+    /// The pictures opened, and loaded, once more for that.
+    opened_again: u64,
+    loaded_again: u64,
     /// The window has taken the last result handed over (`_taken`).
     taken: bool,
     inbox: VecDeque<Opened>,
@@ -215,6 +220,9 @@ impl Inner {
         }
     }
 }
+
+/// What was leaving the memory, in bytes, and how much ever left: `Opener::coming`.
+type Coming = (u64, u64);
 
 /// What the first frame's thread gets: token, store, frame, colour.
 pub type Handed = (u64, Arc<Store>, Arc<Frame>, Option<Arc<Screen>>);
@@ -332,6 +340,17 @@ impl Opener {
         if token == self.token() {
             self.ask(token, path, Want::Picture(Page { page, known: None }));
         }
+    }
+
+    /// Whether the picture `token`, whose load was refused memory, is loaded once more:
+    /// when some was about to come free then, or some has been `given` back. Once.
+    pub fn load_again(&self, token: u64, given: bool) -> bool {
+        let mut g = self.lock();
+        let worth = token == self.token() && (given || g.refused == token) && g.loaded_again != token;
+        if worth {
+            g.loaded_again = token;
+        }
+        worth
     }
 
     /// `Sensor` of the RAW whose preview of `shown` pixels is on screen, into
@@ -483,12 +502,27 @@ impl Opener {
     }
 
     /// Something large that is let go, but may be in use for a moment yet (a
-    /// preview written from it, its levels' builder): `wait_gone` waits for it.
-    pub fn leaves<T: Send + Sync + 'static>(&self, what: &Arc<T>, bytes: u64) {
-        let weak: Weak<dyn Any + Send + Sync> = Arc::downgrade(&(what.clone() as Arc<dyn Any + Send + Sync>));
+    /// preview written from it, its levels' builder): `wait_gone` waits until its
+    /// memory is `gone` (`Frame::gone`, `Levels::gone`).
+    pub fn leaves(&self, gone: Weak<()>, bytes: u64) {
         let mut g = self.lock();
         g.leaving.retain(|l| l.0.strong_count() > 0);
-        g.leaving.push((weak, bytes));
+        if bytes > 0 {
+            g.leaving.push((gone, bytes));
+            g.left += 1;
+        }
+    }
+
+    fn coming(&self) -> Coming {
+        let mut g = self.lock();
+        g.leaving.retain(|l| l.0.strong_count() > 0);
+        (g.leaving.iter().map(|l| l.1).sum(), g.left)
+    }
+
+    /// Whether memory has come free since `then`, or is about to: what was refused in
+    /// between may be had now.
+    fn came_since(&self, then: Coming) -> bool {
+        then.0 > 0 || self.coming().1 != then.1
     }
 
     /// The memory the picture on screen holds (given back when it is replaced).
@@ -575,14 +609,18 @@ impl Opener {
             // The pictures replaced or skipped are read until their loaders
             // notice they have been told to stop; until then their memory isn't free.
             self.settle(Duration::from_secs(30));
-            self.wait_gone(Duration::from_secs(3));
+            self.wait_gone(token, 0);
             if token != self.token() {
                 continue; // a newer picture has been asked for since: that one, then
             }
             let decode_started = trace::now();
             let t0 = Instant::now();
             let stamp = cache::stamp(&path);
+            let coming = self.coming();
             let result = self.open_one(&path, page.page, real);
+            if self.once_more(token, &path, page, real, coming, result.as_ref().err()) {
+                continue;
+            }
             let read_ms = t0.elapsed().as_secs_f64() * 1e3;
             let mut raw = if real { Raw::Real } else { Raw::No };
             let result = match result {
@@ -609,6 +647,9 @@ impl Opener {
                     // A RAW is developed as it loads: one that fails there is
                     // handed over as failed, and the preview stays.
                     let went_wrong = if real { store.status().error() } else { None };
+                    if self.once_more(token, &path, page, real, coming, went_wrong.as_ref()) {
+                        continue;
+                    }
                     // Still off the window's thread, while the load runs: how
                     // its colours get to the screen (`_open_one` 1927-1934).
                     let colour = went_wrong.map_or_else(|| Screen::for_header(store.header()), Err);
@@ -650,6 +691,23 @@ impl Opener {
         }
     }
 
+    /// A picture that was refused memory, while what those before it held was about to
+    /// come free, is asked for once more: `wait_gone` waits for all of that then.
+    fn once_more(&self, token: u64, path: &std::path::Path, page: Page, real: bool, coming: Coming, e: Option<&Error>) -> bool {
+        if e.is_none_or(|e| e.kind != ErrorKind::Memory) || !self.came_since(coming) {
+            return false;
+        }
+        let mut g = self.lock();
+        if token != self.token() || g.opened_again == token {
+            return false;
+        }
+        g.opened_again = token;
+        if g.wanted.is_none() {
+            g.wanted = Some((token, path.into(), if real { Want::Real } else { Want::Picture(page) }));
+        }
+        true
+    }
+
     /// Wait until the real decode's load has returned (true), or a newer
     /// picture has been asked for (false).
     fn wait_loaded(&self, token: u64, store: &Store, times: &OnceLock<(f64, f64)>) -> bool {
@@ -684,22 +742,27 @@ impl Opener {
     }
 
     /// Wait until the pictures before have left the memory, where it is short for
-    /// another like them; `limit` at most. (P6-W5. With enough of it: no wait.)
-    fn wait_gone(&self, limit: Duration) {
-        let end = Instant::now() + limit;
-        loop {
-            let bytes: u64 = {
-                let mut g = self.lock();
-                g.leaving.retain(|l| l.0.strong_count() > 0);
-                g.leaving.iter().map(|l| l.1).sum()
-            };
-            if bytes == 0 || !short_for(bytes) || Instant::now() >= end {
-                break;
-            }
-            previews::LET_GO.store(1, Ordering::Release);
+    /// another like them or for `bytes` more, or the picture `token` was refused some;
+    /// 3 s at most, and no longer than it is wanted. (P6-W5. With enough of it: no wait.)
+    fn wait_gone(&self, token: u64, bytes: u64) {
+        let end = Instant::now() + Duration::from_secs(3);
+        let refused = {
+            let g = self.lock();
+            g.opened_again == token || g.loaded_again == token
+        };
+        let wait = || {
+            let coming = self.coming().0;
+            coming > 0 && token == self.token() && (refused || short_for(coming.max(bytes))) && Instant::now() < end
+        };
+        if !wait() {
+            return;
+        }
+        // (Counted: a load may wait beside the next open.)
+        previews::LET_GO.fetch_add(1, Ordering::AcqRel);
+        while wait() {
             std::thread::sleep(Duration::from_millis(2));
         }
-        previews::LET_GO.store(0, Ordering::Release);
+        previews::LET_GO.fetch_sub(1, Ordering::AcqRel);
     }
 
     /// Wait until every store told to stop has stopped, `limit` at most.
@@ -740,6 +803,7 @@ impl Opener {
                 .stats
                 .stores
                 .iter()
+                .filter_map(Weak::upgrade)
                 .filter(|s| s.status().cancelled() && !s.status().done())
                 .map(|s| super::base_name(&s.header().path))
                 .collect();
@@ -775,9 +839,9 @@ impl Opener {
         g.stats.at_once -= 1;
         if let Ok((store, _, _)) = &result {
             g.stats.made += 1;
-            if g.stats.stores.len() < 10_000 {
-                g.stats.stores.push(store.clone());
-            }
+            // (One nobody has any more has ended.)
+            g.stats.stores.retain(|s| s.strong_count() > 0);
+            g.stats.stores.push(Arc::downgrade(store));
         }
         result
     }
@@ -807,11 +871,13 @@ impl Opener {
             if self.spread.load(Ordering::Acquire) {
                 store.set_spread(true);
             }
-            if token != 0 && self.held.load(Ordering::Acquire) > 0 && short_for(frame.stride() as u64 * frame.height() as u64) {
+            let bytes = frame.stride() as u64 * frame.height() as u64;
+            if token != 0 && self.held.load(Ordering::Acquire) > 0 && short_for(bytes) {
                 // The picture it replaces is to be gone before this one's reader takes its share.
                 self.wait_taken(Duration::from_secs(1));
-                self.wait_gone(Duration::from_secs(3));
+                self.wait_gone(token, bytes);
             }
+            let coming = self.coming();
             let t1 = Instant::now();
             // The outcome is in `store.status()` (error, warning, bands).
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -821,6 +887,9 @@ impl Opener {
                     store.load(&*frame)
                 }
             }));
+            if token != 0 && store.status().error().is_some_and(|e| e.kind == ErrorKind::Memory) && self.came_since(coming) {
+                self.lock().refused = token;
+            }
             let _ = times.set((trace::now(), t1.elapsed().as_secs_f64() * 1e3));
             drop(frame);
             self.post(Msg::Loaded { token });

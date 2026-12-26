@@ -783,7 +783,7 @@ unsafe extern "C" fn on_the_pool(user: *mut c_void, opaque: *mut c_void, init: R
                 for thread in 1..=helpers {
                     let work = &work;
                     // (One that can't be had is done without.)
-                    let _ = std::thread::Builder::new().spawn_scoped(s, move || work(thread));
+                    let _ = dfv_core::api::room_for_a_helper().and_then(|()| std::thread::Builder::new().spawn_scoped(s, move || work(thread)));
                 }
                 work(0);
             }),

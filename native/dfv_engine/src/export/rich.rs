@@ -962,7 +962,7 @@ fn guessed<T>(stage: Stage, ns: f64, work: impl FnOnce() -> T) -> T {
     std::thread::scope(|s| {
         let _over = Over(&over);
         // (Without that thread, the bar waits.)
-        let _follow = std::thread::Builder::new().spawn_scoped(s, || follow(&over));
+        let _follow = dfv_core::api::room_for_a_helper().and_then(|()| std::thread::Builder::new().spawn_scoped(s, || follow(&over)));
         #[cfg(windows)]
         if _follow.is_ok() {
             let _ = begins.recv();

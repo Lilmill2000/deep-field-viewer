@@ -416,11 +416,11 @@ fn start(alive: &Arc<Alive>, work: impl FnOnce() + Send + 'static) -> Result<(),
         alive.fewer.notify_all();
     };
     let own = alive.clone();
-    let started = thread.spawn(move || {
+    let started = dfv_core::api::room_for_a_thread().and_then(|()| thread.spawn(move || {
         let _waits = WaitsForMemory::begin();
         work(); // (With it goes what it holds of the file.)
         ended(&own);
-    });
+    }));
     started.map(drop).map_err(|_| {
         ended(alive);
         no_memory()

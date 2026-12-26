@@ -123,7 +123,10 @@ fn chosen(d: &Path, plain_too: bool) -> Vec<Sample> {
                 assert!(warning.is_none(), "{name}: {warning:?}");
                 samples.push(Sample { name: name.into(), path, short: Budget { ram, workers: 3 }, whole });
             }
-            Err(e) if name.ends_with(".heic") => eprintln!("{name}: nobody here decodes it: {}", e.reason),
+            // (Only where no decoder is there: else it is a fault. macOS always has one.)
+            Err(e) if name.ends_with(".heic") && !WIDE && !dfv_engine::small::hevc_decoder::ready() => {
+                eprintln!("{name}: {}: nobody here decodes it: skipped", e.reason);
+            }
             Err(e) => panic!("{name}: {e:?}"),
         }
     }
@@ -162,6 +165,19 @@ fn held_reduced_they_are_the_same_pictures() {
         store.load(&held).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         if WIDE {
             println!("told: {name}: by rows in {} ms", start.elapsed().as_millis());
+            // (Read whole it is drawn in one go, which nothing stops: how long that lasts.)
+            let whole = Store::open(&s.path, PLENTY).unwrap();
+            let frame = whole.frame().unwrap();
+            std::thread::scope(|t| {
+                t.spawn(|| whole.load(&frame));
+                std::thread::sleep(Duration::from_millis(100));
+                let told = Instant::now();
+                whole.status().cancel();
+                while !whole.status().done() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                println!("told: {name}: whole, cancelled after 100 ms: {} ms more", told.elapsed().as_millis());
+            });
         }
         assert!(store.status().error().is_none() && store.status().bands_left() == 0, "{name}");
         let (w, h) = (s.whole.width() as usize, s.whole.height() as usize);

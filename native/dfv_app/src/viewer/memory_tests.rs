@@ -150,3 +150,154 @@ fn the_window_outlives_pictures_that_do_not_fit() {
     // Some fit and some don't; with more memory more do, in the end all.
     assert!(shown[0] >= 1 && shown[0] < 15 && shown.last() == Some(&PICTURES.len()), "{shown:?}");
 }
+
+/// "case|dir", of a child of `memory_about_to_come_free_is_waited_for`.
+const LEAVES: &str = "DFV_TEST_VIEWER_LEAVES";
+
+/// A frame of `mb` whose memory takes `slow` to go back, once it is let go of: what a busy PC
+/// does with the last of a large picture, whose preview was still being written.
+fn slow_to_go(mb: usize, slow: Duration) -> dfv_engine::Frame {
+    struct Slow(Vec<u8>, Duration);
+    impl Drop for Slow {
+        fn drop(&mut self) {
+            std::thread::sleep(self.1);
+        }
+    }
+    let (w, h) = (1024, (mb << 20) as u32 / 3072);
+    let mut keep = Box::new(Slow(vec![1; w * h as usize * 3], slow));
+    let at = std::ptr::NonNull::new(keep.0.as_mut_ptr()).unwrap();
+    // SAFETY: the bytes are `keep`'s, which goes with the frame; nobody else has them.
+    unsafe { dfv_engine::Frame::over(at, w as u32, h, keep) }.unwrap()
+}
+
+/// Runs only when a parent asks for it.
+#[test]
+fn child_that_waits() {
+    let Ok(told) = std::env::var(LEAVES) else { return };
+    let (case, dir) = told.split_once('|').unwrap();
+    let dir = PathBuf::from(dir);
+    // The picture before, what is left beside it, and the picture asked for.
+    let (before, left, next, opened) = match case {
+        // Paged on twice, quickly: its opening waits for the picture before the last.
+        "passed" => (300, 60, "08.jxl", 1),
+        // Its load waits for the one before, which was on screen till then.
+        "replaced" => (300, 70, "08.jxl", 1),
+        // So much is left that it doesn't, and then isn't enough: loaded once more.
+        "loaded again" => (300, 100, "08.jxl", 2),
+        // The same when it is opened: opened once more.
+        "opened again" => (300, 100, "16.webp", 2),
+        // It never goes, and another picture is asked for meanwhile: that one alone is opened.
+        "given up" => (300, 60, "07.bmp", 1),
+        _ => unreachable!(),
+    };
+    let before_last = !["replaced", "loaded again"].contains(&case);
+    let i = (0..PICTURES.len()).find(|&i| name(i) == next).unwrap();
+    let job = job::Job::of_this_process();
+    assert!(dfv_engine::sys::guard());
+    let v = Viewer::open(Some(dir.join(name(0))), (900, 641));
+    v.until_shown(&name(0));
+    let frame = Arc::new(slow_to_go(before, Duration::from_millis(if case == "given up" { 60_000 } else { 400 })));
+    let gone = frame.gone();
+    v.app(|a| {
+        let bytes = (before as u64) << 20;
+        if before_last {
+            // (Told to be small, or the first opening would wait for it.)
+            return a.opener.leaves(frame.gone(), if case == "opened again" { 1 } else { bytes });
+        }
+        a.picture.as_mut().unwrap().frame = frame.clone();
+        a.opener.set_held(bytes);
+    });
+    let writer = std::thread::spawn(move || {
+        while Arc::strong_count(&frame) > 1 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(frame);
+    });
+    job.set(Some(job::committed() + (left << 20)));
+    let opens = v.app(|a| a.opener.counts().opens);
+    let asked_at = std::time::Instant::now();
+    if case == "given up" {
+        v.app(|a| a.open_path(dir.join("08.jxl"), Trigger::Open));
+        v.win.run(Duration::from_millis(100), || false);
+    }
+    v.app(|a| a.open_path(dir.join(next), Trigger::Open));
+    v.until("the answer", |a| a.pending_path.is_none() && a.loaded.is_some() && a.complete && a.pending_boxes.is_empty() && a.late_boxes.is_empty());
+    let asked = v.win.seen(|s| std::mem::take(&mut s.asked));
+    let here = v.app(|a| super::base_name(&a.picture.as_ref().unwrap().store.header().path));
+    let opens = v.app(|a| a.opener.counts().opens) - opens;
+    println!();
+    println!("viewer: {case}: {here} after {} ms, {opens} opened, {asked:?}", asked_at.elapsed().as_millis());
+    let sees = v.colour_at(450, 320);
+    assert!(asked.is_empty() && here == next, "{case}: {here}, {asked:?}");
+    assert!(sees.iter().zip(colour(i)).all(|(a, b)| a.abs_diff(b) <= 6), "{sees:?}");
+    // (What a reader takes before it is refused, and whether what is left looks like little, is
+    // another matter on each system: elsewhere the first go may do.)
+    assert!(opens == opened || !cfg!(windows) && opens == 1, "{case}: opened {opens} times, not {opened}");
+    if case == "given up" {
+        assert!(gone.strong_count() > 0, "it was waited for to the end");
+    } else {
+        writer.join().unwrap();
+    }
+    job.set(None);
+    drop(v);
+}
+
+/// A picture is asked for while the large one before it is on its way out of the memory:
+/// it comes, without a box, where there is room for it by then (P6-L9).
+#[test]
+fn memory_about_to_come_free_is_waited_for() {
+    let dir = std::env::temp_dir().join(format!("dfv-viewer-leaves-{}", std::process::id()));
+    make(&dir);
+    for case in ["passed", "replaced", "loaded again", "opened again", "given up"] {
+        let mut run = Command::new(std::env::current_exe().unwrap());
+        run.args(["--exact", "viewer::memory_tests::child_that_waits", "--nocapture", "--test-threads=1"]).env(LEAVES, format!("{case}|{}", dir.display()));
+        let Some(out) = job::limited(&mut run, case) else { continue };
+        let (said, errors) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{case}: {}: {said}\n{errors}", out.status);
+        println!("{}", said.lines().find(|l| l.starts_with("viewer: ")).unwrap());
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// How long the twenty pictures take without a limit: each opened by its path, and turned to
+/// with the key, with pictures read ahead. (`DFV_PICTURES`: a folder that has them.)
+#[test]
+#[ignore = "prints times"]
+fn what_opening_and_paging_take() {
+    use super::app_events::key;
+    use super::os::{Key, Mods};
+    let given = std::env::var_os("DFV_PICTURES").map(PathBuf::from);
+    let dir = given.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("dfv-viewer-times-{}", std::process::id())));
+    if given.is_none() {
+        make(&dir);
+    }
+    let timed = |f: &dyn Fn()| {
+        let begun = std::time::Instant::now();
+        f();
+        begun.elapsed().as_secs_f64() * 1e3
+    };
+    let v = Viewer::open(Some(dir.join(name(0))), (900, 641));
+    v.until_shown(&name(0));
+    let mut opened = 0.0;
+    for i in (1..PICTURES.len()).chain([0]) {
+        opened += timed(&|| {
+            v.app(|a| a.open_path(dir.join(name(i)), Trigger::Open));
+            v.until_shown(&name(i));
+        });
+    }
+    drop(v);
+    let v = Viewer::open_ahead(dir.join(name(0)), (900, 641));
+    v.until_shown(&name(0));
+    let none = Mods::default();
+    let turned = timed(&|| {
+        for i in 1..PICTURES.len() {
+            assert!(key(v.win, Key::PageDown, none, false));
+            v.until_shown(&name(i));
+        }
+    });
+    println!("times: opened {opened:.1} ms, turned {turned:.1} ms");
+    drop(v);
+    if given.is_none() {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

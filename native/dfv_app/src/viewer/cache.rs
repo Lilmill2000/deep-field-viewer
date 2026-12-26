@@ -59,7 +59,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use dfv_engine::export::target::same_file;
@@ -244,6 +244,8 @@ struct Shared {
     /// The file whose picture the worker has in its hands now, not in `entries`:
     /// it reads it, or makes its view.
     at: Option<PathBuf>,
+    /// That picture's memory, once it has any, and how much (`Opener::leaves`).
+    at_holds: Option<(Weak<()>, u64)>,
     /// Above 0: it reads no other one ahead (`let_go`).
     off: u32,
     running: bool,
@@ -307,7 +309,9 @@ struct At<'a>(&'a Cache);
 
 impl Drop for At<'_> {
     fn drop(&mut self) {
-        self.0.lock().at = None;
+        let mut g = self.0.lock();
+        (g.at, g.at_holds) = (None, None);
+        drop(g);
         self.0.changed.notify_all();
     }
 }
@@ -646,9 +650,20 @@ impl Cache {
             if !g.entries.is_empty() {
                 g.stats.drops += 1;
             }
+            // (The worker may take a while to notice.)
+            if let Some((gone, bytes)) = g.at_holds.take() {
+                self.opener.leaves(gone, bytes);
+            }
             std::mem::take(&mut g.entries)
         };
-        // Their memory is given back here, outside the lock.
+        // Their memory is given back here, outside the lock; but for one whose preview
+        // is still being written.
+        for e in &dropped {
+            self.opener.leaves(e.frame.gone(), e.frame.stride() as u64 * e.frame.height() as u64);
+            if let Some(l) = &e.levels {
+                self.opener.leaves(l.gone(), l.bytes());
+            }
+        }
         drop(dropped);
     }
 
@@ -889,6 +904,7 @@ impl Cache {
                     Some(i) => {
                         let entry = g.entries.swap_remove(i);
                         g.at = Some(entry.path.clone());
+                        g.at_holds = Some((entry.frame.gone(), entry.bytes));
                         entry
                     }
                     None => return,
@@ -1055,6 +1071,7 @@ impl Cache {
             if let Some(f) = g.inflight.as_mut() {
                 f.decoding = true;
             }
+            g.at_holds = Some((frame.gone(), bytes));
         }
         let t1 = Instant::now();
         #[cfg(test)]

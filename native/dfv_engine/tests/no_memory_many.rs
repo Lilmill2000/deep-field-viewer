@@ -64,7 +64,7 @@ fn wrong(name: &str, got: &Result<Shown, Error>, want: &Shown) -> Option<String>
             Some(format!("{name}: another picture, {n} values differ, by {} and not {}, with {:?}", got.1, want.1, got.2))
         }
         Err(e) if e.kind == ErrorKind::Memory => None,
-        Err(e) => Some(format!("{name}: {:?} {}", e.kind, e.reason)),
+        Err(e) => Some(format!("{name}: {e:?}")),
     }
 }
 
@@ -87,6 +87,8 @@ fn child() {
         "many" => many(what[1].parse().unwrap(), what[2].parse().unwrap()),
         "opened" => opened_beside(),
         "refused" => refused_before(),
+        #[cfg(target_os = "linux")]
+        "late" => told_late(),
         _ => library(what[1]),
     }
 }
@@ -169,6 +171,62 @@ fn library(name: &str) {
     }
     assert!(well > 0, "{words} in words");
     println!("child ok: {well} right, {words} in words");
+}
+
+/// Threads use what they have to drop at their end for the first time when there is no
+/// memory: each drops it all the same. (glibc ended the program there: `sys/at_end.rs`.)
+#[cfg(target_os = "linux")]
+fn told_late() {
+    use std::sync::Barrier;
+    struct Drops(#[allow(dead_code)] u8);
+    static DROPPED: AtomicUsize = AtomicUsize::new(0);
+    impl Drop for Drops {
+        fn drop(&mut self) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    macro_rules! uses {
+        ($($name:ident)*) => {{ thread_local! { $(static $name: Drops = const { Drops(1) };)* } $($name.with(|d| { std::hint::black_box(d); });)* }};
+    }
+    const THREADS: usize = 8;
+    let job = job::Job::of_this_process();
+    let (begun, full) = (Barrier::new(THREADS + 1), Barrier::new(THREADS + 1));
+    std::thread::scope(|s| {
+        for _ in 0..THREADS {
+            s.spawn(|| {
+                begun.wait();
+                full.wait();
+                // (What the C library has left for this thread, down to its smallest blocks.)
+                let mut kept = std::ptr::null_mut::<*mut std::ffi::c_void>();
+                // SAFETY: blocks of 24 bytes, each holding the place of the one before, given back.
+                unsafe {
+                    loop {
+                        let p = libc::malloc(24) as *mut *mut std::ffi::c_void;
+                        if p.is_null() {
+                            break;
+                        }
+                        p.write(kept.cast());
+                        kept = p;
+                    }
+                    uses!(A B C D E F G H I J);
+                    while !kept.is_null() {
+                        let next = kept.read();
+                        libc::free(kept.cast());
+                        kept = next.cast();
+                    }
+                }
+            });
+        }
+        begun.wait();
+        let blocks = fill(&job);
+        full.wait();
+        while DROPPED.load(Ordering::Relaxed) < 10 * THREADS {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        job.set(None);
+        drop(blocks);
+    });
+    println!("child ok: {} dropped", DROPPED.load(Ordering::Relaxed));
 }
 
 /// What the process may have in any case, beyond what a test gives it: on Windows on
@@ -333,6 +391,12 @@ fn several_at_once_are_right_or_in_words() {
     for (threads, most) in [(2, 0), (2, 8), (6, 24), (16, 60)] {
         run(&format!("many {threads} {most}"));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_thread_drops_what_it_used_first_without_memory() {
+    run("late");
 }
 
 #[test]

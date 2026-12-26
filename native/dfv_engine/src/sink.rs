@@ -5,6 +5,7 @@
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use crate::error::Error;
 use crate::messages;
@@ -96,6 +97,8 @@ pub struct Frame {
     /// `view` only: the rows `keep_only` keeps in the working set now, as
     /// `y0 << 32 | y1` (0: none).
     kept: AtomicU64,
+    /// Dropped after the bytes, as it is the last field (`gone`).
+    gone: Arc<()>,
 }
 
 // SAFETY: the bytes are only written through rows claimed once each (an
@@ -128,7 +131,7 @@ impl Frame {
             return Err(no_memory());
         }
         claimed.resize_with(h as usize, || AtomicBool::new(false));
-        Ok(Frame { width: w, height: h, ptr, len, claimed, backing: None, read_only: false, spill: false, kept: AtomicU64::new(0) })
+        Ok(Frame { width: w, height: h, ptr, len, claimed, backing: None, read_only: false, spill: false, kept: AtomicU64::new(0), gone: Arc::default() })
     }
 
     /// A black `w` x `h` picture in bytes the frame does not own: `ptr` and
@@ -153,7 +156,7 @@ impl Frame {
         let mut claimed = Vec::new();
         claimed.try_reserve_exact(h as usize).map_err(|_| no_memory())?;
         claimed.resize_with(h as usize, || AtomicBool::new(false));
-        Ok(Frame { width: w, height: h, ptr, len, claimed, backing: Some(keep), read_only: false, spill: false, kept: AtomicU64::new(0) })
+        Ok(Frame { width: w, height: h, ptr, len, claimed, backing: Some(keep), read_only: false, spill: false, kept: AtomicU64::new(0), gone: Arc::default() })
     }
 
     /// The `w` x `h` picture that `ptr` and the `w * h * 3` bytes after it
@@ -208,6 +211,12 @@ impl Frame {
         // SAFETY: inside the frame (checked); the caller writes these rows alone.
         unsafe { self.claimed_rows(y0, y1) }.copy_from_slice(rows);
         Ok(())
+    }
+
+    /// Alive for as long as the frame's bytes are. (An `Arc<Frame>`'s own count is 0
+    /// before they are given back, and for 300 MB that takes a busy PC tens of ms.)
+    pub fn gone(&self) -> Weak<()> {
+        Arc::downgrade(&self.gone)
     }
 
     /// Whether the frame is a read-only view of a file (`view`).
@@ -391,6 +400,8 @@ impl Frame {
         let v = unsafe { Vec::from_raw_parts(me.ptr.as_ptr(), me.len, me.len) };
         // SAFETY: `claimed` is read out once, and `me` is never dropped.
         drop(unsafe { std::ptr::read(&me.claimed) });
+        // SAFETY: likewise.
+        drop(unsafe { std::ptr::read(&me.gone) });
         v
     }
 

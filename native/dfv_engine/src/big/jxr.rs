@@ -118,7 +118,7 @@ impl Jxr {
         let stopped = stop.clone();
         let mut take = move |part: DecodedSamples| !stopped.load(Ordering::Relaxed) && (part.is_empty() || to.send(part).is_ok());
         let decode = move || down.decode(top, threads, &mut take);
-        let thread = Builder::new().name("jxr".into()).spawn(decode).map_err(memory)?;
+        let thread = dfv_core::api::room_for_a_thread().and_then(|()| Builder::new().name("jxr".into()).spawn(decode)).map_err(memory)?;
         Ok(Now { parts: Some(parts), thread: Some(thread), stop, first: top, end: top, came: None, rgb: Vec::new() })
     }
 }

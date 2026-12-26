@@ -176,7 +176,7 @@ impl App {
         }
         p.levels_tried = true;
         let held = p.levels.take().is_some_and(|l| {
-            self.opener.leaves(&l, l.bytes());
+            self.opener.leaves(l.gone(), l.bytes());
             l.bytes() > 0
         });
         self.opener.set_held(self.held_bytes());
