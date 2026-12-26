@@ -175,7 +175,8 @@ pub fn in_use() -> Option<u64> {
     let with = from_allocator();
     drop(std::hint::black_box(blocks));
     let after = from_allocator();
-    let held = dfv_engine::sys::alloc::held() as u64;
+    // (Only on Apple's chips are there blocks past the allocator: `sys::counted`.)
+    let held = if cfg!(target_arch = "aarch64") { dfv_engine::sys::alloc::held() as u64 } else { 0 };
     let right = with >= before + (60 << 20) && after + (60 << 20) <= with;
     println!("told: in use: {} MB, {} with 64 more, {} without; in large blocks {}", before >> 20, with >> 20, after >> 20, held >> 20);
     right.then_some(after + held)

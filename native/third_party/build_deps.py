@@ -626,6 +626,27 @@ JxlDecoderStatus JxlDecoderProcessInput(JxlDecoder* dec) {
         # Names for what webp_lossless.c does another way; in libwebp itself
         # they stand for its own.
         edits=(
+            # On Windows libwebp fills its tables of functions without a lock, with threads or not. Two
+            # threads that met there: one had put the AVX2 functions in as the other took a copy of "the
+            # SSE2 ones" for the last pixels of a row, and those called themselves for ever (P6-L9: one
+            # convert of 14,000 to a small animated WebP hung). The lock is held for microseconds.
+            ("src/dsp/cpu.h",
+             "#else  // !(defined(WEBP_USE_THREAD) && !defined(_WIN32))\n"
+             "#define WEBP_DSP_INIT(func)                               \\\n",
+             "#elif defined(WEBP_USE_THREAD)\n"
+             "__declspec(dllimport) void __stdcall Sleep(unsigned long ms);\n"
+             "#define WEBP_DSP_INIT(func)                                                                   \\\n"
+             "  do {                                                                                        \\\n"
+             "    static VP8CPUInfo func##_last_cpuinfo_used = (VP8CPUInfo)&func##_last_cpuinfo_used;       \\\n"
+             "    static char func##_lock;                                                                  \\\n"
+             "    if (__atomic_load_n(&func##_last_cpuinfo_used, __ATOMIC_ACQUIRE) == VP8GetCPUInfo) break; \\\n"
+             "    for (int n = 0; __atomic_test_and_set(&func##_lock, __ATOMIC_ACQUIRE); ++n) Sleep(n > 99); \\\n"
+             "    if (func##_last_cpuinfo_used != VP8GetCPUInfo) func();                                    \\\n"
+             "    __atomic_store_n(&func##_last_cpuinfo_used, VP8GetCPUInfo, __ATOMIC_RELEASE);             \\\n"
+             "    __atomic_clear(&func##_lock, __ATOMIC_RELEASE);                                           \\\n"
+             "  } while (0)\n"
+             "#else  // !(defined(WEBP_USE_THREAD) && !defined(_WIN32))\n"
+             "#define WEBP_DSP_INIT(func)                               \\\n"),
             ("src/enc/vp8l_enc.c", "// Maximum number of histogram images (sub-blocks).\n",
              "#ifndef DFV_COUNT\n#define DFV_COUNT(pic, argb, width, height, histo) 0\n#define DFV_COPY MakeInputImageCopy\n"
              "#define DFV_STORE StoreImageToBitMask\n#define DFV_ROOM(size) (size)\n#define DFV_PALETTE ApplyPalette\n"

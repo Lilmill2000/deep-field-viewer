@@ -973,25 +973,32 @@ fn files_made_to_do_harm_child() {
         open(&made("one_grey.pdf"));
         let begun = Instant::now();
         while most.is_some_and(|most| job::committed() > most) {
-            // (macOS counts as this program's what its allocator keeps of freed blocks, and
-            // that gives nothing back when asked: 482 MB on an M1 after `large_shapes`, before
-            // and after, run 51958491430. So there what is in use is held to the limit; and
-            // the same page once more may not leave another such heap.)
+            // (Drawings told to stop go on for 0.7 s here after `one_wild_line`, in the middle of
+            // one shape, with up to 630 MB; ten times as long on GitHub's Intel Mac, several of
+            // them at once: 946 MB in use after 5 s, gone some seconds later, run 51968295572. So
+            // there it may last a minute. And macOS counts as this program's what its allocator
+            // keeps of freed blocks (485 MB on an M1 after `large_shapes`, with 61 in use): where
+            // that is all, what is in use is held to the limit, and the same page once more may
+            // not leave another such heap.)
             #[cfg(target_os = "macos")]
             if begun.elapsed() > Duration::from_secs(5) {
                 let kept = job::committed();
                 job::settle();
-                let asked = job::committed();
                 let used = job::in_use();
-                let _ = tried(&file);
-                open(&made("one_grey.pdf"));
-                std::thread::sleep(Duration::from_secs(5));
-                let again = job::committed();
-                println!("told: after {name}: {} MB kept after 5 s, {} once the allocator was asked, {:?} in use, {} after the same again", kept >> 20, asked >> 20, used.map(|n| n >> 20), again >> 20);
-                assert!(used.is_some_and(|used| most.is_some_and(|most| used < most)) && again < kept + (100 << 20), "after {name}");
-                break;
+                println!("told: after {name}: {} MB kept after {} s, {} once the allocator was asked, {:?} in use", kept >> 20, begun.elapsed().as_secs(), job::committed() >> 20, used.map(|n| n >> 20));
+                if used.is_some_and(|used| most.is_some_and(|most| used < most)) {
+                    let _ = tried(&file);
+                    open(&made("one_grey.pdf"));
+                    std::thread::sleep(Duration::from_secs(5));
+                    let again = job::committed();
+                    println!("told: after {name}: {} MB kept after the same again", again >> 20);
+                    assert!(again < kept + (100 << 20), "after {name}: {} MB kept, then {}", kept >> 20, again >> 20);
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(4));
             }
-            assert!(begun.elapsed() < Duration::from_secs(10), "after {name}: {} MB kept", job::committed() >> 20);
+            let longest = Duration::from_secs(if cfg!(target_os = "macos") { 60 } else { 10 });
+            assert!(begun.elapsed() < longest, "after {name}: {} MB kept", job::committed() >> 20);
             std::thread::sleep(Duration::from_millis(5));
         }
         begun.elapsed()

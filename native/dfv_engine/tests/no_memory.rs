@@ -590,6 +590,7 @@ fn child() {
         let out = folder.join(format!("a{ext}"));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
+        println!("begin {}", case.name);
         // (The first time some tables are made that stay.)
         let want = run(case, &out);
         let mut plain: Option<Made> = None;
@@ -774,9 +775,12 @@ fn part(part: usize) -> (usize, Vec<String>) {
             let _ = err.read_to_end(&mut text);
             String::from_utf8_lossy(&text).into_owned()
         });
-        let (mut at, mut ended, mut hung) = (None, false, false);
+        let (mut at, mut ended, mut hung, mut running) = (None, false, false, String::new());
+        // (`many.heic` has 110 megapixels in 9,000 tiles, and ImageIO on GitHub's Macs no decoder
+        // of the machine's: on Intel it took over 60 s without a refusal, twice in run 51968295572.)
+        let silent = Duration::from_secs(if cfg!(target_os = "macos") { 300 } else { 60 });
         loop {
-            match lines.recv_timeout(Duration::from_secs(60)) {
+            match lines.recv_timeout(silent) {
                 Ok(l) => {
                     if let Some(n) = l.strip_prefix("at ") {
                         let n: Vec<usize> = n.split(' ').map(|n| n.parse().unwrap()).collect();
@@ -786,7 +790,10 @@ fn part(part: usize) -> (usize, Vec<String>) {
                         println!("WRONG {w}");
                         wrong.push(w.to_string());
                     } else if l.starts_with("done ") || l.ends_with(": skipped") {
-                        println!("{l}");
+                        let told = if cfg!(target_os = "macos") && l.contains("many.heic") { "told: " } else { "" };
+                        println!("{told}{l}");
+                    } else if let Some(name) = l.strip_prefix("begin ") {
+                        running = name.to_string();
                     }
                     ended |= l == "child ok";
                 }
@@ -811,12 +818,12 @@ fn part(part: usize) -> (usize, Vec<String>) {
             return (runs, wrong);
         }
         let Some([c, w, n]) = at else {
-            wrong.push(format!("part {part} from {from:?} ended ({status}) before a refusal: {said}"));
+            wrong.push(format!("part {part} from {from:?} ended ({status}) before a refusal, in {running}: {said}"));
             return (runs, wrong);
         };
         let why = if hung { "HANGS" } else { "ENDS THE PROGRAM" };
         let last: Vec<&str> = said.lines().rev().take(3).collect();
-        let line = format!("{}, {} {n}: {why} ({status}): {}", cases()[c].name, WAYS[w].0, last.join(" / "));
+        let line = format!("{}, {} {n}: {why} ({status}) in {running}: {}", cases()[c].name, WAYS[w].0, last.join(" / "));
         println!("{line}");
         wrong.push(line);
         once = traced;
