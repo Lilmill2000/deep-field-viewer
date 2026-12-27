@@ -994,20 +994,28 @@ fn files_made_to_do_harm_child() {
             // there it may last a minute. And macOS counts as this program's what its allocator
             // keeps of freed blocks (485 MB on an M1 after `large_shapes`, with 61 in use): where
             // that is all, what is in use is held to the limit, and the same page once more may
-            // not leave another such heap.)
+            // not leave another such heap, each time anew. (What it keeps depends on how the threads
+            // met: 485 and then 531 to 535 MB in two runs, 606 in run 52077272613, and no more than
+            // 567 after all that came later. A leak grows with every round; that doesn't.)
             #[cfg(target_os = "macos")]
             if begun.elapsed() > Duration::from_secs(5) {
-                let kept = job::committed();
+                let mut kept = job::committed();
                 job::settle();
                 let used = job::in_use();
                 println!("told: after {name}: {} MB kept after {} s, {} once the allocator was asked, {:?} in use", kept >> 20, begun.elapsed().as_secs(), job::committed() >> 20, used.map(|n| n >> 20));
                 if used.is_some_and(|used| most.is_some_and(|most| used < most)) {
-                    let _ = tried(&file);
-                    open_next(name);
-                    std::thread::sleep(Duration::from_secs(5));
-                    let again = job::committed();
-                    println!("told: after {name}: {} MB kept after the same again", again >> 20);
-                    assert!(again < kept + (100 << 20), "after {name}: {} MB kept, then {}", kept >> 20, again >> 20);
+                    for round in 1.. {
+                        let _ = tried(&file);
+                        open_next(name);
+                        std::thread::sleep(Duration::from_secs(5));
+                        let again = job::committed();
+                        println!("told: after {name}: {} MB kept after the same again", again >> 20);
+                        if again < kept + (100 << 20) {
+                            break;
+                        }
+                        assert!(round < 3, "after {name}: {} MB kept, then {}, and more each time", kept >> 20, again >> 20);
+                        kept = again;
+                    }
                     break;
                 }
                 std::thread::sleep(Duration::from_secs(4));

@@ -446,23 +446,36 @@ fn ctrl_c_while_a_page_is_looked_for() {
     std::fs::write(dir.join("a.tif"), &file).unwrap();
     let many = ["a.tif", "--to", "png", "--out", ".", "--page", "999999"];
     for args in [&["a.tif", "o.png", "--page", "999999"][..], &["a.tif", "o.pdf"], &many, &many[..5]] {
+        // (macOS' ps doesn't tell who listens: there it is given a time to begin in, another one
+        // when that was too long or too short. Seen on all three Macs of run 52077272613.)
+        let mut begins = Duration::from_millis(400);
         // (Some 2 s without a stop on a fast PC, and hours over a slow line.)
         tries::tried("Ctrl+C while a page is looked for", 3, || {
             let mut child = one_to_stop(&dir, args);
             let began = Instant::now();
-            while hears(child.id()) == Some(false) {
+            while !cfg!(target_os = "macos") && hears(child.id()) == Some(false) {
                 if child.try_wait().unwrap().is_some() {
                     return Err(tries::raced("over before it listened"));
                 }
                 assert!(began.elapsed() < Duration::from_secs(60), "it never listened");
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(if cfg!(target_os = "macos") { begins } else { Duration::from_millis(100) });
+            if cfg!(target_os = "macos") && child.try_wait().unwrap().is_some() {
+                let was = begins;
+                begins = was / 2;
+                return Err(tries::raced(format!("{args:?}: over within {was:?}: {:?}", ended(child))));
+            }
             assert!(stop(child.id()));
             let pressed = Instant::now();
             let (code, out, err) = ended(child);
             let took = pressed.elapsed();
             if code as u32 == 0xC000_013A {
                 return Err(tries::raced("ended by Windows: on the console, but not listening yet"));
+            }
+            if cfg!(target_os = "macos") && code == -1 {
+                let was = begins;
+                begins = was * 3 / 2;
+                return Err(tries::raced(format!("{args:?}: ended by the signal: not listening yet after {was:?}")));
             }
             if code != 4 || !err.contains("Cancelled") {
                 return Err(format!("{args:?}: code {code} after {took:?}: {out}{err}").into());

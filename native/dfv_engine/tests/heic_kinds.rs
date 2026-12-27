@@ -472,6 +472,12 @@ fn a_still_picture_and_a_film() {
             read.map(|(s, rgb, o)| (s.header().width, s.header().height, s.header().how.clone(), rgb, o.warning)).map_err(|e| e.to_string())
         };
         let want = load(still);
+        // (On macOS ImageIO reads it, whoever decodes for us.)
+        if !cfg!(target_os = "macos") && roads(&[Format { chroma: 1, bits: if name == "deep" { 10 } else { 8 } }]).is_empty() {
+            assert!(want.is_err(), "{name}: read, though nobody decodes it");
+            eprintln!("{name} with a film: nobody here decodes it: skipped");
+            continue;
+        }
         assert!(want.as_ref().is_ok_and(|w| w.4.is_none()), "{name}: {:?}", want.err());
         let mut tracks = [still, data, moov].concat();
         let at = tracks.windows(4).rposition(|w| w == b"stco").unwrap() + 12;
