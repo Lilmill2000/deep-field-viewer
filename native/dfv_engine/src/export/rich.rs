@@ -455,7 +455,15 @@ pub(super) fn save(
     // hardly ever one that lies there as it is.)
     let each = if h.kind == Kind::Tiff { 8.0 } else { 1.0 };
     let reading = each * loading_work(h) * memory.read as f64 / (3.0 * h.width as f64 * h.height as f64);
-    let writing = writing_work(req.fmt.key, req.lossless(), memory.written as f64 / 3.0);
+    // (A PNG is packed on all the threads there are. The other parts gain little beyond four,
+    // which is what `guessed` reckons with: so of a PNG they are more of the time than of the work.
+    // And 16 bits are packed five times as fast as as many bytes of 8, half of them being noise:
+    // so with a noisy picture of 12 megapixels, 2026-12-27.)
+    let faster = match req.fmt.key {
+        "png" => threads.max(4) as f64 / 4.0 * if how.want.bits > 8 { 5.0 } else { 1.0 },
+        _ => 1.0,
+    };
+    let writing = writing_work(req.fmt.key, req.lossless(), memory.written as f64 / 3.0) / faster;
     let share = reading / (reading + writing + if how.own { 0.0 } else { 10.0 * (s.out_w as f64 * s.out_h as f64) });
     let t = Instant::now();
     let budget = Budget { ram: s.free, workers: req.threads.max(1) };
