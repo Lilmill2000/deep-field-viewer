@@ -14,7 +14,7 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
@@ -36,10 +36,10 @@ use crate::error::Error;
 use crate::how::How;
 use crate::meta::Meta;
 use crate::paths::long_path;
-use crate::room::Written;
+use crate::room::{Buffered, Written};
 use crate::sniff::Kind;
 use crate::store::{Header, Store};
-use crate::work::panic_error;
+use crate::work::{panic_error, stopping};
 
 /// Where each page of the file `path` lies (`How::at`), if it is a TIFF; else none.
 /// And whether it is damaged behind them: there may be others (`Lost::Pages`).
@@ -139,7 +139,13 @@ impl Book {
         let this = Follows { number: 0, at: 0, chain: 0 };
         Ok(match key {
             "tiff" => Book::Tiff { file, big, this, next: this, too_long: false, most },
-            "pdf" => Book::Pdf(Some(Document::begin(BufWriter::with_capacity(1 << 20, file))?)),
+            "pdf" => {
+                let out = Buffered::new(1 << 20, file).map_err(|e| {
+                    target::remove(part);
+                    io_refusal(e)
+                })?;
+                Book::Pdf(Some(Document::begin(out)?))
+            }
             _ => return Err(Refusal::NotYet(NotYet::Format("this format"))),
         })
     }
@@ -299,7 +305,7 @@ struct Sheet {
 impl Hands<'_> {
     fn open(&self, file: usize, page: u32, at: u64) -> Result<Arc<Store>, Refusal> {
         let f = &self.list.files[file];
-        Store::open_to_save(&f.path, self.list.budget, How { page, at, ..f.how }).map(Arc::new).map_err(Refusal::Load)
+        stopping(self.cancel, || Store::open_to_save(&f.path, self.list.budget, How { page, at, ..f.how })).map(Arc::new).map_err(Refusal::Load)
     }
 
     /// The next page; None: there is no more. (Of a file that is begun the first page is
@@ -309,7 +315,10 @@ impl Hands<'_> {
         if pile.page >= pile.count {
             let Some(f) = self.list.files.get(pile.file) else { return Ok(None) };
             pile.file += 1;
-            (pile.places, pile.broken) = if f.one { (Vec::new(), false) } else { places(&f.path) };
+            (pile.places, pile.broken) = if f.one { (Vec::new(), false) } else { stopping(self.cancel, || places(&f.path)) };
+            if cancelled(self.cancel) {
+                return Err(Refusal::Cancelled);
+            }
             pile.page = f.how.page;
             let at = pile.places.get(pile.page as usize).copied().unwrap_or(0);
             let first = self.open(pile.file - 1, pile.page, at)?;
@@ -317,7 +326,7 @@ impl Hands<'_> {
             let h = first.header();
             pile.count = match (f.one, pile.places.len()) {
                 (true, _) => pile.page + 1,
-                (_, 0) => first.count_pages(Duration::MAX).pages,
+                (_, 0) => first.count_pages_until(Duration::MAX, self.cancel).pages,
                 (_, n) => n as u32,
             };
             if pile.book.is_none() {

@@ -187,7 +187,9 @@ fn block(layout: Layout) -> *mut u8 {
 /// The answer to a request that the system refused: a block of what is held
 /// back, with a stop for all work; for a large one `refused`. When all of it is used
 /// it waits for the work that was stopped to end: two seconds, and up to eight while
-/// other work than its own is still ending.
+/// other work than its own is still ending. A thread waits so once: whoever was told "no"
+/// after that and goes on asking (a C library on its way to its own error does, some three
+/// times) is told so again after a tenth of it, until memory is there again (P6-L10).
 #[cold]
 #[inline(never)]
 pub fn instead(layout: Layout) -> *mut u8 {
@@ -198,23 +200,46 @@ pub fn instead(layout: Layout) -> *mut u8 {
     TIMES.fetch_add(1, AcqRel);
     SHORT.store(true, Release);
     stop_all(usize::MAX);
+    // SAFETY: not of size 0, which no system refuses.
+    waited_for(|| block(layout), || unsafe { System.alloc(layout) })
+}
+
+/// The threads that waited in vain since memory became short.
+static IN_VAIN: [AtomicUsize; 32] = [const { AtomicUsize::new(0) }; 32];
+
+/// A number of this thread's, found without memory.
+fn thread() -> usize {
+    #[cfg(windows)]
+    // SAFETY: takes nothing, and gives a number.
+    return unsafe { windows::Win32::System::Threading::GetCurrentThreadId() } as usize;
+    #[cfg(unix)]
+    // SAFETY: the same.
+    return unsafe { libc::pthread_self() } as usize;
+}
+
+fn waited_for(held: impl Fn() -> *mut u8, asked: impl Fn() -> *mut u8) -> *mut u8 {
     let from = std::time::Instant::now();
     loop {
-        let ptr = block(layout);
+        let ptr = held();
         if !ptr.is_null() {
             return ptr;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
-        // SAFETY: not of size 0, which no system refuses.
-        let ptr = unsafe { System.alloc(layout) };
+        let ptr = asked();
         if !ptr.is_null() {
             return ptr;
         }
-        let waited = from.elapsed().as_secs();
-        if waits() {
+        let waited = from.elapsed().as_millis();
+        if waited < 200 || waits() {
             continue;
         }
-        if waited >= 8 || waited >= 2 && stopping() < 2 {
+        let own = thread();
+        let again = IN_VAIN.iter().any(|t| t.load(Acquire) == own);
+        let (alone, most) = if again { (200, 800) } else { (2000, 8000) };
+        if waited >= most || waited >= alone && stopping() < 2 {
+            if !again {
+                IN_VAIN.iter().any(|t| t.compare_exchange(0, own, AcqRel, Relaxed).is_ok());
+            }
             return null_mut();
         }
     }
@@ -402,6 +427,7 @@ impl Flags {
     fn over(&self) {
         if self.stopping() == 0 {
             SHORT.store(false, Release);
+            IN_VAIN.iter().for_each(|t| t.store(0, Release));
         }
     }
 }
@@ -512,7 +538,7 @@ mod tests {
         std::os::windows::process::CommandExt::creation_flags(&mut run, 0x0800_0000); // CREATE_NO_WINDOW
         let out = run.args(["--ignored", "sys::spare::tests::"]).output().unwrap();
         let said = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success() && said.contains(" 5 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && said.contains(" 6 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
     }
 
     #[test]
@@ -620,6 +646,28 @@ mod tests {
         drop(end);
         one.unwrap().join().unwrap();
         assert!(WAITING.iter().all(|of| of.load(Acquire) == 0));
+    }
+
+    #[test]
+    #[ignore = "stops all work: in_a_process_of_their_own runs it"]
+    fn a_thread_waits_in_vain_once() {
+        let _alone = ALONE.lock().unwrap_or_else(|p| p.into_inner());
+        let ms = || {
+            let from = std::time::Instant::now();
+            assert!(waited_for(null_mut, null_mut).is_null());
+            from.elapsed().as_millis()
+        };
+        let first = ms();
+        let next = [ms(), ms(), ms()];
+        assert!(first >= 2000 && next.iter().sum::<u128>() < 1500, "{first}, then {next:?}");
+        // Another one (the window's, say) has its own two seconds.
+        let other = std::thread::spawn(move || (waited_for(null_mut, null_mut).is_null(), first)).join().unwrap();
+        assert!(other.0 && IN_VAIN.iter().filter(|t| t.load(Acquire) != 0).count() == 2);
+        // What comes meanwhile is had; and once the memory is there again all is as before.
+        assert!(!waited_for(null_mut, std::ptr::dangling_mut).is_null());
+        FLAGS.with(usize::MAX, |f| f.over());
+        assert!(ms() >= 2000);
+        FLAGS.with(usize::MAX, |f| f.over());
     }
 
     #[test]

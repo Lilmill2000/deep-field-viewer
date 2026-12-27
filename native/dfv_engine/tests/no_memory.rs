@@ -77,7 +77,11 @@ fn refused(size: usize) -> bool {
 /// What a request gets that was refused. With `ON` a large one stays refused, however often it is
 /// asked for: the system would say yes the second time.
 fn answer(l: Layout) -> *mut u8 {
-    if l.size() > spare::LARGEST && ON.load(Relaxed) {
+    let large = match OVER.load(Relaxed) {
+        0 => spare::LARGEST,
+        over => over.min(spare::LARGEST),
+    };
+    if l.size() > large && ON.load(Relaxed) {
         return spare::refused(std::ptr::null_mut);
     }
     spare::instead(l)
@@ -136,7 +140,7 @@ struct Case {
     reduced: bool,
     /// Of the refusals one in so many: it is loaded in seconds, not in a tenth of one.
     fewer: usize,
-    /// Which of `WAYS`: all but the last, unless said.
+    /// Which of `WAYS`: the first three, unless said.
     ways: std::ops::Range<usize>,
 }
 
@@ -216,7 +220,7 @@ const SEVERAL: &[[&str; 2]] = &[
 /// held back hides in small ones what a reader doesn't ask for (P6-W5c).
 const LARGE: &[(&str, u64)] = &[
     ("wide.webp", RAM), ("lossy.webp", RAM), ("lossy.webp", FEW), ("lossless.webp", RAM), ("lossless.webp", FEW), ("alpha.jp2", RAM), ("alpha.jp2", FEW),
-    ("lossy.jxr", RAM), ("lossy.jxr", FEW), ("deep.jxr", SOME), ("bare.dng", RAM), ("packed.pdf", RAM), ("photo.pdf", RAM), ("jls.dcm", RAM),
+    ("lossy.jxr", RAM), ("lossy.jxr", FEW), ("deep.jxr", SOME), ("bare.dng", RAM), ("packed.pdf", RAM), ("photo.pdf", RAM), ("jls.dcm", RAM), ("profile.tif", RAM), ("widest.tif", RAM),
 ];
 
 /// What is saved in every format: 8 bits, and 16 with alpha.
@@ -314,6 +318,14 @@ fn cases_here() -> Vec<Case> {
         let req = Request { threads: 8, ram: Some(*ram), ..Request::new(formats::save(key).unwrap()) };
         all.push(Case { ram: *ram, fewer: 3, ways: 0..4, ..Case::new(format!("save large {name} as {key} by rows"), by_rows::file(name), Some(req)) });
     }
+    // (A picture with a colour profile of 3 MB, as printers' are, to every writer that is given a file:
+    // the profile goes into it, and through a buffer of 1 MB.)
+    for f in extra::TABLE.iter().filter(|f| extra::ready(f.key)).map(|f| formats::save(f.key).unwrap()) {
+        let req = Request { threads: 8, ram: Some(RAM), ..Request::new(f) };
+        all.push(Case { ways: 2..5, fewer: 2, ..Case::new(format!("save large profile.tif as {}", f.key), large("profile.tif"), Some(req)) });
+    }
+    let req = Request { threads: 8, ram: Some(RAM), subsampling: (2, 2), ..Request::new(formats::save("jpeg").unwrap()) };
+    all.push(Case { ways: 0..5, ..Case::new("save large widest.tif as jpeg".into(), large("widest.tif"), Some(req)) });
     for (from, ram, key) in [("lossy.webp", FEW, "png"), ("alpha.jp2", SOME, "jpeg"), ("lossy.jxr", FEW, "tiff"), ("bare.dng", RAM, "jpeg"), ("packed.pdf", RAM, "jpeg")] {
         let req = Request { threads: 8, ram: Some(ram), ..Request::new(formats::save(key).unwrap()) };
         all.push(Case { ram, ..Case::new(format!("save large {from} as {key}"), large(from), Some(req)) });
@@ -351,7 +363,12 @@ fn large(name: &str) -> PathBuf {
     }
     let new = at(&format!("{}{name}", std::process::id()));
     // (As wide as a camera's photo of 45 megapixels.)
-    let (w, h) = if name == "wide.webp" { (8256, 480) } else { SIDES };
+    let (w, h) = match name {
+        "wide.webp" => (8256, 480),
+        // (A JPEG's widest: a row of its blocks is just under 1 MB.)
+        "widest.tif" => (65500, 40),
+        _ => SIDES,
+    };
     let picture = |alpha, bits| pictures::tiff(&pictures::soft(w, h, alpha, bits), None, &Default::default());
     let saved = |key: &str, lossless, alpha, bits| {
         let from = new.with_extension("tif");
@@ -369,6 +386,14 @@ fn large(name: &str) -> PathBuf {
         "lossy.jxr" => saved("jxr", false, false, 8),
         "deep.jxr" => saved("jxr", true, true, 16),
         "photo.pdf" => saved("pdf", false, false, 8),
+        "profile.tif" => {
+            let mut icc = dfv_engine::colour::adobe_rgb::PROFILE.to_vec();
+            // (Its end is nobody's tag: what a reader of profiles passes over.)
+            icc.resize(3 << 20, 0);
+            icc[..4].copy_from_slice(&(3u32 << 20).to_be_bytes());
+            std::fs::write(&new, pictures::tiff(&pictures::soft(w, h, false, 8), Some(&icc), &Default::default())).unwrap();
+        }
+        "widest.tif" => std::fs::write(&new, picture(false, 8)).unwrap(),
         "bare.dng" => std::fs::write(&new, raws::dng(w, h, 1, false)).unwrap(),
         "packed.pdf" => {
             // (With a line beside it: a page that is drawn.)
@@ -541,8 +566,13 @@ fn wrong_plain(case: &Case, out: &Path, folder: &Path) -> Option<String> {
 
 /// The ways of refusing: one request of any size; that and all after it; one of
 /// those too large for what is held back; that and all of those after it, as where the
-/// memory stays short (else they are asked for again and had, `spare::refused`).
-const WAYS: [(&str, usize, bool); 4] = [("one", 0, false), ("on", 0, true), ("large", spare::LARGEST + 1, false), ("large on", spare::LARGEST + 1, true)];
+/// memory stays short (else they are asked for again and had, `spare::refused`); that, with
+/// those of 1 MB among them.
+const WAYS: [(&str, usize, bool); 5] = [
+    ("one", 0, false), ("on", 0, true), ("large", spare::LARGEST + 1, false), ("large on", spare::LARGEST + 1, true),
+    // What is held back is used up too: a buffer of 1 MB isn't to be had either (P6-L10).
+    ("used up", (1 << 20) - 1024, true),
+];
 
 /// "case way request": where the child begins.
 const CHILD: &str = "DFV_TEST_NO_MEMORY";

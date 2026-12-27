@@ -318,6 +318,70 @@ impl Seek for Written {
     }
 }
 
+/// `io::BufWriter`, whose buffer may be refused in words: that one's is a plain request,
+/// and one of 1 MB ends the program when what is held back (`sys::spare`) is used up
+/// (P6-L10). What is still in it is written by `flush` or `done`, not by a drop.
+pub(crate) struct Buffered<W: Write> {
+    held: Vec<u8>,
+    out: W,
+}
+
+impl<W: Write> Buffered<W> {
+    pub fn new(size: usize, out: W) -> io::Result<Buffered<W>> {
+        let mut held = Vec::new();
+        held.try_reserve_exact(size).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        Ok(Buffered { held, out })
+    }
+
+    fn send(&mut self) -> io::Result<()> {
+        let sent = self.out.write_all(&self.held);
+        self.held.clear();
+        sent
+    }
+
+    /// All of it written: what it was written to.
+    pub fn done(mut self) -> io::Result<W> {
+        self.send()?;
+        Ok(self.out)
+    }
+
+    /// The same without what is still held.
+    pub fn given_up(self) -> W {
+        self.out
+    }
+}
+
+impl<W: Write> Write for Buffered<W> {
+    #[inline]
+    fn write(&mut self, from: &[u8]) -> io::Result<usize> {
+        self.write_all(from).map(|()| from.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, from: &[u8]) -> io::Result<()> {
+        if from.len() > self.held.capacity() - self.held.len() {
+            self.send()?;
+            if from.len() >= self.held.capacity() {
+                return self.out.write_all(from);
+            }
+        }
+        self.held.extend_from_slice(from);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.send()?;
+        self.out.flush()
+    }
+}
+
+impl<W: Write + Seek> Seek for Buffered<W> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.send()?;
+        self.out.seek(to)
+    }
+}
+
 /// Held by the tests that promise most of the memory, and by those that a
 /// frame waiting for it would fail: the promises are the whole process's.
 #[cfg(test)]

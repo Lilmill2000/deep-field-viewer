@@ -512,10 +512,14 @@ fn the_words_are_pythons() {
         let before = vec![0; 300];
         let after: Vec<u8> = (0..300).map(|i| if i < u(9) { n[10] as u8 } else { 0 }).collect();
         let off = compared(&whole_view(&before, (100, 1)), &after, Before::Nothing, &AtomicI32::new(0)).unwrap().off;
-        assert_eq!(describe(&choice, size, piece, &saved(n[7] as u64, n[8]), &off, None), columns[4], "{line}");
+        assert_eq!(describe(&choice, size, piece, false, &saved(n[7] as u64, n[8]), &off, None), columns[4], "{line}");
         cases += 1;
     }
     assert_eq!(cases, 120);
+    // Of a film too big to preview whole, too, it is the size of the one picture (P6-L10).
+    let choice = Choice { format: format("gif"), quality: 0, lossless: false };
+    let text = describe(&choice, (9000, 9000), Some(((900, 900), 5e7)), true, &saved(500_000, 0.1), &make::Off::default(), None);
+    assert!(text.contains(&format!("so about 47.7 MB for all of this one; {}", words::SIZE_OF_FILM)), "{text}");
 }
 
 // ------------------------------------------------------------------ how it looks
@@ -525,7 +529,7 @@ fn look_of(w: u32, h: u32, rgb: Vec<u8>, key: &str, levels: u8) -> Box<Look> {
     let after: Vec<u8> = rgb.iter().map(|v| (v / levels * levels).saturating_add(levels / 2)).collect();
     let choice = Choice { format: format(key), quality: 40, lossless: false };
     let Compared { off, levels: [before, levels], .. } = compared(&whole_view(&rgb, (w, h)), &after, Before::Halves, &AtomicI32::new(0)).unwrap();
-    let text = describe(&choice, (12_000, 9000), Some(((w, h), 9.4e6)), &saved(1_234_567, 0.25), &off, None);
+    let text = describe(&choice, (12_000, 9000), Some(((w, h), 9.4e6)), false, &saved(1_234_567, 0.25), &off, None);
     let views = [(rgb, before), (after, levels)].map(|(rgb, levels)| make::View { pixels: Arc::new(make::Pixels { rgb, levels }), colour: None });
     Box::new(Look { choice, text, size: (w, h), views })
 }
@@ -1133,7 +1137,7 @@ fn it_says_what_is_lost() {
     let choice = Choice { format: format("png"), quality: 90, lossless: false };
     let of = |most: u8, saved: &Saved| {
         let off = compared(&whole_view(&[0; 30], (10, 1)), &[most; 30], Before::Nothing, &AtomicI32::new(0)).unwrap().off;
-        describe(&choice, (9, 9), None, saved, &off, None)
+        describe(&choice, (9, 9), None, false, saved, &off, None)
     };
     let told = |most: u8| of(most, &Saved { lost: vec![Lost::Bits(16)], ..saved(9, 0.1) });
     assert!(told(0).ends_with("Every pixel is exactly as it was before encoding.  The 16-bit original is saved with 8 bits per channel."), "{}", told(0));

@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -151,6 +151,14 @@ fn the_window_outlives_pictures_that_do_not_fit() {
     assert!(shown[0] >= 1 && shown[0] < 15 && shown.last() == Some(&PICTURES.len()), "{shown:?}");
 }
 
+/// What a job leaves is all that the PC has free, for the opener's budget too, which on
+/// Windows goes by the physical memory (elsewhere it is so anyway).
+pub static FREE_TOO: AtomicBool = AtomicBool::new(false);
+
+/// 4000 x 3000, with an opacity, squeezed (as libjxl writes one that is progressive without
+/// loss): it is unpacked whole, which takes 355 MB. Of one colour.
+const SQUEEZED: (&str, &[u8], [u8; 3]) = ("squeezed.jxl", include_bytes!("../../tests/data/squeezed.jxl"), [143, 60, 88]);
+
 /// "case|dir", of a child of `memory_about_to_come_free_is_waited_for`.
 const LEAVES: &str = "DFV_TEST_VIEWER_LEAVES";
 
@@ -186,17 +194,23 @@ fn child_that_waits() {
         "loaded again" => (300, 100, "08.jxl", 2),
         // The same when it is opened: opened once more.
         "opened again" => (300, 100, "16.webp", 2),
-        // It never goes, and another picture is asked for meanwhile: that one alone is opened.
+        // It never goes, and another picture is asked for meanwhile, a small one that fits:
+        // that one alone is opened, and at once.
         "given up" => (300, 60, "07.bmp", 1),
         // It never goes, and no other is asked for: one box, after one wait in all, whoever
         // of the opening and the load finds no memory; no second go, as nothing came.
         "passed, for good" => (300, 60, "08.jxl", 1),
         "replaced, for good" => (300, 70, "08.jxl", 1),
+        // Its size alone looks as if it fitted, and then it is too big for what is free:
+        // it waits as well (P6-L10).
+        "passed, squeezed" => (300, 330, SQUEEZED.0, 1),
+        // Where nobody knew that so much was leaving, the refusal ("too big") comes: loaded once more.
+        "too big at first" => (300, 330, SQUEEZED.0, 2),
         _ => unreachable!(),
     };
     let before_last = !["replaced", "loaded again", "replaced, for good"].contains(&case);
     let never = case == "given up" || case.ends_with("for good");
-    let i = (0..PICTURES.len()).find(|&i| name(i) == next).unwrap();
+    let is = (0..PICTURES.len()).find(|&i| name(i) == next).map_or(SQUEEZED.2, colour);
     let job = job::Job::of_this_process();
     assert!(dfv_engine::sys::guard());
     let v = Viewer::open(Some(dir.join(name(0))), (900, 641));
@@ -207,7 +221,7 @@ fn child_that_waits() {
         let bytes = (before as u64) << 20;
         if before_last {
             // (Told to be small, or the first opening would wait for it.)
-            return a.opener.leaves(frame.gone(), if case == "opened again" { 1 } else { bytes });
+            return a.opener.leaves(frame.gone(), if ["opened again", "too big at first"].contains(&case) { 1 } else { bytes });
         }
         a.picture.as_mut().unwrap().frame = frame.clone();
         a.opener.set_held(bytes);
@@ -219,6 +233,7 @@ fn child_that_waits() {
         drop(frame);
     });
     job.set(Some(job::committed() + (left << 20)));
+    FREE_TOO.store(next == SQUEEZED.0, Ordering::Relaxed);
     let opens = v.app(|a| a.opener.counts().opens);
     let asked_at = std::time::Instant::now();
     if case == "given up" {
@@ -240,15 +255,15 @@ fn child_that_waits() {
         assert!(one_box || !cfg!(windows) && asked.is_empty(), "{case}: {asked:?}");
         // (Each had its own 3 s before: 6 and 9 s.)
         assert!(cfg!(not(windows)) || opens == opened && took > 2.5, "{case}: opened {opens} times, {took:.1} s");
-        // (On Linux a reader that has used the last byte, what is held back too, waits two
-        // seconds each time it asks for more, `spare::instead`: a load that ends so took 6.)
-        assert!(took < if cfg!(windows) { 5.0 } else { 14.0 }, "{case}: the box after {took:.1} s");
+        // (On Linux a reader that has used the last byte, what is held back too, waits two seconds
+        // for more, `spare::instead`; each time it asked, before P6-L10: a load that ended so took 6.)
+        assert!(took < if cfg!(windows) { 5.0 } else { 7.0 }, "{case}: the box after {took:.1} s");
         // (Its frame isn't waited for.)
         std::process::exit(0);
     }
     let sees = v.colour_at(450, 320);
     assert!(asked.is_empty() && here == next, "{case}: {here}, {asked:?}");
-    assert!(sees.iter().zip(colour(i)).all(|(a, b)| a.abs_diff(b) <= 6), "{sees:?}");
+    assert!(sees.iter().zip(is).all(|(a, b)| a.abs_diff(b) <= 6), "{sees:?}");
     // (What a reader takes before it is refused, and whether what is left looks like little, is
     // another matter on each system: elsewhere the first go may do.)
     // (Nor on a PC so busy that the memory was there before the first go asked for it.)
@@ -256,6 +271,8 @@ fn child_that_waits() {
     assert!(opens == opened || first_go, "{case}: opened {opens} times, not {opened}");
     if case == "given up" {
         assert!(gone.strong_count() > 0, "it was waited for to the end");
+        // (It fits beside that, and waited its 3 s nevertheless: P6-L10.)
+        assert!(took < Duration::from_millis(1500), "a picture that fits after {} ms", took.as_millis());
     } else {
         writer.join().unwrap();
     }
@@ -269,7 +286,9 @@ fn child_that_waits() {
 fn memory_about_to_come_free_is_waited_for() {
     let dir = std::env::temp_dir().join(format!("dfv-viewer-leaves-{}", std::process::id()));
     make(&dir);
-    for case in ["passed", "replaced", "loaded again", "opened again", "given up", "passed, for good", "replaced, for good"] {
+    std::fs::write(dir.join(SQUEEZED.0), SQUEEZED.1).unwrap();
+    let ended = ["given up", "passed, for good", "replaced, for good"];
+    for case in ["passed", "replaced", "loaded again", "opened again", "passed, squeezed", "too big at first"].into_iter().chain(ended) {
         let mut run = Command::new(std::env::current_exe().unwrap());
         run.args(["--exact", "viewer::memory_tests::child_that_waits", "--nocapture", "--test-threads=1"]).env(LEAVES, format!("{case}|{}", dir.display()));
         let Some(out) = job::limited(&mut run, case) else { continue };

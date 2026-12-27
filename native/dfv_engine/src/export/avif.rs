@@ -233,6 +233,7 @@ fn file(out: &mut dyn Out, frame: &[u8], opacity: Option<&[u8]>, head: &Head) ->
         exif: wrap::HEIF_EXIF.len() + exif.len(),
         xmp: xmp.len(),
     })
+    .map_err(|_| Stop::Words(Error::memory(crate::messages::NO_MEMORY_SAVE)))?
     .ok_or_else(|| Stop::Words(Error::value(TOO_BIG)))?;
     for part in [&head, frame, wrap::HEIF_EXIF, exif, xmp, opacity.unwrap_or_default()] {
         out.write_all(part).map_err(Stop::Io)?;

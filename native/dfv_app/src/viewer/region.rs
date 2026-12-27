@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use dfv_engine::sizeless::same;
-use dfv_engine::{Budget, RegionReader, Store};
+use dfv_engine::{Budget, Error, RegionReader, Store};
 
 use super::os::{Msg, Win};
 use super::render::Rect;
@@ -92,7 +92,27 @@ impl Have {
 }
 
 /// What a `dfv-region` thread hands back: what told it to stop, and the pixels.
-type Done = (Arc<AtomicI32>, Result<Have, String>);
+type Done = (Arc<AtomicI32>, Result<Have, Why>);
+
+/// Why there are none.
+#[derive(Debug)]
+struct Why {
+    words: String,
+    /// For want of memory: another time there may be enough.
+    memory: bool,
+}
+
+impl From<&str> for Why {
+    fn from(words: &str) -> Why {
+        Why { words: words.into(), memory: false }
+    }
+}
+
+impl From<Error> for Why {
+    fn from(e: Error) -> Why {
+        Why { memory: super::opener::for_memory(&e), words: e.reason }
+    }
+}
 
 /// What is being read: the scale, the span, and what tells it to stop.
 type Asked = (f64, Span, Arc<AtomicI32>);
@@ -101,7 +121,7 @@ type Asked = (f64, Span, Arc<AtomicI32>);
 #[derive(Default)]
 pub struct Regions {
     token: u64,
-    reader: Arc<Mutex<Option<Arc<RegionReader>>>>,
+    reader: Arc<Mutex<Slot<RegionReader>>>,
     /// The picture's reader can't read a region: the held level is shown.
     cant: Arc<AtomicBool>,
     pub have: Option<Have>,
@@ -118,6 +138,9 @@ pub struct Regions {
     pub ram: Option<u64>,
     /// The last region read failed (it is not asked for again until the view moves).
     pub failed: Option<String>,
+    /// It failed for want of memory, and the user has been told so.
+    pub short: bool,
+    pub told: bool,
 }
 
 impl Regions {
@@ -174,11 +197,11 @@ impl Regions {
         match got {
             Ok(have) => {
                 self.have = Some(have);
-                self.failed = None;
+                (self.failed, self.short) = (None, false);
                 true
             }
             Err(e) => {
-                self.failed = Some(e);
+                (self.failed, self.short) = (Some(e.words), e.memory);
                 let last = self.undrawn.filter(|(s, _)| same(*s, scale)).and_then(|(_, [last, _])| last);
                 self.undrawn = Some((scale, [Some(span), last]));
                 false
@@ -197,24 +220,12 @@ impl Regions {
         self.stop();
         let (reader, cant, store) = (self.reader.clone(), self.cant.clone(), store.clone());
         self.start(1.0, span, win, move |cancel| {
-            let r = {
-                let mut slot = reader.lock().unwrap_or_else(|p| p.into_inner());
-                if slot.is_none() {
-                    match store.region_reader() {
-                        Ok(r) => *slot = Some(Arc::new(r)),
-                        Err(e) => {
-                            cant.store(true, Ordering::Release);
-                            return Err(e.reason);
-                        }
-                    }
-                }
-                slot.clone().expect("made just above")
-            };
+            let r = reader_in(&reader, &cant, cancel, || store.region_reader())?;
             if cancel.load(Ordering::Acquire) != 0 {
                 return Err("cancelled".into());
             }
             READS.fetch_add(1, Ordering::Relaxed);
-            r.read(span.x0, span.y0, span.x1, span.y1, cancel, dfv_engine::worker_count()).map_err(|e| e.reason)
+            r.read(span.x0, span.y0, span.x1, span.y1, cancel, dfv_engine::worker_count()).map_err(Why::from)
         });
     }
 
@@ -251,12 +262,12 @@ impl Regions {
             // (A quarter of the threads is the window's, for what is drawn meanwhile.)
             let all = dfv_engine::worker_count();
             let budget = Budget { ram: told.unwrap_or_else(dfv_engine::budget::ram_for_an_open), workers: (all - all.div_ceil(4)).max(1) };
-            sizeless.by.draw(scale, [span.x0, span.y0, span.x1, span.y1], budget, cancel).map_err(|e| e.reason)
+            sizeless.by.draw(scale, [span.x0, span.y0, span.x1, span.y1], budget, cancel).map_err(Why::from)
         });
     }
 
     /// `read` on a thread of its own; then the window is told.
-    fn start(&mut self, scale: f64, span: Span, win: Win, read: impl FnOnce(&AtomicI32) -> Result<Vec<u8>, String> + Send + 'static) {
+    fn start(&mut self, scale: f64, span: Span, win: Win, read: impl FnOnce(&AtomicI32) -> Result<Vec<u8>, Why> + Send + 'static) {
         let cancel = Arc::new(AtomicI32::new(0));
         self.asked = Some((scale, span, cancel.clone()));
         let done = self.done.clone();
@@ -281,6 +292,12 @@ impl Regions {
         }
     }
 
+    /// A read that ends with `e`.
+    #[cfg(test)]
+    pub fn refused(&mut self, e: Error, win: Win) {
+        self.start(1.0, Span { x0: 0, y0: 0, x1: 8, y1: 8 }, win, move |_| Err(e.into()));
+    }
+
     /// What stops the one being read.
     #[cfg(test)]
     pub fn stops(&self) -> Option<Arc<AtomicI32>> {
@@ -293,8 +310,47 @@ impl Regions {
     }
 }
 
+/// A picture's reader, once it is made, and when it was refused memory last.
+struct Slot<T> {
+    made: Option<Arc<T>>,
+    refused: Option<Instant>,
+}
+
+impl<T> Default for Slot<T> {
+    fn default() -> Slot<T> {
+        Slot { made: None, refused: None }
+    }
+}
+
+/// After a refusal of memory so long goes by before the reader is asked for again: that
+/// plans the file anew, and while the view is moved each frame asks.
+const AGAIN: Duration = Duration::from_millis(500);
+
+/// The reader in `slot`, made now if there is none; `cant`: there never will be.
+fn reader_in<T>(slot: &Mutex<Slot<T>>, cant: &AtomicBool, cancel: &AtomicI32, make: impl Fn() -> Result<T, Error>) -> Result<Arc<T>, Why> {
+    let mut slot = in_turn(slot, cancel).ok_or("cancelled")?;
+    if let Some(r) = &slot.made {
+        return Ok(r.clone());
+    }
+    while slot.refused.is_some_and(|t| t.elapsed() < AGAIN) {
+        if cancel.load(Ordering::Acquire) != 0 {
+            return Err("cancelled".into());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    match make() {
+        Ok(r) => Ok(slot.made.insert(Arc::new(r)).clone()),
+        Err(e) => {
+            let why = Why::from(e);
+            cant.store(!why.memory, Ordering::Release);
+            slot.refused = Some(Instant::now());
+            Err(why)
+        }
+    }
+}
+
 /// `turn`, once whoever has it is done; None: told to stop before.
-fn in_turn<'a>(turn: &'a Mutex<()>, cancel: &AtomicI32) -> Option<MutexGuard<'a, ()>> {
+fn in_turn<'a, T>(turn: &'a Mutex<T>, cancel: &AtomicI32) -> Option<MutexGuard<'a, T>> {
     while cancel.load(Ordering::Acquire) == 0 {
         match turn.try_lock() {
             Ok(turn) => return Some(turn),
@@ -308,6 +364,35 @@ fn in_turn<'a>(turn: &'a Mutex<()>, cancel: &AtomicI32) -> Option<MutexGuard<'a,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// While the view is moved every frame asks for another part, and each tells the one
+    /// before to stop: a picture whose reader is refused memory isn't planned for each.
+    #[test]
+    fn a_reader_refused_memory_is_not_asked_for_with_every_frame() {
+        let (slot, cant, plans) = (Mutex::default(), AtomicBool::new(false), AtomicI32::new(0));
+        let refuse = || -> Result<u8, Error> {
+            plans.fetch_add(1, Ordering::Relaxed);
+            Err(Error::memory("none"))
+        };
+        let begun = Instant::now();
+        assert!(reader_in(&slot, &cant, &AtomicI32::new(0), refuse).is_err_and(|e| e.memory));
+        for _ in 0..12 {
+            let cancel = AtomicI32::new(0);
+            std::thread::scope(|s| {
+                let one = s.spawn(|| reader_in(&slot, &cant, &cancel, refuse));
+                std::thread::sleep(Duration::from_millis(16));
+                cancel.store(1, Ordering::Release);
+                assert!(one.join().unwrap().is_err());
+            });
+        }
+        let most = 1 + (begun.elapsed().as_millis() / AGAIN.as_millis()) as i32;
+        assert!(plans.load(Ordering::Relaxed) <= most && !cant.load(Ordering::Relaxed), "{plans:?} plans, {most} at most");
+        // One told to stop already plans nothing; the last one asked for gets its reader.
+        let asked = plans.load(Ordering::Relaxed);
+        assert!(reader_in(&slot, &cant, &AtomicI32::new(1), refuse).is_err() && plans.load(Ordering::Relaxed) == asked);
+        assert_eq!(reader_in(&slot, &cant, &AtomicI32::new(0), || Ok(7)).map(|r| *r).ok(), Some(7));
+        assert!(begun.elapsed() >= AGAIN);
+    }
 
     #[test]
     fn wanted_covers_the_view_on_whole_groups() {

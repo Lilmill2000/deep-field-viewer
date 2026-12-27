@@ -38,7 +38,7 @@
 //! file is closed and then removed.
 
 use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicI32;
 use std::sync::Mutex;
@@ -55,6 +55,7 @@ use crate::export::progress::{Meter, Told};
 use crate::export::target;
 use crate::export::Refusal;
 use crate::meta::{wrap, Meta};
+use crate::room::Buffered;
 
 /// The Save error when a classic file would need an offset past 4 GB
 /// (cannot happen while `TIFF_CLASSIC_MAX` holds).
@@ -317,6 +318,9 @@ impl Plan {
         let (entry_len, inline) = if big { (20usize, 8usize) } else { (12, 4) };
         let n = self.entries.len();
         let mut ifd = Vec::new();
+        // (A profile may have megabytes. And `front`'s zeros behind it.)
+        let all = 8 + n * entry_len + inline + self.entries.iter().map(|e| e.value.len() + 1).sum::<usize>() + ALIGN as usize;
+        crate::room::more(&mut ifd, all).map_err(|_| Error::memory(crate::messages::NO_MEMORY_SAVE))?;
         if big {
             ifd.extend_from_slice(&(n as u64).to_le_bytes());
         } else {
@@ -325,8 +329,12 @@ impl Plan {
         let entries_at = ifd.len();
         ifd.resize(entries_at + n * entry_len + inline, 0); // (the next IFD's offset: 0)
         for (i, e) in self.entries.iter().enumerate() {
+            let packed;
             let value = match e.tag {
-                273 if !offsets.is_empty() => pack(e.kind, offsets),
+                273 if !offsets.is_empty() => {
+                    packed = pack(e.kind, offsets);
+                    &packed
+                }
                 279 if !counts.is_empty() => {
                     let max = match e.kind {
                         SHORT => u16::MAX as u64,
@@ -336,9 +344,10 @@ impl Plan {
                     if counts.iter().any(|&c| c > max) {
                         return Err(Error::internal("TIFF: a strip is too big for its byte count's type"));
                     }
-                    pack(e.kind, counts)
+                    packed = pack(e.kind, counts);
+                    &packed
                 }
-                _ => e.value.clone(),
+                _ => &e.value,
             };
             let at = entries_at + i * entry_len;
             ifd[at..at + 2].copy_from_slice(&e.tag.to_le_bytes());
@@ -351,7 +360,7 @@ impl Plan {
                 at + 8
             };
             if value.len() <= inline {
-                ifd[field..field + value.len()].copy_from_slice(&value);
+                ifd[field..field + value.len()].copy_from_slice(value);
             } else {
                 if ifd.len() % 2 == 1 {
                     ifd.push(0);
@@ -362,7 +371,7 @@ impl Plan {
                 } else {
                     ifd[field..field + 4].copy_from_slice(&(pos as u32).to_le_bytes());
                 }
-                ifd.extend_from_slice(&value);
+                ifd.extend_from_slice(value);
             }
         }
         if ifd.len() % 2 == 1 {
@@ -487,18 +496,11 @@ pub(super) fn write_from(
     }
     let plan = Plan::new(w, h, options.rows_per_strip, icc, ppi, meta, options.bigtiff, pixels.shape(), None).map_err(Stop::Words)?;
     let file = File::create(part).map_err(Stop::Io)?;
-    let mut sink = BufWriter::with_capacity(1 << 20, file);
-    let result = encode(&mut sink, pixels, &plan, true, threads.max(1), options, cancel, told);
-    let finished = match result {
-        Ok((offsets, counts, end)) => match sink.into_inner() {
-            Ok(mut file) => patch(&mut file, &plan, &offsets, &counts).map(|()| end),
-            Err(e) => Err(Stop::Io(e.into_error())),
-        },
-        Err(stop) => {
-            drop(sink);
-            Err(stop)
-        }
-    };
+    let finished = Buffered::new(1 << 20, file).map_err(Stop::Io).and_then(|mut sink| {
+        let (offsets, counts, end) = encode(&mut sink, pixels, &plan, true, threads.max(1), options, cancel, told)?;
+        let mut file = sink.done().map_err(Stop::Io)?;
+        patch(&mut file, &plan, &offsets, &counts).map(|()| end)
+    });
     // (The handle is closed before the file is removed.)
     finished.inspect_err(|_| target::remove(part))
 }
@@ -527,7 +529,7 @@ pub(super) fn write_page(
         return Err(Stop::Words(Error::value(PASSED_4GB)));
     }
     file.seek(SeekFrom::Start(page.at)).map_err(Stop::Io)?;
-    let mut sink = BufWriter::with_capacity(1 << 20, &mut *file);
+    let mut sink = Buffered::new(1 << 20, &mut *file).map_err(Stop::Io)?;
     if page.number > 0 {
         sink.write_all(&[0][..(page.at % 2) as usize]).map_err(Stop::Io)?;
     }
@@ -544,7 +546,7 @@ pub(super) fn write_page(
             (p.offsets.iter().map(|at| data_at + at).collect(), p.counts.clone(), end)
         }
     };
-    sink.into_inner().map_err(|e| Stop::Io(e.into_error()))?;
+    sink.done().map_err(Stop::Io)?;
     patch(file, &plan, &offsets, &counts)?;
     if page.number > 0 {
         let next = ifd_at.to_le_bytes();

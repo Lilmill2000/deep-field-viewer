@@ -20,7 +20,7 @@ use common::fixture;
 use dfv_engine::small::heic_strips::heic_rows;
 use dfv_engine::small::heif::heic_own;
 use dfv_engine::small::hevc_decoder::{roads, Format, Road};
-use dfv_engine::{messages, Store};
+use dfv_engine::{messages, Budget, Store};
 
 const QUARTERS: [[u8; 3]; 4] = [[200, 60, 40], [50, 170, 80], [60, 70, 190], [220, 210, 180]];
 
@@ -446,6 +446,60 @@ fn a_sequence_shows_its_first_picture() {
     let track = stream!("two.heics");
     assert_eq!(&track[4..12], b"ftyphevc");
     shows("a sequence", &[PLAIN], track, &quarters(), 1);
+}
+
+/// A file with a still picture and a film shows the still, as if it were alone, and nothing
+/// is said to be damaged (P6-L10): the film as tracks of the file, under each brand that
+/// says so; in a box behind the picture, as Samsung's and Google's phones put it; and
+/// a whole file at the end, with Samsung's trailer, which is no box, behind it.
+#[test]
+fn a_still_picture_and_a_film() {
+    let _one = alone();
+    let dir = std::env::temp_dir().join(format!("dfv-l10-{}-film", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let film: &[u8] = stream!("two.heics");
+    let boxed = |kind: &[u8; 4], body: &[u8]| [&(body.len() as u32 + 8).to_be_bytes()[..], kind, body].concat();
+    // (`ftyp` and `free`, 36 bytes, then `mdat` and `moov`.)
+    let (data, moov) = film[36..].split_at(1892);
+    assert_eq!((&data[4..8], &moov[4..8]), (&b"mdat"[..], &b"moov"[..]));
+    let trailer = [&b"\0\0\x01\0MotionPhoto_DataSEFH"[..], &[106, 0, 0, 0, 1, 0, 0, 0], &[0; 12], &[28, 0, 0, 0], b"SEFT"].concat();
+    let (mut wrong, mut files) = (Vec::new(), 0);
+    for (name, still) in [("plain", &stream!("plain.heic")[..]), ("tiles", stream!("tiles.heic")), ("deep", stream!("deep.heic"))] {
+        let load = |bytes: &[u8]| {
+            let path = dir.join("a.heic");
+            std::fs::write(&path, bytes).unwrap();
+            let read = fixture::load(&path, Budget { ram: 1 << 30, workers: 2 });
+            read.map(|(s, rgb, o)| (s.header().width, s.header().height, s.header().how.clone(), rgb, o.warning)).map_err(|e| e.to_string())
+        };
+        let want = load(still);
+        assert!(want.as_ref().is_ok_and(|w| w.4.is_none()), "{name}: {:?}", want.err());
+        let mut tracks = [still, data, moov].concat();
+        let at = tracks.windows(4).rposition(|w| w == b"stco").unwrap() + 12;
+        tracks[at..at + 4].copy_from_slice(&(still.len() as u32 + 8).to_be_bytes());
+        let of_brand = |brand: &[u8; 4]| [&tracks[..8], brand, &tracks[12..]].concat();
+        let meta = boxed(b"meta", &[&[0; 4][..], &boxed(b"hdlr", &[&[0; 8][..], b"mdta", &[0; 13]].concat())].concat());
+        for (how, file) in [
+            ("tracks, heic", of_brand(b"heic")),
+            ("tracks, msf1", of_brand(b"msf1")),
+            ("tracks, hevc", of_brand(b"hevc")),
+            ("tracks, mif1", of_brand(b"mif1")),
+            ("mpvd", [still, &boxed(b"mpvd", film)].concat()),
+            ("mpvd and sefd", [still, &boxed(b"mpvd", film), &boxed(b"sefd", &trailer)].concat()),
+            ("behind it", [still, film].concat()),
+            ("behind it, with a trailer", [still, film, &trailer].concat()),
+            ("behind it, with details of its own", [still, film, &meta].concat()),
+            ("no film, but the trailer", [still, &trailer].concat()),
+            ("between the trailer's parts", [still, &b"\0\0\x30\x0a\x10\0\0\0MotionPhoto_Data"[..], film, &trailer].concat()),
+        ] {
+            files += 1;
+            match (load(&file), &want) {
+                (Ok(got), Ok(want)) if got == *want => {}
+                (got, _) => wrong.push(format!("{name}, {how}: {:?}", got.map(|g| (g.0, g.1, g.2, g.4)))),
+            }
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(wrong.is_empty(), "{} of {files} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 #[test]

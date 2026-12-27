@@ -120,6 +120,45 @@ fn every_kind_with_its_end_lost() {
     assert!(counts[0][0] > files.len() && counts[1][0] > files.len() / 2, "{counts:?}");
 }
 
+/// Whether a picture's colours are Adobe RGB, asked before an old preview of it is shown
+/// (`adobe_rgb::is_of_file`): where the drive goes away as it is asked, the answer is yes,
+/// and that preview isn't believed (P6-L10).
+#[test]
+fn the_colours_of_a_file_that_is_lost() {
+    use dfv_engine::colour::adobe_rgb::is_of_file;
+    drives::pretend();
+    let dir = Scratch::new("colours");
+    // A JPEG with 60,000 bytes of a comment before what would say it is Adobe RGB.
+    let sound = fs::read(fixtures::dir().join("dfv_420.jpg")).unwrap();
+    let mut long = sound[..2].to_vec();
+    long.extend([0xFF, 0xFE, 0xEA, 0x62]);
+    long.resize(long.len() + 60_000, b' ');
+    long.extend(&sound[2..]);
+    fs::write(dir.0.join("long.jpg"), &long).unwrap();
+    let long = dir.0.join("long.jpg");
+    assert!(!is_of_file(&dir.put("whole", &long)));
+    for folder in ["lost8192", "stick/lost8192"] {
+        assert!(is_of_file(&dir.put(folder, &long)), "{folder}");
+    }
+    // A TIFF is read, not mapped.
+    let at_the_end = |p: &PathBuf| {
+        let head: [u8; 8] = fs::read(p).unwrap()[..8].try_into().unwrap();
+        head[..4] == *b"II*\0" && u32::from_le_bytes(head[4..].try_into().unwrap()) > 8192
+    };
+    let tiff = long_ones().into_iter().find(|p| p.extension().is_some_and(|e| e == "tif") && at_the_end(p)).unwrap();
+    assert!(!is_of_file(&dir.put("whole", &tiff)));
+    assert!(is_of_file(&dir.put("lost8192", &tiff)));
+    // And of every kind that is asked, nothing worse than an answer.
+    let mut asked = 0;
+    for file in long_ones() {
+        if file.extension().is_some_and(|e| ["jpg", "heic", "heif", "tif"].iter().any(|k| e == *k)) {
+            is_of_file(&dir.put(&format!("{asked}/lost4096"), &file));
+            asked += 1;
+        }
+    }
+    assert!(asked > 100, "{asked}");
+}
+
 /// The same picture from a drive that can go away as from one built in.
 #[test]
 fn every_kind_from_a_stick() {

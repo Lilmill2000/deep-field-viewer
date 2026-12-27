@@ -369,8 +369,9 @@ pub(crate) fn with_stop<T>(work: impl FnOnce(&AtomicI32) -> T) -> T {
     }
 }
 
-/// Run `work`, which asks `stopped()`, on this thread, to be stopped by `stop`.
-pub(crate) fn stopping<T>(stop: &AtomicI32, work: impl FnOnce() -> T) -> T {
+/// Run `work`, which asks `stopped()`, on this thread, to be stopped by `stop`. (So an open
+/// is, whose page may be the last of a million on a slow drive: `Cancelled` then.)
+pub fn stopping<T>(stop: &AtomicI32, work: impl FnOnce() -> T) -> T {
     /// (Put back though `work` panics: `stop` is only borrowed.)
     struct Was(Option<NonNull<AtomicI32>>);
     impl Drop for Was {

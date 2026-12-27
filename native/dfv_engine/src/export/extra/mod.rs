@@ -32,7 +32,7 @@ pub mod tga;
 mod xpm;
 
 use std::fs::File;
-use std::io::{self, BufWriter, Seek, Write};
+use std::io::{self, Seek, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicI32;
 
@@ -40,9 +40,9 @@ use super::formats::{self, SaveFormat};
 use super::geometry::View;
 use super::{jpeg, target, NotYet, Refusal, WRITERS};
 use crate::error::Error;
-use crate::messages;
 use crate::meta::Meta;
 use crate::rich::Picture;
+use crate::room::Buffered;
 
 /// Where a writer writes: a file, or memory in a test (`io::Cursor<Vec<u8>>`).
 pub trait Out: Write + Seek + Send {}
@@ -290,19 +290,20 @@ pub fn save(part: &Path, key: &'static str, page: &Page) -> Result<(), Refusal> 
 
 /// What `write` writes, as the `.part` file: gone after a failure.
 fn write_part(part: &Path, write: impl FnOnce(&mut dyn Out) -> Result<(), Refusal>) -> Result<(), Refusal> {
-    // (The buffer can't say that there is no memory for it: the program would end.)
-    let buffer = 1 << 20;
-    if Vec::<u8>::new().try_reserve_exact(2 * buffer).is_err() {
-        return Err(Refusal::Words(Error::memory(messages::NO_MEMORY_SAVE)));
-    }
-    let mut out = BufWriter::with_capacity(buffer, File::create(part).map_err(io_refusal)?);
+    let mut out = match File::create(part).and_then(|file| Buffered::new(1 << 20, file)) {
+        Ok(out) => out,
+        Err(e) => {
+            target::remove(part);
+            return Err(io_refusal(e));
+        }
+    };
     let written = write(&mut out).and_then(|()| out.flush().map_err(io_refusal));
     // The file is closed before it is removed or replaced. One that is given up is cut to
     // nothing first, and what is in the buffer isn't written. (Windows drops the pages of a
     // file that isn't on the disk yet, 50 ms and more for 500 MB, when it is removed: of
     // several files one after the other, but of files that are cut at the same time.)
     if written.is_err() {
-        let _ = out.into_parts().0.set_len(0);
+        let _ = out.given_up().set_len(0);
         target::remove(part);
     } else {
         drop(out);

@@ -10,7 +10,7 @@ use std::path::Path;
 
 use crate::budget::ram_for_an_open;
 use crate::jpeg::segments::read_header;
-use crate::mapped::Mapped;
+use crate::mapped::{is_lost, Mapped, Reading};
 use crate::sniff::{identify, Kind};
 use crate::store::Header;
 use crate::tiff::ifd::{first_ifd, Ifd, Layout, Numbers, Source, Value};
@@ -76,16 +76,23 @@ pub fn is_of(h: &Header) -> bool {
 }
 
 /// `is_of` the picture in `path`, from its header alone: nothing is planned, so no
-/// want of memory changes the answer. Only the kinds whose readers ask EXIF.
+/// want of memory changes the answer. Only the kinds whose readers ask EXIF. True, too,
+/// where the drive goes away as it is asked: whoever asks shows an old preview if not.
 pub fn is_of_file(path: &Path) -> bool {
     let file = crate::paths::long_path(path);
-    let icc = match identify(&file) {
-        Ok(Some(Kind::Jpeg)) => Mapped::open(&file, ram_for_an_open(), "JPEG").ok().and_then(|data| read_header(&data).ok()?.facts.icc),
-        Ok(Some(Kind::Heif)) => Mapped::open(&file, ram_for_an_open(), "HEIC").ok().and_then(|data| crate::small::heif::profile_of(&data)),
-        Ok(Some(Kind::Tiff)) => crate::tiff::profile_of(&file),
-        _ => None,
-    };
-    icc.as_deref() == Some(&PROFILE)
+    // (A `Reading` of its own: what is lost of a mapped file is known only in one, P6-L10.)
+    let icc = Reading::default().run(|| {
+        Ok(match identify(&file)? {
+            Some(Kind::Jpeg) => read_header(&Mapped::open(&file, ram_for_an_open(), "JPEG")?).ok().and_then(|h| h.facts.icc),
+            Some(Kind::Heif) => crate::small::heif::profile_of(&Mapped::open(&file, ram_for_an_open(), "HEIC")?),
+            Some(Kind::Tiff) => crate::tiff::profile_of(&file),
+            _ => None,
+        })
+    });
+    match icc {
+        Ok(icc) => icc.as_deref() == Some(&PROFILE),
+        Err(e) => is_lost(&e),
+    }
 }
 
 /// A profile for these pictures, made here from the numbers that Adobe

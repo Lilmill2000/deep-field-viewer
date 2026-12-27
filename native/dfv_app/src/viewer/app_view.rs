@@ -437,7 +437,14 @@ impl App {
         if self.picture.as_ref().is_some_and(|p| p.store.header().sizeless.is_some()) {
             return self.on_sharp();
         }
-        if !self.regions.take_done() || !self.frame_made || self.picture.is_none() {
+        let came = self.regions.take_done();
+        // (Else nobody would know why it stays blurred: P6-L10.)
+        if self.regions.short != self.regions.told && self.picture.is_some() {
+            self.regions.told = self.regions.short;
+            self.say(if self.regions.short { super::words::NOT_SHARP.into() } else { self.loaded_note.clone() });
+            self.refresh_chrome(false);
+        }
+        if !came || !self.frame_made || self.picture.is_none() {
             return false;
         }
         self.redraw();

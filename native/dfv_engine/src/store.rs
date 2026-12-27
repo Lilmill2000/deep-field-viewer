@@ -133,12 +133,14 @@ pub struct Header {
     pub apart: Option<Beside>,
     /// What the load is to warn of however it goes: known since the open.
     pub note: Option<String>,
+    /// The pixel that a pointer (CUR) points with.
+    pub spot: Option<[u16; 2]>,
 }
 
 impl Clone for Header {
     fn clone(&self) -> Header {
         let &Header { ref path, ref file, kind, width, height, turn, ref icc, ppi, bits, grey, alpha, ref opaque, ref more, ref left_out, .. } = self;
-        let &Header { ref how, band_h, streamable, deepest, top, asked, pages, more_pages, moves, apart, drawn, beside, ref note, ref sizeless, .. } = self;
+        let &Header { ref how, band_h, streamable, deepest, top, asked, pages, more_pages, moves, apart, drawn, beside, ref note, spot, ref sizeless, .. } = self;
         Header {
             path: path.clone(),
             file: file.clone(),
@@ -167,6 +169,7 @@ impl Clone for Header {
             drawn,
             beside,
             note: note.clone(),
+            spot,
             sizeless: sizeless.clone(),
         }
     }
@@ -212,6 +215,7 @@ impl Header {
             moves: false,
             apart: None,
             note: None,
+            spot: None,
         }
     }
 
@@ -1500,8 +1504,13 @@ impl Store {
     /// at most, and no longer than the load may go on (`Status::cancel`). The
     /// first call counts.
     pub fn count_pages(&self, within: Duration) -> Count {
+        self.count_pages_until(within, self.status.cancel_flag())
+    }
+
+    /// The same, until `stop` isn't 0.
+    pub fn count_pages_until(&self, within: Duration, stop: &AtomicI32) -> Count {
         if self.header.more_pages && self.counted.get().is_none() {
-            match crate::tiff::pages::count(&self.header.file, within, self.status.cancel_flag()) {
+            match crate::tiff::pages::count(&self.header.file, within, stop) {
                 // (Fewer than there were: it isn't the file that was opened.)
                 Ok(count) if count.pages >= self.header.pages => drop(self.counted.set(count)),
                 _ => {}

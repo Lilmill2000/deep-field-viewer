@@ -215,6 +215,9 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget) -> Result<Option<(He
                 header.icc = got.icc;
                 header.pages = got.pages;
                 header.note = got.note;
+                if kind == Kind::Cur {
+                    header.spot = icon::spot(d, header.width, header.height);
+                }
                 header.band_h = BAND;
                 header.how = format!("{} via {}", got.kind.as_deref().unwrap_or(name), got.via.unwrap_or(label));
                 // The mapping is let go here, but for rows made at the load; an

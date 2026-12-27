@@ -29,7 +29,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -47,7 +47,7 @@ use crate::budget::Budget;
 use crate::error::{Error, ErrorKind};
 use crate::meta::wrap;
 use crate::rich::{Picture, Samples};
-use crate::room::{self, Written};
+use crate::room::{self, Buffered, Written};
 use crate::sink::upright_size;
 use crate::store::{Header, Store};
 use crate::work::{panic_error, run_tasks};
@@ -244,7 +244,7 @@ impl Film<'_> {
             frames.rewind();
         }
         let file = File::create(part).map_err(io_refusal)?;
-        let mut out = BufWriter::with_capacity(1 << 18, file);
+        let mut out = Buffered::new(1 << 18, file).map_err(io_refusal)?;
         let [w, h] = self.size;
         let mut start = Vec::new();
         match self.kind {
@@ -296,7 +296,7 @@ impl Film<'_> {
         if count == 0 {
             return Err(Refusal::Words(Error::value(crate::messages::NOTHING_TO_SAVE)));
         }
-        let put = |out: &mut BufWriter<File>, at: u64, bytes: &[u8]| {
+        let put = |out: &mut Buffered<File>, at: u64, bytes: &[u8]| {
             out.seek(SeekFrom::Start(at)).and_then(|_| out.write_all(bytes)).map_err(io_refusal)
         };
         match self.kind {

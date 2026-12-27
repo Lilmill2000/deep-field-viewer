@@ -202,10 +202,10 @@ fn every_cpu_level_writes_the_same_strip() {
                 let mut first: Option<(Vec<u64>, Vec<u8>)> = None;
                 for &level in &levels {
                     let mut freq = [0u64; 1024];
-                    assert!(unsafe { run(&strip, &quants, &mut Counter { freq: &mut freq }, level) });
+                    assert!(unsafe { run(&strip, &quants, &mut Counter { freq: &mut freq }, level) }.unwrap());
                     let mut out = vec![0u8; w.next_multiple_of(16) * h.next_multiple_of(16) * bands * 7 + 4096];
                     let mut writer = unsafe { Writer::new(&codes, out.as_mut_ptr(), out.len()) };
-                    assert!(unsafe { run(&strip, &quants, &mut writer, level) });
+                    assert!(unsafe { run(&strip, &quants, &mut writer, level) }.unwrap());
                     out.truncate(writer.written());
                     let got = (freq.to_vec(), out);
                     match &first {
@@ -388,11 +388,11 @@ fn tables_that_lack_a_needed_code_are_refused() {
                          Codes::new(&h4[816..]).unwrap()];
             let (s, q) = strip_args(busy.as_ptr(), (w * 3) as isize, w as i32, h as i32, 3, 1, 1, quant.as_ptr(), 0, 0).ok().unwrap();
             let mut writer = Writer::new(&codes, out.as_mut_ptr(), out.len());
-            assert!(run(&s, &q, &mut writer, level));
+            assert!(run(&s, &q, &mut writer, level).unwrap());
             assert!(writer.missing(), "{level:?}");
             let (s, q) = strip_args(flat.as_ptr(), (w * 3) as isize, w as i32, h as i32, 3, 1, 1, quant.as_ptr(), 0, 0).ok().unwrap();
             let mut writer = Writer::new(&codes, out.as_mut_ptr(), out.len());
-            assert!(run(&s, &q, &mut writer, level));
+            assert!(run(&s, &q, &mut writer, level).unwrap());
             assert!(!writer.missing(), "{level:?}");
         }
     }

@@ -287,13 +287,25 @@ impl RegionReader {
         let all = LevelPlan::new(header.width, header.height, u64::MAX, false).held_bytes() as f64;
         let few = Budget { ram: budget.ram.min((all / RAM_SHARE) as u64 - 1), ..budget };
         let reading = Reading::default();
-        let (h, mut plan) = reading.run(|| match crate::big::plan(&header.path, header.kind, budget, true)? {
-            Some(rows) => Ok(rows),
-            None => crate::planner::plan(&header.path, Some(header.kind), few),
-        })?;
-        if !matches!(plan, Plan::Bands { .. } | Plan::View { .. }) || h.stored_size() != stored(header) {
-            return Err(Error::internal("this picture's reader can't read a region"));
+        let planned = |budget, few| {
+            reading.run(|| match crate::big::plan(&header.path, header.kind, budget, true)? {
+                Some(rows) => Ok(rows),
+                None => crate::planner::plan(&header.path, Some(header.kind), few),
+            })
+        };
+        let can = |(h, plan): &(Header, Plan)| matches!(plan, Plan::Bands { .. } | Plan::View { .. }) && h.stored_size() == stored(header);
+        let found = planned(budget, few)?;
+        if !can(&found) {
+            // (With less memory than when it was opened its rows may not be to be had: then
+            // that is what is said. So it is asked what there would be with enough. P6-L10.)
+            drop(found);
+            let enough = Budget { ram: u64::MAX >> 8, ..budget };
+            return Err(match planned(enough, few) {
+                Ok(found) if can(&found) => Error::memory(messages::NO_MEMORY_TO_READ),
+                _ => Error::internal("this picture's reader can't read a region"),
+            });
         }
+        let (h, mut plan) = found;
         if let (Plan::Bands { fill, .. }, Some(marks)) = (&mut plan, marks) {
             fill.go_by(marks);
         }
@@ -363,6 +375,8 @@ pub(crate) fn reads(r: &RegionReader, path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::how::{self, How};
+    use crate::store::Store;
 
     fn picture(w: u32, h: u32, seed: u32) -> Vec<u8> {
         let mut s = seed | 1;
@@ -379,6 +393,40 @@ mod tests {
     /// The level `top` of a whole picture, halved `top` times.
     fn level(img: &[u8], w: u32, h: u32, top: u32) -> Vec<u8> {
         halve_down(img, w as usize * 3, w, h, top).unwrap()
+    }
+
+    /// P6-L10: with less memory than when it was opened, a picture's reader of regions is
+    /// refused for that, and not as one that can't read any.
+    #[test]
+    fn a_region_refused_for_memory_says_so() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/fixtures");
+        let mut wrong = Vec::new();
+        let mut tried = 0;
+        let Ok(files) = std::fs::read_dir(&folder) else { return println!("no fixtures: not looked at") };
+        for file in files.flatten().map(|f| f.path()).filter(|f| f.is_file()) {
+            let whole = Store::open_held(&file, Budget { ram: 1 << 32, workers: 2 }).ok().map(|s| s.header().clone());
+            let Some(h) = whole.filter(|h| h.top == 0 && h.sizeless.is_none()) else { continue };
+            let all = LevelPlan::new(h.width, h.height, u64::MAX, false).held_bytes() as f64 / RAM_SHARE;
+            for share in [0.9, 0.5, 0.2] {
+                let Ok(store) = Store::open_held(&file, Budget { ram: (all * share) as u64, workers: 2 }) else { continue };
+                let h = store.header();
+                let with = |ram: f64| how::planning(How { held: false, ..h.asked }, || RegionReader::new(h, Budget { ram: (ram as u64).max(2), workers: 2 }, None));
+                // (With enough it can; many a JPEG can't at all.)
+                if h.top == 0 || with(1e18).is_err() {
+                    continue;
+                }
+                for less in [1.0, 0.5, 0.2, 0.05, 0.01, 0.001] {
+                    tried += 1;
+                    if let Err(e) = with(all * share * less).map(drop) {
+                        if !matches!(e.kind, crate::error::ErrorKind::Memory | crate::error::ErrorKind::TooBig) {
+                            wrong.push(format!("{}, {share} x {less}: {:?} {}", file.file_name().unwrap().to_string_lossy(), e.kind, e.reason));
+                        }
+                    }
+                }
+            }
+        }
+        println!("{tried} tried");
+        assert!(wrong.is_empty(), "{} of {tried}:\n{}", wrong.len(), wrong.join("\n"));
     }
 
     /// P4-13: whatever the runs and their order (bands, runs that cut

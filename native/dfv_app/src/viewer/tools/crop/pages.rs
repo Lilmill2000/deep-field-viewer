@@ -170,6 +170,8 @@ fn it_says_how_many_are_saved() {
         rig.until("the preview", |t| t.previewer.second().is_some() && !t.previewer.state().busy);
         let says = rig.tool(|t| t.previewer.text());
         assert_eq!(says.starts_with(words::FIRST_OF_FILM), all, "{key}: {says}");
+        // (And so is the size told: not the file's, P6-L10.)
+        assert_eq!((says.contains("Saved file: "), says.contains(words::SIZE_OF_FILM)), (!all, all), "{key}: {says}");
     }
     rig.v.app(|a| a.open_path(rig.dir.join("apart.png"), crate::viewer::opener::Trigger::Open));
     rig.until_there();
@@ -181,6 +183,7 @@ fn it_says_how_many_are_saved() {
     rig.until("the preview", |t| t.previewer.second().is_some() && !t.previewer.state().busy);
     let says = rig.tool(|t| t.previewer.text());
     assert!(says.starts_with("This is the still picture beside the animation; the saved file has the animation's frames instead.  "), "{says}");
+    assert!(!says.contains("Saved file: ") && says.contains(words::SIZE_OF_FILM), "{says}");
     rig.has(&["apart.png", "film.gif", "scan.tif"]);
     rig.end();
 }

@@ -517,7 +517,12 @@ enum NoPlan {
 pub(crate) fn profile_of(file: &Path) -> Option<Vec<u8>> {
     let fh = File::open(file).ok()?;
     let size = fh.metadata().ok()?.len();
-    read_page(&FileSource { file: fh, size }, 0, Duration::ZERO).ok()?.1.icc
+    let page = read_page(&FileSource { file: fh, size }, 0, Duration::ZERO);
+    if let Err(PageError::Io(e)) = &page {
+        // (That tells the `Reading` this is in, if the drive went away.)
+        read_failed(e, file);
+    }
+    page.ok()?.1.icc
 }
 
 /// `_plan_tiff` (imaging.py:927-947), `_tiff_plan` (:949-1039) and, for

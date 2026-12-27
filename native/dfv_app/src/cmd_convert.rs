@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use dfv_engine::export::{self, anim, extra, formats, pages, Lost, NotYet, Progress, Refusal, Request, Road};
 use dfv_engine::meta::Remove;
+use dfv_engine::work::stopping;
 use dfv_engine::{messages, plain_words, sizeless, Budget, Doing, Error, ErrorKind, How, Kind, Store};
 
 use crate::args::{Colour, Convert};
@@ -235,11 +236,19 @@ pub fn convert(
 
     // 2. Open.
     let t0 = Instant::now();
-    let open = |at| Store::open_to_save(&input, budget, How { cpus, at, ..opening(c) });
+    // (A page is looked for from the first on, which may take long. For Ctrl+C see below.)
+    let joined = alone && c.page.is_some_and(|page| page > 0);
+    if joined {
+        console::join();
+    }
+    let open = |at| stopping(stop, || Store::open_to_save(&input, budget, How { cpus, at, ..opening(c) }));
     let store = match opened.map_or_else(|| open(at), Ok).and_then(|store| anew(store, &input, budget, &mut req)) {
         Ok(s) => Arc::new(s),
         Err(e) => {
             trace.set_ms("open_ms", ms(t0, Instant::now()));
+            if console::asked(stop) {
+                return Done::failed(EXIT_CANCELLED, words::CANCELLED_SAVE.into());
+            }
             return Done::error(&e, Doing::Open, &name_of(&input));
         }
     };
@@ -251,7 +260,7 @@ pub fn convert(
     // One that takes a while can be stopped by Ctrl+C also when what it says goes
     // elsewhere. (Joining the console takes 0.4 ms.)
     let several = h.moves || h.pages > 1 || h.more_pages;
-    if alone && (several || h.width as u64 * h.height as u64 >= 4_000_000) {
+    if alone && !joined && (several || h.width as u64 * h.height as u64 >= 4_000_000) {
         console::join();
     }
     // (It would go through the disk, for want of memory that others have.)
@@ -268,7 +277,7 @@ pub fn convert(
         (Err(refusal), _) => Err(refusal),
         (Ok(Some(mut frames)), store) => anim::export_many(anim::Source::Frames(store, &mut *frames), &|_| Ok(req.clone()), &output, stop),
         // (`anew` is for one picture that is drawn.)
-        (Ok(None), one) if c.page.is_none() && pages::takes(fmt.key) && one.count_pages(Duration::MAX).pages > 1 => {
+        (Ok(None), one) if c.page.is_none() && pages::takes(fmt.key) && one.count_pages_until(Duration::MAX, stop).pages > 1 => {
             // (The file may be the one that is written: nobody may have it open.)
             store = None;
             let written = |_: usize, page: &Store, _: Option<Lost>| {

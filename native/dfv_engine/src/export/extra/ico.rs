@@ -18,7 +18,6 @@ use crate::export::geometry::{cos_sin, native_resized_told, CropBox, View};
 use crate::export::progress::Told;
 use crate::export::{cancelled, resample_refused, Refusal};
 use crate::rich::{resize, Picture, Samples};
-use crate::sniff::Kind;
 use crate::store::Header;
 
 pub const READY: bool = true;
@@ -109,15 +108,7 @@ pub(super) fn squares(
 /// the box `b` (its middle and its sides) turned by `angle`: as parts of that
 /// picture's sides. None: it isn't a pointer.
 pub(in crate::export) fn hot_spot(opened: &Header, b: CropBox, angle: f64) -> Option<[f64; 2]> {
-    if opened.kind != Kind::Cur {
-        return None;
-    }
-    let data = std::fs::read(&opened.file).ok()?;
-    let le = |at: usize| Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?) as f64);
-    let side = |at: usize| Some(if *data.get(at)? == 0 { 256 } else { data[at] as u32 });
-    // (That of the picture that was opened: the largest.)
-    let entries = (0..le(4)? as usize).map(|i| 6 + 16 * i).map_while(|at| Some(([side(at)?, side(at + 1)?], [le(at + 4)?, le(at + 6)?])));
-    let [x, y] = entries.filter(|e| e.0 == [opened.width, opened.height]).map(|e| e.1).next()?;
+    let [x, y] = opened.spot?.map(f64::from);
     // The middle of the pixel it points with, from the middle of the box, turned back.
     let (dx, dy, (c, s)) = (x + 0.5 - b[0], y + 0.5 - b[1], cos_sin(angle));
     Some([(c * dx + s * dy) / b[2] + 0.5, (c * dy - s * dx) / b[3] + 0.5])
@@ -442,18 +433,19 @@ mod tests {
         made(64, 64);
         point(&place, [5.5 / 64.0, 33.5 / 64.0], [64, 64]).unwrap();
         assert_eq!(spots(), [[5, 33], [4, 25], [2, 16], [2, 12], [1, 8]]);
-        let mut opened = Header::new(&place, Kind::Cur);
-        (opened.width, opened.height) = (64, 64);
+        let store = crate::store::Store::open(&place, Budget::now()).unwrap();
+        let opened = store.header();
+        assert_eq!((opened.width, opened.height), (64, 64));
         let near = |got: Option<[f64; 2]>, want: [f64; 2]| {
             let got = got.unwrap();
             assert!((got[0] - want[0]).abs() < 1e-9 && (got[1] - want[1]).abs() < 1e-9, "{got:?}, not {want:?}");
         };
         // All of it, a part of it, and turned: by a quarter what was to the left is at the bottom.
-        near(hot_spot(&opened, [32.0, 32.0, 64.0, 64.0], 0.0), [5.5 / 64.0, 33.5 / 64.0]);
-        near(hot_spot(&opened, [8.0, 32.0, 16.0, 32.0], 0.0), [5.5 / 16.0, 17.5 / 32.0]);
-        near(hot_spot(&opened, [32.0, 32.0, 64.0, 64.0], 90.0), [33.5 / 64.0, 58.5 / 64.0]);
-        opened.kind = Kind::Ico;
-        assert_eq!(hot_spot(&opened, [32.0, 32.0, 64.0, 64.0], 0.0), None);
+        near(hot_spot(opened, [32.0, 32.0, 64.0, 64.0], 0.0), [5.5 / 64.0, 33.5 / 64.0]);
+        near(hot_spot(opened, [8.0, 32.0, 16.0, 32.0], 0.0), [5.5 / 16.0, 17.5 / 32.0]);
+        near(hot_spot(opened, [32.0, 32.0, 64.0, 64.0], 90.0), [33.5 / 64.0, 58.5 / 64.0]);
+        let icon = Header::new(&place, crate::sniff::Kind::Ico);
+        assert_eq!(hot_spot(&icon, [32.0, 32.0, 64.0, 64.0], 0.0), None);
         // On the square of a picture that isn't one; and cut away.
         made(64, 32);
         point(&place, [0.5, 0.5], [64, 32]).unwrap();
@@ -461,6 +453,22 @@ mod tests {
         point(&place, [-0.5, 1.5], [64, 32]).unwrap();
         assert_eq!(spots()[0], [0, 47]);
         std::fs::remove_file(&place).unwrap();
+    }
+
+    /// Also where its file is gone, or can't be read, by the time of the save (P6-L10).
+    #[test]
+    fn a_pointer_keeps_its_hot_spot_without_its_file() {
+        let place = |name: &str| std::env::temp_dir().join(format!("dfv-l10-{}-{name}.cur", std::process::id()));
+        let (from, to) = (place("from"), place("to"));
+        save(&from, "cur", &Page::new(plain(&photo(48, 48), 48))).unwrap();
+        point(&from, [40.5 / 48.0, 7.5 / 48.0], [48, 48]).unwrap();
+        let store = std::sync::Arc::new(crate::store::Store::open(&from, Budget::now()).unwrap());
+        std::fs::remove_file(&from).unwrap();
+        let req = crate::export::Request::new(crate::export::formats::save("cur").unwrap());
+        crate::export::save(&store, &req, &to, &AtomicI32::new(0)).unwrap();
+        let file = std::fs::read(&to).unwrap();
+        std::fs::remove_file(&to).unwrap();
+        assert_eq!((file[6], file[10], file[12]), (48, 40, 7));
     }
 
     #[test]

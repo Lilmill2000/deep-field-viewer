@@ -44,6 +44,7 @@ use dfv_engine::paths::{long_path, short_path};
 use dfv_engine::png::png_decode_work;
 use dfv_engine::rich::More;
 use dfv_engine::sys::{self, spare};
+use dfv_engine::work::stopping;
 use dfv_engine::{plain_words, worker_count, Budget, Decodes, Doing, Error, ErrorKind, How, Kind, Look, Store};
 
 use crate::args::{Colour, Convert};
@@ -471,7 +472,7 @@ impl Job<'_> {
         };
         let splits = splits(self.each);
         let several = opened.store.as_ref().is_none_or(|store| store.header().pages > 1 || store.header().more_pages);
-        let places = if several && splits { pages::places(&self.pictures[i].path) } else { (Vec::new(), false) };
+        let places = if several && splits { stopping(self.stop, || pages::places(&self.pictures[i].path)) } else { (Vec::new(), false) };
         let pages = opened.store.as_ref().map_or(1, |store| store.header().pages).max(places.0.len() as u32);
         if pages > 1 && splits {
             drop(opened);
@@ -483,8 +484,8 @@ impl Job<'_> {
     /// Whether picture `i` becomes a file for each of its pages, for who hasn't opened it yet.
     fn has_pages(&self, i: usize) -> bool {
         let path = &self.pictures[i].path;
-        let look = || Store::look_how(path, Budget { ram: self.gate.memory(), workers: 2 }, cmd_convert::opening(self.each));
-        splits(self.each) && may_have_pages(path) && matches!(look(), Ok(Look::Opened(store)) if store.count_pages(Duration::MAX).pages > 1)
+        let look = || stopping(self.stop, || Store::look_how(path, Budget { ram: self.gate.memory(), workers: 2 }, cmd_convert::opening(self.each)));
+        splits(self.each) && may_have_pages(path) && matches!(look(), Ok(Look::Opened(store)) if store.count_pages_until(Duration::MAX, self.stop).pages > 1)
     }
 
     /// Open a picture, or one of its pages, as far as it takes to know what
@@ -496,12 +497,13 @@ impl Job<'_> {
         let left = self.order.len() - self.ended.load(Ordering::Relaxed);
         let takes = |f: &Facts| needs(self.each, f, self.cores, left, self.order.len() > 1);
         let cpus = cpus(self.cores, left);
-        let (store, wants) = match Store::look_how(&p.path, Budget { ram, workers: 2 }, How { cpus, at: goal.at, ..cmd_convert::opening(&c) }) {
+        let (store, wants) = match stopping(self.stop, || Store::look_how(&p.path, Budget { ram, workers: 2 }, How { cpus, at: goal.at, ..cmd_convert::opening(&c) })) {
             Ok(Look::Opened(store)) => {
                 let wants = takes(&Facts::of(&store));
                 (Some(*store), wants)
             }
             Ok(Look::Decodes(d)) => (None, takes(&Facts::before(&d))),
+            Err(_) if self.stopped() => return Err(End::NotBegun),
             // (Also one that is said to be damaged: a library that was refused memory may
             // call it so.)
             Err(e) if e.kind == ErrorKind::Memory && !self.alone.load(Ordering::Acquire) || self.short() => return Err(End::Aside),

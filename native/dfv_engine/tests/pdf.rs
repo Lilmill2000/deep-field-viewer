@@ -969,8 +969,23 @@ fn files_made_to_do_harm_child() {
     let from = std::env::var("DFV_FROM").unwrap_or_default();
     // Another file is opened, as when one goes on, and all that the last one took is
     // given back soon, its drawings that were told to stop among it.
+    let longest = Duration::from_secs(if cfg!(target_os = "macos") { 60 } else { 10 });
+    // (A drawing that was told to stop may hold gigabytes for a moment more: on a Mac with
+    // 7 GB the next file was refused right after `a_fax_of_nothing`, which had taken 3.4, run
+    // 52042108247. The viewer waits for such memory and opens once more; so does this, and
+    // memory that doesn't come back is a fault still.)
+    let open_next = |name: &str| {
+        let begun = Instant::now();
+        while let Err(e) = page_of(&made("one_grey.pdf"), 0) {
+            assert!(e.kind == ErrorKind::Memory && begun.elapsed() < longest, "one_grey.pdf after {name}, {} ms: {e:?}", begun.elapsed().as_millis());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if begun.elapsed() > Duration::from_secs(1) {
+            println!("told: after {name}: the next file was open after {} ms", begun.elapsed().as_millis());
+        }
+    };
     let given_back = |name: &str, most: Option<u64>| {
-        open(&made("one_grey.pdf"));
+        open_next(name);
         let begun = Instant::now();
         while most.is_some_and(|most| job::committed() > most) {
             // (Drawings told to stop go on for 0.7 s here after `one_wild_line`, in the middle of
@@ -988,7 +1003,7 @@ fn files_made_to_do_harm_child() {
                 println!("told: after {name}: {} MB kept after {} s, {} once the allocator was asked, {:?} in use", kept >> 20, begun.elapsed().as_secs(), job::committed() >> 20, used.map(|n| n >> 20));
                 if used.is_some_and(|used| most.is_some_and(|most| used < most)) {
                     let _ = tried(&file);
-                    open(&made("one_grey.pdf"));
+                    open_next(name);
                     std::thread::sleep(Duration::from_secs(5));
                     let again = job::committed();
                     println!("told: after {name}: {} MB kept after the same again", again >> 20);
@@ -997,7 +1012,6 @@ fn files_made_to_do_harm_child() {
                 }
                 std::thread::sleep(Duration::from_secs(4));
             }
-            let longest = Duration::from_secs(if cfg!(target_os = "macos") { 60 } else { 10 });
             assert!(begun.elapsed() < longest, "after {name}: {} MB kept", job::committed() >> 20);
             std::thread::sleep(Duration::from_millis(5));
         }

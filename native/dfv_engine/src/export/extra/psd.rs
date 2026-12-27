@@ -47,6 +47,10 @@ pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
 /// What the file says beside its pixels.
 fn resources(page: &Page) -> Result<Vec<u8>, Refusal> {
     let mut out = Vec::new();
+    // (A profile may have megabytes, and so may the details.)
+    let parts = [page.icc, page.meta.exif.as_deref(), page.meta.xmp.as_deref(), page.meta.iptc.as_deref()];
+    let all = parts.iter().flatten().map(|p| p.len() + 32).sum::<usize>();
+    crate::room::more(&mut out, all + 256).map_err(|_| Refusal::Words(Error::memory(crate::messages::NO_MEMORY_SAVE)))?;
     let mut put = |number: u16, data: &[u8]| {
         out.extend_from_slice(b"8BIM");
         out.extend_from_slice(&number.to_be_bytes());

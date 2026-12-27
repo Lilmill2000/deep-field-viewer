@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use dfv_engine::budget::ram_for_an_open;
 use dfv_engine::how::Count;
 use dfv_engine::raw_preview::RawPreview;
-use dfv_engine::{worker_count, Budget, Error, ErrorKind, Frame, How, Look, Store};
+use dfv_engine::{worker_count, Budget, Error, ErrorKind, Frame, How, Kind, Look, Store};
 
 use super::cache::{self, Stamp};
 use super::colour::Screen;
@@ -647,7 +647,7 @@ impl Opener {
             // The pictures replaced or skipped are read until their loaders
             // notice they have been told to stop; until then their memory isn't free.
             self.settle(token, Duration::from_secs(30));
-            self.wait_gone(token, 0, &|| token == self.token());
+            self.wait_gone(token, 0, &|| token == self.token(), &|| !real && fits(&path, page.page));
             if token != self.token() {
                 continue; // a newer picture has been asked for since: that one, then
             }
@@ -732,7 +732,7 @@ impl Opener {
     /// A picture that was refused memory, while what those before it held was about to
     /// come free, is asked for once more: `wait_gone` waits for all of that then.
     fn once_more(&self, token: u64, path: &std::path::Path, page: Page, real: bool, coming: Coming, e: Option<&Error>) -> bool {
-        if e.is_none_or(|e| e.kind != ErrorKind::Memory) || !self.came_since(coming) {
+        if !e.is_some_and(for_memory) || !self.came_since(coming) {
             return false;
         }
         let mut g = self.lock();
@@ -797,8 +797,10 @@ impl Opener {
     /// Wait until the pictures before have left the memory, where it is short for
     /// another like them or for `bytes` more, or the picture `token` was refused some;
     /// `GONE` at most in all that this picture waits, and no longer than it is `wanted`.
-    /// (P6-W5. With enough of it: no wait.)
-    fn wait_gone(&self, token: u64, bytes: u64, wanted: &dyn Fn() -> bool) {
+    /// (P6-W5. With enough of it: no wait.) Nor for a picture that `fits` in what is left:
+    /// asked only where there would be a wait. (Should it be refused some nevertheless, it is
+    /// asked for once more and waits then.)
+    fn wait_gone(&self, token: u64, bytes: u64, wanted: &dyn Fn() -> bool, fits: &dyn Fn() -> bool) {
         let begun = Instant::now();
         let (refused, mut waited) = {
             let g = self.lock();
@@ -818,7 +820,7 @@ impl Opener {
             };
             coming > 0 && waited.spent < GONE + GONE_SINCE && wanted() && (refused || short_for(coming.max(bytes)))
         };
-        if !wait() {
+        if !wait() || !refused && fits() {
             return;
         }
         // (Counted: a load may wait beside the next open.)
@@ -899,7 +901,7 @@ impl Opener {
         let result = std::panic::catch_unwind(|| -> Result<(Arc<Store>, Arc<Frame>, bool), Error> {
             // The picture on screen gives its memory back when this one replaces it.
             let held = if real { 0 } else { self.held.load(Ordering::Acquire) };
-            let budget = Budget { ram: ram_for_an_open().saturating_add(held), workers: store_workers() };
+            let budget = Budget { ram: spare().saturating_add(held), workers: store_workers() };
             let (store, preview) = match (!real).then(|| raw_preview(path, budget)).flatten() {
                 Some(store) => (store, true),
                 // (A picture too big for memory is held reduced: P4-13.)
@@ -960,7 +962,7 @@ impl Opener {
                 // And that one's opening is to have the little there is: this one is told to
                 // stop when it is there, or goes on when it isn't to be had.
                 self.wait_others(token, &wanted);
-                self.wait_gone(token, bytes, &wanted);
+                self.wait_gone(token, bytes, &wanted, &|| false);
             }
             let coming = self.coming(token);
             let t1 = Instant::now();
@@ -972,7 +974,7 @@ impl Opener {
                     store.load(&*frame)
                 }
             }));
-            if token != 0 && store.status().error().is_some_and(|e| e.kind == ErrorKind::Memory) && self.came_since(coming) {
+            if token != 0 && store.status().error().is_some_and(|e| for_memory(&e)) && self.came_since(coming) {
                 self.lock().refused = token;
             }
             let _ = times.set((trace::now(), t1.elapsed().as_secs_f64() * 1e3));
@@ -987,14 +989,51 @@ impl Opener {
     }
 }
 
-/// Whether memory is short for one more picture like one that holds `bytes`: it
-/// takes as much, and its reader at times twice that beside.
-pub fn short_for(bytes: u64) -> bool {
+/// The memory there is for more pictures.
+fn left() -> Option<u64> {
     let left = dfv_engine::sys::memory();
     // (Windows and macOS have no such limit; a job's is in `memory`.)
     #[cfg(target_os = "linux")]
     let left = left.into_iter().chain(dfv_engine::sys::addresses()).min();
-    left.is_some_and(|left| left / 4 < bytes)
+    left
+}
+
+/// Whether memory is short for one more picture like one that holds `bytes`: it
+/// takes as much, and its reader at times twice that beside.
+pub fn short_for(bytes: u64) -> bool {
+    left().is_some_and(|left| left / 4 < bytes)
+}
+
+/// Whether it was refused for want of memory: it may be had once there is more. (A reader
+/// that sees it beforehand, or knows how much it would have taken, says `TooBig`.)
+pub fn for_memory(e: &Error) -> bool {
+    matches!(e.kind, ErrorKind::Memory | ErrorKind::TooBig)
+}
+
+/// `ram_for_an_open`; in a test that says so, no more than its job leaves it.
+fn spare() -> u64 {
+    let ram = ram_for_an_open();
+    #[cfg(test)]
+    if super::memory_tests::FREE_TOO.load(Ordering::Relaxed) {
+        return left().map_or(ram, |left| ram.min(left));
+    }
+    ram
+}
+
+/// Whether page `page` of `path` can be shown with the memory that is left, by its size (a
+/// look at its header). No, when that isn't known without decoding it. The most any reader
+/// takes is some 20 bytes a pixel, but for a JPEG XL that is unpacked whole: 33 with an
+/// opacity (`unpacked_takes` in the engine's jxl/mod.rs).
+fn fits(path: &std::path::Path, page: u32) -> bool {
+    let budget = Budget { ram: 1 << 50, workers: 1 };
+    let looked = std::panic::catch_unwind(|| match Store::look_how(path, budget, How { page, ..How::default() }) {
+        Ok(Look::Opened(store)) if store.header().sizeless.is_none() => Some((store.header().width, store.header().height, store.header().kind)),
+        _ => None,
+    });
+    let Ok(Some((w, h, kind))) = looked else { return false };
+    let pixel = if kind == Kind::JpegXl { 40 } else { 24 };
+    // (Both: what can be had, and what is free, which the readers go by.)
+    w as u64 * h as u64 * pixel + (32 << 20) <= left().map_or(u64::MAX, |left| left.min(spare()))
 }
 
 /// A camera RAW's embedded JPEG opened as the picture (§12b), or None: not

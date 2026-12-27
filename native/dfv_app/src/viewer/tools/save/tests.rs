@@ -1342,18 +1342,21 @@ fn a_folder_that_vanishes() {
     let p = slow("vanishes");
     let sub = p.path("sub");
     std::fs::create_dir(&sub).unwrap();
-    p.export("sub/x.png", "png");
+    // (A PNG of it takes 20 ms on a fast PC, and is over before a tenth of it is seen.)
+    p.export("sub/x.jxl", "jxl");
     p.until("a tenth of it", |s| matches!(s.saver.state().progress, Progress::Percent(10..)));
+    let progress = p.state().progress;
+    assert!(matches!(progress, Progress::Percent(10..=99)), "the save is over already: {progress:?}");
     let gone = std::fs::remove_dir_all(&sub).is_ok();
     p.wait();
     if p.state().result {
-        assert!(sub.join("x.png").exists());
+        assert!(sub.join("x.jxl").exists());
         assert_eq!(std::fs::read_dir(&sub).unwrap().count(), 1);
     } else {
-        assert_eq!((p.line(), p.boxes().len()), (words::not_saved("x.png"), 1));
+        assert_eq!((p.line(), p.boxes().len()), (words::not_saved("x.jxl"), 1));
         assert!(!sub.exists() || std::fs::read_dir(&sub).unwrap().count() == 0);
     }
-    println!("the folder could be removed: {gone}; saved: {}", p.state().result);
+    println!("at {progress:?} the folder could be removed: {gone}; saved: {}", p.state().result);
     p.end();
 }
 

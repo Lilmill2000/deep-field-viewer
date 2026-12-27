@@ -20,7 +20,7 @@
 //! file is closed and then removed (`encode` deletes what it began).
 
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -35,6 +35,7 @@ use crate::export::geometry::View;
 use crate::export::progress::Told;
 use crate::export::target;
 use crate::export::Refusal;
+use crate::room::Buffered;
 use crate::text::round_half_even;
 
 /// `jpeg_parallel.MAX_SIDE`: libjpeg (and every reader) stops at 65,500.
@@ -205,7 +206,7 @@ pub fn exif_resolution(ppi: f64) -> Vec<u8> {
 
 /// `_file_header` for the native road: resolution (Exif; JFIF when `ppi` is
 /// 0), the profile, the two DQT segments, SOF0, the four DHT payloads, DRI,
-/// SOS. The only refusal is a profile of more than 255 chunks.
+/// SOS. Refused: a profile of more than 255 chunks, and one that there is no memory for.
 pub fn header(
     width: u32,
     height: u32,
@@ -226,6 +227,8 @@ pub fn header(
         if count > 255 {
             return Err(Error::value(ICC_TOO_BIG));
         }
+        // (With the other segments, so that it doesn't grow again.)
+        crate::room::more(&mut out, icc.len() + 18 * count + 2048).map_err(|_| Error::memory(crate::messages::NO_MEMORY_SAVE))?;
         for (n, chunk) in icc.chunks(ICC_CHUNK).enumerate() {
             let mut p = Vec::with_capacity(14 + chunk.len());
             p.extend_from_slice(b"ICC_PROFILE\0");
@@ -545,10 +548,16 @@ pub(super) fn write_from(
         return Err(Stop::Words(Error::value(ICC_TOO_BIG)));
     }
     let file = File::create(part).map_err(Stop::Io)?;
-    let mut sink = BufWriter::with_capacity(1 << 20, file);
+    let mut sink = match Buffered::new(1 << 20, file) {
+        Ok(sink) => sink,
+        Err(e) => {
+            target::remove(part);
+            return Err(Stop::Io(e));
+        }
+    };
     let result = encode(&mut sink, pixels, quality, hs, vs, icc, ppi, details, threads, cancel, times, told);
     // The handle is closed before the file is removed or replaced.
-    let closed = sink.into_inner().map(drop).map_err(|e| e.into_error());
+    let closed = if result.is_ok() { sink.done().map(drop) } else { Ok(drop(sink)) };
     match (result, closed) {
         (Ok(bytes), Ok(())) => Ok(bytes),
         (Err(stop), _) => {

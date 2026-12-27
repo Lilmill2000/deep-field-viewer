@@ -26,7 +26,7 @@ mod entropy;
 mod tests;
 
 use crate::cpu::{self, Level};
-use crate::{check_pixels, guard, Fail, ERR_DATA, NO_ROOM, OK};
+use crate::{check_pixels, guard, pool, zeroed, Fail, NoMemory, ERR_DATA, NO_ROOM, OK};
 use dct::Quant;
 use entropy::{code_block, Codes, Counter, Sink, Writer};
 use std::slice;
@@ -65,6 +65,25 @@ unsafe fn transform<const FAST: bool>(p: *const u8, stride: usize, q: &Quant, ou
     dct::block(p, stride, q, out)
 }
 
+/// The planes of one MCU row: padded, and the chroma made smaller.
+struct Planes {
+    y: Vec<u8>,
+    cb: Vec<u8>,
+    cr: Vec<u8>,
+    cb_small: Vec<u8>,
+    cr_small: Vec<u8>,
+}
+
+impl Planes {
+    fn new(s: &Strip) -> Result<Planes, NoMemory> {
+        let wp = s.width.div_ceil(8 * s.hs) * 8 * s.hs;
+        let full = wp * 8 * s.vs;
+        let colour = if s.bands == 3 { full } else { 0 };
+        let small = if s.hs > 1 || s.vs > 1 { wp / s.hs * 8 } else { 0 };
+        Ok(Planes { y: zeroed(full)?, cb: zeroed(colour)?, cr: zeroed(colour)?, cb_small: zeroed(small)?, cr_small: zeroed(small)? })
+    }
+}
+
 /// False if the sink ran out of room (what it holds is then of no use).
 ///
 /// # Safety
@@ -72,7 +91,7 @@ unsafe fn transform<const FAST: bool>(p: *const u8, stride: usize, q: &Quant, ou
 /// `stride` apart) and one of the shapes dfv_jpeg_strip lists; with FAST the
 /// CPU must have AVX2.
 #[inline(always)]
-unsafe fn encode_strip<S: Sink, const FAST: bool>(s: &Strip, quant: &[Quant; 2], sink: &mut S) -> bool {
+unsafe fn encode_strip<S: Sink, const FAST: bool>(s: &Strip, planes: Planes, quant: &[Quant; 2], sink: &mut S) -> bool {
     let (hs, vs) = (s.hs, s.vs);
     let (mcu_w, mcu_h) = (8 * hs, 8 * vs);
     let per_row = s.width.div_ceil(mcu_w);
@@ -84,11 +103,7 @@ unsafe fn encode_strip<S: Sink, const FAST: bool>(s: &Strip, quant: &[Quant; 2],
     let colour = s.bands == 3;
     let sub = hs > 1 || vs > 1;
 
-    let mut y = vec![0u8; wp * mcu_h];
-    let mut cb = vec![0u8; if colour { wp * mcu_h } else { 0 }]; // full size first
-    let mut cr = vec![0u8; if colour { wp * mcu_h } else { 0 }];
-    let mut cb_small = vec![0u8; if sub { cw * 8 } else { 0 }];
-    let mut cr_small = vec![0u8; if sub { cw * 8 } else { 0 }];
+    let Planes { mut y, mut cb, mut cr, mut cb_small, mut cr_small } = planes;
     let mut coef = [0i16; 64];
     let mut last_dc = [0i32; 3];
     let mut marker = s.first_marker;
@@ -203,8 +218,8 @@ unsafe fn encode_strip<S: Sink, const FAST: bool>(s: &Strip, quant: &[Quant; 2],
 /// As `encode_strip`; the CPU must have the features named here.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
-unsafe fn encode_strip_avx2<S: Sink>(s: &Strip, quant: &[Quant; 2], sink: &mut S) -> bool {
-    encode_strip::<S, true>(s, quant, sink)
+unsafe fn encode_strip_avx2<S: Sink>(s: &Strip, planes: Planes, quant: &[Quant; 2], sink: &mut S) -> bool {
+    encode_strip::<S, true>(s, planes, quant, sink)
 }
 
 /// May the AVX2 build of the encoder run at this CPU level? It is compiled
@@ -222,15 +237,16 @@ fn fast(level: Level) -> bool {
 
 /// # Safety
 /// As `encode_strip` (the CPU is looked at here).
-unsafe fn run<S: Sink>(s: &Strip, quant: &[Quant; 2], sink: &mut S, level: Level) -> bool {
+unsafe fn run<S: Sink>(s: &Strip, quant: &[Quant; 2], sink: &mut S, level: Level) -> Result<bool, NoMemory> {
+    let planes = Planes::new(s)?;
     #[cfg(not(target_arch = "x86_64"))]
     let _ = level;
     #[cfg(target_arch = "x86_64")]
     if fast(level) {
-        return encode_strip_avx2(s, quant, sink);
+        return Ok(encode_strip_avx2(s, planes, quant, sink));
     }
     let _ = level;
-    encode_strip::<S, false>(s, quant, sink)
+    Ok(encode_strip::<S, false>(s, planes, quant, sink))
 }
 
 /// The checks the two strip functions share.
@@ -302,7 +318,7 @@ unsafe fn strip_args(
 /// width * padded rows * bands * 7 + 4096 bytes always are enough); -2 for
 /// arguments that cannot be right; -4 when the Huffman tables lack a code
 /// that these pixels need (tables made for another picture, say), again with
-/// nothing of use in `out` and `written` 0 (see dfv_last_error).
+/// nothing of use in `out` and `written` 0 (see dfv_last_error); -5 without memory.
 ///
 /// # Safety
 /// The pointers must be valid for the sizes described.
@@ -343,7 +359,7 @@ pub unsafe extern "C" fn dfv_jpeg_strip(
             return Ok(NO_ROOM);
         }
         let mut writer = Writer::new(&codes, out, cap);
-        if !run(&strip, &quant, &mut writer, cpu::level()) {
+        if !run(&strip, &quant, &mut writer, cpu::level()).map_err(|_| pool::Stop::NoMemory)? {
             return Ok(NO_ROOM);
         }
         if writer.missing() {
@@ -362,7 +378,7 @@ pub unsafe extern "C" fn dfv_jpeg_strip(
 /// freq   4 x 256 counters (DC luma, AC luma, DC chroma, AC chroma by symbol)
 ///        that are added to
 ///
-/// Returns 0, or -2 for arguments that cannot be right.
+/// Returns 0, -2 for arguments that cannot be right, or -5 without memory.
 ///
 /// # Safety
 /// The pointers must be valid for the sizes described.
@@ -385,7 +401,7 @@ pub unsafe extern "C" fn dfv_jpeg_count(
             return Err(Fail::args("JPEG: the counters are NULL or not aligned for 64-bit numbers"));
         }
         let mut counter = Counter { freq: &mut *(freq as *mut [u64; 1024]) };
-        run(&strip, &quant, &mut counter, cpu::level());
+        run(&strip, &quant, &mut counter, cpu::level()).map_err(|_| pool::Stop::NoMemory)?;
         Ok(OK)
     })
 }

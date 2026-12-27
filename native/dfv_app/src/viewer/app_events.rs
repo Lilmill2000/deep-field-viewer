@@ -984,6 +984,10 @@ mod tests {
             a.regions.ask(token, &store, region::Span { x0: 0, y0: 0, x1: 8, y1: 8 }, win);
         });
         v.until("the region's end", |a| a.regions.failed.is_some());
+        v.app(|a| assert!(a.regions.cant() && !a.regions.short && a.chrome.texts.msg != words::NOT_SHARP));
+        // Refused for want of memory: the user is told (P6-L10).
+        v.app(|a| a.regions.refused(dfv_engine::Error::memory("no memory"), win));
+        v.until("the words", |a| a.regions.short && a.chrome.texts.msg == words::NOT_SHARP);
         // A preview kept from last time, while its picture is being opened.
         let (file, yellow) = (dir.join("2.tif"), [220, 200, 20]);
         let kept = previews::cache_path(&file).unwrap();

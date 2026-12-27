@@ -440,6 +440,8 @@ pub fn preview_ready(what: &str) -> String {
 
 /// In front of what is said of an animation's preview.
 pub const FIRST_OF_FILM: &str = "This is the first frame, by itself; the saved file has all of them.  ";
+/// Behind the size told there, which is that of what is shown.
+pub const SIZE_OF_FILM: &str = "the size of the file with all the frames is known only once it is saved.";
 /// The same where a still picture is shown that is none of the frames.
 pub const STILL_OF_FILM: &str = "This is the still picture beside the animation; the saved file has the animation's frames instead.  ";
 

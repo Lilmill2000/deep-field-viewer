@@ -20,6 +20,8 @@
 //! just stops there, so trailing bytes or a cut last box keep the profile.
 //! (AVIF is Python's libavif's to read, which takes an only `meta` that runs
 //! to the end of the file: [`Heif::parse_avif`].)
+//! Unlike there, a second `ftyp` ends the file: what follows is another one, a
+//! film mostly; and Samsung's trailer isn't damage.
 //! A `meta` that is cut short is always Bad. Whatever was wrong or unusual
 //! outside `meta` is kept in [`Heif::outside_meta`].
 //!
@@ -39,6 +41,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 
+use crate::error::Error;
 use crate::messages;
 use crate::room::had;
 
@@ -398,6 +401,11 @@ impl<'a> Heif<'a> {
                 }
                 break;
             };
+            if kind == *b"ftyp" && meta.is_some() {
+                // Another file behind this one: the film of a phone's picture that moves.
+                // Its boxes, and what follows them, aren't this file's (P6-L10).
+                break;
+            }
             if size < head as u64 || size > (end - at) as u64 {
                 let e = Bad(format!("box '{}' at byte {at} runs past its parent", name(&kind)));
                 if meta.is_none() || kind == *b"meta" {
@@ -414,6 +422,10 @@ impl<'a> Heif<'a> {
             at += size;
         }
         let Some(meta) = meta else { return bad("the file has no 'meta' box") };
+        if data.ends_with(b"SEFT") {
+            // (Samsung's trailer, which is no box: nothing is damaged.)
+            outside = None;
+        }
         if metas > 1 && outside.is_none() {
             outside = Some(Bad(format!("the file has {metas} 'meta' boxes; the last is read")));
         }
@@ -1148,17 +1160,28 @@ pub struct StillAv1<'a> {
     pub xmp: usize,
 }
 
-/// The file up to the frame. None when the file would pass 4 GB.
-pub fn still_av1(p: &StillAv1) -> Option<Vec<u8>> {
-    fn boxed(kind: &FourCc, parts: &[&[u8]]) -> Vec<u8> {
+/// The file up to the frame. None when the file would pass 4 GB. (The profile, which
+/// may have megabytes, is in it: refused when there is no memory for that.)
+pub fn still_av1(p: &StillAv1) -> Result<Option<Vec<u8>>, Error> {
+    let refused = std::cell::Cell::new(None);
+    // One after the other; nothing when there is no room, and what comes of it isn't used.
+    let joined = |parts: &[&[u8]]| -> Vec<u8> {
+        let mut out = Vec::new();
+        match crate::room::more(&mut out, parts.iter().map(|p| p.len()).sum()) {
+            Ok(()) => parts.iter().for_each(|p| out.extend_from_slice(p)),
+            Err(e) => refused.set(Some(e)),
+        }
+        out
+    };
+    let boxed = |kind: &FourCc, parts: &[&[u8]]| -> Vec<u8> {
         let size = 8 + parts.iter().map(|p| p.len()).sum::<usize>();
-        [&(size as u32).to_be_bytes(), &kind[..]].iter().chain(parts).copied().collect::<Vec<_>>().concat()
-    }
+        joined(&[&[&(size as u32).to_be_bytes(), &kind[..]], parts].concat())
+    };
     // (Version and flags first.)
-    fn full(kind: &FourCc, version: u8, flags: u8, parts: &[&[u8]]) -> Vec<u8> {
+    let full = |kind: &FourCc, version: u8, flags: u8, parts: &[&[u8]]| -> Vec<u8> {
         let head = [version, 0, 0, flags];
         boxed(kind, &[&[&head[..]], parts].concat())
-    }
+    };
     let colour = match p.icc {
         Some(icc) => boxed(b"colr", &[b"rICC", icc]),
         None => {
@@ -1244,9 +1267,12 @@ pub fn still_av1(p: &StillAv1) -> Option<Vec<u8>> {
     let data = p.frame.len() + p.exif + p.xmp + p.opacity.map_or(0, <[u8]>::len);
     let start = boxed(b"ftyp", &[b"avif", &[0; 4], b"mif1", b"avif", b"miaf"]);
     let at = start.len() + meta(0).len() + 8;
-    u32::try_from(at as u64 + data as u64).ok()?;
+    if u32::try_from(at as u64 + data as u64).is_err() {
+        return Ok(None);
+    }
     let data = ((8 + data) as u32).to_be_bytes();
-    Some([start, meta(at as u32), data.to_vec(), b"mdat".to_vec()].concat())
+    let head = joined(&[&start, &meta(at as u32), &data, b"mdat"]);
+    refused.take().map_or(Ok(Some(head)), Err)
 }
 
 impl Heif<'_> {

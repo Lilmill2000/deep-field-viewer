@@ -255,7 +255,7 @@ fn make(win: Win, order: Order, shared: &Arc<Shared>) -> End {
         )
     } else {
         let colour = converted.then_some(&*saved.colour);
-        describe(&choice, size, piece.map(|_| (seen, whole)), &saved, &off, colour)
+        describe(&choice, size, piece.map(|_| (seen, whole)), film, &saved, &off, colour)
     };
     let text = if film { of_film.to_string() + &text } else { text };
     stop(cancel)?;
@@ -265,20 +265,24 @@ fn make(win: Win, order: Order, shared: &Arc<Shared>) -> End {
 /// The words below the views (`describe_preview`): how large the file is, or of a
 /// `piece` (its size, and the bytes that the whole file will have) both; how far
 /// its pixels are from those before, and what of the picture they don't have; and
-/// `colour` when that was changed too.
-pub(super) fn describe(choice: &Choice, size: (u32, u32), piece: Option<((u32, u32), f64)>, saved: &Saved, off: &Off, colour: Option<&str>) -> String {
+/// `colour` when that was changed too. Of a `film` it is one picture of many.
+pub(super) fn describe(choice: &Choice, size: (u32, u32), piece: Option<((u32, u32), f64)>, film: bool, saved: &Saved, off: &Off, colour: Option<&str>) -> String {
     let (bytes, seconds) = (words::bytes(saved.bytes as f64), saved.seconds);
     let (export, itself) = (words::pixels(size.0, size.1), saved.phases.road == Road::AsItIs);
     let mut lines = vec![match piece {
         None => {
             let took = if seconds < 1.0 { format!("{:.0} ms", seconds * 1000.0) } else { format!("{seconds:.1} s") };
-            format!("Saved file: {bytes} for {export} (encoded in {took}).")
+            match film {
+                true => format!("It takes {bytes} for {export} (encoded in {took}); {}", words::SIZE_OF_FILM),
+                false => format!("Saved file: {bytes} for {export} (encoded in {took})."),
+            }
         }
         Some(((w, h), whole)) => format!(
             "The export is {export}, too big to preview whole: this is a {} piece of it, around the middle of the view. {}",
             words::pixels(w, h),
             match itself {
                 true => format!("The whole file takes {bytes}."),
+                false if film => format!("{bytes} for the piece, so about {} for all of this one; {}", words::bytes(whole), words::SIZE_OF_FILM),
                 false => format!("{bytes} for the piece, so about {} for the whole file.", words::bytes(whole)),
             }
         ),

@@ -35,6 +35,9 @@ pub(in crate::viewer) use ctrl;
 /// The canvas without a picture (597).
 pub const EMPTY_CANVAS: &str = concat!("Open an image (", ctrl!(), "+O), or drop one here");
 
+/// A picture held smaller than it is, whose part on screen there is no memory to read again.
+pub const NOT_SHARP: &str = "There isn't enough free memory to show this part in full detail. Close other programs, then move or zoom the picture";
+
 /// `VIEW_HINT` (52-53).
 pub const VIEW_HINT: &str = concat!("Scroll to zoom  \u{b7}  drag to pan  \u{b7}  double-click for 100% / fit  \u{b7}  F fit, 1 = 100%  \u{b7}  C crop tool  \u{b7}  ", ctrl!(), "+S save as another format  \u{b7}  PgUp / PgDn other images");
 

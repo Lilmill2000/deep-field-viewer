@@ -301,6 +301,15 @@ pub fn read_wic(data: &[u8], budget: Budget) -> Read {
     Ok(got)
 }
 
+/// Where the pointer of `width` x `height` pixels in the file points: the largest, which is
+/// the one that is opened. (Kept from then on: at a save its file may be gone, P6-L10.)
+pub fn spot(data: &[u8], width: u32, height: u32) -> Option<[u16; 2]> {
+    let side = |v: u8| if v == 0 { 256 } else { v as u32 };
+    let count = le16(data.get(..6)?, 4) as usize;
+    let entry = data[6..].chunks_exact(16).take(count).find(|e| [side(e[0]), side(e[1])] == [width, height])?;
+    Some([le16(entry, 4) as u16, le16(entry, 6) as u16])
+}
+
 /// The file's extension, lower case, without its dot.
 fn extension(path: &Path) -> String {
     path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
