@@ -394,8 +394,21 @@ mod tests {
     use std::time::Instant;
 
     /// Nothing is written to what is asked for, so an optimizer may leave the asking out and say yes.
+    /// (In a process of its own: a large request that is refused while a decoder is at work stops
+    /// all work there is, also that of the tests beside it. So on three of GitHub's Linux machines.)
     #[test]
     fn what_no_pc_has_is_not_to_be_had() {
+        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut run, 0x0800_0000); // CREATE_NO_WINDOW
+        let out = run.args(["--exact", "--ignored", "room::tests::asked_for_what_no_pc_has"]).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains(" 1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    #[ignore = "may stop all work: what_no_pc_has_is_not_to_be_had runs it"]
+    fn asked_for_what_no_pc_has() {
         assert!(!to_be_had(std::hint::black_box(isize::MAX as u128)));
         assert!(to_be_had(1 << 20));
     }
