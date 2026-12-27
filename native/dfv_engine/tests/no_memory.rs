@@ -594,7 +594,8 @@ fn child() {
         // (The first time some tables are made that stay.)
         let want = run(case, &out);
         let mut plain: Option<Made> = None;
-        if case.file.extension().is_some_and(|e| e == "heic") && want.is_err() && case.name.contains(" large ") && !dfv_engine::small::hevc_decoder::ready() {
+        // (macOS always has one of its own, which `hevc_decoder` doesn't speak of.)
+        if case.file.extension().is_some_and(|e| e == "heic") && want.is_err() && case.name.contains(" large ") && !cfg!(target_os = "macos") && !dfv_engine::small::hevc_decoder::ready() {
             println!("{}: nobody here decodes it: skipped", case.name);
             continue;
         }

@@ -4,10 +4,10 @@
 //!
 //! Only the newest picture asked for is opened. A request bumps the token
 //! and replaces the one waiting (`want`); the opener thread (`dfv-open`,
-//! started when none is running) takes the newest, waits (up to 30 s) until
-//! every store told to stop has stopped (`settle`: their memory is back
-//! before the next is budgeted), skips it if a newer one has been asked for,
-//! opens it (`Store::open` with `ram_for_an_open()` plus what the picture on
+//! started when none is running) takes the newest, waits until every store told
+//! to stop has stopped (`settle`: their memory is back before the next is
+//! budgeted; for one whose reader can't be stopped it waits only where memory
+//! is short), skips it if a newer one has been asked for, opens it (`Store::open` with `ram_for_an_open()` plus what the picture on
 //! screen holds, which it gives back when replaced) and starts its load on a
 //! thread of its own (`dfv-load`), then hands it to the window and waits (up
 //! to 10 s) until the window has taken it before opening the next. A store
@@ -123,6 +123,35 @@ pub fn sensor(path: &std::path::Path, shown: (u32, u32)) -> Sensor {
     }
 }
 
+/// A picture waits so long at most for the memory of those before it, all its waits
+/// together: `Opener::wait_gone`.
+const GONE: Duration = Duration::from_secs(3);
+/// And so much more for what is let go of after that (the levels given back, say).
+const GONE_SINCE: Duration = Duration::from_millis(500);
+
+/// What a picture has waited for memory.
+#[derive(Clone, Copy, Default)]
+struct Waited {
+    token: u64,
+    spent: Duration,
+    /// Once that was `GONE`: what had been let go of till then (`Inner::left`) and
+    /// isn't gone is not expected any more.
+    over: Option<u64>,
+}
+
+/// A store told to stop has so long to do so before the next picture is opened beside it.
+const STOPS: Duration = Duration::from_millis(300);
+/// And no more than so many run on like that: they take the processor from it.
+const DEAF: usize = 3;
+
+/// A store told to stop whose load runs on.
+struct Retiring {
+    store: Arc<Store>,
+    since: Instant,
+    /// Another was opened meanwhile (`settle`).
+    passed: bool,
+}
+
 /// A store being loaded, and when its load ended.
 pub struct Loading {
     pub store: Arc<Store>,
@@ -187,10 +216,12 @@ struct Inner {
     /// The real decode under way: told to stop as soon as anything else is asked for.
     real: Option<Arc<Store>>,
     running: bool,
-    retiring: Vec<Arc<Store>>,
-    /// Large things let go, with their bytes (`leaves`); how many there ever were.
-    leaving: Vec<(Weak<()>, u64)>,
+    retiring: Vec<Retiring>,
+    /// Large things let go, with their bytes and number (`leaves`); how many there ever were.
+    leaving: Vec<(Weak<()>, u64, u64)>,
     left: u64,
+    /// Of the newest picture that had to.
+    waited: Waited,
     /// The picture whose load was refused memory while some was about to come free.
     refused: u64,
     /// The pictures opened, and loaded, once more for that.
@@ -323,6 +354,7 @@ impl Opener {
         let mut g = self.lock();
         g.wanted = None;
         g.stop_real();
+        self.changed.notify_all();
         token
     }
 
@@ -496,9 +528,11 @@ impl Opener {
     pub fn retire(&self, store: &Arc<Store>) {
         store.status().cancel();
         let mut g = self.lock();
-        if !store.status().done() && !g.retiring.iter().any(|s| Arc::ptr_eq(s, store)) {
-            g.retiring.push(store.clone());
+        if !store.status().done() && !g.retiring.iter().any(|r| Arc::ptr_eq(&r.store, store)) {
+            g.retiring.push(Retiring { store: store.clone(), since: Instant::now(), passed: false });
         }
+        // (Its load may be waiting.)
+        self.changed.notify_all();
     }
 
     /// Something large that is let go, but may be in use for a moment yet (a
@@ -508,21 +542,24 @@ impl Opener {
         let mut g = self.lock();
         g.leaving.retain(|l| l.0.strong_count() > 0);
         if bytes > 0 {
-            g.leaving.push((gone, bytes));
             g.left += 1;
+            let number = g.left;
+            g.leaving.push((gone, bytes, number));
         }
     }
 
-    fn coming(&self) -> Coming {
+    /// (Without what the picture `token` has waited for in vain.)
+    fn coming(&self, token: u64) -> Coming {
         let mut g = self.lock();
         g.leaving.retain(|l| l.0.strong_count() > 0);
-        (g.leaving.iter().map(|l| l.1).sum(), g.left)
+        let over = Some(g.waited).filter(|w| w.token == token).and_then(|w| w.over).unwrap_or(0);
+        (g.leaving.iter().filter(|l| l.2 > over).map(|l| l.1).sum(), g.left)
     }
 
     /// Whether memory has come free since `then`, or is about to: what was refused in
     /// between may be had now.
     fn came_since(&self, then: Coming) -> bool {
-        then.0 > 0 || self.coming().1 != then.1
+        then.0 > 0 || self.coming(0).1 != then.1
     }
 
     /// The memory the picture on screen holds (given back when it is replaced).
@@ -575,7 +612,7 @@ impl Opener {
             most: g.stats.most,
             problems: g.stats.problems.clone(),
             running: g.running,
-            retiring: g.retiring.iter().filter(|s| !s.status().done()).count(),
+            retiring: g.retiring.iter().filter(|r| !r.store.status().done()).count(),
             hold: g.hold,
             hold_raw: g.hold_raw,
             wanted: g.wanted.is_some(),
@@ -595,6 +632,7 @@ impl Opener {
                     }
                     None => {
                         g.running = false;
+                        self.changed.notify_all();
                         return;
                     }
                 }
@@ -608,15 +646,15 @@ impl Opener {
             let page = if let Want::Picture(page) = what { page } else { Page::default() };
             // The pictures replaced or skipped are read until their loaders
             // notice they have been told to stop; until then their memory isn't free.
-            self.settle(Duration::from_secs(30));
-            self.wait_gone(token, 0);
+            self.settle(token, Duration::from_secs(30));
+            self.wait_gone(token, 0, &|| token == self.token());
             if token != self.token() {
                 continue; // a newer picture has been asked for since: that one, then
             }
             let decode_started = trace::now();
             let t0 = Instant::now();
             let stamp = cache::stamp(&path);
-            let coming = self.coming();
+            let coming = self.coming(token);
             let result = self.open_one(&path, page.page, real);
             if self.once_more(token, &path, page, real, coming, result.as_ref().err()) {
                 continue;
@@ -686,7 +724,7 @@ impl Opener {
             if ok {
                 // Until the window has put it on screen (and told the one it
                 // replaces to stop), or let it go, the next can't be budgeted.
-                self.wait_taken(Duration::from_secs(10));
+                self.wait_taken(Duration::from_secs(10), &|| true);
             }
         }
     }
@@ -728,11 +766,26 @@ impl Opener {
     }
 
     /// Wait until the window has put the last picture handed over on screen, or let
-    /// it go; `limit` at most.
-    fn wait_taken(&self, limit: Duration) {
+    /// it go; `limit` at most, and as long as it is `wanted`, whose change is told
+    /// (`changed`).
+    fn wait_taken(&self, limit: Duration, wanted: &dyn Fn() -> bool) {
         let end = Instant::now() + limit;
         let mut g = self.lock();
-        while !g.taken {
+        while !g.taken && wanted() {
+            let now = Instant::now();
+            if now >= end {
+                return;
+            }
+            g = self.changed.wait_timeout(g, end - now).unwrap_or_else(|p| p.into_inner()).0;
+        }
+    }
+
+    /// Wait while another picture than `token` is being opened; `GONE` at most, and as
+    /// long as this one is `wanted`.
+    fn wait_others(&self, token: u64, wanted: &dyn Fn() -> bool) {
+        let end = Instant::now() + GONE;
+        let mut g = self.lock();
+        while token != self.token() && g.running && wanted() {
             let now = Instant::now();
             if now >= end {
                 return;
@@ -743,16 +796,27 @@ impl Opener {
 
     /// Wait until the pictures before have left the memory, where it is short for
     /// another like them or for `bytes` more, or the picture `token` was refused some;
-    /// 3 s at most, and no longer than it is wanted. (P6-W5. With enough of it: no wait.)
-    fn wait_gone(&self, token: u64, bytes: u64) {
-        let end = Instant::now() + Duration::from_secs(3);
-        let refused = {
+    /// `GONE` at most in all that this picture waits, and no longer than it is `wanted`.
+    /// (P6-W5. With enough of it: no wait.)
+    fn wait_gone(&self, token: u64, bytes: u64, wanted: &dyn Fn() -> bool) {
+        let begun = Instant::now();
+        let (refused, mut waited) = {
             let g = self.lock();
-            g.opened_again == token || g.loaded_again == token
+            let before = Some(g.waited).filter(|w| w.token == token);
+            (g.opened_again == token || g.loaded_again == token, before.unwrap_or(Waited { token, ..Waited::default() }))
         };
-        let wait = || {
-            let coming = self.coming().0;
-            coming > 0 && token == self.token() && (refused || short_for(coming.max(bytes))) && Instant::now() < end
+        let before = waited.spent;
+        let mut wait = || {
+            waited.spent = before + begun.elapsed();
+            let coming: u64 = {
+                let mut g = self.lock();
+                g.leaving.retain(|l| l.0.strong_count() > 0);
+                if waited.spent >= GONE && !g.leaving.is_empty() {
+                    waited.over.get_or_insert(g.left);
+                }
+                g.leaving.iter().filter(|l| waited.over.is_none_or(|over| l.2 > over)).map(|l| l.1).sum()
+            };
+            coming > 0 && waited.spent < GONE + GONE_SINCE && wanted() && (refused || short_for(coming.max(bytes)))
         };
         if !wait() {
             return;
@@ -763,23 +827,37 @@ impl Opener {
             std::thread::sleep(Duration::from_millis(2));
         }
         previews::LET_GO.fetch_sub(1, Ordering::AcqRel);
+        let mut g = self.lock();
+        if token >= g.waited.token {
+            g.waited = waited;
+        }
     }
 
-    /// Wait until every store told to stop has stopped, `limit` at most.
-    fn settle(&self, limit: Duration) {
+    /// Wait until every store told to stop has stopped, `limit` at most. Not every reader
+    /// can be (ImageIO takes up to 10 s for a large HEIC on a slow Mac): after `STOPS` the
+    /// picture `token` is opened beside it, unless memory is short for that or it was refused some.
+    fn settle(&self, token: u64, limit: Duration) {
         let end = Instant::now() + limit;
         loop {
-            let first = {
+            let (first, now) = {
                 let mut g = self.lock();
-                g.retiring.retain(|s| !s.status().done());
-                g.retiring.first().cloned()
+                g.retiring.retain(|r| !r.store.status().done());
+                if g.retiring.is_empty() {
+                    return;
+                }
+                let now = Instant::now();
+                let held = g.retiring.iter().map(|r| cache::bytes_of(r.store.header(), 0)).sum();
+                let deaf = g.retiring.iter().all(|r| now >= r.since + STOPS);
+                if deaf && g.opened_again != token && g.loaded_again != token && g.retiring.len() <= DEAF && !short_for(held) {
+                    g.retiring.iter_mut().for_each(|r| r.passed = true);
+                    return;
+                }
+                (g.retiring[0].store.clone(), now)
             };
-            let now = Instant::now();
-            let Some(first) = first else { return };
             if now >= end {
                 return;
             }
-            first.status().wait_timeout((end - now).min(Duration::from_secs(1)));
+            first.status().wait_timeout((end - now).min(Duration::from_millis(50)));
         }
     }
 
@@ -798,13 +876,15 @@ impl Opener {
             g.stats.reals += u64::from(real);
             g.stats.at_once += 1;
             g.stats.most = g.stats.most.max(g.stats.at_once);
-            // Nothing told to stop may still be loading when the next picture is budgeted.
+            // Nothing told to stop may still be loading when the next picture is budgeted,
+            // but for what `settle` let run on.
             let still: Vec<String> = g
                 .stats
                 .stores
                 .iter()
                 .filter_map(Weak::upgrade)
                 .filter(|s| s.status().cancelled() && !s.status().done())
+                .filter(|s| !g.retiring.iter().any(|r| r.passed && Arc::ptr_eq(&r.store, s)))
                 .map(|s| super::base_name(&s.header().path))
                 .collect();
             if !still.is_empty() {
@@ -874,10 +954,15 @@ impl Opener {
             let bytes = frame.stride() as u64 * frame.height() as u64;
             if token != 0 && self.held.load(Ordering::Acquire) > 0 && short_for(bytes) {
                 // The picture it replaces is to be gone before this one's reader takes its share.
-                self.wait_taken(Duration::from_secs(1));
-                self.wait_gone(token, bytes);
+                // (When another is asked for, `taken` may already speak of that one.)
+                let wanted = || !store.status().cancelled();
+                self.wait_taken(Duration::from_secs(1), &|| wanted() && token == self.token());
+                // And that one's opening is to have the little there is: this one is told to
+                // stop when it is there, or goes on when it isn't to be had.
+                self.wait_others(token, &wanted);
+                self.wait_gone(token, bytes, &wanted);
             }
-            let coming = self.coming();
+            let coming = self.coming(token);
             let t1 = Instant::now();
             // The outcome is in `store.status()` (error, warning, bands).
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

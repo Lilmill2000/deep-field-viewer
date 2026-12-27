@@ -188,15 +188,20 @@ fn child_that_waits() {
         "opened again" => (300, 100, "16.webp", 2),
         // It never goes, and another picture is asked for meanwhile: that one alone is opened.
         "given up" => (300, 60, "07.bmp", 1),
+        // It never goes, and no other is asked for: one box, after one wait in all, whoever
+        // of the opening and the load finds no memory; no second go, as nothing came.
+        "passed, for good" => (300, 60, "08.jxl", 1),
+        "replaced, for good" => (300, 70, "08.jxl", 1),
         _ => unreachable!(),
     };
-    let before_last = !["replaced", "loaded again"].contains(&case);
+    let before_last = !["replaced", "loaded again", "replaced, for good"].contains(&case);
+    let never = case == "given up" || case.ends_with("for good");
     let i = (0..PICTURES.len()).find(|&i| name(i) == next).unwrap();
     let job = job::Job::of_this_process();
     assert!(dfv_engine::sys::guard());
     let v = Viewer::open(Some(dir.join(name(0))), (900, 641));
     v.until_shown(&name(0));
-    let frame = Arc::new(slow_to_go(before, Duration::from_millis(if case == "given up" { 60_000 } else { 400 })));
+    let frame = Arc::new(slow_to_go(before, Duration::from_millis(if never { 60_000 } else { 400 })));
     let gone = frame.gone();
     v.app(|a| {
         let bytes = (before as u64) << 20;
@@ -225,14 +230,30 @@ fn child_that_waits() {
     let asked = v.win.seen(|s| std::mem::take(&mut s.asked));
     let here = v.app(|a| super::base_name(&a.picture.as_ref().unwrap().store.header().path));
     let opens = v.app(|a| a.opener.counts().opens) - opens;
+    let took = asked_at.elapsed();
     println!();
-    println!("viewer: {case}: {here} after {} ms, {opens} opened, {asked:?}", asked_at.elapsed().as_millis());
+    println!("viewer: {case}: {here} after {} ms, {opens} opened, {asked:?}", took.as_millis());
+    if case.ends_with("for good") {
+        let took = took.as_secs_f64();
+        // (On Linux JPEG XL's reader makes do with what is left.)
+        let one_box = matches!(&asked[..], [Ask::Message { text, .. }] if text.contains("memory"));
+        assert!(one_box || !cfg!(windows) && asked.is_empty(), "{case}: {asked:?}");
+        // (Each had its own 3 s before: 6 and 9 s.)
+        assert!(cfg!(not(windows)) || opens == opened && took > 2.5, "{case}: opened {opens} times, {took:.1} s");
+        // (On Linux a reader that has used the last byte, what is held back too, waits two
+        // seconds each time it asks for more, `spare::instead`: a load that ends so took 6.)
+        assert!(took < if cfg!(windows) { 5.0 } else { 14.0 }, "{case}: the box after {took:.1} s");
+        // (Its frame isn't waited for.)
+        std::process::exit(0);
+    }
     let sees = v.colour_at(450, 320);
     assert!(asked.is_empty() && here == next, "{case}: {here}, {asked:?}");
     assert!(sees.iter().zip(colour(i)).all(|(a, b)| a.abs_diff(b) <= 6), "{sees:?}");
     // (What a reader takes before it is refused, and whether what is left looks like little, is
     // another matter on each system: elsewhere the first go may do.)
-    assert!(opens == opened || !cfg!(windows) && opens == 1, "{case}: opened {opens} times, not {opened}");
+    // (Nor on a PC so busy that the memory was there before the first go asked for it.)
+    let first_go = opens == 1 && (!cfg!(windows) || took >= Duration::from_millis(500));
+    assert!(opens == opened || first_go, "{case}: opened {opens} times, not {opened}");
     if case == "given up" {
         assert!(gone.strong_count() > 0, "it was waited for to the end");
     } else {
@@ -248,7 +269,7 @@ fn child_that_waits() {
 fn memory_about_to_come_free_is_waited_for() {
     let dir = std::env::temp_dir().join(format!("dfv-viewer-leaves-{}", std::process::id()));
     make(&dir);
-    for case in ["passed", "replaced", "loaded again", "opened again", "given up"] {
+    for case in ["passed", "replaced", "loaded again", "opened again", "given up", "passed, for good", "replaced, for good"] {
         let mut run = Command::new(std::env::current_exe().unwrap());
         run.args(["--exact", "viewer::memory_tests::child_that_waits", "--nocapture", "--test-threads=1"]).env(LEAVES, format!("{case}|{}", dir.display()));
         let Some(out) = job::limited(&mut run, case) else { continue };
@@ -257,6 +278,188 @@ fn memory_about_to_come_free_is_waited_for() {
         println!("{}", said.lines().find(|l| l.starts_with("viewer: ")).unwrap());
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// "case|dir", of a child of `one_told_to_stop_holds_up_no_other`.
+const STOPPED: &str = "DFV_TEST_VIEWER_STOPPED";
+
+/// Runs only when a parent asks for it.
+#[test]
+fn child_that_pages_on() {
+    let Ok(told) = std::env::var(STOPPED) else { return };
+    let (case, dir) = told.split_once('|').unwrap();
+    let dir = PathBuf::from(dir);
+    let job = job::Job::of_this_process();
+    assert!(dfv_engine::sys::guard());
+    if case == "read ahead" {
+        return read_ahead_leaves_too(&dir, &job);
+    }
+    let v = Viewer::open(Some(dir.join(name(0))), (900, 641));
+    v.until_shown(&name(0));
+    let on_screen = |i: usize| {
+        v.until("the picture", |a| a.pending_path.is_none() && a.picture.as_ref().is_some_and(|p| super::base_name(&p.store.header().path) == name(i)));
+    };
+    // (A reader that hears nothing for so long.)
+    let deaf = if case.starts_with("deaf") { 1500 } else { 100 };
+    // The first is 69 MB: there is room for it, and little for another like it. And one
+    // that can be opened then, but not read.
+    let (one, left) = if case == "refused" { (8, 100) } else { (10, 200) };
+    if case != "deaf" {
+        job.set(Some(job::committed() + (left << 20)));
+    }
+    v.app(|a| a.opener.set_linger(deaf, 0));
+    v.app(|a| a.open_path(dir.join(name(one)), Trigger::Open));
+    on_screen(one);
+    let first = v.app(|a| a.picture.as_ref().unwrap().store.clone());
+    v.app(|a| a.opener.set_linger(0, 0));
+    // Asked for before that one's load begins, which then has no word of having been taken.
+    v.app(|a| a.opener.set_hold(case == "refused"));
+    v.app(|a| a.open_path(dir.join(name(7)), Trigger::Open));
+    if case == "refused" {
+        // What comes of the first while the second is on its way: no box.
+        v.until("its end", |_| first.status().done());
+        assert!(first.status().error().is_some_and(|e| e.kind == dfv_engine::ErrorKind::Memory) || !cfg!(windows));
+        v.win.run(Duration::from_millis(100), || false);
+        v.app(|a| a.opener.set_hold(false));
+    }
+    on_screen(7);
+    // (A small one, which no PC takes long to read, and which fits.)
+    let third = 0;
+    let asked_at = std::time::Instant::now();
+    v.app(|a| a.open_path(dir.join(name(third)), Trigger::Open));
+    v.until_shown(&name(third));
+    let took = asked_at.elapsed().as_millis();
+    let (done, problems) = (first.status().done(), v.app(|a| a.opener.counts().problems));
+    println!();
+    println!("viewer: {case}: the next but one after {took} ms, the first has ended: {done}");
+    assert!(problems.is_empty() && v.win.seen(|s| s.asked.is_empty()), "{problems:?}");
+    match case {
+        // Its load waited a second for a word that had passed.
+        "waits" | "refused" => assert!(took < 600, "{took} ms"),
+        // Nobody can stop it: the next is opened beside it.
+        "deaf" => assert!(!done && took < 1000, "{took} ms"),
+        // But where memory is short its own is waited for.
+        _ => assert!(done || !cfg!(windows)),
+    }
+    drop(first);
+    v.until("its end", |a| a.opener.counts().retiring == 0);
+    job.set(None);
+    drop(v);
+}
+
+/// The picture asked for is the one being read ahead: 138 MB, of which its reader has what
+/// its opening took. That is told to stop and lets go 0.4 s later.
+fn read_ahead_leaves_too(dir: &Path, job: &job::Job) {
+    // (Linux' limit is on addresses, of which glibc takes 64 MB for each thread that asks: how
+    // much is left beside what is read ahead can't be set there. The code is the same.)
+    if !cfg!(windows) {
+        return println!("\nviewer: read ahead: only on Windows is the limit fine enough: skipped");
+    }
+    // (What is read ahead at all goes by the PC's own memory.)
+    if super::cache::weak_pc() || dfv_engine::budget::available_ram() < 3 << 30 {
+        return println!("\nviewer: read ahead: too little memory here for that: skipped");
+    }
+    let v = Viewer::open_ahead(dir.join(name(0)), (900, 641));
+    v.until_shown(&name(0));
+    v.app(|a| a.cache.set_delay(400));
+    let before = job::committed();
+    v.app(|a| a.open_path(dir.join(name(12)), Trigger::Open));
+    v.until_shown(&name(12));
+    v.until("reading ahead", |a| a.cache.report().inflight.is_some_and(|f| f.0.ends_with(&name(13))));
+    let holds = job::committed().saturating_sub(before) >> 20;
+    // (Too little beside that, enough once it is gone.)
+    job.set(Some(job::committed() + (80 << 20)));
+    v.app(|a| a.open_path(dir.join(name(13)), Trigger::Open));
+    v.app(|a| a.cache.set_delay(0));
+    v.until("the answer", |a| a.pending_path.is_none() && a.loaded.is_some() && a.pending_boxes.is_empty() && a.late_boxes.is_empty());
+    let asked = v.win.seen(|s| std::mem::take(&mut s.asked));
+    println!("\nviewer: read ahead: {holds} MB held, {asked:?}");
+    assert!(asked.is_empty(), "{asked:?}");
+    v.until_shown(&name(13));
+    job.set(None);
+}
+
+/// Paged on twice while the first picture still loads: the third doesn't wait for more of
+/// that load than its memory, where that is short.
+#[test]
+fn one_told_to_stop_holds_up_no_other() {
+    let dir = std::env::temp_dir().join(format!("dfv-viewer-stopped-{}", std::process::id()));
+    make(&dir);
+    for case in ["waits", "deaf", "deaf, short", "refused", "read ahead"] {
+        let mut run = Command::new(std::env::current_exe().unwrap());
+        run.args(["--exact", "viewer::memory_tests::child_that_pages_on", "--nocapture", "--test-threads=1"]).env(STOPPED, format!("{case}|{}", dir.display()));
+        let Some(out) = job::limited(&mut run, case) else { continue };
+        let (said, errors) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{case}: {}: {said}\n{errors}", out.status);
+        println!("{}", said.lines().find(|l| l.starts_with("viewer: ")).unwrap());
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// For the record: opened and turned to at random, 150 times the same, reading ahead, with `DFV_MB` to
+/// spend: how long the last asked for takes, and the boxes. (`DFV_PICTURES`: see below.)
+#[test]
+#[ignore = "takes a minute and prints"]
+fn paging_at_random() {
+    use super::app_events::key;
+    use super::os::{Key, Mods};
+    let dir = PathBuf::from(std::env::var_os("DFV_PICTURES").unwrap());
+    let mb: u64 = std::env::var("DFV_MB").unwrap().parse().unwrap();
+    let job = job::Job::of_this_process();
+    assert!(dfv_engine::sys::guard());
+    let v = Viewer::open_ahead(dir.join(name(0)), (900, 641));
+    v.until_shown(&name(0));
+    job.set(Some(job::committed() + (mb << 20)));
+    let mut n = 1u64;
+    let mut dice = |of: u64| {
+        n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (n >> 33) % of
+    };
+    let (mut times, mut boxes) = (Vec::new(), std::collections::BTreeMap::new());
+    // (What was asked while the PC itself had too little for one of these says nothing.)
+    let least = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let (look, mut short, mut of_last) = (Arc::downgrade(&least), 0, 0);
+    std::thread::spawn(move || {
+        while let Some(least) = look.upgrade() {
+            least.fetch_min(dfv_engine::budget::available_ram(), std::sync::atomic::Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    for _ in 0..150 {
+        least.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+        let (mut asked_at, mut last) = (std::time::Instant::now(), None);
+        for _ in 0..=dice(5) {
+            asked_at = std::time::Instant::now();
+            match dice(4) {
+                0 => {
+                    let to = dir.join(name(dice(PICTURES.len() as u64) as usize));
+                    v.app(|a| a.open_path(to, Trigger::Open));
+                }
+                1 => drop(key(v.win, Key::PageUp, Mods::default(), false)),
+                _ => drop(key(v.win, Key::PageDown, Mods::default(), false)),
+            }
+            last = v.app(|a| a.pending_path.as_deref().map(super::base_name));
+            v.win.run(Duration::from_millis(dice(90)), || false);
+        }
+        v.until("the answer", |a| a.pending_path.is_none() && a.loaded.is_some() && a.pending_boxes.is_empty() && a.late_boxes.is_empty());
+        let (took, asked) = (asked_at.elapsed().as_millis(), v.win.seen(|s| std::mem::take(&mut s.asked)));
+        if least.load(std::sync::atomic::Ordering::Relaxed) < 800 << 20 {
+            short += 1;
+            continue;
+        }
+        times.push(took);
+        // (Those between are opened or passed over as the last one is asked for sooner or later.)
+        of_last += i32::from(last.is_some_and(|name| asked.iter().any(|a| format!("{a:?}").contains(&name))));
+        for asked in asked {
+            *boxes.entry(format!("{asked:?}")).or_insert(0) += 1;
+        }
+    }
+    times.sort_unstable();
+    println!();
+    println!("random: {mb} MB, {} taken at the end, {short} left out, {} answers, middle {} ms, slowest {:?}, {} boxes, {of_last} for the last asked for", job::committed() >> 20, times.len(), times[times.len() / 2], &times[times.len().saturating_sub(8)..], boxes.values().sum::<i32>());
+    boxes.iter().for_each(|(b, n)| println!("  {n} x {b}"));
+    job.set(None);
+    drop(v);
 }
 
 /// How long the twenty pictures take without a limit: each opened by its path, and turned to

@@ -947,8 +947,16 @@ impl App {
             return self.preview_ended(l);
         }
         let refused = |p: &Picture| p.store.status().error().is_some_and(|e| e.kind == ErrorKind::Memory);
-        if self.fail_text.is_none() && self.picture.as_ref().is_some_and(refused) && self.load_again() {
-            return false;
+        if self.fail_text.is_none() && self.picture.as_ref().is_some_and(refused) {
+            if let Some(p) = self.picture.as_mut().filter(|_| self.frame_made && self.pending_path.is_some()) {
+                // Another was asked for meanwhile: nothing is said of this one, unless that
+                // one can't be opened (`refused_again`).
+                p.again = true;
+                return false;
+            }
+            if self.load_again() {
+                return false;
+            }
         }
         // The bar goes; the line says how it went; a failed read also gets a box.
         if let Some(p) = &self.picture {

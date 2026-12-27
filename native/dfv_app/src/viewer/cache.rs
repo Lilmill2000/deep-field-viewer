@@ -244,7 +244,8 @@ struct Shared {
     /// The file whose picture the worker has in its hands now, not in `entries`:
     /// it reads it, or makes its view.
     at: Option<PathBuf>,
-    /// That picture's memory, once it has any, and how much (`Opener::leaves`).
+    /// That picture's memory, and how much (`Opener::leaves`): from when it is opened (its
+    /// file may be read whole for that) until its reader has let go of all it had.
     at_holds: Option<(Weak<()>, u64)>,
     /// Above 0: it reads no other one ahead (`let_go`).
     off: u32,
@@ -305,12 +306,13 @@ impl Drop for HandsOff {
 
 /// While one lives the worker has the picture of `Shared::at` in its hands. (Made
 /// before that picture is, so that it goes after it.)
-struct At<'a>(&'a Cache);
+struct At<'a>(&'a Cache, Option<Arc<()>>);
 
 impl Drop for At<'_> {
     fn drop(&mut self) {
         let mut g = self.0.lock();
         (g.at, g.at_holds) = (None, None);
+        self.1 = None;
         drop(g);
         self.0.changed.notify_all();
     }
@@ -551,7 +553,7 @@ impl Cache {
             g.links.retain(|(f, s, _)| !(f == from && *s == step));
             g.stats.stale += 1;
             drop(g);
-            drop(gone);
+            self.let_leave(vec![gone]);
             return None;
         }
         g.late = now.err().flatten().map(|rx| (to, read, rx));
@@ -607,7 +609,7 @@ impl Cache {
             g.links.retain(|(f, _, _)| f == from);
             let gone = std::mem::take(&mut g.entries);
             drop(g);
-            drop(gone);
+            self.let_leave(gone);
             return Some(old);
         }
         let to = old.path.clone();
@@ -615,7 +617,9 @@ impl Cache {
         // the other way is the worker's to find (it lists the folder).
         g.links.retain(|(f, _, _)| f == from);
         g.links.push((from.into(), step, to.clone()));
-        g.entries.retain(|e| e.path == to);
+        let (stay, gone) = std::mem::take(&mut g.entries).into_iter().partition(|e| e.path == to);
+        g.entries = stay;
+        self.let_leave(gone);
         let limit = available_ram() / RAM_PART;
         g.stats.limit = limit;
         let reserved = g.inflight.as_ref().map_or(0, |f| f.bytes);
@@ -658,13 +662,18 @@ impl Cache {
         };
         // Their memory is given back here, outside the lock; but for one whose preview
         // is still being written.
-        for e in &dropped {
+        self.let_leave(dropped);
+    }
+
+    /// Entries no longer held; where one is in use for a moment yet, the opener knows
+    /// what is still to come free.
+    fn let_leave(&self, gone: Vec<Entry>) {
+        for e in &gone {
             self.opener.leaves(e.frame.gone(), e.frame.stride() as u64 * e.frame.height() as u64);
             if let Some(l) = &e.levels {
                 self.opener.leaves(l.gone(), l.bytes());
             }
         }
-        drop(dropped);
     }
 
     /// Have the picture of `file` let go of, by the cache and the worker, and none
@@ -723,12 +732,15 @@ impl Cache {
 
     /// The worker takes up the picture of `path`. None: not now (`let_go`).
     fn begin(&self, path: &Path) -> Option<At<'_>> {
+        let size = std::fs::metadata(dfv_engine::paths::long_path(path)).map_or(0, |m| m.len());
         let mut g = self.lock();
         if g.off > 0 {
             return None;
         }
+        let held = Arc::new(());
         g.at = Some(path.into());
-        Some(At(self))
+        g.at_holds = Some((Arc::downgrade(&held), size));
+        Some(At(self, Some(held)))
     }
 
     /// Tell a prefetch running to stop (unless the test keeps it running).
@@ -868,7 +880,7 @@ impl Cache {
                 gone
             };
             drop(g);
-            drop(gone);
+            self.let_leave(gone);
         }
         // (In a folder of two files the one ahead is also the one behind.)
         let next_ahead = if ahead < 0 { prev.clone() } else { next.clone() };
@@ -894,7 +906,7 @@ impl Cache {
     fn remake_views(&self, gen: u64, canvas: Canvas) {
         loop {
             // One entry at a time, taken out while its view is made.
-            let _at = At(self);
+            let _at = At(self, None);
             let entry = {
                 let mut g = self.lock();
                 if g.gen != gen {
@@ -1071,7 +1083,9 @@ impl Cache {
             if let Some(f) = g.inflight.as_mut() {
                 f.decoding = true;
             }
-            g.at_holds = Some((frame.gone(), bytes));
+            if let Some(at) = g.at_holds.as_mut() {
+                at.1 += bytes;
+            }
         }
         let t1 = Instant::now();
         #[cfg(test)]

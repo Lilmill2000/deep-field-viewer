@@ -154,6 +154,14 @@ fn damaged_files_end_well() {
     /// What the whole program may take besides what is told to one opening: the
     /// allocators' own, threads' stacks, the file.
     const BESIDES: u64 = 48 << 20;
+    // (`committed` counts addresses on Linux, and glibc takes 64 MB of them for each thread that
+    // asks while another does: 353 MB for a file that takes 26, in 1 of 200 runs and in run
+    // 51989763066. With one such stretch for all only what is asked for counts.)
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: only sets a number.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 1);
+    }
     let told = |name: &str, or: u64| std::env::var(name).ok().map_or(or, |v| v.parse().unwrap());
     let ram = told("DFV_RAM_MB", 256) << 20;
     let budget = Budget { ram, workers: 2 };
