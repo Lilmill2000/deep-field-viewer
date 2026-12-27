@@ -192,7 +192,7 @@ impl std::io::Read for Patched<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         // (A block begins with a few numbers.)
         if self.block.get() > 0 && buf.len() <= 8 {
-            Vec::<u8>::new().try_reserve_exact(self.block.get()).map_err(no_room)?;
+            std::hint::black_box(&mut Vec::<u8>::new()).try_reserve_exact(self.block.get()).map_err(no_room)?;
         }
         let p = self.pos.min(self.data.len() as u64) as usize;
         let from: &[u8] = if p < self.head.len() { &self.head[p..] } else { &self.data[p..] };

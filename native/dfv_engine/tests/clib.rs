@@ -91,6 +91,11 @@ extern "C" {
     fn dfv_probe_aom_abi() -> c_int;
     fn dfv_probe_aom_level() -> c_int;
 }
+/// libaom calls `aom_shim.c`, which stands before it in the linker's list: something here must ask for
+/// the shim first. With `lto = "fat"` nothing else does, as this file calls libaom without the engine.
+#[used]
+static SHIM: unsafe extern "C" fn(aom::Spread, aom::Take, unsafe extern "C" fn(*mut i64) -> c_int, extern "C" fn(c_int, c_int)) =
+    aom::dfv_aom_hooks;
 #[link(name = "dfv_probe_jxl", kind = "static", modifiers = "-bundle")]
 extern "C" {
     fn dfv_probe_jxl_layout(out: *mut usize) -> usize;

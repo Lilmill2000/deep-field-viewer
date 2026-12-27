@@ -27,10 +27,11 @@ fn promised() -> MutexGuard<'static, u128> {
 }
 
 /// Whether this process can get `bytes` more now, found by getting them.
-/// (Windows counts memory as taken when it is asked for, used or not.)
+/// (Windows counts memory as taken when it is asked for, used or not. `black_box`: an
+/// optimizer may leave out asking for memory that nobody looks at, and say it was got.)
 fn to_be_had(bytes: u128) -> bool {
     let mut probe: Vec<u8> = Vec::new();
-    usize::try_from(bytes).is_ok_and(|n| probe.try_reserve_exact(n).is_ok())
+    usize::try_from(bytes).is_ok_and(|n| std::hint::black_box(&mut probe).try_reserve_exact(n).is_ok())
 }
 
 /// The same while other work runs. Only asked: what a try gets is missing for
@@ -391,6 +392,13 @@ pub(crate) static ALONE: Mutex<()> = Mutex::new(());
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    /// Nothing is written to what is asked for, so an optimizer may leave the asking out and say yes.
+    #[test]
+    fn what_no_pc_has_is_not_to_be_had() {
+        assert!(!to_be_had(std::hint::black_box(isize::MAX as u128)));
+        assert!(to_be_had(1 << 20));
+    }
 
     #[test]
     fn written_in_memory_as_in_a_file() {

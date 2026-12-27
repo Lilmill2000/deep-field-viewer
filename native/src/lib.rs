@@ -324,9 +324,11 @@ mod tests {
     fn memory_that_is_not_there_is_an_error_not_an_abort() {
         assert_eq!(zeroed::<u16>(1000), Ok(vec![0u16; 1000]));
         assert_eq!(zeroed::<u8>(0), Ok(vec![]));
-        // More than any PC has (and more than an allocation may be at all).
-        assert_eq!(zeroed::<u8>(usize::MAX / 2).map(|v| v.len()), Err(NoMemory));
-        assert_eq!(zeroed::<u8>(1usize << 46).map(|v| v.len()), Err(NoMemory));
+        // More than any PC has (and more than an allocation may be at all). (`black_box`: memory that
+        // nobody looks at need not be asked for, and with `lto = "fat"` it isn't.)
+        let length = |v: Vec<u8>| std::hint::black_box(v).len();
+        assert_eq!(zeroed::<u8>(usize::MAX / 2).map(length), Err(NoMemory));
+        assert_eq!(zeroed::<u8>(1usize << 46).map(length), Err(NoMemory));
         let mut v = vec![7u16; 10];
         assert_eq!(grow(&mut v, (isize::MAX as usize) / 2), Err(NoMemory));
         assert_eq!(v, vec![7u16; 10], "a buffer that could not grow is left as it was");
