@@ -1,4 +1,4 @@
-use crate::{GlobalState, Renderer, convert_blend_mode, derive_settings};
+use crate::{GlobalState, NOWHERE, Renderer, convert_blend_mode, derive_settings};
 use hayro_interpret::hayro_syntax::dfv;
 use hayro_interpret::{BlendMode, CacheKey, MaskType, SoftMask};
 use kurbo::Rect;
@@ -9,23 +9,31 @@ use vello_cpu::{Mask, Pixmap, RasterizerSettings, RenderSettings};
 
 impl Renderer<'_> {
     pub(super) fn apply_soft_mask(&mut self, mask: Option<&SoftMask<'_>>) {
-        let settings = *self.ctx.render_settings();
-        let (global, rows) = (self.global, self.rows.clone());
-        let mask = mask.map(|m| {
-            let width = self.ctx.width();
-            let height = self.ctx.height();
-
-            self.soft_mask_cache
-                .entry(m.cache_key())
-                .or_insert_with(|| draw_soft_mask(m, settings, width, height, rows, global))
-                .clone()
-        });
-
-        if let Some(mask) = mask {
+        if let Some(mask) = mask.and_then(|m| self.soft_mask(m, self.unseen)) {
             self.ctx.set_mask(mask);
         } else {
             self.ctx.reset_mask();
         }
+    }
+
+    /// DFV CHANGE: a mask, for the rows that are drawn. One that is only for what isn't in those,
+    /// `unseen`, is looked through, once.
+    fn soft_mask(&mut self, mask: &SoftMask<'_>, unseen: bool) -> Option<Mask> {
+        let settings = *self.ctx.render_settings();
+        let (width, height) = (self.ctx.width(), self.ctx.height());
+        let key = mask.cache_key();
+        if let Some(mask) = self.soft_mask_cache.get(&key) {
+            return Some(mask.clone());
+        }
+        if unseen {
+            if self.looked.insert((key, [0; 6])) {
+                draw_soft_mask(mask, settings, width, height, Some(NOWHERE), self.global);
+            }
+            return None;
+        }
+        let mask = draw_soft_mask(mask, settings, width, height, self.rows.clone(), self.global)?;
+        self.soft_mask_cache.insert(key, mask.clone());
+        Some(mask)
     }
 
     pub(super) fn push_transparency_group(
@@ -34,22 +42,12 @@ impl Renderer<'_> {
         mask: Option<SoftMask<'_>>,
         blend_mode: BlendMode,
     ) {
-        let settings = *self.ctx.render_settings();
-        let (global, rows) = (self.global, self.rows.clone());
+        let mask = mask.and_then(|m| self.soft_mask(&m, false));
         self.ctx.push_layer(
             None,
             Some(convert_blend_mode(blend_mode)),
             Some(opacity),
-            // TODO: Deduplicate
-            mask.map(|m| {
-                let width = self.ctx.width();
-                let height = self.ctx.height();
-
-                self.soft_mask_cache
-                    .entry(m.cache_key())
-                    .or_insert_with(|| draw_soft_mask(&m, settings, width, height, rows, global))
-                    .clone()
-            }),
+            mask,
             None,
         );
     }
@@ -65,6 +63,7 @@ fn luminance(p: PremulRgba8) -> u8 {
     ((r * 0.2126 + g * 0.7152 + b * 0.0722) * 255.0 + 0.5) as u8
 }
 
+/// DFV CHANGE: of the mask only the rows that are drawn (`RenderContext::only_rows`); none for `NOWHERE`.
 fn draw_soft_mask(
     mask: &SoftMask<'_>,
     settings: RenderSettings,
@@ -72,17 +71,16 @@ fn draw_soft_mask(
     height: u16,
     rows: Option<Range<u16>>,
     global: &GlobalState,
-) -> Mask {
+) -> Option<Mask> {
     /// The pixels of it that are drawn at once.
     const PART: u32 = 1 << 22;
     // DFV CHANGE: it is kept until the page is drawn, and four times a part of it while that is
-    // made. Only the rows that are drawn are, and the others are nothing.
-    // It is made at once if there is the memory for that, which is faster, else in parts.
-    let size = u64::from(width) * u64::from(height);
+    // made. It is made at once if there is the memory for that, which is faster, else in parts.
     let Range { start, end } = rows.clone().unwrap_or(0..height);
+    let size = u64::from(width) * u64::from(end - start);
     let map = if mask.transfer_function().is_some() { size } else { 0 };
     let all = end - start;
-    let takes = |high: u16| 5 * u64::from(width) * u64::from(high) + if high < height { size } else { 0 } + map;
+    let takes = |high: u16| 5 * u64::from(width) * u64::from(high) + if high < all { size } else { 0 } + map;
     dfv::keep(size);
     let part = (PART / u32::from(width).max(1)).next_multiple_of(64).min(all.into()) as u16;
     let high = if part < all && dfv::has_room(takes(all)) { all } else { part };
@@ -112,6 +110,9 @@ fn draw_soft_mask(
     }
 
     // DFV CHANGE: in parts, not all of it with four numbers a pixel at once.
+    if start == end {
+        return None;
+    }
     renderer.ctx.flush();
     let mut resources = vello_cpu::Resources::default();
     let mut part = |top: u16, high: u16| {
@@ -123,8 +124,8 @@ fn draw_soft_mask(
         renderer.ctx.render_with(&mut pix, &mut resources, settings);
         pix
     };
-    let mut rendered_mask = if high == height {
-        let pix = part(0, height);
+    let mut rendered_mask = if high == all {
+        let pix = part(start, all);
         match mask.mask_type() {
             MaskType::Luminosity => Mask::new_luminance(&pix),
             MaskType::Alpha => Mask::new_alpha(&pix),
@@ -133,13 +134,13 @@ fn draw_soft_mask(
         let mut data = vec![0; size as usize];
         for top in (start..end).step_by(usize::from(high).max(1)) {
             let pix = part(top, (end - top).min(high));
-            let values = data[usize::from(top) * usize::from(width)..].iter_mut().zip(pix.data());
+            let values = data[usize::from(top - start) * usize::from(width)..].iter_mut().zip(pix.data());
             match mask.mask_type() {
                 MaskType::Luminosity => values.for_each(|(v, p)| *v = luminance(*p)),
                 MaskType::Alpha => values.for_each(|(v, p)| *v = p.a),
             }
         }
-        Mask::from_parts(data, width, height)
+        Mask::from_parts(data, width, all)
     };
 
     if let Some(transfer_function) = mask.transfer_function() {
@@ -158,5 +159,5 @@ fn draw_soft_mask(
         rendered_mask = Mask::from_parts(map, rendered_mask.width(), rendered_mask.height());
     }
 
-    rendered_mask
+    Some(rendered_mask)
 }

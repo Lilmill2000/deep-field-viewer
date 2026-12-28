@@ -535,6 +535,8 @@ pub struct Fine<S: Simd, T: FineKernel<S>> {
     row_y: u16,
     /// The origin of the current target we are rendering into.
     origin: (u16, u16),
+    /// DFV CHANGE: the row that the first of a mask is for (`RenderContext::only_rows`).
+    pub(crate) masks_from: u16,
 }
 
 impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
@@ -553,6 +555,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
             f32_buf: Vec::new(),
             row_y: 0,
             origin: (0, 0),
+            masks_from: 0,
         }
     }
 
@@ -794,7 +797,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
         let width = span.pixel_width();
         let target = self.blend_buffers.last_mut().unwrap();
         let target = &mut target[Self::scratch_range(span)];
-        let y = u32::from(row_y) + u32x4::from_slice(self.simd, &[0, 1, 2, 3]);
+        let y = u32::from(row_y.wrapping_sub(self.masks_from)) + u32x4::from_slice(self.simd, &[0, 1, 2, 3]);
         let iter = (x..x.saturating_add(width)).map(|x| {
             let x_in_range = x < mask.width();
 
@@ -917,7 +920,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
             simd,
             &mut scratch[Self::scratch_range(span)],
             x,
-            self.row_y,
+            self.row_y.wrapping_sub(self.masks_from), // DFV CHANGE
             iter::repeat(color),
             attrs.blend_mode,
             alphas,
@@ -935,9 +938,9 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
         alphas: Option<&[u8]>,
     ) {
         let x = span.pixel_x();
-        let y = self.row_y;
+        let y = self.row_y.wrapping_sub(self.masks_from); // DFV CHANGE
         let sample_x = x.saturating_add(self.origin.0);
-        let sample_y = y.saturating_add(self.origin.1);
+        let sample_y = self.row_y.saturating_add(self.origin.1);
         let width = span.pixel_width();
         let len = usize::from(width) * TILE_HEIGHT_COMPONENTS;
         if self.paint_buf.len() < len {

@@ -1,16 +1,18 @@
 use crate::Renderer;
+use crate::tiling::clear;
 use fearless_simd::{Level, Select, Simd, SimdBase, SimdInto, mask8x32, u8x32, u16x16};
 use hayro_interpret::hayro_syntax::dfv::{self, bytes, keep, room};
 use hayro_interpret::util::x_y_advances;
-use hayro_interpret::{CacheKey, FillRule, ImageData, ImageDrawProps, LumaData, Paint, RgbData};
+use hayro_interpret::{BlendMode, CacheKey, FillRule, ImageData, ImageDrawProps, LumaData, Paint, RgbData};
 use kurbo::{Affine, Rect};
 use pic_scale::{
     ImageSize, ImageStore, ImageStoreMut, PicScaleError, Resampling, ResamplingFunction, Scaler,
 };
 use rustc_hash::FxHashMap;
+use std::ops::Range;
 use std::sync::Arc;
 use vello_cpu::peniko::{Compose, Fill, ImageQuality, ImageSampler, Mix};
-use vello_cpu::{Image, ImageSource, Mask, PixelMetadata, Pixmap, peniko};
+use vello_cpu::{Image, ImageSource, Mask, PixelMetadata, Pixmap, RasterizerSettings, peniko};
 
 // Hermite has no negative weights, so resampled premultiplied color never exceeds alpha.
 pub(super) const RESAMPLING_FUNCTION: ResamplingFunction = ResamplingFunction::Hermite;
@@ -18,10 +20,10 @@ pub(super) const RESAMPLING_FUNCTION: ResamplingFunction = ResamplingFunction::H
 /// DFV CHANGE: the clear pixels at each side of an image in a Type 3 letter (`draw_image`).
 const PADDING: f64 = 2.0;
 
-/// DFV CHANGE: how large an image is once it is decoded and how much larger its pixels are then
-/// (none: it can't be), by what it is and by the size it is wanted for. With that it is known where
-/// one lies that isn't in the rows that are drawn, without decoding it for each part of the page.
-pub(crate) type Sizes = FxHashMap<(u128, u32, u32), Option<Size>>;
+/// DFV CHANGE: how large an image is once it is decoded, and how much larger its pixels are then, by
+/// what it is and the size it is wanted for. With that it is known where one lies that isn't in the
+/// rows that are drawn, without decoding it for each part of the page.
+pub(crate) type Sizes = FxHashMap<(u128, u32, u32), Size>;
 type Size = (u32, u32, (f32, f32));
 
 #[derive(Clone, Copy)]
@@ -167,6 +169,12 @@ impl Renderer<'_> {
         } else {
             (img_width, img_height)
         };
+
+        // DFV CHANGE: vello only has to know how it is blended (`is_left_out`).
+        if self.unseen {
+            self.draw_pixmap(Arc::new(clear()), quality, cur_transform);
+            return;
+        }
 
         // DFV CHANGE: what is drawn is kept until the page is; and what is made on the way.
         keep(bytes(new_width, new_height, 4));
@@ -441,14 +449,15 @@ impl Renderer<'_> {
     fn size_of(&self, image: &hayro_interpret::Image<'_, '_>, target: (u32, u32)) -> Option<Size> {
         let key = (image.cache_key(), target.0, target.1);
         if let Some(size) = self.global.image_sizes.borrow().get(&key) {
-            return *size;
+            return Some(*size);
         }
         let mut size = None;
         match image {
             hayro_interpret::Image::Stencil(s) => s.with_stencil(|s, _| size = Some((s.width, s.height, s.scale_factors)), Some(target)),
             hayro_interpret::Image::Raster(r) => r.with_rgba(|i, _| size = Some((i.width(), i.height(), i.scale_factors())), Some(target)),
         }
-        self.global.image_sizes.borrow_mut().insert(key, size);
+        // (None: it can't be decoded, or that was stopped, and may do the next time.)
+        self.global.image_sizes.borrow_mut().extend(size.map(|size| (key, size)));
         size
     }
 
@@ -471,12 +480,16 @@ impl Renderer<'_> {
 
         // DFV CHANGE
         let around = props.transform.transform_rect_bbox(local).inflate(8.0, 8.0);
-        if !self.in_type3_glyph && self.misses_rows(around) {
-            if self.plain.is_some()
+        self.unseen = !self.in_type3_glyph && self.misses_rows(around);
+        let bare = matches!(props.blend_mode, BlendMode::Normal)
+            && !matches!(&image, hayro_interpret::Image::Stencil(s) if matches!(s.paint(), Paint::Pattern(_)));
+        if self.unseen && bare {
+            if (self.plain.is_some() || props.soft_mask.is_some())
                 && let Some((width, height, (x, y))) = self.size_of(&image, (target_width, target_height))
             {
                 transform *= Affine::scale_non_uniform(x as f64, y as f64);
                 self.before_vello(Some(image_box(transform, (width, height), 0.0)));
+                self.apply_soft_mask(props.soft_mask.as_ref());
             }
             return;
         }
@@ -485,7 +498,7 @@ impl Renderer<'_> {
         let key = has_a_size(&image).then(|| (image.cache_key(), target_width, target_height));
         let decoded = |size: Size| {
             if let Some(key) = key {
-                sizes.borrow_mut().insert(key, Some(size));
+                sizes.borrow_mut().insert(key, size);
             }
         };
 
@@ -545,9 +558,12 @@ impl Renderer<'_> {
                                     stencil.width as f64,
                                     stencil.height as f64,
                                 );
-                                // DFV CHANGE
-                                room(bytes(width.into(), height.into(), 5) + bytes(stencil.width, stencil.height, 3));
-                                let mask_pix = {
+                                // DFV CHANGE: only the rows that are drawn, if it is in them.
+                                let Range { start, end } = self.rows.clone().unwrap_or(0..height);
+                                let high = end - start;
+                                let mask = (!self.unseen).then(|| {
+                                    keep(bytes(width.into(), high.into(), 1));
+                                    room(bytes(width.into(), high.into(), 5) + bytes(stencil.width, stencil.height, 3));
                                     let rgb_bytes = ImageData::Rgb(RgbData {
                                         data: vec![
                                             255;
@@ -562,20 +578,25 @@ impl Renderer<'_> {
                                     });
                                     let mut ctx = self.child_context(width, height);
                                     let mut sub_renderer = Renderer::new(&mut ctx, self.global);
-                                    let mut sub_pix = Pixmap::new(width, height);
+                                    sub_renderer.only(self.rows.clone());
+                                    let mut sub_pix = Pixmap::new(width, high);
                                     sub_renderer.ctx.set_transform(transform);
                                     sub_renderer.draw_image(rgb_bytes.into(), Some(stencil));
                                     sub_renderer.ctx.flush();
                                     let mut resources = vello_cpu::Resources::default();
-                                    sub_renderer.ctx.render(&mut sub_pix, &mut resources);
-                                    sub_pix
-                                };
+                                    let settings = RasterizerSettings {
+                                        offset: (0, -i32::from(start)),
+                                        ..RasterizerSettings::default()
+                                    };
+                                    sub_renderer.ctx.render_with(&mut sub_pix, &mut resources, settings);
+                                    Mask::new_luminance(&sub_pix)
+                                });
 
                                 self.ctx.push_layer(
                                     None,
                                     Some(self.ctx.blend_mode()),
                                     None,
-                                    Some(Mask::new_luminance(&mask_pix)),
+                                    mask,
                                     None,
                                 );
                                 self.ctx.set_transform(transform);

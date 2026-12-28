@@ -548,7 +548,8 @@ impl RenderContext {
         mask: Option<Mask>,
         filter: Option<Filter>,
     ) {
-        let mask = mask.filter(|m| !(m.width() != self.width || m.height() != self.height));
+        // DFV CHANGE: (its height is that of the rows that are drawn.)
+        let mask = mask.filter(|m| m.width() == self.width);
 
         let blend_mode = blend_mode.unwrap_or_default();
         let opacity = opacity.unwrap_or(1.0).clamp(0.0, 1.0);
@@ -821,6 +822,7 @@ impl RenderContext {
 
     /// DFV CHANGE: of what follows only that is kept which lies in these rows of pixels, whole
     /// tiles, and those are drawn as they would be with all of it. (Not of layers with a filter.)
+    /// A mask begins with the first of them.
     pub fn only_rows(&mut self, rows: Option<core::ops::Range<u16>>) {
         self.dispatcher.only_rows(rows);
     }

@@ -1,4 +1,5 @@
-use crate::Renderer;
+use crate::{NOWHERE, Renderer};
+use hayro_interpret::CacheKey;
 use hayro_interpret::hayro_syntax::dfv::{check, keep};
 use hayro_interpret::pattern::TilingPattern;
 use hayro_interpret::util::x_y_advances;
@@ -9,7 +10,7 @@ use vello_cpu::peniko::{ImageQuality, ImageSampler};
 use vello_cpu::{Image, ImageSource, Pixmap, peniko};
 
 impl Renderer<'_> {
-    pub(crate) fn tiling_paint(&self, t: &TilingPattern<'_>, area: Rect) -> (Image, Affine) {
+    pub(crate) fn tiling_paint(&mut self, t: &TilingPattern<'_>, area: Rect) -> (Image, Affine) {
         let area = t.matrix.inverse().transform_rect_bbox(area);
         let (x_advance, y_advance) = x_y_advances(&t.matrix);
         let x = TileAxis::new(
@@ -45,13 +46,23 @@ impl Renderer<'_> {
         (image, transform)
     }
 
-    fn render_tiling(&self, t: &TilingPattern<'_>, x: &TileAxis, y: &TileAxis) -> Pixmap {
+    fn render_tiling(&mut self, t: &TilingPattern<'_>, x: &TileAxis, y: &TileAxis) -> Pixmap {
         let to_texture =
             Affine::scale_non_uniform(x.scale, y.scale) * Affine::translate((-x.start, -y.start));
-        keep(4 * u64::from(x.size) * u64::from(y.size)); // DFV CHANGE
+        // DFV CHANGE: for a shape that isn't in the rows that are drawn it is only looked through, once.
+        let unseen = self.unseen;
+        if unseen {
+            let [a, b] = [x, y].map(|x| [x.start.to_bits(), u64::from(x.size), x.copies.clone().count() as u64]);
+            if !self.looked.insert((t.cache_key(), [a[0], a[1], a[2], b[0], b[1], b[2]])) {
+                return clear();
+            }
+        } else {
+            keep(4 * u64::from(x.size) * u64::from(y.size));
+        }
         let mut ctx = self.child_context(x.size, y.size);
         let mut renderer = Renderer::new(&mut ctx, self.global);
         renderer.inside_pattern = true;
+        renderer.only(unseen.then_some(NOWHERE)); // DFV CHANGE
 
         for j in y.copies.clone() {
             for i in x.copies.clone() {
@@ -61,12 +72,20 @@ impl Renderer<'_> {
             }
         }
 
+        if unseen {
+            return clear(); // DFV CHANGE
+        }
         let mut pixmap = Pixmap::new(x.size, y.size);
         ctx.flush();
         ctx.render(&mut pixmap, &mut vello_cpu::Resources::default());
 
         pixmap
     }
+}
+
+/// DFV CHANGE: a clear pixel, in the place of what isn't seen.
+pub(crate) fn clear() -> Pixmap {
+    Pixmap::new(1, 1)
 }
 
 struct TileAxis {

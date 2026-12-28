@@ -537,8 +537,22 @@ fn it_stops_when_told_to() {
     }
 }
 
+/// (In a process of its own: such a request, refused while a page or a picture that can't be
+/// refused is made, stops all work there is, also that of the tests beside it. So on three of
+/// GitHub's machines, 2026-12-28.)
 #[test]
 fn memory_that_is_not_there_is_an_error() {
+    let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut run, 0x0800_0000); // CREATE_NO_WINDOW
+    let out = run.args(["--exact", "--ignored", "rich::resize::tests::asked_for_what_is_not_there"]).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains(" 1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+#[ignore = "may stop all work: memory_that_is_not_there_is_an_error runs it"]
+fn asked_for_what_is_not_there() {
     let from = mixed(9, 9, (true, 16), 0);
     let part = [0.0, 0.0, 9.0, 9.0];
     // 32 TB, and more than there are addresses.

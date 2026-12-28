@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use std::sync::{PoisonError, RwLock};
 
 use super::doc::ROOM;
 use super::page::MOST;
@@ -13,6 +14,10 @@ use crate::store::Store;
 
 #[path = "../../tests/common/pages.rs"]
 mod pages;
+
+/// Written by the test that sets `ROOM`, which is every page's, and read by those whose pages must
+/// have all the memory they ask for.
+static ALONE: RwLock<()> = RwLock::new(());
 
 /// The width, the pixels and the warning of a page.
 type Page = (u32, Vec<u8>, Option<String>);
@@ -47,6 +52,7 @@ fn drawn(file: &std::path::Path, size: Option<(u32, u32)>, most: u32) -> Option<
 
 #[test]
 fn a_page_in_parts_is_the_same_page() {
+    let _here = ALONE.read().unwrap_or_else(PoisonError::into_inner);
     let folder = std::env::temp_dir().join(format!("dfv_pdf_parts_{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let mut files: Vec<PathBuf> = (0..24)
@@ -58,6 +64,10 @@ fn a_page_in_parts_is_the_same_page() {
         .collect();
     files.push(folder.join("photos.pdf"));
     std::fs::write(&files[24], pages::photos(9, 300)).unwrap();
+    for (name, data) in pages::blended().into_iter().chain([("shadings", pages::shadings(2, true))]) {
+        files.push(folder.join(format!("{name}.pdf")));
+        std::fs::write(files.last().unwrap(), data).unwrap();
+    }
     let fixtures = std::fs::read_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/fixtures/pdf")).unwrap();
     files.extend(fixtures.map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "pdf")));
     assert!(files.len() > 50, "{}", files.len());
@@ -83,6 +93,7 @@ fn a_page_in_parts_is_the_same_page() {
 /// made at once where there is the memory for it: neither is seen on the page.
 #[test]
 fn a_page_with_little_free_memory_is_the_same_page() {
+    let _alone = ALONE.write().unwrap_or_else(PoisonError::into_inner);
     let folder = std::env::temp_dir().join(format!("dfv_pdf_budgets_{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let words: String = (0..60).map(|i| format!("BT /F 11 Tf 0.9950 0.0998 -0.0998 0.9950 {} {}.37 Tm (Turned a little, line {i}) Tj ET\n", 40 + i % 7 * 50, 20 + i * 12)).collect();
@@ -92,6 +103,9 @@ fn a_page_with_little_free_memory_is_the_same_page() {
         ("all", pages::page(3, &pages::curves(3000)), None),
         ("photos", pages::photos(9, 300), Some((2100, 2718))),
         ("masks", pages::page(7, "/G2 gs 1 0 0 rg 50 50 500 700 re f /G3 gs\n"), Some((3100, 4012))),
+        // (While a shading is made it takes 20 bytes for a pixel of all of it, in any part of the
+        // page: with these pixels that is less than the 64 MB that there are at least.)
+        ("shadings", pages::shadings(6, false), Some((1550, 2006))),
     ];
     let (mut wrong, mut same, mut in_words) = (Vec::new(), 0, 0);
     for (name, data, size) in pages {
@@ -117,5 +131,30 @@ fn a_page_with_little_free_memory_is_the_same_page() {
     }
     std::fs::remove_dir_all(&folder).unwrap();
     println!("{same} the same, {in_words} in words");
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Pages that are opened with little memory because a part of them takes less of it: a hundred soft
+/// masks, of which only the drawn rows are kept, and tiles that are more than is drawn at once
+/// with any memory, so that the page has halves of its own, the same ones with much and with little.
+#[test]
+fn what_is_large_opens_with_little_memory_too() {
+    let _here = ALONE.read().unwrap_or_else(PoisonError::into_inner);
+    let folder = std::env::temp_dir().join(format!("dfv_pdf_large_{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut wrong = Vec::new();
+    for (name, data, ram) in [("masks", pages::masks(100), 1000), ("tiles", pages::full_tiles(30_000), 700)] {
+        let file = folder.join(format!("{name}.pdf"));
+        std::fs::write(&file, data).unwrap();
+        let from = std::time::Instant::now();
+        let size = Some((4000, 5176));
+        let want = opened(&file, size, 32 << 30).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        match opened(&file, size, ram << 20) {
+            Ok(got) => wrong.extend(other(&got, &want).map(|how| format!("{name} with {ram} MB free: {how}"))),
+            Err(e) => wrong.push(format!("{name} with {ram} MB free: {e:?}")),
+        }
+        println!("{name}: {:.1} s", from.elapsed().as_secs_f64());
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }

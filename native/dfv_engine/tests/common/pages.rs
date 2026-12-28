@@ -60,6 +60,85 @@ pub fn photos(n: usize, side: usize) -> Vec<u8> {
     document(&content, &resources, &objects)
 }
 
+/// Pages with one thing at the top that is blended in another way, each another, and half-clear
+/// curves and turned words below: vello rounds all of such a page otherwise.
+pub fn blended() -> Vec<(&'static str, Vec<u8>)> {
+    let r = &mut Dice(5);
+    let below: String = (0..60).map(|i| format!("{:.2} 0.4 {:.2} rg BT /F 12 Tf 0.995 0.0998 -0.0998 0.995 {} {}.3 Tm (Turned a little, line {i}) Tj ET\n", r.at(0.0, 1.0), r.at(0.0, 1.0), 40 + i % 7 * 50, 15 + i * 10)).collect();
+    let below = format!("/A gs 0.7 0.2 0.4 RG 0.8 w\n{}{below}", curves(30));
+    let picture = |said: &str, data: &str| stream(&format!("/Type/XObject/Subtype/Image/Width 16/Height 16/Filter/ASCIIHexDecode{said}"), data);
+    let rgb = "/BitsPerComponent 8/ColorSpace/DeviceRGB";
+    let ramp = "<</FunctionType 2/Domain[0 1]/C0[1 0.8 0]/C1[0.1 0 0.6]/N 1>>";
+    let resources = format!("/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>/ExtGState<</M<</BM/Multiply/ca 0.6>>/N<</BM/Normal/ca 1>>/A<</ca 0.5/CA 0.5>>>>\
+        /Pattern<</P 5 0 R/Q<</PatternType 2/Shading<</ShadingType 3/ColorSpace/DeviceRGB/Coords[80 750 5 200 750 40]/Function{ramp}>>>>>>/XObject<</I 6 0 R/S 7 0 R/B 8 0 R>>");
+    let objects = [
+        stream("/Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 8 8]/XStep 8/YStep 8/Resources<<>>", "0.9 0.5 0 rg 0 0 4 4 re f"),
+        picture(rgb, &r.hex(16 * 16 * 3)),
+        picture("/BitsPerComponent 1/ImageMask true", &r.hex(32)),
+        picture(&format!("{rgb}/SMask 9 0 R"), &r.hex(16 * 16 * 3)),
+        stream("/Type/XObject/Subtype/Image/Width 5/Height 5/BitsPerComponent 8/ColorSpace/DeviceGray/Filter/ASCIIHexDecode", &r.hex(25)),
+    ];
+    let shape = "60 740 m 300 740 l 300 758 l 60 757 l h f";
+    let of = |top: &str| document(&format!("q /M gs 1 0.95 0.2 rg {top} Q\n{below}"), &resources, &objects);
+    vec![
+        ("path", of(shape)),
+        ("rectangle", of("60 740 240 18 re f")),
+        ("line", of("9 w 60 740 m 300 758 l S")),
+        ("letters", of("BT /F 14 Tf 60 743 Td (The first line) Tj ET")),
+        ("letters as lines", of("BT /F 14 Tf 1 Tr 60 743 Td (The first line) Tj ET")),
+        ("tiles", of(&format!("/Pattern cs /P scn {shape}"))),
+        ("shading", of(&format!("/Pattern cs /Q scn {shape}"))),
+        ("letters of tiles", of("/Pattern cs /P scn BT /F 14 Tf 60 743 Td (The first line) Tj ET")),
+        ("picture", of("90 0 0 30 60 740 cm /I Do")),
+        ("picture with clear parts", of("90 0 0 30 60 740 cm /B Do")),
+        ("stencil", of("90 0 0 30 60 740 cm /S Do")),
+        ("stencil of tiles", of("/Pattern cs /P scn 90 0 0 30 60 740 cm /S Do")),
+        ("group", of("/N gs")),
+    ]
+}
+
+/// `n` rectangles over the page with a soft mask of its own each, as programs write a gradient
+/// with opacity.
+pub fn masks(n: usize) -> Vec<u8> {
+    let (mut content, mut states, mut objects) = (String::new(), String::new(), Vec::new());
+    let high = 740.0 / n.div_ceil(10) as f64;
+    for i in 0..n {
+        let (x, y) = (20 + i % 10 * 57, 20.0 + (i / 10) as f64 * high);
+        let ramp = format!("/Shading<</K<</ShadingType 2/ColorSpace/DeviceGray/Coords[{x} 0 {} 0]/Extend[true true]/Function<</FunctionType 2/Domain[0 1]/C0[1]/C1[0.1]/N 1>>>>>>", x + 50);
+        objects.push(stream(&format!("/Type/XObject/Subtype/Form/BBox[0 0 612 792]/Group<</S/Transparency/CS/DeviceGray>>/Resources<<{ramp}>>"), "/K sh"));
+        states += &format!("/G{i}<</SMask<</S/Luminosity/G {} 0 R>>>>", 5 + i);
+        content += &format!("q /G{i} gs 0.{} 0.4 0.7 rg {x} {y:.2} 50 {:.2} re f Q\n", i % 10, high * 0.8);
+    }
+    document(&content, &format!("/ExtGState<<{states}>>"), &objects)
+}
+
+/// Half-clear shadings as large as the page, `n` of them, whose pixels are made one by one, put down
+/// as they are and, with `turned`, as the colour of turned paths too.
+pub fn shadings(n: usize, turned: bool) -> Vec<u8> {
+    let (mut content, mut shadings, mut patterns) = (format!("{}/A gs /Pattern cs\n", curves(30)), String::new(), String::new());
+    for i in 0..n {
+        content += &format!("q 1 0 0 1 {i} 0 cm /S{i} sh Q\n");
+        if turned {
+            content += &format!("q 0.9 0.1 -0.1 0.9 40 9 cm /P{i} scn 0 0 m 500 {} l 300 700 l h f Q\n", 90 * i);
+        }
+        let shading = format!("<</ShadingType 1/ColorSpace/DeviceRGB/Matrix[{} 0 0 792 0 0]/Function 5 0 R>>", 612 + i);
+        patterns += &format!("/P{i}<</PatternType 2/Shading{shading}>>");
+        shadings += &format!("/S{i} {shading}");
+    }
+    let colours = stream("/FunctionType 4/Domain[0 1 0 1]/Range[0 1 0 1 0 1]", "{ 2 copy mul 3 1 roll }");
+    document(&content, &format!("/ExtGState<</A<</ca 0.4>>>>/Shading<<{shadings}>>/Pattern<<{patterns}>>"), &[colours])
+}
+
+/// Tiles as large as the page with one path of `n` lines all over it: with 30,000, at 4000 x 5176,
+/// more than is drawn at once with any memory. Only a rectangle at the top has them.
+pub fn full_tiles(n: usize) -> Vec<u8> {
+    let r = &mut Dice(7);
+    let lines: String = (0..n).map(|_| format!("{} {} m {} {} l ", r.below(612), r.below(792), r.below(612), r.below(792))).collect();
+    let tile = stream("/Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 612 792]/XStep 612/YStep 792/Resources<<>>", &format!("0.05 w {lines} S"));
+    let content = format!("{}/Pattern cs /P scn 0 0 612 780 re f 1 0 0 rg 100 100 200 50 re f", curves(30));
+    document(&content, "/Pattern<</P 5 0 R>>", &[tile])
+}
+
 struct Dice(u64);
 
 impl Dice {

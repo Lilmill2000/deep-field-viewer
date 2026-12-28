@@ -108,11 +108,6 @@ impl Renderer<'_> {
         }
         let tiles = self.tiles(path, *self.ctx.transform(), stroked);
         if tiles > MOST {
-            // (A tile is as large on half of a page. And it isn't looked at for the rows that
-            // have none of it.)
-            if self.inside_pattern {
-                dfv::full();
-            }
             dfv::too_much();
         }
         dfv::room((tiles * EACH) as u64);

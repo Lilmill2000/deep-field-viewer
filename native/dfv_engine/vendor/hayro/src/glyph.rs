@@ -3,7 +3,7 @@ use crate::{Renderer, convert_fill_rule, drawn_box};
 use hayro_interpret::font::{Glyph, GlyphRun, OutlineGlyph};
 use hayro_interpret::hayro_cmap::WritingMode;
 use hayro_interpret::hayro_syntax::dfv::check;
-use hayro_interpret::{DrawMode, DrawProps, FillRule, Paint, StrokeProps};
+use hayro_interpret::{BlendMode, DrawMode, DrawProps, FillRule, Paint, StrokeProps};
 use kurbo::{Affine, BezPath, Rect, Shape};
 use std::rc::Rc;
 use vello_cpu::color::AlphaColor;
@@ -28,7 +28,7 @@ impl Renderer<'_> {
                 let mode = DrawMode::Fill(FillRule::NonZero);
                 let bbox = drawn_box(outline.control_box(), transform, &mode);
                 self.before_vello(Some(bbox));
-                if self.is_left_out(bbox, outline.elements().len(), props.soft_mask.as_ref(), &mode) {
+                if self.is_left_out(bbox, outline.elements().len(), &props, &mode) {
                     return;
                 }
                 let props = DrawProps { transform, ..props };
@@ -57,7 +57,7 @@ impl Renderer<'_> {
                 let mode = DrawMode::Stroke(stroke_props.clone());
                 let bbox = drawn_box(transform.transform_rect_bbox(outline.control_box()), props.transform, &mode);
                 self.before_vello(Some(bbox));
-                if self.is_left_out(bbox, outline.elements().len(), props.soft_mask.as_ref(), &mode) {
+                if self.is_left_out(bbox, outline.elements().len(), &props, &mode) {
                     return;
                 }
                 self.stroke_path(
@@ -230,6 +230,9 @@ impl Renderer<'_> {
                 let use_cache = self.global.glyph_caching
                     && self.global.aliasing_threshold.is_none()
                     && glyph_run.writing_mode() == WritingMode::Horizontal;
+                // DFV CHANGE: without its mask until there is a letter in the rows that are drawn.
+                self.unseen = self.rows.is_some();
+                let mut told = matches!(props.blend_mode, BlendMode::Normal);
                 let clip_path = self.begin_fill_run(props, Rect::ZERO);
                 let room = self.room(props); // DFV CHANGE: the letters are written down there.
                 for glyph in glyph_run.glyphs() {
@@ -258,10 +261,15 @@ impl Renderer<'_> {
                         Some(Some((cover, x, y))) if self.plain_letter(cover, (*x, *y), color, room.as_ref()) => continue,
                         _ => {}
                     }
-                    if self.before_vello(Some(bbox)) {
+                    if self.before_vello(Some(bbox)) || self.unseen && !out {
+                        self.unseen &= out;
                         let _ = self.begin_fill_run(props, Rect::ZERO); // (A colour: no clip.)
                     }
                     if out {
+                        // (`is_left_out`: that there is one blended in another way.)
+                        if !std::mem::replace(&mut told, true) {
+                            self.ctx.fill_rect(&Rect::ZERO);
+                        }
                         continue;
                     }
                     if let Some(Some((cover, x, y))) = cover {
@@ -283,7 +291,7 @@ impl Renderer<'_> {
                 let drawn = drawn_box(bbox, props.transform, &mode);
                 self.before_vello(Some(drawn));
                 let most = outlines.iter().map(|outline| outline.elements().len()).max().unwrap_or(0);
-                if self.is_left_out(drawn, most, props.soft_mask.as_ref(), &mode) {
+                if self.is_left_out(drawn, most, props, &mode) {
                     return;
                 }
                 let clip_path = self.begin_fill_run(props, bbox);
@@ -319,7 +327,7 @@ impl Renderer<'_> {
         let mode = DrawMode::Stroke(stroke_props.clone());
         let drawn = drawn_box(bbox, props.transform, &mode);
         self.before_vello(Some(drawn));
-        if self.is_left_out(drawn, most, props.soft_mask.as_ref(), &mode) {
+        if self.is_left_out(drawn, most, props, &mode) {
             return;
         }
         match &props.paint {

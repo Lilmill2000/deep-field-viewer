@@ -6,7 +6,9 @@ use hayro_interpret::gradient::SvgGradientKind;
 use hayro_interpret::pattern::Pattern;
 use hayro_interpret::util::x_y_advances;
 use kurbo::{Affine, BezPath, Rect};
+use std::ops::Range;
 use std::sync::Arc;
+use vello_cpu::color::palette::css::TRANSPARENT;
 use vello_cpu::color::{AlphaColor, DynamicColor, Srgb};
 use vello_cpu::peniko::{ColorStop, Gradient, ImageQuality, ImageSampler};
 use vello_cpu::{Image, ImageSource, PaintType, PixelMetadata, Pixmap, peniko};
@@ -28,12 +30,12 @@ impl Renderer<'_> {
                 AlphaColor::from_rgba8(c[0], c[1], c[2], c[3]).into()
             }
             Paint::Pattern(p) => {
-                let path_transform = self.ctx.transform();
+                let path_transform = *self.ctx.transform();
                 let bbox = {
                     let mut bbox = path_transform.transform_rect_bbox(path_bbox());
 
                     if is_stroke {
-                        let (a1, a2) = x_y_advances(path_transform);
+                        let (a1, a2) = x_y_advances(&path_transform);
                         let factor = a1.length().max(a2.length()) * self.ctx.stroke().width;
                         bbox = bbox.inflate(factor, factor);
                     }
@@ -92,19 +94,36 @@ impl Renderer<'_> {
                             PaintType::Gradient(gradient)
                         } else {
                             let bbox = bbox.expand();
-                            let (width, height) = texture_dimensions(bbox, 1.0);
-                            // DFV CHANGE
-                            keep(bytes(width, height, 4));
-                            let mut image = Vec::with_capacity(width as usize * height as usize);
+                            let (width, _) = texture_dimensions(bbox, 1.0);
+                            // DFV CHANGE: of its pixels only those are kept that are in the rows that are
+                            // drawn, none if it isn't (`Renderer::unseen`).
+                            let rows = if self.unseen {
+                                0..0
+                            } else {
+                                self.rows_of(bbox, &path_transform)
+                            };
+                            let (mut image, mut n) = (Vec::new(), 0);
                             let mut may_have_transparency = false;
-                            let (width, height, transform) =
+                            if self.unseen {
+                                image.push(TRANSPARENT.premultiply().to_rgba8());
+                            } else {
+                                let wide = width as usize;
+                                keep(bytes(width, rows.end - rows.start, 4));
+                                image.reserve_exact(wide * (rows.end - rows.start) as usize);
+                                let these = rows.start as usize * wide..rows.end as usize * wide;
                                 encoded.sample_texture(bbox, 1.0, |sample| {
                                     let pixel =
                                         AlphaColor::<Srgb>::new(sample).premultiply().to_rgba8();
                                     may_have_transparency |= pixel.a != 255;
-                                    image.push(pixel);
+                                    if these.contains(&n) {
+                                        image.push(pixel);
+                                    }
+                                    n += 1;
                                 });
-                            paint_transform = path_transform.inverse() * transform;
+                            }
+                            let (width, height) = if self.unseen { (1, 1) } else { (width, rows.end - rows.start) };
+                            paint_transform = path_transform.inverse()
+                                * Affine::translate((bbox.x0, bbox.y0 + f64::from(rows.start)));
 
                             let pixmap = Pixmap::from_parts(
                                 bytemuck::cast_vec(image),
@@ -143,5 +162,22 @@ impl Renderer<'_> {
         self.ctx.set_paint(paint);
 
         clip_path
+    }
+
+    /// DFV CHANGE: which rows of a picture as large as `bbox`, whole pixels of the page, are in those
+    /// that are drawn. All of them if vello might lay the picture on the page otherwise without the
+    /// others: with a transform that undoes `on` well enough it takes each pixel as it is, from
+    /// the nearest or, a trillionth of a pixel beside it, from two with the weights 255 and 0.
+    fn rows_of(&self, bbox: Rect, on: &Affine) -> Range<u32> {
+        let high = bbox.height().max(1.0);
+        let all = 0..high as u32;
+        let Some(rows) = &self.rows else { return all };
+        let from = (f64::from(rows.start) - bbox.y0).clamp(0.0, high - 1.0);
+        let to = (f64::from(rows.end) - bbox.y0).clamp(from + 1.0, high);
+        let as_it_is = |y: f64| {
+            let [a, b, c, d, e, f] = (*on * (on.inverse() * Affine::translate((bbox.x0, y)))).as_coeffs();
+            [a - 1.0, b, c, d - 1.0, e - bbox.x0, f - y].iter().all(|v| v.abs() < 1e-9)
+        };
+        if as_it_is(bbox.y0) && as_it_is(bbox.y0 + from) { from as u32..to as u32 } else { all }
     }
 }

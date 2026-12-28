@@ -41,11 +41,11 @@ use hayro_interpret::font::GlyphRun;
 use hayro_interpret::hayro_syntax::Pdf;
 use hayro_interpret::hayro_syntax::page::Page;
 use hayro_interpret::util::{RectExt, TransformExt};
-use hayro_interpret::{BlendMode, Context, DrawMode, DrawProps, ImageDrawProps, SoftMask};
+use hayro_interpret::{BlendMode, Context, DrawMode, DrawProps, ImageDrawProps, Paint, SoftMask};
 use hayro_interpret::{ClipPath, interpret_page};
 use kurbo::{Affine, BezPath, Rect, Shape};
 use pic_scale::Scaler;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
 use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
@@ -115,7 +115,16 @@ pub(crate) struct Renderer<'a> {
     pub(crate) groups: u32,
     // DFV CHANGE: the rows that are drawn (`render_into`); none: all of them.
     pub(crate) rows: Option<Range<u16>>,
+    // DFV CHANGE: what is drawn now isn't in those (`is_left_out`), and the masks and tiles of such
+    // that have been looked through (`NOWHERE`).
+    pub(crate) unseen: bool,
+    pub(crate) looked: FxHashSet<(u128, [u64; 6])>,
 }
+
+/// DFV CHANGE: no rows at all. A mask or a tile that is only for what isn't seen is gone through for
+/// these: nothing of it is made or kept, but it is found out whether there is something in it that
+/// is too much for any page (`path_in_bounds`), which must be the same whatever rows are drawn.
+pub(crate) const NOWHERE: Range<u16> = u16::MAX..u16::MAX;
 
 impl<'r> Renderer<'r> {
     pub(crate) fn new(ctx: &'r mut RenderContext, global: &'r GlobalState) -> Self {
@@ -129,6 +138,8 @@ impl<'r> Renderer<'r> {
             clips: Vec::new(),
             groups: 0,
             rows: None,
+            unseen: false,
+            looked: FxHashSet::default(),
         }
     }
 
@@ -198,15 +209,16 @@ impl Renderer<'_> {
 
     /// Whether a shape of so many pieces, all of it within `bbox`, needn't be given to vello, as
     /// it isn't in the rows that are drawn. (`before_vello` has to be told of it all the same: what
-    /// is plain is found out as for the whole page. And the one or other that may be too much for
-    /// any page, `path_in_bounds`, is looked at for each part of it.)
-    fn is_left_out(&mut self, bbox: Rect, pieces: usize, mask: Option<&SoftMask<'_>>, draw_mode: &DrawMode) -> bool {
+    /// is plain is found out as for the whole page.) Of two things vello, or this, has to know there
+    /// too: that a page has a shape which is blended in another way, as all of it is then drawn and
+    /// rounded otherwise; and the one or other that may be too much for any page (`path_in_bounds`),
+    /// also in a mask or a tile. Such a shape is drawn like any other, but `unseen`: its mask, its
+    /// tiles and its pixels aren't made, and vello keeps nothing of it.
+    fn is_left_out(&mut self, bbox: Rect, pieces: usize, props: &DrawProps<'_>, draw_mode: &DrawMode) -> bool {
+        self.unseen = self.misses_rows(bbox);
         let dashed = matches!(draw_mode, DrawMode::Stroke(stroke) | DrawMode::FillAndStroke(_, stroke) if !stroke.dash_array.is_empty());
-        let out = self.misses_rows(bbox) && pieces < path::FEW && !dashed;
-        if out && mask.is_some() {
-            self.apply_soft_mask(mask); // (There may be one in that.)
-        }
-        out
+        let bare = props.soft_mask.is_none() && matches!(props.blend_mode, BlendMode::Normal) && matches!(props.paint, Paint::Color(_));
+        self.unseen && bare && pieces < path::FEW && !dashed
     }
 
     /// Nothing is kept outside of those rows.
@@ -271,7 +283,7 @@ impl<'a, 'r> Device<'a> for Renderer<'r> {
         }
         let drawn = drawn();
         self.before_vello(Some(drawn));
-        if !self.is_left_out(drawn, path.elements().len(), props.soft_mask.as_ref(), draw_mode) {
+        if !self.is_left_out(drawn, path.elements().len(), &props, draw_mode) {
             Self::draw_path(self, path, props, draw_mode);
         }
     }
@@ -294,7 +306,7 @@ impl<'a, 'r> Device<'a> for Renderer<'r> {
         }
         let drawn = drawn();
         self.before_vello(Some(drawn));
-        if !self.is_left_out(drawn, 0, props.soft_mask.as_ref(), draw_mode) {
+        if !self.is_left_out(drawn, 0, &props, draw_mode) {
             Self::draw_rect(self, rect, props, draw_mode);
         }
     }

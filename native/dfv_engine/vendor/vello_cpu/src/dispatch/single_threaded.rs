@@ -181,6 +181,7 @@ impl SingleThreadedDispatcher {
             &mut regions,
             target_init,
             root_is_blend_target,
+            self.rows.as_ref().map_or(0, |rows| rows.start), // DFV CHANGE
         );
     }
 
@@ -191,9 +192,11 @@ impl SingleThreadedDispatcher {
         regions: &mut Regions<'_>,
         target_init: TargetInit<PremulColor>,
         root_is_blend_target: bool,
+        masks_from: u16, // DFV CHANGE
     ) {
         // TODO: Reuse fine and depth buffer across targets?
         let mut fine = Fine::<S, F>::new(simd, bucketer.width());
+        fine.masks_from = masks_from; // DFV CHANGE
         let mut depth = DepthBuffer::new(bucketer.width());
         regions.update(|region| {
             rasterize_region::<S, F>(
@@ -217,9 +220,13 @@ impl SingleThreadedDispatcher {
     }
 
     /// DFV CHANGE: whether nothing need be kept of a shape. (One that is blended in another way
-    /// says so of the page.)
-    fn is_nothing(&self, seen: bool, blend_mode: BlendMode) -> bool {
-        self.rows.is_some() && !seen && blend_mode == BlendMode::default()
+    /// says so of the page, as in `CommandRecorder::push_draw`.)
+    fn is_nothing(&mut self, seen: bool, blend_mode: BlendMode) -> bool {
+        let nothing = self.rows.is_some() && !seen;
+        if nothing && blend_mode != BlendMode::default() && !self.recorder.has_layers() {
+            self.recorder.root_is_blend_target = true;
+        }
+        nothing
     }
 
     fn record_fill(
