@@ -192,6 +192,9 @@ fn child_that_waits() {
         "replaced" => (300, 70, "08.jxl", 1),
         // So much is left that it doesn't, and then isn't enough: loaded once more.
         "loaded again" => (300, 100, "08.jxl", 2),
+        // The window is so late (on a busy PC) that the load is refused while the picture
+        // before is still on screen.
+        "loaded again, late" => (300, 100, "08.jxl", 2),
         // The same when it is opened: opened once more.
         "opened again" => (300, 100, "16.webp", 2),
         // It never goes, and another picture is asked for meanwhile, a small one that fits:
@@ -208,7 +211,7 @@ fn child_that_waits() {
         "too big at first" => (300, 330, SQUEEZED.0, 2),
         _ => unreachable!(),
     };
-    let before_last = !["replaced", "loaded again", "replaced, for good"].contains(&case);
+    let before_last = !["replaced", "loaded again", "loaded again, late", "replaced, for good"].contains(&case);
     let never = case == "given up" || case.ends_with("for good");
     let is = (0..PICTURES.len()).find(|&i| name(i) == next).map_or(SQUEEZED.2, colour);
     let job = job::Job::of_this_process();
@@ -241,6 +244,9 @@ fn child_that_waits() {
         v.win.run(Duration::from_millis(100), || false);
     }
     v.app(|a| a.open_path(dir.join(next), Trigger::Open));
+    if case.ends_with("late") {
+        std::thread::sleep(Duration::from_millis(800));
+    }
     v.until("the answer", |a| a.pending_path.is_none() && a.loaded.is_some() && a.complete && a.pending_boxes.is_empty() && a.late_boxes.is_empty());
     let asked = v.win.seen(|s| std::mem::take(&mut s.asked));
     let here = v.app(|a| super::base_name(&a.picture.as_ref().unwrap().store.header().path));
@@ -288,7 +294,7 @@ fn memory_about_to_come_free_is_waited_for() {
     make(&dir);
     std::fs::write(dir.join(SQUEEZED.0), SQUEEZED.1).unwrap();
     let ended = ["given up", "passed, for good", "replaced, for good"];
-    for case in ["passed", "replaced", "loaded again", "opened again", "passed, squeezed", "too big at first"].into_iter().chain(ended) {
+    for case in ["passed", "replaced", "loaded again", "loaded again, late", "opened again", "passed, squeezed", "too big at first"].into_iter().chain(ended) {
         let mut run = Command::new(std::env::current_exe().unwrap());
         run.args(["--exact", "viewer::memory_tests::child_that_waits", "--nocapture", "--test-threads=1"]).env(LEAVES, format!("{case}|{}", dir.display()));
         let Some(out) = job::limited(&mut run, case) else { continue };

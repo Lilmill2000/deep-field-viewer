@@ -175,8 +175,8 @@ INSIDE = f"{NAME}.app/Contents"
 DMG = {f"{INSIDE}/Info.plist", f"{INSIDE}/MacOS/{NAME}", f"{INSIDE}/Resources/icon.icns", f"{INSIDE}/Resources/LICENSE.txt",
        f"{INSIDE}/Resources/licences.txt", f"{INSIDE}/_CodeSignature/CodeResources", "LICENSE.txt", "licences.txt"}
 # (Linux' program brings what Windows has in itself: the window's library, letters, C++'s runtime. 37.6 MB on 2026-12-25,
-# and up to 4 more to come for PDF: PHASE6_DESIGN 1.3. The Mac's is there twice, once for each kind.)
-LINUX_LIMIT = 42 * 1024 * 1024
+# 42.0 with PDF and all licences on 12-27: PHASE6_DESIGN 1.3. The Mac's is there twice, once for each kind.)
+LINUX_LIMIT = 43 * 1024 * 1024
 UNIVERSAL_LIMIT = 2 * LINUX_LIMIT
 HEADINGS = {"x64": "LINUX ON X86-64", "arm64": "LINUX ON 64-BIT ARM", "macos": "MACOS"}
 

@@ -964,6 +964,8 @@ impl Opener {
                 self.wait_others(token, &wanted);
                 self.wait_gone(token, bytes, &wanted, &|| false);
             }
+            // (What the window hasn't replaced yet is about to go, too: it is late on a busy PC.)
+            let replaces = self.held.load(Ordering::Acquire) > 0 && !self.lock().taken;
             let coming = self.coming(token);
             let t1 = Instant::now();
             // The outcome is in `store.status()` (error, warning, bands).
@@ -974,7 +976,7 @@ impl Opener {
                     store.load(&*frame)
                 }
             }));
-            if token != 0 && store.status().error().is_some_and(|e| for_memory(&e)) && self.came_since(coming) {
+            if token != 0 && store.status().error().is_some_and(|e| for_memory(&e)) && (replaces || self.came_since(coming)) {
                 self.lock().refused = token;
             }
             let _ = times.set((trace::now(), t1.elapsed().as_secs_f64() * 1e3));

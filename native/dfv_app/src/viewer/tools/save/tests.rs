@@ -411,6 +411,18 @@ impl Saver {
         d.tree().nodes.iter().filter(|n| n.shown).map(|n| n.words.to_string()).collect()
     }
 
+    /// All that decides whether the window closes, for a test that finds it open.
+    pub fn stands(&self) -> String {
+        let step = match self.step {
+            Step::None => "none",
+            Step::Saves(..) => "saves",
+            Step::NoRoom(_) => "no room",
+            _ => "asks or waits",
+        };
+        let question = self.question.as_ref().map(|q| (q.borrow().pressed(), q.borrow().ended()));
+        format!("step {step}, then {:?}, question {question:?}, asked {}", self.then, self.asked.len())
+    }
+
     /// That box is the question whether to close the window.
     pub fn asks_to_close(&self) -> bool {
         self.question.is_some()

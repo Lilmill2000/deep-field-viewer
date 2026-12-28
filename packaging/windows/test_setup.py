@@ -222,7 +222,9 @@ def installed(app, version):
     there = {p.relative_to(app.parent).as_posix() for p in app.parent.rglob("*")}
     must(there == {*check_package.FILES, "unins000.exe", "unins000.dat"}, f"installed: {sorted(there)}")
     size = sum(p.stat().st_size for p in app.parent.rglob("*"))
-    must(size <= check_package.LIMIT, f"installed it takes {size:,} bytes")
+    # (The limit is for the program's own files, as in check_package.py: the uninstaller is Inno Setup's.)
+    own = sum(app.with_name(n).stat().st_size for n in check_package.FILES)
+    must(own <= check_package.LIMIT, f"installed its own files take {own:,} bytes")
     for name in check_package.PROGRAMS:
         must(check_package.version_of(app.with_name(name))[1] == version, f"{name} is of another version")
     print(f"installed: {len(there)} files, {size:,} bytes ({size / 1048576:.1f} MB)")

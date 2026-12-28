@@ -320,7 +320,12 @@ impl Walk {
             self.say(&format!("closing, {button}: {}", self.rig.line()));
             self.rig.press(button);
             if button != close::KEEP {
-                assert!(gone(win) || win.run(Duration::from_secs(60), || gone(win)), "{}", self.rig.line());
+                // (It stayed open three times on 2026-12-27, on a PC without memory to spare, and in none of
+                // 15,000 closings since with threads held up or a limit: if it does again, this says why.)
+                let pressed = self.rig.tool(|t| t.saver.stands());
+                let closes = gone(win) || win.run(Duration::from_secs(60), || gone(win));
+                let now = || (self.rig.tool(|t| t.saver.stands()), self.rig.v.app(|a| (a.modal, a.tools.busy())));
+                assert!(closes, "{button} pressed: {}; {pressed}; {:?}", self.rig.line(), now());
             }
         }
         self.saved();
