@@ -1,3 +1,6 @@
+// DFV CHANGE: this notice. Tables and routines of this file derive from LibRaw (Copyright (C) 2008-2026 LibRaw LLC; it builds
+// on Dave Coffin's dcraw), rewritten in Rust by flashraw's author. This file is under the CDDL 1.0, LibRaw's second licence:
+// native/third_party/notices/texts/cddl-1.0.txt. What was compared: native/third_party/notices.toml.
 //! Post-processing of the Quattro layers: the repair of the phase-detect autofocus sites and
 //! the replication of the half-resolution layers.
 //!

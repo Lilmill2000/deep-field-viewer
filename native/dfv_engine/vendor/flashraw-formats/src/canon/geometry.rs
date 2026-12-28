@@ -1,3 +1,6 @@
+// DFV CHANGE: this notice. Tables and routines of this file derive from LibRaw (Copyright (C) 2008-2026 LibRaw LLC; it builds
+// on Dave Coffin's dcraw), rewritten in Rust by flashraw's author. This file is under the CDDL 1.0, LibRaw's second licence:
+// native/third_party/notices/texts/cddl-1.0.txt. What was compared: native/third_party/notices.toml.
 //! Canon sensor geometry keyed by the raw buffer size.
 //!
 //! Canon files do not describe their optical-black borders reliably, so the readers keep a table

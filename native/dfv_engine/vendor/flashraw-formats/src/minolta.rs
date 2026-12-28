@@ -1,3 +1,6 @@
+// DFV CHANGE: this notice. Tables and routines of this file derive from LibRaw (Copyright (C) 2008-2026 LibRaw LLC; it builds
+// on Dave Coffin's dcraw), rewritten in Rust by flashraw's author. This file is under the CDDL 1.0, LibRaw's second licence:
+// native/third_party/notices/texts/cddl-1.0.txt. What was compared: native/third_party/notices.toml.
 //! Minolta / Konica Minolta MRW files, the DiMAGE Z2 dump and the RD-175.
 //!
 //! An MRW file is an 8 byte header (`\0MR` plus `M` or `I` for the byte order of the fields, then

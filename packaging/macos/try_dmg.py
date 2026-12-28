@@ -25,27 +25,31 @@ import check_package  # noqa: E402
 import filetypes  # noqa: E402
 
 LSREGISTER = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-# Asked by way of AppKit in JavaScript: {ending: [default program or null, all that open it]}. (macOS 12 and later.)
+# Asked in Swift, which GitHub's Macs have (JavaScript's bridge can't import UniformTypeIdentifiers):
+# {ending: [default program or "", all that open it...]}. (macOS 12 and later.)
 ASK = """
-ObjC.import("AppKit"); ObjC.import("UniformTypeIdentifiers");
-function run(endings) {
-    const ws = $.NSWorkspace.sharedWorkspace, told = {};
-    for (const e of endings) {
-        const type = $.UTType.typeWithFilenameExtension(e);
-        const first = ws.URLForApplicationToOpenContentType(type), all = ws.URLsForApplicationsToOpenContentType(type);
-        told[e] = [first.isNil() ? null : first.path.js, ObjC.unwrap(all).map(u => u.path.js)];
-    }
-    return JSON.stringify(told);
+import AppKit
+import UniformTypeIdentifiers
+var told: [String: [String]] = [:]
+for e in CommandLine.arguments.dropFirst() {
+    guard let type = UTType(filenameExtension: e) else { told[e] = [""]; continue }
+    let first = NSWorkspace.shared.urlForApplication(toOpen: type)?.path ?? ""
+    told[e] = [first] + NSWorkspace.shared.urlsForApplications(toOpen: type).map { $0.path }
 }
+print(String(data: try! JSONSerialization.data(withJSONObject: told), encoding: .utf8)!)
 """
 
 
-def offered(endings):
-    r = subprocess.run(["osascript", "-l", "JavaScript", "-", *endings], input=ASK, capture_output=True, text=True, timeout=300)
+def offered(endings, folder):
+    ask = folder / "ask.swift"
+    ask.write_text(ASK, encoding="utf-8")
+    # The app is built for macOS 11, the question needs 12: it's compiled for the Mac it runs on.
+    env = {k: v for k, v in os.environ.items() if k != "MACOSX_DEPLOYMENT_TARGET"}
+    r = subprocess.run(["swift", str(ask), *endings], capture_output=True, text=True, timeout=300, env=env)
     if r.returncode:
         raise SystemExit(f"Launch Services wasn't to be asked: {r.stderr}")
     real = os.path.realpath
-    return {e: (first and real(first), [real(p) for p in every]) for e, (first, every) in json.loads(r.stdout).items()}
+    return {e: (first and real(first), [real(p) for p in every]) for e, (first, *every) in json.loads(r.stdout).items()}
 
 
 def shows(app, program, folder):
@@ -81,9 +85,9 @@ def main():
             must(set(endings) == opens, f"`formats` and Info.plist differ by {sorted(set(endings) ^ opens)}")
             print(f"--version, formats and convert from the .dmg on {os.uname().machine}; {len(endings)} endings in Info.plist")
 
-            before = offered(endings)
+            before = offered(endings, Path(tmp))
             subprocess.run([LSREGISTER, "-f", str(app)], check=True)
-            after = offered(endings)
+            after = offered(endings, Path(tmp))
             lacks = [e for e in endings if str(app) not in after[e][1]]
             must(not lacks, f"Launch Services doesn't offer the app for {lacks}")
             taken = [e for e in endings if before[e][0] and after[e][0] != before[e][0]]

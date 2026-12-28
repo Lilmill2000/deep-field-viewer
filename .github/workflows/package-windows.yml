@@ -58,10 +58,18 @@ jobs:
           $rust = (Select-String -Path native\third_party\notices\windows.txt -Pattern "^  Rust's standard library +(\S+)").Matches[0].Groups[1].Value
           rustup toolchain install "$rust-x86_64-pc-windows-gnu" --profile minimal --no-self-update
           if ($LASTEXITCODE -ne 0) { throw "No Rust $rust" }
+      # (From its project, by its hash: Chocolatey has no 6.7.3.)
       - name: Inno Setup
+        env:
+          INNO: "6.7.3"
+          INNO_SHA256: 9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732
         run: |
-          choco install innosetup --version 6.7.3 --allow-downgrade --no-progress -y
-          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup was not installed' }
+          $setup = "$env:RUNNER_TEMP\innosetup.exe"
+          curl.exe -sSL --fail --retry 5 -o $setup "https://github.com/jrsoftware/issrc/releases/download/is-$($env:INNO -replace '\.', '_')/innosetup-$env:INNO.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup was not to be had' }
+          if ((Get-FileHash $setup -Algorithm SHA256).Hash -ne $env:INNO_SHA256) { throw 'That is not the Inno Setup that is meant' }
+          $r = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/ALLUSERS', "/DIR=`"${env:ProgramFiles(x86)}\Inno Setup 6`"" -Wait -PassThru
+          if ($r.ExitCode -ne 0 -or -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { throw "Inno Setup was not installed ($($r.ExitCode))" }
 
       # As in native.yml, whose libraries these are.
       - name: What the libraries are built from

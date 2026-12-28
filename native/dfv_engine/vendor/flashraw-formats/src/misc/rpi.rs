@@ -1,3 +1,6 @@
+// DFV CHANGE: this notice. Tables and routines of this file derive from LibRaw (Copyright (C) 2008-2026 LibRaw LLC; it builds
+// on Dave Coffin's dcraw), rewritten in Rust by flashraw's author. This file is under the CDDL 1.0, LibRaw's second licence:
+// native/third_party/notices/texts/cddl-1.0.txt. What was compared: native/third_party/notices.toml.
 //! Raspberry Pi raw captures: a camera JPEG (with EXIF) followed, at the very end of the
 //! file, by a Broadcom "BRCM" block: a 32 KiB header area and the unprocessed sensor raster.
 //!

@@ -68,6 +68,7 @@ MARKS = {
     "Unicode-3.0": ("unicode license v3",),
     "LLVM-exception": ("llvm exceptions to the apache 2.0 license",),
     "MPL-2.0": ("mozilla public license version 2.0", "1. definitions"),
+    "CDDL-1.0": ("common development and distribution license (cddl) version 1.0", "covered software"),
     "LGPL-2.1": ("gnu lesser general public license version 2.1", "terms and conditions for copying"),
     "LGPL-3.0": ("gnu lesser general public license version 3",),
     "GPL-2.0": ("gnu general public license version 2", "terms and conditions for copying"),

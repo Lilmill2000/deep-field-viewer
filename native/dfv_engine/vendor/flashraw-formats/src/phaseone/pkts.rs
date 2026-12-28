@@ -1,3 +1,6 @@
+// DFV CHANGE: this notice. Tables and routines of this file derive from LibRaw (Copyright (C) 2008-2026 LibRaw LLC; it builds
+// on Dave Coffin's dcraw), rewritten in Rust by flashraw's author. This file is under the CDDL 1.0, LibRaw's second licence:
+// native/third_party/notices/texts/cddl-1.0.txt. What was compared: native/third_party/notices.toml.
 //! The Leaf "PKTS" packet tree (TIFF tag 0x8606).
 //!
 //! A packet is `"PKTS"`, a u32 version, a 40-byte NUL-padded name, a u32 payload size and the

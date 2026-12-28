@@ -15,7 +15,9 @@
 #     in some cameras, is asked for, and a refusal can be told from no EXIF;
 #   - src/misc/naked.rs: a test list missing in the published package, without
 #     which its tests don't compile;
-#   - this manifest: nothing but these lines. The crate's own tests are kept,
+#   - 31 files: a notice that they are under the CDDL 1.0, as parts of them derive from
+#     LibRaw (native/third_party/notices.toml, "LibRaw");
+#   - this manifest: the licence, and nothing but these lines besides. The crate's own tests are kept,
 #     those of levels.rs with them: `cargo test -p flashraw-formats`.
 # Why: the published crate takes the level from a table that is up to 0.44 stops
 # too low (highlights cut) or, for bodies missing in it, up to 0.31 stops too high
@@ -63,7 +65,7 @@ categories = [
     "multimedia::images",
     "parser-implementations",
 ]
-license = "MIT OR Apache-2.0"
+license = "(MIT OR Apache-2.0) AND CDDL-1.0"
 repository = "https://github.com/ybouane/flashraw"
 
 [features]

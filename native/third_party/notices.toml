@@ -168,6 +168,16 @@ words = ["file src/edgeaware/bayer.bin", "file src/edgeaware/xtrans.bin"]
 say = "Its two tables of filters (bayer.bin, xtrans.bin) are, by its own words, fitted by its author's program to training pictures."
 
 [[looked_at]]
+crate = "flashraw-formats"
+words = ["CDDL in src/*"]
+part = "what it has from LibRaw"
+licence = "CDDL-1.0"
+say = "31 of its files hold tables and routines after LibRaw's: the entry LibRaw has the whole of it."
+asks = "that these files stay under it, that their source can be had, and that its text goes along."
+met = "each of the files says so at its top, their source is in native/dfv_engine/vendor/flashraw-formats of Deep Field Viewer's repository, and the text is here."
+texts = ["cddl-1.0.txt"]
+
+[[looked_at]]
 crate = "flashraw-codecs"
 words = ["from src/nikon_he.rs: *RAWmakase*"]
 say = "Its reader of Nikon's HE files took the place of one based on RAWmakase (MIT, Piotr Chmolowski and the RAWmakase contributors) and is, by its own words, an independent one."
@@ -1164,6 +1174,28 @@ use = "The names and values of its rgb.txt, in an order of the program's own, fo
 files = ["dfv_engine/src/rare/legacy/xpm.rs"]
 texts = ["x11-rgb.txt"]
 
+[[ported]]
+name = "LibRaw"
+version = "0.22"
+licence = "CDDL-1.0"
+page = "https://www.libraw.org"
+use = "Measured tables, rules for single cameras and some routines, rewritten in Rust by the author of flashraw, whose packages don't say so; found by comparing the sources on 2026-12-27. LibRaw offers the LGPL 2.1 or the CDDL 1.0: it is used under the CDDL 1.0. They are in flashraw-formats (each file of it that holds some says so at its top), in flashraw-codecs (src/canon_crw.rs, canon_crx, canon_sraw.rs, kodak.rs, misc_packed.rs, nikon_huffman.rs, nikon_packed.rs, sony_arw6.rs and x3f.rs) and in flashraw-camera-db (data/cameras.json: matrices, size_rules, model_aliases and the entries naked-* and x3f-*). LibRaw builds on Dave Coffin's dcraw. The source of these files, under the same licence: native/dfv_engine/vendor/flashraw-formats in Deep Field Viewer's repository, https://crates.io/crates/flashraw-codecs/0.7.0 and https://crates.io/crates/flashraw-camera-db/0.7.0. The rest of Deep Field Viewer is not under it."
+files = ["dfv_engine/vendor/flashraw-formats/src/*.rs"]
+asks = "that the files under it stay under it, that their source can be had, and that its text and the holders' notices go along."
+met = "the files are named above with the places of their source; the texts are here."
+texts = ["libraw.txt", "cddl-1.0.txt"]
+
+[[ported]]
+name = "RawSpeed's camera data"
+version = "data/cameras.xml"
+licence = "CC-BY-SA-3.0"
+page = "https://github.com/darktable-org/rawspeed"
+use = "The list of cameras in flashraw-camera-db (data/cameras.json: cameras) is made from RawSpeed's data/cameras.xml, by the RawSpeed and darktable contributors, licensed under the Creative Commons Attribution-ShareAlike 3.0 Unported License, http://creativecommons.org/licenses/by-sa/3.0/. It was changed: put into another form, with many values measured anew and cameras added. That data file, as changed, stays under the same licence and can be had at https://crates.io/crates/flashraw-camera-db/0.7.0; it is data beside the program's code, which is not under it. No code of RawSpeed was found in the program."
+files = ["dfv_engine/vendor/flashraw-formats/src/*.rs"]
+asks = "that the authors, the licence and the changes are named, and that the changed data stays under it."
+met = "all of it stands above."
+texts = ["cc-by-sa-3.0.txt"]
+
 # --- The less usual licences ------------------------------------------------------------------------------------------------
 
 [[kind]]
@@ -1257,11 +1289,16 @@ asks = "what LGPL-2.1-or-later asks."
 met = "the text is here; how the rest is met stands in the entry of each part."
 
 [[kind]]
+licence = "CDDL-1.0"
+asks = "that whoever has the program is told where the source of the files under it is, that those files stay under it, and that its text and the holders' notices go along."
+met = "the text and the notices are here, and the entry of the part names the files and where their source is."
+
+[[kind]]
+licence = "CC-BY-SA-3.0"
+asks = "that the authors, the licence and the changes are named, and that what is made from the work is passed on under the same licence."
+met = "the entry of the part names them; the data file stays under that licence."
+
+[[kind]]
 licence = "MPL-2.0"
 asks = "that whoever has the program is told where the source of the files under it is, and that those files stay under it."
 met = "how stands in the entry of each part."
-
-# --- To settle before a release ----------------------------------------------------------------------------------------------
-
-[[open]]
-what = "flashraw's source is compared once more with LibRaw's and RawSpeed's before the release, as its versions before 0.3.0 followed LGPL code closely (section 5.2, rule 9), and the outcome is written down beside these texts. Neither source is on this PC. Its camera table (flashraw-camera-db, data/cameras.json) belongs to that: its README says that values no picture file could confirm \"are kept as stored\", and not where they come from."

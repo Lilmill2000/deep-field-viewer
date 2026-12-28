@@ -1,0 +1,13 @@
+Creative Commons Attribution-ShareAlike 3.0 Unported
+
+The full text: http://creativecommons.org/licenses/by-sa/3.0/legalcode
+
+RawSpeed's data/cameras.xml says of itself:
+
+License: CC-BY-SA 3.0
+
+This work is licensed under a
+Creative Commons Attribution-ShareAlike 3.0 Unported License.
+
+See more at:
+http://creativecommons.org/licenses/by-sa/3.0/

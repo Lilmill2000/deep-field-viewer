@@ -1,3 +1,6 @@
+// DFV CHANGE: this notice. Tables and routines of this file derive from LibRaw (Copyright (C) 2008-2026 LibRaw LLC; it builds
+// on Dave Coffin's dcraw), rewritten in Rust by flashraw's author. This file is under the CDDL 1.0, LibRaw's second licence:
+// native/third_party/notices/texts/cddl-1.0.txt. What was compared: native/third_party/notices.toml.
 //! The encrypted SR2 private directory of older Sony bodies (DSLR-A700 to A99, NEX, first RX generation).
 //!
 //! IFD0's DNGPrivateData (0xC634) starts with the offset of a small private IFD. Three of its tags (0x7200
