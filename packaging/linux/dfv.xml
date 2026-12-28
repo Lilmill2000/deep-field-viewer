@@ -1,0 +1,97 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Made by packaging/filetypes.py; don't edit it by hand. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="image/jph">
+    <comment>JPEG 2000 picture</comment>
+    <glob pattern="*.jph"/>
+  </mime-type>
+  <mime-type type="image/x-epson-erf">
+    <comment>Camera RAW picture</comment>
+    <glob pattern="*.erf"/>
+  </mime-type>
+  <mime-type type="image/vnd.radiance">
+    <comment>Radiance HDR picture</comment>
+    <glob pattern="*.hdr"/>
+  </mime-type>
+  <mime-type type="image/jls">
+    <comment>JPEG-LS picture</comment>
+    <glob pattern="*.jls"/>
+  </mime-type>
+  <mime-type type="image/x-portable-floatmap">
+    <comment>PFM picture</comment>
+    <glob pattern="*.pfm"/>
+  </mime-type>
+  <mime-type type="image/x-portable-arbitrarymap">
+    <comment>PAM picture</comment>
+    <glob pattern="*.pam"/>
+  </mime-type>
+  <mime-type type="image/x-im">
+    <comment>IM picture</comment>
+    <glob pattern="*.im"/>
+  </mime-type>
+  <mime-type type="image/x-msp">
+    <comment>MSP picture</comment>
+    <glob pattern="*.msp"/>
+  </mime-type>
+  <mime-type type="image/x-dcx">
+    <comment>DCX picture</comment>
+    <glob pattern="*.dcx"/>
+  </mime-type>
+  <mime-type type="image/x-blp">
+    <comment>BLP picture</comment>
+    <magic priority="50">
+      <match type="string" offset="0" value="BLP1"/>
+      <match type="string" offset="0" value="BLP2"/>
+    </magic>
+    <glob pattern="*.blp"/>
+  </mime-type>
+  <mime-type type="image/x-dpx">
+    <comment>DPX picture</comment>
+    <glob pattern="*.dpx"/>
+  </mime-type>
+  <mime-type type="image/jpeg">
+    <glob pattern="*.mpo"/>
+  </mime-type>
+  <mime-type type="image/tiff">
+    <glob pattern="*.btf"/>
+  </mime-type>
+  <mime-type type="image/tiff">
+    <glob pattern="*.tf8"/>
+  </mime-type>
+  <mime-type type="image/heif">
+    <glob pattern="*.heics"/>
+  </mime-type>
+  <mime-type type="image/vnd.adobe.photoshop">
+    <glob pattern="*.psb"/>
+  </mime-type>
+  <mime-type type="image/x-sgi">
+    <glob pattern="*.bw"/>
+  </mime-type>
+  <mime-type type="application/dicom">
+    <glob pattern="*.dicom"/>
+  </mime-type>
+  <mime-type type="image/x-dcraw">
+    <glob pattern="*.srw"/>
+  </mime-type>
+  <mime-type type="image/x-dcraw">
+    <glob pattern="*.3fr"/>
+  </mime-type>
+  <mime-type type="image/x-dcraw">
+    <glob pattern="*.rwl"/>
+  </mime-type>
+  <mime-type type="image/x-dcraw">
+    <glob pattern="*.iiq"/>
+  </mime-type>
+  <mime-type type="image/x-dcraw">
+    <glob pattern="*.mos"/>
+  </mime-type>
+  <mime-type type="image/x-dcraw">
+    <glob pattern="*.mef"/>
+  </mime-type>
+  <mime-type type="image/x-dcraw">
+    <glob pattern="*.fff"/>
+  </mime-type>
+  <mime-type type="image/x-dcraw">
+    <glob pattern="*.gpr"/>
+  </mime-type>
+</mime-info>

@@ -1,0 +1,189 @@
+# The Linux downloads (P6-R3, docs/PHASE6_DESIGN.md 7.4): the .tar.gz and the AppImage, for x86-64 and Arm, made by
+# packaging/linux/build.sh and tried on Debian 10, Ubuntu 24.04 and Fedora. It publishes nothing: release.yml (R8)
+# calls it for a version tag and publishes what it leaves as the artifacts `linux-package-x64` and `-arm64`.
+#
+#   program   the program, in the container with the oldest C library it runs on
+#   package   both downloads from it, looked through (packaging/check_package.py)
+#   try       each on systems as they come: converted without a display, then a window under Xvfb
+name: Linux packages
+
+on:
+  push:
+    branches: [native-dev]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-linux-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHONUTF8: "1"
+  # As in native.yml, whose cached libraries these are: what is changed there is changed here.
+  NASM: "3.02"
+  NASM_SHA256: 87336eba53b4acfe917424ab5d500d2b0054d9f5148d35c2273ccf2cfb712f0d
+  NINJA: ninja==1.13.2
+    --hash=sha256:65a24341b5ac09fcadcc37082660be40a94174e51a937fabf6e2cae26225fa2c
+    --hash=sha256:d775a5e43e9088f507a6250d57fcf5678eb31268c545feb5064ffeee33735622
+
+jobs:
+  program:
+    name: program (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, os: ubuntu-24.04, image: "quay.io/pypa/manylinux_2_28_x86_64:2026.12.19-1@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7" }
+          - { arch: arm64, os: ubuntu-24.04-arm, image: "quay.io/pypa/manylinux_2_28_aarch64:2026.12.19-1@sha256:1f465d74b21124b939ef162897c89b92d97d287e3e82480618edd5a9ae5126a6" }
+    runs-on: ${{ matrix.os }}
+    container:
+      image: ${{ matrix.image }}
+      volumes: ["/home/runner/.rustup:/opt/rustup", "/home/runner/.cargo:/opt/cargo"]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The container's tools
+        run: |
+          # Ninja is all the image lacks; the Rust is the runner's.
+          echo "$NINJA" > "$RUNNER_TEMP/ninja.txt"
+          python=/opt/python/cp312-cp312/bin
+          $python/python -m pip install -q --no-deps --only-binary :all: --require-hashes -r "$RUNNER_TEMP/ninja.txt"
+          $python/ninja --version
+          { echo "RUSTUP_HOME=/opt/rustup"; echo "CARGO_HOME=/opt/cargo"; } >> "$GITHUB_ENV"
+          { echo $python; echo /opt/cargo/bin; } >> "$GITHUB_PATH"
+      # The package names the licences of one version of Rust: it is built with that one.
+      - name: Rust, the version of the licences
+        run: |
+          rust=$(python3 packaging/unix.py rust ${{ matrix.arch }})
+          rustup toolchain install "$rust" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$rust" >> "$GITHUB_ENV"
+      - name: NASM, kept
+        if: matrix.arch == 'x64'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          path: ~/nasm
+          key: nasm-${{ env.NASM_SHA256 }}-${{ matrix.os }}-2.28
+      - name: NASM
+        if: matrix.arch == 'x64'
+        run: |
+          if [ ! -x ~/nasm/nasm ]; then
+            mkdir -p ~/nasm/src && cd ~/nasm/src
+            curl -fsSL --retry 3 -o ../nasm.tar.xz "https://www.nasm.us/pub/nasm/releasebuilds/$NASM/nasm-$NASM.tar.xz"
+            echo "$NASM_SHA256  ../nasm.tar.xz" | sha256sum -c -
+            tar -xf ../nasm.tar.xz --strip-components=1
+            ./configure > /dev/null
+            make -j4 nasm > /dev/null
+            cp nasm ..
+            cd ..
+            rm -rf src nasm.tar.xz
+          fi
+          ~/nasm/nasm -v
+          echo ~/nasm >> "$GITHUB_PATH"
+      - name: What the libraries are built from
+        id: libraries
+        run: echo "key=$(python3 -I native/third_party/build_deps.py --key)" | tee -a "$GITHUB_OUTPUT"
+      - name: Libraries, kept
+        id: kept
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          path: native/third_party/out
+          key: libraries-${{ matrix.os }}-2.28-${{ steps.libraries.outputs.key }}
+          restore-keys: libraries-${{ matrix.os }}-2.28-
+      - name: Build the libraries
+        if: steps.kept.outputs.cache-hit != 'true'
+        run: python3 -I native/third_party/build_deps.py --fetch
+      - name: Build the program
+        run: bash packaging/linux/build.sh program
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-program-${{ matrix.arch }}
+          path: native/target/package/release/dfv_app
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    name: package (${{ matrix.arch }})
+    needs: program
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, os: ubuntu-24.04 }
+          - { arch: arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-program-${{ matrix.arch }}
+          path: program
+      - name: The version is the tag's
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          eval "$(python3 packaging/unix.py names | grep '^version=')"
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "Tag $GITHUB_REF_NAME, but native/dfv_app/Cargo.toml says $version"; exit 1; }
+      - name: What packs and checks
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends squashfs-tools binutils desktop-file-utils shared-mime-info shellcheck fuse3 > /dev/null
+          chmod 755 program/dfv_app
+      - name: The scripts, the desktop file and the file types
+        run: |
+          # (Its hints on style stop nobody.)
+          shellcheck --severity=warning packaging/linux/*.sh packaging/macos/build.sh
+          desktop-file-validate packaging/linux/dfv.desktop
+          python3 packaging/check_package.py mimes
+      - name: Package
+        run: bash packaging/linux/build.sh package --program program/dfv_app --fetch
+      - name: The AppImage, mounted as on a desktop
+        run: |
+          cd build/release
+          ls -l /dev/fuse
+          ./*.AppImage --version
+          ./*.AppImage convert ../../icon.ico "$RUNNER_TEMP/icon.png"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-package-${{ matrix.arch }}
+          path: build/release/
+          if-no-files-found: error
+
+  try:
+    name: ${{ matrix.system.name }} (${{ matrix.machine.arch }})
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        machine:
+          - { arch: x64, os: ubuntu-24.04 }
+          - { arch: arm64, os: ubuntu-24.04-arm }
+        # Docker's own images, by the hashes its hub gave for these tags on 2026-12-25 (for all processors).
+        system:
+          - { name: Debian 10, image: "debian:10@sha256:58ce6f1271ae1c8a2006ff7d3e54e9874d839f573d8009c20154ad0f2fb0a225" }
+          - { name: Ubuntu 24.04, image: "ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09" }
+          - { name: Fedora 45, image: "fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c" }
+    runs-on: ${{ matrix.machine.os }}
+    timeout-minutes: 20
+    env:
+      IMAGE: ${{ matrix.system.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-package-${{ matrix.machine.arch }}
+          path: package
+      - name: Convert, without a display and without the net
+        run: docker run --rm --network none -v "$PWD:/dfv:ro" "$IMAGE" sh /dfv/packaging/linux/try.sh convert /dfv/package
+      - name: A picture in the window, under Xvfb
+        run: docker run --rm -e GITHUB_ACTIONS -v "$PWD:/dfv:ro" "$IMAGE" sh /dfv/packaging/linux/try.sh window /dfv/package

@@ -1,92 +1,64 @@
 <#
-Builds the downloadable release into build\release:
+Builds the Windows downloads into build\release (P6-R2, docs/PHASE6_DESIGN.md 7.4):
   DeepFieldViewer-<version>-Setup.exe     one-click installer (no admin needed)
   DeepFieldViewer-<version>-Portable.zip  extract anywhere and run, nothing installed
 
-Releases are normally built (and signed) by GitHub Actions, see
-.github\workflows\build.yml. To build locally you need the repo's .venv with
-requirements.txt + pyinstaller, and Inno Setup 6 (winget install JRSoftware.InnoSetup).
+    powershell -ExecutionPolicy Bypass -File packaging\build.ps1 [-Stage all|app|package] [-Python <python.exe>]
 
-    powershell -ExecutionPolicy Bypass -File packaging\build.ps1 [-Stage all|app|package] [-Python <python.exe>] [-SelfTest]
+  -Stage app      only the app folder (build\dist\Deep Field Viewer): both programs,
+                  from one build (native\build_app.ps1 -Package), and the licences
+  -Stage package  only the installer and the zip, from an app folder that is there
 
-  -Stage app      only the standalone app folder (build\dist\Deep Field Viewer)
-  -Stage package  only the installer and zip, from an existing app folder
-                  (the GitHub workflow signs the app's exe in between)
-  -SelfTest       after the app stage, run the built exe's --self-test on a test
-                  TIFF and a Rice-packed FITS, and check that dfv_core.dll and the
-                  codecs did their part (packaging\check_self_test.py)
+Whoever signs does it in between: first `Deep Field Viewer.exe` and `.com` in the app
+folder, then the installer (.github\workflows\package-windows.yml has the steps).
+Nothing here asks for a key. The version is the one in native\dfv_app\Cargo.toml.
+packaging\check_package.py looks at what was made and refuses what shouldn't be shipped.
 
-dfv_core.dll must be built first (native\build.ps1); the app stage stops without it.
+Needs what native\build_app.ps1 needs, its libraries (-Deps), Python 3.11 or later and
+Inno Setup 6. Nothing is installed or registered, and no installer is run.
 #>
 param(
     [ValidateSet('all', 'app', 'package')] [string]$Stage = 'all',
-    [string]$Python,
-    [switch]$SelfTest
+    [string]$Python
 )
 $ErrorActionPreference = 'Stop'
-$Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+$Root = Split-Path -Parent $PSScriptRoot
 if (-not $Python) { $Python = Join-Path $Root '.venv\Scripts\python.exe' }
-$Version = (& $Python -c "import ast,sys; t=open(sys.argv[1],encoding='utf-8').read(); print(next(n.value.value for n in ast.parse(t).body if isinstance(n, ast.Assign) and getattr(n.targets[0],'id','')=='__version__'))" (Join-Path $Root 'deep_field_viewer.py')).Trim()
+if (-not (Test-Path $Python)) { $Python = (Get-Command python).Source }
+$Version = & $Python -c "import sys; sys.path.insert(0, sys.argv[1]); import filetypes; print(filetypes.version())" $PSScriptRoot
+if ($LASTEXITCODE -ne 0) { throw 'No version in native\dfv_app\Cargo.toml' }
 Write-Host "Deep Field Viewer $Version, stage: $Stage"
 
-$dist = Join-Path $Root 'build\dist'
+$dist = Join-Path $Root 'build\dist\Deep Field Viewer'
 $release = Join-Path $Root 'build\release'
 
 if ($Stage -in 'all', 'app') {
-    # Stamp the version into the exe's version resource.
-    $parts = $Version.Split('.') + @('0', '0', '0')
-    $tuple = ($parts[0..3] -join ', ')
-    $vi = Join-Path $PSScriptRoot 'version_info.txt'
-    (Get-Content $vi -Raw) `
-        -replace 'filevers=\([^)]*\)', "filevers=($tuple)" -replace 'prodvers=\([^)]*\)', "prodvers=($tuple)" `
-        -replace "'(FileVersion|ProductVersion)', '[^']*'", "'`$1', '$Version'" |
-        Set-Content $vi -Encoding utf8 -NoNewline
-
-    Push-Location $PSScriptRoot
-    try {
-        & $Python -m PyInstaller --noconfirm --clean --log-level WARN `
-            --distpath $dist --workpath (Join-Path $Root 'build\work') deep_field_viewer.spec
-        if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed' }
-    } finally { Pop-Location }
-
-    if ($SelfTest) {
-        $exe = Join-Path $dist 'Deep Field Viewer\Deep Field Viewer.exe'
-        $tests = Join-Path $Root 'build\selftest'
-        New-Item -ItemType Directory -Force $tests | Out-Null
-        foreach ($t in @(@{ file = 'test.tif'; size = @('4000', '3000'); how = 'deflate TIFF' },
-                         @{ file = 'rice.fits'; size = @(); how = '16-bit FITS, unpacked' })) {
-            $image = Join-Path $tests $t.file
-            & $Python (Join-Path $PSScriptRoot 'make_test_image.py') $image @($t.size)
-            if ($LASTEXITCODE -ne 0) { throw "Could not write $($t.file)" }
-            & $Python (Join-Path $PSScriptRoot 'check_self_test.py') $exe $image (Join-Path $tests ($t.file + '-out')) --load-how $t.how
-            if ($LASTEXITCODE -ne 0) { throw "The built app failed its self-test on $($t.file)" }
-        }
-    }
+    & (Join-Path $Root 'native\build_app.ps1') -Package
+    $built = Join-Path $Root 'native\target\package\release'
+    if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }
+    New-Item -ItemType Directory -Force $dist | Out-Null
+    Copy-Item (Join-Path $built 'dfv_app.exe') (Join-Path $dist 'Deep Field Viewer.exe')
+    Copy-Item (Join-Path $built 'dfv_console.exe') (Join-Path $dist 'Deep Field Viewer.com')
+    Copy-Item (Join-Path $Root 'LICENSE') (Join-Path $dist 'LICENSE.txt')
+    Copy-Item (Join-Path $Root 'native\third_party\notices\windows.txt') (Join-Path $dist 'licences.txt')
+    & $Python (Join-Path $PSScriptRoot 'filetypes.py') --check --app (Join-Path $dist 'Deep Field Viewer.exe')
+    if ($LASTEXITCODE -ne 0) { throw 'The file types are not those of this program' }
+    & $Python (Join-Path $PSScriptRoot 'check_package.py') app
+    if ($LASTEXITCODE -ne 0) { throw 'The app folder is not as it must be' }
 }
 
 if ($Stage -in 'all', 'package') {
-    if (-not (Test-Path (Join-Path $dist 'Deep Field Viewer\Deep Field Viewer.exe'))) {
-        throw "No app folder in ${dist}: run the 'app' stage first"
-    }
+    if (-not (Test-Path (Join-Path $dist 'Deep Field Viewer.exe'))) { throw "No app folder in ${dist}: run the 'app' stage first" }
     $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
               "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $iscc) { throw 'Inno Setup 6 not found (winget install JRSoftware.InnoSetup)' }
-    # A backslash sequence turned into a control character by some tool once broke the
-    # installer's #include line; refuse to build with one.
-    $iss = Join-Path $PSScriptRoot 'installer.iss'
-    $bad = @([IO.File]::ReadAllBytes($iss) | Where-Object { $_ -lt 32 -and $_ -notin 9, 10, 13 })
-    if ($bad.Count) { throw "installer.iss holds $($bad.Count) control character(s)" }
-    # The installer offers the app under "Open with" for every type it reads.
-    & $Python (Join-Path $PSScriptRoot 'filetypes.py') (Join-Path $Root 'build\filetypes.iss')
-    if ($LASTEXITCODE -ne 0) { throw 'Could not list the file types' }
-    Push-Location $PSScriptRoot
-    try {
-        & $iscc /Q "/DAppVersion=$Version" installer.iss
-        if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed' }
-    } finally { Pop-Location }
-
-    $zip = Join-Path $release "DeepFieldViewer-$Version-Portable.zip"
-    Remove-Item $zip -ErrorAction SilentlyContinue
-    & $Python -c "import shutil,sys; shutil.make_archive(sys.argv[1][:-4], 'zip', sys.argv[2], 'Deep Field Viewer')" $zip $dist
-    Get-ChildItem $release | Select-Object Name, @{n='MB'; e={[math]::Round($_.Length / 1MB, 1)}} | Format-Table -AutoSize
+    if (Test-Path $release) { Remove-Item $release -Recurse -Force }
+    New-Item -ItemType Directory -Force $release | Out-Null
+    & $iscc /Q "/DAppVersion=$Version" (Join-Path $PSScriptRoot 'installer.iss')
+    if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed' }
+    & $Python -c "import shutil, sys; shutil.make_archive(sys.argv[1], 'zip', sys.argv[2], 'Deep Field Viewer')" `
+        (Join-Path $release "DeepFieldViewer-$Version-Portable") (Split-Path -Parent $dist)
+    if ($LASTEXITCODE -ne 0) { throw 'Making the zip failed' }
+    & $Python (Join-Path $PSScriptRoot 'check_package.py') release --iscc $iscc
+    if ($LASTEXITCODE -ne 0) { throw 'The downloads are not as they must be' }
 }

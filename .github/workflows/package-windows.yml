@@ -1,0 +1,200 @@
+# The Windows downloads (P6-R2, docs/PHASE6_DESIGN.md 7.4): the installer and the
+# portable zip, made by packaging/build.ps1 and tried on x86-64 and on Arm (where
+# Windows runs the same program). It publishes nothing: release.yml (R8) calls it
+# for a version tag and publishes what it leaves as the artifact `windows-package`.
+#
+# Code signing (SignPath Foundation) switches on once the repository variable
+# SIGNPATH_ORGANIZATION_ID and the secret SIGNPATH_API_TOKEN exist, and for version
+# tags only, since a person has to approve every release there: both programs are
+# signed first, the installer is built around them, then the installer is signed.
+name: Windows package
+
+on:
+  push:
+    branches: [native-dev]
+  workflow_dispatch:
+  workflow_call:
+    secrets:
+      SIGNPATH_API_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-windows-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  build:
+    name: build
+    runs-on: windows-2025
+    timeout-minutes: 340 # (a signature waits for a person)
+    env:
+      SIGN: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && startsWith(github.ref, 'refs/tags/v') }}
+      PYTHONUTF8: "1"
+    steps:
+      - name: Files as they are in the repository
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./native/ci/windows-tools
+      - name: Version
+        id: version
+        run: |
+          $v = python -c "import sys; sys.path.insert(0, 'packaging'); import filetypes; print(filetypes.version())"
+          if ($LASTEXITCODE -ne 0) { throw 'No version in native\dfv_app\Cargo.toml' }
+          if ($env:GITHUB_REF -like 'refs/tags/v*' -and $env:GITHUB_REF_NAME -ne "v$v") {
+            throw "Tag $env:GITHUB_REF_NAME doesn't match version $v in native\dfv_app\Cargo.toml"
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          "Version $v, signing: $env:SIGN"
+      # The package names the licences of one version of Rust: it is built with that one.
+      - name: Rust, the version of the licences
+        run: |
+          $rust = (Select-String -Path native\third_party\notices\windows.txt -Pattern "^  Rust's standard library +(\S+)").Matches[0].Groups[1].Value
+          rustup toolchain install "$rust-x86_64-pc-windows-gnu" --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw "No Rust $rust" }
+      - name: Inno Setup
+        run: |
+          choco install innosetup --version 6.7.3 --allow-downgrade --no-progress -y
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup was not installed' }
+
+      # As in native.yml, whose libraries these are.
+      - name: What the libraries are built from
+        id: libraries
+        shell: bash
+        run: |
+          perl="$(cygpath -m /usr/bin/perl.exe)"
+          echo "perl=$perl" >> "$GITHUB_OUTPUT"
+          echo "key=$(python -I native/third_party/build_deps.py --perl "$perl" --key)" | tee -a "$GITHUB_OUTPUT"
+      # (Not for what is signed: SignPath wants that built from its sources alone, nothing of an earlier build in it.)
+      - name: Libraries, kept
+        id: kept
+        if: env.SIGN != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          path: native/third_party/out
+          key: libraries-windows-${{ steps.libraries.outputs.key }}
+          restore-keys: libraries-windows-
+      - name: Build the libraries
+        if: steps.kept.outputs.cache-hit != 'true'
+        shell: bash
+        run: python -I native/third_party/build_deps.py --perl "${{ steps.libraries.outputs.perl }}" --fetch
+
+      - name: Build both programs
+        run: packaging\build.ps1 -Stage app -Python (Get-Command python).Source
+
+      - name: Upload the programs for signing
+        if: env.SIGN == 'true'
+        id: upload-app
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app-unsigned
+          path: build/dist/
+          retention-days: 1
+      - name: Sign the programs (waits for approval in SignPath)
+        if: env.SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'deep-field-viewer' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: app
+          github-artifact-id: ${{ steps.upload-app.outputs.artifact-id }}
+          parameters: |
+            version: "${{ steps.version.outputs.version }}"
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 14400
+          output-artifact-directory: build/dist-signed
+      - name: Use the signed programs
+        if: env.SIGN == 'true'
+        run: |
+          Remove-Item build\dist -Recurse -Force
+          Move-Item build\dist-signed build\dist
+          foreach ($name in 'Deep Field Viewer.exe', 'Deep Field Viewer.com') {
+            $sig = Get-AuthenticodeSignature "build\dist\Deep Field Viewer\$name"
+            "${name}: $($sig.Status) by $($sig.SignerCertificate.Subject)"
+            if ($sig.Status -ne 'Valid') { throw "$name did not come back signed" }
+          }
+
+      - name: Build the installer and the zip
+        run: packaging\build.ps1 -Stage package -Python (Get-Command python).Source
+
+      - name: Upload the installer for signing
+        if: env.SIGN == 'true'
+        id: upload-setup
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: setup-unsigned
+          path: build/release/DeepFieldViewer-${{ steps.version.outputs.version }}-Setup.exe
+          retention-days: 1
+      - name: Sign the installer (waits for approval in SignPath)
+        if: env.SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'deep-field-viewer' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.upload-setup.outputs.artifact-id }}
+          parameters: |
+            version: "${{ steps.version.outputs.version }}"
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 14400
+          output-artifact-directory: build/setup-signed
+      - name: Use the signed installer
+        if: env.SIGN == 'true'
+        run: |
+          $name = "DeepFieldViewer-${{ steps.version.outputs.version }}-Setup.exe"
+          Copy-Item "build\setup-signed\$name" "build\release\$name" -Force
+          $sig = Get-AuthenticodeSignature "build\release\$name"
+          "Installer: $($sig.Status) by $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') { throw 'The installer did not come back signed' }
+
+      - name: Hashes
+        run: Get-ChildItem build\release | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-package
+          path: build/release/
+          if-no-files-found: error
+
+  test:
+    name: install, update, uninstall on ${{ matrix.os }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-package
+          path: package
+      - name: Install, convert, open, uninstall
+        run: |
+          python packaging\windows\test_setup.py install (Get-Item package\*-Setup.exe).FullName
+          if ($LASTEXITCODE -ne 0) { throw 'The install failed its test' }
+      - name: The published 1.1.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.1.0 --repo $env:GITHUB_REPOSITORY --pattern DeepFieldViewer-1.1.0-Setup.exe --dir old
+          if ($LASTEXITCODE -ne 0) { throw '1.1.0 was not to be had' }
+      - name: Update from 1.1.0 while it is open, open by its entry, uninstall
+        run: |
+          python packaging\windows\test_setup.py update (Get-Item package\*-Setup.exe).FullName --old (Get-Item old\*-Setup.exe).FullName
+          if ($LASTEXITCODE -ne 0) { throw 'The update failed its test' }

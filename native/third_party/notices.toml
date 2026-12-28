@@ -65,8 +65,8 @@ why = "The package holds no licence file, its Cargo.toml says MIT. What it is po
 crates = ["accesskit", "accesskit_consumer", "accesskit_windows"]
 licence = "MIT"
 file = "accesskit-mit.txt"
-from = "MIT, the standard text with the holder the head of each of its files names"
-why = "The packages hold no licence file; their files point to LICENSE-MIT of the project (github.com/AccessKit/accesskit), which the packages leave out."
+from = "MIT, LICENSE-MIT of the project, which names no holder, with the one the head of each of its files names"
+why = "The packages hold no licence file; their files point to LICENSE-MIT of the project (github.com/AccessKit/accesskit), which the packages leave out. Compared with it on 2026-12-27: the same words."
 
 # --- What crates and libraries say beside their licence files ------------------------------------------------------------
 # words: what notices.py found, with * for any: another licence's name ("GPL in src/x.c"; GPL, MPL, OFL, commercial, MIT,
@@ -1153,7 +1153,16 @@ licence = "MIT AND LGPL-2.1-only AND BSD-2-Clause AND BSD-3-Clause AND Zlib"
 page = "https://github.com/AppImage/type2-runtime"
 use = "Only in the AppImage, not in the .tar.gz: the small program at its start that makes the rest of the file readable and starts Deep Field Viewer. It is the AppImage project's own, unchanged, and holds libfuse 3.15.0 with one change by that project (LGPL 2.1, by Miklos Szeredi, Nikolaus Rath and others), squashfuse 0.5.2 (BSD, two clauses), Zstandard (BSD, three clauses), zlib, mimalloc and musl (MIT, with parts by others under like terms, as its file COPYRIGHT lists them)."
 met = "Deep Field Viewer is a program of its own in the file system behind it and shares no code with it. The source of all of it, the change to libfuse and the scripts that build it are at the page above under the tag 20251108; whoever builds it with another libfuse puts it before the file system that --appimage-offset points to."
-texts = ["appimage-runtime.txt", "lgpl-2.1.txt", "squashfuse.txt", "zstd.txt", "zlib.txt"]
+texts = ["appimage-runtime.txt", "lgpl-2.1.txt", "squashfuse.txt", "zstd.txt", "zlib.txt", "musl.txt"]
+
+[[ported]]
+name = "X.Org's rgb"
+version = "1.3"
+licence = "MIT-open-group AND MIT"
+page = "https://gitlab.freedesktop.org/xorg/app/rgb"
+use = "The names and values of its rgb.txt, in an order of the program's own, for the colours that an XPM file names."
+files = ["dfv_engine/src/rare/legacy/xpm.rs"]
+texts = ["x11-rgb.txt"]
 
 # --- The less usual licences ------------------------------------------------------------------------------------------------
 
@@ -1190,6 +1199,11 @@ met = "its text is here, and the entry of the part says so."
 [[kind]]
 licence = "MIT-Modern-Variant"
 asks = "its notice and the paragraphs on liability in all copies."
+met = "its text is here."
+
+[[kind]]
+licence = "MIT-open-group"
+asks = "its notice in all copies and in the documentation, and that The Open Group's name is not used to advertise."
 met = "its text is here."
 
 [[kind]]
@@ -1251,11 +1265,3 @@ met = "how stands in the entry of each part."
 
 [[open]]
 what = "flashraw's source is compared once more with LibRaw's and RawSpeed's before the release, as its versions before 0.3.0 followed LGPL code closely (section 5.2, rule 9), and the outcome is written down beside these texts. Neither source is on this PC. Its camera table (flashraw-camera-db, data/cameras.json) belongs to that: its README says that values no picture file could confirm \"are kept as stored\", and not where they come from."
-
-[[open]]
-what = "appimage-runtime.txt, squashfuse.txt and zstd.txt in notices/texts hold the holders and licences that the projects' own pages named on 2026-12-25, with the standard wordings: their files were read, not fetched. Compare them with LICENSE of AppImage/type2-runtime (20251108), squashfuse 0.5.2, zstd and mimalloc, and musl's COPYRIGHT, once they may be downloaded."
-
-[[open]]
-file = "dfv_engine/src/rare/legacy/xpm.rs"
-holds = "X11's colours (its rgb.txt)"
-what = "dfv_engine/src/rare/legacy/x11_colours.txt holds the names and values of X.Org's rgb.txt (1.3, as Ubuntu's x11-common 7.7 has it), in an order of our own, and nine more of CSS. The package names no licence for that file, and its project's text isn't on this PC. Fetch the licence of X.Org's rgb and print it, or write down that a list of names and numbers needs none."

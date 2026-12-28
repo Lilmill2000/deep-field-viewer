@@ -1,0 +1,2 @@
+# Shell reads a carriage return as a letter: these are for Linux and macOS, also from a checkout made on Windows.
+*.sh text eol=lf
