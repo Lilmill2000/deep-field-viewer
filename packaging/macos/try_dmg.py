@@ -92,8 +92,9 @@ def main():
             must(set(endings) == opens, f"`formats` and Info.plist differ by {sorted(set(endings) ^ opens)}")
             print(f"--version, formats and convert from the .dmg on {os.uname().machine}; {len(endings)} endings in Info.plist")
 
-            subprocess.run(["ditto", str(app), str(copy)], check=True)
+            # (Asked before the copy is there: macOS may learn of it by itself.)
             before = offered(endings, Path(tmp).resolve())
+            subprocess.run(["ditto", str(app), str(copy)], check=True)
             subprocess.run([LSREGISTER, "-f", str(copy)], check=True)
             # (It learns of an app on a thread of its own.)
             for wait in (0, 5, 20):
@@ -104,7 +105,7 @@ def main():
                     break
             must(not lacks, f"Launch Services doesn't offer the app for {len(lacks)}: {lacks}; for a PNG it has {after['png']}")
             taken = [e for e in endings if before[e][0] and after[e][0] != before[e][0]]
-            must(not taken, f"the app made itself the default for {taken}")
+            must(not taken, "another default than before for " + ", ".join(f"{e} ({before[e][0]}, now {after[e][0]})" for e in taken))
             alone = [e for e in endings if after[e][0] == str(copy)]
             print(f"offered for {len(endings) - len(lacks)} of {len(endings)} endings; {len(alone)} that nothing else opens: {' '.join(alone)}")
             shows(copy, copy / "Contents" / "MacOS" / filetypes.NAME, Path(tmp).resolve())
