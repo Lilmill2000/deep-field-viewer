@@ -146,9 +146,9 @@ fn what_is_large_opens_with_little_memory_too() {
     let mut wrong = Vec::new();
     let large = Some((4000, 5176));
     for (name, data, size, ram) in [
-        ("masks", pages::masks(100), large, 1000),
+        ("masks", pages::masks(100), Some((2000, 2588)), 400),
         ("tiles", pages::full_tiles(30_000), large, 700),
-        ("masks in masks", pages::deep_masks(3, 300), Some((3000, 3882)), 1000),
+        ("masks in masks", pages::deep_masks(3, 300), Some((1500, 1941)), 700),
     ] {
         let file = folder.join(format!("{name}.pdf"));
         std::fs::write(&file, data).unwrap();
