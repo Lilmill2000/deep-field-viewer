@@ -1,6 +1,8 @@
+use crate::path::FEW;
 use crate::{Renderer, convert_fill_rule, drawn_box};
 use hayro_interpret::font::{Glyph, GlyphRun, OutlineGlyph};
 use hayro_interpret::hayro_cmap::WritingMode;
+use hayro_interpret::hayro_syntax::dfv::check;
 use hayro_interpret::{DrawMode, DrawProps, FillRule, Paint, StrokeProps};
 use kurbo::{Affine, BezPath, Rect, Shape};
 use std::rc::Rc;
@@ -22,7 +24,13 @@ impl Renderer<'_> {
                 let id = glyph.identifier().glyph_key();
                 let (outline, transform, _) =
                     self.fill_outline(glyph, id, props.transform * transform, hint);
-                self.before_vello(Some(drawn_box(outline.control_box(), transform, &DrawMode::Fill(FillRule::NonZero)))); // DFV CHANGE
+                // DFV CHANGE
+                let mode = DrawMode::Fill(FillRule::NonZero);
+                let bbox = drawn_box(outline.control_box(), transform, &mode);
+                self.before_vello(Some(bbox));
+                if self.is_left_out(bbox, outline.elements().len(), props.soft_mask.as_ref(), &mode) {
+                    return;
+                }
                 let props = DrawProps { transform, ..props };
 
                 self.fill_path(outline.as_ref(), props, FillRule::NonZero);
@@ -46,8 +54,12 @@ impl Renderer<'_> {
             Glyph::Outline(glyph) => {
                 let outline = self.cached_outline(glyph, glyph.identifier().glyph_key());
                 // DFV CHANGE
-                let bbox = transform.transform_rect_bbox(outline.control_box());
-                self.before_vello(Some(drawn_box(bbox, props.transform, &DrawMode::Stroke(stroke_props.clone()))));
+                let mode = DrawMode::Stroke(stroke_props.clone());
+                let bbox = drawn_box(transform.transform_rect_bbox(outline.control_box()), props.transform, &mode);
+                self.before_vello(Some(bbox));
+                if self.is_left_out(bbox, outline.elements().len(), props.soft_mask.as_ref(), &mode) {
+                    return;
+                }
                 self.stroke_path(
                     &(transform * outline.as_ref().clone()),
                     props,
@@ -221,7 +233,7 @@ impl Renderer<'_> {
                 let clip_path = self.begin_fill_run(props, Rect::ZERO);
                 let room = self.room(props); // DFV CHANGE: the letters are written down there.
                 for glyph in glyph_run.glyphs() {
-                    crate::one_more(0); // DFV CHANGE
+                    check(); // DFV CHANGE
                     let Glyph::Outline(outline) = &**glyph else {
                         continue;
                     };
@@ -235,12 +247,22 @@ impl Renderer<'_> {
                     let cover = if use_cache { self.cover(id, hinted, &path, transform) } else { None };
                     let bbox = match &cover {
                         Some(None) => continue,
-                        Some(Some((cover, x, y))) if self.plain_letter(cover, (*x, *y), color, room.as_ref()) => continue,
                         Some(Some((cover, x, y))) => cover.at(*x, *y),
                         None => transform.transform_rect_bbox(path.control_box()).inflate(4.0, 4.0),
                     };
+                    let out = self.misses_rows(bbox) && path.elements().len() < FEW;
+                    if !out {
+                        crate::one_more(0);
+                    }
+                    match &cover {
+                        Some(Some((cover, x, y))) if self.plain_letter(cover, (*x, *y), color, room.as_ref()) => continue,
+                        _ => {}
+                    }
                     if self.before_vello(Some(bbox)) {
                         let _ = self.begin_fill_run(props, Rect::ZERO); // (A colour: no clip.)
+                    }
+                    if out {
+                        continue;
                     }
                     if let Some(Some((cover, x, y))) = cover {
                         cover.fill(self.ctx, bbox, (x, y), color);
@@ -256,7 +278,14 @@ impl Renderer<'_> {
             Paint::Pattern(_) => {
                 let outlines = self.transformed_fill_outlines(glyph_run, props.transform);
                 let bbox = Self::outline_bbox(&outlines);
-                self.before_vello(Some(drawn_box(bbox, props.transform, &DrawMode::Fill(FillRule::NonZero)))); // DFV CHANGE
+                // DFV CHANGE
+                let mode = DrawMode::Fill(FillRule::NonZero);
+                let drawn = drawn_box(bbox, props.transform, &mode);
+                self.before_vello(Some(drawn));
+                let most = outlines.iter().map(|outline| outline.elements().len()).max().unwrap_or(0);
+                if self.is_left_out(drawn, most, props.soft_mask.as_ref(), &mode) {
+                    return;
+                }
                 let clip_path = self.begin_fill_run(props, bbox);
                 for outline in &outlines {
                     crate::one_more(outline.elements().len()); // DFV CHANGE
@@ -275,17 +304,24 @@ impl Renderer<'_> {
         stroke_props: &StrokeProps,
     ) {
         // DFV CHANGE
+        let mut most = 0;
         let bbox = glyph_run.glyphs().iter().filter_map(|glyph| {
             let Glyph::Outline(outline) = &**glyph else {
                 return None;
             };
             let outline = self.cached_outline(outline, outline.identifier().glyph_key());
+            most = most.max(outline.elements().len());
             (!outline.is_empty()).then(|| glyph.transform().transform_rect_bbox(outline.control_box()))
         });
         let Some(bbox) = bbox.reduce(|a, b| a.union(b)) else {
             return;
         };
-        self.before_vello(Some(drawn_box(bbox, props.transform, &DrawMode::Stroke(stroke_props.clone()))));
+        let mode = DrawMode::Stroke(stroke_props.clone());
+        let drawn = drawn_box(bbox, props.transform, &mode);
+        self.before_vello(Some(drawn));
+        if self.is_left_out(drawn, most, props.soft_mask.as_ref(), &mode) {
+            return;
+        }
         match &props.paint {
             Paint::Color(_) => {
                 let clip_path = self.begin_stroke_run(props, stroke_props, Rect::ZERO);

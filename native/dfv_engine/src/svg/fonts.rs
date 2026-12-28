@@ -16,6 +16,7 @@ use skrifa::raw::TableProvider;
 use skrifa::{FontRef, MetadataProvider};
 use usvg::{Font, FontData, FontKey, FontResolver};
 
+use crate::error::{Error, ErrorKind};
 use crate::mapped::Mapped;
 
 /// How many font files have been opened (tests/svg.rs).
@@ -164,11 +165,29 @@ impl Known {
 impl Opened {
     fn new(key: FontKey) -> Option<Opened> {
         let named = list().get(key.0 as u32 as usize)?;
-        let file = Mapped::open_font(&named.file, MOST).ok()?;
+        let file = there(Mapped::open_font(&named.file, MOST))?;
         OPENED.fetch_add(1, Ordering::Relaxed);
         let face = named.face.unwrap_or_else(|| face_in(file.bytes(), key.0 & BOLD != 0, key.0 & ITALIC != 0));
         Some(Opened { file, face })
     }
+}
+
+/// A font's file, if it can be opened. One there was no memory for isn't missing: in another font
+/// the text would be another picture (P6-L11).
+fn there(file: Result<Mapped, Error>) -> Option<Mapped> {
+    match &file {
+        Err(e) if e.kind == ErrorKind::Memory => refused(),
+        Err(_) => crate::work::next_reader(),
+        Ok(_) => {}
+    }
+    file.ok()
+}
+
+/// No memory for something of a font. The page of a PDF ends here, before it is remembered that
+/// there is none; what comes of a drawing isn't used.
+fn refused() {
+    hayro::hayro_syntax::dfv::refused();
+    crate::room::leave_out();
 }
 
 /// A font of this system for a PDF that names it and doesn't hold it (`pdf/`):
@@ -198,7 +217,7 @@ fn usual(name: &str, styled: impl Fn(Style) -> Style) -> Option<ForPdf> {
         Style { weight: 700, italic: true, narrow: false } => "bi",
         _ => return None,
     };
-    let file = Mapped::open(&fonts_folder().join(format!("{file}{end}.ttf")), MOST, "font").ok()?;
+    let file = there(Mapped::open(&fonts_folder().join(format!("{file}{end}.ttf")), MOST, "font"))?;
     OPENED.fetch_add(1, Ordering::Relaxed);
     Some((Arc::new(Bytes(Arc::new(Opened { file, face: 0 }))), 0))
 }
@@ -351,7 +370,17 @@ fn face_in(data: &[u8], bold: bool, italic: bool) -> u32 {
 /// The names of the fonts there are, read once.
 fn list() -> &'static [Named] {
     static LIST: OnceLock<Vec<Named>> = OnceLock::new();
-    LIST.get_or_init(read_list)
+    if let Some(list) = LIST.get() {
+        return list;
+    }
+    match read_list() {
+        Some(list) => LIST.get_or_init(|| list),
+        // (Not kept, or no text would have its font until the program ends.)
+        None => {
+            refused();
+            &[]
+        }
+    }
 }
 
 fn is_font(file: &std::path::Path) -> bool {
@@ -365,12 +394,12 @@ fn fonts_folder() -> PathBuf {
 }
 
 /// `Cambria & Cambria Math (TrueType)` = `cambria.ttc`, of this PC and of
-/// this user.
+/// this user. None: there is no memory for them.
 #[cfg(windows)]
-fn read_list() -> Vec<Named> {
+fn read_list() -> Option<Vec<Named>> {
     let folder = fonts_folder();
     let mut fonts = Vec::new();
-    for (name, file) in crate::small::wic::registry_values(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts") {
+    for (name, file) in crate::small::wic::registry_values(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts")? {
         let file = folder.join(file); // (An absolute path stays itself.)
         if !is_font(&file) {
             continue;
@@ -380,12 +409,12 @@ fn read_list() -> Vec<Named> {
             fonts.push(Named { name: plain(name), file: file.clone(), face: Some(i as u32) });
         }
     }
-    fonts
+    Some(fonts)
 }
 
 /// `LiberationSans-BoldItalic.ttf`, `Arial Bold.ttf`.
 #[cfg(not(windows))]
-fn read_list() -> Vec<Named> {
+fn read_list() -> Option<Vec<Named>> {
     /// Folders in folders, and files, that are looked through.
     const DEEP: usize = 6;
     const MOST: usize = 20_000;
@@ -413,12 +442,12 @@ fn read_list() -> Vec<Named> {
                 folders.push((path, deep + 1));
             }
             if fonts.len() >= MOST {
-                return fonts;
+                return Some(fonts);
             }
         }
     }
     fonts.sort_by(|a, b| a.file.cmp(&b.file));
-    fonts
+    Some(fonts)
 }
 
 #[cfg(test)]
@@ -448,6 +477,19 @@ mod tests {
         assert_eq!(nearest(900, &[400, 700]), 700);
         assert_eq!(nearest(300, &[400, 200]), 200);
         assert_eq!(nearest(100, &[400, 300]), 300);
+    }
+
+    /// A page of a PDF ends where a font can't be opened for want of memory, and goes on
+    /// without one that is damaged.
+    #[test]
+    fn a_font_without_memory_is_not_missing() {
+        use hayro::hayro_syntax::dfv::{limited, Ended, Limits};
+        let on_a_page = |e: Error| {
+            let limits = Limits { stop: Box::new(|| false), room: |_| true, asks: |_| {}, kept: 1 << 20 };
+            limited(limits, || there(Err(e)).is_none())
+        };
+        assert_eq!(on_a_page(Error::memory("")), Err(Ended::NoRoom));
+        assert_eq!(on_a_page(Error::damaged("")), Ok(true));
     }
 
     #[cfg(windows)]

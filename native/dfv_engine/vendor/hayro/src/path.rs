@@ -5,6 +5,9 @@ use std::f64::consts::SQRT_2;
 
 const MIN_DASH_PERIOD: f32 = 0.1;
 
+/// DFV CHANGE: a path of as few pieces as this never has too many edges (`path_in_bounds`).
+pub(crate) const FEW: usize = 2000;
+
 impl Renderer<'_> {
     pub(super) fn set_stroke_properties(&mut self, stroke_props: &StrokeProps, is_text: bool) {
         let threshold = if is_text { 0.25 } else { 1.0 };
@@ -98,8 +101,6 @@ impl Renderer<'_> {
         const MOST: f64 = 40e6;
         /// Tiles, and lines, on their way through vello.
         const EACH: f64 = 32.0;
-        /// As few as this are never too many.
-        const FEW: usize = 2000;
 
         let dashed = stroked && self.ctx.stroke().dash_pattern.iter().sum::<f64>() > 0.0;
         if path.elements().len() < FEW && !dashed {
@@ -107,6 +108,11 @@ impl Renderer<'_> {
         }
         let tiles = self.tiles(path, *self.ctx.transform(), stroked);
         if tiles > MOST {
+            // (A tile is as large on half of a page. And it isn't looked at for the rows that
+            // have none of it.)
+            if self.inside_pattern {
+                dfv::full();
+            }
             dfv::too_much();
         }
         dfv::room((tiles * EACH) as u64);

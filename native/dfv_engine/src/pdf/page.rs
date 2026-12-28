@@ -12,7 +12,7 @@ use hayro::hayro_interpret::font::{FontQuery, GlyphRun};
 use hayro::hayro_interpret::hayro_cmap::CidFamily;
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::{interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageData, ImageDrawProps, InterpreterSettings, InterpreterWarning, Paint, SoftMask};
-use hayro::hayro_syntax::dfv;
+use hayro::hayro_syntax::dfv::{self, Ended};
 use hayro::hayro_syntax::object::{dict::keys, Array, Dict, Name, Object, Stream};
 use hayro::hayro_syntax::page::Page;
 use hayro::hayro_syntax::Filter;
@@ -24,7 +24,7 @@ use hayro::{render_into, Plain, RenderCache, RenderSettings};
 use super::doc::{Doc, Held, Out, Part, Work};
 use super::no_memory;
 use crate::budget::Budget;
-use crate::error::{Error, ErrorKind};
+use crate::error::Error;
 use crate::messages;
 use crate::svg::{fonts, on_page};
 
@@ -554,6 +554,10 @@ fn settings(missing: &Arc<Missing>) -> InterpreterSettings {
     }
 }
 
+/// The most rows for which there is memory (tests.rs).
+#[cfg(test)]
+pub(super) static MOST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
 /// Draws `view` of page `number` into `rgb`, telling `done` how many rows are. Gives the
 /// warning to show, if any.
 pub(super) fn draw(doc: &Arc<Doc>, number: u32, view: View, ram: u64, rgb: &mut [u8], stop: &AtomicI32, done: &dyn Fn(u32)) -> Result<Option<String>, Error> {
@@ -577,8 +581,8 @@ pub(super) fn draw(doc: &Arc<Doc>, number: u32, view: View, ram: u64, rgb: &mut 
     let mut take = |part| {
         let rgb = &mut *page.borrow_mut();
         let to = match part {
-            Part::Plain(y0, to, plain) => {
-                on_it = Some((y0, plain));
+            Part::Plain(top, to, plain) => {
+                on_it = Some((top, plain));
                 to
             }
             Part::Rows([left, top, wide], rgba, to) => {
@@ -591,17 +595,17 @@ pub(super) fn draw(doc: &Arc<Doc>, number: u32, view: View, ram: u64, rgb: &mut 
             }
             _ => return,
         };
-        let Some((y0, plain)) = &on_it else { return };
+        let Some((top, plain)) = &on_it else { return };
         let rows = &mut rgb[y as usize * row..to as usize * row];
         for (i, rows) in rows.chunks_mut(ROWS * row).enumerate().take_while(|_| !stopped()) {
-            plain.draw((y - y0) as usize + i * ROWS, rows);
+            plain.draw((y - top) as usize + i * ROWS, rows);
         }
         y = to;
         done(to);
     };
     let draw: Work = Box::new(move |page, cache, held, out| {
         let strips = Strips { page, cache, held, view, settings: settings(&by), spare: &spare, out };
-        strips.draw(0, view.height)
+        strips.draw((0, view.height), 0, view.height)
     });
     doc.work(number, (LONGEST, ram), stop, draw, &paper, &mut take)?;
     if missing.picture.load(Ordering::Relaxed) {
@@ -621,43 +625,71 @@ struct Strips<'p, 'a> {
 }
 
 impl Strips<'_, '_> {
-    /// Rows `y0..y1` of the view.
-    fn draw(&self, y0: u32, y1: u32) -> Result<(), Error> {
-        /// Not in halves any more for want of memory.
+    /// Rows `y0..y1` of the view, in a scene that is made for the rows `of`.
+    ///
+    /// A shape that is put down in coordinates which begin at another row comes out a little
+    /// otherwise: its numbers are rounded there. So what doesn't fit into the memory there is now is
+    /// put down for half of the rows, in the scene of all of them, and is the same as with enough
+    /// (P6-L11). Only a page with one path of too many edges for any (`path_in_bounds`) has scenes of
+    /// their own for its halves, and that is found out in the same way however much memory there is.
+    fn draw(&self, of: (u32, u32), y0: u32, y1: u32) -> Result<(), Error> {
+        /// Not in halves any more.
         const FEW: u32 = 256;
-        match self.scene(y0, y1) {
-            // Its masks and layers are as large as what is drawn at once: half of that, then.
-            Err(e) if matches!(e.kind, ErrorKind::Memory | ErrorKind::TooBig) && y1 - y0 > FEW => {
-                let middle = y0 + ((y1 - y0) / 2).next_multiple_of(64);
-                self.draw(y0, middle)?;
-                self.draw(middle, y1)
+        let middle = |y0: u32, y1: u32| y0 + ((y1 - y0) / 2).next_multiple_of(64);
+        match self.scene(of, y0, y1)? {
+            Err(Ended::NoRoom | Ended::Full) if y1 - y0 > FEW => {
+                let middle = middle(y0, y1);
+                self.draw(of, y0, middle)?;
+                self.draw(of, middle, y1)
             }
-            scene => {
-                let (scene, plain) = scene?;
+            Err(Ended::TooMuch) if of.1 - of.0 > FEW => {
+                let middle = middle(of.0, of.1);
+                // (All of the rows may lie in one of them.)
+                for of in [(of.0, middle), (middle, of.1)] {
+                    let (y0, y1) = (y0.max(of.0), y1.min(of.1));
+                    if y0 < y1 {
+                        self.draw(of, y0, y1)?;
+                    }
+                }
+                Ok(())
+            }
+            Err(ended) => Err(self.held.in_words(ended)),
+            Ok((scene, plain)) => {
                 let plain = Arc::new(plain);
-                self.out.give(Part::Plain(y0, plain.below(0, 1).map_or(y1, |[_, top, ..]| y0 + top), plain.clone()))?;
-                self.rows(&scene, &plain, y0, y1)
+                let first = plain.below(y0 - of.0, 1, y1 - of.0);
+                self.out.give(Part::Plain(of.0, first.map_or(y1, |[_, top, ..]| of.0 + top), plain.clone()))?;
+                self.rows(&scene, &plain, of.0, y0, y1)
             }
         }
     }
 
     /// All that is drawn into these rows, put down.
-    fn scene(&self, y0: u32, y1: u32) -> Result<(RenderContext, Plain), Error> {
+    fn scene(&self, of: (u32, u32), y0: u32, y1: u32) -> Result<Result<(RenderContext, Plain), Ended>, Error> {
         let View { sx, sy, x, y, width, .. } = self.view;
+        #[cfg(test)]
+        if y1 - y0 > MOST.load(Ordering::Relaxed) {
+            return Ok(Err(Ended::NoRoom));
+        }
         let side = |n: u32| u16::try_from(n).map_err(|_| Error::internal("a page of more pixels than are drawn"));
-        let mut scene = RenderContext::new(side(width)?, side(y1 - y0)?);
-        let to_view = Affine::translate((-x, -y - y0 as f64)) * Affine::scale_non_uniform(sx, sy) * self.page.initial_transform(true).to_kurbo();
+        let mut scene = RenderContext::new(side(width)?, side(of.1 - of.0)?);
+        let rows = side(y0 - of.0)?..side(y1 - of.0)?;
+        let rows = ((y0, y1) != of).then_some(rows);
+        let to_view = Affine::translate((-x, -y - of.0 as f64)) * Affine::scale_non_uniform(sx, sy) * self.page.initial_transform(true).to_kurbo();
         let plain = Plain::new(scene.width(), scene.height());
-        let plain = self.held.run(|| false, || {
-            let plain = render_into(self.page, self.cache, &self.settings, &RenderSettings::default(), &mut scene, to_view, Some(plain));
+        let plain = self.held.held(|| false, || {
+            let plain = render_into(self.page, self.cache, &self.settings, &RenderSettings::default(), &mut scene, to_view, Some(plain), rows);
             scene.flush();
             plain
-        })?;
-        Ok((scene, plain.flatten().ok_or_else(|| Error::internal("nothing was given back"))?))
+        });
+        let plain = match plain {
+            Ok(plain) => plain.ok_or_else(|| Error::internal("nothing was given back"))?,
+            Err(ended) => return Ok(Err(ended)),
+        };
+        Ok(Ok((scene, plain)))
     }
 
-    /// What vello has to draw of them.
-    fn rows(&self, scene: &RenderContext, plain: &Plain, y0: u32, y1: u32) -> Result<(), Error> {
+    /// What vello has to draw of them; the scene begins at row `of`.
+    fn rows(&self, scene: &RenderContext, plain: &Plain, of: u32, y0: u32, y1: u32) -> Result<(), Error> {
         /// The pixels drawn at once at first: they stay in the processor's cache.
         const FEW: u32 = 1 << 18;
         /// Rows that take longer than from here on aren't all pixels: each time all shapes
@@ -672,7 +704,8 @@ impl Strips<'_, '_> {
         let most = (PART as u32 / width).next_multiple_of(LEAST);
         let mut rows = (FEW / width).next_multiple_of(LEAST);
         let mut resources = Resources::default();
-        let mut next = plain.below(0, rows);
+        let end = y1 - of;
+        let mut next = plain.below(y0 - of, rows, end);
         while let Some([left, top, right, bottom]) = next {
             let (wide, high) = (right - left, bottom - top);
             let mut rgba = self.spare.lock().unwrap_or_else(PoisonError::into_inner).pop().unwrap_or_default();
@@ -696,9 +729,9 @@ impl Strips<'_, '_> {
             } else if took > LATE {
                 rows = (rows / 2).next_multiple_of(LEAST).max(LEAST);
             }
-            next = plain.below(bottom, rows);
-            let to = next.map_or(y1, |[_, top, ..]| y0 + top);
-            self.out.give(Part::Rows([left, y0 + top, wide], rgba, to))?;
+            next = plain.below(bottom, rows, end);
+            let to = next.map_or(y1, |[_, top, ..]| of + top);
+            self.out.give(Part::Rows([left, of + top, wide], rgba, to))?;
         }
         Ok(())
     }

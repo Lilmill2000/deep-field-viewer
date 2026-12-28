@@ -634,10 +634,14 @@ struct Registry {
     close: RegCloseKey,
 }
 
-/// advapi32.dll's registry functions, loaded the first time they are wanted.
+/// advapi32.dll's registry functions, loaded the first time they are wanted (and kept; not
+/// kept is that there was no memory to load it).
 fn registry() -> Option<&'static Registry> {
-    static REG: OnceLock<Option<Registry>> = OnceLock::new();
-    REG.get_or_init(|| unsafe {
+    static REG: OnceLock<Registry> = OnceLock::new();
+    if let Some(reg) = REG.get() {
+        return Some(reg);
+    }
+    let load = || unsafe {
         let lib = system_dll("advapi32.dll").ok()?;
         let get = |f: &[u8]| GetProcAddress(lib, windows::core::PCSTR(f.as_ptr()));
         type Any = unsafe extern "system" fn() -> isize;
@@ -648,20 +652,23 @@ fn registry() -> Option<&'static Registry> {
             value: std::mem::transmute::<Any, RegEnumValueW>(get(b"RegEnumValueW\0")?),
             close: std::mem::transmute::<Any, RegCloseKey>(get(b"RegCloseKey\0")?),
         })
-    })
-    .as_ref()
+    };
+    let reg = load()?;
+    Some(REG.get_or_init(|| reg))
 }
 
 /// The texts in the key `path` of this PC and of this user, by name (the fonts
-/// for `svg/fonts.rs`).
-pub(crate) fn registry_values(path: &str) -> Vec<(String, String)> {
+/// for `svg/fonts.rs`). None: there is no memory to read them all.
+pub(crate) fn registry_values(path: &str) -> Option<Vec<(String, String)>> {
     const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
     const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
     const KEY_READ: u32 = 0x20019;
     const REG_SZ: u32 = 1;
     const NO_MORE: i32 = 259;
-    let mut values = Vec::new();
-    let Some(reg) = registry() else { return values };
+    // (Windows' errors 8, 14, 1450 and 1455.)
+    let no_memory = |e: i32| matches!(e, 8 | 14 | 1450 | 1455);
+    let (mut values, mut all) = (Vec::new(), true);
+    let reg = registry()?;
     let path: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
     // (A name has at most 16,383 characters, a font's file fewer.)
     let (mut name, mut text) = (vec![0u16; 16_384], vec![0u16; 4_096]);
@@ -670,7 +677,9 @@ pub(crate) fn registry_values(path: &str) -> Vec<(String, String)> {
         // key is closed after its last use.
         unsafe {
             let mut key = 0isize;
-            if (reg.open)(root, path.as_ptr(), 0, KEY_READ, &mut key) != 0 {
+            let e = (reg.open)(root, path.as_ptr(), 0, KEY_READ, &mut key);
+            if e != 0 {
+                all &= !no_memory(e);
                 continue;
             }
             for i in 0.. {
@@ -682,6 +691,10 @@ pub(crate) fn registry_values(path: &str) -> Vec<(String, String)> {
                         values.push((String::from_utf16_lossy(&name[..long as usize]), text.trim_end_matches('\0').to_string()));
                     }
                     NO_MORE => break,
+                    e if no_memory(e) => {
+                        all = false;
+                        break;
+                    }
                     // (Another kind, or too long.)
                     _ if i < 100_000 => {}
                     _ => break,
@@ -690,7 +703,7 @@ pub(crate) fn registry_values(path: &str) -> Vec<(String, String)> {
             (reg.close)(key);
         }
     }
-    values
+    all.then_some(values)
 }
 
 /// `formats._store_package`: whether a Microsoft Store package whose name

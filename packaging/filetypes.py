@@ -38,6 +38,11 @@ NO_ENDING = {".mpo": "image/jpeg", ".btf": "image/tiff", ".tf8": "image/tiff", "
              **dict.fromkeys((".srw", ".3fr", ".rwl", ".iiq", ".mos", ".mef", ".fff", ".gpr"), "image/x-dcraw")}
 # (.blp is a user interface's text there, too: where two types claim an ending, the first bytes decide.)
 MAGIC = {".blp": ("BLP1", "BLP2")}
+# The camera files that macOS has a type for. It gives the default to the app that names a file's type most closely, whatever
+# rank the app asks for, and Preview names only what these have in common: naming their endings, or each one's own type, made
+# this app their default (asked on macOS 26 of both kinds, 2026-12-28). So it names the same as Preview does.
+MAC_RAW, MAC_RAW_TYPE = {".dng", ".cr2", ".cr3", ".nef", ".nrw", ".arw", ".srf", ".sr2", ".raf", ".orf", ".rw2", ".pef", ".srw", ".erf", ".dcr",
+                         ".mrw", ".3fr", ".crw", ".rwl", ".iiq", ".mos", ".fff", ".raw"}, "public.camera-raw-image"
 APP = REPO / "native" / "target" / "release" / ("dfv_app.exe" if sys.platform == "win32" else "dfv_app")
 NAME = "Deep Field Viewer"
 ABOUT = "Opens and converts pictures of every kind, very large ones too"
@@ -104,9 +109,14 @@ def linux_types(kinds):
 
 
 def macos(kinds, version):
-    types = [{"CFBundleTypeName": called(k), "CFBundleTypeExtensions": [e[1:] for e in k["extensions"]],
-              "CFBundleTypeMIMETypes": [k["mime"], *k["more_mimes"]],
-              "CFBundleTypeRole": "Viewer", "LSHandlerRank": "Alternate"} for k in kinds]
+    types = []
+    for k in kinds:
+        # (macOS passes over the endings where a type is named: they are there for who reads the file.)
+        theirs, own = [e[1:] for e in k["extensions"] if e in MAC_RAW], [e[1:] for e in k["extensions"] if e not in MAC_RAW]
+        for endings, said in ((theirs, {"LSItemContentTypes": [MAC_RAW_TYPE]}), (own, {"CFBundleTypeMIMETypes": [k["mime"], *k["more_mimes"]]})):
+            if endings:
+                types.append({"CFBundleTypeName": called(k), "CFBundleTypeExtensions": endings, **said,
+                              "CFBundleTypeRole": "Viewer", "LSHandlerRank": "Alternate"})
     text = plistlib.dumps({
         "CFBundleDevelopmentRegion": "en", "CFBundleDocumentTypes": types, "CFBundleExecutable": NAME, "CFBundleIconFile": "icon",
         "CFBundleIdentifier": "io.github.lilmill2000.deep-field-viewer", "CFBundleInfoDictionaryVersion": "6.0", "CFBundleName": NAME,

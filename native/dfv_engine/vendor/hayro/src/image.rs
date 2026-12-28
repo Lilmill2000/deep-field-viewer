@@ -1,12 +1,13 @@
 use crate::Renderer;
 use fearless_simd::{Level, Select, Simd, SimdBase, SimdInto, mask8x32, u8x32, u16x16};
-use hayro_interpret::hayro_syntax::dfv::{bytes, keep, room};
+use hayro_interpret::hayro_syntax::dfv::{self, bytes, keep, room};
 use hayro_interpret::util::x_y_advances;
-use hayro_interpret::{FillRule, ImageData, ImageDrawProps, LumaData, Paint, RgbData};
+use hayro_interpret::{CacheKey, FillRule, ImageData, ImageDrawProps, LumaData, Paint, RgbData};
 use kurbo::{Affine, Rect};
 use pic_scale::{
     ImageSize, ImageStore, ImageStoreMut, PicScaleError, Resampling, ResamplingFunction, Scaler,
 };
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use vello_cpu::peniko::{Compose, Fill, ImageQuality, ImageSampler, Mix};
 use vello_cpu::{Image, ImageSource, Mask, PixelMetadata, Pixmap, peniko};
@@ -16,6 +17,12 @@ pub(super) const RESAMPLING_FUNCTION: ResamplingFunction = ResamplingFunction::H
 
 /// DFV CHANGE: the clear pixels at each side of an image in a Type 3 letter (`draw_image`).
 const PADDING: f64 = 2.0;
+
+/// DFV CHANGE: how large an image is once it is decoded and how much larger its pixels are then
+/// (none: it can't be), by what it is and by the size it is wanted for. With that it is known where
+/// one lies that isn't in the rows that are drawn, without decoding it for each part of the page.
+pub(crate) type Sizes = FxHashMap<(u128, u32, u32), Option<Size>>;
+type Size = (u32, u32, (f32, f32));
 
 #[derive(Clone, Copy)]
 enum ImagePixelFormat {
@@ -424,11 +431,25 @@ impl Renderer<'_> {
     /// edge runs out into them: enlarged, that is many pixels of the page.
     fn begin_image(&mut self, props: &ImageDrawProps<'_>, transform: Affine, (width, height): (u32, u32)) {
         let around = if self.in_type3_glyph { PADDING } else { 0.0 };
-        let drawn = Rect::new(0.0, 0.0, f64::from(width), f64::from(height)).inflate(around, around);
-        self.before_vello(Some(transform.transform_rect_bbox(drawn).inflate(4.0, 4.0)));
+        self.before_vello(Some(image_box(transform, (width, height), around)));
         self.apply_image_props(props);
         self.ctx.set_paint_transform(Affine::IDENTITY);
         self.ctx.set_aliasing_threshold(Some(1));
+    }
+
+    /// DFV CHANGE: how large an image is once it is decoded; it is, if that isn't known yet.
+    fn size_of(&self, image: &hayro_interpret::Image<'_, '_>, target: (u32, u32)) -> Option<Size> {
+        let key = (image.cache_key(), target.0, target.1);
+        if let Some(size) = self.global.image_sizes.borrow().get(&key) {
+            return *size;
+        }
+        let mut size = None;
+        match image {
+            hayro_interpret::Image::Stencil(s) => s.with_stencil(|s, _| size = Some((s.width, s.height, s.scale_factors)), Some(target)),
+            hayro_interpret::Image::Raster(r) => r.with_rgba(|i, _| size = Some((i.width(), i.height(), i.scale_factors())), Some(target)),
+        }
+        self.global.image_sizes.borrow_mut().insert(key, size);
+        size
     }
 
     pub(super) fn draw_pdf_image<'a>(
@@ -442,15 +463,37 @@ impl Renderer<'_> {
         }
 
         // DFV CHANGE: its size is only known once it is decoded (`begin_image`).
+        dfv::check();
         let mut transform = props.transform;
         let (x, y) = x_y_advances(&transform);
         let target_width = (x.length() * image.width() as f64).ceil() as u32;
         let target_height = (y.length() * image.height() as f64).ceil() as u32;
 
+        // DFV CHANGE
+        let around = props.transform.transform_rect_bbox(local).inflate(8.0, 8.0);
+        if !self.in_type3_glyph && self.misses_rows(around) {
+            if self.plain.is_some()
+                && let Some((width, height, (x, y))) = self.size_of(&image, (target_width, target_height))
+            {
+                transform *= Affine::scale_non_uniform(x as f64, y as f64);
+                self.before_vello(Some(image_box(transform, (width, height), 0.0)));
+            }
+            return;
+        }
+        crate::one_more(0);
+        let sizes = self.global.image_sizes.clone();
+        let key = has_a_size(&image).then(|| (image.cache_key(), target_width, target_height));
+        let decoded = |size: Size| {
+            if let Some(key) = key {
+                sizes.borrow_mut().insert(key, Some(size));
+            }
+        };
+
         match image {
             hayro_interpret::Image::Stencil(s) => {
                 s.with_stencil(
                     |stencil, paint| {
+                        decoded((stencil.width, stencil.height, stencil.scale_factors)); // DFV CHANGE
                         transform *= Affine::scale_non_uniform(
                             stencil.scale_factors.0 as f64,
                             stencil.scale_factors.1 as f64,
@@ -502,6 +545,8 @@ impl Renderer<'_> {
                                     stencil.width as f64,
                                     stencil.height as f64,
                                 );
+                                // DFV CHANGE
+                                room(bytes(width.into(), height.into(), 5) + bytes(stencil.width, stencil.height, 3));
                                 let mask_pix = {
                                     let rgb_bytes = ImageData::Rgb(RgbData {
                                         data: vec![
@@ -555,6 +600,7 @@ impl Renderer<'_> {
                 r.with_rgba(
                     |image, alpha| {
                         let (sx, sy) = image.scale_factors();
+                        decoded((image.width(), image.height(), (sx, sy))); // DFV CHANGE
                         transform *= Affine::scale_non_uniform(sx as f64, sy as f64);
                         self.begin_image(&props, transform, (image.width(), image.height()));
                         self.ctx.set_transform(transform);
@@ -568,6 +614,18 @@ impl Renderer<'_> {
         self.ctx
             .set_aliasing_threshold(self.global.aliasing_threshold);
     }
+}
+
+/// DFV CHANGE: whether it is worth remembering how large an image is: decoding a small one again
+/// takes no longer than its key does.
+fn has_a_size(image: &hayro_interpret::Image<'_, '_>) -> bool {
+    bytes(image.width(), image.height(), 1) >= 1 << 16
+}
+
+/// DFV CHANGE: where an image of so many pixels may colour the page.
+fn image_box(transform: Affine, (width, height): (u32, u32), around: f64) -> Rect {
+    let drawn = Rect::new(0.0, 0.0, f64::from(width), f64::from(height)).inflate(around, around);
+    transform.transform_rect_bbox(drawn).inflate(4.0, 4.0)
 }
 
 trait Splat4thExt {

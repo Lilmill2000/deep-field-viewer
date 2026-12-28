@@ -34,6 +34,11 @@ pub struct Plain {
     width: u16,
     height: u16,
     things: Vec<Thing>,
+    /// The rows that are drawn; none: all. Of what lies elsewhere it is only known where.
+    pub(crate) rows: Option<Range<u16>>,
+    /// How many things there have been, with those; and with `rows` which of them `things` are.
+    count: u32,
+    which: Vec<u32>,
     /// For each square of `CELL` pixels how many of the things have been given to vello there,
     /// and where in `near` the last begins that hasn't (0: there is none).
     cells: Vec<(u32, u32)>,
@@ -106,6 +111,9 @@ impl Plain {
             width,
             height,
             things: Vec::new(),
+            rows: None,
+            count: 0,
+            which: Vec::new(),
             cells: vec![(0, 0); cells * rows],
             near: Vec::new(),
             full: 0,
@@ -127,11 +135,12 @@ impl Plain {
     }
 
     /// From row `from` on the next rows, at most so many, in which vello has something to
-    /// draw, and the columns: `[left, top, right, bottom]`. All others are white below this.
-    pub fn below(&self, from: u32, most: u32) -> Option<[u32; 4]> {
+    /// draw before row `end`, and the columns: `[left, top, right, bottom]`. All others are white
+    /// below this.
+    pub fn below(&self, from: u32, most: u32, end: u32) -> Option<[u32; 4]> {
         let cell = CELL as u32;
         let one = |row: u32| self.vello.get((row / cell) as usize).filter(|[left, right]| left < right);
-        let height = u32::from(self.height);
+        let height = end.min(self.height.into());
         let top = (from.next_multiple_of(cell)..height).step_by(cell as usize).find(|y| one(*y).is_some())?;
         let (mut left, mut right, mut bottom) = (f64::MAX, 0.0_f64, top);
         while bottom < height && bottom < top + most.max(1) {
@@ -257,7 +266,7 @@ impl Plain {
         }
         self.pixels -= r.area();
         self.tries += THING;
-        let (thing, had) = (self.things.len() as u32, self.near.len());
+        let (thing, had) = (self.count, self.near.len());
         for cell in self.places(r) {
             let at = self.within(r, cell);
             let last = &mut self.cells[cell].1;
@@ -266,6 +275,13 @@ impl Plain {
             *last = self.near.len() as u32;
         }
         dfv::keep(size_of_val(&self.near[had..]) as u64);
+        self.count += 1;
+        if let Some(rows) = &self.rows {
+            if r.y1 <= rows.start.into() || r.y0 >= rows.end.into() {
+                return;
+            }
+            dfv::put(&mut self.which, thing);
+        }
         let at = [r.x0, r.y0, r.x1, r.y1].map(|v| v as f32);
         dfv::put(&mut self.things, Thing { at, soft: soft.map(Box::new), what });
     }
@@ -276,8 +292,8 @@ impl Plain {
         // Those in its squares, each once: a square is only gone through once with what is in it.
         let mut which = Vec::new();
         if r == ALL {
-            dfv::all(&mut which, self.things.len());
-            which.extend(0..self.things.len() as u32);
+            dfv::all(&mut which, self.count as usize);
+            which.extend(0..self.count);
             self.full = 0;
         } else {
             for cell in self.places(r) {
@@ -302,7 +318,8 @@ impl Plain {
         let mut places = Vec::new();
         for i in which {
             let i = i as usize;
-            let Thing { at, soft, what } = &self.things[i];
+            let place = if self.rows.is_some() { self.which.binary_search(&(i as u32)).ok() } else { Some(i) };
+            let Some(Thing { at, soft, what }) = place.map(|i| &self.things[i]) else { continue };
             let at = [at[0].max(r[0]), at[1].max(r[1]), at[2].min(r[2]), at[3].min(r[3])];
             if at[0] >= at[2] || at[1] >= at[3] {
                 continue;
@@ -344,7 +361,7 @@ impl Plain {
             });
         }
         places.into_iter().for_each(|at| self.mark(at));
-        let all = self.things.len() as u32;
+        let all = self.count;
         for cell in self.places(rect(r)) {
             self.cells[cell].0 = all;
         }
@@ -352,6 +369,8 @@ impl Plain {
         // (None is left to be looked at again.)
         if self.full == 0 {
             self.things.clear();
+            self.which.clear();
+            self.count = 0;
             self.near.clear();
             self.cells.fill((0, 0));
             self.given = false;
@@ -366,6 +385,7 @@ impl Plain {
         for (i, thing) in self.things.iter().enumerate() {
             let at = &thing.at;
             if (at[1].floor() as usize) < end && at[3].ceil() as usize > top {
+                let i = self.which.get(i).map_or(i, |i| *i as usize);
                 self.parts(i, *at, &mut |part| self.draw_one(thing, part, top, rgb));
             }
         }
@@ -705,7 +725,7 @@ impl Renderer<'_> {
             return false;
         };
         plain.tries += SHAPE;
-        let under = !plain.things.is_empty() && bbox.is_none_or(|bbox| plain.is_in(bbox));
+        let under = plain.count > 0 && bbox.is_none_or(|bbox| plain.is_in(bbox));
         if under {
             let each = |clip: &Clip| match clip {
                 Clip::Path(path, _, tiles) => CLIP + PIECE * path.elements().len() as i64 + EDGE * tiles,

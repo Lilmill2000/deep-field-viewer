@@ -29,7 +29,9 @@ pub enum Ended {
     Stopped,
     /// There isn't the memory for it.
     NoRoom,
-    /// It asks for more than any page may (`Limits::kept`).
+    /// It keeps more than it may (`Limits::kept`).
+    Full,
+    /// One thing in it asks for more than any may, however much memory there is (`too_much`).
     TooMuch,
 }
 
@@ -94,6 +96,11 @@ pub fn room(bytes: u64) {
     }
 }
 
+/// Whether there is room for so many now, for whoever can do with less.
+pub fn has_room(bytes: u64) -> bool {
+    held(|h| (h.limits.room)(bytes)) != Some(false)
+}
+
 /// Before `bytes` are asked for that are kept until the page is drawn.
 pub fn keep(bytes: u64) {
     /// (Many small ones are a large one: the memory is asked for ahead of them, and for
@@ -102,12 +109,12 @@ pub fn keep(bytes: u64) {
     let left = held(|h| {
         let had = h.left.get();
         h.left.set(had.saturating_sub(bytes));
-        (had, had.checked_sub(bytes), h.limits.kept)
+        (had < bytes, had, h.left.get(), h.limits.kept)
     });
     match left {
         None => {}
-        Some((_, None, _)) => end(Ended::TooMuch),
-        Some((had, Some(left), all)) if had / STEP != left / STEP => room(bytes.max(all - left)),
+        Some((true, ..)) => end(Ended::Full),
+        Some((_, had, left, all)) if had / STEP != left / STEP => room(bytes.max(all - left)),
         Some(_) => {}
     }
 }
@@ -157,7 +164,20 @@ fn grown<T>(list: &mut Vec<T>, n: usize, exact: bool) {
     }
 }
 
-/// Ends the work, which is more than any page may ask for.
+/// Something the page needs could not be had for want of memory: ends the work, if this thread's
+/// is held to anything. (What was found missing would be remembered as missing.)
+pub fn refused() {
+    if held(|_| ()).is_some() {
+        end(Ended::NoRoom);
+    }
+}
+
+/// Ends the work as when it keeps more than it may.
+pub fn full() -> ! {
+    end(Ended::Full)
+}
+
+/// Ends the work: this is more than one thing on a page may ask for.
 pub fn too_much() -> ! {
     end(Ended::TooMuch)
 }

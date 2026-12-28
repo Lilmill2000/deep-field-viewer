@@ -819,6 +819,12 @@ impl RenderContext {
         }
     }
 
+    /// DFV CHANGE: of what follows only that is kept which lies in these rows of pixels, whole
+    /// tiles, and those are drawn as they would be with all of it. (Not of layers with a filter.)
+    pub fn only_rows(&mut self, rows: Option<core::ops::Range<u16>>) {
+        self.dispatcher.only_rows(rows);
+    }
+
     /// Pop the most recently pushed clip path or clip rectangle from the clip stack.
     ///
     /// Note that unlike `push_clip_layer`, it is permissible to have pending

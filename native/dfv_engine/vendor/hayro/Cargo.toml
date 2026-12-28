@@ -11,6 +11,9 @@
 # and straight lines on the page itself aren't put into the scene but written down
 # (src/plain.rs, a file of ours; `render_into` gives them back), and a letter's picture is
 # one number for each pixel (src/glyph_cache.rs): a page of text in a third of the time.
+# `render_into` can put down only some rows of a page, in the same coordinates, and a mask is
+# made in parts (src/lib.rs, src/mask.rs, src/plain.rs): what there is too little memory for at
+# once is the same picture row by row (P6-L11).
 # Two functions take `&dyn Fn` and a value, not `impl`: 25 KB less program.
 
 [package]

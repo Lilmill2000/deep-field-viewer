@@ -47,7 +47,7 @@ use kurbo::{Affine, BezPath, Rect, Shape};
 use pic_scale::Scaler;
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 
 pub use plain::Plain;
@@ -78,6 +78,7 @@ pub(crate) struct GlobalState {
     level: Level,
     outline_cache: Rc<RefCell<OutlineCache>>,
     glyph_cache: Rc<RefCell<GlyphCache>>,
+    image_sizes: Rc<RefCell<image::Sizes>>, // DFV CHANGE
     scaler: Scaler,
     force_image_interpolation: bool,
     aliasing_threshold: Option<u8>,
@@ -91,6 +92,7 @@ impl GlobalState {
             level: Level::new(),
             outline_cache: cache.outline_cache.clone(),
             glyph_cache: cache.glyph_cache.clone(),
+            image_sizes: cache.image_sizes.clone(),
             scaler: Scaler::new(image::RESAMPLING_FUNCTION),
             force_image_interpolation: settings.force_image_interpolation,
             aliasing_threshold: settings.aliasing_threshold,
@@ -111,6 +113,8 @@ pub(crate) struct Renderer<'a> {
     pub(crate) plain: Option<Plain>,
     pub(crate) clips: Vec<plain::Clip>,
     pub(crate) groups: u32,
+    // DFV CHANGE: the rows that are drawn (`render_into`); none: all of them.
+    pub(crate) rows: Option<Range<u16>>,
 }
 
 impl<'r> Renderer<'r> {
@@ -124,7 +128,15 @@ impl<'r> Renderer<'r> {
             plain: None,
             clips: Vec::new(),
             groups: 0,
+            rows: None,
         }
+    }
+
+    /// DFV CHANGE: nothing within `bbox`, which has some pixels more than what is drawn, is in the
+    /// rows that are drawn.
+    pub(crate) fn misses_rows(&self, bbox: Rect) -> bool {
+        let none = |rows: &Range<u16>| bbox.y1 < rows.start.into() || bbox.y0 > rows.end.into();
+        self.rows.as_ref().is_some_and(none)
     }
 
     fn misses_target(&self, bbox: Rect) -> bool {
@@ -179,14 +191,36 @@ impl Renderer<'_> {
     /// DFV CHANGE: the same of a shape whose height is known: each row of tiles, four
     /// pixels high, has its edges there, and a command when they are drawn.
     fn one_more_in(&self, pieces: usize, bbox: Rect) {
-        let high = bbox.y1.min(self.ctx.height() as f64) - bbox.y0.max(0.0);
+        let Range { start, end } = self.rows.clone().unwrap_or(0..self.ctx.height());
+        let high = bbox.y1.min(end.into()) - bbox.y0.max(start.into());
         one_more(pieces + (high.max(0.0) / 2.0) as usize);
+    }
+
+    /// Whether a shape of so many pieces, all of it within `bbox`, needn't be given to vello, as
+    /// it isn't in the rows that are drawn. (`before_vello` has to be told of it all the same: what
+    /// is plain is found out as for the whole page. And the one or other that may be too much for
+    /// any page, `path_in_bounds`, is looked at for each part of it.)
+    fn is_left_out(&mut self, bbox: Rect, pieces: usize, mask: Option<&SoftMask<'_>>, draw_mode: &DrawMode) -> bool {
+        let dashed = matches!(draw_mode, DrawMode::Stroke(stroke) | DrawMode::FillAndStroke(_, stroke) if !stroke.dash_array.is_empty());
+        let out = self.misses_rows(bbox) && pieces < path::FEW && !dashed;
+        if out && mask.is_some() {
+            self.apply_soft_mask(mask); // (There may be one in that.)
+        }
+        out
+    }
+
+    /// Nothing is kept outside of those rows.
+    pub(crate) fn only(&mut self, rows: Option<Range<u16>>) {
+        self.ctx.only_rows(rows.clone());
+        if let Some(plain) = &mut self.plain {
+            plain.rows = rows.clone();
+        }
+        self.rows = rows;
     }
 }
 
 impl<'a, 'r> Device<'a> for Renderer<'r> {
     fn draw_image(&mut self, image: hayro_interpret::Image<'a, '_>, props: ImageDrawProps<'a>) {
-        one_more(0); // DFV CHANGE
         Self::draw_pdf_image(self, image, props);
     }
 
@@ -226,17 +260,30 @@ impl<'a, 'r> Device<'a> for Renderer<'r> {
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, draw_mode: &DrawMode) {
         // DFV CHANGE
         let bbox = path.control_box();
-        self.one_more_in(path.elements().len(), props.transform.transform_rect_bbox(bbox));
+        let drawn = || drawn_box(bbox, props.transform, draw_mode);
+        if self.rows.is_some() && self.misses_rows(drawn()) {
+            hayro_syntax::dfv::check();
+        } else {
+            self.one_more_in(path.elements().len(), props.transform.transform_rect_bbox(bbox));
+        }
         if matches!(draw_mode, DrawMode::Stroke(stroke) if self.plain_line(path, false, &props, stroke)) {
             return;
         }
-        self.before_vello(Some(drawn_box(bbox, props.transform, draw_mode)));
-        Self::draw_path(self, path, props, draw_mode);
+        let drawn = drawn();
+        self.before_vello(Some(drawn));
+        if !self.is_left_out(drawn, path.elements().len(), props.soft_mask.as_ref(), draw_mode) {
+            Self::draw_path(self, path, props, draw_mode);
+        }
     }
 
     fn draw_rect(&mut self, rect: &Rect, props: DrawProps<'a>, draw_mode: &DrawMode) {
         // DFV CHANGE
-        self.one_more_in(0, props.transform.transform_rect_bbox(*rect));
+        let drawn = || drawn_box(*rect, props.transform, draw_mode);
+        if self.rows.is_some() && self.misses_rows(drawn()) {
+            hayro_syntax::dfv::check();
+        } else {
+            self.one_more_in(0, props.transform.transform_rect_bbox(*rect));
+        }
         let plain = match draw_mode {
             DrawMode::Fill(_) => self.plain_rect(rect, &props),
             DrawMode::Stroke(stroke) => self.plain_line(&rect.to_path(0.1), true, &props, stroke),
@@ -245,8 +292,11 @@ impl<'a, 'r> Device<'a> for Renderer<'r> {
         if plain {
             return;
         }
-        self.before_vello(Some(drawn_box(*rect, props.transform, draw_mode)));
-        Self::draw_rect(self, rect, props, draw_mode);
+        let drawn = drawn();
+        self.before_vello(Some(drawn));
+        if !self.is_left_out(drawn, 0, props.soft_mask.as_ref(), draw_mode) {
+            Self::draw_rect(self, rect, props, draw_mode);
+        }
     }
 
     fn draw_glyph_run(
@@ -266,6 +316,8 @@ pub struct RenderCache<'a> {
     pub(crate) interpreter_cache: InterpreterCache<'a>,
     pub(crate) outline_cache: Rc<RefCell<OutlineCache>>,
     pub(crate) glyph_cache: Rc<RefCell<GlyphCache>>,
+    /// DFV CHANGE: `image::Sizes`.
+    pub(crate) image_sizes: Rc<RefCell<image::Sizes>>,
 }
 
 impl<'a> RenderCache<'a> {
@@ -280,6 +332,7 @@ impl<'a> RenderCache<'a> {
             interpreter_cache: InterpreterCache::new(),
             outline_cache: Rc::new(RefCell::new(FxHashMap::default())),
             glyph_cache: Rc::new(RefCell::new(GlyphCache::default())),
+            image_sizes: Rc::default(),
         }
     }
 }
@@ -354,6 +407,7 @@ pub fn render<'a>(
         &mut ctx,
         transform,
         None,
+        None,
     );
     ctx.flush();
 
@@ -371,7 +425,9 @@ pub fn render<'a>(
 
 /// Render a page into the given [`RenderContext`] with the given transform.
 // DFV CHANGE: the page needn't live as long as the cache does; and what is plain on it isn't
-// put into the context but given back, to be drawn on top of that (`Plain::draw`).
+// put into the context but given back, to be drawn on top of that (`Plain::draw`). With `rows`,
+// which begin and end between two rows of tiles, vello has only what is seen in those, and they
+// are the same as with all of it. (In coordinates that begin elsewhere it rounds otherwise.)
 pub fn render_into<'a>(
     page: &Page<'a>,
     cache: &RenderCache<'a>,
@@ -380,6 +436,7 @@ pub fn render_into<'a>(
     ctx: &mut RenderContext,
     transform: Affine,
     plain: Option<Plain>,
+    rows: Option<Range<u16>>,
 ) -> Option<Plain> {
     let target = Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64);
     let mut state = Context::new(
@@ -397,6 +454,7 @@ pub fn render_into<'a>(
     let global = GlobalState::new(cache, render_settings);
     let mut device = Renderer::new(ctx, &global);
     device.plain = plain;
+    device.only(rows);
     let crop_box = page.intersected_crop_box().to_kurbo();
     let [a, b, c, d, _, _] = transform.as_coeffs();
     let axis_aligned = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);

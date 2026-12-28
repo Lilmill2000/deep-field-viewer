@@ -41,6 +41,8 @@ pub(crate) struct SingleThreadedDispatcher {
     strip_storage: StripStorage,
     /// SIMD level for fearless SIMD dispatch.
     level: Level,
+    /// DFV CHANGE: the rows that are drawn.
+    rows: crate::dfv::Rows,
 }
 
 impl SingleThreadedDispatcher {
@@ -57,6 +59,7 @@ impl SingleThreadedDispatcher {
             recorder: CommandRecorder::new(width, height),
             strip_storage: StripStorage::new(GenerationMode::Append),
             level,
+            rows: None,
         }
     }
 
@@ -213,13 +216,24 @@ impl SingleThreadedDispatcher {
         more(&mut self.recorder.layers, 1);
     }
 
+    /// DFV CHANGE: whether nothing need be kept of a shape. (One that is blended in another way
+    /// says so of the page.)
+    fn is_nothing(&self, seen: bool, blend_mode: BlendMode) -> bool {
+        self.rows.is_some() && !seen && blend_mode == BlendMode::default()
+    }
+
     fn record_fill(
         &mut self,
-        strip_start: usize,
+        (strip_start, alpha_start): (usize, usize), // DFV CHANGE
         paint: Paint,
         blend_mode: BlendMode,
         mask: Option<Mask>,
     ) {
+        // DFV CHANGE
+        crate::dfv::cut(&self.rows, &mut self.strip_storage, strip_start, alpha_start);
+        if self.is_nothing(strip_start < self.strip_storage.strips.len(), blend_mode) {
+            return;
+        }
         let strip_end = self.strip_storage.strips.len();
         let strip_range = strip_start..strip_end;
         let strips = &self.strip_storage.strips[strip_range.start..strip_range.end];
@@ -299,6 +313,11 @@ impl Dispatcher for SingleThreadedDispatcher {
         self.recorder.has_layers()
     }
 
+    // DFV CHANGE
+    fn only_rows(&mut self, rows: crate::dfv::Rows) {
+        self.rows = rows;
+    }
+
     fn fill_path(
         &mut self,
         path: &BezPath,
@@ -311,8 +330,11 @@ impl Dispatcher for SingleThreadedDispatcher {
     ) {
         // DFV CHANGE: before the lists grow.
         self.one_more();
-        crate::dfv::a_path(path, transform, None, &self.viewport, &mut self.strip_storage);
-        let strip_start = self.strip_storage.strips.len();
+        let seen = crate::dfv::a_path(path, transform, None, &self.rows, &self.viewport, &mut self.strip_storage);
+        if self.is_nothing(seen, blend_mode) {
+            return;
+        }
+        let strip_start = (self.strip_storage.strips.len(), self.strip_storage.alphas.len());
         let strip_storage = &mut self.strip_storage;
         self.viewport
             .with_generator_and_clip(|strip_generator, clip_path| {
@@ -340,8 +362,11 @@ impl Dispatcher for SingleThreadedDispatcher {
     ) {
         // DFV CHANGE: before the lists grow.
         self.one_more();
-        crate::dfv::a_path(path, transform, Some(stroke), &self.viewport, &mut self.strip_storage);
-        let strip_start = self.strip_storage.strips.len();
+        let seen = crate::dfv::a_path(path, transform, Some(stroke), &self.rows, &self.viewport, &mut self.strip_storage);
+        if self.is_nothing(seen, blend_mode) {
+            return;
+        }
+        let strip_start = (self.strip_storage.strips.len(), self.strip_storage.alphas.len());
         let strip_storage = &mut self.strip_storage;
         self.viewport
             .with_generator_and_clip(|strip_generator, clip_path| {
@@ -366,8 +391,11 @@ impl Dispatcher for SingleThreadedDispatcher {
     ) {
         // DFV CHANGE: before the lists grow.
         self.one_more();
-        crate::dfv::a_rect(*rect, &self.viewport, &mut self.strip_storage);
-        let strip_start = self.strip_storage.strips.len();
+        let seen = crate::dfv::a_rect(*rect, &self.rows, &self.viewport, &mut self.strip_storage);
+        if self.is_nothing(seen, blend_mode) {
+            return;
+        }
+        let strip_start = (self.strip_storage.strips.len(), self.strip_storage.alphas.len());
         let strip_storage = &mut self.strip_storage;
         self.viewport
             .with_generator_and_clip(|strip_generator, clip_path| {
@@ -394,7 +422,7 @@ impl Dispatcher for SingleThreadedDispatcher {
         // DFV CHANGE: before the lists grow.
         self.one_more();
         let clip_path = clip_path.map(|clip_path| {
-            crate::dfv::a_path(clip_path, clip_transform, None, &self.viewport, &mut self.strip_storage);
+            let _ = crate::dfv::a_path(clip_path, clip_transform, None, &None, &self.viewport, &mut self.strip_storage);
             let strip_start = self.strip_storage.strips.len();
             let strip_storage = &mut self.strip_storage;
             self.viewport

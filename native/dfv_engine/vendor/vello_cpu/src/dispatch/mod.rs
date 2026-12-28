@@ -17,6 +17,8 @@ use vello_common::pixmap::PixmapMut;
 
 pub(crate) trait Dispatcher: Debug + Send {
     fn has_layers(&self) -> bool;
+    /// DFV CHANGE: of what follows only that is kept which lies in these rows of pixels.
+    fn only_rows(&mut self, rows: crate::dfv::Rows);
     fn fill_path(
         &mut self,
         path: &BezPath,

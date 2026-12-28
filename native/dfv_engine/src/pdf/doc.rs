@@ -42,6 +42,8 @@ const PAGES: usize = 64;
 /// it is taken.)
 const STACK: usize = WAITS_STACK;
 const NAME: &str = "pdf";
+/// What is kept of a page while it is drawn, in bytes: twelve million shapes.
+const KEPT: u64 = 4 << 30;
 
 /// An open document.
 pub(super) struct Doc {
@@ -126,30 +128,42 @@ impl Held {
 
     /// Runs `work` held to that; None when `enough` said so first.
     pub fn run<T>(&self, enough: impl Fn() -> bool + 'static, work: impl FnOnce() -> T) -> Result<Option<T>, Error> {
-        /// What is kept of a page while it is drawn, in bytes: twelve million shapes.
-        const KEPT: u64 = 4 << 30;
+        let enough = std::rc::Rc::new(enough);
+        let too = enough.clone();
+        match self.held(move || too(), work) {
+            Ok(done) => Ok(Some(done)),
+            Err(Ended::Stopped) if self.stop.load(Ordering::Relaxed) == 0 && enough() => Ok(None),
+            Err(ended) => Err(self.in_words(ended)),
+        }
+    }
+
+    /// Why the work ended.
+    pub fn in_words(&self, ended: Ended) -> Error {
+        match ended {
+            Ended::NoRoom => no_memory(),
+            // (By what there is, or by what any page may.)
+            Ended::Full if self.ram / 4 < KEPT => no_memory(),
+            Ended::Stopped if self.stop.load(Ordering::Relaxed) != 0 => Error::cancelled(),
+            Ended::Full | Ended::TooMuch | Ended::Stopped => too_much(),
+        }
+    }
+
+    /// Runs `work` held to that.
+    pub fn held<T>(&self, enough: impl Fn() -> bool + 'static, work: impl FnOnce() -> T) -> Result<T, Ended> {
         /// What a page of text and fonts takes, in many pieces that nobody asks for.
         const LEAST: u64 = 64 << 20;
         if !has_room(LEAST) {
-            return Err(no_memory());
+            return Err(Ended::NoRoom);
         }
-        let enough = std::rc::Rc::new(enough);
-        let (held, too) = (self.clone(), enough.clone());
+        let held = self.clone();
         let asked = std::cell::Cell::new(0u32);
         let stop = move || {
             asked.set(asked.get().wrapping_add(1));
             // (A look at the clock costs more than one at a flag.)
-            held.stop.load(Ordering::Relaxed) != 0 || too() || asked.get() % 32 == 0 && Instant::now() > held.end
+            held.stop.load(Ordering::Relaxed) != 0 || enough() || asked.get() % 32 == 0 && Instant::now() > held.end
         };
         let asks = crate::sys::spare::may_be_refused;
-        match limited(Limits { stop: Box::new(stop), room: has_room, asks, kept: KEPT.min(self.ram / 4) }, work) {
-            Ok(done) => Ok(Some(done)),
-            Err(Ended::NoRoom) => Err(no_memory()),
-            Err(Ended::TooMuch) => Err(too_much()),
-            Err(Ended::Stopped) if self.stop.load(Ordering::Relaxed) != 0 => Err(Error::cancelled()),
-            Err(Ended::Stopped) if enough() => Ok(None),
-            Err(Ended::Stopped) => Err(too_much()),
-        }
+        limited(Limits { stop: Box::new(stop), room: has_room, asks, kept: KEPT.min(self.ram / 4) }, work)
     }
 }
 
@@ -173,8 +187,8 @@ pub(super) enum Part {
     Found(Found),
     /// The pixels of a photo, and the numbers of each.
     Samples(Vec<u8>, usize),
-    /// The rows of a page from the first on have these letters and rectangles on what else
-    /// there is; that is nothing until the second.
+    /// What was put down of a page from the first row on has these letters and rectangles on
+    /// what else there is; that is nothing until the second.
     Plain(u32, u32, Arc<Plain>),
     /// What else there is from a column and a row on, so many pixels wide, RGBA on white;
     /// and nothing more after that until this row.
@@ -278,8 +292,16 @@ fn read(file: &Path, size: u64, ram: u64) -> Result<Mapped, Error> {
     Ok(Mapped::from_vec(data))
 }
 
+/// The most bytes that there is room for at once (tests.rs).
+#[cfg(test)]
+pub(super) static ROOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
 /// Whether so much memory is to be had now; else the fonts kept for the next document go.
 fn has_room(bytes: u64) -> bool {
+    #[cfg(test)]
+    if bytes > ROOM.load(Ordering::Relaxed).max(64 << 20) {
+        return false;
+    }
     Room::now(bytes).is_some() || {
         font::let_go();
         Room::now(bytes).is_some()

@@ -9,7 +9,9 @@
 #   - src/render.rs, src/dispatch/single_threaded.rs, src/coarse/bucketer.rs: the lists
 #     that hold a page until it is drawn (its paints, shapes, strips and their edges,
 #     and what lies in each row) ask hayro_syntax::dfv for room before they grow, and
-#     a page that is refused some ends with all it holds given back.
+#     a page that is refused some ends with all it holds given back;
+#   - the same files and src/dispatch/mod.rs: of a scene only some rows are kept
+#     (`RenderContext::only_rows`), and they are the same as with all of it (P6-L11).
 # Why: a list that is refused memory ends the program, and nobody can say beforehand
 # how much a page takes (P6-W5c; PHASE6_DESIGN 3).
 

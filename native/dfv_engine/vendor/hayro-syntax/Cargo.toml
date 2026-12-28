@@ -5,7 +5,8 @@
 # marked "DFV CHANGE" in the source:
 #   - src/dfv.rs (new): work on a page can be stopped, asks whether there is
 #     memory before it takes much, and may keep only so much (`dfv::limited`); a
-#     list that is refused more room ends it too (`dfv::more`, P6-W5c);
+#     list that is refused more room ends it too (`dfv::more`, P6-W5c), and so does
+#     a font that can't be opened for want of memory (`dfv::refused`, P6-L11);
 #   - src/xref.rs, src/page.rs, src/object/stream.rs, src/filter/*: the loops and
 #     the large allocations ask it; CCITT, JBIG2 and JPEG 2000 are given the flag
 #     their crates have for it; the last two ask for what they give (P6-W5c);

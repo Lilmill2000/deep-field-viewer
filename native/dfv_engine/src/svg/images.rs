@@ -42,8 +42,13 @@ pub(super) fn decode(kind: &ImageKind, stop: &AtomicI32) -> Result<Option<Raster
         ImageKind::SVG(_) => Ok(None),
     };
     match read {
-        Err(e) if !matches!(e.kind, ErrorKind::Memory | ErrorKind::Cancelled) => Ok(None),
-        read => read,
+        Err(e) if matches!(e.kind, ErrorKind::Memory | ErrorKind::Cancelled) => Err(e),
+        Ok(Some(raster)) => Ok(Some(raster)),
+        // (A picture that couldn't be read for want of memory isn't one that can't be: P6-L11.)
+        _ => {
+            crate::work::next_reader();
+            Ok(None)
+        }
     }
 }
 
@@ -89,7 +94,11 @@ fn room(width: u32, height: u32, per: u64, first: u64) -> Result<(Room, Vec<u8>)
 /// `c * a / 255`, which is what is wanted; laid on white it is that and `255 -
 /// a` more, both exactly.
 fn png(data: &[u8], stop: &AtomicI32) -> Result<Option<Raster>, Error> {
-    let Ok(head) = api::png_probe(data) else { return Ok(None) };
+    let head = match api::png_probe(data) {
+        Ok(head) => head,
+        Err(e) if e.code == dfv_core::ERR_MEMORY => return Err(Error::memory(messages::NO_MEMORY_TO_READ)),
+        Err(_) => return Ok(None),
+    };
     let (width, height) = (head.width, head.height);
     let clear = head.has_trns != 0 || matches!(head.color_type, 4 | 6);
     let on = |page: u8, out: &mut [u8]| {

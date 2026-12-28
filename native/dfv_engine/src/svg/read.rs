@@ -16,7 +16,7 @@ use usvg::{roxmltree, ImageHrefResolver, ImageKind, Options, Resolvers, Tree};
 use super::draw::{on_a_deep_stack, there_is};
 use super::fonts;
 use crate::budget::Budget;
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
 use crate::first_look::{open_failed, read_failed};
 use crate::messages;
 use crate::room::{self, Room};
@@ -117,6 +117,17 @@ fn from_text(text: &str, sizes: &Sizes, options: &Options, level: u32, fonts: &f
     Tree::from_str(text, options, &resolvers(level, fonts))
 }
 
+/// `read`, of a drawing in another one, which is drawn without it if it can't be read; not if
+/// that was for want of memory (P6-L11).
+fn had<T>(read: Result<T, Error>) -> Option<T> {
+    match &read {
+        Err(e) if e.kind == ErrorKind::Memory => room::leave_out(),
+        Err(_) => crate::work::next_reader(),
+        Ok(_) => {}
+    }
+    read.ok()
+}
+
 /// Fonts one by one; pictures from `data:` addresses only.
 fn resolvers(level: u32, fonts: &fonts::System) -> Resolvers<'_> {
     /// Drawings inside drawings.
@@ -129,7 +140,7 @@ fn resolvers(level: u32, fonts: &fonts::System) -> Resolvers<'_> {
             [b'G', b'I', b'F', b'8', ..] => ImageKind::GIF(data),
             [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => ImageKind::WEBP(data),
             _ if level < DEEPEST => {
-                let text = in_utf8(unpacked(room::copied(&data).ok()?).ok()?).ok()?;
+                let text = had(room::copied(&data).and_then(unpacked).and_then(in_utf8))?;
                 let sizes = Sizes::of(&text)?;
                 if !usvg::dfv::spend(text.len() as u64 / 50) {
                     return None;

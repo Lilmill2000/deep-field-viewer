@@ -229,19 +229,34 @@
 				<string>pef</string>
 				<string>srw</string>
 				<string>erf</string>
-				<string>kdc</string>
 				<string>dcr</string>
 				<string>mrw</string>
 				<string>3fr</string>
-				<string>x3f</string>
 				<string>crw</string>
 				<string>rwl</string>
 				<string>iiq</string>
 				<string>mos</string>
-				<string>mef</string>
 				<string>fff</string>
-				<string>gpr</string>
 				<string>raw</string>
+			</array>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.camera-raw-image</string>
+			</array>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Camera RAW picture</string>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>kdc</string>
+				<string>x3f</string>
+				<string>mef</string>
+				<string>gpr</string>
 			</array>
 			<key>CFBundleTypeMIMETypes</key>
 			<array>

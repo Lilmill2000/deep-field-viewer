@@ -31,6 +31,8 @@ use crate::work::{spread, workers_for_in, COPY_BYTES};
 
 mod doc;
 mod page;
+#[cfg(test)]
+mod tests;
 
 use doc::Doc;
 use page::{Found, Is, Jpeg, Photo, View};
