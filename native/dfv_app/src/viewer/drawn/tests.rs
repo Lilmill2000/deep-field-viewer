@@ -272,7 +272,7 @@ fn no_memory_is_no_endless_try() {
 }
 
 /// Thin lines are where the whole drawing has them, in every row and column of a part,
-/// and after pans within what was drawn wider.
+/// and after pans within what was drawn wider or, on a slow PC, past what was drawn.
 #[test]
 fn thin_lines_across_parts() {
     let mut lines = String::new();
@@ -283,8 +283,11 @@ fn thin_lines_across_parts() {
     let dir = folder("thin-lines", &[("1.svg", drawings::svg(2400, 1600, &lines).into_bytes())]);
     let v = Viewer::open(Some(dir.join("1.svg")), (1000, 741));
     v.until_shown("1.svg");
-    for zoom in [1.0, 1.5] {
-        v.app(|a| a.change_view(|v, g| v.set_zoom(zoom, None, g)));
+    for (slow, zoom) in [(false, 1.0), (false, 1.5), (true, 1.0), (true, 1.5)] {
+        v.app(|a| {
+            a.regions.slow = slow;
+            a.change_view(|v, g| v.set_zoom(zoom, None, g))
+        });
         until_sharp(&v);
         for by in [(60.0, 45.0), (-120.0, -90.0), (300.0, 11.0)] {
             v.app(|a| a.change_view(|v, g| v.pan_by(by.0, by.1, g)));
@@ -295,7 +298,7 @@ fn thin_lines_across_parts() {
             let (w, h) = size_at((2400, 1600), zoom);
             let whole = whole.by.draw(zoom, [0, 0, w, h], PLENTY, &AtomicI32::new(0)).unwrap();
             let seen = v.app(|a| a.buf.as_mut().map(|b| (b.stride(), b.pixels().to_vec()))).unwrap();
-            let (mut apart, mut most, mut of_row, mut of_column) = (0, 0, vec![0; c.h as usize], vec![0; c.w as usize]);
+            let (mut apart, mut most): (Vec<(i32, i32)>, u8) = (Vec::new(), 0);
             for y in 0..c.h {
                 for x in 0..c.w {
                     let (px, py) = ((x as f64 - x0) as usize, (y as f64 - y0) as usize);
@@ -303,14 +306,15 @@ fn thin_lines_across_parts() {
                     let off = is.abs_diff(whole[(py * w as usize + px) * 3 + 1]);
                     most = most.max(off);
                     if off > 32 {
-                        apart += 1;
-                        of_row[y as usize] += 1;
-                        of_column[x as usize] += 1;
+                        apart.push((x, y));
                     }
                 }
             }
-            println!("{zoom}, {by:?}: {apart} pixels over 32, by {most}");
-            assert!(of_row.iter().chain(&of_column).all(|n| *n <= 2) && most <= 64, "{zoom}, {by:?}: {apart} pixels, by {most}");
+            println!("{zoom}, {by:?}, slow {slow}: {} pixels over 32, by {most}", apart.len());
+            // (Single ones there are, where a long line is put together from two pieces.)
+            let beside = |a: &(i32, i32), b: &(i32, i32)| a != b && (a.0 - b.0).abs() <= 1 && (a.1 - b.1).abs() <= 1;
+            let run = apart.iter().find(|a| apart.iter().any(|b| beside(a, b)));
+            assert!(run.is_none() && most <= 64, "{zoom}, {by:?}, slow {slow}: {} pixels, by {most}, two at {run:?}", apart.len());
         }
     }
     v.end(dir);

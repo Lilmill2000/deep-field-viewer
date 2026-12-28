@@ -135,19 +135,24 @@ fn a_page_with_little_free_memory_is_the_same_page() {
 }
 
 /// Pages that are opened with little memory because a part of them takes less of it: a hundred soft
-/// masks, of which only the drawn rows are kept, and tiles that are more than is drawn at once
-/// with any memory, so that the page has halves of its own, the same ones with much and with little.
+/// masks, of which only the drawn rows are kept, tiles that are more than is drawn at once
+/// with any memory, so that the page has halves of its own, the same ones with much and with little,
+/// and a mask of groups that have masks, each of which is looked through once for a half without it.
 #[test]
 fn what_is_large_opens_with_little_memory_too() {
     let _here = ALONE.read().unwrap_or_else(PoisonError::into_inner);
     let folder = std::env::temp_dir().join(format!("dfv_pdf_large_{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let mut wrong = Vec::new();
-    for (name, data, ram) in [("masks", pages::masks(100), 1000), ("tiles", pages::full_tiles(30_000), 700)] {
+    let large = Some((4000, 5176));
+    for (name, data, size, ram) in [
+        ("masks", pages::masks(100), large, 1000),
+        ("tiles", pages::full_tiles(30_000), large, 700),
+        ("masks in masks", pages::deep_masks(3, 300), Some((3000, 3882)), 1000),
+    ] {
         let file = folder.join(format!("{name}.pdf"));
         std::fs::write(&file, data).unwrap();
         let from = std::time::Instant::now();
-        let size = Some((4000, 5176));
         let want = opened(&file, size, 32 << 30).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         match opened(&file, size, ram << 20) {
             Ok(got) => wrong.extend(other(&got, &want).map(|how| format!("{name} with {ram} MB free: {how}"))),

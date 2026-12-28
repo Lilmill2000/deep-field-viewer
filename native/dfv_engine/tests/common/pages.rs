@@ -112,6 +112,24 @@ pub fn masks(n: usize) -> Vec<u8> {
     document(&content, &format!("/ExtGState<<{states}>>"), &objects)
 }
 
+/// A rectangle at the top under a mask of `n` groups that have a mask of `n` groups themselves, and
+/// so on, `deep` masks in all, and 20,000 curves below.
+pub fn deep_masks(deep: usize, n: usize) -> Vec<u8> {
+    let form = |side: [usize; 2], has: &str, body: &str| {
+        let [w, h] = side;
+        stream(&format!("/Type/XObject/Subtype/Form/BBox[0 0 {w} {h}]/Group<</S/Transparency/CS/DeviceRGB>>/Resources<<{has}>>"), body)
+    };
+    let state = |i: usize| format!("/ExtGState<</G<</SMask<</S/Luminosity/G {i} 0 R>>>>>>");
+    let page = [612, 792];
+    let mut objects = vec![form([20, 20], "", "1 g 0 0 15 15 re f 0.5 g 5 5 3 3 re f"), form(page, "", "0.8 g 0 0 612 792 re f")];
+    let groups: String = (0..n).map(|i| format!("q 1 0 0 1 {} {} cm /F Do Q\n", i * 25 % 590, 740 + i % 2 * 22)).collect();
+    for i in 1..deep {
+        objects.push(form(page, &format!("/XObject<</F 5 0 R>>{}", state(5 + i)), &format!("/G gs {groups}")));
+    }
+    let content = format!("q /G gs 1 0 0 rg 20 740 500 45 re f Q\n1 0 0 1 0 -60 cm 0.3 0.4 0.7 RG\n{}", curves(20_000));
+    document(&content, &state(5 + deep), &objects)
+}
+
 /// Half-clear shadings as large as the page, `n` of them, whose pixels are made one by one, put down
 /// as they are and, with `turned`, as the colour of turned paths too.
 pub fn shadings(n: usize, turned: bool) -> Vec<u8> {

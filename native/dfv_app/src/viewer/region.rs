@@ -136,6 +136,9 @@ pub struct Regions {
     /// The memory there is for a drawing, in place of the PC's.
     #[cfg(test)]
     pub ram: Option<u64>,
+    /// A drawing takes long, as on a slow PC: nothing is drawn wider than it is seen.
+    #[cfg(test)]
+    pub slow: bool,
     /// The last region read failed (it is not asked for again until the view moves).
     pub failed: Option<String>,
     /// It failed for want of memory, and the user has been told so.

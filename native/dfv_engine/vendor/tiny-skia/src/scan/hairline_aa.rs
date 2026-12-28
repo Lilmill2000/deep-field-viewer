@@ -641,6 +641,30 @@ trait AntiHairBlitter {
     fn draw_line(&mut self, x: u32, stopx: u32, fy: FDot16, slope: FDot16) -> FDot16;
 }
 
+// DFV CHANGE: a line that comes in over the left or the top edge was held at the edge until it
+// was in, and went on from there: up to half a pixel beside its place for all of its length.
+// (As in Skia, what lies outside is left out and the line goes on where it is.)
+
+/// `a0` in the row before `y`, `a1` in row `y`; what lies above the first row is left out.
+#[inline(always)]
+fn two_rows(blitter: &mut dyn Blitter, x: u32, y: i32, a0: AlphaU8, a1: AlphaU8) {
+    match u32::try_from(y) {
+        Err(_) => {}
+        Ok(0) => blitter.blit_v(x, 0, LENGTH_U32_ONE, a1),
+        Ok(y) => blitter.blit_anti_v2(x, y - 1, a0, a1),
+    }
+}
+
+/// The same of the columns before `x` and at `x`.
+#[inline(always)]
+fn two_columns(blitter: &mut dyn Blitter, x: i32, y: u32, a0: AlphaU8, a1: AlphaU8) {
+    match u32::try_from(x) {
+        Err(_) => {}
+        Ok(0) => blitter.blit_v(0, y, LENGTH_U32_ONE, a1),
+        Ok(x) => blitter.blit_anti_h2(x - 1, y, a0, a1),
+    }
+}
+
 struct HLineAntiHairBlitter<'a>(&'a mut dyn Blitter);
 
 impl AntiHairBlitter for HLineAntiHairBlitter<'_> {
@@ -698,13 +722,11 @@ struct HorishAntiHairBlitter<'a>(&'a mut dyn Blitter);
 impl AntiHairBlitter for HorishAntiHairBlitter<'_> {
     fn draw_cap(&mut self, x: u32, mut fy: FDot16, dy: FDot16, mod64: i32) -> FDot16 {
         fy += fdot16::ONE / 2;
-        fy = fy.max(0);
 
-        let lower_y = (fy >> 16) as u32;
         let a = i32_to_alpha(fy >> 8);
         let a0 = fdot6::small_scale(255 - a, mod64);
         let a1 = fdot6::small_scale(a, mod64);
-        self.0.blit_anti_v2(x, lower_y.max(1) - 1, a0, a1);
+        two_rows(self.0, x, fy >> 16, a0, a1);
 
         fy + dy - fdot16::ONE / 2
     }
@@ -714,10 +736,8 @@ impl AntiHairBlitter for HorishAntiHairBlitter<'_> {
 
         fy += fdot16::ONE / 2;
         loop {
-            fy = fy.max(0);
-            let lower_y = (fy >> 16) as u32;
             let a = i32_to_alpha(fy >> 8);
-            self.0.blit_anti_v2(x, lower_y.max(1) - 1, 255 - a, a);
+            two_rows(self.0, x, fy >> 16, 255 - a, a);
             fy += dy;
 
             x += 1;
@@ -785,16 +805,11 @@ struct VertishAntiHairBlitter<'a>(&'a mut dyn Blitter);
 impl AntiHairBlitter for VertishAntiHairBlitter<'_> {
     fn draw_cap(&mut self, y: u32, mut fx: FDot16, dx: FDot16, mod64: i32) -> FDot16 {
         fx += fdot16::ONE / 2;
-        fx = fx.max(0);
 
-        let x = (fx >> 16) as u32;
         let a = i32_to_alpha(fx >> 8);
-        self.0.blit_anti_h2(
-            x.max(1) - 1,
-            y,
-            fdot6::small_scale(255 - a, mod64),
-            fdot6::small_scale(a, mod64),
-        );
+        let a0 = fdot6::small_scale(255 - a, mod64);
+        let a1 = fdot6::small_scale(a, mod64);
+        two_columns(self.0, fx >> 16, y, a0, a1);
 
         fx + dx - fdot16::ONE / 2
     }
@@ -804,10 +819,8 @@ impl AntiHairBlitter for VertishAntiHairBlitter<'_> {
 
         fx += fdot16::ONE / 2;
         loop {
-            fx = fx.max(0);
-            let x = (fx >> 16) as u32;
             let a = i32_to_alpha(fx >> 8);
-            self.0.blit_anti_h2(x.max(1) - 1, y, 255 - a, a);
+            two_columns(self.0, fx >> 16, y, 255 - a, a);
             fx += dx;
 
             y += 1;

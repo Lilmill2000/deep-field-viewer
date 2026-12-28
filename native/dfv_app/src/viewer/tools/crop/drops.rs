@@ -585,7 +585,8 @@ fn child() {
         // (Each that wasn't saved is named, and why.)
         let named = list.lines().filter(|l| !l.starts_with("Note")).map(|l| l.matches("memory").count()).sum::<usize>();
         assert!(made.len() == given.len() || named >= given.len() - made.len(), "{} of {} saved: {list}", made.len(), given.len());
-        assert!(list.contains(&format!("Saved {} picture", made.len())), "{list}");
+        let says = if made.is_empty() { "No picture was saved".into() } else { format!("Saved {} picture", made.len()) };
+        assert!(list.contains(&says), "{list}");
         std::fs::remove_dir_all(&out).unwrap();
     }
     // The window goes on.

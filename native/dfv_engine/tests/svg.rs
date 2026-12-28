@@ -115,6 +115,11 @@ fn unzipped(data: &[u8]) -> Vec<u8> {
 
 /// resvg's own drawing, whole, on this thread; None: the size it says itself.
 fn theirs(data: &[u8], size: Option<(u32, u32)>) -> tiny_skia::Pixmap {
+    theirs_within(data, size, 0)
+}
+
+/// The same on a canvas with `around` more pixels on each side.
+fn theirs_within(data: &[u8], size: Option<(u32, u32)>, around: u32) -> tiny_skia::Pixmap {
     let data = in_utf8(data);
     let data = if data.starts_with(b"\x1f\x8b") { unzipped(&data) } else { data };
     let fonts = fonts::System::default();
@@ -125,9 +130,34 @@ fn theirs(data: &[u8], size: Option<(u32, u32)>) -> tiny_skia::Pixmap {
         Some((w, h)) => (w, h, tiny_skia::Transform::from_scale(w as f32 / own.width(), h as f32 / own.height())),
         None => (own.width().ceil() as u32, own.height().ceil() as u32, tiny_skia::Transform::identity()),
     };
-    let mut pixmap = tiny_skia::Pixmap::new(w, h).unwrap();
-    resvg::render(&tree, ts, &mut pixmap.as_mut());
+    let mut pixmap = tiny_skia::Pixmap::new(w + 2 * around, h + 2 * around).unwrap();
+    resvg::render(&tree, ts.post_translate(around as f32, around as f32), &mut pixmap.as_mut());
     pixmap
+}
+
+/// Pixels around a drawing that no line of the tests' comes in over.
+const AROUND: u32 = 120;
+
+/// `wide`, `w` pixels wide with `AROUND` on each side, without those.
+fn cut_out(wide: &[u8], w: u32) -> Vec<u8> {
+    let (row, side) = ((w + 2 * AROUND) as usize * 3, AROUND as usize * 3);
+    let rows = wide.chunks_exact(row).skip(AROUND as usize);
+    let n = wide.len() / row - 2 * AROUND as usize;
+    rows.take(n).flat_map(|r| r[side..row - side].to_vec()).collect()
+}
+
+/// Whether what is in `here` and not as in `there` (resvg's drawing) is nearer to what it draws
+/// with room around: a thin line that comes in over the left or the top edge lies up to half a
+/// pixel beside its place in resvg's, and not in ours (tiny-skia's scan/hairline_aa.rs).
+fn truer(here: &[u8], there: &[u8], wide: &[u8]) -> bool {
+    assert_eq!((here.len(), there.len()), (wide.len(), wide.len()));
+    let (mut ours, mut its) = (0u64, 0u64);
+    for ((a, b), w) in here.iter().zip(there).zip(wide).filter(|((a, b), _)| a != b) {
+        ours += a.abs_diff(*w) as u64;
+        its += b.abs_diff(*w) as u64;
+    }
+    println!("off by {ours} in all, resvg's by {its}");
+    ours * 4 <= its
 }
 
 fn on_white(rgba: &[u8]) -> Vec<u8> {
@@ -154,7 +184,7 @@ fn every_drawing_is_the_one_resvg_draws() {
     let dir = folder("same");
     let all = drawings::all(pictures());
     assert!(all.len() >= 40, "{}", all.len());
-    let mut wrong = Vec::new();
+    let (mut wrong, mut lines) = (Vec::new(), Vec::new());
     for drawing in &all {
         let file = written(&dir, drawing);
         for size in [None, Some(317), Some(1130)] {
@@ -169,7 +199,11 @@ fn every_drawing_is_the_one_resvg_draws() {
                 // The one difference there is: a JPEG inside is decoded as
                 // libjpeg does it, in the viewer, and by zune-jpeg in resvg.
                 let allowed = if drawing.0.contains("jpeg") { 4 } else { 0 };
-                if most > allowed {
+                // (And a thin line over the edge: `truer`.)
+                let over = most > allowed && truer(&here.2, &there.2, &cut_out(&on_white(theirs_within(&drawing.1, size, AROUND).data()), here.0));
+                if over {
+                    lines.push(drawing.0.to_string());
+                } else if most > allowed {
                     if std::env::var_os("DFV_SVG_WHERE").is_some() {
                         let at = here.2.iter().zip(&there.2).enumerate().filter(|(_, (a, b))| a != b);
                         for (i, (a, b)) in at.take(12) {
@@ -183,6 +217,8 @@ fn every_drawing_is_the_one_resvg_draws() {
     }
     std::fs::remove_dir_all(dir).unwrap();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    lines.dedup();
+    assert_eq!(lines, ["many_curves"]);
 }
 
 /// Each drawing in each format there is, opened again.
@@ -1011,14 +1047,19 @@ fn shown(file: &Path, (w, h): (f64, f64), budget: Budget) -> Result<Arc<Store>, 
 
 /// resvg's own drawing of columns and rows `x0..x1`, `y0..y1` of a drawing made
 /// `scale` times as big (to whole pixels), on white.
-fn theirs_at(data: &[u8], scale: f64, [x0, y0, x1, y1]: [u32; 4]) -> Vec<u8> {
+fn theirs_at(data: &[u8], scale: f64, part: [u32; 4]) -> Vec<u8> {
+    theirs_at_within(data, scale, part, 0)
+}
+
+/// The same on a canvas with `around` more pixels on each side.
+fn theirs_at_within(data: &[u8], scale: f64, [x0, y0, x1, y1]: [u32; 4], around: u32) -> Vec<u8> {
     let fonts = fonts::System::default();
     let resolvers = usvg::Resolvers { font: &fonts, ..usvg::Resolvers::default() };
     let tree = usvg::Tree::from_data(data, &svg::options(), &resolvers).unwrap();
-    let mut pixmap = tiny_skia::Pixmap::new(x1 - x0, y1 - y0).unwrap();
+    let mut pixmap = tiny_skia::Pixmap::new(x1 - x0 + 2 * around, y1 - y0 + 2 * around).unwrap();
     let own = (tree.size().width(), tree.size().height());
     let (w, h) = size_at((own.0 as u32, own.1 as u32), scale);
-    let ts = tiny_skia::Transform::from_row(w as f32 / own.0, 0.0, 0.0, h as f32 / own.1, -(x0 as f32), -(y0 as f32));
+    let ts = tiny_skia::Transform::from_row(w as f32 / own.0, 0.0, 0.0, h as f32 / own.1, around as f32 - x0 as f32, around as f32 - y0 as f32);
     resvg::render(&tree, ts, &mut pixmap.as_mut());
     on_white(pixmap.data())
 }
@@ -1047,7 +1088,12 @@ fn shown_as_large_as_its_room() {
         store.load(&frame).unwrap();
         assert_eq!((frame.width(), frame.height()), (fw, fh));
         let mut frame = frame;
-        assert_eq!(apart(frame.rows(), &theirs_at(&data, held.scale, [0, 0, fw, fh])), (0, 0), "{name}: the frame");
+        let as_theirs = |here: &[u8], scale: f64, part: [u32; 4]| {
+            let there = theirs_at(&data, scale, part);
+            let wide = || cut_out(&theirs_at_within(&data, scale, part, AROUND), part[2] - part[0]);
+            assert!(here == there || truer(here, &there, &wide()), "{name} at {scale}: {:?}", apart(here, &there));
+        };
+        as_theirs(frame.rows(), held.scale, [0, 0, fw, fh]);
         // All of it as a part is the same.
         let all = held.by.draw(held.scale, [0, 0, fw, fh], PLENTY, &none).unwrap();
         assert!(all == frame.rows(), "{name}");
@@ -1056,8 +1102,7 @@ fn shown_as_large_as_its_room() {
             let (x0, y0) = (w / 3, h_ / 3);
             let part = [x0, y0, w.min(x0 + 500), h_.min(y0 + 400)];
             let here = held.by.draw(scale, part, PLENTY, &none).unwrap();
-            let (count, most) = apart(&here, &theirs_at(&data, scale, part));
-            assert_eq!((count, most), (0, 0), "{name} at {scale}");
+            as_theirs(&here, scale, part);
         }
     }
     // One that covers its page does so at any size: nothing shows through its edges.

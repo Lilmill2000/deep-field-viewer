@@ -17,7 +17,8 @@ impl Renderer<'_> {
     }
 
     /// DFV CHANGE: a mask, for the rows that are drawn. One that is only for what isn't in those,
-    /// `unseen`, is looked through, once.
+    /// `unseen`, is looked through, once; so is every one in a mask or a tile that is itself only
+    /// looked through (its groups would each go through theirs again, and so on in those).
     fn soft_mask(&mut self, mask: &SoftMask<'_>, unseen: bool) -> Option<Mask> {
         let settings = *self.ctx.render_settings();
         let (width, height) = (self.ctx.width(), self.ctx.height());
@@ -25,15 +26,24 @@ impl Renderer<'_> {
         if let Some(mask) = self.soft_mask_cache.get(&key) {
             return Some(mask.clone());
         }
-        if unseen {
-            if self.looked.insert((key, [0; 6])) {
-                draw_soft_mask(mask, settings, width, height, Some(NOWHERE), self.global);
-            }
+        if unseen || self.rows == Some(NOWHERE) {
+            self.look_through(mask, key);
             return None;
         }
         let mask = draw_soft_mask(mask, settings, width, height, self.rows.clone(), self.global)?;
         self.soft_mask_cache.insert(key, mask.clone());
         Some(mask)
+    }
+
+    /// DFV CHANGE: goes through a mask that no drawn row has, the first time. (Not in line: that made
+    /// pages with enough memory 5% slower.)
+    #[cold]
+    #[inline(never)]
+    fn look_through(&mut self, mask: &SoftMask<'_>, key: u128) {
+        if self.looked.insert((key, [0; 6])) {
+            let (width, height) = (self.ctx.width(), self.ctx.height());
+            draw_soft_mask(mask, *self.ctx.render_settings(), width, height, Some(NOWHERE), self.global);
+        }
     }
 
     pub(super) fn push_transparency_group(

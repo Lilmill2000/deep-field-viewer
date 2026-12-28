@@ -181,6 +181,8 @@ impl App {
         let Some(p) = &self.picture else { return };
         // (Wider at once for a pan, where that is quickly done.)
         let quick = self.regions.of(w.token).is_some_and(|r| same(r.scale, w.zoom) && r.ms * 2.25 <= QUICK);
+        #[cfg(test)]
+        let quick = quick && !self.regions.slow;
         let span = if quick { w.wide } else { w.need };
         if w.there && (!quick || w.wide == w.need || self.regions.of(w.token).is_some_and(|r| r.span != w.need)) {
             return;
