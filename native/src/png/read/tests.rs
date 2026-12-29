@@ -437,8 +437,18 @@ fn a_long_stream_is_inflated_in_pieces() {
     assert!(used > 500, "the workers contributed only {used} pieces");
 }
 
-/// Whether a 1500 x 1000 RGB file (4.5 MB inflated) goes to many threads by
-/// itself. On 1 or 2 CPUs only much bigger ones do (`road_for`), though
+/// `samples`, seven rows of eight noise: a stream that inflates to less than
+/// twice its size, as a photo's does. (What compresses better isn't inflated
+/// in pieces where there are 3 or 4 CPUs: `road_for`.)
+fn noisy(s: &Spec, seed: u64) -> Vec<u8> {
+    let (mut px, mut rng) = (samples(s, seed), Rng(seed | 1));
+    let row = px.len() / s.h;
+    px.chunks_exact_mut(row).enumerate().filter(|(y, _)| y % 8 != 0).for_each(|(_, r)| r.fill_with(|| rng.next() as u8));
+    px
+}
+
+/// Whether a 1500 x 1000 RGB file of `noisy` (4.5 MB inflated) goes to many
+/// threads by itself. On 1 or 2 CPUs only much bigger ones do (`road_for`), though
 /// the pool is padded to `MIN_POOL` threads there: its size doesn't tell.
 fn goes_to_many_threads() -> bool {
     crate::pool::usable_cpus() >= 3
@@ -450,7 +460,7 @@ fn goes_to_many_threads() -> bool {
 fn the_exports_decode_from_memory_and_from_a_file() {
     let mut s = spec(1500, 1000, 2, 8, false, 3);
     s.extra.push((*b"pHYs", [2945u32.to_be_bytes(), 2945u32.to_be_bytes()].concat().into_iter().chain([1]).collect()));
-    let px = samples(&s, 4);
+    let px = noisy(&s, 4);
     let file = make_png(&s, &px, 4);
     let want = expected(&s, &px, [1, 2, 3]);
     for threads in [0, 1, 3] {
@@ -1187,7 +1197,7 @@ unsafe extern "C" fn decode_inside(user: *mut c_void, _y0: i32, _y1: i32) -> i32
 #[test]
 fn a_decode_from_inside_a_band_callback_keeps_off_the_pool() {
     let s = spec(1500, 1000, 2, 8, false, 3);
-    let px = samples(&s, 4);
+    let px = noisy(&s, 4);
     let file = make_png(&s, &px, 4);
     let want = expected(&s, &px, [255, 255, 255]);
     let mut inner = Inner { file: file.clone(), want: want.clone(), calls: 0 };

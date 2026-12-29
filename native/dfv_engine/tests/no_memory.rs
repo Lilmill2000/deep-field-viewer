@@ -675,8 +675,18 @@ fn child() {
                     Ok(_) => None,
                 }
                 .or((left.len() > done.is_ok() as usize * case.save.is_some() as usize).then(|| format!("{left:?} was left")))
-                // (A large picture's JPEG XL takes that long by itself on a busy PC.)
-                .or((took > Duration::from_secs(10).max(undisturbed * 2)).then(|| format!("took {took:?}, else {undisturbed:?}")));
+                // (A large picture's JPEG XL takes that long by itself on a busy PC. And a machine
+                // may stop for some seconds: on GitHub's Intel Mac two children at once, in run
+                // 52450556719. What waits for something that never comes does it again.)
+                .or_else(|| {
+                    let long = |took: Duration| took > Duration::from_secs(10).max(undisturbed * 2);
+                    if !long(took) {
+                        return None;
+                    }
+                    let again: Vec<_> = (0..5).map(|_| refuse(n).2).collect();
+                    println!("done {}, {way} {n} of {all}: took {took:?}, else {undisturbed:?}, then {again:?}", case.name);
+                    again.iter().any(|&t| long(t)).then(|| format!("took {took:?}, else {undisturbed:?}, then {again:?}"))
+                });
                 if let Some(wrong) = wrong {
                     println!("wrong {}, {way} {n} of {all}: {}", case.name, wrong.replace('\n', " / "));
                 }
