@@ -149,7 +149,7 @@ pub(crate) fn encoded(
     const VT_R4: u16 = 4;
     const BAND: usize = 256;
     let row = if grey { w } else { w * 3 };
-    let made = wic::in_apartment(|ole| unsafe {
+    let made = wic::in_apartment(|ole, _| unsafe {
         let factory = ole.factory()?;
         let mut all = zeroes::<u8>(row * h + (64 << 10)).ok_or(Failed::Memory)?;
         let mut p = null_mut();

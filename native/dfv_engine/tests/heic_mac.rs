@@ -180,6 +180,8 @@ impl Slow {
     /// `work`, timed.
     fn timed<T>(&mut self, i: usize, harm: &Harm, what: &str, work: impl FnOnce() -> T) -> T {
         let began = std::time::Instant::now();
+        #[cfg(target_os = "macos")]
+        let _in_time = mac::InTime::new(format!("{i}, {harm:?}, {what}"));
         let got = work();
         self.1.push((began.elapsed(), format!("{i}, {harm:?}, {what}")));
         assert!(self.0.elapsed().as_secs() < 240, "after file {i} no time is left; {}", self.told());
@@ -252,6 +254,10 @@ fn every_picture_is_windows() {
 mod job;
 
 #[cfg(target_os = "macos")]
+#[path = "common/stands.rs"]
+mod stands;
+
+#[cfg(target_os = "macos")]
 mod mac {
     use super::*;
     use std::sync::{Mutex, MutexGuard};
@@ -268,6 +274,27 @@ mod mac {
         let one = ONE.lock().unwrap_or_else(|p| p.into_inner());
         mac_decoder_fails(0);
         one
+    }
+
+    /// One call that never comes back holds its test up for good: on GitHub's Intel Macs file 169 did (2026-12-29). So whoever is
+    /// at it for 40 s has every thread's place written down, and the program ended.
+    pub struct InTime(#[allow(dead_code)] std::sync::mpsc::Sender<()>);
+
+    impl InTime {
+        pub fn new(what: String) -> InTime {
+            let (over, waits) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                if waits.recv_timeout(Duration::from_secs(40)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                    let text = format!("\nNEVER ENDS: file {what}\n{}\n", stands::sampled(std::process::id()));
+                    // SAFETY: the bytes live. (Past the test's own output, which would be lost.)
+                    unsafe {
+                        libc::write(1, text.as_ptr().cast(), text.len());
+                        libc::_exit(101);
+                    }
+                }
+            });
+            InTime(over)
+        }
     }
 
     /// Whether this Mac has a decoder. Only macOS' own word that it has none is a reason to skip anything: not a function of

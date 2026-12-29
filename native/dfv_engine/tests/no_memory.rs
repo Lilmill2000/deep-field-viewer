@@ -15,8 +15,15 @@
 //!   some of them, instead of the fixtures; the large requests only;
 //! - `DFV_NO_MEMORY_RAM=200`: so many MB are told to be free, and what doesn't fit is
 //!   made a few rows at a time (`big`);
+//! - `DFV_NO_MEMORY_AGAIN=1000`: each refusal so many times, for a wait that comes once in
+//!   thousands (P6-H1); with `DFV_NO_MEMORY_REQUEST=116` (or `100..120`) only of these
+//!   requests, `DFV_NO_MEMORY_WAY=3` only in that way of `WAYS`, and `DFV_NO_MEMORY_DISTURB=1`
+//!   while threads of the process, its codecs' among them, are held up at random (Windows);
+//!   `DFV_NO_MEMORY_LIMIT=4000`: the child is never to have more than so many MB (Windows);
 //! - `DFV_NO_MEMORY_TRACE=1`: who made the request that ended a child (built with
 //!   `CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`).
+//!
+//! What takes too long says by itself where every thread stands (`common/stands.rs`).
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -42,6 +49,8 @@ mod drawings;
 mod pictures;
 #[path = "common/raws.rs"]
 mod raws;
+#[path = "common/stands.rs"]
+mod stands;
 #[path = "common/tiles.rs"]
 mod tiles;
 
@@ -600,6 +609,19 @@ fn setting(name: &str, otherwise: usize) -> usize {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(otherwise)
 }
 
+/// The requests `DFV_NO_MEMORY_REQUEST` names, if any.
+fn asked_for() -> Option<std::ops::Range<usize>> {
+    let said = std::env::var("DFV_NO_MEMORY_REQUEST").ok()?;
+    let (from, to) = said.split_once("..").unwrap_or((&said, ""));
+    let from = from.parse().unwrap();
+    Some(from..to.parse().unwrap_or(from + 1))
+}
+
+/// The longest a refusal may take, by what the case takes undisturbed.
+fn longest(undisturbed: Duration) -> Duration {
+    Duration::from_secs(10).max(undisturbed * 2)
+}
+
 #[test]
 fn child() {
     let Ok(from) = std::env::var(CHILD) else { return };
@@ -609,7 +631,19 @@ fn child() {
     println!();
     let traced = std::env::var_os("DFV_NO_MEMORY_TRACE").is_some();
     TRACE.store(traced, Relaxed);
-    let runs = setting("DFV_NO_MEMORY_RUNS", 12);
+    let (runs, again) = (setting("DFV_NO_MEMORY_RUNS", 12), setting("DFV_NO_MEMORY_AGAIN", 1));
+    let (only, only_way) = (asked_for(), setting("DFV_NO_MEMORY_WAY", NONE));
+    #[cfg(windows)]
+    let _job = std::env::var_os("DFV_NO_MEMORY_LIMIT").map(|_| {
+        let job = job::Job::of_this_process();
+        job.set(Some((setting("DFV_NO_MEMORY_LIMIT", 0) as u64) << 20));
+        job
+    });
+    #[cfg(windows)]
+    if std::env::var_os("DFV_NO_MEMORY_DISTURB").is_some() {
+        stands::disturb(std::process::id() as u64, || AT.load(Relaxed) < NONE - 1);
+    }
+    stands::watch();
     let folder = std::env::temp_dir().join(format!("dfv-no-memory-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     for (i, case) in cases.iter().enumerate().skip(from[0]) {
@@ -622,7 +656,9 @@ fn child() {
         std::fs::create_dir_all(&folder).unwrap();
         println!("begin {}", case.name);
         // (The first time some tables are made that stay.)
+        stands::from(Duration::from_secs(30));
         let want = run(case, &out);
+        stands::over();
         let mut plain: Option<Made> = None;
         // (macOS always has one of its own, which `hevc_decoder` doesn't speak of.)
         if case.file.extension().is_some_and(|e| e == "heic") && want.is_err() && case.name.contains(" large ") && !cfg!(target_os = "macos") && !dfv_engine::small::hevc_decoder::ready() {
@@ -640,28 +676,36 @@ fn child() {
             continue;
         }
         for (w, &(way, over, on)) in WAYS.iter().enumerate() {
-            if (i, w) < (from[0], from[1]) || (over == 0 && self::folder().is_some()) || !case.ways.contains(&w) {
+            if (i, w) < (from[0], from[1]) || (over == 0 && self::folder().is_some()) || !case.ways.contains(&w) || !(only_way == NONE || only_way == w) {
                 continue;
             }
             OVER.store(over, Relaxed);
             ON.store(on, Relaxed);
-            let refuse = |n: usize| {
+            let refuse = |n: usize, late: Duration| {
                 let _ = std::fs::remove_file(&out);
                 SEEN.store(0, Relaxed);
+                stands::from(late);
                 AT.store(n, Relaxed);
                 let start = Instant::now();
                 let done = run(case, &out);
                 AT.store(NONE, Relaxed);
+                stands::over();
                 (done, SEEN.load(Relaxed), start.elapsed())
             };
-            let (_, all, undisturbed) = refuse(NONE - 1);
+            let (_, all, undisturbed) = refuse(NONE - 1, Duration::from_secs(30));
             let (mut well, mut words) = (0, 0);
-            for n in numbers(all, runs / case.fewer) {
+            // (Told where it stands while it still does, some time before it is too long.)
+            let late = longest(undisturbed) / 2;
+            let numbers: Vec<_> = match &only {
+                Some(only) => only.clone().filter(|&n| n < all).collect(),
+                None => numbers(all, runs / case.fewer).collect(),
+            };
+            for n in numbers.into_iter().flat_map(|n| std::iter::repeat_n(n, again)) {
                 if (i, w, n) < (from[0], from[1], from[2]) {
                     continue;
                 }
                 println!("at {i} {w} {n}");
-                let (done, _, took) = refuse(n);
+                let (done, _, took) = refuse(n, late);
                 let left: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name()).collect();
                 let wrong = match &done {
                     Err(e) if e == "memory" || done == want => None,
@@ -679,11 +723,11 @@ fn child() {
                 // may stop for some seconds: on GitHub's Intel Mac two children at once, in run
                 // 52450556719. What waits for something that never comes does it again.)
                 .or_else(|| {
-                    let long = |took: Duration| took > Duration::from_secs(10).max(undisturbed * 2);
+                    let long = |took: Duration| took > longest(undisturbed);
                     if !long(took) {
                         return None;
                     }
-                    let again: Vec<_> = (0..5).map(|_| refuse(n).2).collect();
+                    let again: Vec<_> = (0..5).map(|_| refuse(n, late).2).collect();
                     println!("done {}, {way} {n} of {all}: took {took:?}, else {undisturbed:?}, then {again:?}", case.name);
                     again.iter().any(|&t| long(t)).then(|| format!("took {took:?}, else {undisturbed:?}, then {again:?}"))
                 });
@@ -833,6 +877,12 @@ fn part(part: usize) -> (usize, Vec<String>) {
                     } else if l.starts_with("done ") || l.ends_with(": skipped") {
                         let told = if cfg!(target_os = "macos") && l.contains("many.heic") { "told: " } else { "" };
                         println!("{told}{l}");
+                    } else if l.starts_with("stands") {
+                        #[cfg(target_os = "macos")]
+                        if l == stands::HERE {
+                            print!("{}", stands::sampled(child.id()));
+                        }
+                        println!("{running}, at {at:?}: {l}");
                     } else if let Some(name) = l.strip_prefix("begin ") {
                         running = name.to_string();
                     }
@@ -870,6 +920,45 @@ fn part(part: usize) -> (usize, Vec<String>) {
         once = traced;
         from = [c, w, n + !traced as usize];
     }
+}
+
+/// What waits too long is told, thread by thread (`common/stands.rs`).
+#[test]
+fn a_wait_names_its_place() {
+    let mut run = Command::new(std::env::current_exe().unwrap());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut run, 0x0800_0000); // CREATE_NO_WINDOW
+    run.args(["--exact", "waits_too_long", "--ignored", "--nocapture"]).stdout(Stdio::piped());
+    let mut child = run.spawn().unwrap();
+    let mut said = String::new();
+    for l in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok).filter(|l| l.starts_with("stands")) {
+        #[cfg(target_os = "macos")]
+        if l == stands::HERE {
+            said += &stands::sampled(child.id());
+        }
+        said += &(l + "\n");
+    }
+    assert!(child.wait().unwrap().success());
+    println!("{said}");
+    let told = |all: &[&str]| said.lines().any(|l| all.iter().all(|w| l.contains(w)));
+    assert!(told(&["stands: late by "]));
+    #[cfg(windows)]
+    assert!(told(&["ntdll.dll!", " program+"]) && told(&["stands, names:", "=one that waits"]));
+    #[cfg(target_os = "linux")]
+    assert!(told(&["one that waits", "syscall "]));
+    #[cfg(target_os = "macos")]
+    assert!(told(&["one that waits"]));
+}
+
+#[test]
+#[ignore = "only waits: a_wait_names_its_place runs it"]
+fn waits_too_long() {
+    println!();
+    stands::watch();
+    stands::from(Duration::from_millis(200));
+    let waits = || std::thread::sleep(Duration::from_secs(if cfg!(target_os = "macos") { 8 } else { 2 }));
+    std::thread::Builder::new().name("one that waits".into()).spawn(waits).unwrap().join().unwrap();
+    stands::over();
 }
 
 #[test]

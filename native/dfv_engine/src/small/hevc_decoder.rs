@@ -245,19 +245,21 @@ pub fn with_session(road: Road, crew: &Crew, work: &(dyn Fn(&Session) -> Result<
     match road {
         #[cfg(windows)]
         Road::Windows => {
-            let (mut started, before) = (false, spare::times());
-            let ran = super::wic::in_apartment(|ole| {
+            let (mut ran, before) = (None, spare::times());
+            let ended = super::wic::in_apartment(|ole, own| {
                 // SAFETY: this thread is in the multithreaded apartment, and so,
                 // while it is, is every thread of the crew (none enters another).
-                let running = unsafe { mf::Running::start() }?;
-                started = true;
-                super::crew::run(crew, &|| ole.pin(), &|seat| work(&Session::Windows(mf::Session { running: running.clone(), seat: seat.clone() })))
+                let running = own.call(|| unsafe { mf::Running::start(&|| ole.pin()) })??;
+                ran = Some(super::crew::run(crew, &|| _ = ole.pin(), &|seat| work(&Session::Windows(mf::Session { running: running.clone(), seat: seat.clone() }))));
+                own.last(|| drop(running))
             });
             // (Not when it may have been for want of memory: another time there is some.)
-            if !started && spare::times() == before && !spare::short() {
+            let short = ran.is_none() && (matches!(ended, Err(Failed::Memory)) || spare::times() != before || spare::short() || mf::STALE.load(Ordering::Acquire));
+            if ran.is_none() && !short {
                 NO_WINDOWS.store(true, Ordering::Relaxed);
             }
-            ran
+            // (What the crew made stands, however Media Foundation ended.)
+            ran.unwrap_or(if short { Err(Failed::Memory) } else { ended.and(Err(Failed::Memory)) })
         }
         #[cfg(any(target_os = "macos", all(test, windows)))]
         Road::Mac => here(&Session::Mac(videotoolbox::Session::start(crew.cancel)?), crew, work),

@@ -19,7 +19,7 @@ static PROMISED: Mutex<u128> = Mutex::new(0);
 /// Told when some of it ends.
 static ENDED: Condvar = Condvar::new();
 
-/// How often a waiting `Room::take` looks for a cancel.
+/// How often who waits looks again.
 const LOOK: Duration = Duration::from_millis(4);
 
 fn promised() -> MutexGuard<'static, u128> {
@@ -53,7 +53,7 @@ fn gaps() -> u128 {
 }
 
 /// A task of the pool doesn't wait for other work: that may need its thread.
-fn may_wait() -> bool {
+pub(crate) fn may_wait() -> bool {
     dfv_core::api::pool().current_thread_index().is_none()
 }
 
@@ -151,7 +151,8 @@ impl Drop for Room {
 pub(crate) fn beside(len: usize) -> MutexGuard<'static, u128> {
     let mut held = promised();
     while *held > 0 && !said_to_be_had(*held + len as u128) && may_wait() {
-        held = ENDED.wait(held).unwrap_or_else(|p| p.into_inner());
+        // (Memory comes back by others than those who promised, too, and nobody tells of that.)
+        held = ENDED.wait_timeout(held, LOOK).unwrap_or_else(|p| p.into_inner()).0;
     }
     held
 }
@@ -390,6 +391,24 @@ impl<W: Write + Seek> Seek for Buffered<W> {
 #[cfg(test)]
 pub(crate) static ALONE: Mutex<()> = Mutex::new(());
 
+/// For tests: a promise of `bytes`, whether there are so many or not.
+#[cfg(test)]
+pub(crate) fn made_up(bytes: u128) -> Room {
+    *promised() += bytes;
+    Room(bytes, None)
+}
+
+/// For tests that disturb others: the ignored test `name` in a process of its own.
+#[cfg(test)]
+pub(crate) fn by_itself(name: &str) {
+    let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut run, 0x0800_0000); // CREATE_NO_WINDOW
+    let out = run.args(["--exact", "--ignored", name]).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains(" 1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,12 +419,7 @@ mod tests {
     /// all work there is, also that of the tests beside it. So on three of GitHub's Linux machines.)
     #[test]
     fn what_no_pc_has_is_not_to_be_had() {
-        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
-        #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(&mut run, 0x0800_0000); // CREATE_NO_WINDOW
-        let out = run.args(["--exact", "--ignored", "room::tests::asked_for_what_no_pc_has"]).output().unwrap();
-        let said = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success() && said.contains(" 1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+        by_itself("room::tests::asked_for_what_no_pc_has");
     }
 
     #[test]
@@ -476,6 +490,27 @@ mod tests {
             // (A tenth is left to others where the first look tells of too little.)
             assert!(n <= got[2].1 + 1 && n * 4 >= got[2].1 * 3, "{all} MB: {n} decoders, {} before", got[2].1);
         }
+    }
+
+    /// A frame that waits for room finds it also when nobody says that there is some (P6-H1).
+    #[test]
+    fn a_frame_that_waits_looks_again_by_itself() {
+        by_itself("room::tests::a_frame_that_waits");
+    }
+
+    #[test]
+    #[ignore = "promises all memory: a_frame_that_waits_looks_again_by_itself runs it"]
+    fn a_frame_that_waits() {
+        let much = std::mem::ManuallyDrop::new(made_up(1 << 60));
+        let (tell, told) = std::sync::mpsc::channel();
+        let waits = std::thread::spawn(move || drop((beside(1 << 20), tell.send(()))));
+        assert!(told.recv_timeout(Duration::from_millis(100)).is_err(), "there was room");
+        *promised() -= much.0;
+        let got = told.recv_timeout(Duration::from_secs(5));
+        // (So that a failure ends, too.)
+        ENDED.notify_all();
+        waits.join().unwrap();
+        assert!(got.is_ok(), "it waits for ever");
     }
 
     #[test]

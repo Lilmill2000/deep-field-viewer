@@ -10,11 +10,15 @@
 //! nothing of the caller's, and ends.
 //!
 //! Between two calls nobody is left: there a thread may use what is its caller's.
+//!
+//! To begin with COM and Media Foundation and to end with them are calls of this kind too
+//! (`wic::in_apartment`; P6-H1): ending waits for the decoder's own threads. When the work
+//! is done nobody has to wait for that ([`Seat::last`]).
 
 use std::mem::ManuallyDrop;
 use std::ops::Deref;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,10 +27,10 @@ use super::hevc_decoder::Crew;
 use crate::sys::spare;
 
 /// How often somebody looks after them.
-const LOOK: Duration = Duration::from_millis(20);
+pub(super) const LOOK: Duration = Duration::from_millis(20);
 /// For how long a call may last, by whether memory was short meanwhile; and for each
 /// megapixel of a coded picture as much more as `EACH`, which the slowest PC needs.
-const SHORT: Duration = Duration::from_secs(3);
+pub(super) const SHORT: Duration = Duration::from_secs(3);
 const LONG: Duration = Duration::from_secs(30);
 const EACH: Duration = Duration::from_secs(1);
 /// With less than this to be had memory is short, whatever a decoder takes.
@@ -42,10 +46,12 @@ pub(super) static DECODERS: AtomicUsize = AtomicUsize::new(0);
 
 /// Where a thread is.
 #[derive(Default)]
-pub(super) struct Seat {
+pub(crate) struct Seat {
     is: AtomicU32,
     /// Its calls so far.
     calls: AtomicU32,
+    /// What it was there for is done.
+    done: AtomicBool,
 }
 
 impl Seat {
@@ -67,7 +73,14 @@ impl Seat {
         }
     }
 
-    fn left(&self) -> bool {
+    /// `call`, when what this thread was there for is done: whoever waits for it does so for
+    /// `SHORT` at most, and then nothing went wrong. An error: as `call`'s.
+    pub fn last(&self, call: impl FnOnce()) -> Result<(), Failed> {
+        self.done.store(true, Ordering::Release);
+        self.call(call)
+    }
+
+    pub fn left(&self) -> bool {
         self.is.load(Ordering::Acquire) == LEFT
     }
 
@@ -84,6 +97,23 @@ pub(super) struct Held<T>(ManuallyDrop<T>, Arc<Seat>);
 impl<T> Held<T> {
     pub fn new(of: T, seat: &Arc<Seat>) -> Held<T> {
         Held(ManuallyDrop::new(of), Arc::clone(seat))
+    }
+}
+
+#[cfg(test)]
+impl<T> Held<T> {
+    /// (For what every call must be one of the seat's: `mf::Decoder`.)
+    fn in_a_call(&self) {
+        assert_ne!(self.1.is.load(Ordering::Acquire), HERE, "a call into the decoder that nobody can be left in");
+    }
+}
+
+impl<T> Held<T> {
+    /// It, for a call.
+    pub fn called(&self) -> &T {
+        #[cfg(test)]
+        self.in_a_call();
+        &self.0
     }
 }
 
@@ -174,7 +204,8 @@ pub(super) fn run(crew: &Crew, pin: &dyn Fn(), work: &(dyn Fn(&Arc<Seat>) -> Res
         }
     };
     more(&mut seats);
-    let (mut left, mut before) = (0, Instant::now());
+    // (Those left before they were done, and all that were left.)
+    let (mut lost, mut left, mut before) = (0, 0, Instant::now());
     let mut ended = shared.ended.lock().unwrap_or_else(|p| p.into_inner());
     while ended.0 + left < seats.len() {
         ended = shared.told.wait_timeout(ended, LOOK).unwrap_or_else(|p| p.into_inner()).0;
@@ -188,12 +219,16 @@ pub(super) fn run(crew: &Crew, pin: &dyn Fn(), work: &(dyn Fn(&Arc<Seat>) -> Res
             let now = seat.calls.load(Ordering::Relaxed);
             *long = if seat.is.load(Ordering::Acquire) == AWAY && now == *call { *long + gone } else { Duration::ZERO };
             *call = now;
-            if *long > most {
+            let done = seat.done.load(Ordering::Acquire);
+            if *long > if done { SHORT } else { most } {
                 pin();
                 if seat.is.compare_exchange(AWAY, LEFT, Ordering::AcqRel, Ordering::Acquire).is_ok() {
                     left += 1;
                     THREADS_LEFT.fetch_add(1, Ordering::Relaxed);
-                    stop();
+                    if !done {
+                        lost += 1;
+                        stop();
+                    }
                 }
             }
         }
@@ -204,7 +239,7 @@ pub(super) fn run(crew: &Crew, pin: &dyn Fn(), work: &(dyn Fn(&Arc<Seat>) -> Res
         ended = shared.ended.lock().unwrap_or_else(|p| p.into_inner());
     }
     match ended.1.take() {
-        _ if left > 0 => Err(Failed::Memory),
+        _ if lost > 0 => Err(Failed::Memory),
         Some(f) => Err(f),
         None => Ok(shared.watch.short()),
     }
@@ -248,6 +283,23 @@ mod tests {
             assert!(start.elapsed() < SHORT * 8, "it keeps what it has");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// What comes after the work may last as long as it likes: the work stands (P6-H1).
+    #[test]
+    fn the_last_call_is_not_waited_for() {
+        let (go, goes) = std::sync::mpsc::channel::<()>();
+        let (goes, stopped, start) = (Mutex::new(Some(goes)), AtomicBool::new(false), Instant::now());
+        // (`each`: memory isn't short, and another call would be waited for `LONG`.)
+        let stop = || stopped.store(true, Ordering::Release);
+        let plenty = Crew { each: 0, ..crew(1, &stop) };
+        let ran = run(&plenty, &|| (), &|seat| {
+            let goes = goes.lock().unwrap().take().unwrap();
+            seat.last(move || _ = goes.recv())
+        });
+        assert!(ran.is_ok() && !stopped.into_inner());
+        assert!(start.elapsed() >= SHORT && start.elapsed() < SHORT * 4, "{:?}", start.elapsed());
+        drop(go);
     }
 
     #[test]

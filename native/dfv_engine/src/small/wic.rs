@@ -35,7 +35,8 @@
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 
 use windows::core::{Interface, GUID, HRESULT};
 use windows::Win32::Graphics::Imaging::*;
@@ -149,16 +150,14 @@ impl Ole {
     }
 
     /// From now on the multithreaded apartment stays, and with it the DLLs loaded there,
-    /// for a thread that is left in one of them (`crew.rs`).
-    pub(super) fn pin(&self) {
+    /// for a thread that is left in one of them (`crew.rs`). False: there was no memory for it.
+    pub(super) fn pin(&self) -> bool {
         type Increment = unsafe extern "system" fn(*mut isize) -> HRESULT;
-        let Ok(lib) = system_dll("ole32.dll") else { return };
+        let Ok(lib) = system_dll("ole32.dll") else { return false };
         // SAFETY: ole32.dll's function of this name; what it gives is never given back.
         unsafe {
-            if let Some(f) = GetProcAddress(lib, windows::core::PCSTR(c"CoIncrementMTAUsage".as_ptr().cast())) {
-                let mut cookie = 0;
-                let _ = std::mem::transmute::<unsafe extern "system" fn() -> isize, Increment>(f)(&mut cookie);
-            }
+            GetProcAddress(lib, windows::core::PCSTR(c"CoIncrementMTAUsage".as_ptr().cast()))
+                .is_some_and(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, Increment>(f)(&mut 0).is_ok())
         }
     }
 }
@@ -206,21 +205,67 @@ pub(crate) fn check(what: &'static str, hr: HRESULT) -> Result<(), Failed> {
     }
 }
 
-/// `work` on a thread of its own in the multithreaded apartment.
-pub(crate) fn in_apartment<T: Send>(work: impl FnOnce(&'static Ole) -> Result<T, Failed> + Send) -> Result<T, Failed> {
-    let ole = ole()?;
-    let looking = crate::how::looking();
-    std::thread::scope(|s| {
-        let thread = std::thread::Builder::new().spawn_scoped(s, || unsafe {
-            let hr = (ole.init)(std::ptr::null(), COINIT_MULTITHREADED);
-            check("CoInitializeEx", hr)?;
-            let got = crate::how::go_on(looking, || work(ole));
-            (ole.uninit)();
-            got
-        });
-        // (No thread to be had: there is no memory for its stack.)
-        thread.map_err(|_| Failed::Memory)?.join().unwrap_or_else(|_| Err(Failed::NoCom("the Windows codec thread panicked".to_string())))
-    })
+/// `work` on a thread of its own in the multithreaded apartment. The thread has a seat
+/// (`crew.rs`), which `work` gets for calls of its own: the apartment ends with the codec's
+/// DLLs, which wait for their threads then, and one of those may never come back (P6-H1).
+/// With `work` in one of those calls it stands before locks of Windows' that everybody needs
+/// who comes after: until it is back they are refused, and not left standing there as well.
+pub(crate) fn in_apartment<T: Send>(work: impl FnOnce(&'static Ole, &Arc<Seat>) -> Result<T, Failed> + Send) -> Result<T, Failed> {
+    in_the_apartment_of(ole()?, work)
+}
+
+/// One that was left is back.
+struct Back(Arc<Seat>);
+
+impl Drop for Back {
+    fn drop(&mut self) {
+        if self.0.left() {
+            stand().0 -= 1;
+        }
+    }
+}
+
+/// How many threads stand in a call of `in_apartment`'s own that nobody waits for, and since
+/// when. (One may be back before it is counted.)
+fn stand() -> MutexGuard<'static, (isize, Option<Instant>)> {
+    static STAND: Mutex<(isize, Option<Instant>)> = Mutex::new((0, None));
+    STAND.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn in_the_apartment_of<T: Send>(ole: &'static Ole, work: impl FnOnce(&'static Ole, &Arc<Seat>) -> Result<T, Failed> + Send) -> Result<T, Failed> {
+    // (A slow PC's may be back in a moment.)
+    loop {
+        let (n, since) = *stand();
+        if n <= 0 {
+            break;
+        }
+        if since.is_none_or(|t| t.elapsed() > crew::SHORT) {
+            return Err(Failed::Memory);
+        }
+        std::thread::sleep(crew::LOOK);
+    }
+    let (work, got, seats) = (Mutex::new(Some(work)), Mutex::new(None), Mutex::new(None));
+    let crew = Crew { n: 1, apart: true, each: 0, pixels: 0, stop: &|| (), cancel: &AtomicI32::new(0) };
+    let ran = crew::run(&crew, &|| (), &|seat| {
+        let _back = Back(Arc::clone(seat));
+        *seats.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(seat));
+        // SAFETY: COM's own functions, called as they are to be.
+        check("CoInitializeEx", seat.call(|| unsafe { (ole.init)(std::ptr::null(), COINIT_MULTITHREADED) })?)?;
+        let work = work.lock().unwrap_or_else(|p| p.into_inner()).take().expect("one thread");
+        let made = work(ole, seat);
+        if seat.left() {
+            // (`got` may be gone. Without `uninit` the apartment stays, for whoever is in it.)
+            return Err(Failed::Memory);
+        }
+        *got.lock().unwrap_or_else(|p| p.into_inner()) = Some(made);
+        // SAFETY: as above.
+        seat.last(|| unsafe { (ole.uninit)() })
+    });
+    if seats.into_inner().unwrap_or_else(|p| p.into_inner()).is_some_and(|s| s.left()) {
+        let mut stand = stand();
+        *stand = (stand.0 + 1, Some(Instant::now()));
+    }
+    got.into_inner().unwrap_or_else(|p| p.into_inner()).unwrap_or(Err(ran.err().unwrap_or(Failed::Memory)))
 }
 
 /// Frame 0 of a file, opened by Windows' codec: its facts, and the objects
@@ -338,7 +383,7 @@ pub fn decode<F>(data: &[u8], room: F) -> Result<Frame, Failed>
 where
     F: Fn(usize, usize, usize, usize) -> Result<(), String> + Sync,
 {
-    in_apartment(|ole| unsafe { decode_in_apartment(ole, data, &room, &Arc::default()) })
+    in_apartment(|ole, _| unsafe { decode_in_apartment(ole, data, &room, &Arc::default()) })
 }
 
 /// `seat`: this thread's, which may be left in one of its calls if `data` stays then, too.
@@ -378,7 +423,7 @@ where
     B: Fn(&GUID) -> Option<usize> + Sync,
     F: Fn(&GUID, usize, usize) -> Result<(), Failed> + Sync,
 {
-    in_apartment(|ole| unsafe {
+    in_apartment(|ole, _| unsafe {
         let o = Opened::new(ole, data)?;
         let per = bits(&o.native).ok_or_else(|| Failed::NotPorted(o.layout.clone()))?;
         let (width, height) = (o.width, o.height);
@@ -816,9 +861,9 @@ fn watched(data: &Arc<Mapped>, work: &(dyn Fn(&'static Ole, &[u8], &Arc<Seat>) -
     crew::DECODERS.fetch_add(1, Ordering::Relaxed);
     let each = decoder_memory(boxes.as_ref(), size.0 as usize, size.1 as usize);
     drop(boxes);
-    in_apartment(|ole| {
+    in_apartment(|ole, _| {
         let crew = Crew { n: 1, apart: true, each, pixels: u64::from(size.0) * u64::from(size.1), stop: &|| (), cancel: &AtomicI32::new(0) };
-        crew::run(&crew, &|| ole.pin(), &|seat| {
+        crew::run(&crew, &|| _ = ole.pin(), &|seat| {
             let own = Arc::clone(data);
             work(ole, &own, seat)
         })
@@ -870,6 +915,20 @@ fn room_for_heic(data: &[u8], w: usize, h: usize, cancel: &AtomicI32) -> Result<
     for_decoders(1, own, codec_copies(w, h), cancel).map(|(_, room)| room)
 }
 
+/// `room_for_heic`, asked for on the codec's thread while another waits for that one. If
+/// not `may_wait`, that is one of the pool, which who holds the room may need: then for a
+/// second at most.
+fn room_at_open(data: &[u8], w: usize, h: usize, may_wait: bool) -> Result<Room, Error> {
+    let mut looks = 0;
+    loop {
+        match room_for_heic(data, w, h, &AtomicI32::new(i32::from(!may_wait))) {
+            // (After one look.)
+            Err(e) if e.kind == crate::ErrorKind::Cancelled && looks < 250 => looks += 1,
+            got => return got,
+        }
+    }
+}
+
 /// Any other HEIC picture, at open, as Python decodes it, and its label. The
 /// failures of Windows' codec give Python's words (`_unreadable("heif")`), its
 /// memory checks TooBig and MemoryError.
@@ -880,9 +939,10 @@ pub(super) fn heic_at_open(data: &Arc<Mapped>, header: &Header, budget: Budget) 
     let own = |w: usize, h: usize| decoder_memory(Heif::parse(data).ok().as_ref(), w, h);
     let check = room_check(budget, kind.unwrap_or("picture"), own);
     let held = Mutex::new(None);
+    let may_wait = crate::room::may_wait();
     let room = |w, h, c, bits| {
         check(w, h, c, bits)?;
-        let room = room_for_heic(data, w, h, &AtomicI32::new(0)).map_err(|e| e.reason)?;
+        let room = room_at_open(data, w, h, may_wait).map_err(|_| messages::NO_MEMORY_TO_READ)?;
         *held.lock().unwrap_or_else(|p| p.into_inner()) = Some(room);
         Ok(())
     };
@@ -915,6 +975,140 @@ pub(super) fn heic_at_open(data: &Arc<Mapped>, header: &Header, budget: Budget) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[path = "../../../../tests/common/job.rs"]
+    mod job;
+    #[path = "../../../../tests/common/stands.rs"]
+    mod stands;
+
+    /// The pool's thread waits for the codec's, that one for room, and who holds that for a
+    /// thread of the pool: it is told that there is none, soon.
+    #[test]
+    fn the_codecs_thread_waits_for_no_room_that_the_pool_holds() {
+        crate::room::by_itself("small::wic::tests::room_that_the_pool_holds");
+    }
+
+    #[test]
+    #[ignore = "promises all memory: the_codecs_thread_waits_for_no_room_that_the_pool_holds runs it"]
+    fn room_that_the_pool_holds() {
+        let _held = crate::room::made_up(1 << 60);
+        let (tell, told) = std::sync::mpsc::channel();
+        dfv_core::api::pool_for(1).install(|| {
+            let may_wait = crate::room::may_wait();
+            std::thread::spawn(move || tell.send(room_at_open(&[], 100, 100, may_wait).err()));
+        });
+        assert!(told.recv_timeout(Duration::from_secs(10)).expect("it waits for ever").is_some());
+    }
+
+    /// Who waits has to wait no longer than this.
+    const MOST: Duration = Duration::from_secs(15);
+
+    /// Media Foundation begins with a thread of COM's. With no memory for one it asks COM to
+    /// end it all the same, and waits for ever, before a lock of its own (P6-H1: 484 KB to
+    /// 1.2 MB before the end of memory, one time in three). So a HEIC never opened, nor did
+    /// one after it when there was memory again.
+    #[test]
+    fn a_decoder_that_cannot_begin_is_not_waited_for() {
+        let rooms = Mutex::new((400..1000).step_by(20));
+        std::thread::scope(|s| {
+            for _ in 0..6 {
+                s.spawn(|| {
+                    while let Some(kb) = { rooms.lock().unwrap().next() } {
+                        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+                        std::os::windows::process::CommandExt::creation_flags(&mut run, 0x0800_0000); // CREATE_NO_WINDOW
+                        run.args(["--exact", "--ignored", "--nocapture", "small::wic::tests::begins_with_little_memory"]);
+                        run.env("DFV_TEST_LITTLE", kb.to_string()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+                        let mut run = run.spawn().unwrap();
+                        let (start, mut ended) = (Instant::now(), None);
+                        while ended.is_none() && start.elapsed() < MOST * 3 {
+                            std::thread::sleep(Duration::from_millis(20));
+                            ended = run.try_wait().unwrap();
+                        }
+                        _ = run.kill();
+                        let said = std::io::read_to_string(run.stdout.take().unwrap()).unwrap();
+                        let said: Vec<_> = said.lines().filter(|l| l.contains("KB: ") || l.starts_with("stands")).collect();
+                        println!("{}", said.join("\n"));
+                        // (One that Windows or Rust ends for want of memory did not wait.)
+                        assert!(ended.is_some(), "{kb} KB: it waits for ever");
+                        assert!(!said.iter().any(|l| l.contains("too long")), "{said:?}");
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "holds the process to a limit: a_decoder_that_cannot_begin_is_not_waited_for runs it"]
+    fn begins_with_little_memory() {
+        let kb: u64 = std::env::var("DFV_TEST_LITTLE").unwrap().parse().unwrap();
+        let begin = || {
+            let start = Instant::now();
+            // (Where it stands when it takes long, before anybody goes on without it.)
+            stands::from(Duration::from_secs(2));
+            let crew = Crew { n: 1, apart: true, each: 0, pixels: 0, stop: &|| (), cancel: &AtomicI32::new(0) };
+            let ran = crate::small::hevc_decoder::with_session(crate::small::hevc_decoder::Road::Windows, &crew, &|_| Ok(()));
+            stands::over();
+            (ran, start.elapsed())
+        };
+        stands::watch();
+        let job = job::Job::of_this_process();
+        job.set(Some(job::committed() + (kb << 10)));
+        let little = begin();
+        job.set(None);
+        let left = crew::THREADS_LEFT.load(Ordering::Relaxed);
+        let then = begin();
+        let long = if little.1.max(then.1) > MOST { ", too long" } else { "" };
+        println!("{kb} KB: {little:?}, {left} left; with memory again {then:?}{long}");
+        // (One that stands there holds others up no more.)
+        assert!(left == 0 || then.1 < Duration::from_secs(5));
+    }
+
+    unsafe extern "system" fn begins(_: *const c_void, _: u32) -> HRESULT {
+        HRESULT(0)
+    }
+
+    unsafe extern "system" fn never_begins(_: *const c_void, _: u32) -> HRESULT {
+        never_ends();
+        HRESULT(0)
+    }
+
+    unsafe extern "system" fn never_ends() {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+
+    /// COM may never come back from its end, which waits for the threads of a codec: the
+    /// picture that was made is there all the same, and soon (P6-H1).
+    #[test]
+    fn an_apartment_that_never_ends_holds_nobody_up() {
+        crate::room::by_itself("small::wic::tests::an_apartment_that_never_ends");
+    }
+
+    #[test]
+    #[ignore = "who comes after is refused: an_apartment_that_never_ends_holds_nobody_up runs it"]
+    fn an_apartment_that_never_ends() {
+        let ends = |init: CoInitializeEx, work: fn(&Arc<Seat>) -> Result<u8, Failed>| {
+            let real = ole().unwrap();
+            let ole = Box::leak(Box::new(Ole { init, uninit: never_ends, create: real.create }));
+            let (tell, told) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tell.send(in_the_apartment_of(ole, |_, seat| work(seat))));
+            told.recv_timeout(Duration::from_secs(50)).expect("it waits for ever")
+        };
+        let before = crew::THREADS_LEFT.load(Ordering::Relaxed);
+        std::thread::scope(|s| {
+            s.spawn(|| assert!(matches!(ends(begins, |_| Ok(7)), Ok(7))));
+            // (Its error stays its own, too.)
+            s.spawn(|| assert!(matches!(ends(begins, |_| Err(Failed::NoCom("so".into()))), Err(Failed::NoCom(w)) if w == "so")));
+            // Something else that ends before COM does and doesn't come back: what `with_session` does.
+            s.spawn(|| assert!(matches!(ends(begins, |seat| seat.last(|| unsafe { never_ends() }).map(|()| 7)), Err(Failed::Memory))));
+            s.spawn(|| assert!(matches!(ends(never_begins, |_| Ok(7)), Err(Failed::Memory))));
+        });
+        assert!(crew::THREADS_LEFT.load(Ordering::Relaxed) >= before + 4);
+        // Who comes now isn't left standing there as well.
+        let start = Instant::now();
+        assert!(matches!(in_apartment(|_, _| Ok(7)), Err(Failed::Memory)));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
 
     #[test]
     fn windows_error_numbers_in_pythons_words() {

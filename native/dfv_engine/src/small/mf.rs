@@ -19,7 +19,7 @@
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::{Interface, GUID, HRESULT};
@@ -29,6 +29,7 @@ use windows::Win32::System::LibraryLoader::GetProcAddress;
 use super::crew::{Held, Seat, DECODERS};
 use super::heif::{Coded, Failed, Nv12, Take};
 use super::wic::{check, system_dll};
+use crate::sys::spare;
 
 type Startup = unsafe extern "system" fn(u32, u32) -> HRESULT;
 type Shutdown = unsafe extern "system" fn() -> HRESULT;
@@ -104,6 +105,8 @@ pub struct Running {
     mf: &'static Platform,
     /// Makes the decoders; one thread at a time.
     maker: Mutex<Option<IMFActivate>>,
+    /// False: it began, and something was missing then.
+    whole: bool,
 }
 
 // SAFETY: the activation object is used by one thread at a time (the lock),
@@ -117,15 +120,23 @@ impl Running {
     ///
     /// # Safety
     /// The calling thread is in the multithreaded apartment.
-    pub unsafe fn start() -> Result<Arc<Running>, Failed> {
+    pub unsafe fn start(pin: &dyn Fn() -> bool) -> Result<Arc<Running>, Failed> {
         if FAILS.load(Ordering::Relaxed) {
             return Err(wrong("is not installed"));
         }
         unsafe {
             let mf = platform()?;
+            let owes = OWED.load(Ordering::Acquire) > 0;
+            let pays = owes && !spare::short() && pin();
+            STALE.store(owes && !pays, Ordering::Release);
+            if pays {
+                for _ in 0..OWED.swap(0, Ordering::AcqRel) {
+                    let _ = (mf.shutdown)();
+                }
+            }
             check("MFStartup", (mf.startup)(MF_VERSION, MFSTARTUP_LITE))?;
             // (From here on, dropping it shuts Media Foundation down.)
-            let running = Running { mf, maker: Mutex::new(None) };
+            let mut running = Running { mf, maker: Mutex::new(None), whole: false };
             let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_HEVC };
             let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
             let (mut list, mut n) = (null_mut(), 0u32);
@@ -143,6 +154,7 @@ impl Running {
                 (mf.free)(list as *mut c_void);
             }
             *running.lock() = Some(first.ok_or_else(|| wrong("is not installed"))?);
+            running.whole = true;
             Ok(Arc::new(running))
         }
     }
@@ -216,9 +228,22 @@ impl Session {
     }
 }
 
+/// How many times Media Foundation is still to be shut down. Without memory its end waits
+/// for ever, for a thread of COM's that never started or one of the system's pool that can't
+/// (`wic::tests`; P6-H1). So that is done at the next `start` with memory, which else would
+/// find the empty list of decoders again that was made without; COM's apartment is held first,
+/// and nobody waits for its thread.
+static OWED: AtomicUsize = AtomicUsize::new(0);
+/// The last start couldn't pay it: that no decoder was found may still be the shortage's word.
+pub static STALE: AtomicBool = AtomicBool::new(false);
+
 impl Drop for Running {
     fn drop(&mut self) {
         *self.lock() = None;
+        if !self.whole || spare::short() {
+            OWED.fetch_add(1, Ordering::AcqRel);
+            return;
+        }
         // SAFETY: started in `start`; the decoders are gone (they borrow their session).
         unsafe {
             let _ = (self.mf.shutdown)();
@@ -247,7 +272,7 @@ pub struct Decoder<'a> {
 
 impl Decoder<'_> {
     unsafe fn message(&self, m: MFT_MESSAGE_TYPE) -> Result<(), Failed> {
-        check("ProcessMessage", self.session.seat.call(|| unsafe { (self.t.vtable().ProcessMessage)(self.t.as_raw(), m, 0) })?)
+        check("ProcessMessage", self.session.seat.call(|| unsafe { (self.t.called().vtable().ProcessMessage)(self.t.called().as_raw(), m, 0) })?)
     }
 
     /// Bytes of a sample.
@@ -255,14 +280,15 @@ impl Decoder<'_> {
         if self.bits > 8 { 2 } else { 1 }
     }
 
-    /// Choose NV12 or P010 for the output, and learn its size.
+    /// Choose NV12 or P010 for the output, and learn its size. To be called in a call of
+    /// the seat's.
     unsafe fn layout(&mut self) -> Result<(), Failed> {
         unsafe {
-            let v = self.t.vtable();
+            let v = self.t.called().vtable();
             let want = if self.bits > 8 { MFVideoFormat_P010 } else { MFVideoFormat_NV12 };
             for i in 0..32 {
                 let mut p = null_mut();
-                check("GetOutputAvailableType", (v.GetOutputAvailableType)(self.t.as_raw(), 0, i, &mut p))?;
+                check("GetOutputAvailableType", (v.GetOutputAvailableType)(self.t.called().as_raw(), 0, i, &mut p))?;
                 let ty = IMFMediaType::from_raw(p);
                 let tv = &ty.vtable().base__;
                 let mut sub = GUID::zeroed();
@@ -270,7 +296,7 @@ impl Decoder<'_> {
                 if sub != want {
                     continue;
                 }
-                check("SetOutputType", (v.SetOutputType)(self.t.as_raw(), 0, ty.as_raw(), 0))?;
+                check("SetOutputType", (v.SetOutputType)(self.t.called().as_raw(), 0, ty.as_raw(), 0))?;
                 let mut size = 0u64;
                 check("GetUINT64", (tv.GetUINT64)(ty.as_raw(), &MF_MT_FRAME_SIZE, &mut size))?;
                 let (w, h) = ((size >> 32) as u32, size as u32);
@@ -362,7 +388,7 @@ impl Decoder<'_> {
             check("SetSampleDuration", (sv.SetSampleDuration)(sample.as_raw(), TICK))?;
             self.next += 1;
             let seat = &self.session.seat;
-            let input = |t: &IMFTransform| seat.call(|| (t.vtable().ProcessInput)(t.as_raw(), 0, sample.as_raw(), 0));
+            let input = |t: &Held<IMFTransform>| seat.call(|| (t.called().vtable().ProcessInput)(t.called().as_raw(), 0, sample.as_raw(), 0));
             let mut hr = input(&self.t)?;
             if hr == MF_E_NOTACCEPTING {
                 while self.picture(take)? {}
@@ -392,8 +418,11 @@ impl Decoder<'_> {
         unsafe {
             for _ in 0..8 {
                 if self.out.is_none() {
-                    let mut info = MFT_OUTPUT_STREAM_INFO::default();
-                    check("GetOutputStreamInfo", (self.t.vtable().GetOutputStreamInfo)(self.t.as_raw(), 0, &mut info))?;
+                    let (hr, info) = self.session.seat.call(|| {
+                        let mut info = MFT_OUTPUT_STREAM_INFO::default();
+                        ((self.t.called().vtable().GetOutputStreamInfo)(self.t.called().as_raw(), 0, &mut info), info)
+                    })?;
+                    check("GetOutputStreamInfo", hr)?;
                     if info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0 {
                         return Err(wrong("gives samples of its own"));
                     }
@@ -408,7 +437,7 @@ impl Decoder<'_> {
                     pEvents: ManuallyDrop::new(None),
                 };
                 let mut status = 0u32;
-                let hr = self.session.seat.call(|| (self.t.vtable().ProcessOutput)(self.t.as_raw(), 0, 1, &mut data, &mut status));
+                let hr = self.session.seat.call(|| (self.t.called().vtable().ProcessOutput)(self.t.called().as_raw(), 0, 1, &mut data, &mut status));
                 ManuallyDrop::drop(&mut data.pSample);
                 ManuallyDrop::drop(&mut data.pEvents);
                 let hr = hr?;
@@ -416,7 +445,8 @@ impl Decoder<'_> {
                     return Ok(false);
                 }
                 if hr == MF_E_TRANSFORM_STREAM_CHANGE {
-                    self.layout()?;
+                    let session = self.session;
+                    session.seat.call(|| self.layout())??;
                     continue;
                 }
                 check("ProcessOutput", hr)?;

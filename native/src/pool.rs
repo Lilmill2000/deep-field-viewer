@@ -51,7 +51,7 @@ pub fn threads_started() -> usize {
 pub struct Deferred {
     /// rayon-core's builders of the threads not started yet, lowest index last.
     waiting: Mutex<Vec<rayon_core::ThreadBuilder>>,
-    /// Threads started (or being started) so far.
+    /// Threads started so far.
     spawned: AtomicUsize,
 }
 
@@ -110,11 +110,11 @@ impl Deferred {
         let mut waiting = lock(&self.waiting);
         while self.spawned() < n {
             let Some(thread) = waiting.pop() else { break };
-            self.spawned.fetch_add(1, Ordering::AcqRel);
-            if let Err(_e) = spawn_kept(thread, &mut waiting, room_for_a_helper) {
-                self.spawned.fetch_sub(1, Ordering::AcqRel);
+            if spawn_kept(thread, &mut waiting, room_for_a_helper).is_err() {
                 break;
             }
+            // (Not before: until then nobody may count on it.)
+            self.spawned.fetch_add(1, Ordering::AcqRel);
         }
     }
 }
@@ -149,6 +149,10 @@ pub fn room_for_a_thread() -> std::io::Result<()> {
 /// to 4 MB, and a picture that needs little more failed at some limits and not at
 /// those between them (P6-W5b).
 pub fn room_for_a_helper() -> std::io::Result<()> {
+    #[cfg(test)]
+    if tests::NO_HELPERS.load(Ordering::Relaxed) {
+        return Err(std::io::ErrorKind::OutOfMemory.into());
+    }
     room_with(12 << 20)
 }
 
@@ -374,9 +378,11 @@ impl Lease {
         let size = self.pool.current_num_threads();
         let take = |held| Some(free_for(size, held, tasks)).filter(|&free| free > 0).map(|free| held + free);
         let Ok(before) = LEASED.try_update(Ordering::AcqRel, Ordering::Acquire, take) else { return 0 };
-        let free = free_for(size, before, tasks);
+        let asked = free_for(size, before, tasks);
+        // (Not one that the system has just refused: P6-H1.)
+        let free = free_for(want(before + asked), before, asked);
+        LEASED.fetch_sub(asked - free, Ordering::AcqRel);
         self.tasks.fetch_add(free, Ordering::Relaxed);
-        want(before + free);
         free
     }
 
@@ -399,7 +405,9 @@ impl Lease {
 }
 
 /// `Lease::free`: of `tasks` asked for on a pool of `size` threads while
-/// earlier leases hold `held` tasks, those a thread is left for.
+/// earlier leases hold `held` tasks, those a thread is left for. (`size`: those that
+/// run. One that could not be started takes no task, and who waits for a task that no
+/// thread takes waits for ever, if the threads there are wait for him: P6-H1.)
 pub fn free_for(size: usize, held: usize, tasks: usize) -> usize {
     tasks.min(size.saturating_sub(held))
 }
@@ -428,8 +436,7 @@ pub fn pool_for(tasks: usize) -> Lease {
     let p = pool();
     let before = LEASED.fetch_add(tasks, Ordering::AcqRel);
     let held = before + tasks;
-    want(held);
-    Lease { pool: p, tasks: AtomicUsize::new(tasks), free: free_for(p.current_num_threads(), before, tasks) }
+    Lease { pool: p, tasks: AtomicUsize::new(tasks), free: free_for(want(held), before, tasks) }
 }
 
 /// `pool_for`; None when the pool can't have a single thread, for callers that
@@ -441,10 +448,12 @@ pub fn pool_if(tasks: usize) -> Option<Lease> {
     Some(pool_for(tasks))
 }
 
-/// Start the shared pool's threads until at least `n` have (at most its size).
-pub fn want(n: usize) {
+/// Start the shared pool's threads until at least `n` have (at most its size), or until
+/// one is refused; how many run now.
+pub fn want(n: usize) -> usize {
     let _ = pool();
     DEFERRED.want(n);
+    DEFERRED.spawned()
 }
 
 /// Start all of the shared pool's threads that haven't yet.
@@ -669,6 +678,50 @@ pub fn for_each<S>(
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    /// As if the system had no memory for a thread but the first.
+    pub static NO_HELPERS: AtomicBool = AtomicBool::new(false);
+
+    /// The pool's only thread waits for another one, which asks for helpers: there are none,
+    /// and it is told so. (It put a task on the pool that nobody took, and waited for it with
+    /// the pool's thread waiting for it: P6-H1.)
+    #[test]
+    fn nobody_waits_for_a_thread_that_could_not_be_started() {
+        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut run, 0x0800_0000); // CREATE_NO_WINDOW
+        let out = run.env("DFV_POOL_THREADS", "8").args(["--exact", "--ignored", "pool::tests::with_one_thread_alone"]).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains(" 1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    #[ignore = "refuses the pool its threads: nobody_waits_for_a_thread_that_could_not_be_started runs it"]
+    fn with_one_thread_alone() {
+        NO_HELPERS.store(true, Ordering::Relaxed);
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            pool_for(1).install(|| {
+                let other = std::thread::spawn(|| {
+                    let lease = pool_for(0);
+                    let helpers = lease.more(3);
+                    lease.in_place_scope(|s| (0..helpers).for_each(|_| s.spawn(|_| ())));
+                    (helpers, pool_for(3).free())
+                });
+                tell.send(other.join().unwrap()).unwrap();
+            })
+        });
+        let got = told.recv_timeout(Duration::from_secs(10));
+        assert_eq!(got.expect("it waits for a thread that never started"), (0, 0));
+        assert_eq!((DEFERRED.spawned(), pool().current_num_threads()), (1, 8));
+        // Once there is memory, they are there.
+        NO_HELPERS.store(false, Ordering::Relaxed);
+        let start = Instant::now();
+        while LEASED.load(Ordering::Acquire) > 0 && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(pool_for(0).more(3), 3);
+    }
 
     unsafe extern "C" fn record(user: *mut c_void, percent: f64) -> i32 {
         lock(&*(user as *const Mutex<Vec<f64>>)).push(percent);
