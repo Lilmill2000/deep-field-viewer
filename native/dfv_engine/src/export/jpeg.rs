@@ -14,7 +14,8 @@
 //! - The header is `_file_header`'s: Exif resolution (or JFIF without a
 //!   ppi), the profile in APP2 chunks, DQT, SOF0, DHT, DRI, SOS.
 //! - The strips are encoded on the pool and written in order, each followed
-//!   by its restart marker, the last by EOI.
+//!   by its restart marker, the last by EOI. What counting a strip found is
+//!   kept (`KEPT`), so that its pixels are transformed once, not twice.
 //!
 //! The writer writes the `.part` file only. On any failure or cancel the
 //! file is closed and then removed (`encode` deletes what it began).
@@ -23,7 +24,7 @@ use std::fs::File;
 use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -32,6 +33,7 @@ use dfv_core::api::{self, CoreError};
 use crate::error::{Error, ErrorKind};
 use crate::export::follow::Source;
 use crate::export::geometry::View;
+use crate::export::keep;
 use crate::export::progress::Told;
 use crate::export::target;
 use crate::export::Refusal;
@@ -46,6 +48,15 @@ pub const STRIP_BYTES: u64 = 2 << 20;
 pub const ICC_CHUNK: usize = 65519;
 /// `_SAMPLE_EVERY`: from `4 * _SAMPLE_EVERY` strips on, every 8th is counted.
 pub const SAMPLE_EVERY: u64 = 8;
+
+/// As many bytes of what counting found are kept, and a strip's for each thread
+/// (up to a byte for a pixel or a little more; a strip beyond is encoded anew). Nothing
+/// is of a picture of which only some strips are counted.
+const KEPT: usize = 12 << 20;
+
+/// What has to be left when memory for that is asked for. (A request so small mustn't be
+/// refused: that stops all work, `sys::spare`. With less a strip is only counted.)
+const BESIDE: u64 = 64 << 20;
 
 /// `_file_header`'s refusal of a profile of more than 255 chunks.
 pub const ICC_TOO_BIG: &str = "the colour profile is too big for a JPEG (16 MB at most)";
@@ -328,7 +339,7 @@ pub(super) fn refusal(stop: Stop, cancel: &AtomicI32) -> Refusal {
 /// (Python's pool of `threads` workers; P4-4: the pool's other threads, if
 /// started, are not woken for it). The first failure (or a cancel) stops
 /// the tasks that have not started; those running finish before this
-/// returns.
+/// returns. One thread (a picture of many, which has one core) is the caller's own.
 ///
 /// Task `i` starts only once `ready(i)` says its rows may be read (at once
 /// for a picture held whole; as the load goes for one that follows it, §6).
@@ -352,6 +363,18 @@ where
     if n == 0 {
         return Ok(());
     }
+    if threads <= 1 {
+        for i in 0..n {
+            while !is_cancelled(cancel) && !ready(i) {
+                wait()?;
+            }
+            if is_cancelled(cancel) {
+                return Err(Stop::Cancelled);
+            }
+            consume(i, caught(|| work(i)).map_err(failed)?)?;
+        }
+        return Ok(());
+    }
     let ahead = ahead.max(1);
     let slots: Mutex<Vec<Option<Result<T, CoreError>>>> = Mutex::new((0..n).map(|_| None).collect());
     let landed = Condvar::new();
@@ -361,17 +384,7 @@ where
         let r = if stop_ref.load(Ordering::Acquire) || is_cancelled(cancel) {
             Err(CoreError { code: dfv_core::CANCELLED, message: "cancelled".into() })
         } else {
-            match catch_unwind(AssertUnwindSafe(|| work(k))) {
-                Ok(r) => r,
-                Err(p) => {
-                    let what = p
-                        .downcast_ref::<&str>()
-                        .map(|s| s.to_string())
-                        .or_else(|| p.downcast_ref::<String>().cloned())
-                        .unwrap_or_default();
-                    Err(CoreError { code: dfv_core::ERR_INTERNAL, message: format!("internal error in dfv_engine: {what}") })
-                }
-            }
+            caught(|| work(k))
         };
         let mut g = slots_ref.lock().unwrap_or_else(|p| p.into_inner());
         g[k] = Some(r);
@@ -456,8 +469,7 @@ where
             };
             let step = match got {
                 Ok(t) => consume(i, t),
-                Err(e) if e.code == dfv_core::CANCELLED => Err(Stop::Cancelled),
-                Err(e) => Err(Stop::Core(e)),
+                Err(e) => Err(failed(e)),
             };
             if let Err(e) = step {
                 result = Err(e);
@@ -468,6 +480,18 @@ where
             stop.store(true, Ordering::Release);
         }
         result
+    })
+}
+
+fn failed(e: CoreError) -> Stop {
+    if e.code == dfv_core::CANCELLED { Stop::Cancelled } else { Stop::Core(e) }
+}
+
+/// What `work` gives, a panic as an error.
+fn caught<T>(work: impl FnOnce() -> Result<T, CoreError>) -> Result<T, CoreError> {
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|p| {
+        let what = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+        Err(CoreError { code: dfv_core::ERR_INTERNAL, message: format!("internal error in dfv_engine: {what}") })
     })
 }
 
@@ -611,36 +635,43 @@ pub(super) fn encode(
     let every = layout.every as usize;
     let sampled: Vec<usize> = (0..layout.strips as usize).step_by(every).collect();
     pixels.pass(&mut sampled.iter().map(|&n| span(n)));
-    // (Counting a strip takes about three quarters of what writing it does.)
-    let work = |counted: usize, written: usize| (3 * counted + 4 * written) as f64 / (3 * sampled.len() + 4 * layout.strips as usize) as f64;
+    // (Counting a strip takes what encoding it from its pixels does, and writing
+    // one that was kept a sixth of that.)
+    let whole = 6 * sampled.len() + if every == 1 { 1 } else { 6 } * layout.strips as usize;
+    let work = |counted: usize, written: usize| (6 * counted + if every == 1 { 1 } else { 6 } * written) as f64 / whole as f64;
+    let (kept, held): (Vec<Mutex<Vec<u16>>>, _) = (sampled.iter().map(|_| Mutex::default()).collect(), AtomicUsize::new(0));
     let mut total = Box::new([0u64; 1024]);
     let counting = Instant::now();
     let first_count = OnceLock::new();
-    in_order_when(
-        sampled.len(),
-        4 * threads,
-        threads,
-        cancel,
-        &|i| ready(sampled[i]),
-        &wait,
-        |i| {
-            first_count.get_or_init(Instant::now);
-            let (y0, y1) = span(sampled[i]);
-            pixels.need(y0, y1)?;
-            let (px, rows) = strip(sampled[i]);
-            let mut freq = Box::new([0u64; 1024]);
+    let count = |i: usize| {
+        first_count.get_or_init(Instant::now);
+        let (y0, y1) = span(sampled[i]);
+        pixels.need(y0, y1)?;
+        let (px, rows) = strip(sampled[i]);
+        let mut freq = Box::new([0u64; 1024]);
+        let mut found = if threads == 1 { keep::symbols() } else { Vec::new() };
+        // (Room for a byte for each pixel to begin with.)
+        let begin = width as usize * rows as usize / 2;
+        let there_is = |bytes: usize| crate::sys::could_have(bytes as u64 + BESIDE);
+        if every == 1 && held.load(Ordering::Relaxed) < KEPT && (found.capacity() >= begin || there_is(2 * begin)) {
+            let _ = found.try_reserve_exact(begin);
+            api::jpeg_count_keeping(px, stride, width, rows, 3, hs, vs, &quant, 1, &mut freq, &mut found, &there_is, cancel)?;
+            held.fetch_add(2 * found.len(), Ordering::Relaxed);
+        } else {
             api::jpeg_count(px, stride, width, rows, 3, hs, vs, &quant, 1, &mut freq, cancel)?;
-            pixels.read(y0, y1);
-            Ok(freq)
-        },
-        |i, freq| {
-            told(work(i + 1, 0));
-            for (t, f) in total.iter_mut().zip(freq.iter()) {
-                *t += f;
-            }
-            Ok(())
-        },
-    )?;
+        }
+        *kept[i].lock().unwrap_or_else(|p| p.into_inner()) = found;
+        pixels.read(y0, y1);
+        Ok(freq)
+    };
+    let add = |i: usize, freq: Box<[u64; 1024]>| {
+        told(work(i + 1, 0));
+        for (t, f) in total.iter_mut().zip(freq.iter()) {
+            *t += f;
+        }
+        Ok(())
+    };
+    in_order_when(sampled.len(), 4 * threads, threads, cancel, &|i| ready(sampled[i]), &wait, count, add)?;
 
     // One set of tables. A sample may have missed a symbol the rest of the
     // picture uses: every possible symbol gets a code then.
@@ -675,35 +706,38 @@ pub(super) fn encode(
     // to `spare` once written (Python keeps one per thread).
     let spare: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
     let strips = layout.strips as usize;
-    pixels.pass(&mut (0..strips).map(span));
-    in_order_when(
-        strips,
-        2 * threads,
-        threads,
-        cancel,
-        &ready,
-        &wait,
-        |n| {
-            let (y0, y1) = span(n);
-            pixels.need(y0, y1)?;
-            let (px, rows) = strip(n);
-            let mut buf = spare.lock().unwrap_or_else(|p| p.into_inner()).pop().unwrap_or_default();
-            let first_marker = ((n as u64 * layout.strip_mcus as u64) % 8) as u32;
-            api::jpeg_strip(px, stride, width, rows, 3, hs, vs, &quant, &tables, 1, first_marker, &mut buf, cancel)?;
-            pixels.read(y0, y1);
-            Ok(buf)
-        },
-        |n, buf| {
-            out.write_all(&buf).map_err(Stop::Io)?;
-            let last_row = (layout.mcu_rows as u64).min((n as u64 + 1) * layout.strip_mcus as u64) - 1;
-            let end = if n == strips - 1 { [0xFF, 0xD9] } else { [0xFF, 0xD0 + (last_row % 8) as u8] };
-            out.write_all(&end).map_err(Stop::Io)?;
-            bytes += buf.len() as u64 + 2;
-            told(work(sampled.len(), n + 1));
-            spare.lock().unwrap_or_else(|p| p.into_inner()).push(buf);
-            Ok(())
-        },
-    )?;
+    let keeps = threads == 1 && keep::room();
+    let kept = |n: usize| (n % every == 0).then(|| kept[n / every].lock().unwrap_or_else(|p| p.into_inner()));
+    pixels.pass(&mut (0..strips).filter(|&n| kept(n).is_none_or(|k| k.is_empty())).map(span));
+    let make = |n: usize| {
+        let mut buf = spare.lock().unwrap_or_else(|p| p.into_inner()).pop().unwrap_or_default();
+        let first_marker = ((n as u64 * layout.strip_mcus as u64) % 8) as u32;
+        let found = kept(n).map(|mut k| std::mem::take(&mut *k)).unwrap_or_default();
+        if !found.is_empty() {
+            api::jpeg_kept_strip(&found, &tables, first_marker, &mut buf, cancel)?;
+            if keeps {
+                keep::keep_symbols(found);
+            }
+            return Ok(buf);
+        }
+        let (y0, y1) = span(n);
+        pixels.need(y0, y1)?;
+        let (px, rows) = strip(n);
+        api::jpeg_strip(px, stride, width, rows, 3, hs, vs, &quant, &tables, 1, first_marker, &mut buf, cancel)?;
+        pixels.read(y0, y1);
+        Ok(buf)
+    };
+    let put = |n: usize, buf: Vec<u8>| {
+        out.write_all(&buf).map_err(Stop::Io)?;
+        let last_row = (layout.mcu_rows as u64).min((n as u64 + 1) * layout.strip_mcus as u64) - 1;
+        let end = if n == strips - 1 { [0xFF, 0xD9] } else { [0xFF, 0xD0 + (last_row % 8) as u8] };
+        out.write_all(&end).map_err(Stop::Io)?;
+        bytes += buf.len() as u64 + 2;
+        told(work(sampled.len(), n + 1));
+        spare.lock().unwrap_or_else(|p| p.into_inner()).push(buf);
+        Ok(())
+    };
+    in_order_when(strips, 2 * threads, threads, cancel, &ready, &wait, make, put)?;
     if is_cancelled(cancel) {
         return Err(Stop::Cancelled);
     }
@@ -713,7 +747,6 @@ pub(super) fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
 
     /// A disk that fills up, in the words of the PC it is on (Windows' own
     /// number for it is another).

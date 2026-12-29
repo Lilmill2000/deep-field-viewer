@@ -888,12 +888,12 @@ fn a_dependent_slice_segment_is_no_slice_of_its_own() {
         let hash = std::sync::Mutex::new(String::new());
         with_session(road, &Crew { n: 1, apart: true, each: 0, pixels: 0, stop: &|| () }, &|session| {
             let mut take = |_: usize, px: Px| {
-                let Px::Nv12(Nv12 { bytes, stride, uv }) = px else { panic!("not NV12") };
+                let Px::Nv12(Nv12 { y: bright, uv, stride }) = px else { panic!("not NV12") };
                 // (Windows gives the four rows above the stream's window, too.)
                 let up = if road.shows_windows() { 0 } else { 4 };
-                let luma = (up..up + 48).flat_map(|y| y * stride..y * stride + 28);
-                let chroma = (0..2).flat_map(|k| (up / 2..up / 2 + 24).flat_map(move |y| (0..14).map(move |x| uv + y * stride + 2 * x + k)));
-                *hash.lock().unwrap() = sha256(&luma.chain(chroma).map(|at| bytes[at]).collect::<Vec<u8>>());
+                let luma = (up..up + 48).flat_map(|y| bright[y * stride..][..28].to_vec());
+                let chroma = (0..2).flat_map(|k| (up / 2..up / 2 + 24).flat_map(move |y| (0..14).map(move |x| uv[y * stride + 2 * x + k])));
+                *hash.lock().unwrap() = sha256(&luma.chain(chroma).collect::<Vec<u8>>());
                 Ok(())
             };
             // SAFETY: this is the thread of the session.

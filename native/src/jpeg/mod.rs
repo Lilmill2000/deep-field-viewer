@@ -16,11 +16,16 @@
 //! The arithmetic is libjpeg's, step for step (colour conversion, chroma
 //! downsampling, the accurate integer DCT, quantisation, edge padding and
 //! dummy blocks), so with the same tables the bytes are the same as
-//! libjpeg-turbo's. The AVX2 path gives the same bytes as the plain one.
+//! libjpeg-turbo's. Every kind of processor gives the same bytes (lanes.rs).
+//!
+//! Counting a strip does all the work on its pixels. What it finds can be kept
+//! (`count_keeping`), a byte or less for a pixel, and written later without them
+//! (`write_strip`): the same bytes again, for a tenth of the time.
 
 pub(crate) mod check;
 mod dct;
 mod entropy;
+mod lanes;
 
 #[cfg(test)]
 mod tests;
@@ -28,7 +33,8 @@ mod tests;
 use crate::cpu::{self, Level};
 use crate::{check_pixels, guard, pool, zeroed, Fail, NoMemory, ERR_DATA, NO_ROOM, OK};
 use dct::Quant;
-use entropy::{code_block, Codes, Counter, Sink, Writer};
+use entropy::{code_block, write_kept, Codes, Counter, Keeper, Sink, Writer};
+use lanes::{steps, Steps};
 use std::slice;
 
 /// libjpeg stops at 65,500 px a side, and so does everything built on it.
@@ -54,16 +60,9 @@ fn pad_right(row: &mut [u8], width: usize) {
     }
 }
 
-/// # Safety
-/// As `dct::block`; with FAST the CPU must have AVX2.
-#[inline(always)]
-unsafe fn transform<const FAST: bool>(p: *const u8, stride: usize, q: &Quant, out: &mut [i16; 64]) {
-    #[cfg(target_arch = "x86_64")]
-    if FAST {
-        return dct::fast::block(p, stride, q, out);
-    }
-    dct::block(p, stride, q, out)
-}
+/// MCUs whose blocks are transformed before any of them is coded: what is made
+/// of them, six blocks each, stays in the nearest cache.
+const MCUS: usize = 8;
 
 /// The planes of one MCU row: padded, and the chroma made smaller.
 struct Planes {
@@ -88,10 +87,10 @@ impl Planes {
 ///
 /// # Safety
 /// `s` must describe readable pixels (`rows` rows of `width * bands` bytes,
-/// `stride` apart) and one of the shapes dfv_jpeg_strip lists; with FAST the
-/// CPU must have AVX2.
+/// `stride` apart) and one of the shapes dfv_jpeg_strip lists; the CPU must
+/// have what `with` uses.
 #[inline(always)]
-unsafe fn encode_strip<S: Sink, const FAST: bool>(s: &Strip, planes: Planes, quant: &[Quant; 2], sink: &mut S) -> bool {
+unsafe fn encode_strip<S: Sink>(s: &Strip, planes: Planes, quant: &[Quant; 2], sink: &mut S, with: &Steps) -> bool {
     let (hs, vs) = (s.hs, s.vs);
     let (mcu_w, mcu_h) = (8 * hs, 8 * vs);
     let per_row = s.width.div_ceil(mcu_w);
@@ -104,7 +103,9 @@ unsafe fn encode_strip<S: Sink, const FAST: bool>(s: &Strip, planes: Planes, qua
     let sub = hs > 1 || vs > 1;
 
     let Planes { mut y, mut cb, mut cr, mut cb_small, mut cr_small } = planes;
-    let mut coef = [0i16; 64];
+    // The blocks of `MCUS` MCUs: two rows of luma, then the two colours.
+    let mut coef = [[[0i16; 64]; 2 * MCUS]; 3];
+    let mut used = [[0u64; 2 * MCUS]; 3];
     let mut last_dc = [0i32; 3];
     let mut marker = s.first_marker;
     let blocks_per_mcu = if colour { hs * vs + 2 } else { 1 };
@@ -123,17 +124,10 @@ unsafe fn encode_strip<S: Sink, const FAST: bool>(s: &Strip, planes: Planes, qua
             let line = slice::from_raw_parts(src, s.width * s.bands);
             let yrow = &mut y[r * wp..(r + 1) * wp];
             if colour {
-                let (cbrow, crrow) = (&mut cb[r * wp..r * wp + s.width], &mut cr[r * wp..r * wp + s.width]);
-                #[cfg(target_arch = "x86_64")]
-                if FAST {
-                    dct::fast::convert_row(line, &mut yrow[..s.width], cbrow, crrow);
-                } else {
-                    dct::convert_row(line, &mut yrow[..s.width], cbrow, crrow);
-                }
-                #[cfg(not(target_arch = "x86_64"))]
-                dct::convert_row(line, &mut yrow[..s.width], cbrow, crrow);
-                pad_right(&mut cb[r * wp..(r + 1) * wp], s.width);
-                pad_right(&mut cr[r * wp..(r + 1) * wp], s.width);
+                let (cbrow, crrow) = (&mut cb[r * wp..(r + 1) * wp], &mut cr[r * wp..(r + 1) * wp]);
+                (with.convert)(line, &mut yrow[..s.width], &mut cbrow[..s.width], &mut crrow[..s.width]);
+                pad_right(cbrow, s.width);
+                pad_right(crrow, s.width);
             } else {
                 yrow[..s.width].copy_from_slice(line);
             }
@@ -153,20 +147,8 @@ unsafe fn encode_strip<S: Sink, const FAST: bool>(s: &Strip, planes: Planes, qua
             let made = valid.div_ceil(vs);
             for (full, small) in [(&cb, &mut cb_small), (&cr, &mut cr_small)] {
                 for r in 0..made {
-                    let out = &mut small[r * cw..(r + 1) * cw];
-                    let a = &full[r * vs * wp..(r * vs + 1) * wp];
-                    if vs == 2 {
-                        let b = &full[(r * 2 + 1) * wp..(r * 2 + 2) * wp];
-                        for (x, o) in out.iter_mut().enumerate() {
-                            let bias = 1 + (x as u32 & 1);
-                            *o = ((a[2 * x] as u32 + a[2 * x + 1] as u32 + b[2 * x] as u32 + b[2 * x + 1] as u32 + bias) >> 2) as u8;
-                        }
-                    } else {
-                        for (x, o) in out.iter_mut().enumerate() {
-                            let bias = x as u32 & 1;
-                            *o = ((a[2 * x] as u32 + a[2 * x + 1] as u32 + bias) >> 1) as u8;
-                        }
-                    }
+                    let row = |r: usize| &full[r * wp..(r + 1) * wp];
+                    (with.shrink)(row(r * vs), (vs == 2).then(|| row(r * 2 + 1)), &mut small[r * cw..(r + 1) * cw]);
                 }
                 for r in made..8 {
                     small.copy_within((made - 1) * cw..made * cw, r * cw);
@@ -175,38 +157,50 @@ unsafe fn encode_strip<S: Sink, const FAST: bool>(s: &Strip, planes: Planes, qua
         }
         let (cbp, crp, cstride) = if sub { (&cb_small, &cr_small, cw) } else { (&cb, &cr, wp) };
 
-        for mx in 0..per_row {
-            if !sink.room(blocks_per_mcu) {
-                return false;
-            }
-            let mut previous = 0i16; // quantised DC of the block before, for dummy blocks
-            for by in 0..vs {
-                let row_start_dc = previous;
-                for bx in 0..hs {
-                    let real_row = my * vs + by < luma_rows;
-                    if real_row && mx * hs + bx < luma_cols {
-                        // SAFETY: the luma plane is `mcu_h` = 8 * vs rows of
-                        // `wp` = per_row * 8 * hs bytes; this block's eight
-                        // rows start at row `by * 8` (by < vs) and its eight
-                        // columns at `(mx * hs + bx) * 8` (below wp - 7).
-                        transform::<FAST>(y.as_ptr().add(by * 8 * wp + mx * mcu_w + bx * 8), wp, &quant[0], &mut coef);
-                    } else {
-                        // A block wholly outside the picture (jccoefct.c): no detail, and the DC
-                        // of the block before it, so it costs next to nothing.
-                        coef = [0; 64];
-                        coef[0] = if real_row { previous } else { row_start_dc };
-                    }
-                    previous = coef[0];
-                    code_block(sink, &coef, &mut last_dc[0], 0);
-                }
+        for from in (0..per_row).step_by(MCUS) {
+            let mcus = MCUS.min(per_row - from);
+            let first = from * hs;
+            // SAFETY: the luma plane is `mcu_h` = 8 * vs rows of `wp` = per_row * 8 * hs
+            // bytes: rows of blocks `by` < vs, and of `per_row * hs` blocks those from
+            // `first` on, no more than there are. A colour's plane is 8 rows of
+            // `cstride` = 8 * per_row bytes. In `coef` and `used` is room for 2 * MCUS.
+            for by in 0..vs.min(luma_rows - my * vs) {
+                let n = (mcus * hs).min(luma_cols - first);
+                (with.blocks)(y.as_ptr().add(by * 8 * wp + first * 8), wp, n, &quant[0], coef[by].as_mut_ptr(), used[by].as_mut_ptr());
             }
             if colour {
-                // SAFETY: a chroma plane here is 8 rows of `cstride` bytes,
-                // and `cstride` is per_row * 8: block `mx` lies inside it.
-                transform::<FAST>(cbp.as_ptr().add(mx * 8), cstride, &quant[1], &mut coef);
-                code_block(sink, &coef, &mut last_dc[1], 2);
-                transform::<FAST>(crp.as_ptr().add(mx * 8), cstride, &quant[1], &mut coef);
-                code_block(sink, &coef, &mut last_dc[2], 2);
+                let (of, bits) = (&mut coef[2], &mut used[2]);
+                (with.blocks)(cbp.as_ptr().add(from * 8), cstride, mcus, &quant[1], of.as_mut_ptr(), bits.as_mut_ptr());
+                (with.blocks)(crp.as_ptr().add(from * 8), cstride, mcus, &quant[1], of.as_mut_ptr().add(MCUS), bits.as_mut_ptr().add(MCUS));
+            }
+            for mx in 0..mcus {
+                if !sink.room(blocks_per_mcu) {
+                    return false;
+                }
+                let mut previous = 0i16; // quantised DC of the block before, for dummy blocks
+                for by in 0..vs {
+                    let row_start_dc = previous;
+                    for bx in 0..hs {
+                        let real_row = my * vs + by < luma_rows;
+                        let at = mx * hs + bx;
+                        if real_row && first + at < luma_cols {
+                            let of = &coef[by][at];
+                            previous = of[0];
+                            code_block(sink, of, used[by][at], &mut last_dc[0], 0);
+                        } else {
+                            // A block wholly outside the picture (jccoefct.c): no detail, and the DC
+                            // of the block before it, so it costs next to nothing.
+                            let mut of = [0; 64];
+                            previous = if real_row { previous } else { row_start_dc };
+                            of[0] = previous;
+                            code_block(sink, &of, 0, &mut last_dc[0], 0);
+                        }
+                    }
+                }
+                if colour {
+                    code_block(sink, &coef[2][mx], used[2][mx], &mut last_dc[1], 2);
+                    code_block(sink, &coef[2][MCUS + mx], used[2][MCUS + mx], &mut last_dc[2], 2);
+                }
             }
         }
     }
@@ -218,8 +212,18 @@ unsafe fn encode_strip<S: Sink, const FAST: bool>(s: &Strip, planes: Planes, qua
 /// As `encode_strip`; the CPU must have the features named here.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
-unsafe fn encode_strip_avx2<S: Sink>(s: &Strip, planes: Planes, quant: &[Quant; 2], sink: &mut S) -> bool {
-    encode_strip::<S, true>(s, planes, quant, sink)
+unsafe fn encode_strip_avx2<S: Sink>(s: &Strip, planes: Planes, quant: &[Quant; 2], sink: &mut S, with: &Steps) -> bool {
+    encode_strip(s, planes, quant, sink, with)
+}
+
+/// `write_kept`, with the instructions that shift by any number of bits at once.
+///
+/// # Safety
+/// The CPU must have the features named here.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+unsafe fn write_kept_avx2(sink: &mut Writer, kept: &[u16], marker: u32) -> bool {
+    write_kept(sink, kept, marker)
 }
 
 /// May the AVX2 build of the encoder run at this CPU level? It is compiled
@@ -239,15 +243,88 @@ fn fast(level: Level) -> bool {
 /// As `encode_strip` (the CPU is looked at here).
 unsafe fn run<S: Sink>(s: &Strip, quant: &[Quant; 2], sink: &mut S, level: Level) -> Result<bool, NoMemory> {
     let planes = Planes::new(s)?;
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = level;
     #[cfg(target_arch = "x86_64")]
     if fast(level) {
-        return Ok(encode_strip_avx2(s, planes, quant, sink));
+        return Ok(encode_strip_avx2(s, planes, quant, sink, steps(Level::Avx2)));
     }
-    let _ = level;
-    Ok(encode_strip::<S, false>(s, planes, quant, sink))
+    Ok(encode_strip(s, planes, quant, sink, steps(level)))
 }
+
+/// `dfv_jpeg_count` that keeps the symbols too, in `kept` (cleared first): then
+/// `write_strip` can write the strip. False when there was no memory for them, or
+/// `may` said no to more: they are counted all the same.
+///
+/// # Safety
+/// As dfv_jpeg_count, whose arguments these are.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn count_keeping(
+    pixels: *const u8,
+    stride: isize,
+    width: i32,
+    rows: i32,
+    bands: i32,
+    hs: i32,
+    vs: i32,
+    qtables: *const u8,
+    restart_rows: i32,
+    freq: &mut [u64; 1024],
+    kept: &mut Vec<u16>,
+    may: &dyn Fn(usize) -> bool,
+) -> Result<bool, Fail> {
+    let (strip, quant) = strip_args(pixels, stride, width, rows, bands, hs, vs, qtables, restart_rows, 0)?;
+    let no_memory = |_| pool::Stop::NoMemory;
+    let mut counted = Box::new([0u64; 1024]);
+    let whole = run(&strip, &quant, &mut Keeper::new(&mut counted, kept, may), cpu::level()).map_err(no_memory)?;
+    if !whole {
+        *kept = Vec::new();
+        counted.fill(0);
+        run(&strip, &quant, &mut Counter { freq: &mut counted }, cpu::level()).map_err(no_memory)?;
+    }
+    for (f, n) in freq.iter_mut().zip(counted.iter()) {
+        *f = f.wrapping_add(*n);
+    }
+    Ok(whole)
+}
+
+/// Write the strip that `count_keeping` kept as dfv_jpeg_strip does, into the
+/// room `out` has. False: it takes more.
+pub(crate) fn write_strip(kept: &[u16], huffman: &[u8; 4 * 272], first_marker: u32, out: &mut Vec<u8>) -> Result<bool, Fail> {
+    out.clear();
+    let codes = codes(huffman)?;
+    if out.capacity() < Writer::LEAST {
+        return Ok(false);
+    }
+    // SAFETY: that many bytes of `out` are writable.
+    let mut writer = unsafe { Writer::new(&codes, out.as_mut_ptr(), out.capacity()) };
+    #[cfg(target_arch = "x86_64")]
+    let done = if fast(cpu::level()) {
+        // SAFETY: `fast` has looked at the CPU.
+        unsafe { write_kept_avx2(&mut writer, kept, first_marker) }
+    } else {
+        write_kept(&mut writer, kept, first_marker)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = write_kept(&mut writer, kept, first_marker);
+    if done && writer.missing() {
+        return Err(Fail::new(ERR_DATA, NO_CODE));
+    }
+    let written = writer.written();
+    if done {
+        // SAFETY: the writer wrote these.
+        unsafe { out.set_len(written) };
+    }
+    Ok(done)
+}
+
+/// The four Huffman tables (dfv_jpeg_strip's `huffman`).
+fn codes(h: &[u8; 4 * 272]) -> Result<[Codes; 4], Fail> {
+    match (Codes::new(&h[..272]), Codes::new(&h[272..544]), Codes::new(&h[544..816]), Codes::new(&h[816..])) {
+        (Some(a), Some(b), Some(c), Some(d)) => Ok([a, b, c, d]),
+        _ => Err(Fail::args("JPEG: a Huffman table that is not a prefix code")),
+    }
+}
+
+const NO_CODE: &str = "JPEG: the Huffman tables have no code for a value this strip needs";
 
 /// The checks the two strip functions share.
 ///
@@ -350,11 +427,7 @@ pub unsafe extern "C" fn dfv_jpeg_strip(
         if cap > isize::MAX as usize {
             return Err(Fail::args("JPEG: an output buffer of impossible size"));
         }
-        let h = slice::from_raw_parts(huffman, 4 * 272);
-        let codes = match (Codes::new(&h[..272]), Codes::new(&h[272..544]), Codes::new(&h[544..816]), Codes::new(&h[816..])) {
-            (Some(a), Some(b), Some(c), Some(d)) => [a, b, c, d],
-            _ => return Err(Fail::args("JPEG: a Huffman table that is not a prefix code")),
-        };
+        let codes = codes(&*(huffman as *const [u8; 4 * 272]))?;
         if cap < Writer::LEAST {
             return Ok(NO_ROOM);
         }
@@ -364,7 +437,7 @@ pub unsafe extern "C" fn dfv_jpeg_strip(
         }
         if writer.missing() {
             // `written` stays 0: nothing in `out` is of use.
-            return Err(Fail::new(ERR_DATA, "JPEG: the Huffman tables have no code for a value this strip needs"));
+            return Err(Fail::new(ERR_DATA, NO_CODE));
         }
         *written = writer.written();
         Ok(OK)

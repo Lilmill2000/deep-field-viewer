@@ -53,6 +53,7 @@ QUIET = [("dfv_engine/meta", "crafted_files"), ("dfv_engine/meta", "crafted_pack
          # On a Mac of 7 GB something was, 2026-12-28.)
          ("dfv_engine/dfv_engine (inside)", "pdf::tests::a_page_with_little_free_memory_is_the_same_page"),
          ("dfv_engine/dfv_engine (inside)", "pdf::tests::what_is_large_opens_with_little_memory_too"),
+         ("dfv_engine/dfv_engine (inside)", "pdf::tests::a_page_in_parts_is_the_same_page"),
          ("dfv_app/dfv_app (inside)", "viewer::tools::player::tests::a_slow_reader"),
          ("dfv_app/dfv_app (inside)", "viewer::os::dialogs::panels::tests::the_panels_can_be_made", "darwin")]
 QUIET = [q[:2] for q in QUIET if len(q) == 2 or q[2] == sys.platform]

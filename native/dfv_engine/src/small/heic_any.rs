@@ -596,8 +596,8 @@ impl Frame {
         fn split<T>(px: Nv12, sizes: [(usize, usize); 3], one: impl Fn(&[u8]) -> T) -> Result<[Vec<T>; 3], Failed> {
             let wide = size_of::<T>();
             let line = |p: usize, y: usize| {
-                let at = if p == 0 { 0 } else { px.uv } + y * px.stride;
-                px.bytes.get(at..at + if p == 0 { sizes[0].0 } else { 2 * sizes[1].0 } * wide).unwrap_or(&[])
+                let (from, long) = if p == 0 { (px.y, sizes[0].0) } else { (px.uv, 2 * sizes[1].0) };
+                from.get(y * px.stride..y * px.stride + long * wide).unwrap_or(&[])
             };
             let [y, u, v] = [0, 1, 2].map(|p| {
                 let step = if p == 0 { wide } else { 2 * wide };

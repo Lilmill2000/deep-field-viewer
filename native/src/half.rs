@@ -2,9 +2,10 @@
 //! 2x2 block, `(a + b + c + d + 2) >> 2`. This is the zoom pyramid's inner
 //! loop; the app calls it for many bands at once from its own threads.
 //!
-//! Four versions that give the same bytes: a plain loop (the definition, and
-//! the end of every row), one for any x86-64 CPU (SSE2), one for SSE4.1 and
-//! one for AVX2. The last two shuffle each pixel's bytes next to those of
+//! Five versions that give the same bytes: a plain loop (the definition, and
+//! the end of every row), one for any x86-64 CPU (SSE2), one for SSE4.1,
+//! one for AVX2 and one for 64-bit Arm (NEON, which takes the three colours
+//! apart as it loads them). Those for SSE4.1 and AVX2 shuffle each pixel's bytes next to those of
 //! its right-hand neighbour, add the pairs into 16-bit lanes (pmaddubsw with
 //! ones), add the two rows, round and pack. SSE2 has no byte shuffle: it
 //! widens to 16 bits first and brings the neighbours together with whole-
@@ -116,6 +117,28 @@ unsafe fn half_row_avx2(top: &[u8], bottom: &[u8], out: &mut [u8]) {
     half_row_plain(&top[6 * x..], &bottom[6 * x..], &mut out[3 * x..]);
 }
 
+/// Eight output pixels a step.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn half_row_neon(top: &[u8], bottom: &[u8], out: &mut [u8]) {
+    use std::arch::aarch64::*;
+    let w = out.len() / 3;
+    assert!(top.len() >= 6 * w && bottom.len() >= 6 * w);
+    let mut x = 0;
+    while x + 8 <= w {
+        // SAFETY: every 64-bit Arm has NEON. The 48 bytes read at 6 * x end at or
+        // before 6 * w (checked above against both rows), and the 24 stored at 3 * x
+        // before 3 * w <= out.len().
+        unsafe {
+            let (t, b) = (vld3q_u8(top.as_ptr().add(6 * x)), vld3q_u8(bottom.as_ptr().add(6 * x)));
+            let mean = |t, b| vrshrn_n_u16::<2>(vpadalq_u8(vpaddlq_u8(t), b));
+            vst3_u8(out.as_mut_ptr().add(3 * x), uint8x8x3_t(mean(t.0, b.0), mean(t.1, b.1), mean(t.2, b.2)));
+        }
+        x += 8;
+    }
+    half_row_plain(&top[6 * x..], &bottom[6 * x..], &mut out[3 * x..]);
+}
+
 /// One row with the code for `level`. The caller must not ask for a level
 /// the CPU lacks (see cpu::level).
 #[inline(always)]
@@ -127,10 +150,11 @@ unsafe fn half_row(level: Level, top: &[u8], bottom: &[u8], out: &mut [u8]) {
         Level::Sse2 => return half_row_sse2(top, bottom, out),
     }
     #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = level;
-        half_row_plain(top, bottom, out)
-    }
+    let _ = level;
+    #[cfg(target_arch = "aarch64")]
+    half_row_neon(top, bottom, out);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    half_row_plain(top, bottom, out)
 }
 
 /// # Safety

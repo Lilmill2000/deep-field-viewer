@@ -287,9 +287,8 @@ impl Decoder {
             }
             if let (Format::PLAIN, [Plane { samples: Samples::U8(y), stride: a }, Plane { samples: Samples::U8(u), stride: b }, Plane { samples: Samples::U8(v), stride: c }]) = (f, got) {
                 let (w, h) = (self.size.0 as usize, self.size.1 as usize);
-                let rows = [(y, a, w), (u, b, w.div_ceil(2)), (v, c, w.div_ceil(2))];
-                let row = |p: usize, y: usize| &rows[p].0[y * rows[p].1..][..rows[p].2];
-                return take(k, paired((w, h), row, &mut self.nv12)?);
+                let row = |p: usize, y: usize| if p == 1 { &u[y * b..][..w.div_ceil(2)] } else { &v[y * c..][..w.div_ceil(2)] };
+                return take(k, paired((w, h), y, a, row, &mut self.nv12)?);
             }
             take(k, Coded::Planes(got))
         }

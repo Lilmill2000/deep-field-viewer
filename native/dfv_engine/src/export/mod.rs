@@ -13,6 +13,7 @@
 //! - `follow`: JPEG, TIFF, JPEG XL, WebP and AVIF written while the picture still loads (§6, P2-9);
 //! - `extra`: the table of all save kinds, and the writers of the others;
 //! - `details`: the EXIF, XMP and IPTC that each of them takes along;
+//! - `keep`: memory that goes from one of many small pictures to the next;
 //! - `made`: the pixels a writer is given when they aren't the picture's own;
 //! - `rich`: a picture with transparency or more than 8 bits, and what of it a
 //!   format doesn't keep;
@@ -33,6 +34,7 @@ mod follow;
 pub mod formats;
 pub mod geometry;
 pub mod jpeg;
+mod keep;
 pub mod jxl;
 pub mod lzw;
 mod made;
@@ -80,6 +82,7 @@ use follow::Source;
 use formats::{check_memory, check_size, SaveFormat};
 use geometry::{axis_crop_pixels, is_level, View};
 use jpeg::Stop;
+pub use keep::give_back;
 use made::{Made, Maker, Whole};
 use progress::{Stage, Told};
 pub use progress::Progress;
@@ -311,7 +314,12 @@ fn cancelled(cancel: &AtomicI32) -> bool {
 pub fn or_no_memory<T>(cancel: &AtomicI32, save: impl FnOnce() -> Result<T, Refusal>) -> Result<T, Refusal> {
     let (work, before) = (spare::Work::on(cancel), spare::times());
     let no_memory = || Err(Refusal::Words(Error::memory(messages::NO_MEMORY_SAVE)));
-    match with_threads(save).unwrap_or_else(no_memory) {
+    let saved = with_threads(save).unwrap_or_else(no_memory);
+    // (Whoever is next, or this one again, is to have all there is.)
+    if spare::times() != before || saved.as_ref().is_err_and(is_memory) {
+        keep::give_back();
+    }
+    match saved {
         Err(Refusal::Load(e)) if may_be_memory(&e, before) => Err(Refusal::Load(Error::memory(messages::NO_MEMORY_READ))),
         Err(Refusal::Words(e)) if may_be_memory(&e, before) => no_memory(),
         Err(Refusal::Cancelled) if work.starved() => no_memory(),
@@ -766,6 +774,9 @@ pub fn save(store: &Arc<Store>, req: &Request, out: &Path, cancel: &AtomicI32) -
 fn save_opened(store: &Arc<Store>, req: &Request, out: &Path, cancel: &AtomicI32) -> Result<Saved, Refusal> {
     written(req.fmt)?;
     let h = store.header();
+    if !loaded_here(h, req) || !keep::room() {
+        keep::give_back();
+    }
     keeps_pictures(h, req, out, cancel)?;
     if h.sizeless.is_some() {
         let (store, req) = redrawn(store, req)?;
@@ -814,6 +825,14 @@ fn whole_or_by_parts(store: &Arc<Store>, req: &Request, out: &Path, cancel: &Ato
         let again = store.again_to_save(Budget { ram: req.ram.unwrap_or_else(ram_for_an_open), workers: req.threads.max(2) });
         return whole_or_by_parts(&Arc::new(again.map_err(Refusal::Load)?), req, out, cancel);
     }
+    // (A small one of many, each on a core of its own, is loaded here: other threads would
+    // only wait for each other. A cancel is seen once it is loaded, so this is for kinds
+    // that take little time.)
+    if loaded_here(h, req) && frame.is_none() && !store.on_disk() && !cancelled(cancel) {
+        let frame = Arc::new(keep::frame(h.width, h.height).map_err(Refusal::Load)?);
+        let _ = store.load(&*frame);
+        return plain(store, &frame, req, out, cancel);
+    }
     let frame = Arc::new(match frame {
         Some(frame) => frame,
         None => store.frame_to_save(over).map_err(Refusal::Load)?,
@@ -822,6 +841,15 @@ fn whole_or_by_parts(store: &Arc<Store>, req: &Request, out: &Path, cancel: &Ato
     let saved = plain(store, &frame, req, out, cancel);
     let _ = loading.join();
     saved
+}
+
+/// Pixels of a picture that a cancel waits for: less than a tenth of a second.
+const LOADED_HERE: u64 = 4 << 20;
+
+/// Whether it is loaded on the thread that saves it (`whole_or_by_parts`).
+fn loaded_here(h: &Header, req: &Request) -> bool {
+    let soon = matches!(h.kind, Kind::Jpeg | Kind::Png | Kind::Bmp) && h.width as u64 * h.height as u64 <= LOADED_HERE;
+    req.threads == 1 && soon
 }
 
 /// What `req` asks for of a picture without pixels that is held as it is shown

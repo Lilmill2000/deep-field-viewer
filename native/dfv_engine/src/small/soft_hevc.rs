@@ -60,8 +60,9 @@ impl Decoder {
         }
         match view {
             DecodedFrameView::U8(f, _) if self.format == Format::PLAIN => {
-                let row = |p: usize, y: usize| &f.planes[p][(c.y[p] as usize + y) * f.widths[p] as usize + c.x[p] as usize..][..c.widths[p] as usize];
-                take(k, paired((self.size.0 as usize, self.size.1 as usize), row, &mut self.nv12)?)
+                let from = |p: usize, y: usize| &f.planes[p][(c.y[p] as usize + y) * f.widths[p] as usize + c.x[p] as usize..];
+                let row = |p: usize, y: usize| &from(p, y)[..c.widths[p] as usize];
+                take(k, paired((self.size.0 as usize, self.size.1 as usize), from(0, 0), f.widths[0] as usize, row, &mut self.nv12)?)
             }
             DecodedFrameView::U8(f, _) => {
                 let plane = |p: usize| Plane { samples: Samples::U8(from(&f.planes[p], f.widths[p] as usize, &c, p)), stride: f.widths[p] as usize };

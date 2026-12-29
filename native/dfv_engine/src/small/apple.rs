@@ -11,7 +11,7 @@
 //! before 14 can't, and Apple's curve shows there.
 
 use std::ffi::{c_char, c_int, c_void};
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use super::heic_any::Picture;
@@ -24,6 +24,7 @@ use crate::error::Error;
 use crate::isobmff::Heif;
 use crate::messages;
 use crate::store::{Header, RowsDone};
+use crate::work::{spread_apart, workers_for};
 
 /// What `how` calls the reader.
 pub(super) const NAME: &str = "ImageIO";
@@ -68,7 +69,11 @@ unsafe extern "C" {
     fn CGImageGetWidth(of: Ref) -> usize;
     fn CGImageGetHeight(of: Ref) -> usize;
     fn CGImageGetColorSpace(of: Ref) -> Ref;
+    fn CGImageGetAlphaInfo(of: Ref) -> u32;
+    fn CGImageGetBitmapInfo(of: Ref) -> u32;
+    fn CGImageGetBitsPerPixel(of: Ref) -> usize;
     fn CGBitmapContextCreate(to: *mut c_void, w: usize, h: usize, bits: usize, stride: usize, space: Ref, info: u32) -> Ref;
+    fn CGBitmapContextGetData(context: Ref) -> *const u8;
     fn CGContextSetInterpolationQuality(context: Ref, quality: c_int);
     fn CGContextSetRGBFillColor(context: Ref, r: f64, g: f64, b: f64, a: f64);
     fn CGContextFillRect(context: Ref, rect: Rect);
@@ -110,6 +115,27 @@ impl Drop for Held {
     fn drop(&mut self) {
         // SAFETY: made by a function that hands it over, and let go once.
         unsafe { CFRelease(self.0) }
+    }
+}
+
+/// `CGImageAlphaInfo`: the byte before or after the colours is of no use.
+const SKIP_LAST: u32 = 5;
+const SKIP_FIRST: u32 = 6;
+/// `CGImageByteOrderInfo`: words of so many bits with the low byte first.
+const LITTLE_16: u32 = 1 << 12;
+const LITTLE_32: u32 = 2 << 12;
+
+/// How a picture is drawn that is laid out as `info` in `bits` a pixel, itself drawn
+/// in 8 bits a colour: as it is, so that no byte changes its place, where that is
+/// four bytes with one of no use; else as ImageIO mostly has it. And where red, green
+/// and blue are then.
+fn layout(info: u32, bits: usize) -> (u32, [usize; 3]) {
+    // (The bits say more: whether they are floating point numbers.)
+    const ALL: u32 = 0xFFFF;
+    match (info & ALL, bits) {
+        (SKIP_LAST, 32) => (SKIP_LAST, [0, 1, 2]),
+        (SKIP_FIRST, 32) => (SKIP_FIRST, [1, 2, 3]),
+        _ => (SKIP_FIRST | LITTLE_32, [2, 1, 0]),
     }
 }
 
@@ -240,8 +266,9 @@ impl Shown {
         let failed = |why: &str| Stopped::Failed(why.to_string());
         let (w, h) = (self.width, self.height);
         assert!(out.len() == place.size.0 * place.size.1 * 3);
-        // SAFETY: as in `Opened::of`; the context draws into `part`, which outlives it and
-        // is only read between two drawings.
+        // SAFETY: as in `Opened::of`; the context's memory `part` is there as long as it, holds
+        // `n` rows of `stride` bytes and is only read between two drawings; each thread has
+        // rows of its own to `put`.
         unsafe {
             let named = |name: Ref| Held::new(CGColorSpaceCreateWithName(name), "a colour space is missing").map_err(Stopped::Failed);
             let made;
@@ -264,49 +291,70 @@ impl Shown {
                     (made.0, Some(Light::new(9, curve)))
                 }
             };
-            // Red, green, blue and one unused; words with the low byte first.
-            const NONE_SKIP_LAST: u32 = 5;
-            const LITTLE_16: u32 = 1 << 12;
-            let (deep, info) = if light.is_some() { (true, NONE_SKIP_LAST | LITTLE_16) } else { (false, NONE_SKIP_LAST) };
-            let words = if deep { 4 * w } else { 2 * w };
-            let mut part: Vec<u16> = Vec::new();
-            let mut n = h;
+            let (deep, (info, at)) = match light {
+                Some(_) => (true, (SKIP_LAST | LITTLE_16, [0; 3])),
+                None => (false, layout(CGImageGetBitmapInfo(self.image.0), CGImageGetBitsPerPixel(self.image.0))),
+            };
+            let (bits, stride) = if deep { (16, 8 * w) } else { (8, 4 * w) };
+            // (The context has its memory from the system, which gives it zeroed as it is written.)
+            let context = |n: usize| Held::new(CGBitmapContextCreate(null_mut(), w, n, bits, stride, space, info), "it can't draw in these colours");
             // (No plan counts these 4 bytes a pixel, 8 with HDR: so they are taken only where
             // twice as much is left beside all that is promised, and else by parts, as planned.
             // One drawing can't be stopped: a cancel waits for its end then.)
-            if !crate::sys::could_have(4 * (words * h) as u64) || part.try_reserve_exact(words * h).is_err() {
-                n = ROWS.min(h);
-                part.try_reserve_exact(words * n).map_err(|_| Stopped::Memory)?;
+            let mut n = h;
+            let whole = if crate::sys::could_have(2 * (stride * h) as u64) { context(h).ok() } else { None };
+            let context = match whole {
+                Some(context) => context,
+                None => {
+                    n = ROWS.min(h);
+                    context(n).map_err(Stopped::Failed)?
+                }
+            };
+            let part = Drawn(CGBitmapContextGetData(context.0));
+            if part.0.is_null() {
+                return Err(Stopped::Memory);
             }
-            part.resize(words * n, 0);
-            let bits = if deep { 16 } else { 8 };
-            let context = CGBitmapContextCreate(part.as_mut_ptr().cast(), w, n, bits, words * 2, space, info);
-            let context = Held::new(context, "it can't draw in these colours").map_err(Stopped::Failed)?;
             CGContextSetInterpolationQuality(context.0, 1); // none
+            // `CGImageAlphaInfo` 0, 5 and 6: nothing shows through.
+            let opaque = matches!(CGImageGetAlphaInfo(self.image.0), 0 | SKIP_LAST | SKIP_FIRST);
             let canvas = Canvas::new(out, place);
             for y0 in (0..h).step_by(n) {
                 if cancel.load(Ordering::Acquire) != 0 {
                     return Err(Stopped::Cancelled);
                 }
-                // (Transparency is laid on white. A context's rows count from below.)
-                CGContextSetRGBFillColor(context.0, 1.0, 1.0, 1.0, 1.0);
-                CGContextFillRect(context.0, Rect { at: [0.0; 2], size: [w as f64, n as f64] });
+                if !opaque {
+                    // (Transparency is laid on white.)
+                    CGContextSetRGBFillColor(context.0, 1.0, 1.0, 1.0, 1.0);
+                    CGContextFillRect(context.0, Rect { at: [0.0; 2], size: [w as f64, n as f64] });
+                }
+                // (A context's rows count from below.)
                 let below = (n + y0) as f64 - h as f64;
                 CGContextDrawImage(context.0, Rect { at: [0.0, below], size: [w as f64, h as f64] }, self.image.0);
                 let shown = n.min(h - y0);
-                let from = part.as_ptr();
                 let line = |y: usize, to: &mut [u8]| {
-                    // (Read anew each time: the context has written it since.)
-                    let row = std::slice::from_raw_parts(from.add((y - top - y0) * words), words);
+                    // (Read anew each time: the context has written it since. Core Graphics lays its
+                    // rows out on 16 bytes at least, as numbers of 16 bits ask for.)
+                    let row = part.at((y - top - y0) * stride);
                     match &light {
-                        Some(light) => light.rgb(row, 4, to),
+                        Some(light) => light.rgb(std::slice::from_raw_parts(row.cast::<u16>(), 4 * w), 4, to),
                         None => {
-                            let row = std::slice::from_raw_parts(row.as_ptr().cast::<u8>(), 4 * w);
-                            to.chunks_exact_mut(3).zip(row.chunks_exact(4)).for_each(|(to, px)| to.copy_from_slice(&px[..3]));
+                            let row = std::slice::from_raw_parts(row, 4 * w);
+                            // (Each a loop of its own, which the compiler makes a vector's.)
+                            match at {
+                                [2, 1, 0] => in_order::<2, 1, 0>(row, to),
+                                [1, 2, 3] => in_order::<1, 2, 3>(row, to),
+                                _ => in_order::<0, 1, 2>(row, to),
+                            }
                         }
                     }
                 };
-                canvas.put(left..left + w, top + y0..top + y0 + shown, line);
+                // Several threads, as the pages of the frame are new and it is all the memory's work.
+                const BAND: usize = 64;
+                let workers = workers_for(w * shown, 1 << 19);
+                spread_apart(shown.div_ceil(BAND), workers, &|k| {
+                    let from = top + y0 + k * BAND;
+                    canvas.put(left..left + w, from..(from + BAND).min(top + y0 + shown), line);
+                });
                 if place.row[2] == 1 {
                     let upto = (place.row[0] + (top + y0 + shown) as isize).clamp(0, place.size.1 as isize);
                     rows.rows_done(upto as u32);
@@ -314,6 +362,29 @@ impl Shown {
             }
         }
         Ok(())
+    }
+}
+
+/// What a context has drawn, for several threads to read.
+#[derive(Clone, Copy)]
+struct Drawn(*const u8);
+
+// SAFETY: nobody draws while it is read.
+unsafe impl Sync for Drawn {}
+
+impl Drawn {
+    /// # Safety
+    /// `offset` lies inside the context's memory.
+    unsafe fn at(&self, offset: usize) -> *const u8 {
+        // SAFETY: the caller's word.
+        unsafe { self.0.add(offset) }
+    }
+}
+
+/// Pixels of four bytes, with red, green and blue at `R`, `G` and `B`.
+fn in_order<const R: usize, const G: usize, const B: usize>(from: &[u8], to: &mut [u8]) {
+    for (to, px) in to.chunks_exact_mut(3).zip(from.chunks_exact(4)) {
+        to.copy_from_slice(&[px[R], px[G], px[B]]);
     }
 }
 

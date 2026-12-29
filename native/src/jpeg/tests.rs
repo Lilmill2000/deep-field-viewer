@@ -3,14 +3,11 @@
 //! refused. (That the bytes are libjpeg-turbo's is checked from Python, in
 //! tests/test_native_jpeg.py, where libjpeg-turbo is at hand.)
 
-#[cfg(target_arch = "x86_64")]
-use super::dct;
 use super::dct::Quant;
+use super::lanes::PLAIN;
 use super::entropy::{optimal_table, Codes, Counter, Writer};
 use super::*;
 use crate::cpu;
-#[cfg(target_arch = "x86_64")]
-use crate::cpu::Level;
 use crate::{ERR_ARGS, ERR_DATA, NO_ROOM, OK};
 
 /// A small deterministic generator, so the tests need no crates.
@@ -73,31 +70,43 @@ fn quant_pair(q: u8) -> [u8; 128] {
     quant
 }
 
-#[cfg(target_arch = "x86_64")]
+/// The steps of every level this CPU has.
+fn all_steps() -> Vec<(cpu::Level, &'static Steps)> {
+    cpu::available().into_iter().map(|level| (level, steps(level))).collect()
+}
+
 #[test]
-fn avx2_block_matches_the_plain_one() {
-    if cpu::detected() < Level::Avx2 {
-        return;
-    }
+fn blocks_match_the_plain_ones() {
     let mut rng = Lcg(7);
-    for round in 0..2000 {
-        let mut px = [0u8; 64 + 16];
-        for v in px.iter_mut() {
-            // noise, flat, and the extremes
-            *v = match round % 4 {
+    const ROW: usize = 5 * 8;
+    for round in 0..4000 {
+        let mut px = [0u8; 8 * ROW];
+        for (i, v) in px.iter_mut().enumerate() {
+            let (x, y) = (i % ROW, i / ROW);
+            // noise, the extremes, flat, faint, and what a single wave drives furthest
+            *v = match round % 6 {
                 0 => rng.next(),
                 1 => 255 * (rng.next() & 1),
-                2 => 200,
-                _ => rng.next() / 8,
+                2 => (round / 6) as u8,
+                3 => rng.next() / 8,
+                4 => 255 * ((x / (1 + round % 5) + y / (1 + round % 7)) & 1) as u8,
+                _ => {
+                    let (u, v) = (round / 6 % 8, round / 48 % 8);
+                    let wave = |at: usize, of: usize| ((2 * (at % 8) + 1) as f64 * of as f64 * std::f64::consts::PI / 16.0).cos();
+                    if (wave(x, u) * wave(y, v) > 0.0) == (round / 384 % 2 == 0) { 255 } else { 0 }
+                }
             };
         }
-        let q = Quant::new(&quality_table((round % 250) as u8 + 1));
-        let (mut a, mut b) = ([0i16; 64], [0i16; 64]);
-        unsafe {
-            dct::block(px.as_ptr(), 8, &q, &mut a);
-            dct::fast::block(px.as_ptr(), 8, &q, &mut b);
+        let q = Quant::new(&if round % 3 == 0 { [1; 64] } else { quality_table((round % 250) as u8 + 1) });
+        for n in [1usize, 2, 5] {
+            let (mut want, mut bits) = ([[0i16; 64]; 6], [0u64; 6]);
+            unsafe { (PLAIN.blocks)(px.as_ptr(), ROW, n, &q, want.as_mut_ptr(), bits.as_mut_ptr()) };
+            for (level, with) in all_steps() {
+                let (mut got, mut used) = ([[0i16; 64]; 6], [0u64; 6]);
+                unsafe { (with.blocks)(px.as_ptr(), ROW, n, &q, got.as_mut_ptr(), used.as_mut_ptr()) };
+                assert!(want == got && bits == used, "round {round}, {n} blocks, {level:?}");
+            }
         }
-        assert_eq!(a, b, "round {round}");
     }
 }
 
@@ -107,34 +116,46 @@ fn quantiser_divides_exactly() {
         let quant = Quant::new(&[q as u8; 64]);
         let d = q * 8;
         for x in 0..(1u32 << 15) - d / 2 {
-            let fast = ((x + quant.half[0]).wrapping_mul(quant.mult[0])) >> quant.shift[0];
+            let high = |a: u32, b: u16| (a * b as u32) >> 16;
+            let fast = high(high(x + quant.half[0] as u32, quant.mult[0]), quant.scale[0]);
             assert_eq!(fast, (x + d / 2) / d, "q {q} x {x}");
         }
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 #[test]
-fn avx2_colour_matches_the_plain_one() {
-    if cpu::detected() < Level::Avx2 {
-        return;
-    }
+fn colours_match_the_plain_ones() {
     let mut rng = Lcg(11);
-    for n in [1usize, 7, 8, 9, 16, 31, 100, 257] {
-        let rgb: Vec<u8> = (0..n * 3).map(|_| rng.next()).collect();
-        let (mut y0, mut b0, mut r0) = (vec![0u8; n], vec![0u8; n], vec![0u8; n]);
-        let (mut y1, mut b1, mut r1) = (vec![0u8; n], vec![0u8; n], vec![0u8; n]);
-        dct::convert_row(&rgb, &mut y0, &mut b0, &mut r0);
-        unsafe { dct::fast::convert_row(&rgb, &mut y1, &mut b1, &mut r1) };
-        assert_eq!((y0, b0, r0), (y1, b1, r1), "{n} pixels");
-    }
-    // every primary and grey: the corners of the cube
+    // Noise, and every primary and grey: the corners of the cube.
     let corners: Vec<u8> = (0..8u8).flat_map(|c| [255 * (c & 1), 255 * (c >> 1 & 1), 255 * (c >> 2)]).collect();
-    let (mut y0, mut b0, mut r0) = (vec![0u8; 8], vec![0u8; 8], vec![0u8; 8]);
-    let (mut y1, mut b1, mut r1) = (vec![0u8; 8], vec![0u8; 8], vec![0u8; 8]);
-    dct::convert_row(&corners, &mut y0, &mut b0, &mut r0);
-    unsafe { dct::fast::convert_row(&corners, &mut y1, &mut b1, &mut r1) };
-    assert_eq!((y0, b0, r0), (y1, b1, r1));
+    let mut rows: Vec<Vec<u8>> = [1usize, 7, 8, 9, 15, 16, 17, 18, 31, 34, 100, 257].map(|n| (0..n * 3).map(|_| rng.next()).collect()).to_vec();
+    rows.extend([corners.repeat(1), corners.repeat(5)]);
+    for rgb in rows {
+        let n = rgb.len() / 3;
+        let made = |with: &Steps| {
+            let mut to = [vec![0u8; n], vec![0u8; n], vec![0u8; n]];
+            let [y, cb, cr] = &mut to;
+            unsafe { (with.convert)(&rgb, y, cb, cr) };
+            to
+        };
+        for (level, with) in all_steps() {
+            assert!(made(&PLAIN) == made(with), "{n} pixels, {level:?}");
+        }
+    }
+    for n in [1usize, 7, 8, 9, 16, 17, 40, 129] {
+        let mut row = || (0..2 * n).map(|_| rng.next()).collect::<Vec<u8>>();
+        let (a, b) = (row(), row());
+        for b in [None, Some(&b[..])] {
+            let made = |with: &Steps| {
+                let mut out = vec![0u8; n];
+                unsafe { (with.shrink)(&a, b, &mut out) };
+                out
+            };
+            for (level, with) in all_steps() {
+                assert_eq!(made(&PLAIN), made(with), "{n} samples of {}, {level:?}", if b.is_some() { "two rows" } else { "a row" });
+            }
+        }
+    }
 }
 
 #[test]
@@ -161,11 +182,11 @@ fn optimal_tables_are_valid_prefix_codes() {
             let codes = Codes::new(&table).expect("a usable table");
             for s in 0..256 {
                 if freq[s] > 0 {
-                    assert!(codes.size[s] > 0, "symbol {s} has no code");
+                    assert!(codes.size(s) > 0, "symbol {s} has no code");
                 }
             }
             if ensure == 2 {
-                assert!(codes.size[0x00] > 0 && codes.size[0xF0] > 0 && codes.size[0xFA] > 0);
+                assert!(codes.size(0x00) > 0 && codes.size(0xF0) > 0 && codes.size(0xFA) > 0);
             }
         }
     }
@@ -207,6 +228,25 @@ fn every_cpu_level_writes_the_same_strip() {
                     let mut writer = unsafe { Writer::new(&codes, out.as_mut_ptr(), out.len()) };
                     assert!(unsafe { run(&strip, &quants, &mut writer, level) }.unwrap());
                     out.truncate(writer.written());
+                    let (mut kept, mut counts) = (Vec::new(), [0u64; 1024]);
+                    assert!(unsafe { run(&strip, &quants, &mut Keeper::new(&mut counts, &mut kept, &|_| true), level) }.unwrap());
+                    assert!(counts == freq);
+                    // Where it may not ask for more it has the counts all the same, and keeps nothing.
+                    for may in [0, 1] {
+                        let (mut none, mut counts, asked) = (Vec::with_capacity(9), Box::new([0u64; 1024]), std::cell::Cell::new(0));
+                        let ask = |_| asked.replace(asked.get() + 1) < may;
+                        let whole = unsafe {
+                            count_keeping(px.as_ptr(), strip.stride, w as i32, h as i32, bands as i32, hs as i32, vs as i32, quant.as_ptr(), restart as i32, &mut counts, &mut none, &ask)
+                        };
+                        let whole = whole.ok().unwrap();
+                        assert!(counts[..] == freq[..] && (whole || none.capacity() == 0) && (may > 0 || !whole));
+                    }
+                    let mut again = Vec::with_capacity(out.len() + 4096);
+                    assert!(write_strip(&kept, &tables, 5, &mut again).ok().unwrap());
+                    assert!(again == out, "kept and written: {w} x {h}, {bands} bands {hs} x {vs}, restart {restart}, {level:?}");
+                    // In less room than it takes it says so.
+                    let mut small = Vec::with_capacity(out.len().min(700));
+                    assert!(!write_strip(&kept, &tables, 5, &mut small).ok().unwrap() && small.is_empty() || small == out);
                     let got = (freq.to_vec(), out);
                     match &first {
                         None => first = Some(got),

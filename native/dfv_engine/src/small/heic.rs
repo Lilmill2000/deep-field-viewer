@@ -430,7 +430,7 @@ impl<'a> Job<'a> {
     /// Tile `i` is decoded: `px` is read before the decoder writes the next.
     fn decoded(&self, i: usize, px: Nv12, workers: usize) -> Result<(), Failed> {
         let (tw, th) = self.p.tile;
-        let from = Pixels { y: &px.bytes[..px.uv], uv: &px.bytes[px.uv..], stride: px.stride };
+        let from = Pixels { y: px.y, uv: px.uv, stride: px.stride };
         let bad = || Failed::NotPorted("the HEVC decoder gave a tile twice".to_string());
         if self.tiles.len() == 1 {
             // One picture: converted out of the decoder's buffer, on the pool.
@@ -604,7 +604,7 @@ impl Picture {
             let Coded::Nv12(px) = px else {
                 return Err(Failed::NotPorted("the HEVC decoder gave a picture of another kind".to_string()));
             };
-            let from = Pixels { y: &px.bytes[..px.uv], uv: &px.bytes[px.uv..], stride: px.stride };
+            let from = Pixels { y: px.y, uv: px.uv, stride: px.stride };
             let mut own = Vec::new();
             own.try_reserve_exact(self.tile.0 * self.tile.1 * 3 / 2).map_err(|_| Failed::Memory)?;
             let edges = kept(self.tile, from, &mut own);
@@ -989,13 +989,15 @@ mod tests {
                                 for r in 0..tile.1 / 2 {
                                     bytes[(tile.1 + r) * step..][..tile.0].copy_from_slice(&uv[(y0 / 2 + r) * stride + x0..][..tile.0]);
                                 }
-                                job.decoded(i, Nv12 { bytes: &bytes, stride: step, uv: step * tile.1 }, 4).unwrap();
+                                let (y, uv) = bytes.split_at(step * tile.1);
+                                job.decoded(i, Nv12 { y, uv, stride: step }, 4).unwrap();
                             }
                         });
                     }
                 });
                 assert_eq!(job.done.load(Ordering::Acquire), p.data.len());
-                assert!(job.decoded(0, Nv12 { bytes: &vec![0; tile.0 * tile.1 * 3 / 2], stride: tile.0, uv: tile.0 * tile.1 }, 1).is_err());
+                let (y, uv) = (vec![0; tile.0 * tile.1], vec![0; tile.0 * tile.1 / 2]);
+                assert!(job.decoded(0, Nv12 { y: &y, uv: &uv, stride: tile.0 }, 1).is_err());
                 drop(job);
                 let told = watch.told.into_inner().unwrap();
                 assert!(told.windows(2).all(|w| w[0] <= w[1]) && told.last() == Some(&(p.place.size.1 as u32)), "{told:?}");

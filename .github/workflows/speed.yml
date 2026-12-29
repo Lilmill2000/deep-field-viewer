@@ -174,7 +174,7 @@ jobs:
           path: program
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14.3"
+          python-version: "3.14"
       - name: What makes and checks the pictures
         run: |
           python -m pip install -q --only-binary :all: numpy==2.5.5 pillow==13.0.0

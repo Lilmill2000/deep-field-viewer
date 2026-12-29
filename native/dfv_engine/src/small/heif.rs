@@ -77,11 +77,10 @@ impl std::fmt::Display for Failed {
 
 /// A decoded picture in an HEVC decoder's buffer, at least as large as asked for.
 pub struct Nv12<'a> {
-    /// Rows of luma `stride` bytes apart, then from `uv` on rows of U, V
-    /// pairs as far apart.
-    pub bytes: &'a [u8],
+    /// Rows of luma `stride` bytes apart, and rows of U, V pairs as far apart.
+    pub y: &'a [u8],
+    pub uv: &'a [u8],
     pub stride: usize,
-    pub uv: usize,
 }
 
 /// Rows of samples `stride` samples apart, from the first shown.
@@ -111,26 +110,24 @@ pub enum Coded<'a> {
 /// (0, 1, 2 ...) of the `Decoder::give` that gave it in.
 pub type Take<'a> = dyn FnMut(usize, Coded) -> Result<(), Failed> + 'a;
 
-/// 8-bit 4:2:0 of `w` x `h` pixels as NV12, in `to`: `row` gives a plane's rows.
+/// 8-bit 4:2:0 of `w` x `h` pixels in planes, as NV12: `luma` is its rows, `stride` bytes
+/// apart, left where they are; `row` gives those of U (1) and V (2), paired in `to`.
 #[cfg(any(feature = "bundled-hevc", all(unix, not(target_os = "macos"))))]
-pub(super) fn paired<'b, 'a>((w, h): (usize, usize), row: impl Fn(usize, usize) -> &'a [u8], to: &'b mut Vec<u8>) -> Result<Coded<'b>, Failed> {
-    let stride = w.next_multiple_of(2);
-    let bytes = stride * (h + h.div_ceil(2));
-    if to.len() != bytes {
-        *to = Vec::new();
-        to.try_reserve_exact(bytes).map_err(|_| Failed::Memory)?;
-        to.resize(bytes, 0);
+pub(super) fn paired<'b, 'a>((w, h): (usize, usize), luma: &'b [u8], stride: usize, row: impl Fn(usize, usize) -> &'a [u8], to: &'b mut Vec<u8>) -> Result<Coded<'b>, Failed> {
+    let (wide, rows) = (2 * w.div_ceil(2), h.div_ceil(2));
+    if stride < wide {
+        return Err(Failed::NotPorted("the HEVC decoder laid a picture out in a way this reader does not know".to_string()));
     }
-    let (luma, chroma) = to.split_at_mut(stride * h);
-    for (y, line) in luma.chunks_exact_mut(stride).enumerate() {
-        line[..w].copy_from_slice(row(0, y));
-    }
-    for (y, line) in chroma.chunks_exact_mut(stride).enumerate() {
-        for ((px, &u), &v) in line.chunks_exact_mut(2).zip(row(1, y)).zip(row(2, y)) {
+    to.clear();
+    to.try_reserve_exact(stride * rows).map_err(|_| Failed::Memory)?;
+    for y in 0..rows {
+        // (Row by row, so that new memory is gone through once.)
+        to.resize(stride * (y + 1), 0);
+        for ((px, &u), &v) in to[stride * y..][..wide].chunks_exact_mut(2).zip(row(1, y)).zip(row(2, y)) {
             px.copy_from_slice(&[u, v]);
         }
     }
-    Ok(Coded::Nv12(Nv12 { bytes: to, stride, uv: stride * h }))
+    Ok(Coded::Nv12(Nv12 { y: luma, uv: to, stride }))
 }
 
 /// The name messages give a file by its extension (`_read_wic`'s).

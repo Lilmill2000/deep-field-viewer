@@ -109,6 +109,7 @@ impl<'a> Gate<'a> {
     pub fn enter(&self, place: usize, want: Share) -> Option<Pass<'_>> {
         let mut s = self.lock();
         s.waiting.insert(place, want);
+        let mut waits = false;
         loop {
             let cancelled = console::asked(self.stop);
             let passed = if cancelled { None } else { self.may_enter(&mut s, place, want) };
@@ -126,6 +127,10 @@ impl<'a> Gate<'a> {
                 let (beside, memory) = (s.working > 0, s.memory.saturating_sub(s.taken.memory));
                 s.add(want, passed);
                 return Some(Pass { gate: self, share: want, passed, beside, memory });
+            }
+            // (What this thread keeps may be what is missing.)
+            if !std::mem::replace(&mut waits, true) {
+                dfv_engine::export::give_back();
             }
             // (Other programs give memory back too, and Ctrl+C wakes no one.)
             let wait = self.changed.wait_timeout(s, Duration::from_millis(50));

@@ -448,7 +448,8 @@ impl Decoder<'_> {
                 } else {
                     // SAFETY: the buffer is locked and holds `filled` bytes.
                     {
-                        let px = Nv12 { bytes: std::slice::from_raw_parts(at, bytes), stride, uv };
+                        let (y, uv) = std::slice::from_raw_parts(at, bytes).split_at(uv);
+                        let px = Nv12 { y, uv, stride };
                         take((time / TICK) as usize, if self.bits > 8 { Coded::P010(px) } else { Coded::Nv12(px) })
                     }
                 };

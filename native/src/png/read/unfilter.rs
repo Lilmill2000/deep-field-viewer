@@ -10,10 +10,18 @@
 //! behind the one above it.
 //!
 //! The vector code is SSE2, which every x86-64 CPU has, with an SSE4.1 form
-//! of Paeth where the CPU level allows it; other machines get the plain loops.
+//! of Paeth where the CPU level allows it, and on 64-bit Arm NEON, which every
+//! one has: the same loops, over the functions of unfilter_neon.rs. Other machines
+//! get the plain loops.
 use crate::cpu::Level;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
+
+#[cfg(target_arch = "aarch64")]
+#[path = "unfilter_neon.rs"]
+mod neon;
+#[cfg(target_arch = "aarch64")]
+use neon::*;
 
 /// The Paeth predictor as the PNG specification writes it.
 #[inline(always)]
@@ -40,6 +48,36 @@ unsafe fn lanes(p: *const u8) -> __m128i {
     _mm_unpacklo_epi8(_mm_loadl_epi64(p as *const __m128i), _mm_setzero_si128())
 }
 
+/// Lanes that are all zero.
+///
+/// # Safety
+/// None is needed: SSE2 is part of x86-64.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn zeros() -> __m128i {
+    _mm_setzero_si128()
+}
+
+/// The eight lanes, none above 255, as bytes to `p`.
+///
+/// # Safety
+/// `p[..8]` must be writable.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn store(p: *mut u8, d: __m128i) {
+    _mm_storel_epi64(p as *mut __m128i, _mm_packus_epi16(d, d))
+}
+
+/// One pixel of Average in 16-bit lanes: x + ((a + b) >> 1), in 8 bits.
+///
+/// # Safety
+/// None is needed: SSE2 is part of x86-64.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn avg_step(a: __m128i, b: __m128i, x: __m128i) -> __m128i {
+    _mm_add_epi8(x, _mm_srli_epi16(_mm_add_epi16(a, b), 1))
+}
+
 /// Paeth for pixels of BPP bytes from `start` up to `end`, one pixel a step
 /// in 16-bit lanes. Reads and writes 8 bytes at a time (so up to 8 - BPP
 /// bytes past `end`, never past `n`); stops where that no longer fits and
@@ -55,14 +93,14 @@ unsafe fn lanes(p: *const u8) -> __m128i {
 /// `prev`, `raw` and `out` must be valid for `n` bytes, `start <= end <= n`,
 /// both whole pixels, and with SSE41 the CPU must have SSE4.1. Every load and
 /// store is 8 bytes at an index `i` with `i + 8 <= n`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 unsafe fn paeth_part<const BPP: usize, const SSE41: bool>(
     prev: *const u8, raw: *const u8, out: *mut u8, n: usize, start: usize, end: usize,
 ) -> usize {
     let mut i = start;
     let (mut a, mut c) = if start == 0 {
-        (_mm_setzero_si128(), _mm_setzero_si128())
+        (zeros(), zeros())
     } else if start - BPP + 8 <= n {
         (lanes(out.add(start - BPP)), lanes(prev.add(start - BPP)))
     } else {
@@ -71,7 +109,7 @@ unsafe fn paeth_part<const BPP: usize, const SSE41: bool>(
     while i < end && i + 8 <= n {
         let b = lanes(prev.add(i));
         let d = paeth_step::<SSE41>(a, b, c, lanes(raw.add(i)));
-        _mm_storel_epi64(out.add(i) as *mut __m128i, _mm_packus_epi16(d, d));
+        store(out.add(i), d);
         c = b;
         a = d;
         i += BPP;
@@ -121,7 +159,7 @@ unsafe fn paeth_step<const SSE41: bool>(a: __m128i, b: __m128i, c: __m128i, x: _
 /// How far the second row of a pair runs behind the first, in bytes (whole
 /// pixels for every pixel size). Far enough that what it reads of the first
 /// row has long left the processor's store queue.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
 const PAIR_LAG: usize = 96;
 
 /// Two consecutive Paeth rows in one loop. A single row is held back by the
@@ -133,23 +171,23 @@ const PAIR_LAG: usize = 96;
 /// The five rows must be valid for `n` bytes, `n >= PAIR_LAG + 16`, and the
 /// CPU must have SSE4.1. `out1` may be `prev`: the second row runs PAIR_LAG
 /// bytes behind the first, so it only overwrites what was read long before.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse4.1")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse4.1"))]
 unsafe fn paeth_pair<const BPP: usize>(prev: *const u8, raw0: *const u8, out0: *mut u8, raw1: *const u8, out1: *mut u8, n: usize) -> (usize, usize) {
     let mut i = paeth_part::<BPP, true>(prev, raw0, out0, n, 0, PAIR_LAG);
     debug_assert!(i == PAIR_LAG);
     let mut j = 0;
     let (mut a0, mut c0) = (lanes(out0.add(i - BPP)), lanes(prev.add(i - BPP)));
-    let (mut a1, mut c1) = (_mm_setzero_si128(), _mm_setzero_si128());
+    let (mut a1, mut c1) = (zeros(), zeros());
     while i + 8 <= n {
         let b0 = lanes(prev.add(i));
         let d0 = paeth_step::<true>(a0, b0, c0, lanes(raw0.add(i)));
-        _mm_storel_epi64(out0.add(i) as *mut __m128i, _mm_packus_epi16(d0, d0));
+        store(out0.add(i), d0);
         c0 = b0;
         a0 = d0;
         let b1 = lanes(out0.add(j));
         let d1 = paeth_step::<true>(a1, b1, c1, lanes(raw1.add(j)));
-        _mm_storel_epi64(out1.add(j) as *mut __m128i, _mm_packus_epi16(d1, d1));
+        store(out1.add(j), d1);
         c1 = b1;
         a1 = d1;
         i += BPP;
@@ -162,7 +200,14 @@ unsafe fn paeth_pair<const BPP: usize>(prev: *const u8, raw0: *const u8, out0: *
 /// As `paeth_part`; the CPU must have SSE4.1.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.1")]
-unsafe fn paeth_sse41<const BPP: usize>(prev: *const u8, raw: *const u8, out: *mut u8, n: usize, start: usize, end: usize) -> usize {
+unsafe fn paeth_best<const BPP: usize>(prev: *const u8, raw: *const u8, out: *mut u8, n: usize, start: usize, end: usize) -> usize {
+    paeth_part::<BPP, true>(prev, raw, out, n, start, end)
+}
+
+/// # Safety
+/// As `paeth_part`.
+#[cfg(target_arch = "aarch64")]
+unsafe fn paeth_best<const BPP: usize>(prev: *const u8, raw: *const u8, out: *mut u8, n: usize, start: usize, end: usize) -> usize {
     paeth_part::<BPP, true>(prev, raw, out, n, start, end)
 }
 
@@ -177,12 +222,12 @@ unsafe fn paeth_sse2<const BPP: usize>(prev: *const u8, raw: *const u8, out: *mu
 ///
 /// # Safety
 /// As `paeth_part`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 unsafe fn avg_part<const BPP: usize>(prev: *const u8, raw: *const u8, out: *mut u8, n: usize, start: usize, end: usize) -> usize {
     let mut i = start;
     let mut a = if start == 0 {
-        _mm_setzero_si128()
+        zeros()
     } else if start - BPP + 8 <= n {
         lanes(out.add(start - BPP))
     } else {
@@ -190,9 +235,8 @@ unsafe fn avg_part<const BPP: usize>(prev: *const u8, raw: *const u8, out: *mut 
     };
     while i < end && i + 8 <= n {
         let b = lanes(prev.add(i));
-        let x = lanes(raw.add(i));
-        let d = _mm_add_epi8(x, _mm_srli_epi16(_mm_add_epi16(a, b), 1));
-        _mm_storel_epi64(out.add(i) as *mut __m128i, _mm_packus_epi16(d, d));
+        let d = avg_step(a, b, lanes(raw.add(i)));
+        store(out.add(i), d);
         a = d;
         i += BPP;
     }
@@ -250,6 +294,7 @@ unsafe fn sub_part<const BPP: usize>(raw: *const u8, out: *mut u8, start: usize,
 
 #[derive(Clone, Copy)]
 pub struct Unfilter {
+    /// (Or NEON.)
     sse41: bool,
 }
 
@@ -257,7 +302,7 @@ pub struct Unfilter {
 ///
 /// # Safety
 /// As `Unfilter::row_part`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 unsafe fn avg_fast(bpp: usize, prev: *const u8, raw: *const u8, out: *mut u8, n: usize, start: usize, end: usize) -> usize {
     match bpp {
@@ -271,7 +316,7 @@ unsafe fn avg_fast(bpp: usize, prev: *const u8, raw: *const u8, out: *mut u8, n:
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline(always)]
 unsafe fn avg_fast(bpp: usize, prev: *const u8, raw: *const u8, out: *mut u8, _n: usize, start: usize, end: usize) -> usize {
     match bpp {
@@ -284,28 +329,34 @@ unsafe fn avg_fast(bpp: usize, prev: *const u8, raw: *const u8, out: *mut u8, _n
 ///
 /// # Safety
 /// As `Unfilter::row_part`; with `sse41` the CPU must have SSE4.1.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn paeth_fast(sse41: bool, bpp: usize, prev: *const u8, raw: *const u8, out: *mut u8, n: usize, start: usize, end: usize) -> usize {
     match (bpp, sse41) {
-        (1, true) => paeth_sse41::<1>(prev, raw, out, n, start, end),
-        (2, true) => paeth_sse41::<2>(prev, raw, out, n, start, end),
-        (3, true) => paeth_sse41::<3>(prev, raw, out, n, start, end),
-        (4, true) => paeth_sse41::<4>(prev, raw, out, n, start, end),
-        (6, true) => paeth_sse41::<6>(prev, raw, out, n, start, end),
-        (8, true) => paeth_sse41::<8>(prev, raw, out, n, start, end),
+        (1, true) => paeth_best::<1>(prev, raw, out, n, start, end),
+        (2, true) => paeth_best::<2>(prev, raw, out, n, start, end),
+        (3, true) => paeth_best::<3>(prev, raw, out, n, start, end),
+        (4, true) => paeth_best::<4>(prev, raw, out, n, start, end),
+        (6, true) => paeth_best::<6>(prev, raw, out, n, start, end),
+        (8, true) => paeth_best::<8>(prev, raw, out, n, start, end),
+        #[cfg(target_arch = "x86_64")]
         (1, false) => paeth_sse2::<1>(prev, raw, out, n, start, end),
+        #[cfg(target_arch = "x86_64")]
         (2, false) => paeth_sse2::<2>(prev, raw, out, n, start, end),
+        #[cfg(target_arch = "x86_64")]
         (3, false) => paeth_sse2::<3>(prev, raw, out, n, start, end),
+        #[cfg(target_arch = "x86_64")]
         (4, false) => paeth_sse2::<4>(prev, raw, out, n, start, end),
+        #[cfg(target_arch = "x86_64")]
         (6, false) => paeth_sse2::<6>(prev, raw, out, n, start, end),
+        #[cfg(target_arch = "x86_64")]
         (8, false) => paeth_sse2::<8>(prev, raw, out, n, start, end),
         _ => start,
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn paeth_fast(_sse41: bool, _bpp: usize, _prev: *const u8, _raw: *const u8, _out: *mut u8, _n: usize, start: usize, _end: usize) -> usize {
@@ -316,7 +367,7 @@ impl Unfilter {
     /// The routines for `level`, which must not be more than the CPU has
     /// (see cpu::level).
     pub fn new(level: Level) -> Unfilter {
-        Unfilter { sse41: level >= Level::Sse41 }
+        Unfilter { sse41: level >= Level::Sse41 || cfg!(target_arch = "aarch64") }
     }
 
     /// Undo filter `ft` for bytes `start..end` of a row of `n` bytes, the
@@ -381,7 +432,7 @@ impl Unfilter {
     /// Can `paeth_rows2` be used for rows of `n` bytes?
     #[inline]
     pub fn pairs(&self, bpp: usize, n: usize) -> bool {
-        cfg!(target_arch = "x86_64") && self.sse41 && matches!(bpp, 1 | 2 | 3 | 4 | 6 | 8) && n >= PAIR_LAG + 16
+        cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) && self.sse41 && matches!(bpp, 1 | 2 | 3 | 4 | 6 | 8) && n >= PAIR_LAG + 16
     }
 
     /// Undo the Paeth filter for two consecutive rows at once, which is
@@ -394,9 +445,9 @@ impl Unfilter {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn paeth_rows2(&self, bpp: usize, prev: *const u8, raw0: *const u8, out0: *mut u8, raw1: *const u8, out1: *mut u8, n: usize) {
         debug_assert!(self.pairs(bpp, n));
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let (i, j) = (0, 0);
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let (i, j) = match bpp {
             1 => paeth_pair::<1>(prev, raw0, out0, raw1, out1, n),
             2 => paeth_pair::<2>(prev, raw0, out0, raw1, out1, n),

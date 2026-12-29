@@ -14,7 +14,7 @@ pub use crate::png::PngInfo;
 
 use crate::png::read::{dfv_png_decode_mem, dfv_png_probe_mem};
 use crate::affine;
-use crate::jpeg::{dfv_jpeg_count, dfv_jpeg_optimal_table, dfv_jpeg_strip};
+use crate::jpeg::{count_keeping, dfv_jpeg_count, dfv_jpeg_optimal_table, dfv_jpeg_strip, write_strip};
 use crate::png::dfv_png_read_slab;
 use crate::png::filter::Pixels;
 use crate::png::{decode, encode, read, zl};
@@ -565,6 +565,57 @@ pub fn jpeg_count(
     } else {
         Err(failed(code))
     }
+}
+
+/// `jpeg_count` that keeps what it finds in `kept` too (about a byte for a pixel
+/// in photos of quality 90; its room is used, and made larger where `may` says yes to
+/// so many bytes): with that
+/// `jpeg_kept_strip` writes the strip for a tenth of what `jpeg_strip` takes, and
+/// without its pixels. False: there was no memory to keep it in, and `kept` is empty.
+#[allow(clippy::too_many_arguments)]
+pub fn jpeg_count_keeping(
+    pixels: &[u8],
+    stride: usize,
+    width: u32,
+    rows: u32,
+    bands: u32,
+    hs: u32,
+    vs: u32,
+    qtables: &[u8; 128],
+    restart_rows: u32,
+    freq: &mut [u64; 1024],
+    kept: &mut Vec<u16>,
+    may: &dyn Fn(usize) -> bool,
+    cancel: &AtomicI32,
+) -> Result<bool, CoreError> {
+    let (w, r, b) = jpeg_view(pixels, stride, width, rows, bands)?;
+    let restart = to_i32("JPEG", restart_rows)?;
+    if is_cancelled(cancel) {
+        return Err(cancelled());
+    }
+    let (hs, vs) = (hs.min(i32::MAX as u32) as i32, vs.min(i32::MAX as u32) as i32);
+    // SAFETY: `pixels` holds the rows (checked), and `qtables` 128 bytes.
+    run(|| unsafe { count_keeping(pixels.as_ptr(), stride as isize, w, r, b, hs, vs, qtables.as_ptr(), restart, freq, kept, may) })
+}
+
+/// The strip that `jpeg_count_keeping` kept, as `jpeg_strip` writes it: the same
+/// bytes for the same Huffman tables and marker.
+pub fn jpeg_kept_strip(kept: &[u16], huffman: &[u8; 4 * 272], first_marker: u32, out: &mut Vec<u8>, cancel: &AtomicI32) -> Result<(), CoreError> {
+    out.clear();
+    if is_cancelled(cancel) {
+        return Err(cancelled());
+    }
+    // A symbol takes half of 16 bits, and 31 with a zero after every byte at the most.
+    for each in [2, 8] {
+        let want = kept.len().checked_mul(each).and_then(|v| v.checked_add(JPEG_SLACK as usize)).ok_or_else(no_memory)?;
+        if out.capacity() < want {
+            out.try_reserve_exact(want).map_err(|_| no_memory())?;
+        }
+        if run(|| write_strip(kept, huffman, first_marker, out))? {
+            return Ok(());
+        }
+    }
+    Err(CoreError::new(NO_ROOM, "the native JPEG encoder ran out of room for a strip"))
 }
 
 /// A Huffman table from 256 symbol counts, as libjpeg builds it
