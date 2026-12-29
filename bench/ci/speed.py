@@ -583,15 +583,18 @@ def join(files):
 
 
 def stages(a, work):
-    """Where DFV's time goes, in medians of 5 (JPEG and WebP); and on a Mac where ImageIO's goes with a HEIC, for a few ways of asking it."""
+    """Where DFV's time goes, in medians of 5 (JPEG, HEIC and WebP); and on a Mac where macOS' goes with a HEIC, for a few ways of asking it."""
     found, jpeg = [], ("open", "first_band", "decode", "total", "check")
     for threads in ([], ["--threads", "1"]):
-        for name, more, wanted in (("photo.jpg", [], jpeg), ("photo422.jpg", [], jpeg), ("photo.webp", ["--webp-stages"], ("stage_one", "stage_two_one_thread", "decode"))):
+        for name, more, wanted in (("photo.jpg", [], jpeg), ("photo422.jpg", [], jpeg), ("photo.heic", [], jpeg), ("photo.webp", ["--webp-stages"], ("stage_one", "stage_two_one_thread", "decode"))):
+            if not os.path.exists(path(work, name)):
+                continue
             _, wrong, said = call([a.bench, "--runs", "5", *threads, *more, path(work, name)])
             facts = {} if wrong else json.loads(said.splitlines()[0])
             took = {w: facts.get(f"median_{w}_ms", facts.get(f"{w}_ms")) for w in wanted}
             found.append(dict(file=name, threads=facts.get("threads"), ms=took))
-            print(f"STAGES {a.name} | {name} | {facts.get('threads')} threads | " + (wrong or ", ".join(f"{k} {v} ms" for k, v in took.items())))
+            by = f", {facts['how']}" if name.endswith(".heic") and "how" in facts else ""      # (Who decoded it. On a Mac "HEIC via ImageIO" is the slow way.)
+            print(f"STAGES {a.name} | {name} | {facts.get('threads')} threads{by} | " + (wrong or ", ".join(f"{k} {v} ms" for k, v in took.items())))
     heic = path(work, "photo.heic")
     if platform.system() == "Darwin" and os.path.exists(heic):
         _, wrong, said = call([sys.executable, path(os.path.dirname(os.path.abspath(__file__)), "heic_ways.py"), heic])

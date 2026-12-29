@@ -215,8 +215,10 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
 
+    static NOT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
     fn crew(n: usize, stop: &(dyn Fn() + Sync)) -> Crew<'_> {
-        Crew { n, apart: true, each: u64::MAX, pixels: 0, stop }
+        Crew { n, apart: true, each: u64::MAX, pixels: 0, stop, cancel: &NOT }
     }
 
     /// (`each` says that memory is short.) One waits for ever, one works: the caller

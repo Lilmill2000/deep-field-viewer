@@ -62,6 +62,8 @@ pub mod qoi;
 #[cfg(feature = "bundled-hevc")]
 mod soft_hevc;
 pub mod tga;
+#[cfg(any(target_os = "macos", all(test, windows)))]
+mod videotoolbox;
 pub mod vips;
 pub mod webp;
 #[cfg(windows)]

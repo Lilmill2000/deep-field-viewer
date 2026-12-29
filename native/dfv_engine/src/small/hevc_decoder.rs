@@ -1,15 +1,15 @@
 //! Who decodes the HEVC pictures of a HEIC, asked while the program runs
 //! (PHASE6_DESIGN 5.1, rule 11). `heic.rs` and `heic_any.rs` drive any of them:
 //!
-//! - Windows' own (`mf.rs`), as long as it starts;
+//! - Windows' own (`mf.rs`), as long as it starts; macOS' own (`videotoolbox.rs`), likewise;
 //! - ours (`soft_hevc.rs`), compiled in only with the feature `bundled-hevc`:
 //!   whether the program may bring one is a question of patents (8.3);
 //! - on Linux libheif (`libheif.rs`), where the system has it.
 //!
 //! [`roads`] says who there is for a picture, the first one first; who has failed
 //! on one leaves it to the next. Nobody is asked before a picture is decoded: that
-//! Windows' decoder is missing, the first picture finds out, and from then on it
-//! isn't asked again.
+//! Windows' decoder is missing, or macOS' is or doesn't answer, the first picture finds out, and
+//! from then on it isn't asked again.
 
 use super::heic::Stopped;
 use super::heif::{Failed, Take};
@@ -19,6 +19,8 @@ use super::libheif;
 use super::mf;
 #[cfg(feature = "bundled-hevc")]
 use super::soft_hevc;
+#[cfg(any(target_os = "macos", all(test, windows)))]
+use super::videotoolbox;
 use crate::error::ErrorKind;
 use crate::room::{for_decoders, Room};
 #[cfg(windows)]
@@ -46,6 +48,9 @@ pub enum Road {
     /// Media Foundation's.
     #[cfg(windows)]
     Windows,
+    /// VideoToolbox's.
+    #[cfg(any(target_os = "macos", all(test, windows)))]
+    Mac,
     /// This program's own.
     #[cfg(feature = "bundled-hevc")]
     Own,
@@ -75,13 +80,36 @@ pub fn windows_decoders() -> (usize, usize) {
     (super::crew::DECODERS.load(Ordering::Relaxed), super::crew::THREADS_LEFT.load(Ordering::Relaxed))
 }
 
+/// For tests: as if macOS' decoder weren't there (1), as if it took every picture for a damaged one (2), or
+/// as it is (0).
+#[cfg(any(target_os = "macos", all(test, windows)))]
+#[doc(hidden)]
+pub fn mac_decoder_fails(how: u8) {
+    videotoolbox::fails(how);
+}
+
+/// For tests: what macOS' decoder has done so far.
+#[cfg(any(target_os = "macos", all(test, windows)))]
+#[doc(hidden)]
+pub fn mac_decoder_counts() -> videotoolbox::Counts {
+    videotoolbox::counts()
+}
+
 /// Who can decode pictures of all of `formats`.
 pub fn roads(formats: &[Format]) -> Vec<Road> {
+    #[cfg(all(test, windows))]
+    if videotoolbox::alone() {
+        return if formats.iter().all(|&f| videotoolbox::takes(f)) { vec![Road::Mac] } else { Vec::new() };
+    }
     #[allow(unused_mut)]
     let mut to = Vec::new();
     #[cfg(windows)]
     if !NO_WINDOWS.load(Ordering::Relaxed) && formats.iter().all(|f| f.chroma == 1 && matches!(f.bits, 8 | 10)) {
         to.push(Road::Windows);
+    }
+    #[cfg(target_os = "macos")]
+    if formats.iter().all(|&f| videotoolbox::takes(f)) {
+        to.push(Road::Mac);
     }
     #[cfg(feature = "bundled-hevc")]
     to.push(Road::Own);
@@ -93,8 +121,7 @@ pub fn roads(formats: &[Format]) -> Vec<Road> {
     to
 }
 
-/// Whether anybody is worth asking for what nearly every photo is. (On macOS ImageIO comes before all of these:
-/// `heif.rs`.)
+/// Whether anybody is worth asking for what nearly every photo is.
 pub fn ready() -> bool {
     !roads(&[Format::PLAIN]).is_empty()
 }
@@ -114,6 +141,8 @@ impl Road {
         match self {
             #[cfg(windows)]
             Road::Windows => pixels.saturating_mul(if deep { 76 } else { 42 }).max(60 << 20),
+            #[cfg(any(target_os = "macos", all(test, windows)))]
+            Road::Mac => videotoolbox::holds(pixels, format, decoders),
             #[cfg(feature = "bundled-hevc")]
             Road::Own => each(if deep { 63 } else { 39 } + 15 * u64::from(format.chroma.saturating_sub(1))),
             #[cfg(all(unix, not(target_os = "macos")))]
@@ -147,6 +176,10 @@ impl Road {
         match self {
             #[cfg(windows)]
             Road::Windows => false,
+            // (What VideoToolbox makes of one that doesn't start at the corner nobody has
+            // looked at yet: ImageIO's.)
+            #[cfg(any(target_os = "macos", all(test, windows)))]
+            Road::Mac => false,
             #[allow(unreachable_patterns)]
             _ => true,
         }
@@ -163,24 +196,30 @@ impl Road {
     }
 
     /// More decoders than this gain nothing (Windows': measured on photo.heic, 32
-    /// CPUs).
+    /// CPUs; macOS' are ways to one session, which has enough to do with so many).
     pub fn most_decoders(self) -> usize {
         match self {
             #[cfg(windows)]
             Road::Windows => 8,
+            #[cfg(any(target_os = "macos", all(test, windows)))]
+            Road::Mac => 8,
             #[allow(unreachable_patterns)]
             _ => usize::MAX,
         }
     }
 }
 
-pub enum Session {
+pub enum Session<'a> {
     #[cfg(windows)]
     Windows(mf::Session),
+    #[cfg(any(target_os = "macos", all(test, windows)))]
+    Mac(videotoolbox::Session<'a>),
     #[cfg(feature = "bundled-hevc")]
     Own,
     #[cfg(all(unix, not(target_os = "macos")))]
     Libheif,
+    #[allow(dead_code)]
+    None(std::convert::Infallible, std::marker::PhantomData<&'a ()>),
 }
 
 /// Whom `with_session` sets to work.
@@ -195,6 +234,8 @@ pub struct Crew<'a> {
     pub pixels: u64,
     /// One has failed: the others are to stop.
     pub stop: &'a (dyn Fn() + Sync),
+    /// The picture's: not 0 once nobody wants it. (Whoever waits for a decoder of macOS' looks at it.)
+    pub cancel: &'a AtomicI32,
 }
 
 /// `work` on the threads of `crew`, each with a session of `road`'s, and whether memory
@@ -218,6 +259,8 @@ pub fn with_session(road: Road, crew: &Crew, work: &(dyn Fn(&Session) -> Result<
             }
             ran
         }
+        #[cfg(any(target_os = "macos", all(test, windows)))]
+        Road::Mac => here(&Session::Mac(videotoolbox::Session::start(crew.cancel)?), crew, work),
         #[cfg(feature = "bundled-hevc")]
         Road::Own => here(&Session::Own, crew, work),
         #[cfg(all(unix, not(target_os = "macos")))]
@@ -226,13 +269,18 @@ pub fn with_session(road: Road, crew: &Crew, work: &(dyn Fn(&Session) -> Result<
 }
 
 /// `with_session` for a decoder that always comes back.
-#[cfg(any(feature = "bundled-hevc", all(unix, not(target_os = "macos"))))]
+#[cfg(any(feature = "bundled-hevc", unix, all(test, windows)))]
 fn here(session: &Session, crew: &Crew, work: &(dyn Fn(&Session) -> Result<(), Failed> + Sync)) -> Result<bool, Failed> {
     let failed = std::sync::Mutex::new(None);
     let one = |_| {
         if let Err(f) = work(session) {
-            (crew.stop)();
+            // (First what is wrong: those told to stop say so in words of their own.)
             failed.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(f);
+            (crew.stop)();
+            #[cfg(any(target_os = "macos", all(test, windows)))]
+            if let Session::Mac(s) = session {
+                s.halt();
+            }
         }
     };
     if crew.apart {
@@ -246,6 +294,8 @@ fn here(session: &Session, crew: &Crew, work: &(dyn Fn(&Session) -> Result<(), F
 pub enum Decoder<'a> {
     #[cfg(windows)]
     Windows(mf::Decoder<'a>),
+    #[cfg(any(target_os = "macos", all(test, windows)))]
+    Mac(videotoolbox::Decoder<'a>),
     #[cfg(feature = "bundled-hevc")]
     Own(soft_hevc::Decoder),
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -255,7 +305,7 @@ pub enum Decoder<'a> {
     None(std::convert::Infallible, std::marker::PhantomData<&'a ()>),
 }
 
-impl Session {
+impl Session<'_> {
     /// A new decoder for pictures of `size` and `format`, with `threads` threads of
     /// its own, where it has any (0: as many as it likes). It must be dropped before
     /// the session.
@@ -269,10 +319,13 @@ impl Session {
             #[cfg(windows)]
             // SAFETY: the caller's.
             Session::Windows(ref s) => Ok(Decoder::Windows(unsafe { s.decoder(size.0, size.1, format.bits, threads) }?)),
+            #[cfg(any(target_os = "macos", all(test, windows)))]
+            Session::Mac(ref s) => Ok(Decoder::Mac(s.decoder(size, format))),
             #[cfg(feature = "bundled-hevc")]
             Session::Own => Ok(Decoder::Own(soft_hevc::Decoder::new(size, format))),
             #[cfg(all(unix, not(target_os = "macos")))]
             Session::Libheif => Ok(Decoder::Libheif(libheif::Decoder::new(size, format)?)),
+            Session::None(never, _) => match never {},
         }
     }
 }
@@ -289,6 +342,8 @@ impl Decoder<'_> {
             #[cfg(windows)]
             // SAFETY: the caller's.
             Decoder::Windows(d) => unsafe { d.give(head, nals, take) },
+            #[cfg(any(target_os = "macos", all(test, windows)))]
+            Decoder::Mac(d) => d.give(head, nals, take),
             #[cfg(feature = "bundled-hevc")]
             Decoder::Own(d) => d.give(head, nals, take),
             #[cfg(all(unix, not(target_os = "macos")))]
@@ -307,6 +362,8 @@ impl Decoder<'_> {
             #[cfg(windows)]
             // SAFETY: the caller's.
             Decoder::Windows(d) => unsafe { d.finish(take) },
+            #[cfg(any(target_os = "macos", all(test, windows)))]
+            Decoder::Mac(d) => d.finish(take),
             Decoder::None(never, _) => match *never {},
             // (The others hand each out at once.)
             #[allow(unreachable_patterns)]

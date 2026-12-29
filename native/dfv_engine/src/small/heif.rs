@@ -17,9 +17,10 @@
 //!
 //! `heic.rs` and `heic_any.rs` have the coded pictures decoded by whom
 //! `hevc_decoder.rs` names, one after the other when one fails: Windows' own
-//! decoder, the bundled one where the program has it, on Linux libheif's. On macOS
-//! ImageIO comes before all of these. Whatever is read so is decoded at load,
-//! straight into the frame ([`HeicWhole`]).
+//! decoder or macOS', the bundled one where the program has it, on Linux libheif's.
+//! Whatever is read so is decoded at load, straight into the frame ([`HeicWhole`]).
+//! On macOS `heic_any.rs` reads whatever else a decoder here takes as well, as on Linux, and
+//! ImageIO is asked last, for all of it ([`TAKES_ALL`]; until P6-N3e it came first).
 //!
 //! | system | whole pictures (`system`) |
 //! |---|---|
@@ -29,11 +30,11 @@
 //!
 //! Each file of that column offers the same functions, so that nothing here asks
 //! for the system: `NAME`; `ready`, whether this PC has it, asked at run time;
-//! `heic_into`, a picture that was foreseen, straight into the frame's rows;
+//! `heic_into`, a picture that was foreseen, straight into the frame's rows, told whether the header has a profile;
 //! `heic_at_open`, any other, once there is known to be room, before it is decoded (a look ends there);
 //! and `heic_unreadable`, the words where nobody could.
 
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 
 use super::hevc_decoder::{roads, Format};
@@ -288,8 +289,12 @@ pub fn heic_facts(file: &Heif) -> Option<HeicFacts> {
     Some(HeicFacts { width, height, tile_rows })
 }
 
-/// macOS brings its own reader, which is asked before any decoder here.
-pub(super) const SYSTEM_FIRST: bool = cfg!(target_os = "macos");
+/// The system's codec also shows, nearly as this engine does, whatever `heic_any.rs` reads: so
+/// that comes first for all it can, and the codec is asked when no decoder here can. So it is
+/// with ImageIO, which takes 1 to 1.5 s for 24 megapixels where VideoToolbox takes less than
+/// 0.3; Windows' codec is as fast as its decoder, and knows neither HDR nor what EXIF says
+/// of the colours.
+pub(super) const TAKES_ALL: bool = cfg!(target_os = "macos");
 
 /// A picture this engine puts together itself.
 pub(super) enum Own {
@@ -356,6 +361,12 @@ pub(crate) struct HeicWhole {
     holds: u64,
     /// `Whole::needs`.
     needs: u64,
+    /// "HEIC" or "HEIF".
+    label: &'static str,
+    /// The header has a profile.
+    profile: bool,
+    /// The last time the system's codec read it where this engine was to.
+    by_system: AtomicBool,
 }
 
 /// The picture of a HEIC file's bytes as this engine decodes it itself, with
@@ -404,6 +415,11 @@ impl Whole for HeicWhole {
         self.needs
     }
 
+    /// (On a Mac only, where the two are far apart in time: elsewhere it is called what it was at open.)
+    fn how(&self) -> Option<String> {
+        ((TAKES_ALL || cfg!(test)) && self.by_system.load(Ordering::Acquire)).then(|| how(self.label))
+    }
+
     fn decode(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize) -> Result<Option<String>, Error> {
         self.decode_marking(out, cancel, workers, &NoRows)
     }
@@ -413,15 +429,23 @@ impl Whole for HeicWhole {
             return Err(Error::cancelled());
         }
         let mut said = Vec::new();
-        if let Some(own) = self.own.as_ref().filter(|_| !SYSTEM_FIRST || self.facts.is_none()) {
+        self.by_system.store(false, Ordering::Release);
+        if let Some(own) = &self.own {
             if let Tried::Done(warning) = own.decode(&self.data, out, cancel, workers, rows, &mut said)? {
                 return Ok(warning);
             }
         }
         let mut last = None;
-        if let Some(facts) = self.facts.as_ref().filter(|_| system::ready()) {
-            match system::heic_into(&self.data, facts, out, cancel, rows) {
-                Ok(()) => return Ok(None),
+        let of_own = self.own.as_ref().filter(|_| TAKES_ALL && self.facts.is_none()).map(|own| {
+            let (width, height) = own.size();
+            HeicFacts { width: width as u32, height: height as u32, tile_rows: None }
+        });
+        if let Some(facts) = self.facts.as_ref().or(of_own.as_ref()).filter(|_| system::ready()) {
+            match system::heic_into(&self.data, facts, self.profile, out, cancel, rows) {
+                Ok(()) => {
+                    self.by_system.store(self.own.is_some(), Ordering::Release);
+                    return Ok(None);
+                }
                 Err(e) if !matches!(e.kind, ErrorKind::Unreadable | ErrorKind::Internal) => return Err(e),
                 Err(e) => {
                     crate::work::next_reader();
@@ -432,7 +456,7 @@ impl Whole for HeicWhole {
             // Nobody else is left but what this engine reads alone.
             let alone;
             let own = match &self.own {
-                Some(own) => SYSTEM_FIRST.then_some(own),
+                Some(_) => None,
                 None => match heic_any::Picture::read(&self.data, None) {
                     Ok(p) if p.size() == (facts.width as usize, facts.height as usize) => {
                         alone = Own::Any(Box::new(p));
@@ -468,7 +492,7 @@ impl Whole for HeicWhole {
 /// with that profile, by this engine only: the system's codec would take it for
 /// BT.709's.
 fn adobe_by_exif(data: &[u8], file: &Heif) -> bool {
-    let Some(item) = file.primary_item().filter(|_| !SYSTEM_FIRST) else { return false };
+    let Some(item) = file.primary_item() else { return false };
     if file.icc(item.id).is_some() || file.nclx(item.id).is_some() {
         return false;
     }
@@ -496,11 +520,11 @@ pub(super) fn first(data: &[u8], boxes: Option<&Heif>, facts: Option<&HeicFacts>
     let own = boxes.filter(|_| !roads(&[Format::PLAIN]).is_empty()).zip(facts).and_then(|(b, facts)| {
         heic::plan(b, adobe).filter(|p| p.size() == (facts.width as usize, facts.height as usize))
     });
-    if own.is_some() || SYSTEM_FIRST && system::ready() || facts.is_some() && !adobe {
+    if own.is_some() || facts.is_some() && !adobe && !TAKES_ALL {
         return (own.map(Own::Tiles), adobe);
     }
-    // More than 8 bits, grey, colours that EXIF alone knows.
-    let takes = |p: &heic_any::Picture| (p.bits() > 8 || p.grey() || adobe) && !p.roads().is_empty();
+    // More than 8 bits, grey, colours that EXIF alone knows; or anything.
+    let takes = |p: &heic_any::Picture| (TAKES_ALL || p.bits() > 8 || p.grey() || adobe) && !p.roads().is_empty();
     let own = heic_any::Picture::read(data, adobe.then_some(&adobe_rgb::PROFILE)).ok().filter(takes).map(|p| Own::Any(Box::new(p)));
     let adobe = adobe && own.is_some();
     (own, adobe)
@@ -542,7 +566,7 @@ pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan),
     if adobe {
         header.icc = Some(adobe_rgb::PROFILE.to_vec());
     }
-    let mut facts = facts.filter(|_| !adobe);
+    let mut facts = facts.filter(|_| !adobe && !matches!(own, Some(Own::Any(_))));
     if own.is_none() && facts.is_none() && system::ready() {
         // Decoded at open, as Python decodes it.
         match system::heic_at_open(&data, &header, budget) {
@@ -585,7 +609,7 @@ pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan),
     let workers = budget.workers.max(1);
     let (width, height) = own.as_ref().map(Own::size).or(size).expect("read by one of the two");
     let (holds, scratch) = match &own {
-        Some(Own::Tiles(p)) if !SYSTEM_FIRST => (roads(&[Format::PLAIN]).first().map_or(0, |&r| p.holds(r, workers)), 0),
+        Some(Own::Tiles(p)) => (roads(&[Format::PLAIN]).first().map_or(0, |&r| p.holds(r, workers)), 0),
         Some(Own::Any(p)) => (p.holds(workers), p.planes()),
         _ => (decoder_memory(boxes.as_ref(), width, height), 0),
     };
@@ -597,7 +621,7 @@ pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan),
     header.height = u32::try_from(height).map_err(|_| Error::internal("a HEIC picture this high"))?;
     (header.bits, header.grey) = (8, false);
     header.how = match &own {
-        Some(Own::Tiles(_)) if !SYSTEM_FIRST => label.to_string(),
+        Some(Own::Tiles(_)) => label.to_string(),
         Some(Own::Any(p)) => {
             (header.bits, header.grey, header.alpha) = (p.bits(), p.grey(), p.alpha());
             header.icc = p.icc.as_deref().map(crate::room::profile);
@@ -606,7 +630,8 @@ pub(crate) fn plan(mut header: Header, budget: Budget) -> Result<(Header, Plan),
         _ if nobody => format!("{label}, its header only"),
         _ => how(label),
     };
-    Ok((header, Plan::Whole { decode: Box::new(HeicWhole { data, own, facts, holds, needs }), scratch }))
+    let profile = header.icc.is_some();
+    Ok((header, Plan::Whole { decode: Box::new(HeicWhole { data, own, facts, holds, needs, label, profile, by_system: AtomicBool::new(false) }), scratch }))
 }
 
 /// `how` where the system's codec reads a picture called `kind`.
@@ -647,7 +672,7 @@ mod tests {
 
     /// photo.heic from the bench corpus as `plan` plans it; none where HEVC isn't decoded yet.
     fn photo_heic() -> Option<HeicWhole> {
-        if roads(&[Format::PLAIN]).is_empty() || !system::ready() || SYSTEM_FIRST {
+        if roads(&[Format::PLAIN]).is_empty() || !system::ready() {
             eprintln!("no HEVC decoder on this system: skipped");
             return None;
         }
@@ -662,7 +687,7 @@ mod tests {
         let boxes = Heif::parse(&data).unwrap();
         let facts = heic_facts(&boxes).unwrap();
         let tiles = heic::plan(&boxes, false).expect("photo.heic is the engine's own to decode");
-        Some(HeicWhole { data: Arc::new(data), own: Some(Own::Tiles(tiles)), facts: Some(facts), holds: 0, needs: 0 })
+        Some(HeicWhole { data: Arc::new(data), own: Some(Own::Tiles(tiles)), facts: Some(facts), holds: 0, needs: 0, label: "HEIC", profile: false, by_system: AtomicBool::new(false) })
     }
 
     #[test]

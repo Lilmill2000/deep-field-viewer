@@ -446,7 +446,7 @@ impl Picture {
         let (n, threads) = decoders(workers, self.layers().map(|l| l.tiles.len()).sum(), road.most_decoders());
         let (n, each, _room) = road.room(n, self.layers().map(|l| (l.coded_pixels(), l.format)), cancel)?;
         let pixels = self.layers().map(Layer::coded_pixels).sum();
-        let crew = Crew { n, apart: false, each, pixels, stop: &|| job.stop.store(true, Ordering::Release) };
+        let crew = Crew { n, apart: false, each, pixels, stop: &|| job.stop.store(true, Ordering::Release), cancel };
         let ran = with_session(road, &crew, &|session| job.tiles_through(session, threads));
         if job.cancelled() {
             return Err(Stopped::Cancelled);

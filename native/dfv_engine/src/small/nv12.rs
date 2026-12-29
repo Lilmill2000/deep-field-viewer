@@ -16,7 +16,8 @@
 //!   is on average about 1.1 levels darker in red and blue, green the same.
 //!
 //! Three versions give the same pixels: plain, SSE4.1 and AVX2, chosen by
-//! dfv_core's CPU level (`DFV_SIM_CPU` caps it).
+//! dfv_core's CPU level (`DFV_SIM_CPU` caps it). Other processors than Intel's kind get
+//! a fourth ([`Look::blocks`]), written so that the compiler makes it their vectors'.
 
 /// The fixed point of the matrix.
 const BITS: i32 = 13;
@@ -156,7 +157,7 @@ impl Look {
         let w = y.len();
         assert!(w % 2 == 0 || uv.len() >= 2 * (w / 2 + 3));
         assert!(uv.len() >= 2 * (w / 2 + 2) && out.len() >= 3 * w);
-        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+        #[cfg(target_arch = "x86_64")]
         let mut x = 0;
         #[cfg(target_arch = "x86_64")]
         // SAFETY: the CPU has the instructions of `level`; the lengths were checked above.
@@ -169,8 +170,40 @@ impl Look {
             }
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = level;
+        let (_, x) = (level, self.blocks(y, uv, out));
         self.plain(x, y, uv, out);
+    }
+
+    /// Sixteen pixels a step from the row's first; gives where it stopped.
+    #[cfg(any(not(target_arch = "x86_64"), test))]
+    fn blocks(&self, y: &[u8], uv: &[u16], out: &mut [u8]) -> usize {
+        const N: usize = 16;
+        let (even, odd) = (self.siting.across[0], self.siting.across[1]);
+        let Matrix { luma, half, rgb } = self.matrix;
+        let mut done = 0;
+        for (k, (y, out)) in y.chunks_exact(N).zip(out.chunks_exact_mut(3 * N)).enumerate() {
+            // (U and V of the pair before each, of its own, and of the one after.)
+            let c: &[u16; N + 4] = uv[k * N..][..N + 4].try_into().expect("so many");
+            let sum = |i: usize, w: [u16; 3]| (c[i] * w[0] + c[i + 2] * w[1] + c[i + 4] * w[2] + half) >> 4;
+            let (mut u, mut v) = ([0i32; N], [0i32; N]);
+            for i in 0..N / 2 {
+                (u[2 * i], v[2 * i]) = (i32::from(sum(2 * i, even)), i32::from(sum(2 * i + 1, even)));
+                (u[2 * i + 1], v[2 * i + 1]) = (i32::from(sum(2 * i, odd)), i32::from(sum(2 * i + 1, odd)));
+            }
+            let mut colours = [[0u8; N]; 3];
+            for (to, (m, off)) in colours.iter_mut().zip(rgb) {
+                let (mu, mv) = (i32::from(m[0]), i32::from(m[1]));
+                for i in 0..N {
+                    let sum = i32::from(y[i]) * luma + u[i] * mu + v[i] * mv + off;
+                    to[i] = (sum >> BITS).clamp(0, 255) as u8;
+                }
+            }
+            for (i, px) in out.chunks_exact_mut(3).enumerate() {
+                px.copy_from_slice(&[colours[0][i], colours[1][i], colours[2][i]]);
+            }
+            done += N;
+        }
+        done
     }
 
     /// Pixels `x..` (even) of the row.
@@ -429,6 +462,12 @@ mod tests {
                     let mut plain = vec![7u8; 3 * w + 2];
                     look.row_at(1, &y, &uv, &mut plain);
                     assert_eq!(plain[3 * w..], [7, 7], "nothing past the row");
+                    let mut got = vec![7u8; 3 * w + 2];
+                    let x = look.blocks(&y, &uv, &mut got);
+                    look.plain(x, &y, &uv, &mut got);
+                    assert!(got == plain && x + 16 > w, "in blocks, matrix {matrix}, type {loc}, {w} pixels");
+                    look.plain(0, &y, &uv, &mut got);
+                    assert!(got == plain, "plain, matrix {matrix}, type {loc}, {w} pixels");
                     for l in 2..=level {
                         let mut got = vec![7u8; 3 * w + 2];
                         look.row_at(l, &y, &uv, &mut got);

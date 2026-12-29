@@ -32,7 +32,7 @@ pub(super) fn ready() -> bool {
     false
 }
 
-pub(super) fn heic_into(_data: &[u8], _facts: &HeicFacts, _out: &mut [u8], _cancel: &AtomicI32, _rows: &dyn RowsDone) -> Result<(), Error> {
+pub(super) fn heic_into(_data: &[u8], _facts: &HeicFacts, _profile: bool, _out: &mut [u8], _cancel: &AtomicI32, _rows: &dyn RowsDone) -> Result<(), Error> {
     Err(heic_unreadable(vec![]))
 }
 

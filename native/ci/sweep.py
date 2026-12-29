@@ -78,9 +78,6 @@ SAVED_BY_THE_CPU = {"jxl_lossy_float.jxl": (1, "its 16 bits come from libjxl's f
 BY_INTELS_RCPPS = {"jxl_lossy_pq.jxl": "9f97d1a415cca362"}
 # Two odd JPEG XR files that only Windows' own codec reads, which stands behind ours there.
 BY_ITS_CODEC = {} if sys.platform == "win32" else dict.fromkeys(("jxr_junk_pixels.jxr", "jxr_nch9a_uint16.jxr"), re.compile("jxr-native: "))
-# What macOS shows with a codec of its own, ImageIO, and other pixels than Windows' codecs have: the most levels between the two, and why.
-BY_IMAGEIO = {} if sys.platform != "darwin" else dict.fromkeys(
-    ("heic_plain.heic", "heic_tiles.heic"), (3, "ImageIO spreads the colours, stored for two by two pixels, over them otherwise"))
 SOURCES = ("png_rgb8.png", "png_grey16.png", "jpeg_444.jpg")
 
 
@@ -278,7 +275,6 @@ def check_files(found, faults, news):
             faults.append(f"{name}: words of Windows': {one.said}")
         why = BY_ITS_CODEC.get(name) or NOT_YET.get(kind)
         one.not_yet = bool(one.exit and why and why.search(one.said))
-        within, codec = BY_IMAGEIO.get(name, (0, None))
         if facts != "-" != one.facts != facts:
             faults.append(f"{name}: `info` says something else of the picture than on Windows: {one.told}")
         if one.not_yet:
@@ -300,9 +296,6 @@ def check_files(found, faults, news):
                 most = largest(one.pixels, want) if want is not None else 999
                 if name in BY_THE_CPU and most < 999:
                     print(f"{name}: damaged, and up to {most} levels from Windows' pixels, as this processor makes other ones of it")
-                    continue
-                if codec and most <= within:
-                    print(f"{name}: up to {most} levels from Windows' pixels: {codec}")
                     continue
                 row["largest"] = max(row["largest"], most)
                 if most > (WITHIN if kind in LOSSY else 0):

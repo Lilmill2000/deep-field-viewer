@@ -27,6 +27,13 @@ use dfv_engine::export::geometry::View;
 use dfv_engine::export::Refusal;
 use dfv_engine::{Budget, ErrorKind, Store};
 
+/// As `dfv_app` has it (main.rs): a small request that Windows refuses is answered
+/// from what is held back. (Without it one of 8 KB ended the child on GitHub's
+/// Windows on Arm, 2026-12-29. Linux and macOS: `job`.)
+#[cfg(windows)]
+#[global_allocator]
+static ALLOC: dfv_engine::sys::alloc::Alloc = dfv_engine::sys::alloc::Alloc;
+
 const MB: u64 = 1 << 20;
 const JP2: [&str; 6] =
     ["jp2_lossy_rgb.jp2", "jp2_rgb.jp2", "jp2_tiles.jp2", "jp2_rgb.j2k", "jp2_palette.jp2", "jp2_sycc420.jp2"];

@@ -3,15 +3,16 @@
     python heic_ways.py FILE [WAY]
 
 Without WAY each of them runs three times, in turns and in a process of its own, and a line of JSON tells the medians in ms;
-speed.py prints them as STAGES. Nothing here decides anything: it is there to see which way small/apple.rs should take.
+speed.py prints them as STAGES. Nothing here decides anything: it is there to see which way the engine should take.
 
-    program     what DFV does: decoded when it is made, drawn in the picture's own layout and colours, and drawn once more
+    imageio     what DFV does where VideoToolbox can't (small/apple.rs), and did for all until P6-N3e: decoded when it is made, drawn in the picture's own layout and colours, and drawn once more
                 (as long again: ImageIO has not kept what it decoded)
     rgbx        as DFV did before P6-N3c: drawn as red, green, blue and nothing, in sRGB
     lazy        nothing asked for when it is made: decoded as it is drawn
     copied      the same, its data copied instead of drawn
     thumbnail   as a thumbnail that is as large as the picture
-    hevc        the coded pictures given to VideoToolbox, which leaves them in NV12: what a decoder without ImageIO could have
+    hevc        the coded pictures given to VideoToolbox, which lays them out as it likes (`gives`)
+    asked       the same, their own NV12 asked for: what DFV does (small/videotoolbox.rs), but for the RGB it makes of them
 """
 import ctypes
 import json
@@ -21,7 +22,7 @@ import subprocess
 import sys
 import time
 
-WAYS = "program", "rgbx", "lazy", "copied", "thumbnail", "hevc"
+WAYS = "imageio", "rgbx", "lazy", "copied", "thumbnail", "hevc", "asked"
 P, S, I, U = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int32, ctypes.c_uint32
 
 
@@ -124,8 +125,8 @@ def one(file, way):
         now = time.perf_counter()
         took[name], clock[0] = (now - clock[0]) * 1000, now
 
-    if way == "hevc":
-        hevc(cf, data, step)
+    if way in ("hevc", "asked"):
+        took["gives"] = hevc(cf, data, step, way == "asked")
         return took
     cg = framework("CoreGraphics", ("CGColorSpaceCreateWithName", P, P), ("CGImageGetWidth", S, P), ("CGImageGetHeight", S, P), ("CGImageGetColorSpace", P, P),
                    ("CGImageGetBitmapInfo", U, P), ("CGImageGetBitsPerPixel", S, P), ("CGImageGetDataProvider", P, P), ("CGDataProviderCopyData", P, P),
@@ -136,7 +137,7 @@ def one(file, way):
     calls = [ctypes.addressof(ctypes.c_byte.in_dll(cf, f"kCFTypeDictionary{n}CallBacks")) for n in ("Key", "Value")]
     options = lambda **of: cf.CFDictionaryCreate(None, (P * len(of))(*(P.in_dll(io, "kCGImageSource" + k).value for k in of)), (P * len(of))(*of.values()), len(of), *calls)
     most = I(1 << 16)
-    ask = {"program": dict(ShouldCacheImmediately=yes), "rgbx": dict(ShouldCacheImmediately=yes)}.get(way, {})
+    ask = {"imageio": dict(ShouldCacheImmediately=yes), "rgbx": dict(ShouldCacheImmediately=yes)}.get(way, {})
     if way == "thumbnail":
         ask = dict(CreateThumbnailFromImageAlways=yes, ShouldCacheImmediately=yes, ThumbnailMaxPixelSize=cf.CFNumberCreate(None, 3, ctypes.byref(most)))
     source = io.CGImageSourceCreateWithData(cf.CFDataCreate(None, data, len(data)), None)
@@ -162,24 +163,37 @@ def one(file, way):
     return took
 
 
-def hevc(cf, data, step):
+def hevc(cf, data, step, asked):
+    """The layouts of the pictures; `asked`: the one that is asked for is NV12 of limited range, or of full range where they are so."""
     nal, sets, pictures = coded_pictures(data)
     cm = framework("CoreMedia", ("CMVideoFormatDescriptionCreateFromHEVCParameterSets", I, P, S, P, P, I, P, P), ("CMBlockBufferCreateWithMemoryBlock", I, P, P, S, P, P, S, S, U, P),
                    ("CMSampleBufferCreateReady", I, P, P, P, ctypes.c_long, ctypes.c_long, P, ctypes.c_long, P, P))
     vt = framework("VideoToolbox", ("VTDecompressionSessionCreate", I, P, P, P, P, P, P), ("VTDecompressionSessionDecodeFrame", I, P, P, U, P, P),
                    ("VTDecompressionSessionWaitForAsynchronousFrames", I, P), ("VTDecompressionSessionInvalidate", None, P))
-    done = []
+    cv = framework("CoreVideo", ("CVPixelBufferGetPixelFormatType", U, P))
+    done, gives = [], set()
     # (Two times come behind these five, which a callback in C may leave alone.)
     kind = ctypes.CFUNCTYPE(None, P, P, I, U, P)
-    told = kind(lambda _, frame, status, flags, picture: done.append((status, bool(picture))))
+
+    @kind
+    def told(_, frame, status, flags, picture):
+        done.append((status, bool(picture)))
+        if picture:
+            gives.add(cv.CVPixelBufferGetPixelFormatType(picture))
     right = lambda code, what: code and sys.exit(f"{what}: {code}")
     step("read")
     form, session = P(), P()
     held = [ctypes.create_string_buffer(s, len(s)) for s in sets]
     right(cm.CMVideoFormatDescriptionCreateFromHEVCParameterSets(None, len(held), (P * len(held))(*map(ctypes.addressof, held)), (S * len(held))(*map(len, sets)), nal, None,
                                                                ctypes.byref(form)), "the parameter sets")
-    record = (P * 2)(ctypes.cast(told, P), None)
-    right(vt.VTDecompressionSessionCreate(None, form, None, None, record, ctypes.byref(session)), "the decoder")
+    record, ask = (P * 2)(ctypes.cast(told, P), None), None
+    if asked:
+        cm.CMFormatDescriptionGetExtension.restype, cm.CMFormatDescriptionGetExtension.argtypes = P, (P, P)
+        full = cm.CMFormatDescriptionGetExtension(form, P.in_dll(cm, "kCMFormatDescriptionExtension_FullRangeVideo"))
+        layout = U(int.from_bytes(b"420f" if full == P.in_dll(cf, "kCFBooleanTrue").value else b"420v", "big"))
+        calls = [ctypes.addressof(ctypes.c_byte.in_dll(cf, f"kCFTypeDictionary{n}CallBacks")) for n in ("Key", "Value")]
+        ask = cf.CFDictionaryCreate(None, (P * 1)(P.in_dll(cv, "kCVPixelBufferPixelFormatTypeKey")), (P * 1)(cf.CFNumberCreate(None, 3, ctypes.byref(layout))), 1, *calls)
+    right(vt.VTDecompressionSessionCreate(None, form, None, ask, record, ctypes.byref(session)), "the decoder")
     step("start")
     nobody = P.in_dll(cf, "kCFAllocatorNull")
     keep = [ctypes.create_string_buffer(p, len(p)) for p in pictures]
@@ -193,6 +207,7 @@ def hevc(cf, data, step):
     vt.VTDecompressionSessionInvalidate(session)
     bad = [d for d in done if d != (0, True)]
     assert len(done) == len(keep) and not bad, f"{len(done)} of {len(keep)} pictures, wrong: {bad[:3]}"
+    return " and ".join(sorted(g.to_bytes(4, "big").decode("latin-1") for g in gives))
 
 
 def main():
@@ -209,8 +224,8 @@ def main():
                 except subprocess.TimeoutExpired:
                     wrong[way] = "over 60 s"
     for way in WAYS:
-        steps = {k: round(statistics.median(r[k] for r in all_[way]), 1) for k in (all_[way][0] if all_[way] else ())}
-        print(json.dumps(dict(way=way, wrong=wrong.get(way), **steps)))
+        steps = {k: statistics.median_low(r[k] for r in all_[way]) for k in (all_[way][0] if all_[way] else ())}
+        print(json.dumps(dict(way=way, wrong=wrong.get(way), **{k: round(v, 1) if isinstance(v, float) else v for k, v in steps.items()})))
 
 
 if __name__ == "__main__":

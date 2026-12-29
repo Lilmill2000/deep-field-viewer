@@ -256,7 +256,7 @@ impl Picture {
         let (n, threads) = decoders(workers, self.data.len(), road.most_decoders());
         let pixels = self.tile.0 as u64 * self.tile.1 as u64;
         let (n, each, _room) = road.room(n, [(pixels, Format::PLAIN)], cancel)?;
-        let crew = Crew { n, apart: false, each, pixels, stop: &|| job.stop.store(true, Ordering::Release) };
+        let crew = Crew { n, apart: false, each, pixels, stop: &|| job.stop.store(true, Ordering::Release), cancel };
         let ran = with_session(road, &crew, &|session| job.tiles_through(session, threads, workers));
         if job.cancelled() {
             return Err(Stopped::Cancelled);
@@ -684,7 +684,7 @@ pub(super) fn decode_apart(road: Road, data: &[u8], todo: &[One], cancel: &Atomi
     let mut again = false;
     loop {
         let n = if again { 1 } else { n };
-        let ran = with_session(road, &Crew { n, apart: true, each, pixels, stop: &|| stop.store(true, Ordering::Release) }, &through);
+        let ran = with_session(road, &Crew { n, apart: true, each, pixels, stop: &|| stop.store(true, Ordering::Release), cancel }, &through);
         if cancel.load(Ordering::Acquire) != 0 {
             return Err(Stopped::Cancelled);
         }

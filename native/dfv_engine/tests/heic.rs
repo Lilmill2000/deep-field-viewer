@@ -249,7 +249,8 @@ fn photo_heic_with_a_display_p3_profile() {
         let hd = store.header();
         assert_eq!((hd.width, hd.height, hd.turn, hd.bits, hd.grey), (5202, 3464, 1, 8, false));
         let nobody = roads(&[Format::PLAIN]).is_empty();
-        assert_eq!(hd.how, if cfg!(target_os = "macos") { "HEIC via ImageIO" } else if nobody { "HEIC, its header only" } else { "HEIC" });
+        // (On a Mac without a decoder for us ImageIO reads it.)
+        assert_eq!(hd.how, if !nobody { "HEIC" } else if cfg!(target_os = "macos") { "HEIC via ImageIO" } else { "HEIC, its header only" });
         assert_eq!(hd.icc.as_ref(), icc);
         assert_eq!(hd.ppi, None);
     }
@@ -585,11 +586,11 @@ const KNOWN: [(&str, [f64; 3], u64); 4] = [
     ("heic10/pq_10bit", [81.4122, 76.6003, 77.3177], 0xd6b6_d842_a447_c31b),
 ];
 
-/// Windows' decoder and the bundled one give the same samples, so the pixels are
+/// Windows' decoder, macOS' and the bundled one give the same samples, so the pixels are
 /// the same to the bit. Not so the system's libheif: with Ubuntu 24.04's libde265
 /// (1.0.15) 63,013 of photo.heic's 18 million pixels are others (2026-12-24: 99 by more
-/// than 2 levels, at most 7), and the PQ sample's means are 0.06 off; and ImageIO on macOS has ways of its own. There only the
-/// whole is held to it.
+/// than 2 levels, at most 7), and the PQ sample's means are 0.06 off; and ImageIO, on a Mac whose decoder is missing, has ways of its own.
+/// There only the whole is held to it.
 #[test]
 fn the_same_on_every_system() {
     let data = std::env::var_os("DFV_BENCH_DATA").map(PathBuf::from);
@@ -608,7 +609,7 @@ fn the_same_on_every_system() {
         #[cfg(target_os = "linux")]
         let exact = roads(&[Format::PLAIN])[0] != dfv_engine::small::hevc_decoder::Road::Libheif;
         #[cfg(not(target_os = "linux"))]
-        let exact = !cfg!(target_os = "macos");
+        let exact = !cfg!(target_os = "macos") || store.header().how == "HEIC";
         eprintln!("{name}: {got:?}, off by {off:.4}");
         if exact {
             let is = px.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));

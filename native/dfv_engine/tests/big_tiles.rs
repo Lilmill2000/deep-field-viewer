@@ -57,8 +57,8 @@ struct Sample {
     whole: Frame,
 }
 
-/// Whether the HEICs are of larger tiles, and two of four: macOS' ImageIO, which reads them
-/// there, has no decoder of the machine's on GitHub's Macs, and takes seconds for one that
+/// Whether the HEICs are of larger tiles, and two of four: macOS' ImageIO, which read them
+/// there until P6-N3e and still does where VideoToolbox can't, has no decoder of the machine's on GitHub's Macs, and takes seconds for one that
 /// others read in 0.2 (run 51885391400: over 55 minutes with the 1,890 tiles of 128 x 96 that
 /// each has elsewhere; now it is 368 of 256 x 256, and all else as before; run 51901126476:
 /// 50 to 190 s still, each time one is read whole, so one of the two for each test but the first).

@@ -236,11 +236,18 @@ def installed(app, version):
 
 def not_ours(new):
     """Of what is new in the registry, what Windows wrote for an app of its Store that it set up meanwhile
-    (seen on GitHub's windows-2025, 2026-12-28): the classes that hold one of its AppX names, without what names DFV."""
+    (seen on GitHub's windows-2025, 2026-12-28 and 29), without what names DFV: the classes that hold one of
+    its AppX names, and what lies under a package's full name (Name_1.2.3.4_x64__publisher; DFV is no package)."""
+    package = re.compile(r"\\[\w.-]+_\d+(\.\d+){3}_\w*_[\w.-]*_[a-z0-9]{13}(\\|$)", re.I)
     of = lambda key: "\\".join(key.split("\\")[:3]) if key.startswith(WATCHED[0] + "\\") else None
     text = lambda entry: f"{entry[0]}\\{entry[1] or ''}"
     stores = {of(e[0]) for e in new if re.search(r"\\AppX[a-z0-9]{32}(\\|$)", text(e))} - {None}
-    return {e for e in new if of(e[0]) in stores and not re.search("deep.?field|dfv", text(e), re.I)}
+    theirs = {e for e in new if of(e[0]) in stores or package.search(e[0])}
+    # (And the new keys above a package's, which hold nothing else.)
+    above = {e for e in new if e[1] is None and any(k.startswith(e[0] + "\\") for k, _ in theirs)
+             and all(o in theirs or o == e or (o[1] is None and any(k.startswith(o[0] + "\\") for k, _ in theirs))
+                     for o in new if o[0] == e[0] or o[0].startswith(e[0] + "\\"))}
+    return {e for e in theirs | above if not re.search("deep.?field|dfv", text(e), re.I)}
 
 
 def uninstall(app, registry, before, files_before):

@@ -8,7 +8,7 @@
 //! written here. What Windows' codec makes of the same files is printed beside
 //! (`--nocapture`), and noted in 5.1.
 //!
-//! Who decodes depends on the PC: Windows' decoder, the bundled one with the
+//! Who decodes depends on the PC: Windows' decoder or macOS', the bundled one with the
 //! feature `bundled-hevc`, libheif on Linux; for what none of them takes the test
 //! asks for a refusal in words.
 
@@ -62,13 +62,13 @@ const TILES: [Coded; 4] = [
 /// (`hevc_decoder::windows_decoder_missing` is for the whole process).
 static ONE: Mutex<()> = Mutex::new(());
 
-/// (That Windows' decoder is missing, only the first picture finds out, and says so in
+/// (That Windows' decoder is missing, or macOS', only the first picture finds out, and says so in
 /// other words than those after it; which one of the tests that is, is chance. So one
 /// is asked for here.)
 fn alone() -> MutexGuard<'static, ()> {
     let one = ONE.lock().unwrap_or_else(|p| p.into_inner());
-    if cfg!(windows) {
-        let _ = heic_own(&single(PLAIN, &[]), 1, true);
+    if cfg!(any(windows, target_os = "macos")) {
+        let _ = [PLAIN, DEEP].map(|c| heic_own(&single(c, &[]), 1, true));
     }
     one
 }
@@ -433,8 +433,8 @@ fn what_is_odd_behind_the_picture_is_told() {
     }
     // (A second `meta` box counts, as in libheif: this one is empty.)
     assert!(own(&second).is_err());
-    if roads(&[Format::PLAIN]).is_empty() || cfg!(windows) || cfg!(target_os = "macos") {
-        return; // (Their own codec reads it, and says nothing.)
+    if roads(&[Format::PLAIN]).is_empty() || cfg!(windows) {
+        return; // (Windows' codec reads it, and says nothing.)
     }
     let (store, _) = opened("odd", &[file, vec![0; 4]].concat());
     assert_eq!(store.status().warning().as_deref(), Some(messages::HEIC_ODD_FILE));
@@ -800,7 +800,6 @@ fn a_large_picture_in_one_piece_on_a_small_pc() {
 
 /// The picture of 28 x 48 whose dependent slice segments the published crate gets
 /// wrong (5.1, rule 1).
-#[cfg(any(not(target_os = "macos"), feature = "bundled-hevc"))]
 const DEPENDENT: &str = "\
 AAAAAUABDAH//wFgAAADAJAAAAMAAAMAePAkAAAAAUIBAQFgAAADAJAAAAMAAAMAeKBCDnbeX6vM0pJAAAAAAUQB4HmBEgAAAAEoAa+gr0ovJo\
 pn+Vr7t8C/HCzoTAR38eX7fyIs8e6LWa/doKowxbEiC42a8Zpedqua99/K1wGzEPRcrUC6gz4fxejvjICqqru7qqq7u6qqu7uqqru7qqq7u6qq\
@@ -808,7 +807,6 @@ u7u7u8zMu7vMzDnOc5znOc5znOf3ve973ve973vekoD/3//f/v/d/+3/3/7//e/f3v///97////f///+
 mvBa6UEqFkLs/hxV0ygpv8AAAAASgBNZFMmlq36/+ykSnYAAAAASgBN7LrZwAAAAEoASj6w7gPFFa7BRfq9cCZmZmZmZmZmZmZmZmZmZmZmZmZ\
 mZmZmZmZmZmZmZmZmRCEIQhCEIQhCEKlKUpSlKUpSlKUMrFtD3w=";
 
-#[cfg(any(not(target_os = "macos"), feature = "bundled-hevc"))]
 fn base64(text: &str) -> Vec<u8> {
     let value = |c: u8| match c {
         b'A'..=b'Z' => c - b'A',
@@ -825,7 +823,6 @@ fn base64(text: &str) -> Vec<u8> {
 }
 
 /// SHA-256 (FIPS 180-4), its constants worked out.
-#[cfg(any(not(target_os = "macos"), feature = "bundled-hevc"))]
 fn sha256(data: &[u8]) -> String {
     let primes = (2u64..).filter(|n| (2..*n).take_while(|d| d * d <= *n).all(|d| n % d != 0));
     // The first 32 bits behind the point of a prime's root, found without floats' rounding.
@@ -868,7 +865,6 @@ fn sha256(data: &[u8]) -> String {
 
 /// The patch of the bundled decoder (vendor/heifer-hevc-dec): its planes are those of
 /// Windows' decoder, sample for sample. (libheif's isn't ours to test: Ubuntu 24.04's libde265 has others.)
-#[cfg(any(not(target_os = "macos"), feature = "bundled-hevc"))]
 #[test]
 fn a_dependent_slice_segment_is_no_slice_of_its_own() {
     use dfv_engine::small::heif::{Coded as Px, Nv12};
@@ -886,11 +882,12 @@ fn a_dependent_slice_segment_is_no_slice_of_its_own() {
             continue;
         }
         let hash = std::sync::Mutex::new(String::new());
-        with_session(road, &Crew { n: 1, apart: true, each: 0, pixels: 0, stop: &|| () }, &|session| {
+        with_session(road, &Crew { n: 1, apart: true, each: 0, pixels: 0, stop: &|| (), cancel: &std::sync::atomic::AtomicI32::new(0) }, &|session| {
             let mut take = |_: usize, px: Px| {
                 let Px::Nv12(Nv12 { y: bright, uv, stride }) = px else { panic!("not NV12") };
-                // (Windows gives the four rows above the stream's window, too.)
-                let up = if road.shows_windows() { 0 } else { 4 };
+                // (Windows gives the four rows above the stream's window, too. Whether macOS
+                // does isn't known: its picture says so by its height.)
+                let up = if road.shows_windows() || cfg!(target_os = "macos") && bright.len() < 51 * stride { 0 } else { 4 };
                 let luma = (up..up + 48).flat_map(|y| bright[y * stride..][..28].to_vec());
                 let chroma = (0..2).flat_map(|k| (up / 2..up / 2 + 24).flat_map(move |y| (0..14).map(move |x| uv[y * stride + 2 * x + k])));
                 *hash.lock().unwrap() = sha256(&luma.chain(chroma).collect::<Vec<u8>>());
@@ -966,7 +963,6 @@ fn without_microsofts_extension() {
 /// Nothing but EXIF says what the colours are, and that they are Adobe RGB's
 /// (6.4, C1): the picture is the one that has the profile in its boxes. Once a box
 /// or the stream names them, EXIF counts no more.
-#[cfg(not(target_os = "macos"))]
 #[test]
 fn adobe_rgb_that_only_exif_tells_of() {
     use dfv_engine::colour::adobe_rgb::{is_of_file, PROFILE};
@@ -997,6 +993,21 @@ fn adobe_rgb_that_only_exif_tells_of() {
     for (what, other) in [("the box", file(SILENT, &[nclx(1, 13, 1, false)])), ("the stream", file(PLAIN, &[]))] {
         assert_eq!(opened("adobe-said", &other).0.header().icc, None, "{what}");
     }
+    // Where VideoToolbox fails on it after the header has the profile, ImageIO's picture has the numbers that go
+    // with that, whatever it makes of the EXIF: those of the file with the profile in its boxes.
+    #[cfg(target_os = "macos")]
+    {
+        use dfv_engine::small::hevc_decoder::mac_decoder_fails;
+        let prof = bx(b"colr", &[b"prof".as_slice(), &PROFILE[..]].concat());
+        mac_decoder_fails(2);
+        let got = [single(SILENT, &[prof]), file(SILENT, &[])].map(|f| opened("adobe-image-io", &f));
+        mac_decoder_fails(0);
+        let [(with, want), (store, px)] = &got;
+        assert_eq!((store.header().icc.as_deref(), &with.header().icc), (Some(&PROFILE[..]), &store.header().icc));
+        let most = px.iter().zip(want).map(|(a, b)| a.abs_diff(*b)).max();
+        println!("told: Adobe RGB by EXIF through ImageIO: up to {most:?} levels from the same with a profile");
+        assert!(px.len() == want.len() && most <= Some(1), "{most:?}");
+    }
     let path = std::env::temp_dir().join(format!("dfv-heic-kinds-{}-adobe.heic", std::process::id()));
     std::fs::write(&path, file(SILENT, &[])).unwrap();
     assert!(is_of_file(&path));
@@ -1004,11 +1015,26 @@ fn adobe_rgb_that_only_exif_tells_of() {
 }
 
 /// macOS: what ImageIO gives, turned and cropped once, in sRGB or the file's profile,
-/// HDR by the engine's own curve. (Written without a Mac: it runs on the runners.)
+/// HDR by the engine's own curve. It is asked where VideoToolbox has no decoder: so is
+/// it made here. (Written without a Mac: it runs on the runners.)
 #[cfg(target_os = "macos")]
 #[test]
 fn image_io_shows_the_same() {
+    use dfv_engine::small::hevc_decoder::mac_decoder_fails;
+
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            mac_decoder_fails(0);
+        }
+    }
+
     let _one = alone();
+    mac_decoder_fails(1);
+    let _back = Back;
+    for coded in [PLAIN, DEEP] {
+        assert!(heic_own(&single(coded, &[]), 1, true).unwrap().is_err());
+    }
     let q = quarters();
     let p3 = bx(b"colr", &[b"prof".as_slice(), &std::fs::read(fixture::dir().join("colour/vips_p3.icc")).expect("vips_p3.icc: run make.py")].concat());
     let srgb = || nclx(1, 13, 6, true);

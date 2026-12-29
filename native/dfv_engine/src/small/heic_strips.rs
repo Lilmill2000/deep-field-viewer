@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::heic::{self, Stopped};
-use super::heif::{first, heic_facts, Failed, Own, NOBODY, OWN, SYSTEM_FIRST};
+use super::heif::{first, heic_facts, Failed, Own, NOBODY, OWN, TAKES_ALL};
 use super::hevc_decoder::{roads, Format, Road};
 use super::place::{tiles_under, Canvas, Kept, Place};
 use super::{heic_any, system, whole_from_decoded};
@@ -83,7 +83,7 @@ impl Strips {
             None => None,
         };
         let by_system = alone.as_ref().map(heic_any::Picture::shape).filter(|s| {
-            system::ready() && s.grid != (1, 1) && !matches!(own, Some(Own::Any(_))) && s.place.size == foreseen
+            system::ready() && s.grid != (1, 1) && (TAKES_ALL || !matches!(own, Some(Own::Any(_)))) && s.place.size == foreseen
         });
         // (A crop that is not one of whole pixels: this engine leaves it out, the system's
         // codec has its own way.)
@@ -96,7 +96,7 @@ impl Strips {
             None => None,
         };
         let mut ways = Vec::new();
-        if let (Some(Way::System(shape, _)), true) = (&by_system, SYSTEM_FIRST || own.is_none()) {
+        if let (Some(Way::System(shape, _)), true) = (&by_system, own.is_none()) {
             // (Whether it can: else the picture is another's, and called so.)
             let [l, t, r, b] = shape.place.crop;
             let corner = [l, t, r.min((l / shape.tile.0 + 1) * shape.tile.0), b.min((t / shape.tile.1 + 1) * shape.tile.1)];

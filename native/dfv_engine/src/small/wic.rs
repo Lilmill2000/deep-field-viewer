@@ -793,7 +793,7 @@ fn heic_codec() -> Result<(), Error> {
 /// (`small/heic.rs`: three to four times as fast) comes to Windows' codec only
 /// when that fails, and then whole, from the top. It copies into a buffer of its own
 /// thread's, as that may be left (`crew.rs`).
-pub(super) fn heic_into(data: &Arc<Mapped>, facts: &HeicFacts, out: &mut [u8], cancel: &AtomicI32, rows: &dyn RowsDone) -> Result<(), Error> {
+pub(super) fn heic_into(data: &Arc<Mapped>, facts: &HeicFacts, _profile: bool, out: &mut [u8], cancel: &AtomicI32, rows: &dyn RowsDone) -> Result<(), Error> {
     heic_codec()?;
     let _room = room_for_heic(data, facts.width as usize, facts.height as usize, cancel)?;
     let (out, got) = (Mutex::new(out), Mutex::new(Ok(())));
@@ -817,7 +817,7 @@ fn watched(data: &Arc<Mapped>, work: &(dyn Fn(&'static Ole, &[u8], &Arc<Seat>) -
     let each = decoder_memory(boxes.as_ref(), size.0 as usize, size.1 as usize);
     drop(boxes);
     in_apartment(|ole| {
-        let crew = Crew { n: 1, apart: true, each, pixels: u64::from(size.0) * u64::from(size.1), stop: &|| () };
+        let crew = Crew { n: 1, apart: true, each, pixels: u64::from(size.0) * u64::from(size.1), stop: &|| (), cancel: &AtomicI32::new(0) };
         crew::run(&crew, &|| ole.pin(), &|seat| {
             let own = Arc::clone(data);
             work(ole, &own, seat)

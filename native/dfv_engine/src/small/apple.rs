@@ -12,7 +12,7 @@
 
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
 use super::heic_any::Picture;
 use super::heif::{decoder_memory, HeicFacts};
@@ -34,6 +34,9 @@ pub(super) const NAME: &str = "ImageIO";
 /// in tiles took 88 s in 23 pieces, and 5 s as 23 files of two rows of tiles each. That this is
 /// why isn't proven: one of 10 bits, turned, took 9 to 11 s on an M1 where that took 191.)
 const ROWS: usize = 256;
+
+/// Pictures and parts of pictures it was asked for so far, for tests.
+pub(super) static ASKED: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether it can be used on this PC: every macOS has it.
 pub(super) fn ready() -> bool {
@@ -430,12 +433,13 @@ pub(super) fn heic_unreadable(said: Vec<String>) -> Error {
 }
 
 /// How the picture of the file `data` is to be drawn: with its own numbers where
-/// the header has its profile.
-fn colours(data: &[u8]) -> Colours {
+/// the header has a `profile`: the file's, or the one that EXIF names, which ImageIO may
+/// know of or not (its numbers are the same).
+fn colours(data: &[u8], profile: bool) -> Colours {
     let Ok(file) = Heif::parse(data) else { return Colours::Srgb };
     let Some(id) = file.primary else { return Colours::Srgb };
     match file.nclx(id) {
-        _ if file.icc(id).is_some() => Colours::Own,
+        _ if profile || file.icc(id).is_some() => Colours::Own,
         Some(n) if matches!(n.transfer, 16 | 18) => Colours::Hdr(n.transfer),
         _ => Colours::Srgb,
     }
@@ -443,8 +447,9 @@ fn colours(data: &[u8]) -> Colours {
 
 /// The file's picture and where its pixels go: by its boxes where this program
 /// understands them (`picture`), else by what ImageIO says.
-fn heic(data: &[u8], opened: Opened, picture: Option<&Picture>) -> Result<(Shown, (Place, usize, usize)), String> {
-    let shown = opened.shown(colours(data))?;
+fn heic(data: &[u8], profile: bool, opened: Opened, picture: Option<&Picture>) -> Result<(Shown, (Place, usize, usize)), String> {
+    ASKED.fetch_add(1, Ordering::AcqRel);
+    let shown = opened.shown(colours(data, profile))?;
     let place = match picture {
         Some(p) => shown.place(p.coded(), p.place())?,
         None => (shown.by_orientation(), 0, 0),
@@ -453,10 +458,10 @@ fn heic(data: &[u8], opened: Opened, picture: Option<&Picture>) -> Result<(Shown
 }
 
 /// A picture whose boxes foresaw it, into the frame's rows, telling `rows` as
-/// they are done.
-pub(super) fn heic_into(data: &[u8], facts: &HeicFacts, out: &mut [u8], cancel: &AtomicI32, rows: &dyn RowsDone) -> Result<(), Error> {
+/// they are done. `profile`: the header has one.
+pub(super) fn heic_into(data: &[u8], facts: &HeicFacts, profile: bool, out: &mut [u8], cancel: &AtomicI32, rows: &dyn RowsDone) -> Result<(), Error> {
     let opened = Opened::of(data).map_err(failed)?;
-    let (shown, place) = heic(data, opened, Picture::read(data, None).ok().as_ref()).map_err(failed)?;
+    let (shown, place) = heic(data, profile, opened, Picture::read(data, None).ok().as_ref()).map_err(failed)?;
     if place.0.size != (facts.width as usize, facts.height as usize) || out.len() != place.0.size.0 * place.0.size.1 * 3 {
         return Err(failed("a picture of another size than the file says".to_string()));
     }
@@ -518,7 +523,7 @@ pub(super) fn heic_at_open(data: &[u8], header: &Header, budget: Budget) -> Resu
     let picture = Picture::read(data, None).ok();
     let (w, h) = picture.as_ref().map_or_else(|| opened.upright(), Picture::size);
     room((w, h), decoder_memory(Heif::parse(data).ok().as_ref(), w, h), budget, kind).map_err(refused)?;
-    let (shown, place) = heic(data, opened, picture.as_ref()).map_err(failed)?;
+    let (shown, place) = heic(data, header.icc.is_some(), opened, picture.as_ref()).map_err(failed)?;
     let decoded = whole(&shown, place, budget, kind).map_err(refused)?;
     Ok((decoded, kind.to_string()))
 }
