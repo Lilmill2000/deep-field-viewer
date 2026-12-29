@@ -179,7 +179,10 @@ def run_one(test, more=()):
     failed = [n for n, (state, _) in results.items() if state == "failed"]
     if code != 0 and not (failed and re.search(r"^test result: ", text, re.M)):
         # It ended in the middle: which test it was, only what it said can tell.
-        show = "\n".join(text.splitlines()[-60:]) + f"\nended with {code}\n" + of_the_crash(test["program"], clock)
+        # (All of it from where a test says that something never ends: the thread that waits may stand first.)
+        lines = text.splitlines()
+        never = next((i for i, line in enumerate(lines) if line.startswith("NEVER ENDS")), len(lines))
+        show = "\n".join(lines[min(never, max(len(lines) - 60, 0)):][:1500]) + f"\nended with {code}\n" + of_the_crash(test["program"], clock)
         if not more:
             found, shows = the_rest(test, results)
             results.update(found)
