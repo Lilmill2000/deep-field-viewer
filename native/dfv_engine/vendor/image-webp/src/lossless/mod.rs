@@ -4,6 +4,7 @@ mod encoder;
 pub use encoder::EncoderParams;
 
 pub(crate) use decoder::LosslessDecoder;
+pub(crate) use decoder::check; // DFV CHANGE
 pub use decoder::parts::{Parts, Spot}; // DFV CHANGE
 pub(crate) use encoder::encode_frame_lossless;
 

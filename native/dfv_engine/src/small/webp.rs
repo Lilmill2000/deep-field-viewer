@@ -55,7 +55,7 @@ use std::sync::{Condvar, Mutex};
 use std::thread::Thread;
 use std::time::Duration;
 
-use image_webp::dfv::{self, Above, Filter, FilterWin, MbInfo, Opacity, Parser, Parts, Recon, FUV_STRIDE, FY_STRIDE, MB_COEFFS};
+use image_webp::dfv::{self, Above, Filter, MbInfo, Opacity, Parser, Parts, Pixels, Recon, MB_COEFFS};
 
 use crate::anim::{self, After, Alpha, Canvas, Info, Rect, Shown};
 use crate::budget::Budget;
@@ -816,9 +816,7 @@ fn on_page(rgba: &[u8], out: &mut [u8]) -> u8 {
 
 /// RGBA's colours as they are, whatever its opacity: `on_page`'s answer for one of 255.
 fn colours(rgba: &[u8], out: &mut [u8]) -> u8 {
-    for (o, p) in out.chunks_exact_mut(3).zip(rgba.chunks_exact(4)) {
-        o.copy_from_slice(&p[..3]);
-    }
+    dfv::drop_fourth(rgba, out);
     255
 }
 
@@ -857,17 +855,20 @@ impl Whole for WholeWebp {
 /// each for photo.webp (its coefficients 250 KB, YUV 125 KB). Rows in use at
 /// once: those stage two works on (a wavefront, each two macroblocks behind
 /// the one above), the two kept for the colour of the rows below, and the
-/// ones stage one has read ahead.
+/// ones stage one has read ahead. (A small frame has fewer: `SMALL`.)
 pub const SLOTS: usize = 16;
-
-/// Slots when one thread does both stages: row y's parse waits for the
-/// colour of rows y - 3 and y - 2.
-const SLOTS_ALONE: usize = 3;
 
 /// Stage-two helpers on the pool beside the loading thread, at most. Stage
 /// one (one thread) is the slower stage on a PC with spare cores: more
 /// helpers than keep up with it only wait.
 pub const HELPERS: usize = 4;
+
+/// A frame of fewer macroblocks (1600 x 1200 has 7,500) is read in a millisecond or two. There
+/// a thread that wakes, a new page and a lock cost as much as what they save: it has fewer
+/// slots and helpers, and nobody reads its modes ahead (measured: PHASE6_DESIGN 3, P6-N3b).
+const SMALL: usize = 6000;
+const SLOTS_SMALL: usize = 8;
+const HELPERS_SMALL: usize = 2;
 
 /// Geometry of a frame.
 #[derive(Clone, Copy, Debug)]
@@ -886,6 +887,16 @@ impl Geo {
         let (mb_w, mb_h) = (w.div_ceil(16), h.div_ceil(16));
         Geo { w, h, mb_w, mb_h, yw: 16 * mb_w, cw: 8 * mb_w }
     }
+
+    fn small(&self) -> bool {
+        self.mb_w * self.mb_h < SMALL
+    }
+
+    /// The most helpers and slots that pay.
+    fn threads(&self) -> (usize, usize) {
+        let (helpers, slots) = if self.small() { (HELPERS_SMALL, SLOTS_SMALL) } else { (HELPERS, SLOTS) };
+        (helpers.min(self.mb_h.saturating_sub(1)), slots.min(self.mb_h))
+    }
 }
 
 /// One macroblock row's slot: stage one's modes and coefficients, stage
@@ -895,8 +906,10 @@ impl Geo {
 /// The buffers are shared between the threads through raw pointers; who
 /// touches what when (the wavefront and the ring keep the parts apart):
 /// - `mbs`, `coeffs`: stage one while it parses the slot's row (the slot is
-///   free: nothing else touches it), then the row's stage-two worker alone.
-/// - `y`, `u`, `v`: the row's worker (its macroblock and the 3 columns left
+///   free: nothing else touches it; whoever holds `Shared::modes` writes the
+///   modes, before the loading thread comes to the coefficients), then the
+///   row's stage-two worker alone.
+/// - `y`, `u`, `v`: the row's worker (its macroblock and the 4 columns left
 ///   of it); the next row's worker (its top edge: rows 12..16 of luma, 4..8
 ///   of chroma, of the macroblock above the one it filters, which the row's
 ///   worker has passed by two macroblocks); the colour of this row and of
@@ -1022,32 +1035,10 @@ impl Slot {
         std::slice::from_raw_parts(base.add(r * stride + c), n)
     }
 
-    /// Copy `src` into plane row `r` of plane `p` at column `c`.
-    ///
-    /// # Safety
-    /// No one else reads or writes those bytes meanwhile.
-    unsafe fn put(&self, g: &Geo, p: usize, r: usize, c: usize, src: &[u8]) {
-        let (base, stride) = match p {
-            0 => (self.y, g.yw),
-            1 => (self.u, g.cw),
-            _ => (self.v, g.cw),
-        };
-        debug_assert!(c + src.len() <= stride);
-        std::ptr::copy_nonoverlapping(src.as_ptr(), base.add(r * stride + c), src.len());
-    }
-
-    /// Copy plane row `r` of plane `p` from column `c` into `dst`.
-    ///
-    /// # Safety
-    /// No one writes those bytes meanwhile.
-    unsafe fn get(&self, g: &Geo, p: usize, r: usize, c: usize, dst: &mut [u8]) {
-        dst.copy_from_slice(self.row(g, p, r, c, dst.len()));
-    }
-
     /// Copy `src` into the unfiltered bottom samples (`p` as in `row`).
     ///
     /// # Safety
-    /// As `put`.
+    /// No one else reads or writes those bytes meanwhile.
     unsafe fn put_top(&self, p: usize, c: usize, src: &[u8]) {
         let base = match p {
             0 => self.ty,
@@ -1094,12 +1085,11 @@ impl Ring {
 /// A worker's buffers for stage two.
 struct Work {
     recon: Recon,
-    win: Box<FilterWin>,
 }
 
 impl Work {
     fn new(g: &Geo) -> Work {
-        Work { recon: Recon::new(g.mb_w), win: Box::default() }
+        Work { recon: Recon::new(g.mb_w) }
     }
 }
 
@@ -1121,71 +1111,13 @@ unsafe fn mb_two(g: &Geo, filter: Filter, cur: &Slot, prev: Option<&Slot>, info:
     let (u7, v7) = r.uv_rows(7);
     cur.put_top(1, 8 * x, u7);
     cur.put_top(2, 8 * x, v7);
-    if filter == Filter::None || info.f_limit == 0 {
-        for j in 0..16 {
-            cur.put(g, 0, j, 16 * x, r.y_row(j));
-        }
-        for j in 0..8 {
-            let (u, v) = r.uv_rows(j);
-            cur.put(g, 1, j, 8 * x, u);
-            cur.put(g, 2, j, 8 * x, v);
-        }
-        return;
-    }
-    let win = &mut *w.win;
-    win.put(r);
-    let chroma = filter == Filter::Complex;
-    if x > 0 {
-        for j in 0..16 {
-            cur.get(g, 0, j, 16 * x - 4, &mut win.y[(4 + j) * FY_STRIDE..(4 + j) * FY_STRIDE + 4]);
-        }
-        if chroma {
-            for j in 0..8 {
-                cur.get(g, 1, j, 8 * x - 4, &mut win.u[(4 + j) * FUV_STRIDE..(4 + j) * FUV_STRIDE + 4]);
-                cur.get(g, 2, j, 8 * x - 4, &mut win.v[(4 + j) * FUV_STRIDE..(4 + j) * FUV_STRIDE + 4]);
-            }
-        }
-    }
-    if let Some(p) = prev {
-        for j in 0..4 {
-            p.get(g, 0, 12 + j, 16 * x, &mut win.y[j * FY_STRIDE + 4..j * FY_STRIDE + 20]);
-        }
-        if chroma {
-            for j in 0..4 {
-                p.get(g, 1, 4 + j, 8 * x, &mut win.u[j * FUV_STRIDE + 4..j * FUV_STRIDE + 12]);
-                p.get(g, 2, 4 + j, 8 * x, &mut win.v[j * FUV_STRIDE + 4..j * FUV_STRIDE + 12]);
-            }
-        }
-    }
-    dfv::filter_mb(win, info, x, y, filter);
-    // Back: the macroblock and the 3 columns left of it, the 3 rows above.
-    let (l, cl) = if x > 0 { (3, 3) } else { (0, 0) };
-    for j in 0..16 {
-        let at = (4 + j) * FY_STRIDE;
-        cur.put(g, 0, j, 16 * x - l, &win.y[at + 4 - l..at + 20]);
-    }
-    for j in 0..8 {
-        let at = (4 + j) * FUV_STRIDE;
-        if chroma {
-            cur.put(g, 1, j, 8 * x - cl, &win.u[at + 4 - cl..at + 12]);
-            cur.put(g, 2, j, 8 * x - cl, &win.v[at + 4 - cl..at + 12]);
-        } else {
-            let (u, v) = r.uv_rows(j);
-            cur.put(g, 1, j, 8 * x, u);
-            cur.put(g, 2, j, 8 * x, v);
-        }
-    }
-    if let Some(p) = prev {
-        for j in 1..4 {
-            p.put(g, 0, 12 + j, 16 * x, &win.y[j * FY_STRIDE + 4..j * FY_STRIDE + 20]);
-        }
-        if chroma {
-            for j in 1..4 {
-                p.put(g, 1, 4 + j, 8 * x, &win.u[j * FUV_STRIDE + 4..j * FUV_STRIDE + 12]);
-                p.put(g, 2, 4 + j, 8 * x, &win.v[j * FUV_STRIDE + 4..j * FUV_STRIDE + 12]);
-            }
-        }
-    }
+    let at = |s: &Slot| {
+        // SAFETY: the macroblock's place in the slot's planes.
+        let (y, u, v) = unsafe { (s.y.add(16 * x), s.u.add(8 * x), s.v.add(8 * x)) };
+        Pixels { y, u, v, y_stride: g.yw, uv_stride: g.cw }
+    };
+    // SAFETY: by the caller's word (and `Slot`'s rules) they are this worker's.
+    unsafe { r.finish(info, filter, x, y, at(cur), at(prev.unwrap_or(cur))) };
 }
 
 /// Where a frame's pixels go.
@@ -1288,11 +1220,18 @@ struct State {
 }
 
 struct Shared<'a> {
+    /// The first partition and the rows of it that are read, into their slots: by a helper
+    /// that has nothing to do, else by the loading thread when it comes there.
+    modes: Mutex<(dfv::Modes<'a>, usize)>,
     g: Geo,
     filter: Filter,
     ring: Ring,
     m: Mutex<State>,
-    cv: Condvar,
+    /// Where helpers wait for a parsed row, and the loading thread for a free slot.
+    parsed: Condvar,
+    freed: Condvar,
+    /// A helper has come: until then the loading thread does both stages.
+    helped: AtomicBool,
     /// Per row, its macroblocks through stage two.
     progress: Vec<AtomicUsize>,
     /// Per row, the progress the next row's worker waits for (0: none) and
@@ -1320,7 +1259,8 @@ impl Shared<'_> {
         s.failed.get_or_insert(e);
         self.stop.store(true, Ordering::SeqCst);
         drop(s);
-        self.cv.notify_all();
+        self.parsed.notify_all();
+        self.freed.notify_all();
         for w in &self.waiter {
             if let Some(t) = w.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
                 t.unpark();
@@ -1417,7 +1357,7 @@ impl Shared<'_> {
                 (self.rows_done)((16 * s.rgb_upto).min(self.g.h));
             }
             drop(s);
-            self.cv.notify_all();
+            self.freed.notify_one();
         }
     }
 
@@ -1425,6 +1365,34 @@ impl Shared<'_> {
     fn free_for(&self, s: &State, r: usize) -> bool {
         let n = self.ring.slots.len();
         r < n || s.rgb_upto >= r + 2 - n
+    }
+
+    /// Read the modes of the rows up to `row`; false if they end before.
+    fn modes_to(&self, row: usize) -> bool {
+        let mut m = self.modes.lock().unwrap_or_else(|p| p.into_inner());
+        while m.1 <= row {
+            let slot = self.slot(m.1);
+            // SAFETY: the slot is free, and the lock is ours (Slot's rules).
+            let mbs = unsafe { std::slice::from_raw_parts_mut(slot.mbs, self.g.mb_w) };
+            if m.0.row(mbs).is_err() {
+                return false;
+            }
+            m.1 += 1;
+        }
+        true
+    }
+
+    /// Read modes ahead, as far as there are slots.
+    fn modes_ahead(&self) {
+        // (Where they end too soon the loading thread finds out, when it comes there.)
+        while !self.stopping() {
+            let next = self.modes.lock().unwrap_or_else(|p| p.into_inner()).1;
+            // (By itself: nobody waits for the state while modes are read.)
+            let free = next < self.g.mb_h && self.free_for(&self.lock(), next);
+            if !free || !self.modes_to(next) {
+                return;
+            }
+        }
     }
 
     /// Take the next row for stage two, if it is parsed (`parsed_only`) or
@@ -1442,7 +1410,7 @@ impl Shared<'_> {
             if parsed_only {
                 return None;
             }
-            s = self.cv.wait(s).unwrap_or_else(|p| p.into_inner());
+            s = self.parsed.wait(s).unwrap_or_else(|p| p.into_inner());
         }
     }
 
@@ -1450,7 +1418,8 @@ impl Shared<'_> {
     /// a word here. (Behind the lock: one that has just looked waits by now.)
     fn wake(&self) {
         drop(self.lock());
-        self.cv.notify_all();
+        self.parsed.notify_all();
+        self.freed.notify_all();
     }
 
     /// A pool helper: rows until none is left, or the decode stops. (Then the row that the
@@ -1461,10 +1430,17 @@ impl Shared<'_> {
     }
 
     fn rows(&self) {
+        self.helped.store(true, Ordering::Relaxed);
         let mut w = None;
         while let Some(y) = self.claim(false) {
             let w = w.get_or_insert_with(|| Work::new(&self.g));
-            if let Err(p) = catch_unwind(AssertUnwindSafe(|| self.row_two(y, w))) {
+            let row = || {
+                self.row_two(y, w);
+                if !self.g.small() {
+                    self.modes_ahead();
+                }
+            };
+            if let Err(p) = catch_unwind(AssertUnwindSafe(row)) {
                 self.fail(panic_error(p));
                 return;
             }
@@ -1473,7 +1449,7 @@ impl Shared<'_> {
 
     /// The loading thread: stage one, and stage two when stage one waits
     /// for a slot, and after it.
-    fn lead(&self, parser: &mut Parser, w: &mut Work) -> Result<(), Error> {
+    fn lead(&self, tokens: &mut dfv::Tokens, w: &mut Work) -> Result<(), Error> {
         let g = &self.g;
         let mut next = 0;
         loop {
@@ -1485,14 +1461,21 @@ impl Shared<'_> {
                 if free {
                     let slot = self.slot(next);
                     slot.ready(g);
-                    // SAFETY: the slot is free (Slot's rules).
-                    let (mbs, coeffs) = unsafe { slot.parsed(g) };
-                    if parser.parse_row(mbs, coeffs).is_err() {
+                    if !self.modes_to(next) {
                         return Err(cant_read());
+                    }
+                    // SAFETY: the slot is free, and its modes are read (Slot's rules).
+                    let (mbs, coeffs) = unsafe { slot.parsed(g) };
+                    for (x, (mb, coeffs)) in mbs.iter_mut().zip(coeffs.as_chunks_mut().0).enumerate() {
+                        tokens.mb(x, mb, coeffs).map_err(|_| cant_read())?;
                     }
                     next += 1;
                     self.lock().parsed = next;
-                    self.cv.notify_all();
+                    self.parsed.notify_one();
+                    while !self.helped.load(Ordering::Relaxed) {
+                        let Some(y) = self.claim(true) else { break };
+                        self.row_two(y, w);
+                    }
                     continue;
                 }
             }
@@ -1506,10 +1489,78 @@ impl Shared<'_> {
             }
             // Nothing to do here until a row's colour frees a slot.
             if next < g.mb_h && !self.free_for(&s, next) && s.claimed == s.parsed && !self.stopping() {
-                s = self.cv.wait(s).unwrap_or_else(|p| p.into_inner());
+                s = self.freed.wait(s).unwrap_or_else(|p| p.into_inner());
             }
             drop(s);
         }
+    }
+}
+
+/// Macroblocks that go through both stages together where one thread does both: few enough
+/// that their coefficients stay in the nearest cache, and not one by one, which is a
+/// little slower (each stage has the processor's guesses to itself for a while).
+const TOGETHER: usize = 32;
+
+/// Both stages by one thread. Only planes are kept, of three rows (or all, if there are fewer).
+struct Alone {
+    ring: Vec<Slot>,
+    mbs: Vec<MbInfo>,
+    work: Work,
+}
+
+impl Alone {
+    /// `ring`: the one it goes on with, or none.
+    fn new(g: &Geo, ring: Vec<Slot>) -> Result<Alone, Error> {
+        let mut alone = Alone { ring, mbs: Vec::new(), work: Work::new(g) };
+        while alone.ring.len() < g.mb_h.min(3) {
+            alone.ring.push(Slot::planes(g)?);
+        }
+        room::more(&mut alone.mbs, g.mb_w)?;
+        alone.mbs.resize(g.mb_w, MbInfo::default());
+        Ok(alone)
+    }
+
+    /// The next row, `y`, through both.
+    fn row(&mut self, parser: &mut Parser, g: &Geo, y: usize) -> Result<(), Error> {
+        let (cur, prev) = (&self.ring[y % 3], (y > 0).then(|| &self.ring[(y - 1) % 3]));
+        parser.modes.row(&mut self.mbs).map_err(|_| cant_read())?;
+        let mut coeffs = [[0; MB_COEFFS]; TOGETHER];
+        for (k, mbs) in self.mbs.chunks_mut(TOGETHER).enumerate() {
+            let k = k * TOGETHER;
+            for (x, (mb, coeffs)) in mbs.iter_mut().zip(&mut coeffs).enumerate() {
+                parser.tokens.mb(k + x, mb, coeffs).map_err(|_| cant_read())?;
+            }
+            for (x, (mb, coeffs)) in mbs.iter().zip(&mut coeffs).enumerate() {
+                // SAFETY: one thread, rows in order.
+                unsafe { mb_two(g, parser.filter, cur, prev, mb, coeffs, &mut self.work, k + x, y) };
+            }
+        }
+        Ok(())
+    }
+
+    /// The colours of row `r`, when the one after it is through.
+    fn rgb(&self, g: &Geo, r: usize, out: &mut [u8], lay: Lay) {
+        // SAFETY: one thread; rows r - 1 to r + 1 are the ring's.
+        unsafe { rgb_rows(g, r, |k| &self.ring[k % 3], out, lay) };
+    }
+
+    fn whole(g: &Geo, parser: &mut Parser, out: &mut [u8], lay: Lay, cancel: &AtomicI32, rows_done: &dyn Fn(usize)) -> Result<(), Error> {
+        let mut alone = Alone::new(g, Vec::new())?;
+        let mut out = out.chunks_mut(16 * lay.stride(g.w)).enumerate();
+        for y in 0..=g.mb_h {
+            if cancel.load(Ordering::Relaxed) != 0 {
+                return Err(Error::cancelled());
+            }
+            if y < g.mb_h {
+                alone.row(parser, g, y)?;
+            }
+            if y > 0 {
+                let Some((r, out)) = out.next() else { break };
+                alone.rgb(g, r, out, lay);
+                rows_done((16 * y).min(g.h));
+            }
+        }
+        if cancel.load(Ordering::Acquire) != 0 { Err(Error::cancelled()) } else { Ok(()) }
     }
 }
 
@@ -1547,22 +1598,24 @@ fn decode_vp8_into(
     if g.w == 0 || g.h == 0 || out.len() != g.h * stride || alpha.is_some_and(|a| a.len() < g.w * g.h) {
         return Err(cant_read());
     }
-    let mut helpers = workers.saturating_sub(1).min(HELPERS).min(g.mb_h.saturating_sub(1));
-    let slots = |helpers: usize| Ring::new(&g, if helpers == 0 { SLOTS_ALONE } else { SLOTS }.min(g.mb_h));
-    let ring = match slots(helpers) {
-        Err(_) if helpers > 0 => {
-            // (This thread alone does with a fifth of it.)
-            helpers = 0;
-            slots(0)?
-        }
-        ring => ring?,
+    let (most, slots) = g.threads();
+    let helpers = workers.saturating_sub(1).min(most);
+    // (Without the memory for them this thread does alone, with a tenth of it.)
+    let ring = (helpers > 0).then(|| Ring::new(&g, slots).ok()).flatten();
+    let Some(ring) = ring else {
+        let whole = || Alone::whole(&g, &mut parser, out, lay, cancel, rows_done);
+        return catch_unwind(AssertUnwindSafe(whole)).unwrap_or_else(|p| Err(panic_error(p)));
     };
+    let Parser { modes, mut tokens, filter, .. } = parser;
     let shared = Shared {
+        modes: Mutex::new((modes, 0)),
         g,
-        filter: parser.filter,
+        filter,
         ring,
         m: Mutex::new(State { parsed: 0, claimed: 0, rgb: vec![false; g.mb_h], rgb_upto: 0, failed: None }),
-        cv: Condvar::new(),
+        parsed: Condvar::new(),
+        freed: Condvar::new(),
+        helped: AtomicBool::new(false),
         progress: (0..g.mb_h).map(|_| AtomicUsize::new(0)).collect(),
         wants: (0..g.mb_h).map(|_| AtomicUsize::new(0)).collect(),
         waiter: (0..g.mb_h).map(|_| Mutex::new(None)).collect(),
@@ -1573,45 +1626,41 @@ fn decode_vp8_into(
         rows_done,
     };
     let sh = &shared;
-    let mut lead = |w: &mut Work| match catch_unwind(AssertUnwindSafe(|| sh.lead(&mut parser, w))) {
+    let mut lead = |w: &mut Work| match catch_unwind(AssertUnwindSafe(|| sh.lead(&mut tokens, w))) {
         Ok(Ok(())) => {}
         Ok(Err(e)) => sh.fail(e),
         Err(p) => sh.fail(panic_error(p)),
     };
-    if helpers == 0 {
-        lead(&mut Work::new(&g));
-    } else {
-        let pool = dfv_core::api::pool_for(helpers);
-        let n = pool.free().max(1).min(helpers);
-        pool.in_place_scope(|s| {
-            // The partitions' pages, read ahead of stage one (a mapped file's
-            // pages fault in on first touch).
-            s.spawn(|_| {
-                let mut sum = 0u8;
-                for page in data.chunks(4096) {
-                    // SAFETY: a valid byte of the slice.
-                    sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(&page[0]) });
-                }
-                std::hint::black_box(sum);
-            });
-            // The slots stage one has not reached yet, faulted in.
-            for slot in sh.ring.slots.iter().skip(1) {
-                s.spawn(move |_| {
-                    if slot.state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Acquire).is_ok() {
-                        // SAFETY: state 1 is ours.
-                        unsafe { slot.fault_in(&sh.g) };
-                        slot.state.store(2, Ordering::Release);
-                    }
-                });
+    let pool = dfv_core::api::pool_for(helpers);
+    let n = pool.free().max(1).min(helpers);
+    pool.in_place_scope(|s| {
+        // The partitions' pages, read ahead of stage one (a mapped file's
+        // pages fault in on first touch).
+        s.spawn(|_| {
+            let mut sum = 0u8;
+            for page in data.chunks(4096) {
+                // SAFETY: a valid byte of the slice.
+                sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(&page[0]) });
             }
-            for _ in 0..n {
-                s.spawn(move |_| sh.helper());
-            }
-            lead(&mut Work::new(&g));
-            // Stage one is done (or stopped): wake the helpers waiting on it.
-            sh.wake();
+            std::hint::black_box(sum);
         });
-    }
+        // The slots stage one has not reached yet, faulted in (by one: each task wakes a thread).
+        s.spawn(move |_| {
+            for slot in sh.ring.slots.iter().skip(1) {
+                if slot.state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Acquire).is_ok() {
+                    // SAFETY: state 1 is ours.
+                    unsafe { slot.fault_in(&sh.g) };
+                    slot.state.store(2, Ordering::Release);
+                }
+            }
+        });
+        for _ in 0..n {
+            s.spawn(move |_| sh.helper());
+        }
+        lead(&mut Work::new(&g));
+        // Stage one is done (or stopped): wake the helpers waiting on it.
+        sh.wake();
+    });
     let s = shared.m.into_inner().unwrap_or_else(|p| p.into_inner());
     if s.failed.is_some() || cancel.load(Ordering::Acquire) != 0 || s.rgb_upto != g.mb_h {
         return Err(stopped(s.failed, cancel));
@@ -2040,6 +2089,7 @@ impl anim::Source for WebpFrames {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clib::webp as clib;
 
     fn fixture(name: &str) -> Vec<u8> {
         let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("target").join("fixtures").join(name);
@@ -2088,6 +2138,53 @@ mod tests {
         let marks = Mutex::new(Vec::new());
         decode_vp8(data, &mut out, None, &AtomicI32::new(0), workers, &|u| marks.lock().unwrap().push(u)).unwrap();
         (out, marks.into_inner().unwrap())
+    }
+
+    /// A picture of noise that falls off downwards, as libwebp writes it with one partition.
+    fn written(w: usize, h: usize) -> Vec<u8> {
+        unsafe extern "C" fn keep(data: *const u8, n: usize, p: *const clib::Picture) -> i32 {
+            // SAFETY: libwebp's `n` bytes; `custom_ptr` is the vector given below.
+            unsafe { (*clib::dfv_webp_user(p).cast::<Vec<u8>>()).extend_from_slice(std::slice::from_raw_parts(data, n)) };
+            1
+        }
+        let (mut rgb, mut seed) = (vec![0u8; w * h * 3], 1u32);
+        for (k, v) in rgb.iter_mut().enumerate() {
+            let (x, y) = (k / 3 % w, k / 3 / w);
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = (seed >> 24) as usize * (h - y) / h / 2;
+            *v = ((x / 9 + y / 5 + k % 3 * 40) % 128 + noise) as u8;
+        }
+        let mut file = Vec::<u8>::new();
+        // SAFETY: `rgb` holds h rows of 3 * w bytes; `keep` gets the vector back.
+        let e = unsafe {
+            clib::dfv_webp_reference(rgb.as_ptr(), 3 * w, w as i32, h as i32, 0, 75.0, 0, keep, (&raw mut file).cast())
+        };
+        assert!(e == 0 && !file.is_empty());
+        file
+    }
+
+    /// Small frames and large ones go different ways (`SMALL`): the fixtures are small, these
+    /// are the last of the one and the first of the other.
+    #[test]
+    fn frames_on_both_sides_of_small_are_whole() {
+        for (w, h, small) in [(1600, 944, true), (1600, 945, false), (590, 2700, false)] {
+            let data = vp8_payload(&written(w, h));
+            let g = Geo::new(w, h);
+            assert_eq!((g.small(), g.threads()), (small, if small { (HELPERS_SMALL, SLOTS_SMALL) } else { (HELPERS, SLOTS) }), "{w} x {h}");
+            let (_, _, want) = dfv::reference_rgb(&data).unwrap();
+            for workers in [1, 2, 3, 5, 8, 8, 8] {
+                let (got, marks) = two_stage(&data, workers);
+                assert!(got == want, "{w} x {h}: {workers} workers");
+                assert!(marks.windows(2).all(|m| m[0] < m[1]) && marks.last() == Some(&h), "{w} x {h}: {marks:?}");
+            }
+            // One that ends too soon is refused, whoever finds it out, and nobody waits for ever.
+            for part in [20, 200, data.len() / 3] {
+                for workers in [1, 2, 5] {
+                    let mut out = vec![0u8; w * h * 3];
+                    assert!(decode_vp8(&data[..part], &mut out, None, &AtomicI32::new(0), workers, &|_| {}).is_err());
+                }
+            }
+        }
     }
 
     #[test]
@@ -2246,7 +2343,15 @@ mod tests {
 
     #[test]
     fn vendored_checks_pass() {
-        dfv::checks::lane_filters(20_000).unwrap();
+        // With what every processor of the kind has, then with the best of this one.
+        for level in [1, 2, 3] {
+            dfv::hold_simd(level);
+            dfv::checks::filters(10_000).unwrap();
+            dfv::checks::blocks(30_000).unwrap();
+            dfv::checks::coefficients(400).unwrap();
+            dfv::checks::transforms(10_000).unwrap();
+            dfv::checks::colours(200).unwrap();
+        }
         dfv::checks::bool_reader(5000).unwrap();
         assert_eq!(dfv::chroma_rows(0, 5), (0, None));
         assert_eq!(dfv::chroma_rows(1, 5), (0, Some(1)));

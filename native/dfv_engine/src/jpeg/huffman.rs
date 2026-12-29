@@ -26,23 +26,39 @@ use crate::jpeg::segments::segments;
 /// Bits looked up in one step; longer codes are found length by length.
 pub const LOOK: u32 = 10;
 
-/// Entry flags and fields of [`Table::fast`].
+/// In a DC entry of [`Table::fast`]: it holds the value too.
 const FULL: u32 = 0x100;
 
-/// Zigzag position to natural position (the JPEG standard's Figure A.6).
-const NATURAL: [u8; 64] = [
-    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21,
-    28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61,
-    54, 47, 55, 62, 63,
-];
+/// An AC entry of [`Table::fast`] that isn't a code with its value's bits after it.
+pub(super) const OTHER: u32 = 1 << 31;
+
+/// Zigzag position to natural position (the JPEG standard's Figure A.6), and
+/// for a run past the last (which is told afterwards) the last.
+pub(crate) const NATURAL: [u8; 128] = {
+    let places: [u8; 64] = [
+        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14,
+        21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60,
+        61, 54, 47, 55, 62, 63,
+    ];
+    let (mut all, mut i) = ([63; 128], 0);
+    while i < 64 {
+        all[i] = places[i];
+        i += 1;
+    }
+    all
+};
 
 /// A Huffman table, for DC (`ac == false`) or AC.
 pub struct Table {
-    /// By the next [`LOOK`] bits (0: a longer code). Bits 0-7: bits used.
-    /// With [`FULL`]: the code and the value's bits are both in the LOOK
-    /// bits; bits 12-15 the run (AC), bits 16-31 the value (as `i16`).
-    /// Without: bits 16-23 the code's symbol, bits 0-7 its length.
-    fast: Box<[u32; 1 << LOOK]>,
+    /// By the next [`LOOK`] bits. DC (0: a longer code): bits 0-7 the bits used;
+    /// with [`FULL`] the code and the value's bits are both in the LOOK bits, and
+    /// bits 16-31 are the value (as `i16`); without, bits 16-23 are the code's
+    /// symbol, bits 0-7 its length.
+    ///
+    /// AC, a code whose value has 1 to 10 bits: bits 0-7 the bits of both, 8-15
+    /// those of the code, 16-23 those of the value, 24-30 the run and 1. Any
+    /// other: [`OTHER`], and as DC without [`FULL`] (all else 0: a longer code).
+    pub(super) fast: Box<[u32; 1 << LOOK]>,
     /// By length: the largest code of that length (-1: none), the smallest,
     /// and where that one's value is in `vals` (check.rs).
     max: [i32; 17],
@@ -67,7 +83,7 @@ impl Table {
     /// From a DHT segment's sixteen counts and the values after them (as
     /// check.rs). None for more codes than a length has.
     pub fn new(counts: &[u8], vals: &[u8], ac: bool) -> Option<Table> {
-        let mut t = Table { fast: Box::new([0; 1 << LOOK]), max: [-1; 17], min: [0; 17], first: [0; 17], vals: [0; 256] };
+        let mut t = Table { fast: Box::new([if ac { OTHER } else { 0 }; 1 << LOOK]), max: [-1; 17], min: [0; 17], first: [0; 17], vals: [0; 256] };
         if counts.len() != 16 || vals.len() > 256 {
             return None;
         }
@@ -103,14 +119,22 @@ impl Table {
 /// The fast entry for a code of `len` bits with symbol `sym`, looked up by
 /// `idx` (the LOOK bits, the code first).
 fn entry(sym: u8, len: u32, idx: u32, ac: bool) -> u32 {
-    let (run, size) = if ac { ((sym >> 4) as u32, (sym & 15) as u32) } else { (0, sym as u32) };
-    // An end of block or a run of 16 zeros (AC, size 0) has no value; nor
-    // does a DC size over 11, which is an error, found on the slow road.
-    let has_value = if ac { size > 0 } else { size <= 11 };
-    if has_value && len + size <= LOOK {
+    if ac {
+        let (run, size) = ((sym >> 4) as u32, (sym & 15) as u32);
+        // An end of block or a run of 16 zeros (size 0) has no value; one of
+        // over 10 bits is no 8-bit picture's.
+        return if (1..=10).contains(&size) {
+            (run + 1) << 24 | size << 16 | len << 8 | (len + size)
+        } else {
+            OTHER | (sym as u32) << 16 | len
+        };
+    }
+    // (A DC size over 11 is an error, found on the slow road.)
+    let size = sym as u32;
+    if size <= 11 && len + size <= LOOK {
         let bits = (idx >> (LOOK - len - size)) & ((1 << size) - 1);
         let value = extend(bits as i32, size) as i16;
-        ((value as u16 as u32) << 16) | (run << 12) | FULL | (len + size)
+        ((value as u16 as u32) << 16) | FULL | (len + size)
     } else {
         ((sym as u32) << 16) | len
     }
@@ -118,10 +142,10 @@ fn entry(sym: u8, len: u32, idx: u32, ac: bool) -> u32 {
 
 /// Reads bits, first bit first, from a scan's bytes: stuffing taken out as
 /// it goes; at a marker (or the end) it hands out zero bits, counted.
-struct Bits<'a> {
+pub(super) struct Bits<'a> {
     data: &'a [u8],
     pos: usize,
-    hold: u64,
+    pub(super) hold: u64,
     /// Bits in `hold`, from the top.
     n: u32,
     /// Zero bits put into `hold` past a marker or the end (they are the
@@ -139,35 +163,31 @@ fn has_ff(w: u64) -> bool {
 }
 
 impl<'a> Bits<'a> {
-    fn new(data: &'a [u8], pos: usize) -> Bits<'a> {
+    pub(super) fn new(data: &'a [u8], pos: usize) -> Bits<'a> {
         Bits { data, pos, hold: 0, n: 0, pad: 0, marker: None }
     }
 
-    /// At least 57 bits in hand.
+    /// At least 56 bits in hand. (`hold` may have more of the file's next bits
+    /// below its `n`: they are the ones that come there.)
     #[inline(always)]
-    fn fill(&mut self) {
-        if self.n > 56 {
-            return;
-        }
+    pub(super) fn fill(&mut self) {
         if self.marker.is_none() && self.pos + 8 <= self.data.len() {
             let w = u64::from_be_bytes(self.data[self.pos..self.pos + 8].try_into().unwrap());
             if !has_ff(w) {
-                let take = (64 - self.n) / 8; // 1..=8 whole bytes fit
-                let bits = 8 * take;
-                let top = if bits == 64 { w } else { w >> (64 - bits) };
-                self.hold |= top << (64 - self.n - bits);
-                self.n += bits;
-                self.pos += take as usize;
+                self.hold |= w >> self.n;
+                self.pos += ((63 - self.n) / 8) as usize;
+                self.n |= 56;
                 return;
             }
         }
         self.fill_slow();
     }
 
+    /// [`Bits::fill`] where an `FF` is among the next bytes, or the end is near.
     #[cold]
     #[inline(never)]
     fn fill_slow(&mut self) {
-        while self.n <= 56 {
+        while self.n < 56 {
             let mut byte = 0u8;
             let mut real = false;
             if self.marker.is_none() && self.pos < self.data.len() {
@@ -209,7 +229,7 @@ impl<'a> Bits<'a> {
     /// At the end of a restart interval: the restart marker that must come
     /// next, with only the last byte's padding bits (fewer than 8) left in
     /// hand. None if anything else is there.
-    fn restart_marker(&self) -> Option<(usize, u8)> {
+    pub(super) fn restart_marker(&self) -> Option<(usize, u8)> {
         if self.overread() || self.n - self.pad >= 8 {
             return None;
         }
@@ -225,7 +245,7 @@ impl<'a> Bits<'a> {
     /// (fewer than 8 bits left in hand, then a marker that is not a restart
     /// marker, or the data's end), and where its data ends (the `FF` of that
     /// marker, or the data's end).
-    fn last_end(&self) -> (bool, usize) {
+    pub(super) fn last_end(&self) -> (bool, usize) {
         if self.overread() || self.n - self.pad >= 8 {
             return (false, self.data.len());
         }
@@ -244,26 +264,44 @@ impl<'a> Bits<'a> {
     }
 
     #[inline(always)]
-    fn peek(&self) -> usize {
+    pub(super) fn peek(&self) -> usize {
         (self.hold >> (64 - LOOK)) as usize
     }
 
     #[inline(always)]
-    fn skip(&mut self, bits: u32) {
+    pub(super) fn skip(&mut self, bits: u32) {
         self.hold <<= bits;
         self.n -= bits;
     }
 
     #[inline(always)]
-    fn get(&mut self, bits: u32) -> i32 {
+    pub(super) fn get(&mut self, bits: u32) -> i32 {
         let v = (self.hold >> 32 >> (32 - bits)) as i32;
         self.skip(bits);
         v
     }
 
+    /// The next `bits` (0 to 63) as they are, with 32 bits or more in hand.
+    #[inline(always)]
+    pub(super) fn few(&mut self, bits: u32) -> u64 {
+        if bits > 32 {
+            return self.many(bits);
+        }
+        let v = self.hold >> 1 >> (63 - bits);
+        self.skip(bits);
+        v
+    }
+
+    #[cold]
+    fn many(&mut self, bits: u32) -> u64 {
+        let first = self.get(32) as u32 as u64;
+        self.fill();
+        first << (bits - 32) | self.few(bits - 32)
+    }
+
     /// A code longer than LOOK bits: its symbol, None if no code starts so.
     #[cold]
-    fn long(&mut self, t: &Table) -> Option<u8> {
+    pub(super) fn long(&mut self, t: &Table) -> Option<u8> {
         for len in LOOK as usize + 1..=16 {
             let code = (self.hold >> (64 - len)) as i32;
             if code <= t.max[len] {
@@ -276,7 +314,7 @@ impl<'a> Bits<'a> {
 
     /// The next code's symbol (no value read), at least 32 bits in hand.
     #[inline(always)]
-    fn symbol(&mut self, t: &Table, e: u32) -> Option<u8> {
+    pub(super) fn symbol(&mut self, t: &Table, e: u32) -> Option<u8> {
         if e != 0 {
             self.skip(e & 0xFF);
             Some((e >> 16) as u8)
@@ -286,8 +324,24 @@ impl<'a> Bits<'a> {
     }
 
     /// Whether bits were handed out from past the data's end (or a marker).
-    fn overread(&self) -> bool {
+    pub(super) fn overread(&self) -> bool {
         self.n < self.pad
+    }
+
+    /// A block's DC less the one before it, 32 bits or more in hand.
+    #[inline(always)]
+    pub(super) fn difference(&mut self, dc: &Table) -> Option<i32> {
+        let e = dc.fast[self.peek()];
+        if e & FULL != 0 {
+            self.skip(e & 0xFF);
+            return Some((e as i32) >> 16);
+        }
+        let size = self.symbol(dc, e)? as u32;
+        if size > 11 {
+            return None;
+        }
+        let bits = self.get(size);
+        Some(extend(bits, size))
     }
 
     /// One block: DC (added to `pred`) and AC coefficients, natural order,
@@ -295,57 +349,62 @@ impl<'a> Bits<'a> {
     #[inline(always)]
     fn block(&mut self, dc: &Table, ac: &Table, pred: &mut i32, out: &mut [i16; 64]) -> Option<()> {
         self.fill();
-        let e = dc.fast[self.peek()];
-        let diff = if e & FULL != 0 {
-            self.skip(e & 0xFF);
-            (e as i32) >> 16
-        } else {
-            let size = self.symbol(dc, e)? as u32;
-            if size > 11 {
+        *pred = pred.wrapping_add(self.difference(dc)?);
+        out[0] = i16::try_from(*pred).ok()?;
+        // The place of the last one read (of a run of 16 zeros, its last zero).
+        let mut k = 0usize;
+        while k < 63 {
+            self.fill();
+            // (Two that the table has take 2 * (LOOK + 10) bits at most.)
+            let mut e = ac.fast[self.peek()];
+            if e & OTHER == 0 {
+                k += (e >> 24) as usize;
+                out[NATURAL[k & 127] as usize & 63] = self.value(e);
+                if k >= 63 {
+                    break;
+                }
+                e = ac.fast[self.peek()];
+                if e & OTHER == 0 {
+                    k += (e >> 24) as usize;
+                    out[NATURAL[k & 127] as usize & 63] = self.value(e);
+                    continue;
+                }
+            }
+            if e & 0xFF != 0 && (e >> 16) as u8 == 0 {
+                self.skip(e & 0xFF);
+                return Some(()); // end of block
+            }
+            self.fill();
+            let rs = if e & 0xFF != 0 { self.skip(e & 0xFF); (e >> 16) as u8 } else { self.long(ac)? };
+            let (run, size) = ((rs >> 4) as usize, (rs & 15) as u32);
+            if size == 0 {
+                if run != 15 {
+                    return Some(());
+                }
+                k += 16;
+                continue;
+            }
+            k += run + 1;
+            if k > 63 {
                 return None;
             }
             let bits = self.get(size);
-            extend(bits, size)
-        };
-        *pred = pred.wrapping_add(diff);
-        out[0] = i16::try_from(*pred).ok()?;
-        let mut k = 1usize;
-        while k < 64 {
-            if self.n < 32 {
-                self.fill();
-            }
-            let e = ac.fast[self.peek()];
-            if e & FULL != 0 {
-                k += ((e >> 12) & 15) as usize;
-                if k > 63 {
-                    return None;
-                }
-                self.skip(e & 0xFF);
-                out[NATURAL[k] as usize] = (e >> 16) as u16 as i16;
-                k += 1;
-            } else {
-                let rs = self.symbol(ac, e)?;
-                let (run, size) = ((rs >> 4) as usize, (rs & 15) as u32);
-                if size == 0 {
-                    if run != 15 {
-                        break; // end of block
-                    }
-                    k += 16;
-                    continue;
-                }
-                k += run;
-                if k > 63 {
-                    return None;
-                }
-                let bits = self.get(size);
-                out[NATURAL[k] as usize] = extend(bits, size) as i16;
-                k += 1;
-            }
+            out[NATURAL[k] as usize] = extend(bits, size) as i16;
         }
-        if k > 64 {
-            return None; // a run of zeros past the block's last coefficient
-        }
-        Some(())
+        // (Over: a run of zeros past the block's last coefficient.)
+        (k == 63).then_some(())
+    }
+
+    /// The value after the code of `e` (an entry without [`OTHER`]), taken with
+    /// the code. No branch, as nobody can guess it.
+    #[inline(always)]
+    pub(super) fn value(&mut self, e: u32) -> i16 {
+        let bits = self.hold << ((e >> 8) & 63);
+        self.skip(e & 0xFF);
+        // (One that begins with a 0 is below 0, its bits turned over.)
+        let low = !((bits as i64) >> 63);
+        let size = ((bits ^ low as u64) >> ((64 - (e >> 16)) & 63)) as i64;
+        ((size ^ low) - low) as i16
     }
 }
 
@@ -635,20 +694,29 @@ mod tests {
         let mut vals = vec![0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07];
         vals.resize(162, 0xFA); // the rest are long codes
         let t = Table::new(&counts, &vals, true).unwrap();
+        // What an entry says of its code, and the value read with it.
+        let said = |bits: u32, n: u32| {
+            let e = t.fast[(bits << (LOOK - n)) as usize];
+            let mut b = Bits { data: &[], pos: 0, hold: (bits as u64) << (64 - n), n: 64, pad: 0, marker: None };
+            (e >> 24, e & 0xFF, b.value(e), 64 - b.n)
+        };
         // "00" is 0x01 (run 0, size 1); then 1 bit: 1 -> +1, 0 -> -1.
-        let e = t.fast[0b001 << (LOOK - 3)];
-        assert_eq!((e & FULL, e & 0xFF, (e >> 12) & 15, (e as i32) >> 16), (FULL, 3, 0, 1));
-        let e = t.fast[0b000 << (LOOK - 3)];
-        assert_eq!(((e & 0xFF), (e as i32) >> 16), (3, -1));
-        // "1010" is 0x00, end of block: no value.
-        let e = t.fast[0b1010 << (LOOK - 4)];
-        assert_eq!((e & FULL, e & 0xFF, (e >> 16) & 0xFF), (0, 4, 0x00));
-        // "11011" is 0x12 (run 1, size 2); then "10": +2.
-        let e = t.fast[0b11011_10 << (LOOK - 7)];
-        assert_eq!((e & FULL, e & 0xFF, (e >> 12) & 15, (e as i32) >> 16), (FULL, 7, 1, 2));
-        // ... and "01": -2.
-        let e = t.fast[0b11011_01 << (LOOK - 7)];
-        assert_eq!((e & 0xFF, (e as i32) >> 16), (7, -2));
+        assert_eq!(said(0b001, 3), (1, 3, 1, 3));
+        assert_eq!(said(0b000, 3), (1, 3, -1, 3));
+        // "11011" is 0x12 (run 1, size 2); then "10": +2, and "01": -2.
+        assert_eq!(said(0b11011_10, 7), (2, 7, 2, 7));
+        assert_eq!(said(0b11011_01, 7), (2, 7, -2, 7));
+        // "1010" is 0x00, end of block: no value. A longer code: nothing.
+        assert_eq!(t.fast[0b1010 << (LOOK - 4)], OTHER | 4);
+        assert_eq!(t.fast[(1 << LOOK) - 1], OTHER);
+        // Every size there is, from its first number to its last.
+        for size in 1..=10u32 {
+            let e = entry(size as u8, 2, 0, true);
+            for bits in 0..1u64 << size {
+                let mut b = Bits { data: &[], pos: 0, hold: bits << (62 - size), n: 64, pad: 0, marker: None };
+                assert_eq!((b.value(e) as i32, 64 - b.n), (extend(bits as i32, size), 2 + size), "{size} bits: {bits}");
+            }
+        }
         assert!(Table::new(&[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], &[1, 2, 3], true).is_none());
     }
 }

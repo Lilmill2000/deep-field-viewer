@@ -13,12 +13,14 @@
 //!   upright). Grey files are decoded to RGB by zune directly. A baseline
 //!   file with one scan goes through the two-stage decoder first
 //!   (`two_stage.rs`, T16): zune's Huffman decode on the loading thread, the
-//!   rest on every core. A progressive file with subsampled colour is read
-//!   by zune's scan decode, then finished by the two-stage decoder's stage
-//!   two (`two_stage::decode_progressive`): zune's own upsampling put noisy
-//!   pictures up to 46 levels off Python's; once its scans hold every
-//!   component's DC, its DC look (an eighth-size picture) is handed to the
-//!   load as a coarse look (PHASE4_DESIGN 6.7). Any other file, or one these
+//!   rest on every core, or both on this thread when there is one worker. A
+//!   progressive file that is whole is read by `progressive.rs`, all its
+//!   scans together (P6-N3a); once every component's DC is there, its DC look
+//!   (an eighth-size picture) is handed to the
+//!   load as a coarse look (PHASE4_DESIGN 6.7). A damaged one with subsampled
+//!   colour is read by zune's scan decode, then finished by the two-stage
+//!   decoder's stage two (`two_stage::decode_progressive`): zune's own
+//!   upsampling put noisy pictures up to 46 levels off Python's. Any other file, or one these
 //!   do not take or find damaged, is decoded by zune alone, as before. All
 //!   are `JPEG via zune-jpeg`.
 //! - **Damage** (zune draws missing or broken data grey without an error, so
@@ -26,7 +28,8 @@
 //!   file, stage one's walk of the scan gives the verdict of rule 1 (it
 //!   checks each interval as `jpeg_check` does; decision 21, PHASE4_DESIGN
 //!   6.6) and rule 2's walk starts where the scan's data ends; only a last
-//!   interval that does not end cleanly is left to the check. Otherwise the
+//!   interval that does not end cleanly is left to the check. A progressive
+//!   file read by `progressive.rs` is whole and clean. Otherwise the
 //!   rules run on a pool task while the other decoders decode:
 //!   1. a baseline or extended sequential file whose single scan holds every
 //!      component is walked by `dfv_core`'s Huffman check
@@ -284,11 +287,13 @@ impl WholeJpeg {
         damage_in(&self.data[..], self.scan, self.check)
     }
 
-    /// The two-stage decoder into `out` (`w*h*3` bytes, packed), when there
-    /// are workers for it: Some(how stage one's walk ended) when it took the
+    /// The two-stage decoder into `out` (`w*h*3` bytes, packed), its stages one
+    /// after the other on this thread when there is no other worker or CPU:
+    /// Some(how stage one's walk ended) when it took the
     /// file and `out` holds the picture. It tells `rows` as its bands land;
     /// when it then gives the file up, `rows.again()` comes before another
     /// decoder draws the picture over.
+    #[inline(never)]
     fn decode_two_stages(
         &self,
         out: &mut [u8],
@@ -296,8 +301,14 @@ impl WholeJpeg {
         workers: usize,
         rows: &dyn RowsDone,
     ) -> Result<Option<End>, Error> {
-        if workers <= 1 {
-            return Ok(None);
+        let cpus = crate::budget::usable_cpus();
+        let done = |upto| rows.rows_done(upto as u32);
+        if workers <= 1 || cpus == Some(1) {
+            let end = crate::jpeg::two_stage::decode_on_this_thread(&self.data[..], self.width, self.height, out, cancel, &done)?;
+            if end.is_none() {
+                rows.again();
+            }
+            return Ok(end);
         }
         let end = crate::jpeg::two_stage::decode_into_ended(
             &self.data[..],
@@ -307,7 +318,7 @@ impl WholeJpeg {
             cancel,
             crate::jpeg::two_stage::BAND_H,
             // The ring by the CPUs this process may use (P4-6).
-            crate::jpeg::two_stage::slots_for(crate::budget::usable_cpus()),
+            crate::jpeg::two_stage::slots_for(cpus),
             // Stage two on the load's workers, also on 2 CPUs (PHASE4_DESIGN
             // 5.3, MEASURE, P4-7): in the small-PC profile (2 CPUs, stage one
             // on the loading thread beside them) 2 workers decode photo.jpg in
@@ -315,7 +326,7 @@ impl WholeJpeg {
             // 123.5 / 154.0 (medians of 21, `measure_stage_two_workers`); 3
             // gain nothing more (38.7, 48.9, 120.8).
             workers,
-            &|upto| rows.rows_done(upto as u32),
+            &done,
         )?;
         if end.is_none() {
             rows.again();
@@ -323,10 +334,24 @@ impl WholeJpeg {
         Ok(end)
     }
 
+    /// A whole progressive file into `out`, all its scans read together
+    /// (`progressive.rs`); false for any other. A look at it comes first, and
+    /// its rows are told as they land (`rows.again()` if it is given up then).
+    fn decode_scans(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize, rows: &dyn RowsDone) -> Result<bool, Error> {
+        let workers = if crate::budget::usable_cpus() == Some(1) { 1 } else { workers };
+        let (look, done) = (|c| rows.coarse(c), |upto| rows.rows_done(upto as u32));
+        let taken = crate::jpeg::progressive::decode(&self.data[..], self.width, self.height, out, cancel, workers, &look, &done)?;
+        if !taken {
+            rows.again();
+        }
+        Ok(taken)
+    }
+
     /// The whole file into `out` by the other decoders: a progressive file
     /// with subsampled colour by zune's coefficients and libjpeg's upsampling
     /// (zune's own is up to 46 levels off it), its DC look given to `rows`
     /// first (PHASE4_DESIGN 6.7); anything else by zune alone.
+    #[inline(never)]
     fn decode_rest(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize, rows: &dyn RowsDone) -> Result<(), Error> {
         let look = |c| rows.coarse(c);
         if crate::jpeg::two_stage::decode_progressive_looking(&self.data[..], self.width, self.height, out, cancel, workers, &look)? {
@@ -408,14 +433,24 @@ impl Whole for WholeJpeg {
             ended = self.decode_two_stages(out, cancel, workers, rows)?;
             Ok(())
         })?;
+        // A whole progressive file, its scans side by side (P6-N3a). What this
+        // takes is clean, to its end marker.
+        let mut scans = false;
+        if ended.is_none() {
+            guarded(&mut || {
+                scans = self.decode_scans(out, cancel, workers, rows)?;
+                Ok(())
+            })?;
+        }
         let damaged_found = match ended {
+            _ if scans => false,
             Some(end) => {
                 // (The separate check only when stage one's walk can't settle it.)
                 check && self.damage_from(&end).unwrap_or_else(found)
             }
             None => {
-                // Stage one did not run (progressive, more than one scan, a
-                // file the two stages refuse, one worker): the check runs on
+                // Stage one did not run (a damaged progressive file, more than
+                // one scan, a file the two stages refuse): the check runs on
                 // a pool thread while the other decoders decode on this one
                 // (the loading thread, never a pool task: design §4.5).
                 let mut damaged_found = false;

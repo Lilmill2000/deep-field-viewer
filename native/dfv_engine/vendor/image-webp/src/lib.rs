@@ -1,6 +1,7 @@
 //! Decoding and Encoding of WebP Images
 
-#![forbid(unsafe_code)]
+// DFV CHANGE: was `forbid`; src/dfv/{simd,edges,colour}.rs say why they may.
+#![deny(unsafe_code)]
 #![deny(missing_docs)]
 // Increase recursion limit for the `quick_error!` macro.
 #![recursion_limit = "256"]

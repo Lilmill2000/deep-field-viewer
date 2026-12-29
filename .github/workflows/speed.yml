@@ -142,6 +142,14 @@ jobs:
           mkdir ../program
           for p in dfv_app engine_bench; do cp target/release/$p* ../program/; done
           rm -f ../program/*.d ../program/*.pdb
+      # (Which way of reading a PNG is the quickest on a Mac: docs/PHASE6_DESIGN.md, P6-N3d.)
+      - name: The parts of reading a PNG, for the Macs
+        if: runner.os == 'macOS'
+        working-directory: native
+        run: |
+          cargo test -p dfv_core --lib --release --locked --no-run --message-format json |
+            python3 -c 'import json, sys; print(*[p for p in (json.loads(l).get("executable") for l in sys.stdin if l.startswith("{")) if p])' > made.txt
+          cp "$(cat made.txt)" ../program/core_tests
       # (Homebrew has no packages for Intel Macs any more: the libjpeg-turbo that is linked into DFV, by itself.)
       - name: libjpeg-turbo alone
         if: matrix.os == 'macos-26-intel'
@@ -237,6 +245,11 @@ jobs:
           "$vcpkg" install --classic --triplet arm64-windows-fast --overlay-triplets "$to" --x-install-root "$to/libraries" \
             libjpeg-turbo libpng 'libwebp[cwebp,dwebp]' > "$RUNNER_TEMP/vcpkg.log" 2>&1 ||
             { tail -30 "$RUNNER_TEMP/vcpkg.log"; echo "LEFT OUT the plain libraries for Arm: vcpkg didn't build them all"; }
+      - name: The parts of reading a PNG
+        if: runner.os == 'macOS'
+        run: |
+          chmod +x program/core_tests
+          program/core_tests png_parts_timed --ignored --nocapture
       - name: Measure
         run: |
           chmod -R +x program

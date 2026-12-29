@@ -534,7 +534,7 @@ impl BitStream {
         self.discard_dc(reader, dc_table)?;
 
         while pos < 64 {
-            self.refill(reader)?;
+            self.refill_apart(reader)?; // DFV CHANGE: see there
             symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
             fast_ac = ac_lookup[symbol as usize];
             symbol = ac_table.lookup[symbol as usize];
@@ -599,7 +599,18 @@ impl BitStream {
 
     /// Decode a DC block
     #[allow(clippy::cast_possible_truncation)]
-    #[inline]
+    /// DFV CHANGE: [`Self::refill`] called, not copied in. dfv_engine reads whole
+    /// progressive files itself; here come only damaged ones, for which the copies
+    /// (30 KB of program) bring nothing.
+    #[inline(never)]
+    fn refill_apart<T>(&mut self, reader: &mut ZReader<T>) -> Result<bool, DecodeErrors>
+    where
+        T: ZByteReaderTrait
+    {
+        self.refill(reader)
+    }
+
+    #[inline(never)] // DFV CHANGE: as `refill_apart`
     pub(crate) fn decode_prog_dc_first<T>(
         &mut self, reader: &mut ZReader<T>, dc_table: &HuffmanTable, block: &mut i16,
         dc_prediction: &mut i32
@@ -611,7 +622,7 @@ impl BitStream {
         *block = (*dc_prediction as i16).wrapping_mul(self.successive_low_mask);
         return Ok(());
     }
-    #[inline]
+    #[inline(never)] // DFV CHANGE: as `refill_apart`
     pub(crate) fn decode_prog_dc_refine<T>(
         &mut self, reader: &mut ZReader<T>, block: &mut i16
     ) -> Result<(), DecodeErrors>
@@ -620,7 +631,7 @@ impl BitStream {
     {
         // refinement scan
         if self.bits_left < 1 {
-            self.refill(reader)?;
+            self.refill_apart(reader)?;
             // if we find a marker, it may happens we don't refill.
             // So let's confirm again that refill worked
             if self.bits_left < 1 {
@@ -644,6 +655,7 @@ impl BitStream {
         self.drop_bits(1);
         return k;
     }
+    #[inline(never)] // DFV CHANGE: as `refill_apart`
     pub(crate) fn decode_mcu_ac_first<T>(
         &mut self, reader: &mut ZReader<T>, ac_table: &HuffmanTable, block: &mut [i16; 64]
     ) -> Result<bool, DecodeErrors>
@@ -658,7 +670,7 @@ impl BitStream {
 
         // EOB runs are handled in mcu_prog.rs
         'block: loop {
-            self.refill(reader)?;
+            self.refill_apart(reader)?;
             // Check for marker in the stream
 
             symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
@@ -716,7 +728,7 @@ impl BitStream {
         if self.eob_run == 0 {
             'no_eob: loop {
                 // Decode a coefficient from the bit stream
-                self.refill(reader)?;
+                self.refill_apart(reader)?;
 
                 symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
                 symbol = table.lookup[symbol as usize];
@@ -759,7 +771,7 @@ impl BitStream {
 
                         if *coefficient != 0 {
                             if self.bits_left < 1 {
-                                self.refill(reader)?;
+                                self.refill_apart(reader)?;
                                 if self.bits_left < 1 && self.marker.is_some() {
                                     return Err(DecodeErrors::Format(
                                         "Marker found where not expected in refine bit".to_string()
@@ -806,7 +818,7 @@ impl BitStream {
         if self.eob_run > 0 {
             // only run if block does not consists of purely zeroes
             if &block[1..] != &[0; 63] {
-                self.refill(reader)?;
+                self.refill_apart(reader)?;
 
                 while k <= self.spec_end {
                     let coefficient = &mut block[UN_ZIGZAG[k as usize & 63] & 63];
@@ -824,7 +836,7 @@ impl BitStream {
                     }
                     if self.bits_left < 1 {
                         // refill at the last possible moment
-                        self.refill(reader)?;
+                        self.refill_apart(reader)?;
                     }
                     k += 1;
                 }

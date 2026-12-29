@@ -4,13 +4,12 @@
 use std::ops::Range;
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 
-use image_webp::dfv::{MbInfo, Opacity, OpacitySpot, Parser, Parts, Place, Spot, MB_COEFFS};
+use image_webp::dfv::{Opacity, OpacitySpot, Parser, Parts, Place, Spot};
 
-use super::{cant_read, colours, demux, first_look, lay_on_page, mb_two, on_page, on_the_way, rgb_rows, undecoded};
-use super::{Demuxed, Geo, Lay, Slot, Work};
+use super::{cant_read, colours, demux, first_look, lay_on_page, on_page, on_the_way, undecoded};
+use super::{Alone, Demuxed, Geo, Lay, Slot};
 use crate::error::Error;
 use crate::messages;
-use crate::rare;
 
 /// What a file's headers say.
 pub(crate) struct Still {
@@ -149,34 +148,23 @@ impl Still {
                 if let Some(place) = place {
                     parser.go_to(place);
                 }
-                while ring.len() < 3 {
-                    ring.push(Slot::planes(&g)?);
-                }
-                let mut work = Work::new(&g);
-                let mut mbs = vec![MbInfo::default(); g.mb_w];
-                let mut coeffs = rare::zeroed::<i16>(g.mb_w * MB_COEFFS).map_err(|_| no_memory())?;
+                let mut alone = Alone::new(&g, std::mem::take(ring))?;
                 for r in first / 16..to.div_ceil(16) {
                     while *done < g.mb_h.min(r + 2) {
                         if !going_on() {
                             return Err(Error::cancelled());
                         }
-                        let y = *done;
-                        parser.parse_row(&mut mbs, &mut coeffs).map_err(|_| cant_read())?;
-                        let (cur, prev) = (&ring[y % 3], (y > 0).then(|| &ring[(y - 1) % 3]));
-                        for (x, (mb, coeffs)) in mbs.iter().zip(coeffs.chunks_exact_mut(MB_COEFFS)).enumerate() {
-                            // SAFETY: one thread, rows in order.
-                            unsafe { mb_two(&g, parser.filter, cur, prev, mb, coeffs, &mut work, x, y) };
-                        }
+                        alone.row(&mut parser, &g, *done)?;
                         *done += 1;
                     }
                     if let Some(out) = &mut out {
                         let from = (r * 16 - first) * w * 3;
                         let end = out.len().min(from + 16 * w * 3);
-                        // SAFETY: one thread; rows r - 1 to r + 1 are the ring's.
-                        unsafe { rgb_rows(&g, r, |k| &ring[k % 3], &mut out[from..end], Lay::Page(None)) };
+                        alone.rgb(&g, r, &mut out[from..end], Lay::Page(None));
                     }
                 }
                 *place = Some(parser.place());
+                *ring = alone.ring;
             }
         }
         if let (Some((r, plane)), Some(spot)) = (&self.opacity, &mut walk.opacity) {

@@ -204,6 +204,14 @@ pub fn apply_predictor_transform_9(image_data: &mut [u8], range: Range<usize>, w
     }
 }
 pub fn apply_predictor_transform_10(image_data: &mut [u8], range: Range<usize>, width: usize) {
+    // DFV CHANGE
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    crate::dfv::undo::mean_of_four(image_data, range.start, range.end, width);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    mean_of_four_plain(image_data, range, width);
+}
+#[allow(dead_code)]
+fn mean_of_four_plain(image_data: &mut [u8], range: Range<usize>, width: usize) {
     let (old, current) = image_data[..range.end].split_at_mut(range.start);
     let mut prev: [u8; 4] = old[range.start - 4..][..4].try_into().unwrap();
 
@@ -227,6 +235,14 @@ pub fn apply_predictor_transform_10(image_data: &mut [u8], range: Range<usize>, 
     }
 }
 pub fn apply_predictor_transform_11(image_data: &mut [u8], range: Range<usize>, width: usize) {
+    // DFV CHANGE: it took a third of the time of a whole photo.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    crate::dfv::undo::select(image_data, range.start, range.end, width);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    select_plain(image_data, range, width);
+}
+#[allow(dead_code)]
+fn select_plain(image_data: &mut [u8], range: Range<usize>, width: usize) {
     let (old, current) = image_data[..range.end].split_at_mut(range.start);
     let top = &old[range.start - width * 4..];
 
@@ -377,24 +393,59 @@ pub(crate) fn apply_color_transform(
             .chunks_mut(4 << size_bits)
             .zip(row_tf_data.chunks_exact(4))
         {
-            let red_to_blue = transform[0];
-            let green_to_blue = transform[1];
-            let green_to_red = transform[2];
-
-            for pixel in block.chunks_exact_mut(4) {
-                let green = u32::from(pixel[1]);
-                let mut temp_red = u32::from(pixel[0]);
-                let mut temp_blue = u32::from(pixel[2]);
-
-                temp_red += color_transform_delta(green_to_red as i8, green as i8);
-                temp_blue += color_transform_delta(green_to_blue as i8, green as i8);
-                temp_blue += color_transform_delta(red_to_blue as i8, temp_red as i8);
-
-                pixel[0] = (temp_red & 0xff) as u8;
-                pixel[2] = (temp_blue & 0xff) as u8;
-            }
+            // DFV CHANGE: four pixels at a time, and the rest as before.
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            let block = {
+                let done = crate::dfv::undo::colours(block, transform.try_into().unwrap());
+                &mut block[done..]
+            };
+            colours_plain(block, transform);
         }
     }
+}
+
+fn colours_plain(block: &mut [u8], transform: &[u8]) {
+    let red_to_blue = transform[0];
+    let green_to_blue = transform[1];
+    let green_to_red = transform[2];
+
+    for pixel in block.chunks_exact_mut(4) {
+        let green = u32::from(pixel[1]);
+        let mut temp_red = u32::from(pixel[0]);
+        let mut temp_blue = u32::from(pixel[2]);
+
+        temp_red += color_transform_delta(green_to_red as i8, green as i8);
+        temp_blue += color_transform_delta(green_to_blue as i8, green as i8);
+        temp_blue += color_transform_delta(red_to_blue as i8, temp_red as i8);
+
+        pixel[0] = (temp_red & 0xff) as u8;
+        pixel[2] = (temp_blue & 0xff) as u8;
+    }
+}
+
+/// DFV CHANGE: `dfv::undo` against the plain code, on `cases` random pieces of three rows.
+pub(crate) fn check(cases: usize, mut noise: impl FnMut() -> u64) -> Result<(), String> {
+    for n in 0..cases {
+        let width = 2 + (noise() % 40) as usize;
+        let spread = [256, 8][n % 2];
+        let data: Vec<u8> = (0..width * 12).map(|_| (noise() % spread) as u8).collect();
+        let from = 1 + (noise() % (width as u64 - 1)) as usize;
+        let to = from + (noise() % (width - from + 1) as u64) as usize;
+        let (at, end) = ((width + from) * 4, (width + to) * 4);
+        let (mut a, mut b) = (data.clone(), data.clone());
+        apply_predictor_transform_10(&mut a, at..end, width);
+        mean_of_four_plain(&mut b, at..end, width);
+        apply_predictor_transform_11(&mut a, at + width * 4..end + width * 4, width);
+        select_plain(&mut b, at + width * 4..end + width * 4, width);
+        let by = (noise() as u32).to_le_bytes();
+        let size_bits = 6;
+        apply_color_transform(&mut a, width as u16, 0, size_bits, &by);
+        colours_plain(&mut b, &by);
+        if a != b {
+            return Err(format!("case {n}: {from} to {to} of {width}, by {by:?}"));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn apply_subtract_green_transform(image_data: &mut [u8]) {

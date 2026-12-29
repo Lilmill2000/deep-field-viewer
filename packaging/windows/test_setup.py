@@ -16,6 +16,7 @@ tests_native/test_packages.py can try it on what installer.iss would write, with
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -232,12 +233,25 @@ def installed(app, version):
     print(f"installed: {len(there)} files, {size:,} bytes ({size / 1048576:.1f} MB)")
 
 
+
+def not_ours(new):
+    """Of what is new in the registry, what Windows wrote for an app of its Store that it set up meanwhile
+    (seen on GitHub's windows-2025, 2026-12-28): the classes that hold one of its AppX names, without what names DFV."""
+    of = lambda key: "\\".join(key.split("\\")[:3]) if key.startswith(WATCHED[0] + "\\") else None
+    text = lambda entry: f"{entry[0]}\\{entry[1] or ''}"
+    stores = {of(e[0]) for e in new if re.search(r"\\AppX[a-z0-9]{32}(\\|$)", text(e))} - {None}
+    return {e for e in new if of(e[0]) in stores and not re.search("deep.?field|dfv", text(e), re.I)}
+
+
 def uninstall(app, registry, before, files_before):
     silent(app.parent / "unins000.exe")
     until = time.time() + 60          # (its last part goes on by itself)
     while app.parent.exists() and time.time() < until:
         time.sleep(0.5)
-    left = [f"{k} [{n}]" if n is not None else k for k, n in sorted(registry.everything() - before - SHARED, key=str)]
+    new = registry.everything() - before - SHARED
+    if stores := not_ours(new):
+        print(f"{len(stores)} new entries of an app of Windows' Store are not looked at")
+    left = [f"{k} [{n}]" if n is not None else k for k, n in sorted(new - stores, key=str)]
     must(not left, f"left in the registry: {left[:20]}")
     left = sorted(folders() - files_before)
     must(not left, f"left on the disk: {left[:20]}")

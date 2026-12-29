@@ -1164,12 +1164,22 @@ mod whole {
 mod parallel {
     use super::*;
     use dfv_engine::jpeg::parallel::{decode_rows, locate, locate_part, HOW};
-    use dfv_engine::jpeg::whole::{decode_stored, HOW as WHOLE_HOW};
+    use dfv_engine::jpeg::whole::HOW as WHOLE_HOW;
+    use dfv_engine::jpeg::{two_stage, whole};
     use dfv_engine::messages;
     use dfv_engine::sink::upright_at;
     use dfv_engine::{Budget, ErrorKind, Outcome, Store};
     use std::path::Path;
     use std::sync::atomic::AtomicI32;
+
+    /// The whole file decoded at once, as stored: libjpeg's pixels, by the two
+    /// stages (by zune those they don't take, which have nothing to upsample).
+    fn decode_stored(data: &[u8]) -> Result<(u32, u32, Vec<u8>), dfv_engine::Error> {
+        match two_stage::decode_stored(data, two_stage::BAND_H, two_stage::SLOTS)? {
+            Some(picture) => Ok(picture),
+            None => whole::decode_stored(data),
+        }
+    }
 
     const PLENTY: Budget = Budget { ram: 64 << 30, workers: 8 };
 
@@ -1197,7 +1207,7 @@ mod parallel {
             .collect()
     }
 
-    /// `upright` (the loaded frame) against `stored` (zune's whole-file
+    /// `upright` (the loaded frame) against `stored` (the whole-file
     /// decode as stored): every pixel equal where turning puts it.
     fn equal_turned(name: &str, upright: &[u8], stored: &[u8], turn: u8, sw: u32, sh: u32) {
         let (uw, _) = if turn >= 5 { (sh, sw) } else { (sw, sh) };
@@ -1213,7 +1223,7 @@ mod parallel {
 
     /// Every DRI fixture: `parallel JPEG`, Python's bands (`lcm(seg_h, 128)`,
     /// or 128 with `by_rows`), within 2 levels of Python's pixels, and
-    /// exactly zune's whole-file decode of the same file (turned upright).
+    /// exactly the whole-file decode of the same file (turned upright).
     #[test]
     fn dri_fixtures_read_in_parallel() {
         let dir = fixtures();
@@ -1237,7 +1247,7 @@ mod parallel {
             let (sw, sh, z) = decode_stored(data).unwrap();
             assert_eq!((sw, sh), h.stored_size(), "{name}");
             if h.turn == 1 {
-                assert!(px == z, "{name}: not zune's whole-file decode");
+                assert!(px == z, "{name}: not the whole-file decode");
             } else {
                 equal_turned(name, &px, &z, h.turn, sw, sh);
             }
@@ -1254,7 +1264,7 @@ mod parallel {
     }
 
     /// Runs of rows decoded alone (every unit, runs of 3 units, bands, the
-    /// whole picture; packed and with a wider stride) equal zune's decode of
+    /// whole picture; packed and with a wider stride) equal the decode of
     /// the whole file, byte for byte: the context units give the upsampler
     /// what it has in the whole file (design §5.1 VERIFY; risk table §11).
     #[test]
@@ -1292,6 +1302,32 @@ mod parallel {
         }
         println!("{seen:?}");
         assert!(seen.iter().filter(|s| s.contains(" 420 ")).count() >= 4, "{seen:?}");
+    }
+
+    /// Samplings no fixture has, made by libjpeg's `cjpeg` of noise, with
+    /// restart markers: libjpeg-turbo's pixels to the bit on any number of
+    /// workers (zune's upsampling put the narrow one 30 levels off). And a
+    /// progressive file whose blue difference is the largest: zune can't read
+    /// that layout, and it was refused as damaged until P6-N3a.
+    #[test]
+    fn odd_samplings_are_libjpegs() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("jpeg_streams");
+        for (name, size, how, want) in [
+            ("rst_422.jpg", (45, 70), HOW, "4b49155931d68d5a74fba39903fd40e50ebd136afb737b80ce0a9f4c38f59c53"),
+            ("rst_440.jpg", (45, 70), HOW, "93224e6d252577c01577bb7ab250ac5c117f5f5a71cfa1fd8df6c0175c3fbfa9"),
+            ("rst_420_two.jpg", (45, 150), HOW, "f16978567985706ce20a4cf87bb11f20f1a7b95034ba1399507805f2020ec2a8"),
+            ("rst_420_narrow.jpg", (4, 23), HOW, "733b533be0d9802ac94bebe8ff49674c47b8c33d50df0f9cda43874eaa48dbef"),
+            ("rst_cb_full.jpg", (16, 70), HOW, "7ced57184575d318e6b29c1e00153c6a6452ffa3416f546cc16e8d840e39b7f1"),
+            ("prog_cb_full.jpg", (29, 34), WHOLE_HOW, "b1444acedbeae4074a8158264bf5d2e9159c96b685db708a819f6a7842af7574"),
+        ] {
+            for workers in [1, 2, 8] {
+                let store = Store::open(&dir.join(name), Budget { ram: 64 << 30, workers }).unwrap();
+                let (mut frame, outcome) = store.load_frame().unwrap_or_else(|e| panic!("{name}, {workers} workers: {e}"));
+                assert_eq!((store.header().width, store.header().height), size, "{name}");
+                assert_eq!((outcome.how.as_str(), outcome.warning), (how, None), "{name}, {workers} workers");
+                assert_eq!(sha256(frame.rows()), want, "{name}: not libjpeg's pixels, {workers} workers");
+            }
+        }
     }
 
     /// 40 bytes deleted between restart markers 4 and 5 (`tests/test_png_jpeg_wiring.py:265-275`):

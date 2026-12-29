@@ -140,9 +140,10 @@ unsafe fn ask(feature: c_int) -> c_int {
     unsafe { std::mem::transmute::<*mut c_void, CpuInfo>(own)(feature) }
 }
 
-/// As `clib::hold_simd`: for pictures encoded afterwards. AVX2 is the best
-/// it has, so level 3 needs no hold.
+/// As `clib::hold_simd`: for pictures encoded afterwards, and read ones (by the
+/// vendored crate). AVX2 is the best it has, so level 3 needs no hold.
 pub fn hold_simd(level: i32) {
+    image_webp::dfv::hold_simd(level);
     let ours = match level {
         1 => up_to_sse2 as CpuInfo as *mut c_void,
         2 => up_to_sse41 as CpuInfo as *mut c_void,

@@ -270,6 +270,17 @@ impl<'a> Inflating<'a> {
         true
     }
 
+    /// For the timings: what comes next, and whether anything can.
+    #[cfg(test)]
+    pub fn some(&mut self, out: &mut [u8]) -> Option<usize> {
+        self.go(out)
+    }
+
+    #[cfg(test)]
+    pub fn is_over(&self) -> bool {
+        self.over
+    }
+
     /// Nothing more comes, and the data holds nothing else (as `Inflater::run`).
     pub fn ends(&mut self) -> bool {
         (self.over || self.go(&mut [0]) == Some(0)) && self.data.is_empty()

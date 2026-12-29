@@ -201,6 +201,8 @@ unsafe impl Plain for i16 {}
 unsafe impl Plain for i32 {}
 // SAFETY: 0.
 unsafe impl Plain for u32 {}
+// SAFETY: 0.
+unsafe impl Plain for u64 {}
 // SAFETY: 0.0.
 unsafe impl Plain for f32 {}
 // SAFETY: 0.0.

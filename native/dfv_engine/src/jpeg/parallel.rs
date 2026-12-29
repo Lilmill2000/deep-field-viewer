@@ -6,10 +6,11 @@
 //!
 //! A baseline JPEG with restart markers (every JPEG DFV writes) is cut into
 //! runs of rows that start on a marker; each run becomes a little JPEG of its
-//! own (the file's tables, the run's height, the run's bytes) that zune-jpeg
-//! decodes on a pool thread, straight into the picture when it can. With
-//! subsampled chroma a run is decoded with a neighbouring unit of rows above
-//! and below, so the upsampler sees what it sees in the whole file.
+//! own (the file's tables, the run's height, the run's bytes) that the
+//! two-stage decoder's code reads on a pool thread, straight into the picture
+//! when it can (P6-N3a). With chroma halved in height a run is decoded with a
+//! neighbouring unit of rows above and below, so the upsampler sees what it
+//! sees in the whole file. The pixels are libjpeg's, as of every other JPEG.
 //!
 //! The roads, as in Python:
 //! 1. `locate` finds every restart marker. When they are not where the
@@ -22,9 +23,10 @@
 //!    with `DAMAGED_PART`. With not one run, the whole-file reader's error
 //!    stands.
 //!
-//! dfv_core's Huffman check walks each run's data after it is decoded (zune,
-//! like libjpeg-turbo, draws a damaged run without a word): a bad interval
-//! gives `DAMAGED_PART`.
+//! The walk through a run's data is its check, too. A run that isn't clean, or
+//! is of a kind the two stages don't take, is zune-jpeg's, and dfv_core's
+//! Huffman check walks its data after that (zune, like libjpeg-turbo, draws a
+//! damaged run without a word): a bad interval gives `DAMAGED_PART`.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
@@ -35,7 +37,9 @@ use zune_jpeg::JpegDecoder;
 
 use crate::budget::Budget;
 use crate::error::{Error, ErrorKind};
+use crate::jpeg::huffman;
 use crate::jpeg::segments::JpegPlan;
+use crate::jpeg::two_stage;
 use crate::jpeg::whole::{self, WholeJpeg};
 use crate::mapped::Mapped;
 use crate::messages;
@@ -59,6 +63,9 @@ pub const SCAN_CHUNK: usize = 4 << 20;
 
 /// Bands taller than this are not decoded whole: runs are (imaging.py:1163).
 const BY_ROWS_OVER: u32 = 4096;
+
+/// Bands to a run of rows when one worker does them all.
+const ALONE_BANDS: usize = 4;
 
 fn gcd(a: u32, b: u32) -> u32 {
     if b == 0 {
@@ -379,6 +386,14 @@ pub struct Piece {
     pub i1: usize,
 }
 
+impl Piece {
+    /// The MCUs its scan must hold.
+    fn mcus(&self, plan: &JpegPlan, loc: &Located) -> u64 {
+        let restart = plan.restart as u64;
+        loc.mcus.min(self.i1 as u64 * restart).saturating_sub(self.i0 as u64 * restart)
+    }
+}
+
 /// `_piece`: a complete little JPEG holding rows `y0..y1` (and, with
 /// subsampled chroma, a neighbouring unit above and below).
 pub fn piece(plan: &JpegPlan, loc: &Located, data: &[u8], y0: u32, y1: u32) -> Result<Piece, Error> {
@@ -406,13 +421,24 @@ pub fn piece(plan: &JpegPlan, loc: &Located, data: &[u8], y0: u32, y1: u32) -> R
     Ok(Piece { bytes, top, rows, i0, i1 })
 }
 
+/// Rows `y0..y1` of `p` into `out`, packed, by the two stages' own decoder, whose walk
+/// is the check, too (P6-N3a). False: they aren't clean, or not of a kind it
+/// takes; zune decodes them (again), then.
+fn decode_clean(plan: &JpegPlan, loc: &Located, p: &Piece, y0: u32, y1: u32, out: &mut [u8]) -> Result<bool, Error> {
+    let never = AtomicI32::new(0);
+    let end = two_stage::decode_rows_on_this_thread(&p.bytes, plan.width, p.rows, y0 - p.top..y1 - p.top, out, &never, &|_| {})?;
+    // (The rows below these, if any, are another run's to check.)
+    let ended = |e: &huffman::End| p.top + p.rows > y1 || (e.clean && e.at == p.bytes.len() - 2);
+    Ok(end.is_some_and(|e| ended(&e) && e.mcus == p.mcus(plan, loc) && e.restart == plan.restart as u64))
+}
+
 /// `decode_rows` (jpeg_parallel.py:825-863): decode rows `y0..y1` of the
 /// picture as stored into `out` (rows `stride` bytes apart, `width * 3`
-/// used of each). Straight into `out` when the run holds exactly those rows
-/// and `out` is packed; else into a buffer of its own, then copied.
+/// used of each). Straight into `out` when it is packed (and, for zune, the run
+/// holds exactly those rows); else by a buffer.
 ///
-/// Gives true when dfv_core's check finds the compressed data of these rows
-/// (or of the neighbouring rows decoded with them) damaged; the pixels are
+/// Gives true when the compressed data of these rows (or of the neighbouring
+/// rows decoded with them) is found damaged; the pixels are
 /// there either way. A check that can't read the tables has nothing to say
 /// (false). A zune error is `_damaged`'s (whole.rs), a size other than
 /// `(rows, width)` the "wrong size" Internal error.
@@ -425,11 +451,24 @@ pub fn decode_rows(
     out: &mut [u8],
     stride: usize,
 ) -> Result<bool, Error> {
-    let p = piece(plan, loc, data, y0, y1)?;
     let row = plan.width as usize * 3;
     let n = (y1 - y0) as usize;
     if stride < row || out.len() < (n - 1) * stride + row {
         return Err(Error::internal(format!("{n} rows of {row} bytes, {stride} apart, do not fit in {} bytes", out.len())));
+    }
+    if stride != row {
+        let mut packed = room::filled(n * row)?;
+        let hit = decode_rows(plan, loc, data, y0, y1, &mut packed, row)?;
+        for (to, from) in out.chunks_mut(stride).zip(packed.chunks_exact(row)) {
+            to[..row].copy_from_slice(from);
+        }
+        return Ok(hit);
+    }
+    let out = &mut out[..n * row];
+    let p = piece(plan, loc, data, y0, y1)?;
+    let (restart, mcus) = (plan.restart as u64, p.mcus(plan, loc));
+    if decode_clean(plan, loc, &p, y0, y1, out)? {
+        return Ok(false);
     }
     let mut dec = JpegDecoder::new_with_options(ZCursor::new(&p.bytes[..]), whole::options());
     dec.decode_headers().map_err(|e| whole::damaged(&whole::zune_words(&e)))?;
@@ -437,23 +476,19 @@ pub fn decode_rows(
     if dec.dimensions() != Some((plan.width as usize, p.rows as usize)) || dec.output_buffer_size() != Some(size) {
         return Err(Error::internal(messages::JPEG_RUN_WRONG_SIZE));
     }
-    if p.top == y0 && p.rows == y1 - y0 && stride == row {
-        dec.decode_into(&mut out[..size]).map_err(|e| whole::damaged(&whole::zune_words(&e)))?;
+    if size == out.len() {
+        dec.decode_into(out).map_err(|e| whole::damaged(&whole::zune_words(&e)))?;
     } else {
         let mut px = Vec::new();
         px.try_reserve_exact(size).map_err(|_| Error::memory(messages::NO_MEMORY_TO_READ))?;
         px.resize(size, 0);
         dec.decode_into(&mut px).map_err(|e| whole::damaged(&whole::zune_words(&e)))?;
         let skip = (y0 - p.top) as usize;
-        for i in 0..n {
-            out[i * stride..i * stride + row].copy_from_slice(&px[(skip + i) * row..(skip + i + 1) * row]);
-        }
+        out.copy_from_slice(&px[skip * row..(skip + n) * row]);
     }
     if !crate::jpeg::damage_check() {
         return Ok(false);
     }
-    let restart = plan.restart as u64;
-    let mcus = loc.mcus.min(p.i1 as u64 * restart).saturating_sub(p.i0 as u64 * restart);
     let body = &p.bytes[plan.head.len()..p.bytes.len() - 2];
     // An Err (tables the check can't read): nothing to say.
     Ok(matches!(dfv_core::api::jpeg_check(&plan.head, body, restart as usize, mcus), Ok(k) if k > 0))
@@ -590,18 +625,41 @@ fn decode_all(store: &Store, p: &ParallelJpeg, loc: &Located, sink: &dyn RowSink
     if p.turn == 1 && !p.by_rows {
         // A task a band: bands start on restart markers.
         let tasks = sh.div_ceil(band_h) as usize;
-        let band = |b: usize| {
-            let y0 = b as u32 * band_h;
-            fill(sink, y0, sh.min(y0 + band_h))?;
-            status.mark_band(b);
+        // One worker: the rows around a run are read twice, so runs of more bands (the
+        // first alone, to be seen soon) cost less (P6-N3a).
+        let each = if workers == 1 && plan.context && !status.spread() { ALONE_BANDS } else { 1 };
+        let runs = 1 + (tasks - 1).div_ceil(each);
+        let run = |t: usize| {
+            let bands = if t == 0 { 0..1 } else { (t - 1) * each + 1..(t * each + 1).min(tasks) };
+            let rows_of = |b: usize| (b as u32 * band_h, sh.min((b as u32 + 1) * band_h));
+            let (y0, y1) = (rows_of(bands.start).0, rows_of(bands.end - 1).1);
+            let together = if each > 1 { sink.direct(y0, y1) } else { None };
+            if let Some(rows) = together {
+                debug_assert_eq!(rows.stride, row, "a sink's own rows are packed");
+                if !decode_clean(plan, loc, &piece(plan, loc, data, y0, y1)?, y0, y1, rows.data)? {
+                    for (b, out) in bands.clone().zip(rows.data.chunks_mut(band_h as usize * row)) {
+                        let (y0, y1) = rows_of(b);
+                        if decode_rows(plan, loc, data, y0, y1, out, row)? {
+                            damaged.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+                bands.for_each(|b| status.mark_band(b));
+                return Ok(());
+            }
+            for b in bands {
+                let (y0, y1) = rows_of(b);
+                fill(sink, y0, y1)?;
+                status.mark_band(b);
+            }
             Ok(())
         };
         if status.spread() {
             // A big picture: its intervals in the spread order, a coarse
             // whole first (PHASE4_DESIGN 8.1).
-            run_tasks_in(&spread_order(tasks), workers, cancel, band)?;
+            run_tasks_in(&spread_order(runs), workers, cancel, run)?;
         } else {
-            run_tasks(tasks, workers, cancel, band)?;
+            run_tasks(runs, workers, cancel, run)?;
         }
     } else if p.turn == 1 {
         status.no_spread();
@@ -913,8 +971,8 @@ mod tests {
             let sure = (good - plan.seg_h as usize) * row;
             let d = px[..sure].iter().zip(&rgb[..sure]).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
             assert!(d <= 2, "{d} levels off");
-            // And as zune decodes those rows of the whole file.
-            let (_, _, z) = whole::decode_stored(&full).unwrap();
+            // And as the two stages decode those rows of the whole file.
+            let (_, _, z) = two_stage::decode_stored(&full, 64, 8).unwrap().unwrap();
             assert_eq!(&px[..sure], &z[..sure]);
         }
         // Not one run of rows: the whole-file reader's error stands.

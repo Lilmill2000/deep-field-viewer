@@ -257,7 +257,7 @@ crate = "image-webp"
 words = ["from *libwebp*"]
 part = "libwebp, by Google"
 licence = "BSD-3-Clause"
-say = "How it mixes pictures by their alpha and turns YUV into RGB are after its anim_decode.c and yuv.h."
+say = "How it mixes pictures by their alpha and turns YUV into RGB are after its anim_decode.c and yuv.h; the reader of lossy pictures (src/dfv.rs, src/dfv/) is after its src/dec and src/dsp."
 texts = ["libwebp.txt"]
 
 [[looked_at]]

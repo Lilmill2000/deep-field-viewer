@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub mod huffman;
 pub mod parallel;
+pub mod progressive;
 pub mod rare;
 pub mod segments;
 mod tail;

@@ -201,6 +201,13 @@ fn cpus(cores: usize, left: usize) -> usize {
     if left > 1 { (cores / left).max(1) } else { 0 }
 }
 
+/// The threads a picture is opened with at least, that has `cpus` cores (as `cpus` says). One, where
+/// each core has a picture of its own: a second would only take turns with the first. (The pixels are
+/// the same with any number since P6-N3a.) Else two, as a single `convert` has.
+fn at_least(cpus: usize) -> usize {
+    if cpus == 1 { 1 } else { 2 }
+}
+
 /// What converting the picture of `f` as `c` says takes, on `cores` cores
 /// or, when only `left` pictures are left, more of them than it is worth.
 /// `many`: it is one of several. Measured from 1 to 45 megapixels on 1 to 28
@@ -216,9 +223,9 @@ fn needs(c: &Convert, f: &Facts, cores: usize, left: usize, many: bool) -> Needs
     // (Its encoder's work is on the pool, which all share.)
     let count = if f.spreads { count } else { 1 };
     let threads = worth.max(cores / left.max(1));
-    // (It is opened with two threads at least. A task of a TIFF holds a whole
+    // (It is opened with `at_least` so many threads. A task of a TIFF holds a whole
     // strip or tile, however much larger than the task's own rows that is.)
-    let opened = threads.max(2);
+    let opened = threads.max(at_least(cpus(cores, left)));
     let png = if f.png { (png_decode_work(opened) as u64).min(raw * 12 / 5) } else { 0 };
     let decoder = f.decoder + png + f.scratch * (opened as u64).min(f.tasks as u64);
     // Another picture made of it, and what the encoder takes.
@@ -510,7 +517,7 @@ impl Job<'_> {
         let left = self.order.len() - self.ended.load(Ordering::Relaxed);
         let takes = |f: &Facts| needs(self.each, f, self.cores, left, self.order.len() > 1);
         let cpus = cpus(self.cores, left);
-        let (store, wants) = match stopping(self.stop, || Store::look_how(&p.path, Budget { ram, workers: 2 }, How { cpus, at: goal.at, ..cmd_convert::opening(&c) })) {
+        let (store, wants) = match stopping(self.stop, || Store::look_how(&p.path, Budget { ram, workers: at_least(cpus) }, How { cpus, at: goal.at, ..cmd_convert::opening(&c) })) {
             Ok(Look::Opened(store)) => {
                 let wants = takes(&Facts::of(&store));
                 (Some(*store), wants)
@@ -536,7 +543,7 @@ impl Job<'_> {
         let Opened { store, wants, cpus } = opened;
         let mut c = self.convert(&goal);
         let Goal { place, i, to, tried, page, at } = goal;
-        let mut opened = store.filter(|_| wants.threads <= 2);
+        let mut opened = store.filter(|_| wants.threads <= at_least(cpus));
         let mut share = wants.share;
         if opened.is_none() {
             // (It is opened, and may be decoded, before the engine knows what it is.)
@@ -549,9 +556,7 @@ impl Job<'_> {
             }
             c.testing.ram = Some(pass.memory);
             c.testing.workers = Some(wants.saved_on);
-            // (One worker alone decodes some JPEGs a little differently, and no
-            // single `convert` has fewer than two.)
-            let budget = Budget { ram: pass.memory, workers: wants.threads.max(2) };
+            let budget = Budget { ram: pass.memory, workers: wants.threads.max(at_least(cpus)) };
             let many = OneOfMany { part: part.into(), folder_tried: tried, beside: pass.beside, cpus, at, stop: self.stop };
             let done = convert(&c, budget, opened.take(), Some(many), None, &mut Trace::unread());
             if done.saved.is_none() && done.exit != EXIT_CANCELLED && self.short() {

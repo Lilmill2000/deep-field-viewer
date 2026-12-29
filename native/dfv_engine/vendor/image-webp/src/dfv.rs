@@ -11,30 +11,43 @@
 //!   partition whose data runs out marks the frame unreadable, as libwebp's
 //!   `VP8DecodeMB` and `VP8ParseIntraModeRow` do. The second-order (WHT)
 //!   transform runs here, as in libwebp; the 4x4 inverse DCTs do not.
-//! - **Stage two**, [`Recon`] and [`FilterWin`]: one macroblock at a time,
-//!   intra prediction from unfiltered neighbours and the inverse DCT
-//!   (libwebp's `ReconstructRow`, src/dec/frame_dec.c, and its predictors and
-//!   transforms, src/dsp/dec.c), then the loop filter (`DoFilter` and the
-//!   filters of src/dsp/dec.c) on a small window the caller fills from its
-//!   rows and copies back; and [`rgb_row`], the "fancy" (bilinear) chroma
+//!   Most coefficients are read by `tokens`, a faster reader of the same decisions.
+//! - **Stage two**, [`Recon`]: one macroblock at a time, intra prediction from
+//!   unfiltered neighbours and the inverse DCT (libwebp's `ReconstructRow`,
+//!   src/dec/frame_dec.c, and its predictors and transforms, src/dsp/dec.c),
+//!   then the loop filter (`DoFilter` and the filters of src/dsp/dec.c) on its
+//!   way into the caller's rows; and [`rgb_row`], the "fancy" (bilinear) chroma
 //!   upsampling and YUV to RGB of this crate (`lossy/yuv.rs`, libwebp's).
-//!   The loop filter runs on all 16 positions of an edge at once in 16-bit
-//!   lanes, branch-free, which the compiler turns into SSE2 (libwebp's
-//!   `dec_sse2.c` does the same by hand); the per-pixel C port stays as its
-//!   reference ([`checks::lane_filters`] compares the two).
+//!
+//! Stage two has two forms: by the vector instructions of x86-64 and 64-bit Arm (`recon`,
+//! `edges`, `colour`; P6-N3b), and plain code after libwebp's C, for other processors, for
+//! coefficients that no picture has (`MbInfo::wide`), and as the reference that
+//! [`checks`] compares the first with.
 //!
 //! VP8 defines reconstruction exactly, so the pixels are the crate's own
 //! whole-frame decode's (`reference_rgb`, kept for the engine's tests) and
-//! libwebp's. Everything here is safe code; the engine shares the rows
-//! between its threads. [`checks`] holds the tests that need this crate's
-//! internals (the engine's tests run them: the crate's own test set needs
-//! the dev-dependencies the vendored manifest drops).
+//! libwebp's. Unsafe code is there for vector instructions and the engine's rows only (and
+//! in `tokens::now`, which does nothing); the engine shares the rows between its threads. [`checks`]
+//! holds the tests that need this crate's internals (the engine's tests run them: the
+//! crate's own test set needs the dev-dependencies the vendored manifest drops).
 
 #![allow(missing_docs)]
 
 use std::io::Cursor;
 
+mod colour;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod edges;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod recon;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod simd;
+mod tokens;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) mod undo;
+
 pub use crate::lossless::{Parts, Spot};
+pub use colour::drop_fourth;
 use crate::decoder::DecodingError;
 use crate::extended::FilteringMethod;
 use crate::lossless::LosslessDecoder;
@@ -198,6 +211,11 @@ pub struct MbInfo {
     pub f_ilevel: u8,
     pub f_inner: bool,
     pub hev_thresh: u8,
+    /// A coefficient of 2048 or more, which no picture needs: its transforms overflow 16 bits.
+    pub wide: bool,
+    /// Which of the four quantisers, and whether there are no coefficients.
+    segment: u8,
+    skip: bool,
 }
 
 /// Coefficients a macroblock holds (24 blocks of 16).
@@ -222,31 +240,42 @@ struct FInfo {
     hev: u8,
 }
 
-/// Stage one: the frame header, then the macroblock rows in order.
+/// Stage one: the frame header, then the macroblock rows in order (`parse_row`), or each of
+/// its two halves by itself: a row's modes are read before its coefficients.
 pub struct Parser<'a> {
-    br: BoolReader<'a>,
-    parts: Vec<BoolReader<'a>>,
     pub width: u16,
     pub height: u16,
     pub mb_w: usize,
     pub mb_h: usize,
     pub filter: Filter,
+    pub modes: Modes<'a>,
+    pub tokens: Tokens<'a>,
+}
+
+/// The first partition: how each macroblock is predicted.
+pub struct Modes<'a> {
+    br: BoolReader<'a>,
     update_map: bool,
     seg_probs: [u8; 3],
     use_skip: bool,
     skip_p: u8,
-    proba: Box<Proba>,
-    dqm: [Quant; 4],
-    fstrengths: [[FInfo; 2]; 4],
-    /// The 4x4 modes along the bottom of the row above (4 a macroblock).
+    /// The 4x4 modes along the bottom of the row above (4 a macroblock), and to the left.
     intra_t: Vec<u8>,
     intra_l: [u8; 4],
-    /// libwebp's `VP8MB` of the row above: (`nz_`, `nz_dc_`).
+}
+
+/// The other partitions: the coefficients.
+pub struct Tokens<'a> {
+    parts: Vec<BoolReader<'a>>,
+    filter: Filter,
+    proba: Box<Proba>,
+    places: Box<tokens::Places>,
+    parse: tokens::Parse,
+    dqm: [Quant; 4],
+    fstrengths: [[FInfo; 2]; 4],
+    /// libwebp's `VP8MB` of the row above: (`nz_`, `nz_dc_`), and to the left.
     nz_top: Vec<(u8, u8)>,
     nz_left: (u8, u8),
-    /// The row's segments and skip flags, from the first pass over it.
-    row_seg: Vec<u8>,
-    row_skip: Vec<bool>,
     mb_y: usize,
 }
 
@@ -477,44 +506,41 @@ impl<'a> Parser<'a> {
         let mb_w = usize::from(width).div_ceil(16);
         let mb_h = usize::from(height).div_ceil(16);
         Ok(Parser {
-            br,
-            parts,
             width,
             height,
             mb_w,
             mb_h,
             filter,
-            update_map,
-            seg_probs,
-            use_skip,
-            skip_p,
-            proba,
-            dqm,
-            fstrengths,
-            intra_t: vec![0; 4 * mb_w],
-            intra_l: [0; 4],
-            nz_top: vec![(0, 0); mb_w],
-            nz_left: (0, 0),
-            row_seg: vec![0; mb_w],
-            row_skip: vec![false; mb_w],
-            mb_y: 0,
+            modes: Modes { br, update_map, seg_probs, use_skip, skip_p, intra_t: vec![0; 4 * mb_w], intra_l: [0; 4] },
+            tokens: Tokens {
+                parts,
+                filter,
+                places: tokens::places(&proba),
+                parse: tokens::parser(),
+                proba,
+                dqm,
+                fstrengths,
+                nz_top: vec![(0, 0); mb_w],
+                nz_left: (0, 0),
+                mb_y: 0,
+            },
         })
     }
 
     /// How far it has come: all that its next rows need of those before.
     pub fn place(&self) -> Place {
         let at = |r: &BoolReader| (r.value, r.range, r.bits, r.pos, r.eof);
-        let readers = std::iter::once(&self.br).chain(&self.parts).map(at).collect();
-        Place { readers, intra_t: self.intra_t.clone(), nz_top: self.nz_top.clone(), mb_y: self.mb_y }
+        let readers = std::iter::once(&self.modes.br).chain(&self.tokens.parts).map(at).collect();
+        Place { readers, intra_t: self.modes.intra_t.clone(), nz_top: self.tokens.nz_top.clone(), mb_y: self.tokens.mb_y }
     }
 
     /// Go on from a place that another parser of the same data stood at.
     pub fn go_to(&mut self, to: &Place) {
-        for (r, &at) in std::iter::once(&mut self.br).chain(&mut self.parts).zip(&to.readers) {
+        for (r, &at) in std::iter::once(&mut self.modes.br).chain(&mut self.tokens.parts).zip(&to.readers) {
             (r.value, r.range, r.bits, r.pos, r.eof) = at;
         }
-        (self.intra_t, self.nz_top) = (to.intra_t.clone(), to.nz_top.clone());
-        self.mb_y = to.mb_y;
+        (self.modes.intra_t, self.tokens.nz_top) = (to.intra_t.clone(), to.nz_top.clone());
+        self.tokens.mb_y = to.mb_y;
     }
 
     /// The next macroblock row (libwebp's `ParseFrame` for one row): its
@@ -523,52 +549,74 @@ impl<'a> Parser<'a> {
     /// a block whose `nz` code is 0 is left as it was. An error when a
     /// partition's data runs out (the frame can't be decoded).
     pub fn parse_row(&mut self, mbs: &mut [MbInfo], coeffs: &mut [i16]) -> Result<(), Vp8Error> {
-        let mb_w = self.mb_w;
-        assert!(mbs.len() >= mb_w && coeffs.len() >= mb_w * MB_COEFFS);
-        for (x, mb) in mbs[..mb_w].iter_mut().enumerate() {
+        let mbs = &mut mbs[..self.mb_w];
+        self.modes.row(mbs)?;
+        for (x, (mb, dst)) in mbs.iter_mut().zip(coeffs.as_chunks_mut().0).enumerate() {
+            self.tokens.mb(x, mb, dst)?;
+        }
+        Ok(())
+    }
+}
+
+impl Tokens<'_> {
+    /// Macroblock `x` of the next row (they come in order): its coefficients into `dst`, and
+    /// what they say into `mb`, which has its modes. Else as `Parser::parse_row`.
+    #[inline]
+    pub fn mb(&mut self, x: usize, mb: &mut MbInfo, dst: &mut [i16; MB_COEFFS]) -> Result<(), Vp8Error> {
+        if x == 0 {
+            // VP8InitScanline.
+            self.nz_left = (0, 0);
+        }
+        let p = self.mb_y & (self.parts.len() - 1);
+        let token_br = &mut self.parts[p];
+        let segment = usize::from(mb.segment);
+        let top = &mut self.nz_top[x];
+        let left = &mut self.nz_left;
+        let skip = if !mb.skip {
+            let q = &self.dqm[segment];
+            (mb.nz_y, mb.nz_uv, mb.wide) = if tokens::may(token_br) {
+                (self.parse)(token_br, &self.places, q, mb.is_i4x4, top, left, dst)
+            } else {
+                let (nz_y, nz_uv) = parse_residuals(token_br, &self.proba, q, mb.is_i4x4, top, left, dst);
+                (nz_y, nz_uv, dst.iter().any(|c| c.unsigned_abs() >= 2048))
+            };
+            mb.nz_y | mb.nz_uv == 0
+        } else {
+            left.0 = 0;
+            top.0 = 0;
+            if !mb.is_i4x4 {
+                left.1 = 0;
+                top.1 = 0;
+            }
+            true
+        };
+        if self.filter != Filter::None {
+            let f = self.fstrengths[segment][usize::from(mb.is_i4x4)];
+            mb.f_limit = f.limit;
+            mb.f_ilevel = f.ilevel;
+            mb.hev_thresh = f.hev;
+            mb.f_inner = f.inner || !skip;
+        }
+        if token_br.eof {
+            return Err(Vp8Error("Premature end-of-file encountered."));
+        }
+        if x + 1 == self.nz_top.len() {
+            self.mb_y += 1;
+        }
+        Ok(())
+    }
+}
+
+impl Modes<'_> {
+    /// The next macroblock row's modes. (`mb_w` of them.)
+    pub fn row(&mut self, mbs: &mut [MbInfo]) -> Result<(), Vp8Error> {
+        self.intra_l = [0; 4];
+        for (x, mb) in mbs.iter_mut().enumerate() {
             self.intra_mode(x, mb);
         }
         if self.br.eof {
             return Err(Vp8Error("Premature end-of-partition0 encountered."));
         }
-        let p = self.mb_y & (self.parts.len() - 1);
-        let token_br = &mut self.parts[p];
-        for (x, (mb, dst)) in mbs[..mb_w].iter_mut().zip(coeffs.chunks_exact_mut(MB_COEFFS)).enumerate() {
-            let segment = usize::from(self.row_seg[x]);
-            let top = &mut self.nz_top[x];
-            let left = &mut self.nz_left;
-            let skip = if !self.row_skip[x] {
-                let q = &self.dqm[segment];
-                let (nz_y, nz_uv) = parse_residuals(token_br, &self.proba, q, mb.is_i4x4, top, left, dst.try_into().unwrap());
-                mb.nz_y = nz_y;
-                mb.nz_uv = nz_uv;
-                nz_y | nz_uv == 0
-            } else {
-                left.0 = 0;
-                top.0 = 0;
-                if !mb.is_i4x4 {
-                    left.1 = 0;
-                    top.1 = 0;
-                }
-                mb.nz_y = 0;
-                mb.nz_uv = 0;
-                true
-            };
-            if self.filter != Filter::None {
-                let f = self.fstrengths[segment][usize::from(mb.is_i4x4)];
-                mb.f_limit = f.limit;
-                mb.f_ilevel = f.ilevel;
-                mb.hev_thresh = f.hev;
-                mb.f_inner = f.inner || !skip;
-            }
-            if token_br.eof {
-                return Err(Vp8Error("Premature end-of-file encountered."));
-            }
-        }
-        // VP8InitScanline.
-        self.nz_left = (0, 0);
-        self.intra_l = [0; 4];
-        self.mb_y += 1;
         Ok(())
     }
 
@@ -584,9 +632,8 @@ impl<'a> Parser<'a> {
         } else {
             0
         };
-        self.row_seg[x] = segment;
-        self.row_skip[x] = self.use_skip && br.get_bit(self.skip_p);
-        *mb = MbInfo::default();
+        let skip = self.use_skip && br.get_bit(self.skip_p);
+        *mb = MbInfo { segment, skip, ..MbInfo::default() };
         mb.is_i4x4 = !br.get_bit(145);
         let top = &mut self.intra_t[4 * x..4 * x + 4];
         let left = &mut self.intra_l;
@@ -729,7 +776,7 @@ fn nz_code_bits(nz_coeffs: u32, nz: usize, dc_nz: bool) -> u32 {
 }
 
 /// libwebp's `TransformWHT_C`.
-fn transform_wht(input: &[i16; 16], out: &mut [i16; MB_COEFFS]) {
+fn transform_wht(input: &[i16; 16], out: &mut [[i16; 16]]) {
     let mut tmp = [0i32; 16];
     for i in 0..4 {
         let a0 = i32::from(input[i]) + i32::from(input[12 + i]);
@@ -747,11 +794,11 @@ fn transform_wht(input: &[i16; 16], out: &mut [i16; MB_COEFFS]) {
         let a1 = tmp[1 + i * 4] + tmp[2 + i * 4];
         let a2 = tmp[1 + i * 4] - tmp[2 + i * 4];
         let a3 = dc - tmp[3 + i * 4];
-        let o = 64 * i;
-        out[o] = ((a0 + a1) >> 3) as i16;
-        out[o + 16] = ((a3 + a2) >> 3) as i16;
-        out[o + 32] = ((a0 - a1) >> 3) as i16;
-        out[o + 48] = ((a3 - a2) >> 3) as i16;
+        let o = 4 * i;
+        out[o][0] = ((a0 + a1) >> 3) as i16;
+        out[o + 1][0] = ((a3 + a2) >> 3) as i16;
+        out[o + 2][0] = ((a0 - a1) >> 3) as i16;
+        out[o + 3][0] = ((a3 - a2) >> 3) as i16;
     }
 }
 
@@ -773,7 +820,7 @@ fn parse_residuals(
         top.1 = v;
         left.1 = v;
         if nz > 1 {
-            transform_wht(&dc, dst);
+            transform_wht(&dc, dst.as_chunks_mut().0);
         } else {
             let dc0 = ((i32::from(dc[0]) + 3) >> 3) as i16;
             for i in 0..16 {
@@ -1217,6 +1264,18 @@ impl Recon {
     /// coefficients are zeroed as they are used. `above`: None in the top row.
     pub fn mb(&mut self, mb_x: usize, mb_y: usize, info: &MbInfo, coeffs: &mut [i16], above: Option<Above>) {
         let coeffs: &mut [i16; MB_COEFFS] = coeffs.try_into().unwrap();
+        self.beside(mb_x, above.as_ref());
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if !info.wide {
+            recon::mb(&mut self.ws, self.mb_w, mb_x, mb_y, info, coeffs, above.as_ref());
+            return;
+        }
+        self.mb_plain(mb_x, mb_y, info, coeffs, above);
+    }
+
+    /// The samples left of and above macroblock `mb_x`.
+    #[inline(always)]
+    fn beside(&mut self, mb_x: usize, above: Option<&Above>) {
         let ws = &mut self.ws;
         if mb_x > 0 {
             // Rotate in the left samples (and the top-left one).
@@ -1231,11 +1290,16 @@ impl Recon {
                 ws.copy_within(r + 4..r + 8, r - 4);
             }
         }
-        if let Some(a) = &above {
+        if let Some(a) = above {
             ws[Y_OFF - BPS..Y_OFF - BPS + 16].copy_from_slice(&a.y[..16]);
             ws[U_OFF - BPS..U_OFF - BPS + 8].copy_from_slice(&a.u[..8]);
             ws[V_OFF - BPS..V_OFF - BPS + 8].copy_from_slice(&a.v[..8]);
         }
+    }
+
+    /// `mb` as libwebp's C does it, when `beside` is done.
+    fn mb_plain(&mut self, mb_x: usize, mb_y: usize, info: &MbInfo, coeffs: &mut [i16; MB_COEFFS], above: Option<Above>) {
+        let ws = &mut self.ws;
         let mut bits = info.nz_y;
         if info.is_i4x4 {
             let tr = Y_OFF - BPS + 16;
@@ -1299,6 +1363,86 @@ impl Recon {
     pub fn uv_rows(&self, j: usize) -> (&[u8], &[u8]) {
         (&self.ws[U_OFF + j * BPS..U_OFF + j * BPS + 8], &self.ws[V_OFF + j * BPS..V_OFF + j * BPS + 8])
     }
+
+    /// The macroblock through the loop filter, into the caller's rows. `above`: the
+    /// one above it there, of no meaning if `mb_y` is 0.
+    ///
+    /// # Safety
+    /// At `to` are 16 rows of 16 pixels, and 8 of 8 twice, with 4 more to their left if `mb_x` > 0;
+    /// at `above`, if `mb_y` > 0, as many. Of these the macroblock and the 4 columns left of it, and
+    /// of the one above the last 4 rows, are nobody else's meanwhile.
+    #[allow(unsafe_code)]
+    #[inline]
+    pub unsafe fn finish(&self, info: &MbInfo, filter: Filter, mb_x: usize, mb_y: usize, to: Pixels, above: Pixels) {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        unsafe {
+            edges::finish(&self.ws, info, filter, mb_x, mb_y, to, above)
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        unsafe {
+            self.finish_plain(info, filter, mb_x, mb_y, to, above)
+        }
+    }
+
+    /// `finish` a pixel at a time, by `filter_mb` on a window.
+    ///
+    /// # Safety
+    /// As `finish`.
+    #[allow(unsafe_code, dead_code)]
+    unsafe fn finish_plain(&self, info: &MbInfo, filter: Filter, mb_x: usize, mb_y: usize, to: Pixels, above: Pixels) {
+        // Each plane: its rows and columns, the window and where it begins in it, the bytes from row to row.
+        let mut w = FilterWin::default();
+        let (left, up) = (if mb_x > 0 { 4 } else { 0 }, if mb_y > 0 { 4 } else { 0 });
+        for (p, n, off) in [(0, 16, Y_OFF), (1, 8, U_OFF), (2, 8, V_OFF)] {
+            let (at, to, above, stride, above_stride) = plane(p, &to, &above);
+            let (win, ws) = w.plane(p);
+            // SAFETY: inside of what the caller gives.
+            unsafe {
+                for j in 0..n {
+                    let row = &mut win[at + j * ws - 4..][..4 + n];
+                    std::ptr::copy_nonoverlapping(to.add(j * stride).wrapping_sub(left), row[4 - left..].as_mut_ptr(), left);
+                    row[4..].copy_from_slice(&self.ws[off + j * BPS..][..n]);
+                }
+                for j in 0..up {
+                    std::ptr::copy_nonoverlapping(above.add((n - 4 + j) * above_stride), win[at - (4 - j) * ws..][..n].as_mut_ptr(), n);
+                }
+            }
+        }
+        filter_mb(&mut w, info, mb_x, mb_y, filter);
+        for (p, n) in [(0, 16), (1, 8), (2, 8)] {
+            let (at, to, above, stride, above_stride) = plane(p, &to, &above);
+            let (win, ws) = w.plane(p);
+            // SAFETY: as above.
+            unsafe {
+                for j in 0..n {
+                    std::ptr::copy_nonoverlapping(win[at + j * ws - left..][..left + n].as_ptr(), to.add(j * stride).wrapping_sub(left), left + n);
+                }
+                for j in 0..up {
+                    std::ptr::copy_nonoverlapping(win[at - (4 - j) * ws..][..n].as_ptr(), above.add((n - 4 + j) * above_stride), n);
+                }
+            }
+        }
+    }
+}
+
+/// Plane `p`: where the macroblock begins in its window, its pixels, those above, and from row to row.
+#[allow(dead_code)]
+fn plane(p: usize, to: &Pixels, above: &Pixels) -> (usize, *mut u8, *mut u8, usize, usize) {
+    match p {
+        0 => (FY_AT, to.y, above.y, to.y_stride, above.y_stride),
+        1 => (FUV_AT, to.u, above.u, to.uv_stride, above.uv_stride),
+        _ => (FUV_AT, to.v, above.v, to.uv_stride, above.uv_stride),
+    }
+}
+
+/// Where the caller keeps a macroblock's pixels: its first ones, and the bytes from row to row.
+#[derive(Clone, Copy)]
+pub struct Pixels {
+    pub y: *mut u8,
+    pub u: *mut u8,
+    pub v: *mut u8,
+    pub y_stride: usize,
+    pub uv_stride: usize,
 }
 
 // -----------------------------------------------------------------------------
@@ -1306,22 +1450,19 @@ impl Recon {
 // on a window around one macroblock.
 
 /// Stride of the filter window's luma (20 columns used).
-pub const FY_STRIDE: usize = 32;
+const FY_STRIDE: usize = 32;
 /// Stride of its U and V (12 columns used).
-pub const FUV_STRIDE: usize = 16;
+const FUV_STRIDE: usize = 16;
 /// Where the macroblock starts in the window: 4 rows and 4 columns in.
 const FY_AT: usize = 4 * FY_STRIDE + 4;
 const FUV_AT: usize = 4 * FUV_STRIDE + 4;
 
 /// The pixels the loop filter of one macroblock reads and writes: its own
-/// 16x16 (8x8), the 4 columns to its left and the 4 rows above it. The
-/// caller fills it, runs [`filter_mb`], and copies back what it changed:
-/// the macroblock and the 3 columns to its left (`mb_x > 0`) and the 3
-/// rows above it (`mb_y > 0`).
-pub struct FilterWin {
-    pub y: [u8; 20 * FY_STRIDE],
-    pub u: [u8; 12 * FUV_STRIDE],
-    pub v: [u8; 12 * FUV_STRIDE],
+/// 16x16 (8x8), the 4 columns to its left and the 4 rows above it.
+struct FilterWin {
+    y: [u8; 20 * FY_STRIDE],
+    u: [u8; 12 * FUV_STRIDE],
+    v: [u8; 12 * FUV_STRIDE],
 }
 
 impl Default for FilterWin {
@@ -1331,28 +1472,12 @@ impl Default for FilterWin {
 }
 
 impl FilterWin {
-    /// Row `r` of the luma window (`r` 0..20: 4 rows above the macroblock
-    /// first), columns -4..16 of the macroblock.
-    pub fn y_row(&mut self, r: usize) -> &mut [u8] {
-        &mut self.y[r * FY_STRIDE..r * FY_STRIDE + 20]
-    }
-
-    /// Row `r` (0..12) of the U or V window, columns -4..8.
-    pub fn uv_row(&mut self, r: usize) -> (&mut [u8], &mut [u8]) {
-        (&mut self.u[r * FUV_STRIDE..r * FUV_STRIDE + 12], &mut self.v[r * FUV_STRIDE..r * FUV_STRIDE + 12])
-    }
-
-    /// The reconstructed macroblock into the window.
-    pub fn put(&mut self, r: &Recon) {
-        for j in 0..16 {
-            let at = FY_AT + j * FY_STRIDE;
-            self.y[at..at + 16].copy_from_slice(r.y_row(j));
-        }
-        for j in 0..8 {
-            let at = FUV_AT + j * FUV_STRIDE;
-            let (u, v) = r.uv_rows(j);
-            self.u[at..at + 8].copy_from_slice(u);
-            self.v[at..at + 8].copy_from_slice(v);
+    /// Plane `p` and the bytes from row to row.
+    fn plane(&mut self, p: usize) -> (&mut [u8], usize) {
+        match p {
+            0 => (&mut self.y, FY_STRIDE),
+            1 => (&mut self.u, FUV_STRIDE),
+            _ => (&mut self.v, FUV_STRIDE),
         }
     }
 }
@@ -1487,327 +1612,9 @@ fn filter_loop24(p: &mut [u8], mut i: usize, hs: usize, vs: usize, size: usize, 
     }
 }
 
-// The same filters on every position along an edge at once ("lanes": the
-// 16 pixels of a luma edge, or the 8 of U beside the 8 of V), branch-free,
-// so that the compiler vectorises them (plain SSE2 suffices: 16-bit lanes).
-// Each position along an edge is filtered on its own, so the result is the
-// scalar code's, position by position.
-
-/// 16 lanes of 16-bit values, with element-wise operations written so that
-/// the compiler's SLP vectoriser turns each into a pair of SSE2 operations.
-#[derive(Clone, Copy)]
-struct V([i16; 16]);
-
-impl V {
-    #[inline(always)]
-    fn splat(v: i16) -> V {
-        V([v; 16])
-    }
-    #[inline(always)]
-    fn zip(self, o: V, f: impl Fn(i16, i16) -> i16) -> V {
-        let mut r = [0i16; 16];
-        for i in 0..16 {
-            r[i] = f(self.0[i], o.0[i]);
-        }
-        V(r)
-    }
-    #[inline(always)]
-    fn map(self, f: impl Fn(i16) -> i16) -> V {
-        let mut r = [0i16; 16];
-        for i in 0..16 {
-            r[i] = f(self.0[i]);
-        }
-        V(r)
-    }
-    #[inline(always)]
-    fn add(self, o: V) -> V {
-        self.zip(o, |a, b| a.wrapping_add(b))
-    }
-    #[inline(always)]
-    fn sub(self, o: V) -> V {
-        self.zip(o, |a, b| a.wrapping_sub(b))
-    }
-    #[inline(always)]
-    fn absdiff(self, o: V) -> V {
-        self.zip(o, |a, b| a.wrapping_sub(b).wrapping_abs())
-    }
-    #[inline(always)]
-    fn clamp(self, lo: i16, hi: i16) -> V {
-        self.map(|a| a.max(lo).min(hi))
-    }
-    #[inline(always)]
-    fn shr(self, n: u32) -> V {
-        self.map(|a| a >> n)
-    }
-    #[inline(always)]
-    fn mul(self, k: i16) -> V {
-        self.map(|a| a.wrapping_mul(k))
-    }
-    /// -1 where `self <= t`, else 0.
-    #[inline(always)]
-    fn le(self, t: V) -> V {
-        self.zip(t, |a, b| -i16::from(a <= b))
-    }
-    /// -1 where `self > t`, else 0.
-    #[inline(always)]
-    fn gt(self, t: V) -> V {
-        self.zip(t, |a, b| -i16::from(a > b))
-    }
-    #[inline(always)]
-    fn and(self, o: V) -> V {
-        self.zip(o, |a, b| a & b)
-    }
-    #[inline(always)]
-    fn or(self, o: V) -> V {
-        self.zip(o, |a, b| a | b)
-    }
-    /// `self` where `m` is -1, `other` where it is 0.
-    #[inline(always)]
-    fn select(m: V, a: V, b: V) -> V {
-        m.zip(a, |m, a| m & a).or(m.zip(b, |m, b| !m & b))
-    }
-}
-
-/// p3, p2, p1, p0, q0, q1, q2, q3 across an edge, a lane per position.
-type Lanes = [V; 8];
-
-/// The positions to filter (libwebp's `NeedsFilter2_C`, or `NeedsFilter_C`
-/// when `simple`): -1 lanes.
-#[inline(always)]
-fn needs(l: &Lanes, t2: i16, it: i16, simple: bool) -> V {
-    let [p3, p2, p1, p0, q0, q1, q2, q3] = *l;
-    let edge = p0.absdiff(q0).mul(4).add(p1.absdiff(q1)).le(V::splat(t2));
-    if simple {
-        return edge;
-    }
-    // The largest of the six inner differences, against `it`.
-    let inner = p3
-        .absdiff(p2)
-        .zip(p2.absdiff(p1), i16::max)
-        .zip(p1.absdiff(p0), i16::max)
-        .zip(q3.absdiff(q2), i16::max)
-        .zip(q2.absdiff(q1), i16::max)
-        .zip(q1.absdiff(q0), i16::max)
-        .le(V::splat(it));
-    edge.and(inner)
-}
-
-/// High edge variance (`Hev`): -1 lanes.
-#[inline(always)]
-fn hev_mask(l: &Lanes, hev_t: i16) -> V {
-    l[2].absdiff(l[3]).zip(l[5].absdiff(l[4]), i16::max).gt(V::splat(hev_t))
-}
-
-/// `DoFilter2_C`'s new p0 and q0.
-#[inline(always)]
-fn f2(l: &Lanes) -> (V, V) {
-    let (p1, p0, q0, q1) = (l[2], l[3], l[4], l[5]);
-    let a = q0.sub(p0).mul(3).add(p1.sub(q1).clamp(-128, 127));
-    let a1 = a.add(V::splat(4)).shr(3).clamp(-16, 15);
-    let a2 = a.add(V::splat(3)).shr(3).clamp(-16, 15);
-    (p0.add(a2).clamp(0, 255), q0.sub(a1).clamp(0, 255))
-}
-
-/// `SimpleVFilter16_C` / `SimpleHFilter16_C` on 16 lanes.
-// (Not inlined: inlined into the loads around it, it is left scalar.)
-#[inline(never)]
-fn lanes_simple(l: &mut Lanes, thresh: i16) {
-    let m = needs(l, 2 * thresh + 1, 0, true);
-    let (np0, nq0) = f2(l);
-    l[3] = V::select(m, np0, l[3]);
-    l[4] = V::select(m, nq0, l[4]);
-}
-
-/// `FilterLoop26_C` (a macroblock edge) on 16 lanes.
-// (Not inlined: inlined into the loads around it, it is left scalar.)
-#[inline(never)]
-fn lanes26(l: &mut Lanes, thresh: i16, ithresh: i16, hev_t: i16) {
-    let m = needs(l, 2 * thresh + 1, ithresh, false);
-    let h = hev_mask(l, hev_t);
-    let two = m.and(h);
-    let six = m.and(h.map(|x| !x));
-    let (f2p0, f2q0) = f2(l);
-    let [_, p2, p1, p0, q0, q1, q2, _] = *l;
-    // DoFilter6_C.
-    let a = q0.sub(p0).mul(3).add(p1.sub(q1).clamp(-128, 127)).clamp(-128, 127);
-    let a1 = a.mul(27).add(V::splat(63)).shr(7);
-    let a2 = a.mul(18).add(V::splat(63)).shr(7);
-    let a3 = a.mul(9).add(V::splat(63)).shr(7);
-    l[1] = V::select(six, p2.add(a3).clamp(0, 255), p2);
-    l[2] = V::select(six, p1.add(a2).clamp(0, 255), p1);
-    l[3] = V::select(six, p0.add(a1).clamp(0, 255), V::select(two, f2p0, p0));
-    l[4] = V::select(six, q0.sub(a1).clamp(0, 255), V::select(two, f2q0, q0));
-    l[5] = V::select(six, q1.sub(a2).clamp(0, 255), q1);
-    l[6] = V::select(six, q2.sub(a3).clamp(0, 255), q2);
-}
-
-/// `FilterLoop24_C` (an inner edge) on 16 lanes.
-// (Not inlined: inlined into the loads around it, it is left scalar.)
-#[inline(never)]
-fn lanes24(l: &mut Lanes, thresh: i16, ithresh: i16, hev_t: i16) {
-    let m = needs(l, 2 * thresh + 1, ithresh, false);
-    let h = hev_mask(l, hev_t);
-    let two = m.and(h);
-    let four = m.and(h.map(|x| !x));
-    let (f2p0, f2q0) = f2(l);
-    let [_, _, p1, p0, q0, q1, _, _] = *l;
-    // DoFilter4_C.
-    let a = q0.sub(p0).mul(3);
-    let a1 = a.add(V::splat(4)).shr(3).clamp(-16, 15);
-    let a2 = a.add(V::splat(3)).shr(3).clamp(-16, 15);
-    let a3 = a1.add(V::splat(1)).shr(1);
-    l[2] = V::select(four, p1.add(a3).clamp(0, 255), p1);
-    l[3] = V::select(four, p0.add(a2).clamp(0, 255), V::select(two, f2p0, p0));
-    l[4] = V::select(four, q0.sub(a1).clamp(0, 255), V::select(two, f2q0, q0));
-    l[5] = V::select(four, q1.sub(a3).clamp(0, 255), q1);
-}
-
-/// Which filter an edge gets.
-#[derive(Clone, Copy)]
-enum Edge {
-    Simple,
-    Loop26,
-    Loop24,
-}
-
-#[inline(always)]
-fn run_edge(l: &mut Lanes, e: Edge, thresh: i16, ithresh: i16, hev_t: i16) {
-    match e {
-        Edge::Simple => lanes_simple(l, thresh),
-        Edge::Loop26 => lanes26(l, thresh, ithresh, hev_t),
-        Edge::Loop24 => lanes24(l, thresh, ithresh, hev_t),
-    }
-}
-
-/// A horizontal edge (filtered across rows) of a luma window: row `r` is
-/// the first below the edge, the lanes the macroblock's 16 columns.
-#[inline(always)]
-fn h_edge_y(y: &mut [u8], r: usize, e: Edge, t: i16, it: i16, hev_t: i16) {
-    let mut l: Lanes = [V::splat(0); 8];
-    for (k, lane) in l.iter_mut().enumerate() {
-        let row = &y[(r + k - 4) * FY_STRIDE + 4..][..16];
-        for i in 0..16 {
-            lane.0[i] = i16::from(row[i]);
-        }
-    }
-    run_edge(&mut l, e, t, it, hev_t);
-    for (k, lane) in l.iter().enumerate().take(7).skip(1) {
-        let row = &mut y[(r + k - 4) * FY_STRIDE + 4..][..16];
-        for i in 0..16 {
-            row[i] = lane.0[i] as u8;
-        }
-    }
-}
-
-/// A vertical edge (filtered across columns) of a luma window: column `c`
-/// is the first right of the edge, the lanes the macroblock's 16 rows.
-#[inline(always)]
-fn v_edge_y(y: &mut [u8], c: usize, e: Edge, t: i16, it: i16, hev_t: i16) {
-    let mut l: Lanes = [V::splat(0); 8];
-    for i in 0..16 {
-        let px = &y[(4 + i) * FY_STRIDE + c - 4..][..8];
-        for k in 0..8 {
-            l[k].0[i] = i16::from(px[k]);
-        }
-    }
-    run_edge(&mut l, e, t, it, hev_t);
-    for i in 0..16 {
-        let px = &mut y[(4 + i) * FY_STRIDE + c - 4..][..8];
-        for k in 1..7 {
-            px[k] = l[k].0[i] as u8;
-        }
-    }
-}
-
-/// A horizontal edge of the U and V windows together (U the first 8 lanes).
-#[inline(always)]
-fn h_edge_uv(u: &mut [u8], v: &mut [u8], r: usize, e: Edge, t: i16, it: i16, hev_t: i16) {
-    let mut l: Lanes = [V::splat(0); 8];
-    for (k, lane) in l.iter_mut().enumerate() {
-        let at = (r + k - 4) * FUV_STRIDE + 4;
-        let (ur, vr) = (&u[at..at + 8], &v[at..at + 8]);
-        for i in 0..8 {
-            lane.0[i] = i16::from(ur[i]);
-            lane.0[8 + i] = i16::from(vr[i]);
-        }
-    }
-    run_edge(&mut l, e, t, it, hev_t);
-    for (k, lane) in l.iter().enumerate().take(7).skip(1) {
-        let at = (r + k - 4) * FUV_STRIDE + 4;
-        for i in 0..8 {
-            u[at + i] = lane.0[i] as u8;
-            v[at + i] = lane.0[8 + i] as u8;
-        }
-    }
-}
-
-/// A vertical edge of the U and V windows together.
-#[inline(always)]
-fn v_edge_uv(u: &mut [u8], v: &mut [u8], c: usize, e: Edge, t: i16, it: i16, hev_t: i16) {
-    let mut l: Lanes = [V::splat(0); 8];
-    for i in 0..8 {
-        let at = (4 + i) * FUV_STRIDE + c - 4;
-        let (up, vp) = (&u[at..at + 8], &v[at..at + 8]);
-        for k in 0..8 {
-            l[k].0[i] = i16::from(up[k]);
-            l[k].0[8 + i] = i16::from(vp[k]);
-        }
-    }
-    run_edge(&mut l, e, t, it, hev_t);
-    for i in 0..8 {
-        let at = (4 + i) * FUV_STRIDE + c - 4;
-        for k in 1..7 {
-            u[at + k] = l[k].0[i] as u8;
-            v[at + k] = l[k].0[8 + i] as u8;
-        }
-    }
-}
-
-/// libwebp's `DoFilter` for macroblock (`mb_x`, `mb_y`) on its window: the
-/// left edge, the inner vertical edges, the top edge, the inner horizontal
-/// edges, in that order (the pixels are the scalar code's).
-pub fn filter_mb(w: &mut FilterWin, info: &MbInfo, mb_x: usize, mb_y: usize, filter: Filter) {
-    let limit = i16::from(info.f_limit);
-    if limit == 0 || filter == Filter::None {
-        return;
-    }
-    let (it, hev_t) = (i16::from(info.f_ilevel), i16::from(info.hev_thresh));
-    let (edge, inner) = if filter == Filter::Simple { (Edge::Simple, Edge::Simple) } else { (Edge::Loop26, Edge::Loop24) };
-    let chroma = filter == Filter::Complex;
-    if mb_x > 0 {
-        v_edge_y(&mut w.y, 4, edge, limit + 4, it, hev_t);
-        if chroma {
-            v_edge_uv(&mut w.u, &mut w.v, 4, edge, limit + 4, it, hev_t);
-        }
-    }
-    if info.f_inner {
-        for k in 1..4 {
-            v_edge_y(&mut w.y, 4 + 4 * k, inner, limit, it, hev_t);
-        }
-        if chroma {
-            v_edge_uv(&mut w.u, &mut w.v, 8, inner, limit, it, hev_t);
-        }
-    }
-    if mb_y > 0 {
-        h_edge_y(&mut w.y, 4, edge, limit + 4, it, hev_t);
-        if chroma {
-            h_edge_uv(&mut w.u, &mut w.v, 4, edge, limit + 4, it, hev_t);
-        }
-    }
-    if info.f_inner {
-        for k in 1..4 {
-            h_edge_y(&mut w.y, 4 + 4 * k, inner, limit, it, hev_t);
-        }
-        if chroma {
-            h_edge_uv(&mut w.u, &mut w.v, 8, inner, limit, it, hev_t);
-        }
-    }
-}
-
-
 /// libwebp's `DoFilter` for macroblock (`mb_x`, `mb_y`) on its window, a
-/// pixel at a time as libwebp's C (the reference for [`filter_mb`]).
-fn filter_mb_scalar(w: &mut FilterWin, info: &MbInfo, mb_x: usize, mb_y: usize, filter: Filter) {
+/// pixel at a time as libwebp's C (`edges` does it 16 at a time).
+fn filter_mb(w: &mut FilterWin, info: &MbInfo, mb_x: usize, mb_y: usize, filter: Filter) {
     let limit = i32::from(info.f_limit);
     if limit == 0 || filter == Filter::None {
         return;
@@ -1861,6 +1668,15 @@ fn filter_mb_scalar(w: &mut FilterWin, info: &MbInfo, mb_x: usize, mb_y: usize, 
     }
 }
 
+/// The best instructions that may be used of those x86 processors differ in, as dfv_core
+/// numbers them (1 SSE2, 2 SSE4.1, 3 AVX2).
+static HELD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(3);
+
+/// Hold this module to level 1 or 2; any other: to nothing.
+pub fn hold_simd(level: i32) {
+    HELD.store(if (1..=2).contains(&level) { level } else { 3 }, std::sync::atomic::Ordering::Relaxed);
+}
+
 // -----------------------------------------------------------------------------
 // YUV to RGB: this crate's fancy upsampling (lossy/yuv.rs), a row at a time.
 
@@ -1872,7 +1688,7 @@ pub fn rgb_row(y: &[u8], u1: &[u8], v1: &[u8], u2: Option<&[u8]>, v2: Option<&[u
     row_of::<3>(y, u1, v1, u2, v2, out);
 }
 
-/// As `rgb_row`, for RGBA (`4 * width` bytes): each pixel's fourth byte is left as it is.
+/// As `rgb_row`, for RGBA (`4 * width` bytes): each pixel's fourth byte is of no meaning.
 pub fn rgba_row(y: &[u8], u1: &[u8], v1: &[u8], u2: Option<&[u8]>, v2: Option<&[u8]>, out: &mut [u8]) {
     row_of::<4>(y, u1, v1, u2, v2, out);
 }
@@ -1881,6 +1697,10 @@ pub fn rgba_row(y: &[u8], u1: &[u8], v1: &[u8], u2: Option<&[u8]>, v2: Option<&[
 fn row_of<const BPP: usize>(y: &[u8], u1: &[u8], v1: &[u8], u2: Option<&[u8]>, v2: Option<&[u8]>, out: &mut [u8]) {
     let cw = y.len().div_ceil(2);
     let out = &mut out[..BPP * y.len()];
+    if let Some(block) = colour::block::<BPP>() {
+        colour::row::<BPP>(block, y, [u1, v1, u2.unwrap_or(u1), v2.unwrap_or(v1)], out);
+        return;
+    }
     match (u2, v2) {
         (Some(u2), Some(v2)) => {
             crate::lossy::yuv::fill_row_fancy_with_2_uv_rows::<BPP>(out, y, &u1[..cw], &u2[..cw], &v1[..cw], &v2[..cw])
@@ -2064,16 +1884,18 @@ pub mod checks {
         *seed
     }
 
-    /// The lane filters against the scalar ones on `cases` random windows.
-    pub fn lane_filters(cases: usize) -> Result<(), String> {
+    /// The filters by `edges` against `filter_mb`, on `cases` random macroblocks and what is around them.
+    #[allow(unsafe_code)]
+    pub fn filters(cases: usize) -> Result<(), String> {
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut recon = Recon::new(3);
         for n in 0..cases {
-            let mut w = FilterWin::default();
-            // Smooth-ish windows (so that the filters fire), now and then rough.
+            // Smooth-ish pixels (so that the filters fire), now and then rough.
             let (base, spread) = ((noise(&mut seed) % 256) as i32, [3, 12, 40, 256][n % 4]);
-            for b in w.y.iter_mut().chain(w.u.iter_mut()).chain(w.v.iter_mut()) {
-                *b = (base + (noise(&mut seed) % spread as u64) as i32 - spread / 2).clamp(0, 255) as u8;
-            }
+            let mut pixel = |b: &mut u8| *b = (base + (noise(&mut seed) % spread as u64) as i32 - spread / 2).clamp(0, 255) as u8;
+            // Two rows of three macroblocks; each time the one in the middle below.
+            let (mut y, mut uv) = (vec![0u8; 48 * 32], vec![0u8; 24 * 32]);
+            recon.ws.iter_mut().chain(&mut y).chain(&mut uv).for_each(&mut pixel);
             let info = MbInfo {
                 f_limit: (noise(&mut seed) % 136) as u8,
                 f_ilevel: (noise(&mut seed) % 64) as u8,
@@ -2082,12 +1904,148 @@ pub mod checks {
                 ..MbInfo::default()
             };
             let (mb_x, mb_y) = ((noise(&mut seed) % 2) as usize, (noise(&mut seed) % 2) as usize);
-            for filter in [Filter::Simple, Filter::Complex] {
-                let (mut a, mut b) = (FilterWin { ..w }, FilterWin { ..w });
-                filter_mb(&mut a, &info, mb_x, mb_y, filter);
-                filter_mb_scalar(&mut b, &info, mb_x, mb_y, filter);
-                if a.y != b.y || a.u != b.u || a.v != b.v {
+            for filter in [Filter::None, Filter::Simple, Filter::Complex] {
+                let go = |plain: bool| {
+                    let (mut y, mut uv) = (y.clone(), uv.clone());
+                    let (py, pu) = (y.as_mut_ptr(), uv.as_mut_ptr());
+                    // SAFETY: the places of that macroblock, with one above and beside it.
+                    unsafe {
+                        let at = |r: usize| Pixels { y: py.add(r * 16 * 48 + 16), u: pu.add(r * 8 * 24 + 8), v: pu.add(r * 8 * 24 + 8 + 16 * 24), y_stride: 48, uv_stride: 24 };
+                        if plain {
+                            recon.finish_plain(&info, filter, mb_x, mb_y, at(1), at(0));
+                        } else {
+                            recon.finish(&info, filter, mb_x, mb_y, at(1), at(0));
+                        }
+                    }
+                    (y, uv)
+                };
+                if go(true) != go(false) {
                     return Err(format!("case {n}, {filter:?}, {info:?}, mb ({mb_x}, {mb_y})"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `Recon::mb` against `mb_plain` on `cases` random macroblocks: every way to predict, every kind of block.
+    pub fn blocks(cases: usize) -> Result<(), String> {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let (mut a, mut b) = (Recon::new(3), Recon::new(3));
+        for n in 0..cases {
+            let mut any = |k: u64| (noise(&mut seed) >> 20) % k;
+            let mut info = MbInfo { is_i4x4: any(2) == 0, uv_mode: any(4) as u8, ..MbInfo::default() };
+            for m in &mut info.modes {
+                *m = any(if info.is_i4x4 { 10 } else { 4 }) as u8;
+            }
+            let most = [4, 60, 700, 2047, 32767][any(5) as usize];
+            info.wide = most > 2047;
+            let mut coeffs = [0i16; MB_COEFFS];
+            for (k, block) in coeffs.chunks_exact_mut(16).enumerate() {
+                let kind = any(4) as u32;
+                let many = [0, 1, 3, 16][kind as usize];
+                for c in &mut block[..many] {
+                    *c = (any(2 * most + 1) as i64 - most as i64) as i16;
+                }
+                // (A block said to have none has none.)
+                let kind = if kind == 1 { u32::from(block[0] != 0) } else { kind };
+                if k < 16 {
+                    info.nz_y = info.nz_y << 2 | kind;
+                } else if k < 20 {
+                    info.nz_uv |= kind << (6 - 2 * (k - 16));
+                } else {
+                    info.nz_uv |= kind << (14 - 2 * (k - 20));
+                }
+            }
+            let line: Vec<u8> = (0..36).map(|_| any(256) as u8).collect();
+            let (mb_x, mb_y) = (any(3) as usize, any(2) as usize);
+            if mb_x == 0 {
+                a.begin_row(mb_y);
+                b.begin_row(mb_y);
+            }
+            let above = || (mb_y > 0).then(|| Above { y: &line[..20], u: &line[20..28], v: &line[28..] });
+            let (mut x, mut y) = (coeffs, coeffs);
+            a.mb(mb_x, mb_y, &info, &mut x, above());
+            b.beside(mb_x, above().as_ref());
+            b.mb_plain(mb_x, mb_y, &info, &mut y, above());
+            if a.ws != b.ws || x != y || x != [0; MB_COEFFS] {
+                return Err(format!("case {n}, {info:?}, mb ({mb_x}, {mb_y})"));
+            }
+        }
+        Ok(())
+    }
+
+    /// `tokens::parse` against `parse_residuals`, on `cases` macroblocks out of random bytes.
+    pub fn coefficients(cases: usize) -> Result<(), String> {
+        let mut seed = 0x0f1e_2d3c_4b5a_6978u64;
+        let mut bytes = vec![0u8; tokens::ROOM + 5000];
+        for n in 0..cases {
+            bytes.iter_mut().for_each(|b| *b = noise(&mut seed) as u8);
+            let mut proba: Proba = COEFF_PROBS;
+            let sway = noise(&mut seed) % 3;
+            for p in proba.as_flattened_mut().as_flattened_mut().as_flattened_mut() {
+                match (sway, noise(&mut seed) >> 9 & 7) {
+                    (0, _) | (1, 1..) => {}
+                    (_, 0) => *p = 0,
+                    _ => *p = noise(&mut seed) as u8,
+                }
+            }
+            let (places, parse) = (tokens::places(&proba), tokens::parser());
+            let q = |s: &mut u64| [(noise(s) % 157 + 1) as i32, (noise(s) % 440 + 1) as i32];
+            let q = Quant { y1: q(&mut seed), y2: q(&mut seed), uv: q(&mut seed) };
+            let (mut a, mut b) = (BoolReader::new(&bytes), BoolReader::new(&bytes));
+            let (mut top, mut left) = ([(0, 0); 2], [(0, 0); 2]);
+            for k in 0..8 {
+                if !tokens::may(&a) {
+                    break;
+                }
+                let i4 = noise(&mut seed) >> 7 & 1 == 0;
+                let (mut x, mut y) = ([0; MB_COEFFS], [0; MB_COEFFS]);
+                let (ny, nuv, wide) = parse(&mut a, &places, &q, i4, &mut top[0], &mut left[0], &mut x);
+                let want = parse_residuals(&mut b, &proba, &q, i4, &mut top[1], &mut left[1], &mut y);
+                // (What isn't read yet, and the range.)
+                let stands = |r: &mut BoolReader| (r.clone().get_value(24), r.range, 8 * r.pos as i64 - i64::from(r.bits));
+                if (ny, nuv) != want || x != y || top[0] != top[1] || left[0] != left[1] || stands(&mut a) != stands(&mut b) {
+                    return Err(format!("case {n}, macroblock {k}: {:?}, not {want:?}", (ny, nuv)));
+                }
+                if wide != y.iter().any(|c| c.unsigned_abs() >= 2048) && !y.iter().any(|&c| c == i16::MIN) && !wide {
+                    return Err(format!("case {n}, macroblock {k}: its largest wasn't seen"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The transforms of lossless pictures by `undo` against the crate's.
+    pub fn transforms(cases: usize) -> Result<(), String> {
+        let mut seed = 0x0123_4567_89ab_cdefu64;
+        crate::lossless::check(cases, || noise(&mut seed) >> 8)
+    }
+
+    /// `rgb_row` and `rgba_row` against `lossy/yuv.rs`, at every width up to `most`.
+    pub fn colours(most: usize) -> Result<(), String> {
+        let mut seed = 0x7777_1234_abcd_0001u64;
+        let mut line = |n: usize| -> Vec<u8> {
+            let rough = noise(&mut seed) % 2 == 0;
+            (0..n).map(|_| noise(&mut seed) as u8).map(|b| if rough { b } else { [0, 255][usize::from(b & 1)] }).collect()
+        };
+        for w in 1..=most {
+            let cw = w.div_ceil(2);
+            let (y, c) = (line(w), [line(cw), line(cw), line(cw), line(cw)]);
+            for one in [false, true] {
+                let other = |k: usize| (!one).then_some(&c[k][..]);
+                let (mut a, mut b) = (vec![0u8; 3 * w], vec![0u8; 3 * w]);
+                rgb_row(&y, &c[0], &c[1], other(2), other(3), &mut a);
+                if one {
+                    crate::lossy::yuv::fill_row_fancy_with_1_uv_row::<3>(&mut b, &y, &c[0], &c[1]);
+                } else {
+                    crate::lossy::yuv::fill_row_fancy_with_2_uv_rows::<3>(&mut b, &y, &c[0], &c[2], &c[1], &c[3]);
+                }
+                let mut four = vec![0u8; 4 * w];
+                rgba_row(&y, &c[0], &c[1], other(2), other(3), &mut four);
+                let mut three = vec![0u8; 3 * w];
+                drop_fourth(&four, &mut three);
+                if a != b || three != b || !four.chunks_exact(4).zip(b.chunks_exact(3)).all(|(a, b)| a[..3] == *b) {
+                    return Err(format!("{w} pixels, one row of chroma: {one}"));
                 }
             }
         }

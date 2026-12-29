@@ -7,6 +7,8 @@
 //! inflate.rs); a single "stitcher" walks the stream in order, checks that
 //! each unit starts exactly where the one before it ended (anything else is
 //! thrown away and decoded again the ordinary way), and hands the pieces on.
+//! With no workers the stitcher inflates it all: one thread for the stream,
+//! the calling one for the filters.
 //!
 //! The stitcher, the reader and the workers are tasks on the crate's shared
 //! pool, alive for one call (`with_parallel`); the thread that called into the
@@ -195,7 +197,11 @@ const STARVED: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy)]
 pub struct Tuning {
+    /// Threads that inflate pieces ahead. 0: the stitcher inflates the whole
+    /// stream itself, in order (`Road::Helper`), from a `Store` made `alone`.
     pub workers: usize,
+    /// Units handed to the workers beyond the one the front is at.
+    pub ahead: usize,
     /// Compressed bytes per unit.
     pub seg: usize,
     /// Most inflated bytes one unit may produce before it stops.
@@ -705,8 +711,11 @@ impl Stitcher {
     }
 
     fn run(&mut self) -> Result<(), Error> {
+        if self.sh.tune.workers == 0 {
+            return self.run_front(u64::MAX);
+        }
         let s8 = self.sh.tune.seg as u64 * 8;
-        let ahead = self.sh.tune.workers + self.sh.tune.workers / 2 + 2;
+        let ahead = self.sh.tune.ahead;
         let mut u = 1usize; // the unit expected to continue from the front
         let mut disp = 1usize; // next unit to hand to the workers
         let mut dispatched: VecDeque<bool> = VecDeque::new(); // for units u..disp
@@ -878,7 +887,8 @@ fn guarded(sh: &Arc<Shared>, f: impl FnOnce(Arc<Shared>)) {
 }
 
 /// Inflate the stream of `store` on `tune.workers` pool threads (plus one
-/// that reads the file and one that puts the pieces in order) while `body`,
+/// that reads the file and one that puts the pieces in order; with no workers
+/// one thread does all of that) while `body`,
 /// on the calling thread, takes the inflated pieces. Returns what `body`
 /// returns, and how many units the workers contributed.
 pub fn with_parallel<R>(
@@ -902,7 +912,7 @@ pub fn with_parallel<R>(
         tune,
     });
     // The stitcher, the reader and the workers: one thread each when they can.
-    let result = pool_for(workers + 2).in_place_scope(|scope| {
+    let result = pool_for(if workers == 0 { 1 } else { workers + 2 }).in_place_scope(|scope| {
         // In this order: the pool starts tasks first come, first served, and
         // the stitcher is the one task that can do the whole job by itself
         // (it reads the file until the reader has a thread, and decodes what
@@ -913,7 +923,9 @@ pub fn with_parallel<R>(
         scope.spawn(|_| guarded(&sh, stitcher_main));
         #[cfg(test)]
         tests_hook::between_spawns();
-        scope.spawn(|_| guarded(&sh, |sh| sh.store.read_loop()));
+        if workers > 0 {
+            scope.spawn(|_| guarded(&sh, |sh| sh.store.read_loop()));
+        }
         for _ in 0..workers {
             scope.spawn(|_| guarded(&sh, worker));
         }

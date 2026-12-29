@@ -74,10 +74,10 @@ pub const STAGE_TWO_ROWS: usize = 1024;
 /// 66.4 / 59.9 ms, 0.486 / 0.314 s, 169 / 99 MB; screenshot.png 31.5 / 30.7 ms,
 /// 76 / 17 MB peak private; carina.png 127.5 / 121.1 ms (233 MB: 15
 /// threads against 16). 8 MiB kept more memory (123 and 126 MB) for no time;
-/// 32 MiB (2 threads) loaded photo8.png at 75.8 ms. dfv_core's own rule of
-/// serial decoding below 128 MiB (`par_min_for`, P4-14) stays for PCs below
-/// 4 CPUs only: on 32 it loaded photo8.png at 91.7 ms and photo16.png at
-/// 104.5.
+/// 32 MiB (2 threads) loaded photo8.png at 75.8 ms. dfv_core chooses among
+/// these threads (`road_for`, P4-14, P6-N3d): one is enough for a file that
+/// compresses well, and on 2 CPUs for all below 128 MiB; on 32 that rule loaded
+/// photo8.png at 91.7 ms and photo16.png at 104.5.
 pub const PNG_BYTES: u64 = 16 << 20;
 /// Threads a PNG of more than one thread starts with (`png_threads`): one
 /// thread below `PNG_BYTES` of output, then at least this many, then one per

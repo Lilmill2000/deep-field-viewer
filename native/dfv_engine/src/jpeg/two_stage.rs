@@ -10,9 +10,12 @@
 //!   two holds stage one back rather than growing memory. zune-jpeg (the
 //!   vendored copy's `dfv` module) reads the frame's layout and quantisation
 //!   tables.
-//! - **Stage two**, a pool task per band: dequantise, IDCT (zune's vendored
-//!   libjpeg `islow`), upsample the colour, convert to RGB (zune's vendored
-//!   libjpeg `ycc_rgb_convert`), straight into the band's rows of `out`.
+//! - **Stage two**, a pool task per band: dequantise, IDCT (libjpeg's
+//!   `islow`), upsample the colour, convert to RGB (`ycc_rgb_convert`),
+//!   straight into the band's rows of `out`. The arithmetic is the vendored
+//!   copy's `dfv_rows` module, with SSE2, AVX2 or NEON (P6-N3a).
+//! - **On one thread** ([`decode_on_this_thread`], P6-N3a): the two stages of
+//!   an MCU row after each other, so that nothing leaves the processor's cache.
 //!
 //! **Upsampling is libjpeg-turbo's**, not zune's: `h2v1`, `h1v2` and `h2v2`
 //! "fancy" upsampling (jdsample.c) with libjpeg's rounding and its edges
@@ -29,7 +32,8 @@
 //! marker), is left to zune's own decode, which draws it as before: the
 //! caller gets `Ok(false)` and the frame is decoded again by zune.
 //!
-//! **Progressive files with subsampled colour** ([`decode_progressive`]):
+//! **Progressive files** are `progressive.rs`'s; damaged ones with subsampled
+//! colour come here ([`decode_progressive`]):
 //! zune reads the scans (its coefficients, as its own decode has them), and
 //! stage two finishes them, so their upsampling is libjpeg's too.
 
@@ -39,7 +43,8 @@ use std::sync::{Condvar, Mutex, RwLock, RwLockWriteGuard};
 
 use zune_core::bytestream::ZCursor;
 use zune_core::colorspace::ColorSpace;
-use zune_jpeg::dfv::{idct, ycbcr_to_rgb16, CoeffLayout, CoeffRows};
+use zune_jpeg::dfv::{CoeffLayout, CoeffRows};
+use zune_jpeg::dfv_rows::{Rows, Steps};
 use zune_jpeg::JpegDecoder;
 
 use crate::error::Error;
@@ -103,32 +108,34 @@ enum Up {
 }
 
 /// A component as the stages see it.
-#[derive(Clone, Debug)]
-struct Comp {
+#[derive(Clone)]
+pub(super) struct Comp {
     /// Sampling factors.
-    v: usize,
-    qt: [i32; 64],
+    pub v: usize,
+    steps: Steps,
     /// Blocks in a row of blocks (`h * mcu_x`).
-    blocks: usize,
+    pub blocks: usize,
     /// Samples in a decoded row: `blocks * 8`, padding included.
     plane_w: usize,
     /// libjpeg's `downsampled_width` and `downsampled_height`: the real ones.
-    dw: usize,
-    dh: usize,
+    pub dw: usize,
+    pub dh: usize,
     up: Up,
     /// Where it starts in an MCU row of a slot, and its length there.
-    off: usize,
+    pub off: usize,
     len: usize,
 }
 
 /// The frame as the two stages split it.
-#[derive(Clone, Debug)]
-struct Geometry {
-    width: usize,
-    height: usize,
-    mcu_y: usize,
-    v_max: usize,
-    comps: Vec<Comp>,
+#[derive(Clone)]
+pub(super) struct Geometry {
+    pub width: usize,
+    pub height: usize,
+    pub mcu_y: usize,
+    pub v_max: usize,
+    pub comps: Vec<Comp>,
+    /// Stage two's arithmetic, for this CPU.
+    rows: Rows,
     grey: bool,
     /// Three components that are R, G and B already (no conversion; only
     /// `decode_alone` sets it).
@@ -136,20 +143,20 @@ struct Geometry {
     /// Four components (`Inked`), the first three of which are YCbCr.
     ycck: bool,
     /// Coefficients in one MCU row, all components.
-    mcu_len: usize,
+    pub mcu_len: usize,
     /// Rows per band (a multiple of the MCU height), MCU rows per band, bands.
-    band_h: usize,
-    mpb: usize,
-    bands: usize,
+    pub band_h: usize,
+    pub mpb: usize,
+    pub bands: usize,
     /// Some component is upsampled vertically: a band's task reads the
     /// bands next to it.
-    vertical: bool,
+    pub vertical: bool,
 }
 
 impl Geometry {
     /// None for a layout this decoder does not take, or a band height that
     /// is not a whole number of MCU rows.
-    fn new(l: &CoeffLayout, band_h: usize) -> Option<Geometry> {
+    pub fn new(l: &CoeffLayout, band_h: usize) -> Option<Geometry> {
         let grey = match (l.colorspace, l.components.len()) {
             (ColorSpace::Luma, 1) => true,
             (ColorSpace::YCbCr, 3) => false,
@@ -181,7 +188,7 @@ impl Geometry {
             let len = l.row_len(c);
             comps.push(Comp {
                 v: k.v,
-                qt: k.qt,
+                steps: Steps::new(&k.qt),
                 blocks: k.h * l.mcu_x,
                 plane_w: k.h * l.mcu_x * 8,
                 dw,
@@ -199,6 +206,7 @@ impl Geometry {
             mcu_y: l.mcu_y,
             v_max: l.v_max,
             comps,
+            rows: Rows::new(),
             grey,
             rgb: false,
             ycck: l.colorspace == ColorSpace::YCCK,
@@ -236,7 +244,7 @@ impl Geometry {
     }
 
     /// The bands whose tasks read band `j`'s slot.
-    fn readers(&self, j: usize) -> std::ops::Range<usize> {
+    pub fn readers(&self, j: usize) -> std::ops::Range<usize> {
         if self.vertical {
             j.saturating_sub(1)..(j + 2).min(self.bands)
         } else {
@@ -246,7 +254,7 @@ impl Geometry {
 
     /// The component rows picture rows `y0..y1` need of component `c` (its
     /// upsampling context included), clamped to the real ones.
-    fn rows_needed(&self, y0: usize, y1: usize, c: &Comp) -> (usize, usize) {
+    pub fn rows_needed(&self, y0: usize, y1: usize, c: &Comp) -> (usize, usize) {
         if c.v == self.v_max {
             (y0, y1.min(c.dh))
         } else {
@@ -358,18 +366,7 @@ pub fn decode_into_ended(
     workers: usize,
     rows_done: &(dyn Fn(usize) + Sync),
 ) -> Result<Option<huffman::End>, Error> {
-    let mut dec = JpegDecoder::new_with_options(ZCursor::new(data), crate::jpeg::whole::options());
-    let Ok(Some(layout)) = dec.dfv_coefficient_layout() else {
-        return Ok(None);
-    };
-    if (layout.width, layout.height) != (width as usize, height as usize) || out.len() != layout.width * layout.height * 3
-    {
-        return Ok(None);
-    }
-    let Some(g) = Geometry::new(&layout, band_h) else {
-        return Ok(None);
-    };
-    let Some(scan) = parse_scan(data) else {
+    let Some((layout, g, scan)) = taken(data, width, height, out.len(), Some(band_h)) else {
         return Ok(None);
     };
     if slots < 3 {
@@ -520,6 +517,93 @@ pub fn decode_into_ended(
     Ok(stage_one.ok().filter(|_| p.left.iter().all(|&n| n == 0)))
 }
 
+/// What both stages go by, for a file this decoder takes. `band_h`: None for an
+/// MCU row to a band.
+fn taken(data: &[u8], width: u32, height: u32, room: usize, band_h: Option<usize>) -> Option<(CoeffLayout, Geometry, huffman::Scan)> {
+    let mut dec = JpegDecoder::new_with_options(ZCursor::new(data), crate::jpeg::whole::options());
+    let layout = dec.dfv_coefficient_layout().ok()??;
+    if (layout.width, layout.height) != (width as usize, height as usize) || room != layout.width * layout.height * 3 {
+        return None;
+    }
+    let g = Geometry::new(&layout, band_h.unwrap_or(8 * layout.v_max))?;
+    Some((layout, g, parse_scan(data)?))
+}
+
+/// Rows of the picture that [`decode_on_this_thread`] has done before it tells so.
+const TOLD_ROWS: usize = 64;
+
+/// [`decode_into_ended`] without another thread (P6-N3a): both stages of an MCU
+/// row, then of the next, so that the coefficients and samples stay in the
+/// processor's cache. The pixels, and what is refused, are the same.
+pub fn decode_on_this_thread(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    out: &mut [u8],
+    cancel: &AtomicI32,
+    rows_done: &dyn Fn(usize),
+) -> Result<Option<huffman::End>, Error> {
+    decode_rows_on_this_thread(data, width, height, 0..height, out, cancel, rows_done)
+}
+
+/// [`decode_on_this_thread`] for the picture's rows `rows` alone, which start
+/// at an MCU row and end at one, or at the picture's end: `out` holds those.
+/// The rows above them are read, but only the MCU row next to them is made into
+/// samples (halved colours lean on it); below them no more than one MCU row is
+/// read. So what is given says how the scan ended only if `rows` go to its end;
+/// if not, that the data was good so far.
+pub fn decode_rows_on_this_thread(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    rows: std::ops::Range<u32>,
+    out: &mut [u8],
+    cancel: &AtomicI32,
+    rows_done: &dyn Fn(usize),
+) -> Result<Option<huffman::End>, Error> {
+    let (from, to) = (rows.start as usize, rows.end as usize);
+    let Some((layout, g, scan)) = taken(data, width, height, width as usize * height as usize * 3, None) else {
+        return Ok(None);
+    };
+    if from >= to || to > g.height || from % g.band_h != 0 || (to % g.band_h != 0 && to != g.height) || out.len() != (to - from) * g.width * 3 {
+        return Err(Error::internal("rows of a JPEG that aren't whole MCU rows"));
+    }
+    let mut coefficients = filled(g.mcu_len)?;
+    let mut rolling = Rolling::new(&g)?;
+    rolling.given = from;
+    let (mut walk, mut told, mut end) = (huffman::Walk::new(&scan), from, None);
+    for row in 0..g.mcu_y {
+        if cancel.load(Ordering::Relaxed) != 0 {
+            return Err(Error::cancelled());
+        }
+        let mut rows = Few { g: &g, first: row, data: &mut coefficients };
+        match huffman::decode_rows(data, &scan, &layout, &mut walk, row..row + 1, &mut rows) {
+            Ok(e) => end = Some(e),
+            Err(_) => return Ok(None),
+        }
+        if (row + 2) * g.band_h <= from {
+            rolling.put += 1;
+            continue;
+        }
+        let ready = rolling.put(&g, &|ci, r| {
+            let c = &g.comps[ci];
+            &coefficients[c.off + r * c.blocks * 64..][..c.blocks * 64]
+        });
+        let ready = ready.min(to);
+        if ready > rolling.given {
+            rolling.give(&g, ready, &mut out[(rolling.given - from) * g.width * 3..(ready - from) * g.width * 3]);
+        }
+        if ready >= told + TOLD_ROWS || ready == to {
+            told = ready;
+            rows_done(ready);
+        }
+        if ready == to {
+            break;
+        }
+    }
+    Ok(end)
+}
+
 /// Decode `data` (a small JPEG: a TIFF's strip or tile) with the two
 /// stages' own code, one after the other on the calling thread: every MCU
 /// row's coefficients into one slot, then stage two over the whole picture.
@@ -646,8 +730,11 @@ pub fn decode_progressive_looking(
     let mut dec = JpegDecoder::new_with_options(ZCursor::new(data), crate::jpeg::whole::options());
     let mut dc_in = |l: &CoeffLayout, planes: &[Vec<i16>; 4]| {
         if (l.width, l.height) == (width as usize, height as usize) && cancel.load(Ordering::Relaxed) == 0 {
-            if let Some(c) = dc_look(l, planes) {
-                look(c);
+            let held = |(c, k): (usize, &zune_jpeg::dfv::CoeffComponent)| planes[c].len() >= k.h * l.mcu_x * k.v * l.mcu_y * 64;
+            if l.components.iter().enumerate().all(held) {
+                if let Some(c) = dc_look(l, &|c, i| planes[c][i * 64]) {
+                    look(c);
+                }
             }
         }
     };
@@ -730,11 +817,9 @@ pub fn decode_progressive_looking(
 /// 1 x 1 IDCT (`(dc * q0 + 4 + 1024) >> 3`, as stage two's DC-only blocks),
 /// the colour taken from the chroma block that covers the luma block (no
 /// smoothing: it is a coarse look), and converted as stage two converts.
-/// `planes`: per component, `v * mcu_y` rows of `h * mcu_x` blocks of 64
-/// coefficients, as [`zune_jpeg::JpegDecoder::dfv_progressive_coefficients`]
-/// gives them. None for any other layout.
-pub fn dc_look(layout: &CoeffLayout, planes: &[Vec<i16>; 4]) -> Option<crate::store::Coarse> {
-    let l = layout;
+/// `dc(c, i)`: component `c`'s DC of its block `i`, of `v * mcu_y` rows of
+/// `h * mcu_x` blocks. None for any other layout.
+pub(super) fn dc_look(l: &CoeffLayout, dc: &dyn Fn(usize, usize) -> i16) -> Option<crate::store::Coarse> {
     if l.components.len() != 3 || l.colorspace != ColorSpace::YCbCr || l.width == 0 || l.height == 0 {
         return None;
     }
@@ -743,33 +828,22 @@ pub fn dc_look(layout: &CoeffLayout, planes: &[Vec<i16>; 4]) -> Option<crate::st
     }
     let s = crate::store::Coarse::SCALE as usize;
     let (ew, eh) = (l.width.div_ceil(s), l.height.div_ceil(s));
-    // Per component: blocks in a row, block rows, sampling, DC's step.
-    let mut comps = Vec::with_capacity(3);
-    for (c, k) in l.components.iter().enumerate() {
-        let (blocks, rows) = (k.h * l.mcu_x, k.v * l.mcu_y);
-        if k.h == 0 || k.v == 0 || planes[c].len() < blocks * rows * 64 {
-            return None;
-        }
-        // The last pixel's block must be there (a frame wider than its MCUs is no frame).
-        if (ew - 1) * k.h / l.h_max >= blocks || (eh - 1) * k.v / l.v_max >= rows {
-            return None;
-        }
-        comps.push((blocks, k.h, k.v, k.qt[0]));
+    // The last pixel's block must be there (a frame wider than its MCUs is no frame).
+    if l.components.iter().any(|k| k.h == 0 || (ew - 1) * k.h / l.h_max >= k.h * l.mcu_x || (eh - 1) * k.v / l.v_max >= k.v * l.mcu_y) {
+        return None;
     }
-    let dc = |c: usize, x: usize, y: usize| -> i16 {
-        let (blocks, h, v, q0) = comps[c];
-        let (bx, by) = (x * h / l.h_max, y * v / l.v_max);
-        let d = i32::from(planes[c][(by * blocks + bx) * 64]).wrapping_mul(q0);
-        ((d.wrapping_add(4).wrapping_add(1024)) >> 3).clamp(0, 255) as i16
-    };
-    let convert = ycbcr_to_rgb16();
     let mut rgb = filled(ew * eh * 3).ok()?;
-    let (mut yy, mut cb, mut cr) = (vec![0i16; ew], vec![0i16; ew], vec![0i16; ew]);
-    for (y, line) in rgb.chunks_exact_mut(ew * 3).enumerate() {
-        for x in 0..ew {
-            (yy[x], cb[x], cr[x]) = (dc(0, x, y), dc(1, x, y), dc(2, x, y));
+    let mut lines = [0; 3].map(|_| vec![0u8; ew]);
+    let rows = Rows::new();
+    for (y, out) in rgb.chunks_exact_mut(ew * 3).enumerate() {
+        for ((c, k), line) in l.components.iter().enumerate().zip(&mut lines) {
+            let row = y * k.v / l.v_max * k.h * l.mcu_x;
+            for (x, px) in line.iter_mut().enumerate() {
+                let d = i32::from(dc(c, row + x * k.h / l.h_max)).wrapping_mul(k.qt[0]);
+                *px = (d.wrapping_add(4 + 1024) >> 3).clamp(0, 255) as u8;
+            }
         }
-        to_rgb(convert, &yy, &cb, &cr, ew, line);
+        rows.rgb(&lines[0], &lines[1], &lines[2], out);
     }
     Some(crate::store::Coarse { width: ew as u32, height: eh as u32, rgb })
 }
@@ -867,10 +941,9 @@ impl CoeffRows for Feed<'_> {
 /// of the largest picture or piece it had ever decoded (a whole 4096-row
 /// TIFF strip's, about 100 MB) for the life of the process.
 #[derive(Default)]
-struct Scratch {
-    planes: [Vec<i16>; 4],
-    rows: [Vec<i16>; 4],
-    sums: Vec<i32>,
+pub(super) struct Scratch {
+    planes: [Vec<u8>; 4],
+    rows: [Vec<u8>; 4],
 }
 
 /// Stage two for unit `u`: its rows of the picture into `out`.
@@ -912,7 +985,7 @@ fn band(g: &Geometry, ring: &[RwLock<Slot>], u: Unit, out: &mut [u8], s: &mut Sc
 /// upsample and convert. `block_row(c, r)`: component `c`'s block row `r`
 /// (`blocks * 64` coefficients), for every row the band needs. Four components
 /// come as four samples a pixel, as libjpeg gives CMYK.
-fn stage_two<'a>(
+pub(super) fn stage_two<'a>(
     g: &Geometry,
     y0: usize,
     y1: usize,
@@ -920,136 +993,169 @@ fn stage_two<'a>(
     s: &mut Scratch,
     block_row: &dyn Fn(usize, usize) -> &'a [i16],
 ) -> Result<(), Error> {
-    let idct = idct();
-    let convert = ycbcr_to_rgb16();
-    {
-        // Dequantise and IDCT every block row the band needs, component by component.
-        let mut first = [0usize; 4];
-        for (ci, c) in g.comps.iter().enumerate() {
-            let (r0, r1) = g.rows_needed(y0, y1, c);
-            let (br0, br1) = (r0 / 8, r1.div_ceil(8));
-            first[ci] = br0 * 8;
-            let plane = &mut s.planes[ci];
-            let len = (br1 - br0) * 8 * c.plane_w;
-            crate::room::more(plane, len.saturating_sub(plane.len()))?;
-            plane.resize(len, 0);
-            let mut tmp = [0i32; 64];
-            for br in br0..br1 {
-                let row = block_row(ci, br);
-                let dst = &mut plane[(br - br0) * 8 * c.plane_w..];
-                for bx in 0..c.blocks {
-                    let blk: &[i16; 64] = row[bx * 64..bx * 64 + 64].try_into().unwrap();
-                    let at = bx * 8;
-                    if blk[1..].iter().fold(0, |a, &x| a | x) == 0 {
-                        // DC only: libjpeg's IDCT gives one value (zune's 1x1 shortcut).
-                        let dc = i32::from(blk[0]).wrapping_mul(c.qt[0]);
-                        let v = ((dc.wrapping_add(4).wrapping_add(1024)) >> 3).clamp(0, 255) as i16;
-                        for r in 0..8 {
-                            dst[r * c.plane_w + at..r * c.plane_w + at + 8].fill(v);
-                        }
+    // Dequantise and IDCT every block row the band needs, component by component.
+    let mut first = [0usize; 4];
+    for (ci, c) in g.comps.iter().enumerate() {
+        let (r0, r1) = g.rows_needed(y0, y1, c);
+        let (br0, br1) = (r0 / 8, r1.div_ceil(8));
+        first[ci] = br0 * 8;
+        let plane = &mut s.planes[ci];
+        let len = (br1 - br0) * 8 * c.plane_w;
+        crate::room::more(plane, len.saturating_sub(plane.len()))?;
+        plane.resize(len, 0);
+        for (br, rows) in (br0..br1).zip(plane.chunks_exact_mut(8 * c.plane_w)) {
+            g.rows.idct(block_row(ci, br), &c.steps, rows, c.plane_w);
+        }
+    }
+    to_pixels(g, y0, y1, first, s, out);
+    Ok(())
+}
+
+/// Picture rows `y0..y1` from the components' samples in `s.planes`, the first
+/// row of which is their row `first`.
+fn to_pixels(g: &Geometry, y0: usize, y1: usize, first: [usize; 4], s: &mut Scratch, out: &mut [u8]) {
+    let w = g.width;
+    let Scratch { planes, rows } = s;
+    let samples = if g.comps.len() == 4 { 4 } else { 3 };
+    for (y, line) in (y0..y1).zip(out.chunks_exact_mut(w * samples)) {
+        // The components that are not full size, upsampled into `rows`.
+        let mut full: [&[u8]; 4] = [&[]; 4];
+        for (((ci, c), plane), buf) in g.comps.iter().enumerate().zip(planes.iter()).zip(rows.iter_mut()) {
+            // (`first` is below 0 where rows above the picture have a place.)
+            let at = |r: usize| &plane[r.wrapping_sub(first[ci]) * c.plane_w..][..c.plane_w];
+            let up = |buf: &mut Vec<u8>, n: usize| {
+                if buf.len() != n {
+                    buf.resize(n, 0);
+                }
+            };
+            match c.up {
+                Up::None => {
+                    full[ci] = at(y);
+                    continue;
+                }
+                Up::H2V1 { fancy } => {
+                    up(buf, 2 * c.dw);
+                    if fancy {
+                        g.rows.h2v1(&at(y)[..c.dw], buf);
                     } else {
-                        for i in 0..64 {
-                            tmp[i] = i32::from(blk[i]).wrapping_mul(c.qt[i]);
-                        }
-                        idct(&mut tmp, &mut dst[at..], c.plane_w);
+                        twice(&at(y)[..c.dw], buf);
                     }
                 }
-            }
-        }
-        // Upsample and convert, a row at a time.
-        let w = g.width;
-        let Scratch { planes, rows, sums } = s;
-        for y in y0..y1 {
-            // The components that are not full size, upsampled into `rows`.
-            for (ci, c) in g.comps.iter().enumerate() {
-                let plane = &planes[ci];
-                let at = |r: usize| &plane[(r - first[ci]) * c.plane_w..(r - first[ci] + 1) * c.plane_w];
-                let buf = &mut rows[ci];
-                match c.up {
-                    Up::None => {}
-                    Up::H2V1 { fancy } => {
-                        buf.resize(2 * c.dw, 0);
-                        h2v1(&at(y)[..c.dw], buf, fancy);
-                    }
-                    Up::H1V2 | Up::H2V2 { .. } => {
-                        // The nearer row and the further one: above for an
-                        // even output row, below for an odd one, clamped to
-                        // the real rows (jdmainct.c's context pointers).
-                        let r = y / 2;
-                        let (far, bias) = if y % 2 == 0 { (r.saturating_sub(1), 1) } else { ((r + 1).min(c.dh - 1), 2) };
-                        let (near, far) = (&at(r)[..c.dw], &at(far)[..c.dw]);
-                        match c.up {
-                            Up::H1V2 => {
-                                buf.resize(c.dw, 0);
-                                for x in 0..c.dw {
-                                    buf[x] = ((3 * i32::from(near[x]) + i32::from(far[x]) + bias) >> 2) as i16;
-                                }
+                Up::H1V2 | Up::H2V2 { .. } => {
+                    // The nearer row and the further one: above for an
+                    // even output row, below for an odd one, clamped to
+                    // the real rows (jdmainct.c's context pointers).
+                    let r = y / 2;
+                    let (far, bias) = if y % 2 == 0 { (r.saturating_sub(1), 1) } else { ((r + 1).min(c.dh - 1), 2) };
+                    let (near, far) = (&at(r)[..c.dw], &at(far)[..c.dw]);
+                    match c.up {
+                        Up::H1V2 => {
+                            up(buf, c.dw);
+                            for ((o, &n), &f) in buf.iter_mut().zip(near).zip(far) {
+                                *o = ((3 * u16::from(n) + u16::from(f) + bias) >> 2) as u8;
                             }
-                            Up::H2V2 { fancy: true } => {
-                                buf.resize(2 * c.dw, 0);
-                                sums.resize(c.dw, 0);
-                                for x in 0..c.dw {
-                                    sums[x] = 3 * i32::from(near[x]) + i32::from(far[x]);
-                                }
-                                h2v2_columns(sums, buf);
-                            }
-                            _ => {
-                                // `h2v2_upsample`: the nearer row, each sample twice.
-                                buf.resize(2 * c.dw, 0);
-                                h2v1(near, buf, false);
-                            }
+                        }
+                        Up::H2V2 { fancy: true } => {
+                            up(buf, 2 * c.dw);
+                            g.rows.h2v2(near, far, buf);
+                        }
+                        _ => {
+                            // `h2v2_upsample`: the nearer row, each sample twice.
+                            up(buf, 2 * c.dw);
+                            twice(near, buf);
                         }
                     }
                 }
             }
-            let mut full: [&[i16]; 4] = [&[]; 4];
-            for (ci, c) in g.comps.iter().enumerate() {
-                full[ci] = match c.up {
-                    Up::None => {
-                        let r = y - first[ci];
-                        &planes[ci][r * c.plane_w..(r + 1) * c.plane_w]
-                    }
-                    _ => &rows[ci][..],
-                };
-            }
-            if g.comps.len() == 4 {
-                to_inks(g.ycck.then_some(convert), &full, &mut out[(y - y0) * w * 4..(y - y0 + 1) * w * 4]);
-                continue;
-            }
-            let line = &mut out[(y - y0) * w * 3..(y - y0 + 1) * w * 3];
-            if g.grey {
-                for (px, &v) in line.chunks_exact_mut(3).zip(&full[0][..w]) {
-                    px.fill(v as u8);
-                }
-            } else if g.rgb {
-                // libjpeg's `rgb_rgb_convert`: the samples as they are.
-                for (x, px) in line.chunks_exact_mut(3).enumerate() {
-                    px.copy_from_slice(&[full[0][x] as u8, full[1][x] as u8, full[2][x] as u8]);
-                }
-            } else {
-                to_rgb(convert, full[0], full[1], full[2], w, line);
-            }
+            full[ci] = buf;
         }
-        Ok(())
+        if g.comps.len() == 4 {
+            to_inks(g, &full, line);
+        } else if g.grey {
+            g.rows.grey(full[0], line);
+        } else if g.rgb {
+            // libjpeg's `rgb_rgb_convert`: the samples as they are.
+            for (((px, &r), &g), &b) in line.chunks_exact_mut(3).zip(full[0]).zip(full[1]).zip(full[2]) {
+                px.copy_from_slice(&[r, g, b]);
+            }
+        } else {
+            g.rows.rgb(full[0], full[1], full[2], line);
+        }
+    }
+}
+
+/// `h2v1_upsample` (jdsample.c): each sample twice.
+fn twice(row: &[u8], out: &mut [u8]) {
+    for (pair, &v) in out.chunks_exact_mut(2).zip(row) {
+        pair.fill(v);
     }
 }
 
 /// One row of four components to CMYK: libjpeg's `null_convert`, or
 /// for YCCK its `ycck_cmyk_convert` (RGB, turned over, and the fourth as it is).
-fn to_inks(ycck: Option<Convert16>, full: &[&[i16]; 4], line: &mut [u8]) {
-    if let Some(convert) = ycck {
+fn to_inks(g: &Geometry, full: &[&[u8]; 4], line: &mut [u8]) {
+    if g.ycck {
         let mut rgb = [0u8; 48];
         for (k, px) in line.chunks_mut(64).enumerate() {
             let (x, n) = (k * 16, px.len() / 4);
-            to_rgb(convert, &full[0][x..], &full[1][x..], &full[2][x..], n, &mut rgb[..n * 3]);
+            g.rows.rgb(&full[0][x..], &full[1][x..], &full[2][x..], &mut rgb[..n * 3]);
             for (i, px) in px.chunks_exact_mut(4).enumerate() {
-                px.copy_from_slice(&[255 - rgb[i * 3], 255 - rgb[i * 3 + 1], 255 - rgb[i * 3 + 2], full[3][x + i] as u8]);
+                px.copy_from_slice(&[255 - rgb[i * 3], 255 - rgb[i * 3 + 1], 255 - rgb[i * 3 + 2], full[3][x + i]]);
             }
         }
     } else {
         for (x, px) in line.chunks_exact_mut(4).enumerate() {
-            px.copy_from_slice(&[0, 1, 2, 3].map(|c| full[c][x] as u8));
+            px.copy_from_slice(&[0, 1, 2, 3].map(|c| full[c][x]));
         }
+    }
+}
+
+/// Stage two an MCU row at a time, from the top: the samples of the row and of
+/// the last lines before it, so that no block is transformed twice. (For one
+/// thread: everything it goes by lies in the processor's cache.)
+struct Rolling {
+    s: Scratch,
+    /// MCU rows put in, and picture rows given out.
+    put: usize,
+    given: usize,
+}
+
+/// Lines kept of the MCU row before.
+const KEPT: usize = 2;
+
+impl Rolling {
+    fn new(g: &Geometry) -> Result<Rolling, Error> {
+        let mut s = Scratch::default();
+        for (plane, c) in s.planes.iter_mut().zip(&g.comps) {
+            *plane = filled((8 * c.v + KEPT) * c.plane_w)?;
+        }
+        Ok(Rolling { s, put: 0, given: 0 })
+    }
+
+    /// The next MCU row's coefficients (`block_row(c, r)`: row `r` of component
+    /// `c`'s `v` rows of blocks in it). Gives how many rows of the picture are
+    /// ready now, from its top.
+    fn put<'a>(&mut self, g: &Geometry, block_row: &dyn Fn(usize, usize) -> &'a [i16]) -> usize {
+        for (ci, (plane, c)) in self.s.planes.iter_mut().zip(&g.comps).enumerate() {
+            plane.copy_within(8 * c.v * c.plane_w.., 0);
+            for (r, rows) in plane[KEPT * c.plane_w..].chunks_exact_mut(8 * c.plane_w).enumerate() {
+                g.rows.idct(block_row(ci, r), &c.steps, rows, c.plane_w);
+            }
+        }
+        self.put += 1;
+        // (The last row of halved colours needs the one below it.)
+        let end = self.put * 8 * g.v_max;
+        if self.put == g.mcu_y { g.height } else { end - usize::from(g.vertical) }
+    }
+
+    /// Those that weren't given out yet, up to `ready`, into `out`, which holds just them.
+    fn give(&mut self, g: &Geometry, ready: usize, out: &mut [u8]) {
+        let mut first = [0; 4];
+        for (f, c) in first.iter_mut().zip(&g.comps) {
+            *f = ((self.put - 1) * 8 * c.v).wrapping_sub(KEPT);
+        }
+        to_pixels(g, self.given, ready, first, &mut self.s, out);
+        self.given = ready;
     }
 }
 
@@ -1091,7 +1197,7 @@ impl CoeffRows for Few<'_> {
     fn begin(&mut self, row: usize) -> [&mut [i16]; 4] {
         let mut left = &mut self.data[(row - self.first) * self.g.mcu_len..][..self.g.mcu_len];
         [0, 1, 2, 3].map(|c| {
-            let (part, rest) = std::mem::take(&mut left).split_at_mut(self.g.comps[c].len);
+            let (part, rest) = std::mem::take(&mut left).split_at_mut(self.g.comps.get(c).map_or(0, |k| k.len));
             left = rest;
             part
         })
@@ -1178,75 +1284,6 @@ impl Inked {
     }
 }
 
-/// `h2v1_fancy_upsample` (jdsample.c) over all of `input` (the component's
-/// real width, at least 3), or `h2v1_upsample` (each sample twice) when
-/// `fancy` is false. `out` is twice as long.
-fn h2v1(input: &[i16], out: &mut [i16], fancy: bool) {
-    let n = input.len();
-    if !fancy || n < 3 {
-        for (pair, &v) in out.chunks_exact_mut(2).zip(input) {
-            pair.fill(v);
-        }
-        return;
-    }
-    let s = |i: usize| i32::from(input[i]);
-    out[0] = input[0];
-    out[1] = ((s(0) * 3 + s(1) + 2) >> 2) as i16;
-    for i in 1..n - 1 {
-        let v = s(i) * 3;
-        out[2 * i] = ((v + s(i - 1) + 1) >> 2) as i16;
-        out[2 * i + 1] = ((v + s(i + 1) + 2) >> 2) as i16;
-    }
-    out[2 * n - 2] = ((s(n - 1) * 3 + s(n - 2) + 1) >> 2) as i16;
-    out[2 * n - 1] = input[n - 1];
-}
-
-/// The horizontal half of `h2v2_fancy_upsample` (jdsample.c): `sums` are
-/// the column sums `3 * nearer row + further row` (at least 3 of them).
-fn h2v2_columns(sums: &[i32], out: &mut [i16]) {
-    let n = sums.len();
-    out[0] = ((sums[0] * 4 + 8) >> 4) as i16;
-    out[1] = ((sums[0] * 3 + sums[1] + 7) >> 4) as i16;
-    for i in 1..n - 1 {
-        let v = sums[i] * 3;
-        out[2 * i] = ((v + sums[i - 1] + 8) >> 4) as i16;
-        out[2 * i + 1] = ((v + sums[i + 1] + 7) >> 4) as i16;
-    }
-    out[2 * n - 2] = ((sums[n - 1] * 3 + sums[n - 2] + 8) >> 4) as i16;
-    out[2 * n - 1] = ((sums[n - 1] * 4 + 7) >> 4) as i16;
-}
-
-/// One row of YCbCr samples (each at least `w` long) to `w` RGB pixels,
-/// 16 at a time through zune's conversion.
-fn to_rgb(convert: Convert16, y: &[i16], cb: &[i16], cr: &[i16], w: usize, line: &mut [u8]) {
-    let mut x = 0;
-    while x + 16 <= w {
-        let mut pos = x * 3;
-        convert(
-            y[x..x + 16].try_into().unwrap(),
-            cb[x..x + 16].try_into().unwrap(),
-            cr[x..x + 16].try_into().unwrap(),
-            line,
-            &mut pos,
-        );
-        x += 16;
-    }
-    if x < w {
-        let n = w - x;
-        let (mut a, mut b, mut c) = ([0i16; 16], [0i16; 16], [0i16; 16]);
-        a[..n].copy_from_slice(&y[x..w]);
-        b[..n].copy_from_slice(&cb[x..w]);
-        c[..n].copy_from_slice(&cr[x..w]);
-        let mut tail = [0u8; 48];
-        let mut pos = 0;
-        convert(&a, &b, &c, &mut tail, &mut pos);
-        line[x * 3..].copy_from_slice(&tail[..n * 3]);
-    }
-}
-
-/// zune's 16-pixel colour conversion (`ColorConvert16Ptr`).
-type Convert16 = fn(&[i16; 16], &[i16; 16], &[i16; 16], &mut [u8], &mut usize);
-
 /// zune-jpeg's decode of `data` through the two stages, as stored (no
 /// turn): width, height and `w*h*3` bytes of RGB. None when the two-stage
 /// decoder leaves the file to zune (see [`decode_into`]). For tests and the
@@ -1329,73 +1366,6 @@ pub fn stage_one_alone(data: &[u8], which: Huffman) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn h2v1_as_libjpeg() {
-        // jdsample.c h2v1_fancy_upsample by hand: ends copy, then 3:1 with
-        // biases 1 (left) and 2 (right).
-        let input = [10i16, 20, 40, 41, 255];
-        let mut out = [0i16; 10];
-        h2v1(&input, &mut out, true);
-        let s = |i: usize| input[i] as i32;
-        let want = [
-            10,
-            (3 * s(0) + s(1) + 2) >> 2,
-            (3 * s(1) + s(0) + 1) >> 2,
-            (3 * s(1) + s(2) + 2) >> 2,
-            (3 * s(2) + s(1) + 1) >> 2,
-            (3 * s(2) + s(3) + 2) >> 2,
-            (3 * s(3) + s(2) + 1) >> 2,
-            (3 * s(3) + s(4) + 2) >> 2,
-            (3 * s(4) + s(3) + 1) >> 2,
-            255,
-        ];
-        assert_eq!(out.map(i32::from), want);
-        // Not fancy (2 samples or fewer): each sample twice.
-        let mut out = [0i16; 4];
-        h2v1(&[7, 9], &mut out, false);
-        assert_eq!(out, [7, 7, 9, 9]);
-    }
-
-    #[test]
-    fn h2v2_as_libjpeg() {
-        let sums = [40i32, 80, 100, 1020];
-        let mut out = [0i16; 8];
-        h2v2_columns(&sums, &mut out);
-        let want = [
-            (40 * 4 + 8) >> 4,
-            (40 * 3 + 80 + 7) >> 4,
-            (80 * 3 + 40 + 8) >> 4,
-            (80 * 3 + 100 + 7) >> 4,
-            (100 * 3 + 80 + 8) >> 4,
-            (100 * 3 + 1020 + 7) >> 4,
-            (1020 * 3 + 100 + 8) >> 4,
-            (1020 * 4 + 7) >> 4,
-        ];
-        assert_eq!(out.map(i32::from), want);
-    }
-
-    #[test]
-    fn to_rgb_tail_and_body_agree() {
-        let w = 37;
-        let y: Vec<i16> = (0..w).map(|i| (i * 7 % 256) as i16).collect();
-        let cb: Vec<i16> = (0..w).map(|i| (255 - i * 5 % 256) as i16).collect();
-        let cr: Vec<i16> = (0..w).map(|i| (i * 13 % 256) as i16).collect();
-        let mut line = vec![0u8; w * 3];
-        to_rgb(ycbcr_to_rgb16(), &y, &cb, &cr, w, &mut line);
-        for x in 0..w {
-            let (yy, b, r) = (y[x] as i32, cb[x] as i32 - 128, cr[x] as i32 - 128);
-            // jdcolor.c's tables, as the vendored conversion's own tests give them.
-            let red = yy + ((91881 * r + 32768) >> 16);
-            let green = yy + ((-22554 * b + 32768 - 46802 * r) >> 16);
-            let blue = yy + ((116130 * b + 32768) >> 16);
-            assert_eq!(
-                &line[x * 3..x * 3 + 3],
-                &[red.clamp(0, 255) as u8, green.clamp(0, 255) as u8, blue.clamp(0, 255) as u8],
-                "pixel {x}"
-            );
-        }
-    }
 
     #[test]
     fn readers_and_rows_needed() {

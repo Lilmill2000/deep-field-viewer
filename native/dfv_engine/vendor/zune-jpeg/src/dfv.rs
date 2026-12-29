@@ -53,8 +53,7 @@ impl DecodeErrors {
 }
 
 use crate::bitstream::BitStream;
-use crate::color_convert::choose_ycbcr_to_rgb_convert_func;
-use crate::decoder::{ColorConvert16Ptr, IDCTPtr, MAX_COMPONENTS};
+use crate::decoder::{IDCTPtr, MAX_COMPONENTS};
 use crate::errors::DecodeErrors;
 use crate::idct::choose_idct_func;
 use crate::marker::Marker;
@@ -158,11 +157,30 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// The header errors of `decode_headers`, and a missing table.
     pub fn dfv_coefficient_layout(&mut self) -> Result<Option<CoeffLayout>, DecodeErrors> {
         self.decode_headers()?;
-        if self.is_progressive || self.info.components as usize != self.components.len() {
+        if self.is_progressive || usize::from(self.num_scans) != self.components.len() {
             return Ok(None);
         }
+        self.dfv_layout()
+    }
+
+    /// [`dfv_coefficient_layout`] for a progressive frame (P6-N3a), whatever
+    /// components its first scan holds; None for one that isn't.
+    ///
+    /// [`dfv_coefficient_layout`]: JpegDecoder::dfv_coefficient_layout
+    ///
+    /// # Errors
+    /// As there.
+    pub fn dfv_progressive_layout(&mut self) -> Result<Option<CoeffLayout>, DecodeErrors> {
+        self.decode_headers()?;
+        if !self.is_progressive {
+            return Ok(None);
+        }
+        self.dfv_layout()
+    }
+
+    fn dfv_layout(&mut self) -> Result<Option<CoeffLayout>, DecodeErrors> {
         let n = self.components.len();
-        if usize::from(self.num_scans) != n || !(n == 1 || n == 3) {
+        if usize::from(self.info.components) != n || !(n == 1 || n == 3) {
             return Ok(None);
         }
         // What `setup_component_params` turns 3 components with an Adobe
@@ -335,12 +353,4 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 #[must_use]
 pub fn idct() -> IDCTPtr {
     choose_idct_func(&DecoderOptions::new_fast())
-}
-
-/// The YCbCr to RGB conversion this crate's decoder uses for RGB out
-/// (libjpeg's `ycc_rgb_convert`): 16 pixels, 48 bytes written at `*pos`,
-/// which moves on by 48.
-#[must_use]
-pub fn ycbcr_to_rgb16() -> ColorConvert16Ptr {
-    choose_ycbcr_to_rgb_convert_func(ColorSpace::RGB, &DecoderOptions::new_fast()).unwrap()
 }

@@ -1080,7 +1080,8 @@ image-webp 0.2.5
   Changed for this program: the changes are listed in
     native/dfv_engine/vendor/image-webp/Cargo.toml.
   libwebp, by Google: BSD-3-Clause. How it mixes pictures by their alpha and
-    turns YUV into RGB are after its anim_decode.c and yuv.h.
+    turns YUV into RGB are after its anim_decode.c and yuv.h; the reader of
+    lossy pictures (src/dfv.rs, src/dfv/) is after its src/dec and src/dsp.
 
 imagesize 0.15.0
   https://github.com/Roughsketch/imagesize

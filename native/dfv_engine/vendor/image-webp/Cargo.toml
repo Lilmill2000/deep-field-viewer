@@ -18,6 +18,14 @@
 #     well, and a lossy picture's parser can be put where a row begins.
 #     src/dfv.rs: `Lossless`, `Opacity`, `Parser::place` and `go_to` in place
 #     of the decoders of a whole picture;
+#   - P6-N3b, 2026-12-28: faster on one core, on few and on Arm. src/dfv.rs and
+#     src/dfv/ (new): coefficients read many bits at a time (tokens.rs);
+#     prediction, inverse DCT, loop filter, upsampling and colours by SSE2,
+#     SSSE3, AVX2 and NEON (simd.rs, recon.rs, edges.rs, colour.rs), after
+#     libwebp's src/dsp; the first partition and the others can be read by two
+#     threads. Lossless: predictors 10 and 11 and the colour transform
+#     (undo.rs, called from reverse_transform.rs). src/lib.rs: `deny` and not
+#     `forbid` of unsafe code;
 #   - this manifest: the dev-dependencies are dropped (they would add crates
 #     to the workspace lock; the crate's own tests are not run here), and
 #     `homepage` (the same as `repository`: Cargo warns of it for a path

@@ -8,8 +8,8 @@
 //! - Any band height and ring size give the same pixels (the ring is reused
 //!   many times over with small bands).
 //! - What it leaves to zune: progressive, CMYK, 12-bit, cut and damaged scans.
-//! - Through `Store`: the whole-file path uses it with workers, zune alone
-//!   with one worker; a cancel stops it.
+//! - Through `Store`: the whole-file path uses it, whatever the workers (with
+//!   one, on the loading thread: P6-N3a); a cancel stops it.
 //! - It tells the rows at the top as they become final, in order, up to the
 //!   height (P2-9: an export follows the load by it).
 //!
@@ -25,7 +25,7 @@ use std::sync::atomic::AtomicI32;
 
 use common::{sha256, Json, Parser};
 use dfv_engine::jpeg::segments::read_header;
-use dfv_engine::jpeg::two_stage::{decode_into, decode_into_marking, decode_stored, BAND_H, SLOTS};
+use dfv_engine::jpeg::two_stage::{decode_into, decode_into_ended, decode_into_marking, decode_on_this_thread, decode_stored, BAND_H, SLOTS};
 use dfv_engine::jpeg::whole::{decode_stored as zune_stored, HOW};
 use dfv_engine::sink::upright_at;
 use dfv_engine::{Budget, ErrorKind, Store};
@@ -226,19 +226,19 @@ fn what_it_leaves_to_zune() {
 }
 
 #[test]
-fn store_loads_through_it_with_workers_and_through_zune_alone_with_one() {
+fn store_loads_through_it_with_any_number_of_workers() {
     for name in ["jpeg_420.jpg", "jpeg_422.jpg", "jpeg_turn6.jpg"] {
         let data = read(name);
         let (w, h, two) = decode_stored(&data, BAND_H, SLOTS).unwrap().unwrap();
         let (_, _, zune) = zune_stored(&data).unwrap();
         assert!(two != zune, "{name}: the fixture does not tell the decoders apart");
         let turn = expect(name).at("turn").num().unwrap() as u8;
-        for (workers, want) in [(8, &two), (1, &zune)] {
+        for workers in [8, 2, 1] {
             let store = Store::open(&fixtures().join(name), Budget { workers, ..PLENTY }).unwrap();
             assert_eq!(store.header().how, HOW, "{name}");
             let (mut frame, outcome) = store.load_frame().unwrap();
             assert_eq!((outcome.how.as_str(), outcome.warning.as_deref()), (HOW, None), "{name}");
-            assert_eq!(diff_turned(want, frame.rows(), turn, w, h), 0, "{name}, {workers} workers");
+            assert_eq!(diff_turned(&two, frame.rows(), turn, w, h), 0, "{name}, {workers} workers");
         }
     }
 }
@@ -276,6 +276,35 @@ fn rows_done_comes_in_order_up_to_the_height() {
         assert!(told[..told.len() - 1].iter().all(|&y| y % band_h == 0), "band_h {band_h}: {told:?}");
         assert_eq!(*told.last().unwrap(), h as usize, "band_h {band_h}");
     }
+}
+
+/// Both stages on one thread (P6-N3a): the pixels, the verdict's facts and what
+/// is refused are those of the two side by side, for every fixture, damaged or not.
+#[test]
+fn on_one_thread_all_is_the_same() {
+    let (mut taken, mut left) = (0, 0);
+    for (name, data, _) in jpeg_fixtures() {
+        let Some(f) = read_header(&data).ok().and_then(|h| h.frame) else { continue };
+        let (w, h) = (f.width, f.height);
+        let mut two = vec![0u8; w as usize * h as usize * 3];
+        let mut one = two.clone();
+        let never = AtomicI32::new(0);
+        let want = decode_into_ended(&data, w, h, &mut two, &never, BAND_H, SLOTS, 4, &|_| {}).unwrap();
+        let told = std::cell::RefCell::new(vec![0]);
+        let got = decode_on_this_thread(&data, w, h, &mut one, &never, &|upto| told.borrow_mut().push(upto)).unwrap();
+        assert_eq!(got, want, "{name}");
+        if got.is_none() {
+            left += 1;
+            continue;
+        }
+        taken += 1;
+        assert!(one == two, "{name}: other pixels");
+        let told = told.into_inner();
+        assert!(told.windows(2).all(|p| p[0] < p[1]) && *told.last().unwrap() == h as usize, "{name}: {told:?}");
+        let e = decode_on_this_thread(&data, w, h, &mut one, &AtomicI32::new(1), &|_| {}).err().unwrap();
+        assert_eq!(e.kind, ErrorKind::Cancelled);
+    }
+    assert!(taken > 20 && left > 10, "{taken} taken, {left} left");
 }
 
 /// Timing only (not a check): stage one alone, zune's whole decode and the

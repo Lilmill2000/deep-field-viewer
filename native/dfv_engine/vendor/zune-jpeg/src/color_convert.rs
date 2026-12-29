@@ -60,7 +60,7 @@ mod avx;
 mod neon64;
 mod scalar;
 /// DFV CHANGE: libjpeg's YCbCr to RGB.
-mod libjpeg;
+pub(crate) mod libjpeg; // DFV CHANGE: `dfv_rows` uses it too
 
 #[allow(unused_variables)]
 pub fn choose_ycbcr_to_rgb_convert_func(

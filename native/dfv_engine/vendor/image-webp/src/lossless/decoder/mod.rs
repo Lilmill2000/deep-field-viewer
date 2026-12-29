@@ -5,6 +5,7 @@
 mod huffman;
 pub(crate) mod parts; // DFV CHANGE
 mod reverse_transform;
+pub(crate) use reverse_transform::check; // DFV CHANGE
 
 use std::io::BufRead;
 use std::mem;

@@ -31,6 +31,13 @@
 #     src/color_convert.rs and src/upsampler.rs: every AVX2 choice also
 #     asks a global cap the engine sets (`DFV_SIM_CPU`, PHASE4_DESIGN 5.2),
 #     so the small-PC profile runs the scalar code;
+#   - src/dfv_rows.rs (new), src/lib.rs, src/color_convert.rs (`libjpeg` seen in
+#     the crate): that IDCT, libjpeg's upsampling and its colours for whole rows
+#     of bytes, with SSE2, AVX2 and NEON, for dfv_engine's own decoders; and
+#     src/dfv.rs (`dfv_progressive_layout`): the layout of a progressive frame
+#     (PHASE6_DESIGN 3, P6-N3a);
+#   - src/bitstream.rs: the scans of a progressive file, which only a damaged one
+#     still comes to, call the refill instead of each holding a copy of it (P6-N3a);
 #   - this manifest: the `log` feature is dropped (it would add the `log` crate
 #     to the workspace lock; unused here), and the two warnings the upstream
 #     code gives (a crate-level `macro_use`, zune's 4x4 IDCT no longer chosen)

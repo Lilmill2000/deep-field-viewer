@@ -178,6 +178,8 @@ mod components;
 mod decoder;
 /// DFV CHANGE: what dfv_engine's two-stage JPEG decoder needs (see `dfv.rs`).
 pub mod dfv;
+// DFV CHANGE (P6-N3a): the pixels of dfv_engine's own decoders, a row at a time.
+pub mod dfv_rows;
 pub mod errors;
 mod headers;
 mod huffman;
