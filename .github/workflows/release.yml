@@ -44,7 +44,7 @@ jobs:
         run: |
           rust="$(python -c "import sys; sys.path.insert(0, 'packaging'); import unix; print(unix.rust('windows'))")-x86_64-pc-windows-gnu"
           rustup toolchain install "$rust" --profile minimal --no-self-update
-          rustup target add --toolchain "$rust" x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin
+          rustup target add --toolchain "$rust" x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin aarch64-pc-windows-gnullvm
           echo "RUSTUP_TOOLCHAIN=$rust" >> "$GITHUB_ENV"
       - name: The crates and the libraries' sources, by their hashes
         run: |

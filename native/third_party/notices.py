@@ -40,6 +40,7 @@ import build_deps as bd                             # noqa: E402
 # The packages (docs/PHASE6_DESIGN.md 7.4) and the targets each is built from. macOS' program is one file for both.
 PACKAGES = {
     "windows": ("Windows", {"x86_64-pc-windows-gnu": ""}),
+    "windows-arm64": ("Windows on Arm", {"aarch64-pc-windows-gnullvm": ""}),
     "linux-x64": ("Linux on x86-64", {"x86_64-unknown-linux-gnu": ""}),
     "linux-arm64": ("Linux on 64-bit Arm", {"aarch64-unknown-linux-gnu": ""}),
     "macos": ("macOS", {"aarch64-apple-darwin": "Apple silicon", "x86_64-apple-darwin": "Intel"}),
@@ -732,7 +733,7 @@ class Notices:
         self.runtime_parts = {t: [std] for _, ts in PACKAGES.values() for t in ts}
         read_from = {}
         for t in self.runtime_parts:
-            system = t.split("-", 1)[1]
+            system = t.split("-", 1)[1].removesuffix("llvm")        # (Windows' two GNU targets have the same crates.)
             read_from[t] = t if t in folders else next((o for o in folders if o.endswith(system)), None)
             if not read_from[t]:
                 self.problem(f"Rust {version}'s standard library for {t} is not on this PC: what it is made of can't be read (rustup target add {t})")
@@ -785,6 +786,12 @@ class Notices:
             for t in x["targets"]:
                 self.runtime_parts[t].append(part)
         self.tools(self.table.get("windows_tools", {}))
+        fetched = self.native / "ci" / "windows-tools" / "llvm-mingw.sh"
+        for name, version in self.table.get("windows_arm_tools", {}).items():
+            m = re.search(rf"\b{re.escape(name)}-(\d+)-ucrt-", fetched.read_text(encoding="utf-8")) if fetched.is_file() else None
+            if m and m[1] != version:
+                self.problem(f"native/ci/windows-tools/llvm-mingw.sh fetches {name} {m[1]}, and notices.toml has the texts of {version} "
+                             f"([windows_arm_tools] and [[runtime]]): compare its texts and put the new version there")
 
     def tools(self, said):
         """The compiler on this PC is the one whose texts are kept (where it is on this PC)."""

@@ -1,13 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- SignPath artifact configuration "app": the app folder, uploaded by the
-     GitHub workflow (package-windows.yml) as a ZIP. Signs both programs, which
-     are built from this repository; the libraries are linked into them. -->
+<!-- SignPath artifact configuration "app": the app folders for x86-64 and for
+     Arm, uploaded by the GitHub workflow (package-windows.yml) as a ZIP. Signs
+     both programs in each, which are built from this repository; the libraries are linked into them. -->
 <artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
   <parameters>
     <parameter name="version" required="true" />
   </parameters>
   <zip-file>
     <directory path="Deep Field Viewer">
+      <pe-file path="Deep Field Viewer.exe" product-name="Deep Field Viewer" product-version="${version}">
+        <authenticode-sign />
+      </pe-file>
+      <pe-file path="Deep Field Viewer.com" product-name="Deep Field Viewer" product-version="${version}">
+        <authenticode-sign />
+      </pe-file>
+    </directory>
+    <directory path="arm64/Deep Field Viewer">
       <pe-file path="Deep Field Viewer.exe" product-name="Deep Field Viewer" product-version="${version}">
         <authenticode-sign />
       </pe-file>

@@ -2,11 +2,11 @@
 //! (PHASE5_DESIGN 3.3), on Linux and macOS `third_party/build_deps.py`
 //! (PHASE6_DESIGN 7.1), into whatever uses the engine: all static, so the exe
 //! needs no library beyond the system's own (on Windows its DLLs and
-//! `msvcrt.dll`).
+//! `msvcrt.dll`, on Windows on Arm `ucrtbase.dll`, as api-ms-win-crt-*).
 //!
 //! Which libraries, and in which versions, is read from
 //! `third_party/sources.toml`; each must stand built in
-//! `third_party/out/<name>-<version>/` (for Linux and macOS in
+//! `third_party/out/<name>-<version>/` (for all but x86-64 Windows in
 //! `third_party/out/<target>/<name>-<version>/`) from the very archives named
 //! there (its `built.txt` says from which). Nothing is built or downloaded here.
 //!
@@ -37,8 +37,11 @@ const LIBRARIES: &[(&str, &[&str])] = &[
 /// C++ runtime of libjxl and highway. From the GCC that built them on Windows
 /// (with winpthreads, for libstdc++ and libaom) and on Linux, where the PC
 /// may have an older one or none; macOS has its own, and only that one.
+/// llvm-mingw's libc++, for Windows on Arm, holds libc++abi too; its libunwind
+/// is the one rustc links there anyway, static as well.
 const TARGETS: &[(&str, &[&str])] = &[
     (WINDOWS, &["static:-bundle=stdc++", "static:-bundle=winpthread"]),
+    ("aarch64-pc-windows-gnullvm", &["static:-bundle=c++", "static:-bundle=winpthread"]),
     ("x86_64-unknown-linux-gnu", &["static:-bundle=stdc++"]),
     ("aarch64-unknown-linux-gnu", &["static:-bundle=stdc++"]),
     ("x86_64-apple-darwin", &["dylib=c++"]),
@@ -126,7 +129,7 @@ fn main() {
             println!("cargo:rustc-link-lib=static:-bundle={lib}");
         }
     }
-    if target == WINDOWS {
+    if target.contains("-pc-windows-gnu") {
         // (As dfv_app/build.rs, for the tests and tools that run out of memory.)
         println!("cargo:rustc-link-arg-tests=-Xlinker");
         println!("cargo:rustc-link-arg-tests=--stack=0x200000,0x20000");

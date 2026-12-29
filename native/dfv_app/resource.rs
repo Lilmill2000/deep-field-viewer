@@ -1,7 +1,8 @@
 //! What Windows shows of the two programs (P6-R2, PHASE6_DESIGN 7.4), part of
 //! `build.rs`: name and version, from `Cargo.toml`, in both, and the icon in the
 //! program. (An icon doesn't fit into the console helper's size.) GNU `windres`
-//! makes the object from it; WinLibs has it beside its gcc.
+//! makes the object from it; WinLibs has it beside its gcc, and llvm-mingw its own
+//! for Windows on Arm.
 
 use std::path::Path;
 use std::process::Command;
@@ -13,7 +14,12 @@ const ICON: u16 = 1;
 pub fn link() {
     println!("cargo:rerun-if-changed=resource.rs");
     println!("cargo:rerun-if-changed=../../icon.ico");
-    if env::var("TARGET").as_deref() != Ok("x86_64-pc-windows-gnu") || env::var_os("DFV_CHECK_ONLY").is_some() {
+    let windres = match env::var("TARGET").as_deref() {
+        Ok("x86_64-pc-windows-gnu") => "windres",
+        Ok("aarch64-pc-windows-gnullvm") => "aarch64-w64-mingw32-windres",
+        _ => return,
+    };
+    if env::var_os("DFV_CHECK_ONLY").is_some() {
         return;
     }
     let version = env::var("CARGO_PKG_VERSION").unwrap();
@@ -58,11 +64,11 @@ END
         );
         fs::write(out.join(format!("{bin}.rc")), script).unwrap();
         // (By short names, in the folder itself: windres' preprocessor breaks a path at a space.)
-        let made = Command::new("windres").current_dir(out).args([&format!("{bin}.rc"), "-O", "coff", "-o", &format!("{bin}.res.o")]).output();
+        let made = Command::new(windres).current_dir(out).args([&format!("{bin}.rc"), "-O", "coff", "-o", &format!("{bin}.res.o")]).output();
         match made {
             Ok(o) if o.status.success() => {}
-            Ok(o) => panic!("windres: {}", String::from_utf8_lossy(&o.stderr)),
-            Err(e) => panic!("windres (WinLibs' mingw64\\bin; native\\build_app.ps1 -Env puts it on PATH): {e}"),
+            Ok(o) => panic!("{windres}: {}", String::from_utf8_lossy(&o.stderr)),
+            Err(e) => panic!("{windres} (WinLibs' mingw64\\bin or llvm-mingw\\bin; native\\build_app.ps1 -Env puts it on PATH): {e}"),
         }
         println!("cargo:rustc-link-arg-bin={bin}={}", out.join(format!("{bin}.res.o")).display());
     }

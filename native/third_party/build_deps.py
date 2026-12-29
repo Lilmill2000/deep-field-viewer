@@ -12,7 +12,9 @@ DFV_TOOLS first:
 
     python3 -I native/third_party/build_deps.py [--fetch] [...]
 
-It builds for the system it runs on. What it does, all offline (but for `--fetch`):
+It builds for the system it runs on; on Windows with `--target
+aarch64-pc-windows-gnullvm` (`-Deps -Arm`) for Windows on Arm, whose tools run on
+any 64-bit Windows. What it does, all offline (but for `--fetch`):
 
 1. Reads `sources.toml` and checks the archive of every source to be linked
    or used as a build tool against its SHA-256. One that is missing or
@@ -24,7 +26,7 @@ It builds for the system it runs on. What it does, all offline (but for `--fetch
    `build.log`, and `built.txt`, which `dfv_engine\\build.rs` reads).
    A library already built from the same source, options, shims and tools
    is left alone. `--check` only says what would be built (exit 1 if any).
-   Linux' and macOS' libraries stand in `out/<target>/<name>-<version>/`.
+   All but x86-64 Windows' libraries stand in `out/<target>/<name>-<version>/`.
 
 `--fetch` first downloads the archives that are missing, from the addresses in
 `sources.toml` and checked like the others: for a machine that builds and
@@ -80,9 +82,11 @@ class Target:
     cxx: str = "g++"
     nasm: bool = True               # x86's assembler
     env: dict = dataclasses.field(default_factory=dict)
+    edits: dict = dataclasses.field(default_factory=dict)    # more edits of sources, by library
 
 
 WINDOWS = "x86_64-pc-windows-gnu"
+WINDOWS_ARM = "aarch64-pc-windows-gnullvm"
 # Position independent, as a Linux program is; without -fPIC's rule that
 # another library may take a function's place, which keeps GCC from inlining.
 _LINUX = ["-fPIC", "-fno-semantic-interposition"]
@@ -105,8 +109,23 @@ _NO_SVE = {"libaom": (*_UNIX["libaom"], "-DENABLE_SVE=0", "-DENABLE_SVE2=0"),
 # cpuid of its own, which DFV_SIM_CPU does not hold (as FJXL_ENABLE_AVX2 below);
 # GCC's builds have none. Its CMake takes these answers instead of asking.
 _NO_WIDE_SKCMS = {"libjxl": (*_UNIX["libjxl"], "-DCXX_MAVX2_SUPPORTED=OFF", "-DCXX_MAVX512F_SUPPORTED=OFF")}
+# Built on an x86-64 machine: CMake has to be told for what, and the resource compiler (its own test asks for one).
+_ARM_WINDOWS = {"cmake": ("-DCMAKE_SYSTEM_NAME=Windows", "-DCMAKE_SYSTEM_PROCESSOR=ARM64", "-DCMAKE_RC_COMPILER=@WINDRES@")}
+# libaom knows I8MM only by the flag for SVE's own copy of it, so a Snapdragon, which has the one without the other,
+# would go without. Windows 11 has had a flag for it since 24H2; an older one answers no to a number it doesn't know.
+_PLAIN_I8MM = (("aom_ports/aarch64_cpudetect.c", """  if (IsProcessorFeaturePresent(PF_ARM_SVE_I8MM_INSTRUCTIONS_AVAILABLE)) {
+    flags |= HAS_NEON_I8MM;
+""", """  if (IsProcessorFeaturePresent(PF_ARM_SVE_I8MM_INSTRUCTIONS_AVAILABLE) ||
+      IsProcessorFeaturePresent(66 /* PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE */)) {
+    flags |= HAS_NEON_I8MM;
+"""),)
 TARGETS = {
     WINDOWS: Target(C_FLAGS),
+    # By llvm-mingw's clang (GCC has no released port to it). What of these CPUs is newer than the first of them the
+    # libraries ask Windows for (IsProcessorFeaturePresent); highway, in libjxl, asks on Linux and macOS alone and
+    # keeps to NEON here.
+    WINDOWS_ARM: Target(["-march=armv8-a"], _ARM_WINDOWS, "aarch64-w64-mingw32-clang", "aarch64-w64-mingw32-clang++",
+                        nasm=False, edits={"libaom": _PLAIN_I8MM}),
     "x86_64-unknown-linux-gnu": Target(["-march=x86-64", "-mtune=generic", *_LINUX], _GLIBC),
     "aarch64-unknown-linux-gnu": Target(["-march=armv8-a", *_LINUX], _GLIBC, nasm=False),
     # clang takes a Core 2 for the oldest Mac unless told otherwise.
@@ -119,7 +138,7 @@ TARGETS = {
 
 
 def this_target():
-    """The target built for: the machine's own (64-bit Windows on Arm runs the x86-64 program)."""
+    """The target built for unless told otherwise: the machine's own (on Windows x86-64, whose tools Arm runs too)."""
     cpu = {"amd64": "x86_64", "arm64": "aarch64"}.get(platform.machine().lower(), platform.machine().lower())
     name = {"win32": WINDOWS, "linux": f"{cpu}-unknown-linux-gnu", "darwin": f"{cpu}-apple-darwin"}.get(sys.platform)
     if name not in TARGETS:
@@ -999,8 +1018,11 @@ class Builder:
     def __init__(self, tools_dir, perl, jobs, keep, target=None):
         self.target = target or this_target()
         self.t = TARGETS[self.target]
-        self.windows = self.target == WINDOWS
-        self.out = OUT if self.windows else OUT / self.target
+        if (self.target in (WINDOWS, WINDOWS_ARM)) != (sys.platform == "win32"):
+            raise Stop(f"The libraries for {self.target} are not built on {sys.platform}.")
+        self.windows = "windows" in self.target
+        self.x64_windows = self.target == WINDOWS
+        self.out = OUT if self.x64_windows else OUT / self.target
         self.jobs, self.keep = jobs, keep
         dirs = self.windows_tools(tools_dir, perl) if self.windows else self.unix_tools(tools_dir)
         # None of the variables that change what a compiler or CMake does.
@@ -1026,11 +1048,19 @@ class Builder:
         self.tools = {"gcc": gcc_bin / "gcc.exe", "g++": gcc_bin / "g++.exe", "as": gcc_bin / "as.exe", "ar": gcc_bin / "ar.exe",
                       "ranlib": gcc_bin / "ranlib.exe", "objdump": gcc_bin / "objdump.exe", "ninja": gcc_bin / "ninja.exe",
                       "cmake": d / "cmake" / "bin" / "cmake.exe", "nasm": nasm_dir / "nasm.exe", "perl": Path(perl)}
+        if not self.x64_windows:
+            llvm = Path(os.environ.get("DFV_LLVM_MINGW") or d / "llvm-mingw") / "bin"
+            for x86 in ("as", "objdump", "nasm"):
+                del self.tools[x86]
+            self.tools |= {"gcc": llvm / f"{self.t.cc}.exe", "g++": llvm / f"{self.t.cxx}.exe", "ar": llvm / "llvm-ar.exe",
+                           "ranlib": llvm / "llvm-ranlib.exe", "windres": llvm / "aarch64-w64-mingw32-windres.exe"}
         for name, path in self.tools.items():
             if not path.is_file():
                 raise Stop(f"The build tool {name} is missing: {path} (PHASE5_DESIGN 0.2).")
         system = os.environ.get("SystemRoot", r"C:\Windows")
-        return [self.tools["cmake"].parent, self.tools["nasm"].parent, gcc_bin, Path(system) / "System32", Path(system)]
+        # (Without WinLibs' gcc on the way to a library for Arm: Ninja and CMake are named by their whole paths.)
+        compilers = [self.tools["nasm"].parent, gcc_bin] if self.x64_windows else [self.tools["gcc"].parent]
+        return [self.tools["cmake"].parent, *compilers, Path(system) / "System32", Path(system)]
 
     def unix_tools(self, tools_dir):
         """The same on Linux and macOS: the compiler and the rest from `tools_dir`, else from PATH."""
@@ -1069,8 +1099,10 @@ class Builder:
                 "shims": {s.file: hashlib.sha256((SHIM / s.file).read_bytes().replace(b"\r\n", b"\n")).hexdigest() for s in r.shims}}
         if any("@SHIM@" in o for o in r.options):
             what["shims"]["mem.h"] = hashlib.sha256((SHIM / "mem.h").read_bytes().replace(b"\r\n", b"\n")).hexdigest()
-        if not self.windows:
+        if not self.x64_windows:
             what["target"] = [self.target, self.options(r), self.t.env]
+            if r.name in self.t.edits:
+                what["target edits"] = self.t.edits[r.name]
             if any(self.shim_flags(s) != s.flags for s in r.shims):
                 what["shim flags"] = [self.shim_flags(s) for s in r.shims]
         return hashlib.sha256(json.dumps(what, sort_keys=True).encode()).hexdigest()
@@ -1098,7 +1130,7 @@ class Builder:
         log.write_text(f"{dest.name}\n", encoding="utf-8")
         if r.name:
             unpack(archives[r.name][1], s)
-        for file, old, new_text in r.edits:
+        for file, old, new_text in (*r.edits, *self.t.edits.get(r.name, ())):
             text = (s / file).read_bytes().decode("utf-8")
             if text.count(old) != 1:
                 raise Stop(f"{r.name}: what an edit changes stands {text.count(old)} times in {file}, not once.")
@@ -1117,6 +1149,7 @@ class Builder:
                            *([f"-DCMAKE_ASM_NASM_COMPILER={self.tools['nasm'].as_posix()}"] if self.t.nasm else []),
                            f"-DCMAKE_C_FLAGS={text}", f"-DCMAKE_CXX_FLAGS={text}",
                            *(o.replace("@PERL@", self.tools["perl"].as_posix()).replace("@SHIM@", SHIM.as_posix())
+                             .replace("@WINDRES@", self.tools.get("windres", Path()).as_posix())
                              for o in self.options(r))], work)
             self.run(log, [self.tools["ninja"], "-C", b, "-j", self.jobs, *r.targets], work)
         elif r.system == "meson":
@@ -1125,11 +1158,15 @@ class Builder:
             native = work / "tools.ini"
             tools = {"c": "gcc", "ar": "ar", **({"nasm": "nasm"} if self.t.nasm else {}), "ninja": "ninja"}
             args = ", ".join("'" + f + "'" for f in flags)
+            cross = self.target == WINDOWS_ARM
             native.write_text("[binaries]\n" + "".join(f"{n} = '{self.tools[t].as_posix()}'\n" for n, t in tools.items()) +
-                              f"[built-in options]\nc_args = [{args}]\n", encoding="utf-8")
+                              f"[built-in options]\nc_args = [{args}]\n" +
+                              ("[host_machine]\nsystem = 'windows'\ncpu_family = 'aarch64'\ncpu = 'aarch64'\nendian = 'little'\n"
+                               if cross else ""), encoding="utf-8")
             self.env["NINJA"] = str(self.tools["ninja"])
             # The library's own build tool runs from its folder (not -I).
-            self.run(log, [sys.executable, meson / "meson.py", "setup", b, s, "--native-file", native, *self.options(r)], work)
+            self.run(log, [sys.executable, meson / "meson.py", "setup", b, s, "--cross-file" if cross else "--native-file", native,
+                           *self.options(r)], work)
             self.run(log, [self.tools["ninja"], "-C", b, "-j", self.jobs], work)
         for built, lib in r.libs.items():
             shutil.copyfile(b / built, new / "lib" / f"lib{lib}.a")
@@ -1141,10 +1178,10 @@ class Builder:
                            "-c", SHIM / shim.file, "-o", obj], work)
             # Apple's ar has no D; ZERO_AR_DATE does the same there.
             self.run(log, [self.tools["ar"], "rcs" if "apple" in self.target else "rcsD", new / "lib" / f"lib{shim.lib}.a", obj], work)
-        if self.windows:
+        if self.x64_windows:
             self.check_moves(log, sorted((new / "lib").glob("*.a")))
         elif r.name == "libjxl":
-            if b"gcc_except_tab" not in (new / "lib" / "libdfv_jxl.a").read_bytes():
+            if (b"__gxx_personality" if self.windows else b"gcc_except_tab") not in (new / "lib" / "libdfv_jxl.a").read_bytes():
                 raise Stop("libjxl was built without C++ exceptions after all: memory that runs out would be lost (see _UNIX).")
             if any(b"skcms_Transform" + cpu in p.read_bytes() for p in (new / "lib").glob("*.a") for cpu in (b"Hsw", b"Skx")):
                 raise Stop("skcms was built with AVX2 or AVX-512 copies after all, which nothing holds (see _NO_WIDE_SKCMS).")
@@ -1218,6 +1255,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description="Builds the C and C++ libraries of the native engine.")
     p.add_argument("--tools", default=os.environ.get("DFV_TOOLS"), help="the folder with the build tools (default: DFV_TOOLS)")
     p.add_argument("--perl", help="on Windows: Git's perl.exe")
+    p.add_argument("--target", choices=TARGETS, help=f"what to build for, when not this machine: on Windows {WINDOWS_ARM}")
     p.add_argument("--jobs", type=int, default=min(12, os.cpu_count() or 1))
     p.add_argument("--only", nargs="*", metavar="NAME", help="these libraries only (dav1d, libjxl, ..., probe)")
     p.add_argument("--keep", action="store_true", help="keep the build folders (out\\build)")
@@ -1231,13 +1269,13 @@ def main(argv=None):
             raise Stop(f"No library is named {n}: {', '.join(names)}.")
     sources = load_sources()
     if a.key:
-        b, named = Builder(a.tools, a.perl, a.jobs, a.keep), {s["name"]: (s, None) for s in sources if s["use"] != "read"}
+        b, named = Builder(a.tools, a.perl, a.jobs, a.keep, a.target), {s["name"]: (s, None) for s in sources if s["use"] != "read"}
         print(hashlib.sha256("".join(b.key(r, named) for r in RECIPES).encode()).hexdigest())
         return 0
     if a.fetch:
         fetch(sources)
     archives = check_archives(sources)
-    b = Builder(a.tools, a.perl, a.jobs, a.keep)
+    b = Builder(a.tools, a.perl, a.jobs, a.keep, a.target)
     stale = 0
     for r in RECIPES:
         name = r.name or "probe"

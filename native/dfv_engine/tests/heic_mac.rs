@@ -168,22 +168,50 @@ fn apart(a: &[u8], b: &[u8]) -> u8 {
     a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0)
 }
 
+/// How long each damaged file took, and in what. On GitHub's Intel Macs a test of them hadn't ended after 900 s (2026-12-29),
+/// and nothing told where the time went: so the slowest are named, and a test stops when they have had their time.
+struct Slow(std::time::Instant, Vec<(std::time::Duration, String)>);
+
+impl Slow {
+    fn new() -> Slow {
+        Slow(std::time::Instant::now(), Vec::new())
+    }
+
+    /// `work`, timed.
+    fn timed<T>(&mut self, i: usize, harm: &Harm, what: &str, work: impl FnOnce() -> T) -> T {
+        let began = std::time::Instant::now();
+        let got = work();
+        self.1.push((began.elapsed(), format!("{i}, {harm:?}, {what}")));
+        assert!(self.0.elapsed().as_secs() < 240, "after file {i} no time is left; {}", self.told());
+        got
+    }
+
+    fn told(&self) -> String {
+        let mut all: Vec<_> = self.1.iter().collect();
+        all.sort_by_key(|t| std::cmp::Reverse(t.0));
+        let of = |what: &str| all.iter().filter(|t| t.1.ends_with(what)).map(|t| t.0).sum::<std::time::Duration>();
+        format!("in all {:?} opened as the program does, {:?} by our road alone, {:?} by ImageIO alone; the slowest: {:#?}", of("opened"), of("our road"), of("ImageIO"), &all[..all.len().min(24)])
+    }
+}
+
 /// Files with bytes missing never get as far as a decoder of ours, whichever: nothing is put together from
 /// what is left. And whatever the harm, a refusal is in words.
 #[test]
 fn cut_files_are_no_pictures_of_ours() {
     #[cfg(target_os = "macos")]
     let _one = mac::one();
+    let mut slow = Slow::new();
     for (i, (file, harm, _)) in damaged().iter().enumerate() {
         if *harm == Harm::Cut {
             for any in [false, true] {
-                assert!(!matches!(heic_own(file, 2, any), Some(Ok(_))), "{i}: a picture of a cut file");
+                assert!(!matches!(slow.timed(i, harm, "our road", || heic_own(file, 2, any)), Some(Ok(_))), "{i}: a picture of a cut file");
             }
         }
-        if let Err(e) = load(file, 2) {
+        if let Err(e) = slow.timed(i, harm, "opened", || load(file, 2)) {
             assert!(in_words(&e), "{i}: {e:?}");
         }
     }
+    println!("told: {}", slow.told());
 }
 
 /// The pixels of every kind of picture its decoder takes.
@@ -286,6 +314,8 @@ mod mac {
             for Known(name, file, any, ..) in known() {
                 let before = counts();
                 match load(&file, 4) {
+                    // (ImageIO alone has no picture for the film's file, on either kind of Mac: GitHub's, 2026-12-29.)
+                    Err(e) if name == "a film's first picture" => println!("told: {name}, {what}: {}", e.reason),
                     Err(e) => wrong.push(format!("{name}: {e:?}")),
                     Ok(Read { how: said, size, px, .. }) => {
                         assert_eq!(said, "HEIC via ImageIO", "{name}, {what}");
@@ -337,12 +367,12 @@ mod mac {
         }
         let (all, sound) = (damaged(), known());
         let (mut ours, mut theirs, mut slowest, began) = (0, 0, Duration::ZERO, Instant::now());
-        let mut wrong = Vec::new();
+        let (mut wrong, mut slow) = (Vec::new(), Slow::new());
         for (i, (file, harm, which)) in all.iter().enumerate() {
             let (started, before) = (Instant::now(), counts());
-            let got = load(file, 1 + i % 4);
+            let got = slow.timed(i, harm, "opened", || load(file, 1 + i % 4));
             let asked = counts().by_imageio > before.by_imageio;
-            let _ = heic_own(file, 1 + i % 4, true);
+            let _ = slow.timed(i, harm, "our road", || heic_own(file, 1 + i % 4, true));
             slowest = slowest.max(started.elapsed());
             assert_eq!(counts().held, 0, "{i}: pictures left");
             assert!(!roads(&[Format::PLAIN]).is_empty(), "{i}: it cost all others the decoder");
@@ -361,7 +391,7 @@ mod mac {
             }
             ours += 1;
             mac_decoder_fails(1);
-            let other = load(file, 2);
+            let other = slow.timed(i, harm, "ImageIO", || load(file, 2));
             mac_decoder_fails(0);
             let from_sound = if got.size == sound[*which].3 { heic_own(&sound[*which].1, 2, *which == 3).unwrap().ok().map(|k| apart(&got.px, &k.2)) } else { None };
             let from_other = other.as_ref().ok().filter(|o| o.size == got.size).map(|o| apart(&got.px, &o.px));
@@ -376,6 +406,7 @@ mod mac {
             }
         }
         println!("told: {} damaged files in {:?}: {ours} read by VideoToolbox, {theirs} by ImageIO, the slowest in {slowest:?}", all.len(), began.elapsed());
+        println!("told: {}", slow.told());
         assert!(wrong.is_empty(), "{wrong:#?}");
         assert!(slowest < Duration::from_secs(20), "{slowest:?}");
         // And after them the sound ones are as before.

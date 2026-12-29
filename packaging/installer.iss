@@ -1,5 +1,9 @@
 ; Inno Setup script for DeepFieldViewer-Setup.exe. Built by packaging\build.ps1,
 ; which passes /DAppVersion=x.y.z (the version of native\dfv_app\Cargo.toml).
+; It holds two programs, for x86-64 and for Arm, and installs the one of the PC it
+; runs on (P6-N3f): whoever downloads it needn't know which that is, and an x86-64
+; program that an Arm PC has from before is replaced by Arm's own. X64Only leaves
+; Arm's out, for a try.
 ; Installs for the current user only: no admin. The AppId and the names are those
 ; of 1.1.0, the last version in Python, so that this one takes its place.
 
@@ -11,6 +15,9 @@
 #define AppCom "Deep Field Viewer.com"
 #ifndef Dist
   #define Dist "..\build\dist\Deep Field Viewer"
+#endif
+#ifndef DistArm
+  #define DistArm "..\build\dist\arm64\Deep Field Viewer"
 #endif
 #define AppKey "Software\Classes\Applications\Deep Field Viewer.exe"
 #define ProgId "DeepFieldViewer"
@@ -40,6 +47,7 @@ DisableProgramGroupPage=yes
 DisableDirPage=auto
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
+; (An Arm PC is one of these from Windows 11 on.)
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
@@ -69,10 +77,22 @@ Name: "openwith"; Description: "Add to the ""Open with"" menu for image files (T
 
 [Files]
 ; each by its name: nothing else gets in
-Source: "{#Dist}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#Dist}\{#AppCom}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#Dist}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#Dist}\licences.txt"; DestDir: "{app}"; Flags: ignoreversion
+#ifdef X64Only
+  #define OnX64 ""
+#else
+  #define OnX64 "; Check: not IsArm64"
+#endif
+Source: "{#Dist}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion{#OnX64}
+Source: "{#Dist}\{#AppCom}"; DestDir: "{app}"; Flags: ignoreversion{#OnX64}
+Source: "{#Dist}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion{#OnX64}
+Source: "{#Dist}\licences.txt"; DestDir: "{app}"; Flags: ignoreversion{#OnX64}
+; (Arm's come last: all is packed in one piece, and who needs only the first files needn't unpack the rest.)
+#ifndef X64Only
+Source: "{#DistArm}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion; Check: IsArm64
+Source: "{#DistArm}\{#AppCom}"; DestDir: "{app}"; Flags: ignoreversion; Check: IsArm64
+Source: "{#DistArm}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion; Check: IsArm64
+Source: "{#DistArm}\licences.txt"; DestDir: "{app}"; Flags: ignoreversion; Check: IsArm64
+#endif
 
 [InstallDelete]
 ; Python and its libraries, from 1.1.0 and before

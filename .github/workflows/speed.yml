@@ -39,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # (`rust`: whose licences the package names, and so what it is built with. Windows on Arm runs the x86-64 program.)
+        # (`rust`: whose licences the package names, and so what it is built with. Windows on Arm's is built on x86-64.)
         include:
           - { os: macos-26, on: macos-26, rust: macos, libraries: macos-26-own }
           - { os: macos-26-intel, on: macos-26-intel, rust: macos, libraries: macos-26-intel-own }
@@ -57,7 +57,7 @@ jobs:
             container:
               image: quay.io/pypa/manylinux_2_28_aarch64:2026.12.19-1@sha256:1f465d74b21124b939ef162897c89b92d97d287e3e82480618edd5a9ae5126a6
               volumes: ["/home/runner/.rustup:/opt/rustup", "/home/runner/.cargo:/opt/cargo"]
-          - { os: windows-11-arm, on: windows-2025, libraries: windows }
+          - { os: windows-11-arm, on: windows-2025, rust: windows-arm64, libraries: arm-windows, target: aarch64-pc-windows-gnullvm }
     runs-on: ${{ matrix.on }}
     container: ${{ matrix.container }}
     timeout-minutes: 90
@@ -68,6 +68,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - if: runner.os == 'Windows'
         uses: ./native/ci/windows-tools
+        with:
+          arm: "true"
       - name: The container's tools
         if: matrix.container
         run: |
@@ -79,12 +81,16 @@ jobs:
       - name: Rust, the version of the licences
         run: |
           if [ "$RUNNER_OS" = Windows ]; then
-            rust=$(sed -nE "s/^  Rust's standard library +([0-9.]+).*/\1/p" native/third_party/notices/windows.txt | head -1)-x86_64-pc-windows-gnu
+            rust=$(sed -nE "s/^  Rust's standard library +([0-9.]+).*/\1/p" native/third_party/notices/${{ matrix.rust }}.txt | head -1)-x86_64-pc-windows-gnu
           else
             rust=$(python3 packaging/unix.py rust ${{ matrix.rust }})
           fi
           rustup toolchain install "$rust" --profile minimal --no-self-update
           echo "RUSTUP_TOOLCHAIN=$rust" >> "$GITHUB_ENV"
+          if [ -n "${{ matrix.target }}" ]; then
+            rustup target add --toolchain "$rust" ${{ matrix.target }}
+            echo "CARGO_BUILD_TARGET=${{ matrix.target }}" >> "$GITHUB_ENV"
+          fi
       - name: NASM, kept
         if: runner.arch == 'X64' && runner.os != 'Windows'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -116,8 +122,8 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = Windows ]; then
             perl="$(cygpath -m /usr/bin/perl.exe)"
-            echo "with=--perl $perl" >> "$GITHUB_OUTPUT"
-            echo "key=$(python -I native/third_party/build_deps.py --perl "$perl" --key)" | tee -a "$GITHUB_OUTPUT"
+            echo "with=--target ${{ matrix.target }} --perl $perl" >> "$GITHUB_OUTPUT"
+            echo "key=$(python -I native/third_party/build_deps.py --target ${{ matrix.target }} --perl "$perl" --key)" | tee -a "$GITHUB_OUTPUT"
           else
             echo "key=$(python3 -I native/third_party/build_deps.py --key)" | tee -a "$GITHUB_OUTPUT"
           fi
@@ -127,7 +133,7 @@ jobs:
         timeout-minutes: 5
         continue-on-error: true
         with:
-          path: native/third_party/out
+          path: native/third_party/out${{ matrix.target && format('/{0}', matrix.target) || '' }}
           key: libraries-${{ matrix.libraries }}-${{ steps.libraries.outputs.key }}
           restore-keys: libraries-${{ matrix.libraries }}-
       - name: Build the libraries
@@ -140,8 +146,12 @@ jobs:
           time cargo build -p dfv_app --bin dfv_app --release --locked
           time cargo build -p dfv_engine --bin engine_bench --release --locked
           mkdir ../program
-          for p in dfv_app engine_bench; do cp target/release/$p* ../program/; done
+          for p in dfv_app engine_bench; do cp target/${{ matrix.target }}/release/$p* ../program/; done
           rm -f ../program/*.d ../program/*.pdb
+      # (Or Windows would emulate it there without a word, and the times would be that one's.)
+      - name: It is a program for Arm
+        if: runner.os == 'Windows'
+        run: python native/ci/import_check.py --for arm64 program/*.exe
       # (Which way of reading a PNG is the quickest on a Mac: docs/PHASE6_DESIGN.md, P6-N3d.)
       - name: The parts of reading a PNG, for the Macs
         if: runner.os == 'macOS'

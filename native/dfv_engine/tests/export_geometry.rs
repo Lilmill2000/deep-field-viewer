@@ -43,9 +43,10 @@ fn nums(j: &Json) -> Vec<f64> {
     list(j).iter().map(num).collect()
 }
 
-/// Whether sine and cosine are those Python's were on Windows, to the last bit.
+/// Whether sine and cosine are those Python's were on Windows, to the last bit. (The
+/// C runtime of Windows on Arm has its own, whose last bit nobody has promised.)
 fn exact() -> bool {
-    cfg!(windows) && !common::translated()
+    cfg!(all(windows, target_arch = "x86_64")) && !common::translated()
 }
 
 /// Exact equality, bit for bit (0.0 and -0.0 apart too). Elsewhere than on

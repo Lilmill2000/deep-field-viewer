@@ -62,6 +62,7 @@ pub fn felt(run: &mut std::process::Command) -> &mut std::process::Command {
 }
 
 /// Windows on Arm, which runs this program, made for x86-64, by translating it as it goes.
+/// (The one made for Arm runs there as any program does.)
 pub fn is_translated() -> bool {
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -70,7 +71,7 @@ pub fn is_translated() -> bool {
     let (mut its, mut machine) = (0, 0);
     // SAFETY: this process's pseudo handle and two live numbers.
     assert_ne!(unsafe { IsWow64Process2(GetCurrentProcess(), &mut its, &mut machine) }, 0);
-    machine == 0xAA64 // IMAGE_FILE_MACHINE_ARM64
+    machine == 0xAA64 && cfg!(target_arch = "x86_64") // IMAGE_FILE_MACHINE_ARM64
 }
 
 /// The output of `run`, which sets itself a limit. None, and said, when Windows on Arm

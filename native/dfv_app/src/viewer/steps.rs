@@ -13,7 +13,9 @@
 //!   cycle counts (`QueryProcessCycleTime`, `QueryThreadCycleTime`, user and
 //!   kernel together) and the time-stamp counter are kept too; `tsc_hz`
 //!   (measured against the system clock since `init`) turns cycles into
-//!   CPU-seconds. Only when `init(true)`
+//!   CPU-seconds. (On Windows on Arm both counts are the CPU time of the ticks
+//!   after all, in 100 ns, and 0 before the first: `sys::tsc` says why; there
+//!   `t` tells more of a short step.) Only when `init(true)`
 //!   (DFV_TRACE or DFV_SIM_EXIT_AT set): an untraced run calls nothing but
 //!   one atomic load per step.
 //! - The messages the window gets during the show (`show_begin` to
@@ -356,7 +358,9 @@ mod sys {
     #[link(name = "kernel32", kind = "raw-dylib")]
     extern "system" {
         fn GetThreadDescription(thread: HANDLE, description: *mut *mut u16) -> i32;
+        #[cfg(target_arch = "x86_64")]
         fn QueryProcessCycleTime(process: HANDLE, cycles: *mut u64) -> i32;
+        #[cfg(target_arch = "x86_64")]
         fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> i32;
         fn LocalFree(mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     }
@@ -372,12 +376,22 @@ mod sys {
     }
 
     /// The time-stamp counter (the unit of Windows' cycle times).
+    #[cfg(target_arch = "x86_64")]
     pub fn tsc() -> u64 {
         // SAFETY: RDTSC exists on every x86-64 CPU.
         unsafe { core::arch::x86_64::_rdtsc() }
     }
 
+    /// On Arm Windows counts a core's own cycles, whose length changes with its speed and which no clock
+    /// runs with: "cycles" are the CPU time there, in its 100 ns (it moves with the clock's ticks), and this a clock.
+    #[cfg(not(target_arch = "x86_64"))]
+    pub fn tsc() -> u64 {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64 / 100 + 1
+    }
+
     /// The process's cycles (every thread, user and kernel).
+    #[cfg(target_arch = "x86_64")]
     pub fn process_cycles() -> u64 {
         let mut c = 0u64;
         // SAFETY: the pseudo-handle and a u64 to write.
@@ -385,11 +399,28 @@ mod sys {
         c
     }
 
+    #[cfg(not(target_arch = "x86_64"))]
+    pub fn process_cycles() -> u64 {
+        ticks(process_cpu())
+    }
+
+    #[cfg(target_arch = "x86_64")]
     pub fn thread_cycles(h: Handle) -> u64 {
         let mut c = 0u64;
         // SAFETY: a thread handle with query rights and a u64 to write.
         unsafe { QueryThreadCycleTime(HANDLE(h as *mut _), &mut c) };
         c
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    pub fn thread_cycles(h: Handle) -> u64 {
+        thread_cpu(h).map_or(0, ticks)
+    }
+
+    /// Seconds, user and kernel, in 100 ns (nothing where they weren't told).
+    #[cfg(not(target_arch = "x86_64"))]
+    fn ticks((user, kernel): (f64, f64)) -> u64 {
+        ((user + kernel) * 1e7).round() as u64
     }
 
     fn secs(ft: FILETIME) -> f64 {
@@ -559,6 +590,16 @@ mod tests {
     #[test]
     fn stamps_once_each_with_counters() {
         init(true);
+        // Where the counts move with the clock's ticks (Windows on Arm) they are 0 for the first 15.6 ms of
+        // work: it works until they have moved. Another test's thread may be the one that called `init` first.
+        let (me, at) = *UI.get().unwrap();
+        let mine = me == here().0;
+        let from = std::time::Instant::now();
+        while process_cycles() == 0 || mine && thread_cycles(at) == 0 {
+            assert!(from.elapsed().as_secs() < 60, "the counts never move: {} {}", process_cycles(), thread_cycles(at));
+            std::hint::black_box((0..200_000u64).fold(1, |n: u64, i| n.wrapping_mul(6364136223846793005).wrapping_add(i)));
+        }
+        let ticks = cfg!(all(windows, not(target_arch = "x86_64")));
         stamp(Step::Main);
         stamp(Step::Main);
         spawned();
@@ -571,7 +612,7 @@ mod tests {
         let d = v.iter().find(|s| s.step == Step::Dpi as usize).unwrap();
         assert!(d.t > 1e9 && d.proc_user >= 0.0 && d.proc_kernel >= 0.0 && d.faults > 0 && d.private > 0 && d.ws > 0, "{d:?}");
         assert!(d.ui_user >= 0.0 && d.threads >= 1, "{d:?}");
-        assert!(d.proc_cycles > 0 && d.ui_cycles > 0 && d.tsc > 0, "{d:?}");
+        assert!(d.proc_cycles > 0 && (d.ui_cycles > 0 || ticks && !mine) && d.tsc > 0, "{d:?}");
         let j = json(&v);
         assert!(j.starts_with("[[\"main\",") && j.contains("[\"dpi\","), "{j}");
         let c = cpu_json();

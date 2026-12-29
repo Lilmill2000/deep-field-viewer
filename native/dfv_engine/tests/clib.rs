@@ -1053,14 +1053,18 @@ fn for_the_children() -> std::path::PathBuf {
 }
 
 /// `DFV_SIM_CPU` names x86's instruction sets: on Arm it changes nothing, and
-/// each library uses NEON (5; highway, for libjxl, also SVE: 6).
+/// each library uses NEON (5; highway, for libjxl, also SVE: 6). On Windows on
+/// Arm highway is built with NEON as its only target, chooses nothing when it
+/// runs and so tells 0, which its probe has for that: levels 1 and 2 here.
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn every_library_uses_neon_whatever_is_held() {
     let dir = for_the_children();
     let free = child(&dir, "");
     let held = child(&dir, "sse2");
-    assert!(free == held && free.len() == 5 && free.iter().all(|&l| l >= 5), "{free:?} {held:?}");
+    let fixed = |i: usize| cfg!(windows) && (i == 1 || i == 2);
+    let neon = free.iter().enumerate().all(|(i, &l)| l >= 5 || fixed(i) && l == 0);
+    assert!(free == held && free.len() == 5 && neon, "{free:?} {held:?}");
     for name in ["av1", "obu", "jxl", "jxl_lossless", "webp"] {
         let read = |cpu: &str| std::fs::read(dir.join(format!("{name}.{cpu}"))).unwrap();
         assert!(read("") == read("sse2"), "{name} differs");

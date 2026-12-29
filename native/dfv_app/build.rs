@@ -11,7 +11,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     resource::link();
-    if std::env::var("TARGET").is_ok_and(|target| target == "x86_64-pc-windows-gnu") {
+    if std::env::var("TARGET").is_ok_and(|target| target.contains("-pc-windows-gnu")) {
         println!("cargo:rustc-link-arg-bin=dfv_app=-Xlinker");
         println!("cargo:rustc-link-arg-bin=dfv_app=--stack=0x200000,0x20000");
     }

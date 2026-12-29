@@ -3,10 +3,10 @@ many passed, failed and were skipped, and why (native.yml, PHASE6_DESIGN 7.2).
 
     python3 native/ci/run_tests.py build     builds them; what is built stands in target/quick/tests.json
     python3 native/ci/run_tests.py run       runs those; exit code 1 when one fails
-    python3 native/ci/run_tests.py pack DIR  copies them where another machine finds them (Windows on Arm
-                                             runs the x86-64 programs: that is what it gets)
+    python3 native/ci/run_tests.py pack DIR  copies them where another machine finds them
 
-`run` takes --report FILE: the same as JSON, for report.py; and --part 1 or 2, for
+`build` makes them for the target in CARGO_BUILD_TARGET, if that is set (Windows on Arm's are
+made on x86-64, native.yml). `run` takes --report FILE: the same as JSON, for report.py; and --part 1 or 2, for
 a slow machine: the few that take as long as all others together, or those others
 (two machines then share the work). Without the fat LTO of the program that
 ships: on 50 test programs that takes half an hour.
@@ -212,7 +212,8 @@ def why_said(why):
 def run(report, part):
     with open(LIST, encoding="utf-8") as fh:
         tests = json.load(fh)["tests"]
-    os.makedirs(os.path.join(QUICK, "tmp"), exist_ok=True)      # (CARGO_TARGET_TMPDIR; cargo isn't always there)
+    for folder in {t["program"].rpartition("/release/")[0] for t in tests}:     # (CARGO_TARGET_TMPDIR; cargo isn't always there)
+        os.makedirs(os.path.join(NATIVE, folder, "tmp"), exist_ok=True)
     everything, bad = {}, []
     assert LONG <= {t["name"] for t in tests}, "a test program in LONG has another name now"
     jobs = [(t, ()) for t in tests if not part or (t["name"] in LONG) == (part == 1)]

@@ -42,6 +42,7 @@ ASKED = {
 PAGE = """| Your system | File |
 |---|---|
 | Windows 10 or 11 | `{setup}` (installs for you alone), or `{portable}` (unpack and run) |
+| Windows 11 on Arm | the same `{setup}`, which installs the program for Arm there, or `{portable-arm64}` (unpack and run) |
 | macOS 11 or later, Intel and Apple silicon | `{dmg}` |
 | Linux, x86-64 | `{appimage-x64}` (one file), or `{tar-x64}` (unpack and run) |
 | Linux, 64-bit Arm | `{appimage-arm64}` (one file), or `{tar-arm64}` (unpack and run) |
@@ -58,7 +59,8 @@ What it does, its formats and its limits: [README](https://github.com/Lilmill200
 def packages(version):
     """{artifact: {what: the package's file name}}."""
     names = unix.names(version)
-    return {"windows-package": {"setup": f"DeepFieldViewer-{version}-Setup.exe", "portable": f"DeepFieldViewer-{version}-Portable.zip"},
+    windows = {"setup": "Setup.exe", "portable": "Portable.zip", "portable-arm64": "Portable-arm64.zip"}
+    return {"windows-package": {k: f"DeepFieldViewer-{version}-{end}" for k, end in windows.items()},
             **{f"linux-package-{a}": {k: names[k] for k in (f"tar-{a}", f"appimage-{a}")} for a in ("x64", "arm64")},
             "macos-package": {"dmg": names["dmg"]}}
 

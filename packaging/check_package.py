@@ -1,20 +1,23 @@
 """Look at a package before anyone else does (P6-R2 to R4): build.ps1 and both build.sh run it.
 
-    python packaging/check_package.py app                 the app folder, build/dist/Deep Field Viewer
-    python packaging/check_package.py release --iscc ISCC.exe
-                                                          that, and the installer and the zip in build/release
+    python packaging/check_package.py app [x64|arm64]     the app folder, build/dist/Deep Field Viewer (Arm's:
+                                                          build/dist/arm64/Deep Field Viewer)
+    python packaging/check_package.py release --iscc ISCC.exe [--x64-only]
+                                                          both, and the installer and the zips in build/release
     python3 packaging/check_package.py linux ARCH BUILD RELEASE [--runtime FILE]
                                                           BUILD/AppDir, the .tar.gz and, with --runtime, the AppImage
     python3 packaging/check_package.py mimes [FOLDER]     Linux' list of file types with ours beside it
     python3 packaging/check_package.py macos DMG          the .app and what lies beside it, in the .dmg
 
 Windows:
-- The folder, the installer and the zip hold FILES and nothing else, byte for byte the same.
-- They are within LIMIT; the uninstaller that Inno Setup adds is told apart (PHASE6_DESIGN 1.3).
+- Each folder and its zip hold FILES and nothing else, byte for byte the same; the installer holds both folders' files.
+- Each is for its kind of PC (the machine in the programs' headers, which DLLs they ask for, whose licences lie beside them).
+- What one PC gets is within LIMIT; the uninstaller that Inno Setup adds is told apart (PHASE6_DESIGN 1.3).
 - Nowhere in them is a path or a name of the PC that built them. The installer is packed: a
   twin of it, made from the same script with nothing packed, is looked through instead.
 - Both programs have the version of native/dfv_app/Cargo.toml.
-- The zip, unpacked in a folder of its own, converts a picture through the console helper.
+- The zip, unpacked in a folder of its own, converts a picture through the console helper. (Arm's can't run on the PC
+  that builds it: packaging/windows/test_setup.py does that on one with Arm.)
 
 Linux and macOS: the same files, their modes and links, sizes, traces, the version, the pictures of the icon, only
 libraries that every system has and none newer than the oldest system (native/ci/needs.py), and a picture converted by
@@ -37,13 +40,16 @@ import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+sys.path[:0] = [str(HERE), str(HERE.parent / "native" / "ci")]
 import filetypes  # noqa: E402
+import import_check  # noqa: E402
 import unix  # noqa: E402
 
 REPO = HERE.parent
 NAME = filetypes.NAME
-DIST = REPO / "build" / "dist" / NAME
+# The folder for each kind of PC, its programs' machine, its list in native/third_party/notices.
+KINDS = {"x64": (REPO / "build" / "dist" / NAME, import_check.X64, "windows"),
+         "arm64": (REPO / "build" / "dist" / "arm64" / NAME, import_check.ARM64, "windows-arm64")}
 RELEASE = REPO / "build" / "release"
 PROGRAMS = (f"{NAME}.exe", f"{NAME}.com")
 FILES = {*PROGRAMS, "LICENSE.txt", "licences.txt"}
@@ -90,51 +96,66 @@ def version_of(program):
     return tuple(told)
 
 
-def check_app(version):
-    there = {p.relative_to(DIST).as_posix() for p in DIST.rglob("*")}
-    must(there == FILES, f"the app folder holds {sorted(there)}, not {sorted(FILES)}")
+def check_app(version, kind):
+    dist, machine, notices = KINDS[kind]
+    there = {p.relative_to(dist).as_posix() for p in dist.rglob("*")}
+    must(there == FILES, f"the app folder for {kind} holds {sorted(there)}, not {sorted(FILES)}")
     for name in sorted(FILES & there):
-        found = traces((DIST / name).read_bytes())
-        must(not found, f"{name} holds {len(found)} traces of this PC, such as {found[:3]}")
+        found = traces((dist / name).read_bytes())
+        must(not found, f"{name} for {kind} holds {len(found)} traces of this PC, such as {found[:3]}")
         if name in PROGRAMS:
-            must(version_of(DIST / name) == (NAME, version, version), f"{name} says it is {version_of(DIST / name)}, not {version}")
-    size = sum((DIST / n).stat().st_size for n in there)
-    print(f"app folder: {len(there)} files, {size:,} bytes ({size / 1048576:.1f} MB); no trace of this PC in them")
+            must(version_of(dist / name) == (NAME, version, version), f"{name} for {kind} says it is {version_of(dist / name)}, not {version}")
+            must(import_check.machine(dist / name) == machine, f"{name} for {kind} is for another processor ({import_check.machine(dist / name):#x})")
+            wrong = import_check.check(dist / name)
+            must(not wrong, f"{name} for {kind} won't start on every PC: {'; '.join(wrong)}")
+            print(f"{kind}, {name}: {(dist / name).stat().st_size:,} bytes; asks for {' '.join(sorted(import_check.imports(dist / name)))}")
+    must("licences.txt" not in there or (dist / "licences.txt").read_bytes().replace(b"\r\n", b"\n") == unix.notices(notices),
+         f"licences.txt for {kind} is not notices/{notices}.txt")
+    size = sum((dist / n).stat().st_size for n in there)
+    must(size <= LIMIT, f"the program's files for {kind} take {size:,} bytes, more than {LIMIT:,}")
+    print(f"app folder for {kind}: {len(there)} files, {size:,} bytes ({size / 1048576:.1f} MB); no trace of this PC in them")
     return size
 
 
-def check_installer(version, iscc, size):
+def check_installer(version, iscc, sizes):
     setup = RELEASE / f"DeepFieldViewer-{version}-Setup.exe"
     must(version_of(setup)[1] == version, f"the installer says it is {version_of(setup)}")
     with tempfile.TemporaryDirectory(prefix="dfv-twin-") as tmp:
-        made = subprocess.run([iscc, "/DPlain", f"/DAppVersion={version}", f"/O{tmp}", "/Ftwin", str(HERE / "installer.iss")],
+        made = subprocess.run([iscc, "/DPlain", *(["/DX64Only"] if "arm64" not in sizes else []), f"/DAppVersion={version}", f"/O{tmp}", "/Ftwin", str(HERE / "installer.iss")],
                               capture_output=True, text=True, errors="replace")
         if made.returncode:
             return must(False, f"the installer's twin was not made: {made.stdout[-400:]}{made.stderr[-400:]}")
         packed = {Path(p.strip()) for p in re.findall(r"^\s*(?:Compressing|Storing)(?: \(\w+\))?: (.*?)(?:\s+\([\d., ]+\))?$", made.stdout, re.M)}
-        must({p.resolve() for p in packed} == {(DIST / n).resolve() for n in FILES}, f"the installer holds {sorted(map(str, packed))}")
+        must({p.resolve() for p in packed} == {(KINDS[k][0] / n).resolve() for k in sizes for n in FILES}, f"the installer holds {sorted(map(str, packed))}")
         twin = (Path(tmp) / "twin.exe").read_bytes()
-    for name in FILES:
-        must((DIST / name).read_bytes() in twin, f"{name} is not in the installer as it is in the app folder")
+    for kind in sizes:
+        for name in FILES:
+            must((KINDS[kind][0] / name).read_bytes() in twin, f"{name} for {kind} is not in the installer as it is in the app folder")
     for what, data in (("the installer", setup.read_bytes()), ("the installer's twin", twin)):
         found = traces(data)
         must(not found, f"{what} holds {len(found)} traces of this PC, such as {found[:3]}")
     # (What Setup leaves behind as unins000.exe: Inno Setup's own program, with our icon.)
     own = next(p.stat().st_size for p in (Path(iscc).with_name("Setup.e32"), Path(iscc)) if p.is_file())
-    must(size <= LIMIT, f"the program's files take {size:,} bytes, more than {LIMIT:,}")
-    print(f"installer: {setup.stat().st_size:,} bytes; its {len(packed)} files are the app folder's; installed "
-          f"{size + own:,} bytes ({(size + own) / 1048576:.1f} MB), {own:,} of them the uninstaller; the program's own {size / 1048576:.1f} MB of {LIMIT / 1048576:.0f}")
+    print(f"installer: {setup.stat().st_size:,} bytes ({setup.stat().st_size / 1048576:.1f} MB) for {' and '.join(sizes)}; its {len(packed)} files are the app folders'")
+    for kind, size in sizes.items():
+        print(f"installed on {kind}: {size + own:,} bytes ({(size + own) / 1048576:.1f} MB), {own:,} of them the uninstaller; "
+              f"the program's own {size / 1048576:.1f} MB of {LIMIT / 1048576:.0f}")
 
 
-def check_zip(version):
-    file = RELEASE / f"DeepFieldViewer-{version}-Portable.zip"
+def zip_name(version, kind):
+    return f"DeepFieldViewer-{version}-Portable{'-arm64' if kind == 'arm64' else ''}.zip"
+
+
+def check_zip(version, kind):
+    dist, file = KINDS[kind][0], RELEASE / zip_name(version, kind)
     with tempfile.TemporaryDirectory(prefix="dfv zip ") as tmp, zipfile.ZipFile(file) as z:
         names = {n for n in z.namelist() if not n.endswith("/")}
         must(names == {f"{NAME}/{n}" for n in FILES}, f"the zip holds {sorted(names)}")
-        must(all(z.read(n) == (DIST / n.split("/")[1]).read_bytes() for n in names), "the zip's files are not the app folder's")
-        z.extractall(tmp)
-        convert(Path(tmp) / NAME / PROGRAMS[1], version, Path(tmp))
-    print(f"zip: {file.stat().st_size:,} bytes; unpacked it converts")
+        must(all(z.read(n) == (dist / n.split("/")[1]).read_bytes() for n in names), "the zip's files are not the app folder's")
+        if kind == "x64":
+            z.extractall(tmp)
+            convert(Path(tmp) / NAME / PROGRAMS[1], version, Path(tmp))
+    print(f"zip for {kind}: {file.stat().st_size:,} bytes; " + ("unpacked it converts" if kind == "x64" else "it runs on Arm alone, so it is tried there"))
 
 
 def convert(program, version, folder, more=None):
@@ -352,8 +373,9 @@ def check_needs_of_a_mac(ask, program):
 def main():
     ap = argparse.ArgumentParser(description="Look at a package.")
     ap.add_argument("what", choices=("app", "release", "linux", "mimes", "macos"))
-    ap.add_argument("where", nargs="*", help="linux: ARCH BUILD RELEASE; mimes: the folder of shared-mime-info; macos: the .dmg")
+    ap.add_argument("where", nargs="*", help="app: x64 (or nothing) or arm64; linux: ARCH BUILD RELEASE; mimes: the folder of shared-mime-info; macos: the .dmg")
     ap.add_argument("--iscc", help="Inno Setup's compiler")
+    ap.add_argument("--x64-only", action="store_true", help="a try without Windows on Arm, not to be shipped")
     ap.add_argument("--runtime", type=Path, help="the start of the AppImage")
     a = ap.parse_args()
     version = filetypes.version()
@@ -368,10 +390,18 @@ def main():
         if faults:
             sys.exit("NOT TO BE SHIPPED:\n- " + "\n- ".join(faults))
         return
-    size = check_app(version)
+    if a.what == "app":
+        kinds = a.where or ["x64"]
+        if len(kinds) != 1 or kinds[0] not in KINDS:
+            ap.error("app [x64|arm64]")
+    else:
+        kinds = ["x64"] if a.x64_only else list(KINDS)
+    sizes = {kind: check_app(version, kind) for kind in kinds}
     if a.what == "release":
-        check_installer(version, a.iscc or shutil.which("ISCC") or ap.error("--iscc is needed"), size)
-        check_zip(version)
+        check_alone(RELEASE, {f"DeepFieldViewer-{version}-Setup.exe", *(zip_name(version, k) for k in kinds)})
+        check_installer(version, a.iscc or shutil.which("ISCC") or ap.error("--iscc is needed"), sizes)
+        for kind in kinds:
+            check_zip(version, kind)
     if faults:
         sys.exit("NOT TO BE SHIPPED:\n- " + "\n- ".join(faults))
 

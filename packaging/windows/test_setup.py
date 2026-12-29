@@ -9,6 +9,12 @@ the user's registry and folders, and opens the program's window. Anywhere else i
         the published 1.1.0, then this one over it while 1.1.0 shows a picture: it is closed, Python is
         gone, the program is the new one, what the user had chosen and set is there. Then this one over
         itself, with the new viewer open. The old entries open a picture; uninstalled as above
+        (1.1.0 is a program for x86-64: on Windows on Arm this is also the way from there to Arm's own)
+    python packaging/windows/test_setup.py portable ZIP
+        unpacked in a folder of its own its program is one for this PC and converts a picture; nothing is installed
+
+Whatever is installed has to be the program for the PC it is installed on: the same installer puts
+x86-64's on the one and Arm's on the other.
 
 What is looked at in the registry is asked for through `Registry`, so that
 tests_native/test_packages.py can try it on what installer.iss would write, without an install.
@@ -21,11 +27,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_package  # noqa: E402
 import filetypes  # noqa: E402
+import import_check  # noqa: E402  (check_package.py knows where it is)
 
 NAME = filetypes.NAME
 EXE, COM = check_package.PROGRAMS
@@ -220,6 +228,28 @@ def install_over_open(setup, command, app, tmp):
     installed(app, filetypes.version())
 
 
+def this_pc():
+    """The machine of this PC, as a program's header has it, whatever this Python is made for."""
+    import ctypes
+    kernel, its, machine = ctypes.WinDLL("kernel32"), ctypes.c_ushort(), ctypes.c_ushort()
+    kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel.IsWow64Process2.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ushort), ctypes.POINTER(ctypes.c_ushort)]
+    must(kernel.IsWow64Process2(kernel.GetCurrentProcess(), ctypes.byref(its), ctypes.byref(machine)), "Windows doesn't say what kind of PC this is")
+    return machine.value
+
+
+def of_this_pc(folder):
+    """Both programs, and the licences beside them, are those for this PC."""
+    kind = next((k for k, (_, machine, _) in check_package.KINDS.items() if machine == this_pc()), None)
+    must(kind, f"there is no program for this PC ({this_pc():#x})")
+    for name in check_package.PROGRAMS:
+        its = import_check.machine(folder / name)
+        must(its == this_pc(), f"{name} is for another processor ({its:#x}) than this PC's ({this_pc():#x})")
+    list_of = check_package.unix.notices(check_package.KINDS[kind][2])
+    must((folder / "licences.txt").read_bytes().replace(b"\r\n", b"\n") == list_of, f"licences.txt is not the list for {kind}")
+    print(f"both programs are the ones for {kind}, as this PC is, and so are the licences")
+
+
 def installed(app, version):
     """The program's folder after an install."""
     there = {p.relative_to(app.parent).as_posix() for p in app.parent.rglob("*")}
@@ -230,24 +260,31 @@ def installed(app, version):
     must(own <= check_package.LIMIT, f"installed its own files take {own:,} bytes")
     for name in check_package.PROGRAMS:
         must(check_package.version_of(app.with_name(name))[1] == version, f"{name} is of another version")
+    of_this_pc(app.parent)
     print(f"installed: {len(there)} files, {size:,} bytes ({size / 1048576:.1f} MB)")
-
 
 
 def not_ours(new):
     """Of what is new in the registry, what Windows wrote for an app of its Store that it set up meanwhile
-    (seen on GitHub's windows-2025, 2026-12-28 and 29), without what names DFV: the classes that hold one of
-    its AppX names, and what lies under a package's full name (Name_1.2.3.4_x64__publisher; DFV is no package)."""
-    package = re.compile(r"\\[\w.-]+_\d+(\.\d+){3}_\w*_[\w.-]*_[a-z0-9]{13}(\\|$)", re.I)
-    of = lambda key: "\\".join(key.split("\\")[:3]) if key.startswith(WATCHED[0] + "\\") else None
+    (GitHub's windows-2025 sets up Windows' Security app on 3 of 4 runs, 2026-12-28 and 29). Nothing is, unless
+    an app's AppX name is there. Then it is all that DFV would not write: what doesn't name it, in RegisteredApplications
+    and in classes that are no file ending's; an ending's class only where it holds an AppX name."""
     text = lambda entry: f"{entry[0]}\\{entry[1] or ''}"
-    stores = {of(e[0]) for e in new if re.search(r"\\AppX[a-z0-9]{32}(\\|$)", text(e))} - {None}
-    theirs = {e for e in new if of(e[0]) in stores or package.search(e[0])}
-    # (And the new keys above a package's, which hold nothing else.)
-    above = {e for e in new if e[1] is None and any(k.startswith(e[0] + "\\") for k, _ in theirs)
-             and all(o in theirs or o == e or (o[1] is None and any(k.startswith(o[0] + "\\") for k, _ in theirs))
-                     for o in new if o[0] == e[0] or o[0].startswith(e[0] + "\\"))}
-    return {e for e in theirs | above if not re.search("deep.?field|dfv", text(e), re.I)}
+    its = {e for e in new if re.search(r"[\\.]AppX[a-z0-9]{32}(\W|$)", text(e))}
+    if not its:
+        return set()
+    classes, programs = WATCHED[0] + "\\", WATCHED[1]
+    of = lambda key: "\\".join(key.split("\\")[:3])
+    held = {of(k) for k, _ in its}
+
+    def theirs(entry):
+        key = entry[0]
+        if re.search("deep.?field|dfv", text(entry), re.I):
+            return False
+        if key.startswith(classes):
+            return of(key) in held or not key.startswith((classes + ".", classes + "SystemFileAssociations"))
+        return key == programs or key.startswith(programs + "\\")
+    return {e for e in new if theirs(e)}
 
 
 def uninstall(app, registry, before, files_before):
@@ -267,12 +304,20 @@ def uninstall(app, registry, before, files_before):
 
 def main():
     ap = argparse.ArgumentParser(description="Install, update and uninstall the Windows package, on GitHub's machines only.")
-    ap.add_argument("what", choices=("install", "update"))
-    ap.add_argument("setup", type=Path)
+    ap.add_argument("what", choices=("install", "update", "portable"))
+    ap.add_argument("setup", type=Path, help="the installer, or the zip")
     ap.add_argument("--old", type=Path)
     a = ap.parse_args()
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         sys.exit("This installs and uninstalls Deep Field Viewer: on GitHub's own machines only.")
+    if a.what == "portable":
+        with tempfile.TemporaryDirectory(prefix="dfv zip ") as folder, zipfile.ZipFile(a.setup) as z:
+            z.extractall(folder)
+            of_this_pc(Path(folder) / NAME)
+            check_package.convert(Path(folder) / NAME / COM, filetypes.version(), Path(folder))
+        must(not check_package.faults, "; ".join(check_package.faults))
+        print(f"{a.setup.name}: unpacked it converts")
+        return
     app = Path(os.environ["LOCALAPPDATA"]) / "Programs" / NAME / EXE
     must(not app.parent.exists(), f"{app.parent} is there already")
     registry, version = Registry(), filetypes.version()

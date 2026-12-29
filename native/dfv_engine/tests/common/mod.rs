@@ -20,7 +20,8 @@ pub fn translated() -> bool {
         const ARM64: u16 = 0xAA64;
         let (mut runs_as, mut machine) = (0, 0);
         // SAFETY: this process, and two places to write to.
-        return unsafe { IsWow64Process2(GetCurrentProcess(), &mut runs_as, &mut machine) } != 0 && machine == ARM64;
+        let arm = unsafe { IsWow64Process2(GetCurrentProcess(), &mut runs_as, &mut machine) } != 0 && machine == ARM64;
+        return arm && cfg!(target_arch = "x86_64");
     }
     #[cfg(not(windows))]
     false

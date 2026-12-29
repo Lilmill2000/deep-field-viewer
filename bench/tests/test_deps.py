@@ -1,5 +1,5 @@
 """The builder of the C and C++ libraries (native/third_party/build_deps.py, run by
-`native\\build_app.ps1 -Deps`; PHASE5_DESIGN 3.3) and the import check (bench/import_check.py):
+`native\\build_app.ps1 -Deps`; PHASE5_DESIGN 3.3) and the import check (native/ci/import_check.py):
 
   1. a source archive that is missing or is not the approved one (its SHA-256) stops the build before
      anything is unpacked, naming the URL it comes from; sources only read ("read") are not asked for;
@@ -10,8 +10,9 @@
   4. sources.toml, the builder and dfv_engine/build.rs name the same libraries, and each system's notices hold
      (native/third_party/notices/*.txt) the licence of each, word for word, with those that only a source file carries; what can throw in libjxl is
      bound through its guarded shim, and libjxl has no AVX2 code that highway's switch does not hold;
+     The libraries for Windows on Arm (P6-N3f) are the same but for the compiler, its flags and one edit, which fits;
   5. what stands built in native/third_party/out is up to date, and the native binaries import only
-     Windows' own DLLs and msvcrt.dll;
+     Windows' own DLLs and msvcrt.dll, one for Arm ucrtbase.dll instead;
   6. with DFV_RELEASE=1 (the last gate, R8 in PHASE6_DESIGN 8): no crate in Cargo.lock is one that was taken
      before it was 14 days old and still isn't. Without it that is only said.
 
@@ -20,14 +21,15 @@
 No window, no download; 3 compiles one small C file. Exits 1 on the first failure. Also runs under pytest
 (test_* functions). A check whose tools or built files are missing says so and is skipped.
 """
-import dataclasses, datetime, os, re, shutil, subprocess, sys, tempfile
+import dataclasses, datetime, os, re, shutil, subprocess, sys, tarfile, tempfile
 from pathlib import Path
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BENCH = os.path.dirname(HERE)
-sys.path.insert(0, BENCH)
-import import_check                                 # noqa: E402
 THIRD_PARTY = Path(BENCH).parent / "native" / "third_party"
+sys.path.insert(0, str(THIRD_PARTY.parent / "ci"))
+import import_check                                 # noqa: E402
 sys.path.insert(0, str(THIRD_PARTY))
 import build_deps as bd                             # noqa: E402
 
@@ -282,11 +284,44 @@ def test_what_stands_built_is_up_to_date():
             assert kept == set(bd.kept_licences(recipe)), folder
 
 
+def test_windows_on_arm():
+    """The same libraries by llvm-mingw's clang, in a folder of their own: nothing of x86-64's is built again for them."""
+    x64 = builder()
+    if not x64:
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        for name in ("aarch64-w64-mingw32-clang", "aarch64-w64-mingw32-clang++", "aarch64-w64-mingw32-windres", "llvm-ar", "llvm-ranlib"):
+            (Path(tmp) / "bin").mkdir(exist_ok=True)
+            shutil.copyfile(shutil.which("where", path=os.path.join(os.environ["SystemRoot"], "System32")), Path(tmp) / "bin" / f"{name}.exe")
+        with mock.patch.dict(os.environ, DFV_LLVM_MINGW=tmp), mock.patch.object(bd, "tool_versions", lambda tools: {n: str(p) for n, p in tools.items()}):
+            arm = bd.Builder(TOOLS, PERL, 4, False, bd.WINDOWS_ARM)
+    assert arm.out == bd.OUT / bd.WINDOWS_ARM and x64.out == bd.OUT
+    assert "nasm" not in arm.tools and all(str(tmp) in str(arm.tools[n]) for n in ("gcc", "g++", "ar", "ranlib", "windres"))
+    assert not any("mingw64" in p for p in arm.env["PATH"].split(os.pathsep)), arm.env["PATH"]
+    assert not any("sse" in f or "x86" in f for f in arm.t.flags) and "-march=armv8-a" in arm.t.flags
+    # Its edits: each stands once in the source that is built, or the build stops there.
+    sources = {s["name"]: s for s in bd.load_sources()}
+    for name, edits in arm.t.edits.items():
+        assert name in {r.name for r in bd.RECIPES} and name in sources
+        archive = bd.SRC / sources[name]["dir"] / sources[name]["file"]
+        if not archive.is_file():
+            print(f"  SKIPPED: {name}'s archive isn't here")
+            continue
+        with tarfile.open(archive) as tar:
+            for file, old, new in edits:
+                inside = next(m for m in tar if m.name.endswith("/" + file) or m.name == file)
+                assert tar.extractfile(inside).read().decode().replace("\r\n", "\n").count(old) == 1 and new != old, file
+
+
 def test_imports():
     # The reader itself: Python's own DLL needs the other C runtime.
     python = os.path.join(sys.base_prefix, f"python{sys.version_info[0]}{sys.version_info[1]}.dll")
     assert any(n.startswith("api-ms-win-crt-") for n in import_check.imports(python)), import_check.imports(python)
     assert import_check.check(python)
+    # One C runtime for each kind of PC, and never the other's.
+    for name, x64, arm in (("msvcrt.dll", True, False), ("ucrtbase.dll", False, True), ("api-ms-win-crt-heap-l1-1-0.dll", False, True), ("kernel32.dll", True, True),
+                           ("api-ms-win-core-synch-l1-2-0.dll", True, True), ("libunwind.dll", False, False), ("libc++.dll", False, False), ("vcruntime140.dll", False, False)):
+        assert (import_check.allowed(name), import_check.allowed(name, import_check.ARM64)) == (x64, arm), name
     for name in import_check.DEFAULT:
         path = os.path.join(import_check.RELEASE, name)
         if os.path.exists(path):

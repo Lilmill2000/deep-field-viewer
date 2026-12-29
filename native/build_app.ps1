@@ -10,6 +10,7 @@ still built by build.ps1, which this does not touch.
     powershell -ExecutionPolicy Bypass -File native\build_app.ps1 -Env
     powershell -ExecutionPolicy Bypass -File native\build_app.ps1 -Check
     powershell -ExecutionPolicy Bypass -File native\build_app.ps1 -Package
+    powershell -ExecutionPolicy Bypass -File native\build_app.ps1 -Arm [-Deps | -Env | -Package]
 
   -Test       also run the engine's and the app's tests
   -Deps       build the C and C++ libraries the engine links (dav1d, libjxl,
@@ -25,7 +26,7 @@ still built by build.ps1, which this does not touch.
               Git Bash lines), so that a direct `cargo` call can set the same
               variables; nothing is built
   -Check      only look whether the core, the engine and the program, with their tests,
-              compile for Linux and macOS (`cargo check` with
+              compile for Linux, macOS and Windows on Arm (`cargo check` with
               DFV_CHECK_ONLY=1: no C library is needed or linked; about half a
               minute each), and say what is left. Needs the targets of
               Rust's GNU toolchain: rustup target add --toolchain
@@ -34,6 +35,14 @@ still built by build.ps1, which this does not touch.
   -Package    the two programs that are shipped (packaging\build.ps1), into
               native\target\package: no path of the PC that builds them is in
               them, and Rust is the version whose licences the package names
+  -Arm        the same for Windows on Arm (aarch64-pc-windows-gnullvm), whose
+              files have folders of their own: native\target\package\
+              aarch64-pc-windows-gnullvm\release and so on. Needs llvm-mingw in
+              dev-tools\llvm-mingw, or in the folder DFV_LLVM_MINGW names
+              (native\ci\windows-tools\llvm-mingw.sh has which, its address
+              and its hash), and rustup target add --toolchain
+              stable-x86_64-pc-windows-gnu aarch64-pc-windows-gnullvm. Its tests
+              run only there (native.yml)
 
 The build tools are looked for in the folder DFV_TOOLS names, else in
 dev-tools in the user's own folder.
@@ -58,9 +67,13 @@ through turbojpeg-sys), so the build also gets, for the build only:
     winpthreads must all come from the one GCC. Seeing a linker outside its
     own folders, rustc also takes the C runtime's start-up objects from it.
     build.ps1 (dfv_core.dll) keeps Rust's own linker.
+For Windows on Arm (P6-N3f, PHASE6_DESIGN 7.5) the C and C++ compiler and the
+linker are llvm-mingw's clang and lld: GCC and Microsoft's linker can't, for the
+same reasons as above. rustc writes the import libraries itself there, and the C
+runtime is Windows' own (ucrtbase.dll).
 Never -march=native: every library picks its SIMD code at run time.
 #>
-param([switch]$Test, [switch]$Deps, [switch]$Env, [switch]$Check, [switch]$Package)
+param([switch]$Test, [switch]$Deps, [switch]$Env, [switch]$Check, [switch]$Package, [switch]$Arm)
 $ErrorActionPreference = 'Stop'
 
 $cargo = Get-Command cargo -ErrorAction SilentlyContinue
@@ -74,13 +87,16 @@ if (-not ((& rustup toolchain list) -match [regex]::Escape($gnu))) {
     & rustup toolchain install $gnu --profile minimal
     if ($LASTEXITCODE -ne 0) { throw 'Could not install the Rust GNU toolchain' }
 }
+$armTarget = 'aarch64-pc-windows-gnullvm'
+if ($Arm -and ($Test -or $Check)) { throw '-Arm goes with -Deps, -Env and -Package: the tests run on Windows on Arm alone, and -Check looks at that target anyway' }
 if ($Package) {
-    $notices = Join-Path $PSScriptRoot 'third_party\notices\windows.txt'
+    $list = if ($Arm) { 'windows-arm64.txt' } else { 'windows.txt' }
+    $notices = Join-Path $PSScriptRoot "third_party\notices\$list"
     $rust = (Select-String -Path $notices -Pattern "^  Rust's standard library +(\S+)").Matches[0].Groups[1].Value
     if ((& rustc "+$gnu" -V) -notlike "rustc $rust *") {
         $gnu = "$rust-x86_64-pc-windows-gnu"
         if (-not ((& rustup toolchain list) -match "^$([regex]::Escape($gnu))")) {
-            throw "third_party\notices\windows.txt holds the licences of Rust ${rust}: make it again (third_party\notices.py), or rustup toolchain install $gnu --profile minimal"
+            throw "third_party\notices\$list holds the licences of Rust ${rust}: make it again (third_party\notices.py), or rustup toolchain install $gnu --profile minimal"
         }
     }
 }
@@ -99,19 +115,34 @@ $vars = [ordered]@{
     'ASM_NASM' = "$tools\nasm-3.02\nasm.exe"
     'CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER' = "$tools\mingw64\bin\gcc.exe"
 }
+if ($Arm) {
+    # (Last on PATH: it has tools of the same names as WinLibs, which builds what runs here.)
+    $llvm = if ($env:DFV_LLVM_MINGW) { "$env:DFV_LLVM_MINGW\bin" } else { "$tools\llvm-mingw\bin" }
+    if (-not (Test-Path "$llvm\aarch64-w64-mingw32-clang.exe")) { throw "llvm-mingw is missing: $llvm (native\ci\windows-tools\llvm-mingw.sh)" }
+    $cPath += $llvm
+    $vars['CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER'] = "$llvm\aarch64-w64-mingw32-clang.exe"
+    $vars['CC_aarch64_pc_windows_gnullvm'] = "$llvm\aarch64-w64-mingw32-clang.exe"
+    $vars['CXX_aarch64_pc_windows_gnullvm'] = "$llvm\aarch64-w64-mingw32-clang++.exe"
+    $vars['AR_aarch64_pc_windows_gnullvm'] = "$llvm\llvm-ar.exe"
+    # (For libjpeg-turbo, whose CMake would take WinLibs' gcc.)
+    $vars['DFV_LLVM_MINGW'] = Split-Path -Parent $llvm
+    $vars['CMAKE_TOOLCHAIN_FILE_aarch64_pc_windows_gnullvm'] = "$PSScriptRoot\ci\windows-tools\windows-arm64.cmake" -replace '\\', '/'
+}
 if ($Check) {
     # turbojpeg-sys would build libjpeg-turbo for the other system: it is told there is one.
     $vars['DFV_CHECK_ONLY'] = '1'
     $vars['TURBOJPEG_SOURCE'] = 'explicit'
     $vars['TURBOJPEG_LIB_DIR'] = $PSScriptRoot
 }
-$out = 'target\release'
+$folder = if ($Arm) { "$armTarget\release" } else { 'release' }
+$out = "target\$folder"
 $goal = @()
+if ($Arm) { $goal += @('--target', $armTarget) }
 if ($Package) {
     # Panics name their source files: by these names, not by where they lie here.
     # (Of two that fit, the later one counts.)
-    $out = 'target\package\release'
-    $goal = @('--target-dir', 'target\package')
+    $out = "target\package\$folder"
+    $goal += @('--target-dir', 'target\package')
     $cargoHome = $env:CARGO_HOME
     if (-not $cargoHome) { $cargoHome = "$env:USERPROFILE\.cargo" }
     $vars['CARGO_ENCODED_RUSTFLAGS'] = @("$env:USERPROFILE=home", "$cargoHome\registry\src=crates", "$(Split-Path -Parent $PSScriptRoot)=dfv" |
@@ -142,7 +173,7 @@ if ($Deps) {
     if ($git) { $perl += Join-Path (Split-Path -Parent (Split-Path -Parent $git.Source)) 'usr\bin\perl.exe' }
     $perl = $perl | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $perl) { throw 'perl is missing: libaom''s build uses the one in Git for Windows (Git\usr\bin\perl.exe)' }
-    & $python -I (Join-Path $PSScriptRoot 'third_party\build_deps.py') --tools $tools --perl $perl
+    & $python -I (Join-Path $PSScriptRoot 'third_party\build_deps.py') --tools $tools --perl $perl @(if ($Arm) { '--target', $armTarget })
     if ($LASTEXITCODE -ne 0) { throw 'Building the C and C++ libraries failed (see above)' }
     exit 0
 }
@@ -158,7 +189,7 @@ try {
         $there = & rustup target list --installed --toolchain $gnu
         $failed = @()
         $passed = @()
-        foreach ($target in 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'x86_64-apple-darwin', 'aarch64-apple-darwin') {
+        foreach ($target in 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'x86_64-apple-darwin', 'aarch64-apple-darwin', $armTarget) {
             if ($there -notcontains $target) { Write-Host "${target}: skipped, Rust's part for it is not installed"; continue }
             foreach ($crate in 'dfv_core', 'dfv_engine', 'dfv_app') {
                 & cargo @toolchain check -p $crate --all-targets --release --locked --keep-going --message-format short --target $target
@@ -186,6 +217,7 @@ foreach ($name in 'dfv_app.exe', 'dfv_console.exe') {
     $exe = Join-Path $PSScriptRoot "$out\$name"
     $size = (Get-Item $exe).Length
     Write-Host "Built $exe ($([math]::Round($size / 1KB)) KB)"
-    # (It starts before every command. 250 KB, and its version.)
-    if ($name -eq 'dfv_console.exe' -and $size -gt 300KB) { throw "$name has $size bytes: at most 300 KB (docs/PHASE6_DESIGN.md 7.4)" }
+    # (It starts before every command. 250 KB, and its version. For Arm no one has measured it yet.)
+    $most = if ($Arm) { 400KB } else { 300KB }
+    if ($name -eq 'dfv_console.exe' -and $size -gt $most) { throw "$name has $size bytes: at most $most (docs/PHASE6_DESIGN.md 7.4)" }
 }

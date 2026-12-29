@@ -3,6 +3,10 @@
 # 0.2), each by its hash, unpacked once and kept in the cache.
 name: Windows build tools
 description: GCC, CMake and NASM by hash, Rust's GNU toolchain, and the build environment
+inputs:
+  arm:
+    description: "'true': also what builds for Windows on Arm (llvm-mingw, by hash, and Rust's library)"
+    default: "false"
 runs:
   using: composite
   steps:
@@ -29,3 +33,30 @@ runs:
           echo "ASM_NASM=$tools\\nasm-3.02\\nasm.exe"
           echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=$tools\\mingw64\\bin\\gcc.exe"
           echo "DFV_TOOLS=$tools"; } >> "$GITHUB_ENV"
+    - name: llvm-mingw, kept
+      if: inputs.arm == 'true'
+      id: arm
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/dev-tools-arm
+        key: windows-tools-arm-${{ hashFiles('native/ci/windows-tools/llvm-mingw.sh') }}
+    - name: llvm-mingw
+      if: inputs.arm == 'true' && steps.arm.outputs.cache-hit != 'true'
+      shell: bash
+      run: bash native/ci/windows-tools/llvm-mingw.sh
+    - name: What builds for Windows on Arm
+      if: inputs.arm == 'true'
+      shell: bash
+      run: |
+        rustup target add --toolchain stable-x86_64-pc-windows-gnu aarch64-pc-windows-gnullvm
+        # As `build_app.ps1 -Arm -Env` has them; it stays behind the other tools on PATH, some of which have the same names.
+        llvm="$(cygpath -w ~/dev-tools-arm/llvm-mingw)"
+        tools="$(cygpath -w ~/dev-tools)"
+        { echo "$llvm\\bin"; echo "$tools\\mingw64\\bin"; echo "$tools\\nasm-3.02"; echo "$tools\\cmake\\bin"; } >> "$GITHUB_PATH"
+        clang="$llvm\\bin\\aarch64-w64-mingw32-clang"
+        { echo "DFV_LLVM_MINGW=$llvm"
+          echo "CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER=$clang.exe"
+          echo "CC_aarch64_pc_windows_gnullvm=$clang.exe"
+          echo "CXX_aarch64_pc_windows_gnullvm=$clang++.exe"
+          echo "AR_aarch64_pc_windows_gnullvm=$llvm\\bin\\llvm-ar.exe"
+          echo "CMAKE_TOOLCHAIN_FILE_aarch64_pc_windows_gnullvm=$(cygpath -m "$PWD")/native/ci/windows-tools/windows-arm64.cmake"; } >> "$GITHUB_ENV"

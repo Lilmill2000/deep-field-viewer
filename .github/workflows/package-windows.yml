@@ -1,11 +1,11 @@
 # The Windows downloads (P6-R2, docs/PHASE6_DESIGN.md 7.4): the installer and the
-# portable zip, made by packaging/build.ps1 and tried on x86-64 and on Arm (where
-# Windows runs the same program). It publishes nothing: release.yml (R8) calls it
-# for a version tag and publishes what it leaves as the artifact `windows-package`.
+# portable zips, made by packaging/build.ps1 and tried on x86-64 and on Arm: the one
+# installer holds the programs for both and installs the PC's own (P6-N3f). It
+# publishes nothing: release.yml (R8) calls it for a version tag and publishes what it leaves as the artifact `windows-package`.
 #
 # Code signing (SignPath Foundation) switches on once the repository variable
 # SIGNPATH_ORGANIZATION_ID and the secret SIGNPATH_API_TOKEN exist, and for version
-# tags only, since a person has to approve every release there: both programs are
+# tags only, since a person has to approve every release there: the programs are
 # signed first, the installer is built around them, then the installer is signed.
 name: Windows package
 
@@ -33,8 +33,9 @@ jobs:
   build:
     name: build
     runs-on: windows-2025
-    timeout-minutes: 340 # (a signature waits for a person)
+    timeout-minutes: 350 # (a signature waits for a person)
     env:
+      ARM: aarch64-pc-windows-gnullvm
       SIGN: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && startsWith(github.ref, 'refs/tags/v') }}
       PYTHONUTF8: "1"
     steps:
@@ -42,6 +43,8 @@ jobs:
         run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./native/ci/windows-tools
+        with:
+          arm: "true"
       - name: Version
         id: version
         run: |
@@ -52,12 +55,14 @@ jobs:
           }
           "version=$v" >> $env:GITHUB_OUTPUT
           "Version $v, signing: $env:SIGN"
-      # The package names the licences of one version of Rust: it is built with that one.
+      # The packages name the licences of one version of Rust: they are built with that one.
       - name: Rust, the version of the licences
         run: |
           $rust = (Select-String -Path native\third_party\notices\windows.txt -Pattern "^  Rust's standard library +(\S+)").Matches[0].Groups[1].Value
           rustup toolchain install "$rust-x86_64-pc-windows-gnu" --profile minimal --no-self-update
           if ($LASTEXITCODE -ne 0) { throw "No Rust $rust" }
+          rustup target add --toolchain "$rust-x86_64-pc-windows-gnu" $env:ARM
+          if ($LASTEXITCODE -ne 0) { throw "No library of Rust $rust for Windows on Arm" }
       # (From its project, by its hash: Chocolatey has no 6.7.3.)
       - name: Inno Setup
         env:
@@ -79,6 +84,7 @@ jobs:
           perl="$(cygpath -m /usr/bin/perl.exe)"
           echo "perl=$perl" >> "$GITHUB_OUTPUT"
           echo "key=$(python -I native/third_party/build_deps.py --perl "$perl" --key)" | tee -a "$GITHUB_OUTPUT"
+          echo "arm=$(python -I native/third_party/build_deps.py --target $ARM --perl "$perl" --key)" | tee -a "$GITHUB_OUTPUT"
       # (Not for what is signed: SignPath wants that built from its sources alone, nothing of an earlier build in it.)
       - name: Libraries, kept
         id: kept
@@ -94,8 +100,23 @@ jobs:
         if: steps.kept.outputs.cache-hit != 'true'
         shell: bash
         run: python -I native/third_party/build_deps.py --perl "${{ steps.libraries.outputs.perl }}" --fetch
+      # (After x86-64's: they lie in a folder inside theirs.)
+      - name: Libraries for Arm, kept
+        id: kept-arm
+        if: env.SIGN != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          path: native/third_party/out/aarch64-pc-windows-gnullvm
+          key: libraries-arm-windows-${{ steps.libraries.outputs.arm }}
+          restore-keys: libraries-arm-windows-
+      - name: Build the libraries for Arm
+        if: steps.kept-arm.outputs.cache-hit != 'true'
+        shell: bash
+        run: python -I native/third_party/build_deps.py --target $ARM --perl "${{ steps.libraries.outputs.perl }}" --fetch
 
-      - name: Build both programs
+      - name: Build the programs, for x86-64 and for Arm
         run: packaging\build.ps1 -Stage app -Python (Get-Command python).Source
 
       - name: Upload the programs for signing
@@ -126,13 +147,14 @@ jobs:
         run: |
           Remove-Item build\dist -Recurse -Force
           Move-Item build\dist-signed build\dist
-          foreach ($name in 'Deep Field Viewer.exe', 'Deep Field Viewer.com') {
-            $sig = Get-AuthenticodeSignature "build\dist\Deep Field Viewer\$name"
+          foreach ($name in 'Deep Field Viewer\Deep Field Viewer.exe', 'Deep Field Viewer\Deep Field Viewer.com',
+                            'arm64\Deep Field Viewer\Deep Field Viewer.exe', 'arm64\Deep Field Viewer\Deep Field Viewer.com') {
+            $sig = Get-AuthenticodeSignature "build\dist\$name"
             "${name}: $($sig.Status) by $($sig.SignerCertificate.Subject)"
             if ($sig.Status -ne 'Valid') { throw "$name did not come back signed" }
           }
 
-      - name: Build the installer and the zip
+      - name: Build the installer and the zips
         run: packaging\build.ps1 -Stage package -Python (Get-Command python).Source
 
       - name: Upload the installer for signing
@@ -196,6 +218,12 @@ jobs:
         run: |
           python packaging\windows\test_setup.py install (Get-Item package\*-Setup.exe).FullName
           if ($LASTEXITCODE -ne 0) { throw 'The install failed its test' }
+      - name: The zip for this PC, unpacked
+        run: |
+          $zip = if ('${{ matrix.os }}' -eq 'windows-11-arm') { '*-Portable-arm64.zip' } else { '*-Portable.zip' }
+          python packaging\windows\test_setup.py portable (Get-Item package\$zip).FullName
+          if ($LASTEXITCODE -ne 0) { throw 'The zip failed its test' }
+      # (A program for x86-64: on Arm what follows is also the way from there to Arm's own.)
       - name: The published 1.1.0
         env:
           GH_TOKEN: ${{ github.token }}

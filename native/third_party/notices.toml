@@ -1101,6 +1101,10 @@ why = "How the Python program's window looks and answers, measured on it or trie
 GCC = "16.2.0"
 MinGW-w64 = "14.0.0"
 
+# And those of llvm-mingw, for Windows on Arm: compared with the one that native/ci/windows-tools/llvm-mingw.sh fetches.
+[windows_arm_tools]
+llvm-mingw = "20261215"
+
 [[runtime]]
 name = "MinGW-w64 runtime"
 version = "14.0.0"
@@ -1136,6 +1140,42 @@ licence = "GPL-3.0-or-later WITH GCC-exception-3.1 AND HPND"
 page = "https://gcc.gnu.org"
 use = "The C++ runtime of libjxl and Highway. Copyright (C) the Free Software Foundation, Inc. and others. HPND for the parts of its containers that come from Hewlett-Packard and Silicon Graphics."
 texts = ["gcc-exception-3.1.txt", "gpl-3.0.txt", "stl-hp-sgi.txt"]
+
+[[runtime]]
+name = "MinGW-w64 runtime"
+version = "of llvm-mingw 20261215"
+targets = ["aarch64-pc-windows-gnullvm"]
+licence = "ZPL-2.1 AND LicenseRef-public-domain AND ISC AND MIT"
+page = "https://www.mingw-w64.org"
+use = "(Header files that MinGW-w64 took from Wine, under the LGPL, only describe Windows and put nothing into the program.) The start of the program and what C programs expect beyond Windows' own ucrtbase.dll (libmingw32, libmingwex, libucrt). ISC and the NetBSD Foundation's licence (BSD, two clauses) for getopt, MIT for some functions on text, memory and time (from musl), Sun Microsystems' notice for parts of its mathematics. Its texts are from COPYING.MinGW-w64-runtime.txt of its release 14.0.0; that file has not changed since October 2025."
+texts = ["mingw-w64.txt"]
+
+[[runtime]]
+name = "gdtoa, in the MinGW-w64 runtime"
+version = "of llvm-mingw 20261215"
+targets = ["aarch64-pc-windows-gnullvm"]
+licence = "HPND"
+page = "https://www.netlib.org/fp/"
+use = "Numbers to text and back, in libmingwex. Its texts are from COPYING.MinGW-w64-runtime.txt of its release 14.0.0."
+texts = ["gdtoa.txt"]
+
+[[runtime]]
+name = "winpthreads"
+version = "of llvm-mingw 20261215"
+targets = ["aarch64-pc-windows-gnullvm"]
+licence = "MIT AND BSD-3-Clause"
+page = "https://www.mingw-w64.org"
+use = "Threads for the C libraries. BSD-3-Clause for the parts from Lockless Inc."
+texts = ["winpthreads-mit.txt", "winpthreads-lockless.txt"]
+
+[[runtime]]
+name = "libc++, libc++abi, libunwind and compiler-rt"
+version = "LLVM 23.1.8"
+targets = ["aarch64-pc-windows-gnullvm"]
+licence = "Apache-2.0 WITH LLVM-exception"
+page = "https://github.com/llvm/llvm-project"
+use = "The C++ runtime of libjxl and Highway, what finds the way back when an error is told (for Rust's code too), and the compiler's own small functions, as llvm-mingw 20261215 (https://github.com/mstorsjo/llvm-mingw) has them. Copyright (c) the LLVM Project's contributors. The part of libc++ that turns numbers into the shortest text is by Ulf Adams under the Boost Software License 1.0, which asks for no notice in a program."
+texts = ["apache-2.0.txt", "llvm-exception.txt"]
 
 [[runtime]]
 name = "libstdc++"

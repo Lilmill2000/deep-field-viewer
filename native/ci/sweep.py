@@ -66,12 +66,14 @@ EXACT = {("png", ""), ("tiff", ""), ("bmp", ""), ("tga", ""), ("qoi", ""), ("fit
 # (An AVIF without loss has 10 of the 16 bits of one of them, 0.06.)
 NEAR = {"jpeg": 5, "webp": 5, "jxl": 5, "avif": 5, "avif --lossless": 0.1, "jp2": 5, "jxr": 5, "gif": 8, "ppm": 1, "pfm": 1}
 # Damaged so that numbers far too large come out: what libjpeg-turbo makes of them differs between SSE2 and NEON.
+# (On Windows the program decides, `check`: the one for x86-64 has SSE2 on Windows on Arm too.)
 ON_ARM = sys.platform != "win32" and platform.machine().lower() in ("arm64", "aarch64")
-BY_THE_CPU = {"jpeg_arith_cut60_eoi.jpg"} if ON_ARM else set()
+ARMS_OWN = "jpeg_arith_cut60_eoi.jpg"
+BY_THE_CPU = {ARMS_OWN} if ON_ARM else set()
 # Shown as on Windows, but saved as PNG with other pixels: the most levels between that PNG and what is shown, and why. Seen in
 # run 51746878826 on Linux and macOS on ARM (the same pixels on both) and on the Intel Mac (others again), never on Linux x64.
-SAVED_BY_THE_CPU = {"jxl_lossy_float.jxl": (1, "its 16 bits come from libjxl's floats, whose last bits are others on this processor")} \
-    if ON_ARM or sys.platform == "darwin" else {}
+ARMS_SAVED = {"jxl_lossy_float.jxl": (1, "its 16 bits come from libjxl's floats, whose last bits are others on this processor")}
+SAVED_BY_THE_CPU = dict(ARMS_SAVED) if ON_ARM or sys.platform == "darwin" else {}
 # libjxl reckons with `rcpps`, a guess at 1/x whose last bits are the processor's maker's own. With an Intel's table of it (all
 # 4,096 answers, from the runner with an i7-8700B) in place of an AMD's, the program on Windows makes the very same PNG as that Mac
 # and the Linux machines with an Intel; all AMDs that were asked have one table. So a PNG may have these pixels too, on any system.
@@ -241,6 +243,14 @@ def record(program):
     return 0
 
 
+def made_for_arm(program):
+    """Whether a Windows program is one for Arm: the machine in its header."""
+    with open(program, "rb") as fh:
+        head = fh.read(4096)
+    at = int.from_bytes(head[0x3C:0x40], "little")
+    return head[at:at + 6] == b"PE\0\0\x64\xaa"
+
+
 def recorded():
     with open(VALUES, encoding="utf-8") as fh:
         return {parts[6]: parts[:6] for parts in (line.rstrip("\n").split(" ", 6) for line in fh if line[0] != "#")}
@@ -360,6 +370,9 @@ def check_formats(program, folder, faults):
 
 def check(program, report):
     faults, news = [], []
+    if sys.platform == "win32" and made_for_arm(program):
+        BY_THE_CPU.add(ARMS_OWN)
+        SAVED_BY_THE_CPU.update(ARMS_SAVED)
     with tempfile.TemporaryDirectory() as folder:
         found = look(program, folder)
         table = check_files(found, faults, news)
