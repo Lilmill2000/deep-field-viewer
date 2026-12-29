@@ -122,7 +122,7 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = Windows ]; then
             perl="$(cygpath -m /usr/bin/perl.exe)"
-            echo "with=--target ${{ matrix.target }} --perl $perl" >> "$GITHUB_OUTPUT"
+            echo "perl=$perl" >> "$GITHUB_OUTPUT"
             echo "key=$(python -I native/third_party/build_deps.py --target ${{ matrix.target }} --perl "$perl" --key)" | tee -a "$GITHUB_OUTPUT"
           else
             echo "key=$(python3 -I native/third_party/build_deps.py --key)" | tee -a "$GITHUB_OUTPUT"
@@ -138,7 +138,12 @@ jobs:
           restore-keys: libraries-${{ matrix.libraries }}-
       - name: Build the libraries
         if: steps.kept.outputs.cache-hit != 'true'
-        run: $([ "$RUNNER_OS" = Windows ] && echo python || echo python3) -I native/third_party/build_deps.py ${{ steps.libraries.outputs.with }} --fetch
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            python -I native/third_party/build_deps.py --target ${{ matrix.target }} --perl "${{ steps.libraries.outputs.perl }}" --fetch
+          else
+            python3 -I native/third_party/build_deps.py --fetch
+          fi
       # (One after the other: two such links at once want more memory than the small Mac has.)
       - name: Build the program and engine_bench
         working-directory: native

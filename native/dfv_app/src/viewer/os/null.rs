@@ -340,6 +340,11 @@ impl Win {
         there
     }
 
+    /// Back as soon as the window's thread has looked: how long it lets one wait.
+    pub fn ping(self) {
+        self.on_its_thread(|| ());
+    }
+
     /// Have `msg` handled on the window's thread and wait until it has been.
     pub fn send(self, msg: Msg) {
         self.on_its_thread(move || app_events::message(self, msg));
@@ -690,13 +695,23 @@ pub fn give_way() {
     super::linux::give_way();
 }
 
+thread_local! {
+    static FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// This thread goes before the others from now on, or no longer. (Off Windows
-/// only an administrator may ask for that; their schedulers let a thread that
-/// has slept go first.)
+/// it is only remembered: `winit::window::come_first`.)
 pub fn come_first(on: bool) {
-    let _ = on;
+    FIRST.set(on);
     #[cfg(windows)]
     super::win::come_first(on);
+}
+
+/// Whether this thread was told to, and on Windows does.
+pub fn comes_first() -> bool {
+    #[cfg(windows)]
+    assert_eq!(super::win::comes_first(), FIRST.get());
+    FIRST.get()
 }
 
 /// Have the system's parts that the first show needs loaded by then.

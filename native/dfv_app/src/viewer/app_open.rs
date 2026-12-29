@@ -856,6 +856,7 @@ impl App {
         }
         self.say(if raw == opener::Raw::Preview { words::raw_preview_message(&name) } else { words::loading(&name) });
         self.chrome.texts.bar = chrome::LoadBar { visible: true, busy: false, value: 0, phase: 0, still: false };
+        self.goes_first();
         let mut now = false;
         if self.frame_made {
             // The title (set at creation for the picture named at start).

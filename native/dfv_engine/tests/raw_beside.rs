@@ -27,6 +27,12 @@ mod raws;
 #[path = "common/tries.rs"]
 mod tries;
 
+/// As `dfv_app` has it: a RAW's memory is held for it, and `Alloc` hands it out (`sys::kept`).
+/// (Linux: job_linux.rs has one.)
+#[cfg(windows)]
+#[global_allocator]
+static ALLOC: dfv_engine::sys::alloc::Alloc = dfv_engine::sys::alloc::Alloc;
+
 /// The child's files, one a line, after the MB it may have.
 const CHILD: &str = "DFV_TEST_RAW_CHILD";
 /// The child's answer for a refusal in words.

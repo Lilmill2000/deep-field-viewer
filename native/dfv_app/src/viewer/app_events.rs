@@ -1021,6 +1021,53 @@ mod tests {
         v.end(dir);
     }
 
+    /// The window's thread goes before the workers while a picture is opened (P6-N4), and
+    /// no longer: not once it is there, nor after one that can't be opened, or was left.
+    #[test]
+    fn the_window_goes_first_while_a_picture_opens() {
+        let (v, dir) = viewer("goes-first");
+        std::fs::write(dir.join("4.tif"), b"II*\0 and nothing that a TIFF has").unwrap();
+        let first = |yes: bool, when: &str| {
+            assert_eq!(v.app(|a| a.ahead.is_some()), yes, "{when}");
+            assert_eq!(os::null::comes_first(), yes, "{when}");
+        };
+        let open = |name: &str| v.app(|a| a.open_path(dir.join(name), Trigger::Open));
+        let held = |on: bool| v.app(|a| a.opener.set_hold(on));
+        first(false, "it is shown");
+        // It ends.
+        held(true);
+        open("2.tif");
+        first(true, "it is opened");
+        held(false);
+        v.until_shown("2.tif");
+        first(false, "it is there");
+        // It fails.
+        held(true);
+        open("4.tif");
+        first(true, "one that can't be opened");
+        held(false);
+        v.until("the answer", |a| a.pending_path.is_none() && a.pending_boxes.is_empty() && a.late_boxes.is_empty());
+        first(false, "it couldn't be opened");
+        assert!(!v.win.seen(|s| std::mem::take(&mut s.asked)).is_empty());
+        // It is left for another, twice, and for the one on the screen.
+        held(true);
+        for name in ["1.tif", "3.tif", "1.tif"] {
+            open(name);
+            first(true, "paged on");
+        }
+        held(false);
+        v.until_shown("1.tif");
+        first(false, "paged away");
+        // With few CPUs what is drawn meanwhile is drawn without helpers, and with them
+        // again afterwards. (Other tests may be saving: not for ever.)
+        let began = Instant::now();
+        while super::super::render::is_alone() > 0 {
+            assert!(began.elapsed() < Duration::from_secs(60), "still drawn without helpers");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        v.end(dir);
+    }
+
     /// Full screen: the bar at the top edge, a new screen, a new DPI, a
     /// close, and out by the bar's own button.
     #[test]

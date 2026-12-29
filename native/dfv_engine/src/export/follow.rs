@@ -64,6 +64,13 @@ pub(super) trait Source: Sync {
     fn wait(&self) -> Result<(), Stop> {
         Ok(())
     }
+    /// Its load goes on, and this is the only picture that is converted: a core that has
+    /// no rows to encode would wait. Not beside libjxl, which takes for each of its steps
+    /// what threads of the pool are free: from it they would be taken (a detailed picture
+    /// of 24 megapixels, 8 cores: 124 ms, and 143 so; on 3 to 6 nothing was gained).
+    fn follows_alone(&self) -> bool {
+        false
+    }
     /// Where row 0 is, or would be.
     fn first_row(&self) -> *const u8;
 
@@ -123,10 +130,11 @@ pub(super) struct Follower<'a> {
     waited: Mutex<Duration>,
     /// The bar until the first rows are taken; the writer tells it from then on.
     loading: Loading<'a>,
+    alone: bool,
 }
 
 impl<'a> Follower<'a> {
-    pub(super) fn new(store: &'a Store, frame: &'a Frame, crop: (u32, u32, u32, u32), cancel: &'a AtomicI32, stage: Stage<'a>) -> Follower<'a> {
+    pub(super) fn new(store: &'a Store, frame: &'a Frame, crop: (u32, u32, u32, u32), cancel: &'a AtomicI32, stage: Stage<'a>, alone: bool) -> Follower<'a> {
         let status = store.status();
         Follower {
             status,
@@ -139,6 +147,7 @@ impl<'a> Follower<'a> {
             seen: AtomicU64::new(status.version()),
             waited: Mutex::new(Duration::ZERO),
             loading: Loading::new(store, stage),
+            alone,
         }
     }
 
@@ -153,6 +162,9 @@ impl<'a> Follower<'a> {
 }
 
 impl Source for Follower<'_> {
+    fn follows_alone(&self) -> bool {
+        self.alone
+    }
     fn first_row(&self) -> *const u8 {
         let at = self.crop.1 as usize * self.stride() + self.crop.0 as usize * 3;
         // SAFETY: the crop lies inside the frame.
@@ -286,7 +298,8 @@ fn loading_holds(store: &Store) -> u64 {
 fn follow(store: &Store, frame: &Frame, mut job: Job, crop: (u32, u32, u32, u32)) -> Result<Saved, Refusal> {
     let (req, cancel) = (job.req, job.cancel);
     let all = Stage::all(req.progress.as_deref());
-    let rows = Follower::new(store, frame, crop, cancel, all.upto(loading_share(store, req)));
+    let alone = req.part.is_none() && store.header().kind != Kind::JpegXl;
+    let rows = Follower::new(store, frame, crop, cancel, all.upto(loading_share(store, req)), alone);
     job.phases.road = if store.on_disk() { Road::Scratch } else { Road::Memory };
     let t = Instant::now();
     // (From where the bar stands when the first rows are there: of a decoder that
@@ -396,19 +409,23 @@ mod tests {
     /// Load the pattern (one worker: bands in order) and export it to `out`
     /// while it loads.
     fn save(req: &Request, out: &Path, cancel: &AtomicI32, hook: Hook) -> Result<Saved, Refusal> {
-        let store = opened(hook);
-        let frame = Arc::new(Frame::new(W, H).unwrap());
+        save_of(H, req, out, cancel, hook)
+    }
+
+    fn save_of(height: u32, req: &Request, out: &Path, cancel: &AtomicI32, hook: Hook) -> Result<Saved, Refusal> {
+        let store = opened(height, hook);
+        let frame = Arc::new(Frame::new(W, height).unwrap());
         let loading = store.clone().start(frame.clone());
         let saved = export(&store, &frame, req, out, cancel);
         loading.join().unwrap();
         saved
     }
 
-    fn opened(hook: Hook) -> Arc<Store> {
+    fn opened(height: u32, hook: Hook) -> Arc<Store> {
         let me = Arc::new(OnceLock::new());
         let header = Header {
             width: W,
-            height: H,
+            height,
             band_h: BAND_H,
             how: "pattern".into(),
             ..Header::new(Path::new("pattern.png"), Kind::Png)
@@ -483,6 +500,36 @@ mod tests {
             let left = std::fs::read_dir(&d).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "part"));
             assert_eq!(left.count(), 0, "{key}");
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A JPEG of so many strips that every 8th is counted: what the threads do with those
+    /// between them while they wait for the last (`jpeg::AHEAD`) changes no byte, nor does
+    /// a load that begins anew meanwhile.
+    #[test]
+    fn a_large_jpeg_is_the_same_on_any_number_of_threads() {
+        const HIGH: u32 = 47 * BAND_H;
+        assert_eq!(super::super::jpeg::strip_layout(W, HIGH, 2, 2).every, 8);
+        let (d, never) = (folder(), AtomicI32::new(0));
+        let (a, b) = (d.join("a.jpg"), d.join("b.jpg"));
+        save_of(HIGH, &request("jpeg", false, None), &b, &never, slow(0)).unwrap();
+        for threads in [1, 2, 3, 6, 7] {
+            let followed = save_of(HIGH, &Request { threads, ..request("jpeg", true, None) }, &a, &never, slow(3)).unwrap();
+            assert!(followed.phases.followed && !followed.phases.redone);
+            assert!(std::fs::read(&a).unwrap() == std::fs::read(&b).unwrap(), "{threads} threads");
+        }
+        let anew = std::sync::atomic::AtomicBool::new(false);
+        let again: Hook = Box::new(move |store, at| {
+            std::thread::sleep(Duration::from_millis(3));
+            if at == 30 && !anew.swap(true, Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(150)); // (strips above are taken)
+                store.status().reset_bands();
+                (0..at).for_each(|k| store.status().mark_band(k as usize));
+            }
+            Ok(())
+        });
+        assert!(save_of(HIGH, &request("jpeg", true, None), &a, &never, again).unwrap().phases.redone);
+        assert!(std::fs::read(&a).unwrap() == std::fs::read(&b).unwrap());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -581,12 +628,12 @@ mod tests {
     #[test]
     fn rows_that_never_come_are_an_error_not_a_wait() {
         // A picture said to be lower than it is: its last rows are no band's.
-        let store = opened(slow(0));
+        let store = opened(H, slow(0));
         store.load(&Frame::new(W, H).unwrap()).unwrap();
         let frame = Frame::new(W, H + BAND_H).unwrap();
         let never = AtomicI32::new(0);
-        assert!(Follower::new(&store, &frame, (0, 0, W, H), &never, Stage::NONE).wait().is_ok());
-        let rows = Follower::new(&store, &frame, (0, 0, W, H + BAND_H), &never, Stage::NONE);
+        assert!(Follower::new(&store, &frame, (0, 0, W, H), &never, Stage::NONE, true).wait().is_ok());
+        let rows = Follower::new(&store, &frame, (0, 0, W, H + BAND_H), &never, Stage::NONE, true);
         assert!(rows.ready(0, H) && !rows.ready(H, H + BAND_H));
         assert!(matches!(rows.wait(), Err(Stop::Words(e)) if e.kind == ErrorKind::Internal));
     }

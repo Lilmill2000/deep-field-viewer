@@ -37,9 +37,11 @@ struct Bad {
     even: bool,
     /// There is no decoder for pictures so wide.
     wide: u32,
+    /// The function that isn't back until told.
+    hangs: Option<&'static str>,
 }
 
-static BAD: Mutex<(Bad, usize)> = Mutex::new((Bad { fails: None, early: false, twice: false, never: false, none: false, dropped: false, layout: false, size: false, planes: false, even: false, wide: 0 }, 0));
+static BAD: Mutex<(Bad, usize)> = Mutex::new((Bad { fails: None, early: false, twice: false, never: false, none: false, dropped: false, layout: false, size: false, planes: false, even: false, wide: 0, hangs: None }, 0));
 static FAULTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static LOCKED: AtomicUsize = AtomicUsize::new(0);
@@ -47,6 +49,19 @@ static POOLS: AtomicUsize = AtomicUsize::new(0);
 
 fn bad() -> Bad {
     lock(&BAD).0
+}
+
+/// How many stand in the function that isn't back, and who is told when it may be.
+static HANG: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// The function `name` begins.
+fn enters(name: &str) {
+    let mut n = lock(&HANG.0);
+    if bad().hangs == Some(name) {
+        *n += 1;
+        n = HANG.1.wait_while(n, |_| bad().hangs == Some(name)).unwrap();
+        *n -= 1;
+    }
 }
 
 fn fault(what: impl Into<String>) {
@@ -212,6 +227,7 @@ unsafe extern "C" fn sample(_: Ref, block: Ref, form: Ref, n: isize, timed: isiz
 }
 
 unsafe extern "C" fn create(_: Ref, form: Ref, _: Ref, asked: Ref, tell: *const Tell, to: *mut Ref) -> i32 {
+    enters("create");
     let s = status("create");
     if s != 0 {
         return s;
@@ -331,6 +347,7 @@ unsafe extern "C" fn decode(session: Ref, sample: Ref, flags: u32, id: *mut c_vo
     if flags != MAY_COME_LATER {
         fault("other flags");
     }
+    enters("decode");
     let s = if STALE_ONCE.swap(false, Ordering::AcqRel) { -12903 } else { status("decode") };
     if s != 0 {
         return s;
@@ -364,6 +381,7 @@ unsafe extern "C" fn decode(session: Ref, sample: Ref, flags: u32, id: *mut c_vo
 }
 
 unsafe extern "C" fn wait(session: Ref) -> i32 {
+    enters("wait");
     let busy = match &*lock(&object(session).thing) {
         Thing::Session(w) => Arc::clone(&w.busy),
         _ => {
@@ -383,6 +401,7 @@ unsafe extern "C" fn wait(session: Ref) -> i32 {
 }
 
 unsafe extern "C" fn invalidate(session: Ref) {
+    enters("invalidate");
     match &mut *lock(&object(session).thing) {
         Thing::Session(w) if w.to.is_some() => w.to = None,
         _ => fault("ended twice"),
@@ -504,6 +523,8 @@ fn turn(bad: Bad) -> Option<Turn> {
 
 fn set(bad: Bad) {
     *lock(&BAD) = (bad, 0);
+    drop(lock(&HANG.0));
+    HANG.1.notify_all();
 }
 
 impl Turn {
@@ -757,6 +778,71 @@ fn a_cancel_is_heard_while_nothing_answers() {
         give(call, frame);
     }
     turn.over(1);
+}
+
+/// Not the picture, but a call itself never comes back (P6-N3h): whoever asked is told in words when its time is over, however many
+/// threads the picture has, and nobody asks again. When it does come back, all goes that it had.
+#[test]
+fn a_call_that_never_comes_back_is_left() {
+    let data = file("tiles.heic");
+    for hangs in ["create", "decode", "wait", "invalidate"] {
+        let Some(turn) = turn(Bad { hangs: Some(hangs), ..Bad::default() }) else { return };
+        let (began, long) = (Instant::now(), patience(128 * 96));
+        let got = read(&data, 4, false);
+        let took = began.elapsed();
+        if matches!(hangs, "create" | "decode") {
+            let e = got.unwrap_err();
+            assert!(e.contains("doesn't answer") && took >= patience(0) && took < 2 * long, "{hangs}: {e}, {took:?}");
+            assert_eq!((roads(&[Format::PLAIN]), roads(&[Format { chroma: 1, bits: 10 }])), (vec![], vec![Road::Mac]), "{hangs}");
+        } else {
+            // (The picture is done; its session is kept, and ends when it is let go.)
+            assert!(got.unwrap() == by_windows_decoder(&data, false).unwrap(), "{hangs}");
+            let began = Instant::now();
+            drop(std::mem::take(&mut *lock(&IDLE)));
+            assert!(began.elapsed() >= SOON && began.elapsed() < long, "{hangs}: {:?}", began.elapsed());
+            assert_eq!((*lock(&HANG.0), mac_decoder_counts().open), (1, 1), "{hangs}");
+        }
+        println!("{hangs}: {took:?}");
+        // (A picture that hangs in `decode` is one of a session that is never let go: `stuck`.)
+        set(Bad::default());
+        let began = Instant::now();
+        while *lock(&HANG.0) > 0 || POOLS.load(Ordering::Acquire) > 0 || !lock(&FLYING).is_empty() {
+            assert!(began.elapsed() < Duration::from_secs(10), "{hangs}: it isn't back");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        turn.over(usize::from(hangs == "decode"));
+    }
+}
+
+/// A cancel is heard while a call hangs; the decoder isn't given up for it.
+#[test]
+fn a_cancel_is_heard_in_a_call_that_never_comes_back() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/heic_streams/tiles.heic");
+    for hangs in ["create", "decode"] {
+        let Some(turn) = turn(Bad { hangs: Some(hangs), ..Bad::default() }) else { return };
+        let (header, plan) = heif::plan(crate::store::Header::new(&path, crate::sniff::Kind::Heif), crate::budget::Budget { ram: 1 << 33, workers: 4 }).unwrap();
+        let crate::store::Plan::Whole { decode, .. } = plan else { panic!("decoded at open") };
+        let (mut out, cancel) = (vec![0; header.width as usize * header.height as usize * 3], AtomicI32::new(0));
+        let took = std::thread::scope(|s| {
+            let asked = s.spawn(|| {
+                while *lock(&HANG.0) == 0 {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                cancel.store(1, Ordering::Release);
+                Instant::now()
+            });
+            assert_eq!(decode.decode(&mut out, &cancel, 4).unwrap_err().kind, crate::ErrorKind::Cancelled);
+            asked.join().unwrap().elapsed()
+        });
+        assert!(took < patience(0) / 2, "{hangs}: {took:?}");
+        assert_eq!(roads(&[Format::PLAIN]), [Road::Mac]);
+        set(Bad::default());
+        // (It comes back, and all that was begun ends.)
+        cancel.store(0, Ordering::Release);
+        assert_eq!(decode.decode(&mut out, &cancel, 4).unwrap(), None);
+        assert!(out == by_windows_decoder(&file("tiles.heic"), false).unwrap().2, "{hangs}");
+        turn.over(0);
+    }
 }
 
 #[test]

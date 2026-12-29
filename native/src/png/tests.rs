@@ -5,6 +5,7 @@
 use super::filter::Pixels;
 use super::scan::Scan;
 use super::*;
+use crate::ERR_IO;
 use crate::cpu::{self, Level};
 use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};

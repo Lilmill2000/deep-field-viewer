@@ -35,7 +35,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::budget::Budget;
+use crate::budget::{or_with_fewer, usable_cpus, Budget};
 use crate::clib::dav1d::{LAYOUT_I400, LAYOUT_I444};
 use crate::colour::nclx::{of_avif, Light};
 use crate::error::Error;
@@ -493,11 +493,11 @@ impl Whole for Avif {
         }
         let (p, data) = (&self.picture, &self.data);
         let opaque = if let Some(out) = lit::Lit::<3>::new(p, p.place, out) {
-            Job::new(p, data, &out, cancel, workers, rows)?.run()?;
+            decoded(p, data, &out, cancel, workers, rows)?;
             out.opaque
         } else {
             let out = Page::new(out, p.place);
-            Job::new(p, data, &out, cancel, workers, rows)?.run()?;
+            decoded(p, data, &out, cancel, workers, rows)?;
             out.opaque
         };
         if opaque.into_inner() {
@@ -509,6 +509,11 @@ impl Whole for Avif {
     fn rich(&self, _floats: bool, budget: Budget, cancel: &AtomicI32) -> Option<Result<Got, Error>> {
         rich::more(&self.picture).map(|more| rich::read(self, more, budget, cancel).map(Got::shown))
     }
+}
+
+/// All of a picture into `out`.
+fn decoded(p: &Picture, data: &[u8], out: &dyn Out, cancel: &AtomicI32, workers: usize, rows: &dyn RowsDone) -> Result<(), Error> {
+    or_with_fewer(workers, cancel, |workers| Job::new(p, data, out, cancel, workers, rows)?.run(), || rows.again())
 }
 
 /// How many decoders a picture gets from `workers` threads, and how many
@@ -523,6 +528,13 @@ fn decoders(workers: usize, tiles: usize, samples: u128, bytes: u128) -> (usize,
     let threads = useful.clamp(1, workers.max(1));
     let n = if tiles == 1 { 1 } else { threads.min(tiles) };
     (n, threads / n)
+}
+
+/// dav1d gains as good as nothing from its eighth thread, and on 8 CPUs that one stands
+/// in the way of whoever turns the rows into RGB meanwhile: 65.0 ms with it, 63.6
+/// without (P6-N4).
+fn of_eight(workers: usize, cpus: Option<usize>) -> usize {
+    if cpus == Some(8) { workers.min(7) } else { workers }
 }
 
 /// Rows one pool task turns into RGB; or columns, where the picture is turned
@@ -606,7 +618,7 @@ impl<'a> Job<'a> {
             out,
             cancel,
             workers,
-            decoders: decoders(workers, p.colour.data.len(), samples, bytes as u128),
+            decoders: decoders(of_eight(workers, usable_cpus()), p.colour.data.len(), samples, bytes as u128),
             rows,
             next: AtomicUsize::new(0),
             frames: [frames(layers[0])?, frames(layers[1])?],
@@ -1134,6 +1146,7 @@ mod tests {
         assert_eq!(decoders(28, 6, 27_000_000, 331_000), (6, 1), "tiles, a decoder each");
         assert_eq!(decoders(28, 2, 27_000_000, 331_000), (2, 4));
         assert_eq!(decoders(3, 6, 27_000_000, 331_000), (3, 1));
+        assert_eq!([(8, Some(8)), (8, Some(9)), (4, Some(4)), (1, Some(8))].map(|(n, cpus)| of_eight(n, cpus)), [7, 8, 4, 1]);
     }
 
     #[test]

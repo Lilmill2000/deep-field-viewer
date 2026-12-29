@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::sync::atomic::AtomicI32;
 
 use super::yuv::{deep_levels, deep_reversible, Sample};
-use super::{alone, Avif, Canvas, Colours, Job, Out, Picture, Tiles, Unheard};
+use super::{alone, decoded, Avif, Canvas, Colours, Job, Out, Picture, Tiles, Unheard};
 use crate::budget::Budget;
 use crate::error::Error;
 use crate::rich::change::{divided, woven};
@@ -40,7 +40,7 @@ pub(super) fn read(file: &Avif, more: More, budget: Budget, cancel: &AtomicI32) 
 fn made<const PX: usize>(file: &Avif, to: &mut [u8], wide: bool, workers: usize, cancel: &AtomicI32) -> Result<(), Error> {
     let p = &file.picture;
     let out = Rich::<PX> { canvas: Canvas::of(to, p.place), wide, numbers: Numbers::new(p, if wide { u16::MAX } else { 255 }) };
-    Job::new(p, &file.data, &out, cancel, workers, &Unheard)?.run()
+    decoded(p, &file.data, &out, cancel, workers, &Unheard)
 }
 
 /// The pixels of a rich picture, of `PX` bytes.

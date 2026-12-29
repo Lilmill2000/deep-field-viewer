@@ -4,8 +4,9 @@
 
 use std::fs::File;
 use std::path::Path;
+use std::sync::atomic::{AtomicI32, Ordering};
 
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
 use crate::first_look::open_failed;
 use crate::messages;
 use crate::sniff::read_up_to;
@@ -85,14 +86,34 @@ pub fn usable_cpus() -> Option<usize> {
 }
 
 /// `worker_count()` for a machine whose `os.cpu_count()` is `cpus` (None: 4).
-/// Leaves a core or two for the window: 4 CPUs give 3 workers, 32 give 28.
+/// Of up to 8 CPUs all, where one is a third or a quarter of the PC: the window's
+/// thread goes before the workers there (P6-N4). Of more some are left for it: 32
+/// give 28.
 pub fn worker_count_for(cpus: Option<usize>) -> usize {
-    let cpus = cpus.unwrap_or(4) as i64;
-    (cpus - 1.max(cpus / 8)).clamp(2, 32) as usize
+    match cpus.unwrap_or(4) {
+        few @ ..=8 => few.max(2),
+        cpus => (cpus - cpus / 8).min(32),
+    }
 }
 
-/// Decode workers for this machine (imaging.worker_count, imaging.py:195-198),
-/// counted from the CPUs this process may use (`usable_cpus()`).
+/// `read` with `workers` threads; where there isn't the memory for them (each has room of
+/// its own in dav1d and libjxl), after `again` once more with two, or one. A cancel
+/// ends it as ever.
+pub(crate) fn or_with_fewer<T>(workers: usize, cancel: &AtomicI32, mut read: impl FnMut(usize) -> Result<T, Error>, again: impl FnOnce()) -> Result<T, Error> {
+    let got = read(workers);
+    #[cfg(test)]
+    let got = if tests::REFUSED.take() { Err(Error::memory("refused by a test")) } else { got };
+    match got {
+        Err(e) if e.kind == ErrorKind::Memory && workers > 1 && cancel.load(Ordering::Acquire) == 0 => {
+            again();
+            read(if workers > 2 { 2 } else { 1 })
+        }
+        got => got,
+    }
+}
+
+/// Decode workers for this machine, counted from the CPUs this process may use
+/// (`usable_cpus()`).
 pub fn worker_count() -> usize {
     worker_count_for(usable_cpus())
 }
@@ -377,6 +398,46 @@ pub fn refuse_impossible_png(file: &Path) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// The next picture this thread reads with `or_with_fewer` is refused memory at its end.
+        pub(super) static REFUSED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[test]
+    fn fewer_threads_where_memory_is_short() {
+        let tries = |workers: usize, cancel: i32, kind: ErrorKind| {
+            let (mut with, mut again) = (Vec::new(), 0);
+            let got = or_with_fewer(workers, &AtomicI32::new(cancel), |n| { with.push(n); Err::<(), _>(Error::new(kind, "no")) }, || again += 1);
+            assert_eq!((got.unwrap_err().kind, again), (kind, with.len() - 1));
+            with
+        };
+        assert_eq!([8, 3, 2, 1].map(|n| tries(n, 0, ErrorKind::Memory)), [vec![8, 2], vec![3, 2], vec![2, 1], vec![1]]);
+        assert_eq!((tries(8, 1, ErrorKind::Memory), tries(8, 0, ErrorKind::Damaged)), (vec![8], vec![8]));
+        assert_eq!(or_with_fewer(8, &AtomicI32::new(0), Ok, || panic!("it went well")).unwrap(), 8);
+    }
+
+    /// The readers that go through it give the same pixels the second time, and those who
+    /// follow the load hear that the rows come anew.
+    #[test]
+    fn a_picture_read_once_more_with_fewer_threads() {
+        for name in ["avif_grid_alpha.avif", "jxl_lossless_groups.jxl"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/fixtures").join(name);
+            let read = |refused: bool| {
+                let store = crate::Store::open(&path, Budget { ram: 64 << 30, workers: 4 }).unwrap_or_else(|e| panic!("{name} ({e:?}): run make.py"));
+                let frame = store.frame().unwrap();
+                REFUSED.set(refused);
+                store.load(&frame).unwrap();
+                assert!(!REFUSED.get(), "{name} is read some other way");
+                // SAFETY: the load has ended.
+                (unsafe { frame.rows_shared() }.to_vec(), store.status().resets())
+            };
+            let (once, twice) = (read(false), read(true));
+            assert!(once.0 == twice.0, "{name}: other pixels");
+            assert_eq!((once.1, twice.1), (0, 1), "{name}");
+        }
+    }
 
     const GB96: u64 = 96 * 1024 * 1024 * 1024;
 
@@ -472,17 +533,11 @@ mod tests {
     }
 
     #[test]
-    fn worker_count_follows_the_python_formula() {
-        assert_eq!(worker_count_for(Some(32)), 28);
-        assert_eq!(worker_count_for(Some(4)), 3);
-        assert_eq!(worker_count_for(Some(16)), 14);
-        assert_eq!(worker_count_for(Some(8)), 7);
-        assert_eq!(worker_count_for(Some(2)), 2);
-        assert_eq!(worker_count_for(Some(1)), 2);
-        assert_eq!(worker_count_for(Some(64)), 32);
-        assert_eq!(worker_count_for(Some(1024)), 32);
-        assert_eq!(worker_count_for(None), 3);
-        for cpus in 1..=256usize {
+    fn a_small_pc_works_with_all_its_cores() {
+        assert_eq!([None, Some(1), Some(2), Some(3), Some(4), Some(8)].map(worker_count_for), [4, 2, 2, 3, 4, 8]);
+        assert_eq!([9, 16, 32, 64, 1024].map(|n| worker_count_for(Some(n))), [8, 14, 28, 32, 32]);
+        // From 9 on it is imaging.py's formula.
+        for cpus in 9..=256usize {
             let c = cpus as i64;
             let py = 2.max(32.min(c - 1.max(c / 8))) as usize;
             assert_eq!(worker_count_for(Some(cpus)), py);

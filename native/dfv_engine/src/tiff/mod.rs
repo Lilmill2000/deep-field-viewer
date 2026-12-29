@@ -1148,7 +1148,10 @@ fn raw_sample(src: &FileSource, offset: u64, w: u64, h: u64, spp: usize, scale: 
             let at = offset + y * row_bytes as u64;
             let mut got = 0;
             while got < row_bytes {
-                let n = src.read_at(at + got as u64, &mut row[got..]).map_err(|e| Error::value(e.to_string()))?;
+                let n = src.read_at(at + got as u64, &mut row[got..]).map_err(|e| match crate::sys::no_memory(&e) {
+                    true => Error::memory(messages::NO_MEMORY_TO_READ),
+                    false => Error::value(e.to_string()),
+                })?;
                 if n == 0 {
                     return Err(Error::value("the file ends inside its rows"));
                 }

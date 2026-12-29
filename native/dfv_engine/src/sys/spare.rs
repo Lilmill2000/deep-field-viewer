@@ -54,7 +54,7 @@ pub fn holds(ptr: *const u8) -> bool {
 }
 
 /// A lock that never asks the system for anything.
-struct Spin<T> {
+pub(super) struct Spin<T> {
     held: AtomicBool,
     of: UnsafeCell<T>,
 }
@@ -63,12 +63,12 @@ struct Spin<T> {
 unsafe impl<T: Send> Sync for Spin<T> {}
 
 impl<T> Spin<T> {
-    const fn new(of: T) -> Spin<T> {
+    pub(super) const fn new(of: T) -> Spin<T> {
         Spin { held: AtomicBool::new(false), of: UnsafeCell::new(of) }
     }
 
     /// `f` with what it locks; None when another thread had it for `tries` looks.
-    fn with<R>(&self, tries: usize, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+    pub(super) fn with<R>(&self, tries: usize, f: impl FnOnce(&mut T) -> R) -> Option<R> {
         for i in 0..tries {
             if self.held.compare_exchange_weak(false, true, Acquire, Relaxed).is_ok() {
                 // SAFETY: held by this thread alone until the store below.
@@ -184,7 +184,8 @@ fn block(layout: Layout) -> *mut u8 {
     GAPS.with(usize::MAX, |g| g.take(layout)).unwrap_or(null_mut())
 }
 
-/// The answer to a request that the system refused: a block of what is held
+/// The answer to a request that the system refused: it is had after all where what was
+/// promised to work going on is still held for it (`kept`); else a block of what is held
 /// back, with a stop for all work; for a large one `refused`. When all of it is used
 /// it waits for the work that was stopped to end: two seconds, and up to eight while
 /// other work than its own is still ending. A thread waits so once: whoever was told "no"
@@ -195,10 +196,20 @@ fn block(layout: Layout) -> *mut u8 {
 pub fn instead(layout: Layout) -> *mut u8 {
     if layout.size() > LARGEST {
         // SAFETY: not of size 0.
-        return refused(|| unsafe { super::alloc::plain(layout, false) });
+        return refused(&|| unsafe { super::alloc::plain_again(layout, false) });
+    }
+    #[cfg(windows)]
+    {
+        // SAFETY: the same.
+        let ptr = super::kept::instead(&|| unsafe { System.alloc(layout) });
+        if !ptr.is_null() {
+            return ptr;
+        }
     }
     TIMES.fetch_add(1, AcqRel);
     SHORT.store(true, Release);
+    #[cfg(windows)]
+    super::for_std();
     stop_all(usize::MAX);
     // SAFETY: not of size 0, which no system refuses.
     waited_for(|| block(layout), || unsafe { System.alloc(layout) })
@@ -281,7 +292,14 @@ pub(super) fn at_once(layout: Layout) -> *mut u8 {
 /// it is asked for until it is there.
 #[cold]
 #[inline(never)]
-pub fn refused(again: impl Fn() -> *mut u8) -> *mut u8 {
+pub fn refused(again: &dyn Fn() -> *mut u8) -> *mut u8 {
+    #[cfg(windows)]
+    {
+        let ptr = super::kept::instead(again);
+        if !ptr.is_null() {
+            return ptr;
+        }
+    }
     TIMES.fetch_add(1, AcqRel);
     let own = own();
     if own.is_some_and(|i| MAY_BE_REFUSED[i].load(Relaxed)) {
@@ -456,10 +474,14 @@ pub(super) fn stop_all(tries: usize) {
 }
 
 /// How many requests the system has refused, large ones and the pool's for its
-/// first thread too: whoever saw another number before knows that memory was
-/// short since.
+/// first thread too, and those that `kept` made good: whoever saw another number
+/// before knows that memory was short since.
+#[inline(never)]
 pub fn times() -> usize {
-    TIMES.load(Acquire).wrapping_add(dfv_core::api::no_threads())
+    let times = TIMES.load(Acquire).wrapping_add(dfv_core::api::no_threads());
+    #[cfg(windows)]
+    let times = times.wrapping_add(super::kept::refused());
+    times
 }
 
 /// Whether there is next to nothing left: 32 MB can't be had now. A C library or
@@ -594,7 +616,7 @@ mod tests {
             if tries.get() == 3 { std::ptr::dangling_mut() } else { null_mut() }
         };
         let unasked = Unasked::begin();
-        assert!(!super::refused(again).is_null() && tries.get() == 3 && times() > before);
+        assert!(!super::refused(&again).is_null() && tries.get() == 3 && times() > before);
         drop(unasked);
         assert!(!holds(&raw const refused as *const u8));
     }
@@ -630,7 +652,7 @@ mod tests {
             let _waits = waits.then(Waits::begin);
             // (Deep down its stack too.)
             let deep = std::hint::black_box([0u8; 1 << 20]);
-            (!super::refused(again).is_null(), tries.get(), deep[7]).0
+            (!super::refused(&again).is_null(), tries.get(), deep[7]).0
         };
         std::thread::Builder::new().stack_size(WAITS_STACK).spawn(move || assert!(!asked(false) && asked(true) && !asked(false))).unwrap().join().unwrap();
         // The others beside it are told as before.

@@ -26,13 +26,14 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use dfv_engine::budget::ram_for_an_open;
 use dfv_engine::how::Count;
 use dfv_engine::raw_preview::RawPreview;
+use dfv_engine::work::stopping;
 use dfv_engine::{worker_count, Budget, Error, ErrorKind, Frame, How, Kind, Look, Store};
 
 use super::cache::{self, Stamp};
@@ -263,6 +264,9 @@ pub struct Opener {
     changed: Condvar,
     /// The newest token asked for (`open_token`).
     token: AtomicU64,
+    /// Not 0 once the picture that is being opened isn't the newest: its reader may be told so
+    /// (a Mac's codec may take long at open, or never answer: P6-N3h).
+    passed: AtomicI32,
     /// The window to post to (`Win`); 0 until it exists.
     win: AtomicIsize,
     /// Bytes the picture on screen holds (frame and levels).
@@ -307,6 +311,7 @@ impl Opener {
             inner: Mutex::new(Inner::default()),
             changed: Condvar::new(),
             token: AtomicU64::new(0),
+            passed: AtomicI32::new(0),
             win: AtomicIsize::new(0),
             held: AtomicU64::new(0),
             linger_ms: AtomicU64::new(0),
@@ -340,8 +345,15 @@ impl Opener {
 
     /// The same for one page of the file.
     pub fn want_page(&'static self, path: PathBuf, page: Page) -> u64 {
-        let token = self.token.fetch_add(1, Ordering::AcqRel) + 1;
+        let token = self.newer();
         self.ask(token, path, Want::Picture(page));
+        token
+    }
+
+    /// A new token; what is being opened is no longer wanted.
+    fn newer(&self) -> u64 {
+        let token = self.token.fetch_add(1, Ordering::AcqRel) + 1;
+        self.passed.store(1, Ordering::Release);
         token
     }
 
@@ -350,7 +362,7 @@ impl Opener {
     /// RAW's real decode) is for an older picture and let go; a request
     /// still waiting is forgotten. Gives the token.
     pub fn bump(&self) -> u64 {
-        let token = self.token.fetch_add(1, Ordering::AcqRel) + 1;
+        let token = self.newer();
         let mut g = self.lock();
         g.wanted = None;
         g.stop_real();
@@ -648,6 +660,8 @@ impl Opener {
             // notice they have been told to stop; until then their memory isn't free.
             self.settle(token, Duration::from_secs(30));
             self.wait_gone(token, 0, &|| token == self.token(), &|| !real && fits(&path, page.page));
+            // (In this order, and not a plain store: a newer token taken from here on is told by `passed`, one before is seen here.)
+            self.passed.swap(0, Ordering::AcqRel);
             if token != self.token() {
                 continue; // a newer picture has been asked for since: that one, then
             }
@@ -836,8 +850,10 @@ impl Opener {
     }
 
     /// Wait until every store told to stop has stopped, `limit` at most. Not every reader
-    /// can be (ImageIO takes up to 10 s for a large HEIC on a slow Mac): after `STOPS` the
+    /// can be (one of a stranger's library's may be deaf for a while): after `STOPS` the
     /// picture `token` is opened beside it, unless memory is short for that or it was refused some.
+    /// (A store that ImageIO reads on a Mac stops at once, but what ImageIO holds goes only when the thread left
+    /// in it is back, and nobody here knows of that memory: PHASE6_DESIGN 5.1, P6-N3h.)
     fn settle(&self, token: u64, limit: Duration) {
         let end = Instant::now() + limit;
         loop {
@@ -908,7 +924,7 @@ impl Opener {
                 None => {
                     let canvas = self.canvas.clone();
                     let how = How { page, ..How::default() };
-                    (Store::open_shown(path, budget, how, Arc::new(move || canvas.room()))?, false)
+                    (stopping(&self.passed, || Store::open_shown(path, budget, how, Arc::new(move || canvas.room())))?, false)
                 }
             };
             // Level 0 in memory of its own, or for an uncompressed RGB TIFF

@@ -223,6 +223,7 @@ impl Start {
             with_app(|a| {
                 a.say(words::opening(&base_name(p)));
                 a.chrome.texts.bar = chrome::LoadBar { visible: true, busy: true, value: 0, phase: 0, still: false };
+                a.goes_first();
             });
         }
     }
@@ -366,6 +367,7 @@ impl App {
             open_error: None,
             opened: None,
             loaded: None,
+            ahead: None,
             opener: start.opener,
             cache: start.cache,
             hit_after: None,

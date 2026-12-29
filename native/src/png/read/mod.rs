@@ -211,7 +211,7 @@ impl Source {
     unsafe fn open(&self) -> Result<(Input, u64), Fail> {
         match self {
             Source::Path(p) => {
-                let f = std::fs::File::open(p).map_err(|e| Fail::new(ERR_IO, format!("{}: {e}", p.display())))?;
+                let f = std::fs::File::open(p).map_err(|e| Fail::io(&e, format!("{}: {e}", p.display())))?;
                 let len = f.metadata().map(|m| m.len()).unwrap_or(0);
                 let b: Box<dyn ReadSeek> = Box::new(f);
                 Ok((Input::new(b, 256 << 10).map_err(fail)?, len))

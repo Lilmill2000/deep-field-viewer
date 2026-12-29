@@ -36,7 +36,6 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use dfv_engine::budget::{usable_cpus, worker_count_for};
 use dfv_engine::export::extra::jxr;
 use dfv_engine::export::geometry::is_level;
 use dfv_engine::export::{self, anim, formats, pages, target, Lost, Saved, Why};
@@ -46,7 +45,7 @@ use dfv_engine::png::png_decode_work;
 use dfv_engine::rich::More;
 use dfv_engine::sys::{self, spare};
 use dfv_engine::work::stopping;
-use dfv_engine::{plain_words, Budget, Decodes, Doing, Error, ErrorKind, How, Kind, Look, Store};
+use dfv_engine::{plain_words, worker_count, Budget, Decodes, Doing, Error, ErrorKind, How, Kind, Look, Store};
 
 use crate::args::{Colour, Convert};
 use crate::cmd_convert::{self, convert, Done, OneOfMany};
@@ -178,15 +177,6 @@ impl Facts {
         let decoder = d.bytes.saturating_sub(raw);
         let (scratch, tasks) = (d.scratch.min(1 << 40), d.tasks);
         Facts { width: d.width, height: d.height, decoder, scratch, tasks, png: false, colours: true, spreads: d.spreads, more, moves: false }
-    }
-}
-
-/// The cores that a batch without a window works on, of the `cpus` it may use. `worker_count`
-/// leaves one for the window, which is a quarter of a small computer.
-fn cores(cpus: Option<usize>) -> usize {
-    match cpus {
-        Some(n @ 3..=8) => n,
-        _ => worker_count_for(cpus),
     }
 }
 
@@ -959,7 +949,7 @@ pub fn run(batch: &Batch, trace: &mut Trace) -> i32 {
     let stopped = cancel_asked();
     let names = Names::new(&found.pictures, &out, ext, batch.if_exists);
     let told = Mutex::new(Told { pictures: &found.pictures, json: batch.json, ext, sum: Sum::default(), line });
-    let cores = batch.each.testing.workers.unwrap_or_else(|| cores(usable_cpus()));
+    let cores = batch.each.testing.workers.unwrap_or_else(worker_count);
     work(&batch.each, &found.pictures, &names, cores, 0, stop, &|i, end| lock(&told).tell(i, end));
 
     let Told { mut sum, mut line, .. } = told.into_inner().unwrap_or_else(PoisonError::into_inner);
@@ -1064,7 +1054,6 @@ pub fn told_apart(path: &Path, how: &str, why: Option<&str>) {
 mod tests {
     use super::*;
     use crate::args::{parse, Command};
-    use dfv_engine::worker_count;
     use std::sync::Arc;
 
     /// WebP with loss is made while the picture is read, so both take their memory
@@ -1159,12 +1148,6 @@ mod tests {
             assert!(again, "{more:?}: never replaced in time");
         }
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// Without a window every core of a small computer works; a large one keeps some free.
-    #[test]
-    fn a_small_computer_works_with_all_its_cores() {
-        assert_eq!([None, Some(1), Some(2), Some(3), Some(4), Some(8), Some(9), Some(32)].map(cores), [3, 2, 2, 3, 4, 8, 8, 28]);
     }
 
     /// The cores that a JPEG XR counts for, and the threads it is saved on.

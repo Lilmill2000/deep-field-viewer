@@ -95,11 +95,11 @@ pub struct Saving {
     _ahead: Ahead,
 }
 
-/// While one lives, the window goes before the save, which works on every CPU:
-/// its thread has the higher priority (the save's keep the usual one, or it
-/// would take longer than `convert` on a PC with more to do), and with few CPUs
-/// it draws without helpers.
-pub(super) struct Ahead {
+/// While one lives, the window goes before the save, or the load of a picture,
+/// which works on every CPU: its thread has the higher priority (the others keep
+/// the usual one, or a save would take longer than `convert` on a PC with more to
+/// do), and with few CPUs it draws without helpers.
+pub(in crate::viewer) struct Ahead {
     alone: bool,
     /// It belongs to the window's thread.
     _here: PhantomData<*const ()>,
@@ -110,11 +110,16 @@ thread_local! {
 }
 
 impl Ahead {
-    /// With so many a save leaves none for a drawing's helpers.
-    const FEW: usize = 4;
+    /// With so many none is left for a drawing's helpers (`worker_count_for`).
+    const FEW: usize = 8;
 
     pub(super) fn new() -> Ahead {
         Ahead::on(usable_cpus())
+    }
+
+    /// For a load that keeps every CPU busy, or one that leaves some for a drawing.
+    pub(in crate::viewer) fn of_a_load(all: bool) -> Ahead {
+        Ahead::on(usable_cpus().filter(|_| all))
     }
 
     /// On a PC with so many CPUs.

@@ -1,11 +1,12 @@
 //! Windows' side of `sys`: only what is asked for on every system under one
 //! name. The rest of Windows' calls stay in the files that need them.
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs::File;
 use std::io;
 use std::os::windows::fs::FileExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 pub use super::views::{broken, map, unmap};
 
@@ -63,6 +64,21 @@ pub fn reserve(len: usize) -> io::Result<*mut u8> {
     // SAFETY: new addresses, wherever Windows likes.
     let p = unsafe { VirtualAlloc(None, len, MEM_RESERVE, PAGE_READWRITE) };
     if p.is_null() { Err(io::Error::last_os_error()) } else { Ok(p.cast()) }
+}
+
+/// `size` bytes that this process can count on from now on; no page of them is there until it
+/// is used. Null when there are none to be had. To be given back with `give_back`.
+pub(super) fn promise(size: usize) -> *mut u8 {
+    use windows::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
+    // SAFETY: new pages of our own.
+    unsafe { VirtualAlloc(None, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast()
+}
+
+/// # Safety
+/// `at` is `promise`'s, and nothing uses it any more.
+pub(super) unsafe fn give_back(at: *mut u8) {
+    // SAFETY: the caller's promise.
+    unsafe { unreserve(at, 0) }
 }
 
 /// Have memory behind the pages of `ptr..ptr + len`: zeros where there was
@@ -156,6 +172,50 @@ pub fn read_at(file: &File, buf: &mut [u8], at: u64) -> io::Result<usize> {
     }
 }
 
+// -- Before `main` (P6-H2) ----------------------------------------------------------
+//
+// The C++ libraries in the program make tables of theirs before Rust begins. With the
+// 0.6 MB for them not there one threw std::bad_alloc (a table of libjxl's), and as nobody catches
+// that there the program ended in "terminate called" and 3.
+
+#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+extern "C" {
+    #[link_name = "_ZSt13set_terminatePFvvE"]
+    fn set_terminate(to: extern "C" fn()) -> extern "C" fn();
+}
+
+/// What libstdc++ had there; 0: `before_rust` wasn't called.
+#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+static ENDS_IT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetStdHandle(which: u32) -> *mut u8;
+    fn WriteFile(to: *mut u8, bytes: *const u8, n: u32, wrote: *mut u32, _: *mut u8) -> i32;
+}
+
+/// Called before all that (`dfv_app`'s main.rs): a refusal there is said in words, and the
+/// program ends with 1, as when `guard` finds too little.
+#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+pub extern "C" fn before_rust() {
+    extern "C" fn none_to_start_with() {
+        use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        // SAFETY: plain calls with bytes that live. (Not by `exit`: nothing has begun yet that
+        // would have to end, and what ends it may want memory.)
+        unsafe {
+            let err = GetStdHandle(-12i32 as u32);
+            for bytes in [crate::messages::NO_MEMORY_START.as_bytes(), b"\n"] {
+                let mut wrote = 0;
+                WriteFile(err, bytes.as_ptr(), bytes.len() as u32, &mut wrote, std::ptr::null_mut());
+            }
+            let _ = TerminateProcess(GetCurrentProcess(), 1);
+        }
+    }
+    // SAFETY: libstdc++'s own function; `guard` puts back what was there.
+    ENDS_IT.store(unsafe { set_terminate(none_to_start_with) } as usize, Ordering::Release);
+}
+
 // -- Stacks that can't grow (P6-W5) ------------------------------------------------
 //
 // A thread's stack has its addresses from the start, but its memory page by
@@ -204,6 +264,11 @@ unsafe extern "system" {
 pub fn guard() -> bool {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        #[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+        if let before @ 1.. = ENDS_IT.swap(0, Ordering::AcqRel) {
+            // SAFETY: libstdc++'s own function, and the one it had there.
+            unsafe { set_terminate(std::mem::transmute::<usize, extern "C" fn()>(before)) };
+        }
         let _ = dfv_core::api::MEMORY_LEFT.set(memory);
         if let Ok(at) = reserve(FOR_STACKS) {
             STACKS.store(at as usize, Ordering::Release);
@@ -213,6 +278,7 @@ pub fn guard() -> bool {
                 LEFT.store(2 * PIECE, Ordering::Release);
             }
             on_exceptions();
+            for_threads();
             crate::jpeg::turbo::ready();
         }
     });
@@ -236,6 +302,153 @@ pub(super) fn refill() {
         // (Some was taken meanwhile: next time.)
         let _ = LEFT.compare_exchange(left, FOR_STACKS, Ordering::AcqRel, Ordering::Relaxed);
     }
+    hold();
+}
+
+// -- Threads that begin when there is no memory (P6-N3g) ---------------------------
+//
+// A thread's first steps take from Windows' heap where nobody can be told "no": the place
+// for the thread's own values (Rust's std ends the program without it: "failed to set FLS
+// value"), and on Arm the C library's record of the thread (ucrtbase.dll ends the program
+// without it, and says nothing; msvcrt.dll, x86-64's, makes it before it starts the thread).
+// Whether there is room is asked before a thread is started, but it may be gone when it
+// begins, and the C libraries start theirs themselves. So these things are made as Windows
+// announces the thread, before anyone else's code runs on it, and some blocks are held in
+// the heap for them.
+
+/// The blocks. A thread needs some 2 KB of them; it goes on when that much is left as well for
+/// what its first steps ask for next (with more than 64 of Windows' indexes in use, 8 KB at once).
+///
+/// More than 16 KB each: up to there Windows' heap turns to serving a size that is often asked for
+/// from a store of that size's own, and a block given back to it is no room for any other request.
+/// With 12 KB the blocks were used up for good, one in each shortage, and after some 15 there was none.
+const FOR_THREADS: usize = 16;
+const BLOCK: Layout = Layout::new::<[u64; 2560]>();
+
+static BLOCKS: [AtomicPtr<u8>; FOR_THREADS] = [const { AtomicPtr::new(std::ptr::null_mut()) }; FOR_THREADS];
+
+/// The index of a value of each thread's that is there to have Windows make the place for them.
+static OWN: AtomicU32 = AtomicU32::new(NONE);
+const NONE: u32 = u32::MAX;
+
+type Begins = unsafe extern "system" fn(*mut u8, u32, *mut u8);
+
+/// Where Windows looks for whom to tell of a new thread.
+#[used]
+#[unsafe(link_section = ".CRT$XLB")]
+static TOLD: Begins = begins;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn FlsAlloc(ends: *const u8) -> u32;
+    fn FlsSetValue(index: u32, value: usize) -> i32;
+    fn Sleep(ms: u32);
+    fn GetTickCount64() -> u64;
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe extern "C" {
+    /// 0, or an error where the C library has no record of this thread and can't make one.
+    fn _set_errno(value: i32) -> i32;
+}
+
+fn for_threads() {
+    // SAFETY: a static that nobody writes to. (Read, so that the linker keeps it.)
+    unsafe { (&raw const TOLD).read_volatile() };
+    hold();
+    // SAFETY: a plain call.
+    OWN.store(unsafe { FlsAlloc(std::ptr::null()) }, Ordering::Release);
+}
+
+/// Hold the blocks that aren't held.
+#[inline(never)]
+fn hold() {
+    for held in &BLOCKS {
+        if held.load(Ordering::Relaxed).is_null() {
+            // SAFETY: not of size 0.
+            let block = unsafe { System.alloc(BLOCK) };
+            if block.is_null() {
+                return;
+            }
+            if held.compare_exchange(std::ptr::null_mut(), block, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+                // SAFETY: just taken; another thread was quicker.
+                unsafe { System.dealloc(block, BLOCK) };
+            }
+        }
+    }
+}
+
+/// A small request was refused: Windows' heap gets half of the blocks. On x86-64
+/// Rust's std asks it, not our allocator, for each of a thread's own values at its first use,
+/// and ends the program without ("Allocation failure"). None of what we ask for reaches the
+/// heap by then (`spare::keeps_away`).
+pub(super) fn for_std() {
+    for held in &BLOCKS[..FOR_THREADS / 2] {
+        let block = held.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if !block.is_null() {
+            // SAFETY: ours, and in nobody's place any more.
+            unsafe { System.dealloc(block, BLOCK) };
+        }
+    }
+}
+
+/// Make what this thread needs at its beginning: false when some of it can't be had.
+#[inline(never)]
+fn begun() -> bool {
+    // SAFETY: our own index, whose value nobody reads; plain calls; a block just taken.
+    unsafe {
+        if FlsSetValue(OWN.load(Ordering::Acquire), 1) == 0 {
+            return false;
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        if _set_errno(0) != 0 {
+            return false;
+        }
+        let block = System.alloc(BLOCK);
+        if !block.is_null() {
+            System.dealloc(block, BLOCK);
+        }
+        !block.is_null()
+    }
+}
+
+/// Look whether it is `ready` until it is, for `WAIT` at the most. (By the clock: a `Sleep(1)`
+/// takes up to 17 ms, and no other thread can begin or end meanwhile.)
+fn waits(mut ready: impl FnMut() -> bool) -> bool {
+    // SAFETY: plain calls.
+    let since = unsafe { GetTickCount64() };
+    while unsafe { GetTickCount64() } - since < WAIT {
+        unsafe { Sleep(1) };
+        if ready() {
+            return true;
+        }
+    }
+    false
+}
+
+/// In milliseconds.
+const WAIT: u64 = 2000;
+
+/// Windows calls it on every new thread first of all, with its lock held for which other threads
+/// wait that begin or end: no panic, and nothing of std's that is each thread's own.
+unsafe extern "system" fn begins(_: *mut u8, why: u32, _: *mut u8) {
+    const THREAD_BEGINS: u32 = 2;
+    if why != THREAD_BEGINS || OWN.load(Ordering::Acquire) == NONE || begun() {
+        return;
+    }
+    for held in &BLOCKS {
+        let block = held.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if !block.is_null() {
+            // SAFETY: ours, and in nobody's place any more.
+            unsafe { System.dealloc(block, BLOCK) };
+            if begun() {
+                return;
+            }
+        }
+    }
+    // The work that is stopped gives its memory back.
+    super::spare::stop_all(1000);
+    waits(begun);
 }
 
 const PASS_ON: i32 = 0;
@@ -325,4 +538,23 @@ unsafe fn grow(raised: *const Raised) -> i32 {
         }
     }
     PASS_ON
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every thread that begins or ends stands still meanwhile: it is over after 2 seconds, however
+    /// long a `Sleep(1)` takes (it was over half a minute).
+    #[test]
+    fn a_thread_waits_for_memory_by_the_clock() {
+        let (since, mut looks) = (std::time::Instant::now(), 0);
+        assert!(!waits(|| {
+            looks += 1;
+            false
+        }));
+        let took = since.elapsed().as_millis();
+        assert!((1900..5000).contains(&took), "{took} ms, {looks} looks");
+        assert!(waits(|| true));
+    }
 }

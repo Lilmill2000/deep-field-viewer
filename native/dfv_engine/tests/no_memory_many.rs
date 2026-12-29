@@ -80,6 +80,10 @@ fn run(what: &str) {
     let mut run = Command::new(std::env::current_exe().unwrap());
     run.args(["--exact", "child", "--nocapture", "--test-threads=1"]).env(CHILD, what);
     let Some(out) = job::limited(&mut run, what) else { return };
+    ended(what, &out);
+}
+
+fn ended(what: &str, out: &std::process::Output) {
     let said = String::from_utf8_lossy(&out.stdout);
     println!("{what}: {}", said.lines().filter(|l| l.contains("child ok")).collect::<String>());
     assert!(out.status.success() && said.contains("child ok"), "{what}: {}\n{said}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
@@ -99,6 +103,12 @@ fn child() {
         "refused" => refused_before(),
         #[cfg(target_os = "linux")]
         "late" => told_late(),
+        #[cfg(windows)]
+        "nothing" => nothing_left(),
+        #[cfg(windows)]
+        "begin" => begun_again_and_again(what[1].parse().unwrap(), 1),
+        #[cfg(windows)]
+        "again" => begun_again_and_again(what[1].parse().unwrap(), what[2].parse().unwrap()),
         _ => library(what[1]),
     }
 }
@@ -409,6 +419,279 @@ fn in_parts() {
     println!("child ok: {well} right, {words} in words");
 }
 
+#[cfg(windows)]
+unsafe extern "C" {
+    fn malloc(size: usize) -> *mut u8;
+    fn free(p: *mut u8);
+}
+
+/// All that Windows' heap and the C library's still have (on x86-64 they are two), down to
+/// their smallest blocks, while the process gets no more: what Windows itself asks for then,
+/// to open a file or to begin a thread, isn't there.
+#[cfg(windows)]
+struct Emptied([*mut *mut u8; 2]);
+
+#[cfg(windows)]
+impl Emptied {
+    fn new(job: &job::Job) -> Emptied {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        let of: [fn(usize) -> *mut u8; 2] = [
+            // SAFETY: plain requests, not of size 0; given back in `drop`.
+            |size| unsafe { System.alloc(Layout::from_size_align_unchecked(size, 8)) },
+            |size| unsafe { malloc(size) },
+        ];
+        let mut last = [std::ptr::null_mut::<*mut u8>(); 2];
+        job.set(Some(job::committed()));
+        // (Of every size: the heap keeps small blocks apart by it.)
+        for size in [1 << 16, 1 << 13, 1 << 12].into_iter().chain((1..=128).rev().map(|n| n * 16)).chain([8]) {
+            for (ask, last) in of.iter().zip(&mut last) {
+                loop {
+                    let p: *mut *mut u8 = ask(size).cast();
+                    if p.is_null() {
+                        break;
+                    }
+                    // SAFETY: a block of at least 8 bytes: it holds the place of the one before.
+                    unsafe { p.write(last.cast()) };
+                    *last = p;
+                }
+            }
+        }
+        Emptied(last)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Emptied {
+    fn drop(&mut self) {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        let back: [fn(*mut u8); 2] = [
+            // SAFETY: `new`'s (Windows' heap doesn't ask for the size), and nobody's any more.
+            |p| unsafe { System.dealloc(p, Layout::new::<u64>()) },
+            |p| unsafe { free(p) },
+        ];
+        for (give, last) in back.iter().zip(&mut self.0) {
+            while !last.is_null() {
+                // SAFETY: what `new` wrote there.
+                let next = unsafe { last.read() }.cast();
+                give(last.cast());
+                *last = next;
+            }
+        }
+    }
+}
+
+/// Windows can't open a file then: that is said of the memory, not of the file (P6-N3g). On
+/// Windows on Arm it came by itself, as the C libraries take from Windows' own heap there.
+#[cfg(windows)]
+fn nothing_left() {
+    let files: Vec<PathBuf> = ["jpeg_420.jpg", "webp_lossy_alpha.webp", "tif_jpeg_ycbcr.tif", "pdf/drawing.pdf"].map(fixture).into();
+    let want = load("jpeg_420.jpg").unwrap();
+    // (What this thread has of its own is made at the first time, by std, who can't be told "no".)
+    files.iter().for_each(|f| drop(Store::open(f, BUDGET)));
+    let job = job::Job::of_this_process();
+    let mut refused = 0;
+    for file in &files {
+        // (And what is held back for the heap, which it gets when small requests are refused.)
+        let mut emptied = vec![Emptied::new(&job)];
+        let small: Vec<Vec<u8>> = (0..16).map(|i| vec![i; 100]).collect();
+        emptied.push(Emptied::new(&job));
+        let system = std::fs::File::open(file).err().and_then(|e| e.raw_os_error());
+        let (look, open) = (dfv_engine::first_look::first_look(file).map(drop), Store::open(file, BUDGET).map(drop));
+        job.set(None);
+        drop((emptied, small));
+        refused += usize::from(system.is_some());
+        for got in [look, open] {
+            assert!(got.as_ref().map_or_else(|e| e.kind == ErrorKind::Memory, |()| true), "{}: {got:?}, and Windows' error {system:?}", file.display());
+        }
+    }
+    assert!(refused > 0, "Windows opened them all: nothing was tried");
+    assert_eq!(wrong("jpeg_420.jpg", &load("jpeg_420.jpg"), &want), None);
+    println!("child ok: {refused} of {} files not opened by Windows", files.len());
+}
+
+/// Threads that were started while there was memory and begin when there is none: Rust ends
+/// the program where Windows' heap has no room for a thread's own values ("failed to set FLS
+/// value"), and the C library of Windows on Arm ends it in silence where it can't note down a
+/// thread it began itself, as dav1d's and libaom's are (P6-N3g). They are held up by the lock
+/// that each thread has to have first. Every other one here is the C library's.
+///
+/// Returns how many Windows had told the program of before there was memory again, and how many
+/// of those had not come past `sys/windows.rs`, where they are given what they need.
+#[cfg(windows)]
+fn begun_with_nothing(threads: usize) -> (usize, usize) {
+    unsafe extern "C" {
+        fn _beginthreadex(security: usize, stack: u32, run: extern "system" fn(*const AtomicUsize) -> u32, of: *const AtomicUsize, flags: u32, id: usize) -> usize;
+    }
+    extern "system" fn counted(begun: *const AtomicUsize) -> u32 {
+        // SAFETY: it lives until all of them are counted.
+        unsafe { &*begun }.fetch_add(1, Ordering::Release);
+        0
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn LdrLockLoaderLock(flags: u32, state: *mut u32, cookie: *mut usize) -> i32;
+        fn LdrUnlockLoaderLock(flags: u32, cookie: usize) -> i32;
+    }
+    struct Drops(#[allow(dead_code)] u8);
+    static DROPPED: AtomicUsize = AtomicUsize::new(0);
+    impl Drop for Drops {
+        fn drop(&mut self) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    thread_local!(static OWN: Drops = const { Drops(1) });
+    let of = |n: &AtomicUsize| n.load(Ordering::Acquire);
+    let job = job::Job::of_this_process();
+    let begun = AtomicUsize::new(0);
+    let dropped = DROPPED.load(Ordering::Acquire);
+    let first = std::thread::scope(|s| {
+        let (mut state, mut cookie) = (0, 0);
+        // SAFETY: live numbers; this thread gives the lock back below.
+        assert_eq!(unsafe { LdrLockLoaderLock(0, &mut state, &mut cookie) }, 0);
+        for i in 0..threads {
+            if i % 2 == 1 {
+                // SAFETY: as the C library declares it; `begun` is there for as long as they run.
+                assert_ne!(unsafe { _beginthreadex(0, 0, counted, &begun, 0, 0) }, 0);
+                continue;
+            }
+            s.spawn(|| {
+                OWN.with(|own| _ = std::hint::black_box(own));
+                begun.fetch_add(1, Ordering::Release);
+            });
+        }
+        let emptied = Emptied::new(&job);
+        // (While the lock is held none is told of, and none is between the two.)
+        let told = of(&TOLD);
+        // SAFETY: the lock taken above, by this thread.
+        unsafe { LdrUnlockLoaderLock(0, cookie) };
+        // (In some shortages Windows itself has some of them wait before it tells of them, though
+        // what is held back is there: no code of ours runs on them yet.)
+        let since = Instant::now();
+        while begun.load(Ordering::Acquire) < threads && since.elapsed() < Duration::from_millis(300) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // (One that is told of just now has a moment to come past.)
+        let mut held_up = 1;
+        while held_up > 0 && since.elapsed() < Duration::from_millis(600) {
+            let now = of(&TOLD);
+            std::thread::sleep(Duration::from_millis(5));
+            held_up = now.saturating_sub(of(&PAST));
+        }
+        let first = of(&begun);
+        let told = of(&TOLD) - told;
+        job.set(None);
+        drop(emptied);
+        while begun.load(Ordering::Acquire) < threads {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        println!("child ok: {first} of {threads} threads had begun before there was memory again");
+        (told, held_up)
+    });
+    assert_eq!(DROPPED.load(Ordering::Acquire) - dropped, threads.div_ceil(2));
+    first
+}
+
+/// How many threads Windows has told the program of, and how many of them came past `sys/windows.rs`,
+/// which stands between the two in Windows' list (in the order of the sections' names).
+#[cfg(windows)]
+static TOLD: AtomicUsize = AtomicUsize::new(0);
+#[cfg(windows)]
+static PAST: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(windows)]
+#[used]
+#[unsafe(link_section = ".CRT$XLAA")]
+static BEFORE: unsafe extern "system" fn(*mut u8, u32, *mut u8) = one_more::<true>;
+#[cfg(windows)]
+#[used]
+#[unsafe(link_section = ".CRT$XLBA")]
+static AFTER: unsafe extern "system" fn(*mut u8, u32, *mut u8) = one_more::<false>;
+
+#[cfg(windows)]
+unsafe extern "system" fn one_more<const FIRST: bool>(_: *mut u8, why: u32, _: *mut u8) {
+    if why == 2 {
+        if FIRST { &TOLD } else { &PAST }.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// One shortage after another, and a picture loaded after each, when what is held back is held
+/// again: no thread that Windows tells of waits for memory, in the last as in the first (each used
+/// up a block for good, until the review of P6-N3g).
+#[cfg(windows)]
+fn begun_again_and_again(threads: usize, times: usize) {
+    // SAFETY: `on_raised` stays for good.
+    unsafe { AddVectoredExceptionHandler(1, on_raised) };
+    let want = load("jpeg_420.jpg").unwrap();
+    let seen: Vec<(usize, usize)> = (0..times)
+        .map(|_| {
+            let seen = begun_with_nothing(threads);
+            assert_eq!(wrong("jpeg_420.jpg", &load("jpeg_420.jpg"), &want), None);
+            seen
+        })
+        .collect();
+    assert!(seen.iter().all(|s| s.1 == 0), "threads told of and held up while there was nothing, in each shortage: {seen:?}");
+    let tried = seen.iter().filter(|s| s.0 > 0).count();
+    assert!(times == 1 || tried >= 20, "threads began in {tried} of the shortages only: {seen:?}");
+}
+
+/// Windows' own heap, refused memory for a list of its own, reads at address 0x24 and ends the program
+/// (`spare::keeps_away`): here before it tells of a thread, in 1 of some 10,000 shortages.
+/// Nothing of ours can help that; it isn't what is looked for here, and gets a number of its own.
+#[cfg(windows)]
+const WINDOWS_HEAP: i32 = 0x24;
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn AddVectoredExceptionHandler(first: u32, handler: unsafe extern "system" fn(*const *const Raised) -> i32) -> usize;
+    fn GetModuleHandleW(name: *const u16) -> usize;
+    fn GetModuleHandleExW(flags: u32, name: *const u8, module: *mut usize) -> i32;
+    fn GetCurrentProcess() -> isize;
+    fn TerminateProcess(process: isize, code: i32) -> i32;
+}
+
+/// The beginning of an EXCEPTION_RECORD.
+#[cfg(windows)]
+#[repr(C)]
+struct Raised {
+    code: u32,
+    flags: u32,
+    next: usize,
+    from: *const u8,
+    count: u32,
+    more: [usize; 2],
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn on_raised(raised: *const *const Raised) -> i32 {
+    const NTDLL: [u16; 10] = [b'n' as u16, b't' as u16, b'd' as u16, b'l' as u16, b'l' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0];
+    // SAFETY: Windows' own description of it; plain calls with live names and numbers.
+    unsafe {
+        let r = &**raised;
+        let mut of = 0;
+        // (Flags: by an address in it, and not one more user of it.)
+        if r.code == 0xC000_0005 && r.more == [0, 0x24] && GetModuleHandleExW(6, r.from, &mut of) != 0 && of == GetModuleHandleW(NTDLL.as_ptr()) {
+            TerminateProcess(GetCurrentProcess(), WINDOWS_HEAP);
+        }
+    }
+    0
+}
+
+/// `run`, and once more, up to three times, when Windows' heap ended it.
+#[cfg(windows)]
+fn run_beginning(what: &str) {
+    for _ in 0..3 {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "child", "--nocapture", "--test-threads=1"]).env(CHILD, what);
+        let Some(out) = job::limited(&mut child, what) else { return };
+        if out.status.code() != Some(WINDOWS_HEAP) {
+            return ended(what, &out);
+        }
+        println!("told: {what}: Windows' heap ended the program, at 0x24 in ntdll.dll");
+    }
+    panic!("{what}: Windows' heap ended the program three times");
+}
+
 struct Blocks(Vec<*mut u8>);
 
 const BLOCK: std::alloc::Layout = std::alloc::Layout::new::<[u64; 1 << 10]>();
@@ -461,6 +744,26 @@ fn a_page_in_parts_is_the_same_page() {
 #[test]
 fn a_thread_drops_what_it_used_first_without_memory() {
     run("late");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_file_that_windows_cant_open_for_want_of_memory() {
+    run("nothing");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_thread_begins_when_nothing_is_left() {
+    for threads in [1, 8, 60] {
+        run_beginning(&format!("begin {threads}"));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn threads_begin_in_the_last_of_many_shortages_too() {
+    run_beginning("again 8 30");
 }
 
 #[test]

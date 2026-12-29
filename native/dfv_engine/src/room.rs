@@ -5,17 +5,21 @@
 //! a second development, or a frame, that wouldn't fit beside it waits.
 
 use std::io::{self, Seek, SeekFrom, Write};
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use crate::budget::available_ram;
 use crate::error::Error;
 use crate::messages;
+use crate::sys::kept::{self, Kept};
 use crate::sys::spare::Unasked;
 
 /// Bytes promised to the work running now.
 static PROMISED: Mutex<u128> = Mutex::new(0);
+/// What of them is held already (`sys::kept`): the system has less left by that. Changed while
+/// `PROMISED` is locked.
+static HELD: AtomicU64 = AtomicU64::new(0);
 /// Told when some of it ends.
 static ENDED: Condvar = Condvar::new();
 
@@ -24,6 +28,22 @@ const LOOK: Duration = Duration::from_millis(4);
 
 fn promised() -> MutexGuard<'static, u128> {
     PROMISED.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Of `promised` bytes what the system is still to be asked for.
+fn to_come(promised: u128) -> u128 {
+    promised.saturating_sub(HELD.load(Ordering::Acquire) as u128)
+}
+
+/// Holds `need` bytes, if that is wanted. None when they aren't to be had. (`PROMISED` is locked.)
+fn hold(wanted: bool, need: u128) -> Option<Option<Kept>> {
+    if !wanted {
+        return Some(None);
+    }
+    let kept = kept::keep(usize::try_from(need).ok()?)?;
+    // (Linux and macOS hold nothing.)
+    HELD.fetch_add(if cfg!(windows) { need as u64 } else { 0 }, Ordering::AcqRel);
+    Some(Some(kept))
 }
 
 /// Whether this process can get `bytes` more now, found by getting them.
@@ -59,26 +79,31 @@ pub(crate) fn may_wait() -> bool {
 
 /// Memory promised, until this is dropped. Whoever holds one takes no second
 /// and no `Frame`: either may wait for the first to end.
-pub(crate) struct Room(u128, #[allow(dead_code)] Option<Unasked>);
+pub(crate) struct Room(u128, #[allow(dead_code)] Option<Unasked>, Option<Kept>);
 
 impl Room {
     /// `need` bytes: free, to be had, and not promised to others. While they
     /// are, this waits for the others to end (what they have taken by now is
     /// counted twice: seldom a longer wait, never a promise too many). A
-    /// Memory error when there is no room though nothing else runs.
+    /// Memory error when there is no room though nothing else runs. It is held for the
+    /// work from now on (Windows), whoever wants memory meanwhile: only for work that takes
+    /// its own from our allocator, as what a library asks the system for comes on top.
     pub(crate) fn take(need: u128, cancel: &AtomicI32) -> Result<Room, Error> {
-        Room::when(to_be_had, need, cancel)
+        Room::when(to_be_had, true, need, cancel)
     }
 
-    /// `alone`: how to find out while nothing else is promised.
-    fn when(alone: fn(u128) -> bool, need: u128, cancel: &AtomicI32) -> Result<Room, Error> {
+    /// `alone`: how to find out while nothing else is promised. `keep`: it is held.
+    #[inline(never)]
+    fn when(alone: fn(u128) -> bool, keep: bool, need: u128, cancel: &AtomicI32) -> Result<Room, Error> {
         let mut held = promised();
         loop {
             let all = need + *held;
             let had = if *held == 0 { alone } else { said_to_be_had };
-            if all as f64 <= available_ram() as f64 * 0.95 && had(all + gaps()) {
-                *held = all;
-                return Ok(Room(need, Some(Unasked::begin())));
+            if all as f64 <= available_ram() as f64 * 0.95 && had(to_come(all) + gaps()) {
+                if let Some(kept) = hold(keep, need) {
+                    *held = all;
+                    return Ok(Room(need, Some(Unasked::begin()), kept));
+                }
             }
             if *held == 0 || !may_wait() {
                 return Err(Error::memory(messages::NO_MEMORY_TO_READ));
@@ -109,24 +134,35 @@ pub(crate) fn for_decoders(most: usize, each: u128, beside: u128, cancel: &Atomi
         n = fit(crate::sys::could_fill()).min(n);
     }
     // (Not by getting it: that is 100 MB which the program never has at once.)
-    Ok((n, Room::when(said_to_be_had, beside + n as u128 * each, cancel)?))
+    Ok((n, Room::when(said_to_be_had, false, beside + n as u128 * each, cancel)?))
 }
 
 impl Room {
     /// `need` bytes at once or not at all: for work whose threads hold several
     /// (they can't wait for each other), and take what they were promised
     /// while others ask. So it is only asked for.
+    #[inline(never)]
     pub(crate) fn now(need: u64) -> Option<Room> {
-        Some(Room(Room::asking(need)?.keep(), Some(Unasked::begin())))
+        Some(Room(Room::asking(need)?.keep(), Some(Unasked::begin()), None))
+    }
+
+    /// The same, held from now on as `take`'s is.
+    pub(crate) fn now_held(need: u64) -> Option<Room> {
+        let mut held = promised();
+        let all = need as u128 + *held;
+        let kept = said_to_be_had(to_come(all)).then(|| hold(true, need as u128)).flatten()?;
+        *held = all;
+        Some(Room(need as u128, Some(Unasked::begin()), kept))
     }
 
     /// The same for work that asks for its large blocks and can be refused one.
+    #[inline(never)]
     pub(crate) fn asking(need: u64) -> Option<Room> {
         let mut held = promised();
         let all = need as u128 + *held;
-        said_to_be_had(all).then(|| {
+        said_to_be_had(to_come(all)).then(|| {
             *held = all;
-            Room(need as u128, None)
+            Room(need as u128, None, None)
         })
     }
 
@@ -139,8 +175,15 @@ impl Room {
 }
 
 impl Drop for Room {
+    #[inline(never)]
     fn drop(&mut self) {
-        *promised() -= self.0;
+        let mut held = promised();
+        *held -= self.0;
+        if let Some(kept) = self.2.take() {
+            HELD.fetch_sub(if cfg!(windows) { self.0 as u64 } else { 0 }, Ordering::AcqRel);
+            drop(kept);
+        }
+        drop(held);
         ENDED.notify_all();
     }
 }
@@ -150,7 +193,7 @@ impl Drop for Room {
 /// for its own allocation to find out, made while the answer is held.
 pub(crate) fn beside(len: usize) -> MutexGuard<'static, u128> {
     let mut held = promised();
-    while *held > 0 && !said_to_be_had(*held + len as u128) && may_wait() {
+    while *held > 0 && !said_to_be_had(to_come(*held) + len as u128) && may_wait() {
         // (Memory comes back by others than those who promised, too, and nobody tells of that.)
         held = ENDED.wait_timeout(held, LOOK).unwrap_or_else(|p| p.into_inner()).0;
     }
@@ -395,7 +438,7 @@ pub(crate) static ALONE: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 pub(crate) fn made_up(bytes: u128) -> Room {
     *promised() += bytes;
-    Room(bytes, None)
+    Room(bytes, None, None)
 }
 
 /// For tests that disturb others: the ignored test `name` in a process of its own.

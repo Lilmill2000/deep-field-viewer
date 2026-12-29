@@ -19,6 +19,11 @@
 //! ends when all it was given has come back; one that says nothing is never waited for twice
 //! ([`patience`]).
 //!
+//! **Nor does any call here have to come back** (P6-N3h). To make a session, to give it a picture and to end it are messages to
+//! the service that never answered ImageIO, so each is done by a thread of `waited.rs`, with what it needs for its own: whoever asked waits for
+//! as long as [`patience`] says, and while the picture is wanted. (All others stay in this process: descriptions, buffers, and
+//! the memory of a picture that has come back.)
+//!
 //! All of it but Apple's functions themselves runs in the tests on Windows too, against
 //! functions made up there around Windows' decoder (`videotoolbox/made_up.rs`).
 
@@ -32,6 +37,7 @@ use std::time::{Duration, Instant};
 use super::heif::{Coded, Failed, Nv12, Take};
 use super::hevc;
 use super::hevc_decoder::Format;
+use super::waited::{self, Desk, Not, Road};
 
 #[cfg(windows)]
 mod made_up;
@@ -171,6 +177,15 @@ fn patience(pixels: u64) -> Duration {
     Duration::from_millis(if cfg!(test) { 2_000 } else { 10_000 } + pixels.min(1 << 28) / 1000)
 }
 
+/// The threads in one of its calls, and with how many of them hanging there nobody is asked any more.
+static LEFT: Road = Road::new();
+const HANGING: usize = 4;
+
+/// The words for a picture that it can't make anything of.
+pub(super) const DAMAGED: &str = "can't decode the picture data";
+/// `kVTVideoDecoderUnsupportedDataFormatErr`: said of a sound picture, too, as are `STALE` and `NO_DECODER`.
+const UNSUPPORTED: i32 = -12910;
+
 /// So often whoever waits looks whether its picture is still wanted.
 const LOOK: Duration = Duration::from_millis(50);
 /// For how long the end of a session is waited for by whoever used it last; then by a thread of its own.
@@ -214,9 +229,12 @@ pub(super) fn counts() -> Counts {
 }
 
 /// For tests: 1 as if there were no decoder, 2 as if every picture were damaged, 0 as it
-/// is. Forgets who was missing or there, and the sessions that are kept.
+/// is. Forgets who was missing or there, the sessions that are kept, and the threads that were left.
 pub(super) fn fails(how: u8) {
     FAILS.store(how, Ordering::Release);
+    LEFT.forget();
+    #[cfg(target_os = "macos")]
+    super::apple::forget();
     MISSING.store(0, Ordering::Release);
     THERE.store(0, Ordering::Release);
     let kept = std::mem::take(&mut *lock(&IDLE));
@@ -251,7 +269,7 @@ fn bit(format: Format) -> u8 {
 /// Whether it may be asked for pictures of `format`. (Grey, 4:2:2 and 4:4:4 stay ImageIO's, as they
 /// are Windows' codec's there.)
 pub(super) fn takes(format: Format) -> bool {
-    format.chroma == 1 && matches!(format.bits, 8 | 10) && MISSING.load(Ordering::Acquire) & bit(format) == 0
+    format.chroma == 1 && matches!(format.bits, 8 | 10) && MISSING.load(Ordering::Acquire) & bit(format) == 0 && LEFT.hanging() < HANGING
 }
 
 /// Bytes that decoding pictures of `pixels` pixels takes by `decoders` decoders: those in work and waiting, a
@@ -376,6 +394,18 @@ fn landed(id: usize) -> Option<Flying> {
 fn unwanted(id: usize) {
     let of = lock(&FLYING).iter_mut().find(|f| f.0 == id).and_then(|f| f.1.take());
     drop(of);
+}
+
+/// Picture `.0` is being given to a session: it is in work no more when this goes, but for one that was taken (`.1`). So nobody has to
+/// know how far the giving got: it may not have begun, or its thread may come back when all others have gone.
+struct Giving(usize, bool);
+
+impl Drop for Giving {
+    fn drop(&mut self) {
+        if !self.1 {
+            landed(self.0);
+        }
+    }
 }
 
 /// How many pictures a session owes, and when it last gave one or was given the first.
@@ -549,11 +579,42 @@ struct Vt {
 /// Those that wait for the next picture.
 static IDLE: Mutex<Vec<Arc<Vt>>> = Mutex::new(Vec::new());
 
+/// What a call of its gives, that may never come back: no longer waited for than a picture of `pixels` pixels may take, nor
+/// when `stop` says so. (After an error `call` may never have begun, or may still run.)
+fn called<T: Send + 'static>(calls: &'static Calls, pixels: u64, format: u8, stop: &dyn Fn() -> bool, call: impl FnOnce() -> T + Send + 'static) -> Result<T, Failed> {
+    let work = move |_: &Desk<()>| {
+        let _pool = Pool::new(calls);
+        call()
+    };
+    match waited::ask(&LEFT, HANGING, patience(pixels), stop, work, &mut |()| Ok::<(), ()>(())) {
+        Ok(Ok(got)) => Ok(got),
+        Err(Not::Cancelled) => Err(wrong("was told to stop")),
+        Err(Not::TooLong) => {
+            MISSING.fetch_or(format, Ordering::AcqRel);
+            Err(wrong("doesn't answer"))
+        }
+        Err(Not::TooMany) => Err(wrong("isn't asked, as it hasn't answered before")),
+        // (No word of memory: `check`.)
+        Err(Not::NoThread) => Err(wrong("has no thread to work on")),
+        Ok(Err(())) | Err(Not::Panicked(_)) => Err(wrong("stopped for a reason of its own")),
+    }
+}
+
+/// A session just made, and its pictures' description. If nobody takes it, as whoever asked has gone, it ends.
+struct Started(Option<[Held; 2]>);
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        // (On the thread that was left for it.)
+        self.0.take().map(ended);
+    }
+}
+
 /// The description of pictures with these parameter `sets`, and a session for them that gives `layout`; None: there
 /// is no decoder for such, it is said.
-fn begun(calls: &'static Calls, sets: &[&[u8]], layout: u32) -> Result<Option<[Held; 2]>, Failed> {
+fn begun(calls: &'static Calls, sets: &[&[u8]], layout: u32, format: u8, stop: &dyn Fn() -> bool) -> Result<Option<[Held; 2]>, Failed> {
     // SAFETY: Apple's functions as its headers have them; all that is pointed to is there while they
-    // run, and what they hand over is held.
+    // run (what `create` needs is its thread's own), and what they hand over is held.
     unsafe {
         let given = |at: Ref, what: &str| if at.is_null() { Err(wrong(what)) } else { Ok(Held(at, calls)) };
         let (at, long): (Vec<*const u8>, Vec<usize>) = sets.iter().map(|n| (n.as_ptr(), n.len())).unzip();
@@ -562,18 +623,27 @@ fn begun(calls: &'static Calls, sets: &[&[u8]], layout: u32) -> Result<Option<[H
         let form = given(form, "can't read the parameter sets")?;
         let number = given((calls.number)(null(), INT_32, (&raw const layout).cast()), "can't be asked")?;
         let asked = given((calls.dictionary)(null(), calls.pixel_format, &number.0, 1, calls.of_keys, calls.of_values), "can't be asked")?;
-        let mut session = null();
-        let tell = Tell { call: told, with: null_mut() };
-        let status = if FAILS.load(Ordering::Acquire) == 1 { NO_DECODER } else { (calls.create)(null(), form.0, null(), asked.0, &tell, &mut session) };
+        if FAILS.load(Ordering::Acquire) == 1 {
+            return Ok(None);
+        }
+        let create = move || {
+            let asked = asked;
+            let mut session = null();
+            let tell = Tell { call: told, with: null_mut() };
+            let status = (calls.create)(null(), form.0, null(), asked.0, &tell, &mut session);
+            let made = status == 0 && !session.is_null();
+            (status, Started(made.then(|| [form, Held(session, calls)])))
+        };
+        let (status, mut started) = called(calls, 0, format, stop, create)?;
         if status == NO_DECODER {
             return Ok(None);
         }
         check("doesn't start", status)?;
-        Ok(Some([form, given(session, "doesn't start")?]))
+        started.0.take().map(Some).ok_or_else(|| wrong("doesn't start"))
     }
 }
 
-/// End a session that owes nothing, and let it go. (What it still does is waited for first.)
+/// End a session that owes nothing, and let it go. (What it still does is waited for first. On a thread of `waited.rs`.)
 fn ended([form, session]: [Held; 2]) {
     let c = session.1;
     let _pool = Pool::new(c);
@@ -588,22 +658,24 @@ fn ended([form, session]: [Held; 2]) {
 /// VideoToolbox said that it has no decoder for a picture of `format`: is that so of all of its depth? One that is odd
 /// (its level, its size, a damaged stream) mustn't cost all others theirs, so where there has been no
 /// session yet one is asked for whose pictures are as plain as can be.
-fn look_for_a_decoder(calls: &'static Calls, format: Format) {
+fn look_for_a_decoder(calls: &'static Calls, format: Format, stop: &dyn Fn() -> bool) {
     if THERE.load(Ordering::Acquire) & bit(format) != 0 {
         return;
     }
-    match begun(calls, &KNOWN[usize::from(format.bits > 8)], layout(format, None)) {
+    match begun(calls, &KNOWN[usize::from(format.bits > 8)], layout(format, None), bit(format), stop) {
         Ok(None) => _ = MISSING.fetch_or(bit(format), Ordering::AcqRel),
         Ok(Some(both)) => {
             THERE.fetch_or(bit(format), Ordering::AcqRel);
-            ended(both);
+            // (Without a thread for it, it is left as it is: here its end would be waited for.)
+            let both = ManuallyDrop::new(both);
+            waited::last(&LEFT, SOON, patience(0), move || ended(ManuallyDrop::into_inner(both)));
         }
         Err(_) => {}
     }
 }
 
 impl Vt {
-    fn new(calls: &'static Calls, head: &[u8], size: (u32, u32), format: Format) -> Result<Vt, Failed> {
+    fn new(calls: &'static Calls, head: &[u8], size: (u32, u32), format: Format, stop: &dyn Fn() -> bool) -> Result<Vt, Failed> {
         let began = Instant::now();
         let unread = || wrong("can't be given these parameter sets");
         let sets = described(head).ok_or_else(unread)?;
@@ -618,8 +690,8 @@ impl Vt {
         }
         let layout = layout(format, sps.full_range);
         let _pool = Pool::new(calls);
-        let Some([form, session]) = begun(calls, &sets, layout)? else {
-            look_for_a_decoder(calls, format);
+        let Some([form, session]) = begun(calls, &sets, layout, bit(format), stop)? else {
+            look_for_a_decoder(calls, format, stop);
             return check("is not there for a picture like this one", NO_DECODER).and(Err(unread()));
         };
         THERE.fetch_or(bit(format), Ordering::AcqRel);
@@ -642,8 +714,34 @@ impl Vt {
         })
     }
 
-    /// Give it a coded picture, whose number is `id`: 0, or why it doesn't take it.
-    fn decode(&self, nals: &[&[u8]], id: usize) -> Result<i32, Failed> {
+    /// Give it a coded picture, whose number is `id`: 0, or why it doesn't take it. (After an error it may still.)
+    fn decode(self: &Arc<Vt>, nals: &[&[u8]], id: usize, stop: &dyn Fn() -> bool) -> Result<i32, Failed> {
+        let giving = Giving(id, false);
+        let sample = self.sample(nals)?;
+        // (One that has it for long goes when its picture isn't wanted, or its time is over.)
+        let _one = lock(&self.giving);
+        if self.stuck.load(Ordering::Acquire) {
+            return Err(wrong("doesn't answer"));
+        }
+        // (Its thread holds the session: so that isn't ended while the call runs, whoever has gone.)
+        let (vt, c) = (Arc::clone(self), self.calls);
+        let call = move || {
+            let (vt, sample, mut giving) = (vt, sample, giving);
+            // SAFETY: Apple's function as its header has it, of a session and a sample that are held; `id` is only a number.
+            let status = unsafe { (c.decode)(vt.session.0, sample.0, MAY_COME_LATER, id as *mut c_void, null_mut()) };
+            // (If it isn't, nothing comes for it, which nobody else may be there to see.)
+            giving.1 = status == 0;
+            status
+        };
+        let got = called(c, self.pixels, self.bit, stop, call);
+        if got.is_err() && MISSING.load(Ordering::Acquire) & self.bit != 0 {
+            self.stuck.store(true, Ordering::Release);
+        }
+        got
+    }
+
+    /// The coded picture `nals` as it takes it.
+    fn sample(&self, nals: &[&[u8]]) -> Result<Held, Failed> {
         let c = self.calls;
         let size: usize = nals.iter().map(|n| n.len() + 4).sum();
         // SAFETY: as in `begun`; the block has `size` bytes in one piece (looked at), its own.
@@ -660,9 +758,7 @@ impl Vt {
             with_lengths(nals, std::slice::from_raw_parts_mut(to, size));
             let mut sample = null();
             check("can't be given a picture", (c.sample)(null(), block.0, self.form.0, 1, 0, null(), 1, &size, &mut sample))?;
-            let sample = given(sample)?;
-            let _one = lock(&self.giving);
-            Ok((c.decode)(self.session.0, sample.0, MAY_COME_LATER, id as *mut c_void, null_mut()))
+            given(sample)
         }
     }
 }
@@ -675,13 +771,9 @@ impl Drop for Vt {
             OPEN.fetch_sub(1, Ordering::AcqRel);
             return;
         }
-        // (A cancel, or a failure: it may still have pictures in work, and nobody is to wait long for them.)
+        // (After a cancel, or a failure, it may still have pictures in work, and nobody is to wait long for them, nor for its
+        // end. Without a thread for it, it is left as it is.)
         let (owed, long, bit) = (Arc::clone(&self.owed), patience(self.pixels), self.bit);
-        if owed.paid(SOON, true) {
-            ended(ManuallyDrop::into_inner(both));
-            OPEN.fetch_sub(1, Ordering::AcqRel);
-            return;
-        }
         let later = move || {
             if owed.paid(long, false) {
                 ended(ManuallyDrop::into_inner(both));
@@ -690,7 +782,7 @@ impl Drop for Vt {
             }
             OPEN.fetch_sub(1, Ordering::AcqRel);
         };
-        if std::thread::Builder::new().name("dfv-heic-end".into()).spawn(later).is_err() {
+        if !waited::last(&LEFT, SOON, 2 * long, later) {
             OPEN.fetch_sub(1, Ordering::AcqRel);
         }
     }
@@ -737,7 +829,9 @@ impl<'a> Session<'a> {
         };
         let vt = match kept {
             Some(vt) => vt,
-            None => Arc::new(Vt::new(self.calls, head, size, format)?),
+            // (Another thread of this picture's has waited for it in vain.)
+            None if MISSING.load(Ordering::Acquire) & bit(format) != 0 => return Err(wrong("doesn't answer, or is missing")),
+            None => Arc::new(Vt::new(self.calls, head, size, format, &|| self.over())?),
         };
         // (A file may have parameter sets of its own for each tile.)
         if using.len() >= 8 {
@@ -745,6 +839,11 @@ impl<'a> Session<'a> {
         }
         using.push(Arc::clone(&vt));
         Ok(vt)
+    }
+
+    /// Whether whoever waits is to stop.
+    fn over(&self) -> bool {
+        self.halted.load(Ordering::Acquire) || self.cancel.load(Ordering::Acquire) != 0
     }
 
     /// `vt` is of no more use.
@@ -825,13 +924,14 @@ impl Decoder<'_> {
                 all.push(Flying(id, Some((Arc::clone(&self.mail), k)), Due::new(&vt.owed)));
             }
             self.flying.push((id, k, Arc::clone(&vt)));
-            let status = vt.decode(nals, id);
+            let status = vt.decode(nals, id, &|| self.session.over());
             if matches!(status, Ok(0)) {
                 return Ok(());
             }
-            // Nothing comes for it, says Apple; and if something did, it is passed over.
+            // Nothing comes for it, says Apple; and if something did, it is passed over. (Of a call that still
+            // runs it may: the session owes it, until that call is back.)
             self.flying.pop();
-            landed(id);
+            unwanted(id);
             lock(&self.mail.got).retain(|b| b.0 != k);
             self.session.leave(&vt);
             self.vt = None;
@@ -857,7 +957,9 @@ impl Decoder<'_> {
                 Ok(image) => image,
                 Err(status) => {
                     vt.spent.store(true, Ordering::Release);
-                    return check("can't decode the picture data", status);
+                    // (`heif::after` goes by these words.)
+                    let sound = matches!(status, NO_PICTURE | UNSUPPORTED | NO_DECODER) || STALE.contains(&status);
+                    return check(if sound { "failed on a picture" } else { DAMAGED }, status);
                 }
             };
             image.show(vt.layout, self.size, &mut self.chroma, &mut |px| take(k, px))?;
@@ -869,7 +971,7 @@ impl Decoder<'_> {
     fn next(&self, wait: bool) -> Result<Option<Back>, Failed> {
         let mut got = lock(&self.mail.got);
         while got.is_empty() && wait {
-            if self.session.halted.load(Ordering::Acquire) || self.session.cancel.load(Ordering::Acquire) != 0 {
+            if self.session.over() {
                 return Err(wrong("was told to stop"));
             }
             // (Of the time since it last gave anybody a picture: many wait for one session.)

@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use dfv_engine::work::stopping;
 use dfv_engine::{plain_words, Budget, Doing, Error, Frame, Header, Outcome, Store};
 
 use crate::args::{base_name, Decode};
@@ -196,8 +197,12 @@ pub fn run(d: &Decode, trace: &mut Trace) -> i32 {
     }
 
     let t0 = Instant::now();
-    let store = match Store::open(&input, Budget::now()) {
+    let store = match stopping(console::cancel_flag(), || Store::open(&input, Budget::now())) {
         Ok(s) => s,
+        Err(_) if cancel_asked() => {
+            crate::tell(words::CANCELLED);
+            return EXIT_CANCELLED;
+        }
         Err(e) => {
             trace.set_ms("open_ms", ms(t0, Instant::now()));
             let f = failure(&e, Doing::Open, &name_of(&input));

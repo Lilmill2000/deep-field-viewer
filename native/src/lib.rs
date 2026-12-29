@@ -74,6 +74,23 @@ impl Fail {
     pub fn args(message: impl Into<String>) -> Fail {
         Fail::new(ERR_ARGS, message)
     }
+    /// A file couldn't be opened, read or written, which `message` says; or there was no memory for it.
+    pub(crate) fn io(e: &std::io::Error, message: impl Into<String>) -> Fail {
+        Fail::new(if no_memory(e) { ERR_MEMORY } else { ERR_IO }, message)
+    }
+}
+
+/// Whether the system refused something because it has no memory left: a file can't be opened
+/// or read then, or written, and nothing is wrong with it (P6-N3g). On Windows also the errors
+/// that io::ErrorKind has no name for: 14 and 1450, 1455 (the promise of memory) and 1816 (a job's).
+#[cold]
+#[inline(never)]
+pub fn no_memory(e: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    if matches!(e.raw_os_error(), Some(8 | 14 | 1450 | 1455 | 1816)) {
+        return true;
+    }
+    e.kind() == std::io::ErrorKind::OutOfMemory
 }
 
 impl From<pool::Stop> for Fail {

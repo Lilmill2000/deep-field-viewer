@@ -17,6 +17,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use super::counted;
 #[cfg(unix)]
 pub use super::counted::{allow, held};
+#[cfg(windows)]
+use super::kept;
 use super::spare;
 
 pub struct Alloc;
@@ -47,11 +49,71 @@ pub(super) unsafe fn plain(layout: Layout, zeroed: bool) -> *mut u8 {
     ptr
 }
 
+/// `plain` for those who seldom ask: one copy of it.
+///
+/// # Safety
+/// As `plain`.
+#[cold]
+#[inline(never)]
+pub(super) unsafe fn plain_again(layout: Layout, zeroed: bool) -> *mut u8 {
+    plain(layout, zeroed)
+}
+
 /// Whether there is still something for the small requests, which a large one is
 /// not to take from them: Windows' own heap can't bear it (`spare::keeps_away`).
 #[cfg(windows)]
 fn leaves_some() -> bool {
     dfv_core::api::can_have(2 << 20)
+}
+
+/// `Alloc`'s answer to a request that counts while memory is promised (`kept`).
+///
+/// # Safety
+/// As `GlobalAlloc::alloc` (zeroed: `alloc_zeroed`).
+#[cfg(windows)]
+#[cold]
+#[inline(never)]
+unsafe fn of_a_promise(layout: Layout, zeroed: bool) -> *mut u8 {
+    kept::taken(layout.size());
+    let mut ptr = plain_again(layout, zeroed);
+    if ptr.is_null() {
+        ptr = if zeroed { zeroes_instead(layout) } else { spare::instead(layout) };
+    }
+    if ptr.is_null() || spare::holds(ptr) {
+        kept::given(layout.size());
+    }
+    ptr
+}
+
+/// The same for `realloc`. (Counted as a new block and the old one: for a moment there may be both.)
+///
+/// # Safety
+/// As `GlobalAlloc::realloc`.
+#[cfg(windows)]
+#[cold]
+#[inline(never)]
+unsafe fn resized_of_a_promise(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+    if spare::holds(ptr) || spare::keeps_away(new_size) {
+        return moved(ptr, layout, new_size); // (Its two steps count.)
+    }
+    kept::taken(new_size);
+    let ask: &dyn Fn() -> *mut u8 = &|| if new_size <= spare::LARGEST || new_size <= layout.size() || leaves_some() { System.realloc(ptr, layout, new_size) } else { std::ptr::null_mut() };
+    let mut new = ask();
+    if new.is_null() && new_size > spare::LARGEST && new_size > layout.size() {
+        new = spare::refused(ask);
+    }
+    if !new.is_null() {
+        if layout.size() >= kept::FROM {
+            kept::given(layout.size());
+        }
+        return new;
+    }
+    kept::given(new_size);
+    match new_size {
+        n if n <= layout.size() => ptr,
+        n if n > spare::LARGEST => new,
+        _ => moved(ptr, layout, new_size),
+    }
 }
 
 // SAFETY: every block is `System`'s, `counted`'s or `spare`'s, asked for and
@@ -68,6 +130,10 @@ unsafe impl GlobalAlloc for Alloc {
                 return ptr;
             }
         }
+        #[cfg(windows)]
+        if layout.size() >= kept::FROM && kept::any() {
+            return of_a_promise(layout, false);
+        }
         let ptr = plain(layout, false);
         if ptr.is_null() { spare::instead(layout) } else { ptr }
     }
@@ -80,6 +146,10 @@ unsafe impl GlobalAlloc for Alloc {
                 ptr.write_bytes(0, layout.size());
                 return ptr;
             }
+        }
+        #[cfg(windows)]
+        if layout.size() >= kept::FROM && kept::any() {
+            return of_a_promise(layout, true);
         }
         let ptr = plain(layout, true);
         if ptr.is_null() { zeroes_instead(layout) } else { ptr }
@@ -94,21 +164,29 @@ unsafe impl GlobalAlloc for Alloc {
         if spare::holds(ptr) {
             return spare::back(ptr, layout);
         }
-        System.dealloc(ptr, layout)
+        System.dealloc(ptr, layout);
+        #[cfg(windows)]
+        if layout.size() >= kept::FROM && kept::any() {
+            kept::given(layout.size());
+        }
     }
 
     #[inline(never)]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        #[cfg(windows)]
+        if new_size >= kept::FROM && kept::any() {
+            return resized_of_a_promise(ptr, layout, new_size);
+        }
         if !spare::holds(ptr) && !spare::keeps_away(new_size) {
             #[cfg(windows)]
             if new_size > spare::LARGEST && new_size > layout.size() && !leaves_some() {
-                return spare::refused(|| if leaves_some() { System.realloc(ptr, layout, new_size) } else { std::ptr::null_mut() });
+                return spare::refused(&|| if leaves_some() { System.realloc(ptr, layout, new_size) } else { std::ptr::null_mut() });
             }
             #[cfg(unix)]
             if is_counted(layout.size()) || is_counted(new_size) {
                 let again = || counted::realloc(ptr, layout, new_size);
                 let new = again();
-                return if new.is_null() { spare::refused(again) } else { new };
+                return if new.is_null() { spare::refused(&again) } else { new };
             }
             let new = System.realloc(ptr, layout, new_size);
             if !new.is_null() {

@@ -710,8 +710,7 @@ pub(crate) fn registry_values(path: &str) -> Option<Vec<(String, String)>> {
     const KEY_READ: u32 = 0x20019;
     const REG_SZ: u32 = 1;
     const NO_MORE: i32 = 259;
-    // (Windows' errors 8, 14, 1450 and 1455.)
-    let no_memory = |e: i32| matches!(e, 8 | 14 | 1450 | 1455);
+    let no_memory = |e: i32| crate::sys::no_memory(&std::io::Error::from_raw_os_error(e));
     let (mut values, mut all) = (Vec::new(), true);
     let reg = registry()?;
     let path: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();

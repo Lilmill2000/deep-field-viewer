@@ -7,6 +7,7 @@ pub mod alloc;
 mod at_end;
 #[cfg(unix)]
 mod counted;
+pub(crate) mod kept;
 pub mod spare;
 #[cfg(unix)]
 mod unix;
@@ -19,6 +20,8 @@ mod windows;
 pub use self::unix::*;
 #[cfg(windows)]
 pub use self::windows::*;
+
+pub use dfv_core::no_memory;
 
 /// What this process can still have, in bytes: memory, and under `ulimit -v`
 /// addresses. None when the system doesn't say.

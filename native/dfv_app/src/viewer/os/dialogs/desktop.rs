@@ -153,7 +153,15 @@ impl Desktop {
                     signature: "su",
                     ..Default::default()
                 };
-                let got = bus.call(&head, &body.0, None, 5 * SECOND).unwrap().body().u32();
+                // (3: somebody has it. The bus may not have seen yet that whoever had it before is gone.)
+                let began = std::time::Instant::now();
+                let got = loop {
+                    let got = bus.call(&head, &body.0, None, 5 * SECOND).unwrap().body().u32();
+                    if got != Some(3) || began.elapsed() > 5 * SECOND {
+                        break got;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                };
                 assert_eq!(got, Some(1), "{name}");
             }
             ready.send(()).unwrap();

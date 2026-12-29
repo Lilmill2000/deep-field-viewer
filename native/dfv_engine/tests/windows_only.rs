@@ -171,7 +171,9 @@ fn whole_files(all: &[(String, Vec<String>)]) -> Vec<String> {
             Some(dir) => dir.to_string(),
             None => format!("{}/", name.strip_suffix(".rs").unwrap()),
         };
-        for (l, m) in lines.iter().zip(marked(lines)) {
+        for (i, (l, m)) in lines.iter().zip(marked(lines)).enumerate() {
+            // (One with a `#[path]` lies elsewhere: a test's helper.)
+            let m = m && !(i > 0 && lines[i - 1].trim_start().starts_with("#[path"));
             let l = after_attributes(l);
             let l = l.strip_prefix("pub(crate) ").or(l.strip_prefix("pub ")).unwrap_or(l);
             if let (true, Some(n)) = (m, l.strip_prefix("mod ").and_then(|l| l.strip_suffix(';'))) {

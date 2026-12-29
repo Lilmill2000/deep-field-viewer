@@ -156,6 +156,9 @@ pub fn errno_of(e: &io::Error) -> Option<i32> {
 /// An engine error for a failed write, as Python would raise it
 /// (`OSError(errno, strerror)`), for `plain_words(e, Save)`.
 pub fn save_error(e: &io::Error) -> Error {
+    if dfv_engine::sys::no_memory(e) {
+        return Error::from_errno(12);
+    }
     match errno_of(e) {
         Some(errno) => Error::from_errno(errno),
         None => Error::new(dfv_engine::ErrorKind::Os, e.to_string()),

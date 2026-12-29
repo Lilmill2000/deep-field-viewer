@@ -65,6 +65,8 @@ pub mod tga;
 #[cfg(any(target_os = "macos", all(test, windows)))]
 mod videotoolbox;
 pub mod vips;
+#[cfg(any(target_os = "macos", all(test, windows)))]
+mod waited;
 pub mod webp;
 #[cfg(windows)]
 pub mod wic;
@@ -254,7 +256,7 @@ pub(crate) const SYSTEM: &str = if cfg!(windows) { "Windows codecs" } else { "th
 
 /// A camera RAW by the system's own codec, and its `how`: what `raw` turns to
 /// for a file flashraw doesn't read. Linux has none.
-pub(crate) fn raw_by_system(data: &[u8], ext: &str, budget: Budget) -> Result<(Decoded, String), Refused> {
+pub(crate) fn raw_by_system(data: &Mapped, ext: &str, budget: Budget) -> Result<(Decoded, String), Refused> {
     #[cfg(windows)]
     return wic::read_wic(data, ext, budget);
     #[cfg(target_os = "macos")]

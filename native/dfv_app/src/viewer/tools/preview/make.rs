@@ -305,7 +305,8 @@ pub(super) fn describe(choice: &Choice, size: (u32, u32), piece: Option<((u32, u
 /// `work` on a thread of its own, but no longer than `threads`.
 fn in_thread<'s, T: Send + 's>(threads: &'s Scope<'s, '_>, work: impl FnOnce() -> T + Send + 's) -> Result<ScopedJoinHandle<'s, T>, Refusal> {
     let thread = std::thread::Builder::new().name("dfv-beside".into()).spawn_scoped(threads, work);
-    thread.map_err(|_| Refusal::Words(Error::internal("no thread for it")))
+    // (12: ENOMEM. The system refuses a thread where it has no memory for one.)
+    thread.map_err(|_| Refusal::Words(Error::from_errno(12)))
 }
 
 fn lost_words(lost: &[Lost]) -> String {
@@ -321,13 +322,16 @@ fn no_folder(e: io::Error) -> Refusal {
     Refusal::Words(match e.kind() {
         io::ErrorKind::StorageFull => Error::from_errno(28),
         io::ErrorKind::PermissionDenied => Error::from_errno(13),
+        _ if dfv_engine::sys::no_memory(&e) => Error::from_errno(12),
         _ => Error::new(ErrorKind::Os, format!("the folder for temporary files: {e}")),
     })
 }
 
 /// The picture in `file`, as the viewer reads it, in memory of its own.
 fn read(file: &Path, cancel: &AtomicI32) -> Result<(Header, Vec<u8>), Refusal> {
-    let store = Arc::new(Store::open(file, Budget::now()).map_err(Refusal::Load)?);
+    let store = work::stopping(cancel, || Store::open(file, Budget::now()));
+    stop(cancel)?;
+    let store = Arc::new(store.map_err(Refusal::Load)?);
     let header = store.header().clone();
     let frame = Arc::new(Frame::new(header.width, header.height).map_err(Refusal::Load)?);
     let loading = store.clone().start(frame.clone());

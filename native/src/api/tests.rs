@@ -2,6 +2,7 @@
 //! codes; and the two pieces of new code (the inflate wrappers) against zlib.
 
 use super::*;
+use crate::ERR_IO;
 use crate::png::zl;
 use std::sync::atomic::Ordering;
 

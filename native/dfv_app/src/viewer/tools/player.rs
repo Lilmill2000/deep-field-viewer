@@ -111,7 +111,7 @@ fn read(file: &Path, size: u64, most: u64, over: &AtomicI32) -> Result<Vec<u8>, 
         return Err(Error::memory(NO_MEMORY));
     }
     bytes.resize(size as usize, 0);
-    let failed = |e: std::io::Error| Error::damaged(e.to_string());
+    let failed = |e: std::io::Error| if dfv_engine::sys::no_memory(&e) { Error::memory(NO_MEMORY) } else { Error::damaged(e.to_string()) };
     let mut from = File::open(file).map_err(failed)?;
     let mut at = 0;
     // (In parts: a slow drive isn't read to the end for a picture that has gone.)

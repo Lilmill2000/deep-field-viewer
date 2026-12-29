@@ -346,6 +346,18 @@ impl Own {
     }
 }
 
+/// `ask` the system's codec, when this engine's readers have `said` why they couldn't. (On a Mac it is given less time for a
+/// picture whose data macOS' decoder has found damaged: there it may never answer.)
+pub(super) fn after<T>(said: &[String], ask: impl FnOnce() -> T) -> T {
+    #[cfg(target_os = "macos")]
+    return super::waited::doubting(said.iter().any(|s| s.contains(super::videotoolbox::DAMAGED)), ask);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = said;
+        ask()
+    }
+}
+
 /// The name of this engine's reader in a list of who said what.
 pub(super) const OWN: &str = "Deep Field Viewer";
 pub(super) const NOBODY: &str = "nothing on this system decodes a picture coded like this one";
@@ -441,7 +453,7 @@ impl Whole for HeicWhole {
             HeicFacts { width: width as u32, height: height as u32, tile_rows: None }
         });
         if let Some(facts) = self.facts.as_ref().or(of_own.as_ref()).filter(|_| system::ready()) {
-            match system::heic_into(&self.data, facts, self.profile, out, cancel, rows) {
+            match after(&said, || system::heic_into(&self.data, facts, self.profile, out, cancel, rows)) {
                 Ok(()) => {
                     self.by_system.store(self.own.is_some(), Ordering::Release);
                     return Ok(None);

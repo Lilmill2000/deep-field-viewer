@@ -18,7 +18,7 @@ pub mod zl;
 mod tests;
 
 use crate::pool::{Hooks, Progress};
-use crate::{check_image, guard, Fail, CANCELLED, ERR_ARGS, ERR_DATA, ERR_INTERNAL, ERR_IO, ERR_MEMORY, NOT_SLABBED, OK};
+use crate::{check_image, guard, Fail, CANCELLED, ERR_ARGS, ERR_DATA, ERR_INTERNAL, ERR_MEMORY, NOT_SLABBED, OK};
 use std::ffi::{c_char, c_void, CStr};
 use std::io::Write;
 use std::sync::atomic::AtomicI32;
@@ -127,7 +127,7 @@ pub unsafe extern "C" fn dfv_png_write(
         let mut unfinished = Unfinished(None);
         let mut file = match &path {
             Some(p) => {
-                let f = std::fs::File::create(p).map_err(|e| Fail::new(ERR_IO, format!("{p}: {e}")))?;
+                let f = std::fs::File::create(p).map_err(|e| Fail::io(&e, format!("{p}: {e}")))?;
                 unfinished.0 = Some(p.clone());
                 Some(f)
             }
@@ -145,7 +145,7 @@ pub unsafe extern "C" fn dfv_png_write(
         let stats = match encode::encode(&src, &opts, &mut sink, &mut poll) {
             Ok(stats) => stats,
             Err(encode::Stop::Cancelled) => return Ok(CANCELLED),
-            Err(encode::Stop::Io(e)) => return Err(Fail::new(ERR_IO, e.to_string())),
+            Err(encode::Stop::Io(e)) => return Err(Fail::io(&e, e.to_string())),
             Err(encode::Stop::Bad(message)) => return Err(Fail::args(message)),
             Err(encode::Stop::Failed) => return Err(Fail::new(ERR_INTERNAL, "a PNG worker stopped unexpectedly")),
             // The file begun is deleted (Unfinished), and the caller may try a way that needs less.
@@ -154,7 +154,7 @@ pub unsafe extern "C" fn dfv_png_write(
             }
         };
         if let Some(mut f) = file.take() {
-            f.flush().map_err(|e| Fail::new(ERR_IO, e.to_string()))?;
+            f.flush().map_err(|e| Fail::io(&e, e.to_string()))?;
         }
         unfinished.0 = None;
         if !bytes_out.is_null() {

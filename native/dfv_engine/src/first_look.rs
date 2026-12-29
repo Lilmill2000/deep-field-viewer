@@ -85,12 +85,15 @@ pub fn crt_read_errno(win: u32) -> Option<i32> {
 }
 
 /// The first look's sentence for an errno (imaging.py:722-736): ENOENT is
-/// "no longer there"; EACCES/EPERM is a folder or a locked file; anything
-/// else is Windows' own words in brackets.
+/// "no longer there"; EACCES/EPERM is a folder or a locked file; ENOMEM says
+/// nothing of the file (Python had "Windows couldn't read this file (Not enough
+/// space). Check that its drive is connected"); anything else is Windows' own
+/// words in brackets.
 fn from_errno(errno: i32, file: &Path) -> Error {
     match errno {
         ENOENT => Error::new(ErrorKind::FileNotFound, messages::GONE),
         EACCES | EPERM => permission(file),
+        ENOMEM => no_memory(),
         #[cfg(windows)]
         e => Error::new(
             ErrorKind::Os,
@@ -132,6 +135,13 @@ fn permission(file: &Path) -> Error {
     }
 }
 
+/// The system had no memory for it: whoever hears that waits, tries again or gives some back.
+#[cold]
+#[inline(never)]
+fn no_memory() -> Error {
+    Error::memory(messages::NO_MEMORY_TO_READ)
+}
+
 /// An error that did not come from the system (no raw OS error): Python's
 /// `exc.strerror or exc`, which here is the error's own words.
 fn not_windows(err: &io::Error) -> Error {
@@ -140,8 +150,11 @@ fn not_windows(err: &io::Error) -> Error {
 
 /// What the first look makes of an error from opening `file` (or from
 /// asking about it once it is open).
+#[cold]
+#[inline(never)]
 pub fn open_failed(err: &io::Error, file: &Path) -> Error {
     match err.raw_os_error() {
+        _ if crate::sys::no_memory(err) => no_memory(),
         Some(e) => from_errno(open_errno(e), file),
         None => not_windows(err),
     }
@@ -157,6 +170,8 @@ pub(crate) fn drive_went(e: i32) -> bool {
 
 /// What the first look makes of an error from reading `file`: None when
 /// Python's read would have stopped quietly (see `crt_read_errno`).
+#[cold]
+#[inline(never)]
 pub fn read_failed(err: &io::Error, file: &Path) -> Option<Error> {
     match err.raw_os_error() {
         // (Python has "Invalid argument" for most of these, and "another program has it
@@ -166,6 +181,7 @@ pub fn read_failed(err: &io::Error, file: &Path) -> Option<Error> {
             crate::mapped::note_lost();
             Some(Error::new(ErrorKind::Os, messages::DRIVE_WENT))
         }
+        _ if crate::sys::no_memory(err) => Some(no_memory()),
         Some(e) => read_errno(e).map(|e| from_errno(e, file)),
         None => Some(not_windows(err)),
     }
@@ -345,6 +361,23 @@ mod tests {
             assert_eq!(crate::identify(file).unwrap_err().reason, messages::NOT_A_PICTURE);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// No memory to open or read a file is no fault of the file or its drive (P6-N3g: it was
+    /// "couldn't read this file (Not enough space)", an Os error, for which nobody waits).
+    #[test]
+    fn no_memory_is_no_fault_of_the_file() {
+        let codes: &[i32] = if cfg!(windows) { &[7, 8, 9, 14, 1450, 1455, 1816] } else { &[ENOMEM] };
+        let system = codes.iter().map(|&e| io::Error::from_raw_os_error(e));
+        for e in system.chain([io::ErrorKind::OutOfMemory.into(), Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err().into()]) {
+            for made in [open_failed(&e, Path::new("a.jpg")), read_failed(&e, Path::new("a.jpg")).unwrap()] {
+                assert_eq!((made.kind, made.reason.as_str()), (ErrorKind::Memory, messages::NO_MEMORY_TO_READ), "{e:?}");
+            }
+        }
+        // (A full disk, too many open files and a broken drive are other things.)
+        for e in if cfg!(windows) { [112, 4, 1117] } else { [ENOSPC, EMFILE, 5] }.map(io::Error::from_raw_os_error) {
+            assert_eq!(open_failed(&e, Path::new("a.jpg")).kind, ErrorKind::Os, "{e:?}");
+        }
     }
 
     #[test]

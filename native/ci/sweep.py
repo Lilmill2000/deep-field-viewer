@@ -78,6 +78,11 @@ SAVED_BY_THE_CPU = dict(ARMS_SAVED) if ON_ARM or sys.platform == "darwin" else {
 # 4,096 answers, from the runner with an i7-8700B) in place of an AMD's, the program on Windows makes the very same PNG as that Mac
 # and the Linux machines with an Intel; all AMDs that were asked have one table. So a PNG may have these pixels too, on any system.
 BY_INTELS_RCPPS = {"jxl_lossy_pq.jxl": "9f97d1a415cca362"}
+# Arm's guess at 1/x (FRECPE) is another again, of eight bits, and the Architecture's own: the same on every Arm. With it in the place
+# of `rcpps` the program for x86-64 makes these very pixels (P6-N3g), which run 52508592745 had from the program for Windows on Arm.
+# (On the other Arms the picture is shown a level off in one place, so its PNG isn't compared.) Filled by `check`, for that program alone.
+ARMS_FRECPE = {"jxl_lossy_pq.jxl": "7c225679accb92de"}
+BY_FRECPE = {}
 # Two odd JPEG XR files that only Windows' own codec reads, which stands behind ours there.
 BY_ITS_CODEC = {} if sys.platform == "win32" else dict.fromkeys(("jxr_junk_pixels.jxr", "jxr_nch9a_uint16.jxr"), re.compile("jxr-native: "))
 SOURCES = ("png_rgb8.png", "png_grey16.png", "jpeg_444.jpg")
@@ -316,6 +321,9 @@ def check_files(found, faults, news):
                 if png != "=" and one.png == BY_INTELS_RCPPS.get(name):
                     print(f"{name}: saved as PNG {one.off} levels from what is shown, with the pixels that an Intel's rcpps makes")
                     continue
+                if png != "=" and name in BY_FRECPE and one.png == BY_FRECPE[name]:
+                    print(f"{name}: saved as PNG {one.off} levels from what is shown, with the pixels that Arm's FRECPE makes")
+                    continue
                 may, cause = SAVED_BY_THE_CPU.get(name, (0, None))
                 if cause and png != "=" and one.off <= may:
                     print(f"{name}: saved as PNG {one.off} levels from what is shown, with other pixels than Windows' PNG: {cause}")
@@ -373,6 +381,7 @@ def check(program, report):
     if sys.platform == "win32" and made_for_arm(program):
         BY_THE_CPU.add(ARMS_OWN)
         SAVED_BY_THE_CPU.update(ARMS_SAVED)
+        BY_FRECPE.update(ARMS_FRECPE)
     with tempfile.TemporaryDirectory() as folder:
         found = look(program, folder)
         table = check_files(found, faults, news)

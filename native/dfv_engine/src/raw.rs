@@ -49,7 +49,7 @@ use crate::room::Room;
 use crate::small::{self, Decoded, Refused, Samples, SYSTEM};
 use crate::sniff::{is_raw_ext, Kind};
 use crate::store::{Header, Plan, Store, Whole};
-use crate::work::{next_reader, panic_error, run_tasks};
+use crate::work::{next_reader, panic_error, run_tasks, stopping};
 use crate::{BAND, RAM_SHARE};
 
 /// The kind can be opened: on every system (P6-S4), as nothing here is any one's own.
@@ -573,11 +573,12 @@ impl Sensor {
                     return Ok(Some(flawed.to_string()));
                 }
             } else {
-                match self.by_system(out, budget) {
+                match stopping(cancel, || self.by_system(out, budget)) {
                     Ok(how) => {
                         self.read_by(how);
                         return Ok(damaged.then(|| flawed.to_string()));
                     }
+                    Err(_) if cancel.load(Ordering::Relaxed) != 0 => return Err(Error::cancelled()),
                     Err(why) => said.push(why),
                 }
             }
@@ -735,7 +736,7 @@ impl ByRows {
         // (Not waited for: whoever has it may wait for these rows.)
         let samples = if self.shape.unit == 0 && bands.is_some() { 0 } else { self.shape.samples(y1 - y0, self.sparing) };
         let need = (samples + self.shape.work(y1 - y0, self.threads)).saturating_sub(bands.as_ref().map_or(0, |b| b.held_bytes()) as u128);
-        let _room = Room::now(need as u64).ok_or_else(|| Error::memory(messages::NO_MEMORY_TO_READ))?;
+        let _room = Room::now_held(need as u64).ok_or_else(|| Error::memory(messages::NO_MEMORY_TO_READ))?;
         let work = || -> Result<(RawFrame, Bands<'static>), Failed> {
             let mut bands = match bands {
                 Some(bands) => bands,

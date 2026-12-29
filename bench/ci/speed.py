@@ -583,7 +583,8 @@ def join(files):
 
 
 def stages(a, work):
-    """Where DFV's time goes, in medians of 5 (JPEG, HEIC and WebP); and on a Mac where macOS' goes with a HEIC, for a few ways of asking it."""
+    """Where DFV's time goes, in medians of 5 (JPEG, HEIC and WebP; a conversion to JPEG from its start to its exit, and
+    its clock from the program's start on); and on a Mac where macOS' goes with a HEIC, for a few ways of asking it."""
     found, jpeg = [], ("open", "first_band", "decode", "total", "check")
     for threads in ([], ["--threads", "1"]):
         for name, more, wanted in (("photo.jpg", [], jpeg), ("photo422.jpg", [], jpeg), ("photo.heic", [], jpeg), ("photo.webp", ["--webp-stages"], ("stage_one", "stage_two_one_thread", "decode"))):
@@ -595,6 +596,21 @@ def stages(a, work):
             found.append(dict(file=name, threads=facts.get("threads"), ms=took))
             by = f", {facts['how']}" if name.endswith(".heic") and "how" in facts else ""      # (Who decoded it. On a Mac "HEIC via ImageIO" is the slow way.)
             print(f"STAGES {a.name} | {name} | {facts.get('threads')} threads{by} | " + (wrong or ", ".join(f"{k} {v} ms" for k, v in took.items())))
+    for name in ("photo.heic", "photo.jpg", "photo.avif"):
+        source, runs = path(work, name), []
+        if not os.path.exists(source):
+            continue
+        for _ in range(5):
+            took, wrong, said = call([a.app, "convert", source, path(work, "stages.jpg"), "--trace"])
+            if wrong:
+                break
+            facts = json.loads(next(line for line in reversed(said.splitlines()) if line.startswith("{")))
+            runs.append({"start_to_exit_ms": took, **{k: v for k, v in facts.items() if k.endswith("_ms") and isinstance(v, (int, float))}})
+        # (The first picture of a process: what the decoder's own start costs beside a second.)
+        cold = {} if wrong else json.loads(call([a.bench, "--runs", "2", "--warmup", "0", source])[2].splitlines()[0])
+        took = {} if wrong else {k[:-3]: round(statistics.median(r.get(k, 0) for r in runs), 1) for k in runs[0]}
+        found.append(dict(file=name, to="jpeg", ms=took, first_and_second=cold.get("decode_ms")))
+        print(f"STAGES {a.name} | {name} to JPEG | " + (wrong or ", ".join(f"{k} {v} ms" for k, v in took.items()) + f"; decoded first and again in one process {cold.get('decode_ms')} ms"))
     heic = path(work, "photo.heic")
     if platform.system() == "Darwin" and os.path.exists(heic):
         _, wrong, said = call([sys.executable, path(os.path.dirname(os.path.abspath(__file__)), "heic_ways.py"), heic])

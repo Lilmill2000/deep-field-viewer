@@ -170,6 +170,8 @@ fn apart(a: &[u8], b: &[u8]) -> u8 {
 
 /// How long each damaged file took, and in what. On GitHub's Intel Macs a test of them hadn't ended after 900 s (2026-12-29),
 /// and nothing told where the time went: so the slowest are named, and a test stops when they have had their time.
+/// (File 169 is why: ImageIO never answers for it there. Since P6-N3h it ends in words after the 10 s that a picture gets which
+/// VideoToolbox has found damaged; while it hangs, ImageIO isn't asked for the damaged ones after it.)
 struct Slow(std::time::Instant, Vec<(std::time::Duration, String)>);
 
 impl Slow {
@@ -184,7 +186,7 @@ impl Slow {
         let _in_time = mac::InTime::new(format!("{i}, {harm:?}, {what}"));
         let got = work();
         self.1.push((began.elapsed(), format!("{i}, {harm:?}, {what}")));
-        assert!(self.0.elapsed().as_secs() < 240, "after file {i} no time is left; {}", self.told());
+        assert!(self.0.elapsed().as_secs() < 300, "after file {i} no time is left; {}", self.told());
         got
     }
 
@@ -276,7 +278,8 @@ mod mac {
         one
     }
 
-    /// One call that never comes back holds its test up for good: on GitHub's Intel Macs file 169 did (2026-12-29). So whoever is
+    /// One call that never comes back held its test up for good: on GitHub's Intel Macs file 169 did (2026-12-29). Nothing may since
+    /// P6-N3h, and for no picture as small as these is ImageIO waited for longer than 31 s (`waited::patience`). So whoever is
     /// at it for 40 s has every thread's place written down, and the program ended.
     pub struct InTime(#[allow(dead_code)] std::sync::mpsc::Sender<()>);
 

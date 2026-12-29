@@ -20,7 +20,7 @@ use crate::png::filter::Pixels;
 use crate::png::{decode, encode, read, zl};
 use crate::pool::Hooks;
 use crate::resize::{self, dfv_resize_rgb8};
-use crate::{dfv_half_rgb8, Fail, CANCELLED, ERR_ARGS, ERR_DATA, ERR_INTERNAL, ERR_IO, ERR_MEMORY, NO_ROOM, OK, WARNED};
+use crate::{dfv_half_rgb8, Fail, CANCELLED, ERR_ARGS, ERR_DATA, ERR_INTERNAL, ERR_MEMORY, NO_ROOM, OK, WARNED};
 use libz_rs_sys as z;
 use std::any::Any;
 use std::ffi::c_void;
@@ -934,14 +934,14 @@ unsafe fn write_png(
         let stats = match encode::encode(&source, &opts, &mut write, &mut poll) {
             Ok(stats) => stats,
             Err(encode::Stop::Cancelled) => return Err(Fail::new(CANCELLED, "cancelled")),
-            Err(encode::Stop::Io(e)) => return Err(Fail::new(ERR_IO, e.to_string())),
+            Err(encode::Stop::Io(e)) => return Err(Fail::io(&e, e.to_string())),
             Err(encode::Stop::Bad(message)) => return Err(Fail::args(message)),
             Err(encode::Stop::Failed) => return Err(Fail::new(ERR_INTERNAL, "a PNG worker stopped unexpectedly")),
             Err(encode::Stop::NoMemory) => {
                 return Err(Fail::new(ERR_MEMORY, "There is not enough free memory to save this PNG file."))
             }
         };
-        sink.flush().map_err(|e| Fail::new(ERR_IO, e.to_string()))?;
+        sink.flush().map_err(|e| Fail::io(&e, e.to_string()))?;
         Ok(PngWritten { bytes: stats.bytes, lz_slabs: stats.lz_slabs as u32 })
     })
 }

@@ -161,6 +161,8 @@ const SQUEEZED: (&str, &[u8], [u8; 3]) = ("squeezed.jxl", include_bytes!("../../
 
 /// "case|dir", of a child of `memory_about_to_come_free_is_waited_for`.
 const LEAVES: &str = "DFV_TEST_VIEWER_LEAVES";
+/// What is left there, in MB, if not what stands there.
+const LEFT: &str = "DFV_TEST_VIEWER_LEFT";
 
 /// A frame of `mb` whose memory takes `slow` to go back, once it is let go of: what a busy PC
 /// does with the last of a large picture, whose preview was still being written.
@@ -190,11 +192,13 @@ fn child_that_waits() {
         "passed" => (300, 60, "08.jxl", 1),
         // Its load waits for the one before, which was on screen till then.
         "replaced" => (300, 70, "08.jxl", 1),
-        // So much is left that it doesn't, and then isn't enough: loaded once more.
-        "loaded again" => (300, 100, "08.jxl", 2),
+        // So much is left that it doesn't, and then isn't enough: loaded once more. (From 86 or 88
+        // MB on it doesn't wait, and it fits in 102 with 4 CPUs, 108 with 8 and 124 with 16: measured
+        // on x86-64. On an Arm PC with 4 it fitted in the 100 that stood here: P6-N3g.)
+        "loaded again" => (300, 93, "08.jxl", 2),
         // The window is so late (on a busy PC) that the load is refused while the picture
         // before is still on screen.
-        "loaded again, late" => (300, 100, "08.jxl", 2),
+        "loaded again, late" => (300, 93, "08.jxl", 2),
         // The same when it is opened: opened once more.
         "opened again" => (300, 100, "16.webp", 2),
         // It never goes, and another picture is asked for meanwhile, a small one that fits:
@@ -211,6 +215,7 @@ fn child_that_waits() {
         "too big at first" => (300, 330, SQUEEZED.0, 2),
         _ => unreachable!(),
     };
+    let left = std::env::var(LEFT).map_or(left, |l| l.parse().unwrap());
     let before_last = !["replaced", "loaded again", "loaded again, late", "replaced, for good"].contains(&case);
     let never = case == "given up" || case.ends_with("for good");
     let is = (0..PICTURES.len()).find(|&i| name(i) == next).map_or(SQUEEZED.2, colour);
@@ -274,7 +279,8 @@ fn child_that_waits() {
     // another matter on each system: elsewhere the first go may do.)
     // (Nor on a PC so busy that the memory was there before the first go asked for it.)
     let first_go = opens == 1 && (!cfg!(windows) || took >= Duration::from_millis(500));
-    assert!(opens == opened || first_go, "{case}: opened {opens} times, not {opened}");
+    assert!(opens == opened || first_go, "{case}: opened {opens} times, not {opened}, and it came after {} ms{}", took.as_millis(),
+        if opens < opened && took < Duration::from_millis(300) { format!(": it fitted in the {left} MB left beside the one before, so nothing was tried") } else { String::new() });
     if case == "given up" {
         assert!(gone.strong_count() > 0, "it was waited for to the end");
         // (It fits beside that, and waited its 3 s nevertheless: P6-L10.)
@@ -297,7 +303,13 @@ fn memory_about_to_come_free_is_waited_for() {
     for case in ["passed", "replaced", "loaded again", "loaded again, late", "opened again", "passed, squeezed", "too big at first"].into_iter().chain(ended) {
         let mut run = Command::new(std::env::current_exe().unwrap());
         run.args(["--exact", "viewer::memory_tests::child_that_waits", "--nocapture", "--test-threads=1"]).env(LEAVES, format!("{case}|{}", dir.display()));
-        let Some(out) = job::limited(&mut run, case) else { continue };
+        let Some(mut out) = job::limited(&mut run, case) else { continue };
+        // (Another PC's reader may take a little less.)
+        if String::from_utf8_lossy(&out.stderr).contains("so nothing was tried") {
+            let Some(again) = job::limited(run.env(LEFT, "89"), case) else { continue };
+            println!("{case}: it fitted; and with 89 MB:");
+            out = again;
+        }
         let (said, errors) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert!(out.status.success(), "{case}: {}: {said}\n{errors}", out.status);
         println!("{}", said.lines().find(|l| l.starts_with("viewer: ")).unwrap());
@@ -327,8 +339,9 @@ fn child_that_pages_on() {
     // (A reader that hears nothing for so long.)
     let deaf = if case.starts_with("deaf") { 1500 } else { 100 };
     // The first is 69 MB: there is room for it, and little for another like it. And one
-    // that can be opened then, but not read.
-    let (one, left) = if case == "refused" { (8, 100) } else { (10, 200) };
+    // that can be opened then, but not read. (That is so from 66 MB on, and up to 100 with 4
+    // CPUs, more with more: an Arm PC with 4 read it in the 100 that stood here, P6-N3g.)
+    let (one, left) = if case == "refused" { (8, 82) } else { (10, 200) };
     if case != "deaf" {
         job.set(Some(job::committed() + (left << 20)));
     }
@@ -343,7 +356,8 @@ fn child_that_pages_on() {
     if case == "refused" {
         // What comes of the first while the second is on its way: no box.
         v.until("its end", |_| first.status().done());
-        assert!(first.status().error().is_some_and(|e| e.kind == dfv_engine::ErrorKind::Memory) || !cfg!(windows));
+        let came = first.status().error();
+        assert!(came.as_ref().is_some_and(|e| e.kind == dfv_engine::ErrorKind::Memory) || !cfg!(windows), "with {left} MB left its load was to be refused: {came:?} (None: it fitted)");
         v.win.run(Duration::from_millis(100), || false);
         v.app(|a| a.opener.set_hold(false));
     }

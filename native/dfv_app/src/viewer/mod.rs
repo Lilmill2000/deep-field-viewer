@@ -118,6 +118,8 @@ mod lost_tests;
 #[cfg(test)]
 mod memory_tests;
 mod opener;
+#[cfg(test)]
+mod opening_times;
 mod os;
 mod placement;
 mod taskbar;
@@ -337,6 +339,8 @@ struct App {
     opened: Option<(f64, f64)>,
     /// The load of the picture on screen has ended (and how long it took).
     loaded: Option<Loaded>,
+    /// While a picture is opened, and whether that takes every CPU (`goes_first`).
+    ahead: Option<(bool, tools::save::Ahead)>,
     opener: &'static opener::Opener,
     /// The picture being opened (`pending_path`) and the last asked for
     /// (`paging_from`): paging steps from them (`open_neighbour`).

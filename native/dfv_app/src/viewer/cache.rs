@@ -58,12 +58,14 @@
 //! (`opener::sensor`); its sensor data is never read ahead, nor kept.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use dfv_engine::export::target::same_file;
-use dfv_engine::{available_ram, worker_count, Budget, Frame, Header, How, Kind, Store};
+use dfv_engine::budget::worker_count_for;
+use dfv_engine::work::stopping;
+use dfv_engine::{available_ram, Budget, Frame, Header, How, Kind, Store};
 
 use super::bands::Levels;
 use super::colour::Screen;
@@ -241,6 +243,8 @@ struct Shared {
     /// where its `Stamp` of now comes.
     late: Option<(PathBuf, Option<Stamp>, folder::Coming<Option<Stamp>>)>,
     inflight: Option<Inflight>,
+    /// The picture that is being opened for that, by the flag that stops it.
+    opening: Option<Arc<AtomicI32>>,
     /// The file whose picture the worker has in its hands now, not in `entries`:
     /// it reads it, or makes its view.
     at: Option<PathBuf>,
@@ -288,6 +292,9 @@ pub struct Cache {
     /// While set, a prefetch's load runs on, whatever it is told.
     #[cfg(test)]
     deaf: AtomicBool,
+    /// Test only: an open for it hears nothing but its stop flag.
+    #[cfg(test)]
+    deaf_open: AtomicBool,
 }
 
 /// While one lives the cache reads nothing ahead (`Cache::let_go`); then it goes on
@@ -325,9 +332,13 @@ pub fn get(opener: &'static Opener, on: bool) -> &'static Cache {
     CACHE.get_or_init(|| Cache::new(opener, on))
 }
 
-/// The store's workers for a prefetch: a quarter of the pool.
+/// The store's workers for a prefetch: a quarter of the pool, of a PC of up to 8 CPUs one.
 pub fn workers() -> usize {
-    (worker_count() / 4).max(1)
+    workers_for(dfv_engine::budget::usable_cpus())
+}
+
+fn workers_for(cpus: Option<usize>) -> usize {
+    if cpus.unwrap_or(4) <= 8 { 1 } else { worker_count_for(cpus) / 4 }
 }
 
 /// Whether a file of `kind` is prefetched, `ahead` saying that it is the
@@ -453,6 +464,8 @@ impl Cache {
             delay_ms: AtomicU64::new(0),
             #[cfg(test)]
             deaf: AtomicBool::new(false),
+            #[cfg(test)]
+            deaf_open: AtomicBool::new(false),
         }
     }
 
@@ -720,7 +733,7 @@ impl Cache {
             }
             let Some(at) = at.filter(|p| is(p)) else { break };
             let mut g = self.lock();
-            if g.inflight.as_ref().is_some_and(|f| f.path == at) {
+            if g.opening.is_some() || g.inflight.as_ref().is_some_and(|f| f.path == at) {
                 self.stop_inflight(&mut g);
             }
             if g.at.as_ref() == Some(&at) {
@@ -748,7 +761,11 @@ impl Cache {
     /// would start, under the same lock). One whose load has started is not
     /// waited for: it may be deaf to it for half a second (dav1d). Only where
     /// memory has got short is it handed to the opener, whose next open waits.
+    /// One that is still being opened is told, too.
     fn stop_inflight(&self, g: &mut Shared) {
+        if let Some(stop) = &g.opening {
+            stop.store(1, Ordering::Release);
+        }
         let Some(f) = &g.inflight else { return };
         if g.keep_running && f.decoding {
             return;
@@ -971,7 +988,19 @@ impl Cache {
         }
         let quarter = workers();
         let sensor = SensorCell::default();
-        let opened = std::panic::catch_unwind(|| {
+        let stop = Arc::new(AtomicI32::new(0));
+        {
+            let mut g = self.lock();
+            if g.gen != gen {
+                return;
+            }
+            g.opening = Some(stop.clone());
+        }
+        let open = || {
+            #[cfg(test)]
+            while self.deaf_open.load(Ordering::Acquire) && stop.load(Ordering::Acquire) == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let budget = Budget { ram: dfv_engine::budget::ram_for_an_open(), workers: quarter };
             if raw == Raw::No {
                 let room = canvas.geom(0, 0).room();
@@ -981,7 +1010,12 @@ impl Cache {
             let known = opener::sensor(path, (store.header().width, store.header().height));
             let _ = sensor.set(known);
             matches!(known, Sensor::Rests(..)).then_some(store)
-        });
+        };
+        let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stopping(&stop, open)));
+        self.lock().opening = None;
+        if stop.load(Ordering::Acquire) != 0 {
+            return;
+        }
         let store = match opened {
             Ok(Some(s)) => Arc::new(s),
             _ if raw == Raw::Preview => {
@@ -1318,6 +1352,31 @@ mod tests {
         }
     }
 
+    /// One that is still being opened is told to stop, too (P6-N3h: on a Mac an open may wait for ImageIO for half a minute).
+    #[test]
+    fn what_is_being_opened_ahead_is_told_to_stop() {
+        if !reads_ahead() {
+            return;
+        }
+        for to in ["3.tif", "2.tif"] {
+            let dir = pictures("opened_ahead", &[("1.tif", 90, 60, [200, 0, 0]), ("2.tif", 90, 60, [0, 200, 0]), ("3.tif", 90, 60, [0, 0, 200]), ("4.tif", 90, 60, [9, 9, 9])]);
+            let v = Viewer::open_ahead(dir.join("1.tif"), (300, 241));
+            v.app(|a| a.cache.deaf_open.store(true, Ordering::Release));
+            v.until("opening ahead", |a| a.cache.lock().opening.is_some());
+            let stop = v.app(|a| a.cache.lock().opening.clone()).unwrap();
+            if to == "2.tif" {
+                assert!(key(v.win, Key::PageDown, NONE, false));
+            } else {
+                v.app(|a| a.open_path(dir.join(to), Trigger::Open));
+            }
+            v.until_shown(to);
+            assert_eq!(stop.load(Ordering::Acquire), 1, "{to}");
+            v.app(|a| a.cache.deaf_open.store(false, Ordering::Release));
+            until_held(&v, 2);
+            v.end(dir);
+        }
+    }
+
     /// For the record (P5-9): from the key to the picture on screen, in the folder
     /// `DFV_PAGED`: its first two pictures with nothing read ahead, with the second
     /// there, and pressed in the middle of its fetch; and that last as it was while
@@ -1489,8 +1548,7 @@ mod tests {
 
     #[test]
     fn a_quarter_of_the_workers() {
-        assert_eq!(workers(), (worker_count() / 4).max(1));
-        assert!(workers() >= 1);
+        assert_eq!([None, Some(2), Some(8), Some(9), Some(16), Some(32)].map(workers_for), [1, 1, 1, 2, 3, 7]);
     }
 
     #[test]

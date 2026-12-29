@@ -51,8 +51,17 @@ pub const SAMPLE_EVERY: u64 = 8;
 
 /// As many bytes of what counting found are kept, and a strip's for each thread
 /// (up to a byte for a pixel or a little more; a strip beyond is encoded anew). Nothing
-/// is of a picture of which only some strips are counted.
+/// is of a picture of which only some strips are counted, unless its load is followed.
 const KEPT: usize = 12 << 20;
+
+/// The same while a load is followed and nothing else is at work, as long as so much is
+/// left beside it: the strips are then transformed while the decoder hasn't come to the
+/// last one that is counted, on cores that would only wait for it (P6-N4). Of two threads
+/// none is to spare (2 to 4 % slower), and from seven on the decoder is soon there: nothing
+/// is gained.
+const AHEAD: std::ops::RangeInclusive<usize> = 3..=6;
+const KEPT_AHEAD: usize = 32 << 20;
+const BESIDE_AHEAD: u64 = 256 << 20;
 
 /// What has to be left when memory for that is asked for. (A request so small mustn't be
 /// refused: that stops all work, `sys::spare`. With less a strip is only counted.)
@@ -302,7 +311,7 @@ pub(super) fn is_cancelled(cancel: &AtomicI32) -> bool {
 /// Python's `OSError` from writing the file, in Windows' words (elsewhere the
 /// system's own, whose error is the errno already).
 pub(super) fn io_error(e: &std::io::Error) -> Error {
-    if e.kind() == std::io::ErrorKind::OutOfMemory {
+    if crate::sys::no_memory(e) {
         return Error::memory(crate::messages::NO_MEMORY_SAVE);
     }
     match e.raw_os_error() {
@@ -635,43 +644,55 @@ pub(super) fn encode(
     let every = layout.every as usize;
     let sampled: Vec<usize> = (0..layout.strips as usize).step_by(every).collect();
     pixels.pass(&mut sampled.iter().map(|&n| span(n)));
+    // Those between them are transformed too, for as long as the last is waited for.
+    let last = sampled[sampled.len() - 1];
+    let ahead = AHEAD.contains(&threads) && pixels.follows_alone() && !ready(last);
+    let look: Vec<usize> = if ahead { (0..=last).collect() } else { sampled.clone() };
+    let (most, beside) = if ahead { (KEPT_AHEAD, BESIDE_AHEAD) } else { (if every == 1 { KEPT } else { 0 }, BESIDE) };
     // (Counting a strip takes what encoding it from its pixels does, and writing
     // one that was kept a sixth of that.)
     let whole = 6 * sampled.len() + if every == 1 { 1 } else { 6 } * layout.strips as usize;
     let work = |counted: usize, written: usize| (6 * counted + if every == 1 { 1 } else { 6 } * written) as f64 / whole as f64;
-    let (kept, held): (Vec<Mutex<Vec<u16>>>, _) = (sampled.iter().map(|_| Mutex::default()).collect(), AtomicUsize::new(0));
+    let (kept, held): (Vec<Mutex<Vec<u16>>>, _) = ((0..=last).map(|_| Mutex::default()).collect(), AtomicUsize::new(0));
     let mut total = Box::new([0u64; 1024]);
     let counting = Instant::now();
     let first_count = OnceLock::new();
     let count = |i: usize| {
         first_count.get_or_init(Instant::now);
-        let (y0, y1) = span(sampled[i]);
+        let (n, counts) = (look[i], look[i] % every == 0);
+        if !counts && (held.load(Ordering::Relaxed) >= most || ready(last)) {
+            return Ok(None);
+        }
+        let (y0, y1) = span(n);
         pixels.need(y0, y1)?;
-        let (px, rows) = strip(sampled[i]);
+        let (px, rows) = strip(n);
         let mut freq = Box::new([0u64; 1024]);
         let mut found = if threads == 1 { keep::symbols() } else { Vec::new() };
         // (Room for a byte for each pixel to begin with.)
         let begin = width as usize * rows as usize / 2;
-        let there_is = |bytes: usize| crate::sys::could_have(bytes as u64 + BESIDE);
-        if every == 1 && held.load(Ordering::Relaxed) < KEPT && (found.capacity() >= begin || there_is(2 * begin)) {
+        let there_is = |bytes: usize| crate::sys::could_have(bytes as u64 + beside);
+        if held.load(Ordering::Relaxed) < most && (found.capacity() >= begin || there_is(2 * begin)) {
             let _ = found.try_reserve_exact(begin);
             api::jpeg_count_keeping(px, stride, width, rows, 3, hs, vs, &quant, 1, &mut freq, &mut found, &there_is, cancel)?;
             held.fetch_add(2 * found.len(), Ordering::Relaxed);
-        } else {
+        } else if counts {
             api::jpeg_count(px, stride, width, rows, 3, hs, vs, &quant, 1, &mut freq, cancel)?;
         }
-        *kept[i].lock().unwrap_or_else(|p| p.into_inner()) = found;
+        *kept[n].lock().unwrap_or_else(|p| p.into_inner()) = found;
         pixels.read(y0, y1);
-        Ok(freq)
+        Ok(counts.then_some(freq))
     };
-    let add = |i: usize, freq: Box<[u64; 1024]>| {
-        told(work(i + 1, 0));
+    let mut counted = 0;
+    let add = |_: usize, freq: Option<Box<[u64; 1024]>>| {
+        let Some(freq) = freq else { return Ok(()) };
+        counted += 1;
+        told(work(counted, 0));
         for (t, f) in total.iter_mut().zip(freq.iter()) {
             *t += f;
         }
         Ok(())
     };
-    in_order_when(sampled.len(), 4 * threads, threads, cancel, &|i| ready(sampled[i]), &wait, count, add)?;
+    in_order_when(look.len(), 4 * threads, threads, cancel, &|i| ready(look[i]), &wait, count, add)?;
 
     // One set of tables. A sample may have missed a symbol the rest of the
     // picture uses: every possible symbol gets a code then.
@@ -707,7 +728,7 @@ pub(super) fn encode(
     let spare: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
     let strips = layout.strips as usize;
     let keeps = threads == 1 && keep::room();
-    let kept = |n: usize| (n % every == 0).then(|| kept[n / every].lock().unwrap_or_else(|p| p.into_inner()));
+    let kept = |n: usize| kept.get(n).map(|k| k.lock().unwrap_or_else(|p| p.into_inner()));
     pixels.pass(&mut (0..strips).filter(|&n| kept(n).is_none_or(|k| k.is_empty())).map(span));
     let make = |n: usize| {
         let mut buf = spare.lock().unwrap_or_else(|p| p.into_inner()).pop().unwrap_or_default();

@@ -216,8 +216,13 @@ fn trns_fits(color_type: u8, len: usize) -> bool {
     }
 }
 
+/// The file can't be read on; or there is no memory for that, and nothing is wrong with it.
+fn failed(e: std::io::Error) -> Error {
+    if crate::no_memory(&e) { Error::NoMemory } else { Error::Io }
+}
+
 fn read_exact(r: &mut Input, buf: &mut [u8]) -> Result<(), Error> {
-    r.read_exact(buf).map_err(|e| if e.kind() == std::io::ErrorKind::UnexpectedEof { Error::Truncated } else { Error::Io })
+    r.read_exact(buf).map_err(|e| if e.kind() == std::io::ErrorKind::UnexpectedEof { Error::Truncated } else { failed(e) })
 }
 
 const SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
@@ -226,7 +231,7 @@ const SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 /// first byte of its payload.
 pub fn read_header(r: &mut Input) -> Result<Header, Error> {
     let mut sig = [0u8; 8];
-    r.read_exact(&mut sig).map_err(|e| if e.kind() == std::io::ErrorKind::UnexpectedEof { Error::NotPng } else { Error::Io })?;
+    r.read_exact(&mut sig).map_err(|e| if e.kind() == std::io::ErrorKind::UnexpectedEof { Error::NotPng } else { failed(e) })?;
     if sig != SIG {
         return Err(Error::NotPng);
     }
@@ -351,7 +356,7 @@ pub fn read_header(r: &mut Input) -> Result<Header, Error> {
 }
 
 fn skip(r: &mut Input, n: u64) -> Result<(), Error> {
-    r.skip(n).map_err(|_| Error::Io)
+    r.skip(n).map_err(failed)
 }
 
 /// The IDAT chunks' payload as one stream.
@@ -385,7 +390,7 @@ impl IdatReader {
             match self.r.read(buf) {
                 Ok(n) => return Ok(n),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return Err(Error::Io),
+                Err(e) => return Err(failed(e)),
             }
         }
     }

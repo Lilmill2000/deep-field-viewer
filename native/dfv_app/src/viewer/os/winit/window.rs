@@ -1004,8 +1004,9 @@ pub(super) fn ready(win: Win) {
     });
 }
 
-/// This thread goes before the others: only an administrator may ask for that
-/// here, and the scheduler lets a thread that has slept go first by itself.
+/// This thread goes before the others: on Linux only an administrator may ask for
+/// that, and the scheduler lets a thread that has slept go first by itself. (macOS has
+/// QoS classes for it, not used so far: PHASE6_DESIGN 6.3, P6-N4's notes.)
 pub fn come_first(on: bool) {
     let _ = on;
 }

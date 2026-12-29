@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use super::heif::Failed;
 use super::hevc_decoder::Crew;
-use crate::sys::spare;
+use crate::sys::{kept, spare};
 
 /// How often somebody looks after them.
 pub(super) const LOOK: Duration = Duration::from_millis(20);
@@ -32,6 +32,10 @@ pub(super) const LOOK: Duration = Duration::from_millis(20);
 /// megapixel of a coded picture as much more as `EACH`, which the slowest PC needs.
 pub(super) const SHORT: Duration = Duration::from_secs(3);
 const LONG: Duration = Duration::from_secs(30);
+/// The same when a RAW was at work beside it. What memory there is is held for that (`sys::kept`),
+/// so the decoder may be the only one to be refused some, for a moment that nobody sees. (Not
+/// `SHORT`: as a rule there is enough, and a slow PC has much to do then.)
+const BESIDE: Duration = Duration::from_secs(10);
 const EACH: Duration = Duration::from_secs(1);
 /// With less than this to be had memory is short, whatever a decoder takes.
 const LITTLE: u64 = 96 << 20;
@@ -138,16 +142,35 @@ struct Watch {
     /// What one of them takes.
     each: u64,
     times: usize,
-    short: AtomicU32,
+    /// Of `FEW` and `RAW` what was so at any time since it began.
+    saw: AtomicU32,
 }
 
+/// Memory was short.
+const FEW: u32 = 1;
+/// A RAW was promised some.
+const RAW: u32 = 2;
+
 impl Watch {
+    #[inline(never)]
+    fn look(&self) -> u32 {
+        let few = spare::times() != self.times || crate::sys::left().is_some_and(|left| left < self.each.max(LITTLE));
+        let now = few as u32 * FEW | kept::any() as u32 * RAW;
+        self.saw.fetch_or(now, Ordering::AcqRel) | now
+    }
+
     /// Whether memory was short at any time since it began, or is now.
     fn short(&self) -> bool {
-        if spare::times() != self.times || crate::sys::left().is_some_and(|left| left < self.each.max(LITTLE)) {
-            self.short.store(1, Ordering::Release);
+        self.look() & FEW != 0
+    }
+
+    /// For how long a call may last by now.
+    fn most(&self) -> Duration {
+        match self.look() {
+            0 => LONG,
+            RAW => BESIDE,
+            _ => SHORT,
         }
-        self.short.load(Ordering::Acquire) != 0
     }
 }
 
@@ -167,7 +190,7 @@ pub(super) fn run(crew: &Crew, pin: &dyn Fn(), work: &(dyn Fn(&Arc<Seat>) -> Res
     // SAFETY: this returns only when each thread has ended with it or was left in a call:
     // then it uses it no more (`Seat::call`).
     let (work, stop) = unsafe { (std::mem::transmute::<&Work<'_>, &'static Work<'static>>(work), std::mem::transmute::<&Stop<'_>, &'static Stop<'static>>(crew.stop)) };
-    let watch = Watch { each: crew.each, times: spare::times(), short: AtomicU32::new(0) };
+    let watch = Watch { each: crew.each, times: spare::times(), saw: AtomicU32::new(kept::any() as u32 * RAW) };
     let shared = Arc::new(Shared { ended: Mutex::default(), told: Condvar::new(), watch });
     let looking = crate::how::looking();
     let start = || -> Option<Arc<Seat>> {
@@ -214,7 +237,7 @@ pub(super) fn run(crew: &Crew, pin: &dyn Fn(), work: &(dyn Fn(&Arc<Seat>) -> Res
         before = Instant::now();
         let some = ended.0 == 0;
         drop(ended);
-        let most = if shared.watch.short() { SHORT } else { LONG } + EACH * (crew.pixels >> 20) as u32;
+        let most = shared.watch.most() + EACH * (crew.pixels >> 20) as u32;
         for (seat, call, long) in &mut seats {
             let now = seat.calls.load(Ordering::Relaxed);
             *long = if seat.is.load(Ordering::Acquire) == AWAY && now == *call { *long + gone } else { Duration::ZERO };
@@ -300,6 +323,36 @@ mod tests {
         assert!(ran.is_ok() && !stopped.into_inner());
         assert!(start.elapsed() >= SHORT && start.elapsed() < SHORT * 4, "{:?}", start.elapsed());
         drop(go);
+    }
+
+    /// A RAW beside it that is refused some gets it after all (`sys::kept`): what the decoder
+    /// was refused in that moment it waits for all the same (P6-H2's review: for `LONG`). And
+    /// when nobody was refused any that is known of, it isn't waited for as long as without the RAW.
+    #[test]
+    fn a_raw_beside_it_makes_the_wait_shorter() {
+        crate::room::by_itself("small::crew::tests::beside_a_raw");
+    }
+
+    #[test]
+    #[ignore = "promises for the whole process: a_raw_beside_it_makes_the_wait_shorter runs it"]
+    fn beside_a_raw() {
+        // (`each`: there is plenty whenever somebody looks.)
+        let plenty = Crew { each: 0, ..crew(1, &|| ()) };
+        for (refused, most) in [(true, SHORT), (false, BESIDE)] {
+            let (go, goes) = std::sync::mpsc::channel::<()>();
+            let (goes, start) = (Arc::new(Mutex::new(goes)), Instant::now());
+            let raw = Mutex::new(Some(kept::keep(100 << 20).unwrap()));
+            let ran = run(&plenty, &|| (), &|seat| {
+                assert!(!refused || !kept::instead(&std::ptr::dangling_mut).is_null(), "it had none to give");
+                let goes = Arc::clone(&goes);
+                // (It is done long before.)
+                drop(raw.lock().unwrap().take());
+                seat.call(move || goes.lock().unwrap().recv().unwrap_or(()))
+            });
+            assert!(matches!(ran, Err(Failed::Memory)));
+            assert!(start.elapsed() >= most && start.elapsed() < most + SHORT * 2, "{refused}: {:?}", start.elapsed());
+            drop(go);
+        }
     }
 
     #[test]

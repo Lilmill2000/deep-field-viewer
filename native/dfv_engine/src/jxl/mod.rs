@@ -32,7 +32,7 @@ use std::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::budget::Budget;
+use crate::budget::{or_with_fewer, Budget};
 use crate::clib::jxl::{self as lib, *};
 use crate::colour::nclx::{self, Curve, Light};
 use crate::error::{Error, ErrorKind};
@@ -1030,11 +1030,13 @@ impl Whole for JxlWhole {
         }
         let left = self.left(out.len(), out.len());
         let inks = Ink::both(&self.head);
-        let canvas = Canvas::<3>::new(&self.head, &inks, out, rows);
-        let taker = Taker { channels: canvas.channels, sample: self.head.sample, run: canvas_run::<3>, user: &canvas as *const Canvas<3> as *mut c_void };
-        // SAFETY: the canvas outlives the call, and its callback is safe on any thread.
-        unsafe { self.decode(&taker, left, cancel, workers) }.map_err(|e| self.named(e))?;
-        if !canvas.through.load(Ordering::Relaxed) {
+        let read = |workers| {
+            let canvas = Canvas::<3>::new(&self.head, &inks, out, rows);
+            let taker = Taker { channels: canvas.channels, sample: self.head.sample, run: canvas_run::<3>, user: &canvas as *const Canvas<3> as *mut c_void };
+            // SAFETY: the canvas outlives the call, and its callback is safe on any thread.
+            unsafe { self.decode(&taker, left, cancel, workers) }.map(|()| canvas.through.into_inner())
+        };
+        if !or_with_fewer(workers, cancel, read, || rows.again()).map_err(|e| self.named(e))? {
             self.opaque.tell();
         }
         Ok(None)

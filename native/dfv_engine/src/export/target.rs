@@ -18,7 +18,11 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::error::Error;
+use crate::messages::NO_MEMORY_SAVE;
 use crate::paths::{abspath, basename, dirname, long_path, short_path};
+
+/// The errno of a call that found no memory, on every system.
+const ENOMEM: i32 = 12;
 
 /// `imaging._IN_USE`.
 pub fn in_use(name: &str) -> String {
@@ -105,8 +109,8 @@ pub fn check_there(out: &Path, reading: Option<&Path>) -> Result<(), Error> {
         }
         // Windows won't rename a file some program holds open, not even to
         // its own name; and what can't be renamed can't be replaced either.
-        if sys::rename_to_itself(&out).is_err() {
-            return Err(Error::value(in_use(&name)));
+        if let Err(why) = sys::rename_to_itself(&out) {
+            return Err(if why == ENOMEM { Error::memory(NO_MEMORY_SAVE) } else { Error::value(in_use(&name)) });
         }
     }
     Ok(())
@@ -167,7 +171,11 @@ fn folder_of(out: &Path) -> String {
     text(&short_path(&dirname(&abspath(out))))
 }
 
+/// (Without memory another place is no better.)
 fn cant_save_into(out: &Path, why: &str) -> Error {
+    if why == NO_MEMORY_SAVE {
+        return Error::memory(why);
+    }
     Error::value(format!("Can't save into the folder {} ({why}). Pick another place to save.", folder_of(out)))
 }
 
@@ -213,6 +221,9 @@ pub fn replace(part: &Path, out: &Path) -> Result<(), Error> {
         std::thread::sleep(Duration::from_millis(50 * (attempt + 1)));
     }
     remove(&part);
+    if why == ENOMEM {
+        return Err(Error::memory(NO_MEMORY_SAVE));
+    }
     if exists(&out) && !sys::writable(&out) {
         return Err(Error::value(read_only(&name)));
     }
@@ -229,6 +240,16 @@ pub fn remove(path: &Path) {
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     }
+}
+
+/// (P6-N3g: "Can't save into the folder ... (Not enough space). Pick another place to save.")
+#[test]
+fn no_memory_is_no_fault_of_the_folder() {
+    let why = |code| cant_save_into(Path::new("a/b.png"), &sys::strerror(&std::io::Error::from_raw_os_error(code)));
+    for code in if cfg!(windows) { &[8, 14, 1450, 1455][..] } else { &[ENOMEM] } {
+        assert_eq!((why(*code).kind, why(*code).reason.as_str()), (crate::ErrorKind::Memory, NO_MEMORY_SAVE), "{code}");
+    }
+    assert_eq!(why(if cfg!(windows) { 112 } else { 28 }).kind, crate::ErrorKind::Value);
 }
 
 #[test]
@@ -258,6 +279,7 @@ mod sys {
 
     use crate::first_look::crt_errno;
     use crate::messages::crt_strerror;
+    use crate::sys::no_memory;
 
     /// Lets a folder be opened for its file id.
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -269,7 +291,8 @@ mod sys {
     /// The errno Python gives the last Windows error (`_dosmaperr`; CPython's
     /// `winerror_to_errno` agrees on every error these calls give).
     fn last_errno() -> i32 {
-        io::Error::last_os_error().raw_os_error().map_or(22, |w| crt_errno(w as u32))
+        let e = io::Error::last_os_error();
+        if no_memory(&e) { super::ENOMEM } else { e.raw_os_error().map_or(22, |w| crt_errno(w as u32)) }
     }
 
     /// `os.access(path, os.W_OK)` on Windows: the file's attributes can be
@@ -323,6 +346,9 @@ mod sys {
 
     /// The CRT's words for a Windows error, as Python's `exc.strerror`.
     pub fn strerror(e: &io::Error) -> String {
+        if no_memory(e) {
+            return super::NO_MEMORY_SAVE.into();
+        }
         let words = e.raw_os_error().and_then(|w| crt_strerror(crt_errno(w as u32)));
         words.map_or_else(|| e.to_string(), str::to_string)
     }
@@ -373,6 +399,9 @@ mod sys {
         // SAFETY: a NUL-terminated wide string.
         if unsafe { DeleteFileW(PCWSTR(name.as_ptr())) }.is_err() {
             let e = io::Error::last_os_error();
+            if no_memory(&e) {
+                return Err(strerror(&e));
+            }
             let full = e.to_string();
             let words = full.rsplit_once(" (os error").map_or(full.as_str(), |(w, _)| w);
             return Err(words.trim_end_matches(|c: char| c <= ' ' || c == '.').to_string());
@@ -403,7 +432,7 @@ mod sys {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
-    use crate::sys::words;
+    use crate::sys::{no_memory, words};
 
     /// `os.access(path, os.W_OK)`. (A file that is not ours to write could
     /// still be replaced in a folder that is; it is not.)
@@ -428,7 +457,7 @@ mod sys {
     pub fn move_new(part: &Path, out: &Path) -> Result<bool, (i32, String)> {
         let failed = |e: io::Error| match e.raw_os_error() {
             Some(libc::EEXIST) => Ok(false),
-            code => Err((code.unwrap_or(22), words(&e))),
+            code => Err((code.unwrap_or(22), strerror(&e))),
         };
         match rename_new(part, out) {
             Ok(()) => return Ok(true),
@@ -489,6 +518,9 @@ mod sys {
         if done == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
     }
     pub fn strerror(e: &io::Error) -> String {
+        if no_memory(e) {
+            return super::NO_MEMORY_SAVE.into();
+        }
         words(e)
     }
     pub fn cant_replace(name: &str, errno: i32) -> String {
@@ -498,8 +530,8 @@ mod sys {
         std::fs::remove_file(path).map_err(|e| e.raw_os_error().unwrap_or(22))
     }
     pub fn probe_part(part: &Path) -> Result<(), String> {
-        std::fs::File::create_new(part).map_err(|e| words(&e))?;
-        std::fs::remove_file(part).map_err(|e| words(&e))
+        std::fs::File::create_new(part).map_err(|e| strerror(&e))?;
+        std::fs::remove_file(part).map_err(|e| strerror(&e))
     }
     pub fn samefile(a: &Path, b: &Path) -> bool {
         use std::os::unix::fs::MetadataExt;

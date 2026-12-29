@@ -228,7 +228,7 @@ impl Regions {
                 return Err("cancelled".into());
             }
             READS.fetch_add(1, Ordering::Relaxed);
-            r.read(span.x0, span.y0, span.x1, span.y1, cancel, dfv_engine::worker_count()).map_err(Why::from)
+            r.read(span.x0, span.y0, span.x1, span.y1, cancel, beside_the_window(dfv_engine::worker_count())).map_err(Why::from)
         });
     }
 
@@ -328,6 +328,12 @@ impl<T> Default for Slot<T> {
 /// After a refusal of memory so long goes by before the reader is asked for again: that
 /// plans the file anew, and while the view is moved each frame asks.
 const AGAIN: Duration = Duration::from_millis(500);
+
+/// The threads for the pixels that somebody looks at and moves over: of a PC of up to
+/// 8 CPUs, which `all` are, one stays free for the window (P6-N4).
+fn beside_the_window(all: usize) -> usize {
+    if all <= 8 { (all - 1).max(2) } else { all }
+}
 
 /// The reader in `slot`, made now if there is none; `cant`: there never will be.
 fn reader_in<T>(slot: &Mutex<Slot<T>>, cant: &AtomicBool, cancel: &AtomicI32, make: impl Fn() -> Result<T, Error>) -> Result<Arc<T>, Why> {

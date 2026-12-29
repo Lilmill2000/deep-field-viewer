@@ -52,6 +52,12 @@ static ALLOC: dfv_engine::sys::alloc::Alloc = dfv_engine::sys::alloc::Alloc;
 #[link_section = ".init_array"]
 static BEFORE_RUST: extern "C" fn() = dfv_engine::sys::before_rust;
 
+/// (What runs before `main` runs in the order of these names, the last one first: `sys::windows::before_rust`.)
+#[cfg(all(windows, target_arch = "x86_64", target_env = "gnu", not(test)))]
+#[used]
+#[link_section = ".ctors.65535"]
+static BEFORE_RUST: extern "C" fn() = dfv_engine::sys::before_rust;
+
 pub const EXIT_DONE: i32 = 0;
 pub const EXIT_FAILED: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;

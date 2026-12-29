@@ -61,8 +61,9 @@ pub struct Mapped {
     /// The file, kept open while the view lives (`open_view`: its share
     /// mode lets no one else write to it meanwhile); None otherwise.
     _file: Option<File>,
-    /// The open or load that mapped it, to be told of lost pages.
-    reading: Option<Reading>,
+    /// The view, for all who hold it (`shared`): with the last of them it goes. (Some systems only hold it.)
+    #[allow(dead_code)]
+    view: Option<Arc<View>>,
     /// What the load puts in the place of the view (`open_later`).
     #[cfg(windows)]
     later: Option<Arc<Later>>,
@@ -76,14 +77,23 @@ struct Later {
 }
 
 enum Inner {
-    /// A view of the file; unmapped when dropped.
+    /// A view of the file; unmapped with the last [`View`] of it.
     View { ptr: *const u8, len: usize },
     /// The file read into memory (it could not be mapped, or it is empty).
     Read(Arc<Vec<u8>>),
 }
 
-// SAFETY: the view is read-only and lives until `Mapped` is dropped; nothing
-// here writes through it, so it may be read from any thread.
+/// What unmaps a view.
+struct View {
+    ptr: *const u8,
+    #[cfg_attr(windows, allow(unused))]
+    len: usize,
+    /// The open or load that mapped it, to be told of lost pages.
+    reading: Option<Reading>,
+}
+
+// SAFETY: the view is read-only and lives until the last `Mapped` that has it is dropped;
+// nothing here writes through it, so it may be read from any thread.
 unsafe impl Send for Mapped {}
 unsafe impl Sync for Mapped {}
 
@@ -132,7 +142,7 @@ impl Mapped {
         #[allow(unused_mut)]
         let mut m = Mapped::open(file, ram, kind)?;
         #[cfg(windows)]
-        if let (true, Some(reading)) = (m.is_mapped() && m.len as u64 <= Mapped::keeps(ram) && drives::may_go_away(file), &m.reading) {
+        if let (true, Some(reading)) = (m.is_mapped() && m.len as u64 <= Mapped::keeps(ram) && drives::may_go_away(file), m.view.as_ref().and_then(|v| v.reading.as_ref())) {
             if let Some(is) = Later::looked(file) {
                 let later = Arc::new(Later { is, data: OnceLock::new() });
                 reading.views().later.push(Arc::downgrade(&later));
@@ -214,8 +224,8 @@ impl Mapped {
             Inner::View { len, .. } => *len,
             Inner::Read(v) => v.len(),
         };
-        let reading = match inner {
-            Inner::View { ptr, .. } => Reading::of(ptr),
+        let view = match inner {
+            Inner::View { ptr, len } => Some(Arc::new(View { ptr, len, reading: Reading::of(ptr) })),
             Inner::Read(_) => None,
         };
         Mapped {
@@ -223,9 +233,28 @@ impl Mapped {
             start: 0,
             len,
             _file: None,
-            reading,
+            view,
             #[cfg(windows)]
             later: None,
+        }
+    }
+
+    /// The same bytes for somebody who may have them for longer than this lives (a thread
+    /// that is left behind: `small/waited.rs`). Nothing is copied.
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn shared(&self) -> Mapped {
+        let inner = match &self.inner {
+            &Inner::View { ptr, len } => Inner::View { ptr, len },
+            Inner::Read(v) => Inner::Read(Arc::clone(v)),
+        };
+        Mapped {
+            inner,
+            start: self.start,
+            len: self.len,
+            _file: None,
+            view: self.view.clone(),
+            #[cfg(windows)]
+            later: self.later.clone(),
         }
     }
 
@@ -298,7 +327,7 @@ impl Mapped {
             return &data[self.start..self.start + self.len];
         }
         let all: &[u8] = match &self.inner {
-            // SAFETY: `ptr` is a live read-only view of `len` bytes until drop.
+            // SAFETY: `ptr` is a live read-only view of `len` bytes as long as `view` is held.
             Inner::View { ptr, len } => unsafe { std::slice::from_raw_parts(*ptr, *len) },
             Inner::Read(v) => v,
         };
@@ -442,24 +471,21 @@ impl std::ops::Deref for Mapped {
     }
 }
 
-impl Drop for Mapped {
+impl Drop for View {
     fn drop(&mut self) {
-        if let Inner::View { ptr, len } = self.inner {
-            if let Some(reading) = &self.reading {
-                reading.leave(ptr);
-            }
-            // SAFETY: the mapping `map` made, given back once, here.
-            #[cfg(windows)]
-            unsafe {
-                let _ = len;
-                sys::unmap(ptr);
-            }
-            // SAFETY: as above.
-            #[cfg(not(windows))]
-            unsafe {
-                sys::unmap(ptr, len)
-            };
+        if let Some(reading) = &self.reading {
+            reading.leave(self.ptr);
         }
+        // SAFETY: the mapping `map` made, given back once, here: nobody holds it any more.
+        #[cfg(windows)]
+        unsafe {
+            sys::unmap(self.ptr);
+        }
+        // SAFETY: as above.
+        #[cfg(not(windows))]
+        unsafe {
+            sys::unmap(self.ptr, self.len)
+        };
     }
 }
 
@@ -680,7 +706,19 @@ mod tests {
             .collect();
         let want: u64 = data.iter().map(|&b| b as u64).sum();
         assert!(sums.iter().all(|&s| s == want));
+        // Held by another as well: the same bytes, not their like, for as long as that one has them.
+        let more = m.shared();
+        assert!(std::ptr::eq(m.bytes(), more.bytes()));
         drop(m);
+        assert_eq!(more.iter().map(|&b| b as u64).sum::<u64>(), want);
+        // (Windows lets nobody cut a file short that is mapped.)
+        #[cfg(windows)]
+        let cut = || fs::File::options().write(true).open(&p).and_then(|f| f.set_len(1));
+        #[cfg(windows)]
+        assert_eq!(cut().unwrap_err().raw_os_error(), Some(1224), "it isn't mapped any more");
+        drop(more);
+        #[cfg(windows)]
+        cut().unwrap();
         // Unmapped: the file can be deleted now.
         fs::remove_file(&p).unwrap();
     }

@@ -265,7 +265,8 @@ fn finished(
     let file = File::create(part).map_err(|e| {
         // dfv_png_write's own words for a file it can't make: "{path}: {error}".
         let words = format!("{}: {e}", part.to_string_lossy());
-        Stop::Core(CoreError { code: dfv_core::ERR_IO, message: words })
+        let code = if crate::sys::no_memory(&e) { dfv_core::ERR_MEMORY } else { dfv_core::ERR_IO };
+        Stop::Core(CoreError { code, message: words })
     })?;
     let mut sink = Sink { file, held: [0; 4 << 10], n: 0, details };
     let result = write(&mut sink);

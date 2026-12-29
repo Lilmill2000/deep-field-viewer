@@ -496,6 +496,9 @@ fn the_exports_decode_from_memory_and_from_a_file() {
     let code = unsafe { dfv_png_decode(missing.as_ptr(), got.as_mut_ptr(), 4500, 1500, 1000, 0, 0, 0, std::ptr::null(), None, std::ptr::null_mut(), &mut rows) };
     assert_eq!((code, rows), (ERR_IO, 0));
     assert_eq!(unsafe { dfv_png_probe(missing.as_ptr(), &mut info) }, ERR_IO);
+    // (Not opened for want of memory it isn't damaged: P6-N3g.)
+    let refused = std::io::Error::from(std::io::ErrorKind::OutOfMemory);
+    assert_eq!(crate::Fail::io(&refused, "").code, crate::ERR_MEMORY);
 }
 
 #[test]

@@ -62,8 +62,13 @@ def must(ok, why):
         faults.append(why)
 
 
-def traces(data):
-    """Paths and names of this PC in `data`, as text of one or two bytes a letter."""
+# Where llvm-mingw's authors built the runtime that every program made with it holds (its own messages name its files there): public, and
+# nothing of the PC that built DFV. Only Arm's programs are made with it, and only what begins just so may be in them.
+LLVM_MINGWS = tuple(b"/home/runner/work/llvm-mingw/llvm-mingw/llvm-project/" + part for part in (b"libunwind/", b"libcxxabi/"))
+
+
+def traces(data, arm64=False):
+    """Paths and names of this PC in `data`, as text of one or two bytes a letter. `arm64`: it holds a program for Windows on Arm."""
     home, user = str(Path.home()), os.environ.get("USERNAME") or os.environ.get("USER") or Path.home().name
     # ("root" and "runner" are names on GitHub's machines, and words of everybody's.)
     wanted = [re.escape(w) for w in {home, user, str(REPO), os.environ.get("COMPUTERNAME") or home} if w not in ("root", "runner")]
@@ -74,7 +79,8 @@ def traces(data):
     found = []
     for text in (data, data[::2], data[1::2]):       # (UTF-16's letters are at every other byte)
         for pattern in [w.replace(r"\\", r"[\\/]+") for w in wanted] + anybody:
-            found += [text[max(0, m.start() - 10):m.end() + 50] for m in re.finditer(pattern.encode(), text, re.I)]
+            found += [text[max(0, m.start() - 10):m.end() + 50] for m in re.finditer(pattern.encode(), text, re.I)
+                      if not (arm64 and text.startswith(LLVM_MINGWS, m.start()))]
     return found
 
 
@@ -101,7 +107,7 @@ def check_app(version, kind):
     there = {p.relative_to(dist).as_posix() for p in dist.rglob("*")}
     must(there == FILES, f"the app folder for {kind} holds {sorted(there)}, not {sorted(FILES)}")
     for name in sorted(FILES & there):
-        found = traces((dist / name).read_bytes())
+        found = traces((dist / name).read_bytes(), kind == "arm64")
         must(not found, f"{name} for {kind} holds {len(found)} traces of this PC, such as {found[:3]}")
         if name in PROGRAMS:
             must(version_of(dist / name) == (NAME, version, version), f"{name} for {kind} says it is {version_of(dist / name)}, not {version}")
@@ -132,7 +138,7 @@ def check_installer(version, iscc, sizes):
         for name in FILES:
             must((KINDS[kind][0] / name).read_bytes() in twin, f"{name} for {kind} is not in the installer as it is in the app folder")
     for what, data in (("the installer", setup.read_bytes()), ("the installer's twin", twin)):
-        found = traces(data)
+        found = traces(data, "arm64" in sizes)
         must(not found, f"{what} holds {len(found)} traces of this PC, such as {found[:3]}")
     # (What Setup leaves behind as unins000.exe: Inno Setup's own program, with our icon.)
     own = next(p.stat().st_size for p in (Path(iscc).with_name("Setup.e32"), Path(iscc)) if p.is_file())

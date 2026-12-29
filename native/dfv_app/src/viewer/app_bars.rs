@@ -2,10 +2,11 @@
 
 use std::time::Instant;
 
-use dfv_engine::{plain_words, Doing};
+use dfv_engine::{plain_words, Doing, Kind};
 
 use super::render::Rect;
 use super::tools::pages::{Pages, Turn};
+use super::tools::save::Ahead;
 use super::ui::style;
 use super::{
     arrows, base_name, chrome, fullscreen, opener, render, text, words, App, BUSY_MS, BUSY_TIMER, FADE_MS,
@@ -41,11 +42,25 @@ impl App {
         self.chrome.ensure_font(dpi)
     }
 
+    /// The window's thread goes before the workers for as long as the loading bar says
+    /// that they are at it: on a small PC they are as many as its CPUs (P6-N4). Of a JPEG
+    /// or a WebP most is done by one of them, and what is drawn meanwhile has its helpers.
+    pub(super) fn goes_first(&mut self) {
+        let loads = self.chrome.texts.bar.visible.then(|| {
+            let kind = self.picture.as_ref().filter(|_| self.pending_path.is_none()).map(|p| p.store.header().kind);
+            kind.is_some_and(|k| !matches!(k, Kind::Jpeg | Kind::Webp))
+        });
+        if loads != self.ahead.as_ref().map(|a| a.0) {
+            self.ahead = loads.map(|all| (all, Ahead::of_a_load(all)));
+        }
+    }
+
     /// The warning (`show_warning` 1707-1716), the zoom label
     /// (`update_zoom_label` 1799-1800) and the loading bar's value (`tick`
     /// 2079) from the picture as it is now; then lay out and draw the strips
     /// that changed and invalidate them. `force`: both strips drawn anew.
     pub(super) fn refresh_chrome(&mut self, force: bool) {
+        self.goes_first();
         let tool_bar = self.tool_bar();
         let turns = [Turn::Back, Turn::On].map(|to| self.pages_here().is_some_and(|p| p.turn(to).is_some()));
         let t = &mut self.chrome.texts;

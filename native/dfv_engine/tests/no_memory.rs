@@ -91,7 +91,7 @@ fn answer(l: Layout) -> *mut u8 {
         over => over.min(spare::LARGEST),
     };
     if l.size() > large && ON.load(Relaxed) {
-        return spare::refused(std::ptr::null_mut);
+        return spare::refused(&std::ptr::null_mut);
     }
     spare::instead(l)
 }
@@ -618,8 +618,10 @@ fn asked_for() -> Option<std::ops::Range<usize>> {
 }
 
 /// The longest a refusal may take, by what the case takes undisturbed.
+/// (The program tries its other ways before it says no: a packed DNG that never gets a large buffer takes four
+/// times as long as one that does, on 4 processors as on 16, and on GitHub's Intel Mac 11 s, run 52534732464.)
 fn longest(undisturbed: Duration) -> Duration {
-    Duration::from_secs(10).max(undisturbed * 2)
+    Duration::from_secs(10).max(undisturbed * 6)
 }
 
 #[test]
@@ -829,6 +831,84 @@ fn a_stack_grows_when_there_is_no_memory_left() {
     let out = run("full");
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.code() == Some(0xC000_00FDu32 as i32) && said.contains("overflowed its stack"), "{}: {said}", out.status);
+}
+
+// -- Memory taken away while a RAW is developed (Windows, P6-H2) ----------------------
+
+/// The picture of `DFV_TEST_FALLING` again and again, the limit on this process falling each
+/// time to what it has at a later moment, and up to 3 MB more.
+#[cfg(windows)]
+#[test]
+fn falling_child() {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    const STEPS: u64 = 32;
+    let Ok(file) = std::env::var("DFV_TEST_FALLING") else { return };
+    assert!(dfv_engine::sys::guard());
+    let job = job::Job::of_this_process();
+    let load = || {
+        let store = Store::open(Path::new(&file), Budget { ram: RAM, workers: 8 })?;
+        store.load_frame().map(|mut f| f.0.rows().to_vec())
+    };
+    let want = load().unwrap();
+    let before = job::committed();
+    assert!(load().unwrap() == want);
+    let most = job::peak() - before;
+    let (mut well, mut words) = (0, 0);
+    for step in 0..STEPS {
+        println!("\nstep {step}");
+        let ended = AtomicBool::new(false);
+        let got = std::thread::scope(|s| {
+            s.spawn(|| {
+                let at = job::committed() + most * step / STEPS;
+                while !ended.load(Acquire) {
+                    let has = job::committed();
+                    if has >= at {
+                        return job.set(Some(has + ((step % 4) << 20)));
+                    }
+                    std::hint::spin_loop();
+                }
+            });
+            let got = load();
+            ended.store(true, Release);
+            got
+        });
+        job.set(None);
+        match got {
+            Ok(px) => {
+                assert!(px == want, "another picture");
+                well += 1;
+            }
+            Err(e) => {
+                assert_eq!(e.kind, ErrorKind::Memory, "{e:?}");
+                words += 1;
+            }
+        }
+    }
+    println!("falling ok: {well} well, {words} in words");
+    // (Once its development has begun it has what it needs.)
+    assert!(well >= STEPS / 8, "{well} well, {words} in words");
+}
+
+/// The crates that develop a RAW ask for tens of megabytes as if nobody could refuse them:
+/// what they are promised is held for them from the start (`sys::kept`). A photo.CR2 ended the
+/// program in 15 to 30 of 600 runs whose limit fell at some moment.
+#[cfg(windows)]
+#[test]
+fn a_raw_outlives_memory_taken_away() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(folder).unwrap();
+    // (In one piece, as Canon's; its stream is copied, and unpacked by all threads.)
+    let made = folder.join("no_memory_falling.dng");
+    std::fs::write(&made, raws::packed_dng(5184, 3456, (5184, 3456))).unwrap();
+    for file in [Some(made), raws::sample("photo.CR2"), raws::sample("nikon_z_6.nef")].into_iter().flatten() {
+        let mut run = Command::new(std::env::current_exe().unwrap());
+        run.args(["--exact", "falling_child", "--nocapture", "--test-threads=1"]).env("DFV_TEST_FALLING", &file);
+        let Some(out) = job::limited(&mut run, "a RAW and a falling limit") else { continue };
+        let said = String::from_utf8_lossy(&out.stdout);
+        let ok = said.lines().find(|l| l.starts_with("falling ok"));
+        println!("{}: {}", file.display(), ok.unwrap_or("ENDED"));
+        assert!(out.status.success() && ok.is_some(), "{}, {}: {said}\n{}", file.display(), out.status, String::from_utf8_lossy(&out.stderr));
+    }
 }
 
 // -- The test: children, side by side ------------------------------------------------

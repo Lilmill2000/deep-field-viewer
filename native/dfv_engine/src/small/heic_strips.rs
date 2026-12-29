@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::heic::{self, Stopped};
-use super::heif::{first, heic_facts, Failed, Own, NOBODY, OWN, TAKES_ALL};
+use super::heif::{after, first, heic_facts, Failed, Own, NOBODY, OWN, TAKES_ALL};
 use super::hevc_decoder::{roads, Format, Road};
 use super::place::{tiles_under, Canvas, Kept, Place};
 use super::{heic_any, system, whole_from_decoded};
@@ -24,6 +24,7 @@ use crate::messages;
 use crate::room::{filled, leave_out, profile};
 use crate::sniff::Kind;
 use crate::store::{Header, Opaque, Plan};
+use crate::work::stopping;
 
 /// The tiles of a picture, and where its pixels go.
 #[derive(Clone, Copy)]
@@ -196,7 +197,7 @@ impl Strips {
                 Way::Tiles(..) => roads(&[Format::PLAIN]),
                 Way::Any(p, _) => p.roads(),
                 Way::System(shape, cells) => {
-                    match self.by_system(shape, cells, y0..y1, out, cancel) {
+                    match after(&said, || stopping(cancel, || self.by_system(shape, cells, y0..y1, out, cancel))) {
                         Err(e) if matches!(e.kind, ErrorKind::Unreadable | ErrorKind::Internal) => last = Some(e),
                         done => return done,
                     }

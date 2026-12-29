@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 use std::sync::atomic::AtomicI32;
 
 use super::{across, Head, Ink, JxlWhole, Sample, Taker};
-use crate::budget::Budget;
+use crate::budget::{or_with_fewer, Budget};
 use crate::colour::nclx::Light;
 use crate::error::Error;
 use crate::rare::tone::{srgb_curve, Tone};
@@ -64,7 +64,7 @@ pub(super) fn read(file: &JxlWhole, more: More, floats: bool, budget: Budget, ca
     let sample = if more.bits == 32 || head.across.is_some() { Sample::F32 } else { head.sample };
     let taker = Taker { channels: sheet.channels, sample, run: sheet_run, user: &sheet as *const Sheet as *mut c_void };
     // SAFETY: the sheet outlives the call; its callback writes to a run's own pixels alone.
-    unsafe { file.decode(&taker, left, cancel, budget.workers)? };
+    or_with_fewer(budget.workers, cancel, |workers| unsafe { file.decode(&taker, left, cancel, workers) }, || ())?;
     Ok(Got { picture, light: floats && more.bits == 32 && head.linear, mixes_light: false })
 }
 
