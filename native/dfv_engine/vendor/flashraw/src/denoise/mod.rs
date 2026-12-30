@@ -977,7 +977,7 @@ fn dct_pass(
 
 fn run_group(p: &Pass<'_>, g: &[usize]) -> Part {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if crate::own::wide() {
         // SAFETY: the CPU supports AVX2 (checked above).
         return unsafe { run_group_avx2(p, g) };
     }

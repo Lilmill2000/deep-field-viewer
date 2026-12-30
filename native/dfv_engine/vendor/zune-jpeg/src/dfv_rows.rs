@@ -9,7 +9,8 @@
 //! those of [`crate::idct::islow`] and [`crate::color_convert::libjpeg`].
 //!
 //! One text for every instruction set: [`Lanes`] has what differs, for SSE2
-//! (every x86-64), AVX2 (the same on two blocks at once, one in each half of
+//! (every x86-64), SSE4.1 and SSSE3 (the same, with the steps that SSE2 has to
+//! go about: P6-R5x), AVX2 (the same on two blocks at once, one in each half of
 //! a register) and NEON (every 64-bit Arm). Elsewhere the plain code runs.
 //!
 //! **Why 16 bits give what 32 do.** The IDCT is a sum of input times constant,
@@ -69,12 +70,16 @@ pub struct Rows {
 }
 
 impl Rows {
-    /// The best the CPU has, within the cap of `dfv_set_avx2`.
+    /// The best the CPU has, within the caps of `dfv_set_avx2` and `dfv_set_sse41`.
     #[must_use]
     pub fn new() -> Rows {
         #[cfg(target_arch = "x86_64")]
         if crate::dfv::dfv_use_avx2(&zune_core::options::DecoderOptions::new_fast()) {
             return x86::AVX2;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if crate::dfv::dfv_sse41_allowed() && x86::has_sse41() {
+            return x86::SSE41;
         }
         #[cfg(target_arch = "x86_64")]
         return x86::SSE2;
@@ -92,6 +97,9 @@ impl Rows {
         #[cfg(target_arch = "x86_64")]
         {
             all.push(x86::SSE2);
+            if x86::has_sse41() {
+                all.push(x86::SSE41);
+            }
             if zune_core::options::DecoderOptions::new_fast().use_avx2() {
                 all.push(x86::AVX2);
             }
@@ -491,6 +499,45 @@ mod x86 {
         grey_any::<Avx2>(y, out);
     }
 
+    pub const SSE41: Rows = Rows { idct: idct_sse41, h2v1: h2v1_sse41, h2v2: h2v2_sse41, rgb: rgb_sse41, grey: grey_sse41, name: "SSE4.1" };
+
+    /// Whether the CPU has what [`SSE41`] needs.
+    pub fn has_sse41() -> bool {
+        #[cfg(feature = "std")]
+        {
+            std::is_x86_feature_detected!("sse4.1") && std::is_x86_feature_detected!("ssse3")
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            false
+        }
+    }
+
+    #[target_feature(enable = "sse4.1,ssse3")]
+    unsafe fn idct_sse41(coefficients: &[i16], steps: &Steps, out: &mut [u8], stride: usize) {
+        idct_any::<Sse41>(coefficients, steps, out, stride);
+    }
+
+    #[target_feature(enable = "sse4.1,ssse3")]
+    unsafe fn h2v1_sse41(row: &[u8], out: &mut [u8]) {
+        h2v1_any::<Sse41>(row, out);
+    }
+
+    #[target_feature(enable = "sse4.1,ssse3")]
+    unsafe fn h2v2_sse41(near: &[u8], far: &[u8], out: &mut [u8]) {
+        h2v2_any::<Sse41>(near, far, out);
+    }
+
+    #[target_feature(enable = "sse4.1,ssse3")]
+    unsafe fn rgb_sse41(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) {
+        rgb_any::<Sse41>(y, cb, cr, out);
+    }
+
+    #[target_feature(enable = "sse4.1,ssse3")]
+    unsafe fn grey_sse41(y: &[u8], out: &mut [u8]) {
+        grey_any::<Sse41>(y, out);
+    }
+
     /// Both turn 8 x 8 numbers of 16 bits about, and have the same steps by other names.
     macro_rules! turn {
         ($r:expr, $lo16:ident, $hi16:ident, $lo32:ident, $hi32:ident, $lo64:ident, $hi64:ident) => {{
@@ -637,6 +684,123 @@ mod x86 {
                 }
             }
             core::ptr::copy_nonoverlapping(last.as_ptr(), p.add(42), 6);
+        }
+    }
+
+    /// As `Sse2`, but for what was to be had after it.
+    struct Sse41;
+
+    impl Lanes for Sse41 {
+        const BLOCKS: usize = 1;
+        type V = __m128i;
+        type P = [__m128i; 2];
+        type W = [__m128i; 2];
+
+        #[inline(always)]
+        unsafe fn row(p: *const i16) -> __m128i {
+            Sse2::row(p)
+        }
+        #[inline(always)]
+        unsafe fn same(p: *const i16) -> __m128i {
+            Sse2::same(p)
+        }
+        #[inline(always)]
+        unsafe fn set(x: i16) -> __m128i {
+            Sse2::set(x)
+        }
+        #[inline(always)]
+        unsafe fn add(a: __m128i, b: __m128i) -> __m128i {
+            Sse2::add(a, b)
+        }
+        #[inline(always)]
+        unsafe fn sub(a: __m128i, b: __m128i) -> __m128i {
+            Sse2::sub(a, b)
+        }
+        #[inline(always)]
+        unsafe fn mul(a: __m128i, b: __m128i) -> __m128i {
+            Sse2::mul(a, b)
+        }
+        #[inline(always)]
+        unsafe fn or(a: __m128i, b: __m128i) -> __m128i {
+            Sse2::or(a, b)
+        }
+        #[inline(always)]
+        unsafe fn over(a: __m128i, b: __m128i) -> __m128i {
+            Sse2::over(a, b)
+        }
+        #[inline(always)]
+        unsafe fn any_negative(a: __m128i) -> bool {
+            Sse2::any_negative(a)
+        }
+        #[inline(always)]
+        unsafe fn only_first(first: __m128i, rest: __m128i) -> bool {
+            let all = _mm_or_si128(rest, _mm_srli_si128::<2>(first));
+            _mm_testz_si128(all, all) != 0
+        }
+        #[inline(always)]
+        unsafe fn pair(a: __m128i, b: __m128i) -> [__m128i; 2] {
+            Sse2::pair(a, b)
+        }
+        #[inline(always)]
+        unsafe fn sum(p: [__m128i; 2], x: i16, y: i16) -> [__m128i; 2] {
+            Sse2::sum(p, x, y)
+        }
+        #[inline(always)]
+        unsafe fn add32(a: [__m128i; 2], b: [__m128i; 2]) -> [__m128i; 2] {
+            Sse2::add32(a, b)
+        }
+        #[inline(always)]
+        unsafe fn sub32(a: [__m128i; 2], b: [__m128i; 2]) -> [__m128i; 2] {
+            Sse2::sub32(a, b)
+        }
+        #[inline(always)]
+        unsafe fn set32(x: i32) -> [__m128i; 2] {
+            Sse2::set32(x)
+        }
+        #[inline(always)]
+        unsafe fn down<const BY: i32>(a: [__m128i; 2]) -> __m128i {
+            Sse2::down::<BY>(a)
+        }
+        #[inline(always)]
+        unsafe fn turn(r: [__m128i; 8]) -> [__m128i; 8] {
+            Sse2::turn(r)
+        }
+        #[inline(always)]
+        unsafe fn store(a: __m128i, b: __m128i, p: *mut u8, stride: usize) {
+            Sse2::store(a, b, p, stride)
+        }
+        #[inline(always)]
+        unsafe fn part(a: __m128i, x: i16) -> __m128i {
+            Sse2::part(a, x)
+        }
+        #[inline(always)]
+        unsafe fn wide(p: *const u8) -> [__m128i; 2] {
+            Sse2::wide(p)
+        }
+        #[inline(always)]
+        unsafe fn samples(p: *const u8) -> __m128i {
+            _mm_cvtepu8_epi16(_mm_loadl_epi64(p.cast()))
+        }
+        #[inline(always)]
+        unsafe fn right<const BY: i32>(a: __m128i) -> __m128i {
+            Sse2::right::<BY>(a)
+        }
+        #[inline(always)]
+        unsafe fn turns(a: __m128i, b: __m128i, p: *mut u8) {
+            Sse2::turns(a, b, p)
+        }
+        #[inline(always)]
+        unsafe fn mix(r: [__m128i; 2], g: [__m128i; 2], b: [__m128i; 2], p: *mut u8) {
+            let (r, g, b) = (_mm_packus_epi16(r[0], r[1]), _mm_packus_epi16(g[0], g[1]), _mm_packus_epi16(b[0], b[1]));
+            // (As AVX2 does it, for half as many.)
+            let r = _mm_shuffle_epi8(r, _mm_setr_epi8(0, 11, 6, 1, 12, 7, 2, 13, 8, 3, 14, 9, 4, 15, 10, 5));
+            let g = _mm_shuffle_epi8(g, _mm_setr_epi8(5, 0, 11, 6, 1, 12, 7, 2, 13, 8, 3, 14, 9, 4, 15, 10));
+            let b = _mm_shuffle_epi8(b, _mm_setr_epi8(10, 5, 0, 11, 6, 1, 12, 7, 2, 13, 8, 3, 14, 9, 4, 15));
+            let one = _mm_setr_epi8(0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0);
+            let two = _mm_setr_epi8(0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0);
+            _mm_storeu_si128(p.cast(), _mm_blendv_epi8(_mm_blendv_epi8(r, g, one), b, two));
+            _mm_storeu_si128(p.add(16).cast(), _mm_blendv_epi8(_mm_blendv_epi8(g, b, one), r, two));
+            _mm_storeu_si128(p.add(32).cast(), _mm_blendv_epi8(_mm_blendv_epi8(b, r, one), g, two));
         }
     }
 

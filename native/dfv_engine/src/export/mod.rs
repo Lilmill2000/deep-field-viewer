@@ -35,6 +35,7 @@ pub mod formats;
 pub mod geometry;
 pub mod jpeg;
 mod keep;
+mod likely;
 pub mod jxl;
 pub mod lzw;
 mod made;
@@ -45,7 +46,9 @@ pub mod png;
 pub(crate) mod progress;
 mod reduced;
 mod rich;
+mod shrunk;
 pub mod target;
+mod through;
 pub mod tiff;
 pub mod webp;
 pub mod avif;
@@ -807,6 +810,9 @@ fn room_beside(h: &Header, out: &Path) -> bool {
 /// `save` on the plain road.
 fn whole_or_by_parts(store: &Arc<Store>, req: &Request, out: &Path, cancel: &AtomicI32) -> Result<Saved, Refusal> {
     let h = store.header();
+    if let Some(saved) = through::save(store, req, out, cancel) {
+        return saved;
+    }
     // (A frame that is the file itself won't do when another takes its place.)
     let over = store.on_disk() && target::same_file(out, &h.path);
     // A JPEG's writer goes over the picture twice, first for its tables: from a scratch

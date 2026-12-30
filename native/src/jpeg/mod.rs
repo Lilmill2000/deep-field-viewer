@@ -64,8 +64,10 @@ fn pad_right(row: &mut [u8], width: usize) {
 /// of them, six blocks each, stays in the nearest cache.
 const MCUS: usize = 8;
 
-/// The planes of one MCU row: padded, and the chroma made smaller.
-struct Planes {
+/// The planes of one MCU row: padded, and the chroma made smaller. They may be used
+/// for one strip after another.
+#[derive(Default)]
+pub(crate) struct Planes {
     y: Vec<u8>,
     cb: Vec<u8>,
     cr: Vec<u8>,
@@ -74,12 +76,20 @@ struct Planes {
 }
 
 impl Planes {
-    fn new(s: &Strip) -> Result<Planes, NoMemory> {
+    /// Room for a strip like `s`. (Whatever is in them is written over.)
+    fn fit(&mut self, s: &Strip) -> Result<(), NoMemory> {
         let wp = s.width.div_ceil(8 * s.hs) * 8 * s.hs;
         let full = wp * 8 * s.vs;
         let colour = if s.bands == 3 { full } else { 0 };
         let small = if s.hs > 1 || s.vs > 1 { wp / s.hs * 8 } else { 0 };
-        Ok(Planes { y: zeroed(full)?, cb: zeroed(colour)?, cr: zeroed(colour)?, cb_small: zeroed(small)?, cr_small: zeroed(small)? })
+        let Planes { y, cb, cr, cb_small, cr_small } = self;
+        for (plane, len) in [(y, full), (cb, colour), (cr, colour), (cb_small, small), (cr_small, small)] {
+            if plane.len() < len {
+                *plane = Vec::new();
+                *plane = zeroed(len)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -88,9 +98,9 @@ impl Planes {
 /// # Safety
 /// `s` must describe readable pixels (`rows` rows of `width * bands` bytes,
 /// `stride` apart) and one of the shapes dfv_jpeg_strip lists; the CPU must
-/// have what `with` uses.
+/// have what `with` uses, and `lzcnt` where `LZCNT` is to be of use.
 #[inline(always)]
-unsafe fn encode_strip<S: Sink>(s: &Strip, planes: Planes, quant: &[Quant; 2], sink: &mut S, with: &Steps) -> bool {
+unsafe fn encode_strip<S: Sink, const LZCNT: bool>(s: &Strip, planes: &mut Planes, quant: &[Quant; 2], sink: &mut S, with: &Steps) -> bool {
     let (hs, vs) = (s.hs, s.vs);
     let (mcu_w, mcu_h) = (8 * hs, 8 * vs);
     let per_row = s.width.div_ceil(mcu_w);
@@ -102,7 +112,7 @@ unsafe fn encode_strip<S: Sink>(s: &Strip, planes: Planes, quant: &[Quant; 2], s
     let colour = s.bands == 3;
     let sub = hs > 1 || vs > 1;
 
-    let Planes { mut y, mut cb, mut cr, mut cb_small, mut cr_small } = planes;
+    let Planes { y, cb, cr, cb_small, cr_small } = planes;
     // The blocks of `MCUS` MCUs: two rows of luma, then the two colours.
     let mut coef = [[[0i16; 64]; 2 * MCUS]; 3];
     let mut used = [[0u64; 2 * MCUS]; 3];
@@ -145,7 +155,7 @@ unsafe fn encode_strip<S: Sink>(s: &Strip, planes: Planes, quant: &[Quant; 2], s
             // Chroma rows that exist come from averaging (jcsample.c); the rest
             // of the MCU row repeats the last of them.
             let made = valid.div_ceil(vs);
-            for (full, small) in [(&cb, &mut cb_small), (&cr, &mut cr_small)] {
+            for (full, small) in [(&*cb, &mut *cb_small), (&*cr, &mut *cr_small)] {
                 for r in 0..made {
                     let row = |r: usize| &full[r * wp..(r + 1) * wp];
                     (with.shrink)(row(r * vs), (vs == 2).then(|| row(r * 2 + 1)), &mut small[r * cw..(r + 1) * cw]);
@@ -155,7 +165,7 @@ unsafe fn encode_strip<S: Sink>(s: &Strip, planes: Planes, quant: &[Quant; 2], s
                 }
             }
         }
-        let (cbp, crp, cstride) = if sub { (&cb_small, &cr_small, cw) } else { (&cb, &cr, wp) };
+        let (cbp, crp, cstride) = if sub { (&*cb_small, &*cr_small, cw) } else { (&*cb, &*cr, wp) };
 
         for from in (0..per_row).step_by(MCUS) {
             let mcus = MCUS.min(per_row - from);
@@ -186,20 +196,20 @@ unsafe fn encode_strip<S: Sink>(s: &Strip, planes: Planes, quant: &[Quant; 2], s
                         if real_row && first + at < luma_cols {
                             let of = &coef[by][at];
                             previous = of[0];
-                            code_block(sink, of, used[by][at], &mut last_dc[0], 0);
+                            code_block::<S, LZCNT>(sink, of, used[by][at], &mut last_dc[0], 0);
                         } else {
                             // A block wholly outside the picture (jccoefct.c): no detail, and the DC
                             // of the block before it, so it costs next to nothing.
                             let mut of = [0; 64];
                             previous = if real_row { previous } else { row_start_dc };
                             of[0] = previous;
-                            code_block(sink, &of, 0, &mut last_dc[0], 0);
+                            code_block::<S, LZCNT>(sink, &of, 0, &mut last_dc[0], 0);
                         }
                     }
                 }
                 if colour {
-                    code_block(sink, &coef[2][mx], used[2][mx], &mut last_dc[1], 2);
-                    code_block(sink, &coef[2][MCUS + mx], used[2][MCUS + mx], &mut last_dc[2], 2);
+                    code_block::<S, LZCNT>(sink, &coef[2][mx], used[2][mx], &mut last_dc[1], 2);
+                    code_block::<S, LZCNT>(sink, &coef[2][MCUS + mx], used[2][MCUS + mx], &mut last_dc[2], 2);
                 }
             }
         }
@@ -212,8 +222,8 @@ unsafe fn encode_strip<S: Sink>(s: &Strip, planes: Planes, quant: &[Quant; 2], s
 /// As `encode_strip`; the CPU must have the features named here.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
-unsafe fn encode_strip_avx2<S: Sink>(s: &Strip, planes: Planes, quant: &[Quant; 2], sink: &mut S, with: &Steps) -> bool {
-    encode_strip(s, planes, quant, sink, with)
+unsafe fn encode_strip_avx2<S: Sink>(s: &Strip, planes: &mut Planes, quant: &[Quant; 2], sink: &mut S, with: &Steps) -> bool {
+    encode_strip::<S, true>(s, planes, quant, sink, with)
 }
 
 /// `write_kept`, with the instructions that shift by any number of bits at once.
@@ -241,23 +251,25 @@ fn fast(level: Level) -> bool {
 
 /// # Safety
 /// As `encode_strip` (the CPU is looked at here).
-unsafe fn run<S: Sink>(s: &Strip, quant: &[Quant; 2], sink: &mut S, level: Level) -> Result<bool, NoMemory> {
-    let planes = Planes::new(s)?;
+unsafe fn run<S: Sink>(s: &Strip, planes: &mut Planes, quant: &[Quant; 2], sink: &mut S, level: Level) -> Result<bool, NoMemory> {
+    planes.fit(s)?;
     #[cfg(target_arch = "x86_64")]
     if fast(level) {
         return Ok(encode_strip_avx2(s, planes, quant, sink, steps(Level::Avx2)));
     }
-    Ok(encode_strip(s, planes, quant, sink, steps(level)))
+    // (Others than x86 have an instruction for it on every processor.)
+    Ok(encode_strip::<S, { cfg!(not(target_arch = "x86_64")) }>(s, planes, quant, sink, steps(level)))
 }
 
-/// `dfv_jpeg_count` that keeps the symbols too, in `kept` (cleared first): then
-/// `write_strip` can write the strip. False when there was no memory for them, or
+/// `dfv_jpeg_count` that keeps the symbols too, in `kept` (cleared first), with the memory of
+/// the strip before: then `write_strip` can write the strip. False when there was no memory for them, or
 /// `may` said no to more: they are counted all the same.
 ///
 /// # Safety
 /// As dfv_jpeg_count, whose arguments these are.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn count_keeping(
+    planes: &mut Planes,
     pixels: *const u8,
     stride: isize,
     width: i32,
@@ -274,11 +286,11 @@ pub(crate) unsafe fn count_keeping(
     let (strip, quant) = strip_args(pixels, stride, width, rows, bands, hs, vs, qtables, restart_rows, 0)?;
     let no_memory = |_| pool::Stop::NoMemory;
     let mut counted = Box::new([0u64; 1024]);
-    let whole = run(&strip, &quant, &mut Keeper::new(&mut counted, kept, may), cpu::level()).map_err(no_memory)?;
+    let whole = run(&strip, planes, &quant, &mut Keeper::new(&mut counted, kept, may), cpu::level()).map_err(no_memory)?;
     if !whole {
         *kept = Vec::new();
         counted.fill(0);
-        run(&strip, &quant, &mut Counter { freq: &mut counted }, cpu::level()).map_err(no_memory)?;
+        run(&strip, planes, &quant, &mut Counter { freq: &mut counted }, cpu::level()).map_err(no_memory)?;
     }
     for (f, n) in freq.iter_mut().zip(counted.iter()) {
         *f = f.wrapping_add(*n);
@@ -314,6 +326,43 @@ pub(crate) fn write_strip(kept: &[u16], huffman: &[u8; 4 * 272], first_marker: u
         unsafe { out.set_len(written) };
     }
     Ok(done)
+}
+
+/// `dfv_jpeg_strip` without a restart marker, behind what `out` holds and into the
+/// room it has, with the memory of the strip before. False: it takes more.
+///
+/// # Safety
+/// As dfv_jpeg_strip, whose arguments these are.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn strip_behind(
+    planes: &mut Planes,
+    pixels: *const u8,
+    stride: isize,
+    width: i32,
+    rows: i32,
+    bands: i32,
+    hs: i32,
+    vs: i32,
+    qtables: *const u8,
+    huffman: &[u8; 4 * 272],
+    out: &mut Vec<u8>,
+) -> Result<bool, Fail> {
+    let (strip, quant) = strip_args(pixels, stride, width, rows, bands, hs, vs, qtables, 0, 0)?;
+    let codes = codes(huffman)?;
+    let room = out.spare_capacity_mut();
+    if room.len() < Writer::LEAST {
+        return Ok(false);
+    }
+    let mut writer = Writer::new(&codes, room.as_mut_ptr().cast(), room.len());
+    if !run(&strip, planes, &quant, &mut writer, cpu::level()).map_err(|_| pool::Stop::NoMemory)? {
+        return Ok(false);
+    }
+    if writer.missing() {
+        return Err(Fail::new(ERR_DATA, NO_CODE));
+    }
+    let written = writer.written();
+    out.set_len(out.len() + written);
+    Ok(true)
 }
 
 /// The four Huffman tables (dfv_jpeg_strip's `huffman`).
@@ -432,7 +481,7 @@ pub unsafe extern "C" fn dfv_jpeg_strip(
             return Ok(NO_ROOM);
         }
         let mut writer = Writer::new(&codes, out, cap);
-        if !run(&strip, &quant, &mut writer, cpu::level()).map_err(|_| pool::Stop::NoMemory)? {
+        if !run(&strip, &mut Planes::default(), &quant, &mut writer, cpu::level()).map_err(|_| pool::Stop::NoMemory)? {
             return Ok(NO_ROOM);
         }
         if writer.missing() {
@@ -474,7 +523,7 @@ pub unsafe extern "C" fn dfv_jpeg_count(
             return Err(Fail::args("JPEG: the counters are NULL or not aligned for 64-bit numbers"));
         }
         let mut counter = Counter { freq: &mut *(freq as *mut [u64; 1024]) };
-        run(&strip, &quant, &mut counter, cpu::level()).map_err(|_| pool::Stop::NoMemory)?;
+        run(&strip, &mut Planes::default(), &quant, &mut counter, cpu::level()).map_err(|_| pool::Stop::NoMemory)?;
         Ok(OK)
     })
 }

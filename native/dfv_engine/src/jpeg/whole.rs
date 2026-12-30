@@ -360,6 +360,37 @@ impl WholeJpeg {
         self.decode_zune(out, cancel)
     }
 
+    /// The file, and the picture's size as stored.
+    pub(crate) fn file(&self) -> (&[u8], (u32, u32)) {
+        (&self.data[..], (self.width, self.height))
+    }
+
+    /// The picture's rows given on as they are made, and not held
+    /// (`two_stage::decode_giving`, whose `each` and `None` these are): how far the file is
+    /// read is told to `read`, as a share of it. Gives the warning, if any.
+    pub(crate) fn give(
+        &self,
+        cancel: &AtomicI32,
+        workers: usize,
+        each: &(dyn Fn(usize, &mut crate::jpeg::two_stage::Give) -> Result<(), Error> + Sync),
+        read: &(dyn Fn(f64) + Sync),
+    ) -> Result<Option<Option<String>>, Error> {
+        let (cpus, gone) = (crate::budget::usable_cpus(), std::sync::atomic::AtomicUsize::new(0));
+        let workers = if cpus == Some(1) { 1 } else { workers };
+        let slots = crate::jpeg::two_stage::slots_for(cpus);
+        let done = |at: usize| {
+            // (What was read stays in the system's memory, but isn't counted as this program's.)
+            let from = gone.swap(at, Ordering::Relaxed);
+            self.data.release(from, at.saturating_sub(from));
+            read(at as f64 / self.data.len() as f64);
+        };
+        let Some(end) = crate::jpeg::two_stage::decode_giving(&self.data[..], self.width, self.height, cancel, slots, workers, each, &done)? else {
+            return Ok(None);
+        };
+        let damaged = crate::jpeg::damage_check() && self.damage_from(&end).unwrap_or_else(|| self.damage_found());
+        Ok(Some(damaged.then(|| messages::DAMAGED_PART.to_string())))
+    }
+
     /// Rules 1 and 2 from how stage one's walk ended (decision 21), without
     /// walking the scan again: the end walk from the end of the scan's data
     /// (the scans and markers after it), and stage one's verdict on the
@@ -400,6 +431,10 @@ impl RowsDone for NoMarks {
 impl Whole for WholeJpeg {
     fn spreads(&self) -> bool {
         true
+    }
+
+    fn jpeg(&self) -> Option<&WholeJpeg> {
+        Some(self)
     }
 
     fn holds(&self) -> u64 {

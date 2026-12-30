@@ -31,6 +31,8 @@ NATIVE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QUICK = os.path.join(NATIVE, "target", "quick")
 LIST = os.path.join(QUICK, "tests.json")
 CRATES = ("dfv_core", "dfv_engine", "dfv_app")
+# The library we changed that has code of its own for each kind of processor.
+CHANGED = ["-p", "flashraw", "--lib"]
 LIMIT = 900         # seconds for one program; one of LONG and big_tiles have twice that (`big` on Windows on Arm: 760, and once more than 900)
 
 # Half of the time of all: part 1. (Run 51839090514, minutes on the Intel Mac: 40 of 86, on Windows on Arm 33 of 76;
@@ -68,14 +70,16 @@ RESULT = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)
 
 def build():
     env = {**os.environ, "CARGO_PROFILE_RELEASE_LTO": "off", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16"}
-    args = ["cargo", "test", *(a for c in CRATES for a in ("-p", c)), "--release", "--locked", "--no-run", "--target-dir", QUICK,
-            "--message-format", "json-render-diagnostics", *(["--offline"] if os.environ.get("DFV_OFFLINE") else [])]
-    start = time.monotonic()
-    done = subprocess.run(args, cwd=NATIVE, env=env, stdout=subprocess.PIPE, text=True, encoding="utf-8")
-    if done.returncode:
-        return done.returncode
+    start, made = time.monotonic(), []
+    for which in ([a for c in CRATES for a in ("-p", c)], CHANGED):
+        args = ["cargo", "test", *which, "--release", "--locked", "--no-run", "--target-dir", QUICK,
+                "--message-format", "json-render-diagnostics", *(["--offline"] if os.environ.get("DFV_OFFLINE") else [])]
+        done = subprocess.run(args, cwd=NATIVE, env=env, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+        if done.returncode:
+            return done.returncode
+        made += done.stdout.splitlines()
     tests, programs = [], []
-    for line in done.stdout.splitlines():
+    for line in made:
         m = json.loads(line) if line.startswith("{") else {}
         if m.get("reason") != "compiler-artifact" or not m.get("executable"):
             continue

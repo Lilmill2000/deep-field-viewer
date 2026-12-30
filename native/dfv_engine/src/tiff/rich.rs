@@ -37,7 +37,7 @@ use super::samples::{self, Dtype, Num};
 use super::scale::{as_is, Scale};
 use super::strips::{self, Codec};
 use super::tone::{self, Measured, Stretch};
-use super::{cannot_hold, contiguous, data_end, facts, jpeg, lzw, piece_road_of, read_page, sample_step, spec_for, Page, PageError, PieceData, PieceRoad, Pieces, Reads, Told};
+use super::{cannot_hold, contiguous, data_end, facts, jpeg, lzw, piece_road_of, predictor, read_page, sample_step, spec_for, Page, PageError, PieceData, PieceRoad, Pieces, Reads, Told};
 use crate::budget::Budget;
 use crate::error::Error;
 use crate::first_look::{open_failed, read_failed};
@@ -645,7 +645,7 @@ impl Reader<'_> {
             samples::swap(row, spec.dtype.size);
         }
         if spec.predictor == 2 {
-            samples::unpredict(row, 1, cols, spec.spp, spec.dtype.size);
+            predictor::undo(row, 1, cols, spec.spp, spec.dtype.size);
         }
         Ok(())
     }

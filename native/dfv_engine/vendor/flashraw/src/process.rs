@@ -389,6 +389,8 @@ pub struct DevelopParams {
     pub gain: Option<std::sync::Arc<GainRows>>,
     /// DFV CHANGE: rows of a frame that is held in parts (`crate::bands`).
     pub(crate) held: Option<std::sync::Arc<crate::bands::Held>>,
+    /// DFV CHANGE: the caller's rows for the finished picture.
+    pub(crate) own: Option<std::sync::Arc<crate::own::OwnRows>>,
 }
 
 impl DevelopParams {
@@ -423,6 +425,7 @@ impl DevelopParams {
             tone: None,
             gain: None,
             held: None,
+            own: None,
         }
     }
 
@@ -686,7 +689,7 @@ fn finish_run(
     recon: &ReconModel,
 ) {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if crate::own::wide() {
         // SAFETY: the CPU supports AVX2 (checked above).
         return unsafe { finish_run_avx2(src, dst, (k, measured), m, levels, highlights, recon) };
     }
@@ -749,7 +752,7 @@ pub(crate) fn finish_row(
     recon: &ReconModel,
 ) {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if crate::own::wide() {
         // SAFETY: the CPU supports AVX2 (checked above).
         return unsafe { finish_row_avx2(row, seen, wb, m, levels, highlights, recon) };
     }
@@ -1003,6 +1006,13 @@ impl Kernel<'_> {
         finish_rgb(rgb, &self.wb, &self.m, self.levels, self.highlights, &self.recon)
     }
 
+    /// DFV CHANGE: whether [`Kernel::finish`] is but the balance and the limit at white.
+    fn stays_camera(&self) -> bool {
+        self.m == [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+            && self.levels.is_none()
+            && self.highlights == Highlights::Clip
+    }
+
     /// Develop output row `oy` (crop/half coordinates) into `out` (one RGB per output pixel).
     fn row(&self, cache: &mut RowCache, oy: usize, out: &mut [[f32; 3]]) {
         self.row_cols(cache, oy, out, 0..0)
@@ -1195,7 +1205,7 @@ impl Kernel<'_> {
         let ow = out.len() / count.max(1);
         self.strip_to(cache, first, count, ow, &mut |i, x0, px| {
             out[i * ow + x0..i * ow + x0 + px.len()].copy_from_slice(px);
-        });
+        }, None);
     }
 
     /// [`Kernel::strip`] handing the finished pixels to `sink(i, x0, pixels)`: output row
@@ -1209,6 +1219,9 @@ impl Kernel<'_> {
         count: usize,
         ow: usize,
         sink: &mut crate::process::PixelSink<'_>,
+        // DFV CHANGE: takes them as planes instead, `(i, x0, [red, green, blue])`, where the
+        // demosaic has them so and the colours stay the camera's.
+        planes: Option<&mut ahd::RowSink<'_>>,
     ) {
         let w = self.img.width as usize;
         let halo = match (&self.edge, &self.ahd, &self.alt) {
@@ -1265,7 +1278,28 @@ impl Kernel<'_> {
             };
             match (&self.edge, &self.ahd, &self.alt) {
                 (Some(p), _, _) => p.develop_chunks(w, (y0, y1), (xa, xb), &self.dm_wb, &mut fetch, &mut emit),
-                (None, Some(p), _) => p.develop_chunks(w, (y0, y1), (xa, xb), &self.dm_wb, &mut fetch, &mut emit),
+                // DFV CHANGE (from here)
+                (None, Some(p), _) => match planes.filter(|_| self.stays_camera()) {
+                    Some(planes) => p.develop_rows(w, (y0, y1), (xa, xb), &self.dm_wb, &mut fetch, &mut |n, c0, rgb| {
+                        for (plane, k) in rgb.iter_mut().zip(k) {
+                            plane.iter_mut().for_each(|v| *v = (*v * k).clamp(0.0, 1.0));
+                        }
+                        planes(lo - first + n, ia + c0, rgb)
+                    }),
+                    None => {
+                        let mut px = zeros::<[f32; 3]>(ow);
+                        let mut done = zeros::<[f32; 3]>(ow);
+                        p.develop_rows(w, (y0, y1), (xa, xb), &self.dm_wb, &mut fetch, &mut |n, c0, [r, g, b]| {
+                            let (px, done) = (&mut px[..r.len()], &mut done[..r.len()]);
+                            for (((p, r), g), b) in px.iter_mut().zip(r.iter_mut()).zip(g.iter_mut()).zip(b.iter_mut()) {
+                                *p = [*r, *g, *b];
+                            }
+                            finish_run(px, done, (k, measured), &self.m, self.levels, self.highlights, &self.recon);
+                            sink(lo - first + n, ia + c0, done);
+                        })
+                    }
+                },
+                // DFV CHANGE (to here)
                 (None, None, Some(p)) => p.develop_chunks(w, (y0, y1), (xa, xb), &self.dm_wb, &mut fetch, &mut emit),
                 (None, None, None) => unreachable!("halo > 0 needs a plan"),
             }
@@ -1511,6 +1545,24 @@ macro_rules! with_encoder8 {
     };
 }
 
+/// DFV CHANGE: [`with_encoder8!`] without the alpha.
+macro_rules! with_encoder_rgb8 {
+    ($curve:expr, |$enc:ident| $body:expr) => {
+        match tables8($curve) {
+            Tables::One(t) => {
+                let $enc = Lut8Rgb(t);
+                $body
+            }
+            Tables::Each(t) => {
+                let $enc = Pixel(move |p: [f32; 3]| -> [u8; 3] {
+                    std::array::from_fn(|c| t[c][(p[c].clamp(0.0, 1.0) * (t[0].len() - 1) as f32) as usize])
+                });
+                $body
+            }
+        }
+    };
+}
+
 /// As [`with_encoder8!`] for the 16-bit encoder.
 macro_rules! with_encoder16 {
     ($curve:expr, |$enc:ident| $body:expr) => {
@@ -1559,7 +1611,7 @@ pub fn develop(
             if let Some(g) = &params.gain {
                 g.apply(first + i, x0, out);
             }
-        });
+        }, None);
     });
     Ok(Developed { width: ow, height: oh, rgb: out })
 }
@@ -1584,7 +1636,14 @@ pub(crate) fn develop_planar_rows(
     par::for_each_row_chunk(out, rl, k.strip_rows(), parallel, |first, chunk| {
         let mut cache = RowCache::new(img.width as usize * img.cpp as usize);
         let n = chunk.len() / rl;
-        k.strip_to(&mut cache, first, n, ow, &mut |i, x0, px| {
+        let chunk = std::cell::RefCell::new(chunk); // DFV CHANGE: two write to it, by turns
+        let mut planes = |i: usize, x0: usize, rgb: &mut [&mut [f32]; 3]| {
+            for (to, px) in chunk.borrow_mut()[i * rl..][..rl].chunks_exact_mut(ow).zip(rgb) {
+                to[x0..x0 + px.len()].copy_from_slice(px);
+            }
+        };
+        let mut pixels = |i: usize, x0: usize, px: &[[f32; 3]]| {
+            let chunk = &mut *chunk.borrow_mut();
             let (red, rest) = chunk[i * rl..(i + 1) * rl].split_at_mut(ow);
             let (green, blue) = rest.split_at_mut(ow);
             let n = px.len();
@@ -1592,7 +1651,8 @@ pub(crate) fn develop_planar_rows(
             for (((r, g), b), p) in channels.zip(px) {
                 (*r, *g, *b) = (p[0], p[1], p[2]);
             }
-        });
+        };
+        k.strip_to(&mut cache, first, n, ow, &mut pixels, Some(&mut planes));
     });
     Ok(())
 }
@@ -1687,6 +1747,18 @@ pub(crate) fn develop_staged(
         return Ok((0, 0, ch, RawPixelData::U8(Vec::new())));
     }
     Ok(match enc {
+        // DFV CHANGE: this arm.
+        RgbEncoding::Rgba8 if params.own.is_some() => {
+            let Some(out) = params.own.as_ref().and_then(|own| own.take(w * h * 3)) else {
+                let params = DevelopParams { own: None, ..params.clone() };
+                return develop_staged(img, info, origin, &params, enc, parallel, rows, camera);
+            };
+            let (dw, dh) = with_encoder_rgb8!(&params.curve, |enc| match params.tone.as_deref() {
+                Some(tone) => run_oriented_into(&k, w, h, o, parallel, band, gain, Toned { tone, enc }, out),
+                None => run_oriented_into(&k, w, h, o, parallel, band, gain, enc, out),
+            })?;
+            (dw, dh, 3, RawPixelData::U8(Vec::new()))
+        }
         RgbEncoding::Rgba8 => {
             let (dw, dh, px) = with_encoder8!(&params.curve, |enc| match params.tone.as_deref() {
                 Some(tone) => run_oriented(&k, w, h, o, parallel, band, gain, Toned { tone, enc }),
@@ -1777,7 +1849,7 @@ impl<T: Copy, F: Fn(f32) -> T + Sync> Encode<T, 3> for Sample<F> {
     fn run(&self, src: &[[f32; 3]], dst: &mut [T]) {
         let src = src.as_flattened();
         #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if crate::own::wide() {
             // SAFETY: the CPU supports AVX2 (checked above).
             return unsafe { encode_samples_avx2(&self.0, src, dst) };
         }
@@ -1820,7 +1892,7 @@ impl Encode<u8, 4> for Lut8<'_> {
     fn run(&self, src: &[[f32; 3]], dst: &mut [u8]) {
         let src = src.as_flattened();
         #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if crate::own::wide() {
             // SAFETY: the CPU supports AVX2 (checked above).
             return unsafe { lut8_run_avx2(self.0, src, dst) };
         }
@@ -1834,24 +1906,65 @@ unsafe fn lut8_run_avx2(lut: &[u8], src: &[f32], dst: &mut [u8]) {
     lut8_run(lut, src, dst)
 }
 
+// DFV CHANGE (from here): one loop for both, its indices taken by a conversion every CPU has in
+// one instruction (the saturating one of `as` takes six without AVX-512): the same numbers, as a
+// value that is not a number becomes 0 on either way.
 #[inline(always)]
 fn lut8_run(lut: &[u8], src: &[f32], dst: &mut [u8]) {
-    const B: usize = 96; // samples per block, a multiple of 3
-    let n = (lut.len() - 1) as f32;
-    let last = lut.len() - 1;
-    let mut idx = [0u32; B];
-    for (s, o) in src.chunks(B).zip(dst.chunks_mut(B / 3 * 4)) {
-        for (i, &v) in idx.iter_mut().zip(s) {
-            *i = (v.clamp(0.0, 1.0) * n) as u32;
+    lut8_blocks::<4>(lut, src, dst)
+}
+
+/// [`Lut8`] without the alpha.
+pub(crate) struct Lut8Rgb<'a>(pub &'a [u8]);
+
+impl Encode<u8, 3> for Lut8Rgb<'_> {
+    #[inline(always)]
+    fn px(&self, p: [f32; 3]) -> [u8; 3] {
+        let [r, g, b, _] = Lut8(self.0).px(p);
+        [r, g, b]
+    }
+    #[inline(always)]
+    fn run(&self, src: &[[f32; 3]], dst: &mut [u8]) {
+        let src = src.as_flattened();
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        if crate::own::wide() {
+            // SAFETY: the CPU supports AVX2 (checked above).
+            return unsafe { lut8_rgb_avx2(self.0, src, dst) };
         }
-        for (px, ix) in o.chunks_exact_mut(4).zip(idx[..s.len()].chunks_exact(3)) {
-            px[0] = lut[(ix[0] as usize).min(last)];
-            px[1] = lut[(ix[1] as usize).min(last)];
-            px[2] = lut[(ix[2] as usize).min(last)];
-            px[3] = 255;
+        lut8_blocks::<3>(self.0, src, dst)
+    }
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn lut8_rgb_avx2(lut: &[u8], src: &[f32], dst: &mut [u8]) {
+    lut8_blocks::<3>(lut, src, dst)
+}
+
+/// `N` bytes a pixel, 255 for what comes after its three.
+#[inline(always)]
+fn lut8_blocks<const N: usize>(lut: &[u8], src: &[f32], dst: &mut [u8]) {
+    const B: usize = 96; // samples per block, a multiple of 3
+    let last = lut.len() - 1;
+    let n = last as f32;
+    assert!(last <= 1 << 20);
+    let mut idx = [0i32; B];
+    for (s, o) in src.chunks(B).zip(dst.chunks_mut(B / 3 * N)) {
+        for (i, &v) in idx.iter_mut().zip(s) {
+            let v = if v > 0.0 { v } else { 0.0 };
+            let v = if v < 1.0 { v } else { 1.0 };
+            // SAFETY: a number from 0 to `last`.
+            *i = unsafe { (v * n).to_int_unchecked::<i32>() };
+        }
+        for (px, ix) in o.chunks_exact_mut(N).zip(idx[..s.len()].chunks_exact(3)) {
+            for c in 0..3 {
+                px[c] = lut[(ix[c] as usize).min(last)];
+            }
+            px[3..].fill(255);
         }
     }
 }
+// DFV CHANGE (to here)
 
 /// The 16-bit sRGB encoder ([`srgb16_paired`]). Runs are encoded in blocks: the table indices
 /// and fractions first (a loop that vectorises), then the table reads, then the interpolation
@@ -1869,7 +1982,7 @@ impl Encode<u16, 3> for Srgb16 {
     fn run(&self, src: &[[f32; 3]], dst: &mut [u16]) {
         let src = src.as_flattened();
         #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if crate::own::wide() {
             // SAFETY: the CPU supports AVX2 (checked above).
             return unsafe { srgb16_run_avx2(src, dst) };
         }
@@ -1923,14 +2036,35 @@ fn run_oriented<T, const N: usize>(
 where
     T: Zero + Send + Sync,
 {
+    // DFV CHANGE: in two, for a caller's own rows.
+    let mut out = zeros::<T>(w * h * N);
+    let (dw, dh) = run_oriented_into(k, w, h, o, parallel, band, gain, enc, &mut out)?;
+    Ok((dw, dh, out))
+}
+
+/// [`run_oriented`] into `out`, of the size it has.
+#[allow(clippy::too_many_arguments)]
+fn run_oriented_into<T, const N: usize>(
+    k: &Kernel,
+    w: usize,
+    h: usize,
+    o: Orientation,
+    parallel: bool,
+    band: Option<&BandHook<'_>>,
+    gain: Option<&GainRows>,
+    enc: impl Encode<T, N>,
+    out: &mut [T],
+) -> Result<(u32, u32)>
+where
+    T: Zero + Send + Sync,
+{
     let swap = o.swaps_dimensions();
     let (dw, dh) = if swap { (h, w) } else { (w, h) };
-    let mut out = zeros::<T>(dw * dh * N);
     // Destination strips: horizontal (rows) normally, vertical (columns) when transposing,
     // so each strip corresponds to a contiguous range of developed rows.
     let strip = k.strip_rows();
     let (tw, th) = if swap { (strip as u32, dh as u32) } else { (dw as u32, strip as u32) };
-    let grid = par::GridWriter::new(&mut out, dw as u32, dh as u32, N as u32, (0, 0), tw, th, dw as u32, dh as u32)
+    let grid = par::GridWriter::new(out, dw as u32, dh as u32, N as u32, (0, 0), tw, th, dw as u32, dh as u32)
         .ok_or_else(|| Error::InvalidArgument("invalid output size".into()))?;
     let n = if swap { grid.tiles_x() } else { grid.tiles_y() } as usize;
     // Destination row (or column) `d` shows developed row `d`, or `h - 1 - d` when reversed;
@@ -2022,7 +2156,7 @@ where
                             tile.row(oy)[i * N..i * N + N].copy_from_slice(&enc.px_prepared(*p));
                         }
                     }
-                });
+                }, None);
             }
             _ => {
                 let first = if rev_y { src_row(count - 1) } else { src_row(0) };
@@ -2044,7 +2178,7 @@ where
         }
     });
     drop(grid);
-    Ok((dw as u32, dh as u32, out))
+    Ok((dw as u32, dh as u32))
 }
 
 /// Linear → sRGB-encoded 8-bit lookup (4096 entries over [0, 1]).
@@ -2236,59 +2370,80 @@ pub(crate) fn encode_image(
     }
 }
 
+// DFV CHANGE (from here): a band's rows are made and encoded one after the other, each while it is
+// in the cache of the core that made it; they went through a buffer of the whole band (18 MB of
+// 6000 pixels a row), in two passes. And they may go to the caller's own rows.
+
 /// An output image filled band by band: what [`encode_image`] produces, for a producer that
 /// never holds the whole linear image.
-pub(crate) struct Banded {
+pub(crate) struct Banded<'a> {
     enc: RgbEncoding,
     orientation: Orientation,
     /// Size before orientation.
     width: usize,
     height: usize,
     data: RawPixelData,
+    /// Where the pixels of `Rgba8` go instead, without their alpha.
+    own: Option<&'a mut [u8]>,
 }
 
-impl Banded {
-    pub(crate) fn new(width: usize, height: usize, enc: RgbEncoding, orientation: Orientation) -> Result<Self> {
+/// Makes row `y` of the linear image, after colour conversion: `width` pixels. The last is room of the task's own.
+pub(crate) type MakeRow<'a, S> = dyn Fn(usize, &mut [f32], &mut S) + Sync + 'a;
+
+impl<'a> Banded<'a> {
+    pub(crate) fn new(
+        width: usize,
+        height: usize,
+        enc: RgbEncoding,
+        orientation: Orientation,
+        own: Option<&'a crate::own::OwnRows>,
+    ) -> Result<Self> {
         let orientation = if enc.oriented() { orientation } else { Orientation::Normal };
         let n = width
             .checked_mul(height)
             .and_then(|n| n.checked_mul(enc.channels() as usize))
             .ok_or_else(|| Error::LimitExceeded(format!("{width}x{height} output")))?;
+        let own = own.filter(|_| enc == RgbEncoding::Rgba8).and_then(|own| own.take(width * height * 3));
         let data = match enc {
-            RgbEncoding::Rgba8 => RawPixelData::U8(zeros(n)),
+            RgbEncoding::Rgba8 => RawPixelData::U8(zeros(if own.is_some() { 0 } else { n })),
             RgbEncoding::Srgb16 | RgbEncoding::Linear16 => RawPixelData::U16(zeros(n)),
             RgbEncoding::LinearF16 => RawPixelData::F16(zeros(n)),
             RgbEncoding::LinearF32 => RawPixelData::F32(zeros::<f32>(n)),
         };
-        Ok(Banded { enc, orientation, width, height, data })
+        Ok(Banded { enc, orientation, width, height, data, own })
     }
 
-    /// Encode `band`, rows `first..` of the linear image (after colour conversion), into place;
-    /// the display encodings go through `tone` first, which changes the band.
-    pub(crate) fn put(
+    /// Put rows `rows` of the linear image, which `make` makes, encoded into place; the display
+    /// encodings go through `tone` first.
+    pub(crate) fn put<S: Default>(
         &mut self,
-        first: usize,
-        band: &mut Developed,
+        rows: std::ops::Range<usize>,
         curve: &OutputCurve,
         tone: Option<&crate::tone::ToneMap>,
         parallel: bool,
+        make: &MakeRow<'_, S>,
     ) {
         // The tone goes through the encoder, in blocks, instead of a pass over the band.
         let tone = tone.filter(|_| self.enc.oriented());
-        let at = Place { first, width: self.width, height: self.height, orientation: self.orientation, parallel };
-        let src = &band.rgb[..];
+        let at = Place { rows, width: self.width, height: self.height, orientation: self.orientation, parallel };
+        if let Some(out) = self.own.as_deref_mut() {
+            return with_encoder_rgb8!(curve, |enc| match tone {
+                Some(tone) => at.place(make, out, Toned { tone, enc }),
+                None => at.place(make, out, enc),
+            });
+        }
         match (self.enc, &mut self.data) {
             (RgbEncoding::Rgba8, RawPixelData::U8(out)) => with_encoder8!(curve, |enc| match tone {
-                Some(tone) => at.place(src, out, Toned { tone, enc }),
-                None => at.place(src, out, enc),
+                Some(tone) => at.place(make, out, Toned { tone, enc }),
+                None => at.place(make, out, enc),
             }),
             (RgbEncoding::Srgb16, RawPixelData::U16(out)) => with_encoder16!(curve, |enc| match tone {
-                Some(tone) => at.place(src, out, Toned { tone, enc }),
-                None => at.place(src, out, enc),
+                Some(tone) => at.place(make, out, Toned { tone, enc }),
+                None => at.place(make, out, enc),
             }),
-            (RgbEncoding::Linear16, RawPixelData::U16(out)) => at.place(src, out, Sample(linear16)),
-            (RgbEncoding::LinearF16, RawPixelData::F16(out)) => at.place(src, out, Sample(f32_to_f16)),
-            (RgbEncoding::LinearF32, RawPixelData::F32(out)) => at.place(src, out, Sample(|v: f32| v)),
+            (RgbEncoding::Linear16, RawPixelData::U16(out)) => at.place(make, out, Sample(linear16)),
+            (RgbEncoding::LinearF16, RawPixelData::F16(out)) => at.place(make, out, Sample(f32_to_f16)),
+            (RgbEncoding::LinearF32, RawPixelData::F32(out)) => at.place(make, out, Sample(|v: f32| v)),
             _ => unreachable!("the buffer was made for the encoding"),
         }
     }
@@ -2297,69 +2452,73 @@ impl Banded {
     pub(crate) fn finish(self) -> (u32, u32, u32, RawPixelData) {
         let (w, h) = (self.width as u32, self.height as u32);
         let (w, h) = if self.orientation.swaps_dimensions() { (h, w) } else { (w, h) };
-        (w, h, self.enc.channels(), self.data)
+        (w, h, if self.own.is_some() { 3 } else { self.enc.channels() }, self.data)
     }
 }
 
 /// Where the rows of a band go in the oriented output.
 struct Place {
-    first: usize,
+    rows: std::ops::Range<usize>,
     width: usize,
     height: usize,
     orientation: Orientation,
     parallel: bool,
 }
 
+/// An output whose rows are written in parts, by several threads.
+struct Parts<T>(*mut T);
+// SAFETY: `Place::place` gives no two tasks the same part.
+unsafe impl<T: Send> Sync for Parts<T> {}
+
 impl Place {
-    fn place<T: Copy + Send, const N: usize>(&self, src: &[f32], out: &mut [T], enc: impl Encode<T, N>) {
+    fn place<T: Copy + Zero + Send, const N: usize, S: Default>(&self, make: &MakeRow<'_, S>, out: &mut [T], enc: impl Encode<T, N>) {
         use Orientation as O;
-        let (w, h, first, o) = (self.width, self.height, self.first, self.orientation);
-        let rows = src.len() / (w * 3);
-        let pixel = |x: usize, y: usize| -> [f32; 3] {
-            let p = &src[(y * w + x) * 3..][..3];
-            [p[0], p[1], p[2]]
-        };
-        // The band's rows read downwards in the output (rows) or leftwards (columns).
+        /// Rows a task makes, one after the other.
+        const ROWS: usize = 16;
+        let (w, h, o, first) = (self.width, self.height, self.orientation, self.rows.start);
+        assert!(out.len() == w * h * N && self.rows.end <= h);
+        let turned = o.swaps_dimensions();
+        // The image's rows read downwards in the output (rows) or leftwards (columns), and each of
+        // them backwards.
         let reversed = matches!(o, O::FlipV | O::Rotate180 | O::Rotate90 | O::Transverse);
-        if o.swaps_dimensions() {
-            // The band is a range of columns of the output; each output row is a source column.
-            let from = if reversed { h - first - rows } else { first };
-            par::for_each_row_chunk(out, h * N, 64, self.parallel, |top, chunk| {
-                for (i, line) in chunk.chunks_exact_mut(h * N).enumerate() {
-                    let oy = top + i;
-                    let sx = if matches!(o, O::Transverse | O::Rotate270) { w - 1 - oy } else { oy };
-                    for (k, px) in line[from * N..(from + rows) * N].chunks_exact_mut(N).enumerate() {
-                        let sy = if reversed { rows - 1 - k } else { k };
-                        px.copy_from_slice(&enc.px(pixel(sx, sy)));
+        let mirrored = matches!(o, O::FlipH | O::Rotate180 | O::Transverse | O::Rotate270);
+        let to = Parts(out.as_mut_ptr());
+        par::for_each_index(self.rows.len().div_ceil(ROWS), self.parallel, |t| {
+            let to = &to;
+            let (a, b) = (first + t * ROWS, (first + (t + 1) * ROWS).min(self.rows.end));
+            let mut own = S::default();
+            // The encoders take whole pixels.
+            let mut row = zeros::<[f32; 3]>(w);
+            let mut lines = if turned { zeros::<T>((b - a) * w * N) } else { Vec::new() };
+            for y in a..b {
+                make(y, row.as_flattened_mut(), &mut own);
+                if mirrored {
+                    row.reverse();
+                }
+                let line = if turned {
+                    &mut lines[(y - a) * w * N..][..w * N]
+                } else {
+                    let at = if reversed { h - 1 - y } else { y };
+                    // SAFETY: row `at` of the `h` there are, which only the task with row `y` writes.
+                    unsafe { std::slice::from_raw_parts_mut(to.0.add(at * w * N), w * N) }
+                };
+                enc.run(&row, line);
+            }
+            if turned {
+                // Row `y` is a column of the output, whose `w` rows have `h` pixels.
+                for x in 0..w {
+                    for y in a..b {
+                        let px = &lines[((y - a) * w + x) * N..][..N];
+                        let at = if reversed { h - 1 - y } else { y };
+                        // SAFETY: pixel `at` of row `x`, inside the output: only the task with row `y` writes it.
+                        unsafe { std::ptr::copy_nonoverlapping(px.as_ptr(), to.0.add((x * h + at) * N), N) };
                     }
                 }
-            });
-        } else {
-            let from = if reversed { h - first - rows } else { first };
-            let mirrored = matches!(o, O::FlipH | O::Rotate180);
-            par::for_each_row_chunk(
-                &mut out[from * w * N..(from + rows) * w * N],
-                w * N,
-                16,
-                self.parallel,
-                |top, chunk| {
-                    // The encoders take whole pixels.
-                    let mut row = zeros::<[f32; 3]>(w);
-                    for (i, line) in chunk.chunks_exact_mut(w * N).enumerate() {
-                        let sy = if reversed { rows - 1 - (top + i) } else { top + i };
-                        for (d, p) in row.iter_mut().zip(src[sy * w * 3..(sy + 1) * w * 3].chunks_exact(3)) {
-                            *d = [p[0], p[1], p[2]];
-                        }
-                        if mirrored {
-                            row.reverse();
-                        }
-                        enc.run(&row, line);
-                    }
-                },
-            );
-        }
+            }
+        });
     }
 }
+// DFV CHANGE (to here)
 
 /// Encode a developed image whose values are already display-encoded device values in
 /// `[0, 1]` (the output of a profile transform) to `enc` (`Rgba8` or `Srgb16` only).
@@ -2573,6 +2732,59 @@ mod tests {
                     let b = develop_rgba8(&img, &info, (3, 1), &p, true).unwrap();
                     assert_eq!((a.0, a.1), (b.0, b.1));
                     assert!(matches!(&a.3, RawPixelData::U8(v) if *v == b.2), "toned, orientation {o} {demosaic:?}");
+                }
+            }
+        }
+    }
+
+    /// DFV CHANGE: a caller's own rows get the pixels without the alpha, from the fused develop and
+    /// from bands of made rows, for every orientation, with a tone and without, with AVX2 and not.
+    #[test]
+    fn own_rows_have_the_pixels_without_alpha() {
+        use crate::own::OwnRows;
+        let tone = std::sync::Arc::new(crate::tone::ToneMap::new(0.3, &ColorSpace::Srgb.matrix_from_srgb()));
+        for (img, info) in test_images() {
+            for v in 1..=8u32 {
+                for tone in [None, Some(tone.clone())] {
+                    let mut p = DevelopParams::new(&info, Demosaic::Bilinear, Rect::new(2, 2, img.width - 5, img.height - 3));
+                    (p.orientation, p.tone) = (Orientation::from_exif(v), tone);
+                    let (w, h, c, want) = develop_encoded(&img, &info, (0, 0), &p, RgbEncoding::Rgba8, false).unwrap();
+                    let RawPixelData::U8(want) = want else { unreachable!() };
+                    let want: Vec<u8> = want.chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+                    let mut got = vec![0u8; want.len()];
+                    // SAFETY: `got` is looked at once the develop has ended.
+                    p.own = Some(std::sync::Arc::new(unsafe { OwnRows::new(&mut got) }));
+                    let made = develop_encoded(&img, &info, (0, 0), &p, RgbEncoding::Rgba8, true).unwrap();
+                    assert_eq!((made.0, made.1, made.2, made.3.byte_len(), c), (w, h, 3, 0, 4));
+                    assert!(got == want, "orientation {v}");
+                    // Once: a second develop has its own.
+                    let again = develop_encoded(&img, &info, (0, 0), &p, RgbEncoding::Rgba8, true).unwrap();
+                    assert_eq!((again.2, again.3.byte_len()), (4, want.len() / 3 * 4));
+
+                    let d = develop(&img, &info, (0, 0), &DevelopParams { own: None, ..p.clone() }, false).unwrap();
+                    let (dw, dh) = (d.width as usize, d.height as usize);
+                    let make = |y: usize, row: &mut [f32], n: &mut usize| {
+                        *n += 1;
+                        assert!(*n <= 16);
+                        row.copy_from_slice(&d.rgb[y * dw * 3..][..dw * 3]);
+                    };
+                    let mut in_bands = vec![0u8; want.len()];
+                    // SAFETY: as above.
+                    let own = unsafe { OwnRows::new(&mut in_bands) };
+                    for own in [Some(&own), None] {
+                        let mut out = Banded::new(dw, dh, RgbEncoding::Rgba8, p.orientation, own).unwrap();
+                        for y in (0..dh).step_by(21) {
+                            out.put(y..(y + 21).min(dh), &p.curve, p.tone.as_deref(), true, &make);
+                        }
+                        let (bw, bh, c, px) = out.finish();
+                        let RawPixelData::U8(px) = px else { unreachable!() };
+                        assert_eq!((bw, bh), (w, h));
+                        match own {
+                            Some(_) => assert!(c == 3 && px.is_empty()),
+                            None => assert!(c == 4 && px.chunks(4).zip(want.chunks(3)).all(|(a, b)| a[..3] == *b && a[3] == 255)),
+                        }
+                    }
+                    assert!(in_bands == want, "orientation {v}: bands");
                 }
             }
         }
@@ -2815,7 +3027,7 @@ mod tests {
     }
 
     /// Reference: develop to f32, then encode each pixel with `enc` and orient like `to_rgba8`.
-    fn reference<T: Copy + Default + Send, const N: usize>(
+    fn reference<T: Zero + Send, const N: usize>(
         img: &RawImage,
         info: &FrameInfo,
         p: &DevelopParams,

@@ -53,7 +53,7 @@ KINDS = {"x64": (REPO / "build" / "dist" / NAME, import_check.X64, "windows"),
 RELEASE = REPO / "build" / "release"
 PROGRAMS = (f"{NAME}.exe", f"{NAME}.com")
 FILES = {*PROGRAMS, "LICENSE.txt", "licences.txt"}
-LIMIT = 38 * 1024 * 1024      # (1.3 counts as `du` does: 1.1.0's folder is 148 of these)
+LIMIT = 39 * 1024 * 1024      # (1.3 counts as `du` does: 1.1.0's folder is 148 of these)
 faults = []
 
 

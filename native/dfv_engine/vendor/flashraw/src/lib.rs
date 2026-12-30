@@ -122,6 +122,7 @@ pub mod lens;
 pub mod gpu;
 mod opcodes;
 mod options;
+pub mod own;
 mod room;
 pub use room::NoRoom;
 // Host-side develop kernels, shared with the GPU crate's equivalence tests. Not part
@@ -133,6 +134,7 @@ pub mod process;
 mod source;
 mod stagger;
 mod tone;
+mod vectors; // DFV CHANGE
 
 pub use bands::Bands;
 pub use color::ColorSpace;
@@ -885,6 +887,7 @@ impl<'a> FlashRaw<'a> {
                     params.orientation = Orientation::Normal;
                     params.held = opts.held.clone();
                 }
+                params.own = opts.own.clone().filter(|_| enc == process::RgbEncoding::Rgba8);
                 if opts.chromatic_aberration {
                     ca::correct_image(img.to_mut(), &frame_info_for_post, origin);
                 }

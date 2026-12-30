@@ -10,6 +10,7 @@ use super::{LensCrop, LensReport, Plan, PlanStep};
 use crate::process::{self, DevelopParams, Developed, RgbEncoding};
 use crate::{Demosaic, RawPixelData, opcodes};
 use flashraw_core::{FrameInfo, Limits, RawImage, Rect, Result, par};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// `img` is the whole sensor buffer and `params.crop` the output area without correction.
 /// Returns `(width, height, channels, pixels, report)`.
@@ -115,29 +116,26 @@ pub(crate) fn develop(
                 developed
             };
             let mut camera_rows = Window::new(width, height, step);
-            let mut out = process::Banded::new(area.width, area.height, enc, params.orientation)?;
+            // DFV CHANGE (from here): each row is encoded as soon as it is made (`process::Banded`).
+            let mut out = process::Banded::new(area.width, area.height, enc, params.orientation, params.own.as_deref())?;
             let rows = stream::band_rows();
-            // DFV CHANGE: as in `Window::cover`, zeros from the system.
-            let zeros = vec![0.0; rows.min(area.height) * area.width * 3];
-            let mut band = Developed { width: area.width as u32, height: 0, rgb: zeros };
             for j0 in (0..area.height).step_by(rows) {
                 let j1 = (j0 + rows).min(area.height);
                 let (lo, hi) = stream.source_rows(&camera_rows, j0, j1);
                 camera_rows.cover(lo, hi, &mut develop)?;
-                band.height = (j1 - j0) as u32;
-                band.rgb.resize((j1 - j0) * area.width * 3, 0.0);
-                report.invalid_pixels += stream.render(&camera_rows, j0, &mut band.rgb, parallel, &finish);
-                if let Some(g) = params.gain.as_deref() {
-                    par::for_each_row_chunk(&mut band.rgb, area.width * 3, 8, parallel, |first, chunk| {
-                        for (i, line) in chunk.chunks_exact_mut(area.width * 3).enumerate() {
-                            g.apply(j0 + first + i, 0, line);
-                        }
-                    });
-                }
-                out.put(j0, &mut band, &params.curve, params.tone.as_deref(), parallel);
+                let outside = AtomicU64::new(0);
+                let make = |j: usize, row: &mut [f32], room: &mut stream::RowRoom| {
+                    outside.fetch_add(stream.render_row(&camera_rows, j, row, room, &finish), Ordering::Relaxed);
+                    if let Some(g) = params.gain.as_deref() {
+                        g.apply(j, 0, row);
+                    }
+                };
+                out.put(j0..j1, &params.curve, params.tone.as_deref(), parallel, &make);
+                report.invalid_pixels += outside.into_inner();
                 // A cancelled decode stops here rather than after the last band.
                 flashraw_core::cancel::check()?;
             }
+            // DFV CHANGE (to here)
             out.finish()
         }
         None => {

@@ -9,6 +9,7 @@ pub mod parallel;
 pub mod progressive;
 pub mod rare;
 pub mod segments;
+pub(crate) mod spread;
 mod tail;
 pub mod turbo;
 pub mod two_stage;

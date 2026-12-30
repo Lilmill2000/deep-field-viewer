@@ -11,6 +11,7 @@ use super::engine::{Area, Finish, Gain, GainTable, MINIFICATION, Post, SamplingG
 use super::kernel;
 use crate::Result;
 use flashraw_core::par;
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Output rows of one band: a strip of the demosaic ([`crate::process`], 64 rows) for every
@@ -124,6 +125,28 @@ impl Window {
             }
             sum
         }
+    }
+
+    /// DFV CHANGE: the first row held, and the rows.
+    pub(super) fn held(&self) -> (usize, &[f32]) {
+        (self.first, &self.data[..self.rows * 3 * self.width])
+    }
+
+    /// DFV CHANGE: one sample of channel `c` by the bicubic weights in lane `k` of `w`, four
+    /// along the row and four down.
+    #[inline(always)]
+    pub(super) fn sample_4x4<const L: usize>(&self, c: usize, (x0, y0): (isize, isize), w: &[[f32; L]; 8], k: usize) -> f32 {
+        self.sample::<4>(c, &Taps { x0, y0, wx: std::array::from_fn(|i| w[i][k]), wy: std::array::from_fn(|i| w[4 + i][k]) })
+    }
+
+    /// DFV CHANGE: one sample of channel `c` at an image position by the bicubic filter, its
+    /// weights as [`Run::fill`] has them.
+    pub(super) fn bicubic(&self, c: usize, [x, y]: [f32; 2]) -> f32 {
+        let (x, y) = (x.clamp(-4.0, self.width as f32 + 4.0), y.clamp(-4.0, self.height as f32 + 4.0));
+        let (bx, by) = (floor(x), floor(y));
+        let w = |f: f32| -> [f32; 4] { std::array::from_fn(|i| ((A[i] * f + B[i]) * f + C[i]) * f + D[i]) };
+        let (wx, wy) = (w(x - bx as f32), w(y - by as f32));
+        self.sample(c, &Taps::<4> { x0: bx as isize - 1, y0: by as isize - 1, wx, wy })
     }
 
     #[inline(always)]
@@ -420,6 +443,15 @@ mod wide {
 /// and the black pixels.
 type Scratch<'a> = (&'a mut [Vec<[f32; 2]>; 3], &'a mut Vec<[f32; 3]>, &'a mut Vec<usize>);
 
+/// DFV CHANGE: the room of that, for the rows of one task.
+#[derive(Default)]
+pub(crate) struct RowRoom {
+    nodes: [Vec<[f32; 2]>; 3],
+    held: Vec<[f32; 3]>,
+    black: Vec<usize>,
+    planes: [Vec<f32>; 3],
+}
+
 /// What the bands of one correction share.
 pub(crate) struct Stream<'a> {
     pub grid: Option<&'a SamplingGrid>,
@@ -432,6 +464,8 @@ pub(crate) struct Stream<'a> {
     pub post: Option<&'a Post<'a>>,
     /// Without aberration the three channels share their positions.
     shared: bool,
+    /// DFV CHANGE: the pixels are only moved, as `super::usual` does.
+    usual: bool,
 }
 
 impl<'a> Stream<'a> {
@@ -445,6 +479,12 @@ impl<'a> Stream<'a> {
         post: Option<&'a Post<'a>>,
     ) -> Self {
         let shared = grid.is_none_or(|g| g.positions[0] == g.positions[1] && g.positions[2] == g.positions[1]);
+        let usual = resampling == Resampling::Bicubic
+            && source_gains.is_empty()
+            && destination_gains.is_empty()
+            && post.is_none()
+            && area.step == 1.0
+            && grid.is_some_and(|g| g.never_minifies(1.0));
         Stream {
             grid,
             area,
@@ -454,6 +494,7 @@ impl<'a> Stream<'a> {
             black_outside,
             post,
             shared,
+            usual,
         }
     }
 
@@ -491,50 +532,67 @@ impl<'a> Stream<'a> {
 
     /// Fill `out` (`area.width` pixels per row, rows `j0..`) with `finish(corrected,
     /// measured)`. Returns the number of pixels the source does not cover.
+    #[cfg(test)]
     pub fn render<F>(&self, win: &Window, j0: usize, out: &mut [f32], parallel: bool, finish: &F) -> u64
     where
         F: Finish,
     {
-        match self.resampling {
-            Resampling::Bilinear => self.render_taps::<2, F>(win, j0, out, parallel, finish),
-            Resampling::Bicubic => self.render_taps::<4, F>(win, j0, out, parallel, finish),
-            Resampling::Lanczos3 => self.render_taps::<6, F>(win, j0, out, parallel, finish),
-        }
+        let outside = AtomicU64::new(0);
+        par::for_each_row_chunk(out, self.area.width * 3, 4, parallel, |first, chunk| {
+            let mut room = RowRoom::default();
+            for (j, row) in chunk.chunks_exact_mut(self.area.width * 3).enumerate() {
+                outside.fetch_add(self.render_row(win, j0 + first + j, row, &mut room, finish), Ordering::Relaxed);
+            }
+        });
+        outside.into_inner()
     }
 
-    fn render_taps<const N: usize, F>(
-        &self,
-        win: &Window,
-        j0: usize,
-        out: &mut [f32],
-        parallel: bool,
-        finish: &F,
-    ) -> u64
+    /// DFV CHANGE: one row of that, row `j` of the area, for who has one at a time.
+    pub fn render_row<F>(&self, win: &Window, j: usize, row: &mut [f32], room: &mut RowRoom, finish: &F) -> u64
     where
         F: Finish,
     {
-        let area = self.area;
-        let outside = AtomicU64::new(0);
-        par::for_each_row_chunk(out, area.width * 3, 4, parallel, |first, chunk| {
-            let mut nodes: [Vec<[f32; 2]>; 3] = Default::default();
-            // Each pixel of the row as measured, and the black ones (with steps after the sampling).
-            let mut held: Vec<[f32; 3]> = Vec::new();
-            let mut black: Vec<usize> = Vec::new();
-            let mut missed = 0;
-            for (j, row) in chunk.chunks_exact_mut(area.width * 3).enumerate() {
-                #[cfg(target_arch = "x86_64")]
-                if std::arch::is_x86_feature_detected!("avx2") {
-                    // SAFETY: the CPU supports AVX2 (checked above).
-                    missed += unsafe {
-                        self.row_avx2::<N, F>(win, j0 + first + j, row, (&mut nodes, &mut held, &mut black), finish)
-                    };
-                    continue;
-                }
-                missed += self.row::<N, F, false>(win, j0 + first + j, row, (&mut nodes, &mut held, &mut black), finish);
+        match self.resampling {
+            Resampling::Bilinear => self.row_taps::<2, F>(win, j, row, room, finish),
+            Resampling::Bicubic => self.row_taps::<4, F>(win, j, row, room, finish),
+            Resampling::Lanczos3 => self.row_taps::<6, F>(win, j, row, room, finish),
+        }
+    }
+
+    fn row_taps<const N: usize, F>(&self, win: &Window, j: usize, row: &mut [f32], room: &mut RowRoom, finish: &F) -> u64
+    where
+        F: Finish,
+    {
+        let RowRoom { nodes, held, black, planes } = room;
+        if let Some(g) = self.grid.filter(|_| self.usual && win.width >= 16) {
+            let width = self.area.width;
+            self.nodes_at(g, j as f32, nodes);
+            for p in planes.iter_mut().filter(|p| p.is_empty()) {
+                *p = crate::room::zeros(width + super::usual::PAST);
             }
-            outside.fetch_add(missed, Ordering::Relaxed);
-        });
-        outside.into_inner()
+            black.clear();
+            let line = super::usual::Line { nodes, shared: self.shared, cell: g.cell as usize };
+            super::usual::row(win, &line, width, planes, black);
+            black.sort_unstable();
+            black.dedup();
+            if self.black_outside {
+                for p in planes.iter_mut() {
+                    black.iter().for_each(|&i| p[i] = 0.0);
+                }
+            }
+            let [r, g, b] = &planes;
+            for (((px, r), g), b) in row.chunks_exact_mut(3).zip(&r[..width]).zip(&g[..width]).zip(&b[..width]) {
+                (px[0], px[1], px[2]) = (*r, *g, *b);
+            }
+            finish.moved(row);
+            return black.len() as u64;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if crate::own::wide() {
+            // SAFETY: the CPU supports AVX2 (checked above).
+            return unsafe { self.row_avx2::<N, F>(win, j, row, (nodes, held, black), finish) };
+        }
+        self.row::<N, F, false>(win, j, row, (nodes, held, black), finish)
     }
 
     /// [`Stream::row`] compiled for AVX2: the same operations on wider vectors.
@@ -552,6 +610,20 @@ impl<'a> Stream<'a> {
         F: Finish,
     {
         self.row::<N, F, true>(win, j, row, scratch, finish)
+    }
+
+    /// The grid's nodes interpolated to row `y`.
+    #[inline(always)]
+    fn nodes_at(&self, g: &SamplingGrid, y: f32, nodes: &mut [Vec<[f32; 2]>; 3]) {
+        let (columns, cell) = (g.columns as usize, g.cell as f32);
+        let v = y / cell;
+        let line = (v as usize).min(g.rows as usize - 2);
+        let f = v - line as f32;
+        for (c, out) in nodes.iter_mut().enumerate() {
+            let (above, below) = g.positions[c][line * columns..][..2 * columns].split_at(columns);
+            out.clear();
+            out.extend(above.iter().zip(below).map(|(a, b)| [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]));
+        }
     }
 
     /// One output row. `nodes` is scratch space for the grid's nodes interpolated to it.
@@ -574,15 +646,7 @@ impl<'a> Stream<'a> {
         let (wmax, hmax) = (win.width as f32 - 0.5, win.height as f32 - 0.5);
         let y = j as f32;
         if let Some(g) = self.grid {
-            let (columns, cell) = (g.columns as usize, g.cell as f32);
-            let v = y / cell;
-            let line = (v as usize).min(g.rows as usize - 2);
-            let f = v - line as f32;
-            for (c, out) in nodes.iter_mut().enumerate() {
-                let (above, below) = g.positions[c][line * columns..][..2 * columns].split_at(columns);
-                out.clear();
-                out.extend(above.iter().zip(below).map(|(a, b)| [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]));
-            }
+            self.nodes_at(g, y, nodes);
         }
         let mut missed = 0;
         let channels = if self.shared { 1 } else { 3 };
@@ -819,6 +883,54 @@ mod tests {
             }
         }
         assert!((400..3600).contains(&together), "{together}");
+    }
+
+    /// DFV CHANGE: rows of the usual correction have the bits a run at a time gives, in the middle
+    /// and at the edges, drawn in and out and turned, with and without AVX2.
+    #[test]
+    fn usual_rows_have_the_bits_of_runs() {
+        let (w, h) = (330usize, 240usize);
+        let mut win = Window::new(w, h, 1.0);
+        win.cover(0, h, &mut |_: usize, _: usize, out: &mut [f32]| {
+            for (i, v) in out.iter_mut().enumerate() {
+                *v = ((i as u32).wrapping_mul(2_654_435_761) >> 7) as f32 / 3.0e7 - 0.1;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let area = Area { x: 0.0, y: 0.0, width: w - 3, height: h, step: 1.0 };
+        for (n, model) in [
+            warp([1.0; 3], -0.02),
+            warp([1.002, 1.0, 0.997], 0.03),
+            warp([1.08, 1.083, 1.08], 0.0),
+            warp([0.9; 3], 0.05),
+        ]
+        .iter()
+        .enumerate()
+        {
+            for (cell, black, turn) in [(16, false, 0.0), (8, true, 0.04), (4, false, -0.1)] {
+                let mut grid = SamplingGrid::new(Some(model), area, 1.0, 1.0, cell, false);
+                for p in grid.positions.iter_mut().flatten() {
+                    *p = [p[0] + turn * p[1], p[1] - turn * p[0]];
+                }
+                let mut stream = Stream::new(Some(&grid), area, &[], &[], Resampling::Bicubic, black, None);
+                assert!(stream.usual);
+                let mut rows = |usual: bool, j: usize| {
+                    stream.usual = usual;
+                    let mut row = vec![0f32; area.width * 3];
+                    let missed = stream.render_row(&win, j, &mut row, &mut RowRoom::default(), &|a: [f32; 3], b: [f32; 3]| {
+                        [a[0], b[1], a[2]]
+                    });
+                    (missed, row.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
+                };
+                for j in 0..h {
+                    let (want, got) = (rows(false, j), rows(true, j));
+                    assert_eq!(want.0, got.0, "{n} {cell}: row {j}");
+                    let bad = want.1.iter().zip(&got.1).position(|(a, b)| a != b && (a | b) & !(1 << 31) != 0);
+                    assert_eq!(bad, None, "{n} {cell}: row {j}");
+                }
+            }
+        }
     }
 
     /// The streamed renderer against the whole-image reference, with and without aberration,

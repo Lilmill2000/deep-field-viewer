@@ -8,13 +8,26 @@ use super::dct::ZIGZAG;
 /// below. Size 0: the symbol has no code.
 pub struct Codes {
     of: [u32; 256],
+    /// A symbol of AC with the raw bits that follow it, for up to 15 zeros and then a
+    /// coefficient from -63 to 63 (`place`): the bits of both from bit 8 on, at most 22, and
+    /// how many below. 0: no code. So nearly every coefficient is one look here.
+    near: [u32; 16 * NEAR],
+}
+
+const NEAR: usize = 128;
+
+/// Where in `Codes::near` the coefficient `v` after `run` zeros is; None if it is not.
+#[inline(always)]
+fn place(run: u32, v: i32) -> Option<usize> {
+    let v = (v + 63) as u32;
+    (run < 16 && v < NEAR as u32 - 1).then_some((run * NEAR as u32 + v) as usize)
 }
 
 impl Codes {
     /// From a table as DHT stores it: 16 counts, then the symbols (272 bytes
     /// in all). None if the counts do not describe a prefix code.
     pub fn new(table: &[u8]) -> Option<Codes> {
-        let mut c = Codes { of: [0; 256] };
+        let mut c = Codes { of: [0; 256], near: [0; 16 * NEAR] };
         let (mut code, mut k) = (0u32, 0usize);
         for len in 1..=16u32 {
             for _ in 0..table[len as usize - 1] {
@@ -23,6 +36,14 @@ impl Codes {
                 }
                 let symbol = table[16 + k] as usize;
                 c.of[symbol] = code << 8 | len;
+                let (run, nbits) = (symbol as u32 >> 4, symbol as u32 & 15);
+                if (1..=6).contains(&nbits) {
+                    // (Those below 0 are written as their bits turned over.)
+                    for bits in 0..1i32 << nbits {
+                        let v = if bits >> (nbits - 1) != 0 { bits } else { bits + 1 - (1 << nbits) };
+                        c.near[place(run, v).expect("it is near")] = (code << nbits | bits as u32) << 8 | (len + nbits);
+                    }
+                }
                 code += 1;
                 k += 1;
             }
@@ -48,6 +69,31 @@ pub trait Sink {
     /// Its next symbol, from table `t` (0 DC luma, 1 AC luma, 2 DC chroma, 3 AC chroma),
     /// followed by `nbits` raw bits: at most 15, and the low four bits of `symbol`.
     fn symbol(&mut self, block: &mut Self::Block, t: usize, symbol: usize, bits: u32, nbits: u32);
+    /// The coefficients of a block after the first, with table `t`: `mask` says which aren't
+    /// zero, in zigzag order (bit 0 is not set).
+    #[inline(always)]
+    fn others<const LZCNT: bool>(&mut self, block: &mut Self::Block, t: usize, coef: &[i16; 64], mut mask: u64) {
+        let mut at = 1u32; // the next coefficient to code
+        while mask != 0 {
+            let k = mask.trailing_zeros();
+            mask &= mask - 1;
+            self.coefficient::<LZCNT>(block, t, k - at, coef[ZIGZAG[k as usize & 63]] as i32);
+            at = k + 1;
+        }
+        if at < 64 {
+            self.symbol(block, t, 0x00, 0, 0);
+        }
+    }
+    /// One of them, after `run` zeros.
+    #[inline(always)]
+    fn coefficient<const LZCNT: bool>(&mut self, block: &mut Self::Block, t: usize, mut run: u32, v: i32) {
+        while run > 15 {
+            self.symbol(block, t, 0xF0, 0, 0);
+            run -= 16;
+        }
+        let (nbits, bits) = magnitude::<LZCNT>(v);
+        self.symbol(block, t, (((run << 4) | nbits) & 255) as usize, bits, nbits);
+    }
     fn end(&mut self, block: Self::Block);
     fn restart(&mut self, number: u32);
     fn finish(&mut self);
@@ -109,9 +155,27 @@ impl Bits {
     /// `waiting` must be writable for eight bytes behind the `held` ones.
     #[inline(always)]
     unsafe fn put(&mut self, waiting: *mut u8, code: u64, size: u32) {
-        debug_assert!(size <= 32 && self.bits < 8 && self.held + 8 <= WAITING);
+        debug_assert!(size <= 32 && self.bits < 8);
         self.acc = (self.acc << size) | code;
         self.bits += size;
+        self.store(waiting);
+    }
+
+    /// Append one of `Codes::near`, to be stored next.
+    #[inline(always)]
+    fn add(&mut self, of: u32) {
+        self.missing |= (of == 0) as u32;
+        self.acc = (self.acc << (of & 255)) | (of >> 8) as u64;
+        self.bits += of & 255;
+    }
+
+    /// Store what was appended.
+    ///
+    /// # Safety
+    /// As `put`.
+    #[inline(always)]
+    unsafe fn store(&mut self, waiting: *mut u8) {
+        debug_assert!(self.bits < 40 && self.held + 8 <= WAITING);
         // (With no bits at all what is stored is of no use, and doesn't count.)
         let bytes = self.acc.wrapping_shl(64 - self.bits).to_be_bytes();
         (waiting.add(self.held) as *mut [u8; 8]).write_unaligned(bytes);
@@ -205,6 +269,29 @@ impl Sink for Writer<'_> {
         // SAFETY: a block takes less than half of `waiting`, and `room` saw to it that
         // the other half is free (see the struct's note).
         unsafe { block.symbol(self.waiting.as_mut_ptr(), &self.codes[t], symbol, bits, nbits) }
+    }
+    #[inline(always)]
+    fn others<const LZCNT: bool>(&mut self, block: &mut Bits, t: usize, coef: &[i16; 64], mut mask: u64) {
+        let near = &self.codes[t].near;
+        let waiting = self.waiting.as_mut_ptr();
+        let mut at = 1u32;
+        while mask != 0 {
+            let k = mask.trailing_zeros();
+            mask &= mask - 1;
+            let (run, v) = (k - at, coef[ZIGZAG[k as usize & 63]] as i32);
+            at = k + 1;
+            match place(run, v) {
+                // SAFETY: as in `symbol`, which this stands for.
+                Some(place) => unsafe {
+                    block.add(near[place]);
+                    block.store(waiting);
+                },
+                None => self.coefficient::<LZCNT>(block, t, run, v),
+            }
+        }
+        if at < 64 {
+            self.symbol(block, t, 0x00, 0, 0);
+        }
     }
     #[inline(always)]
     fn end(&mut self, block: Bits) {
@@ -388,14 +475,15 @@ pub fn write_kept(sink: &mut Writer, kept: &[u16], mut marker: u32) -> bool {
     true
 }
 
-/// Where each bit of a mask in natural order goes in zigzag order, four at a time.
-static ZIGZAG_BITS: [[u64; 16]; 16] = {
-    let mut t = [[0u64; 16]; 16];
+/// Where each bit of a mask in natural order goes in zigzag order, eight at a time (a row of
+/// the block; of the lower ones most have nothing, so little of this is ever read).
+static ZIGZAG_BITS: [[u64; 256]; 8] = {
+    let mut t = [[0u64; 256]; 8];
     let mut k = 0;
     while k < 64 {
-        let (at, bit) = (ZIGZAG[k] / 4, ZIGZAG[k] % 4);
+        let (at, bit) = (ZIGZAG[k] / 8, ZIGZAG[k] % 8);
         let mut v = 0;
-        while v < 16 {
+        while v < 256 {
             if v >> bit & 1 != 0 {
                 t[at][v] |= 1 << k;
             }
@@ -411,15 +499,40 @@ static ZIGZAG_BITS: [[u64; 16]; 16] = {
 fn in_zigzag(used: u64) -> u64 {
     let mut out = 0;
     for (i, of) in ZIGZAG_BITS.iter().enumerate() {
-        out |= of[(used >> (4 * i)) as usize & 15];
+        out |= of[(used >> (8 * i)) as usize & 255];
     }
     out
 }
 
+/// `magnitude` of -128 to 127, by the low eight bits: how many bits, and from bit 8 on those.
+static SMALL: [u16; 256] = {
+    let mut t = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        let (nbits, bits) = magnitude_of(i as u8 as i8 as i32);
+        t[i] = (bits << 8 | nbits) as u16;
+        i += 1;
+    }
+    t
+};
+
 /// How many bits `v` takes, and those bits (JPEG's way of writing a number).
 /// `v` is within -65535..=65535, so at most 16 bits.
+///
+/// Nearly all are small. To find the highest bit takes a processor without `lzcnt`
+/// longer than to look them up, some of them several times as long; `LZCNT` says
+/// that the code is built for one that has it.
 #[inline(always)]
-fn magnitude(v: i32) -> (u32, u32) {
+fn magnitude<const LZCNT: bool>(v: i32) -> (u32, u32) {
+    if LZCNT || (v + 128) as u32 > 255 {
+        return magnitude_of(v);
+    }
+    let of = SMALL[(v & 255) as usize] as u32;
+    (of & 255, of >> 8)
+}
+
+#[inline(always)]
+const fn magnitude_of(v: i32) -> (u32, u32) {
     let nbits = 32 - v.unsigned_abs().leading_zeros();
     let bits = (if v < 0 { v - 1 } else { v }) as u32 & ((1u32 << nbits) - 1);
     (nbits, bits)
@@ -428,32 +541,16 @@ fn magnitude(v: i32) -> (u32, u32) {
 /// Entropy-code one block (natural order; the bits of `used` say which of its
 /// coefficients aren't zero) with tables `t` (DC) and `t + 1` (AC).
 #[inline(always)]
-pub fn code_block<S: Sink>(sink: &mut S, coef: &[i16; 64], used: u64, last_dc: &mut i32, t: usize) {
+pub fn code_block<S: Sink, const LZCNT: bool>(sink: &mut S, coef: &[i16; 64], used: u64, last_dc: &mut i32, t: usize) {
     let mut block = sink.begin(t);
     let dc = coef[0] as i32;
     // Real pictures stay within 11 bits here; the limit only keeps the
     // promise to the sink (15 raw bits at most) whatever the numbers.
-    let (nbits, bits) = magnitude((dc - *last_dc).clamp(-32767, 32767));
+    let (nbits, bits) = magnitude::<LZCNT>((dc - *last_dc).clamp(-32767, 32767));
     *last_dc = dc;
     sink.symbol(&mut block, t, nbits as usize, bits, nbits);
 
-    let mut mask = in_zigzag(used) & !1;
-    let mut at = 1u32; // the next coefficient to code
-    while mask != 0 {
-        let k = mask.trailing_zeros();
-        mask &= mask - 1;
-        let mut run = k - at;
-        while run > 15 {
-            sink.symbol(&mut block, t + 1, 0xF0, 0, 0);
-            run -= 16;
-        }
-        let (nbits, bits) = magnitude(coef[ZIGZAG[k as usize & 63]] as i32);
-        sink.symbol(&mut block, t + 1, (((run << 4) | nbits) & 255) as usize, bits, nbits);
-        at = k + 1;
-    }
-    if at < 64 {
-        sink.symbol(&mut block, t + 1, 0x00, 0, 0);
-    }
+    sink.others::<LZCNT>(&mut block, t + 1, coef, in_zigzag(used) & !1);
     sink.end(block);
 }
 

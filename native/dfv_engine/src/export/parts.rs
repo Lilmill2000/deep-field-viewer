@@ -316,6 +316,10 @@ impl<'a> Parts<'a> {
 }
 
 impl Source for Parts<'_> {
+    fn made_anew(&self) -> bool {
+        true
+    }
+
     fn width(&self) -> u32 {
         self.crop.2
     }

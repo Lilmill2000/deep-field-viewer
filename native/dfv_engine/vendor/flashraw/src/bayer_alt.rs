@@ -87,7 +87,7 @@ impl Plan {
         out: &mut [[f32; 3]],
     ) {
         #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if crate::own::wide() {
             // SAFETY: the CPU supports AVX2 (checked above). Compiled without FMA, so the
             // results equal the baseline build's bit for bit.
             return unsafe { self.develop_avx2(w, rows, cols, wb, fetch, out) };

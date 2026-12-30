@@ -19,6 +19,10 @@
 //!   thrown away: the `.part` file is written again from the finished frame;
 //! - `replace` comes only after the load has ended, so the source file is
 //!   let go by then (§4.7).
+//!
+//! A level crop that is made smaller goes the same way, for every format: its
+//! rows are made as those of the picture come (`shrunk`, P6-R5z), and a writer
+//! that isn't one of these has them when they are all there.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -27,11 +31,13 @@ use std::time::{Duration, Instant};
 
 use dfv_core::api::CoreError;
 
-use super::geometry::{axis_crop_pixels, is_level, View};
+use super::geometry::{axis_crop_pixels, is_level, resized_plan, View};
 use super::jpeg::Stop;
+use super::made::Whole;
 use super::progress::Stage;
+use super::shrunk::Smaller;
 use super::tiff::Shape;
-use super::{cancelled, loading_share, ms_since, refusal, steps, target, wait_for_load, Job, Loading, Refusal, Request, Road, Saved};
+use super::{cancelled, loading_share, ms_since, refusal, steps, target, wait_for_load, Job, Loading, Refusal, Request, Road, Saved, Steps};
 use crate::budget::ram_for_an_open;
 use crate::error::Error;
 use crate::png::png_decode_work;
@@ -77,6 +83,10 @@ pub(super) trait Source: Sync {
     // For rows that are read from the file as they are asked for (`parts`).
     // From elsewhere they are there already, once `ready`.
 
+    /// Whether each row is decoded again whenever it is asked for.
+    fn made_anew(&self) -> bool {
+        false
+    }
     /// Each of `reads` is about to be read once, by a task of its own that asks
     /// for it with `need`, and says `read` when it is done with it.
     fn pass(&self, _reads: &mut dyn Iterator<Item = (u32, u32)>) {}
@@ -154,6 +164,10 @@ impl<'a> Follower<'a> {
     /// Whether what was taken is still good: no road has started again since.
     pub(super) fn kept(&self) -> bool {
         !self.taken.load(Ordering::Acquire) || self.status.resets() == self.resets.load(Ordering::Acquire)
+    }
+
+    pub(super) fn cancel(&self) -> &AtomicI32 {
+        self.cancel
     }
 
     pub(super) fn waited(&self) -> Duration {
@@ -250,9 +264,10 @@ pub(super) fn try_follow(
 ) -> Option<Result<Saved, Refusal>> {
     let h = store.header();
     let status = store.status();
+    let follows = matches!(req.fmt.key, "jpeg" | "tiff" | "jxl" | "webp" | "avif");
     if !req.overlap
         || h.turn != 1
-        || !matches!(req.fmt.key, "jpeg" | "tiff" | "jxl" | "webp" | "avif")
+        || !(follows || req.out_size.is_some())
         || req.dump_pixels.is_some()
         || (frame.width(), frame.height()) != (h.width, h.height)
     {
@@ -275,12 +290,26 @@ pub(super) fn try_follow(
     // (WebP's encoder has the rows of a picture with loss as they land, so it
     // holds all it takes while the load holds its own. The others' memory comes
     // after that, or is small beside it: PHASE6_DESIGN 9.5, note of N4.)
-    let both = if req.fmt.key == "webp" { loading_holds(store) as f64 } else { 0.0 };
-    if (crop.2, crop.3) != (s.out_w, s.out_h) || s.working + both > s.room() {
+    let own = (crop.2, crop.3) == (s.out_w, s.out_h);
+    let both = if req.fmt.key == "webp" || !own { loading_holds(store) as f64 } else { 0.0 };
+    let small = if own { 0.0 } else { s.raw as f64 };
+    if !(follows || !own) || s.working + small + both > s.room() {
         return None;
     }
-    Some(Job::new(store, req, out, &s, cancel).and_then(|job| follow(store, frame, job, crop)))
+    let smaller = if own {
+        None
+    } else {
+        // (On one thread, or once they are all there, its rows are made as well all at once.)
+        let plan = resized_plan(crop.2, crop.3, s.out_w, s.out_h, req.linear);
+        let large = h.width as u64 * h.height as u64 >= LARGE;
+        let call = plan.resize.filter(|_| plan.affine.is_none() && req.threads > 1 && large && !status.done())?;
+        Some(Smaller::new(&call)?)
+    };
+    Some(Job::new(store, req, out, &s, cancel).and_then(|job| follow(store, frame, job, &s, crop, smaller, follows)))
 }
+
+/// Pixels of a picture that is worth a thread of its own to follow it.
+const LARGE: u64 = 2 << 20;
 
 /// What the load holds besides the frame while it runs, about.
 fn loading_holds(store: &Store) -> u64 {
@@ -293,9 +322,17 @@ fn loading_holds(store: &Store) -> u64 {
     }
 }
 
-/// Encode the crop as its rows land, then put it in place once the load has
-/// ended well (§6 step 3).
-fn follow(store: &Store, frame: &Frame, mut job: Job, crop: (u32, u32, u32, u32)) -> Result<Saved, Refusal> {
+/// Encode the crop as its rows land, or what is made `smaller` of it, then put it in
+/// place once the load has ended well (§6 step 3). `follows`: the writer takes rows as they come.
+fn follow(
+    store: &Store,
+    frame: &Frame,
+    mut job: Job,
+    s: &Steps,
+    crop: (u32, u32, u32, u32),
+    mut smaller: Option<Smaller>,
+    follows: bool,
+) -> Result<Saved, Refusal> {
     let (req, cancel) = (job.req, job.cancel);
     let all = Stage::all(req.progress.as_deref());
     let alone = req.part.is_none() && store.header().kind != Kind::JpegXl;
@@ -305,7 +342,24 @@ fn follow(store: &Store, frame: &Frame, mut job: Job, crop: (u32, u32, u32, u32)
     // (From where the bar stands when the first rows are there: of a decoder that
     // gives them all at the end that is well on.)
     let rest = OnceLock::new();
-    let written = job.write_rows(&rows, &|x| rest.get_or_init(|| all.upto(1.0)).at(x));
+    let told = |x| rest.get_or_init(|| all.upto(1.0)).at(x);
+    let written = match &mut smaller {
+        None => job.write_rows(&rows, &told),
+        Some(smaller) => {
+            job.most = job.most.saturating_sub(s.raw);
+            let (written, ms) = smaller.made_for(&rows, req.threads, |made| {
+                if follows {
+                    return job.write_rows(made, &told);
+                }
+                while !made.ready(0, made.height()) {
+                    made.wait()?;
+                }
+                Ok(())
+            });
+            job.phases.resample_ms = Some(ms);
+            written
+        }
+    };
     job.phases.encode_ms = Some(ms_since(t));
 
     // The load's end: its error, or a cancel, is the answer (the writer has
@@ -329,7 +383,12 @@ fn follow(store: &Store, frame: &Frame, mut job: Job, crop: (u32, u32, u32, u32)
     // (Rows that are there at once, as a mapped file's, are written after it.)
     job.started = store.status().loaded_at().map_or_else(Instant::now, |at| at.max(job.started));
     match written {
-        Ok(_) if rows.kept() => job.phases.followed = true,
+        Ok(_) if rows.kept() => {
+            job.phases.followed = true;
+            if let (Some(smaller), false) = (&smaller, follows) {
+                job.save_pixels(&smaller.view(), all.upto(1.0))?;
+            }
+        }
         // Rows were drawn again after they were read (or the writer saw the
         // load end without them, which wait_for_load has ruled out): write
         // the part again from the finished frame.
@@ -337,12 +396,17 @@ fn follow(store: &Store, frame: &Frame, mut job: Job, crop: (u32, u32, u32, u32)
             // SAFETY: the load that writes the frame has finished (wait_for_load).
             let full = View { data: unsafe { frame.rows_shared() }, stride: frame.stride(), w: frame.width(), h: frame.height() };
             let (x, y, w, h) = crop;
-            job.save_pixels(&full.crop(x, y, w, h), Stage::all(req.progress.as_deref()))?;
+            if smaller.take().is_some() {
+                job.make_and_write(s, &Whole::Held(full), store.header().grey, all)?;
+            } else {
+                job.save_pixels(&full.crop(x, y, w, h), all)?;
+            }
             job.phases.redone = true;
         }
         Err(stop) => return Err(refusal(req.fmt.key, stop, cancel)),
     }
-    job.finish(None)
+    let resampler = job.phases.resample_ms.map(|_| "dfv_core");
+    job.finish(resampler)
 }
 
 #[cfg(test)]
@@ -469,6 +533,90 @@ mod tests {
         let mut left = leftovers(&d);
         left.sort();
         assert!(left.iter().all(|n| !n.ends_with(".part")), "{left:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A picture made smaller follows its load too, for every format.
+    #[test]
+    fn a_smaller_picture_has_the_same_bytes_with_and_without_following() {
+        let (d, never) = (folder(), AtomicI32::new(0));
+        let sizes = [(None, (W / 2, H / 2)), (Some([2001.5, 1100.0, 2999.0, 1500.0]), (1411, 333)), (None, (W, 77)), (None, (61, 40))];
+        for key in ["jpeg", "tiff", "jxl", "webp", "avif", "png", "bmp", "pdf"] {
+            for (box_, size) in sizes {
+                for linear in [false, true] {
+                    if (linear || size.1 < 100) && !matches!(key, "png" | "jpeg") {
+                        continue;
+                    }
+                    let asked = |overlap| Request { out_size: Some(size), linear, ..request(key, overlap, box_) };
+                    let (a, b) = (d.join(format!("{key}-a")), d.join(format!("{key}-b")));
+                    let followed = save(&asked(true), &a, &never, slow(2)).map_err(|e| format!("{e:?}")).unwrap();
+                    assert!(followed.phases.followed && !followed.phases.redone, "{key} {size:?}");
+                    let waited = save(&asked(false), &b, &never, slow(0)).unwrap();
+                    assert!(!waited.phases.followed);
+                    assert!(std::fs::read(&a).unwrap() == std::fs::read(&b).unwrap(), "{key} {size:?} {linear}");
+                    assert_eq!((followed.width, followed.height, followed.resampler), (size.0, size.1, waited.resampler));
+                }
+            }
+        }
+        // Made larger, on one thread, or a small picture: as before.
+        let larger = Request { out_size: Some((W + 1, H)), ..request("bmp", true, None) };
+        assert!(!save(&larger, &d.join("c"), &never, slow(0)).unwrap().phases.followed);
+        let alone = Request { out_size: Some((W / 2, H / 2)), threads: 1, ..request("bmp", true, None) };
+        assert!(!save(&alone, &d.join("c"), &never, slow(0)).unwrap().phases.followed);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Its load that begins anew, fails, or is cancelled; and a writer that fails while it goes on.
+    #[test]
+    fn a_smaller_picture_ends_as_its_load_does() {
+        let (d, never) = (folder(), AtomicI32::new(0));
+        for key in ["jpeg", "jxl", "png"] {
+            let small = Request { out_size: Some((W / 2, H / 2)), ..request(key, true, None) };
+            let again: Hook = Box::new(|store, b| {
+                std::thread::sleep(Duration::from_millis(3));
+                if b == 20 && store.status().resets() == 0 {
+                    std::thread::sleep(Duration::from_millis(50));
+                    store.status().reset_bands();
+                    (0..20).for_each(|k| store.status().mark_band(k));
+                }
+                Ok(())
+            });
+            let (a, b) = (d.join("a"), d.join("b"));
+            let saved = save(&small, &a, &never, again).map_err(|e| format!("{e:?}")).unwrap();
+            assert!(saved.phases.redone && !saved.phases.followed, "{key}");
+            save(&Request { overlap: false, ..small.clone() }, &b, &never, slow(0)).unwrap();
+            assert!(std::fs::read(&a).unwrap() == std::fs::read(&b).unwrap(), "{key}");
+            std::fs::remove_file(&a).unwrap();
+            std::fs::remove_file(&b).unwrap();
+
+            let fail: Hook = Box::new(|_, b| if b == 11 { Err(Error::damaged("band 11 is damaged")) } else { Ok(()) });
+            assert!(matches!(save(&small, &a, &never, fail), Err(Refusal::Load(e)) if e.reason == "band 11 is damaged"), "{key}");
+            let cancel = Arc::new(AtomicI32::new(0));
+            let flag = cancel.clone();
+            let stop: Hook = Box::new(move |_, b| {
+                std::thread::sleep(Duration::from_millis(3));
+                if b == 9 {
+                    flag.store(1, Ordering::Release);
+                }
+                Ok(())
+            });
+            assert!(matches!(save(&small, &a, &cancel, stop), Err(Refusal::Cancelled)), "{key}");
+            assert_eq!(leftovers(&d), Vec::<String>::new(), "{key}");
+        }
+        // The writer stops first: nobody makes the rest, and the load is waited for.
+        let store = opened(H, slow(1));
+        let frame = Arc::new(Frame::new(W, H).unwrap());
+        let loading = store.clone().start(frame.clone());
+        let rows = Follower::new(&store, &frame, (0, 0, W, H), &never, Stage::NONE, true);
+        let call = resized_plan(W, H, W / 2, H / 2, false).resize.unwrap();
+        let (written, _) = Smaller::new(&call).unwrap().made_for(&rows, 2, |made| {
+            while !made.ready(0, 40) {
+                made.wait()?;
+            }
+            Err(Stop::Again)
+        });
+        assert!(matches!(written, Err(Stop::Again)));
+        loading.join().unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -361,6 +361,11 @@ pub(crate) trait Whole: Send + Sync {
         false
     }
 
+    /// A JPEG, which can give its rows on without holding them.
+    fn jpeg(&self) -> Option<&crate::jpeg::whole::WholeJpeg> {
+        None
+    }
+
     /// `decode`, telling `rows` as the rows at the top become final, so that
     /// their bands can be marked done before the whole picture is (an export
     /// that follows the load, PHASE2_DESIGN §6). A decoder that can't say
@@ -1164,6 +1169,37 @@ impl Store {
             *lock(&self.status.warning) = Some(warning);
         }
         Some(done)
+    }
+
+    /// For a JPEG that is stored upright: `read` with it, as it is read from the top down
+    /// and, if it has restart markers, anywhere, which
+    /// gives what came of it and the warning to show. The file is let go of afterwards,
+    /// unless that is None: then nothing has changed.
+    pub(crate) fn as_jpeg<T>(
+        &self,
+        read: impl FnOnce(&crate::jpeg::whole::WholeJpeg, Option<&crate::jpeg::parallel::ParallelJpeg>) -> Option<(T, Option<String>)>,
+    ) -> Option<T> {
+        if self.header.turn != 1 {
+            return None;
+        }
+        let plan = lock(&self.plan).take();
+        let done = match &plan {
+            Some(Plan::Whole { decode, .. }) => decode.jpeg().and_then(|whole| read(whole, None)),
+            Some(Plan::Parallel { jpeg, .. }) => read(jpeg.whole(), Some(jpeg)),
+            _ => None,
+        };
+        match done {
+            Some((done, warning)) => {
+                if warning.is_some() {
+                    *lock(&self.status.warning) = warning;
+                }
+                Some(done)
+            }
+            None => {
+                *lock(&self.plan) = plan;
+                None
+            }
+        }
     }
 
     /// The picture with its transparency and all its bits (`rich::read::read`),

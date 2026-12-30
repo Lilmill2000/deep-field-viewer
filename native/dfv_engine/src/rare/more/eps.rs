@@ -131,7 +131,11 @@ fn tiff(data: &[u8], budget: Budget) -> Read {
                     rows[..n].copy_from_slice(&from[..n]);
                     n == rows.len()
                 }
-                5 => lzw::decode(from, &mut rows).is_ok_and(|n| n == rows.len()),
+                // (Behind what it answers for may stand anything.)
+                5 => lzw::decode(from, &mut rows).is_ok_and(|n| {
+                    rows[n..].fill(0);
+                    n == rows.len()
+                }),
                 _ => ByteRun { data: from, left: 0, value: None }.fill(&mut rows),
             };
         }

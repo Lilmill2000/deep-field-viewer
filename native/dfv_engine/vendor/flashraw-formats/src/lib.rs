@@ -16,6 +16,7 @@
 pub mod common;
 pub mod dng;
 pub mod exif;
+pub mod few; // DFV CHANGE
 
 pub mod canon;
 pub mod fuji;

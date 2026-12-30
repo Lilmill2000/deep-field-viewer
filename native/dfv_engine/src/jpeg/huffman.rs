@@ -142,6 +142,7 @@ fn entry(sym: u8, len: u32, idx: u32, ac: bool) -> u32 {
 
 /// Reads bits, first bit first, from a scan's bytes: stuffing taken out as
 /// it goes; at a marker (or the end) it hands out zero bits, counted.
+#[derive(Clone)]
 pub(super) struct Bits<'a> {
     data: &'a [u8],
     pos: usize,
@@ -323,6 +324,11 @@ impl<'a> Bits<'a> {
         }
     }
 
+    /// Where the next byte is read, and the bits of those before it that are in hand.
+    pub(super) fn at(&self) -> (usize, u32) {
+        (self.pos, self.n)
+    }
+
     /// Whether bits were handed out from past the data's end (or a marker).
     pub(super) fn overread(&self) -> bool {
         self.n < self.pad
@@ -347,7 +353,7 @@ impl<'a> Bits<'a> {
     /// One block: DC (added to `pred`) and AC coefficients, natural order,
     /// into `out` (zeroed by the caller). None on anything but clean data.
     #[inline(always)]
-    fn block(&mut self, dc: &Table, ac: &Table, pred: &mut i32, out: &mut [i16; 64]) -> Option<()> {
+    pub(super) fn block(&mut self, dc: &Table, ac: &Table, pred: &mut i32, out: &mut [i16; 64]) -> Option<()> {
         self.fill();
         *pred = pred.wrapping_add(self.difference(dc)?);
         out[0] = i16::try_from(*pred).ok()?;
@@ -411,14 +417,14 @@ impl<'a> Bits<'a> {
 /// What a scan's header says: the tables and, in scan order, each
 /// component's frame index and tables.
 pub struct Scan {
-    dc: [Option<Table>; 4],
-    ac: [Option<Table>; 4],
+    pub(super) dc: [Option<Table>; 4],
+    pub(super) ac: [Option<Table>; 4],
     /// (frame index, DC table, AC table), in the scan's order.
     pub(crate) comps: Vec<(usize, usize, usize)>,
     /// MCUs to a restart interval (0: none).
-    restart: usize,
+    pub(super) restart: usize,
     /// Where the scan's data starts.
-    start: usize,
+    pub(super) start: usize,
 }
 
 /// The tables and the scan of the header ending at the first scan's data,

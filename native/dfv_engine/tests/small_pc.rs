@@ -175,12 +175,14 @@ fn every_cpu_level_gives_identical_pixels() {
     let best = set_cpu_level_cap(0); // no cap: the level this CPU has
     let levels: Vec<i32> = (1..=best).collect();
     let mut first: Option<(i32, Vec<(String, Got)>)> = None;
+    let mut whole: Option<Vec<(String, Got)>> = None;
     let (mut ringing, mut ringing_differ, mut worst) = (0usize, 0usize, (0u8, f64::INFINITY));
     for &level in &levels {
         let t = std::time::Instant::now();
         assert_eq!(set_cpu_level_cap(level), level, "dfv_core runs at {}", LEVEL_NAMES[level as usize]);
         assert_eq!(dfv_core::api::cpu_level(), level);
         assert_eq!(zune_jpeg::dfv::dfv_avx2_allowed(), level == 3, "zune's cap at {}", LEVEL_NAMES[level as usize]);
+        assert_eq!(zune_jpeg::dfv::dfv_sse41_allowed(), level > 1, "zune's other cap at {}", LEVEL_NAMES[level as usize]);
         assert_eq!(dfv_engine::jpeg::turbo::simd_held_to_sse2(), level < 3, "libjpeg-turbo's switch at {}", LEVEL_NAMES[level as usize]);
         let got = everything();
         eprintln!("{}: {} results in {:.1} s", LEVEL_NAMES[level as usize], got.len(), t.elapsed().as_secs_f64());
@@ -192,8 +194,8 @@ fn every_cpu_level_gives_identical_pixels() {
                 for ((name, a), (name0, b)) in got.iter().zip(want) {
                     assert_eq!(name, name0);
                     match (a, b) {
-                        (Got::Ringing(x), Got::Ringing(y)) if level == 3 => {
-                            // Only the AVX2 level takes the whole-number path.
+                        (Got::Ringing(x), Got::Ringing(y)) if level >= 2 => {
+                            // From SSE4.1 on the shrink is in whole numbers (P6-R5z).
                             ringing += 1;
                             let (max, psnr) = closeness(x, y);
                             if max > 0 {
@@ -208,13 +210,24 @@ fn every_cpu_level_gives_identical_pixels() {
                         _ => {}
                     }
                 }
+                // With SSE4.1 it is the same whole numbers as with AVX2, to the bit.
+                if let Some(narrow) = &whole {
+                    for ((name, a), (_, b)) in got.iter().zip(narrow) {
+                        if a != b {
+                            differ.push(format!("{name}: AVX2 gives others than SSE4.1"));
+                        }
+                    }
+                }
                 assert!(differ.is_empty(), "{} differs:\n{}", LEVEL_NAMES[level as usize], differ.join("\n"));
+                if level == 2 {
+                    whole = Some(got);
+                }
             }
         }
     }
     eprintln!("levels compared: {:?}", levels.iter().map(|&l| LEVEL_NAMES[l as usize]).collect::<Vec<_>>());
     eprintln!(
-        "dfv_core's AVX2 whole-number shrink: {ringing_differ} of {ringing} canvases differ from the plain path, worst max {}, {:.1} dB",
+        "dfv_core's whole-number shrink (SSE4.1 and AVX2): {ringing_differ} of {ringing} canvases differ from the plain path, worst max {}, {:.1} dB",
         worst.0, worst.1
     );
 }
@@ -303,6 +316,7 @@ fn small_pc_child() {
     // (Arm's processors have one level only.)
     assert_eq!(dfv_core::api::cpu_level(), if cfg!(target_arch = "x86_64") { 2 } else { 1 });
     assert!(!zune_jpeg::dfv::dfv_avx2_allowed());
+    assert!(zune_jpeg::dfv::dfv_sse41_allowed());
     // libjpeg-turbo's own switch, as its getenv (msvcrt's copy) sees it (3.4).
     assert!(dfv_engine::jpeg::turbo::simd_held_to_sse2());
     println!("child ok");

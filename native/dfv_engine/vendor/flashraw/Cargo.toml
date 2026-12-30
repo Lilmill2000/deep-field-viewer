@@ -15,6 +15,17 @@
 #   - src/room.rs (new, 25 Dec 2026, P6-W5d): the buffers of process.rs, ahd.rs, bayer_alt.rs,
 #     edgeaware/mod.rs, highlights.rs and opcodes.rs that were `vec![0.0; n]` are its `zeros(n)`:
 #     refused memory they end the develop by unwinding with `NoRoom`, not the program;
+#   - 29 Dec 2026, P6-R5z, for PCs with two cores or no AVX2; the pixels are the same (tests in
+#     each file):
+#       src/vectors.rs (new): the operations of SSE2, AVX2 and NEON under one name each;
+#       src/ahd/rows.rs (new), ahd.rs: AHD line by line, each line's planes kept in the cache,
+#       in place of its passes over a chunk, which stay as the tests' reference;
+#       src/lens/usual.rs (new), lens/stream.rs, engine.rs, pipeline.rs, mod.rs: the usual
+#       correction's inner loop with those operations;
+#       src/own.rs (new), process.rs, options.rs, lib.rs: the finished rows go straight into
+#       the caller's memory, three bytes a pixel, where nothing has to turn them; and
+#       `without_avx2`, by which a test PC does without it (asked in ahd, bayer_alt, denoise,
+#       edgeaware, gain_map, process, tone and lens/stream);
 #   - this manifest: these lines, and no benchmark (its files, and criterion and
 #     proptest, which only that needs). The crate's own tests are kept:
 #     `cargo test -p flashraw`.

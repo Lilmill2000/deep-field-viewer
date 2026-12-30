@@ -80,6 +80,21 @@ pub fn dfv_avx2_allowed() -> bool {
     !DFV_NO_AVX2.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// DFV CHANGE (P6-R5x): set when the engine is held to SSE2, for `dfv_rows`,
+/// which has code for SSE4.1 as well.
+static DFV_NO_SSE41: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// DFV CHANGE: allow (true, the default) or forbid `dfv_rows`' SSE4.1 code from now on.
+pub fn dfv_set_sse41(allowed: bool) {
+    DFV_NO_SSE41.store(!allowed, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// DFV CHANGE: whether it may be chosen (the cap only).
+#[must_use]
+pub fn dfv_sse41_allowed() -> bool {
+    !DFV_NO_SSE41.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// DFV CHANGE: what every `options.use_avx2()` choice in this crate asks
 /// instead: the CPU has AVX2 and the cap allows it.
 pub(crate) fn dfv_use_avx2(options: &DecoderOptions) -> bool {

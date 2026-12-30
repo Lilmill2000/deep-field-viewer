@@ -30,10 +30,11 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flashraw::low_level::formats::canon::levels;
 use flashraw::low_level::formats::exif;
+use flashraw::own::OwnRows;
 use flashraw::{
     lens, Bands, CancelToken, Compression, CorruptReason, DecodeOptions, Error as RawError, FlashRaw, FrameInfo, Highlights, Limits, OutputFormat,
     PreviewEncoding, RawFrame, RawPixelData, SampleFormat, SensorLayout,
@@ -418,6 +419,7 @@ fn preview_of_cut(data: &[u8], mut whole: u64, budget: Budget) -> Result<Option<
 /// leased, so that a drawing meanwhile puts no helper behind a long task of
 /// its and waits (PHASE4_DESIGN 3.6): it draws on its own thread.
 fn on_pool<T: Send>(cancel: &AtomicI32, workers: usize, f: impl FnOnce(&CancelToken, usize) -> Result<T, Failed> + Send) -> Result<T, Failed> {
+    as_this_pc();
     let token = CancelToken::new();
     let lease = dfv_core::api::pool_for(threads(workers));
     let mut out: Option<Result<T, Failed>> = None;
@@ -461,11 +463,18 @@ fn on_pool<T: Send>(cancel: &AtomicI32, workers: usize, f: impl FnOnce(&CancelTo
 /// The sensor data of `data` developed in the form `output`, upright. The
 /// caller has the `Room` for it.
 fn develop(data: &[u8], output: OutputFormat, cancel: &AtomicI32, workers: usize) -> Result<RawFrame, Failed> {
+    develop_into(data, output, None, cancel, workers)
+}
+
+/// `develop`; of `Rgba8` the pixels go to `own`, without the alpha, where that can be done as
+/// they are made (P6-R5z): the frame has none then, `in_place`.
+fn develop_into(data: &[u8], output: OutputFormat, own: Option<Arc<OwnRows>>, cancel: &AtomicI32, workers: usize) -> Result<RawFrame, Failed> {
     on_pool(cancel, workers, |token, workers| {
         let run = || {
             let raw = levels::measured(token, || open(data)).map_err(|e| failed(e, true))?;
             let mut o = options(&raw, output).with_cancel(token.clone());
             o.threads = (workers <= 1).then_some(1);
+            o.own = own;
             raw.decode(o).map_err(|e| failed(e, true))
         };
         let frame = if workers <= 1 { flashraw::low_level::core::par::sequential(run) } else { run() }?;
@@ -486,6 +495,22 @@ fn develop(data: &[u8], output: OutputFormat, cancel: &AtomicI32, workers: usize
         let part = (lost < samples - samples / LOST).then(|| Box::new(frame));
         Err(Failed::Damaged { said, cut, part })
     })
+}
+
+fn in_place(f: &RawFrame) -> bool {
+    f.as_u8().is_some_and(|px| px.is_empty())
+}
+
+/// flashraw looks at the CPU itself: what it can't see of the PC it is told, once.
+fn as_this_pc() {
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    TOLD.call_once(|| {
+        use dfv_core::api::{cpu_level, usable_cpus};
+        flashraw::low_level::formats::few::two_cores(usable_cpus() <= 2);
+        if cfg!(target_arch = "x86_64") && cpu_level() < 3 {
+            flashraw::own::without_avx2(); // (`DFV_SIM_CPU`)
+        }
+    });
 }
 
 /// A planned RAW: its file, and what its header said.
@@ -515,11 +540,20 @@ impl Whole for Sensor {
         // (Held until the developed picture has gone, too: who waits for room
         // finds that free.)
         let room = Room::take(self.look.need, cancel)?;
-        let failed = match develop(&self.data, OutputFormat::Rgba8, cancel, workers).and_then(|f| self.right_size(f)) {
+        // SAFETY: `out` is touched again only once the develop has ended.
+        let own = Some(Arc::new(unsafe { OwnRows::new(out) }));
+        let failed = match develop_into(&self.data, OutputFormat::Rgba8, own, cancel, workers).and_then(|f| self.right_size(f)) {
             Ok(f) => {
-                without_alpha(pixels(&f)?, out, w, cancel, workers)?;
+                if !in_place(&f) {
+                    without_alpha(pixels(&f)?, out, w, cancel, workers)?;
+                }
                 return Ok(f.is_incomplete().then(|| messages::DAMAGED_PART.to_string()));
             }
+            // (What there is of it is wanted apart: `out` is for the others first.)
+            Err(Failed::Damaged { part: Some(f), .. }) if in_place(&f) => match develop(&self.data, OutputFormat::Rgba8, cancel, workers) {
+                Err(failed) => failed,
+                Ok(_) => Failed::Unread("it was damaged, and then it was not".into()),
+            },
             Err(failed) => failed,
         };
         drop(room);
@@ -844,6 +878,44 @@ fn without_alpha(px: &[u8], out: &mut [u8], w: usize, cancel: &AtomicI32, worker
         }
         Ok(())
     })
+}
+
+/// How long each stage of reading `data` takes, in milliseconds, for `engine_bench`: what
+/// `Sensor::decode` does, into a frame of its own. ("drop": giving the memory back.)
+pub fn stages(data: &[u8], workers: usize) -> Result<Vec<(&'static str, f64)>, Error> {
+    use flashraw::low_level::core::profile::Stage;
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+    let never = AtomicI32::new(0);
+    let t = Instant::now();
+    let look = look(data, workers).map_err(|_| Error::damaged("not a RAW flashraw reads"))?;
+    let looked = ms(t);
+    let t = Instant::now();
+    let mut out = vec![0u8; look.width as usize * look.height as usize * 3];
+    // SAFETY: as in `decode`.
+    let own = Some(Arc::new(unsafe { OwnRows::new(&mut out) }));
+    let frame = develop_into(data, OutputFormat::Rgba8, own, &never, workers).map_err(|_| Error::damaged(messages::DAMAGED_PART))?;
+    let developed = ms(t);
+    let t = Instant::now();
+    if !in_place(&frame) {
+        without_alpha(pixels(&frame)?, &mut out, look.width as usize, &never, workers)?;
+    }
+    let rgb = ms(t);
+    let of = |s: Stage| frame.stats.stage_ms(s);
+    let (header, unpack) = (of(Stage::ContainerParse) + of(Stage::Metadata), of(Stage::EntropyDecode) + of(Stage::Unpack) + of(Stage::Predictor));
+    let (levels, post) = (of(Stage::Calibration), of(Stage::Postprocess));
+    let t = Instant::now();
+    drop((frame, out));
+    let rest = developed - header - unpack - levels - post;
+    Ok(vec![
+        ("look_ms", looked),
+        ("header_ms", header),
+        ("unpack_ms", unpack),
+        ("levels_ms", levels),
+        ("develop_ms", post),
+        ("rest_ms", rest),
+        ("rgb_ms", rgb),
+        ("free_ms", ms(t)),
+    ])
 }
 
 /// A refusal of the system's codec in words.

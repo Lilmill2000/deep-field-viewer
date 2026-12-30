@@ -32,6 +32,9 @@ use std::time::{Duration, Instant};
 
 /// How often whoever waits looks whether it still has to.
 const LOOK: Duration = Duration::from_millis(20);
+/// A look that took longer than this wasn't one: the computer slept. (With much to do it may take five times [`LOOK`]: GitHub's
+/// Intel Mac made 24.5 s of 10 while no more than twice that was counted.)
+const SLEPT: Duration = Duration::from_millis(500);
 /// Of a road's threads that were left and may still come back so many go on beside the next.
 const BUSY: usize = 2;
 /// For how long a thread waits for more to do.
@@ -294,8 +297,7 @@ pub(super) fn ask<M: Send + 'static, T: Send + 'static, E>(
         if s.step != step {
             (step, lasted, before) = (s.step, Duration::ZERO, Instant::now());
         }
-        // (A computer that slept, or gave this thread no time, gave the other none.)
-        lasted += before.elapsed().min(LOOK * 2);
+        lasted += counted(before.elapsed());
         before = Instant::now();
         waits.left = s.most.saturating_sub(lasted);
         let not = if stop() {
@@ -311,6 +313,11 @@ pub(super) fn ask<M: Send + 'static, T: Send + 'static, E>(
         waits.leave(&mut s);
         return Err(not);
     }
+}
+
+/// What a look that took so long counts for: a computer that slept gave the other thread no time either.
+fn counted(look: Duration) -> Duration {
+    look.min(SLEPT)
 }
 
 /// `work`, which nobody needs the end of: waited for no longer than `soon`, and it hangs when it takes longer than `most`.
@@ -773,6 +780,11 @@ mod tests {
         }
         println!("{:?} a call, by {} threads", began.elapsed() / N, lock(&names).len());
         assert!(lock(&names).len() < N as usize / 4);
+    }
+
+    #[test]
+    fn a_busy_computer_doesnt_stretch_the_time_and_a_night_is_none() {
+        assert_eq!([ms(20), ms(98), ms(400), Duration::from_secs(30_000)].map(counted), [ms(20), ms(98), ms(400), SLEPT]);
     }
 
     #[test]

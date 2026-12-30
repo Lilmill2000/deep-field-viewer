@@ -31,7 +31,7 @@ pub fn steps(level: Level) -> &'static Steps {
     #[cfg(target_arch = "x86_64")]
     return match level {
         Level::Avx2 => &Steps { convert: x86::convert_avx2, shrink: x86::shrink_avx2, blocks: x86::blocks_avx2 },
-        Level::Sse41 => &Steps { convert: x86::convert_sse41, shrink: x86::shrink_sse2, blocks: x86::blocks_sse41 },
+        Level::Sse41 => &Steps { convert: x86::convert_sse41, shrink: x86::shrink_sse41, blocks: x86::blocks_sse41 },
         Level::Sse2 => &Steps { convert: plain_convert, shrink: x86::shrink_sse2, blocks: x86::blocks_sse2 },
     };
     #[cfg(not(target_arch = "x86_64"))]
@@ -250,10 +250,75 @@ mod x86 {
         }
     }
 
+    /// `__m128i` with what came after SSE2: a sign taken off and put back in one step
+    /// each, and samples made wide as they are loaded.
+    #[derive(Clone, Copy)]
+    #[repr(transparent)]
+    struct Later(__m128i);
+
+    impl Lanes for Later {
+        const AT_ONCE: usize = 1;
+        type Wide = [__m128i; 2];
+
+        #[inline(always)]
+        unsafe fn samples(a: *const u8, _b: *const u8) -> Self {
+            Later(_mm_sub_epi16(_mm_cvtepu8_epi16(_mm_loadl_epi64(a as *const __m128i)), _mm_set1_epi16(128)))
+        }
+        #[inline(always)]
+        unsafe fn add(self, o: Self) -> Self {
+            Later(self.0.add(o.0))
+        }
+        #[inline(always)]
+        unsafe fn sub(self, o: Self) -> Self {
+            Later(self.0.sub(o.0))
+        }
+        #[inline(always)]
+        unsafe fn times4(self) -> Self {
+            Later(self.0.times4())
+        }
+        #[inline(always)]
+        unsafe fn fourth(self) -> Self {
+            Later(self.0.fourth())
+        }
+        #[inline(always)]
+        unsafe fn products(self, o: Self, c: i32, d: i32) -> Self::Wide {
+            self.0.products(o.0, c, d)
+        }
+        #[inline(always)]
+        unsafe fn plus(a: Self::Wide, b: Self::Wide) -> Self::Wide {
+            <__m128i as Lanes>::plus(a, b)
+        }
+        #[inline(always)]
+        unsafe fn narrow<const S: i32>(w: Self::Wide) -> Self {
+            Later(<__m128i as Lanes>::narrow::<S>(w))
+        }
+        #[inline(always)]
+        unsafe fn transposed(r: [Self; 8]) -> [Self; 8] {
+            let [a, b, c, d, e, f, g, h] = <__m128i as Lanes>::transposed([r[0].0, r[1].0, r[2].0, r[3].0, r[4].0, r[5].0, r[6].0, r[7].0]);
+            [Later(a), Later(b), Later(c), Later(d), Later(e), Later(f), Later(g), Later(h)]
+        }
+        #[inline(always)]
+        unsafe fn quantised(self, q: &Quant, row: usize) -> Self {
+            let sum = _mm_add_epi16(_mm_abs_epi16(self.0), once(&q.half, row));
+            let n = _mm_mulhi_epu16(_mm_mulhi_epu16(sum, once(&q.mult, row)), once(&q.scale, row));
+            Later(_mm_sign_epi16(n, self.0))
+        }
+        #[inline(always)]
+        unsafe fn store(rows: &[Self; 8], out: *mut [i16; 64], used: *mut u64) {
+            <__m128i as Lanes>::store(&*(rows as *const [Later; 8]).cast(), out, used)
+        }
+    }
+
+    /// Row `row` of a table.
+    #[inline(always)]
+    unsafe fn once(table: &[u16; 64], row: usize) -> __m128i {
+        _mm_loadu_si128(table[row * 8..row * 8 + 8].as_ptr() as *const __m128i)
+    }
+
     /// Row `row` of a table, for either block.
     #[inline(always)]
     unsafe fn twice(table: &[u16; 64], row: usize) -> __m256i {
-        _mm256_broadcastsi128_si256(_mm_loadu_si128(table[row * 8..row * 8 + 8].as_ptr() as *const __m128i))
+        _mm256_broadcastsi128_si256(once(table, row))
     }
 
     impl Lanes for __m256i {
@@ -338,7 +403,11 @@ mod x86 {
     pub unsafe fn blocks_sse2(p: *const u8, stride: usize, n: usize, q: &Quant, out: *mut [i16; 64], used: *mut u64) {
         blocks::<__m128i>(p, stride, n, q, out, used)
     }
-    pub use blocks_sse2 as blocks_sse41;
+
+    #[target_feature(enable = "sse4.1,ssse3")]
+    pub unsafe fn blocks_sse41(p: *const u8, stride: usize, n: usize, q: &Quant, out: *mut [i16; 64], used: *mut u64) {
+        blocks::<Later>(p, stride, n, q, out, used)
+    }
 
     #[target_feature(enable = "avx2")]
     pub unsafe fn blocks_avx2(p: *const u8, stride: usize, n: usize, q: &Quant, out: *mut [i16; 64], used: *mut u64) {
@@ -460,6 +529,25 @@ mod x86 {
             };
             let bytes = _mm_packus_epi16(_mm256_castsi256_si128(mean), _mm256_extracti128_si256::<1>(mean));
             _mm_storeu_si128(out.as_mut_ptr().add(x) as *mut __m128i, bytes);
+            x += 16;
+        }
+        shrink_row(&a[2 * x..], b.map(|b| &b[2 * x..]), &mut out[x..]);
+    }
+
+    /// The same with SSSE3, two times eight.
+    #[target_feature(enable = "sse4.1,ssse3")]
+    pub unsafe fn shrink_sse41(a: &[u8], b: Option<&[u8]>, out: &mut [u8]) {
+        let n = out.len();
+        assert!(a.len() >= 2 * n && b.is_none_or(|b| b.len() >= 2 * n));
+        let ones = _mm_set1_epi8(1);
+        let sums = |r: &[u8], x: usize| _mm_maddubs_epi16(_mm_loadu_si128(r.as_ptr().add(2 * x) as *const __m128i), ones);
+        let mean = |x: usize| match b {
+            Some(b) => _mm_srli_epi16::<2>(_mm_add_epi16(_mm_add_epi16(sums(a, x), sums(b, x)), _mm_set1_epi32(0x0002_0001))),
+            None => _mm_srli_epi16::<1>(_mm_add_epi16(sums(a, x), _mm_set1_epi32(0x0001_0000))),
+        };
+        let mut x = 0;
+        while x + 16 <= n {
+            _mm_storeu_si128(out.as_mut_ptr().add(x) as *mut __m128i, _mm_packus_epi16(mean(x), mean(x + 8)));
             x += 16;
         }
         shrink_row(&a[2 * x..], b.map(|b| &b[2 * x..]), &mut out[x..]);

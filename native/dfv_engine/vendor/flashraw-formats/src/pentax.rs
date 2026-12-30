@@ -432,7 +432,8 @@ pub fn open_tiff<'a>(data: &'a [u8], tiff: Tiff<'a>, opts: &OpenOptions) -> Resu
                 let dead_row = ctx
                     .profiler
                     .time(Stage::EntropyDecode, || {
-                        pentax_huffman::decode(src, table, width, height, out, width, ctx.parallel, declared)
+                        let guess = crate::few::guess(ctx.parallel); // DFV CHANGE
+                        pentax_huffman::decode(src, table, width, height, out, width, guess, declared)
                     })
                     .map_err(|e| e.or_truncated(data.len(), unit, offset, declared))?;
                 finish_truncated_stream(ctx, data.len(), unit, offset, declared, out, width, height, dead_row)?;

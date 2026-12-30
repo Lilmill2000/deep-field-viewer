@@ -151,7 +151,7 @@ def declared(names, header):
 
 
 # Apple's headers say nothing of when these came: all of them were in macOS before 10.5.
-ALWAYS = """CFAttributedStringCreate CFDataCreateWithBytesNoCopy CFDictionaryCreate CFDictionaryGetValue CFNumberCreate CFNumberGetValue
+ALWAYS = """CFAllocatorCreate CFAttributedStringCreate CFDataCreateWithBytesNoCopy CFDictionaryCreate CFDictionaryGetValue CFNumberCreate CFNumberGetValue
 CFRelease CFStringCreateWithBytes kCFAllocatorNull kCFBooleanTrue kCFNull kCFTypeDictionaryKeyCallBacks kCFTypeDictionaryValueCallBacks""".split()
 
 

@@ -101,6 +101,47 @@ impl ParallelJpeg {
     pub(crate) fn as_stored(&mut self) {
         self.turn = 1;
     }
+
+    /// The reader behind it.
+    pub(crate) fn whole(&self) -> &WholeJpeg {
+        &self.whole
+    }
+
+    /// The picture's rows given on as they are made, and not held: `each(r, give)` once for
+    /// every run of `rows` rows, on `workers` threads at once, from the top on. False: a
+    /// run isn't as it must be, and what was given on is of no use.
+    pub(crate) fn give(
+        &self,
+        rows: u32,
+        workers: usize,
+        cancel: &AtomicI32,
+        each: &(dyn Fn(usize, &mut two_stage::Give) -> Result<(), Error> + Sync),
+    ) -> Result<bool, Error> {
+        let (plan, data) = (&self.plan, &self.data[..]);
+        let Some(loc) = locate(plan, data, workers, cancel)? else { return Ok(false) };
+        let bad = AtomicBool::new(false);
+        let done = run_tasks(plan.height.div_ceil(rows) as usize, workers, cancel, |r| {
+            let (y0, y1) = (r as u32 * rows, plan.height.min((r as u32 + 1) * rows));
+            each(r, &mut |take| {
+                let p = piece(plan, &loc, data, y0, y1)?;
+                let end = two_stage::give_rows(&p.bytes, plan.width, p.rows, y0 - p.top..y1 - p.top, cancel, &mut |y, px| take((p.top as usize) + y, px))?;
+                if !is_clean(plan, &loc, &p, y1, end) {
+                    bad.store(true, Ordering::Relaxed);
+                    return Err(Error::internal("a run of JPEG rows is damaged"));
+                }
+                Ok(())
+            })
+        });
+        if bad.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        done.map(|()| true)
+    }
+
+    /// The rows from which on a run may begin.
+    pub(crate) fn unit(&self) -> u32 {
+        self.plan.seg_h
+    }
 }
 
 /// The planner's parallel JPEG slot (`_plan_jpeg`, imaging.py:1134-1171).
@@ -427,9 +468,14 @@ pub fn piece(plan: &JpegPlan, loc: &Located, data: &[u8], y0: u32, y1: u32) -> R
 fn decode_clean(plan: &JpegPlan, loc: &Located, p: &Piece, y0: u32, y1: u32, out: &mut [u8]) -> Result<bool, Error> {
     let never = AtomicI32::new(0);
     let end = two_stage::decode_rows_on_this_thread(&p.bytes, plan.width, p.rows, y0 - p.top..y1 - p.top, out, &never, &|_| {})?;
+    Ok(is_clean(plan, loc, p, y1, end))
+}
+
+/// Whether `end` is how a run whose rows were read down to `y1` must end.
+fn is_clean(plan: &JpegPlan, loc: &Located, p: &Piece, y1: u32, end: Option<huffman::End>) -> bool {
     // (The rows below these, if any, are another run's to check.)
     let ended = |e: &huffman::End| p.top + p.rows > y1 || (e.clean && e.at == p.bytes.len() - 2);
-    Ok(end.is_some_and(|e| ended(&e) && e.mcus == p.mcus(plan, loc) && e.restart == plan.restart as u64))
+    end.is_some_and(|e| ended(&e) && e.mcus == p.mcus(plan, loc) && e.restart == plan.restart as u64)
 }
 
 /// `decode_rows` (jpeg_parallel.py:825-863): decode rows `y0..y1` of the

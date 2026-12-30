@@ -207,6 +207,7 @@ pub fn sim_cpu_level(value: Option<&str>) -> Option<i32> {
 /// themselves and are not held (PHASE4_DESIGN 5.2).
 pub fn set_cpu_level_cap(level: i32) -> i32 {
     zune_jpeg::dfv::dfv_set_avx2(!(1..=2).contains(&level));
+    zune_jpeg::dfv::dfv_set_sse41(level != 1);
     crate::jpeg::turbo::hold_simd_to_sse2((1..=2).contains(&level));
     crate::clib::hold_simd(level);
     dfv_core::dfv_set_cpu_limit(level)

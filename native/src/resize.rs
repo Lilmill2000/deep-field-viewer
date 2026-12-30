@@ -14,7 +14,7 @@
 //! the first pass's result has been clipped to 0..255 in between (pixels
 //! around saturated star cores then come out up to 47 levels wrong). So
 //! nothing is clipped or rounded before the very end. (The common case, a
-//! shrink of up to 8x outside linear light on a CPU with AVX2, is done in
+//! shrink of up to 8x outside linear light on a CPU with SSE4.1, is done in
 //! whole numbers instead, with the same rule: resize/int8.rs.) The kernels that are
 //! positive throughout go to fast_image_resize on the 8-bit pixels (AVX2 /
 //! SSE4.1 with a plain fallback), tile by tile with a fractional crop box.
@@ -727,22 +727,73 @@ pub(crate) fn resize_rows(src: Strided<U8x3>, crop: Crop, dst: Strided<U8x3>, ro
     // of the source pixels under its kernels, which grows with the SQUARE of
     // the shrink factor (it once did: 115 MB a thread for a 250x shrink, and
     // no limit).
-    let across = Windows::new(&kernel, src.w, crop.x, sx, dst_w).map_err(|_| pool::Stop::NoMemory)?;
-    let down = Windows::new(&kernel, src.h, crop.y, sy, dst_h).map_err(|_| pool::Stop::NoMemory)?;
+    Ready::new(&kernel, (src.w, src.h), crop, (dst_w, dst_h), job).map_err(|_| pool::Stop::NoMemory)?.rows(src, dst, rows, job, hooks)
+}
 
-    // The common case of an export, a shrink of up to 8x outside linear
-    // light with AVX2, in whole numbers: also unclipped between the passes,
-    // and faster (see resize/int8.rs).
+/// A resize of our own passes, its weights worked out: any of its rows can
+/// be made then, in as many calls as there are.
+pub(crate) struct Ready {
+    across: Windows,
+    down: Windows,
+    /// Source pixels per output pixel along a row, and how far the kernel reaches.
+    sx: f64,
+    support: f64,
     #[cfg(target_arch = "x86_64")]
-    if int8::takes(job, kernel.direct.is_none(), sx, sy) {
-        let ia = int8::IntWindows::new(&across).map_err(|_| pool::Stop::NoMemory)?;
-        let id = int8::IntWindows::new(&down).map_err(|_| pool::Stop::NoMemory)?;
-        if int8::fits(&ia, &id) {
-            return int8::resize(src, dst, rows, &across, &ia, &id, sx, kernel.support, job, hooks);
-        }
+    whole: Option<(int8::IntWindows, int8::IntWindows)>,
+}
+
+impl Ready {
+    fn new(kernel: &Kernel, (sw, sh): (u32, u32), crop: Crop, (dw, dh): (u32, u32), job: &Job) -> Result<Ready, NoMemory> {
+        let (sx, sy) = (crop.w / dw as f64, crop.h / dh as f64);
+        let across = Windows::new(kernel, sw, crop.x, sx, dw)?;
+        let down = Windows::new(kernel, sh, crop.y, sy, dh)?;
+        // The common case of an export, a shrink of up to 8x outside linear
+        // light with SSE4.1, in whole numbers: also unclipped between the
+        // passes, and faster (see resize/int8.rs).
+        #[cfg(target_arch = "x86_64")]
+        let whole = if int8::takes(job, kernel.direct.is_none(), sx, sy) {
+            Some((int8::IntWindows::new(&across)?, int8::IntWindows::new(&down)?)).filter(|(a, d)| int8::fits(a, d))
+        } else {
+            None
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = job;
+        Ok(Ready {
+            across,
+            down,
+            sx,
+            support: kernel.support,
+            #[cfg(target_arch = "x86_64")]
+            whole,
+        })
     }
 
-    let picked = wide_tile(sx, kernel.support);
+    /// With Lanczos3, for pictures and a box that `checked` would take.
+    pub(crate) fn lanczos(src: (u32, u32), crop: Crop, dst: (u32, u32), job: &Job) -> Result<Ready, NoMemory> {
+        Ready::new(&filter_of(0).expect("Lanczos3"), src, crop, dst, job)
+    }
+
+    /// The source rows that the output rows `rows` are made from.
+    pub(crate) fn source_rows(&self, rows: (u32, u32)) -> (u32, u32) {
+        self.down.reach(rows.0, rows.1)
+    }
+
+    /// The output's rows `rows`. (`job` as it was in `new`.)
+    pub(crate) fn rows(&self, src: Strided<U8x3>, dst: Strided<U8x3>, rows: (u32, u32), job: &Job, hooks: &Hooks) -> Result<(), pool::Stop> {
+        let (across, down, sx) = (&self.across, &self.down, self.sx);
+        #[cfg(target_arch = "x86_64")]
+        if let Some((a, d)) = &self.whole {
+            return int8::resize(src, dst, rows, across, a, d, sx, self.support, job, hooks);
+        }
+        own_rows(src, dst, rows, across, down, wide_tile(sx, self.support), job, hooks)
+    }
+}
+
+/// `Ready::rows` in single-precision numbers, in tiles of `picked` unless `job` says others.
+#[allow(clippy::too_many_arguments)]
+fn own_rows(src: Strided<U8x3>, dst: Strided<U8x3>, rows: (u32, u32), across: &Windows, down: &Windows, picked: (u32, u32), job: &Job,
+            hooks: &Hooks) -> Result<(), pool::Stop> {
+    let dst_w = dst.w;
     let tile_w = if job.tile.0 == 0 { picked.0 } else { job.tile.0 };
     let tile_h = if job.tile.1 == 0 { picked.1 } else { job.tile.1 };
     let tiles = tiles(dst_w, rows, tile_w, tile_h);

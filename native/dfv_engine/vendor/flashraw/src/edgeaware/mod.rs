@@ -293,7 +293,7 @@ impl Plan {
         // multiplies and adds in the same order, so results are bit-identical to the baseline
         // build on any CPU) gives 8-wide vectors in the filter loops.
         #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if crate::own::wide() {
             // SAFETY: the CPU supports AVX2 (checked above).
             return unsafe { self.develop_avx2(w, rows, cols, wb, fetch, out) };
         }

@@ -30,6 +30,7 @@ Usage:
                [--dump OUT.raw] [--no-check] [--label NAME] [--folder DIR]
                [--shown WxH] [--page N] <file>...
   engine_bench --webp-stages [--runs N] [--warmup N] [--threads N] <file.webp>...
+  engine_bench --raw-stages [--runs N] [--warmup N] [--threads N] <RAW file>...
   engine_bench --rich [--runs N] [--warmup N] [--threads N] [--ram BYTES] <file>...
   engine_bench --frames [--runs N] [--warmup N] [--threads N] [--ram BYTES]
                [--dump OUT.raw] <file>...
@@ -50,6 +51,9 @@ Options:
                  PHASE5_DESIGN 4.5): stage one alone, stage two alone on
                  one thread (from rows parsed before, into a frame already
                  faulted in), and the two-stage decode on --threads
+  --raw-stages   a RAW's stages, one after another on --threads (P6-R5z): the
+                 header, unpacking the sensor's samples, developing them
+                 (demosaic, lens, colour, tone), and the rest
   --rich         the picture with its transparency and all its bits, as a
                  conversion reads it (PHASE6_DESIGN 6.3)
   --frames       a moving picture's frames (P6-F8), from the opening to the
@@ -75,6 +79,7 @@ struct Args {
     label: Option<String>,
     folder: Option<PathBuf>,
     webp_stages: bool,
+    raw_stages: bool,
     rich: bool,
     frames: bool,
     shown: Option<(f64, f64)>,
@@ -108,6 +113,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--label" => a.label = Some(value(&mut it, arg)?.clone()),
             "--folder" => a.folder = Some(PathBuf::from(value(&mut it, arg)?)),
             "--webp-stages" => a.webp_stages = true,
+            "--raw-stages" => a.raw_stages = true,
             "--rich" => a.rich = true,
             "--frames" => a.frames = true,
             "--shown" => {
@@ -558,6 +564,40 @@ fn webp_stages(path: &Path, args: &Args) -> bool {
     true
 }
 
+/// `--raw-stages`: one JSON line for a RAW (false: an error).
+fn raw_stages(path: &Path, args: &Args) -> bool {
+    let label = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let workers = args.threads.unwrap_or_else(dfv_engine::worker_count);
+    let runs = args.runs.unwrap_or(10);
+    let mut o = Obj::new();
+    o.put("label", json_str(&label));
+    let mut times: Vec<(&'static str, Vec<f64>)> = Vec::new();
+    for i in 0..args.warmup + runs {
+        let read = std::fs::read(path).map_err(|e| e.to_string());
+        match read.and_then(|data| dfv_engine::raw::stages(&data, workers).map_err(|e| e.to_string())) {
+            Ok(_) if i < args.warmup => {}
+            Ok(stages) => {
+                for (name, ms) in stages {
+                    match times.iter_mut().find(|(n, _)| *n == name) {
+                        Some((_, all)) => all.push(ms),
+                        None => times.push((name, vec![ms])),
+                    }
+                }
+            }
+            Err(why) => {
+                println!("{}", o.put("error", json_str(&why)).line());
+                return false;
+            }
+        }
+    }
+    o.put("mode", json_str("raw-stages")).put("runs", runs.to_string());
+    for (name, all) in &times {
+        o.put(name, json_num(median(all)));
+    }
+    println!("{}", o.put("threads", workers.to_string()).line());
+    true
+}
+
 /// `--rich`: one JSON line for a picture read by `rich::read` (false: an error).
 fn rich_times(path: &Path, args: &Args) -> bool {
     use dfv_engine::{how::How, rich::read::read};
@@ -710,11 +750,13 @@ fn main() -> ExitCode {
         }
     };
     set_damage_check(args.check);
-    if args.webp_stages || args.rich || args.frames {
+    if args.webp_stages || args.raw_stages || args.rich || args.frames {
         let one = if args.rich {
             rich_times
         } else if args.frames {
             frames
+        } else if args.raw_stages {
+            raw_stages
         } else {
             webp_stages
         };

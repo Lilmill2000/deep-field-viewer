@@ -223,20 +223,20 @@ fn every_cpu_level_writes_the_same_strip() {
                 let mut first: Option<(Vec<u64>, Vec<u8>)> = None;
                 for &level in &levels {
                     let mut freq = [0u64; 1024];
-                    assert!(unsafe { run(&strip, &quants, &mut Counter { freq: &mut freq }, level) }.unwrap());
+                    assert!(unsafe { run(&strip, &mut Planes::default(), &quants, &mut Counter { freq: &mut freq }, level) }.unwrap());
                     let mut out = vec![0u8; w.next_multiple_of(16) * h.next_multiple_of(16) * bands * 7 + 4096];
                     let mut writer = unsafe { Writer::new(&codes, out.as_mut_ptr(), out.len()) };
-                    assert!(unsafe { run(&strip, &quants, &mut writer, level) }.unwrap());
+                    assert!(unsafe { run(&strip, &mut Planes::default(), &quants, &mut writer, level) }.unwrap());
                     out.truncate(writer.written());
                     let (mut kept, mut counts) = (Vec::new(), [0u64; 1024]);
-                    assert!(unsafe { run(&strip, &quants, &mut Keeper::new(&mut counts, &mut kept, &|_| true), level) }.unwrap());
+                    assert!(unsafe { run(&strip, &mut Planes::default(), &quants, &mut Keeper::new(&mut counts, &mut kept, &|_| true), level) }.unwrap());
                     assert!(counts == freq);
                     // Where it may not ask for more it has the counts all the same, and keeps nothing.
                     for may in [0, 1] {
                         let (mut none, mut counts, asked) = (Vec::with_capacity(9), Box::new([0u64; 1024]), std::cell::Cell::new(0));
                         let ask = |_| asked.replace(asked.get() + 1) < may;
                         let whole = unsafe {
-                            count_keeping(px.as_ptr(), strip.stride, w as i32, h as i32, bands as i32, hs as i32, vs as i32, quant.as_ptr(), restart as i32, &mut counts, &mut none, &ask)
+                            count_keeping(&mut Planes::default(), px.as_ptr(), strip.stride, w as i32, h as i32, bands as i32, hs as i32, vs as i32, quant.as_ptr(), restart as i32, &mut counts, &mut none, &ask)
                         };
                         let whole = whole.ok().unwrap();
                         assert!(counts[..] == freq[..] && (whole || none.capacity() == 0) && (may > 0 || !whole));
@@ -428,12 +428,54 @@ fn tables_that_lack_a_needed_code_are_refused() {
                          Codes::new(&h4[816..]).unwrap()];
             let (s, q) = strip_args(busy.as_ptr(), (w * 3) as isize, w as i32, h as i32, 3, 1, 1, quant.as_ptr(), 0, 0).ok().unwrap();
             let mut writer = Writer::new(&codes, out.as_mut_ptr(), out.len());
-            assert!(run(&s, &q, &mut writer, level).unwrap());
+            assert!(run(&s, &mut Planes::default(), &q, &mut writer, level).unwrap());
             assert!(writer.missing(), "{level:?}");
             let (s, q) = strip_args(flat.as_ptr(), (w * 3) as isize, w as i32, h as i32, 3, 1, 1, quant.as_ptr(), 0, 0).ok().unwrap();
             let mut writer = Writer::new(&codes, out.as_mut_ptr(), out.len());
-            assert!(run(&s, &q, &mut writer, level).unwrap());
+            assert!(run(&s, &mut Planes::default(), &q, &mut writer, level).unwrap());
             assert!(!writer.missing(), "{level:?}");
+        }
+    }
+}
+
+/// MCU rows coded one by one behind each other are the strip that is coded at once, and what
+/// was there before them stays.
+#[test]
+fn rows_behind_each_other_are_the_strip() {
+    use crate::api::{jpeg_strip, jpeg_strip_behind, JpegPlanes};
+    let mut quant = [3u8; 128];
+    quant[..9].fill(1);
+    let mut planes = JpegPlanes::default();
+    let mut x = 7u32;
+    for (w, h, bands) in [(201usize, 75usize, 3usize), (8, 8, 3), (1, 33, 3), (97, 40, 1), (640, 48, 3)] {
+        let px: Vec<u8> = (0..w * h * bands)
+            .map(|i| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                // (Smooth, noisy and black in turns: near and far coefficients, and long runs.)
+                match i / 900 % 3 {
+                    0 => (i / 11) as u8,
+                    1 => (x >> 24) as u8,
+                    _ => 0,
+                }
+            })
+            .collect();
+        for (hs, vs) in [(1usize, 1usize), (2, 1), (2, 2)] {
+            if bands == 1 && hs * vs > 1 {
+                continue;
+            }
+            let tables: [u8; 4 * 272] = tables_for(&px, w, h, bands as i32, hs as i32, vs as i32, &quant, 1);
+            let (w32, h32, b32, hs32, vs32) = (w as u32, h as u32, bands as u32, hs as u32, vs as u32);
+            let mut whole = Vec::new();
+            jpeg_strip(&px, w * bands, w32, h32, b32, hs32, vs32, &quant, &tables, 1, 0, &mut whole, &std::sync::atomic::AtomicI32::new(0)).unwrap();
+            let mut behind = b"before".to_vec();
+            for (k, rows) in px.chunks(8 * vs * w * bands).enumerate() {
+                if k > 0 {
+                    behind.extend([0xFF, 0xD0 + (k as u8 - 1) % 8]);
+                }
+                let high = (rows.len() / (w * bands)) as u32;
+                jpeg_strip_behind(&mut planes, rows, w * bands, w32, high, b32, hs32, vs32, &quant, &tables, &mut behind).unwrap();
+            }
+            assert!(behind[..6] == *b"before" && behind[6..] == whole[..], "{w} x {h} x {bands}, {hs} x {vs}");
         }
     }
 }

@@ -39,7 +39,7 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Condvar, Mutex, RwLock, RwLockWriteGuard};
+use std::sync::{Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use zune_core::bytestream::ZCursor;
 use zune_core::colorspace::ColorSpace;
@@ -369,6 +369,64 @@ pub fn decode_into_ended(
     let Some((layout, g, scan)) = taken(data, width, height, out.len(), Some(band_h)) else {
         return Ok(None);
     };
+    let units = g.units();
+    let row_bytes = g.width * 3;
+    let mut chunks: Vec<Mutex<Option<&mut [u8]>>> = Vec::with_capacity(units.len());
+    let mut rest = &mut out[..];
+    for u in &units {
+        let (this, after) = rest.split_at_mut((u.y1 - u.y0) * row_bytes);
+        chunks.push(Mutex::new(Some(this)));
+        rest = after;
+    }
+    // The tasks' buffers: one per task running at once, freed with the decode.
+    let scratches: Mutex<Vec<Scratch>> = Mutex::new(Vec::new());
+    let make = |i: usize, ring: &Ring| {
+        let rows = chunks[i].lock().unwrap_or_else(|p| p.into_inner()).take();
+        match rows {
+            Some(rows) => {
+                let mut s = scratches.lock().unwrap_or_else(|p| p.into_inner()).pop().unwrap_or_default();
+                let r = band(&g, ring, units[i], rows, &mut s);
+                scratches.lock().unwrap_or_else(|p| p.into_inner()).push(s);
+                r
+            }
+            None => Err(Error::internal("a band of the picture was handed out twice")),
+        }
+    };
+    // The file's pages, read ahead of stage one on a pool thread (a
+    // mapped file's pages fault in on first touch).
+    let ahead = || touch(data);
+    let stage_two = crate::work::workers_for_in(g.height, crate::work::STAGE_TWO_ROWS, workers);
+    staged(&g, &units, cancel, slots, stage_two, &make, rows_done, &ahead, &mut |feed| huffman::decode(data, &scan, &layout, feed))
+}
+
+/// Touch every page of `data`.
+fn touch(data: &[u8]) {
+    let mut sum = 0u8;
+    for page in data.chunks(4096) {
+        // SAFETY: a valid byte of the slice.
+        sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(&page[0]) });
+    }
+    std::hint::black_box(sum);
+}
+
+/// The coefficients between the stages.
+type Ring = [RwLock<Slot>];
+
+/// Both stages, side by side: stage one is `one`, on this thread, and `make(i, ring)` is
+/// stage two for `units[i]`, on at most `stage_two` threads of the pool at once.
+/// `ahead` runs on one more. What comes of it is [`decode_into_ended`]'s.
+#[allow(clippy::too_many_arguments)]
+fn staged(
+    g: &Geometry,
+    units: &[Unit],
+    cancel: &AtomicI32,
+    slots: usize,
+    stage_two: usize,
+    make: &(dyn Fn(usize, &Ring) -> Result<(), Error> + Sync),
+    rows_done: &(dyn Fn(usize) + Sync),
+    ahead: &(dyn Fn() + Sync),
+    one: &mut dyn FnMut(&mut dyn CoeffRows) -> Result<huffman::End, huffman::Refused>,
+) -> Result<Option<huffman::End>, Error> {
     if slots < 3 {
         return Err(Error::internal("the two-stage JPEG decoder needs 3 slots or more"));
     }
@@ -390,7 +448,6 @@ pub fn decode_into_ended(
             Err(e) => return Err(e),
         }
     }
-    let units = g.units();
     let mut left = vec![0; g.bands];
     let mut first_unit = vec![usize::MAX; g.bands];
     for (i, u) in units.iter().enumerate() {
@@ -399,31 +456,9 @@ pub fn decode_into_ended(
     }
     let progress = Mutex::new(Progress { left, failed: None, top: 0 });
     let changed = Condvar::new();
-    let row_bytes = g.width * 3;
-    let mut chunks: Vec<Mutex<Option<&mut [u8]>>> = Vec::with_capacity(units.len());
-    let mut rest = &mut out[..];
-    for u in &units {
-        let (this, after) = rest.split_at_mut((u.y1 - u.y0) * row_bytes);
-        chunks.push(Mutex::new(Some(this)));
-        rest = after;
-    }
-    // The tasks' buffers: one per task running at once, freed with the decode.
-    let scratches: Mutex<Vec<Scratch>> = Mutex::new(Vec::new());
     let task = |i: usize| {
         let u = units[i];
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let rows = chunks[i].lock().unwrap_or_else(|p| p.into_inner()).take();
-            match rows {
-                Some(rows) => {
-                    let mut s = scratches.lock().unwrap_or_else(|p| p.into_inner()).pop().unwrap_or_default();
-                    let r = band(&g, &ring, u, rows, &mut s);
-                    scratches.lock().unwrap_or_else(|p| p.into_inner()).push(s);
-                    r
-                }
-                None => Err(Error::internal("a band of the picture was handed out twice")),
-            }
-        }))
-        .unwrap_or_else(|p| Err(panic_error(p)));
+        let result = catch_unwind(AssertUnwindSafe(|| make(i, &ring))).unwrap_or_else(|p| Err(panic_error(p)));
         let mut p = progress.lock().unwrap_or_else(|p| p.into_inner());
         p.left[u.band] -= 1;
         if let Err(e) = result {
@@ -440,7 +475,6 @@ pub fn decode_into_ended(
     };
 
     // Stage two's units wait here for one of at most `stage_two` runners.
-    let stage_two = crate::work::workers_for_in(g.height, crate::work::STAGE_TWO_ROWS, workers);
     let queue: Mutex<(std::collections::VecDeque<usize>, usize)> = Mutex::new((std::collections::VecDeque::new(), 0));
     let runner = || loop {
         let i = {
@@ -458,16 +492,7 @@ pub fn decode_into_ended(
     };
     let mut stage_one: Result<huffman::End, huffman::Refused> = Err("not started");
     dfv_core::api::pool_for(stage_two).in_place_scope(|s| {
-        // The file's pages, read ahead of stage one on a pool thread (a
-        // mapped file's pages fault in on first touch).
-        s.spawn(|_| {
-            let mut sum = 0u8;
-            for page in data.chunks(4096) {
-                // SAFETY: a valid byte of the slice.
-                sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(&page[0]) });
-            }
-            std::hint::black_box(sum);
-        });
+        s.spawn(|_| ahead());
         // Fault in the slots stage one has not reached yet, one pool task each.
         for slot in ring.iter().skip(1) {
             s.spawn(move |_| {
@@ -479,9 +504,9 @@ pub fn decode_into_ended(
             });
         }
         let (runner, queue) = (&runner, &queue);
-        let (units, first_unit) = (&units, &first_unit);
+        let first_unit = &first_unit;
         let mut feed = Feed {
-            g: &g,
+            g,
             ring: &ring,
             progress: &progress,
             changed: &changed,
@@ -505,7 +530,7 @@ pub fn decode_into_ended(
                 }
             },
         };
-        stage_one = huffman::decode(data, &scan, &layout, &mut feed);
+        stage_one = one(&mut feed);
     });
     if cancel.load(Ordering::Acquire) != 0 {
         return Err(Error::cancelled());
@@ -947,15 +972,20 @@ pub(super) struct Scratch {
 }
 
 /// Stage two for unit `u`: its rows of the picture into `out`.
-fn band(g: &Geometry, ring: &[RwLock<Slot>], u: Unit, out: &mut [u8], s: &mut Scratch) -> Result<(), Error> {
-    let (b, y0, y1) = (u.band, u.y0, u.y1);
+fn band(g: &Geometry, ring: &Ring, u: Unit, out: &mut [u8], s: &mut Scratch) -> Result<(), Error> {
+    let (y0, y1) = (u.y0, u.y1);
     if out.len() != (y1 - y0) * g.width * 3 {
         return Err(Error::internal("a band of the picture of the wrong size"));
     }
-    // The bands whose coefficients this task reads, and their slots.
-    let (mut lo, mut hi) = (b, b);
+    let (lo, held) = slots_of(g, ring, u)?;
+    stage_two(g, y0, y1, out, s, &|ci, br| block_row(g, lo, &held, ci, br))
+}
+
+/// The slots of the bands whose coefficients the task of `u` reads, and the first of these.
+fn slots_of<'a>(g: &Geometry, ring: &'a Ring, u: Unit) -> Result<(usize, Vec<RwLockReadGuard<'a, Slot>>), Error> {
+    let (mut lo, mut hi) = (u.band, u.band);
     for c in &g.comps {
-        let (r0, r1) = g.rows_needed(y0, y1, c);
+        let (r0, r1) = g.rows_needed(u.y0, u.y1, c);
         let mcu_rows = |r: usize| r / 8 / c.v;
         lo = lo.min(g.band_of(mcu_rows(r0)));
         hi = hi.max(g.band_of(mcu_rows(r1 - 1)));
@@ -968,17 +998,15 @@ fn band(g: &Geometry, ring: &[RwLock<Slot>], u: Unit, out: &mut [u8], s: &mut Sc
         }
         held.push(slot);
     }
-    let coeffs = |mcu_row: usize| -> &[i16] {
-        let k = g.band_of(mcu_row);
-        let at = (mcu_row % g.mpb) * g.mcu_len;
-        &held[k - lo].data[at..at + g.mcu_len]
-    };
-    let block_row = |ci: usize, br: usize| -> &[i16] {
-        let c = &g.comps[ci];
-        let base = c.off + (br % c.v) * c.blocks * 64;
-        &coeffs(br / c.v)[base..base + c.blocks * 64]
-    };
-    stage_two(g, y0, y1, out, s, &block_row)
+    Ok((lo, held))
+}
+
+/// Row `br` of blocks of component `ci`, from the slots of the bands from `lo` on.
+fn block_row<'a>(g: &Geometry, lo: usize, held: &'a [RwLockReadGuard<Slot>], ci: usize, br: usize) -> &'a [i16] {
+    let c = &g.comps[ci];
+    let mcu_row = br / c.v;
+    let base = (mcu_row % g.mpb) * g.mcu_len + c.off + (br % c.v) * c.blocks * 64;
+    &held[g.band_of(mcu_row) - lo].data[base..base + c.blocks * 64]
 }
 
 /// Stage two proper for picture rows `y0..y1` into `out`: dequantise, IDCT,
@@ -1123,6 +1151,250 @@ struct Rolling {
 /// Lines kept of the MCU row before.
 const KEPT: usize = 2;
 
+/// Rows that a picture is given on in, at most (of whole MCUs of any kind).
+pub(crate) const GIVEN: usize = 16;
+
+/// Takes the picture's rows from the one given on, [`GIVEN`] of them or, at the end, the rest.
+pub(crate) type Take<'a> = dyn FnMut(usize, &[u8]) -> Result<(), Error> + 'a;
+
+/// Who gives the rows of band `b` of a picture to a [`Take`], from the top.
+pub(crate) type Give<'a> = dyn FnMut(&mut Take) -> Result<(), Error> + 'a;
+
+/// A [`Rolling`] whose rows are given on as they are made, from memory that stays in the
+/// processor's cache.
+struct Giving {
+    rolling: Rolling,
+    /// Rows of the picture that may be asked for, and the one from which they are given.
+    ready: usize,
+    from: usize,
+    px: Vec<u8>,
+}
+
+impl Giving {
+    fn new(g: &Geometry) -> Result<Giving, Error> {
+        Ok(Giving { rolling: Rolling::new(g)?, ready: 0, from: 0, px: filled(GIVEN * g.width * 3)? })
+    }
+
+    /// Give those on that are ready, up to `to`: a multiple of [`GIVEN`] from `from` on, or the end.
+    fn give(&mut self, g: &Geometry, to: usize, take: &mut Take) -> Result<(), Error> {
+        let row = g.width * 3;
+        let ready = self.ready.min(to);
+        while self.rolling.given < ready {
+            let from = self.rolling.given;
+            let at = (from - self.from) % GIVEN;
+            let end = ready.min(from - at + GIVEN);
+            self.rolling.give(g, end, &mut self.px[at * row..(at + end - from) * row]);
+            if (end - self.from) % GIVEN == 0 || end == to {
+                take(from - at, &self.px[..(at + end - from) * row])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The rows of `u`, whose coefficients are in the ring.
+    fn unit(&mut self, g: &Geometry, ring: &Ring, u: Unit, take: &mut Take) -> Result<(), Error> {
+        let (lo, held) = slots_of(g, ring, u)?;
+        let mcu_h = 8 * g.v_max;
+        let (first, end) = (u.y0 / mcu_h, u.y1.div_ceil(mcu_h));
+        (self.rolling.given, self.ready) = (u.y0, u.y0);
+        let above = g.vertical && first > 0;
+        self.rolling.put = first - usize::from(above);
+        for row in self.rolling.put..end + usize::from(g.vertical && end < g.mcu_y) {
+            let beside = !(first..end).contains(&row);
+            let ready = self.rolling.put_some(g, beside, &|ci, r| block_row(g, lo, &held, ci, row * g.comps[ci].v + r));
+            if row >= first {
+                self.ready = ready;
+                self.give(g, u.y1, take)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Decode `data` as [`decode_into_ended`] does, but hold none of the picture: its rows are
+/// given on, [`GIVEN`] at a time, while the processor still has them in its cache (P6-R5x).
+///
+/// `each(b, give)` is called once for every band of [`BAND_H`] rows, on `workers` threads of
+/// the pool at once at most, from the top on; `give`, if it is called, gives the band's rows. `read(at)` is
+/// told how far in the file the coefficients are read. With one worker, all is done on this
+/// thread. None: the file isn't of a kind that this takes, or it is damaged, and what was
+/// given on is of no use.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_giving(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    cancel: &AtomicI32,
+    slots: usize,
+    workers: usize,
+    each: &(dyn Fn(usize, &mut Give) -> Result<(), Error> + Sync),
+    read: &(dyn Fn(usize) + Sync),
+) -> Result<Option<huffman::End>, Error> {
+    let Some((layout, g, scan)) = taken(data, width, height, width as usize * height as usize * 3, Some(BAND_H)) else {
+        return Ok(None);
+    };
+    if g.comps.len() == 4 {
+        return Ok(None);
+    }
+    let walk = huffman::Walk::new(&scan);
+    if workers <= 1 {
+        let mut walk = walk;
+        let mut coefficients = filled(g.mcu_len)?;
+        let (mut giving, mut row, mut refused, mut end) = (Giving::new(&g)?, 0, false, None);
+        for b in 0..g.bands {
+            let to = ((b + 1) * g.band_h).min(g.height);
+            let mut go = |take: &mut Take| loop {
+                giving.give(&g, to, take)?;
+                if giving.rolling.given == to {
+                    return Ok(());
+                }
+                if cancel.load(Ordering::Relaxed) != 0 {
+                    return Err(Error::cancelled());
+                }
+                let mut rows = Few { g: &g, first: row, data: &mut coefficients };
+                match huffman::decode_rows(data, &scan, &layout, &mut walk, row..row + 1, &mut rows) {
+                    Ok(e) => end = Some(e),
+                    Err(why) => {
+                        refused = true;
+                        return Err(Error::internal(why));
+                    }
+                }
+                row += 1;
+                giving.ready = giving.rolling.put(&g, &|ci, r| {
+                    let c = &g.comps[ci];
+                    &coefficients[c.off + r * c.blocks * 64..][..c.blocks * 64]
+                });
+            };
+            // (Whoever doesn't want these rows may want the next.)
+            let done = each(b, &mut go).and_then(|()| go(&mut |_, _| Ok(())));
+            if refused {
+                return Ok(None);
+            }
+            done?;
+            read(walk.at());
+        }
+        return Ok(end);
+    }
+    let units: Vec<Unit> = (0..g.bands).map(|b| Unit { band: b, y0: b * g.band_h, y1: ((b + 1) * g.band_h).min(g.height) }).collect();
+    let idle: Mutex<Vec<Giving>> = Mutex::new(Vec::new());
+    let make = |i: usize, ring: &Ring| {
+        let mut giving = idle.lock().unwrap_or_else(|p| p.into_inner()).pop();
+        // (Asked for in there: `each` has to know of every band that comes to nothing.)
+        let made = each(i, &mut |take| {
+            if giving.is_none() {
+                giving = Some(Giving::new(&g)?);
+            }
+            giving.as_mut().map_or(Ok(()), |giving| giving.unit(&g, ring, units[i], take))
+        });
+        idle.lock().unwrap_or_else(|p| p.into_inner()).extend(giving);
+        made
+    };
+    let stage_two = crate::work::workers_for_in(g.height, crate::work::STAGE_TWO_ROWS, workers);
+    let ahead = Ahead::default();
+    std::thread::scope(|s| {
+        // (Without this thread stage one waits for the file's pages itself.)
+        let _ = dfv_core::api::room_for_a_helper().and_then(|()| std::thread::Builder::new().spawn_scoped(s, || ahead.touch(data, walk.at())));
+        let _over = Over(&ahead);
+        let mut walk = walk;
+        staged(&g, &units, cancel, slots, stage_two, &make, &|_| {}, &|| {}, &mut |feed| {
+            let mut end = Err("a picture without rows");
+            for b in 0..g.bands {
+                end = Ok(huffman::decode_rows(data, &scan, &layout, &mut walk, b * g.mpb..((b + 1) * g.mpb).min(g.mcu_y), feed)?);
+                ahead.tell(walk.at(), false);
+                read(walk.at());
+            }
+            end
+        })
+    })
+}
+
+/// The rows `rows` alone of `data`, which start at an MCU row and end at one or at the
+/// picture's end, given on without another thread: [`decode_rows_on_this_thread`], whose
+/// `None` and end these are, for [`decode_giving`].
+pub(crate) fn give_rows(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    rows: std::ops::Range<u32>,
+    cancel: &AtomicI32,
+    take: &mut Take,
+) -> Result<Option<huffman::End>, Error> {
+    let (from, to) = (rows.start as usize, rows.end as usize);
+    let Some((layout, g, scan)) = taken(data, width, height, width as usize * height as usize * 3, None) else {
+        return Ok(None);
+    };
+    if from >= to || to > g.height || from % g.band_h != 0 || (to % g.band_h != 0 && to != g.height) {
+        return Err(Error::internal("rows of a JPEG that aren't whole MCU rows"));
+    }
+    let mut coefficients = filled(g.mcu_len)?;
+    let (mut giving, mut walk, mut end) = (Giving::new(&g)?, huffman::Walk::new(&scan), None);
+    (giving.rolling.given, giving.from) = (from, from);
+    for row in 0..g.mcu_y {
+        if giving.rolling.given == to {
+            break;
+        }
+        if cancel.load(Ordering::Relaxed) != 0 {
+            return Err(Error::cancelled());
+        }
+        match huffman::decode_rows(data, &scan, &layout, &mut walk, row..row + 1, &mut Few { g: &g, first: row, data: &mut coefficients }) {
+            Ok(e) => end = Some(e),
+            Err(_) => return Ok(None),
+        }
+        if (row + 2) * g.band_h <= from {
+            giving.rolling.put += 1;
+            continue;
+        }
+        // (Of the row next above them, only what is halved is made into samples.)
+        giving.ready = giving.rolling.put_some(&g, (row + 1) * g.band_h <= from, &|ci, r| {
+            let c = &g.comps[ci];
+            &coefficients[c.off + r * c.blocks * 64..][..c.blocks * 64]
+        });
+        giving.give(&g, to, take)?;
+    }
+    Ok(end)
+}
+
+/// Who touches the pages of a mapped file a little ahead of who reads it, so that they are
+/// never all in memory: how far that one is, and whether he has ended.
+#[derive(Default)]
+struct Ahead {
+    at: Mutex<(usize, bool)>,
+    changed: Condvar,
+}
+
+/// So many bytes ahead, and so many at a time.
+const AHEAD: usize = 8 << 20;
+const TOUCHED: usize = 1 << 20;
+
+impl Ahead {
+    fn tell(&self, at: usize, over: bool) {
+        *self.at.lock().unwrap_or_else(|p| p.into_inner()) = (at, over);
+        self.changed.notify_all();
+    }
+
+    fn touch(&self, data: &[u8], mut from: usize) {
+        while from < data.len() {
+            let far = |&mut (at, over): &mut (usize, bool)| !over && from >= at.saturating_add(AHEAD);
+            let now = self.at.lock().unwrap_or_else(|p| p.into_inner());
+            if self.changed.wait_while(now, far).unwrap_or_else(|p| p.into_inner()).1 {
+                return;
+            }
+            let to = (from + TOUCHED).min(data.len());
+            touch(&data[from..to]);
+            from = to;
+        }
+    }
+}
+
+/// Ends the [`Ahead`], however this goes.
+struct Over<'a>(&'a Ahead);
+
+impl Drop for Over<'_> {
+    fn drop(&mut self) {
+        self.0.tell(usize::MAX, true);
+    }
+}
+
 impl Rolling {
     fn new(g: &Geometry) -> Result<Rolling, Error> {
         let mut s = Scratch::default();
@@ -1136,8 +1408,17 @@ impl Rolling {
     /// `c`'s `v` rows of blocks in it). Gives how many rows of the picture are
     /// ready now, from its top.
     fn put<'a>(&mut self, g: &Geometry, block_row: &dyn Fn(usize, usize) -> &'a [i16]) -> usize {
+        self.put_some(g, false, block_row)
+    }
+
+    /// `put`; of the MCU row above or below the rows that are asked for `beside` is true:
+    /// only what is halved leans on it.
+    fn put_some<'a>(&mut self, g: &Geometry, beside: bool, block_row: &dyn Fn(usize, usize) -> &'a [i16]) -> usize {
         for (ci, (plane, c)) in self.s.planes.iter_mut().zip(&g.comps).enumerate() {
             plane.copy_within(8 * c.v * c.plane_w.., 0);
+            if beside && c.v == g.v_max {
+                continue;
+            }
             for (r, rows) in plane[KEPT * c.plane_w..].chunks_exact_mut(8 * c.plane_w).enumerate() {
                 g.rows.idct(block_row(ci, r), &c.steps, rows, c.plane_w);
             }

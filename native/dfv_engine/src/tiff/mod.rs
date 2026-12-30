@@ -25,6 +25,7 @@ pub mod inside;
 pub mod jpeg;
 mod lab;
 pub mod lzw;
+pub mod predictor;
 pub mod samples;
 mod scale;
 pub mod strips;
@@ -1406,7 +1407,7 @@ impl Spec {
                 samples::swap(out, size);
             }
             if self.predictor == 2 {
-                samples::unpredict(out, rows, cols, self.spp, size);
+                predictor::undo(out, rows, cols, self.spp, size);
             }
             return;
         }
@@ -1419,7 +1420,7 @@ impl Spec {
             let unpacked = samples::unpack_bits(&room[..expected.min(total)], self.bits, cols * self.spp, size, out);
             out[unpacked * size..].fill(0);
             if self.predictor == 2 {
-                samples::unpredict(out, rows, cols, self.spp, size);
+                predictor::undo(out, rows, cols, self.spp, size);
             }
         } else {
             samples::unpredict_float(room, out, rows, cols, self.spp, size);

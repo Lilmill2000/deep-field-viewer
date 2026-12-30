@@ -572,6 +572,9 @@ pub struct DecodeOptions {
     pub cancel: Option<CancelToken>,
     /// DFV CHANGE: the samples to develop `region` from (`crate::bands`), in its sensor's orientation.
     pub(crate) held: Option<std::sync::Arc<crate::bands::Held>>,
+    /// DFV CHANGE: where to write the pixels of [`OutputFormat::Rgba8`], without the alpha, if that can be done
+    /// as they are made: the frame then has none.
+    pub own: Option<std::sync::Arc<crate::own::OwnRows>>,
 }
 
 impl DecodeOptions {
@@ -637,6 +640,7 @@ impl DecodeOptions {
             camera_profile: None,
             cancel: None,
             held: None,
+            own: None,
         }
     }
 

@@ -195,8 +195,8 @@ def libvips():
     lib.vips_image_new_from_file.argtypes, lib.vips_image_new_from_file.restype = [ctypes.c_char_p], P
     lib.vips_thumbnail.argtypes = [ctypes.c_char_p, P, ctypes.c_int]
     lib.vips_image_write_to_memory.argtypes, lib.vips_image_write_to_memory.restype = [P, P], P
-    lib.vips_error_buffer.restype = ctypes.c_char_p
-    for f in (lib.vips_image_get_width, lib.vips_image_get_height):
+    lib.vips_error_buffer.restype, lib.g_free.argtypes, lib.g_free.restype = ctypes.c_char_p, [P], None
+    for f in (lib.vips_image_get_width, lib.vips_image_get_height, lib.g_object_unref):
         f.argtypes = [P]
 
     def decode(file, screen):
@@ -208,7 +208,10 @@ def libvips():
         out = im.value and lib.vips_image_write_to_memory(im, ctypes.byref(size))
         assert out, lib.vips_error_buffer()
         w, h = lib.vips_image_get_width(im), lib.vips_image_get_height(im)
-        return w, h, (ctypes.c_ubyte * size.value).from_address(out), size.value // h
+        pixels = (ctypes.c_ubyte * size.value).from_address(out)
+        weakref.finalize(pixels, lib.g_free, out)
+        lib.g_object_unref(im)
+        return w, h, pixels, size.value // h
     return decode
 
 
@@ -358,7 +361,11 @@ class Result:
         return said
 
 
-def openings(a, work, size, lacks, wic, emulated):
+OPENED = "photo.jpg", "photo422.jpg", "progressive.jpg", "photo.png", "photo.webp", "photo.heic", "photo.avif", "photo.tif"
+TO_JPEG = ("PNG", "photo.png"), ("HEIC", "photo.heic"), ("TIFF", "photo.tif")
+
+
+def openings(a, work, size, lacks, wic, emulated, names=OPENED):
     """What opens the pictures. Columns: `whole` (all cores), `one` (one), `first` (the first there is to see)."""
     truth, many, me = path(work, "truth.npy"), path(work, "many"), [sys.executable, os.path.abspath(__file__), "decode"]
 
@@ -388,7 +395,7 @@ def openings(a, work, size, lacks, wic, emulated):
 
     def add(row, who, command, columns, read, doubt=None):
         parts.append(Part(row, who, command, read, columns=columns, doubt=doubt))
-    for name in ("photo.jpg", "photo422.jpg", "progressive.jpg", "photo.png", "photo.webp", "photo.heic", "photo.avif", "photo.tif"):
+    for name in names:
         if name in lacks:
             print(f"LEFT OUT {name}: {lacks[name]}")
             continue
@@ -423,8 +430,9 @@ def openings(a, work, size, lacks, wic, emulated):
     return parts
 
 
-def conversions(a, work, size, small, many, lacks, wic, emulated):
-    """The jobs, and how each program is asked for the same: JPEG quality 90 (the folder 80) with 4:2:0; WebP libwebp's quality 92 and method 2,
+def conversions(a, work, size, small, many, lacks, wic, emulated, to_jpeg=TO_JPEG, rows=None, others=None):
+    """(`rows`: those alone. `others`, for weak.py: from a job to more programs for it, as (name, program, what makes the command, Part's `read`).)
+    The jobs, and how each program is asked for the same: JPEG quality 90 (the folder 80) with 4:2:0; WebP libwebp's quality 92 and method 2,
     which is DFV's 90; PNG with zlib's level 7 and the filters tried, where a program has such settings."""
     w, h = size[0] // 2, size[1] // 2
     im = "magick" if shutil.which("magick") else "convert" if shutil.which("convert") and not WINDOWS else None
@@ -434,23 +442,25 @@ def conversions(a, work, size, small, many, lacks, wic, emulated):
         ("JPEG to PNG", "photo.jpg", "png", [], ["-quality", "75"], "[compression=7,filter=all]", []),
         ("JPEG to WebP", "photo.jpg", "webp", ["--quality", "90"], ["-quality", "92", "-define", "webp:method=2", "-define", "webp:thread-level=1"], "[Q=92,effort=2]", None),
         *((f"{n} to JPEG", f, "jpg", ["--quality", "90", "--subsampling", "420"], jpeg, vjpeg, ["-s", "formatOptions", "90"])
-          for n, f in (("PNG", "photo.png"), ("HEIC", "photo.heic"), ("TIFF", "photo.tif"))),
+          for n, f in to_jpeg),
         ("JPEG to JPEG at half size", "photo.jpg", "jpg", ["--quality", "90", "--subsampling", "420", "--size", f"{w}x{h}"],
          ["-resize", f"{w}x{h}!", *jpeg], vjpeg, ["-s", "formatOptions", "90", "--resampleWidth", str(w)]),
         ("WebP to PNG", "photo.webp", "png", [], ["-quality", "75"], "[compression=7,filter=all]", []),
     ]
     parts, kinds = [], {"jpg": "JPEG", "png": "PNG", "webp": "WEBP"}
     for row, source, to, dfv, magick, vips, sips in jobs:
+        if rows and row not in rows:
+            continue
         if source in lacks:
             print(f"LEFT OUT '{row}': no {source}")
             continue
         file, half, check = path(work, source), "half" in row, Result(work, kinds[to], (w, h) if "half" in row else size)
         n = len(parts)
 
-        def add(who, program, make_command):
+        def add(who, program, make_command, read=None):
             out = path(work, f"out{n}-{re.sub('[^a-zA-Z]', '', who)}.{to}")
             there = program and shutil.which(program)
-            parts.append(Part(row, who, make_command(out) if there else None, out=out, check=check, doubt=emulated if program == wic else None))
+            parts.append(Part(row, who, make_command(out) if there else None, read, out, check, doubt=emulated if program == wic else None))
         add("DFV", a.app, lambda out: [a.app, "convert", file, out, *dfv])
         # (ImageMagick is told that half is enough, so that its JPEG reader may give less.)
         add(im_name, im, lambda out: [im, *(["-define", f"jpeg:size={w}x{h}"] if half else []), file, *magick, out])
@@ -465,6 +475,8 @@ def conversions(a, work, size, small, many, lacks, wic, emulated):
             add("heif-convert", "heif-convert", lambda out: ["heif-convert", "-q", "90", file, out])
         if WINDOWS and to != "webp":
             add("Windows' codecs", wic, lambda out: [wic, "convert", file, out, "90", str(w if half else 0)])
+        for other in others(file, to, (w, h) if half else None) if others else ():
+            add(*other)
     row, folder, check = f"folder of {many} JPEGs to JPEG", path(work, "many"), Result(work, "JPEG", small, many)
     files, one = sorted(glob.glob(path(folder, "*.jpg"))), ["-quality", "80", "-sampling-factor", "4:2:0"]
     mogrify = ["magick", "mogrify"] if im == "magick" else ["mogrify"]
@@ -480,7 +492,9 @@ def conversions(a, work, size, small, many, lacks, wic, emulated):
     if MAC:
         ways += [("sips", "sips", lambda out: ["sips", "-s", "format", "jpeg", "-s", "formatOptions", "80", *files, "--out", out]),
                  ("sips (one for each core)", "sips", lambda out: ["sh", "-c", f"""{each}{share}'sips -s format jpeg -s formatOptions 80 "$@" --out "{out}"' sh"""])]
-    for who, program, command in ways:
+    if rows and row not in rows:
+        return parts
+    for who, program, command, *_ in ways + (others(folder, "jpg", None) if others else []):
         out = path(work, "many-" + re.sub("[^a-zA-Z]", "", who))
         parts.append(Part(row, who, command(out) if program and shutil.which(program) else None, out=out, check=check, doubt=emulated if program == wic else None))
     return parts

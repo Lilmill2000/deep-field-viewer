@@ -14,7 +14,7 @@ pub use crate::png::PngInfo;
 
 use crate::png::read::{dfv_png_decode_mem, dfv_png_probe_mem};
 use crate::affine;
-use crate::jpeg::{count_keeping, dfv_jpeg_count, dfv_jpeg_optimal_table, dfv_jpeg_strip, write_strip};
+use crate::jpeg::{count_keeping, dfv_jpeg_count, dfv_jpeg_optimal_table, dfv_jpeg_strip, strip_behind, write_strip};
 use crate::png::dfv_png_read_slab;
 use crate::png::filter::Pixels;
 use crate::png::{decode, encode, read, zl};
@@ -520,6 +520,45 @@ fn jpeg_view(pixels: &[u8], stride: usize, width: u32, rows: u32, bands: u32) ->
     Ok((w, r, b))
 }
 
+/// What `jpeg_strip_behind` and `jpeg_count_keeping` work in: kept from strip to strip, its memory is asked for once.
+#[derive(Default)]
+pub struct JpegPlanes(crate::jpeg::Planes);
+
+/// `jpeg_strip` for the one who makes a strip an MCU row or so at a time: no restart
+/// markers, and the bytes go behind those that `out` has, which grows by as many as it
+/// takes. (On an error `out` holds what it held.)
+#[allow(clippy::too_many_arguments)]
+pub fn jpeg_strip_behind(
+    planes: &mut JpegPlanes,
+    pixels: &[u8],
+    stride: usize,
+    width: u32,
+    rows: u32,
+    bands: u32,
+    hs: u32,
+    vs: u32,
+    qtables: &[u8; 128],
+    huffman: &[u8; 4 * 272],
+    out: &mut Vec<u8>,
+) -> Result<(), CoreError> {
+    let (w, r, b) = jpeg_view(pixels, stride, width, rows, bands)?;
+    let (mw, mh) = (8 * hs.clamp(1, 2) as u64, 8 * vs.clamp(1, 2) as u64);
+    let padded = (width as u64).div_ceil(mw) * mw * (rows as u64).div_ceil(mh) * mh * bands as u64;
+    let (hs, vs) = (hs.min(i32::MAX as u32) as i32, vs.min(i32::MAX as u32) as i32);
+    // (Room for the first as in `jpeg_strip`; a strip of a photo takes a tenth of it.)
+    for each in [1, 7] {
+        let want = padded.checked_mul(each).and_then(|v| v.checked_add(JPEG_SLACK)).and_then(|v| usize::try_from(v).ok()).ok_or_else(no_memory)?;
+        if out.capacity() - out.len() < want {
+            out.try_reserve(want).map_err(|_| no_memory())?;
+        }
+        // SAFETY: `pixels` holds the rows (checked), and the tables are their sizes.
+        if run(|| unsafe { strip_behind(&mut planes.0, pixels.as_ptr(), stride as isize, w, r, b, hs, vs, qtables.as_ptr(), huffman, out) })? {
+            return Ok(());
+        }
+    }
+    Err(CoreError::new(NO_ROOM, "the native JPEG encoder ran out of room for a strip"))
+}
+
 /// Count the Huffman symbols a strip would need (`dfv_jpeg_count`), adding
 /// to `freq`: DC luma, AC luma, DC chroma, AC chroma, 256 counters each.
 ///
@@ -574,6 +613,7 @@ pub fn jpeg_count(
 /// without its pixels. False: there was no memory to keep it in, and `kept` is empty.
 #[allow(clippy::too_many_arguments)]
 pub fn jpeg_count_keeping(
+    planes: &mut JpegPlanes,
     pixels: &[u8],
     stride: usize,
     width: u32,
@@ -595,7 +635,7 @@ pub fn jpeg_count_keeping(
     }
     let (hs, vs) = (hs.min(i32::MAX as u32) as i32, vs.min(i32::MAX as u32) as i32);
     // SAFETY: `pixels` holds the rows (checked), and `qtables` 128 bytes.
-    run(|| unsafe { count_keeping(pixels.as_ptr(), stride as isize, w, r, b, hs, vs, qtables.as_ptr(), restart, freq, kept, may) })
+    run(|| unsafe { count_keeping(&mut planes.0, pixels.as_ptr(), stride as isize, w, r, b, hs, vs, qtables.as_ptr(), restart, freq, kept, may) })
 }
 
 /// The strip that `jpeg_count_keeping` kept, as `jpeg_strip` writes it: the same
@@ -1058,6 +1098,59 @@ pub unsafe fn resize_rows(
     let output = (dst.as_mut_ptr(), dst_stride as isize, dw, dh);
     let code = run(|| resize::checked(source, crop, output, Some(rows), 0, flags, threads, (0, 0), &hooks(cancel, told)))?;
     if code == OK { Ok(()) } else { Err(failed(code)) }
+}
+
+/// `resize_rows` with the weights worked out once, for a picture whose rows
+/// come one after another (P6-R5z).
+pub struct Resizer {
+    ready: resize::Ready,
+    job: resize::Job,
+    src: (u32, u32),
+    dst: (u32, u32),
+}
+
+impl Resizer {
+    /// `crop` of a source of `src` pixels becomes an output of `dst`.
+    pub fn new(src: (u32, u32), [x, y, w, h]: [f64; 4], dst: (u32, u32), flags: u32) -> Result<Resizer, CoreError> {
+        for side in [src.0, src.1, dst.0, dst.1] {
+            to_i32("resize", side)?;
+        }
+        let inside = w > 0.0 && h > 0.0 && x >= 0.0 && y >= 0.0 && x + w <= src.0 as f64 && y + h <= src.1 as f64;
+        if !inside || dst.0 == 0 || dst.1 == 0 || flags & !resize::FLAG_LINEAR != 0 {
+            return Err(CoreError::args("resize: no such box, size or flag"));
+        }
+        let job = resize::Job { level: crate::cpu::level(), filter: 0, linear: flags & resize::FLAG_LINEAR != 0, threads: 1, tile: (0, 0) };
+        let ready = run(|| resize::Ready::lanczos(src, resize::Crop { x, y, w, h }, dst, &job).map_err(|_| Fail::new(ERR_MEMORY, crate::pool::NO_MEMORY)))?;
+        Ok(Resizer { ready, job, src, dst })
+    }
+
+    /// The source rows that the output rows `rows` are made from.
+    pub fn source_rows(&self, rows: (u32, u32)) -> (u32, u32) {
+        self.ready.source_rows(rows)
+    }
+
+    /// The output's rows `rows`, as they are in the whole, made on this thread alone.
+    ///
+    /// # Safety
+    /// `src` is where row 0 of the source is or would be, `dst` the same of the output. The
+    /// rows that `source_rows` names can be read, and `rows` of the output be written: they lie
+    /// outside the source, and nobody else has them meanwhile.
+    pub unsafe fn rows(
+        &self,
+        (src, src_stride): (*const u8, usize),
+        (dst, dst_stride): (*mut u8, usize),
+        rows: (u32, u32),
+        cancel: &AtomicI32,
+    ) -> Result<(), CoreError> {
+        if rows.0 >= rows.1 || rows.1 > self.dst.1 {
+            return Err(CoreError::args("resize: no such rows"));
+        }
+        // (So it asks for no thread of the pool, whose tasks may wait for these rows.)
+        let _here = crate::pool::InCallback::enter();
+        let from = resize::Strided::new(src as *mut u8, src_stride as isize, self.src.0, self.src.1);
+        let to = resize::Strided::new(dst, dst_stride as isize, self.dst.0, self.dst.1);
+        run(|| self.ready.rows(from, to, rows, &self.job, &hooks(cancel, None)).map_err(Fail::from))
+    }
 }
 
 /// Affine resample of 8-bit RGB with Catmull-Rom (`dfv_affine_rgb8`).

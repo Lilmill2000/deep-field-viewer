@@ -268,40 +268,6 @@ fn float24(raw: u32) -> f32 {
     }
 }
 
-/// Undo TIFF's horizontal predictor (2) on samples of `size` bytes (machine
-/// order): each row of `cols` pixels of `spp` samples, wrapping as numpy's
-/// whole numbers wrap.
-pub fn unpredict(buf: &mut [u8], rows: usize, cols: usize, spp: usize, size: usize) {
-    if size == 1 {
-        return super::strips::unpredict8(buf, rows, cols, spp);
-    }
-    let row = cols * spp * size;
-    if row == 0 {
-        return;
-    }
-    for r in buf.chunks_exact_mut(row).take(rows) {
-        for i in spp..cols * spp {
-            let (a, b) = ((i - spp) * size, i * size);
-            match size {
-                2 => {
-                    let v = u16::from_le_bytes([r[a], r[a + 1]]).wrapping_add(u16::from_le_bytes([r[b], r[b + 1]]));
-                    r[b..b + 2].copy_from_slice(&v.to_le_bytes());
-                }
-                4 => {
-                    let v = u32::from_le_bytes(r[a..a + 4].try_into().unwrap())
-                        .wrapping_add(u32::from_le_bytes(r[b..b + 4].try_into().unwrap()));
-                    r[b..b + 4].copy_from_slice(&v.to_le_bytes());
-                }
-                _ => {
-                    let v = u64::from_le_bytes(r[a..a + 8].try_into().unwrap())
-                        .wrapping_add(u64::from_le_bytes(r[b..b + 8].try_into().unwrap()));
-                    r[b..b + 8].copy_from_slice(&v.to_le_bytes());
-                }
-            }
-        }
-    }
-}
-
 /// Undo the floating-point predictor (3; Adobe's Technical Note 3, as
 /// libtiff's `fpAcc` and imagecodecs' `floatpred_decode`): in each row the
 /// bytes were differenced (`spp` apart), after the samples' bytes were laid
@@ -649,7 +615,7 @@ mod tests {
     #[test]
     fn predictors() {
         let mut b: Vec<u8> = [1u16, 1, 65535, 2].iter().flat_map(|v| v.to_le_bytes()).collect();
-        unpredict(&mut b, 1, 4, 1, 2);
+        crate::tiff::predictor::undo(&mut b, 1, 4, 1, 2);
         let v: Vec<u16> = b.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         assert_eq!(v, [1, 2, 1, 3]);
         // Floats 1.0 and 2.0 (3f800000, 40000000), one sample a pixel:

@@ -1,6 +1,6 @@
 //! The kernels that ring (Lanczos3, Catmull-Rom, Mitchell), shrinking 8-bit
-//! pixels outside linear light, in whole numbers with AVX2: the common case
-//! of an export. Exact in the sense that matters (see the top of resize.rs):
+//! pixels outside linear light, in whole numbers with AVX2 or SSE4.1: the
+//! common case of an export. Exact in the sense that matters (see the top of resize.rs):
 //! nothing is clipped between the passes.
 //!
 //! Down the columns, u8 levels times Q14 weights are summed exactly in i32
@@ -18,8 +18,15 @@
 //! with the shrink faster than the float path's (which adds each source row
 //! into every output row it reaches): above an 8x shrink the float path is
 //! the faster, and it takes those. It also takes enlargements, linear light,
-//! the kernels that do not ring, every CPU without AVX2, and windows whose
+//! the kernels that do not ring, every CPU without SSE4.1, and windows whose
 //! weights could leave the i16 range (none of the three kernels has any).
+//!
+//! Without AVX2 it is the same sums sixteen samples at a time instead of 32
+//! (P6-R5z), so the pixels don't depend on the CPU. 6000 x 4000 to 3000 x
+//! 2000, one thread of a 9950X3D: 39 ms without AVX2 (69 in single
+//! precision), 35 with it. At half the width all outputs have the same
+//! weights, and eight at a time are made of planes, one for each colour
+//! (`halved`: the same sums again).
 
 use super::{tiles, wide_tile, Job, Strided, Tile, Windows};
 use crate::cpu::Level;
@@ -39,6 +46,9 @@ pub(super) struct IntWindows {
     pairs: Vec<i32>,
     /// The most any window's weights add up to, as |weight| / 16384.
     most_gain: f64,
+    /// Outputs from .. to whose windows have the same weights, an even number of them, and lie
+    /// two samples apart: of a picture made half as wide all but those at its edges.
+    halves: (u32, u32),
 }
 
 impl IntWindows {
@@ -67,7 +77,17 @@ impl IntWindows {
                 pairs.push((a | (b << 16)) as i32);
             }
         }
-        Ok(IntWindows { spans, pairs, most_gain })
+        let mut w = IntWindows { spans, pairs, most_gain, halves: (0, 0) };
+        let (all, mid) = (w.spans.len() as u32, w.spans.len() as u32 / 2);
+        if all > 0 && w.of(mid).1 % 2 == 0 {
+            let alike = |i: u32| {
+                let ((first, n, pairs), (at, taps, like)) = (w.of(i), w.of(mid));
+                first as i64 - at as i64 == 2 * (i as i64 - mid as i64) && n == taps && pairs == like
+            };
+            let from = (0..mid).rev().take_while(|&i| alike(i)).last().unwrap_or(mid);
+            w.halves = (from, (mid..all).take_while(|&i| alike(i)).last().map_or(mid, |i| i + 1));
+        }
+        Ok(w)
     }
 
     #[inline(always)]
@@ -81,8 +101,7 @@ impl IntWindows {
 pub(super) fn takes(job: &Job, ringing: bool, sx: f64, sy: f64) -> bool {
     ringing
         && !job.linear
-        && job.level == Level::Avx2
-        && std::is_x86_feature_detected!("avx2")
+        && job.level != Level::Sse2 // (what tests take for the plain path)
         && (1.0..=MOST_SHRINK).contains(&sx)
         && (1.0..=MOST_SHRINK).contains(&sy)
 }
@@ -94,98 +113,240 @@ pub(super) fn fits(across: &IntWindows, down: &IntWindows) -> bool {
     down.most_gain * 255.0 * 64.0 + 1.0 < 32767.0 && across.most_gain < 3.9
 }
 
+/// What a tile is made with.
+struct Tiled<'a> {
+    src: &'a Strided<U8x3>,
+    dst: &'a Strided<U8x3>,
+    across: &'a IntWindows,
+    down: &'a IntWindows,
+}
+
 /// One output tile.
 ///
 /// # Safety
-/// AVX2 is there; the windows lie inside the source and the tile inside the output.
-#[target_feature(enable = "avx2")]
-unsafe fn tile_avx2(src: &Strided<U8x3>, dst: &Strided<U8x3>, across: &IntWindows, down: &IntWindows, reach: (u32, u32),
-                    t: &Tile, line: &mut [i16], rows: &mut Vec<(*const u8, *const u8)>) {
+/// The CPU has what `WIDE` (AVX2; the caller is compiled for it) says; the windows lie
+/// inside the source and the tile inside the output.
+#[inline(always)]
+unsafe fn tile<const WIDE: bool>(with: &Tiled, reach: (u32, u32), t: &Tile, line: &mut [i16], rows: &mut Vec<(*const u8, *const u8)>) {
     let (c0, c1) = reach;
     let wide = (c1 - c0) as usize * 3;
-    debug_assert!(line.len() >= wide + 8);
-    let zero = _mm256_setzero_si256();
-    let half = _mm256_set1_epi32(128);
+    let (line, planes) = line.split_at_mut(wide + PAST);
+    // The outputs made many at a time, and those before and after them.
+    let (from, to) = (with.across.halves.0.clamp(t.x0, t.x1), with.across.halves.1.clamp(t.x0, t.x1));
+    let to = if planes.is_empty() || to <= from { from } else { from + (to - from) / 8 * 8 };
     for y in t.y0..t.y1 {
-        let (first, n_taps, pw) = down.of(y);
+        let (first, n_taps, pw) = with.down.of(y);
         rows.clear();
         for k in 0..pw.len() as u32 {
             let a = first + 2 * k;
             // An odd last tap is paired with itself, at weight 0.
             let b = if 2 * k + 1 < n_taps { a + 1 } else { a };
-            rows.push((src.row_ptr(a).add(c0 as usize * 3) as *const u8, src.row_ptr(b).add(c0 as usize * 3) as *const u8));
+            rows.push((with.src.row_ptr(a).add(c0 as usize * 3) as *const u8, with.src.row_ptr(b).add(c0 as usize * 3) as *const u8));
         }
-        // Down the columns: 32 samples at a time, then one at a time.
+        // Down the columns: 32 or 16 samples at a time, then one at a time.
         let out = line.as_mut_ptr();
-        let mut x = 0usize;
-        while x + 32 <= wide {
-            let (mut a0, mut a1, mut a2, mut a3) = (zero, zero, zero, zero);
-            for (k, &(pa, pb)) in rows.iter().enumerate() {
-                let w = _mm256_set1_epi32(pw[k]);
-                let a = _mm256_loadu_si256(pa.add(x) as *const __m256i);
-                let b = _mm256_loadu_si256(pb.add(x) as *const __m256i);
-                let lo = _mm256_unpacklo_epi8(a, b);
-                let hi = _mm256_unpackhi_epi8(a, b);
-                a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_unpacklo_epi8(lo, zero), w));
-                a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_unpackhi_epi8(lo, zero), w));
-                a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(_mm256_unpacklo_epi8(hi, zero), w));
-                a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(_mm256_unpackhi_epi8(hi, zero), w));
-            }
-            // Q14 x level -> level x 64, rounded (the sums are in range: see `fits`).
-            let r = |v| _mm256_srai_epi32(_mm256_add_epi32(v, half), 8);
-            let p01 = _mm256_packs_epi32(r(a0), r(a1));
-            let p23 = _mm256_packs_epi32(r(a2), r(a3));
-            _mm256_storeu_si256(out.add(x) as *mut __m256i, _mm256_permute2x128_si256(p01, p23, 0x20));
-            _mm256_storeu_si256(out.add(x + 16) as *mut __m256i, _mm256_permute2x128_si256(p01, p23, 0x31));
-            x += 32;
-        }
+        let mut x = if WIDE { columns_avx2(rows, pw, out, wide) } else { columns_sse2(rows, pw, out, wide) };
         while x < wide {
             let mut acc = 0i32;
-            for (k, &(pa, pb)) in rows.iter().enumerate() {
-                let wa = pw[k] as i16 as i32;
-                let wb = (pw[k] >> 16) as i16 as i32;
-                acc += wa * *pa.add(x) as i32 + wb * *pb.add(x) as i32;
+            for (&(pa, pb), w) in rows.iter().zip(pw) {
+                acc += *w as i16 as i32 * *pa.add(x) as i32 + (*w >> 16) as i16 as i32 * *pb.add(x) as i32;
             }
             *out.add(x) = ((acc + 128) >> 8) as i16;
             x += 1;
         }
-        // Along the row: two pixels' worth of taps per multiply-add, four lanes
-        // a pixel (the fourth is not a colour), rounded and clipped once.
-        let d = dst.row_ptr(y).add(t.x0 as usize * 3);
-        let round = _mm_set1_epi32(1 << 19);
-        let lp = line.as_ptr();
-        for ox in t.x0..t.x1 {
-            let (first, n_taps, pw) = across.of(ox);
-            let mut p = lp.add((first - c0) as usize * 3);
-            let (mut s0, mut s1) = (_mm_setzero_si128(), _mm_setzero_si128());
-            let full = (n_taps / 2) as usize;
-            let mut k = 0;
-            while k + 2 <= full {
-                let q0 = _mm_unpacklo_epi16(_mm_loadl_epi64(p as *const __m128i), _mm_loadl_epi64(p.add(3) as *const __m128i));
-                let q1 = _mm_unpacklo_epi16(_mm_loadl_epi64(p.add(6) as *const __m128i), _mm_loadl_epi64(p.add(9) as *const __m128i));
-                s0 = _mm_add_epi32(s0, _mm_madd_epi16(q0, _mm_set1_epi32(pw[k])));
-                s1 = _mm_add_epi32(s1, _mm_madd_epi16(q1, _mm_set1_epi32(pw[k + 1])));
-                p = p.add(12);
-                k += 2;
-            }
-            if k < full {
-                let q0 = _mm_unpacklo_epi16(_mm_loadl_epi64(p as *const __m128i), _mm_loadl_epi64(p.add(3) as *const __m128i));
-                s0 = _mm_add_epi32(s0, _mm_madd_epi16(q0, _mm_set1_epi32(pw[k])));
-                p = p.add(6);
-                k += 1;
-            }
-            if n_taps & 1 == 1 {
-                let q0 = _mm_unpacklo_epi16(_mm_loadl_epi64(p as *const __m128i), _mm_setzero_si128());
-                s1 = _mm_add_epi32(s1, _mm_madd_epi16(q0, _mm_set1_epi32(pw[k])));
-            }
-            let v = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(s0, s1), round), 20);
-            let b = _mm_packus_epi16(_mm_packs_epi32(v, v), v);
-            let px = _mm_cvtsi128_si32(b) as u32;
-            let o = d.add((ox - t.x0) as usize * 3);
-            *o = px as u8;
-            *o.add(1) = (px >> 8) as u8;
-            *o.add(2) = (px >> 16) as u8;
+        along(with, c0, y, line, (t.x0, from));
+        if from < to {
+            halved::<WIDE>(with, c0, y, line, planes, (from, to));
         }
+        along(with, c0, y, line, (to, t.x1));
+    }
+}
+
+#[target_feature(enable = "sse4.1")]
+unsafe fn tile_sse41(with: &Tiled, reach: (u32, u32), t: &Tile, line: &mut [i16], rows: &mut Vec<(*const u8, *const u8)>) {
+    tile::<false>(with, reach, t, line, rows)
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn tile_avx2(with: &Tiled, reach: (u32, u32), t: &Tile, line: &mut [i16], rows: &mut Vec<(*const u8, *const u8)>) {
+    tile::<true>(with, reach, t, line, rows)
+}
+
+/// The sums down the columns of `rows`, pairs of source rows with the weights `pw`, for the
+/// first samples of `wide`: how many there are of them. Q14 x level becomes level x 64,
+/// rounded (the sums are in range: see `fits`).
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn columns_avx2(rows: &[(*const u8, *const u8)], pw: &[i32], out: *mut i16, wide: usize) -> usize {
+    let (zero, half) = (_mm256_setzero_si256(), _mm256_set1_epi32(128));
+    let mut x = 0;
+    while x + 32 <= wide {
+        let mut sums = [zero; 4];
+        for (&(pa, pb), w) in rows.iter().zip(pw) {
+            let w = _mm256_set1_epi32(*w);
+            let a = _mm256_loadu_si256(pa.add(x) as *const __m256i);
+            let b = _mm256_loadu_si256(pb.add(x) as *const __m256i);
+            let (lo, hi) = (_mm256_unpacklo_epi8(a, b), _mm256_unpackhi_epi8(a, b));
+            sums[0] = _mm256_add_epi32(sums[0], _mm256_madd_epi16(_mm256_unpacklo_epi8(lo, zero), w));
+            sums[1] = _mm256_add_epi32(sums[1], _mm256_madd_epi16(_mm256_unpackhi_epi8(lo, zero), w));
+            sums[2] = _mm256_add_epi32(sums[2], _mm256_madd_epi16(_mm256_unpacklo_epi8(hi, zero), w));
+            sums[3] = _mm256_add_epi32(sums[3], _mm256_madd_epi16(_mm256_unpackhi_epi8(hi, zero), w));
+        }
+        let r = |v| _mm256_srai_epi32(_mm256_add_epi32(v, half), 8);
+        let p01 = _mm256_packs_epi32(r(sums[0]), r(sums[1]));
+        let p23 = _mm256_packs_epi32(r(sums[2]), r(sums[3]));
+        _mm256_storeu_si256(out.add(x) as *mut __m256i, _mm256_permute2x128_si256(p01, p23, 0x20));
+        _mm256_storeu_si256(out.add(x + 16) as *mut __m256i, _mm256_permute2x128_si256(p01, p23, 0x31));
+        x += 32;
+    }
+    x
+}
+
+/// `columns_avx2` with what every x64 CPU has.
+#[inline(always)]
+unsafe fn columns_sse2(rows: &[(*const u8, *const u8)], pw: &[i32], out: *mut i16, wide: usize) -> usize {
+    let (zero, half) = (_mm_setzero_si128(), _mm_set1_epi32(128));
+    let mut x = 0;
+    while x + 16 <= wide {
+        let mut sums = [zero; 4];
+        for (&(pa, pb), w) in rows.iter().zip(pw) {
+            let w = _mm_set1_epi32(*w);
+            let a = _mm_loadu_si128(pa.add(x) as *const __m128i);
+            let b = _mm_loadu_si128(pb.add(x) as *const __m128i);
+            let (lo, hi) = (_mm_unpacklo_epi8(a, b), _mm_unpackhi_epi8(a, b));
+            sums[0] = _mm_add_epi32(sums[0], _mm_madd_epi16(_mm_unpacklo_epi8(lo, zero), w));
+            sums[1] = _mm_add_epi32(sums[1], _mm_madd_epi16(_mm_unpackhi_epi8(lo, zero), w));
+            sums[2] = _mm_add_epi32(sums[2], _mm_madd_epi16(_mm_unpacklo_epi8(hi, zero), w));
+            sums[3] = _mm_add_epi32(sums[3], _mm_madd_epi16(_mm_unpackhi_epi8(hi, zero), w));
+        }
+        let r = |v| _mm_srai_epi32(_mm_add_epi32(v, half), 8);
+        _mm_storeu_si128(out.add(x) as *mut __m128i, _mm_packs_epi32(r(sums[0]), r(sums[1])));
+        _mm_storeu_si128(out.add(x + 8) as *mut __m128i, _mm_packs_epi32(r(sums[2]), r(sums[3])));
+        x += 16;
+    }
+    x
+}
+
+/// Samples to spare after a row's sums: the pass along the rows reads up to a vector past them.
+const PAST: usize = 32;
+
+/// Outputs `span` of row `y`, whole eights of `IntWindows::halves`, as `along` makes them: with
+/// each colour in a plane of its own, two neighbours are the two halves of a lane, and so are the
+/// next two those of the next lane, which is the next output's.
+#[target_feature(enable = "sse4.1")]
+#[inline]
+unsafe fn halved<const WIDE: bool>(with: &Tiled, c0: u32, y: u32, line: &[i16], planes: &mut [i16], span: (u32, u32)) {
+    let (first, n_taps, pw) = with.across.of(span.0);
+    let wide = (span.1 - span.0) as usize * 2 + n_taps as usize; // (source pixels)
+    let room = planes.len() / 3;
+    assert!(room >= wide + 16 && line.len() >= ((first - c0) as usize + wide) * 3 + 24);
+    let from = line.as_ptr().add((first - c0) as usize * 3);
+    let to = planes.as_mut_ptr();
+    // Eight pixels in three registers to eight of each colour.
+    let at = |v: [i8; 8]| -> __m128i {
+        let mut m = [-1i8; 16];
+        for (i, &k) in v.iter().enumerate().filter(|(_, k)| **k >= 0) {
+            (m[2 * i], m[2 * i + 1]) = (2 * k, 2 * k + 1);
+        }
+        _mm_loadu_si128(m.as_ptr() as *const __m128i)
+    };
+    const N: i8 = -1;
+    let pick = [
+        [at([0, 3, 6, N, N, N, N, N]), at([N, N, N, 1, 4, 7, N, N]), at([N, N, N, N, N, N, 2, 5])],
+        [at([1, 4, 7, N, N, N, N, N]), at([N, N, N, 2, 5, N, N, N]), at([N, N, N, N, N, 0, 3, 6])],
+        [at([2, 5, N, N, N, N, N, N]), at([N, N, 0, 3, 6, N, N, N]), at([N, N, N, N, N, 1, 4, 7])],
+    ];
+    let mut x = 0;
+    while x < wide {
+        let v = [0, 8, 16].map(|k| from.add(3 * x + k) as *const __m128i);
+        let v = [_mm_loadu_si128(v[0]), _mm_loadu_si128(v[1]), _mm_loadu_si128(v[2])];
+        for (c, m) in pick.iter().enumerate() {
+            let p = _mm_or_si128(_mm_or_si128(_mm_shuffle_epi8(v[0], m[0]), _mm_shuffle_epi8(v[1], m[1])), _mm_shuffle_epi8(v[2], m[2]));
+            _mm_storeu_si128(to.add(c * room + x) as *mut __m128i, p);
+        }
+        x += 8;
+    }
+    let mut d = with.dst.row_ptr(y).add(span.0 as usize * 3) as *mut u8;
+    // Eight of red and then green, and of blue, to 24 bytes.
+    let bytes = |v: [i8; 16]| _mm_loadu_si128(v.as_ptr() as *const __m128i);
+    let (rg0, b0) = (bytes([0, 8, N, 1, 9, N, 2, 10, N, 3, 11, N, 4, 12, N, 5]), bytes([N, N, 0, N, N, 1, N, N, 2, N, N, 3, N, N, 4, N]));
+    let (rg1, b1) = (bytes([13, N, 6, 14, N, 7, 15, N, N, N, N, N, N, N, N, N]), bytes([N, 5, N, N, 6, N, N, 7, N, N, N, N, N, N, N, N]));
+    for o in (0..(span.1 - span.0) as usize).step_by(8) {
+        let mut sums = [_mm_setzero_si128(); 3];
+        for (c, s) in sums.iter_mut().enumerate() {
+            let p = to.add(c * room + 2 * o) as *const i16;
+            *s = if WIDE { eight_avx2(p, pw) } else { eight_sse2(p, pw) };
+        }
+        let (rg, b) = (_mm_packus_epi16(sums[0], sums[1]), _mm_packus_epi16(sums[2], sums[2]));
+        _mm_storeu_si128(d as *mut __m128i, _mm_or_si128(_mm_shuffle_epi8(rg, rg0), _mm_shuffle_epi8(b, b0)));
+        _mm_storel_epi64(d.add(16) as *mut __m128i, _mm_or_si128(_mm_shuffle_epi8(rg, rg1), _mm_shuffle_epi8(b, b1)));
+        d = d.add(24);
+    }
+}
+
+/// Eight outputs of one colour: the sums of the windows from `p` on, each two samples further.
+#[inline(always)]
+unsafe fn eight_sse2(p: *const i16, pw: &[i32]) -> __m128i {
+    let round = _mm_set1_epi32(1 << 19);
+    let (mut a, mut b) = (round, round);
+    for (k, w) in pw.iter().enumerate() {
+        let w = _mm_set1_epi32(*w);
+        a = _mm_add_epi32(a, _mm_madd_epi16(_mm_loadu_si128(p.add(2 * k) as *const __m128i), w));
+        b = _mm_add_epi32(b, _mm_madd_epi16(_mm_loadu_si128(p.add(2 * k + 8) as *const __m128i), w));
+    }
+    _mm_packs_epi32(_mm_srai_epi32(a, 20), _mm_srai_epi32(b, 20))
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn eight_avx2(p: *const i16, pw: &[i32]) -> __m128i {
+    let mut a = _mm256_set1_epi32(1 << 19);
+    for (k, w) in pw.iter().enumerate() {
+        a = _mm256_add_epi32(a, _mm256_madd_epi16(_mm256_loadu_si256(p.add(2 * k) as *const __m256i), _mm256_set1_epi32(*w)));
+    }
+    let a = _mm256_srai_epi32(a, 20);
+    _mm_packs_epi32(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1))
+}
+
+/// Outputs `span` of the tile's row `y` from its sums in `line`, whose first is column `c0`'s: two
+/// pixels' worth of taps per multiply-add, four lanes a pixel (the fourth is not a colour),
+/// rounded and clipped once.
+#[inline(always)]
+unsafe fn along(with: &Tiled, c0: u32, y: u32, line: &[i16], span: (u32, u32)) {
+    let d = with.dst.row_ptr(y);
+    let round = _mm_set1_epi32(1 << 19);
+    let lp = line.as_ptr();
+    for ox in span.0..span.1 {
+        let (first, n_taps, pw) = with.across.of(ox);
+        let mut p = lp.add((first - c0) as usize * 3);
+        let (mut s0, mut s1) = (_mm_setzero_si128(), _mm_setzero_si128());
+        let full = (n_taps / 2) as usize;
+        let mut k = 0;
+        while k + 2 <= full {
+            let q0 = _mm_unpacklo_epi16(_mm_loadl_epi64(p as *const __m128i), _mm_loadl_epi64(p.add(3) as *const __m128i));
+            let q1 = _mm_unpacklo_epi16(_mm_loadl_epi64(p.add(6) as *const __m128i), _mm_loadl_epi64(p.add(9) as *const __m128i));
+            s0 = _mm_add_epi32(s0, _mm_madd_epi16(q0, _mm_set1_epi32(pw[k])));
+            s1 = _mm_add_epi32(s1, _mm_madd_epi16(q1, _mm_set1_epi32(pw[k + 1])));
+            p = p.add(12);
+            k += 2;
+        }
+        if k < full {
+            let q0 = _mm_unpacklo_epi16(_mm_loadl_epi64(p as *const __m128i), _mm_loadl_epi64(p.add(3) as *const __m128i));
+            s0 = _mm_add_epi32(s0, _mm_madd_epi16(q0, _mm_set1_epi32(pw[k])));
+            p = p.add(6);
+            k += 1;
+        }
+        if n_taps & 1 == 1 {
+            let q0 = _mm_unpacklo_epi16(_mm_loadl_epi64(p as *const __m128i), _mm_setzero_si128());
+            s1 = _mm_add_epi32(s1, _mm_madd_epi16(q0, _mm_set1_epi32(pw[k])));
+        }
+        let v = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(s0, s1), round), 20);
+        let b = _mm_packus_epi16(_mm_packs_epi32(v, v), v);
+        let px = _mm_cvtsi128_si32(b) as u32;
+        let o = d.add(ox as usize * 3);
+        *o = px as u8;
+        *o.add(1) = (px >> 8) as u8;
+        *o.add(2) = (px >> 16) as u8;
     }
 }
 
@@ -200,16 +361,23 @@ pub(super) fn resize(src: Strided<U8x3>, dst: Strided<U8x3>, rows: (u32, u32), f
     let tiles = tiles(dst.w, rows, tile_w, tile_h);
     struct Scratch(Vec<i16>, Vec<(*const u8, *const u8)>);
     let init = || Scratch(Vec::new(), Vec::new());
+    let with = Tiled { src: &src, dst: &dst, across, down };
+    let avx2 = job.level == Level::Avx2 && std::is_x86_feature_detected!("avx2");
     pool::for_each(job.threads, tiles.len(), hooks, (0.0, 100.0), init, |sc, i| {
         let t = &tiles[i];
         let reach = fa.reach(t.x0, t.x1);
-        // Eight to spare: the pass along the rows reads four samples where a pixel has three.
-        let need = (reach.1 - reach.0) as usize * 3 + 8;
+        let wide = (reach.1 - reach.0) as usize;
+        // (The planes, where there is a use for them.)
+        let halves = across.halves.1 - across.halves.0 >= 8;
+        let need = wide * 3 + PAST + if halves { (wide + 32) * 3 } else { 0 };
         crate::grow(&mut sc.0, need).map_err(super::no_memory)?;
         sc.1.try_reserve(64).map_err(super::no_memory)?;
-        // SAFETY: AVX2 was checked by `takes`; the windows lie inside the
-        // source (Windows::new keeps them there) and the tile inside the output.
-        unsafe { tile_avx2(&src, &dst, across, down, reach, t, &mut sc.0[..need], &mut sc.1) };
+        let line = &mut sc.0[..need];
+        // SAFETY: AVX2 or SSE4.1 (`takes`) is there; the windows lie inside the source
+        // (Windows::new keeps them there) and the tile inside the output.
+        unsafe {
+            if avx2 { tile_avx2(&with, reach, t, line, &mut sc.1) } else { tile_sse41(&with, reach, t, line, &mut sc.1) }
+        };
         Ok(())
     })
 }

@@ -160,6 +160,18 @@ impl SamplingGrid {
         })
     }
 
+    /// DFV CHANGE: [`SamplingGrid::minifies`] is nowhere true. A cell's mapping is linear along
+    /// its rows and columns, so that no step in it is longer than the longest of its sides has.
+    pub(super) fn never_minifies(&self, step: f32) -> bool {
+        let (columns, at) = (self.columns as usize, &self.positions[1]);
+        let limit = step * MINIFICATION * self.cell as f32;
+        let near = |a: [f32; 2], b: [f32; 2]| {
+            (b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]) < limit * limit * 0.95
+        };
+        at.chunks_exact(columns).all(|row| row.windows(2).all(|p| near(p[0], p[1])))
+            && at.iter().zip(&at[columns..]).all(|(a, b)| near(*a, *b))
+    }
+
     /// Output pixels per source pixel is below `1 / MINIFICATION` around `(x, y)`.
     pub(super) fn minifies(&self, x: f32, y: f32, step: f32) -> bool {
         let p = self.source(1, x, y);
@@ -407,6 +419,16 @@ pub(crate) trait Finish: Sync {
         for (px, m) in corrected.chunks_exact_mut(3).zip(measured) {
             let v = self.pixel([px[0], px[1], px[2]], *m);
             px.copy_from_slice(&v);
+        }
+    }
+
+    /// DFV CHANGE: [`Finish::row`] of pixels that are as measured.
+    fn moved(&self, row: &mut [f32]) {
+        let mut measured = [[0f32; 3]; 64];
+        for px in row.chunks_mut(3 * measured.len()) {
+            let measured = &mut measured[..px.len() / 3];
+            measured.as_flattened_mut().copy_from_slice(px);
+            self.row(px, measured);
         }
     }
 }

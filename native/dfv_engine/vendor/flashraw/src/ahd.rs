@@ -27,6 +27,10 @@
 //! window 1), so results do not depend on the band, the column chunk, the thread count or the
 //! crop. Pixels closer than 6 samples to the frame border use bilinear.
 
+mod rows; // DFV CHANGE
+pub(crate) use rows::RowSink; // DFV CHANGE
+
+#[cfg(test)]
 use crate::room::zeros;
 use flashraw_core::CfaPattern;
 
@@ -90,9 +94,13 @@ impl Plan {
         })
     }
 
+    /// DFV CHANGE: this, and all of it below, is what `rows` is tested by; a develop goes by
+    /// [`Plan::develop_rows`].
+    ///
     /// [`Plan::develop`] handing the result over in column chunks: `emit(c0, cw, pixels)` gets
     /// columns `xa + c0..xa + c0 + cw` of every row (`(y1 - y0) * cw` pixels, row by row), so
     /// the caller can finish them while they are in cache.
+    #[cfg(test)]
     pub(crate) fn develop_chunks(
         &self,
         w: usize,
@@ -102,30 +110,10 @@ impl Plan {
         fetch: &mut dyn FnMut(usize, &mut [f32]),
         out: &mut crate::process::PixelSink<'_>,
     ) {
-        // The same source compiled for AVX2 (no FMA, so every lane performs the same operations
-        // in the same order: bit-identical to the baseline build) vectorises the plane loops.
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: the CPU supports AVX2 (checked above).
-            return unsafe { self.develop_avx2(w, rows, cols, wb, fetch, out) };
-        }
         self.develop_impl(w, rows, cols, wb, fetch, out)
     }
 
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    #[target_feature(enable = "avx2")]
-    unsafe fn develop_avx2(
-        &self,
-        w: usize,
-        rows: (usize, usize),
-        cols: (usize, usize),
-        wb: &[f32; 4],
-        fetch: &mut dyn FnMut(usize, &mut [f32]),
-        out: &mut crate::process::PixelSink<'_>,
-    ) {
-        self.develop_impl(w, rows, cols, wb, fetch, out)
-    }
-
+    #[cfg(test)]
     #[inline(always)]
     fn develop_impl(
         &self,
@@ -165,6 +153,7 @@ impl Plan {
     }
 
     /// The pair steps of row `i` of both candidates (columns 4 to `ec - 5` start a pair).
+    #[cfg(test)]
     #[inline(always)]
     fn pair_steps(lab: &[[Vec<f32>; 3]; 2], ec: usize, i: usize, out: &mut [PairSteps; 2]) {
         let (x0, n) = (4, ec - 8);
@@ -189,6 +178,7 @@ impl Plan {
     }
 
     /// One column chunk `c0..c1` (band columns) of the band.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn chunk(
@@ -399,6 +389,7 @@ impl Plan {
 /// Steps between neighbouring pixels of one row of one candidate: to the right (`l`, `c`), down
 /// (`dl`, `dc`), down-right (`xl`, `xc`) and down-left (`yl`, `yc`), indexed by the column of the
 /// pixel the pair starts from. `l`: absolute lightness step; `c`: squared chroma distance.
+#[cfg(test)]
 #[derive(Clone)]
 struct PairSteps {
     l: Vec<f32>,
@@ -411,6 +402,7 @@ struct PairSteps {
     yc: Vec<f32>,
 }
 
+#[cfg(test)]
 impl PairSteps {
     fn new(ec: usize) -> PairSteps {
         let v = || zeros::<f32>(ec);
@@ -419,6 +411,7 @@ impl PairSteps {
 }
 
 /// Working planes of one chunk (`er` rows of up to `CHUNK + 2 * HALO` columns).
+#[cfg(test)]
 struct Work {
     m: Vec<f32>,
     g: [Vec<f32>; 2],
@@ -434,6 +427,7 @@ struct Work {
     rd: [[PairSteps; 2]; 2],
 }
 
+#[cfg(test)]
 impl Work {
     fn new(er: usize, ec: usize) -> Work {
         let n = er * ec;
@@ -514,6 +508,41 @@ mod tests {
             }
         }
         assert!(worst < 0.02, "{worst}");
+    }
+
+    /// DFV CHANGE: rows of chunks have the bits of the whole chunk, by every kind of vector.
+    #[test]
+    fn rows_have_the_bits_of_chunks() {
+        let (w, h) = (3 * CHUNK + 101, 40);
+        let mut s = 7u32;
+        let m: Vec<f32> = (0..w * h)
+            .map(|i| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                // Noise, a flat part, and one that is above white and below black.
+                let v = (s >> 8) as f32 / (1u32 << 24) as f32;
+                if i % w < 60 { 0.25 } else if i % w > w - 70 { v * 1.5 - 0.2 } else { v }
+            })
+            .collect();
+        for origin in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let mut plan = Plan::new(&CfaPattern::RGGB, &chan(), origin).unwrap();
+            for (cols, clip) in [((HALO, w - HALO), 1.0), ((9, 10), f32::INFINITY), ((7, 7 + CHUNK + 3), 1.0)] {
+                plan.clip = clip;
+                let (rows, wb) = ((HALO + 1, h - HALO), [1.7, 1.0, 1.3, 1.0]);
+                let nc = cols.1 - cols.0;
+                let mut want = vec![[0f32; 3]; (rows.1 - rows.0) * nc];
+                let mut fetch = |y: usize, r: &mut [f32]| r.copy_from_slice(&m[y * w..(y + 1) * w]);
+                plan.develop(w, rows, cols, &wb, &mut fetch, &mut want);
+                for (kind, make) in rows::kinds() {
+                    let mut got = vec![[f32::NAN; 3]; want.len()];
+                    plan.develop_rows_by(make, w, rows, cols, &wb, &mut fetch, &mut |y, c0, [r, g, b]| {
+                        for x in 0..r.len() {
+                            got[y * nc + c0 + x] = [r[x], g[x], b[x]];
+                        }
+                    });
+                    assert!(got == want, "{kind} {origin:?} {cols:?}");
+                }
+            }
+        }
     }
 
     #[test]

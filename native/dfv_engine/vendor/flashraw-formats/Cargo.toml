@@ -15,6 +15,8 @@
 #     in some cameras, is asked for, and a refusal can be told from no EXIF;
 #   - src/misc/naked.rs: a test list missing in the published package, without
 #     which its tests don't compile;
+#   - src/few.rs (new, 29 Dec 2026, P6-R5z), lib.rs, nikon/mod.rs, pentax.rs: on two cores a
+#     Huffman stream is not guessed at from its middle as well: that took longer than reading it;
 #   - 31 files: a notice that they are under the CDDL 1.0, as parts of them derive from
 #     LibRaw (native/third_party/notices.toml, "LibRaw");
 #   - this manifest: the licence, and nothing but these lines besides. The crate's own tests are kept,

@@ -25,6 +25,7 @@ use common::fixture::{self, Want};
 use common::{sha256, Json, Parser};
 use dfv_engine::tiff::ifd::{self, Numbers};
 use dfv_engine::tiff::jpeg::{self as tiff_jpeg, JpegPage};
+use dfv_engine::tiff::predictor;
 use dfv_engine::tiff::strips::{self, Codec};
 use dfv_engine::tiff::{lzw, plain_tiff, HOW_RAW};
 use dfv_engine::{identify, messages, Budget, Error, ErrorKind, Kind, Outcome, Store};
@@ -881,7 +882,7 @@ fn the_lzw_decoder_matches_python_on_every_strip_of_the_lzw_fixtures() {
             let n = lzw::decode(piece, &mut out).unwrap_or_else(|e| panic!("{name} strip {i}: {e}"));
             assert_eq!(n, out.len(), "{name} strip {i}: decoded size");
             if p2 {
-                strips::unpredict8(&mut out, rows, pcol, spp);
+                predictor::undo(&mut out, rows, pcol, spp, 1);
             }
             for r in 0..rows.min(h - y) {
                 for c in 0..pcol.min(w - x) {

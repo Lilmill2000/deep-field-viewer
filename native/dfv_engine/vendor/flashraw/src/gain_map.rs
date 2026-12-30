@@ -141,7 +141,7 @@ impl GainRows {
         let part = |v: u32| &map.gains[v as usize * stride + first * n..v as usize * stride + (last + 1) * n];
         let tables: Vec<f32> = part(v0).iter().zip(part(v1)).map(|(&a, &b)| a + (b - a) * fv).collect();
         #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if crate::own::wide() {
             // SAFETY: the CPU supports AVX2 (checked above).
             return unsafe { self.blocks_avx2(&tables, first, cols, pixels) };
         }

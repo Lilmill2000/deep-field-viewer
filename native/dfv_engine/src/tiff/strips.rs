@@ -1,6 +1,6 @@
 //! Decoding one strip or tile of a TIFF (tifffile's `TiffPage.decode` with
-//! imagecodecs' codecs: design §5.3, ZSTD from T15, LZMA from P6-W4), the horizontal
-//! predictor for bytes, and bringing decoded 8-bit samples to 8-bit RGB
+//! imagecodecs' codecs: design §5.3, ZSTD from T15, LZMA from P6-W4), and
+//! bringing decoded 8-bit samples to 8-bit RGB
 //! (`_tiff_pixels`, imaging.py:489-517, with `to_rgb8`'s alpha step,
 //! Appendix A.4). Other sample types are in `samples.rs`.
 
@@ -619,42 +619,6 @@ fn zlib_words(r: i32) -> String {
     }
 }
 
-/// Undo TIFF's horizontal predictor (2) for 8-bit samples, in place: `rows`
-/// rows of `cols` pixels of `spp` samples, packed.
-pub fn unpredict8(buf: &mut [u8], rows: usize, cols: usize, spp: usize) {
-    let row = cols * spp;
-    if row == 0 {
-        return;
-    }
-    for r in buf.chunks_exact_mut(row).take(rows) {
-        match spp {
-            3 => {
-                let (mut a, mut b, mut c) = (r[0], r[1], r[2]);
-                for px in r[3..].chunks_exact_mut(3) {
-                    a = a.wrapping_add(px[0]);
-                    b = b.wrapping_add(px[1]);
-                    c = c.wrapping_add(px[2]);
-                    px[0] = a;
-                    px[1] = b;
-                    px[2] = c;
-                }
-            }
-            1 => {
-                let mut a = r[0];
-                for v in r[1..].iter_mut() {
-                    a = a.wrapping_add(*v);
-                    *v = a;
-                }
-            }
-            _ => {
-                for i in spp..row {
-                    r[i] = r[i].wrapping_add(r[i - spp]);
-                }
-            }
-        }
-    }
-}
-
 /// How decoded 8-bit samples become the picture's RGB (`_tiff_pixels` for
 /// uint8, imaging.py:489-517).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -841,19 +805,6 @@ mod tests {
         !data.iter().fold(!0u32, |c, &b| {
             (0..8).fold(c ^ b as u32, |c, _| if c & 1 != 0 { c >> 1 ^ 0xEDB8_8320 } else { c >> 1 })
         })
-    }
-
-    #[test]
-    fn predictor_rgb_grey_and_four() {
-        let mut rgb = vec![10, 20, 30, 1, 2, 3, 255, 255, 255];
-        unpredict8(&mut rgb, 1, 3, 3);
-        assert_eq!(rgb, vec![10, 20, 30, 11, 22, 33, 10, 21, 32]);
-        let mut grey = vec![5, 1, 1, 254, 9, 9];
-        unpredict8(&mut grey, 2, 3, 1);
-        assert_eq!(grey, vec![5, 6, 7, 254, 7, 16]);
-        let mut four = vec![1, 2, 3, 4, 1, 1, 1, 1];
-        unpredict8(&mut four, 1, 2, 4);
-        assert_eq!(four, vec![1, 2, 3, 4, 2, 3, 4, 5]);
     }
 
     #[test]

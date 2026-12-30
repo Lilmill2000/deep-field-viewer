@@ -16,6 +16,10 @@
 //! - The strips are encoded on the pool and written in order, each followed
 //!   by its restart marker, the last by EOI. What counting a strip found is
 //!   kept (`KEPT`), so that its pixels are transformed once, not twice.
+//! - From `BIG` pixels on, a source that is read anew for each pass has `FEW`
+//!   strips counted instead, and a JPEG goes `through.rs`' way where it can:
+//!   the same pixels, the file meant to be within 1 % (0.81 % larger was the most
+//!   measured; PHASE6_DESIGN 7.3, P6-R5x).
 //!
 //! The writer writes the `.part` file only. On any failure or cancel the
 //! file is closed and then removed (`encode` deletes what it began).
@@ -28,7 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use dfv_core::api::{self, CoreError};
+use dfv_core::api::{self, CoreError, JpegPlanes};
 
 use crate::error::{Error, ErrorKind};
 use crate::export::follow::Source;
@@ -53,6 +57,15 @@ pub const SAMPLE_EVERY: u64 = 8;
 /// (up to a byte for a pixel or a little more; a strip beyond is encoded anew). Nothing
 /// is of a picture of which only some strips are counted, unless its load is followed.
 const KEPT: usize = 12 << 20;
+
+/// Pixels from which a picture's tables may be made from less of it than every eighth strip,
+/// where to look at that much takes long (P6-R5x; the file is meant to be at most 1 % larger). Any
+/// smaller picture's file is the same however it is read.
+pub(super) const BIG: u64 = 50_000_000;
+
+/// The strips, evenly spread, that are counted of a picture so `BIG` whose rows are
+/// made anew each time (at least 72 there are).
+const FEW: usize = 24;
 
 /// The same while a load is followed and nothing else is at work, as long as so much is
 /// left beside it: the strips are then transformed while the decoder hasn't come to the
@@ -187,6 +200,13 @@ pub fn strip_layout(width: u32, height: u32, hs: u32, vs: u32) -> Layout {
         strips,
         restart: if mcu_rows > 1 { per_row } else { 0 },
         every: if (strips as u64) < 4 * SAMPLE_EVERY { 1 } else { SAMPLE_EVERY as u32 },
+    }
+}
+
+impl Layout {
+    /// Whether the strip that has row `y` is one of those counted.
+    pub(super) fn counts(&self, y: u32) -> bool {
+        (y / self.rows).is_multiple_of(self.every)
     }
 }
 
@@ -580,6 +600,11 @@ pub(super) fn write_from(
     if icc.is_some_and(|p| p.len().div_ceil(ICC_CHUNK) > 255) {
         return Err(Stop::Words(Error::value(ICC_TOO_BIG)));
     }
+    into_part(part, |sink| encode(sink, pixels, quality, hs, vs, icc, ppi, details, threads, cancel, times, told))
+}
+
+/// `write` into the new file `part`. Any stop closes and removes it.
+pub(super) fn into_part<T>(part: &Path, write: impl FnOnce(&mut Buffered<File>) -> Result<T, Stop>) -> Result<T, Stop> {
     let file = File::create(part).map_err(Stop::Io)?;
     let mut sink = match Buffered::new(1 << 20, file) {
         Ok(sink) => sink,
@@ -588,11 +613,11 @@ pub(super) fn write_from(
             return Err(Stop::Io(e));
         }
     };
-    let result = encode(&mut sink, pixels, quality, hs, vs, icc, ppi, details, threads, cancel, times, told);
+    let result = write(&mut sink);
     // The handle is closed before the file is removed or replaced.
     let closed = if result.is_ok() { sink.done().map(drop) } else { Ok(drop(sink)) };
     match (result, closed) {
-        (Ok(bytes), Ok(())) => Ok(bytes),
+        (Ok(done), Ok(())) => Ok(done),
         (Err(stop), _) => {
             target::remove(part);
             Err(stop)
@@ -602,6 +627,52 @@ pub(super) fn write_from(
             Err(Stop::Io(e))
         }
     }
+}
+
+/// One set of tables for the picture whose symbols are counted in `total`: as the encoder
+/// takes them, and as DHT holds them. Where not `all` were counted a symbol may
+/// have been missed that the rest of the picture uses: every possible one gets a code then.
+pub(super) fn tables(total: &[u64; 1024], all: bool, cancel: &AtomicI32) -> Result<(Box<[u8; 4 * 272]>, Vec<Vec<u8>>), Stop> {
+    let mut tables = Box::new([0u8; 4 * 272]);
+    let mut dht = Vec::with_capacity(4);
+    for t in 0..4usize {
+        let ensure = if all { 0 } else { 1 + (t % 2) as i32 };
+        let freq: &[u64; 256] = total[t * 256..(t + 1) * 256].try_into().expect("256 counts");
+        let (table, used) = api::jpeg_optimal_table(freq, ensure, cancel).map_err(Stop::Core)?;
+        tables[t * 272..(t + 1) * 272].copy_from_slice(&table);
+        let mut p = Vec::with_capacity(17 + used);
+        p.push((((t % 2) << 4) | (t / 2)) as u8);
+        p.extend_from_slice(&table[..16 + used]);
+        dht.push(p);
+    }
+    Ok((tables, dht))
+}
+
+/// Everything before the scan's data. Gives how many bytes that is.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn begin(
+    out: &mut (impl Write + ?Sized),
+    width: u32,
+    height: u32,
+    layout: &Layout,
+    quality: i64,
+    icc: Option<&[u8]>,
+    ppi: f64,
+    details: &[u8],
+    dht: &[Vec<u8>],
+) -> Result<u64, Stop> {
+    let head = header(width, height, layout, quality, icc, ppi, dht).map_err(Stop::Words)?;
+    // (The details have the resolution among them: they take its segment's place.)
+    let (start, rest) = match details {
+        [] => (head.len(), head.len()),
+        _ => (2, 4 + u16::from_be_bytes([head[4], head[5]]) as usize),
+    };
+    let mut bytes = 0;
+    for part in [&head[..start], details, &head[rest..]] {
+        out.write_all(part).map_err(Stop::Io)?;
+        bytes += part.len() as u64;
+    }
+    Ok(bytes)
 }
 
 /// `_encode_native(fh, pool, job, "sample")`. A strip's tasks start once
@@ -640,9 +711,14 @@ pub(super) fn encode(
     };
     let wait = || pixels.wait();
 
-    // The symbols of every strip, or of every 8th.
+    // The symbols of every strip, or of every 8th; of a big picture whose rows are made
+    // again for each time they are read, of fewer.
     let every = layout.every as usize;
-    let sampled: Vec<usize> = (0..layout.strips as usize).step_by(every).collect();
+    let few = every > 1 && pixels.made_anew() && width as u64 * height as u64 >= BIG;
+    let sampled: Vec<usize> = match few {
+        true => (0..FEW).map(|k| (2 * k + 1) * layout.strips as usize / (2 * FEW)).collect(),
+        false => (0..layout.strips as usize).step_by(every).collect(),
+    };
     pixels.pass(&mut sampled.iter().map(|&n| span(n)));
     // Those between them are transformed too, for as long as the last is waited for.
     let last = sampled[sampled.len() - 1];
@@ -659,7 +735,7 @@ pub(super) fn encode(
     let first_count = OnceLock::new();
     let count = |i: usize| {
         first_count.get_or_init(Instant::now);
-        let (n, counts) = (look[i], look[i] % every == 0);
+        let (n, counts) = (look[i], few || look[i] % every == 0);
         if !counts && (held.load(Ordering::Relaxed) >= most || ready(last)) {
             return Ok(None);
         }
@@ -673,7 +749,7 @@ pub(super) fn encode(
         let there_is = |bytes: usize| crate::sys::could_have(bytes as u64 + beside);
         if held.load(Ordering::Relaxed) < most && (found.capacity() >= begin || there_is(2 * begin)) {
             let _ = found.try_reserve_exact(begin);
-            api::jpeg_count_keeping(px, stride, width, rows, 3, hs, vs, &quant, 1, &mut freq, &mut found, &there_is, cancel)?;
+            api::jpeg_count_keeping(&mut JpegPlanes::default(), px, stride, width, rows, 3, hs, vs, &quant, 1, &mut freq, &mut found, &there_is, cancel)?;
             held.fetch_add(2 * found.len(), Ordering::Relaxed);
         } else if counts {
             api::jpeg_count(px, stride, width, rows, 3, hs, vs, &quant, 1, &mut freq, cancel)?;
@@ -694,34 +770,10 @@ pub(super) fn encode(
     };
     in_order_when(look.len(), 4 * threads, threads, cancel, &|i| ready(look[i]), &wait, count, add)?;
 
-    // One set of tables. A sample may have missed a symbol the rest of the
-    // picture uses: every possible symbol gets a code then.
-    let mut tables = Box::new([0u8; 4 * 272]);
-    let mut dht = Vec::with_capacity(4);
-    for t in 0..4usize {
-        let ensure = if every == 1 { 0 } else { 1 + (t % 2) as i32 };
-        let freq: &[u64; 256] = total[t * 256..(t + 1) * 256].try_into().expect("256 counts");
-        let (table, used) = api::jpeg_optimal_table(freq, ensure, cancel).map_err(Stop::Core)?;
-        tables[t * 272..(t + 1) * 272].copy_from_slice(&table);
-        let mut p = Vec::with_capacity(17 + used);
-        p.push((((t % 2) << 4) | (t / 2)) as u8);
-        p.extend_from_slice(&table[..16 + used]);
-        dht.push(p);
-    }
+    let (tables, dht) = tables(&total, every == 1, cancel)?;
     times.count_start = first_count.get().copied();
     times.count_ms = Some(counting.elapsed().as_secs_f64() * 1000.0);
-
-    let head = header(width, height, &layout, quality, icc, ppi, &dht).map_err(Stop::Words)?;
-    // (The details have the resolution among them: they take its segment's place.)
-    let (start, rest) = match details {
-        [] => (head.len(), head.len()),
-        _ => (2, 4 + u16::from_be_bytes([head[4], head[5]]) as usize),
-    };
-    let mut bytes = 0;
-    for part in [&head[..start], details, &head[rest..]] {
-        out.write_all(part).map_err(Stop::Io)?;
-        bytes += part.len() as u64;
-    }
+    let mut bytes = begin(out, width, height, &layout, quality, icc, ppi, details, &dht)?;
 
     // The strips, encoded on the pool, written in order. Buffers come back
     // to `spare` once written (Python keeps one per thread).

@@ -33,7 +33,8 @@
 #     so the small-PC profile runs the scalar code;
 #   - src/dfv_rows.rs (new), src/lib.rs, src/color_convert.rs (`libjpeg` seen in
 #     the crate): that IDCT, libjpeg's upsampling and its colours for whole rows
-#     of bytes, with SSE2, AVX2 and NEON, for dfv_engine's own decoders; and
+#     of bytes, with SSE2, SSE4.1 (and `dfv_set_sse41` in src/dfv.rs, P6-R5x),
+#     AVX2 and NEON, for dfv_engine's own decoders; and
 #     src/dfv.rs (`dfv_progressive_layout`): the layout of a progressive frame
 #     (PHASE6_DESIGN 3, P6-N3a);
 #   - src/bitstream.rs: the scans of a progressive file, which only a damaged one

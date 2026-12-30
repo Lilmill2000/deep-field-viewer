@@ -773,7 +773,8 @@ impl NefRaw<'_> {
                 let dead_row = ctx
                     .profiler
                     .time(Stage::EntropyDecode, || {
-                        nikon_huffman::decode_nikon_rows(self.src, meta, w, rows, out, w, ctx.parallel, self.declared)
+                        let guess = crate::few::guess(ctx.parallel); // DFV CHANGE
+                        nikon_huffman::decode_nikon_rows(self.src, meta, w, rows, out, w, guess, self.declared)
                     })
                     .map_err(|e| e.or_truncated(self.data.len(), unit, self.offset, self.declared))?;
                 let (len, (o, d)) = (self.data.len(), (self.offset, self.declared));

@@ -245,7 +245,7 @@ impl ToneMap {
     #[inline(always)]
     fn run(&self, src: &[[f32; 3]], dst: &mut [[f32; 3]]) {
         #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if crate::own::wide() {
             // SAFETY: the CPU supports AVX2 (checked above).
             return unsafe { self.run_avx2(src, dst) };
         }
