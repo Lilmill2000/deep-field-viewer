@@ -33,7 +33,8 @@ mod tests;
 use crate::cpu::{self, Level};
 use crate::{check_pixels, guard, pool, zeroed, Fail, NoMemory, ERR_DATA, NO_ROOM, OK};
 use dct::Quant;
-use entropy::{code_block, write_kept, Codes, Counter, Keeper, Sink, Writer};
+pub(crate) use entropy::Codes;
+use entropy::{code_block, write_kept, Both, Counter, Keeper, Sink, Writer};
 use lanes::{steps, Steps};
 use std::slice;
 
@@ -261,6 +262,29 @@ unsafe fn run<S: Sink>(s: &Strip, planes: &mut Planes, quant: &[Quant; 2], sink:
     Ok(encode_strip::<S, { cfg!(not(target_arch = "x86_64")) }>(s, planes, quant, sink, steps(level)))
 }
 
+/// `dfv_jpeg_count` with the memory of the strip before.
+///
+/// # Safety
+/// As dfv_jpeg_count, whose arguments these are.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn count(
+    planes: &mut Planes,
+    pixels: *const u8,
+    stride: isize,
+    width: i32,
+    rows: i32,
+    bands: i32,
+    hs: i32,
+    vs: i32,
+    qtables: *const u8,
+    restart_rows: i32,
+    freq: &mut [u64; 1024],
+) -> Result<(), Fail> {
+    let (strip, quant) = strip_args(pixels, stride, width, rows, bands, hs, vs, qtables, restart_rows, 0)?;
+    run(&strip, planes, &quant, &mut Counter::new(freq), cpu::level()).map_err(|_| pool::Stop::NoMemory)?;
+    Ok(())
+}
+
 /// `dfv_jpeg_count` that keeps the symbols too, in `kept` (cleared first), with the memory of
 /// the strip before: then `write_strip` can write the strip. False when there was no memory for them, or
 /// `may` said no to more: they are counted all the same.
@@ -300,14 +324,13 @@ pub(crate) unsafe fn count_keeping(
 
 /// Write the strip that `count_keeping` kept as dfv_jpeg_strip does, into the
 /// room `out` has. False: it takes more.
-pub(crate) fn write_strip(kept: &[u16], huffman: &[u8; 4 * 272], first_marker: u32, out: &mut Vec<u8>) -> Result<bool, Fail> {
+pub(crate) fn write_strip(kept: &[u16], codes: &[Codes; 4], first_marker: u32, out: &mut Vec<u8>) -> Result<bool, Fail> {
     out.clear();
-    let codes = codes(huffman)?;
     if out.capacity() < Writer::LEAST {
         return Ok(false);
     }
     // SAFETY: that many bytes of `out` are writable.
-    let mut writer = unsafe { Writer::new(&codes, out.as_mut_ptr(), out.capacity()) };
+    let mut writer = unsafe { Writer::new(codes, out.as_mut_ptr(), out.capacity()) };
     #[cfg(target_arch = "x86_64")]
     let done = if fast(cpu::level()) {
         // SAFETY: `fast` has looked at the CPU.
@@ -329,7 +352,7 @@ pub(crate) fn write_strip(kept: &[u16], huffman: &[u8; 4 * 272], first_marker: u
 }
 
 /// `dfv_jpeg_strip` without a restart marker, behind what `out` holds and into the
-/// room it has, with the memory of the strip before. False: it takes more.
+/// room it has, with the memory of the strip before; its symbols are added to `freq`. False: it takes more.
 ///
 /// # Safety
 /// As dfv_jpeg_strip, whose arguments these are.
@@ -344,17 +367,30 @@ pub(crate) unsafe fn strip_behind(
     hs: i32,
     vs: i32,
     qtables: *const u8,
-    huffman: &[u8; 4 * 272],
+    codes: &[Codes; 4],
     out: &mut Vec<u8>,
+    freq: Option<&mut [u64; 1024]>,
 ) -> Result<bool, Fail> {
     let (strip, quant) = strip_args(pixels, stride, width, rows, bands, hs, vs, qtables, 0, 0)?;
-    let codes = codes(huffman)?;
     let room = out.spare_capacity_mut();
     if room.len() < Writer::LEAST {
         return Ok(false);
     }
-    let mut writer = Writer::new(&codes, room.as_mut_ptr().cast(), room.len());
-    if !run(&strip, planes, &quant, &mut writer, cpu::level()).map_err(|_| pool::Stop::NoMemory)? {
+    let mut writer = Writer::new(codes, room.as_mut_ptr().cast(), room.len());
+    let whole = if let Some(freq) = freq {
+        // (Those of a strip that must be written once more don't count.)
+        let mut found = [0u64; 1024];
+        let mut both = Both { writer, counter: Counter::new(&mut found) };
+        let whole = run(&strip, planes, &quant, &mut both, cpu::level()).map_err(|_| pool::Stop::NoMemory)?;
+        writer = both.writer;
+        if whole && !writer.missing() {
+            freq.iter_mut().zip(found).for_each(|(all, one)| *all = all.wrapping_add(one));
+        }
+        whole
+    } else {
+        run(&strip, planes, &quant, &mut writer, cpu::level()).map_err(|_| pool::Stop::NoMemory)?
+    };
+    if !whole {
         return Ok(false);
     }
     if writer.missing() {
@@ -366,7 +402,7 @@ pub(crate) unsafe fn strip_behind(
 }
 
 /// The four Huffman tables (dfv_jpeg_strip's `huffman`).
-fn codes(h: &[u8; 4 * 272]) -> Result<[Codes; 4], Fail> {
+pub(crate) fn codes(h: &[u8; 4 * 272]) -> Result<[Codes; 4], Fail> {
     match (Codes::new(&h[..272]), Codes::new(&h[272..544]), Codes::new(&h[544..816]), Codes::new(&h[816..])) {
         (Some(a), Some(b), Some(c), Some(d)) => Ok([a, b, c, d]),
         _ => Err(Fail::args("JPEG: a Huffman table that is not a prefix code")),
@@ -518,13 +554,11 @@ pub unsafe extern "C" fn dfv_jpeg_count(
     freq: *mut u64,
 ) -> i32 {
     guard(|| {
-        let (strip, quant) = strip_args(pixels, stride, width, rows, bands, hs, vs, qtables, restart_rows, 0)?;
         if freq.is_null() || !(freq as usize).is_multiple_of(std::mem::align_of::<u64>()) {
             return Err(Fail::args("JPEG: the counters are NULL or not aligned for 64-bit numbers"));
         }
-        let mut counter = Counter::new(&mut *(freq as *mut [u64; 1024]));
-        run(&strip, &mut Planes::default(), &quant, &mut counter, cpu::level()).map_err(|_| pool::Stop::NoMemory)?;
-        Ok(OK)
+        let freq = &mut *(freq as *mut [u64; 1024]);
+        count(&mut Planes::default(), pixels, stride, width, rows, bands, hs, vs, qtables, restart_rows, freq).map(|()| OK)
     })
 }
 

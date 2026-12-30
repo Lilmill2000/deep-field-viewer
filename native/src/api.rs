@@ -14,7 +14,7 @@ pub use crate::png::PngInfo;
 
 use crate::png::read::{dfv_png_decode_mem, dfv_png_probe_mem};
 use crate::affine;
-use crate::jpeg::{count_keeping, dfv_jpeg_count, dfv_jpeg_optimal_table, dfv_jpeg_strip, strip_behind, write_strip};
+use crate::jpeg::{codes, count, count_keeping, dfv_jpeg_optimal_table, dfv_jpeg_strip, strip_behind, write_strip, Codes};
 use crate::png::dfv_png_read_slab;
 use crate::png::filter::Pixels;
 use crate::png::{decode, encode, read, zl};
@@ -520,13 +520,24 @@ fn jpeg_view(pixels: &[u8], stride: usize, width: u32, rows: u32, bands: u32) ->
     Ok((w, r, b))
 }
 
-/// What `jpeg_strip_behind` and `jpeg_count_keeping` work in: kept from strip to strip, its memory is asked for once.
+/// The codes of a file's four Huffman tables (`jpeg_strip`'s `huffman`), made once for all that is coded with
+/// them: to make them takes as long as to code some hundred blocks.
+pub struct JpegCodes(Box<[Codes; 4]>);
+
+impl JpegCodes {
+    pub fn new(huffman: &[u8; 4 * 272]) -> Result<JpegCodes, CoreError> {
+        run(|| codes(huffman)).map(|codes| JpegCodes(Box::new(codes)))
+    }
+}
+
+/// What `jpeg_strip_behind`, `jpeg_count` and `jpeg_count_keeping` work in: kept from strip to strip, its memory is asked for once.
 #[derive(Default)]
 pub struct JpegPlanes(crate::jpeg::Planes);
 
 /// `jpeg_strip` for the one who makes a strip an MCU row or so at a time: no restart
 /// markers, and the bytes go behind those that `out` has, which grows by as many as it
-/// takes. (On an error `out` holds what it held.)
+/// takes. With `freq` the strip's symbols are added to that, as `jpeg_count` does.
+/// (On an error `out` and `freq` hold what they held.)
 #[allow(clippy::too_many_arguments)]
 pub fn jpeg_strip_behind(
     planes: &mut JpegPlanes,
@@ -538,8 +549,9 @@ pub fn jpeg_strip_behind(
     hs: u32,
     vs: u32,
     qtables: &[u8; 128],
-    huffman: &[u8; 4 * 272],
+    codes: &JpegCodes,
     out: &mut Vec<u8>,
+    mut freq: Option<&mut [u64; 1024]>,
 ) -> Result<(), CoreError> {
     let (w, r, b) = jpeg_view(pixels, stride, width, rows, bands)?;
     let (mw, mh) = (8 * hs.clamp(1, 2) as u64, 8 * vs.clamp(1, 2) as u64);
@@ -551,8 +563,8 @@ pub fn jpeg_strip_behind(
         if out.capacity() - out.len() < want {
             out.try_reserve(want).map_err(|_| no_memory())?;
         }
-        // SAFETY: `pixels` holds the rows (checked), and the tables are their sizes.
-        if run(|| unsafe { strip_behind(&mut planes.0, pixels.as_ptr(), stride as isize, w, r, b, hs, vs, qtables.as_ptr(), huffman, out) })? {
+        // SAFETY: `pixels` holds the rows (checked), and `qtables` 128 bytes.
+        if run(|| unsafe { strip_behind(&mut planes.0, pixels.as_ptr(), stride as isize, w, r, b, hs, vs, qtables.as_ptr(), &codes.0, out, freq.as_deref_mut()) })? {
             return Ok(());
         }
     }
@@ -562,10 +574,11 @@ pub fn jpeg_strip_behind(
 /// Count the Huffman symbols a strip would need (`dfv_jpeg_count`), adding
 /// to `freq`: DC luma, AC luma, DC chroma, AC chroma, 256 counters each.
 ///
-/// The arguments are those of `jpeg_strip`. The strip is one piece of work:
+/// The other arguments are those of `jpeg_strip`. The strip is one piece of work:
 /// `cancel` is looked at before it starts, and a set flag leaves `freq` as it was.
 #[allow(clippy::too_many_arguments)]
 pub fn jpeg_count(
+    planes: &mut JpegPlanes,
     pixels: &[u8],
     stride: usize,
     width: u32,
@@ -583,27 +596,9 @@ pub fn jpeg_count(
     if is_cancelled(cancel) {
         return Err(cancelled());
     }
-    // SAFETY: `pixels` holds the rows (checked), `qtables` 128 bytes, and
-    // `freq` 1024 aligned counters.
-    let code = unsafe {
-        dfv_jpeg_count(
-            pixels.as_ptr(),
-            stride as isize,
-            w,
-            r,
-            b,
-            hs.min(i32::MAX as u32) as i32,
-            vs.min(i32::MAX as u32) as i32,
-            qtables.as_ptr(),
-            restart,
-            freq.as_mut_ptr(),
-        )
-    };
-    if code == OK {
-        Ok(())
-    } else {
-        Err(failed(code))
-    }
+    let (hs, vs) = (hs.min(i32::MAX as u32) as i32, vs.min(i32::MAX as u32) as i32);
+    // SAFETY: `pixels` holds the rows (checked), and `qtables` 128 bytes.
+    run(|| unsafe { count(&mut planes.0, pixels.as_ptr(), stride as isize, w, r, b, hs, vs, qtables.as_ptr(), restart, freq) })
 }
 
 /// `jpeg_count` that keeps what it finds in `kept` too (about a byte for a pixel
@@ -640,7 +635,7 @@ pub fn jpeg_count_keeping(
 
 /// The strip that `jpeg_count_keeping` kept, as `jpeg_strip` writes it: the same
 /// bytes for the same Huffman tables and marker.
-pub fn jpeg_kept_strip(kept: &[u16], huffman: &[u8; 4 * 272], first_marker: u32, out: &mut Vec<u8>, cancel: &AtomicI32) -> Result<(), CoreError> {
+pub fn jpeg_kept_strip(kept: &[u16], codes: &JpegCodes, first_marker: u32, out: &mut Vec<u8>, cancel: &AtomicI32) -> Result<(), CoreError> {
     out.clear();
     if is_cancelled(cancel) {
         return Err(cancelled());
@@ -651,7 +646,7 @@ pub fn jpeg_kept_strip(kept: &[u16], huffman: &[u8; 4 * 272], first_marker: u32,
         if out.capacity() < want {
             out.try_reserve_exact(want).map_err(|_| no_memory())?;
         }
-        if run(|| write_strip(kept, huffman, first_marker, out))? {
+        if run(|| write_strip(kept, &codes.0, first_marker, out))? {
             return Ok(());
         }
     }

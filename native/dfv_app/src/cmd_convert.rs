@@ -355,6 +355,10 @@ pub fn convert(
                 Road::Rich => "rich",
             };
             trace.set("road", json::str(road));
+            if p.reads > 0 {
+                trace.set("reads", p.reads.to_string());
+            }
+            trace.set("pieces", json::opt_str(p.pieces.as_deref()));
             trace.set("resampler", json::opt_str(saved.resampler));
             let said = words::saved(
                 &name_of(&saved.path),

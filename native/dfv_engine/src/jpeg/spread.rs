@@ -35,8 +35,10 @@ use crate::work::run_tasks;
 /// The most MCUs side by side in a piece: more than are in it but where it is quite plain.
 const WIDEST: usize = 1024;
 
-/// Bytes before a piece from which on it is read, so that what is read is right by then.
+/// Bytes before a piece from which on it is read, so that what is read is right by then; and
+/// for one that proves to be read wrongly (one in 6,000 of a photo's), from further off.
 const LEAD: usize = 512;
+const FAR: usize = 4096;
 
 /// Bytes before a piece in which a restart marker is looked for.
 const BACK: usize = 64 << 10;
@@ -45,6 +47,9 @@ const BACK: usize = 64 << 10;
 /// again: each has a stretch of the file, and is this much of it further on in it than the one before (the
 /// golden ratio, whose multiples are spread well).
 const FURTHER: f64 = 0.618_033_988_749_895;
+
+/// Who has read the scan's last MCU is no more than so many bits before its end.
+const AT_END: usize = 128;
 
 /// Blocks that are read for the readers to meet, for each at the most. (Photos take some tens.)
 const PATIENCE: usize = 2000;
@@ -73,7 +78,8 @@ pub(crate) struct Piece {
     pub rgb: Vec<Vec<u8>>,
     /// The MCUs of the file in its first row.
     pub mcus: usize,
-    /// How many times it counts, as it would have been longer but for `WIDEST`.
+    /// The bytes that were asked for by those it has: a little under 1, as its last MCU ends behind
+    /// them; more, by as much as it would have been longer, but for `WIDEST`.
     pub share: f64,
 }
 
@@ -313,14 +319,39 @@ impl<'a> Mcus<'a> {
 
 /// The piece of the MCUs that begin in the `bytes` bytes from `at` on, and of those below them for
 /// what is `high`; None if it can't be read.
-fn piece(data: &[u8], scan: &Scan, layout: &CoeffLayout, at: usize, (bytes, high): (usize, usize)) -> Result<Option<Piece>, Error> {
+fn piece(data: &[u8], scan: &Scan, layout: &CoeffLayout, at: usize, size: (usize, usize)) -> Result<Option<Piece>, Error> {
+    match piece_from(data, scan, layout, at, size, LEAD)? {
+        Tried::Wrong => piece_from(data, scan, layout, at, size, FAR).map(Tried::piece),
+        tried => Ok(tried.piece()),
+    }
+}
+
+/// What has come of reading a piece.
+enum Tried {
+    Read(Piece),
+    /// The readers met, but on a wrong way, which ended where no block can be.
+    Wrong,
+    Not,
+}
+
+impl Tried {
+    fn piece(self) -> Option<Piece> {
+        match self {
+            Tried::Read(piece) => Some(piece),
+            _ => None,
+        }
+    }
+}
+
+/// `piece`, for which it is read from `lead` bytes before it on.
+fn piece_from(data: &[u8], scan: &Scan, layout: &CoeffLayout, at: usize, (bytes, high): (usize, usize), lead: usize) -> Result<Tried, Error> {
     let mut order = Order::new();
     for &(c, dc, ac) in &scan.comps {
-        let (Some(dc), Some(ac), Some(k)) = (&scan.dc[dc], &scan.ac[ac], layout.components.get(c)) else { return Ok(None) };
+        let (Some(dc), Some(ac), Some(k)) = (&scan.dc[dc], &scan.ac[ac], layout.components.get(c)) else { return Ok(Tried::Not) };
         order.extend(std::iter::repeat_n((c, dc, ac), k.h * k.v));
     }
     let marker = |two: &[u8]| two[0] == 0xFF && matches!(two[1], 0xD0..=0xD7);
-    let (from, near) = (at.saturating_sub(LEAD), at.saturating_sub(BACK).max(scan.start));
+    let (from, near) = (at.saturating_sub(lead).max(scan.start), at.saturating_sub(BACK).max(scan.start));
     let before = match scan.restart {
         0 => None,
         // (The next one, where the last is far.)
@@ -330,17 +361,18 @@ fn piece(data: &[u8], scan: &Scan, layout: &CoeffLayout, at: usize, (bytes, high
     let known = start.is_some();
     let reader = match start {
         Some(start) => Reader::new(data, start, 0),
-        None if scan.restart > 0 => return Ok(None),
+        None if scan.restart > 0 => return Ok(Tried::Not),
         // (Not between an FF and its 0.)
         None => match begin(data, &order, from + usize::from(data[from - 1] == 0xFF)) {
             Some(reader) => reader,
-            None => return Ok(None),
+            None => return Ok(Tried::Not),
         },
     };
+    let wrong = || Ok(if known { Tried::Not } else { Tried::Wrong });
     let mut mcus = Mcus::new(reader, scan.restart);
     while mcus.bit() < 8 * at {
         if !mcus.pass(&order) {
-            return Ok(None);
+            return wrong();
         }
     }
 
@@ -352,12 +384,13 @@ fn piece(data: &[u8], scan: &Scan, layout: &CoeffLayout, at: usize, (bytes, high
     while wide < most && look.bit() < first + 8 * bytes && look.pass(&order) {
         wide += 1;
     }
-    if wide == 0 {
-        return Ok(None);
+    // (Taken as it was, the little of it that there is counted for a whole one, up to 30 times too much.)
+    if wide == 0 || (wide < most && look.bit() < (first + 8 * bytes).min((8 * data.len()).saturating_sub(AT_END))) {
+        return wrong();
     }
-    let share = ((8 * bytes) as f64 / (look.bit() - first).max(1) as f64).max(1.0);
+    let share = (8 * bytes) as f64 / (look.bit() - first).max(1) as f64;
     let part = CoeffLayout { width: wide * mcu_w, height: rows * mcu_h, mcu_x: wide, mcu_y: rows, ..layout.clone() };
-    let Some(g) = Geometry::new(&part, rows * mcu_h) else { return Ok(None) };
+    let Some(g) = Geometry::new(&part, rows * mcu_h) else { return Ok(Tried::Not) };
     let mut planes: Vec<Vec<i16>> = Vec::with_capacity(part.components.len());
     for c in 0..part.components.len() {
         planes.push(filled(part.row_len(c) * rows)?);
@@ -366,14 +399,14 @@ fn piece(data: &[u8], scan: &Scan, layout: &CoeffLayout, at: usize, (bytes, high
         let (row, x) = (mcu / layout.mcu_x.max(wide), mcu % layout.mcu_x.max(wide));
         if x >= wide {
             if !mcus.pass(&order) {
-                return Ok(None);
+                return wrong();
             }
             continue;
         }
         let mut blocks = [[0; 64]; 12];
         let mut left = blocks.iter_mut();
         if !mcus.next(&order, &mut |_| left.next().expect("an MCU has 10 at most")) {
-            return Ok(None);
+            return wrong();
         }
         let mut nth = [0; 4];
         for (&(c, ..), block) in order.iter().zip(&blocks) {
@@ -429,5 +462,71 @@ fn piece(data: &[u8], scan: &Scan, layout: &CoeffLayout, at: usize, (bytes, high
         }
         rgb.push(between);
     }
-    Ok(Some(Piece { width: part.width as u32, height: part.height as u32, rgb, mcus: wide, share }))
+    Ok(Tried::Read(Piece { width: part.width as u32, height: part.height as u32, rgb, mcus: wide, share }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::{c_int, c_void};
+
+    use turbojpeg_sys as tj;
+
+    use super::*;
+
+    const W: usize = 2400;
+    const H: usize = 2400;
+
+    fn noise() -> Vec<u8> {
+        extern "C" {
+            fn tj3Compress8(handle: *mut c_void, from: *const u8, w: c_int, pitch: c_int, h: c_int, format: c_int, to: *mut *mut u8, size: *mut usize) -> c_int;
+        }
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let px: Vec<u8> = std::iter::repeat_with(|| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .take(W * H * 3)
+        .collect();
+        // SAFETY: a compressor of its own, the picture's rows, and the buffer TurboJPEG makes, copied and freed.
+        unsafe {
+            let handle = tj::tj3Init(tj::TJINIT_TJINIT_COMPRESS as c_int);
+            for (name, value) in [(tj::TJPARAM_TJPARAM_QUALITY, 92), (tj::TJPARAM_TJPARAM_SUBSAMP, tj::TJSAMP_TJSAMP_420 as c_int)] {
+                assert_eq!(tj::tj3Set(handle, name as c_int, value), 0);
+            }
+            let (mut out, mut size) = (std::ptr::null_mut(), 0usize);
+            assert_eq!(tj3Compress8(handle, px.as_ptr(), W as c_int, 0, H as c_int, tj::TJPF_TJPF_RGB as c_int, &mut out, &mut size), 0);
+            let file = std::slice::from_raw_parts(out, size).to_vec();
+            tj::tj3Free(out.cast());
+            tj::tj3Destroy(handle);
+            file
+        }
+    }
+
+    /// The readers may meet on a wrong way. It ends soon, and such a piece was taken for one with
+    /// hardly an MCU in all its bytes, and counted for a dozen (P6-R5o).
+    #[test]
+    fn no_piece_is_read_wrongly() {
+        let file = noise();
+        let spread = Spread::new(&file, (W as u32, H as u32)).unwrap();
+        let (bytes, mcus) = spread.size();
+        let (size, end) = ((3072, 16), spread.data.len() - 8000);
+        let (mut wrong, mut none, mut of) = (0, 0, 0);
+        for at in (spread.scan.start + 5000..end).step_by(701) {
+            of += 1;
+            wrong += usize::from(matches!(piece_from(spread.data, &spread.scan, &spread.layout, at, size, LEAD).unwrap(), Tried::Wrong));
+            let Some(piece) = piece(spread.data, &spread.scan, &spread.layout, at, size).unwrap() else {
+                none += 1;
+                continue;
+            };
+            // (No MCU of noise is as long as a fifth of the piece.)
+            assert!((0.8..=1.0).contains(&piece.share), "{at}: {} MCUs count for {}", piece.mcus, piece.share);
+            let there = piece.mcus as f64 * piece.share * bytes as f64 / 3072.0 / mcus as f64;
+            assert!((0.6..1.6).contains(&there), "{at}: {there}");
+        }
+        println!("{wrong} of {of} were read wrongly at first, {none} not at all");
+        assert!(wrong > 0, "this shows nothing");
+        assert!(500 * none < of);
+    }
 }

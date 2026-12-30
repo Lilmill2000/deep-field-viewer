@@ -12,7 +12,8 @@
 //! write (every eighth strip counted): its pixels are the same, and its size is meant to be within 1 %.
 //! That is why this road is for big pictures alone (`jpeg::BIG`). Whether the pieces were right is seen at the end:
 //! those same strips are counted here as well, while they are coded. Where the old road's tables would do
-//! by more than `WRONG` better, which is rare, the picture is read once more and coded with them.
+//! by more than `WRONG` better, which is rare, the picture is read once more and coded with them. How often it was
+//! read, and why, is in the trace (`"reads"`, `"pieces"`).
 //!
 //! Where the pieces don't tell enough for that, the same strips are counted that the other roads
 //! count, so that every byte is theirs. A picture that would need a scratch file is read twice for it.
@@ -28,7 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use dfv_core::api::{self, CoreError, JpegPlanes};
+use dfv_core::api::{self, CoreError, JpegCodes, JpegPlanes};
 
 use super::jpeg::{self, is_cancelled, Layout, Stop};
 use super::progress::{Stage, Told};
@@ -144,7 +145,7 @@ fn no_memory(stop: &Stop) -> bool {
 /// `write_with`, and once more with the right tables where those of the pieces have proved wrong.
 fn write(job: &mut Job, threads: usize, picture: &WholeJpeg, by_runs: Option<&ParallelJpeg>, twice: bool) -> Result<Option<Option<String>>, Stop> {
     match write_with(job, threads, picture, by_runs, twice, None)? {
-        Written::Wrong(tables) => match write_with(job, threads, picture, by_runs, twice, Some(tables))? {
+        Written::Wrong(tables) => match write_with(job, threads, picture, by_runs, twice, Some(Ready::new(tables)?))? {
             Written::Wrong(_) => Err(Stop::Words(Error::internal("the tables of a JPEG that were counted are wrong"))),
             Written::Not => Ok(None),
             Written::Whole(warning) => Ok(Some(warning)),
@@ -167,7 +168,7 @@ enum Written {
 
 /// Write the `.part` file of `job`; `twice`: the picture is too big to be held in any way. With the tables
 /// `given`, or those that are found. Nothing is left of the file but where it is whole.
-fn write_with(job: &mut Job, threads: usize, picture: &WholeJpeg, by_runs: Option<&ParallelJpeg>, twice: bool, given: Option<Tables>) -> Result<Written, Stop> {
+fn write_with(job: &mut Job, threads: usize, picture: &WholeJpeg, by_runs: Option<&ParallelJpeg>, twice: bool, given: Option<Ready>) -> Result<Written, Stop> {
     let cancel = job.cancel;
     let (data, (width, height)) = picture.file();
     let (hs, vs) = (job.req.subsampling.0 as u32, job.req.subsampling.1 as u32);
@@ -186,7 +187,18 @@ fn write_with(job: &mut Job, threads: usize, picture: &WholeJpeg, by_runs: Optio
     if spread.is_none() && !known && !twice && threads > MANY {
         return Ok(Written::Not);
     }
-    let ask = |threads| spread.as_ref().map_or(Ok(None), |spread| likely::tables(spread, (hs, vs), &quant, threads, cancel));
+    // (In words for `--trace`: why a picture is read twice can't be told by the file.)
+    let why = OnceLock::new();
+    let ask = |threads| {
+        let Some(spread) = &spread else { return Ok(None) };
+        match likely::tables(spread, (hs, vs), &quant, threads, cancel)? {
+            Ok(tables) => Ready::new(tables).map(Some),
+            Err(said) => {
+                let _ = why.set(said);
+                Ok(None)
+            }
+        }
+    };
     let said = OnceLock::new();
     let mut from_pieces = !known;
     // (Two threads have enough to do. They ask first.)
@@ -196,20 +208,20 @@ fn write_with(job: &mut Job, threads: usize, picture: &WholeJpeg, by_runs: Optio
         let mut tables = ask(threads)?;
         if tables.is_none() && twice {
             from_pieces = false;
-            tables = source.counted(&layout, &quant, &|share| all.at(READ_TWICE * share))?;
-            if tables.is_none() {
-                return Ok(Written::Not);
-            }
+            job.phases.reads += 1;
+            let Some(counted) = source.counted(&layout, &quant, &|share| all.at(READ_TWICE * share))? else { return Ok(Written::Not) };
+            tables = Some(Ready::new(counted)?);
         }
         let _ = said.set(tables);
     }
     job.phases.count_start = Some(begun);
+    job.phases.reads += 1;
 
     let part = job.part.0.clone();
     let (embed, ppi, details) = (job.embed, job.ppi, &job.details.bytes);
-    let head = |tables: &Tables| {
+    let head = |ready: &Ready| {
         let mut head = Vec::new();
-        jpeg::begin(&mut head, width, height, &layout, quality, embed, ppi, details, &tables.1).map(|_| head)
+        jpeg::begin(&mut head, width, height, &layout, quality, embed, ppi, details, &ready.tables.1).map(|_| head)
     };
     let answered = OnceLock::new();
     let right = OnceLock::new();
@@ -281,11 +293,13 @@ fn write_with(job: &mut Job, threads: usize, picture: &WholeJpeg, by_runs: Optio
         if !lock(&coded.kept.bands).is_empty() {
             return Err(Stop::Words(Error::internal("rows of a JPEG that were kept and not coded")));
         }
-        if let (true, Some(Some((pieces, _)))) = (from_pieces, said.get()) {
+        if let (true, Some(Some(pieces))) = (from_pieces, said.get()) {
             // (Only by what is in the picture: so it is the same on any number of threads.)
             let total = lock(&coded.total);
             let tables = jpeg::tables(&total.of, coded.layout.every == 1, cancel)?;
-            if total.rows == 0 && likely::size_of_all(&total.of, pieces) > (1.0 + WRONG) * likely::size_of_all(&total.of, &tables.0) {
+            let larger = likely::size_of_all(&total.of, &pieces.tables.0) / likely::size_of_all(&total.of, &tables.0) - 1.0;
+            if total.rows == 0 && larger > WRONG {
+                let _ = why.set(format!("wrong, {:.2} % larger", 100.0 * larger));
                 let _ = right.set(tables);
                 return Err(Stop::Again);
             }
@@ -295,10 +309,27 @@ fn write_with(job: &mut Job, threads: usize, picture: &WholeJpeg, by_runs: Optio
     job.phases.count_ms = Some(answered.get().copied().unwrap_or(0.0));
     job.phases.road = if let Some(None) = said.get() { Road::Memory } else { Road::Parts };
     job.phases.encode_ms = Some(ms_since(begun));
+    if !known {
+        let of_none = if quality > FINE { "not asked: a high quality" } else if spread.is_none() { "none can be had" } else { "taken" };
+        job.phases.pieces = Some(why.into_inner().unwrap_or_else(|| of_none.into()));
+    }
     match written {
         // (Or its reader has given it up, or there was no memory to keep it.)
         Err(Stop::Again) => Ok(right.into_inner().map_or(Written::Not, Written::Wrong)),
         written => written.map(Written::Whole),
+    }
+}
+
+/// Tables, and the codes made of them once for all that is coded.
+struct Ready {
+    tables: Tables,
+    codes: JpegCodes,
+}
+
+impl Ready {
+    fn new(tables: Tables) -> Result<Ready, Stop> {
+        let codes = JpegCodes::new(&tables.0).map_err(Stop::Core)?;
+        Ok(Ready { tables, codes })
     }
 }
 
@@ -334,17 +365,18 @@ impl Source<'_> {
         let row = width as usize * 3;
         let total = Mutex::new(Box::new([0u64; 1024]));
         let stop = Mutex::new(None);
+        let idle: Mutex<Vec<JpegPlanes>> = Mutex::default();
         let given = self.give(
             &|_, of, give| {
                 // (A strip isn't lower than one MCU row, nor cut by one.)
                 if !of.clone().step_by(layout.mcu_h as usize).any(|y| layout.counts(y)) {
                     return Ok(());
                 }
-                let mut found = Box::new([0u64; 1024]);
+                let (mut found, mut planes) = (Box::new([0u64; 1024]), lock(&idle).pop().unwrap_or_default());
                 give(&mut |y, rows| {
                     for (k, rows) in rows.chunks(layout.mcu_h as usize * row).enumerate() {
                         if layout.counts(y as u32 + k as u32 * layout.mcu_h) {
-                            api::jpeg_count(rows, row, width, (rows.len() / row) as u32, 3, layout.hs, layout.vs, quant, 1, &mut found, cancel).map_err(|e| {
+                            api::jpeg_count(&mut planes, rows, row, width, (rows.len() / row) as u32, 3, layout.hs, layout.vs, quant, 1, &mut found, cancel).map_err(|e| {
                                 lock(&stop).get_or_insert(Stop::Core(e));
                                 Error::cancelled()
                             })?;
@@ -352,6 +384,7 @@ impl Source<'_> {
                     }
                     Ok(())
                 })?;
+                lock(&idle).push(planes);
                 lock(&total).iter_mut().zip(found.iter()).for_each(|(all, one)| *all += one);
                 Ok(())
             },
@@ -397,10 +430,10 @@ impl Kept {
 
     /// The data of the rows `rows` of pixels behind what `bytes` has, with a marker after each MCU row;
     /// `one` is used for each of these.
-    fn code(&self, rows: Range<u32>, tables: &[u8; 4 * 272], layout: &Layout, bytes: &mut Vec<u8>, one: &mut Vec<u8>, cancel: &AtomicI32) -> Result<(), CoreError> {
+    fn code(&self, rows: Range<u32>, codes: &JpegCodes, layout: &Layout, bytes: &mut Vec<u8>, one: &mut Vec<u8>, cancel: &AtomicI32) -> Result<(), CoreError> {
         for y in rows.step_by(layout.mcu_h as usize) {
             let symbols = std::mem::take(&mut *lock(&self.rows[y as usize / LEAST]));
-            api::jpeg_kept_strip(&symbols, tables, 0, one, cancel)?;
+            api::jpeg_kept_strip(&symbols, codes, 0, one, cancel)?;
             more(bytes, one.len() + 2).map_err(|_| CoreError { code: dfv_core::ERR_MEMORY, message: String::new() })?;
             bytes.extend_from_slice(one);
             bytes.extend_from_slice(&marker(y / layout.mcu_h, layout));
@@ -432,15 +465,15 @@ struct Coded<'a> {
     /// And who codes what was kept: an MCU row's bytes.
     coded: Mutex<Vec<Vec<u8>>>,
     /// The tables, once it is known that there are some; or that there are none, and all is kept.
-    said: &'a OnceLock<Option<Tables>>,
+    said: &'a OnceLock<Option<Ready>>,
     /// Those are of the pieces, and the strips that the other roads count tell whether they are right.
     from_pieces: bool,
     /// In that case: those from the strips that the other roads count, once all of these are read.
-    counted: OnceLock<Tables>,
+    counted: OnceLock<Ready>,
     kept: Kept,
     total: Mutex<Total>,
     /// The file's header with such tables.
-    head: &'a (dyn Fn(&Tables) -> Result<Vec<u8>, Stop> + Sync),
+    head: &'a (dyn Fn(&Ready) -> Result<Vec<u8>, Stop> + Sync),
     beside: usize,
     quant: [u8; 128],
     layout: Layout,
@@ -454,8 +487,8 @@ struct Total {
 }
 
 impl Coded<'_> {
-    fn tables(&self) -> Option<&Tables> {
-        self.said.get()?.as_ref().or_else(|| self.counted.get())
+    fn codes(&self) -> Option<&JpegCodes> {
+        self.said.get()?.as_ref().or_else(|| self.counted.get()).map(|ready| &ready.codes)
     }
 
     /// Make tables of what was counted, if all of it is and the pieces told too little. (Whoever comes last
@@ -465,15 +498,15 @@ impl Coded<'_> {
         if total.rows > 0 || !matches!(self.said.get(), Some(None)) || self.counted.get().is_some() {
             return;
         }
-        let made = jpeg::tables(&total.of, self.layout.every == 1, self.cancel).and_then(|tables| {
-            self.bands.begin(&(self.head)(&tables)?).map_err(Stop::Io)?;
-            Ok(tables)
+        let made = jpeg::tables(&total.of, self.layout.every == 1, self.cancel).and_then(Ready::new).and_then(|ready| {
+            self.bands.begin(&(self.head)(&ready)?).map_err(Stop::Io)?;
+            Ok(ready)
         });
         match made {
-            Ok(tables) => {
+            Ok(ready) => {
                 // (What comes now is behind what was kept, which may not be coded until all is read.)
                 self.bands.all_may_wait.store(true, Ordering::Relaxed);
-                let _ = self.counted.set(tables);
+                let _ = self.counted.set(ready);
             }
             Err(stop) => {
                 self.stopped(stop);
@@ -491,32 +524,20 @@ impl Coded<'_> {
         // (Whatever ends this without its bytes: nobody waits for them.)
         let whole = Whole(&self.bands);
         let (mut planes, mut symbols) = lock(&self.idle).pop().unwrap_or_default();
-        let tables = self.tables();
+        let codes = self.codes();
         let row = self.width as usize * 3;
         let mcu_h = self.layout.mcu_h as usize;
         let (l, quant, cancel) = (&self.layout, &self.quant, self.cancel);
-        let mut bytes = if tables.is_some() { self.bands.spare() } else { Vec::new() };
-        let mut one = if tables.is_some() && self.from_pieces { lock(&self.coded).pop().unwrap_or_default() } else { Vec::new() };
+        let mut bytes = if codes.is_some() { self.bands.spare() } else { Vec::new() };
         let (mut found, mut counted) = ([0u64; 1024], 0);
         give(&mut |y, rows| {
             for (k, rows) in rows.chunks(mcu_h * row).enumerate() {
                 let (y, high) = (y + k * mcu_h, (rows.len() / row) as u32);
                 let counts = l.counts(y as u32);
-                if let (Some((tables, _)), true) = (tables, counts && self.from_pieces) {
-                    counted += 1;
-                    let there = api::jpeg_count_keeping(&mut planes, rows, row, self.width, high, 3, l.hs, l.vs, quant, 1, &mut found, &mut symbols, &|_| true, cancel)
-                        .map_err(|e| self.stopped(Stop::Core(e)))?;
-                    if !there {
-                        return Err(self.stopped(Stop::Words(Error::memory(crate::messages::NO_MEMORY_SAVE))));
-                    }
-                    api::jpeg_kept_strip(&symbols, tables, 0, &mut one, cancel).map_err(|e| self.stopped(Stop::Core(e)))?;
-                    more(&mut bytes, one.len() + 2)?;
-                    bytes.extend_from_slice(&one);
-                    bytes.extend_from_slice(&marker((y / mcu_h) as u32, l));
-                    continue;
-                }
-                if let Some((tables, _)) = tables {
-                    api::jpeg_strip_behind(&mut planes, rows, row, self.width, high, 3, l.hs, l.vs, quant, tables, &mut bytes)
+                if let Some(codes) = codes {
+                    let of_all = counts && self.from_pieces;
+                    counted += usize::from(of_all);
+                    api::jpeg_strip_behind(&mut planes, rows, row, self.width, high, 3, l.hs, l.vs, quant, codes, &mut bytes, of_all.then_some(&mut found))
                         .map_err(|e| self.stopped(Stop::Core(e)))?;
                     more(&mut bytes, 2)?;
                     bytes.extend_from_slice(&marker((y / mcu_h) as u32, l));
@@ -538,15 +559,12 @@ impl Coded<'_> {
         })
         .map_err(|e| if e.kind == ErrorKind::Memory { self.stopped(Stop::Words(e)) } else { e })?;
         lock(&self.idle).push((planes, symbols));
-        if one.capacity() > 0 {
-            lock(&self.coded).push(one);
-        }
         let add = || {
             let mut total = lock(&self.total);
             total.of.iter_mut().zip(found).for_each(|(all, one)| *all += one);
             total.rows -= counted;
         };
-        if tables.is_some() {
+        if codes.is_some() {
             add();
             std::mem::forget(whole);
             self.bands.put(b, bytes, self.cancel).map_err(|e| self.stopped(Stop::Io(e)))?;
@@ -585,11 +603,11 @@ impl Coded<'_> {
 
     /// Code band `b`, which nobody else does.
     fn code_kept(&self, b: usize, rows: Range<u32>) {
-        let Some((tables, _)) = self.tables() else { return };
+        let Some(codes) = self.codes() else { return };
         let whole = Whole(&self.bands);
         let mut bytes = self.bands.spare();
         let mut one = lock(&self.coded).pop().unwrap_or_default();
-        if let Err(e) = self.kept.code(rows, tables, &self.layout, &mut bytes, &mut one, self.cancel) {
+        if let Err(e) = self.kept.code(rows, codes, &self.layout, &mut bytes, &mut one, self.cancel) {
             self.stopped(Stop::Core(e));
             return;
         }

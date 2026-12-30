@@ -242,6 +242,10 @@ pub enum Road {
 #[derive(Clone, Debug, Default)]
 pub struct Phases {
     pub road: Road,
+    /// How many times a JPEG was read that was coded while it was read, and what the pieces said that its tables
+    /// are made of (P6-R5o).
+    pub reads: u32,
+    pub pieces: Option<String>,
     /// Waiting for rows: for the load to end, or (following it, §6) for
     /// the rows of the next strip.
     pub wait_ms: Option<f64>,

@@ -61,7 +61,7 @@ Options:
   --jpeg-stages  a baseline JPEG's stages, each alone on one thread (P6-R5n):
                  Huffman decode, inverse transform, upsampling with colour;
                  then of those pixels the export's: counting symbols, coding
-                 strips, counting and keeping, writing what was kept; and
+                 strips, both at once, counting and keeping, writing what was kept; and
                  resizes to a half, a third and 1/1.7
   --rich         the picture with its transparency and all its bits, as a
                  conversion reads it (PHASE6_DESIGN 6.3)

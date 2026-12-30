@@ -718,7 +718,7 @@ def measure(a, work, begun, Image):
     tell(rows, f"{a.name} held to 2 cores and 2 GB ({held.said}), {a.rounds} rounds")
     for p in parts:
         if p.who == "DFV" and p.said and not p.failed:
-            print(f"STAGES {p.row} | {p.said.splitlines()[-1][:700]}")
+            print(f"STAGES {p.row} | {p.said.splitlines()[-1][:900]}")
     minutes = (time.monotonic() - begun) / 60
     with open(a.out, "w", encoding="utf-8") as f:
         json.dump(dict(name=a.name, platform=platform.platform(), date=time.strftime("%Y-%m-%d"), held=held.said, cannot_show=held.cannot, tools=tools, rounds=a.rounds, size=size, minutes=round(minutes, 1),

@@ -570,10 +570,10 @@ fn api_jpeg_count_table_and_strip_match_c_exports() {
         };
         // Counting: same counters, and added to what is there.
         let want = count_by_export(&px, stride, w, rows, bands, hs, vs, &quant, restart);
-        let mut freq = [0u64; 1024];
-        jpeg_count(&px, stride, w, rows, bands, hs, vs, &quant, restart, &mut freq, &go).unwrap();
+        let (mut freq, mut planes) = ([0u64; 1024], JpegPlanes::default());
+        jpeg_count(&mut planes, &px, stride, w, rows, bands, hs, vs, &quant, restart, &mut freq, &go).unwrap();
         assert!(freq == want, "counts differ for {w}x{rows} {bands} bands {hs}x{vs}");
-        jpeg_count(&px, stride, w, rows, bands, hs, vs, &quant, restart, &mut freq, &go).unwrap();
+        jpeg_count(&mut planes, &px, stride, w, rows, bands, hs, vs, &quant, restart, &mut freq, &go).unwrap();
         assert!(freq.iter().zip(&want).all(|(a, b)| *a == 2 * *b));
 
         // Tables: same bytes and count for each `ensure`.
@@ -648,15 +648,15 @@ fn api_jpeg_errors_and_cancel() {
 
     // Sizes that do not fit the slice, and sampling the export refuses.
     let mut freq = [0u64; 1024];
-    assert_eq!(jpeg_count(&px[..100], stride, w, rows, 3, 1, 1, &quant, 1, &mut freq, &go).unwrap_err().code, ERR_ARGS);
-    assert_eq!(jpeg_count(&px, stride, w, rows, 3, 1, 2, &quant, 1, &mut freq, &go).unwrap_err().code, ERR_ARGS);
+    assert_eq!(jpeg_count(&mut JpegPlanes::default(), &px[..100], stride, w, rows, 3, 1, 1, &quant, 1, &mut freq, &go).unwrap_err().code, ERR_ARGS);
+    assert_eq!(jpeg_count(&mut JpegPlanes::default(), &px, stride, w, rows, 3, 1, 2, &quant, 1, &mut freq, &go).unwrap_err().code, ERR_ARGS);
     assert!(freq.iter().all(|&f| f == 0));
 
     // A set flag stops each one before it starts.
     let freq0 = count_by_export(&px, stride, w, rows, 3, 1, 1, &quant, 1);
     let huff = tables_by_export(&freq0, [0; 4]);
     let mut freq = freq0;
-    assert_eq!(jpeg_count(&px, stride, w, rows, 3, 1, 1, &quant, 1, &mut freq, &stop).unwrap_err().code, CANCELLED);
+    assert_eq!(jpeg_count(&mut JpegPlanes::default(), &px, stride, w, rows, 3, 1, 1, &quant, 1, &mut freq, &stop).unwrap_err().code, CANCELLED);
     assert!(freq == freq0);
     let part: &[u64; 256] = freq0[..256].try_into().unwrap();
     assert_eq!(jpeg_optimal_table(part, 0, &stop).unwrap_err().code, CANCELLED);

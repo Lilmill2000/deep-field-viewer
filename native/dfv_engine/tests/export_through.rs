@@ -351,7 +351,8 @@ fn tables_that_prove_wrong_are_made_anew() {
         let begun = std::time::Instant::now();
         let done = save(&AtomicI32::new(0)).unwrap();
         let took = begun.elapsed();
-        assert_eq!(done.phases.road, Road::Parts, "{threads} threads");
+        assert_eq!((done.phases.road, done.phases.reads), (Road::Parts, 2), "{threads} threads");
+        assert!(done.phases.pieces.as_ref().is_some_and(|said| said.starts_with("wrong, ")), "{:?}", done.phases.pieces);
         assert!(fs::read(&to).unwrap() == old, "{threads} threads: other bytes than ever");
         fs::remove_file(&to).unwrap();
         for tenth in [3, 5, 6, 7, 8, 9] {
@@ -456,6 +457,30 @@ fn below_the_size_the_bytes_are_as_ever_and_others_keep_their_road() {
     }
 }
 
+/// Where the pieces lie hangs on the scan's length, so bytes behind the picture move them (as a trailer that
+/// ends as a JPEG does). At one place in twelve the pieces of an even photo had a few MCUs too many by
+/// chance, were refused, and a picture too big for the memory was read twice: 1.6 times as long (P6-R5o).
+#[test]
+fn wherever_the_pieces_lie_an_even_picture_is_read_once() {
+    let folder = Folder::new();
+    let (from, to) = (folder.at("from.jpg"), folder.at("to.jpg"));
+    // (Bytes with which it was so.)
+    for (of, sampling, coarse, behind) in [(Of::Photo, tj::TJSAMP_TJSAMP_444, 90, 35892), (Of::Photo, tj::TJSAMP_TJSAMP_444, 90, 47856), (Of::Noise, tj::TJSAMP_TJSAMP_420, 92, 997)] {
+        let mut file = others_jpeg(&picture(of, H), sampling, coarse, 0, false);
+        file.resize(file.len() + behind, 0);
+        file.extend([0xFF, 0xD9]);
+        let what = format!("{of:?}, {behind} bytes behind it");
+        let new = both(&folder, &what, &file, (2, 2));
+        let store = Arc::new(Store::open_to_save(&from, Budget { ram: 90 << 20, workers: 8 }, Default::default()).unwrap());
+        assert!(store.on_disk());
+        let req = Request { threads: 2, subsampling: (2, 2), quality: Some(90), ..Request::new(formats::save("jpeg").unwrap()) };
+        let done = export::save(&store, &req, &to, &AtomicI32::new(0)).unwrap();
+        assert_eq!((done.phases.road, done.phases.reads, done.phases.pieces.as_deref()), (Road::Parts, 1, Some("taken")), "{what}");
+        assert!(fs::read(&to).unwrap() == new, "{what}: other bytes with little memory");
+        fs::remove_file(&to).unwrap();
+    }
+}
+
 #[test]
 fn where_pieces_tell_too_little_it_is_read_twice_for_the_same_bytes_as_ever() {
     let folder = Folder::new();
@@ -470,7 +495,8 @@ fn where_pieces_tell_too_little_it_is_read_twice_for_the_same_bytes_as_ever() {
             assert_eq!(store.on_disk(), ram < 1 << 30);
             let req = Request { threads, overlap, subsampling: sampling, quality: Some(98), ..Request::new(formats::save("jpeg").unwrap()) };
             let done = export::save(&store, &req, &to, &AtomicI32::new(0)).unwrap();
-            assert_eq!(done.phases.road, if store.on_disk() { Road::Parts } else { Road::Memory }, "{threads} threads");
+            assert_eq!((done.phases.road, done.phases.reads), if store.on_disk() { (Road::Parts, 2) } else { (Road::Memory, 1) }, "{threads} threads");
+            assert!(done.phases.pieces.as_ref().is_some_and(|said| said != "taken"), "{:?}", done.phases.pieces);
             all.push(fs::read(&to).unwrap());
             fs::remove_file(&to).unwrap();
         }

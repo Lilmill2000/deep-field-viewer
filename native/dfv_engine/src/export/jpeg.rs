@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use dfv_core::api::{self, CoreError, JpegPlanes};
+use dfv_core::api::{self, CoreError, JpegCodes, JpegPlanes};
 
 use crate::error::{Error, ErrorKind};
 use crate::export::follow::Source;
@@ -752,7 +752,7 @@ pub(super) fn encode(
             api::jpeg_count_keeping(&mut JpegPlanes::default(), px, stride, width, rows, 3, hs, vs, &quant, 1, &mut freq, &mut found, &there_is, cancel)?;
             held.fetch_add(2 * found.len(), Ordering::Relaxed);
         } else if counts {
-            api::jpeg_count(px, stride, width, rows, 3, hs, vs, &quant, 1, &mut freq, cancel)?;
+            api::jpeg_count(&mut JpegPlanes::default(), px, stride, width, rows, 3, hs, vs, &quant, 1, &mut freq, cancel)?;
         }
         *kept[n].lock().unwrap_or_else(|p| p.into_inner()) = found;
         pixels.read(y0, y1);
@@ -771,6 +771,7 @@ pub(super) fn encode(
     in_order_when(look.len(), 4 * threads, threads, cancel, &|i| ready(look[i]), &wait, count, add)?;
 
     let (tables, dht) = tables(&total, every == 1, cancel)?;
+    let codes = JpegCodes::new(&tables).map_err(Stop::Core)?;
     times.count_start = first_count.get().copied();
     times.count_ms = Some(counting.elapsed().as_secs_f64() * 1000.0);
     let mut bytes = begin(out, width, height, &layout, quality, icc, ppi, details, &dht)?;
@@ -787,7 +788,7 @@ pub(super) fn encode(
         let first_marker = ((n as u64 * layout.strip_mcus as u64) % 8) as u32;
         let found = kept(n).map(|mut k| std::mem::take(&mut *k)).unwrap_or_default();
         if !found.is_empty() {
-            api::jpeg_kept_strip(&found, &tables, first_marker, &mut buf, cancel)?;
+            api::jpeg_kept_strip(&found, &codes, first_marker, &mut buf, cancel)?;
             if keeps {
                 keep::keep_symbols(found);
             }

@@ -130,15 +130,21 @@ pub fn stages(data: &[u8], warmup: usize, runs: usize) -> Result<Vec<(&'static s
     let strips = || px.chunks(STRIP * w * 3).map(|s| (s, (s.len() / w / 3) as u32));
     let (pitch, wide) = (w * 3, w as u32);
     let mut freq = Box::new([0u64; 1024]);
-    let count = |freq: &mut [u64; 1024]| strips().try_for_each(|(s, n)| api::jpeg_count(s, pitch, wide, n, 3, 2, 2, &q, 0, freq, &go));
+    let count = |freq: &mut [u64; 1024]| strips().try_for_each(|(s, n)| api::jpeg_count(&mut api::JpegPlanes::default(), s, pitch, wide, n, 3, 2, 2, &q, 0, freq, &go));
     count(&mut freq).map_err(wrong)?;
     let mut tables = [0u8; 4 * 272];
     for (t, table) in tables.chunks_mut(272).enumerate() {
         table.copy_from_slice(&api::jpeg_optimal_table(freq[t * 256..][..256].try_into().expect("256 of them"), 0, &go).map_err(wrong)?.0);
     }
+    let codes = api::JpegCodes::new(&tables).map_err(wrong)?;
     timed("count_ms", &mut || drop(count(&mut freq)));
     let (mut out, mut mcus, mut kept) = (Vec::new(), api::JpegPlanes::default(), Vec::new());
-    timed("encode_ms", &mut || strips().for_each(|(s, n)| drop(api::jpeg_strip(s, pitch, wide, n, 3, 2, 2, &q, &tables, 0, 0, &mut out, &go))));
+    for (name, counts) in [("encode_ms", false), ("encode_and_count_ms", true)] {
+        timed(name, &mut || for (s, n) in strips() {
+            out.clear();
+            drop(api::jpeg_strip_behind(&mut mcus, s, pitch, wide, n, 3, 2, 2, &q, &codes, &mut out, counts.then_some(&mut freq)));
+        });
+    }
     let mut whole = Vec::new();
     timed("count_and_keep_ms", &mut || {
         whole.clear();
@@ -147,7 +153,7 @@ pub fn stages(data: &[u8], warmup: usize, runs: usize) -> Result<Vec<(&'static s
             whole.push(std::mem::take(&mut kept));
         }
     });
-    timed("write_kept_ms", &mut || whole.iter().for_each(|kept| drop(api::jpeg_kept_strip(kept, &tables, 0, &mut out, &go))));
+    timed("write_kept_ms", &mut || whole.iter().for_each(|kept| drop(api::jpeg_kept_strip(kept, &codes, 0, &mut out, &go))));
 
     for (name, dw, dh) in [("half_ms", w / 2, h / 2), ("third_ms", w / 3, h / 3), ("by_1.7_ms", w * 10 / 17, h * 10 / 17)] {
         let mut to = vec![0u8; dw * dh * 3];

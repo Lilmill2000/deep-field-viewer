@@ -253,11 +253,11 @@ fn every_cpu_level_writes_the_same_strip() {
                         assert!(counts[..] == freq[..] && (whole || none.capacity() == 0) && (may > 0 || !whole));
                     }
                     let mut again = Vec::with_capacity(out.len() + 4096);
-                    assert!(write_strip(&kept, &tables, 5, &mut again).ok().unwrap());
+                    assert!(write_strip(&kept, &codes, 5, &mut again).ok().unwrap());
                     assert!(again == out, "kept and written: {w} x {h}, {bands} bands {hs} x {vs}, restart {restart}, {level:?}");
                     // In less room than it takes it says so.
                     let mut small = Vec::with_capacity(out.len().min(700));
-                    assert!(!write_strip(&kept, &tables, 5, &mut small).ok().unwrap() && small.is_empty() || small == out);
+                    assert!(!write_strip(&kept, &codes, 5, &mut small).ok().unwrap() && small.is_empty() || small == out);
                     let got = (freq.to_vec(), out);
                     match &first {
                         None => first = Some(got),
@@ -453,7 +453,7 @@ fn tables_that_lack_a_needed_code_are_refused() {
 /// was there before them stays.
 #[test]
 fn rows_behind_each_other_are_the_strip() {
-    use crate::api::{jpeg_strip, jpeg_strip_behind, JpegPlanes};
+    use crate::api::{jpeg_count, jpeg_strip, jpeg_strip_behind, JpegCodes, JpegPlanes};
     let mut quant = [3u8; 128];
     quant[..9].fill(1);
     let mut planes = JpegPlanes::default();
@@ -478,14 +478,20 @@ fn rows_behind_each_other_are_the_strip() {
             let (w32, h32, b32, hs32, vs32) = (w as u32, h as u32, bands as u32, hs as u32, vs as u32);
             let mut whole = Vec::new();
             jpeg_strip(&px, w * bands, w32, h32, b32, hs32, vs32, &quant, &tables, 1, 0, &mut whole, &std::sync::atomic::AtomicI32::new(0)).unwrap();
+            let codes = JpegCodes::new(&tables).unwrap();
             let mut behind = b"before".to_vec();
+            let (mut counted, mut freq) = ([0u64; 1024], [0u64; 1024]);
             for (k, rows) in px.chunks(8 * vs * w * bands).enumerate() {
                 if k > 0 {
                     behind.extend([0xFF, 0xD0 + (k as u8 - 1) % 8]);
                 }
                 let high = (rows.len() / (w * bands)) as u32;
-                jpeg_strip_behind(&mut planes, rows, w * bands, w32, high, b32, hs32, vs32, &quant, &tables, &mut behind).unwrap();
+                jpeg_strip_behind(&mut planes, rows, w * bands, w32, high, b32, hs32, vs32, &quant, &codes, &mut behind, (k % 2 == 0).then_some(&mut counted)).unwrap();
+                if k % 2 == 0 {
+                    jpeg_count(&mut planes, rows, w * bands, w32, high, b32, hs32, vs32, &quant, 1, &mut freq, &std::sync::atomic::AtomicI32::new(0)).unwrap();
+                }
             }
+            assert!(counted == freq, "other symbols: {w} x {h} x {bands}, {hs} x {vs}");
             assert!(behind[..6] == *b"before" && behind[6..] == whole[..], "{w} x {h} x {bands}, {hs} x {vs}");
         }
     }

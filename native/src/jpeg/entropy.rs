@@ -314,6 +314,50 @@ impl Sink for Writer<'_> {
     }
 }
 
+/// Writes, and counts what is written: for whoever has tables and wants to know whether they are the best.
+/// (To keep the symbols and write them then takes half as long again, and memory for them.)
+pub struct Both<'a, 'b> {
+    pub writer: Writer<'a>,
+    pub counter: Counter<'b>,
+}
+
+impl Sink for Both<'_, '_> {
+    type Block = Bits;
+
+    #[inline(always)]
+    fn begin(&mut self, t: usize) -> Bits {
+        self.writer.begin(t)
+    }
+    #[inline(always)]
+    fn symbol(&mut self, block: &mut Bits, t: usize, symbol: usize, bits: u32, nbits: u32) {
+        self.counter.symbol(&mut (), t, symbol, bits, nbits);
+        self.writer.symbol(block, t, symbol, bits, nbits);
+    }
+    #[inline(always)]
+    fn near(&mut self, block: &mut Bits, t: usize, place: usize) {
+        self.counter.near(&mut (), t, place);
+        self.writer.near(block, t, place);
+    }
+    #[inline(always)]
+    fn store(&mut self, block: &mut Bits) {
+        self.writer.store(block);
+    }
+    #[inline(always)]
+    fn end(&mut self, block: Bits) {
+        self.writer.end(block);
+    }
+    fn restart(&mut self, number: u32) {
+        self.writer.restart(number);
+    }
+    fn finish(&mut self) {
+        self.writer.finish();
+    }
+    #[inline(always)]
+    fn room(&mut self, blocks: usize) -> bool {
+        self.writer.room(blocks)
+    }
+}
+
 /// The symbol of each `place`.
 static SYMBOL: [u8; NEAR] = {
     let mut t = [0; NEAR];

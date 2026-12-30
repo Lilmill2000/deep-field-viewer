@@ -32,6 +32,11 @@ const MOST: usize = 3072;
 /// (1 % is what it may be. They can be wrong, in strong colours by up to 2.3 %: `through::WRONG` has the last word.)
 const LARGER: f64 = 0.007;
 
+/// How far the MCUs in all pieces may be from what the picture has for their bytes, once they are weighed. Fewer
+/// pieces may be as many times further off: that is what chance does to them. (With this limit for
+/// the first quarter too, one large photo in thirty was refused by chance, and read twice for it: P6-R5o.)
+const OFF: f64 = 0.02;
+
 /// What a table is made of: how often each symbol comes.
 type Counts = [u64; 256];
 
@@ -62,18 +67,18 @@ impl Seen {
     }
 }
 
-/// The tables; None: the pieces don't tell enough.
-pub(super) fn tables(spread: &Spread, (hs, vs): (u32, u32), quant: &[u8; 128], threads: usize, cancel: &AtomicI32) -> Result<Option<Tables>, Stop> {
+/// The tables, or why the pieces don't tell enough for them (for `--trace`).
+pub(super) fn tables(spread: &Spread, (hs, vs): (u32, u32), quant: &[u8; 128], threads: usize, cancel: &AtomicI32) -> Result<Result<Tables, String>, Stop> {
     let (all_bytes, all_mcus) = spread.size();
     let bytes = (all_bytes / SHARE / PIECES).clamp(64, MOST);
     let per_piece = all_mcus as f64 * bytes as f64 / all_bytes.max(1) as f64;
     let (seen, stop) = (Mutex::new(Vec::with_capacity(PIECES)), Mutex::new(None));
     let look = |nth: usize, piece: Piece| {
-        let mut counts = filled::<u32>(WAYS * 1024)?;
+        let (mut counts, mut planes) = (filled::<u32>(WAYS * 1024)?, api::JpegPlanes::default());
         for (way, to) in counts.chunks_exact_mut(1024).enumerate() {
             let rgb = &piece.rgb[way.min(piece.rgb.len() - 1)];
             let mut found = [0u64; 1024];
-            api::jpeg_count(rgb, piece.width as usize * 3, piece.width, piece.height, 3, hs, vs, quant, 1, &mut found, cancel).map_err(|e| {
+            api::jpeg_count(&mut planes, rgb, piece.width as usize * 3, piece.width, piece.height, 3, hs, vs, quant, 1, &mut found, cancel).map_err(|e| {
                 lock(&stop).get_or_insert(Stop::Core(e));
                 Error::cancelled()
             })?;
@@ -95,28 +100,34 @@ pub(super) fn tables(spread: &Spread, (hs, vs): (u32, u32), quant: &[u8; 128], t
         let mut seen = lock(&seen);
         // (Those that can't be read are all of one kind, as like as not. The last lies near the end.)
         if seen.len() * 25 < asked * 24 {
-            return Ok(None);
+            return Ok(Err(format!("{} of {asked} could be read", seen.len())));
         }
         // (In the same order on any number of threads.)
         seen.sort_unstable_by_key(|one| one.nth);
-        let Some(weights) = weigh(&seen, per_piece) else { return Ok(None) };
+        let (weights, off) = weigh(&seen, per_piece);
+        if off.abs() > OFF * (PIECES / asked) as f64 {
+            return Ok(Err(format!("the MCUs of {asked} are {:+.1} % off", 100.0 * off)));
+        }
         let (larger, all) = judge(&seen, &weights);
         if larger > most {
-            return Ok(None);
+            return Ok(Err(format!("{:.2} % larger by {asked}", 100.0 * larger)));
         }
         if asked == PIECES {
-            return Ok(Some(all));
+            return Ok(Ok(all));
         }
     }
-    Ok(None)
+    Ok(Err("none".into()))
 }
 
-/// How much each piece counts, for them to have `mcus` in each on the whole. None: that is far from what they have.
-fn weigh(seen: &[Seen], mcus: f64) -> Option<Vec<f64>> {
+/// How much each piece counts, for them to have `mcus` in each on the whole; and by what share of that they
+/// are still off, where they are too far from it.
+fn weigh(seen: &[Seen], mcus: f64) -> (Vec<f64>, f64) {
     // (e^(k * its MCUs), with the `k` for which it is so: that changes each as little as it can be.)
-    let weight = |one: &Seen, k: f64| one.share * (k * one.mcus as f64 / mcus).exp();
+    let more = |one: &Seen, k: f64| (k * one.mcus as f64 / mcus).exp();
+    // (By their bytes: with each taken for as long as was asked for, though its last MCU ends later, the MCUs of
+    // an even photo were always 2 % too many, and it was a matter of chance whether that was too much: P6-R5o.)
     let mean = |k: f64| {
-        let (some, all) = seen.iter().fold((0.0, 0.0), |(some, all), one| (some + weight(one, k) * one.mcus as f64, all + weight(one, k)));
+        let (some, all) = seen.iter().fold((0.0, 0.0), |(some, all), one| (some + more(one, k) * one.share * one.mcus as f64, all + more(one, k)));
         some / all / mcus
     };
     let (mut low, mut high) = (-1.5, 1.5);
@@ -124,7 +135,7 @@ fn weigh(seen: &[Seen], mcus: f64) -> Option<Vec<f64>> {
         let k = (low + high) / 2.0;
         if mean(k) > 1.0 { high = k } else { low = k }
     }
-    ((mean(low) - 1.0).abs() < 0.02).then(|| seen.iter().map(|one| weight(one, low)).collect())
+    (seen.iter().map(|one| more(one, low) * one.share).collect(), mean(low) - 1.0)
 }
 
 /// The tables for these pieces, and how much larger they make the file, by all that is known.
@@ -287,10 +298,16 @@ mod tests {
     fn pieces_are_weighed_by_what_is_known() {
         let seen: Vec<Seen> = [40, 40, 40, 40, 40, 900].iter().enumerate().map(|(nth, &mcus)| Seen { nth, counts: Vec::new(), mcus, share: 1.0 }).collect();
         for mcus in [120.0, 183.0, 300.0] {
-            let w = weigh(&seen, mcus).unwrap();
+            let (w, off) = weigh(&seen, mcus);
+            assert!(off.abs() < 0.02, "{mcus}: {off}");
             let mean = seen.iter().zip(&w).map(|(one, w)| w * one.mcus as f64).sum::<f64>() / w.iter().sum::<f64>();
             assert!((mean / mcus - 1.0).abs() < 0.02, "{mcus}: {mean}");
         }
-        assert!(weigh(&seen, 30.0).is_none() && weigh(&seen, 1000.0).is_none());
+        assert!(weigh(&seen, 30.0).1 > 0.3 && weigh(&seen, 1000.0).1 < -0.3);
+
+        // Where all are alike nothing can be weighed. 3072 bytes have 24.4 MCUs of 126, but each piece all of the 25th.
+        let even: Vec<Seen> = (0..32).map(|nth| Seen { nth, counts: Vec::new(), mcus: 25, share: 3072.0 / (25.0 * 126.0) }).collect();
+        let (_, off) = weigh(&even, 3072.0 / 126.0);
+        assert!(off.abs() < 1e-9, "{off}");
     }
 }
