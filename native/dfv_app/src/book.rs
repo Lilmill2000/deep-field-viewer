@@ -6,6 +6,7 @@
 //! unnoticed. What `--if-exists` says of the new file is what it says of one that
 //! many become (`names`), and none of the pictures given is written over.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -40,10 +41,8 @@ pub fn run(batch: &Batch, out: &Path, trace: &mut Trace) -> i32 {
         }
     });
     // (What an earlier run saved in a folder given isn't a page of itself.)
-    let there = files::file_id(out);
-    let itself = |p: &Picture| there.is_some() && files::file_id(&p.path) == there;
-    found.pictures.retain(|p| !itself(p) || batch.inputs.iter().any(|given| Path::new(given) == p.path));
-    let given = found.pictures.iter().any(itself);
+    let looked = given_too(out, &mut found.pictures, &batch.inputs);
+    let given = looked.as_ref().is_ok_and(|given| *given);
 
     let ext = out.extension().map_or_else(String::new, |e| format!(".{}", e.to_string_lossy()));
     let folder = out.parent().unwrap_or(Path::new(""));
@@ -53,7 +52,10 @@ pub fn run(batch: &Batch, out: &Path, trace: &mut Trace) -> i32 {
     // What is told of single pictures; `true`: that it is damaged (`Lost::Pages`).
     let mut warned: Vec<(PathBuf, String, bool)> = Vec::new();
     // (`Err`: the exit code, the picture that it is about, if any, and the words.)
-    let done = save(batch, &found.pictures, &found.failed, &names, &line, &mut warned);
+    let done = match looked {
+        Ok(_) => save(batch, &found.pictures, &found.failed, &names, &line, &mut warned),
+        Err(e) => Err(couldnt(out, &e)),
+    };
 
     lock(&line).show("");
     let seconds = started.elapsed().as_secs_f64();
@@ -115,7 +117,31 @@ pub fn run(batch: &Batch, out: &Path, trace: &mut Trace) -> i32 {
     exit
 }
 
+/// Leave `out` itself out of `pictures` where only its folder was given: whether it is still one of
+/// them, and must stay. Err: there is no memory to look.
+fn given_too(out: &Path, pictures: &mut Vec<Picture>, inputs: &[OsString]) -> Result<bool, Error> {
+    let Some(there) = files::sure_id(out)? else {
+        return Ok(false);
+    };
+    let mut given = false;
+    for i in (0..pictures.len()).rev() {
+        let path = &pictures[i].path;
+        if files::sure_id(path)? == Some(there) {
+            if inputs.iter().any(|given| Path::new(given) == path) {
+                given = true;
+            } else {
+                pictures.remove(i);
+            }
+        }
+    }
+    Ok(given)
+}
+
 type Failed = (i32, Option<PathBuf>, String);
+
+fn couldnt(to: &Path, e: &Error) -> Failed {
+    (EXIT_FAILED, None, words::couldnt_save(&name_of(to), &plain_words(e, Doing::Save)))
+}
 
 /// What was saved, and where; None: a file is there, and stays.
 fn save(
@@ -136,11 +162,10 @@ fn save(
     if pictures.is_empty() {
         return Err((EXIT_FAILED, None, words::saved_many(0, 0, 0, "", 0, 0.0)));
     }
-    let couldnt = |to: &Path, e: Error| (EXIT_FAILED, None, words::couldnt_save(&name_of(to), &plain_words(&e, Doing::Save)));
     let to = match names.ready(0) {
         Ok(Place::Save(to)) => to,
         Ok(Place::Taken(_)) => return Ok(None),
-        Err(e) => return Err(couldnt(names.place(0).path(), e)),
+        Err(e) => return Err(couldnt(names.place(0).path(), &e)),
     };
     if let Some(folder) = to.parent().filter(|f| !f.as_os_str().is_empty()) {
         let made = target::make_folder(folder);
@@ -181,6 +206,38 @@ fn save(
     match names.put(0, None, &part) {
         Ok(Place::Save(at)) => Ok(Some((saved, at))),
         Ok(Place::Taken(_)) => Ok(None),
-        Err(e) => Err(couldnt(&to, e)),
+        Err(e) => Err(couldnt(&to, &e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A page that is the new file itself stays if it was given by name, and isn't one if only its
+    /// folder was; without the memory to look it is neither.
+    #[test]
+    fn the_new_file_among_the_pictures() {
+        let dir = std::env::temp_dir().join(format!("dfv-app-book-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["a.tif", "b.tif"] {
+            std::fs::write(dir.join(f), f).unwrap();
+        }
+        let all = || ["a.tif", "b.tif"].map(|f| Picture { path: dir.join(f), under: PathBuf::new(), bytes: 1 }).to_vec();
+        let (out, by_name, folder) = (dir.join("b.tif"), [dir.join("a.tif").into(), dir.join("b.tif").into()], [dir.clone().into()]);
+        let asked = |out: &Path, inputs: &[OsString]| {
+            let mut pictures = all();
+            given_too(out, &mut pictures, inputs).map(|given| (given, pictures.len()))
+        };
+        assert_eq!(asked(&out, &by_name).unwrap(), (true, 2));
+        assert_eq!(asked(&out, &folder).unwrap(), (false, 1));
+        assert_eq!(asked(&dir.join("new.tif"), &folder).unwrap(), (false, 2));
+        for look in 1..=3 {
+            files::tests::no_memory_at(look);
+            assert!(asked(&out, &by_name).is_err(), "look {look}");
+            assert!(files::tests::was_refused());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

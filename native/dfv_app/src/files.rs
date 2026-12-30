@@ -131,15 +131,24 @@ mod sys {
 
 pub use sys::own_name;
 
+/// `sys::file_id`; in tests one look can find no memory (`tests::no_memory_at`).
+fn look(path: &Path) -> io::Result<Option<FileId>> {
+    #[cfg(test)]
+    if tests::is_refused() {
+        return Err(io::Error::from_raw_os_error(if cfg!(windows) { 1455 } else { 12 }));
+    }
+    sys::file_id(path)
+}
+
 /// None: it isn't there, its disk numbers no files, or it can't be looked at.
 pub fn file_id(path: &Path) -> Option<FileId> {
-    sys::file_id(path).ok().flatten()
+    look(path).ok().flatten()
 }
 
 /// `file_id` for whoever goes on to replace the file. Err: there is no memory to look, and the file
 /// may be one that must stay.
 pub fn sure_id(path: &Path) -> Result<Option<FileId>, Error> {
-    match sys::file_id(path) {
+    match look(path) {
         Err(e) if dfv_engine::sys::no_memory(&e) => Err(Error::memory(NO_MEMORY_SAVE)),
         id => Ok(id.ok().flatten()),
     }
@@ -159,6 +168,14 @@ pub fn samefile(a: &Path, b: &Path) -> bool {
         (Some(x), Some(y)) => x == y,
         _ => false,
     }
+}
+
+/// `samefile` for whoever goes on to replace or remove one of them. Err: as of `sure_id`.
+pub fn sure_same(a: &Path, b: &Path) -> Result<bool, Error> {
+    Ok(match sure_id(a)? {
+        Some(a) => sure_id(b)? == Some(a),
+        None => false,
+    })
 }
 
 /// Python's errno for an io::Error.
@@ -242,8 +259,30 @@ pub fn write_via_part(out: &Path, write: impl FnOnce(&mut File) -> io::Result<()
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// How many looks from now on is the one that finds no memory; 0: none.
+        static REFUSED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// On this thread the `n`th look from now on, from 1, finds no memory.
+    pub fn no_memory_at(n: usize) {
+        REFUSED.set(n);
+    }
+
+    /// Whether that look has been, and none is to come. (Then none is any more.)
+    pub fn was_refused() -> bool {
+        REFUSED.replace(0) == 0
+    }
+
+    pub fn is_refused() -> bool {
+        let n = REFUSED.get();
+        REFUSED.set(n.saturating_sub(1));
+        n == 1
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("dfv-app-files-{}-{name}", std::process::id()));

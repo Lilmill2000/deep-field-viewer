@@ -105,6 +105,16 @@ impl Names {
         [&self.raw, &self.side, &self.icc]
     }
 
+    /// Whether one of them, or of their `.part`s, is the picture itself. Err: there is no memory to look.
+    fn any_is(&self, input: &Path) -> Result<bool, Error> {
+        for p in self.all() {
+            if files::sure_same(p, input)? || files::sure_same(&files::part_name(p), input)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether `.raw` is itself named `.json` or `.icc` (any case): then the
     /// facts or the profile would be written over the pixels.
     fn raw_is_a_side_file(&self) -> bool {
@@ -179,9 +189,16 @@ pub fn run(d: &Decode, trace: &mut Trace) -> i32 {
 
     // A test tool: it never writes over the picture (nor removes it as a
     // "stale" .json or .icc).
-    if names.all().iter().any(|p| files::samefile(p, &input) || files::samefile(&files::part_name(p), &input)) {
-        crate::tell(&words::usage(&words::decode_over_picture()));
-        return EXIT_USAGE;
+    match names.any_is(&input) {
+        Ok(false) => {}
+        Ok(true) => {
+            crate::tell(&words::usage(&words::decode_over_picture()));
+            return EXIT_USAGE;
+        }
+        Err(e) => {
+            crate::tell(&words::couldnt_save(&name_of(&names.raw), &plain_words(&e, Doing::Save)));
+            return EXIT_FAILED;
+        }
     }
     if names.raw_is_a_side_file() {
         crate::tell(&words::usage(&words::decode_raw_named_like_side()));
@@ -268,6 +285,25 @@ mod tests {
         assert_eq!(n.icc, PathBuf::from(r"C:\t\frame.icc"));
         let n = Names::new(Path::new(r"C:\t\frame"));
         assert_eq!(n.side, PathBuf::from(r"C:\t\frame.json"));
+    }
+
+    /// Without the memory to look nothing says that the dump may go where the picture is.
+    #[test]
+    fn a_dump_over_the_picture() {
+        let dir = std::env::temp_dir().join(format!("dfv-app-dump-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("a.json");
+        std::fs::write(&input, b"x").unwrap();
+        assert!(Names::new(&dir.join("a.raw")).any_is(&input).unwrap());
+        assert!(!Names::new(&dir.join("b.raw")).any_is(&input).unwrap());
+        // (a.raw, a.raw.part, a.json and the picture.)
+        for look in 1..=4 {
+            files::tests::no_memory_at(look);
+            assert!(Names::new(&dir.join("a.raw")).any_is(&input).is_err(), "look {look}");
+            assert!(files::tests::was_refused());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

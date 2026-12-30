@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io;
 use std::os::windows::fs::FileExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 pub use super::views::{broken, map, unmap};
 
@@ -248,9 +248,11 @@ const PIECE: usize = 6 << 12;
 struct Pages {
     size: usize,
     piece: usize,
-    /// Where it is (0: there is none), and how much of it is left, from its beginning on.
+    /// Where it is (0: there is none).
     at: AtomicUsize,
-    left: AtomicUsize,
+    /// How much of it is left, from its beginning on; in the upper half how often a piece was given,
+    /// so that `refill` sees that some was even if as much is left again.
+    left: AtomicU64,
     /// How many threads are giving a piece back at this moment.
     giving: AtomicUsize,
 }
@@ -259,11 +261,16 @@ static STACKS: Pages = Pages::new(FOR_STACKS, PIECE);
 
 impl Pages {
     const fn new(size: usize, piece: usize) -> Pages {
-        Pages { size, piece, at: AtomicUsize::new(0), left: AtomicUsize::new(0), giving: AtomicUsize::new(0) }
+        Pages { size, piece, at: AtomicUsize::new(0), left: AtomicU64::new(0), giving: AtomicUsize::new(0) }
     }
 
     fn left(&self) -> usize {
-        self.left.load(Ordering::Acquire)
+        Self::part_of(self.left.load(Ordering::Acquire))
+    }
+
+    /// How much is left, of what `left` says.
+    fn part_of(left: u64) -> usize {
+        left as u32 as usize
     }
 
     /// Its addresses, once.
@@ -275,14 +282,15 @@ impl Pages {
         at.is_ok()
     }
 
-    /// Hold back again what was taken, if there is memory again. (Not while a piece is on its way back:
-    /// it would go after it had been counted as held again.)
+    /// Hold back again what was taken, if there is memory again. (Not while a piece is on its way back,
+    /// nor if one was given since: it would go after it had been counted as held again.)
     fn refill(&self) {
-        let (at, left) = (self.at.load(Ordering::Acquire), self.left());
+        let (at, was) = (self.at.load(Ordering::Acquire), self.left.load(Ordering::Acquire));
+        let left = Self::part_of(was);
         // SAFETY: our own addresses; memory that is there already stays as it is.
         if at != 0 && left < self.size && self.giving.load(Ordering::Acquire) == 0 && unsafe { commit((at + left) as *mut u8, self.size - left) } {
             // (Some was taken meanwhile: next time.)
-            let _ = self.left.compare_exchange(left, self.size, Ordering::AcqRel, Ordering::Relaxed);
+            let _ = self.left.compare_exchange(was, was + (self.size - left) as u64, Ordering::AcqRel, Ordering::Relaxed);
         }
     }
 
@@ -295,9 +303,14 @@ impl Pages {
     }
 
     fn give_one(&self, keep: usize) -> bool {
-        let Ok(left) = self.left.try_update(Ordering::AcqRel, Ordering::Acquire, |left| left.checked_sub(self.piece).filter(|l| *l >= keep)) else {
+        let one_less = |was: u64| {
+            let left = Self::part_of(was).checked_sub(self.piece).filter(|l| *l >= keep)?;
+            Some((was >> 32).wrapping_add(1) << 32 | left as u64)
+        };
+        let Ok(was) = self.left.try_update(Ordering::AcqRel, Ordering::Acquire, one_less) else {
             return false;
         };
+        let left = Self::part_of(was);
         // SAFETY: our own addresses, and this piece of them is this call's alone.
         unsafe { decommit((self.at.load(Ordering::Acquire) + left - self.piece) as *mut u8, self.piece) };
         true
@@ -342,7 +355,7 @@ pub fn guard() -> bool {
             STACKS.refill();
             // SAFETY: our own addresses.
             if STACKS.left() == 0 && unsafe { commit(STACKS.at.load(Ordering::Acquire) as *mut u8, 2 * PIECE) } {
-                STACKS.left.store(2 * PIECE, Ordering::Release);
+                STACKS.left.store(2 * PIECE as u64, Ordering::Release);
             }
             on_exceptions();
             for_threads();
@@ -431,6 +444,56 @@ fn for_threads() {
     hold();
     // SAFETY: a plain call.
     OWN.store(unsafe { FlsAlloc(std::ptr::null()) }, Ordering::Release);
+    #[cfg(not(target_arch = "x86_64"))]
+    if begun() {
+        ends::make_room();
+    }
+}
+
+/// Where the system itself has each thread's own values (Arm), std notes those that have an end in
+/// a list of the thread's. It grows as they are first used, to 4, 8, 16 ... of them, in Windows' heap, and
+/// refused that std ends the program ("Failed to grow TLS destructor list": GitHub, 2026-12-30). So it
+/// is grown at a thread's beginning, by values of no use: with the 33rd it has room for 64. All of the
+/// engine's, its crates' and std's that have an end are some 19, and the window's some 14 more, never
+/// all on one thread.
+#[cfg(not(target_arch = "x86_64"))]
+mod ends {
+    use super::{GlobalAlloc, Layout, System};
+
+    struct Ends;
+
+    impl Drop for Ends {
+        fn drop(&mut self) {}
+    }
+
+    macro_rules! values {
+        ($($name:ident)*) => {
+            thread_local! { $(static $name: Ends = const { Ends };)* }
+
+            /// The list gets its room, once for each thread. (Whoever calls it has asked `fits`.)
+            pub fn make_room() {
+                $(let _ = $name.try_with(|_| ());)*
+            }
+
+            const _: () = assert!([$(stringify!($name)),*].len() == 33);
+        };
+    }
+    values!(A0 A1 A2 A3 A4 A5 A6 A7 B0 B1 B2 B3 B4 B5 B6 B7 C0 C1 C2 C3 C4 C5 C6 C7 D0 D1 D2 D3 D4 D5 D6 D7 E0);
+
+    /// Whether Windows' heap has what the list takes on its way there: 16 bytes for each.
+    pub fn fits() -> bool {
+        let of = |n: usize| Layout::new::<[usize; 2]>().repeat(n).map(|(all, _)| all);
+        let sizes = [4, 8, 16, 32, 64].map(|n| of(n).expect("1 KB at the most"));
+        // SAFETY: none is of size 0, and each goes back as it was asked for.
+        let blocks = sizes.map(|size| unsafe { System.alloc(size) });
+        for (block, size) in blocks.into_iter().zip(sizes) {
+            if !block.is_null() {
+                // SAFETY: as above.
+                unsafe { System.dealloc(block, size) };
+            }
+        }
+        blocks.iter().all(|block| !block.is_null())
+    }
 }
 
 /// Hold the blocks that aren't held.
@@ -475,7 +538,7 @@ fn begun() -> bool {
             return false;
         }
         #[cfg(not(target_arch = "x86_64"))]
-        if _set_errno(0) != 0 {
+        if _set_errno(0) != 0 || !ends::fits() {
             return false;
         }
         // (Room in the older kind of heap is a block of it; the newer one makes room for whatever
@@ -541,28 +604,38 @@ const WAIT: u64 = 2000;
 /// wait that begin or end: no panic, and nothing of std's that is each thread's own.
 unsafe extern "system" fn begins(_: *mut u8, why: u32, _: *mut u8) {
     const THREAD_BEGINS: u32 = 2;
-    if why != THREAD_BEGINS || OWN.load(Ordering::Acquire) == NONE || begun() {
+    if why != THREAD_BEGINS || OWN.load(Ordering::Acquire) == NONE {
         return;
     }
+    if begun() || begun_with_what_is_held() {
+        // (These are std's, but the system has made room for them by now, and `begun` for their list.)
+        #[cfg(not(target_arch = "x86_64"))]
+        ends::make_room();
+    }
+}
+
+/// `begun`, as what is held goes back piece by piece; then it waits.
+#[cold]
+fn begun_with_what_is_held() -> bool {
     for held in &BLOCKS {
         let block = held.swap(std::ptr::null_mut(), Ordering::AcqRel);
         if !block.is_null() {
             // SAFETY: ours, and in nobody's place any more.
             unsafe { System.dealloc(block, BLOCK) };
             if begun() {
-                return;
+                return true;
             }
         }
     }
     while HEAPS.give(0) {
         if begun() {
-            return;
+            return true;
         }
     }
     // The work that is stopped gives its memory back.
     WAITED.fetch_add(1, Ordering::AcqRel);
     super::spare::stop_all(1000);
-    waits(begun);
+    waits(begun)
 }
 
 const PASS_ON: i32 = 0;

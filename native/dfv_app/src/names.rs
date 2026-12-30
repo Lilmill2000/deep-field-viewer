@@ -137,8 +137,9 @@ pub struct Names<'a> {
     /// The files that `pictures` are, once anyone asks.
     sources: OnceLock<HashSet<FileId>>,
     /// The files that were saved, and where each is. (Once a file is gone, some
-    /// systems give its number to the next one, which may be another program's.)
-    results: Mutex<HashMap<FileId, Vec<PathBuf>>>,
+    /// systems give its number to the next one, which may be another program's. None: those
+    /// that there was no memory to look at.)
+    results: Mutex<HashMap<Option<FileId>, Vec<PathBuf>>>,
     /// Unfinished files that were in the folders before: of a run that was
     /// ended, or of one that is still at work.
     pub unfinished: Vec<PathBuf>,
@@ -320,13 +321,19 @@ impl<'a> Names<'a> {
             return Ok(Taken::Next);
         }
         let at = files::sure_id(to)?;
-        let ours = || {
-            let saved = at.and_then(|at| lock(&self.results).get(&at).cloned());
-            saved.is_some_and(|paths| paths.iter().any(|p| files::file_id(p) == at))
+        let saved: Vec<PathBuf> = if at.is_some() {
+            let results = lock(&self.results);
+            [at, None].iter().filter_map(|id| results.get(id)).flatten().cloned().collect()
+        } else {
+            Vec::new()
         };
+        for ours in &saved {
+            if files::sure_id(ours)? == at {
+                return Ok(Taken::Next);
+            }
+        }
         Ok(match self.if_exists {
             IfExists::Rename => Taken::Next,
-            _ if ours() => Taken::Next,
             IfExists::Skip => Taken::Leave,
             IfExists::Replace => {
                 let sources = match self.sources.get() {
@@ -337,7 +344,7 @@ impl<'a> Names<'a> {
                         self.sources.get_or_init(|| all)
                     }
                 };
-                let others = at.is_some_and(|at| sources.contains(&at) && (page || files::file_id(&self.pictures[i].path) != Some(at)));
+                let others = at.is_some_and(|at| sources.contains(&at)) && (page || files::sure_id(&self.pictures[i].path)? != at);
                 if others { Taken::Next } else { Taken::Replace }
             }
         })
@@ -367,14 +374,15 @@ impl<'a> Names<'a> {
     pub fn put(&self, i: usize, page: Option<Page>, part: &Path) -> Result<Place, Error> {
         // (Known before it is in place, so that no other picture takes it for a
         // stranger's file.)
-        let id = if self.if_exists == IfExists::Rename { None } else { files::file_id(part) };
+        let look = |path: &Path| if self.if_exists == IfExists::Rename { Ok(None) } else { files::sure_id(path) };
+        let id = look(part).inspect_err(|_| _ = files::remove(part))?;
         let mut n = 1;
         loop {
             let place = page.map_or_else(|| self.place(i), |page| Place::Save(self.page(i, page, n)));
             let to = place.path();
-            self.saved(id, to);
+            self.saved(Ok(id), to);
             if target::put_new(part, to)? {
-                self.saved(files::file_id(to).filter(|_| id.is_some()), to);
+                self.saved(look(to), to);
                 return Ok(place);
             }
             // (One at a time: the file looked at must still be that when it is replaced.)
@@ -389,7 +397,7 @@ impl<'a> Names<'a> {
                 }
                 Taken::Replace => {
                     target::replace(part, to)?;
-                    self.saved(files::file_id(to), to);
+                    self.saved(look(to), to);
                     return Ok(place);
                 }
             }
@@ -397,9 +405,10 @@ impl<'a> Names<'a> {
     }
 
     /// The file `id` of this run is at `path`, or will be. (Asked for twice, as some
-    /// disks give a file another number with another name.)
-    fn saved(&self, id: Option<FileId>, path: &Path) {
-        if let Some(id) = id {
+    /// disks give a file another number with another name. Err: it is saved, but there was no
+    /// memory to look at it there, and `taken` looks again.)
+    fn saved(&self, id: Result<Option<FileId>, Error>, path: &Path) {
+        if let Some(id) = id.map_or(Some(None), |id| id.map(Some)) {
             let mut results = lock(&self.results);
             let paths = results.entry(id).or_default();
             if !paths.iter().any(|p| p == path) {
@@ -527,6 +536,69 @@ mod tests {
                 assert_eq!(put(1, &after), if how == Skip { "(b.ico)" } else { "b.ico" });
             }
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Whichever look at a file finds no memory: neither a picture of this run nor one that is
+    /// still to be read is replaced, and no part is left.
+    #[test]
+    fn no_memory_to_look() {
+        let dir = std::env::temp_dir().join(format!("dfv-app-look-{}", std::process::id()));
+        let out = dir.join("out");
+        let (mut told_so, mut saved) = (0, 0);
+        for look in 0.. {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&out).unwrap();
+            let files = ["a.tif", "b.tif", "c.tif", "d.png"];
+            for f in files {
+                std::fs::write(dir.join(f), f).unwrap();
+            }
+            let pictures: Vec<Picture> = files.iter().map(|f| Picture { path: dir.join(f), under: "".into(), bytes: 1 }).collect();
+            let names = Names::new(&pictures, &out, ".png", IfExists::Replace);
+            let put = |i: usize| {
+                let part = target::part_path(&out.join("x"));
+                std::fs::write(&part, format!("new {i}")).unwrap();
+                let place = names.put(i, None, &part);
+                assert!(!part.exists());
+                place.map(|place| told(&place, &out))
+            };
+            files::tests::no_memory_at(look);
+            // a.png is this run's own, under b's name too; c's leads to a picture to be read.
+            let a = put(0);
+            if a.is_ok() {
+                std::fs::hard_link(out.join("a.png"), out.join("b.png")).unwrap();
+            }
+            std::fs::hard_link(dir.join("d.png"), out.join("c.png")).unwrap();
+            let (b, c) = (put(1), put(2));
+            if a.is_ok() {
+                assert_eq!(std::fs::read_to_string(out.join("b.png")).unwrap(), "new 0", "look {look}");
+                assert!(b.as_ref().map_or(true, |to| to == "b-2.png"), "look {look}: {b:?}");
+            }
+            assert_eq!(std::fs::read_to_string(out.join("c.png")).unwrap(), "d.png", "look {look}");
+            assert!(c.as_ref().map_or(true, |to| to == "c-2.png"), "look {look}: {c:?}");
+            let refused = [&a, &b, &c].iter().filter(|r| r.is_err()).count();
+            if !files::tests::was_refused() {
+                assert_eq!(refused, 0);
+                break;
+            }
+            match refused {
+                0 => saved += 1,
+                1 => told_so += 1,
+                _ => panic!("look {look}: {refused} refused"),
+            }
+        }
+        // (Look 0 is none, and three are at what is in its place already.)
+        assert!(told_so >= 8 && saved == 4, "{told_so} {saved}");
+
+        // Known by its place alone.
+        let pictures = ["a.tif", "b.tif"].map(|f| Picture { path: dir.join(f), under: "".into(), bytes: 1 });
+        let names = Names::new(&pictures, &out, ".gif", IfExists::Replace);
+        for f in ["a.gif", "x"] {
+            std::fs::write(out.join(f), f).unwrap();
+        }
+        names.saved(Err(Error::memory("")), &out.join("a.gif"));
+        std::fs::hard_link(out.join("a.gif"), out.join("b.gif")).unwrap();
+        assert_eq!(told(&names.put(1, None, &out.join("x")).unwrap(), &out), "b-2.gif");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

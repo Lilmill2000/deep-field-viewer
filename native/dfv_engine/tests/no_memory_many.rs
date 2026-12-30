@@ -108,6 +108,8 @@ fn child() {
         #[cfg(windows)]
         "begin" => begun_again_and_again(what[1].parse().unwrap(), 1),
         #[cfg(windows)]
+        "own" => own_values_with_nothing(),
+        #[cfg(windows)]
         "again" => begun_again_and_again(what[1].parse().unwrap(), what[2].parse().unwrap()),
         _ => library(what[1]),
     }
@@ -652,6 +654,51 @@ fn begun_with_nothing(threads: usize) -> (usize, usize, [usize; 3]) {
     first
 }
 
+/// A thread that began while there was memory first uses values of its own that have an end when
+/// there is none: std's list of them has its room since the beginning (`sys/windows.rs`, `ends`).
+#[cfg(windows)]
+fn own_values_with_nothing() {
+    struct Ends;
+    static ENDED: AtomicUsize = AtomicUsize::new(0);
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            ENDED.fetch_add(1, Ordering::Release);
+        }
+    }
+    macro_rules! values {
+        ($($name:ident)*) => {
+            thread_local! { $(static $name: Ends = const { Ends };)* }
+            const ALL: usize = [$(stringify!($name)),*].len();
+            fn use_them() {
+                $($name.with(|_| ());)*
+            }
+        };
+    }
+    values!(A0 A1 A2 A3 A4 A5 A6 A7 B0 B1 B2 B3 B4 B5 B6 B7 C0 C1 C2 C3 C4 C5 C6 C7);
+    static STEP: AtomicUsize = AtomicUsize::new(0);
+    let wait = |step| {
+        while STEP.load(Ordering::Acquire) < step {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let job = job::Job::of_this_process();
+    let thread = std::thread::spawn(move || {
+        STEP.store(1, Ordering::Release);
+        wait(2);
+        use_them();
+        STEP.store(3, Ordering::Release);
+    });
+    wait(1);
+    let emptied = Emptied::new(&job);
+    STEP.store(2, Ordering::Release);
+    wait(3);
+    job.set(None);
+    drop(emptied);
+    thread.join().unwrap();
+    assert_eq!(ENDED.load(Ordering::Acquire), ALL);
+    println!("child ok: {ALL} values");
+}
+
 /// How many threads Windows has told the program of, and how many of them came past `sys/windows.rs`,
 /// which stands between the two in Windows' list (in the order of the sections' names).
 #[cfg(windows)]
@@ -827,6 +874,13 @@ fn a_thread_begins_when_nothing_is_left() {
     for threads in [1, 8, 60] {
         run_beginning(&format!("begin {threads}"));
     }
+}
+
+/// (x86-64 has no such list: std asks for a place for each of the values. PHASE6_DESIGN P6-N3g, (a).)
+#[cfg(all(windows, not(target_arch = "x86_64")))]
+#[test]
+fn a_thread_uses_its_own_values_first_when_nothing_is_left() {
+    run("own");
 }
 
 #[cfg(windows)]
